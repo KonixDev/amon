@@ -27,6 +27,10 @@ const AUTHORS: Readonly<Record<string, string>> = {
   service_pistol: 'Mateusz Sadek',
   pine_bark: 'Dimitrios Savva',
   rough_wood: 'Rob Tuytel',
+  bark_brown_02: 'Rob Tuytel',
+  rock_boulder_dry: 'Dimitrios Savva, Rico Cilliers',
+  rusty_metal_sheet: 'Amal Kumar',
+  rust_coarse_01: 'Dimitrios Savva, Rico Cilliers',
   fabric_leather_02: 'Rob Tuytel',
   hessian_230: 'colormass, Rico Cilliers',
   rough_linen: 'colormass, Rico Cilliers',
@@ -52,6 +56,7 @@ function scanned(pattern: string, ids: readonly string[], changes: string): Cred
 const REDUCED = 'Reducido a tres niveles, detalle horneado en el mapa de normales, color a paleta fría, WebP y Meshopt'
 const VEINS = `${REDUCED}; vetas de mineral agregadas por código`
 const CODED = 'Geometría hecha por código en este repo (tools/assets/blender); texturas del origen reducidas y recoloreadas'
+const RECOLORED = 'Reducida, recoloreada, oclusión/rugosidad/metal en un mapa, WebP'
 
 const DRAWN = 'Dibujado con el modelo del juego en tools/assets/src/icons-page.ts, 128 px, WebP'
 
@@ -76,7 +81,12 @@ export const CREDITS: readonly Credit[] = [
   scanned('models/weapons/bow.glb', ['rough_wood', 'fabric_leather_02', 'hessian_230'], CODED),
   scanned('models/weapons/arrow.glb', ['rough_wood', 'fabric_leather_02', 'rock_face_03', 'rough_linen'], CODED),
   scanned('models/props/loot_bag.glb', ['hessian_230'], CODED),
-  scanned('models/build/*.glb', ['rough_wood'], CODED),
+  scanned('models/build/*.glb', ['bark_brown_02', 'hessian_230', 'rough_wood', 'rock_boulder_dry', 'rusty_metal_sheet', 'rust_coarse_01'], 'Geometría hecha por código en este repo (tools/assets/blender/pieces.py); usan las texturas de `models/build/textures`'),
+  scanned('models/build/textures/twig_*.webp', ['bark_brown_02'], RECOLORED),
+  scanned('models/build/textures/rope_*.webp', ['hessian_230'], RECOLORED),
+  scanned('models/build/textures/planks_*.webp', ['rough_wood'], RECOLORED),
+  scanned('models/build/textures/stone_*.webp', ['rock_boulder_dry'], RECOLORED),
+  scanned('models/build/textures/plate_*.webp', ['rusty_metal_sheet', 'rust_coarse_01'], `${RECOLORED}. Acero y óxido mezclados por código, con remaches dibujados`),
   {
     pattern: 'models/player/player.glb',
     origin: `${QUATERNIUS} · ${ph('rough_linen', 'denim_fabric_03', 'fabric_leather_02', 'knitted_fleece')}`,
