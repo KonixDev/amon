@@ -1,9 +1,12 @@
 import { describe, expect, test } from 'bun:test'
 import { PROTOCOL_VERSION } from '@amon/shared/config'
 import { PIECES } from '@amon/shared/game'
-import { ActionCode, ActionKind, Button, ItemId, RejectCode, Tier, UseAction, encodeClient } from '@amon/shared/protocol'
+import { ActionCode, ActionKind, Button, ItemId, PieceKind, RejectCode, Tier, UseAction, encodeClient } from '@amon/shared/protocol'
 import type { ClientMessage } from '@amon/shared/protocol'
+import { PropKind } from '@amon/shared/worldgen'
 import { cleanName, uniqueName } from '../src/game/identity.ts'
+import { restoreResource } from '../src/game/resources.ts'
+import { SCENERY_EVERY } from '../src/game/server.ts'
 import { Client, FLAT, Harness, TICK } from './harness.ts'
 
 describe('entrar', () => {
@@ -298,5 +301,97 @@ describe('interés', () => {
     for (const type of ['ResourceState', 'EntityEnter'] as const) expect(c.all(type).length).toBe(0)
     expect(c.all('BuildAdd').flatMap((m) => m.pieces).every((p) => PIECES[p.piece].group === 'world')).toBe(true)
     expect(c.bytes).toBeLessThan(5000)
+  })
+
+  test('actualiza piezas y recursos al entrar a otra zona aunque el servidor saltee pasos', () => {
+    const h = new Harness({ maxPlayers: 2 })
+    const a = h.join('Ana', 1)
+    const b = h.join('Beto', 2)
+    a.place(600, 600)
+    b.place(-600, 600)
+    h.run(500)
+
+    // Pieza construida y recurso talado en otra zona (fuera del radio de ambos jugadores).
+    const destX = -600
+    const destZ = -600
+    const { core } = h.game
+    core.terrain.want(destX, destZ)
+    while (core.terrain.pending > 0) core.terrain.pump(1000)
+    const destY = core.terrain.ground(destX, destZ) ?? 0
+    const piece = core.addPiece({
+      id: core.newId(), piece: PieceKind.Foundation, tier: Tier.Wood,
+      pos: { x: destX, y: destY, z: destZ }, yaw: 0, hp: 250, owner: 0, state: 0,
+    })
+    const resourceId = 123_456
+    restoreResource(core, {
+      resourceId, kind: PropKind.PineA, x: destX + 5, z: destZ,
+      remaining: 0, respawnAt: core.worldMs + 600_000,
+    })
+
+    // Alineamos `time` a fase (tick + a.id) % 8 === 0: cada salto de 8 pasos ejecuta +1..+5 y saltea +6, +7, +0.
+    // Con el número de paso de `core.time`, ni `a` ni `b` (a.id + 1) recibían turno jamás.
+    while ((Math.round(core.time / TICK) + a.player.id) % SCENERY_EVERY !== 0) h.run(TICK)
+
+    a.clear()
+    b.clear()
+    a.place(destX, destZ)
+    b.place(destX + 4, destZ)
+
+    for (let burst = 0; burst < 6; burst++) {
+      h.now += TICK * SCENERY_EVERY
+      h.game.step(h.now)
+    }
+
+    expect(h.game.stats().skipped).toBeGreaterThan(0)
+    for (const client of [a, b]) {
+      const addedIds = client.all('BuildAdd').flatMap((m) => m.pieces.map((p) => p.id))
+      const resources = client.all('ResourceState').flatMap((m) => m.resources)
+      expect(addedIds).toContain(piece.id)
+      expect(resources).toContainEqual({ resourceId, hp: 0 })
+    }
+  })
+
+  test('si la conexión está tapada en su turno de escenario, recibe piezas y recursos al destaparse', () => {
+    const h = new Harness()
+    const a = h.join('Ana', 1)
+    a.place(600, 600)
+    h.run(500)
+
+    const destX = -600
+    const destZ = -600
+    const { core } = h.game
+    core.terrain.want(destX, destZ)
+    while (core.terrain.pending > 0) core.terrain.pump(1000)
+    const destY = core.terrain.ground(destX, destZ) ?? 0
+    const piece = core.addPiece({
+      id: core.newId(), piece: PieceKind.Foundation, tier: Tier.Wood,
+      pos: { x: destX, y: destY, z: destZ }, yaw: 0, hp: 250, owner: 0, state: 0,
+    })
+    const resourceId = 123_457
+    restoreResource(core, {
+      resourceId, kind: PropKind.PineA, x: destX + 5, z: destZ,
+      remaining: 0, respawnAt: core.worldMs + 600_000,
+    })
+
+    // Alineamos para que el próximo paso sea exactamente el turno de escenario de Ana.
+    while ((Math.round(core.time / TICK) + a.player.id + 1) % SCENERY_EVERY !== 0) h.run(TICK)
+
+    a.clear()
+    a.place(destX, destZ)
+
+    // En cada ciclo la conexión se tapa justo en el paso que le toca y se destapa en el resto.
+    for (let step = 0; step < 4 * SCENERY_EVERY; step++) {
+      a.buffered = step % SCENERY_EVERY === 0 ? 100_000 : 0
+      h.run(TICK)
+      if (step === 0) {
+        expect(a.all('BuildAdd').length).toBe(0)
+        expect(a.all('ResourceState').length).toBe(0)
+      }
+      if (step === 1) {
+        expect(a.all('BuildAdd').flatMap((m) => m.pieces.map((p) => p.id))).toContain(piece.id)
+        expect(a.all('ResourceState').flatMap((m) => m.resources)).toContainEqual({ resourceId, hp: 0 })
+      }
+    }
+    expect(a.closed).toBe(false)
   })
 })

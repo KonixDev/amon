@@ -202,8 +202,9 @@ export class Core {
           piece.extra = { ...piece.extra, upkeepAt: this.worldMs + UPKEEP_HOUR_MS }
           this.dirtyPieces.change(piece.id)
         }
-      } else if (piece.extra.upkeepAt !== undefined) {
-        const { upkeepAt: _upkeepAt, ...rest } = piece.extra
+      } else if (piece.extra.upkeepAt !== undefined || piece.extra.unpaid !== undefined) {
+        // Se limpian reloj e impagos para no desgastar al reactivar; `owed` (fracción ya devengada) se conserva.
+        const { upkeepAt: _upkeepAt, unpaid: _unpaid, ...rest } = piece.extra
         piece.extra = rest
         this.dirtyPieces.change(piece.id)
       }

@@ -50,8 +50,8 @@ export class Session {
   readonly pieces = new Set<number>()
   /** Último estado que se le mandó de cada recurso cambiado. */
   readonly resources = new Map<number, { hp: number; x: number; z: number }>()
-  /** Todavía no recibió lo construido y talado a su alrededor. */
-  fresh = true
+  /** Le toca recibir construcciones y recursos: al entrar y si su turno cayó mientras estaba tapada. */
+  sceneryDue = true
   private readonly flood: Bucket
   private readonly buckets = new Map<ClientMessage['type'], Bucket>()
 

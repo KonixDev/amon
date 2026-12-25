@@ -865,4 +865,80 @@ describe('upkeep al apagar/prender y recarga de armario', () => {
     h.run(1000)
     expect(twigWall.hp).toBe(hpAfter15m)
   })
+
+  test('armario impago -> apagar upkeep -> recargar -> volver a prender: limpia unpaid, conserva owed y no desgasta al prender', () => {
+    const store = new Store(null, { seed: SEED, size: SIZE })
+    let h = new Harness({ upkeep: true }, store)
+    const a = h.join('Ana', 1, 0, 0)
+    a.hold(ItemId.ToolCupboard)
+    const tc = a.put(PieceKind.ToolCupboard, -2, -2)
+
+    // Cimiento de piedra (Stone) y pared de ramas (Twig, 10 HP, se destruye en 1 h sin madera).
+    a.hold(ItemId.BuildingPlan)
+    const { x, y, z } = a.player.state
+    a.say('Build', { piece: PieceKind.Foundation, targetId: 0, socket: 0, pos: { x: x + 2, y, z: z - 4 }, yaw: 0 })
+    h.run(TICK)
+    const found = h.built.at(-1)!
+    a.say('Build', { piece: PieceKind.Wall, targetId: found.id, socket: 2, pos: { x: 0, y: 0, z: 0 }, yaw: 0 })
+    h.run(TICK)
+    const twigWall = h.built.at(-1)!
+    a.hold(ItemId.Hammer)
+    a.say('Upgrade', { pieceId: found.id, tier: Tier.Stone })
+    h.run(TICK)
+
+    // Cargamos solo piedra: tras 1 h, Stone deja fracción en `owed` y Wood entra en `unpaid`.
+    a.place(tc.pos.x + 1, tc.pos.z)
+    a.use(tc, UseAction.Open)
+    const stoneSlot = a.player.inventory.findIndex((s) => s.item === ItemId.Stone)
+    a.say('Transfer', { fromSide: Side.Own, from: stoneSlot, toSide: Side.Container, to: ANY_SLOT, count: 100 })
+    h.run(TICK)
+
+    h.game.core.worldMs += UPKEEP_HOUR_MS
+    h.run(1000)
+    expect(tc.extra.unpaid).toEqual([ItemId.Wood])
+    const stoneOwed = tc.extra.owed?.[ItemId.Stone] ?? 0
+    expect(stoneOwed).toBeGreaterThan(0)
+    expect(h.game.shutdown()).toBe(true)
+
+    // Reabre con upkeep apagado: limpia `upkeepAt` y `unpaid`, conserva `owed` y marca sucia la pieza.
+    h = new Harness({ upkeep: false }, store)
+    const tcOff = h.game.core.pieces.get(tc.id)!
+    expect(tcOff.extra.upkeepAt).toBeUndefined()
+    expect(tcOff.extra.unpaid).toBeUndefined()
+    expect(tcOff.extra.owed?.[ItemId.Stone]).toBeCloseTo(stoneOwed, 6)
+    expect(h.game.core.dirtyPieces.changed.has(tc.id)).toBe(true)
+
+    // Recargan madera mientras upkeep está apagado y guardan.
+    const aOff = h.hello('Ana', 1)
+    aOff.place(tcOff.pos.x + 1, tcOff.pos.z)
+    h.run(TICK)
+    expect(aOff.use(tcOff, UseAction.Open)).toBe(ActionCode.Ok)
+    const woodSlot = aOff.player.inventory.findIndex((s) => s.item === ItemId.Wood)
+    aOff.say('Transfer', { fromSide: Side.Own, from: woodSlot, toSide: Side.Container, to: ANY_SLOT, count: 100 })
+    h.run(TICK)
+    expect(countItem(tcOff.items!, ItemId.Wood)).toBe(100)
+    expect(h.game.shutdown()).toBe(true)
+
+    // Un segundo reinicio con upkeep apagado ya no ensucia el armario (no había nada que quitar).
+    h = new Harness({ upkeep: false }, store)
+    expect(h.game.core.dirtyPieces.changed.has(tc.id)).toBe(false)
+    expect(h.game.shutdown()).toBe(true)
+
+    // Vuelve a prender upkeep: la pared Twig NO se desgasta durante la primera hora ni tras el cobro.
+    h = new Harness({ upkeep: true }, store)
+    const tcOn = h.game.core.pieces.get(tc.id)!
+    const wallOn = h.game.core.pieces.get(twigWall.id)!
+    expect(tcOn.extra.unpaid).toBeUndefined()
+    expect(tcOn.extra.owed?.[ItemId.Stone]).toBeCloseTo(stoneOwed, 6)
+
+    h.game.core.worldMs += 45 * 60_000
+    h.run(2000)
+    expect(wallOn.hp).toBe(10)
+
+    h.game.core.worldMs += 20 * 60_000
+    h.run(2000)
+    expect(wallOn.hp).toBe(10)
+    expect(countItem(tcOn.items!, ItemId.Wood)).toBeLessThan(100)
+    store.close()
+  })
 })

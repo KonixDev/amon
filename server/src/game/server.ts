@@ -48,8 +48,8 @@ const DT = 1 / TICK_HZ
 const MAX_CATCH_UP = 5
 /** Lo que puede gastar un paso generando sectores. */
 const TERRAIN_BUDGET_MS = 6
-/** Cada cuántos pasos se revisa lo construido alrededor de cada jugador. */
-const SCENERY_EVERY = 8
+/** Cada cuántos pasos ejecutados se revisa lo construido alrededor de cada jugador. */
+export const SCENERY_EVERY = 8
 const SAVE_EVERY_MS = 30_000
 const HELLO_TIMEOUT_MS = 10_000
 const DAY_TIME_EVERY_MS = 60_000
@@ -95,6 +95,8 @@ export class GameServer {
   /** Se fueron y todavía no se guardaron. */
   private readonly leaving = new Map<string, Player>()
   private nextTick = 1
+  /** Pasos ejecutados (no salteados): da el turno de escenario sin huecos. */
+  private executedTicks = 0
   private snapshotDebt = 0
   private dayTime = FIRST_DAY_TIME
 
@@ -343,6 +345,7 @@ export class GameServer {
     if (second) this.everySecond()
     if (minute) core.broadcast({ type: 'DayTime', dayTime: this.dayTime })
 
+    this.executedTicks++
     this.snapshotDebt += SNAPSHOT_HZ
     const snapshot = this.snapshotDebt >= TICK_HZ
     if (snapshot) this.snapshotDebt -= TICK_HZ
@@ -499,6 +502,7 @@ export class GameServer {
     const { player } = session
     if (!player) return
     const { core } = this
+    if ((this.executedTicks + player.id) % SCENERY_EVERY === 0) session.sceneryDue = true
     const waiting = session.conn.bufferedBytes()
     if (waiting > CLOGGED_BYTES) {
       session.cloggedSince ??= core.time
@@ -512,8 +516,8 @@ export class GameServer {
       const message = player.stale.delete(notice) ? this.notice(player, notice) : null
       if (message) core.sendTo(session, message)
     }
-    if (session.fresh || (Math.round(core.time / TICK_MS) + player.id) % SCENERY_EVERY === 0) {
-      session.fresh = false
+    if (session.sceneryDue) {
+      session.sceneryDue = false
       updateScenery(core, session, player)
     }
     if (!snapshot) return
