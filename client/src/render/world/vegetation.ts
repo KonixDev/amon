@@ -331,6 +331,8 @@ export class Vegetation {
         if (!alive()) return
         block.upload()
         this.group.add(block.mesh)
+        // Nace escondido: con la cámara quieta nadie más pediría el repaso que lo muestra.
+        this.dirty = true
       },
     ]
   }

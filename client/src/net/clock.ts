@@ -1,5 +1,14 @@
 /** Hora del servidor estimada con Ping/Pong. Tiempos en ms; la hora local la pasa quien llama. */
 
+/**
+ * La hora viaja en u32 y da la vuelta a los 49,7 días de servidor. Devuelve la que está más cerca de
+ * `near`, que ya viene sin vuelta: puede pasar de 2^32.
+ */
+export function unwrapTime(near: number, wire: number): number {
+  const base = Math.round(near)
+  return base + ((wire - base) | 0)
+}
+
 const SAMPLES = 12
 /** Si la estimación se fue más que esto, se salta; si no, se acerca de a poco para no torcer el movimiento. */
 const JUMP_MS = 250
@@ -29,7 +38,8 @@ export class ServerClock {
     const rtt = now - clientTime
     // Un Pong que no es nuestro o que viene del futuro no dice nada.
     if (!(rtt >= 0 && rtt < 10_000)) return
-    this.samples.push({ offset: serverTime + rtt / 2 - now, rtt })
+    const time = this.offset === null ? serverTime : unwrapTime(now + this.offset, serverTime)
+    this.samples.push({ offset: time + rtt / 2 - now, rtt })
     if (this.samples.length > SAMPLES) this.samples.shift()
     // El viaje más corto es el que menos cola hizo: su mitad es la mejor estimación de la ida.
     let best = this.samples[0]

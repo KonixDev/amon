@@ -25,6 +25,8 @@ client/src/net/             conexión y reloj
 client/src/ui/              HUD, chat, muerte, entrada (Preact)
 desktop/                    Electron
 tools/bots/                 jugador simulado y pruebas de punta a punta
+tools/e2e/                  dos Chrome contra un servidor real (`bun run e2e`)
+tools/medir/                entrada, KB y cuadros por segundo (`bun run medir`)
 tools/assets/               bajada y proceso de recursos
 assets/                     recursos ya procesados + CREDITOS.md
 ```
@@ -72,7 +74,7 @@ Un único esquema declarativo del que salen `encode`, `decode` y los tipos de Ty
 
 Los enumerados viven en `shared/src/protocol/enums.ts` (también `ItemId`, `PieceKind` y `Tier`: `game` los importa de ahí). `str≤N` cuenta `.length`; viaja como u16 de bytes + UTF-8. Las listas llevan u16 de cantidad, con tope 1024 (jugadores: 250). `encode` recibe y `decode` devuelve metros y radianes también en `Snapshot`; la cuantización es interna. `encode` lanza `RangeError` si un valor no entra.
 
-`time` es siempre ms del servidor desde que arrancó (u32). `pos` = 3×f32. `angle` = f32.
+`time` es siempre ms del servidor desde que arrancó (u32): a los 49,7 días da la vuelta, así que se compara con resta de 32 bits (`unwrapTime` en el cliente, `lagOf` en el servidor), nunca con `<`. `pos` = 3×f32. `angle` = f32.
 
 El cliente abre el WebSocket en `ws://<host>/ws`; el servidor lo acepta en cualquier ruta. `Hurt.fromYaw` es el yaw del mundo hacia donde está el que pegó.
 
@@ -211,7 +213,7 @@ interface EntityHost { scene; camera; quality; add(object): void; remove(object)
 - Niebla, sol, sombras en cascada y luz ambiente llegan solos a cualquier material de la escena (se cambian los trozos de shader de Three.js en `render/world/atmosphere.ts`). Las entidades no crean `DirectionalLight` propias: todas las que haya se tratan como cascadas del sol.
 - `stats().marks`: ms desde `init` hasta `world`, `island` (relieve de toda la isla), `sector` (el propio) y `playable`.
 - Los recursos se piden por ruta relativa (`manifest.json`, `terrain/…`, `models/…`, `icons/…`): Vite copia `assets/` a la raíz del cliente. Si faltan, el mundo se ve con formas y colores generados.
-- `/?volar=1&semilla=…&mapa=4096|8192` vuela sin servidor; `&correr=<metros>` corre solo a 5,8 m/s; `&calidad=`, `&hora=`, `&fov=` y `&limpio=1` ajustan. `bun client/scripts/medir.ts` lo mide y saca capturas.
+- `/?volar=1&semilla=…&mapa=4096|8192` vuela sin servidor; `&correr=<metros>` corre solo a 5,8 m/s; `&calidad=`, `&hora=`, `&fov=` y `&limpio=1` ajustan. `bun run medir` lo mide y saca capturas (`--capturas <carpeta>`).
 
 `window.__amon` expone (siempre) `stats()`, `net()` (bytes `received` y `sent`, `rtt`, `online`, entradas sin confirmar, última corrección en metros), `marks` (`enter`, `world`, `sector`, `playable`, en ms de `performance.now()`) y `player()`; lo usan las pruebas y las mediciones. Antes de entrar a una partida devuelven `null`.
 

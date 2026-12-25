@@ -143,6 +143,20 @@ describe('disparos', () => {
     expect(attempt(400)).toBe(100)
   })
 
+  test('pasados los 49,7 días la hora da la vuelta y no se rebobina de más', () => {
+    const { h, a, b } = duel()
+    h.now += 2 ** 32
+    h.run(500)
+    expect(h.game.core.time).toBeGreaterThan(2 ** 32)
+    // Beto se corrió recién y Ana ya lo ve en el lugar nuevo.
+    b.player.state.x += 3
+    h.run(TICK)
+    a.input(Button.Aim)
+    shootAt(a, b)
+    h.run(300)
+    expect(b.player.hp).toBe(65)
+  })
+
   test('con PvP apagado la bala pega y no lastima', () => {
     const { h, a, b } = duel({ pvp: false })
     shootAt(a, b)

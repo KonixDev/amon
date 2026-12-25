@@ -10,6 +10,7 @@ import type { ServerMessage } from '@amon/shared/protocol'
 import { eyeHeight } from '@amon/shared/sim'
 import { Connection } from '../net/connection.ts'
 import type { Credentials, Welcome } from '../net/connection.ts'
+import { unwrapTime } from '../net/clock.ts'
 import { createRenderer } from '../render/api.ts'
 import type { GameRenderer, Quality, RenderStats } from '../render/api.ts'
 import { createEntities } from '../render/entities/api.ts'
@@ -25,7 +26,6 @@ import { Projectiles } from './projectiles.ts'
 import { Sounds } from './sounds.ts'
 import type { SoundName } from './sounds.ts'
 import type { UiStore } from './state.ts'
-import { unstickShaders } from './shaders.ts'
 import { ClientWorld } from './world.ts'
 
 const FOV = 75
@@ -67,7 +67,7 @@ export class GameSession {
   private shotId = 1
   private dead = false
   private sawDead = false
-  /** Hora del último estado: uno más viejo no puede matar ni revivir a nadie. */
+  /** Hora del último estado, sin la vuelta del u32: uno más viejo no puede matar ni revivir a nadie. */
   private stateTime = 0
   private running = false
   private disposed = false
@@ -133,7 +133,7 @@ export class GameSession {
     this.shotId = 1
     this.dead = false
     this.sawDead = false
-    this.stateTime = 0
+    this.stateTime = m.time
     this.selectedAt = -Infinity
     this.remotes.clear()
     this.bags.clear()
@@ -178,19 +178,14 @@ export class GameSession {
     for (const p of this.world.allPieces()) entities.setPiece(p.id, p.piece, p.pos.x, p.pos.y, p.pos.z, p.yaw)
     for (const [id, bag] of this.bags) entities.setBag(id, bag.x, bag.y, bag.z)
     const started = performance.now()
-    let restore = (): void => {}
     try {
-      const loading = renderer.init(canvas, { seed: m.seed, size: m.size }, this.options.quality, (step, fraction) => {
+      await renderer.init(canvas, { seed: m.seed, size: m.size }, this.options.quality, (step, fraction) => {
         if (!this.disposed && this.renderer === renderer) this.ui.set({ step, fraction })
       })
-      restore = unstickShaders(canvas)
-      await loading
     } catch (error) {
       console.error(error)
       if (!this.disposed) this.end({ type: 'webgl' })
       return
-    } finally {
-      restore()
     }
     if (this.disposed || this.renderer !== renderer) return
     const { marks } = renderer.stats()
@@ -217,11 +212,12 @@ export class GameSession {
     const now = performance.now()
     switch (m.type) {
       case 'Snapshot': {
-        if (m.time < this.stateTime) return
-        this.stateTime = m.time
+        const time = unwrapTime(this.stateTime, m.time)
+        if (time < this.stateTime) return
+        this.stateTime = time
         this.updateSelf(m)
         for (const p of m.players) {
-          if (p.id !== this.playerId) this.remote(p.id).buffer.push(m.time, p)
+          if (p.id !== this.playerId) this.remote(p.id).buffer.push(time, p)
         }
         return
       }

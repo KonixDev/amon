@@ -46,7 +46,9 @@ export function applyFire(core: Core, player: Player, result: FireResult): Actio
 
 /** Cuánto hay que rebobinar para ver lo que veía el jugador: nunca más de `REWIND_MAX_MS` ni hacia adelante. */
 function lagOf(core: Core, seenAt: number): number {
-  return Math.max(0, Math.min(REWIND_MAX_MS, core.time - seenAt))
+  // `seenAt` viaja en u32 y da la vuelta a los 49,7 días: la resta se hace en 32 bits.
+  const whole = Math.floor(core.time)
+  return Math.max(0, Math.min(REWIND_MAX_MS, ((whole - seenAt) | 0) + core.time - whole))
 }
 
 /** Prueba `ray` contra los jugadores vivos en `time`. `hit` ya trae lo del mundo. */

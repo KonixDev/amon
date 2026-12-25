@@ -1,9 +1,10 @@
 import { describe, expect, test } from 'bun:test'
-import { JobQueue, MAX_ATTEMPTS } from '../src/render/world/jobs.ts'
+import { JobQueue, MAX_ATTEMPTS, loadFailed } from '../src/render/world/jobs.ts'
 import type { Job } from '../src/render/world/jobs.ts'
 import { TileTree, ringLevels, squareDistance } from '../src/render/world/rings.ts'
 import type { TileNode } from '../src/render/world/rings.ts'
 import { Uploads } from '../src/render/world/uploads.ts'
+import { finishesWithin } from '../src/render/world/wait.ts'
 
 describe('anillos', () => {
   const area = (nodes: readonly TileNode<string>[]): number => nodes.reduce((sum, n) => sum + ringLevels(1)[n.level]!.size ** 2, 0)
@@ -88,6 +89,18 @@ describe('cola de trabajos', () => {
     expect(queue.stuck).toBe(true)
   })
 
+  test('un trabajo agotado corta la carga solo si no alcanza para jugar y no queda nada en camino', () => {
+    const queue = new JobQueue<string>([{ post: () => {} }])
+    for (let id = 1; id <= MAX_ATTEMPTS; id++) {
+      queue.replace([job('pasto', 1)])
+      queue.fail(id)
+    }
+    expect(queue.stuck).toBe(true)
+    expect(loadFailed(true, true, queue.stuck)).toBe(false)
+    expect(loadFailed(false, false, queue.stuck)).toBe(false)
+    expect(loadFailed(false, true, queue.stuck)).toBe(true)
+  })
+
   test('un Worker caído devuelve lo que tenía y no recibe nada más', () => {
     const sent: string[] = []
     const queue = new JobQueue<string>([{ post: (m) => sent.push(`A${m}`) }, { post: (m) => sent.push(`B${m}`) }])
@@ -134,5 +147,13 @@ describe('subidas', () => {
     uploads.run(3, () => clock)
     expect(uploads.size).toBe(1)
     expect(uploads.peakMs).toBe(20)
+  })
+})
+
+describe('espera con límite', () => {
+  test('lo que no termina nunca no frena; lo que falla avisa', async () => {
+    expect(await finishesWithin(Promise.resolve('listo'), 1000)).toBe(true)
+    expect(await finishesWithin(new Promise(() => {}), 10)).toBe(false)
+    expect(finishesWithin(Promise.reject(new Error('roto')), 1000)).rejects.toThrow('roto')
   })
 })

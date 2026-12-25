@@ -100,3 +100,11 @@ export class JobQueue<Req> {
     }
   }
 }
+
+/**
+ * ¿Hay que cortar la carga? Solo si no alcanza para jugar y ya no queda nada por llegar: un trabajo no
+ * esencial (pasto, profundidad del mar) que agotó sus intentos no puede frenar la entrada.
+ */
+export function loadFailed(ready: boolean, idle: boolean, stuck: boolean): boolean {
+  return !ready && idle && stuck
+}

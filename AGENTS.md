@@ -24,4 +24,5 @@
 - `bun run typecheck`, `bun test`, `bun run build`.
 - `bun run test:browser`: hash de 64 sectores en Chromium (antes, una vez, `bunx playwright install chromium`).
 - `bun start` y jugar: `http://localhost:28900/`. Ver el mapa de una semilla: `/?seed=7&size=4096`; volar: `/?volar=1`.
-- `bun client/scripts/partida.ts`: servidor real y tres Chrome (caminar, talar, construir, pelear, reconectar), con capturas en `/tmp/amon-shots`. Antes, `bun run build`.
+- `bun run e2e`: servidor real y dos Chrome (verse, talar, construir, pelear, bolsa, reinicios, clave, IP de la red), con capturas en `tools/e2e/salida/`. No corre en CI: si tocás cliente, servidor o protocolo, corrélo vos.
+- `bun run medir`: entrada y cuadros por segundo; solo, con la máquina tranquila.

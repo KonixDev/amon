@@ -1,6 +1,6 @@
 # AMON
 
-Supervivencia multijugador en primera persona, en un archipiélago frío del Atlántico Sur. En construcción: hay mundo determinista, reglas compartidas y servidor de juego; la página todavía muestra solo el mapa.
+Supervivencia multijugador en primera persona, en un archipiélago frío del Atlántico Sur. En construcción: se entra, se junta madera, se construye y se pelea; faltan la fabricación, los animales y los monumentos.
 
 ```sh
 bun install
@@ -28,5 +28,9 @@ Banderas: `--port --data --name --seed --size --day-length`. También `AMON_SEED
 | `bun run typecheck` | tipos |
 | `bun run build` | construye el cliente |
 | `bun run test:browser` | compara el mundo en Bun y en Chromium (una vez: `bunx playwright install chromium`) |
+| `bun run e2e` | servidor real y dos Chrome con perfiles separados: verse, talar, construir, pelear, morir, juntar la bolsa, reiniciar el servidor (cierre normal y `kill -9`), clave, servidor lleno y entrar por la IP de la red. Menos de un minuto; `bun run e2e puerta` corre una sola |
+| `bun run medir` | de «Entrar» a jugable y KB recibidos en 4096 y 8192, y cuadros por segundo corriendo. `--metros 2000` hace la corrida entera, unos 6 minutos |
+
+`e2e` y `medir` necesitan Google Chrome y una placa de video, así que se corren a mano y no en CI, donde no hay GPU. `medir` va solo: cualquier otra cosa andando ensucia el número. Dejan capturas y resultados en `tools/e2e/salida/` y `tools/medir/salida/` (fuera de git).
 
 Qué es el juego: [docs/DISENO.md](docs/DISENO.md). Contratos entre módulos: [docs/CONTRATOS.md](docs/CONTRATOS.md).

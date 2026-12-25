@@ -56,7 +56,7 @@ export class Client implements Connection {
   input(buttons = 0, yaw = 0, pitch = 0): void { this.say('Input', { seq: ++this.seq, buttons, yaw, pitch }) }
 
   /** Dispara hacia un punto desde los ojos (o desde `from`). */
-  fireAt(x: number, y: number, z: number, from = this.eyes, time = Math.floor(this.host.game.core.time)): void {
+  fireAt(x: number, y: number, z: number, from = this.eyes, time = Math.floor(this.host.game.core.time) >>> 0): void {
     const d = Math.hypot(x - from.x, y - from.y, z - from.z)
     const dir = { x: (x - from.x) / d, y: (y - from.y) / d, z: (z - from.z) / d }
     this.say('Fire', { shotId: ++this.shot, origin: from, dir, time })

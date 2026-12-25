@@ -6,7 +6,7 @@ import type { WorldReply, WorldRequest } from '../../workers/messages.ts'
 import type { EntityLayer, GameRenderer, NearProp, OnProgress, Quality, RenderStats } from '../api.ts'
 import type { SharedUniforms } from './atmosphere.ts'
 import { Grass } from './grass.ts'
-import { JobQueue } from './jobs.ts'
+import { JobQueue, loadFailed } from './jobs.ts'
 import type { Job } from './jobs.ts'
 import { loadModels } from './models.ts'
 import { TileTree, ringLevels, squareDistance } from './rings.ts'
@@ -17,6 +17,7 @@ import type { TileMesh } from './terrain.ts'
 import { createNoiseTexture, loadManifest, loadTerrainTextures } from './textures.ts'
 import { Uploads } from './uploads.ts'
 import { Vegetation } from './vegetation.ts'
+import { finishesWithin } from './wait.ts'
 import { Water } from './water.ts'
 
 const PIXELS: Record<Quality, { scale: number; max: number; texture: number; rings: number }> = {
@@ -31,6 +32,9 @@ const REPLAN_SECONDS = 0.4
 const URGENT = 80
 /** Turno de los impostores en la cola de subidas: después del suelo cercano y del pasto. */
 const BLOCK_PRIORITY = 400
+
+/** Lo que se espera a que los shaders se terminen solos antes de exigirlos. */
+const SHADERS_MS = 800
 
 type Node = TileNode<TileMesh>
 type Marks = RenderStats['marks']
@@ -130,8 +134,11 @@ export class WorldRenderer implements GameRenderer {
       if (this.marks.island === null && this.tree.roots.every((r) => r.mesh !== null)) this.mark('island')
       if (this.marks.sector === null && this.ownSectorReady()) this.mark('sector')
       onProgress('terrain', 0.55 + 0.3 * this.tree.roots.filter((r) => r.mesh !== null).length / this.tree.roots.length)
-      if (this.jobs.stuck) throw new Error('los Workers no pudieron armar el terreno')
-      return this.marks.island !== null && this.marks.sector !== null && this.nearReady()
+      const ready = this.marks.island !== null && this.marks.sector !== null && this.nearReady()
+      // Lo que ya llegó todavía puede estar subiendo o esperando el próximo repaso.
+      const idle = this.uploads.size === 0 && !this.replan
+      if (loadFailed(ready, idle, this.jobs.stuck)) throw new Error('los Workers no pudieron armar el terreno')
+      return ready
     })
     onProgress('shaders', 0.88)
     await this.entities?.init({
@@ -402,13 +409,21 @@ export class WorldRenderer implements GameRenderer {
     this.camera.updateMatrixWorld()
     this.sky.update(this.camera, this.yaw)
     this.vegetation.update(this.camera)
-    await this.renderer.compileAsync(this.scene, this.camera)
+    // Three.js solo pregunta si ya están, y Chrome a veces no los termina nunca si nadie le pide el resultado.
+    if (!await finishesWithin(this.renderer.compileAsync(this.scene, this.camera), SHADERS_MS)) this.finishShaders()
+    if (this.disposed) return
     for (let i = 0; i < 4; i++) {
       this.draw()
       await new Promise((resolve) => setTimeout(resolve, 0))
     }
     this.renderer.getContext().finish()
     this.uploads.resetPeak()
+  }
+
+  /** Pide el resultado de cada programa: obliga a terminarlo, y la espera de `compileAsync` también se cierra. */
+  private finishShaders(): void {
+    const gl = this.renderer.getContext()
+    for (const { program } of this.renderer.info.programs ?? []) gl.getProgramParameter(program as WebGLProgram, gl.LINK_STATUS)
   }
 
   setCamera(x: number, y: number, z: number, yaw: number, pitch: number, fovDeg: number): void {

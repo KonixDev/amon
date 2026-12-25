@@ -1,4 +1,5 @@
 import { beforeEach, expect, test } from 'bun:test'
+import { PerspectiveCamera } from 'three'
 import { createWorld, generateSector } from '@amon/shared/worldgen'
 import { createSkyTable } from '../src/render/world/sky.ts'
 import { createNoiseTexture } from '../src/render/world/textures.ts'
@@ -77,4 +78,25 @@ test('quitar un sector con la subida en cola no deja una malla huérfana ni usa 
   expect(vegetation.group.children.length).toBe(0)
   for (const step of again) step()
   expect(vegetation.group.children.length).toBe(1)
+})
+
+test('un bloque que llega tarde se ve aunque la cámara esté quieta', async () => {
+  await vegetation.loadImpostors(null, 1)
+  // Desde el aire, 400 m al sur de un bloque con árboles, mirando hacia él (-z).
+  let block = { sx: 0, sz: 0, count: -1 }
+  for (let sz = 10; sz < 20; sz += 2) for (let sx = 10; sx < 20; sx += 2) {
+    const { count } = generateSector(world, sx, sz).props
+    if (count > block.count) block = { sx, sz, count }
+  }
+  const camera = new PerspectiveCamera(75, 1, 0.2, 12_000)
+  camera.position.set((block.sx + 1) * 64 - SIZE / 2, 60, (block.sz + 1) * 64 - SIZE / 2 + 400)
+  camera.updateMatrixWorld()
+  for (let k = 0; k < 4; k++) add(block.sx + (k & 1), block.sz + (k >> 1))
+  vegetation.update(camera)
+  const steps = vegetation.blockSteps(block.sx, block.sz)
+  expect(steps.length).toBe(2)
+  vegetation.update(camera)
+  for (const step of steps) step()
+  vegetation.update(camera)
+  expect(vegetation.group.children.map((mesh) => mesh.visible)).toEqual([true])
 })

@@ -3,7 +3,7 @@ import { PROTOCOL_VERSION, WORLDGEN_VERSION } from '@amon/shared/config'
 import { RejectCode, decodeClient, encodeServer } from '@amon/shared/protocol'
 import type { ServerMessage } from '@amon/shared/protocol'
 import { parseHost } from '../src/net/address.ts'
-import { ServerClock } from '../src/net/clock.ts'
+import { ServerClock, unwrapTime } from '../src/net/clock.ts'
 import { Connection } from '../src/net/connection.ts'
 import type { ConnectionEvents } from '../src/net/connection.ts'
 import { tokenFor } from '../src/net/token.ts'
@@ -36,6 +36,26 @@ test('reloj: ignora un Pong imposible', () => {
   clock.pong(900, 99_999, 100)
   clock.pong(Number.NaN, 99_999, 100)
   expect(clock.now(100)).toBe(600)
+})
+
+test('reloj: a los 49,7 días la hora de 32 bits da la vuelta y el tiempo sigue para adelante', () => {
+  const lap = 2 ** 32
+  expect(unwrapTime(lap - 20, 30)).toBe(lap + 30)
+  expect(unwrapTime(lap + 30, lap - 20)).toBe(lap - 20)
+  expect(unwrapTime(3 * lap + 5, 55)).toBe(3 * lap + 55)
+  // Con el servidor prendido hace más de 24,8 días la resta pasa de 2^31.
+  expect(unwrapTime(3e9, 3e9 + 50)).toBe(3e9 + 50)
+
+  const clock = new ServerClock()
+  clock.seed(lap - 1000, 0)
+  let previous = -Infinity
+  for (let sentAt = 0; sentAt < 5000; sentAt += 500) {
+    clock.pong(sentAt, (lap - 1000 + sentAt + 20) % lap, sentAt + 40)
+    const now = clock.now(sentAt + 40)
+    expect(now).toBeGreaterThan(previous)
+    expect(Math.abs(now - (lap - 1000 + sentAt + 40))).toBeLessThan(25)
+    previous = now
+  }
 })
 
 test('token: distinto por servidor, estable y tolerante a un guardado roto', () => {
