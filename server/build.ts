@@ -5,17 +5,25 @@
  *
  * Pide el cliente ya construido (`bun run build`).
  */
-import { cpSync, existsSync, mkdirSync, rmSync } from 'node:fs'
+import { cpSync, existsSync, lstatSync, mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 
 const ROOT = join(import.meta.dir, '..')
-const BUILD_ARTIFACTS = ['amon-server', 'amon-server.exe', 'client'] as const
+const SERVER_BINARIES = ['amon-server', 'amon-server.exe'] as const
+const CLIENT_DIR = 'client'
 export const WINDOWS = 'bun-windows-x64'
 
-/** Borra solo lo que genera la compilación; conserva `data/` y cualquier otro archivo. */
+/** Borra los ejecutables previos y `client/`; conserva `data/` y rechaza borrar carpetas llamadas como un ejecutable. */
 export function clearBuild(outDir: string): void {
-  for (const name of BUILD_ARTIFACTS) rmSync(join(outDir, name), { recursive: true, force: true })
+  for (const name of SERVER_BINARIES) {
+    const target = join(outDir, name)
+    if (lstatSync(target, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error(`${target} es una carpeta y ahí tiene que ir el ejecutable; elegí otra carpeta en --out (por ejemplo, dist/amon-server).`)
+    }
+  }
+  for (const name of SERVER_BINARIES) rmSync(join(outDir, name), { force: true })
+  rmSync(join(outDir, CLIENT_DIR), { recursive: true, force: true })
 }
 
 export function hostTarget(): Bun.Build.CompileTarget {

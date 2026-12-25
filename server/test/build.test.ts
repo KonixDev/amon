@@ -32,3 +32,41 @@ test('clearBuild no falla si la carpeta de salida no existe', () => {
   expect(existsSync(missing)).toBe(false)
   expect(() => clearBuild(missing)).not.toThrow()
 })
+
+test('clearBuild falla y no borra nada si amon-server es una carpeta (por ejemplo --out en la carpeta padre)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'amon-parent-'))
+  try {
+    const serverDir = join(dir, 'amon-server')
+    mkdirSync(join(serverDir, 'data'), { recursive: true })
+    mkdirSync(join(dir, 'client'), { recursive: true })
+    writeFileSync(join(serverDir, 'data/mundo.db'), 'partida-intacta')
+    writeFileSync(join(dir, 'client/index.html'), '<h1>amon</h1>')
+    writeFileSync(join(dir, 'amon-server.exe'), 'bin-win')
+
+    expect(() => clearBuild(dir)).toThrow(serverDir)
+    expect(readFileSync(join(serverDir, 'data/mundo.db'), 'utf8')).toBe('partida-intacta')
+    expect(readFileSync(join(dir, 'client/index.html'), 'utf8')).toBe('<h1>amon</h1>')
+    expect(readFileSync(join(dir, 'amon-server.exe'), 'utf8')).toBe('bin-win')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('clearBuild falla y no borra nada si amon-server.exe es una carpeta', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'amon-parent-exe-'))
+  try {
+    const exeDir = join(dir, 'amon-server.exe')
+    mkdirSync(exeDir, { recursive: true })
+    mkdirSync(join(dir, 'client'), { recursive: true })
+    writeFileSync(join(exeDir, 'archivo.txt'), 'no-borrar')
+    writeFileSync(join(dir, 'client/index.html'), '<h1>amon</h1>')
+    writeFileSync(join(dir, 'amon-server'), 'bin-unix')
+
+    expect(() => clearBuild(dir)).toThrow(exeDir)
+    expect(readFileSync(join(exeDir, 'archivo.txt'), 'utf8')).toBe('no-borrar')
+    expect(readFileSync(join(dir, 'client/index.html'), 'utf8')).toBe('<h1>amon</h1>')
+    expect(readFileSync(join(dir, 'amon-server'), 'utf8')).toBe('bin-unix')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
