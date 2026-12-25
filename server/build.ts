@@ -14,7 +14,7 @@ const SERVER_BINARIES = ['amon-server', 'amon-server.exe'] as const
 const CLIENT_DIR = 'client'
 export const WINDOWS = 'bun-windows-x64'
 
-/** Borra los ejecutables previos y `client/`; conserva `data/` y rechaza borrar carpetas llamadas como un ejecutable. */
+/** Borra los ejecutables previos y `client/`; conserva `data/` y rechaza borrar carpetas llamadas como un ejecutable o el código fuente de `client/`. */
 export function clearBuild(outDir: string): void {
   for (const name of SERVER_BINARIES) {
     const target = join(outDir, name)
@@ -22,8 +22,12 @@ export function clearBuild(outDir: string): void {
       throw new Error(`${target} es una carpeta y ahí tiene que ir el ejecutable; elegí otra carpeta en --out (por ejemplo, dist/amon-server).`)
     }
   }
+  const clientDir = join(outDir, CLIENT_DIR)
+  if (existsSync(join(clientDir, 'package.json'))) {
+    throw new Error(`${clientDir} es el código del cliente y no una compilación; elegí otra carpeta en --out (por ejemplo, dist/amon-server).`)
+  }
   for (const name of SERVER_BINARIES) rmSync(join(outDir, name), { force: true })
-  rmSync(join(outDir, CLIENT_DIR), { recursive: true, force: true })
+  rmSync(clientDir, { recursive: true, force: true })
 }
 
 export function hostTarget(): Bun.Build.CompileTarget {

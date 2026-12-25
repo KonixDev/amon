@@ -70,3 +70,21 @@ test('clearBuild falla y no borra nada si amon-server.exe es una carpeta', () =>
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('clearBuild falla y no borra nada si client/ contiene package.json (código fuente del cliente)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'amon-repo-root-'))
+  try {
+    const clientDir = join(dir, 'client')
+    mkdirSync(join(clientDir, 'src'), { recursive: true })
+    writeFileSync(join(clientDir, 'package.json'), '{"name":"@amon/client"}')
+    writeFileSync(join(clientDir, 'src/main.ts'), 'export const app = 1')
+    writeFileSync(join(dir, 'amon-server.exe'), 'bin-win')
+
+    expect(() => clearBuild(dir)).toThrow(clientDir)
+    expect(readFileSync(join(clientDir, 'package.json'), 'utf8')).toBe('{"name":"@amon/client"}')
+    expect(readFileSync(join(clientDir, 'src/main.ts'), 'utf8')).toBe('export const app = 1')
+    expect(readFileSync(join(dir, 'amon-server.exe'), 'utf8')).toBe('bin-win')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
