@@ -1,6 +1,6 @@
 /** Lo que vive en el mundo y se mueve o aparece: jugadores, bolsas y proyectiles. */
 import { createFireState } from '@amon/shared/game'
-import type { FireState, Inventory, RangedDef } from '@amon/shared/game'
+import type { CraftQueue, FireState, Inventory, RangedDef } from '@amon/shared/game'
 import { EntityKind, ItemId } from '@amon/shared/protocol'
 import { createPlayerState } from '@amon/shared/sim'
 import type { PlayerPose, PlayerState, ProjectileState } from '@amon/shared/sim'
@@ -52,6 +52,9 @@ export class History {
   }
 }
 
+/** Lo que se le manda a un jugador recién cuando cambia, en este orden, al final del paso. */
+export type Notice = 'Inventory' | 'Blueprints' | 'CraftQueue' | 'Beds' | 'Container'
+
 export interface Player {
   readonly kind: typeof EntityKind.Player
   readonly id: number
@@ -73,7 +76,13 @@ export interface Player {
   healItem: ItemId
   /** Hora de la última entrada: sin entradas, el cuerpo igual cae. */
   lastInputAt: number
-  inventoryChanged: boolean
+  /** Lo que ya sabe fabricar, sin lo de fábrica. */
+  learned: readonly ItemId[]
+  craft: CraftQueue
+  /** Contenedor abierto: id de la pieza. */
+  open: number | null
+  /** Lo que cambió y todavía no se le mandó. */
+  readonly stale: Set<Notice>
 }
 
 export interface Bag extends SavedBag {
@@ -99,7 +108,7 @@ export function createPlayer(
     kind: EntityKind.Player, id, identity, name, session: null,
     state: createPlayerState(at.x, at.y, at.z), yaw: at.yaw, pitch: 0, buttons: 0, hp: 100, dead: false,
     inventory, fire: createFireState(inventory, selected, now), history: new History(), healAt: null,
-    healItem: ItemId.None, lastInputAt: now, inventoryChanged: true,
+    healItem: ItemId.None, lastInputAt: now, learned: [], craft: [], open: null, stale: new Set(),
   }
 }
 

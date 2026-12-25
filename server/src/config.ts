@@ -25,6 +25,8 @@ export interface ServerConfig {
   dayLength: number
   /** Equipo con el que se entra: `prueba` trae armas y materiales, para herramientas y tests. */
   kit: KitName
+  /** Lo construido se mantiene con materiales o se desgasta. Se guarda; las reglas llegan con el armario. */
+  upkeep: boolean
   /** Pobladores simulados. Se guarda, pero recién funciona en la etapa 3. */
   bots: number
   /** Identidades (se ven en la consola cuando alguien entra). */
@@ -43,7 +45,8 @@ export const EXIT_PORT_BUSY = 3
 export function defaultConfig(seed: number): ServerConfig {
   return {
     name: `Servidor de ${GAME_NAME}`, host: '0.0.0.0', port: DEFAULT_PORT, maxPlayers: 50, seed,
-    size: DEFAULT_WORLD_SIZE, password: '', pvp: true, gatherRate: 1, dayLength: 60, kit: 'normal', bots: 0, admins: [],
+    size: DEFAULT_WORLD_SIZE, password: '', pvp: true, gatherRate: 1, dayLength: 60, kit: 'normal', upkeep: true,
+    bots: 0, admins: [],
   }
 }
 
@@ -53,6 +56,11 @@ function number(value: unknown, label: string, min: number, max: number, whole: 
     throw new ConfigError(`${label} tiene que ser un ${whole ? 'entero' : 'número'} entre ${min} y ${max}`)
   }
   return n
+}
+
+function flag(value: unknown, label: string): boolean {
+  if (typeof value !== 'boolean') throw new ConfigError(`${label} tiene que ser true o false`)
+  return value
 }
 
 function text(value: unknown, label: string, min: number, max: number): string {
@@ -81,10 +89,8 @@ export function mergeConfig(base: ServerConfig, values: Values, label: (key: str
         break
       }
       case 'password': out.password = text(value, where, 0, MAX_PASSWORD); break
-      case 'pvp':
-        if (typeof value !== 'boolean') throw new ConfigError(`${where} tiene que ser true o false`)
-        out.pvp = value
-        break
+      case 'pvp': out.pvp = flag(value, where); break
+      case 'upkeep': out.upkeep = flag(value, where); break
       case 'gatherRate': out.gatherRate = number(value, where, 0.1, 100, false); break
       case 'dayLength': out.dayLength = number(value, where, 1, 1440, false); break
       case 'kit': {

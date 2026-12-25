@@ -31,7 +31,7 @@ describe('partida guardada', () => {
     a.player.inventory = addItem(a.player.inventory, ItemId.Wood, 777).inventory
     a.player.hp = 42
     const piece = { id: h.game.core.newId(), piece: PieceKind.Wall, tier: Tier.Wood, pos: { x: FLAT.x, y: 1, z: FLAT.z }, yaw: 1, hp: 99, owner: a.player.id, state: 0 }
-    h.game.core.addPiece(piece)
+    const wall = h.game.core.addPiece(piece)
     h.game.core.dirtyPieces.change(piece.id)
     b.player.hp = 1
     a.select(4)
@@ -47,7 +47,7 @@ describe('partida guardada', () => {
     const reopened = new Store(dir, PARAMS)
     const again = new Harness({}, reopened)
     const { core } = again.game
-    expect([...core.pieces.values()]).toEqual([piece])
+    expect(core.pieces.get(piece.id)).toEqual(wall)
     expect([...core.entities.values()]).toEqual([bag!])
     const back = again.hello('Ana', 1)
     expect(back.last('Welcome')).toMatchObject({ playerId: saved.id })
@@ -129,6 +129,18 @@ describe('server.json', () => {
     const dir = tempDir()
     writeFileSync(join(dir, 'server.json'), text)
     expect(() => loadConfig(['--data', dir], {}, 'nada')).toThrow(message)
+  })
+
+  test('upkeep: prendido si nadie dice nada, se guarda y tiene que ser true o false', () => {
+    const dir = tempDir()
+    expect(loadConfig(['--data', dir], {}, 'nada').config.upkeep).toBe(true)
+    const file = join(dir, 'server.json')
+    const saved = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>
+    expect(saved['upkeep']).toBe(true)
+    writeFileSync(file, JSON.stringify({ ...saved, upkeep: false }))
+    expect(loadConfig(['--data', dir], {}, 'nada').config.upkeep).toBe(false)
+    writeFileSync(file, JSON.stringify({ ...saved, upkeep: 'no' }))
+    expect(() => loadConfig(['--data', dir], {}, 'nada')).toThrow('«upkeep»')
   })
 
   test('equipo inicial: normal si nadie dice nada; --kit y AMON_KIT lo cambian y queda', () => {
@@ -228,7 +240,7 @@ test('proceso real: guardar, matar con kill -9 y reabrir con la construcción en
     c.send({
       type: 'Build', piece: PieceKind.Foundation, targetId: 0, socket: 0, yaw: 0, pos: { ...pos, z: pos.z - 4 },
     })
-    const [base] = (await c.next('BuildAdd')).pieces
+    const [base] = (await c.next('BuildAdd', (m) => m.pieces[0].piece === PieceKind.Foundation)).pieces
     c.send({ type: 'Build', piece: PieceKind.Wall, targetId: base.id, socket: 0, yaw: 0, pos: base.pos })
     const [wall] = (await c.next('BuildAdd', (m) => m.pieces[0].piece === PieceKind.Wall)).pieces
     first.type('save')

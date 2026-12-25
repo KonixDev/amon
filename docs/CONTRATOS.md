@@ -144,7 +144,7 @@ Los proyectiles viajan por `EntityEnter`/`EntityLeave`; el cliente los simula co
 - **Sin entradas** por 0,5 s el servidor mueve el cuerpo con los botones sueltos (cae y frena).
 - **Ritmos** por segundo (ráfaga): `Input` 30 (6), `Fire` 12 (12), `Swing` 5 (5), `Reload` 5 (5), `SelectSlot` 15 (15), `MoveItem` 20 (30), `Build` 6 (10), `Interact` 6 (6), `Chat` 1 (4), `Respawn` 2 (2), `Ping` 5 (10), `UseItem` 5 (5). Más de 200 mensajes por segundo (ráfaga 400) o 10 mensajes rotos cortan la conexión.
 - **Contrapresión:** con más de 64 KB sin salir se saltean estados; a los 10 s o a los 2 MB se corta.
-- **Etapa 2, por fases:** mientras una acción de 14 a 24 no tenga sus reglas, el servidor contesta `Invalid` (`Dead` si está muerto, salvo `RespawnAt`) y no cambia nada; `state` viaja en 0.
+- **Etapa 2, por fases:** mientras una acción de 14 a 24 no tenga sus reglas, el servidor contesta `Invalid` (`Dead` si está muerto, salvo `RespawnAt`) y no cambia nada. Faltan `Upgrade`, `Repair`, `Demolish`, `RespawnAt`, poner explosivos y, de `Use`, armario y cerraduras (3 a 8 y 10).
 - **`GET /info`:** `game, version, protocol, worldgen, name, players, maxPlayers, seed, size, password, pvp` y `step {avgMs, p95Ms, maxMs, skipped}` de los últimos 30 s.
 
 ### Servidor como proceso
@@ -309,6 +309,10 @@ Servidor → cliente
 | 89 | Claim | state u8, upkeepSec u32 (lo que dura el mantenimiento; 0 si no es propio) |
 | 90 | Beds | beds lista (≤ 8) {pieceId u32, pos, readyInMs u32} |
 
+**`Use`:** a 3 m como mucho (`TooFar`), medidos a lo más cercano de la pieza, y viendo su centro o su parte de arriba sin otra pieza en el medio (`Obstructed`); una acción que la pieza no tiene es `Invalid`. `Toggle` de fogata, horno o reciclador sin nada que quemar o reciclar, `NoResources`. `PickUp`: `NotAuthorized` si no es de quien la puso (los autorizados llegan con el armario), `NotEmpty`, `NoSpace`. La novena `SleepingBag`, `NoSpace`.
+**`Transfer`** sin un contenedor abierto y **`CloseContainer`** sin nada que cerrar, `Invalid`. `Container`, `CraftQueue`, `Blueprints` y `Beds` salen al final del paso, después del `ActionResult`, y una sola vez aunque haya varios cambios. `CraftQueue` va al encolar, al cancelar y cada vez que sale algo: entre medio, el cliente descuenta solo.
+**`DropItem`** deja una bolsa a los pies; si a 1,5 m ya hay una suya (mismo nombre), se suma a esa y vuelve a durar 20 minutos. Lo mismo lo fabricado que no entra. Lo que se rompe o cae con cosas adentro deja una bolsa sin nombre.
+
 `Welcome` va seguido de `Inventory`, `Blueprints`, `CraftQueue` y `Beds`. `Claim` va al cambiar. `Beds` también al morir y al cambiar. `Container` va al abrir y ante cada cambio, a todos los que lo tengan abierto (varios a la vez se puede). El servidor cierra a más de 3,5 m. Nunca viajan códigos ni quién está autorizado.
 
 ## 12. Objetos (`ITEMS`: categoría, pila)
@@ -355,6 +359,7 @@ ExplosiveCharge 1 · 200 Gunpowder 100 Metal 50 Scrap · 30 · 3 · 300
 **Contenedores:** SmallBox 12, LargeBox 30, ToolCupboard 24, Campfire 4, Furnace 6, Recycler 12 (0–5 entrada, 6–11 salida), ScrapCrate 6. El inventario propio sigue en 30.
 **Reciclador:** encendido, cada 5 s toma 1 unidad de la primera entrada con receta y devuelve la mitad del costo más chatarra: 3 si es de nivel 1, 8 de nivel 2, 20 de nivel 3, 0 de nivel 0. Las dos cosas se dividen por lo que rinde la receta, hacia abajo (una Ammo9mm no da chatarra). Las balas cargadas de un arma también salen. No recicla recursos. Sin lugar en la salida, o sin nada para reciclar, se apaga.
 **De dónde sale la chatarra en esta etapa:** en cada sitio de `sitesOf` el servidor pone 3 `ScrapCrate` (20–40 Scrap y a veces Cloth o Metal; se vuelve a llenar a los 10 minutos de vaciarse, sin nadie a 20 m) y en MeatPlant, Quarry y RadarBase, un `Recycler`. La etapa 3 los reemplaza por monumentos.
+El lugar sale de la semilla (en seco, a nivel, sin árboles, rocas ni construcciones encima) y se guardan como cualquier pieza, con `owner` 0: no se rompen ni se levantan. Fogata, horno y reciclador cuentan sus segundos desde que se prenden, con la hora del mundo; eso se guarda, así que un reinicio no regala ni quita un ciclo.
 
 ## 14. Construcción
 Se construye con BuildingPlan en la mano, siempre en Twig (la puerta, en Wood). El martillo mejora, repara y demuele. Mejorar va a cualquier nivel superior pagando el costo entero del nuevo.
@@ -382,4 +387,4 @@ Colocables, ancho × alto × fondo, con `pos` en el centro de la base: SmallBox 
 `kit: "normal"`, el de siempre: Rock, Torch y 1 Bandage. El de la etapa 1 queda como `kit: "prueba"` en `server.json` (`--kit prueba`, `AMON_KIT=prueba`), más 1000 Wood, 1000 Stone, 1000 Metal, 500 Scrap, 200 Cloth, Hammer, mesa 1 y armario: lo usan `tools/e2e`, `tools/bots` y los tests. El programa nunca lo pide.
 
 ## 16. Guardado (migración 2)
-`pieces` suma `state`, `placed_at`, `items` (JSON como el inventario) y `extra` (JSON: código, recordados, autorizados, hora de disponibilidad, fracción de gasto). `players` suma `blueprints`. Una partida de la etapa 1 abre y conserva todo: sus piezas ya son Wood.
+`pieces` suma `state`, `placed_at`, `items` (JSON como el inventario) y `extra` (JSON: código, recordados, autorizados, hora de disponibilidad, fracción de gasto). `players` suma `blueprints`. Una partida de la etapa 1 abre y conserva todo: sus piezas ya son Wood, y se le suman las cajas y recicladores de los sitios. `items` va vacío en lo que no guarda nada. Hoy `extra` tiene `litAt` y `ranMs` (máquina encendida), `refillAt` (caja vacía) y `spot` (qué lugar de qué sitio ocupa: así no se duplican). Si cambia `WORLDGEN_VERSION`, las piezas del mundo se vuelven a poner. Lo pagado y no fabricado se guarda como si se cancelara la cola.

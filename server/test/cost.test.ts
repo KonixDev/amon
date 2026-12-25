@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test'
-import { Button } from '@amon/shared/protocol'
+import { addItem, countItem, createContainer } from '@amon/shared/game'
+import { Button, ItemId, PieceKind, PieceState, Tier, UseAction } from '@amon/shared/protocol'
 import type { Client } from './harness.ts'
-import { Harness, TICK } from './harness.ts'
+import { FLAT, Harness, TICK } from './harness.ts'
 
 test('20 jugadores juntos, corriendo y disparando: el paso entra sobrado en 33 ms', () => {
   const h = new Harness({ pvp: false })
@@ -38,4 +39,26 @@ test('nadie paga la entrada de otro: 20 que entran a la vez en lugares distintos
   console.log(`paso con 20 entradas a la vez: ${JSON.stringify(stats)}`)
   expect(h.game.core.terrain.pending).toBe(0)
   expect(stats.p95Ms).toBeLessThan(TICK / 2)
+})
+
+test('200 hornos prendidos, diez abiertos: casi no se notan en el paso', () => {
+  const h = new Harness()
+  const { core } = h.game
+  const clients = Array.from({ length: 10 }, (_, i) => h.join(`J${i}`, i + 1, i * 2 - 9, 1.6))
+  const ovens = Array.from({ length: 200 }, (_, i) => {
+    const [x, z] = [FLAT.x + (i % 20) * 1.5 - 14, FLAT.z - Math.floor(i / 20) * 1.5]
+    const items = [[ItemId.Wood, 1000], [ItemId.MetalOre, 1000], [ItemId.Sulfur, 1000]] as const
+    return core.addPiece({
+      id: core.newId(), piece: PieceKind.Furnace, tier: Tier.Wood, pos: { x, y: core.terrain.ground(x, z)!, z }, yaw: 0, hp: 300,
+      owner: 0, state: PieceState.On, extra: { litAt: core.worldMs + i * 5, ranMs: 0 },
+      items: items.reduce((all, [item, count]) => addItem(all, item, count).inventory, createContainer(PieceKind.Furnace)!),
+    })
+  })
+  for (const [i, c] of clients.entries()) c.use(ovens[i], UseAction.Open)
+  h.run(35_000, () => { for (const c of clients) c.clear() })
+  const stats = h.game.stats()
+  console.log(`paso con 200 hornos prendidos y 10 jugadores: ${JSON.stringify(stats)}`)
+  expect(core.lit.size).toBe(200)
+  expect(countItem(ovens[0].items!, ItemId.Metal)).toBe(17)
+  expect(stats.p95Ms).toBeLessThan(TICK / 4)
 })

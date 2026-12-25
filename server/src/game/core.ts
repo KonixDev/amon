@@ -1,11 +1,12 @@
 /** Estado del mundo y formas de avisarlo. Las reglas (combate, recursos, construcción) trabajan sobre esto. */
 import { RADIUS_BUILDINGS, RADIUS_ENTITIES } from '@amon/shared/config'
-import { Structures } from '@amon/shared/game'
+import { Structures, createContainer } from '@amon/shared/game'
 import type { Inventory, KitName } from '@amon/shared/game'
-import { ChatKind, EntityKind, PieceKind, encodeServer } from '@amon/shared/protocol'
+import { ChatKind, EntityKind, PieceKind, PieceState, encodeServer } from '@amon/shared/protocol'
 import type { BuildPiece, ServerMessage } from '@amon/shared/protocol'
 import type { World } from '@amon/shared/worldgen'
-import type { SavedResource } from '../store.ts'
+import type { SavedPiece, SavedResource } from '../store.ts'
+import { leaveBag } from './bags.ts'
 import { itemOf, positionOf, velocityOf } from './entities.ts'
 import type { Entity, Player, Projectile } from './entities.ts'
 import { Grid } from './grid.ts'
@@ -41,6 +42,9 @@ export interface Rules {
   kit: KitName
 }
 
+/** Lo que gasta o transforma algo mientras está encendido. El farol no: alumbra y nada más. */
+const MACHINES: readonly PieceKind[] = [PieceKind.Campfire, PieceKind.Furnace, PieceKind.Recycler]
+
 export class Core {
   readonly terrain: Terrain
   readonly rules: Rules
@@ -58,8 +62,12 @@ export class Core {
   readonly entities = new Map<number, Entity>()
   readonly entityGrid = new Grid<Entity>(128)
   readonly projectiles = new Set<Projectile>()
-  readonly pieces = new Map<number, BuildPiece>()
-  readonly pieceGrid = new Grid<BuildPiece>(64)
+  readonly pieces = new Map<number, SavedPiece>()
+  readonly pieceGrid = new Grid<SavedPiece>(64)
+  /** Máquinas encendidas: las únicas que se miran en cada paso. */
+  readonly lit = new Set<SavedPiece>()
+  /** Cajas de chatarra del mundo. */
+  readonly crates = new Set<SavedPiece>()
   /** Qué sostiene a cada pieza. */
   readonly structures = new Structures()
   readonly resources = new Map<number, SavedResource>()
@@ -113,7 +121,7 @@ export class Core {
   setInventory(player: Player, inventory: Inventory): void {
     if (inventory === player.inventory) return
     player.inventory = inventory
-    player.inventoryChanged = true
+    player.stale.add('Inventory')
   }
 
   /** Suma la entidad y se la muestra ya mismo a quien esté cerca. */
@@ -153,7 +161,9 @@ export class Core {
     }
   }
 
-  addPiece(piece: BuildPiece): void {
+  /** Lo que no venga se completa como recién puesta y vacía. */
+  addPiece(placed: BuildPiece & Partial<SavedPiece>): SavedPiece {
+    const piece: SavedPiece = { placedAt: this.worldMs, items: createContainer(placed.piece), extra: {}, ...placed }
     this.pieces.set(piece.id, piece)
     this.pieceGrid.place(piece.id, piece, piece.pos.x, piece.pos.z)
     this.terrain.addPiece(piece)
@@ -163,30 +173,73 @@ export class Core {
       player.session.pieces.add(piece.id)
       this.send(player, { type: 'BuildAdd', pieces: [piece] })
     }
+    if (piece.piece === PieceKind.ScrapCrate) this.crates.add(piece)
+    this.watch(piece)
+    this.tellBeds(piece)
+    return piece
   }
 
-  updatePiece(piece: BuildPiece): void {
+  private watch(piece: SavedPiece): void {
+    if ((piece.state & PieceState.On) !== 0 && MACHINES.includes(piece.piece)) this.lit.add(piece)
+    else this.lit.delete(piece)
+  }
+
+  private tellBeds({ piece, owner }: SavedPiece): void {
+    if (piece === PieceKind.SleepingBag) this.players.get(owner)?.stale.add('Beds')
+  }
+
+  /** Cambió la vida, el nivel o el estado. */
+  updatePiece(piece: SavedPiece): void {
+    this.watch(piece)
     const { id, hp, tier, state } = piece
     if (piece.piece === PieceKind.Door) this.terrain.addPiece(piece)
     this.dirtyPieces.change(id)
     this.tellPiece(id, { type: 'BuildUpdate', id, hp, tier, state })
+    this.refreshContainer(id)
   }
 
-  /** Saca una pieza y todo lo que se sostenía en ella. */
+  /** Cambió lo que hay adentro. */
+  setItems(piece: SavedPiece, items: Inventory): void {
+    if (items === piece.items) return
+    piece.items = items
+    this.dirtyPieces.change(piece.id)
+    this.refreshContainer(piece.id)
+  }
+
+  /** A todos los que lo tengan abierto, una vez por paso. */
+  private refreshContainer(id: number): void {
+    for (const player of this.players.values()) if (player.open === id) player.stale.add('Container')
+  }
+
+  closeContainer(player: Player): void {
+    if (player.open === null) return
+    player.open = null
+    player.stale.delete('Container')
+    this.send(player, { type: 'ContainerClosed' })
+  }
+
+  /** Saca una pieza y todo lo que se sostenía en ella. Lo que tenían adentro queda en bolsas. */
   removePiece(id: number): void {
     const fallen = this.structures.remove([id])
     this.structures.remove(fallen)
-    this.dropPiece(id)
-    for (const other of fallen) this.dropPiece(other)
+    const gone = [id, ...fallen].flatMap((other) => this.pieces.get(other) ?? [])
+    for (const piece of gone) this.dropPiece(piece)
+    // Recién con todo afuera se sabe hasta dónde cae cada bolsa.
+    for (const { items, pos } of gone) if (items) leaveBag(this, pos, '', items)
   }
 
-  private dropPiece(id: number): void {
+  private dropPiece(piece: SavedPiece): void {
+    const { id } = piece
+    this.lit.delete(piece)
+    this.crates.delete(piece)
+    for (const player of this.players.values()) if (player.open === id) this.closeContainer(player)
     this.pieces.delete(id)
     this.pieceGrid.remove(id)
     this.terrain.removePiece(id)
     this.dirtyPieces.remove(id)
     this.tellPiece(id, { type: 'BuildRemove', id })
     for (const session of this.sessions) session.pieces.delete(id)
+    this.tellBeds(piece)
   }
 
   private tellPiece(id: number, message: ServerMessage): void {

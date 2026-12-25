@@ -1,7 +1,7 @@
 /** Árboles, rocas, minerales y arbustos: juntar, agotarse y volver. */
 import { RADIUS_BUILDINGS } from '@amon/shared/config'
 import {
-  RESOURCES, RESOURCE_RESPAWN_MAX_MS, RESOURCE_RESPAWN_MIN_MS, addItem, gatherHit, resourceHpByte,
+  PIECES, RESOURCES, RESOURCE_RESPAWN_MAX_MS, RESOURCE_RESPAWN_MIN_MS, addItem, gatherHit, resourceHpByte,
 } from '@amon/shared/game'
 import { ActionCode, ImpactKind } from '@amon/shared/protocol'
 import { PropKind } from '@amon/shared/worldgen'
@@ -85,8 +85,9 @@ export function regrow(core: Core): void {
 
 function isTaken(core: Core, x: number, z: number): boolean {
   let taken = false
-  core.pieceGrid.forEachNear(x, z, CLEAR_OF_PIECES, ({ pos }) => {
-    taken ||= Math.hypot(pos.x - x, pos.z - z) < CLEAR_OF_PIECES
+  core.pieceGrid.forEachNear(x, z, CLEAR_OF_PIECES, ({ piece, pos }) => {
+    // Lo de los sitios se puso donde no estorba a ningún recurso.
+    taken ||= PIECES[piece].group !== 'world' && Math.hypot(pos.x - x, pos.z - z) < CLEAR_OF_PIECES
   })
   for (const player of core.players.values()) taken ||= within(player, x, z, CLEAR_OF_PLAYERS)
   return taken

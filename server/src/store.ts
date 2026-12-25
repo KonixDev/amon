@@ -6,7 +6,7 @@ import { Database } from 'bun:sqlite'
 import { mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { WORLDGEN_VERSION } from '@amon/shared/config'
-import { ITEMS, createInventory } from '@amon/shared/game'
+import { ITEMS, PIECES, createContainer, createInventory, recipeOf } from '@amon/shared/game'
 import type { Inventory } from '@amon/shared/game'
 import { INVENTORY_SLOTS, ItemId, PieceKind, Tier } from '@amon/shared/protocol'
 import type { BuildPiece } from '@amon/shared/protocol'
@@ -25,6 +25,28 @@ export interface SavedPlayer {
   dead: boolean
   selected: number
   inventory: Inventory
+  /** Lo que aprendió a fabricar. */
+  blueprints?: readonly ItemId[]
+}
+
+/** Lo que solo tienen algunas piezas. Va como JSON: sumar un campo no pide otra migración. */
+export interface PieceExtra {
+  /** Máquina encendida: hora del mundo en que se prendió y cuánto de eso ya se procesó. */
+  litAt?: number
+  ranMs?: number
+  /** Caja de chatarra vacía: hora del mundo en que se vuelve a llenar. */
+  refillAt?: number
+  /** Pieza del mundo: qué lugar ocupa (ver `sites.ts`). */
+  spot?: number
+}
+
+/** Una pieza con lo que el servidor sabe de ella y nunca viaja en `BuildAdd`. */
+export interface SavedPiece extends BuildPiece {
+  /** Hora del mundo en que se puso. */
+  placedAt: number
+  /** Lo que tiene adentro; `null` si no es un contenedor. */
+  items: Inventory | null
+  extra: PieceExtra
 }
 
 export interface SavedBag {
@@ -58,7 +80,7 @@ export interface SavedWorld {
 export interface Changes {
   world: SavedWorld
   players: SavedPlayer[]
-  pieces: BuildPiece[]
+  pieces: SavedPiece[]
   removedPieces: number[]
   bags: SavedBag[]
   removedBags: number[]
@@ -68,6 +90,8 @@ export interface Changes {
 
 /** El problema es de la configuración o del archivo: se le muestra a la persona, sin traza. */
 export class StoreError extends Error {}
+
+const WORLD_PIECES = Object.values(PieceKind).filter((piece) => PIECES[piece].group === 'world')
 
 const MIGRATIONS: readonly string[] = [
   `CREATE TABLE meta (key TEXT PRIMARY KEY, value REAL NOT NULL) WITHOUT ROWID;
@@ -89,6 +113,11 @@ const MIGRATIONS: readonly string[] = [
      remaining INTEGER NOT NULL, respawn_at REAL NOT NULL
    );
    CREATE TABLE bans (identity TEXT PRIMARY KEY, name TEXT NOT NULL) WITHOUT ROWID;`,
+  `ALTER TABLE pieces ADD COLUMN state INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE pieces ADD COLUMN placed_at REAL NOT NULL DEFAULT 0;
+   ALTER TABLE pieces ADD COLUMN items TEXT NOT NULL DEFAULT '[]';
+   ALTER TABLE pieces ADD COLUMN extra TEXT NOT NULL DEFAULT '{}';
+   ALTER TABLE players ADD COLUMN blueprints TEXT NOT NULL DEFAULT '[]';`,
 ]
 
 /** Solo las casillas ocupadas: `[casilla, objeto, cantidad, extra]`. */
@@ -100,21 +129,36 @@ function packInventory(inventory: Inventory): string {
   return JSON.stringify(out)
 }
 
-function unpackInventory(text: string): Inventory {
-  const inventory = createInventory().slice()
+/** `empty` es el inventario vacío que se llena: del jugador, de un contenedor o de una bolsa. */
+function unpackInventory(text: string, empty: Inventory = createInventory()): Inventory {
+  const inventory = empty.slice()
   const items = Object.values(ItemId)
   for (const [slot, id, count, extra] of JSON.parse(text) as number[][]) {
     const item = items.find((known) => known === id)
     // Un objeto que esta versión no conoce se pierde: es mejor que no poder abrir la partida.
-    if (item === undefined || !(slot >= 0 && slot < INVENTORY_SLOTS)) continue
+    if (item === undefined || !(slot >= 0 && slot < inventory.length)) continue
     if (!(count > 0 && count <= ITEMS[item].maxStack)) continue
     inventory[slot] = { item, count, extra }
   }
   return inventory
 }
 
-type PlayerRow = Omit<SavedPlayer, 'dead' | 'inventory'> & { dead: number; inventory: string }
-interface PieceRow { id: number; piece: number; tier: number; x: number; y: number; z: number; yaw: number; hp: number; owner: number }
+/** Una bolsa crece lo que haga falta: puede tener más casillas que un jugador. */
+function unpackBag(text: string): Inventory {
+  const used = (JSON.parse(text) as number[][]).map(([slot]) => slot + 1)
+  return unpackInventory(text, createInventory(Math.max(INVENTORY_SLOTS, ...used)))
+}
+
+function unpackBlueprints(text: string): ItemId[] {
+  const ids = JSON.parse(text) as number[]
+  return Object.values(ItemId).filter((item) => ids.includes(item) && recipeOf(item) !== null)
+}
+
+type PlayerRow = Omit<SavedPlayer, 'dead' | 'inventory' | 'blueprints'> & { dead: number; inventory: string; blueprints: string }
+interface PieceRow {
+  id: number; piece: number; tier: number; x: number; y: number; z: number; yaw: number; hp: number; owner: number
+  state: number; placed_at: number; items: string; extra: string
+}
 interface BagRow { id: number; name: string; x: number; y: number; z: number; expires_at: number; inventory: string }
 interface ResourceRow { id: number; kind: number; x: number; z: number; remaining: number; respawn_at: number }
 
@@ -170,6 +214,8 @@ export class Store {
       if (saved.has('worldgen') && saved.get('worldgen') !== WORLDGEN_VERSION) {
         console.warn('Esta versión genera el mundo distinto: los árboles y rocas tocados vuelven a estar enteros.')
         this.db.run('DELETE FROM resources')
+        // Las cajas y recicladores del mundo se vuelven a poner donde quedaron los sitios.
+        this.db.run(`DELETE FROM pieces WHERE piece IN (${WORLD_PIECES.join()})`)
       }
       this.setMeta({ worldgen: WORLDGEN_VERSION })
     })()
@@ -192,21 +238,26 @@ export class Store {
     return { nextId, worldMs: meta.get('worldMs') ?? 0, dayTime: meta.get('dayTime') ?? 0 }
   }
 
-  loadPieces(): BuildPiece[] {
+  loadPieces(): SavedPiece[] {
     const kinds = Object.values(PieceKind)
     const tiers = Object.values(Tier)
-    const out: BuildPiece[] = []
-    for (const { x, y, z, ...row } of this.db.query<PieceRow, []>('SELECT * FROM pieces').all()) {
+    const out: SavedPiece[] = []
+    for (const { x, y, z, placed_at, items, extra, ...row } of this.db.query<PieceRow, []>('SELECT * FROM pieces').all()) {
       const piece = kinds.find((k) => k === row.piece)
       const tier = tiers.find((t) => t === row.tier)
-      if (piece !== undefined && tier !== undefined) out.push({ ...row, piece, tier, pos: { x, y, z }, state: 0 })
+      if (piece === undefined || tier === undefined) continue
+      const empty = createContainer(piece)
+      out.push({
+        ...row, piece, tier, pos: { x, y, z }, placedAt: placed_at, items: empty && unpackInventory(items, empty),
+        extra: JSON.parse(extra) as PieceExtra,
+      })
     }
     return out
   }
 
   loadBags(): SavedBag[] {
     return this.db.query<BagRow, []>('SELECT * FROM bags').all()
-      .map(({ expires_at, inventory, ...bag }) => ({ ...bag, expiresAt: expires_at, inventory: unpackInventory(inventory) }))
+      .map(({ expires_at, inventory, ...bag }) => ({ ...bag, expiresAt: expires_at, inventory: unpackBag(inventory) }))
   }
 
   loadResources(): SavedResource[] {
@@ -221,7 +272,7 @@ export class Store {
 
   findPlayer(identity: string): SavedPlayer | null {
     const row = this.db.query<PlayerRow, [string]>('SELECT * FROM players WHERE identity = ?').get(identity)
-    return row && { ...row, dead: row.dead !== 0, inventory: unpackInventory(row.inventory) }
+    return row && { ...row, dead: row.dead !== 0, inventory: unpackInventory(row.inventory), blueprints: unpackBlueprints(row.blueprints) }
   }
 
   isBanned(identity: string): boolean {
@@ -234,8 +285,8 @@ export class Store {
 
   /** Todo o nada: si algo falla, la partida queda como estaba. */
   save(changes: Changes): void {
-    const player = this.db.query('INSERT OR REPLACE INTO players VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-    const piece = this.db.query('INSERT OR REPLACE INTO pieces VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    const player = this.db.query('INSERT OR REPLACE INTO players VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    const piece = this.db.query('INSERT OR REPLACE INTO pieces VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
     const bag = this.db.query('INSERT OR REPLACE INTO bags VALUES (?, ?, ?, ?, ?, ?, ?)')
     const resource = this.db.query('INSERT OR REPLACE INTO resources VALUES (?, ?, ?, ?, ?, ?)')
     const dropPiece = this.db.query('DELETE FROM pieces WHERE id = ?')
@@ -246,9 +297,15 @@ export class Store {
       for (const p of changes.players) {
         player.run(
           p.id, p.identity, p.name, p.x, p.y, p.z, p.yaw, p.hp, p.dead ? 1 : 0, p.selected, packInventory(p.inventory),
+          JSON.stringify(p.blueprints ?? []),
         )
       }
-      for (const p of changes.pieces) piece.run(p.id, p.piece, p.tier, p.pos.x, p.pos.y, p.pos.z, p.yaw, p.hp, p.owner)
+      for (const p of changes.pieces) {
+        piece.run(
+          p.id, p.piece, p.tier, p.pos.x, p.pos.y, p.pos.z, p.yaw, p.hp, p.owner, p.state, p.placedAt,
+          packInventory(p.items ?? []), JSON.stringify(p.extra),
+        )
+      }
       for (const b of changes.bags) bag.run(b.id, b.name, b.x, b.y, b.z, b.expiresAt, packInventory(b.inventory))
       for (const r of changes.resources) resource.run(r.resourceId, r.kind, r.x, r.z, r.remaining, r.respawnAt)
       for (const id of changes.removedPieces) dropPiece.run(id)

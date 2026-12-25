@@ -527,7 +527,7 @@ describe('construir', () => {
     place(a, PieceKind.Foundation, 0, 0, -4)
     h.run(TICK)
     expect(a.codes()).toEqual([ActionCode.NoResources])
-    expect(h.game.core.pieces.size).toBe(0)
+    expect(h.built).toEqual([])
 
     const wood = addItem(createInventory(), ItemId.Wood, 1000).inventory
     const cost = 1000 - countItem(payFor(payFor(wood, PieceKind.Foundation)!, PieceKind.Wall)!, ItemId.Wood)
@@ -543,7 +543,7 @@ describe('construir', () => {
     place(a, PieceKind.Wall, base.id, 1, 0)
     h.run(TICK)
     expect(a.codes().slice(2)).toEqual([ActionCode.Ok, ActionCode.NoResources])
-    expect(h.game.core.pieces.size).toBe(2)
+    expect(h.built.length).toBe(2)
     expect(countItem(a.player.inventory, ItemId.Wood)).toBe(0)
     expect(base.owner).toBe(a.player.id)
   })
@@ -579,7 +579,7 @@ describe('construir', () => {
     const { x, y, z } = a.eyes
     a.fireAt(frame.pos.x + 1, frame.pos.y + 1.5, frame.pos.z, { x, y, z })
     h.run(200)
-    expect([...h.game.core.pieces.keys()]).toEqual([base.id])
+    expect(h.built.map((p) => p.id)).toEqual([base.id])
     for (const c of [a, b]) expect(c.all('BuildRemove').map((m) => m.id).sort()).toEqual([frame.id, door.id, floor.id].sort())
     expect([...h.game.core.dirtyPieces.removed].sort()).toEqual([frame.id, door.id, floor.id].sort())
   })

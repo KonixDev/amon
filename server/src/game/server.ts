@@ -6,28 +6,33 @@ import {
   GAME_VERSION, PROTOCOL_VERSION, SNAPSHOT_HZ, TICK_HZ, WORLDGEN_VERSION,
 } from '@amon/shared/config'
 import {
-  BELT_SLOTS, createStarterInventory, moveItem, selectSlot, startReload, tickFire,
+  BELT_SLOTS, addAll, cancelAll, createStarterInventory, moveItem, recipeOf, selectSlot, startReload, tickFire,
 } from '@amon/shared/game'
 import {
   ActionCode, ActionKind, ChatKind, EntityKind, RejectCode, decodeClient,
 } from '@amon/shared/protocol'
-import type { ClientMessage } from '@amon/shared/protocol'
+import type { ClientMessage, ServerMessage } from '@amon/shared/protocol'
 import { stepPlayer } from '@amon/shared/sim'
 import type { World } from '@amon/shared/worldgen'
 import type { SavedPlayer, Store } from '../store.ts'
 import { TEXTS } from '../texts.ts'
-import { build, finishHealing, interact, pickSpawn, respawn, useItem } from './actions.ts'
+import { bedsOf, build, dropItem, finishHealing, interact, pickSpawn, respawn, useItem } from './actions.ts'
 import { applyFire, fire, stepProjectiles, swing } from './combat.ts'
 import { runCommand } from './commands.ts'
+import {
+  closeIfFar, containerMessage, refillCrates, stepMachines, transferItem, use,
+} from './containers.ts'
 import { Core } from './core.ts'
 import type { Rules } from './core.ts'
+import { cancelCraft, cancelQueue, craft, learnRecipe, stepCrafting } from './crafting.ts'
 import { createPlayer } from './entities.ts'
-import type { Player } from './entities.ts'
+import type { Notice, Player } from './entities.ts'
 import { cleanName, cleanText, identityOf, passwordMatches, uniqueName } from './identity.ts'
 import { snapshotFor, updateEntities, updateScenery } from './interest.ts'
 import { regrow, restoreResource } from './resources.ts'
 import { MAX_BROKEN, Session } from './session.ts'
 import type { Connection } from './session.ts'
+import { placeSitePieces } from './sites.ts'
 import { StepTimer } from './stats.ts'
 import type { StepStats } from './stats.ts'
 import { TERRAIN_EVERY } from './terrain.ts'
@@ -51,6 +56,9 @@ const CLOGGED_LIMIT_BYTES = 2 * 1024 * 1024
 const CLOGGED_LIMIT_MS = 10_000
 /** Un mundo nuevo arranca a las 9. */
 const FIRST_DAY_TIME = 9 / 24
+/** Con lo que se entra, en el orden en que llega. */
+const ENTRY_NOTICES: readonly Notice[] = ['Inventory', 'Blueprints', 'CraftQueue', 'Beds']
+const NOTICES: readonly Notice[] = [...ENTRY_NOTICES, 'Container']
 
 export interface GameOptions extends Rules {
   name: string
@@ -91,13 +99,17 @@ export class GameServer {
     this.log = log
     this.startMs = now
     this.core = new Core(world, options, random)
-    const saved = store?.loadWorld()
-    if (!store || !saved) return
     const { core } = this
+    const saved = store?.loadWorld()
+    if (!store || !saved) {
+      placeSitePieces(core)
+      return
+    }
     core.nextId = saved.nextId
     core.worldMs = saved.worldMs
     this.dayTime = saved.dayTime
     for (const piece of store.loadPieces()) core.addPiece(piece)
+    placeSitePieces(core)
     for (const bag of store.loadBags()) core.addEntity({ kind: EntityKind.Bag, ...bag })
     for (const resource of store.loadResources()) restoreResource(core, resource)
   }
@@ -134,6 +146,8 @@ export class GameServer {
     session.player = null
     player.session = null
     player.buttons = 0
+    player.open = null
+    cancelQueue(this.core, player)
     this.core.removeEntity(player)
     this.leaving.set(player.identity, player)
     this.core.say(TEXTS.left(player.name))
@@ -248,7 +262,7 @@ export class GameServer {
     player.lastInputAt = core.time
     player.healAt = null
     player.history.clear()
-    player.inventoryChanged = true
+    for (const notice of ENTRY_NOTICES) player.stale.add(notice)
     player.session = session
     session.player = player
     const { x, y, z } = player.state
@@ -273,6 +287,7 @@ export class GameServer {
     const player = createPlayer(saved.id, identity, name, saved, saved.inventory, saved.selected, core.time)
     player.hp = saved.hp
     player.dead = saved.dead
+    player.learned = saved.blueprints ?? []
     return player
   }
 
@@ -303,12 +318,14 @@ export class GameServer {
     const { core } = this
     core.worldMs += time - core.time
     this.dayTime = (this.dayTime + (time - core.time) / (this.options.dayLength * 60_000)) % 1
+    const elapsed = time - core.time
     const second = Math.floor(time / 1000) !== Math.floor(core.time / 1000)
     const minute = Math.floor(time / DAY_TIME_EVERY_MS) !== Math.floor(core.time / DAY_TIME_EVERY_MS)
     core.time = time
 
     for (const session of core.sessions) this.guard(session, () => this.runQueue(session))
-    for (const player of core.players.values()) this.stepBody(player)
+    for (const player of core.players.values()) this.stepBody(player, elapsed)
+    stepMachines(core)
     stepProjectiles(core)
     const { round } = core.terrain
     for (const { id, state } of core.players.values()) {
@@ -379,7 +396,7 @@ export class GameServer {
         if (next === player.fire) return ActionCode.Ok
         player.fire = next
         player.healAt = null
-        player.inventoryChanged = true
+        player.stale.add('Inventory')
         return ActionCode.Ok
       }
       case 'MoveItem': {
@@ -392,7 +409,17 @@ export class GameServer {
       case 'Build': return build(core, player, message)
       case 'Interact': return interact(core, player, message.entityId)
       case 'UseItem': return useItem(core, player, message.slot)
-      // Las acciones 14 a 23 llegan con las próximas fases de la etapa 2.
+      case 'Craft': return craft(core, player, message.item, message.count)
+      case 'CancelCraft': return cancelCraft(core, player, message.index)
+      case 'Learn': return learnRecipe(core, player, message.item)
+      case 'Use': return use(core, player, message)
+      case 'Transfer': return transferItem(core, player, message)
+      case 'CloseContainer':
+        if (player.open === null) return ActionCode.Invalid
+        core.closeContainer(player)
+        return ActionCode.Ok
+      case 'DropItem': return dropItem(core, player, message.slot, message.count)
+      // Mejorar, reparar y demoler llegan con la próxima fase de la etapa 2.
       default: return ActionCode.Invalid
     }
   }
@@ -424,7 +451,7 @@ export class GameServer {
     this.core.broadcast({ type: 'DayTime', dayTime })
   }
 
-  private stepBody(player: Player): void {
+  private stepBody(player: Player, elapsedMs: number): void {
     const { core } = this
     if (!player.dead) {
       // Gasta del mismo cupo que las entradas: callarse no regala pasos.
@@ -434,6 +461,8 @@ export class GameServer {
       }
       applyFire(core, player, tickFire(player.fire, player.inventory, core.time))
       finishHealing(core, player)
+      stepCrafting(core, player, elapsedMs)
+      closeIfFar(core, player)
     }
     player.history.push(core.time, player.state)
     core.entityGrid.place(player.id, player, player.state.x, player.state.z)
@@ -442,6 +471,7 @@ export class GameServer {
   private everySecond(): void {
     const { core } = this
     regrow(core)
+    refillCrates(core)
     for (const entity of core.entities.values()) {
       if (entity.kind !== EntityKind.Bag || core.worldMs < entity.expiresAt) continue
       core.removeEntity(entity)
@@ -467,9 +497,9 @@ export class GameServer {
       return
     }
     session.cloggedSince = null
-    if (player.inventoryChanged) {
-      player.inventoryChanged = false
-      core.sendTo(session, { type: 'Inventory', slots: [...player.inventory], selected: player.fire.slot })
+    for (const notice of NOTICES) {
+      const message = player.stale.delete(notice) ? this.notice(player, notice) : null
+      if (message) core.sendTo(session, message)
     }
     if (session.fresh || (Math.round(core.time / TICK_MS) + player.id) % SCENERY_EVERY === 0) {
       session.fresh = false
@@ -478,6 +508,20 @@ export class GameServer {
     if (!snapshot) return
     updateEntities(core, session, player)
     core.sendTo(session, snapshotFor(core, session, player, session.lastSeq))
+  }
+
+  private notice(player: Player, notice: Notice): ServerMessage | null {
+    switch (notice) {
+      case 'Inventory': return { type: 'Inventory', slots: [...player.inventory], selected: player.fire.slot }
+      case 'Blueprints': return { type: 'Blueprints', items: [...player.learned] }
+      case 'CraftQueue': return {
+        type: 'CraftQueue',
+        jobs: player.craft.map(({ item, count, leftMs }) => (
+          { item, count, leftMs: Math.ceil(leftMs), totalMs: recipeOf(item)?.craftMs ?? 0 })),
+      }
+      case 'Beds': return { type: 'Beds', beds: bedsOf(this.core, player) }
+      case 'Container': return containerMessage(this.core, player)
+    }
   }
 
   // ───────────────────────────── guardado ─────────────────────────────
@@ -518,7 +562,8 @@ export class GameServer {
   }
 }
 
-function toSaved({ id, identity, name, state, yaw, hp, dead, fire: { slot }, inventory }: Player): SavedPlayer {
+/** Con cola, se guarda como si la cancelara: si el servidor se corta, no pierde lo que pagó. */
+function toSaved({ id, identity, name, state, yaw, hp, dead, fire: { slot }, inventory, craft, learned }: Player): SavedPlayer {
   const { x, y, z } = state
-  return { id, identity, name, x, y, z, yaw, hp, dead, selected: slot, inventory }
+  return { id, identity, name, x, y, z, yaw, hp, dead, selected: slot, blueprints: learned, inventory: addAll(inventory, cancelAll(craft)).inventory }
 }

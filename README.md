@@ -15,6 +15,7 @@ La primera vez se crea `data/server.json` con una semilla al azar; la partida qu
 | `seed`, `size` | el mundo; tamaño 2048, 4096 u 8192. No se cambian en una partida empezada: el servidor avisa y no abre |
 | `pvp`, `gatherRate`, `dayLength` | daño entre jugadores, multiplicador de recursos y minutos que dura un día |
 | `kit` | con qué se entra: `normal` (piedra, antorcha y una venda) o `prueba` (armas, plano y materiales) |
+| `upkeep` | si lo construido pide mantenimiento (`true`); se guarda, las reglas llegan con el armario |
 | `admins` | identidades de los administradores: las muestra la consola cuando alguien entra |
 | `bots` | reservado para la etapa 3 |
 

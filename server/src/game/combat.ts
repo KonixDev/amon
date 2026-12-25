@@ -1,7 +1,7 @@
 /** Golpes, disparos, daño y muerte. El cliente dice qué quiso hacer; acá se decide qué pasó. */
 import { REWIND_MAX_MS, TICK_HZ } from '@amon/shared/config'
 import {
-  applySpread, computeDamage, computePieceDamage, createFireState, createInventory, isEmpty, rangedOf, tryFire,
+  PIECES, applySpread, cancelAll, computeDamage, computePieceDamage, createFireState, createInventory, rangedOf, tryFire,
   trySwing, weaponOf,
 } from '@amon/shared/game'
 import type { FireResult } from '@amon/shared/game'
@@ -12,8 +12,10 @@ import {
   setRayFromView, sweepProjectile,
 } from '@amon/shared/sim'
 import type { PlayerPose, Ray, RayHit } from '@amon/shared/sim'
+import { leaveBag, pack } from './bags.ts'
 import type { Core } from './core.ts'
-import type { Bag, Player, Projectile } from './entities.ts'
+import { setQueue } from './crafting.ts'
+import type { Player, Projectile } from './entities.ts'
 import { gather, impactOf } from './resources.ts'
 import type { PropRef } from './terrain.ts'
 
@@ -23,9 +25,6 @@ const DT = 1 / TICK_HZ
 const MAX_ORIGIN_OFFSET = 1
 /** Vaivén de la red que se perdona en la cadencia (no sube la media). */
 const CADENCE_TOLERANCE_MS = 50
-export const BAG_LIFE_MS = 20 * 60_000
-/** Cuánto se hunde la bolsa en agua honda: se ve desde afuera y queda a 0,95 m de quien nada encima (SWIM_DEPTH = 1,25). */
-const BAG_DRAFT = 0.3
 /** Un arbusto cuenta si está a menos de este ángulo del rumbo de la mirada, o pegado a los pies. */
 const BUSH_COS = Math.cos((40 * Math.PI) / 180)
 const BUSH_TOUCH = 0.7
@@ -135,7 +134,8 @@ function strike(core: Core, attacker: Player, item: ItemId, distance: number): A
     case 'box': {
       impact(core, ImpactKind.Wood, at)
       const piece = core.pieces.get(hit.id)
-      const damage = piece ? computePieceDamage(item, piece.tier, core.random()) : 0
+      const breakable = piece !== undefined && PIECES[piece.piece].group !== 'world'
+      const damage = breakable ? computePieceDamage(item, piece.tier, core.random()) : 0
       if (!piece || damage === 0) return ActionCode.Ok
       piece.hp = Math.max(0, piece.hp - damage)
       if (piece.hp === 0) core.removePiece(piece.id)
@@ -172,29 +172,16 @@ export function hurt(
   die(core, victim)
 }
 
-/** Deja la bolsa con todo, exactamente como estaba (balas cargadas incluidas). */
+/** Deja la bolsa con todo, exactamente como estaba (balas cargadas incluidas), más lo que vuelve de la cola. */
 function die(core: Core, player: Player): void {
   player.dead = true
   player.hp = 0
   player.buttons = 0
   Object.assign(player.state, { vx: 0, vy: 0, vz: 0, running: false })
-  const { inventory, state } = player
-  if (!isEmpty(inventory)) {
-    const floor = createRayHit()
-    const down = createRay()
-    setRayBetween(down, state.x, state.y + 0.5, state.z, state.x, state.y - 200, state.z)
-    raycastWorld(core.terrain, down, floor)
-    const floorY = floor.kind === 'none' ? state.y : floor.y
-    const water = core.terrain.water(state.x, state.z)
-    const y = water === null ? floorY : Math.max(floorY, water - BAG_DRAFT)
-    const bag: Bag = {
-      kind: EntityKind.Bag, id: core.newId(), name: player.name,
-      x: state.x, y, z: state.z,
-      expiresAt: core.worldMs + BAG_LIFE_MS, inventory,
-    }
-    core.addEntity(bag)
-    core.dirtyBags.change(bag.id)
-  }
+  core.closeContainer(player)
+  leaveBag(core, player.state, player.name, pack(player.inventory, cancelAll(player.craft)))
+  setQueue(player, [])
+  player.stale.add('Beds')
   core.setInventory(player, createInventory())
   player.fire = createFireState(player.inventory, player.fire.slot, core.time)
 }

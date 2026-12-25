@@ -1,21 +1,30 @@
 /** Lo que un jugador hace con sus cosas: construir, curarse, juntar bolsas, reaparecer. */
 import {
-  INTERACT_RANGE, MAX_HP, PIECES, buildTierOf, createFireState, createStarterInventory, healOf, isEmpty,
-  payFor, pieceMaxHp, takeItem, transferAll, validatePlacement,
+  EXPLOSIVES, INTERACT_RANGE, MAX_HP, PIECES, PLACES, buildTierOf, createFireState, createStarterInventory, healOf,
+  isEmpty, payFor, pieceMaxHp, takeFromSlot, takeItem, transferAll, validatePlacement,
 } from '@amon/shared/game'
 import type { Placement } from '@amon/shared/game'
-import { ActionCode, EntityKind, ItemId } from '@amon/shared/protocol'
-import type { BuildPiece, ClientMessage } from '@amon/shared/protocol'
+import { ActionCode, EntityKind, ItemId, MAX_BEDS, PieceKind } from '@amon/shared/protocol'
+import type { ClientMessage, ServerMessage } from '@amon/shared/protocol'
 import { createPlayerState } from '@amon/shared/sim'
 import { findSpawn } from '@amon/shared/worldgen'
 import type { Spawn } from '@amon/shared/worldgen'
+import { dropAtFeet } from './bags.ts'
 import { isClear } from './combat.ts'
 import type { Core } from './core.ts'
 import type { Player } from './entities.ts'
 
+/** La estructura se construye con el plano; un objeto, con él en la mano. Los explosivos todavía no tienen reglas. */
+function canHold(item: ItemId, piece: PieceKind): boolean {
+  const { group } = PIECES[piece]
+  if (group === 'structure') return item === ItemId.BuildingPlan
+  return group === 'placeable' && PLACES[item] === piece && !EXPLOSIVES[piece]
+}
+
 /** Se valida y se cobra en el mismo paso: no hay instante con pieza y sin pago, ni al revés. */
 export function build(core: Core, player: Player, message: ClientMessage & { type: 'Build' }): ActionCode {
-  if (player.fire.item !== ItemId.BuildingPlan || PIECES[message.piece].group !== 'structure') return ActionCode.Invalid
+  if (!canHold(player.fire.item, message.piece)) return ActionCode.Invalid
+  if (message.piece === PieceKind.SleepingBag && bedsOf(core, player).length >= MAX_BEDS) return ActionCode.NoSpace
   const placement: Placement = validatePlacement(message, {
     world: core.terrain, builder: player.state, inventory: player.inventory,
     piece: (id) => core.pieces.get(id) ?? null, structures: core.structures,
@@ -30,12 +39,29 @@ export function build(core: Core, player: Player, message: ClientMessage & { typ
   core.setInventory(player, paid)
   const { x, y, z, yaw } = placement.transform
   const tier = buildTierOf(message.piece)
-  const piece: BuildPiece = {
+  const { id } = core.addPiece({
     id: core.newId(), piece: message.piece, tier, pos: { x, y, z }, yaw,
     hp: pieceMaxHp(message.piece, tier), owner: player.id, state: 0,
+  })
+  core.dirtyPieces.change(id)
+  return ActionCode.Ok
+}
+
+/** Las bolsas de dormir que puso. La espera entre usos llega con `RespawnAt`. */
+export function bedsOf(core: Core, player: Player): (ServerMessage & { type: 'Beds' })['beds'] {
+  const beds = []
+  for (const { id, piece, pos, owner } of core.pieces.values()) {
+    if (piece === PieceKind.SleepingBag && owner === player.id && beds.length < MAX_BEDS) beds.push({ pieceId: id, pos, readyInMs: 0 })
   }
-  core.addPiece(piece)
-  core.dirtyPieces.change(piece.id)
+  return beds
+}
+
+export function dropItem(core: Core, player: Player, slot: number, count: number): ActionCode {
+  const rest = takeFromSlot(player.inventory, slot, count)
+  if (!rest) return ActionCode.Invalid
+  const { item, extra } = player.inventory[slot]
+  core.setInventory(player, rest)
+  dropAtFeet(core, player, [{ item, count, extra }])
   return ActionCode.Ok
 }
 

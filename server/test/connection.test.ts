@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { PROTOCOL_VERSION } from '@amon/shared/config'
+import { PIECES } from '@amon/shared/game'
 import { ActionCode, ActionKind, Button, ItemId, RejectCode, Tier, UseAction, encodeClient } from '@amon/shared/protocol'
 import type { ClientMessage } from '@amon/shared/protocol'
 import { cleanName, uniqueName } from '../src/game/identity.ts'
@@ -203,16 +204,15 @@ describe('entradas hostiles', () => {
     const h = new Harness()
     const c = h.join('Ana', 1)
     const alive: ClientMessage[] = [
-      { type: 'Craft', item: ItemId.Hammer, count: 1 }, { type: 'CancelCraft', index: 0 },
       { type: 'Upgrade', pieceId: 1, tier: Tier.Stone }, { type: 'Repair', pieceId: 1 }, { type: 'Demolish', pieceId: 1 },
-      { type: 'Use', pieceId: 1, action: UseAction.Toggle, code: '' }, { type: 'CloseContainer' },
-      { type: 'Transfer', fromSide: 0, from: 0, toSide: 1, to: 255, count: 1 }, { type: 'Learn', item: ItemId.Smg },
-      { type: 'DropItem', slot: 0, count: 1 }, { type: 'RespawnAt', pieceId: 1 },
+      { type: 'RespawnAt', pieceId: 1 },
+      { type: 'Use', pieceId: 1, action: UseAction.Authorize, code: '' }, { type: 'Use', pieceId: 1, action: UseAction.AddLock, code: '' },
+      { type: 'Use', pieceId: 1, action: UseAction.SetCode, code: '1234' },
     ]
     const before = c.player.inventory
     for (const message of alive) c.raw(encodeClient(message))
     h.run(TICK)
-    expect(c.all('ActionResult').map(({ action, code }) => `${action}:${code}`)).toEqual(alive.map((_, i) => `${14 + i}:${ActionCode.Invalid}`))
+    expect(c.all('ActionResult').map(({ action, code }) => [action, code])).toEqual(alive.map(({ type }) => [ActionKind[type as keyof typeof ActionKind], ActionCode.Invalid]))
     expect(c.player.inventory).toBe(before)
     c.clear()
     c.player.dead = true
@@ -291,11 +291,12 @@ describe('interés', () => {
     expect(a.all('EntityEnter').length).toBe(1)
   })
 
-  test('un mundo virgen no manda ni piezas ni recursos', () => {
+  test('un mundo virgen no manda ni piezas ni recursos, salvo lo de los sitios', () => {
     const h = new Harness()
     const c = h.hello('Ana', 1)
     h.run(3000)
-    for (const type of ['BuildAdd', 'ResourceState', 'EntityEnter'] as const) expect(c.all(type).length).toBe(0)
+    for (const type of ['ResourceState', 'EntityEnter'] as const) expect(c.all(type).length).toBe(0)
+    expect(c.all('BuildAdd').flatMap((m) => m.pieces).every((p) => PIECES[p.piece].group === 'world')).toBe(true)
     expect(c.bytes).toBeLessThan(5000)
   })
 })

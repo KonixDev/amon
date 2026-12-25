@@ -3,6 +3,7 @@
  * Nada de atajos: talar suma madera de verdad y nadie muere por un comando. Lo único que se acomoda desde
  * afuera, con el servidor apagado, es dónde está parado cada uno.
  */
+import { PIECES } from '@amon/shared/game'
 import { Button, ItemId, PieceKind } from '@amon/shared/protocol'
 import { createWorld, heightAt } from '@amon/shared/worldgen'
 import { TEXTOS } from '../../../client/src/textos.ts'
@@ -10,6 +11,7 @@ import {
   TestServer, check, countOf, eventually, lanAddress, look, lookAt, marksOf, named, openChrome, press, scenario, select, shot, stateOf,
   submitEntry, use, waitForGame, walkTo,
 } from './lib.ts'
+import type { State } from './lib.ts'
 import { findPlace } from './lugar.ts'
 
 const SEED = 7
@@ -27,6 +29,8 @@ const clearing = (forward: number, side = 0) => {
   const z = place.z + away.z * forward + away.x * side
   return { x, y: ground(x, z), z }
 }
+/** Lo construido, sin las cajas y recicladores que el servidor pone en los sitios. */
+const builtIn = (s: State): State['pieces'] => s.pieces.filter((p) => PIECES[p.piece].group !== 'world')
 const outward = Math.atan2(-away.x, -away.z)
 
 await scenario('juego', [server], async () => {
@@ -100,9 +104,9 @@ await scenario('juego', [server], async () => {
     await use(a)
     await eventually(`Ana pone ${name}`, () => stateOf(a), (s) => s.pieces.some((p) => p.piece === piece), 3000)
   }
-  const pieces = (await stateOf(a)).pieces.map((p) => p.id).sort()
-  const same = (s: Awaited<ReturnType<typeof stateOf>>): boolean => JSON.stringify(s.pieces.map((p) => p.id).sort()) === JSON.stringify(pieces)
-  await eventually('Beto ve las tres piezas', () => stateOf(b), (s) => s.pieces.length === 3 && same(s))
+  const pieces = builtIn(await stateOf(a)).map((p) => p.id).sort()
+  const same = (s: Awaited<ReturnType<typeof stateOf>>): boolean => JSON.stringify(builtIn(s).map((p) => p.id).sort()) === JSON.stringify(pieces)
+  await eventually('Beto ve las tres piezas', () => stateOf(b), (s) => builtIn(s).length === 3 && same(s))
   await lookAt(b, clearing(3).x, clearing(3).y + 1.5, clearing(3).z)
   await Bun.sleep(300)
   await Promise.all([shot(a, '5-ana-pared'), shot(b, '6-beto-ve-la-pared')])
@@ -140,7 +144,7 @@ await scenario('juego', [server], async () => {
   await Promise.all([submitEntry(a, 'Ana'), submitEntry(b, 'Beto')])
   await Promise.all([waitForGame(a, 'Ana'), waitForGame(b, 'Beto')])
   for (const [page, name] of [[a, 'Ana'], [b, 'Beto']] as const) {
-    await eventually(`tras el cierre normal ${name} ve la pared`, () => stateOf(page), (s) => s.pieces.length === 3 && same(s))
+    await eventually(`tras el cierre normal ${name} ve la pared`, () => stateOf(page), (s) => builtIn(s).length === 3 && same(s))
   }
 
   // ——— Juntar la bolsa con E ———
@@ -163,7 +167,7 @@ await scenario('juego', [server], async () => {
   await Promise.all([waitForGame(a, 'Ana'), waitForGame(b, 'Beto')])
   check('volvieron a entrar solos', true)
   for (const [page, name] of [[a, 'Ana'], [b, 'Beto']] as const) {
-    await eventually(`tras kill -9 ${name} ve la pared`, () => stateOf(page), (s) => s.pieces.length === 3 && same(s))
+    await eventually(`tras kill -9 ${name} ve la pared`, () => stateOf(page), (s) => builtIn(s).length === 3 && same(s))
   }
   const kept = await stateOf(b)
   check('Beto conserva lo que juntó y la bolsa no volvió', countOf(kept, ItemId.Pistol9mm) === 2 && kept.bags.length === 0)

@@ -1,15 +1,16 @@
 /** Servidor de juego en memoria: el tiempo avanza cuando el test lo dice. */
 import { PROTOCOL_VERSION, TICK_HZ, WORLDGEN_VERSION } from '@amon/shared/config'
+import { PIECES } from '@amon/shared/game'
 import { EYE_HEIGHT } from '@amon/shared/sim'
-import { decodeServer, encodeClient } from '@amon/shared/protocol'
-import type { ClientMessage, ServerMessage } from '@amon/shared/protocol'
+import { ActionCode, FREE_SOCKET, decodeServer, encodeClient } from '@amon/shared/protocol'
+import type { ClientMessage, ItemId, PieceKind, ServerMessage, UseAction } from '@amon/shared/protocol'
 import { createWorld, sitesOf } from '@amon/shared/worldgen'
 import type { World } from '@amon/shared/worldgen'
 import { GameServer } from '../src/game/server.ts'
 import type { GameOptions } from '../src/game/server.ts'
 import type { Player } from '../src/game/entities.ts'
 import type { Connection, Session } from '../src/game/session.ts'
-import type { Store } from '../src/store.ts'
+import type { SavedPiece, Store } from '../src/store.ts'
 
 export const TICK = 1000 / TICK_HZ
 export const SEED = 7
@@ -96,6 +97,29 @@ export class Client implements Connection {
     player.yaw = yaw
     player.history.clear()
   }
+  /** Le deja esto en la mano, en la casilla `slot`, sin tocar lo demás. */
+  hold(item: ItemId, count = 1, slot = 5): void {
+    const inventory = this.player.inventory.slice()
+    inventory[slot] = { item, count, extra: 0 }
+    this.host.game.core.setInventory(this.player, inventory)
+    this.select(slot === this.player.fire.slot ? (slot + 1) % 6 : slot)
+    if (this.player.fire.slot !== slot) this.select(slot)
+  }
+  /** Apoya en el terreno lo que tiene en la mano, a `dx`, `dz` de los pies. Devuelve la pieza. */
+  put(piece: PieceKind, dx = 0, dz = -2): SavedPiece {
+    const { x, y, z } = this.player.state
+    this.say('Build', { piece, targetId: 0, socket: FREE_SOCKET, pos: { x: x + dx, y, z: z + dz }, yaw: 0 })
+    this.host.run(TICK)
+    const placed = this.host.built.at(-1)
+    if (this.codes().at(-1) !== ActionCode.Ok || placed?.piece !== piece) throw new Error(`no se pudo poner: ${this.codes().at(-1)}`)
+    this.clear()
+    return placed
+  }
+  use(piece: { id: number }, action: UseAction): number | undefined {
+    this.say('Use', { pieceId: piece.id, action, code: '' })
+    this.host.run(TICK)
+    return this.codes().at(-1)
+  }
   select(slot: number): void {
     this.say('SelectSlot', { slot })
     this.host.run(1000)
@@ -116,6 +140,11 @@ export class Harness {
       { name: 'Prueba', maxPlayers: 50, password: '', pvp: true, gatherRate: 1, dayLength: 60, kit: 'prueba', admins: [], ...options },
       { world: testWorld(), store, now: START, random },
     )
+  }
+
+  /** Lo construido, sin lo que el servidor pone en los sitios. */
+  get built(): SavedPiece[] {
+    return [...this.game.core.pieces.values()].filter((p) => PIECES[p.piece].group !== 'world')
   }
 
   /** Avanza el tiempo; `each` corre antes de cada paso. */
