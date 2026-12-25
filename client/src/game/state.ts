@@ -4,9 +4,12 @@ import type { ActionCode, ChatKind, RejectCode } from '@amon/shared/protocol'
 import { createInventory } from '@amon/shared/game'
 import type { Inventory } from '@amon/shared/game'
 import type { LoadStep } from '../render/api.ts'
+import type { Target } from './look.ts'
 
 export type EntryError = { type: 'reject'; code: RejectCode; detail: string } | { type: 'offline' | 'address' | 'name' | 'webgl' }
 export interface DeathInfo { killer: string; item: ItemId; distance: number }
+/** Pantalla del código de una cerradura: ponerlo o escribirlo. */
+export interface CodePad { pieceId: number; mode: 'set' | 'enter' }
 interface Timed { key: number; until: number }
 
 export interface UiState {
@@ -19,7 +22,9 @@ export interface UiState {
   locked: boolean
   /** Manejado por un script: no se pide el mouse. */
   scripted: boolean
-  panel: 'none' | 'inventory' | 'chat'
+  panel: 'none' | 'inventory' | 'chat' | 'code'
+  /** Con `panel: 'code'`. */
+  code: CodePad | null
   hp: number
   hunger: number
   thirst: number
@@ -35,17 +40,24 @@ export interface UiState {
   hit: (Timed & { killed: boolean; head: boolean }) | null
   death: DeathInfo | null
   canTake: boolean
+  /** Pieza que se mira y se puede usar. */
+  target: Target | null
+  /** Se está manteniendo la E para levantarla. */
+  lifting: boolean
   build: { piece: PieceKind; code: ActionCode } | null
   notice: (Timed & { code: ActionCode }) | null
 }
 
 export function initialState(): UiState {
   return {
-    screen: 'entry', error: null, step: 'connect', fraction: 0, retry: 0, locked: false, scripted: false, panel: 'none',
+    screen: 'entry', error: null, step: 'connect', fraction: 0, retry: 0, locked: false, scripted: false, panel: 'none', code: null,
     hp: 100, hunger: 250, thirst: 250, inventory: createInventory(), selected: 0, busy: null, aiming: false,
-    gathered: [], feed: [], chat: [], hurt: [], hit: null, death: null, canTake: false, build: null, notice: null,
+    gathered: [], feed: [], chat: [], hurt: [], hit: null, death: null, canTake: false, target: null, lifting: false, build: null, notice: null,
   }
 }
+
+/** Un golpe corta la curación en el servidor (`hurt`), pero no la recarga. */
+export const busyAfterHurt = (busy: UiState['busy']): UiState['busy'] => (busy?.item === ItemId.None ? busy : null)
 
 export class Store<T extends object> {
   private readonly listeners = new Set<() => void>()

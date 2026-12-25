@@ -1,11 +1,13 @@
 /** Una partida: une red, predicción, dibujo, sonido e interfaz. */
 import { INTERP_DELAY_MS } from '@amon/shared/config'
 import {
-  INTERACT_RANGE, applySpread, createFireState, createInventory, healOf, isFirearm, rangedOf, selectSlot, startReload, tickFire,
+  INTERACT_RANGE, PLACES, applySpread, createFireState, createInventory, healOf, isFirearm, rangedOf, selectSlot, startReload, tickFire,
   tryFire, trySwing, weaponOf,
 } from '@amon/shared/game'
-import type { FireResult, FireState, Occupant } from '@amon/shared/game'
-import { ActionCode, ActionKind, Button, EntityKind, HitZone, ImpactKind, ItemId, PieceKind, PlayerFlag } from '@amon/shared/protocol'
+import type { FireResult, FireState, Occupant, PlacementContext } from '@amon/shared/game'
+import {
+  ActionCode, ActionKind, Button, EntityKind, HitZone, ImpactKind, ItemId, PieceKind, PlayerFlag, Side, UseAction,
+} from '@amon/shared/protocol'
 import type { ServerMessage } from '@amon/shared/protocol'
 import { eyeHeight } from '@amon/shared/sim'
 import { Connection } from '../net/connection.ts'
@@ -17,15 +19,20 @@ import { createEntities } from '../render/entities/api.ts'
 import type { GameEntities } from '../render/entities/api.ts'
 import { Controls, lock as lockCanvas } from './controls.ts'
 import type { Action } from './controls.ts'
+import { nearbyWorkbench } from './crafting.ts'
 import { PoseBuffer, createPose } from './interpolation.ts'
 import type { Pose } from './interpolation.ts'
-import { PLAN_PIECES, previewPlacement } from './placement.ts'
-import type { Preview } from './placement.ts'
+import { PICK_UP_MS, USE_OF, lookedPiece, sameTarget, targetOf } from './look.ts'
+import type { Target } from './look.ts'
+import { PLAN_PIECES, previewObject, previewPlacement } from './placement.ts'
+import type { Aim, Preview } from './placement.ts'
 import { Predictor, STEP } from './prediction.ts'
 import { Projectiles } from './projectiles.ts'
 import { Sounds } from './sounds.ts'
 import type { SoundName } from './sounds.ts'
-import type { UiStore } from './state.ts'
+import { Stash, dropProblem } from './stash.ts'
+import { busyAfterHurt } from './state.ts'
+import type { CodePad, UiStore } from './state.ts'
 import { ClientWorld } from './world.ts'
 
 const FOV = 75
@@ -36,6 +43,8 @@ const BUILD_COOLDOWN_MS = 300
 const ROTATE = Math.PI / 4
 /** Los demás que dejaron de venir en los estados se esconden. */
 const STALE_MS = 1500
+/** Cada cuánto se busca una mesa de trabajo cerca, con el panel abierto. */
+const WORKBENCH_MS = 250
 const IMPACT_SOUND: Record<ImpactKind, SoundName> = {
   [ImpactKind.Dirt]: 'dirt', [ImpactKind.Wood]: 'wood', [ImpactKind.Stone]: 'stone', [ImpactKind.Metal]: 'metal', [ImpactKind.Flesh]: 'flesh',
 }
@@ -59,6 +68,7 @@ export class GameSession {
   readonly marks: Marks = { enter: performance.now(), world: null, sector: null, playable: null }
   readonly world = new ClientWorld(() => this.renderer)
   readonly predictor = new Predictor()
+  readonly stash = new Stash((message) => this.connection.send(message))
   playerId = 0
   lastDeath: Extract<ServerMessage, { type: 'Death' }> | null = null
   private readonly connection: Connection
@@ -91,6 +101,9 @@ export class GameSession {
   private turn = 0
   private preview: Preview | null = null
   private builtAt = -Infinity
+  /** Pieza que se está por levantar, desde cuándo se mantiene la E. */
+  private lift: { id: number; at: number } | null = null
+  private workbenchAt = -Infinity
   private readonly heard = new Map<SoundName, number>()
   private lastYaw = 0
   private lastPitch = 0
@@ -119,7 +132,7 @@ export class GameSession {
 
   private end(error: NonNullable<UiStore['value']['error']>): void {
     this.dispose()
-    this.ui.set({ screen: 'entry', error, retry: 0, locked: false, panel: 'none', death: null })
+    this.ui.set({ screen: 'entry', error, retry: 0, locked: false, panel: 'none', code: null, target: null, lifting: false, death: null })
     this.onEnd()
   }
 
@@ -148,6 +161,8 @@ export class GameSession {
     this.remotes.clear()
     this.bags.clear()
     this.world.clearPieces()
+    this.stash.reset()
+    this.lift = null
     this.projectiles?.clear()
     this.entities?.clear()
     // El servidor vuelve a mandar lo talado; lo que creció mientras tanto no, así que arranca entero.
@@ -299,6 +314,7 @@ export class GameSession {
       case 'Hurt':
         this.shake = Math.min(this.shake + 0.35 + m.damage / 80, 1.2)
         this.ui.set({ hurt: [...this.ui.value.hurt, { key: this.keys++, until: now + 1200, angle: m.fromYaw - this.controls.yaw, damage: m.damage }].slice(-4) })
+        this.ui.set({ busy: busyAfterHurt(this.ui.value.busy) })
         this.playHit('hurt', now)
         return
       case 'Death':
@@ -323,6 +339,12 @@ export class GameSession {
       }
       case 'DayTime':
         this.renderer?.setDayTime(m.dayTime)
+        return
+      case 'Container': case 'ContainerClosed': case 'CraftQueue': case 'Blueprints': case 'Beds':
+        if (!this.stash.receive(m, now)) return
+        if (this.ui.value.panel === 'none' && !this.dead) this.openPanel('inventory')
+        // Mientras llegaba se abrió el chat, o se murió: no hay dónde mostrarlo.
+        else if (this.ui.value.panel !== 'inventory') this.stash.close()
     }
   }
 
@@ -355,15 +377,23 @@ export class GameSession {
     this.controls.release()
     this.closePanel()
     if (document.pointerLockElement) document.exitPointerLock()
-    this.ui.set({ death, busy: null, build: null })
+    this.ui.set({ death, busy: null, build: null, target: null, canTake: false })
   }
 
   private result(action: ActionKind, code: ActionCode, now: number): void {
+    const used = this.stash.result(action, code)
+    if (used?.action === UseAction.AddLock && code === ActionCode.Ok) this.askCode({ pieceId: used.pieceId, mode: 'set' })
+    if (used && code === ActionCode.Locked && (used.action === UseAction.Open || used.action === UseAction.Toggle)) {
+      this.askCode({ pieceId: used.pieceId, mode: 'enter' })
+      return
+    }
     if (code === ActionCode.Ok) return
     if (action === ActionKind.UseItem) this.ui.set({ busy: null })
     // Cadencia y «muerto» son carreras normales de la red: no se le cuentan a nadie.
     if (code === ActionCode.TooFast || code === ActionCode.Dead) return
     if (action === ActionKind.Swing || action === ActionKind.SelectSlot || action === ActionKind.Reload) return
+    // Se cerró de los dos lados a la vez.
+    if (action === ActionKind.CloseContainer) return
     this.ui.set({ notice: { key: this.keys++, until: now + 2500, code } })
   }
 
@@ -403,20 +433,26 @@ export class GameSession {
       case 'piece': if (this.fire.item === ItemId.BuildingPlan) this.nextPiece(); return
       case 'rotate': this.turn = (this.turn + ROTATE) % (Math.PI * 2); return
       case 'reload': this.reload(); return
-      case 'interact': this.interact()
+      case 'interact': this.pressUse(); return
+      case 'interactEnd':
+        if (this.lift && this.lift.id === this.ui.value.target?.id) this.interact()
+        this.dropLift()
     }
   }
 
-  private openPanel(panel: 'inventory' | 'chat'): void {
+  private openPanel(panel: 'inventory' | 'chat' | 'code', code: CodePad | null = null): void {
     this.controls.pause(true)
-    this.ui.set({ panel })
+    this.dropLift()
+    this.ui.set({ panel, code })
+    if (panel === 'inventory') this.findWorkbench(performance.now(), true)
     if (document.pointerLockElement) document.exitPointerLock()
   }
 
   /** `resume` vuelve a tomar el mouse: solo sirve desde una tecla o un clic. */
   closePanel(resume = false): void {
     if (this.ui.value.panel === 'none') return
-    this.ui.set({ panel: 'none' })
+    this.stash.close()
+    this.ui.set({ panel: 'none', code: null })
     this.controls.pause(false)
     if (resume) this.resume()
   }
@@ -447,13 +483,79 @@ export class GameSession {
     if (result.code === ActionCode.Ok && this.connection.send({ type: 'Reload' })) this.apply(result)
   }
 
+  /** Lo que se puede levantar espera a ver si se mantiene; lo demás se usa al apretar. */
+  private pressUse(): void {
+    const { target } = this.ui.value
+    if (!target?.pickUp) {
+      this.interact()
+      return
+    }
+    this.lift = { id: target.id, at: performance.now() }
+    this.ui.set({ lifting: true })
+  }
+
+  private dropLift(): void {
+    this.lift = null
+    this.ui.set({ lifting: false })
+  }
+
+  /** Un toque de E: la pieza que se mira o, si no, la bolsa más cercana. */
   interact(): void {
+    const { target } = this.ui.value
+    if (target?.tap) {
+      const action = USE_OF[target.tap]
+      if (action === null) this.openPanel('inventory')
+      else this.stash.use(target.id, action)
+      return
+    }
     const id = this.nearestBag()
     if (id !== null) this.connection.send({ type: 'Interact', entityId: id })
   }
 
   move(from: number, to: number, count: number): void {
     if (from !== to && count > 0) this.connection.send({ type: 'MoveItem', from, to, count })
+  }
+
+  // ——— Fabricación y contenedores ———
+
+  craft(item: ItemId, count: number): void { this.connection.send({ type: 'Craft', item, count }) }
+  cancelCraft(index: number): void { this.connection.send({ type: 'CancelCraft', index }) }
+  learn(item: ItemId): void { this.connection.send({ type: 'Learn', item }) }
+  open(pieceId: number): void { this.stash.use(pieceId, UseAction.Open) }
+  toggle(pieceId: number): void { this.stash.use(pieceId, UseAction.Toggle) }
+
+  /** Mover adentro de lo propio vale también sin nada abierto. `to` puede ser `ANY_SLOT`. */
+  transfer(fromSide: Side, from: number, toSide: Side, to: number, count: number): void {
+    // Un clic sin arrastrar: el servidor lo rechazaría.
+    if (fromSide === toSide && from === to) return
+    const { container } = this.stash.store.value
+    if (count < 1 || (!container && (fromSide !== Side.Own || toSide !== Side.Own))) return
+    if (dropProblem(this.inventory, container, { fromSide, from, toSide, to, count }) !== null) return
+    if (fromSide === Side.Own && toSide === Side.Own) this.move(from, to, count)
+    else this.connection.send({ type: 'Transfer', fromSide, from, toSide, to, count })
+  }
+
+  drop(slot: number, count: number): void {
+    if (count > 0) this.connection.send({ type: 'DropItem', slot, count })
+  }
+
+  /** Abre la pantalla del código de una cerradura. */
+  askCode(code: CodePad): void {
+    if (this.dead || this.ui.value.panel !== 'none') return
+    this.openPanel('code', code)
+  }
+
+  sendCode(code: string): void {
+    const pad = this.ui.value.code
+    if (pad) this.stash.use(pad.pieceId, pad.mode === 'set' ? UseAction.SetCode : UseAction.EnterCode, code)
+    this.closePanel(true)
+  }
+
+  private findWorkbench(now: number, force = false): void {
+    if (!force && now - this.workbenchAt < WORKBENCH_MS) return
+    this.workbenchAt = now
+    const { state } = this.predictor
+    this.stash.store.set({ workbench: nearbyWorkbench(this.world, state, eyeHeight(state)) })
   }
 
   chat(text: string): void {
@@ -464,6 +566,12 @@ export class GameSession {
   respawn(): void {
     if (!this.dead) return
     this.connection.send({ type: 'Respawn' })
+    this.resume()
+  }
+
+  respawnAt(pieceId: number): void {
+    if (!this.dead) return
+    this.connection.send({ type: 'RespawnAt', pieceId })
     this.resume()
   }
 
@@ -508,18 +616,30 @@ export class GameSession {
     return Math.max(Math.round(this.connection.clock.now(now) - INTERP_DELAY_MS), 0) >>> 0
   }
 
+  /** La pieza que se pone con lo que hay en la mano. */
+  private heldPiece(): PieceKind | null {
+    const { item } = this.fire
+    return item === ItemId.BuildingPlan ? this.piece : PLACES[item] ?? null
+  }
+
+  /** Pone lo que muestra la vista previa. */
+  place(): void {
+    if (!this.preview) return
+    const now = performance.now()
+    this.builtAt = now
+    const { request, result } = this.preview
+    if (result.ok) this.connection.send({ type: 'Build', ...request })
+    else {
+      this.sounds.play('empty')
+      this.ui.set({ notice: { key: this.keys++, until: now + 2000, code: result.code } })
+    }
+  }
+
   private use(now: number, clicked: boolean): void {
     const { item } = this.fire
     const { yaw, pitch } = this.controls
-    if (item === ItemId.BuildingPlan) {
-      if (!clicked || !this.preview || now - this.builtAt < BUILD_COOLDOWN_MS) return
-      this.builtAt = now
-      const { request, result } = this.preview
-      if (result.ok) this.connection.send({ type: 'Build', ...request })
-      else {
-        this.sounds.play('empty')
-        this.ui.set({ notice: { key: this.keys++, until: now + 2000, code: result.code } })
-      }
+    if (this.heldPiece() !== null) {
+      if (clicked && now - this.builtAt >= BUILD_COOLDOWN_MS) this.place()
       return
     }
     const heal = healOf(item)
@@ -598,12 +718,29 @@ export class GameSession {
       this.walked = 0
       this.sounds.play('step', undefined, state.crouching ? 0.35 : 1)
     }
-    this.updatePreview()
-    ui.set({ canTake: this.nearestBag() !== null })
+    const eye: Aim = { x: state.x, y: state.y + eyeHeight(state), z: state.z, yaw: controls.yaw, pitch: controls.pitch }
+    this.updatePreview(eye)
+    this.updateTarget(eye, now)
+    if (ui.value.panel === 'inventory') this.findWorkbench(now)
   }
 
-  private updatePreview(): void {
-    if (this.fire.item !== ItemId.BuildingPlan) {
+  private updateTarget(eye: Aim, now: number): void {
+    const piece = lookedPiece(this.world, eye)
+    const target: Target | null = piece && targetOf(piece, this.fire.item)
+    if (!sameTarget(target, this.ui.value.target)) this.ui.set({ target })
+    this.ui.set({ canTake: !target?.tap && this.nearestBag() !== null })
+    const { lift } = this
+    if (!lift) return
+    if (!this.controls.interacting || target?.id !== lift.id) this.dropLift()
+    else if (now - lift.at >= PICK_UP_MS) {
+      this.stash.use(lift.id, UseAction.PickUp)
+      this.dropLift()
+    }
+  }
+
+  private updatePreview(eye: Aim): void {
+    const piece = this.heldPiece()
+    if (piece === null) {
       if (this.preview) {
         this.preview = null
         this.entities?.setGhost(null)
@@ -612,9 +749,7 @@ export class GameSession {
       return
     }
     const { state } = this.predictor
-    const near = this.world.allPieces().filter((p) => Math.hypot(p.pos.x - state.x, p.pos.z - state.z) < 10)
-    const eye = { x: state.x, y: state.y + eyeHeight(state), z: state.z, yaw: this.controls.yaw, pitch: this.controls.pitch }
-    this.preview = previewPlacement(this.piece, eye, this.turn, near, {
+    const ctx: PlacementContext = {
       world: this.world, builder: state, inventory: this.inventory,
       piece: (id) => this.world.piece(id), structures: this.world.structures,
       forEachPiece: (x, z, reach, cb) => { this.world.forEachPiece(x, z, reach, cb) },
@@ -624,13 +759,17 @@ export class GameSession {
           if (seen && (pose.flags & PlayerFlag.Dead) === 0) cb({ x: pose.x, y: pose.y, z: pose.z, crouching: (pose.flags & PlayerFlag.Crouching) !== 0 })
         }
       },
-    })
+    }
+    if (this.fire.item === ItemId.BuildingPlan) {
+      const near = this.world.allPieces().filter((p) => Math.hypot(p.pos.x - state.x, p.pos.z - state.z) < 10)
+      this.preview = previewPlacement(piece, eye, this.turn, near, ctx)
+    } else this.preview = previewObject(piece, eye, this.turn, ctx)
     const { result } = this.preview
     const at = result.transform
-    this.entities?.setGhost(at && { piece: this.piece, x: at.x, y: at.y, z: at.z, yaw: at.yaw, ok: result.ok })
+    this.entities?.setGhost(at && { piece, x: at.x, y: at.y, z: at.z, yaw: at.yaw, ok: result.ok })
     const code = result.ok ? ActionCode.Ok : result.code
     const { build } = this.ui.value
-    if (build?.piece !== this.piece || build.code !== code) this.ui.set({ build: { piece: this.piece, code } })
+    if (build?.piece !== piece || build.code !== code) this.ui.set({ build: { piece, code } })
   }
 
   private readonly loop = (time: number): void => {
@@ -718,7 +857,8 @@ export class GameSession {
     return { x, y, z, vx, vy, vz, grounded, inWater, yaw: this.controls.yaw, pitch: this.controls.pitch, dead: this.dead }
   }
   snapshot() {
-    const { hp, hunger, thirst, chat, feed, screen, build, retry } = this.ui.value
+    const { hp, hunger, thirst, chat, feed, screen, build, retry, panel, target, busy } = this.ui.value
+    const { container, queue, learned, beds, workbench } = this.stash.store.value
     return {
       screen, id: this.playerId, hp, hunger, thirst, retry, ...this.player(),
       inventory: this.inventory.map((slot) => ({ ...slot })), selected: this.fire.slot, item: this.fire.item,
@@ -727,6 +867,9 @@ export class GameSession {
       bags: Array.from(this.bags, ([id, at]) => ({ id, ...at })),
       projectiles: this.projectiles?.count ?? 0, resources: Array.from(this.resources, ([resourceId, amount]) => ({ resourceId, hp: amount })),
       lastDeath: this.lastDeath, chat: chat.map(({ from, text }) => ({ from, text })), feed: feed.map(({ killer, victim, item }) => ({ killer, victim, item })),
+      panel, target, busy: busy && { item: busy.item, ms: busy.ms },
+      container: container && { ...container, slots: container.slots.map((slot) => ({ ...slot })) },
+      queue: queue.map((job) => ({ ...job })), learned: [...learned], beds: beds.map((bed) => ({ ...bed })), workbench,
       build: build && { ...build, transform: this.preview?.result.transform ?? null },
     }
   }

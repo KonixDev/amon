@@ -73,3 +73,16 @@ test('al volver a cargar el mundo no quedan dos juegos de listeners', () => {
   tab()
   expect(actions).toHaveLength(1)
 })
+
+test('la E avisa al soltarla, salvo que se haya perdido el foco en el medio', () => {
+  const actions: Action[] = []
+  const controls = new Controls({ action: (a) => { actions.push(a) }, locked: () => {} })
+  controls.keyDown(key('KeyE'))
+  expect(controls.interacting).toBe(true)
+  controls.keyUp('KeyE')
+  controls.keyDown(key('KeyE'))
+  controls.release()
+  controls.keyUp('KeyE')
+  expect(actions.map((a) => a.type)).toEqual(['interact', 'interactEnd', 'interact'])
+  expect(controls.interacting).toBe(false)
+})

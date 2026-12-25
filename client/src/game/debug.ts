@@ -1,5 +1,5 @@
 /** `window.__amon`: lo que leen las pruebas y las mediciones. Ver docs/CONTRATOS.md §8. */
-import type { PieceKind } from '@amon/shared/protocol'
+import type { ItemId, PieceKind, Side } from '@amon/shared/protocol'
 import type { GameSession, Marks } from './session.ts'
 
 export interface AmonTest {
@@ -15,6 +15,17 @@ export interface AmonTest {
   interact(): void
   piece(piece: PieceKind): void
   move(from: number, to: number, count: number): void
+  craft(item: ItemId, count: number): void
+  cancelCraft(index: number): void
+  learn(item: ItemId): void
+  /** Abre un contenedor por el id de su pieza. */
+  open(pieceId: number): void
+  /** Puerta, farol, fogata, horno o reciclador. */
+  toggle(pieceId: number): void
+  transfer(fromSide: Side, from: number, toSide: Side, to: number, count: number): void
+  /** Pone lo que muestra la vista previa. */
+  place(): void
+  drop(slot: number, count: number): void
   chat(text: string): void
   respawn(): void
   props(reach: number): ReturnType<GameSession['propsNear']>
@@ -63,6 +74,14 @@ export function exposeForTests(scripted: boolean): (session: GameSession | null)
       interact: () => { current?.interact() },
       piece: (piece) => { current?.setPiece(piece) },
       move: (from, to, count) => { current?.move(from, to, count) },
+      craft: (item, count) => { current?.craft(item, count) },
+      cancelCraft: (index) => { current?.cancelCraft(index) },
+      learn: (item) => { current?.learn(item) },
+      open: (pieceId) => { current?.open(pieceId) },
+      toggle: (pieceId) => { current?.toggle(pieceId) },
+      transfer: (fromSide, from, toSide, to, count) => { current?.transfer(fromSide, from, toSide, to, count) },
+      place: () => { current?.place() },
+      drop: (slot, count) => { current?.drop(slot, count) },
       chat: (text) => { current?.chat(text) },
       respawn: () => { current?.respawn() },
       props: (reach) => current?.propsNear(reach) ?? [],

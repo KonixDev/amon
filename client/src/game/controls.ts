@@ -14,7 +14,7 @@ const WHEEL_MS = 80
 
 export type Action =
   | { type: 'slot'; slot: number } | { type: 'wheel'; by: 1 | -1 }
-  | { type: 'reload' | 'interact' | 'rotate' | 'piece' | 'chat' | 'inventory' | 'escape' }
+  | { type: 'reload' | 'interact' | 'interactEnd' | 'rotate' | 'piece' | 'chat' | 'inventory' | 'escape' }
 
 export interface ControlEvents {
   action(action: Action): void
@@ -27,6 +27,8 @@ export class Controls {
   pitch = 0
   /** Botón izquierdo apretado. */
   using = false
+  /** E apretada: manteniéndola se levanta lo que se mira. */
+  interacting = false
   /** Con un panel abierto el juego no recibe teclas, salvo las que cierran. */
   private paused = false
   /** Multiplicador de sensibilidad: apuntando se mueve más despacio. */
@@ -48,7 +50,7 @@ export class Controls {
     const { signal } = this.abort
     const locked = (): boolean => document.pointerLockElement === canvas
     window.addEventListener('keydown', (e) => { this.keyDown(e) }, { signal })
-    window.addEventListener('keyup', (e) => { this.held.delete(e.code) }, { signal })
+    window.addEventListener('keyup', (e) => { this.keyUp(e.code) }, { signal })
     window.addEventListener('blur', () => { this.release() }, { signal })
     document.addEventListener('visibilitychange', () => { if (document.hidden) this.release() }, { signal })
     document.addEventListener('pointerlockchange', () => {
@@ -105,7 +107,15 @@ export class Controls {
     const action: Action | null = digit ? { type: 'slot', slot: Number(digit[1]) - 1 } : keyAction(e.code)
     if (!action) return
     e.preventDefault()
+    if (action.type === 'interact') this.interacting = true
     this.events.action(action)
+  }
+
+  keyUp(code: string): void {
+    this.held.delete(code)
+    if (code !== 'KeyE' || !this.interacting) return
+    this.interacting = false
+    this.events.action({ type: 'interactEnd' })
   }
 
   wheel(deltaY: number, now: number): void {
@@ -125,6 +135,7 @@ export class Controls {
   release(): void {
     this.held.clear()
     this.using = false
+    this.interacting = false
     this.aiming = false
     this.clicks = 0
   }

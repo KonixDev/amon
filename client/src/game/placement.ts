@@ -1,14 +1,14 @@
 /** Dónde iría la pieza que se tiene en la mano, según hacia dónde se mira. */
-import { ActionCode, PieceKind } from '@amon/shared/protocol'
+import { ActionCode, FREE_SOCKET, PieceKind } from '@amon/shared/protocol'
 import type { BuildPiece } from '@amon/shared/protocol'
-import { BUILD_RANGE, PIECES, socketTransform, validatePlacement } from '@amon/shared/game'
+import { BUILD_RANGE, EXPLOSIVES, PIECES, socketTransform, validatePlacement } from '@amon/shared/game'
 import type { Placement, PlacementContext, PlacementRequest } from '@amon/shared/game'
-import { createRay, createRayHit, raycastWorld, resetHit, setRayFromView } from '@amon/shared/sim'
+import { createRay, createRayHit, raycastWorld, resetHit, setRayBetween, setRayFromView } from '@amon/shared/sim'
 
-/** Las que ofrece el plano. Falta la puerta: encastra y choca, pero todavía no se puede abrir. */
+/** Las que ofrece el plano. */
 export const PLAN_PIECES: readonly PieceKind[] = [
   PieceKind.Foundation, PieceKind.FoundationTri, PieceKind.Wall, PieceKind.HalfWall, PieceKind.DoorFrame, PieceKind.WindowFrame,
-  PieceKind.Floor, PieceKind.FloorTri, PieceKind.Roof, PieceKind.Stairs,
+  PieceKind.Floor, PieceKind.FloorTri, PieceKind.Roof, PieceKind.Stairs, PieceKind.Door,
 ]
 
 /** A cuánto del punto mirado puede quedar un encastre para que valga. */
@@ -63,6 +63,42 @@ export function previewPlacement(
   if (first) return first
   const request: PlacementRequest = {
     piece, targetId: 0, socket: 0, pos: { x: point.x, y: ctx.world.ground(point.x, point.z) ?? point.y, z: point.z }, yaw: eye.yaw + turn,
+  }
+  return { request, result: validatePlacement(request, ctx) }
+}
+
+/** Cuánto se baja desde el punto mirado buscando dónde apoyar un objeto. */
+const DROP_REACH = 4
+/** Más inclinado que esto no es un piso. */
+const FLAT = 0.9
+
+/**
+ * Dónde quedaría un objeto que se coloca: parado en lo que se mira. Mirando una pared va al pie; un explosivo, en
+ * cambio, va pegado a la cara que se mira.
+ */
+export function previewObject(piece: PieceKind, eye: Aim, turn: number, ctx: PlacementContext): Preview {
+  const { world } = ctx
+  setRayFromView(ray, eye.x, eye.y, eye.z, eye.yaw, eye.pitch, BUILD_RANGE)
+  resetHit(hit)
+  const found = raycastWorld(world, ray, hit)
+  let yaw = eye.yaw + turn
+  const flat = found && (hit.kind === 'terrain' || (hit.kind === 'box' && hit.ny > FLAT))
+  if (EXPLOSIVES[piece] && found && hit.kind === 'box') {
+    if (!flat) yaw = Math.atan2(hit.nx, hit.nz) + turn
+  } else if (!flat) {
+    // Al pie de lo que se mira, separado lo que ocupa el objeto; mirando al vacío, abajo de ese punto.
+    const reach = found ? hit.distance : FREE_DISTANCE
+    const { hx, hz } = PIECES[piece]
+    const away = found && hit.kind === 'box' ? Math.max(hx, hz) + 0.05 : 0
+    const x = eye.x + ray.dx * reach + (found ? hit.nx * away : 0)
+    const y = eye.y + ray.dy * reach
+    const z = eye.z + ray.dz * reach + (found ? hit.nz * away : 0)
+    setRayBetween(ray, x, y + 0.05, z, x, y - DROP_REACH, z)
+    resetHit(hit)
+    if (!raycastWorld(world, ray, hit)) Object.assign(hit, { kind: 'terrain', x, y, z })
+  }
+  const request: PlacementRequest = {
+    piece, targetId: hit.kind === 'box' ? hit.id : 0, socket: FREE_SOCKET, pos: { x: hit.x, y: hit.y, z: hit.z }, yaw,
   }
   return { request, result: validatePlacement(request, ctx) }
 }

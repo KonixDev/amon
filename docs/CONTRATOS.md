@@ -249,8 +249,9 @@ interface EntityHost { scene; camera; quality; add(object): void; remove(object)
 
 Con `?prueba=1` no se pide el mouse y se suma `window.__amon.test`:
 - `look(yaw, pitch)`, `press(botones, ms)` (promesa que termina al soltar), `use()` (un clic), `hold(ms)` (mantiene el clic), `select(slot)`, `reload()`, `interact()`, `piece(pieza)`, `move(de, a, cantidad)`, `chat(texto)`, `respawn()`.
+- Etapa 2: `craft(objeto, cantidad)`, `cancelCraft(índice)`, `learn(objeto)`, `open(pieza)` y `toggle(pieza)` (id de la pieza), `transfer(ladoDe, de, ladoA, a, cantidad)`, `place()` (pone lo que muestra la vista previa) y `drop(casilla, cantidad)`. `interact()` es un toque de E.
 - `props(radio)`: árboles y rocas en pie alrededor, con su `resourceId`.
-- `state()`: `screen`, `id`, `hp`, `dead`, `inventory`, `selected`, `players` (los que se dibujan, con posición), `pieces`, `bags`, `resources` cambiados, `build` (pieza, código y lugar de la vista previa), `lastDeath`, `chat`, `feed`, `retry`.
+- `state()`: `screen`, `id`, `hp`, `dead`, `inventory`, `selected`, `players` (los que se dibujan, con posición), `pieces`, `bags`, `resources` cambiados, `build` (pieza, código y lugar de la vista previa), `lastDeath`, `chat`, `feed`, `retry`, `panel` (`none`, `inventory`, `chat`, `code`), `target` (pieza que se mira y qué hace la E), `busy`, `container` abierto (o `null`), `queue`, `learned`, `beds` y `workbench` (nivel de la mesa cercana; se mira con el panel abierto).
 
 `client/src/render/entities/api.ts` (`GameEntities`) es lo que el juego le pide a la capa de entidades; tampoco tiene tipos de Three.js.
 - `setPiece(id, pieza, x, y, z, yaw, nivel = Tier.Wood, state = 0)`, con `state` = bits de `PieceState`. Se la llama al llegar la pieza **y en cada `BuildUpdate`**: con el mismo `id` actualiza (la puerta gira, la cerradura aparece, lo encendido alumbra).
@@ -286,6 +287,7 @@ Suma a lo de arriba; lo que no se nombra sigue igual. `WORLDGEN_VERSION` no camb
 
 ## 11. Mensajes nuevos
 Topes en `messages.ts`: `MAX_CONTAINER_SLOTS` 48, `MAX_CRAFT_JOBS` 8, `MAX_CRAFT_COUNT` 20, `MAX_BEDS` 8, `CODE_LENGTH` 4. `ANY_SLOT` y `FREE_SOCKET` son el 255 de `Transfer.to` y de `Build.socket`. `Use.code` va vacío si la acción no lo pide; que sean cifras lo mira el servidor.
+El cliente no muestra un `Container` que no pidió con `Use`/`Open`, ni lo que llega entre que manda `CloseContainer` y recibe su `ActionResult`.
 
 Cliente → servidor (ritmo por segundo, ráfaga)
 | id | nombre | campos | ritmo |

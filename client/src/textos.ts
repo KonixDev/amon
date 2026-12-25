@@ -1,7 +1,12 @@
 /** Todos los textos visibles del cliente. */
 import { ActionCode, ItemId, PieceKind, RejectCode } from '@amon/shared/protocol'
 import type { SiteKind } from '@amon/shared/worldgen'
+import type { RecipeGroup } from './game/crafting.ts'
+import type { UseLabel } from './game/look.ts'
+import type { DropProblem } from './game/stash.ts'
 import type { HostError } from './net/desktop.ts'
+
+const POINTS = ['N', 'NE', 'E', 'SE', 'S', 'SO', 'O', 'NO'] as const
 
 export const TEXTOS = {
   seed: 'Semilla',
@@ -90,7 +95,7 @@ export const TEXTOS = {
     leave: 'Salir de la partida',
     keys: [
       ['WASD', 'moverse'], ['Shift', 'correr'], ['C o Ctrl', 'agacharse'], ['Espacio', 'saltar'], ['Clic', 'usar'], ['Clic derecho', 'apuntar'],
-      ['1–6 o rueda', 'elegir'], ['R', 'recargar'], ['E', 'juntar'], ['Q y G', 'cambiar y rotar la pieza'], ['Tab', 'inventario'], ['T o Enter', 'chat'],
+      ['1–6 o rueda', 'elegir'], ['R', 'recargar'], ['E', 'usar y juntar'], ['Q y G', 'cambiar y rotar la pieza'], ['Tab', 'inventario y fabricar'], ['T o Enter', 'chat'],
     ] as const,
   },
   hud: {
@@ -100,18 +105,77 @@ export const TEXTOS = {
       [ItemId.Bandage]: 'Poniendo la venda', [ItemId.Syringe]: 'Poniendo la jeringa', [ItemId.Medkit]: 'Usando el botiquín',
     } as Partial<Record<ItemId, string>>,
     take: 'Juntar la bolsa',
-    points: ['N', 'NE', 'E', 'SE', 'S', 'SO', 'O', 'NO'] as const,
+    points: POINTS,
     build: 'Clic para construir',
     buildKeys: 'Q cambia de pieza · G la rota',
+    place: 'Clic para colocar',
+    placeKeys: 'G gira',
+    use: {
+      open: 'Abrir', openDoor: 'Abrir puerta', closeDoor: 'Cerrar puerta', turnOn: 'Prender', turnOff: 'Apagar', craft: 'Fabricar', addLock: 'Poner la cerradura',
+    } satisfies Record<UseLabel, string>,
+    pickUp: 'Levantar',
+    pickUpHold: 'mantené',
     cost: (count: number, item: string, have: number): string => `${count} de ${item.toLowerCase()} (tenés ${have})`,
   },
-  inventory: { title: 'Inventario', belt: 'En la mano', help: 'Arrastrá para mover. Con clic derecho movés la mitad.' },
+  inventory: { title: 'Inventario', belt: 'En la mano', help: 'Clic derecho lleva la mitad. Soltá afuera del panel para tirar.' },
+  container: {
+    help: 'Shift y clic lo manda al otro lado.',
+    input: 'Entrada', output: 'Salida',
+    turnOn: 'Prender', turnOff: 'Apagar', on: 'Prendido', off: 'Apagado',
+    /** Por qué no prende. */
+    idle: { oven: 'Le falta madera para prender.', recycler: 'Poné en la entrada algo para reciclar.' },
+    drop: { outOnly: 'De acá solo se puede sacar.', taken: 'Ahí no entra.' } satisfies Record<DropProblem, string>,
+    notes: {
+      [PieceKind.ScrapCrate]: 'De acá solo se puede sacar.', [PieceKind.ToolCupboard]: 'Con materiales adentro, la base no se desgasta.',
+      [PieceKind.Campfire]: 'Quema madera y deja carbón.', [PieceKind.Furnace]: 'Con madera, funde mineral y azufre.',
+      [PieceKind.Recycler]: 'Devuelve la mitad de los materiales y algo de chatarra.',
+    } as Partial<Record<PieceKind, string>>,
+  },
+  crafting: {
+    title: 'Fabricar',
+    search: 'Buscar',
+    all: 'Todo',
+    groups: { tools: 'Herramientas', weapons: 'Armas', ammo: 'Munición', medical: 'Curación', base: 'Base' } satisfies Record<RecipeGroup, string>,
+    nothing: 'No hay nada con ese nombre.',
+    yields: (count: number): string => `Salen ${count}`,
+    bench: (level: number, near: boolean): string => `Mesa de trabajo ${level}${near ? ', al lado' : ': no hay una cerca'}`,
+    noBench: 'Se hace en cualquier lado',
+    has: (have: number, need: number): string => `${have} / ${need}`,
+    lacks: (count: number): string => `faltan ${count}`,
+    max: 'Máx.',
+    amount: 'Cantidad',
+    make: (count: number): string => (count > 1 ? `Fabricar ${count}` : 'Fabricar'),
+    learn: (scrap: number): string => `Aprender por ${scrap} de chatarra`,
+    unknown: 'Todavía no lo aprendiste.',
+    /** `have` = la chatarra que hay. */
+    noScrap: (have: number): string => `Te falta chatarra: tenés ${have}.`,
+    learnFar: (level: number): string => `Para aprenderlo tenés que estar al lado de una mesa de trabajo ${level}.`,
+    needsBench: (level: number): string => `Acercate a una mesa de trabajo ${level}.`,
+    missing: (names: string[]): string => `Te falta ${names.join(' y ').toLowerCase()}.`,
+    queue: 'En la cola',
+    empty: 'Lo que fabriques aparece acá.',
+    cancel: (item: string): string => `Cancelar ${item.toLowerCase()}`,
+  },
+  seconds: (ms: number): string => {
+    const total = Math.ceil(ms / 1000)
+    return total < 60 ? `${total} s` : `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')} min`
+  },
+  code: {
+    set: 'Elegí un código', enter: 'Escribí el código',
+    setHelp: 'Cuatro cifras. La cerradura queda trabada y te recuerda.', enterHelp: 'Si le errás, te lastima.',
+    label: 'Código de 4 cifras', send: 'Listo', erase: 'Borrar',
+  },
   chat: { placeholder: 'Escribí y apretá Enter', system: 'Servidor' },
   death: {
     title: 'Moriste',
     by: (killer: string, item: string, metres: number): string => `Te mató ${killer} con ${item.toLowerCase()}, a ${metres} m.`,
     alone: 'Quedó una bolsa con tus cosas en el lugar.',
-    respawn: 'Reaparecer',
+    respawn: 'Reaparecer en la costa',
+    respawnOnly: 'Reaparecer',
+    beds: 'Tus bolsas de dormir',
+    bed: (n: number, metres: number, point: number): string => `Bolsa ${n}, a ${metres} m al ${POINTS[point]}`,
+    bedReady: 'Lista',
+    bedWait: (left: string): string => `En ${left}`,
   },
   items: {
     [ItemId.None]: 'Nada', [ItemId.Rock]: 'Piedra de mano', [ItemId.StoneHatchet]: 'Hacha de piedra', [ItemId.BuildingPlan]: 'Plano de construcción',

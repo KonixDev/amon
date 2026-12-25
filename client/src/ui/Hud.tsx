@@ -1,6 +1,7 @@
 import { ActionCode, ChatKind, ItemId, MAX_CHAT } from '@amon/shared/protocol'
-import { BELT_SLOTS, countItem, pieceCost, rangedOf } from '@amon/shared/game'
+import { BELT_SLOTS, PIECES, countItem, pieceCost, rangedOf } from '@amon/shared/game'
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
+import { PICK_UP_MS } from '../game/look.ts'
 import type { GameSession } from '../game/session.ts'
 import type { UiState } from '../game/state.ts'
 import { TEXTOS } from '../textos.ts'
@@ -15,7 +16,7 @@ export function Hud({ ui, session }: { ui: UiState; session: GameSession }) {
   return (
     <div class="hud">
       {playing && <Compass session={session} />}
-      {playing && ui.panel !== 'inventory' && !(ui.aiming && ranged) && <div class={`crosshair${ui.canTake ? ' active' : ''}`} />}
+      {playing && ui.panel !== 'inventory' && !(ui.aiming && ranged) && <div class={`crosshair${ui.canTake || ui.target ? ' active' : ''}`} />}
       {playing && ui.aiming && ranged && <div class="crosshair dot" />}
       {ui.hit && <div key={ui.hit.key} class={`hitmark${ui.hit.killed ? ' killed' : ui.hit.head ? ' head' : ''}`} />}
       {ui.hurt.map((h) => <div key={h.key} class="hurt" style={{ transform: `rotate(${-h.angle}rad)` }}><i /></div>)}
@@ -23,7 +24,7 @@ export function Hud({ ui, session }: { ui: UiState; session: GameSession }) {
       <Feed ui={ui} />
       <Chat ui={ui} session={session} />
       {ui.retry > 0 && <p class="banner" role="status">{TEXTOS.retrying(ui.retry)}</p>}
-      {playing && <Center ui={ui} />}
+      {playing && ui.panel !== 'inventory' && ui.panel !== 'code' && <Center ui={ui} />}
       {playing && (
         <div class="gathered">
           {ui.gathered.map((g) => <p key={g.key}><ItemIcon item={g.item} />{TEXTOS.items[g.item]} <b>+{g.count}</b></p>)}
@@ -60,18 +61,24 @@ function Vital({ name, value, max, kind }: { name: string; value: number; max: n
 
 /** Lo que pasa cerca de la mira: construir, juntar, recargar y avisos. */
 function Center({ ui }: { ui: UiState }) {
-  const { build, busy, notice } = ui
+  const { build, busy, notice, target } = ui
   const cost = build && pieceCost(build.piece)?.[0]
+  // Lo que se coloca cuesta lo que se tiene en la mano: no hay nada que contar.
+  const object = build !== null && PIECES[build.piece].group === 'placeable'
   return (
     <div class="center">
       {notice && <p key={notice.key} class="notice">{TEXTOS.codes[notice.code]}</p>}
       {busy && <div class="busy" key={busy.key}><span>{T.healing[busy.item] ?? T.reload}</span><i style={{ animationDuration: `${busy.ms}ms` }} /></div>}
-      {ui.canTake && <p><kbd>E</kbd> {T.take}</p>}
+      {target?.tap && <p class="use"><kbd>E</kbd> {T.use[target.tap]}</p>}
+      {ui.canTake && <p class="use"><kbd>E</kbd> {T.take}</p>}
+      {target?.pickUp && (
+        <p class="use hold"><kbd>E</kbd> <small>{T.pickUpHold}</small> {T.pickUp}{ui.lifting && <i style={{ animationDuration: `${PICK_UP_MS}ms` }} />}</p>
+      )}
       {build && cost && (
         <div class={`build ${build.code === ActionCode.Ok ? 'ok' : 'bad'}`}>
-          <strong>{TEXTOS.pieces[build.piece]}</strong> {T.cost(cost.count, TEXTOS.items[cost.item], countItem(ui.inventory, cost.item))}
-          {!notice && <p>{build.code === ActionCode.Ok ? T.build : TEXTOS.codes[build.code]}</p>}
-          <small>{T.buildKeys}</small>
+          <strong>{TEXTOS.pieces[build.piece]}</strong>{!object && ` ${T.cost(cost.count, TEXTOS.items[cost.item], countItem(ui.inventory, cost.item))}`}
+          {!notice && <p>{build.code === ActionCode.Ok ? (object ? T.place : T.build) : TEXTOS.codes[build.code]}</p>}
+          <small>{object ? T.placeKeys : T.buildKeys}</small>
         </div>
       )}
     </div>

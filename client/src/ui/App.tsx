@@ -6,12 +6,14 @@ import { desktop } from '../net/desktop.ts'
 import { browserStore, read, tokenFor } from '../net/token.ts'
 import type { Quality } from '../render/api.ts'
 import { TEXTOS } from '../textos.ts'
+import { CodePad } from './CodePad.tsx'
+import { Death } from './Death.tsx'
 import { Entry, Loading } from './Entry.tsx'
 import type { EntryForm } from './Entry.tsx'
 import type { Hosted } from './Host.tsx'
 import { useUi } from './hooks.ts'
 import { Hud } from './Hud.tsx'
-import { InventoryPanel } from './Inventory.tsx'
+import { Workspace } from './Workspace.tsx'
 
 const NAME_KEY = 'amon.name'
 const HOST_KEY = 'amon.host'
@@ -60,6 +62,9 @@ export function App({ store, served, quality, scripted, world, onSession }: AppP
     created.start()
   }
 
+  // Siempre el mismo nodo: el panel se suscribe solo a lo que muestra y no se dibuja con cada cambio del HUD.
+  const workspace = useMemo(() => session && <Workspace store={store} session={session} />, [store, session])
+
   if (ui.screen === 'loading') return <Loading ui={ui} />
   if (ui.screen === 'entry' || !session) {
     return <Entry ui={ui} initial={form} onEnter={(next) => { enter(next) }} onHosted={(hosted) => { enter(hosted, hosted) }} onError={(error) => { store.set({ error }) }} />
@@ -68,8 +73,9 @@ export function App({ store, served, quality, scripted, world, onSession }: AppP
   return (
     <>
       <Hud ui={ui} session={session} />
-      {ui.panel === 'inventory' && <InventoryPanel ui={ui} session={session} />}
-      {ui.death && <Death ui={ui} session={session} />}
+      {ui.panel === 'inventory' && workspace}
+      {ui.panel === 'code' && ui.code && <CodePad pad={ui.code} session={session} />}
+      {ui.death && <Death death={ui.death} session={session} />}
       {paused && <Pause session={session} shared={shared} />}
     </>
   )
@@ -93,19 +99,6 @@ function Pause({ session, shared }: { session: GameSession; shared: string[] | n
           {shared !== null ? TEXTOS.host.close : TEXTOS.pause.leave}
         </button>
       )}
-    </div>
-  )
-}
-
-function Death({ ui, session }: { ui: ReturnType<typeof useUi>; session: GameSession }) {
-  const { death } = ui
-  if (!death) return null
-  return (
-    <div class="death" role="alertdialog" aria-labelledby="death-title">
-      <h2 id="death-title">{TEXTOS.death.title}</h2>
-      {death.killer !== '' && <p>{TEXTOS.death.by(death.killer, TEXTOS.items[death.item], Math.round(death.distance))}</p>}
-      <p class="quiet">{TEXTOS.death.alone}</p>
-      <button type="button" autofocus onClick={() => { session.respawn() }}>{TEXTOS.death.respawn}</button>
     </div>
   )
 }
