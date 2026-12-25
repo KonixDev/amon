@@ -6,12 +6,14 @@ import { ASSETS_DIR, ensureDir } from './paths.ts'
 import { modelGltf } from './polyhaven.ts'
 import { rawMaterial } from './trees.ts'
 
-interface Look {
+export interface Look {
   source: string
   saturation?: number
   brightness?: number
   /** Giro de tono en grados. */
   hue?: number
+  /** Cuánto de metal, de 0 a 1. */
+  metal?: number
 }
 
 /** Materiales propios de las piezas armadas por código, desde texturas CC0. */
@@ -29,7 +31,7 @@ const MATERIALS: Readonly<Record<string, Look>> = {
 export async function prepareMaterials(looks: Readonly<Record<string, Look>>, dir: string): Promise<void> {
   await Promise.all(
     Object.entries(looks).map(async ([name, look]) => {
-      await rawMaterial(look.source, dir, name)
+      await rawMaterial(look.source, dir, name, Math.round((look.metal ?? 0) * 255))
       await sharp(join(dir, `${name}.color.jpg`))
         .modulate({ saturation: look.saturation ?? 1, brightness: look.brightness ?? 1, hue: look.hue ?? 0 })
         .png()

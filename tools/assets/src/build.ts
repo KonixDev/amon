@@ -2,6 +2,7 @@ import { join } from 'node:path'
 import { creditsMarkdown } from './credits.ts'
 import { buildProps, buildWeapons } from './gear.ts'
 import { buildIcons } from './icons.ts'
+import { buildArms, buildPlaceables } from './items.ts'
 import { MANIFEST_PATH, buildManifest } from './manifest.ts'
 import { ASSETS_DIR, ensureDir } from './paths.ts'
 import { buildPieces } from './pieces.ts'
@@ -16,6 +17,8 @@ const GROUPS: Readonly<Record<string, () => Promise<void>>> = {
   rocks: buildRocks,
   weapons: buildWeapons,
   props: buildProps,
+  arms: buildArms,
+  placeables: buildPlaceables,
   build: buildPieces,
   player: buildPlayer,
   icons: buildIcons,
@@ -29,7 +32,10 @@ if (unknown.length > 0) {
 }
 
 ensureDir(ASSETS_DIR)
-await Promise.all((asked.length > 0 ? asked : Object.keys(GROUPS)).map((group) => GROUPS[group]?.()))
+const groups = asked.length > 0 ? asked : Object.keys(GROUPS)
+await Promise.all(groups.filter((group) => group !== 'icons').map((group) => GROUPS[group]?.()))
+// Los íconos se dibujan con los modelos: van al final.
+if (groups.includes('icons')) await buildIcons()
 await Bun.write(join(ASSETS_DIR, 'CREDITOS.md'), creditsMarkdown())
 const manifest = await buildManifest()
 await Bun.write(MANIFEST_PATH, `${JSON.stringify(manifest, null, 2)}\n`)

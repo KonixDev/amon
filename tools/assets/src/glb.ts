@@ -27,6 +27,8 @@ export interface PackOptions {
   textureSize?: Record<string, number>
   /** Materiales con recorte de alfa y doble cara. */
   cutout?: readonly string[]
+  /** `LOD1` y `LOD2` con escala 0, como las piezas: quien dibuja la escena entera ve solo `LOD0`. */
+  hideFar?: boolean
 }
 
 function findMap(dir: string, material: string, kind: MapKind): string | undefined {
@@ -70,6 +72,7 @@ export async function packModel(raw: string, target: string, options: PackOption
   await attachTextures(doc, dirname(raw), options)
   await doc.transform(dedup(), prune({ keepAttributes: true, keepLeaves: true }), weld())
   await io.write(raw.replace(/\.glb$/, '.view.glb'), doc)
+  if (options.hideFar) for (const node of doc.getRoot().listNodes()) if (/^LOD[12]$/.test(node.getName())) node.setScale([0, 0, 0])
   // Las posiciones quedan en metros y en coma flotante: así la geometría se puede instanciar sin la matriz del nodo.
   await doc.transform(
     reorder({ encoder: MeshoptEncoder, target: 'size' }),

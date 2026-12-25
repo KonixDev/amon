@@ -2,7 +2,7 @@ import { existsSync, readdirSync, statSync } from 'node:fs'
 import { join, relative, sep } from 'node:path'
 import sharp from 'sharp'
 import { type ModelInfo, inspectModel } from './glb.ts'
-import { MODELS } from './limits.ts'
+import { type Collider, MODELS } from './limits.ts'
 import { ASSETS_DIR, CACHE_DIR } from './paths.ts'
 import { TERRAIN, TERRAIN_SIZE } from './terrain.ts'
 
@@ -23,7 +23,7 @@ export interface Manifest {
     order: string[]
     materials: Record<string, { color: string; normal: string; orm: string; meters: number }>
   }
-  models: Record<string, ModelInfo & { impostor?: Impostor }>
+  models: Record<string, ModelInfo & { impostor?: Impostor; collider?: Collider }>
   files: Record<string, number>
   totalBytes: number
 }
@@ -55,11 +55,11 @@ async function impostorOf(model: string, previous?: Impostor): Promise<Impostor 
 export async function buildManifest(): Promise<Manifest> {
   const previous = existsSync(MANIFEST_PATH) ? ((await Bun.file(MANIFEST_PATH).json()) as Manifest) : undefined
   const models: Manifest['models'] = {}
-  for (const model of Object.keys(MODELS)) {
+  for (const [model, { collider }] of Object.entries(MODELS)) {
     const path = join(ASSETS_DIR, model)
     if (!existsSync(path)) continue
     const impostor = await impostorOf(model, previous?.models[model]?.impostor)
-    models[model] = { ...(await inspectModel(path)), ...(impostor ? { impostor } : {}) }
+    models[model] = { ...(await inspectModel(path)), ...(impostor ? { impostor } : {}), ...(collider ? { collider } : {}) }
   }
   const files: Record<string, number> = {}
   for (const path of listAssets()) {

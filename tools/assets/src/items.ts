@@ -1,0 +1,142 @@
+/** Etapa 2: armas, herramientas y colocables. La geometría sale de `blender/arms.py` y `blender/placeables.py`. */
+import { join } from 'node:path'
+import { rawDir, runBlender, SOURCE_DIR } from './blender.ts'
+import { type Look, prepareMaterials } from './gear.ts'
+import { packModel } from './glb.ts'
+import { MODELS } from './limits.ts'
+import { ASSETS_DIR, ensureDir } from './paths.ts'
+import { modelGltf } from './polyhaven.ts'
+
+const MATERIALS: Readonly<Record<string, Look>> = {
+  wood: { source: 'rough_wood', saturation: 1.7, brightness: 0.78 },
+  planks: { source: 'rough_wood', saturation: 1.5, brightness: 0.82 },
+  /** Madera aceitada de culatas. */
+  stock: { source: 'rough_wood', saturation: 2.1, brightness: 0.5, hue: -8 },
+  hide: { source: 'fabric_leather_02', saturation: 0.45, brightness: 0.48 },
+  sack: { source: 'hessian_230', saturation: 0.7, brightness: 0.7 },
+  string: { source: 'hessian_230', saturation: 0.55, brightness: 0.8 },
+  burnt: { source: 'hessian_230', saturation: 0.35, brightness: 0.24 },
+  flint: { source: 'rock_face_03', saturation: 0.2, brightness: 0.75 },
+  stone: { source: 'rock_face_03', saturation: 0.32, brightness: 0.7 },
+  bark: { source: "pine_bark", saturation: 0.8, brightness: 0.85 },
+  mortar: { source: "rock_face_03", saturation: 0.15, brightness: 0.38 },
+  coal: { source: 'rock_face_03', saturation: 0.05, brightness: 0.2 },
+  powder: { source: 'rock_face_03', saturation: 0.05, brightness: 0.36 },
+  sulfur: { source: 'rock_face_03', saturation: 1.9, brightness: 1.45, hue: 24 },
+  gunmetal: { source: 'green_metal_rust', saturation: 0.1, brightness: 0.42, metal: 0.45 },
+  worn: { source: 'rusty_metal_04', saturation: 0.3, brightness: 0.62, metal: 0.45 },
+  wire: { source: 'rusty_metal_04', saturation: 0.3, brightness: 0.9, metal: 0.45 },
+  rust: { source: 'rust_coarse_01', saturation: 0.75, brightness: 0.75, metal: 0.25 },
+  ingot: { source: 'green_metal_rust', saturation: 0.08, brightness: 1.9, metal: 0.8 },
+  brass: { source: 'green_metal_rust', saturation: 2.2, brightness: 1.9, hue: -58, metal: 0.6 },
+  copper: { source: 'green_metal_rust', saturation: 1.7, brightness: 1.4, hue: -82, metal: 0.6 },
+  red: { source: 'green_metal_rust', saturation: 2.2, brightness: 0.95, hue: -112 },
+  olive: { source: 'green_metal_rust', saturation: 0.55, brightness: 0.9, hue: -30, metal: 0.15 },
+  yellow: { source: 'rusty_metal_03', saturation: 0.75, brightness: 0.72, metal: 0.15 },
+  blanket: { source: 'rough_linen', saturation: 0.6, brightness: 0.36, hue: -125 },
+  lining: { source: 'rough_linen', saturation: 0.5, brightness: 0.42, hue: -195 },
+}
+
+interface Recipe {
+  scans: readonly string[]
+  /** Materiales de `MATERIALS` que usa: de acá salen los créditos, y un test lo compara con el archivo final. */
+  looks: readonly string[]
+}
+const RECIPES: Readonly<Record<string, Recipe>> = {
+  hammer: { scans: ['cross_pein_hammer'], looks: [] },
+  stone_pickaxe: { scans: [], looks: ['flint', 'hide', 'wood'] },
+  metal_hatchet: { scans: ['wooden_axe_03'], looks: [] },
+  metal_pickaxe: { scans: ['picke_dirty_01'], looks: [] },
+  torch: { scans: [], looks: ['burnt', 'hide', 'sack', 'string', 'wood'] },
+  spear: { scans: [], looks: ['flint', 'hide', 'string', 'wood'] },
+  machete: { scans: ['machete'], looks: [] },
+  crossbow: { scans: [], looks: ['gunmetal', 'rust', 'stock', 'string', 'wood', 'worn'] },
+  pipe_pistol: { scans: [], looks: ['gunmetal', 'hide', 'rust', 'wood', 'worn'] },
+  shotgun: { scans: [], looks: ['brass', 'burnt', 'gunmetal', 'stock', 'string', 'worn'] },
+  smg: { scans: [], looks: ['gunmetal', 'hide', 'stock', 'worn'] },
+  bolt_rifle: { scans: ['bolt_action_rifle_7_62'], looks: [] },
+  small_box: { scans: ['wooden_crate_01'], looks: [] },
+  large_box: { scans: ['wooden_military_crate'], looks: [] },
+  sleeping_bag: { scans: [], looks: ['blanket', 'hide', 'lining', 'sack'] },
+  tool_cupboard: { scans: ['painted_wooden_cabinet_02', 'oil_tin', 'ammo_box', 'cross_pein_hammer'], looks: ['rust', 'string', 'worn'] },
+  campfire: { scans: ['stone_fire_pit'], looks: ['bark', 'coal'] },
+  furnace: { scans: [], looks: ['mortar', 'rust', 'stone'] },
+  workbench_1: { scans: ['bench_vice_01', 'handsaw_wood', 'cross_pein_hammer'], looks: ['planks', 'rust'] },
+  workbench_2: { scans: ['bench_vice_01', 'old_drill_press', 'metal_toolbox', 'combination_wrench'], looks: ['gunmetal', 'olive', 'rust', 'worn'] },
+  workbench_3: { scans: ['bench_vice_01', 'handsaw_wood', 'cross_pein_hammer', 'combination_wrench', 'retro_multimeter', 'metal_toolbox'], looks: ['gunmetal', 'olive', 'red', 'worn', 'yellow'] },
+  lantern: { scans: ['Lantern_01'], looks: [] },
+  homemade_bomb: { scans: ['oil_tin'], looks: ['burnt', 'rust', 'sack', 'string', 'worn'] },
+  explosive_charge: { scans: ['alarm_clock_01'], looks: ['blanket', 'brass', 'hide', 'planks', 'red', 'sack', 'wire', 'worn'] },
+  code_lock: { scans: [], looks: ['gunmetal', 'rust', 'worn'] },
+  recycler: { scans: [], looks: ['burnt', 'gunmetal', 'olive', 'rust', 'worn', 'yellow'] },
+  scrap_crate: { scans: ['old_military_crate'], looks: ['olive', 'rust', 'worn'] },
+  icon_metal: { scans: [], looks: ['ingot'] },
+  icon_sulfur_powder: { scans: [], looks: ['sulfur'] },
+  icon_charcoal: { scans: [], looks: ['coal'] },
+  icon_gunpowder: { scans: [], looks: ['powder', 'worn'] },
+  icon_shell: { scans: [], looks: ['brass', 'red'] },
+  icon_ammo_762: { scans: [], looks: ['brass', 'copper'] },
+  icon_syringe: { scans: [], looks: ['worn'] },
+  icon_medkit: { scans: ['medical_box'], looks: [] },
+}
+
+/** Modelos que solo sirven para dibujar su ícono: quedan en la carpeta temporal. */
+export const ICON_MODELS = [
+  'icon_metal', 'icon_sulfur_powder', 'icon_charcoal', 'icon_gunpowder', 'icon_shell', 'icon_ammo_762', 'icon_syringe', 'icon_medkit',
+] as const
+
+/** Lo que se ve chico adentro de otro objeto no necesita su textura entera. */
+const ACCESSORIES = [
+  'bench_vice_01', 'handsaw_wood', 'cross_pein_hammer', 'combination_wrench', 'retro_multimeter', 'metal_toolbox', 'oil_tin', 'ammo_box',
+  'old_drill_press', 'alarm_clock_01',
+]
+/** Ataduras, cables y detalles finos. */
+const FINE = ['string', 'wire', 'brass', 'copper', 'red', 'burnt', 'hide', 'sack']
+/** Donde el accesorio es el objeto. */
+const STARS: Readonly<Record<string, string>> = { hammer: 'cross_pein_hammer', homemade_bomb: 'oil_tin' }
+
+const textureSize = (name: string): Record<string, number> => Object.fromEntries([
+  ...Object.keys(MATERIALS).map((material) => [material, FINE.includes(material) ? 256 : 512]),
+  ...ACCESSORIES.filter((id) => STARS[name] !== id).map((id) => [`m_${id}`, 256]),
+])
+
+interface Job { name: string; limits: readonly number[]; target: string }
+let prepared: Promise<void> | undefined
+let packing: Promise<void> = Promise.resolve()
+
+/** Primero todo Blender y después empaquetar de a uno: mezclado, Bun 1.5.0 se cae cada tanto («Bus error»). */
+async function buildItems(script: string, jobs: readonly Job[]): Promise<void> {
+  const raw = ensureDir(rawDir('items'))
+  prepared ??= prepareMaterials(MATERIALS, raw)
+  await prepared
+  await Promise.all([...new Set(jobs.flatMap(({ name }) => RECIPES[name]?.scans ?? []))].map((id) => modelGltf(id)))
+  await Promise.all(jobs.map(({ name, limits }) => runBlender(script, [SOURCE_DIR, raw, name, limits.join(',')])))
+  packing = packing.then(async () => {
+    for (const { name, target } of jobs) {
+      await packModel(join(raw, `${name}.glb`), target, { textureSize: textureSize(name), hideFar: true })
+    }
+  })
+  await packing
+}
+
+/** Los materiales con textura que un objeto declara. */
+export const looksOf = (name: string): readonly string[] => RECIPES[name]?.looks ?? []
+export const isLook = (material: string): boolean => material in MATERIALS
+
+/** Escaneos y texturas de Poly Haven de un objeto o de un ícono. */
+export function itemSources(name: string): string[] {
+  const recipe = RECIPES[name] ?? RECIPES[`icon_${name}`]
+  if (!recipe) throw new Error(`Falta la receta de ${name}`)
+  return [...new Set([...recipe.scans, ...recipe.looks.map((look) => MATERIALS[look]?.source ?? look)])]
+}
+
+/** Todo lo de `MODELS` marcado con el script pedido. */
+const buildAll = (script: 'arms.py' | 'placeables.py'): Promise<void> =>
+  buildItems(script, Object.entries(MODELS).filter(([, spec]) => spec.script === script).map(([path, spec]) =>
+    ({ name: path.replace(/^.*\/|\.glb$/g, ''), limits: spec.limits, target: join(ASSETS_DIR, path) })))
+
+export const buildArms = (): Promise<void> => buildAll('arms.py')
+export const buildPlaceables = (): Promise<void> => buildAll('placeables.py')
+export const iconModelPath = (name: string): string => join(rawDir('items'), `${name}.packed.glb`)
+export const buildIconModels = (): Promise<void> =>
+  buildItems('arms.py', ICON_MODELS.map((name) => ({ name, limits: [60000], target: iconModelPath(name) })))

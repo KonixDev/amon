@@ -1,4 +1,6 @@
-import { SHEET_ICONS } from './icons.ts'
+import { RENDERED_ICONS, SHEET_NAMES } from './icons.ts'
+import { itemSources } from './items.ts'
+import { MODELS } from './limits.ts'
 import { TERRAIN } from './terrain.ts'
 
 export interface Credit {
@@ -29,14 +31,38 @@ const AUTHORS: Readonly<Record<string, string>> = {
   rough_wood: 'Rob Tuytel',
   bark_brown_02: 'Rob Tuytel',
   rock_boulder_dry: 'Dimitrios Savva, Rico Cilliers',
-  rusty_metal_sheet: 'Amal Kumar',
-  rust_coarse_01: 'Dimitrios Savva, Rico Cilliers',
   fabric_leather_02: 'Rob Tuytel',
   hessian_230: 'colormass, Rico Cilliers',
   rough_linen: 'colormass, Rico Cilliers',
   rock_face_03: 'Dario Barresi, Rico Cilliers',
   denim_fabric_03: 'colormass, Rico Cilliers',
   knitted_fleece: 'colormass, Rico Cilliers',
+  cross_pein_hammer: 'Tics',
+  wooden_axe_03: 'Ulan Cabanilla',
+  picke_dirty_01: 'Dennis Halbeck',
+  machete: 'Ulan Cabanilla',
+  bolt_action_rifle_7_62: 'Mateusz Sadek',
+  wooden_crate_01: 'James Ray Cock',
+  old_military_crate: 'Jack Mavar',
+  wooden_military_crate: 'Prabhjinder Singh',
+  stone_fire_pit: 'Sebastian Platen',
+  Lantern_01: 'Rajil Jose Macatangay',
+  oil_tin: 'Niklas',
+  alarm_clock_01: 'Yann Kervran, James Ray Cock',
+  bench_vice_01: 'Yann Kervran, Antanas Kep',
+  old_drill_press: 'Harsh Vardhan Singh',
+  metal_toolbox: 'Mateusz Sadek',
+  handsaw_wood: 'Konrad Szałankiewicz',
+  combination_wrench: 'BKS',
+  retro_multimeter: 'elli moeller',
+  painted_wooden_cabinet_02: 'Kirill Sannikov',
+  medical_box: 'Ulan Cabanilla',
+  ammo_box: 'DanKit',
+  rusty_metal_03: 'Amal Kumar',
+  rusty_metal_04: 'Amal Kumar',
+  rusty_metal_sheet: 'Amal Kumar',
+  green_metal_rust: 'Rob Tuytel',
+  rust_coarse_01: 'Dimitrios Savva, Rico Cilliers',
   leafy_grass: 'Charlotte Baglioni',
   withered_grass: 'Charlotte Baglioni',
   dirt: 'Charlotte Baglioni',
@@ -49,7 +75,11 @@ const AUTHORS: Readonly<Record<string, string>> = {
 const QUATERNIUS = 'https://quaternius.com/packs/universalanimationlibrary.html'
 
 function scanned(pattern: string, ids: readonly string[], changes: string): Credit {
-  const authors = new Set(ids.flatMap((id) => (AUTHORS[id] ?? '').split(', ')))
+  const authors = new Set(ids.flatMap((id) => {
+    const names = AUTHORS[id]
+    if (!names) throw new Error(`Falta el autor de ${id}`)
+    return names.split(', ')
+  }))
   return { pattern, origin: ph(...ids), author: [...authors].join(', '), license: CC0, changes }
 }
 
@@ -59,6 +89,9 @@ const CODED = 'Geometría hecha por código en este repo (tools/assets/blender);
 const RECOLORED = 'Reducida, recoloreada, oclusión/rugosidad/metal en un mapa, WebP'
 
 const DRAWN = 'Dibujado con el modelo del juego en tools/assets/src/icons-page.ts, 128 px, WebP'
+
+/** Los íconos que se dibujan con un modelo propio llevan los créditos de ese modelo. */
+const OLD_ICONS: readonly string[] = ['rock', 'building_plan', 'metal_ore', 'sulfur', 'cloth', 'pistol']
 
 export const CREDITS: readonly Credit[] = [
   ...Object.entries(TERRAIN).map(([name, material]) =>
@@ -80,6 +113,8 @@ export const CREDITS: readonly Credit[] = [
   scanned('models/weapons/rock_tool.glb', ['rock_07'], 'Reducido, escalado a la mano, color a paleta fría'),
   scanned('models/weapons/bow.glb', ['rough_wood', 'fabric_leather_02', 'hessian_230'], CODED),
   scanned('models/weapons/arrow.glb', ['rough_wood', 'fabric_leather_02', 'rock_face_03', 'rough_linen'], CODED),
+  ...Object.entries(MODELS).filter(([, spec]) => spec.script).map(([path]) =>
+    scanned(path, itemSources(path.replace(/^.*\/|\.glb$/g, '')), 'Armado y unido por código en este repo (tools/assets/blender) con escaneos y texturas del origen, reducidos y recoloreados; tres niveles, WebP y Meshopt')),
   scanned('models/props/loot_bag.glb', ['hessian_230'], CODED),
   scanned('models/build/*.glb', ['bark_brown_02', 'hessian_230', 'rough_wood', 'rock_boulder_dry', 'rusty_metal_sheet', 'rust_coarse_01'], 'Geometría hecha por código en este repo (tools/assets/blender/pieces.py); usan las texturas de `models/build/textures`'),
   scanned('models/build/textures/twig_*.webp', ['bark_brown_02'], RECOLORED),
@@ -94,7 +129,7 @@ export const CREDITS: readonly Credit[] = [
     license: CC0,
     changes: 'Ropa, mochila y antiparras hechas por código sobre el cuerpo; 8 clips elegidos y renombrados',
   },
-  ...SHEET_ICONS.map((name): Credit => ({
+  ...SHEET_NAMES.map((name): Credit => ({
     pattern: `icons/${name}.webp`,
     origin: 'Lámina generada con IA para este proyecto, Nano Banana 3 (tools/assets/icons/sheet.webp)',
     author: 'AMON (sin autor externo)',
@@ -106,6 +141,8 @@ export const CREDITS: readonly Credit[] = [
   scanned('icons/metal_ore.webp', ['namaqualand_boulder_03'], DRAWN),
   scanned('icons/sulfur.webp', ['namaqualand_boulder_02'], DRAWN),
   scanned('icons/cloth.webp', ['hessian_230'], `${DRAWN}. Tela doblada hecha por código con la textura de la bolsa`),
+  scanned('icons/pistol.webp', ['service_pistol'], DRAWN),
+  ...RENDERED_ICONS.filter((name) => !OLD_ICONS.includes(name)).map((name) => scanned(`icons/${name}.webp`, itemSources(name === 'rifle' ? 'bolt_rifle' : name), DRAWN)),
   { pattern: 'manifest.json', origin: OWN, author: 'AMON', license: CC0, changes: 'Índice generado' },
   { pattern: 'CREDITOS.md', origin: OWN, author: 'AMON', license: CC0, changes: 'Tabla generada' },
 ]

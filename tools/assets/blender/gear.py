@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bpy
 import numpy as np
 from mathutils import Matrix, Vector, noise
-from common import Builder, cli, copy_maps, decimate, export, join_all, material, only, reset, triangles, weld
+from common import Builder, cli, copy_maps, decimate, export, join_all, material, only, reset, triangles, weld, wrap
 
 SRC, OUT, NAME = cli()
 
@@ -31,21 +31,6 @@ def move(obj, fn):
     for v in obj.data.vertices:
         v.co = fn(v.co.copy())
     obj.data.update()
-
-
-def wrap(b, center, axis, rx, ry, turns, pitch, thick, mat, seed=0):
-    """Tiento enroscado alrededor de un mango."""
-    rng = random.Random(seed)
-    axis = axis.normalized()
-    s = axis.orthogonal().normalized()
-    o = axis.cross(s)
-    steps = int(turns * 12)
-    path = []
-    for i in range(steps + 1):
-        a = i / 12 * 2 * math.pi
-        k = 1 + rng.uniform(-0.03, 0.03)
-        path.append(center + axis * (pitch * (i / 12 - turns / 2)) + s * math.cos(a) * rx * k + o * math.sin(a) * ry * k)
-    b.tube(path, [thick] * len(path), 5, mat, v_scale=4, cap=False)
 
 
 def pistol():

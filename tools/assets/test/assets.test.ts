@@ -1,9 +1,11 @@
 import { describe, expect, test } from 'bun:test'
 import { existsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { ItemId } from '@amon/shared/protocol'
 import sharp from 'sharp'
 import { CREDITS, creditsMarkdown, matches } from '../src/credits.ts'
-import { ICON_SIZE, MAX_ICONS_BYTES, RENDERED_ICONS, SHEET_ICONS } from '../src/icons.ts'
+import { ICON_SIZE, MAX_ICONS_BYTES, RENDERED_ICONS, SHEET_NAMES } from '../src/icons.ts'
+import { isLook, looksOf } from '../src/items.ts'
 import { MAX_FILE_BYTES, MAX_TOTAL_BYTES, MODELS } from '../src/limits.ts'
 import { MANIFEST_PATH, type Manifest, buildManifest, imageSize, listAssets } from '../src/manifest.ts'
 import { ASSETS_DIR } from '../src/paths.ts'
@@ -56,7 +58,7 @@ describe('terreno', () => {
 
 test('íconos: están todos, cuadrados, con fondo transparente y livianos', async () => {
   let bytes = 0
-  for (const name of [...SHEET_ICONS, ...RENDERED_ICONS]) {
+  for (const name of [...SHEET_NAMES, ...RENDERED_ICONS]) {
     const path = join(ASSETS_DIR, 'icons', `${name}.webp`)
     expect(await imageSize(path)).toEqual({ width: ICON_SIZE, height: ICON_SIZE })
     const { data } = await sharp(path).ensureAlpha().raw().toBuffer({ resolveWithObject: true })
@@ -66,6 +68,44 @@ test('íconos: están todos, cuadrados, con fondo transparente y livianos', asyn
     bytes += statSync(path).size
   }
   expect(bytes).toBeLessThanOrEqual(MAX_ICONS_BYTES)
+  expect(files.filter((path) => path.startsWith('icons/')).length).toBe(SHEET_NAMES.length + RENDERED_ICONS.length)
+})
+
+test('cada objeto del juego tiene su ícono', () => {
+  const special: Readonly<Record<string, string>> = { Ammo9mm: 'ammo', Pistol9mm: 'pistol', StonePickaxe: 'pickaxe', BoltRifle: 'rifle' }
+  const icons = Object.keys(ItemId).filter((name) => name !== 'None').map((name) =>
+    `icons/${special[name] ?? name.replace(/(?<=[a-z])(?=[A-Z\d])/g, '_').toLowerCase()}.webp`)
+  expect(files.filter((path) => path.startsWith('icons/'))).toEqual(icons.sort())
+})
+
+describe('etapa 2', () => {
+  const items = Object.entries(MODELS).filter(([, spec]) => spec.script)
+
+  test('los materiales de cada receta son los del archivo', () => {
+    for (const [path] of items) {
+      const name = path.replace(/^.*\/|\.glb$/g, '')
+      expect([name, ...(manifest.models[path]?.materials ?? []).filter(isLook).sort()]).toEqual([name, ...looksOf(name)])
+    }
+  })
+
+  test('el dibujo de cada colocable entra en su caja de choque', () => {
+    const colliders = items.flatMap(([path, spec]) => (spec.collider ? [{ path, ...spec.collider }] : []))
+    expect(colliders.length).toBe(14)
+    for (const { path, hx, hy, hz, center } of colliders) {
+      const box = manifest.models[path]?.box
+      if (!box) throw new Error(`Falta ${path}`)
+      const [x0 = 0, y0 = 0, z0 = 0] = box.min, [x1 = 0, y1 = 0, z1 = 0] = box.max
+      // Apoyado en el piso, con el origen en el centro de la base.
+      expect([path, Math.abs(y0) < 0.01, center.y === hy, center.x, center.z]).toEqual([path, true, true, 0, 0])
+      // A los costados puede asomar un herraje; arriba, las herramientas de la mesa o una tapa abierta.
+      expect([path, Math.max(-x0 - hx, x1 - hx, -z0 - hz, z1 - hz) < 0.12]).toEqual([path, true])
+      expect([path, y1 - 2 * hy > -0.1, y1 - 2 * hy < 0.55]).toEqual([path, true, true])
+    }
+  })
+
+  test('lo nuevo pesa menos de 20 MB', () => {
+    expect(items.reduce((sum, [path]) => sum + (manifest.models[path]?.bytes ?? 0), 0)).toBeLessThan(20 * 1024 * 1024)
+  })
 })
 
 describe('modelos', () => {

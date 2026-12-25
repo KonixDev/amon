@@ -1,18 +1,17 @@
 /** Dibuja en Chromium los íconos que la lámina no trae, con su misma luz: arriba a la izquierda, suave, vista en tres cuartos. */
 import {
   ACESFilmicToneMapping, Box3, BufferGeometry, DirectionalLight, Float32BufferAttribute, Group, HemisphereLight, Mesh, MeshStandardMaterial,
-  PCFShadowMap, PerspectiveCamera, Scene, Vector3, WebGLRenderer,
+  PCFShadowMap, PMREMGenerator, PerspectiveCamera, Scene, Vector3, WebGLRenderer,
 } from 'three'
 import type { Object3D } from 'three'
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { ItemId } from '@amon/shared/protocol'
 import { loadEntityModels } from '../../../client/src/render/entities/models.ts'
-import type { RENDERED_ICONS } from './icons.ts'
 
-type IconName = (typeof RENDERED_ICONS)[number]
 declare global {
-  interface Window { drawIcon: (name: IconName) => string }
+  interface Window { drawIcon: (name: string) => Promise<string> }
 }
 
 const SIZE = 768
@@ -23,10 +22,13 @@ renderer.shadowMap.enabled = true
 renderer.shadowMap.type = PCFShadowMap
 
 const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder)
-const near = async (path: string): Promise<Object3D> => {
+const near = async (path: string, level = '0'): Promise<Object3D> => {
   const { scene } = await loader.loadAsync(path)
-  // Solo el nivel de cerca.
-  scene.traverse((o) => { if (/^LOD[12]/.test(o.name)) o.visible = false })
+  scene.traverse((o) => {
+    if (!/^LOD\d/.test(o.name)) return
+    o.visible = o.name.startsWith(`LOD${level}`)
+    o.scale.setScalar(1)
+  })
   return scene
 }
 const [models, metal, sulfur] = await Promise.all([
@@ -80,7 +82,19 @@ function foldedCloth(): Group {
 }
 
 const held = (item: ItemId): Object3D => models.items.get(item)?.clone() ?? new Group()
-const SUBJECTS: Record<IconName, { object: Object3D; turn: number; height: number; exposure?: number }> = {
+interface Subject {
+  object: Object3D
+  turn: number
+  /** Vuelco en el plano de la imagen: lo largo va en diagonal, como en la lámina. */
+  roll?: number
+  height: number
+  /** Acorta el largo (z): a 48 px una lanza entera es una raya. */
+  squash?: number
+  exposure?: number
+  /** Cuánto refleja un cuarto claro: sin nada alrededor, el metal sale negro. */
+  shine?: number
+}
+const SUBJECTS: Record<string, Subject> = {
   rock: { object: held(ItemId.Rock), turn: 0.5, height: 0.55, exposure: 1.9 },
   building_plan: { object: held(ItemId.BuildingPlan), turn: 0.5, height: 1.1 },
   metal_ore: { object: chunks(metal), turn: 0, height: 0.6 },
@@ -88,14 +102,61 @@ const SUBJECTS: Record<IconName, { object: Object3D; turn: number; height: numbe
   cloth: { object: foldedCloth(), turn: 0.62, height: 0.75 },
 }
 
-window.drawIcon = (name) => {
-  const { object, turn, height, exposure = 1.15 } = SUBJECTS[name]
+type View = Omit<Subject, 'object'>
+/** De costado, con el frente a la derecha y la punta arriba. */
+const gun = (roll = 0.5, exposure = 1): View => ({ turn: -1.22, roll, height: 0.12, exposure, shine: 0.9 })
+const tool = (roll = -0.72, exposure = 1): View => ({ turn: -1.2, roll, height: 0.1, exposure, shine: 0.7 })
+/** Los colocables muestran el frente (-Z) y un costado. */
+const prop = (exposure = 1, height = 0.5, turn = Math.PI - 0.6): View => ({ turn, height, exposure, shine: 0.7 })
+const WEAPONS: Record<string, View> = {
+  pistol: gun(0.3, 1.3), pipe_pistol: gun(0.35), shotgun: gun(0.62, 1.6), smg: gun(0.45, 1.9), bolt_rifle: gun(0.68),
+  crossbow: { turn: -0.75, roll: 0.35, height: 0.75, exposure: 1, shine: 0.8 }, spear: { ...gun(0.76), turn: -1.35, squash: 0.42 },
+  hammer: tool(), stone_pickaxe: tool(), metal_hatchet: tool(-0.72, 1.3), metal_pickaxe: tool(-0.72), torch: tool(-0.6, 1.5), machete: tool(-0.8, 1.7),
+}
+const PROPS: Record<string, View> = {
+  small_box: prop(), large_box: prop(1), scrap_crate: prop(1, 0.7), sleeping_bag: prop(1, 0.95, Math.PI - 0.95), tool_cupboard: prop(1, 0.25), campfire: prop(1, 0.6),
+  furnace: prop(1, 0.4), workbench_1: prop(1, 0.45), workbench_2: prop(1.35, 0.45), workbench_3: prop(1.35, 0.4), recycler: prop(1, 0.45),
+  lantern: prop(1, 0.25), homemade_bomb: prop(1.25, 0.4), explosive_charge: prop(1, 0.3), code_lock: prop(1.25, 0.25),
+}
+/** Lo que no tiene modelo en el juego: `items.ts` lo deja en la carpeta temporal. */
+const LOOSE: Record<string, View> = {
+  shell: prop(1, 0.45, 0.2), ammo_762: prop(1, 0.4, 0.2), syringe: { turn: 0.35, roll: -0.75, height: 0.2, exposure: 1, shine: 0.9 },
+  medkit: { turn: Math.PI + 0.5, height: 0.95, exposure: 1.2, shine: 0.6 }, metal: { ...prop(1.1, 0.6), shine: 1.3 }, sulfur_powder: prop(1, 0.45), charcoal: prop(1.6, 0.55), gunpowder: prop(1.2, 0.75),
+}
+
+/** `nombre@2` muestra ese nivel de detalle: lo usa `review.ts`. */
+async function subject(asked: string): Promise<Subject> {
+  const [name = '', level] = asked.split('@')
+  if (name === 'rifle') return subject('bolt_rifle')
+  const known = SUBJECTS[name]
+  if (known) return known
+  const [folder, view] = name in WEAPONS ? ['models/weapons', WEAPONS[name]] : name in PROPS ? ['models/props', PROPS[name]] : ['icon-models', LOOSE[name]]
+  if (!view) throw new Error(`Ícono desconocido: ${asked}`)
+  return { object: await near(folder === 'icon-models' ? `icon-models/icon_${name}` : `${folder}/${name}.glb`, level), ...view }
+}
+
+const room = new PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture
+
+/** `setFromObject` cuenta también los niveles ocultos. */
+function visibleBox(root: Object3D): Box3 {
+  const box = new Box3()
+  root.traverseVisible((o) => { if (o instanceof Mesh) box.union(new Box3().setFromObject(o)) })
+  return box
+}
+
+window.drawIcon = async (name) => {
+  const { object, turn, roll = 0, height, squash = 1, exposure = 1.15, shine = 0 } = await subject(name)
   renderer.toneMappingExposure = exposure
   const scene = new Scene()
-  const pivot = new Group().add(object)
-  pivot.rotation.y = turn
+  scene.environment = shine > 0 ? room : null
+  scene.environmentIntensity = shine
+  const turned = new Group().add(object)
+  turned.scale.z = squash
+  turned.rotation.y = turn
+  const pivot = new Group().add(turned)
+  pivot.rotation.z = roll
   pivot.updateMatrixWorld(true)
-  const box = new Box3().setFromObject(pivot)
+  const box = visibleBox(pivot)
   const center = box.getCenter(new Vector3())
   const radius = box.getSize(new Vector3()).length() / 2
   pivot.position.sub(center)

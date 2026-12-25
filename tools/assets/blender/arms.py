@@ -1,0 +1,347 @@
+"""Lo que va en la mano. Origen en la empuñadura; frente = +Y de Blender = -Z en el juego; las herramientas, paradas."""
+import math
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mathutils import Matrix, Vector
+import kit
+from common import cli, export, join_all, reset, triangles
+from kit import X, Y, Z, bind, bolt, box, cyl, flat, handle, lathe, levels, loft, pipe, prism, rot, scan, smooth_path, strap, tube
+
+SRC, OUT, NAME, LIMITS = cli()
+
+
+def hammer():
+    scan("cross_pein_hammer", at=(0, 0, 0.09), turn=rot("Z", 90), scale=1.2)
+
+
+def metal_hatchet():
+    scan("wooden_axe_03", at=(0, 0, 0.09), turn=rot("Z", 180), scale=0.92)
+
+
+def metal_pickaxe():
+    scan("picke_dirty_01", at=(0, 0, 0.115), turn=rot("Z", 90), scale=0.76)
+
+
+def machete():
+    scan("machete", at=(0, 0.01, 0.13), turn=rot("Z", 180))
+
+
+def bolt_rifle():
+    scan("bolt_action_rifle_7_62", lambda n: "scope" not in n and "bullet" not in n, at=(0, 0.355, 0.022), turn=rot("Z", 90))
+
+
+def stone_pickaxe():
+    handle("wood", -0.13, 0.43, 0.0165, 1)
+    # Piedra larga tallada a golpes: punta adelante, talon corto atras.
+    st = []
+    for i in range(13):
+        t = i / 12
+        y = -0.115 + 0.335 * t
+        k = max(0.10, math.sin(math.pi * min(1, (t + 0.06) * 1.05 if t < 0.4 else (1.02 - t) * 0.86 + 0.0)) ** 0.8)
+        chip = 1 + 0.16 * math.sin(i * 2.4)
+        st.append(((0.002 * math.sin(i * 1.7), y, 0.365 - 1.05 * (y - 0.01) ** 2), 0.023 * k * chip, 0.037 * k * (2 - chip)))
+    loft(st, "flint", 9, 1.7, 7, 0.9, 0.35, 16)
+    top = Vector((0, 0.008, 0.362))
+    for s, seed in ((0.8, 1), (-0.8, 2)):
+        bind(top, (0, s, 1), 0.031, 0.027, 5, 0.0085, 0.0036, "hide", seed)
+    bind((0, 0.006, 0.31), Z, 0.0205, 0.0205, 5, 0.0065, 0.0034, "hide", 3)
+    bind((0, 0.008, 0.0), Z, 0.0195, 0.0195, 13, 0.0095, 0.0048, "hide", 4)
+
+
+def torch():
+    handle("wood", -0.16, 0.36, 0.0155, 2, 0.008)
+    # Trapo enroscado y quemado hacia la punta.
+    def bulge(t):
+        return 0.013 + 0.024 * math.sin(math.pi * min(1, 0.10 + t * 0.80)) ** 0.7
+    loft([((0, 0.006, 0.27 + 0.185 * i / 9), bulge(i / 9), bulge(i / 9)) for i in range(10)], "burnt", 14, 2.0, 5, 0.8, 0.2)
+    turns, steps = 10, 16
+    for mat, t0, t1 in (("sack", 0.0, 0.34), ("burnt", 0.33, 1.0)):
+        path, radii = [], []
+        n = int(turns * steps * (t1 - t0))
+        for i in range(n + 1):
+            t = t0 + (t1 - t0) * i / n
+            a = t * turns * 2 * math.pi
+            r = bulge(t) + 0.0015 * math.sin(a * 2.7) + (0.004 * math.sin(a * 0.31))
+            path.append((r * math.cos(a), 0.006 + r * math.sin(a), 0.272 + 0.18 * t + 0.0035 * math.sin(a * 1.3)))
+            radii.append(0.0098 * (1 + 0.18 * math.sin(a * 1.9)))
+        tube(path, radii, mat, 7, 9)
+    bind((0, 0.006, 0.262), Z, 0.0205, 0.0205, 5, 0.006, 0.0032, "string", 4)
+    bind((0, 0.006, -0.02), Z, 0.0185, 0.0185, 9, 0.0095, 0.0048, "hide", 5)
+
+
+def spear():
+    n = 22
+    path = [Vector((0.006 * math.sin(i * 0.5), -0.72 + 1.72 * i / n, 0.006 * math.cos(i * 0.4))) for i in range(n + 1)]
+    tube(path, [0.0155 * (1 + 0.07 * math.sin(i * 1.9)) - 0.003 * i / n for i in range(n + 1)], "wood", 12, 2)
+    # Hoja de piedra tallada, encajada y atada.
+    tip = [((0, 0.95 + 0.28 * t, 0), 0.0095 * w + 0.0015, 0.035 * w + 0.0015) for t, w in
+           ((0, 0.42), (0.12, 0.66), (0.25, 0.96), (0.38, 1.0), (0.55, 0.84), (0.72, 0.6), (0.88, 0.32), (1, 0.03))]
+    loft(tip, "flint", 8, 1.35, 7, 0.6, 0.3, 14)
+    bind((0, 0.985, 0), Y, 0.0165, 0.0155, 8, 0.0075, 0.0036, "hide", 1)
+    bind((0, 0, 0), Y, 0.0168, 0.0168, 16, 0.0095, 0.0045, "hide", 2)
+    bind((0, 0.42, 0), Y, 0.0162, 0.0162, 4, 0.008, 0.004, "string", 3)
+
+
+def grip(mat, lean=0.45, ln=0.105, w=0.0165, d=0.024, top=0.03):
+    """Empuñadura redondeada, volcada hacia atras."""
+    st = []
+    for i in range(8):
+        t = i / 7
+        z = top - (ln + top) * t
+        k = 1 - 0.10 * math.sin(math.pi * t) + 0.14 * t
+        st.append(((0, -(top - z) * lean + 0.008, z), w * k, d * k))
+    loft(st, mat, 16, 2.4, 4, 0.4)
+
+
+def guard(y0, y1, z, drop, mat="gunmetal"):
+    """Guardamonte y gatillo."""
+    tube(smooth_path([(0, y0, z), (0, y0 + 0.004, z - drop * 0.75), (0, (y0 + y1) / 2, z - drop), (0, y1 - 0.004, z - drop * 0.7), (0, y1, z)], 5), 0.0026, mat, 6, cap=False)
+    mid = y0 + (y1 - y0) * 0.45
+    tube(smooth_path([(0, mid, z + 0.004), (0, mid + 0.006, z - drop * 0.35), (0, mid + 0.001, z - drop * 0.75)], 4), 0.0028, mat, 6)
+
+
+def crossbow():
+    # Cureña de una sola tabla, con el canal arriba.
+    st = [((0, y, z), w, h) for y, z, w, h in (
+        (-0.36, -0.035, 0.018, 0.052), (-0.34, -0.034, 0.021, 0.056), (-0.24, -0.018, 0.020, 0.043), (-0.13, 0.008, 0.018, 0.026),
+        (-0.05, 0.022, 0.019, 0.024), (0.04, 0.030, 0.021, 0.026), (0.2, 0.032, 0.020, 0.023), (0.36, 0.034, 0.018, 0.019), (0.42, 0.034, 0.016, 0.016))]
+    loft(st, "stock", 18, 3.4, 3, 0.5)
+    grip("stock", 0.35, 0.10, 0.015, 0.021, 0.02)
+    for s in (-1, 1):
+        box((0.006, 0.36, 0.006), (s * 0.0075, 0.21, 0.0555), "gunmetal", bevel=0.0012)
+    # Pala de acero de elastico, con la cuerda tensada hasta la nuez.
+    limb = [(-0.33, 0.275), (-0.25, 0.335), (-0.14, 0.375), (0, 0.39), (0.14, 0.375), (0.25, 0.335), (0.33, 0.275)]
+    path = smooth_path([(x, y, 0.036) for x, y in limb], 4)
+    n = len(path) - 1
+    loft([(p, 0.0042 + 0.002 * (1 - abs(i / n * 2 - 1)), 0.0165 - 0.0065 * abs(i / n * 2 - 1)) for i, p in enumerate(path)], "gunmetal", 10, 4, 4, 0.3)
+    nut = Vector((0, 0.045, 0.061))
+    for s in (-1, 1):
+        end = Vector((s * 0.326, 0.277, 0.037))
+        tube([end, end.lerp(nut, 0.5), nut + X * s * 0.004], 0.0022, "string", 6, 12)
+        bind(end, (s * 0.75, -0.65, 0), 0.0065, 0.011, 4, 0.0045, 0.002, "string", 3 + s)
+    for s in (-1, 1):
+        bind((0, 0.385, 0.036), (s * 0.7, 0.15, 1), 0.027, 0.026, 4, 0.0075, 0.0036, "string", 6 + s)
+    cyl((-0.013, 0.045, 0.053), (0.013, 0.045, 0.053), 0.0125, "worn", sides=14, bevel=0.0015)
+    # Estribo, mira y gatillo largo.
+    tube(smooth_path([(-0.018, 0.415, 0.03), (-0.043, 0.45, 0.026), (-0.04, 0.505, 0.022), (0, 0.52, 0.02), (0.04, 0.505, 0.022), (0.043, 0.45, 0.026), (0.018, 0.415, 0.03)], 4), 0.0045, "rust", 7)
+    prism([(-0.03, 0.05), (-0.005, 0.05), (-0.01, 0.085), (-0.016, 0.085)], 0.012, "gunmetal", bevel=0.0012)
+    tube(smooth_path([(0, 0.03, 0.01), (0, 0.022, -0.02), (0, -0.01, -0.034), (0, -0.05, -0.036)], 4), 0.0032, "rust", 6)
+    for s in (-1, 1):
+        box((0.0025, 0.12, 0.022), (s * 0.0205, 0.05, 0.034), "worn", bevel=0.0008)
+        for y in (0.0, 0.1):
+            bolt((s * 0.022, y, 0.034), (s, 0, 0), 0.0048, "rust")
+    # Virote cargado.
+    tube([(0, 0.055 + 0.075 * i, 0.0605) for i in range(6)], 0.0042, "wood", 8, 3)
+    lathe([(0.0058, 0), (0.0068, 0.012), (0.0045, 0.03), (0, 0.055)], "worn", (0, 0.43, 0.0605), rot("X", -90), 6)
+    for k in range(3):
+        a = math.radians(90 + 120 * k)
+        d = Vector((math.cos(a), 0, math.sin(a)))
+        box((0.0012, 0.07, 0.013), Vector((0, 0.11, 0.0605)) + d * 0.0095, "string", Matrix.Rotation(math.pi / 2 - a, 3, "Y"))
+
+
+def pipe_pistol():
+    grip("wood", 0.42, 0.095, 0.0165, 0.0225, 0.035)
+    # Taco de madera que lleva el caño de agua atado.
+    prism([(-0.055, 0.028), (-0.045, 0.058), (0.13, 0.058), (0.142, 0.05), (0.138, 0.034), (0.03, 0.026), (0.0, 0.014)], 0.034, "wood", bevel=0.0045, segments=2, uv=3)
+    pipe((0, -0.03, 0.072), (0, 0.255, 0.072), 0.0135, 0.0098, "rust", 18)
+    # Recamara: cupla y tapa roscadas.
+    cyl((0, -0.036, 0.072), (0, 0.032, 0.072), 0.0195, "worn", sides=18, bevel=0.002)
+    for i in range(5):
+        cyl((0, 0.036 + i * 0.0045, 0.072), (0, 0.0385 + i * 0.0045, 0.072), 0.0152, "worn", sides=18)
+    lathe([(0, 0), (0.017, 0), (0.0185, 0.003), (0.0185, 0.016), (0, 0.016)], "gunmetal", (0, -0.036, 0.072), rot("X", 90), 6)
+    # Percutor: un bulon con resorte.
+    cyl((0, -0.075, 0.072), (0, -0.05, 0.072), 0.0052, "worn", sides=8, bevel=0.001)
+    cyl((0, -0.083, 0.072), (0, -0.075, 0.072), 0.0105, "rust", sides=6, bevel=0.0015)
+    tube([(0.0075 * math.cos(i * 1.05), -0.054 - i * 0.0008, 0.072 + 0.0075 * math.sin(i * 1.05)) for i in range(24)], 0.0011, "worn", 4)
+    # Zunchos que abrazan caño y taco.
+    hug = [(0.0175, 0.032), (0.0178, 0.055), (0.0142, 0.072), (0.0095, 0.083), (0, 0.0868), (-0.0095, 0.083), (-0.0142, 0.072), (-0.0178, 0.055), (-0.0175, 0.032), (0, 0.0255)]
+    for y in (0.078, 0.118):
+        strap(hug, y - 0.0065, y + 0.0065, "worn", 0.0014)
+        box((0.007, 0.011, 0.009), (0.0195, y, 0.048), "gunmetal", bevel=0.001)
+        cyl((0.0195, y, 0.04), (0.0195, y, 0.06), 0.003, "worn", sides=8)
+    guard(0.012, 0.066, 0.026, 0.03, "rust")
+    for s in (-1, 1):
+        bolt((s * 0.0175, -0.018, 0.042), (s, 0, 0), 0.0055, "worn")
+    box((0.003, 0.008, 0.01), (0, 0.246, 0.089), "rust", bevel=0.0008)
+    bind((0, -0.0185, -0.03), (0, 0.42, 1), 0.0172, 0.0232, 9, 0.0068, 0.0036, "hide", 5)
+
+
+def stock(mat, y0, z0, y1, z1, w=0.021, h0=0.055, h1=0.022, sides=18):
+    """Culata: de la cantonera a la garganta."""
+    st = []
+    for i in range(12):
+        t = i / 11
+        s = t * t * (3 - 2 * t)
+        st.append(((0, y0 + (y1 - y0) * t, z0 + (z1 - z0) * s), w * (1 - 0.18 * t) * (0.86 if i == 0 else 1), (h0 + (h1 - h0) * s) * (0.95 if i == 0 else 1)))
+    loft(st, mat, sides, 2.7, 3, 0.45)
+
+
+def shotgun():
+    stock("stock", -0.33, -0.045, 0.03, 0.022)
+    prism([(-0.345, -0.098), (-0.329, -0.097), (-0.325, 0.006), (-0.341, 0.008)], 0.036, "burnt", bevel=0.003)
+    # Bascula con llaves a la vista.
+    prism([(0.015, 0.0), (0.02, 0.042), (0.05, 0.055), (0.115, 0.057), (0.135, 0.048), (0.135, 0.012), (0.115, 0.004), (0.05, 0.0)], 0.046, "gunmetal", bevel=0.004, segments=2)
+    for s in (-1, 1):
+        prism([(0.022, 0.008), (0.03, 0.038), (0.1, 0.044), (0.112, 0.02), (0.07, 0.006)], 0.004, "worn", (s * 0.0235, 0, 0), bevel=0.001)
+        bolt((s * 0.0252, 0.085, 0.027), (s, 0, 0), 0.0042, "gunmetal", 8)
+        prism([(0.035, 0.04), (0.022, 0.066), (0.018, 0.074), (0.032, 0.076), (0.044, 0.062), (0.052, 0.046)], 0.008, "worn", (s * 0.0165, 0, 0), bevel=0.0015)
+        pipe((s * 0.0128, 0.13, 0.036), (s * 0.0128, 0.69, 0.036), 0.0125, 0.0096, "gunmetal", 18, 5, 0.05)
+    box((0.007, 0.545, 0.004), (0, 0.41, 0.0465), "gunmetal", bevel=0.001)
+    lathe([(0.0028, 0), (0.0028, 0.002), (0, 0.0045)], "brass", (0, 0.675, 0.048), None, 8)
+    # Chimaza, con refuerzo de tiento.
+    loft([((0, y, z), w, h) for y, z, w, h in ((0.137, 0.014, 0.021, 0.016), (0.18, 0.012, 0.0235, 0.019), (0.3, 0.014, 0.0235, 0.0175), (0.37, 0.018, 0.02, 0.0135), (0.385, 0.021, 0.014, 0.009))], "stock", 16, 2.6, 3, 0.4)
+    bind((0, 0.35, 0.027), Y, 0.0285, 0.0235, 5, 0.007, 0.0032, "string", 2)
+    for y in (0.56,):
+        box((0.053, 0.013, 0.008), (0, y, 0.024), "worn", bevel=0.0015)
+    guard(0.03, 0.098, 0.004, 0.032)
+    tube(smooth_path([(0, 0.076, 0.006), (0, 0.081, -0.008), (0, 0.077, -0.02)], 4), 0.0026, "gunmetal", 6)
+    box((0.008, 0.03, 0.005), (0, 0.045, 0.059), "worn", bevel=0.0015)
+
+
+def smg():
+    grip("stock", 0.32, 0.105, 0.0155, 0.0225, 0.03)
+    # Cajon de chapa doblada y tapa redonda.
+    prism([(-0.085, 0.026), (-0.085, 0.052), (0.2, 0.052), (0.2, 0.03), (0.13, 0.018), (0.02, 0.018), (-0.03, 0.024)], 0.034, "gunmetal", bevel=0.003, segments=2)
+    cyl((0, -0.092, 0.056), (0, 0.205, 0.056), 0.0195, "gunmetal", sides=22, bevel=0.002)
+    lathe([(0, 0), (0.016, 0), (0.0205, 0.004), (0.0205, 0.02), (0, 0.02)], "worn", (0, -0.112, 0.056), rot("X", -90), 20)
+    # Camisa del caño con aletas y boca.
+    pipe((0, 0.2, 0.056), (0, 0.385, 0.056), 0.0085, 0.0052, "gunmetal", 16)
+    cyl((0, 0.205, 0.056), (0, 0.222, 0.056), 0.0175, "worn", sides=18, bevel=0.0015)
+    for i in range(8):
+        cyl((0, 0.231 + i * 0.0115, 0.056), (0, 0.2365 + i * 0.0115, 0.056), 0.0158, "gunmetal", sides=16, bevel=0.0008)
+    lathe([(0.0085, 0), (0.0125, 0.003), (0.0125, 0.03), (0.0105, 0.034), (0.0085, 0.034)], "worn", (0, 0.35, 0.056), rot("X", -90), 14)
+    # Ventana, cerrojo y manija.
+    flat("bore", (0.012, 0.011, 0.010), 0.95)
+    box((0.004, 0.062, 0.015), (0.0178, 0.1, 0.06), "bore", bevel=0.0008)
+    box((0.004, 0.034, 0.011), (0.0187, 0.088, 0.06), "worn", bevel=0.0012)
+    cyl((0.018, 0.128, 0.068), (0.043, 0.132, 0.074), 0.0045, "worn", sides=10, bevel=0.001)
+    cyl((0.038, 0.1312, 0.0728), (0.05, 0.1335, 0.0758), 0.0075, "worn", sides=12, bevel=0.0015)
+    # Cargador recto, un poco volcado, con nervaduras.
+    lean = rot("X", 7)
+    box((0.026, 0.044, 0.05), (0, 0.12, 0.004), "gunmetal", lean, 0.003)
+    box((0.0205, 0.035, 0.2), (0, 0.133, -0.095), "worn", lean, 0.0025)
+    for k in range(3):
+        box((0.0225, 0.028, 0.0035), (0, 0.131 + 0.0045 * k, -0.075 - 0.037 * k), "worn", lean, 0.001)
+    box((0.0235, 0.039, 0.007), (0, 0.1455, -0.197), "gunmetal", lean, 0.002)
+    # Guardamano de madera y culata de caño.
+    loft([((0, y, z), w, h) for y, z, w, h in ((0.163, 0.03, 0.017, 0.012), (0.175, 0.026, 0.0195, 0.0165), (0.25, 0.028, 0.0195, 0.0155), (0.312, 0.034, 0.0165, 0.0115), (0.32, 0.036, 0.012, 0.008))], "stock", 14, 2.6, 4, 0.4)
+    for s in (-1, 1):
+        tube(smooth_path([(s * 0.019, -0.03, 0.036), (s * 0.02, -0.1, 0.034), (s * 0.02, -0.25, 0.022), (s * 0.018, -0.29, 0.016), (s * 0.014, -0.298, -0.02), (s * 0.012, -0.302, -0.062)], 5), 0.0048, "gunmetal", 8)
+        bolt((s * 0.0225, -0.03, 0.036), (s, 0, 0), 0.0065, "worn", 8)
+    box((0.036, 0.012, 0.11), (0, -0.302, -0.022), "gunmetal", rot("X", -4), 0.004)
+    bind((0, -0.19, 0.026), Y, 0.0255, 0.0085, 14, 0.0064, 0.0036, "hide", 3)
+    guard(0.012, 0.082, 0.018, 0.033)
+    prism([(-0.075, 0.074), (-0.055, 0.074), (-0.06, 0.089), (-0.07, 0.089)], 0.016, "worn", bevel=0.0015)
+    prism([(0.352, 0.066), (0.372, 0.066), (0.366, 0.09), (0.361, 0.09)], 0.004, "worn", bevel=0.0008)
+
+
+# --- Solo para dibujar su ícono: no se copian a assets/.
+
+def icon_shell():
+    for i, (x, y, tilt, turn) in enumerate(((0, 0, 0, 0.4), (0.032, 0.014, 0, 2.0), (-0.03, 0.02, 0, 3.3), (0.008, -0.045, 90, 0.5))):
+        t = (rot("Z", 28) @ rot("Y", tilt)) if tilt else rot("Z", math.degrees(turn))
+        at = (x - 0.03, y, 0.0115) if tilt else (x, y, 0)
+        lathe([(0, 0), (0.0125, 0), (0.0125, 0.003), (0.0112, 0.004), (0.0112, 0.022), (0.0108, 0.0225)], "brass", at, t, 24, 9)
+        lathe([(0.0108, 0.0215), (0.0108, 0.066), (0.0098, 0.069), (0.0075, 0.0695), (0.0062, 0.0665), (0, 0.0662)], "red", at, t, 24, 9)
+
+
+def icon_ammo_762():
+    for i, (x, y, tilt) in enumerate(((0, 0, 0), (0.0165, 0.006, 0), (-0.0165, 0.008, 0), (0.002, 0.018, 0), (-0.012, -0.022, 90))):
+        t = (rot("Z", 24) @ rot("Y", tilt)) if tilt else rot("Z", i * 70)
+        at = (x - 0.02, y, 0.0062) if tilt else (x, y, 0)
+        lathe([(0, 0), (0.0066, 0), (0.0068, 0.0012), (0.0055, 0.002), (0.0062, 0.0035), (0.0058, 0.036), (0.0043, 0.0425), (0.0043, 0.05)], "brass", at, t, 20, 12)
+        lathe([(0.0039, 0.049), (0.0039, 0.058), (0.003, 0.066), (0.0014, 0.0735), (0, 0.075)], "copper", at, t, 20, 12)
+
+
+def icon_syringe():
+    flat("glass", (0.62, 0.70, 0.70), 0.12)
+    flat("serum", (0.62, 0.20, 0.10), 0.25)
+    lathe([(0, 0), (0.011, 0), (0.011, 0.028)], "serum", (0, 0, 0.006), None, 24)
+    lathe([(0.011, 0.028), (0.011, 0.062)], "glass", (0, 0, 0.006), None, 24)
+    lathe([(0.0035, -0.016), (0.0045, -0.008), (0.0125, -0.002), (0.0125, 0.008), (0.0112, 0.009)], "worn", (0, 0, 0), None, 24)
+    lathe([(0.0112, 0.066), (0.0128, 0.067), (0.0128, 0.076), (0.004, 0.077), (0.0035, 0.106)], "worn", (0, 0, 0), None, 24)
+    for k in range(5):
+        lathe([(0.0112, 0), (0.0116, 0.0004), (0.0112, 0.0008)], "bore", (0, 0, 0.022 + k * 0.009), None, 24)
+    lathe([(0, 0), (0.012, 0), (0.013, 0.0015), (0.013, 0.004), (0, 0.005)], "worn", (0, 0, 0.105), None, 24)
+    cyl((0, 0, -0.056), (0, 0, -0.015), 0.0011, "worn", 0.0016, 10)
+    for s in (-1, 1):
+        tube([(s * (0.014 + 0.0085) + 0.0085 * math.cos(i / 14 * 2 * math.pi), 0, 0.0705 + 0.0085 * math.sin(i / 14 * 2 * math.pi)) for i in range(15)], 0.0022, "worn", 8, cap=False)
+    flat("bore", (0.02, 0.02, 0.02), 0.9)
+
+
+def icon_medkit():
+    scan("medical_box")
+
+
+def bars(mat, seed):
+    """Lingotes chicos apilados: metal limpio, distinto de la chatarra."""
+    for i, (x, y, z, a) in enumerate(((-0.05, 0, 0, 3), (0.05, 0.004, 0, -4), (0.0, 0.0, 0.034, 88), (0.002, 0.052, 0.034, 94), (-0.02, 0.02, 0.068, 24))):
+        box((0.085, 0.2, 0.032), (x, y, z + 0.016), mat, rot("Z", a), 0.004, 5, 0.0015, (0.74, 0.88))
+
+
+def icon_metal():
+    bars("ingot", 1)
+
+
+def heap(mat, r, h, grain=0.0, seed=0.0, rings=20, sides=48):
+    """Montoncito de polvo, con terrones."""
+    from mathutils import noise
+    prof = [(r * (1 - i / rings), h * (1 - (1 - i / rings) ** 1.5) ** 1.1) for i in range(rings + 1)]
+    obj = lathe(prof, mat, sides=sides, uv=6, angle=80)
+    for v in obj.data.vertices:
+        p = v.co * (1 / r)
+        k = noise.noise(Vector((p.x * 2 + seed, p.y * 2, 1))) * 0.16 + noise.noise(Vector((p.x * 7, p.y * 7, seed))) * 0.05
+        v.co.x *= 1 + k * 0.8
+        v.co.y *= 1 + k * 0.8
+        v.co.z *= 1 + k * 1.4
+        v.co.z += grain * noise.noise(Vector((p.x * 19, p.y * 19, seed + 3)))
+    kit.shade(obj, 80)
+
+
+def lumps(mat, count, r, spread, high, seed, jag=0.5):
+    """Trozos irregulares amontonados."""
+    import bmesh
+    from mathutils import noise
+    for i in range(count):
+        t = i / count
+        a = i * 2.4 + seed
+        d = spread * math.sqrt(1 - t) * (0.55 + 0.45 * ((i * 7) % 5) / 4)
+        size = r * (0.75 + 0.5 * ((i * 13) % 7) / 6)
+        bm = bmesh.new()
+        bmesh.ops.create_icosphere(bm, subdivisions=3, radius=1)
+        for v in bm.verts:
+            n = v.co.copy()
+            k = 1 + jag * noise.noise(n * 0.9 + Vector((i * 3.1, seed, 0))) + jag * 0.35 * noise.cell(n * 2.1 + Vector((0, i, seed)))
+            v.co = Vector((n.x * size * k * 1.15, n.y * size * k * 0.9, n.z * size * k * 0.8))
+        kit.finish(bm, mat, (d * math.cos(a), d * math.sin(a), r * 0.6 + high * t), rot("Z", i * 77) @ rot("X", i * 41), 5, angle=26)
+
+
+def icon_sulfur_powder():
+    heap("sulfur", 0.12, 0.07, 0.003, 2)
+    lumps("sulfur", 7, 0.012, 0.125, 0.0, 4)
+
+
+def icon_gunpowder():
+    """En una lata abierta: suelta se confunde con piedra molida."""
+    heap("powder", 0.107, 0.05, 0.005, 7)
+    for v in kit.bpy.context.scene.objects[-1].data.vertices:
+        v.co.z += 0.062
+    lathe([(0, 0), (0.108, 0), (0.112, 0.004), (0.114, 0.075), (0.118, 0.078), (0.118, 0.083), (0.110, 0.083), (0.108, 0.076), (0.107, 0.05)], "worn", sides=40, uv=5)
+    for z in (0.02, 0.055):
+        lathe([(0.1125, 0), (0.1165, 0.003), (0.1125, 0.006)], "worn", (0, 0, z), None, 40, 5)
+    lumps("powder", 12, 0.0055, 0.15, 0.0, 1)
+
+
+def icon_charcoal():
+    lumps("coal", 15, 0.036, 0.085, 0.085, 2, 0.75)
+
+
+kit.setup(SRC, OUT, NAME)
+reset()
+globals()[NAME]()
+obj = join_all()
+levels(obj, [int(n) for n in LIMITS.split(",")])
+print("TRIS", NAME, triangles(obj), [[round(c, 3) for c in p] for p in kit.bounds(obj)])
+export(os.path.join(OUT, f"{NAME}.glb"), colors=False)

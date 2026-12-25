@@ -1,19 +1,27 @@
 /** Íconos de objetos: recorta la lámina y dibuja los que faltan con los modelos del juego. */
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { chromium } from 'playwright'
 import sharp from 'sharp'
+import { buildIconModels, iconModelPath } from './items.ts'
 import { ASSETS_DIR, TOOL_DIR, ensureDir } from './paths.ts'
 
 export const ICON_SIZE = 128
-export const MAX_ICONS_BYTES = 150 * 1024
-/** La lámina, de izquierda a derecha y de arriba abajo. */
+export const MAX_ICONS_BYTES = 420 * 1024
+/** La lámina, de izquierda a derecha y de arriba abajo. `null`: ese dibujo no se usa. */
 export const SHEET_ICONS = [
-  'stone_hatchet', 'pickaxe', 'hammer', 'bow',
-  'arrow', 'pistol', 'rifle', 'ammo',
+  'stone_hatchet', 'pickaxe', null, 'bow',
+  'arrow', null, null, 'ammo',
   'bandage', 'wood', 'stone', 'scrap',
 ] as const
-/** Los que la lámina no trae. Ver `icons-page.ts`. */
-export const RENDERED_ICONS = ['rock', 'building_plan', 'metal_ore', 'sulfur', 'cloth'] as const
+export const SHEET_NAMES = SHEET_ICONS.filter((name) => name !== null)
+/** Los que la lámina no trae, o donde no coincide con lo que hay en la mano (martillo, pistola y fusil). Ver `icons-page.ts`. `rifle` es `bolt_rifle` y `pickaxe`, `stone_pickaxe`: el cliente ya los pide así. */
+export const RENDERED_ICONS = [
+  'rock', 'building_plan', 'metal_ore', 'sulfur', 'cloth', 'pistol',
+  'hammer', 'metal_hatchet', 'metal_pickaxe', 'torch', 'spear', 'machete', 'crossbow', 'pipe_pistol', 'shotgun', 'smg', 'rifle',
+  'shell', 'ammo_762', 'syringe', 'medkit', 'metal', 'sulfur_powder', 'charcoal', 'gunpowder',
+  'small_box', 'large_box', 'sleeping_bag', 'tool_cupboard', 'code_lock', 'campfire', 'furnace',
+  'workbench_1', 'workbench_2', 'workbench_3', 'lantern', 'homemade_bomb', 'explosive_charge',
+] as const
 
 const CELL = { width: 400, height: 300, margin: 6 }
 
@@ -93,6 +101,7 @@ async function fromSheet(): Promise<void> {
   const sheet = join(TOOL_DIR, 'icons', 'sheet.webp')
   const width = CELL.width - CELL.margin * 2, height = CELL.height - CELL.margin * 2
   await Promise.all(SHEET_ICONS.map(async (name, i) => {
+    if (!name) return
     const data = await sharp(sheet)
       .extract({ left: (i % 4) * CELL.width + CELL.margin, top: Math.floor(i / 4) * CELL.height + CELL.margin, width, height })
       .removeAlpha().raw().toBuffer()
@@ -100,7 +109,8 @@ async function fromSheet(): Promise<void> {
   }))
 }
 
-async function fromModels(): Promise<void> {
+/** Abre la página de `icons-page.ts` y entrega cada dibujo en PNG. También la usa `review.ts`. */
+export async function drawWithPage(names: readonly string[], each: (name: string, png: Buffer) => Promise<void>): Promise<void> {
   const built = await Bun.build({ entrypoints: [join(import.meta.dir, 'icons-page.ts')], target: 'browser' })
   const bundle = built.outputs[0]
   if (!built.success || !bundle) throw new AggregateError(built.logs, 'No se pudo armar la página de los íconos')
@@ -111,6 +121,7 @@ async function fromModels(): Promise<void> {
       const path = new URL(request.url).pathname
       if (path === '/') return new Response('<!doctype html><script type="module" src="/page.js"></script>', { headers: { 'content-type': 'text/html' } })
       if (path === '/page.js') return new Response(script, { headers: { 'content-type': 'text/javascript' } })
+      if (path.startsWith('/icon-models/')) return new Response(Bun.file(iconModelPath(basename(path))))
       return new Response(Bun.file(join(ASSETS_DIR, path)))
     },
   })
@@ -120,15 +131,22 @@ async function fromModels(): Promise<void> {
     page.on('pageerror', (error) => { console.error(error.message) })
     await page.goto(server.url.href)
     await page.waitForFunction(() => window.drawIcon !== undefined, undefined, { timeout: 30_000 })
-    for (const name of RENDERED_ICONS) {
+    for (const name of names) {
       const url = await page.evaluate((icon) => window.drawIcon(icon), name)
-      const { data, info } = await sharp(Buffer.from(url.slice(url.indexOf(',') + 1), 'base64')).ensureAlpha().raw().toBuffer({ resolveWithObject: true })
-      await save(name, data, info.width, info.height)
+      await each(name, Buffer.from(url.slice(url.indexOf(',') + 1), 'base64'))
     }
   } finally {
     await browser.close()
     await server.stop(true)
   }
+}
+
+async function fromModels(): Promise<void> {
+  await buildIconModels()
+  await drawWithPage(RENDERED_ICONS, async (name, png) => {
+    const { data, info } = await sharp(png).ensureAlpha().raw().toBuffer({ resolveWithObject: true })
+    await save(name, data, info.width, info.height)
+  })
 }
 
 export async function buildIcons(): Promise<void> {

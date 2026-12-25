@@ -144,6 +144,21 @@ class Builder:
         return obj
 
 
+def wrap(b, center, axis, rx, ry, turns, pitch, thick, mat, seed=0):
+    """Tiento enroscado alrededor de un mango."""
+    rng = random.Random(seed)
+    axis = axis.normalized()
+    s = axis.orthogonal().normalized()
+    o = axis.cross(s)
+    steps = int(turns * 12)
+    path = []
+    for i in range(steps + 1):
+        a = i / 12 * 2 * math.pi
+        k = 1 + rng.uniform(-0.03, 0.03)
+        path.append(center + axis * (pitch * (i / 12 - turns / 2)) + s * math.cos(a) * rx * k + o * math.sin(a) * ry * k)
+    b.tube(path, [thick] * len(path), 5, mat, v_scale=4, cap=False)
+
+
 def triangles(obj):
     return sum(len(p.vertices) - 2 for p in obj.data.polygons)
 

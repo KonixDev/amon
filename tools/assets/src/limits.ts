@@ -1,3 +1,5 @@
+import { PIECES as SHARED_PIECES } from '@amon/shared/game'
+import { PieceKind } from '@amon/shared/protocol'
 import { PIECES } from './pieces.ts'
 
 export const MAX_FILE_BYTES = 4 * 1024 * 1024
@@ -9,12 +11,32 @@ export interface ModelSpec {
   maxMaterials?: number
   impostor?: boolean
   clips?: readonly string[]
+  /** Con qué script de Blender se arma (los de la etapa 2; ver `items.ts`). */
+  script?: 'arms.py' | 'placeables.py'
+  collider?: Collider
+}
+
+/** Media caja y centro del choque, en metros y en los ejes del juego. */
+export interface Collider {
+  hx: number
+  hy: number
+  hz: number
+  center: { x: number; y: number; z: number }
 }
 
 const tree: ModelSpec = { limits: [12000, 3000, 600], maxMaterials: 2, impostor: true }
 const rock: ModelSpec = { limits: [5000, 1200, 250], maxMaterials: 1 }
 const weapon: ModelSpec = { limits: [25000] }
 const piece: ModelSpec = { limits: [3000, 1200, 500], maxMaterials: 2 }
+/** Lo que va en la mano desde la etapa 2. */
+const arm: ModelSpec = { limits: [25000, 5000, 1000], script: 'arms.py' }
+
+const PLACED: readonly number[] = [3000, 1000, 300]
+/** Colocable con la caja de choque que usa el servidor (`@amon/shared/game`): el modelo se arma a esa medida. */
+function placed(piece: PieceKind): ModelSpec {
+  const { hx, hy, hz, centerX, centerY, centerZ } = SHARED_PIECES[piece]
+  return { limits: PLACED, script: 'placeables.py', collider: { hx, hy, hz, center: { x: centerX, y: centerY, z: centerZ } } }
+}
 
 /** Todo lo que tiene que existir. El test y el manifiesto salen de acá. */
 export const MODELS: Readonly<Record<string, ModelSpec>> = {
@@ -34,7 +56,34 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   'models/weapons/rock_tool.glb': weapon,
   'models/weapons/bow.glb': weapon,
   'models/weapons/arrow.glb': weapon,
+  'models/weapons/hammer.glb': arm,
+  'models/weapons/stone_pickaxe.glb': arm,
+  'models/weapons/metal_hatchet.glb': arm,
+  'models/weapons/metal_pickaxe.glb': arm,
+  'models/weapons/torch.glb': arm,
+  'models/weapons/spear.glb': arm,
+  'models/weapons/machete.glb': arm,
+  'models/weapons/crossbow.glb': arm,
+  'models/weapons/pipe_pistol.glb': arm,
+  'models/weapons/shotgun.glb': arm,
+  'models/weapons/smg.glb': arm,
+  'models/weapons/bolt_rifle.glb': arm,
   'models/props/loot_bag.glb': { limits: [3000] },
+  'models/props/small_box.glb': placed(PieceKind.SmallBox),
+  'models/props/large_box.glb': placed(PieceKind.LargeBox),
+  'models/props/sleeping_bag.glb': placed(PieceKind.SleepingBag),
+  'models/props/tool_cupboard.glb': placed(PieceKind.ToolCupboard),
+  'models/props/campfire.glb': placed(PieceKind.Campfire),
+  'models/props/furnace.glb': placed(PieceKind.Furnace),
+  'models/props/workbench_1.glb': placed(PieceKind.Workbench1),
+  'models/props/workbench_2.glb': placed(PieceKind.Workbench2),
+  'models/props/workbench_3.glb': placed(PieceKind.Workbench3),
+  'models/props/lantern.glb': placed(PieceKind.Lantern),
+  'models/props/homemade_bomb.glb': placed(PieceKind.HomemadeBomb),
+  'models/props/explosive_charge.glb': placed(PieceKind.ExplosiveCharge),
+  'models/props/code_lock.glb': { limits: PLACED, script: 'placeables.py' },
+  'models/props/recycler.glb': placed(PieceKind.Recycler),
+  'models/props/scrap_crate.glb': placed(PieceKind.ScrapCrate),
   ...Object.fromEntries(PIECES.map((name) => [`models/build/${name}.glb`, piece])),
   'models/player/player.glb': {
     limits: [12000],

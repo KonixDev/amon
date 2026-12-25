@@ -24,11 +24,11 @@ export async function packOrm(id: string, target: string, metal = 0): Promise<vo
 }
 
 /** Deja una textura de Poly Haven lista como material `name` dentro de la carpeta cruda. */
-export async function rawMaterial(id: string, dir: string, name: string): Promise<void> {
+export async function rawMaterial(id: string, dir: string, name: string, metal = 0): Promise<void> {
   ensureDir(dir)
   copyFileSync(await textureMap(id, 'Diffuse'), join(dir, `${name}.color.jpg`))
   copyFileSync(await textureMap(id, 'nor_gl'), join(dir, `${name}.normal.jpg`))
-  await packOrm(id, join(dir, `${name}.orm.png`))
+  await packOrm(id, join(dir, `${name}.orm.png`), metal)
 }
 
 export async function buildTrees(): Promise<void> {
