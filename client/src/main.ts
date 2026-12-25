@@ -127,7 +127,13 @@ async function serverMap(): Promise<{ seed: number; size: number }> {
 }
 
 const query = new URLSearchParams(location.search)
-const defaults = await serverMap()
-seedInput.value = query.get('seed') ?? String(defaults.seed)
-sizeSelect.value = String(parseSize(Number(query.get('size') ?? defaults.size)))
-draw()
+if (query.has('volar')) {
+  // Vuelo libre por el mundo, sin servidor. Se carga aparte para que el mapa siga liviano.
+  const { startFly } = await import('./render/world/fly.ts')
+  await startFly(query)
+} else {
+  const defaults = await serverMap()
+  seedInput.value = query.get('seed') ?? String(defaults.seed)
+  sizeSelect.value = String(parseSize(Number(query.get('size') ?? defaults.size)))
+  draw()
+}

@@ -1,7 +1,7 @@
 /** Generación determinista del mundo. Reglas en docs/CONTRATOS.md §4. */
 export * from './types.ts'
 export { createWorld, worldFromGlobals, heightAt, waterLevelAt, sitesOf, findSpawn } from './world.ts'
-export { generateSector, groundFromHeights } from './sector.ts'
+export { generateSector, generateTile, groundFromHeights } from './sector.ts'
 export { hashSector } from './hash.ts'
 import { forestDensity } from './sample.ts'
 import type { World } from './types.ts'

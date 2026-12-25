@@ -2,7 +2,7 @@ import { SECTOR_SIZE } from '../config.ts'
 import { TAU, clamp, hash32, noise, smoothstep } from './noise.ts'
 import { feature, forestDensity, sampleGrid, surfaceHeight } from './sample.ts'
 import { PropKind } from './types.ts'
-import type { PropArrays, SectorData, World, WorldGlobals } from './types.ts'
+import type { PropArrays, SectorData, TileData, World, WorldGlobals } from './types.ts'
 
 const SIDE = SECTOR_SIZE + 1
 /** Con un metro de margen a cada lado, para que las pendientes coincidan entre vecinos. */
@@ -46,6 +46,38 @@ export function generateSector(world: World, sx: number, sz: number): SectorData
     }
   }
   return { sx, sz, heights, materials, props: scatter(world, sx, sz, x0, z0, heights) }
+}
+
+/** Grilla de 65 × 65 a `step` metros, para el relieve con menos detalle. Con `step` 1 da lo mismo que el sector. */
+export function generateTile(world: World, x0: number, z0: number, step: number): TileData {
+  const g = world.globals
+  const heights = new Float32Array(PAD * PAD)
+  const materials = new Uint8Array(SIDE * SIDE * 8)
+  const river = new Float32Array(PAD * PAD)
+  const road = new Float32Array(PAD * PAD)
+  const site = new Float32Array(PAD * PAD)
+  for (let iz = 0; iz < PAD; iz++) {
+    for (let ix = 0; ix < PAD; ix++) {
+      const i = iz * PAD + ix
+      heights[i] = surfaceHeight(g, x0 + (ix - 1) * step, z0 + (iz - 1) * step)
+      river[i] = feature.riverCore
+      road[i] = feature.roadEdge
+      site[i] = feature.siteEdge
+    }
+  }
+  const w = new Float64Array(8)
+  // Con pasos largos la pendiente se aplana: se compensa para no perder la roca de lejos.
+  const k = (0.5 / step) * (step > 4 ? 1.4 : 1)
+  for (let iz = 0; iz < SIDE; iz++) {
+    for (let ix = 0; ix < SIDE; ix++) {
+      const p = (iz + 1) * PAD + ix + 1
+      const gx = (heights[p + 1] - heights[p - 1]) * k
+      const gz = (heights[p + PAD] - heights[p - PAD]) * k
+      paint(g, w, x0 + ix * step, z0 + iz * step, heights[p], Math.sqrt(gx * gx + gz * gz), river[p], road[p], site[p])
+      quantize(w, materials, iz * SIDE + ix)
+    }
+  }
+  return { heights, materials }
 }
 
 /** Reparte el suelo entre los 8 materiales, de abajo hacia arriba. Índices según MATERIALS. */

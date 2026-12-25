@@ -52,6 +52,7 @@ interface SectorData {
   materials: Uint8Array        // 65*65*8: dos bloques RGBA seguidos (dos texturas), materiales 0–3 y 4–7 de MATERIALS; suman 255
   props: PropArrays            // kind: Uint8Array; x,y,z,yaw,scale: Float32Array; count
 }
+generateTile(world, x0, z0, step): TileData      // 65 × 65 a `step` metros para el relieve lejano: heights 67*67 (un vértice de margen por lado, para normales) y materials 65*65*8; con step 1 coincide con el sector
 groundFromHeights(heights, lx, lz): number       // interpola sobre los DOS triángulos del cuadro de 1 m; la malla usa la misma diagonal: de (x+1, z) a (x, z+1)
 waterLevelAt(world, x, z): number | null         // superficie del agua: 0 en el mar, el nivel del río en su cauce, null en seco
 sitesOf(world): Site[]                           // kind, x, y, z, radius (lugares de monumentos, ya planos)
@@ -187,16 +188,25 @@ Se importa de `@amon/shared/game`. Funciones puras: devuelven objetos nuevos.
 ## 8. Frontera del dibujo (`client/src/render/api.ts`)
 ```ts
 interface GameRenderer {
-  init(canvas, params: WorldParams, quality: Quality, onProgress): Promise<void>
-  setCamera(x, y, z, yaw, pitch, fovDeg): void
+  init(canvas, params: WorldParams, quality: Quality, onProgress?): Promise<void>   // resuelve en «jugable»: suelo propio listo y shaders compilados
+  setCamera(x, y, z, yaw, pitch, fovDeg): void   // se puede llamar antes de init: carga primero lo que rodea al jugador
   setDayTime(t: number): void
   ground(x, z): number | null                    // sirve a CollisionWorld del cliente
-  propsNear(minX, minZ, maxX, maxZ, cb): void
+  propsNear(minX, minZ, maxX, maxZ, cb): void    // sin los agotados; el objeto que recibe cb se reutiliza
   setResource(resourceId, hp): void              // vale aunque el sector no haya llegado
-  entities: EntityLayer                          // jugadores, bolsas, piezas, proyectiles, arma en mano, vista previa
+  resize(): void                                 // al cambiar el tamaño de la ventana
+  world: World | null                            // fase global ya calculada
+  entities: EntityLayer | null                   // se asigna antes de init; jugadores, bolsas, piezas, proyectiles, arma en mano, vista previa
   frame(dtSec: number): void
   stats(): RenderStats                           // cuadros, ms, llamadas, triángulos, sectores listos/pendientes
   dispose(): void
 }
+interface EntityLayer { init(host: EntityHost): Promise<void> | void; frame(dtSec): void; dispose(): void }
+interface EntityHost { scene; camera; quality; add(object): void; remove(object): void; ground(x, z): number | null }
 ```
+- `createRenderer()` devuelve el `GameRenderer`; `Quality` es `low | medium | high`.
+- Niebla, sol, sombras en cascada y luz ambiente llegan solos a cualquier material de la escena (se cambian los trozos de shader de Three.js en `render/world/atmosphere.ts`). Las entidades no crean `DirectionalLight` propias: todas las que haya se tratan como cascadas del sol.
+- `stats().marks`: ms desde `init` hasta `world`, `island` (relieve de toda la isla), `sector` (el propio) y `playable`.
+- Los recursos se piden por ruta relativa (`manifest.json`, `terrain/…`, `models/…`): Vite copia `assets/` a la raíz del cliente. Si faltan, el mundo se ve con formas y colores generados.
+- `/?volar=1&semilla=…&mapa=4096|8192` vuela sin servidor; `&correr=<metros>` corre solo a 5,8 m/s; `&calidad=`, `&hora=`, `&fov=` y `&limpio=1` ajustan. `bun client/scripts/medir.ts` lo mide y saca capturas.
 `window.__amon` expone (siempre) `stats()`, `net()` (bytes recibidos y enviados), `marks` (instantes de «Entrar», «mundo global», «sector propio», «jugable») y `player()`; lo usan las pruebas y las mediciones.

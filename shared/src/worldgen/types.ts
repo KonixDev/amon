@@ -99,6 +99,14 @@ export interface SectorData {
   props: PropArrays
 }
 
+/** Relieve con menos detalle: ver `generateTile`. */
+export interface TileData {
+  /** 67 × 67: los 65 × 65 vértices más uno de margen por lado, para las normales. */
+  heights: Float32Array
+  /** 65 × 65 × 8, igual que en SectorData. */
+  materials: Uint8Array
+}
+
 export interface Spawn {
   x: number
   y: number
