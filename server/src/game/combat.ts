@@ -24,6 +24,8 @@ const MAX_ORIGIN_OFFSET = 1
 /** Vaivén de la red que se perdona en la cadencia (no sube la media). */
 const CADENCE_TOLERANCE_MS = 50
 export const BAG_LIFE_MS = 20 * 60_000
+/** Cuánto se hunde la bolsa en agua honda: se ve desde afuera y queda a 0,95 m de quien nada encima (SWIM_DEPTH = 1,25). */
+const BAG_DRAFT = 0.3
 /** Un arbusto cuenta si está a menos de este ángulo del rumbo de la mirada, o pegado a los pies. */
 const BUSH_COS = Math.cos((40 * Math.PI) / 180)
 const BUSH_TOUCH = 0.7
@@ -178,9 +180,12 @@ function die(core: Core, player: Player): void {
     const down = createRay()
     setRayBetween(down, state.x, state.y + 0.5, state.z, state.x, state.y - 200, state.z)
     raycastWorld(core.terrain, down, floor)
+    const floorY = floor.kind === 'none' ? state.y : floor.y
+    const water = core.terrain.water(state.x, state.z)
+    const y = water === null ? floorY : Math.max(floorY, water - BAG_DRAFT)
     const bag: Bag = {
       kind: EntityKind.Bag, id: core.newId(), name: player.name,
-      x: state.x, y: floor.kind === 'none' ? state.y : floor.y, z: state.z,
+      x: state.x, y, z: state.z,
       expiresAt: core.worldMs + BAG_LIFE_MS, inventory,
     }
     core.addEntity(bag)

@@ -1,6 +1,6 @@
 /** Una conexión: su cola de mensajes, sus cupos y lo que ya sabe del mundo. */
 import { INPUT_HZ } from '@amon/shared/config'
-import type { ClientMessage } from '@amon/shared/protocol'
+import type { ActionCode, ClientMessage } from '@amon/shared/protocol'
 import type { Entity, Player } from './entities.ts'
 import { Bucket } from './limits.ts'
 
@@ -27,6 +27,8 @@ export interface Queued {
   message: ClientMessage
   /** Hora del servidor en que llegó: la cadencia se mide con esto, no con el paso. */
   at: number
+  /** Ya rechazada al llegar (ritmo o `shotId`): se contesta en orden sin ejecutar `act()`. */
+  rejected?: ActionCode
 }
 
 export class Session {

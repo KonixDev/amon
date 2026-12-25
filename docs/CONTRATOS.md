@@ -3,7 +3,7 @@
 `DISENO.md` manda. Este documento fija nombres, unidades, mensajes y límites entre módulos para que varias personas construyan a la vez. Si un PR cambia un contrato, lo cambia acá en el mismo PR.
 
 ## 0. Reglas para todos
-- Bun siempre (`bun install`, `bun test`, `bun run`). TypeScript `strict`, sin `any` ni `@ts-ignore`. ESM. Textos visibles en español rioplatense y en un solo archivo (`client/src/textos.ts`). Código e identificadores en inglés.
+- Bun siempre (`bun install`, `bun test`, `bun run`). TypeScript `strict`, sin `any` ni `@ts-ignore`. ESM. Textos visibles en español rioplatense: los del cliente solo en `client/src/textos.ts` y los del servidor (rechazos, avisos del chat y consola) solo en `server/src/texts.ts`; en ningún otro lado. Código e identificadores en inglés.
 - El cliente se abre también por `http://192.168.x.x:28900`, que **no es contexto seguro**: prohibido depender de `SharedArrayBuffer`, `crypto.subtle`, `crypto.randomUUID`, `navigator.gpu`, `clipboard`. `crypto.getRandomValues` sí.
 - Nada de contenido de terceros sin entrada en `assets/CREDITOS.md`. Nada de Rust (el juego).
 - Todo valor recibido por red es hostil: se valida tamaño, rango y finitud antes de usarlo. Texto ajeno se muestra con `textContent`/JSX, nunca como HTML.
@@ -126,7 +126,8 @@ Los proyectiles viajan por `EntityEnter`/`EntityLeave`; el cliente los simula co
 - **`Fire.shotId`** arranca en 1 en cada conexión y sube de a 1 por cada `Fire` mandado, también si el servidor lo rechaza. Cualquier otro valor se descarta con `Invalid` y no hace avanzar la cuenta: nadie elige un `shotId` sin desvío.
 - **`Fire`:** `origin` a más de 1 m de los ojos que ve el servidor es `TooFar`; con algo en el medio, `Invalid`. La dispersión es la de apuntar si la última `Input` tenía `Aim`. `time` rebobina 200 ms como mucho.
 - **`ActionResult`:** toda acción (3 a 11 y 13) recibe exactamente uno, también si salió bien y también si se descartó por ritmo (`TooFast`). `Input` descartada no se contesta: `ackSeq` avanza igual.
-- **Orden:** las acciones y entradas de un cliente se resuelven en el orden en que llegaron, dentro del paso siguiente. `Ping` se contesta en el momento.
+- **Orden:** las acciones y entradas de un cliente se resuelven en el orden en que llegaron, dentro del paso siguiente; también los rechazos por ritmo (`TooFast`) o por `shotId` (`Invalid`) salen en su lugar. `Ping` se contesta en el momento.
+- **Bolsa:** al morir con inventario no vacío queda en el piso (o en la pieza debajo) o flotando 0,3 m bajo la superficie del agua si es más honda, y dura 20 minutos.
 - **Tirador:** también recibe su `ShotFx` y, enseguida, el `EntityEnter` de su proyectil (salvo que haya pegado dentro de lo rebobinado). `ShotFx` e `ImpactFx` van a los que están a menos de 256 m; `KillFeed` va a todos.
 - **`Build`** pide el plano de construcción en la mano (si no, `Invalid`). `SelectSlot` solo acepta la barra rápida (`< BELT_SLOTS`). `Interact` con una pieza en el medio es `Obstructed`.
 - **Radio:** jugadores, bolsas y proyectiles 256 m; piezas y recursos cambiados 384 m; se sale con 16 m de margen. Una pieza que queda fuera de radio también se avisa con `BuildRemove`: puede volver con `BuildAdd`. Un recurso que volvió a crecer llega con `hp` 255.

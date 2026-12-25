@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { PROTOCOL_VERSION } from '@amon/shared/config'
-import { ActionCode, Button, ItemId, RejectCode } from '@amon/shared/protocol'
+import { ActionCode, ActionKind, Button, ItemId, RejectCode } from '@amon/shared/protocol'
 import { cleanName, uniqueName } from '../src/game/identity.ts'
 import { Client, FLAT, Harness, TICK } from './harness.ts'
 
@@ -147,6 +147,60 @@ describe('entradas hostiles', () => {
     h.run(TICK)
     expect(a.all('ChatMsg').length).toBe(4)
     expect(a.codes().filter((code) => code === ActionCode.TooFast).length).toBe(16)
+  })
+
+  test('ActionResult sale en orden: Fire válido + shotId salteado + Reload en el mismo paso', () => {
+    const h = new Harness()
+    const a = h.join('Ana', 1)
+    a.select(4)
+    const { x, y, z } = a.eyes
+    a.fireAt(x, y + 5, z - 5)
+    a.say('Fire', { shotId: 99, origin: { x, y, z }, dir: { x: 0, y: 1, z: 0 }, time: 0 })
+    a.say('Reload', {})
+    // Nada sale antes del paso; nextShot ya avanzó en receive().
+    expect(a.all('ActionResult').length).toBe(0)
+    expect(a.session.nextShot).toBe(2)
+    h.run(TICK)
+    expect(a.all('ActionResult').map((m) => [m.action, m.code])).toEqual([
+      [ActionKind.Fire, ActionCode.Ok],
+      [ActionKind.Fire, ActionCode.Invalid],
+      [ActionKind.Reload, ActionCode.Ok],
+    ])
+  })
+
+  test('ActionResult sale en orden cuando una acción supera el ritmo y sigue otra distinta', () => {
+    const h = new Harness()
+    const a = h.join('Ana', 1)
+    // Chat tiene ráfaga de 4: el 5° queda TooFast, seguido de un SelectSlot válido.
+    for (let i = 0; i < 5; i++) a.say('Chat', { text: `m${i}` })
+    a.say('SelectSlot', { slot: 1 })
+    expect(a.all('ActionResult').length).toBe(0)
+    h.run(TICK)
+    expect(a.all('ActionResult').map((m) => [m.action, m.code])).toEqual([
+      [ActionKind.Chat, ActionCode.Ok],
+      [ActionKind.Chat, ActionCode.Ok],
+      [ActionKind.Chat, ActionCode.Ok],
+      [ActionKind.Chat, ActionCode.Ok],
+      [ActionKind.Chat, ActionCode.TooFast],
+      [ActionKind.SelectSlot, ActionCode.Ok],
+    ])
+  })
+
+  test('Ping se contesta en el momento y Fire TooFast igual avanza nextShot en receive', () => {
+    const h = new Harness()
+    const a = h.join('Ana', 1)
+    a.select(4)
+    a.say('Ping', { clientTime: 1234 })
+    expect(a.all('Pong').length).toBe(1)
+
+    const { x, y, z } = a.eyes
+    // Ráfaga de Fire es 12: el 13° se rechaza por ritmo pero igual incrementa nextShot al llegar.
+    for (let i = 0; i < 13; i++) a.fireAt(x, y + 5, z - 5)
+    expect(a.session.nextShot).toBe(14)
+    expect(a.all('ActionResult').length).toBe(0)
+    h.run(TICK)
+    expect(a.all('ActionResult').length).toBe(13)
+    expect(a.all('ActionResult').at(-1)).toMatchObject({ action: ActionKind.Fire, code: ActionCode.TooFast })
   })
 
   test('sin entradas, el que está en el aire cae', () => {

@@ -1,8 +1,10 @@
 import { describe, expect, test } from 'bun:test'
 import { PIECES, addItem, countItem, createInventory } from '@amon/shared/game'
 import { ActionCode, Button, EntityKind, HitZone, ItemId, PieceKind, Tier } from '@amon/shared/protocol'
+import { SWIM_DEPTH } from '@amon/shared/sim'
+import { heightAt, waterLevelAt } from '@amon/shared/worldgen'
 import type { Client } from './harness.ts'
-import { FLAT, Harness, TICK } from './harness.ts'
+import { FLAT, Harness, SIZE, TICK, testWorld } from './harness.ts'
 
 const [ROCK, HATCHET, PLAN, BOW, PISTOL] = [0, 1, 2, 3, 4]
 
@@ -254,6 +256,118 @@ describe('muerte', () => {
     h.game.core.worldMs += 60_000
     h.run(2000)
     expect(bags()).toBe(0)
+  })
+
+  function deepSeaPoint(): { x: number; z: number; water: number; ground: number } {
+    const world = testWorld()
+    const half = SIZE / 2
+    for (let z = -half + 32; z < half; z += 32) {
+      for (let x = -half + 32; x < half; x += 32) {
+        const water = waterLevelAt(world, x, z)
+        if (water === null) continue
+        const ground = heightAt(world, x, z)
+        if (water - ground > 6) return { x, z, water, ground }
+      }
+    }
+    throw new Error('no se encontró agua con más de 6 m de fondo')
+  }
+
+  function swimAt(client: Client, x: number, z: number, water: number): void {
+    client.place(x, z)
+    Object.assign(client.player.state, { y: water - SWIM_DEPTH, grounded: false, inWater: true })
+    client.input(0)
+  }
+
+  test('muere nadando en agua honda: la bolsa flota a 0,3 m bajo la superficie y otro nadador la junta', () => {
+    const spot = deepSeaPoint()
+    expect(spot.water - spot.ground).toBeGreaterThan(6)
+    const { h, a, b } = duel()
+    b.player.inventory = addItem(b.player.inventory, ItemId.Wood, 321).inventory
+    const carried = b.player.inventory
+    swimAt(b, spot.x, spot.z, spot.water)
+    swimAt(a, spot.x, spot.z + 3, spot.water)
+    h.run(TICK)
+    expect(b.player.state.inWater).toBe(true)
+    expect(a.player.state.inWater).toBe(true)
+
+    b.player.hp = 1
+    a.clear()
+    a.input(Button.Aim)
+    shootAt(a, b)
+    h.run(200)
+    expect(b.player.dead).toBe(true)
+    const bag = [...h.game.core.entities.values()].find((e) => e.kind === EntityKind.Bag)
+    if (bag?.kind !== EntityKind.Bag) throw new Error('no hay bolsa')
+    expect(bag.y).toBeCloseTo(spot.water - 0.3, 3)
+
+    // Otro jugador nadando al lado la junta sin bucear.
+    a.player.inventory = createInventory()
+    swimAt(a, bag.x + 0.8, bag.z, spot.water)
+    h.run(TICK)
+    expect(a.player.state.inWater).toBe(true)
+    a.clear()
+    a.say('Interact', { entityId: bag.id })
+    h.run(TICK)
+    expect(a.codes()).toEqual([ActionCode.Ok])
+    expect(a.player.inventory.filter((s) => s.item !== ItemId.None))
+      .toEqual(carried.filter((s) => s.item !== ItemId.None))
+    expect(a.last('EntityLeave').id).toBe(bag.id)
+  })
+
+  test('muere en el aire sobre agua honda (inWater false): la bolsa también flota', () => {
+    const spot = deepSeaPoint()
+    expect(spot.water - spot.ground).toBeGreaterThan(6)
+    const { h, a, b } = duel()
+    b.place(spot.x, spot.z)
+    Object.assign(b.player.state, { y: spot.water + 4, vy: 0, grounded: false, inWater: false })
+    a.place(spot.x, spot.z + 4)
+    Object.assign(a.player.state, { y: spot.water + 4, vy: 0, grounded: false, inWater: false })
+    expect(b.player.state.inWater).toBe(false)
+
+    b.player.hp = 1
+    a.input(Button.Aim)
+    shootAt(a, b)
+    h.run(200)
+    expect(b.player.dead).toBe(true)
+    const bag = [...h.game.core.entities.values()].find((e) => e.kind === EntityKind.Bag)
+    if (bag?.kind !== EntityKind.Bag) throw new Error('no hay bolsa')
+    expect(bag.y).toBeCloseTo(spot.water - 0.3, 3)
+  })
+
+  test('en tierra queda en el piso y sobre una pieza encima del agua gana la pieza', () => {
+    const { h, a, b } = duel()
+    expect(waterLevelAt(testWorld(), FLAT.x, FLAT.z)).toBeNull()
+    const floor = h.game.core.terrain.ground(b.player.state.x, b.player.state.z)!
+    b.player.hp = 1
+    a.input(Button.Aim)
+    shootAt(a, b)
+    h.run(200)
+    const landBag = [...h.game.core.entities.values()].find((e) => e.kind === EntityKind.Bag)
+    if (landBag?.kind !== EntityKind.Bag) throw new Error('no hay bolsa en tierra')
+    expect(landBag.y).toBeCloseTo(floor, 3)
+
+    // Sobre una pieza por encima del agua honda gana la pieza.
+    const spot = deepSeaPoint()
+    const h2 = new Harness()
+    const a2 = h2.join('Ana', 1)
+    const b2 = h2.join('Beto', 2, 0, -8)
+    a2.select(PISTOL)
+    const pieceY = spot.water + 1
+    h2.game.core.addPiece({
+      id: h2.game.core.newId(), piece: PieceKind.Foundation, tier: Tier.Wood,
+      pos: { x: spot.x, y: pieceY, z: spot.z }, yaw: 0, hp: 250, owner: 0,
+    })
+    b2.place(spot.x, spot.z)
+    Object.assign(b2.player.state, { y: pieceY + 0.3, grounded: true, inWater: false })
+    a2.place(spot.x, spot.z + 4)
+    Object.assign(a2.player.state, { y: pieceY + 0.3, grounded: true, inWater: false })
+    b2.player.hp = 1
+    a2.input(Button.Aim)
+    shootAt(a2, b2)
+    h2.run(200)
+    const pieceBag = [...h2.game.core.entities.values()].find((e) => e.kind === EntityKind.Bag)
+    if (pieceBag?.kind !== EntityKind.Bag) throw new Error('no hay bolsa sobre pieza')
+    expect(pieceBag.y).toBeCloseTo(pieceY + 0.3, 3)
   })
 
   test('la venda cura al terminar y un golpe la interrumpe', () => {

@@ -85,7 +85,6 @@ export class GameServer {
   private nextTick = 1
   private snapshotDebt = 0
   private dayTime = FIRST_DAY_TIME
-  private skipped = 0
 
   constructor(options: GameOptions, { world, store, now, random = Math.random, log = () => {} }: GameDeps) {
     this.options = options
@@ -113,8 +112,8 @@ export class GameServer {
     return this.core.sessions.size
   }
 
-  stats(): StepStats & { skipped: number } {
-    return { ...this.timer.read(), skipped: this.skipped }
+  stats(): StepStats {
+    return this.timer.read()
   }
 
   // ───────────────────────────── conexiones ─────────────────────────────
@@ -129,6 +128,7 @@ export class GameServer {
   disconnect(session: Session): void {
     if (session.closed) return
     session.closed = true
+    session.queue = []
     this.core.sessions.delete(session)
     const { player } = session
     if (!player) return
@@ -189,13 +189,12 @@ export class GameServer {
       case 'Fire':
         // El número avanza aunque el tiro no valga: así los dos lados cuentan siempre igual.
         if (message.shotId !== session.nextShot) {
-          this.answer(session, message, ActionCode.Invalid)
+          session.queue.push({ message, at, rejected: ActionCode.Invalid })
           return
         }
         session.nextShot = (session.nextShot + 1) >>> 0
     }
-    if (allowed) session.queue.push({ message, at })
-    else this.answer(session, message, ActionCode.TooFast)
+    session.queue.push(allowed ? { message, at } : { message, at, rejected: ActionCode.TooFast })
   }
 
   private answer(session: Session, { type }: ClientMessage, code: ActionCode): void {
@@ -297,7 +296,7 @@ export class GameServer {
     const behind = Math.floor((now + 1e-6) / TICK_MS) + 1 - this.nextTick
     if (behind > 0) {
       this.nextTick += behind
-      this.skipped += behind
+      this.timer.skip(behind)
     }
   }
 
@@ -342,11 +341,11 @@ export class GameServer {
     if (session.queue.length === 0) return
     const { queue } = session
     session.queue = []
-    for (const { message, at } of queue) {
+    for (const { message, at, rejected } of queue) {
       const { player } = session
       if (!player) return
       if (message.type === 'Input') this.input(player, message, at)
-      else this.answer(session, message, this.act(player, message, at))
+      else this.answer(session, message, rejected ?? this.act(player, message, at))
     }
   }
 

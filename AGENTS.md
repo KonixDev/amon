@@ -4,7 +4,7 @@
 
 ## Reglas
 - Bun siempre. TypeScript `strict`, sin `any` ni `@ts-ignore`. ESM, con la extensión `.ts` en los imports relativos.
-- Código e identificadores en inglés. Textos visibles en español rioplatense, solo en `client/src/textos.ts`.
+- Código e identificadores en inglés. Textos visibles en español rioplatense: los del cliente solo en `client/src/textos.ts` y los del servidor (rechazos, avisos del chat y consola) solo en `server/src/texts.ts`; en ningún otro lado.
 - El cliente corre también en `http://192.168.x.x:28900` (no es contexto seguro): prohibido depender de `SharedArrayBuffer`, `crypto.subtle`, `crypto.randomUUID`, `navigator.gpu` o `clipboard`. `crypto.getRandomValues` sí.
 - Todo archivo de `assets/` va con su entrada en `assets/CREDITOS.md`. Nada de Rust (el juego).
 - Lo que llega por red es hostil: se valida tamaño, rango y finitud. Texto ajeno con `textContent`/JSX, nunca HTML.
