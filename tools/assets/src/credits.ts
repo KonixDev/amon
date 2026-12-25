@@ -1,0 +1,109 @@
+import { TERRAIN } from './terrain.ts'
+
+export interface Credit {
+  /** Ruta dentro de assets/, con comodín `*`. */
+  pattern: string
+  origin: string
+  author: string
+  license: string
+  changes: string
+}
+
+const CC0 = 'CC0 1.0'
+const ph = (...ids: string[]): string => ids.map((id) => `https://polyhaven.com/a/${id}`).join(' · ')
+const OWN = 'Generado por código en este repo (tools/assets)'
+
+/** Autores según la API de Poly Haven (25/12/2026). */
+const AUTHORS: Readonly<Record<string, string>> = {
+  boulder_01: 'Rico Cilliers',
+  namaqualand_boulder_02: 'Greg Zaal, Rico Cilliers',
+  namaqualand_boulder_03: 'Jenelle van Heerden, Dario Barresi',
+  namaqualand_boulder_04: 'Jenelle van Heerden',
+  namaqualand_boulder_05: 'Jenelle van Heerden, Dario Barresi',
+  namaqualand_boulder_06: 'Greg Zaal, Jenelle van Heerden',
+  rock_07: 'Jenelle van Heerden',
+  rock_09: 'Jenelle van Heerden',
+  service_pistol: 'Mateusz Sadek',
+  pine_bark: 'Dimitrios Savva',
+  rough_wood: 'Rob Tuytel',
+  fabric_leather_02: 'Rob Tuytel',
+  hessian_230: 'colormass, Rico Cilliers',
+  rough_linen: 'colormass, Rico Cilliers',
+  rock_face_03: 'Dario Barresi, Rico Cilliers',
+  denim_fabric_03: 'colormass, Rico Cilliers',
+  knitted_fleece: 'colormass, Rico Cilliers',
+  leafy_grass: 'Charlotte Baglioni',
+  withered_grass: 'Charlotte Baglioni',
+  dirt: 'Charlotte Baglioni',
+  forrest_ground_01: 'Rob Tuytel',
+  gravel_floor_02: 'Jenelle van Heerden, Dimitrios Savva',
+  damp_sand: 'eye-candy.xyz',
+  snow_02: 'Rob Tuytel',
+}
+
+const QUATERNIUS = 'https://quaternius.com/packs/universalanimationlibrary.html'
+
+function scanned(pattern: string, ids: readonly string[], changes: string): Credit {
+  const authors = new Set(ids.flatMap((id) => (AUTHORS[id] ?? '').split(', ')))
+  return { pattern, origin: ph(...ids), author: [...authors].join(', '), license: CC0, changes }
+}
+
+const REDUCED = 'Reducido a tres niveles, detalle horneado en el mapa de normales, color a paleta fría, WebP y Meshopt'
+const VEINS = `${REDUCED}; vetas de mineral agregadas por código`
+const CODED = 'Geometría hecha por código en este repo (tools/assets/blender); texturas del origen reducidas y recoloreadas'
+
+export const CREDITS: readonly Credit[] = [
+  ...Object.entries(TERRAIN).map(([name, material]) =>
+    scanned(
+      `terrain/${name}_*.webp`,
+      [material.source],
+      'Reducida a 1024, color llevado a paleta fría, oclusión/rugosidad/altura en un mapa, WebP',
+    ),
+  ),
+  scanned('models/trees/*', ['pine_bark'], `${CODED}. Follaje e impostores dibujados por código`),
+  scanned('models/rocks/rock_small.glb', ['namaqualand_boulder_05'], REDUCED),
+  scanned('models/rocks/rock_medium.glb', ['boulder_01'], REDUCED),
+  scanned('models/rocks/rock_large.glb', ['namaqualand_boulder_04'], REDUCED),
+  scanned('models/rocks/stone_node.glb', ['namaqualand_boulder_06'], VEINS),
+  scanned('models/rocks/metal_node.glb', ['namaqualand_boulder_03'], VEINS),
+  scanned('models/rocks/sulfur_node.glb', ['namaqualand_boulder_02'], VEINS),
+  scanned('models/weapons/pistol.glb', ['service_pistol'], 'Una sola malla, girada y centrada en la empuñadura, WebP y Meshopt'),
+  scanned('models/weapons/hatchet.glb', ['rock_09', 'rough_wood', 'fabric_leather_02'], `${CODED}. Cabeza: escaneo deformado`),
+  scanned('models/weapons/rock_tool.glb', ['rock_07'], 'Reducido, escalado a la mano, color a paleta fría'),
+  scanned('models/weapons/bow.glb', ['rough_wood', 'fabric_leather_02', 'hessian_230'], CODED),
+  scanned('models/weapons/arrow.glb', ['rough_wood', 'fabric_leather_02', 'rock_face_03', 'rough_linen'], CODED),
+  scanned('models/props/loot_bag.glb', ['hessian_230'], CODED),
+  scanned('models/build/*.glb', ['rough_wood'], CODED),
+  {
+    pattern: 'models/player/player.glb',
+    origin: `${QUATERNIUS} · ${ph('rough_linen', 'denim_fabric_03', 'fabric_leather_02', 'knitted_fleece')}`,
+    author: 'Quaternius (cuerpo, esqueleto y clips); Rob Tuytel, colormass, Rico Cilliers (telas)',
+    license: CC0,
+    changes: 'Ropa, mochila y antiparras hechas por código sobre el cuerpo; 8 clips elegidos y renombrados',
+  },
+  { pattern: 'manifest.json', origin: OWN, author: 'AMON', license: CC0, changes: 'Índice generado' },
+  { pattern: 'CREDITOS.md', origin: OWN, author: 'AMON', license: CC0, changes: 'Tabla generada' },
+]
+
+export function matches(pattern: string, path: string): boolean {
+  const source = pattern.split('*').map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))
+  return new RegExp(`^${source.join('[^/]*')}$`).test(path)
+}
+
+export function creditsMarkdown(): string {
+  const rows = CREDITS.map(
+    (credit) =>
+      `| \`${credit.pattern}\` | ${credit.origin} | ${credit.author} | ${credit.license} | ${credit.changes} |`,
+  )
+  return [
+    '# Créditos de los recursos',
+    '',
+    'Lo genera `bun run --cwd tools/assets build` desde `tools/assets/src/credits.ts`: no se edita a mano.',
+    'Licencia de Poly Haven: https://polyhaven.com/license (CC0). Universal Animation Library: CC0 según su página y el `License.txt` del paquete.',
+    '',
+    '| archivo | origen (URL) | autor | licencia | cambios |',
+    '| --- | --- | --- | --- | --- |',
+    ...rows,
+    '',
+  ].join('\n')
+}
