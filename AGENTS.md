@@ -1,0 +1,26 @@
+# AMON · Reglas para trabajar en el repo
+
+`docs/DISENO.md` manda; `docs/CONTRATOS.md` fija nombres, unidades, mensajes y límites. Si un PR cambia un contrato, lo cambia ahí en el mismo PR.
+
+## Reglas
+- Bun siempre. TypeScript `strict`, sin `any` ni `@ts-ignore`. ESM, con la extensión `.ts` en los imports relativos.
+- Código e identificadores en inglés. Textos visibles en español rioplatense, solo en `client/src/textos.ts`.
+- El cliente corre también en `http://192.168.x.x:28900` (no es contexto seguro): prohibido depender de `SharedArrayBuffer`, `crypto.subtle`, `crypto.randomUUID`, `navigator.gpu` o `clipboard`. `crypto.getRandomValues` sí.
+- Todo archivo de `assets/` va con su entrada en `assets/CREDITOS.md`. Nada de Rust (el juego).
+- Lo que llega por red es hostil: se valida tamaño, rango y finitud. Texto ajeno con `textContent`/JSX, nunca HTML.
+
+## Carpetas
+- `shared/` no importa nada de afuera: `config`, `worldgen`, `protocol` (después `sim` y `game`).
+- `server/`, `client/` (solo `client/src/render/` toca Three.js), `desktop/`, `tools/`, `assets/`.
+- Se importa por subruta: `@amon/shared/worldgen`, `@amon/shared/protocol`, `@amon/shared/config`.
+
+## Generación del mundo
+- En `shared/src/worldgen/` solo `+ - * /`, enteros y `Math.sqrt/floor/abs/min/max/imul`. Un test recorre el AST y falla con cualquier otra cosa.
+- Si cambia el mundo que sale de una semilla: subir `WORLDGEN_VERSION` y regenerar los hashes con `bun tools/browser-hash/update.ts`. Si no querías cambiarlo, el test en rojo es un bug tuyo.
+- Nunca reordenar `PROP_KINDS`, `MATERIALS`, `SITE_KINDS` ni los números de `protocol/enums.ts`: se agrega al final.
+
+## Cómo probar
+- Antes de cerrar cada PR, con todo commiteado: `bash scripts/ci-local.sh`. Corre los pasos del CI y deja la constancia del commit que pide el merge.
+- `bun run typecheck`, `bun test`, `bun run build`.
+- `bun run test:browser`: hash de 64 sectores en Chromium (antes, una vez, `bunx playwright install chromium`).
+- `bun start` y mirar el mapa: `http://localhost:28900/?seed=7&size=4096`.
