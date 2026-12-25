@@ -3,7 +3,8 @@ import { ActionCode, ActionKind, PlayerFlag, RejectCode, decodeClient, encodeSer
 import type { ServerMessage } from '@amon/shared/protocol'
 import { createWorld, findSpawn, heightAt } from '@amon/shared/worldgen'
 import { percentile } from '../src/metrics.ts'
-import { parseCpuTime, parseGetProcess, parsePs, sampleProcess } from '../src/process.ts'
+import { ProcessWatch, parseCpuTime, parseGetProcess, parsePs, sampleProcess } from '../src/process.ts'
+import type { ProcessSample } from '../src/process.ts'
 import { readInfo, runBots } from '../src/run.ts'
 import { startServer, tokenOf } from './server.ts'
 import type { Place, TestServer } from './server.ts'
@@ -28,7 +29,7 @@ afterAll(() => server.stop())
 test('cuatro bots juegan contra el servidor real', async () => {
   const report = await runBots({
     url: server.url, modes: ['pelear', 'quieto', 'construir', 'caminar'], tokens: [0, 1, 2, 3].map(tokenOf),
-    seconds: 15, pid: server.pid,
+    seconds: 15,
     until: ([, still, builder, walker]) =>
       still.metrics.respawns > 0 && builder.metrics.pieces > 0 && walker.metrics.walked > 20,
   })
@@ -98,7 +99,7 @@ test('sin /info el servidor queda sin dato, no en cero', async () => {
   await old.stop(true)
 })
 
-test('memoria y CPU: lo que no se entiende es null', async () => {
+test('memoria y CPU: lo que no se entiende es null', () => {
   expect(parseCpuTime('0:12.34')).toBeCloseTo(12.34)
   expect(parseCpuTime('1-02:03:04')).toBe(93_784)
   expect(parseCpuTime('nada')).toBeNull()
@@ -106,7 +107,57 @@ test('memoria y CPU: lo que no se entiende es null', async () => {
   expect(parsePs('')).toBeNull()
   expect(parseGetProcess('{"WorkingSet64":1048576,"CPU":2.5}')).toEqual({ rssMb: 1, cpuSec: 2.5 })
   expect(parseGetProcess('{"WorkingSet64":1048576,"CPU":null}')).toBeNull()
+})
+
+test('sampleProcess devuelve null para un pid inexistente', async () => {
   expect(await sampleProcess(2 ** 30)).toBeNull()
+}, 30_000)
+
+test('sampleProcess mide el proceso actual', async () => {
+  const sample = await sampleProcess(process.pid)
+  expect(sample).not.toBeNull()
+  expect(sample!.rssMb).toBeGreaterThan(0)
+  expect(sample!.cpuSec).toBeGreaterThanOrEqual(0)
+}, 30_000)
+
+test('ProcessWatch encadena muestreos, espera en stop() y calcula memoria y CPU', async () => {
+  let inFlight = 0
+  let maxInFlight = 0
+  let calls = 0
+  const order: string[] = []
+  let midSampleStarted: (() => void) | null = null
+  const inMidSample = new Promise<void>((resolve) => { midSampleStarted = resolve })
+  const samples: readonly ProcessSample[] = [
+    { rssMb: 100, cpuSec: 1 },
+    { rssMb: 250, cpuSec: 1.5 },
+    { rssMb: 180, cpuSec: 2 },
+    { rssMb: 150, cpuSec: 2.5 },
+  ]
+  const watch = new ProcessWatch(1, async () => {
+    inFlight++
+    maxInFlight = Math.max(maxInFlight, inFlight)
+    const index = calls++
+    order.push(`start:${index}`)
+    if (index === 2) midSampleStarted?.()
+    await Bun.sleep(index === 3 ? 5 : 30)
+    order.push(`end:${index}`)
+    inFlight--
+    return samples[Math.min(index, samples.length - 1)]
+  })
+  await watch.start(5)
+  await inMidSample
+  const report = await watch.stop()
+  const callsAfterStop = calls
+  await Bun.sleep(40)
+
+  expect(maxInFlight).toBe(1)
+  expect(inFlight).toBe(0)
+  expect(calls).toBe(callsAfterStop)
+  expect(order).toEqual(['start:0', 'end:0', 'start:1', 'end:1', 'start:2', 'end:2', 'start:3', 'end:3'])
+  expect(report.rssMb).toBe(150)
+  expect(report.maxRssMb).toBe(250)
+  expect(report.cpuPercent).not.toBeNull()
+  expect(report.cpuPercent!).toBeGreaterThan(0)
 })
 
 test('percentiles', () => {

@@ -57,31 +57,59 @@ export interface ProcessReport {
 /** Mira un proceso cada tanto entre `start` y `stop`. */
 export class ProcessWatch {
   private readonly pid: number
+  private readonly sample: (pid: number) => Promise<ProcessSample | null>
   private first: { at: number; sample: ProcessSample } | null = null
   private last: { at: number; sample: ProcessSample } | null = null
   private maxRss = 0
-  private timer: ReturnType<typeof setInterval> | null = null
+  private timer: ReturnType<typeof setTimeout> | null = null
+  private inFlight: Promise<void> | null = null
+  private stopped = false
 
-  constructor(pid: number) {
+  constructor(pid: number, sample: (pid: number) => Promise<ProcessSample | null> = sampleProcess) {
     this.pid = pid
+    this.sample = sample
   }
 
-  private async look(): Promise<void> {
+  private async measure(): Promise<void> {
     const at = performance.now()
-    const sample = await sampleProcess(this.pid)
+    const sample = await this.sample(this.pid)
     this.last = sample && { at, sample }
     if (!sample) return
     this.first ??= { at, sample }
     this.maxRss = Math.max(this.maxRss, sample.rssMb)
   }
 
+  private look(): Promise<void> {
+    const task = this.measure()
+    this.inFlight = task
+    return task.finally(() => {
+      if (this.inFlight === task) this.inFlight = null
+    })
+  }
+
+  private schedule(everyMs: number): void {
+    if (this.stopped) return
+    this.timer = setTimeout(() => {
+      this.timer = null
+      if (this.stopped) return
+      const next = (): void => this.schedule(everyMs)
+      void this.look().then(next, next)
+    }, everyMs)
+  }
+
   async start(everyMs = 5000): Promise<void> {
+    this.stopped = false
     await this.look()
-    this.timer = setInterval(() => void this.look(), everyMs)
+    this.schedule(everyMs)
   }
 
   async stop(): Promise<ProcessReport> {
-    if (this.timer) clearInterval(this.timer)
+    this.stopped = true
+    if (this.timer !== null) {
+      clearTimeout(this.timer)
+      this.timer = null
+    }
+    if (this.inFlight) await this.inFlight
     await this.look()
     const { first, last } = this
     if (!first || !last) return { rssMb: null, maxRssMb: null, cpuPercent: null }
