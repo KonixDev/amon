@@ -31,6 +31,10 @@ export const RESOURCES: Readonly<Record<PropKind, Readonly<ResourceDef>>> = {
 const YIELD: Readonly<Partial<Record<ItemId, Readonly<Record<Substance, number>>>>> = {
   [ItemId.Rock]: { wood: 8, ore: 8, plant: 5 },
   [ItemId.StoneHatchet]: { wood: 20, ore: 4, plant: 5 },
+  [ItemId.StonePickaxe]: { wood: 4, ore: 18, plant: 5 },
+  [ItemId.MetalHatchet]: { wood: 34, ore: 5, plant: 8 },
+  [ItemId.MetalPickaxe]: { wood: 5, ore: 32, plant: 8 },
+  [ItemId.Machete]: { wood: 8, ore: 0, plant: 10 },
 }
 
 /** Vuelve a aparecer entre estos dos tiempos después de agotarse. */

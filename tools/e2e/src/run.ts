@@ -1,8 +1,8 @@
 /**
  * Pruebas con navegadores de verdad (Chrome instalado). Construye el cliente si hace falta.
  *
- *   bun run e2e                 todo: «juego» a la vez que las otras, una atrás de otra
- *   bun run e2e juego           una sola: juego, teclado, puerta o mundo
+ *   bun run e2e                 todo, en dos filas a la vez que tardan parecido
+ *   bun run e2e juego           una sola: juego, teclado, puerta, mundo o armas
  *
  * Las capturas quedan en tools/e2e/salida/. Con AMON_VER=1 muestra también la consola del servidor.
  */
@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { buildClient, clientIsStale } from '../../../server/src/client-build.ts'
 import { ROOT } from './lib.ts'
 
-const LANES = [['juego'], ['teclado', 'puerta', 'mundo']] as const
+const LANES = [['juego', 'mundo'], ['teclado', 'puerta', 'armas']] as const
 const all: readonly string[] = LANES.flat()
 const asked = process.argv.slice(2)
 const unknown = asked.find((name) => !all.includes(name))

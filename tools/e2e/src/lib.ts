@@ -6,6 +6,7 @@ import { chromium } from 'playwright'
 import type { BrowserContext, Page } from 'playwright'
 import type { WorldSize } from '@amon/shared/config'
 import { createStarterInventory } from '@amon/shared/game'
+import type { Inventory } from '@amon/shared/game'
 import type { AmonHandle, AmonTest } from '../../../client/src/game/debug.ts'
 import { identityOf } from '../../../server/src/game/identity.ts'
 import { Store } from '../../../server/src/store.ts'
@@ -95,12 +96,12 @@ export class TestServer {
     }
   }
 
-  /** Jugadores ya conocidos, con el equipo de prueba: solo se elige dónde están parados. */
-  seedPlayers(players: readonly { name: string; at: Spot; hp?: number }[]): void {
+  /** Jugadores ya conocidos, con el equipo de prueba si no se da otro: se elige dónde están parados. */
+  seedPlayers(players: readonly { name: string; at: Spot; hp?: number; inventory?: Inventory }[]): void {
     this.withStore((store) => {
-      save(store, players.map(({ name, at, hp = 100 }, i) => ({
+      save(store, players.map(({ name, at, hp = 100, inventory = createStarterInventory('prueba') }, i) => ({
         id: i + 1, identity: identityOf(tokenOf(i + 1)), name, x: at.x, y: at.y, z: at.z, yaw: at.yaw ?? 0, hp, dead: false,
-        selected: 0, inventory: createStarterInventory('prueba'),
+        selected: 0, inventory,
       })), { nextId: 100, worldMs: 0, dayTime: 0.46 })
     })
   }

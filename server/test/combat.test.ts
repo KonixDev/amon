@@ -404,6 +404,101 @@ describe('muerte', () => {
   })
 })
 
+describe('armas y herramientas de la etapa 2', () => {
+  /** Ana con `item` cargado en la mano y munición de sobra. */
+  function armed(item: ItemId, ammo: ItemId, loaded: number, distance = 8): { h: Harness; a: Client; b: Client } {
+    const h = new Harness()
+    const a = h.join('Ana', 1)
+    const b = h.join('Beto', 2, 0, -distance)
+    const kit = addItem(addItem(createInventory(), item, 1, loaded).inventory, ammo, 100).inventory
+    h.game.core.setInventory(a.player, kit)
+    h.run(1000)
+    a.clear()
+    b.clear()
+    return { h, a, b }
+  }
+
+  test('escopeta: un Fire son 12 perdigones, gasta un cartucho y de cerca mata', () => {
+    const { h, a, b } = armed(ItemId.Shotgun, ItemId.Shell, 2, 3)
+    a.input(Button.Aim)
+    shootAt(a, b)
+    h.run(200)
+    expect(a.codes()).toEqual([ActionCode.Ok])
+    expect(a.all('ShotFx')).toHaveLength(1)
+    expect(a.player.inventory[0].extra).toBe(1)
+    const hits = a.all('HitConfirm')
+    expect(hits.length).toBeGreaterThan(8)
+    expect(b.player.dead).toBe(true)
+    expect(b.last('Death')).toMatchObject({ killerId: a.player.id, item: ItemId.Shotgun })
+    expect(b.all('Death')).toHaveLength(1)
+  })
+
+  test('nunca hay más de 48 proyectiles vivos de un jugador', () => {
+    const { h, a } = armed(ItemId.Shotgun, ItemId.Shell, 2)
+    const { x, y, z } = a.eyes
+    let most = 0
+    for (let shot = 0; shot < 6; shot++) {
+      h.game.core.setInventory(a.player, a.player.inventory.with(0, { item: ItemId.Shotgun, count: 1, extra: 2 }))
+      a.player.fire = { ...a.player.fire, readyAt: 0 }
+      a.fireAt(x, y + 5, z - 1)
+      h.run(TICK)
+      most = Math.max(most, h.game.core.projectiles.size)
+    }
+    expect(a.codes()).toEqual(Array(6).fill(ActionCode.Ok))
+    expect(most).toBe(48)
+    expect(a.all('EntityEnter')).toHaveLength(72)
+    expect(a.all('EntityLeave').length).toBeGreaterThanOrEqual(24)
+  })
+
+  test('subfusil: 24 tiros seguidos a 110 ms; más rápido se rechaza', () => {
+    const { h, a } = armed(ItemId.Smg, ItemId.Ammo9mm, 24)
+    const { x, y, z } = a.eyes
+    const start = h.now
+    let sent = 0
+    h.run(3000, () => {
+      // Como el cliente: en el paso más cercano a su hora.
+      if (sent < 24 && h.now - start >= sent * 110 - TICK / 2) {
+        a.fireAt(x, y + 5, z - 5)
+        sent++
+      }
+    })
+    expect(a.codes()).toEqual(Array(24).fill(ActionCode.Ok))
+    expect(a.player.inventory[0].extra).toBe(0)
+    a.clear()
+    a.say('Reload', {})
+    h.run(2500)
+    expect(a.player.inventory[0].extra).toBe(24)
+    expect(countItem(a.player.inventory, ItemId.Ammo9mm)).toBe(76)
+    a.clear()
+    for (let i = 0; i < 3; i++) a.fireAt(x, y + 5, z - 5)
+    h.run(TICK)
+    expect(a.codes()).toEqual([ActionCode.Ok, ActionCode.TooFast, ActionCode.TooFast])
+  })
+
+  test('la lanza llega a 2,7 m y el machete no', () => {
+    for (const [item, damage] of [[ItemId.Spear, 30], [ItemId.Machete, 0]] as const) {
+      const { h, a, b } = armed(item, ItemId.Bandage, 0, 2.9)
+      a.say('Swing', { yaw: 0, pitch: -0.2, time: Math.floor(h.game.core.time) })
+      h.run(100)
+      expect(a.codes()).toEqual([ActionCode.Ok])
+      expect(100 - b.player.hp).toBe(damage)
+    }
+  })
+
+  test.each([['jeringa', ItemId.Syringe, 1000, 50], ['botiquín', ItemId.Medkit, 4000, 100]] as const)(
+    '%s: cura al terminar y se gasta', (_name, item, ms, hp) => {
+      const { h, a } = armed(item, ItemId.Bandage, 0)
+      a.player.hp = 10
+      a.say('UseItem', { slot: 0 })
+      h.run(ms - 100)
+      expect(a.player.hp).toBe(10)
+      h.run(200)
+      expect(a.player.hp).toBe(hp)
+      expect(countItem(a.player.inventory, item)).toBe(0)
+      expect(countItem(a.player.inventory, ItemId.Bandage)).toBe(100)
+    })
+})
+
 describe('inventario', () => {
   test('solo se elige de la barra rápida y mover mal no cambia nada', () => {
     const { h, a } = duel()

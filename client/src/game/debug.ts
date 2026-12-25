@@ -8,6 +8,8 @@ export interface AmonTest {
   press(buttons: number, ms: number): Promise<void>
   /** Un clic izquierdo. */
   use(): void
+  /** Mantiene apretado el clic izquierdo. */
+  hold(ms: number): Promise<void>
   select(slot: number): void
   reload(): void
   interact(): void
@@ -45,6 +47,16 @@ export function exposeForTests(scripted: boolean): (session: GameSession | null)
       use: () => {
         current?.controls.click()
         if (current) current.controls.using = false
+      },
+      hold: (ms) => {
+        const session = current
+        session?.controls.click()
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            if (session) session.controls.using = false
+            resolve()
+          }, ms)
+        })
       },
       select: (slot) => { current?.select(slot) },
       reload: () => { current?.reload() },

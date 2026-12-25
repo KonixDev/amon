@@ -68,8 +68,9 @@ export interface Player {
   inventory: Inventory
   fire: FireState
   history: History
-  /** Cuándo termina de ponerse la venda. */
+  /** Cuándo termina de curarse, y con qué. */
   healAt: number | null
+  healItem: ItemId
   /** Hora de la última entrada: sin entradas, el cuerpo igual cae. */
   lastInputAt: number
   inventoryChanged: boolean
@@ -98,7 +99,7 @@ export function createPlayer(
     kind: EntityKind.Player, id, identity, name, session: null,
     state: createPlayerState(at.x, at.y, at.z), yaw: at.yaw, pitch: 0, buttons: 0, hp: 100, dead: false,
     inventory, fire: createFireState(inventory, selected, now), history: new History(), healAt: null,
-    lastInputAt: now, inventoryChanged: true,
+    healItem: ItemId.None, lastInputAt: now, inventoryChanged: true,
   }
 }
 

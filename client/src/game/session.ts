@@ -1,7 +1,7 @@
 /** Una partida: une red, predicción, dibujo, sonido e interfaz. */
 import { INTERP_DELAY_MS } from '@amon/shared/config'
 import {
-  BANDAGE_USE_MS, INTERACT_RANGE, applySpread, createFireState, createInventory, rangedOf, selectSlot, startReload, tickFire,
+  INTERACT_RANGE, applySpread, createFireState, createInventory, healOf, isFirearm, rangedOf, selectSlot, startReload, tickFire,
   tryFire, trySwing, weaponOf,
 } from '@amon/shared/game'
 import type { FireResult, FireState, Occupant } from '@amon/shared/game'
@@ -38,6 +38,15 @@ const ROTATE = Math.PI / 4
 const STALE_MS = 1500
 const IMPACT_SOUND: Record<ImpactKind, SoundName> = {
   [ImpactKind.Dirt]: 'dirt', [ImpactKind.Wood]: 'wood', [ImpactKind.Stone]: 'stone', [ImpactKind.Metal]: 'metal', [ImpactKind.Flesh]: 'flesh',
+}
+
+/** Los perdigones pegan todos juntos: suena uno. */
+const SAME_HIT_MS = 40
+
+function shotSound(item: ItemId): SoundName {
+  if (!isFirearm(item)) return 'bow'
+  if (item === ItemId.BoltRifle) return 'rifle'
+  return item === ItemId.Shotgun || item === ItemId.PipePistol ? 'shotgun' : 'pistol'
 }
 
 interface Remote { name: string; buffer: PoseBuffer; pose: Pose; seen: boolean; walked: number }
@@ -82,6 +91,7 @@ export class GameSession {
   private turn = 0
   private preview: Preview | null = null
   private builtAt = -Infinity
+  private readonly heard = new Map<SoundName, number>()
   private lastYaw = 0
   private lastPitch = 0
   private keys = 1
@@ -273,21 +283,21 @@ export class GameSession {
         if (m.shooterId === this.playerId) return
         const ranged = rangedOf(m.item)
         this.entities?.playerUsed(m.shooterId, ranged !== null)
-        this.sounds.play(!ranged ? 'swing' : m.item === ItemId.Bow ? 'bow' : 'pistol', m.origin)
+        this.sounds.play(ranged ? shotSound(m.item) : 'swing', m.origin)
         return
       }
       case 'ImpactFx':
         this.entities?.impact(m.kind, m.pos.x, m.pos.y, m.pos.z)
-        this.sounds.play(IMPACT_SOUND[m.kind], m.pos)
+        this.playHit(IMPACT_SOUND[m.kind], now, m.pos)
         return
       case 'HitConfirm':
         this.ui.set({ hit: { key: this.keys++, until: now + 350, killed: m.killed, head: m.zone === HitZone.Head } })
-        this.sounds.play('hit')
+        this.playHit('hit', now)
         return
       case 'Hurt':
         this.shake = Math.min(this.shake + 0.35 + m.damage / 80, 1.2)
         this.ui.set({ hurt: [...this.ui.value.hurt, { key: this.keys++, until: now + 1200, angle: m.fromYaw - this.controls.yaw, damage: m.damage }].slice(-4) })
-        this.sounds.play('hurt')
+        this.playHit('hurt', now)
         return
       case 'Death':
         this.lastDeath = m
@@ -312,6 +322,12 @@ export class GameSession {
       case 'DayTime':
         this.renderer?.setDayTime(m.dayTime)
     }
+  }
+
+  private playHit(name: SoundName, now: number, at?: { x: number; y: number; z: number }): void {
+    if (now - (this.heard.get(name) ?? -Infinity) < SAME_HIT_MS) return
+    this.heard.set(name, now)
+    this.sounds.play(name, at)
   }
 
   private updateSelf(m: Extract<ServerMessage, { type: 'Snapshot' }>): void {
@@ -460,13 +476,13 @@ export class GameSession {
     const { reloadAt } = this.fire
     if (reloadAt === before) return
     if (reloadAt === null) {
-      if (this.ui.value.busy?.kind === 'reload') this.ui.set({ busy: null })
+      if (this.ui.value.busy?.item === ItemId.None) this.ui.set({ busy: null })
       return
     }
     const ms = reloadAt - performance.now()
     this.entities?.reload(ms / 1000)
     this.sounds.play('reload')
-    this.ui.set({ busy: { key: this.keys++, ms, kind: 'reload' } })
+    this.ui.set({ busy: { key: this.keys++, ms, item: ItemId.None } })
   }
 
   private nearestBag(): number | null {
@@ -504,12 +520,13 @@ export class GameSession {
       }
       return
     }
-    if (item === ItemId.Bandage) {
+    const heal = healOf(item)
+    if (heal) {
       if (!clicked || this.ui.value.busy || !this.connection.send({ type: 'UseItem', slot: this.fire.slot })) return
       const key = this.keys++
-      this.ui.set({ busy: { key, ms: BANDAGE_USE_MS, kind: 'bandage' } })
-      this.entities?.reload(BANDAGE_USE_MS / 1000)
-      setTimeout(() => { if (this.ui.value.busy?.key === key) this.ui.set({ busy: null }) }, BANDAGE_USE_MS)
+      this.ui.set({ busy: { key, ms: heal.useMs, item } })
+      this.entities?.reload(heal.useMs / 1000)
+      setTimeout(() => { if (this.ui.value.busy?.key === key) this.ui.set({ busy: null }) }, heal.useMs)
       return
     }
     const weapon = weaponOf(item)
@@ -523,11 +540,12 @@ export class GameSession {
       return
     }
     const ranged = rangedOf(item)
-    if (!ranged || !clicked) return
-    const result = tryFire(this.fire, this.inventory, now)
+    if (!ranged || !(clicked || ranged.automatic)) return
+    // La automática tira en el paso más cercano a su hora: si no, los pasos de 33 ms le comen cadencia.
+    const result = tryFire(this.fire, this.inventory, now, ranged.automatic ? STEP * 500 : 0)
     this.apply(result)
     if (result.code === ActionCode.NoAmmo) {
-      this.sounds.play('empty')
+      if (clicked) this.sounds.play('empty')
       this.reload()
       return
     }
@@ -539,13 +557,15 @@ export class GameSession {
     const shotId = this.shotId
     if (!this.connection.send({ type: 'Fire', shotId, origin, dir, time: this.viewTime(now) })) return
     this.shotId++
-    const flying = { x: 0, y: 0, z: 0 }
-    applySpread(dir, this.ui.value.aiming ? ranged.spreadAim : ranged.spreadHip, shotId, flying)
     const side = this.ui.value.aiming ? 0.02 : 0.17
     const hand = { x: Math.cos(yaw) * side, y: -0.12, z: -Math.sin(yaw) * side }
-    this.projectiles?.shoot(item, origin, flying, hand, now)
+    const flying = { x: 0, y: 0, z: 0 }
+    for (let pellet = 0; pellet < ranged.pellets; pellet++) {
+      applySpread(dir, this.ui.value.aiming ? ranged.spreadAim : ranged.spreadHip, shotId, flying, pellet)
+      this.projectiles?.shoot(item, origin, flying, hand, now)
+    }
     this.entities?.shoot()
-    this.sounds.play(item === ItemId.Bow ? 'bow' : 'pistol')
+    this.sounds.play(shotSound(item))
     this.controls.look(yaw + (Math.random() * 2 - 1) * ranged.recoilYaw, pitch + ranged.recoilPitch)
   }
 

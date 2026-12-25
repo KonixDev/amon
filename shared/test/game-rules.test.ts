@@ -2,8 +2,8 @@ import { describe, expect, test } from 'bun:test'
 import { ActionCode, HitZone, INVENTORY_SLOTS, ItemId } from '../src/protocol/index.ts'
 import {
   ITEMS, RESOURCES, addItem, applySpread, computeDamage, countItem, createFireState,
-  createInventory, createStarterInventory, gatherHit, isEmpty, moveItem, resourceHpByte, selectSlot, startReload,
-  takeFromSlot, takeItem, tickFire, transferAll, tryFire, trySwing,
+  createInventory, createStarterInventory, gatherHit, isEmpty, isFirearm, moveItem, rangedOf, resourceHpByte, selectSlot, startReload,
+  takeFromSlot, takeItem, tickFire, transferAll, tryFire, trySwing, weaponOf,
 } from '../src/game/index.ts'
 import type { Inventory } from '../src/game/index.ts'
 import { PropKind } from '../src/worldgen/index.ts'
@@ -20,6 +20,12 @@ describe('daño', () => {
     ['flecha a 70 m: 90 %', ItemId.Bow, HitZone.Torso, 70, 45],
     ['piedra', ItemId.Rock, HitZone.Torso, 2, 15],
     ['hacha a las piernas', ItemId.StoneHatchet, HitZone.Legs, 1, 15],
+    ['un perdigón de escopeta', ItemId.Shotgun, HitZone.Torso, 5, 9],
+    ['un perdigón lejos casi no lastima', ItemId.Shotgun, HitZone.Torso, 60, 3],
+    ['el fusil a la cabeza mata a 400 m', ItemId.BoltRifle, HitZone.Head, 400, 120],
+    ['la ballesta', ItemId.Crossbow, HitZone.Torso, 30, 70],
+    ['la lanza', ItemId.Spear, HitZone.Torso, 2.8, 30],
+    ['el martillo no lastima', ItemId.Hammer, HitZone.Head, 1, 0],
     ['una venda no lastima', ItemId.Bandage, HitZone.Head, 0, 0],
   ])('%s', (_name, item, zone, distance, damage) => {
     expect(computeDamage(item, zone, distance)).toBe(damage)
@@ -54,6 +60,18 @@ describe('recursos', () => {
     }
     expect(harvest(PropKind.StoneNode, [ItemId.Rock]).hits).toBe(25)
     expect(harvest(PropKind.StoneNode, [ItemId.StoneHatchet]).hits).toBe(50)
+  })
+
+  test('cada herramienta rinde lo suyo: madera, mineral y planta', () => {
+    const perHit = (tool: ItemId): number[] =>
+      [PropKind.PineA, PropKind.MetalNode, PropKind.Bush].map((kind) => gatherHit(kind, tool, 1000).gained)
+    expect(perHit(ItemId.Rock)).toEqual([8, 8, 5])
+    expect(perHit(ItemId.StoneHatchet)).toEqual([20, 4, 5])
+    expect(perHit(ItemId.StonePickaxe)).toEqual([4, 18, 5])
+    expect(perHit(ItemId.MetalHatchet)).toEqual([34, 5, 8])
+    expect(perHit(ItemId.MetalPickaxe)).toEqual([5, 32, 8])
+    expect(perHit(ItemId.Machete)).toEqual([8, 0, 10])
+    for (const tool of [ItemId.Hammer, ItemId.Torch, ItemId.Spear, ItemId.Smg]) expect(perHit(tool)).toEqual([0, 0, 0])
   })
 
   test('con un arco no se junta, y agotado no da nada', () => {
@@ -308,12 +326,59 @@ describe('fireControl', () => {
     expect(trySwing(pistol.state, pistol.inventory, 1000).code).toBe(ActionCode.Invalid)
   })
 
+  test.each([
+    ['ballesta', ItemId.Crossbow, 1, 2600], ['pistola de caño', ItemId.PipePistol, 1, 2000], ['escopeta', ItemId.Shotgun, 2, 2800],
+    ['subfusil', ItemId.Smg, 24, 2400], ['fusil', ItemId.BoltRifle, 5, 3200],
+  ])('%s: vacía el cargador a su cadencia, recarga entero y no pierde munición', (_name, item, magazine, reloadMs) => {
+    const def = rangedOf(item)
+    if (!def) throw new Error('no dispara')
+    const start = addItem(createInventory(), item, 1).inventory
+    let inventory = addItem(start, def.ammo, 60).inventory
+    let state = createFireState(inventory, 0, 0)
+    expect(tryFire(state, inventory, 1000).code).toBe(ActionCode.NoAmmo)
+    ;({ state, inventory } = startReload(state, inventory, 1000))
+    ;({ state, inventory } = tickFire(state, inventory, 1000 + reloadMs))
+    expect([inventory[0].extra, countItem(inventory, def.ammo)]).toEqual([magazine, 60 - magazine])
+    let now = 1000 + reloadMs
+    for (let shot = 0; shot < magazine; shot++, now += def.intervalMs) {
+      ;({ state, inventory } = tryFire(state, inventory, now))
+      expect(tryFire(state, inventory, now + def.intervalMs - 1).code).toBe(ActionCode.TooFast)
+      expect(inventory[0].extra).toBe(magazine - 1 - shot)
+    }
+    expect(tryFire(state, inventory, now).code).toBe(ActionCode.NoAmmo)
+  })
+
   test('si el arma se va de la casilla no se puede seguir disparando', () => {
     const { state, inventory } = ready(PISTOL)
     const moved = moveItem(inventory, PISTOL, 20, 1)
     if (!moved) throw new Error('no se movió')
     expect(tryFire(state, moved, 1000).code).toBe(ActionCode.Invalid)
   })
+})
+
+test('armas: todo lo que se empuña como arma pega o tira, y los perdigones matan de cerca y no de lejos', () => {
+  for (const item of Object.values(ItemId)) if (ITEMS[item].category === 'weapon') expect(weaponOf(item)?.item).toBe(item)
+  const volley = (item: ItemId, distance: number): number => computeDamage(item, HitZone.Torso, distance) * (rangedOf(item)?.pellets ?? 0)
+  expect([volley(ItemId.PipePistol, 3), volley(ItemId.Shotgun, 3)]).toEqual([84, 108])
+  expect(volley(ItemId.Shotgun, 40)).toBeLessThan(50)
+  expect(Object.values(ItemId).filter((item) => rangedOf(item)?.automatic)).toEqual([ItemId.Smg])
+  expect(Object.values(ItemId).filter(isFirearm)).toEqual([ItemId.Pistol9mm, ItemId.PipePistol, ItemId.Shotgun, ItemId.Smg, ItemId.BoltRifle])
+})
+
+test('perdigones: cada uno se desvía distinto, siempre igual para el mismo tiro, y el primero es el tiro de siempre', () => {
+  const dir = { x: 0, y: 0, z: -1 }
+  const volley = (shot: number) => Array.from({ length: 12 }, (_, pellet) => {
+    const out = { x: 0, y: 0, z: 0 }
+    applySpread(dir, 0.065, shot, out, pellet)
+    expect(Math.acos(-out.z)).toBeLessThan(0.065001)
+    return out
+  })
+  const one = volley(7)
+  expect(volley(7)).toEqual(one)
+  expect(new Set([...one, ...volley(8)].map((p) => `${p.x} ${p.y}`)).size).toBe(24)
+  const single = { x: 0, y: 0, z: 0 }
+  applySpread(dir, 0.065, 7, single)
+  expect(single).toEqual(one[0])
 })
 
 test('la dispersión queda en el cono, llena el cono y es igual para el mismo tiro', () => {

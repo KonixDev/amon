@@ -8,6 +8,9 @@ export * from './resources.ts'
 export * from './inventory.ts'
 export * from './kit.ts'
 export * from './fireControl.ts'
+export * from './crafting.ts'
+export * from './containers.ts'
+export * from './machines.ts'
 
 // Piezas
 export * from './pieces.ts'

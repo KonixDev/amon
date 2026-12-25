@@ -3,7 +3,7 @@ import { BoxGeometry, EdgesGeometry, Group, LineBasicMaterial, LineSegments, Mes
 import type { Object3D, Texture } from 'three'
 import { ItemId, PieceKind } from '@amon/shared/protocol'
 import type { ImpactKind } from '@amon/shared/protocol'
-import { PIECES } from '@amon/shared/game'
+import { PIECES, isFirearm } from '@amon/shared/game'
 import type { EntityHost } from '../api.ts'
 import type { GameEntities, PlayerView } from './api.ts'
 import { Effects, glowTexture } from './effects.ts'
@@ -78,7 +78,7 @@ export class Entities implements GameEntities {
     const player = this.players.get(id)
     if (!player) return
     player.figure?.used()
-    if (!shot || player.view.item !== ItemId.Pistol9mm) return
+    if (!shot || !isFirearm(player.view.item)) return
     const { x, y, z, yaw, pitch } = player.view
     const flat = Math.cos(pitch) * 0.85
     this.effects?.muzzle(x - Math.sin(yaw) * flat, y + 1.5 + Math.sin(pitch) * 0.85, z - Math.cos(yaw) * flat)
@@ -145,7 +145,7 @@ export class Entities implements GameEntities {
     if (!this.models || !this.host) return
     let object = this.projectiles.get(id)
     if (!object) {
-      if (item === ItemId.Pistol9mm || item === ItemId.Ammo9mm) {
+      if (isFirearm(item)) {
         object = new Mesh(new BoxGeometry(0.014, 0.014, 2.6), new MeshBasicMaterial({ color: 0xffd9a0, transparent: true, opacity: 0.75 }))
       } else object = this.models.arrow.clone()
       this.projectiles.set(id, object)

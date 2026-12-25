@@ -106,10 +106,19 @@ export function genericPiece(piece: PieceKind): Object3D {
     : part(new CylinderGeometry(c.inner * 2, c.inner * 2, c.hy * 2, 3), material, c.x, c.y, c.z)))
 }
 
-/** Lo que se tiene en la mano. Sin modelo propio, un paquete chico; `null` con la mano vacía. */
+/** Con qué se ve en la mano lo que todavía no tiene modelo: algo parecido que ya está. */
+export const STAND_INS: Readonly<Partial<Record<ItemId, ItemId>>> = {
+  [ItemId.Hammer]: ItemId.StoneHatchet, [ItemId.StonePickaxe]: ItemId.StoneHatchet, [ItemId.MetalHatchet]: ItemId.StoneHatchet,
+  [ItemId.MetalPickaxe]: ItemId.StoneHatchet, [ItemId.Machete]: ItemId.StoneHatchet, [ItemId.Torch]: ItemId.StoneHatchet,
+  [ItemId.Spear]: ItemId.StoneHatchet, [ItemId.Crossbow]: ItemId.Bow, [ItemId.PipePistol]: ItemId.Pistol9mm,
+  [ItemId.Shotgun]: ItemId.Pistol9mm, [ItemId.Smg]: ItemId.Pistol9mm, [ItemId.BoltRifle]: ItemId.Pistol9mm,
+  [ItemId.Syringe]: ItemId.Bandage, [ItemId.Medkit]: ItemId.Bandage,
+}
+
+/** Lo que se tiene en la mano. Sin modelo propio ni parecido, un paquete chico; `null` con la mano vacía. */
 export function itemModel(models: Models, item: ItemId): Object3D | null {
   if (item === ItemId.None) return null
-  let model = models.items.get(item)
+  let model = models.items.get(item) ?? models.items.get(STAND_INS[item] ?? item)
   if (!model) {
     model = group(part(new BoxGeometry(0.12, 0.09, 0.12), standard(0x7d7568), 0, 0.02, -0.03))
     models.items.set(item, model)

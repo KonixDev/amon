@@ -25,6 +25,10 @@ export interface RangedDef extends WeaponBase {
   reloadMs: number
   /** Recarga sola al quedar vacía (arco). */
   autoReload: boolean
+  /** Sigue tirando mientras se mantiene apretado. */
+  automatic: boolean
+  /** Proyectiles que salen por tiro, cada uno con `damage`. */
+  pellets: number
   /** Velocidad de salida, m/s. */
   speed: number
   projectile: ProjectileDef
@@ -50,19 +54,66 @@ export const WEAPONS: Readonly<Partial<Record<ItemId, Readonly<WeaponDef>>>> = {
   [ItemId.StoneHatchet]: {
     kind: 'melee', item: ItemId.StoneHatchet, damage: 25, intervalMs: 800, deployMs: 400, range: MELEE_RANGE,
   },
+  [ItemId.StonePickaxe]: {
+    kind: 'melee', item: ItemId.StonePickaxe, damage: 25, intervalMs: 900, deployMs: 400, range: MELEE_RANGE,
+  },
+  [ItemId.MetalHatchet]: {
+    kind: 'melee', item: ItemId.MetalHatchet, damage: 32, intervalMs: 800, deployMs: 400, range: MELEE_RANGE,
+  },
+  [ItemId.MetalPickaxe]: {
+    kind: 'melee', item: ItemId.MetalPickaxe, damage: 30, intervalMs: 900, deployMs: 400, range: MELEE_RANGE,
+  },
+  [ItemId.Torch]: { kind: 'melee', item: ItemId.Torch, damage: 10, intervalMs: 900, deployMs: 300, range: MELEE_RANGE },
+  [ItemId.Spear]: { kind: 'melee', item: ItemId.Spear, damage: 30, intervalMs: 1000, deployMs: 500, range: 2.8 },
+  [ItemId.Machete]: { kind: 'melee', item: ItemId.Machete, damage: 35, intervalMs: 700, deployMs: 400, range: MELEE_RANGE },
   [ItemId.Bow]: {
     kind: 'ranged', item: ItemId.Bow, ammo: ItemId.Arrow, damage: 50, intervalMs: 500, deployMs: 600,
-    magazine: 1, reloadMs: 1000, autoReload: true,
+    magazine: 1, reloadMs: 1000, autoReload: true, automatic: false, pellets: 1,
     speed: 55, projectile: { gravity: 9.81, drag: 0.002, life: 8 },
     spreadHip: 0.03, spreadAim: 0.004, recoilPitch: 0.01, recoilYaw: 0.004,
     falloffStart: 40, falloffEnd: 100, falloffMin: 0.8,
   },
   [ItemId.Pistol9mm]: {
     kind: 'ranged', item: ItemId.Pistol9mm, ammo: ItemId.Ammo9mm, damage: 35, intervalMs: 150, deployMs: 500,
-    magazine: 12, reloadMs: 2000, autoReload: false,
+    magazine: 12, reloadMs: 2000, autoReload: false, automatic: false, pellets: 1,
     speed: 350, projectile: { gravity: 9.81, drag: 0.0018, life: 3 },
     spreadHip: 0.025, spreadAim: 0.006, recoilPitch: 0.03, recoilYaw: 0.012,
     falloffStart: 20, falloffEnd: 100, falloffMin: 0.6,
+  },
+  [ItemId.Crossbow]: {
+    kind: 'ranged', item: ItemId.Crossbow, ammo: ItemId.Arrow, damage: 70, intervalMs: 500, deployMs: 700,
+    magazine: 1, reloadMs: 2600, autoReload: false, automatic: false, pellets: 1,
+    speed: 75, projectile: { gravity: 9.81, drag: 0.002, life: 8 },
+    spreadHip: 0.03, spreadAim: 0.003, recoilPitch: 0.02, recoilYaw: 0.006,
+    falloffStart: 50, falloffEnd: 120, falloffMin: 0.8,
+  },
+  [ItemId.PipePistol]: {
+    kind: 'ranged', item: ItemId.PipePistol, ammo: ItemId.Shell, damage: 7, intervalMs: 500, deployMs: 500,
+    magazine: 1, reloadMs: 2000, autoReload: false, automatic: false, pellets: 12,
+    speed: 300, projectile: { gravity: 9.81, drag: 0.006, life: 1 },
+    spreadHip: 0.085, spreadAim: 0.065, recoilPitch: 0.07, recoilYaw: 0.025,
+    falloffStart: 6, falloffEnd: 30, falloffMin: 0.3,
+  },
+  [ItemId.Shotgun]: {
+    kind: 'ranged', item: ItemId.Shotgun, ammo: ItemId.Shell, damage: 9, intervalMs: 700, deployMs: 700,
+    magazine: 2, reloadMs: 2800, autoReload: false, automatic: false, pellets: 12,
+    speed: 330, projectile: { gravity: 9.81, drag: 0.006, life: 1 },
+    spreadHip: 0.065, spreadAim: 0.045, recoilPitch: 0.08, recoilYaw: 0.025,
+    falloffStart: 10, falloffEnd: 40, falloffMin: 0.3,
+  },
+  [ItemId.Smg]: {
+    kind: 'ranged', item: ItemId.Smg, ammo: ItemId.Ammo9mm, damage: 22, intervalMs: 110, deployMs: 600,
+    magazine: 24, reloadMs: 2400, autoReload: false, automatic: true, pellets: 1,
+    speed: 350, projectile: { gravity: 9.81, drag: 0.0018, life: 3 },
+    spreadHip: 0.035, spreadAim: 0.012, recoilPitch: 0.013, recoilYaw: 0.01,
+    falloffStart: 20, falloffEnd: 90, falloffMin: 0.55,
+  },
+  [ItemId.BoltRifle]: {
+    kind: 'ranged', item: ItemId.BoltRifle, ammo: ItemId.Ammo762, damage: 75, intervalMs: 1500, deployMs: 900,
+    magazine: 5, reloadMs: 3200, autoReload: false, automatic: false, pellets: 1,
+    speed: 750, projectile: { gravity: 9.81, drag: 0.0006, life: 3 },
+    spreadHip: 0.045, spreadAim: 0.0008, recoilPitch: 0.06, recoilYaw: 0.015,
+    falloffStart: 120, falloffEnd: 400, falloffMin: 0.8,
   },
 }
 
@@ -77,16 +128,22 @@ export function rangedOf(item: ItemId): Readonly<RangedDef> | null {
   return def?.kind === 'ranged' ? def : null
 }
 
+/** De pólvora: hace fogonazo y tira balas. El arco y la ballesta, no. */
+export function isFirearm(item: ItemId): boolean {
+  const def = rangedOf(item)
+  return def !== null && def.ammo !== ItemId.Arrow
+}
+
 /**
- * Desvía una dirección unitaria dentro del cono `spread`. Sale de `seed` (el `shotId`), así que el
- * cliente y el servidor desvían igual: por red viaja la dirección apuntada, sin desvío.
+ * Desvía una dirección unitaria dentro del cono `spread`. Sale de `seed` (el `shotId`) y del número de
+ * perdigón, así que el cliente y el servidor desvían igual: por red viaja la dirección apuntada, sin desvío.
  */
 export function applySpread(
   dir: { x: number; y: number; z: number }, spread: number, seed: number,
-  out: { x: number; y: number; z: number },
+  out: { x: number; y: number; z: number }, pellet = 0,
 ): void {
-  const angle = random01(seed, 1) * Math.PI * 2
-  const radius = Math.sqrt(random01(seed, 2)) * Math.tan(spread)
+  const angle = random01(seed, pellet * 2 + 1) * Math.PI * 2
+  const radius = Math.sqrt(random01(seed, pellet * 2 + 2)) * Math.tan(spread)
   // Dos ejes perpendiculares a la dirección.
   const useX = Math.abs(dir.y) > 0.9
   let ax = useX ? 0 : -dir.z

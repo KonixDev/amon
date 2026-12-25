@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { ActionCode, ItemId, PieceKind, PieceState, Tier } from '@amon/shared/protocol'
 import type { BuildPiece } from '@amon/shared/protocol'
-import { addItem, createInventory } from '@amon/shared/game'
+import { addItem, applySpread, createInventory } from '@amon/shared/game'
 import type { Inventory } from '@amon/shared/game'
 import { PropKind } from '@amon/shared/worldgen'
 import { previewPlacement } from '../src/game/placement.ts'
@@ -114,4 +114,23 @@ test('proyectiles: el tiro propio no se duplica cuando el servidor lo anuncia; l
   expect(drawn.size).toBe(2)
   shots.step(1 / 30, world, 60_000)
   expect(drawn.size).toBe(0)
+})
+
+test('perdigones: cada uno propio se reconoce con el suyo y no se dibuja dos veces', () => {
+  const removed: number[] = []
+  const shots = new Projectiles({ setProjectile: () => {}, removeProjectile: (id) => { removed.push(id) } })
+  const origin = { x: 0, y: 1.6, z: 0 }
+  const dirs = Array.from({ length: 12 }, (_, pellet) => {
+    const out = { x: 0, y: 0, z: 0 }
+    applySpread({ x: 0, y: 0, z: -1 }, 0.045, 3, out, pellet)
+    return out
+  })
+  for (const dir of dirs) shots.shoot(ItemId.Shotgun, origin, dir, origin, 0)
+  // El servidor los anuncia un poco más tarde y algo caídos.
+  dirs.forEach((dir, i) => { shots.enter(100 + i, ItemId.Shotgun, origin, { x: dir.x * 300, y: dir.y * 300 - 0.6, z: dir.z * 300 }, 60) })
+  expect(shots.count).toBe(12)
+  // El quinto del servidor es el quinto propio.
+  shots.leave(104, 80)
+  expect(removed).toEqual([-5])
+  expect(shots.count).toBe(11)
 })

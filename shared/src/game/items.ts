@@ -86,9 +86,25 @@ export const PLACES: Readonly<Partial<Record<ItemId, PieceKind>>> = {
   [ItemId.ExplosiveCharge]: PieceKind.ExplosiveCharge,
 }
 
-/** Lo que cura una venda y lo que tarda en ponerse. */
-export const BANDAGE_HEAL = 20
+/** Lo que tarda en ponerse una venda. */
 export const BANDAGE_USE_MS = 2000
+
+export interface HealDef {
+  /** Vida que devuelve al terminar. */
+  hp: number
+  useMs: number
+}
+
+/** Con qué se cura. Se gasta recién al terminar. */
+export const HEALS: Readonly<Partial<Record<ItemId, Readonly<HealDef>>>> = {
+  [ItemId.Bandage]: { hp: 20, useMs: BANDAGE_USE_MS },
+  [ItemId.Syringe]: { hp: 40, useMs: 1000 },
+  [ItemId.Medkit]: { hp: 100, useMs: 4000 },
+}
+
+export function healOf(item: ItemId): Readonly<HealDef> | null {
+  return HEALS[item] ?? null
+}
 
 /** Distancia máxima para juntar una bolsa o usar algo del suelo. */
 export const INTERACT_RANGE = 3

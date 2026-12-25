@@ -1,9 +1,10 @@
 /** Primera persona: brazo, arma, balanceo, golpe, retroceso, recarga y apuntado. Todo calculado, sin clips. */
 import { BufferAttribute, CapsuleGeometry, Group, Mesh, MeshStandardMaterial, PointLight, Sprite, SpriteMaterial, Vector3 } from 'three'
 import type { Camera, Object3D, Texture, WebGLRenderer } from 'three'
+import { isFirearm } from '@amon/shared/game'
 import { ItemId } from '@amon/shared/protocol'
 import { bakeArm } from './arm.ts'
-import { group, itemModel, part } from './models.ts'
+import { STAND_INS, group, itemModel, part } from './models.ts'
 import type { Models } from './models.ts'
 
 interface Hold {
@@ -177,7 +178,7 @@ export class ViewModel {
   swing(): void { this.swingAt = 0 }
   shoot(): void {
     this.kick = 1
-    if (this.item === ItemId.Pistol9mm) this.flashLeft = 0.045
+    if (isFirearm(this.item)) this.flashLeft = 0.045
     this.flash.material.rotation = Math.random() * Math.PI
   }
   reload(seconds: number): void {
@@ -187,7 +188,7 @@ export class ViewModel {
 
   update(dt: number, camera: Camera): void {
     camera.matrixWorld.decompose(this.root.position, this.root.quaternion, this.root.scale)
-    const hold = this.item === ItemId.None ? undefined : HOLDS[this.item] ?? GENERIC_HOLD
+    const hold = this.item === ItemId.None ? undefined : HOLDS[this.item] ?? HOLDS[STAND_INS[this.item] ?? this.item] ?? GENERIC_HOLD
     this.root.visible = this.visible && hold !== undefined
     this.flashLeft = Math.max(this.flashLeft - dt, 0)
     this.light.intensity = this.flashLeft > 0 ? 14 : 0

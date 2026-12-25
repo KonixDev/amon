@@ -25,8 +25,8 @@ export interface UiState {
   thirst: number
   inventory: Inventory
   selected: number
-  /** Duración en ms de la recarga o venda en curso, para la barra; `null` = ninguna. */
-  busy: { key: number; ms: number; kind: 'reload' | 'bandage' } | null
+  /** Duración en ms de la recarga (`None`) o de la curación en curso, para la barra; `null` = ninguna. */
+  busy: { key: number; ms: number; item: ItemId } | null
   aiming: boolean
   gathered: (Timed & { item: ItemId; count: number })[]
   feed: (Timed & { killer: string; victim: string; item: ItemId })[]

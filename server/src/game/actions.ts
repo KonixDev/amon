@@ -1,7 +1,7 @@
 /** Lo que un jugador hace con sus cosas: construir, curarse, juntar bolsas, reaparecer. */
 import {
-  BANDAGE_HEAL, BANDAGE_USE_MS, INTERACT_RANGE, MAX_HP, PIECES, buildTierOf, createFireState, createStarterInventory,
-  isEmpty, payFor, pieceMaxHp, takeItem, transferAll, validatePlacement,
+  INTERACT_RANGE, MAX_HP, PIECES, buildTierOf, createFireState, createStarterInventory, healOf, isEmpty,
+  payFor, pieceMaxHp, takeItem, transferAll, validatePlacement,
 } from '@amon/shared/game'
 import type { Placement } from '@amon/shared/game'
 import { ActionCode, EntityKind, ItemId } from '@amon/shared/protocol'
@@ -40,20 +40,24 @@ export function build(core: Core, player: Player, message: ClientMessage & { typ
 }
 
 export function useItem(core: Core, player: Player, slot: number): ActionCode {
-  if (player.inventory[slot].item !== ItemId.Bandage || player.hp >= MAX_HP) return ActionCode.Invalid
+  const { item } = player.inventory[slot]
+  const heal = healOf(item)
+  if (!heal || player.hp >= MAX_HP) return ActionCode.Invalid
   if (player.healAt !== null) return ActionCode.TooFast
-  player.healAt = core.time + BANDAGE_USE_MS
+  player.healItem = item
+  player.healAt = core.time + heal.useMs
   return ActionCode.Ok
 }
 
-/** La venda se gasta recién al terminar: si lo interrumpen, no la pierde. */
+/** Se gasta recién al terminar: si lo interrumpen, no lo pierde. */
 export function finishHealing(core: Core, player: Player): void {
   if (player.healAt === null || core.time < player.healAt) return
   player.healAt = null
-  const rest = takeItem(player.inventory, ItemId.Bandage, 1)
-  if (!rest) return
+  const heal = healOf(player.healItem)
+  const rest = takeItem(player.inventory, player.healItem, 1)
+  if (!heal || !rest) return
   core.setInventory(player, rest)
-  player.hp = Math.min(MAX_HP, player.hp + BANDAGE_HEAL)
+  player.hp = Math.min(MAX_HP, player.hp + heal.hp)
 }
 
 /** Junta de la bolsa todo lo que entre. */

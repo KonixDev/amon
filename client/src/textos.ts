@@ -95,7 +95,10 @@ export const TEXTOS = {
   },
   hud: {
     hp: 'Vida', thirst: 'Sed', hunger: 'Hambre',
-    reload: 'Recargando', bandage: 'Poniendo la venda',
+    reload: 'Recargando',
+    healing: {
+      [ItemId.Bandage]: 'Poniendo la venda', [ItemId.Syringe]: 'Poniendo la jeringa', [ItemId.Medkit]: 'Usando el botiquín',
+    } as Partial<Record<ItemId, string>>,
     take: 'Juntar la bolsa',
     points: ['N', 'NE', 'E', 'SE', 'S', 'SO', 'O', 'NO'] as const,
     build: 'Clic para construir',

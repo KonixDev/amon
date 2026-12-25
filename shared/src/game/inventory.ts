@@ -1,27 +1,33 @@
 /**
- * Inventario de 30 casillas (0–5 = barra rápida). Funciones puras: devuelven un inventario nuevo y
- * nunca crean ni pierden unidades. Las que pueden fallar devuelven `null` y no cambian nada.
+ * Inventario de 30 casillas (0–5 = barra rápida) y contenedores de cualquier tamaño: son la misma lista.
+ * Funciones puras: devuelven un inventario nuevo y nunca crean ni pierden unidades. Las que pueden
+ * fallar devuelven `null` y no cambian nada.
  */
 import { ItemId } from '../protocol/enums.ts'
-import { INVENTORY_SLOTS } from '../protocol/messages.ts'
+import { ANY_SLOT, INVENTORY_SLOTS } from '../protocol/messages.ts'
 import type { InventorySlot } from '../protocol/messages.ts'
 import { ITEMS } from './items.ts'
+import type { Cost } from './items.ts'
 
 /** Casillas de la barra rápida: de 0 a `BELT_SLOTS - 1`. */
 export const BELT_SLOTS = 6
 
-/** Siempre `INVENTORY_SLOTS` casillas; la vacía es `{ item: None, count: 0, extra: 0 }`. */
+/** El del jugador tiene `INVENTORY_SLOTS` casillas; el de un contenedor, las suyas. La vacía es `{ item: None, count: 0, extra: 0 }`. */
 export type Inventory = readonly Readonly<InventorySlot>[]
 
 const EMPTY: Readonly<InventorySlot> = Object.freeze({ item: ItemId.None, count: 0, extra: 0 })
 
-export function createInventory(): Inventory {
-  return Array.from({ length: INVENTORY_SLOTS }, () => EMPTY)
+export function createInventory(slots = INVENTORY_SLOTS): Inventory {
+  return Array.from({ length: slots }, () => EMPTY)
 }
 
-/** Casilla válida: entero dentro del inventario. */
+/** Casilla válida: entero dentro del inventario del jugador. */
 export function isSlot(index: number): boolean {
   return Number.isInteger(index) && index >= 0 && index < INVENTORY_SLOTS
+}
+
+function hasSlot(inventory: Inventory, index: number): boolean {
+  return Number.isInteger(index) && index >= 0 && index < inventory.length
 }
 
 function isAmount(count: number): boolean {
@@ -35,16 +41,19 @@ export function countItem(inventory: Inventory, item: ItemId): number {
   return total
 }
 
-/** Agrega lo que entre: primero completa pilas y después usa casillas vacías. `extra` = balas cargadas. */
+/**
+ * Agrega lo que entre: primero completa pilas y después usa casillas vacías. `extra` = balas cargadas.
+ * `start` y `end` limitan en qué casillas (sin contar `end`).
+ */
 export function addItem(
-  inventory: Inventory, item: ItemId, count: number, extra = 0,
+  inventory: Inventory, item: ItemId, count: number, extra = 0, start = 0, end = inventory.length,
 ): { inventory: Inventory; added: number } {
   const { maxStack } = ITEMS[item]
   if (!isAmount(count) || maxStack === 0) return { inventory, added: 0 }
   const next = inventory.slice()
   let left = count
   if (maxStack > 1) {
-    for (let i = 0; i < next.length && left > 0; i++) {
+    for (let i = start; i < end && left > 0; i++) {
       const slot = next[i]
       const room = slot.item === item ? Math.min(left, maxStack - slot.count) : 0
       if (room <= 0) continue
@@ -52,13 +61,25 @@ export function addItem(
       left -= room
     }
   }
-  for (let i = 0; i < next.length && left > 0; i++) {
+  for (let i = start; i < end && left > 0; i++) {
     if (next[i].item !== ItemId.None) continue
     const put = Math.min(left, maxStack)
     next[i] = { item, count: put, extra }
     left -= put
   }
   return { inventory: next, added: count - left }
+}
+
+/** Agrega una lista (lo fabricado, lo devuelto). `rest` es lo que no entró: va a una bolsa. */
+export function addAll(inventory: Inventory, items: readonly Cost[]): { inventory: Inventory; rest: Cost[] } {
+  let next = inventory
+  const rest: Cost[] = []
+  for (const { item, count } of items) {
+    const result = addItem(next, item, count)
+    next = result.inventory
+    if (result.added < count) rest.push({ item, count: count - result.added })
+  }
+  return { inventory: next, rest }
 }
 
 /** Saca `count` unidades de donde haya, empezando por el fondo. `null` si no alcanza. */
@@ -78,7 +99,7 @@ export function takeItem(inventory: Inventory, item: ItemId, count: number): Inv
 
 /** Saca `count` unidades de una casilla puntual. `null` si no están. */
 export function takeFromSlot(inventory: Inventory, index: number, count: number): Inventory | null {
-  if (!isSlot(index) || !isAmount(count) || inventory[index].count < count) return null
+  if (!hasSlot(inventory, index) || !isAmount(count) || inventory[index].count < count) return null
   const slot = inventory[index]
   const next = inventory.slice()
   next[index] = count === slot.count ? EMPTY : { ...slot, count: slot.count - count }
@@ -86,32 +107,57 @@ export function takeFromSlot(inventory: Inventory, index: number, count: number)
 }
 
 /**
- * Lo que pide `MoveItem`: a una casilla vacía mueve o parte; a una igual, apila lo que entre; a una
- * distinta, intercambia si se mueve la pila entera. `null` si no se puede o no cambia nada.
+ * Mover `count` de una casilla a otra: a una vacía mueve o parte; a una igual, apila lo que entre; a una
+ * distinta, intercambia si se mueve la pila entera. Devuelve cómo quedan las dos, o `null`.
  */
-export function moveItem(inventory: Inventory, from: number, to: number, count: number): Inventory | null {
-  if (!isSlot(from) || !isSlot(to) || from === to || !isAmount(count)) return null
-  const source = inventory[from]
-  const target = inventory[to]
-  if (source.item === ItemId.None || count > source.count) return null
-  const next = inventory.slice()
-  if (target.item === ItemId.None) {
-    next[to] = { ...source, count }
-    next[from] = count === source.count ? EMPTY : { ...source, count: source.count - count }
-    return next
-  }
+function moveBetween(
+  source: Readonly<InventorySlot>, target: Readonly<InventorySlot>, count: number,
+): [source: Readonly<InventorySlot>, target: Readonly<InventorySlot>] | null {
+  if (source.item === ItemId.None || !isAmount(count) || count > source.count) return null
+  const less = (moved: number): Readonly<InventorySlot> =>
+    moved === source.count ? EMPTY : { ...source, count: source.count - moved }
+  if (target.item === ItemId.None) return [less(count), { ...source, count }]
   const { maxStack } = ITEMS[source.item]
   if (target.item === source.item && maxStack > 1) {
     const moved = Math.min(count, maxStack - target.count)
-    if (moved <= 0) return null
-    next[to] = { ...target, count: target.count + moved }
-    next[from] = moved === source.count ? EMPTY : { ...source, count: source.count - moved }
-    return next
+    return moved > 0 ? [less(moved), { ...target, count: target.count + moved }] : null
   }
-  if (count !== source.count) return null
-  next[to] = source
-  next[from] = target
+  return count === source.count ? [target, source] : null
+}
+
+/** Lo que pide `MoveItem`: mueve, parte, apila o intercambia. `null` si no se puede o no cambia nada. */
+export function moveItem(inventory: Inventory, from: number, to: number, count: number): Inventory | null {
+  if (!hasSlot(inventory, from) || !hasSlot(inventory, to) || from === to) return null
+  const moved = moveBetween(inventory[from], inventory[to], count)
+  if (!moved) return null
+  const next = inventory.slice()
+  ;[next[from], next[to]] = moved
   return next
+}
+
+/**
+ * Como `moveItem`, de un contenedor a otro de cualquier tamaño. `toSlot = ANY_SLOT` deja lo que entre donde
+ * entre, sin intercambiar. `null` si no se puede o no cambia nada.
+ */
+export function transfer(
+  from: Inventory, to: Inventory, fromSlot: number, toSlot: number, count: number,
+  start = 0, end = to.length,
+): { from: Inventory; to: Inventory } | null {
+  if (!hasSlot(from, fromSlot)) return null
+  const source = from[fromSlot]
+  if (toSlot === ANY_SLOT) {
+    if (source.item === ItemId.None || !isAmount(count) || count > source.count) return null
+    const { inventory, added } = addItem(to, source.item, count, source.extra, start, end)
+    const rest = added > 0 ? takeFromSlot(from, fromSlot, added) : null
+    return rest && { from: rest, to: inventory }
+  }
+  if (!hasSlot(to, toSlot) || toSlot < start || toSlot >= end) return null
+  const moved = moveBetween(source, to[toSlot], count)
+  if (!moved) return null
+  const nextFrom = from.slice()
+  const nextTo = to.slice()
+  ;[nextFrom[fromSlot], nextTo[toSlot]] = moved
+  return { from: nextFrom, to: nextTo }
 }
 
 /** Pasa todo lo que entre de un inventario a otro (bolsa → jugador), con las balas cargadas. */

@@ -1,6 +1,6 @@
 /** Flechas y balas en vuelo. El servidor decide a quién le pegan; acá solo se las ve. */
 import { ItemId } from '@amon/shared/protocol'
-import { rangedOf } from '@amon/shared/game'
+import { isFirearm, rangedOf } from '@amon/shared/game'
 import { createProjectile, createRay, createRayHit, resetHit, sweepProjectile } from '@amon/shared/sim'
 import type { CollisionWorld, ProjectileDef, ProjectileState } from '@amon/shared/sim'
 
@@ -58,11 +58,19 @@ export class Projectiles {
     const item = weaponFor(rawItem)
     const speed = Math.hypot(vel.x, vel.y, vel.z)
     if (!(speed > 0) || this.alias.has(id)) return
+    let mine: Flying | null = null
+    let closest = 0.9995
     for (const own of this.flying.values()) {
       if (own.id > 0 || own.adopted || own.item !== item || now - own.bornAt > ADOPT_MS) continue
-      if ((own.dir.x * vel.x + own.dir.y * vel.y + own.dir.z * vel.z) / speed < 0.9995) continue
-      own.adopted = true
-      this.alias.set(id, own.id)
+      // Los perdigones salen casi juntos: es el que va más derecho a donde dice el servidor.
+      const along = (own.dir.x * vel.x + own.dir.y * vel.y + own.dir.z * vel.z) / speed
+      if (along < closest) continue
+      closest = along
+      mine = own
+    }
+    if (mine) {
+      mine.adopted = true
+      this.alias.set(id, mine.id)
       return
     }
     this.alias.set(id, id)
@@ -97,7 +105,7 @@ export class Projectiles {
       const touched = sweepProjectile(p.state, p.def, dt, world, ray, hit)
       p.travelled += Math.hypot(p.state.x - p.state.px, p.state.y - p.state.py, p.state.z - p.state.pz)
       if (touched) {
-        if (p.item !== ItemId.Bow) {
+        if (isFirearm(p.item)) {
           this.drop(p.id)
           continue
         }

@@ -65,7 +65,7 @@ function Center({ ui }: { ui: UiState }) {
   return (
     <div class="center">
       {notice && <p key={notice.key} class="notice">{TEXTOS.codes[notice.code]}</p>}
-      {busy && <div class="busy" key={busy.key}><span>{T[busy.kind]}</span><i style={{ animationDuration: `${busy.ms}ms` }} /></div>}
+      {busy && <div class="busy" key={busy.key}><span>{T.healing[busy.item] ?? T.reload}</span><i style={{ animationDuration: `${busy.ms}ms` }} /></div>}
       {ui.canTake && <p><kbd>E</kbd> {T.take}</p>}
       {build && cost && (
         <div class={`build ${build.code === ActionCode.Ok ? 'ok' : 'bad'}`}>

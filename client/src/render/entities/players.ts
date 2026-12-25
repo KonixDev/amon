@@ -4,6 +4,7 @@ import {
 } from 'three'
 import type { AnimationAction, AnimationClip, Object3D } from 'three'
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js'
+import { rangedOf } from '@amon/shared/game'
 import { ItemId, PlayerFlag } from '@amon/shared/protocol'
 import type { PlayerView } from './api.ts'
 import { dummyPlayer, itemModel } from './models.ts'
@@ -174,7 +175,7 @@ export class PlayerFigure {
       const weight = this.jump.getEffectiveWeight()
       this.jump.setEffectiveWeight(weight + ((jumping ? 1 : 0) - weight) * blend)
     }
-    const armed = view.item === ItemId.Pistol9mm || view.item === ItemId.Bow
+    const armed = rangedOf(view.item) !== null
     this.kick = Math.max(this.kick - dt * 3.2, 0)
     if (this.aim) {
       const raise = dead ? 0 : has(PlayerFlag.Aiming) ? OVERRIDE : armed ? 6 : this.kick > 0 ? OVERRIDE : 0

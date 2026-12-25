@@ -1,6 +1,6 @@
 /** Sonidos provisorios hechos por código, ubicados en el espacio. */
 export type SoundName =
-  | 'step' | 'swing' | 'pistol' | 'bow' | 'dirt' | 'wood' | 'stone' | 'metal' | 'flesh' | 'build' | 'empty' | 'reload' | 'hurt' | 'hit' | 'pickup'
+  | 'step' | 'swing' | 'pistol' | 'shotgun' | 'rifle' | 'bow' | 'dirt' | 'wood' | 'stone' | 'metal' | 'flesh' | 'build' | 'empty' | 'reload' | 'hurt' | 'hit' | 'pickup'
 
 /** Ruido filtrado + tono que cae: con eso alcanza para distinguir cada cosa. */
 interface Recipe {
@@ -16,6 +16,8 @@ const RECIPES: Record<SoundName, Recipe> = {
   step: { gain: 0.16, noise: { type: 'lowpass', from: 900, to: 260, q: 0.6, seconds: 0.09 }, near: 1.5 },
   swing: { gain: 0.2, noise: { type: 'bandpass', from: 500, to: 1700, q: 1.4, seconds: 0.2 }, near: 2 },
   pistol: { gain: 0.95, noise: { type: 'lowpass', from: 7000, to: 500, q: 0.4, seconds: 0.16 }, tone: { type: 'triangle', from: 190, to: 45, seconds: 0.12, gain: 0.9 }, tail: 0.9, near: 9 },
+  shotgun: { gain: 1, noise: { type: 'lowpass', from: 4200, to: 260, q: 0.4, seconds: 0.3 }, tone: { type: 'triangle', from: 130, to: 34, seconds: 0.2, gain: 1 }, tail: 1.2, near: 11 },
+  rifle: { gain: 1, noise: { type: 'lowpass', from: 9000, to: 420, q: 0.4, seconds: 0.22 }, tone: { type: 'triangle', from: 240, to: 40, seconds: 0.16, gain: 1 }, tail: 1.6, near: 14 },
   bow: { gain: 0.42, noise: { type: 'bandpass', from: 1900, to: 500, q: 1.2, seconds: 0.12 }, tone: { type: 'sawtooth', from: 210, to: 95, seconds: 0.16, gain: 0.3 }, near: 3 },
   dirt: { gain: 0.35, noise: { type: 'lowpass', from: 700, to: 160, q: 0.7, seconds: 0.12 }, near: 3 },
   wood: { gain: 0.55, noise: { type: 'bandpass', from: 1100, to: 450, q: 1.6, seconds: 0.07 }, tone: { type: 'triangle', from: 260, to: 120, seconds: 0.1, gain: 0.8 }, near: 4 },

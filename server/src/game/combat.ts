@@ -29,6 +29,8 @@ const BAG_DRAFT = 0.3
 /** Un arbusto cuenta si está a menos de este ángulo del rumbo de la mirada, o pegado a los pies. */
 const BUSH_COS = Math.cos((40 * Math.PI) / 180)
 const BUSH_TOUCH = 0.7
+/** Proyectiles vivos por jugador: pasado esto se borran los más viejos. */
+const MAX_PROJECTILES = 48
 /** Hasta dónde se piden por adelantado los sectores de la trayectoria. */
 const PREFETCH = 384
 
@@ -197,7 +199,7 @@ function die(core: Core, player: Player): void {
   player.fire = createFireState(player.inventory, player.fire.slot, core.time)
 }
 
-/** `shotId` ya viene revisado: acá se valida el tiro y sale el proyectil. */
+/** `shotId` ya viene revisado: acá se valida el tiro y salen sus proyectiles. */
 export function fire(core: Core, player: Player, message: ClientMessage & { type: 'Fire' }, at: number): ActionCode {
   const { state } = player
   const { origin, dir } = message
@@ -217,20 +219,31 @@ export function fire(core: Core, player: Player, message: ClientMessage & { type
   core.broadcastNear(origin.x, origin.z, { type: 'ShotFx', shooterId: player.id, item: def.item, origin, dir })
 
   const aiming = (player.buttons & Button.Aim) !== 0
-  applySpread(dir, aiming ? def.spreadAim : def.spreadHip, message.shotId, aimed)
-  const projectile: Projectile = {
-    kind: EntityKind.Projectile, id: core.newProjectileId(), shooter: player, def, origin,
-    flight: createProjectile(origin.x, origin.y, origin.z, aimed.x * def.speed, aimed.y * def.speed, aimed.z * def.speed),
-  }
-  for (let d = 0; d <= PREFETCH; d += 32) core.terrain.wantPoint(origin.x + aimed.x * d, origin.z + aimed.z * d)
-
-  // Lo que el tiro ya voló mientras viajaba el mensaje, contra lo que el tirador estaba viendo.
+  for (let d = 0; d <= PREFETCH; d += 32) core.terrain.wantPoint(origin.x + dir.x * d, origin.z + dir.z * d)
   const steps = Math.round(lagOf(core, message.time) / TICK_MS)
-  for (let left = steps - 1; left >= 0; left--) {
-    if (advance(core, projectile, core.time - left * TICK_MS)) return ActionCode.Ok
+  for (let pellet = 0; pellet < def.pellets; pellet++) {
+    applySpread(dir, aiming ? def.spreadAim : def.spreadHip, message.shotId, aimed, pellet)
+    const projectile: Projectile = {
+      kind: EntityKind.Projectile, id: core.newProjectileId(), shooter: player, def, origin,
+      flight: createProjectile(origin.x, origin.y, origin.z, aimed.x * def.speed, aimed.y * def.speed, aimed.z * def.speed),
+    }
+    if (!catchUp(core, projectile, steps)) core.addEntity(projectile)
   }
-  core.addEntity(projectile)
+  trimProjectiles(core, player)
   return ActionCode.Ok
+}
+
+/** Lo que el tiro ya voló mientras viajaba el mensaje, contra lo que el tirador estaba viendo. Devuelve si terminó. */
+function catchUp(core: Core, projectile: Projectile, steps: number): boolean {
+  for (let left = steps - 1; left >= 0; left--) {
+    if (advance(core, projectile, core.time - left * TICK_MS)) return true
+  }
+  return false
+}
+
+function trimProjectiles(core: Core, shooter: Player): void {
+  const own = [...core.projectiles].filter((projectile) => projectile.shooter === shooter)
+  for (const old of own.slice(0, Math.max(0, own.length - MAX_PROJECTILES))) core.removeEntity(old)
 }
 
 export function stepProjectiles(core: Core): void {
