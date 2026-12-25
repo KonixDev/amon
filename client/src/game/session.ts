@@ -46,7 +46,8 @@ const STALE_MS = 1500
 /** Cada cuánto se busca una mesa de trabajo cerca, con el panel abierto. */
 const WORKBENCH_MS = 250
 const IMPACT_SOUND: Record<ImpactKind, SoundName> = {
-  [ImpactKind.Dirt]: 'dirt', [ImpactKind.Wood]: 'wood', [ImpactKind.Stone]: 'stone', [ImpactKind.Metal]: 'metal', [ImpactKind.Flesh]: 'flesh',
+  [ImpactKind.Dirt]: 'dirt', [ImpactKind.Wood]: 'wood', [ImpactKind.Stone]: 'stone', [ImpactKind.Metal]: 'metal',
+  [ImpactKind.Flesh]: 'flesh', [ImpactKind.Explosion]: 'shotgun',
 }
 
 /** Los perdigones pegan todos juntos: suena uno. */

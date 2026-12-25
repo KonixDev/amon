@@ -6,7 +6,8 @@ import {
   GAME_VERSION, PROTOCOL_VERSION, SNAPSHOT_HZ, TICK_HZ, WORLDGEN_VERSION,
 } from '@amon/shared/config'
 import {
-  BELT_SLOTS, addAll, cancelAll, createStarterInventory, moveItem, recipeOf, selectSlot, startReload, tickFire,
+  BELT_SLOTS, addAll, cancelAll, createInventory, createStarterInventory, moveItem, recipeOf, selectSlot, startReload,
+  tickFire,
 } from '@amon/shared/game'
 import {
   ActionCode, ActionKind, ChatKind, EntityKind, RejectCode, decodeClient,
@@ -14,9 +15,11 @@ import {
 import type { ClientMessage, ServerMessage } from '@amon/shared/protocol'
 import { stepPlayer } from '@amon/shared/sim'
 import type { World } from '@amon/shared/worldgen'
-import type { SavedPlayer, Store } from '../store.ts'
+import type { SavedBag, SavedPlayer, Store } from '../store.ts'
 import { TEXTS } from '../texts.ts'
-import { bedsOf, build, dropItem, finishHealing, interact, pickSpawn, respawn, useItem } from './actions.ts'
+import { bedsOf, build, dropItem, finishHealing, interact, pickSpawn, respawn, respawnAt, useItem } from './actions.ts'
+import { BAG_LIFE_MS, floorBelow, pack } from './bags.ts'
+import { claimMessage, stepUpkeep, syncAllClaims } from './claims.ts'
 import { applyFire, fire, stepProjectiles, swing } from './combat.ts'
 import { runCommand } from './commands.ts'
 import {
@@ -27,6 +30,8 @@ import type { Rules } from './core.ts'
 import { cancelCraft, cancelQueue, craft, learnRecipe, stepCrafting } from './crafting.ts'
 import { createPlayer } from './entities.ts'
 import type { Notice, Player } from './entities.ts'
+import { stepExplosives } from './explosives.ts'
+import { demolish, repair, upgrade } from './hammer.ts'
 import { cleanName, cleanText, identityOf, passwordMatches, uniqueName } from './identity.ts'
 import { snapshotFor, updateEntities, updateScenery } from './interest.ts'
 import { regrow, restoreResource } from './resources.ts'
@@ -57,7 +62,7 @@ const CLOGGED_LIMIT_MS = 10_000
 /** Un mundo nuevo arranca a las 9. */
 const FIRST_DAY_TIME = 9 / 24
 /** Con lo que se entra, en el orden en que llega. */
-const ENTRY_NOTICES: readonly Notice[] = ['Inventory', 'Blueprints', 'CraftQueue', 'Beds']
+const ENTRY_NOTICES: readonly Notice[] = ['Inventory', 'Blueprints', 'CraftQueue', 'Beds', 'Claim']
 const NOTICES: readonly Notice[] = [...ENTRY_NOTICES, 'Container']
 
 export interface GameOptions extends Rules {
@@ -261,6 +266,7 @@ export class GameServer {
     if (player.dead) respawn(core, player)
     player.lastInputAt = core.time
     player.healAt = null
+    player.claimState = null
     player.history.clear()
     for (const notice of ENTRY_NOTICES) player.stale.add(notice)
     player.session = session
@@ -326,6 +332,8 @@ export class GameServer {
     for (const session of core.sessions) this.guard(session, () => this.runQueue(session))
     for (const player of core.players.values()) this.stepBody(player, elapsed)
     stepMachines(core)
+    stepExplosives(core)
+    stepUpkeep(core)
     stepProjectiles(core)
     const { round } = core.terrain
     for (const { id, state } of core.players.values()) {
@@ -379,8 +387,7 @@ export class GameServer {
     const { core } = this
     if (message.type === 'Chat') return this.chat(player, message.text)
     if (message.type === 'Respawn') return respawn(core, player)
-    // Todavía sin reglas: también a un muerto le toca `Invalid`.
-    if (message.type === 'RespawnAt') return ActionCode.Invalid
+    if (message.type === 'RespawnAt') return respawnAt(core, player, message.pieceId)
     if (player.dead) return ActionCode.Dead
     // Termina la recarga que venció y nota si cambió el arma, antes de decidir nada.
     applyFire(core, player, tickFire(player.fire, player.inventory, at))
@@ -411,6 +418,9 @@ export class GameServer {
       case 'UseItem': return useItem(core, player, message.slot)
       case 'Craft': return craft(core, player, message.item, message.count)
       case 'CancelCraft': return cancelCraft(core, player, message.index)
+      case 'Upgrade': return upgrade(core, player, message.pieceId, message.tier)
+      case 'Repair': return repair(core, player, message.pieceId)
+      case 'Demolish': return demolish(core, player, message.pieceId)
       case 'Learn': return learnRecipe(core, player, message.item)
       case 'Use': return use(core, player, message)
       case 'Transfer': return transferItem(core, player, message)
@@ -472,6 +482,7 @@ export class GameServer {
     const { core } = this
     regrow(core)
     refillCrates(core)
+    syncAllClaims(core)
     for (const entity of core.entities.values()) {
       if (entity.kind !== EntityKind.Bag || core.worldMs < entity.expiresAt) continue
       core.removeEntity(entity)
@@ -520,6 +531,7 @@ export class GameServer {
           { item, count, leftMs: Math.ceil(leftMs), totalMs: recipeOf(item)?.craftMs ?? 0 })),
       }
       case 'Beds': return { type: 'Beds', beds: bedsOf(this.core, player) }
+      case 'Claim': return claimMessage(this.core, player)
       case 'Container': return containerMessage(this.core, player)
     }
   }
@@ -533,14 +545,34 @@ export class GameServer {
     const { core } = this
     const present = <T>(ids: Iterable<number>, from: ReadonlyMap<number, T>): T[] =>
       [...ids].flatMap((id) => from.get(id) ?? [])
+    const players: SavedPlayer[] = []
+    const overflowBags: SavedBag[] = []
+    const clearOverflow: Player[] = []
+    for (const player of [...core.players.values(), ...this.leaving.values()]) {
+      const { saved, rest } = toSaved(player)
+      players.push(saved)
+      if (rest.length > 0) {
+        player.overflowBagId ??= core.newId()
+        overflowBags.push({
+          id: player.overflowBagId, name: player.name,
+          x: player.state.x, y: floorBelow(core, player.state), z: player.state.z,
+          expiresAt: core.worldMs + BAG_LIFE_MS, inventory: pack(createInventory(), rest),
+        })
+      } else if (player.overflowBagId !== null) {
+        clearOverflow.push(player)
+      }
+    }
     try {
       this.store.save({
         world: { nextId: core.nextId, worldMs: core.worldMs, dayTime: this.dayTime },
-        players: [...core.players.values(), ...this.leaving.values()].map(toSaved),
+        players,
         pieces: present(core.dirtyPieces.changed, core.pieces),
         removedPieces: [...core.dirtyPieces.removed],
-        bags: present(core.dirtyBags.changed, core.entities).flatMap((e) => (e.kind === EntityKind.Bag ? e : [])),
-        removedBags: [...core.dirtyBags.removed],
+        bags: [
+          ...present(core.dirtyBags.changed, core.entities).flatMap((e) => (e.kind === EntityKind.Bag ? e : [])),
+          ...overflowBags,
+        ],
+        removedBags: [...core.dirtyBags.removed, ...clearOverflow.map((p) => p.overflowBagId!)],
         resources: present(core.dirtyResources.changed, core.resources),
         removedResources: [...core.dirtyResources.removed],
       })
@@ -548,6 +580,7 @@ export class GameServer {
       this.log(`No se pudo guardar: ${error instanceof Error ? error.message : String(error)}`)
       return false
     }
+    for (const player of clearOverflow) player.overflowBagId = null
     this.leaving.clear()
     core.dirtyPieces.clear()
     core.dirtyBags.clear()
@@ -562,8 +595,12 @@ export class GameServer {
   }
 }
 
-/** Con cola, se guarda como si la cancelara: si el servidor se corta, no pierde lo que pagó. */
-function toSaved({ id, identity, name, state, yaw, hp, dead, fire: { slot }, inventory, craft, learned }: Player): SavedPlayer {
+/** Con cola, se guarda como si la cancelara: si el servidor se corta, no pierde ni lo que no entra (`rest`). */
+function toSaved({ id, identity, name, state, yaw, hp, dead, fire: { slot }, inventory, craft, learned }: Player) {
   const { x, y, z } = state
-  return { id, identity, name, x, y, z, yaw, hp, dead, selected: slot, blueprints: learned, inventory: addAll(inventory, cancelAll(craft)).inventory }
+  const { inventory: savedInventory, rest } = addAll(inventory, cancelAll(craft))
+  return {
+    saved: { id, identity, name, x, y, z, yaw, hp, dead, selected: slot, blueprints: learned, inventory: savedInventory },
+    rest,
+  }
 }

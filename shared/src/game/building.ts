@@ -288,12 +288,18 @@ function findObstacle(ctx: PlacementContext, req: PlacementRequest, at: Transfor
   const placed: PlacedPiece = { id: 0, piece, pos: at, yaw: at.yaw }
   const volumes = pieceVolumes(placed)
   const vertical = VERTICALS.includes(piece)
+  const sloped = piece === PieceKind.Stairs || piece === PieceKind.Roof
+  const placedBox = sloped ? placedCollider(placed) : null
 
   let occupied = false
   // Un explosivo va pegado a la pieza: nunca estorba.
   if (!EXPLOSIVES[piece]) ctx.forEachPiece(at.x, at.z, PIECE_REACH * 2, (other) => {
     // La puerta va adentro de su marco.
     if (occupied || (piece === PieceKind.Door && other.id === targetId)) return
+    if (placedBox && (other.piece === PieceKind.Stairs || other.piece === PieceKind.Roof)) {
+      occupied = shapesOverlap(placedBox, placedCollider(other), OVERLAP)
+      return
+    }
     const both = vertical && VERTICALS.includes(other.piece)
     for (const c of pieceVolumes(other)) {
       occupied ||= volumes.some((v) => (both ? shapesOverlap(trimmed(v), trimmed(c), OVERLAP) : shapesOverlap(v, c, OVERLAP)))

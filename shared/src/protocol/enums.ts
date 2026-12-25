@@ -64,7 +64,7 @@ export type ClaimState = (typeof ClaimState)[keyof typeof ClaimState]
 export const Side = { Own: 0, Container: 1 } as const
 export type Side = (typeof Side)[keyof typeof Side]
 
-export const ImpactKind = { Dirt: 1, Wood: 2, Stone: 3, Metal: 4, Flesh: 5 } as const
+export const ImpactKind = { Dirt: 1, Wood: 2, Stone: 3, Metal: 4, Flesh: 5, Explosion: 6 } as const
 export type ImpactKind = (typeof ImpactKind)[keyof typeof ImpactKind]
 
 export const HitZone = { Head: 1, Torso: 2, Legs: 3 } as const

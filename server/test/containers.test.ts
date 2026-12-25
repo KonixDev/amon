@@ -38,7 +38,7 @@ describe('colocar y levantar', () => {
     const tries: [ItemId, PieceKind, number][] = [
       [ItemId.Rock, PieceKind.SmallBox, FREE_SOCKET], [ItemId.SmallBox, PieceKind.LargeBox, FREE_SOCKET],
       [ItemId.SmallBox, PieceKind.Recycler, FREE_SOCKET], [ItemId.SmallBox, PieceKind.Foundation, FREE_SOCKET],
-      [ItemId.HomemadeBomb, PieceKind.HomemadeBomb, FREE_SOCKET], [ItemId.SmallBox, PieceKind.SmallBox, 0],
+      [ItemId.SmallBox, PieceKind.SmallBox, 0],
     ]
     const codes = tries.map(([item, piece, socket]) => {
       c.hold(item)
@@ -46,7 +46,7 @@ describe('colocar y levantar', () => {
       h.run(TICK)
       return c.codes().at(-1)
     })
-    expect(codes).toEqual([...Array(5).fill(ActionCode.Invalid), ActionCode.NoSnap])
+    expect(codes).toEqual([...Array(4).fill(ActionCode.Invalid), ActionCode.NoSnap])
     expect(h.built.length).toBe(1)
   })
 

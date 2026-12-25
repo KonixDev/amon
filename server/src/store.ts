@@ -38,6 +38,28 @@ export interface PieceExtra {
   refillAt?: number
   /** Pieza del mundo: qué lugar ocupa (ver `sites.ts`). */
   spot?: number
+  /** Último daño por combate o explosivo (hora del mundo): frena reparación y mejora 30 s. */
+  damagedAt?: number
+  /** Armario: ids de jugadores autorizados. */
+  authorized?: number[]
+  /** Armario: próxima hora del mundo en la que cobra mantenimiento. */
+  upkeepAt?: number
+  /** Armario: fracciones pendientes de cobro por objeto. */
+  owed?: Partial<Record<ItemId, number>>
+  /** Armario: materiales que faltaron en el último cobro. */
+  unpaid?: ItemId[]
+  /** Cerradura con código: 4 cifras (nunca viaja ni sale en registros). */
+  code?: string
+  /** Cerradura: ids de jugadores recordados. */
+  remembered?: number[]
+  /** Bolsa de dormir: hora del mundo en que vuelve a estar disponible. */
+  readyAt?: number
+  /** Explosivo: hora del mundo en que explota y pieza a la que quedó pegado (0 = terreno). */
+  detonateAt?: number
+  attachedTo?: number
+  /** Desgaste: última hora del mundo contabilizada y daño fraccional acumulado. */
+  decayAt?: number
+  decay?: number
 }
 
 /** Una pieza con lo que el servidor sabe de ella y nunca viaja en `BuildAdd`. */

@@ -2,6 +2,7 @@
 import { createFireState } from '@amon/shared/game'
 import type { CraftQueue, FireState, Inventory, RangedDef } from '@amon/shared/game'
 import { EntityKind, ItemId } from '@amon/shared/protocol'
+import type { ClaimState } from '@amon/shared/protocol'
 import { createPlayerState } from '@amon/shared/sim'
 import type { PlayerPose, PlayerState, ProjectileState } from '@amon/shared/sim'
 import type { SavedBag } from '../store.ts'
@@ -53,7 +54,7 @@ export class History {
 }
 
 /** Lo que se le manda a un jugador recién cuando cambia, en este orden, al final del paso. */
-export type Notice = 'Inventory' | 'Blueprints' | 'CraftQueue' | 'Beds' | 'Container'
+export type Notice = 'Inventory' | 'Blueprints' | 'CraftQueue' | 'Beds' | 'Claim' | 'Container'
 
 export interface Player {
   readonly kind: typeof EntityKind.Player
@@ -81,12 +82,20 @@ export interface Player {
   craft: CraftQueue
   /** Contenedor abierto: id de la pieza. */
   open: number | null
+  /** Último `Claim` enviado: evita mandarlo mientras lo que descuenta el cliente coincida. */
+  claimState: ClaimState | null
+  claimUpkeepSec: number
+  claimSentAt: number
+  /** Bolsa virtual en SQLite para el sobrante de cola al guardar: se borra cuando no hace falta. */
+  overflowBagId: number | null
   /** Lo que cambió y todavía no se le mandó. */
   readonly stale: Set<Notice>
 }
 
 export interface Bag extends SavedBag {
   readonly kind: typeof EntityKind.Bag
+  /** Jugador que la dejó tirando (`DropItem` / sobrante); muerte y cajas rotas no lo tienen. */
+  droppedBy?: number
 }
 
 export interface Projectile {
@@ -108,7 +117,8 @@ export function createPlayer(
     kind: EntityKind.Player, id, identity, name, session: null,
     state: createPlayerState(at.x, at.y, at.z), yaw: at.yaw, pitch: 0, buttons: 0, hp: 100, dead: false,
     inventory, fire: createFireState(inventory, selected, now), history: new History(), healAt: null,
-    healItem: ItemId.None, lastInputAt: now, learned: [], craft: [], open: null, stale: new Set(),
+    healItem: ItemId.None, lastInputAt: now, learned: [], craft: [], open: null,
+    claimState: null, claimUpkeepSec: 0, claimSentAt: 0, overflowBagId: null, stale: new Set(),
   }
 }
 

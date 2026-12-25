@@ -62,3 +62,39 @@ test('200 hornos prendidos, diez abiertos: casi no se notan en el paso', () => {
   expect(countItem(ovens[0].items!, ItemId.Metal)).toBe(17)
   expect(stats.p95Ms).toBeLessThan(TICK / 4)
 })
+
+test('20.000 piezas, 50 armarios y desgaste repartido: el paso no tiene picos', () => {
+  const h = new Harness({ upkeep: true })
+  const { core } = h.game
+  const y0 = core.terrain.ground(FLAT.x, FLAT.z) ?? 10
+  // 50 armarios en grilla de 10 × 5 separados por 60 m (50 × 400 = 20.000 piezas).
+  for (let c = 0; c < 50; c++) {
+    const cx = FLAT.x + (c % 10) * 60 - 270
+    const cz = FLAT.z + Math.floor(c / 10) * 60 - 120
+    const stock = addItem(createContainer(PieceKind.ToolCupboard)!, ItemId.Wood, c < 25 ? 1000 : 0).inventory
+    core.addPiece({
+      id: core.newId(), piece: PieceKind.ToolCupboard, tier: Tier.Wood, pos: { x: cx, y: y0, z: cz }, yaw: 0,
+      hp: 200, owner: 1, state: 0, items: stock,
+      extra: { authorized: [1], upkeepAt: core.worldMs + 500 + c * 10, unpaid: c < 25 ? [] : [ItemId.Stone] },
+    })
+    for (let k = 0; k < 399; k++) {
+      const px = cx + (k % 15) * 1.4 - 10
+      const pz = cz + Math.floor(k / 15) * 0.8 - 10
+      const piece = core.addPiece({
+        id: core.newId(), piece: PieceKind.Wall, tier: Tier.Stone, pos: { x: px, y: y0, z: pz }, yaw: 0,
+        hp: 500, owner: 1, state: 0, extra: { decayAt: core.worldMs - 600_000 },
+      })
+      void piece
+    }
+  }
+  expect(h.built.length).toBe(20_000)
+  expect(core.cupboards.size).toBe(50)
+
+  // Corre 3 segundos (90 pasos) atravesando todos los cobros vencidos de los 50 armarios y desgaste.
+  h.run(3000)
+  const stats = h.game.stats()
+  console.log(`paso con 20.000 piezas, 50 armarios y desgaste: ${JSON.stringify(stats)}`)
+  expect(stats.skipped).toBe(0)
+  expect(stats.p95Ms).toBeLessThan(TICK / 2)
+  expect(stats.maxMs).toBeLessThan(TICK)
+})

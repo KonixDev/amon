@@ -1,15 +1,18 @@
 /** Estado del mundo y formas de avisarlo. Las reglas (combate, recursos, construcción) trabajan sobre esto. */
 import { RADIUS_BUILDINGS, RADIUS_ENTITIES } from '@amon/shared/config'
-import { Structures, createContainer } from '@amon/shared/game'
-import type { Inventory, KitName } from '@amon/shared/game'
+import { EXPLOSIVES, PIECES, Structures, createContainer } from '@amon/shared/game'
+import type { Amounts, Inventory, KitName } from '@amon/shared/game'
 import { ChatKind, EntityKind, PieceKind, PieceState, encodeServer } from '@amon/shared/protocol'
 import type { BuildPiece, ServerMessage } from '@amon/shared/protocol'
 import type { World } from '@amon/shared/worldgen'
 import type { SavedPiece, SavedResource } from '../store.ts'
 import { leaveBag } from './bags.ts'
+import { UPKEEP_HOUR_MS, invalidateUpkeep, resetDecayAround } from './claims.ts'
 import { itemOf, positionOf, velocityOf } from './entities.ts'
 import type { Entity, Player, Projectile } from './entities.ts'
+import { detonate } from './explosives.ts'
 import { Grid } from './grid.ts'
+import type { LockAttempt } from './locks.ts'
 import type { Session } from './session.ts'
 import { Terrain } from './terrain.ts'
 
@@ -40,6 +43,8 @@ export interface Rules {
   gatherRate: number
   /** Con qué se entra y se reaparece. */
   kit: KitName
+  /** Si el mantenimiento y desgaste están activos (por defecto, sí). */
+  upkeep?: boolean
 }
 
 /** Lo que gasta o transforma algo mientras está encendido. El farol no: alumbra y nada más. */
@@ -64,6 +69,20 @@ export class Core {
   readonly projectiles = new Set<Projectile>()
   readonly pieces = new Map<number, SavedPiece>()
   readonly pieceGrid = new Grid<SavedPiece>(64)
+  /** Armarios de herramientas: índice por cercanía, sin recorrer todas las piezas. */
+  readonly cupboards = new Map<number, SavedPiece>()
+  readonly cupboardGrid = new Grid<SavedPiece>(64)
+  /** Costo por hora cacheado por id de armario. */
+  readonly upkeepCache = new Map<number, Amounts>()
+  /** Intentos fallidos de código por pieza y jugador (en memoria: reconectarse no lo borra). */
+  readonly lockAttempts = new Map<number, Map<number, LockAttempt>>()
+  /** Explosivos activos con mecha corriendo. */
+  readonly explosives = new Set<SavedPiece>()
+  /** Bolsas dejadas tirando por jugador (tope 30; muerte y cajas rotas no entran). */
+  readonly droppedBags = new Map<number, number[]>()
+  /** Cursores para repartir cobros de armario y desgaste entre pasos sin picos. */
+  cupboardIter: IterableIterator<SavedPiece> | null = null
+  decayIter: IterableIterator<SavedPiece> | null = null
   /** Máquinas encendidas: las únicas que se miran en cada paso. */
   readonly lit = new Set<SavedPiece>()
   /** Cajas de chatarra del mundo. */
@@ -173,6 +192,38 @@ export class Core {
       player.session.pieces.add(piece.id)
       this.send(player, { type: 'BuildAdd', pieces: [piece] })
     }
+    const upkeepOn = this.rules.upkeep !== false
+    if (piece.piece === PieceKind.ToolCupboard) {
+      if (piece.extra.authorized === undefined) {
+        piece.extra = { ...piece.extra, authorized: piece.owner > 0 ? [piece.owner] : [] }
+      }
+      if (upkeepOn) {
+        if (piece.extra.upkeepAt === undefined) {
+          piece.extra = { ...piece.extra, upkeepAt: this.worldMs + UPKEEP_HOUR_MS }
+          this.dirtyPieces.change(piece.id)
+        }
+      } else if (piece.extra.upkeepAt !== undefined) {
+        const { upkeepAt: _upkeepAt, ...rest } = piece.extra
+        piece.extra = rest
+        this.dirtyPieces.change(piece.id)
+      }
+      this.cupboards.set(piece.id, piece)
+      this.cupboardGrid.place(piece.id, piece, piece.pos.x, piece.pos.z)
+    }
+    if (EXPLOSIVES[piece.piece]) this.explosives.add(piece)
+    else if (PIECES[piece.piece].group !== 'world') {
+      if (upkeepOn) {
+        if (piece.extra.decayAt === undefined) {
+          piece.extra = { ...piece.extra, decayAt: this.worldMs }
+          this.dirtyPieces.change(piece.id)
+        }
+      } else if (piece.extra.decayAt !== undefined) {
+        const { decayAt: _decayAt, ...rest } = piece.extra
+        piece.extra = rest
+        this.dirtyPieces.change(piece.id)
+      }
+    }
+    invalidateUpkeep(this, piece)
     if (piece.piece === PieceKind.ScrapCrate) this.crates.add(piece)
     this.watch(piece)
     this.tellBeds(piece)
@@ -191,6 +242,7 @@ export class Core {
   /** Cambió la vida, el nivel o el estado. */
   updatePiece(piece: SavedPiece): void {
     this.watch(piece)
+    invalidateUpkeep(this, piece)
     const { id, hp, tier, state } = piece
     if (piece.piece === PieceKind.Door) this.terrain.addPiece(piece)
     this.dirtyPieces.change(id)
@@ -218,24 +270,59 @@ export class Core {
     this.send(player, { type: 'ContainerClosed' })
   }
 
-  /** Saca una pieza y todo lo que se sostenía en ella. Lo que tenían adentro queda en bolsas. */
+  /** Saca una pieza y todo lo que se sostenía en ella. Si cae lo que sostenía un explosivo, explota. */
   removePiece(id: number): void {
-    const fallen = this.structures.remove([id])
-    this.structures.remove(fallen)
-    const gone = [id, ...fallen].flatMap((other) => this.pieces.get(other) ?? [])
+    const triggered = this.removePieces([id])
+    if (triggered.length > 0) detonate(this, triggered)
+  }
+
+  /**
+   * Saca un lote de piezas y lo que se quede sin apoyo, dejando bolsas con su contenido.
+   * Devuelve explosivos que quedaron sin apoyo (sin borrarlos aún) para que el llamador los encole.
+   */
+  removePieces(ids: Iterable<number>): SavedPiece[] {
+    const initial = new Set<number>()
+    for (const id of ids) if (this.pieces.has(id)) initial.add(id)
+    if (initial.size === 0) return []
+    const fallenSet = new Set(this.structures.remove(initial))
+    for (const bomb of this.explosives) {
+      const host = bomb.extra.attachedTo ?? 0
+      if (host !== 0 && !initial.has(bomb.id) && (initial.has(host) || fallenSet.has(host))) {
+        fallenSet.add(bomb.id)
+      }
+    }
+    const fallenExplosives: SavedPiece[] = []
+    const fallenRest: number[] = []
+    for (const id of fallenSet) {
+      const piece = this.pieces.get(id)
+      if (!piece) continue
+      if (EXPLOSIVES[piece.piece]) fallenExplosives.push(piece)
+      else fallenRest.push(id)
+    }
+    if (fallenRest.length > 0) this.structures.remove(fallenRest)
+    const gone = [...initial, ...fallenRest].flatMap((other) => this.pieces.get(other) ?? [])
     for (const piece of gone) this.dropPiece(piece)
     // Recién con todo afuera se sabe hasta dónde cae cada bolsa.
     for (const { items, pos } of gone) if (items) leaveBag(this, pos, '', items)
+    return fallenExplosives
   }
 
   private dropPiece(piece: SavedPiece): void {
     const { id } = piece
     this.lit.delete(piece)
     this.crates.delete(piece)
+    this.explosives.delete(piece)
+    if (piece.piece === PieceKind.ToolCupboard) {
+      this.cupboards.delete(id)
+      this.cupboardGrid.remove(id)
+      resetDecayAround(this, piece.pos)
+    }
+    invalidateUpkeep(this, piece)
     for (const player of this.players.values()) if (player.open === id) this.closeContainer(player)
     this.pieces.delete(id)
     this.pieceGrid.remove(id)
     this.terrain.removePiece(id)
+    this.lockAttempts.delete(id)
     this.dirtyPieces.remove(id)
     this.tellPiece(id, { type: 'BuildRemove', id })
     for (const session of this.sessions) session.pieces.delete(id)

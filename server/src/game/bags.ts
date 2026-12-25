@@ -14,6 +14,8 @@ const BAG_DRAFT = 0.3
 const SAME_BAG_RANGE = 1.5
 /** De a cuántas casillas crece una bolsa llena. */
 const GROWTH = 6
+/** Tope de bolsas tiradas por jugador: al pasarlo se borra la más vieja. */
+export const MAX_DROPPED_BAGS = 30
 
 interface Position { x: number; y: number; z: number }
 /** `extra` = balas cargadas. */
@@ -37,7 +39,7 @@ export function pack(inventory: Inventory, stacks: Iterable<Stack>): Inventory {
 }
 
 /** Donde cae algo soltado en `at`: el piso, la pieza de abajo o flotando. */
-function floorBelow(core: Core, { x, y, z }: Position): number {
+export function floorBelow(core: Core, { x, y, z }: Position): number {
   const floor = createRayHit()
   const down = createRay()
   setRayBetween(down, x, y + 0.5, z, x, y - 200, z)
@@ -48,14 +50,15 @@ function floorBelow(core: Core, { x, y, z }: Position): number {
 }
 
 /** Una bolsa nueva con ese contenido, tal cual. Sin nada adentro no deja nada. */
-export function leaveBag(core: Core, at: Position, name: string, inventory: Inventory): void {
-  if (isEmpty(inventory)) return
+export function leaveBag(core: Core, at: Position, name: string, inventory: Inventory, droppedBy?: number): Bag | null {
+  if (isEmpty(inventory)) return null
   const bag: Bag = {
     kind: EntityKind.Bag, id: core.newId(), name, x: at.x, y: floorBelow(core, at), z: at.z,
-    expiresAt: core.worldMs + BAG_LIFE_MS, inventory,
+    expiresAt: core.worldMs + BAG_LIFE_MS, inventory, ...(droppedBy !== undefined ? { droppedBy } : {}),
   }
   core.addEntity(bag)
   core.dirtyBags.change(bag.id)
+  return bag
 }
 
 /** A los pies del jugador, en la bolsa que ya haya dejado ahí si tiene una. */
@@ -74,9 +77,34 @@ export function dropAtFeet(core: Core, player: Player, stacks: readonly Stack[])
   addTo(core, near, player, stacks)
 }
 
-function addTo(core: Core, bag: Bag | null, { state, name }: Player, stacks: readonly Stack[]): void {
-  if (!bag) return leaveBag(core, state, name, pack(createInventory(), stacks))
+function addTo(core: Core, bag: Bag | null, player: Player, stacks: readonly Stack[]): void {
+  if (!bag) {
+    const created = leaveBag(core, player.state, player.name, pack(createInventory(), stacks), player.id)
+    if (created) trackDroppedBag(core, player.id, created.id)
+    return
+  }
   bag.inventory = pack(bag.inventory, stacks)
   bag.expiresAt = core.worldMs + BAG_LIFE_MS
   core.dirtyBags.change(bag.id)
+}
+
+function trackDroppedBag(core: Core, playerId: number, bagId: number): void {
+  let list = core.droppedBags.get(playerId)
+  if (!list) {
+    list = []
+    core.droppedBags.set(playerId, list)
+  }
+  list.push(bagId)
+  if (list.length <= MAX_DROPPED_BAGS) return
+  // Limpia las que ya se juntaron o vencieron antes de borrar la más vieja.
+  const alive = list.filter((id) => core.entities.get(id)?.kind === EntityKind.Bag)
+  while (alive.length > MAX_DROPPED_BAGS) {
+    const oldestId = alive.shift()!
+    const oldest = core.entities.get(oldestId)
+    if (oldest?.kind === EntityKind.Bag) {
+      core.removeEntity(oldest)
+      core.dirtyBags.remove(oldest.id)
+    }
+  }
+  core.droppedBags.set(playerId, alive)
 }

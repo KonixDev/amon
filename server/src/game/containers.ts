@@ -1,36 +1,65 @@
 /** Usar lo colocado: abrir, mover cosas, prender, levantar. Y lo que hacen solas las máquinas y las cajas de chatarra. */
 import {
-  INTERACT_RANGE, MACHINE_STEP_MS, PIECES, SCRAP_CRATE_CLEAR_RANGE, SCRAP_CRATE_REFILL_MS, addItem, applyTransfer,
-  fillScrapCrate, isEmpty, pieceCost, stepOven, stepRecycler,
+  EXPLOSIVES, INTERACT_RANGE, MACHINE_STEP_MS, PIECES, SCRAP_CRATE_CLEAR_RANGE, SCRAP_CRATE_REFILL_MS, addAll,
+  applyTransfer, fillScrapCrate, isEmpty, pieceCost, stepOven, stepRecycler,
 } from '@amon/shared/game'
 import type { Inventory, MachineResult } from '@amon/shared/game'
-import { ActionCode, PieceKind, PieceState, UseAction } from '@amon/shared/protocol'
+import { ActionCode, ClaimState, ItemId, PieceKind, PieceState, UseAction } from '@amon/shared/protocol'
 import type { ClientMessage, ServerMessage } from '@amon/shared/protocol'
 import type { SavedPiece } from '../store.ts'
+import { authorize, claimStateAt, clearAuthorized, settleUnpaidUpkeep, syncAllClaims } from './claims.ts'
 import { within } from './core.ts'
 import type { Core } from './core.ts'
 import type { Player } from './entities.ts'
+import { addLock, enterCode, isLockable, isLockedFor, lockPiece, setCode, unlockPiece } from './locks.ts'
 import { distanceTo, reach } from './reach.ts'
 
 /** Más lejos que esto se cierra. Es un poco más que para abrir: en el borde no parpadea. */
 const CLOSE_RANGE = 3.5
 
-export function use(core: Core, player: Player, { pieceId, action }: ClientMessage & { type: 'Use' }): ActionCode {
-  const piece = core.pieces.get(pieceId)
-  const act = ACTIONS[action]
-  if (!piece || !act) return ActionCode.Invalid
-  const code = reach(core, player, piece, INTERACT_RANGE)
-  return code === ActionCode.Ok ? act(core, player, piece) : code
+const TOGGLEABLE: readonly PieceKind[] = [
+  PieceKind.Door, PieceKind.Lantern, PieceKind.Campfire, PieceKind.Furnace, PieceKind.Recycler,
+]
+
+function supportsAction(piece: SavedPiece, action: UseAction): boolean {
+  switch (action) {
+    case UseAction.Toggle: return TOGGLEABLE.includes(piece.piece)
+    case UseAction.Open: return piece.items !== null
+    case UseAction.Authorize:
+    case UseAction.ClearAuthorized: return piece.piece === PieceKind.ToolCupboard
+    case UseAction.AddLock:
+    case UseAction.SetCode:
+    case UseAction.EnterCode:
+    case UseAction.Lock:
+    case UseAction.Unlock: return isLockable(piece.piece)
+    case UseAction.PickUp: return PIECES[piece.piece].group === 'placeable' && !EXPLOSIVES[piece.piece]
+    default: return false
+  }
 }
 
-/** Las de armario y cerraduras llegan con sus reglas: hasta entonces, `Invalid`. */
-const ACTIONS: Readonly<Partial<Record<UseAction, (core: Core, player: Player, piece: SavedPiece) => ActionCode>>> = {
+export function use(core: Core, player: Player, { pieceId, action, code }: ClientMessage & { type: 'Use' }): ActionCode {
+  const piece = core.pieces.get(pieceId)
+  const act = ACTIONS[action]
+  if (!piece || !act || !supportsAction(piece, action)) return ActionCode.Invalid
+  const reached = reach(core, player, piece, INTERACT_RANGE)
+  return reached === ActionCode.Ok ? act(core, player, piece, code) : reached
+}
+
+const ACTIONS: Readonly<Partial<Record<UseAction, (core: Core, player: Player, piece: SavedPiece, code: string) => ActionCode>>> = {
   [UseAction.Toggle]: toggle,
   [UseAction.Open]: open,
+  [UseAction.Authorize]: authorize,
+  [UseAction.ClearAuthorized]: clearAuthorized,
+  [UseAction.AddLock]: addLock,
+  [UseAction.SetCode]: setCode,
+  [UseAction.EnterCode]: enterCode,
+  [UseAction.Lock]: lockPiece,
+  [UseAction.Unlock]: unlockPiece,
   [UseAction.PickUp]: pickUp,
 }
 
-function toggle(core: Core, _player: Player, piece: SavedPiece): ActionCode {
+function toggle(core: Core, player: Player, piece: SavedPiece): ActionCode {
+  if (isLockedFor(piece, player.id)) return ActionCode.Locked
   switch (piece.piece) {
     case PieceKind.Door:
       piece.state ^= PieceState.Open
@@ -61,21 +90,28 @@ function setOn(core: Core, piece: SavedPiece, on: boolean): void {
 
 function open(_core: Core, player: Player, piece: SavedPiece): ActionCode {
   if (!piece.items) return ActionCode.Invalid
+  if (isLockedFor(piece, player.id)) return ActionCode.Locked
   player.open = piece.id
   player.stale.add('Container')
   return ActionCode.Ok
 }
 
-/** Vuelve al inventario tal como se fabricó. Solo quien lo puso; con el armario se suman los autorizados. */
+/** Vuelve al inventario tal como se fabricó (y la cerradura si tenía). Autorizados en la zona; sin zona, quien lo puso. */
 function pickUp(core: Core, player: Player, piece: SavedPiece): ActionCode {
   const [cost] = pieceCost(piece.piece) ?? []
-  if (PIECES[piece.piece].group !== 'placeable' || !cost) return ActionCode.Invalid
-  if (piece.owner !== player.id) return ActionCode.NotAuthorized
+  if (PIECES[piece.piece].group !== 'placeable' || EXPLOSIVES[piece.piece] || !cost) return ActionCode.Invalid
+  if (isLockedFor(piece, player.id)) return ActionCode.Locked
+  const { state } = claimStateAt(core, piece.pos, player.id)
+  if (state === ClaimState.Foreign || (state === ClaimState.None && piece.owner !== player.id)) {
+    return ActionCode.NotAuthorized
+  }
   if (piece.items && !isEmpty(piece.items)) return ActionCode.NotEmpty
-  const { inventory, added } = addItem(player.inventory, cost.item, cost.count)
-  if (added < cost.count) return ActionCode.NoSpace
+  const back = (piece.state & PieceState.HasLock) !== 0 ? [cost, { item: ItemId.CodeLock, count: 1 }] : [cost]
+  const { inventory, rest } = addAll(player.inventory, back)
+  if (rest.length > 0) return ActionCode.NoSpace
   core.setInventory(player, inventory)
   core.removePiece(piece.id)
+  if (piece.piece === PieceKind.ToolCupboard) syncAllClaims(core)
   return ActionCode.Ok
 }
 
@@ -88,6 +124,10 @@ export function transferItem(core: Core, player: Player, message: ClientMessage 
   if (!moved) return ActionCode.Invalid
   core.setInventory(player, moved.own)
   core.setItems(piece, moved.container)
+  if (piece.piece === PieceKind.ToolCupboard) {
+    settleUnpaidUpkeep(core, piece)
+    syncAllClaims(core)
+  }
   if (piece.piece === PieceKind.ScrapCrate && isEmpty(moved.container)) {
     piece.extra = { ...piece.extra, refillAt: core.worldMs + SCRAP_CRATE_REFILL_MS }
   }

@@ -102,10 +102,26 @@ describe('encastres', () => {
     expect(s.code(Floor, midLeft, UP)).toBe(ActionCode.Occupied)
     expect(s.code(Floor, floor, BACK)).toBe(ActionCode.Occupied)
     expect(s.code(Stairs, middle, STAIRS + 1)).toBe(ActionCode.Occupied)
+    // Dos escaleras enfrentadas en el mismo cimiento (sockets 4 y 6): Occupied.
+    expect(s.code(Stairs, middle, STAIRS + 2)).toBe(ActionCode.Occupied)
     s.remove(stairs)
     // Heredó el giro del marco, que mira a +z: su lado de atrás es el del medio.
     s.build(Floor, entryFloor, BACK)
     expect(s.code(Stairs, middle, STAIRS)).toBe(ActionCode.Occupied)
+  })
+
+  test('dos techos enfrentados en la misma celda dan Occupied; dos techos a dos aguas en celdas vecinas valen', () => {
+    const s = site()
+    const f1 = s.build(Foundation, 0, 0)
+    const wFront = s.build(Wall, f1, FRONT)
+    const wBack = s.build(Wall, f1, BACK)
+    s.build(Roof, wFront, UP)
+    // Desde la pared opuesta hacia la misma celda: cruzado -> Occupied.
+    expect(s.code(Roof, wBack, UP)).toBe(ActionCode.Occupied)
+    // En la celda de al lado (a dos aguas, tocando cumbrera): válido.
+    const f2 = s.build(Foundation, f1, BACK)
+    const wFar = s.build(Wall, f2, BACK)
+    expect(s.code(Roof, wFar, UP)).toBe(ActionCode.Ok)
   })
 
   test('el piso va sobre una pared entera o dos medias; el techo, también sobre una media', () => {

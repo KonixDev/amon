@@ -138,6 +138,7 @@ function strike(core: Core, attacker: Player, item: ItemId, distance: number): A
       const damage = breakable ? computePieceDamage(item, piece.tier, core.random()) : 0
       if (!piece || damage === 0) return ActionCode.Ok
       piece.hp = Math.max(0, piece.hp - damage)
+      piece.extra = { ...piece.extra, damagedAt: core.worldMs }
       if (piece.hp === 0) core.removePiece(piece.id)
       else core.updatePiece(piece)
       return ActionCode.Ok
@@ -160,15 +161,27 @@ export function hurt(
 ): void {
   if (victim.dead) return
   const damage = Math.min(255, computeDamage(item, zone, distance))
+  hurtDirect(core, victim, damage, attacker.state, attacker.id, attacker.name, item, distance, attacker, zone)
+}
+
+/** Daño directo (combate, cerradura, explosivos): descuenta vida y resuelve muerte si llega a 0. */
+export function hurtDirect(
+  core: Core, victim: Player, rawDamage: number, from: { x: number; z: number },
+  killerId: number, killerName: string, item: ItemId, distance: number,
+  attacker?: Player, zone?: HitZone,
+): void {
+  if (victim.dead) return
+  const damage = Math.min(255, Math.max(0, Math.round(rawDamage)))
+  if (damage === 0) return
   victim.hp = Math.max(0, victim.hp - damage)
   victim.healAt = null
-  const dx = attacker.state.x - victim.state.x
-  const dz = attacker.state.z - victim.state.z
+  const dx = from.x - victim.state.x
+  const dz = from.z - victim.state.z
   core.send(victim, { type: 'Hurt', damage, fromYaw: Math.atan2(-dx, -dz) })
-  core.send(attacker, { type: 'HitConfirm', zone, damage, killed: victim.hp === 0 })
+  if (attacker && zone !== undefined) core.send(attacker, { type: 'HitConfirm', zone, damage, killed: victim.hp === 0 })
   if (victim.hp > 0) return
-  core.send(victim, { type: 'Death', killerId: attacker.id, killerName: attacker.name, item, distance })
-  core.broadcast({ type: 'KillFeed', killer: attacker.name, victim: victim.name, item })
+  core.send(victim, { type: 'Death', killerId, killerName, item, distance })
+  core.broadcast({ type: 'KillFeed', killer: killerName, victim: victim.name, item })
   die(core, victim)
 }
 

@@ -13,6 +13,7 @@ const LOOK: Record<ImpactKind, { color: number; count: number; speed: number; li
   [ImpactKind.Stone]: { color: 0x9a978f, count: 16, speed: 3, life: 0.55 },
   [ImpactKind.Metal]: { color: 0xffc46b, count: 14, speed: 4.5, life: 0.3 },
   [ImpactKind.Flesh]: { color: 0x7a1512, count: 14, speed: 1.9, life: 0.5 },
+  [ImpactKind.Explosion]: { color: 0xff7a2b, count: 36, speed: 6, life: 0.9 },
 }
 
 export function glowTexture(): Texture {
