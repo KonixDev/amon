@@ -159,7 +159,8 @@ const FIRST_WOOD = 70
 function placementOf(bot: Bot, request: PlacementRequest): ReturnType<typeof validatePlacement> {
   return validatePlacement(request, {
     world: bot.world, builder: bot.state, inventory: bot.inventory,
-    piece: (id) => bot.world.pieces.get(id) ?? null,
+    piece: (id) => bot.world.pieces.get(id) ?? null, structures: bot.world.structures,
+    forEachPiece: (x, z, reach, cb) => { bot.world.forEachPiece(x, z, reach, cb) },
     forEachPlayer: (cb) => {
       cb(bot.state)
       for (const { x, y, z, flags } of bot.players.values()) {

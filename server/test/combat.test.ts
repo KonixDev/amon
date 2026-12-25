@@ -96,8 +96,10 @@ describe('disparos', () => {
     shootAt(a, b)
     h.run(200)
     expect(b.player.hp).toBe(100)
-    expect(h.game.core.pieces.get(id)?.hp).toBe(246)
-    expect(b.last('BuildUpdate')).toMatchObject({ id, hp: 246 })
+    // 35 × 0,1 = 3,5: la mitad que sobra se sortea.
+    const hp = h.game.core.pieces.get(id)!.hp
+    expect([246, 247]).toContain(hp)
+    expect(b.last('BuildUpdate')).toMatchObject({ id, hp })
   })
 
   test('shotId: solo vale el que sigue, y avanza aunque el tiro se rechace', () => {
@@ -201,7 +203,7 @@ describe('golpes', () => {
     const { h, a, b } = duel()
     a.select(HATCHET)
     const { x, y, z } = a.player.state
-    const id = wall(h, x, z - 1.5, y, 20)
+    const id = wall(h, x, z - 1.5, y, 14)
     for (let i = 0; i < 2; i++) {
       a.say('Swing', { yaw: 0, pitch: 0, time: 0 })
       h.run(1000)
@@ -459,19 +461,42 @@ describe('construir', () => {
     expect(countItem(a.player.inventory, ItemId.Wood)).toBe(1000)
   })
 
-  test('las piezas de la etapa 2 todavía no encastran y no cuestan nada', () => {
-    const { h, a } = duel()
+  test('se pone en ramas; de un piso que se queda sin pared no queda nada, y todos se enteran', () => {
+    const { h, a, b } = duel()
     a.select(PLAN)
     place(a, PieceKind.Foundation, 0, 0, -4)
     h.run(TICK)
     const [base] = a.last('BuildAdd').pieces
-    a.clear()
-    const before = a.player.inventory
-    place(a, PieceKind.DoorFrame, base.id, 0, 0)
-    place(a, PieceKind.ToolCupboard, base.id, FREE_SOCKET, 0)
-    place(a, PieceKind.Recycler, 0, FREE_SOCKET, 0)
+    expect(base).toMatchObject({ tier: Tier.Twig, hp: 10 })
+    place(a, PieceKind.DoorFrame, base.id, 2, 0)
     h.run(TICK)
-    expect(a.codes()).toEqual([ActionCode.NoSnap, ActionCode.NoSnap, ActionCode.NoSnap])
+    const [frame] = a.last('BuildAdd').pieces
+    place(a, PieceKind.Door, frame.id, 6, 0)
+    place(a, PieceKind.Floor, frame.id, 4, 0)
+    h.run(TICK)
+    expect(a.codes()).toEqual([ActionCode.Ok, ActionCode.Ok, ActionCode.Ok, ActionCode.Ok])
+    const [door, floor] = a.all('BuildAdd').slice(-2).map((m) => m.pieces[0])
+    expect(door).toMatchObject({ tier: Tier.Wood, hp: 200 })
+    // Una bala de pistola rompe una pieza de ramas: el marco, y con él la puerta y el piso.
+    a.clear()
+    a.select(PISTOL)
+    h.run(1000)
+    const { x, y, z } = a.eyes
+    a.fireAt(frame.pos.x + 1, frame.pos.y + 1.5, frame.pos.z, { x, y, z })
+    h.run(200)
+    expect([...h.game.core.pieces.keys()]).toEqual([base.id])
+    for (const c of [a, b]) expect(c.all('BuildRemove').map((m) => m.id).sort()).toEqual([frame.id, door.id, floor.id].sort())
+    expect([...h.game.core.dirtyPieces.removed].sort()).toEqual([frame.id, door.id, floor.id].sort())
+  })
+
+  test('con el plano en la mano no se ponen objetos ni cosas del mundo, y no cuestan nada', () => {
+    const { h, a } = duel()
+    a.select(PLAN)
+    const before = a.player.inventory
+    place(a, PieceKind.ToolCupboard, 0, FREE_SOCKET, -3)
+    place(a, PieceKind.Recycler, 0, FREE_SOCKET, -3)
+    h.run(TICK)
+    expect(a.codes()).toEqual([ActionCode.Invalid, ActionCode.Invalid])
     expect(a.player.inventory).toBe(before)
   })
 })

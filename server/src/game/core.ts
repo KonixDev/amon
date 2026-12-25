@@ -1,7 +1,8 @@
 /** Estado del mundo y formas de avisarlo. Las reglas (combate, recursos, construcción) trabajan sobre esto. */
 import { RADIUS_BUILDINGS, RADIUS_ENTITIES } from '@amon/shared/config'
+import { Structures } from '@amon/shared/game'
 import type { Inventory, KitName } from '@amon/shared/game'
-import { ChatKind, EntityKind, encodeServer } from '@amon/shared/protocol'
+import { ChatKind, EntityKind, PieceKind, encodeServer } from '@amon/shared/protocol'
 import type { BuildPiece, ServerMessage } from '@amon/shared/protocol'
 import type { World } from '@amon/shared/worldgen'
 import type { SavedResource } from '../store.ts'
@@ -58,6 +59,8 @@ export class Core {
   readonly projectiles = new Set<Projectile>()
   readonly pieces = new Map<number, BuildPiece>()
   readonly pieceGrid = new Grid<BuildPiece>(64)
+  /** Qué sostiene a cada pieza. */
+  readonly structures = new Structures()
   readonly resources = new Map<number, SavedResource>()
   readonly resourceGrid = new Grid<SavedResource>(64)
 
@@ -153,6 +156,7 @@ export class Core {
     this.pieces.set(piece.id, piece)
     this.pieceGrid.place(piece.id, piece, piece.pos.x, piece.pos.z)
     this.terrain.addPiece(piece)
+    this.structures.add(piece)
     for (const player of this.players.values()) {
       if (!player.session || !within(player, piece.pos.x, piece.pos.z, RADIUS_BUILDINGS)) continue
       player.session.pieces.add(piece.id)
@@ -160,12 +164,22 @@ export class Core {
     }
   }
 
-  updatePiece({ id, hp, tier, state }: BuildPiece): void {
+  updatePiece(piece: BuildPiece): void {
+    const { id, hp, tier, state } = piece
+    if (piece.piece === PieceKind.Door) this.terrain.addPiece(piece)
     this.dirtyPieces.change(id)
     this.tellPiece(id, { type: 'BuildUpdate', id, hp, tier, state })
   }
 
+  /** Saca una pieza y todo lo que se sostenía en ella. */
   removePiece(id: number): void {
+    const fallen = this.structures.remove([id])
+    this.structures.remove(fallen)
+    this.dropPiece(id)
+    for (const other of fallen) this.dropPiece(other)
+  }
+
+  private dropPiece(id: number): void {
     this.pieces.delete(id)
     this.pieceGrid.remove(id)
     this.terrain.removePiece(id)

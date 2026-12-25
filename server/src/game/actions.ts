@@ -1,6 +1,6 @@
 /** Lo que un jugador hace con sus cosas: construir, curarse, juntar bolsas, reaparecer. */
 import {
-  BANDAGE_HEAL, BANDAGE_USE_MS, INTERACT_RANGE, MAX_HP, buildTierOf, createFireState, createStarterInventory,
+  BANDAGE_HEAL, BANDAGE_USE_MS, INTERACT_RANGE, MAX_HP, PIECES, buildTierOf, createFireState, createStarterInventory,
   isEmpty, payFor, pieceMaxHp, takeItem, transferAll, validatePlacement,
 } from '@amon/shared/game'
 import type { Placement } from '@amon/shared/game'
@@ -15,10 +15,11 @@ import type { Player } from './entities.ts'
 
 /** Se valida y se cobra en el mismo paso: no hay instante con pieza y sin pago, ni al revés. */
 export function build(core: Core, player: Player, message: ClientMessage & { type: 'Build' }): ActionCode {
-  if (player.fire.item !== ItemId.BuildingPlan) return ActionCode.Invalid
+  if (player.fire.item !== ItemId.BuildingPlan || PIECES[message.piece].group !== 'structure') return ActionCode.Invalid
   const placement: Placement = validatePlacement(message, {
     world: core.terrain, builder: player.state, inventory: player.inventory,
-    piece: (id) => core.pieces.get(id) ?? null,
+    piece: (id) => core.pieces.get(id) ?? null, structures: core.structures,
+    forEachPiece: (x, z, reach, cb) => { core.pieceGrid.forEachNear(x, z, reach, cb) },
     forEachPlayer: (cb) => {
       for (const other of core.players.values()) if (!other.dead) cb(other.state)
     },

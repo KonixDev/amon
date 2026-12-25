@@ -6,7 +6,8 @@ import {
 import type { Collider, PlayerState } from '../src/sim/index.ts'
 import { createWorld, findSpawn, generateSector, groundFromHeights, waterLevelAt } from '../src/worldgen/index.ts'
 import type { SectorData } from '../src/worldgen/index.ts'
-import { DT, box, cylinder, makeWorld, standing, walk } from './sim-world.ts'
+import { flatDistanceTo } from '../src/game/index.ts'
+import { DT, box, cylinder, makeWorld, prism, standing, walk } from './sim-world.ts'
 
 const { Forward, Back, Left, Right, Jump, Run, Crouch, Aim } = Button
 const LEFT_90 = Math.PI / 2
@@ -365,7 +366,9 @@ test('ruinas al azar: 150.000 pasos sin quedar adentro de nada, bajo tierra ni s
   const random = lcg(5)
   const r = (from: number, to: number): number => from + ((random() / 16777216) * (to - from))
   for (let n = 0; n < 100; n++) {
-    const colliders: Collider[] = Array.from({ length: 25 }, () => r(0, 1) < 0.6
+    const colliders: Collider[] = Array.from({ length: 25 }, () => r(0, 1) < 0.2
+      ? prism(r(-6, 6), r(0, 3), r(-6, 6), r(0.2, 1), r(0.05, 1.55), r(0, 6.3))
+      : r(0, 1) < 0.6
       ? box(r(-6, 6), r(0, 3), r(-6, 6), r(0.1, 1.6), r(0.05, 1.55), r(0, 1) < 0.5 ? 0.1 : r(0.1, 1.6), r(0, 6.3))
       : cylinder(r(-6, 6), r(-1, 1), r(-6, 6), r(0.2, 1.2), r(0.3, 3.3)))
     const steep = r(0, 0.8)
@@ -374,12 +377,13 @@ test('ruinas al azar: 150.000 pasos sin quedar adentro de nada, bajo tierra ni s
     const inside = (s: PlayerState): number => {
       let worst = 0
       for (const c of colliders) {
-        const bottom = c.kind === 'box' ? c.y - c.hy : c.y
-        const top = c.kind === 'box' ? c.y + c.hy : c.y + c.height
+        const bottom = c.kind === 'cylinder' ? c.y : c.y - c.hy
+        const top = c.kind === 'cylinder' ? c.y + c.height : c.y + c.hy
         if (bottom >= s.y + (s.crouching ? 1.2 : 1.8) - 0.02 || top <= s.y + 0.451) continue
         const dx = s.x - c.x
         const dz = s.z - c.z
         if (c.kind === 'cylinder') worst = Math.max(worst, c.radius + 0.35 - Math.hypot(dx, dz))
+        else if (c.kind === 'prism') worst = Math.max(worst, 0.35 - flatDistanceTo(c, s.x, s.z))
         else {
           const lx = Math.abs(dx * Math.cos(c.yaw) - dz * Math.sin(c.yaw)) - c.hx
           const lz = Math.abs(dx * Math.sin(c.yaw) + dz * Math.cos(c.yaw)) - c.hz
@@ -493,3 +497,33 @@ function lcg(seed: number): () => number {
     return state >>> 8
   }
 }
+
+describe('prisma triangular', () => {
+  // Lado de 3 m: el lado 0 queda en z = -0,866 y la punta en z = 1,732.
+  const INNER = Math.sqrt(3) / 2
+
+  test('los tres lados frenan a 0,35 m y la punta deja pasar por al lado', () => {
+    const world = makeWorld(() => 0, [prism(0, 1, 0, INNER, 1)])
+    for (let i = 0; i < 3; i++) {
+      // Desde afuera, derecho al medio de cada lado.
+      const angle = (i * Math.PI * 2) / 3
+      const s = standing(world, -Math.sin(angle) * 4, -Math.cos(angle) * 4)
+      walk(world, s, Forward | Run, angle + Math.PI, 60)
+      expect(Math.hypot(s.x, s.z)).toBeCloseTo(INNER + 0.35, 2)
+    }
+    const s = standing(world, 1, 5)
+    walk(world, s, Forward | Run, 0, 60)
+    expect(s.z).toBeLessThan(5)
+    expect(s.x).toBeGreaterThan(1)
+    const past = standing(world, 1.9, 5)
+    walk(world, past, Forward | Run, 0, 60)
+    expect(past.x).toBeCloseTo(1.9, 5)
+  })
+
+  test('bajo se sube caminando y arriba se está parado', () => {
+    const world = makeWorld(() => 0, [prism(0, 0.15, 0, INNER, 0.15, 0.7)])
+    const s = standing(world, 0, 4)
+    walk(world, s, Forward, 0, 38)
+    expect([Math.abs(s.z) < 0.5, s.y, s.grounded]).toEqual([true, Math.fround(0.3), true])
+  })
+})

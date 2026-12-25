@@ -5,7 +5,7 @@ import {
 import type { BufferGeometry, Object3D } from 'three'
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
-import { PIECES } from '@amon/shared/game'
+import { pieceColliders } from '@amon/shared/game'
 import { ItemId, PieceKind } from '@amon/shared/protocol'
 
 export interface PlayerModel { scene: Object3D; clips: Map<string, AnimationClip> }
@@ -97,10 +97,13 @@ export async function loadEntityModels(): Promise<Models> {
   }
 }
 
-/** Pieza sin modelo: una caja con sus medidas. */
+/** Pieza sin modelo: sus formas de choque. */
 export function genericPiece(piece: PieceKind): Object3D {
-  const { hx, hy, hz, centerX, centerY, centerZ } = PIECES[piece]
-  return group(part(new BoxGeometry(hx * 2, hy * 2, hz * 2), standard(0x7d7568), centerX, centerY, centerZ))
+  const material = standard(0x7d7568)
+  return group(...pieceColliders({ id: 0, piece, pos: { x: 0, y: 0, z: 0 }, yaw: 0 }).map((c) => c.kind === 'box'
+    ? part(new BoxGeometry(c.hx * 2, c.hy * 2, c.hz * 2), material, c.x, c.y, c.z)
+    // Un cilindro de tres caras arranca con una punta en +z, como el prisma.
+    : part(new CylinderGeometry(c.inner * 2, c.inner * 2, c.hy * 2, 3), material, c.x, c.y, c.z)))
 }
 
 /** Lo que se tiene en la mano. Sin modelo propio, un paquete chico; `null` con la mano vacía. */

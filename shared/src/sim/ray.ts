@@ -1,6 +1,7 @@
 /** Rayos contra terreno, árboles, rocas, piezas y jugadores. No asignan memoria. */
 import { HitZone } from '../protocol/enums.ts'
 import { playerHeight } from './player.ts'
+import { PRISM_NX, PRISM_NZ } from './types.ts'
 import type { Collider, CollisionWorld } from './types.ts'
 
 /** Segmento desde `o`, con dirección unitaria `d` y largo `max`. */
@@ -20,7 +21,7 @@ export interface Ray {
  */
 export interface RayHit {
   kind: 'none' | 'terrain' | 'cylinder' | 'box' | 'player'
-  /** `resourceId` en `cylinder`, id de pieza en `box`; en `player`, el que pasó quien llama. */
+  /** `resourceId` en `cylinder`; id de pieza en `box`, que vale también para los prismas; en `player`, el que pasó quien llama. */
   id: number
   /** Solo en `player`. */
   zone: HitZone
@@ -105,13 +106,15 @@ let anyHit = false
 function testCollider(c: Collider): void {
   const found = c.kind === 'cylinder'
     ? rayCylinder(currentRay, c.x, c.y, c.z, c.radius, c.height, currentHit.distance)
-    : rayBox(currentRay, c.x, c.y, c.z, c.yaw, c.hx, c.hy, c.hz, currentHit.distance)
+    : c.kind === 'prism'
+      ? rayPrism(currentRay, c.x, c.y, c.z, c.yaw, c.inner, c.hy, currentHit.distance)
+      : rayBox(currentRay, c.x, c.y, c.z, c.yaw, c.hx, c.hy, c.hz, currentHit.distance)
   if (found < 0) return
-  record(currentHit, currentRay, c.kind, c.id, found, hitNx, hitNy, hitNz)
+  record(currentHit, currentRay, c.kind === 'cylinder' ? 'cylinder' : 'box', c.id, found, hitNx, hitNy, hitNz)
   anyHit = true
 }
 
-/** Primer choque contra terreno, cilindros y cajas. Devuelve si mejoró `hit`. */
+/** Primer choque contra terreno, cilindros, cajas y prismas. Devuelve si mejoró `hit`. */
 export function raycastWorld(world: CollisionWorld, ray: Ray, hit: RayHit): boolean {
   currentRay = ray
   currentHit = hit
@@ -253,6 +256,50 @@ function rayBox(
   const lz = axis === 2 ? (dz > 0 ? -1 : 1) : 0
   hitNx = lx * cos + lz * sin
   hitNy = axis === 1 ? (ray.dy > 0 ? -1 : 1) : 0
+  hitNz = lz * cos - lx * sin
+  return t
+}
+
+/** Distancia al prisma triangular (centro en `y`) o -1. Deja la normal en `hitN*`. */
+function rayPrism(
+  ray: Ray, x: number, y: number, z: number, yaw: number, inner: number, hy: number, before: number,
+): number {
+  const cos = Math.cos(yaw)
+  const sin = Math.sin(yaw)
+  const wx = ray.ox - x
+  const wz = ray.oz - z
+  const px = wx * cos - wz * sin
+  const pz = wx * sin + wz * cos
+  const dx = ray.dx * cos - ray.dz * sin
+  const dz = ray.dx * sin + ray.dz * cos
+  let near = -Infinity
+  let far = Infinity
+  let face = 0
+  // Tres lados y las dos tapas: cada cara deja pasar el rayo solo de un lado.
+  for (let k = 0; k < 5; k++) {
+    const up = k === 3 ? 1 : k === 4 ? -1 : 0
+    const nx = k < 3 ? PRISM_NX[k] : 0
+    const nz = k < 3 ? PRISM_NZ[k] : 0
+    const out = px * nx + (ray.oy - y) * up + pz * nz - (k < 3 ? inner : hy)
+    const speed = dx * nx + ray.dy * up + dz * nz
+    if (Math.abs(speed) < 1e-12) {
+      if (out > 0) return -1
+      continue
+    }
+    const t = -out / speed
+    if (speed > 0) far = Math.min(far, t)
+    else if (t > near) {
+      near = t
+      face = k
+    }
+  }
+  if (near > far || far < 0) return -1
+  const t = Math.max(0, near)
+  if (t > ray.max || t >= before) return -1
+  const lx = face < 3 ? PRISM_NX[face] : 0
+  const lz = face < 3 ? PRISM_NZ[face] : 0
+  hitNx = lx * cos + lz * sin
+  hitNy = face === 3 ? 1 : face === 4 ? -1 : 0
   hitNz = lz * cos - lx * sin
   return t
 }

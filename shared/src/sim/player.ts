@@ -1,5 +1,6 @@
 /** Movimiento del jugador. Lo corren igual el servidor (que manda) y el cliente (que predice). */
 import { Button, PlayerFlag } from '../protocol/enums.ts'
+import { PRISM_NX, PRISM_NZ } from './types.ts'
 import type { Collider, CollisionWorld } from './types.ts'
 
 export const PLAYER_RADIUS = 0.35
@@ -103,7 +104,10 @@ export function restorePlayer(
   state.inWater = (self.flags & PlayerFlag.InWater) !== 0
 }
 
-// Copia de los colliders cercanos, de a FIELDS números: se reutiliza en cada paso.
+// Copia de los colliders cercanos, de a FIELDS números: se reutiliza en cada paso. En vez de un radio,
+// la caja lleva IS_BOX y el prisma IS_PRISM, con la distancia a sus lados en HX.
+const IS_BOX = -1
+const IS_PRISM = -2
 const FIELDS = 9
 const [CX, CZ, BOTTOM, TOP, RADIUS, COS, SIN, HX, HZ] = [0, 1, 2, 3, 4, 5, 6, 7, 8]
 let near = new Float64Array(FIELDS * 64)
@@ -113,7 +117,8 @@ let areaZ = 0
 let areaReach = 0
 
 function collect(c: Collider): void {
-  const extent = c.kind === 'cylinder' ? c.radius : Math.sqrt(c.hx * c.hx + c.hz * c.hz)
+  if (c.kind === 'box' && c.passable) return
+  const extent = c.kind === 'cylinder' ? c.radius : c.kind === 'prism' ? c.inner * 2 : Math.sqrt(c.hx * c.hx + c.hz * c.hz)
   const dx = c.x - areaX
   const dz = c.z - areaZ
   const reach = areaReach + extent
@@ -134,11 +139,11 @@ function collect(c: Collider): void {
   } else {
     near[o++] = c.y - c.hy
     near[o++] = c.y + c.hy
-    near[o++] = -1
+    near[o++] = c.kind === 'prism' ? IS_PRISM : IS_BOX
     near[o++] = Math.cos(c.yaw)
     near[o++] = Math.sin(c.yaw)
-    near[o++] = c.hx
-    near[o] = c.hz
+    near[o++] = c.kind === 'prism' ? c.inner : c.hx
+    near[o] = c.kind === 'prism' ? 0 : c.hz
   }
 }
 
@@ -166,6 +171,7 @@ function penetration(o: number, x: number, z: number): number {
   const hz = near[o + HZ]
   const lx = dx * cos - dz * sin
   const lz = dx * sin + dz * cos
+  if (radius === IS_PRISM) return prismPenetration(lx, lz, hx, cos, sin)
   const ex = lx - Math.max(-hx, Math.min(hx, lx))
   const ez = lz - Math.max(-hz, Math.min(hz, lz))
   let nx: number
@@ -187,6 +193,41 @@ function penetration(o: number, x: number, z: number): number {
     nz = lz < 0 ? -1 : 1
     depth = hz - Math.abs(lz) + PLAYER_RADIUS
   }
+  normalX = nx * cos + nz * sin
+  normalZ = nz * cos - nx * sin
+  return depth
+}
+
+/** Lo mismo contra un triángulo; `lx, lz` es el centro del círculo en los ejes del prisma. */
+function prismPenetration(lx: number, lz: number, inner: number, cos: number, sin: number): number {
+  const half = inner * Math.sqrt(3)
+  let nx = 0
+  let nz = 0
+  let side = -Infinity
+  let closest = Infinity
+  for (let i = 0; i < 3; i++) {
+    const ax = PRISM_NX[i]
+    const az = PRISM_NZ[i]
+    const out = lx * ax + lz * az - inner
+    if (out <= 0) {
+      // Adentro de los tres, sale por el lado que tiene más cerca.
+      if (closest === Infinity && out > side) {
+        side = out
+        nx = ax
+        nz = az
+      }
+      continue
+    }
+    const along = lz * ax - lx * az
+    const over = along - Math.max(-half, Math.min(half, along))
+    const d = Math.sqrt(out * out + over * over)
+    if (d >= closest) continue
+    closest = d
+    nx = (ax * out - az * over) / d
+    nz = (az * out + ax * over) / d
+  }
+  const depth = PLAYER_RADIUS - (closest === Infinity ? side : closest)
+  if (depth <= 0) return 0
   normalX = nx * cos + nz * sin
   normalZ = nz * cos - nx * sin
   return depth

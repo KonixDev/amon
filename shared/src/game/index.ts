@@ -11,5 +11,8 @@ export * from './fireControl.ts'
 
 // Piezas
 export * from './pieces.ts'
+export * from './pieceShapes.ts'
+export * from './stability.ts'
 export * from './building.ts'
 export * from './pieceDamage.ts'
+export * from './claims.ts'

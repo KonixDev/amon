@@ -1,9 +1,10 @@
 /** El mundo que ve la simulación: sectores generados a pedido, recursos agotados y piezas construidas. */
 import { SECTOR_SIZE } from '@amon/shared/config'
-import { placedCollider } from '@amon/shared/game'
+import { PIECE_REACH, pieceColliders } from '@amon/shared/game'
+import type { PieceCollider } from '@amon/shared/game'
 import type { BuildPiece } from '@amon/shared/protocol'
 import { propColliderAt } from '@amon/shared/sim'
-import type { BoxCollider, Collider, CollisionWorld, CylinderCollider } from '@amon/shared/sim'
+import type { Collider, CollisionWorld, CylinderCollider } from '@amon/shared/sim'
 import { PropKind, generateSector, groundFromHeights, waterLevelAt } from '@amon/shared/worldgen'
 import type { PropArrays, World } from '@amon/shared/worldgen'
 import { Grid } from './grid.ts'
@@ -16,8 +17,6 @@ const MAX_SECTORS = 2600
 /** Dentro de un sector los colliders se buscan por cuadros de 8 m. */
 const BIN = 8
 const BINS = SECTOR_SIZE / BIN
-/** Media diagonal de la pieza más grande, con aire. */
-const PIECE_REACH = 2.5
 
 interface Sector {
   heights: Float32Array
@@ -43,7 +42,8 @@ export class Terrain implements CollisionWorld {
   private readonly perSide: number
   /** Orden de uso: el primero es el que hace más que nadie toca. */
   private readonly sectors = new Map<number, Sector>()
-  private readonly boxes = new Grid<BoxCollider>(16)
+  /** Las formas de cada pieza, por su `pos`. */
+  private readonly built = new Grid<readonly PieceCollider[]>(16)
   private readonly wanted = new Map<number, number>()
   /** El collider más ancho cargado: cuánto hay que agrandar la búsqueda. */
   private maxReach = 0
@@ -96,7 +96,9 @@ export class Terrain implements CollisionWorld {
   }
 
   forEachCollider(minX: number, minZ: number, maxX: number, maxZ: number, cb: (c: Collider) => void): void {
-    this.boxes.forEachIn(minX - PIECE_REACH, minZ - PIECE_REACH, maxX + PIECE_REACH, maxZ + PIECE_REACH, cb)
+    this.built.forEachIn(minX - PIECE_REACH, minZ - PIECE_REACH, maxX + PIECE_REACH, maxZ + PIECE_REACH, (shapes) => {
+      for (const shape of shapes) cb(shape)
+    })
     const half = this.size / 2
     const reach = this.maxReach
     const bx0 = Math.max(0, Math.floor((minX - reach + half) / BIN))
@@ -116,12 +118,14 @@ export class Terrain implements CollisionWorld {
     }
   }
 
+  /** También cuando cambia de forma (una puerta que se abre). */
   addPiece(piece: BuildPiece): void {
-    this.boxes.place(piece.id, placedCollider(piece), piece.pos.x, piece.pos.z)
+    this.built.remove(piece.id)
+    this.built.place(piece.id, pieceColliders(piece), piece.pos.x, piece.pos.z)
   }
 
   removePiece(id: number): void {
-    this.boxes.remove(id)
+    this.built.remove(id)
   }
 
   /** Objeto natural por id, o `null` si no existe o su sector no está cargado. */

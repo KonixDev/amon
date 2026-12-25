@@ -133,7 +133,7 @@ function strike(core: Core, attacker: Player, item: ItemId, distance: number): A
     case 'box': {
       impact(core, ImpactKind.Wood, at)
       const piece = core.pieces.get(hit.id)
-      const damage = piece ? computePieceDamage(item, piece.tier) : 0
+      const damage = piece ? computePieceDamage(item, piece.tier, core.random()) : 0
       if (!piece || damage === 0) return ActionCode.Ok
       piece.hp = Math.max(0, piece.hp - damage)
       if (piece.hp === 0) core.removePiece(piece.id)

@@ -107,6 +107,6 @@ test('todo objeto y toda pieza se dibujan, con modelo o con el genérico', () =>
   for (const piece of Object.values(PieceKind)) {
     const { hx, hy, hz } = PIECES[piece]
     const size = new Box3().setFromObject(genericPiece(piece)).getSize(new Vector3())
-    expect(size.distanceTo(new Vector3(hx * 2, hy * 2, hz * 2))).toBeLessThan(1e-6)
+    expect(size.distanceTo(new Vector3(hx * 2, hy * 2, hz * 2))).toBeLessThan(0.01)
   }
 })

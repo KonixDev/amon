@@ -594,7 +594,8 @@ export class GameSession {
     const eye = { x: state.x, y: state.y + eyeHeight(state), z: state.z, yaw: this.controls.yaw, pitch: this.controls.pitch }
     this.preview = previewPlacement(this.piece, eye, this.turn, near, {
       world: this.world, builder: state, inventory: this.inventory,
-      piece: (id) => this.world.piece(id),
+      piece: (id) => this.world.piece(id), structures: this.world.structures,
+      forEachPiece: (x, z, reach, cb) => { this.world.forEachPiece(x, z, reach, cb) },
       forEachPlayer: (cb: (player: Occupant) => void) => {
         cb(state)
         for (const { pose, seen } of this.remotes.values()) {

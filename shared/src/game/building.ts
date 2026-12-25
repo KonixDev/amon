@@ -2,15 +2,24 @@
  * Encastre y reglas para construir. `validatePlacement` no nombra ninguna pieza: las medidas, los
  * encastres y los costos están en `pieces.ts`.
  */
-import { ActionCode } from '../protocol/enums.ts'
-import type { PieceKind, Tier } from '../protocol/enums.ts'
+import { ActionCode, PieceKind } from '../protocol/enums.ts'
+import type { Tier } from '../protocol/enums.ts'
 import type { BuildPiece } from '../protocol/messages.ts'
+import { FREE_SOCKET } from '../protocol/messages.ts'
 import { PLAYER_RADIUS, STEP_HEIGHT, playerHeight } from '../sim/player.ts'
-import type { BoxCollider, Collider, CollisionWorld } from '../sim/types.ts'
+import { createRay, createRayHit, raycastWorld, resetHit, setRayBetween } from '../sim/ray.ts'
+import type { BoxCollider, CollisionWorld } from '../sim/types.ts'
 import { countItem, takeItem } from './inventory.ts'
 import type { Inventory } from './inventory.ts'
-import { FLOOR_HEIGHT, PIECES, PIECE_SIZE, pieceCost } from './pieces.ts'
+import { EXPLOSIVES } from './pieceDamage.ts'
+import { FLOOR_HEIGHT, PIECES, PIECE_SIZE, VERTICALS, pieceCost } from './pieces.ts'
 import type { PieceDef, Transform } from './pieces.ts'
+import {
+  PIECE_REACH, distanceToPiece, flatDistanceTo, forEachPieceCollider, pieceColliders, pieceVolumes, shapesOverlap,
+} from './pieceShapes.ts'
+import type { PieceCollider, PlacedPiece } from './pieceShapes.ts'
+import { MIN_STABILITY } from './stability.ts'
+import type { Structures } from './stability.ts'
 
 /** Desnivel máximo del terreno bajo un cimiento. */
 export const MAX_FOUNDATION_DROP = 1.2
@@ -18,8 +27,22 @@ export const MAX_FOUNDATION_DROP = 1.2
 export const BUILD_RANGE = 6
 /** Dos piezas se pueden pisar hasta esto (las esquinas de dos paredes se pisan 0,1 m). */
 const OVERLAP = 0.12
+/**
+ * Lo que no se mira de cada punta de una pieza parada contra otra parada: en la esquina de un triángulo
+ * dos paredes se juntan a 60° o a 30° y ahí se meten una en la otra.
+ */
+const CORNER = 0.25
+/** Desnivel máximo del terreno bajo un objeto colocable. */
+export const MAX_PLACEABLE_DROP = 0.5
+/** Cuánto puede errarle `pos` a la superficie donde se apoya un objeto. */
+const SURFACE_SLACK = 0.3
+/** Un explosivo va pegado a la cara que tocó la mirada. */
+const FACE_SLACK = 0.02
 
-/** Lo que viaja en `Build`. En una pieza suelta (`targetId` 0) manda `pos` x/z y `yaw`; la altura sale del terreno. */
+/**
+ * Lo que viaja en `Build`. En una pieza suelta (`targetId` 0) manda `pos` x/z y `yaw`; la altura sale del
+ * terreno. Con `socket` = `FREE_SOCKET` un objeto se apoya en la superficie de `targetId` que está en `pos`.
+ */
 export interface PlacementRequest {
   piece: PieceKind
   targetId: number
@@ -36,14 +59,18 @@ export interface Occupant {
   crouching: boolean
 }
 
-/** Lo que hay que saber del mundo para validar. Cilindros = árboles y rocas; cajas = piezas. */
+/** Lo que hay que saber del mundo para validar. De `world` se usan el terreno, los árboles y las rocas. */
 export interface PlacementContext {
   world: CollisionWorld
   /** Pies del que construye. */
   builder: { x: number; y: number; z: number }
   inventory: Inventory
   /** Pieza por id, o `null` si no existe. */
-  piece(id: number): Pick<BuildPiece, 'piece' | 'pos' | 'yaw'> | null
+  piece(id: number): PlacedPiece | null
+  /** Toda pieza con `pos` a menos de `reach` en x y en z (puede sobrar alguna, no faltar). */
+  forEachPiece(x: number, z: number, reach: number, cb: (piece: PlacedPiece) => void): void
+  /** Las mismas piezas, con lo que sostiene a cada una. */
+  structures: Structures
   /** Todos los jugadores vivos cerca, incluido el que construye. */
   forEachPlayer(cb: (player: Occupant) => void): void
 }
@@ -84,7 +111,7 @@ export function nearestSocket(
   return best
 }
 
-/** Caja de choque de una pieza en ese lugar. */
+/** Caja que contiene a una pieza en ese lugar. Para chocar están las formas de `forEachPieceCollider`. */
 export function pieceCollider(piece: PieceKind, at: Transform, id: number): BoxCollider {
   const { hx, hy, hz, centerX, centerY, centerZ } = PIECES[piece]
   const cos = Math.cos(at.yaw)
@@ -95,7 +122,7 @@ export function pieceCollider(piece: PieceKind, at: Transform, id: number): BoxC
   }
 }
 
-/** Caja de choque de una pieza ya construida, como viaja en `BuildAdd`. */
+/** Caja que contiene a una pieza ya construida, como viaja en `BuildAdd`. */
 export function placedCollider(p: Pick<BuildPiece, 'id' | 'piece' | 'pos' | 'yaw'>): BoxCollider {
   return pieceCollider(p.piece, { x: p.pos.x, y: p.pos.y, z: p.pos.z, yaw: p.yaw }, p.id)
 }
@@ -117,34 +144,29 @@ export function payFor(inventory: Inventory, piece: PieceKind, tier?: Tier): Inv
 /**
  * ¿Se puede poner la pieza ahí? La llaman igual la vista previa y el servidor.
  * Gana el primer motivo de esta lista: `Invalid`, `NoSnap` (sin apoyo), `TooFar`, `Water`, `Slope`,
- * `Occupied` (otra pieza), `Obstructed` (árbol o roca), `PlayerInWay`, `NoResources`.
+ * `Occupied` (otra pieza), `Obstructed` (árbol o roca), `PlayerInWay`, `Unstable`, `NoResources`.
+ * De quién es la zona lo mira quien llama (`claimAt`).
  */
 export function validatePlacement(req: PlacementRequest, ctx: PlacementContext): Placement {
   const { pos } = req
   const def: PieceDef | undefined = PIECES[req.piece]
   if (!def || !Number.isFinite(pos.x + pos.y + pos.z + req.yaw)) return reject(ActionCode.Invalid, null)
 
-  let at: Transform | null
-  if (req.targetId === 0) {
-    if (!def.onTerrain) return reject(ActionCode.NoSnap, null)
-    at = rounded(pos.x, pos.y, pos.z, req.yaw)
-  } else {
-    const target = ctx.piece(req.targetId)
-    at = target && socketTransform(req.piece, target, req.socket)
-  }
+  const at = def.group === 'placeable' ? surfaceTransform(req, ctx) : snapTransform(req, def, ctx)
   if (!at) return reject(ActionCode.NoSnap, null)
 
   const limit = ctx.world.size / 2 - PIECE_SIZE
   if (Math.abs(at.x) > limit || Math.abs(at.z) > limit) return reject(ActionCode.Invalid, at)
 
   let terrain: ActionCode = ActionCode.Ok
-  if (def.onTerrain) {
+  if (def.onTerrain || req.targetId === 0) {
     const base = surveyTerrain(ctx.world, at, def)
     if (!base) return reject(ActionCode.Invalid, at)
-    if (req.targetId === 0) at.y = Math.fround(base.highest)
-    const drop = at.y - base.lowest
+    if (req.targetId === 0) at.y = Math.fround(def.onTerrain ? base.highest : base.center)
     if (base.wet) terrain = ActionCode.Water
-    else if (drop > MAX_FOUNDATION_DROP + 1e-3 || base.highest > at.y + FLOOR_HEIGHT) terrain = ActionCode.Slope
+    else if (!def.onTerrain) {
+      if (base.highest - base.lowest > MAX_PLACEABLE_DROP) terrain = ActionCode.Slope
+    } else if (at.y - base.lowest > MAX_FOUNDATION_DROP + 1e-3 || base.highest > at.y + FLOOR_HEIGHT) terrain = ActionCode.Slope
   }
 
   const { builder } = ctx
@@ -153,11 +175,65 @@ export function validatePlacement(req: PlacementRequest, ctx: PlacementContext):
   }
   if (terrain !== ActionCode.Ok) return reject(terrain, at)
 
-  const box = pieceCollider(req.piece, at, 0)
-  const obstacle = findObstacle(ctx, box, def.onTerrain)
+  const obstacle = findObstacle(ctx, req, at, def.onTerrain)
   if (obstacle !== ActionCode.Ok) return reject(obstacle, at)
+  if (ctx.structures.at(req.piece, at) < MIN_STABILITY) return reject(ActionCode.Unstable, at)
   if (!canAfford(ctx.inventory, req.piece)) return reject(ActionCode.NoResources, at)
   return { ok: true, transform: at }
+}
+
+/** Dónde queda una pieza de construcción: suelta sobre el terreno o en un encastre. */
+function snapTransform(req: PlacementRequest, def: PieceDef, ctx: PlacementContext): Transform | null {
+  const { piece, targetId, socket, pos } = req
+  if (targetId === 0) return def.onTerrain ? rounded(pos.x, pos.y, pos.z, req.yaw) : null
+  const target = ctx.piece(targetId)
+  if (!target) return null
+  // Un piso va a la altura de una pared entera: sobre una media sola, no.
+  const isFloor = piece === PieceKind.Floor || piece === PieceKind.FloorTri
+  if (isFloor && target.piece === PieceKind.HalfWall && !ctx.structures.restsOn(targetId, PieceKind.HalfWall)) return null
+  return socketTransform(piece, target, socket)
+}
+
+const ray = createRay()
+const hit = createRayHit()
+
+/** Altura de lo que haya bajo un punto, mirando de `y + up` a `y - down`, o `null` si no hay una cara plana. */
+function surfaceBelow(world: CollisionWorld, x: number, y: number, z: number, up: number, down: number): number | null {
+  resetHit(hit)
+  setRayBetween(ray, x, y + up, z, x, y - down, z)
+  return raycastWorld(world, ray, hit) && hit.kind === 'box' && hit.distance > 0 && hit.ny > 0.9 ? hit.y : null
+}
+
+/** Dónde queda un objeto: parado sobre el terreno o una pieza, o un explosivo pegado a cualquier cara. */
+function surfaceTransform(req: PlacementRequest, ctx: PlacementContext): Transform | null {
+  const { piece, targetId, pos } = req
+  if (req.socket !== FREE_SOCKET) return null
+  if (targetId === 0) return rounded(pos.x, pos.y, pos.z, req.yaw)
+  const target = ctx.piece(targetId)
+  if (!target || PIECES[target.piece].group === 'world') return null
+  if (EXPLOSIVES[piece]) {
+    const onFace = !EXPLOSIVES[target.piece] && distanceToPiece(target, pos.x, pos.y, pos.z) <= FACE_SLACK
+    return onFace ? rounded(pos.x, pos.y, pos.z, req.yaw) : null
+  }
+  // La puerta se mueve y los explosivos desaparecen.
+  if (target.piece === PieceKind.Door || EXPLOSIVES[target.piece]) return null
+  const colliders = pieceColliders(target)
+  const only: CollisionWorld = {
+    size: ctx.world.size, ground: () => null, water: () => null, forEachCollider: (_x0, _z0, _x1, _z1, cb) => { colliders.forEach(cb) },
+  }
+  const y = surfaceBelow(only, pos.x, pos.y, pos.z, SURFACE_SLACK, SURFACE_SLACK)
+  if (y === null) return null
+  const at = rounded(pos.x, y, pos.z, req.yaw)
+  // Las cuatro esquinas también tienen que quedar sobre algo a esa altura, sea o no la misma pieza.
+  const { hx, hz } = PIECES[piece]
+  const cos = Math.cos(at.yaw)
+  const sin = Math.sin(at.yaw)
+  for (const [lx, lz] of [[-hx, -hz], [hx, -hz], [hx, hz], [-hx, hz]]) {
+    const x = at.x + (lx * cos + lz * sin) * 0.8
+    const z = at.z + (lz * cos - lx * sin) * 0.8
+    if (surfaceBelow(ctx.world, x, y, z, 0.05, 0.05) === null) return null
+  }
+  return at
 }
 
 function reject(code: ActionCode, transform: Transform | null): Placement {
@@ -173,19 +249,20 @@ function rounded(x: number, y: number, z: number, yaw: number): Transform {
   }
 }
 
-/** Terreno en esquinas, medios de los lados y centro. `null` si falta el sector. */
+/** Terreno en esquinas, medios de los lados y centro de la caja que contiene a la pieza. `null` si falta el sector. */
 function surveyTerrain(
   world: CollisionWorld, at: Transform, def: PieceDef,
-): { lowest: number; highest: number; wet: boolean } | null {
+): { lowest: number; highest: number; center: number; wet: boolean } | null {
   const cos = Math.cos(at.yaw)
   const sin = Math.sin(at.yaw)
   let lowest = Infinity
   let highest = -Infinity
+  let center = 0
   let wet = false
   for (let i = -1; i <= 1; i++) {
     for (let k = -1; k <= 1; k++) {
-      const lx = i * def.hx
-      const lz = k * def.hz
+      const lx = def.centerX + i * def.hx
+      const lz = def.centerZ + k * def.hz
       const x = at.x + lx * cos + lz * sin
       const z = at.z + lz * cos - lx * sin
       const ground = world.ground(x, z)
@@ -194,62 +271,53 @@ function surveyTerrain(
       if (water !== null && water > ground) wet = true
       lowest = Math.min(lowest, ground)
       highest = Math.max(highest, ground)
+      if (i === 0 && k === 0) center = ground
     }
   }
-  return { lowest, highest, wet }
+  return { lowest, highest, center, wet }
+}
+
+/** Una pieza parada, sin las puntas que se meten en la de al lado. */
+function trimmed(c: PieceCollider): PieceCollider {
+  return c.kind === 'box' ? { ...c, hx: c.hx - CORNER } : c
 }
 
 /** Primero piezas, después árboles y rocas, después jugadores. */
-function findObstacle(ctx: PlacementContext, box: BoxCollider, onTerrain: boolean): ActionCode {
-  const top = box.y + box.hy
-  const bottom = box.y - box.hy
-  const reach = Math.hypot(box.hx, box.hz)
-  let piece = false
-  let prop = false
-  let player = false
-  ctx.world.forEachCollider(box.x - reach, box.z - reach, box.x + reach, box.z + reach, (c: Collider) => {
-    if (c.kind === 'box') piece ||= boxesOverlap(box, c)
-    // Una piedra que queda enterrada bajo el piso no molesta.
-    else if (c.y + c.height > (onTerrain ? top : bottom) && c.y < top) prop ||= circleDepth(box, c.x, c.z, c.radius) > 0
+function findObstacle(ctx: PlacementContext, req: PlacementRequest, at: Transform, onTerrain: boolean): ActionCode {
+  const { piece, targetId } = req
+  const placed: PlacedPiece = { id: 0, piece, pos: at, yaw: at.yaw }
+  const volumes = pieceVolumes(placed)
+  const vertical = VERTICALS.includes(piece)
+
+  let occupied = false
+  // Un explosivo va pegado a la pieza: nunca estorba.
+  if (!EXPLOSIVES[piece]) ctx.forEachPiece(at.x, at.z, PIECE_REACH * 2, (other) => {
+    // La puerta va adentro de su marco.
+    if (occupied || (piece === PieceKind.Door && other.id === targetId)) return
+    const both = vertical && VERTICALS.includes(other.piece)
+    for (const c of pieceVolumes(other)) {
+      occupied ||= volumes.some((v) => (both ? shapesOverlap(trimmed(v), trimmed(c), OVERLAP) : shapesOverlap(v, c, OVERLAP)))
+    }
   })
-  if (piece) return ActionCode.Occupied
-  if (prop) return ActionCode.Obstructed
+  if (occupied) return ActionCode.Occupied
+
+  let obstructed = false
+  ctx.world.forEachCollider(at.x - PIECE_REACH, at.z - PIECE_REACH, at.x + PIECE_REACH, at.z + PIECE_REACH, (c) => {
+    if (obstructed || c.kind !== 'cylinder') return
+    obstructed = volumes.some((v) =>
+      // Una piedra que queda enterrada bajo el piso no molesta.
+      c.y + c.height > (onTerrain ? v.y + v.hy : v.y - v.hy) && c.y < v.y + v.hy && flatDistanceTo(v, c.x, c.z) < c.radius)
+  })
+  if (obstructed) return ActionCode.Obstructed
+
+  let inWay = false
+  const solid: PieceCollider[] = []
+  forEachPieceCollider(placed, (c) => { if (c.kind === 'prism' || !c.passable) solid.push(c) })
   ctx.forEachPlayer((p) => {
     // Al que está parado donde sube un piso bajito, el escalón automático lo levanta.
     const feet = onTerrain ? p.y + STEP_HEIGHT : p.y
-    if (feet < top - 0.01 && p.y + playerHeight(p) > bottom + 0.01) {
-      player ||= circleDepth(box, p.x, p.z, PLAYER_RADIUS) > 0.01
-    }
+    inWay ||= solid.some((c) => feet < c.y + c.hy - 0.01 && p.y + playerHeight(p) > c.y - c.hy + 0.01 &&
+      flatDistanceTo(c, p.x, p.z) < PLAYER_RADIUS - 0.01)
   })
-  return player ? ActionCode.PlayerInWay : ActionCode.Ok
-}
-
-/** Cuánto entra un círculo en la caja vista desde arriba (0 o menos = no la toca). */
-function circleDepth(box: BoxCollider, x: number, z: number, radius: number): number {
-  const cos = Math.cos(box.yaw)
-  const sin = Math.sin(box.yaw)
-  const dx = x - box.x
-  const dz = z - box.z
-  const ex = Math.max(0, Math.abs(dx * cos - dz * sin) - box.hx)
-  const ez = Math.max(0, Math.abs(dx * sin + dz * cos) - box.hz)
-  return radius - Math.hypot(ex, ez)
-}
-
-/** Ejes separadores: se pisan si en todos los ejes entran más que la tolerancia. */
-function boxesOverlap(a: BoxCollider, b: BoxCollider): boolean {
-  if (a.hy + b.hy - Math.abs(a.y - b.y) <= OVERLAP) return false
-  const dx = b.x - a.x
-  const dz = b.z - a.z
-  const turn = b.yaw - a.yaw
-  const cos = Math.abs(Math.cos(turn))
-  const sin = Math.abs(Math.sin(turn))
-  return overlapAlong(a, dx, dz, a.hx + b.hx * cos + b.hz * sin, a.hz + b.hx * sin + b.hz * cos) &&
-    overlapAlong(b, dx, dz, b.hx + a.hx * cos + a.hz * sin, b.hz + a.hx * sin + a.hz * cos)
-}
-
-/** Distancia entre centros medida en los ejes de `box`, contra lo que ocupan las dos cajas en cada uno. */
-function overlapAlong(box: BoxCollider, dx: number, dz: number, reachX: number, reachZ: number): boolean {
-  const cos = Math.cos(box.yaw)
-  const sin = Math.sin(box.yaw)
-  return reachX - Math.abs(dx * cos - dz * sin) > OVERLAP && reachZ - Math.abs(dx * sin + dz * cos) > OVERLAP
+  return inWay ? ActionCode.PlayerInWay : ActionCode.Ok
 }

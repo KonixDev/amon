@@ -10,6 +10,7 @@
 import { ItemId, PieceKind, Tier } from '../protocol/enums.ts'
 import { PLACES } from './items.ts'
 import type { Cost } from './items.ts'
+import { recipeOf } from './recipes.ts'
 
 export const PIECE_SIZE = 3
 export const WALL_HEIGHT = 3
@@ -61,15 +62,51 @@ export interface PieceDef {
 
 const HALF = PIECE_SIZE / 2
 
-/** Lado `i` del cimiento: 0 = adelante (-z local) y sigue girando hacia la izquierda, como el yaw. */
-function edge(i: number): Partial<Record<PieceKind, Transform>> {
-  const dx = [0, -1, 0, 1][i]
-  const dz = [-1, 0, 1, 0][i]
-  const yaw = (i * Math.PI) / 2
-  return {
-    [PieceKind.Foundation]: { x: dx * PIECE_SIZE, y: 0, z: dz * PIECE_SIZE, yaw: 0 },
-    [PieceKind.Wall]: { x: dx * HALF, y: FLOOR_HEIGHT, z: dz * HALF, yaw },
-  }
+type Sockets = PieceDef['sockets']
+type Socket = Partial<Record<PieceKind, Transform>>
+
+/** Lado de una pieza plana: su punto medio y el giro con el que el -z local queda mirando para afuera. */
+export interface Edge { x: number; z: number; yaw: number }
+
+/** 0 = adelante (-z local) y sigue girando hacia la izquierda, como el yaw. */
+export const SQUARE_EDGES: readonly Edge[] = [
+  { x: 0, z: -HALF, yaw: 0 }, { x: -HALF, z: 0, yaw: Math.PI / 2 }, { x: 0, z: HALF, yaw: Math.PI }, { x: HALF, z: 0, yaw: Math.PI * 1.5 },
+]
+export const TRI_EDGES: readonly Edge[] = [
+  { x: 0, z: 0, yaw: 0 }, { x: -HALF / 2, z: TRI_DEPTH / 2, yaw: (Math.PI * 2) / 3 }, { x: HALF / 2, z: TRI_DEPTH / 2, yaw: (Math.PI * 4) / 3 },
+]
+
+/** Las piezas paradas: van en los bordes y unas arriba de otras. Miden de ancho un lado entero. */
+export const VERTICALS: readonly PieceKind[] = [PieceKind.Wall, PieceKind.HalfWall, PieceKind.DoorFrame, PieceKind.WindowFrame]
+const verticals = (at: Transform): Socket => Object.fromEntries(VERTICALS.map((piece) => [piece, at]))
+
+/** Encastre de cada lado: otra pieza plana al lado, cuadrada o triangular, y lo que va parado en el borde. */
+function sides(edges: readonly Edge[], square: PieceKind, tri: PieceKind, top: number): Socket[] {
+  return edges.map(({ x, z, yaw }) => ({
+    // Entre cuadrados no se gira: toda la planta queda con el mismo frente.
+    [square]: { x: x - Math.sin(yaw) * HALF, y: 0, z: z - Math.cos(yaw) * HALF, yaw: edges === SQUARE_EDGES ? 0 : yaw },
+    [tri]: { x, y: 0, z, yaw: yaw + Math.PI },
+    ...verticals({ x, y: top, z, yaw }),
+  }))
+}
+
+/** La escalera va en el medio de un cuadrado, subiendo hacia cualquiera de los cuatro lados. */
+const stairs = (top: number): Socket[] =>
+  SQUARE_EDGES.map(({ yaw }) => ({ [PieceKind.Stairs]: { x: 0, y: top, z: 0, yaw } }))
+
+/** Borde de arriba: 4 = lo que sigue para arriba y lo que va hacia atrás (+z); 5 = lo que va hacia adelante. */
+function upright(height: number): Socket[] {
+  return [{}, {}, {}, {}, {
+    ...verticals({ x: 0, y: height, z: 0, yaw: 0 }),
+    [PieceKind.Floor]: { x: 0, y: height, z: HALF, yaw: 0 },
+    [PieceKind.FloorTri]: { x: 0, y: height, z: 0, yaw: 0 },
+    // El lado bajo del techo queda en el borde y sube alejándose.
+    [PieceKind.Roof]: { x: 0, y: height, z: HALF, yaw: Math.PI },
+  }, {
+    [PieceKind.Floor]: { x: 0, y: height, z: -HALF, yaw: 0 },
+    [PieceKind.FloorTri]: { x: 0, y: height, z: 0, yaw: Math.PI },
+    [PieceKind.Roof]: { x: 0, y: height, z: -HALF, yaw: 0 },
+  }]
 }
 
 const of = (item: ItemId, count: number): readonly Cost[] => [{ item, count }]
@@ -92,9 +129,8 @@ type Box = Pick<PieceDef, 'hx' | 'hy' | 'hz' | 'centerX' | 'centerY' | 'centerZ'
 const standing = (width: number, height: number, depth: number): Box =>
   ({ hx: width / 2, hy: height / 2, hz: depth / 2, centerX: 0, centerY: height / 2, centerZ: 0 })
 
-/** Pieza que todavía no encastra en nada: los encastres los suma la fase de reglas de construcción. */
-const structure = (box: Box, factor: number): PieceDef =>
-  ({ group: 'structure', ...box, onTerrain: false, sockets: [], cost: structureCost(factor), maxHp: STRUCTURE_HP })
+const structure = (box: Box, factor: number, sockets: Sockets = []): PieceDef =>
+  ({ group: 'structure', ...box, onTerrain: false, sockets, cost: structureCost(factor), maxHp: STRUCTURE_HP })
 
 /** Cuesta el objeto que se tiene en la mano. */
 function placeable(piece: PieceKind, box: Box, hp: number): PieceDef {
@@ -114,24 +150,22 @@ const TRI = { hz: TRI_DEPTH / 2, centerZ: TRI_DEPTH / 2 }
 
 export const PIECES: Readonly<Record<PieceKind, PieceDef>> = {
   [PieceKind.Foundation]: {
-    ...structure({ ...FLOOR_BOX, ...FOUNDATION_HEIGHT }, 1),
+    ...structure({ ...FLOOR_BOX, ...FOUNDATION_HEIGHT }, 1, [
+      ...sides(SQUARE_EDGES, PieceKind.Foundation, PieceKind.FoundationTri, FLOOR_HEIGHT), ...stairs(FLOOR_HEIGHT)]),
     onTerrain: true,
-    sockets: [edge(0), edge(1), edge(2), edge(3)],
-    // Precio de la etapa 1 mientras se construya directo en madera (`buildTierOf`): el del contrato es 120.
-    cost: { ...structureCost(1), [Tier.Wood]: of(ItemId.Wood, 40) },
   },
-  [PieceKind.Wall]: {
-    ...structure(WALL, 1),
-    // El socket 4 es «arriba»: 0–3 quedan para los lados de cualquier pieza.
-    sockets: [{}, {}, {}, {}, { [PieceKind.Wall]: { x: 0, y: WALL_HEIGHT, z: 0, yaw: 0 } }],
-    cost: { ...structureCost(1), [Tier.Wood]: of(ItemId.Wood, 30) },
+  [PieceKind.FoundationTri]: {
+    ...structure({ ...FLOOR_BOX, ...FOUNDATION_HEIGHT, ...TRI }, 0.5,
+      sides(TRI_EDGES, PieceKind.Foundation, PieceKind.FoundationTri, FLOOR_HEIGHT)),
+    onTerrain: true,
   },
-  [PieceKind.FoundationTri]: structure({ ...FLOOR_BOX, ...FOUNDATION_HEIGHT, ...TRI }, 0.5),
-  [PieceKind.HalfWall]: structure(standing(PIECE_SIZE, WALL_HEIGHT / 2, WALL_THICKNESS), 0.5),
-  [PieceKind.DoorFrame]: structure(WALL, 0.8),
-  [PieceKind.WindowFrame]: structure(WALL, 0.8),
-  [PieceKind.Floor]: structure(FLOOR_BOX, 0.5),
-  [PieceKind.FloorTri]: structure({ ...FLOOR_BOX, ...TRI }, 0.25),
+  [PieceKind.Wall]: structure(WALL, 1, upright(WALL_HEIGHT)),
+  [PieceKind.HalfWall]: structure(standing(PIECE_SIZE, WALL_HEIGHT / 2, WALL_THICKNESS), 0.5, upright(WALL_HEIGHT / 2)),
+  [PieceKind.DoorFrame]: structure(WALL, 0.8, [
+    ...upright(WALL_HEIGHT), { [PieceKind.Door]: { x: -DOOR_OPENING.width / 2, y: 0, z: 0, yaw: 0 } }]),
+  [PieceKind.WindowFrame]: structure(WALL, 0.8, upright(WALL_HEIGHT)),
+  [PieceKind.Floor]: structure(FLOOR_BOX, 0.5, [...sides(SQUARE_EDGES, PieceKind.Floor, PieceKind.FloorTri, 0), ...stairs(0)]),
+  [PieceKind.FloorTri]: structure({ ...FLOOR_BOX, ...TRI }, 0.25, sides(TRI_EDGES, PieceKind.Floor, PieceKind.FloorTri, 0)),
   [PieceKind.Roof]: structure(standing(PIECE_SIZE, ROOF_RISE, PIECE_SIZE), 1),
   [PieceKind.Stairs]: structure(standing(PIECE_SIZE, WALL_HEIGHT, PIECE_SIZE), 1),
   [PieceKind.Door]: {
@@ -158,9 +192,9 @@ export const PIECES: Readonly<Record<PieceKind, PieceDef>> = {
   [PieceKind.ScrapCrate]: world(standing(1, 0.6, 0.6)),
 }
 
-/** Nivel con el que se pone una pieza. */
-export function buildTierOf(_piece: PieceKind): Tier {
-  return Tier.Wood
+/** Nivel con el que se pone una pieza: ramas, salvo lo que no tiene ese nivel (la puerta y los objetos). */
+export function buildTierOf(piece: PieceKind): Tier {
+  return PIECES[piece].maxHp[Tier.Twig] === undefined ? Tier.Wood : Tier.Twig
 }
 
 /** Vida de una pieza recién puesta. 0 si no tiene ese nivel. */
@@ -171,4 +205,29 @@ export function pieceMaxHp(piece: PieceKind, tier: Tier): number {
 /** Lo que cuesta, o `null` si no se construye en ese nivel. */
 export function pieceCost(piece: PieceKind, tier: Tier = buildTierOf(piece)): readonly Cost[] | null {
   return PIECES[piece].cost[tier] ?? null
+}
+
+/** ¿Se puede mejorar de un nivel a otro? Saltear niveles vale; se paga entero el nuevo (`payFor`). */
+export function canUpgrade(piece: PieceKind, from: Tier, to: Tier): boolean {
+  return pieceCost(piece, to) !== null && TIER_ORDER.indexOf(to) > TIER_ORDER.indexOf(from)
+}
+
+/** Lo que costó en materiales: en un objeto colocable, los de su receta. */
+export function materialCost(piece: PieceKind, tier: Tier): readonly Cost[] {
+  const cost = pieceCost(piece, tier) ?? []
+  if (PIECES[piece].group !== 'placeable') return cost
+  return cost.flatMap(({ item }) => recipeOf(item)?.cost ?? [])
+}
+
+/** No se repara antes de este tiempo desde el último daño. */
+export const REPAIR_DELAY_MS = 30_000
+/** Se demuele solo durante este tiempo desde que se puso. */
+export const DEMOLISH_WINDOW_MS = 10 * 60_000
+
+/** Lo que cuesta dejarla entera: la mitad de lo que costó, por la parte de vida que le falta. Vacío si está entera. */
+export function repairCost(piece: PieceKind, tier: Tier, hp: number): readonly Cost[] {
+  const max = pieceMaxHp(piece, tier)
+  const missing = max > 0 ? Math.min(1, 1 - hp / max) : 0
+  if (!(missing > 0)) return []
+  return materialCost(piece, tier).map(({ item, count }) => ({ item, count: Math.ceil((count / 2) * missing) }))
 }

@@ -6,7 +6,7 @@ import {
   setRayBetween, setRayFromView, stepProjectile, sweepProjectile,
 } from '../src/sim/index.ts'
 import { PropKind } from '../src/worldgen/index.ts'
-import { DT, box, cylinder, makeWorld } from './sim-world.ts'
+import { DT, box, cylinder, makeWorld, prism } from './sim-world.ts'
 
 function cast(world: ReturnType<typeof makeWorld>, from: [number, number, number], to: [number, number, number]) {
   const ray = createRay()
@@ -134,6 +134,37 @@ describe('proyectiles', () => {
       expect(body).toBe(true)
       expect(wall).toBeCloseTo(-29.9, 6)
     }
+  })
+})
+
+describe('prisma triangular', () => {
+  const inner = Math.sqrt(3) / 2
+  const world = makeWorld(() => -10, [prism(10, 1, 0, inner, 0.5, 0, 7)])
+
+  test('rayo: los lados, las tapas, y al costado de la punta no hay nada', () => {
+    const front = cast(world, [10, 1, -5], [10, 1, 5])
+    expect([front.kind, front.id, front.z, front.nz]).toEqual(['box', 7, expect.closeTo(-inner, 9), -1])
+    const side = cast(world, [5, 1, 0], [15, 1, 0])
+    // Cara inclinada: su normal mira a -x y a +z.
+    expect([side.x, side.nx, side.nz]).toEqual([expect.closeTo(9, 9), expect.closeTo(-inner, 9), expect.closeTo(0.5, 9)])
+    const top = cast(world, [10, 5, 1], [10, -5, 1])
+    expect([top.y, top.ny]).toEqual([expect.closeTo(1.5, 9), 1])
+    expect(cast(world, [10, -5, 1], [10, 5, 1]).ny).toBe(-1)
+    // Adentro de la caja que lo contiene, afuera del triángulo.
+    expect(cast(world, [11, 1, 5], [11, 1, 0.1]).kind).toBe('none')
+    expect(cast(world, [11.2, 5, 1], [11.2, 0, 1]).kind).toBe('none')
+  })
+
+  test('girado, gira con él; una bala rápida no lo saltea', () => {
+    const turned = makeWorld(() => -10, [prism(0, 1, 0, inner, 0.5, Math.PI / 2, 7)])
+    // Con un cuarto de vuelta el lado 0 mira a -x.
+    expect(cast(turned, [-5, 1, 0], [5, 1, 0]).x).toBeCloseTo(-inner, 9)
+    const p = createProjectile(10, 1, -30, 0, 0, 350)
+    const ray = createRay()
+    const hit = createRayHit()
+    resetHit(hit)
+    for (let i = 0; i < 10 && hit.kind === 'none'; i++) sweepProjectile(p, { gravity: 0, drag: 0, life: 3 }, DT, world, ray, hit)
+    expect([hit.kind, hit.z]).toEqual(['box', expect.closeTo(-inner, 6)])
   })
 })
 

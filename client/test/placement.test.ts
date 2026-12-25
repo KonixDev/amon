@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { ActionCode, ItemId, PieceKind, Tier } from '@amon/shared/protocol'
+import { ActionCode, ItemId, PieceKind, PieceState, Tier } from '@amon/shared/protocol'
 import type { BuildPiece } from '@amon/shared/protocol'
 import { addItem, createInventory } from '@amon/shared/game'
 import type { Inventory } from '@amon/shared/game'
@@ -13,10 +13,11 @@ const rich = addItem(createInventory(), ItemId.Wood, 500).inventory
 const flat: WorldView = { ground: () => 0, propsNear: () => {}, world: null }
 const foundation: BuildPiece = { id: 9, piece: PieceKind.Foundation, tier: Tier.Wood, pos: { x: 0, y: 0, z: -4 }, yaw: 0, hp: 250, owner: 1, state: 0 }
 
-function look(world: ClientWorld, piece: PieceKind, yaw: number, pitch: number, inventory: Inventory = rich) {
+function look(world: ClientWorld, piece: PieceKind, yaw: number, pitch: number, inventory: Inventory = rich, turn = 0) {
   const builder = { x: 0, y: 0, z: 0 }
-  return previewPlacement(piece, { x: 0, y: 1.65, z: 0, yaw, pitch }, 0, world.allPieces(), {
-    world, builder, inventory, piece: (id) => world.piece(id), forEachPlayer: (cb) => { cb({ ...builder, crouching: false }) },
+  return previewPlacement(piece, { x: 0, y: 1.65, z: 0, yaw, pitch }, turn, world.allPieces(), {
+    world, builder, inventory, piece: (id) => world.piece(id), structures: world.structures,
+    forEachPiece: (x, z, reach, cb) => { world.forEachPiece(x, z, reach, cb) }, forEachPlayer: (cb) => { cb({ ...builder, crouching: false }) },
   })
 }
 
@@ -44,6 +45,39 @@ describe('vista previa', () => {
     expect(next.result.ok).toBe(true)
     expect(next.request).not.toMatchObject({ targetId: 9, socket: 2 })
   })
+
+  test('la escalera sube alejándose de quien mira, y con R gira', () => {
+    const world = new ClientWorld(() => flat)
+    world.addPiece(foundation)
+    const steps = look(world, PieceKind.Stairs, 0, -0.4)
+    expect(steps.result).toMatchObject({ ok: true, transform: { x: 0, z: -4, yaw: 0 } })
+    const { transform } = look(world, PieceKind.Stairs, 0, -0.4, rich, Math.PI / 2).result
+    expect(transform!.yaw).toBeCloseTo(Math.PI / 2, 5)
+  })
+})
+
+test('mundo: una pieza que vuelve a llegar sigue sosteniendo a las demás, y la puerta abierta cambia de forma', () => {
+  const world = new ClientWorld(() => flat)
+  const wall: BuildPiece = { ...foundation, id: 10, piece: PieceKind.DoorFrame, pos: { x: 0, y: 0.3, z: -5.5 } }
+  const door: BuildPiece = { ...foundation, id: 11, piece: PieceKind.Door, pos: { x: -0.55, y: 0.3, z: -5.5 } }
+  // Al revés de como se construyó: por red pueden llegar en cualquier orden.
+  for (const piece of [door, wall, foundation]) world.addPiece(piece)
+  expect([9, 10, 11].map((id) => world.structures.of(id))).toEqual([100, 90, 81])
+  world.addPiece({ ...foundation, hp: 5 })
+  expect(world.structures.of(11)).toBe(81)
+  world.removePiece(9)
+  expect(world.structures.of(11)).toBe(0)
+  world.addPiece(foundation)
+  expect(world.structures.of(11)).toBe(81)
+
+  const blocksDoorway = (): boolean => {
+    let found = false
+    world.forEachCollider(-0.1, -5.6, 0.1, -5.4, (c) => { found ||= c.id === 11 && Math.abs(c.x) < 0.1 })
+    return found
+  }
+  expect(blocksDoorway()).toBe(true)
+  world.addPiece({ ...door, state: PieceState.Open })
+  expect(blocksDoorway()).toBe(false)
 })
 
 test('mundo: un árbol con el centro afuera del rectángulo igual choca, y una pieza borrada deja de chocar', () => {

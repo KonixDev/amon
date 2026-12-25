@@ -1,9 +1,10 @@
 /** El mundo que ve un jugador simulado: sectores generados acá, más lo que avisó el servidor. */
 import { SECTOR_SIZE } from '@amon/shared/config'
-import { placedCollider } from '@amon/shared/game'
+import { Structures, pieceColliders } from '@amon/shared/game'
+import type { PieceCollider } from '@amon/shared/game'
 import type { BuildPiece } from '@amon/shared/protocol'
 import { propColliderAt } from '@amon/shared/sim'
-import type { BoxCollider, Collider, CollisionWorld, CylinderCollider } from '@amon/shared/sim'
+import type { Collider, CollisionWorld, CylinderCollider } from '@amon/shared/sim'
 import { PropKind, createWorld, forestAt, generateSector, groundFromHeights, heightAt, waterLevelAt } from '@amon/shared/worldgen'
 import type { World, WorldParams } from '@amon/shared/worldgen'
 
@@ -73,7 +74,8 @@ export class SharedWorld {
 export class BotWorld implements CollisionWorld {
   readonly size: number
   readonly pieces = new Map<number, BuildPiece>()
-  private readonly boxes = new Map<number, BoxCollider>()
+  readonly structures = new Structures()
+  private readonly shapes = new Map<number, readonly PieceCollider[]>()
   private readonly depleted = new Set<number>()
   private readonly shared: SharedWorld
 
@@ -99,7 +101,7 @@ export class BotWorld implements CollisionWorld {
   forEachCollider(minX: number, minZ: number, maxX: number, maxZ: number, cb: (c: Collider) => void): void {
     const near = (c: Collider): boolean =>
       c.x >= minX - REACH && c.x <= maxX + REACH && c.z >= minZ - REACH && c.z <= maxZ + REACH
-    for (const box of this.boxes.values()) if (near(box)) cb(box)
+    for (const shapes of this.shapes.values()) for (const shape of shapes) if (near(shape)) cb(shape)
     this.shared.forEachSector(minX - REACH, minZ - REACH, maxX + REACH, maxZ + REACH, ({ colliders }) => {
       for (const c of colliders) if (near(c) && !this.depleted.has(c.id)) cb(c)
     })
@@ -150,13 +152,21 @@ export class BotWorld implements CollisionWorld {
     else this.depleted.delete(resourceId)
   }
 
+  forEachPiece(x: number, z: number, reach: number, cb: (piece: BuildPiece) => void): void {
+    for (const piece of this.pieces.values()) {
+      if (Math.abs(piece.pos.x - x) <= reach && Math.abs(piece.pos.z - z) <= reach) cb(piece)
+    }
+  }
+
   addPiece(piece: BuildPiece): void {
     this.pieces.set(piece.id, piece)
-    this.boxes.set(piece.id, placedCollider(piece))
+    this.shapes.set(piece.id, pieceColliders(piece))
+    this.structures.add(piece)
   }
 
   removePiece(id: number): void {
     this.pieces.delete(id)
-    this.boxes.delete(id)
+    this.shapes.delete(id)
+    this.structures.remove([id])
   }
 }

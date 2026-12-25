@@ -1,6 +1,6 @@
 import { TICK_HZ } from '../src/config.ts'
 import { createPlayerState, stepPlayer } from '../src/sim/index.ts'
-import type { BoxCollider, Collider, CollisionWorld, CylinderCollider, PlayerState } from '../src/sim/index.ts'
+import type { BoxCollider, Collider, CollisionWorld, CylinderCollider, PlayerState, PrismCollider } from '../src/sim/index.ts'
 
 export const DT = 1 / TICK_HZ
 
@@ -26,6 +26,11 @@ export function box(
   x: number, y: number, z: number, hx: number, hy: number, hz: number, yaw = 0, id = 1,
 ): BoxCollider {
   return { kind: 'box', x, y, z, yaw, hx, hy, hz, id }
+}
+
+/** Triángulo con el centro en `x, y, z`. */
+export function prism(x: number, y: number, z: number, inner: number, hy: number, yaw = 0, id = 1): PrismCollider {
+  return { kind: 'prism', x, y, z, yaw, inner, hy, id }
 }
 
 export function cylinder(x: number, y: number, z: number, radius: number, height: number, id = 1): CylinderCollider {
