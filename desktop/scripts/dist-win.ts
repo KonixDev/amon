@@ -6,7 +6,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'no
 import { join } from 'node:path'
 import { GAME_NAME, GAME_VERSION } from '@amon/shared/config'
 import { Arch, Platform, build } from 'electron-builder'
-import { WINDOWS } from '../../server/build.ts'
+import { WINDOWS, clearBuild } from '../../server/build.ts'
 import { INSTALLER_DIR, PACKAGING } from './packaging.ts'
 import { ROOT, STAGE, stage } from './stage.ts'
 
@@ -36,7 +36,7 @@ process.env['ELECTRON_BUILDER_COMPRESSION_LEVEL'] ??= '5'
 await stage(WINDOWS)
 // Solo lo que se genera acá: en `dist/` puede haber una partida de prueba al lado del servidor.
 mkdirSync(DIST, { recursive: true })
-for (const name of ['amon-server.exe', 'client']) rmSync(join(SERVER, name), { recursive: true, force: true })
+clearBuild(SERVER)
 cpSync(join(STAGE, 'resources/server'), SERVER, { recursive: true })
 cpSync(join(STAGE, 'resources/client'), join(SERVER, 'client'), { recursive: true })
 

@@ -1,4 +1,4 @@
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 
 /** Lo pone `server/build.ts` al compilar; desde el código no existe. */
 declare const AMON_COMPILED: boolean | undefined
@@ -16,7 +16,7 @@ export function layoutOf(compiled: boolean, execPath: string, root: string, clie
   const base = compiled ? dirname(execPath) : root
   return {
     dataDir: join(base, 'data'),
-    clientDir: client || join(base, compiled ? 'client' : 'client/dist'),
+    clientDir: client ? resolve(client) : join(base, compiled ? 'client' : 'client/dist'),
     sourceRoot: compiled || client ? null : root,
   }
 }

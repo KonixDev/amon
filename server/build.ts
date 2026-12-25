@@ -10,7 +10,13 @@ import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 
 const ROOT = join(import.meta.dir, '..')
+const BUILD_ARTIFACTS = ['amon-server', 'amon-server.exe', 'client'] as const
 export const WINDOWS = 'bun-windows-x64'
+
+/** Borra solo lo que genera la compilación; conserva `data/` y cualquier otro archivo. */
+export function clearBuild(outDir: string): void {
+  for (const name of BUILD_ARTIFACTS) rmSync(join(outDir, name), { recursive: true, force: true })
+}
 
 export function hostTarget(): Bun.Build.CompileTarget {
   const os = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'darwin' : 'linux'
@@ -42,7 +48,7 @@ export function copyClient(to: string): void {
 if (import.meta.main) {
   const { values } = parseArgs({ options: { target: { type: 'string' }, out: { type: 'string' } } })
   const out = values.out ?? join(ROOT, 'dist/amon-server')
-  rmSync(out, { recursive: true, force: true })
+  clearBuild(out)
   const file = await compileServer((values.target ?? WINDOWS) as Bun.Build.CompileTarget, out)
   copyClient(join(out, 'client'))
   console.log(file)

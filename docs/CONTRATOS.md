@@ -143,7 +143,7 @@ Los proyectiles viajan por `EntityEnter`/`EntityLeave`; el cliente los simula co
 - **`GET /info`:** `game, version, protocol, worldgen, name, players, maxPlayers, seed, size, password, pvp` y `step {avgMs, p95Ms, maxMs, skipped}` de los últimos 30 s.
 
 ### Servidor como proceso
-- Compilado, los datos van en `data/` y el cliente se busca en `client/`, los dos al lado del ejecutable. `AMON_CLIENT` cambia la carpeta del cliente (y no lo construye); `--data` o `AMON_DATA`, la de la partida.
+- Compilado, los datos van en `data/` y el cliente se busca en `client/`, los dos al lado del ejecutable. `AMON_CLIENT` cambia la carpeta del cliente (acepta ruta relativa a la carpeta desde donde se abre, y no lo construye); `--data` o `AMON_DATA`, la de la partida.
 - `AMON_CHILD=1`: lo levantó otro programa. `stop` por la entrada guarda y cierra, como siempre; además, si la entrada se corta, hace lo mismo.
 - Código de salida 3: el puerto está ocupado. 1: cualquier otra falla; el motivo es la última línea que escribió.
 
