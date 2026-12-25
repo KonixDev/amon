@@ -1,87 +1,23 @@
 /**
- * Piezas, encastre y reglas para construir. Sumar una pieza = agregarla a `PIECES`; sumar un nivel =
- * agregarlo a `Tier` y a las tablas de costo y vida. `validatePlacement` no nombra ninguna pieza.
- *
- * `pos` de una pieza es el origen de su modelo: en el cimiento, el centro de la base del marco (el piso
- * queda `FLOOR_HEIGHT` más arriba); en la pared, el centro de la base.
+ * Encastre y reglas para construir. `validatePlacement` no nombra ninguna pieza: las medidas, los
+ * encastres y los costos están en `pieces.ts`.
  */
-import { ActionCode, ItemId, PieceKind, Tier } from '../protocol/enums.ts'
+import { ActionCode } from '../protocol/enums.ts'
+import type { PieceKind, Tier } from '../protocol/enums.ts'
 import type { BuildPiece } from '../protocol/messages.ts'
 import { PLAYER_RADIUS, STEP_HEIGHT, playerHeight } from '../sim/player.ts'
 import type { BoxCollider, Collider, CollisionWorld } from '../sim/types.ts'
 import { countItem, takeItem } from './inventory.ts'
 import type { Inventory } from './inventory.ts'
+import { FLOOR_HEIGHT, PIECES, PIECE_SIZE, pieceCost } from './pieces.ts'
+import type { PieceDef, Transform } from './pieces.ts'
 
-export const PIECE_SIZE = 3
-export const WALL_HEIGHT = 3
-export const WALL_THICKNESS = 0.2
-/** Del marco del cimiento (que apoya en el punto más alto del terreno) al piso: se sube caminando. */
-export const FLOOR_HEIGHT = 0.3
-/** Cuánto bajan los pilotes desde el marco. */
-export const PILE_DEPTH = 1.5
 /** Desnivel máximo del terreno bajo un cimiento. */
 export const MAX_FOUNDATION_DROP = 1.2
 /** Distancia máxima de los pies del que construye a `pos`. */
 export const BUILD_RANGE = 6
 /** Dos piezas se pueden pisar hasta esto (las esquinas de dos paredes se pisan 0,1 m). */
 const OVERLAP = 0.12
-
-export interface Transform {
-  x: number
-  y: number
-  z: number
-  yaw: number
-}
-
-export interface Cost {
-  item: ItemId
-  count: number
-}
-
-export interface PieceDef {
-  /** Medias medidas de la caja y altura de su centro respecto de `pos`. */
-  hx: number
-  hy: number
-  hz: number
-  centerY: number
-  /** `true` = va también suelta sobre el terreno y siempre tiene que apoyarse en él. */
-  onTerrain: boolean
-  /** Por número de socket: qué piezas recibe y dónde quedan, respecto de esta. */
-  sockets: readonly Readonly<Partial<Record<PieceKind, Readonly<Transform>>>>[]
-  cost: Readonly<Record<Tier, readonly Cost[]>>
-  maxHp: Readonly<Record<Tier, number>>
-}
-
-const HALF = PIECE_SIZE / 2
-
-/** Lado `i` del cimiento: 0 = adelante (-z local) y sigue girando hacia la izquierda, como el yaw. */
-function edge(i: number): Partial<Record<PieceKind, Transform>> {
-  const dx = [0, -1, 0, 1][i]
-  const dz = [-1, 0, 1, 0][i]
-  const yaw = (i * Math.PI) / 2
-  return {
-    [PieceKind.Foundation]: { x: dx * PIECE_SIZE, y: 0, z: dz * PIECE_SIZE, yaw: 0 },
-    [PieceKind.Wall]: { x: dx * HALF, y: FLOOR_HEIGHT, z: dz * HALF, yaw },
-  }
-}
-
-export const PIECES: Readonly<Record<PieceKind, PieceDef>> = {
-  [PieceKind.Foundation]: {
-    hx: HALF, hy: (FLOOR_HEIGHT + PILE_DEPTH) / 2, hz: HALF, centerY: (FLOOR_HEIGHT - PILE_DEPTH) / 2,
-    onTerrain: true,
-    sockets: [edge(0), edge(1), edge(2), edge(3)],
-    cost: { [Tier.Wood]: [{ item: ItemId.Wood, count: 40 }] },
-    maxHp: { [Tier.Wood]: 250 },
-  },
-  [PieceKind.Wall]: {
-    hx: HALF, hy: WALL_HEIGHT / 2, hz: WALL_THICKNESS / 2, centerY: WALL_HEIGHT / 2,
-    onTerrain: false,
-    // El socket 4 es «arriba»: 0–3 quedan para los lados de cualquier pieza.
-    sockets: [{}, {}, {}, {}, { [PieceKind.Wall]: { x: 0, y: WALL_HEIGHT, z: 0, yaw: 0 } }],
-    cost: { [Tier.Wood]: [{ item: ItemId.Wood, count: 30 }] },
-    maxHp: { [Tier.Wood]: 250 },
-  },
-}
 
 /** Lo que viaja en `Build`. En una pieza suelta (`targetId` 0) manda `pos` x/z y `yaw`; la altura sale del terreno. */
 export interface PlacementRequest {
@@ -150,8 +86,13 @@ export function nearestSocket(
 
 /** Caja de choque de una pieza en ese lugar. */
 export function pieceCollider(piece: PieceKind, at: Transform, id: number): BoxCollider {
-  const def = PIECES[piece]
-  return { kind: 'box', x: at.x, y: at.y + def.centerY, z: at.z, yaw: at.yaw, hx: def.hx, hy: def.hy, hz: def.hz, id }
+  const { hx, hy, hz, centerX, centerY, centerZ } = PIECES[piece]
+  const cos = Math.cos(at.yaw)
+  const sin = Math.sin(at.yaw)
+  return {
+    kind: 'box', x: at.x + centerX * cos + centerZ * sin, y: at.y + centerY, z: at.z + centerZ * cos - centerX * sin,
+    yaw: at.yaw, hx, hy, hz, id,
+  }
 }
 
 /** Caja de choque de una pieza ya construida, como viaja en `BuildAdd`. */
@@ -159,25 +100,22 @@ export function placedCollider(p: Pick<BuildPiece, 'id' | 'piece' | 'pos' | 'yaw
   return pieceCollider(p.piece, { x: p.pos.x, y: p.pos.y, z: p.pos.z, yaw: p.yaw }, p.id)
 }
 
-/** Vida de una pieza recién puesta. */
-export function pieceMaxHp(piece: PieceKind, tier: Tier): number {
-  return PIECES[piece].maxHp[tier]
-}
-
 /** ¿Alcanza el inventario para la pieza? */
-export function canAfford(inventory: Inventory, piece: PieceKind, tier: Tier = Tier.Wood): boolean {
-  return PIECES[piece].cost[tier].every(({ item, count }) => countItem(inventory, item) >= count)
+export function canAfford(inventory: Inventory, piece: PieceKind, tier?: Tier): boolean {
+  return pieceCost(piece, tier)?.every(({ item, count }) => countItem(inventory, item) >= count) ?? false
 }
 
 /** Inventario con el costo descontado, o `null` si no alcanza (y no se descuenta nada). */
-export function payFor(inventory: Inventory, piece: PieceKind, tier: Tier = Tier.Wood): Inventory | null {
+export function payFor(inventory: Inventory, piece: PieceKind, tier?: Tier): Inventory | null {
+  const cost = pieceCost(piece, tier)
+  if (!cost) return null
   let next: Inventory | null = inventory
-  for (const { item, count } of PIECES[piece].cost[tier]) next = next && takeItem(next, item, count)
+  for (const { item, count } of cost) next = next && takeItem(next, item, count)
   return next
 }
 
 /**
- * ¿Se puede poner la pieza (nivel madera) ahí? La llaman igual la vista previa y el servidor.
+ * ¿Se puede poner la pieza ahí? La llaman igual la vista previa y el servidor.
  * Gana el primer motivo de esta lista: `Invalid`, `NoSnap` (sin apoyo), `TooFar`, `Water`, `Slope`,
  * `Occupied` (otra pieza), `Obstructed` (árbol o roca), `PlayerInWay`, `NoResources`.
  */

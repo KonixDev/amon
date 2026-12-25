@@ -1,6 +1,6 @@
-# AMON · Contratos técnicos de la etapa 1
+# AMON · Contratos técnicos
 
-`DISENO.md` manda. Este documento fija nombres, unidades, mensajes y límites entre módulos para que varias personas construyan a la vez. Si un PR cambia un contrato, lo cambia acá en el mismo PR.
+`DISENO.md` manda. Este documento fija nombres, unidades, mensajes y límites entre módulos para que varias personas construyan a la vez. Si un PR cambia un contrato, lo cambia acá en el mismo PR. Los puntos 1 a 9 son lo común; del 10 al 16, lo que suma la etapa 2.
 
 ## 0. Reglas para todos
 - Bun siempre (`bun install`, `bun test`, `bun run`). TypeScript `strict`, sin `any` ni `@ts-ignore`. ESM. Textos visibles en español rioplatense: los del cliente solo en `client/src/textos.ts` y los del servidor (rechazos, avisos del chat y consola) solo en `server/src/texts.ts`; en ningún otro lado. Código e identificadores en inglés.
@@ -39,7 +39,7 @@ assets/                     recursos ya procesados + CREDITOS.md
 - `resourceId = (sectorIndex << 10) | propIndex` (uint32). Máximo 1024 objetos por sector.
 
 ## 3. config.ts
-`GAME_NAME='AMON'`, `GAME_VERSION`, `DEFAULT_PORT=28900`, `PROTOCOL_VERSION=1`, `WORLDGEN_VERSION=1`, `SECTOR_SIZE=64`, `WORLD_SIZES=[2048,4096,8192]`, `DEFAULT_WORLD_SIZE=4096`, `TICK_HZ=30`, `SNAPSHOT_HZ=20`, `INPUT_HZ=30`, `INTERP_DELAY_MS=100`, `REWIND_MAX_MS=200`, `RADIUS_SIM=160`, `RADIUS_ENTITIES=256`, `RADIUS_BUILDINGS=384`, `MAX_MESSAGE_BYTES=4096` (de cliente a servidor).
+`GAME_NAME='AMON'`, `GAME_VERSION`, `DEFAULT_PORT=28900`, `PROTOCOL_VERSION=2`, `WORLDGEN_VERSION=1`, `SECTOR_SIZE=64`, `WORLD_SIZES=[2048,4096,8192]`, `DEFAULT_WORLD_SIZE=4096`, `TICK_HZ=30`, `SNAPSHOT_HZ=20`, `INPUT_HZ=30`, `INTERP_DELAY_MS=100`, `REWIND_MAX_MS=200`, `RADIUS_SIM=160`, `RADIUS_ENTITIES=256`, `RADIUS_BUILDINGS=384`, `MAX_MESSAGE_BYTES=4096` (de cliente a servidor).
 
 ## 4. worldgen
 ```ts
@@ -89,12 +89,14 @@ El cliente abre el WebSocket en `ws://<host>/ws`; el servidor lo acepta en cualq
 | 5 | Reload | – |
 | 6 | SelectSlot | slot u8 |
 | 7 | MoveItem | from u8, to u8, count u16 |
-| 8 | Build | piece u8, targetId u32 (0 = libre), socket u8, pos, yaw |
+| 8 | Build | piece u8, targetId u32 (0 = libre), socket u8 (255 = apoyada sobre la superficie en `pos`), pos, yaw |
 | 9 | Interact | entityId u32 |
 | 10 | Chat | text str≤200 |
 | 11 | Respawn | – |
 | 12 | Ping | clientTime f64 |
 | 13 | UseItem | slot u8 |
+
+Los mensajes 14 a 24 están en el punto 11.
 
 Botones: 1 adelante, 2 atrás, 4 izquierda, 8 derecha, 16 saltar, 32 correr, 64 agacharse, 128 apuntar.
 
@@ -106,8 +108,8 @@ Botones: 1 adelante, 2 atrás, 4 izquierda, 8 derecha, 16 saltar, 32 correr, 64 
 | 66 | Snapshot | time u32, ackSeq u32, self {pos, vel, flags u8, hp u8, hunger u8, thirst u8}, players[] {id u32, x y z en i32 cm, yaw u16, pitch i16, flags u8, item u8} |
 | 67 | EntityEnter | id u32, kind u8 (jugador, bolsa, proyectil), name str≤24, pos, vel pos, item u8 |
 | 68 | EntityLeave | id u32 |
-| 69 | BuildAdd | list {id u32, piece u8, tier u8, pos, yaw, hp u16, owner u32} |
-| 70 | BuildUpdate | id u32, hp u16, tier u8 |
+| 69 | BuildAdd | list `BuildPiece` {id u32, piece u8, tier u8, pos, yaw, hp u16, owner u32, state u8} |
+| 70 | BuildUpdate | id u32, hp u16, tier u8, state u8 |
 | 71 | BuildRemove | id u32 |
 | 72 | ResourceState | list {resourceId u32, hp u8 (0 = agotado, 255 = entero)} |
 | 73 | Inventory | slots {item u8, count u16, extra u16}[30], selected u8 |
@@ -118,10 +120,12 @@ Botones: 1 adelante, 2 atrás, 4 izquierda, 8 derecha, 16 saltar, 32 correr, 64 
 | 78 | Death | killerId u32, killerName str≤24, item u8, distance f32 |
 | 79 | KillFeed | killer str≤24, victim str≤24, item u8 |
 | 80 | ChatMsg | from str≤24, text str≤200, kind u8 (jugador, sistema) |
-| 81 | ActionResult | action u8 (id del mensaje de cliente que contesta), code u8 (ok, sin recursos, no encastra, ocupado, pendiente, lejos, sin munición, muy rápido, agua, sin lugar, inválido, muerto, 12 choca con árbol o roca, 13 jugador en el medio) |
+| 81 | ActionResult | action u8 (id del mensaje de cliente que contesta), code u8 (ok, sin recursos, no encastra, ocupado, pendiente, lejos, sin munición, muy rápido, agua, sin lugar, inválido, muerto, 12 choca con árbol o roca, 13 jugador en el medio; de 14 a 21, punto 10) |
 | 82 | Pong | clientTime f64, time u32 |
 | 83 | Gathered | item u8, count u16 |
 | 84 | DayTime | dayTime f32 |
+
+Los mensajes 85 a 90 están en el punto 11.
 
 `flags`: 1 en piso, 2 agachado, 4 corriendo, 8 apuntando, 16 muerto, 32 en agua.
 Los proyectiles viajan por `EntityEnter`/`EntityLeave`; el cliente los simula con la misma función compartida.
@@ -130,7 +134,7 @@ Los proyectiles viajan por `EntityEnter`/`EntityLeave`; el cliente los simula co
 - **Conexión:** WebSocket binario en cualquier ruta del puerto (el cliente usa `/ws`). El primer mensaje es `Hello`, antes de 10 s. Un `Reject` siempre va seguido del cierre, también después de haber entrado (expulsión, otra conexión con el mismo token, mala red, cierre del servidor). Al entrar llegan `Welcome` y enseguida `Inventory`. Si el nombre está en uso, el servidor le suma un número.
 - **`Fire.shotId`** arranca en 1 en cada conexión y sube de a 1 por cada `Fire` mandado, también si el servidor lo rechaza. Cualquier otro valor se descarta con `Invalid` y no hace avanzar la cuenta: nadie elige un `shotId` sin desvío.
 - **`Fire`:** `origin` a más de 1 m de los ojos que ve el servidor es `TooFar`; con algo en el medio, `Invalid`. La dispersión es la de apuntar si la última `Input` tenía `Aim`. `time` rebobina 200 ms como mucho.
-- **`ActionResult`:** toda acción (3 a 11 y 13) recibe exactamente uno, también si salió bien y también si se descartó por ritmo (`TooFast`). `Input` descartada no se contesta: `ackSeq` avanza igual.
+- **`ActionResult`:** toda acción (3 a 11 y 13 a 24) recibe exactamente uno, también si salió bien y también si se descartó por ritmo (`TooFast`). `Input` descartada no se contesta: `ackSeq` avanza igual.
 - **Orden:** las acciones y entradas de un cliente se resuelven en el orden en que llegaron, dentro del paso siguiente; también los rechazos por ritmo (`TooFast`) o por `shotId` (`Invalid`) salen en su lugar. `Ping` se contesta en el momento.
 - **Bolsa:** al morir con inventario no vacío queda en el piso (o en la pieza debajo) o flotando 0,3 m bajo la superficie del agua si es más honda, y dura 20 minutos.
 - **Tirador:** también recibe su `ShotFx` y, enseguida, el `EntityEnter` de su proyectil (salvo que haya pegado dentro de lo rebobinado). `ShotFx` e `ImpactFx` van a los que están a menos de 256 m; `KillFeed` va a todos.
@@ -140,11 +144,13 @@ Los proyectiles viajan por `EntityEnter`/`EntityLeave`; el cliente los simula co
 - **Sin entradas** por 0,5 s el servidor mueve el cuerpo con los botones sueltos (cae y frena).
 - **Ritmos** por segundo (ráfaga): `Input` 30 (6), `Fire` 12 (12), `Swing` 5 (5), `Reload` 5 (5), `SelectSlot` 15 (15), `MoveItem` 20 (30), `Build` 6 (10), `Interact` 6 (6), `Chat` 1 (4), `Respawn` 2 (2), `Ping` 5 (10), `UseItem` 5 (5). Más de 200 mensajes por segundo (ráfaga 400) o 10 mensajes rotos cortan la conexión.
 - **Contrapresión:** con más de 64 KB sin salir se saltean estados; a los 10 s o a los 2 MB se corta.
+- **Etapa 2, por fases:** mientras una acción de 14 a 24 no tenga sus reglas, el servidor contesta `Invalid` (`Dead` si está muerto, salvo `RespawnAt`) y no cambia nada; `state` viaja en 0.
 - **`GET /info`:** `game, version, protocol, worldgen, name, players, maxPlayers, seed, size, password, pvp` y `step {avgMs, p95Ms, maxMs, skipped}` de los últimos 30 s.
 
 ### Servidor como proceso
 - Compilado, los datos van en `data/` y el cliente se busca en `client/`, los dos al lado del ejecutable. `AMON_CLIENT` cambia la carpeta del cliente (acepta ruta relativa a la carpeta desde donde se abre, y no lo construye); `--data` o `AMON_DATA`, la de la partida.
 - `AMON_CHILD=1`: lo levantó otro programa. `stop` por la entrada guarda y cierra, como siempre; además, si la entrada se corta, hace lo mismo.
+- `--kit` o `AMON_KIT` eligen el equipo inicial (punto 15): `normal` o `prueba`.
 - Código de salida 3: el puerto está ocupado. 1: cualquier otra falla; el motivo es la última línea que escribió.
 
 ## 6. sim
@@ -186,12 +192,16 @@ Una entrada = un paso de 1/30 s. El servidor acepta 30 por segundo más una ráf
 ## 7. game
 Se importa de `@amon/shared/game`. Funciones puras: devuelven objetos nuevos.
 - **Inventario** (`inventory.ts`): `Inventory` = 30 casillas `{item, count, extra}`, `0–5` barra rápida. `extra` = balas cargadas. `addItem` → `{inventory, added}`; `takeItem`, `takeFromSlot` y `moveItem` → inventario nuevo o `null` si no se puede; `transferAll(from, to)` para la bolsa; `countItem`, `isEmpty`. `MoveItem` mueve, parte, apila o intercambia (esto último solo con la pila entera).
-- Objetos de la etapa 1: `None, Rock, StoneHatchet, BuildingPlan, Bow, Pistol9mm, Arrow, Ammo9mm, Bandage, Wood, Stone, MetalOre, Sulfur, Cloth`. Como la fabricación llega en la etapa 2, se entra con un **equipo inicial** de prueba (`createStarterInventory()`): piedra, hacha, plano, arco con 20 flechas, pistola con 36 balas, 2 vendas. Las cargadas (1 y 12) son parte de ese total. No trae madera: la pared se paga juntando.
+- **Archivos:** de objetos, `items`, `recipes`, `weapons`, `damage`, `resources`, `inventory`, `kit` y `fireControl`; de piezas, `pieces` (la tabla), `building` (encastre y validación) y `pieceDamage`. Unos no tocan a los otros, salvo `pieces`, que lee `PLACES`.
+- **Objetos** (`items.ts`): `ITEMS` (categoría y pila), `PLACES` (qué pieza pone cada colocable) y `Cost` = `{item, count}`. **Recetas** (`recipes.ts`): `RECIPES` y `recipeOf(item)` → `{item, yields, cost, craftMs, workbench, learnCost}` o `null`.
+- **Equipo inicial** (`kit.ts`): `createStarterInventory(kit)`, con `kit` `normal` o `prueba` (punto 15).
 - **Armas** (`weapons.ts`): `weaponOf(item)`, `rangedOf(item)`; `applySpread(dir, spread, shotId, out)` desvía igual en los dos lados, así que `Fire.dir` y `ShotFx.dir` son la dirección **apuntada**, sin desvío.
-- **Daño** (`damage.ts`): `computeDamage(item, zona, distancia)` y `computePieceDamage(item, tier)`. Cabeza ×2, piernas ×0,6.
+- **Daño** (`damage.ts`): `computeDamage(item, zona, distancia)` y, en `pieceDamage.ts`, `computePieceDamage(item, tier)`. Cabeza ×2, piernas ×0,6.
 - **Recursos** (`resources.ts`): la vida son las unidades que quedan; entero = `RESOURCES[kind].total`. `gatherHit(kind, tool, remaining)` → `{item, gained, remaining}`; `resourceHpByte(kind, remaining)` para `ResourceState`. El arbusto da tela pero no tiene choque: ningún rayo lo toca, hay que buscarlo por cercanía.
 - **Disparo** (`fireControl.ts`): `createFireState(inventory, slot, now)`, `selectSlot`, `tickFire` (cada tick: termina la recarga), `startReload`, `tryFire` y `trySwing` → `{state, inventory, code}`. Tiempos en ms; `toleranceMs` perdona el vaivén de la red sin subir la cadencia media. El arma que se recarga sola (`autoReload`) y sale vacía empieza a cargarse al elegirla, si hay munición.
-- **Piezas** (`building.ts`): `Foundation` (3×3 m) y `Wall` (3 m de ancho, 3 de alto, 0,2 de espesor), nivel `wood`. Costo: cimiento 40 de madera, pared 30. Vida: 250. `payFor(inventory, piece)` descuenta o da `null`. `pos` es el **origen del modelo**: en el cimiento, el centro de la base del marco (el piso queda 0,3 m más arriba y los pilotes bajan 1,5 m); en la pared, el centro de la base. `placedCollider(pieza)` da su caja.
+- **Piezas** (`pieces.ts`): `PIECES[pieza]` = `{group, hx, hy, hz, centerX, centerY, centerZ, onTerrain, sockets, cost, maxHp}`. `group` es `structure`, `placeable` o `world`; la caja es la que contiene a la pieza. `cost` y `maxHp` tienen solo los niveles que existen: se leen con `pieceCost(pieza, nivel)` (`null` = no hay) y `pieceMaxHp(pieza, nivel)` (0 = no hay). `TIER_ORDER` ordena los niveles. `buildTierOf(pieza)` es el nivel con el que se pone.
+- **Mientras tanto** (hasta las reglas de construcción de la etapa 2): `buildTierOf` da siempre `Wood`, con el costo de la etapa 1 (cimiento 40 de madera, pared 30), y las piezas nuevas no tienen encastres: `validatePlacement` da `NoSnap`.
+- `payFor(inventory, piece, tier?)` descuenta o da `null`. `pos` es el **origen del modelo**: en el cimiento, el centro de la base del marco (el piso queda 0,3 m más arriba y los pilotes bajan 1,5 m); en la pared, el centro de la base; las demás, en el punto 14. `placedCollider(pieza)` da su caja.
 - **Encastre:** el cimiento va libre sobre el terreno (desnivel máximo 1,2 m entre esquinas, medios de los lados y centro; fuera del agua; el marco apoya en el punto más alto) o pegado a otro cimiento, a su misma altura (sockets 0–3 = lados). Socket 0 = adelante (`-z` local), 1 = izquierda, 2 = atrás, 3 = derecha. La pared **solo** va en un borde de cimiento (0–3) o arriba de otra pared (socket 4). `nearestSocket(piece, target, point)` elige el socket al apuntar.
 - `validatePlacement(req, ctx)` devuelve `{ok:true, transform}` o `{ok:false, code, transform | null}` (el lugar, para la vista previa en rojo) y la usan igual la vista previa y el servidor. Gana el primer motivo: `Invalid`, `NoSnap` (sin apoyo), `TooFar`, `Water`, `Slope`, `Occupied`, `Obstructed` (árbol o roca), `PlayerInWay`, `NoResources`.
 - Distancia máxima: construir 6 m (`BUILD_RANGE`, de los pies a `pos`), golpear 2,2 m (`MELEE_RANGE`), juntar bolsa 3 m (`INTERACT_RANGE`).
@@ -240,3 +250,121 @@ stop(): Promise<void>                                                         //
 - `host` resuelve cuando `/info` contesta. Acepta exactamente esas cuatro claves: `name` 1–64, `port` 1024–65535, `password` ≤ 64, `size` de `WORLD_SIZES`. Semilla y tamaño de un mundo ya creado no cambian.
 - La página es `amon://app/index.html`. No hay navegación ni ventanas a otro lado, y la CSP no deja código de afuera: un recurso nuevo del cliente tiene que salir de sus propios archivos.
 - En la partida propia la identidad se guarda aparte (`partida-propia`): cambiar el puerto no cambia de personaje.
+
+# Etapa 2: inventario, fabricación y construcción completos
+
+Suma a lo de arriba; lo que no se nombra sigue igual. `WORLDGEN_VERSION` no cambia. Fuera de esta etapa (van en la 3): ropa, comida, hambre, sed, frío, animales, guardias, monumentos dibujados y drops.
+
+## 10. Enumerados nuevos (se agregan al final, con estos números)
+- `ItemId`: 14 Hammer, 15 StonePickaxe, 16 MetalHatchet, 17 MetalPickaxe, 18 Torch, 19 Spear, 20 Machete, 21 Crossbow, 22 PipePistol, 23 Shotgun, 24 Smg, 25 BoltRifle, 26 Shell, 27 Ammo762, 28 Syringe, 29 Medkit, 30 Scrap, 31 Metal, 32 SulfurPowder, 33 Charcoal, 34 Gunpowder, 35 SmallBox, 36 LargeBox, 37 SleepingBag, 38 ToolCupboard, 39 CodeLock, 40 Campfire, 41 Furnace, 42 Workbench1, 43 Workbench2, 44 Workbench3, 45 Lantern, 46 HomemadeBomb, 47 ExplosiveCharge.
+- `PieceKind`. Estructura: 1 Foundation, 2 Wall, 3 FoundationTri, 4 HalfWall, 5 DoorFrame, 6 WindowFrame, 7 Floor, 8 FloorTri, 9 Roof, 10 Stairs, 11 Door. Objetos colocables: 32 SmallBox, 33 LargeBox, 34 SleepingBag, 35 ToolCupboard, 36 Campfire, 37 Furnace, 38 Workbench1, 39 Workbench2, 40 Workbench3, 41 Lantern, 42 HomemadeBomb, 43 ExplosiveCharge. Del mundo (no se construyen ni se rompen): 64 Recycler, 65 ScrapCrate.
+  **Un objeto colocable ES una pieza**: mismo id, misma caja de choque, mismo radio, mismo guardado, mismos `BuildAdd/Update/Remove`.
+- `Tier`: 1 Wood, 2 Twig, 3 Stone, 4 Metal. El número no es el orden: `TIER_ORDER = [Twig, Wood, Stone, Metal]`. Colocables y del mundo viajan con `Tier.Wood` y no se mejoran.
+- `PieceState` (bits): 1 Open, 2 HasLock, 4 Locked, 8 On.
+- `UseAction`: 1 Toggle (puerta; fogata, horno, farol y reciclador), 2 Open (contenedor), 3 Authorize, 4 ClearAuthorized, 5 SetCode, 6 EnterCode, 7 Lock, 8 Unlock, 9 PickUp, 10 AddLock.
+- `ClaimState`: 0 None, 1 Own (autorizado), 2 Foreign. `Side` (lados de `Transfer`): 0 Own, 1 Container.
+- `ActionKind` suma los ids de los mensajes nuevos de cliente. `ActionCode`: 14 NotAuthorized, 15 NeedsWorkbench, 16 NotLearned, 17 WrongCode, 18 QueueFull, 19 Unstable, 20 Locked, 21 NotEmpty.
+
+## 11. Mensajes nuevos
+Topes en `messages.ts`: `MAX_CONTAINER_SLOTS` 48, `MAX_CRAFT_JOBS` 8, `MAX_CRAFT_COUNT` 20, `MAX_BEDS` 8, `CODE_LENGTH` 4. `ANY_SLOT` y `FREE_SOCKET` son el 255 de `Transfer.to` y de `Build.socket`. `Use.code` va vacío si la acción no lo pide; que sean cifras lo mira el servidor.
+
+Cliente → servidor (ritmo por segundo, ráfaga)
+| id | nombre | campos | ritmo |
+|---|---|---|---|
+| 14 | Craft | item u8, count u8 (1–20) | 5 (10) |
+| 15 | CancelCraft | index u8 | 5 (10) |
+| 16 | Upgrade | pieceId u32, tier u8 | 6 (10) |
+| 17 | Repair | pieceId u32 | 4 (4) |
+| 18 | Demolish | pieceId u32 | 4 (4) |
+| 19 | Use | pieceId u32, action u8, code str≤4 | 5 (8) |
+| 20 | CloseContainer | – | 5 (5) |
+| 21 | Transfer | fromSide u8, from u8, toSide u8, to u8 (255 = donde entre), count u16. Lado 0 = lo mío, 1 = el contenedor abierto | 20 (30) |
+| 22 | Learn | item u8 | 2 (4) |
+| 23 | DropItem | slot u8, count u16 | 5 (10) |
+| 24 | RespawnAt | pieceId u32 | 2 (2) |
+
+`Build` con `socket = 255`: apoyado sobre la superficie en `pos` con `yaw`; `targetId` = pieza de abajo o 0 = terreno. Es la forma de poner colocables.
+
+Servidor → cliente
+| id | nombre | campos |
+|---|---|---|
+| 85 | Container | pieceId u32, piece u8, on bool, slots lista de {item, count, extra} (≤ 48) |
+| 86 | ContainerClosed | – (se alejó, se rompió o lo cerró) |
+| 87 | CraftQueue | jobs lista (≤ 8) {item u8, count u8, leftMs u32, totalMs u32}; los tiempos son de la unidad en curso y solo corre la primera |
+| 88 | Blueprints | items lista de u8 aprendidos (sin los de fábrica) |
+| 89 | Claim | state u8, upkeepSec u32 (lo que dura el mantenimiento; 0 si no es propio) |
+| 90 | Beds | beds lista (≤ 8) {pieceId u32, pos, readyInMs u32} |
+
+`Welcome` va seguido de `Inventory`, `Blueprints`, `CraftQueue` y `Beds`. `Claim` va al cambiar. `Beds` también al morir y al cambiar. `Container` va al abrir y ante cada cambio, a todos los que lo tengan abierto (varios a la vez se puede). El servidor cierra a más de 3,5 m. Nunca viajan códigos ni quién está autorizado.
+
+## 12. Objetos (`ITEMS`: categoría, pila)
+Herramientas y armas 1; Hammer es `tool`; Shell 64, Ammo762 128; Syringe 2, Medkit 1; Scrap, Metal, SulfurPowder, Charcoal, Gunpowder 1000; colocables (categoría nueva `placeable`) 1, salvo Lantern 5, HomemadeBomb 5, ExplosiveCharge 5, CodeLock 5 (`lock`).
+`PLACES: Partial<Record<ItemId, PieceKind>>`: cada colocable, su pieza. Se pone con el objeto en la mano y cuesta ese objeto.
+
+**Juntar por golpe** (madera / mineral / planta): Rock 8/8/5, StoneHatchet 20/4/5, StonePickaxe 4/18/5, MetalHatchet 34/5/8, MetalPickaxe 5/32/8, Machete 8/0/10. El resto nada.
+
+**Armas** (daño al torso, ms entre usos; el resto lo elige quien lo haga, coherente con las que hay)
+Torch 10/900, Spear 30/1000 alcance 2,8, Machete 35/700. Crossbow: Arrow, 70, 1 tiro, recarga 2600, 75 m/s. PipePistol: Shell, 12 perdigones de 7, 1 tiro, recarga 2000. Shotgun: Shell, 12 de 9, 2 tiros, recarga 2800, 700. Smg: Ammo9mm, 22, 24 tiros, 110 automática. BoltRifle: Ammo762, 75, 5 tiros, 1500, cae poco.
+`RangedDef` suma `pellets` (1 en las demás) y `automatic`. Un `Fire` = un `shotId` = todos los perdigones: el desvío del perdigón `i` sale de `(shotId, i)` igual en los dos lados. Proyectiles vivos por jugador: 48 como mucho.
+
+**Curar:** Bandage 20 en 2 s; Syringe 40 en 1 s; Medkit 100 en 4 s.
+
+## 13. Fabricación
+Cola de 8. Se paga al encolar; cancelar devuelve lo no fabricado. La mesa (nivel ≥ el pedido, a menos de 4 m, sin pared en el medio) se exige al encolar. Lo terminado va al inventario; si no entra, a una bolsa a los pies. Al morir se cancela y lo devuelto va a la bolsa; al desconectarse, al inventario (si no entra, bolsa).
+Aprender: parado junto a una mesa de nivel ≥ el del objeto, pagando chatarra. Se guarda por jugador y no se pierde al morir.
+
+`RECIPES` (item: rinde · costo · segundos · nivel de mesa · chatarra para aprender, 0 = de fábrica)
+```
+BuildingPlan 1 · 20 Wood · 3 · 0 · 0            Hammer 1 · 60 Wood · 5 · 0 · 0
+StoneHatchet 1 · 100 Wood 50 Stone · 10 · 0 · 0  StonePickaxe 1 · 100 Wood 50 Stone · 10 · 0 · 0
+Torch 1 · 30 Wood 1 Cloth · 3 · 0 · 0            Spear 1 · 200 Wood · 10 · 0 · 0
+Bow 1 · 200 Wood 30 Cloth · 15 · 0 · 0           Arrow 2 · 25 Wood 10 Stone · 3 · 0 · 0
+Bandage 1 · 5 Cloth · 4 · 0 · 0                  Campfire 1 · 100 Wood · 5 · 0 · 0
+SmallBox 1 · 120 Wood · 5 · 0 · 0                SleepingBag 1 · 30 Cloth · 8 · 0 · 0
+ToolCupboard 1 · 400 Wood · 10 · 0 · 0           Furnace 1 · 200 Stone 100 Wood · 15 · 0 · 0
+Workbench1 1 · 300 Wood 60 Scrap · 20 · 0 · 0    Metal y SulfurPowder: no se fabrican, salen del horno
+CodeLock 1 · 60 Metal · 10 · 1 · 20              Lantern 1 · 40 Metal · 8 · 1 · 0
+LargeBox 1 · 250 Wood 50 Metal · 8 · 1 · 20      MetalHatchet 1 · 100 Wood 75 Metal · 15 · 1 · 40
+MetalPickaxe 1 · 100 Wood 100 Metal · 15 · 1 · 40  Machete 1 · 90 Metal · 12 · 1 · 30
+Gunpowder 10 · 20 Charcoal 20 SulfurPowder · 4 · 1 · 0  PipePistol 1 · 60 Metal 40 Wood · 15 · 1 · 30
+Shell 2 · 10 Metal 5 Gunpowder · 3 · 1 · 0       Crossbow 1 · 200 Wood 75 Metal 20 Cloth · 15 · 1 · 50
+Syringe 1 · 15 Cloth 10 Metal 10 Scrap · 8 · 1 · 60
+Workbench2 1 · 400 Wood 200 Metal 200 Scrap · 30 · 1 · 0
+Pistol9mm 1 · 180 Metal 30 Scrap · 25 · 2 · 100  Ammo9mm 4 · 10 Metal 5 Gunpowder · 3 · 1 · 40
+Shotgun 1 · 150 Metal 100 Wood 30 Scrap · 25 · 2 · 100  HomemadeBomb 1 · 60 Gunpowder 40 Metal 10 Cloth · 15 · 2 · 100
+Medkit 1 · 20 Cloth 2 Syringe 20 Scrap · 12 · 2 · 80  Ammo762 3 · 15 Metal 8 Gunpowder · 4 · 2 · 80
+Workbench3 1 · 500 Metal 500 Scrap · 40 · 2 · 0
+Smg 1 · 300 Metal 80 Scrap · 30 · 3 · 200        BoltRifle 1 · 350 Metal 100 Wood 100 Scrap · 30 · 3 · 250
+ExplosiveCharge 1 · 200 Gunpowder 100 Metal 50 Scrap · 30 · 3 · 300
+```
+**Hornos** (`stepOven(piece, slots, on, elapsedMs)` puro, llamado una vez por segundo): Campfire 4 casillas, Furnace 6. Encendido gasta 1 Wood cada 2 s y da 0,7 Charcoal de promedio (determinista). Furnace: cada 2 s, 1 MetalOre → 1 Metal y 1 Sulfur → 1 SulfurPowder por cada pila distinta. Campfire solo quema (calor y luz). Sin madera o sin lugar para la salida, se apaga.
+**Contenedores:** SmallBox 12, LargeBox 30, ToolCupboard 24, Campfire 4, Furnace 6, Recycler 12 (0–5 entrada, 6–11 salida), ScrapCrate 6. El inventario propio sigue en 30.
+**Reciclador:** encendido, cada 5 s toma 1 unidad de la primera entrada con receta y devuelve la mitad del costo (hacia abajo, por unidad de rinde) más chatarra: 3 si es de nivel 1, 8 de nivel 2, 20 de nivel 3, 0 de nivel 0. No recicla recursos. Sin lugar en la salida se apaga.
+**De dónde sale la chatarra en esta etapa:** en cada sitio de `sitesOf` el servidor pone 3 `ScrapCrate` (20–40 Scrap y a veces Cloth o Metal; se vuelve a llenar a los 10 minutos de vaciarse, sin nadie a 20 m) y en MeatPlant, Quarry y RadarBase, un `Recycler`. La etapa 3 los reemplaza por monumentos.
+
+## 14. Construcción
+Se construye con BuildingPlan en la mano, siempre en Twig (la puerta, en Wood). El martillo mejora, repara y demuele. Mejorar va a cualquier nivel superior pagando el costo entero del nuevo.
+Costo base por nivel: Twig 20 Wood · Wood 120 Wood · Stone 180 Stone · Metal 120 Metal. Vida: 10 / 250 / 500 / 1000. Factor de costo: Foundation 1, FoundationTri 0,5, Wall 1, HalfWall 0,5, DoorFrame 0,8, WindowFrame 0,8, Floor 0,5, FloorTri 0,25, Roof 1, Stairs 1 (redondeo hacia arriba). Puerta: Wood 60 Wood / 200 de vida, Metal 80 Metal / 800; no tiene otros niveles.
+Vida de colocables: SmallBox 150, LargeBox 300, SleepingBag 100, ToolCupboard 200, Campfire 100, Furnace 300, mesas 400, Lantern 50, explosivos 100. Las del mundo no se rompen.
+**Reparar** cuesta la mitad del costo del nivel por la proporción de vida que falta, no antes de 30 s del último daño. **Demoler** (martillo): solo autorizados y durante 10 minutos desde que se puso; no devuelve nada. **Levantar** (`PickUp`): colocables vacíos, autorizados o dueño; vuelve al inventario.
+
+**Medidas** (`pos` = origen del modelo, como en la etapa 1). Pared 3 × 3 × 0,2. HalfWall alto 1,5. DoorFrame: hueco de 1,1 × 2,2 centrado. WindowFrame: hueco 1,2 × 1,1 con antepecho a 1,1. Floor 3 × 3, espesor 0,2, cara de arriba en `y = 0`. Tri = triángulo equilátero de lado 3; `pos` en el centro del lado 0 (el de adelante, `-z` local) y el cuerpo hacia `+z`. FoundationTri, piso a 0,3 y pilotes a 1,5, igual que el cuadrado. Roof: 3 × 3 en planta, sube 1,5 de `+z` a `-z`. Stairs: 3 × 3 en planta, sube 3 en U o recta, con baranda; hueco libre arriba. Door 1,1 × 2,2 × 0,08, bisagra en `-x`; abierta gira 90° hacia `+z`. `pos` de la puerta es la base de la bisagra.
+Colocables, ancho × alto × fondo, con `pos` en el centro de la base: SmallBox 0,9 × 0,5 × 0,5; LargeBox 1,7 × 0,8 × 0,8; SleepingBag 0,8 × 0,15 × 2; ToolCupboard 1 × 2 × 0,5; Campfire 0,9 × 0,35 × 0,9; Furnace 1,1 × 1,5 × 1,1; mesas 2 × 1 × 0,9; Lantern 0,2 × 0,35 × 0,2; HomemadeBomb 0,3 × 0,2 × 0,2; ExplosiveCharge 0,35 × 0,25 × 0,15; Recycler 1,6 × 1,6 × 1; ScrapCrate 1 × 0,6 × 0,6. Si el modelo final mide otra cosa, se corrige acá y en `PIECES`.
+**Encastres:** los pisos van a la altura del borde de arriba de pared, marco o dos medias paredes; piso con piso por los lados; techo sobre borde de arriba de pared; escalera sobre cimiento o piso; puerta solo en DoorFrame; paredes, medias y marcos en borde de cimiento o piso, o sobre otra vertical. Triángulos y cuadrados comparten lados de 3 m. Sockets 0–3 = lados (0–2 en los triángulos), 4 = arriba; los nuevos se suman después.
+**Choque:** `forEachPieceCollider(pieza, cb)` da todas las formas de una pieza (el marco, tres cajas; escalera y techo, escalones de ≤ 0,375 m). `sim` suma el choque `prism` (triángulo equilátero con altura) para cuerpo, rayo y proyectil. Puerta abierta: caja girada. Farol y bolsa de dormir no frenan el cuerpo, sí el rayo.
+
+**Estabilidad**, entera de 0 a 100. Cimiento 100. Cada pieza toma el mejor apoyo: `floor(apoyo × k / 100)`; k 90 para lo vertical, la puerta y la escalera; 80 para piso o techo sobre vertical; 60 de piso a piso. Con menos de 20 no se puede poner (`Unstable`) y lo que baja de 20 cae. No se guarda ni viaja: se deduce de los encastres. Un colocable vive mientras viva la pieza en la que se apoya.
+
+**Armario de herramientas:** reclama 25 m a la redonda (distancia en 3D a `pos`). Quien lo pone queda autorizado. En zona reclamada, solo los autorizados construyen, mejoran, reparan, demuelen o levantan: `NotAuthorized`. Dos armarios no se pueden poner a menos de 50 m salvo que quien lo pone esté autorizado en el otro. Contenedor de 24; cada hora de mundo gasta el 10 % diario del costo de todo lo que cubre (÷ 24, acumulando fracciones). **Desgaste:** lo no cubierto o sin materiales pierde toda su vida en 1 h (Twig), 12 h (Wood), 24 h (Stone), 48 h (Metal); colocables como Wood. `server.json`: `upkeep: true`.
+
+**Puertas y cerraduras.** Sin cerradura, abre cualquiera. `AddLock` gasta un CodeLock (solo autorizados o dueño) y queda sin trabar; `SetCode` pide 4 dígitos, traba y recuerda a quien lo puso; `EnterCode` correcto recuerda al que lo escribió (hasta cambiar el código). Mal código: 5 de daño y, a los 5 errores en un minuto, 60 s de espera por persona y puerta. Trabada solo abren, traban o destraban los recordados: `Locked`. También se pone en cajas y armarios. Solo se pide código a ≤ 3 m y con línea de vista.
+
+**Romper.** Multiplicador del daño del arma por nivel: golpe — Twig 1, Wood 0,3, Stone 0,05, Metal 0,02; bala o flecha — 1, 0,1, 0,03, 0,02. La puerta y los colocables valen como su nivel (colocable = Wood). Explosivos (se ponen con el objeto en la mano sobre una cara, también pared: `socket = 255`; explotan a los 6 s la casera y 10 s la carga): HomemadeBomb 220 a la pieza tocada, 80 a 3 m; ExplosiveCharge 550 y 200 a 4 m, igual para todo nivel; a jugadores 100 en el centro y baja con la distancia si hay línea de vista. En zona ajena sí se pueden poner.
+
+**Bolsa de dormir:** 8 por jugador, solo del que la puso, espera de 120 s después de cada uso. `RespawnAt` muerto; sin elegir, la costa de siempre.
+
+## 15. Equipo inicial
+`kit: "normal"`, el de siempre: Rock, Torch y 1 Bandage. El de la etapa 1 queda como `kit: "prueba"` en `server.json` (`--kit prueba`, `AMON_KIT=prueba`), más 1000 Wood, 1000 Stone, 1000 Metal, 500 Scrap, 200 Cloth, Hammer, mesa 1 y armario: lo usan `tools/e2e`, `tools/bots` y los tests. El programa nunca lo pide.
+
+## 16. Guardado (migración 2)
+`pieces` suma `state`, `placed_at`, `items` (JSON como el inventario) y `extra` (JSON: código, recordados, autorizados, hora de disponibilidad, fracción de gasto). `players` suma `blueprints`. Una partida de la etapa 1 abre y conserva todo: sus piezas ya son Wood.

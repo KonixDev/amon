@@ -3,7 +3,9 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { WorldSize } from '@amon/shared/config'
-import { createStarterInventory } from '@amon/shared/game'
+import { createStarterInventory, takeItem } from '@amon/shared/game'
+import type { Inventory } from '@amon/shared/game'
+import { ItemId } from '@amon/shared/protocol'
 import { identityOf } from '../../../server/src/game/identity.ts'
 import { Store } from '../../../server/src/store.ts'
 
@@ -22,7 +24,14 @@ export interface TestServer {
   stop(): Promise<void>
 }
 
-/** Deja escrita una partida guardada con un jugador en cada lugar, con el equipo inicial, y la abre. */
+/** El equipo de prueba sin la madera: que construyan con lo que juntan. */
+function kit(): Inventory {
+  const inventory = takeItem(createStarterInventory('prueba'), ItemId.Wood, 1000)
+  if (!inventory) throw new Error('el equipo de prueba cambió')
+  return inventory
+}
+
+/** Deja escrita una partida guardada con un jugador en cada lugar, con ese equipo, y la abre. */
 export async function startServer(seed: number, size: WorldSize, places: readonly Place[]): Promise<TestServer> {
   const dir = await mkdtemp(join(tmpdir(), 'amon-bots-'))
   const store = new Store(dir, { seed, size })
@@ -30,7 +39,7 @@ export async function startServer(seed: number, size: WorldSize, places: readonl
     world: { nextId: places.length + 1, worldMs: 0, dayTime: 0.5 },
     players: places.map((place, i) => ({
       id: i + 1, identity: identityOf(tokenOf(i)), name: `Bot ${i + 1}`, ...place,
-      hp: 100, dead: false, selected: 0, inventory: createStarterInventory(),
+      hp: 100, dead: false, selected: 0, inventory: kit(),
     })),
     pieces: [], removedPieces: [], bags: [], removedBags: [], resources: [], removedResources: [],
   })
@@ -39,7 +48,7 @@ export async function startServer(seed: number, size: WorldSize, places: readonl
   const log = Bun.file(join(dir, 'server.log'))
   const child = Bun.spawn(
     [process.execPath, 'server/src/main.ts', '--port', '0', '--seed', String(seed), '--size', String(size), '--data', dir],
-    { cwd: ROOT, env: { ...process.env, AMON_NO_CLIENT: '1' }, stdin: 'ignore', stdout: log, stderr: log },
+    { cwd: ROOT, env: { ...process.env, AMON_NO_CLIENT: '1', AMON_KIT: 'prueba' }, stdin: 'ignore', stdout: log, stderr: log },
   )
   const stop = async (): Promise<void> => {
     child.kill()

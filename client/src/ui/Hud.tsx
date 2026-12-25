@@ -1,5 +1,5 @@
 import { ActionCode, ChatKind, ItemId, MAX_CHAT } from '@amon/shared/protocol'
-import { BELT_SLOTS, PIECES, countItem, rangedOf } from '@amon/shared/game'
+import { BELT_SLOTS, countItem, pieceCost, rangedOf } from '@amon/shared/game'
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import type { GameSession } from '../game/session.ts'
 import type { UiState } from '../game/state.ts'
@@ -61,7 +61,7 @@ function Vital({ name, value, max, kind }: { name: string; value: number; max: n
 /** Lo que pasa cerca de la mira: construir, juntar, recargar y avisos. */
 function Center({ ui }: { ui: UiState }) {
   const { build, busy, notice } = ui
-  const cost = build && PIECES[build.piece].cost[1][0]
+  const cost = build && pieceCost(build.piece)?.[0]
   return (
     <div class="center">
       {notice && <p key={notice.key} class="notice">{TEXTOS.codes[notice.code]}</p>}

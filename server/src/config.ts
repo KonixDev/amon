@@ -5,6 +5,8 @@ import {
   DEFAULT_PORT, DEFAULT_WORLD_SIZE, GAME_NAME, WORLD_SIZES,
 } from '@amon/shared/config'
 import type { WorldSize } from '@amon/shared/config'
+import { KIT_NAMES } from '@amon/shared/game'
+import type { KitName } from '@amon/shared/game'
 import { MAX_PASSWORD, MAX_SNAPSHOT_PLAYERS } from '@amon/shared/protocol'
 
 export interface ServerConfig {
@@ -21,6 +23,8 @@ export interface ServerConfig {
   gatherRate: number
   /** Lo que dura un día entero, en minutos. */
   dayLength: number
+  /** Equipo con el que se entra: `prueba` trae armas y materiales, para herramientas y tests. */
+  kit: KitName
   /** Pobladores simulados. Se guarda, pero recién funciona en la etapa 3. */
   bots: number
   /** Identidades (se ven en la consola cuando alguien entra). */
@@ -39,7 +43,7 @@ export const EXIT_PORT_BUSY = 3
 export function defaultConfig(seed: number): ServerConfig {
   return {
     name: `Servidor de ${GAME_NAME}`, host: '0.0.0.0', port: DEFAULT_PORT, maxPlayers: 50, seed,
-    size: DEFAULT_WORLD_SIZE, password: '', pvp: true, gatherRate: 1, dayLength: 60, bots: 0, admins: [],
+    size: DEFAULT_WORLD_SIZE, password: '', pvp: true, gatherRate: 1, dayLength: 60, kit: 'normal', bots: 0, admins: [],
   }
 }
 
@@ -83,6 +87,12 @@ export function mergeConfig(base: ServerConfig, values: Values, label: (key: str
         break
       case 'gatherRate': out.gatherRate = number(value, where, 0.1, 100, false); break
       case 'dayLength': out.dayLength = number(value, where, 1, 1440, false); break
+      case 'kit': {
+        const kit = KIT_NAMES.find((name) => name === value)
+        if (kit === undefined) throw new ConfigError(`${where} tiene que ser ${KIT_NAMES.join(' o ')}`)
+        out.kit = kit
+        break
+      }
       case 'bots': out.bots = number(value, where, 0, 100, true); break
       case 'admins':
         if (!Array.isArray(value) || !value.every((v) => typeof v === 'string' && /^[0-9a-f]{16,64}$/.test(v))) {
@@ -98,6 +108,7 @@ export function mergeConfig(base: ServerConfig, values: Values, label: (key: str
 
 const ENV_KEYS = {
   name: 'AMON_NAME', port: 'AMON_PORT', maxPlayers: 'AMON_MAX_PLAYERS', seed: 'AMON_SEED', size: 'AMON_SIZE',
+  kit: 'AMON_KIT',
 } as const
 
 /** Variables de entorno sobre `base`. Las vacías no cuentan. */
@@ -109,6 +120,7 @@ export function readConfig(env: Readonly<Record<string, string | undefined>>, ba
 
 const FLAGS: Readonly<Record<string, string>> = {
   '--port': 'port', '--name': 'name', '--seed': 'seed', '--size': 'size', '--day-length': 'dayLength', '--data': 'data',
+  '--kit': 'kit',
 }
 
 /** `--bandera valor` o `--bandera=valor`. */

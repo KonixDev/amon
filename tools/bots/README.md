@@ -1,9 +1,9 @@
 # Jugadores simulados
 
-Clientes sin gráficos que hablan el protocolo real y predicen su cuerpo con `stepPlayer`, igual que el juego. Sirven para probar de punta a punta y para medir el servidor. Juegan con las reglas: la madera que gastan la juntan, y no usan comandos de administrador.
+Clientes sin gráficos que hablan el protocolo real y predicen su cuerpo con `stepPlayer`, igual que el juego. Sirven para probar de punta a punta y para medir el servidor. Juegan con las reglas y no usan comandos de administrador.
 
 ```sh
-AMON_NO_CLIENT=1 bun server/src/main.ts --port 31234 --seed 7 --data /tmp/amon-bots   # en una terminal
+AMON_NO_CLIENT=1 bun server/src/main.ts --port 31234 --seed 7 --kit prueba --data /tmp/amon-bots   # en una terminal
 bun run bots --url ws://127.0.0.1:31234/ws --count 20 --seconds 60 --mode mixto --pid <pid> --json salida.json
 ```
 
@@ -27,6 +27,7 @@ Sale con 0 si entraron todos y no se cortó ninguno. Con Ctrl+C termina antes e 
 - **Llegaron tarde (`lateSteps`):** pasos que el proceso de los bots no dio a tiempo. Si no es cerca de 0, el límite es la máquina de los bots y no el servidor.
 
 ## Lo que hay que saber
+- El servidor va con `--kit prueba`: con el equipo normal nadie tiene plano ni pistola, y `construir` y `pelear` no hacen nada. Ese equipo trae 1000 de madera, así que se construye desde el arranque.
 - Todos los bots corren en un proceso y comparten el terreno generado; las piezas y los árboles talados son de cada uno.
 - En un mapa grande aparecen repartidos por la costa, que es el caso liviano para el servidor: cada uno ve a pocos. `pelear` camina hacia el bot más cercano del proceso cuando no ve a nadie; es lo único que saben por fuera del protocolo.
 - El test (`bun test tools/bots`) levanta el servidor real con una partida guardada que ubica a cada jugador, así no depende de en qué costa aparecen.

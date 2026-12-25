@@ -2,7 +2,7 @@
 export const GAME_NAME = 'AMON'
 export const GAME_VERSION = '0.1.0'
 export const DEFAULT_PORT = 28900
-export const PROTOCOL_VERSION = 1
+export const PROTOCOL_VERSION = 2
 /** Sube cada vez que cambia el mundo que sale de una semilla. */
 export const WORLDGEN_VERSION = 1
 

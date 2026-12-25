@@ -1,6 +1,6 @@
 /**
  * Dos Chrome con perfiles separados contra un servidor real: Ana entra por localhost y Beto por la IP de la red local.
- * Nada de atajos: la madera se junta talando y nadie muere por un comando. Lo único que se acomoda desde
+ * Nada de atajos: talar suma madera de verdad y nadie muere por un comando. Lo único que se acomoda desde
  * afuera, con el servidor apagado, es dónde está parado cada uno.
  */
 import { Button, ItemId, PieceKind } from '@amon/shared/protocol'
@@ -78,7 +78,8 @@ await scenario('juego', [server], async () => {
   const leaving = walkTo(b, clearing(9.5).x, clearing(9.5).z, 0.4, 8000)
   await lookAt(a, place.tx, heightAt(world, place.tx, place.tz) + 1.4, place.tz)
   let wood = await stateOf(a)
-  for (let hit = 0; hit < 8 && countOf(wood, ItemId.Wood) < 70; hit++) {
+  const enough = countOf(wood, ItemId.Wood) + 70
+  for (let hit = 0; hit < 8 && countOf(wood, ItemId.Wood) < enough; hit++) {
     await use(a)
     if (hit === 1) {
       await Bun.sleep(200)
@@ -87,7 +88,7 @@ await scenario('juego', [server], async () => {
     await Bun.sleep(900)
     wood = await stateOf(a)
   }
-  check('Ana juntó la madera talando', countOf(wood, ItemId.Wood) >= 70, countOf(wood, ItemId.Wood))
+  check('Ana juntó madera talando', countOf(wood, ItemId.Wood) >= enough, countOf(wood, ItemId.Wood))
   await leaving
   await select(a, PLAN)
   for (const [piece, pitch, name] of [[PieceKind.Foundation, -0.42, 'el cimiento'], [PieceKind.Wall, -0.2, 'la pared']] as const) {

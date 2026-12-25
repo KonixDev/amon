@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
-import { ActionCode, HitZone, INVENTORY_SLOTS, ItemId, Tier } from '../src/protocol/index.ts'
+import { ActionCode, HitZone, INVENTORY_SLOTS, ItemId } from '../src/protocol/index.ts'
 import {
-  ITEMS, RESOURCES, addItem, applySpread, computeDamage, computePieceDamage, countItem, createFireState,
+  ITEMS, RESOURCES, addItem, applySpread, computeDamage, countItem, createFireState,
   createInventory, createStarterInventory, gatherHit, isEmpty, moveItem, resourceHpByte, selectSlot, startReload,
   takeFromSlot, takeItem, tickFire, transferAll, tryFire, trySwing,
 } from '../src/game/index.ts'
@@ -23,11 +23,6 @@ describe('daño', () => {
     ['una venda no lastima', ItemId.Bandage, HitZone.Head, 0, 0],
   ])('%s', (_name, item, zone, distance, damage) => {
     expect(computeDamage(item, zone, distance)).toBe(damage)
-  })
-
-  test('una pared de madera (250) aguanta 25 hachazos', () => {
-    expect(Math.ceil(250 / computePieceDamage(ItemId.StoneHatchet, Tier.Wood))).toBe(25)
-    expect(computePieceDamage(ItemId.Wood, Tier.Wood)).toBe(0)
   })
 })
 
@@ -75,15 +70,21 @@ describe('recursos', () => {
 })
 
 describe('inventario', () => {
-  test('equipo inicial: 20 flechas, 36 balas, 2 vendas y nada de madera', () => {
-    const kit = createStarterInventory()
+  test('equipo inicial: piedra, antorcha y una venda', () => {
+    const kit = createStarterInventory('normal').filter((s) => s.item !== ItemId.None)
+    expect(kit.map((s) => [s.item, s.count])).toEqual([[ItemId.Rock, 1], [ItemId.Torch, 1], [ItemId.Bandage, 1]])
+  })
+
+  test('equipo de prueba: 20 flechas, 36 balas, 2 vendas y materiales', () => {
+    const kit = createStarterInventory('prueba')
     const total = (weapon: ItemId, ammo: ItemId): number =>
       countItem(kit, ammo) + (kit.find((s) => s.item === weapon)?.extra ?? 0)
     expect(kit).toHaveLength(30)
     expect(total(ItemId.Bow, ItemId.Arrow)).toBe(20)
     expect(total(ItemId.Pistol9mm, ItemId.Ammo9mm)).toBe(36)
     expect(countItem(kit, ItemId.Bandage)).toBe(2)
-    expect(countItem(kit, ItemId.Wood)).toBe(0)
+    for (const item of [ItemId.Wood, ItemId.Stone, ItemId.Metal]) expect(countItem(kit, item)).toBe(1000)
+    expect([ItemId.Scrap, ItemId.Cloth, ItemId.Hammer, ItemId.Workbench1, ItemId.ToolCupboard].map((i) => countItem(kit, i))).toEqual([500, 200, 1, 1, 1])
     expect(kit.slice(0, 5).map((s) => s.item)).toEqual(
       [ItemId.Rock, ItemId.StoneHatchet, ItemId.BuildingPlan, ItemId.Bow, ItemId.Pistol9mm])
   })
@@ -191,7 +192,7 @@ describe('inventario', () => {
   })
 
   test('la bolsa pasa todo lo que entra y se queda con el resto', () => {
-    const bag = createStarterInventory()
+    const bag = createStarterInventory('prueba')
     const moved = transferAll(bag, createInventory())
     expect(isEmpty(moved.from)).toBe(true)
     expect(moved.to.find((s) => s.item === ItemId.Pistol9mm)?.extra).toBe(12)
@@ -204,7 +205,7 @@ describe('fireControl', () => {
   const PISTOL = 4
   const BOW = 3
   const ready = (slot: number) => {
-    const inventory = createStarterInventory()
+    const inventory = createStarterInventory('prueba')
     return { inventory, state: createFireState(inventory, slot, 0) }
   }
 

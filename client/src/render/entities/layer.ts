@@ -7,7 +7,7 @@ import { PIECES } from '@amon/shared/game'
 import type { EntityHost } from '../api.ts'
 import type { GameEntities, PlayerView } from './api.ts'
 import { Effects, glowTexture } from './effects.ts'
-import { loadEntityModels } from './models.ts'
+import { genericPiece, loadEntityModels } from './models.ts'
 import type { Models } from './models.ts'
 import { PlayerFigure } from './players.ts'
 import { ViewModel } from './viewmodel.ts'
@@ -49,7 +49,7 @@ export class Entities implements GameEntities {
     host.add(this.view.root)
     for (const piece of Object.values(PieceKind)) {
       const def = PIECES[piece]
-      const box = new BoxGeometry(def.hx * 2 + 0.02, def.hy * 2 + 0.02, def.hz * 2 + 0.02).translate(0, def.centerY, 0)
+      const box = new BoxGeometry(def.hx * 2 + 0.02, def.hy * 2 + 0.02, def.hz * 2 + 0.02).translate(def.centerX, def.centerY, def.centerZ)
       const ghost = new Group()
       ghost.add(new Mesh(box, this.good), new LineSegments(new EdgesGeometry(box), this.goodLine))
       ghost.visible = false
@@ -124,7 +124,8 @@ export class Entities implements GameEntities {
     const placed = this.pieces.get(id)
     if (!placed || !this.models || !this.host) return
     const { at } = placed
-    const object = this.models.pieces[at.piece].clone()
+    const model = this.models.pieces[at.piece] ??= genericPiece(at.piece)
+    const object = model.clone()
     object.position.set(at.x, at.y, at.z)
     object.rotation.y = at.yaw
     // No se mueven: la matriz se calcula una vez.

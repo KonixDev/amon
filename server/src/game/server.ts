@@ -269,7 +269,7 @@ export class GameServer {
     const { core } = this
     const saved = this.store?.findPlayer(identity)
     if (!saved) {
-      return createPlayer(core.newId(), identity, name, pickSpawn(core), createStarterInventory(), 0, core.time)
+      return createPlayer(core.newId(), identity, name, pickSpawn(core), createStarterInventory(core.rules.kit), 0, core.time)
     }
     const player = createPlayer(saved.id, identity, name, saved, saved.inventory, saved.selected, core.time)
     player.hp = saved.hp
@@ -363,6 +363,8 @@ export class GameServer {
     const { core } = this
     if (message.type === 'Chat') return this.chat(player, message.text)
     if (message.type === 'Respawn') return respawn(core, player)
+    // Todavía sin reglas: también a un muerto le toca `Invalid`.
+    if (message.type === 'RespawnAt') return ActionCode.Invalid
     if (player.dead) return ActionCode.Dead
     // Termina la recarga que venció y nota si cambió el arma, antes de decidir nada.
     applyFire(core, player, tickFire(player.fire, player.inventory, at))
@@ -391,6 +393,7 @@ export class GameServer {
       case 'Build': return build(core, player, message)
       case 'Interact': return interact(core, player, message.entityId)
       case 'UseItem': return useItem(core, player, message.slot)
+      // Las acciones 14 a 23 llegan con las próximas fases de la etapa 2.
       default: return ActionCode.Invalid
     }
   }

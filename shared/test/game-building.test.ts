@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
-import { ActionCode, Button, ItemId, PieceKind, Tier } from '../src/protocol/index.ts'
+import { ActionCode, Button, FREE_SOCKET, ItemId, PieceKind, Tier } from '../src/protocol/index.ts'
 import {
-  addItem, countItem, createInventory, nearestSocket, payFor, pieceMaxHp, placedCollider, socketTransform,
+  PIECES, TIER_ORDER, addItem, buildTierOf, computePieceDamage, countItem, createInventory, nearestSocket, payFor, pieceCollider, pieceCost, pieceMaxHp, placedCollider, socketTransform,
   validatePlacement,
 } from '../src/game/index.ts'
 import type { Occupant, Placement, PlacementContext, PlacementRequest } from '../src/game/index.ts'
@@ -70,6 +70,58 @@ describe('costos', () => {
     expect(payFor(wood(39), Foundation)).toBeNull()
     expect(payFor(wood(29), Wall)).toBeNull()
     expect(pieceMaxHp(Wall, Tier.Wood)).toBe(250)
+  })
+
+  test('una pared de madera (250) aguanta 25 hachazos', () => {
+    expect(Math.ceil(250 / computePieceDamage(ItemId.StoneHatchet, Tier.Wood))).toBe(25)
+    expect(computePieceDamage(ItemId.Wood, Tier.Wood)).toBe(0)
+  })
+
+  test('niveles de la etapa 2: costo por tamaño, redondeado para arriba, y vida', () => {
+    const { Twig, Wood, Stone, Metal } = Tier
+    expect(TIER_ORDER).toEqual([Twig, Wood, Stone, Metal])
+    const costs = (piece: PieceKind) => TIER_ORDER.map((tier) => pieceCost(piece, tier)?.map((c) => [c.item, c.count]) ?? null)
+    expect(costs(PieceKind.DoorFrame)).toEqual([[[ItemId.Wood, 16]], [[ItemId.Wood, 96]], [[ItemId.Stone, 144]], [[ItemId.Metal, 96]]])
+    expect(costs(PieceKind.FloorTri)).toEqual([[[ItemId.Wood, 5]], [[ItemId.Wood, 30]], [[ItemId.Stone, 45]], [[ItemId.Metal, 30]]])
+    expect(costs(PieceKind.Door)).toEqual([null, [[ItemId.Wood, 60]], null, [[ItemId.Metal, 80]]])
+    expect(costs(PieceKind.Furnace)).toEqual([null, [[ItemId.Furnace, 1]], null, null])
+    expect(costs(PieceKind.Recycler)).toEqual([null, null, null, null])
+    expect(TIER_ORDER.map((tier) => pieceMaxHp(PieceKind.Roof, tier))).toEqual([10, 250, 500, 1000])
+    expect(TIER_ORDER.map((tier) => pieceMaxHp(PieceKind.Door, tier))).toEqual([0, 200, 0, 800])
+    // Lo que no existe en un nivel no se puede pagar.
+    expect(payFor(addItem(createInventory(), ItemId.Wood, 1000).inventory, PieceKind.Door, Twig)).toBeNull()
+  })
+
+  test('toda pieza menos las del mundo se puede pagar en el nivel con el que se pone', () => {
+    for (const piece of Object.values(PieceKind)) {
+      const { group } = PIECES[piece]
+      expect(group).toBe(piece < 32 ? 'structure' : piece < 64 ? 'placeable' : 'world')
+      expect(pieceCost(piece) === null).toBe(group === 'world')
+      expect(pieceMaxHp(piece, buildTierOf(piece))).toBeGreaterThan(0)
+    }
+  })
+})
+
+describe('piezas de la etapa 2', () => {
+  test('todavía no encastran en ningún lado, ni sueltas ni apoyadas', () => {
+    const site = new Site()
+    const base = site.build(Foundation, 0, 0, 0, -4)
+    for (const piece of Object.values(PieceKind)) {
+      if (piece === Foundation || piece === Wall) continue
+      for (const socket of [0, 4, FREE_SOCKET]) {
+        expect(site.code(piece, 0, socket)).toBe(ActionCode.NoSnap)
+        expect(site.code(piece, base, socket)).toBe(ActionCode.NoSnap)
+      }
+    }
+  })
+
+  test('triángulo y puerta: el origen queda en el borde y la caja gira con él', () => {
+    const at = { x: 10, y: 1, z: 20, yaw: Math.PI / 2 }
+    // Con un cuarto de vuelta, el +z local mira a +x y el +x local a -z.
+    const tri = pieceCollider(PieceKind.FloorTri, at, 1)
+    expect([tri.x, tri.y, tri.z]).toEqual([expect.closeTo(10 + 1.299, 3), expect.closeTo(0.9, 9), expect.closeTo(20, 9)])
+    const door = pieceCollider(PieceKind.Door, at, 1)
+    expect([door.x, door.y, door.z]).toEqual([expect.closeTo(10, 9), expect.closeTo(2.1, 9), expect.closeTo(20 - 0.55, 9)])
   })
 })
 

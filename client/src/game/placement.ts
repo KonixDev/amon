@@ -5,6 +5,9 @@ import { BUILD_RANGE, PIECES, socketTransform, validatePlacement } from '@amon/s
 import type { Placement, PlacementContext, PlacementRequest } from '@amon/shared/game'
 import { createRay, createRayHit, raycastWorld, resetHit, setRayFromView } from '@amon/shared/sim'
 
+/** Las que ofrece el plano: las demás todavía no encastran en nada. */
+export const PLAN_PIECES: readonly PieceKind[] = [PieceKind.Foundation, PieceKind.Wall]
+
 /** A cuánto del punto mirado puede quedar un encastre para que valga. */
 const SNAP_REACH = 2.4
 /** Mirando al vacío, la pieza suelta va a esta distancia. */

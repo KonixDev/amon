@@ -6,7 +6,7 @@ import type { AnimationAction, AnimationClip, Object3D } from 'three'
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js'
 import { ItemId, PlayerFlag } from '@amon/shared/protocol'
 import type { PlayerView } from './api.ts'
-import { dummyPlayer } from './models.ts'
+import { dummyPlayer, itemModel } from './models.ts'
 import type { Models } from './models.ts'
 
 const LOOPS = ['idle', 'walk', 'run', 'crouch_idle', 'crouch_walk'] as const
@@ -199,7 +199,7 @@ export class PlayerFigure {
     if (item === this.item) return
     this.item = item
     this.grip.clear()
-    const model = this.models.items.get(item)
+    const model = itemModel(this.models, item)
     if (model) this.grip.add(model.clone())
   }
 

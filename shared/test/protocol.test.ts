@@ -1,8 +1,9 @@
 import { describe, expect, test } from 'bun:test'
 import { MAX_MESSAGE_BYTES } from '../src/config.ts'
 import {
-  ActionCode, ActionKind, CLIENT_MESSAGES, ChatKind, EntityKind, HitZone, INVENTORY_SLOTS, ImpactKind,
-  ItemId, PieceKind, RejectCode, SERVER_MESSAGES, Tier, decodeClient, decodeServer, encodeClient, encodeServer,
+  ANY_SLOT, ActionCode, ActionKind, CLIENT_MESSAGES, ChatKind, ClaimState, EntityKind, FREE_SOCKET, HitZone,
+  INVENTORY_SLOTS, ImpactKind, ItemId, MAX_BEDS, MAX_CONTAINER_SLOTS, MAX_CRAFT_JOBS, PieceKind, PieceState,
+  RejectCode, SERVER_MESSAGES, Side, Tier, UseAction, decodeClient, decodeServer, encodeClient, encodeServer,
 } from '../src/protocol/index.ts'
 import type { ClientMessage, ServerMessage } from '../src/protocol/index.ts'
 
@@ -24,6 +25,17 @@ const CLIENT: ClientMessage[] = [
   { type: 'Respawn' },
   { type: 'Ping', clientTime: 1234.56789 },
   { type: 'UseItem', slot: 3 },
+  { type: 'Craft', item: ItemId.Hammer, count: 20 },
+  { type: 'CancelCraft', index: 7 },
+  { type: 'Upgrade', pieceId: 4294967295, tier: Tier.Metal },
+  { type: 'Repair', pieceId: 5 },
+  { type: 'Demolish', pieceId: 6 },
+  { type: 'Use', pieceId: 7, action: UseAction.SetCode, code: '0042' },
+  { type: 'CloseContainer' },
+  { type: 'Transfer', fromSide: Side.Own, from: 29, toSide: Side.Container, to: ANY_SLOT, count: 1000 },
+  { type: 'Learn', item: ItemId.ExplosiveCharge },
+  { type: 'DropItem', slot: 29, count: 65535 },
+  { type: 'RespawnAt', pieceId: 8 },
 ]
 const SERVER: ServerMessage[] = [
   { type: 'Welcome', protocol: 1, worldgen: 1, playerId: 3, seed: 4294967295, size: 8192, time: 1, dayTime: 0.5, dayLengthSec: 3600, serverName: 'Isla', pos, yaw: 0 },
@@ -38,8 +50,8 @@ const SERVER: ServerMessage[] = [
   },
   { type: 'EntityEnter', id: 4, kind: EntityKind.Projectile, name: '', pos, vel: pos, item: ItemId.Arrow },
   { type: 'EntityLeave', id: 4 },
-  { type: 'BuildAdd', pieces: [{ id: 1, piece: PieceKind.Foundation, tier: Tier.Wood, pos, yaw: 0.25, hp: 250, owner: 3 }] },
-  { type: 'BuildUpdate', id: 1, hp: 10, tier: Tier.Wood },
+  { type: 'BuildAdd', pieces: [{ id: 1, piece: PieceKind.Foundation, tier: Tier.Wood, pos, yaw: 0.25, hp: 250, owner: 3, state: 0 }] },
+  { type: 'BuildUpdate', id: 1, hp: 10, tier: Tier.Stone, state: PieceState.Open | PieceState.HasLock | PieceState.Locked | PieceState.On },
   { type: 'BuildRemove', id: 1 },
   { type: 'ResourceState', resources: [{ resourceId: (4095 << 10) | 1023, hp: 0 }, { resourceId: 0, hp: 255 }] },
   { type: 'Inventory', slots: Array.from({ length: INVENTORY_SLOTS }, (_, i) => ({ item: i === 0 ? ItemId.Wood : ItemId.None, count: i, extra: 0 })), selected: 2 },
@@ -54,6 +66,15 @@ const SERVER: ServerMessage[] = [
   { type: 'Pong', clientTime: 0.1, time: 8 },
   { type: 'Gathered', item: ItemId.Wood, count: 12 },
   { type: 'DayTime', dayTime: 0.75 },
+  {
+    type: 'Container', pieceId: 9, piece: PieceKind.Furnace, on: true,
+    slots: Array.from({ length: MAX_CONTAINER_SLOTS }, (_, i) => ({ item: i % 2 ? ItemId.Metal : ItemId.None, count: i, extra: 0 })),
+  },
+  { type: 'ContainerClosed' },
+  { type: 'CraftQueue', jobs: Array.from({ length: MAX_CRAFT_JOBS }, () => ({ item: ItemId.Arrow, count: 20, leftMs: 1500, totalMs: 3000 })) },
+  { type: 'Blueprints', items: [ItemId.Smg, ItemId.CodeLock] },
+  { type: 'Claim', state: ClaimState.Own, upkeepSec: 86400 },
+  { type: 'Beds', beds: Array.from({ length: MAX_BEDS }, (_, i) => ({ pieceId: i, pos, readyInMs: 120_000 })) },
 ]
 
 /** Un f32 o un ángulo cuantizado no vuelve idéntico: se compara con tolerancia chica. */
@@ -78,8 +99,8 @@ describe('ida y vuelta', () => {
   test('la muestra cubre todos los mensajes y los ids son los del contrato', () => {
     expect(CLIENT.map((m) => m.type).sort()).toEqual(Object.keys(CLIENT_MESSAGES).sort() as ClientMessage['type'][])
     expect(SERVER.map((m) => m.type).sort()).toEqual(Object.keys(SERVER_MESSAGES).sort() as ServerMessage['type'][])
-    expect(Object.values(CLIENT_MESSAGES).map((m) => m.id)).toEqual(Array.from({ length: 13 }, (_, i) => i + 1))
-    expect(Object.values(SERVER_MESSAGES).map((m) => m.id)).toEqual(Array.from({ length: 21 }, (_, i) => i + 64))
+    expect(Object.values(CLIENT_MESSAGES).map((m) => m.id)).toEqual(Array.from({ length: 24 }, (_, i) => i + 1))
+    expect(Object.values(SERVER_MESSAGES).map((m) => m.id)).toEqual(Array.from({ length: 27 }, (_, i) => i + 64))
   })
   test.each(CLIENT)('cliente: $type', (message) => {
     const bytes = encodeClient(message)
@@ -115,7 +136,7 @@ describe('entrada hostil', () => {
       let bytes: Uint8Array
       if (i % 2 === 0) {
         bytes = Uint8Array.from({ length: random(80) }, () => random(256))
-        if (bytes.length > 0) bytes[0] = random(2) ? 1 + random(13) : 64 + random(21)
+        if (bytes.length > 0) bytes[0] = random(2) ? 1 + random(24) : 64 + random(27)
       } else {
         const source = samples[random(samples.length)]!
         bytes = source.slice(0, random(3) === 0 ? random(source.length) : source.length)
@@ -168,6 +189,46 @@ describe('entrada hostil', () => {
     expect(decodeServer(new Uint8Array([72, 255, 255]))).toBeNull()
     expect(decodeServer(patched(encodeServer(SERVER[0]!), 13, (v) => v.setUint16(0, 5000, true)))).toBeNull()
     expect(decodeClient(new Uint8Array(MAX_MESSAGE_BYTES + 1).fill(10))).toBeNull()
+  })
+
+  test('etapa 2: topes y enumerados desconocidos', () => {
+    const client = (...bytes: number[]) => decodeClient(new Uint8Array(bytes))
+    const server = (...bytes: number[]) => decodeServer(new Uint8Array(bytes))
+    expect(client(14, ItemId.Torch, 1)).toEqual({ type: 'Craft', item: ItemId.Torch, count: 1 })
+    for (const [item, count] of [[ItemId.Torch, 0], [ItemId.Torch, 21], [48, 1]]) expect(client(14, item, count)).toBeNull()
+    expect(client(15, 8)).toBeNull()
+    for (const tier of [0, 5]) expect(client(16, 1, 0, 0, 0, tier)).toBeNull()
+    for (const action of [0, 11]) expect(client(19, 1, 0, 0, 0, action, 0, 0)).toBeNull()
+    expect(client(19, 1, 0, 0, 0, UseAction.EnterCode, 5, 0, 49, 50, 51, 52, 53)).toBeNull()
+    expect(client(21, 0, 47, 1, 47, 1, 0)).not.toBeNull()
+    for (const [fromSide, from, toSide, to] of [[2, 0, 0, 0], [0, 0, 2, 0], [0, 48, 1, 0], [0, ANY_SLOT, 1, 0], [0, 0, 1, 48], [0, 0, 1, 254]]) {
+      expect(client(21, fromSide, from, toSide, to, 1, 0)).toBeNull()
+    }
+    expect(client(23, INVENTORY_SLOTS, 1, 0)).toBeNull()
+    const build = encodeClient({ type: 'Build', piece: PieceKind.SmallBox, targetId: 0, socket: FREE_SOCKET, pos, yaw: 0 })
+    expect(decodeClient(build)).toMatchObject({ piece: PieceKind.SmallBox, socket: FREE_SOCKET })
+    // Entre un grupo de piezas y el siguiente hay números sin dueño.
+    for (const piece of [0, 12, 31, 44, 63, 66, 255]) expect(decodeClient(patched(build, 1, (v) => v.setUint8(0, piece)))).toBeNull()
+
+    expect(server(70, 1, 0, 0, 0, 10, 0, Tier.Wood, 15)).not.toBeNull()
+    expect(server(70, 1, 0, 0, 0, 10, 0, Tier.Wood, 16)).toBeNull()
+    expect(server(85, 1, 0, 0, 0, PieceKind.SmallBox, 0, MAX_CONTAINER_SLOTS + 1, 0)).toBeNull()
+    expect(server(85, 1, 0, 0, 0, PieceKind.SmallBox, 2, 0, 0)).toBeNull()
+    expect(server(87, MAX_CRAFT_JOBS + 1, 0)).toBeNull()
+    expect(server(88, 1, 0, 48)).toBeNull()
+    expect(server(89, 3, 0, 0, 0, 0)).toBeNull()
+    expect(server(90, MAX_BEDS + 1, 0)).toBeNull()
+    const slot = { item: ItemId.None, count: 0, extra: 0 }
+    expect(() => encodeServer({
+      type: 'Container', pieceId: 1, piece: PieceKind.LargeBox, on: false, slots: Array.from({ length: MAX_CONTAINER_SLOTS + 1 }, () => slot),
+    })).toThrow(RangeError)
+    expect(() => encodeClient({ type: 'Craft', item: ItemId.Torch, count: 21 })).toThrow(RangeError)
+    expect(() => encodeClient({ type: 'Use', pieceId: 1, action: UseAction.SetCode, code: '12345' })).toThrow(RangeError)
+  })
+
+  test('cada acción contesta con el id de su mensaje', () => {
+    const ids = Object.fromEntries(Object.entries(CLIENT_MESSAGES).filter(([type]) => !['Hello', 'Input', 'Ping'].includes(type)).map(([type, { id }]) => [type, id]))
+    expect(ActionKind).toEqual(ids as unknown as typeof ActionKind)
   })
 
   test('lo decodificado no comparte memoria con el mensaje recibido', () => {

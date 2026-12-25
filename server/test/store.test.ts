@@ -30,7 +30,7 @@ describe('partida guardada', () => {
     const b = h.join('Beto', 2, 4, -6)
     a.player.inventory = addItem(a.player.inventory, ItemId.Wood, 777).inventory
     a.player.hp = 42
-    const piece = { id: h.game.core.newId(), piece: PieceKind.Wall, tier: Tier.Wood, pos: { x: FLAT.x, y: 1, z: FLAT.z }, yaw: 1, hp: 99, owner: a.player.id }
+    const piece = { id: h.game.core.newId(), piece: PieceKind.Wall, tier: Tier.Wood, pos: { x: FLAT.x, y: 1, z: FLAT.z }, yaw: 1, hp: 99, owner: a.player.id, state: 0 }
     h.game.core.addPiece(piece)
     h.game.core.dirtyPieces.change(piece.id)
     b.player.hp = 1
@@ -124,14 +124,26 @@ describe('server.json', () => {
 
   test.each([
     ['{', 'JSON'], ['[]', 'objeto'], ['{}', 'seed'], ['{"seed":1,"size":3000}', '«size»'],
-    ['{"seed":1,"port":"x"}', '«port»'], ['{"seed":1,"pvp":1}', '«pvp»'], ['{"seed":1,"admins":["Ana"]}', '«admins»'],
+    ['{"seed":1,"port":"x"}', '«port»'], ['{"seed":1,"pvp":1}', '«pvp»'], ['{"seed":1,"admins":["Ana"]}', '«admins»'], ['{"seed":1,"kit":"todo"}', '«kit»'],
   ])('%s: error claro', (text, message) => {
     const dir = tempDir()
     writeFileSync(join(dir, 'server.json'), text)
     expect(() => loadConfig(['--data', dir], {}, 'nada')).toThrow(message)
   })
 
+  test('equipo inicial: normal si nadie dice nada; --kit y AMON_KIT lo cambian y queda', () => {
+    const dir = tempDir()
+    expect(loadConfig(['--data', tempDir()], {}, 'nada').config.kit).toBe('normal')
+    expect(loadConfig(['--data', tempDir()], { AMON_KIT: 'prueba' }, 'nada').config.kit).toBe('prueba')
+    expect(loadConfig(['--data', dir, '--kit', 'prueba'], { AMON_KIT: 'normal' }, 'nada').config.kit).toBe('prueba')
+    expect(loadConfig(['--data', dir], {}, 'nada').config.kit).toBe('prueba')
+    // Una partida de la etapa 1 no lo tiene escrito.
+    writeFileSync(join(dir, 'server.json'), '{"seed":1}')
+    expect(loadConfig(['--data', dir], {}, 'nada').config.kit).toBe('normal')
+  })
+
   test('banderas mal puestas', () => {
+    expect(() => loadConfig(['--data', tempDir(), '--kit', 'todo'], {}, 'x')).toThrow('--kit')
     expect(() => loadConfig(['--nada'], {}, 'x')).toThrow('--nada')
     expect(() => loadConfig(['--port'], {}, 'x')).toThrow('Falta')
   })

@@ -1,10 +1,12 @@
 import { describe, expect, test } from 'bun:test'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { Group, PerspectiveCamera, Texture, Vector3 } from 'three'
+import { Box3, Group, PerspectiveCamera, Texture, Vector3 } from 'three'
 import type { Object3D } from 'three'
-import { ItemId } from '@amon/shared/protocol'
+import { PIECES } from '@amon/shared/game'
+import { ItemId, PieceKind } from '@amon/shared/protocol'
 import { gltfIO } from '../../tools/assets/src/glb.ts'
+import { genericPiece } from '../src/render/entities/models.ts'
 import type { Models } from '../src/render/entities/models.ts'
 import { PISTOL_SIGHTS, ViewModel } from '../src/render/entities/viewmodel.ts'
 import { ICONS } from '../src/ui/icons.tsx'
@@ -87,10 +89,24 @@ describe('pistola apuntada', () => {
   }
 })
 
-test('cada objeto tiene su ícono en assets/', () => {
+test('los íconos nombrados están en assets/', () => {
+  for (const icon of Object.values(ICONS)) expect(existsSync(join(ASSETS, icon))).toBe(true)
+  // Los de la etapa 1 no pueden volver al genérico.
+  for (let item = 1; item <= ItemId.Cloth; item++) expect(ICONS[item as ItemId]).toBeDefined()
+})
+
+test('todo objeto y toda pieza se dibujan, con modelo o con el genérico', () => {
+  const models: Models = { player: null, items: new Map(), pieces: {}, bag: new Group(), arrow: new Group(), missing: [] }
+  const view = new ViewModel(models, new Texture())
+  const camera = new PerspectiveCamera()
   for (const item of Object.values(ItemId)) {
-    const icon = ICONS[item]
-    if (item === ItemId.None) expect(icon).toBeNull()
-    else expect(existsSync(join(ASSETS, icon ?? 'falta'))).toBe(true)
+    view.setHeld(item, true)
+    view.update(1 / 60, camera)
+    expect(view.root.visible).toBe(item !== ItemId.None)
+  }
+  for (const piece of Object.values(PieceKind)) {
+    const { hx, hy, hz } = PIECES[piece]
+    const size = new Box3().setFromObject(genericPiece(piece)).getSize(new Vector3())
+    expect(size.distanceTo(new Vector3(hx * 2, hy * 2, hz * 2))).toBeLessThan(1e-6)
   }
 })

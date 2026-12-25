@@ -113,7 +113,7 @@ export class Harness {
 
   constructor(options: Partial<GameOptions> = {}, store: Store | null = null, random: () => number = () => 0.5) {
     this.game = new GameServer(
-      { name: 'Prueba', maxPlayers: 50, password: '', pvp: true, gatherRate: 1, dayLength: 60, admins: [], ...options },
+      { name: 'Prueba', maxPlayers: 50, password: '', pvp: true, gatherRate: 1, dayLength: 60, kit: 'prueba', admins: [], ...options },
       { world: testWorld(), store, now: START, random },
     )
   }

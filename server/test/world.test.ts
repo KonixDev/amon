@@ -43,8 +43,9 @@ describe('recursos', () => {
     c.place(x, z + 1.3)
     c.select(1)
     const { total } = RESOURCES[PropKind.PineA]
+    const before = countItem(c.player.inventory, ItemId.Wood)
     for (let i = 0; i < 6; i++) swing(c)
-    expect(countItem(c.player.inventory, ItemId.Wood)).toBe(total)
+    expect(countItem(c.player.inventory, ItemId.Wood) - before).toBe(total)
     expect(c.all('Gathered').map((g) => g.count)).toEqual([20, 20, 20, 20, 20, 20])
     expect(c.last('ResourceState').resources).toEqual([{ resourceId: id, hp: 0 }])
     expect(h.game.core.terrain.depleted.has(id)).toBe(true)
@@ -77,7 +78,7 @@ describe('recursos', () => {
     for (let i = 0; i < 6; i++) swing(c)
     c.place(FLAT.x, FLAT.z)
     const y = h.game.core.terrain.ground(x, z) ?? 0
-    h.game.core.addPiece({ id: 999, piece: PieceKind.Foundation, tier: Tier.Wood, pos: { x: x + 5, y, z }, yaw: 0, hp: 250, owner: 0 })
+    h.game.core.addPiece({ id: 999, piece: PieceKind.Foundation, tier: Tier.Wood, pos: { x: x + 5, y, z }, yaw: 0, hp: 250, owner: 0, state: 0 })
     h.game.core.worldMs += 120 * 60_000
     h.run(1100)
     expect(h.game.core.resources.get(id)?.remaining).toBe(0)
@@ -110,11 +111,12 @@ describe('recursos', () => {
     const h = new Harness()
     const c = h.join('Ana', 1)
     c.place(x, z + 1.5)
+    const before = countItem(c.player.inventory, ItemId.Cloth)
     c.say('Swing', { yaw: Math.PI, pitch: 0, time: 0 })
     h.run(1000)
-    expect(countItem(c.player.inventory, ItemId.Cloth)).toBe(0)
+    expect(countItem(c.player.inventory, ItemId.Cloth)).toBe(before)
     swing(c, -0.5)
-    expect(countItem(c.player.inventory, ItemId.Cloth)).toBe(5)
+    expect(countItem(c.player.inventory, ItemId.Cloth) - before).toBe(5)
   })
 
   test('multiplicador del servidor, y lo que no entra queda en el árbol', () => {
@@ -123,8 +125,9 @@ describe('recursos', () => {
     const c = h.join('Ana', 1)
     c.place(x, z + 1.3)
     c.select(1)
+    const before = countItem(c.player.inventory, ItemId.Wood)
     swing(c)
-    expect(countItem(c.player.inventory, ItemId.Wood)).toBe(60)
+    expect(countItem(c.player.inventory, ItemId.Wood) - before).toBe(60)
     const left = h.game.core.resources.get(id)?.remaining
     expect(left).toBe(100)
     c.player.inventory = c.player.inventory.map((s) => (s.item === ItemId.None ? { item: ItemId.Rock, count: 1, extra: 0 } : s))
@@ -138,13 +141,13 @@ describe('recursos', () => {
 
 describe('administrador', () => {
   test('por chat solo con la identidad en la lista; por consola siempre', () => {
-    const plain = new Harness()
+    const plain = new Harness({ kit: 'normal' })
     const p = plain.join('Ana', 1)
     p.say('Chat', { text: '/give Ana Wood 100' })
     plain.run(TICK)
     expect(countItem(p.player.inventory, ItemId.Wood)).toBe(0)
 
-    const h = new Harness({ admins: [p.player.identity.slice(0, 16)] })
+    const h = new Harness({ kit: 'normal', admins: [p.player.identity.slice(0, 16)] })
     const a = h.join('Ana', 1)
     const b = h.join('Beto Gómez', 2, 3)
     a.say('Chat', { text: '/give "beto gómez" wood 1500' })

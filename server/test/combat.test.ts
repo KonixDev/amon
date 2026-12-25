@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { PIECES, addItem, countItem, createInventory } from '@amon/shared/game'
-import { ActionCode, Button, EntityKind, HitZone, ItemId, PieceKind, Tier } from '@amon/shared/protocol'
+import { addItem, countItem, createInventory, payFor, takeItem } from '@amon/shared/game'
+import { ActionCode, Button, EntityKind, FREE_SOCKET, HitZone, ItemId, PieceKind, Tier } from '@amon/shared/protocol'
 import { SWIM_DEPTH } from '@amon/shared/sim'
 import { heightAt, waterLevelAt } from '@amon/shared/worldgen'
 import type { Client } from './harness.ts'
@@ -26,7 +26,7 @@ function shootAt(a: Client, b: Client, height = 1.1, time?: number): void {
 /** Pared de frente entre dos puntos, puesta a mano. */
 function wall(h: Harness, x: number, z: number, y: number, hp = 250): number {
   const id = h.game.core.newId()
-  h.game.core.addPiece({ id, piece: PieceKind.Wall, tier: Tier.Wood, pos: { x, y, z }, yaw: 0, hp, owner: 0 })
+  h.game.core.addPiece({ id, piece: PieceKind.Wall, tier: Tier.Wood, pos: { x, y, z }, yaw: 0, hp, owner: 0, state: 0 })
   return id
 }
 
@@ -369,7 +369,7 @@ describe('muerte', () => {
     const pieceY = spot.water + 1
     h2.game.core.addPiece({
       id: h2.game.core.newId(), piece: PieceKind.Foundation, tier: Tier.Wood,
-      pos: { x: spot.x, y: pieceY, z: spot.z }, yaw: 0, hp: 250, owner: 0,
+      pos: { x: spot.x, y: pieceY, z: spot.z }, yaw: 0, hp: 250, owner: 0, state: 0,
     })
     b2.place(spot.x, spot.z)
     Object.assign(b2.player.state, { y: pieceY + 0.3, grounded: true, inWater: false })
@@ -424,6 +424,7 @@ describe('construir', () => {
 
   test('sin madera, no; con madera se cobra justo; lejos, no', () => {
     const { h, a, b } = duel()
+    a.player.inventory = takeItem(a.player.inventory, ItemId.Wood, 1000)!
     b.place(FLAT.x + 20, FLAT.z)
     a.select(PLAN)
     place(a, PieceKind.Foundation, 0, 0, -4)
@@ -431,7 +432,8 @@ describe('construir', () => {
     expect(a.codes()).toEqual([ActionCode.NoResources])
     expect(h.game.core.pieces.size).toBe(0)
 
-    const cost = PIECES[PieceKind.Foundation].cost[Tier.Wood][0].count + PIECES[PieceKind.Wall].cost[Tier.Wood][0].count
+    const wood = addItem(createInventory(), ItemId.Wood, 1000).inventory
+    const cost = 1000 - countItem(payFor(payFor(wood, PieceKind.Foundation)!, PieceKind.Wall)!, ItemId.Wood)
     a.player.inventory = addItem(a.player.inventory, ItemId.Wood, cost).inventory
     a.clear()
     place(a, PieceKind.Foundation, 0, 0, -15)
@@ -451,10 +453,25 @@ describe('construir', () => {
 
   test('sin el plano en la mano, no', () => {
     const { h, a } = duel()
-    a.player.inventory = addItem(a.player.inventory, ItemId.Wood, 100).inventory
     place(a, PieceKind.Foundation, 0, 0, -4)
     h.run(TICK)
     expect(a.codes()).toEqual([ActionCode.Invalid])
-    expect(countItem(a.player.inventory, ItemId.Wood)).toBe(100)
+    expect(countItem(a.player.inventory, ItemId.Wood)).toBe(1000)
+  })
+
+  test('las piezas de la etapa 2 todavía no encastran y no cuestan nada', () => {
+    const { h, a } = duel()
+    a.select(PLAN)
+    place(a, PieceKind.Foundation, 0, 0, -4)
+    h.run(TICK)
+    const [base] = a.last('BuildAdd').pieces
+    a.clear()
+    const before = a.player.inventory
+    place(a, PieceKind.DoorFrame, base.id, 0, 0)
+    place(a, PieceKind.ToolCupboard, base.id, FREE_SOCKET, 0)
+    place(a, PieceKind.Recycler, 0, FREE_SOCKET, 0)
+    h.run(TICK)
+    expect(a.codes()).toEqual([ActionCode.NoSnap, ActionCode.NoSnap, ActionCode.NoSnap])
+    expect(a.player.inventory).toBe(before)
   })
 })

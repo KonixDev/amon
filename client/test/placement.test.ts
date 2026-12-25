@@ -11,7 +11,7 @@ import type { WorldView } from '../src/game/world.ts'
 
 const rich = addItem(createInventory(), ItemId.Wood, 500).inventory
 const flat: WorldView = { ground: () => 0, propsNear: () => {}, world: null }
-const foundation: BuildPiece = { id: 9, piece: PieceKind.Foundation, tier: Tier.Wood, pos: { x: 0, y: 0, z: -4 }, yaw: 0, hp: 250, owner: 1 }
+const foundation: BuildPiece = { id: 9, piece: PieceKind.Foundation, tier: Tier.Wood, pos: { x: 0, y: 0, z: -4 }, yaw: 0, hp: 250, owner: 1, state: 0 }
 
 function look(world: ClientWorld, piece: PieceKind, yaw: number, pitch: number, inventory: Inventory = rich) {
   const builder = { x: 0, y: 0, z: 0 }

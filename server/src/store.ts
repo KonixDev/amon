@@ -199,7 +199,7 @@ export class Store {
     for (const { x, y, z, ...row } of this.db.query<PieceRow, []>('SELECT * FROM pieces').all()) {
       const piece = kinds.find((k) => k === row.piece)
       const tier = tiers.find((t) => t === row.tier)
-      if (piece !== undefined && tier !== undefined) out.push({ ...row, piece, tier, pos: { x, y, z } })
+      if (piece !== undefined && tier !== undefined) out.push({ ...row, piece, tier, pos: { x, y, z }, state: 0 })
     }
     return out
   }

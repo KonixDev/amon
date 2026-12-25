@@ -5,6 +5,7 @@ import {
 import type { BufferGeometry, Object3D } from 'three'
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+import { PIECES } from '@amon/shared/game'
 import { ItemId, PieceKind } from '@amon/shared/protocol'
 
 export interface PlayerModel { scene: Object3D; clips: Map<string, AnimationClip> }
@@ -12,7 +13,8 @@ export interface Models {
   /** `null` = se usa el muñeco simple. */
   player: PlayerModel | null
   items: Map<ItemId, Object3D>
-  pieces: Record<PieceKind, Object3D>
+  /** Las que faltan se dibujan con `genericPiece`. */
+  pieces: Partial<Record<PieceKind, Object3D>>
   bag: Object3D
   arrow: Object3D
   missing: string[]
@@ -93,6 +95,23 @@ export async function loadEntityModels(): Promise<Models> {
     pieces: { [PieceKind.Foundation]: foundation, [PieceKind.Wall]: wall },
     bag, arrow, missing,
   }
+}
+
+/** Pieza sin modelo: una caja con sus medidas. */
+export function genericPiece(piece: PieceKind): Object3D {
+  const { hx, hy, hz, centerX, centerY, centerZ } = PIECES[piece]
+  return group(part(new BoxGeometry(hx * 2, hy * 2, hz * 2), standard(0x7d7568), centerX, centerY, centerZ))
+}
+
+/** Lo que se tiene en la mano. Sin modelo propio, un paquete chico; `null` con la mano vacía. */
+export function itemModel(models: Models, item: ItemId): Object3D | null {
+  if (item === ItemId.None) return null
+  let model = models.items.get(item)
+  if (!model) {
+    model = group(part(new BoxGeometry(0.12, 0.09, 0.12), standard(0x7d7568), 0, 0.02, -0.03))
+    models.items.set(item, model)
+  }
+  return model
 }
 
 /** Personaje simple: se usa solo si no está `player.glb`. */

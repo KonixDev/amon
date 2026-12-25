@@ -55,7 +55,7 @@ export class TestServer {
   async start({ env = {}, seed = this.seed, dir = this.dir }: { env?: Record<string, string>; seed?: number; dir?: string } = {}): Promise<void> {
     const child = Bun.spawn(
       [process.execPath, join(ROOT, 'server/src/main.ts'), '--port', String(this.port), '--seed', String(seed), '--size', String(this.size), '--data', dir],
-      { env: { ...process.env, AMON_NO_CLIENT: '1', ...env }, stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' },
+      { env: { ...process.env, AMON_NO_CLIENT: '1', AMON_KIT: 'prueba', ...env }, stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' },
     )
     this.child = child
     void (async () => { for await (const chunk of child.stdout) if (process.env['AMON_VER']) process.stdout.write(chunk) })()
@@ -95,12 +95,12 @@ export class TestServer {
     }
   }
 
-  /** Jugadores ya conocidos, con el equipo inicial de siempre: solo se elige dónde están parados. */
+  /** Jugadores ya conocidos, con el equipo de prueba: solo se elige dónde están parados. */
   seedPlayers(players: readonly { name: string; at: Spot; hp?: number }[]): void {
     this.withStore((store) => {
       save(store, players.map(({ name, at, hp = 100 }, i) => ({
         id: i + 1, identity: identityOf(tokenOf(i + 1)), name, x: at.x, y: at.y, z: at.z, yaw: at.yaw ?? 0, hp, dead: false,
-        selected: 0, inventory: createStarterInventory(),
+        selected: 0, inventory: createStarterInventory('prueba'),
       })), { nextId: 100, worldMs: 0, dayTime: 0.46 })
     })
   }

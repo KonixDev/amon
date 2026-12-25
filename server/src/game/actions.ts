@@ -1,10 +1,10 @@
 /** Lo que un jugador hace con sus cosas: construir, curarse, juntar bolsas, reaparecer. */
 import {
-  BANDAGE_HEAL, BANDAGE_USE_MS, INTERACT_RANGE, MAX_HP, createFireState, createStarterInventory, isEmpty,
-  payFor, pieceMaxHp, takeItem, transferAll, validatePlacement,
+  BANDAGE_HEAL, BANDAGE_USE_MS, INTERACT_RANGE, MAX_HP, buildTierOf, createFireState, createStarterInventory,
+  isEmpty, payFor, pieceMaxHp, takeItem, transferAll, validatePlacement,
 } from '@amon/shared/game'
 import type { Placement } from '@amon/shared/game'
-import { ActionCode, EntityKind, ItemId, Tier } from '@amon/shared/protocol'
+import { ActionCode, EntityKind, ItemId } from '@amon/shared/protocol'
 import type { BuildPiece, ClientMessage } from '@amon/shared/protocol'
 import { createPlayerState } from '@amon/shared/sim'
 import { findSpawn } from '@amon/shared/worldgen'
@@ -28,9 +28,10 @@ export function build(core: Core, player: Player, message: ClientMessage & { typ
   if (!paid) return ActionCode.NoResources
   core.setInventory(player, paid)
   const { x, y, z, yaw } = placement.transform
+  const tier = buildTierOf(message.piece)
   const piece: BuildPiece = {
-    id: core.newId(), piece: message.piece, tier: Tier.Wood, pos: { x, y, z }, yaw,
-    hp: pieceMaxHp(message.piece, Tier.Wood), owner: player.id,
+    id: core.newId(), piece: message.piece, tier, pos: { x, y, z }, yaw,
+    hp: pieceMaxHp(message.piece, tier), owner: player.id, state: 0,
   }
   core.addPiece(piece)
   core.dirtyPieces.change(piece.id)
@@ -100,7 +101,7 @@ export function respawn(core: Core, player: Player): ActionCode {
   player.healAt = null
   player.lastInputAt = core.time
   player.history.clear()
-  core.setInventory(player, createStarterInventory())
+  core.setInventory(player, createStarterInventory(core.rules.kit))
   player.fire = createFireState(player.inventory, 0, core.time)
   core.entityGrid.place(player.id, player, x, z)
   return ActionCode.Ok

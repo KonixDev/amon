@@ -1,5 +1,5 @@
-/** Daño a jugadores y a piezas. */
-import { HitZone, ItemId, Tier } from '../protocol/enums.ts'
+/** Daño a jugadores. El de las piezas está en `pieceDamage.ts`. */
+import { HitZone, ItemId } from '../protocol/enums.ts'
 import { weaponOf } from './weapons.ts'
 
 export const MAX_HP = 100
@@ -21,19 +21,4 @@ export function computeDamage(item: ItemId, zone: HitZone, distance: number): nu
     base *= 1 - Math.max(0, Math.min(1, t)) * (1 - def.falloffMin)
   }
   return Math.max(1, Math.round(base * ZONE_MULTIPLIER[zone]))
-}
-
-/** Daño por golpe o tiro a una pieza, según su nivel. Lo que no está en la tabla no le hace nada. */
-const PIECE_DAMAGE: Readonly<Record<Tier, Readonly<Partial<Record<ItemId, number>>>>> = {
-  [Tier.Wood]: {
-    [ItemId.Rock]: 3,
-    [ItemId.StoneHatchet]: 10,
-    [ItemId.Bow]: 1,
-    [ItemId.Pistol9mm]: 4,
-  },
-}
-
-/** Vida que pierde una pieza construida por un golpe o tiro de `item`. */
-export function computePieceDamage(item: ItemId, tier: Tier): number {
-  return PIECE_DAMAGE[tier][item] ?? 0
 }

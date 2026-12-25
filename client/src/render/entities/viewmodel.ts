@@ -3,7 +3,7 @@ import { BufferAttribute, CapsuleGeometry, Group, Mesh, MeshStandardMaterial, Po
 import type { Camera, Object3D, Texture, WebGLRenderer } from 'three'
 import { ItemId } from '@amon/shared/protocol'
 import { bakeArm } from './arm.ts'
-import { group, part } from './models.ts'
+import { group, itemModel, part } from './models.ts'
 import type { Models } from './models.ts'
 
 interface Hold {
@@ -48,6 +48,8 @@ const HOLDS: Partial<Record<ItemId, Hold>> = {
   [ItemId.Pistol9mm]: { x: 0.18, y: -0.17, z: -0.48, rx: 0, ry: 0.03, rz: 0, ...sightLine(PISTOL_SIGHTS, 0.5), muzzle: 0.2, hand: [0.018, -0.03, 0.012], size: 0.88, sighted: true },
   [ItemId.Bandage]: { x: 0.16, y: -0.2, z: -0.42, rx: 0.3, ry: 0.4, rz: 0, aimX: 0.1, aimY: -0.16, aimZ: -0.4, muzzle: 0 },
 }
+/** Lo que todavía no tiene una pose propia. */
+const GENERIC_HOLD: Hold = { x: 0.24, y: -0.22, z: -0.48, rx: 0.15, ry: 0.3, rz: 0, aimX: 0.18, aimY: -0.18, aimZ: -0.46, muzzle: 0 }
 /** Dónde apoya la flecha en el arco y cuánto retrocede la cuerda al tensar. */
 const REST = new Vector3(-0.02, 0.03, 0.151)
 const PULL = 0.2
@@ -142,7 +144,7 @@ export class ViewModel {
     this.reloadLeft = 0
     this.swingAt = 1
     let model = this.held.get(item)
-    const source = this.models.items.get(item)
+    const source = itemModel(this.models, item)
     if (!model && source) {
       model = group(source.clone())
       // Se sostienen de un borde o asoman del puño: no van centradas en la palma.
@@ -185,7 +187,7 @@ export class ViewModel {
 
   update(dt: number, camera: Camera): void {
     camera.matrixWorld.decompose(this.root.position, this.root.quaternion, this.root.scale)
-    const hold = HOLDS[this.item]
+    const hold = this.item === ItemId.None ? undefined : HOLDS[this.item] ?? GENERIC_HOLD
     this.root.visible = this.visible && hold !== undefined
     this.flashLeft = Math.max(this.flashLeft - dt, 0)
     this.light.intensity = this.flashLeft > 0 ? 14 : 0

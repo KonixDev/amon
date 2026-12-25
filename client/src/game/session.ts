@@ -19,7 +19,7 @@ import { Controls, lock as lockCanvas } from './controls.ts'
 import type { Action } from './controls.ts'
 import { PoseBuffer, createPose } from './interpolation.ts'
 import type { Pose } from './interpolation.ts'
-import { previewPlacement } from './placement.ts'
+import { PLAN_PIECES, previewPlacement } from './placement.ts'
 import type { Preview } from './placement.ts'
 import { Predictor, STEP } from './prediction.ts'
 import { Projectiles } from './projectiles.ts'
@@ -246,7 +246,7 @@ export class GameSession {
         return
       case 'BuildUpdate': {
         const piece = this.world.piece(m.id)
-        if (piece) this.world.addPiece({ ...piece, hp: m.hp, tier: m.tier })
+        if (piece) this.world.addPiece({ ...piece, hp: m.hp, tier: m.tier, state: m.state })
         return
       }
       case 'BuildRemove': {
@@ -420,8 +420,7 @@ export class GameSession {
   }
 
   private nextPiece(): void {
-    const kinds = Object.values(PieceKind)
-    this.piece = kinds[(kinds.indexOf(this.piece) + 1) % kinds.length]
+    this.piece = PLAN_PIECES[(PLAN_PIECES.indexOf(this.piece) + 1) % PLAN_PIECES.length]
   }
   setPiece(piece: PieceKind): void { this.piece = piece }
 

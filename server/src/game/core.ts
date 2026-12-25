@@ -1,6 +1,6 @@
 /** Estado del mundo y formas de avisarlo. Las reglas (combate, recursos, construcción) trabajan sobre esto. */
 import { RADIUS_BUILDINGS, RADIUS_ENTITIES } from '@amon/shared/config'
-import type { Inventory } from '@amon/shared/game'
+import type { Inventory, KitName } from '@amon/shared/game'
 import { ChatKind, EntityKind, encodeServer } from '@amon/shared/protocol'
 import type { BuildPiece, ServerMessage } from '@amon/shared/protocol'
 import type { World } from '@amon/shared/worldgen'
@@ -35,6 +35,8 @@ export class Dirty {
 export interface Rules {
   pvp: boolean
   gatherRate: number
+  /** Con qué se entra y se reaparece. */
+  kit: KitName
 }
 
 export class Core {
@@ -158,9 +160,9 @@ export class Core {
     }
   }
 
-  updatePiece({ id, hp, tier }: BuildPiece): void {
+  updatePiece({ id, hp, tier, state }: BuildPiece): void {
     this.dirtyPieces.change(id)
-    this.tellPiece(id, { type: 'BuildUpdate', id, hp, tier })
+    this.tellPiece(id, { type: 'BuildUpdate', id, hp, tier, state })
   }
 
   removePiece(id: number): void {

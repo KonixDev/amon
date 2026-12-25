@@ -31,10 +31,11 @@ await scenario('mundo', [server], async () => {
 
   await lookAt(ana, bush.x, heightAt(world, bush.x, bush.z) + 0.4, bush.z)
   await select(ana, HATCHET)
+  const cloth = countOf(await stateOf(ana), ItemId.Cloth)
   await use(ana)
   await Bun.sleep(200)
   await shot(ana, '40-arbusto')
-  await eventually('el arbusto da tela', () => stateOf(ana), (s) => countOf(s, ItemId.Cloth) > 0, 3000, (s) => countOf(s, ItemId.Cloth))
+  await eventually('el arbusto da tela', () => stateOf(ana), (s) => countOf(s, ItemId.Cloth) > cloth, 3000, (s) => countOf(s, ItemId.Cloth))
 
   await walkTo(beto, sea.x, sea.z, 1, 8000 + sea.distance * 500)
   const swim = await eventually('Beto entra al mar y nada', () => stateOf(beto), (s) => s.inWater, 2000, (s) => ({ y: s.y, metros: sea.distance }))

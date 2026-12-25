@@ -16,6 +16,8 @@ export interface Connection {
 const LIMITS: Readonly<Record<ClientMessage['type'], readonly [rate: number, burst: number]>> = {
   Hello: [1, 1], Input: [INPUT_HZ, 6], Fire: [12, 12], Swing: [5, 5], Reload: [5, 5], SelectSlot: [15, 15],
   MoveItem: [20, 30], Build: [6, 10], Interact: [6, 6], Chat: [1, 4], Respawn: [2, 2], Ping: [5, 10], UseItem: [5, 5],
+  Craft: [5, 10], CancelCraft: [5, 10], Upgrade: [6, 10], Repair: [4, 4], Demolish: [4, 4], Use: [5, 8],
+  CloseContainer: [5, 5], Transfer: [20, 30], Learn: [2, 4], DropItem: [5, 10], RespawnAt: [2, 2],
 }
 /** Total de mensajes de cualquier tipo: pasado esto, afuera. */
 const FLOOD_RATE = 200
