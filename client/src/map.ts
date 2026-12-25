@@ -5,7 +5,7 @@ import type { SiteKind } from '@amon/shared/worldgen'
 import { TEXTOS } from './textos.ts'
 import type { MapReply, MapRequest } from './workers/map.worker.ts'
 
-/** Vista cenital de la semilla del servidor. La reemplaza el juego en los próximos PRs. */
+/** `/?seed=…&size=…`: vista cenital de una semilla, para revisar el mundo sin entrar a jugar. */
 
 const PIXELS = 1024
 const SITE_COLORS: Record<SiteKind, string> = {
@@ -13,6 +13,23 @@ const SITE_COLORS: Record<SiteKind, string> = {
   MeatPlant: '#ff5d73', Quarry: '#e8e4da', RadarBase: '#5ce1e6',
 }
 const SPAWN_COLOR = '#9bff8a'
+
+const PAGE = `<main class="map">
+  <canvas id="map"></canvas>
+  <aside>
+    <h1 id="title"></h1>
+    <form id="form">
+      <label><span id="seed-label"></span><input id="seed" inputmode="numeric" autocomplete="off" /></label>
+      <label><span id="size-label"></span><select id="size"></select></label>
+      <button type="submit" id="draw"></button>
+      <button type="button" id="random"></button>
+    </form>
+    <p id="status" role="status"></p>
+    <ul id="legend"></ul>
+  </aside>
+</main>`
+// Es una constante nuestra: acá no entra texto de nadie.
+document.body.innerHTML = PAGE
 
 function element<T extends HTMLElement>(id: string, type: new () => T): T {
   const found = document.getElementById(id)

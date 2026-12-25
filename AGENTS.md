@@ -23,4 +23,5 @@
 - Antes de cerrar cada PR, con todo commiteado: `bash scripts/ci-local.sh`. Corre los pasos del CI y deja la constancia del commit que pide el merge.
 - `bun run typecheck`, `bun test`, `bun run build`.
 - `bun run test:browser`: hash de 64 sectores en Chromium (antes, una vez, `bunx playwright install chromium`).
-- `bun start` y mirar el mapa: `http://localhost:28900/?seed=7&size=4096`.
+- `bun start` y jugar: `http://localhost:28900/`. Ver el mapa de una semilla: `/?seed=7&size=4096`; volar: `/?volar=1`.
+- `bun client/scripts/partida.ts`: servidor real y tres Chrome (caminar, talar, construir, pelear, reconectar), con capturas en `/tmp/amon-shots`. Antes, `bun run build`.

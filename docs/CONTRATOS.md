@@ -74,6 +74,8 @@ Los enumerados viven en `shared/src/protocol/enums.ts` (también `ItemId`, `Piec
 
 `time` es siempre ms del servidor desde que arrancó (u32). `pos` = 3×f32. `angle` = f32.
 
+El cliente abre el WebSocket en `ws://<host>/ws`; el servidor lo acepta en cualquier ruta. `Hurt.fromYaw` es el yaw del mundo hacia donde está el que pegó.
+
 ### Cliente → servidor
 | id | nombre | campos |
 |---|---|---|
@@ -210,4 +212,12 @@ interface EntityHost { scene; camera; quality; add(object): void; remove(object)
 - `stats().marks`: ms desde `init` hasta `world`, `island` (relieve de toda la isla), `sector` (el propio) y `playable`.
 - Los recursos se piden por ruta relativa (`manifest.json`, `terrain/…`, `models/…`): Vite copia `assets/` a la raíz del cliente. Si faltan, el mundo se ve con formas y colores generados.
 - `/?volar=1&semilla=…&mapa=4096|8192` vuela sin servidor; `&correr=<metros>` corre solo a 5,8 m/s; `&calidad=`, `&hora=`, `&fov=` y `&limpio=1` ajustan. `bun client/scripts/medir.ts` lo mide y saca capturas.
-`window.__amon` expone (siempre) `stats()`, `net()` (bytes recibidos y enviados), `marks` (instantes de «Entrar», «mundo global», «sector propio», «jugable») y `player()`; lo usan las pruebas y las mediciones.
+
+`window.__amon` expone (siempre) `stats()`, `net()` (bytes `received` y `sent`, `rtt`, `online`, entradas sin confirmar, última corrección en metros), `marks` (`enter`, `world`, `sector`, `playable`, en ms de `performance.now()`) y `player()`; lo usan las pruebas y las mediciones. Antes de entrar a una partida devuelven `null`.
+
+Con `?prueba=1` no se pide el mouse y se suma `window.__amon.test`:
+- `look(yaw, pitch)`, `press(botones, ms)` (promesa que termina al soltar), `use()` (un clic), `select(slot)`, `reload()`, `interact()`, `piece(pieza)`, `move(de, a, cantidad)`, `chat(texto)`, `respawn()`.
+- `props(radio)`: árboles y rocas en pie alrededor, con su `resourceId`.
+- `state()`: `screen`, `id`, `hp`, `dead`, `inventory`, `selected`, `players` (los que se dibujan, con posición), `pieces`, `bags`, `resources` cambiados, `build` (pieza, código y lugar de la vista previa), `lastDeath`, `chat`, `feed`, `retry`.
+
+`client/src/render/entities/api.ts` (`GameEntities`) es lo que el juego le pide a la capa de entidades; tampoco tiene tipos de Three.js.

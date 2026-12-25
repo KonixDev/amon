@@ -1,4 +1,5 @@
 /** Todos los textos visibles del cliente. */
+import { ActionCode, ItemId, PieceKind, RejectCode } from '@amon/shared/protocol'
 import type { SiteKind } from '@amon/shared/worldgen'
 
 export const TEXTOS = {
@@ -32,4 +33,71 @@ export const TEXTOS = {
     Quarry: 'Cantera',
     RadarBase: 'Base de radar',
   } satisfies Record<SiteKind, string>,
+  entry: {
+    tagline: 'Un archipiélago frío, vacío de golpe. Lo que quede es de quien lo junte.',
+    name: 'Nombre',
+    server: 'Servidor',
+    password: 'Clave',
+    enter: 'Entrar',
+    looking: 'Buscando el servidor…',
+    info: (name: string, players: number, max: number): string => `${name} · ${players} de ${max} jugando`,
+    noInfo: 'No contesta ningún servidor en esa dirección.',
+    wrongVersion: 'Ese servidor usa otra versión del juego.',
+  },
+  loading: {
+    connect: 'Conectando…', world: 'Generando el mundo…', assets: 'Cargando recursos…', terrain: 'Armando el terreno…',
+    shaders: 'Preparando la luz…', ready: 'Listo',
+  },
+  errors: {
+    offline: 'No se pudo conectar. Fijate la dirección y que el servidor esté prendido.',
+    address: 'Esa dirección no sirve. Tiene que ser como 192.168.0.10 o 192.168.0.10:28900.',
+    name: 'Escribí un nombre para entrar.',
+    webgl: 'No se pudo abrir el mundo: esta PC o este navegador no tiene WebGL 2.',
+  },
+  reject: {
+    [RejectCode.Version]: 'Tu versión del juego no es la de este servidor. Actualizá los dos.',
+    [RejectCode.Password]: 'La clave no es correcta.',
+    [RejectCode.Full]: 'El servidor está lleno. Probá en un rato.',
+    [RejectCode.Name]: 'Ese nombre no se puede usar. Probá con otro.',
+    [RejectCode.Kicked]: 'Te sacaron del servidor.',
+    [RejectCode.Other]: 'El servidor cerró la conexión.',
+  } satisfies Record<RejectCode, string>,
+  retrying: (attempt: number): string => `Se cortó la conexión. Volviendo a entrar… (intento ${attempt})`,
+  pause: {
+    title: 'Clic para jugar',
+    keys: [
+      ['WASD', 'moverse'], ['Shift', 'correr'], ['C o Ctrl', 'agacharse'], ['Espacio', 'saltar'], ['Clic', 'usar'], ['Clic derecho', 'apuntar'],
+      ['1–6 o rueda', 'elegir'], ['R', 'recargar'], ['E', 'juntar'], ['Q y G', 'cambiar y rotar la pieza'], ['Tab', 'inventario'], ['T o Enter', 'chat'],
+    ] as const,
+  },
+  hud: {
+    hp: 'Vida', thirst: 'Sed', hunger: 'Hambre',
+    reload: 'Recargando', bandage: 'Poniendo la venda',
+    take: 'Juntar la bolsa',
+    points: ['N', 'NE', 'E', 'SE', 'S', 'SO', 'O', 'NO'] as const,
+    build: 'Clic para construir',
+    buildKeys: 'Q cambia de pieza · G la rota',
+    cost: (count: number, item: string, have: number): string => `${count} de ${item.toLowerCase()} (tenés ${have})`,
+  },
+  inventory: { title: 'Inventario', belt: 'En la mano', help: 'Arrastrá para mover. Con clic derecho movés la mitad.' },
+  chat: { placeholder: 'Escribí y apretá Enter', system: 'Servidor' },
+  death: {
+    title: 'Moriste',
+    by: (killer: string, item: string, metres: number): string => `Te mató ${killer} con ${item.toLowerCase()}, a ${metres} m.`,
+    alone: 'Quedó una bolsa con tus cosas en el lugar.',
+    respawn: 'Reaparecer',
+  },
+  items: {
+    [ItemId.None]: 'Nada', [ItemId.Rock]: 'Piedra de mano', [ItemId.StoneHatchet]: 'Hacha de piedra', [ItemId.BuildingPlan]: 'Plano de construcción',
+    [ItemId.Bow]: 'Arco', [ItemId.Pistol9mm]: 'Pistola 9 mm', [ItemId.Arrow]: 'Flecha', [ItemId.Ammo9mm]: 'Bala 9 mm', [ItemId.Bandage]: 'Venda',
+    [ItemId.Wood]: 'Madera', [ItemId.Stone]: 'Piedra', [ItemId.MetalOre]: 'Mineral de metal', [ItemId.Sulfur]: 'Azufre', [ItemId.Cloth]: 'Tela',
+  } satisfies Record<ItemId, string>,
+  pieces: { [PieceKind.Foundation]: 'Cimiento', [PieceKind.Wall]: 'Pared' } satisfies Record<PieceKind, string>,
+  codes: {
+    [ActionCode.Ok]: '', [ActionCode.NoResources]: 'Te falta madera', [ActionCode.NoSnap]: 'Tiene que ir pegada a otra pieza',
+    [ActionCode.Occupied]: 'Ya hay una pieza ahí', [ActionCode.Slope]: 'El terreno está muy inclinado', [ActionCode.TooFar]: 'Está muy lejos',
+    [ActionCode.NoAmmo]: 'No te quedan municiones', [ActionCode.TooFast]: 'Muy rápido', [ActionCode.Water]: 'No se puede construir en el agua',
+    [ActionCode.NoSpace]: 'No te entra nada más', [ActionCode.Invalid]: 'Eso no se puede', [ActionCode.Dead]: 'Estás muerto',
+    [ActionCode.Obstructed]: 'Hay un árbol o una roca en el medio', [ActionCode.PlayerInWay]: 'Hay alguien en el medio',
+  } satisfies Record<ActionCode, string>,
 }
