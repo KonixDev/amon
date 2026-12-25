@@ -1,0 +1,257 @@
+import { describe, expect, test } from 'bun:test'
+import { ActionCode, Button, ItemId, PieceKind, Tier } from '../src/protocol/index.ts'
+import {
+  addItem, countItem, createInventory, nearestSocket, payFor, pieceMaxHp, placedCollider, socketTransform,
+  validatePlacement,
+} from '../src/game/index.ts'
+import type { Occupant, Placement, PlacementContext, PlacementRequest } from '../src/game/index.ts'
+import type { Collider } from '../src/sim/index.ts'
+import { cylinder, makeWorld, standing, walk } from './sim-world.ts'
+
+const { Foundation, Wall } = PieceKind
+
+/** Obra de prueba: valida, guarda la pieza y suma su collider, como el servidor. */
+class Site {
+  readonly colliders: Collider[] = []
+  readonly pieces = new Map<number, { id: number; piece: PieceKind; pos: { x: number; y: number; z: number }; yaw: number }>()
+  readonly players: Occupant[] = []
+  wood = 1000
+  builder = { x: 0, y: 0, z: 0 }
+  readonly world
+
+  constructor(
+    ground: (x: number, z: number) => number | null = () => 0,
+    water: (x: number, z: number) => number | null = () => null,
+  ) {
+    this.world = makeWorld(ground, this.colliders, water)
+  }
+
+  check(piece: PieceKind, targetId: number, socket: number, x = 0, z = 0, yaw = 0): Placement {
+    const req: PlacementRequest = { piece, targetId, socket, pos: { x, y: 0, z }, yaw }
+    const ctx: PlacementContext = {
+      world: this.world, builder: this.builder,
+      inventory: this.wood > 0 ? addItem(createInventory(), ItemId.Wood, this.wood).inventory : createInventory(),
+      piece: (id) => this.pieces.get(id) ?? null,
+      forEachPlayer: (cb) => { for (const p of this.players) cb(p) },
+    }
+    return validatePlacement(req, ctx)
+  }
+
+  code(...args: Parameters<Site['check']>): ActionCode {
+    const r = this.check(...args)
+    return r.ok ? ActionCode.Ok : r.code
+  }
+
+  build(...args: Parameters<Site['check']>): number {
+    const r = this.check(...args)
+    if (!r.ok) throw new Error(`rechazado con ${r.code}`)
+    const id = this.pieces.size + 1
+    const { x, y, z, yaw } = r.transform
+    const placed = { id, piece: args[0], pos: { x, y, z }, yaw }
+    this.pieces.set(id, placed)
+    this.colliders.push(placedCollider(placed))
+    return id
+  }
+
+  at(id: number) {
+    const p = this.pieces.get(id)
+    if (!p) throw new Error('no existe')
+    return p
+  }
+}
+
+describe('costos', () => {
+  test('cimiento 40 y pared 30 de madera; 250 de vida', () => {
+    const wood = (n: number) => addItem(createInventory(), ItemId.Wood, n).inventory
+    const after = payFor(wood(100), Foundation)
+    expect(after && countItem(after, ItemId.Wood)).toBe(60)
+    const rest = after && payFor(after, Wall)
+    expect(rest && countItem(rest, ItemId.Wood)).toBe(30)
+    expect(payFor(wood(39), Foundation)).toBeNull()
+    expect(payFor(wood(29), Wall)).toBeNull()
+    expect(pieceMaxHp(Wall, Tier.Wood)).toBe(250)
+  })
+})
+
+describe('cimiento', () => {
+  test('libre en el llano: el marco apoya en el suelo, con el giro pedido', () => {
+    const r = new Site().check(Foundation, 0, 0, 3, -2, 0.5)
+    expect(r).toEqual({ ok: true, transform: { x: 3, y: 0, z: -2, yaw: 0.5 } })
+  })
+
+  test('pegado a los cuatro lados, a 3 m y a la misma altura', () => {
+    const site = new Site()
+    const first = site.build(Foundation, 0, 0)
+    const expected = [[0, -3], [-3, 0], [0, 3], [3, 0]]
+    for (let socket = 0; socket < 4; socket++) {
+      const { pos } = site.at(site.build(Foundation, first, socket))
+      expect([pos.x, pos.z]).toEqual([expect.closeTo(expected[socket][0], 5), expect.closeTo(expected[socket][1], 5)])
+      expect(pos.y).toBe(site.at(first).pos.y)
+    }
+  })
+
+  test('girado 90° a la izquierda, su frente queda hacia -x', () => {
+    const site = new Site()
+    const first = site.build(Foundation, 0, 0, 0, 0, Math.PI / 2)
+    const next = site.at(site.build(Foundation, first, 0))
+    expect(next.pos.x).toBeCloseTo(-3, 5)
+    expect(next.pos.z).toBeCloseTo(0, 5)
+  })
+
+  test('desnivel: 1,2 m entra y 1,5 m no; colgado de otro tampoco', () => {
+    const slope = (k: number) => new Site((_x, z) => -z * k)
+    expect(slope(0.399).code(Foundation, 0, 0)).toBe(ActionCode.Ok)
+    expect(slope(0.5).code(Foundation, 0, 0)).toBe(ActionCode.Slope)
+    // Baja 0,2 m por metro: el vecino queda con 0,6 m más de aire debajo y el siguiente ya no llega.
+    const site = new Site((_x, z) => -z * 0.2)
+    const a = site.build(Foundation, 0, 0)
+    const b = site.build(Foundation, a, 2)
+    site.builder = { x: 0, y: -0.6, z: 3 }
+    expect(site.code(Foundation, b, 2)).toBe(ActionCode.Slope)
+    // Para arriba, el terreno taparía el piso.
+    site.builder = { x: 0, y: 0, z: 0 }
+    expect(site.code(Foundation, a, 0)).toBe(ActionCode.Slope)
+  })
+
+  test('en el agua no, aunque sea una esquina', () => {
+    const site = new Site((x) => x * 0.1, (x) => (x < 0 ? 0 : null))
+    expect(site.code(Foundation, 0, 0, 1.4)).toBe(ActionCode.Water)
+    expect(site.code(Foundation, 0, 0, 1.6)).toBe(ActionCode.Ok)
+  })
+})
+
+describe('pared', () => {
+  test('en los cuatro bordes, parada en el piso y mirando para afuera', () => {
+    const site = new Site()
+    const base = site.build(Foundation, 0, 0)
+    const expected = [[0, -1.5], [-1.5, 0], [0, 1.5], [1.5, 0]]
+    for (let socket = 0; socket < 4; socket++) {
+      const { pos, yaw } = site.at(site.build(Wall, base, socket))
+      expect(pos.x).toBeCloseTo(expected[socket][0], 5)
+      expect(pos.z).toBeCloseTo(expected[socket][1], 5)
+      expect(pos.y).toBeCloseTo(0.3, 5)
+      // Hacia dónde mira: -z girado.
+      expect(-Math.sin(yaw) * 1.5).toBeCloseTo(expected[socket][0], 5)
+      expect(-Math.cos(yaw) * 1.5).toBeCloseTo(expected[socket][1], 5)
+    }
+  })
+
+  test('arriba de otra pared, 3 m más alto', () => {
+    const site = new Site()
+    const wall = site.build(Wall, site.build(Foundation, 0, 0), 0)
+    expect(site.at(site.build(Wall, wall, 4)).pos.y).toBeCloseTo(3.3, 5)
+  })
+
+  test('sin apoyo: suelta, en una pieza que no existe o en un socket que no es', () => {
+    const site = new Site()
+    const base = site.build(Foundation, 0, 0)
+    const wall = site.build(Wall, base, 0)
+    expect(site.code(Wall, 0, 0, 5)).toBe(ActionCode.NoSnap)
+    expect(site.code(Wall, 999, 0)).toBe(ActionCode.NoSnap)
+    expect(site.code(Wall, base, 4)).toBe(ActionCode.NoSnap)
+    expect(site.code(Wall, base, 255)).toBe(ActionCode.NoSnap)
+    expect(site.code(Wall, wall, 0)).toBe(ActionCode.NoSnap)
+    expect(site.code(Foundation, wall, 4)).toBe(ActionCode.NoSnap)
+  })
+})
+
+describe('motivos de rechazo', () => {
+  test('sin recursos, y es el último motivo', () => {
+    const site = new Site()
+    site.wood = 39
+    expect(site.code(Foundation, 0, 0)).toBe(ActionCode.NoResources)
+    site.wood = 40
+    expect(site.code(Foundation, 0, 0)).toBe(ActionCode.Ok)
+    site.wood = 0
+    expect(site.code(Foundation, 0, 0, 50)).toBe(ActionCode.TooFar)
+  })
+
+  test('lejos: 6 m sí, 6,1 no; el rechazo dice dónde iba', () => {
+    const site = new Site()
+    expect(site.code(Foundation, 0, 0, 5.99)).toBe(ActionCode.Ok)
+    const far = site.check(Foundation, 0, 0, 6.1)
+    expect(far.ok ? null : [far.code, far.transform?.x]).toEqual([ActionCode.TooFar, Math.fround(6.1)])
+  })
+
+  test('ocupado: encima, a medias, girado, y la misma pared desde el cimiento vecino', () => {
+    const site = new Site()
+    const a = site.build(Foundation, 0, 0)
+    expect(site.code(Foundation, 0, 0)).toBe(ActionCode.Occupied)
+    expect(site.code(Foundation, 0, 0, 2.5, 0)).toBe(ActionCode.Occupied)
+    expect(site.code(Foundation, 0, 0, 3.4, 0, Math.PI / 4)).toBe(ActionCode.Occupied)
+    expect(site.code(Foundation, 0, 0, 3.8, 0, Math.PI / 4)).toBe(ActionCode.Ok)
+    const b = site.build(Foundation, a, 3)
+    site.build(Wall, a, 3)
+    expect(site.code(Wall, a, 3)).toBe(ActionCode.Occupied)
+    expect(site.code(Wall, b, 1)).toBe(ActionCode.Occupied)
+    expect(site.code(Wall, b, 0)).toBe(ActionCode.Ok)
+  })
+
+  test('árbol o roca en el medio; una piedra que queda abajo del piso no molesta', () => {
+    const tree = new Site()
+    tree.colliders.push(cylinder(1.6, 0, 0, 0.25, 8))
+    expect(tree.code(Foundation, 0, 0)).toBe(ActionCode.Obstructed)
+    expect(tree.code(Foundation, 0, 0, -0.2)).toBe(ActionCode.Ok)
+    const pebble = new Site()
+    pebble.colliders.push(cylinder(0, -0.3, 0, 0.3, 0.45))
+    expect(pebble.code(Foundation, 0, 0)).toBe(ActionCode.Ok)
+    const branch = new Site()
+    const base = branch.build(Foundation, 0, 0)
+    branch.colliders.push(cylinder(0, 0, -1.8, 0.25, 8))
+    expect(branch.code(Wall, base, 0)).toBe(ActionCode.Obstructed)
+    expect(branch.code(Wall, base, 2)).toBe(ActionCode.Ok)
+  })
+
+  test('jugador en el medio: la pared no entra; el cimiento bajito lo levanta', () => {
+    const site = new Site()
+    site.players.push({ x: 0, y: 0, z: 0, crouching: false })
+    const base = site.build(Foundation, 0, 0)
+    expect(site.code(Wall, base, 0)).toBe(ActionCode.Ok)
+    site.players[0] = { x: 0.5, y: 0.3, z: -1.2, crouching: false }
+    expect(site.code(Wall, base, 0)).toBe(ActionCode.PlayerInWay)
+    site.players[0] = { x: 0.5, y: 0.3, z: -1, crouching: false }
+    expect(site.code(Wall, base, 0)).toBe(ActionCode.Ok)
+    // En el pie de la ladera el piso le quedaría a 1,11 m: no lo puede levantar.
+    const hill = new Site((_x, z) => -z * 0.3)
+    hill.players.push({ x: 0, y: -0.36, z: 1.2, crouching: false })
+    expect(hill.code(Foundation, 0, 0)).toBe(ActionCode.PlayerInWay)
+  })
+
+  test('números rotos, sector sin cargar y borde del mundo', () => {
+    const site = new Site()
+    expect(site.code(Foundation, 0, 0, NaN)).toBe(ActionCode.Invalid)
+    expect(site.code(Foundation, 0, 0, 0, 0, Infinity)).toBe(ActionCode.Invalid)
+    site.builder = { x: 1022, y: 0, z: 0 }
+    expect(site.code(Foundation, 0, 0, 1022)).toBe(ActionCode.Invalid)
+    expect(new Site(() => null).code(Foundation, 0, 0)).toBe(ActionCode.Invalid)
+  })
+})
+
+test('nearestSocket elige el borde al que se apunta', () => {
+  const site = new Site()
+  const base = site.at(site.build(Foundation, 0, 0))
+  expect(nearestSocket(Wall, base, { x: 1.2, y: 0.2, z: 0.3 })?.socket).toBe(3)
+  expect(nearestSocket(Foundation, base, { x: -1, y: 0, z: 0.2 })?.socket).toBe(1)
+  expect(socketTransform(Wall, base, 3)?.x).toBeCloseTo(1.5, 6)
+  const wall = { piece: Wall, pos: base.pos, yaw: 0 }
+  expect(nearestSocket(Foundation, wall, base.pos)).toBeNull()
+})
+
+test('de punta a punta: sube al cimiento que construyó y las cuatro paredes lo encierran', () => {
+  const site = new Site((_x, z) => -z * 0.1)
+  const s = standing(site.world, 0, 4)
+  site.builder = s
+  const base = site.build(Foundation, 0, 0)
+  // Lado de abajo: el piso queda a 0,15 + 0,3 + 0,15 = 0,6 m, no sube; por el de arriba, a 0,3 m, sí.
+  walk(site.world, s, Button.Forward, 0, 60)
+  expect(s.z).toBeCloseTo(1.85, 2)
+  const up = standing(site.world, 0, -4)
+  walk(site.world, up, Button.Forward, Math.PI, 40)
+  expect(up.y).toBeCloseTo(0.45, 5)
+  site.builder = up
+  for (let socket = 0; socket < 4; socket++) site.build(Wall, base, socket)
+  for (let yaw = 0; yaw < 6.3; yaw += 0.35) {
+    walk(site.world, up, Button.Forward | Button.Run | Button.Jump, yaw, 45)
+    expect(Math.max(Math.abs(up.x), Math.abs(up.z))).toBeLessThan(1.051)
+  }
+})

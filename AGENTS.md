@@ -10,9 +10,9 @@
 - Lo que llega por red es hostil: se valida tamaño, rango y finitud. Texto ajeno con `textContent`/JSX, nunca HTML.
 
 ## Carpetas
-- `shared/` no importa nada de afuera: `config`, `worldgen`, `protocol` (después `sim` y `game`).
+- `shared/` no importa nada de afuera: `config`, `worldgen`, `protocol`, `sim` y `game`.
 - `server/`, `client/` (solo `client/src/render/` toca Three.js), `desktop/`, `tools/`, `assets/`.
-- Se importa por subruta: `@amon/shared/worldgen`, `@amon/shared/protocol`, `@amon/shared/config`.
+- Se importa por subruta: `@amon/shared/worldgen`, `@amon/shared/protocol`, `@amon/shared/sim`, `@amon/shared/game`, `@amon/shared/config`.
 
 ## Generación del mundo
 - En `shared/src/worldgen/` solo `+ - * /`, enteros y `Math.sqrt/floor/abs/min/max/imul`. Un test recorre el AST y falla con cualquier otra cosa.

@@ -112,7 +112,7 @@ Botones: 1 adelante, 2 atrás, 4 izquierda, 8 derecha, 16 saltar, 32 correr, 64 
 | 78 | Death | killerId u32, killerName str≤24, item u8, distance f32 |
 | 79 | KillFeed | killer str≤24, victim str≤24, item u8 |
 | 80 | ChatMsg | from str≤24, text str≤200, kind u8 (jugador, sistema) |
-| 81 | ActionResult | action u8 (id del mensaje de cliente que contesta), code u8 (ok, sin recursos, no encastra, ocupado, pendiente, lejos, sin munición, muy rápido, agua, sin lugar, inválido, muerto) |
+| 81 | ActionResult | action u8 (id del mensaje de cliente que contesta), code u8 (ok, sin recursos, no encastra, ocupado, pendiente, lejos, sin munición, muy rápido, agua, sin lugar, inválido, muerto, 12 choca con árbol o roca, 13 jugador en el medio) |
 | 82 | Pong | clientTime f64, time u32 |
 | 83 | Gathered | item u8, count u16 |
 | 84 | DayTime | dayTime f32 |
@@ -121,25 +121,53 @@ Botones: 1 adelante, 2 atrás, 4 izquierda, 8 derecha, 16 saltar, 32 correr, 64 
 Los proyectiles viajan por `EntityEnter`/`EntityLeave`; el cliente los simula con la misma función compartida.
 
 ## 6. sim
+Se importa de `@amon/shared/sim`. No asigna memoria por paso y no es reentrante.
 ```ts
 interface CollisionWorld {
+  readonly size: number                                  // lado del mundo: nadie pasa de ±size/2
   ground(x: number, z: number): number | null            // null = sector sin cargar: el jugador espera, nunca cae
-  forEachCollider(minX, minZ, maxX, maxZ, cb: (c: Collider) => void): void
+  water(x: number, z: number): number | null             // waterLevelAt de worldgen
+  forEachCollider(minX, minZ, maxX, maxZ, cb: (c: Collider) => void): void   // el objeto se puede reutilizar: cb copia
 }
-type Collider = { kind:'cylinder', x,y,z,radius,height } | { kind:'box', x,y,z, yaw, hx,hy,hz, id }
-stepPlayer(state: PlayerState, input: { buttons, yaw, pitch }, dt, world): void   // muta el estado, sin asignar memoria
-stepProjectile(p, def, dt): void
-raycastWorld(...), raycastPlayer(...): zona cabeza / torso / piernas
+type Collider =
+  | { kind:'cylinder', x,y,z, radius, height, id }       // y = BASE; id = resourceId (0 si no es recurso)
+  | { kind:'box', x,y,z, yaw, hx,hy,hz, id }             // x,y,z = CENTRO; id = pieza construida
+createPlayerState(x, y, z): PlayerState                  // x y z = pies; vx vy vz; grounded crouching running inWater
+stepPlayer(state, input: { buttons, yaw, pitch }, dt, world): void   // muta el estado
+playerFlags(state, aiming, dead): number                 // flags del Snapshot
+restorePlayer(state, snapshot.self): void                // vuelve al estado del servidor para reaplicar entradas
+eyeHeight(state), playerHeight(state): number
+
+createRay(), createRayHit(), resetHit(hit)
+setRayBetween(ray, x0,y0,z0, x1,y1,z1), setRayFromView(ray, x,y,z, yaw, pitch, max)
+raycastWorld(world, ray, hit): boolean                   // terreno, cilindros y cajas
+raycastPlayer(pose: {x,y,z,crouching}, id, ray, hit): boolean        // hit.zone: cabeza / torso / piernas
+createProjectile(x,y,z, vx,vy,vz): ProjectileState
+stepProjectile(p, def, dt): void                         // solo el vuelo
+sweepProjectile(p, def, dt, world, ray, hit): boolean    // paso + barrido; ray queda con el tramo para raycastPlayer
+propCollider(kind, scale): { radius, height } | null     // null = no choca (arbusto)
+propColliderAt(props, index, resourceId): CylinderCollider | null    // se calcula una vez por sector y se guarda
 ```
-Jugador: radio 0,35, alto 1,8 (1,2 agachado), ojos a 1,65 (1,05), escalón 0,45. Caminar 3,2 m/s, correr 5,8, agachado 1,6, nadar 2. Salto que sube cerca de 1,1 m. Pendiente máxima caminable 50°.
+- **Rayos:** `hit` solo se pisa con algo más cercano. Se hace `resetHit`, después el mundo y después cada jugador: queda el primero. `hit.kind` + `hit.id` dicen qué se tocó.
+- **Estado = Snapshot:** cada paso redondea posición y velocidad a f32, así que `pos`, `vel` y `flags` alcanzan para retomar sin error. El cliente predice con el mismo yaw f32 que manda.
+- `running` e `inWater` (nadando) son salidas del último paso. Con `Aim` no se corre; para atrás tampoco.
+- `PROP_SHAPES` son las medidas de choque con `scale` 1, a la medida de `assets/models`.
+
+Jugador: radio 0,35, alto 1,8 (1,2 agachado), ojos a 1,65 (1,05), escalón 0,45 (solo desde el piso). Caminar 3,2 m/s, correr 5,8, agachado 1,6, nadar 2. Salto que sube cerca de 1,1 m y dura 0,7 s (gravedad del jugador 18; la de los proyectiles, 9,81). Pendiente máxima caminable 50°: más parado resbala. Se nada con más de 1,25 m de agua.
 Una entrada = un paso de 1/30 s. El servidor acepta 30 por segundo más una ráfaga de 6; el resto se descarta. Eso hace imposible ir más rápido.
 
 ## 7. game
-- Inventario: 30 casillas, `0–5` barra rápida. `extra` = balas cargadas. Todo cambio pasa por funciones puras que conservan cantidades.
-- Objetos de la etapa 1: `None, Rock, StoneHatchet, BuildingPlan, Bow, Pistol9mm, Arrow, Ammo9mm, Bandage, Wood, Stone, MetalOre, Sulfur, Cloth`. Como la fabricación llega en la etapa 2, se entra con un **equipo inicial** de prueba: piedra, hacha, plano, arco con 20 flechas, pistola con 36 balas, 2 vendas. No trae madera: la pared se paga juntando.
-- Piezas de la etapa 1: `Foundation` (3×3 m) y `Wall` (3 m de ancho, 3 de alto, 0,2 de espesor), nivel `wood`. Costo: cimiento 40 de madera, pared 30. Vida: 250.
-- Encastre: el cimiento va libre sobre el terreno (desnivel máximo entre esquinas 1,2 m, fuera del agua) o pegado a otro cimiento (sockets 0–3 = lados). La pared **solo** va en un borde de cimiento (0–3) o arriba de otra pared (socket 4). `validatePlacement(req, ctx)` devuelve `{ok:true, transform}` o `{ok:false, code}` y la usan igual la vista previa y el servidor.
-- Distancia máxima: construir 6 m, golpear 2,2 m, juntar bolsa 3 m.
+Se importa de `@amon/shared/game`. Funciones puras: devuelven objetos nuevos.
+- **Inventario** (`inventory.ts`): `Inventory` = 30 casillas `{item, count, extra}`, `0–5` barra rápida. `extra` = balas cargadas. `addItem` → `{inventory, added}`; `takeItem`, `takeFromSlot` y `moveItem` → inventario nuevo o `null` si no se puede; `transferAll(from, to)` para la bolsa; `countItem`, `isEmpty`. `MoveItem` mueve, parte, apila o intercambia (esto último solo con la pila entera).
+- Objetos de la etapa 1: `None, Rock, StoneHatchet, BuildingPlan, Bow, Pistol9mm, Arrow, Ammo9mm, Bandage, Wood, Stone, MetalOre, Sulfur, Cloth`. Como la fabricación llega en la etapa 2, se entra con un **equipo inicial** de prueba (`createStarterInventory()`): piedra, hacha, plano, arco con 20 flechas, pistola con 36 balas, 2 vendas. Las cargadas (1 y 12) son parte de ese total. No trae madera: la pared se paga juntando.
+- **Armas** (`weapons.ts`): `weaponOf(item)`, `rangedOf(item)`; `applySpread(dir, spread, shotId, out)` desvía igual en los dos lados, así que `Fire.dir` y `ShotFx.dir` son la dirección **apuntada**, sin desvío.
+- **Daño** (`damage.ts`): `computeDamage(item, zona, distancia)` y `computePieceDamage(item, tier)`. Cabeza ×2, piernas ×0,6.
+- **Recursos** (`resources.ts`): la vida son las unidades que quedan; entero = `RESOURCES[kind].total`. `gatherHit(kind, tool, remaining)` → `{item, gained, remaining}`; `resourceHpByte(kind, remaining)` para `ResourceState`. El arbusto da tela pero no tiene choque: ningún rayo lo toca, hay que buscarlo por cercanía.
+- **Disparo** (`fireControl.ts`): `createFireState(inventory, slot, now)`, `selectSlot`, `tickFire` (cada tick: termina la recarga), `startReload`, `tryFire` y `trySwing` → `{state, inventory, code}`. Tiempos en ms; `toleranceMs` perdona el vaivén de la red sin subir la cadencia media.
+- **Piezas** (`building.ts`): `Foundation` (3×3 m) y `Wall` (3 m de ancho, 3 de alto, 0,2 de espesor), nivel `wood`. Costo: cimiento 40 de madera, pared 30. Vida: 250. `payFor(inventory, piece)` descuenta o da `null`. `pos` es el **origen del modelo**: en el cimiento, el centro de la base del marco (el piso queda 0,3 m más arriba y los pilotes bajan 1,5 m); en la pared, el centro de la base. `placedCollider(pieza)` da su caja.
+- **Encastre:** el cimiento va libre sobre el terreno (desnivel máximo 1,2 m entre esquinas, medios de los lados y centro; fuera del agua; el marco apoya en el punto más alto) o pegado a otro cimiento, a su misma altura (sockets 0–3 = lados). Socket 0 = adelante (`-z` local), 1 = izquierda, 2 = atrás, 3 = derecha. La pared **solo** va en un borde de cimiento (0–3) o arriba de otra pared (socket 4). `nearestSocket(piece, target, point)` elige el socket al apuntar.
+- `validatePlacement(req, ctx)` devuelve `{ok:true, transform}` o `{ok:false, code, transform | null}` (el lugar, para la vista previa en rojo) y la usan igual la vista previa y el servidor. Gana el primer motivo: `Invalid`, `NoSnap` (sin apoyo), `TooFar`, `Water`, `Slope`, `Occupied`, `Obstructed` (árbol o roca), `PlayerInWay`, `NoResources`.
+- Distancia máxima: construir 6 m (`BUILD_RANGE`, de los pies a `pos`), golpear 2,2 m (`MELEE_RANGE`), juntar bolsa 3 m (`INTERACT_RANGE`).
 
 ## 8. Frontera del dibujo (`client/src/render/api.ts`)
 ```ts

@@ -49,5 +49,9 @@ export type ActionKind = (typeof ActionKind)[keyof typeof ActionKind]
 export const ActionCode = {
   Ok: 0, NoResources: 1, NoSnap: 2, Occupied: 3, Slope: 4, TooFar: 5, NoAmmo: 6, TooFast: 7,
   Water: 8, NoSpace: 9, Invalid: 10, Dead: 11,
+  /** Construir: choca con un árbol o una roca. */
+  Obstructed: 12,
+  /** Construir: hay un jugador en el medio. */
+  PlayerInWay: 13,
 } as const
 export type ActionCode = (typeof ActionCode)[keyof typeof ActionCode]
