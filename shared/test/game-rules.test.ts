@@ -267,6 +267,24 @@ describe('fireControl', () => {
     expect(countItem(inventory, ItemId.Arrow)).toBe(0)
   })
 
+  test('el arco vacío se carga solo al volver a sacarlo, también si se cambió antes de terminar', () => {
+    let { state, inventory } = ready(BOW)
+    ;({ state, inventory } = tryFire(state, inventory, 600))
+    state = selectSlot(state, inventory, PISTOL, 700)
+    ;({ state, inventory } = tickFire(state, inventory, 5000))
+    expect(inventory[BOW].extra).toBe(0)
+    state = selectSlot(state, inventory, BOW, 5000)
+    expect(tryFire(state, inventory, 6599).code).toBe(ActionCode.TooFast)
+    ;({ state, inventory } = tickFire(state, inventory, 6600))
+    expect(inventory[BOW].extra).toBe(1)
+    expect(countItem(inventory, ItemId.Arrow)).toBe(18)
+    expect(tryFire(state, inventory, 6600).code).toBe(ActionCode.Ok)
+    const none = takeItem(inventory, ItemId.Arrow, 18)
+    if (!none) throw new Error('faltan flechas')
+    expect(selectSlot(state, none.with(BOW, { ...none[BOW], extra: 0 }), PISTOL, 7000).reloadAt).toBeNull()
+    expect(createFireState(none.with(BOW, { ...none[BOW], extra: 0 }), BOW, 7000).reloadAt).toBeNull()
+  })
+
   test('la tolerancia de red no sube la cadencia: en 1,5 s salen 10 tiros más el primero', () => {
     let { state, inventory } = ready(PISTOL)
     let shots = 0

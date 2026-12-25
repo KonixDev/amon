@@ -1,0 +1,210 @@
+import { describe, expect, test } from 'bun:test'
+import { PROTOCOL_VERSION } from '@amon/shared/config'
+import { ActionCode, Button, ItemId, RejectCode } from '@amon/shared/protocol'
+import { cleanName, uniqueName } from '../src/game/identity.ts'
+import { Client, FLAT, Harness, TICK } from './harness.ts'
+
+describe('entrar', () => {
+  test('Welcome con el lugar, inventario inicial y estados a 20 por segundo', () => {
+    const h = new Harness()
+    const c = h.hello('  Ana\u202e\n ', 1)
+    expect(c.last('Welcome')).toMatchObject({ seed: 7, size: 2048, serverName: 'Prueba' })
+    expect(c.player.name).toBe('Ana')
+    h.run(1000)
+    expect(c.all('Snapshot').length).toBe(20)
+    expect(c.last('Inventory').slots[1].item).toBe(ItemId.StoneHatchet)
+    expect(c.last('Snapshot').self).toMatchObject({ hp: 100, hunger: 250, thirst: 250 })
+  })
+
+  test.each([
+    ['otro protocolo', { protocol: PROTOCOL_VERSION + 1 }, RejectCode.Version],
+    ['otro mundo', { worldgen: 99 }, RejectCode.Version],
+    ['sin clave', {}, RejectCode.Password],
+    ['clave mala', { password: 'nop' }, RejectCode.Password],
+    ['nombre vacío', { password: 'sal', name: ' \u200b ' }, RejectCode.Name],
+  ])('rechaza: %s', (_what, extra, code) => {
+    const h = new Harness({ password: 'sal' })
+    const c = h.hello('Ana', 1, extra)
+    expect(c.last('Reject').code).toBe(code)
+    expect(c.last('Reject').detail.length).toBeGreaterThan(10)
+    expect(c.closed).toBe(true)
+    expect(h.game.playerCount).toBe(0)
+  })
+
+  test('un saludo de otra versión con otros campos también se explica', () => {
+    const other = new Client(new Harness())
+    other.raw(new Uint8Array([1, PROTOCOL_VERSION + 1, 0, 42]))
+    expect(other.last('Reject').code).toBe(RejectCode.Version)
+    const noise = new Client(new Harness())
+    noise.raw(new Uint8Array([1, PROTOCOL_VERSION, 0, 42]))
+    expect(noise.last('Reject').code).toBe(RejectCode.Other)
+  })
+
+  test('lleno', () => {
+    const h = new Harness({ maxPlayers: 1 })
+    h.hello('Ana', 1)
+    expect(h.hello('Beto', 2).last('Reject').code).toBe(RejectCode.Full)
+    // La misma persona desplaza a su conexión anterior aunque esté lleno.
+    expect(h.hello('Ana', 1).last('Welcome').playerId).toBeGreaterThan(0)
+  })
+
+  test('el mismo token recupera personaje y posición, y desplaza a la primera conexión', () => {
+    const h = new Harness()
+    const a = h.join('Ana', 1, 5, 5)
+    const { id } = a.player
+    const again = h.hello('Ana', 1)
+    expect(a.closed).toBe(true)
+    expect(a.last('Reject').code).toBe(RejectCode.Other)
+    expect(again.last('Welcome').playerId).toBe(id)
+    expect(again.last('Welcome').pos.x).toBeCloseTo(FLAT.x + 5, 3)
+    expect(h.game.playerCount).toBe(1)
+    // El corte tardío del socket viejo no saca al nuevo.
+    h.game.disconnect(a.session)
+    expect(h.game.playerCount).toBe(1)
+    h.game.disconnect(again.session)
+    expect(h.game.playerCount).toBe(0)
+    expect(h.hello('Ana', 1).last('Welcome').playerId).toBe(id)
+  })
+
+  test('sin saludo en 10 s, afuera', () => {
+    const h = new Harness()
+    const c = h.join('Ana', 1)
+    const mute = new Client(h)
+    h.run(12_000)
+    expect(mute.closed).toBe(true)
+    expect(c.closed).toBe(false)
+  })
+
+  test('nombres', () => {
+    expect(cleanName('\u0000<b>Ñandú</b>')).toBe('<b>Ñandú</b>')
+    expect(cleanName('!!!')).toBeNull()
+    expect(uniqueName('a'.repeat(24), (n) => n === 'a'.repeat(24))).toBe(`${'a'.repeat(22)} 2`)
+  })
+})
+
+describe('entradas hostiles', () => {
+  test('90 entradas por segundo no avanzan más que 30', () => {
+    const distance = (perTick: number): number => {
+      const h = new Harness()
+      const c = h.join('Ana', 1)
+      const z = c.player.state.z
+      h.run(3000, () => {
+        for (let i = 0; i < perTick; i++) c.input(Button.Forward | Button.Run)
+      })
+      expect(c.closed).toBe(false)
+      expect(c.last('Snapshot').ackSeq).toBe(90 * perTick)
+      return z - c.player.state.z
+    }
+    const honest = distance(1)
+    expect(honest).toBeGreaterThan(16)
+    // La ráfaga de 6 se gasta una sola vez: 6 pasos de 0,19 m.
+    expect(distance(3)).toBeLessThan(honest + 1.3)
+  })
+
+  test('mensajes rotos y NaN: ni se caen ni mueven nada, y a los 10 corta', () => {
+    const h = new Harness()
+    const c = h.join('Ana', 1)
+    const before = { ...c.player.state }
+    const nan = new Uint8Array(15)
+    nan[0] = 2
+    nan[1] = 1
+    new DataView(nan.buffer).setFloat32(7, NaN, true)
+    const broken = [new Uint8Array(0), new Uint8Array([250]), new Uint8Array([3, 1]), new Uint8Array(5000), nan]
+    for (const bytes of broken) c.raw(bytes)
+    h.run(200)
+    expect(c.closed).toBe(false)
+    expect(c.player.state).toEqual(before)
+    for (const bytes of broken) c.raw(bytes)
+    expect(c.closed).toBe(true)
+    expect(h.game.playerCount).toBe(0)
+  })
+
+  test('la inclinación apenas pasada de π/2 que acepta el protocolo no rompe los estados', () => {
+    const h = new Harness()
+    const a = h.join('Ana', 1)
+    const b = h.join('Beto', 2, 3)
+    a.input(0, 1e30, 1.5708)
+    h.run(200)
+    expect(b.closed).toBe(false)
+    expect(a.closed).toBe(false)
+    expect(b.last('Snapshot').players.length).toBe(1)
+  })
+
+  test('inundar corta la conexión y no afecta a los demás', () => {
+    const h = new Harness()
+    const a = h.join('Ana', 1)
+    const b = h.join('Beto', 2, 3)
+    for (let i = 0; i < 1000; i++) a.say('Reload', {})
+    expect(a.last('Reject').code).toBe(RejectCode.Kicked)
+    h.run(100)
+    expect(b.closed).toBe(false)
+  })
+
+  test('el chat tiene ritmo', () => {
+    const h = new Harness()
+    const a = h.join('Ana', 1)
+    for (let i = 0; i < 20; i++) a.say('Chat', { text: `hola ${i}` })
+    h.run(TICK)
+    expect(a.all('ChatMsg').length).toBe(4)
+    expect(a.codes().filter((code) => code === ActionCode.TooFast).length).toBe(16)
+  })
+
+  test('sin entradas, el que está en el aire cae', () => {
+    const h = new Harness()
+    const c = h.join('Ana', 1)
+    const floor = c.player.state.y
+    Object.assign(c.player.state, { y: floor + 5, grounded: false })
+    h.run(3000)
+    expect(c.player.state.y).toBeCloseTo(floor, 1)
+  })
+})
+
+describe('contrapresión', () => {
+  test('si no drena se saltean estados; si dura 10 s, afuera', () => {
+    const h = new Harness()
+    const c = h.join('Ana', 1)
+    c.buffered = 100_000
+    h.run(1000)
+    expect(c.all('Snapshot').length).toBe(0)
+    c.buffered = 0
+    h.run(1000)
+    expect(c.all('Snapshot').length).toBe(20)
+    c.buffered = 100_000
+    h.run(10_500)
+    expect(c.closed).toBe(true)
+  })
+})
+
+describe('interés', () => {
+  test('dos clientes se ven, y dejan de verse por radio con margen', () => {
+    const h = new Harness()
+    const a = h.join('Ana', 1)
+    const b = h.join('Beto', 2, 10)
+    h.run(100)
+    expect(a.all('EntityEnter').find((e) => e.id === b.player.id)?.name).toBe('Beto')
+    expect(b.last('Snapshot').players.map((p) => p.id)).toEqual([a.player.id])
+    b.input(Button.Aim)
+    b.place(FLAT.x + 260, FLAT.z)
+    h.run(100)
+    expect(a.last('Snapshot').players.length).toBe(1)
+    b.place(FLAT.x + 280, FLAT.z)
+    h.run(100)
+    expect(a.last('EntityLeave').id).toBe(b.player.id)
+    expect(a.last('Snapshot').players.length).toBe(0)
+    a.clear()
+    b.place(FLAT.x + 265, FLAT.z)
+    h.run(200)
+    expect(a.all('EntityEnter').length).toBe(0)
+    b.place(FLAT.x + 250, FLAT.z)
+    h.run(100)
+    expect(a.all('EntityEnter').length).toBe(1)
+  })
+
+  test('un mundo virgen no manda ni piezas ni recursos', () => {
+    const h = new Harness()
+    const c = h.hello('Ana', 1)
+    h.run(3000)
+    for (const type of ['BuildAdd', 'ResourceState', 'EntityEnter'] as const) expect(c.all(type).length).toBe(0)
+    expect(c.bytes).toBeLessThan(5000)
+  })
+})

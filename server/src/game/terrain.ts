@@ -1,0 +1,238 @@
+/** El mundo que ve la simulación: sectores generados a pedido, recursos agotados y piezas construidas. */
+import { SECTOR_SIZE } from '@amon/shared/config'
+import { placedCollider } from '@amon/shared/game'
+import type { BuildPiece } from '@amon/shared/protocol'
+import { propColliderAt } from '@amon/shared/sim'
+import type { BoxCollider, Collider, CollisionWorld, CylinderCollider } from '@amon/shared/sim'
+import { PropKind, generateSector, groundFromHeights, waterLevelAt } from '@amon/shared/worldgen'
+import type { PropArrays, World } from '@amon/shared/worldgen'
+import { Grid } from './grid.ts'
+
+/** Alrededor de cada jugador se tiene listo todo sector que toque este radio. */
+const PRELOAD_RADIUS = 192
+const SECTOR_RING = Math.ceil(PRELOAD_RADIUS / SECTOR_SIZE)
+/** Los que caben a la vez: 50 jugadores separados con sus alrededores. */
+const MAX_SECTORS = 2600
+/** Dentro de un sector los colliders se buscan por cuadros de 8 m. */
+const BIN = 8
+const BINS = SECTOR_SIZE / BIN
+/** Media diagonal de la pieza más grande, con aire. */
+const PIECE_REACH = 2.5
+
+interface Sector {
+  heights: Float32Array
+  props: PropArrays
+  bins: CylinderCollider[][]
+  bushes: number[]
+}
+
+export interface PropRef {
+  resourceId: number
+  kind: PropKind
+  x: number
+  y: number
+  z: number
+  scale: number
+}
+
+export class Terrain implements CollisionWorld {
+  readonly size: number
+  /** Recursos agotados: no chocan ni frenan un tiro. */
+  readonly depleted = new Set<number>()
+  readonly world: World
+  private readonly perSide: number
+  /** Orden de uso: el primero es el que hace más que nadie toca. */
+  private readonly sectors = new Map<number, Sector>()
+  private readonly boxes = new Grid<BoxCollider>(16)
+  private readonly wanted = new Map<number, number>()
+  /** El collider más ancho cargado: cuánto hay que agrandar la búsqueda. */
+  private maxReach = 0
+  /** Último sector consultado: casi siempre es el mismo que el siguiente. */
+  private lastIndex = -1
+  private last: Sector | null = null
+
+  constructor(world: World) {
+    this.world = world
+    this.size = world.params.size
+    this.perSide = this.size / SECTOR_SIZE
+  }
+
+  private sectorIndex(x: number, z: number): number {
+    const sx = Math.floor((x + this.size / 2) / SECTOR_SIZE)
+    const sz = Math.floor((z + this.size / 2) / SECTOR_SIZE)
+    // El borde exacto del mundo pertenece al último sector.
+    const cx = sx === this.perSide ? sx - 1 : sx
+    const cz = sz === this.perSide ? sz - 1 : sz
+    return cx < 0 || cz < 0 || cx >= this.perSide || cz >= this.perSide ? -1 : cz * this.perSide + cx
+  }
+
+  private at(index: number): Sector | null {
+    if (index === this.lastIndex) return this.last
+    const sector = this.sectors.get(index) ?? null
+    if (sector) {
+      this.lastIndex = index
+      this.last = sector
+    }
+    return sector
+  }
+
+  isLoaded(x: number, z: number): boolean {
+    const index = this.sectorIndex(x, z)
+    return index < 0 || this.sectors.has(index)
+  }
+
+  ground(x: number, z: number): number | null {
+    const index = this.sectorIndex(x, z)
+    if (index < 0) return null
+    const sector = this.at(index)
+    if (!sector) return null
+    const lx = x + this.size / 2 - (index % this.perSide) * SECTOR_SIZE
+    const lz = z + this.size / 2 - Math.floor(index / this.perSide) * SECTOR_SIZE
+    return groundFromHeights(sector.heights, lx, lz)
+  }
+
+  water(x: number, z: number): number | null {
+    return waterLevelAt(this.world, x, z)
+  }
+
+  forEachCollider(minX: number, minZ: number, maxX: number, maxZ: number, cb: (c: Collider) => void): void {
+    this.boxes.forEachIn(minX - PIECE_REACH, minZ - PIECE_REACH, maxX + PIECE_REACH, maxZ + PIECE_REACH, cb)
+    const half = this.size / 2
+    const reach = this.maxReach
+    const bx0 = Math.max(0, Math.floor((minX - reach + half) / BIN))
+    const bz0 = Math.max(0, Math.floor((minZ - reach + half) / BIN))
+    const bx1 = Math.min(this.perSide * BINS - 1, Math.floor((maxX + reach + half) / BIN))
+    const bz1 = Math.min(this.perSide * BINS - 1, Math.floor((maxZ + reach + half) / BIN))
+    for (let bz = bz0; bz <= bz1; bz++) {
+      const sz = Math.floor(bz / BINS)
+      for (let bx = bx0; bx <= bx1; bx++) {
+        const sx = Math.floor(bx / BINS)
+        const sector = this.at(sz * this.perSide + sx)
+        if (!sector) continue
+        for (const c of sector.bins[(bz - sz * BINS) * BINS + bx - sx * BINS]) {
+          if (this.depleted.size === 0 || !this.depleted.has(c.id)) cb(c)
+        }
+      }
+    }
+  }
+
+  addPiece(piece: BuildPiece): void {
+    this.boxes.place(piece.id, placedCollider(piece), piece.pos.x, piece.pos.z)
+  }
+
+  removePiece(id: number): void {
+    this.boxes.remove(id)
+  }
+
+  /** Objeto natural por id, o `null` si no existe o su sector no está cargado. */
+  prop(resourceId: number): PropRef | null {
+    const sector = this.sectors.get(resourceId >>> 10)
+    const index = resourceId & 1023
+    if (!sector || index >= sector.props.count) return null
+    return this.ref(sector, resourceId)
+  }
+
+  private ref({ props }: Sector, resourceId: number): PropRef {
+    const i = resourceId & 1023
+    return {
+      resourceId, kind: props.kind[i] as PropKind, x: props.x[i], y: props.y[i], z: props.z[i], scale: props.scale[i],
+    }
+  }
+
+  /** Arbustos a menos de `radius`: no chocan, así que ningún rayo los encuentra. */
+  forEachBush(x: number, z: number, radius: number, cb: (bush: PropRef) => void): void {
+    const seen: number[] = []
+    for (const dx of [-radius, radius]) {
+      for (const dz of [-radius, radius]) {
+        const index = this.sectorIndex(x + dx, z + dz)
+        const sector = index < 0 || seen.includes(index) ? undefined : this.sectors.get(index)
+        seen.push(index)
+        for (const i of sector?.bushes ?? []) {
+          const id = index * 1024 + i
+          if (this.depleted.has(id)) continue
+          const bush = this.ref(sector!, id)
+          if (Math.hypot(bush.x - x, bush.z - z) <= radius) cb(bush)
+        }
+      }
+    }
+  }
+
+  /** Pide los alrededores de un jugador; lo más cercano sale primero. Devuelve si ya estaba todo. */
+  want(x: number, z: number): boolean {
+    const cx = Math.floor((x + this.size / 2) / SECTOR_SIZE)
+    const cz = Math.floor((z + this.size / 2) / SECTOR_SIZE)
+    let ready = true
+    for (let sz = Math.max(0, cz - SECTOR_RING); sz <= Math.min(this.perSide - 1, cz + SECTOR_RING); sz++) {
+      for (let sx = Math.max(0, cx - SECTOR_RING); sx <= Math.min(this.perSide - 1, cx + SECTOR_RING); sx++) {
+        const index = sz * this.perSide + sx
+        const sector = this.sectors.get(index)
+        if (sector) {
+          this.sectors.delete(index)
+          this.sectors.set(index, sector)
+          continue
+        }
+        const dx = (sx + 0.5) * SECTOR_SIZE - this.size / 2 - x
+        const dz = (sz + 0.5) * SECTOR_SIZE - this.size / 2 - z
+        this.request(index, dx * dx + dz * dz)
+        ready = false
+      }
+    }
+    return ready
+  }
+
+  /** Pide el sector de un punto antes que los alrededores de nadie (por ahí va a pasar un tiro). */
+  wantPoint(x: number, z: number): void {
+    const index = this.sectorIndex(x, z)
+    if (index >= 0 && !this.sectors.has(index)) this.request(index, 0)
+  }
+
+  private request(index: number, priority: number): void {
+    const before = this.wanted.get(index)
+    if (before === undefined || priority < before) this.wanted.set(index, priority)
+  }
+
+  get pending(): number {
+    return this.wanted.size
+  }
+
+  /** Genera lo pedido hasta gastar `budgetMs`: nunca arranca un sector que no entre en lo que queda. */
+  pump(budgetMs: number): void {
+    if (this.wanted.size === 0) return
+    const start = performance.now()
+    const queue = [...this.wanted].sort((a, b) => a[1] - b[1])
+    let slowest = 0
+    let before = start
+    for (const [index] of queue) {
+      this.wanted.delete(index)
+      this.load(index)
+      const now = performance.now()
+      slowest = Math.max(slowest, now - before)
+      before = now
+      if (now - start + slowest > budgetMs) break
+    }
+  }
+
+  private load(index: number): void {
+    const { heights, props } = generateSector(this.world, index % this.perSide, Math.floor(index / this.perSide))
+    const bins: CylinderCollider[][] = Array.from({ length: BINS * BINS }, () => [])
+    const bushes: number[] = []
+    const x0 = (index % this.perSide) * SECTOR_SIZE - this.size / 2
+    const z0 = Math.floor(index / this.perSide) * SECTOR_SIZE - this.size / 2
+    for (let i = 0; i < props.count; i++) {
+      if (props.kind[i] === PropKind.Bush) bushes.push(i)
+      const c = propColliderAt(props, i, index * 1024 + i)
+      if (!c) continue
+      this.maxReach = Math.max(this.maxReach, c.radius)
+      const bx = Math.max(0, Math.min(BINS - 1, Math.floor((c.x - x0) / BIN)))
+      const bz = Math.max(0, Math.min(BINS - 1, Math.floor((c.z - z0) / BIN)))
+      bins[bz * BINS + bx].push(c)
+    }
+    this.sectors.set(index, { heights, props, bins, bushes })
+    if (this.sectors.size > MAX_SECTORS) {
+      const oldest = this.sectors.keys().next().value
+      if (oldest !== undefined) this.sectors.delete(oldest)
+      this.lastIndex = -1
+      this.last = null
+    }
+  }
+}

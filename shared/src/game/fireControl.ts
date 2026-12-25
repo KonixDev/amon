@@ -27,14 +27,21 @@ export interface FireResult {
 
 export function createFireState(inventory: Inventory, slot: number, now: number): FireState {
   const { item } = inventory[slot]
-  return { slot, item, readyAt: now + (weaponOf(item)?.deployMs ?? 0), reloadAt: null }
+  return autoReload({ slot, item, readyAt: now + (weaponOf(item)?.deployMs ?? 0), reloadAt: null }, inventory, now)
 }
 
-/** Cambia de casilla: corta la recarga y no saltea la espera del tiro anterior. */
+/** El arma que se recarga sola (arco) y salió vacía empieza a cargarse apenas está lista, si hay con qué. */
+function autoReload(state: FireState, inventory: Inventory, now: number): FireState {
+  const def = rangedOf(state.item)
+  if (!def?.autoReload || inventory[state.slot].extra > 0 || countItem(inventory, def.ammo) === 0) return state
+  return { ...state, reloadAt: Math.max(now, state.readyAt) + def.reloadMs }
+}
+
+/** Cambia de casilla: corta la recarga (el arco vacío la empieza de nuevo) y no saltea la espera del tiro anterior. */
 export function selectSlot(state: FireState, inventory: Inventory, slot: number, now: number): FireState {
   if (!isSlot(slot) || (slot === state.slot && inventory[slot].item === state.item)) return state
   const next = createFireState(inventory, slot, now)
-  return { ...next, readyAt: Math.max(next.readyAt, state.readyAt) }
+  return autoReload({ ...next, readyAt: Math.max(next.readyAt, state.readyAt) }, inventory, now)
 }
 
 /** Llamar en cada tick y antes de cada acción: termina la recarga y nota si cambió el arma de la casilla. */

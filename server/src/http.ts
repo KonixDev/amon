@@ -1,8 +1,10 @@
 import { join, normalize, sep } from 'node:path'
 import {
-  GAME_NAME, GAME_VERSION, PROTOCOL_VERSION, WORLDGEN_VERSION,
+  GAME_NAME, GAME_VERSION, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, WORLDGEN_VERSION,
 } from '@amon/shared/config'
 import type { ServerConfig } from './config.ts'
+import type { GameServer } from './game/server.ts'
+import type { Connection, Session } from './game/session.ts'
 
 export interface ServerInfo {
   game: string
@@ -15,20 +17,25 @@ export interface ServerInfo {
   seed: number
   size: number
   password: boolean
+  pvp: boolean
+  /** Duración de los pasos de los últimos 30 s, en ms, y pasos que se perdieron por no llegar. */
+  step: { avgMs: number; p95Ms: number; maxMs: number; skipped: number }
 }
 
-export function serverInfo(config: ServerConfig, players: number): ServerInfo {
+export function serverInfo(config: ServerConfig, game: GameServer): ServerInfo {
   return {
     game: GAME_NAME,
     version: GAME_VERSION,
     protocol: PROTOCOL_VERSION,
     worldgen: WORLDGEN_VERSION,
     name: config.name,
-    players,
+    players: game.playerCount,
     maxPlayers: config.maxPlayers,
     seed: config.seed,
     size: config.size,
-    password: false,
+    password: config.password !== '',
+    pvp: config.pvp,
+    step: game.stats(),
   }
 }
 
@@ -45,18 +52,39 @@ export function staticPath(root: string, pathname: string): string | null {
   return file.startsWith(root + sep) ? file : null
 }
 
-export function startHttp(config: ServerConfig, clientDir: string): Bun.Server<undefined> {
-  return Bun.serve({
+/** Conexiones que todavía no saludaron: más que estas a la vez es alguien molestando. */
+const MAX_WAITING = 32
+/** Lo que Bun junta para un cliente que no lee antes de cortarlo. El juego corta antes. */
+const BACKPRESSURE_LIMIT = 4 * 1024 * 1024
+
+interface SocketData { session: Session | null }
+export type HttpServer = Bun.Server<SocketData>
+
+function connectionOf(ws: Bun.ServerWebSocket<SocketData>): Connection {
+  return {
+    send: (bytes) => { ws.sendBinary(bytes) },
+    close: () => ws.close(1000),
+    bufferedBytes: () => ws.getBufferedAmount(),
+  }
+}
+
+/** Capa fina: archivos del cliente, `/info` y un WebSocket (en cualquier ruta) por jugador. */
+export function startHttp(config: ServerConfig, clientDir: string, game: GameServer): HttpServer {
+  return Bun.serve<SocketData>({
     hostname: config.host,
     port: config.port,
-    async fetch(request) {
+    async fetch(request, server) {
       const { pathname } = new URL(request.url)
+      if (request.headers.get('upgrade')?.toLowerCase() === 'websocket') {
+        if (game.connectionCount - game.playerCount >= MAX_WAITING) return new Response('Probá de nuevo', { status: 503 })
+        return server.upgrade(request, { data: { session: null } }) ? undefined : new Response('No se pudo', { status: 400 })
+      }
       if (request.method !== 'GET' && request.method !== 'HEAD') {
         return new Response('Método no permitido', { status: 405 })
       }
       if (pathname === '/info') {
         // La lista de servidores la consulta desde otro origen.
-        return Response.json(serverInfo(config, 0), { headers: { 'access-control-allow-origin': '*' } })
+        return Response.json(serverInfo(config, game), { headers: { 'access-control-allow-origin': '*' } })
       }
       const path = staticPath(clientDir, pathname)
       const file = path === null ? null : Bun.file(path)
@@ -67,6 +95,25 @@ export function startHttp(config: ServerConfig, clientDir: string): Bun.Server<u
           'x-content-type-options': 'nosniff',
         },
       })
+    },
+    websocket: {
+      maxPayloadLength: MAX_MESSAGE_BYTES,
+      backpressureLimit: BACKPRESSURE_LIMIT,
+      closeOnBackpressureLimit: true,
+      idleTimeout: 30,
+      perMessageDeflate: false,
+      open(ws) {
+        ws.data.session = game.connect(connectionOf(ws), performance.now())
+      },
+      message(ws, data) {
+        const { session } = ws.data
+        if (!session) return
+        // El protocolo es binario: un texto es un mensaje roto como cualquier otro.
+        game.receive(session, typeof data === 'string' ? new Uint8Array(0) : data, performance.now())
+      },
+      close(ws) {
+        if (ws.data.session) game.disconnect(ws.data.session)
+      },
     },
   })
 }

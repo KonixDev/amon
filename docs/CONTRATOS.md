@@ -120,6 +120,21 @@ Botones: 1 adelante, 2 atrás, 4 izquierda, 8 derecha, 16 saltar, 32 correr, 64 
 `flags`: 1 en piso, 2 agachado, 4 corriendo, 8 apuntando, 16 muerto, 32 en agua.
 Los proyectiles viajan por `EntityEnter`/`EntityLeave`; el cliente los simula con la misma función compartida.
 
+### Reglas del servidor
+- **Conexión:** WebSocket binario en cualquier ruta del puerto (el cliente usa `/ws`). El primer mensaje es `Hello`, antes de 10 s. Un `Reject` siempre va seguido del cierre, también después de haber entrado (expulsión, otra conexión con el mismo token, mala red, cierre del servidor). Al entrar llegan `Welcome` y enseguida `Inventory`. Si el nombre está en uso, el servidor le suma un número.
+- **`Fire.shotId`** arranca en 1 en cada conexión y sube de a 1 por cada `Fire` mandado, también si el servidor lo rechaza. Cualquier otro valor se descarta con `Invalid` y no hace avanzar la cuenta: nadie elige un `shotId` sin desvío.
+- **`Fire`:** `origin` a más de 1 m de los ojos que ve el servidor es `TooFar`; con algo en el medio, `Invalid`. La dispersión es la de apuntar si la última `Input` tenía `Aim`. `time` rebobina 200 ms como mucho.
+- **`ActionResult`:** toda acción (3 a 11 y 13) recibe exactamente uno, también si salió bien y también si se descartó por ritmo (`TooFast`). `Input` descartada no se contesta: `ackSeq` avanza igual.
+- **Orden:** las acciones y entradas de un cliente se resuelven en el orden en que llegaron, dentro del paso siguiente. `Ping` se contesta en el momento.
+- **Tirador:** también recibe su `ShotFx` y, enseguida, el `EntityEnter` de su proyectil (salvo que haya pegado dentro de lo rebobinado). `ShotFx` e `ImpactFx` van a los que están a menos de 256 m; `KillFeed` va a todos.
+- **`Build`** pide el plano de construcción en la mano (si no, `Invalid`). `SelectSlot` solo acepta la barra rápida (`< BELT_SLOTS`). `Interact` con una pieza en el medio es `Obstructed`.
+- **Radio:** jugadores, bolsas y proyectiles 256 m; piezas y recursos cambiados 384 m; se sale con 16 m de margen. Una pieza que queda fuera de radio también se avisa con `BuildRemove`: puede volver con `BuildAdd`. Un recurso que volvió a crecer llega con `hp` 255.
+- **Reaparecer:** el servidor cambia la posición en el próximo `Snapshot`; los demás reciben `EntityLeave` y, si sigue cerca, `EntityEnter`. Quien se va muerto vuelve a entrar vivo en una costa, con el equipo inicial.
+- **Sin entradas** por 0,5 s el servidor mueve el cuerpo con los botones sueltos (cae y frena).
+- **Ritmos** por segundo (ráfaga): `Input` 30 (6), `Fire` 12 (12), `Swing` 5 (5), `Reload` 5 (5), `SelectSlot` 15 (15), `MoveItem` 20 (30), `Build` 6 (10), `Interact` 6 (6), `Chat` 1 (4), `Respawn` 2 (2), `Ping` 5 (10), `UseItem` 5 (5). Más de 200 mensajes por segundo (ráfaga 400) o 10 mensajes rotos cortan la conexión.
+- **Contrapresión:** con más de 64 KB sin salir se saltean estados; a los 10 s o a los 2 MB se corta.
+- **`GET /info`:** `game, version, protocol, worldgen, name, players, maxPlayers, seed, size, password, pvp` y `step {avgMs, p95Ms, maxMs, skipped}` de los últimos 30 s.
+
 ## 6. sim
 Se importa de `@amon/shared/sim`. No asigna memoria por paso y no es reentrante.
 ```ts
@@ -163,7 +178,7 @@ Se importa de `@amon/shared/game`. Funciones puras: devuelven objetos nuevos.
 - **Armas** (`weapons.ts`): `weaponOf(item)`, `rangedOf(item)`; `applySpread(dir, spread, shotId, out)` desvía igual en los dos lados, así que `Fire.dir` y `ShotFx.dir` son la dirección **apuntada**, sin desvío.
 - **Daño** (`damage.ts`): `computeDamage(item, zona, distancia)` y `computePieceDamage(item, tier)`. Cabeza ×2, piernas ×0,6.
 - **Recursos** (`resources.ts`): la vida son las unidades que quedan; entero = `RESOURCES[kind].total`. `gatherHit(kind, tool, remaining)` → `{item, gained, remaining}`; `resourceHpByte(kind, remaining)` para `ResourceState`. El arbusto da tela pero no tiene choque: ningún rayo lo toca, hay que buscarlo por cercanía.
-- **Disparo** (`fireControl.ts`): `createFireState(inventory, slot, now)`, `selectSlot`, `tickFire` (cada tick: termina la recarga), `startReload`, `tryFire` y `trySwing` → `{state, inventory, code}`. Tiempos en ms; `toleranceMs` perdona el vaivén de la red sin subir la cadencia media.
+- **Disparo** (`fireControl.ts`): `createFireState(inventory, slot, now)`, `selectSlot`, `tickFire` (cada tick: termina la recarga), `startReload`, `tryFire` y `trySwing` → `{state, inventory, code}`. Tiempos en ms; `toleranceMs` perdona el vaivén de la red sin subir la cadencia media. El arma que se recarga sola (`autoReload`) y sale vacía empieza a cargarse al elegirla, si hay munición.
 - **Piezas** (`building.ts`): `Foundation` (3×3 m) y `Wall` (3 m de ancho, 3 de alto, 0,2 de espesor), nivel `wood`. Costo: cimiento 40 de madera, pared 30. Vida: 250. `payFor(inventory, piece)` descuenta o da `null`. `pos` es el **origen del modelo**: en el cimiento, el centro de la base del marco (el piso queda 0,3 m más arriba y los pilotes bajan 1,5 m); en la pared, el centro de la base. `placedCollider(pieza)` da su caja.
 - **Encastre:** el cimiento va libre sobre el terreno (desnivel máximo 1,2 m entre esquinas, medios de los lados y centro; fuera del agua; el marco apoya en el punto más alto) o pegado a otro cimiento, a su misma altura (sockets 0–3 = lados). Socket 0 = adelante (`-z` local), 1 = izquierda, 2 = atrás, 3 = derecha. La pared **solo** va en un borde de cimiento (0–3) o arriba de otra pared (socket 4). `nearestSocket(piece, target, point)` elige el socket al apuntar.
 - `validatePlacement(req, ctx)` devuelve `{ok:true, transform}` o `{ok:false, code, transform | null}` (el lugar, para la vista previa en rojo) y la usan igual la vista previa y el servidor. Gana el primer motivo: `Invalid`, `NoSnap` (sin apoyo), `TooFar`, `Water`, `Slope`, `Occupied`, `Obstructed` (árbol o roca), `PlayerInWay`, `NoResources`.
