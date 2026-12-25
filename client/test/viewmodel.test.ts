@@ -8,7 +8,7 @@ import { ItemId, PieceKind } from '@amon/shared/protocol'
 import { gltfIO } from '../../tools/assets/src/glb.ts'
 import { genericPiece } from '../src/render/entities/models.ts'
 import type { Models } from '../src/render/entities/models.ts'
-import { PISTOL_SIGHTS, ViewModel } from '../src/render/entities/viewmodel.ts'
+import { PISTOL_SIGHTS, SIGHTS, ViewModel } from '../src/render/entities/viewmodel.ts'
 import { ICONS } from '../src/ui/icons.tsx'
 
 const ASSETS = join(import.meta.dir, '../../assets')
@@ -47,7 +47,7 @@ function aimed(item: ItemId, markers: readonly Vector3[], width: number, height:
     return probe
   })
   const models: Models = {
-    player: null, items: new Map([[item, model]]), pieces: { 1: new Group(), 2: new Group() }, bag: new Group(), arrow: new Group(), missing: [],
+    player: null, items: new Map([[item, model]]), farItems: new Map(), library: null, bag: new Group(), arrow: new Group(), missing: [],
   }
   const view = new ViewModel(models, new Texture())
   // `setHeld` clona el modelo: las sondas se buscan por orden adentro del clon.
@@ -89,6 +89,24 @@ describe('pistola apuntada', () => {
   }
 })
 
+describe('armas de la etapa 2 apuntadas', () => {
+  const FILES = [
+    [ItemId.PipePistol, 'pipe_pistol'], [ItemId.Shotgun, 'shotgun'], [ItemId.Smg, 'smg'], [ItemId.BoltRifle, 'bolt_rifle'], [ItemId.Crossbow, 'crossbow'],
+  ] as const
+  for (const [item, file] of FILES) {
+    test(`${file}: la mira está en la malla y queda en el centro`, async () => {
+      const points = await vertices(`models/weapons/${file}.glb`)
+      const { rear, front } = SIGHTS[item]
+      for (const [x, y, z] of [rear, front]) {
+        // Algún vértice de la malla está ahí: la mira puede ser un aro o dos orejas alrededor del punto.
+        expect(Math.min(...points.map((p) => Math.hypot(p.x - x, p.y - y, p.z - z)))).toBeLessThan(0.02)
+      }
+      const markers = [new Vector3(...rear), new Vector3(...front)]
+      for (const { x, y } of aimed(item, markers, 1440, 900)) expect(Math.hypot(x, y)).toBeLessThan(2.4)
+    })
+  }
+})
+
 test('los íconos nombrados están en assets/', () => {
   for (const icon of Object.values(ICONS)) expect(existsSync(join(ASSETS, icon))).toBe(true)
   // Los de la etapa 1 no pueden volver al genérico.
@@ -96,7 +114,7 @@ test('los íconos nombrados están en assets/', () => {
 })
 
 test('todo objeto y toda pieza se dibujan, con modelo o con el genérico', () => {
-  const models: Models = { player: null, items: new Map(), pieces: {}, bag: new Group(), arrow: new Group(), missing: [] }
+  const models: Models = { player: null, items: new Map(), farItems: new Map(), library: null, bag: new Group(), arrow: new Group(), missing: [] }
   const view = new ViewModel(models, new Texture())
   const camera = new PerspectiveCamera()
   for (const item of Object.values(ItemId)) {

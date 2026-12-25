@@ -242,7 +242,7 @@ interface EntityHost { scene; camera; quality; add(object): void; remove(object)
 - Niebla, sol, sombras en cascada y luz ambiente llegan solos a cualquier material de la escena (se cambian los trozos de shader de Three.js en `render/world/atmosphere.ts`). Las entidades no crean `DirectionalLight` propias: todas las que haya se tratan como cascadas del sol.
 - `stats().marks`: ms desde `init` hasta `world`, `island` (relieve de toda la isla), `sector` (el propio) y `playable`.
 - Los recursos se piden por ruta relativa (`manifest.json`, `terrain/…`, `models/…`, `icons/…`): Vite copia `assets/` a la raíz del cliente. Si faltan, el mundo se ve con formas y colores generados.
-- Objetos de la etapa 2: `models/weapons/<nombre>.glb` en la mano, `models/props/<nombre>.glb` lo que se coloca e `icons/<nombre>.webp`, con el nombre de `ItemId` en `snake_case` (`Workbench1` → `workbench_1`, `Ammo762` → `ammo_762`). Conservan el suyo los íconos `pistol`, `ammo`, `pickaxe` (StonePickaxe) y `rifle` (BoltRifle), y los modelos `pistol`, `hatchet` (StoneHatchet) y `rock_tool` (Rock). Munición, polvos y curación tienen solo ícono. Cómo se usan: `tools/assets/README.md`.
+- Objetos de la etapa 2: `models/weapons/<nombre>.glb` en la mano, `models/props/<nombre>.glb` lo que se coloca e `icons/<nombre>.webp`, con el nombre de `ItemId` en `snake_case` (`Workbench1` → `workbench_1`, `Ammo762` → `ammo_762`). Conservan el suyo los íconos `pistol`, `ammo`, `pickaxe` (StonePickaxe) y `rifle` (BoltRifle), y los modelos `pistol`, `hatchet` (StoneHatchet) y `rock_tool` (Rock). Munición, polvos, curación y `Scrap`, `Metal` y `Charcoal` tienen solo ícono. Cómo se usan: `tools/assets/README.md`.
 - `/?volar=1&semilla=…&mapa=4096|8192` vuela sin servidor; `&correr=<metros>` corre solo a 5,8 m/s; `&calidad=`, `&hora=`, `&fov=` y `&limpio=1` ajustan. `bun run medir` lo mide y saca capturas (`--capturas <carpeta>`).
 
 `window.__amon` expone (siempre) `stats()`, `net()` (bytes `received` y `sent`, `rtt`, `online`, entradas sin confirmar, última corrección en metros), `marks` (`enter`, `world`, `sector`, `playable`, en ms de `performance.now()`) y `player()`; lo usan las pruebas y las mediciones. Antes de entrar a una partida devuelven `null`.
@@ -253,6 +253,11 @@ Con `?prueba=1` no se pide el mouse y se suma `window.__amon.test`:
 - `state()`: `screen`, `id`, `hp`, `dead`, `inventory`, `selected`, `players` (los que se dibujan, con posición), `pieces`, `bags`, `resources` cambiados, `build` (pieza, código y lugar de la vista previa), `lastDeath`, `chat`, `feed`, `retry`.
 
 `client/src/render/entities/api.ts` (`GameEntities`) es lo que el juego le pide a la capa de entidades; tampoco tiene tipos de Three.js.
+- `setPiece(id, pieza, x, y, z, yaw, nivel = Tier.Wood, state = 0)`, con `state` = bits de `PieceState`. Se la llama al llegar la pieza **y en cada `BuildUpdate`**: con el mismo `id` actualiza (la puerta gira, la cerradura aparece, lo encendido alumbra).
+- Las piezas se dibujan en un lote por material (`BatchedMesh`), con un solo lote para todas las sombras: poner o sacar una no rehace nada. Los modelos bajan la primera vez que hacen falta; si uno no está, se ve su forma de choque.
+- Las luces de lo encendido son 2, 3 o 4 según la calidad, siempre las mismas, y se mudan a lo más cercano: cambiar cuántas hay recompila todos los shaders.
+- `pos` de un explosivo es el punto de la cara tocada y su `-z` mira hacia afuera: el dibujo lo separa de la pared.
+- `bun tools/medir/src/escena.ts` dibuja sin servidor una casa, los colocables y lo que va en la mano (`--capturas carpeta`), y mide una base de 500 piezas (`--medir`, `--tirones`, `--entrar 5`).
 
 ## 9. Programa de escritorio
 `window.amonDesktop` existe solo ahí (`DesktopBridge` en `client/src/net/desktop.ts`); en el navegador el cliente ve `null` y muestra la entrada de siempre.

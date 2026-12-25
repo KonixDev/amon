@@ -1,16 +1,19 @@
 /** Capa de entidades: guarda qué hay (también antes de tener modelos) y lo dibuja. */
 import { BoxGeometry, EdgesGeometry, Group, LineBasicMaterial, LineSegments, Mesh, MeshBasicMaterial, Quaternion, Vector3 } from 'three'
 import type { Object3D, Texture } from 'three'
-import { ItemId, PieceKind } from '@amon/shared/protocol'
+import { ItemId, PieceKind, Tier } from '@amon/shared/protocol'
 import type { ImpactKind } from '@amon/shared/protocol'
 import { PIECES, isFirearm } from '@amon/shared/game'
 import type { EntityHost } from '../api.ts'
 import type { GameEntities, PlayerView } from './api.ts'
 import { Effects, glowTexture } from './effects.ts'
-import { genericPiece, loadEntityModels } from './models.ts'
+import { Library } from './library.ts'
+import { disposeTree, loadEntityModels } from './models.ts'
 import type { Models } from './models.ts'
+import { PieceField } from './pieces.ts'
+import type { PlacedPiece } from './pieces.ts'
 import { PlayerFigure } from './players.ts'
-import { ViewModel } from './viewmodel.ts'
+import { ViewModel, muzzleOf } from './viewmodel.ts'
 
 interface Placed { piece: PieceKind; x: number; y: number; z: number; yaw: number }
 interface Spot { x: number; y: number; z: number }
@@ -26,7 +29,10 @@ export class Entities implements GameEntities {
   private view: ViewModel | null = null
   private effects: Effects | null = null
   private readonly players = new Map<number, { name: string; view: PlayerView; figure: PlayerFigure | null }>()
-  private readonly pieces = new Map<number, { at: Placed; object: Object3D | null }>()
+  /** Lo que llegó antes de `init`. */
+  private readonly early = new Map<number, PlacedPiece>()
+  private field: PieceField | null = null
+  private library: Library | null = null
   private readonly bags = new Map<number, { at: Spot; object: Object3D | null }>()
   private readonly projectiles = new Map<number, Object3D>()
   private readonly ghosts = new Map<PieceKind, Object3D>()
@@ -38,7 +44,11 @@ export class Entities implements GameEntities {
   private held: { item: ItemId; visible: boolean } = { item: ItemId.None, visible: false }
 
   async init(host: EntityHost): Promise<void> {
-    const models = await loadEntityModels()
+    const library = new Library()
+    this.library = library
+    const models = await loadEntityModels(library)
+    // Se fueron mientras bajaba.
+    if (this.library !== library) return
     this.host = host
     this.models = models
     if (models.missing.length > 0) console.warn(`AMON: faltan modelos, van formas simples: ${models.missing.join(', ')}`)
@@ -56,7 +66,9 @@ export class Entities implements GameEntities {
       host.add(ghost)
       this.ghosts.set(piece, ghost)
     }
-    for (const id of this.pieces.keys()) this.buildPiece(id)
+    this.field = new PieceField(host, library, this.glow)
+    for (const piece of this.early.values()) this.field.set(piece)
+    this.early.clear()
     for (const id of this.bags.keys()) this.buildBag(id)
   }
 
@@ -80,8 +92,9 @@ export class Entities implements GameEntities {
     player.figure?.used()
     if (!shot || !isFirearm(player.view.item)) return
     const { x, y, z, yaw, pitch } = player.view
-    const flat = Math.cos(pitch) * 0.85
-    this.effects?.muzzle(x - Math.sin(yaw) * flat, y + 1.5 + Math.sin(pitch) * 0.85, z - Math.cos(yaw) * flat)
+    const reach = 0.62 + muzzleOf(player.view.item)
+    const flat = Math.cos(pitch) * reach
+    this.effects?.muzzle(x - Math.sin(yaw) * flat, y + 1.5 + Math.sin(pitch) * reach, z - Math.cos(yaw) * flat)
   }
 
   removePlayer(id: number): void {
@@ -114,31 +127,15 @@ export class Entities implements GameEntities {
     this.bags.delete(id)
   }
 
-  setPiece(id: number, piece: PieceKind, x: number, y: number, z: number, yaw: number): void {
-    this.removePiece(id)
-    this.pieces.set(id, { at: { piece, x, y, z, yaw }, object: null })
-    this.buildPiece(id)
-  }
-
-  private buildPiece(id: number): void {
-    const placed = this.pieces.get(id)
-    if (!placed || !this.models || !this.host) return
-    const { at } = placed
-    const model = this.models.pieces[at.piece] ??= genericPiece(at.piece)
-    const object = model.clone()
-    object.position.set(at.x, at.y, at.z)
-    object.rotation.y = at.yaw
-    // No se mueven: la matriz se calcula una vez.
-    object.updateMatrixWorld(true)
-    object.traverse((child) => { child.matrixAutoUpdate = false })
-    placed.object = object
-    this.host.add(object)
+  setPiece(id: number, piece: PieceKind, x: number, y: number, z: number, yaw: number, tier: Tier = Tier.Wood, state = 0): void {
+    const placed = { id, piece, x, y, z, yaw, tier, state }
+    if (this.field) this.field.set(placed)
+    else this.early.set(id, placed)
   }
 
   removePiece(id: number): void {
-    const object = this.pieces.get(id)?.object
-    if (object) this.host?.remove(object)
-    this.pieces.delete(id)
+    this.early.delete(id)
+    this.field?.remove(id)
   }
 
   setProjectile(id: number, item: ItemId, x: number, y: number, z: number, vx: number, vy: number, vz: number): void {
@@ -184,14 +181,15 @@ export class Entities implements GameEntities {
 
   clear(): void {
     for (const id of [...this.players.keys()]) this.removePlayer(id)
-    for (const id of [...this.pieces.keys()]) this.removePiece(id)
+    this.early.clear()
+    this.field?.clear()
     for (const id of [...this.bags.keys()]) this.removeBag(id)
     for (const id of [...this.projectiles.keys()]) this.removeProjectile(id)
     this.ghost = null
   }
 
   counts(): { players: number; pieces: number; bags: number; projectiles: number } {
-    return { players: this.players.size, pieces: this.pieces.size, bags: this.bags.size, projectiles: this.projectiles.size }
+    return { players: this.players.size, pieces: this.field?.size ?? this.early.size, bags: this.bags.size, projectiles: this.projectiles.size }
   }
 
   frame(dtSec: number): void {
@@ -209,17 +207,29 @@ export class Entities implements GameEntities {
       if (fill instanceof Mesh) fill.material = ghost.ok ? this.good : this.bad
       if (line instanceof LineSegments) line.material = ghost.ok ? this.goodLine : this.badLine
     }
+    this.field?.frame(dtSec)
     this.view?.update(dtSec, host.camera)
     this.effects?.update(dtSec)
   }
 
   dispose(): void {
     this.clear()
+    this.field?.dispose()
     this.effects?.dispose()
-    this.glow?.dispose()
+    this.view?.dispose()
     if (this.view) this.host?.remove(this.view.root)
-    for (const ghost of this.ghosts.values()) this.host?.remove(ghost)
-    this.host = null
-    this.models = null
+    for (const ghost of this.ghosts.values()) {
+      this.host?.remove(ghost)
+      for (const child of ghost.children) if (child instanceof Mesh || child instanceof LineSegments) child.geometry.dispose()
+    }
+    this.ghosts.clear()
+    for (const material of [this.good, this.bad, this.goodLine, this.badLine]) material.dispose()
+    if (this.models) {
+      const { player, items, farItems, bag, arrow } = this.models
+      for (const root of [player?.scene, ...items.values(), ...farItems.values(), bag, arrow]) if (root) disposeTree(root)
+    }
+    this.library?.dispose()
+    this.glow?.dispose()
+    this.host = this.models = this.field = this.library = this.view = this.effects = this.glow = null
   }
 }

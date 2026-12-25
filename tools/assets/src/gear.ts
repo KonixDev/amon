@@ -19,7 +19,6 @@ export interface Look {
 /** Materiales propios de las piezas armadas por código, desde texturas CC0. */
 const MATERIALS: Readonly<Record<string, Look>> = {
   wood: { source: 'rough_wood', saturation: 1.5, brightness: 0.95 },
-  planks: { source: 'rough_wood', saturation: 1.3, brightness: 1.05 },
   hide: { source: 'fabric_leather_02', saturation: 0.45, brightness: 0.6 },
   sack: { source: 'hessian_230', saturation: 0.7, brightness: 0.85 },
   string: { source: 'hessian_230', saturation: 0.35, brightness: 1.25 },
@@ -68,4 +67,3 @@ export async function buildWeapons(): Promise<void> {
 }
 
 export const buildProps = (): Promise<void> => buildGear('props', ['loot_bag'])
-export const buildPieces = (): Promise<void> => buildGear('build', ['foundation_wood', 'wall_wood'])

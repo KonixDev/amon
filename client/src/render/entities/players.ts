@@ -1,6 +1,6 @@
 /** Los demás jugadores: cuerpo animado, arma en la mano y nombre arriba. */
 import {
-  AnimationMixer, CanvasTexture, Group, LoopOnce, Matrix4, Quaternion, SRGBColorSpace, Sprite, SpriteMaterial, Vector3,
+  AnimationMixer, CanvasTexture, Group, LoopOnce, Matrix4, Quaternion, SRGBColorSpace, SkinnedMesh, Sprite, SpriteMaterial, Vector3,
 } from 'three'
 import type { AnimationAction, AnimationClip, Object3D } from 'three'
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js'
@@ -53,6 +53,8 @@ export class PlayerFigure {
   private readonly grip = new Group()
   private readonly label: Sprite
   private item: ItemId | null = null
+  /** El que se pidió, aunque su modelo no haya llegado. */
+  private shown: ItemId | null = null
   private view: PlayerView | null = null
   private lastX = 0
   private lastZ = 0
@@ -198,15 +200,20 @@ export class PlayerFigure {
 
   private hold(item: ItemId): void {
     if (item === this.item) return
+    if (item !== this.shown) this.grip.clear()
+    this.shown = item
+    const model = itemModel(this.models, item, true)
+    // Todavía está bajando: se vuelve a mirar en el próximo cuadro.
+    if (model === undefined) return
     this.item = item
-    this.grip.clear()
-    const model = itemModel(this.models, item)
     if (model) this.grip.add(model.clone())
   }
 
   dispose(): void {
     this.mixer?.stopAllAction()
     if (this.mixer) this.mixer.uncacheRoot(this.body)
+    // La textura de huesos es de cada cuerpo; la geometría y los materiales, de todos.
+    this.body.traverse((object) => { if (object instanceof SkinnedMesh) object.skeleton.dispose() })
     this.label.material.map?.dispose()
     this.label.material.dispose()
   }

@@ -1,7 +1,6 @@
 """Armas, bolsa y piezas de madera. Frente del objeto = +Y de Blender = -Z en el juego."""
 import math
 import os
-import random
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -185,73 +184,6 @@ def loot_bag():
     r.tube([Vector((0.06, -0.02, 0.39)), Vector((0.10, -0.05, 0.375)), Vector((0.13, -0.07, 0.33)), Vector((0.155, -0.095, 0.27))], [0.0055] * 4, 6, 0, v_scale=4)
     r.build("soga", ["string"])
     return join_all()
-
-
-def plank(b, rng, center, size, rot=None):
-    b.box(center, [size[0] - rng.uniform(0.004, 0.012) if size[0] < 1 else size[0], size[1], size[2]], 0, rot, uv=1.0,
-          offset=(rng.random(), rng.random()), jitter=0.0025, rng=rng)
-
-
-def foundation_wood():
-    rng = random.Random(3)
-    b = Builder()
-    top = 0.30
-    n = 12
-    w = 3 / n
-    for i in range(n):
-        z = top - 0.0275 + rng.uniform(-0.004, 0.0)
-        x = -1.5 + w * (i + 0.5)
-        if i % 3 == 1:
-            cut = rng.uniform(-0.6, 0.6)
-            plank(b, rng, (x, (-1.5 + cut) / 2, z), (w, cut + 1.496, 0.055))
-            plank(b, rng, (x, (1.5 + cut) / 2, z), (w, 1.496 - cut, 0.055))
-        else:
-            plank(b, rng, (x, 0, z), (w, 3.0, 0.055))
-    for y in (-1.44, -0.48, 0.48, 1.44):
-        plank(b, rng, (0, y, 0.12), (2.99, 0.10, 0.24))
-    for x in (-1.455, 1.455):
-        plank(b, rng, (x, 0, 0.12), (0.085, 2.98, 0.238))
-    for x in (-1.32, 0, 1.32):
-        for y in (-1.32, 0, 1.32):
-            if x == 0 and y == 0:
-                continue
-            plank(b, rng, (x, y, -0.65), (0.19, 0.19, 1.70))
-    # Riostras cruzadas: se ven cuando el terreno cae.
-    for y in (-1.44, 1.44):
-        for s in (-1, 1):
-            plank(b, rng, (0, y, -0.42), (2.75, 0.045, 0.13), Matrix.Rotation(s * 0.30, 3, "Y"))
-    b.build("LOD0", ["planks"])
-    return join_all()
-
-
-def wall_wood():
-    rng = random.Random(8)
-    b = Builder()
-    n = 13
-    w = 3 / n
-    for i in range(n):
-        x = -1.5 + w * (i + 0.5)
-        y = 0.045 + rng.uniform(-0.004, 0.004)
-        if i % 4 == 2:
-            cut = rng.uniform(0.9, 2.1)
-            plank(b, rng, (x, y, cut / 2), (w, 0.045, cut - 0.006))
-            plank(b, rng, (x, y, (3 + cut) / 2), (w, 0.045, 3 - cut - 0.002))
-        else:
-            plank(b, rng, (x, y, 1.5), (w, 0.045, 2.998))
-    # Bastidor del lado de adentro.
-    for z in (0.07, 1.5, 2.93):
-        plank(b, rng, (0, -0.04, z), (2.998, 0.115, 0.14))
-    for x in (-1.43, 0, 1.43):
-        for z in (0.785, 2.215):
-            plank(b, rng, (x, -0.04, z), (0.14, 0.112, 1.288))
-    for s, z in ((1, 0.785), (-1, 2.215)):
-        for x in (-0.715, 0.715):
-            plank(b, rng, (x, -0.03, z), (0.11, 0.05, 1.78), Matrix.Rotation(s * math.copysign(0.79, x), 3, "Y"))
-    # Tabla de remate del lado de afuera.
-    for z in (0.10, 2.90):
-        plank(b, rng, (0, 0.083, z), (2.998, 0.032, 0.17))
-    obj = b.build("LOD0", ["planks"])
-    return obj
 
 
 reset()

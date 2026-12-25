@@ -114,7 +114,7 @@ export const CREDITS: readonly Credit[] = [
   scanned('models/weapons/bow.glb', ['rough_wood', 'fabric_leather_02', 'hessian_230'], CODED),
   scanned('models/weapons/arrow.glb', ['rough_wood', 'fabric_leather_02', 'rock_face_03', 'rough_linen'], CODED),
   ...Object.entries(MODELS).filter(([, spec]) => spec.script).map(([path]) =>
-    scanned(path, itemSources(path.replace(/^.*\/|\.glb$/g, '')), 'Armado y unido por código en este repo (tools/assets/blender) con escaneos y texturas del origen, reducidos y recoloreados; tres niveles, WebP y Meshopt')),
+    scanned(path, itemSources(path.replace(/^.*\/|\.glb$/g, '')), 'Armado y unido por código en este repo (tools/assets/blender) con escaneos y texturas del origen, reducidos y recoloreados; tres niveles, WebP y Meshopt' + (path.endsWith('/large_box.glb') ? '; leyendas pintadas tapadas' : ''))),
   scanned('models/props/loot_bag.glb', ['hessian_230'], CODED),
   scanned('models/build/*.glb', ['bark_brown_02', 'hessian_230', 'rough_wood', 'rock_boulder_dry', 'rusty_metal_sheet', 'rust_coarse_01'], 'Geometría hecha por código en este repo (tools/assets/blender/pieces.py); usan las texturas de `models/build/textures`'),
   scanned('models/build/textures/twig_*.webp', ['bark_brown_02'], RECOLORED),

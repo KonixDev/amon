@@ -22,7 +22,12 @@ export async function gltfIO(): Promise<NodeIO> {
 type MapKind = 'color' | 'normal' | 'orm'
 const MAP_KINDS: readonly MapKind[] = ['color', 'normal', 'orm']
 
+/** Un rectángulo del color que se tapa con lo que hay al lado, a la misma altura. En píxeles sobre 1024. */
+export interface Patch { x: number; y: number; width: number; height: number; fromX: number }
+
 export interface PackOptions {
+  /** Leyendas pintadas que se tapan, por material. */
+  patches?: Readonly<Record<string, readonly Patch[]>>
   /** Lado máximo de textura por material (por defecto 1024). */
   textureSize?: Record<string, number>
   /** Materiales con recorte de alfa y doble cara. */
@@ -37,6 +42,13 @@ function findMap(dir: string, material: string, kind: MapKind): string | undefin
     .find((path) => existsSync(path))
 }
 
+export async function coverPatches(source: string | Uint8Array, patches: readonly Patch[]): Promise<Buffer> {
+  const image = await sharp(source).resize(1024, 1024, { fit: 'inside' }).removeAlpha().png().toBuffer()
+  const covers = await Promise.all(patches.map(async ({ x, y, width, height, fromX }) =>
+    ({ input: await sharp(image).extract({ left: fromX, top: y, width, height }).toBuffer(), left: x, top: y })))
+  return sharp(image).composite(covers).png().toBuffer()
+}
+
 /** Blender exporta solo geometría y nombres de material; los mapas se enganchan acá por nombre. */
 async function attachTextures(doc: Document, dir: string, options: PackOptions): Promise<void> {
   doc.createExtension(EXTTextureWebP).setRequired(true)
@@ -47,7 +59,8 @@ async function attachTextures(doc: Document, dir: string, options: PackOptions):
     for (const kind of MAP_KINDS) {
       const path = findMap(dir, name, kind)
       if (!path) continue
-      const image = sharp(path).resize(size, size, { fit: 'inside', withoutEnlargement: true })
+      const patches = kind === 'color' ? options.patches?.[name] : undefined
+      const image = sharp(patches ? await coverPatches(path, patches) : path).resize(size, size, { fit: 'inside', withoutEnlargement: true })
       const data = await (kind === 'color' && cutout ? image : image.removeAlpha())
         .webp({ quality: kind === 'normal' ? 88 : 82, alphaQuality: 90, effort: 5, smartSubsample: true })
         .toBuffer()

@@ -1,5 +1,5 @@
 /** Lo que el juego le pide a la capa de entidades. Sin tipos de Three.js: esto lo importa `game/`. */
-import type { ImpactKind, ItemId, PieceKind } from '@amon/shared/protocol'
+import type { ImpactKind, ItemId, PieceKind, Tier } from '@amon/shared/protocol'
 import type { EntityLayer } from '../api.ts'
 
 export interface PlayerView {
@@ -21,7 +21,8 @@ export interface GameEntities extends EntityLayer {
   removePlayer(id: number): void
   setBag(id: number, x: number, y: number, z: number): void
   removeBag(id: number): void
-  setPiece(id: number, piece: PieceKind, x: number, y: number, z: number, yaw: number): void
+  /** Otra vez con el mismo `id` la actualiza. `state` son los bits de `PieceState`. */
+  setPiece(id: number, piece: PieceKind, x: number, y: number, z: number, yaw: number, tier?: Tier, state?: number): void
   removePiece(id: number): void
   /** Flecha o bala en el aire, con su velocidad. */
   setProjectile(id: number, item: ItemId, x: number, y: number, z: number, vx: number, vy: number, vz: number): void

@@ -185,7 +185,7 @@ export class GameSession {
     this.projectiles = new Projectiles(entities)
     // Lo que llegó mientras se descargaba el código del dibujo.
     for (const [id, hp] of this.resources) renderer.setResource(id, hp)
-    for (const p of this.world.allPieces()) entities.setPiece(p.id, p.piece, p.pos.x, p.pos.y, p.pos.z, p.yaw)
+    for (const p of this.world.allPieces()) entities.setPiece(p.id, p.piece, p.pos.x, p.pos.y, p.pos.z, p.yaw, p.tier, p.state)
     for (const [id, bag] of this.bags) entities.setBag(id, bag.x, bag.y, bag.z)
     const started = performance.now()
     try {
@@ -249,14 +249,16 @@ export class GameSession {
       case 'BuildAdd':
         for (const p of m.pieces) {
           this.world.addPiece(p)
-          this.entities?.setPiece(p.id, p.piece, p.pos.x, p.pos.y, p.pos.z, p.yaw)
+          this.entities?.setPiece(p.id, p.piece, p.pos.x, p.pos.y, p.pos.z, p.yaw, p.tier, p.state)
           // De a una es alguien construyendo; de a muchas, lo que ya estaba.
           if (m.pieces.length === 1 && this.running) this.sounds.play('build', p.pos)
         }
         return
       case 'BuildUpdate': {
         const piece = this.world.piece(m.id)
-        if (piece) this.world.addPiece({ ...piece, hp: m.hp, tier: m.tier, state: m.state })
+        if (!piece) return
+        this.world.addPiece({ ...piece, hp: m.hp, tier: m.tier, state: m.state })
+        this.entities?.setPiece(piece.id, piece.piece, piece.pos.x, piece.pos.y, piece.pos.z, piece.yaw, m.tier, m.state)
         return
       }
       case 'BuildRemove': {

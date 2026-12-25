@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { rawDir, runBlender, SOURCE_DIR } from './blender.ts'
 import { type Look, prepareMaterials } from './gear.ts'
 import { packModel } from './glb.ts'
+import type { Patch } from './glb.ts'
 import { MODELS } from './limits.ts'
 import { ASSETS_DIR, ensureDir } from './paths.ts'
 import { modelGltf } from './polyhaven.ts'
@@ -100,6 +101,14 @@ const textureSize = (name: string): Record<string, number> => Object.fromEntries
   ...ACCESSORIES.filter((id) => STARS[name] !== id).map((id) => [`m_${id}`, 256]),
 ])
 
+/** El escaneo del cajón trae leyendas en inglés: se tapan con madera de las tablas de al lado. */
+export const PATCHES: Readonly<Record<string, readonly Patch[]>> = {
+  m_wooden_military_crate: [
+    { x: 4, y: 690, width: 17, height: 252, fromX: 21 }, { x: 526, y: 718, width: 18, height: 214, fromX: 550 },
+    { x: 634, y: 448, width: 28, height: 92, fromX: 546 }, { x: 692, y: 460, width: 34, height: 94, fromX: 572 },
+  ],
+}
+
 interface Job { name: string; limits: readonly number[]; target: string }
 let prepared: Promise<void> | undefined
 let packing: Promise<void> = Promise.resolve()
@@ -113,7 +122,7 @@ async function buildItems(script: string, jobs: readonly Job[]): Promise<void> {
   await Promise.all(jobs.map(({ name, limits }) => runBlender(script, [SOURCE_DIR, raw, name, limits.join(',')])))
   packing = packing.then(async () => {
     for (const { name, target } of jobs) {
-      await packModel(join(raw, `${name}.glb`), target, { textureSize: textureSize(name), hideFar: true })
+      await packModel(join(raw, `${name}.glb`), target, { textureSize: textureSize(name), hideFar: true, patches: PATCHES })
     }
   })
   await packing
