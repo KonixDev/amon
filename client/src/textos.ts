@@ -1,6 +1,7 @@
 /** Todos los textos visibles del cliente. */
 import { ActionCode, ItemId, PieceKind, RejectCode } from '@amon/shared/protocol'
 import type { SiteKind } from '@amon/shared/worldgen'
+import type { HostError } from './net/desktop.ts'
 
 export const TEXTOS = {
   seed: 'Semilla',
@@ -39,10 +40,31 @@ export const TEXTOS = {
     server: 'Servidor',
     password: 'Clave',
     enter: 'Entrar',
+    join: 'Conectar por IP',
     looking: 'Buscando el servidor…',
     info: (name: string, players: number, max: number): string => `${name} · ${players} de ${max} jugando`,
     noInfo: 'No contesta ningún servidor en esa dirección.',
     wrongVersion: 'Ese servidor usa otra versión del juego.',
+  },
+  host: {
+    title: 'Crear partida',
+    password: 'Clave para entrar (vacía: entra cualquiera)',
+    port: 'Puerto',
+    size: 'Tamaño del mundo',
+    create: 'Crear y entrar',
+    resume: 'Seguir la partida',
+    starting: 'Abriendo tu servidor…',
+    close: 'Guardar y cerrar la partida',
+    serverName: (player: string): string => `Partida de ${player}`,
+    share: 'Los demás entran con esta dirección: ',
+    noNetwork: 'Esta PC no está en una red: por ahora vas a jugar solo.',
+    internet: (port: string): string => `Vale dentro de tu red. Para que entren desde internet hay que abrir el puerto ${port} (TCP) en el router y pasarles tu IP pública.`,
+    errors: {
+      port: (port: string): string => `El puerto ${port} está ocupado por otro programa. Cerralo o elegí otro puerto.`,
+      timeout: (): string => 'Tu servidor tardó demasiado en abrir. Probá de nuevo.',
+      failed: (): string => 'Tu servidor no pudo abrir.',
+      invalid: (): string => 'Revisá los datos: el puerto va de 1024 a 65535.',
+    } satisfies Record<HostError, (port: string) => string>,
   },
   loading: {
     connect: 'Conectando…', world: 'Generando el mundo…', assets: 'Cargando recursos…', terrain: 'Armando el terreno…',
@@ -65,6 +87,7 @@ export const TEXTOS = {
   retrying: (attempt: number): string => `Se cortó la conexión. Volviendo a entrar… (intento ${attempt})`,
   pause: {
     title: 'Clic para jugar',
+    leave: 'Salir de la partida',
     keys: [
       ['WASD', 'moverse'], ['Shift', 'correr'], ['C o Ctrl', 'agacharse'], ['Espacio', 'saltar'], ['Clic', 'usar'], ['Clic derecho', 'apuntar'],
       ['1–6 o rueda', 'elegir'], ['R', 'recargar'], ['E', 'juntar'], ['Q y G', 'cambiar y rotar la pieza'], ['Tab', 'inventario'], ['T o Enter', 'chat'],

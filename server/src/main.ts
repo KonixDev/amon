@@ -4,25 +4,30 @@ import { createInterface } from 'node:readline'
 import { GAME_NAME, GAME_VERSION } from '@amon/shared/config'
 import { createWorld } from '@amon/shared/worldgen'
 import { buildClient, clientIsStale } from './client-build.ts'
-import { ConfigError, loadConfig } from './config.ts'
+import { ConfigError, EXIT_PORT_BUSY, loadConfig } from './config.ts'
 import { GameServer } from './game/server.ts'
 import { startHttp } from './http.ts'
+import { COMPILED, layoutOf } from './layout.ts'
+import { lanAddresses } from './network.ts'
 import { Store, StoreError } from './store.ts'
+import { TEXTS } from './texts.ts'
 
 const BACKUP_EVERY_MS = 60 * 60_000
-const root = join(import.meta.dir, '../..')
+/** Lo levantó el programa de escritorio: sin consola propia, y se cierra guardando cuando el programa deja de estar. */
+const isChild = process.env['AMON_CHILD'] === '1'
+const layout = layoutOf(COMPILED, process.execPath, join(import.meta.dir, '../..'), process.env['AMON_CLIENT'])
 
 function fail(error: unknown): never {
-  if (error instanceof ConfigError || error instanceof StoreError) {
-    console.error(error.message)
-    process.exit(1)
-  }
-  throw error
+  if (!COMPILED && !(error instanceof ConfigError || error instanceof StoreError)) throw error
+  console.error(error instanceof Error ? error.message : String(error))
+  // Con doble clic, la ventana se cierra junto con el proceso y nadie llega a leer el motivo.
+  if (COMPILED && !isChild && process.stdin.isTTY) prompt(TEXTS.pressEnter)
+  process.exit(error instanceof ConfigError ? error.exitCode : 1)
 }
 
 function open() {
   try {
-    const loaded = loadConfig(process.argv.slice(2), process.env, join(root, 'data'))
+    const loaded = loadConfig(process.argv.slice(2), process.env, layout.dataDir)
     return { ...loaded, store: new Store(loaded.dir, loaded.config) }
   } catch (error) {
     return fail(error)
@@ -31,9 +36,9 @@ function open() {
 
 const { config, dir, store } = open()
 // `AMON_NO_CLIENT=1`: solo el juego, sin construir la página (pruebas y servidores sin navegador).
-if (!process.env['AMON_NO_CLIENT'] && clientIsStale(root)) {
+if (layout.sourceRoot !== null && !process.env['AMON_NO_CLIENT'] && clientIsStale(layout.sourceRoot)) {
   console.log('Construyendo el cliente…')
-  await buildClient(root)
+  await buildClient(layout.sourceRoot)
 }
 
 const world = createWorld({ seed: config.seed, size: config.size })
@@ -41,25 +46,20 @@ const game = new GameServer(config, { world, store, now: performance.now(), log:
 
 function listen() {
   try {
-    return startHttp(config, join(root, 'client/dist'), game)
+    return startHttp(config, layout.clientDir, game)
   } catch (error) {
     if (error instanceof Error && 'code' in error && error.code === 'EADDRINUSE') {
-      return fail(new ConfigError(`El puerto ${config.port} está ocupado. Cerrá el otro programa o usá --port.`))
+      return fail(new ConfigError(TEXTS.portBusy(config.port), EXIT_PORT_BUSY))
     }
     throw error
   }
 }
 const server = listen()
 
-console.log(`\n${GAME_NAME} ${GAME_VERSION} · semilla ${config.seed} · ${config.size} m · partida en ${dir}`)
-console.log(`  En esta PC:   http://localhost:${server.port}`)
-for (const addresses of Object.values(networkInterfaces())) {
-  for (const address of addresses ?? []) {
-    if (address.family === 'IPv4' && !address.internal) {
-      console.log(`  Red local:    http://${address.address}:${server.port}`)
-    }
-  }
-}
+console.log(TEXTS.started({
+  title: `${GAME_NAME} ${GAME_VERSION}`, name: config.name, port: server.port ?? config.port, seed: config.seed, size: config.size,
+  dir, addresses: lanAddresses(networkInterfaces()),
+}))
 
 let timer: ReturnType<typeof setTimeout>
 function loop(): void {
@@ -94,8 +94,10 @@ process.on('SIGTERM', () => void stop())
 // En Windows, cerrar la ventana de la consola llega como SIGHUP.
 process.on('SIGHUP', () => void stop())
 
-createInterface({ input: process.stdin }).on('line', (line) => {
+const consoleInput = createInterface({ input: process.stdin })
+consoleInput.on('line', (line) => {
   if (line.trim() === '') return
   if (line.trim() === 'stop') void stop()
   else console.log(game.command(line))
 })
+if (isChild) consoleInput.on('close', () => void stop())

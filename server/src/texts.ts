@@ -26,4 +26,13 @@ export const TEXTS = {
   kickedBy: (name: string) => `${name} fue sacado del servidor.`,
   bannedBy: (name: string) => `${name} fue expulsado del servidor.`,
   nobody: 'No hay nadie conectado.',
+  portBusy: (port: number) => `El puerto ${port} está ocupado. Cerrá el otro programa o usá otro (--port, o «port» en server.json).`,
+  pressEnter: 'Apretá Enter para cerrar.',
+  started: (s: { title: string; name: string; port: number; seed: number; size: number; dir: string; addresses: readonly string[] }) => [
+    '', `${s.title} · «${s.name}» · puerto ${s.port}`,
+    `  En esta PC:   http://localhost:${s.port}`,
+    ...s.addresses.map((address) => `  Red local:    http://${address}:${s.port}`),
+    `  Partida:      ${s.dir} (semilla ${s.seed}, ${s.size} m)`,
+    '  Para cerrar guardando: stop', '',
+  ].join('\n'),
 } as const

@@ -30,7 +30,11 @@ export interface ServerConfig {
 type Values = Readonly<Record<string, unknown>>
 
 /** Mensaje para la persona que levanta el servidor. */
-export class ConfigError extends Error {}
+export class ConfigError extends Error {
+  constructor(message: string, readonly exitCode = 1) { super(message) }
+}
+/** Código de salida con el puerto ocupado: el programa de escritorio lo distingue de cualquier otra falla. */
+export const EXIT_PORT_BUSY = 3
 
 export function defaultConfig(seed: number): ServerConfig {
   return {

@@ -24,6 +24,8 @@ Banderas: `--port --data --name --seed --size --day-length`. También `AMON_SEED
 | Comando | Qué hace |
 |---|---|
 | `bun run dev` | servidor con recarga |
+| `bun run dist:win` | instalador de Windows y `amon-server.exe`, en `dist/`. Ver [desktop/README.md](desktop/README.md) |
+| `bun run desktop` | el programa de escritorio en esta máquina, sin empaquetar |
 | `bun test` | tests |
 | `bun run typecheck` | tipos |
 | `bun run build` | construye el cliente |

@@ -4,7 +4,10 @@ import { useEffect, useState } from 'preact/hooks'
 import type { EntryError, UiState } from '../game/state.ts'
 import { fetchInfo, parseHost } from '../net/address.ts'
 import type { ServerInfo } from '../net/address.ts'
+import { desktop } from '../net/desktop.ts'
 import { TEXTOS } from '../textos.ts'
+import { HostForm } from './Host.tsx'
+import type { Hosted } from './Host.tsx'
 
 export interface EntryForm { name: string; host: string; password: string }
 const T = TEXTOS.entry
@@ -15,9 +18,36 @@ export function errorText(error: EntryError): string {
   return (error.code === RejectCode.Other || error.code === RejectCode.Kicked) && error.detail !== '' ? error.detail : TEXTOS.reject[error.code]
 }
 
-export function Entry({ ui, initial, onEnter, onError }: {
-  ui: UiState; initial: EntryForm; onEnter: (form: EntryForm) => void; onError: (error: EntryError) => void
-}) {
+type JoinProps = { ui: UiState; initial: EntryForm; onEnter: (form: EntryForm) => void; onError: (error: EntryError | null) => void }
+
+/** La entrada: en el navegador, un formulario; en el programa instalado, además, «Crear partida». */
+export function Entry({ onHosted, ...join }: JoinProps & { onHosted: (hosted: Hosted) => void }) {
+  const [mode, setMode] = useState<'join' | 'host'>('join')
+  const pick = (next: 'join' | 'host') => (): void => {
+    setMode(next)
+    join.onError(null)
+  }
+  return (
+    <main class="entry">
+      <div class="entry-box">
+        <h1>{GAME_NAME}</h1>
+        <p class="tagline">{T.tagline}</p>
+        {desktop !== null && (
+          <nav class="tabs">
+            <button type="button" aria-pressed={mode === 'join'} onClick={pick('join')}>{T.join}</button>
+            <button type="button" aria-pressed={mode === 'host'} onClick={pick('host')}>{TEXTOS.host.title}</button>
+          </nav>
+        )}
+        {desktop !== null && mode === 'host'
+          ? <HostForm desktop={desktop} initialName={join.initial.name} onReady={onHosted} />
+          : <JoinForm {...join} />}
+        {join.ui.error && <p class="error" role="alert">{errorText(join.ui.error)}</p>}
+      </div>
+    </main>
+  )
+}
+
+function JoinForm({ ui, initial, onEnter, onError }: JoinProps) {
   const [name, setName] = useState(initial.name)
   const [server, setServer] = useState(initial.host)
   const [password, setPassword] = useState(initial.password)
@@ -39,38 +69,33 @@ export function Entry({ ui, initial, onEnter, onError }: {
   const asksPassword = known?.password === true || (ui.error?.type === 'reject' && ui.error.code === RejectCode.Password)
 
   return (
-    <main class="entry">
-      <form
-        onSubmit={(event) => {
-          event.preventDefault()
-          if (name.trim() === '') onError({ type: 'name' })
-          else if (host === null) onError({ type: 'address' })
-          else onEnter({ name: name.trim(), host, password: asksPassword ? password : '' })
-        }}
-      >
-        <h1>{GAME_NAME}</h1>
-        <p class="tagline">{T.tagline}</p>
+    <form
+      onSubmit={(event) => {
+        event.preventDefault()
+        if (name.trim() === '') onError({ type: 'name' })
+        else if (host === null) onError({ type: 'address' })
+        else onEnter({ name: name.trim(), host, password: asksPassword ? password : '' })
+      }}
+    >
+      <label>
+        <span>{T.name}</span>
+        <input name="name" value={name} maxLength={MAX_NAME} autocomplete="off" autofocus onInput={(e) => { setName(e.currentTarget.value) }} />
+      </label>
+      <label>
+        <span>{T.server}</span>
+        <input name="server" value={server} spellcheck={false} autocomplete="off" onInput={(e) => { setServer(e.currentTarget.value) }} />
+        <small class={info === null || outdated ? 'warn' : ''}>
+          {info === 'looking' ? T.looking : known === null ? T.noInfo : outdated ? T.wrongVersion : T.info(known.name, known.players, known.maxPlayers)}
+        </small>
+      </label>
+      {asksPassword && (
         <label>
-          <span>{T.name}</span>
-          <input name="name" value={name} maxLength={MAX_NAME} autocomplete="off" autofocus onInput={(e) => { setName(e.currentTarget.value) }} />
+          <span>{T.password}</span>
+          <input name="password" type="password" value={password} maxLength={MAX_PASSWORD} onInput={(e) => { setPassword(e.currentTarget.value) }} />
         </label>
-        <label>
-          <span>{T.server}</span>
-          <input name="server" value={server} spellcheck={false} autocomplete="off" onInput={(e) => { setServer(e.currentTarget.value) }} />
-          <small class={info === null || outdated ? 'warn' : ''}>
-            {info === 'looking' ? T.looking : known === null ? T.noInfo : outdated ? T.wrongVersion : T.info(known.name, known.players, known.maxPlayers)}
-          </small>
-        </label>
-        {asksPassword && (
-          <label>
-            <span>{T.password}</span>
-            <input name="password" type="password" value={password} maxLength={MAX_PASSWORD} onInput={(e) => { setPassword(e.currentTarget.value) }} />
-          </label>
-        )}
-        <button type="submit">{T.enter}</button>
-        {ui.error && <p class="error" role="alert">{errorText(ui.error)}</p>}
-      </form>
-    </main>
+      )}
+      <button type="submit">{T.enter}</button>
+    </form>
   )
 }
 

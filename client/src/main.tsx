@@ -1,4 +1,4 @@
-import { DEFAULT_PORT, GAME_NAME } from '@amon/shared/config'
+import { GAME_NAME } from '@amon/shared/config'
 import { render } from 'preact'
 import { exposeForTests } from './game/debug.ts'
 import { Store, initialState } from './game/state.ts'
@@ -23,9 +23,9 @@ if (query.has('volar')) {
   const world = document.createElement('div')
   world.className = 'world-box'
   document.body.prepend(world)
-  // En el programa instalado la página es un archivo: el servidor por defecto es el de esta PC.
+  // En el programa instalado la página no viene de un servidor: se propone el último usado.
   const served = location.protocol.startsWith('http') ? `${location.hostname}:${location.port || (location.protocol === 'https:' ? '443' : '80')}` : null
   const store = new Store(initialState())
   const expose = exposeForTests(scripted)
-  render(<App store={store} served={served ?? `localhost:${DEFAULT_PORT}`} quality={quality} scripted={scripted} world={world} onSession={expose} />, root)
+  render(<App store={store} served={served} quality={quality} scripted={scripted} world={world} onSession={expose} />, root)
 }

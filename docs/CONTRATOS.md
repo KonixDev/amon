@@ -23,7 +23,8 @@ client/src/workers/         Web Workers de mundo
 client/src/game/            predicción, interpolación, controles, estado
 client/src/net/             conexión y reloj
 client/src/ui/              HUD, chat, muerte, entrada (Preact)
-desktop/                    Electron
+desktop/                    Electron: programa instalable e instalador de Windows (`desktop/README.md`)
+server/build.ts             `amon-server` compilado, con el cliente al lado
 tools/bots/                 jugador simulado y pruebas de punta a punta
 tools/e2e/                  dos Chrome contra un servidor real (`bun run e2e`)
 tools/medir/                entrada, KB y cuadros por segundo (`bun run medir`)
@@ -141,6 +142,11 @@ Los proyectiles viajan por `EntityEnter`/`EntityLeave`; el cliente los simula co
 - **Contrapresión:** con más de 64 KB sin salir se saltean estados; a los 10 s o a los 2 MB se corta.
 - **`GET /info`:** `game, version, protocol, worldgen, name, players, maxPlayers, seed, size, password, pvp` y `step {avgMs, p95Ms, maxMs, skipped}` de los últimos 30 s.
 
+### Servidor como proceso
+- Compilado, los datos van en `data/` y el cliente se busca en `client/`, los dos al lado del ejecutable. `AMON_CLIENT` cambia la carpeta del cliente (y no lo construye); `--data` o `AMON_DATA`, la de la partida.
+- `AMON_CHILD=1`: lo levantó otro programa. `stop` por la entrada guarda y cierra, como siempre; además, si la entrada se corta, hace lo mismo.
+- Código de salida 3: el puerto está ocupado. 1: cualquier otra falla; el motivo es la última línea que escribió.
+
 ## 6. sim
 Se importa de `@amon/shared/sim`. No asigna memoria por paso y no es reentrante.
 ```ts
@@ -223,3 +229,14 @@ Con `?prueba=1` no se pide el mouse y se suma `window.__amon.test`:
 - `state()`: `screen`, `id`, `hp`, `dead`, `inventory`, `selected`, `players` (los que se dibujan, con posición), `pieces`, `bags`, `resources` cambiados, `build` (pieza, código y lugar de la vista previa), `lastDeath`, `chat`, `feed`, `retry`.
 
 `client/src/render/entities/api.ts` (`GameEntities`) es lo que el juego le pide a la capa de entidades; tampoco tiene tipos de Three.js.
+
+## 9. Programa de escritorio
+`window.amonDesktop` existe solo ahí (`DesktopBridge` en `client/src/net/desktop.ts`); en el navegador el cliente ve `null` y muestra la entrada de siempre.
+```ts
+status(): Promise<{ game: HostGame; saved: boolean; addresses: string[] }>   // última partida o valores por defecto; IP de esta PC
+host(game: { name, port, password, size }): Promise<{ ok: true } | { ok: false; error: 'port' | 'timeout' | 'failed' | 'invalid'; detail: string }>
+stop(): Promise<void>                                                         // guarda y cierra el servidor incluido
+```
+- `host` resuelve cuando `/info` contesta. Acepta exactamente esas cuatro claves: `name` 1–64, `port` 1024–65535, `password` ≤ 64, `size` de `WORLD_SIZES`. Semilla y tamaño de un mundo ya creado no cambian.
+- La página es `amon://app/index.html`. No hay navegación ni ventanas a otro lado, y la CSP no deja código de afuera: un recurso nuevo del cliente tiene que salir de sus propios archivos.
+- En la partida propia la identidad se guarda aparte (`partida-propia`): cambiar el puerto no cambia de personaje.
