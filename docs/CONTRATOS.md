@@ -210,7 +210,7 @@ interface EntityHost { scene; camera; quality; add(object): void; remove(object)
 - `createRenderer()` devuelve el `GameRenderer`; `Quality` es `low | medium | high`.
 - Niebla, sol, sombras en cascada y luz ambiente llegan solos a cualquier material de la escena (se cambian los trozos de shader de Three.js en `render/world/atmosphere.ts`). Las entidades no crean `DirectionalLight` propias: todas las que haya se tratan como cascadas del sol.
 - `stats().marks`: ms desde `init` hasta `world`, `island` (relieve de toda la isla), `sector` (el propio) y `playable`.
-- Los recursos se piden por ruta relativa (`manifest.json`, `terrain/…`, `models/…`): Vite copia `assets/` a la raíz del cliente. Si faltan, el mundo se ve con formas y colores generados.
+- Los recursos se piden por ruta relativa (`manifest.json`, `terrain/…`, `models/…`, `icons/…`): Vite copia `assets/` a la raíz del cliente. Si faltan, el mundo se ve con formas y colores generados.
 - `/?volar=1&semilla=…&mapa=4096|8192` vuela sin servidor; `&correr=<metros>` corre solo a 5,8 m/s; `&calidad=`, `&hora=`, `&fov=` y `&limpio=1` ajustan. `bun client/scripts/medir.ts` lo mide y saca capturas.
 
 `window.__amon` expone (siempre) `stats()`, `net()` (bytes `received` y `sent`, `rtt`, `online`, entradas sin confirmar, última corrección en metros), `marks` (`enter`, `world`, `sector`, `playable`, en ms de `performance.now()`) y `player()`; lo usan las pruebas y las mediciones. Antes de entrar a una partida devuelven `null`.

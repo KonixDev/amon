@@ -1,7 +1,9 @@
 import { describe, expect, test } from 'bun:test'
 import { existsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import sharp from 'sharp'
 import { CREDITS, creditsMarkdown, matches } from '../src/credits.ts'
+import { ICON_SIZE, MAX_ICONS_BYTES, RENDERED_ICONS, SHEET_ICONS } from '../src/icons.ts'
 import { MAX_FILE_BYTES, MAX_TOTAL_BYTES, MODELS } from '../src/limits.ts'
 import { MANIFEST_PATH, type Manifest, buildManifest, imageSize, listAssets } from '../src/manifest.ts'
 import { ASSETS_DIR } from '../src/paths.ts'
@@ -50,6 +52,20 @@ describe('terreno', () => {
       }
     }
   })
+})
+
+test('íconos: están todos, cuadrados, con fondo transparente y livianos', async () => {
+  let bytes = 0
+  for (const name of [...SHEET_ICONS, ...RENDERED_ICONS]) {
+    const path = join(ASSETS_DIR, 'icons', `${name}.webp`)
+    expect(await imageSize(path)).toEqual({ width: ICON_SIZE, height: ICON_SIZE })
+    const { data } = await sharp(path).ensureAlpha().raw().toBuffer({ resolveWithObject: true })
+    const alpha = (x: number, y: number): number => data[(y * ICON_SIZE + x) * 4 + 3] ?? 255
+    const last = ICON_SIZE - 1
+    expect([alpha(0, 0), alpha(last, 0), alpha(0, last), alpha(last, last)].filter((a) => a < 8).length).toBeGreaterThanOrEqual(2)
+    bytes += statSync(path).size
+  }
+  expect(bytes).toBeLessThanOrEqual(MAX_ICONS_BYTES)
 })
 
 describe('modelos', () => {

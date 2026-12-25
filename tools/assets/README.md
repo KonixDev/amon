@@ -1,9 +1,10 @@
 # Recursos gráficos
 
-`bun run --cwd tools/assets build` baja los originales, los procesa y escribe `assets/`. Con uno o más grupos rehace solo eso: `terrain`, `trees`, `rocks`, `weapons`, `props`, `build`, `player`.
+`bun run --cwd tools/assets build` baja los originales, los procesa y escribe `assets/`. Con uno o más grupos rehace solo eso: `terrain`, `trees`, `rocks`, `weapons`, `props`, `build`, `player`, `icons`.
 
 - **Blender 4.5** en `/Applications`, o su ruta en `BLENDER`. Corre sin ventana, hasta tres a la vez.
 - Los originales quedan en una carpeta temporal (`AMON_ASSETS_CACHE` para elegirla), nunca en el repo.
+- Los íconos no usan Blender: `icons/sheet.webp` se recorta con sharp y los que no trae se dibujan en el Chromium de Playwright con los modelos del juego. `pickaxe`, `hammer`, `rifle` y `scrap` esperan a la etapa 2: el cliente todavía no los pide.
 - `bun test` controla créditos, topes de triángulos, pesos y que `assets/manifest.json` coincida con el disco.
 - Para mirar el resultado: `blender/sheet.py` (cada modelo con LOD0 y su nivel más lejano) y `blender/poses.py` (clips del jugador), sobre los `.view.glb` de la carpeta temporal.
 

@@ -1,3 +1,4 @@
+import { SHEET_ICONS } from './icons.ts'
 import { TERRAIN } from './terrain.ts'
 
 export interface Credit {
@@ -52,6 +53,8 @@ const REDUCED = 'Reducido a tres niveles, detalle horneado en el mapa de normale
 const VEINS = `${REDUCED}; vetas de mineral agregadas por código`
 const CODED = 'Geometría hecha por código en este repo (tools/assets/blender); texturas del origen reducidas y recoloreadas'
 
+const DRAWN = 'Dibujado con el modelo del juego en tools/assets/src/icons-page.ts, 128 px, WebP'
+
 export const CREDITS: readonly Credit[] = [
   ...Object.entries(TERRAIN).map(([name, material]) =>
     scanned(
@@ -81,6 +84,18 @@ export const CREDITS: readonly Credit[] = [
     license: CC0,
     changes: 'Ropa, mochila y antiparras hechas por código sobre el cuerpo; 8 clips elegidos y renombrados',
   },
+  ...SHEET_ICONS.map((name): Credit => ({
+    pattern: `icons/${name}.webp`,
+    origin: 'Lámina generada con IA para este proyecto, Nano Banana 3 (tools/assets/icons/sheet.webp)',
+    author: 'AMON (sin autor externo)',
+    license: CC0,
+    changes: 'Recortado, fondo transparente, 128 px, WebP',
+  })),
+  scanned('icons/rock.webp', ['rock_07'], DRAWN),
+  { pattern: 'icons/building_plan.webp', origin: OWN, author: 'AMON', license: CC0, changes: DRAWN },
+  scanned('icons/metal_ore.webp', ['namaqualand_boulder_03'], DRAWN),
+  scanned('icons/sulfur.webp', ['namaqualand_boulder_02'], DRAWN),
+  scanned('icons/cloth.webp', ['hessian_230'], `${DRAWN}. Tela doblada hecha por código con la textura de la bolsa`),
   { pattern: 'manifest.json', origin: OWN, author: 'AMON', license: CC0, changes: 'Índice generado' },
   { pattern: 'CREDITOS.md', origin: OWN, author: 'AMON', license: CC0, changes: 'Tabla generada' },
 ]

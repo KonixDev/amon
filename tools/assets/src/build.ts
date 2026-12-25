@@ -1,6 +1,7 @@
 import { join } from 'node:path'
 import { creditsMarkdown } from './credits.ts'
 import { buildPieces, buildProps, buildWeapons } from './gear.ts'
+import { buildIcons } from './icons.ts'
 import { MANIFEST_PATH, buildManifest } from './manifest.ts'
 import { ASSETS_DIR, ensureDir } from './paths.ts'
 import { buildPlayer } from './player.ts'
@@ -16,6 +17,7 @@ const GROUPS: Readonly<Record<string, () => Promise<void>>> = {
   props: buildProps,
   build: buildPieces,
   player: buildPlayer,
+  icons: buildIcons,
 }
 
 const asked = process.argv.slice(2)

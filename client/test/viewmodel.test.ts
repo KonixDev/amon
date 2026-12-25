@@ -1,0 +1,96 @@
+import { describe, expect, test } from 'bun:test'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { Group, PerspectiveCamera, Texture, Vector3 } from 'three'
+import type { Object3D } from 'three'
+import { ItemId } from '@amon/shared/protocol'
+import { gltfIO } from '../../tools/assets/src/glb.ts'
+import type { Models } from '../src/render/entities/models.ts'
+import { PISTOL_SIGHTS, ViewModel } from '../src/render/entities/viewmodel.ts'
+import { ICONS } from '../src/ui/icons.tsx'
+
+const ASSETS = join(import.meta.dir, '../../assets')
+const FOV_AIM = 52
+
+async function vertices(path: string): Promise<Vector3[]> {
+  const doc = await (await gltfIO()).read(join(ASSETS, path))
+  const out: Vector3[] = []
+  for (const mesh of doc.getRoot().listMeshes()) {
+    if (mesh.getName() !== 'LOD0') continue
+    for (const primitive of mesh.listPrimitives()) {
+      const position = primitive.getAttribute('POSITION')
+      for (let i = 0; position && i < position.getCount(); i++) out.push(new Vector3().fromArray(position.getElement(i, [])))
+    }
+  }
+  return out
+}
+/** El centro de lo más alto de una franja de la pistola: ahí están el alza y el guion. */
+function crest(points: readonly Vector3[], from: number, to: number): Vector3 {
+  const slice = points.filter((p) => p.z >= from && p.z <= to)
+  const top = Math.max(...slice.map((p) => p.y))
+  const xs = slice.filter((p) => p.y > top - 0.001).map((p) => p.x)
+  return new Vector3((Math.min(...xs) + Math.max(...xs)) / 2, top, (from + to) / 2)
+}
+
+function aimed(item: ItemId, markers: readonly Vector3[], width: number, height: number, seconds = 1.5): Vector3[] {
+  const camera = new PerspectiveCamera(FOV_AIM, width / height, 0.2, 100)
+  camera.position.set(120, 14, -340)
+  camera.rotation.set(-0.31, 2.2, 0, 'YXZ')
+  camera.updateMatrixWorld()
+  const model = new Group()
+  const probes = markers.map((at) => {
+    const probe: Object3D = new Group()
+    probe.position.copy(at)
+    model.add(probe)
+    return probe
+  })
+  const models: Models = {
+    player: null, items: new Map([[item, model]]), pieces: { 1: new Group(), 2: new Group() }, bag: new Group(), arrow: new Group(), missing: [],
+  }
+  const view = new ViewModel(models, new Texture())
+  // `setHeld` clona el modelo: las sondas se buscan por orden adentro del clon.
+  view.setHeld(item, true)
+  for (let t = 0; t < seconds; t += 1 / 60) {
+    view.setMotion(0, true, true, 0, 0)
+    view.update(1 / 60, camera)
+  }
+  view.root.updateMatrixWorld(true)
+  const found: Object3D[] = []
+  view.root.traverse((o) => { if (probes.some((p) => p.position.equals(o.position)) && o.children.length === 0) found.push(o) })
+  return markers.map((at) => {
+    const probe = found.find((o) => o.position.equals(at))
+    if (!probe) throw new Error('falta la sonda')
+    const p = probe.getWorldPosition(new Vector3()).project(camera)
+    return new Vector3(p.x * width / 2, p.y * height / 2, p.z)
+  })
+}
+
+describe('pistola apuntada', () => {
+  test('PISTOL_SIGHTS es donde están el alza y el guion en pistol.glb', async () => {
+    const points = await vertices('models/weapons/pistol.glb')
+    const { rear, front } = PISTOL_SIGHTS
+    expect(crest(points, -0.017, -0.007).distanceTo(new Vector3(...rear))).toBeLessThan(0.003)
+    expect(crest(points, -0.184, -0.179).distanceTo(new Vector3(...front))).toBeLessThan(0.001)
+    // Nada del arma asoma por encima de la línea de tiro.
+    expect(Math.max(...points.map((p) => p.y))).toBeLessThanOrEqual(rear[1] + 0.0005)
+  })
+
+  for (const [width, height] of [[1366, 768], [1440, 900], [2560, 1080]] as const) {
+    test(`alza y guion a menos de 2 px del centro en ${width}×${height}`, async () => {
+      const points = await vertices('models/weapons/pistol.glb')
+      const markers = [crest(points, -0.017, -0.007), crest(points, -0.184, -0.179)]
+      // En varios momentos: la respiración tampoco la saca del centro.
+      for (const seconds of [0.8, 1.5, 3, 5]) {
+        for (const { x, y } of aimed(ItemId.Pistol9mm, markers, width, height, seconds)) expect(Math.hypot(x, y)).toBeLessThan(2 * height / 768)
+      }
+    })
+  }
+})
+
+test('cada objeto tiene su ícono en assets/', () => {
+  for (const item of Object.values(ItemId)) {
+    const icon = ICONS[item]
+    if (item === ItemId.None) expect(icon).toBeNull()
+    else expect(existsSync(join(ASSETS, icon ?? 'falta'))).toBe(true)
+  }
+})
