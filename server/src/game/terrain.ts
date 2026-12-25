@@ -12,8 +12,23 @@ import { Grid } from './grid.ts'
 /** Alrededor de cada jugador se tiene listo todo sector que toque este radio. */
 const PRELOAD_RADIUS = 192
 const SECTOR_RING = Math.ceil(PRELOAD_RADIUS / SECTOR_SIZE)
-/** Los que caben a la vez: 50 jugadores separados con sus alrededores. */
-const MAX_SECTORS = 2600
+/** Cada cuántas vueltas se refrescan los sectores alrededor de cada jugador. */
+export const TERRAIN_EVERY = 10
+const SECTORS_PER_PLAYER = (2 * SECTOR_RING + 1) ** 2
+const SIDE_STRIP = 2 * SECTOR_RING + 1
+const MAX_SECTOR_MARGIN = 150
+
+/**
+ * Tope blando de sectores en memoria para `maxPlayers` en un mundo de `size` m.
+ * Cada sector ocupa ~42 KB (~25 KB de objetos y colliders, ~17 KB de alturas);
+ * en el peor caso (mundo 8192 con 250 jugadores) son ~12.400 sectores (~510 MB).
+ */
+export function sectorLimit(maxPlayers: number, size: number): number {
+  const worldSectors = (size / SECTOR_SIZE) ** 2
+  const players = Math.max(1, Math.floor(maxPlayers))
+  const margin = Math.min(MAX_SECTOR_MARGIN, players * SIDE_STRIP)
+  return Math.min(worldSectors, players * SECTORS_PER_PLAYER + margin)
+}
 /** Dentro de un sector los colliders se buscan por cuadros de 8 m. */
 const BIN = 8
 const BINS = SECTOR_SIZE / BIN
@@ -23,6 +38,7 @@ interface Sector {
   props: PropArrays
   bins: CylinderCollider[][]
   bushes: number[]
+  usedAt: number
 }
 
 export interface PropRef {
@@ -50,11 +66,14 @@ export class Terrain implements CollisionWorld {
   /** Último sector consultado: casi siempre es el mismo que el siguiente. */
   private lastIndex = -1
   private last: Sector | null = null
+  private readonly maxSectors: number
+  private roundCount = 0
 
-  constructor(world: World) {
+  constructor(world: World, maxPlayers: number) {
     this.world = world
     this.size = world.params.size
     this.perSide = this.size / SECTOR_SIZE
+    this.maxSectors = sectorLimit(maxPlayers, this.size)
   }
 
   private sectorIndex(x: number, z: number): number {
@@ -171,8 +190,7 @@ export class Terrain implements CollisionWorld {
         const index = sz * this.perSide + sx
         const sector = this.sectors.get(index)
         if (sector) {
-          this.sectors.delete(index)
-          this.sectors.set(index, sector)
+          this.touch(index, sector)
           continue
         }
         const dx = (sx + 0.5) * SECTOR_SIZE - this.size / 2 - x
@@ -187,7 +205,19 @@ export class Terrain implements CollisionWorld {
   /** Pide el sector de un punto antes que los alrededores de nadie (por ahí va a pasar un tiro). */
   wantPoint(x: number, z: number): void {
     const index = this.sectorIndex(x, z)
-    if (index >= 0 && !this.sectors.has(index)) this.request(index, 0)
+    if (index < 0) return
+    const sector = this.sectors.get(index)
+    if (sector) {
+      this.touch(index, sector)
+      return
+    }
+    this.request(index, 0)
+  }
+
+  private touch(index: number, sector: Sector): void {
+    sector.usedAt = this.roundCount
+    this.sectors.delete(index)
+    this.sectors.set(index, sector)
   }
 
   private request(index: number, priority: number): void {
@@ -199,8 +229,18 @@ export class Terrain implements CollisionWorld {
     return this.wanted.size
   }
 
+  get loaded(): number {
+    return this.sectors.size
+  }
+
+  get round(): number {
+    return this.roundCount
+  }
+
   /** Genera lo pedido hasta gastar `budgetMs`: nunca arranca un sector que no entre en lo que queda. */
   pump(budgetMs: number): void {
+    this.roundCount++
+    this.evict()
     if (this.wanted.size === 0) return
     const start = performance.now()
     const queue = [...this.wanted].sort((a, b) => a[1] - b[1])
@@ -231,10 +271,22 @@ export class Terrain implements CollisionWorld {
       const bz = Math.max(0, Math.min(BINS - 1, Math.floor((c.z - z0) / BIN)))
       bins[bz * BINS + bx].push(c)
     }
-    this.sectors.set(index, { heights, props, bins, bushes })
-    if (this.sectors.size > MAX_SECTORS) {
-      const oldest = this.sectors.keys().next().value
-      if (oldest !== undefined) this.sectors.delete(oldest)
+    this.sectors.set(index, { heights, props, bins, bushes, usedAt: this.roundCount })
+    this.evict()
+  }
+
+  /** Descarta los más viejos que nadie pide hace más de dos ciclos, hasta volver al tope. */
+  private evict(): void {
+    if (this.sectors.size <= this.maxSectors) return
+    const staleBefore = this.roundCount - 2 * TERRAIN_EVERY
+    let dropped = false
+    while (this.sectors.size > this.maxSectors) {
+      const first = this.sectors.entries().next().value
+      if (!first || first[1].usedAt >= staleBefore) break
+      this.sectors.delete(first[0])
+      dropped = true
+    }
+    if (dropped) {
       this.lastIndex = -1
       this.last = null
     }

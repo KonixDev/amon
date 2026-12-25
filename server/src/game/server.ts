@@ -30,6 +30,7 @@ import { MAX_BROKEN, Session } from './session.ts'
 import type { Connection } from './session.ts'
 import { StepTimer } from './stats.ts'
 import type { StepStats } from './stats.ts'
+import { TERRAIN_EVERY } from './terrain.ts'
 
 const TICK_MS = 1000 / TICK_HZ
 const DT = 1 / TICK_HZ
@@ -37,8 +38,7 @@ const DT = 1 / TICK_HZ
 const MAX_CATCH_UP = 5
 /** Lo que puede gastar un paso generando sectores. */
 const TERRAIN_BUDGET_MS = 6
-/** Cada cuántos pasos se revisan los sectores y lo construido alrededor de cada jugador. */
-const TERRAIN_EVERY = 10
+/** Cada cuántos pasos se revisa lo construido alrededor de cada jugador. */
 const SCENERY_EVERY = 8
 const SAVE_EVERY_MS = 30_000
 const HELLO_TIMEOUT_MS = 10_000
@@ -54,7 +54,6 @@ const FIRST_DAY_TIME = 9 / 24
 
 export interface GameOptions extends Rules {
   name: string
-  maxPlayers: number
   /** Vacía = entra cualquiera. */
   password: string
   /** Minutos que dura un día. */
@@ -311,9 +310,9 @@ export class GameServer {
     for (const session of core.sessions) this.guard(session, () => this.runQueue(session))
     for (const player of core.players.values()) this.stepBody(player)
     stepProjectiles(core)
-    const tick = Math.round(time / TICK_MS)
+    const { round } = core.terrain
     for (const { id, state } of core.players.values()) {
-      if ((tick + id) % TERRAIN_EVERY === 0 || !core.terrain.isLoaded(state.x, state.z)) core.terrain.want(state.x, state.z)
+      if ((round + id) % TERRAIN_EVERY === 0 || !core.terrain.isLoaded(state.x, state.z)) core.terrain.want(state.x, state.z)
     }
     core.terrain.pump(TERRAIN_BUDGET_MS)
     if (second) this.everySecond()

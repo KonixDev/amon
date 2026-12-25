@@ -18,6 +18,8 @@ La primera vez se crea `data/server.json` con una semilla al azar; la partida qu
 | `admins` | identidades de los administradores: las muestra la consola cuando alguien entra |
 | `bots` | reservado para la etapa 3 |
 
+Con muchos jugadores y mapa grande (8192) el terreno cargado ocupa hasta ~510 MB.
+
 Banderas: `--port --data --name --seed --size --day-length --kit`. También `AMON_SEED`, `AMON_SIZE`, `AMON_PORT`, `AMON_NAME`, `AMON_MAX_PLAYERS`, `AMON_KIT` y `AMON_DATA`; `AMON_NO_CLIENT=1` no construye la página. Al crear la partida, lo que se pida así queda en `server.json`.
 
 Órdenes en la consola, o en el chat con `/` si sos administrador: `players`, `say <mensaje>`, `save`, `time <hora>`, `give <jugador> <objeto> [cantidad]`, `kick <jugador> [motivo]`, `ban <jugador> [motivo]`. En la consola, además, `stop`.

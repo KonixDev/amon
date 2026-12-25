@@ -34,6 +34,7 @@ export class Dirty {
 }
 
 export interface Rules {
+  maxPlayers: number
   pvp: boolean
   gatherRate: number
   /** Con qué se entra y se reaparece. */
@@ -69,7 +70,7 @@ export class Core {
   readonly dirtyResources = new Dirty()
 
   constructor(world: World, rules: Rules, random: () => number) {
-    this.terrain = new Terrain(world)
+    this.terrain = new Terrain(world, rules.maxPlayers)
     this.rules = rules
     this.random = random
   }
