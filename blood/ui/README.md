@@ -28,6 +28,7 @@ El de `client/src/game/state.ts`, campo por campo, más lo que las vistas le ped
 | `piece` | pieza elegida en el plano |
 | `yaw` | hacia dónde se mira: gira la brújula |
 | `at` | dónde está parado; al morir la interfaz guarda ese lugar para medir a las bolsas |
+| `map` | tamaño del mundo, lugares y, con el mapa abierto, las láminas listas (`client/map.blood`) |
 
 `DeathInfo.own` es `self`. `inventory` tiene siempre 30 casillas. Las `key` de avisos, golpes y renglones no se repiten y van de 1 a 2²⁸. Los vencidos (`until`) los saca el cliente, salvo los del chat.
 
@@ -45,6 +46,7 @@ El de `client/src/game/state.ts`, campo por campo, más lo que las vistas le ped
 | `SendCode`, `AskCode`, `SetPiece`, `Respawn`, `RespawnAt` | como los métodos de `GameSession` con ese nombre |
 | `Use { piece_id, action }` | mensaje `Use` sin código (`Stash.use`) |
 | `SetOption { id, value }`, `BindKey { which, code }`, `ResetOptions { tab }` | cambia `u.view.options`, lo aplica (`client/options.blood`) y guarda `Options.to_text()` en `OPTIONS_KEY` |
+| `SaveNotes` | guarda `u.view.notes.to_text()` en `MARKS_KEY` + servidor, semilla y tamaño |
 | `Move`, `Transfer`, `Drop`, `Craft`, `CancelCraft`, `Learn`, `Upgrade`, `Repair`, `Demolish`, `Chat` | el mensaje de ese nombre. Ya vienen revisados |
 
 Para `__amon.test.transfer`: `plan_transfer(s, pedido)`. También sirven al cliente `target_of`, `UseLabel.action`, `PICK_UP_MS`, `LOCK_MENU_MS`, `action_notice`, `busy_after_hurt`, `upkeep_remaining_sec` y `PLAN_PIECES`.
@@ -52,8 +54,11 @@ Para `__amon.test.transfer`: `plan_transfer(s, pedido)`. También sirven al clie
 ## Opciones
 `options.blood`: un número por ajuste (`Opt`) y un `KeyboardEvent.code` por acción (`Key`), siempre dentro de su rango. Son de la persona y no de la partida: están en `u.view.options`, no en `UiState`. Se abre desde la entrada y desde la pausa (`is_paused`); mientras se ve, `Ui.key` se queda con todas las teclas. Un ajuste nuevo: `Opt`, `OPTION_NAMES`, `range_of`, su texto en `OPTION_LABELS` y dónde se dibuja en `draw_options`; si es gráfico, también `settings_from` y `put_settings` del cliente.
 
+## Mapa
+`map.blood`. El tamaño de la ventana (`u.view.page_width` y `page_height`) lo escribe el cliente al cambiar. `Ui.map_window` dice qué se está mirando; el cliente pide con eso las láminas y las deja en `UiState.map`. Las marcas y la última muerte (`MapNotes`) son de la persona: están en `u.view.notes`.
+
 ## `amon_query`
-Lo que pide `web/puente/pruebas.ts`, con los argumentos como lista JSON. Contestan: `stats`, `net`, `marks`, `player`, `state`, `props [radio]`. Órdenes, sin respuesta: `press [botones, ms]`, `click`, `release` y `look`, `select`, `reload`, `interact`, `piece`, `move`, `craft`, `cancelCraft`, `learn`, `open`, `toggle`, `upgrade`, `repair`, `demolish`, `authorize`, `lock`, `unlock`, `transfer`, `place`, `drop`, `chat`, `respawn`, con los argumentos de `docs/CONTRATOS.md` §8.
+Lo que pide `web/puente/pruebas.ts`, con los argumentos como lista JSON. Contestan: `stats`, `net`, `marks`, `player`, `map` (qué se mira, cuánto está pintado y lo anotado), `state`, `props [radio]`. Órdenes, sin respuesta: `press [botones, ms]`, `click`, `release` y `look`, `select`, `reload`, `interact`, `piece`, `move`, `craft`, `cancelCraft`, `learn`, `open`, `toggle`, `upgrade`, `repair`, `demolish`, `authorize`, `lock`, `unlock`, `transfer`, `place`, `drop`, `chat`, `respawn`, con los argumentos de `docs/CONTRATOS.md` §8.
 
 ## Vistas nuevas
 Todo pasa por `Dom` (`dom.blood`). Lo que aparece y desaparece al lado de otro elemento de la misma etiqueta lleva `open_key`. Etiquetas y atributos salen de listas cerradas, repetidas en `web/puente/dom.ts`.

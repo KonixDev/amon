@@ -1,6 +1,6 @@
 # AMON en Blood · Contratos
 
-`docs/DISENO.md` y `docs/CONTRATOS.md` siguen mandando: mismo juego, mismos números, mismo protocolo, mismo mundo. Acá va solo lo propio de Blood. El TypeScript de `shared/`, `server/` y `client/` es la referencia: ante una duda, se lee y se corre.
+`docs/DISENO.md` y `docs/CONTRATOS.md` siguen mandando: mismo juego, mismos números, mismo protocolo, mismo mundo. Acá va solo lo propio de Blood. El TypeScript de `shared/`, `server/` y `client/` está congelado y es la referencia de las etapas 1 y 2: ante una duda, se lee y se corre. Lo de la etapa 3 existe solo acá.
 
 ## Paquetes
 | Carpeta | Paquete | Qué tiene | Reemplaza a |
@@ -67,6 +67,12 @@ amon_query(h, name: [u8], args: [u8], mut out: [u8]) -> u32     `window.__amon`:
 
 worker.wasm:  amon_worker_init() -> u64 · amon_worker_message(h, data: [u8], blob: u32)
 ```
+
+## Mapa
+- **Celda:** 128 m. Columna de oeste a este con letras (A…Z, AA…) y fila de norte a sur desde la 1: `amon.ui.cell_name`.
+- **Láminas:** `Host.picture_open/put` escriben píxeles en un `<canvas>` con número y `Dom.picture` lo pone en la página. Las de los niveles enteros son la 1 y la 2; las de detalle, de la 3 en adelante.
+- **`localStorage`:** `amon.map.<servidor>.<semilla>.<tamaño>` = `m x z,…,d x z` (marcas y última muerte, en metros). `amon.options` sin `key.map` es de antes del mapa: al leerlo, rotar deja la G.
+- Recargar y rotar pueden tener la misma tecla: rota con el plano o un colocable en la mano.
 
 ## Lo que queda en TypeScript, y por qué
 - `web/puente/`: WebGL2, WebSocket, mouse, audio, imágenes y DOM solo existen en JavaScript.

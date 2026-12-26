@@ -1,10 +1,12 @@
 # AMON · Reglas para trabajar en el repo
 
+**Todo lo nuevo va solo en `blood/`** (`blood/README.md`): el TypeScript de `shared/`, `server/` y `client/` está congelado como referencia de las etapas 1 y 2. La etapa 3 (fases A a J) está en `docs/DISENO.md` §10.
+
 `docs/DISENO.md` manda; `docs/CONTRATOS.md` fija nombres, unidades, mensajes y límites. Si un PR cambia un contrato, lo cambia ahí en el mismo PR.
 
 ## Reglas
 - Bun siempre. TypeScript `strict`, sin `any` ni `@ts-ignore`. ESM, con la extensión `.ts` en los imports relativos.
-- Código e identificadores en inglés. Textos visibles en español rioplatense: los del cliente solo en `client/src/textos.ts` y los del servidor (rechazos, avisos del chat y consola) solo en `server/src/texts.ts`; en ningún otro lado.
+- Código e identificadores en inglés. Textos visibles en español rioplatense: los del cliente solo en `blood/ui/textos.blood` y los del servidor (rechazos, avisos del chat y consola) solo en `blood/server/texts.blood`; en ningún otro lado. En el TypeScript congelado, `client/src/textos.ts` y `server/src/texts.ts`.
 - El cliente corre también en `http://192.168.x.x:28900` (no es contexto seguro): prohibido depender de `SharedArrayBuffer`, `crypto.subtle`, `crypto.randomUUID`, `navigator.gpu` o `clipboard`. `crypto.getRandomValues` sí.
 - Todo archivo de `assets/` va con su entrada en `assets/CREDITOS.md`. Nada de Rust (el juego).
 - Lo que llega por red es hostil: se valida tamaño, rango y finitud. Texto ajeno con `textContent`/JSX, nunca HTML.

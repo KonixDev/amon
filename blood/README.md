@@ -1,6 +1,8 @@
 # AMON en Blood
 
-Migración en curso (Caso C-1172). El juego que se usa sigue siendo el TypeScript de la raíz. Contratos: `CONTRATOS.md`.
+El juego. Todo lo nuevo se hace solo acá; el TypeScript de `shared/`, `server/` y `client/` queda congelado como referencia de las etapas 1 y 2 (`docs/DISENO.md` §3). Lo que viene es la etapa 3, «mundo vivo», en fases de la A a la J: `docs/DISENO.md` §10. Contratos: `CONTRATOS.md`.
+
+Donde Blood se aparte a propósito del TypeScript (mundo, protocolo), el caso de `golden/` se reemplaza por uno propio; no se afloja ninguno por otra razón.
 
 Hace falta Blood **0.0.23** (`AMON_BLOOD=/ruta/a/blood`, o en `~/.blood/toolchains/0.0.23/`), Clang 16 o más nuevo y, para WebAssembly, `wasm-ld` (`brew install lld`).
 
@@ -14,6 +16,16 @@ blood/scripts/blood.sh test           # pruebas
 - `bun blood/scripts/gpu.ts`: cuánto tarda un cuadro sin el tope de la pantalla, por vista y resolución. `--reparto` dice en qué se van los triángulos y `--partes`, cuánto ahorra apagar cada efecto. `bun blood/scripts/vistas.ts` saca las mismas vistas para comparar cómo se ve.
 - En una Mac lo que ahoga son los bytes por píxel que escribe la escena y los triángulos, no las cuentas de los shaders: antes de sumar un destino o agrandar un formato en `gfx/post.blood`, medir.
 - `world/pace.blood` baja y sube sola la resolución para llegar a 60 cuadros por segundo (Opciones → Resolución automática). En `/?volar=1` está apagada, para poder comparar.
+
+## El mapa
+
+La G abre `ui/map.blood`. Los píxeles los pinta el Worker (`world/map_paint.blood`) con `generate_tile` y `forest_at`, y **el color del suelo sale de un solo lugar**, `map_color`: un material o un bioma nuevo se agrega ahí. `world/map_sheet.blood` decide qué trozos se piden: el mundo entero después de entrar, de a uno y detrás de todo lo demás; el detalle, al acercar. Nunca muestra a otros jugadores.
+
+```sh
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/mapa.ts /tmp/amon-mapa 7:4096
+```
+
+Lo recorre en Chrome (abrir caminando, acercar, marcar, morir, volver a entrar), mide y deja capturas.
 
 ## Pruebas con navegador contra Blood
 

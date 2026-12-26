@@ -269,6 +269,18 @@ export function pageHost(module: () => Module, blobs: Blobs, { canvas, dom, audi
       return encoded.length
     },
 
+    web_picture_open: (id: number, width: number, height: number) => {
+      const picture = dom.picture(id)
+      picture.width = width
+      picture.height = height
+    },
+    web_picture_put: (id: number, x: number, y: number, width: number, height: number, blob: number) => {
+      const pixels = blobs.take(blob)
+      // Lo que falta queda transparente: abajo está la lámina más gruesa.
+      if (!pixels || pixels.byteLength !== width * height * 4) return
+      dom.picture(id).getContext('2d')?.putImageData(new ImageData(new Uint8ClampedArray(pixels), width, height), x, y)
+    },
+
     web_dom_apply: (pointer: number, size: number) => {
       const from = pointer >>> 0
       dom.apply(module().bytes().subarray(from, from + (size >>> 0)))

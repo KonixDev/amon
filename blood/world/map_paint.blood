@@ -1,0 +1,346 @@
+/// El mapa que se abre jugando: de la fase global de la semilla a píxeles, en el Worker. El relieve, los materiales y el
+/// bosque son los del mundo (`generate_tile` y `forest_at`), así que lo que cambie allá cambia acá solo.
+///
+/// Un trozo es un cuadrado de `MAP_CHUNK` píxeles. El norte (-z) va arriba y la luz entra desde el noroeste.
+namespace amon.world
+
+/// Píxeles por lado de un trozo.
+pub const MAP_CHUNK: u32 = 256
+const CHUNK: u64 = 256
+/// Lo que da `generate_tile` de una vez, en píxeles, y con su margen.
+const PART: u64 = 64
+const PART_PAD: u64 = 67
+const PARTS: u64 = 4
+/// El trozo con un píxel de margen por lado, para las pendientes.
+const PADDED: u64 = 258
+
+/// Los colores van de 0 a 255 y en este orden: rojo, verde, azul.
+@derive(Copy, Eq)
+pub struct Ink { pub r: f64, pub g: f64, pub b: f64 }
+
+priv fn Ink.mix(a: Ink, b: Ink, t: f64) -> Ink { Ink { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t } }
+priv fn Ink.scale(a: Ink, k: f64) -> Ink { Ink { r: a.r * k, g: a.g * k, b: a.b * k } }
+
+/// Por material, en el orden de `amon.worldgen.MATERIALS`.
+const GROUND_INKS: [Ink; 8] = [
+    Ink { r: 112.0, g: 124.0, b: 62.0 }, Ink { r: 146.0, g: 138.0, b: 78.0 }, Ink { r: 150.0, g: 124.0, b: 90.0 }, Ink { r: 78.0, g: 88.0, b: 42.0 },
+    Ink { r: 142.0, g: 135.0, b: 121.0 }, Ink { r: 116.0, g: 110.0, b: 100.0 }, Ink { r: 212.0, g: 190.0, b: 148.0 }, Ink { r: 238.0, g: 242.0, b: 246.0 },
+]
+const FOREST_INK: Ink = Ink { r: 66.0, g: 80.0, b: 37.0 }
+const ROAD_INK: Ink = Ink { r: 82.0, g: 77.0, b: 68.0 }
+const ROAD_EDGE: Ink = Ink { r: 156.0, g: 140.0, b: 108.0 }
+const RIVER_INK: Ink = Ink { r: 62.0, g: 146.0, b: 172.0 }
+const SUN_INK: Ink = Ink { r: 255.0, g: 246.0, b: 220.0 }
+const SHADE_INK: Ink = Ink { r: 26.0, g: 30.0, b: 34.0 }
+const ROOF_INK: Ink = Ink { r: 178.0, g: 168.0, b: 148.0 }
+const FOAM_INK: Ink = Ink { r: 206.0, g: 238.0, b: 232.0 }
+const SHOAL_INK: Ink = Ink { r: 92.0, g: 196.0, b: 212.0 }
+const SEA_INK: Ink = Ink { r: 38.0, g: 140.0, b: 176.0 }
+const DEEP_INK: Ink = Ink { r: 22.0, g: 96.0, b: 130.0 }
+const ABYSS_INK: Ink = Ink { r: 14.0, g: 66.0, b: 94.0 }
+
+/// El único lugar donde el suelo se vuelve color. `materials` = cuánto hay de cada uno, en cualquier unidad; `forest`, de 0 a 1.
+pub fn map_color(materials: [f64; 8], forest: f64) -> Ink {
+    let sum: f64 = 0.0
+    let out = Ink { r: 0.0, g: 0.0, b: 0.0 }
+    for k in 0u64..8 {
+        // Al cuadrado manda el que más hay: sin eso todo termina en un marrón parejo.
+        let w = materials[k] * materials[k]
+        let ink = GROUND_INKS[k]
+        out = Ink { r: out.r + ink.r * w, g: out.g + ink.g * w, b: out.b + ink.b * w }
+        sum += w
+    }
+    if !(sum > 0.0) { return GROUND_INKS[0] }
+    out.scale(1.0 / sum).mix(FOREST_INK, forest.max(0.0).min(1.0) * 0.75)
+}
+
+/// Color del mar. `depth` = metros de agua; `out` = metros a la costa, como si el mundo fuera de 4 km; `cloud`, de -1 a 1, le saca lo parejo.
+pub fn sea_color(depth: f64, out: f64, cloud: f64) -> Ink {
+    let shallow = FOAM_INK.mix(SHOAL_INK, smooth(0.2, 2.4, depth)).mix(SEA_INK, smooth(1.6, 11.0, depth))
+    shallow.mix(DEEP_INK, smooth(60.0, 420.0, out + cloud * 170.0)).mix(ABYSS_INK, smooth(0.15, 0.95, cloud) * smooth(140.0, 420.0, out) * 0.8)
+}
+
+priv fn smooth(lo: f64, hi: f64, v: f64) -> f64 {
+    let t = ((v - lo) / (hi - lo)).max(0.0).min(1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@overflow(wrap)
+priv fn scramble(x: i64, z: i64, salt: u32) -> u32 {
+    let h = (x.to_u32() ^ 0x9e3779b9) * 0x85ebca6b
+    h = (h ^ (h >> 15) ^ z.to_u32()) * 0xc2b2ae35
+    h = (h ^ (h >> 13) ^ salt) * 0x27d4eb2f
+    h ^ (h >> 16)
+}
+
+/// Ruido suave de 0 a 1.
+priv fn blur_noise(x: f64, z: f64, salt: u32) -> f64 {
+    let ix = x.floor()
+    let iz = z.floor()
+    let u = smooth(0.0, 1.0, x - ix)
+    let v = smooth(0.0, 1.0, z - iz)
+    let cx = ix.to_i64()
+    let cz = iz.to_i64()
+    let a = (scramble(cx, cz, salt) & 0xffff).to_f64()
+    let b = (scramble(cx + 1, cz, salt) & 0xffff).to_f64()
+    let c = (scramble(cx, cz + 1, salt) & 0xffff).to_f64()
+    let d = (scramble(cx + 1, cz + 1, salt) & 0xffff).to_f64()
+    (a + (b - a) * u + (c - a + (a - b - c + d) * u) * v) / 65535.0
+}
+
+/// Lado del cuadro en el que entra un árbol, en metros.
+const TREE_CELL: f64 = 7.0
+
+/// Metros que suben las copas en ese punto: un bulto por árbol. No son los árboles de verdad uno por uno.
+priv fn canopy(x: f64, z: f64, forest: f64) -> f64 {
+    let gx = x / TREE_CELL - 0.5
+    let gz = z / TREE_CELL - 0.5
+    let cx = gx.floor()
+    let cz = gz.floor()
+    let top: f64 = 0.0
+    for k in 0u64..4 {
+        let ax = cx + (k & 1).to_f64()
+        let az = cz + (k >> 1).to_f64()
+        let h = scramble(ax.to_i64(), az.to_i64(), 5)
+        if (h & 255).to_f64() > forest * 330.0 { continue }
+        let dx = gx - ax - (((h >> 8) & 255).to_f64() / 255.0 - 0.5) * 0.7
+        let dz = gz - az - (((h >> 16) & 255).to_f64() / 255.0 - 0.5) * 0.7
+        let radius = 0.42 + (h >> 24).to_f64() / 255.0 * 0.28
+        let d = (dx * dx + dz * dz) / (radius * radius)
+        if d < 1.0 { top = top.max((1.0 - d) * radius * 10.0) }
+    }
+    top
+}
+
+/// Un techo o una losa de un edificio, visto de arriba.
+@derive(Copy)
+priv struct Roof { x: f64, z: f64, sin: f64, cos: f64, hx: f64, hz: f64, top: f64, reach: f64 }
+
+/// Lo que hace falta para pintar un mundo, y la memoria que se reusa de un trozo a otro.
+pub struct MapPainter {
+    priv roofs: Vec<Roof> = []
+    priv heights: Vec<f64> = []
+    priv forest: Vec<f64> = []
+    priv inks: Vec<Ink> = []
+}
+
+pub fn MapPainter.new(w: amon.worldgen.World) -> MapPainter {
+    let p = MapPainter {}
+    let sites = amon.sites.SiteMap.new(w)
+    let solids: Vec<amon.sim.Collider> = []
+    for i in 0..sites.placed.len() {
+        solids.clear()
+        sites.solids_of(i, mut solids)
+        let y = sites.placed[i].y
+        for s in solids {
+            // Ni caños ni barandas: de arriba solo se ve lo que tapa.
+            if s.hx * s.hz < 0.35 || s.y + s.hy - y < 0.25 { continue }
+            let (sin, cos) = s.yaw.sin_cos()
+            p.roofs.push(Roof { x: s.x, z: s.z, sin, cos, hx: s.hx, hz: s.hz, top: s.y + s.hy - y, reach: s.hx + s.hz })
+        }
+    }
+    // De abajo hacia arriba: el último que se pinta es el que se ve.
+    p.roofs.sort_by { a, b => if a.top < b.top { std.Ordering.Less } else if a.top > b.top { std.Ordering.Greater } else { std.Ordering.Equal } }
+    p
+}
+
+/// Metros a la costa, positivos en tierra: la grilla gruesa de la fase global, suavizada.
+priv fn coast_at(g: amon.worldgen.Globals, x: f64, z: f64) -> f64 {
+    let last = (g.n - 1).to_f64()
+    let gx = (x / 16.0 + last * 0.5).max(0.0).min(last)
+    let gz = (z / 16.0 + last * 0.5).max(0.0).min(last)
+    let cx = gx.floor().min(last - 1.0)
+    let cz = gz.floor().min(last - 1.0)
+    let i = cz.to_u64() * g.n.to_u64() + cx.to_u64()
+    let n = g.n.to_u64()
+    let a = g.coast[i].to_f64() + (g.coast[i + 1].to_f64() - g.coast[i].to_f64()) * (gx - cx)
+    let b = g.coast[i + n].to_f64() + (g.coast[i + n + 1].to_f64() - g.coast[i + n].to_f64()) * (gx - cx)
+    a + (b - a) * (gz - cz)
+}
+
+/// Pinta en `out` (RGBA, fila por fila) el cuadrado que empieza en (x0, z0), con `step` metros por píxel.
+pub fn MapPainter.paint(mut p: MapPainter, w: amon.worldgen.World, x0: f64, z0: f64, step: f64, mut out: std.bytes.Bytes) {
+    // Cada píxel vale lo que hay en su centro.
+    let left = x0 + step * 0.5
+    let top = z0 + step * 0.5
+    p.read_ground(w, left, top, step)
+    p.shade(w, left, top, step)
+    p.draw_lines(w.globals, left, top, step, true)
+    p.draw_lines(w.globals, left, top, step, false)
+    p.draw_roofs(left, top, step)
+    out.clear()
+    out.reserve(CHUNK * CHUNK * 4)
+    for i in 0..CHUNK * CHUNK {
+        let ink = p.inks[i]
+        out.push_u32_le(to_byte(ink.r) | to_byte(ink.g) << 8 | to_byte(ink.b) << 16 | 0xff00_0000)
+    }
+}
+
+priv fn to_byte(v: f64) -> u32 { (v + 0.5).max(0.0).min(255.0).to_u32() }
+
+/// Alturas con copas y color del suelo sin luz.
+priv fn MapPainter.read_ground(mut p: MapPainter, w: amon.worldgen.World, left: f64, top: f64, step: f64) {
+    if p.heights.is_empty() {
+        p.heights = Vec.filled(PADDED * PADDED, 0.0)
+        p.forest = Vec.filled(PADDED * PADDED, 0.0)
+        p.inks = Vec.filled(CHUNK * CHUNK, Ink { r: 0.0, g: 0.0, b: 0.0 })
+    }
+    for part in 0..PARTS * PARTS {
+        let px = (part % PARTS) * PART
+        let pz = (part / PARTS) * PART
+        let tile = amon.worldgen.generate_tile(w, left + px.to_f64() * step, top + pz.to_f64() * step, step)
+        // El margen sirve solo en el borde del trozo; adentro lo pisa la parte de al lado con lo mismo.
+        for iz in 0..PART + 2 {
+            for ix in 0..PART + 2 { p.heights[(pz + iz) * PADDED + px + ix] = tile.heights[iz * PART_PAD + ix].to_f64() }
+        }
+        for iz in 0..PART {
+            for ix in 0..PART {
+                let v = (iz * 65 + ix) * 4
+                let m: [f64; 8] = [0.0; 8]
+                for k in 0u64..4 {
+                    m[k] = tile.materials[v + k].to_f64()
+                    m[k + 4] = tile.materials[v + 65 * 65 * 4 + k].to_f64()
+                }
+                let h = tile.heights[(iz + 1) * PART_PAD + ix + 1].to_f64()
+                // Donde el suelo no es de bosque (camino, sitio, playa, roca) tampoco hay copas.
+                let bare = (m[2] + m[4] + m[5] + m[6] + m[7]) / 255.0
+                let trees = if h < 2.5 { 0.0 } else { amon.worldgen.forest_at(w, left + (px + ix).to_f64() * step, top + (pz + iz).to_f64() * step, h) * (1.0 - bare).max(0.0) }
+                p.forest[(pz + iz + 1) * PADDED + px + ix + 1] = trees
+                p.inks[(pz + iz) * CHUNK + px + ix] = map_color(m, trees)
+            }
+        }
+    }
+    // El margen del bosque es el de al lado: solo sirve para que la luz no corte en el borde.
+    for i in 1..PADDED - 1 {
+        p.forest[i] = p.forest[PADDED + i]
+        p.forest[(PADDED - 1) * PADDED + i] = p.forest[(PADDED - 2) * PADDED + i]
+        p.forest[i * PADDED] = p.forest[i * PADDED + 1]
+        p.forest[i * PADDED + PADDED - 1] = p.forest[i * PADDED + PADDED - 2]
+    }
+    // Con varios árboles por píxel, el bulto de cada uno es ruido.
+    let leaves = 0.75 / step.max(1.0)
+    for iz in 0..PADDED {
+        for ix in 0..PADDED {
+            let i = iz * PADDED + ix
+            if p.forest[i] > 0.04 { p.heights[i] += canopy(left + (ix.to_f64() - 1.0) * step, top + (iz.to_f64() - 1.0) * step, p.forest[i]) * leaves }
+        }
+    }
+}
+
+/// Luz del noroeste sobre la tierra, y el mar.
+priv fn MapPainter.shade(mut p: MapPainter, w: amon.worldgen.World, left: f64, top: f64, step: f64) {
+    // De lejos las pendientes se promedian: se exageran para que el relieve se siga leyendo.
+    let steep = (0.5 / step) * (0.7 + 0.8 * smooth(0.4, 2.0, step) + (step - 1.0).max(0.0).min(8.0) * 0.3)
+    let limit = w.params.size.to_f64() * 0.5
+    // El azul se abre igual de ancho en un mundo grande que en uno chico.
+    let reach = 2048.0 / limit
+    for iz in 0..CHUNK {
+        let z = top + iz.to_f64() * step
+        for ix in 0..CHUNK {
+            let i = (iz + 1) * PADDED + ix + 1
+            let h = p.heights[i]
+            let x = left + ix.to_f64() * step
+            let gx = (p.heights[i + 1] - p.heights[i - 1]) * steep
+            let gz = (p.heights[i + PADDED] - p.heights[i - PADDED]) * steep
+            let at = iz * CHUNK + ix
+            if h < 0.0 {
+                let cloud = blur_noise(x * reach / 540.0, z * reach / 540.0, 11) * 0.62 + blur_noise(x * reach / 190.0, z * reach / 190.0, 12) * 0.28 + blur_noise(x * reach / 70.0, z * reach / 70.0, 13) * 0.1
+                let sea = sea_color(-h, -coast_at(w.globals, x, z) * reach, cloud * 3.2 - 1.6)
+                // El fondo se adivina en lo bajo; hacia el borde del mundo se oscurece.
+                let floor = 1.0 + (gx + gz) * 0.22 * (1.0 - smooth(2.0, 14.0, -h))
+                let edge = smooth(0.0, 0.09, (limit - x.abs().max(z.abs())) / (limit * 2.0))
+                p.inks[at] = ABYSS_INK.mix(sea.scale(floor.max(0.75).min(1.2)), edge)
+                continue
+            }
+            // Luz (-1, 1.3, -1): en el llano da 1.
+            let light = (gx + gz + 1.3) / (1.3 * (gx * gx + gz * gz + 1.0).sqrt())
+            let ink = p.inks[at]
+            p.inks[at] = if light >= 1.0 { ink.mix(SUN_INK, ((light - 1.0) * 0.55).min(0.45)) }
+                else { ink.mix(SHADE_INK, ((1.0 - light) * 0.7).min(0.72)) }
+        }
+    }
+}
+
+/// Ríos o caminos: tramos de a 8 números (`Globals.rivers` y `roads`), nunca más finos que lo que se llega a ver.
+priv fn MapPainter.draw_lines(mut p: MapPainter, g: amon.worldgen.Globals, left: f64, top: f64, step: f64, river: bool) {
+    let seg: [f32] = if river { g.rivers } else { g.roads }
+    let side = CHUNK.to_f64()
+    let least = if river { 0.6 } else { 1.7 }
+    // El borde claro del camino va abajo de todos los tramos: en los cruces no corta al otro.
+    for pass in 0u64..(if river { 1 } else { 2 }) {
+        for s in 0..seg.len() / 8 {
+            let o = s * 8
+            let ax = (seg[o].to_f64() - left) / step
+            let az = (seg[o + 1].to_f64() - top) / step
+            let bx = (seg[o + 4].to_f64() - left) / step
+            let bz = (seg[o + 5].to_f64() - top) / step
+            let half_a = (seg[o + 3].to_f64() / step).max(least)
+            let half_b = (seg[o + 7].to_f64() / step).max(least)
+            let rim = if !river && pass == 0 { 1.1 } else { 0.0 }
+            let reach = half_a.max(half_b) + rim + 1.0
+            if ax.max(bx) + reach < 0.0 || ax.min(bx) - reach > side || az.max(bz) + reach < 0.0 || az.min(bz) - reach > side { continue }
+            let long = (bx - ax) * (bx - ax) + (bz - az) * (bz - az)
+            let z0 = (az.min(bz) - reach).floor().max(0.0).to_u64()
+            let z1 = (az.max(bz) + reach).ceil().max(0.0).min(side).to_u64()
+            let x0 = (ax.min(bx) - reach).floor().max(0.0).to_u64()
+            let x1 = (ax.max(bx) + reach).ceil().max(0.0).min(side).to_u64()
+            for iz in z0..z1 {
+                for ix in x0..x1 {
+                    let px = ix.to_f64() - ax
+                    let pz = iz.to_f64() - az
+                    let t = if long > 0.0 { ((px * (bx - ax) + pz * (bz - az)) / long).max(0.0).min(1.0) } else { 0.0 }
+                    let ex = px - (bx - ax) * t
+                    let ez = pz - (bz - az) * t
+                    let cover = (half_a + (half_b - half_a) * t + rim + 0.5 - (ex * ex + ez * ez).sqrt()).max(0.0).min(1.0)
+                    if cover <= 0.0 { continue }
+                    if p.heights[(iz + 1) * PADDED + ix + 1] < 0.0 {
+                        // El último tramo del río está bajo el nivel del mar: sigue siendo río hasta la orilla de verdad.
+                        if !river { continue }
+                        cover *= smooth(-10.0, 6.0, coast_at(g, left + ix.to_f64() * step, top + iz.to_f64() * step))
+                    }
+                    let at = iz * CHUNK + ix
+                    p.inks[at] = p.inks[at].mix(if river { RIVER_INK } else if pass == 0 { ROAD_EDGE } else { ROAD_INK }, cover * (if rim > 0.0 { 0.55 } else { 0.92 }))
+                }
+            }
+        }
+    }
+}
+
+/// Los edificios vistos de arriba, con su sombra hacia el sudeste.
+priv fn MapPainter.draw_roofs(mut p: MapPainter, left: f64, top: f64, step: f64) {
+    let side = CHUNK.to_f64() * step
+    for i in 0..p.roofs.len() {
+        let r = p.roofs[i]
+        let shadow = (r.top * 0.45).min(9.0)
+        let reach = r.reach + shadow + step
+        if r.x + reach < left || r.x - reach > left + side || r.z + reach < top || r.z - reach > top + side { continue }
+        // Más alto, más claro.
+        let ink = ROOF_INK.scale(0.72 + smooth(0.0, 9.0, r.top) * 0.42)
+        p.draw_box(r, left, top, step, shadow, SHADE_INK, 0.5)
+        p.draw_box(r, left, top, step, 0.0, ink, 1.0)
+    }
+}
+
+priv fn MapPainter.draw_box(mut p: MapPainter, r: Roof, left: f64, top: f64, step: f64, slide: f64, ink: Ink, strength: f64) {
+    let side = CHUNK.to_f64()
+    let cx = (r.x + slide - left) / step
+    let cz = (r.z + slide - top) / step
+    let reach = r.reach / step + 1.0
+    let x0 = (cx - reach).floor().max(0.0).min(side).to_u64()
+    let x1 = (cx + reach).ceil().max(0.0).min(side).to_u64()
+    let z0 = (cz - reach).floor().max(0.0).min(side).to_u64()
+    let z1 = (cz + reach).ceil().max(0.0).min(side).to_u64()
+    for iz in z0..z1 {
+        for ix in x0..x1 {
+            let dx = ix.to_f64() - cx
+            let dz = iz.to_f64() - cz
+            // Al revés que `Placed.point`: del mundo a los ejes de la caja.
+            let u = (dx * r.cos - dz * r.sin).abs()
+            let v = (dx * r.sin + dz * r.cos).abs()
+            let cover = (r.hx / step + 0.5 - u).max(0.0).min(1.0).min((r.hx / step) * 2.0) * (r.hz / step + 0.5 - v).max(0.0).min(1.0).min((r.hz / step) * 2.0)
+            if cover <= 0.0 { continue }
+            let at = iz * CHUNK + ix
+            p.inks[at] = p.inks[at].mix(ink, cover * strength)
+        }
+    }
+}

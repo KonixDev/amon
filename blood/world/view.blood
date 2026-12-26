@@ -25,6 +25,8 @@ pub struct Stats {
     pub mark_island: f64 = -1.0
     pub mark_sector: f64 = -1.0
     pub mark_playable: f64 = -1.0
+    /// El mapa entero, pintado.
+    pub mark_map: f64 = -1.0
 }
 
 /// Pasos de la carga: `world`, `assets`, `terrain`, `shaders`, `ready`.
@@ -94,6 +96,7 @@ pub struct WorldView {
     priv ground_next: u32 = 0
     priv water: Water = Water {}
     pub sites: Sites
+    pub map: MapSheet
     priv tree: TileTree
     priv pool: TilePool
     priv jobs: JobQueue
@@ -150,10 +153,11 @@ pub fn WorldView.start(params: amon.worldgen.WorldParams, settings: amon.gfx.Set
     let sites = Sites.new(mut r)
     let workers = amon.web.Host.workers_start(WORKERS)
     let w = WorldView {
-        params, quality, r, assets, sky, rain, vegetation, ground, pool, sites, workers, started: now
+        params, quality, r, assets, sky, rain, vegetation, ground, pool, sites, workers, started: now, map: MapSheet.new(size)
         tree: TileTree.new(size, ring_levels(if low { 0.7 } else { 1.0 })), jobs: JobQueue.new(workers)
     }
     if !valid { w.error = "tamaño de mundo inválido" } else if workers == 0 { w.error = "no se pudo iniciar un Worker" } else {
+        w.map.open()
         write_create(mut w.out, params)
         amon.web.Host.worker_post(0, w.out.view_of(), 0)
     }
@@ -234,6 +238,8 @@ priv fn send_jobs(mut w: WorldView) needs { amon.web.Host } {
         } else if job.kind == JOB_GRASS {
             let per_metre = if w.grass.len() > 0 { w.grass[0].per_metre() } else { 0.0 }
             write_grass(mut w.out, sent.id, job.a.to_u32(), job.b.to_u32(), per_metre)
+        } else if job.kind == JOB_MAP {
+            write_map(mut w.out, sent.id, MapRequest { level: job.level.to_u32(), cx: job.a.to_u32(), cz: job.b.to_u32() })
         } else {
             write_depth(mut w.out, sent.id, DEPTH_STEP)
         }
@@ -298,7 +304,7 @@ priv fn receive_world(mut w: WorldView, worker: u32, body: [u8]) needs { amon.we
     w.replan = true
 }
 
-/// `true` = el blob quedó en la cola de subidas.
+/// `true` = el blob ya tiene dueño.
 priv fn receive_job(mut w: WorldView, job: Job, kind: u8, body: [u8], blob: u32) -> bool needs { amon.web.Host } {
     if job.kind == JOB_TILE && kind == MSG_TILE_DONE {
         let .Some(range) = read_tile_done(body) else { return false }
@@ -319,6 +325,12 @@ priv fn receive_job(mut w: WorldView, job: Job, kind: u8, body: [u8], blob: u32)
     }
     if job.kind == JOB_GRASS && kind == MSG_GRASS_DONE {
         w.uploads.add(Upload { job, priority: 20.0, blob })
+        return true
+    }
+    if job.kind == JOB_MAP && kind == MSG_MAP_DONE {
+        if amon.web.Host.blob_len(blob) != MAP_CHUNK * MAP_CHUNK * 4 { return false }
+        w.map.receive(job, blob)
+        if w.counts.mark_map < 0.0 && w.map.ready() >= 1.0 { w.counts.mark_map = amon.web.Host.now() - w.started }
         return true
     }
     if job.kind == JOB_DEPTH && kind == MSG_DEPTH_DONE {
@@ -374,6 +386,16 @@ pub fn WorldView.set_settings(mut w: WorldView, settings: amon.gfx.Settings) nee
     if w.page_width > 0 && old != w.r.settings { w.resize(w.page_width, w.page_height, w.page_dpr) }
 }
 pub fn WorldView.settings(w: WorldView) -> amon.gfx.Settings { w.r.settings }
+
+/// Qué parte del mapa se está mirando; `.None` = está cerrado.
+pub fn WorldView.look_at_map(mut w: WorldView, asked: Option<MapWindow>) {
+    // Hasta el borde de los trozos: así, arrastrando, solo cambia cuando aparece uno nuevo.
+    let window: Option<MapWindow> = if asked is .Some(m) { .Some(whole_tiles(w.params.size, m)) } else { .None }
+    if w.map.window == window { return }
+    w.map.window = window
+    w.jobs.map_limit = if window.is_some() { MAP_AHEAD } else { MAP_BEHIND }
+    w.replan = true
+}
 
 /// Se puede llamar antes de que cargue: así carga primero lo que rodea al jugador.
 pub fn WorldView.set_camera(mut w: WorldView, x: f64, y: f64, z: f64, yaw: f64, pitch: f64, fov_deg: f64) {
@@ -537,6 +559,8 @@ priv fn plan(mut w: WorldView) needs { amon.web.Gl, amon.web.Host } {
         }
     }
     if !w.depth_ready { w.wanted.push(Job { kind: JOB_DEPTH, priority: 700.0 }) }
+    // El mapa espera a que se pueda jugar.
+    if w.counts.mark_playable >= 0.0 { w.map.plan(mut w.wanted) }
     w.jobs.replace(w.wanted)
     send_jobs(mut w)
 }

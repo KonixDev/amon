@@ -1,0 +1,219 @@
+/// Qué trozos del mapa hay y cuáles faltan. Cada nivel parte el mundo en el doble de trozos por lado que el anterior: 4, 8,
+/// 16… El mundo entero en los dos primeros se pinta solo después de entrar, de a poco; los demás, cuando se acerca el mapa y
+/// solo lo que se ve.
+namespace amon.world
+
+/// Niveles que se pintan enteros. Cada uno es una sola lámina.
+const MAP_WHOLE: u32 = 2
+/// Metros por píxel del nivel más fino.
+const MAP_FINEST: f64 = 0.5
+/// Láminas de un trozo que se guardan (64 MB), y las que puede pedir una vista: si necesita más, se conforma con el nivel de
+/// arriba. La diferencia es para que siempre haya una que sacar sin tocar lo que se mira.
+const MAP_TILES: u64 = 256
+const MAP_VIEW_TILES: u64 = 192
+/// Los trozos de los niveles enteros van detrás de todo lo que rodea al jugador; con el mapa abierto, adelante.
+const MAP_LATER: f64 = 1e7
+const MAP_NOW: f64 = 60.0
+/// Trozos a la vez en los Workers: jugando y con el mapa abierto.
+const MAP_BEHIND: u32 = 1
+const MAP_AHEAD: u32 = 4
+
+/// Trozos por lado.
+pub fn map_side(level: u32) -> u32 { 4u32 << level }
+/// Metros por píxel.
+pub fn map_step(size: u32, level: u32) -> f64 { size.to_f64() / (map_side(level) * MAP_CHUNK).to_f64() }
+pub fn map_levels(size: u32) -> u32 {
+    let count = MAP_WHOLE
+    while map_step(size, count) >= MAP_FINEST { count += 1 }
+    count
+}
+/// El nivel más grueso que se ve nítido con `density` píxeles de pantalla por metro.
+pub fn map_level_for(size: u32, density: f64) -> u32 {
+    let level: u32 = 0
+    while level + 1 < map_levels(size) && map_step(size, level) * density > 1.18 { level += 1 }
+    level
+}
+
+/// Una lámina lista: su número y qué cuadrado del mundo tapa (la esquina de arriba a la izquierda y el lado, en metros).
+@derive(Copy, Eq)
+pub struct MapPicture { pub id: u32, pub x: f64, pub z: f64, pub side: f64, pub pixels: u32 }
+
+/// Lo que se está mirando, en metros.
+@derive(Copy, Eq)
+pub struct MapWindow { pub level: u32, pub x0: f64, pub z0: f64, pub x1: f64, pub z1: f64 }
+
+/// Lugar de una lámina de un trozo.
+@derive(Copy)
+priv struct MapTile { level: u32 = 0, cx: u32 = 0, cz: u32 = 0, used: u32 = 0 }
+
+pub struct MapSheet {
+    size: u32
+    /// Un `true` por trozo de los niveles enteros.
+    priv whole: Vec<Vec<bool>> = []
+    priv missing: Vec<u32> = []
+    /// La lámina de `tiles[i]` es la `MAP_WHOLE + 1 + i`. `level` 0 = libre.
+    priv tiles: Vec<MapTile> = []
+    /// Con el mapa abierto.
+    pub window: Option<MapWindow> = .None
+    priv turn: u32 = 0
+}
+
+pub fn MapSheet.new(size: u32) -> MapSheet {
+    let m = MapSheet { size }
+    for level in 0..MAP_WHOLE {
+        let count = map_side(level) * map_side(level)
+        m.whole.push(Vec.filled(count.to_u64(), false))
+        m.missing.push(count)
+    }
+    m
+}
+
+/// Vacía las láminas de los niveles enteros, que quedaron con otro mundo. Los trozos se abren cuando llegan.
+pub fn MapSheet.open(m: MapSheet) needs { amon.web.Host } {
+    for level in 0..MAP_WHOLE { amon.web.Host.picture_open(level + 1, map_side(level) * MAP_CHUNK, map_side(level) * MAP_CHUNK) }
+}
+
+/// Cuánto del mapa hay, de 0 a 1.
+pub fn MapSheet.ready(m: MapSheet) -> f64 {
+    let all: u32 = 0
+    let left: u32 = 0
+    for level in 0..MAP_WHOLE {
+        all += map_side(level) * map_side(level)
+        left += m.missing[level]
+    }
+    1.0 - left.to_f64() / all.to_f64()
+}
+
+priv fn MapSheet.find(m: MapSheet, level: u32, cx: u32, cz: u32) -> Option<u64> {
+    for i in 0..m.tiles.len() { if m.tiles[i].level == level && m.tiles[i].cx == cx && m.tiles[i].cz == cz { return .Some(i) } }
+    .None
+}
+
+/// Primer y último trozo que toca el tramo, en ese nivel.
+priv fn span_of(size: u32, level: u32, from: f64, to: f64) -> (u32, u32) {
+    let last = (map_side(level) - 1).to_f64()
+    let side = size.to_f64() / map_side(level).to_f64()
+    let half = size.to_f64() / 2.0
+    (((from + half) / side).floor().max(0.0).min(last).to_u32(), ((to + half) / side).floor().max(0.0).min(last).to_u32())
+}
+
+/// Los trozos que puede tocar un tramo de ese largo, caiga donde caiga: el nivel no puede cambiar solo por arrastrar.
+priv fn most_tiles(size: u32, level: u32, length: f64) -> u64 {
+    let all = map_side(level).to_f64()
+    ((length / (size.to_f64() / all)).ceil() + 1.0).max(1.0).min(all).to_u64()
+}
+
+/// La misma vista, agrandada hasta el borde de los trozos que toca y en un nivel que entre en las láminas que hay.
+priv fn whole_tiles(size: u32, w: MapWindow) -> MapWindow {
+    let level = std.num.min(w.level, map_levels(size) - 1)
+    while level >= MAP_WHOLE {
+        if most_tiles(size, level, w.x1 - w.x0) * most_tiles(size, level, w.z1 - w.z0) <= MAP_VIEW_TILES { break }
+        level -= 1
+    }
+    let side = size.to_f64() / map_side(level).to_f64()
+    let half = size.to_f64() / 2.0
+    let (x0, x1) = span_of(size, level, w.x0, w.x1)
+    let (z0, z1) = span_of(size, level, w.z0, w.z1)
+    // Sin llegar al borde: la vecina no se ve.
+    MapWindow { level, x0: x0.to_f64() * side - half, z0: z0.to_f64() * side - half, x1: (x1 + 1).to_f64() * side - half - 0.01, z1: (z1 + 1).to_f64() * side - half - 0.01 }
+}
+
+/// Suma a `out` lo que falta pintar.
+pub fn MapSheet.plan(m: MapSheet, mut out: Vec<Job>) {
+    let base = if m.window.is_some() { MAP_NOW } else { MAP_LATER }
+    for level in 0..MAP_WHOLE {
+        if m.missing[level] == 0 { continue }
+        let side = map_side(level)
+        let middle = (side - 1).to_f64() / 2.0
+        for i in 0..side * side {
+            if m.whole[level][i] { continue }
+            // Del medio para afuera: en el borde siempre hay mar.
+            let far = ((i % side).to_f64() - middle).abs().max(((i / side).to_f64() - middle).abs()) / side.to_f64()
+            out.push(Job { kind: JOB_MAP, level: level.to_u8(), a: (i % side).to_i32(), b: (i / side).to_i32(), priority: base + level.to_f64() * 200.0 + far })
+        }
+    }
+    let .Some(w) = m.window else { return }
+    if w.level < MAP_WHOLE || w.level >= map_levels(m.size) { return }
+    let (x0, x1) = span_of(m.size, w.level, w.x0, w.x1)
+    let (z0, z1) = span_of(m.size, w.level, w.z0, w.z1)
+    for cz in z0..=z1 {
+        for cx in x0..=x1 {
+            if m.find(w.level, cx, cz).is_some() { continue }
+            let away = (cx.to_f64() - (x0 + x1).to_f64() / 2.0).abs() + (cz.to_f64() - (z0 + z1).to_f64() / 2.0).abs()
+            out.push(Job { kind: JOB_MAP, level: w.level.to_u8(), a: cx.to_i32(), b: cz.to_i32(), priority: MAP_NOW + 100.0 + away })
+        }
+    }
+}
+
+/// ¿Se ve ahora?
+priv fn MapSheet.shows(m: MapSheet, t: MapTile) -> bool {
+    let .Some(w) = m.window else { return false }
+    let side = m.size.to_f64() / map_side(t.level).to_f64()
+    let x = t.cx.to_f64() * side - m.size.to_f64() / 2.0
+    let z = t.cz.to_f64() * side - m.size.to_f64() / 2.0
+    t.level >= MAP_WHOLE && t.level <= w.level && x < w.x1 && x + side > w.x0 && z < w.z1 && z + side > w.z0
+}
+
+/// Qué lámina le toca a un trozo nuevo: una sin usar o la que hace más que no se ve. Las del nivel que se está mirando no se
+/// tocan mientras se vean; las más gruesas que tienen abajo, sí.
+pub fn MapSheet.place(mut m: MapSheet, level: u32, cx: u32, cz: u32) -> u64 {
+    let at = m.tiles.len()
+    if m.find(level, cx, cz) is .Some(again) { at = again }
+    else if at < MAP_TILES { m.tiles.push(MapTile {}) }
+    else {
+        let sharp = if m.window is .Some(w) { w.level } else { 0 }
+        let oldest = std.u32.MAX
+        at = 0
+        for i in 0..m.tiles.len() {
+            let t = m.tiles[i]
+            if t.level == sharp && m.shows(t) { continue }
+            if t.used < oldest {
+                oldest = t.used
+                at = i
+            }
+        }
+    }
+    m.tiles[at] = MapTile { level, cx, cz, used: m.turn }
+    at
+}
+
+/// Llegó un trozo: a su lámina.
+pub fn MapSheet.receive(mut m: MapSheet, job: Job, blob: u32) needs { amon.web.Host } {
+    let level = job.level.to_u32()
+    let cx = job.a.to_u32()
+    let cz = job.b.to_u32()
+    if level < MAP_WHOLE {
+        let at = cz * map_side(level) + cx
+        if !m.whole[level][at] {
+            m.whole[level][at] = true
+            m.missing[level] -= 1
+        }
+        amon.web.Host.picture_put(level + 1, cx * MAP_CHUNK, cz * MAP_CHUNK, MAP_CHUNK, MAP_CHUNK, blob)
+        return
+    }
+    let id = MAP_WHOLE + 1 + m.place(level, cx, cz).to_u32()
+    amon.web.Host.picture_open(id, MAP_CHUNK, MAP_CHUNK)
+    amon.web.Host.picture_put(id, 0, 0, MAP_CHUNK, MAP_CHUNK, blob)
+}
+
+/// Las láminas que hay que mostrar, de abajo hacia arriba. Con el mapa cerrado, ninguna.
+pub fn MapSheet.pictures(mut m: MapSheet, mut out: Vec<MapPicture>) {
+    out.clear()
+    let .Some(w) = m.window else { return }
+    m.turn = m.turn.wrapping_add(1)
+    let half = m.size.to_f64() / 2.0
+    for level in 0..MAP_WHOLE {
+        // La gruesa tapa los huecos mientras llega la otra.
+        let needed = if level == 0 { w.level == 0 || m.missing[1] > 0 } else { w.level >= level }
+        if needed { out.push(MapPicture { id: level + 1, x: -half, z: -half, side: m.size.to_f64(), pixels: map_side(level) * MAP_CHUNK }) }
+    }
+    for level in MAP_WHOLE..=w.level {
+        for i in 0..m.tiles.len() {
+            let t = m.tiles[i]
+            if t.level != level || !m.shows(t) { continue }
+            m.tiles[i].used = m.turn
+            let side = m.size.to_f64() / map_side(level).to_f64()
+            out.push(MapPicture { id: MAP_WHOLE + 1 + i.to_u32(), x: t.cx.to_f64() * side - half, z: t.cz.to_f64() * side - half, side, pixels: MAP_CHUNK })
+        }
+    }
+}

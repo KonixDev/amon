@@ -22,7 +22,7 @@ Todo lo demás del primer pedido sigue vigente, también el orden de etapas y lo
 - **Cliente:** Three.js con WebGL2, Vite, UI en HTML/CSS sobre el canvas (Preact, sin framework pesado). El dibujo queda detrás de `client/src/render/` para poder pasar a WebGPU después sin tocar el juego.
 - **Servidor:** Bun, `Bun.serve` con WebSocket binario, `bun:sqlite` en modo WAL. Compila a un `.exe` único con `bun build --compile --target=bun-windows-x64` (probado desde la Mac: 163 MB).
 - **Escritorio:** Electron + electron-builder (NSIS). Se elige Electron y no Tauri porque trae siempre el mismo Chromium: mismo rendimiento y mismos shaders en todas las PC.
-- **Blood: no se usa.** Es pre-alfa por declaración propia, sus gráficos son WebGL2 igual que acá y no tiene servidor de juego multijugador ni ecosistema de modelos. `blood-world` **no tiene licencia**: se puede mirar como idea (todo modelado por código, ajuste automático de calidad), no copiar código ni imágenes. Se reconsidera solo si una medición muestra un cuello de CPU en la generación de terreno que los Workers no resuelvan; ahí entra como módulo WASM, y compite con Rust y AssemblyScript.
+- **Desde la etapa 3, Blood (C-1172 y C-1247).** El juego se pasó a Blood, en `blood/`, y **todo lo nuevo va solo ahí**. El TypeScript de `shared/`, `server/` y `client/` queda congelado: es la referencia de las etapas 1 y 2 y de ahí salen los casos de `blood/golden/`. Donde Blood se aparta a propósito (otro mundo, otro protocolo), su caso se reemplaza por uno propio de Blood; no se afloja ninguno por otra razón. `blood-world` **no tiene licencia**: se puede mirar como idea, no copiar código ni imágenes.
 
 ## 4. Mundo grande que carga rápido
 
@@ -103,7 +103,7 @@ Faro, estación de servicio, estación de tren, frigorífico, cantera, base de r
 Cada 40–60 minutos pasa un avión y suelta una caja con paracaídas, visible desde lejos y anunciada en el mapa de todos. Tarda en abrirse, así que se pelea por ella.
 
 ### Interfaz
-HUD mínimo (vida, sed, hambre, brújula, barra rápida, munición, recolección), inventario con arrastrar y soltar, fabricación, menú circular de construcción, mapa con cuadrícula, chat, tabla de jugadores, pantalla de muerte. Menú principal, servidores, crear partida y opciones (gráficos, sonido, sensibilidad, teclas, FOV). Todo en español, con los textos en un solo archivo para traducir.
+HUD mínimo (vida, sed, hambre, brújula, barra rápida, munición, recolección), inventario con arrastrar y soltar, fabricación, menú circular de construcción, mapa (G) con cuadrícula de 128 m —letras de oeste a este, números de norte a sur— y marcas propias, chat, tabla de jugadores, pantalla de muerte. Menú principal, servidores, crear partida y opciones (gráficos, sonido, sensibilidad, teclas, FOV). Todo en español, con los textos en un solo archivo para traducir.
 
 ## 8. Que se vea realista
 - PBR con texturas escaneadas, luz de sol con sombras en cascada, cielo físico, niebla con altura, oclusión ambiental, corrección de color de cine, antialiasing temporal, viento en la vegetación, agua con reflejo y espuma en la orilla. Clima: despejado, nublado, lluvia y niebla.
@@ -125,7 +125,20 @@ Cada una termina jugable, probada con dos clientes y en `main` antes de seguir.
 
 1. **Recorrido mínimo.** Monorepo, CI, mundo por sectores de 4 km con carga por anillos, dos jugadores que se ven moverse, juntar madera, poner una pared, disparar, morir y reaparecer. El arte puede ser provisorio; la arquitectura de los puntos 4 y 5, no.
 2. **Inventario, fabricación y construcción completos.** Mesas, planos, horno, todas las piezas, niveles, estabilidad, armario, puertas y cerraduras.
-3. **Mundo vivo.** Hambre, sed, frío, animales, guardias, monumentos, botín, reciclador, drops y guardado completo.
+3. **Mundo vivo.** Solo en Blood, por fases. Cada una es una rama y un PR; se copian mecánicas del género, nunca nombres, modelos, textos ni planos ajenos (§1).
+
+   | Fase | Qué suma | Necesita |
+   |---|---|---|
+   | A | Mapa con la G: de la semilla, con cuadrícula, lugares, marcas y el personaje | – |
+   | B | Biomas: templado, árido, tundra y nieve (`WORLDGEN_VERSION` 2). El mundo cambia esta única vez y ya reserva lugar para cuevas y puesto de intercambio | – |
+   | C | Guardias en los lugares: ven, oyen, se cubren y rodean | – |
+   | D | Tarjetas verde, azul y roja, puertas con pasos para hacer entre varios y botín militar | A |
+   | E | Equipo: invitar, verse en el mapa y en pantalla | A |
+   | F | Animales | B, C |
+   | G | Cuevas chicas y grandes | B |
+   | H | Eventos: drop, caja con traba y refuerzos | C, D |
+   | I | Supervivencia: hambre, sed, frío y calor según el bioma | B |
+   | J | Puesto de intercambio, encargos y cantera a combustible | D, H |
 4. **Que parezca real.** Arte, luz, clima, sonido, íconos, menú, lista de servidores, opciones y rendimiento.
 5. **Instalar y jugar por internet.** Instalador de Windows, servidor `.exe`, 20 jugadores simulados y, con esos números, dónde alojar el servidor público y el directorio.
 

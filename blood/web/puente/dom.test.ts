@@ -18,7 +18,7 @@ afterAll(() => {
 
 type Node = string | {
   tag?: (typeof TAGS)[number]; key?: number; attrs?: Partial<Record<(typeof ATTRS)[number], string>>; style?: Partial<Record<(typeof STYLES)[number], string>>
-  on?: [number, number][]; spot?: number; zone?: boolean; value?: [string, number]; focus?: number; in?: Node[]
+  on?: [number, number][]; spot?: number; zone?: boolean; value?: [string, number]; focus?: number; picture?: number; in?: Node[]
 }
 const u32 = (n: number): number[] => [n & 255, (n >> 8) & 255, (n >> 16) & 255, n >>> 24]
 const text = (s: string): number[] => {
@@ -36,6 +36,7 @@ function encode(node: Node): number[] {
   for (const child of node.in ?? []) body.push(...encode(child))
   if (node.value) body.push(8, ...u32(node.value[1]), ...text(node.value[0]))
   if (node.focus !== undefined) body.push(9, ...u32(node.focus))
+  if (node.picture !== undefined) body.push(10, ...u32(node.picture))
   return [1, ...u32(body.length + 5), ...body]
 }
 const tree = (...nodes: Node[]): Uint8Array => Uint8Array.from([1, 2, ...nodes.flatMap(encode)])
@@ -50,7 +51,7 @@ beforeEach(() => {
 })
 const elements = (): FakeElement[] => [...walk(root)]
 const event = (type: string, target: FakeElement, more: Partial<FakeEvent> = {}): FakeEvent => ({
-  type, target, currentTarget: root, clientX: 1, clientY: 2, button: 0, shiftKey: false, key: '', isComposing: false, relatedTarget: null,
+  type, target, currentTarget: root, clientX: 1, clientY: 2, button: 0, buttons: 1, shiftKey: false, key: '', isComposing: false, relatedTarget: null, deltaY: 0, deltaMode: 0,
   preventDefault: () => {}, stopPropagation: () => {}, ...more,
 })
 const fire = (type: string, target: FakeElement, more?: Partial<FakeEvent>): void => { for (const run of root.listeners.get(type) ?? []) run(event(type, target, more)) }
@@ -118,6 +119,36 @@ describe('aplicar', () => {
     expect([writes, current]).toEqual([0, '12ab'])
     view.apply(tree({ tag: 'input', value: ['12a', 1], attrs: { title: 'otra cosa' } }))
     expect([writes, current]).toEqual([1, '12a'])
+  })
+
+  test('una lámina es siempre el mismo canvas, también si el elemento se fue y volvió', () => {
+    view.apply(tree({ picture: 3 }))
+    const canvas = view.picture(3) as unknown as FakeElement
+    expect(elements()[0]!.childNodes[0]).toBe(canvas)
+    const box = elements()[0]!
+    box.replaceChildren = () => { throw new Error('ya estaba puesta') }
+    view.apply(tree({ picture: 3, attrs: { title: 'otra cosa' } }))
+    view.apply(tree())
+    view.apply(tree({ tag: 'p', picture: 3 }))
+    expect(elements()[0]!.childNodes[0]).toBe(canvas)
+  })
+
+  test('la rueda llega en píxeles, con el lugar, y no agranda la página', () => {
+    view.apply(tree({ on: [[On.Wheel, 9]] }, 'x'))
+    let stopped = 0
+    const wheel = (deltaY: number, deltaMode: number): void => { fire('wheel', elements()[0]!, { deltaY, deltaMode, preventDefault: () => { stopped++ } }) }
+    wheel(-120, 0)
+    wheel(3, 1)
+    expect(sent.map(([, , value]) => new DataView((value as Uint8Array).buffer).getInt32(0, true))).toEqual([-120, 120])
+    expect([stopped, sent[0]![0], sent[0]![1], ...sent[0]!.slice(3)]).toEqual([2, 9, On.Wheel, 1, 2])
+  })
+
+  test('soltar afuera de la ventana corta el arrastre al volver', () => {
+    view.apply(tree({ on: [[On.Grab, 4]] }))
+    fire('pointerdown', elements()[0]!)
+    listeners.get('pointermove')!(event('pointermove', elements()[0]!, { buttons: 0 }))
+    listeners.get('pointermove')!(event('pointermove', elements()[0]!, { buttons: 0 }))
+    expect(sent.map(([, kind]) => kind)).toEqual([On.Grab, On.Cancel])
   })
 
   test('el foco: al aparecer y con cada revisión, no en cada pasada', () => {

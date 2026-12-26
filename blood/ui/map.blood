@@ -1,0 +1,471 @@
+/// El mapa que se abre con la G: la cuadrícula, el acercamiento, las marcas propias y lo que se dibuja encima. Las láminas las
+/// pinta el Worker (`amon.world.MapSheet`) y las pone el puente; acá se decide dónde va cada cosa. Nunca muestra a otra gente.
+///
+/// En pantalla todo son píxeles de la página; en el mundo, metros. El norte es -z y va arriba.
+namespace amon.ui
+
+/// Lado de una celda.
+pub const CELL_METRES: f64 = 128.0
+pub const MAX_MARKS: u64 = 5
+/// Delante de `servidor.semilla.tamaño`, en `localStorage`.
+pub const MARKS_KEY: str = "amon.map."
+/// Píxeles por metro, lo más cerca que se puede mirar.
+const CLOSEST: f64 = 2.0
+/// Al centrar en uno desde lejos; en un mundo chico, lo bastante cerca como para que cualquier orilla llegue al medio.
+const CENTER_SCALE: f64 = 0.55
+/// Cuánto acerca un píxel de rueda, y lo más que cuenta un golpe.
+const WHEEL_RATE: f64 = 0.0016
+const WHEEL_MOST: f64 = 240.0
+/// A cuántos píxeles de una marca el clic derecho la saca en vez de poner otra.
+const MARK_REACH: f64 = 15.0
+/// Desde este lado en píxeles, cada celda lleva su nombre y las reglas de los bordes sobran.
+const NAMED_CELL: f64 = 96.0
+/// Lo más juntas que pueden ir las letras de la regla.
+const RULE_GAP: f64 = 25.0
+
+// ——— Cuadrícula ———
+
+/// Celdas por lado.
+pub fn cells_of(size: u32) -> u32 { (size.to_f64() / CELL_METRES).to_u32() }
+
+/// Columna (con x) o fila (con z). En el borde y afuera, la última que hay.
+pub fn cell_index(size: u32, v: f64) -> u32 {
+    let last = cells_of(size).to_f64() - 1.0
+    // Así un número que no es número también cae en la primera.
+    let at = ((v + size.to_f64() / 2.0) / CELL_METRES).floor()
+    if !(at > 0.0) { 0 } else if at > last { last.to_u32() } else { at.to_u32() }
+}
+
+/// A, B… Z, AA, AB…
+pub fn column_name(index: u32) -> str {
+    let out = ""
+    if index >= 26 { std.text.push_byte(mut out, 'A' + (index / 26 - 1).to_u8() % 26) }
+    std.text.push_byte(mut out, 'A' + (index % 26).to_u8())
+    out
+}
+
+/// «K14»: la columna de oeste a este y la fila de norte a sur, desde la 1.
+pub fn cell_name(size: u32, x: f64, z: f64) -> str { "${column_name(cell_index(size, x))}${cell_index(size, z) + 1}" }
+
+// ——— Lo que se mira ———
+
+/// Un cuadrado del mundo ya pintado: ver `amon.world.MapPicture`.
+@derive(Copy, Eq)
+pub struct MapPicture { pub id: u32, pub x: f64, pub z: f64, pub side: f64, pub pixels: u32 }
+@derive(Copy, Eq)
+pub struct MapSite { pub kind: u8, pub x: f64, pub z: f64, pub radius: f64 }
+
+/// Lo que el juego sabe del mapa.
+pub struct MapState {
+    /// Lado del mundo; 0 = todavía no hay.
+    pub size: u32 = 0
+    pub sites: Vec<MapSite> = []
+    /// Con el mapa abierto, de abajo hacia arriba.
+    pub pictures: Vec<MapPicture> = []
+    /// Cuánto está pintado, de 0 a 1.
+    pub ready: f64 = 0.0
+}
+
+/// La ventana al mapa: qué punto del mundo está en el medio y cuántos píxeles ocupa un metro.
+@derive(Copy, Eq)
+pub struct MapView {
+    pub x: f64 = 0.0
+    pub z: f64 = 0.0
+    /// 0 = nunca se abrió: arranca con el mundo entero.
+    pub scale: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    /// Esquina de arriba a la izquierda, en la página.
+    pub left: f64 = 0.0
+    pub top: f64 = 0.0
+    /// Va con el personaje hasta que se arrastra.
+    pub follow: bool = false
+}
+
+pub fn MapView.to_screen(v: MapView, x: f64, z: f64) -> (f64, f64) { ((x - v.x) * v.scale + v.width / 2.0, (z - v.z) * v.scale + v.height / 2.0) }
+pub fn MapView.to_world(v: MapView, px: f64, py: f64) -> (f64, f64) { ((px - v.width / 2.0) / v.scale + v.x, (py - v.height / 2.0) / v.scale + v.z) }
+
+/// Todo el mundo de una mirada, sin que las reglas tapen el borde.
+priv fn fit_scale(v: MapView, size: u32) -> f64 { (v.width.min(v.height) * 0.93) / size.to_f64() }
+
+/// Lo menos que hay que acercar para que cualquier orilla pueda ir al medio.
+priv fn center_scale(v: MapView, size: u32) -> f64 { v.scale.max(fit_scale(v, size) * 1.5) }
+
+/// Ni más lejos que el mundo entero, ni más cerca que lo que tiene detalle, ni perdido en el mar de afuera.
+priv fn settled_view(v: MapView, size: u32) -> MapView {
+    let far = fit_scale(v, size)
+    let scale = if v.scale > 0.0 { v.scale.max(far).min(CLOSEST.max(far * 1.5)) } else { far }
+    // De lejos queda centrado; de cerca, cualquier lugar del mundo puede ir al medio, también una orilla.
+    let free = size.to_f64() * 0.5 * ((scale / far - 1.0) * 2.0).max(0.0).min(1.0)
+    MapView { scale, x: v.x.max(-free).min(free), z: v.z.max(-free).min(free), ..v }
+}
+
+/// Acerca `times` veces sin que se mueva lo que está abajo de (px, py).
+priv fn zoomed_view(v: MapView, size: u32, times: f64, px: f64, py: f64) -> MapView {
+    let far = fit_scale(v, size)
+    let scale = (v.scale * times).max(far).min(CLOSEST.max(far * 1.5))
+    let (x, z) = v.to_world(px, py)
+    settled_view(MapView { scale, x: x - (px - v.width / 2.0) / scale, z: z - (py - v.height / 2.0) / scale, ..v }, size)
+}
+
+/// Dónde va en una página de ese tamaño: casi toda, con un marco parejo.
+priv fn placed_view(v: MapView, page_width: f64, page_height: f64) -> MapView {
+    let gap = if page_width < 640.0 { 0.0 } else { (page_width.min(page_height) * 0.028).floor() }
+    MapView { left: gap, top: gap, width: (page_width - gap * 2.0).max(1.0), height: (page_height - gap * 2.0).max(1.0), ..v }
+}
+
+// ——— Marcas ———
+
+@derive(Copy, Eq)
+pub struct MapPoint { pub x: f64, pub z: f64 }
+
+/// Lo que la persona anotó en un mundo: se guarda en esta PC, por servidor, semilla y tamaño.
+@derive(Eq)
+pub struct MapNotes {
+    pub marks: Vec<MapPoint> = []
+    pub death: Option<MapPoint> = .None
+}
+
+/// `m x z` y `d x z`, separados por comas y en metros enteros.
+pub fn MapNotes.to_text(n: MapNotes) -> str {
+    let parts: Vec<str> = []
+    for m in n.marks { parts.push("m ${whole(m.x)} ${whole(m.z)}") }
+    if n.death is .Some(d) { parts.push("d ${whole(d.x)} ${whole(d.z)}") }
+    std.text.join(parts, ",")
+}
+
+/// Lo que no se entiende o cae afuera del mundo no cuenta.
+pub fn read_notes(text: str, size: u32) -> MapNotes {
+    let n = MapNotes {}
+    let half = size.to_f64() / 2.0
+    for part in text.split(",") {
+        let words = part.split(" ")
+        if words.len() != 3 { continue }
+        let x = std.num.parse_f64(words[1]) ?? std.f64.NAN
+        let z = std.num.parse_f64(words[2]) ?? std.f64.NAN
+        if !(x.abs() <= half && z.abs() <= half) { continue }
+        if words[0] == "m" && n.marks.len() < MAX_MARKS { n.marks.push(MapPoint { x, z }) }
+        if words[0] == "d" { n.death = .Some(MapPoint { x, z }) }
+    }
+    n
+}
+
+// ——— Lo que hace la persona ———
+
+/// Una vez por cuadro: el tamaño de la ventana y, si lo sigue, dónde está el personaje.
+pub fn Ui.update_map(mut u: Ui, s: UiState) {
+    if s.panel != .Map || s.map.size == 0 {
+        u.view.map_drag = .None
+        return
+    }
+    let v = placed_view(u.view.map, u.view.page_width, u.view.page_height)
+    if v.follow {
+        v.x = s.at.x
+        v.z = s.at.z
+        // La ventana pudo crecer: que siga alcanzando para tenerlo en el medio.
+        v.scale = center_scale(v, s.map.size)
+    }
+    u.view.map = settled_view(v, s.map.size)
+}
+
+/// El rumbo y la hora no importan: solo cuenta dónde murió.
+pub fn Ui.note_death(mut u: Ui, s: UiState) {
+    if s.screen != .Game { return }
+    let dead = s.death.is_some()
+    if dead && !u.view.map_dead {
+        u.view.notes.death = .Some(MapPoint { x: s.at.x, z: s.at.z })
+        u.commands.push(.SaveNotes)
+    }
+    u.view.map_dead = dead
+}
+
+/// `x` e `y` son de la página.
+pub fn Ui.map_event(mut u: Ui, s: UiState, what: u32, kind: u8, value: [u8], x: f64, y: f64, now: f64) {
+    if s.panel != .Map || s.map.size == 0 || !(x.is_finite() && y.is_finite()) { return }
+    u.update_map(s)
+    let v = u.view.map
+    let px = x - v.left
+    let py = y - v.top
+    if what == Act.MAP_CENTER {
+        u.view.map = settled_view(MapView { x: s.at.x, z: s.at.z, scale: center_scale(v, s.map.size).max(CENTER_SCALE), follow: true, ..v }, s.map.size)
+        return
+    }
+    match kind {
+        On.GRAB => {
+            if value.len() > 0 && value[0] == 0 { u.view.map_drag = .Some((x, y)) }
+            if value.len() > 0 && value[0] == 2 { u.toggle_mark(s, px, py, now) }
+        }
+        On.MOVE => {
+            let .Some(from) = u.view.map_drag else { return }
+            u.view.map_drag = .Some((x, y))
+            if x == from.0 && y == from.1 { return }
+            u.view.map = settled_view(MapView { x: v.x - (x - from.0) / v.scale, z: v.z - (y - from.1) / v.scale, follow: false, ..v }, s.map.size)
+        }
+        On.WHEEL => {
+            let dy = u32_at(value, 0).to_i32().to_f64().max(-WHEEL_MOST).min(WHEEL_MOST)
+            let times = (-dy * WHEEL_RATE).exp()
+            // Hacia el cursor, también si lo venía siguiendo: deja de seguirlo.
+            let next = zoomed_view(v, s.map.size, times, px, py)
+            if next.scale != v.scale { u.view.map = MapView { follow: false, ..next } }
+        }
+        On.CLICK => {}
+        _ => { u.view.map_drag = .None }
+    }
+}
+
+priv fn Ui.toggle_mark(mut u: Ui, s: UiState, px: f64, py: f64, now: f64) {
+    let v = u.view.map
+    let near: Option<u64> = .None
+    let best = MARK_REACH
+    for i in 0..u.view.notes.marks.len() {
+        let (mx, my) = v.to_screen(u.view.notes.marks[i].x, u.view.notes.marks[i].z)
+        let d = (mx - px).hypot(my - py)
+        if d <= best {
+            best = d
+            near = .Some(i)
+        }
+    }
+    if near is .Some(i) {
+        let _ = u.view.notes.marks.try_remove(i)
+        u.commands.push(.SaveNotes)
+        return
+    }
+    let (x, z) = v.to_world(px, py)
+    let half = s.map.size.to_f64() / 2.0
+    if x.abs() > half || z.abs() > half { return }
+    if u.view.notes.marks.len() >= MAX_MARKS {
+        u.view.map_full_until = now + 3000.0
+        return
+    }
+    // En metros enteros, como se guarda.
+    u.view.notes.marks.push(MapPoint { x: (x + 0.5).floor(), z: (z + 0.5).floor() })
+    u.commands.push(.SaveNotes)
+}
+
+/// Qué parte del mundo se ve, en metros (x0, z0, x1, z1), y cuántos píxeles de la página ocupa un metro.
+pub fn Ui.map_window(u: Ui) -> (f64, f64, f64, f64, f64) {
+    let v = u.view.map
+    let (x0, z0) = v.to_world(0.0, 0.0)
+    let (x1, z1) = v.to_world(v.width, v.height)
+    (x0, z0, x1, z1, v.scale)
+}
+
+// ——— Dibujo ———
+
+priv fn px(v: f64) -> str { "${number_text(v)}px" }
+priv fn place(mut d: Dom, x: f64, y: f64) { d.style("transform", "translate(${px(x)},${px(y)})") }
+
+priv fn draw_map(mut d: Dom, view: ViewState, s: UiState, now: f64) {
+    let v = view.map
+    d.open_key("section", "atlas", 60)
+    d.attr("role", "dialog")
+    d.attr("aria-label", WorldMapText.TITLE)
+    d.style("left", px(v.left))
+    d.style("top", px(v.top))
+    d.style("width", px(v.width))
+    d.style("height", px(v.height))
+    d.open_key("div", "atlas-view", 1)
+    d.on(On.GRAB, act(Act.MAP, 0))
+    d.on(On.WHEEL, act(Act.MAP, 0))
+    if v.scale > 0.0 && s.map.size > 0 {
+        // Lo que está quieto en el mundo va adentro de algo que se corre entero: al arrastrar cambia un solo elemento.
+        d.open_key("div", "atlas-move", 1)
+        place(mut d, v.width / 2.0 - v.x * v.scale, v.height / 2.0 - v.z * v.scale)
+        for p in s.map.pictures {
+            d.open_key("div", "atlas-picture", p.id)
+            d.style("transform", "translate(${px(p.x * v.scale)},${px(p.z * v.scale)}) scale(${std.text.fmt_f64_fixed(p.side * v.scale / p.pixels.to_f64(), 6)})")
+            d.picture(p.id)
+            d.close()
+        }
+        d.close()
+        draw_cells(mut d, v, s)
+        d.open_key("div", "atlas-move", 2)
+        place(mut d, v.width / 2.0 - v.x * v.scale, v.height / 2.0 - v.z * v.scale)
+        draw_places(mut d, view, s)
+        d.close()
+        draw_me(mut d, v, s)
+        draw_rules(mut d, v, s)
+    }
+    d.close()
+    draw_map_foot(mut d, view, s, now)
+    d.close()
+}
+
+/// Primera y última celda que se ven en un eje. `middle` = lo que está en el centro; `length` = píxeles.
+priv fn cells_seen(size: u32, middle: f64, length: f64, scale: f64) -> (u32, u32) {
+    (cell_index(size, middle - length / scale / 2.0), cell_index(size, middle + length / scale / 2.0))
+}
+
+/// Las líneas, solo sobre el mundo y solo donde se ven; los nombres, en la esquina de cada celda si entran.
+priv fn draw_cells(mut d: Dom, v: MapView, s: UiState) {
+    let half = s.map.size.to_f64() / 2.0
+    let (x0, y0) = v.to_screen(-half, -half)
+    let (x1, y1) = v.to_screen(half, half)
+    let left = x0.max(0.0)
+    let top = y0.max(0.0)
+    let cell = CELL_METRES * v.scale
+    d.open_key("div", if cell < 40.0 { "atlas-grid thin" } else { "atlas-grid" }, 3)
+    d.style("left", px(left))
+    d.style("top", px(top))
+    d.style("width", px((x1.min(v.width) - left).max(0.0)))
+    d.style("height", px((y1.min(v.height) - top).max(0.0)))
+    d.style("--v", px(cell))
+    d.style("--x", px(x0 - left))
+    d.style("--y", px(y0 - top))
+    d.close()
+    if cell < NAMED_CELL { return }
+    let (cx0, cx1) = cells_seen(s.map.size, v.x, v.width, v.scale)
+    let (cz0, cz1) = cells_seen(s.map.size, v.z, v.height, v.scale)
+    let own = (cell_index(s.map.size, s.at.x), cell_index(s.map.size, s.at.z))
+    d.open_key("div", "atlas-move atlas-cells", 4)
+    place(mut d, x0, y0)
+    for cz in cz0..=cz1 {
+        for cx in cx0..=cx1 {
+            d.open_key("span", if cx == own.0 && cz == own.1 { "own" } else { "" }, cz * 256 + cx + 1)
+            place(mut d, cx.to_f64() * cell, cz.to_f64() * cell)
+            d.text("${column_name(cx)}${cz + 1}")
+            d.close()
+        }
+    }
+    d.close()
+}
+
+/// Letras arriba y números a la izquierda, pegados al borde de la ventana: se leen esté donde esté el mapa.
+priv fn draw_rules(mut d: Dom, v: MapView, s: UiState) {
+    let cell = CELL_METRES * v.scale
+    if cell >= NAMED_CELL { return }
+    // De a 1, 2, 4… para que no se pisen.
+    let every: u32 = 1
+    while cell * every.to_f64() < RULE_GAP { every *= 2 }
+    let half = s.map.size.to_f64() / 2.0
+    for down in 0u32..2 {
+        let middle = if down == 0 { v.x } else { v.z }
+        let length = if down == 0 { v.width } else { v.height }
+        let own = cell_index(s.map.size, if down == 0 { s.at.x } else { s.at.z })
+        let (from, to) = cells_seen(s.map.size, middle, length, v.scale)
+        d.open_key("div", if down == 0 { "atlas-rule" } else { "atlas-rule down" }, 6 + down)
+        for i in from..=to {
+            // La propia siempre está; las que le quedarían encima, no.
+            let close = if i > own { i - own } else { own - i }
+            if i != own && (i % every != 0 || close.to_f64() * cell < RULE_GAP * 0.8) { continue }
+            let at = ((i.to_f64() + 0.5) * CELL_METRES - half - middle) * v.scale + length / 2.0
+            if at < 12.0 || at > length - 12.0 { continue }
+            d.open_key("span", if i == own { "own" } else { "" }, i + 1)
+            if down == 0 { place(mut d, at, 0.0) } else { place(mut d, 0.0, at) }
+            d.text(if down == 0 { column_name(i) } else { "${i + 1}" })
+            d.close()
+        }
+        d.close()
+    }
+}
+
+/// Un cartel ya puesto, para que otro no caiga encima.
+@derive(Copy)
+priv struct Label { x: f64, y: f64, half: f64 }
+
+/// Los lugares grandes se nombran primero.
+const SITE_ORDER: [u8; 6] = [
+    amon.worldgen.SiteKind.RADAR_BASE, amon.worldgen.SiteKind.MEAT_PLANT, amon.worldgen.SiteKind.QUARRY,
+    amon.worldgen.SiteKind.RAIL_STATION, amon.worldgen.SiteKind.LIGHTHOUSE, amon.worldgen.SiteKind.FUEL_STOP,
+]
+priv fn site_rank(kind: u8) -> u64 {
+    for i in 0u64..6 { if SITE_ORDER[i] == kind { return i } }
+    6
+}
+
+/// Nombres de los lugares, bolsas de dormir, la última muerte y las marcas. Las posiciones son de mundo por escala.
+priv fn draw_places(mut d: Dom, view: ViewState, s: UiState) {
+    let v = view.map
+    // Un `em` de la interfaz: el mismo `clamp` de la hoja de estilos.
+    let em = (view.page_height * 0.0195).max(14.0).min(27.0)
+    let taken: Vec<Label> = []
+    for rank in 0u64..=6 {
+        for i in 0..s.map.sites.len() {
+            let site = s.map.sites[i]
+            if site_rank(site.kind) != rank { continue }
+            let name = MapText.site(site.kind)
+            if name.is_empty() { continue }
+            let label = Label { x: site.x * v.scale, y: site.z * v.scale + site.radius * v.scale * 0.8 + em * 0.6, half: amon.protocol.utf16_len(name).to_f64() * em * 0.235 + 4.0 }
+            let free = true
+            for t in taken { if (t.x - label.x).abs() < t.half + label.half && (t.y - label.y).abs() < em * 1.05 { free = false } }
+            if free { taken.push(label) }
+            d.open_key("div", if free { "atlas-site" } else { "atlas-site quiet" }, 1000 + i.to_u32())
+            place(mut d, label.x, if free { label.y } else { site.z * v.scale })
+            if free { d.leaf("span", "", name) } else { d.attr("title", name) }
+            d.close()
+        }
+    }
+    for i in 0..s.stash.beds.len() {
+        let bed = s.stash.beds[i]
+        d.open_key("div", "atlas-bed", 2000 + i.to_u32())
+        place(mut d, bed.pos.x * v.scale, bed.pos.z * v.scale)
+        d.attr("title", WorldMapText.bed(i + 1))
+        d.open("img", "")
+        d.attr("src", icon_path(amon.protocol.ItemId.SLEEPING_BAG))
+        d.attr("alt", WorldMapText.bed(i + 1))
+        d.attr("draggable", "false")
+        d.close()
+        d.close()
+    }
+    if view.notes.death is .Some(at) {
+        d.open_key("div", "atlas-death", 3000)
+        place(mut d, at.x * v.scale, at.z * v.scale)
+        d.leaf("i", "", "")
+        d.leaf("span", "", WorldMapText.DEATH)
+        d.close()
+    }
+    for i in 0..view.notes.marks.len() {
+        let m = view.notes.marks[i]
+        d.open_key("div", "atlas-mark", 4000 + i.to_u32())
+        place(mut d, m.x * v.scale, m.z * v.scale)
+        draw_pin(mut d, i)
+        d.close()
+    }
+}
+
+/// El rombo de una marca: igual en el mapa y en la brújula.
+priv fn draw_pin(mut d: Dom, i: u64) {
+    d.open("b", "pin pin-${i + 1}")
+    d.leaf("u", "", "${i + 1}")
+    d.close()
+}
+
+priv fn draw_me(mut d: Dom, v: MapView, s: UiState) {
+    let (x, y) = v.to_screen(s.at.x, s.at.z)
+    d.open_key("div", "atlas-me", 5)
+    place(mut d, x, y)
+    d.open("i", "")
+    // `yaw` crece hacia la izquierda y en 0 mira al norte.
+    d.style("transform", "rotate(${number_text(-s.yaw)}rad)")
+    d.close()
+    d.close()
+}
+
+priv fn draw_map_foot(mut d: Dom, view: ViewState, s: UiState, now: f64) {
+    d.open_key("div", "atlas-here", 2)
+    d.leaf("strong", "", if s.map.size > 0 { cell_name(s.map.size, s.at.x, s.at.z) } else { "" })
+    d.open("p", "")
+    d.attr("role", "status")
+    if now < view.map_full_until { d.text(WorldMapText.FULL) }
+    else if s.map.ready < 1.0 { d.text(WorldMapText.drawing(s.map.ready)) }
+    else { d.text(WorldMapText.help(view.key(Key.MAP))) }
+    d.close()
+    d.close()
+    open_button(mut d, if view.map.follow { "atlas-center on" } else { "atlas-center" }, 3, act(Act.MAP_CENTER, 0))
+    d.text(WorldMapText.CENTER)
+    d.close()
+}
+
+/// La celda propia abajo de la brújula, y las marcas en su rumbo.
+priv fn draw_compass_marks(mut d: Dom, view: ViewState, s: UiState, heading: f64) {
+    for i in 0..view.notes.marks.len() {
+        let m = view.notes.marks[i]
+        let bearing = std.f64.atan2(m.x - s.at.x, s.at.z - m.z) * (180.0 / std.f64.PI)
+        let turn = (bearing - heading + 900.0).rem_euclid(360.0) - 180.0
+        if turn.abs() > 60.0 { continue }
+        d.open_key("em", "", 100 + i.to_u32())
+        d.style("transform", "translateX(${px(turn * COMPASS_SCALE)})")
+        draw_pin(mut d, i)
+        d.close()
+    }
+}

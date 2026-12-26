@@ -13,11 +13,11 @@ export const ATTRS = [
   'aria-label', 'aria-labelledby', 'aria-hidden', 'id', 'name', 'placeholder', 'maxlength', 'inputmode', 'autocomplete',
   'spellcheck', 'autofocus', 'value', 'min', 'max', 'step',
 ] as const
-export const STYLES = ['transform', 'left', 'top', 'opacity', 'animation-duration', '--v'] as const
+export const STYLES = ['transform', 'left', 'top', 'opacity', 'animation-duration', '--v', 'width', 'height', '--x', '--y'] as const
 const VERSION = 1
 
 export const On = {
-  Click: 1, Input: 2, Change: 3, Submit: 4, Enter: 5, Back: 6, Press: 7, Grab: 8, Move: 9, Release: 10, Cancel: 11,
+  Click: 1, Input: 2, Change: 3, Submit: 4, Enter: 5, Back: 6, Press: 7, Grab: 8, Move: 9, Release: 10, Cancel: 11, Wheel: 12,
 } as const
 const NO_SPOT = 0xffffffff
 
@@ -41,6 +41,7 @@ interface ElementNode {
   zone: boolean
   value: { rev: number; text: string } | null
   focus: number | null
+  picture: number | null
   children: DomNode[]
 }
 type DomNode = TextNode | ElementNode
@@ -60,6 +61,7 @@ export class DomView {
   private old = NOTHING
   private children: DomNode[] = []
   private readonly known = new WeakMap<Element, ElementNode>()
+  private readonly pictures = new Map<number, HTMLCanvasElement>()
   private readonly decoder = new TextDecoder()
   private readonly encoder = new TextEncoder()
   /** Elementos que piden el foco en esta pasada: se les da cuando ya está todo en su lugar. */
@@ -148,7 +150,7 @@ export class DomView {
     const node = was?.node ?? document.createElement(name)
     const element: ElementNode = {
       is: 'element', tag, key, node, at: place, size, attrs: new Map(), styles: new Map(), handlers: new Map(), spot: null, zone: false,
-      value: null, focus: null, children: [],
+      value: null, focus: null, picture: null, children: [],
     }
     this.known.set(node, element)
     const end = at + size
@@ -170,7 +172,16 @@ export class DomView {
     const [from, to] = inside[0] ?? [end, end]
     element.children = this.patchChildren(node, was?.children ?? [], from, to, at, was ? before + was.at : 0)
     this.writeField(element, was)
+    // Quien muestra una lámina no tiene hijos: adentro va solo ella.
+    if (element.picture !== null && element.picture !== was?.picture) node.replaceChildren(this.picture(element.picture))
     return element
+  }
+
+  /** La lámina de ese número, siempre la misma; la primera vez, vacía. */
+  picture(id: number): HTMLCanvasElement {
+    let found = this.pictures.get(id)
+    if (!found) this.pictures.set(id, found = document.createElement('canvas'))
+    return found
   }
 
   /** Lee algo propio del elemento; devuelve dónde sigue. */
@@ -188,6 +199,7 @@ export class DomView {
         element.value = { rev: this.view.getUint32(at + 1, true), text: this.text(at + 5) }
         return at + 9 + this.view.getUint32(at + 5, true)
       case 9: element.focus = this.view.getUint32(at + 1, true); return at + 5
+      case 10: element.picture = this.view.getUint32(at + 1, true); return at + 5
       default: throw new Error(`árbol de interfaz roto: ${op}`)
     }
   }
@@ -257,6 +269,16 @@ export class DomView {
       e.stopPropagation()
       this.send(handler, On.Enter, NOTHING, 0, 0)
     })
+    root.addEventListener('wheel', (e) => {
+      const handler = this.handler(e.target, On.Wheel)
+      if (handler === null) return
+      // Si no, pellizcar en un trackpad agranda la página entera.
+      e.preventDefault()
+      const value = new Uint8Array(4)
+      // En píxeles, aunque el navegador cuente en renglones o en páginas.
+      new DataView(value.buffer).setInt32(0, Math.round(e.deltaY * (e.deltaMode === 0 ? 1 : e.deltaMode === 1 ? 40 : 800)), true)
+      this.send(handler, On.Wheel, value, e.clientX, e.clientY)
+    }, { passive: false })
     root.addEventListener('contextmenu', (e) => { if (this.handler(e.target, On.Grab) !== null) e.preventDefault() })
     root.addEventListener('pointerdown', (e) => { this.down(e) })
     root.addEventListener('pointerout', (e) => {
@@ -267,7 +289,10 @@ export class DomView {
     })
     // En la ventana: se suelta en cualquier lado. Vale desde el momento de apretar, sin esperar a ningún cuadro.
     window.addEventListener('pointermove', (e) => {
-      if (this.pressed?.grab) this.send(this.pressed.handler, On.Move, this.below(e), e.clientX, e.clientY)
+      if (!this.pressed?.grab) return
+      // Soltaron afuera de la ventana y nadie avisó.
+      if (e.buttons === 0) this.up(On.Cancel, e)
+      else this.send(this.pressed.handler, On.Move, this.below(e), e.clientX, e.clientY)
     })
     window.addEventListener('pointerup', (e) => { this.up(On.Release, e) })
     window.addEventListener('pointercancel', (e) => { this.up(On.Cancel, e) })

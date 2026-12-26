@@ -1,8 +1,8 @@
 /** Un DOM mínimo en memoria, lo justo para que Preact y `dom.ts` pongan sus elementos y compararlos sin navegador. */
 type Listener = (event: FakeEvent) => void
 export interface FakeEvent {
-  type: string; target: FakeElement; currentTarget: FakeNode; clientX: number; clientY: number; button: number; shiftKey: boolean
-  key: string; isComposing: boolean; relatedTarget: null; preventDefault(): void; stopPropagation(): void
+  type: string; target: FakeElement; currentTarget: FakeNode; clientX: number; clientY: number; button: number; buttons: number; shiftKey: boolean
+  key: string; isComposing: boolean; relatedTarget: null; deltaY: number; deltaMode: number; preventDefault(): void; stopPropagation(): void
 }
 
 const HANDLERS = ['click', 'input', 'change', 'submit', 'keydown', 'pointerdown', 'pointerup', 'pointerleave', 'pointercancel', 'contextmenu']
@@ -27,6 +27,10 @@ export class FakeNode {
   removeChild(child: FakeNode): FakeNode {
     child.remove()
     return child
+  }
+  replaceChildren(...children: FakeNode[]): void {
+    for (const old of [...this.childNodes]) old.remove()
+    for (const child of children) this.appendChild(child)
   }
   remove(): void {
     if (this.parentNode) this.parentNode.childNodes.splice(this.parentNode.childNodes.indexOf(this), 1)
@@ -90,7 +94,7 @@ export function installFakeDom(): void {
 export function dispatch(target: FakeElement, type: string): void {
   let stopped = false
   const event: FakeEvent = {
-    type, target, currentTarget: target, clientX: 0, clientY: 0, button: 0, shiftKey: false, key: '', isComposing: false, relatedTarget: null,
+    type, target, currentTarget: target, clientX: 0, clientY: 0, button: 0, buttons: 0, shiftKey: false, key: '', isComposing: false, relatedTarget: null, deltaY: 0, deltaMode: 0,
     preventDefault: () => {}, stopPropagation: () => { stopped = true },
   }
   for (let node: FakeNode | null = target; node && !stopped; node = node.parentNode) {

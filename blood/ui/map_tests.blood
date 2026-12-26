@@ -1,0 +1,215 @@
+/// El mapa: cuadrícula, acercamiento, marcas y lo que se dibuja.
+namespace amon.ui
+
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() < 1e-6 }
+
+/// Jugando en un mundo de 4 km con el mapa abierto, parado en (300, -700).
+priv fn with_map() -> (Ui, UiState) {
+    let s = playing()
+    s.locked = false
+    s.panel = .Map
+    s.at = amon.protocol.Vec3 { x: 300.0, y: 5.0, z: -700.0 }
+    s.map = MapState { size: 4096, ready: 1.0 }
+    s.map.sites = [MapSite { kind: amon.worldgen.SiteKind.LIGHTHOUSE, x: 900.0, z: 900.0, radius: 22.0 }, MapSite { kind: amon.worldgen.SiteKind.RADAR_BASE, x: -800.0, z: 0.0, radius: 65.0 }]
+    s.map.pictures = [MapPicture { id: 1, x: -2048.0, z: -2048.0, side: 4096.0, pixels: 1024 }]
+    let u = fresh()
+    u.view.page_width = 1440.0
+    u.view.page_height = 900.0
+    u.update(s, 0.0)
+    (move u, move s)
+}
+priv fn wheel(mut u: Ui, s: UiState, dy: i32, x: f64, y: f64) {
+    let bits = dy.to_u32()
+    let value: [u8; 4] = [(bits & 255).to_u8(), (bits >> 8 & 255).to_u8(), (bits >> 16 & 255).to_u8(), (bits >> 24).to_u8()]
+    u.event(s, act(Act.MAP, 0), On.WHEEL.to_u32(), value, x, y, 0.0)
+}
+priv fn grab(mut u: Ui, s: UiState, button: u8, x: f64, y: f64) {
+    let value: [u8; 2] = [button, 0]
+    u.event(s, act(Act.MAP, 0), On.GRAB.to_u32(), value, x, y, 0.0)
+}
+priv fn point(mut u: Ui, s: UiState, kind: u8, x: f64, y: f64) { u.event(s, act(Act.MAP, 0), kind.to_u32(), "", x, y, 0.0) }
+
+test "celdas: las letras siguen después de la Z" {
+    assert column_name(0) == "A" && column_name(10) == "K" && column_name(25) == "Z"
+    assert column_name(26) == "AA" && column_name(31) == "AF" && column_name(51) == "AZ" && column_name(52) == "BA" && column_name(63) == "BL"
+}
+
+test "celdas: los tres tamaños, los bordes, los negativos y lo que cae afuera" {
+    for it in [(2048u32, 16u32, "P16"), (4096, 32, "AF32"), (8192, 64, "BL64")] {
+        let (size, count, last) = it
+        let half = size.to_f64() / 2.0
+        assert cells_of(size) == count
+        assert cell_name(size, -half, -half) == "A1" && cell_name(size, half, half) == last
+        // La línea es de la celda del este y del sur.
+        assert cell_name(size, -half + 127.999, -half) == "A1" && cell_name(size, -half + 128.0, -half + 128.0) == "B2"
+        assert cell_name(size, half - 0.001, -half) == "${column_name(count - 1)}1"
+        assert cell_index(size, 0.0) == count / 2 && cell_index(size, -0.001) == count / 2 - 1
+        assert cell_name(size, -1e9, 1e9) == "A$count"
+        for bad in [std.f64.NAN, std.f64.NEG_INFINITY] { assert cell_index(size, bad) == 0 }
+        assert cell_index(size, std.f64.INFINITY) == count - 1
+        // Ida y vuelta: el medio de cada celda es de esa celda.
+        for i in 0..count { assert cell_index(size, (i.to_f64() + 0.5) * CELL_METRES - half) == i }
+    }
+}
+
+test "mundo y pantalla: ida y vuelta con cualquier acercamiento" {
+    for scale in [0.05f64, 0.21, 1.0, 2.0] {
+        let v = MapView { x: -310.5, z: 870.25, scale, width: 1392.0, height: 852.0 }
+        assert v.to_screen(-310.5, 870.25) == (696.0, 426.0)
+        for p in [(0.0f64, 0.0f64), (-2048.0, 2048.0), (13.7, -999.9)] {
+            let (px, py) = v.to_screen(p.0, p.1)
+            let (x, z) = v.to_world(px, py)
+            assert near(x, p.0) && near(z, p.1)
+        }
+        // El este a la derecha y el sur abajo.
+        assert v.to_screen(0.0, 0.0).0 > v.to_screen(-1.0, 0.0).0 && v.to_screen(0.0, 1.0).1 > v.to_screen(0.0, 0.0).1
+    }
+}
+
+test "se abre con el mundo entero a la vista, en cualquier ventana y tamaño de mundo" {
+    for page in [(1440.0f64, 900.0f64), (2560.0, 1440.0), (390.0, 844.0), (1.0, 1.0)] {
+        for size in [2048u32, 4096, 8192] {
+            let v = settled_view(placed_view(MapView {}, page.0, page.1), size)
+            let half = size.to_f64() / 2.0
+            let (x0, y0) = v.to_screen(-half, -half)
+            let (x1, y1) = v.to_screen(half, half)
+            assert x0 >= 0.0 && y0 >= 0.0 && x1 <= v.width && y1 <= v.height && v.scale > 0.0
+        }
+    }
+}
+
+test "la rueda acerca hacia el cursor, y no pasa de los topes" {
+    let (u, s) = with_map()
+    let v = u.view.map
+    let px: f64 = 900.0
+    let py: f64 = 400.0
+    let before = v.to_world(px - v.left, py - v.top)
+    for _ in 0..4 { wheel(mut u, s, -120, px, py) }
+    let after = u.view.map.to_world(px - v.left, py - v.top)
+    assert u.view.map.scale > v.scale * 1.5 && near(before.0, after.0) && near(before.1, after.1)
+    for _ in 0..200 { wheel(mut u, s, -100000, px, py) }
+    assert u.view.map.scale == CLOSEST
+    for _ in 0..200 { wheel(mut u, s, 100000, px, py) }
+    assert near(u.view.map.scale, v.scale) && near(u.view.map.x, 0.0) && near(u.view.map.z, 0.0)
+    // Con la partida jugándose no hay mapa que mover.
+    s.panel = .None
+    wheel(mut u, s, -120, px, py)
+    assert near(u.view.map.scale, v.scale)
+}
+
+test "arrastrar lleva el mundo con la mano; el botón centra y sigue al personaje hasta que se arrastra" {
+    let (u, s) = with_map()
+    tap(mut u, s, Act.MAP_CENTER, 0)
+    let v = u.view.map
+    assert v.follow && v.x == 300.0 && v.z == -700.0 && v.scale == CENTER_SCALE
+    s.at.x = 340.0
+    u.update(s, 0.0)
+    assert u.view.map.x == 340.0
+    // Moverse sin haber apretado no hace nada.
+    point(mut u, s, On.MOVE, 10.0, 10.0)
+    assert u.view.map.follow
+    grab(mut u, s, 0, 700.0, 400.0)
+    point(mut u, s, On.MOVE, 755.0, 345.0)
+    assert !u.view.map.follow && near(u.view.map.x, 340.0 - 55.0 / CENTER_SCALE) && near(u.view.map.z, -700.0 + 55.0 / CENTER_SCALE)
+    point(mut u, s, On.RELEASE, 755.0, 345.0)
+    let still = u.view.map
+    point(mut u, s, On.MOVE, 100.0, 100.0)
+    assert u.view.map == still
+    // Ni tirando mucho se pierde el mundo.
+    grab(mut u, s, 0, 0.0, 0.0)
+    point(mut u, s, On.MOVE, 1e7, -1e7)
+    assert u.view.map.x == -2048.0 && u.view.map.z == 2048.0
+}
+
+test "centrar pone al personaje en el medio en cualquier ventana, mundo y orilla" {
+    for page in [(1280.0f64, 720.0f64), (1440.0, 900.0), (1920.0, 1080.0), (3840.0, 2160.0), (390.0, 844.0)] {
+        for size in [2048u32, 4096, 8192] {
+            let (u, s) = with_map()
+            s.map.size = size
+            let far = size.to_f64() * 0.45
+            s.at = amon.protocol.Vec3 { x: far, y: 5.0, z: -far }
+            u.view.page_width = page.0
+            u.view.page_height = page.1
+            u.view.map = MapView {}
+            tap(mut u, s, Act.MAP_CENTER, 0)
+            u.update(s, 0.0)
+            let (x, y) = u.view.map.to_screen(far, -far)
+            assert near(x, u.view.map.width / 2.0) && near(y, u.view.map.height / 2.0)
+            // Agrandar la ventana o deslizar de costado no lo sueltan; acercar, sí.
+            u.view.page_width = page.0 * 2.0
+            u.view.page_height = page.1 * 2.0
+            u.update(s, 0.0)
+            wheel(mut u, s, 0, 300.0, 300.0)
+            assert u.view.map.follow && near(u.view.map.to_screen(far, -far).0, u.view.map.width / 2.0)
+            wheel(mut u, s, 60, 300.0, 300.0)
+            assert !u.view.map.follow
+        }
+    }
+}
+
+test "marcas: el clic derecho pone, encima saca, entran cinco y no se marca afuera del mundo" {
+    let (u, s) = with_map()
+    for i in 0..5 { grab(mut u, s, 2, 400.0 + i.to_f64() * 60.0, 300.0) }
+    assert u.view.notes.marks.len() == 5
+    for c in u.take_commands() { assert c == UiCommand.SaveNotes }
+    grab(mut u, s, 2, 800.0, 600.0)
+    assert u.view.notes.marks.len() == 5 && u.take_commands().is_empty() && page_of(mut u, s, 1.0).contains(WorldMapText.FULL)
+    assert !page_of(mut u, s, 9000.0).contains(WorldMapText.FULL)
+    let second = u.view.notes.marks[1]
+    grab(mut u, s, 2, 466.0, 304.0)
+    assert u.view.notes.marks.len() == 4 && !u.view.notes.marks.contains(second) && u.take_commands() == [UiCommand.SaveNotes]
+    // En la ventana ancha, a los costados hay solo mar de afuera.
+    grab(mut u, s, 2, 40.0, 400.0)
+    assert u.view.notes.marks.len() == 4 && u.take_commands().is_empty()
+}
+
+test "lo anotado se guarda y vuelve; lo roto y lo de afuera no" {
+    let n = MapNotes { marks: [MapPoint { x: 12.0, z: -300.0 }, MapPoint { x: -2048.0, z: 0.0 }], death: .Some(MapPoint { x: 5.0, z: 6.0 }) }
+    assert n.to_text() == "m 12 -300,m -2048 0,d 5 6" && read_notes(n.to_text(), 4096) == n
+    for text in ["", ",", "m", "m 1", "m a b", "m NaN 0", "m 9e999 0", "x 1 2", "m 2049 0", "d 0 -5000", "m  1", "\u{0}"] { assert read_notes(text, 4096) == MapNotes {} }
+    assert read_notes("m 1 1,m 2 2,m 3 3,m 4 4,m 5 5,m 6 6", 4096).marks.len() == MAX_MARKS
+}
+
+test "morir queda anotado una vez, donde fue" {
+    let (u, s) = with_map()
+    s.panel = .None
+    s.death = .Some(DeathInfo {})
+    u.update(s, 0.0)
+    assert u.view.notes.death == .Some(MapPoint { x: 300.0, z: -700.0 }) && u.take_commands() == [UiCommand.SaveNotes]
+    s.at.x = 0.0
+    u.update(s, 1.0)
+    assert u.view.notes.death == .Some(MapPoint { x: 300.0, z: -700.0 }) && u.take_commands().is_empty()
+}
+
+test "el dibujo: celda propia, lugares en castellano, bolsas, muerte y marcas; nadie más" {
+    let (u, s) = with_map()
+    u.view.notes = MapNotes { marks: [MapPoint { x: 300.0, z: -900.0 }], death: .Some(MapPoint { x: 0.0, z: 0.0 }) }
+    s.stash.beds = [amon.protocol.Bed { piece_id: 9, pos: amon.protocol.Vec3 { x: 50.0 }, ready_in_ms: 0 }]
+    let page = page_of(mut u, s, 0.0)
+    for text in ["S11", "Faro", "Base de radar", WorldMapText.DEATH, WorldMapText.bed(1), "pin-1", "atlas-me", WorldMapText.CENTER, WorldMapText.help("G")] { assert page.contains(text) }
+    // De lejos van las reglas; de cerca, el nombre en cada celda.
+    assert page.contains("atlas-rule down") && !page.contains("atlas-cells")
+    for _ in 0..20 { wheel(mut u, s, -240, 720.0, 450.0) }
+    let close = page_of(mut u, s, 0.0)
+    assert close.contains("atlas-cells") && !close.contains("atlas-rule")
+    // Las teclas siguen siendo del juego: se camina.
+    assert u.tree()[1] == 2
+    s.map.ready = 0.5
+    assert page_of(mut u, s, 0.0).contains(WorldMapText.drawing(0.5))
+}
+
+test "el HUD: la celda, y cada marca en su rumbo de la brújula" {
+    let (u, s) = with_map()
+    s.panel = .None
+    s.locked = true
+    s.yaw = 0.0
+    // Una al norte, adelante; otra al sur, atrás.
+    u.view.notes.marks = [MapPoint { x: 300.0, z: -900.0 }, MapPoint { x: 300.0, z: 900.0 }]
+    let page = page_of(mut u, s, 0.0)
+    assert page.contains("S11") && page.contains("translateX(0px)") && page.contains("pin-1") && !page.contains("pin-2")
+    // Mirando al este, el norte queda a la izquierda y fuera de la cinta.
+    s.yaw = -std.f64.PI / 2.0
+    assert !page_of(mut u, s, 0.0).contains("pin-1")
+    s.map.size = 0
+    assert !page_of(mut u, s, 0.0).contains("class=\"cell\"")
+}

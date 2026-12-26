@@ -1,0 +1,73 @@
+/// El mapa, del lado del programa: junta las láminas que pinta `amon.world` con la vista de `amon.ui` y guarda las marcas.
+namespace amon.client
+
+/// Cinco marcas y una muerte entran de sobra.
+const MAX_NOTES: u64 = 256
+
+priv fn notes_key(host: str, p: amon.worldgen.WorldParams) -> str { "${amon.ui.MARKS_KEY}$host.${p.seed}.${p.size}" }
+
+/// Al empezar a jugar en un mundo: sus lugares y lo que la persona había marcado ahí. Va antes de `Ui.update`.
+pub fn App.follow_map(mut a: App) needs { amon.web.Host } {
+    if !a.game.running || a.game.scene.world.views.is_empty() { return }
+    let .Some(params) = a.game.params else { return }
+    if a.map_world == .Some(params) && a.game.ui.map.size != 0 { return }
+    let room: Vec<u8> = Vec.filled(MAX_NOTES, 0)
+    let size = amon.web.Host.storage_get(notes_key(a.map_host, params), mut room)
+    let text = if size > 0 && size.to_u64() <= MAX_NOTES { std.text.from_utf8_lossy(room.view_of()[0..size.to_u64()]) } else { "" }
+    a.ui.view.notes = amon.ui.read_notes(text, params.size)
+    // Otro mundo se empieza a mirar entero.
+    if a.map_world != .Some(params) { a.ui.view.map = amon.ui.MapView {} }
+    a.map_world = .Some(params)
+    a.game.ui.map = amon.ui.MapState { size: params.size }
+    if a.game.scene.world.views[0].world is .Some(w) {
+        for s in amon.worldgen.sites_of(w) { a.game.ui.map.sites.push(amon.ui.MapSite { kind: s.kind, x: s.x, z: s.z, radius: s.radius }) }
+    }
+}
+
+pub fn App.save_notes(a: App) needs { amon.web.Host } {
+    if a.map_world is .Some(params) { let _ = amon.web.Host.storage_set(notes_key(a.map_host, params), a.ui.view.notes.to_text()) }
+}
+
+/// Le dice al mundo qué se está mirando y a la interfaz qué láminas hay.
+pub fn App.show_map(mut a: App) {
+    if a.game.scene.world.views.is_empty() { return }
+    if a.game.ui.panel != .Map || a.ui.view.map.scale <= 0.0 {
+        a.game.scene.world.views[0].look_at_map(.None)
+        return
+    }
+    let (x0, z0, x1, z1, scale) = a.ui.map_window()
+    let level = amon.world.map_level_for(a.game.ui.map.size, scale * a.dpr.max(0.5).min(3.0))
+    a.game.scene.world.views[0].look_at_map(.Some(amon.world.MapWindow { level, x0, z0, x1, z1 }))
+    a.game.scene.world.views[0].map.pictures(mut a.pictures)
+    a.game.ui.map.pictures.clear()
+    for p in a.pictures { a.game.ui.map.pictures.push(amon.ui.MapPicture { id: p.id, x: p.x, z: p.z, side: p.side, pixels: p.pixels }) }
+    a.game.ui.map.ready = a.game.scene.world.views[0].map.ready()
+}
+
+/// Para las pruebas y la medición.
+pub fn App.map_json(a: App) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("open", a.game.ui.panel == .Map)
+    let s = a.game.ui
+    w.field_str("cell", if s.map.size == 0 { "" } else { amon.ui.cell_name(s.map.size, s.at.x, s.at.z) })
+    if !a.game.scene.world.views.is_empty() {
+        let stats = a.game.scene.world.views[0].stats()
+        put_num(mut w, "ready", a.game.scene.world.views[0].map.ready())
+        // Milisegundos desde que se pudo jugar hasta que estuvo entero.
+        if stats.mark_map >= 0.0 { put_num(mut w, "ms", stats.mark_map - stats.mark_playable) } else { w.field_null("ms") }
+    }
+    let v = a.ui.view.map
+    put_num(mut w, "x", v.x)
+    put_num(mut w, "z", v.z)
+    put_num(mut w, "scale", v.scale)
+    put_num(mut w, "left", v.left)
+    put_num(mut w, "top", v.top)
+    put_num(mut w, "width", v.width)
+    put_num(mut w, "height", v.height)
+    w.field_bool("follow", v.follow)
+    w.field_u64("pictures", s.map.pictures.len())
+    w.field_str("notes", a.ui.view.notes.to_text())
+    w.end_object()
+    w.finish()
+}

@@ -32,6 +32,10 @@ pub struct App {
     width: u32 = 0
     height: u32 = 0
     dpr: f64 = 1.0
+    /// Servidor de la partida (`OWN_GAME` si es la propia) y mundo del que son las marcas del mapa que hay en `ui.view.notes`.
+    map_host: str = ""
+    map_world: Option<amon.worldgen.WorldParams> = .None
+    pictures: Vec<amon.world.MapPicture> = []
     /// Pregunta de `/info` en curso.
     info_seq: u32 = 0
     info_turn: u32 = 0
@@ -78,6 +82,8 @@ pub fn App.new(query: str, served: str, width: u32, height: u32, dpr: f64) -> Ap
         settings: settings_from(options), asked_quality: asked.is_some(), saved_options: saved,
     }
     a.ui.view.options = move options
+    a.ui.view.page_width = width.to_f64()
+    a.ui.view.page_height = height.to_f64()
     a.apply_options()
     a.game.calm = flags & amon.web.PAGE_CALM != 0
     a.game.ui.scripted = (query_param(query, "prueba") ?? "") == "1"
@@ -115,10 +121,12 @@ pub fn App.frame(mut a: App, time: f64) needs { amon.web.Gl, amon.web.Host } {
 /// Lo que quedó pedido: mundo nuevo, red, sonido, mouse y pantalla. Al final de todo lo que pueda cambiar algo.
 pub fn App.settle(mut a: App, now: f64) needs { amon.web.Gl, amon.web.Host } {
     if !a.fly.is_empty() { return }
+    a.follow_map()
     a.ui.update(a.game.ui, now)
     for command in a.ui.take_commands() { a.run(command, now) }
     if a.game.load { a.load_world(now) }
     a.flush(now)
+    a.show_map()
     if a.ui.draw(a.game.ui, now) { amon.web.Host.dom_apply(a.ui.tree()) }
 }
 
@@ -172,7 +180,9 @@ priv fn App.run(mut a: App, c: amon.ui.UiCommand, now: f64) needs { amon.web.Gl,
         .Enter { name, host, password, own } => {
             let _ = amon.web.Host.storage_set(amon.ui.NAME_KEY, name)
             if !own { let _ = amon.web.Host.storage_set(amon.ui.HOST_KEY, host) }
-            let token = token_for(if own { amon.ui.OWN_GAME } else { host })
+            a.map_host = if own { amon.ui.OWN_GAME } else { host.clone() }
+            a.map_world = .None
+            let token = token_for(a.map_host)
             let seed: Vec<u8> = Vec.filled(4, 0)
             amon.web.Host.random_bytes(mut seed)
             let start = seed[0].to_u32() | seed[1].to_u32() << 8 | seed[2].to_u32() << 16 | seed[3].to_u32() << 24
@@ -188,6 +198,7 @@ priv fn App.run(mut a: App, c: amon.ui.UiCommand, now: f64) needs { amon.web.Gl,
         }
         .AskStatus => { amon.web.Host.desktop(ASK_STATUS, amon.web.DESKTOP_STATUS, "") }
         .StartHost { json } => { amon.web.Host.desktop(ASK_HOST, amon.web.DESKTOP_HOST, json) }
+        .SaveNotes => { a.save_notes() }
         .Leave => {
             a.game.conn.close()
             a.game.running = false
@@ -242,6 +253,8 @@ pub fn App.resize(mut a: App, width: u32, height: u32, dpr: f64) needs { amon.we
     a.width = width
     a.height = height
     a.dpr = dpr
+    a.ui.view.page_width = width.to_f64()
+    a.ui.view.page_height = height.to_f64()
     for v in mut a.game.scene.world.views { v.resize(width, height, dpr) }
 }
 
@@ -286,7 +299,8 @@ pub fn App.wheel(mut a: App, dy: f64, now: f64) {
 }
 
 pub fn App.lock_changed(mut a: App, on: bool) {
-    a.game.controls.release()
+    // Abrir el mapa suelta el mouse y cerrarlo lo toma de nuevo: en ninguno de los dos se deja de caminar.
+    if on || a.game.ui.panel == .Map { a.game.controls.release_hands() } else { a.game.controls.release() }
     a.game.ui.locked = on
 }
 
@@ -300,6 +314,7 @@ pub fn App.query(mut a: App, name: str, args: [u8], now: f64) -> str needs { amo
         "marks" => a.game.marks_json()
         "player" => a.game.player_json()
         "state" => a.game.state_json(now)
+        "map" => a.map_json()
         "props" => a.game.props_json(query_args(args).number(0))
         _ => {
             let _ = a.game.command(name, query_args(args), now)
