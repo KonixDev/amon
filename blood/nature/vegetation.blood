@@ -16,8 +16,19 @@ pub struct Ground {
 /// Un objeto se nombra con el número de su sector y, en los 10 bits de abajo, su lugar en él.
 const RESOURCE_BITS: u32 = 10
 const RESOURCE_MASK: u32 = 1023
-/// Listas por tipo: tres niveles, sombra cercana y sombra lejana.
-const LISTS: u64 = 5
+/// Listas por tipo: tres niveles para la cámara y una por mapa de sombra (`SHADES`), que se recortan por separado.
+const LISTS: u64 = 7
+const SHADES: u64 = 4
+/// En los dos mapas más chicos la sombra sale del segundo nivel; en los otros, del tercero. Hasta dónde, en metros.
+const NEAR_SHADE: f64 = 85.0
+const FAR_SHADE: f64 = 215.0
+const DECOR_SHADE: f64 = 40.0
+/// Lo que el viento corre a un árbol fuera de su esfera.
+const SWAY_ROOM: f64 = 1.0
+/// Mientras no llegó el modelo.
+const SOME_BALL: amon.gfx.Sphere = amon.gfx.Sphere { center: amon.gfx.Vec3 { x: 0.0, y: 7.0, z: 0.0 }, radius: 12.0 }
+/// Un objeto elegido para una lista, en un número que se ordena solo: lista, distancia (en 1/64 m), sector, si es decoración y lugar.
+const PICK_DECOR: u64 = 1024
 const NO_SLOT: u32 = 0xffff_ffff
 const QUEUED: u32 = 0xffff_ffff
 
@@ -96,6 +107,12 @@ pub struct Vegetation {
     priv props: u32 = 0
     priv dirty: bool = true
     priv last: amon.gfx.Mat4 = amon.gfx.Mat4.identity()
+    /// Lo mismo por mapa de sombra: hacia dónde miraba cuando se armó su lista, y si hay que rehacerla igual.
+    priv last_shade: [amon.gfx.Mat4; 4] = [amon.gfx.Mat4.identity(); 4]
+    priv shade_dirty: [bool; 4] = [true; 4]
+    /// Esfera de cada tipo sin escalar: con ella se recorta cada copia.
+    priv balls: [amon.gfx.Sphere; 14] = [SOME_BALL; 14]
+    priv picks: Vec<u64> = []
     priv scratch: Vec<f32> = []
     priv scratch_yaw: Vec<f32> = []
     /// Lo que está cayendo (`falling.blood`).
@@ -164,9 +181,26 @@ priv fn add_part(mut v: Vegetation, mut r: amon.gfx.Renderer, kind: u64, level: 
     v.lists[kind * LISTS + level].parts.push(ListPart { mesh, material })
     r.prepare(amon.gfx.Draw { mesh, material })
     if level == 0 || (level == 2 && !v.far_shadow) { return }
-    let shade = r.instanced(shape, 256)
-    v.lists[kind * LISTS + level + 2].parts.push(ListPart { mesh: shade, material })
-    r.prepare(amon.gfx.Draw { mesh: shade, material, visible: false, cast: amon.gfx.CAST_ALL })
+    for shade in (level - 1) * 2..level * 2 {
+        let copy = r.instanced(shape, 256)
+        v.lists[kind * LISTS + 3 + shade].parts.push(ListPart { mesh: copy, material })
+        r.prepare(amon.gfx.Draw { mesh: copy, material, visible: false, cast: amon.gfx.CAST_ALL })
+    }
+}
+
+/// La esfera que contiene a todas las partes del tipo, con lugar para el viento.
+priv fn measure_kind(mut v: Vegetation, r: amon.gfx.Renderer, kind: u64) {
+    let box = amon.gfx.Box3 {}
+    for level in 0u64..3 {
+        for part in v.lists[kind * LISTS + level].parts {
+            let ball = r.sphere(part.mesh)
+            if !(ball.radius > 0.0) { continue }
+            let wide = amon.gfx.vec3(ball.radius, ball.radius, ball.radius)
+            box = box.expand(ball.center.sub(wide)).expand(ball.center.add(wide))
+        }
+    }
+    let size = box.size().length() * 0.5
+    if size > 0.0 && size.is_finite() { v.balls[kind] = amon.gfx.Sphere { center: box.center(), radius: size } }
 }
 
 /// Arma un tipo con su archivo. `false` = le falta algún nivel.
@@ -187,7 +221,7 @@ priv fn use_model(mut v: Vegetation, mut r: amon.gfx.Renderer, kind: u64, one: a
                 made[which] = r.material(prop_material(base, is_tree(kind.to_u8()), base.alpha_test > 0.0, v.bands[level], moss_of(kind.to_u8())))
             }
             add_part(mut v, mut r, kind, level, one.meshes[part.mesh][part.primitive], made[which])
-            if level == 0 && kind == 0 && base_is_bark(one, which) { make_stumps(mut v, mut r, made[which]) }
+            if level == 0 && kind == 0 && base_is_bark(one, which) { make_stumps(mut v, mut r, one.materials[which]) }
         }
     }
     true
@@ -357,7 +391,8 @@ pub fn Vegetation.load(mut v: Vegetation, mut r: amon.gfx.Renderer, mut a: amon.
             good = use_model(mut v, mut r, k, one)
         }
         if !good && k < KINDS { use_simple(mut v, mut r, k) }
-        v.dirty = true
+        measure_kind(mut v, r, k)
+        touch(mut v)
         return false
     }
     for i in 0..v.cards.len() {
@@ -529,7 +564,7 @@ pub fn Vegetation.add_ground(mut v: Vegetation, move g: Ground) {
     scatter_decor(g, v.size, mut decor, mut decor_at)
     v.plots.push(Plot { ground: g, min_y, max_y, gone, decor, decor_at })
     v.plot_at[key] = v.plots.len().to_u32()
-    v.dirty = true
+    touch(mut v)
     queue_block(mut v, sx, sz)
 }
 
@@ -543,7 +578,7 @@ pub fn Vegetation.remove_ground(mut v: Vegetation, sx: u32, sz: u32) {
         v.plot_at[moved] = (i + 1).to_u32()
     }
     drop_block(mut v, (sz >> 1) * v.per_side + (sx >> 1))
-    v.dirty = true
+    touch(mut v)
 }
 
 /// El bloque se queda sin un sector: a la basura, y sus objetos sin lugar.
@@ -594,7 +629,7 @@ pub fn Vegetation.set_resource(mut v: Vegetation, resource_id: u32, hp: u8) {
         if i < v.plots[p].gone.len() { v.plots[p].gone[i] = gone }
         if i < v.plots[p].slots.len() && v.plots[p].slots[i] != NO_SLOT { v.changed.push(resource_id) }
     }
-    v.dirty = true
+    touch(mut v)
 }
 
 /// Sector de una coordenada, sin salirse del mundo.
@@ -727,53 +762,104 @@ priv fn put_copy(mut l: PropList, from: Vec<f32>, i: u64) {
     l.count += 1
 }
 
-/// Reparte los objetos de un sector en las listas.
-priv fn collect(mut lists: Vec<PropList>, p: Plot, bands: [Band; 3], far_shadow: bool, seen: bool, cx: f64, cz: f64) {
-    let near_out = bands[0].out1
-    let mid_in = bands[1].in0
-    let mid_out = bands[1].out1
-    let low_in = bands[2].in0
-    let low_out = bands[2].out1
-    // Comparar cuadrados ahorra una raíz por objeto. En Media los árboles llegan a 176 m: atrás no pueden dar sombra desde
-    // más lejos que adelante, o la sombra aparece y se va al girar.
-    let reach = if seen { low_out } else if far_shadow { low_out.min(215.0) } else { 85.0 }
-    let reach2 = reach * reach
+/// ¿Se ve esa copia? `from` y `i` como en `put_copy`.
+priv fn copy_seen(f: amon.gfx.Frustum, ball: amon.gfx.Sphere, from: Vec<f32>, i: u64) -> bool {
+    let o = i * 16
+    let c = ball.center
+    let ux = from[o + 4].to_f64()
+    let uy = from[o + 5].to_f64()
+    let uz = from[o + 6].to_f64()
+    // La escala es pareja: alcanza con una columna. El cuarto número de la primera puede traer otra cosa (`mark_forest`).
+    let scale = (ux * ux + uy * uy + uz * uz).sqrt()
+    let at = amon.gfx.vec3(
+        from[o].to_f64() * c.x + ux * c.y + from[o + 8].to_f64() * c.z + from[o + 12].to_f64()
+        from[o + 1].to_f64() * c.x + uy * c.y + from[o + 9].to_f64() * c.z + from[o + 13].to_f64()
+        from[o + 2].to_f64() * c.x + uz * c.y + from[o + 10].to_f64() * c.z + from[o + 14].to_f64()
+    )
+    f.sphere(amon.gfx.Sphere { center: at, radius: ball.radius * scale + SWAY_ROOM })
+}
+
+priv fn pick(list: u64, d: f64, plot: u64, i: u64) -> u64 { (list << 56) | ((d * 64.0).to_u64() << 32) | (plot << 11) | i }
+
+/// Los objetos de un sector que ve la cámara, en sus niveles.
+priv fn collect(mut picks: Vec<u64>, p: Plot, plot: u64, bands: [Band; 3], balls: [amon.gfx.Sphere; 14], f: amon.gfx.Frustum, cx: f64, cz: f64) {
+    let reach2 = bands[2].out1 * bands[2].out1
     for i in 0..p.gone.len() {
         let dx = p.ground.props.x[i].to_f64() - cx
         let dz = p.ground.props.z[i].to_f64() - cz
         let d2 = dx * dx + dz * dz
+        // Comparar cuadrados ahorra una raíz por objeto.
         if d2 > reach2 { continue }
+        let kind = p.ground.props.kind[i].to_u64()
+        if p.gone[i] && (kind > amon.worldgen.PropKind.DEAD_TREE.to_u64() || d2 >= STUMP_TO[1] * STUMP_TO[1]) { continue }
+        if !copy_seen(f, balls[kind], p.ground.matrices, i) { continue }
+        let d = d2.sqrt()
         if p.gone[i] {
-            if seen && d2 < near_out * near_out && p.ground.props.kind[i] <= amon.worldgen.PropKind.DEAD_TREE { put_copy(mut lists[DRAWN * LISTS], p.ground.matrices, i) }
+            picks.push(pick(DRAWN * LISTS, d, plot, i))
             continue
         }
-        let d = d2.sqrt()
-        let kind = p.ground.props.kind[i]
-        let k = kind.to_u64() * LISTS
-        if seen {
-            if d < near_out { put_copy(mut lists[k], p.ground.matrices, i) }
-            if d > mid_in && d < mid_out { put_copy(mut lists[k + 1], p.ground.matrices, i) }
-            if d > low_in { put_copy(mut lists[k + 2], p.ground.matrices, i) }
-        }
-        // Lo que queda atrás también da sombra.
-        if d < 85.0 { put_copy(mut lists[k + 3], p.ground.matrices, i) }
-        if far_shadow && d < 215.0 && kind != amon.worldgen.PropKind.ROCK_SMALL { put_copy(mut lists[k + 4], p.ground.matrices, i) }
+        let k = kind * LISTS
+        if d < bands[0].out1 { picks.push(pick(k, d, plot, i)) }
+        if d > bands[1].in0 && d < bands[1].out1 { picks.push(pick(k + 1, d, plot, i)) }
+        if d > bands[2].in0 { picks.push(pick(k + 2, d, plot, i)) }
     }
 }
 
-/// Lo mismo con los troncos caídos y los tocones: a lo lejos no se ven y no dan sombra.
-priv fn collect_decor(mut lists: Vec<PropList>, p: Plot, bands: [Band; 3], seen: bool, cx: f64, cz: f64) {
+/// Lo mismo con los troncos caídos y los tocones: a lo lejos no se ven.
+priv fn collect_decor(mut picks: Vec<u64>, p: Plot, plot: u64, bands: [Band; 3], balls: [amon.gfx.Sphere; 14], f: amon.gfx.Frustum, cx: f64, cz: f64) {
     for i in 0..p.decor.len() {
         let dx = p.decor_at[i * 16 + 12].to_f64() - cx
         let dz = p.decor_at[i * 16 + 14].to_f64() - cz
         let d = (dx * dx + dz * dz).sqrt()
+        if d >= bands[2].out1 || !copy_seen(f, balls[p.decor[i]], p.decor_at, i) { continue }
         let k = p.decor[i] * LISTS
-        if seen {
-            if d < bands[0].out1 { put_copy(mut lists[k], p.decor_at, i) }
-            if d > bands[1].in0 && d < bands[1].out1 { put_copy(mut lists[k + 1], p.decor_at, i) }
-            if d > bands[2].in0 && d < bands[2].out1 { put_copy(mut lists[k + 2], p.decor_at, i) }
-        }
-        if d < 40.0 { put_copy(mut lists[k + 3], p.decor_at, i) }
+        if d < bands[0].out1 { picks.push(pick(k, d, plot, i | PICK_DECOR)) }
+        if d > bands[1].in0 && d < bands[1].out1 { picks.push(pick(k + 1, d, plot, i | PICK_DECOR)) }
+        if d > bands[2].in0 { picks.push(pick(k + 2, d, plot, i | PICK_DECOR)) }
+    }
+}
+
+/// Lo de un sector que entra en el mapa de sombra `shade`, esté o no a la vista: lo que queda atrás también da sombra.
+priv fn collect_shade(mut picks: Vec<u64>, p: Plot, plot: u64, shade: u64, reach: f64, decor: bool, balls: [amon.gfx.Sphere; 14], f: amon.gfx.Frustum, cx: f64, cz: f64) {
+    for i in 0..p.gone.len() {
+        if p.gone[i] { continue }
+        let kind = p.ground.props.kind[i]
+        if shade >= 2 && kind == amon.worldgen.PropKind.ROCK_SMALL { continue }
+        let dx = p.ground.props.x[i].to_f64() - cx
+        let dz = p.ground.props.z[i].to_f64() - cz
+        let d2 = dx * dx + dz * dz
+        if d2 >= reach * reach || !copy_seen(f, balls[kind], p.ground.matrices, i) { continue }
+        picks.push(pick(kind.to_u64() * LISTS + 3 + shade, d2.sqrt(), plot, i))
+    }
+    if !decor || shade >= 2 { return }
+    for i in 0..p.decor.len() {
+        let dx = p.decor_at[i * 16 + 12].to_f64() - cx
+        let dz = p.decor_at[i * 16 + 14].to_f64() - cz
+        let d2 = dx * dx + dz * dz
+        if d2 >= DECOR_SHADE * DECOR_SHADE || !copy_seen(f, balls[p.decor[i]], p.decor_at, i) { continue }
+        picks.push(pick(p.decor[i] * LISTS + 3 + shade, d2.sqrt(), plot, i | PICK_DECOR))
+    }
+}
+
+/// Pasa lo elegido a las listas, de cerca a lejos: lo de adelante tapa, y lo tapado no se pinta.
+priv fn fill_lists(mut v: Vegetation) {
+    v.picks.sort()
+    let lists = std.mem.replace(mut v.lists, [])
+    for n in v.picks {
+        let plot = (n >> 11) & 0x1f_ffff
+        let i = n & 1023
+        if n & PICK_DECOR != 0 { put_copy(mut lists[n >> 56], v.plots[plot].decor_at, i) } else { put_copy(mut lists[n >> 56], v.plots[plot].ground.matrices, i) }
+    }
+    v.lists = lists
+    v.picks.clear()
+}
+
+priv fn plot_sphere(p: Plot, x: f64, z: f64, side: f64) -> amon.gfx.Sphere {
+    let height = p.max_y - p.min_y + 20.0
+    amon.gfx.Sphere {
+        center: amon.gfx.vec3(x + side / 2.0, p.min_y + height / 2.0, z + side / 2.0)
+        // Un poco más que medio sector: las copas del borde se asoman.
+        radius: (49.0 * 49.0 + height / 2.0 * (height / 2.0)).sqrt()
     }
 }
 
@@ -787,28 +873,51 @@ priv fn sort_out(mut v: Vegetation, frustum: amon.gfx.Frustum, cx: f64, cz: f64)
         let d = (dx * dx + dz * dz).sqrt()
         v.blocks[i].visible = b.count > 0 && d + 91.0 > near && d - 91.0 < v.far_m && frustum.sphere(block_sphere(b))
     }
-    for i in 0..v.lists.len() { v.lists[i].count = 0 }
+    for i in 0..v.lists.len() { if i % LISTS < 3 { v.lists[i].count = 0 } }
     let reach = v.bands[2].out1
     let side = amon.config.SECTOR_SIZE.to_f64()
     let half = v.size / 2.0
-    let lists = std.mem.replace(mut v.lists, [])
+    let picks = std.mem.take(mut v.picks)
     for sz in sector_of(v, cz - reach)..sector_of(v, cz + reach) + 1 {
         for sx in sector_of(v, cx - reach)..sector_of(v, cx + reach) + 1 {
             let .Some(p) = plot_index(v, sx, sz) else { continue }
             let x = sx.to_f64() * side - half
             let z = sz.to_f64() * side - half
-            if square_distance(x, z, side, cx, cz) > reach + 1.0 { continue }
-            let height = v.plots[p].max_y - v.plots[p].min_y + 20.0
-            let around = amon.gfx.Sphere {
-                center: amon.gfx.vec3(x + side / 2.0, v.plots[p].min_y + height / 2.0, z + side / 2.0)
-                radius: (46.0 * 46.0 + height / 2.0 * (height / 2.0)).sqrt()
-            }
-            collect(mut lists, v.plots[p], v.bands, v.far_shadow, frustum.sphere(around), cx, cz)
-            if v.decor_on { collect_decor(mut lists, v.plots[p], v.bands, frustum.sphere(around), cx, cz) }
+            if square_distance(x, z, side, cx, cz) > reach + 1.0 || !frustum.sphere(plot_sphere(v.plots[p], x, z, side)) { continue }
+            collect(mut picks, v.plots[p], p, v.bands, v.balls, frustum, cx, cz)
+            if v.decor_on { collect_decor(mut picks, v.plots[p], p, v.bands, v.balls, frustum, cx, cz) }
         }
     }
-    if v.falling.busy() { list_falling(mut lists, mut v.falling, v.bands, cx, cz) }
-    v.lists = lists
+    v.picks = move picks
+    fill_lists(mut v)
+    if v.falling.busy() { list_falling(mut v.lists, mut v.falling, v.bands, .None, cx, cz) }
+}
+
+/// Lo que hace sombra en el mapa `shade`, que cubre `frustum`.
+priv fn sort_shade(mut v: Vegetation, shade: u64, frustum: amon.gfx.Frustum, cx: f64, cz: f64) {
+    for i in 0..v.lists.len() { if i % LISTS == 3 + shade { v.lists[i].count = 0 } }
+    if shade >= 2 && !v.far_shadow { return }
+    // En Media los árboles llegan a 176 m: atrás no pueden dar sombra desde más lejos que adelante, o la sombra aparece y se va al girar.
+    let reach = if shade < 2 { NEAR_SHADE } else { v.bands[2].out1.min(FAR_SHADE) }
+    let side = amon.config.SECTOR_SIZE.to_f64()
+    let half = v.size / 2.0
+    let picks = std.mem.take(mut v.picks)
+    for sz in sector_of(v, cz - reach)..sector_of(v, cz + reach) + 1 {
+        for sx in sector_of(v, cx - reach)..sector_of(v, cx + reach) + 1 {
+            let .Some(p) = plot_index(v, sx, sz) else { continue }
+            if !frustum.sphere(plot_sphere(v.plots[p], sx.to_f64() * side - half, sz.to_f64() * side - half, side)) { continue }
+            collect_shade(mut picks, v.plots[p], p, shade, reach, v.decor_on, v.balls, frustum, cx, cz)
+        }
+    }
+    v.picks = move picks
+    fill_lists(mut v)
+    if v.falling.busy() && shade < 2 { list_falling(mut v.lists, mut v.falling, v.bands, .Some(shade), cx, cz) }
+}
+
+/// Algo cambió en el mundo: todas las listas se rehacen.
+priv fn touch(mut v: Vegetation) {
+    v.dirty = true
+    v.shade_dirty = [true; 4]
 }
 
 /// Pone en la GPU lo que se taló o volvió a crecer en los bloques ya subidos.
@@ -836,14 +945,21 @@ priv fn apply_settings(mut v: Vegetation, mut r: amon.gfx.Renderer) {
     v.far_m = far_of(r.settings.vegetation)
     for i in 0..v.lists.len() {
         let which = i % LISTS
-        let level = if which < 3 { which } else { which - 2 }
-        for k in 0..v.lists[i].parts.len() { r.set_uniform(v.lists[i].parts[k].material, "fadeBand", band_uniform(v.bands[level]).values) }
+        let level = if which < 3 { which } else { (which - 3) / 2 + 1 }
+        for k in 0..v.lists[i].parts.len() { r.set_uniform(v.lists[i].parts[k].material, "fadeBand", band_uniform(if i == DRAWN * LISTS { STUMP_BAND } else { v.bands[level] }).values) }
     }
     if v.card_look != 0 {
         r.set_uniform(v.card_look, "fadeBand", band_uniform(Band { in0: v.bands[2].out0, in1: v.bands[2].out1, out0: 1000000.0, out1: 2000000.0 }).values)
         r.set_uniform(v.card_look, "treesEnd", [v.far_m.to_f32()])
     }
-    v.dirty = true
+    touch(mut v)
+}
+
+priv fn send_list(v: Vegetation, mut r: amon.gfx.Renderer, i: u64) needs { amon.web.Gl } {
+    let numbers = v.lists[i].count * 16
+    for part in v.lists[i].parts {
+        if numbers == 0 { r.set_copies(part.mesh, 0) } else { r.set_matrices(part.mesh, v.lists[i].matrices[0..numbers]) }
+    }
 }
 
 pub fn Vegetation.frame(mut v: Vegetation, mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
@@ -851,27 +967,31 @@ pub fn Vegetation.frame(mut v: Vegetation, mut r: amon.gfx.Renderer) needs { amo
     empty_trash(mut v, mut r)
     if v.changed.len() > 0 { write_changed(mut v, mut r) }
     let whole = r.projection.mul(r.view)
+    let eye = r.camera.position
     if v.dirty || !still(whole, v.last) {
         v.last = whole
         v.dirty = false
-        sort_out(mut v, r.frustum, r.camera.position.x, r.camera.position.z)
-        for i in 0..v.lists.len() {
-            let numbers = v.lists[i].count * 16
-            for part in v.lists[i].parts {
-                if numbers == 0 { r.set_copies(part.mesh, 0) } else { r.set_matrices(part.mesh, v.lists[i].matrices[0..numbers]) }
-            }
-        }
+        sort_out(mut v, r.frustum, eye.x, eye.z)
+        for i in 0..v.lists.len() { if i % LISTS < 3 { send_list(v, mut r, i) } }
+    }
+    for shade in 0..std.num.min(r.cascade_count(), SHADES) {
+        let .Some(look) = r.cascade_due(shade) else { continue }
+        if !v.shade_dirty[shade] && still(look.0, v.last_shade[shade]) { continue }
+        v.last_shade[shade] = look.0
+        v.shade_dirty[shade] = false
+        sort_shade(mut v, shade, look.1, eye.x, eye.z)
+        for i in 0..v.lists.len() { if i % LISTS == 3 + shade { send_list(v, mut r, i) } }
     }
     for i in 0..v.lists.len() {
         if v.lists[i].count == 0 { continue }
         let which = i % LISTS
-        // Sombra cercana: cascadas 0 y 1. Lejana: la 2.
-        let cast: u32 = if which == 3 { 3 } else if which == 4 { 4 } else { 0 }
+        let only: u32 = if which < 3 { 0 } else { 1u32 << (which - 3).to_u32() }
         for part in v.lists[i].parts {
-            r.push(amon.gfx.Draw { mesh: part.mesh, material: part.material, visible: cast == 0, cast, cull: false })
+            // Primero lo de cerca: tapa a lo demás.
+            r.push(amon.gfx.Draw { mesh: part.mesh, material: part.material, visible: only == 0, only, cull: false, order: if which < 3 { which.to_i32() } else { 0 } })
         }
     }
     for i in 0..v.blocks.len() {
-        if v.blocks[i].visible { r.push(amon.gfx.Draw { mesh: v.blocks[i].mesh, material: v.card_look, receive: false, cull: false }) }
+        if v.blocks[i].visible { r.push(amon.gfx.Draw { mesh: v.blocks[i].mesh, material: v.card_look, receive: false, cull: false, order: 3 }) }
     }
 }

@@ -68,6 +68,8 @@ pub enum TextureFormat {
     Rgba8
     Rgba16f
     Rg16f
+    /// Luz sin alfa en 32 bits. Para dibujar encima hace falta `Gl.info(6)`.
+    Rg11b10f
     R16f
     Rgba32f
     R32ui
@@ -86,6 +88,7 @@ priv fn TextureFormat.codes(f: TextureFormat) -> FormatCodes {
         .Rgba8 => FormatCodes { internal: 0x8058, format: 0x1908, kind: UNSIGNED_BYTE },
         .Rgba16f => FormatCodes { internal: 0x881A, format: 0x1908, kind: HALF_FLOAT },
         .Rg16f => FormatCodes { internal: 0x822F, format: 0x8227, kind: HALF_FLOAT },
+        .Rg11b10f => FormatCodes { internal: 0x8C3A, format: 0x1907, kind: HALF_FLOAT },
         .R16f => FormatCodes { internal: 0x822D, format: 0x1903, kind: HALF_FLOAT },
         .Rgba32f => FormatCodes { internal: 0x8814, format: 0x1908, kind: FLOAT },
         .R32ui => FormatCodes { internal: 0x8236, format: 0x8D94, kind: UNSIGNED_INT },
@@ -360,6 +363,8 @@ pub struct Draw {
     pub visible: bool = true
     /// Cascadas en las que hace sombra: bit 0 la más cercana, bit 2 de la tercera en adelante.
     pub cast: u32 = 0
+    /// Cascadas exactas, un bit por cada una, en lugar de `cast`: para lo que ya viene recortado contra cada una.
+    pub only: u32 = 0
     pub receive: bool = true
     /// Descartar por la esfera de la malla. `false` si se deforma o ya se recortó.
     pub cull: bool = true
@@ -1069,6 +1074,30 @@ pub fn Renderer.aim_cascade(mut r: Renderer, i: u64) {
 /// Cuántas cascadas hay.
 pub fn Renderer.cascade_count(r: Renderer) -> u64 { r.cascades.len() }
 
+/// Hacia dónde mira la cascada `i` y qué cubre, si se redibuja en este cuadro.
+pub fn Renderer.cascade_due(r: Renderer, i: u64) -> Option<(Mat4, Frustum)> { if r.cascades[i].due { .Some((r.cascades[i].view, r.cascades[i].frustum)) } else { .None } }
+
+/// Qué se dibujó en el último cuadro, por material: `nombre dibujos triángulos` en la cámara, y en las sombras con `sombra N` adelante.
+pub fn Renderer.tally(r: Renderer) -> str {
+    let rows: Vec<(str, u64, u64)> = []
+    for pass in 0..r.shadow.len() + 2 {
+        let list = if pass == 0 { r.opaque.clone() } else if pass == 1 { r.clear.clone() } else { r.shadow[pass - 2].clone() }
+        for key in list {
+            let d = r.draws[key & 65535]
+            let name = r.materials[d.material].spec.name.clone()
+            if pass > 1 { name = "sombra ${pass - 2} $name" }
+            let copies = if d.batch != 0 { 0 } else if d.instances >= 0 { d.instances.to_u64() } else { r.meshes[d.mesh].spec.instances.to_u64() }
+            let triangles = copies * (r.meshes[d.mesh].spec.count / 3).to_u64()
+            let at = rows.len()
+            for i in 0..rows.len() { if rows[i].0 == name { at = i } }
+            if at == rows.len() { rows.push((name, 1, triangles)) } else { rows[at] = (name, rows[at].1 + 1, rows[at].2 + triangles) }
+        }
+    }
+    let out = ""
+    for (name, draws, triangles) in rows { out.push("$name $draws $triangles\n") }
+    out
+}
+
 /// Lo mismo con el centro a mano.
 pub fn Renderer.place_cascade(mut r: Renderer, i: u64, target: Vec3, dir: Vec3) {
     let c = r.cascades[i]
@@ -1146,10 +1175,11 @@ pub fn Renderer.push(mut r: Renderer, d: Draw) needs { amon.web.Gl } {
     let cull = d.cull && d.batch == 0 && sphere.radius >= 0.0
     let visible = d.visible && (!cull || r.frustum.sphere(sphere))
     let cast: u32 = 0
-    if d.cast != 0 {
+    if d.cast != 0 || d.only != 0 {
         for i in 0..r.cascades.len() {
             let bit = 1u32 << i.to_u32()
-            if (d.cast & (1u32 << std.num.min(i, 2).to_u32())) != 0 && r.cascades[i].due && (!cull || r.cascades[i].frustum.sphere(sphere)) { cast |= bit }
+            let wanted = if d.only != 0 { d.only & bit } else { d.cast & (1u32 << std.num.min(i, 2).to_u32()) }
+            if wanted != 0 && r.cascades[i].due && (!cull || r.cascades[i].frustum.sphere(sphere)) { cast |= bit }
         }
     }
     if !visible && cast == 0 { return }
@@ -1273,7 +1303,8 @@ priv fn use_look(mut r: Renderer, material: u32, depth: bool, mirrored: bool, fr
             amon.web.Gl.enable(BLEND, false)
         } else {
             if r.state.blend < 2 { amon.web.Gl.enable(BLEND, true) }
-            // El alfa del destino es la parte de luz ambiente (`post.blood`): lo que se pone encima la tapa.
+            // El alfa del destino es la parte de luz ambiente (`post.blood`): lo que se pone encima la tapa. En el segundo
+            // destino vale lo mismo, con su propio alfa.
             if blend == 2 { amon.web.Gl.blend(0x0302, 0x0303, 0, 0x0303) } else { amon.web.Gl.blend(0x0302, 1, 0, 1) }
         }
         r.state.blend = blend

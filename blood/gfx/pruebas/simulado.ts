@@ -231,6 +231,7 @@ function fakeGl(canvas: { width: number; height: number }): WebGL2RenderingConte
       framebuffer!.texture = t
     },
     drawBuffers: () => {}, readBuffer: () => {}, createSampler: () => ({}), samplerParameteri: () => {}, bindSampler: () => {},
+    invalidateFramebuffer: () => { if (!framebuffer) problem('se invalida el canvas') },
     checkFramebufferStatus: () => {
       const { color, depth, texture } = framebuffer!
       if (texture) return C['FRAMEBUFFER_COMPLETE']

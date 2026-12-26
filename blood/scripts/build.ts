@@ -5,6 +5,7 @@
  *   bun blood/scripts/build.ts [--rapido]
  */
 import { cpSync, mkdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 const BLOOD = join(import.meta.dir, '..')
@@ -16,7 +17,10 @@ export async function wasm(entry: string, file: string, dev: boolean): Promise<v
   const mode = dev ? ['--dev'] : []
   // Windows no arranca un .sh: ahí va el compilador directo.
   const own = process.platform === 'win32' ? process.env['AMON_BLOOD'] : undefined
-  const run = Bun.spawn([own ?? join(BLOOD, 'scripts/blood.sh'), 'build', entry, ...mode, '--target', 'wasm32', '--emit', 'cdylib', '-o', file], { cwd: BLOOD, stdout: 'inherit', stderr: 'inherit' })
+  // Cada módulo con su propia base: dos compilaciones sobre la misma se pisan y una se cancela.
+  const db = `${process.env['BLOOD_DB'] ?? join(tmpdir(), 'amon-build', Bun.hash(BLOOD).toString(36))}-${entry}`
+  mkdirSync(db, { recursive: true })
+  const run = Bun.spawn([own ?? join(BLOOD, 'scripts/blood.sh'), 'build', entry, ...mode, '--target', 'wasm32', '--emit', 'cdylib', '-o', file], { cwd: BLOOD, env: { ...process.env, BLOOD_DB: db }, stdout: 'inherit', stderr: 'inherit' })
   if (await run.exited !== 0) throw new Error(`no compiló ${entry}`)
 }
 
@@ -31,9 +35,7 @@ if (import.meta.main) {
   cpSync(ASSETS, OUT, { recursive: true })
   cpSync(join(BLOOD, 'web/pagina'), OUT, { recursive: true })
   await bundle([join(BLOOD, 'web/puente/main.ts'), join(BLOOD, 'web/puente/worker.ts')], OUT, !quick)
-  // De a uno: dos compilaciones a la vez sobre la misma carpeta se pisan y una se cancela.
-  await wasm('amon.client.main', join(OUT, 'client.wasm'), quick)
-  await wasm('amon.worker.main', join(OUT, 'worker.wasm'), quick)
+  await Promise.all([wasm('amon.client.main', join(OUT, 'client.wasm'), quick), wasm('amon.worker.main', join(OUT, 'worker.wasm'), quick)])
   const sizes = ['client.wasm', 'worker.wasm', 'main.js', 'worker.js'].map((name) => `${name} ${Math.ceil(Bun.file(join(OUT, name)).size / 1024)} KB`)
   console.log(`blood/dist/client: ${sizes.join(' · ')}`)
 }

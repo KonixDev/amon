@@ -11,8 +11,9 @@
  */
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { createWorld, forestAt, heightAt, sitesOf } from '../../shared/src/worldgen/index.ts'
+import { createWorld, heightAt, sitesOf } from '../../shared/src/worldgen/index.ts'
 import type { SiteKind } from '../../shared/src/worldgen/types.ts'
+import { road } from './lugares.ts'
 
 const ROOT = join(import.meta.dir, '../..')
 const args = process.argv.slice(2)
@@ -35,26 +36,7 @@ mkdirSync(folder, { recursive: true })
 
 const world = createWorld({ seed: 7, size: 4096 })
 const h = (x: number, z: number): number => heightAt(world, x, z)
-/** Parado en un camino, con bosque a los costados y el camino adelante. */
-function road(): { name: string; x: number; y: number; z: number; yaw: number; pitch: number } {
-  const r = world.globals.roads
-  let best = { score: -Infinity, x: 0, z: 0, yaw: 0 }
-  for (let i = 0; i + 7 < r.length; i += 8) {
-    const [x, z, y, , x1, z1, y1] = [r[i]!, r[i + 1]!, r[i + 2]!, 0, r[i + 4]!, r[i + 5]!, r[i + 6]!]
-    const length = Math.hypot(x1 - x, z1 - z)
-    if (length < 1 || y < 4) continue
-    const [dx, dz] = [(x1 - x) / length, (z1 - z) / length]
-    let trees = 0
-    for (const [ahead, side] of [[15, 14], [15, -14], [35, 16], [35, -16], [60, 20], [60, -20]] as const) {
-      const [px, pz] = [x + dx * ahead - dz * side, z + dz * ahead + dx * side]
-      trees += Math.min(forestAt(world, px, pz, h(px, pz)), 0.7)
-    }
-    const score = trees - Math.abs(y1 - y) / length * 6
-    if (score > best.score) best = { score, x, z, yaw: Math.atan2(-dx, -dz) }
-  }
-  return { name: 'camino', x: best.x, y: h(best.x, best.z) + 1.65, z: best.z, yaw: best.yaw, pitch: -0.08 }
-}
-const way = road()
+const way = road(world)
 const views = [way, { ...way, name: 'claro', x: way.x + Math.cos(way.yaw) * 9, z: way.z - Math.sin(way.yaw) * 9, yaw: way.yaw + 0.5, pitch: -0.12 }, ...findViews(world)]
 for (const v of views) if (v.name === 'claro') v.y = h(v.x, v.z) + 1.65
 

@@ -23,6 +23,8 @@ export function exposeForTests(module: Module, scripted: boolean): void {
     Object.assign(handle, {
       run: () => ask('run'), settled: () => ask('settled') === true, time: (day: number) => { ask('time', day) },
       look: (x: number, y: number, z: number, yaw: number, pitch: number) => { ask('look', x, y, z, yaw, pitch) },
+      tally: () => ask('tally'),
+      setting: (id: number, value: number) => { ask('setting', id, value) },
       fell: (stone: number) => { ask('fell', stone) },
       hold: (item: number, aiming: number, hands = 0) => { ask('hold', item, aiming, hands) },
     })

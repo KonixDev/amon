@@ -2,8 +2,8 @@
 /// reflejos en pantalla, la unión de todo eso (`COMPOSE_FRAGMENT`), suavizado temporal, exposición, brillo difuso y el
 /// pase final con la curva, la corrección de color, la nitidez y la viñeta. Los números del aspecto están acá arriba.
 ///
-/// El alfa del búfer de luz lleva cuánto de cada punto es luz ambiente (sin niebla): eso y nada más oscurece la
-/// oclusión. Sin varias muestras por píxel hay un segundo destino, `surface`: normal, rugosidad, y cuánto es sol y espejo. En calidad baja, o si la placa no dibuja en números con coma, no hay nada de esto: los materiales
+/// Hay que saber cuánto de cada punto es luz ambiente (sin niebla): eso y nada más oscurece la oclusión. Va en el alfa del
+/// búfer de luz o, si hacen falta más datos, en un segundo destino, `surface`: normal, rugosidad, espejo, sol y ambiente. En calidad baja, o si la placa no dibuja en números con coma, no hay nada de esto: los materiales
 /// escriben el color terminado en el canvas (`DIRECT_OUTPUT`), con la misma curva y la misma corrección de color.
 namespace amon.gfx
 
@@ -124,6 +124,8 @@ vec3 viewAt( vec2 place, float far ) {
 vec2 placeOf( vec3 v ) {
 	return ( v.xy * vec2( projectionMatrix[ 0 ][ 0 ], projectionMatrix[ 1 ][ 1 ] ) / - v.z - projectionMatrix[ 2 ].xy ) * 0.5 + 0.5;
 }
+// Al revés de `pairUp` (`shader.blood`).
+vec2 pairOf( float v ) { float n = floor( v * 255.0 + 0.5 ); float high = floor( n / 16.0 ); return vec2( high, n - high * 16.0 ) / 15.0; }
 float grain( vec2 at ) { return fract( 52.9829189 * fract( dot( at, vec2( 0.06711056, 0.00583715 ) ) ) ); }
 vec3 octDecode( vec2 e ) {
 	vec3 n = vec3( e, 1.0 - abs( e.x ) - abs( e.y ) );
@@ -425,6 +427,8 @@ void main() {
 	ivec2 whole = textureSize( sceneDepth, 0 );
 	ivec2 here = min( ivec2( gl_FragCoord.xy ) * 2, whole - 1 );
 	vec4 surface = texelFetch( surfaceMap, here, 0 );
+	surface.z = pairOf( surface.z ).x;
+	surface.xy = surface.xy * 2.0 - 1.0;
 	float depth = texelFetch( sceneDepth, here, 0 ).r;
 	if ( depth < 0.04 || depth >= 1.0 || surface.z > 0.5 ) return;
 	vec3 p = viewAt( ( vec2( here ) + 0.5 ) / vec2( whole ), viewDistance( depth ) );
@@ -513,27 +517,29 @@ void main() {
 		}
 	}
 	if ( shadeWeights > 0.0 ) shade.rgb = sumShade / shadeWeights;
-	vec4 surface = parts.w > 0.0 ? texelFetch( surfaceMap, here, 0 ) : vec4( 0.0, 0.0, 1.0, 0.0 );
-	int packed1 = int( surface.w + 0.5 );
+	// x e y: la normal. En z, rugosidad y espejo; en w, cuánto de la luz es sol y cuánto ambiente.
+	vec4 surface = parts.w > 0.0 ? texelFetch( surfaceMap, here, 0 ) : vec4( 0.5, 0.5, 1.0, 0.0 );
+	vec2 polish = pairOf( surface.z );
+	vec2 light = parts.w > 0.0 ? pairOf( surface.w ) : vec2( 0.0, scene.a );
 	if ( parts.x > 0.0 ) {
-		float open = mix( 1.0, shade.r, saturate( scene.a * gradeExtra.z ) );
+		float open = mix( 1.0, shade.r, saturate( light.y * gradeExtra.z ) );
 		// Rebote: en un rincón claro la luz da vueltas y llega con el color de lo que hay.
 		vec3 tone = saturate( color / ( max( color.r, max( color.g, color.b ) ) + 1e-4 ) ) * saturate( dot( color, vec3( 0.333 ) ) * toneMappingExposure * 1.4 );
 		vec3 a = 2.0404 * tone - 0.3324;
 		vec3 b = - 4.7951 * tone + 0.6417;
 		vec3 c = 2.7552 * tone + 0.6903;
 		color *= parts.x > 1.5 ? max( vec3( open ), ( ( open * a + b ) * open + c ) * open ) : vec3( open );
-		if ( parts.x > 1.5 && parts.w > 0.0 ) color *= mix( 1.0, shade.b, float( packed1 / 32 ) / 31.0 );
+		if ( parts.x > 1.5 && parts.w > 0.0 ) color *= mix( 1.0, shade.b, light.x );
 	}
-	if ( parts.z > 0.0 && surface.z < 0.5 ) {
+	if ( parts.z > 0.0 && polish.x < 0.5 ) {
 		vec4 mirror = textureLod( reflectMap, vPlace, 0.0 );
 		if ( mirror.a > 0.0 ) {
 			vec3 look = normalize( viewAt( vPlace, 1.0 ) );
-			vec3 n = octDecode( surface.xy );
+			vec3 n = octDecode( surface.xy * 2.0 - 1.0 );
 			// Lo transparente (agua) no trae cuánto espeja: se saca del ángulo.
-			float shine = packed1 > 0 ? float( packed1 % 32 ) / 31.0 : 0.62 * ( 0.02 + 0.98 * pow( 1.0 - saturate( - dot( look, n ) ), 5.0 ) );
+			float shine = polish.y > 0.0 ? polish.y * polish.y : 0.62 * ( 0.02 + 0.98 * pow( 1.0 - saturate( - dot( look, n ) ), 5.0 ) );
 			vec3 r = ( vec4( reflect( look, n ), 0.0 ) * viewMatrix ).xyz;
-			vec3 dome = skyReflection( r, surface.z );
+			vec3 dome = skyReflection( r, polish.x );
 			// Un piso: lo que falta en la pantalla (el otro lado de las copas) nunca es negro del todo.
 			color = max( color + ( max( mirror.rgb, dome * 0.2 ) - dome ) * shine * mirror.a * 0.85, color * 0.25 );
 		}
@@ -939,7 +945,9 @@ priv fn fit_screen(mut r: Renderer) needs { amon.web.Gl } {
     let post = r.screen.post
     r.screen.width = w
     r.screen.height = h
-    r.screen.scene = new_target(mut r, w, h, .Rgba16f, true)
+    // Con el segundo destino, el color va en 32 bits: la parte de ambiente viaja en el otro (`COMPOSE_FRAGMENT`).
+    let slim: TextureFormat = if amon.web.Gl.info(6) != 0 { .Rg11b10f } else { .Rgba16f }
+    r.screen.scene = new_target(mut r, w, h, if post.surface() { slim } else { .Rgba16f }, true)
     let depth = r.texture(TextureSpec { width: w, height: h, format: .DepthPlain, linear: false })
     r.screen.scene_depth = depth
     amon.web.Gl.framebuffer_texture(DEPTH_ATTACHMENT, r.textures[depth].gl)
@@ -947,7 +955,7 @@ priv fn fit_screen(mut r: Renderer) needs { amon.web.Gl } {
     let nothing = r.noise_texture
     let surface = nothing
     if post.surface() {
-        surface = r.texture(TextureSpec { width: w, height: h, format: .Rgba16f, linear: false })
+        surface = r.texture(TextureSpec { width: w, height: h, format: .Rgba8, linear: false })
         r.screen.surface = surface
         amon.web.Gl.framebuffer_texture(COLOR_ATTACHMENT + 1, r.textures[surface].gl)
         amon.web.Gl.draw_targets(2)
@@ -996,7 +1004,7 @@ priv fn fit_screen(mut r: Renderer) needs { amon.web.Gl } {
         r.set_texture(r.screen.reflect_material, "volumeMap", volume_map)
     }
     if post.composed() {
-        r.screen.lit = new_target(mut r, w, h, .Rgba16f, true)
+        r.screen.lit = new_target(mut r, w, h, slim, true)
         let m = r.screen.compose_material
         r.set_texture(m, "sceneColor", image)
         r.set_texture(m, "sceneDepth", depth)
@@ -1019,7 +1027,7 @@ priv fn fit_screen(mut r: Renderer) needs { amon.web.Gl } {
         let source = image
         for i in 0..BLOOM_LEVELS {
             let by = 4u32 << i.to_u32()
-            r.screen.bloom[i] = new_target(mut r, std.num.max(w / by, 1), std.num.max(h / by, 1), .Rgba16f, true)
+            r.screen.bloom[i] = new_target(mut r, std.num.max(w / by, 1), std.num.max(h / by, 1), slim, true)
             r.set_texture(r.screen.shrink_materials[i], "source", source)
             source = r.screen.bloom[i].texture
         }
@@ -1045,6 +1053,8 @@ priv fn scene_framebuffer(mut r: Renderer) -> u32 needs { amon.web.Gl } {
 /// Un triángulo que tapa todo el destino.
 priv fn pass(mut r: Renderer, to: Target, material: u32) needs { amon.web.Gl } {
     amon.web.Gl.bind_framebuffer(to.framebuffer)
+    // Se pisa entero: que no recargue lo de antes.
+    if to.framebuffer != 0 && r.materials[material].spec.blending == .Opaque { amon.web.Gl.framebuffer_forget() }
     amon.web.Gl.viewport(0, 0, to.width, to.height)
     let program = program_for(mut r, material, 0)
     use_program(mut r, program)
@@ -1162,8 +1172,10 @@ priv fn fill_look(mut r: Renderer, at: u64) {
     let share = if post.volume > 0 { 0.5 } else { 1.0 }
     put(mut r.frame, at + 16, vec3(r.ground, (m.density + m.clouds * l.clouds + m.rain * l.rain) * share, m.height + m.rain_height * l.rain), m.limit)
     let level = r.settings.shadows
-    let taps: [f64; 4] = [5.0, 5.0, 10.0, 16.0]
-    let seekers: [f64; 4] = [0.0, 0.0, 8.0, 12.0]
+    // En alto, el suavizado temporal junta las lecturas de varios cuadros; sin él hacen falta más en cada uno.
+    let taps: [f64; 4] = [5.0, 5.0, if post.temporal { 6.0 } else { 10.0 }, 16.0]
+    // De a 4 por mapa que busca, y a lo sumo dos mapas.
+    let seekers: [f64; 4] = [0.0, 0.0, if post.temporal { 4.0 } else { 8.0 }, 12.0]
     let noise = if post.temporal { (r.frames % 64).to_f64() * 5.588238 } else { 0.0 }
     // El sol abre medio grado; las nubes lo hacen mucho más ancho.
     put(mut r.frame, at + 20, vec3(taps[level], seekers[level], 0.016 + 0.05 * l.clouds), noise)

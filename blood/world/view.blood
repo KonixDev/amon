@@ -47,6 +47,8 @@ const SHADERS_MS: f64 = 12000.0
 /// Cuadros enteros que se dibujan antes de dar el control.
 const WARM_FRAMES: u32 = 4
 const WORKERS: u32 = 4
+/// El suelo es lo más caro de pintar: va después de lo que lo tapa (pasto, árboles, casas) y antes del cielo, que va en 10.
+const GROUND_ORDER: i32 = 5
 const TILES_RESERVED: u32 = 180
 const MAX_RECYCLED: u64 = 16
 /// Los pedidos de recursos del mundo usan los números de `amon_fetched` y `amon_image` desde acá para arriba.
@@ -71,6 +73,8 @@ pub struct WorldView {
     priv page_width: u32 = 0
     priv page_height: u32 = 0
     priv page_dpr: f64 = 1.0
+    /// La resolución que se acomoda sola, con lo que tardan los cuadros.
+    priv pace: Pace = Pace {}
     priv r: amon.gfx.Renderer
     priv assets: amon.gfx.Assets
     priv sky: amon.nature.Sky
@@ -343,17 +347,31 @@ pub fn WorldView.resize(mut w: WorldView, width: u32, height: u32, dpr: f64) nee
     w.page_width = width
     w.page_height = height
     w.page_dpr = dpr
+    let scale = page_scale(w)
+    w.pace = Pace.new(width.to_f64() * height.to_f64() * scale * scale)
+    fit_page(mut w)
+}
+
+/// Píxeles por píxel de la página que piden la ventana y los ajustes.
+priv fn page_scale(w: WorldView) -> f64 {
     let max = if w.r.settings.preset >= amon.gfx.Preset.HIGH { 2.0 } else { 1.0 }
-    let scale = (if dpr > 0.0 && dpr < max { dpr } else { max }) * w.r.settings.resolution
+    let scale = (if w.page_dpr > 0.0 && w.page_dpr < max { w.page_dpr } else { max }) * w.r.settings.resolution
     // Cada píxel de la escena ocupa unos 60 bytes con sus muestras: una pantalla enorme no puede llevarse la memoria.
-    let wanted = width.to_f64() * height.to_f64() * scale * scale
-    w.r.resize(width, height, if wanted > MAX_PIXELS { scale * (MAX_PIXELS / wanted).sqrt() } else { scale })
+    let wanted = w.page_width.to_f64() * w.page_height.to_f64() * scale * scale
+    if wanted > MAX_PIXELS { scale * (MAX_PIXELS / wanted).sqrt() } else { scale }
+}
+
+/// Va antes de dibujar: cambiar el tamaño borra lo que haya en la pantalla.
+priv fn fit_page(mut w: WorldView) needs { amon.web.Gl } {
+    w.r.resize(w.page_width, w.page_height, page_scale(w) * (if w.r.settings.auto_resolution { w.pace.scale() } else { 1.0 }))
 }
 
 /// Cambia los ajustes con la partida andando. `textures` recién vale en la próxima entrada.
 pub fn WorldView.set_settings(mut w: WorldView, settings: amon.gfx.Settings) needs { amon.web.Gl } {
+    let old = w.r.settings
     w.r.set_settings(settings)
-    if w.page_width > 0 { w.resize(w.page_width, w.page_height, w.page_dpr) }
+    // Con otros ajustes, lo que la resolución automática había aprendido ya no vale.
+    if w.page_width > 0 && old != w.r.settings { w.resize(w.page_width, w.page_height, w.page_dpr) }
 }
 pub fn WorldView.settings(w: WorldView) -> amon.gfx.Settings { w.r.settings }
 
@@ -377,6 +395,7 @@ pub fn WorldView.frame(mut w: WorldView, mut e: amon.entities.Entities, dt: f64,
     // Los dos comparten los 3 ms: lo que gastan los recursos se le resta al mundo.
     w.assets.pump(mut w.r, UPLOAD_BUDGET_MS)
     if w.world is .Some(_) { pump_world(mut w, (UPLOAD_BUDGET_MS - w.assets.last_ms).max(1.0)) }
+    if w.r.settings.auto_resolution && w.page_width > 0 && w.pace.frame(dt) { fit_page(mut w) }
     draw_world(mut w, mut e, dt)
     w.counts.frames += 1
     w.fps_frames += 1
@@ -536,7 +555,7 @@ priv fn tile_draw(w: WorldView, at: u32) -> amon.gfx.Draw {
     let node = w.tree.nodes[at]
     // La sombra de las baldosas lejanas no llega a ninguna cascada.
     let cast: u32 = if node.level >= 2 { amon.gfx.CAST_ALL } else { 0 }
-    amon.gfx.Draw { mesh: w.pool.tiles[node.mesh].mesh, material: w.ground_material, matrix: amon.gfx.Mat4.translation(amon.gfx.vec3(node.x, 0.0, node.z)), cast }
+    amon.gfx.Draw { mesh: w.pool.tiles[node.mesh].mesh, material: w.ground_material, matrix: amon.gfx.Mat4.translation(amon.gfx.vec3(node.x, 0.0, node.z)), cast, order: GROUND_ORDER }
 }
 
 priv fn draw_world(mut w: WorldView, mut e: amon.entities.Entities, dt: f64) needs { amon.web.Gl, amon.web.Host } {
@@ -629,6 +648,9 @@ pub fn WorldView.set_resource(mut w: WorldView, resource_id: u32, hp: u8) { w.ve
 
 /// Vuelve a contar el peor cuadro de subida desde ahora.
 pub fn WorldView.reset_peaks(mut w: WorldView) { w.uploads.reset_peak() }
+
+/// El último cuadro, por material: para medir.
+pub fn WorldView.tally(w: WorldView) -> str { w.r.tally() }
 
 pub fn WorldView.stats(w: WorldView) -> Stats {
     Stats {

@@ -1,0 +1,130 @@
+/// La resolución que se acomoda sola: baja un escalón cuando los cuadros no llegan a tiempo y prueba subir cuando sobra.
+/// Cambia de a escalones y con paciencia, porque cada cambio rehace los búferes de la pantalla. No sabe nada de la placa:
+/// solo cuánto tardó cada cuadro.
+namespace amon.world
+
+/// Parte del lado que se dibuja, de más a menos.
+const PACE_STEPS: [f64; 8] = [1.0, 0.88, 0.77, 0.68, 0.6, 0.53, 0.47, 0.42]
+/// Se arranca con a lo sumo estos píxeles (algo más que 1920 × 1080) y nunca se baja de estos (1280 × 720).
+const PACE_START: f64 = 2300000.0
+const PACE_FLOOR: f64 = 900000.0
+/// Segundos que se miran antes de decidir, y cuadros como mínimo.
+const PACE_WINDOW: f64 = 0.7
+const PACE_FRAMES: u32 = 12
+/// Más que esto por cuadro es tarde (54 por segundo); menos que lo otro, a tiempo.
+const PACE_LATE: f64 = 0.0185
+const PACE_FINE: f64 = 0.0178
+/// Un tirón suelto (una carga) no cuenta más que esto; y si pasó un cuarto de segundo, la pestaña estaba tapada.
+const PACE_HICCUP: f64 = 0.07
+const PACE_AWAY: f64 = 0.24
+/// Segundos a tiempo antes de probar un escalón más. Si sale mal se duplica, hasta el tope.
+const PACE_PATIENCE: f64 = 4.0
+const PACE_PATIENCE_MOST: f64 = 120.0
+/// Segundos después de subir en los que llegar tarde es culpa de haber subido.
+const PACE_TRIAL: f64 = 6.0
+/// Una bajada sirvió si el cuadro tarda menos que esta parte de lo que tardaba. Si se llegó abajo de todo y la última no
+/// sirvió, o se está ahí hace rato sin llegar a tiempo, el freno no son los píxeles (una pantalla de 50 Hz, el procesador, el ahorro de energía): eso que tarda pasa a
+/// ser lo normal, y se vuelve a subir mientras no empeore. A los tantos segundos se prueba de nuevo, cada vez más de tarde en tarde.
+const PACE_USEFUL: f64 = 0.95
+const PACE_STUCK: f64 = 20.0
+const PACE_RETRY: f64 = 120.0
+const PACE_RETRY_MOST: f64 = 1920.0
+
+pub struct Pace {
+    priv step: u64 = 0
+    priv last: u64 = 0
+    priv time: f64 = 0.0
+    priv frames: u32 = 0
+    priv late: u32 = 0
+    /// Segundos seguidos a tiempo, y desde la última subida.
+    priv fine: f64 = 0.0
+    priv trial: f64 = 1000.0
+    priv patience: f64 = PACE_PATIENCE
+    /// Lo que tardaba un cuadro justo antes de la última bajada, hasta que se la juzga; y si sirvió.
+    priv before: f64 = 0.0
+    priv useful: bool = false
+    /// Segundos abajo de todo sin llegar a tiempo.
+    priv stuck: f64 = 0.0
+    /// Lo que tarda un cuadro por algo que no son los píxeles; 0 = no hay tal cosa. Vale por `cap_left` segundos.
+    priv cap: f64 = 0.0
+    priv cap_left: f64 = 0.0
+    priv retry: f64 = PACE_RETRY
+}
+
+/// `pixels` = los de la pantalla entera, sin achicar.
+pub fn Pace.new(pixels: f64) -> Pace {
+    let p = Pace {}
+    for i in 0..PACE_STEPS.len() {
+        let size = pixels * PACE_STEPS[i] * PACE_STEPS[i]
+        if i == 0 || size >= PACE_FLOOR { p.last = i }
+        if size > PACE_START && i + 1 < PACE_STEPS.len() { p.step = i + 1 }
+    }
+    if p.step > p.last { p.step = p.last }
+    p
+}
+
+/// Parte del lado que hay que dibujar.
+pub fn Pace.scale(p: Pace) -> f64 { PACE_STEPS[p.step] }
+
+/// Un cuadro que tardó `dt` segundos. `true` = cambió `scale`.
+pub fn Pace.frame(mut p: Pace, dt: f64) -> bool {
+    if !(dt > 0.0) || dt >= PACE_AWAY {
+        p.time = 0.0
+        p.frames = 0
+        return false
+    }
+    p.time += dt.min(PACE_HICCUP)
+    p.frames += 1
+    if p.time < PACE_WINDOW || p.frames < PACE_FRAMES { return false }
+    let each = p.time / p.frames.to_f64()
+    let passed = p.time
+    p.time = 0.0
+    p.frames = 0
+    p.trial += passed
+    if p.before > 0.0 {
+        p.useful = each < p.before * PACE_USEFUL
+        p.before = 0.0
+    }
+    if p.cap > 0.0 {
+        p.cap_left -= passed
+        if p.cap_left <= 0.0 || each < p.cap * 0.9 { p.cap = 0.0 }
+    }
+    if each > PACE_LATE.max(p.cap * 1.08) {
+        p.fine = 0.0
+        p.late += 1
+        p.stuck = if p.step >= p.last { p.stuck + passed } else { 0.0 }
+        // Apenas tarde: puede ser un mal rato. Muy tarde: ya.
+        if p.late < 2 && each < PACE_LATE * 1.3 { return false }
+        return go_down(mut p, each)
+    }
+    p.late = 0
+    if each > PACE_FINE.max(p.cap * 1.04) { return false }
+    p.stuck = 0.0
+    p.fine += passed
+    // La última subida salió bien: la próxima no hace falta pensarla tanto.
+    if p.trial > PACE_TRIAL && p.trial < 100.0 { p.patience = PACE_PATIENCE }
+    if p.step == 0 || p.fine < p.patience { return false }
+    p.step -= 1
+    p.fine = 0.0
+    p.trial = 0.0
+    true
+}
+
+priv fn go_down(mut p: Pace, each: f64) -> bool {
+    p.late = 0
+    if p.trial < PACE_TRIAL { p.patience = (p.patience * 2.0).min(PACE_PATIENCE_MOST) }
+    p.trial = 1000.0
+    if p.step >= p.last {
+        if !p.useful || p.stuck > PACE_STUCK {
+            p.stuck = 0.0
+            p.cap = each
+            p.cap_left = p.retry
+            p.retry = (p.retry * 2.0).min(PACE_RETRY_MOST)
+        }
+        return false
+    }
+    let jump: u64 = if each > PACE_LATE * 2.2 { 3 } else if each > PACE_LATE * 1.4 { 2 } else { 1 }
+    p.step = std.num.min(p.step + jump, p.last)
+    p.before = each
+    true
+}

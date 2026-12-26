@@ -74,7 +74,8 @@ export function createGl(
   const parallel = gl.getExtension('KHR_parallel_shader_compile')
   const anisotropic = gl.getExtension('EXT_texture_filter_anisotropic')
   const multi = gl.getExtension('WEBGL_multi_draw')
-  const floats = gl.getExtension('EXT_color_buffer_float') ?? gl.getExtension('EXT_color_buffer_half_float')
+  const wide = gl.getExtension('EXT_color_buffer_float')
+  const floats = wide ?? gl.getExtension('EXT_color_buffer_half_float')
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
   gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false)
@@ -177,6 +178,8 @@ export function createGl(
       if (what === 3) return gl.isContextLost() ? 1 : 0
       if (!floats) return 0
       if (what === 4) return 1
+      // R11F_G11F_B10F solo se dibuja con la extensión entera.
+      if (what === 6) return wide ? 1 : 0
       const samples: unknown = gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA16F, gl.SAMPLES)
       return samples instanceof Int32Array ? samples[0] ?? 0 : 0
     },
@@ -443,6 +446,7 @@ export function createGl(
       }
       gl.bindSampler(unit, plain)
     },
+    gl_framebuffer_forget(): void { gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.COLOR_ATTACHMENT0]) },
     gl_framebuffer_check(): number {
       const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER)
       if (status !== gl.FRAMEBUFFER_COMPLETE) warn(`framebuffer incompleto: 0x${status.toString(16)}`)
