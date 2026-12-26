@@ -1,0 +1,1290 @@
+/// Armado de programas GLSL ES 3.00 por trozos. Los trozos llevan el nombre que tienen en Three.js y se pegan con
+/// `#include <nombre>`; un material los cambia con `Piece`, igual que `onBeforeCompile` en `client/src/render/`.
+/// Las cuentas de luz son las de `MeshStandardMaterial` r188 (Three.js, licencia MIT, © 2010-2026 three.js authors)
+/// con lo que `atmosphere.ts` le cambia: cascadas, niebla con altura y color del cielo.
+namespace amon.gfx
+
+@derive(Copy)
+pub enum How { Replace, Before, After }
+
+/// Cambio de un trozo de shader. `at` = nombre del trozo, de vértices o de fragmentos (la lista, en README.md).
+pub struct Piece { pub at: str, pub how: How, pub text: str }
+
+pub fn replace_piece(at: str, text: str) -> Piece { Piece { at: at.clone(), how: .Replace, text: text.clone() } }
+pub fn before_piece(at: str, text: str) -> Piece { Piece { at: at.clone(), how: .Before, text: text.clone() } }
+pub fn after_piece(at: str, text: str) -> Piece { Piece { at: at.clone(), how: .After, text: text.clone() } }
+
+@derive(Copy, Eq)
+pub enum ShaderKind {
+    /// Luz completa: GGX, ambiente, luces puntuales, sombras.
+    Standard
+    /// Color parejo, sin luz: líneas, vista previa, lo encendido.
+    Basic
+    /// Rectángulo que mira a la cámara.
+    Sprite
+    /// `gl.POINTS` con tamaño en metros.
+    Points
+    /// El material trae los dos shaders enteros en `vertex` y `fragment`.
+    Raw
+}
+
+pub struct BadShader { pub why: str }
+
+pub struct Source { pub vertex: str, pub fragment: str }
+
+/// Luces puntuales como mucho.
+pub const MAX_POINT_LIGHTS: u64 = 16
+pub const MAX_CASCADES: u64 = 4
+
+/// Lugar fijo de cada atributo: cualquier malla sirve con cualquier programa. `position` siempre es el 0.
+pub const ATTRIBUTES: str = "position=0 normal=1 uv=2 color=3 skinIndex=4 skinWeight=5 sway=6 instanceMatrix=7 morphPosition=11 morphNormal=12 matA=11 matB=12 place=11 tint=12 kindYaw=12 bank=13 extraA=13 extraB=14 extraC=15"
+
+/// Lugar de un atributo por nombre.
+pub fn attribute_location(name: str) -> Option<u32> {
+    for pair in ATTRIBUTES.split(" ") {
+        let parts = pair.split("=")
+        if parts[0] == name { return .Some((std.num.parse_u64(parts[1]) ?? 0).to_u32()) }
+    }
+    .None
+}
+
+// — Encabezado común —
+
+const PRECISION: str = r#"
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+precision highp sampler2DArray;
+precision highp sampler2DArrayShadow;
+precision highp usampler2D;
+"#
+
+/// Lo que vale igual para todos los objetos de una pasada. El orden y el relleno son los de `Frame` en
+/// `renderer.blood` (std140): si cambia uno, cambia el otro.
+const FRAME: str = r#"
+layout(std140) uniform Frame {
+	mat4 projectionMatrix;
+	mat4 viewMatrix;
+	mat4 shadowMatrix[ 4 ];
+	vec4 shadowLook[ 4 ];
+	vec3 cameraPosition;
+	float time;
+	vec3 hemisphereSky;
+	float fogNear;
+	vec3 hemisphereGround;
+	float fogFar;
+	vec3 keyLightColor;
+	float toneMappingExposure;
+	vec3 keyLightDirection;
+	float viewportHeight;
+	vec3 fogColor;
+	float pointLightCount;
+	vec3 hemisphereUp;
+	float cascadeCount;
+	vec4 pointLightPosition[ 16 ];
+	vec4 pointLightColor[ 16 ];
+	// Clima, de 0 a 1: x = suelo mojado, y = nubes, z = lluvia, w = viento.
+	vec4 weather;
+	// La corrección de color (`Grade` en `post.blood`): saturación, contraste, oliva, negros · sombras y hasta dónde
+	// llegan · luces y viñeta · nitidez, brillo, sombra de contacto y umbral del brillo.
+	vec4 gradeTone;
+	vec4 gradeShadow;
+	vec4 gradeLight;
+	vec4 gradeExtra;
+	// Bancos de niebla: x = altura del suelo, y = densidad por metro, z = alto del banco, w = tope por metro.
+	vec4 mist;
+	// Sombras: x = muestras, y = las que buscan quién tapa (0 = borde fijo), z = metros de penumbra por metro hasta lo
+	// que tapa, w = corrimiento del ruido de este cuadro.
+	vec4 shadowFx;
+	// x = 1 si no hay varias muestras por píxel, y = 1 si la niebla baja la hace el pase de volumen, z = suavizado
+	// temporal, w = exposición automática.
+	vec4 screenFx;
+	// El cielo hacia +x, −x, +z y −z respecto del promedio.
+	vec4 skySide[ 4 ];
+	// Del ojo de ahora a la pantalla del cuadro anterior.
+	mat4 reproject;
+};
+"#
+
+const VERTEX_PREFIX: str = r#"
+#define attribute in
+#define varying out
+#define texture2D texture
+uniform mat4 modelMatrix;
+uniform mat4 modelViewMatrix;
+uniform mat3 normalMatrix;
+uniform vec4 drawColor;
+uniform vec4 drawExtra;
+uniform sampler2D noiseMap;
+attribute vec3 position;
+attribute vec3 normal;
+attribute vec2 uv;
+#ifdef USE_INSTANCING
+	attribute mat4 instanceMatrix;
+#endif
+#ifdef USE_COLOR
+	attribute vec4 color;
+#endif
+#ifdef USE_SKINNING
+	attribute vec4 skinIndex;
+	attribute vec4 skinWeight;
+#endif
+#ifdef USE_MORPH
+	attribute vec3 morphPosition;
+	attribute vec3 morphNormal;
+	uniform float morphInfluence;
+#endif
+"#
+
+const FRAGMENT_PREFIX: str = r#"
+#define varying in
+#define texture2D texture
+#define gl_FragColor pc_fragColor
+uniform vec4 drawColor;
+uniform vec4 drawExtra;
+uniform sampler2D noiseMap;
+// Cuánto de la luz del punto es ambiente, de 0 a 1: es lo que oscurecen las sombras de contacto.
+float ambientShare = 0.0;
+// Lo que ven los pases de `post.blood`: normal en el espacio de la cámara, rugosidad y, en lo transparente, 1 si vale.
+vec4 surfaceInfo = vec4( 0.0, 0.0, 1.0, 0.0 );
+// Parte de la luz que es del sol, y cuánto espeja la superficie.
+float surfaceDirect = 0.0;
+float surfaceShine = 0.0;
+vec2 octEncode( vec3 n ) {
+	n /= abs( n.x ) + abs( n.y ) + abs( n.z );
+	return n.z >= 0.0 ? n.xy : ( 1.0 - abs( n.yx ) ) * vec2( n.x >= 0.0 ? 1.0 : - 1.0, n.y >= 0.0 ? 1.0 : - 1.0 );
+}
+/// Para un `.Raw` transparente que quiera reflejos en pantalla: normal en el espacio de la cámara.
+void setSurface( vec3 viewNormal, float roughness ) { surfaceInfo = vec4( octEncode( viewNormal ), roughness, 1.0 ); }
+"#
+
+const FRAGMENT_OUT: str = "layout(location = 0) out highp vec4 pc_fragColor;\n#ifndef DIRECT_OUTPUT\nlayout(location = 1) out highp vec4 pc_surface;\n#endif\n"
+
+const COMMON: str = r#"
+#define PI 3.141592653589793
+#define PI2 6.283185307179586
+#define RECIPROCAL_PI 0.3183098861837907
+#define EPSILON 1e-6
+#define saturate( a ) clamp( a, 0.0, 1.0 )
+float pow2( const in float x ) { return x * x; }
+vec3 pow2( const in vec3 x ) { return x * x; }
+float pow4( const in float x ) { float x2 = x * x; return x2 * x2; }
+"#
+
+// — Vértices —
+
+const STANDARD_VERTEX: str = r#"
+varying vec3 vViewPosition;
+#include <common>
+#include <uv_pars_vertex>
+#include <color_pars_vertex>
+#include <batching_pars_vertex>
+#include <fog_pars_vertex>
+#include <normal_pars_vertex>
+#include <skinning_pars_vertex>
+#include <shadowmap_pars_vertex>
+#include <pars_vertex>
+void main() {
+	#include <uv_vertex>
+	#include <color_vertex>
+	#include <batching_vertex>
+	#include <beginnormal_vertex>
+	#include <morphnormal_vertex>
+	#include <skinbase_vertex>
+	#include <skinnormal_vertex>
+	#include <defaultnormal_vertex>
+	#include <normal_vertex>
+	#include <begin_vertex>
+	#include <morphtarget_vertex>
+	#include <skinning_vertex>
+	#include <project_vertex>
+	vViewPosition = - mvPosition.xyz;
+	#include <worldpos_vertex>
+	#include <shadowmap_vertex>
+	#include <fog_vertex>
+}
+"#
+
+/// Pasada de sombra: la misma deformación, solo la posición.
+const DEPTH_VERTEX: str = r#"
+#include <common>
+#include <uv_pars_vertex>
+#include <batching_pars_vertex>
+#include <skinning_pars_vertex>
+#include <pars_vertex>
+void main() {
+	#include <uv_vertex>
+	#include <batching_vertex>
+	#include <beginnormal_vertex>
+	#include <skinbase_vertex>
+	#include <begin_vertex>
+	#include <morphtarget_vertex>
+	#include <skinning_vertex>
+	#include <project_vertex>
+}
+"#
+
+const BASIC_VERTEX: str = r#"
+#include <common>
+#include <uv_pars_vertex>
+#include <color_pars_vertex>
+#include <batching_pars_vertex>
+#include <fog_pars_vertex>
+#include <skinning_pars_vertex>
+#include <pars_vertex>
+void main() {
+	#include <uv_vertex>
+	#include <color_vertex>
+	#include <batching_vertex>
+	#include <skinbase_vertex>
+	#include <begin_vertex>
+	#include <morphtarget_vertex>
+	#include <skinning_vertex>
+	#include <project_vertex>
+	#include <fog_vertex>
+}
+"#
+
+/// `drawExtra.x` = giro en radianes.
+const SPRITE_VERTEX: str = r#"
+#include <common>
+#include <uv_pars_vertex>
+#include <fog_pars_vertex>
+#include <pars_vertex>
+void main() {
+	#include <uv_vertex>
+	vec4 mvPosition = modelViewMatrix[ 3 ];
+	vec2 scale = vec2( length( modelMatrix[ 0 ].xyz ), length( modelMatrix[ 1 ].xyz ) );
+	vec2 aligned = position.xy * scale;
+	float turnCos = cos( drawExtra.x );
+	float turnSin = sin( drawExtra.x );
+	mvPosition.xy += vec2( turnCos * aligned.x - turnSin * aligned.y, turnSin * aligned.x + turnCos * aligned.y );
+	gl_Position = projectionMatrix * mvPosition;
+	#include <fog_vertex>
+}
+"#
+
+/// `drawExtra.x` = tamaño en metros.
+const POINTS_VERTEX: str = r#"
+#include <common>
+#include <color_pars_vertex>
+#include <fog_pars_vertex>
+#include <pars_vertex>
+void main() {
+	#include <color_vertex>
+	#include <begin_vertex>
+	#include <project_vertex>
+	gl_PointSize = drawExtra.x * ( viewportHeight * 0.5 / - mvPosition.z );
+	#include <fog_vertex>
+}
+"#
+
+const UV_PARS_VERTEX: str = r#"
+varying vec2 vUv;
+#define vMapUv vUv
+#ifdef USE_UV_TRANSFORM
+	uniform mat3 uvTransform;
+#endif
+"#
+const UV_VERTEX: str = r#"
+#ifdef USE_UV_TRANSFORM
+	vUv = ( uvTransform * vec3( uv, 1.0 ) ).xy;
+#else
+	vUv = uv;
+#endif
+"#
+const COLOR_PARS_VERTEX: str = r#"
+#ifdef USE_COLOR
+	varying vec4 vColor;
+#endif
+"#
+const COLOR_VERTEX: str = r#"
+#ifdef USE_COLOR
+	vColor = color;
+#endif
+"#
+const BATCHING_PARS_VERTEX: str = r#"
+#ifdef USE_BATCHING
+	#ifndef HAS_MULTI_DRAW
+		uniform int drawId;
+		#define gl_DrawID drawId
+	#endif
+	uniform highp sampler2D batchingTexture;
+	uniform highp usampler2D batchingIdTexture;
+	mat4 getBatchingMatrix( const in int draw ) {
+		int size = textureSize( batchingIdTexture, 0 ).x;
+		int id = int( texelFetch( batchingIdTexture, ivec2( draw % size, draw / size ), 0 ).r );
+		int across = textureSize( batchingTexture, 0 ).x / 4;
+		int x = ( id % across ) * 4;
+		int y = id / across;
+		return mat4(
+			texelFetch( batchingTexture, ivec2( x, y ), 0 ), texelFetch( batchingTexture, ivec2( x + 1, y ), 0 ),
+			texelFetch( batchingTexture, ivec2( x + 2, y ), 0 ), texelFetch( batchingTexture, ivec2( x + 3, y ), 0 ) );
+	}
+#endif
+"#
+const BATCHING_VERTEX: str = r#"
+#ifdef USE_BATCHING
+	mat4 batchingMatrix = getBatchingMatrix( gl_DrawID );
+#endif
+"#
+const FOG_PARS_VERTEX: str = r#"
+#ifdef USE_FOG
+	varying vec3 vFogRay;
+#endif
+"#
+const FOG_VERTEX: str = r#"
+#ifdef USE_FOG
+	vFogRay = transpose( mat3( viewMatrix ) ) * mvPosition.xyz;
+#endif
+"#
+const NORMAL_PARS_VERTEX: str = "varying vec3 vNormal;\n"
+
+/// Los huesos de todos los cuerpos en una textura: una fila por esqueleto, cuatro texeles por hueso.
+const SKINNING_PARS_VERTEX: str = r#"
+#ifdef USE_SKINNING
+	uniform highp sampler2D boneTexture;
+	uniform int boneRow;
+	mat4 getBoneMatrix( const in float i ) {
+		int x = int( i ) * 4;
+		return mat4(
+			texelFetch( boneTexture, ivec2( x, boneRow ), 0 ), texelFetch( boneTexture, ivec2( x + 1, boneRow ), 0 ),
+			texelFetch( boneTexture, ivec2( x + 2, boneRow ), 0 ), texelFetch( boneTexture, ivec2( x + 3, boneRow ), 0 ) );
+	}
+#endif
+"#
+const SHADOWMAP_PARS_VERTEX: str = r#"
+#ifdef USE_SHADOWMAP
+	varying vec3 vShadowPlace;
+	varying vec3 vShadowNormal;
+#endif
+"#
+const BEGINNORMAL_VERTEX: str = "vec3 objectNormal = vec3( normal );\n"
+const MORPHNORMAL_VERTEX: str = r#"
+#ifdef USE_MORPH
+	objectNormal = mix( objectNormal, morphNormal, morphInfluence );
+#endif
+"#
+const SKINBASE_VERTEX: str = r#"
+#ifdef USE_SKINNING
+	mat4 skinMatrix = getBoneMatrix( skinIndex.x ) * skinWeight.x + getBoneMatrix( skinIndex.y ) * skinWeight.y
+		+ getBoneMatrix( skinIndex.z ) * skinWeight.z + getBoneMatrix( skinIndex.w ) * skinWeight.w;
+#endif
+"#
+const SKINNORMAL_VERTEX: str = r#"
+#ifdef USE_SKINNING
+	objectNormal = ( skinMatrix * vec4( objectNormal, 0.0 ) ).xyz;
+#endif
+"#
+const DEFAULTNORMAL_VERTEX: str = r#"
+vec3 transformedNormal = objectNormal;
+#ifdef USE_BATCHING
+	mat3 bm = mat3( batchingMatrix );
+	transformedNormal /= vec3( dot( bm[ 0 ], bm[ 0 ] ), dot( bm[ 1 ], bm[ 1 ] ), dot( bm[ 2 ], bm[ 2 ] ) );
+	transformedNormal = bm * transformedNormal;
+#endif
+#ifdef USE_INSTANCING
+	mat3 im = mat3( instanceMatrix );
+	transformedNormal /= vec3( dot( im[ 0 ], im[ 0 ] ), dot( im[ 1 ], im[ 1 ] ), dot( im[ 2 ], im[ 2 ] ) );
+	transformedNormal = im * transformedNormal;
+#endif
+transformedNormal = normalMatrix * transformedNormal;
+#ifdef FLIP_SIDED
+	transformedNormal = - transformedNormal;
+#endif
+"#
+const NORMAL_VERTEX: str = "vNormal = normalize( transformedNormal );\n"
+const BEGIN_VERTEX: str = "vec3 transformed = vec3( position );\n"
+const MORPHTARGET_VERTEX: str = r#"
+#ifdef USE_MORPH
+	transformed = mix( transformed, morphPosition, morphInfluence );
+#endif
+"#
+const SKINNING_VERTEX: str = r#"
+#ifdef USE_SKINNING
+	transformed = ( skinMatrix * vec4( transformed, 1.0 ) ).xyz;
+#endif
+"#
+const PROJECT_VERTEX: str = r#"
+vec4 mvPosition = vec4( transformed, 1.0 );
+#ifdef USE_BATCHING
+	mvPosition = batchingMatrix * mvPosition;
+#endif
+#ifdef USE_INSTANCING
+	mvPosition = instanceMatrix * mvPosition;
+#endif
+mvPosition = modelViewMatrix * mvPosition;
+gl_Position = projectionMatrix * mvPosition;
+#ifndef DEPTH_PASS
+	// Lo que va en la mano (`Draw.front`) se corta recién a 2 cm del ojo: si no, la manga y la culata se ven huecas.
+	if ( drawExtra.w > 0.5 ) gl_Position.z = gl_Position.w - 0.04;
+#endif
+"#
+const WORLDPOS_VERTEX: str = r#"
+#ifdef USE_SHADOWMAP
+	vec4 worldPosition = vec4( transformed, 1.0 );
+	#ifdef USE_BATCHING
+		worldPosition = batchingMatrix * worldPosition;
+	#endif
+	#ifdef USE_INSTANCING
+		worldPosition = instanceMatrix * worldPosition;
+	#endif
+	worldPosition = modelMatrix * worldPosition;
+#endif
+"#
+/// `shadowLook` = corrimiento por la normal, corrimiento de profundidad, radio y lado de un texel.
+const SHADOWMAP_VERTEX: str = r#"
+#ifdef USE_SHADOWMAP
+	vShadowNormal = normalize( ( vec4( transformedNormal, 0.0 ) * viewMatrix ).xyz );
+	vShadowPlace = worldPosition.xyz;
+#endif
+"#
+
+// — Fragmentos —
+
+const STANDARD_FRAGMENT: str = r#"
+uniform vec3 diffuse;
+uniform float opacity;
+uniform vec3 emissive;
+uniform float roughness;
+uniform float metalness;
+varying vec3 vViewPosition;
+#include <common>
+#include <color_pars_fragment>
+#include <uv_pars_fragment>
+#include <map_pars_fragment>
+#include <alphatest_pars_fragment>
+#include <fog_pars_fragment>
+#include <lights_pars_begin>
+#include <normal_pars_fragment>
+#include <lights_physical_pars_fragment>
+#include <shadowmap_pars_fragment>
+#include <normalmap_pars_fragment>
+#include <tonemapping_pars_fragment>
+#include <pars_fragment>
+void main() {
+	vec4 diffuseColor = vec4( diffuse, opacity ) * drawColor;
+	ReflectedLight reflectedLight = ReflectedLight( vec3( 0.0 ), vec3( 0.0 ), vec3( 0.0 ), vec3( 0.0 ) );
+	vec3 totalEmissiveRadiance = emissive;
+	#include <map_fragment>
+	#include <color_fragment>
+	#include <alphatest_fragment>
+	#include <roughnessmap_fragment>
+	#include <metalnessmap_fragment>
+	#include <normal_fragment_begin>
+	#include <normal_fragment_maps>
+	#include <emissivemap_fragment>
+	#include <lights_physical_fragment>
+	#include <lights_fragment_begin>
+	#include <lights_fragment_end>
+	#include <aomap_fragment>
+	vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;
+	vec3 totalSpecular = reflectedLight.directSpecular + reflectedLight.indirectSpecular;
+	vec3 outgoingLight = totalDiffuse + totalSpecular + totalEmissiveRadiance;
+	const vec3 LUMA = vec3( 0.2126, 0.7152, 0.0722 );
+	ambientShare = saturate( dot( reflectedLight.indirectDiffuse + reflectedLight.indirectSpecular, LUMA ) / max( dot( outgoingLight, LUMA ), 1e-5 ) );
+	surfaceInfo.xyz = vec3( octEncode( normal ), material.roughness );
+	surfaceDirect = saturate( surfaceDirect / max( dot( outgoingLight, LUMA ), 1e-5 ) );
+	surfaceShine = saturate( dot( material.specularColorBlended * material.dfg.x + material.dfg.y, LUMA ) );
+	#include <opaque_fragment>
+	#include <tonemapping_fragment>
+	#include <colorspace_fragment>
+}
+"#
+
+/// `depth_fragment` está vacío: es el lugar para recortar la sombra con algo propio.
+const DEPTH_FRAGMENT: str = r#"
+#include <common>
+#include <uv_pars_fragment>
+#include <map_pars_fragment>
+#include <alphatest_pars_fragment>
+#include <depth_pars_fragment>
+void main() {
+	#ifdef USE_ALPHATEST
+		vec4 diffuseColor = vec4( 1.0 );
+		#ifdef USE_MAP
+			diffuseColor = texture2D( map, vUv );
+		#endif
+		if ( diffuseColor.a < alphaTest ) discard;
+	#endif
+	#include <depth_fragment>
+}
+"#
+
+const BASIC_FRAGMENT: str = r#"
+uniform vec3 diffuse;
+uniform float opacity;
+#include <common>
+#include <color_pars_fragment>
+#include <uv_pars_fragment>
+#include <map_pars_fragment>
+#include <alphatest_pars_fragment>
+#include <fog_pars_fragment>
+#include <tonemapping_pars_fragment>
+#include <pars_fragment>
+void main() {
+	vec4 diffuseColor = vec4( diffuse, opacity ) * drawColor;
+	#include <map_fragment>
+	#include <color_fragment>
+	#include <alphatest_fragment>
+	vec3 outgoingLight = diffuseColor.rgb;
+	#include <opaque_fragment>
+	#include <tonemapping_fragment>
+	#include <colorspace_fragment>
+}
+"#
+
+const POINTS_FRAGMENT: str = r#"
+uniform vec3 diffuse;
+uniform float opacity;
+#include <common>
+#include <color_pars_fragment>
+#include <map_pars_fragment>
+#include <alphatest_pars_fragment>
+#include <fog_pars_fragment>
+#include <tonemapping_pars_fragment>
+#include <pars_fragment>
+void main() {
+	vec4 diffuseColor = vec4( diffuse, opacity ) * drawColor;
+	#include <map_particle_fragment>
+	#include <color_fragment>
+	#include <alphatest_fragment>
+	vec3 outgoingLight = diffuseColor.rgb;
+	#include <opaque_fragment>
+	#include <tonemapping_fragment>
+	#include <colorspace_fragment>
+}
+"#
+
+const COLOR_PARS_FRAGMENT: str = r#"
+#ifdef USE_COLOR
+	varying vec4 vColor;
+#endif
+"#
+const UV_PARS_FRAGMENT: str = r#"
+varying vec2 vUv;
+#define vMapUv vUv
+"#
+const MAP_PARS_FRAGMENT: str = r#"
+#ifdef USE_MAP
+	uniform sampler2D map;
+#endif
+#ifdef USE_ORMMAP
+	uniform sampler2D ormMap;
+#endif
+#ifdef USE_AOMAP
+	uniform float aoMapIntensity;
+#endif
+#ifdef USE_EMISSIVEMAP
+	uniform sampler2D emissiveMap;
+#endif
+"#
+const ALPHATEST_PARS_FRAGMENT: str = r#"
+#ifdef USE_ALPHATEST
+	uniform float alphaTest;
+#endif
+"#
+
+/// Dirección → coordenadas en la tabla del cielo (más filas cerca del horizonte). `skyReflection` es lo que refleja
+/// del cielo una superficie: `dir` en el mundo, ya reflejada; pulida ve la tabla y áspera, el promedio de la bóveda.
+/// Está en todos los materiales con luz y en cualquier `.Raw` que incluya este trozo.
+const SKY_LOOKUP: str = r#"
+#ifndef SKY_LOOKUP
+#define SKY_LOOKUP
+	uniform sampler2D skyTable;
+	vec3 skyColor( vec3 dir ) {
+		float e = asin( clamp( dir.y, -1.0, 1.0 ) ) / 1.5707963;
+		return textureLod( skyTable, vec2( atan( dir.x, dir.z ) / 6.2831853 + 0.5, 0.5 + 0.5 * sign( e ) * sqrt( abs( e ) ) ), 0.0 ).rgb;
+	}
+	vec3 skyReflection( vec3 dir, float roughness ) {
+		float spread = roughness * roughness;
+		// Por debajo del horizonte no hay cielo: se ve el suelo, con el borde tan blando como áspera sea la superficie.
+		float soft = 0.06 + spread * 0.9;
+		float above = smoothstep( - soft, soft, dir.y );
+		vec3 dome = hemisphereSky * 0.31831;
+		vec3 up = normalize( vec3( dir.x, max( dir.y, 0.0 ) + 0.02 + spread * 0.5, dir.z ) );
+		float e = asin( clamp( up.y, 0.0, 1.0 ) ) / 1.5707963;
+		// Los mapas chicos de la tabla son el cielo ya desenfocado.
+		vec3 sharp = textureLod( skyTable, vec2( atan( up.x, up.z ) / 6.2831853 + 0.5, 0.5 + 0.5 * sqrt( e ) ), roughness * 4.5 ).rgb;
+		vec3 sky = mix( sharp, dome, smoothstep( 0.2, 0.85, roughness ) );
+		return mix( hemisphereGround * 0.31831, sky, above );
+	}
+#endif
+"#
+/// Bancos de niebla baja (`Mist` en `post.blood`). Entre el ojo y el punto se suma, por tramos, cuánto banco hay a esa
+/// altura (la cuenta es exacta) por una mancha de ruido que se corre con el viento.
+const MIST_PARS_FRAGMENT: str = r#"
+#ifdef LOW_QUALITY
+	#define MIST_PARTS 2
+#else
+	#define MIST_PARTS 3
+#endif
+// Metros desde los que un banco ya no suma, y tamaño de las manchas (vueltas de la textura de ruido por metro).
+#define MIST_REACH 700.0
+#define MIST_PATCH 0.0042
+// Lo más ralo y lo más espeso de las manchas, y cuánto se corren por segundo.
+#define MIST_THIN 0.2
+#define MIST_THICK 1.8
+#define MIST_DRIFT 0.0012
+// Resplandor hacia el sol.
+#define MIST_GLOW 0.1
+/// Primitiva de la densidad según la altura: pareja abajo del suelo, se afina para arriba.
+float mistColumn( float y ) { return y < 0.0 ? y : mist.z * ( 1.0 - exp( - y / mist.z ) ); }
+float mistAmount( vec3 ray ) {
+	if ( mist.y <= 0.0 ) return 0.0;
+	float whole = length( ray );
+	float d = min( whole, MIST_REACH );
+	vec3 dir = ray / max( whole, 1e-4 );
+	float eye = cameraPosition.y - mist.x;
+	float depth = 0.0;
+	float from = 0.0;
+	for ( int i = 1; i <= MIST_PARTS; i ++ ) {
+		float k = float( i ) / float( MIST_PARTS );
+		float to = d * k * k;
+		float y0 = eye + dir.y * from;
+		float y1 = eye + dir.y * to;
+		float rise = y1 - y0;
+		float level = abs( rise ) < 0.05 ? ( y0 < 0.0 ? 1.0 : exp( - y0 / mist.z ) ) : ( mistColumn( y1 ) - mistColumn( y0 ) ) / rise;
+		vec2 middle = cameraPosition.xz + dir.xz * ( 0.5 * ( from + to ) );
+		vec4 clump = textureLod( noiseMap, middle * MIST_PATCH + vec2( time, time * 0.6 ) * MIST_DRIFT * ( 0.4 + weather.w ), 1.0 );
+		depth += ( to - from ) * level * mix( MIST_THIN, MIST_THICK, smoothstep( 0.3, 0.72, clump.r * 0.65 + clump.g * 0.35 ) );
+		from = to;
+	}
+	// El tope por metro asegura que un jugador a 60 m se siga viendo.
+	return 1.0 - exp( - min( depth * mist.y, whole * mist.w ) );
+}
+vec3 mistGlow( vec3 ray ) {
+	vec3 sunWay = ( vec4( keyLightDirection, 0.0 ) * viewMatrix ).xyz;
+	float mu = max( dot( normalize( ray ), sunWay ), 0.0 );
+	float mu2 = mu * mu;
+	return keyLightColor * ( MIST_GLOW * mu2 * mu2 * mu2 );
+}
+"#
+/// `fogNear` = densidad, `fogFar` = altura en la que se afina.
+const FOG_PARS_FRAGMENT: str = r#"
+#ifdef USE_FOG
+	varying vec3 vFogRay;
+	#ifdef SKY_FOG
+		#include <sky_lookup>
+	#endif
+	#include <mist_pars_fragment>
+	float fogAmount( vec3 ray ) {
+		float d = length( ray );
+		float k = ray.y / fogFar;
+		float slab = abs( k ) < 1e-3 ? 1.0 : ( 1.0 - exp( - k ) ) / k;
+		float depth = fogNear * exp( - max( cameraPosition.y, 0.0 ) / fogFar ) * d * slab;
+		return 1.0 - exp( - depth );
+	}
+	vec3 fogTint( vec3 ray ) {
+		#ifdef SKY_FOG
+			vec3 dir = normalize( ray );
+			vec3 c = skyColor( normalize( vec3( dir.x, max( dir.y, 0.0 ) + 0.015, dir.z ) ) );
+			// Cerca del ojo el resplandor del sol todavía no se juntó: sin esto quema lo que está a contraluz.
+			float glow = 1.0 - smoothstep( 300.0, 2500.0, length( ray ) );
+			return c / ( 1.0 + glow * 0.9 * max( c.r - 0.45, 0.0 ) );
+		#else
+			return fogColor;
+		#endif
+	}
+#endif
+"#
+
+/// La luz ambiente. `AMBIENT_WALLS` = cuánto pierde una pared contra el suelo con el cielo cubierto (la bóveda nublada
+/// alumbra más de arriba); `AMBIENT_SIDE` = cuánto más claro es el lado del sol, aunque no se lo vea.
+const LIGHTS_PARS_BEGIN: str = r#"
+#include <sky_lookup>
+#define AMBIENT_WALLS 0.5
+#define AMBIENT_SIDE 0.2
+uniform bool receiveShadow;
+struct IncidentLight { vec3 color; vec3 direction; };
+struct ReflectedLight { vec3 directDiffuse; vec3 directSpecular; vec3 indirectDiffuse; vec3 indirectSpecular; };
+vec3 BRDF_Lambert( const in vec3 diffuseColor ) { return RECIPROCAL_PI * diffuseColor; }
+vec3 F_Schlick( const in vec3 f0, const in float f90, const in float dotVH ) {
+	float fresnel = exp2( ( - 5.55473 * dotVH - 6.98316 ) * dotVH );
+	return f0 * ( 1.0 - fresnel ) + ( f90 * fresnel );
+}
+float getDistanceAttenuation( const in float lightDistance, const in float cutoffDistance, const in float decayExponent ) {
+	float distanceFalloff = 1.0 / max( pow( lightDistance, decayExponent ), 0.01 );
+	if ( cutoffDistance > 0.0 ) distanceFalloff *= pow2( saturate( 1.0 - pow4( lightDistance / cutoffDistance ) ) );
+	return distanceFalloff;
+}
+vec3 getHemisphereLightIrradiance( const in vec3 normal ) {
+	float up = 0.5 * dot( normal, hemisphereUp ) + 0.5;
+	float covered = mix( up, up * up, weather.y * AMBIENT_WALLS );
+	float side = 1.0 + AMBIENT_SIDE * weather.y * dot( normal, keyLightDirection );
+	#ifndef LOW_QUALITY
+		// Cada pared toma el color del pedazo de cielo que tiene enfrente.
+		vec3 n = ( vec4( normal, 0.0 ) * viewMatrix ).xyz;
+		vec3 n2 = n * n;
+		vec3 from = n2.y + n2.x * ( n.x > 0.0 ? skySide[ 0 ] : skySide[ 1 ] ).rgb + n2.z * ( n.z > 0.0 ? skySide[ 2 ] : skySide[ 3 ] ).rgb;
+		return mix( hemisphereGround, hemisphereSky * from, covered ) * side;
+	#endif
+	return mix( hemisphereGround, hemisphereSky, covered ) * side;
+}
+vec3 getIndirectLightRadiance( const in vec3 lookupVec, const in vec3 lookupNormal, const in float roughness ) {
+	vec3 radianceVec = normalize( mix( lookupVec, lookupNormal, pow4( roughness ) ) );
+	float alpha = pow2( roughness );
+	float t = 2.0 * alpha / ( 1.0 + alpha );
+	float dotRL = dot( radianceVec, hemisphereUp );
+	float pixelHalfWidth = 0.5 * length( vec2( dFdx( dotRL ), dFdy( dotRL ) ) );
+	float lobeWidth2 = pow2( t ) * ( 1.0 - pow2( dotRL ) );
+	float upper = sqrt( pow2( dotRL + pixelHalfWidth ) + lobeWidth2 );
+	float lower = sqrt( pow2( dotRL - pixelHalfWidth ) + lobeWidth2 );
+	float hemiSpecularWeight = saturate( dotRL / max( upper + lower, 2e-4 ) + 0.5 );
+	return mix( hemisphereGround, hemisphereSky, hemiSpecularWeight ) * RECIPROCAL_PI;
+}
+"#
+const NORMAL_PARS_FRAGMENT: str = "varying vec3 vNormal;\n"
+
+const LIGHTS_PHYSICAL_PARS_FRAGMENT: str = r#"
+uniform sampler2D dfgLUT;
+struct PhysicalMaterial {
+	vec3 diffuseColor;
+	vec3 diffuseContribution;
+	vec3 specularColor;
+	vec3 specularColorBlended;
+	float roughness;
+	float metalness;
+	float specularF90;
+	vec2 dfg;
+	vec3 multiScatteringCompensation;
+};
+float V_GGX_SmithCorrelated( const in float alpha, const in float dotNL, const in float dotNV ) {
+	float a2 = pow2( alpha );
+	float gv = dotNL * sqrt( a2 + ( 1.0 - a2 ) * pow2( dotNV ) );
+	float gl = dotNV * sqrt( a2 + ( 1.0 - a2 ) * pow2( dotNL ) );
+	return 0.5 / max( gv + gl, EPSILON );
+}
+float D_GGX( const in float alpha, const in float dotNH ) {
+	float a2 = pow2( alpha );
+	float denom = pow2( dotNH ) * ( a2 - 1.0 ) + 1.0;
+	return RECIPROCAL_PI * a2 / pow2( denom );
+}
+vec3 BRDF_GGX( const in vec3 lightDir, const in vec3 viewDir, const in vec3 normal, const in PhysicalMaterial material ) {
+	float alpha = pow2( max( material.roughness, 0.045 ) );
+	vec3 halfDir = normalize( lightDir + viewDir );
+	float dotNL = saturate( dot( normal, lightDir ) );
+	float dotNV = saturate( dot( normal, viewDir ) );
+	float dotNH = saturate( dot( normal, halfDir ) );
+	float dotVH = saturate( dot( viewDir, halfDir ) );
+	vec3 F = F_Schlick( material.specularColorBlended, material.specularF90, dotVH );
+	return F * ( V_GGX_SmithCorrelated( alpha, dotNL, dotNV ) * D_GGX( alpha, dotNH ) );
+}
+void computeMultiscattering( const in vec2 fab, const in vec3 specularColor, const in float specularF90, inout vec3 singleScatter, inout vec3 multiScatter ) {
+	vec3 FssEss = specularColor * fab.x + specularF90 * fab.y;
+	float Ems = 1.0 - ( fab.x + fab.y );
+	vec3 Favg = specularColor + ( 1.0 - specularColor ) * 0.047619;
+	vec3 Fms = FssEss * Favg / ( 1.0 - Ems * Favg );
+	singleScatter += FssEss;
+	multiScatter += Fms * Ems;
+}
+void RE_Direct( const in IncidentLight directLight, const in vec3 geometryNormal, const in vec3 geometryViewDir, const in PhysicalMaterial material, inout ReflectedLight reflectedLight ) {
+	float dotNL = saturate( dot( geometryNormal, directLight.direction ) );
+	vec3 irradiance = dotNL * directLight.color;
+	reflectedLight.directSpecular += irradiance * BRDF_GGX( directLight.direction, geometryViewDir, geometryNormal, material ) * material.multiScatteringCompensation;
+	vec3 halfDir = normalize( directLight.direction + geometryViewDir );
+	vec3 F = F_Schlick( material.specularColor, material.specularF90, saturate( dot( geometryViewDir, halfDir ) ) );
+	reflectedLight.directDiffuse += irradiance * BRDF_Lambert( material.diffuseContribution ) * ( 1.0 - F );
+}
+void RE_IndirectDiffuse( const in vec3 irradiance, const in PhysicalMaterial material, inout ReflectedLight reflectedLight ) {
+	vec3 singleScattering = vec3( 0.0 );
+	vec3 multiScattering = vec3( 0.0 );
+	computeMultiscattering( material.dfg, material.specularColor, material.specularF90, singleScattering, multiScattering );
+	reflectedLight.indirectDiffuse += irradiance * BRDF_Lambert( material.diffuseContribution ) * ( 1.0 - singleScattering - multiScattering );
+}
+void RE_IndirectSpecular( const in vec3 radiance, const in PhysicalMaterial material, inout ReflectedLight reflectedLight ) {
+	vec3 singleDielectric = vec3( 0.0 );
+	vec3 multiDielectric = vec3( 0.0 );
+	vec3 singleMetallic = vec3( 0.0 );
+	vec3 multiMetallic = vec3( 0.0 );
+	computeMultiscattering( material.dfg, material.specularColor, material.specularF90, singleDielectric, multiDielectric );
+	computeMultiscattering( material.dfg, material.diffuseColor, material.specularF90, singleMetallic, multiMetallic );
+	vec3 singleScattering = mix( singleDielectric, singleMetallic, material.metalness );
+	vec3 multiScattering = mix( multiDielectric, multiMetallic, material.metalness );
+	reflectedLight.indirectSpecular += radiance * ( singleScattering + multiScattering );
+}
+float computeSpecularOcclusion( const in float dotNV, const in float ambientOcclusion, const in float roughness ) {
+	return saturate( pow( dotNV + ambientOcclusion, exp2( - 16.0 * roughness - 1.0 ) ) - 1.0 + ambientOcclusion );
+}
+vec3 computeMultiBounceOcclusion( const in float visibility, const in vec3 albedo ) {
+	vec3 a = 2.0404 * albedo - 0.3324;
+	vec3 b = - 4.7951 * albedo + 0.6417;
+	vec3 c = 2.7552 * albedo + 0.6903;
+	return max( vec3( visibility ), ( ( visibility * a + b ) * visibility + c ) * visibility );
+}
+"#
+
+/// Un solo mapa con una capa por cascada. Se usa la primera que contiene al punto; la última se funde en el borde.
+const SHADOWMAP_PARS_FRAGMENT: str = r#"
+#ifdef USE_SHADOWMAP
+	uniform sampler2DArrayShadow shadowMap;
+	#ifndef LOW_QUALITY
+		uniform sampler2DArray shadowDepth;
+	#endif
+	varying vec3 vShadowPlace;
+	varying vec3 vShadowNormal;
+	float interleavedGradientNoise( vec2 position ) {
+		return fract( 52.9829189 * fract( dot( position, vec2( 0.06711056, 0.00583715 ) ) ) );
+	}
+	vec2 vogelDiskSample( int sampleIndex, int samplesCount, float phi ) {
+		const float goldenAngle = 2.399963229728653;
+		float r = sqrt( ( float( sampleIndex ) + 0.5 ) / float( samplesCount ) );
+		float theta = float( sampleIndex ) * goldenAngle + phi;
+		return vec2( cos( theta ), sin( theta ) ) * r;
+	}
+	// Metros alrededor del punto en los que se busca quién tapa: es también la penumbra más ancha.
+	#define SHADOW_SEARCH 0.8
+	float getShadow( int layer, vec4 look, vec3 coord, vec3 facing ) {
+		coord.z += look.y;
+		if ( coord.x < 0.0 || coord.x > 1.0 || coord.y < 0.0 || coord.y > 1.0 || coord.z > 1.0 ) return 1.0;
+		// Con nubes el sol no hace bordes filosos.
+		float radius = look.z * look.w * ( 1.0 + weather.y * 1.5 );
+		float phi = interleavedGradientNoise( gl_FragCoord.xy + shadowFx.w ) * PI2;
+		vec2 slope = vec2( 0.0 );
+		#ifdef LOW_QUALITY
+			const int taps = 5;
+		#else
+			int taps = int( shadowFx.x );
+			int seekers = int( shadowFx.y );
+			if ( seekers > 0 ) {
+				mat4 m = shadowMatrix[ layer ];
+				vec3 row0 = vec3( m[ 0 ][ 0 ], m[ 1 ][ 0 ], m[ 2 ][ 0 ] );
+				vec3 row1 = vec3( m[ 0 ][ 1 ], m[ 1 ][ 1 ], m[ 2 ][ 1 ] );
+				vec3 row2 = vec3( m[ 0 ][ 2 ], m[ 1 ][ 2 ], m[ 2 ][ 2 ] );
+				float perMetre = length( row0 );
+				float depthPerMetre = length( row2 );
+				// Cuánto cambia la profundidad de la propia superficie al correrse en el mapa: con radios grandes, sin
+				// esto el suelo se tapa a sí mismo.
+				float away = dot( facing, row2 ) / depthPerMetre;
+				if ( away > 0.0 ) { facing = - facing; away = - away; }
+				slope = vec2( dot( facing, row0 ), dot( facing, row1 ) ) * depthPerMetre / ( perMetre * perMetre * - min( away, - 0.3 ) );
+				float search = max( min( SHADOW_SEARCH, 40.0 * shadowFx.z ) * perMetre, radius );
+				float gap = 0.0;
+				float found = 0.0;
+				for ( int k = 0; k < 16; k ++ ) {
+					if ( k >= seekers ) break;
+					vec2 off = vogelDiskSample( k, seekers, phi + 1.7 ) * search;
+					float over = coord.z + dot( off, slope ) - 0.05 * depthPerMetre - textureLod( shadowDepth, vec3( coord.xy + off, float( layer ) ), 0.0 ).r;
+					if ( over > 0.0 ) { gap += over; found += 1.0; }
+				}
+				if ( found < 0.5 ) return 1.0;
+				radius = clamp( gap / ( found * depthPerMetre ) * shadowFx.z * perMetre, radius * 0.5, search );
+			}
+		#endif
+		float shadow = 0.0;
+		for ( int k = 0; k < 20; k ++ ) {
+			if ( k >= taps ) break;
+			vec2 off = vogelDiskSample( k, taps, phi ) * radius;
+			shadow += texture( shadowMap, vec4( coord.xy + off, float( layer ), coord.z + dot( off, slope ) ) );
+		}
+		return shadow / float( taps );
+	}
+	float getCascadeShadow() {
+		int count = int( cascadeCount );
+		vec3 facing = normalize( vShadowNormal );
+		// De una cascada a la otra se pasa de a puntos sueltos: no se ve la costura y no se lee dos veces.
+		#ifdef LOW_QUALITY
+			float seam = 0.97;
+		#else
+			float seam = mix( 0.8, 0.97, interleavedGradientNoise( gl_FragCoord.yx + shadowFx.w + 31.0 ) );
+		#endif
+		for ( int i = 0; i < 4; i ++ ) {
+			if ( i >= count ) break;
+			vec3 coord = ( shadowMatrix[ i ] * vec4( vShadowPlace + facing * shadowLook[ i ].x, 1.0 ) ).xyz;
+			vec2 cascadeEdge = abs( coord.xy * 2.0 - 1.0 );
+			float cascadeReach = max( cascadeEdge.x, cascadeEdge.y );
+			bool last = i == count - 1;
+			if ( cascadeReach < ( last ? 0.97 : seam ) ) {
+				float shadow = getShadow( i, shadowLook[ i ], coord, facing );
+				return last ? mix( shadow, 1.0, smoothstep( 0.8, 0.97, cascadeReach ) ) : shadow;
+			}
+		}
+		return 1.0;
+	}
+#endif
+"#
+const NORMALMAP_PARS_FRAGMENT: str = r#"
+#ifdef USE_NORMALMAP
+	uniform sampler2D normalMap;
+	uniform vec2 normalScale;
+	mat3 getTangentFrame( vec3 eye_pos, vec3 surf_norm, vec2 uv ) {
+		vec3 q0 = dFdx( eye_pos.xyz );
+		vec3 q1 = dFdy( eye_pos.xyz );
+		vec2 st0 = dFdx( uv.st );
+		vec2 st1 = dFdy( uv.st );
+		vec3 N = surf_norm;
+		vec3 q1perp = cross( q1, N );
+		vec3 q0perp = cross( N, q0 );
+		vec3 T = q1perp * st0.x + q0perp * st1.x;
+		vec3 B = q1perp * st0.y + q0perp * st1.y;
+		float det = max( dot( T, T ), dot( B, B ) );
+		float scale = ( det == 0.0 ) ? 0.0 : inversesqrt( det );
+		return mat3( T * scale, B * scale, N );
+	}
+#endif
+"#
+const TONEMAPPING_PARS_FRAGMENT: str = r#"
+vec3 RRTAndODTFit( vec3 v ) {
+	vec3 a = v * ( v + 0.0245786 ) - 0.000090537;
+	vec3 b = v * ( 0.983729 * v + 0.4329510 ) + 0.238081;
+	return a / b;
+}
+vec3 toneMapping( vec3 color ) {
+	const mat3 ACESInputMat = mat3(
+		vec3( 0.59719, 0.07600, 0.02840 ),
+		vec3( 0.35458, 0.90834, 0.13383 ),
+		vec3( 0.04823, 0.01566, 0.83777 )
+	);
+	const mat3 ACESOutputMat = mat3(
+		vec3(  1.60475, -0.10208, -0.00327 ),
+		vec3( -0.53108,  1.10813, -0.07276 ),
+		vec3( -0.07367, -0.00605,  1.07602 )
+	);
+	color *= toneMappingExposure / 0.6;
+	color = ACESInputMat * color;
+	color = RRTAndODTFit( color );
+	color = ACESOutputMat * color;
+	return clamp( color, 0.0, 1.0 );
+}
+/// Al revés: la luz que después de la curva da ese color. Para lo que no lleva curva (carteles, brillos).
+vec3 inverseToneMapping( vec3 color ) {
+	const mat3 fromOutput = mat3(
+		vec3( 0.643038, 0.059269, 0.005962 ),
+		vec3( 0.311187, 0.931436, 0.063929 ),
+		vec3( 0.045775, 0.009295, 0.930118 )
+	);
+	const mat3 fromInput = mat3(
+		vec3( 1.764740, -0.147028, -0.036337 ),
+		vec3( -0.675778, 1.160252, -0.162436 ),
+		vec3( -0.088963, -0.013224, 1.198773 )
+	);
+	vec3 y = clamp( fromOutput * min( color, vec3( 0.8 ) ), 0.0, 0.85 );
+	vec3 a = 1.0 - 0.983729 * y;
+	vec3 b = 0.0245786 - 0.4329510 * y;
+	vec3 c = - 0.000090537 - 0.238081 * y;
+	vec3 v = ( - b + sqrt( b * b - 4.0 * a * c ) ) / ( 2.0 * a );
+	return max( fromInput * v, vec3( 0.0 ) ) * 0.6 / toneMappingExposure;
+}
+/// Corrección de color, después de la curva y antes de sRGB. Los números salen de `Grade`.
+vec3 gradeColor( vec3 c ) {
+	const vec3 LUMA_WEIGHTS = vec3( 0.2126, 0.7152, 0.0722 );
+	// Verdes hacia oliva: lo que el verde le saca a los otros dos pasa en parte al rojo.
+	float green = max( c.g - max( c.r, c.b ), 0.0 ) * gradeTone.z;
+	c += green * vec3( 0.75, -0.2, -0.25 );
+	float luma = dot( c, LUMA_WEIGHTS );
+	c = mix( vec3( luma ), c, gradeTone.x );
+	c *= mix( gradeShadow.rgb, gradeLight.rgb, smoothstep( 0.0, gradeShadow.w, luma ) );
+	// Contraste alrededor de un gris medio, y negros apenas levantados y fríos.
+	c = 0.18 * pow( max( c, vec3( 0.0 ) ) / 0.18, vec3( gradeTone.y ) );
+	return clamp( c * ( 1.0 - gradeTone.w ) + gradeTone.w * vec3( 0.85, 1.0, 1.15 ), 0.0, 1.0 );
+}
+vec4 linearToOutputTexel( in vec4 value ) {
+	return vec4( mix( pow( value.rgb, vec3( 0.41666 ) ) * 1.055 - vec3( 0.055 ), value.rgb * 12.92, vec3( lessThanEqual( value.rgb, vec3( 0.0031308 ) ) ) ), value.a );
+}
+"#
+const MAP_FRAGMENT: str = r#"
+#ifdef USE_MAP
+	diffuseColor *= texture2D( map, vMapUv );
+#endif
+"#
+const MAP_PARTICLE_FRAGMENT: str = r#"
+#ifdef USE_MAP
+	diffuseColor *= texture2D( map, vec2( gl_PointCoord.x, 1.0 - gl_PointCoord.y ) );
+#endif
+"#
+const COLOR_FRAGMENT: str = r#"
+#ifdef USE_COLOR
+	diffuseColor *= vColor;
+#endif
+"#
+const ALPHATEST_FRAGMENT: str = r#"
+#ifdef USE_ALPHATEST
+	#ifdef ALPHA_TO_COVERAGE
+		diffuseColor.a = smoothstep( alphaTest, alphaTest + fwidth( diffuseColor.a ), diffuseColor.a );
+		if ( diffuseColor.a == 0.0 ) discard;
+	#else
+		if ( diffuseColor.a < alphaTest ) discard;
+	#endif
+#endif
+"#
+const ROUGHNESSMAP_FRAGMENT: str = r#"
+float roughnessFactor = roughness;
+#ifdef USE_ORMMAP
+	roughnessFactor *= texture2D( ormMap, vMapUv ).g;
+#endif
+"#
+const METALNESSMAP_FRAGMENT: str = r#"
+float metalnessFactor = metalness;
+#ifdef USE_ORMMAP
+	metalnessFactor *= texture2D( ormMap, vMapUv ).b;
+#endif
+"#
+/// `SOFT_NORMAL` = el reverso no invierte la normal: el follaje trae normales infladas y se ilumina parejo.
+const NORMAL_FRAGMENT_BEGIN: str = r#"
+float faceDirection = gl_FrontFacing ? 1.0 : - 1.0;
+vec3 normal = normalize( vNormal );
+#if defined( DOUBLE_SIDED ) && ! defined( SOFT_NORMAL )
+	normal *= faceDirection;
+#endif
+#ifdef USE_NORMALMAP
+	mat3 tbn = getTangentFrame( - vViewPosition, normal, vMapUv );
+	#if defined( DOUBLE_SIDED ) && ! defined( SOFT_NORMAL )
+		tbn[ 0 ] *= faceDirection;
+		tbn[ 1 ] *= faceDirection;
+	#endif
+#endif
+vec3 nonPerturbedNormal = normal;
+"#
+const NORMAL_FRAGMENT_MAPS: str = r#"
+#ifdef USE_NORMALMAP
+	vec3 mapN = texture2D( normalMap, vMapUv ).xyz * 2.0 - 1.0;
+	mapN.xy *= normalScale;
+	normal = normalize( tbn * mapN );
+#endif
+"#
+const EMISSIVEMAP_FRAGMENT: str = r#"
+#ifdef USE_EMISSIVEMAP
+	totalEmissiveRadiance *= texture2D( emissiveMap, vMapUv ).rgb;
+#endif
+"#
+const LIGHTS_PHYSICAL_FRAGMENT: str = r#"
+PhysicalMaterial material;
+material.diffuseColor = diffuseColor.rgb;
+material.diffuseContribution = diffuseColor.rgb * ( 1.0 - metalnessFactor );
+material.metalness = metalnessFactor;
+vec3 dxy = max( abs( dFdx( nonPerturbedNormal ) ), abs( dFdy( nonPerturbedNormal ) ) );
+float geometryRoughness = max( max( dxy.x, dxy.y ), dxy.z );
+material.roughness = min( max( roughnessFactor, 0.045 ) + geometryRoughness, 1.0 );
+material.specularColor = vec3( 0.04 );
+material.specularColorBlended = mix( material.specularColor, diffuseColor.rgb, metalnessFactor );
+material.specularF90 = 1.0;
+"#
+const LIGHTS_FRAGMENT_BEGIN: str = r#"
+vec3 geometryPosition = - vViewPosition;
+vec3 geometryNormal = normal;
+vec3 geometryViewDir = normalize( vViewPosition );
+material.dfg = textureLod( dfgLUT, vec2( material.roughness, saturate( dot( geometryNormal, geometryViewDir ) ) ), 0.0 ).rg;
+material.multiScatteringCompensation = 1.0 + material.specularColorBlended * ( 1.0 / ( material.dfg.x + material.dfg.y ) - 1.0 );
+IncidentLight directLight;
+int pointLights = int( pointLightCount );
+for ( int i = 0; i < 16; i ++ ) {
+	if ( i >= pointLights ) break;
+	vec3 lVector = pointLightPosition[ i ].xyz - geometryPosition;
+	directLight.direction = normalize( lVector );
+	directLight.color = pointLightColor[ i ].rgb * getDistanceAttenuation( length( lVector ), pointLightPosition[ i ].w, pointLightColor[ i ].w );
+	RE_Direct( directLight, geometryNormal, geometryViewDir, material, reflectedLight );
+}
+float cascadeShadow = 1.0;
+#ifdef USE_SHADOWMAP
+	if ( receiveShadow ) cascadeShadow = getCascadeShadow();
+#endif
+directLight.direction = keyLightDirection;
+directLight.color = keyLightColor * cascadeShadow;
+vec3 withoutKey = reflectedLight.directDiffuse + reflectedLight.directSpecular;
+RE_Direct( directLight, geometryNormal, geometryViewDir, material, reflectedLight );
+surfaceDirect = dot( reflectedLight.directDiffuse + reflectedLight.directSpecular - withoutKey, vec3( 0.2126, 0.7152, 0.0722 ) );
+vec3 irradiance = getHemisphereLightIrradiance( geometryNormal );
+vec3 bounceDir = reflect( - geometryViewDir, geometryNormal );
+vec3 radiance = getIndirectLightRadiance( bounceDir, geometryNormal, material.roughness );
+// Lo mojado y lo pulido reflejan el cielo de verdad; lo áspero, el promedio de la bóveda.
+float mirrorShare = 1.0 - smoothstep( 0.3, 0.7, material.roughness );
+if ( mirrorShare > 0.0 ) radiance = mix( radiance, skyReflection( normalize( ( vec4( bounceDir, 0.0 ) * viewMatrix ).xyz ), material.roughness ), mirrorShare );
+"#
+const LIGHTS_FRAGMENT_END: str = r#"
+RE_IndirectDiffuse( irradiance, material, reflectedLight );
+RE_IndirectSpecular( radiance, material, reflectedLight );
+"#
+const AOMAP_FRAGMENT: str = r#"
+#ifdef USE_AOMAP
+	float ambientOcclusion = ( texture2D( ormMap, vMapUv ).r - 1.0 ) * aoMapIntensity + 1.0;
+	reflectedLight.indirectDiffuse *= computeMultiBounceOcclusion( ambientOcclusion, material.diffuseContribution );
+	float specularOcclusion = computeSpecularOcclusion( saturate( dot( geometryNormal, geometryViewDir ) ), ambientOcclusion, material.roughness );
+	reflectedLight.indirectSpecular *= computeMultiBounceOcclusion( specularOcclusion, material.specularColorBlended );
+#endif
+"#
+const OPAQUE_FRAGMENT: str = r#"
+#ifdef OPAQUE
+	diffuseColor.a = 1.0;
+#endif
+gl_FragColor = vec4( outgoingLight, diffuseColor.a );
+"#
+/// La niebla va antes de la curva de color: es luz, no pintura. Con el pase final (`post.blood`) acá sale luz, y el alfa
+/// de lo opaco lleva la parte que es ambiente; con `DIRECT_OUTPUT` sale el color terminado, derecho al canvas.
+const TONEMAPPING_FRAGMENT: str = r#"
+#ifdef USE_FOG
+	float fogHaze = fogAmount( vFogRay );
+	float fogBank = mistAmount( vFogRay );
+	#ifdef ADDITIVE
+		gl_FragColor.rgb *= ( 1.0 - fogHaze ) * ( 1.0 - fogBank );
+	#else
+		vec3 fogAir = fogTint( vFogRay );
+		gl_FragColor.rgb = mix( mix( gl_FragColor.rgb, fogAir + mistGlow( vFogRay ) * ( 1.0 - screenFx.y ), fogBank ), fogAir, fogHaze );
+	#endif
+	ambientShare *= ( 1.0 - fogHaze ) * ( 1.0 - fogBank );
+	surfaceDirect *= ( 1.0 - fogHaze ) * ( 1.0 - fogBank );
+	surfaceShine *= ( 1.0 - fogHaze ) * ( 1.0 - fogBank );
+#endif
+#ifdef DIRECT_OUTPUT
+	#ifdef TONE_MAPPING
+		gl_FragColor.rgb = gradeColor( toneMapping( gl_FragColor.rgb ) );
+	#endif
+#else
+	#ifndef TONE_MAPPING
+		gl_FragColor.rgb = inverseToneMapping( gl_FragColor.rgb );
+	#endif
+	#ifdef BLENDED
+		pc_surface = surfaceInfo;
+	#else
+		// Con recorte suavizado el alfa es la cobertura, pero solo si hay varias muestras que cubrir.
+		// Con una sola, el borde se reparte entre cuadros y lo junta el suavizado temporal.
+		#ifndef OPAQUE
+			if ( screenFx.x > 0.5 ) {
+				float covered = screenFx.z > 0.5 ? fract( 52.9829189 * fract( dot( gl_FragCoord.xy + shadowFx.w, vec2( 0.06711056, 0.00583715 ) ) ) ) : 0.5;
+				// Un poco más fino que la cobertura: al juntar cuadros, lo oscuro le gana a los huecos claros.
+				if ( gl_FragColor.a < 0.24 + 0.74 * covered ) discard;
+				gl_FragColor.a = ambientShare;
+			}
+		#else
+			gl_FragColor.a = ambientShare;
+		#endif
+		// Dos números de 0 a 31 en uno.
+		pc_surface = vec4( surfaceInfo.xyz, floor( surfaceDirect * 31.0 + 0.5 ) * 32.0 + floor( surfaceShine * 31.0 + 0.5 ) );
+	#endif
+#endif
+"#
+const COLORSPACE_FRAGMENT: str = r#"
+#ifdef DIRECT_OUTPUT
+	gl_FragColor = linearToOutputTexel( gl_FragColor );
+#endif
+"#
+
+/// Todos los trozos. Los vacíos existen para que un material ponga ahí lo suyo.
+priv fn chunk(name: view str) -> Option<str> {
+    let text: str = match name {
+        "common" => COMMON,
+        "uv_pars_vertex" => UV_PARS_VERTEX,
+        "uv_vertex" => UV_VERTEX,
+        "color_pars_vertex" => COLOR_PARS_VERTEX,
+        "color_vertex" => COLOR_VERTEX,
+        "batching_pars_vertex" => BATCHING_PARS_VERTEX,
+        "batching_vertex" => BATCHING_VERTEX,
+        "fog_pars_vertex" => FOG_PARS_VERTEX,
+        "fog_vertex" => FOG_VERTEX,
+        "normal_pars_vertex" => NORMAL_PARS_VERTEX,
+        "skinning_pars_vertex" => SKINNING_PARS_VERTEX,
+        "shadowmap_pars_vertex" => SHADOWMAP_PARS_VERTEX,
+        "beginnormal_vertex" => BEGINNORMAL_VERTEX,
+        "morphnormal_vertex" => MORPHNORMAL_VERTEX,
+        "skinbase_vertex" => SKINBASE_VERTEX,
+        "skinnormal_vertex" => SKINNORMAL_VERTEX,
+        "defaultnormal_vertex" => DEFAULTNORMAL_VERTEX,
+        "normal_vertex" => NORMAL_VERTEX,
+        "begin_vertex" => BEGIN_VERTEX,
+        "morphtarget_vertex" => MORPHTARGET_VERTEX,
+        "skinning_vertex" => SKINNING_VERTEX,
+        "project_vertex" => PROJECT_VERTEX,
+        "worldpos_vertex" => WORLDPOS_VERTEX,
+        "shadowmap_vertex" => SHADOWMAP_VERTEX,
+        "color_pars_fragment" => COLOR_PARS_FRAGMENT,
+        "uv_pars_fragment" => UV_PARS_FRAGMENT,
+        "map_pars_fragment" => MAP_PARS_FRAGMENT,
+        "alphatest_pars_fragment" => ALPHATEST_PARS_FRAGMENT,
+        "sky_lookup" => SKY_LOOKUP,
+        "mist_pars_fragment" => MIST_PARS_FRAGMENT,
+        "fog_pars_fragment" => FOG_PARS_FRAGMENT,
+        "lights_pars_begin" => LIGHTS_PARS_BEGIN,
+        "normal_pars_fragment" => NORMAL_PARS_FRAGMENT,
+        "lights_physical_pars_fragment" => LIGHTS_PHYSICAL_PARS_FRAGMENT,
+        "shadowmap_pars_fragment" => SHADOWMAP_PARS_FRAGMENT,
+        "normalmap_pars_fragment" => NORMALMAP_PARS_FRAGMENT,
+        "tonemapping_pars_fragment" => TONEMAPPING_PARS_FRAGMENT,
+        "pars_vertex" | "pars_fragment" | "depth_pars_fragment" | "depth_fragment" => "",
+        "map_fragment" => MAP_FRAGMENT,
+        "map_particle_fragment" => MAP_PARTICLE_FRAGMENT,
+        "color_fragment" => COLOR_FRAGMENT,
+        "alphatest_fragment" => ALPHATEST_FRAGMENT,
+        "roughnessmap_fragment" => ROUGHNESSMAP_FRAGMENT,
+        "metalnessmap_fragment" => METALNESSMAP_FRAGMENT,
+        "normal_fragment_begin" => NORMAL_FRAGMENT_BEGIN,
+        "normal_fragment_maps" => NORMAL_FRAGMENT_MAPS,
+        "emissivemap_fragment" => EMISSIVEMAP_FRAGMENT,
+        "lights_physical_fragment" => LIGHTS_PHYSICAL_FRAGMENT,
+        "lights_fragment_begin" => LIGHTS_FRAGMENT_BEGIN,
+        "lights_fragment_end" => LIGHTS_FRAGMENT_END,
+        "aomap_fragment" => AOMAP_FRAGMENT,
+        "opaque_fragment" => OPAQUE_FRAGMENT,
+        "tonemapping_fragment" => TONEMAPPING_FRAGMENT,
+        "colorspace_fragment" => COLORSPACE_FRAGMENT,
+        _ => { return .None },
+    }
+    .Some(text)
+}
+
+const INCLUDE: str = "#include <"
+
+/// Reemplaza cada `#include <…>` por su trozo, con los cambios del material. `used` marca qué cambios encontraron lugar.
+priv fn expand(source: str, pieces: Vec<Piece>, depth: u64, mut used: Vec<bool>, mut out: std.bytes.Bytes) fails { BadShader } {
+    if depth > 4 { fail BadShader { why: "trozos que se incluyen en círculo" } }
+    let at: u64 = 0
+    while at < source.len() {
+        let next = source.find_from(INCLUDE, at) ?? source.len()
+        out.push_str(source[at..next])
+        if next == source.len() { return }
+        let from = next + INCLUDE.len()
+        let end = source.find_from(">", from) ?? { fail BadShader { why: "#include sin cerrar" } }
+        let name: str = source[from..end].clone()
+        let .Some(text) = chunk(name) else { fail BadShader { why: "no existe el trozo $name" } }
+        let whole: str = ""
+        for i in 0..pieces.len() {
+            if pieces[i].at != name { continue }
+            used[i] = true
+            match pieces[i].how {
+                .Replace => { text = pieces[i].text.clone() }
+                .Before => { text = "${pieces[i].text}\n$text" }
+                .After => { text = "$text\n${pieces[i].text}" }
+            }
+        }
+        whole.push(text)
+        // El trozo base puede incluir otros; lo que puso el material, también.
+        expand(whole, pieces, depth + 1, mut used, mut out)?
+        at = end + 1
+    }
+}
+
+/// Los dos shaders de un material. `defines` = líneas `#define` ya armadas; `depth` = para la pasada de sombra.
+pub fn shader_source(kind: ShaderKind, depth: bool, defines: str, pieces: Vec<Piece>, vertex: str, fragment: str) -> Source fails { BadShader } {
+    let vs: str = if depth && kind != .Raw { DEPTH_VERTEX } else {
+        match kind { .Standard => STANDARD_VERTEX, .Basic => BASIC_VERTEX, .Sprite => SPRITE_VERTEX, .Points => POINTS_VERTEX, .Raw => vertex.clone() }
+    }
+    let fs: str = if depth { DEPTH_FRAGMENT } else {
+        match kind { .Standard => STANDARD_FRAGMENT, .Basic | .Sprite => BASIC_FRAGMENT, .Points => POINTS_FRAGMENT, .Raw => fragment.clone() }
+    }
+    let used: Vec<bool> = Vec.filled(pieces.len(), false)
+    // La extensión va antes que cualquier otra cosa.
+    let version: str = "#version 300 es\n"
+    let multi = defines.contains("#define HAS_MULTI_DRAW")
+    let v = std.bytes.Bytes.new()
+    v.push_str(version)
+    if multi { v.push_str("#extension GL_ANGLE_multi_draw : require\n") }
+    v.push_str(defines)
+    v.push_str(PRECISION)
+    v.push_str(FRAME)
+    v.push_str(VERTEX_PREFIX)
+    expand(vs, pieces, 0, mut used, mut v)?
+    let f = std.bytes.Bytes.new()
+    f.push_str(version)
+    f.push_str(defines)
+    f.push_str(PRECISION)
+    if !depth { f.push_str(FRAGMENT_OUT) }
+    f.push_str(FRAME)
+    f.push_str(FRAGMENT_PREFIX)
+    expand(fs, pieces, 0, mut used, mut f)?
+    // En la pasada de sombra faltan lugares a propósito.
+    if !depth {
+        for i in 0..pieces.len() {
+            if used[i] || pieces[i].at.starts_with("depth_") { continue }
+            fail BadShader { why: "este material no tiene el trozo ${pieces[i].at}" }
+        }
+    }
+    Source { vertex: v.to_str() ?? "", fragment: f.to_str() ?? "" }
+}

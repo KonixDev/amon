@@ -1,0 +1,1171 @@
+/// Lo que pasa después de dibujar la escena, en este orden: oclusión y sombra de contacto del sol, niebla con volumen,
+/// reflejos en pantalla, la unión de todo eso (`COMPOSE_FRAGMENT`), suavizado temporal, exposición, brillo difuso y el
+/// pase final con la curva, la corrección de color, la nitidez y la viñeta. Los números del aspecto están acá arriba.
+///
+/// El alfa del búfer de luz lleva cuánto de cada punto es luz ambiente (sin niebla): eso y nada más oscurece la
+/// oclusión. Sin varias muestras por píxel hay un segundo destino, `surface`: normal, rugosidad, y cuánto es sol y espejo. En calidad baja, o si la placa no dibuja en números con coma, no hay nada de esto: los materiales
+/// escriben el color terminado en el canvas (`DIRECT_OUTPUT`), con la misma curva y la misma corrección de color.
+namespace amon.gfx
+
+/// Corrección de color. Los tintes multiplican; 1 = sin cambio.
+@derive(Copy)
+pub struct Grade {
+    /// Multiplica a la exposición del cielo.
+    pub exposure: f64 = 1.95
+    /// 0 = gris, 1 = como sale.
+    pub saturation: f64 = 1.12
+    /// Alrededor del gris medio. 1 = como sale; menos, más lavado.
+    pub contrast: f64 = 1.1
+    /// Cuánto se corren los verdes hacia oliva.
+    pub olive: f64 = 0.55
+    /// Lo más negro que hay en la imagen, de 0 a 1 (lineal).
+    pub lift: f64 = 0.003
+    /// Sombras frías.
+    pub shadow_tint: Vec3 = Vec3 { x: 0.965, y: 1.0, z: 1.02 }
+    /// Hasta qué luminancia (lineal) llega el tinte de las sombras.
+    pub shadow_range: f64 = 0.35
+    pub light_tint: Vec3 = Vec3 { x: 1.005, y: 1.0, z: 0.985 }
+    /// Cuánto se oscurecen las esquinas.
+    pub vignette: f64 = 0.24
+    /// Solo con el pase final, igual que lo que sigue.
+    pub sharpen: f64 = 0.28
+    /// Cuánto del brillo difuso se suma.
+    pub bloom: f64 = 0.09
+    /// Luz (ya expuesta) desde la que algo brilla: el cielo cubierto queda abajo y un farol, arriba.
+    pub bloom_threshold: f64 = 1.05
+    /// Fuerza de las sombras de contacto. 0 = sin.
+    pub contact: f64 = 1.0
+}
+
+/// Bancos de niebla baja. La forma de las manchas está en `MIST_PARS_FRAGMENT` (`shader.blood`).
+@derive(Copy)
+pub struct Mist {
+    /// Densidad por metro al ras del suelo con el cielo limpio…
+    pub density: f64 = 0.0006
+    /// …lo que suma el cielo del todo cubierto…
+    pub clouds: f64 = 0.0050
+    /// …y la lluvia.
+    pub rain: f64 = 0.0045
+    /// Metros en los que se afina hacia arriba, y lo que se estira con lluvia.
+    pub height: f64 = 7.0
+    pub rain_height: f64 = 6.0
+    /// Tope por metro: a 60 m queda visible al menos `exp(−60 · limit)` de lo que hay atrás (0,58).
+    pub limit: f64 = 0.009
+}
+
+/// Qué pases se hacen. Es lo que cambia con la calidad: para apagar uno, acá.
+@derive(Copy, Eq)
+pub struct Post {
+    /// Búfer de luz y pase final. Sin esto no hay ninguno de los otros.
+    pub hdr: bool = false
+    /// Muestras por píxel; 0 = una sola.
+    pub samples: u32 = 0
+    /// Sombras de contacto simples: muestras por píxel, a media resolución; 0 = sin.
+    pub contact_samples: u32 = 0
+    /// Oclusión por horizontes (GTAO): 0 = sin, 1 = a media resolución, 2 = entera.
+    pub horizons: u32 = 0
+    /// Niebla con volumen: pasos de la marcha; 0 = la hacen los materiales.
+    pub volume: u32 = 0
+    /// Reflejos en pantalla: pasos del rayo; 0 = solo el cielo. Piden `samples: 0`.
+    pub reflections: u32 = 0
+    /// Suavizado temporal, o FXAA.
+    pub temporal: bool = false
+    pub fxaa: bool = false
+    /// El ojo se acostumbra de a poco a lo claro y a lo oscuro.
+    pub adapt: bool = false
+    pub bloom: bool = false
+}
+
+/// Los pases que piden unos ajustes. La calidad baja escribe derecho en el canvas.
+pub fn post_of(s: Settings) -> Post {
+    if s.preset == Preset.LOW { return Post {} }
+    let marches: [u32; 4] = [0, 0, 16, 28]
+    let rays: [u32; 4] = [0, 0, 26, 44]
+    Post {
+        hdr: true, samples: if s.antialias == 2 { 4 } else { 0 }, contact_samples: if s.occlusion == 1 { 9 } else { 0 }
+        horizons: if s.occlusion > 1 { (s.occlusion - 1).to_u32() } else { 0 }, volume: marches[s.volumetrics]
+        reflections: if s.antialias == 2 { 0 } else { rays[s.reflections] }
+        temporal: s.antialias == 3, fxaa: s.antialias == 1, adapt: s.volumetrics > 1, bloom: s.bloom
+    }
+}
+
+/// ¿Hace falta el segundo destino?
+pub fn Post.surface(p: Post) -> bool { p.samples <= 1 && (p.horizons > 0 || p.reflections > 0) }
+/// ¿Hay algo que unir a la escena antes del pase final?
+pub fn Post.composed(p: Post) -> bool { p.contact_samples > 0 || p.horizons > 0 || p.volume > 0 || p.reflections > 0 }
+
+/// Los formatos de `.Rgba16f` y `.DepthPlain`: las muestras se juntan solo entre iguales.
+const RGBA16F: u32 = 0x881A
+const DEPTH24: u32 = 0x81A6
+
+/// Niveles del brillo: de 1/4 a 1/64 del lado.
+const BLOOM_LEVELS: u64 = 5
+/// Vuelta del corrimiento de la proyección, en cuadros.
+const JITTER_FRAMES: u32 = 16
+
+const SCREEN_VERTEX: str = r#"
+varying vec2 vPlace;
+void main() {
+	vPlace = position.xy * 0.5 + 0.5;
+	gl_Position = vec4( position.xy, 0.0, 1.0 );
+}
+"#
+
+/// Profundidad → metros hasta el plano de la cámara. El arma se dibuja en el primer 4 % del rango (`Draw.front`).
+const DEPTH_READ: str = r#"
+float viewDistance( float depth ) {
+	if ( depth < 0.04 ) return 0.02 / max( 1.0 - depth / 0.04, 0.0001 );
+	return projectionMatrix[ 3 ][ 2 ] / ( depth * 2.0 - 1.0 + projectionMatrix[ 2 ][ 2 ] );
+}
+// De la pantalla (0 a 1) y los metros hasta el plano, al espacio de la cámara; y al revés.
+vec3 viewAt( vec2 place, float far ) {
+	return vec3( ( place * 2.0 - 1.0 + projectionMatrix[ 2 ].xy ) * far / vec2( projectionMatrix[ 0 ][ 0 ], projectionMatrix[ 1 ][ 1 ] ), - far );
+}
+vec2 placeOf( vec3 v ) {
+	return ( v.xy * vec2( projectionMatrix[ 0 ][ 0 ], projectionMatrix[ 1 ][ 1 ] ) / - v.z - projectionMatrix[ 2 ].xy ) * 0.5 + 0.5;
+}
+float grain( vec2 at ) { return fract( 52.9829189 * fract( dot( at, vec2( 0.06711056, 0.00583715 ) ) ) ); }
+vec3 octDecode( vec2 e ) {
+	vec3 n = vec3( e, 1.0 - abs( e.x ) - abs( e.y ) );
+	if ( n.z < 0.0 ) n.xy = ( 1.0 - abs( n.yx ) ) * vec2( n.x >= 0.0 ? 1.0 : - 1.0, n.y >= 0.0 ? 1.0 : - 1.0 );
+	return normalize( n );
+}
+"#
+
+/// Sombras de contacto a media resolución: cuánto tapan los vecinos la media esfera de cada punto (estimador de McGuire,
+/// «Scalable Ambient Obscurance»). Salida: visibilidad y distancia, que usa el desenfoque para no cruzar bordes.
+const CONTACT_FRAGMENT: str = r#"
+#include <common>
+// Radio en metros. Muy cerca del ojo (manos, arma) se achica: es a lo sumo esta parte de la distancia.
+#define CONTACT_RADIUS 1.3
+#define CONTACT_NEAR 0.35
+// Lado del radio en pantalla, en alturas de la imagen: más grande se vuelve lento.
+#define CONTACT_SPREAD 0.16
+#define CONTACT_BIAS 0.03
+#define CONTACT_POWER 1.5
+// Lo más oscuro: el pasto y las copas, llenos de rincones, no pueden quedar negros.
+#define CONTACT_FLOOR 0.35
+// Entre estas distancias se desvanece.
+#define CONTACT_FADE_FROM 40.0
+#define CONTACT_FADE_TO 95.0
+uniform sampler2D sceneDepth;
+uniform float contactSamples;
+varying vec2 vPlace;
+ivec2 whole;
+vec3 placeAt( ivec2 at ) {
+	at = clamp( at, ivec2( 0 ), whole - 1 );
+	float d = viewDistance( texelFetch( sceneDepth, at, 0 ).r );
+	return viewAt( ( vec2( at ) + 0.5 ) / vec2( whole ), d );
+}
+void main() {
+	whole = textureSize( sceneDepth, 0 );
+	// En el borde falta un vecino: se mira un píxel más adentro.
+	ivec2 here = clamp( ivec2( gl_FragCoord.xy ) * 2, ivec2( 1 ), whole - 2 );
+	vec3 p = placeAt( here );
+	float far = - p.z;
+	float fade = 1.0 - smoothstep( CONTACT_FADE_FROM, CONTACT_FADE_TO, far );
+	gl_FragColor = vec4( 1.0, min( far, 1000.0 ), 0.0, 1.0 );
+	if ( fade <= 0.0 ) return;
+	// La cara más pareja de cada lado: así la normal no se dobla en los bordes.
+	vec3 left = p - placeAt( here - ivec2( 1, 0 ) );
+	vec3 right = placeAt( here + ivec2( 1, 0 ) ) - p;
+	vec3 down = p - placeAt( here - ivec2( 0, 1 ) );
+	vec3 up = placeAt( here + ivec2( 0, 1 ) ) - p;
+	vec3 across = abs( left.z ) < abs( right.z ) ? left : right;
+	vec3 along = abs( down.z ) < abs( up.z ) ? down : up;
+	vec3 n = normalize( cross( across, along ) );
+	float radius = min( CONTACT_RADIUS, far * CONTACT_NEAR );
+	float reach = min( radius * projectionMatrix[ 1 ][ 1 ] * 0.5 / far, CONTACT_SPREAD ) * float( whole.y );
+	float turn = fract( 52.9829189 * fract( dot( floor( gl_FragCoord.xy ), vec2( 0.06711056, 0.00583715 ) ) ) ) * PI2;
+	float r2 = radius * radius;
+	float sum = 0.0;
+	int count = int( contactSamples );
+	for ( int i = 0; i < 24; i ++ ) {
+		if ( i >= count ) break;
+		float k = ( float( i ) + 0.5 ) / contactSamples;
+		float a = float( i ) * 2.3999632 + turn;
+		vec3 v = placeAt( here + ivec2( vec2( cos( a ), sin( a ) ) * ( 1.0 + reach * k ) ) ) - p;
+		float vv = dot( v, v );
+		float close = max( r2 - vv, 0.0 );
+		sum += close * close * close * max( ( dot( v, n ) - CONTACT_BIAS * radius - far * 0.0012 ) / ( vv + 0.01 * r2 ), 0.0 );
+	}
+	// Con esta escala, un rincón recto da cerca de la mitad.
+	float open = max( 0.0, 1.0 - sum * 5.0 * radius / ( r2 * r2 * r2 * contactSamples ) );
+	gl_FragColor.r = mix( 1.0, mix( CONTACT_FLOOR, 1.0, pow( open, CONTACT_POWER ) ), fade );
+}
+"#
+
+/// Oclusión por horizontes (Jiménez y otros, «Practical Realtime Strategies for Accurate Indirect Occlusion»): en cada
+/// vuelta se busca, para los dos lados, hasta dónde se ve el cielo, y la parte tapada sale de una cuenta exacta. De paso,
+/// la sombra corta del sol que no entra en los mapas: pasto, piedritas, el borde de una tabla.
+/// Salida: visibilidad, distancia y sol.
+const HORIZONS_FRAGMENT: str = r#"
+#include <common>
+// Radio en metros; cerca del ojo, a lo sumo esta parte de la distancia; en pantalla, a lo sumo estas alturas.
+#define AO_RADIUS 2.2
+#define AO_NEAR 0.45
+#define AO_SPREAD 0.24
+#define AO_POWER 1.35
+#define AO_FLOOR 0.16
+#define AO_FADE_FROM 90.0
+#define AO_FADE_TO 200.0
+uniform sampler2D sceneDepth;
+// Vueltas, pasos por lado, píxeles de la escena por píxel de acá y 1 si va la sombra corta del sol.
+uniform vec4 look;
+varying vec2 vPlace;
+ivec2 whole;
+vec3 placeAt( ivec2 at ) {
+	at = clamp( at, ivec2( 0 ), whole - 1 );
+	return viewAt( ( vec2( at ) + 0.5 ) / vec2( whole ), viewDistance( texelFetch( sceneDepth, at, 0 ).r ) );
+}
+void main() {
+	whole = textureSize( sceneDepth, 0 );
+	ivec2 here = clamp( ivec2( gl_FragCoord.xy ) * int( look.z ), ivec2( 1 ), whole - 2 );
+	vec3 p = placeAt( here );
+	float far = - p.z;
+	gl_FragColor = vec4( 1.0, min( far, 1000.0 ), 1.0, 1.0 );
+	float fade = 1.0 - smoothstep( AO_FADE_FROM, AO_FADE_TO, far );
+	if ( fade <= 0.0 ) return;
+	vec3 left = p - placeAt( here - ivec2( 1, 0 ) );
+	vec3 right = placeAt( here + ivec2( 1, 0 ) ) - p;
+	vec3 down = p - placeAt( here - ivec2( 0, 1 ) );
+	vec3 up = placeAt( here + ivec2( 0, 1 ) ) - p;
+	vec3 n = normalize( cross( abs( left.z ) < abs( right.z ) ? left : right, abs( down.z ) < abs( up.z ) ? down : up ) );
+	vec3 v = normalize( - p );
+	p *= 0.9985;
+	float radius = min( AO_RADIUS, far * AO_NEAR );
+	float reach = min( radius * projectionMatrix[ 1 ][ 1 ] * 0.5 / far, AO_SPREAD ) * float( whole.y );
+	float turn = grain( gl_FragCoord.xy + shadowFx.w );
+	float jump = grain( gl_FragCoord.yx + shadowFx.w * 1.3 + 17.0 );
+	int turns = int( look.x );
+	int steps = int( look.y );
+	float open = 0.0;
+	for ( int i = 0; i < 4; i ++ ) {
+		if ( i >= turns ) break;
+		float a = ( float( i ) + turn ) * PI / look.x;
+		vec2 way = vec2( cos( a ), sin( a ) );
+		vec3 flatWay = vec3( way, 0.0 );
+		vec3 ortho = flatWay - dot( flatWay, v ) * v;
+		vec3 axis = normalize( cross( ortho, v ) );
+		vec3 sliced = n - axis * dot( n, axis );
+		float size = max( length( sliced ), 1e-4 );
+		float cosN = clamp( dot( sliced, v ) / size, 0.0, 1.0 );
+		float bend = ( dot( ortho, sliced ) < 0.0 ? - 1.0 : 1.0 ) * acos( cosN );
+		float lowA = cos( bend + PI * 0.5 );
+		float lowB = cos( bend - PI * 0.5 );
+		float highA = lowA;
+		float highB = lowB;
+		for ( int s = 0; s < 8; s ++ ) {
+			if ( s >= steps ) break;
+			float k = ( float( s ) + jump ) / look.y;
+			ivec2 off = ivec2( round( way * ( 1.5 + reach * k * k ) ) );
+			vec3 one = placeAt( here + off ) - p;
+			vec3 two = placeAt( here - off ) - p;
+			float la = max( length( one ), 1e-4 );
+			float lb = max( length( two ), 1e-4 );
+			highA = max( highA, mix( lowA, dot( one, v ) / la, saturate( ( radius - la ) / ( radius * 0.6 ) ) ) );
+			highB = max( highB, mix( lowB, dot( two, v ) / lb, saturate( ( radius - lb ) / ( radius * 0.6 ) ) ) );
+		}
+		float e0 = - acos( clamp( highB, - 1.0, 1.0 ) );
+		float e1 = acos( clamp( highA, - 1.0, 1.0 ) );
+		open += size * 0.25 * ( 2.0 * cosN + 2.0 * ( e0 + e1 ) * sin( bend ) - cos( 2.0 * e0 - bend ) - cos( 2.0 * e1 - bend ) );
+	}
+	open = pow( saturate( open / look.x ), AO_POWER );
+	gl_FragColor.r = mix( 1.0, mix( AO_FLOOR, 1.0, open ), fade );
+	if ( look.w < 0.5 || far > 60.0 || dot( n, keyLightDirection ) <= 0.0 ) return;
+	float size = clamp( far * 0.05, 0.05, 0.6 );
+	for ( int i = 0; i < 10; i ++ ) {
+		float t = ( float( i ) + jump ) * 0.1;
+		vec3 q = p + n * far * 0.003 + keyLightDirection * ( size * t );
+		vec2 at = placeOf( q );
+		if ( at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0 ) break;
+		float over = - q.z - viewDistance( textureLod( sceneDepth, at, 0.0 ).r );
+		if ( over > 0.006 + far * 0.0025 && over < 0.08 + size ) {
+			gl_FragColor.b = mix( 0.15 + 0.6 * t, 1.0, smoothstep( 35.0, 60.0, far ) );
+			break;
+		}
+	}
+}
+"#
+
+/// Desenfoque en una dirección que no cruza saltos de distancia: `g` es la distancia.
+const SMOOTH_FRAGMENT: str = r#"
+uniform sampler2D source;
+uniform vec2 way;
+varying vec2 vPlace;
+void main() {
+	ivec2 size = textureSize( source, 0 );
+	ivec2 here = ivec2( gl_FragCoord.xy );
+	vec3 middle = texelFetch( source, here, 0 ).rgb;
+	vec2 sum = middle.rb * 0.2;
+	float weights = 0.2;
+	for ( int i = - 3; i <= 3; i ++ ) {
+		if ( i == 0 ) continue;
+		vec3 one = texelFetch( source, clamp( here + ivec2( way ) * i, ivec2( 0 ), size - 1 ), 0 ).rgb;
+		float w = ( 0.2 - 0.04 * abs( float( i ) ) ) * max( 0.0, 1.0 - abs( one.g - middle.g ) / ( 0.04 * middle.g + 0.02 ) );
+		sum += one.rb * w;
+		weights += w;
+	}
+	sum /= weights;
+	gl_FragColor = vec4( sum.x, middle.g, sum.y, 1.0 );
+}
+"#
+
+/// Niebla con volumen, a media resolución: del ojo al punto se suma la luz que el aire manda para acá. Cada tramo
+/// pregunta al mapa de sombra si le da el sol; bajo las copas el aire queda oscuro y entre ellas se ven los rayos. Los
+/// faroles suman su halo con una cuenta exacta. Salida: luz que se agrega, y cuánto de lo de atrás pasa.
+const VOLUME_FRAGMENT: str = r#"
+#include <common>
+#define VOLUME_REACH 130.0
+// Densidad por metro sin nada de niebla, y cuánto pesa la de `Mist`.
+#define VOLUME_CLEAR 0.0007
+#define VOLUME_MIST 0.75
+// Lo que queda del cielo donde no da el sol, y fuerza de los rayos y de los halos.
+#define VOLUME_SHADE 0.22
+#define VOLUME_SUN 1.5
+#define VOLUME_HALO 0.010
+uniform sampler2D sceneDepth;
+uniform sampler2DArrayShadow shadowMap;
+uniform float volumeSteps;
+varying vec2 vPlace;
+float sunAt( vec3 world ) {
+	int count = int( cascadeCount );
+	for ( int i = 0; i < 4; i ++ ) {
+		if ( i >= count ) break;
+		vec3 c = ( shadowMatrix[ i ] * vec4( world, 1.0 ) ).xyz;
+		vec2 edge = abs( c.xy * 2.0 - 1.0 );
+		if ( max( edge.x, edge.y ) < 0.97 && c.z < 1.0 ) return texture( shadowMap, vec4( c.xy, float( i ), c.z - 0.0002 ) );
+	}
+	return 1.0;
+}
+float forward( float mu, float g ) { return ( 1.0 - g * g ) / ( 12.566371 * pow( 1.0 + g * g - 2.0 * g * mu, 1.5 ) ); }
+void main() {
+	ivec2 whole = textureSize( sceneDepth, 0 );
+	ivec2 here = min( ivec2( gl_FragCoord.xy ) * 2, whole - 1 );
+	vec3 ray = viewAt( ( vec2( here ) + 0.5 ) / vec2( whole ), 1.0 );
+	float long1 = length( ray );
+	float whole3 = viewDistance( texelFetch( sceneDepth, here, 0 ).r ) * long1;
+	float d = min( whole3, VOLUME_REACH );
+	vec3 look = ray / long1;
+	vec3 dir = ( vec4( look, 0.0 ) * viewMatrix ).xyz;
+	float mu = dot( look, keyLightDirection );
+	vec3 sun = keyLightColor * VOLUME_SUN * mix( forward( mu, 0.72 ), forward( mu, 0.15 ), 0.6 );
+	vec3 air = hemisphereSky * 0.31831 * 0.7;
+	float dense = VOLUME_CLEAR + mist.y * VOLUME_MIST;
+	float jump = grain( gl_FragCoord.xy + shadowFx.w );
+	vec3 light = vec3( 0.0 );
+	float through = 1.0;
+	int steps = int( volumeSteps );
+	float before = 0.0;
+	for ( int i = 0; i < 32; i ++ ) {
+		if ( i >= steps ) break;
+		float k = ( float( i ) + 1.0 ) / volumeSteps;
+		float after = d * k * k;
+		vec3 at = cameraPosition + dir * mix( before, after, jump );
+		float high = max( at.y - mist.x, 0.0 );
+		vec4 clump = textureLod( noiseMap, at.xz * 0.011 + vec2( time, - time * 0.7 ) * 0.0021 * ( 0.4 + weather.w ) + high * 0.007, 1.0 );
+		float amount = dense * exp( - high / ( mist.z * 1.6 ) ) * mix( 0.35, 1.65, smoothstep( 0.3, 0.7, clump.r * 0.6 + clump.b * 0.4 ) );
+		float kept = exp( - amount * ( after - before ) );
+		float lit = sunAt( at );
+		light += through * ( 1.0 - kept ) * ( sun * lit + air * mix( VOLUME_SHADE, 1.0, lit ) );
+		through *= kept;
+		before = after;
+	}
+	int lamps = int( pointLightCount );
+	for ( int i = 0; i < 16; i ++ ) {
+		if ( i >= lamps ) break;
+		vec3 q = pointLightPosition[ i ].xyz;
+		float reach = pointLightPosition[ i ].w > 0.0 ? pointLightPosition[ i ].w : 14.0;
+		float along = dot( q, look );
+		float aside2 = max( dot( q, q ) - along * along, 0.0004 );
+		float aside = sqrt( aside2 );
+		if ( aside > reach ) continue;
+		float a = ( min( whole3, along + reach ) - along ) / aside;
+		float b = max( - along, - reach ) / aside;
+		if ( a <= b ) continue;
+		float edge = 1.0 - aside2 / ( reach * reach );
+		light += pointLightColor[ i ].rgb * ( ( VOLUME_HALO + mist.y ) * 0.0796 * edge * edge * min( ( atan( a ) - atan( b ) ) / aside, 40.0 ) );
+	}
+	gl_FragColor = vec4( light, through );
+}
+"#
+
+/// El desenfoque de la niebla: la distancia sale de la profundidad de la escena.
+const VOLUME_SMOOTH_FRAGMENT: str = r#"
+uniform sampler2D source, sceneDepth;
+uniform vec2 way;
+varying vec2 vPlace;
+float farAt( ivec2 at ) { return min( viewDistance( texelFetch( sceneDepth, min( at * 2, textureSize( sceneDepth, 0 ) - 1 ), 0 ).r ), 400.0 ); }
+void main() {
+	ivec2 last = textureSize( source, 0 ) - 1;
+	ivec2 here = ivec2( gl_FragCoord.xy );
+	float far = farAt( here );
+	vec4 sum = texelFetch( source, here, 0 ) * 0.2;
+	float weights = 0.2;
+	for ( int i = - 3; i <= 3; i ++ ) {
+		if ( i == 0 ) continue;
+		ivec2 at = clamp( here + ivec2( way ) * i, ivec2( 0 ), last );
+		float w = ( 0.2 - 0.04 * abs( float( i ) ) ) * max( 0.0, 1.0 - abs( farAt( at ) - far ) / ( 0.12 * far + 0.3 ) );
+		sum += texelFetch( source, at, 0 ) * w;
+		weights += w;
+	}
+	gl_FragColor = sum / weights;
+}
+"#
+
+/// Reflejos en pantalla, a media resolución: un rayo por punto liso, con pasos que crecen y un ajuste fino al chocar.
+/// Salida: lo que se refleja y cuánto se le puede creer; donde no hay dato queda el cielo que ya puso el material.
+const REFLECT_FRAGMENT: str = r#"
+#include <common>
+uniform sampler2D sceneColor, sceneDepth, surfaceMap, volumeMap;
+uniform float raySteps;
+varying vec2 vPlace;
+void main() {
+	gl_FragColor = vec4( 0.0 );
+	ivec2 whole = textureSize( sceneDepth, 0 );
+	ivec2 here = min( ivec2( gl_FragCoord.xy ) * 2, whole - 1 );
+	vec4 surface = texelFetch( surfaceMap, here, 0 );
+	float depth = texelFetch( sceneDepth, here, 0 ).r;
+	if ( depth < 0.04 || depth >= 1.0 || surface.z > 0.5 ) return;
+	vec3 p = viewAt( ( vec2( here ) + 0.5 ) / vec2( whole ), viewDistance( depth ) );
+	float far = - p.z;
+	vec3 n = octDecode( surface.xy );
+	float a = grain( gl_FragCoord.xy + shadowFx.w ) * PI2;
+	float spread = surface.z * surface.z * 0.35;
+	vec3 r = reflect( normalize( p ), normalize( n + vec3( cos( a ), sin( a ), 0.0 ) * spread ) );
+	float trust = ( 1.0 - smoothstep( 0.3, 0.5, surface.z ) ) * ( 1.0 - smoothstep( 0.2, 0.6, r.z ) );
+	if ( trust <= 0.0 ) return;
+	float first = max( far * 0.02, 0.04 );
+	float t = first * ( 0.4 + grain( gl_FragCoord.yx + shadowFx.w ) );
+	float before = 0.0;
+	int steps = int( raySteps );
+	for ( int i = 0; i < 48; i ++ ) {
+		if ( i >= steps ) return;
+		vec3 q = p + r * t;
+		if ( q.z > - 0.2 ) return;
+		vec2 at = placeOf( q );
+		if ( at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0 ) return;
+		float over = - q.z - viewDistance( textureLod( sceneDepth, at, 0.0 ).r );
+		if ( over > 0.0 && over < 0.2 + ( t - before ) * 0.9 ) {
+			float low = before;
+			float high = t;
+			for ( int k = 0; k < 5; k ++ ) {
+				float middle = 0.5 * ( low + high );
+				vec3 m = p + r * middle;
+				if ( - m.z > viewDistance( textureLod( sceneDepth, placeOf( m ), 0.0 ).r ) ) high = middle; else low = middle;
+			}
+			at = placeOf( p + r * high );
+			vec2 edge = smoothstep( vec2( 0.0 ), vec2( 0.09 ), at ) * smoothstep( vec2( 0.0 ), vec2( 0.09 ), 1.0 - at );
+			vec3 seen = textureLod( sceneColor, at, 0.0 ).rgb;
+			// Lo lejano se refleja con su niebla.
+			if ( screenFx.y > 0.5 ) { vec4 mid = textureLod( volumeMap, at, 0.0 ); seen = seen * mid.a + mid.rgb; }
+			gl_FragColor = vec4( min( seen, vec3( 12.0 ) ), trust * edge.x * edge.y * ( 1.0 - smoothstep( 18.0, 60.0, high ) ) );
+			return;
+		}
+		before = t;
+		t = t * 1.13 + first;
+	}
+}
+"#
+
+/// Une la escena con la oclusión, los reflejos y la niebla. `parts` = cuáles hay.
+const COMPOSE_FRAGMENT: str = r#"
+#include <common>
+#include <sky_lookup>
+uniform sampler2D sceneColor, sceneDepth, shadeMap, volumeMap, reflectMap, surfaceMap;
+uniform vec4 parts;
+varying vec2 vPlace;
+void main() {
+	ivec2 here = ivec2( gl_FragCoord.xy );
+	vec4 scene = texelFetch( sceneColor, here, 0 );
+	vec3 color = scene.rgb;
+	ivec2 whole = textureSize( sceneDepth, 0 );
+	float far = viewDistance( texelFetch( sceneDepth, here, 0 ).r );
+	float near1 = min( far, 1000.0 );
+	// De media resolución a entera sin que la sombra se corra de su objeto: pesan más los vecinos a la misma distancia.
+	ivec2 base = here / 2;
+	vec2 part = fract( vec2( here ) * 0.5 );
+	vec4 shade = vec4( 1.0 );
+	bool small = textureSize( shadeMap, 0 ).x < whole.x;
+	if ( parts.x > 0.0 && ! small ) shade = texelFetch( shadeMap, here, 0 );
+	vec3 sumShade = vec3( 0.0 );
+	float shadeWeights = 0.0;
+	vec4 sumAir = vec4( 0.0 );
+	float airWeights = 0.0;
+	ivec2 last = textureSize( volumeMap, 0 ) - 1;
+	ivec2 lastShade = textureSize( shadeMap, 0 ) - 1;
+	for ( int i = 0; i < 4; i ++ ) {
+		ivec2 off = ivec2( i & 1, i >> 1 );
+		vec2 share = mix( 1.0 - part, part, vec2( off ) );
+		float w = share.x * share.y + 0.01;
+		if ( parts.x > 0.0 && small ) {
+			vec3 one = texelFetch( shadeMap, min( base + off, lastShade ), 0 ).rgb;
+			float s = w / ( 0.01 + abs( one.g - near1 ) / near1 );
+			sumShade += one * s;
+			shadeWeights += s;
+		}
+		if ( parts.y > 0.0 ) {
+			ivec2 at = min( base + off, last );
+			float there = min( viewDistance( texelFetch( sceneDepth, min( at * 2, whole - 1 ), 0 ).r ), 1000.0 );
+			float s = w / ( 0.02 + abs( there - near1 ) / near1 );
+			sumAir += texelFetch( volumeMap, at, 0 ) * s;
+			airWeights += s;
+		}
+	}
+	if ( shadeWeights > 0.0 ) shade.rgb = sumShade / shadeWeights;
+	vec4 surface = parts.w > 0.0 ? texelFetch( surfaceMap, here, 0 ) : vec4( 0.0, 0.0, 1.0, 0.0 );
+	int packed1 = int( surface.w + 0.5 );
+	if ( parts.x > 0.0 ) {
+		float open = mix( 1.0, shade.r, saturate( scene.a * gradeExtra.z ) );
+		// Rebote: en un rincón claro la luz da vueltas y llega con el color de lo que hay.
+		vec3 tone = saturate( color / ( max( color.r, max( color.g, color.b ) ) + 1e-4 ) ) * saturate( dot( color, vec3( 0.333 ) ) * toneMappingExposure * 1.4 );
+		vec3 a = 2.0404 * tone - 0.3324;
+		vec3 b = - 4.7951 * tone + 0.6417;
+		vec3 c = 2.7552 * tone + 0.6903;
+		color *= parts.x > 1.5 ? max( vec3( open ), ( ( open * a + b ) * open + c ) * open ) : vec3( open );
+		if ( parts.x > 1.5 && parts.w > 0.0 ) color *= mix( 1.0, shade.b, float( packed1 / 32 ) / 31.0 );
+	}
+	if ( parts.z > 0.0 && surface.z < 0.5 ) {
+		vec4 mirror = textureLod( reflectMap, vPlace, 0.0 );
+		if ( mirror.a > 0.0 ) {
+			vec3 look = normalize( viewAt( vPlace, 1.0 ) );
+			vec3 n = octDecode( surface.xy );
+			// Lo transparente (agua) no trae cuánto espeja: se saca del ángulo.
+			float shine = packed1 > 0 ? float( packed1 % 32 ) / 31.0 : 0.62 * ( 0.02 + 0.98 * pow( 1.0 - saturate( - dot( look, n ) ), 5.0 ) );
+			vec3 r = ( vec4( reflect( look, n ), 0.0 ) * viewMatrix ).xyz;
+			vec3 dome = skyReflection( r, surface.z );
+			// Un piso: lo que falta en la pantalla (el otro lado de las copas) nunca es negro del todo.
+			color = max( color + ( max( mirror.rgb, dome * 0.2 ) - dome ) * shine * mirror.a * 0.85, color * 0.25 );
+		}
+	}
+	if ( airWeights > 0.0 ) {
+		vec4 air = sumAir / airWeights;
+		color = color * air.a + air.rgb;
+	}
+	gl_FragColor = vec4( color, 1.0 );
+}
+"#
+
+/// Suavizado temporal: la proyección se corre menos de un píxel por cuadro y acá se junta con lo que ya se había visto,
+/// buscado con la profundidad y la cámara de antes. Lo viejo no puede salirse de los colores que hay alrededor: así no
+/// deja estela. `keep` = cuánto queda de lo viejo; 0 = empezar de nuevo.
+const TEMPORAL_FRAGMENT: str = r#"
+#include <common>
+uniform sampler2D source, sceneDepth, past;
+uniform float keep;
+varying vec2 vPlace;
+vec3 toYcc( vec3 c ) { return vec3( 0.25 * c.r + 0.5 * c.g + 0.25 * c.b, 0.5 * ( c.r - c.b ), - 0.25 * c.r + 0.5 * c.g - 0.25 * c.b ); }
+vec3 fromYcc( vec3 c ) { return vec3( c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z ); }
+// Lo muy claro pesa menos: un punto brillante no titila.
+vec3 squeeze( vec3 c ) { return c / ( 1.0 + max( c.r, max( c.g, c.b ) ) * toneMappingExposure ); }
+vec3 loosen( vec3 c ) { return c / max( 1.0 - max( c.r, max( c.g, c.b ) ) * toneMappingExposure, 0.002 ); }
+vec3 pastAt( vec2 uv, vec2 size ) {
+	vec2 at = uv * size;
+	vec2 middle = floor( at - 0.5 ) + 0.5;
+	vec2 f = at - middle;
+	vec2 w0 = f * ( - 0.5 + f * ( 1.0 - 0.5 * f ) );
+	vec2 w1 = 1.0 + f * f * ( - 2.5 + 1.5 * f );
+	vec2 w2 = f * ( 0.5 + f * ( 2.0 - 1.5 * f ) );
+	vec2 w3 = f * f * ( - 0.5 + 0.5 * f );
+	vec2 w12 = w1 + w2;
+	vec2 p0 = ( middle - 1.0 ) / size;
+	vec2 p3 = ( middle + 2.0 ) / size;
+	vec2 p12 = ( middle + w2 / w12 ) / size;
+	vec4 sum = vec4( textureLod( past, vec2( p12.x, p0.y ), 0.0 ).rgb, 1.0 ) * ( w12.x * w0.y )
+		+ vec4( textureLod( past, vec2( p0.x, p12.y ), 0.0 ).rgb, 1.0 ) * ( w0.x * w12.y )
+		+ vec4( textureLod( past, p12, 0.0 ).rgb, 1.0 ) * ( w12.x * w12.y )
+		+ vec4( textureLod( past, vec2( p3.x, p12.y ), 0.0 ).rgb, 1.0 ) * ( w3.x * w12.y )
+		+ vec4( textureLod( past, vec2( p12.x, p3.y ), 0.0 ).rgb, 1.0 ) * ( w12.x * w3.y );
+	return max( sum.rgb / sum.w, vec3( 0.0 ) );
+}
+void main() {
+	ivec2 here = ivec2( gl_FragCoord.xy );
+	ivec2 last = textureSize( source, 0 ) - 1;
+	vec2 size = vec2( last + 1 );
+	vec3 now = squeeze( max( texelFetch( source, here, 0 ).rgb, vec3( 0.0 ) ) );
+	gl_FragColor = vec4( loosen( now ), 1.0 );
+	if ( keep <= 0.0 ) return;
+	vec3 mean = vec3( 0.0 );
+	vec3 square = vec3( 0.0 );
+	float closest = 1.0;
+	for ( int y = - 1; y <= 1; y ++ ) {
+		for ( int x = - 1; x <= 1; x ++ ) {
+			ivec2 at = clamp( here + ivec2( x, y ), ivec2( 0 ), last );
+			vec3 c = toYcc( squeeze( max( texelFetch( source, at, 0 ).rgb, vec3( 0.0 ) ) ) );
+			mean += c;
+			square += c * c;
+			closest = min( closest, texelFetch( sceneDepth, at, 0 ).r );
+		}
+	}
+	mean /= 9.0;
+	vec3 spread = sqrt( max( square / 9.0 - mean * mean, vec3( 0.0 ) ) );
+	vec2 moved = vec2( 0.0 );
+	// Lo que va en la mano se mueve con el ojo: está donde estaba.
+	bool held = closest < 0.04;
+	if ( ! held ) {
+		vec4 clip = reproject * vec4( viewAt( vPlace, viewDistance( closest ) ), 1.0 );
+		moved = clip.xy / clip.w * 0.5 - ( vPlace - 0.5 + projectionMatrix[ 2 ].xy * 0.5 );
+	}
+	vec2 uv = vPlace + moved;
+	if ( uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 ) return;
+	vec3 old = toYcc( squeeze( pastAt( uv, size ) ) );
+	// Recorte hacia el centro de lo que hay alrededor.
+	vec3 off = old - mean;
+	vec3 units = abs( off / ( spread * 1.15 + 1e-4 ) );
+	float most = max( units.x, max( units.y, units.z ) );
+	if ( most > 1.0 ) old = mean + off / most;
+	float pixels = length( moved * size );
+	float trust = keep * ( held ? 0.8 : 1.0 ) * mix( 1.0, 0.92, saturate( pixels * 0.05 ) );
+	gl_FragColor = vec4( loosen( mix( now, max( fromYcc( old ), vec3( 0.0 ) ), trust ) ), 1.0 );
+}
+"#
+
+/// Cuánto hay que abrir o cerrar el ojo, en un solo píxel que cambia de a poco.
+const ADAPT_FRAGMENT: str = r#"
+// El claro medio al que se apunta, cuánto se corrige y hasta dónde.
+#define ADAPT_KEY 0.15
+#define ADAPT_FORCE 0.35
+#define ADAPT_LOW 0.78
+#define ADAPT_HIGH 1.18
+uniform sampler2D source, past;
+uniform float quick;
+varying vec2 vPlace;
+void main() {
+	float sum = 0.0;
+	float weights = 0.0;
+	for ( int y = 0; y < 8; y ++ ) {
+		for ( int x = 0; x < 12; x ++ ) {
+			vec2 at = ( vec2( float( x ), float( y ) ) + 0.5 ) / vec2( 12.0, 8.0 );
+			float w = 1.2 - length( at - 0.5 );
+			sum += w * log2( clamp( dot( textureLod( source, at, 0.0 ).rgb, vec3( 0.2126, 0.7152, 0.0722 ) ) * toneMappingExposure, 0.01, 8.0 ) );
+			weights += w;
+		}
+	}
+	float want = clamp( pow( ADAPT_KEY / exp2( sum / weights ), ADAPT_FORCE ), ADAPT_LOW, ADAPT_HIGH );
+	float was = texelFetch( past, ivec2( 0 ), 0 ).r;
+	gl_FragColor = vec4( was > 0.1 ? mix( was, want, quick ) : want, 0.0, 0.0, 1.0 );
+}
+"#
+
+/// FXAA sobre la imagen terminada.
+const FXAA_FRAGMENT: str = r#"
+uniform sampler2D image;
+varying vec2 vPlace;
+float luma( vec3 c ) { return dot( c, vec3( 0.299, 0.587, 0.114 ) ); }
+void main() {
+	vec2 texel = 1.0 / vec2( textureSize( image, 0 ) );
+	vec3 middle = textureLod( image, vPlace, 0.0 ).rgb;
+	float nw = luma( textureLod( image, vPlace + texel * vec2( - 1.0, 1.0 ), 0.0 ).rgb );
+	float ne = luma( textureLod( image, vPlace + texel, 0.0 ).rgb );
+	float sw = luma( textureLod( image, vPlace - texel, 0.0 ).rgb );
+	float se = luma( textureLod( image, vPlace + texel * vec2( 1.0, - 1.0 ), 0.0 ).rgb );
+	float m = luma( middle );
+	float low = min( m, min( min( nw, ne ), min( sw, se ) ) );
+	float high = max( m, max( max( nw, ne ), max( sw, se ) ) );
+	gl_FragColor = vec4( middle, 1.0 );
+	if ( high - low < max( 0.03, high * 0.1 ) ) return;
+	vec2 way = vec2( - ( ( nw + ne ) - ( sw + se ) ), ( ( nw + sw ) - ( ne + se ) ) );
+	float small = 1.0 / ( min( abs( way.x ), abs( way.y ) ) + max( ( nw + ne + sw + se ) * 0.03125, 0.0078125 ) );
+	way = clamp( way * small, - 8.0, 8.0 ) * texel;
+	vec3 a = 0.5 * ( textureLod( image, vPlace - way * 0.16667, 0.0 ).rgb + textureLod( image, vPlace + way * 0.16667, 0.0 ).rgb );
+	vec3 b = a * 0.5 + 0.25 * ( textureLod( image, vPlace - way * 0.5, 0.0 ).rgb + textureLod( image, vPlace + way * 0.5, 0.0 ).rgb );
+	float l = luma( b );
+	gl_FragColor.rgb = l < low || l > high ? a : b;
+}
+"#
+
+/// Achica a la cuarta parte del lado (el primero) o a la mitad. El primero deja solo lo que brilla.
+const SHRINK_FRAGMENT: str = r#"
+uniform sampler2D source;
+uniform float first;
+varying vec2 vPlace;
+vec3 one( vec2 at ) {
+	vec3 c = min( texture2D( source, at ).rgb, vec3( 60.0 ) );
+	if ( first < 0.5 ) return c;
+	c *= toneMappingExposure;
+	float top = max( c.r, max( c.g, c.b ) );
+	float over = max( top - gradeExtra.w, 0.0 );
+	// Un punto solo, muy fuerte, no puede titilar en toda la pantalla.
+	return c * ( over / max( top, 1e-4 ) ) / ( 1.0 + over * 0.12 );
+}
+void main() {
+	vec2 texel = 1.0 / vec2( textureSize( source, 0 ) );
+	gl_FragColor = vec4( ( one( vPlace + texel * vec2( - 1.0, - 1.0 ) ) + one( vPlace + texel * vec2( 1.0, - 1.0 ) )
+		+ one( vPlace + texel * vec2( - 1.0, 1.0 ) ) + one( vPlace + texel ) ) * 0.25, 1.0 );
+}
+"#
+/// Agranda un nivel y lo suma al anterior.
+const GROW_FRAGMENT: str = r#"
+uniform sampler2D source;
+varying vec2 vPlace;
+void main() {
+	vec2 texel = 1.0 / vec2( textureSize( source, 0 ) );
+	gl_FragColor = vec4( ( texture2D( source, vPlace + texel * vec2( - 0.75, - 0.75 ) ).rgb + texture2D( source, vPlace + texel * vec2( 0.75, - 0.75 ) ).rgb
+		+ texture2D( source, vPlace + texel * vec2( - 0.75, 0.75 ) ).rgb + texture2D( source, vPlace + texel * 0.75 ).rgb ) * 0.25, 0.8 );
+}
+"#
+
+/// El pase final: exposición, nitidez, brillo, viñeta, curva, corrección de color y sRGB.
+const FINAL_FRAGMENT: str = r#"
+#include <common>
+#include <tonemapping_pars_fragment>
+uniform sampler2D image, bloomMap, adaptMap;
+varying vec2 vPlace;
+float brightness( vec3 c ) {
+	float l = dot( c, vec3( 0.2126, 0.7152, 0.0722 ) ) * toneMappingExposure;
+	return l / ( 1.0 + l );
+}
+void main() {
+	ivec2 here = ivec2( gl_FragCoord.xy );
+	ivec2 last = textureSize( image, 0 ) - 1;
+	vec3 color = texelFetch( image, here, 0 ).rgb;
+	if ( gradeExtra.x > 0.0 ) {
+		float a = brightness( texelFetch( image, min( here + ivec2( 1, 0 ), last ), 0 ).rgb );
+		float b = brightness( texelFetch( image, max( here - ivec2( 1, 0 ), ivec2( 0 ) ), 0 ).rgb );
+		float c = brightness( texelFetch( image, min( here + ivec2( 0, 1 ), last ), 0 ).rgb );
+		float d = brightness( texelFetch( image, max( here - ivec2( 0, 1 ), ivec2( 0 ) ), 0 ).rgb );
+		float l = brightness( color );
+		float low = min( l, min( min( a, b ), min( c, d ) ) );
+		float high = max( l, max( max( a, b ), max( c, d ) ) );
+		// Nunca más claro ni más oscuro que los vecinos: sin bordes dibujados.
+		float crisp = clamp( l + ( l - 0.25 * ( a + b + c + d ) ) * gradeExtra.x * 2.0, low, high );
+		color *= ( crisp / ( 1.0 - crisp ) ) / max( l / ( 1.0 - l ), 1e-5 );
+	}
+	if ( gradeExtra.y > 0.0 ) color += texture2D( bloomMap, vPlace ).rgb * gradeExtra.y / toneMappingExposure;
+	if ( screenFx.w > 0.5 ) color *= texelFetch( adaptMap, ivec2( 0 ), 0 ).r;
+	vec2 corner = ( vPlace - 0.5 ) * vec2( 1.1, 0.95 );
+	color *= 1.0 - gradeLight.w * smoothstep( 0.12, 0.55, dot( corner, corner ) );
+	gl_FragColor = linearToOutputTexel( vec4( gradeColor( toneMapping( color ) ), 1.0 ) );
+	// Un poco de grano de menos de un tono: sin eso la niebla y el cielo hacen escalones.
+	gl_FragColor.rgb += ( grain( gl_FragCoord.xy ) - 0.5 ) / 255.0;
+}
+"#
+
+/// Un destino: su textura, su framebuffer y su medida.
+@derive(Copy)
+priv struct Target { texture: u32 = 0, framebuffer: u32 = 0, width: u32 = 1, height: u32 = 1 }
+
+/// Los búferes y materiales de los pases. Se rehacen cuando cambia el tamaño o se eligen otros pases.
+priv struct Screen {
+    /// Lo que se pidió y la placa puede.
+    post: Post = Post {}
+    width: u32 = 0
+    height: u32 = 0
+    /// Escena con varias muestras: dos renderbuffers. Con una sola se dibuja directo en `scene`.
+    framebuffer: u32 = 0
+    color: u32 = 0
+    depth: u32 = 0
+    scene: Target = Target {}
+    scene_depth: u32 = 0
+    surface: u32 = 0
+    shade: [Target; 2] = [Target {}; 2]
+    volume: [Target; 2] = [Target {}; 2]
+    reflect: Target = Target {}
+    lit: Target = Target {}
+    /// Dos que se turnan: se escribe uno leyendo el otro.
+    history: [Target; 2] = [Target {}; 2]
+    adapted: [Target; 2] = [Target {}; 2]
+    turn: u64 = 0
+    /// La historia todavía no tiene nada.
+    fresh: bool = true
+    last_time: f64 = 0.0
+    bloom: [Target; 5] = [Target {}; 5]
+    done: Target = Target {}
+    triangle: u32 = 0
+    contact_material: u32 = 0
+    horizons_material: u32 = 0
+    smooth_materials: [u32; 2] = [0; 2]
+    volume_material: u32 = 0
+    volume_smooth: [u32; 2] = [0; 2]
+    reflect_material: u32 = 0
+    compose_material: u32 = 0
+    temporal_material: u32 = 0
+    adapt_material: u32 = 0
+    shrink_materials: [u32; 5] = [0; 5]
+    grow_materials: [u32; 4] = [0; 4]
+    final_material: u32 = 0
+    fxaa_material: u32 = 0
+}
+
+priv fn screen_material(name: str, fragment: str, textures: Vec<str>, move uniforms: Vec<Uniform>, blending: Blending) -> Material {
+    let list: Vec<ExtraTexture> = []
+    for t in textures { list.push(ExtraTexture { name: t.clone(), texture: 0 }) }
+    Material {
+        name: name.clone(), kind: .Raw, vertex: SCREEN_VERTEX, fragment: "$DEPTH_READ$fragment", side: .Double, blending
+        depth_write: false, depth_test: false, fog: false, shadows: false, textures: list, uniforms
+    }
+}
+
+priv fn make_screen_materials(mut r: Renderer) needs { amon.web.Gl } {
+    r.screen.triangle = r.geometry(Geometry { position: [-1.0, -1.0, 0.0, 3.0, -1.0, 0.0, -1.0, 3.0, 0.0] }, TRIANGLES)
+    r.screen.contact_material = r.material(screen_material("sombra de contacto", CONTACT_FRAGMENT, ["sceneDepth"], [Uniform { name: "contactSamples", size: 1, values: [0.0] }], .Opaque))
+    r.screen.horizons_material = r.material(screen_material("oclusión", HORIZONS_FRAGMENT, ["sceneDepth"], [Uniform { name: "look", size: 4, values: [2.0, 4.0, 2.0, 0.0] }], .Opaque))
+    r.screen.volume_material = r.material(screen_material("niebla con volumen", VOLUME_FRAGMENT, ["sceneDepth"], [Uniform { name: "volumeSteps", size: 1, values: [16.0] }], .Opaque))
+    for i in 0..2 {
+        let way: Vec<f32> = if i == 0 { [1.0, 0.0] } else { [0.0, 1.0] }
+        r.screen.smooth_materials[i] = r.material(screen_material("desenfoque", SMOOTH_FRAGMENT, ["source"], [Uniform { name: "way", size: 2, values: way.clone() }], .Opaque))
+        r.screen.volume_smooth[i] = r.material(screen_material("desenfoque de la niebla", VOLUME_SMOOTH_FRAGMENT, ["source", "sceneDepth"], [Uniform { name: "way", size: 2, values: way }], .Opaque))
+    }
+    r.screen.reflect_material = r.material(screen_material("reflejos", REFLECT_FRAGMENT, ["sceneColor", "sceneDepth", "surfaceMap", "volumeMap"], [Uniform { name: "raySteps", size: 1, values: [24.0] }], .Opaque))
+    r.screen.compose_material = r.material(screen_material("unión", COMPOSE_FRAGMENT, ["sceneColor", "sceneDepth", "shadeMap", "volumeMap", "reflectMap", "surfaceMap"], [Uniform { name: "parts", size: 4, values: [0.0, 0.0, 0.0, 0.0] }], .Opaque))
+    r.screen.temporal_material = r.material(screen_material("suavizado temporal", TEMPORAL_FRAGMENT, ["source", "sceneDepth", "past"], [Uniform { name: "keep", size: 1, values: [0.0] }], .Opaque))
+    r.screen.adapt_material = r.material(screen_material("exposición", ADAPT_FRAGMENT, ["source", "past"], [Uniform { name: "quick", size: 1, values: [1.0] }], .Opaque))
+    for i in 0..BLOOM_LEVELS {
+        let first: Vec<f32> = [if i == 0 { 1.0 } else { 0.0 }]
+        r.screen.shrink_materials[i] = r.material(screen_material("brillo, achicar", SHRINK_FRAGMENT, ["source"], [Uniform { name: "first", size: 1, values: first }], .Opaque))
+    }
+    for i in 0..BLOOM_LEVELS - 1 { r.screen.grow_materials[i] = r.material(screen_material("brillo, agrandar", GROW_FRAGMENT, ["source"], [], .Additive)) }
+    r.screen.final_material = r.material(screen_material("final", FINAL_FRAGMENT, ["image", "bloomMap", "adaptMap"], [], .Opaque))
+    r.screen.fxaa_material = r.material(screen_material("bordes", FXAA_FRAGMENT, ["image"], [], .Opaque))
+}
+
+/// Elige los pases; se puede llamar entre dos cuadros. Pasar de «con pases» a «sin pases» (o al revés) cambia lo que
+/// escriben los materiales: se arman de nuevo la primera vez, y los dos juegos de programas quedan guardados.
+pub fn Renderer.set_post(mut r: Renderer, post: Post) needs { amon.web.Gl } {
+    let can = post
+    if !can.hdr || amon.web.Gl.info(4) == 0 { can = Post {} }
+    can.samples = std.num.min(can.samples, amon.web.Gl.info(5))
+    if can.contact_samples > 24 { can.contact_samples = 24 }
+    if can.samples > 1 { can.reflections = 0 }
+    if can == r.screen.post { return }
+    if can.hdr != r.screen.post.hdr { for i in 1..r.materials.len() { r.materials[i].programs = [0; 32] } }
+    r.screen.post = can
+    drop_screen(mut r)
+    if !can.hdr { return }
+    if r.screen.triangle == 0 { make_screen_materials(mut r) }
+    r.set_uniform(r.screen.contact_material, "contactSamples", [can.contact_samples.to_f32()])
+    let sun: f32 = if can.surface() { 1.0 } else { 0.0 }
+    // A media resolución, menos vueltas: el desenfoque y el tiempo hacen el resto.
+    r.set_uniform(r.screen.horizons_material, "look", if can.horizons > 1 { [3.0, 5.0, 1.0, sun] } else { [2.0, 4.0, 2.0, sun] })
+    r.set_uniform(r.screen.volume_material, "volumeSteps", [can.volume.to_f32()])
+    r.set_uniform(r.screen.reflect_material, "raySteps", [can.reflections.to_f32()])
+    let shade: f32 = if can.horizons > 0 { 2.0 } else if can.contact_samples > 0 { 1.0 } else { 0.0 }
+    let volume: f32 = if can.volume > 0 { 1.0 } else { 0.0 }
+    let mirror: f32 = if can.reflections > 0 { 1.0 } else { 0.0 }
+    r.set_uniform(r.screen.compose_material, "parts", [shade, volume, mirror, sun])
+    // Que se compilen con los demás, en la carga.
+    let _ = screen_ready(mut r)
+}
+
+/// Los ajustes de una calidad entera (`Preset`).
+pub fn Renderer.set_quality(mut r: Renderer, quality: u8) needs { amon.web.Gl } { r.set_settings(settings_of(quality)) }
+
+/// Los pases que quedaron, según lo que puede la placa.
+pub fn Renderer.post(r: Renderer) -> Post { r.screen.post }
+
+/// ¿Están todos los programas de los pases? Pide los que falten.
+priv fn screen_ready(mut r: Renderer) -> bool needs { amon.web.Gl } {
+    let p = r.screen.post
+    let ready = screen_program(mut r, r.screen.final_material)
+    if p.contact_samples > 0 { ready = screen_program(mut r, r.screen.contact_material) && ready }
+    if p.horizons > 0 { ready = screen_program(mut r, r.screen.horizons_material) && ready }
+    if p.contact_samples > 0 || p.horizons > 0 { for i in 0..2 { ready = screen_program(mut r, r.screen.smooth_materials[i]) && ready } }
+    if p.volume > 0 {
+        ready = screen_program(mut r, r.screen.volume_material) && ready
+        for i in 0..2 { ready = screen_program(mut r, r.screen.volume_smooth[i]) && ready }
+    }
+    if p.reflections > 0 { ready = screen_program(mut r, r.screen.reflect_material) && ready }
+    if p.composed() { ready = screen_program(mut r, r.screen.compose_material) && ready }
+    if p.temporal { ready = screen_program(mut r, r.screen.temporal_material) && ready }
+    if p.adapt { ready = screen_program(mut r, r.screen.adapt_material) && ready }
+    if p.fxaa { ready = screen_program(mut r, r.screen.fxaa_material) && ready }
+    if p.bloom {
+        for i in 0..BLOOM_LEVELS { ready = screen_program(mut r, r.screen.shrink_materials[i]) && ready }
+        for i in 0..BLOOM_LEVELS - 1 { ready = screen_program(mut r, r.screen.grow_materials[i]) && ready }
+    }
+    ready
+}
+priv fn screen_program(mut r: Renderer, material: u32) -> bool needs { amon.web.Gl } {
+    let program = program_for(mut r, material, 0)
+    r.programs[program].state == 1
+}
+
+priv fn new_target(mut r: Renderer, width: u32, height: u32, format: TextureFormat, linear: bool) -> Target needs { amon.web.Gl } {
+    let texture = r.texture(TextureSpec { width, height, format, linear })
+    let framebuffer = amon.web.Gl.framebuffer_new()
+    amon.web.Gl.bind_framebuffer(framebuffer)
+    amon.web.Gl.framebuffer_texture(COLOR_ATTACHMENT, r.textures[texture].gl)
+    let _ = amon.web.Gl.framebuffer_check()
+    Target { texture, framebuffer, width, height }
+}
+priv fn free_target(mut r: Renderer, t: Target) needs { amon.web.Gl } {
+    if t.framebuffer == 0 { return }
+    amon.web.Gl.framebuffer_free(t.framebuffer)
+    r.free_texture(t.texture)
+}
+
+priv fn drop_screen(mut r: Renderer) needs { amon.web.Gl } {
+    r.screen.width = 0
+    r.screen.height = 0
+    free_target(mut r, r.screen.scene)
+    r.free_texture(r.screen.scene_depth)
+    r.free_texture(r.screen.surface)
+    if r.screen.framebuffer != 0 {
+        amon.web.Gl.framebuffer_free(r.screen.framebuffer)
+        amon.web.Gl.renderbuffer_free(r.screen.color)
+        amon.web.Gl.renderbuffer_free(r.screen.depth)
+    }
+    for i in 0..2 {
+        free_target(mut r, r.screen.shade[i])
+        free_target(mut r, r.screen.volume[i])
+        free_target(mut r, r.screen.history[i])
+        free_target(mut r, r.screen.adapted[i])
+    }
+    free_target(mut r, r.screen.reflect)
+    free_target(mut r, r.screen.lit)
+    free_target(mut r, r.screen.done)
+    for i in 0..BLOOM_LEVELS { free_target(mut r, r.screen.bloom[i]) }
+    r.screen.scene = Target {}
+    r.screen.scene_depth = 0
+    r.screen.surface = 0
+    r.screen.framebuffer = 0
+    r.screen.shade = [Target {}; 2]
+    r.screen.volume = [Target {}; 2]
+    r.screen.history = [Target {}; 2]
+    r.screen.adapted = [Target {}; 2]
+    r.screen.reflect = Target {}
+    r.screen.lit = Target {}
+    r.screen.done = Target {}
+    r.screen.bloom = [Target {}; 5]
+    r.screen.fresh = true
+}
+
+/// Búferes a la medida del canvas. Solo hace algo cuando cambió.
+priv fn fit_screen(mut r: Renderer) needs { amon.web.Gl } {
+    if r.screen.width == r.width && r.screen.height == r.height { return }
+    drop_screen(mut r)
+    let w = r.width
+    let h = r.height
+    let post = r.screen.post
+    r.screen.width = w
+    r.screen.height = h
+    r.screen.scene = new_target(mut r, w, h, .Rgba16f, true)
+    let depth = r.texture(TextureSpec { width: w, height: h, format: .DepthPlain, linear: false })
+    r.screen.scene_depth = depth
+    amon.web.Gl.framebuffer_texture(DEPTH_ATTACHMENT, r.textures[depth].gl)
+    // Lo que no se hace no puede quedar sin textura: nadie la lee.
+    let nothing = r.noise_texture
+    let surface = nothing
+    if post.surface() {
+        surface = r.texture(TextureSpec { width: w, height: h, format: .Rgba16f, linear: false })
+        r.screen.surface = surface
+        amon.web.Gl.framebuffer_texture(COLOR_ATTACHMENT + 1, r.textures[surface].gl)
+        amon.web.Gl.draw_targets(2)
+    }
+    let _ = amon.web.Gl.framebuffer_check()
+    if post.samples > 1 {
+        r.screen.framebuffer = amon.web.Gl.framebuffer_new()
+        amon.web.Gl.bind_framebuffer(r.screen.framebuffer)
+        r.screen.color = amon.web.Gl.renderbuffer_new(post.samples, RGBA16F, w, h)
+        r.screen.depth = amon.web.Gl.renderbuffer_new(post.samples, DEPTH24, w, h)
+        amon.web.Gl.framebuffer_renderbuffer(COLOR_ATTACHMENT, r.screen.color)
+        amon.web.Gl.framebuffer_renderbuffer(DEPTH_ATTACHMENT, r.screen.depth)
+        let _ = amon.web.Gl.framebuffer_check()
+    }
+    let half_w = (w + 1) / 2
+    let half_h = (h + 1) / 2
+    let shade_map = nothing
+    if post.contact_samples > 0 || post.horizons > 0 {
+        let whole = post.horizons > 1
+        for i in 0..2 {
+            r.screen.shade[i] = new_target(mut r, if whole { w } else { half_w }, if whole { h } else { half_h }, if post.horizons > 0 { .Rgba16f } else { .Rg16f }, false)
+        }
+        shade_map = r.screen.shade[0].texture
+        r.set_texture(r.screen.contact_material, "sceneDepth", depth)
+        r.set_texture(r.screen.horizons_material, "sceneDepth", depth)
+        for i in 0..2 { r.set_texture(r.screen.smooth_materials[i], "source", r.screen.shade[i].texture) }
+    }
+    let volume_map = nothing
+    if post.volume > 0 {
+        for i in 0..2 {
+            r.screen.volume[i] = new_target(mut r, half_w, half_h, .Rgba16f, false)
+            r.set_texture(r.screen.volume_smooth[i], "source", r.screen.volume[i].texture)
+            r.set_texture(r.screen.volume_smooth[i], "sceneDepth", depth)
+        }
+        volume_map = r.screen.volume[0].texture
+        r.set_texture(r.screen.volume_material, "sceneDepth", depth)
+    }
+    let image = r.screen.scene.texture
+    let reflect_map = nothing
+    if post.reflections > 0 {
+        r.screen.reflect = new_target(mut r, half_w, half_h, .Rgba16f, true)
+        reflect_map = r.screen.reflect.texture
+        r.set_texture(r.screen.reflect_material, "sceneColor", image)
+        r.set_texture(r.screen.reflect_material, "sceneDepth", depth)
+        r.set_texture(r.screen.reflect_material, "surfaceMap", surface)
+        r.set_texture(r.screen.reflect_material, "volumeMap", volume_map)
+    }
+    if post.composed() {
+        r.screen.lit = new_target(mut r, w, h, .Rgba16f, true)
+        let m = r.screen.compose_material
+        r.set_texture(m, "sceneColor", image)
+        r.set_texture(m, "sceneDepth", depth)
+        r.set_texture(m, "shadeMap", shade_map)
+        r.set_texture(m, "volumeMap", volume_map)
+        r.set_texture(m, "reflectMap", reflect_map)
+        r.set_texture(m, "surfaceMap", surface)
+        image = r.screen.lit.texture
+    }
+    if post.temporal {
+        for i in 0..2 { r.screen.history[i] = new_target(mut r, w, h, .Rgba16f, true) }
+        r.set_texture(r.screen.temporal_material, "source", image)
+        r.set_texture(r.screen.temporal_material, "sceneDepth", depth)
+        image = r.screen.history[0].texture
+    }
+    if post.adapt { for i in 0..2 { r.screen.adapted[i] = new_target(mut r, 1, 1, .Rgba16f, false) } }
+    r.set_texture(r.screen.adapt_material, "source", image)
+    let bloom_map = nothing
+    if post.bloom {
+        let source = image
+        for i in 0..BLOOM_LEVELS {
+            let by = 4u32 << i.to_u32()
+            r.screen.bloom[i] = new_target(mut r, std.num.max(w / by, 1), std.num.max(h / by, 1), .Rgba16f, true)
+            r.set_texture(r.screen.shrink_materials[i], "source", source)
+            source = r.screen.bloom[i].texture
+        }
+        for i in 0..BLOOM_LEVELS - 1 { r.set_texture(r.screen.grow_materials[i], "source", r.screen.bloom[i + 1].texture) }
+        bloom_map = r.screen.bloom[0].texture
+    }
+    r.set_texture(r.screen.final_material, "image", image)
+    r.set_texture(r.screen.final_material, "bloomMap", bloom_map)
+    r.set_texture(r.screen.final_material, "adaptMap", nothing)
+    if post.fxaa {
+        r.screen.done = new_target(mut r, w, h, .Rgba8, true)
+        r.set_texture(r.screen.fxaa_material, "image", r.screen.done.texture)
+    }
+}
+
+/// Dónde se dibuja la escena. 0 = el canvas.
+priv fn scene_framebuffer(mut r: Renderer) -> u32 needs { amon.web.Gl } {
+    if !r.screen.post.hdr { return 0 }
+    fit_screen(mut r)
+    if r.screen.framebuffer != 0 { r.screen.framebuffer } else { r.screen.scene.framebuffer }
+}
+
+/// Un triángulo que tapa todo el destino.
+priv fn pass(mut r: Renderer, to: Target, material: u32) needs { amon.web.Gl } {
+    amon.web.Gl.bind_framebuffer(to.framebuffer)
+    amon.web.Gl.viewport(0, 0, to.width, to.height)
+    let program = program_for(mut r, material, 0)
+    use_program(mut r, program)
+    use_material(mut r, program, material)
+    use_look(mut r, material, false, false, false)
+    use_vao(mut r, r.meshes[r.screen.triangle].vao)
+    amon.web.Gl.draw_arrays(TRIANGLES, 0, 3, 1)
+    r.calls += 1
+    r.triangles += 1
+}
+
+/// De la escena dibujada al canvas.
+priv fn finish_screen(mut r: Renderer) needs { amon.web.Gl } {
+    let post = r.screen.post
+    if !post.hdr { return }
+    let s = r.screen.scene
+    if r.screen.framebuffer != 0 { amon.web.Gl.framebuffer_resolve(r.screen.framebuffer, s.framebuffer, s.width, s.height) }
+    // Mientras se compila (en la carga) no hay imagen: que se siga esperando.
+    if !screen_ready(mut r) {
+        r.waiting += 1
+        r.screen.fresh = true
+        amon.web.Gl.bind_framebuffer(0)
+        return
+    }
+    if (post.contact_samples > 0 || post.horizons > 0) && r.grade.contact > 0.0 {
+        pass(mut r, r.screen.shade[0], if post.horizons > 0 { r.screen.horizons_material } else { r.screen.contact_material })
+        pass(mut r, r.screen.shade[1], r.screen.smooth_materials[0])
+        pass(mut r, r.screen.shade[0], r.screen.smooth_materials[1])
+    }
+    if post.volume > 0 {
+        pass(mut r, r.screen.volume[0], r.screen.volume_material)
+        pass(mut r, r.screen.volume[1], r.screen.volume_smooth[0])
+        pass(mut r, r.screen.volume[0], r.screen.volume_smooth[1])
+    }
+    if post.reflections > 0 { pass(mut r, r.screen.reflect, r.screen.reflect_material) }
+    if post.composed() { pass(mut r, r.screen.lit, r.screen.compose_material) }
+    let now = r.screen.turn
+    let old = 1 - now
+    r.screen.turn = old
+    if post.temporal {
+        let m = r.screen.temporal_material
+        r.set_texture(m, "past", r.screen.history[old].texture)
+        // Un salto de cámara (reaparecer, mirar otro lugar): lo de antes no sirve.
+        let step = r.camera.position.sub(r.before_eye)
+        r.set_uniform(m, "keep", [if r.screen.fresh || step.dot(step) > 16.0 { 0.0 } else { 0.93 }])
+        pass(mut r, r.screen.history[now], m)
+        let image = r.screen.history[now].texture
+        r.set_texture(r.screen.final_material, "image", image)
+        r.set_texture(r.screen.adapt_material, "source", image)
+        if post.bloom { r.set_texture(r.screen.shrink_materials[0], "source", image) }
+    }
+    if post.adapt {
+        let passed = (r.time - r.screen.last_time).max(0.0).min(0.2)
+        r.screen.last_time = r.time
+        r.set_texture(r.screen.adapt_material, "past", r.screen.adapted[old].texture)
+        r.set_uniform(r.screen.adapt_material, "quick", [if r.screen.fresh { 1.0 } else { (1.0 - (-passed * 1.2).exp()).to_f32() }])
+        pass(mut r, r.screen.adapted[now], r.screen.adapt_material)
+        r.set_texture(r.screen.final_material, "adaptMap", r.screen.adapted[now].texture)
+    }
+    r.screen.fresh = false
+    if post.bloom && r.grade.bloom > 0.0 {
+        for i in 0..BLOOM_LEVELS { pass(mut r, r.screen.bloom[i], r.screen.shrink_materials[i]) }
+        let i = BLOOM_LEVELS - 1
+        while i > 0 {
+            i -= 1
+            pass(mut r, r.screen.bloom[i], r.screen.grow_materials[i])
+        }
+    }
+    let canvas = Target { width: r.width, height: r.height }
+    if post.fxaa {
+        pass(mut r, r.screen.done, r.screen.final_material)
+        pass(mut r, canvas, r.screen.fxaa_material)
+    } else {
+        pass(mut r, canvas, r.screen.final_material)
+    }
+}
+
+/// Número de la serie de Halton, de 0 a 1: puntos bien repartidos.
+priv fn halton(index: u32, base: u32) -> f64 {
+    let f = 1.0
+    let out = 0.0
+    let i = index
+    while i > 0 {
+        f /= base.to_f64()
+        out += f * (i % base).to_f64()
+        i /= base
+    }
+    out
+}
+
+/// La proyección con la que se dibuja: con el suavizado temporal, corrida menos de un píxel, distinto en cada cuadro.
+priv fn jittered(r: Renderer, projection: Mat4) -> Mat4 {
+    if !r.screen.post.temporal { return projection }
+    let i = r.frames % JITTER_FRAMES + 1
+    let p = projection
+    p.m[8] += (halton(i, 2) - 0.5) * 2.0 / r.width.to_f64()
+    p.m[9] += (halton(i, 3) - 0.5) * 2.0 / r.height.to_f64()
+    p
+}
+
+/// La parte del bloque `Frame` que sale de `Grade`, de `Mist` y de los ajustes.
+priv fn fill_look(mut r: Renderer, at: u64) {
+    let g = r.grade
+    let post = r.screen.post
+    put(mut r.frame, at, vec3(g.saturation, g.contrast, g.olive), g.lift)
+    put(mut r.frame, at + 4, g.shadow_tint, g.shadow_range)
+    put(mut r.frame, at + 8, g.light_tint, g.vignette)
+    let bloom = if post.bloom { g.bloom } else { 0.0 }
+    // Juntar cuadros ablanda un poco: se devuelve al final.
+    let sharpen = if post.temporal { g.sharpen * 1.8 } else { g.sharpen }
+    put(mut r.frame, at + 12, vec3(sharpen, bloom, g.contact), g.bloom_threshold)
+    let m = r.mist
+    let l = r.light
+    // Con volumen, los materiales ponen la mitad de la niebla baja y el pase, el resto.
+    let share = if post.volume > 0 { 0.5 } else { 1.0 }
+    put(mut r.frame, at + 16, vec3(r.ground, (m.density + m.clouds * l.clouds + m.rain * l.rain) * share, m.height + m.rain_height * l.rain), m.limit)
+    let level = r.settings.shadows
+    let taps: [f64; 4] = [5.0, 5.0, 10.0, 16.0]
+    let seekers: [f64; 4] = [0.0, 0.0, 8.0, 12.0]
+    let noise = if post.temporal { (r.frames % 64).to_f64() * 5.588238 } else { 0.0 }
+    // El sol abre medio grado; las nubes lo hacen mucho más ancho.
+    put(mut r.frame, at + 20, vec3(taps[level], seekers[level], 0.016 + 0.05 * l.clouds), noise)
+    put(mut r.frame, at + 24, vec3(if post.samples > 1 { 0.0 } else { 1.0 }, if post.volume > 0 { 1.0 } else { 0.0 }, if post.temporal { 1.0 } else { 0.0 }), if post.adapt { 1.0 } else { 0.0 })
+}

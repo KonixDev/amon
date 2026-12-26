@@ -1,0 +1,86 @@
+/// Una conexión: su cola de mensajes, sus cupos y lo que ya sabe del mundo.
+/// Espejo de `server/src/game/{session,limits}.ts`.
+namespace amon.server
+
+/// Cupo por tiempo: `rate` por segundo con una ráfaga de hasta `burst`.
+@derive(Copy)
+pub struct Bucket { pub rate: f64, pub burst: f64, pub tokens: f64, pub last: f64 }
+
+pub fn Bucket.new(rate: f64, burst: f64, now: f64) -> Bucket { Bucket { rate, burst, tokens: burst, last: now } }
+
+pub fn Bucket.take(mut b: Bucket, now: f64) -> bool {
+    if now > b.last {
+        let filled = b.tokens + (now - b.last) * b.rate / 1000.0
+        b.tokens = if filled < b.burst { filled } else { b.burst }
+        b.last = now
+    }
+    // El vaivén de la suma en coma flotante no le puede costar una entrada a quien va justo a ritmo.
+    if b.tokens < 1.0 - 1e-6 { return false }
+    b.tokens -= 1.0
+    true
+}
+
+/// Ritmo y ráfaga por mensaje, por su número. `Input` es el cupo de CONTRATOS §6: lo que sobra se descarta.
+priv const LIMITS: [(f64, f64); 25] = [
+    (1.0, 1.0), (1.0, 1.0), (30.0, 6.0), (12.0, 12.0), (5.0, 5.0), (5.0, 5.0), (15.0, 15.0), (20.0, 30.0), (6.0, 10.0), (6.0, 6.0),
+    (1.0, 4.0), (2.0, 2.0), (5.0, 10.0), (5.0, 5.0), (5.0, 10.0), (5.0, 10.0), (6.0, 10.0), (4.0, 4.0), (4.0, 4.0), (5.0, 8.0),
+    (5.0, 5.0), (20.0, 30.0), (2.0, 4.0), (5.0, 10.0), (2.0, 2.0),
+]
+pub const INPUT_MESSAGE: u8 = 2
+/// Total de mensajes de cualquier tipo: pasado esto, afuera.
+priv const FLOOD_RATE: f64 = 200.0
+priv const FLOOD_BURST: f64 = 400.0
+/// Mensajes que no se entienden antes de cortar.
+pub const MAX_BROKEN: u32 = 10
+/// `Queued.rejected`: se ejecuta.
+pub const ACCEPTED: u8 = 255
+
+pub struct Queued {
+    pub message: amon.protocol.ClientMessage
+    /// Hora del servidor en que llegó: la cadencia se mide con esto, no con el paso.
+    pub at: f64
+    /// Ya rechazada al llegar (ritmo o `shot_id`): se contesta en orden sin ejecutarla. `ACCEPTED` = no.
+    pub rejected: u8 = ACCEPTED
+}
+
+/// Último estado que se le mandó de un recurso cambiado.
+@derive(Copy)
+pub struct KnownResource { pub hp: u8, pub x: f64, pub z: f64 }
+
+/// Una conexión: cupos, cola de mensajes y lo que ya sabe del mundo.
+pub struct Session {
+    pub conn: u32
+    pub opened_at: f64
+    /// 0 = todavía no entró.
+    pub player: u32 = 0
+    pub queue: Vec<Queued> = []
+    pub broken: u32 = 0
+    /// El `shot_id` que tiene que traer el próximo `Fire`.
+    pub next_shot: u32 = 1
+    /// Última entrada recibida, aplicada o descartada.
+    pub last_seq: u32 = 0
+    /// Desde cuándo no drena.
+    pub clogged_since: Option<f64> = .None
+    pub entities: Set<u32>
+    pub pieces: Set<u32>
+    pub resources: Map<u32, KnownResource>
+    /// Le toca recibir construcciones y recursos: al entrar y si su turno cayó mientras estaba tapada.
+    pub scenery_due: bool = true
+    pub flood: Bucket
+    pub buckets: Vec<Bucket>
+}
+
+pub fn Session.new(conn: u32, now: f64) -> Session {
+    let buckets: Vec<Bucket> = Vec.with_capacity(LIMITS.len())
+    for limit in LIMITS { buckets.push(Bucket.new(limit.0, limit.1, now)) }
+    Session { conn, opened_at: now, entities: Set.new(), pieces: Set.new(), resources: Map.new(), flood: Bucket.new(FLOOD_RATE, FLOOD_BURST, now), buckets }
+}
+
+/// `false` = está inundando.
+pub fn Session.allow_message(mut s: Session, now: f64) -> bool { s.flood.take(now) }
+
+/// `message` es el número del mensaje.
+pub fn Session.allow(mut s: Session, message: u8, now: f64) -> bool {
+    if message.to_u64() >= s.buckets.len() { return false }
+    s.buckets[message].take(now)
+}

@@ -1,0 +1,80 @@
+/// Tramas de WebSocket (RFC 6455), sin sockets. Todo lo que entra es hostil.
+namespace amon.server
+
+pub struct Op {}
+pub const Op.CONTINUE: u8 = 0
+pub const Op.TEXT: u8 = 1
+pub const Op.BINARY: u8 = 2
+pub const Op.CLOSE: u8 = 8
+pub const Op.PING: u8 = 9
+pub const Op.PONG: u8 = 10
+
+pub const CLOSE_NORMAL: u16 = 1000
+pub const CLOSE_PROTOCOL: u16 = 1002
+pub const CLOSE_TOO_BIG: u16 = 1009
+
+@derive(Copy, Eq)
+pub enum FrameResult {
+    More
+    /// Hay que cerrar con ese código.
+    Bad { code: u16 }
+    /// Los datos, todavía con máscara, van de `start` a `start + len`; la máscara son los 4 bytes de antes.
+    Ready { fin: bool, op: u8, start: u64, len: u64 }
+}
+
+/// Mira la trama con la que empieza `data`. Lo que está mal se dice apenas se sabe, sin esperar el resto.
+pub fn read_frame(data: [u8], max: u64) -> FrameResult {
+    if data.len() == 0 { return .More }
+    let fin = data[0] >= 128
+    let op = data[0] & 15
+    let control = op >= 8
+    if (data[0] & 0x70) != 0 || (op > 2 && op < 8) || op > 10 || (control && !fin) { return .Bad(CLOSE_PROTOCOL) }
+    if data.len() < 2 { return .More }
+    if data[1] < 128 { return .Bad(CLOSE_PROTOCOL) }
+    let len = (data[1] & 127).to_u64()
+    if control && len > 125 { return .Bad(CLOSE_PROTOCOL) }
+    let start: u64 = 6
+    if len == 126 {
+        if data.len() < 4 { return .More }
+        len = std.bytes.load_u16_be(data, 2).to_u64()
+        if len < 126 { return .Bad(CLOSE_PROTOCOL) }
+        start = 8
+    } else if len == 127 {
+        if data.len() < 10 { return .More }
+        len = std.bytes.load_u64_be(data, 2)
+        if len < 65536 { return .Bad(CLOSE_PROTOCOL) }
+        start = 14
+    }
+    if len > max { return .Bad(CLOSE_TOO_BIG) }
+    if data.len() < start + len { return .More }
+    .Ready { fin, op, start, len }
+}
+
+/// Agrega a `out` los datos de una trama, sin máscara.
+pub fn unmask(data: [u8], start: u64, len: u64, mut out: Vec<u8>) {
+    for i in 0..len { out.push(data[start + i] ^ data[start - 4 + (i & 3)]) }
+}
+
+/// Trama entera, sin máscara: así manda un servidor.
+pub fn push_frame(mut out: std.bytes.Bytes, op: u8, payload: [u8]) {
+    out.push_byte(op | 128)
+    if payload.len() < 126 {
+        out.push_byte(payload.len().to_u8())
+    } else if payload.len() < 65536 {
+        out.push_byte(126)
+        out.push_u16_be(payload.len().to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(payload.len())
+    }
+    out.push_bytes(payload)
+}
+
+/// El código que trae un cierre: 1000 si no trae, `.None` si está mal.
+pub fn close_code(payload: [u8]) -> Option<u16> {
+    if payload.len() == 0 { return .Some(CLOSE_NORMAL) }
+    if payload.len() == 1 { return .None }
+    let code = std.bytes.load_u16_be(payload, 0)
+    let known = (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)
+    if known && std.bytes.is_valid_utf8(payload[2..]) { .Some(code) } else { .None }
+}

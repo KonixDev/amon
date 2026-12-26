@@ -1,0 +1,616 @@
+/// Los casos de `shared/test/sim-player.test.ts`.
+namespace amon.sim
+
+priv const FORWARD: u16 = amon.protocol.Button.FORWARD
+priv const BACK: u16 = amon.protocol.Button.BACK
+priv const LEFT: u16 = amon.protocol.Button.LEFT
+priv const RIGHT: u16 = amon.protocol.Button.RIGHT
+priv const JUMP: u16 = amon.protocol.Button.JUMP
+priv const RUN: u16 = amon.protocol.Button.RUN
+priv const CROUCH: u16 = amon.protocol.Button.CROUCH
+priv const AIM: u16 = amon.protocol.Button.AIM
+priv const PI: f64 = std.f64.PI
+priv const LEFT_90: f64 = PI / 2.0
+
+/// `toBeCloseTo` de Bun: menos de medio dígito `digits`.
+priv fn close(a: f64, b: f64, digits: f64) -> bool {
+    let ten: f64 = 10.0
+    (a - b).abs() < ten.pow(-digits) / 2.0
+}
+
+/// Segundos en hacer 100 m, ya lanzado.
+priv fn seconds_for_100m(buttons: u16) -> f64 {
+    let world = test_world(test_flat, 0.0, [])
+    let k = Scratch {}
+    let s = test_standing(mut world, mut k, 0.0, 300.0)
+    test_walk(mut world, mut k, mut s, buttons, 0.3, 30)
+    let x0 = s.x
+    let z0 = s.z
+    let steps: f64 = 0.0
+    while (s.x - x0).hypot(s.z - z0) < 100.0 && steps < 5000.0 {
+        test_walk(mut world, mut k, mut s, buttons, 0.3, 1)
+        steps += 1.0
+    }
+    steps * TEST_DT
+}
+
+priv fn takes(buttons: u16, seconds: f64) -> bool { (seconds_for_100m(buttons) - seconds).abs() < 0.06 }
+
+test "velocidad en 100 m" {
+    assert takes(FORWARD, 31.25)
+    assert takes(FORWARD | RUN, 17.24)
+    assert takes(FORWARD | CROUCH, 62.5)
+    assert takes(FORWARD | LEFT, 31.25)
+    assert takes(FORWARD | RIGHT | RUN, 17.24)
+    // Para atrás, apuntando y agachado no se corre.
+    assert takes(BACK | RUN, 31.25)
+    assert takes(FORWARD | RUN | AIM, 31.25)
+    assert takes(FORWARD | RUN | CROUCH, 62.5)
+    // Antes empataba con correr: ahora cada caída se come parte del envión.
+    let hopping = seconds_for_100m(FORWARD | RUN | JUMP)
+    assert hopping > 17.3 && hopping < 21.0
+}
+
+// Antes llegaba a 5,8 m/s y frenaba en 7 pasos: el cuerpo no pesaba.
+test "camina en 0,2 s, corre en 0,7 s y frena de correr en 1,2 m" {
+    let world = test_world(test_flat, 0.0, [])
+    let k = Scratch {}
+    let s = test_standing(mut world, mut k, 0.0, 0.0)
+    test_walk(mut world, mut k, mut s, FORWARD | RUN, 0.0, 6)
+    assert close(s.vz, -3.2, 1.0)
+    test_walk(mut world, mut k, mut s, FORWARD | RUN, 0.0, 7)
+    assert s.vz > -5.79
+    test_walk(mut world, mut k, mut s, FORWARD | RUN, 0.0, 8)
+    assert close(s.vz, -5.8, 3.0)
+    let z = s.z
+    test_walk(mut world, mut k, mut s, 0, 0.0, 13)
+    assert s.vz == 0.0 && z - s.z > 0.95 && z - s.z < 1.25
+}
+
+test "caer de 3 m corriendo se come más de un tercio del envión" {
+    let world = test_world(test_flat, 0.0, [])
+    let k = Scratch {}
+    let s = PlayerState { x: 0.0, y: 3.0, z: 0.0, vz: -5.8 }
+    for _i in 0..30 {
+        test_walk(mut world, mut k, mut s, 0, 0.0, 1)
+        assert !s.grounded || s.vz >= -3.6
+    }
+    assert s.grounded
+}
+
+test "yaw 0 va a -z y girar a la izquierda, a -x" {
+    let world = test_world(test_flat, 0.0, [])
+    let k = Scratch {}
+    let a = test_standing(mut world, mut k, 0.0, 0.0)
+    test_walk(mut world, mut k, mut a, FORWARD, 0.0, 30)
+    assert a.z < -2.5 && a.x.abs() < 1e-6
+    let b = test_standing(mut world, mut k, 0.0, 0.0)
+    test_walk(mut world, mut k, mut b, FORWARD, LEFT_90, 30)
+    assert b.x < -2.5
+    let c = test_standing(mut world, mut k, 0.0, 0.0)
+    test_walk(mut world, mut k, mut c, RIGHT, 0.0, 30)
+    assert c.x > 2.5
+}
+
+test "salto: sube 1,1 m y dura 0,7 s" {
+    let world = test_world(test_flat, 0.0, [])
+    let k = Scratch {}
+    let s = test_standing(mut world, mut k, 0.0, 0.0)
+    test_walk(mut world, mut k, mut s, JUMP, 0.0, 1)
+    let top: f64 = 0.0
+    let steps: f64 = 0.0
+    while !s.grounded && steps < 100.0 {
+        test_walk(mut world, mut k, mut s, 0, 0.0, 1)
+        top = top.maximum(s.y)
+        steps += 1.0
+    }
+    assert top > 1.05 && top < 1.11
+    assert (steps * TEST_DT - 0.7).abs() < 0.07
+}
+
+test "salto: con un techo a 2 m no lo atraviesa" {
+    let world = test_world(test_flat, 0.0, [test_box(0.0, 2.1, 0.0, 2.0, 0.1, 2.0, 0.0, 1)])
+    let k = Scratch {}
+    let s = test_standing(mut world, mut k, 0.0, 0.0)
+    let top: f64 = 0.0
+    for _i in 0..30 {
+        test_walk(mut world, mut k, mut s, JUMP, 0.0, 1)
+        top = top.maximum(s.y)
+    }
+    assert close(top, 0.2, 5.0)
+}
+
+test "agachado entra en un hueco de 1,3 m y no se levanta hasta salir" {
+    let world = test_world(test_flat, 0.0, [test_box(0.0, 2.3, 0.0, 1.0, 1.0, 1.0, 0.0, 1)])
+    let k = Scratch {}
+    let s = test_standing(mut world, mut k, 0.0, 3.0)
+    test_walk(mut world, mut k, mut s, FORWARD, 0.0, 60)
+    assert close(s.z, 1.35, 2.0)
+    test_walk(mut world, mut k, mut s, FORWARD | CROUCH, 0.0, 25)
+    assert s.z.abs() < 1.0
+    test_walk(mut world, mut k, mut s, 0, 0.0, 10)
+    assert s.crouching
+    test_walk(mut world, mut k, mut s, FORWARD, 0.0, 60)
+    assert s.z < -1.3 && !s.crouching
+}
+
+test "cayendo a máxima velocidad no atraviesa un techo de 0,1 m" {
+    let world = test_world(test_flat, 0.0, [test_box(0.0, 5.0, 0.0, 2.0, 0.05, 2.0, 0.0, 1)])
+    let k = Scratch {}
+    let s = PlayerState { x: 0.0, y: 200.0, z: 0.0 }
+    test_walk(mut world, mut k, mut s, 0, 0.0, 300)
+    assert close(s.y, 5.05, 5.0) && s.grounded
+}
+
+test "una pared de 0,2 m no se atraviesa desde ningún ángulo, corriendo ni saltando" {
+    let k = Scratch {}
+    let turns: [f64; 5] = [-1.2, -0.5, 0.0, 0.5, 1.2]
+    for i in 0..24 {
+        let yaw = i.to_f64() * 15.0 * PI / 180.0
+        let world = test_world(test_flat, 0.0, [test_box(0.0, 1.5, 0.0, 50.0, 1.5, 0.1, yaw, 1)])
+        for turn in turns {
+            let s = test_standing(mut world, mut k, yaw.sin() * 1.5, yaw.cos() * 1.5)
+            for _step in 0..90 {
+                test_walk(mut world, mut k, mut s, FORWARD | RUN | JUMP, yaw + turn, 1)
+                // Lado de la pared en que está: signo de la coordenada local z.
+                assert s.x * yaw.sin() + s.z * yaw.cos() > 0.449
+            }
+        }
+    }
+}
+
+test "de costado contra la pared resbala sin perder la velocidad que le queda" {
+    // Cinco paredes seguidas de 3 m: las uniones no frenan.
+    let list: Vec<Collider> = []
+    for i in 0..5 { list.push(test_box(i.to_f64() * 3.0 - 6.0, 1.5, 0.0, 1.5, 1.5, 0.1, 0.0, 1)) }
+    let world = test_world(test_flat, 0.0, move list)
+    let k = Scratch {}
+    let s = test_standing(mut world, mut k, 6.0, 1.0)
+    test_walk(mut world, mut k, mut s, FORWARD, PI / 4.0, 30)
+    let from = s.x
+    test_walk(mut world, mut k, mut s, FORWARD, PI / 4.0, 60)
+    // 2 s a 3,2 · sen 45° = 2,263 m/s.
+    assert close(from - s.x, 4.525, 1.0) && close(s.z, 0.45, 3.0)
+}
+
+test "rodea un tronco y la esquina de una caja" {
+    let k = Scratch {}
+    let trunk = test_world(test_flat, 0.0, [test_cylinder(0.1, 0.0, 0.0, 0.3, 8.0, 1)])
+    let a = test_standing(mut trunk, mut k, 0.0, 3.0)
+    test_walk(mut trunk, mut k, mut a, FORWARD, 0.0, 90)
+    assert a.z < -2.0
+    let corner = test_world(test_flat, 0.0, [test_box(1.2, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1)])
+    let b = test_standing(mut corner, mut k, 0.0, 3.0)
+    test_walk(mut corner, mut k, mut b, FORWARD, 0.0, 90)
+    assert b.z < -2.0
+}
+
+test "en un rincón se queda quieto y sale" {
+    let world = test_world(test_flat, 0.0, [
+        test_box(0.0, 1.5, 0.0, 1.5, 1.5, 0.1, 0.0, 1), test_box(1.5, 1.5, 1.5, 0.1, 1.5, 1.5, 0.0, 1),
+    ])
+    let k = Scratch {}
+    let s = test_standing(mut world, mut k, 0.5, 1.0)
+    test_walk(mut world, mut k, mut s, FORWARD | RUN, -PI / 4.0, 60)
+    assert close(s.x, 1.05, 3.0) && close(s.z, 0.45, 3.0)
+    test_walk(mut world, mut k, mut s, BACK, -PI / 4.0, 30)
+    assert s.x < 0.0
+}
+
+test "encerrado entre cuatro paredes, un minuto de entradas al azar no lo saca" {
+    let world = test_world(test_flat, 0.0, [
+        test_box(0.0, 1.5, -1.5, 1.5, 1.5, 0.1, 0.0, 1), test_box(0.0, 1.5, 1.5, 1.5, 1.5, 0.1, 0.0, 1),
+        test_box(-1.5, 1.5, 0.0, 1.5, 1.5, 0.1, LEFT_90, 1), test_box(1.5, 1.5, 0.0, 1.5, 1.5, 0.1, LEFT_90, 1),
+    ])
+    let k = Scratch {}
+    let s = test_standing(mut world, mut k, 0.0, 0.0)
+    let random = TestRandom { state: 3 }
+    for _i in 0..1800 {
+        let buttons = (random.next() & 127).to_u16()
+        test_walk(mut world, mut k, mut s, buttons, (random.next() % 628).to_f64() / 100.0, 1)
+        assert s.x.abs().maximum(s.z.abs()) < 1.06
+    }
+}
+
+test "escalón: 0,45 m sube solo, 0,5 m no" {
+    let k = Scratch {}
+    let low = test_world(test_flat, 0.0, [test_box(0.0, 0.22, -3.0, 2.0, 0.22, 2.0, 0.0, 1)])
+    let a = test_standing(mut low, mut k, 0.0, 0.0)
+    test_walk(mut low, mut k, mut a, FORWARD, 0.0, 30)
+    assert close(a.y, 0.44, 5.0)
+    let high = test_world(test_flat, 0.0, [test_box(0.0, 0.25, -3.0, 2.0, 0.25, 2.0, 0.0, 1)])
+    let b = test_standing(mut high, mut k, 0.0, 0.0)
+    test_walk(mut high, mut k, mut b, FORWARD, 0.0, 60)
+    assert b.y == 0.0 && close(b.z, -0.65, 3.0)
+}
+
+priv fn ground_rising(_x: f64, z: f64, param: f64) -> Option<f64> { .Some(-z * param) }
+
+test "se sube a un cimiento por el lado alto de la pendiente y no por el bajo" {
+    // Terreno que sube 0,3 m por metro hacia -z; piso del cimiento a 0,65 m.
+    let world = test_world(ground_rising, 0.3, [test_box(0.0, -0.15, 0.0, 1.5, 0.8, 1.5, 0.0, 1)])
+    let k = Scratch {}
+    let above = test_standing(mut world, mut k, 0.0, -4.0)
+    test_walk(mut world, mut k, mut above, FORWARD, PI, 36)
+    assert close(above.y, 0.65, 5.0)
+    let below = test_standing(mut world, mut k, 0.0, 4.0)
+    test_walk(mut world, mut k, mut below, FORWARD, 0.0, 60)
+    assert close(below.z, 1.85, 2.0)
+}
+
+test "salta a una roca de 0,8 m y queda parado arriba" {
+    let world = test_world(test_flat, 0.0, [test_cylinder(0.0, -0.9, -2.5, 0.9, 1.7, 1)])
+    let k = Scratch {}
+    let s = test_standing(mut world, mut k, 0.0, 0.0)
+    test_walk(mut world, mut k, mut s, FORWARD, 0.0, 15)
+    test_walk(mut world, mut k, mut s, FORWARD | JUMP, 0.0, 1)
+    test_walk(mut world, mut k, mut s, FORWARD, 0.0, 12)
+    test_walk(mut world, mut k, mut s, 0, 0.0, 20)
+    assert close(s.y, 0.8, 5.0) && s.grounded
+}
+
+priv fn ground_ramp(_x: f64, z: f64, param: f64) -> Option<f64> { .Some((-z).maximum(0.0) * param) }
+priv fn ramp(degrees: f64) -> TestWorld { test_world(ground_ramp, (degrees * PI / 180.0).tan(), []) }
+
+// Antes subía a 5,8 m/s como si fuera llano; la cuesta de 45° ahora saca el 40 %.
+test "terreno: sube 45° más lento que en el llano y pegado al piso" {
+    let world = ramp(45.0)
+    let k = Scratch {}
+    let s = test_standing(mut world, mut k, 0.0, -1.0)
+    for _i in 0..60 {
+        test_walk(mut world, mut k, mut s, FORWARD | RUN, 0.0, 1)
+        assert s.grounded
+    }
+    assert s.z < -7.0 && s.z > -8.5 && close(s.y, -s.z, 3.0)
+}
+
+test "terreno: 55° no se sube, ni corriendo ni a los saltos" {
+    let world = ramp(55.0)
+    let k = Scratch {}
+    let keys: [u16; 2] = [FORWARD | RUN, FORWARD | RUN | JUMP]
+    for buttons in keys {
+        let s = test_standing(mut world, mut k, 0.0, 5.0)
+        for _i in 0..300 {
+            test_walk(mut world, mut k, mut s, buttons, 0.0, 1)
+            assert s.y < 1.8
+        }
+    }
+}
+
+test "terreno: parado en 60° resbala hasta abajo; en 45° se queda" {
+    let k = Scratch {}
+    let steep = ramp(60.0)
+    let a = PlayerState { x: 0.0, y: steep.ground(0.0, -10.0) ?? 0.0, z: -10.0 }
+    test_walk(mut steep, mut k, mut a, 0, 0.0, 120)
+    assert a.z > -0.4
+    let mild = ramp(45.0)
+    let b = test_standing(mut mild, mut k, 0.0, -10.0)
+    let z = b.z
+    test_walk(mut mild, mut k, mut b, 0, 0.0, 120)
+    assert b.z == z
+}
+
+test "terreno: bajar corriendo una ladera de 40° no lo despega del piso" {
+    let world = ramp(40.0)
+    let k = Scratch {}
+    let s = test_standing(mut world, mut k, 0.0, -30.0)
+    for _i in 0..90 {
+        test_walk(mut world, mut k, mut s, FORWARD | RUN, PI, 1)
+        assert s.grounded
+    }
+}
+
+priv fn ground_cliff(_x: f64, z: f64, param: f64) -> Option<f64> { .Some(if z < 0.0 { param } else { 0.0 }) }
+
+test "terreno: un acantilado vertical no se trepa" {
+    let world = test_world(ground_cliff, 20.0, [])
+    let k = Scratch {}
+    let s = test_standing(mut world, mut k, 0.0, 2.0)
+    for _i in 0..200 {
+        test_walk(mut world, mut k, mut s, FORWARD | RUN | JUMP, 0.0, 1)
+        assert s.y < 1.2
+    }
+}
+
+priv fn ground_nowhere(_x: f64, _z: f64, _param: f64) -> Option<f64> { .None }
+priv fn ground_edge(_x: f64, z: f64, param: f64) -> Option<f64> { if z < param { .None } else { .Some(7.0) } }
+
+test "sector sin cargar: el paso no cambia nada, y tampoco se entra caminando" {
+    let k = Scratch {}
+    let nowhere = test_world(ground_nowhere, 0.0, [])
+    let s = PlayerState { x: 1.0, y: 50.0, z: 2.0, vx: 3.0, vy: -4.0 }
+    let before = s
+    test_walk(mut nowhere, mut k, mut s, FORWARD | RUN | JUMP, 1.0, 30)
+    assert s == before
+    let edge = test_world(ground_edge, -64.0, [])
+    let b = test_standing(mut edge, mut k, 0.0, -60.0)
+    test_walk(mut edge, mut k, mut b, FORWARD | RUN, 0.0, 120)
+    assert b.z >= -64.0 && b.z < -63.7 && b.y == 7.0
+}
+
+test "el mundo termina a ±size/2" {
+    let world = test_world(test_flat, 0.0, [])
+    let k = Scratch {}
+    let s = test_standing(mut world, mut k, 1020.0, 0.0)
+    test_walk(mut world, mut k, mut s, FORWARD | RUN, -LEFT_90, 60)
+    assert close(s.x, 1023.65, 2.0)
+}
+
+// Playa que baja 0,1 m por metro hacia -z; nivel del mar en 0.
+priv fn water_beach(_x: f64, z: f64, _param: f64) -> Option<f64> { if z < 0.0 { .Some(0.0) } else { .None } }
+priv fn beach() -> TestWorld { TestWorld { ground_fn: ground_rising, water_fn: water_beach, param: -0.1 } }
+
+test "agua: camina en lo playo y nada a 2 m/s en lo hondo, con la cabeza afuera" {
+    let world = beach()
+    let k = Scratch {}
+    let s = test_standing(mut world, mut k, 0.0, -5.0)
+    test_walk(mut world, mut k, mut s, FORWARD, 0.0, 30)
+    assert !s.in_water && s.grounded
+    test_walk(mut world, mut k, mut s, FORWARD | RUN, 0.0, 450)
+    assert s.in_water && s.z < -30.0
+    assert close(s.y, -1.25, 1.0) && close(s.vx.hypot(s.vz), 2.0, 3.0)
+}
+
+test "agua: sale nadando a la playa y vuelve a caminar" {
+    let world = beach()
+    let k = Scratch {}
+    let s = test_standing_at(mut world, mut k, 0.0, -1.25, -30.0)
+    test_walk(mut world, mut k, mut s, FORWARD, PI, 540)
+    assert s.z > 0.0 && !s.in_water && s.grounded
+}
+
+priv fn ground_param(_x: f64, _z: f64, param: f64) -> Option<f64> { .Some(param) }
+priv fn water_zero(_x: f64, _z: f64, _param: f64) -> Option<f64> { .Some(0.0) }
+
+test "agua: cayendo desde alto frena y vuelve a flote" {
+    let lake = TestWorld { ground_fn: ground_param, water_fn: water_zero, param: -20.0 }
+    let k = Scratch {}
+    let s = PlayerState { x: 0.0, y: 25.0, z: 0.0 }
+    let deepest: f64 = 0.0
+    for _i in 0..300 {
+        test_walk(mut lake, mut k, mut s, 0, 0.0, 1)
+        deepest = deepest.minimum(s.y)
+    }
+    assert deepest > -15.0 && close(s.y, -1.25, 2.0)
+}
+
+priv fn ground_folds(x: f64, z: f64, _param: f64) -> Option<f64> { .Some(2.0 + ((x + z) % 9.0).abs() * 0.3) }
+
+priv fn mixed_world() -> TestWorld {
+    test_world(ground_folds, 0.0, [
+        test_box(3.0, 3.0, -4.0, 1.5, 1.5, 0.1, 0.4, 1), test_cylinder(-3.0, 1.0, -3.0, 0.9, 2.5, 1),
+        test_box(0.0, 2.2, -9.0, 1.5, 0.8, 1.5, 0.2, 1),
+    ])
+}
+
+priv fn random_inputs(count: u64) -> Vec<PlayerInput> {
+    let random = TestRandom { state: 11 }
+    let yaw: f64 = 0.0
+    let out: Vec<PlayerInput> = []
+    for _i in 0..count {
+        yaw += ((random.next() % 100).to_f64() - 50.0) / 200.0
+        out.push(PlayerInput { buttons: (random.next() & 255).to_u16(), yaw, pitch: 0.0 })
+    }
+    out
+}
+
+test "misma secuencia, mismo estado final" {
+    let world = mixed_world()
+    let ka = Scratch {}
+    let kb = Scratch {}
+    let a = test_standing(mut world, mut ka, 0.0, 0.0)
+    let b = test_standing(mut world, mut kb, 0.0, 0.0)
+    let list = random_inputs(2000)
+    for input in list { step_player(mut a, input, TEST_DT, mut world, mut ka) }
+    for input in list { step_player(mut b, input, TEST_DT, mut world, mut kb) }
+    assert a == b && a.x.hypot(a.z) > 1.0
+}
+
+test "retomar desde un Snapshot da exactamente lo mismo que no haber cortado" {
+    let world = mixed_world()
+    let k = Scratch {}
+    let server = test_standing(mut world, mut k, 0.0, 0.0)
+    let client = PlayerState { x: 0.0, y: 0.0, z: 0.0 }
+    let bytes = std.bytes.Bytes.new()
+    for input in random_inputs(600) {
+        bytes.clear()
+        let me = amon.protocol.SelfState {
+            pos: amon.protocol.Vec3 { x: server.x, y: server.y, z: server.z },
+            vel: amon.protocol.Vec3 { x: server.vx, y: server.vy, z: server.vz },
+            flags: player_flags(server, false, false), hp: 100, hunger: 0, thirst: 0,
+        }
+        assert amon.protocol.encode_server(.Snapshot { time: 0, ack_seq: 0, me, players: [] }, mut bytes)
+        let .Some(message) = amon.protocol.decode_server(bytes) else {
+            assert false
+            return
+        }
+        let .Snapshot { me: back, .. } = message else {
+            assert false
+            return
+        }
+        restore_player(mut client, back)
+        step_player(mut client, input, TEST_DT, mut world, mut k)
+        step_player(mut server, input, TEST_DT, mut world, mut k)
+        assert client == server
+    }
+}
+
+/// Distancia en planta de un punto a un prisma; 0 si cae adentro. Es `flatDistanceTo` de `game`.
+priv fn prism_distance(c: Collider, x: f64, z: f64) -> f64 {
+    let (sin, cos) = c.yaw.sin_cos()
+    let lx = (x - c.x) * cos - (z - c.z) * sin
+    let lz = (x - c.x) * sin + (z - c.z) * cos
+    let inside = true
+    let nearest = std.f64.INFINITY
+    for i in 0..3 {
+        // Cada punta está enfrente de un lado, a dos veces la distancia del centro a ese lado.
+        let j = (i + 1) % 3
+        let ax = -PRISM_NX[i] * c.inner * 2.0
+        let az = -PRISM_NZ[i] * c.inner * 2.0
+        let ex = -PRISM_NX[j] * c.inner * 2.0 - ax
+        let ez = -PRISM_NZ[j] * c.inner * 2.0 - az
+        if lx * PRISM_NX[i] + lz * PRISM_NZ[i] > c.inner { inside = false }
+        let t = (((lx - ax) * ex + (lz - az) * ez) / (ex * ex + ez * ez)).minimum(1.0).maximum(0.0)
+        nearest = nearest.minimum((lx - ax - ex * t).hypot(lz - az - ez * t))
+    }
+    if inside { 0.0 } else { nearest }
+}
+
+/// Cuánto se mete el cuerpo, del escalón para arriba, en el peor collider.
+priv fn inside_of(list: Vec<Collider>, s: PlayerState) -> f64 {
+    let worst: f64 = 0.0
+    for c in list {
+        let cylinder = c.kind == ColliderKind.CYLINDER
+        let bottom = if cylinder { c.y } else { c.y - c.hy }
+        let top = if cylinder { c.y + c.height } else { c.y + c.hy }
+        if bottom >= s.y + player_height(s.crouching) - 0.02 || top <= s.y + 0.451 { continue }
+        let dx = s.x - c.x
+        let dz = s.z - c.z
+        let depth: f64 = if cylinder {
+            c.radius + 0.35 - dx.hypot(dz)
+        } else if c.kind == ColliderKind.PRISM {
+            0.35 - prism_distance(c, s.x, s.z)
+        } else {
+            let (sin, cos) = c.yaw.sin_cos()
+            let lx = (dx * cos - dz * sin).abs() - c.hx
+            let lz = (dx * sin + dz * cos).abs() - c.hz
+            0.35 - lx.maximum(0.0).hypot(lz.maximum(0.0))
+        }
+        worst = worst.maximum(depth)
+    }
+    worst
+}
+
+priv fn ground_ruins(x: f64, z: f64, param: f64) -> Option<f64> { .Some(((x * 0.7 + z) % 8.0).abs() * param) }
+
+priv fn random_ruins(mut r: TestRandom) -> TestWorld {
+    let list: Vec<Collider> = []
+    for _i in 0..25 {
+        if r.range(0.0, 1.0) < 0.2 {
+            list.push(test_prism(r.range(-6.0, 6.0), r.range(0.0, 3.0), r.range(-6.0, 6.0), r.range(0.2, 1.0), r.range(0.05, 1.55), r.range(0.0, 6.3), 1))
+        } else if r.range(0.0, 1.0) < 0.6 {
+            let x = r.range(-6.0, 6.0)
+            let y = r.range(0.0, 3.0)
+            let z = r.range(-6.0, 6.0)
+            let hx = r.range(0.1, 1.6)
+            let hy = r.range(0.05, 1.55)
+            let hz = if r.range(0.0, 1.0) < 0.5 { 0.1 } else { r.range(0.1, 1.6) }
+            list.push(test_box(x, y, z, hx, hy, hz, r.range(0.0, 6.3), 1))
+        } else {
+            list.push(test_cylinder(r.range(-6.0, 6.0), r.range(-1.0, 1.0), r.range(-6.0, 6.0), r.range(0.2, 1.2), r.range(0.3, 3.3), 1))
+        }
+    }
+    test_world(ground_ruins, r.range(0.0, 0.8), move list)
+}
+
+test "ruinas al azar: 150.000 pasos sin quedar adentro de nada, bajo tierra ni saltar de lugar" {
+    let r = TestRandom { state: 5 }
+    let k = Scratch {}
+    for _n in 0..100 {
+        let world = random_ruins(mut r)
+        let s = PlayerState { x: 8.0, y: 6.0, z: 8.0 }
+        let buttons: u16 = 0
+        let yaw: f64 = 0.0
+        for i in 0..1500 {
+            if i % 20 == 0 {
+                yaw = s.x.atan2(s.z) + r.range(-1.5, 1.5)
+                buttons = FORWARD
+                if r.range(0.0, 1.0) < 0.7 { buttons |= RUN }
+                if r.range(0.0, 1.0) < 0.4 { buttons |= JUMP }
+                if r.range(0.0, 1.0) < 0.2 { buttons |= CROUCH }
+            }
+            let x = s.x
+            let z = s.z
+            test_walk(mut world, mut k, mut s, buttons, yaw, 1)
+            // 10 m/s, el tope resbalando, son 0,33 m por paso.
+            assert (s.x - x).hypot(s.z - z) <= 0.5
+            assert inside_of(world.list, s) <= 0.04
+            assert s.y >= (world.ground(s.x, s.z) ?? 0.0) - 0.01
+        }
+    }
+}
+
+priv fn ground_bowl(x: f64, z: f64, _param: f64) -> Option<f64> { .Some((x + z).abs() * 0.05) }
+
+/// Veinte colliders en ronda: el peor caso razonable.
+priv fn test_crowded() -> TestWorld {
+    let list: Vec<Collider> = []
+    for i in 0..20 {
+        let angle = i.to_f64() / 20.0 * PI * 2.0
+        let x = angle.cos() * 1.2
+        let z = angle.sin() * 1.2
+        list.push(if i % 2 == 0 { test_box(x, 1.0, z, 0.3, 1.0, 0.1, angle, 1) } else { test_cylinder(x, 0.0, z, 0.2, 3.0, 1) })
+    }
+    test_world(ground_bowl, 0.0, move list)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spin(mut world: TestWorld, mut k: Scratch, mut s: PlayerState, steps: u64) {
+    for i in 0..steps { step_player(mut s, PlayerInput { buttons: FORWARD | RUN, yaw: i.to_f64() * 0.05, pitch: 0.0 }, TEST_DT, mut world, mut k) }
+}
+
+test "step_player cuesta menos de 20 µs con 20 colliders cerca y no asigna memoria" {
+    let world = test_crowded()
+    let k = Scratch {}
+    let s = test_standing(mut world, mut k, 0.0, 0.0)
+    test_walk(mut world, mut k, mut s, FORWARD | RUN, 0.0, 30)
+    let best = std.f64.INFINITY
+    for _run in 0..4 {
+        let start = std.perf.now_ns()
+        spin(mut world, mut k, mut s, 5000)
+        best = best.minimum((std.perf.now_ns() - start).to_f64() / 5000.0)
+    }
+    assert best < 20_000.0
+}
+
+// Lado de 3 m: el lado 0 queda en z = -0,866 y la punta en z = 1,732.
+priv const INNER: f64 = SQRT3 / 2.0
+
+test "prisma: los tres lados frenan a 0,35 m y la punta deja pasar por al lado" {
+    let world = test_world(test_flat, 0.0, [test_prism(0.0, 1.0, 0.0, INNER, 1.0, 0.0, 1)])
+    let k = Scratch {}
+    for i in 0..3 {
+        // Desde afuera, derecho al medio de cada lado.
+        let angle = i.to_f64() * PI * 2.0 / 3.0
+        let s = test_standing(mut world, mut k, -angle.sin() * 4.0, -angle.cos() * 4.0)
+        test_walk(mut world, mut k, mut s, FORWARD | RUN, angle + PI, 60)
+        assert close(s.x.hypot(s.z), INNER + 0.35, 2.0)
+    }
+    let s = test_standing(mut world, mut k, 1.0, 5.0)
+    test_walk(mut world, mut k, mut s, FORWARD | RUN, 0.0, 60)
+    assert s.z < 5.0 && s.x > 1.0
+    let past = test_standing(mut world, mut k, 1.9, 5.0)
+    test_walk(mut world, mut k, mut past, FORWARD | RUN, 0.0, 60)
+    assert close(past.x, 1.9, 5.0)
+}
+
+test "prisma: bajo se sube caminando y arriba se está parado" {
+    let world = test_world(test_flat, 0.0, [test_prism(0.0, 0.15, 0.0, INNER, 0.15, 0.7, 1)])
+    let k = Scratch {}
+    let s = test_standing(mut world, mut k, 0.0, 4.0)
+    test_walk(mut world, mut k, mut s, FORWARD, 0.0, 38)
+    assert s.z.abs() < 0.5 && s.y == fround(0.3) && s.grounded
+}
+
+test "entradas raras no frenan el programa ni ensucian el estado" {
+    let world = mixed_world()
+    let k = Scratch {}
+    let odd: [f64; 8] = [std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.MAX, 1e300, -3e38, 1e17, 5e-324]
+    for v in odd {
+        // Yaw: el estado sigue finito.
+        let s = test_standing(mut world, mut k, 0.0, 0.0)
+        test_walk(mut world, mut k, mut s, 65535, v, 10)
+        test_walk(mut world, mut k, mut s, FORWARD | RUN, v, 10)
+        assert sane(s)
+        // Afuera del mundo, por lejos que sea: si está sano, el tope lo trae de vuelta al moverse.
+        let far = PlayerState { x: v, y: 0.0, z: -v }
+        test_walk(mut world, mut k, mut far, FORWARD | RUN, 1.0, 10)
+        let high = PlayerState { x: 0.0, y: v, z: 0.0 }
+        test_walk(mut world, mut k, mut high, FORWARD | JUMP, 0.0, 10)
+        let fast = PlayerState { x: 0.0, y: 3.0, z: 0.0, vx: v, vy: v, vz: -v }
+        test_walk(mut world, mut k, mut fast, FORWARD, 0.0, 10)
+    }
+    let out = PlayerState { x: 5000.0, y: 2.0, z: -90000.0 }
+    test_walk(mut world, mut k, mut out, FORWARD | RUN, 0.5, 60)
+    assert out.x.abs() <= 1024.0 && out.z.abs() <= 1024.0
+}

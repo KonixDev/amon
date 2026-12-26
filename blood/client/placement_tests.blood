@@ -1,0 +1,204 @@
+namespace amon.client
+
+priv const FEET: amon.protocol.Vec3 = amon.protocol.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+
+priv fn flat_scene() -> Scene {
+    let s = Scene {}
+    s.world.stand_in = .Some(StandIn {})
+    s
+}
+priv fn bag_with(item: u8, count: u32) -> Vec<amon.protocol.InventorySlot> {
+    let inv = amon.game.create_inventory(30)
+    let _ = amon.game.add_item(mut inv, item, count, 0)
+    inv
+}
+priv fn rich() -> Vec<amon.protocol.InventorySlot> { bag_with(amon.protocol.ItemId.WOOD, 500) }
+priv fn built(id: u32, piece: u8, x: f64, y: f64, z: f64) -> amon.protocol.BuildPiece {
+    amon.protocol.BuildPiece { id, piece, tier: amon.protocol.Tier.WOOD, pos: amon.protocol.Vec3 { x, y, z }, yaw: 0.0, hp: 250, owner: 1 }
+}
+priv fn slab() -> amon.protocol.BuildPiece { built(9, amon.protocol.PieceKind.FOUNDATION, 0.0, 0.0, -4.0) }
+priv fn standing() -> Vec<amon.sim.PlayerPose> { [amon.sim.PlayerPose { x: 0.0, y: 0.0, z: 0.0, crouching: false }] }
+
+priv fn look_with(mut s: Scene, piece: u8, pitch: f64, inv: Vec<amon.protocol.InventorySlot>, turn: f64) -> Preview {
+    let near: Vec<amon.game.PlacedPiece> = []
+    amon.game.BuildWorld.pieces_near(s.world, 0.0, 0.0, 10.0, mut near)
+    let k = amon.sim.Scratch {}
+    preview_placement(piece, Aim { x: 0.0, y: 1.65, z: 0.0, yaw: 0.0, pitch }, turn, near, FEET, inv, mut s, standing(), mut k)
+}
+
+test "vista previa: el cimiento suelto va donde se mira; sin madera se ve en rojo con el motivo" {
+    let s = flat_scene()
+    assert look_with(mut s, amon.protocol.PieceKind.FOUNDATION, -0.4, rich(), 0.0).result.code == amon.protocol.ActionCode.OK
+    assert look_with(mut s, amon.protocol.PieceKind.FOUNDATION, -0.4, amon.game.create_inventory(30), 0.0).result.code == amon.protocol.ActionCode.NO_RESOURCES
+    assert look_with(mut s, amon.protocol.PieceKind.WALL, -0.4, rich(), 0.0).result.code == amon.protocol.ActionCode.NO_SNAP
+}
+
+test "vista previa: la pared encastra en el borde que se mira y no repite el ocupado" {
+    let s = flat_scene()
+    s.add_piece(slab())
+    let near = look_with(mut s, amon.protocol.PieceKind.WALL, -0.55, rich(), 0.0)
+    assert near.request.target_id == 9 && near.request.socket == 2 && near.result.code == amon.protocol.ActionCode.OK
+    // El primero pega en el piso cerca del borde de atrás; el segundo pasa apenas por encima, sin tocar nada.
+    for pitch in [-0.26f64, -0.24] {
+        let far = look_with(mut s, amon.protocol.PieceKind.WALL, pitch, rich(), 0.0)
+        assert far.request.target_id == 9 && far.request.socket == 0
+    }
+    let .Some(at) = near.result.transform else { assert false; return }
+    let wall = built(10, amon.protocol.PieceKind.WALL, at.x, at.y, at.z)
+    wall.yaw = at.yaw
+    s.add_piece(wall)
+    let next = look_with(mut s, amon.protocol.PieceKind.WALL, -0.55, rich(), 0.0)
+    assert next.result.code == amon.protocol.ActionCode.OK
+    assert !(next.request.target_id == 9 && next.request.socket == 2)
+}
+
+test "vista previa: la escalera sube alejándose de quien mira, y con R gira" {
+    let s = flat_scene()
+    s.add_piece(slab())
+    let steps = look_with(mut s, amon.protocol.PieceKind.STAIRS, -0.4, rich(), 0.0)
+    assert steps.result.code == amon.protocol.ActionCode.OK
+    assert steps.result.transform is .Some(at) && at.x == 0.0 && at.z == -4.0 && at.yaw == 0.0
+    let turned = look_with(mut s, amon.protocol.PieceKind.STAIRS, -0.4, rich(), std.f64.PI / 2.0)
+    assert turned.result.transform is .Some(at) && (at.yaw - std.f64.PI / 2.0).abs() < 1e-5
+}
+
+priv fn doorway_blocked(mut s: Scene) -> bool {
+    let out: Vec<amon.sim.Collider> = []
+    amon.sim.CollisionWorld.colliders(mut s.world, -0.1, -5.6, 0.1, -5.4, mut out)
+    for c in out { if c.id == 11 && c.x.abs() < 0.1 { return true } }
+    false
+}
+
+test "mundo: una pieza que vuelve a llegar sigue sosteniendo a las demás, y la puerta abierta cambia de forma" {
+    let s = flat_scene()
+    let door = built(11, amon.protocol.PieceKind.DOOR, -0.55, 0.3, -5.5)
+    // Al revés de como se construyó: por red pueden llegar en cualquier orden.
+    s.add_piece(door)
+    s.add_piece(built(10, amon.protocol.PieceKind.DOOR_FRAME, 0.0, 0.3, -5.5))
+    s.add_piece(slab())
+    assert s.structures.of(9) == 100 && s.structures.of(10) == 90 && s.structures.of(11) == 81
+    let hurt = slab()
+    hurt.hp = 5
+    s.add_piece(hurt)
+    assert s.structures.of(11) == 81
+    s.remove_piece(9)
+    assert s.structures.of(11) == 0
+    s.add_piece(slab())
+    assert s.structures.of(11) == 81
+    assert doorway_blocked(mut s)
+    door.state = amon.protocol.PieceState.OPEN
+    s.add_piece(door)
+    assert !doorway_blocked(mut s)
+}
+
+priv fn ids_within(mut s: Scene, reach: f64) -> Vec<u32> {
+    let out: Vec<amon.sim.Collider> = []
+    amon.sim.CollisionWorld.colliders(mut s.world, -reach, -reach, reach, reach, mut out)
+    out.map { c => c.id }
+}
+
+test "mundo: un árbol con el centro afuera del rectángulo igual choca, y una pieza borrada deja de chocar" {
+    let s = Scene {}
+    s.world.stand_in = .Some(StandIn { props: [amon.nature.NearProp { resource_id: 5, kind: amon.worldgen.PropKind.ROCK_LARGE, x: 3.0, y: 10.0, z: 0.0, yaw: 0.0, scale: 1.0 }] })
+    assert ids_within(mut s, 1.5) == [5]
+    assert ids_within(mut s, 1.0).is_empty()
+    s.add_piece(built(9, amon.protocol.PieceKind.FOUNDATION, 0.0, 0.0, 0.0))
+    assert ids_within(mut s, 1.0).contains(9)
+    s.remove_piece(9)
+    assert ids_within(mut s, 1.0).is_empty()
+}
+
+test "mundo: piezas en lugares imposibles no entran y los rectángulos enormes no traban" {
+    let s = flat_scene()
+    s.add_piece(built(1, amon.protocol.PieceKind.WALL, 1e30, 0.0, 0.0))
+    s.add_piece(built(2, amon.protocol.PieceKind.WALL, 0.0, 0.0, -20.0))
+    assert s.world.find_piece(1).is_none()
+    assert ids_within(mut s, 1e300).contains(2)
+    assert ids_within(mut s, std.f64.NAN).len() < 1000
+}
+
+test "proyectiles: el tiro propio no se duplica cuando el servidor lo anuncia; la flecha queda clavada" {
+    let shots = Projectiles {}
+    let s = flat_scene()
+    let k = amon.sim.Scratch {}
+    let origin = amon.protocol.Vec3 { x: 0.0, y: 1.6, z: 0.0 }
+    shots.shoot(amon.protocol.ItemId.BOW, origin, amon.protocol.Vec3 { x: 0.0, y: 0.0, z: -1.0 }, origin, 0.0)
+    shots.enter(50, amon.protocol.ItemId.BOW, amon.protocol.Vec3 { x: 0.0, y: 1.6, z: -2.0 }, amon.protocol.Vec3 { x: 0.0, y: -0.4, z: -55.0 }, 60.0)
+    assert shots.count() == 1
+    shots.enter(51, amon.protocol.ItemId.ARROW, origin, amon.protocol.Vec3 { x: 55.0, y: 0.0, z: 0.0 }, 60.0)
+    assert shots.count() == 2
+    for i in 0u32..60 { shots.step(1.0 / 30.0, mut s.world, 100.0 + i.to_f64() * 33.0, mut k) }
+    shots.leave(50, 2100.0)
+    let drawn: Vec<DrawnProjectile> = []
+    shots.draw(1.0, mut drawn)
+    assert drawn.len() == 2 && shots.removed.is_empty()
+    shots.step(1.0 / 30.0, mut s.world, 60_000.0, mut k)
+    assert shots.count() == 0 && shots.removed.len() == 2
+}
+
+test "perdigones: cada uno propio se reconoce con el suyo y no se dibuja dos veces" {
+    let shots = Projectiles {}
+    let origin = amon.protocol.Vec3 { x: 0.0, y: 1.6, z: 0.0 }
+    let dirs: Vec<amon.protocol.Vec3> = []
+    for pellet in 0u32..12 { dirs.push(amon.game.apply_spread(amon.protocol.Vec3 { x: 0.0, y: 0.0, z: -1.0 }, 0.045, 3, pellet)) }
+    for dir in dirs { shots.shoot(amon.protocol.ItemId.SHOTGUN, origin, dir, origin, 0.0) }
+    // El servidor los anuncia un poco más tarde y algo caídos.
+    for i in 0u32..12 {
+        let dir = dirs[i]
+        shots.enter(100 + i, amon.protocol.ItemId.SHOTGUN, origin, amon.protocol.Vec3 { x: dir.x * 300.0, y: dir.y * 300.0 - 0.6, z: dir.z * 300.0 }, 60.0)
+    }
+    assert shots.count() == 12
+    // El quinto del servidor es el quinto propio: -5 en u32.
+    shots.leave(104, 80.0)
+    assert shots.removed == [std.u32.MAX - 4] && shots.count() == 11
+}
+
+test "mechas: el pitido se acelera y una que ya estaba titila parejo" {
+    assert fuse_interval_ms(0.0) > fuse_interval_ms(0.5) && fuse_interval_ms(0.5) > fuse_interval_ms(1.0)
+    let t = FuseTracker {}
+    let at = amon.protocol.Vec3 { x: 0.0, y: 1.0, z: -2.0 }
+    t.add(1, amon.protocol.PieceKind.HOMEMADE_BOMB, at, std.f64.PI, 0.0, true)
+    let beeps: Vec<amon.protocol.Vec3> = []
+    let lights: Vec<amon.entities.FuseLight> = []
+    let when: Vec<f64> = []
+    for i in 0u32..=120 {
+        t.step(i.to_f64() * 50.0, mut beeps, mut lights)
+        if !beeps.is_empty() { when.push(i.to_f64() * 50.0) }
+    }
+    let n = when.len()
+    assert n > 10 && when[n - 1] - when[n - 2] < (when[1] - when[0]) / 2.0
+    t.remove(1)
+    assert t.len() == 0
+    t.add(2, amon.protocol.PieceKind.EXPLOSIVE_CHARGE, at, 0.0, 0.0, false)
+    t.step(100.0, mut beeps, mut lights)
+    let first = lights[0].lit
+    t.step(350.0, mut beeps, mut lights)
+    assert first != lights[0].lit && t.started(2).is_none()
+}
+
+priv fn object_at(mut s: Scene, piece: u8, item: u8, pitch: f64) -> Preview {
+    let k = amon.sim.Scratch {}
+    preview_object(piece, Aim { x: 0.0, y: 1.65, z: 0.0, yaw: 0.0, pitch }, 0.0, FEET, bag_with(item, 1), mut s, standing(), mut k)
+}
+
+test "vista previa: el explosivo va pegado a la pared, con -z hacia afuera" {
+    let s = flat_scene()
+    s.add_piece(built(10, amon.protocol.PieceKind.WALL, 0.0, 0.0, -3.0))
+    let p = object_at(mut s, amon.protocol.PieceKind.EXPLOSIVE_CHARGE, amon.protocol.ItemId.EXPLOSIVE_CHARGE, 0.0)
+    assert p.result.code == amon.protocol.ActionCode.OK && p.request.socket == amon.protocol.FREE_SOCKET && p.request.target_id == 10
+    assert p.result.transform is .Some(at) && at.yaw.sin().abs() < 1e-4 && (-at.yaw.cos() - 1.0).abs() < 1e-4
+}
+
+test "vista previa: sin línea de vista hasta el punto de apoyo no se puede" {
+    let s = flat_scene()
+    s.add_piece(built(10, amon.protocol.PieceKind.HALF_WALL, 0.0, 0.0, -1.5))
+    s.add_piece(built(11, amon.protocol.PieceKind.WALL, 0.0, 0.0, -3.2))
+    assert object_at(mut s, amon.protocol.PieceKind.SMALL_BOX, amon.protocol.ItemId.SMALL_BOX, 0.05).result.code == amon.protocol.ActionCode.OBSTRUCTED
+}
+
+test "cada nombre de las manos es el de su archivo" {
+    for (level, name, path) in [(0u32, "Mitones", "hands.glb"), (1, "Guantes", "hands_gloves.glb"), (2, "Vendas", "hands_wraps.glb"), (3, "Desnudas", "hands_bare.glb")] {
+        assert amon.ui.OptionsText.level(amon.ui.Opt.HANDS, level) == name
+        assert amon.entities.HANDS_MODELS[level] == "models/player/$path"
+    }
+}

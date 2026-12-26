@@ -1,0 +1,553 @@
+/// Construir, martillo y armario. Los casos de `server/test/hammer-claims.test.ts` y los de línea de vista de
+/// `explosives-upkeep.test.ts`. Acá está también la mesa de pruebas que usan los otros tests de esta carpeta.
+namespace amon.server
+
+const LAB_TICK: f64 = 1000.0 / 30.0
+
+/// El juego sin `Game`: jugadores puestos a mano y el tiempo, cuando el test lo dice. `x`, `z`: el llano de `test_flat`.
+priv struct Lab { g: Core, x: f64, z: f64 }
+
+priv fn lab_new(pvp: bool, upkeep: bool) -> Lab {
+    let world = amon.worldgen.create_world(amon.worldgen.WorldParams { seed: 7, size: 2048 })
+    let flat = test_flat(world)
+    Lab { g: Core.new(move world, Rules { max_players: 50, pvp, gather_rate: 1.0, test_kit: true, upkeep }, 7), x: flat.x, z: flat.z }
+}
+
+/// Lo que queda al guardar y volver a abrir: piezas, números y la hora del mundo.
+priv fn lab_reopen(l: Lab, upkeep: bool) -> Lab {
+    let next = lab_new(l.g.rules.pvp, upkeep)
+    next.g.world_ms = l.g.world_ms
+    next.g.next_id = l.g.next_id
+    for p in l.g.pieces.rows { next.g.add_piece(p.clone()) }
+    next
+}
+
+priv fn lab_player(l: Lab, id: u32) -> Player {
+    let .Some(i) = l.g.players.at(id) else { return panic_lab("no está el jugador $id") }
+    l.g.players.rows[i].clone()
+}
+priv fn lab_saved(l: Lab, id: u32) -> SavedPiece {
+    let .Some(i) = l.g.pieces.at(id) else { return panic_lab("no está la pieza $id") }
+    l.g.pieces.rows[i].clone()
+}
+priv fn lab_piece(l: Lab, id: u32) -> amon.protocol.BuildPiece { lab_saved(l, id).piece }
+priv fn lab_has(l: Lab, id: u32) -> bool { l.g.pieces.at(id).is_some() }
+priv fn panic_lab<T>(why: str) -> T {
+    assert why == ""
+    panic_lab<T>(why)
+}
+
+/// Parado en el llano, corrido `dx`, `dz`. Su conexión tiene el mismo número que él.
+priv fn lab_join(mut l: Lab, id: u32, name: str, dx: f64, dz: f64) {
+    if l.g.next_id <= id { l.g.next_id = id + 1 }
+    l.g.sessions.put(id, Session.new(id, 0.0))
+    let inventory = amon.game.create_starter_inventory(true)
+    l.g.players.put(id, Player { id, identity: "token $id", name: name.clone(), conn: id, state: amon.sim.PlayerState { x: 0.0, y: 0.0, z: 0.0 }, inventory: move inventory, fire: amon.game.FireState { slot: 0, item: amon.protocol.ItemId.ROCK, ready_at: 0.0 } })
+    lab_place(mut l, id, l.x + dx, l.z + dz)
+}
+
+/// Altura del terreno, con sus sectores cargados.
+priv fn lab_ground(mut l: Lab, x: f64, z: f64) -> f64 {
+    l.g.terrain.load_around(x, z)
+    l.g.terrain.ground(x, z) ?? panic_lab("sin terreno")
+}
+
+priv fn lab_place(mut l: Lab, id: u32, x: f64, z: f64) {
+    let y = lab_ground(mut l, x, z)
+    let .Some(i) = l.g.players.at(id) else { return }
+    l.g.players.rows[i].state = amon.sim.PlayerState { x, y, z, grounded: true }
+    l.g.entity_grid.place(id, x, z)
+}
+
+/// En la casilla `slot`, sin tocar lo demás ni cambiar lo que tiene en la mano.
+priv fn lab_stow(mut l: Lab, id: u32, slot: u64, item: u8, count: u16) {
+    let .Some(i) = l.g.players.at(id) else { return }
+    l.g.players.rows[i].inventory[slot] = amon.protocol.InventorySlot { item, count }
+}
+priv fn lab_hold(mut l: Lab, id: u32, item: u8, count: u16) {
+    lab_stow(mut l, id, 5, item, count)
+    if l.g.players.at(id) is .Some(i) { l.g.players.rows[i].fire = amon.game.FireState { slot: 5, item, ready_at: 0.0 } }
+}
+priv fn lab_count(l: Lab, id: u32, item: u8) -> u32 { amon.game.count_item(lab_player(l, id).inventory, item) }
+priv fn lab_stock(l: Lab, piece: u32, item: u8) -> u32 { amon.game.count_item(lab_saved(l, piece).items ?? [], item) }
+
+priv fn lab_build(mut l: Lab, id: u32, piece: u8, target_id: u32, socket: u8, x: f64, y: f64, z: f64) -> u8 {
+    build(mut l.g, id, amon.game.PlacementRequest { piece, target_id, socket, pos: amon.protocol.Vec3 { x, y, z }, yaw: 0.0 })
+}
+/// Lo mismo cuando tiene que salir bien: devuelve la pieza nueva.
+priv fn lab_built(mut l: Lab, id: u32, piece: u8, target_id: u32, socket: u8, x: f64, y: f64, z: f64) -> u32 {
+    let expected = l.g.next_id
+    assert lab_build(mut l, id, piece, target_id, socket, x, y, z) == amon.protocol.ActionCode.OK
+    assert lab_piece(l, expected).piece == piece
+    expected
+}
+/// Apoya en el terreno, a `dx`, `dz` de los pies, uno de esos que pone en la mano.
+priv fn lab_put(mut l: Lab, id: u32, item: u8, dx: f64, dz: f64) -> u32 {
+    lab_hold(mut l, id, item, 1)
+    let s = lab_player(l, id).state
+    lab_built(mut l, id, amon.game.places(item) ?? 0, 0, amon.protocol.FREE_SOCKET, s.x + dx, s.y, s.z + dz)
+}
+/// Cimiento suelto a `dx`, `dz` de los pies.
+priv fn lab_foundation(mut l: Lab, id: u32, dx: f64, dz: f64) -> u32 {
+    lab_hold(mut l, id, amon.protocol.ItemId.BUILDING_PLAN, 1)
+    let s = lab_player(l, id).state
+    lab_built(mut l, id, amon.protocol.PieceKind.FOUNDATION, 0, 0, s.x + dx, s.y, s.z + dz)
+}
+priv fn lab_snap(mut l: Lab, id: u32, piece: u8, target: u32, socket: u8) -> u32 { lab_built(mut l, id, piece, target, socket, 0.0, 0.0, 0.0) }
+
+/// Una pieza sin pasar por las reglas.
+priv fn lab_add(mut l: Lab, piece: u8, tier: u8, pos: amon.protocol.Vec3, owner: u32) -> u32 {
+    let id = l.g.new_id()
+    l.g.place_piece(amon.protocol.BuildPiece { id, piece, tier, pos, yaw: 0.0, hp: amon.game.piece_max_hp(piece, tier).to_u16(), owner }, PieceExtra {})
+    id
+}
+
+priv fn lab_set_hp(mut l: Lab, piece: u32, hp: u16) { if l.g.pieces.at(piece) is .Some(i) { l.g.pieces.rows[i].piece.hp = hp } }
+priv fn lab_set_life(mut l: Lab, id: u32, hp: u32, dead: bool) {
+    if l.g.players.at(id) is .Some(i) {
+        l.g.players.rows[i].hp = hp
+        l.g.players.rows[i].dead = dead
+    }
+}
+
+/// Mete algo en un contenedor, como un `Transfer`.
+priv fn lab_fill(mut l: Lab, piece: u32, item: u8, count: u32) {
+    let .Some(i) = l.g.pieces.at(piece) else { return }
+    let items = l.g.pieces.rows[i].items.clone() ?? []
+    assert amon.game.add_item(mut items, item, count, 0) == count
+    l.g.pieces.rows[i].items = .Some(move items)
+    l.g.items_changed(piece)
+    settle_unpaid_upkeep(mut l.g, piece)
+}
+
+/// Pasos de 1/30 s con lo de esta carpeta.
+priv fn lab_run(mut l: Lab, ms: f64) {
+    for _i in 0..(ms / LAB_TICK + 0.5).floor().to_u64() {
+        l.g.time += LAB_TICK
+        l.g.world_ms += LAB_TICK
+        step_explosives(mut l.g)
+        step_upkeep(mut l.g)
+    }
+}
+
+/// Lo que recibió una conexión desde la última vez. Vacía la cola de todos.
+priv fn lab_inbox(mut l: Lab, conn: u32) -> Vec<amon.protocol.ServerMessage> {
+    let all: Vec<amon.protocol.ServerMessage> = []
+    assert l.g.out.failed.is_empty()
+    for s in l.g.out.sends {
+        if s.conn != conn { continue }
+        let .Some(m) = amon.protocol.decode_server(l.g.out.bytes.view_range(s.start, s.end)) else { return panic_lab("un mensaje no se entiende") }
+        all.push(move m)
+    }
+    l.g.out.clear()
+    all
+}
+
+priv fn lab_booms(messages: Vec<amon.protocol.ServerMessage>) -> u32 {
+    let n: u32 = 0
+    for m in messages { if m is .ImpactFx { kind, .. } && kind == amon.protocol.ImpactKind.EXPLOSION { n += 1 } }
+    n
+}
+
+/// ¿Quedó pendiente `Claim`? Si sí, lo que dice: estado y segundos.
+priv fn lab_claim(mut l: Lab, id: u32) -> Option<(u8, u32)> {
+    let .Some(i) = l.g.players.at(id) else { return .None }
+    if (l.g.players.rows[i].stale & Notice.CLAIM) == 0 { return .None }
+    l.g.players.rows[i].stale &= ~Notice.CLAIM
+    if claim_message(mut l.g, id) is .Claim { state, upkeep_sec } { .Some((state, upkeep_sec)) } else { .None }
+}
+
+test "mejorar: martillo, nivel mayor, alcance, paga entero y no cobra dos veces" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    let found = lab_foundation(mut l, 1, 0.0, -3.0)
+    assert lab_piece(l, found).tier == amon.protocol.Tier.TWIG
+    // Sin martillo en la mano.
+    assert upgrade(mut l.g, 1, found, amon.protocol.Tier.WOOD) == amon.protocol.ActionCode.INVALID
+    lab_hold(mut l, 1, amon.protocol.ItemId.HAMMER, 1)
+    assert upgrade(mut l.g, 1, found, amon.protocol.Tier.TWIG) == amon.protocol.ActionCode.INVALID
+    for tier in [0u8, 5, 255] { assert upgrade(mut l.g, 1, found, tier) == amon.protocol.ActionCode.INVALID }
+
+    let before = lab_count(l, 1, amon.protocol.ItemId.STONE)
+    let .Some(price) = amon.game.piece_price(amon.protocol.PieceKind.FOUNDATION, amon.protocol.Tier.STONE) else { return panic_lab("sin precio") }
+    assert upgrade(mut l.g, 1, found, amon.protocol.Tier.STONE) == amon.protocol.ActionCode.OK
+    assert upgrade(mut l.g, 1, found, amon.protocol.Tier.STONE) == amon.protocol.ActionCode.INVALID
+    assert upgrade(mut l.g, 1, found, amon.protocol.Tier.WOOD) == amon.protocol.ActionCode.INVALID
+    let now = lab_piece(l, found)
+    assert now.tier == amon.protocol.Tier.STONE
+    assert now.hp == amon.game.piece_max_hp(amon.protocol.PieceKind.FOUNDATION, amon.protocol.Tier.STONE)
+    assert lab_count(l, 1, amon.protocol.ItemId.STONE) == before - price.count
+    let told = false
+    for m in lab_inbox(mut l, 1) { if m is .BuildUpdate { id, hp, tier, .. } && id == found && hp == 500 && tier == amon.protocol.Tier.STONE { told = true } }
+    assert told
+
+    // Ni lo que se coloca, ni lo del mundo, ni lo que no existe.
+    let box = lab_put(mut l, 1, amon.protocol.ItemId.SMALL_BOX, 2.0, -2.0)
+    let crate = lab_add(mut l, amon.protocol.PieceKind.SCRAP_CRATE, amon.protocol.Tier.WOOD, amon.protocol.Vec3 { x: l.x, y: now.pos.y, z: l.z + 2.0 }, 0)
+    lab_hold(mut l, 1, amon.protocol.ItemId.HAMMER, 1)
+    for id in [box, crate, 999999u32, 0, std.u32.MAX] {
+        assert upgrade(mut l.g, 1, id, amon.protocol.Tier.STONE) == amon.protocol.ActionCode.INVALID
+        assert demolish(mut l.g, 1, id) == amon.protocol.ActionCode.INVALID
+    }
+    assert repair(mut l.g, 1, crate) == amon.protocol.ActionCode.INVALID
+
+    // Sin con qué pagar no cambia nada; lejos, tampoco.
+    let .Some(i) = l.g.players.at(1) else { return }
+    let _ = amon.game.take_item(mut l.g.players.rows[i].inventory, amon.protocol.ItemId.METAL, 1000)
+    assert upgrade(mut l.g, 1, found, amon.protocol.Tier.METAL) == amon.protocol.ActionCode.NO_RESOURCES
+    assert lab_piece(l, found).tier == amon.protocol.Tier.STONE
+    lab_place(mut l, 1, l.x + 9.0, l.z)
+    assert upgrade(mut l.g, 1, found, amon.protocol.Tier.METAL) == amon.protocol.ActionCode.TOO_FAR
+    assert upgrade(mut l.g, 77, found, amon.protocol.Tier.METAL) == amon.protocol.ActionCode.INVALID
+}
+
+test "mejorar y reparar esperan 30 s tras un daño; reparar cobra lo que falta" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    let found = lab_foundation(mut l, 1, 0.0, -3.0)
+    lab_hold(mut l, 1, amon.protocol.ItemId.HAMMER, 1)
+    assert upgrade(mut l.g, 1, found, amon.protocol.Tier.WOOD) == amon.protocol.ActionCode.OK
+    assert repair(mut l.g, 1, found) == amon.protocol.ActionCode.INVALID
+    lab_set_hp(mut l, found, 150)
+    if l.g.pieces.at(found) is .Some(i) { l.g.pieces.rows[i].extra.damaged_at = .Some(l.g.world_ms) }
+    assert upgrade(mut l.g, 1, found, amon.protocol.Tier.STONE) == amon.protocol.ActionCode.TOO_FAST
+    assert repair(mut l.g, 1, found) == amon.protocol.ActionCode.TOO_FAST
+
+    l.g.world_ms += amon.game.REPAIR_DELAY_MS + 100.0
+    let cost = amon.game.repair_cost(amon.protocol.PieceKind.FOUNDATION, amon.protocol.Tier.WOOD, 150)
+    let before = lab_count(l, 1, amon.protocol.ItemId.WOOD)
+    assert repair(mut l.g, 1, found) == amon.protocol.ActionCode.OK
+    assert repair(mut l.g, 1, found) == amon.protocol.ActionCode.INVALID
+    assert lab_piece(l, found).hp == 250
+    assert lab_count(l, 1, amon.protocol.ItemId.WOOD) == before - cost[0].count
+}
+
+test "demoler: 10 minutos, sin zona solo el dueño, y cae lo apoyado" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    lab_join(mut l, 2, "Beto", 1.0, 0.0)
+    let found = lab_foundation(mut l, 1, 0.0, -3.0)
+    let wall = lab_snap(mut l, 1, amon.protocol.PieceKind.WALL, found, 0)
+    // Sin zona, cualquiera mejora, pero no demuele lo de otro.
+    lab_hold(mut l, 2, amon.protocol.ItemId.HAMMER, 1)
+    assert upgrade(mut l.g, 2, wall, amon.protocol.Tier.WOOD) == amon.protocol.ActionCode.OK
+    assert demolish(mut l.g, 2, wall) == amon.protocol.ActionCode.NOT_AUTHORIZED
+    lab_hold(mut l, 1, amon.protocol.ItemId.HAMMER, 1)
+    l.g.world_ms += amon.game.DEMOLISH_WINDOW_MS + 1000.0
+    assert demolish(mut l.g, 1, found) == amon.protocol.ActionCode.INVALID
+
+    let second = lab_foundation(mut l, 1, 3.3, -3.0)
+    let above = lab_snap(mut l, 1, amon.protocol.PieceKind.WALL, second, 0)
+    lab_hold(mut l, 1, amon.protocol.ItemId.HAMMER, 1)
+    let _ = lab_inbox(mut l, 1)
+    assert demolish(mut l.g, 1, second) == amon.protocol.ActionCode.OK
+    assert !lab_has(l, second) && !lab_has(l, above) && lab_has(l, found) && lab_has(l, wall)
+    let gone: Vec<u32> = []
+    for m in lab_inbox(mut l, 1) { if m is .BuildRemove(id) { gone.push(id) } }
+    assert gone.len() == 2 && gone.contains(second) && gone.contains(above)
+}
+
+test "armario: un ajeno no construye, mejora, repara ni demuele; autorizado, sí" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    lab_join(mut l, 2, "Beto", 2.0, 0.0)
+    let _box = lab_put(mut l, 2, amon.protocol.ItemId.SMALL_BOX, 0.0, -2.0)
+    let tc = lab_put(mut l, 1, amon.protocol.ItemId.TOOL_CUPBOARD, 0.0, -2.0)
+    assert lab_saved(l, tc).extra.authorized == .Some([1u32])
+    let found = lab_foundation(mut l, 1, 3.0, -4.0)
+    lab_set_hp(mut l, found, 5)
+
+    let s = lab_player(l, 1).state
+    lab_hold(mut l, 2, amon.protocol.ItemId.BUILDING_PLAN, 1)
+    assert lab_build(mut l, 2, amon.protocol.PieceKind.FOUNDATION, 0, 0, s.x + 6.0, s.y, s.z - 4.0) == amon.protocol.ActionCode.NOT_AUTHORIZED
+    lab_hold(mut l, 2, amon.protocol.ItemId.HAMMER, 1)
+    assert upgrade(mut l.g, 2, found, amon.protocol.Tier.WOOD) == amon.protocol.ActionCode.NOT_AUTHORIZED
+    assert repair(mut l.g, 2, found) == amon.protocol.ActionCode.NOT_AUTHORIZED
+    assert demolish(mut l.g, 2, found) == amon.protocol.ActionCode.NOT_AUTHORIZED
+
+    // Otro armario a 35 m: fuera de los 25 y dentro de los 50.
+    lab_place(mut l, 2, l.x + 35.0, l.z)
+    lab_hold(mut l, 2, amon.protocol.ItemId.TOOL_CUPBOARD, 1)
+    let far = lab_player(l, 2).state
+    assert lab_build(mut l, 2, amon.protocol.PieceKind.TOOL_CUPBOARD, 0, amon.protocol.FREE_SOCKET, far.x, far.y, far.z - 2.0) == amon.protocol.ActionCode.NOT_AUTHORIZED
+    assert lab_count(l, 2, amon.protocol.ItemId.TOOL_CUPBOARD) == 2
+
+    lab_place(mut l, 2, l.x + 1.0, l.z)
+    assert clear_authorized(mut l.g, 2, tc) == amon.protocol.ActionCode.NOT_AUTHORIZED
+    let _ = lab_claim(mut l, 2)
+    assert authorize(mut l.g, 2, tc) == amon.protocol.ActionCode.OK
+    assert authorize(mut l.g, 2, tc) == amon.protocol.ActionCode.OK
+    assert lab_saved(l, tc).extra.authorized == .Some([1u32, 2])
+    assert lab_claim(mut l, 2) is .Some(c) && c.0 == amon.protocol.ClaimState.OWN
+    lab_hold(mut l, 2, amon.protocol.ItemId.HAMMER, 1)
+    assert upgrade(mut l.g, 2, found, amon.protocol.Tier.WOOD) == amon.protocol.ActionCode.OK
+
+    assert clear_authorized(mut l.g, 1, tc) == amon.protocol.ActionCode.OK
+    assert lab_saved(l, tc).extra.authorized == .Some([1u32])
+    assert lab_claim(mut l, 2) is .Some(c) && c.0 == amon.protocol.ClaimState.FOREIGN
+    assert authorize(mut l.g, 1, found) == amon.protocol.ActionCode.INVALID
+    assert clear_authorized(mut l.g, 1, 0) == amon.protocol.ActionCode.INVALID
+}
+
+test "armario: levantar la caja propia en zona ajena recién con permiso" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    lab_join(mut l, 2, "Beto", 2.0, 0.0)
+    let box = lab_put(mut l, 2, amon.protocol.ItemId.SMALL_BOX, 0.0, -2.0)
+    let tc = lab_put(mut l, 1, amon.protocol.ItemId.TOOL_CUPBOARD, 0.0, -2.0)
+    assert use_piece(mut l.g, 2, box, amon.protocol.UseAction.PICK_UP, "") == amon.protocol.ActionCode.NOT_AUTHORIZED
+    assert use_piece(mut l.g, 2, tc, amon.protocol.UseAction.AUTHORIZE, "") == amon.protocol.ActionCode.OK
+    assert use_piece(mut l.g, 2, box, amon.protocol.UseAction.PICK_UP, "") == amon.protocol.ActionCode.OK
+    assert !lab_has(l, box)
+}
+
+test "armario: tope de 32 y partida vieja sin autorizados" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    let tc = lab_put(mut l, 1, amon.protocol.ItemId.TOOL_CUPBOARD, 0.0, -2.0)
+    if l.g.pieces.at(tc) is .Some(i) { l.g.pieces.rows[i].extra = PieceExtra {} }
+    let again = lab_reopen(l, true)
+    assert lab_saved(again, tc).extra.authorized == .Some([1u32])
+    let full: Vec<u32> = []
+    for i in 0u32..32 { full.push(i + 100) }
+    if again.g.pieces.at(tc) is .Some(i) { again.g.pieces.rows[i].extra.authorized = .Some(move full) }
+    lab_join(mut again, 2, "Beto", 0.0, 0.0)
+    assert authorize(mut again.g, 2, tc) == amon.protocol.ActionCode.NO_SPACE
+}
+
+test "Claim: cambia de zona o de mantenimiento, y callado si solo descuenta" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    sync_all_claims(mut l.g)
+    assert lab_claim(mut l, 1) == .Some((amon.protocol.ClaimState.NONE, 0u32))
+    sync_all_claims(mut l.g)
+    assert lab_claim(mut l, 1).is_none()
+    let tc = lab_put(mut l, 1, amon.protocol.ItemId.TOOL_CUPBOARD, 0.0, -2.0)
+    assert lab_claim(mut l, 1) == .Some((amon.protocol.ClaimState.OWN, 0u32))
+    lab_fill(mut l, tc, amon.protocol.ItemId.WOOD, 200)
+    sync_all_claims(mut l.g)
+    // 400 de madera: 10 % por día.
+    assert lab_claim(mut l, 1) is .Some(c) && c.0 == amon.protocol.ClaimState.OWN && c.1 > 3600 && c.1 <= 432000
+    lab_run(mut l, 5000.0)
+    sync_all_claims(mut l.g)
+    assert lab_claim(mut l, 1).is_none()
+    lab_place(mut l, 1, l.x + 30.0, l.z)
+    sync_all_claims(mut l.g)
+    assert lab_claim(mut l, 1) == .Some((amon.protocol.ClaimState.NONE, 0u32))
+}
+
+/// Cimiento a 4 m con pared enfrente (+z) y marco con puerta a la izquierda (-x).
+@derive(Copy)
+priv struct LabHouse { found: u32, wall: u32, frame: u32, door: u32 }
+priv fn lab_house(mut l: Lab, id: u32) -> LabHouse {
+    let found = lab_foundation(mut l, id, 0.0, -4.0)
+    let wall = lab_snap(mut l, id, amon.protocol.PieceKind.WALL, found, 2)
+    let frame = lab_snap(mut l, id, amon.protocol.PieceKind.DOOR_FRAME, found, 1)
+    let door = lab_snap(mut l, id, amon.protocol.PieceKind.DOOR, frame, 6)
+    LabHouse { found, wall, frame, door }
+}
+
+test "línea de vista: nada se pone a través de una pared, del lado de adentro ni de una puerta" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    lab_join(mut l, 2, "Beto", 0.0, 1.5)
+    let h = lab_house(mut l, 1)
+    let found = lab_piece(l, h.found).pos
+    let wall = lab_piece(l, h.wall).pos
+    let frame = lab_piece(l, h.frame).pos
+    lab_place(mut l, 1, found.x + 1.0, found.z - 1.0)
+    lab_hold(mut l, 1, amon.protocol.ItemId.TOOL_CUPBOARD, 1)
+    let tc = lab_built(mut l, 1, amon.protocol.PieceKind.TOOL_CUPBOARD, h.found, amon.protocol.FREE_SOCKET, found.x - 0.5, found.y + 0.3, found.z - 0.5)
+    let at = lab_piece(l, tc).pos
+
+    // 1. Al armario del otro lado de la pared.
+    lab_place(mut l, 2, wall.x, wall.z + 1.5)
+    lab_hold(mut l, 2, amon.protocol.ItemId.EXPLOSIVE_CHARGE, 3)
+    let pieces = l.g.pieces.len()
+    assert lab_build(mut l, 2, amon.protocol.PieceKind.EXPLOSIVE_CHARGE, tc, amon.protocol.FREE_SOCKET, at.x, at.y + 1.0, at.z + 0.25) == amon.protocol.ActionCode.OBSTRUCTED
+    // 2. En la cara de adentro de la pared.
+    assert lab_build(mut l, 2, amon.protocol.PieceKind.EXPLOSIVE_CHARGE, h.wall, amon.protocol.FREE_SOCKET, wall.x, wall.y + 1.0, wall.z - amon.game.WALL_THICKNESS / 2.0) == amon.protocol.ActionCode.OBSTRUCTED
+    // 3. En la cara de adentro de la puerta, con el rayo horizontal.
+    lab_place(mut l, 2, frame.x - 1.5, frame.z)
+    let eyes = lab_player(l, 2).state.y + amon.sim.EYE_HEIGHT
+    assert lab_build(mut l, 2, amon.protocol.PieceKind.EXPLOSIVE_CHARGE, h.door, amon.protocol.FREE_SOCKET, frame.x + amon.game.DOOR_THICKNESS / 2.0, eyes, frame.z) == amon.protocol.ActionCode.OBSTRUCTED
+    assert lab_count(l, 2, amon.protocol.ItemId.EXPLOSIVE_CHARGE) == 3 && l.g.pieces.len() == pieces
+    // 4. Bolsa a través de la pared en zona ajena: gana la vista. Y de lejos gana la distancia.
+    lab_place(mut l, 2, wall.x, wall.z + 1.5)
+    lab_hold(mut l, 2, amon.protocol.ItemId.SLEEPING_BAG, 1)
+    assert lab_build(mut l, 2, amon.protocol.PieceKind.SLEEPING_BAG, h.found, amon.protocol.FREE_SOCKET, found.x + 0.7, found.y + 0.3, found.z + 0.1) == amon.protocol.ActionCode.OBSTRUCTED
+    lab_place(mut l, 2, wall.x, wall.z + 10.0)
+    assert lab_build(mut l, 2, amon.protocol.PieceKind.SLEEPING_BAG, h.found, amon.protocol.FREE_SOCKET, found.x + 0.7, found.y + 0.3, found.z + 0.1) == amon.protocol.ActionCode.TOO_FAR
+    assert lab_count(l, 2, amon.protocol.ItemId.SLEEPING_BAG) == 1
+}
+
+test "línea de vista: lo que se ve se puede poner" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    let h = lab_house(mut l, 1)
+    let upper = lab_snap(mut l, 1, amon.protocol.PieceKind.FLOOR, h.wall, 5)
+    let found = lab_piece(l, h.found).pos
+    let wall = lab_piece(l, h.wall).pos
+    let frame = lab_piece(l, h.frame).pos
+    let door = lab_piece(l, h.door).pos
+    let ceiling = lab_piece(l, upper).pos
+    lab_hold(mut l, 1, amon.protocol.ItemId.EXPLOSIVE_CHARGE, 5)
+    lab_place(mut l, 1, wall.x, wall.z + 1.5)
+    let _ = lab_built(mut l, 1, amon.protocol.PieceKind.EXPLOSIVE_CHARGE, h.wall, amon.protocol.FREE_SOCKET, wall.x, wall.y + 1.0, wall.z + amon.game.WALL_THICKNESS / 2.0)
+    lab_place(mut l, 1, frame.x - 1.5, frame.z)
+    let _ = lab_built(mut l, 1, amon.protocol.PieceKind.EXPLOSIVE_CHARGE, h.door, amon.protocol.FREE_SOCKET, frame.x - amon.game.DOOR_THICKNESS / 2.0, door.y + 1.0, frame.z)
+    lab_place(mut l, 1, ceiling.x, ceiling.z)
+    let _ = lab_built(mut l, 1, amon.protocol.PieceKind.EXPLOSIVE_CHARGE, upper, amon.protocol.FREE_SOCKET, ceiling.x, ceiling.y - 0.2, ceiling.z)
+    assert lab_count(l, 1, amon.protocol.ItemId.EXPLOSIVE_CHARGE) == 2
+
+    // Pegados a la pared de adentro y agachado.
+    lab_hold(mut l, 1, amon.protocol.ItemId.BUILDING_PLAN, 1)
+    lab_place(mut l, 1, found.x + 1.0, found.z - 1.0)
+    let next = lab_snap(mut l, 1, amon.protocol.PieceKind.FOUNDATION, h.found, 3)
+    let wall2 = lab_piece(l, lab_snap(mut l, 1, amon.protocol.PieceKind.WALL, next, 2)).pos
+    let top = found.y + 0.3
+    let inside = wall.z - amon.game.WALL_THICKNESS / 2.0
+    lab_crouch(mut l, 1, found.x, top, found.z - 0.6)
+    lab_hold(mut l, 1, amon.protocol.ItemId.SMALL_BOX, 1)
+    let _ = lab_built(mut l, 1, amon.protocol.PieceKind.SMALL_BOX, h.found, amon.protocol.FREE_SOCKET, found.x - 0.8, top, inside - 0.26)
+    lab_hold(mut l, 1, amon.protocol.ItemId.FURNACE, 1)
+    let _ = lab_built(mut l, 1, amon.protocol.PieceKind.FURNACE, h.found, amon.protocol.FREE_SOCKET, found.x + 0.8, top, inside - 0.56)
+    let found2 = lab_piece(l, next).pos
+    lab_crouch(mut l, 1, found2.x, top, found2.z - 0.6)
+    lab_hold(mut l, 1, amon.protocol.ItemId.TOOL_CUPBOARD, 1)
+    let _ = lab_built(mut l, 1, amon.protocol.PieceKind.TOOL_CUPBOARD, next, amon.protocol.FREE_SOCKET, found2.x, top, wall2.z - amon.game.WALL_THICKNESS / 2.0 - 0.26)
+}
+
+priv fn lab_crouch(mut l: Lab, id: u32, x: f64, y: f64, z: f64) {
+    lab_place(mut l, id, x, z)
+    if l.g.players.at(id) is .Some(i) {
+        l.g.players.rows[i].state.y = y
+        l.g.players.rows[i].state.crouching = true
+    }
+}
+
+/// Un punto seco, con pendiente caminable y sin nada alrededor.
+priv fn lab_slope(mut l: Lab) -> Option<amon.protocol.Vec3> {
+    for i in 5u64..31 {
+        for k in 0u64..41 {
+            let x = l.x + i.to_f64() * 4.0
+            let z = l.z - 80.0 + k.to_f64() * 4.0
+            let y = lab_ground(mut l, x, z)
+            if l.g.terrain.water(x, z) is .Some(w) && w > y { continue }
+            let drop = std.f64.max(((l.g.terrain.ground(x + 1.0, z) ?? y) - y).abs(), ((l.g.terrain.ground(x, z + 1.0) ?? y) - y).abs())
+            if drop < 0.15 || drop > 0.35 { continue }
+            let near: Vec<amon.sim.Collider> = []
+            l.g.terrain.colliders(x - 3.0, z - 3.0, x + 3.0, z + 3.0, mut near)
+            if near.is_empty() { return .Some(amon.protocol.Vec3 { x, y, z }) }
+        }
+    }
+    .None
+}
+
+test "colocar sobre terreno en pendiente" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    let .Some(at) = lab_slope(mut l) else { return panic_lab("sin pendiente") }
+    lab_place(mut l, 1, at.x - 2.0, at.z)
+    lab_hold(mut l, 1, amon.protocol.ItemId.SMALL_BOX, 1)
+    let _ = lab_built(mut l, 1, amon.protocol.PieceKind.SMALL_BOX, 0, amon.protocol.FREE_SOCKET, at.x, at.y, at.z)
+}
+
+test "construir: lo que llega roto no frena nada ni cobra" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    let s = lab_player(l, 1).state
+    let before = lab_player(l, 1).inventory
+    lab_hold(mut l, 1, amon.protocol.ItemId.BUILDING_PLAN, 1)
+    for piece in 0u8..=255 {
+        if piece == amon.protocol.PieceKind.FOUNDATION || piece == amon.protocol.PieceKind.FOUNDATION_TRI { continue }
+        assert lab_build(mut l, 1, piece, 0, 0, s.x, s.y, s.z - 3.0) != amon.protocol.ActionCode.OK
+    }
+    for v in [std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY, 3.4e38, -3.4e38, 1e12] {
+        assert lab_build(mut l, 1, amon.protocol.PieceKind.FOUNDATION, 0, 0, v, s.y, s.z) == amon.protocol.ActionCode.INVALID
+        assert lab_build(mut l, 1, amon.protocol.PieceKind.FOUNDATION, 0, 0, s.x, s.y, v) == amon.protocol.ActionCode.INVALID
+        let req = amon.game.PlacementRequest { piece: amon.protocol.PieceKind.FOUNDATION, target_id: 0, socket: 0, pos: amon.protocol.Vec3 { x: s.x, y: v, z: s.z + 40.0 }, yaw: v }
+        assert build(mut l.g, 1, req) != amon.protocol.ActionCode.OK
+    }
+    let found = lab_foundation(mut l, 1, 0.0, -3.0)
+    for socket in [4u8, 100, 254, 255] { assert lab_build(mut l, 1, amon.protocol.PieceKind.WALL, found, socket, 0.0, 0.0, 0.0) == amon.protocol.ActionCode.NO_SNAP }
+    assert lab_build(mut l, 1, amon.protocol.PieceKind.WALL, std.u32.MAX, 0, 0.0, 0.0, 0.0) == amon.protocol.ActionCode.NO_SNAP
+    assert lab_build(mut l, 55, amon.protocol.PieceKind.WALL, found, 0, 0.0, 0.0, 0.0) == amon.protocol.ActionCode.INVALID
+    assert l.g.pieces.len() == 1 && before.len() == lab_player(l, 1).inventory.len()
+    assert distance_to(l.g, 1, 999) == std.f64.INFINITY && distance_to(l.g, 9, found) == std.f64.INFINITY
+}
+
+test "sin recursos no se construye y el inventario queda igual" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    let .Some(i) = l.g.players.at(1) else { return }
+    assert amon.game.take_item(mut l.g.players.rows[i].inventory, amon.protocol.ItemId.WOOD, 1000)
+    lab_hold(mut l, 1, amon.protocol.ItemId.BUILDING_PLAN, 1)
+    let before = lab_player(l, 1).inventory
+    let s = lab_player(l, 1).state
+    assert lab_build(mut l, 1, amon.protocol.PieceKind.FOUNDATION, 0, 0, s.x, s.y, s.z - 3.0) == amon.protocol.ActionCode.NO_RESOURCES
+    assert lab_player(l, 1).inventory == before && l.g.pieces.len() == 0
+}
+
+test "20.000 pedidos al azar: nada frena el programa y las tablas siguen de acuerdo" {
+    let l = lab_new(true, true)
+    for id in 1u32..5 { lab_join(mut l, id, "J$id", id.to_f64(), 0.0) }
+    let r = amon.sim.TestRandom { state: 99 }
+    let odd = [std.f64.NAN, std.f64.INFINITY, -3.4e38, 3.4e38, 1024.0, -1024.0, 1e-40, 0.0]
+    let held = [amon.protocol.ItemId.BUILDING_PLAN, amon.protocol.ItemId.HAMMER, amon.protocol.ItemId.SMALL_BOX, amon.protocol.ItemId.TOOL_CUPBOARD, amon.protocol.ItemId.SLEEPING_BAG, amon.protocol.ItemId.HOMEMADE_BOMB, amon.protocol.ItemId.EXPLOSIVE_CHARGE, amon.protocol.ItemId.BUILDING_PLAN]
+    let codes = ["1111", "2222", "", "99999", "ñandú", "12a4"]
+    let made: u64 = 0
+    for _i in 0..20000 {
+        let who = r.next() % 6
+        let piece = if r.next() % 20 == 0 || l.g.pieces.len() == 0 { r.next() } else { l.g.pieces.ids[r.next().to_u64() % l.g.pieces.len()] }
+        let code = codes[r.next() % 6]
+        match r.next() % 14 {
+            0 | 1 | 2 | 3 => {
+                let item = held[r.next() % 8]
+                lab_hold(mut l, who, item, 5)
+                lab_stow(mut l, who, 8, amon.protocol.ItemId.WOOD, 1000)
+                let weird = r.next() % 10 == 0
+                let kind = if weird { r.next().to_u8() } else { amon.game.places(item) ?? (r.next() % 11 + 1).to_u8() }
+                let x = if weird { odd[r.next() % 8] } else { l.x + r.range(-6.0, 6.0) }
+                let y = if weird { odd[r.next() % 8] } else { lab_player(l, 1).state.y + r.range(-0.2, 2.0) }
+                let target = if r.next() % 2 == 0 { 0 } else { piece }
+                let socket = if item == amon.protocol.ItemId.BUILDING_PLAN { (r.next() % 8).to_u8() } else { amon.protocol.FREE_SOCKET }
+                if lab_build(mut l, who, kind, target, socket, x, y, l.z + r.range(-6.0, 6.0)) == amon.protocol.ActionCode.OK { made += 1 }
+            }
+            4 => {
+                lab_hold(mut l, who, amon.protocol.ItemId.HAMMER, 1)
+                lab_stow(mut l, who, 9, amon.protocol.ItemId.STONE, 1000)
+                let _ = upgrade(mut l.g, who, piece, (r.next() % 7).to_u8())
+            }
+            5 => { let _ = repair(mut l.g, who, piece) }
+            6 => { let _ = demolish(mut l.g, who, piece) }
+            7 => { let _ = authorize(mut l.g, who, piece) }
+            8 => { let _ = clear_authorized(mut l.g, who, piece) }
+            9 => {
+                lab_stow(mut l, who, 10, amon.protocol.ItemId.CODE_LOCK, 5)
+                let _ = add_lock(mut l.g, who, piece)
+                let _ = set_code(mut l.g, who, piece, code)
+            }
+            10 => { let _ = enter_code(mut l.g, who, piece, code) }
+            11 => { let _ = if r.next() % 2 == 0 { lock_piece(mut l.g, who, piece) } else { unlock_piece(mut l.g, who, piece) } }
+            12 => {
+                lab_set_life(mut l, who, 0, true)
+                let _ = respawn_at(mut l.g, who, piece)
+                lab_set_life(mut l, who, 100, false)
+                lab_place(mut l, who, l.x + r.range(-6.0, 6.0), l.z + r.range(-6.0, 6.0))
+            }
+            _ => {
+                l.g.world_ms += r.range(0.0, 600000.0)
+                lab_run(mut l, 100.0)
+            }
+        }
+        if l.g.out.sends.len() > 5000 { let _ = lab_inbox(mut l, 1) }
+    }
+    assert made > 200
+    for p in l.g.pieces.rows {
+        assert p.piece.hp > 0 && p.piece.hp <= amon.game.piece_max_hp(p.piece.piece, p.piece.tier)
+        if p.piece.piece == amon.protocol.PieceKind.TOOL_CUPBOARD { assert l.g.cupboards.contains(p.piece.id) }
+    }
+    for id in l.g.cupboards.items_view() { assert lab_has(l, id) }
+    for id in l.g.explosives.items_view() { assert lab_has(l, id) }
+}

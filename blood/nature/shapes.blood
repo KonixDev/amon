@@ -1,0 +1,171 @@
+/// Formas hechas acá: las simples que reemplazan a un modelo que falta y la plancha del impostor (las del suelo, en
+/// `ground_shapes`). Espejo de `fallbackModel` (`models.ts`).
+namespace amon.nature
+
+/// Una parte de una forma simple. En los árboles `shape.color` es viento, fase y oclusión.
+priv struct SimplePart { shape: amon.gfx.Geometry, color: u32, roughness: f64 = 1.0, foliage: bool = false }
+
+priv fn add_vertex(mut g: amon.gfx.Geometry, p: amon.gfx.Vec3, n: amon.gfx.Vec3) {
+    for v in [p.x, p.y, p.z] { g.position.push(v.to_f32()) }
+    for v in [n.x, n.y, n.z] { g.normal.push(v.to_f32()) }
+}
+
+/// Como `IcosahedronGeometry`: cada cara en (`detail` + 1)² triángulos sueltos, sobre la esfera.
+priv fn icosahedron(radius: f64, detail: u32) -> Vec<amon.gfx.Vec3> {
+    let t = (1.0 + 5.0f64.sqrt()) / 2.0
+    let corners: Vec<amon.gfx.Vec3> = []
+    for (x, y, z) in [
+        (-1.0f64, t, 0.0f64), (1.0, t, 0.0), (-1.0, -t, 0.0), (1.0, -t, 0.0), (0.0, -1.0, t), (0.0, 1.0, t),
+        (0.0, -1.0, -t), (0.0, 1.0, -t), (t, 0.0, -1.0), (t, 0.0, 1.0), (-t, 0.0, -1.0), (-t, 0.0, 1.0),
+    ] { corners.push(amon.gfx.vec3(x, y, z)) }
+    let faces: [u64; 60] = [
+        0, 11, 5, 0, 5, 1, 0, 1, 7, 0, 7, 10, 0, 10, 11, 1, 5, 9, 5, 11, 4, 11, 10, 2, 10, 7, 6, 7, 1, 8,
+        3, 9, 4, 3, 4, 2, 3, 2, 6, 3, 6, 8, 3, 8, 9, 4, 9, 5, 2, 4, 11, 6, 2, 10, 8, 6, 7, 9, 8, 1,
+    ]
+    let out: Vec<amon.gfx.Vec3> = []
+    let n = (detail + 1).to_u64()
+    for f in 0u64..20 {
+        let a = corners[faces[f * 3]]
+        let b = corners[faces[f * 3 + 1]]
+        let c = corners[faces[f * 3 + 2]]
+        // El punto (i, j) de la cara: i columnas hacia c, j dentro de la columna.
+        let grid: Vec<Vec<amon.gfx.Vec3>> = []
+        for i in 0..n + 1 {
+            let k = i.to_f64() / n.to_f64()
+            let from = a.lerp(c, k)
+            let to = b.lerp(c, k)
+            let rows = n - i
+            let column: Vec<amon.gfx.Vec3> = []
+            for j in 0..rows + 1 { column.push(if rows == 0 { from } else { from.lerp(to, j.to_f64() / rows.to_f64()) }) }
+            grid.push(column)
+        }
+        for i in 0..n {
+            for j in 0..2 * (n - i) - 1 {
+                let k = j / 2
+                if j % 2 == 0 {
+                    for p in [grid[i][k + 1], grid[i + 1][k], grid[i][k]] { out.push(p.normalize().scale(radius)) }
+                } else {
+                    for p in [grid[i][k + 1], grid[i + 1][k + 1], grid[i + 1][k]] { out.push(p.normalize().scale(radius)) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Triángulos sueltos con la normal de su cara.
+priv fn faceted(points: Vec<amon.gfx.Vec3>) -> amon.gfx.Geometry {
+    let g = amon.gfx.Geometry {}
+    for t in 0..points.len() / 3 {
+        let a = points[t * 3]
+        let b = points[t * 3 + 1]
+        let c = points[t * 3 + 2]
+        let n = c.sub(b).cross(a.sub(b)).normalize()
+        for p in [a, b, c] { add_vertex(mut g, p, n) }
+    }
+    g
+}
+
+/// Como `CylinderGeometry` de un tramo, centrado. Con `top` 0 y sin tapas es el cono de una copa.
+priv fn cylinder(top: f64, bottom: f64, height: f64, sides: u32, open: bool) -> amon.gfx.Geometry {
+    let g = amon.gfx.Geometry {}
+    let slope = (bottom - top) / height
+    for y in 0u32..2 {
+        let radius = if y == 0 { top } else { bottom }
+        for x in 0..sides + 1 {
+            let a = x.to_f64() / sides.to_f64() * std.f64.TAU
+            add_vertex(mut g, amon.gfx.vec3(radius * a.sin(), if y == 0 { height / 2.0 } else { -height / 2.0 }, radius * a.cos()), amon.gfx.vec3(a.sin(), slope, a.cos()).normalize())
+        }
+    }
+    for x in 0..sides {
+        let a = x
+        let b = x + sides + 1
+        if top > 0.0 { for i in [a, b, a + 1] { g.index.push(i) } }
+        for i in [b, b + 1, a + 1] { g.index.push(i) }
+    }
+    if open { return g }
+    for end in 0u32..2 {
+        let radius = if end == 0 { top } else { bottom }
+        let sign: f64 = if end == 0 { 1.0 } else { -1.0 }
+        let centre = (g.position.len() / 3).to_u32()
+        add_vertex(mut g, amon.gfx.vec3(0.0, sign * height / 2.0, 0.0), amon.gfx.vec3(0.0, sign, 0.0))
+        for x in 0..sides + 1 {
+            let a = x.to_f64() / sides.to_f64() * std.f64.TAU
+            add_vertex(mut g, amon.gfx.vec3(radius * a.sin(), sign * height / 2.0, radius * a.cos()), amon.gfx.vec3(0.0, sign, 0.0))
+        }
+        for x in 0..sides {
+            let c = centre + 1 + x
+            let ring: [u32; 3] = if end == 0 { [c, c + 1, centre] } else { [c + 1, c, centre] }
+            for i in ring { g.index.push(i) }
+        }
+    }
+    g
+}
+
+priv fn raise(mut g: amon.gfx.Geometry, y: f64) {
+    for i in 0..g.position.len() / 3 { g.position[i * 3 + 1] = (g.position[i * 3 + 1].to_f64() + y).to_f32() }
+}
+
+/// Viento según la altura, fase 0.5 y sin oclusión.
+priv fn add_sway(mut g: amon.gfx.Geometry, height: f64) {
+    g.color.clear()
+    for i in 0..g.position.len() / 3 {
+        let up = g.position[i * 3 + 1].to_f64() / height
+        for v in [if up > 0.0 { up } else { 0.0 }, 0.5, 1.0, 1.0] { g.color.push(v.to_f32()) }
+    }
+}
+
+priv fn simple_height(kind: u8) -> f64 {
+    if kind == amon.worldgen.PropKind.PINE_C { 16.5 } else if kind == amon.worldgen.PropKind.PINE_A { 15.0 } else if kind == amon.worldgen.PropKind.BUSH { 1.8 } else { 10.8 }
+}
+
+/// Forma simple con las mismas proporciones, para que el mundo ande sin `assets/`. `detail`: 2 de cerca, 0 de lejos.
+priv fn simple_parts(kind: u8, detail: u32) -> Vec<SimplePart> {
+    if !is_tree(kind) {
+        let size: f64 = if kind == amon.worldgen.PropKind.ROCK_LARGE { 1.9 } else if kind == amon.worldgen.PropKind.ROCK_SMALL { 0.45 } else { 0.95 }
+        let points = icosahedron(size, detail)
+        for i in 0..points.len() {
+            let p = points[i]
+            let k = 1.0 + (p.x * 5.1 + p.z * 3.7).sin() * 0.12 + (p.y * 7.3).sin() * 0.08
+            points[i] = amon.gfx.vec3(p.x * k, p.y * k * 0.72 + size * 0.35, p.z * k)
+        }
+        let color: u32 = if kind == amon.worldgen.PropKind.METAL_NODE { 0x7a5a46 } else if kind == amon.worldgen.PropKind.SULFUR_NODE { 0x9a8a4c } else { 0x74726d }
+        return [SimplePart { shape: faceted(points), color, roughness: 0.95 }]
+    }
+    let height = simple_height(kind)
+    if kind == amon.worldgen.PropKind.BUSH {
+        let points = icosahedron(0.9, detail)
+        let g = amon.gfx.Geometry {}
+        if detail == 0 { g = faceted(points) } else { for p in points { add_vertex(mut g, p, p.normalize()) } }
+        raise(mut g, 0.7)
+        add_sway(mut g, 1.6)
+        return [SimplePart { shape: g, color: 0x4a5236 }]
+    }
+    let sides = 5 + detail * 3
+    let trunk = cylinder(0.06, 0.26, height * 0.96, sides, false)
+    raise(mut trunk, height * 0.48)
+    add_sway(mut trunk, height)
+    let out: Vec<SimplePart> = [SimplePart { shape: trunk, color: 0x5b4c3f }]
+    if kind == amon.worldgen.PropKind.DEAD_TREE { return out }
+    let crown = amon.gfx.Geometry {}
+    for i in 0u32..4 {
+        let cone = cylinder(0.0, 2.6 - i.to_f64() * 0.55, height * 0.32, sides + 2, true)
+        raise(mut cone, height * (0.3 + i.to_f64() * 0.185))
+        let first = (crown.position.len() / 3).to_u32()
+        for v in cone.position { crown.position.push(v) }
+        for v in cone.normal { crown.normal.push(v) }
+        for k in cone.index { crown.index.push(first + k) }
+    }
+    add_sway(mut crown, height)
+    out.push(SimplePart { shape: crown, color: 0x33452f, foliage: true })
+    out
+}
+
+/// La plancha del impostor: parada sobre el piso, de 1 × 1.
+priv fn card() -> amon.gfx.Geometry {
+    amon.gfx.Geometry {
+        position: [-0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.5, 1.0, 0.0, -0.5, 1.0, 0.0]
+        normal: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]
+        index: [0, 1, 2, 0, 2, 3]
+    }
+}

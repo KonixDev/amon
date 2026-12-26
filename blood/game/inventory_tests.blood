@@ -1,0 +1,178 @@
+/// Los casos de «inventario» de `shared/test/game-rules.test.ts` y lo que promete no cambiar nada.
+namespace amon.game
+
+/// Azar repetible, el mismo de las pruebas de TypeScript.
+priv struct Dice { seed: u32 }
+priv fn roll(mut d: Dice, sides: u32) -> u32 {
+    d.seed = d.seed.wrapping_mul(1664525).wrapping_add(1013904223)
+    (d.seed >> 8) % sides
+}
+
+priv fn pack() -> Vec<amon.protocol.InventorySlot> { create_inventory(30) }
+
+/// Inventario del jugador con esto adentro; tiene que entrar todo.
+priv fn bag_of(items: Vec<Cost>) -> Vec<amon.protocol.InventorySlot> {
+    let v = pack()
+    let rest = add_all(mut v, items)
+    assert rest.is_empty()
+    v
+}
+
+priv fn extra_of(v: Vec<amon.protocol.InventorySlot>, item: u8) -> u32 {
+    for s in v { if s.item == item { return s.extra.to_u32() } }
+    0
+}
+
+test "equipo inicial: piedra, antorcha y una venda" {
+    let kit = create_starter_inventory(false)
+    kit.retain { s => s.item != amon.protocol.ItemId.NONE }
+    assert kit == [amon.protocol.InventorySlot { item: amon.protocol.ItemId.ROCK, count: 1 }, amon.protocol.InventorySlot { item: amon.protocol.ItemId.TORCH, count: 1 }, amon.protocol.InventorySlot { item: amon.protocol.ItemId.BANDAGE, count: 1 }]
+}
+
+test "equipo de prueba: 20 flechas, 36 balas, 2 vendas y materiales" {
+    let kit = create_starter_inventory(true)
+    assert kit.len() == 30
+    assert count_item(kit, amon.protocol.ItemId.ARROW) + extra_of(kit, amon.protocol.ItemId.BOW) == 20
+    assert count_item(kit, amon.protocol.ItemId.AMMO_9MM) + extra_of(kit, amon.protocol.ItemId.PISTOL_9MM) == 36
+    assert count_item(kit, amon.protocol.ItemId.BANDAGE) == 2
+    for item in [amon.protocol.ItemId.WOOD, amon.protocol.ItemId.STONE, amon.protocol.ItemId.METAL] { assert count_item(kit, item) == 1000 }
+    assert count_item(kit, amon.protocol.ItemId.SCRAP) == 500 && count_item(kit, amon.protocol.ItemId.CLOTH) == 200
+    for item in [amon.protocol.ItemId.HAMMER, amon.protocol.ItemId.WORKBENCH1, amon.protocol.ItemId.TOOL_CUPBOARD] { assert count_item(kit, item) == 1 }
+    let first: Vec<u8> = []
+    for i in 0u64..5 { first.push(kit[i].item) }
+    assert first == [amon.protocol.ItemId.ROCK, amon.protocol.ItemId.STONE_HATCHET, amon.protocol.ItemId.BUILDING_PLAN, amon.protocol.ItemId.BOW, amon.protocol.ItemId.PISTOL_9MM]
+}
+
+test "agregar completa pilas, abre otras y dice cuánto entró" {
+    let v = pack()
+    assert add_item(mut v, amon.protocol.ItemId.ARROW, 60, 0) == 60
+    assert add_item(mut v, amon.protocol.ItemId.ARROW, 10, 0) == 10
+    assert v[0].count == 64 && v[1].count == 6
+    let full = pack()
+    assert add_item(mut full, amon.protocol.ItemId.BANDAGE, 1000, 0) == 150
+    assert add_item(mut full, amon.protocol.ItemId.ROCK, 1, 0) == 0
+}
+
+test "partir, apilar, intercambiar" {
+    let start = bag_of([of(amon.protocol.ItemId.WOOD, 900), of(amon.protocol.ItemId.ROCK, 1)])
+    let v = start.clone()
+    assert move_item(mut v, 0, 5, 300)
+    assert v[0].count == 600 && v[5].count == 300
+    assert add_item(mut v, amon.protocol.ItemId.WOOD, 350, 0) == 350 && move_item(mut v, 0, 5, 950)
+    assert v[0].count == 250 && v[5].count == 1000
+    let swapped = start.clone()
+    assert move_item(mut swapped, 0, 1, 900)
+    assert swapped[0].item == amon.protocol.ItemId.ROCK && swapped[1].item == amon.protocol.ItemId.WOOD
+}
+
+test "pedidos imposibles no hacen nada" {
+    let start = bag_of([of(amon.protocol.ItemId.WOOD, 100), of(amon.protocol.ItemId.ROCK, 1)])
+    let v = start.clone()
+    let max = std.u32.MAX
+    let asks: Vec<(u8, u8, u32)> = [
+        (0, 0, 1), (0, 30, 1), (30, 0, 1), (255, 0, 1), (0, 255, 1), (0, 2, 0), (0, 2, 101), (0, 2, max), (7, 2, 1), (0, 1, 50), (0, 1, max),
+    ]
+    for ask in asks { assert !move_item(mut v, ask.0, ask.1, ask.2) }
+    assert !take_item(mut v, amon.protocol.ItemId.WOOD, 101) && !take_item(mut v, amon.protocol.ItemId.WOOD, max) && !take_item(mut v, amon.protocol.ItemId.WOOD, 0) && !take_item(mut v, amon.protocol.ItemId.NONE, 1)
+    assert !take_from_slot(mut v, 0, 101) && !take_from_slot(mut v, 0, max) && !take_from_slot(mut v, 0, 0)
+    assert !take_from_slot(mut v, 30, 1) && !take_from_slot(mut v, 255, 1) && !take_from_slot(mut v, 9, 1)
+    assert add_item(mut v, amon.protocol.ItemId.NONE, 5, 0) == 0 && add_item(mut v, 200, 5, 0) == 0 && add_item(mut v, amon.protocol.ItemId.WOOD, 0, 0) == 0
+    assert add_item_in(mut v, amon.protocol.ItemId.WOOD, 5, 0, 9, 3) == 0 && add_item_in(mut v, amon.protocol.ItemId.WOOD, 5, 0, 30, 99) == 0
+    set_loaded(mut v, 30, 9)
+    assert v == start
+    assert is_slot(29) && !is_slot(30) && !is_slot(255)
+}
+
+test "cantidades enormes: entra lo que entra y no desborda" {
+    let v = pack()
+    assert add_item(mut v, amon.protocol.ItemId.WOOD, std.u32.MAX, 65535) == 30000
+    assert count_item(v, amon.protocol.ItemId.WOOD) == 30000 && v[29].count == 1000
+    let rest = add_all(mut v, [of(amon.protocol.ItemId.WOOD, std.u32.MAX), of(0, 7)])
+    assert rest == [of(amon.protocol.ItemId.WOOD, std.u32.MAX), of(0, 7)]
+    // Una casilla pasada de su pila (una partida vieja) no se completa ni se toca.
+    let odd = pack()
+    odd[0] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.BANDAGE, count: 65535 }
+    odd[1] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.BANDAGE, count: 5 }
+    assert !move_item(mut odd, 1, 0, 1) && add_item(mut odd, amon.protocol.ItemId.BANDAGE, 1, 0) == 1 && odd[0].count == 65535 && odd[2].count == 1
+}
+
+priv struct Tally { count: [u32; 48], extra: u32 }
+priv fn tally(mut t: Tally, v: Vec<amon.protocol.InventorySlot>) {
+    for s in v {
+        assert s.count.to_u32() <= item_def(s.item).max_stack && (s.count > 0) == (s.item != amon.protocol.ItemId.NONE)
+        t.count[s.item] += s.count.to_u32()
+        t.extra += s.extra.to_u32()
+    }
+}
+
+test "5.000 operaciones al azar no crean ni pierden nada, y las que fallan no cambian nada" {
+    let d = Dice { seed: 99 }
+    let expected = [0u32; 48]
+    let loaded: u32 = 0
+    let bags: Vec<Vec<amon.protocol.InventorySlot>> = [pack(), pack()]
+    let changed: u64 = 0
+    for _i in 0u64..5000 {
+        let side = roll(mut d, 2)
+        let item = (1 + roll(mut d, 47)).to_u8()
+        let before = bags[side].clone()
+        let ok = true
+        match roll(mut d, 5) {
+            0 => {
+                let extra = if item_def(item).max_stack == 1 { roll(mut d, 12) } else { 0 }
+                let added = add_item(mut bags[side], item, 1 + roll(mut d, 80), extra.to_u16())
+                expected[item] += added
+                loaded += added * extra
+                ok = added > 0
+            }
+            1 => {
+                let count = 1 + roll(mut d, 60)
+                ok = item_def(item).max_stack > 1 && take_item(mut bags[side], item, count)
+                if ok { expected[item] -= count }
+            }
+            2 | 3 => {
+                let from = roll(mut d, 32).to_u8()
+                let to = roll(mut d, 32).to_u8()
+                let count = if roll(mut d, 3) == 0 { slot_at(before, from).count.to_u32() } else { roll(mut d, 70) }
+                ok = move_item(mut bags[side], from, to, count)
+            }
+            _ => {
+                if roll(mut d, 6) == 0 {
+                    let other = bags[1].clone()
+                    transfer_all(mut bags[0], mut other)
+                    bags[1] = move other
+                    if roll(mut d, 2) == 0 { bags.reverse() }
+                    changed += 1
+                } else {
+                    let slot = roll(mut d, 30).to_u8()
+                    let held = before[slot]
+                    ok = take_from_slot(mut bags[side], slot, held.count.to_u32())
+                    if ok {
+                        expected[held.item] -= held.count.to_u32()
+                        loaded -= held.extra.to_u32()
+                    }
+                }
+            }
+        }
+        if ok { changed += 1 } else { assert bags[side] == before }
+        let t = Tally { count: [0u32; 48], extra: 0 }
+        for bag in bags {
+            assert bag.len() == 30
+            tally(mut t, bag)
+        }
+        assert t.count == expected && t.extra == loaded
+    }
+    assert changed > 1500
+}
+
+test "la bolsa pasa todo lo que entra y se queda con el resto" {
+    let bag = create_starter_inventory(true)
+    let start = bag.clone()
+    let to = pack()
+    transfer_all(mut bag, mut to)
+    assert is_empty(bag) && !is_empty(to)
+    assert extra_of(to, amon.protocol.ItemId.PISTOL_9MM) == 12
+    let full = bag_of([of(amon.protocol.ItemId.BANDAGE, 150)])
+    let again = start.clone()
+    transfer_all(mut again, mut full)
+    assert again == start
+}

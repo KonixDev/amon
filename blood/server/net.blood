@@ -1,0 +1,638 @@
+/// Un puerto, un hilo y una cola de avisos del sistema: archivos del cliente, `/info` y un WebSocket (en
+/// cualquier ruta) por jugador. Nada de lo que haga una conexión puede trabar a las demás: no se espera nunca
+/// por una, todo tiene tope y todo lo que queda a medias tiene plazo.
+namespace amon.server
+
+/// WebSockets que todavía no saludaron: más que estos a la vez es alguien molestando.
+pub const MAX_WAITING: u64 = 32
+/// Lo que se junta para un cliente que no lee antes de cortarlo. El juego corta antes.
+pub const MAX_QUEUE: u64 = 4194304
+
+priv const SECOND: u64 = 1_000_000_000
+/// Para terminar un pedido, contado desde que se conectó o desde la respuesta anterior.
+priv const REQUEST_NS: u64 = 10 * SECOND
+/// Para que avance algo una respuesta que está saliendo.
+priv const STALL_NS: u64 = 30 * SECOND
+/// Un WebSocket del que no llega nada: a los 22 s se le pregunta y a los 30 se lo corta, como hacía Bun.
+priv const PING_NS: u64 = 22 * SECOND
+priv const IDLE_NS: u64 = 30 * SECOND
+/// Para que salga lo último de una conexión que se cierra, y para que el otro lado termine de cortar.
+priv const ENDING_NS: u64 = 5 * SECOND
+priv const LINGER_NS: u64 = 2 * SECOND
+priv const SWEEP_NS: u64 = 250_000_000
+priv const READ_BYTES: u64 = 16384
+/// Lo que sale de un archivo antes de atender a los demás.
+priv const FILE_TURN: u64 = 262144
+/// Pedidos seguidos de una misma conexión antes de atender a los demás.
+priv const REQUESTS_TURN: u32 = 8
+priv const MAX_CONNECTIONS: u64 = 1000
+/// Descriptores que se dejan libres cuando el sistema no da más: la partida también abre archivos.
+priv const SPARE_FDS: u64 = 16
+
+@derive(Copy, Eq)
+priv enum Phase {
+    Free
+    Http
+    Ws
+    /// Sale lo que falta y se corta; lo que llegue se tira.
+    Ending
+    /// Ya se cortó de este lado: se espera al otro, para que no pierda lo último.
+    Lingering
+}
+
+priv struct Conn {
+    fd: i32 = -1
+    /// Distingue a esta conexión de otra que haya usado el mismo lugar.
+    gen: u32 = 0
+    phase: Phase = .Free
+    /// Su número para el juego.
+    number: u32 = 0
+    greeted: bool = false
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    scanned: u64 = 0
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    /// Archivo que sale después de `tx`.
+    file: i32 = -1
+    file_at: u64 = 0
+    file_left: u64 = 0
+    /// Después de esta respuesta se corta.
+    last: bool = false
+    /// El otro lado ya no manda más.
+    eof: bool = false
+    /// Mensaje que llega en varias tramas: de qué clase es (0 = ninguno) y lo que ya llegó.
+    partial: u8 = 0
+    parts: Vec<u8> = []
+    deadline: u64 = 0
+    heard: u64 = 0
+    pinged: bool = false
+    reads: bool = false
+    writes: bool = false
+    /// Ya está en `dirty`.
+    marked: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct Backlog { pub conn: u32, pub bytes: u64 }
+
+pub struct Net {
+    priv poller: std.sys.Poller
+    priv listener: i32
+    priv port: u16
+    priv root: str = ""
+    priv info: str = "{}"
+    priv conns: Vec<Conn> = []
+    priv free: Vec<u64> = []
+    priv open: u64 = 0
+    priv max_open: u64 = MAX_CONNECTIONS
+    priv next_gen: u32 = 1
+    priv next_number: u32 = 1
+    /// Número del juego → lugar en `conns`.
+    priv numbers: Map<u32, u64> = Map.new()
+    priv waiting: u64 = 0
+    /// Lugares con algo para hacer sin esperar al sistema.
+    priv dirty: Vec<u64> = []
+    priv queue: Vec<NetEvent> = []
+    priv ready: Vec<std.sys.PollEvent> = []
+    priv scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv now: u64
+    priv wall: std.time.Timestamp
+    priv next_sweep: u64 = 0
+}
+
+priv enum Io { Moved { n: u64 }, Blocked, Failed }
+
+priv fn io_of(e: std.sys.IoError) -> Io { if e.kind is .WouldBlock || e.is_interrupted() { .Blocked } else { .Failed } }
+
+priv fn close_raw(fd: i32) needs { std.sys.Net } {
+    if fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+}
+priv fn close_file(fd: i32) needs { std.sys.Fs } {
+    if fd >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(fd)) }
+}
+/// `Moved(0)` = el otro lado cortó.
+priv fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Io needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Io = try { .Moved(std.sys.Net.recv_upto(f, mut into, READ_BYTES)?) } catch { e => io_of(e) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+priv fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Io needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Io = try { .Moved(std.sys.Net.send_from(f, tx, from)?) } catch { e => io_of(e) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+/// `Moved(0)` = al archivo le falta un pedazo.
+priv fn write_file(fd: i32, file: i32, at: u64, len: u64) -> Io needs { std.sys.Net, std.sys.Fs } {
+    let f = std.os.from_raw(fd)
+    let source = std.os.from_raw(file)
+    let put: Io = try { .Moved(std.sys.Net.sendfile(f, source, at, len)?) } catch { e => io_of(e) }
+    let _ = std.os.into_raw(move f)
+    let _ = std.os.into_raw(move source)
+    put
+}
+
+// ───────────────────────────── lo que usa la base ─────────────────────────────
+
+/// Escucha en `host`:`port` (0 = el que elija el sistema). Con el puerto ocupado, `exit_code` 3.
+pub fn Net.listen(host: str, port: u16) -> Net needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock } fails { StartError } {
+    let address = std.sys.SocketAddr.parse_ip(host, port) ?? {
+        let names = std.sys.Dns.resolve(host) ?? []
+        let all = std.sys.SocketAddr.from_dns(names, port) ?? []
+        if all.is_empty() { fail StartError { message: Texts.bad_host(host) } }
+        all[0]
+    }
+    let listener = try { std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 512 })? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Other(code) && code == std.os.EADDRINUSE { fail StartError { message: Texts.port_busy(port), exit_code: EXIT_PORT_BUSY } }
+            fail StartError { message: "${Texts.bad_host(host)}: ${kind.message()}" }
+        }
+    }
+    let raw = std.os.into_raw(move listener)
+    try {
+        let f = std.os.from_raw(raw)
+        defer { let _ = std.os.into_raw(move f) }
+        std.sys.Net.set_nonblocking(f, true)?
+        let real_port = std.sys.Net.local_port(f)?
+        let poller = std.sys.Poll.open()?
+        std.sys.Poll.register(mut poller, raw, LISTENER, std.sys.Interest.of(.Readable))?
+        Net { poller, listener: raw, port: real_port, now: std.sys.Clock.now(), wall: std.sys.Clock.wall() }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            close_raw(raw)
+            fail StartError { message: "${Texts.bad_host(host)}: ${kind.message()}" }
+        }
+    }
+}
+
+priv const LISTENER: std.sys.Token = std.sys.Token { raw: 0 }
+
+pub fn Net.port(net: Net) -> u16 { net.port }
+/// Carpeta de donde salen los archivos del cliente.
+pub fn Net.set_root(mut net: Net, dir: str) { net.root = dir.clone() }
+/// Lo que contesta `GET /info`.
+pub fn Net.set_info(mut net: Net, json: str) { net.info = json.clone() }
+/// Conexiones abiertas, de cualquier clase.
+pub fn Net.open_count(net: Net) -> u64 { net.open }
+
+/// Queda algo por salir en una conexión que se está cerrando.
+pub fn Net.unsent(net: Net) -> bool {
+    for c in net.conns { if c.phase == .Ending || (c.phase != .Free && busy(c)) { return true } }
+    false
+}
+
+/// Lo que todavía no salió para `conn`: si crece, el cliente no está leyendo.
+pub fn Net.buffered(net: Net, conn: u32) -> u64 {
+    if net.numbers.lookup(conn) is .Some(slot) { net.conns[slot].tx.len() - net.conns[slot].sent } else { 0 }
+}
+
+/// Las conexiones con algo sin salir.
+pub fn Net.backlog(net: Net, mut out: Vec<Backlog>) {
+    out.clear()
+    for i in 0..net.conns.len() {
+        if net.conns[i].phase == .Ws && net.conns[i].tx.len() > net.conns[i].sent {
+            out.push(Backlog { conn: net.conns[i].number, bytes: net.conns[i].tx.len() - net.conns[i].sent })
+        }
+    }
+}
+
+/// Ya saludó: deja de contar para `MAX_WAITING`.
+pub fn Net.greeted(mut net: Net, conn: u32) {
+    if net.numbers.lookup(conn) is .Some(slot) && !net.conns[slot].greeted {
+        net.conns[slot].greeted = true
+        net.waiting -= 1
+    }
+}
+
+/// Un mensaje binario. Sale en `flush` o en el próximo `poll`. Si la conexión ya no está, no hace nada.
+pub fn Net.send(mut net: Net, conn: u32, bytes: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let .Some(slot) = net.numbers.lookup(conn) else { return }
+    if net.conns[slot].tx.len() - net.conns[slot].sent + bytes.len() > MAX_QUEUE { drop_conn(mut net, slot); return }
+    push_frame(mut net.conns[slot].tx, Op.BINARY, bytes)
+    mark(mut net, slot)
+}
+
+/// Corta después de mandar lo que falte. `Closed` llega en el próximo `poll`, como con cualquier otro corte.
+pub fn Net.close(mut net: Net, conn: u32) {
+    if net.numbers.lookup(conn) is .Some(slot) { end_ws(mut net, slot, CLOSE_NORMAL) }
+}
+
+/// Manda lo que haya en `outbox` y lo vacía.
+pub fn Net.flush_outbox(mut net: Net, mut outbox: Outbox) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio } {
+    for s in outbox.sends { net.send(s.conn, outbox.bytes.view_range(s.start, s.end)) }
+    for conn in outbox.closes { net.close(conn) }
+    for conn in outbox.failed { std.sys.Stdio.eprintln(Texts.unsendable(conn)) }
+    outbox.clear()
+    net.flush()
+}
+
+/// Empuja hacia el sistema todo lo que tenga algo para salir.
+pub fn Net.flush(mut net: Net) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let turn = std.mem.replace(mut net.dirty, [])
+    for slot in turn {
+        net.conns[slot].marked = false
+        if net.conns[slot].phase != .Http { pump(mut net, slot) } else { mark(mut net, slot) }
+    }
+}
+
+/// Espera hasta `timeout_ns` a que pase algo y deja en `events` lo que tenga que ver con el juego. Vuelve
+/// antes si atendió algo, aunque no haya ningún evento.
+pub fn Net.poll(mut net: Net, timeout_ns: u64, mut events: Vec<NetEvent>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    events.clear()
+    net.now = std.sys.Clock.now()
+    let turn = std.mem.replace(mut net.dirty, [])
+    for slot in turn {
+        net.conns[slot].marked = false
+        pump(mut net, slot)
+    }
+    let limit = if !net.queue.is_empty() || !net.dirty.is_empty() { 0 } else if net.open > 0 { std.num.min(timeout_ns, SWEEP_NS) } else { timeout_ns }
+    let ready = std.mem.replace(mut net.ready, [])
+    let _ = std.sys.Poll.wait(mut net.poller, mut ready, .Some(limit))?
+    net.now = std.sys.Clock.now()
+    net.wall = std.sys.Clock.wall()
+    for e in ready {
+        if e.token == LISTENER { accept_all(mut net); continue }
+        let slot = e.token.raw & 0xffffffff
+        // Lo pudo haber cerrado un aviso anterior de esta misma vuelta.
+        if net.conns[slot].phase == .Free || net.conns[slot].gen.to_u64() != e.token.raw >> 32 { continue }
+        if net.conns[slot].writes && (e.writable || e.hangup || e.error) { pump(mut net, slot) }
+        if net.conns[slot].reads && net.conns[slot].gen.to_u64() == e.token.raw >> 32 && (e.readable || e.hangup || e.error) { on_readable(mut net, slot) }
+    }
+    net.ready = ready
+    if net.now >= net.next_sweep { sweep(mut net) }
+    for e in move std.mem.replace(mut net.queue, []) { events.push(e) }
+}
+
+/// Corta todo, también el que escucha.
+pub fn Net.shutdown(mut net: Net) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    for slot in 0..net.conns.len() { if net.conns[slot].phase != .Free { drop_conn(mut net, slot) } }
+    std.sys.Poll.close(mut net.poller) ?? ()
+    close_raw(net.listener)
+    net.listener = -1
+}
+
+// ───────────────────────────── vida de una conexión ─────────────────────────────
+
+/// Que se la atienda en la próxima vuelta sin esperar al sistema.
+priv fn mark(mut net: Net, slot: u64) {
+    if net.conns[slot].marked { return }
+    net.conns[slot].marked = true
+    net.dirty.push(slot)
+}
+
+priv fn busy(c: Conn) -> bool { c.sent < c.tx.len() || c.file >= 0 }
+
+/// Le avisa al sistema qué esperar de esta conexión, si cambió.
+priv fn watch(mut net: Net, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let out = busy(net.conns[slot])
+    // Con una respuesta saliendo no se leen más pedidos: el que no lee tampoco puede seguir pidiendo.
+    let reads = match net.conns[slot].phase { .Http => !out, .Ending => !net.conns[slot].eof, _ => true }
+    if reads == net.conns[slot].reads && out == net.conns[slot].writes { return }
+    let interest = if reads && out { std.sys.Interest.of(.Readable).with(.Writable) } else if out { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let token = std.sys.Token { raw: (net.conns[slot].gen.to_u64() << 32) | slot }
+    let fd = net.conns[slot].fd
+    let first = !net.conns[slot].reads && !net.conns[slot].writes
+    net.conns[slot].reads = reads
+    net.conns[slot].writes = out
+    let ok = try {
+        if first { std.sys.Poll.register(mut net.poller, fd, token, interest)? } else { std.sys.Poll.modify(mut net.poller, fd, token, interest)? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { drop_conn(mut net, slot) }
+}
+
+/// Deja de ser un WebSocket para el juego: se le avisa una sola vez.
+priv fn leave(mut net: Net, slot: u64) {
+    if net.conns[slot].phase != .Ws { return }
+    let number = net.conns[slot].number
+    if !net.conns[slot].greeted { net.waiting -= 1 }
+    let _ = net.numbers.remove(number)
+    net.queue.push(.Closed(number))
+}
+
+/// Corta ya, sin esperar a nadie.
+priv fn drop_conn(mut net: Net, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    leave(mut net, slot)
+    let fd = net.conns[slot].fd
+    std.sys.Poll.deregister(mut net.poller, fd) ?? ()
+    close_raw(fd)
+    close_file(net.conns[slot].file)
+    net.conns[slot] = Conn {}
+    net.free.push(slot)
+    net.open -= 1
+}
+
+/// Lo que falta sale y después se corta.
+priv fn end(mut net: Net, slot: u64) {
+    net.conns[slot].phase = .Ending
+    net.conns[slot].deadline = net.now + ENDING_NS
+    net.conns[slot].rx.clear()
+    mark(mut net, slot)
+}
+
+priv fn end_ws(mut net: Net, slot: u64, code: u16) {
+    leave(mut net, slot)
+    let payload: [u8; 2] = [(code >> 8).to_u8(), (code & 255).to_u8()]
+    push_frame(mut net.conns[slot].tx, Op.CLOSE, payload)
+    end(mut net, slot)
+}
+
+priv fn accept_all(mut net: Net) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    // Con tope: si llegan más rápido de lo que se atienden, los que ya están también tienen su turno.
+    for _ in 0..64u32 {
+        let f = std.os.from_raw(net.listener)
+        let got: Result<i32, std.sys.IoError> = try {
+            let client = std.sys.Net.accept_nonblocking(f)?
+            .Ok(std.os.into_raw(move client))
+        } catch { e => .Err(e) }
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(fd) => add(mut net, fd)
+            .Err(e) => {
+                if e.kind is .WouldBlock { return }
+                if e.kind is .Other(code) && (code == std.os.EMFILE || code == std.os.ENFILE) {
+                    // No hay más descriptores: el tope baja a lo que entra y se hace lugar.
+                    net.max_open = if net.open > 2 * SPARE_FDS { net.open - SPARE_FDS } else { SPARE_FDS }
+                    if !make_room(mut net) { return }
+                }
+                // Lo demás (se arrepintió antes de entrar) es de esa conexión, no del puerto.
+            }
+        }
+    }
+}
+
+/// Echa a quien no juega hasta quedar por debajo del tope: primero al que hace más que no termina de pedir.
+priv fn make_room(mut net: Net) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    while net.open >= net.max_open {
+        let worst: Option<u64> = .None
+        for i in 0..net.conns.len() {
+            if net.conns[i].phase == .Free || net.conns[i].phase == .Ws { continue }
+            if worst is .Some(w) {
+                let a = busy(net.conns[i])
+                let b = busy(net.conns[w])
+                if (a && !b) || (a == b && net.conns[i].deadline >= net.conns[w].deadline) { continue }
+            }
+            worst = .Some(i)
+        }
+        let .Some(slot) = worst else { return false }
+        drop_conn(mut net, slot)
+    }
+    true
+}
+
+priv fn add(mut net: Net, fd: i32) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if net.open >= net.max_open && !make_room(mut net) { close_raw(fd); return }
+    let slot = net.free.try_pop() ?? {
+        net.conns.push(Conn {})
+        net.conns.len() - 1
+    }
+    net.conns[slot] = Conn { fd, gen: net.next_gen, phase: .Http, deadline: net.now + REQUEST_NS, heard: net.now }
+    net.next_gen = if net.next_gen == std.u32.MAX { 1 } else { net.next_gen + 1 }
+    net.open += 1
+    watch(mut net, slot)
+}
+
+priv fn sweep(mut net: Net) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    net.next_sweep = net.now + SWEEP_NS
+    for slot in 0..net.conns.len() {
+        match net.conns[slot].phase {
+            .Free => {}
+            .Ws => {
+                if net.now >= net.conns[slot].heard + IDLE_NS {
+                    drop_conn(mut net, slot)
+                } else if net.now >= net.conns[slot].heard + PING_NS && !net.conns[slot].pinged {
+                    net.conns[slot].pinged = true
+                    push_frame(mut net.conns[slot].tx, Op.PING, "")
+                    mark(mut net, slot)
+                }
+            }
+            _ => if net.now >= net.conns[slot].deadline { drop_conn(mut net, slot) }
+        }
+    }
+}
+
+/// Saca todo lo que el sistema acepte. `false` = la conexión ya no está.
+priv fn push_out(mut net: Net, slot: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let fd = net.conns[slot].fd
+    while net.conns[slot].sent < net.conns[slot].tx.len() {
+        match write_some(fd, net.conns[slot].tx, net.conns[slot].sent) {
+            .Moved(n) => {
+                net.conns[slot].sent += n
+                if net.conns[slot].phase == .Http { net.conns[slot].deadline = net.now + STALL_NS }
+            }
+            .Blocked => {
+                // Lo ya mandado no se guarda para siempre.
+                if net.conns[slot].sent > 65536 {
+                    net.conns[slot].tx.consume(net.conns[slot].sent)
+                    net.conns[slot].sent = 0
+                }
+                return true
+            }
+            .Failed => { drop_conn(mut net, slot); return false }
+        }
+    }
+    net.conns[slot].tx.clear()
+    net.conns[slot].sent = 0
+    let turn: u64 = 0
+    while net.conns[slot].file >= 0 {
+        if turn >= FILE_TURN { return true }
+        match write_file(fd, net.conns[slot].file, net.conns[slot].file_at, std.num.min(net.conns[slot].file_left, FILE_TURN)) {
+            .Moved(n) => {
+                if n == 0 { drop_conn(mut net, slot); return false }
+                turn += n
+                net.conns[slot].file_at += n
+                net.conns[slot].file_left -= n
+                net.conns[slot].deadline = net.now + STALL_NS
+                if net.conns[slot].file_left == 0 {
+                    close_file(net.conns[slot].file)
+                    net.conns[slot].file = -1
+                }
+            }
+            .Blocked => return true
+            .Failed => { drop_conn(mut net, slot); return false }
+        }
+    }
+    true
+}
+
+/// Hace todo lo que esta conexión pueda hacer ahora y queda esperando lo que corresponda.
+priv fn pump(mut net: Net, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if net.conns[slot].phase == .Free { return }
+    let answered: u32 = 0
+    loop {
+        if !push_out(mut net, slot) { return }
+        if busy(net.conns[slot]) { break }
+        if net.conns[slot].phase == .Http && net.conns[slot].last { end(mut net, slot) }
+        if net.conns[slot].phase == .Ending {
+            if net.conns[slot].eof { drop_conn(mut net, slot); return }
+            let f = std.os.from_raw(net.conns[slot].fd)
+            std.sys.Net.shutdown_write(f) ?? ()
+            let _ = std.os.into_raw(move f)
+            net.conns[slot].phase = .Lingering
+            net.conns[slot].deadline = net.now + LINGER_NS
+        }
+        if net.conns[slot].phase != .Http { break }
+        if answered == REQUESTS_TURN { mark(mut net, slot); break }
+        match read_head(net.conns[slot].rx, mut net.conns[slot].scanned) {
+            .More => break
+            .Bad => {
+                net.conns[slot].rx.clear()
+                answer(mut net, slot, "400 Bad Request", Texts.BAD_REQUEST, false, true)
+            }
+            .Ready { request, used } => {
+                net.conns[slot].rx.consume(used)
+                net.conns[slot].deadline = net.now + REQUEST_NS
+                respond(mut net, slot, request)
+            }
+        }
+        answered += 1
+        if net.conns[slot].phase == .Ws { on_frames(mut net, slot) }
+    }
+    watch(mut net, slot)
+}
+
+priv fn on_readable(mut net: Net, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let fd = net.conns[slot].fd
+    if net.conns[slot].phase == .Ending || net.conns[slot].phase == .Lingering {
+        net.scratch.clear()
+        match read_some(fd, mut net.scratch) {
+            .Moved(n) => {
+                if n > 0 { return }
+                net.conns[slot].eof = true
+                if net.conns[slot].phase == .Lingering { drop_conn(mut net, slot) } else { pump(mut net, slot) }
+            }
+            .Blocked => {}
+            .Failed => drop_conn(mut net, slot)
+        }
+        return
+    }
+    match read_some(fd, mut net.conns[slot].rx) {
+        .Moved(n) => {
+            if n == 0 { drop_conn(mut net, slot); return }
+            net.conns[slot].heard = net.now
+            net.conns[slot].pinged = false
+            if net.conns[slot].phase == .Ws { on_frames(mut net, slot) }
+            // Pide y pide sin leer las respuestas.
+            if net.conns[slot].tx.len() - net.conns[slot].sent > MAX_QUEUE { drop_conn(mut net, slot); return }
+            pump(mut net, slot)
+        }
+        .Blocked => {}
+        .Failed => drop_conn(mut net, slot)
+    }
+}
+
+// ───────────────────────────── HTTP ─────────────────────────────
+
+priv fn answer(mut net: Net, slot: u64, status: str, body: str, head_only: bool, last: bool) {
+    push_head(mut net.conns[slot].tx, status, "text/plain;charset=utf-8", body.len(), "", net.wall, !last)
+    if !head_only { net.conns[slot].tx.push_str(body) }
+    net.conns[slot].last = last
+}
+
+priv fn respond(mut net: Net, slot: u64, request: Request) needs { std.sys.Fs } {
+    let last = !request.keep_alive
+    if request.upgrade {
+        if net.waiting >= MAX_WAITING { answer(mut net, slot, "503 Service Unavailable", Texts.TRY_AGAIN, false, true); return }
+        if request.method != "GET" || request.key == "" || !request.version_ok { answer(mut net, slot, "400 Bad Request", Texts.NO_UPGRADE, false, true); return }
+        net.conns[slot].tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept_key(request.key)}\r\n\r\n")
+        let number = net.next_number
+        net.next_number += 1
+        net.numbers.insert(number, slot)
+        net.waiting += 1
+        net.conns[slot].phase = .Ws
+        net.conns[slot].number = number
+        net.queue.push(.Open(number))
+        return
+    }
+    let head_only = request.method == "HEAD"
+    if request.method != "GET" && !head_only { answer(mut net, slot, "405 Method Not Allowed", Texts.BAD_METHOD, false, last); return }
+    if request.path == "/info" {
+        // La lista de servidores la consulta desde otro origen.
+        push_head(mut net.conns[slot].tx, "200 OK", "application/json;charset=utf-8", net.info.len(), "Access-Control-Allow-Origin: *\r\n", net.wall, !last)
+        if !head_only { net.conns[slot].tx.push_str(net.info) }
+        net.conns[slot].last = last
+        return
+    }
+    let name = static_path(request.path) ?? ""
+    let .Some(found) = open_client_file(net.root, name) else { answer(mut net, slot, "404 Not Found", Texts.MISSING, head_only, last); return }
+    let cache = if request.path.starts_with("/assets/") { "public, max-age=31536000, immutable" } else { "no-cache" }
+    // Con `no-cache` el navegador guarda el archivo y pregunta: si es el mismo, no se manda de nuevo.
+    let extra: str = "Cache-Control: $cache\r\nETag: ${found.2}\r\nX-Content-Type-Options: nosniff\r\n"
+    net.conns[slot].last = last
+    if same_tag(request.known, found.2) {
+        close_file(found.0)
+        push_not_modified(mut net.conns[slot].tx, extra, net.wall, !last)
+        return
+    }
+    push_head(mut net.conns[slot].tx, "200 OK", mime_type(name), found.1, extra, net.wall, !last)
+    if head_only || found.1 == 0 { close_file(found.0); return }
+    net.conns[slot].file = found.0
+    net.conns[slot].file_at = 0
+    net.conns[slot].file_left = found.1
+}
+
+/// Descriptor, largo y versión de un archivo de la carpeta del cliente. Se mira a dónde apunta de verdad: un enlace
+/// que sale de la carpeta no es un archivo del cliente.
+priv fn open_client_file(root: str, name: str) -> Option<(i32, u64, str)> needs { std.sys.Fs } {
+    if name == "" { return .None }
+    try {
+        let base = std.sys.Fs.resolve(root)?
+        let real = std.sys.Fs.resolve(std.path.join(base, name))?
+        let about = std.sys.Fs.stat(real)?
+        if !std.path.is_under_in(std.path.host_flavor(), real, base) || !(about.kind is .File) { return .None }
+        let file = std.sys.Fs.open(real, .Read)?
+        let size = std.sys.Fs.size(file) ?? 0
+        .Some((std.os.into_raw(move file), size, file_tag(about.modified, size)))
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+// ───────────────────────────── WebSocket ─────────────────────────────
+
+/// Atiende todas las tramas enteras que haya en `rx`.
+priv fn on_frames(mut net: Net, slot: u64) {
+    let rx = std.mem.replace(mut net.conns[slot].rx, std.bytes.Bytes.new())
+    let number = net.conns[slot].number
+    let at: u64 = 0
+    while net.conns[slot].phase == .Ws {
+        let data = rx.view_of()[at..rx.len()]
+        let bad: Option<u16> = match read_frame(data, amon.config.MAX_MESSAGE_BYTES) {
+            .More => break
+            .Bad(code) => .Some(code)
+            .Ready { fin, op, start, len } => {
+                at += start + len
+                on_frame(mut net, slot, number, fin, op, data[start - 4..start + len])
+            }
+        }
+        if bad is .Some(code) { end_ws(mut net, slot, code) }
+    }
+    if net.conns[slot].phase != .Ws { return }
+    rx.consume(at)
+    net.conns[slot].rx = rx
+}
+
+/// `body` = la máscara y los datos. Devuelve con qué código cerrar, si hay que cerrar.
+priv fn on_frame(mut net: Net, slot: u64, number: u32, fin: bool, op: u8, body: [u8]) -> Option<u16> {
+    let len = body.len() - 4
+    if op == Op.PONG { return .None }
+    if op == Op.PING || op == Op.CLOSE {
+        let payload: Vec<u8> = []
+        unmask(body, 4, len, mut payload)
+        if op == Op.CLOSE { return .Some(close_code(payload) ?? CLOSE_PROTOCOL) }
+        push_frame(mut net.conns[slot].tx, Op.PONG, payload)
+        return .None
+    }
+    let partial = net.conns[slot].partial
+    // Una continuación sin comienzo, o un comienzo con otro sin terminar.
+    if (op == Op.CONTINUE) != (partial != 0) { return .Some(CLOSE_PROTOCOL) }
+    if net.conns[slot].parts.len() + len > amon.config.MAX_MESSAGE_BYTES { return .Some(CLOSE_TOO_BIG) }
+    unmask(body, 4, len, mut net.conns[slot].parts)
+    let kind = if op == Op.CONTINUE { partial } else { op }
+    if !fin { net.conns[slot].partial = kind; return .None }
+    net.conns[slot].partial = 0
+    let data = std.mem.replace(mut net.conns[slot].parts, [])
+    // El protocolo es binario: un texto es un mensaje roto como cualquier otro.
+    if kind == Op.TEXT { data.clear() }
+    net.queue.push(.Message { conn: number, data })
+    .None
+}

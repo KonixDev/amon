@@ -1,0 +1,172 @@
+/// Explosivos. Los casos de `server/test/explosives-upkeep.test.ts` que no dependen del `Game` entero.
+namespace amon.server
+
+const LAB_CHARGE_MS: f64 = 10200.0
+const LAB_BOMB_MS: f64 = 6200.0
+
+/// Pegado a la cara de afuera (+z) de una pared, a 1 m de alto.
+priv fn lab_stick(mut l: Lab, id: u32, piece: u8, wall: u32) -> u32 {
+    let at = lab_piece(l, wall).pos
+    lab_built(mut l, id, piece, wall, amon.protocol.FREE_SOCKET, at.x, at.y + 1.0, at.z + 0.1)
+}
+
+test "dos cargas tumban una pared de metal, una no; lo apoyado cae y lo guardado queda en una bolsa" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    lab_join(mut l, 2, "Beto", 0.0, 1.5)
+    let _tc = lab_put(mut l, 1, amon.protocol.ItemId.TOOL_CUPBOARD, -4.0, -3.0)
+    let found = lab_foundation(mut l, 1, 0.0, -4.0)
+    let wall = lab_snap(mut l, 1, amon.protocol.PieceKind.WALL, found, 2)
+    let upper = lab_snap(mut l, 1, amon.protocol.PieceKind.FLOOR, wall, 5)
+    lab_hold(mut l, 1, amon.protocol.ItemId.HAMMER, 1)
+    assert upgrade(mut l.g, 1, found, amon.protocol.Tier.METAL) == amon.protocol.ActionCode.OK
+    assert upgrade(mut l.g, 1, wall, amon.protocol.Tier.METAL) == amon.protocol.ActionCode.OK
+    assert upgrade(mut l.g, 1, upper, amon.protocol.Tier.WOOD) == amon.protocol.ActionCode.OK
+    assert lab_piece(l, wall).hp == 1000
+    let box = lab_add(mut l, amon.protocol.PieceKind.SMALL_BOX, amon.protocol.Tier.WOOD, lab_piece(l, upper).pos, 1)
+    lab_fill(mut l, box, amon.protocol.ItemId.METAL, 200)
+    lab_place(mut l, 1, l.x - 10.0, l.z)
+
+    // En zona ajena se ponen, pero no se levantan.
+    lab_hold(mut l, 2, amon.protocol.ItemId.EXPLOSIVE_CHARGE, 3)
+    let first = lab_stick(mut l, 2, amon.protocol.PieceKind.EXPLOSIVE_CHARGE, wall)
+    assert lab_saved(l, first).extra.attached_to == .Some(wall)
+    assert use_piece(mut l.g, 2, first, amon.protocol.UseAction.PICK_UP, "") == amon.protocol.ActionCode.INVALID
+    lab_place(mut l, 2, l.x, l.z + 10.0)
+    let _ = lab_inbox(mut l, 2)
+    lab_run(mut l, 9800.0)
+    assert lab_has(l, first) && lab_piece(l, wall).hp == 1000
+    lab_run(mut l, 400.0)
+    assert !lab_has(l, first) && lab_piece(l, wall).hp == 450 && lab_has(l, upper)
+    assert lab_booms(lab_inbox(mut l, 2)) == 1
+
+    lab_place(mut l, 2, l.x, l.z + 1.5)
+    let _ = lab_stick(mut l, 2, amon.protocol.PieceKind.EXPLOSIVE_CHARGE, wall)
+    lab_place(mut l, 2, l.x, l.z + 10.0)
+    lab_run(mut l, LAB_CHARGE_MS)
+    for id in [wall, upper, box] { assert !lab_has(l, id) }
+    let metal: u32 = 0
+    for b in l.g.bags.rows { metal += amon.game.count_item(b.bag.inventory, amon.protocol.ItemId.METAL) }
+    assert metal == 200 && l.g.explosives.len() == 0
+}
+
+test "un explosivo roto no explota; si cae lo que lo sostiene, explota ahí" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    let found = lab_foundation(mut l, 1, 0.0, -4.0)
+    // De ramas no aguantaría la onda y se llevaría las paredes.
+    lab_hold(mut l, 1, amon.protocol.ItemId.HAMMER, 1)
+    assert upgrade(mut l.g, 1, found, amon.protocol.Tier.STONE) == amon.protocol.ActionCode.OK
+    lab_hold(mut l, 1, amon.protocol.ItemId.BUILDING_PLAN, 1)
+    let wall = lab_snap(mut l, 1, amon.protocol.PieceKind.WALL, found, 2)
+    lab_hold(mut l, 1, amon.protocol.ItemId.HOMEMADE_BOMB, 3)
+    let bomb = lab_stick(mut l, 1, amon.protocol.PieceKind.HOMEMADE_BOMB, wall)
+    let _ = lab_inbox(mut l, 1)
+    l.g.remove_piece(bomb)
+    assert !lab_has(l, bomb) && lab_piece(l, wall).hp == 10 && lab_booms(lab_inbox(mut l, 1)) == 0
+
+    lab_hold(mut l, 1, amon.protocol.ItemId.BUILDING_PLAN, 1)
+    let side = lab_snap(mut l, 1, amon.protocol.PieceKind.WALL, found, 1)
+    lab_place(mut l, 1, l.x - 3.0, l.z - 4.0)
+    lab_hold(mut l, 1, amon.protocol.ItemId.HAMMER, 1)
+    assert upgrade(mut l.g, 1, side, amon.protocol.Tier.WOOD) == amon.protocol.ActionCode.OK
+    lab_place(mut l, 1, l.x, l.z)
+    lab_hold(mut l, 1, amon.protocol.ItemId.HOMEMADE_BOMB, 2)
+    let _ = lab_stick(mut l, 1, amon.protocol.PieceKind.HOMEMADE_BOMB, wall)
+    lab_hold(mut l, 1, amon.protocol.ItemId.HAMMER, 1)
+    let _ = lab_inbox(mut l, 1)
+    assert demolish(mut l.g, 1, wall) == amon.protocol.ActionCode.OK
+    assert lab_booms(lab_inbox(mut l, 1)) == 1
+    assert lab_piece(l, side).hp == 170 && lab_piece(l, found).hp == 420 && l.g.explosives.len() == 0
+}
+
+test "cadena: cada bomba explota una sola vez y ninguna queda" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    let found = lab_foundation(mut l, 1, 0.0, -4.0)
+    let wall = lab_snap(mut l, 1, amon.protocol.PieceKind.WALL, found, 2)
+    let at = lab_piece(l, wall).pos
+    lab_hold(mut l, 1, amon.protocol.ItemId.HOMEMADE_BOMB, 40)
+    let bombs: Vec<u32> = []
+    for i in 0u64..30 { bombs.push(lab_built(mut l, 1, amon.protocol.PieceKind.HOMEMADE_BOMB, wall, amon.protocol.FREE_SOCKET, at.x - 1.0 + (i % 6).to_f64() * 0.4, at.y + 0.3 + (i / 6).to_f64() * 0.35, at.z + 0.1)) }
+    let _ = lab_inbox(mut l, 1)
+    // Repetidas, inexistentes y cosas que no son bombas: no cambia nada.
+    detonate(mut l.g, [bombs[0], bombs[0], 999999, 0, found])
+    assert lab_booms(lab_inbox(mut l, 1)) == 30
+    assert l.g.explosives.len() == 0 && !lab_has(l, wall)
+}
+
+test "daño a jugadores: sin pvp solo al dueño" {
+    let l = lab_new(false, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    lab_join(mut l, 2, "Beto", 0.5, -1.0)
+    lab_hold(mut l, 1, amon.protocol.ItemId.HOMEMADE_BOMB, 1)
+    lab_place(mut l, 2, l.x + 3.0, l.z)
+    let bomb = lab_put(mut l, 1, amon.protocol.ItemId.HOMEMADE_BOMB, 0.0, -1.0)
+    lab_place(mut l, 2, l.x + 0.5, l.z - 1.0)
+    lab_run(mut l, LAB_BOMB_MS)
+    assert !lab_has(l, bomb)
+    assert lab_player(l, 1).hp < 100 && lab_player(l, 1).hp > 0
+    assert lab_player(l, 2).hp == 100
+}
+
+test "daño a jugadores: el dueño que se fue no mata a nadie y una pared tapa" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    lab_join(mut l, 2, "Beto", 6.0, 0.0)
+    lab_join(mut l, 3, "Carla", 8.0, 0.0)
+    let found = lab_foundation(mut l, 1, 0.0, -4.0)
+    let wall = lab_snap(mut l, 1, amon.protocol.PieceKind.WALL, found, 2)
+    lab_hold(mut l, 1, amon.protocol.ItemId.HAMMER, 1)
+    assert upgrade(mut l.g, 1, wall, amon.protocol.Tier.METAL) == amon.protocol.ActionCode.OK
+    let at = lab_piece(l, wall).pos
+    lab_place(mut l, 3, at.x, at.z - 1.0)
+    lab_place(mut l, 2, at.x, at.z + 1.0)
+    lab_set_life(mut l, 2, 50, false)
+    lab_hold(mut l, 1, amon.protocol.ItemId.EXPLOSIVE_CHARGE, 1)
+    let _ = lab_stick(mut l, 1, amon.protocol.PieceKind.EXPLOSIVE_CHARGE, wall)
+    let _ = l.g.take_player(1)
+    let _ = lab_inbox(mut l, 2)
+    lab_run(mut l, LAB_CHARGE_MS)
+    assert lab_player(l, 2).dead && lab_player(l, 3).hp == 100
+    let died = false
+    let told = false
+    for m in lab_inbox(mut l, 2) {
+        if m is .Death { killer_id, killer_name, item, .. } && killer_id == 0 && killer_name == "" && item == amon.protocol.ItemId.EXPLOSIVE_CHARGE { died = true }
+        if m is .KillFeed { killer, victim, item } && killer == "" && victim == "Beto" && item == amon.protocol.ItemId.EXPLOSIVE_CHARGE { told = true }
+    }
+    assert died && told
+}
+
+test "guardar y volver a abrir conserva autorizados, códigos y la mecha" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    lab_join(mut l, 2, "Beto", 1.0, 0.0)
+    let tc = lab_put(mut l, 1, amon.protocol.ItemId.TOOL_CUPBOARD, -2.0, -2.0)
+    assert authorize(mut l.g, 2, tc) == amon.protocol.ActionCode.OK
+    let found = lab_foundation(mut l, 1, 0.0, -4.0)
+    let frame = lab_snap(mut l, 1, amon.protocol.PieceKind.DOOR_FRAME, found, 2)
+    let door = lab_snap(mut l, 1, amon.protocol.PieceKind.DOOR, frame, 6)
+    lab_hold(mut l, 1, amon.protocol.ItemId.HAMMER, 1)
+    assert upgrade(mut l.g, 1, found, amon.protocol.Tier.STONE) == amon.protocol.ActionCode.OK
+    assert upgrade(mut l.g, 1, frame, amon.protocol.Tier.STONE) == amon.protocol.ActionCode.OK
+    lab_stow(mut l, 1, 20, amon.protocol.ItemId.CODE_LOCK, 1)
+    assert add_lock(mut l.g, 1, door) == amon.protocol.ActionCode.OK && set_code(mut l.g, 1, door, "1357") == amon.protocol.ActionCode.OK
+    // En el paño del marco, no en el hueco.
+    let at = lab_piece(l, frame).pos
+    lab_hold(mut l, 1, amon.protocol.ItemId.EXPLOSIVE_CHARGE, 1)
+    let charge = lab_built(mut l, 1, amon.protocol.PieceKind.EXPLOSIVE_CHARGE, frame, amon.protocol.FREE_SOCKET, at.x + 1.0, at.y + 1.0, at.z + 0.1)
+    lab_run(mut l, 4000.0)
+
+    let again = lab_reopen(l, true)
+    assert lab_piece(again, found).tier == amon.protocol.Tier.STONE && lab_piece(again, found).hp == 500
+    assert lab_saved(again, tc).extra.authorized == .Some([1u32, 2])
+    lab_join(mut again, 2, "Beto", 0.0, 0.0)
+    assert is_locked_for(lab_saved(again, door), 2)
+    assert enter_code(mut again.g, 2, door, "1357") == amon.protocol.ActionCode.OK
+    lab_place(mut again, 2, again.x, again.z + 12.0)
+    lab_run(mut again, 4500.0)
+    assert lab_has(again, charge)
+    lab_run(mut again, 2000.0)
+    assert !lab_has(again, charge) && !lab_has(again, frame)
+}

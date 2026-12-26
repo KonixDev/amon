@@ -1,0 +1,253 @@
+/// Mirar y medir el mundo sin servidor: `/?volar=1&semilla=…&mapa=2048|4096|8192[&correr=metros&calidad=&hora=&fov=&limpio=1]`.
+/// `Fly` mueve la cámara de un `WorldView` que arma y alimenta el cliente:
+///
+///   let fly = Fly.new(query)
+///   let view = WorldView.start(fly.params, settings_of(fly.quality), now); view.resize(…)
+///   en cada `amon_frame`: `fly.frame(mut view, mut entities, now)`, que también lleva la carga
+///   en cada tecla: `fly.key(code, down)`; con el mouse tomado: `fly.pointer(dx, dy)`; al perder el foco: `fly.blur()`
+///
+/// Los textos los pone el cliente con `step`, `failed` y `WorldView.stats`; con `clean` no se muestra ninguno.
+namespace amon.world
+
+const FLY_EYES: f64 = 1.65
+const RUN_SPEED: f64 = 5.8
+/// Cuadros quietos con todo cargado antes de largar.
+const SETTLED_FRAMES: u32 = 90
+
+/// Resultado de `correr`: lo lee la herramienta de medición.
+@derive(Copy, Eq)
+pub struct RunReport {
+    pub done: bool = false
+    pub metres: f64 = 0.0
+    pub seconds: f64 = 0.0
+    pub frames: u32 = 0
+    pub fps: f64 = 0.0
+    pub worst_ms: f64 = 0.0
+    pub over50: u32 = 0
+    pub p99_ms: f64 = 0.0
+    /// Cuadros en los que faltaba el suelo de adelante.
+    pub ground_null: u32 = 0
+    pub upload_max_ms: f64 = 0.0
+    pub frame_max_ms: f64 = 0.0
+    pub heading: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct FlyKeys { forward: bool = false, back: bool = false, left: bool = false, right: bool = false, up: bool = false, down: bool = false, fast_left: bool = false, fast_right: bool = false }
+
+pub struct Fly {
+    pub params: amon.worldgen.WorldParams = amon.worldgen.WorldParams { seed: 7, size: 4096 }
+    pub quality: u8 = 1
+    pub fov: f64 = 75.0
+    pub day: f64 = 0.42
+    pub clean: bool = false
+    /// Metros de la carrera; 0 = vuelo libre.
+    pub metres: f64 = 0.0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub yaw: f64 = 0.0
+    pub pitch: f64 = 0.0
+    pub step: LoadStep = .World
+    /// Cuánto de la carga, de 0 a 1.
+    pub fraction: f64 = 0.0
+    pub failed: bool = false
+    pub run: RunReport = RunReport {}
+    priv ready: bool = false
+    priv day_sent: bool = false
+    priv last: f64 = 0.0
+    priv keys: FlyKeys = FlyKeys {}
+    priv warm: u32 = 0
+    priv times: Vec<f64> = []
+}
+
+/// Lo que dice `name` en `query`; `.None` si no está.
+priv fn query_value(query: str, name: str) -> Option<str> {
+    let bare: str = if query.starts_with("?") { query[1..].clone() } else { query.clone() }
+    for part in bare.split("&") {
+        if part == name { return .Some("") }
+        if part.starts_with("$name=") { return .Some(part[name.len() + 1..].clone()) }
+    }
+    .None
+}
+priv fn query_number(query: str, name: str, fallback: f64) -> f64 {
+    let text = query_value(query, name) ?? ""
+    let v = std.num.parse_f64(text) ?? fallback
+    if v.is_finite() { v } else { fallback }
+}
+
+/// ¿La dirección pide volar?
+pub fn Fly.wanted(query: str) -> bool { query_value(query, "volar") is .Some(_) }
+
+pub fn Fly.new(query: str) -> Fly {
+    let f = Fly {}
+    for size in amon.config.WORLD_SIZES { if size.to_f64() == query_number(query, "mapa", 4096.0) { f.params.size = size } }
+    let seed = query_number(query, "semilla", 7.0).floor()
+    // `>>> 0` de JavaScript.
+    f.params.seed = (seed - (seed / 4294967296.0).floor() * 4294967296.0).to_u32()
+    let asked = query_value(query, "calidad") ?? ""
+    f.quality = amon.gfx.preset_named(asked)
+    f.fov = query_number(query, "fov", 75.0).max(20.0).min(150.0)
+    f.day = query_number(query, "hora", 0.42).max(0.0).min(1.0)
+    f.clean = query_value(query, "limpio") is .Some(_)
+    if query_value(query, "correr") is .Some(_) { f.metres = query_number(query, "correr", 2000.0).max(1.0).min(20000.0) }
+    f
+}
+
+/// `code` = `KeyboardEvent.code`. WASD, Shift, Espacio y C mueven; los corchetes cambian la hora.
+pub fn Fly.key(mut f: Fly, code: str, down: bool) {
+    if code == "KeyW" { f.keys.forward = down }
+    if code == "KeyS" { f.keys.back = down }
+    if code == "KeyA" { f.keys.left = down }
+    if code == "KeyD" { f.keys.right = down }
+    if code == "Space" { f.keys.up = down }
+    if code == "KeyC" { f.keys.down = down }
+    if code == "ShiftLeft" { f.keys.fast_left = down }
+    if code == "ShiftRight" { f.keys.fast_right = down }
+    if down && (code == "BracketLeft" || code == "BracketRight") {
+        let next = f.day + (if code == "BracketRight" { 0.01 } else { 0.99 })
+        f.set_time(next - next.floor())
+    }
+}
+pub fn Fly.blur(mut f: Fly) { f.keys = FlyKeys {} }
+/// Con el mouse tomado.
+pub fn Fly.pointer(mut f: Fly, dx: f64, dy: f64) {
+    if !(dx.is_finite() && dy.is_finite()) || f.metres > 0.0 { return }
+    f.yaw -= dx * 0.0022
+    f.pitch = (f.pitch - dy * 0.0022).max(-1.55).min(1.55)
+}
+pub fn Fly.set_time(mut f: Fly, day: f64) {
+    if day >= 0.0 && day <= 1.0 {
+        f.day = day
+        f.day_sent = false
+    }
+}
+pub fn Fly.look(mut f: Fly, x: f64, y: f64, z: f64, yaw: f64, pitch: f64) {
+    if !(x.is_finite() && y.is_finite() && z.is_finite() && yaw.is_finite() && pitch.is_finite()) { return }
+    f.x = x
+    f.y = y
+    f.z = z
+    f.yaw = yaw
+    f.pitch = pitch
+}
+
+/// No falta nada de lo que rodea a la cámara.
+pub fn settled(w: WorldView) -> bool {
+    let s = w.stats()
+    s.tiles_pending == 0 && s.sectors_pending == 0 && s.uploads_queued == 0
+}
+
+/// Rumbo con más tierra debajo para correr `metres` desde un punto.
+priv fn pick_run(world: amon.worldgen.World, starts: Vec<amon.worldgen.Spawn>, metres: f64) -> (f64, f64, f64) {
+    let limit = world.params.size.to_f64() / 2.0 - 20.0
+    let best = (starts[0].x, starts[0].z, 0.0f64)
+    let most: i32 = -1
+    for s in starts {
+        for k in 0..24 {
+            let yaw = k.to_f64() / 24.0 * std.f64.PI * 2.0
+            let land: i32 = 0
+            let d: f64 = 0.0
+            while d <= metres {
+                let x = s.x - yaw.sin() * d
+                let z = s.z - yaw.cos() * d
+                if x.abs() > limit || z.abs() > limit {
+                    land = -1
+                    break
+                }
+                if amon.worldgen.height_at(world, x, z) > 0.3 { land += 1 }
+                d += 40.0
+            }
+            if land > most {
+                most = land
+                best = (s.x, s.z, yaw)
+            }
+        }
+    }
+    best
+}
+
+/// Un cuadro: la carga primero y después el vuelo. `true` cuando ya se vuela.
+pub fn Fly.frame(mut f: Fly, mut w: WorldView, mut e: amon.entities.Entities, now: f64) -> bool needs { amon.web.Gl, amon.web.Host } {
+    let ms = if f.last > 0.0 { (now - f.last).max(0.0) } else { 16.0 }
+    f.last = now
+    if !f.day_sent {
+        f.day_sent = true
+        w.set_day(f.day)
+    }
+    if !f.ready {
+        let (step, fraction) = w.loading(mut e, now)
+        f.step = step
+        f.fraction = fraction
+        f.failed = w.failure() is .Some(_)
+        if step != .Ready { return false }
+        f.ready = true
+        place_start(mut f, w)
+    }
+    let dt = (ms / 1000.0).min(0.25)
+    if f.metres > 0.0 && !f.run.done { run_step(mut f, mut w, ms, dt) } else { fly_step(mut f, w, dt) }
+    w.set_camera(f.x, f.y, f.z, f.yaw, f.pitch, f.fov)
+    w.frame(mut e, dt, now)
+    true
+}
+
+priv fn place_start(mut f: Fly, w: WorldView) {
+    if w.spawns.len() == 0 { return }
+    let s = w.spawns[0]
+    f.look(s.x, s.y + FLY_EYES, s.z, s.yaw, 0.0)
+    if f.metres <= 0.0 { return }
+    if w.world is .Some(world) {
+        let (x, z, yaw) = pick_run(world, w.spawns, f.metres)
+        f.look(x, f.y, z, yaw, 0.0)
+        f.run.heading = yaw
+    }
+}
+
+priv fn run_step(mut f: Fly, mut w: WorldView, ms: f64, dt: f64) {
+    // Arranca cuando lo que rodea a la largada ya está: el salto hasta ahí no es parte de la carrera.
+    if f.warm < SETTLED_FRAMES {
+        f.warm = if settled(w) { f.warm + 1 } else { 0 }
+        f.y = (w.ground(f.x, f.z) ?? f.y - FLY_EYES).max(0.0) + FLY_EYES
+        if f.warm == SETTLED_FRAMES { w.reset_peaks() }
+        return
+    }
+    f.times.push(ms)
+    f.run.frames += 1
+    f.run.seconds += ms / 1000.0
+    if ms > 50.0 { f.run.over50 += 1 }
+    f.run.worst_ms = f.run.worst_ms.max(ms)
+    let s = w.stats()
+    f.run.frame_max_ms = f.run.frame_max_ms.max(s.frame_ms)
+    f.run.upload_max_ms = s.upload_max_ms
+    let step = (RUN_SPEED * dt).min(f.metres - f.run.metres)
+    let x = f.x - f.yaw.sin() * step
+    let z = f.z - f.yaw.cos() * step
+    if w.ground(x, z) is .Some(ground) {
+        f.x = x
+        f.z = z
+        f.y = ground.max(-0.6) + FLY_EYES
+        f.run.metres += step
+    } else {
+        f.run.ground_null += 1
+    }
+    if f.run.metres < f.metres - 0.01 { return }
+    f.run.done = true
+    f.run.fps = f.run.frames.to_f64() / f.run.seconds.max(0.001)
+    f.times.sort_by { a, b => if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal } }
+    f.run.p99_ms = f.times[(f.times.len() * 99) / 100]
+}
+
+priv fn axis(plus: bool, minus: bool) -> f64 { (if plus { 1.0 } else { 0.0 }) - (if minus { 1.0 } else { 0.0 }) }
+
+priv fn fly_step(mut f: Fly, w: WorldView, dt: f64) {
+    let k = f.keys
+    let speed = (if k.fast_left || k.fast_right { 90.0 } else { 14.0 }) * dt
+    let forward = axis(k.forward, k.back)
+    let side = axis(k.right, k.left)
+    let lift = axis(k.up, k.down)
+    if forward == 0.0 && side == 0.0 && lift == 0.0 { return }
+    let flat = f.pitch.cos() * forward
+    f.x += (-f.yaw.sin() * flat + f.yaw.cos() * side) * speed
+    f.z += (-f.yaw.cos() * flat - f.yaw.sin() * side) * speed
+    f.y += (f.pitch.sin() * forward + lift) * speed
+    if w.ground(f.x, f.z) is .Some(floor) { f.y = f.y.max(floor + 0.4) }
+}

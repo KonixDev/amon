@@ -1,0 +1,252 @@
+/// Lo que se ve jugando.
+namespace amon.ui
+
+/// Píxeles por grado de la brújula.
+const COMPASS_SCALE: f64 = 3.0
+/// Las claves que da el juego (`key`) van arriba de las fijas de cada lista.
+const GIVEN: u32 = 0x1000_0000
+
+priv fn draw_hud(mut d: Dom, v: ViewState, s: UiState, now: f64) {
+    let playing = s.death.is_none()
+    let held = s.inventory.get_cloned(s.selected.to_u64()) ?? amon.protocol.InventorySlot {}
+    let ranged = amon.game.ranged_of(held.item)
+    let zoomed = s.aiming && ranged.is_some()
+    let full = s.panel == .Inventory
+    d.open_key("div", "hud", 1)
+    if playing {
+        draw_compass(mut d, s.yaw)
+        if !full && !zoomed {
+            d.open_key("div", if s.can_take || s.target.is_some() { "crosshair active" } else { "crosshair" }, 2)
+            d.close()
+        }
+        if zoomed {
+            d.open_key("div", "crosshair dot", 3)
+            d.close()
+        }
+    }
+    if s.hit is .Some(hit) {
+        d.open_key("div", if hit.killed { "hitmark killed" } else if hit.head { "hitmark head" } else { "hitmark" }, GIVEN * 2 | hit.key)
+        d.close()
+    }
+    for h in s.hurt {
+        d.open_key("div", "hurt", GIVEN | h.key)
+        d.style("transform", "rotate(${number_text(0.0 - h.angle)}rad)")
+        d.leaf("i", "", "")
+        d.close()
+    }
+    if playing && s.hp < 35 {
+        d.open_key("div", "low", 4)
+        d.style("opacity", number_text((1.0 - s.hp.to_f64() / 35.0) * 0.8))
+        d.close()
+    }
+    draw_feed(mut d, s)
+    draw_chat(mut d, v, s, now)
+    if s.retry > 0 {
+        d.open("p", "banner")
+        d.attr("role", "status")
+        d.text(retrying_text(s.retry))
+        d.close()
+    }
+    if playing {
+        if s.panel == .None || s.panel == .Chat { draw_center(mut d, v, s) }
+        draw_claim(mut d, s.claim, now)
+        d.open_key("div", "gathered", 9)
+        for g in s.gathered {
+            d.open_key("p", "", g.key)
+            item_icon(mut d, g.item)
+            d.text("${item_name(g.item)} ")
+            d.leaf("b", "", "+${g.count}")
+            d.close()
+        }
+        d.close()
+        if !full {
+            draw_belt(mut d, s)
+            draw_vitals(mut d, s, held, ranged)
+        }
+    }
+    d.close()
+}
+
+priv fn draw_belt(mut d: Dom, s: UiState) {
+    d.open_key("div", "belt", 10)
+    for i in 0u8..amon.game.BELT_SLOTS {
+        let slot = s.inventory.get_cloned(i.to_u64()) ?? amon.protocol.InventorySlot {}
+        d.open("div", if i == s.selected { "slot selected" } else { "slot" })
+        d.leaf("em", "", "${i + 1}")
+        item_icon(mut d, slot.item)
+        if slot.count > 1 { d.leaf("b", "", "${slot.count}") }
+        d.close()
+    }
+    d.close()
+}
+
+priv fn draw_vitals(mut d: Dom, s: UiState, held: amon.protocol.InventorySlot, ranged: Option<amon.game.WeaponDef>) {
+    d.open_key("div", "vitals", 11)
+    if ranged is .Some(weapon) {
+        d.open("p", "ammo")
+        d.leaf("b", "", "${held.extra}")
+        d.text(" / ${amon.game.count_item(s.inventory, weapon.ammo)}")
+        d.close()
+    }
+    draw_vital(mut d, HudText.HP, s.hp, 100.0, "vital hp")
+    draw_vital(mut d, HudText.THIRST, s.thirst, 250.0, "vital thirst")
+    draw_vital(mut d, HudText.HUNGER, s.hunger, 250.0, "vital hunger")
+    d.close()
+}
+
+priv fn draw_vital(mut d: Dom, name: str, value: u32, max: f64, class: str) {
+    d.open("div", class)
+    d.attr("title", name)
+    d.leaf("span", "", name)
+    d.open("div", "")
+    d.open("i", "")
+    d.style("transform", "scaleX(${number_text((value.to_f64() / max).min(1.0))})")
+    d.close()
+    d.close()
+    d.leaf("b", "", "$value")
+    d.close()
+}
+
+/// `<p class="use">`: la tecla E y qué hace; con `ms`, manteniéndola.
+priv fn draw_use(mut d: Dom, v: ViewState, key: u32, text: str, ms: Option<f64>, lifting: bool) {
+    d.open_key("p", if ms.is_some() { "use hold" } else { "use" }, key)
+    d.leaf("kbd", "", v.key(Key.INTERACT))
+    d.text(" ")
+    if ms.is_some() {
+        d.leaf("small", "", HudText.PICK_UP_HOLD)
+        d.text(" ")
+    }
+    d.text(text)
+    if ms is .Some(time) && lifting {
+        d.open("i", "")
+        d.style("animation-duration", "${number_text(time)}ms")
+        d.close()
+    }
+    d.close()
+}
+
+/// Lo que pasa cerca de la mira: construir, martillo, juntar, recargar y avisos.
+priv fn draw_center(mut d: Dom, v: ViewState, s: UiState) {
+    d.open_key("div", "center", 7)
+    if s.notice is .Some(notice) {
+        d.open_key("p", if notice.code == amon.protocol.ActionCode.OK { "notice done" } else { "notice" }, GIVEN | notice.key)
+        d.text(notice.text)
+        d.close()
+    }
+    if s.busy is .Some(busy) {
+        d.open_key("div", "busy", GIVEN | busy.key)
+        d.leaf("span", "", HudText.busy(busy.item))
+        d.open("i", "")
+        d.style("animation-duration", "${number_text(busy.ms)}ms")
+        d.close()
+        d.close()
+    }
+    if s.target is .Some(target) && target.tap is .Some(tap) { draw_use(mut d, v, 1, HudText.verb(tap), .None, false) }
+    if s.can_take { draw_use(mut d, v, 2, HudText.TAKE, .None, false) }
+    if s.target is .Some(target) {
+        if target.lock_menu { draw_use(mut d, v, 3, HudText.LOCK_MENU, .Some(LOCK_MENU_MS), s.lifting) }
+        if target.pick_up { draw_use(mut d, v, 4, HudText.PICK_UP, .Some(PICK_UP_MS), s.lifting) }
+    }
+    if s.hammer_target is .Some(piece) {
+        let max = amon.game.piece_max_hp(piece.piece, piece.tier)
+        d.open_key("div", "build hammer-hud", 1)
+        d.leaf("strong", "", piece_name(piece.piece))
+        if amon.game.piece_def(piece.piece).group == amon.game.PieceGroup.Structure { d.text(" · ${tier_name(piece.tier)}") }
+        d.text(" · ${HudText.hp_of(piece.hp.to_u32(), max)}")
+        d.leaf("small", "", HudText.hammer_keys(v.key(Key.PIECE), piece.hp < max))
+        d.close()
+    }
+    if s.build is .Some(build) { draw_build(mut d, v, s, build) }
+    d.close()
+}
+
+priv fn draw_build(mut d: Dom, v: ViewState, s: UiState, build: BuildHint) {
+    let .Some(costs) = amon.game.piece_cost(build.piece, amon.game.build_tier_of(build.piece)) else { return }
+    if costs.is_empty() { return }
+    // Lo que se coloca cuesta lo que se tiene en la mano: no hay nada que contar.
+    let object = amon.game.piece_def(build.piece).group == amon.game.PieceGroup.Placeable
+    let ok = build.code == amon.protocol.ActionCode.OK
+    d.open_key("div", if ok { "build ok" } else { "build bad" }, 2)
+    d.leaf("strong", "", piece_name(build.piece))
+    if !object { d.text(" ${HudText.cost(costs[0].count, item_name(costs[0].item), amon.game.count_item(s.inventory, costs[0].item))}") }
+    if s.notice.is_none() { d.leaf("p", "", if !ok { code_text(build.code) } else if object { HudText.PLACE } else { HudText.BUILD }) }
+    d.leaf("small", "", if object { HudText.place_keys(v.key(Key.ROTATE)) } else { HudText.build_keys(v.key(Key.PIECE), v.key(Key.ROTATE)) })
+    d.close()
+}
+
+/// Indicador fijo de zona reclamada y mantenimiento.
+priv fn draw_claim(mut d: Dom, claim: ClaimInfo, now: f64) {
+    if claim.state == amon.protocol.ClaimState.NONE { return }
+    let own = claim.state == amon.protocol.ClaimState.OWN
+    d.open_key("div", if !own { "claim foreign" } else if is_low_upkeep(claim, now) { "claim own low-upkeep" } else { "claim own" }, 8)
+    d.attr("role", "status")
+    d.leaf("strong", "", if own { ClaimText.OWN } else { ClaimText.FOREIGN })
+    if own { d.leaf("span", "", ClaimText.upkeep(upkeep_remaining_sec(claim, now))) }
+    d.close()
+}
+
+priv fn draw_compass(mut d: Dom, yaw: f64) {
+    let turn = (0.0 - yaw) * (180.0 / std.f64.PI) % 360.0
+    let heading = (turn + 360.0) % 360.0
+    d.open_key("div", "compass", 1)
+    d.attr("aria-hidden", "true")
+    d.open("div", "")
+    d.style("transform", "translateX(${number_text((heading + 360.0) * (0.0 - COMPASS_SCALE))}px)")
+    // Tres vueltas seguidas: el norte nunca corta.
+    for i in 0u64..72 {
+        let degrees = i * 15
+        let named = degrees % 45 == 0
+        d.open("span", if !named { "" } else if degrees % 90 == 0 { "main" } else { "half" })
+        d.style("left", "${degrees * 3}px")
+        d.text(if named { HudText.point(degrees / 45) } else { "·" })
+        d.close()
+    }
+    d.close()
+    d.close()
+}
+
+priv fn draw_feed(mut d: Dom, s: UiState) {
+    d.open_key("div", "feed", 5)
+    for f in s.feed {
+        d.open_key("p", "", f.key)
+        d.attr("title", item_name(f.item))
+        if !f.killer.is_empty() && f.killer != f.victim { d.leaf("b", "", f.killer) }
+        item_icon(mut d, if f.item == amon.protocol.ItemId.NONE { amon.protocol.ItemId.ROCK } else { f.item })
+        d.leaf("span", "", f.victim)
+        d.close()
+    }
+    d.close()
+}
+
+priv fn draw_chat(mut d: Dom, v: ViewState, s: UiState, now: f64) {
+    let open = s.panel == .Chat
+    let most: u64 = if open { 12 } else { 7 }
+    let alive: u64 = 0
+    for c in s.chat { if open || c.until > now { alive += 1 } }
+    let skip = alive.saturating_sub(most)
+    d.open_key("div", if open { "chat open" } else { "chat" }, 6)
+    // Los renglones se apagan solos aunque no llegue nada nuevo.
+    for c in s.chat {
+        if !open && c.until <= now { continue }
+        if skip > 0 {
+            skip -= 1
+            continue
+        }
+        let system = c.kind == amon.protocol.ChatKind.SYSTEM
+        d.open_key("p", if system { "system" } else { "" }, c.key)
+        d.leaf("b", "", if system { ChatText.SYSTEM } else { c.from.clone() })
+        d.text(" ${c.text}")
+        d.close()
+    }
+    if open {
+        d.open("input", "")
+        d.value(v.chat, 0)
+        d.attr("maxlength", "${amon.protocol.MAX_CHAT}")
+        d.attr("placeholder", ChatText.PLACEHOLDER)
+        d.focus(0)
+        d.on(On.INPUT, act(Act.CHAT, 0))
+        d.on(On.ENTER, act(Act.CHAT, 0))
+        d.close()
+    }
+    d.close()
+}

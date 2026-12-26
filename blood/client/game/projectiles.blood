@@ -1,0 +1,164 @@
+/// Flechas y balas en vuelo. El servidor decide a quién le pegan; acá solo se las ve. Espejo de
+/// `client/src/game/projectiles.ts`.
+namespace amon.client
+
+const STUCK_MS: f64 = 12_000.0
+/// Un proyectil propio espera a que el servidor le ponga número este tiempo.
+const ADOPT_MS: f64 = 1500.0
+/// El trazo propio sale de la mano y se junta con el real a esta distancia.
+const MERGE_DISTANCE: f64 = 14.0
+/// Nada del juego pasa de 750 m/s: más rápido, o más a la vez, es basura.
+const MAX_SPEED: f64 = 2000.0
+const MAX_FLYING: u64 = 600
+
+priv struct Flying {
+    /// Del servidor, o negativo si es propio.
+    id: i64
+    item: u8
+    state: amon.sim.ProjectileState
+    def: amon.sim.ProjectileDef
+    dir: amon.protocol.Vec3
+    born_at: f64
+    /// Hora en la que se borra una vez clavado.
+    stuck_until: Option<f64> = .None
+    hand: Option<amon.protocol.Vec3> = .None
+    adopted: bool = false
+    travelled: f64 = 0.0
+}
+
+/// Lo que hay que dibujar. El número propio pasa a u32 por el otro extremo: no se cruza con los del servidor.
+@derive(Copy, Eq)
+pub struct DrawnProjectile { pub id: u32, pub item: u8, pub at: amon.protocol.Vec3, pub vel: amon.protocol.Vec3 }
+
+pub struct Projectiles {
+    priv flying: Vec<Flying> = []
+    /// Número del servidor → número local.
+    priv alias: Map<u32, i64> = Map.new()
+    priv next_local: i64 = -1
+    /// Los que hay que dejar de dibujar: los vacía quien dibuja.
+    pub removed: Vec<u32> = []
+}
+
+/// El servidor puede nombrar el arma o la munición.
+priv fn weapon_for(item: u8) -> u8 {
+    if item == amon.protocol.ItemId.ARROW { amon.protocol.ItemId.BOW } else if item == amon.protocol.ItemId.AMMO_9MM { amon.protocol.ItemId.PISTOL_9MM } else { item }
+}
+
+priv fn length3(v: amon.protocol.Vec3) -> f64 { (v.x * v.x + v.y * v.y + v.z * v.z).sqrt() }
+
+pub fn Projectiles.count(p: Projectiles) -> u64 { p.flying.len() }
+
+/// Tiro propio: `hand` es de dónde parece salir, respecto del ojo.
+pub fn Projectiles.shoot(mut p: Projectiles, item: u8, origin: amon.protocol.Vec3, dir: amon.protocol.Vec3, hand: amon.protocol.Vec3, now: f64) {
+    let .Some(weapon) = amon.game.ranged_of(item) else { return }
+    let id = p.next_local
+    p.next_local -= 1
+    p.add(id, item, origin, amon.protocol.Vec3 { x: dir.x * weapon.speed, y: dir.y * weapon.speed, z: dir.z * weapon.speed }, .Some(hand), now)
+}
+
+/// Aviso del servidor. Si es el tiro propio que ya se dibuja, solo lo reconoce.
+pub fn Projectiles.enter(mut p: Projectiles, id: u32, raw_item: u8, pos: amon.protocol.Vec3, vel: amon.protocol.Vec3, now: f64) {
+    let item = weapon_for(raw_item)
+    let speed = length3(vel)
+    if !(speed > 0.0 && speed < MAX_SPEED) || !is_near_world(pos) || p.alias.contains(id) { return }
+    if p.alias.len() > MAX_FLYING * 4 { p.alias.clear() }
+    let mine: Option<u64> = .None
+    let closest = 0.9995
+    for i in 0..p.flying.len() {
+        if p.flying[i].id > 0 || p.flying[i].adopted || p.flying[i].item != item || now - p.flying[i].born_at > ADOPT_MS { continue }
+        // Los perdigones salen casi juntos: es el que va más derecho a donde dice el servidor.
+        let dir = p.flying[i].dir
+        let along = (dir.x * vel.x + dir.y * vel.y + dir.z * vel.z) / speed
+        if along < closest { continue }
+        closest = along
+        mine = .Some(i)
+    }
+    if mine is .Some(i) {
+        p.flying[i].adopted = true
+        p.alias.insert(id, p.flying[i].id)
+        return
+    }
+    p.alias.insert(id, id.to_i64())
+    p.add(id.to_i64(), item, pos, vel, .None, now)
+}
+
+pub fn Projectiles.leave(mut p: Projectiles, id: u32, now: f64) {
+    let .Some(local) = p.alias.remove(id) else { return }
+    for i in 0..p.flying.len() {
+        if p.flying[i].id != local { continue }
+        // Clavada en algo: se queda un rato. En el aire: pegó en un jugador o se perdió.
+        let done = if p.flying[i].stuck_until is .Some(until) { now >= until } else { true }
+        if done { p.drop_at(i) }
+        return
+    }
+}
+
+priv fn Projectiles.add(mut p: Projectiles, id: i64, item: u8, pos: amon.protocol.Vec3, vel: amon.protocol.Vec3, hand: Option<amon.protocol.Vec3>, now: f64) {
+    let .Some(weapon) = amon.game.ranged_of(item) else { return }
+    let speed = length3(vel)
+    if !(speed > 0.0) || p.flying.len() >= MAX_FLYING { return }
+    p.flying.push(Flying {
+        id, item, def: weapon.projectile, state: amon.sim.create_projectile(pos.x, pos.y, pos.z, vel.x, vel.y, vel.z),
+        dir: amon.protocol.Vec3 { x: vel.x / speed, y: vel.y / speed, z: vel.z / speed }, born_at: now, hand,
+    })
+}
+
+pub fn Projectiles.step<W: amon.sim.CollisionWorld>(mut p: Projectiles, dt: f64, mut w: W, now: f64, mut k: amon.sim.Scratch) {
+    let i: u64 = 0
+    while i < p.flying.len() {
+        if p.flying[i].stuck_until is .Some(until) {
+            if now >= until { p.drop_at(i) } else { i += 1 }
+            continue
+        }
+        let ray = amon.sim.Ray {}
+        let hit = amon.sim.RayHit {}
+        let def = p.flying[i].def
+        let state = p.flying[i].state
+        let touched = amon.sim.sweep_projectile(mut state, def, dt, mut w, mut ray, mut hit, mut k)
+        p.flying[i].travelled += length3(amon.protocol.Vec3 { x: state.x - state.px, y: state.y - state.py, z: state.z - state.pz })
+        if touched {
+            if amon.game.is_firearm(p.flying[i].item) {
+                p.drop_at(i)
+                continue
+            }
+            state.x = hit.x
+            state.y = hit.y
+            state.z = hit.z
+            state.px = hit.x
+            state.py = hit.y
+            state.pz = hit.z
+            p.flying[i].stuck_until = .Some(now + STUCK_MS)
+            p.flying[i].hand = .None
+        } else if state.age >= def.life {
+            p.drop_at(i)
+            continue
+        }
+        p.flying[i].state = state
+        i += 1
+    }
+}
+
+pub fn Projectiles.draw(p: Projectiles, alpha: f64, mut out: Vec<DrawnProjectile>) {
+    out.clear()
+    for f in p.flying {
+        let s = f.state
+        let at = amon.protocol.Vec3 { x: s.px + (s.x - s.px) * alpha, y: s.py + (s.y - s.py) * alpha, z: s.pz + (s.z - s.pz) * alpha }
+        if f.hand is .Some(hand) {
+            let k = std.f64.max(1.0 - f.travelled * alpha / MERGE_DISTANCE, 0.0)
+            at.x += hand.x * k
+            at.y += hand.y * k
+            at.z += hand.z * k
+        }
+        out.push(DrawnProjectile { id: f.id.to_u32(), item: f.item, at, vel: amon.protocol.Vec3 { x: s.vx, y: s.vy, z: s.vz } })
+    }
+}
+
+pub fn Projectiles.clear(mut p: Projectiles) {
+    while !p.flying.is_empty() { p.drop_at(p.flying.len() - 1) }
+    p.alias.clear()
+}
+
+priv fn Projectiles.drop_at(mut p: Projectiles, i: u64) {
+    p.removed.push(p.flying[i].id.to_u32())
+    let _ = p.flying.try_remove(i)
+}

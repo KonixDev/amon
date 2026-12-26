@@ -1,0 +1,398 @@
+/// Los demás jugadores: cuerpo animado, arma en la mano y nombre arriba.
+/// Espejo de `client/src/render/entities/players.ts`.
+namespace amon.entities
+
+/// Metros por segundo con los que se ve natural cada ciclo.
+const LOOPS: [str; 5] = ["idle", "walk", "run", "crouch_idle", "crouch_walk"]
+const PACE: [f64; 5] = [0.0, 1.5, 4.6, 0.0, 1.1]
+/// El mezclador promedia por peso: con esto los brazos de `aim` le ganan a los de caminar.
+const OVERRIDE: f64 = 30.0
+const NAME_RANGE: f64 = 60.0
+/// Metros hasta los que se dibuja cada nivel del cuerpo; más lejos, el último.
+const BODY_NEAR: [f64; 2] = [14.0, 42.0]
+/// Ropa de cada uno, por su número: tono de la campera y del pantalón, y si lleva mochila.
+const LOOKS: u64 = 4
+const COATS: [amon.gfx.Vec3; 4] = [
+    amon.gfx.Vec3 { x: 1.0, y: 1.0, z: 1.0 }, amon.gfx.Vec3 { x: 0.62, y: 0.70, z: 0.98 },
+    amon.gfx.Vec3 { x: 1.42, y: 0.98, z: 0.72 }, amon.gfx.Vec3 { x: 0.72, y: 0.66, z: 0.66 },
+]
+const LEGS: [amon.gfx.Vec3; 4] = [
+    amon.gfx.Vec3 { x: 1.0, y: 1.0, z: 1.0 }, amon.gfx.Vec3 { x: 1.25, y: 1.16, z: 0.98 },
+    amon.gfx.Vec3 { x: 0.72, y: 0.82, z: 1.02 }, amon.gfx.Vec3 { x: 1.05, y: 1.12, z: 0.86 },
+]
+const WOOLS: [amon.gfx.Vec3; 4] = [
+    amon.gfx.Vec3 { x: 1.0, y: 1.0, z: 1.0 }, amon.gfx.Vec3 { x: 0.95, y: 0.50, z: 0.38 },
+    amon.gfx.Vec3 { x: 0.55, y: 0.62, z: 0.72 }, amon.gfx.Vec3 { x: 0.62, y: 0.70, z: 0.50 },
+]
+const PACKS: [bool; 4] = [true, true, false, true]
+/// Un objeto que no existe: todavía no se eligió ninguno.
+const NO_ITEM: u8 = 255
+
+/// `aim` solo de la cintura para arriba: las piernas siguen caminando.
+pub fn is_upper(name: str) -> bool {
+    for start in ["spine_02", "spine_03", "neck_01", "Head", "clavicle", "upperarm", "lowerarm", "hand", "index", "middle", "ring", "pinky", "thumb"] {
+        if name.starts_with(start) { return true }
+    }
+    false
+}
+
+/// El cuerpo de todos: modelo, materiales y dónde está cada cosa.
+pub struct Rig {
+    pub loaded: amon.gfx.Loaded = amon.gfx.Loaded {}
+    parts: Vec<amon.gfx.Part> = []
+    /// De `parts`, dónde empieza cada nivel.
+    levels: Vec<u64> = []
+    /// Los del archivo, una vez por cada ropa.
+    materials: Vec<u32> = []
+    /// Lugar en `Figure.actions`, y el clip de cada una. −1 = no está.
+    clips: [i32; 10] = [-1; 10]
+    spine: Option<u64> = .None
+    /// La cadera y la primera vértebra: de costado, las piernas giran hacia donde va y el torso sigue mirando adelante.
+    hips: Option<u64> = .None
+    waist: Option<u64> = .None
+    hand: Option<u64> = .None
+    /// Cada brazo: hombro, codo y muñeca.
+    left: Vec<u64> = []
+    right: Vec<u64> = []
+    /// De la mano a la palma.
+    pub grip: amon.gfx.Mat4 = amon.gfx.Mat4 { m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
+    /// Sin archivo, un muñeco simple.
+    dummy: Vec<ModelPart> = []
+}
+const AIM: u64 = 5
+const JUMP: u64 = 6
+const DEATH: u64 = 7
+/// De la cintura para arriba: el golpe con lo que lleva en la mano y el sacudón al recibir uno.
+const SWING: u64 = 8
+const HURT: u64 = 9
+/// Segundos que dura el golpe entero, y cuánto pesa el sacudón contra lo demás.
+const SWING_TIME: f64 = 0.95
+const HURT_WEIGHT: f64 = 5.0
+
+/// Centro de la palma derecha, con el esqueleto ya resuelto.
+pub fn palm_of(f: amon.gfx.Figure, m: amon.gfx.Model, hand: u64) -> amon.gfx.Vec3 {
+    let palm = f.world[hand].position()
+    if m.node("middle_01_r") is .Some(k) { palm = palm.lerp(f.world[k].position(), 0.7) }
+    amon.gfx.vec3(palm.x, palm.y - 0.02, palm.z)
+}
+
+/// El cuerpo en la pose de apuntar.
+pub fn aim_pose(m: amon.gfx.Model) -> amon.gfx.Figure {
+    let f = amon.gfx.Figure.new(m)
+    if m.clip("aim") is .Some(clip) {
+        let _ = f.add(amon.gfx.Action { clip, playing: true })
+        f.update(m, 0.0)
+        f.solve(m)
+    }
+    f
+}
+
+/// Lo que no toca la GPU: clips, huesos y el agarre.
+pub fn Rig.prepare(mut rig: Rig) {
+    let upper: Option<amon.gfx.Clip> = .None
+    if rig.loaded.model.clip("aim") is .Some(k) { upper = .Some(rig.loaded.model.clips[k].only(rig.loaded.model, "aim_upper", { n => is_upper(n) })) }
+    if move upper is .Some(clip) { rig.loaded.model.clips.push(clip) }
+    for (name, half, slot) in [("swing", "swing_upper", SWING), ("hurt", "hurt_upper", HURT)] {
+        let .Some(k) = rig.loaded.model.clip(name) else { continue }
+        let clip = rig.loaded.model.clips[k].only(rig.loaded.model, half, { n => is_upper(n) })
+        rig.clips[slot] = rig.loaded.model.clips.len().to_i32()
+        rig.loaded.model.clips.push(clip)
+    }
+    for i in 0..5 { if rig.loaded.model.clip(LOOPS[i]) is .Some(k) { rig.clips[i] = k.to_i32() } }
+    if rig.loaded.model.clip("aim_upper") is .Some(k) { rig.clips[AIM] = k.to_i32() }
+    if rig.loaded.model.clip("jump") is .Some(k) { rig.clips[JUMP] = k.to_i32() }
+    if rig.loaded.model.clip("death") is .Some(k) { rig.clips[DEATH] = k.to_i32() }
+    rig.spine = rig.loaded.model.node("spine_03")
+    rig.hand = rig.loaded.model.node("hand_r")
+    rig.hips = rig.loaded.model.node("pelvis")
+    rig.waist = rig.loaded.model.node("spine_01")
+    rig.left = []
+    for name in ["upperarm_l", "lowerarm_l", "hand_l"] { if rig.loaded.model.node(name) is .Some(n) { rig.left.push(n) } }
+    rig.right = []
+    for name in ["upperarm_r", "lowerarm_r", "hand_r"] { if rig.loaded.model.node(name) is .Some(n) { rig.right.push(n) } }
+    // En la pose de apuntar, lo que se tiene en la mano mira derecho hacia adelante: de ahí sale el agarre.
+    if rig.hand is .Some(hand) {
+        let pose = aim_pose(rig.loaded.model)
+        rig.grip = pose.world[hand].inverse().mul(amon.gfx.Mat4.translation(palm_of(pose, rig.loaded.model, hand)))
+    }
+}
+
+pub fn Rig.make(mut rig: Rig, mut r: amon.gfx.Renderer, move loaded: Option<amon.gfx.Loaded>) needs { amon.web.Gl } {
+    match move loaded {
+        .Some(one) => rig.loaded = one
+        .None => {}
+    }
+    if rig.loaded.model.order.len() == 0 || rig.loaded.meshes.len() == 0 {
+        rig.loaded = amon.gfx.Loaded {}
+        rig.dummy = dummy_player(mut r)
+        rig.grip = shift(0.28, 1.0, -0.25)
+        return
+    }
+    rig.prepare()
+    for look in 0..LOOKS { for m in rig.loaded.materials { rig.materials.push(r.material(person_look(m, COATS[look], LEGS[look], WOOLS[look]))) } }
+    if rig.materials.len() == 0 { rig.materials.push(r.material(standard_look("jugador", 0x4a5248, 0.9, 0.0))) }
+    // Un cuerpo sin niveles es uno solo, de cerca y de lejos.
+    for lod in 0u64..3 {
+        rig.levels.push(rig.parts.len())
+        for node in 0..rig.loaded.model.nodes.len() {
+            let .Some(mesh) = rig.loaded.model.nodes[node].mesh else { continue }
+            let name = rig.loaded.model.nodes[node].name.clone()
+            if name != "LOD$lod" && (lod > 0 || name.starts_with("LOD")) { continue }
+            for primitive in 0..rig.loaded.model.meshes[mesh].primitives.len() { rig.parts.push(amon.gfx.Part { node, mesh, primitive }) }
+        }
+        if rig.parts.len() == rig.levels[rig.levels.len() - 1] { let _ = rig.levels.pop() ?? 0 }
+    }
+    rig.levels.push(rig.parts.len())
+}
+
+/// `who` = número de jugador: de ahí sale la ropa.
+pub fn Rig.material_of(rig: Rig, part: amon.gfx.Part, who: u32) -> u32 {
+    let k = rig.loaded.model.meshes[part.mesh].primitives[part.primitive].material ?? 0
+    let many = rig.loaded.materials.len()
+    rig.materials[if k < many { (who.to_u64() % LOOKS) * many + k } else { 0 }]
+}
+/// La mochila no la llevan todos.
+priv fn Rig.wears(rig: Rig, part: amon.gfx.Part, who: u32) -> bool {
+    if PACKS[who.to_u64() % LOOKS] { return true }
+    let k = rig.loaded.model.meshes[part.mesh].primitives[part.primitive].material ?? 0
+    k >= rig.loaded.materials.len() || rig.loaded.materials[k].name != "canvas"
+}
+
+pub struct Player {
+    pub id: u32
+    pub name: str
+    pub view: PlayerView
+    /// Sin nodos mientras no hay modelo.
+    pub figure: amon.gfx.Figure
+    label: u32 = 0
+    last_x: f64
+    last_z: f64
+    pub speed: f64 = 0.0
+    dead: bool = false
+    kick: f64 = 0.0
+    /// Recién le pegaron: lo pone `Entities.impact`.
+    hurt: bool = false
+    /// Cuánto giran las piernas hacia donde va, en radianes.
+    side: f64 = 0.0
+    airborne: f64 = 0.0
+    /// Cómo queda el cuerpo si muere acá: lo pone `Entities.set_slope`.
+    pub lying: amon.gfx.Quat = amon.gfx.Quat {}
+}
+
+pub fn Player.new(id: u32, name: str, view: PlayerView) -> Player { Player { id, name: name.clone(), view, figure: amon.gfx.Figure.empty(), last_x: view.x, last_z: view.z } }
+
+/// Un cuerpo nuevo, con cada ciclo empezado en un punto al azar.
+pub fn Rig.figure(rig: Rig, mut dice: Dice) -> amon.gfx.Figure {
+    let f = amon.gfx.Figure.new(rig.loaded.model)
+    for i in 0..10 {
+        let known = rig.clips[i] >= 0
+        let clip = if known { rig.clips[i].to_u64() } else { 0 }
+        let once = i == JUMP || i >= DEATH
+        let action = amon.gfx.Action { clip, weight: if i == 0 || i == JUMP || i == DEATH { 1.0 } else { 0.0 }, playing: known && !once, once, clamp: once }
+        if known && i < 5 { action.time = dice.roll() * rig.loaded.model.clips[clip].duration }
+        let _ = f.add(action)
+    }
+    f
+}
+
+pub fn Player.has(p: Player, flag: u8) -> bool { (p.view.flags & flag) != 0 }
+
+/// Avanza la animación y deja el esqueleto resuelto.
+pub fn Player.step(mut p: Player, rig: Rig, dt: f64) {
+    if dt <= 0.0 { return }
+    let dx = p.view.x - p.last_x
+    let dz = p.view.z - p.last_z
+    p.last_x = p.view.x
+    p.last_z = p.view.z
+    let moved = dx.hypot(dz)
+    p.speed += ((moved / dt).min(8.0) - p.speed) * (1.0 - (-dt / 0.08).exp())
+    // Para atrás, el ciclo va al revés.
+    let forward = -p.view.yaw.sin() * dx - p.view.yaw.cos() * dz
+    let direction = if forward < -0.3 * moved { -1.0 } else { 1.0 }
+    let dead = p.has(amon.protocol.PlayerFlag.DEAD)
+    let died = dead != p.dead
+    p.dead = dead
+    p.airborne = if p.has(amon.protocol.PlayerFlag.GROUNDED) || p.has(amon.protocol.PlayerFlag.IN_WATER) { 0.0 } else { p.airborne + dt }
+    // Un escalón no es un salto.
+    let jumping = !dead && p.airborne > 0.1
+    let moving = p.speed > 0.35
+    let wanted: u64 = if p.has(amon.protocol.PlayerFlag.CROUCHING) { if moving { 4 } else { 3 } } else if !moving { 0 } else if p.speed > 4.0 { 2 } else { 1 }
+    let blend = 1.0 - (-dt / 0.09).exp()
+    let armed = amon.game.ranged_of(p.view.item).is_some()
+    let tool = !armed && rig.clips[SWING] >= 0
+    let struck = tool && p.kick >= 1.0
+    let hurt = p.hurt && !dead
+    p.hurt = false
+    p.kick = (p.kick - dt * 3.2).max(0.0)
+    // De costado: las piernas miran hacia donde va, hasta 60 grados; para atrás, el ciclo va al revés.
+    let across = (p.view.yaw.cos() * dx - p.view.yaw.sin() * dz) * direction
+    let aside = if moving && moved > 1e-5 && !dead { -(across.atan2((forward * direction).max(moved * 0.2))).max(-1.05).min(1.05) } else { 0.0 }
+    p.side += (aside - p.side) * (1.0 - (-dt / 0.14).exp())
+    let aiming = p.has(amon.protocol.PlayerFlag.AIMING)
+    let raise = if dead { 0.0 } else if aiming { OVERRIDE } else if armed { 6.0 } else if p.kick > 0.0 && !tool { OVERRIDE } else { 0.0 }
+    let swing = if armed { p.kick * 0.12 } else if tool { 0.0 } else { -(p.kick * std.f64.PI).sin() * 0.7 }
+    let turn = p.view.pitch * 0.7 + swing
+    let speed = p.speed
+    if p.figure.actions.len() > 0 { pose(mut p.figure, rig, dt, Pose { dead, died, jumping, wanted, blend, raise, speed, direction, turn, struck, hurt, side: p.side }) }
+    if !dead && p.figure.actions.len() > 0 { if armed && support_of(p.view.item) is .Some(g) { reach(mut p.figure, rig, amon.gfx.vec3(g.x, g.y, g.z)) } }
+}
+
+@derive(Copy)
+priv struct Pose { dead: bool, died: bool, jumping: bool, wanted: u64, blend: f64, raise: f64, speed: f64, direction: f64, turn: f64, struck: bool, hurt: bool, side: f64 }
+
+priv fn pose(mut f: amon.gfx.Figure, rig: Rig, dt: f64, p: Pose) {
+    if p.died && rig.clips[DEATH] >= 0 {
+        if p.dead {
+            f.actions[DEATH].restart()
+            f.actions[DEATH].weight = 1.0
+        } else { f.actions[DEATH].stop() }
+    }
+    for i in 0..5 {
+        let target = if !p.dead && !p.jumping && i == p.wanted { 1.0 } else { 0.0 }
+        f.actions[i].weight += (target - f.actions[i].weight) * p.blend
+        if PACE[i] > 0.0 { f.actions[i].speed = p.direction * (p.speed / PACE[i]).max(0.5) }
+    }
+    if rig.clips[JUMP] >= 0 {
+        if p.jumping && !f.actions[JUMP].running() && f.actions[JUMP].weight < 0.05 {
+            f.actions[JUMP].restart()
+            f.actions[JUMP].weight = 0.06
+        }
+        f.actions[JUMP].weight += (if p.jumping { 1.0 } else { 0.0 } - f.actions[JUMP].weight) * p.blend
+    }
+    f.actions[AIM].weight += (p.raise - f.actions[AIM].weight) * p.blend
+    for (slot, fresh, most) in [(SWING, p.struck, OVERRIDE), (HURT, p.hurt, HURT_WEIGHT)] {
+        if rig.clips[slot] < 0 { continue }
+        if fresh {
+            f.actions[slot].restart()
+            if slot == SWING { f.actions[slot].speed = (rig.loaded.model.clips[rig.clips[slot].to_u64()].duration / SWING_TIME).max(1.0) }
+        }
+        let target = if f.actions[slot].running() && !p.dead { most } else { 0.0 }
+        f.actions[slot].weight += (target - f.actions[slot].weight) * p.blend
+        if target == 0.0 && f.actions[slot].weight < 0.02 { f.actions[slot].stop() }
+    }
+    f.update(rig.loaded.model, dt)
+    if rig.hips is .Some(hips) && rig.waist is .Some(waist) && p.side.abs() > 0.02 {
+        twist(mut f, rig, hips, p.side)
+        twist(mut f, rig, waist, -p.side * 0.85)
+    }
+    if rig.spine is .Some(spine) && !p.dead {
+        // El torso acompaña la mirada y el golpe, alrededor del eje de los hombros.
+        let around = amon.gfx.Quat {}
+        let up = rig.loaded.model.nodes[spine].parent
+        while up is .Some(n) {
+            around = f.local[n].rotation.mul(around)
+            up = rig.loaded.model.nodes[n].parent
+        }
+        let right = amon.gfx.vec3(1.0, 0.0, 0.0).rotate(around.invert())
+        f.local[spine].rotation = amon.gfx.Quat.from_axis_angle(right, p.turn).mul(f.local[spine].rotation)
+    }
+    f.solve(rig.loaded.model)
+}
+
+/// Gira un hueso alrededor de la vertical del cuerpo, con todo lo que cuelga de él.
+priv fn twist(mut f: amon.gfx.Figure, rig: Rig, node: u64, angle: f64) {
+    let above = amon.gfx.Quat {}
+    let up = rig.loaded.model.nodes[node].parent
+    while up is .Some(n) {
+        above = f.local[n].rotation.mul(above)
+        up = rig.loaded.model.nodes[n].parent
+    }
+    let axis = amon.gfx.vec3(0.0, 1.0, 0.0).rotate(above.invert())
+    f.local[node].rotation = amon.gfx.Quat.from_axis_angle(axis, angle).mul(f.local[node].rotation).normalize()
+}
+
+/// Gira un hueso (y lo que cuelga de él) para que lo que apuntaba a `from` apunte a `to`, en los ejes del cuerpo.
+priv fn aim_bone(mut f: amon.gfx.Figure, rig: Rig, node: u64, from: amon.gfx.Vec3, to: amon.gfx.Vec3, share: f64) {
+    let .Some(parent) = rig.loaded.model.nodes[node].parent else { return }
+    let above = f.world[parent].decompose().rotation
+    let turn = amon.gfx.Quat {}.slerp(amon.gfx.Quat.from_unit_vectors(from.normalize(), to.normalize()), share)
+    f.local[node].rotation = above.invert().mul(turn).mul(above).mul(f.local[node].rotation).normalize()
+    f.solve(rig.loaded.model)
+}
+
+/// Lleva una muñeca a `target` doblando el codo hacia `side`; la mano no cambia de giro.
+priv fn bend_arm(mut f: amon.gfx.Figure, rig: Rig, arm: Vec<u64>, target: amon.gfx.Vec3, side: amon.gfx.Vec3, share: f64) {
+    let held = f.world[arm[2]].decompose().rotation
+    let shoulder = f.world[arm[0]].position()
+    let elbow = f.world[arm[1]].position()
+    let upper = elbow.distance(shoulder)
+    let lower = f.world[arm[2]].position().distance(elbow)
+    let way = target.sub(shoulder)
+    let far = way.length().max(0.05).min((upper + lower) * 0.985)
+    let along = way.normalize()
+    let out = side.add_scaled(along, -side.dot(along)).normalize()
+    let x = (upper * upper - lower * lower + far * far) / (2.0 * far)
+    let bend = shoulder.add_scaled(along, x).add_scaled(out, (upper * upper - x * x).max(0.0).sqrt())
+    aim_bone(mut f, rig, arm[0], elbow.sub(shoulder), bend.sub(shoulder), share)
+    let joint = f.world[arm[1]].position()
+    aim_bone(mut f, rig, arm[1], f.world[arm[2]].position().sub(joint), shoulder.add_scaled(along, far).sub(joint), share)
+    f.local[arm[2]].rotation = f.world[arm[1]].decompose().rotation.invert().mul(held).normalize()
+    f.solve(rig.loaded.model)
+}
+
+/// Las armas largas van al hombro y con las dos manos: la derecha se acerca y la izquierda alcanza el guardamanos.
+/// `spot` = dónde, desde la empuñadura.
+priv fn reach(mut f: amon.gfx.Figure, rig: Rig, spot: amon.gfx.Vec3) {
+    if rig.left.len() != 3 || rig.right.len() != 3 { return }
+    let share = ((f.actions[AIM].weight - 1.0) / 4.0).max(0.0).min(1.0)
+    if share == 0.0 { return }
+    let close = f.world[rig.right[0]].position().lerp(f.world[rig.right[2]].position(), 0.50)
+    bend_arm(mut f, rig, rig.right, close, amon.gfx.vec3(0.55, -1.0, 0.0), share)
+    let target = f.world[rig.right[2]].mul(rig.grip).point(spot)
+    // El centro de la palma está a unos centímetros de la muñeca, y va por abajo.
+    target = target.add_scaled(f.world[rig.left[0]].position().sub(target).normalize(), 0.075).add_scaled(amon.gfx.vec3(0.0, -1.0, 0.0), 0.035)
+    bend_arm(mut f, rig, rig.left, target, amon.gfx.vec3(-0.35, -1.0, 0.0), share)
+}
+
+/// `held` = lo que lleva en la mano, con el detalle de lejos.
+pub fn Player.draw(p: Player, mut r: amon.gfx.Renderer, rig: Rig, look: EffectLook, held: Vec<ModelPart>) needs { amon.web.Gl } {
+    let v = p.view
+    let feet = amon.gfx.vec3(v.x, v.y, v.z)
+    let place = amon.gfx.Mat4.at(feet, v.yaw)
+    if p.dead { place = amon.gfx.Mat4.compose(feet, p.lying.mul(amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 1.0, 0.0), v.yaw)), ONE) }
+    // El cuerpo se deforma: su caja quieta no sirve para descartarlo. Ésta lo envuelve parado, saltando y acostado.
+    let seen = r.frustum.sphere(amon.gfx.Sphere { center: amon.gfx.vec3(v.x, v.y + 1.0, v.z), radius: 2.6 })
+    let grip = place
+    if p.figure.actions.len() > 0 {
+        let far = feet.distance(r.camera.position)
+        let wanted: u64 = if far < BODY_NEAR[0] { 0 } else if far < BODY_NEAR[1] { 1 } else { 2 }
+        let last = rig.levels.len() - 2
+        let level = if wanted < last { wanted } else { last }
+        // Todo el cuerpo comparte esqueleto: los huesos se mandan una vez.
+        let posed: i32 = -1
+        let posed_skin: u64 = 0
+        for k in rig.levels[level]..rig.levels[level + 1] {
+            let part = rig.parts[k]
+            if !rig.wears(part, p.id) { continue }
+            let bones: i32 = -1
+            let matrix = place
+            if rig.loaded.model.nodes[part.node].skin is .Some(skin) {
+                if posed < 0 || posed_skin != skin {
+                    posed = r.bones(p.figure, rig.loaded.model, skin)
+                    posed_skin = skin
+                }
+                bones = posed
+                if bones < 0 { continue }
+            } else { matrix = place.mul(p.figure.world[part.node]) }
+            r.push(amon.gfx.Draw { mesh: rig.loaded.meshes[part.mesh][part.primitive], material: rig.material_of(part, p.id), matrix, bones, visible: seen, cast: amon.gfx.CAST_ALL, cull: false })
+        }
+        if rig.hand is .Some(hand) { grip = place.mul(p.figure.world[hand]).mul(rig.grip) }
+    } else {
+        // Sin animaciones, el muñeco se acuesta.
+        let body = if p.dead { place.mul(amon.gfx.Mat4.compose(amon.gfx.vec3(0.0, 0.0, 0.0), amon.gfx.Quat.from_euler_xyz(-std.f64.PI / 2.0, 0.0, 0.0), amon.gfx.vec3(1.0, 1.0, 1.0))) } else { place }
+        for part in rig.dummy { r.push(amon.gfx.Draw { mesh: part.mesh, material: part.material, matrix: body.mul(part.place), cast: amon.gfx.CAST_ALL }) }
+        grip = body.mul(rig.grip)
+    }
+    if p.dead { return }
+    for part in held { r.push(amon.gfx.Draw { mesh: part.mesh, material: part.material, matrix: grip.mul(part.place), cast: amon.gfx.CAST_ALL }) }
+    if p.label == 0 || feet.distance(r.camera.position) >= NAME_RANGE { return }
+    let above = amon.gfx.vec3(v.x, v.y + if p.has(amon.protocol.PlayerFlag.CROUCHING) { 1.55 } else { 2.05 }, v.z)
+    r.push(amon.gfx.Draw { mesh: look.quad, material: look.label, map: p.label, matrix: amon.gfx.Mat4.compose(above, amon.gfx.Quat {}, amon.gfx.vec3(1.6, 0.25, 1.0)), cull: false, receive: false })
+}
+
+/// Nombre dibujado en una textura: es texto ajeno y así nunca se interpreta.
+pub fn Player.write_name(mut p: Player, mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
+    p.label = r.texture(amon.gfx.TextureSpec { width: 512, height: 80, format: .Srgb8, mipmaps: true })
+    r.write_text(p.label, 42, p.name)
+    r.mipmaps(p.label)
+}

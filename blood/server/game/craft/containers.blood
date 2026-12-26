@@ -1,0 +1,221 @@
+/// Usar lo colocado: abrir, mover cosas, prender, levantar. Y lo que hacen solas las máquinas y las cajas de
+/// chatarra. Espejo de `containers.ts`.
+namespace amon.server
+
+/// Más lejos que esto se cierra. Es un poco más que para abrir: en el borde no parpadea.
+const CLOSE_RANGE: f64 = 3.5
+
+priv fn is_station(piece: u8) -> bool {
+    piece == amon.protocol.PieceKind.CAMPFIRE || piece == amon.protocol.PieceKind.FURNACE || piece == amon.protocol.PieceKind.RECYCLER
+}
+
+/// Lo que un jugador puso y puede volver a levantar.
+priv fn can_pick_up(piece: u8) -> bool {
+    amon.game.piece_def(piece).group == .Placeable && piece != amon.protocol.PieceKind.HOMEMADE_BOMB && piece != amon.protocol.PieceKind.EXPLOSIVE_CHARGE
+}
+
+priv fn takes_lock(piece: u8) -> bool {
+    piece == amon.protocol.PieceKind.DOOR || piece == amon.protocol.PieceKind.SMALL_BOX
+        || piece == amon.protocol.PieceKind.LARGE_BOX || piece == amon.protocol.PieceKind.TOOL_CUPBOARD
+}
+
+priv fn supports_action(p: SavedPiece, action: u8) -> bool {
+    let kind = p.piece.piece
+    match action {
+        amon.protocol.UseAction.TOGGLE => kind == amon.protocol.PieceKind.DOOR || kind == amon.protocol.PieceKind.LANTERN || is_station(kind)
+        amon.protocol.UseAction.OPEN => p.items.is_some()
+        amon.protocol.UseAction.AUTHORIZE => kind == amon.protocol.PieceKind.TOOL_CUPBOARD
+        amon.protocol.UseAction.CLEAR_AUTHORIZED => kind == amon.protocol.PieceKind.TOOL_CUPBOARD
+        amon.protocol.UseAction.ADD_LOCK => takes_lock(kind)
+        amon.protocol.UseAction.SET_CODE => takes_lock(kind)
+        amon.protocol.UseAction.ENTER_CODE => takes_lock(kind)
+        amon.protocol.UseAction.LOCK => takes_lock(kind)
+        amon.protocol.UseAction.UNLOCK => takes_lock(kind)
+        amon.protocol.UseAction.PICK_UP => can_pick_up(kind)
+        _ => false
+    }
+}
+
+/// Mensaje `Use` entero, incluidas las acciones de armario y cerradura (que resuelve `build/`).
+pub fn use_piece(mut g: Core, player: u32, piece: u32, action: u8, code: str) -> u8 {
+    let .Some(j) = g.pieces.at(piece) else { return amon.protocol.ActionCode.INVALID }
+    if g.players.at(player).is_none() || !supports_action(g.pieces.rows[j], action) { return amon.protocol.ActionCode.INVALID }
+    let reached = reach(mut g, player, piece, amon.game.INTERACT_RANGE)
+    if reached != amon.protocol.ActionCode.OK { return reached }
+    match action {
+        amon.protocol.UseAction.TOGGLE => toggle_piece(mut g, player, piece)
+        amon.protocol.UseAction.OPEN => open_piece(mut g, player, piece)
+        amon.protocol.UseAction.AUTHORIZE => authorize(mut g, player, piece)
+        amon.protocol.UseAction.CLEAR_AUTHORIZED => clear_authorized(mut g, player, piece)
+        amon.protocol.UseAction.ADD_LOCK => add_lock(mut g, player, piece)
+        amon.protocol.UseAction.SET_CODE => set_code(mut g, player, piece, code)
+        amon.protocol.UseAction.ENTER_CODE => enter_code(mut g, player, piece, code)
+        amon.protocol.UseAction.LOCK => lock_piece(mut g, player, piece)
+        amon.protocol.UseAction.UNLOCK => unlock_piece(mut g, player, piece)
+        amon.protocol.UseAction.PICK_UP => pick_up(mut g, player, piece)
+        _ => amon.protocol.ActionCode.INVALID
+    }
+}
+
+priv fn piece_is_on(p: SavedPiece) -> bool { (p.piece.state & amon.protocol.PieceState.ON) != 0 }
+
+/// Un segundo de máquina. Devuelve si sigue encendida.
+priv fn run_machine(piece: u8, mut slots: Vec<amon.protocol.InventorySlot>, elapsed_ms: f64) -> bool {
+    if piece == amon.protocol.PieceKind.RECYCLER { amon.game.step_recycler(mut slots, true, elapsed_ms) } else { amon.game.step_oven(piece, mut slots, true, elapsed_ms) }
+}
+
+priv fn toggle_piece(mut g: Core, player: u32, piece: u32) -> u8 {
+    let .Some(j) = g.pieces.at(piece) else { return amon.protocol.ActionCode.INVALID }
+    if is_locked_for(g.pieces.rows[j], player) { return amon.protocol.ActionCode.LOCKED }
+    let kind = g.pieces.rows[j].piece.piece
+    if kind == amon.protocol.PieceKind.DOOR {
+        g.pieces.rows[j].piece.state ^= amon.protocol.PieceState.OPEN
+        g.update_piece(piece)
+        return amon.protocol.ActionCode.OK
+    }
+    let on = piece_is_on(g.pieces.rows[j])
+    if is_station(kind) {
+        // Sin nada que quemar o reciclar no prende.
+        if !on {
+            let slots = g.pieces.rows[j].items.clone() ?? []
+            if !run_machine(kind, mut slots, 0.0) { return amon.protocol.ActionCode.NO_RESOURCES }
+        }
+    } else if kind != amon.protocol.PieceKind.LANTERN { return amon.protocol.ActionCode.INVALID }
+    set_piece_on(mut g, piece, !on)
+    amon.protocol.ActionCode.OK
+}
+
+priv fn set_piece_on(mut g: Core, piece: u32, on: bool) {
+    let .Some(j) = g.pieces.at(piece) else { return }
+    let state = g.pieces.rows[j].piece.state
+    if on {
+        g.pieces.rows[j].piece.state = state | amon.protocol.PieceState.ON
+        g.pieces.rows[j].extra.lit_at = .Some(g.world_ms)
+        g.pieces.rows[j].extra.ran_ms = .Some(0.0)
+    } else {
+        g.pieces.rows[j].piece.state = state & (255 ^ amon.protocol.PieceState.ON)
+        g.pieces.rows[j].extra.lit_at = .None
+        g.pieces.rows[j].extra.ran_ms = .None
+    }
+    g.update_piece(piece)
+}
+
+priv fn open_piece(mut g: Core, player: u32, piece: u32) -> u8 {
+    let .Some(j) = g.pieces.at(piece) else { return amon.protocol.ActionCode.INVALID }
+    if g.pieces.rows[j].items.is_none() { return amon.protocol.ActionCode.INVALID }
+    if is_locked_for(g.pieces.rows[j], player) { return amon.protocol.ActionCode.LOCKED }
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    g.players.rows[i].open = piece
+    g.notify(player, Notice.CONTAINER)
+    amon.protocol.ActionCode.OK
+}
+
+/// Vuelve al inventario tal como se fabricó (y la cerradura si tenía). Autorizados en la zona; sin zona, quien lo puso.
+priv fn pick_up(mut g: Core, player: u32, piece: u32) -> u8 {
+    let .Some(j) = g.pieces.at(piece) else { return amon.protocol.ActionCode.INVALID }
+    let p = g.pieces.rows[j].piece
+    if !can_pick_up(p.piece) { return amon.protocol.ActionCode.INVALID }
+    let .Some(cost) = amon.game.piece_price(p.piece, amon.game.build_tier_of(p.piece)) else { return amon.protocol.ActionCode.INVALID }
+    if is_locked_for(g.pieces.rows[j], player) { return amon.protocol.ActionCode.LOCKED }
+    let claim = claim_state_at(g, p.pos, player).state
+    if claim == amon.protocol.ClaimState.FOREIGN || (claim == amon.protocol.ClaimState.NONE && p.owner != player) { return amon.protocol.ActionCode.NOT_AUTHORIZED }
+    if g.pieces.rows[j].items is .Some(items) && !amon.game.is_empty(items) { return amon.protocol.ActionCode.NOT_EMPTY }
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    let back: Vec<amon.game.Cost> = [cost]
+    if (p.state & amon.protocol.PieceState.HAS_LOCK) != 0 { back.push(amon.game.Cost { item: amon.protocol.ItemId.CODE_LOCK, count: 1 }) }
+    let inventory = g.players.rows[i].inventory.clone()
+    if !amon.game.add_all(mut inventory, back).is_empty() { return amon.protocol.ActionCode.NO_SPACE }
+    g.players.rows[i].inventory = move inventory
+    g.notify(player, Notice.INVENTORY)
+    g.remove_piece(piece)
+    if p.piece == amon.protocol.PieceKind.TOOL_CUPBOARD { sync_all_claims(mut g) }
+    amon.protocol.ActionCode.OK
+}
+
+pub fn transfer_item(mut g: Core, player: u32, req: amon.game.TransferRequest) -> u8 {
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    let piece = g.players.rows[i].open
+    let .Some(j) = g.pieces.at(piece) else { return amon.protocol.ActionCode.INVALID }
+    if g.pieces.rows[j].items.is_none() { return amon.protocol.ActionCode.INVALID }
+    // Se pudo haber alejado en este mismo paso.
+    if !(distance_to(g, player, piece) <= CLOSE_RANGE) { return amon.protocol.ActionCode.TOO_FAR }
+    let kind = g.pieces.rows[j].piece.piece
+    let items = std.mem.replace(mut g.pieces.rows[j].items, .None) ?? []
+    let moved = amon.game.apply_transfer(mut g.players.rows[i].inventory, mut items, kind, req)
+    let emptied = amon.game.is_empty(items)
+    g.pieces.rows[j].items = .Some(move items)
+    if !moved { return amon.protocol.ActionCode.INVALID }
+    if kind == amon.protocol.PieceKind.SCRAP_CRATE && emptied { g.pieces.rows[j].extra.refill_at = .Some(g.world_ms + amon.game.SCRAP_CRATE_REFILL_MS) }
+    let own = amon.protocol.Side.OWN
+    let container = amon.protocol.Side.CONTAINER
+    if req.from_side == own || req.to_side == own { g.notify(player, Notice.INVENTORY) }
+    if req.from_side == container || req.to_side == container { g.items_changed(piece) }
+    if kind == amon.protocol.PieceKind.TOOL_CUPBOARD {
+        settle_unpaid_upkeep(mut g, piece)
+        sync_all_claims(mut g)
+    }
+    amon.protocol.ActionCode.OK
+}
+
+pub fn close_if_far(mut g: Core, player: u32) {
+    let .Some(i) = g.players.at(player) else { return }
+    let piece = g.players.rows[i].open
+    if piece == 0 { return }
+    if g.pieces.at(piece).is_none() || !(distance_to(g, player, piece) <= CLOSE_RANGE) { g.close_container(player) }
+}
+
+pub fn container_message(g: Core, player: u32) -> Option<amon.protocol.ServerMessage> {
+    let .Some(i) = g.players.at(player) else { return .None }
+    let .Some(j) = g.pieces.at(g.players.rows[i].open) else { return .None }
+    let p: view SavedPiece = g.pieces.rows[j]
+    let .Some(slots) = p.items.clone() else { return .None }
+    .Some(amon.protocol.ServerMessage.Container { piece_id: p.piece.id, piece: p.piece.piece, on: piece_is_on(p), slots })
+}
+
+/// Cada máquina cuenta sus segundos desde que se prendió, así que no caen todas en el mismo paso. Si el
+/// servidor se atrasó, se pone al día de a un segundo por paso.
+pub fn step_machines(mut g: Core) {
+    // De atrás para adelante: la que se apaga sale de `lit` y su lugar lo ocupa la última, que ya pasó.
+    let k = g.lit.len()
+    while k > 0 {
+        k -= 1
+        if k >= g.lit.len() { continue }
+        let id = g.lit.items_view()[k]
+        let .Some(j) = g.pieces.at(id) else { continue }
+        let lit_at = g.pieces.rows[j].extra.lit_at ?? g.world_ms
+        let elapsed = (g.pieces.rows[j].extra.ran_ms ?? 0.0) + amon.game.MACHINE_STEP_MS
+        // El margen absorbe el error de sumar pasos de 33,3 ms.
+        if g.world_ms - lit_at < elapsed - 0.01 { continue }
+        let kind = g.pieces.rows[j].piece.piece
+        let slots = std.mem.replace(mut g.pieces.rows[j].items, .None) ?? []
+        let before = slots.clone()
+        let on = run_machine(kind, mut slots, elapsed)
+        let changed = slots != before
+        g.pieces.rows[j].items = .Some(move slots)
+        g.pieces.rows[j].extra.lit_at = .Some(lit_at)
+        g.pieces.rows[j].extra.ran_ms = .Some(elapsed)
+        g.dirty_pieces.change(id)
+        if changed { g.items_changed(id) }
+        if !on { set_piece_on(mut g, id, false) }
+    }
+}
+
+/// Una vez por segundo: las que se vaciaron hace rato y no tienen a nadie cerca.
+pub fn refill_crates(mut g: Core) {
+    for k in 0..g.crates.len() {
+        if k >= g.crates.len() { return }
+        let id = g.crates.items_view()[k]
+        let .Some(j) = g.pieces.at(id) else { continue }
+        let .Some(at) = g.pieces.rows[j].extra.refill_at else { continue }
+        if g.world_ms < at { continue }
+        let pos = g.pieces.rows[j].piece.pos
+        let watched = false
+        for p in g.players.rows {
+            if within(p.state.x, p.state.z, pos.x, pos.z, amon.game.SCRAP_CRATE_CLEAR_RANGE) { watched = true }
+        }
+        if watched { continue }
+        g.pieces.rows[j].extra.refill_at = .None
+        g.pieces.rows[j].items = .Some(amon.game.fill_scrap_crate(mut g.random))
+        g.items_changed(id)
+    }
+}

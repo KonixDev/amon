@@ -1,0 +1,66 @@
+# `amon.ui`
+
+Estado → árbol de elementos. No conoce el puente ni la red: el cliente llena un `UiState`, la interfaz arma el árbol y, cuando la persona toca algo, deja una lista de `UiCommand` que ejecuta el cliente.
+
+## Cómo se usa
+```blood
+let u = amon.ui.Ui.new(amon.ui.Boot { name, host, served, desktop, secure })   // en amon_init
+let s = amon.ui.UiState.new()
+
+// En cada cuadro, y también al final de `amon_key`, `amon_ui_event`, `amon_fetched` y `amon_socket_message`:
+u.update(s, now)
+for command in u.take_commands() { … }                                         // cambian `s`, mandan mensajes
+if u.draw(s, now) { amon.web.Host.dom_apply(u.tree()) }                        // solo si el árbol cambió
+```
+- `Boot`: `name` y `host` salen de `localStorage` (`NAME_KEY`, `HOST_KEY`); `desktop` y `secure`, de `Host.page_flags()`.
+- **No esperar al próximo cuadro después de una tecla o un evento.** Quien aprieta T y escribe rápido pierde las primeras letras si el campo todavía no está. Dibujar de más no cuesta: sin cambios no se cruza a JavaScript, y arma el HUD en 8 µs y el inventario en 30.
+- `amon_key`: primero `if u.key(s, code, repeat) { … }`. Si devuelve `true` (la Q con el plano o el martillo abierto, y la H, que cambia de manos) el juego no la ve. El resto, Escape incluido, es del cliente.
+- `amon_ui_event(handler, kind, value, x, y)`: tal cual a `u.event(s, handler, kind, value, x, y, now)`.
+- `now` es siempre `Host.now()` o el de `amon_frame`: los `until`, `at`, `queue_at` y `beds_at` van en esa hora.
+
+## `UiState`
+El de `client/src/game/state.ts`, campo por campo, más lo que las vistas le pedían a `GameSession`:
+
+| Campo | De dónde sale |
+|---|---|
+| `stash` | contenedor abierto, cola, aprendidos, mesa cercana y bolsas de dormir (`Stash`) |
+| `claim` | último mensaje `Claim` y cuándo llegó |
+| `piece` | pieza elegida en el plano |
+| `yaw` | hacia dónde se mira: gira la brújula |
+| `at` | dónde está parado; al morir la interfaz guarda ese lugar para medir a las bolsas |
+
+`DeathInfo.own` es `self`. `inventory` tiene siempre 30 casillas. Las `key` de avisos, golpes y renglones no se repiten y van de 1 a 2²⁸. Los vencidos (`until`) los saca el cliente, salvo los del chat.
+
+## `UiCommand`
+| Comando | Qué hace el cliente |
+|---|---|
+| `Enter` | guarda `name` (y `host`, si no es `own`), busca la identidad por `host` o por `OWN_GAME` y se conecta a `socket_url(host, secure)` |
+| `SetError` | escribe `UiState.error` |
+| `FetchInfo { seq, url }` | `Host.fetch`; la respuesta, a `u.info_arrived(seq, ok, datos)` |
+| `AskStatus` | `Host.desktop(id, DESKTOP_STATUS, "")`; a `u.status_arrived(datos)` |
+| `StartHost { json }` | `Host.desktop(id, DESKTOP_HOST, json)`; a `u.host_arrived(datos)` (vacío si `ok` = 0) |
+| `Leave` | cierra la partida, `DESKTOP_STOP` y, cuando contesta, `Host.reload_page` |
+| `Resume` | toma el mouse, salvo con `scripted` |
+| `ClosePanel` | cierra el panel y toma el mouse |
+| `SendCode`, `AskCode`, `SetPiece`, `Respawn`, `RespawnAt` | como los métodos de `GameSession` con ese nombre |
+| `Use { piece_id, action }` | mensaje `Use` sin código (`Stash.use`) |
+| `SetOption { id, value }`, `BindKey { which, code }`, `ResetOptions { tab }` | cambia `u.view.options`, lo aplica (`client/options.blood`) y guarda `Options.to_text()` en `OPTIONS_KEY` |
+| `Move`, `Transfer`, `Drop`, `Craft`, `CancelCraft`, `Learn`, `Upgrade`, `Repair`, `Demolish`, `Chat` | el mensaje de ese nombre. Ya vienen revisados |
+
+Para `__amon.test.transfer`: `plan_transfer(s, pedido)`. También sirven al cliente `target_of`, `UseLabel.action`, `PICK_UP_MS`, `LOCK_MENU_MS`, `action_notice`, `busy_after_hurt`, `upkeep_remaining_sec` y `PLAN_PIECES`.
+
+## Opciones
+`options.blood`: un número por ajuste (`Opt`) y un `KeyboardEvent.code` por acción (`Key`), siempre dentro de su rango. Son de la persona y no de la partida: están en `u.view.options`, no en `UiState`. Se abre desde la entrada y desde la pausa (`is_paused`); mientras se ve, `Ui.key` se queda con todas las teclas. Un ajuste nuevo: `Opt`, `OPTION_NAMES`, `range_of`, su texto en `OPTION_LABELS` y dónde se dibuja en `draw_options`; si es gráfico, también `settings_from` y `put_settings` del cliente.
+
+## `amon_query`
+Lo que pide `web/puente/pruebas.ts`, con los argumentos como lista JSON. Contestan: `stats`, `net`, `marks`, `player`, `state`, `props [radio]`. Órdenes, sin respuesta: `press [botones, ms]`, `click`, `release` y `look`, `select`, `reload`, `interact`, `piece`, `move`, `craft`, `cancelCraft`, `learn`, `open`, `toggle`, `upgrade`, `repair`, `demolish`, `authorize`, `lock`, `unlock`, `transfer`, `place`, `drop`, `chat`, `respawn`, con los argumentos de `docs/CONTRATOS.md` §8.
+
+## Vistas nuevas
+Todo pasa por `Dom` (`dom.blood`). Lo que aparece y desaparece al lado de otro elemento de la misma etiqueta lleva `open_key`. Etiquetas y atributos salen de listas cerradas, repetidas en `web/puente/dom.ts`.
+
+```sh
+bun blood/ui/demo/armar.ts --servir     # cada vista con un estado inventado: /?vista=hud, y con &actual=1 la de Preact
+bun blood/ui/demo/estructura.ts         # las compara con las de Preact elemento por elemento: la entrada, la carga y la pausa ya son otras
+bun blood/ui/demo/pantallas.ts <carpeta>  # las de verdad, con servidor y Chrome: menú, opciones en vivo, carga, HUD, pausa y muerte
+bun blood/ui/demo/capturas.ts           # y con capturas a 1440 y 390 px, en /tmp/amon-c1172/ui/
+```

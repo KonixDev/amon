@@ -1,0 +1,103 @@
+/// Construir y reaparecer en una bolsa de dormir. Espejo de `build`, `bedsOf` y `respawnAt` de `actions.ts`.
+namespace amon.server
+
+/// Espera entre reapariciones en la misma bolsa de dormir.
+pub const BED_COOLDOWN_MS: f64 = 120000.0
+
+/// La estructura se construye con el plano; un objeto (incluidos explosivos), con él en la mano.
+priv fn can_hold(item: u8, piece: u8) -> bool {
+    if !amon.protocol.PieceKind.known(piece) { return false }
+    match amon.game.piece_def(piece).group {
+        .Structure => item == amon.protocol.ItemId.BUILDING_PLAN
+        .Placeable => { if amon.game.places(item) is .Some(placed) { placed == piece } else { false } }
+        .World => false
+    }
+}
+
+/// Se valida y se cobra en el mismo paso: no hay instante con pieza y sin pago, ni al revés.
+pub fn build(mut g: Core, player: u32, req: amon.game.PlacementRequest) -> u8 {
+    let .Some(who) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    if !can_hold(g.players.rows[who].fire.item, req.piece) { return amon.protocol.ActionCode.INVALID }
+    if req.piece == amon.protocol.PieceKind.SLEEPING_BAG && beds_of(g, player).len() >= amon.protocol.MAX_BEDS { return amon.protocol.ActionCode.NO_SPACE }
+    let placement = check_placement(mut g, who, req)
+    if placement.code != amon.protocol.ActionCode.OK && placement.code != amon.protocol.ActionCode.NO_RESOURCES { return placement.code }
+    let .Some(at) = placement.transform else { return amon.protocol.ActionCode.INVALID }
+    let pos = amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }
+    let explosive = amon.game.explosive_def(req.piece)
+    let is_cupboard = req.piece == amon.protocol.PieceKind.TOOL_CUPBOARD
+    if amon.game.piece_def(req.piece).group == .Placeable {
+        let s = g.players.rows[who].state
+        if !blast_clear(mut g, s.x, s.y + amon.sim.eye_height(s.crouching), s.z, pos) { return amon.protocol.ActionCode.OBSTRUCTED }
+    }
+    if explosive.is_none() {
+        if claim_state_at(g, pos, player).state == amon.protocol.ClaimState.FOREIGN { return amon.protocol.ActionCode.NOT_AUTHORIZED }
+        if is_cupboard && !can_place_cupboard_at(g, pos, player) { return amon.protocol.ActionCode.NOT_AUTHORIZED }
+    }
+    if placement.code != amon.protocol.ActionCode.OK { return placement.code }
+    let tier = amon.game.build_tier_of(req.piece)
+    if !amon.game.pay_for(mut g.players.rows[who].inventory, req.piece, tier) { return amon.protocol.ActionCode.NO_RESOURCES }
+    g.notify(player, Notice.INVENTORY)
+    let extra = PieceExtra {}
+    if is_cupboard { extra.authorized = .Some([player]) }
+    if explosive is .Some(def) {
+        extra.detonate_at = .Some(g.world_ms + def.fuse_ms)
+        extra.attached_to = .Some(req.target_id)
+    }
+    let id = g.new_id()
+    g.place_piece(amon.protocol.BuildPiece { id, piece: req.piece, tier, pos, yaw: at.yaw, hp: amon.game.piece_max_hp(req.piece, tier).to_u16(), owner: player }, extra)
+    if is_cupboard { sync_all_claims(mut g) }
+    amon.protocol.ActionCode.OK
+}
+
+priv fn check_placement(mut g: Core, who: u64, req: amon.game.PlacementRequest) -> amon.game.Placement {
+    let s = g.players.rows[who].state
+    let poses: Vec<amon.sim.PlayerPose> = []
+    for p in g.players.rows { if !p.dead { poses.push(amon.sim.PlayerPose { x: p.state.x, y: p.state.y, z: p.state.z, crouching: p.state.crouching }) } }
+    amon.game.validate_placement(req, amon.protocol.Vec3 { x: s.x, y: s.y, z: s.z }, g.players.rows[who].inventory, mut g.terrain, g.structures, poses, mut g.scratch)
+}
+
+/// Las bolsas de dormir que puso, con la espera real hasta poder volver a usarlas.
+pub fn beds_of(g: Core, player: u32) -> Vec<amon.protocol.Bed> {
+    let beds: Vec<amon.protocol.Bed> = []
+    for p in g.pieces.rows {
+        if p.piece.piece != amon.protocol.PieceKind.SLEEPING_BAG || p.piece.owner != player { continue }
+        if beds.len() >= amon.protocol.MAX_BEDS { break }
+        beds.push(amon.protocol.Bed { piece_id: p.piece.id, pos: p.piece.pos, ready_in_ms: ((p.extra.ready_at ?? 0.0) - g.world_ms).ceil().to_u32() })
+    }
+    beds
+}
+
+/// ¿Entra el cuerpo parado sobre la bolsa sin chocar con nada sólido?
+priv fn has_body_space(mut g: Core, at: amon.protocol.Vec3, bag: u32) -> bool {
+    if g.terrain.ground(at.x, at.z) is .Some(ground) && ground > at.y + 0.45 { return false }
+    let r = amon.sim.PLAYER_RADIUS
+    let near: Vec<amon.sim.Collider> = []
+    g.terrain.colliders(at.x - r, at.z - r, at.x + r, at.z + r, mut near)
+    let feet = at.y + 0.05
+    let head = at.y + amon.sim.PLAYER_HEIGHT - 0.05
+    for c in near {
+        if c.kind == amon.sim.ColliderKind.CYLINDER {
+            if c.y + c.height > feet && c.y < head && std.f64.hypot(c.x - at.x, c.z - at.z) < c.radius + r - 0.01 { return false }
+            continue
+        }
+        if c.passable || c.id == bag { continue }
+        if c.y + c.hy > feet && c.y - c.hy < head && amon.game.flat_distance_to(c, at.x, at.z) < r - 0.01 { return false }
+    }
+    true
+}
+
+pub fn respawn_at(mut g: Core, player: u32, piece: u32) -> u8 {
+    let .Some(who) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    if !g.players.rows[who].dead { return amon.protocol.ActionCode.INVALID }
+    let .Some(i) = g.pieces.at(piece) else { return amon.protocol.ActionCode.INVALID }
+    let bag = g.pieces.rows[i].piece
+    if bag.piece != amon.protocol.PieceKind.SLEEPING_BAG { return amon.protocol.ActionCode.INVALID }
+    if bag.owner != player { return amon.protocol.ActionCode.NOT_AUTHORIZED }
+    if g.world_ms < (g.pieces.rows[i].extra.ready_at ?? 0.0) { return amon.protocol.ActionCode.TOO_FAST }
+    if !has_body_space(mut g, bag.pos, piece) { return amon.protocol.ActionCode.OBSTRUCTED }
+    g.pieces.rows[i].extra.ready_at = .Some(g.world_ms + BED_COOLDOWN_MS)
+    g.dirty_pieces.change(piece)
+    g.notify(player, Notice.BEDS)
+    revive_at(mut g, player, bag.pos.x, bag.pos.y, bag.pos.z, bag.yaw)
+    amon.protocol.ActionCode.OK
+}

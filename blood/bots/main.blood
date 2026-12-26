@@ -1,0 +1,77 @@
+/// Jugadores simulados desde la consola. Mismas opciones, informe y código de salida que `bun run bots`.
+namespace amon.bots
+
+priv const USAGE: str = "amon-bots --url ws://127.0.0.1:28900/ws [--count 20] [--seconds 60] [--mode mixto|quieto|caminar|juntar|construir|pelear]
+          [--json salida.json] [--pid <pid del servidor>] [--password clave] [--seed 1]"
+
+priv struct Usage { message: str }
+
+priv struct Args {
+    options: RunOptions
+    json: Option<str>
+}
+
+priv fn whole(text: str, flag: str, max: u64) -> u64 fails { Usage } {
+    let value = std.num.parse_u64(text) ?? 0
+    if value < 1 || value > max { fail Usage { message: "--$flag tiene que ser un entero entre 1 y $max" } }
+    value
+}
+
+priv fn read_args(args: Vec<str>) -> Args fails { Usage } {
+    let url: str = "ws://127.0.0.1:28900/ws"
+    let count: u64 = 20
+    let mode: str = "mixto"
+    let json: Option<str> = .None
+    let o = RunOptions { url: "", modes: [], seconds: 60.0 }
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i].clone()
+        let value: Option<str> = .None
+        if flag.starts_with("--") && (try flag.find("=")).ok() is .Some(at) {
+            value = .Some(flag[at + 1..].clone())
+            flag = flag[0..at].clone()
+        } else if i + 1 < args.len() {
+            i += 1
+            value = .Some(args[i].clone())
+        }
+        i += 1
+        let known: Vec<str> = ["--url", "--count", "--players", "--seconds", "--mode", "--json", "--pid", "--password", "--seed"]
+        if !known.contains(flag) { fail Usage { message: "No conozco la opción «$flag»" } }
+        let .Some(text) = value else { fail Usage { message: "A $flag le falta el valor" } }
+        match flag {
+            "--url" => url = text
+            "--count" | "--players" => count = whole(text, "count", 250)?
+            "--seconds" => o.seconds = whole(text, "seconds", 86400)?.to_f64()
+            "--mode" => mode = text
+            "--json" => json = .Some(text)
+            "--pid" => o.pid = .Some(whole(text, "pid", 0x7fffffff)?.to_u32())
+            "--password" => o.password = text
+            _ => o.seed = whole(text, "seed", 0x7fffffff)?.to_u32()
+        }
+    }
+    if url.starts_with("wss://") { fail Usage { message: "Este programa no habla wss://: usá ws://" } }
+    if parse_ws_url(url).is_none() { fail Usage { message: "--url tiene que empezar con ws://" } }
+    o.url = url
+    for n in 0..count { o.modes.push(mode_for(mode, n) ?? { fail Usage { message: "No conozco el modo «$mode»" } }) }
+    Args { options: o, json }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        std.sys.Process.ignore_sigpipe()
+        let args = try { read_args(std.os.args())? } catch { Usage { message } => { std.sys.Stdio.eprintln("$message\n\n$USAGE"); return 1 } }
+        let signals = std.sys.Signals.open([.Int]) ?? { return 1 }
+        // Con Ctrl+C se corta antes y se informa lo que hubo.
+        let code: u8 = try {
+            let report = run_bots(args.options, { _bots => (std.sys.Signals.try_recv(signals) ?? .None).is_some() })?
+            std.sys.Stdio.write_out(report.text())?
+            if args.json is .Some(path) { std.sys.write_text(path, "${report.json()}\n")? }
+            if report.total.entered == report.total.players && report.total.disconnections == 0 { 0 } else { 1 }
+        } catch {
+            RunError { message } => { std.sys.Stdio.eprintln(message); 1 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("No se pudo escribir $path"); 1 }
+        }
+        signals.close() ?? ()
+        code
+    }
+}

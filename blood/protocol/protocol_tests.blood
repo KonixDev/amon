@@ -1,0 +1,430 @@
+/// Los casos de `shared/test/protocol.test.ts`, más topes, memoria y mensajes al azar.
+namespace amon.protocol
+
+priv const POS: Vec3 = Vec3 { x: 1.5, y: -2.25, z: 1024.125 }
+priv const DIR: Vec3 = Vec3 { x: 0.0, y: 0.6, z: -0.8 }
+
+priv fn token() -> Vec<u8> { [(i * 7).to_u8() for i in 0..32u64] }
+
+/// Un ejemplo de cada mensaje, en el orden de los ids. Salvo `DIR`, los números son exactos en f32.
+priv fn client_samples() -> Vec<ClientMessage> {
+    [
+        .Hello { protocol: 1, worldgen: 1, name: "Ñandú 🐧", token: token(), password: "clave" },
+        .Input { seq: 4294967295, buttons: 255, yaw: -1.5, pitch: 0.5 },
+        .Fire { shot_id: 9, origin: POS, dir: DIR, time: 123456 },
+        .Swing { yaw: 1.0, pitch: -1.5, time: 5 },
+        .Reload,
+        .SelectSlot(5),
+        .MoveItem { from: 0, to: 29, count: 500 },
+        .Build { piece: PieceKind.WALL, target_id: 77, socket: 4, pos: POS, yaw: 3.0 },
+        .Interact(12),
+        .Chat("¿Quién anda? <b>${"ñ".repeat(184)}"),
+        .Respawn,
+        .Ping(1234.56789),
+        .UseItem(3),
+        .Craft { item: ItemId.HAMMER, count: 20 },
+        .CancelCraft(7),
+        .Upgrade { piece_id: 4294967295, tier: Tier.METAL },
+        .Repair(5),
+        .Demolish(6),
+        .Use { piece_id: 7, action: UseAction.SET_CODE, code: "0042" },
+        .CloseContainer,
+        .Transfer { from_side: Side.OWN, from: 29, to_side: Side.CONTAINER, to: ANY_SLOT, count: 1000 },
+        .Learn(ItemId.EXPLOSIVE_CHARGE),
+        .DropItem { slot: 29, count: 65535 },
+        .RespawnAt(8),
+    ]
+}
+
+priv const PLAYER: PlayerSnapshot = PlayerSnapshot {
+    id: 1, x: -2048.0, y: 12.34, z: 2047.99, yaw: 0.0, pitch: 0.0, flags: 63, item: ItemId.BOW,
+}
+
+priv fn snapshot(players: u64) -> ServerMessage {
+    .Snapshot {
+        time: 100, ack_seq: 7,
+        me: SelfState { pos: POS, vel: Vec3 { y: -9.5 }, flags: 1, hp: 100, hunger: 250, thirst: 250 },
+        players: Vec.filled(players, PLAYER),
+    }
+}
+
+priv const PIECE: BuildPiece = BuildPiece {
+    id: 1, piece: PieceKind.FOUNDATION, tier: Tier.WOOD, pos: POS, yaw: 0.25, hp: 250, owner: 3, state: 0,
+}
+
+priv fn server_samples() -> Vec<ServerMessage> {
+    [
+        .Welcome {
+            protocol: 1, worldgen: 1, player_id: 3, seed: 4294967295, size: 8192, time: 1, day_time: 0.5, day_length_sec: 3600,
+            server_name: "Isla", pos: POS, yaw: 0.0,
+        },
+        .Reject { code: RejectCode.FULL, detail: "No hay lugar" },
+        snapshot(2),
+        .EntityEnter { id: 4, kind: EntityKind.PROJECTILE, name: "", pos: POS, vel: POS, item: ItemId.ARROW },
+        .EntityLeave(4),
+        .BuildAdd([PIECE]),
+        .BuildUpdate { id: 1, hp: 10, tier: Tier.STONE, state: PieceState.OPEN | PieceState.HAS_LOCK | PieceState.LOCKED | PieceState.ON },
+        .BuildRemove(1),
+        .ResourceState([ResourceHp { resource_id: 4194303, hp: 0 }, ResourceHp { resource_id: 0, hp: 255 }]),
+        .Inventory {
+            slots: [InventorySlot { item: if i == 0 { ItemId.WOOD } else { ItemId.NONE }, count: i.to_u16() } for i in 0..INVENTORY_SLOTS],
+            selected: 2,
+        },
+        .ShotFx { shooter_id: 1, item: ItemId.PISTOL_9MM, origin: POS, dir: DIR },
+        .ImpactFx { kind: ImpactKind.FLESH, pos: POS },
+        .HitConfirm { zone: HitZone.HEAD, damage: 90, killed: true },
+        .Hurt { damage: 12, from_yaw: -3.0 },
+        .Death { killer_id: 2, killer_name: "Otro", item: ItemId.BOW, distance: 41.5 },
+        .KillFeed { killer: "A", victim: "B", item: ItemId.ROCK },
+        .ChatMsg { from: "A", text: "hola", kind: ChatKind.PLAYER },
+        .ActionResult { action: ActionKind.BUILD, code: ActionCode.NO_RESOURCES },
+        .Pong { client_time: 0.1, time: 8 },
+        .Gathered { item: ItemId.WOOD, count: 12 },
+        .DayTime(0.75),
+        .Container {
+            piece_id: 9, piece: PieceKind.FURNACE, on: true,
+            slots: [InventorySlot { item: if i % 2 == 1 { ItemId.METAL } else { ItemId.NONE }, count: i.to_u16() } for i in 0..MAX_CONTAINER_SLOTS],
+        },
+        .ContainerClosed,
+        .CraftQueue(Vec.filled(MAX_CRAFT_JOBS, CraftJobView { item: ItemId.ARROW, count: 20, left_ms: 1500, total_ms: 3000 })),
+        .Blueprints([ItemId.SMG, ItemId.CODE_LOCK]),
+        .Claim { state: ClaimState.OWN, upkeep_sec: 86400 },
+        .Beds([Bed { piece_id: i.to_u32(), pos: POS, ready_in_ms: 120000 } for i in 0..MAX_BEDS]),
+    ]
+}
+
+priv fn client_bytes(m: ClientMessage) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    assert encode_client(m, mut out)
+    out.into_vec()
+}
+
+priv fn server_bytes(m: ServerMessage) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    assert encode_server(m, mut out)
+    out.into_vec()
+}
+
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() <= 0.0001 }
+priv fn near3(a: Vec3, b: Vec3) -> bool { near(a.x, b.x) && near(a.y, b.y) && near(a.z, b.z) }
+
+/// Copia con los bytes desde `at` pisados.
+priv fn patched(data: [u8], at: u64, with: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(data)
+    for i in 0..with.len() { out[at + i] = with[i] }
+    out
+}
+
+test "los ids son los del contrato" {
+    let clients = client_samples()
+    let servers = server_samples()
+    assert clients.len() == 24 && servers.len() == 27
+    for i in 0..24u64 { assert clients[i].id() == i + 1 && client_bytes(clients[i])[0] == i + 1 }
+    for i in 0..27u64 { assert server_bytes(servers[i])[0] == i + 64 }
+}
+
+test "ida y vuelta de cada mensaje de cliente" {
+    for m in client_samples() {
+        let bytes = client_bytes(m)
+        let .Some(back) = decode_client(bytes) else {
+            assert false
+            return
+        }
+        assert client_bytes(back) == bytes
+        if m is .Fire { shot_id, origin, dir, time } {
+            assert back is .Fire { shot_id: id2, origin: origin2, dir: dir2, time: time2 } && id2 == shot_id && origin2 == origin && near3(dir2, dir) && time2 == time
+        } else {
+            assert back == m
+        }
+    }
+}
+
+test "ida y vuelta de cada mensaje de servidor" {
+    for m in server_samples() {
+        let bytes = server_bytes(m)
+        let .Some(back) = decode_server(bytes) else {
+            assert false
+            return
+        }
+        assert server_bytes(back) == bytes
+        if m is .ShotFx { shooter_id, item, origin, dir } {
+            assert back is .ShotFx { shooter_id: id2, item: item2, origin: origin2, dir: dir2 } && id2 == shooter_id && item2 == item && origin2 == origin && near3(dir2, dir)
+        } else {
+            assert back == m
+        }
+    }
+}
+
+test "los ángulos y centímetros de un snapshot vuelven con tolerancia chica" {
+    let m: ServerMessage = .Snapshot {
+        time: 100, ack_seq: 7, me: SelfState { pos: POS, vel: POS, flags: 0, hp: 1, hunger: 2, thirst: 3 },
+        players: [PlayerSnapshot { id: 2, x: -1000.128, y: 0.0, z: 3.14159, yaw: std.f64.PI, pitch: -std.f64.PI / 2.0, flags: 0, item: ItemId.NONE }],
+    }
+    let back = decode_server(server_bytes(m))
+    assert back is .Some(.Snapshot { players, .. }) && players.len() == 1 && players[0].x == -1000.13 && players[0].z == 3.14
+        && near(players[0].yaw, std.f64.PI) && near(players[0].pitch, -std.f64.PI / 2.0)
+}
+
+test "la inclinación que no existe (-32768) se rechaza" {
+    let one = server_bytes(snapshot(1))
+    assert decode_server(patched(one, 57, [0x01, 0x80])) is .Some(.Snapshot { players, .. }) && players[0].pitch == -std.f64.PI / 2.0
+    assert decode_server(patched(one, 57, [0x00, 0x80])).is_none()
+}
+
+test "un snapshot de 20 jugadores ocupa menos de 600 bytes" {
+    assert server_bytes(snapshot(20)).len() < 600
+}
+
+/// El generador de la prueba de TypeScript.
+priv struct Random { state: u32 }
+
+@overflow(wrap)
+priv fn below(mut r: Random, n: u64) -> u64 {
+    r.state = r.state * 1103515245 + 12345
+    (r.state.to_u64() * n) >> 32
+}
+
+/// Lo que se puede leer se vuelve a escribir con los mismos bytes y se vuelve a leer igual.
+priv fn check_hostile(data: [u8]) -> u64 {
+    let rejected: u64 = 0
+    if decode_client(data) is .Some(m) {
+        let again = client_bytes(m)
+        assert again.view_of().eq(data) && decode_client(again) == .Some(m)
+    } else { rejected += 1 }
+    if decode_server(data) is .Some(m) {
+        let again = server_bytes(m)
+        assert again.view_of().eq(data) && decode_server(again) == .Some(m)
+    } else { rejected += 1 }
+    rejected
+}
+
+test "40.000 búferes al azar, truncados o alterados: nunca frena" {
+    let samples: Vec<Vec<u8>> = []
+    for m in client_samples() { samples.push(client_bytes(m)) }
+    for m in server_samples() { samples.push(server_bytes(m)) }
+    let r = Random { state: 12345 }
+    let rejected: u64 = 0
+    for i in 0..40000u64 {
+        let data: Vec<u8> = []
+        if i % 2 == 0 {
+            for _ in 0..below(mut r, 80) { data.push(below(mut r, 256).to_u8()) }
+            if data.len() > 0 { data[0] = (if below(mut r, 2) == 1 { 1 + below(mut r, 24) } else { 64 + below(mut r, 27) }).to_u8() }
+        } else {
+            data = samples[below(mut r, samples.len())].clone()
+            if below(mut r, 3) == 0 { data.truncate(below(mut r, data.len())) }
+            if data.len() > 0 { for _ in 0..below(mut r, 4) { data[below(mut r, data.len())] = below(mut r, 256).to_u8() } }
+        }
+        rejected += check_hostile(data)
+    }
+    assert rejected > 40000 && rejected < 80000
+}
+
+test "cada id con cuerpos al azar del largo de su ejemplo" {
+    let r = Random { state: 99 }
+    let read: u64 = 0
+    let samples: Vec<Vec<u8>> = []
+    for m in client_samples() { samples.push(client_bytes(m)) }
+    for m in server_samples() { samples.push(server_bytes(m)) }
+    for sample in samples {
+        for _ in 0..400u64 {
+            let data = sample.clone()
+            for i in 1..data.len() { if below(mut r, 4) == 0 { data[i] = below(mut r, 256).to_u8() } }
+            if check_hostile(data) == 1 { read += 1 }
+        }
+    }
+    assert read > 1000
+}
+
+test "todo mensaje truncado o con bytes de más se rechaza" {
+    for m in client_samples() {
+        let bytes = client_bytes(m)
+        for n in 0..bytes.len() { assert decode_client(bytes[..n]).is_none() }
+        bytes.push(0)
+        assert decode_client(bytes).is_none()
+    }
+    for m in server_samples() {
+        let bytes = server_bytes(m)
+        for n in 0..bytes.len() { assert decode_server(bytes[..n]).is_none() }
+        bytes.push(0)
+        assert decode_server(bytes).is_none()
+    }
+}
+
+test "NaN, infinito y direcciones no unitarias" {
+    let samples = client_samples()
+    let input = client_bytes(samples[1])
+    let fire = client_bytes(samples[2])
+    let ping = client_bytes(samples[11])
+    for bad in [std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY] {
+        let small = std.bytes.Bytes.new()
+        small.push_u32_le(bad.to_f32().to_bits())
+        let large = std.bytes.Bytes.new()
+        large.push_u64_le(bad.to_bits())
+        assert decode_client(patched(input, 7, small)).is_none()
+        assert decode_client(patched(input, 11, small)).is_none()
+        assert decode_client(patched(fire, 5, small)).is_none()
+        assert decode_client(patched(ping, 1, large)).is_none()
+    }
+    let five = std.bytes.Bytes.new()
+    five.push_u32_le((5.0f32).to_bits())
+    assert decode_client(patched(fire, 17, five)).is_none()
+}
+
+priv fn chat(length: u16, body: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(10)
+    out.push_u16_le(length)
+    out.push_str(body)
+    out.into_vec()
+}
+
+test "largos excedidos, UTF-8 roto y enumerados o casillas desconocidos" {
+    assert decode_client(chat(200, "a".repeat(200))).is_some()
+    assert decode_client(chat(201, "a".repeat(201))).is_none()
+    assert decode_client(chat(65535, "a".repeat(200))).is_none()
+    assert decode_client([10, 2, 0, 0xc3, 0x28]).is_none()
+    assert decode_client([6, 30]).is_none()
+    assert decode_client([99]).is_none()
+    assert decode_client([64]).is_none()
+    assert decode_server([83, 200, 1, 0]).is_none()
+    assert decode_server([76, 1, 1, 2]).is_none()
+    assert decode_server([72, 255, 255]).is_none()
+    assert decode_server(patched(server_bytes(server_samples()[0]), 13, [0x88, 0x13])).is_none()
+    assert decode_client(Vec.filled<u8>(amon.config.MAX_MESSAGE_BYTES + 1, 10)).is_none()
+}
+
+test "el texto cuenta unidades UTF-16, no bytes ni caracteres" {
+    assert utf16_len("") == 0 && utf16_len("aé€") == 3 && utf16_len("🐧") == 2
+    // 100 pingüinos son 200 unidades y 400 bytes; 200 `€` son 600 bytes: el texto más largo que viaja.
+    assert decode_client(chat(400, "🐧".repeat(100))).is_some() && decode_client(chat(404, "🐧".repeat(101))).is_none()
+    assert decode_client(chat(600, "€".repeat(200))).is_some() && decode_client(chat(603, "€".repeat(201))).is_none()
+}
+
+test "etapa 2: topes y enumerados desconocidos" {
+    assert decode_client([14, ItemId.TORCH, 1]) == .Some(.Craft { item: ItemId.TORCH, count: 1 })
+    assert decode_client([14, ItemId.TORCH, 0]).is_none()
+    assert decode_client([14, ItemId.TORCH, 21]).is_none()
+    assert decode_client([14, 48, 1]).is_none()
+    assert decode_client([15, 8]).is_none()
+    for tier in [0u8, 5] { assert decode_client([16, 1, 0, 0, 0, tier]).is_none() }
+    for action in [0u8, 11] { assert decode_client([19, 1, 0, 0, 0, action, 0, 0]).is_none() }
+    assert decode_client([19, 1, 0, 0, 0, UseAction.ENTER_CODE, 5, 0, 49, 50, 51, 52, 53]).is_none()
+    assert decode_client([21, 0, 47, 1, 47, 1, 0]).is_some()
+    assert decode_client([21, 2, 0, 0, 0, 1, 0]).is_none()
+    assert decode_client([21, 0, 0, 2, 0, 1, 0]).is_none()
+    assert decode_client([21, 0, 48, 1, 0, 1, 0]).is_none()
+    assert decode_client([21, 0, ANY_SLOT, 1, 0, 1, 0]).is_none()
+    assert decode_client([21, 0, 0, 1, 48, 1, 0]).is_none()
+    assert decode_client([21, 0, 0, 1, 254, 1, 0]).is_none()
+    assert decode_client([23, 30, 1, 0]).is_none()
+    let on_floor: ClientMessage = .Build { piece: PieceKind.SMALL_BOX, target_id: 0, socket: FREE_SOCKET, pos: POS, yaw: 0.0 }
+    let build = client_bytes(on_floor)
+    assert decode_client(build) == .Some(on_floor)
+    // Entre un grupo de piezas y el siguiente hay números sin dueño.
+    for piece in [0u8, 12, 31, 44, 63, 66, 255] { assert decode_client(patched(build, 1, [piece])).is_none() }
+
+    assert decode_server([70, 1, 0, 0, 0, 10, 0, Tier.WOOD, 15]).is_some()
+    assert decode_server([70, 1, 0, 0, 0, 10, 0, Tier.WOOD, 16]).is_none()
+    assert decode_server([85, 1, 0, 0, 0, PieceKind.SMALL_BOX, 0, 49, 0]).is_none()
+    assert decode_server([85, 1, 0, 0, 0, PieceKind.SMALL_BOX, 2, 0, 0]).is_none()
+    assert decode_server([87, 9, 0]).is_none()
+    assert decode_server([88, 1, 0, 48]).is_none()
+    assert decode_server([89, 3, 0, 0, 0, 0]).is_none()
+    assert decode_server([90, 9, 0]).is_none()
+}
+
+test "cada acción contesta con el id de su mensaje" {
+    let ids: Vec<u8> = []
+    for m in client_samples() { if !(m is .Hello { .. } | .Input { .. } | .Ping { .. }) { ids.push(m.id()) } }
+    assert ids == [
+        ActionKind.FIRE, ActionKind.SWING, ActionKind.RELOAD, ActionKind.SELECT_SLOT, ActionKind.MOVE_ITEM, ActionKind.BUILD,
+        ActionKind.INTERACT, ActionKind.CHAT, ActionKind.RESPAWN, ActionKind.USE_ITEM, ActionKind.CRAFT, ActionKind.CANCEL_CRAFT,
+        ActionKind.UPGRADE, ActionKind.REPAIR, ActionKind.DEMOLISH, ActionKind.USE, ActionKind.CLOSE_CONTAINER, ActionKind.TRANSFER,
+        ActionKind.LEARN, ActionKind.DROP_ITEM, ActionKind.RESPAWN_AT,
+    ]
+}
+
+test "lo decodificado no comparte memoria con el mensaje recibido" {
+    let received = client_bytes(client_samples()[0])
+    let back = decode_client(received)
+    for i in 0..received.len() { received[i] = 0xff }
+    assert back is .Some(.Hello { token: t, name, .. }) && t == token() && name == "Ñandú 🐧"
+}
+
+priv fn refuses_client(m: ClientMessage) -> bool {
+    let out = std.bytes.Bytes.from_vec(b"antes")
+    !encode_client(m, mut out) && out.view_of().eq(b"antes")
+}
+
+priv fn refuses_server(m: ServerMessage) -> bool {
+    let out = std.bytes.Bytes.from_vec(b"antes")
+    !encode_server(m, mut out) && out.view_of().eq(b"antes")
+}
+
+test "encode avisa si el valor no entra y deja `out` como estaba" {
+    assert refuses_client(.Chat("a".repeat(201)))
+    assert refuses_client(.SelectSlot(30))
+    assert refuses_client(.Input { seq: 1, buttons: 0, yaw: std.f64.NAN, pitch: 0.0 })
+    assert refuses_client(.Craft { item: ItemId.TORCH, count: 21 })
+    assert refuses_client(.Use { piece_id: 1, action: UseAction.SET_CODE, code: "12345" })
+    assert refuses_server(.Container {
+        piece_id: 1, piece: PieceKind.LARGE_BOX, on: false, slots: Vec.filled(MAX_CONTAINER_SLOTS + 1, InventorySlot {}),
+    })
+}
+
+/// Las listas largas, llenas hasta el tope y con uno más. El de más, también al leer: con todos sus bytes.
+test "listas en el tope" {
+    let players = server_bytes(snapshot(MAX_SNAPSHOT_PLAYERS))
+    assert decode_server(players).is_some() && refuses_server(snapshot(MAX_SNAPSHOT_PLAYERS + 1))
+    let one_more = patched(players, 37, [251, 0])
+    one_more.push_bytes(players[players.len() - 22..])
+    assert players[37] == 250 && one_more.len() == players.len() + 22 && decode_server(one_more).is_none()
+
+    let pieces = server_bytes(.BuildAdd(Vec.filled(MAX_LIST, PIECE)))
+    assert decode_server(pieces).is_some() && refuses_server(.BuildAdd(Vec.filled(MAX_LIST + 1, PIECE)))
+    let more_pieces = patched(pieces, 1, [1, 4])
+    more_pieces.push_bytes(pieces[pieces.len() - 29..])
+    assert decode_server(more_pieces).is_none()
+
+    let hp = ResourceHp { resource_id: 1, hp: 2 }
+    let resources = server_bytes(.ResourceState(Vec.filled(MAX_LIST, hp)))
+    assert decode_server(resources).is_some() && refuses_server(.ResourceState(Vec.filled(MAX_LIST + 1, hp)))
+    let more_resources = patched(resources, 1, [1, 4])
+    more_resources.push_bytes(resources[resources.len() - 5..])
+    assert decode_server(more_resources).is_none()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn encode_for_free(m: ServerMessage, mut out: std.bytes.Bytes) -> bool { encode_server(m, mut out) }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn reject_for_free(data: [u8]) -> bool { decode_server(data).is_none() }
+
+test "un snapshot no asigna al escribir, y al leer solo su lista de jugadores" {
+    let m = snapshot(MAX_SNAPSHOT_PLAYERS)
+    let out = std.bytes.Bytes.with_capacity(8192)
+    for _ in 0..3u64 {
+        out.clear()
+        assert encode_for_free(m, mut out)
+    }
+    let before = std.perf.heap_allocs()
+    let back = decode_server(out)
+    let used = std.perf.heap_allocs() - before
+    assert back.is_some() && used == 1
+}
+
+test "una cantidad mentida se rechaza sin pedir memoria" {
+    let lie = server_bytes(snapshot(0))
+    for count in [1u8, 250, 251, 255] {
+        lie[37] = count
+        assert reject_for_free(lie)
+    }
+    for id in [69u8, 72, 87, 88, 90] { assert reject_for_free([id, 8, 0]) && reject_for_free([id, 255, 255]) }
+    assert reject_for_free([85, 1, 0, 0, 0, PieceKind.SMALL_BOX, 0, 48, 0]) && reject_for_free([73, 0])
+}
+
+test "js_round redondea como Math.round" {
+    assert js_round(0.49999999999999994) == 0.0 && js_round(0.5) == 1.0 && js_round(-0.5) == 0.0 && js_round(-0.51) == -1.0
+    assert js_round(-2.5) == -2.0 && js_round(2.5) == 3.0 && js_round(4503599627370497.0) == 4503599627370497.0
+}

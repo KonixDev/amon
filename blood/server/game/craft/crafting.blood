@@ -1,0 +1,90 @@
+/// Fabricar y aprender: la cola de cada jugador corre con el reloj del servidor. Espejo de `crafting.ts`.
+/// En todas, `player` que no existe no hace nada (`INVALID`).
+namespace amon.server
+
+/// Como pilas de inventario. Una cantidad que no entra en una casilla va en varias.
+pub fn stacks_of(items: Vec<amon.game.Cost>) -> Vec<amon.protocol.InventorySlot> {
+    let out: Vec<amon.protocol.InventorySlot> = Vec.with_capacity(items.len())
+    for c in items {
+        let left = c.count
+        while left > 0 {
+            let part = std.num.min(left, 65535)
+            out.push(amon.protocol.InventorySlot { item: c.item, count: part.to_u16() })
+            left -= part
+        }
+    }
+    out
+}
+
+/// Guarda en el inventario; lo que no entra va a una bolsa a los pies.
+pub fn give(mut g: Core, player: u32, items: Vec<amon.game.Cost>) {
+    if items.is_empty() { return }
+    let .Some(i) = g.players.at(player) else { return }
+    let rest = amon.game.add_all(mut g.players.rows[i].inventory, items)
+    if rest != items { g.notify(player, Notice.INVENTORY) }
+    drop_at_feet(mut g, player, stacks_of(rest))
+}
+
+/// Nivel de la mejor mesa que tenga cerca y sin una pared en el medio.
+priv fn workbench_near(mut g: Core, player: u32) -> u8 {
+    let .Some(i) = g.players.at(player) else { return 0 }
+    let x = g.players.rows[i].state.x
+    let z = g.players.rows[i].state.z
+    let near: Vec<u32> = []
+    // Lo que sobresale una mesa de su `pos` entra en el metro de más.
+    g.piece_grid.near(x, z, amon.game.WORKBENCH_RANGE + 1.0, mut near)
+    let best: u8 = 0
+    for id in near {
+        let .Some(j) = g.pieces.at(id) else { continue }
+        let level = amon.game.workbench_level_of(g.pieces.rows[j].piece.piece)
+        if level > best && reach(mut g, player, id, amon.game.WORKBENCH_RANGE) == amon.protocol.ActionCode.OK { best = level }
+    }
+    best
+}
+
+pub fn craft(mut g: Core, player: u32, item: u8, count: u32) -> u8 {
+    let bench = workbench_near(mut g, player)
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    let queue = std.mem.take(mut g.players.rows[i].craft)
+    let inv = std.mem.take(mut g.players.rows[i].inventory)
+    let code = amon.game.enqueue(mut queue, mut inv, g.players.rows[i].learned, item, count, bench)
+    g.players.rows[i].craft = move queue
+    g.players.rows[i].inventory = move inv
+    if code == amon.protocol.ActionCode.OK { g.notify(player, Notice.INVENTORY | Notice.CRAFT_QUEUE) }
+    code
+}
+
+pub fn cancel_craft_job(mut g: Core, player: u32, index: u8) -> u8 {
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    let .Some(refund) = amon.game.cancel_craft(mut g.players.rows[i].craft, index.to_u64()) else { return amon.protocol.ActionCode.INVALID }
+    g.notify(player, Notice.CRAFT_QUEUE)
+    give(mut g, player, refund)
+    amon.protocol.ActionCode.OK
+}
+
+/// Al desconectarse: lo pagado vuelve al inventario y lo que no entra, a una bolsa.
+pub fn cancel_queue(mut g: Core, player: u32) {
+    let .Some(i) = g.players.at(player) else { return }
+    let refund = amon.game.cancel_all(mut g.players.rows[i].craft)
+    give(mut g, player, refund)
+}
+
+pub fn learn_recipe(mut g: Core, player: u32, item: u8) -> u8 {
+    let bench = workbench_near(mut g, player)
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    let learned = std.mem.take(mut g.players.rows[i].learned)
+    let code = amon.game.learn(mut learned, mut g.players.rows[i].inventory, item, bench)
+    g.players.rows[i].learned = move learned
+    if code == amon.protocol.ActionCode.OK { g.notify(player, Notice.BLUEPRINTS | Notice.INVENTORY) }
+    code
+}
+
+pub fn step_crafting(mut g: Core, player: u32, elapsed_ms: f64) {
+    let .Some(i) = g.players.at(player) else { return }
+    if g.players.rows[i].craft.is_empty() { return }
+    let made = amon.game.step_craft(mut g.players.rows[i].craft, elapsed_ms)
+    // El cliente descuenta solo: se avisa cuando sale algo, no en cada paso.
+    if made.is_empty() { return }
+    g.notify(player, Notice.CRAFT_QUEUE)
+    give(mut g, player, made)
+}

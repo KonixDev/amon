@@ -1,0 +1,133 @@
+/// Ruido y azar deterministas: solo sumas, productos y enteros de 32 bits.
+namespace amon.worldgen
+
+/// 16 rumbos unitarios, cada 22,5°: DIR_X[k] es el coseno de k · 22,5° y DIR_Z[k], el seno.
+priv const DIR_X: [f64; 16] = [
+    1.0, 0.9238795325112867, 0.7071067811865476, 0.3826834323650898,
+    0.0, -0.3826834323650898, -0.7071067811865476, -0.9238795325112867,
+    -1.0, -0.9238795325112867, -0.7071067811865476, -0.3826834323650898,
+    0.0, 0.3826834323650898, 0.7071067811865476, 0.9238795325112867,
+]
+priv const DIR_Z: [f64; 16] = [
+    0.0, 0.3826834323650898, 0.7071067811865476, 0.9238795325112867,
+    1.0, 0.9238795325112867, 0.7071067811865476, 0.3826834323650898,
+    0.0, -0.3826834323650898, -0.7071067811865476, -0.9238795325112867,
+    -1.0, -0.9238795325112867, -0.7071067811865476, -0.3826834323650898,
+]
+priv const TAU: f64 = 6.283185307179586
+/// 2^32: pasa un u32 a [0, 1).
+priv const TWO_32: f64 = 4294967296.0
+
+@overflow(wrap)
+priv fn hash32(a: u32, b: u32, c: u32) -> u32 {
+    let h = (a ^ 0x9e3779b9) * 0x85ebca6b
+    h = (h ^ (h >> 15) ^ b) * 0xc2b2ae35
+    h = (h ^ (h >> 13) ^ c) * 0x27d4eb2f
+    h = (h ^ (h >> 16)) * 0x165667b1
+    h ^ (h >> 15)
+}
+
+/// Se pasa con `mut`: una copia repetiría los mismos números.
+priv struct Rng { state: u32 }
+
+/// [0, 1)
+@overflow(wrap)
+priv fn rng_next(mut r: Rng) -> f64 {
+    r.state += 0x6d2b79f5
+    let s = r.state
+    let t = (s ^ (s >> 15)) * (1 | s)
+    t = (t + (t ^ (t >> 7)) * (61 | t)) ^ t
+    (t ^ (t >> 14)).to_f64() / TWO_32
+}
+
+priv fn build_perm(seed: u32) -> Vec<u8> {
+    let rng = Rng { state: hash32(seed, 0x5eed, 1) }
+    let p: Vec<u8> = Vec.with_capacity(512)
+    for i in 0u64..256 { p.push(i.to_u8()) }
+    let i: u64 = 255
+    while i > 0 {
+        let j = (rng_next(mut rng) * (i + 1).to_f64()).floor().to_u64()
+        p.swap(i, j)
+        i -= 1
+    }
+    for i in 0u64..256 { p.push(p[i]) }
+    p
+}
+
+/// Ruido de gradiente, aproximadamente en [-1, 1]. `salt` separa capas.
+@inline
+priv fn noise(perm: [u8], x: f64, z: f64, salt: f64) -> f64 {
+    let xf = x.floor()
+    let zf = z.floor()
+    let fx = x - xf
+    let fz = z - zf
+    let xi = ((xf + salt * 37.0).to_i64() & 255).to_u64()
+    let zi = ((zf + salt * 91.0).to_i64() & 255).to_u64()
+    let a = perm[xi].to_u64() + zi
+    let b = perm[xi + 1].to_u64() + zi
+    let g00 = perm[a & 255].to_u64() & 15
+    let g01 = perm[(a + 1) & 255].to_u64() & 15
+    let g10 = perm[b & 255].to_u64() & 15
+    let g11 = perm[(b + 1) & 255].to_u64() & 15
+    let u = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0)
+    let v = fz * fz * fz * (fz * (fz * 6.0 - 15.0) + 10.0)
+    let n00 = DIR_X[g00] * fx + DIR_Z[g00] * fz
+    let n10 = DIR_X[g10] * (fx - 1.0) + DIR_Z[g10] * fz
+    let n01 = DIR_X[g01] * fx + DIR_Z[g01] * (fz - 1.0)
+    let n11 = DIR_X[g11] * (fx - 1.0) + DIR_Z[g11] * (fz - 1.0)
+    let l0 = n00 + (n10 - n00) * u
+    let l1 = n01 + (n11 - n01) * u
+    (l0 + (l1 - l0) * v) * 1.5
+}
+
+priv fn fbm(perm: [u8], x0: f64, z0: f64, octaves: u64, salt0: f64) -> f64 {
+    let x = x0
+    let z = z0
+    let salt = salt0
+    let sum: f64 = 0.0
+    let amp: f64 = 0.5333333333333333
+    for _ in 0..octaves {
+        sum += amp * noise(perm, x, z, salt)
+        x = x * 2.03 + 11.7
+        z = z * 2.03 - 5.3
+        amp *= 0.5
+        salt += 1.0
+    }
+    sum
+}
+
+/// Crestas afiladas y laderas largas, en [0, 1].
+priv fn ridged(perm: [u8], x0: f64, z0: f64, octaves: u64, salt0: f64) -> f64 {
+    let x = x0
+    let z = z0
+    let salt = salt0
+    let sum: f64 = 0.0
+    let amp: f64 = 0.55
+    let prev: f64 = 1.0
+    for _ in 0..octaves {
+        let r = 1.0 - noise(perm, x, z, salt).abs()
+        if r < 0.0 { r = 0.0 }
+        r *= r
+        sum += r * amp * prev
+        prev = r
+        x = x * 2.07 - 3.1
+        z = z * 2.07 + 8.9
+        amp *= 0.5
+        salt += 1.0
+    }
+    if sum > 1.0 { 1.0 } else { sum }
+}
+
+@inline
+priv fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline
+priv fn smoothstep(lo: f64, hi: f64, v: f64) -> f64 {
+    let t = clamp((v - lo) / (hi - lo), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline
+priv fn lerp(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }

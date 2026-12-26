@@ -1,0 +1,251 @@
+/// Los edificios de los monumentos puestos en el mundo: hacia dónde miran, con qué se choca, dónde alumbran y dónde va
+/// el botín. Sale solo de la fase global, con sumas, productos y una tabla de rumbos: servidor, navegador y bots calculan lo mismo.
+///
+/// Los datos de cada edificio (`fuel_stop.blood` y los demás) están en metros, con el origen en el centro del sitio, `y = 0`
+/// en el suelo aplanado y el frente, por donde entra el camino, hacia `-Z`.
+namespace amon.sites
+
+pub const KINDS: u64 = 6
+/// Lado de los cuadros en los que se buscan las cajas.
+const BIN: f64 = 8.0
+
+/// Un edificio puesto en el mundo.
+@derive(Copy)
+pub struct Placed {
+    pub kind: u8
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub radius: f64
+    /// Mismo giro que las piezas: adelante es (−seno, −coseno).
+    pub yaw: f64
+    pub sin: f64
+    pub cos: f64
+    /// Metros del centro a la caja más lejana, por eje.
+    pub reach: f64 = 0.0
+    side: i64 = 0
+    first_bin: u64 = 0
+    first_box: u64 = 0
+    boxes: u64 = 0
+}
+
+@derive(Copy)
+priv struct Solid { shape: amon.sim.Collider, x0: f64, z0: f64, x1: f64, z1: f64, bin_x: i64 = 0, bin_z: i64 = 0 }
+
+/// Un farol, en el mundo. `site` = lugar en `placed`.
+@derive(Copy)
+pub struct Lamp { pub site: u64, pub x: f64, pub y: f64, pub z: f64, pub reach: f64, pub color: u32 }
+
+/// Un lugar para una caja de botín.
+@derive(Copy)
+pub struct Spot { pub x: f64, pub y: f64, pub z: f64, pub yaw: f64 }
+
+pub struct SiteMap {
+    pub placed: Vec<Placed> = []
+    pub lamps: Vec<Lamp> = []
+    solids: Vec<Solid> = []
+    /// Las cajas del cuadro b son `items[start[b] .. start[b + 1]]`.
+    start: Vec<u32> = []
+    items: Vec<u32> = []
+}
+
+/// Nombre del archivo del modelo, sin la extensión.
+pub fn file_of(kind: u8) -> str {
+    match kind {
+        amon.worldgen.SiteKind.LIGHTHOUSE => "lighthouse"
+        amon.worldgen.SiteKind.FUEL_STOP => "fuel_stop"
+        amon.worldgen.SiteKind.RAIL_STATION => "rail_station"
+        amon.worldgen.SiteKind.MEAT_PLANT => "meat_plant"
+        amon.worldgen.SiteKind.QUARRY => "quarry"
+        _ => "radar_base"
+    }
+}
+
+priv fn boxes_of(kind: u8, mut out: Vec<[f64; 7]>) {
+    match kind {
+        amon.worldgen.SiteKind.LIGHTHOUSE => { for b in LIGHTHOUSE_BOXES { out.push(b) } }
+        amon.worldgen.SiteKind.FUEL_STOP => { for b in FUEL_STOP_BOXES { out.push(b) } }
+        amon.worldgen.SiteKind.RAIL_STATION => { for b in RAIL_STATION_BOXES { out.push(b) } }
+        amon.worldgen.SiteKind.MEAT_PLANT => { for b in MEAT_PLANT_BOXES { out.push(b) } }
+        amon.worldgen.SiteKind.QUARRY => { for b in QUARRY_BOXES { out.push(b) } }
+        amon.worldgen.SiteKind.RADAR_BASE => { for b in RADAR_BASE_BOXES { out.push(b) } }
+        _ => {}
+    }
+}
+priv fn lamps_of(kind: u8, mut out: Vec<[f64; 5]>) {
+    match kind {
+        amon.worldgen.SiteKind.LIGHTHOUSE => { for b in LIGHTHOUSE_LAMPS { out.push(b) } }
+        amon.worldgen.SiteKind.FUEL_STOP => { for b in FUEL_STOP_LAMPS { out.push(b) } }
+        amon.worldgen.SiteKind.RAIL_STATION => { for b in RAIL_STATION_LAMPS { out.push(b) } }
+        amon.worldgen.SiteKind.MEAT_PLANT => { for b in MEAT_PLANT_LAMPS { out.push(b) } }
+        amon.worldgen.SiteKind.QUARRY => { for b in QUARRY_LAMPS { out.push(b) } }
+        amon.worldgen.SiteKind.RADAR_BASE => { for b in RADAR_BASE_LAMPS { out.push(b) } }
+        _ => {}
+    }
+}
+priv fn spots_of(kind: u8, mut out: Vec<[f64; 4]>) {
+    match kind {
+        amon.worldgen.SiteKind.LIGHTHOUSE => { for b in LIGHTHOUSE_SPOTS { out.push(b) } }
+        amon.worldgen.SiteKind.FUEL_STOP => { for b in FUEL_STOP_SPOTS { out.push(b) } }
+        amon.worldgen.SiteKind.RAIL_STATION => { for b in RAIL_STATION_SPOTS { out.push(b) } }
+        amon.worldgen.SiteKind.MEAT_PLANT => { for b in MEAT_PLANT_SPOTS { out.push(b) } }
+        amon.worldgen.SiteKind.QUARRY => { for b in QUARRY_SPOTS { out.push(b) } }
+        amon.worldgen.SiteKind.RADAR_BASE => { for b in RADAR_BASE_SPOTS { out.push(b) } }
+        _ => {}
+    }
+}
+
+/// Rumbo de la tabla que más se parece a esa dirección.
+priv fn nearest_heading(dx: f64, dz: f64) -> u64 {
+    let best: u64 = 0
+    let most = std.f64.NEG_INFINITY
+    for k in 0..HEADINGS {
+        let along = HEAD_X[k] * dx + HEAD_Z[k] * dz
+        if along > most {
+            most = along
+            best = k
+        }
+    }
+    best
+}
+
+/// Hacia dónde mira el edificio: al lugar por donde el primer camino cruza el borde del sitio. Si ninguno lo cruza,
+/// al camino más cercano.
+priv fn heading_of(w: amon.worldgen.World, s: amon.worldgen.Site) -> u64 {
+    let roads: [f32] = w.globals.roads
+    let edge = s.radius * s.radius
+    let nearest = std.f64.INFINITY
+    let to_x: f64 = 0.0
+    let to_z: f64 = -1.0
+    for i in 0..roads.len() / 8 {
+        let ax = roads[i * 8].to_f64() - s.x
+        let az = roads[i * 8 + 1].to_f64() - s.z
+        let bx = roads[i * 8 + 4].to_f64() - s.x
+        let bz = roads[i * 8 + 5].to_f64() - s.z
+        let a = ax * ax + az * az
+        let b = bx * bx + bz * bz
+        if (a < edge) != (b < edge) {
+            let from = a.sqrt()
+            let t = (s.radius - from) / (b.sqrt() - from)
+            return nearest_heading(ax + (bx - ax) * t, az + (bz - az) * t)
+        }
+        let long = (bx - ax) * (bx - ax) + (bz - az) * (bz - az)
+        let t = if long > 0.0 { (-(ax * (bx - ax) + az * (bz - az)) / long).max(0.0).min(1.0) } else { 0.0 }
+        let x = ax + (bx - ax) * t
+        let z = az + (bz - az) * t
+        let away = x * x + z * z
+        if away < nearest && away > 1.0 {
+            nearest = away
+            to_x = x
+            to_z = z
+        }
+    }
+    nearest_heading(to_x, to_z)
+}
+
+priv const TAU: f64 = 6.283185307179586
+
+/// Un punto del edificio, en el mundo: (x, z).
+pub fn Placed.point(p: Placed, x: f64, z: f64) -> (f64, f64) { (p.x + x * p.cos + z * p.sin, p.z + z * p.cos - x * p.sin) }
+
+/// Lugares de botín de un edificio, en el mundo; vacío = que lo elija la semilla, como antes.
+pub fn Placed.spots(p: Placed, mut out: Vec<Spot>) {
+    let rows: Vec<[f64; 4]> = []
+    spots_of(p.kind, mut rows)
+    for s in rows {
+        let (x, z) = p.point(s[0], s[2])
+        let yaw = p.yaw + s[3]
+        out.push(Spot { x, y: p.y + s[1], z, yaw: if yaw > TAU / 2.0 { yaw - TAU } else if yaw < -TAU / 2.0 { yaw + TAU } else { yaw } })
+    }
+}
+
+/// Todo lo que hay que saber de los sitios de un mundo. Se calcula una vez.
+pub fn SiteMap.new(w: amon.worldgen.World) -> SiteMap {
+    let m = SiteMap {}
+    for s in amon.worldgen.sites_of(w) { m.add(s, heading_of(w, s)) }
+    m
+}
+
+/// Pone un edificio. `heading` = rumbo de la tabla hacia el que mira el frente.
+pub fn SiteMap.add(mut m: SiteMap, s: amon.worldgen.Site, heading: u64) {
+    let rows: Vec<[f64; 7]> = []
+    boxes_of(s.kind, mut rows)
+    let lights: Vec<[f64; 5]> = []
+    lamps_of(s.kind, mut lights)
+    // Adelante = (−seno, −coseno) = el rumbo.
+    let yaw = -TAU * 0.25 - heading.to_f64() * TAU / HEADINGS.to_f64()
+    let p = Placed {
+        kind: s.kind, x: s.x, y: s.y, z: s.z, radius: s.radius, yaw: if yaw < -TAU * 0.5 { yaw + TAU } else { yaw }
+        sin: -HEAD_X[heading], cos: -HEAD_Z[heading], first_box: m.solids.len(), boxes: rows.len(), first_bin: m.start.len()
+    }
+    for l in lights {
+        let (x, z) = p.point(l[0], l[2])
+        m.lamps.push(Lamp { site: m.placed.len(), x, y: p.y + l[1], z, reach: l[3], color: l[4].to_u32() })
+    }
+    for b in rows {
+        let (x, z) = p.point(b[0], b[2])
+        let shape = amon.sim.Collider { kind: amon.sim.ColliderKind.BOX, x, y: p.y + b[1], z, yaw: p.yaw + b[6], hx: b[3], hy: b[4], hz: b[5], id: amon.sim.FIXED_ID }
+        // Las esquinas, giradas con el mismo seno y coseno que usa el choque.
+        let (sin, cos) = shape.yaw.sin_cos()
+        let wide = b[3] * cos.abs() + b[5] * sin.abs() + 1e-6
+        let deep = b[3] * sin.abs() + b[5] * cos.abs() + 1e-6
+        p.reach = p.reach.max((x - p.x).abs() + wide).max((z - p.z).abs() + deep)
+        m.solids.push(Solid { shape, x0: x - wide, z0: z - deep, x1: x + wide, z1: z + deep })
+    }
+    p.side = if rows.is_empty() { 0 } else { (p.reach * 2.0 / BIN).floor().to_i64() + 1 }
+    fill_bins(mut m, p)
+    m.placed.push(p)
+}
+
+priv fn bin_at(p: Placed, from: f64) -> i64 {
+    let b = ((from + p.reach) / BIN).floor()
+    if !(b > 0.0) { 0 } else if b >= p.side.to_f64() { p.side - 1 } else { b.to_i64() }
+}
+
+/// Anota cada caja en todos los cuadros que toca.
+priv fn fill_bins(mut m: SiteMap, p: Placed) {
+    for bz in 0..p.side {
+        for bx in 0..p.side {
+            m.start.push(m.items.len().to_u32())
+            for i in p.first_box..p.first_box + p.boxes {
+                let s = m.solids[i]
+                let x0 = bin_at(p, s.x0 - p.x)
+                let z0 = bin_at(p, s.z0 - p.z)
+                m.solids[i].bin_x = x0
+                m.solids[i].bin_z = z0
+                if bx >= x0 && bx <= bin_at(p, s.x1 - p.x) && bz >= z0 && bz <= bin_at(p, s.z1 - p.z) { m.items.push(i.to_u32()) }
+            }
+        }
+    }
+    m.start.push(m.items.len().to_u32())
+}
+
+/// Agrega a `out` las cajas que tocan el rectángulo, cada una una sola vez. No pide memoria más que la de `out`.
+pub fn SiteMap.colliders(m: SiteMap, min_x: f64, min_z: f64, max_x: f64, max_z: f64, mut out: Vec<amon.sim.Collider>) {
+    for i in 0..m.placed.len() {
+        let p = m.placed[i]
+        if p.side == 0 || max_x < p.x - p.reach || min_x > p.x + p.reach || max_z < p.z - p.reach || min_z > p.z + p.reach { continue }
+        let x0 = bin_at(p, min_x - p.x)
+        let x1 = bin_at(p, max_x - p.x)
+        let z0 = bin_at(p, min_z - p.z)
+        let z1 = bin_at(p, max_z - p.z)
+        for bz in z0..=z1 {
+            for bx in x0..=x1 {
+                let b = p.first_bin + (bz * p.side + bx).to_u64()
+                for k in m.start[b].to_u64()..m.start[b + 1].to_u64() {
+                    let s = m.solids[m.items[k]]
+                    // La da el primer cuadro que comparten la caja y el rectángulo: así no se repite.
+                    if bx != std.num.max(x0, s.bin_x) || bz != std.num.max(z0, s.bin_z) { continue }
+                    if s.x1 < min_x || s.x0 > max_x || s.z1 < min_z || s.z0 > max_z { continue }
+                    out.push(s.shape)
+                }
+            }
+        }
+    }
+}
+
+/// Cajas de un edificio, para saber qué tapa el suelo.
+pub fn SiteMap.solids_of(m: SiteMap, site: u64, mut out: Vec<amon.sim.Collider>) {
+    let p = m.placed[site]
+    for i in p.first_box..p.first_box + p.boxes { out.push(m.solids[i].shape) }
+}

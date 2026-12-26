@@ -1,0 +1,93 @@
+/// Fogata, horno y reciclador. Se llaman una vez por segundo (`MACHINE_STEP_MS`) mientras están encendidos.
+/// `elapsed_ms` es lo que llevan encendidos contando este segundo: con eso alcanza para saber si toca
+/// quemar o reciclar, sin guardar nada más. Cada tanda sale entera o no sale: si algo no entra, se apaga.
+/// Espejo de `shared/src/game/machines.ts`.
+namespace amon.game
+
+/// Cada cuánto se quema una madera y se funde una unidad de cada pila de mineral.
+pub const BURN_MS: f64 = 2000.0
+/// Cada cuánto el reciclador toma una unidad.
+pub const RECYCLE_MS: f64 = 5000.0
+/// Carbón cada diez maderas.
+const CHARCOAL_PER_TEN: f64 = 7.0
+
+priv fn smelts(item: u8) -> u8 {
+    match item {
+        amon.protocol.ItemId.METAL_ORE => amon.protocol.ItemId.METAL
+        amon.protocol.ItemId.SULFUR => amon.protocol.ItemId.SULFUR_POWDER
+        _ => amon.protocol.ItemId.NONE
+    }
+}
+
+/// Chatarra de más por reciclar algo, según el nivel de mesa de su receta.
+const RECYCLE_SCRAP: [u32; 4] = [0, 3, 8, 20]
+
+/// Cuántas tandas de `every` ms hay hasta ahora, si justo se completó una en este segundo; si no, 0.
+priv fn beat(elapsed_ms: f64, every: f64) -> f64 {
+    let done = (elapsed_ms / every).floor()
+    if done > ((elapsed_ms - MACHINE_STEP_MS) / every).floor() { done } else { 0.0 }
+}
+
+/// Un segundo de fogata u horno. Devuelve si sigue encendido.
+pub fn step_oven(piece: u8, mut slots: Vec<amon.protocol.InventorySlot>, on: bool, elapsed_ms: f64) -> bool {
+    if !on || count_item(slots, amon.protocol.ItemId.WOOD) == 0 { return false }
+    let burned = beat(elapsed_ms, BURN_MS)
+    if burned == 0.0 { return true }
+    let next = slots.clone()
+    if !take_item(mut next, amon.protocol.ItemId.WOOD, 1) { return false }
+    let charcoal = (((burned * CHARCOAL_PER_TEN) / 10.0).floor() - (((burned - 1.0) * CHARCOAL_PER_TEN) / 10.0).floor()).to_u32()
+    if add_item(mut next, amon.protocol.ItemId.CHARCOAL, charcoal, 0) < charcoal { return false }
+    if piece == amon.protocol.PieceKind.FURNACE {
+        for i in 0..slots.len() {
+            let product = smelts(slots[i].item)
+            if product == amon.protocol.ItemId.NONE { continue }
+            if !take_from_slot(mut next, i.to_u8(), 1) || add_item(mut next, product, 1, 0) == 0 { return false }
+        }
+    }
+    slots = move next
+    count_item(slots, amon.protocol.ItemId.WOOD) > 0
+}
+
+/// Lo que devuelve reciclar una unidad: la mitad de su costo más chatarra según el nivel, todo dividido por lo
+/// que rinde la receta y hacia abajo. `.None` si no se recicla (recursos y lo que no tiene receta).
+pub fn recycle(item: u8) -> Option<Vec<Cost>> {
+    if !can_recycle(item) { return .None }
+    let .Some(recipe) = recipe_row(item) else { return .None }
+    let scrap = RECYCLE_SCRAP[recipe.workbench] / recipe.yields
+    let out: Vec<Cost> = []
+    let given = false
+    for c in recipe.cost {
+        if c.item == amon.protocol.ItemId.NONE { continue }
+        let count = c.count / (2 * recipe.yields)
+        if c.item == amon.protocol.ItemId.SCRAP {
+            count += scrap
+            given = true
+        }
+        if count > 0 { out.push(Cost { item: c.item, count }) }
+    }
+    if !given && scrap > 0 { out.push(Cost { item: amon.protocol.ItemId.SCRAP, count: scrap }) }
+    .Some(out)
+}
+
+priv fn can_recycle(item: u8) -> bool { recipe_row(item).is_some() && item_def(item).category != .Resource }
+
+/// Un segundo de reciclador. Las balas cargadas de un arma también salen. Sin nada para reciclar se apaga.
+/// Devuelve si sigue encendido.
+pub fn step_recycler(mut slots: Vec<amon.protocol.InventorySlot>, on: bool, elapsed_ms: f64) -> bool {
+    if !on { return false }
+    let index: u8 = 0
+    while index < RECYCLER_INPUTS && !can_recycle(slot_at(slots, index).item) { index += 1 }
+    if index == RECYCLER_INPUTS { return false }
+    if beat(elapsed_ms, RECYCLE_MS) == 0.0 { return true }
+    let slot = slots[index]
+    let .Some(output) = recycle(slot.item) else { return false }
+    if slot.extra > 0 && ranged_of(slot.item) is .Some(def) { output.push(Cost { item: def.ammo, count: slot.extra.to_u32() }) }
+    let next = slots.clone()
+    if !take_from_slot(mut next, index, 1) { return false }
+    let end = next.len()
+    for c in output {
+        if add_item_in(mut next, c.item, c.count, 0, RECYCLER_INPUTS.to_u64(), end) < c.count { return false }
+    }
+    slots = move next
+    true
+}

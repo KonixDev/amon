@@ -1,0 +1,119 @@
+/// Reglas de determinismo: el equivalente de `shared/test/worldgen-rules.test.ts`. El código de esta carpeta solo puede
+/// usar lo que está en estas listas; cualquier otra cuenta puede dar distinto en otra máquina.
+namespace amon.worldgen
+
+/// Lo único de `std` que se nombra con su ruta entera.
+priv const ALLOWED_STD: [str; 7] = [
+    "std.bytes.Bytes", "std.bytes.Reader", "std.bytes.Reader.new", "std.bytes.load_u32_le", "std.f32.from_bits",
+    "std.mem.swap", "std.num.min",
+]
+/// Lo único que se llama con punto. Las cuentas son las cinco primeras; el resto convierte, guarda o lee.
+priv const ALLOWED_CALLS: [str; 34] = [
+    "sqrt", "floor", "abs", "min", "max",
+    "to_f32", "to_f64", "to_i32", "to_i64", "to_u8", "to_u32", "to_u64", "to_bits", "from_bits", "is_finite",
+    "new", "filled", "with_capacity", "len", "push", "try_pop", "clear", "swap", "clone", "contains", "to_vec",
+    "reserve", "push_u32_le", "push_bytes", "load_u32_le", "u32_le", "take", "is_empty", "is_none",
+]
+priv const FORBIDDEN_WORDS: [str; 8] = ["needs", "provide", "extern", "service", "layer", "dbg", "fork", "asm"]
+
+priv fn is_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+priv fn listed(list: [str], name: str) -> bool {
+    for one in list { if one == name { return true } }
+    false
+}
+
+/// Lo que rompe el determinismo en un archivo (vacío = limpio).
+priv fn find_violations(source: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let line: u64 = 0
+    for raw in source.lines() {
+        line += 1
+        let code: [u8] = raw
+        let i: u64 = 0
+        while i < code.len() {
+            let b = code[i]
+            if b == '/' && i + 1 < code.len() && code[i + 1] == '/' { break }
+            if b == '"' {
+                found.push("$line: texto")
+                break
+            }
+            if !is_word(b) {
+                i += 1
+                continue
+            }
+            // Una ruta entera: palabras unidas con puntos. Un número también entra, y no molesta.
+            let from = i
+            while i < code.len() && (is_word(code[i]) || (code[i] == '.' && i + 1 < code.len() && is_word(code[i + 1]))) { i += 1 }
+            let path = raw[from..i].clone()
+            let called = i < code.len() && (code[i] == '(' || code[i] == '<')
+            let dotted = from > 0 && code[from - 1] == '.'
+            if path_breaks_rules(path, called, dotted) { found.push("$line: $path") }
+        }
+    }
+    found
+}
+
+priv fn path_breaks_rules(path: str, called: bool, dotted: bool) -> bool {
+    let parts = path.split(".")
+    for p in parts { if listed(FORBIDDEN_WORDS, p) { return true } }
+    if std.text.is_ascii_digit(path.byte(0)) && !dotted { return false }
+    if !dotted && parts[0] == "std" { return !listed(ALLOWED_STD, path) }
+    if !dotted && parts[0] == "amon" { return parts.len() < 2 || (parts[1] != "config" && parts[1] != "worldgen") }
+    let last = parts[parts.len() - 1].clone()
+    // `.Some(x)` y compañía arman un valor: no son una función.
+    if !called || std.text.is_ascii_upper(last.byte(0)) { return false }
+    (dotted || parts.len() > 1) && !listed(ALLOWED_CALLS, last)
+}
+
+test "el código real está limpio" {
+    provide { std.sys.Host } {
+        let files: u64 = 0
+        let found: Vec<str> = []
+        for one in std.sys.Fs.list("worldgen")? {
+            if one.name == "package.blood" || one.name.ends_with("_tests.blood") { continue }
+            assert one.name.ends_with(".blood")
+            // Son los nombres de los materiales, que no entran en ninguna cuenta.
+            let text = std.sys.Fs.read_text("worldgen/${one.name}")?.lines()
+            let code: Vec<str> = []
+            for l in text { code.push(if l.starts_with("pub const MATERIALS: ") { "" } else { l.clone() }) }
+            for v in find_violations(std.text.join(code, "\n")) { found.push("${one.name}:$v") }
+            files += 1
+        }
+        assert found == []
+        assert files > 8
+    }
+}
+
+test "el paquete solo usa amon.config y no pide permisos" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("worldgen/package.blood")?
+        let from = text.find("\n    deps: [")?
+        let to = text.find("\n    test_deps: [")?
+        let deps: str = text[from..to].clone()
+        assert deps.split("Dep {").len() == 2
+        assert deps.contains("name: \"amon.config\"")
+        assert text.contains("\n    caps: []\n")
+    }
+}
+
+test "detecta lo que no es exacto o depende de la máquina" {
+    let bad: Vec<str> = [
+        "let a = x.sin()", "let a = x.cos()", "let a = x.exp()", "let a = x.pow(y)", "let a = x.powi(2)",
+        "let a = x.mul_add(y, z)", "let a = x.fma(y, z)", "let a = std.f64.sin(x)", "let a = std.f64.fma(x, y, z)",
+        "let f = std.f64.cos", "let a = x.hypot(y)", "let a = x.round()", "let a = x.ln()", "let a = std.f64.PI",
+        "let a = (x + y).tan()", "let a = v[0].atan2(z)", "let a = std.perf.now_ns()", "let a = std.sys.Clock.now()",
+        "pub fn f() needs { std.sys.Random } {}", "provide { std.sys.Host } {", "extern service C {", "dbg(x)",
+        "let a = std.simd.f64x2.splat(x)", "let a = amon.sim.step(x)", "let a = \"hola\"", "std.hash.fnv1a32(v)",
+    ]
+    for code in bad { std.test.assert_eq(code, find_violations(code).len() > 0, true) }
+}
+
+test "acepta lo exacto" {
+    let good: Vec<str> = [
+        "let a = x.sqrt() + y.floor() + z.abs() + x.min(y) + (x + 1.5).max(z)", "// x.sin() en un comentario",
+        "let a = amon.config.SECTOR_SIZE", "let sin = 2.0 * 0.5e3", "return .Some(x)", "let v: Vec<f32> = Vec.with_capacity(3)",
+        "for i in 0..n { v[i] = 1.0 }", "let a = noise(p, x * 0.083, z, 60.0) * 0.16",
+    ]
+    for code in good { std.test.assert_eq(code, find_violations(code), []) }
+}

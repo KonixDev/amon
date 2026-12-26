@@ -1,0 +1,265 @@
+/// Rayos contra terreno, árboles, rocas, piezas y jugadores. No asignan memoria.
+namespace amon.sim
+
+/// Deja el golpe vacío. Hay que llamarla antes de cada consulta nueva.
+pub fn reset_hit(mut hit: RayHit) {
+    hit.kind = HitKind.NONE
+    hit.id = 0
+    hit.distance = std.f64.MAX
+}
+
+/// Rayo que va de un punto a otro.
+pub fn ray_between(x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) -> Ray {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let dz = z1 - z0
+    let length = (dx * dx + dy * dy + dz * dz).sqrt()
+    let inv = if length > 0.0 { 1.0 / length } else { 0.0 }
+    Ray { ox: x0, oy: y0, oz: z0, dx: dx * inv, dy: dy * inv, dz: dz * inv, max: length }
+}
+
+/// Rayo de la mirada: yaw 0 mira a -z y pitch positivo, arriba.
+pub fn ray_from_view(x: f64, y: f64, z: f64, yaw: f64, pitch: f64, max: f64) -> Ray {
+    let (up, flat) = pitch.sin_cos()
+    let (sin, cos) = yaw.sin_cos()
+    Ray { ox: x, oy: y, oz: z, dx: -sin * flat, dy: up, dz: -cos * flat, max }
+}
+
+// Más livianas que `minimum` y `maximum` de `std`, que cuidan los NaN: acá no cambian el resultado.
+@inline
+priv fn least(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+@inline
+priv fn most(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
+
+/// Dónde toca el rayo una forma, con la normal. `t` negativo = no la toca.
+@derive(Copy)
+priv struct Touch { t: f64, nx: f64 = 0.0, ny: f64 = 0.0, nz: f64 = 0.0 }
+
+priv const MISS: Touch = Touch { t: -1.0 }
+
+priv fn record(mut hit: RayHit, ray: Ray, kind: u8, id: u32, touch: Touch) {
+    hit.kind = kind
+    hit.id = id
+    hit.distance = touch.t
+    hit.x = ray.ox + ray.dx * touch.t
+    hit.y = ray.oy + ray.dy * touch.t
+    hit.z = ray.oz + ray.dz * touch.t
+    hit.nx = touch.nx
+    hit.ny = touch.ny
+    hit.nz = touch.nz
+}
+
+/// Largo de cada tramo en que se piden colliders: evita rectángulos enormes en rayos largos.
+priv const CHUNK: f64 = 16.0
+/// Varias veces el mundo más grande: con un largo absurdo el recorrido termina igual.
+priv const MAX_RAY: f64 = 65536.0
+
+/// Primer choque contra terreno, cilindros, cajas y prismas. Devuelve si mejoró `hit`.
+pub fn raycast_world<W: CollisionWorld>(mut w: W, ray: Ray, mut hit: RayHit, mut k: Scratch) -> bool {
+    let max = least(ray.max, MAX_RAY)
+    let any = false
+    let from: f64 = 0.0
+    while from <= max && from < hit.distance {
+        let to = least(max, from + CHUNK)
+        let x0 = ray.ox + ray.dx * from
+        let x1 = ray.ox + ray.dx * to
+        let z0 = ray.oz + ray.dz * from
+        let z1 = ray.oz + ray.dz * to
+        k.near.clear()
+        w.colliders(least(x0, x1), least(z0, z1), most(x0, x1), most(z0, z1), mut k.near)
+        for c in k.near {
+            let touch = if c.kind == ColliderKind.CYLINDER {
+                ray_cylinder(ray, c.x, c.y, c.z, c.radius, c.height, hit.distance)
+            } else if c.kind == ColliderKind.PRISM {
+                ray_prism(ray, c, hit.distance)
+            } else {
+                ray_box(ray, c, hit.distance)
+            }
+            if touch.t < 0.0 { continue }
+            record(mut hit, ray, if c.kind == ColliderKind.CYLINDER { HitKind.CYLINDER } else { HitKind.BOX }, c.id, touch)
+            any = true
+        }
+        from += CHUNK
+    }
+    raycast_terrain(mut w, ray, max, mut hit) || any
+}
+
+/// Próximo cruce de `p + d·t` con un entero, después de `t`.
+priv fn next_cross(p: f64, d: f64, t: f64) -> f64 {
+    if d == 0.0 { return std.f64.INFINITY }
+    let at = p + d * t
+    let line = if d > 0.0 { (at + 1e-7).floor() + 1.0 } else { (at - 1e-7).ceil() - 1.0 };
+    (line - p) / d
+}
+
+/// Exacto contra la malla: el terreno es plano dentro de cada triángulo de 1 m, así que alcanza con mirar
+/// los cruces con las líneas `x`, `z` y la diagonal `x + z` enteras.
+priv fn raycast_terrain<W: CollisionWorld>(mut w: W, ray: Ray, max: f64, mut hit: RayHit) -> bool {
+    let end = least(max, hit.distance)
+    let t: f64 = 0.0
+    let gap = if w.ground(ray.ox, ray.oz) is .Some(g) { ray.oy - g } else { std.f64.INFINITY }
+    while !(gap <= 0.0) {
+        if !(t < end) { return false }
+        let next = least(least(end, next_cross(ray.ox, ray.dx, t)), least(next_cross(ray.oz, ray.dz, t), next_cross(ray.ox + ray.oz, ray.dx + ray.dz, t)))
+        // Tan lejos del origen que sumar un metro no cambia el número: no hay malla que mirar.
+        if !(next > t) { return false }
+        let next_gap = if w.ground(ray.ox + ray.dx * next, ray.oz + ray.dz * next) is .Some(g) { ray.oy + ray.dy * next - g } else { std.f64.INFINITY }
+        if next_gap <= 0.0 {
+            t = if gap == std.f64.INFINITY { next } else { t + (next - t) * (gap / (gap - next_gap)) }
+            break
+        }
+        t = next
+        gap = next_gap
+    }
+    if t > end || t >= hit.distance { return false }
+    let x = ray.ox + ray.dx * t
+    let z = ray.oz + ray.dz * t
+    let here = w.ground(x, z) ?? 0.0
+    let gx = ((w.ground(x + 0.1, z) ?? here) - (w.ground(x - 0.1, z) ?? here)) * 5.0
+    let gz = ((w.ground(x, z + 0.1) ?? here) - (w.ground(x, z - 0.1) ?? here)) * 5.0
+    let inv = 1.0 / (1.0 + gx * gx + gz * gz).sqrt()
+    record(mut hit, ray, HitKind.TERRAIN, 0, Touch { t, nx: -gx * inv, ny: inv, nz: -gz * inv })
+    true
+}
+
+/// Contra un cilindro vertical con la base en `y`.
+priv fn ray_cylinder(ray: Ray, x: f64, y: f64, z: f64, radius: f64, height: f64, before: f64) -> Touch {
+    let px = ray.ox - x
+    let pz = ray.oz - z
+    let dx = ray.dx
+    let dy = ray.dy
+    let dz = ray.dz
+    let near = std.f64.NEG_INFINITY
+    let far = std.f64.INFINITY
+    let a = dx * dx + dz * dz
+    let c = px * px + pz * pz - radius * radius
+    if a > 1e-12 {
+        let b = px * dx + pz * dz
+        let disc = b * b - a * c
+        if disc < 0.0 { return MISS }
+        let root = disc.sqrt()
+        near = (-b - root) / a
+        far = (-b + root) / a
+    } else if c > 0.0 {
+        return MISS
+    }
+    let side = near
+    if dy.abs() > 1e-12 {
+        let t0 = (y - ray.oy) / dy
+        let t1 = (y + height - ray.oy) / dy
+        near = most(near, least(t0, t1))
+        far = least(far, most(t0, t1))
+    } else if ray.oy < y || ray.oy > y + height {
+        return MISS
+    }
+    if near > far || far < 0.0 { return MISS }
+    let t = most(near, 0.0)
+    if t > ray.max || t >= before { return MISS }
+    if near == side {
+        Touch { t, nx: (px + dx * t) / radius, nz: (pz + dz * t) / radius }
+    } else {
+        Touch { t, ny: if dy > 0.0 { -1.0 } else { 1.0 } }
+    }
+}
+
+/// Contra una caja girada (centro en `y`).
+priv fn ray_box(ray: Ray, c: Collider, before: f64) -> Touch {
+    let (sin, cos) = c.yaw.sin_cos()
+    let wx = ray.ox - c.x
+    let wz = ray.oz - c.z
+    let dx = ray.dx * cos - ray.dz * sin
+    let dz = ray.dx * sin + ray.dz * cos
+    let p: [f64; 3] = [wx * cos - wz * sin, ray.oy - c.y, wx * sin + wz * cos]
+    let d: [f64; 3] = [dx, ray.dy, dz]
+    let halves: [f64; 3] = [c.hx, c.hy, c.hz]
+    let near = std.f64.NEG_INFINITY
+    let far = std.f64.INFINITY
+    let axis: u64 = 0
+    for i in 0..3 {
+        let half = halves[i]
+        if d[i].abs() < 1e-12 {
+            if p[i].abs() > half { return MISS }
+            continue
+        }
+        let t0 = (-half - p[i]) / d[i]
+        let t1 = (half - p[i]) / d[i]
+        let enter = least(t0, t1)
+        if enter > near {
+            near = enter
+            axis = i
+        }
+        far = least(far, most(t0, t1))
+    }
+    if near > far || far < 0.0 { return MISS }
+    let t = most(near, 0.0)
+    if t > ray.max || t >= before { return MISS }
+    let against = if d[axis] > 0.0 { -1.0 } else { 1.0 }
+    let lx = if axis == 0 { against } else { 0.0 }
+    let lz = if axis == 2 { against } else { 0.0 }
+    Touch { t, nx: lx * cos + lz * sin, ny: if axis == 1 { against } else { 0.0 }, nz: lz * cos - lx * sin }
+}
+
+/// Contra un prisma triangular (centro en `y`).
+priv fn ray_prism(ray: Ray, c: Collider, before: f64) -> Touch {
+    let (sin, cos) = c.yaw.sin_cos()
+    let wx = ray.ox - c.x
+    let wz = ray.oz - c.z
+    let px = wx * cos - wz * sin
+    let pz = wx * sin + wz * cos
+    let dx = ray.dx * cos - ray.dz * sin
+    let dz = ray.dx * sin + ray.dz * cos
+    let near = std.f64.NEG_INFINITY
+    let far = std.f64.INFINITY
+    let face: u64 = 0
+    // Tres lados y las dos tapas: cada cara deja pasar el rayo solo de un lado.
+    for i in 0..5 {
+        let up: f64 = if i == 3 { 1.0 } else if i == 4 { -1.0 } else { 0.0 }
+        let nx = if i < 3 { PRISM_NX[i] } else { 0.0 }
+        let nz = if i < 3 { PRISM_NZ[i] } else { 0.0 }
+        let out = px * nx + (ray.oy - c.y) * up + pz * nz - (if i < 3 { c.inner } else { c.hy })
+        let speed = dx * nx + ray.dy * up + dz * nz
+        if speed.abs() < 1e-12 {
+            if out > 0.0 { return MISS }
+            continue
+        }
+        let t = -out / speed
+        if speed > 0.0 {
+            far = least(far, t)
+        } else if t > near {
+            near = t
+            face = i
+        }
+    }
+    if near > far || far < 0.0 { return MISS }
+    let t = most(near, 0.0)
+    if t > ray.max || t >= before { return MISS }
+    let lx = if face < 3 { PRISM_NX[face] } else { 0.0 }
+    let lz = if face < 3 { PRISM_NZ[face] } else { 0.0 }
+    Touch { t, nx: lx * cos + lz * sin, ny: if face == 3 { 1.0 } else if face == 4 { -1.0 } else { 0.0 }, nz: lz * cos - lx * sin }
+}
+
+// Cuerpo parado (1,8 m): piernas hasta 0,85, torso hasta 1,5 y cabeza. Agachado se achica parejo.
+priv const LEGS_TOP: f64 = 0.85 / 1.8
+priv const TORSO_TOP: f64 = 1.5 / 1.8
+priv const LEGS_RADIUS: f64 = 0.24
+priv const TORSO_RADIUS: f64 = 0.28
+priv const HEAD_RADIUS: f64 = 0.16
+
+/// Primer choque contra el cuerpo de un jugador, con su zona. Devuelve si mejoró `hit`.
+pub fn raycast_player(p: PlayerPose, id: u32, ray: Ray, mut hit: RayHit) -> bool {
+    let height = player_height(p.crouching)
+    let legs = height * LEGS_TOP
+    let torso = height * TORSO_TOP
+    let a = body_part(p, id, ray, 0.0, LEGS_RADIUS, legs, amon.protocol.HitZone.LEGS, mut hit)
+    let b = body_part(p, id, ray, legs, TORSO_RADIUS, torso - legs, amon.protocol.HitZone.TORSO, mut hit)
+    let c = body_part(p, id, ray, torso, HEAD_RADIUS, height - torso, amon.protocol.HitZone.HEAD, mut hit)
+    a || b || c
+}
+
+priv fn body_part(p: PlayerPose, id: u32, ray: Ray, from: f64, radius: f64, height: f64, zone: u8, mut hit: RayHit) -> bool {
+    let touch = ray_cylinder(ray, p.x, p.y + from, p.z, radius, height, hit.distance)
+    if touch.t < 0.0 { return false }
+    record(mut hit, ray, HitKind.PLAYER, id, touch)
+    hit.zone = zone
+    true
+}

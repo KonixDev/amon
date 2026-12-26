@@ -1,0 +1,312 @@
+/// Sectores de 64 × 64 m: alturas, materiales y objetos.
+namespace amon.worldgen
+
+priv const SIDE: u64 = 65
+/// Con un metro de margen a cada lado, para que las pendientes coincidan entre vecinos.
+priv const PAD: u64 = 67
+priv const MAX_PROPS: u64 = 1024
+
+/// `sx` y `sz` tienen que ser de un sector del mundo: si no, frena el programa.
+pub fn generate_sector(w: World, sx: u32, sz: u32) -> Sector
+    requires sx < w.params.size / amon.config.SECTOR_SIZE && sz < w.params.size / amon.config.SECTOR_SIZE
+{
+    let half = w.params.size.to_f64() * 0.5
+    let x0 = (sx * amon.config.SECTOR_SIZE).to_f64() - half
+    let z0 = (sz * amon.config.SECTOR_SIZE).to_f64() - half
+    // Un sector es la grilla de paso 1 sin su margen: las cuentas son las mismas.
+    let tile = generate_tile(w, x0, z0, 1.0)
+    let heights: Vec<f32> = Vec.with_capacity(SIDE * SIDE)
+    for iz in 0..SIDE {
+        for ix in 0..SIDE { heights.push(tile.heights[(iz + 1) * PAD + ix + 1]) }
+    }
+    let props = scatter(w, sx, sz, x0, z0, heights)
+    Sector { sx, sz, heights, materials: tile.materials, props }
+}
+
+/// Grilla de 65 × 65 a `step` metros, para el relieve con menos detalle. Con `step` 1 da lo mismo que el sector.
+pub fn generate_tile(w: World, x0: f64, z0: f64, step: f64) -> Tile {
+    let heights: Vec<f32> = Vec.with_capacity(PAD * PAD)
+    let river: Vec<f32> = Vec.with_capacity(PAD * PAD)
+    let road: Vec<f32> = Vec.with_capacity(PAD * PAD)
+    let site: Vec<f32> = Vec.with_capacity(PAD * PAD)
+    for iz in 0..PAD {
+        let z = z0 + (iz.to_f64() - 1.0) * step
+        for ix in 0..PAD {
+            let s = surface(w.globals, x0 + (ix.to_f64() - 1.0) * step, z)
+            heights.push(s.h.to_f32())
+            river.push(s.at.river_core.to_f32())
+            road.push(s.at.road_edge.to_f32())
+            site.push(s.at.site_edge.to_f32())
+        }
+    }
+    let materials: Vec<u8> = Vec.filled(SIDE * SIDE * 8, 0)
+    // Con pasos largos la pendiente se aplana: se compensa para no perder la roca de lejos.
+    let k = (0.5 / step) * (if step > 4.0 { 1.4 } else { 1.0 })
+    for iz in 0..SIDE {
+        for ix in 0..SIDE {
+            let p = (iz + 1) * PAD + ix + 1
+            let gx = (heights[p + 1].to_f64() - heights[p - 1].to_f64()) * k
+            let gz = (heights[p + PAD].to_f64() - heights[p - PAD].to_f64()) * k
+            let weights = paint(w.globals, x0 + ix.to_f64() * step, z0 + iz.to_f64() * step, Ground {
+                h: heights[p].to_f64(),
+                slope: (gx * gx + gz * gz).sqrt(),
+                river: river[p].to_f64(),
+                road_edge: road[p].to_f64(),
+                site_edge: site[p].to_f64(),
+            })
+            quantize(weights, mut materials, iz * SIDE + ix)
+        }
+    }
+    Tile { heights, materials }
+}
+
+/// Lo que decide de qué es el suelo en un vértice.
+@derive(Copy)
+priv struct Ground {
+    h: f64
+    slope: f64
+    river: f64
+    road_edge: f64
+    site_edge: f64
+}
+
+/// Reparte el suelo entre los 8 materiales, de abajo hacia arriba. Índices según MATERIALS.
+priv fn paint(g: Globals, x: f64, z: f64, at: Ground) -> [f64; 8] {
+    let n = g.n.to_u64()
+    let h = at.h
+    let n1 = noise(g.perm, x * 0.043, z * 0.043, 80.0)
+    let n2 = noise(g.perm, x * 0.19, z * 0.19, 81.0)
+    let mix = n1 * 0.6 + n2 * 0.4
+    let cliff = sample_grid(g.cliff, n, x, z)
+    let moisture = sample_grid(g.moisture, n, x, z)
+    let w: [f64; 8] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    cover(mut w, 1, 1.0 - smoothstep(0.34, 0.56, moisture + mix * 0.12))
+    cover(mut w, 1, smoothstep(85.0, 135.0, h + mix * 18.0) * 0.7)
+    cover(mut w, 3, smoothstep(0.15, 0.55, forest_density(g, x, z, h) + mix * 0.15) * 0.9)
+    cover(mut w, 2, smoothstep(0.42, 0.62, at.slope + mix * 0.12) * 0.75)
+    cover(mut w, 4, smoothstep(105.0, 165.0, h + mix * 25.0) * 0.55)
+    cover(mut w, 7, smoothstep(158.0, 182.0, h + mix * 22.0) * (1.0 - smoothstep(0.8, 1.15, at.slope)))
+    // Costa: arena en las playas, canto rodado al pie de los acantilados.
+    let shore = 1.0 - smoothstep(2.2, 4.4, h + mix * 1.3)
+    cover(mut w, 6, shore * (1.0 - cliff * 0.75))
+    cover(mut w, 4, shore * smoothstep(0.35, 0.8, cliff))
+    cover(mut w, 5, smoothstep(0.72, 1.0, at.slope + mix * 0.14))
+    cover(mut w, 4, at.river)
+    cover(mut w, 2, (1.0 - smoothstep(0.2, 2.6, at.road_edge + mix * 0.8)) * 0.8)
+    cover(mut w, 4, 1.0 - smoothstep(-0.8, 0.5, at.road_edge + mix * 0.5))
+    cover(mut w, 2, (1.0 - smoothstep(-6.0, 5.0, at.site_edge + mix * 4.0)) * 0.6)
+    cover(mut w, 4, (1.0 - smoothstep(-14.0, -3.0, at.site_edge + mix * 6.0)) * 0.6)
+    w
+}
+
+@inline
+priv fn cover(mut w: [f64; 8], material: u64, alpha: f64) {
+    if alpha <= 0.0 { return }
+    let a = if alpha > 1.0 { 1.0 } else { alpha }
+    for k in 0u64..8 { w[k] *= 1.0 - a }
+    w[material] += a
+}
+
+/// Pasa a bytes que suman exactamente 255: lo que falta va al material dominante.
+priv fn quantize(w: [f64; 8], mut out: [u8], vertex: u64) {
+    let left: i32 = 255
+    let top: u64 = 0
+    for k in 0u64..8 {
+        if w[k] > w[top] { top = k }
+        let v = (w[k] * 255.0).floor().to_i32()
+        left -= v
+        out[material_at(vertex, k)] = v.to_u8()
+    }
+    let at = material_at(vertex, top)
+    out[at] = (out[at].to_i32() + left).to_u8()
+}
+
+@inline
+priv fn material_at(vertex: u64, k: u64) -> u64 {
+    vertex * 4 + (if k < 4 { k } else { SIDE * SIDE * 4 + k - 4 })
+}
+
+/// Altura del suelo dentro del sector, igual a la malla: cada cuadro de 1 m se parte
+/// por la diagonal que va de (x+1, z) a (x, z+1).
+pub fn ground_from_heights(heights: [f32], lx: f64, lz: f64) -> f64 {
+    let x = clamp(lx, 0.0, 64.0)
+    let z = clamp(lz, 0.0, 64.0)
+    let cx = x.floor().min(63.0)
+    let cz = z.floor().min(63.0)
+    let fx = x - cx
+    let fz = z - cz
+    let i = cz.to_u64() * SIDE + cx.to_u64()
+    let h10 = heights[i + 1].to_f64()
+    let h01 = heights[i + SIDE].to_f64()
+    if fx + fz <= 1.0 {
+        let h00 = heights[i].to_f64()
+        return h00 + (h10 - h00) * fx + (h01 - h00) * fz
+    }
+    let h11 = heights[i + SIDE + 1].to_f64()
+    h11 + (h01 - h11) * (1.0 - fx) + (h10 - h11) * (1.0 - fz)
+}
+
+priv fn slope_at(heights: [f32], lx: f64, lz: f64) -> f64 {
+    let ix = clamp((lx + 0.5).floor(), 1.0, 63.0).to_u64()
+    let iz = clamp((lz + 0.5).floor(), 1.0, 63.0).to_u64()
+    let i = iz * SIDE + ix
+    let gx = (heights[i + 1].to_f64() - heights[i - 1].to_f64()) * 0.5
+    let gz = (heights[i + SIDE].to_f64() - heights[i - SIDE].to_f64()) * 0.5
+    (gx * gx + gz * gz).sqrt()
+}
+
+/// Un lugar candidato, en metros dentro del sector, con sus tres números al azar.
+@derive(Copy)
+priv struct Pick {
+    lx: f64
+    lz: f64
+    a: f64
+    b: f64
+    c: f64
+}
+
+/// Grilla de candidatos con corrimiento al azar: nunca se amontonan y no hay costura entre sectores.
+@derive(Copy)
+priv struct Layer {
+    step: f64
+    spread: f64
+    per: u32
+    salt: u32
+}
+
+@inline
+priv fn pick(l: Layer, i: u32) -> Pick {
+    let h1 = hash32(l.salt, i, 1)
+    let h2 = hash32(l.salt, i, 2)
+    let jx = 0.5 + ((h1 & 0xffff).to_f64() / 65535.0 - 0.5) * l.spread
+    let jz = 0.5 + ((h1 >> 16).to_f64() / 65535.0 - 0.5) * l.spread
+    Pick {
+        lx: ((i % l.per).to_f64() + jx) * l.step,
+        lz: ((i / l.per).to_f64() + jz) * l.step,
+        a: (h2 & 1023).to_f64() / 1024.0,
+        b: ((h2 >> 10) & 1023).to_f64() / 1024.0,
+        c: (h2 >> 20).to_f64() / 4096.0,
+    }
+}
+
+/// Los objetos de un sector mientras se van poniendo.
+priv struct Scatter {
+    x0: f64
+    z0: f64
+    /// Los primeros `solid` son nodos y rocas grandes: lo demás los esquiva.
+    solid: u64 = 0
+    props: Props = Props {}
+}
+
+priv fn add_prop(mut s: Scatter, kind: u8, p: Pick, y: f64, scale: f64) {
+    if s.props.kind.len() == MAX_PROPS { return }
+    s.props.kind.push(kind)
+    s.props.x.push((s.x0 + p.lx).to_f32())
+    s.props.y.push(y.to_f32())
+    s.props.z.push((s.z0 + p.lz).to_f32())
+    s.props.yaw.push((p.c * TAU).to_f32())
+    s.props.scale.push(scale.to_f32())
+}
+
+priv fn blocked(s: Scatter, p: Pick, gap: f64) -> bool {
+    for i in 0..s.solid {
+        let dx = s.props.x[i].to_f64() - s.x0 - p.lx
+        let dz = s.props.z[i].to_f64() - s.z0 - p.lz
+        if dx * dx + dz * dz < gap * gap { return true }
+    }
+    false
+}
+
+/// Punto seco, fuera de caminos y sitios.
+priv fn is_open(g: Globals, x: f64, z: f64, margin: f64) -> bool {
+    let f = sample_features(g, x, z)
+    f.river_core <= 0.0 && f.road_edge > margin && f.site_edge > margin
+}
+
+priv fn scatter(w: World, sx: u32, sz: u32, x0: f64, z0: f64, heights: [f32]) -> Props {
+    let s = Scatter { x0, z0 }
+    let sector = sz * 4096 + sx
+    let seed = w.params.seed
+    scatter_nodes(w.globals, mut s, heights, Layer { step: 32.0, spread: 0.625, per: 2, salt: hash32(seed, sector, 101) })
+    scatter_rocks(w.globals, mut s, heights, Layer { step: 16.0, spread: 0.6, per: 4, salt: hash32(seed, sector, 102) })
+    s.solid = s.props.kind.len()
+    scatter_plants(w.globals, mut s, heights, Layer { step: 4.0, spread: 0.62, per: 16, salt: hash32(seed, sector, 103) })
+    scatter_pebbles(w.globals, mut s, heights, Layer { step: 8.0, spread: 0.8, per: 8, salt: hash32(seed, sector, 104) })
+    s.props
+}
+
+/// Nodos de mineral: uno cada 32 × 32 m como mucho, a 12 m o más entre sí.
+priv fn scatter_nodes(g: Globals, mut s: Scatter, heights: [f32], l: Layer) {
+    for i in 0..l.per * l.per {
+        let p = pick(l, i)
+        let y = ground_from_heights(heights, p.lx, p.lz)
+        let slope = slope_at(heights, p.lx, p.lz)
+        if y < 3.0 || slope > 0.85 { continue }
+        let x = s.x0 + p.lx
+        let z = s.z0 + p.lz
+        let rocky = clamp(sample_grid(g.rough, g.n.to_u64(), x, z) * 0.5 + slope * 0.7 + smoothstep(20.0, 90.0, y) * 0.35, 0.0, 1.0)
+        if p.a > 0.16 + rocky * 0.55 || !is_open(g, x, z, 3.0) { continue }
+        let metal = 0.24 + rocky * 0.16
+        let sulfur = 0.1 + smoothstep(25.0, 110.0, y) * 0.2
+        let kind = if p.b < sulfur { PropKind.SULFUR_NODE } else if p.b < sulfur + metal { PropKind.METAL_NODE } else { PropKind.STONE_NODE }
+        add_prop(mut s, kind, p, y, 0.85 + p.a * 0.4)
+    }
+}
+
+/// Rocas: laderas fuertes, alta montaña y pie de los acantilados.
+priv fn scatter_rocks(g: Globals, mut s: Scatter, heights: [f32], l: Layer) {
+    for i in 0..l.per * l.per {
+        let p = pick(l, i)
+        let y = ground_from_heights(heights, p.lx, p.lz)
+        if y < -3.0 { continue }
+        let slope = slope_at(heights, p.lx, p.lz)
+        let x = s.x0 + p.lx
+        let z = s.z0 + p.lz
+        let cliff = sample_grid(g.cliff, g.n.to_u64(), x, z)
+        let coast = (1.0 - smoothstep(1.0, 5.0, y)) * (0.04 + cliff * 0.45)
+        let chance = coast + smoothstep(0.4, 0.9, slope) * 0.5 + smoothstep(90.0, 170.0, y) * 0.16 + 0.015
+        // `s.solid` todavía es 0, igual que en TypeScript: `blocked` no frena a ninguna en esta capa.
+        if p.a > chance || !is_open(g, x, z, 5.0) || blocked(s, p, 7.0) { continue }
+        add_prop(mut s, if p.b < 0.35 { PropKind.ROCK_LARGE } else { PropKind.ROCK_MEDIUM }, p, y, 0.7 + p.b * 0.75)
+    }
+}
+
+/// Árboles y arbustos.
+priv fn scatter_plants(g: Globals, mut s: Scatter, heights: [f32], l: Layer) {
+    for i in 0..l.per * l.per {
+        let p = pick(l, i)
+        let y = ground_from_heights(heights, p.lx, p.lz)
+        if y < 2.6 { continue }
+        let slope = slope_at(heights, p.lx, p.lz)
+        if slope > 0.7 { continue }
+        let x = s.x0 + p.lx
+        let z = s.z0 + p.lz
+        let density = forest_density(g, x, z, y)
+        let tree = density * 0.62 * (1.0 - smoothstep(0.45, 0.7, slope))
+        let bush = 0.012 + density * (1.0 - density) * 0.22
+        if p.a > tree + bush || !is_open(g, x, z, 2.2) || blocked(s, p, 3.0) { continue }
+        if p.a > tree {
+            if y < 120.0 { add_prop(mut s, PropKind.BUSH, p, y, 0.7 + p.b * 0.6) }
+            continue
+        }
+        // El límite del bosque y los bordes ralos tienen más árboles secos.
+        let dead = 0.03 + (1.0 - density) * 0.09 + smoothstep(80.0, 130.0, y) * 0.12
+        let high = smoothstep(25.0, 95.0, y)
+        let which = (p.b - dead) / (1.0 - dead)
+        let kind = if p.b < dead { PropKind.DEAD_TREE } else if which < 0.5 - high * 0.35 { PropKind.PINE_A } else if which < 0.8 - high * 0.3 { PropKind.PINE_B } else { PropKind.PINE_C }
+        add_prop(mut s, kind, p, y, (0.78 + p.b * 0.5) * (1.0 - high * 0.25))
+    }
+}
+
+/// Piedra suelta de tamaño chico.
+priv fn scatter_pebbles(g: Globals, mut s: Scatter, heights: [f32], l: Layer) {
+    for i in 0..l.per * l.per {
+        let p = pick(l, i)
+        let y = ground_from_heights(heights, p.lx, p.lz)
+        if y < -2.0 { continue }
+        let slope = slope_at(heights, p.lx, p.lz)
+        let chance = 0.02 + (1.0 - smoothstep(0.5, 4.0, y)) * 0.1 + smoothstep(0.35, 0.8, slope) * 0.22 + smoothstep(90.0, 160.0, y) * 0.12
+        if p.a > chance || !is_open(g, s.x0 + p.lx, s.z0 + p.lz, 1.0) || blocked(s, p, 3.0) { continue }
+        add_prop(mut s, PropKind.ROCK_SMALL, p, y, 0.6 + p.b * 0.8)
+    }
+}

@@ -1,0 +1,137 @@
+/// Predicción del jugador propio: aplica cada entrada ya, y la repite sobre lo que confirma el servidor. Espejo de
+/// `client/src/game/prediction.ts`.
+namespace amon.client
+
+pub const STEP: f64 = 1.0 / 30.0
+/// Más lejos que esto no es un error de cálculo: es una reaparición o un empujón. Va directo.
+pub const SNAP_DISTANCE: f64 = 3.0
+/// En cuánto se borra el 63 % de una diferencia.
+const SMOOTH_SEC: f64 = 0.09
+/// Entradas guardadas: dos segundos. Con más atraso ya no vale la pena adivinar.
+const MAX_PENDING: u64 = 60
+
+@derive(Copy, Eq)
+pub struct NumberedInput { pub seq: u32, pub buttons: u16, pub yaw: f64, pub pitch: f64 }
+
+/// Pies y altura de los ojos, para dibujar.
+@derive(Copy, Eq)
+pub struct FeetView { pub x: f64 = 0.0, pub y: f64 = 0.0, pub z: f64 = 0.0, pub eyes: f64 = 1.65 }
+
+pub struct Predictor {
+    pub state: amon.sim.PlayerState = amon.sim.PlayerState { x: 0.0, y: 0.0, z: 0.0 }
+    priv pending: Vec<NumberedInput> = []
+    priv seq: u32 = 0
+    priv last_ack: u32 = 0
+    /// Posición del paso anterior: el dibujo interpola entre las dos.
+    priv before: amon.protocol.Vec3 = amon.protocol.Vec3 {}
+    /// Lo que falta borrar de la última corrección.
+    priv error: amon.protocol.Vec3 = amon.protocol.Vec3 {}
+    priv eyes: f64 = 1.65
+    /// Lo que falta subir (o bajar) del último escalón: los pies ya están arriba y los ojos llegan después.
+    priv stair: f64 = 0.0
+    /// Metros de la última corrección, y cuántas hubo: para medir.
+    pub last_error: f64 = 0.0
+    pub corrections: u32 = 0
+}
+
+/// Entrada nueva o reconexión: la numeración arranca de cero.
+pub fn Predictor.reset(mut p: Predictor, x: f64, y: f64, z: f64) {
+    p.state = amon.sim.PlayerState { x, y, z }
+    p.pending.clear()
+    p.seq = 0
+    p.last_ack = 0
+    p.settle()
+}
+
+pub fn Predictor.unconfirmed(p: Predictor) -> u64 { p.pending.len() }
+
+/// Un paso. Devuelve la entrada para mandar, o nada si falta el sector: se espera y no se manda nada.
+pub fn Predictor.step<W: amon.sim.CollisionWorld>(mut p: Predictor, buttons: u16, yaw: f64, pitch: f64, mut w: W, mut k: amon.sim.Scratch) -> Option<NumberedInput> {
+    if w.ground(p.state.x, p.state.z).is_none() { return .None }
+    p.seq = p.seq.wrapping_add(1)
+    let sent = NumberedInput { seq: p.seq, buttons, yaw: yaw.to_f32().to_f64(), pitch: pitch.to_f32().to_f64() }
+    p.pending.push(sent)
+    if p.pending.len() > MAX_PENDING { p.pending.drop_front(1) }
+    p.before = amon.protocol.Vec3 { x: p.state.x, y: p.state.y, z: p.state.z }
+    let grounded = p.state.grounded
+    amon.sim.step_player(mut p.state, amon.sim.PlayerInput { buttons, yaw: sent.yaw, pitch: sent.pitch }, STEP, mut w, mut k)
+    if grounded && p.state.grounded {
+        // Más de lo que da una ladera caminable: es un escalón, no una cuesta.
+        let dx = p.state.x - p.before.x
+        let dz = p.state.z - p.before.z
+        let rise = p.state.y - p.before.y
+        if rise.abs() > (dx * dx + dz * dz).sqrt() * amon.sim.MAX_SLOPE + 0.04 {
+            p.before.y += rise
+            p.stair = (p.stair - rise).max(-0.6).min(0.6)
+        }
+    }
+    .Some(sent)
+}
+
+/// Estado confirmado hasta `ack`: se vuelve ahí y se repite lo que falta confirmar.
+pub fn Predictor.reconcile<W: amon.sim.CollisionWorld>(mut p: Predictor, me: amon.protocol.SelfState, ack: u32, mut w: W, mut k: amon.sim.Scratch) {
+    if ack < p.last_ack { return }
+    p.last_ack = ack
+    let done: u64 = 0
+    while done < p.pending.len() && p.pending[done].seq <= ack { done += 1 }
+    if done > 0 { p.pending.drop_front(done) }
+    let old = p.state
+    amon.sim.restore_player(mut p.state, me)
+    // Sin suelo no se repite nada: se queda en lo que dijo el servidor.
+    for i in 0..p.pending.len() {
+        let input = p.pending[i]
+        amon.sim.step_player(mut p.state, amon.sim.PlayerInput { buttons: input.buttons, yaw: input.yaw, pitch: input.pitch }, STEP, mut w, mut k)
+    }
+    let dx = p.state.x - old.x
+    let dy = p.state.y - old.y
+    let dz = p.state.z - old.z
+    let distance = (dx * dx + dy * dy + dz * dz).sqrt()
+    p.last_error = distance
+    if distance < 1e-4 { return }
+    p.corrections = p.corrections.saturating_add(1)
+    if !(distance <= SNAP_DISTANCE) {
+        p.settle()
+        return
+    }
+    // El dibujo sigue donde estaba y la diferencia se va borrando.
+    p.before.x += dx
+    p.before.y += dy
+    p.before.z += dz
+    p.error.x -= dx
+    p.error.y -= dy
+    p.error.z -= dz
+    let e = p.error
+    if (e.x * e.x + e.y * e.y + e.z * e.z).sqrt() > SNAP_DISTANCE { p.settle() }
+}
+
+/// Muerto: manda el servidor, sin adivinar.
+pub fn Predictor.follow(mut p: Predictor, me: amon.protocol.SelfState, ack: u32) {
+    p.last_ack = std.num.max(p.last_ack, ack)
+    p.pending.clear()
+    amon.sim.restore_player(mut p.state, me)
+    p.settle()
+}
+
+/// `alpha` (0–1) es cuánto pasó del paso siguiente.
+pub fn Predictor.view(mut p: Predictor, alpha: f64, dt: f64) -> FeetView {
+    let keep = (-dt / SMOOTH_SEC).exp()
+    p.error.x *= keep
+    p.error.y *= keep
+    p.error.z *= keep
+    p.stair *= (-dt / 0.085).exp()
+    // Agacharse lleva dos décimas y media; pararse, un poco más.
+    let eyes = amon.sim.eye_height(p.state.crouching)
+    p.eyes += (eyes - p.eyes) * (1.0 - (-dt / (if eyes < p.eyes { 0.085 } else { 0.11 })).exp())
+    FeetView {
+        x: p.before.x + (p.state.x - p.before.x) * alpha + p.error.x,
+        y: p.before.y + (p.state.y - p.before.y) * alpha + p.error.y + p.stair,
+        z: p.before.z + (p.state.z - p.before.z) * alpha + p.error.z,
+        eyes: p.eyes,
+    }
+}
+
+priv fn Predictor.settle(mut p: Predictor) {
+    p.before = amon.protocol.Vec3 { x: p.state.x, y: p.state.y, z: p.state.z }
+    p.error = amon.protocol.Vec3 {}
+    p.stair = 0.0
+}

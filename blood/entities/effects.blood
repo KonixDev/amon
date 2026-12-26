@@ -1,0 +1,215 @@
+/// Astillas, polvo, chispas, fogonazos, explosiones y luces de mecha. Cupos fijos: no asigna memoria al jugar.
+/// Espejo de `client/src/render/entities/effects.ts`.
+namespace amon.entities
+
+const MAX_BITS: u64 = 768
+const BLAST_POOL: u64 = 10
+const SMOKE_POOL: u64 = 32
+const FUSE_POOL: u64 = 8
+const FLASH_POOL: u64 = 4
+const BLAST_SECONDS: f64 = 0.28
+/// Donde se guarda un punto apagado.
+const FAR_BELOW: f32 = -9999.0
+
+@derive(Copy)
+pub struct ImpactLook { pub color: u32, pub count: u64, pub speed: f64, pub life: f64 }
+
+pub fn impact_look(kind: u8) -> Option<ImpactLook> {
+    match kind {
+        // La tierra y la madera las pone `debris.blood`; la piedra, además, suelta un par de chispas.
+        amon.protocol.ImpactKind.STONE => .Some(ImpactLook { color: 0xffc46b, count: 5, speed: 3.4, life: 0.2 })
+        amon.protocol.ImpactKind.METAL => .Some(ImpactLook { color: 0xffc46b, count: 14, speed: 4.5, life: 0.3 })
+        amon.protocol.ImpactKind.FLESH => .Some(ImpactLook { color: 0x7a1512, count: 14, speed: 1.9, life: 0.5 })
+        amon.protocol.ImpactKind.EXPLOSION => .Some(ImpactLook { color: 0xff8a3b, count: 48, speed: 7.5, life: 0.95 })
+        _ => .None
+    }
+}
+
+/// Azar para lo que solo se mira.
+@derive(Copy)
+pub struct Dice { pub seed: u32 = 0x9e3779b9 }
+/// De 0 a 1, sin llegar.
+pub fn Dice.roll(mut d: Dice) -> f64 {
+    d.seed ^= d.seed << 13
+    d.seed ^= d.seed >> 17
+    d.seed ^= d.seed << 5
+    d.seed.to_f64() / 4294967296.0
+}
+
+/// Lo que comparten los carteles, las llamas y los fogonazos.
+@derive(Copy)
+pub struct EffectLook { pub glow: u32 = 0, pub smoke: u32 = 0, pub label: u32 = 0, pub sparks: u32 = 0, pub texture: u32 = 0, pub quad: u32 = 0 }
+
+/// Redondel blanco que se desvanece: 1 en el centro, 0,75 a tres décimos y 0 en el borde.
+pub fn glow_pixels() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for y in 0..64 {
+        for x in 0..64 {
+            let d = (x.to_f64() - 31.5).hypot(y.to_f64() - 31.5) / 32.0
+            let a = if d < 0.3 { 1.0 - d / 0.3 * 0.25 } else { 0.75 * (1.0 - (d - 0.3) / 0.7).max(0.0) }
+            for _ in 0..3 { out.push(255) }
+            out.push((a * 255.0 + 0.5).floor().to_u8())
+        }
+    }
+    out
+}
+
+pub fn EffectLook.make(mut r: amon.gfx.Renderer) -> EffectLook needs { amon.web.Gl } {
+    let texture = r.texture(amon.gfx.TextureSpec { width: 64, height: 64, mipmaps: true })
+    r.write_pixels(texture, 0, glow_pixels())
+    r.mipmaps(texture)
+    let glow = r.material(amon.gfx.Material { name: "brillo", kind: .Sprite, map: texture, blending: .Additive, depth_write: false, tone_mapped: false })
+    let smoke = r.material(amon.gfx.Material { name: "humo", kind: .Sprite, map: texture, blending: .Alpha, depth_write: false })
+    // Con prueba de profundidad: el nombre se esconde detrás de las cosas y no delata a nadie.
+    let label = r.material(amon.gfx.Material { name: "nombre", kind: .Sprite, map: texture, blending: .Alpha, depth_write: false, tone_mapped: false, fog: false })
+    let sparks = r.material(amon.gfx.Material { name: "astillas", kind: .Points, map: texture, vertex_colors: true, blending: .Alpha, alpha_test: 0.25, depth_write: false })
+    EffectLook { glow, smoke, label, sparks, texture, quad: r.geometry(amon.gfx.quad_geometry(), amon.gfx.TRIANGLES) }
+}
+
+/// Un cuadro de cara a la cámara.
+pub fn EffectLook.sprite(l: EffectLook, mut r: amon.gfx.Renderer, material: u32, at: amon.gfx.Vec3, width: f64, height: f64, color: amon.gfx.Vec3, opacity: f64) needs { amon.web.Gl } {
+    r.push(amon.gfx.Draw {
+        mesh: l.quad, material, matrix: amon.gfx.Mat4.compose(at, amon.gfx.Quat {}, amon.gfx.vec3(width, height, 1.0)), cull: false, receive: false
+        color: [color.x.to_f32(), color.y.to_f32(), color.z.to_f32(), opacity.to_f32()]
+    })
+}
+
+@derive(Copy)
+priv struct Puff { at: amon.gfx.Vec3 = amon.gfx.Vec3 {}, left: f64 = 0.0, duration: f64 = 1.35, vx: f64 = 0.0, vy: f64 = 0.0, vz: f64 = 0.0 }
+
+pub struct Effects {
+    pub position: Vec<f32> = []
+    color: Vec<f32> = []
+    velocity: Vec<f32> = []
+    pub life: Vec<f32> = []
+    mesh: u32 = 0
+    /// Queda algún pedazo en el aire.
+    pub alive: bool = false
+    dirty: bool = false
+    next: u64 = 0
+    flashes: Vec<Puff> = []
+    blasts: Vec<Puff> = []
+    smokes: Vec<Puff> = []
+    next_blast: u64 = 0
+    next_smoke: u64 = 0
+    fuses: Vec<FuseLight> = []
+    dice: Dice = Dice {}
+}
+
+pub fn Effects.new() -> Effects {
+    Effects {
+        position: Vec.filled(MAX_BITS * 3, FAR_BELOW), color: Vec.filled(MAX_BITS * 4, 1.0), velocity: Vec.filled(MAX_BITS * 3, 0.0), life: Vec.filled(MAX_BITS, 0.0)
+        flashes: Vec.filled(FLASH_POOL, Puff {}), blasts: Vec.filled(BLAST_POOL, Puff {}), smokes: Vec.filled(SMOKE_POOL, Puff {}), fuses: Vec.with_capacity(FUSE_POOL)
+    }
+}
+
+pub fn Effects.impact(mut e: Effects, kind: u8, x: f64, y: f64, z: f64) {
+    let .Some(look) = impact_look(kind) else { return }
+    let tint = amon.gfx.color(look.color)
+    let is_blast = kind == amon.protocol.ImpactKind.EXPLOSION
+    for n in 0..look.count {
+        let i = e.next
+        e.next = (e.next + 1) % MAX_BITS
+        let shade = if is_blast && n % 3 == 0 { 0.22 } else { 0.7 + e.dice.roll() * 0.5 }
+        e.position[i * 3] = x.to_f32()
+        e.position[i * 3 + 1] = y.to_f32()
+        e.position[i * 3 + 2] = z.to_f32()
+        e.color[i * 4] = (tint.x * shade).to_f32()
+        e.color[i * 4 + 1] = (tint.y * shade).to_f32()
+        e.color[i * 4 + 2] = (tint.z * shade).to_f32()
+        let angle = e.dice.roll() * std.f64.PI * 2.0
+        let out = (if is_blast { 0.25 + e.dice.roll() * 0.85 } else { e.dice.roll() * 0.6 }) * look.speed
+        e.velocity[i * 3] = (angle.cos() * out).to_f32()
+        e.velocity[i * 3 + 1] = ((0.3 + e.dice.roll() * 0.7) * look.speed).to_f32()
+        e.velocity[i * 3 + 2] = (angle.sin() * out).to_f32()
+        e.life[i] = (look.life * (0.6 + e.dice.roll() * 0.7)).to_f32()
+    }
+    e.alive = true
+    if !is_blast { return }
+    e.blasts[e.next_blast] = Puff { at: amon.gfx.vec3(x, y + 0.15, z), left: BLAST_SECONDS, duration: BLAST_SECONDS }
+    e.next_blast = (e.next_blast + 1) % BLAST_POOL
+    for s in 0..4 {
+        let a = s.to_f64() * std.f64.PI / 2.0 + e.dice.roll() * 0.7
+        let away = 0.25 + e.dice.roll() * 0.35
+        let at = amon.gfx.vec3(x + a.cos() * away, y + 0.2 + e.dice.roll() * 0.3, z + a.sin() * away)
+        let vx = a.cos() * (0.6 + e.dice.roll() * 0.9)
+        let vy = 1.4 + e.dice.roll() * 1.1
+        let vz = a.sin() * (0.6 + e.dice.roll() * 0.9)
+        let duration = 1.15 + e.dice.roll() * 0.45
+        e.smokes[e.next_smoke] = Puff { at, left: duration, duration, vx, vy, vz }
+        e.next_smoke = (e.next_smoke + 1) % SMOKE_POOL
+    }
+}
+
+pub fn Effects.set_fuses(mut e: Effects, lights: Vec<FuseLight>) {
+    e.fuses.clear()
+    for l in lights { if e.fuses.len() < FUSE_POOL { e.fuses.push(l) } }
+}
+
+/// Fogonazo de otro jugador.
+pub fn Effects.muzzle(mut e: Effects, at: amon.gfx.Vec3) {
+    let free: u64 = 0
+    for i in 0..e.flashes.len() {
+        if e.flashes[i].left <= 0.0 {
+            free = i
+            break
+        }
+    }
+    e.flashes[free] = Puff { at, left: 0.06 }
+}
+
+pub fn Effects.step(mut e: Effects, dt: f64) {
+    for i in 0..e.flashes.len() { if e.flashes[i].left > 0.0 { e.flashes[i].left -= dt } }
+    for i in 0..e.blasts.len() { if e.blasts[i].left > 0.0 { e.blasts[i].left -= dt } }
+    for i in 0..e.smokes.len() {
+        let s = e.smokes[i]
+        if s.left <= 0.0 { continue }
+        s.left -= dt
+        s.at = s.at.add_scaled(amon.gfx.vec3(s.vx, s.vy, s.vz), dt)
+        s.vy *= (-dt * 1.4).exp()
+        e.smokes[i] = s
+    }
+    if !e.alive { return }
+    e.alive = false
+    e.dirty = true
+    let step = dt.to_f32()
+    let fall = (9.81 * dt).to_f32()
+    for i in 0..MAX_BITS {
+        if e.life[i] <= 0.0 { continue }
+        e.alive = true
+        e.life[i] -= step
+        let o = i * 3
+        if e.life[i] <= 0.0 {
+            e.position[o + 1] = FAR_BELOW
+            continue
+        }
+        e.velocity[o + 1] -= fall
+        for k in 0..3 { e.position[o + k] += e.velocity[o + k] * step }
+    }
+}
+
+pub fn Effects.draw(mut e: Effects, mut r: amon.gfx.Renderer, look: EffectLook) needs { amon.web.Gl } {
+    if e.mesh == 0 { e.mesh = r.geometry(amon.gfx.Geometry { position: e.position.clone(), color: e.color.clone() }, amon.gfx.POINTS) }
+    let flash = amon.gfx.color(0xffc873)
+    for f in e.flashes { if f.left > 0.0 { look.sprite(mut r, look.glow, f.at, 0.45, 0.45, flash, 1.0) } }
+    let blast = amon.gfx.color(0xffa84c)
+    for b in e.blasts {
+        if b.left <= 0.0 { continue }
+        let p = 1.0 - b.left / b.duration
+        look.sprite(mut r, look.glow, b.at, 1.2 + p * 3.8, 1.2 + p * 3.8, blast, (1.0 - p * p).max(0.0))
+    }
+    let smoke = amon.gfx.color(0x3b3835)
+    for s in e.smokes {
+        if s.left <= 0.0 { continue }
+        let p = 1.0 - s.left / s.duration
+        look.sprite(mut r, look.smoke, s.at, 0.9 + p * 3.2, 0.9 + p * 3.2, smoke, 0.65 * (1.0 - p))
+    }
+    let fuse = amon.gfx.color(0xff3524)
+    for f in e.fuses { if f.lit { look.sprite(mut r, look.glow, amon.gfx.vec3(f.x, f.y, f.z), 0.24, 0.24, fuse, 1.0) } }
+    if e.dirty {
+        e.dirty = false
+        r.write_f32(r.buffer_of(e.mesh, 0), 0, e.position)
+        r.write_f32(r.buffer_of(e.mesh, 3), 0, e.color)
+    }
+    if e.alive { r.push(amon.gfx.Draw { mesh: e.mesh, material: look.sparks, extra: [0.035, 0.0, 0.0, 0.0], cull: false, receive: false }) }
+}

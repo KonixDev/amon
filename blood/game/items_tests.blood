@@ -1,0 +1,81 @@
+/// Los casos de `shared/test/game-items.test.ts`.
+namespace amon.game
+
+/// Los de una categoría que no van de a uno, con su pila.
+priv fn stacks(category: ItemCategory) -> Vec<Cost> {
+    let out: Vec<Cost> = []
+    for d in ITEMS { if d.category == category && d.max_stack != 1 { out.push(Cost { item: d.id, count: d.max_stack }) } }
+    out
+}
+
+priv fn of(item: u8, count: u32) -> Cost { Cost { item, count } }
+
+/// Todas las piezas que existen, en orden.
+priv fn all_pieces() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in 0u8..=255 { if amon.protocol.PieceKind.known(p) { out.push(p) } }
+    out
+}
+
+test "cada objeto está en la tabla con su número" {
+    for i in 0u8..48 { assert item_def(i).id == i }
+    assert stacks(.Tool) == [] && stacks(.Weapon) == []
+    assert stacks(.Ammo) == [of(amon.protocol.ItemId.ARROW, 64), of(amon.protocol.ItemId.AMMO_9MM, 128), of(amon.protocol.ItemId.SHELL, 64), of(amon.protocol.ItemId.AMMO_762, 128)]
+    assert stacks(.Medical) == [of(amon.protocol.ItemId.BANDAGE, 5), of(amon.protocol.ItemId.SYRINGE, 2)]
+    assert stacks(.Placeable) == [of(amon.protocol.ItemId.LANTERN, 5), of(amon.protocol.ItemId.HOMEMADE_BOMB, 5), of(amon.protocol.ItemId.EXPLOSIVE_CHARGE, 5)]
+    assert stacks(.Lock) == [of(amon.protocol.ItemId.CODE_LOCK, 5)]
+    for s in stacks(.Resource) { assert s.count == 1000 }
+}
+
+test "cada colocable pone una pieza distinta y cuesta el objeto" {
+    let pieces: Vec<u8> = []
+    for d in ITEMS {
+        let placed = places(d.id)
+        assert placed.is_some() == (d.category == .Placeable)
+        let .Some(piece) = placed else { continue }
+        pieces.push(piece)
+        assert item_of_piece(piece) == d.id
+        for tier in TIER_ORDER { assert piece_cost(piece, tier) == (if tier == amon.protocol.Tier.WOOD { Option.Some([of(d.id, 1)]) } else { .None }) }
+    }
+    pieces.sort()
+    assert pieces == all_pieces().filter { p => piece_def(p).group == .Placeable }
+}
+
+test "recetas: las 37 del contrato, con costos que se pueden juntar" {
+    let all = recipes()
+    assert all.len() == 37
+    for r in all {
+        assert r.cost.len() > 0
+        for c in r.cost {
+            assert c.count > 0 && c.count <= 1000
+            // Ninguna receta se pide a sí misma, ni directo ni por un ingrediente.
+            assert c.item != r.item
+            if recipe_of(c.item) is .Some(inner) { assert !inner.cost.any({ part => part.item == r.item }) }
+        }
+        // De fábrica: todo lo que no pide mesa y las mesas.
+        if r.workbench == 0 { assert r.learn_cost == 0 }
+    }
+    for raw in [amon.protocol.ItemId.NONE, amon.protocol.ItemId.WOOD, amon.protocol.ItemId.METAL, amon.protocol.ItemId.SULFUR_POWDER, amon.protocol.ItemId.CHARCOAL, amon.protocol.ItemId.SCRAP] { assert recipe_of(raw).is_none() }
+    assert recipe_of(amon.protocol.ItemId.CROSSBOW) == Option.Some(Recipe {
+        item: amon.protocol.ItemId.CROSSBOW, yields: 1, craft_ms: 15000.0, workbench: 1, learn_cost: 50,
+        cost: [of(amon.protocol.ItemId.WOOD, 200), of(amon.protocol.ItemId.METAL, 75), of(amon.protocol.ItemId.CLOTH, 20)],
+    })
+    let benches: Vec<u8> = []
+    for item in [amon.protocol.ItemId.WORKBENCH1, amon.protocol.ItemId.WORKBENCH2, amon.protocol.ItemId.WORKBENCH3] { if recipe_row(item) is .Some(r) { benches.push(r.workbench) } }
+    assert benches == [0, 1, 2]
+}
+
+test "números que no existen: nada, y sin frenar" {
+    for bad in [48u8, 200, 255] {
+        assert item_def(bad).max_stack == 0 && places(bad).is_none() && heal_of(bad).is_none() && recipe_of(bad).is_none()
+        assert weapon_of(bad).is_none() && ranged_of(bad).is_none() && !is_firearm(bad) && recycle(bad).is_none()
+        assert compute_damage(bad, 1, 1.0) == 0 && compute_piece_damage(bad, 1, 0.5) == 0
+        assert resource_def(bad).total == 0 && gather_hit(bad, amon.protocol.ItemId.ROCK, 10).gained == 0 && resource_hp_byte(bad, 10) == 0
+        assert piece_cost(bad, amon.protocol.Tier.WOOD).is_none() && piece_max_hp(bad, amon.protocol.Tier.WOOD) == 0 && material_cost(bad, amon.protocol.Tier.WOOD) == []
+        assert repair_cost(bad, amon.protocol.Tier.WOOD, 0) == [] && !can_upgrade(bad, amon.protocol.Tier.WOOD, amon.protocol.Tier.METAL) && container_slots(bad) == 0 && open_slots(bad) == 0
+        assert explosive_def(bad).is_none() && socket_count(bad) == 0 && decay_damage(bad, amon.protocol.Tier.WOOD, 1e9) == 0.0
+        assert piece_cost(amon.protocol.PieceKind.WALL, bad).is_none() && piece_max_hp(amon.protocol.PieceKind.WALL, bad) == 0 && !can_upgrade(amon.protocol.PieceKind.WALL, amon.protocol.Tier.TWIG, bad)
+        assert compute_piece_damage(amon.protocol.ItemId.ROCK, bad, 0.5) == 0 && decay_damage(amon.protocol.PieceKind.WALL, bad, 1e9) == 0.0
+        assert distance_to_piece(PlacedPiece { id: 1, piece: bad, pos: amon.protocol.Vec3 {}, yaw: 0.0 }, 0.0, 0.0, 0.0) == std.f64.INFINITY
+    }
+}

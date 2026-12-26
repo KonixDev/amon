@@ -1,0 +1,211 @@
+/// Mantenimiento y desgaste. Los casos de `server/test/explosives-upkeep.test.ts`.
+namespace amon.server
+
+priv fn lab_owed(l: Lab, piece: u32, item: u8) -> f64 {
+    let owed = lab_saved(l, piece).extra.owed ?? []
+    for a in owed { if a.item == item { return a.count } }
+    0.0
+}
+
+/// Cimiento suelto y sin armario a 60 m, corrido `dx`.
+priv fn lab_free(mut l: Lab, tier: u8, dx: f64) -> u32 {
+    let y = lab_ground(mut l, l.x + 60.0, l.z)
+    lab_add(mut l, amon.protocol.PieceKind.FOUNDATION, tier, amon.protocol.Vec3 { x: l.x + 60.0 + dx, y, z: l.z }, 1)
+}
+
+test "24 h: lo mantenido queda entero y cobra el 10 %; lo demás se gasta según el nivel" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    let tc = lab_put(mut l, 1, amon.protocol.ItemId.TOOL_CUPBOARD, -3.0, -2.0)
+    let covered = lab_foundation(mut l, 1, 2.0, -4.0)
+    lab_hold(mut l, 1, amon.protocol.ItemId.HAMMER, 1)
+    assert upgrade(mut l.g, 1, covered, amon.protocol.Tier.STONE) == amon.protocol.ActionCode.OK
+    lab_fill(mut l, tc, amon.protocol.ItemId.WOOD, 100)
+    lab_fill(mut l, tc, amon.protocol.ItemId.STONE, 100)
+    let wood = lab_free(mut l, amon.protocol.Tier.WOOD, 0.0)
+    let stone = lab_free(mut l, amon.protocol.Tier.STONE, 3.0)
+    let metal = lab_free(mut l, amon.protocol.Tier.METAL, 6.0)
+    let crate = lab_add(mut l, amon.protocol.PieceKind.SCRAP_CRATE, amon.protocol.Tier.WOOD, lab_piece(l, metal).pos, 0)
+    lab_set_hp(mut l, crate, 77)
+    for _hour in 0..24 {
+        l.g.world_ms += UPKEEP_HOUR_MS
+        lab_run(mut l, 1000.0)
+    }
+    assert lab_piece(l, covered).hp == 500 && lab_piece(l, tc).hp == 200
+    assert lab_stock(l, tc, amon.protocol.ItemId.WOOD) == 60 && lab_stock(l, tc, amon.protocol.ItemId.STONE) == 82
+    assert !lab_has(l, wood) && !lab_has(l, stone)
+    assert lab_piece(l, metal).hp >= 490 && lab_piece(l, metal).hp <= 510
+    assert lab_piece(l, crate).hp == 77
+}
+
+test "partida vieja sin relojes: empieza a contar al abrirla" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    let box = lab_put(mut l, 1, amon.protocol.ItemId.SMALL_BOX, 0.0, -2.0)
+    if l.g.pieces.at(box) is .Some(i) {
+        l.g.pieces.rows[i].placed_at = 0.0
+        l.g.pieces.rows[i].extra = PieceExtra {}
+    }
+    l.g.world_ms = 20.0 * UPKEEP_HOUR_MS
+    let again = lab_reopen(l, true)
+    lab_run(mut again, 2000.0)
+    assert lab_piece(again, box).hp == 150
+}
+
+test "sin mantenimiento no hay desgaste ni cobro" {
+    let l = lab_new(true, false)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    let box = lab_put(mut l, 1, amon.protocol.ItemId.SMALL_BOX, 0.0, -2.0)
+    let tc = lab_put(mut l, 1, amon.protocol.ItemId.TOOL_CUPBOARD, 2.0, -2.0)
+    lab_fill(mut l, tc, amon.protocol.ItemId.WOOD, 100)
+    l.g.world_ms += 24.0 * UPKEEP_HOUR_MS
+    lab_run(mut l, 1000.0)
+    assert lab_piece(l, box).hp == 150 && lab_stock(l, tc, amon.protocol.ItemId.WOOD) == 100
+}
+
+test "apagado 100 h y prendido: sin armario empieza entero y se gasta normal" {
+    let l = lab_new(true, false)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    let found = lab_foundation(mut l, 1, 0.0, -4.0)
+    let wall = lab_snap(mut l, 1, amon.protocol.PieceKind.WALL, found, 2)
+    lab_hold(mut l, 1, amon.protocol.ItemId.HAMMER, 1)
+    for id in [found, wall] {
+        assert upgrade(mut l.g, 1, id, amon.protocol.Tier.WOOD) == amon.protocol.ActionCode.OK
+        assert lab_saved(l, id).extra.decay_at.is_none()
+    }
+    l.g.world_ms += 100.0 * UPKEEP_HOUR_MS
+    lab_run(mut l, 1000.0)
+    let on = lab_reopen(l, true)
+    lab_run(mut on, 2000.0)
+    assert lab_piece(on, found).hp == 250 && lab_piece(on, wall).hp == 250
+    on.g.world_ms += 6.0 * UPKEEP_HOUR_MS
+    lab_run(mut on, 2000.0)
+    for id in [found, wall] { assert lab_piece(on, id).hp >= 120 && lab_piece(on, id).hp <= 130 }
+}
+
+test "prendido, apagado 100 h y prendido: no cobra las horas apagadas" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    let tc = lab_put(mut l, 1, amon.protocol.ItemId.TOOL_CUPBOARD, -2.0, -2.0)
+    lab_fill(mut l, tc, amon.protocol.ItemId.WOOD, 200)
+    assert lab_saved(l, tc).extra.upkeep_at.is_some() && lab_saved(l, tc).extra.decay_at.is_some()
+    let off = lab_reopen(l, false)
+    assert lab_saved(off, tc).extra.upkeep_at.is_none() && lab_saved(off, tc).extra.decay_at.is_none()
+    assert off.g.dirty_pieces.changed.contains(tc)
+    off.g.world_ms += 100.0 * UPKEEP_HOUR_MS
+    lab_run(mut off, 1000.0)
+    let still = lab_reopen(off, false)
+    assert !still.g.dirty_pieces.changed.contains(tc)
+    let on = lab_reopen(still, true)
+    lab_run(mut on, 2000.0)
+    assert lab_stock(on, tc, amon.protocol.ItemId.WOOD) == 200
+    on.g.world_ms += UPKEEP_HOUR_MS
+    lab_run(mut on, 1000.0)
+    assert lab_stock(on, tc, amon.protocol.ItemId.WOOD) == 199
+}
+
+test "reiniciar en el medio no reinicia los relojes" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    let tc = lab_put(mut l, 1, amon.protocol.ItemId.TOOL_CUPBOARD, -2.0, -2.0)
+    lab_fill(mut l, tc, amon.protocol.ItemId.WOOD, 100)
+    let free = lab_free(mut l, amon.protocol.Tier.WOOD, 0.0)
+    let due = lab_saved(l, tc).extra.upkeep_at
+    l.g.world_ms += 40.0 * 60000.0
+    lab_run(mut l, 1000.0)
+    assert lab_stock(l, tc, amon.protocol.ItemId.WOOD) == 100
+    let again = lab_reopen(l, true)
+    assert lab_saved(again, tc).extra.upkeep_at == due
+    again.g.world_ms += 25.0 * 60000.0
+    lab_run(mut again, 1000.0)
+    assert lab_stock(again, tc, amon.protocol.ItemId.WOOD) == 99
+    assert lab_piece(again, free).hp <= 232 && lab_piece(again, free).hp >= 225
+}
+
+/// Armario con solo piedra, cimiento de piedra y pared de ramas, después de la primera hora: falta madera.
+@derive(Copy)
+priv struct LabUnpaid { tc: u32, twig: u32 }
+priv fn lab_unpaid(mut l: Lab) -> LabUnpaid {
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    let tc = lab_put(mut l, 1, amon.protocol.ItemId.TOOL_CUPBOARD, -2.0, -2.0)
+    let found = lab_foundation(mut l, 1, 2.0, -4.0)
+    let twig = lab_snap(mut l, 1, amon.protocol.PieceKind.WALL, found, 2)
+    lab_hold(mut l, 1, amon.protocol.ItemId.HAMMER, 1)
+    assert upgrade(mut l.g, 1, found, amon.protocol.Tier.STONE) == amon.protocol.ActionCode.OK
+    lab_fill(mut l, tc, amon.protocol.ItemId.STONE, 100)
+    l.g.world_ms += UPKEEP_HOUR_MS
+    lab_run(mut l, 1000.0)
+    assert lab_saved(l, tc).extra.unpaid == .Some([amon.protocol.ItemId.WOOD])
+    assert lab_owed(l, tc, amon.protocol.ItemId.STONE) > 0.0
+    LabUnpaid { tc, twig }
+}
+
+test "recargar un armario impago frena el desgaste y cobra una vez, sin tocar lo pago" {
+    let l = lab_new(true, true)
+    let u = lab_unpaid(mut l)
+    let due = lab_saved(l, u.tc).extra.upkeep_at
+    let stone = lab_stock(l, u.tc, amon.protocol.ItemId.STONE)
+    let owed = lab_owed(l, u.tc, amon.protocol.ItemId.STONE)
+    l.g.world_ms += 15.0 * 60000.0
+    lab_run(mut l, 1000.0)
+    let hp = lab_piece(l, u.twig).hp
+    assert hp < 10 && hp > 0
+
+    lab_fill(mut l, u.tc, amon.protocol.ItemId.WOOD, 10)
+    assert lab_saved(l, u.tc).extra.unpaid == .Some([]) && lab_saved(l, u.tc).extra.upkeep_at == due
+    assert lab_stock(l, u.tc, amon.protocol.ItemId.STONE) == stone
+    assert (lab_owed(l, u.tc, amon.protocol.ItemId.STONE) - owed).abs() < 1e-6
+    // 420 · 0,1 / 24 = 1,75: una unidad.
+    assert lab_stock(l, u.tc, amon.protocol.ItemId.WOOD) == 9
+    settle_unpaid_upkeep(mut l.g, u.tc)
+    assert lab_stock(l, u.tc, amon.protocol.ItemId.WOOD) == 9
+
+    l.g.world_ms += 35.0 * 60000.0
+    lab_run(mut l, 1000.0)
+    assert lab_piece(l, u.twig).hp == hp
+}
+
+test "impago, apagado, recargado y prendido: se olvida lo impago y no se gasta" {
+    let l = lab_new(true, true)
+    let u = lab_unpaid(mut l)
+    let owed = lab_owed(l, u.tc, amon.protocol.ItemId.STONE)
+    let off = lab_reopen(l, false)
+    assert lab_saved(off, u.tc).extra.upkeep_at.is_none() && lab_saved(off, u.tc).extra.unpaid.is_none()
+    assert (lab_owed(off, u.tc, amon.protocol.ItemId.STONE) - owed).abs() < 1e-6
+    assert off.g.dirty_pieces.changed.contains(u.tc)
+    lab_fill(mut off, u.tc, amon.protocol.ItemId.WOOD, 100)
+    assert lab_stock(off, u.tc, amon.protocol.ItemId.WOOD) == 100
+    let on = lab_reopen(off, true)
+    assert lab_saved(on, u.tc).extra.unpaid.is_none()
+    let hp = lab_piece(on, u.twig).hp
+    on.g.world_ms += 45.0 * 60000.0
+    lab_run(mut on, 2000.0)
+    assert lab_piece(on, u.twig).hp == hp
+    on.g.world_ms += 20.0 * 60000.0
+    lab_run(mut on, 2000.0)
+    assert lab_piece(on, u.twig).hp == hp && lab_stock(on, u.tc, amon.protocol.ItemId.WOOD) < 100
+}
+
+test "5.000 piezas y 50 armarios: cada paso cobra a lo sumo 2 y revisa pocas" {
+    let l = lab_new(true, true)
+    let y = lab_ground(mut l, l.x, l.z)
+    for i in 0u64..5000 {
+        let base = i % 50
+        let x = (base % 10).to_f64() * 60.0 - 300.0 + (i / 50 % 10).to_f64() * 3.0
+        let z = (base / 10).to_f64() * 60.0 - 150.0 + (i / 500).to_f64() * 3.0
+        let piece = if i < 50 { amon.protocol.PieceKind.TOOL_CUPBOARD } else { amon.protocol.PieceKind.FOUNDATION }
+        let _ = lab_add(mut l, piece, amon.protocol.Tier.WOOD, amon.protocol.Vec3 { x, y, z }, 1)
+    }
+    assert l.g.cupboards.len() == 50 && l.g.pieces.len() == 5000
+    l.g.world_ms += UPKEEP_HOUR_MS + 1.0
+    let billed: u64 = 0
+    for _i in 0..30 {
+        l.g.world_ms += LAB_TICK
+        step_upkeep(mut l.g)
+        let now: u64 = 0
+        for id in l.g.cupboards.items_view() { if (lab_saved(l, id).extra.upkeep_at ?? 0.0) > l.g.world_ms { now += 1 } }
+        assert now <= billed + 2
+        billed = now
+    }
+    assert billed == 50 && l.g.pieces.len() == 5000
+}

@@ -1,0 +1,180 @@
+/// Lo que muestra la interfaz. El juego escribe, la interfaz lee. Ver `README.md`.
+namespace amon.ui
+
+/// Claves de `localStorage` y la identidad de la partida propia, que no depende del puerto: cambiarlo no puede hacer
+/// perder el personaje.
+pub const NAME_KEY: str = "amon.name"
+pub const HOST_KEY: str = "amon.host"
+pub const OWN_GAME: str = "partida-propia"
+
+@derive(Copy, Eq)
+pub enum Screen { Entry, Loading, Game }
+@derive(Copy, Eq)
+pub enum Panel { None, Inventory, Chat, Code, Hammer, Plan, Lock }
+@derive(Copy, Eq)
+pub enum LoadStep { Connect, World, Assets, Terrain, Shaders, Ready }
+
+@derive(Eq)
+pub enum EntryError {
+    /// `RejectCode` y lo que explicó el servidor.
+    Reject { code: u8, detail: str }
+    Offline
+    Address
+    Name
+    Webgl
+}
+
+/// `killer` vacío = nadie conectado; `own` = lo mató algo propio.
+@derive(Eq)
+pub struct DeathInfo { pub killer: str = "", pub item: u8 = 0, pub distance: f64 = 0.0, pub own: bool = false }
+
+/// Pantalla del código de una cerradura: ponerlo (`set`) o escribirlo.
+@derive(Copy, Eq)
+pub struct CodeAsk { pub piece_id: u32, pub set: bool }
+
+/// `key` no se repite: con otra, la animación arranca de nuevo. `until` = hasta cuándo se muestra (`Host.now`).
+@derive(Copy, Eq)
+pub struct Gathered { pub key: u32, pub until: f64, pub item: u8, pub count: u32 }
+@derive(Eq)
+pub struct FeedLine { pub key: u32, pub until: f64, pub killer: str, pub victim: str, pub item: u8 }
+@derive(Eq)
+pub struct ChatLine { pub key: u32, pub until: f64, pub from: str, pub text: str, pub kind: u8 }
+@derive(Copy, Eq)
+pub struct HurtMark { pub key: u32, pub until: f64, pub angle: f64, pub damage: u32 = 0 }
+@derive(Copy, Eq)
+pub struct HitMark { pub key: u32, pub until: f64, pub killed: bool = false, pub head: bool = false }
+@derive(Eq)
+pub struct Notice { pub key: u32, pub until: f64, pub code: u8, pub text: str }
+/// Recarga (`ItemId.NONE`) o curación en curso.
+@derive(Copy, Eq)
+pub struct Busy { pub key: u32, pub ms: f64, pub item: u8 = 0 }
+/// Lo que se está por poner y si se puede (`ActionCode`).
+@derive(Copy, Eq)
+pub struct BuildHint { pub piece: u8, pub code: u8 }
+
+/// `at` = `Host.now` cuando llegó el último `Claim`.
+@derive(Copy, Eq)
+pub struct ClaimInfo { pub state: u8 = 0, pub upkeep_sec: u32 = 0, pub at: f64 = 0.0 }
+
+pub struct OpenContainer { pub piece_id: u32, pub piece: u8, pub on: bool = false, pub slots: Vec<amon.protocol.InventorySlot> = [] }
+
+/// Contenedor abierto, cola, recetas y bolsas: lo que mantiene `Stash` del cliente.
+pub struct StashState {
+    pub container: Option<OpenContainer> = .None
+    pub queue: Vec<amon.protocol.CraftJobView> = []
+    /// Cuándo llegó la cola: de ahí corre la primera.
+    pub queue_at: f64 = 0.0
+    /// Sin los de fábrica.
+    pub learned: Vec<u8> = []
+    /// Nivel de la mejor mesa al alcance. Se mira con el panel abierto.
+    pub workbench: u8 = 0
+    pub beds: Vec<amon.protocol.Bed> = []
+    pub beds_at: f64 = 0.0
+}
+
+pub struct UiState {
+    pub screen: Screen = .Entry
+    pub error: Option<EntryError> = .None
+    pub step: LoadStep = .Connect
+    pub fraction: f64 = 0.0
+    /// Intento de reconexión; 0 = conectado.
+    pub retry: u32 = 0
+    pub locked: bool = false
+    /// Manejado por un script (`?prueba=1`): no se pide el mouse.
+    pub scripted: bool = false
+    pub panel: Panel = .None
+    /// Con `panel: .Code`.
+    pub code: Option<CodeAsk> = .None
+    pub hp: u32 = 100
+    pub hunger: u32 = 250
+    pub thirst: u32 = 250
+    /// Siempre 30 casillas.
+    pub inventory: Vec<amon.protocol.InventorySlot> = []
+    pub selected: u8 = 0
+    pub busy: Option<Busy> = .None
+    pub aiming: bool = false
+    pub gathered: Vec<Gathered> = []
+    pub feed: Vec<FeedLine> = []
+    pub chat: Vec<ChatLine> = []
+    pub hurt: Vec<HurtMark> = []
+    pub hit: Option<HitMark> = .None
+    pub death: Option<DeathInfo> = .None
+    pub can_take: bool = false
+    /// Pieza que se mira y se puede usar.
+    pub target: Option<Target> = .None
+    /// Se está manteniendo la E para levantarla o abrir opciones de cerradura.
+    pub lifting: bool = false
+    /// Pieza que se mira con el martillo en la mano.
+    pub hammer_target: Option<amon.protocol.BuildPiece> = .None
+    /// Pieza abierta en el menú del martillo o de la cerradura.
+    pub menu_piece: Option<amon.protocol.BuildPiece> = .None
+    pub build: Option<BuildHint> = .None
+    pub notice: Option<Notice> = .None
+    // Lo que las vistas de TypeScript le pedían a `GameSession`.
+    pub stash: StashState = StashState {}
+    pub claim: ClaimInfo = ClaimInfo {}
+    /// Pieza elegida en el plano (`PieceKind`).
+    pub piece: u8 = amon.protocol.PieceKind.FOUNDATION
+    /// Hacia dónde se mira, para la brújula.
+    pub yaw: f64 = 0.0
+    /// Dónde está parado: las distancias a las bolsas de dormir salen de acá.
+    pub at: amon.protocol.Vec3 = amon.protocol.Vec3 {}
+}
+
+pub fn UiState.new() -> UiState {
+    UiState { inventory: Vec.filled(amon.protocol.INVENTORY_SLOTS, amon.protocol.InventorySlot {}) }
+}
+
+/// Un golpe corta la curación en el servidor (`hurt`), pero no la recarga.
+pub fn busy_after_hurt(busy: Option<Busy>) -> Option<Busy> {
+    if busy is .Some(b) && b.item == amon.protocol.ItemId.NONE { return busy }
+    .None
+}
+
+/// Lo que la interfaz le pide al juego. Lo ejecuta el cliente apenas vuelve `Ui.event`, `Ui.key` o `Ui.update`.
+@derive(Eq)
+pub enum UiCommand {
+    /// Entrar a un servidor. Guardar `name` en `NAME_KEY` y, si no es la partida propia, `host` en `HOST_KEY`.
+    /// La identidad se busca por `host`, o por `OWN_GAME` si `own`.
+    Enter { name: str, host: str, password: str, own: bool }
+    /// Cambiar `UiState.error`.
+    SetError { error: Option<EntryError> }
+    /// `Host.fetch(url)`; el resultado va a `Ui.info_arrived` con el mismo `seq`.
+    FetchInfo { seq: u32, url: str }
+    /// `Host.desktop(STATUS)` → `Ui.status_arrived`.
+    AskStatus
+    /// `Host.desktop(HOST, json)` → `Ui.host_arrived`.
+    StartHost { json: str }
+    /// Cerrar la partida, `Host.desktop(STOP)` y recargar la página.
+    Leave
+    /// Tomar el mouse (y nada con `scripted`).
+    Resume
+    /// Cerrar el panel y tomar el mouse.
+    ClosePanel
+    Chat { text: str }
+    /// Mandar el código de `UiState.code` y cerrar el panel.
+    SendCode { code: str }
+    /// Abrir la pantalla del código.
+    AskCode { piece_id: u32, set: bool }
+    SetPiece { piece: u8 }
+    /// Adentro de lo propio: `MoveItem`.
+    Move { from: u8, to: u8, count: u16 }
+    Transfer { from_side: u8, from: u8, to_side: u8, to: u8, count: u16 }
+    Drop { slot: u8, count: u16 }
+    Craft { item: u8, count: u8 }
+    CancelCraft { index: u8 }
+    Learn { item: u8 }
+    /// Mensaje `Use` con esa `UseAction` y sin código.
+    Use { piece_id: u32, action: u8 }
+    Upgrade { piece_id: u32, tier: u8 }
+    Repair { piece_id: u32 }
+    Demolish { piece_id: u32 }
+    Respawn
+    RespawnAt { piece_id: u32 }
+    /// Cambiar un ajuste (`Opt`) en `ViewState.options`, aplicarlo y guardarlo. Con la calidad, todos los que trae.
+    SetOption { id: u8, value: f64 }
+    /// Otra tecla para esa acción (`Key`).
+    BindKey { which: u8, code: str }
+    /// Los de esa pestaña, como de fábrica.
+    ResetOptions { tab: u32 }
+}

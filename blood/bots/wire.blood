@@ -1,0 +1,162 @@
+/// El lado cliente de HTTP y WebSocket (RFC 6455), sin sockets.
+namespace amon.bots
+
+pub struct Op {}
+pub const Op.CONTINUE: u8 = 0
+pub const Op.TEXT: u8 = 1
+pub const Op.BINARY: u8 = 2
+pub const Op.CLOSE: u8 = 8
+pub const Op.PING: u8 = 9
+pub const Op.PONG: u8 = 10
+
+/// Un mensaje más largo que esto no es del juego.
+pub const MAX_FRAME: u64 = 4194304
+const MAX_HEAD: u64 = 16384
+
+@derive(Eq)
+pub struct Address { pub host: str, pub port: u16, pub path: str }
+
+/// `ws://host[:puerto][/ruta]`.
+pub fn parse_ws_url(url: str) -> Option<Address> {
+    if !url.starts_with("ws://") { return .None }
+    let rest = url[5..].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let path = if slash == rest.len() { "/" } else { rest[slash..].clone() }
+    let place = rest[0..slash].clone()
+    let colon = place.len()
+    for i in 0..place.len() { if place.byte(i) == ':' { colon = i } }
+    // En `[::1]` los dos puntos de adentro no son los del puerto.
+    if place.ends_with("]") { colon = place.len() }
+    let port: u16 = if colon == place.len() { 80 } else { std.num.parse_u16(place[colon + 1..]) ?? { return .None } }
+    let host = place[0..colon].clone().replace("[", "").replace("]", "")
+    if host == "" { return .None }
+    .Some(Address { host, port, path })
+}
+
+@derive(Copy, Eq)
+pub enum FrameResult {
+    More
+    /// Lo que mandó no es un WebSocket.
+    Bad
+    /// Los datos van de `start` a `start + len`.
+    Ready { fin: bool, op: u8, start: u64, len: u64 }
+}
+
+/// Mira la trama del servidor (sin máscara) con la que empieza `data`.
+pub fn read_frame(data: [u8]) -> FrameResult {
+    if data.len() < 2 { return .More }
+    let fin = data[0] >= 128
+    let op = data[0] & 15
+    let control = op >= 8
+    if (data[0] & 0x70) != 0 || (op > 2 && op < 8) || op > 10 || data[1] >= 128 { return .Bad }
+    let len = data[1].to_u64()
+    if control && (!fin || len > 125) { return .Bad }
+    let start: u64 = 2
+    if len == 126 {
+        if data.len() < 4 { return .More }
+        len = std.bytes.load_u16_be(data, 2).to_u64()
+        start = 4
+    } else if len == 127 {
+        if data.len() < 10 { return .More }
+        len = std.bytes.load_u64_be(data, 2)
+        start = 10
+    }
+    if len > MAX_FRAME { return .Bad }
+    if data.len() < start + len { return .More }
+    .Ready { fin, op, start, len }
+}
+
+/// Trama entera con máscara: así manda un cliente.
+pub fn push_masked(mut out: std.bytes.Bytes, op: u8, payload: [u8], mask: u32) {
+    out.push_byte(op | 128)
+    if payload.len() < 126 {
+        out.push_byte(payload.len().to_u8() | 128)
+    } else if payload.len() < 65536 {
+        out.push_byte(254)
+        out.push_u16_be(payload.len().to_u16())
+    } else {
+        out.push_byte(255)
+        out.push_u64_be(payload.len())
+    }
+    out.push_u32_le(mask)
+    for i in 0..payload.len() { out.push_byte(payload[i] ^ (mask >> ((i & 3).to_u32() * 8)).to_u8()) }
+}
+
+/// El código de un cierre; 1005 si no trae.
+pub fn close_code(payload: [u8]) -> u16 { if payload.len() < 2 { 1005 } else { std.bytes.load_u16_be(payload, 0) } }
+
+/// Primer `\r\n\r\n`: la posición de lo que sigue.
+pub fn head_end(data: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i + 3 < data.len() {
+        if data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n' { return .Some(i + 4) }
+        i += 1
+    }
+    .None
+}
+
+pub fn upgrade_request(at: Address, key: str) -> str {
+    "GET ${at.path} HTTP/1.1\r\nHost: ${at.host}:${at.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n"
+}
+
+@derive(Copy, Eq)
+pub enum Greeting { More, Refused, Accepted { used: u64 } }
+
+/// La respuesta del servidor a `upgrade_request`.
+pub fn read_greeting(data: [u8], key: str) -> Greeting {
+    let .Some(end) = head_end(data) else { return if data.len() > MAX_HEAD { .Refused } else { .More } }
+    let text = std.bytes.to_str(data[0..end]) ?? { return .Refused }
+    if !text.starts_with("HTTP/1.1 101") { return .Refused }
+    let want = std.enc.base64_str(std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"), .Standard)
+    for line in text.split("\r\n") {
+        let colon = line.find(":") ?? 0
+        if line[0..colon].lower() == "sec-websocket-accept" && line[colon + 1..].trim() == want { return .Accepted(end) }
+    }
+    .Refused
+}
+
+/// De `GET /info`. Cada número es `.None` si el servidor no lo informa.
+@derive(Copy, Eq)
+pub struct ServerReport {
+    pub players: Option<f64> = .None
+    pub seed: Option<f64> = .None
+    pub size: Option<f64> = .None
+    pub avg_ms: Option<f64> = .None
+    pub p95_ms: Option<f64> = .None
+    pub max_ms: Option<f64> = .None
+    pub skipped: Option<f64> = .None
+}
+
+/// El cuerpo de `/info`; `.None` si no es JSON.
+pub fn server_report_of(body: str) -> Option<ServerReport> {
+    let v = std.json.Value.parse(body) ?? { return .None }
+    let out = ServerReport { players: json_number(v, "players"), seed: json_number(v, "seed"), size: json_number(v, "size") }
+    if v.get_view("step") is .Some(step) {
+        out.avg_ms = json_number(step, "avgMs")
+        out.p95_ms = json_number(step, "p95Ms")
+        out.max_ms = json_number(step, "maxMs")
+        out.skipped = json_number(step, "skipped")
+    }
+    .Some(out)
+}
+
+/// Cuerpo de una respuesta entera; `.None` si no es un 200. `chunked` = viene en pedazos.
+pub fn http_body(data: [u8]) -> Option<str> {
+    let .Some(end) = head_end(data) else { return .None }
+    let head = std.bytes.to_str(data[0..end]) ?? { return .None }
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") { return .None }
+    if !head.lower().contains("transfer-encoding: chunked") { return .Some(std.bytes.to_str(data[end..]) ?? { return .None }) }
+    let out = std.bytes.Bytes.new()
+    let at = end
+    loop {
+        let line = at
+        while line + 1 < data.len() && data[line] != '\r' { line += 1 }
+        if line + 2 > data.len() { return .None }
+        let size = std.num.parse_u64_radix(std.bytes.to_str(data[at..line]) ?? { return .None }, 16) ?? { return .None }
+        if size == 0 { break }
+        if size > data.len() || line + 2 + size + 2 > data.len() { return .None }
+        out.push_bytes(data[line + 2..line + 2 + size])
+        at = line + 2 + size + 2
+    }
+    .Some(out.to_str() ?? { return .None })
+}

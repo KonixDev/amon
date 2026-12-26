@@ -1,0 +1,126 @@
+/// Las cajas de chatarra y los recicladores que el servidor pone en cada sitio del mundo. Espejo de `sites.ts`.
+namespace amon.server
+
+const SITE_CRATES: u32 = 3
+/// Lugares numerados por sitio: las cajas y, al final, el reciclador.
+const SITE_SPOTS: u32 = SITE_CRATES + 1
+/// En qué parte del radio del sitio: ni en el medio ni en el borde.
+const SITE_INNER: f64 = 0.25
+const SITE_OUTER: f64 = 0.75
+const SITE_MAX_TRIES: u32 = 200
+/// Aire alrededor, para poder pasar y abrir.
+const SITE_CLEARANCE: f64 = 0.8
+const SITE_MAX_DROP: f64 = 0.25
+
+priv fn has_recycler(site: u8) -> bool {
+    site == amon.worldgen.SiteKind.MEAT_PLANT || site == amon.worldgen.SiteKind.QUARRY || site == amon.worldgen.SiteKind.RADAR_BASE
+}
+
+/// Pone lo que falte: en un mundo nuevo, todo; en uno guardado, nada (están en la partida, con su número
+/// de lugar). Va antes de cargar lo talado, para que el lugar dependa solo de la semilla y lo construido.
+pub fn place_site_pieces(mut g: Core) {
+    let taken: Set<u32> = Set.new()
+    for p in g.pieces.rows { if p.extra.spot is .Some(spot) { taken.insert(spot) } }
+    let base: u32 = 0
+    let homes = g.terrain.sites.placed.clone()
+    let spots: Vec<amon.sites.Spot> = []
+    let number: u64 = 0
+    for site in amon.worldgen.sites_of(g.terrain.world) {
+        spots.clear()
+        homes[number].spots(mut spots)
+        number += 1
+        rehome(mut g, base, spots)
+        for k in 0..SITE_SPOTS {
+            let spot = base + k
+            let piece = if k < SITE_CRATES { amon.protocol.PieceKind.SCRAP_CRATE } else { amon.protocol.PieceKind.RECYCLER }
+            if taken.contains(spot) || (k == SITE_CRATES && !has_recycler(site.kind)) { continue }
+            let inside: Option<amon.game.Transform> = if k < SITE_CRATES && k.to_u64() < spots.len() { .Some(spot_transform(spots[k.to_u64()])) } else { .None }
+            let found = if inside.is_some() { inside } else { find_site_spot(mut g, site, piece, spot) }
+            let .Some(at) = found else { continue }
+            let tier = amon.game.build_tier_of(piece)
+            let items = if k < SITE_CRATES { amon.game.fill_scrap_crate(mut g.random) } else { amon.game.create_inventory(amon.game.container_slots(piece)) }
+            let id = g.new_id()
+            let made = amon.protocol.BuildPiece {
+                id, piece, tier, pos: amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }, yaw: at.yaw,
+                hp: amon.game.piece_max_hp(piece, tier).to_u16(), owner: 0,
+            }
+            g.add_piece(SavedPiece { piece: made, placed_at: g.world_ms, items: .Some(items), extra: PieceExtra { spot: .Some(spot) } })
+            g.dirty_pieces.change(id)
+        }
+        base += SITE_SPOTS
+    }
+}
+
+priv fn spot_transform(s: amon.sites.Spot) -> amon.game.Transform {
+    amon.game.Transform { x: s.x.to_f32().to_f64(), y: s.y.to_f32().to_f64(), z: s.z.to_f32().to_f64(), yaw: s.yaw.to_f32().to_f64() }
+}
+
+/// Una partida guardada antes de que hubiera edificio tiene sus cajas en cualquier parte del sitio, quizás adentro de una
+/// pared: se mudan a su lugar con lo que guardan y el mismo número de pieza.
+priv fn rehome(mut g: Core, base: u32, spots: Vec<amon.sites.Spot>) {
+    for k in 0..std.num.min(SITE_CRATES.to_u64(), spots.len()) {
+        let at = spot_transform(spots[k])
+        for i in 0..g.pieces.rows.len() {
+            if g.pieces.rows[i].extra.spot != .Some(base + k.to_u32()) { continue }
+            let p = g.pieces.rows[i].piece
+            if (p.pos.x - at.x).hypot(p.pos.z - at.z) < 0.01 && (p.pos.y - at.y).abs() < 0.01 { break }
+            let row = g.pieces.rows[i].clone()
+            let _ = g.drop_piece(p.id)
+            row.piece.pos = amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }
+            row.piece.yaw = at.yaw
+            g.add_piece(move row)
+            g.dirty_pieces.change(p.id)
+            break
+        }
+    }
+}
+
+/// Números de 0 a 1 que dependen solo de la semilla y del lugar.
+priv struct SpotNumbers { state: u32 }
+
+priv fn SpotNumbers.next(mut r: SpotNumbers) -> f64 {
+    r.state = r.state.wrapping_add(0x6d2b79f5)
+    let s = r.state
+    let t = (s ^ (s >> 15)).wrapping_mul(s | 1)
+    t ^= t.wrapping_add((t ^ (t >> 7)).wrapping_mul(t | 61))
+    (t ^ (t >> 14)).to_f64() / 4294967296.0
+}
+
+priv fn find_site_spot(mut g: Core, site: amon.worldgen.Site, piece: u8, spot: u32) -> Option<amon.game.Transform> {
+    let r = SpotNumbers { state: g.terrain.world.params.seed ^ (spot + 1).wrapping_mul(0x9e3779b1) }
+    let near: Vec<amon.sim.Collider> = []
+    for _ in 0..SITE_MAX_TRIES {
+        let angle = r.next() * std.f64.PI * 2.0
+        let away = site.radius * (SITE_INNER + (SITE_OUTER - SITE_INNER) * r.next())
+        let x = (site.x + angle.cos() * away).to_f32().to_f64()
+        let z = (site.z + angle.sin() * away).to_f32().to_f64()
+        let yaw = (r.next() * std.f64.PI * 2.0 - std.f64.PI).to_f32().to_f64()
+        if site_level_at(mut g, piece, x, z, mut near) is .Some(y) { return .Some(amon.game.Transform { x, y: y.to_f32().to_f64(), z, yaw }) }
+    }
+    .None
+}
+
+/// Altura si ahí es llano, seco y sin nada encima.
+priv fn site_level_at(mut g: Core, piece: u8, x: f64, z: f64, mut near: Vec<amon.sim.Collider>) -> Option<f64> {
+    let def = amon.game.piece_def(piece)
+    let radius = def.hx.hypot(def.hz)
+    let around = radius + SITE_CLEARANCE
+    for dx in [-around, around] { for dz in [-around, around] { g.terrain.want_point(x + dx, z + dz) } }
+    while g.terrain.pending() > 0 { g.terrain.pump(1000.0) }
+    let lowest = 1.0e300
+    let highest = -1.0e300
+    for d in [(0.0f64, 0.0f64), (-radius, 0.0), (radius, 0.0), (0.0, -radius), (0.0, radius)] {
+        let .Some(ground) = g.terrain.ground(x + d.0, z + d.1) else { return .None }
+        if g.terrain.water(x + d.0, z + d.1) is .Some(water) && water >= ground { return .None }
+        if ground < lowest { lowest = ground }
+        if ground > highest { highest = ground }
+    }
+    if highest - lowest > SITE_MAX_DROP { return .None }
+    near.clear()
+    g.terrain.colliders(x - around, z - around, x + around, z + around, mut near)
+    for c in near {
+        let size = if c.kind == amon.sim.ColliderKind.BOX { c.hx.hypot(c.hz) } else if c.kind == amon.sim.ColliderKind.PRISM { c.inner * 2.0 } else { c.radius }
+        if !((c.x - x).hypot(c.z - z) > size + around) { return .None }
+    }
+    .Some(lowest)
+}

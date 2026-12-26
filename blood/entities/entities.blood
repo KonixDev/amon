@@ -1,0 +1,412 @@
+/// Capa de entidades: guarda qué hay (también antes de tener modelos) y lo dibuja.
+/// Jugadores, bolsas, piezas, proyectiles, arma en la mano, vista previa y efectos. Espejo de `client/src/render/entities/layer.ts`.
+/// Todo se puede llamar antes de `load`: se dibuja cuando están los modelos.
+namespace amon.entities
+
+@derive(Copy, Eq)
+pub struct PlayerView { pub x: f64, pub y: f64, pub z: f64, pub yaw: f64, pub pitch: f64, pub flags: u8, pub item: u8 }
+@derive(Copy, Eq)
+pub struct Ghost { pub piece: u8, pub x: f64, pub y: f64, pub z: f64, pub yaw: f64, pub ok: bool }
+@derive(Copy, Eq)
+pub struct FuseLight { pub x: f64, pub y: f64, pub z: f64, pub lit: bool }
+@derive(Copy, Eq)
+pub struct Counts { pub players: u32 = 0, pub pieces: u32 = 0, pub bags: u32 = 0, pub projectiles: u32 = 0 }
+
+@derive(Copy)
+priv struct Bag {
+    id: u32
+    matrix: amon.gfx.Mat4
+    /// Metros que le faltan para llegar al suelo, y a qué velocidad cae.
+    drop: f64 = 0.0
+    pace: f64 = 0.0
+}
+@derive(Copy)
+priv struct Shot { id: u32, item: u8, matrix: amon.gfx.Mat4 }
+/// Lo que se lleva en la mano: de cerca (0) y el de los demás (1).
+priv struct ItemModel { entry: Option<u64> = .None, ready: [bool; 2] = [false; 2], parts: [Vec<ModelPart>; 2] = [[], []] }
+@derive(Copy)
+priv struct GhostMesh { fill: u32 = 0, line: u32 = 0 }
+
+/// Los de la etapa 1 bajan en la carga; el resto, la primera vez que hacen falta.
+const BASIC: [u8; 4] = [amon.protocol.ItemId.ROCK, amon.protocol.ItemId.STONE_HATCHET, amon.protocol.ItemId.BOW, amon.protocol.ItemId.PISTOL_9MM]
+const ITEMS: u64 = 48
+const PIECES: u64 = 66
+
+pub struct Entities {
+    ready: bool = false
+    asked: bool = false
+    library: Library = Library {}
+    /// Lugar en la biblioteca de personaje, flecha y bolsa.
+    base: [u64; 3] = [0; 3]
+    rig: Rig = Rig {}
+    look: EffectLook = EffectLook {}
+    items: Vec<ItemModel> = []
+    arrow: Vec<ModelPart> = []
+    bag: Vec<ModelPart> = []
+    /// Trazo de una bala.
+    streak: [u32; 2] = [0; 2]
+    ghosts: Vec<GhostMesh> = []
+    /// Verde y roja: relleno y borde.
+    ghost_looks: [u32; 4] = [0; 4]
+    ghost: Option<Ghost> = .None
+    players: Vec<Player> = []
+    bags: Vec<Bag> = []
+    shots: Vec<Shot> = []
+    pub field: Field
+    pub view: View = View {}
+    hands: Hands = Hands {}
+    /// La mano elegida, en `HANDS_MODELS`.
+    chosen: u64 = 0
+    effects: Effects = Effects.new()
+    debris: Debris = Debris.new()
+    /// Hay un casquillo por saltar: sale cuando se sabe dónde quedó el arma.
+    shot_waiting: bool = false
+    dice: Dice = Dice {}
+    /// Nombres de los que se fueron: se sueltan en el próximo cuadro.
+    old_labels: Vec<u32> = []
+}
+
+/// `quality`: 0 = baja, 1 = media, 2 = alta.
+pub fn Entities.new(quality: u8) -> Entities {
+    let e = Entities { field: Field.new(quality) }
+    for _ in 0..ITEMS { e.items.push(ItemModel {}) }
+    e
+}
+
+/// Elige la mano (`HANDS_MODELS`). También jugando: mientras baja, sigue la anterior.
+pub fn Entities.wear(mut e: Entities, look: u64) { if look < HANDS_MODELS.len() { e.chosen = look } }
+
+/// ¿Ya se ve la mano elegida? `Missing` = su archivo no llegó y sigue la que había.
+pub fn Entities.wearing(e: Entities) -> Arrival {
+    if !e.hands.sets[e.chosen].tried { return .Loading }
+    if e.hands.sets[e.chosen].model.ready { .Here } else { .Missing }
+}
+
+/// Pone la mano elegida, y la pide la primera vez. `false` = todavía no llegó.
+priv fn Entities.dress(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets) -> bool needs { amon.web.Gl } {
+    for k in [e.chosen, 0] {
+        if !e.hands.sets[k].tried {
+            let at = e.library.want(mut a, HANDS_MODELS[k], amon.gfx.ModelOptions { gpu: false, keep: true })
+            if e.library.arrival(mut a, at) == .Loading { return false }
+            let file = e.library.take(at)
+            e.hands.sets[k].make(mut r, file)
+        }
+        if e.hands.sets[k].model.ready {
+            e.hands.worn = k
+            return true
+        }
+        // La elegida no sirve: queda la que se venía viendo y, si no había ninguna, la de fábrica.
+        if e.hands.sets[e.hands.worn].model.ready { return true }
+    }
+    true
+}
+
+/// Pide lo básico (jugador, arma en la mano) y prepara materiales; `true` cuando está. Se llama en cada cuadro de la carga.
+pub fn Entities.load(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets) -> bool needs { amon.web.Gl } {
+    if e.ready { return true }
+    let alone = amon.gfx.ModelOptions { gpu: false, keep: true }
+    if !e.asked {
+        e.asked = true
+        e.base[0] = e.library.want(mut a, "models/player/player.glb", amon.gfx.ModelOptions { keep: true })
+        e.base[1] = e.library.want(mut a, "models/weapons/arrow.glb", alone)
+        e.base[2] = e.library.want(mut a, "models/props/loot_bag.glb", alone)
+        for item in BASIC { if item_path(item) is .Some(path) { e.items[item].entry = .Some(e.library.want(mut a, path, alone)) } }
+    }
+    let waiting = !e.dress(mut r, mut a)
+    for i in e.base { if e.library.arrival(mut a, i) == .Loading { waiting = true } }
+    for item in BASIC { if e.items[item].entry is .Some(i) && e.library.arrival(mut a, i) == .Loading { waiting = true } }
+    if waiting { return false }
+
+    e.look = EffectLook.make(mut r)
+    e.debris.make(mut r)
+    let player = e.library.take(e.base[0])
+    e.rig.make(mut r, .Some(player))
+    e.arrow = e.library.parts(mut r, e.base[1], 0, false)
+    if e.arrow.len() == 0 { e.arrow = simple_arrow(mut r) }
+    e.bag = e.library.parts(mut r, e.base[2], 0, false)
+    if e.bag.len() == 0 { e.bag = simple_bag(mut r) }
+    for item in BASIC {
+        let _ = item_ready(mut e, mut r, mut a, item, 0)
+        let _ = item_ready(mut e, mut r, mut a, item, 1)
+    }
+    if e.items[amon.protocol.ItemId.BOW].entry is .Some(i) { e.hands.cord.make(mut r, e.library.entries[i].loaded) }
+    let k = e.hands.worn
+    if e.hands.sets[k].model.ready {
+        for item in BASIC { let _ = e.hands.sets[k].of_item(mut r, item) }
+    } else { e.hands.make(mut r, e.rig) }
+    e.streak = [
+        r.geometry(amon.gfx.box_geometry(0.014, 0.014, 2.6), amon.gfx.TRIANGLES),
+        r.material(amon.gfx.Material { name: "bala", kind: .Basic, color: amon.gfx.color(0xffd9a0), opacity: 0.75, blending: .Alpha }),
+    ]
+    e.ghost_looks = [
+        r.material(amon.gfx.Material { name: "vista previa", kind: .Basic, color: amon.gfx.color(0x57d977), opacity: 0.32, blending: .Alpha, depth_write: false }),
+        r.material(amon.gfx.Material { name: "borde", kind: .Basic, color: amon.gfx.color(0x9dffb0) }),
+        r.material(amon.gfx.Material { name: "vista previa mala", kind: .Basic, color: amon.gfx.color(0xe8503c), opacity: 0.32, blending: .Alpha, depth_write: false }),
+        r.material(amon.gfx.Material { name: "borde malo", kind: .Basic, color: amon.gfx.color(0xff9a86) }),
+    ]
+    for piece in 0u32..66 {
+        let kind = piece.to_u8()
+        if !amon.protocol.PieceKind.known(kind) {
+            e.ghosts.push(GhostMesh {})
+            continue
+        }
+        let def = amon.game.piece_def(kind)
+        let outward = if amon.game.explosive_def(kind).is_some() { -def.hz } else { 0.0 }
+        let at = shift(def.center_x, def.center_y, def.center_z + outward)
+        let fill = amon.gfx.box_geometry(def.hx * 2.0 + 0.02, def.hy * 2.0 + 0.02, def.hz * 2.0 + 0.02)
+        let line = amon.gfx.box_edges(def.hx * 2.0 + 0.02, def.hy * 2.0 + 0.02, def.hz * 2.0 + 0.02)
+        fill.transform(at)
+        line.transform(at)
+        e.ghosts.push(GhostMesh { fill: r.geometry(fill, amon.gfx.TRIANGLES), line: r.geometry(line, amon.gfx.LINES) })
+    }
+    e.field.warm_up(mut r, e.look.texture)
+    warm(e, mut r)
+    e.ready = true
+    true
+}
+
+/// Compila en la carga lo que va a aparecer jugando, así nada llega un cuadro tarde.
+priv fn warm(e: Entities, mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
+    for material in [e.look.glow, e.look.smoke, e.look.label] { r.prepare(amon.gfx.Draw { mesh: e.look.quad, material }) }
+    let speck = r.geometry(amon.gfx.Geometry { position: [0.0, 0.0, 0.0], color: [1.0, 1.0, 1.0, 1.0] }, amon.gfx.POINTS)
+    r.prepare(amon.gfx.Draw { mesh: speck, material: e.look.sparks })
+    r.prepare(amon.gfx.Draw { mesh: e.streak[0], material: e.streak[1] })
+    // Lo liso que se lleva en la mano: jeringa, botiquín y partes de las herramientas.
+    let plain = r.material(weathered(standard_look("liso suelto", 0x7d7568, 0.9, 0.0), .Kit))
+    r.prepare(amon.gfx.Draw { mesh: e.streak[0], material: plain, cast: amon.gfx.CAST_ALL })
+    let g = e.ghosts[amon.protocol.PieceKind.WALL]
+    for k in 0..4 { r.prepare(amon.gfx.Draw { mesh: if k % 2 == 0 { g.fill } else { g.line }, material: e.ghost_looks[k] }) }
+    for part in e.rig.parts {
+        let bones: i32 = if e.rig.loaded.model.nodes[part.node].skin.is_some() { 0 } else { -1 }
+        r.prepare(amon.gfx.Draw { mesh: e.rig.loaded.meshes[part.mesh][part.primitive], material: e.rig.material_of(part, 0), bones, cast: amon.gfx.CAST_ALL })
+    }
+    let k = e.hands.worn
+    if e.hands.sets[k].drawer != 0 { r.prepare(amon.gfx.Draw { mesh: e.hands.sets[k].drawer, material: e.hands.sets[k].skin }) }
+    for p in e.hands.arm { r.prepare(amon.gfx.Draw { mesh: p.mesh, material: p.material }) }
+    for list in [e.arrow.clone(), e.bag.clone()] { for p in list { r.prepare(amon.gfx.Draw { mesh: p.mesh, material: p.material, cast: amon.gfx.CAST_ALL }) } }
+    for item in BASIC { for p in e.items[item].parts[1] { r.prepare(amon.gfx.Draw { mesh: p.mesh, material: p.material, cast: amon.gfx.CAST_ALL }) } }
+}
+
+priv fn is_basic(item: u8) -> bool {
+    for b in BASIC { if b == item { return true } }
+    false
+}
+
+/// ¿Ya se puede mostrar ese objeto? Lo pide si hace falta. `far` 0 = mano propia, 1 = la de otro.
+priv fn item_ready(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, item: u8, far: u64) -> bool needs { amon.web.Gl } {
+    if item == amon.protocol.ItemId.NONE || item.to_u64() >= ITEMS { return true }
+    if e.items[item].ready[far] { return true }
+    if e.items[item].entry.is_none() { if item_path(item) is .Some(path) { e.items[item].entry = .Some(e.library.want_kit(mut a, path)) } }
+    if e.items[item].entry is .Some(i) {
+        let arrival = e.library.arrival(mut a, i)
+        if arrival == .Loading { return false }
+        // Los de la etapa 1 tienen un solo nivel y materiales propios.
+        if arrival == .Here { e.items[item].parts[far] = e.library.parts(mut r, i, far, !is_basic(item)) }
+    }
+    if e.items[item].parts[far].len() == 0 { e.items[item].parts[far] = simple_item(mut r, item) }
+    e.items[item].ready[far] = true
+    true
+}
+
+/// Entre `begin_frame` (con el cielo ya puesto) y `end_frame`: anima y empuja todo.
+pub fn Entities.frame(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, dt: f64) needs { amon.web.Gl } {
+    if !e.ready { return }
+    for t in e.old_labels { r.free_texture(t) }
+    e.old_labels.clear()
+    for i in 0..e.players.len() {
+        if e.players[i].label == 0 {
+            e.players[i].write_name(mut r)
+            if e.rig.parts.len() > 0 { e.players[i].figure = e.rig.figure(mut e.dice) }
+        }
+        e.players[i].step(e.rig, dt)
+        let item = held_index(e.players[i].view.item)
+        // Con las manos vacías mientras baja el modelo.
+        let _ = item_ready(mut e, mut r, mut a, item, 1)
+        e.players[i].draw(mut r, e.rig, e.look, e.items[item].parts[1])
+    }
+    for i in 0..e.bags.len() {
+        let b = e.bags[i]
+        let matrix = b.matrix
+        if b.drop > 0.0 || b.pace != 0.0 {
+            b.pace -= 9.81 * dt
+            b.drop += b.pace * dt
+            if b.drop <= 0.0 {
+                b.drop = 0.0
+                // Una bolsa llena rebota una vez, apenas.
+                b.pace = if b.pace < -1.2 { b.pace * -0.22 } else { 0.0 }
+            }
+            e.bags[i] = b
+            // Al tocar se aplasta un poco y vuelve.
+            matrix = shift(0.0, b.drop, 0.0).mul(b.matrix)
+        }
+        for p in e.bag { r.push(amon.gfx.Draw { mesh: p.mesh, material: p.material, matrix: matrix.mul(p.place), cast: amon.gfx.CAST_ALL }) }
+    }
+    for s in e.shots {
+        if amon.game.is_firearm(s.item) {
+            r.push(amon.gfx.Draw { mesh: e.streak[0], material: e.streak[1], matrix: s.matrix, receive: false })
+            continue
+        }
+        for p in e.arrow { r.push(amon.gfx.Draw { mesh: p.mesh, material: p.material, matrix: s.matrix.mul(p.place), cast: amon.gfx.CAST_ALL }) }
+    }
+    if e.ghost is .Some(g) && g.piece.to_u64() < e.ghosts.len() {
+        let mesh = e.ghosts[g.piece]
+        let matrix = amon.gfx.Mat4.at(amon.gfx.vec3(g.x, g.y, g.z), g.yaw)
+        let k: u64 = if g.ok { 0 } else { 2 }
+        r.push(amon.gfx.Draw { mesh: mesh.fill, material: e.ghost_looks[k], matrix })
+        r.push(amon.gfx.Draw { mesh: mesh.line, material: e.ghost_looks[k + 1], matrix })
+    }
+    e.field.frame(mut r, mut a, mut e.library, dt)
+    e.field.draw(mut r, e.look)
+    let item = held_index(e.view.item)
+    let _ = item_ready(mut e, mut r, mut a, item, 0)
+    let _ = e.dress(mut r, mut a)
+    e.view.step(dt, mut e.dice)
+    e.hands.draw(mut r, e.view, e.look, e.items[item].parts[0], e.arrow)
+    if e.shot_waiting {
+        e.shot_waiting = false
+        if casing_of(e.view.item) {
+            let root = amon.gfx.Mat4.compose(r.camera.position, r.camera.rotation, ONE).mul(e.view.pivot)
+            e.debris.eject(root.point(amon.gfx.vec3(0.03, 0.07, -0.04)), root.direction(amon.gfx.vec3(1.0, 0.75, 0.25)))
+        }
+    }
+    e.effects.step(dt)
+    e.effects.draw(mut r, e.look)
+    e.debris.frame(mut r, e.look, dt)
+}
+
+/// Lo que llega de la red puede no existir: queda la mano vacía.
+priv fn held_index(item: u8) -> u8 { if item.to_u64() < ITEMS { item } else { 0 } }
+
+priv fn player_at(e: Entities, id: u32) -> Option<u64> {
+    for i in 0..e.players.len() { if e.players[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Entities.set_player(mut e: Entities, id: u32, name: str, v: PlayerView) {
+    if player_at(e, id) is .Some(i) { e.players[i].view = v } else { e.players.push(Player.new(id, name, v)) }
+}
+/// Golpe o disparo de otro jugador.
+pub fn Entities.player_used(mut e: Entities, id: u32, shot: bool) {
+    let .Some(i) = player_at(e, id) else { return }
+    e.players[i].kick = 1.0
+    let v = e.players[i].view
+    if !shot || !amon.game.is_firearm(v.item) { return }
+    let reach = 0.62 + muzzle_of(v.item)
+    let flat = v.pitch.cos() * reach
+    e.effects.muzzle(amon.gfx.vec3(v.x - v.yaw.sin() * flat, v.y + 1.5 + v.pitch.sin() * reach, v.z - v.yaw.cos() * flat))
+}
+pub fn Entities.remove_player(mut e: Entities, id: u32) {
+    let .Some(i) = player_at(e, id) else { return }
+    if e.players[i].label != 0 { e.old_labels.push(e.players[i].label) }
+    let _ = e.players.swap_remove(i) catch { NotFound { .. } => return }
+}
+
+pub fn Entities.set_bag(mut e: Entities, id: u32, x: f64, y: f64, z: f64) {
+    let matrix = amon.gfx.Mat4.at(amon.gfx.vec3(x, y, z), id.to_f64() * 2.4)
+    for i in 0..e.bags.len() {
+        if e.bags[i].id == id {
+            e.bags[i].matrix = matrix
+            return
+        }
+    }
+    e.bags.push(Bag { id, matrix })
+}
+/// Apoyada en la ladera; `fresh` = la acaban de soltar, y cae desde la mano.
+pub fn Entities.lay_bag(mut e: Entities, id: u32, x: f64, y: f64, z: f64, patch: Patch, fresh: bool) {
+    e.set_bag(id, x, y, z)
+    for i in 0..e.bags.len() {
+        if e.bags[i].id != id { continue }
+        e.bags[i].matrix = amon.gfx.Mat4.compose(amon.gfx.vec3(x, y, z), lying_on(patch, y).mul(amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 1.0, 0.0), id.to_f64() * 2.4)), ONE)
+        if fresh { e.bags[i].drop = 0.75 }
+        return
+    }
+}
+/// El suelo bajo un jugador: si muere, queda acostado siguiendo la ladera.
+pub fn Entities.set_slope(mut e: Entities, id: u32, patch: Patch) {
+    let .Some(i) = player_at(e, id) else { return }
+    e.players[i].lying = lying_on(patch, e.players[i].view.y)
+}
+pub fn Entities.remove_bag(mut e: Entities, id: u32) { e.bags.retain({ b => b.id != id }) }
+
+/// Otra vez con el mismo número la actualiza.
+pub fn Entities.set_piece(mut e: Entities, p: amon.protocol.BuildPiece) {
+    if !amon.protocol.PieceKind.known(p.piece) { return }
+    e.field.set(Standing { id: p.id, piece: p.piece, tier: p.tier, x: p.pos.x, y: p.pos.y, z: p.pos.z, yaw: p.yaw, state: p.state })
+}
+pub fn Entities.remove_piece(mut e: Entities, id: u32) { e.field.remove(id) }
+
+/// Flecha o bala en el aire, con su velocidad.
+pub fn Entities.set_projectile(mut e: Entities, id: u32, item: u8, x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64) {
+    let at = amon.gfx.vec3(x, y, z)
+    let way = amon.gfx.vec3(vx, vy, vz).normalize()
+    let still = vx == 0.0 && vy == 0.0 && vz == 0.0
+    let matrix = if still { amon.gfx.Mat4.translation(at) } else { amon.gfx.Mat4.compose(at, amon.gfx.Quat.from_unit_vectors(amon.gfx.vec3(0.0, 0.0, -1.0), way), ONE) }
+    for i in 0..e.shots.len() {
+        if e.shots[i].id != id { continue }
+        if still {
+            // Quieta conserva hacia dónde miraba.
+            e.shots[i].matrix.m[12] = x
+            e.shots[i].matrix.m[13] = y
+            e.shots[i].matrix.m[14] = z
+        } else { e.shots[i].matrix = matrix }
+        return
+    }
+    e.shots.push(Shot { id, item, matrix })
+}
+pub fn Entities.remove_projectile(mut e: Entities, id: u32) { e.shots.retain({ s => s.id != id }) }
+
+/// Vista previa de construcción; `None` la esconde.
+pub fn Entities.set_ghost(mut e: Entities, ghost: Option<Ghost>) { e.ghost = ghost }
+/// Arma en la mano propia.
+pub fn Entities.set_held(mut e: Entities, item: u8, visible: bool) { e.view.set_held(item, visible) }
+pub fn Entities.set_motion(mut e: Entities, speed: f64, grounded: bool, aiming: bool, turn_x: f64, turn_y: f64) { e.view.set_motion(speed, grounded, aiming, turn_x, turn_y) }
+/// Paso de la cámara (en vueltas), velocidad de costado y vertical: las manos acompañan al cuerpo.
+pub fn Entities.set_gait(mut e: Entities, phase: f64, side: f64, rising: f64, calm: bool) { e.view.set_gait(phase, side, rising, calm) }
+/// Los pies tocaron el suelo a `speed` m/s.
+pub fn Entities.land(mut e: Entities, speed: f64) { e.view.land(speed) }
+pub fn Entities.tree_down(mut e: Entities, base: amon.gfx.Vec3, tip: amon.gfx.Vec3, power: f64) { e.debris.tree_down(base, tip, power) }
+pub fn Entities.rock_split(mut e: Entities, patch: Patch, at: amon.gfx.Vec3, size: f64) { e.debris.rock_split(patch, at, size) }
+/// Dónde rebotó cada casquillo desde la última vez.
+pub fn Entities.take_taps(mut e: Entities, mut out: Vec<amon.gfx.Vec3>) {
+    out.clear()
+    for t in e.debris.taps { out.push(t) }
+    e.debris.taps.clear()
+}
+/// Un pie propio en el suelo o en el agua: `power` 0 a 1,6.
+pub fn Entities.footfall(mut e: Entities, patch: Patch, at: amon.gfx.Vec3, going: amon.gfx.Vec3, power: f64, wet: bool) { e.debris.footfall(patch, at, going, power, wet) }
+/// El suelo donde va a caer lo que suelte el próximo golpe.
+pub fn Entities.set_patch(mut e: Entities, patch: Patch) { e.debris.patch = patch }
+pub fn Entities.swing(mut e: Entities) { e.view.swing() }
+pub fn Entities.shoot(mut e: Entities) {
+    e.view.shoot(mut e.dice)
+    e.shot_waiting = true
+}
+pub fn Entities.reload(mut e: Entities, seconds: f64) { e.view.reload(seconds) }
+pub fn Entities.impact(mut e: Entities, kind: u8, x: f64, y: f64, z: f64) {
+    e.effects.impact(kind, x, y, z)
+    if kind == amon.protocol.ImpactKind.FLESH {
+        // Al jugador más cercano al golpe se le sacude el cuerpo.
+        for i in 0..e.players.len() {
+            let v = e.players[i].view
+            if (v.x - x).hypot(v.z - z) < 0.7 && y > v.y - 0.2 && y < v.y + 2.1 { e.players[i].hurt = true }
+        }
+    }
+    e.debris.impact(kind, amon.gfx.vec3(x, y, z))
+}
+/// Luces que titilan sobre los explosivos puestos (cupo fijo).
+pub fn Entities.set_fuse_lights(mut e: Entities, lights: Vec<FuseLight>) { e.effects.set_fuses(lights) }
+
+/// Al reconectar: se borra todo y el servidor lo manda de nuevo.
+pub fn Entities.clear(mut e: Entities) {
+    for p in e.players { if p.label != 0 { e.old_labels.push(p.label) } }
+    e.players.clear()
+    e.field.clear()
+    e.bags.clear()
+    e.shots.clear()
+    e.ghost = .None
+}
+
+/// Lo que hay ahora.
+pub fn Entities.counts(e: Entities) -> Counts {
+    Counts { players: e.players.len().to_u32(), pieces: e.field.size(), bags: e.bags.len().to_u32(), projectiles: e.shots.len().to_u32() }
+}

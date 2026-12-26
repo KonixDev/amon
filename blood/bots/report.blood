@@ -1,0 +1,230 @@
+/// El informe: los mismos campos que el de `tools/bots`, para comparar los números uno contra otro.
+namespace amon.bots
+
+/// Las cuentas de un bot, o la suma de todos.
+pub struct Counts {
+    pub up_bytes_per_sec: u64 = 0
+    pub down_bytes_per_sec: u64 = 0
+    pub corrections: u64 = 0
+    pub worst_correction_m: f64 = 0.0
+    pub median_ms: Option<f64> = .None
+    pub p95_ms: Option<f64> = .None
+    pub accepted: u64 = 0
+    /// Acciones que se mandaron y no tuvieron respuesta antes de terminar.
+    pub unanswered: i64 = 0
+    pub answers: Vec<Answers> = []
+    pub late_steps: u64 = 0
+    pub unreadable: u64 = 0
+    pub walked_m: u64 = 0
+    pub wood: u64 = 0
+    pub pieces: u64 = 0
+    pub kills: u64 = 0
+    pub deaths: u64 = 0
+    pub respawns: u64 = 0
+    pub bags_seen: u64 = 0
+}
+
+pub struct BotReport {
+    pub name: str
+    pub mode: str
+    pub entered: bool
+    pub seconds: f64
+    pub dropped: Option<str>
+    pub counts: Counts
+}
+
+pub struct Total { pub players: u64 = 0, pub entered: u64 = 0, pub disconnections: u64 = 0, pub counts: Counts = Counts {} }
+
+pub struct Report {
+    pub url: str
+    pub seconds: f64
+    pub bots: Vec<BotReport>
+    pub total: Total
+    /// `.None` si `/info` no contestó.
+    pub server: Option<ServerReport>
+    /// `.None` si no se pasó `pid`.
+    pub process: Option<ProcessReport>
+}
+
+priv fn accepted_of(answers: Vec<Answers>) -> u64 {
+    let n: u64 = 0
+    for a in answers { if a.code == amon.protocol.ActionCode.OK { n += a.count } }
+    n
+}
+priv fn answered_of(answers: Vec<Answers>) -> u64 {
+    let n: u64 = 0
+    for a in answers { n += a.count }
+    n
+}
+
+pub fn report_of(b: Bot, now: f64) -> BotReport {
+    let m = b.metrics
+    let seconds = if b.entered_at is .Some(at) { ((b.left_at ?? now) - at) / 1000.0 } else { 0.0 }
+    let up: u64 = if seconds > 0.0 { round_to(m.bytes_up.to_f64() / seconds, 0).to_u64() } else { 0 }
+    let down: u64 = if seconds > 0.0 { round_to(m.bytes_down.to_f64() / seconds, 0).to_u64() } else { 0 }
+    BotReport {
+        name: b.name.clone(), mode: b.mode.name(), entered: b.entered_at.is_some(), seconds: round_to(seconds, 1), dropped: b.dropped.clone(),
+        counts: Counts {
+            up_bytes_per_sec: up, down_bytes_per_sec: down, corrections: m.corrections, worst_correction_m: round_to(m.worst_correction, 4),
+            median_ms: percentile(m.rtts, 0.5), p95_ms: percentile(m.rtts, 0.95), accepted: accepted_of(m.answers),
+            unanswered: m.sent.to_i64() - answered_of(m.answers).to_i64(), answers: m.answers.clone(), late_steps: m.late_steps, unreadable: m.unreadable,
+            walked_m: round_to(m.walked, 0).to_u64(), wood: m.wood, pieces: m.pieces, kills: m.kills, deaths: m.deaths, respawns: m.respawns, bags_seen: m.bags_seen,
+        },
+    }
+}
+
+pub fn total_of(bots: Vec<Bot>, reports: Vec<BotReport>) -> Total {
+    let t = Total { players: reports.len() }
+    let rtts: Vec<f64> = []
+    for b in bots { rtts.append_copy(b.metrics.rtts) }
+    for r in reports {
+        if r.entered { t.entered += 1 }
+        if r.dropped.is_some() { t.disconnections += 1 }
+        let c = r.counts
+        t.counts.up_bytes_per_sec += c.up_bytes_per_sec
+        t.counts.down_bytes_per_sec += c.down_bytes_per_sec
+        t.counts.corrections += c.corrections
+        if c.worst_correction_m > t.counts.worst_correction_m { t.counts.worst_correction_m = c.worst_correction_m }
+        t.counts.accepted += c.accepted
+        t.counts.unanswered += c.unanswered
+        for a in c.answers { add_answers(mut t.counts.answers, a.action, a.code, a.count) }
+        t.counts.late_steps += c.late_steps
+        t.counts.unreadable += c.unreadable
+        t.counts.walked_m += c.walked_m
+        t.counts.wood += c.wood
+        t.counts.pieces += c.pieces
+        t.counts.kills += c.kills
+        t.counts.deaths += c.deaths
+        t.counts.respawns += c.respawns
+        t.counts.bags_seen += c.bags_seen
+    }
+    t.counts.median_ms = percentile(rtts, 0.5)
+    t.counts.p95_ms = percentile(rtts, 0.95)
+    t
+}
+
+// ───────────────────────────── texto y JSON ─────────────────────────────
+
+/// Un número como lo escribe JavaScript.
+pub fn number_text(x: f64) -> str {
+    if !x.is_finite() { return "null" }
+    let out: str = ""
+    if x == x.floor() && x.abs() < 1e15 { out.push_i64(x.to_i64()) } else { std.text.push_f64_trimmed(mut out, x, 6) }
+    out
+}
+priv fn maybe(x: Option<f64>) -> str { if x is .Some(v) { number_text(v) } else { "null" } }
+priv fn show(x: Option<f64>, unit: str) -> str { if x is .Some(v) { "${number_text(v)}$unit" } else { "sin dato" } }
+
+priv fn quoted(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+    out.to_str() ?? "\"\""
+}
+
+/// Rechazos de cada código, sumando todas las acciones.
+pub fn rejected_of(answers: Vec<Answers>) -> Vec<Answers> {
+    let out: Vec<Answers> = []
+    for a in answers { if a.code != amon.protocol.ActionCode.OK { add_answers(mut out, 0, a.code, a.count) } }
+    out
+}
+
+priv fn actions_in(answers: Vec<Answers>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for a in answers { if !out.contains(a.action) { out.push(a.action) } }
+    out
+}
+
+/// `{"Ok":12,"TooFast":1}` de una acción.
+priv fn tally_json(answers: Vec<Answers>, action: u8) -> str {
+    let cells: Vec<str> = []
+    for a in answers { if a.action == action { cells.push("\"${code_name(a.code)}\":${a.count}") } }
+    "{${std.text.join(cells, ",")}}"
+}
+
+priv fn results_json(answers: Vec<Answers>) -> str {
+    let cells: Vec<str> = []
+    for action in actions_in(answers) { cells.push("\"${action_name(action)}\":${tally_json(answers, action)}") }
+    "{${std.text.join(cells, ",")}}"
+}
+
+/// La primera mitad de las cuentas; `dropped` va en el medio, y solo en cada bot.
+priv fn counts_json(c: Counts, dropped: str) -> str {
+    let a = "\"upBytesPerSec\":${c.up_bytes_per_sec},\"downBytesPerSec\":${c.down_bytes_per_sec},\"corrections\":${c.corrections},\"worstCorrectionM\":${number_text(c.worst_correction_m)},\"latencyMs\":{\"median\":${maybe(c.median_ms)},\"p95\":${maybe(c.p95_ms)}},\"accepted\":${c.accepted},\"rejected\":${tally_json(rejected_of(c.answers), 0)},\"unanswered\":${c.unanswered},\"results\":${results_json(c.answers)},"
+    let b = "\"lateSteps\":${c.late_steps},\"unreadable\":${c.unreadable},\"walkedM\":${c.walked_m},\"wood\":${c.wood},\"pieces\":${c.pieces},\"kills\":${c.kills},\"deaths\":${c.deaths},\"respawns\":${c.respawns},\"bagsSeen\":${c.bags_seen}"
+    "$a$dropped$b"
+}
+
+/// El informe como JSON, con los nombres de `tools/bots` y sangría de dos espacios.
+pub fn Report.json(r: Report) -> str {
+    let bots: Vec<str> = []
+    for b in r.bots {
+        let dropped = if b.dropped is .Some(why) { quoted(why) } else { "null" }
+        bots.push("{\"name\":${quoted(b.name)},\"mode\":${quoted(b.mode)},\"entered\":${b.entered},\"seconds\":${number_text(b.seconds)},${counts_json(b.counts, "\"dropped\":$dropped,")}}")
+    }
+    let t = r.total
+    let total = "{\"players\":${t.players},\"entered\":${t.entered},\"disconnections\":${t.disconnections},${counts_json(t.counts, "")}}"
+    let server = if r.server is .Some(s) {
+        "{\"players\":${maybe(s.players)},\"seed\":${maybe(s.seed)},\"size\":${maybe(s.size)},\"avgMs\":${maybe(s.avg_ms)},\"p95Ms\":${maybe(s.p95_ms)},\"maxMs\":${maybe(s.max_ms)},\"skipped\":${maybe(s.skipped)}}"
+    } else { "null" }
+    let process = if r.process is .Some(p) { "{\"rssMb\":${maybe(p.rss_mb)},\"maxRssMb\":${maybe(p.max_rss_mb)},\"cpuPercent\":${maybe(p.cpu_percent)}}" } else { "null" }
+    let raw = "{\"url\":${quoted(r.url)},\"seconds\":${number_text(r.seconds)},\"bots\":[${std.text.join(bots, ",")}],\"total\":$total,\"server\":$server,\"process\":$process}"
+    std.json.format_pretty(raw) ?? raw
+}
+
+priv fn list(answers: Vec<Answers>, action: u8) -> str {
+    let cells: Vec<str> = []
+    for a in answers { if a.action == action { cells.push("${code_name(a.code)} ${a.count}") } }
+    if cells.is_empty() { "–" } else { std.text.join(cells, ", ") }
+}
+
+priv fn width(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() { n += 1 }
+    n
+}
+
+priv fn table(rows: Vec<Vec<str>>) -> str {
+    let widths: Vec<u64> = Vec.filled(rows[0].len(), 0u64)
+    for row in rows { for i in 0..row.len() { if width(row[i]) > widths[i] { widths[i] = width(row[i]) } } }
+    let rule = std.text.join([std.text.repeat("─", w + 2) for w in widths], "┼")
+    let out: str = ""
+    for r in 0..rows.len() {
+        let cells: Vec<str> = []
+        for i in 0..rows[r].len() { cells.push(" ${rows[r][i]}${std.text.repeat(" ", widths[i] - width(rows[r][i]))} ") }
+        out.push(std.text.join(cells, "│"))
+        out.push("\n")
+        if r == 0 { out.push("$rule\n") }
+    }
+    out
+}
+
+/// El informe para leer en la consola.
+pub fn Report.text(r: Report) -> str {
+    let rows: Vec<Vec<str>> = [["", "modo", "sube B/s", "baja B/s", "correcciones", "ping med", "ping p95", "aceptadas", "rechazadas", "metros", "madera", "piezas", "bajas", "muertes", "conexión"]]
+    for b in r.bots {
+        let c = b.counts
+        let link = if b.dropped is .Some(why) { why.clone() } else if b.entered { "bien" } else { "no entró" }
+        rows.push([
+            b.name.clone(), b.mode.clone(), "${c.up_bytes_per_sec}", "${c.down_bytes_per_sec}", "${c.corrections}", maybe(c.median_ms), maybe(c.p95_ms), "${c.accepted}",
+            list(rejected_of(c.answers), 0), "${c.walked_m}", "${c.wood}", "${c.pieces}", "${c.kills}", "${c.deaths}", link,
+        ])
+    }
+    let t = r.total
+    let c = t.counts
+    let out = table(rows)
+    out.push("${t.entered} de ${t.players} jugadores en ${number_text(r.seconds)} s · ${t.disconnections} desconexiones\n")
+    out.push("Red: suben ${c.up_bytes_per_sec} B/s y bajan ${c.down_bytes_per_sec} B/s entre todos\n")
+    out.push("Latencia: mediana ${show(c.median_ms, " ms")}, p95 ${show(c.p95_ms, " ms")}\n")
+    out.push("Correcciones: ${c.corrections} (la peor, ${number_text(c.worst_correction_m)} m)\n")
+    out.push("Acciones: ${c.accepted} aceptadas, ${c.unanswered} sin contestar al terminar\n")
+    for action in actions_in(c.answers) { out.push("  ${action_name(action)}: ${list(c.answers, action)}\n") }
+    out.push("Juego: ${c.wood} de madera, ${c.pieces} piezas, ${c.deaths} muertes, ${c.respawns} reapariciones\n")
+    if r.server is .Some(s) {
+        out.push("Servidor, paso: promedio ${show(s.avg_ms, " ms")}, p95 ${show(s.p95_ms, " ms")}, máximo ${show(s.max_ms, " ms")}, perdidos ${show(s.skipped, "")}\n")
+    } else {
+        out.push("Servidor: /info no contestó\n")
+    }
+    if r.process is .Some(p) { out.push("Proceso: ${show(p.rss_mb, " MB")} (máximo ${show(p.max_rss_mb, " MB")}), CPU ${show(p.cpu_percent, " % de un núcleo")}\n") }
+    if c.late_steps > 0 { out.push("Ojo: los bots llegaron tarde a ${c.late_steps} pasos; esta máquina no les da abasto.\n") }
+    out
+}

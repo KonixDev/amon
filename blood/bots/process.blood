@@ -1,0 +1,151 @@
+/// Memoria y CPU de otro proceso, preguntándole al sistema. Lo que no se puede saber es `.None`.
+namespace amon.bots
+
+/// `cpu_sec` = CPU gastada desde que arrancó.
+@derive(Copy, Eq)
+pub struct ProcessSample { pub rss_mb: f64, pub cpu_sec: f64 }
+
+@derive(Copy, Eq)
+pub struct ProcessReport {
+    /// Memoria al final y la mayor que se vio.
+    pub rss_mb: Option<f64> = .None
+    pub max_rss_mb: Option<f64> = .None
+    /// 100 = un núcleo entero, promedio de la corrida.
+    pub cpu_percent: Option<f64> = .None
+}
+
+priv fn number_of(text: str, dot: bool) -> Option<f64> {
+    if text == "" || text.starts_with(".") || text.ends_with(".") { return .None }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(c >= '0' && c <= '9') && !(dot && c == '.') { return .None }
+    }
+    .Some(std.num.parse_f64(text) ?? { return .None })
+}
+
+/// `[[dd-]hh:]mm:ss[.cc]`, como lo escribe `ps`.
+pub fn parse_cpu_time(text: str) -> Option<f64> {
+    let rest = text.trim()
+    let days: f64 = 0.0
+    let dashed = rest.split("-")
+    if dashed.len() > 2 { return .None }
+    if dashed.len() == 2 {
+        let .Some(d) = number_of(dashed[0], false) else { return .None }
+        days = d
+        rest = dashed[1].clone()
+    }
+    let parts = rest.split(":")
+    if parts.len() < 2 || parts.len() > 3 || (dashed.len() == 2 && parts.len() != 3) { return .None }
+    let total = days * 24.0
+    for i in 0..parts.len() {
+        let .Some(n) = number_of(parts[i], i + 1 == parts.len()) else { return .None }
+        if i == 0 && parts.len() == 3 { total += n } else { total = total * 60.0 + n }
+    }
+    .Some(total)
+}
+
+/// Lo que escribe `ps -o rss=,time=`.
+pub fn parse_ps(output: str) -> Option<ProcessSample> {
+    let words = [w.clone() for w in output.trim().replace("\t", " ").split(" ") if w != ""]
+    if words.len() < 2 { return .None }
+    let .Some(kb) = number_of(words[0], false) else { return .None }
+    let .Some(cpu_sec) = parse_cpu_time(words[1]) else { return .None }
+    if kb > 0.0 { .Some(ProcessSample { rss_mb: kb / 1024.0, cpu_sec }) } else { .None }
+}
+
+/// Un número de un objeto JSON.
+pub fn json_number(v: std.json.Value, key: str) -> Option<f64> {
+    let .Some(field) = v.get_view(key) else { return .None }
+    let .Some(n) = field.as_f64() else { return .None }
+    if n.is_finite() { .Some(n) } else { .None }
+}
+
+/// Lo que escribe `Get-Process | ConvertTo-Json` en Windows.
+pub fn parse_get_process(output: str) -> Option<ProcessSample> {
+    let v = std.json.Value.parse(output) ?? { return .None }
+    let .Some(bytes) = json_number(v, "WorkingSet64") else { return .None }
+    let .Some(cpu_sec) = json_number(v, "CPU") else { return .None }
+    .Some(ProcessSample { rss_mb: bytes / 1048576.0, cpu_sec })
+}
+
+@derive(Copy)
+priv struct Seen { at: f64, sample: ProcessSample }
+
+/// Mira un proceso cada tanto. De a una pregunta por vez, y sin esperarla: mientras `ps` trabaja los bots siguen.
+pub struct ProcessWatch {
+    pid: u32
+    every_ms: f64
+    first: Option<Seen> = .None
+    last: Option<Seen> = .None
+    max_rss: f64 = 0.0
+    /// Cuándo se hizo la pregunta que está en el aire.
+    asked_at: f64 = 0.0
+    asking: bool = false
+    next_at: f64 = 0.0
+}
+
+pub fn ProcessWatch.new(pid: u32, every_ms: f64) -> ProcessWatch { ProcessWatch { pid, every_ms } }
+/// ¿Toca preguntar?
+pub fn ProcessWatch.due(w: ProcessWatch, now: f64) -> bool { !w.asking && now >= w.next_at }
+pub fn ProcessWatch.asked(mut w: ProcessWatch, now: f64) {
+    w.asking = true
+    w.asked_at = now
+}
+/// Llegó la respuesta: la próxima pregunta se cuenta desde acá.
+pub fn ProcessWatch.answered(mut w: ProcessWatch, sample: Option<ProcessSample>, now: f64) {
+    w.asking = false
+    w.next_at = now + w.every_ms
+    let .Some(s) = sample else {
+        w.last = .None
+        return
+    }
+    let seen = Seen { at: w.asked_at, sample: s }
+    w.last = .Some(seen)
+    if w.first is .None { w.first = .Some(seen) }
+    if s.rss_mb > w.max_rss { w.max_rss = s.rss_mb }
+}
+
+pub fn ProcessWatch.report(w: ProcessWatch) -> ProcessReport {
+    let .Some(first) = w.first else { return ProcessReport {} }
+    let .Some(last) = w.last else { return ProcessReport {} }
+    let seconds = (last.at - first.at) / 1000.0
+    ProcessReport {
+        rss_mb: .Some(round_to(last.sample.rss_mb, 0)),
+        max_rss_mb: .Some(round_to(w.max_rss, 0)),
+        cpu_percent: if seconds > 0.0 { .Some(round_to((last.sample.cpu_sec - first.sample.cpu_sec) / seconds * 100.0, 1)) } else { .None },
+    }
+}
+
+/// La pregunta al sistema por un proceso.
+priv fn sample_command(pid: u32) -> std.sys.Command {
+    if std.os.target() is .Windows {
+        let cmd = std.sys.command("powershell")
+        std.sys.arg(mut cmd, "-NoProfile")
+        std.sys.arg(mut cmd, "-Command")
+        std.sys.arg(mut cmd, "Get-Process -Id $pid | Select-Object WorkingSet64,CPU | ConvertTo-Json -Compress")
+        return cmd
+    }
+    // `LC_ALL`: sin esto `ps` puede escribir los decimales con coma.
+    let cmd = std.sys.command("/usr/bin/env")
+    for a in ["LC_ALL=C", "ps", "-o", "rss=,time=", "-p"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, "$pid")
+    cmd
+}
+
+/// Arranca la pregunta sin esperarla.
+pub fn ask_process(pid: u32) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    .Some(std.sys.spawn_io(sample_command(pid), std.sys.SpawnOptions.piped()) ?? { return .None })
+}
+
+/// La respuesta de una pregunta que ya terminó (o que se espera acá).
+pub fn answer_of(move child: std.sys.IoChild) -> Option<ProcessSample> needs { std.sys.Process } {
+    let out = std.sys.IoChild.close(move child) ?? { return .None }
+    if !(out.status is .Code(code) && code == 0) { return .None }
+    if std.os.target() is .Windows { parse_get_process(out.stdout) } else { parse_ps(out.stdout) }
+}
+
+/// Pregunta y espera.
+pub fn sample_process(pid: u32) -> Option<ProcessSample> needs { std.sys.Process } {
+    let .Some(child) = ask_process(pid) else { return .None }
+    answer_of(move child)
+}

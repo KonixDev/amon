@@ -1,0 +1,109 @@
+/// Armario de herramientas: de quién es la zona, cuánto cuesta mantenerla y cómo se gasta lo que no se mantiene.
+/// Espejo de `shared/src/game/claims.ts`.
+namespace amon.game
+
+const HOUR_MS: f64 = 3600000.0
+/// Parte del costo que se paga por hora: el 10 % por día.
+const UPKEEP_PER_HOUR: f64 = 0.1 / 24.0
+
+/// En cuánto pierde toda la vida lo que no se mantiene; 0 si el nivel no existe.
+pub fn decay_ms(tier: u8) -> f64 {
+    match tier {
+        amon.protocol.Tier.TWIG => HOUR_MS
+        amon.protocol.Tier.WOOD => 12.0 * HOUR_MS
+        amon.protocol.Tier.STONE => 24.0 * HOUR_MS
+        amon.protocol.Tier.METAL => 48.0 * HOUR_MS
+        _ => 0.0
+    }
+}
+
+priv fn distance(a: amon.protocol.Vec3, b: amon.protocol.Vec3) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    let dz = a.z - b.z
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// De quién es un lugar y qué armario manda: el más cercano. Si lo cubren varios, hay que estar
+/// autorizado en todos, y manda el más cercano de los ajenos.
+pub fn claim_at(at: amon.protocol.Vec3, who: u32, cupboards: Vec<Cupboard>) -> ClaimResult {
+    let best = ClaimResult { state: amon.protocol.ClaimState.NONE }
+    let nearest = std.f64.INFINITY
+    for other in cupboards {
+        let away = distance(at, other.pos)
+        if away > CLAIM_RADIUS { continue }
+        let found = if other.authorized.contains(who) { amon.protocol.ClaimState.OWN } else { amon.protocol.ClaimState.FOREIGN }
+        if best.state == amon.protocol.ClaimState.FOREIGN && found == amon.protocol.ClaimState.OWN { continue }
+        if found == best.state && away >= nearest { continue }
+        best = ClaimResult { state: found, cupboard: other.id }
+        nearest = away
+    }
+    best
+}
+
+/// ¿Puede poner un armario ahí? Cerca de otro, solo si está autorizado en él.
+pub fn can_place_cupboard(at: amon.protocol.Vec3, who: u32, cupboards: Vec<Cupboard>) -> bool {
+    for other in cupboards {
+        if distance(at, other.pos) < CUPBOARD_SPACING && !other.authorized.contains(who) { return false }
+    }
+    true
+}
+
+/// Lo que gastan por hora de mundo todas las piezas que cubre un armario (él incluido), en orden de `ItemId`.
+pub fn upkeep_per_hour(pieces: Vec<Built>) -> Vec<Amount> {
+    let total = [0.0f64; 48]
+    for p in pieces {
+        for c in material_cost(p.piece, p.tier) { total[c.item] += c.count.to_f64() * UPKEEP_PER_HOUR }
+    }
+    let out: Vec<Amount> = []
+    for d in ITEMS { if total[d.id] > 0.0 { out.push(Amount { item: d.id, count: total[d.id] }) } }
+    out
+}
+
+priv fn amount_of(list: Vec<Amount>, item: u8) -> f64 {
+    for a in list { if a.item == item { return a.count } }
+    0.0
+}
+
+/// Cobra una hora: cambia `stock` y `owed`. Lo que no llega a una unidad queda en `owed` para la próxima. El
+/// material que no alcanza no se cobra y es lo que devuelve: lo que se mantiene con él se desgasta (`is_kept`).
+pub fn pay_upkeep(mut stock: Vec<amon.protocol.InventorySlot>, per_hour: Vec<Amount>, mut owed: Vec<Amount>) -> Vec<u8> {
+    let next: Vec<Amount> = []
+    let unpaid: Vec<u8> = []
+    for a in per_hour {
+        if !(a.count > 0.0) { continue }
+        let before = amount_of(owed, a.item)
+        let due = before + a.count
+        // El margen absorbe el error de sumar decimales: 24 horas de 1/24 son una unidad.
+        let units = (due + 1e-6).floor()
+        let paid = if units == 0.0 { count_item(stock, a.item) > 0 } else { units > 0.0 && take_item(mut stock, a.item, units.to_u32()) }
+        if paid {
+            next.push(Amount { item: a.item, count: std.f64.max(0.0, due - units) })
+        } else {
+            unpaid.push(a.item)
+            next.push(Amount { item: a.item, count: before })
+        }
+    }
+    owed = move next
+    unpaid
+}
+
+/// ¿Se pagó todo lo que mantiene a esta pieza?
+pub fn is_kept(piece: u8, tier: u8, unpaid: Vec<u8>) -> bool {
+    for c in material_cost(piece, tier) { if unpaid.contains(c.item) { return false } }
+    true
+}
+
+/// Segundos que alcanza lo que hay, según lo primero que se acaba. 0 sin nada que mantener.
+pub fn upkeep_seconds(stock: Vec<amon.protocol.InventorySlot>, per_hour: Vec<Amount>) -> f64 {
+    let hours = std.f64.INFINITY
+    for a in per_hour { if a.count > 0.0 { hours = std.f64.min(hours, count_item(stock, a.item).to_f64() / a.count) } }
+    if hours == std.f64.INFINITY { 0.0 } else { (hours * 3600.0).floor() }
+}
+
+/// Vida que pierde en ese tiempo algo que nadie mantiene, con decimales. Lo del mundo no se gasta.
+pub fn decay_damage(piece: u8, tier: u8, elapsed_ms: f64) -> f64 {
+    let whole_ms = decay_ms(tier)
+    if whole_ms == 0.0 || piece_def(piece).group == .World { return 0.0 }
+    (piece_max_hp(piece, tier).to_f64() * elapsed_ms) / whole_ms
+}

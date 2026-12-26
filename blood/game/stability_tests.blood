@@ -1,0 +1,89 @@
+/// Los casos de `shared/test/game-structures.test.ts` que no necesitan un mundo.
+namespace amon.game
+
+priv fn piece_at(id: u32, piece: u8, x: f64, y: f64, z: f64) -> PlacedPiece { PlacedPiece { id, piece, pos: amon.protocol.Vec3 { x, y, z }, yaw: 0.0 } }
+
+test "todo encastre de la tabla sostiene lo que se pone en él" {
+    let count: u64 = 0
+    for host in all_pieces() {
+        let target = PlacedPiece { id: 1, piece: host, pos: amon.protocol.Vec3 { x: 100.3, y: 7.0, z: -900.7 }, yaw: 0.83 }
+        let base: Vec<amon.sim.Collider> = []
+        piece_volumes(target, mut base)
+        for socket in 0..socket_count(host) {
+            for piece in all_pieces() {
+                if piece_def(piece).on_terrain { continue }
+                let .Some(at) = socket_transform(piece, target, socket) else { continue }
+                let placed = PlacedPiece { id: 2, piece, pos: amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }, yaw: at.yaw }
+                let all = Structures.new()
+                all.add(placed)
+                assert all.of(2) == 0
+                all.add(target)
+                // Un piso o una pared sueltos en el aire no tienen qué dar: alcanza con que estén enganchados.
+                assert (host, piece, all.rests_on(2, host)) == (host, piece, true)
+                // Y no se pisan entre ellos, salvo la puerta con su marco.
+                let over: Vec<amon.sim.Collider> = []
+                piece_volumes(placed, mut over)
+                let clash = base.any { a => over.any { b => shapes_overlap(a, b, 0.12) } }
+                assert (host, piece, socket, clash) == (host, piece, socket, piece == amon.protocol.PieceKind.DOOR)
+                count += 1
+            }
+        }
+    }
+    assert count > 80
+}
+
+test "2000 piezas: sacar de a una las paredes de abajo tira todo lo de arriba, y rápido" {
+    // Un edificio de 20 × 20 con dos plantas de piso apoyadas en una sola hilera de paredes por planta.
+    let pieces: Vec<PlacedPiece> = []
+    for x in 0u64..20 { for z in 0u64..20 { pieces.push(piece_at(pieces.len().to_u32() + 1, amon.protocol.PieceKind.FOUNDATION, x.to_f64() * 3.0, 0.0, z.to_f64() * 3.0)) } }
+    for level in 0u64..2 {
+        let y = 0.3 + level.to_f64() * 3.0
+        for x in 0u64..20 { for z in 0u64..20 { pieces.push(piece_at(pieces.len().to_u32() + 1, amon.protocol.PieceKind.WALL, x.to_f64() * 3.0, y, (z.to_f64() - 0.5) * 3.0)) } }
+        for x in 0u64..20 { for z in 0u64..20 { pieces.push(piece_at(pieces.len().to_u32() + 1, amon.protocol.PieceKind.FLOOR, x.to_f64() * 3.0, y + 3.0, z.to_f64() * 3.0)) } }
+    }
+    assert pieces.len() == 2000
+    let all = structures_of(pieces)
+    assert all.len() == 2000
+    let fell: u64 = 0
+    let slowest: u64 = 0
+    for i in 400u64..800 {
+        let start = std.perf.now_ns()
+        let fallen = all.remove([pieces[i].id])
+        assert all.remove(fallen) == []
+        slowest = std.num.max(slowest, std.perf.now_ns() - start)
+        fell += fallen.len()
+    }
+    assert fell == 1200 && all.len() == 400
+    assert slowest < 50000000
+}
+
+test "una base de la etapa 1 con paredes en el aire no se cae sola al abrirla" {
+    let all = Structures.new()
+    all.add(piece_at(1, amon.protocol.PieceKind.WALL, 0.0, 3.3, 0.0))
+    all.add(piece_at(2, amon.protocol.PieceKind.WALL, 0.0, 6.3, 0.0))
+    all.add(piece_at(3, amon.protocol.PieceKind.FOUNDATION, 9.0, 0.0, 0.0))
+    assert all.remove([3]) == []
+    assert all.remove([1]) == [2]
+}
+
+test "volver a agregar no cambia nada, y sacar lo que no existe tampoco" {
+    let all = structures_of([piece_at(1, amon.protocol.PieceKind.FOUNDATION, 0.0, 0.0, 0.0), piece_at(2, amon.protocol.PieceKind.WALL, 0.0, 0.3, -1.5)])
+    all.add(piece_at(2, amon.protocol.PieceKind.FOUNDATION, 50.0, 0.0, 0.0))
+    assert all.len() == 2 && all.of(2) == 90 && all.of(99) == 0 && !all.rests_on(99, amon.protocol.PieceKind.WALL)
+    assert all.remove([99, 99]) == [] && all.len() == 2
+    // Los lugares se vuelven a usar: la obra no crece por armar y desarmar.
+    for _i in 0u64..50 {
+        assert all.remove([1, 1, 2]) == []
+        assert all.len() == 0
+        all.add(piece_at(1, amon.protocol.PieceKind.FOUNDATION, 0.0, 0.0, 0.0))
+        all.add(piece_at(2, amon.protocol.PieceKind.WALL, 0.0, 0.3, -1.5))
+        assert all.of(2) == 90 && all.rests_on(2, amon.protocol.PieceKind.FOUNDATION)
+    }
+    assert all.nodes.len() == 2
+}
+
+test "un número de pieza que no existe no sostiene ni cae" {
+    let all = structures_of([piece_at(1, amon.protocol.PieceKind.FOUNDATION, 0.0, 0.0, 0.0), piece_at(2, 200, 0.0, 0.3, 0.0)])
+    assert all.of(2) == 100 && all.at(200, Transform { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0 }) == 100
+    assert all.remove([1]) == []
+}

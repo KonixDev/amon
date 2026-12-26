@@ -1,0 +1,97 @@
+namespace amon.server
+
+const ASK: str = "GET /a/b.js?x=1 HTTP/1.1\r\nHost: localhost:1\r\nAccept: */*\r\n\r\n"
+
+priv fn head(text: str) -> HeadResult {
+    let scanned: u64 = 0
+    read_head(text, mut scanned)
+}
+priv fn path_of(text: str) -> str { if head(text) is .Ready { request, .. } { request.path.clone() } else { "mal" } }
+
+test "un pedido entero, cortado en cualquier byte" {
+    assert head(ASK) is .Ready { request, used } && request == Request { method: "GET", path: "/a/b.js" } && used == ASK.len()
+    for cut in 0..ASK.len() {
+        let scanned: u64 = 0
+        assert read_head(ASK[0..cut], mut scanned) is .More
+        assert read_head("${ASK}GET", mut scanned) is .Ready { used, .. } && used == ASK.len()
+    }
+    // De a un byte, con la búsqueda que sigue de donde quedó.
+    let scanned: u64 = 0
+    for end in 1..ASK.len() { assert read_head(ASK[0..end], mut scanned) is .More }
+    assert read_head(ASK, mut scanned) is .Ready { .. }
+}
+
+test "subir a WebSocket" {
+    let text = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    assert head(text) is .Ready { request, .. } && request.upgrade && request.version_ok && request.key == "dGhlIHNhbXBsZSBub25jZQ=="
+    assert head(text.replace("bXBsZSB", "bXBsZ")) is .Ready { request, .. } && request.key == ""
+    assert accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "lo que no se entiende se rechaza" {
+    for bad in ["GARBAGE\r\n\r\n", "\r\n\r\n", "GET /\r\n\r\n", "GET / HTTP/2\r\nHost: x\r\n\r\n", "GET / HTTP/1.1\r\n\r\n", "GET x HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: x\r\n: y\r\n\r\n", "GET / HTTP/1.1\r\nHost: x\r\nsin dos puntos\r\n\r\n", "GET / HTTP/1.1\r\nHost : x\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: x\r\n seguido: y\r\n\r\n", "GET / HTTP/1.1\r\nHost: x\nA: y\r\n\r\n", "GET  / HTTP/1.1\r\nHost: x\r\n\r\n", "GET / HTTP/1.1\r\nHost: \0\r\n\r\n"] {
+        assert head(bad) is .Bad
+    }
+    let long = "GET / HTTP/1.1\r\nHost: x\r\nA: "
+    while long.len() <= MAX_HEAD { long.push("aaaaaaaaaaaaaaaa") }
+    assert head(long) is .Bad
+    long.push("\r\n\r\n")
+    assert head(long) is .Bad
+    let raw: Vec<u8> = [255, 254, 13, 10, 13, 10]
+    let scanned: u64 = 0
+    assert read_head(raw, mut scanned) is .Bad
+}
+
+test "seguir conectado o no, y rutas enteras" {
+    assert head("GET / HTTP/1.0\r\n\r\n") is .Ready { request, .. } && !request.keep_alive
+    assert head("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") is .Ready { request, .. } && !request.keep_alive
+    assert head("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n") is .Ready { request, .. } && !request.keep_alive
+    assert path_of("GET http://otro:80/a?b HTTP/1.1\r\nHost: x\r\n\r\n") == "/a" && path_of("GET http://otro HTTP/1.1\r\nHost: x\r\n\r\n") == "/"
+}
+
+test "pedidos al azar no rompen nada" {
+    let state: u32 = 7
+    let fine: u32 = 0
+    for round in 0..400 {
+        let data: Vec<u8> = []
+        let text: str = ASK
+        for i in 0..text.len() { data.push(text.byte(i)) }
+        for _ in 0..(1 + round % 6) {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223)
+            let at = (state >> 8).to_u64() % data.len()
+            data[at] = (state >> 24).to_u8()
+        }
+        let scanned: u64 = 0
+        if read_head(data, mut scanned) is .Ready { request, used } {
+            fine += 1
+            assert used <= data.len() && request.path.starts_with("/")
+        }
+    }
+    assert fine > 20 && fine < 380
+}
+
+test "ninguna ruta sale de la carpeta del cliente" {
+    for path in ["/../package.json", "/%2e%2e/package.json", "/a/../../x", "/..%5cx", "/%00", "/%E0%A4%A", "/%2e%2e%2fx", "/a/%2E%2E/%2e%2e/x", "/..", "/c:/x", "/a%3a$$DATA", "//", "/a/", "/%ff", "", "x"] {
+        assert static_path(path) is .None
+    }
+    assert static_path("/") == .Some("index.html") && static_path("/assets/a%20b.js") == .Some("assets/a b.js")
+    assert static_path("//etc/passwd") == .Some("etc/passwd") && static_path("/...") == .Some("...")
+}
+
+test "tipos y cabeceras" {
+    assert mime_type("a/b.WASM") == "application/wasm" && mime_type("a.glb") == "model/gltf-binary" && mime_type("a.webp") == "image/webp"
+    assert mime_type("a.js") == "text/javascript;charset=utf-8" && mime_type("a") == "application/octet-stream"
+    let out = std.bytes.Bytes.new()
+    push_head(mut out, "200 OK", "text/plain", 3, "X-A: 1\r\n", std.time.Timestamp { ns: 1798250106000000000 }, false)
+    assert out.to_str()? == "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-A: 1\r\nDate: Sat, 26 Dec 2026 01:55:06 GMT\r\nContent-Length: 3\r\nConnection: close\r\n\r\n"
+}
+
+test "la versión de un archivo y la respuesta 304" {
+    let tag = file_tag(std.time.Timestamp { ns: 5 }, 3)
+    assert tag == "\"5-3\"" && same_tag(tag, tag) && same_tag("\"x\", W/$tag", tag) && !same_tag("", tag) && !same_tag("\"5-4\"", tag)
+    let out = std.bytes.Bytes.new()
+    push_not_modified(mut out, "ETag: $tag\r\n", std.time.Timestamp { ns: 1798250106000000000 }, true)
+    assert out.to_str()? == "HTTP/1.1 304 Not Modified\r\nETag: \"5-3\"\r\nDate: Sat, 26 Dec 2026 01:55:06 GMT\r\n\r\n"
+}

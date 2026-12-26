@@ -1,0 +1,113 @@
+/// Bolsas: lo que alguien tira, lo que no le entra, lo que deja al morir y lo que había en algo que se rompió.
+/// Espejo de `bags.ts` y de `dropItem` de `actions.ts`.
+namespace amon.server
+
+pub const BAG_LIFE_MS: f64 = 1200000.0
+/// Cuánto se hunde la bolsa en agua honda: se ve desde afuera y queda a mano de quien nada encima.
+const BAG_DRAFT: f64 = 0.3
+/// Lo que se tira a menos de esto de otra bolsa propia va a la misma.
+const SAME_BAG_RANGE: f64 = 1.5
+/// De a cuántas casillas crece una bolsa llena.
+const BAG_GROWTH: u64 = 6
+/// Tope de bolsas tiradas por jugador: al pasarlo se borra la más vieja.
+pub const MAX_DROPPED_BAGS: u64 = 30
+
+/// Suma pilas a un inventario agregando las casillas que hagan falta.
+pub fn pack(mut inventory: Vec<amon.protocol.InventorySlot>, stacks: Vec<amon.protocol.InventorySlot>) {
+    for s in stacks {
+        let left = s.count.to_u32()
+        while left > 0 {
+            let added = amon.game.add_item(mut inventory, s.item, left, s.extra)
+            left -= added
+            if left == 0 { break }
+            let n = inventory.len()
+            // Con casillas libres y sin entrar nada: no es un objeto que se pueda guardar.
+            if added == 0 && n > 0 && inventory[n - 1].count == 0 { break }
+            for _ in 0..BAG_GROWTH { inventory.push(amon.protocol.InventorySlot {}) }
+        }
+    }
+}
+
+/// Dónde apoya una bolsa soltada ahí: piso, pieza de abajo o flotando.
+pub fn floor_below(mut g: Core, at: amon.protocol.Vec3) -> f64 {
+    let hit = amon.sim.RayHit {}
+    let down = amon.sim.ray_between(at.x, at.y + 0.5, at.z, at.x, at.y - 200.0, at.z)
+    let _ = amon.sim.raycast_world(mut g.terrain, down, mut hit, mut g.scratch)
+    let floor = if hit.kind == amon.sim.HitKind.NONE { at.y } else { hit.y }
+    match g.terrain.water(at.x, at.z) {
+        .Some(level) => if level - BAG_DRAFT > floor { level - BAG_DRAFT } else { floor }
+        .None => floor
+    }
+}
+
+/// Deja una bolsa con todo lo que tenga `inventory` (nada si está vacío).
+pub fn leave_bag(mut g: Core, at: amon.protocol.Vec3, name: str, inventory: Vec<amon.protocol.InventorySlot>, dropped_by: u32) {
+    if amon.game.is_empty(inventory) { return }
+    let y = floor_below(mut g, at)
+    let bag = SavedBag { id: 0, name: name.clone(), x: at.x, y, z: at.z, expires_at: g.world_ms + BAG_LIFE_MS, inventory: inventory.clone() }
+    let id = g.add_bag(Bag { bag, dropped_by })
+    if dropped_by != 0 { track_dropped_bag(mut g, dropped_by, id) }
+}
+
+/// A los pies del jugador, en la bolsa que ya haya dejado ahí si tiene una.
+priv fn drop_at_feet(mut g: Core, player: u32, stacks: Vec<amon.protocol.InventorySlot>) {
+    if stacks.is_empty() { return }
+    let .Some(i) = g.players.at(player) else { return }
+    let s = g.players.rows[i].state
+    let name = g.players.rows[i].name.clone()
+    let near: Vec<u32> = []
+    g.entity_grid.near(s.x, s.z, SAME_BAG_RANGE, mut near)
+    let found: Option<u64> = .None
+    let nearest = SAME_BAG_RANGE
+    for id in near {
+        let .Some(j) = g.bags.at(id) else { continue }
+        let b: view Bag = g.bags.rows[j]
+        if b.bag.name != name { continue }
+        let dx = b.bag.x - s.x
+        let dy = b.bag.y - s.y
+        let dz = b.bag.z - s.z
+        let distance = (dx * dx + dy * dy + dz * dz).sqrt()
+        if distance > nearest { continue }
+        found = .Some(j)
+        nearest = distance
+    }
+    if found is .Some(j) {
+        pack(mut g.bags.rows[j].bag.inventory, stacks)
+        g.bags.rows[j].bag.expires_at = g.world_ms + BAG_LIFE_MS
+        let id = g.bags.rows[j].bag.id
+        g.dirty_bags.change(id)
+        return
+    }
+    let inventory = amon.game.create_inventory(amon.protocol.INVENTORY_SLOTS)
+    pack(mut inventory, stacks)
+    leave_bag(mut g, amon.protocol.Vec3 { x: s.x, y: s.y, z: s.z }, name, inventory, player)
+}
+
+priv fn track_dropped_bag(mut g: Core, player: u32, bag: u32) {
+    let list = g.dropped_bags.remove(player) ?? []
+    list.push(bag)
+    if list.len() > MAX_DROPPED_BAGS {
+        // Saca las que ya se juntaron o vencieron antes de borrar la más vieja.
+        let alive: Vec<u32> = []
+        for id in list { if g.bags.at(id).is_some() { alive.push(id) } }
+        let extra = if alive.len() > MAX_DROPPED_BAGS { alive.len() - MAX_DROPPED_BAGS } else { 0 }
+        for k in 0..extra {
+            let oldest = alive[k]
+            g.remove_entity(oldest)
+            g.dirty_bags.remove(oldest)
+        }
+        alive.drop_front(extra)
+        list = move alive
+    }
+    g.dropped_bags.insert(player, move list)
+}
+
+pub fn drop_item(mut g: Core, player: u32, slot: u8, count: u32) -> u8 {
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    let held = amon.game.slot_at(g.players.rows[i].inventory, slot)
+    if !amon.game.take_from_slot(mut g.players.rows[i].inventory, slot, count) { return amon.protocol.ActionCode.INVALID }
+    g.notify(player, Notice.INVENTORY)
+    // `take_from_slot` ya miró que no pase lo que había.
+    drop_at_feet(mut g, player, [amon.protocol.InventorySlot { count: count.to_u16(), ..held }])
+    amon.protocol.ActionCode.OK
+}

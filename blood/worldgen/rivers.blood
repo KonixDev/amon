@@ -1,0 +1,99 @@
+/// Ríos: el flujo acumulado, hecho tramos.
+namespace amon.worldgen
+
+/// Celdas de cuenca (16 × 16 m) a partir de las cuales el agua forma un río visible.
+priv const RIVER_FLOW: f32 = 260.0
+
+/// Sigue el flujo aguas abajo y deja en `g.rivers` tramos suaves que siempre descienden; abre los acantilados
+/// en valle. Devuelve los metros hasta el río más cercano, en la grilla gruesa.
+priv fn build_rivers(mut g: Globals, r: Drainage, seed: u32) -> Vec<f32> {
+    let n = g.n.to_u64()
+    let cells = n * n
+    let distance: Vec<f32> = Vec.filled(cells, 1e9)
+    let node_of: Vec<u32> = Vec.filled(cells, NONE)
+    let nodes: Vec<u32> = []
+    // De aguas arriba a aguas abajo: así cada nodo aparece antes que su desagüe.
+    let k = r.order.len()
+    while k > 0 {
+        k -= 1
+        let i = r.order[k].to_u64()
+        if r.flow[i] < RIVER_FLOW { continue }
+        distance[i] = 0.0
+        if node_of[i] == NONE {
+            node_of[i] = nodes.len().to_u32()
+            nodes.push(i.to_u32())
+        }
+        let j = r.receiver[i].to_u64()
+        if r.receiver[i] != NONE && g.coast[j] <= 0.0 && node_of[j] == NONE {
+            node_of[j] = nodes.len().to_u32()
+            nodes.push(j.to_u32())
+        }
+    }
+    let count = nodes.len()
+    // Los acantilados se abren en valle alrededor de cada río.
+    chamfer(mut distance, n)
+    for i in 0..cells { g.cliff[i] = (g.cliff[i].to_f64() * smoothstep(24.0, 130.0, distance[i].to_f64())).to_f32() }
+
+    let px: Vec<f64> = Vec.with_capacity(count)
+    let pz: Vec<f64> = Vec.with_capacity(count)
+    let next: Vec<u32> = Vec.filled(count, NONE)
+    let prev: Vec<u32> = Vec.filled(count, NONE)
+    let half = (n - 1).to_f64() * CELL * 0.5
+    for a in 0..count {
+        let i = nodes[a].to_u64()
+        let h = hash32(seed, nodes[a], 41)
+        px.push((i % n).to_f64() * CELL - half + ((h & 1023).to_f64() / 1023.0 - 0.5) * 13.0)
+        pz.push((i / n).to_f64() * CELL - half + (((h >> 10) & 1023).to_f64() / 1023.0 - 0.5) * 13.0)
+        if g.coast[i] > 0.0 { next[a] = node_of[r.receiver[i]] }
+    }
+    for a in 0..count {
+        if next[a] == NONE { continue }
+        let b = next[a].to_u64()
+        if prev[b] == NONE || r.flow[nodes[a]] > r.flow[nodes[prev[b]]] { prev[b] = a.to_u32() }
+    }
+    let qx: Vec<f64> = Vec.filled(count, 0.0)
+    let qz: Vec<f64> = Vec.filled(count, 0.0)
+    for _ in 0u64..4 {
+        for a in 0..count {
+            let b = next[a]
+            let c = prev[a]
+            if b != NONE && c != NONE {
+                qx[a] = px[a] * 0.5 + (px[b] + px[c]) * 0.25
+                qz[a] = pz[a] * 0.5 + (pz[b] + pz[c]) * 0.25
+            } else {
+                qx[a] = px[a]
+                qz[a] = pz[a]
+            }
+        }
+        std.mem.swap(mut px, mut qx)
+        std.mem.swap(mut pz, mut qz)
+    }
+    let level: Vec<f64> = Vec.with_capacity(count)
+    for a in 0..count {
+        level.push(if next[a] == NONE { 0.0 } else { (natural_height(g, px[a], pz[a]) - 0.7).max(0.05) })
+    }
+    // Los nodos con más agua están aguas abajo: ordenados por `order` invertido, alcanza una pasada.
+    k = r.order.len()
+    while k > 0 {
+        k -= 1
+        let a = node_of[r.order[k]]
+        if a == NONE || next[a] == NONE { continue }
+        level[next[a]] = level[next[a]].min(level[a])
+    }
+    let width: Vec<f64> = Vec.with_capacity(count)
+    for i in nodes { width.push((1.1 + r.flow[i].to_f64().sqrt() * 0.055).min(8.0)) }
+    g.rivers.clear()
+    for a in 0..count {
+        if next[a] == NONE { continue }
+        let b = next[a].to_u64()
+        let dx = px[b] - px[a]
+        let dz = pz[b] - pz[a]
+        if dx * dx + dz * dz < 0.01 { continue }
+        push_segment(mut g.rivers, [px[a], pz[a], level[a], width[a], px[b], pz[b], level[b], width[b].max(width[a])])
+    }
+    distance
+}
+
+priv fn push_segment(mut out: Vec<f32>, values: [f64; 8]) {
+    for v in values { out.push(v.to_f32()) }
+}

@@ -1,0 +1,106 @@
+/// Cola de fabricación y aprendizaje: se paga al encolar, así que lo que está en la cola es del jugador y
+/// siempre se puede devolver. Dónde va lo terminado o lo devuelto lo decide quien llama.
+/// Espejo de `shared/src/game/crafting.ts`.
+namespace amon.game
+
+/// Nivel de una mesa de trabajo; 0 = la pieza no es una mesa.
+pub fn workbench_level_of(piece: u8) -> u8 {
+    match piece {
+        amon.protocol.PieceKind.WORKBENCH1 => 1
+        amon.protocol.PieceKind.WORKBENCH2 => 2
+        amon.protocol.PieceKind.WORKBENCH3 => 3
+        _ => 0
+    }
+}
+
+/// ¿Lo sabe hacer? `learned` son los aprendidos, sin los de fábrica.
+pub fn knows_recipe(learned: Vec<u8>, item: u8) -> bool {
+    let .Some(recipe) = recipe_row(item) else { return false }
+    recipe.learn_cost == 0 || learned.contains(item)
+}
+
+/// Lo que cuestan `count` tandas de una receta.
+priv fn cost_of(item: u8, count: u32) -> Vec<Cost> {
+    let .Some(recipe) = recipe_row(item) else { return [] }
+    recipe.cost_of(count)
+}
+
+/// Todo o nada. Los objetos de `cost` son distintos entre sí.
+priv fn pay(mut inv: Vec<amon.protocol.InventorySlot>, cost: Vec<Cost>) -> bool {
+    for c in cost { if c.count == 0 || count_item(inv, c.item) < c.count { return false } }
+    for c in cost { take_item(mut inv, c.item, c.count) }
+    true
+}
+
+/// Lo que pide `Craft`. `workbench` es el nivel de la mejor mesa al alcance. Si no es `OK`, no cambia nada.
+pub fn enqueue(mut queue: Vec<CraftJob>, mut inv: Vec<amon.protocol.InventorySlot>, learned: Vec<u8>, item: u8, count: u32, workbench: u8) -> u8 {
+    let .Some(recipe) = recipe_row(item) else { return amon.protocol.ActionCode.INVALID }
+    if count < 1 || count > amon.protocol.MAX_CRAFT_COUNT.to_u32() { return amon.protocol.ActionCode.INVALID }
+    if !knows_recipe(learned, item) { return amon.protocol.ActionCode.NOT_LEARNED }
+    if workbench < recipe.workbench { return amon.protocol.ActionCode.NEEDS_WORKBENCH }
+    if queue.len() >= amon.protocol.MAX_CRAFT_JOBS { return amon.protocol.ActionCode.QUEUE_FULL }
+    if !pay(mut inv, recipe.cost_of(count)) { return amon.protocol.ActionCode.NO_RESOURCES }
+    queue.push(CraftJob { item, count, left_ms: recipe.craft_ms })
+    amon.protocol.ActionCode.OK
+}
+
+/// Corre la cola `elapsed_ms`. Devuelve lo que salió; el tiempo que sobra pasa a la siguiente.
+pub fn step_craft(mut queue: Vec<CraftJob>, elapsed_ms: f64) -> Vec<Cost> {
+    let made: Vec<Cost> = []
+    if !(elapsed_ms > 0.0) { return made }
+    let time = elapsed_ms
+    while !queue.is_empty() {
+        let job = queue[0]
+        if time < job.left_ms {
+            queue[0].left_ms = job.left_ms - time
+            break
+        }
+        time -= job.left_ms
+        let recipe = recipe_row(job.item)
+        let yields = if recipe is .Some(r) { r.yields } else { 0 }
+        let n = made.len()
+        if n > 0 && made[n - 1].item == job.item {
+            made[n - 1].count = made[n - 1].count.saturating_add(yields)
+        } else {
+            made.push(Cost { item: job.item, count: yields })
+        }
+        if job.count > 1 {
+            queue[0] = CraftJob { item: job.item, count: job.count - 1, left_ms: if recipe is .Some(r) { r.craft_ms } else { 0.0 } }
+        } else {
+            queue.drop_front(1)
+        }
+    }
+    made
+}
+
+/// Saca un trabajo: devuelve el costo de todo lo que no llegó a salir. `.None` si no existe.
+pub fn cancel_craft(mut queue: Vec<CraftJob>, index: u64) -> Option<Vec<Cost>> {
+    let .Some(job) = queue.try_remove(index) else { return .None }
+    .Some(cost_of(job.item, job.count))
+}
+
+/// Al morir o irse: vacía la cola y devuelve lo que costó entera, sumado por objeto.
+pub fn cancel_all(mut queue: Vec<CraftJob>) -> Vec<Cost> {
+    let totals: Vec<Cost> = []
+    for job in queue {
+        for c in cost_of(job.item, job.count) {
+            if (totals.find_index { t => t.item == c.item }) is .Some(i) {
+                totals[i].count = totals[i].count.saturating_add(c.count)
+            } else {
+                totals.push(c)
+            }
+        }
+    }
+    queue.clear()
+    totals
+}
+
+/// Lo que pide `Learn`: gasta la chatarra. Si no es `OK`, no cambia nada.
+pub fn learn(mut learned: Vec<u8>, mut inv: Vec<amon.protocol.InventorySlot>, item: u8, workbench: u8) -> u8 {
+    let .Some(recipe) = recipe_row(item) else { return amon.protocol.ActionCode.INVALID }
+    if knows_recipe(learned, item) { return amon.protocol.ActionCode.INVALID }
+    if workbench < recipe.workbench { return amon.protocol.ActionCode.NEEDS_WORKBENCH }
+    if !take_item(mut inv, amon.protocol.ItemId.SCRAP, recipe.learn_cost) { return amon.protocol.ActionCode.NO_RESOURCES }
+    learned.push(item)
+    amon.protocol.ActionCode.OK
+}

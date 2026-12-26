@@ -47,7 +47,7 @@ export function bakeArm(player: PlayerModel): Object3D | null {
   const at = new Vector3()
   const tip = new Vector3()
   body.traverse((mesh) => {
-    if (!(mesh instanceof SkinnedMesh)) return
+    if (!(mesh instanceof SkinnedMesh) || /^LOD[12]/.test(mesh.name)) return
     mesh.skeleton.update()
     const source = mesh.geometry as BufferGeometry
     const { index } = source

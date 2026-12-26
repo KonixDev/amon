@@ -1,0 +1,114 @@
+/// Los globales como bytes, para mandarlos a los Workers sin recalcular. Little-endian: `n` y después cada arreglo de
+/// `Globals`, en su orden, con su cantidad adelante. Solo lo leen programas de la misma versión.
+namespace amon.worldgen
+
+/// Agrega los globales al final de `out`.
+pub fn globals_to_bytes(w: World, mut out: std.bytes.Bytes) {
+    let g: view Globals = w.globals
+    out.push_u32_le(g.n)
+    put_f32s(mut out, g.height)
+    put_f32s(mut out, g.coast)
+    put_f32s(mut out, g.cliff)
+    put_f32s(mut out, g.rough)
+    out.push_u32_le(g.perm.len().to_u32())
+    out.push_bytes(g.perm)
+    put_f32s(mut out, g.moisture)
+    put_f32s(mut out, g.rivers)
+    put_index(mut out, g.river_index)
+    put_f32s(mut out, g.roads)
+    put_index(mut out, g.road_index)
+    put_f32s(mut out, g.sites)
+    put_index(mut out, g.site_index)
+    put_f32s(mut out, g.spawns)
+}
+
+priv fn put_f32s(mut out: std.bytes.Bytes, values: [f32]) {
+    out.reserve(values.len() * 4 + 4)
+    out.push_u32_le(values.len().to_u32())
+    for v in values { out.push_u32_le(v.to_bits()) }
+}
+
+priv fn put_u32s(mut out: std.bytes.Bytes, values: [u32]) {
+    out.reserve(values.len() * 4 + 4)
+    out.push_u32_le(values.len().to_u32())
+    for v in values { out.push_u32_le(v) }
+}
+
+priv fn put_index(mut out: std.bytes.Bytes, index: BucketIndex) {
+    put_u32s(mut out, index.start)
+    put_u32s(mut out, index.items)
+}
+
+/// Arma el mundo sin recalcular nada. `.None` si a los datos les falta o les sobra algo, o si con ellos se podría
+/// leer fuera de un arreglo.
+pub fn world_from_bytes(params: WorldParams, data: [u8]) -> Option<World> {
+    if !is_world_size(params.size) { return .None }
+    let n = params.size / 16 + 1
+    let cells = n.to_u64() * n.to_u64()
+    let r = std.bytes.Reader.new(data)
+    if r.u32_le()? != n { return .None }
+    let height = take_grid(mut r, cells)?
+    let coast = take_grid(mut r, cells)?
+    let cliff = take_grid(mut r, cells)?
+    let rough = take_grid(mut r, cells)?
+    if r.u32_le()? != 512 { return .None }
+    let perm: Vec<u8> = r.take(512)?.to_vec()
+    let moisture = take_grid(mut r, cells)?
+    let rivers = take_records(mut r, 8)?
+    let river_index = take_index(mut r, params.size, rivers.len() / 8)?
+    let roads = take_records(mut r, 8)?
+    let road_index = take_index(mut r, params.size, roads.len() / 8)?
+    let sites = take_records(mut r, 5)?
+    let site_index = take_index(mut r, params.size, sites.len() / 5)?
+    let spawns = take_records(mut r, 3)?
+    if !r.is_empty() { return .None }
+    .Some(World {
+        params,
+        globals: Globals {
+            n, height, coast, cliff, rough, perm, moisture,
+            rivers, river_index, roads, road_index, sites, site_index, spawns,
+        },
+    })
+}
+
+/// Una lista de números, todos finitos.
+priv fn take_f32s(mut r: std.bytes.Reader) -> Option<Vec<f32>> {
+    let count = r.u32_le()?.to_u64()
+    let raw = r.take(count * 4)?
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let v = std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4))
+        if !v.is_finite() { return .None }
+        out.push(v)
+    }
+    .Some(out)
+}
+
+priv fn take_grid(mut r: std.bytes.Reader, cells: u64) -> Option<Vec<f32>> {
+    let v = take_f32s(mut r)?
+    if v.len() == cells { .Some(v) } else { .None }
+}
+
+priv fn take_records(mut r: std.bytes.Reader, each: u64) -> Option<Vec<f32>> {
+    let v = take_f32s(mut r)?
+    if v.len() % each == 0 { .Some(v) } else { .None }
+}
+
+priv fn take_u32s(mut r: std.bytes.Reader) -> Option<Vec<u32>> {
+    let count = r.u32_le()?.to_u64()
+    let raw = r.take(count * 4)?
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count { out.push(std.bytes.load_u32_le(raw, i * 4)) }
+    .Some(out)
+}
+
+/// `count` = cuántos elementos hay para señalar.
+priv fn take_index(mut r: std.bytes.Reader, size: u32, count: u64) -> Option<BucketIndex> {
+    let nb = size.to_u64() / BUCKET_SIDE
+    let start = take_u32s(mut r)?
+    let items = take_u32s(mut r)?
+    if start.len() != nb * nb + 1 || start[0] != 0 || start[nb * nb] != items.len() { return .None }
+    for b in 0..nb * nb { if start[b] > start[b + 1] { return .None } }
+    for i in items { if i >= count { return .None } }
+    .Some(BucketIndex { start, items })
+}

@@ -14,7 +14,7 @@ type FileTree = { [key: string]: FileTree | RemoteFile }
 const inFlight = new Map<string, Promise<string>>()
 
 /** Dos materiales pueden pedir el mismo mapa a la vez: se baja una sola vez. */
-function download(url: string, target: string): Promise<string> {
+export function download(url: string, target: string): Promise<string> {
   const pending = inFlight.get(target) ?? fetchTo(url, target).finally(() => inFlight.delete(target))
   inFlight.set(target, pending)
   return pending

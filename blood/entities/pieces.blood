@@ -1,0 +1,470 @@
+/// Piezas, colocables y cosas del mundo, en lotes por material: poner, cambiar o sacar una toca solo sus renglones.
+/// Lo que pasa entre cuadros solo se anota; los lotes se tocan en `frame`.
+/// Espejo de `client/src/render/entities/pieces.ts`.
+namespace amon.entities
+
+/// Lo liso que se enciende: color de la luz cuando la pieza (o la cerradura) está prendida.
+pub fn glow_of(name: str) -> Option<u32> {
+    match name {
+        "m_Lantern_01_glass" => .Some(0xffc987)
+        "embers" => .Some(0xff5a1c)
+        "glass" => .Some(0xffe2b0)
+        "light" => .Some(0xff3524)
+        "go" => .Some(0x4dff7a)
+        "screen" => .Some(0x86ffa0)
+        _ => .None
+    }
+}
+const DOOR_SECONDS: f64 = 0.28
+/// Metros que se mueve el ojo antes de volver a elegir el detalle de todo.
+const REPLAN: f64 = 0.6
+/// Cambios de detalle por cuadro: al correr entre casas no se juntan todos en uno.
+pub const MAX_SWAPS: u32 = 64
+
+@derive(Copy, Eq)
+priv enum When { Always, Off, On }
+/// `ids` = la forma en el lote por nivel de detalle; −1 = no tiene.
+@derive(Copy)
+priv struct Layer { batch: u32, when: When, ids: [i32; 3] }
+priv struct PieceFigure { layers: Vec<Layer>, lock: Option<amon.gfx.Vec3> }
+priv struct Copies { figure: u64, ids: Vec<u32> }
+
+@derive(Copy, Eq)
+pub struct Standing { pub id: u32, pub piece: u8, pub tier: u8, pub x: f64, pub y: f64, pub z: f64, pub yaw: f64, pub state: u8 }
+
+priv struct Placed {
+    at: Standing
+    alive: bool = true
+    /// Lugar en `Field.kinds`.
+    kind: u64
+    body: Option<Copies> = .None
+    locks: Vec<Copies> = []
+    lod: i32 = HIDDEN
+    /// Giro de la hoja, de 0 (cerrada) a 1.
+    open: f64 = 0.0
+    /// En qué listas está anotada. Sobreviven a que el lugar cambie de dueño.
+    waiting: bool = false
+    touched: bool = false
+    moving: bool = false
+}
+
+/// Un archivo de pieza, pedido la primera vez que hace falta.
+priv struct Kind { path: str, piece: u8, tier: u8, entry: Option<u64> = .None, figure: Option<u64> = .None }
+
+priv struct PieceBatch { key: str, batch: u32, material: u32, shadow: bool }
+
+pub struct Field {
+    quality: u8
+    pieces: Vec<Placed> = []
+    free: Vec<u64> = []
+    index: Map<u32, u64> = Map.new()
+    kinds: Vec<Kind> = []
+    figures: Vec<PieceFigure> = []
+    batches: Vec<PieceBatch> = []
+    pub lit: Vec<LitPiece> = []
+    waiting: Vec<u64> = []
+    touched: Vec<u64> = []
+    moving: Vec<u64> = []
+    trash: Vec<Copies> = []
+    pub lamps: Lamps
+    seen: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 1.0e9, y: 0.0, z: 0.0 }
+    /// Cuántas faltan mirar desde que se movió el ojo, y por dónde va.
+    left: u64 = 0
+    cursor: u64 = 0
+}
+
+pub fn Field.new(quality: u8) -> Field { Field { quality, lamps: Lamps.new(quality), kinds: [Kind { path: LOCK_MODEL.clone(), piece: 0, tier: 0 }] } }
+
+priv fn is_on(state: u8) -> bool { (state & amon.protocol.PieceState.ON) != 0 }
+priv fn has_lock(state: u8) -> bool { (state & amon.protocol.PieceState.HAS_LOCK) != 0 }
+pub fn wants_open(piece: u8, state: u8) -> f64 { if piece == amon.protocol.PieceKind.DOOR && (state & amon.protocol.PieceState.OPEN) != 0 { 1.0 } else { 0.0 } }
+
+@derive(Copy)
+pub struct LockPlace { pub x: f64, pub y: f64, pub z: f64, pub back: bool }
+/// Dónde va la cerradura `i`: en la puerta, una por cara en su nodo `lock`; en cajas y armarios, una al frente.
+pub fn lock_place(piece: u8, node: Option<amon.gfx.Vec3>, i: u64) -> Option<LockPlace> {
+    if piece == amon.protocol.PieceKind.DOOR {
+        let n = node ?? amon.gfx.vec3(0.985, 1.02, -0.036)
+        return match i {
+            0 => .Some(LockPlace { x: n.x, y: n.y, z: n.z, back: false })
+            1 => .Some(LockPlace { x: n.x, y: n.y, z: -n.z, back: true })
+            _ => .None
+        }
+    }
+    if i > 0 { return .None }
+    let def = amon.game.piece_def(piece)
+    // El armario tiene estantes abiertos arriba: va en la puerta de abajo.
+    .Some(LockPlace { x: 0.0, y: if piece == amon.protocol.PieceKind.TOOL_CUPBOARD { def.hy * 0.62 } else { def.hy * 1.2 }, z: -def.hz, back: false })
+}
+
+/// Lugar de una pieza con la hoja abierta `open`, de 0 a 1.
+pub fn standing_matrix(at: Standing, open: f64) -> amon.gfx.Mat4 {
+    let eased = open * open * (3.0 - 2.0 * open)
+    let m = amon.gfx.Mat4.at(amon.gfx.vec3(at.x, at.y, at.z), at.yaw - eased * std.f64.PI / 2.0)
+    // El dorso de un explosivo es +z y `pos` está en la cara tocada: el cuerpo va del lado de afuera.
+    if amon.game.explosive_def(at.piece).is_some() { m.mul(shift(0.0, 0.0, -amon.game.piece_def(at.piece).hz)) } else { m }
+}
+
+pub fn Field.size(f: Field) -> u32 { f.index.len().to_u32() }
+
+priv fn kind_of(mut f: Field, piece: u8, tier: u8) -> u64 {
+    let real = model_tier(piece, tier)
+    for i in 0..f.kinds.len() { if f.kinds[i].piece == piece && f.kinds[i].tier == real { return i } }
+    f.kinds.push(Kind { path: piece_path(piece, real), piece, tier: real })
+    f.kinds.len() - 1
+}
+
+priv fn wait(mut f: Field, slot: u64) {
+    if f.pieces[slot].waiting { return }
+    f.pieces[slot].waiting = true
+    f.waiting.push(slot)
+}
+priv fn touch(mut f: Field, slot: u64) {
+    if f.pieces[slot].touched { return }
+    f.pieces[slot].touched = true
+    f.touched.push(slot)
+}
+
+/// Las copias de una pieza se van en el próximo cuadro.
+priv fn drop_copies(mut f: Field, slot: u64) {
+    let body: Option<Copies> = std.mem.replace(mut f.pieces[slot].body, .None)
+    match move body {
+        .Some(c) => f.trash.push(c)
+        .None => {}
+    }
+    drop_locks(mut f, slot)
+}
+priv fn drop_locks(mut f: Field, slot: u64) {
+    while (try f.pieces[slot].locks.pop()).ok() is .Some(c) { f.trash.push(c) }
+}
+
+priv fn set_lit(mut f: Field, at: Standing) {
+    let lamp = LitPiece { id: at.id, piece: at.piece, x: at.x, y: at.y, z: at.z, yaw: at.yaw }
+    let on = is_on(at.state) && lamp_of(at.piece).is_some()
+    for i in 0..f.lit.len() {
+        if f.lit[i].id != at.id { continue }
+        if on { f.lit[i] = lamp } else {
+            f.lit[i] = f.lit[f.lit.len() - 1]
+            let _ = f.lit.pop() catch { NotFound { .. } => lamp }
+        }
+        return
+    }
+    if on { f.lit.push(lamp) }
+}
+
+pub fn Field.set(mut f: Field, next: Standing) {
+    let kind = kind_of(mut f, next.piece, next.tier)
+    let goal = wants_open(next.piece, next.state)
+    let slot: u64 = 0
+    if f.index.lookup(next.id) is .Some(s) {
+        slot = s
+        let before = f.pieces[s].at
+        if f.pieces[s].kind != kind || before.piece != next.piece {
+            // Lo que cambia de nivel conserva cómo estaba la hoja.
+            drop_copies(mut f, s)
+            f.pieces[s].kind = kind
+            wait(mut f, s)
+        } else if has_lock(before.state) != has_lock(next.state) { wait(mut f, s) }
+        f.pieces[s].at = next
+    } else {
+        slot = f.free.pop() ?? f.pieces.len()
+        if slot == f.pieces.len() { f.pieces.push(Placed { at: next, kind, open: goal }) } else {
+            f.pieces[slot].at = next
+            f.pieces[slot].kind = kind
+            f.pieces[slot].open = goal
+            f.pieces[slot].lod = HIDDEN
+            f.pieces[slot].alive = true
+        }
+        f.index.insert(next.id, slot)
+        wait(mut f, slot)
+    }
+    touch(mut f, slot)
+    set_lit(mut f, next)
+    if f.pieces[slot].open != goal && !f.pieces[slot].moving {
+        f.pieces[slot].moving = true
+        f.moving.push(slot)
+    }
+}
+
+pub fn Field.remove(mut f: Field, id: u32) {
+    let .Some(slot) = f.index.remove(id) else { return }
+    drop_copies(mut f, slot)
+    f.pieces[slot].alive = false
+    f.free.push(slot)
+    set_lit(mut f, Standing { state: 0, ..f.pieces[slot].at })
+}
+
+pub fn Field.clear(mut f: Field) {
+    for slot in 0..f.pieces.len() { if f.pieces[slot].alive { f.remove(f.pieces[slot].at.id) } }
+}
+
+/// Cuántas piezas hay con cada detalle: para medir y para las pruebas.
+pub fn Field.levels(f: Field) -> [u32; 4] {
+    let out: [u32; 4] = [0; 4]
+    for p in f.pieces { if p.alive && p.body.is_some() && p.lod >= 0 { out[p.lod.to_u64()] += 1 } }
+    out
+}
+/// Copias puestas en todos los lotes.
+pub fn Field.copies(f: Field, r: amon.gfx.Renderer) -> u32 {
+    let n: u32 = 0
+    for b in f.batches { n += r.batch_count(b.batch) }
+    n
+}
+/// Giro de la hoja de una pieza, de 0 a 1.
+pub fn Field.open_of(f: Field, id: u32) -> f64 { if f.index.lookup(id) is .Some(s) { f.pieces[s].open } else { 0.0 } }
+
+priv fn batch_for(mut f: Field, mut r: amon.gfx.Renderer, key: str, look: amon.gfx.Material) -> u32 {
+    for b in f.batches { if b.key == key { return b.batch } }
+    let shadow = key == "shadow"
+    let batch = r.batch(shadow)
+    let material = r.material(weathered(look, .Built))
+    f.batches.push(PieceBatch { key: key.clone(), batch, material, shadow })
+    batch
+}
+priv fn flat_look() -> amon.gfx.Material { amon.gfx.Material { name: "liso", vertex_colors: true, roughness: 0.6 } }
+/// Lo encendido no depende de la luz que recibe.
+priv fn bright_look() -> amon.gfx.Material { amon.gfx.Material { name: "encendido", kind: .Basic, vertex_colors: true, color: amon.gfx.vec3(2.2, 2.2, 2.2) } }
+priv fn shade_look() -> amon.gfx.Material { amon.gfx.Material { name: "sombra de piezas", kind: .Basic } }
+
+priv struct Bundle { key: str, when: When, look: amon.gfx.Material, lods: [amon.gfx.Geometry; 3] }
+priv fn add_bundle(mut list: Vec<Bundle>, key: str, when: When, look: amon.gfx.Material, lod: u64, g: amon.gfx.Geometry) {
+    for i in 0..list.len() {
+        if list[i].key != key || list[i].when != when { continue }
+        list[i].lods[lod].append(g)
+        return
+    }
+    let b = Bundle { key: key.clone(), when, look: look.clone(), lods: [amon.gfx.Geometry {}, amon.gfx.Geometry {}, amon.gfx.Geometry {}] }
+    b.lods[lod].append(g)
+    list.push(b)
+}
+
+/// Pasa un modelo a los lotes: por material, una geometría para cada nivel de detalle.
+priv fn figure_of(mut f: Field, mut r: amon.gfx.Renderer, list: Vec<Bundle>, whole: Vec<amon.gfx.Geometry>, lock: Option<amon.gfx.Vec3>) -> u64 {
+    let layers: Vec<Layer> = []
+    for b in list {
+        let batch = batch_for(mut f, mut r, b.key, b.look)
+        let ids: [i32; 3] = [-1; 3]
+        for k in 0..3 { if b.lods[k].count() > 0 { ids[k] = r.batch_shape(batch, b.lods[k]).to_i32() } }
+        layers.push(Layer { batch, when: b.when, ids })
+    }
+    // La sombra no necesita el detalle de cerca.
+    let shade = batch_for(mut f, mut r, "shadow", shade_look())
+    let near = r.batch_shape(shade, whole[0]).to_i32()
+    let far = r.batch_shape(shade, whole[1]).to_i32()
+    layers.push(Layer { batch: shade, when: .Always, ids: [near, near, far] })
+    f.figures.push(PieceFigure { layers, lock })
+    f.figures.len() - 1
+}
+
+priv fn figure_from(mut f: Field, mut r: amon.gfx.Renderer, one: amon.gfx.Loaded, path: str) -> u64 {
+    let list: Vec<Bundle> = []
+    let whole: Vec<amon.gfx.Geometry> = [amon.gfx.Geometry {}, amon.gfx.Geometry {}]
+    for lod in 0..3 {
+        for part in lod_parts(one.model, lod) {
+            let p = one.model.meshes[part.mesh].primitives[part.primitive].clone()
+            let look = look_of(one, p)
+            let g = one.model.geometry(p)
+            if lod > 0 { whole[lod - 1].append(amon.gfx.Geometry { position: g.position.clone(), index: g.index.clone() }) }
+            let glow = glow_of(look.name)
+            if look.map != 0 {
+                let key = scope_of(path, look.name)
+                look.vertex_colors = true
+                add_bundle(mut list, key, .Always, look, lod, g)
+                continue
+            }
+            g.tint(look.color)
+            if glow is .Some(hex) {
+                add_bundle(mut list, "flat", .Off, flat_look(), lod, g)
+                g.tint(amon.gfx.color(hex))
+                add_bundle(mut list, "bright", .On, bright_look(), lod, g)
+            } else { add_bundle(mut list, "flat", .Always, flat_look(), lod, g) }
+        }
+    }
+    let lock: Option<amon.gfx.Vec3> = .None
+    if one.model.node("lock") is .Some(n) { lock = .Some(one.model.nodes[n].rest.position) }
+    figure_of(mut f, mut r, list, whole, lock)
+}
+
+/// Sin archivo: las formas de choque de la pieza, o un bloque chico si es la cerradura.
+priv fn figure_simple(mut f: Field, mut r: amon.gfx.Renderer, piece: u8) -> u64 {
+    let g = generic_piece(if piece == 0 { amon.protocol.PieceKind.HOMEMADE_BOMB } else { piece })
+    g.tint(amon.gfx.color(0x7d7568))
+    let list: Vec<Bundle> = []
+    for lod in 0..3 { add_bundle(mut list, "flat", .Always, flat_look(), lod, g) }
+    let bare = amon.gfx.Geometry { position: g.position.clone(), index: g.index.clone() }
+    figure_of(mut f, mut r, list, [bare.clone(), bare], .None)
+}
+
+/// La figura de un archivo, si ya llegó. `made` cuenta las armadas en este cuadro: una como mucho.
+priv fn figure_ready(mut f: Field, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, mut l: Library, kind: u64, mut made: u32) -> Option<u64> {
+    if f.kinds[kind].figure.is_some() { return f.kinds[kind].figure }
+    let entry = f.kinds[kind].entry ?? l.want_kit(mut a, f.kinds[kind].path)
+    f.kinds[kind].entry = .Some(entry)
+    let arrival = l.arrival(mut a, entry)
+    if arrival == .Loading || made > 0 { return .None }
+    made += 1
+    let figure = if arrival == .Here { figure_from(mut f, mut r, l.entries[entry].loaded, f.kinds[kind].path) } else { figure_simple(mut f, mut r, f.kinds[kind].piece) }
+    f.kinds[kind].figure = .Some(figure)
+    .Some(figure)
+}
+
+priv fn copy_of(f: Field, mut r: amon.gfx.Renderer, figure: u64, at: amon.gfx.Mat4) -> Copies {
+    let ids: Vec<u32> = []
+    for layer in f.figures[figure].layers {
+        let first: i32 = 0
+        for k in [2u64, 1, 0] { if layer.ids[k] >= 0 { first = layer.ids[k] } }
+        ids.push(r.batch_add(layer.batch, first.to_u32(), at))
+    }
+    Copies { figure, ids }
+}
+
+priv fn erase(f: Field, mut r: amon.gfx.Renderer, c: Copies) {
+    for i in 0..c.ids.len() { r.batch_remove(f.figures[c.figure].layers[i].batch, c.ids[i]) }
+}
+priv fn move_copies(f: Field, mut r: amon.gfx.Renderer, c: Copies, to: amon.gfx.Mat4) {
+    for i in 0..c.ids.len() { r.batch_move(f.figures[c.figure].layers[i].batch, c.ids[i], to) }
+}
+priv fn show_copies(f: Field, mut r: amon.gfx.Renderer, c: Copies, lod: i32, on: bool) {
+    for i in 0..c.ids.len() {
+        let layer = f.figures[c.figure].layers[i]
+        let hidden = lod >= HIDDEN || (layer.when == .On && !on) || (layer.when == .Off && on)
+        let shape: i32 = if hidden { -1 } else { layer.ids[lod.to_u64()] }
+        r.batch_show(layer.batch, c.ids[i], if shape < 0 { .None } else { .Some(shape.to_u32()) })
+    }
+}
+
+priv fn place(f: Field, mut r: amon.gfx.Renderer, slot: u64) {
+    let .Some(body) = f.pieces[slot].body else { return }
+    let at = f.pieces[slot].at
+    let m = standing_matrix(at, f.pieces[slot].open)
+    move_copies(f, mut r, body, m)
+    for i in 0..f.pieces[slot].locks.len() {
+        let .Some(spot) = lock_place(at.piece, f.figures[body.figure].lock, i) else { continue }
+        move_copies(f, mut r, f.pieces[slot].locks[i], m.mul(amon.gfx.Mat4.at(amon.gfx.vec3(spot.x, spot.y, spot.z), if spot.back { std.f64.PI } else { 0.0 })))
+    }
+}
+
+/// Elige el detalle. `force` = volver a mostrar aunque el nivel sea el mismo. Contesta si cambió algo.
+priv fn refresh(mut f: Field, mut r: amon.gfx.Renderer, slot: u64, force: bool) -> bool {
+    if f.pieces[slot].body.is_none() { return false }
+    let at = f.pieces[slot].at
+    let def = amon.game.piece_def(at.piece)
+    let distance = f.seen.distance(amon.gfx.vec3(at.x, at.y + def.center_y, at.z))
+    let lod = choose_lod(distance, (def.hx * def.hx + def.hy * def.hy + def.hz * def.hz).sqrt(), f.quality, f.pieces[slot].lod)
+    let changed = force || lod != f.pieces[slot].lod
+    f.pieces[slot].lod = lod
+    if changed && f.pieces[slot].body is .Some(body) { show_copies(f, mut r, body, lod, is_on(at.state)) }
+    if f.pieces[slot].locks.len() > 0 {
+        let lock_lod = std.num.max(choose_lod(distance, 0.15, f.quality, -1), 1)
+        for i in 0..f.pieces[slot].locks.len() { show_copies(f, mut r, f.pieces[slot].locks[i], lock_lod, (at.state & amon.protocol.PieceState.LOCKED) != 0) }
+    }
+    changed
+}
+
+/// Pone lo que ya bajó. Arma como mucho un modelo nuevo por cuadro; las copias cuestan casi nada.
+priv fn build_waiting(mut f: Field, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, mut l: Library) {
+    let made: u32 = 0
+    let kept: u64 = 0
+    for k in 0..f.waiting.len() {
+        let slot = f.waiting[k]
+        if !f.pieces[slot].alive {
+            f.pieces[slot].waiting = false
+            continue
+        }
+        let at = f.pieces[slot].at
+        let ready = true
+        let kind = f.pieces[slot].kind
+        let figure = figure_ready(mut f, mut r, mut a, mut l, kind, mut made)
+        if figure.is_none() { ready = false }
+        let start = standing_matrix(at, f.pieces[slot].open)
+        if f.pieces[slot].body.is_none() && figure is .Some(n) { f.pieces[slot].body = .Some(copy_of(f, mut r, n, start)) }
+        if !has_lock(at.state) { drop_locks(mut f, slot) } else {
+            let lock = figure_ready(mut f, mut r, mut a, mut l, 0, mut made)
+            if lock.is_none() { ready = false }
+            if lock is .Some(n) && figure is .Some(body) && f.pieces[slot].locks.len() == 0 {
+                let node = f.figures[body].lock
+                for i in 0..2 { if lock_place(at.piece, node, i).is_some() { f.pieces[slot].locks.push(copy_of(f, mut r, n, start)) } }
+            }
+        }
+        if ready { f.pieces[slot].waiting = false } else {
+            f.waiting[kept] = slot
+            kept += 1
+        }
+        if f.pieces[slot].body.is_none() { continue }
+        place(f, mut r, slot)
+        f.pieces[slot].lod = -1
+        let _ = refresh(mut f, mut r, slot, true)
+    }
+    f.waiting.truncate(kept)
+}
+
+priv fn turn_doors(mut f: Field, mut r: amon.gfx.Renderer, dt: f64) {
+    let kept: u64 = 0
+    for k in 0..f.moving.len() {
+        let slot = f.moving[k]
+        let goal = wants_open(f.pieces[slot].at.piece, f.pieces[slot].at.state)
+        let step = dt / DOOR_SECONDS
+        let open = f.pieces[slot].open
+        f.pieces[slot].open = if goal > open { (open + step).min(goal) } else { (open - step).max(goal) }
+        if f.pieces[slot].alive { place(f, mut r, slot) }
+        if f.pieces[slot].open == goal || !f.pieces[slot].alive { f.pieces[slot].moving = false } else {
+            f.moving[kept] = slot
+            kept += 1
+        }
+    }
+    f.moving.truncate(kept)
+}
+
+/// Al moverse el ojo se vuelve a elegir el detalle de todas, sin pasar de `MAX_SWAPS` cambios por cuadro.
+priv fn sweep(mut f: Field, mut r: amon.gfx.Renderer, eye: amon.gfx.Vec3) {
+    if eye.distance(f.seen) > REPLAN {
+        f.seen = eye
+        f.left = f.pieces.len()
+    }
+    let swaps: u32 = 0
+    while f.left > 0 && swaps < MAX_SWAPS {
+        f.left -= 1
+        f.cursor += 1
+        if f.cursor >= f.pieces.len() { f.cursor = 0 }
+        let slot = f.cursor
+        if slot < f.pieces.len() && f.pieces[slot].alive && refresh(mut f, mut r, slot, false) { swaps += 1 }
+    }
+}
+
+pub fn Field.frame(mut f: Field, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, mut l: Library, dt: f64) {
+    let eye = r.camera.position
+    for i in 0..f.trash.len() { erase(f, mut r, f.trash[i]) }
+    f.trash.clear()
+    sweep(mut f, mut r, eye)
+    for k in 0..f.touched.len() {
+        let slot = f.touched[k]
+        f.pieces[slot].touched = false
+        if !f.pieces[slot].alive { continue }
+        place(f, mut r, slot)
+        let _ = refresh(mut f, mut r, slot, true)
+    }
+    f.touched.clear()
+    build_waiting(mut f, mut r, mut a, mut l)
+    // Las cerraduras que se sacaron recién ya no salen en este cuadro.
+    for i in 0..f.trash.len() { erase(f, mut r, f.trash[i]) }
+    f.trash.clear()
+    turn_doors(mut f, mut r, dt)
+    f.lamps.step(dt, f.lit, eye)
+}
+
+pub fn Field.draw(f: Field, mut r: amon.gfx.Renderer, look: EffectLook) needs { amon.web.Gl } {
+    for b in f.batches {
+        if r.batch_count(b.batch) == 0 { continue }
+        r.push(if b.shadow { amon.gfx.Draw { batch: b.batch, material: b.material, visible: false, cast: amon.gfx.CAST_ALL } } else { amon.gfx.Draw { batch: b.batch, material: b.material } })
+    }
+    f.lamps.draw(mut r, look)
+}
+
+/// Compila en la carga los programas de los lotes, así el primer modelo que llega no traba el cuadro.
+pub fn Field.warm_up(mut f: Field, mut r: amon.gfx.Renderer, dot: u32) needs { amon.web.Gl } {
+    let _ = batch_for(mut f, mut r, "warm", amon.gfx.Material { name: "calentar", map: dot, normal_map: dot, orm_map: dot, has_ao: true, vertex_colors: true, normal_scale: [1.0, -1.0] })
+    let _ = batch_for(mut f, mut r, "flat", flat_look())
+    let _ = batch_for(mut f, mut r, "bright", bright_look())
+    let _ = batch_for(mut f, mut r, "shadow", shade_look())
+    for b in f.batches { r.prepare(if b.shadow { amon.gfx.Draw { batch: b.batch, material: b.material, visible: false, cast: amon.gfx.CAST_ALL } } else { amon.gfx.Draw { batch: b.batch, material: b.material } }) }
+}

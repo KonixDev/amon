@@ -1,0 +1,170 @@
+/// Dónde iría la pieza que se tiene en la mano, según hacia dónde se mira, y qué pieza se está mirando. Espejo de
+/// `client/src/game/placement.ts` y del rayo de `look.ts`.
+namespace amon.client
+
+/// A cuánto del punto mirado puede quedar un encastre para que valga.
+const SNAP_REACH: f64 = 2.4
+/// Mirando al vacío, la pieza suelta va a esta distancia.
+const FREE_DISTANCE: f64 = 4.0
+/// Se prueban los encastres más cercanos: el primero que se pueda gana.
+const CANDIDATES: u64 = 4
+/// Metros que «aleja» a un encastre quedar de espaldas a la mirada: desempata los que caen en el mismo lugar.
+const TURN_BIAS: f64 = 0.05
+/// Cuánto se baja desde el punto mirado buscando dónde apoyar un objeto.
+const DROP_REACH: f64 = 4.0
+/// Más inclinado que esto no es un piso.
+const FLAT: f64 = 0.9
+/// Margen al llegar a la cara de apoyo (misma regla que en el servidor).
+const LOS_FACE_MARGIN: f64 = 0.08
+/// Profundidad máxima detrás de la cara golpeada: bloquea el otro lado incluso de una puerta (0,08 m).
+const LOS_DEPTH_MARGIN: f64 = 0.025
+
+/// Los ojos y hacia dónde miran.
+@derive(Copy, Eq)
+pub struct Aim { pub x: f64, pub y: f64, pub z: f64, pub yaw: f64, pub pitch: f64 }
+@derive(Copy, Eq)
+pub struct Preview { pub request: amon.game.PlacementRequest, pub result: amon.game.Placement }
+
+@derive(Copy)
+priv struct SnapOption { request: amon.game.PlacementRequest, distance: f64 }
+
+priv fn view_ray(eye: Aim, range: f64) -> amon.sim.Ray { amon.sim.ray_from_view(eye.x, eye.y, eye.z, eye.yaw, eye.pitch, range) }
+
+/// La primera pieza que toca la mirada, si está al alcance. Lo que está detrás de una pared no cuenta.
+pub fn looked_piece(mut w: ClientWorld, eye: Aim, range: f64, mut k: amon.sim.Scratch) -> Option<amon.protocol.BuildPiece> {
+    let hit = amon.sim.RayHit {}
+    if !amon.sim.raycast_world(mut w, view_ray(eye, range), mut hit, mut k) || hit.kind != amon.sim.HitKind.BOX { return .None }
+    w.find_piece(hit.id)
+}
+
+priv fn check_place(req: amon.game.PlacementRequest, feet: amon.protocol.Vec3, inv: Vec<amon.protocol.InventorySlot>, mut s: Scene, players: Vec<amon.sim.PlayerPose>, mut k: amon.sim.Scratch) -> Preview {
+    Preview { request: req, result: amon.game.validate_placement(req, feet, inv, mut s.world, s.structures, players, mut k) }
+}
+
+/// Pieza del plano. `turn` = giro que pidió la persona; `near` = piezas en las que podría encastrar.
+pub fn preview_placement(piece: u8, eye: Aim, turn: f64, near: Vec<amon.game.PlacedPiece>, feet: amon.protocol.Vec3, inv: Vec<amon.protocol.InventorySlot>, mut s: Scene, players: Vec<amon.sim.PlayerPose>, mut k: amon.sim.Scratch) -> Preview {
+    let ray = view_ray(eye, amon.game.BUILD_RANGE)
+    let hit = amon.sim.RayHit {}
+    let found = amon.sim.raycast_world(mut s.world, ray, mut hit, mut k)
+    let reach = if found { hit.distance } else { FREE_DISTANCE }
+
+    let options: Vec<SnapOption> = []
+    for target in near {
+        for socket in 0..amon.game.socket_count(target.piece) {
+            let .Some(at) = amon.game.socket_transform(piece, target, socket) else { continue }
+            // Sin tocar nada, vale lo cerca que pasa la mirada.
+            let along = reach
+            if !found {
+                let ahead = (at.x - eye.x) * ray.dx + (at.y - eye.y) * ray.dy + (at.z - eye.z) * ray.dz
+                along = std.f64.min(std.f64.max(ahead, 0.0), amon.game.BUILD_RANGE)
+            }
+            let ox = at.x - eye.x - ray.dx * along
+            let oy = (at.y - eye.y - ray.dy * along) * 0.7
+            let oz = at.z - eye.z - ray.dz * along
+            let distance = (ox * ox + oy * oy + oz * oz).sqrt()
+            if !(distance <= SNAP_REACH) { continue }
+            let same = false
+            for o in options {
+                let p = o.request.pos
+                let gap = ((p.x - at.x) * (p.x - at.x) + (p.y - at.y) * (p.y - at.y) + (p.z - at.z) * (p.z - at.z)).sqrt()
+                if gap < 0.05 && (o.request.yaw - at.yaw).cos() > 0.99 { same = true }
+            }
+            if same { continue }
+            options.push(SnapOption {
+                request: amon.game.PlacementRequest { piece, target_id: target.id, socket, pos: amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }, yaw: at.yaw },
+                distance: distance + (1.0 - (at.yaw - eye.yaw - turn).cos()) * TURN_BIAS,
+            })
+        }
+    }
+    options.sort_by { a, b => if a.distance < b.distance { Ordering.Less } else if a.distance > b.distance { Ordering.Greater } else { Ordering.Equal } }
+    let first: Option<Preview> = .None
+    for i in 0..std.num.min(options.len(), CANDIDATES) {
+        let preview = check_place(options[i].request, feet, inv, mut s, players, mut k)
+        // Falta de madera no se arregla mirando a otro lado.
+        if preview.result.code == amon.protocol.ActionCode.OK { return preview }
+        if first.is_none() { first = .Some(preview) }
+        if preview.result.code == amon.protocol.ActionCode.NO_RESOURCES { return preview }
+    }
+    if first is .Some(best) { return best }
+    let x = eye.x + ray.dx * reach
+    let z = eye.z + ray.dz * reach
+    let y = amon.sim.CollisionWorld.ground(mut s.world, x, z) ?? eye.y + ray.dy * reach
+    let request = amon.game.PlacementRequest { piece, target_id: 0, socket: 0, pos: amon.protocol.Vec3 { x, y, z }, yaw: eye.yaw + turn }
+    check_place(request, feet, inv, mut s, players, mut k)
+}
+
+/// Línea de vista libre desde los ojos hasta el punto donde queda apoyado o pegado un colocable.
+priv fn has_line_of_sight(mut w: ClientWorld, from: Aim, to: amon.game.Transform, mut k: amon.sim.Scratch) -> bool {
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let dz = to.z - from.z
+    let away = (dx * dx + dy * dy + dz * dz).sqrt()
+    if away <= 1e-4 { return true }
+    let hit = amon.sim.RayHit {}
+    if !amon.sim.raycast_world(mut w, amon.sim.ray_between(from.x, from.y, from.z, to.x, to.y, to.z), mut hit, mut k) { return true }
+    if hit.distance < away - LOS_FACE_MARGIN { return false }
+    -((to.x - hit.x) * hit.nx + (to.y - hit.y) * hit.ny + (to.z - hit.z) * hit.nz) <= LOS_DEPTH_MARGIN
+}
+
+/// Dónde quedaría un objeto que se coloca: parado en lo que se mira. Mirando una pared va al pie; un explosivo, en
+/// cambio, va pegado a la cara que se mira.
+pub fn preview_object(piece: u8, eye: Aim, turn: f64, feet: amon.protocol.Vec3, inv: Vec<amon.protocol.InventorySlot>, mut s: Scene, players: Vec<amon.sim.PlayerPose>, mut k: amon.sim.Scratch) -> Preview {
+    let ray = view_ray(eye, amon.game.BUILD_RANGE)
+    let hit = amon.sim.RayHit {}
+    let found = amon.sim.raycast_world(mut s.world, ray, mut hit, mut k)
+    let on_box = found && hit.kind == amon.sim.HitKind.BOX
+    let yaw = eye.yaw + turn
+    let flat = found && (hit.kind == amon.sim.HitKind.TERRAIN || (on_box && hit.ny > FLAT))
+    if amon.game.explosive_def(piece).is_some() && on_box {
+        // `-z` mira hacia afuera de la cara tocada (paredes, marcos y techos); en horizontal sigue la mirada.
+        if (hit.nx * hit.nx + hit.nz * hit.nz).sqrt() > 0.05 { yaw = std.f64.atan2(-hit.nx, -hit.nz) }
+    } else if !flat {
+        // Al pie de lo que se mira, separado lo que ocupa el objeto; mirando al vacío, abajo de ese punto.
+        let reach = if found { hit.distance } else { FREE_DISTANCE }
+        let def = amon.game.piece_def(piece)
+        let away = if on_box { std.f64.max(def.hx, def.hz) + 0.05 } else { 0.0 }
+        let x = eye.x + ray.dx * reach + (if found { hit.nx * away } else { 0.0 })
+        let y = eye.y + ray.dy * reach
+        let z = eye.z + ray.dz * reach + (if found { hit.nz * away } else { 0.0 })
+        hit = amon.sim.RayHit {}
+        if !amon.sim.raycast_world(mut s.world, amon.sim.ray_between(x, y + 0.05, z, x, y - DROP_REACH, z), mut hit, mut k) {
+            hit.kind = amon.sim.HitKind.TERRAIN
+            hit.x = x
+            hit.y = y
+            hit.z = z
+        }
+    }
+    let request = amon.game.PlacementRequest {
+        piece, target_id: if hit.kind == amon.sim.HitKind.BOX { hit.id } else { 0 }, socket: amon.protocol.FREE_SOCKET,
+        pos: amon.protocol.Vec3 { x: hit.x, y: hit.y, z: hit.z }, yaw,
+    }
+    let preview = check_place(request, feet, inv, mut s, players, mut k)
+    let code = preview.result.code
+    if (code == amon.protocol.ActionCode.OK || code == amon.protocol.ActionCode.NO_RESOURCES) && preview.result.transform is .Some(at) {
+        if !has_line_of_sight(mut s.world, eye, at, mut k) { preview.result.code = amon.protocol.ActionCode.OBSTRUCTED }
+    }
+    preview
+}
+
+/// Nivel de la mejor mesa al alcance y sin otra pieza en el medio; 0 = ninguna. `eyes` es la altura de los ojos. Se mide
+/// como en el servidor: a lo más cercano de la mesa, viendo su centro o su parte de arriba.
+pub fn nearby_workbench(mut w: ClientWorld, feet: amon.protocol.Vec3, eyes: f64, mut k: amon.sim.Scratch) -> u8 {
+    let best: u8 = 0
+    let near: Vec<amon.game.PlacedPiece> = []
+    // La mesa mide 2 m: su `pos` puede quedar afuera del alcance.
+    amon.game.BuildWorld.pieces_near(w, feet.x, feet.z, amon.game.WORKBENCH_RANGE + 1.0, mut near)
+    for p in near {
+        let level = amon.game.workbench_level_of(p.piece)
+        if level <= best { continue }
+        let from_y = std.f64.max(feet.y, std.f64.min(feet.y + eyes, p.pos.y))
+        if amon.game.distance_to_piece(p, feet.x, from_y, feet.z) > amon.game.WORKBENCH_RANGE { continue }
+        let def = amon.game.piece_def(p.piece)
+        for up in [def.center_y, def.center_y + def.hy] {
+            let hit = amon.sim.RayHit {}
+            let ray = amon.sim.ray_between(feet.x, feet.y + eyes, feet.z, p.pos.x, p.pos.y + up, p.pos.z)
+            let _ = amon.sim.raycast_world(mut w, ray, mut hit, mut k)
+            if hit.kind != amon.sim.HitKind.BOX || hit.id == p.id { best = level }
+        }
+    }
+    best
+}

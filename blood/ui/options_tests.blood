@@ -1,0 +1,140 @@
+/// Opciones: valores, teclas y la pantalla.
+namespace amon.ui
+
+priv fn at_menu() -> UiState {
+    let s = playing()
+    s.locked = false
+    s
+}
+
+test "lo guardado vuelve igual, y lo roto queda como de fábrica" {
+    let o = Options.new()
+    o.set(Opt.FOV, 95.0)
+    o.set(Opt.SENSITIVITY, 1.35)
+    o.set(Opt.SHADOWS, 3.0)
+    o.bind(Key.JUMP, "KeyF")
+    assert read_options(o.to_text()) == o
+    for text in ["", " ", "=", "a=b=c", "preset", "preset= fov=NaN shadows=hola", "key.jump= key.run=<b> key.chat=Escape key.back=Digit3", "\n\u{0}fov"] {
+        assert read_options(text) == Options.new()
+    }
+}
+
+test "ningún número queda fuera de su rango" {
+    let o = Options.new()
+    for id in 0u8..OPTION_COUNT {
+        let first = o.get(id)
+        o.set(id, std.f64.NAN)
+        o.set(id, std.f64.INFINITY)
+        assert o.get(id) == first
+        o.set(id, 1e300)
+        let high = o.get(id)
+        o.set(id, -1e300)
+        assert high <= 110.0 && o.get(id) >= 0.0 && o.get(id) < high
+    }
+    o.set(250, 3.0)
+    assert o.get(250) == 0.0
+}
+
+test "las teclas: las del navegador y las de la barra rápida no se pueden usar, y una repetida avisa" {
+    for code in ["", "Escape", "F5", "F12", "MetaLeft", "Digit1", "Numpad6", "a b", "teclaqueesdemasiadolarga"] { assert !is_free_key(code) }
+    for code in ["KeyF", "Digit7", "Tab", "Space", "Numpad0", "F"] { assert is_free_key(code) }
+    let o = Options.new()
+    for i in 0u8..KEY_COUNT { assert o.repeated(i).is_none() }
+    o.bind(Key.RELOAD, "KeyG")
+    assert o.repeated(Key.RELOAD) == .Some(Key.ROTATE) && o.repeated(Key.ROTATE) == .Some(Key.RELOAD)
+}
+
+test "la pantalla se abre desde la entrada y desde la pausa, y Escape vuelve" {
+    let u = fresh()
+    let s = UiState.new()
+    tap(mut u, s, Act.OPTIONS, 1)
+    let page = page_of(mut u, s, 0.0)
+    assert page.contains("options-title") && page.contains(OptionsText.name(Opt.OCCLUSION)) && !page.contains(EntryText.ENTER)
+    assert u.key(s, "Escape", false) && page_of(mut u, s, 0.0).contains(EntryText.ENTER)
+    let paused = at_menu()
+    let _ = page_of(mut u, paused, 0.0)
+    assert u.key(paused, "ArrowDown", false) && u.view.menu_at == 1
+    assert u.key(paused, "ArrowUp", false) && u.key(paused, "ArrowUp", false) && u.view.menu_at == 2
+    tap(mut u, paused, Act.OPTIONS, 1)
+    assert page_of(mut u, paused, 0.0).contains("options-title")
+    // Jugando, las teclas son del juego.
+    let game = playing()
+    let _ = page_of(mut u, game, 0.0)
+    assert !u.view.options_open && !u.key(game, "KeyW", false)
+}
+
+test "elegir manda el ajuste; la barra manda lo que dice, y si no es un número deja lo que había" {
+    let u = fresh()
+    let s = at_menu()
+    tap(mut u, s, Act.OPTION, Opt.SHADOWS.to_u32() << 8 | 3)
+    assert u.take_commands().is_empty()
+    tap(mut u, s, Act.OPTIONS, 1)
+    tap(mut u, s, Act.OPTION, Opt.SHADOWS.to_u32() << 8 | 3)
+    tap(mut u, s, Act.OPTION, Opt.RESOLUTION.to_u32() << 8 | 150)
+    u.event(s, act(Act.OPTION, Opt.FOV.to_u32() << 8), On.INPUT.to_u32(), "90", 0.0, 0.0, 0.0)
+    u.event(s, act(Act.OPTION, Opt.FOV.to_u32() << 8), On.INPUT.to_u32(), "x", 0.0, 0.0, 0.0)
+    assert u.take_commands() == [
+        UiCommand.SetOption { id: Opt.SHADOWS, value: 3.0 }, UiCommand.SetOption { id: Opt.RESOLUTION, value: 1.5 },
+        UiCommand.SetOption { id: Opt.FOV, value: 90.0 }, UiCommand.SetOption { id: Opt.FOV, value: 75.0 },
+    ]
+}
+
+test "cambiar una tecla: espera una que sirva, Escape cancela y ninguna llega al navegador" {
+    let u = fresh()
+    let s = at_menu()
+    tap(mut u, s, Act.OPTIONS, 1)
+    tap(mut u, s, Act.OPTIONS_TAB, 1)
+    tap(mut u, s, Act.BIND, Key.JUMP.to_u32())
+    let _ = u.draw(s, 0.0)
+    assert u.tree()[1] == 2 && u.view.capturing == .Some(Key.JUMP)
+    assert u.key(s, "F5", false) && u.view.capturing.is_some() && u.take_commands().is_empty()
+    assert u.key(s, "KeyF", false) && u.view.capturing.is_none()
+    assert u.take_commands() == [UiCommand.BindKey { which: Key.JUMP, code: "KeyF" }]
+    tap(mut u, s, Act.BIND, Key.RUN.to_u32())
+    assert u.key(s, "Escape", false) && u.view.capturing.is_none() && u.view.options_open && u.take_commands().is_empty()
+    u.view.options.bind(Key.RELOAD, "KeyG")
+    assert page_of(mut u, s, 0.0).count("bind repeated") == 2
+}
+
+test "la tecla de las manos pasa a la siguiente y da la vuelta; con algo abierto o repetida, no" {
+    let u = fresh()
+    let s = playing()
+    for k in 0u32..4 {
+        assert u.view.options.get(Opt.HANDS) == k.to_f64()
+        assert u.key(s, "KeyH", false)
+        let next = ((k + 1) % 4).to_f64()
+        assert u.take_commands() == [UiCommand.SetOption { id: Opt.HANDS, value: next }]
+        u.view.options.set(Opt.HANDS, next)
+    }
+    // Mantenerla apretada no las pasa todas, y el juego no la ve.
+    assert u.key(s, "KeyH", true) && u.take_commands().is_empty()
+    let bag = playing()
+    bag.panel = .Inventory
+    let entry = UiState.new()
+    let dead = playing()
+    dead.death = .Some(DeathInfo {})
+    for other in [bag, entry, dead] { assert !u.key(other, "KeyH", false) && u.take_commands().is_empty() }
+    // En pausa ninguna tecla es del juego.
+    assert u.key(at_menu(), "KeyH", false) && u.take_commands().is_empty()
+    // La misma tecla en otra acción: manda la otra.
+    u.view.options.bind(Key.RELOAD, "KeyH")
+    assert !u.key(s, "KeyH", false) && u.take_commands().is_empty()
+}
+
+test "las manos también se eligen en Opciones, cada una con su nombre" {
+    let u = fresh()
+    let s = at_menu()
+    tap(mut u, s, Act.OPTIONS, 1)
+    let page = page_of(mut u, s, 0.0)
+    for k in 0u32..4 { assert OptionsText.level(Opt.HANDS, k) != "" && page.contains(OptionsText.level(Opt.HANDS, k)) }
+    tap(mut u, s, Act.OPTION, Opt.HANDS.to_u32() << 8 | 2)
+    assert u.take_commands() == [UiCommand.SetOption { id: Opt.HANDS, value: 2.0 }]
+    assert OptionsText.hands(2) == "Manos: Vendas (3 de 4)"
+    s.locked = true
+    s.notice = .Some(Notice { key: 1, until: 9e9, code: amon.protocol.ActionCode.OK, text: OptionsText.hands(2) })
+    let game = fresh()
+    assert page_of(mut game, s, 0.0).contains("notice done")
+    s.notice = .Some(Notice { key: 2, until: 9e9, code: amon.protocol.ActionCode.INVALID, text: OptionsText.hands_missing(2) })
+    assert !page_of(mut game, s, 0.0).contains("notice done")
+    assert OPTION_LABELS.len() == OPTION_COUNT.to_u64() && KEY_LABELS.len() == KEY_COUNT.to_u64()
+}

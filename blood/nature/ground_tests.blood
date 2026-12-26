@@ -1,0 +1,229 @@
+/// Lo que cubre el suelo: qué va en cada lugar, medidas de las formas, niveles de detalle y costo.
+namespace amon.nature
+
+const SOIL_WORLD: amon.worldgen.WorldParams = amon.worldgen.WorldParams { seed: 7, size: 2048 }
+
+/// Lo que mandó el Worker, por celda y especie, leído como lo lee `Grass.add`.
+priv struct ReadCell { group: u64, index: u32, low: f64, high: f64, counts: Vec<u32> = [], place: Vec<Vec<f32>> = [], tint: Vec<Vec<u8>> = [] }
+
+priv fn f32_at(b: [u8], at: u64) -> f32 { std.f32.from_bits(u32_at(b, at)) }
+
+priv fn read_cells(data: [u8]) -> Vec<ReadCell> {
+    let out: Vec<ReadCell> = []
+    let at: u64 = 0
+    for group in 0..GROUPS {
+        for index in 0..GROUP_CELLS[group] * GROUP_CELLS[group] {
+            let c = ReadCell { group, index, low: f32_at(data, at).to_f64(), high: f32_at(data, at + 4).to_f64() }
+            at += 8
+            for _ in GROUP_FIRST[group]..GROUP_FIRST[group + 1] {
+                let n = u32_at(data, at).to_u64()
+                at += 4
+                let place: Vec<f32> = []
+                for i in 0..n * 4 { place.push(f32_at(data, at + i * 4)) }
+                at += n * 16
+                c.counts.push(n.to_u32())
+                c.place.push(move place)
+                c.tint.push(data[at..at + n * 4].to_vec())
+                at += n * 4
+            }
+            out.push(move c)
+        }
+    }
+    assert at == data.len()
+    out
+}
+
+priv fn cells_of(w: amon.worldgen.World, sx: u32, sz: u32, per_metre: f64) -> Vec<ReadCell> {
+    let out = std.bytes.Bytes.new()
+    scatter_grass(w.params.size, amon.worldgen.generate_sector(w, sx, sz), per_metre, mut out)
+    read_cells(out.view_of())
+}
+
+test "el mismo sector da siempre lo mismo, entra en su celda y se apoya en el suelo" {
+    let w = amon.worldgen.create_world(SOIL_WORLD)
+    let seen: [u64; 9] = [0; 9]
+    // El último es playa: ahí está lo que deja el mar.
+    for (sx, sz) in [(10u32, 12u32), (16, 16), (22, 14), (13, 20), (8, 17), (9, 7)] {
+        let s = amon.worldgen.generate_sector(w, sx, sz)
+        let first = std.bytes.Bytes.new()
+        scatter_grass(2048, s, 7.0, mut first)
+        let again = std.bytes.Bytes.new()
+        scatter_grass(2048, amon.worldgen.generate_sector(w, sx, sz), 7.0, mut again)
+        assert first.view_of() == again.view_of()
+        let x0 = sx.to_f64() * 64.0 - 1024.0
+        let z0 = sz.to_f64() * 64.0 - 1024.0
+        for c in read_cells(first.view_of()) {
+            let side = 64.0 / GROUP_CELLS[c.group].to_f64()
+            let cx = x0 + (c.index % GROUP_CELLS[c.group]).to_f64() * side
+            let cz = z0 + (c.index / GROUP_CELLS[c.group]).to_f64() * side
+            for k in 0..c.counts.len() {
+                let species = GROUP_FIRST[c.group] + k
+                assert c.counts[k] <= cell_places(species, 7.0)
+                seen[species] += c.counts[k].to_u64()
+                let turn: u8 = 0
+                for i in 0..c.counts[k].to_u64() {
+                    let x = c.place[k][i * 4].to_f64()
+                    let y = c.place[k][i * 4 + 1].to_f64()
+                    let z = c.place[k][i * 4 + 2].to_f64()
+                    let size = c.place[k][i * 4 + 3].to_f64()
+                    assert x >= cx && x <= cx + side && z >= cz && z <= cz + side && y >= c.low - 1e-3 && y <= c.high + 1e-3
+                    assert (y - amon.worldgen.ground_from_heights(s.heights, x - x0, z - z0)).abs() < 1e-2
+                    assert size > 0.3 && size <= 1.75
+                    // Por turno: quedarse con las primeras es ralear parejo.
+                    assert c.tint[k][i * 4 + 3] >= turn
+                    turn = c.tint[k][i * 4 + 3]
+                }
+            }
+        }
+    }
+    // Una especie con 0 lugares está apagada a propósito.
+    for k in 0..seen.len() { assert if PLACES[k] > 0.0 { seen[k] > 20 } else { seen[k] == 0 } }
+}
+
+test "tupido en el pasto, ralo en el camino, y cada cosa en su lugar" {
+    let g = Soil { plant: 0.95, tuft: 0.5 }
+    let road = Soil { path: 1.0, tuft: 0.5 }
+    let side = Soil { plant: 0.9, path: 0.2, edge: 0.9, tuft: 0.5 }
+    let wood = Soil { plant: 0.4, forest: 1.0, tree: 0.6, tuft: 0.5, heath: 0.6 }
+    let rock = Soil { plant: 0.9, stone: 1.0, tuft: 0.5 }
+    assert chance(SHORT, g) > 0.75 && chance(SHORT, road) == 0.0 && chance(SHORT, side) > chance(SHORT, g)
+    assert chance(TALL, side) > chance(TALL, g) * 3.0 && chance(TALL, rock) > chance(TALL, g) * 2.5
+    assert size_of(SHORT, side, 0.5) > size_of(SHORT, g, 0.5) && size_of(SHORT, rock, 0.5) > size_of(SHORT, g, 0.5)
+    assert chance(FERN, wood) > 0.4 && chance(FERN, g) == 0.0 && chance(LITTER, wood) > 0.8 && chance(LITTER, g) == 0.0
+    assert chance(MOSS, rock) > 0.3 && chance(MOSS, road) == 0.0 && chance(HEATHER, road) == 0.0
+    assert chance(STONES, road) > 0.3 && chance(STONES, side) > chance(STONES, road) && chance(STONES, g) < 0.05
+    // El ruido de los manchones no tiene saltos, tampoco en las coordenadas negativas.
+    for i in 0u32..400 {
+        let x = i.to_f64() * 0.1 - 20.0
+        assert (patches(x, -3.3, PATCH_SIZE, 11) - patches(x + 0.1, -3.3, PATCH_SIZE, 11)).abs() < 0.05
+    }
+    assert packed_slope(0.0) == 7 && packed_slope(9.0) == 14 && packed_slope(-9.0) == 0
+}
+
+/// Alto y radio de una forma.
+priv fn reach_of_shape(g: amon.gfx.Geometry) -> (f64, f64) {
+    let high: f64 = 0.0
+    let wide: f64 = 0.0
+    for i in 0..g.count() {
+        let x = g.position[i * 3].to_f64()
+        let z = g.position[i * 3 + 2].to_f64()
+        high = high.maximum(g.position[i * 3 + 1].to_f64())
+        wide = wide.maximum((x * x + z * z).sqrt())
+    }
+    (high, wide)
+}
+
+test "medidas: matas de 25 cm a 1,1 m y nada suelto que parezca un obstáculo" {
+    let short = reach_of_shape(ground_shape(SHORT, 0)).0
+    let tall = reach_of_shape(ground_shape(TALL, 0)).0
+    assert short * 0.8 > 0.2 && short * 1.75 < 0.8 && tall * 0.72 > 0.6 && tall * 1.22 < 1.2
+    assert reach_of_shape(ground_shape(STONES, 0)).0 * 1.25 < 0.1 && reach_of_shape(ground_shape(LITTER, 0)).0 * 1.15 < 0.1
+    assert reach_of_shape(ground_shape(MOSS, 0)).0 * 1.4 < 0.12
+    assert reach_of_shape(ground_shape(HEATHER, 0)).0 * 1.25 < 0.55 && reach_of_shape(ground_shape(FERN, 0)).0 * 1.25 < 0.5
+    for r in STONE_RADII { assert r * 2.0 * 1.12 * 1.36 * 1.25 < 0.23 }
+    for species in 0..SPECIES {
+        for level in 0u64..(if species < GROUP_FIRST[1] { 3 } else { 2 }) {
+            let g = ground_shape(species, level)
+            assert g.count() > 0 && g.normal.len() == g.count() * 3 && g.uv.len() == g.count() * 2 && g.index.len() % 3 == 0
+            for i in g.index { assert i.to_u64() < g.count() }
+            for v in g.position { assert v.is_finite() }
+            for v in g.normal { assert v.is_finite() }
+            // Lo que falta en una malla de menos detalle ya estaba achicado a cero.
+            for i in 0..g.count() { assert (if species < GROUP_FIRST[1] { g.normal[i * 3 + 1] } else { g.uv[i * 2] }).to_f64() < LEVEL_SHARE[level] }
+            if species >= GROUP_FIRST[1] { assert g.color.len() == g.count() * 4 }
+        }
+    }
+}
+
+test "ralear de lejos: nunca corta una copia que todavía se ve" {
+    for quality in 0u64..4 {
+        for group in 0..GROUPS {
+            let reach = if group == 0 { REACH[quality] } else { BITS_REACH[quality] }
+            let before: u32 = 1000
+            for step in 0u32..=200 {
+                let away = reach * step.to_f64() / 200.0
+                let n = copies_at(quality, group, away, 1000)
+                assert n <= before
+                before = n
+                let c = if group == 0 { CROWD_BLADES } else { CROWD_BITS }
+                let share = (1.1 - (1.1 - c[2]) * ramp(c[0], c[1], away / reach)) * (1.0 - ramp(c[1], 1.0, away / reach))
+                // El turno, en un byte, redondea para abajo.
+                if n < 1000 { assert (n * 255 / 1000).to_f64() / 255.0 >= share - 0.004 }
+            }
+            assert copies_at(quality, group, 0.0, 1000) == 1000 && copies_at(quality, group, reach, 1000) <= 5 && level_at(quality, group, reach) == 3
+        }
+        assert LEVEL_FROM[quality][0] < LEVEL_FROM[quality][1] && LEVEL_FROM[quality][1] < REACH[quality]
+    }
+}
+
+test "adentro de una fundación no crece nada, y afuera sí" {
+    let square = FloorSpot { id: 1, x: 10.0, z: -4.0, yaw: 0.6 }
+    let triangle = FloorSpot { id: 2, x: 10.0, z: -4.0, yaw: 0.6, triangle: true }
+    // Un punto del espacio de la pieza, llevado al mundo como lo hace el juego.
+    for (lx, lz, in_square, in_triangle) in [(0.0f64, 0.1f64, true, true), (1.4, -1.4, true, false), (1.8, 0.0, false, false), (0.0, 2.3, false, true), (0.0, 2.9, false, false), (1.3, 0.1, true, true), (1.2, 1.4, true, false)] {
+        let p = amon.gfx.Mat4.at(amon.gfx.vec3(10.0, 0.0, -4.0), 0.6).point(amon.gfx.vec3(lx, 0.0, lz))
+        assert floor_covers(square, p.x, p.z) == in_square && floor_covers(triangle, p.x, p.z) == in_triangle
+    }
+}
+
+/// Triángulos y llamadas de lo que se ve parado en un lugar, con las mismas cuentas que `Grass.frame`.
+priv fn cost_at(cells: Vec<(u32, u32, Vec<ReadCell>)>, sizes: Vec<u64>, quality: u64, x: f64, y: f64, z: f64, yaw: f64) -> (u64, u64) {
+    let view = amon.gfx.Mat4.at(amon.gfx.vec3(x, y, z), yaw).inverse()
+    let frustum = amon.gfx.Frustum.from_matrix(amon.gfx.Mat4.perspective(75.0, 16.0 / 9.0, 0.1, 5000.0).mul(view))
+    let triangles: u64 = 0
+    let calls: u64 = 0
+    for (sx, sz, list) in cells {
+        for c in list {
+            let side = 64.0 / GROUP_CELLS[c.group].to_f64()
+            let cx = sx.to_f64() * 64.0 - 1024.0 + (c.index % GROUP_CELLS[c.group]).to_f64() * side
+            let cz = sz.to_f64() * 64.0 - 1024.0 + (c.index / GROUP_CELLS[c.group]).to_f64() * side
+            let away = square_distance(cx, cz, side, x, z)
+            let level = level_at(quality, c.group, away)
+            let half = (c.high - c.low) / 2.0 + 0.6
+            if level > 2 || !frustum.sphere(amon.gfx.Sphere { center: amon.gfx.vec3(cx + side / 2.0, c.low + half, cz + side / 2.0), radius: (side * side / 2.0 + half * half).sqrt() + 0.5 }) { continue }
+            for k in 0..c.counts.len() {
+                if c.counts[k] == 0 { continue }
+                triangles += copies_at(quality, c.group, away, c.counts[k]).to_u64() * sizes[(GROUP_FIRST[c.group] + k) * 3 + level]
+                calls += 1
+            }
+        }
+    }
+    (triangles, calls)
+}
+
+test "costo en calidad media: hasta 1,2 millones de triángulos" {
+    let w = amon.worldgen.create_world(SOIL_WORLD)
+    let sizes: Vec<u64> = []
+    for species in 0..SPECIES { for level in 0u64..3 { sizes.push(ground_shape(species, level).index.len() / 3) } }
+    let worst: u64 = 0
+    let most: u64 = 0
+    // Camino, ladera, bosque y dos praderas enteras.
+    for (mx, mz) in [(10u32, 12u32), (13, 20), (22, 14), (16, 5), (9, 22)] {
+        let cells: Vec<(u32, u32, Vec<ReadCell>)> = []
+        for sz in mz - 1..mz + 2 { for sx in mx - 1..mx + 2 { cells.push((sx, sz, cells_of(w, sx, sz, DENSITY[1]))) } }
+        for spot in 0u32..3 {
+            let x = mx.to_f64() * 64.0 - 1024.0 + 9.0 + spot.to_f64() * 21.0
+            let z = mz.to_f64() * 64.0 - 1024.0 + 50.0 - spot.to_f64() * 17.0
+            let y = amon.worldgen.height_at(w, x, z) + 1.65
+            for turn in 0u32..8 {
+                let (triangles, calls) = cost_at(cells, sizes, 1, x, y, z, turn.to_f64() * 0.785)
+                if triangles > worst { worst = triangles }
+                if calls > most { most = calls }
+            }
+        }
+    }
+    provide { std.sys.Host } { std.sys.Stdio.eprintln("suelo: $worst triángulos, $most llamadas en el peor caso; triángulos por forma: ${sizes.len()}: $sizes") }
+    assert worst > 200000 && worst < 1200000 && most < 100
+}
+
+test "los shaders del suelo se arman, y la sombra lleva la misma deformación" {
+    for quality in 0u64..4 {
+        for m in [grass_material(quality, Vec.filled(24, 0.1)), bits_material(quality)] {
+            for bits in [0u32, 16] {
+                let s = amon.gfx.material_source(m, bits, false)?
+                assert s.vertex.contains("groundWind( place.xz") && s.vertex.contains("crowdAt( away / reach )") && !s.vertex.contains("vec3( position )")
+                if bits == 0 { assert s.fragment.contains("weather.x") && s.fragment.contains("through.y") && s.fragment.contains("#define SOFT_NORMAL") }
+            }
+        }
+    }
+}

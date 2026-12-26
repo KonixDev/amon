@@ -1,0 +1,257 @@
+/// Encastre y reglas para construir. Las medidas, los encastres y los costos están en `pieces.blood`.
+/// Espejo de `shared/src/game/building.ts`.
+namespace amon.game
+
+/// Dos piezas se pueden pisar hasta esto (las esquinas de dos paredes se pisan 0,1 m).
+const OVERLAP: f64 = 0.12
+/// Lo que no se mira de cada punta de una pieza parada contra otra parada: en la esquina de un triángulo
+/// dos paredes se juntan a 60° o a 30° y ahí se meten una en la otra.
+const CORNER: f64 = 0.25
+/// Cuánto puede errarle `pos` a la superficie donde se apoya un objeto.
+const SURFACE_SLACK: f64 = 0.3
+/// Un explosivo va pegado a la cara que tocó la mirada.
+const FACE_SLACK: f64 = 0.02
+
+/// Dónde queda `piece` en un encastre de `target`; `.None` si ahí no va.
+pub fn socket_transform(piece: u8, target: PlacedPiece, socket: u8) -> Option<Transform> {
+    let .Some(at) = socket_local(target.piece, socket, piece) else { return .None }
+    let t = turn_of(target.yaw)
+    .Some(rounded(
+        target.pos.x + at.x * t.cos + at.z * t.sin,
+        target.pos.y + at.y,
+        target.pos.z + at.z * t.cos - at.x * t.sin,
+        target.yaw + at.yaw,
+    ))
+}
+
+/// Encastre de `target` cuyo lugar para `piece` queda más cerca de un punto: lo usa la vista previa al apuntar.
+pub fn nearest_socket(piece: u8, target: PlacedPiece, point: amon.protocol.Vec3) -> Option<SocketFit> {
+    let best: Option<SocketFit> = .None
+    for socket in 0..socket_count(target.piece) {
+        let .Some(at) = socket_transform(piece, target, socket) else { continue }
+        let away = distance(amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }, point)
+        if best is .Some(b) && away >= b.distance { continue }
+        best = .Some(SocketFit { socket, transform: at, distance: away })
+    }
+    best
+}
+
+/// Caja que contiene a una pieza en ese lugar. Para chocar están las formas de `piece_colliders`.
+pub fn piece_collider(piece: u8, at: Transform, id: u32) -> amon.sim.Collider {
+    place_shape(whole(piece), PlacedPiece { id, piece, pos: amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }, yaw: at.yaw }, turn_of(at.yaw))
+}
+
+/// Caja que contiene a una pieza ya construida, como viaja en `BuildAdd`.
+pub fn placed_collider(p: PlacedPiece) -> amon.sim.Collider { place_shape(whole(p.piece), p, turn_of(p.yaw)) }
+
+/// ¿Alcanza el inventario para la pieza?
+pub fn can_afford(inv: Vec<amon.protocol.InventorySlot>, piece: u8, tier: u8) -> bool {
+    let .Some(price) = piece_price(piece, tier) else { return false }
+    count_item(inv, price.item) >= price.count
+}
+
+/// Descuenta el costo. `false` si no alcanza o no existe en ese nivel (y no se descuenta nada).
+pub fn pay_for(mut inv: Vec<amon.protocol.InventorySlot>, piece: u8, tier: u8) -> bool {
+    let .Some(price) = piece_price(piece, tier) else { return false }
+    take_item(mut inv, price.item, price.count)
+}
+
+/// ¿Se puede poner la pieza ahí? La llaman igual la vista previa y el servidor.
+/// Gana el primer motivo de esta lista: `INVALID`, `NO_SNAP` (sin apoyo), `TOO_FAR`, `WATER`, `SLOPE`,
+/// `OCCUPIED` (otra pieza), `OBSTRUCTED` (árbol o roca), `PLAYER_IN_WAY`, `UNSTABLE`, `NO_RESOURCES`.
+/// De quién es la zona lo mira quien llama (`claim_at`). `builder` son los pies del que construye; `players`,
+/// todos los vivos cerca, él incluido.
+pub fn validate_placement<W: amon.sim.CollisionWorld + BuildWorld>(req: PlacementRequest, builder: amon.protocol.Vec3, inv: Vec<amon.protocol.InventorySlot>, mut w: W, structures: Structures, players: Vec<amon.sim.PlayerPose>, mut k: amon.sim.Scratch) -> Placement {
+    let pos = req.pos
+    if !amon.protocol.PieceKind.known(req.piece) || !(pos.x + pos.y + pos.z + req.yaw).is_finite() { return Placement { code: amon.protocol.ActionCode.INVALID } }
+    let def = piece_def(req.piece)
+
+    let found = if def.group == .Placeable { surface_transform(req, mut w, mut k) } else { snap_transform(req, def, w, structures) }
+    let .Some(at) = found else { return Placement { code: amon.protocol.ActionCode.NO_SNAP } }
+
+    let limit = w.size() / 2.0 - PIECE_SIZE
+    if at.x.abs() > limit || at.z.abs() > limit { return reject(amon.protocol.ActionCode.INVALID, at) }
+
+    let terrain = amon.protocol.ActionCode.OK
+    if def.on_terrain || req.target_id == 0 {
+        let .Some(base) = survey_terrain(mut w, at, def) else { return reject(amon.protocol.ActionCode.INVALID, at) }
+        if req.target_id == 0 { at.y = fround(if def.on_terrain { base.highest } else { base.center }) }
+        if base.wet {
+            terrain = amon.protocol.ActionCode.WATER
+        } else if !def.on_terrain {
+            if base.highest - base.lowest > MAX_PLACEABLE_DROP { terrain = amon.protocol.ActionCode.SLOPE }
+        } else if at.y - base.lowest > MAX_FOUNDATION_DROP + 1e-3 || base.highest > at.y + FLOOR_HEIGHT {
+            terrain = amon.protocol.ActionCode.SLOPE
+        }
+    }
+
+    if !(distance(amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }, builder) <= BUILD_RANGE) { return reject(amon.protocol.ActionCode.TOO_FAR, at) }
+    if terrain != amon.protocol.ActionCode.OK { return reject(terrain, at) }
+
+    let obstacle = find_obstacle(req, at, def.on_terrain, mut w, players, mut k)
+    if obstacle != amon.protocol.ActionCode.OK { return reject(obstacle, at) }
+    if structures.at(req.piece, at) < MIN_STABILITY { return reject(amon.protocol.ActionCode.UNSTABLE, at) }
+    if !can_afford(inv, req.piece, build_tier_of(req.piece)) { return reject(amon.protocol.ActionCode.NO_RESOURCES, at) }
+    Placement { code: amon.protocol.ActionCode.OK, transform: .Some(at) }
+}
+
+priv fn reject(code: u8, at: Transform) -> Placement { Placement { code, transform: .Some(at) } }
+
+/// Dónde queda una pieza de construcción: suelta sobre el terreno o en un encastre.
+priv fn snap_transform<W: BuildWorld>(req: PlacementRequest, def: PieceDef, w: W, structures: Structures) -> Option<Transform> {
+    if req.target_id == 0 { return if def.on_terrain { .Some(rounded(req.pos.x, req.pos.y, req.pos.z, req.yaw)) } else { .None } }
+    let .Some(target) = w.piece(req.target_id) else { return .None }
+    // Un piso va a la altura de una pared entera: sobre una media sola, no.
+    if is_floor(req.piece) && target.piece == amon.protocol.PieceKind.HALF_WALL && !structures.rests_on(req.target_id, amon.protocol.PieceKind.HALF_WALL) { return .None }
+    socket_transform(req.piece, target, req.socket)
+}
+
+/// Una pieza sola como mundo: para apoyar un objeto en ella y no en otra.
+priv struct OnlyPiece { size: f64, colliders: Vec<amon.sim.Collider> }
+impl amon.sim.CollisionWorld for OnlyPiece {
+    fn size(w: Self) -> f64 { w.size }
+    fn ground(mut w: Self, x: f64, z: f64) -> Option<f64> { .None }
+    fn water(mut w: Self, x: f64, z: f64) -> Option<f64> { .None }
+    fn colliders(mut w: Self, min_x: f64, min_z: f64, max_x: f64, max_z: f64, mut out: Vec<amon.sim.Collider>) { out.append_copy(w.colliders) }
+}
+
+/// Altura de lo que haya bajo un punto, mirando de `y + slack` a `y - slack`; `.None` si no hay una cara plana.
+priv fn surface_below<W: amon.sim.CollisionWorld>(mut w: W, x: f64, y: f64, z: f64, slack: f64, mut k: amon.sim.Scratch) -> Option<f64> {
+    let hit = amon.sim.RayHit {}
+    let ray = amon.sim.ray_between(x, y + slack, z, x, y - slack, z)
+    if amon.sim.raycast_world(mut w, ray, mut hit, mut k) && hit.kind == amon.sim.HitKind.BOX && hit.distance > 0.0 && hit.ny > 0.9 {
+        .Some(hit.y)
+    } else {
+        .None
+    }
+}
+
+const SQUARE_CORNERS: [amon.protocol.Vec3; 4] = [amon.protocol.Vec3 { x: -1.0, z: -1.0 }, amon.protocol.Vec3 { x: 1.0, z: -1.0 }, amon.protocol.Vec3 { x: 1.0, z: 1.0 }, amon.protocol.Vec3 { x: -1.0, z: 1.0 }]
+
+/// Dónde queda un objeto: parado sobre el terreno o una pieza, o un explosivo pegado a cualquier cara.
+priv fn surface_transform<W: amon.sim.CollisionWorld + BuildWorld>(req: PlacementRequest, mut w: W, mut k: amon.sim.Scratch) -> Option<Transform> {
+    let pos = req.pos
+    if req.socket != amon.protocol.FREE_SOCKET { return .None }
+    if req.target_id == 0 { return .Some(rounded(pos.x, pos.y, pos.z, req.yaw)) }
+    let .Some(target) = w.piece(req.target_id) else { return .None }
+    if piece_def(target.piece).group == .World { return .None }
+    if is_explosive(req.piece) {
+        let on_face = !is_explosive(target.piece) && distance_to_piece(target, pos.x, pos.y, pos.z) <= FACE_SLACK
+        return if on_face { .Some(rounded(pos.x, pos.y, pos.z, req.yaw)) } else { .None }
+    }
+    // La puerta se mueve y los explosivos desaparecen.
+    if target.piece == amon.protocol.PieceKind.DOOR || is_explosive(target.piece) { return .None }
+    let only = OnlyPiece { size: w.size(), colliders: [] }
+    piece_colliders(target, mut only.colliders)
+    let .Some(y) = surface_below(mut only, pos.x, pos.y, pos.z, SURFACE_SLACK, mut k) else { return .None }
+    let at = rounded(pos.x, y, pos.z, req.yaw)
+    // Las cuatro esquinas también tienen que quedar sobre algo a esa altura, sea o no la misma pieza.
+    let def = piece_def(req.piece)
+    let t = turn_of(at.yaw)
+    for corner in SQUARE_CORNERS {
+        let lx = corner.x * def.hx
+        let lz = corner.z * def.hz
+        let x = at.x + (lx * t.cos + lz * t.sin) * 0.8
+        let z = at.z + (lz * t.cos - lx * t.sin) * 0.8
+        if surface_below(mut w, x, y, z, 0.05, mut k).is_none() { return .None }
+    }
+    .Some(at)
+}
+
+priv fn fround(v: f64) -> f64 { v.to_f32().to_f64() }
+
+/// Redondeado a f32: lo que valida el servidor es exactamente lo que llega en `BuildAdd`.
+priv fn rounded(x: f64, y: f64, z: f64, yaw: f64) -> Transform {
+    let turn = std.f64.PI * 2.0
+    Transform { x: fround(x), y: fround(y), z: fround(z), yaw: fround(yaw - (yaw / turn + 0.5).floor() * turn) }
+}
+
+@derive(Copy)
+priv struct Terrain { lowest: f64, highest: f64, center: f64, wet: bool }
+
+/// Terreno en esquinas, medios de los lados y centro de la caja que contiene a la pieza. `.None` si falta el sector.
+priv fn survey_terrain<W: amon.sim.CollisionWorld>(mut w: W, at: Transform, def: PieceDef) -> Option<Terrain> {
+    let t = turn_of(at.yaw)
+    let out = Terrain { lowest: std.f64.INFINITY, highest: std.f64.NEG_INFINITY, center: 0.0, wet: false }
+    for i in [-1.0f64, 0.0, 1.0] {
+        for k in [-1.0f64, 0.0, 1.0] {
+            let lx = def.center_x + i * def.hx
+            let lz = def.center_z + k * def.hz
+            let x = at.x + lx * t.cos + lz * t.sin
+            let z = at.z + lz * t.cos - lx * t.sin
+            let .Some(ground) = w.ground(x, z) else { return .None }
+            if w.water(x, z) is .Some(water) && water > ground { out.wet = true }
+            out.lowest = std.f64.min(out.lowest, ground)
+            out.highest = std.f64.max(out.highest, ground)
+            if i == 0.0 && k == 0.0 { out.center = ground }
+        }
+    }
+    .Some(out)
+}
+
+/// Una pieza parada, sin las puntas que se meten en la de al lado.
+priv fn trimmed(c: amon.sim.Collider) -> amon.sim.Collider {
+    if c.kind == amon.sim.ColliderKind.BOX { amon.sim.Collider { hx: c.hx - CORNER, ..c } } else { c }
+}
+
+/// Primero piezas, después árboles y rocas, después jugadores.
+priv fn find_obstacle<W: amon.sim.CollisionWorld + BuildWorld>(req: PlacementRequest, at: Transform, on_terrain: bool, mut w: W, players: Vec<amon.sim.PlayerPose>, mut k: amon.sim.Scratch) -> u8 {
+    let placed = PlacedPiece { id: 0, piece: req.piece, pos: amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }, yaw: at.yaw }
+    let volumes: Vec<amon.sim.Collider> = []
+    piece_volumes(placed, mut volumes)
+    // Un explosivo va pegado a la pieza: nunca estorba.
+    if !is_explosive(req.piece) {
+        let others: Vec<PlacedPiece> = []
+        w.pieces_near(at.x, at.z, PIECE_REACH * 2.0, mut others)
+        let theirs: Vec<amon.sim.Collider> = []
+        for other in others {
+            // La puerta va adentro de su marco.
+            if req.piece == amon.protocol.PieceKind.DOOR && other.id == req.target_id { continue }
+            if is_sloped(req.piece) && is_sloped(other.piece) {
+                if shapes_overlap(placed_collider(placed), placed_collider(other), OVERLAP) { return amon.protocol.ActionCode.OCCUPIED }
+                continue
+            }
+            let both = is_vertical(req.piece) && is_vertical(other.piece)
+            theirs.clear()
+            piece_volumes(other, mut theirs)
+            for c in theirs {
+                for v in volumes {
+                    if (if both { shapes_overlap(trimmed(v), trimmed(c), OVERLAP) } else { shapes_overlap(v, c, OVERLAP) }) { return amon.protocol.ActionCode.OCCUPIED }
+                }
+            }
+        }
+    }
+
+    k.near.clear()
+    w.colliders(at.x - PIECE_REACH, at.z - PIECE_REACH, at.x + PIECE_REACH, at.z + PIECE_REACH, mut k.near)
+    for c in k.near {
+        // Los edificios de los sitios: no se construye encima ni atravesándolos.
+        if c.kind == amon.sim.ColliderKind.BOX && c.id == amon.sim.FIXED_ID {
+            for v in volumes { if shapes_overlap(v, c, OVERLAP) { return amon.protocol.ActionCode.OBSTRUCTED } }
+            continue
+        }
+        if c.kind != amon.sim.ColliderKind.CYLINDER { continue }
+        for v in volumes {
+            // Una piedra que queda enterrada bajo el piso no molesta.
+            let floor = if on_terrain { v.y + v.hy } else { v.y - v.hy }
+            if c.y + c.height > floor && c.y < v.y + v.hy && flat_distance_to(v, c.x, c.z) < c.radius { return amon.protocol.ActionCode.OBSTRUCTED }
+        }
+    }
+
+    let solid: Vec<amon.sim.Collider> = []
+    piece_colliders(placed, mut solid)
+    for p in players {
+        // Al que está parado donde sube un piso bajito, el escalón automático lo levanta.
+        let feet = if on_terrain { p.y + amon.sim.STEP_HEIGHT } else { p.y }
+        let head = p.y + amon.sim.player_height(p.crouching)
+        for c in solid {
+            if c.passable { continue }
+            if feet < c.y + c.hy - 0.01 && head > c.y - c.hy + 0.01 && flat_distance_to(c, p.x, p.z) < amon.sim.PLAYER_RADIUS - 0.01 {
+                return amon.protocol.ActionCode.PLAYER_IN_WAY
+            }
+        }
+    }
+    amon.protocol.ActionCode.OK
+}
+
+priv fn is_sloped(piece: u8) -> bool { piece == amon.protocol.PieceKind.STAIRS || piece == amon.protocol.PieceKind.ROOF }

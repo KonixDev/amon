@@ -1,0 +1,639 @@
+/// El mundo dibujado: junta terreno, agua, cielo, vegetación, pasto y entidades en un cuadro, y reparte el trabajo de los
+/// Workers. Espejo de `client/src/render/world/renderer.ts`.
+namespace amon.world
+
+@derive(Eq)
+pub struct Stats {
+    pub quality: u8 = 1
+    pub frames: u32 = 0
+    pub fps: f64 = 0.0
+    pub frame_ms: f64 = 0.0
+    pub upload_ms: f64 = 0.0
+    pub upload_max_ms: f64 = 0.0
+    pub calls: u32 = 0
+    pub triangles: u32 = 0
+    pub sectors_ready: u32 = 0
+    pub sectors_pending: u32 = 0
+    pub tiles_visible: u32 = 0
+    pub tiles_pending: u32 = 0
+    pub uploads_queued: u32 = 0
+    pub cancelled: u32 = 0
+    pub props: u32 = 0
+    pub workers: u32 = 0
+    /// ms desde `start`; -1 si todavía no pasó.
+    pub mark_world: f64 = -1.0
+    pub mark_island: f64 = -1.0
+    pub mark_sector: f64 = -1.0
+    pub mark_playable: f64 = -1.0
+}
+
+/// Pasos de la carga: `world`, `assets`, `terrain`, `shaders`, `ready`.
+@derive(Copy, Eq)
+pub enum LoadStep { World, Assets, Terrain, Shaders, Ready }
+
+/// Metros que se camina antes de volver a repasar qué falta cargar.
+const REPLAN_METRES: f64 = 3.0
+const REPLAN_SECONDS: f64 = 0.4
+/// Sectores a esta distancia van antes que cualquier otra cosa: ahí se pisa.
+const URGENT: f64 = 80.0
+/// Turno de los impostores en la cola de subidas: después del suelo cercano y del pasto.
+const BLOCK_PRIORITY: f64 = 400.0
+/// Por cuadro y por parte mientras no se juega: nadie mira los cuadros.
+const LOAD_BUDGET_MS: f64 = 24.0
+/// Texturas y modelos que se toman por cuadro en la carga, si entran en el tiempo.
+const LOAD_STEPS: u32 = 12
+/// Lo que se espera a que los shaders se terminen solos antes de exigirlos.
+const SHADERS_MS: f64 = 12000.0
+/// Cuadros enteros que se dibujan antes de dar el control.
+const WARM_FRAMES: u32 = 4
+const WORKERS: u32 = 4
+const TILES_RESERVED: u32 = 180
+const MAX_RECYCLED: u64 = 16
+/// Los pedidos de recursos del mundo usan los números de `amon_fetched` y `amon_image` desde acá para arriba.
+pub const FIRST_ASSET: u32 = 1000
+const EYES: f64 = 1.65
+const SECTOR: f64 = 64.0
+const DEPTH_STEP: u32 = 8
+/// Píxeles que se dibujan como mucho (3840 × 2160).
+const MAX_PIXELS: f64 = 8294400.0
+/// Parte de la diferencia que recorre por segundo el piso de la niebla: sin saltos al pasar un barranco.
+const GROUND_PACE: f64 = 0.7
+
+/// Todo lo que se dibuja, y su carga. No se construye a mano: `WorldView.start`.
+pub struct WorldView {
+    /// La fase global, cuando llegó.
+    pub world: Option<amon.worldgen.World> = .None
+    /// Lugares de aparición que calculó el Worker.
+    pub spawns: Vec<amon.worldgen.Spawn> = []
+    pub params: amon.worldgen.WorldParams
+    priv quality: u8
+    /// Lo último que dijo `resize`.
+    priv page_width: u32 = 0
+    priv page_height: u32 = 0
+    priv page_dpr: f64 = 1.0
+    priv r: amon.gfx.Renderer
+    priv assets: amon.gfx.Assets
+    priv sky: amon.nature.Sky
+    priv rain: amon.nature.Rain
+    priv vegetation: amon.nature.Vegetation
+    priv roll: f64 = 0.0
+    /// Uno cuando ya están las texturas del suelo, que le dan el color.
+    priv grass: Vec<amon.nature.Grass> = []
+    /// Fundaciones que aparecieron o se fueron (`false`) y el pasto todavía no sabe.
+    priv floors: Vec<(amon.nature.FloorSpot, bool)> = []
+    priv ground: GroundTextures
+    priv ground_material: u32 = 0
+    /// `settings_version` con la que se armaron el suelo y el pasto.
+    priv ground_settings: u32 = 0
+    priv ground_deep: bool = false
+    /// El suelo con relieve, compilándose: en Windows tarda unos 25 s, y mientras tanto se ve el simple.
+    priv ground_next: u32 = 0
+    priv water: Water = Water {}
+    pub sites: Sites
+    priv tree: TileTree
+    priv pool: TilePool
+    priv jobs: JobQueue
+    priv uploads: Uploads = Uploads {}
+    /// Baldosa que se está subiendo: lo empezado se termina antes de seguir con otra.
+    priv uploading: u32 = 0
+    /// Quedan bloques de impostores por subir.
+    priv blocks_left: bool = false
+    priv recycled: Vec<u32> = []
+    priv workers: u32 = 0
+    priv depth_ready: bool = false
+    priv camera: amon.gfx.Camera = amon.gfx.Camera {}
+    priv yaw: f64 = 0.0
+    priv placed: bool = false
+    priv plan_x: f64 = 0.0
+    priv plan_z: f64 = 0.0
+    priv plan_yaw: f64 = 0.0
+    priv since_plan: f64 = 0.0
+    priv replan: bool = true
+    priv started: f64 = 0.0
+    priv shaders_at: f64 = -1.0
+    priv warm: u32 = 0
+    priv vegetation_ready: bool = false
+    priv error: str = ""
+    priv counts: Stats = Stats {}
+    priv fps_time: f64 = 0.0
+    priv fps_frames: u32 = 0
+    // Listas que se reusan.
+    priv wanted: Vec<Job> = []
+    priv sectors: Vec<(u32, u32)> = []
+    priv cells: Vec<u8> = []
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Levanta los Workers y empieza a pedir recursos.
+pub fn WorldView.start(params: amon.worldgen.WorldParams, settings: amon.gfx.Settings, now: f64) -> WorldView needs { amon.web.Gl, amon.web.Host } {
+    // Las partes que todavía piden una sola calidad usan la de la vegetación; las demás leen `r.settings`.
+    let quality = if settings.preset == amon.gfx.Preset.CUSTOM { settings.vegetation } else { settings.preset }
+    let low = quality == amon.nature.Quality.LOW
+    // Un tamaño que no existe no puede frenar el programa: la carga falla con su motivo.
+    let valid = amon.worldgen.is_world_size(params.size)
+    let size: u32 = if valid { params.size } else { amon.config.DEFAULT_WORLD_SIZE }
+    let r = amon.gfx.Renderer.new()
+    // Antes que cualquier material: decide si escriben luz o el color terminado.
+    r.set_settings(settings)
+    let assets = amon.gfx.Assets.new(FIRST_ASSET)
+    make_noise(mut r)
+    let sky = amon.nature.Sky.new(mut r, quality)
+    let rain = amon.nature.Rain.new(mut r, quality)
+    sky.finish_table(mut r)
+    let ground = GroundTextures.new(mut r, mut assets, if settings.textures == 0 { 512 } else if settings.textures == 1 { 1024 } else { 2048 }, if low { 2.0 } else { 8.0 })
+    let vegetation = amon.nature.Vegetation.new(mut r, mut assets, size, quality)
+    let pool = TilePool.new(mut r, TILES_RESERVED)
+    let sites = Sites.new(mut r)
+    let workers = amon.web.Host.workers_start(WORKERS)
+    let w = WorldView {
+        params, quality, r, assets, sky, rain, vegetation, ground, pool, sites, workers, started: now
+        tree: TileTree.new(size, ring_levels(if low { 0.7 } else { 1.0 })), jobs: JobQueue.new(workers)
+    }
+    if !valid { w.error = "tamaño de mundo inválido" } else if workers == 0 { w.error = "no se pudo iniciar un Worker" } else {
+        write_create(mut w.out, params)
+        amon.web.Host.worker_post(0, w.out.view_of(), 0)
+    }
+    w
+}
+
+/// Tiene que llamarse en cada cuadro hasta que `.Ready`; `fraction` de 0 a 1 sobre el total. Todo avanza a la vez: archivos,
+/// mundo, entidades y shaders. Se dibuja desde el primer cuadro, así cada programa empieza a compilarse apenas se puede pedir,
+/// y se espera solo a los que hacen falta para lo que se ve; el resto termina jugando.
+pub fn WorldView.loading(mut w: WorldView, mut e: amon.entities.Entities, now: f64) -> (LoadStep, f64) needs { amon.web.Gl, amon.web.Host } {
+    if w.counts.mark_playable >= 0.0 { return (.Ready, 1.0) }
+    if w.error != "" { return (.World, 0.02) }
+    w.assets.pump(mut w.r, LOAD_BUDGET_MS)
+    let begin = amon.web.Host.now()
+    let ground_done = false
+    for _ in 0..LOAD_STEPS {
+        ground_done = w.ground.load(mut w.r, mut w.assets)
+        if !w.vegetation_ready { w.vegetation_ready = w.vegetation.load(mut w.r, mut w.assets) }
+        if amon.web.Host.now() - begin > LOAD_BUDGET_MS { break }
+    }
+    if w.ground_material == 0 && w.ground.known(ground_done) {
+        w.ground_material = w.r.material(terrain_material(w.ground, w.vegetation.far(), std.num.min(w.r.settings.terrain, 1)))
+        let level: [f32; 1] = [w.r.settings.terrain.to_f64().to_f32()]
+        w.r.set_uniform(w.ground_material, "groundLevel", level)
+        w.grass.push(amon.nature.Grass.new(mut w.r, w.r.settings.grass, w.ground.average))
+        w.ground_settings = w.r.settings_version
+        w.ground_deep = false
+        w.replan = true
+    }
+    let entities_ready = e.load(mut w.r, mut w.assets)
+    if w.world is .Some(_) {
+        w.since_plan += 0.016
+        pump_world(mut w, LOAD_BUDGET_MS)
+    }
+    draw_world(mut w, mut e, 0.0)
+    if w.world is .None { return (.World, 0.02) }
+    if w.counts.mark_island < 0.0 && w.tree.roots_ready() == w.tree.roots { w.counts.mark_island = now - w.started }
+    let here = w.camera.position
+    if w.counts.mark_sector < 0.0 && w.vegetation.height_at(here.x, here.z) is .Some(_) { w.counts.mark_sector = now - w.started }
+    if !ground_done || !w.vegetation_ready { return (.Assets, 0.25 + 0.3 * w.ground.done.to_f64() / 8.0) }
+    if w.shaders_at < 0.0 {
+        let ready = w.counts.mark_island >= 0.0 && w.counts.mark_sector >= 0.0 && near_ready(w)
+        // Lo que ya llegó todavía puede estar subiendo o esperando el próximo repaso.
+        let idle = w.uploads.size() == 0 && !w.replan
+        if load_failed(ready, idle, w.jobs.stuck()) { w.error = "los Workers no pudieron armar el terreno" }
+        if !ready { return (.Terrain, 0.55 + 0.3 * w.tree.roots_ready().to_f64() / w.tree.roots.to_f64()) }
+        w.sky.finish_table(mut w.r)
+        w.shaders_at = now
+    }
+    if !entities_ready { return (.Shaders, 0.88) }
+    if w.r.waiting > 0 {
+        w.warm = 0
+        if now - w.shaders_at > SHADERS_MS { w.r.finish_programs() }
+        return (.Shaders, 0.9)
+    }
+    w.warm += 1
+    if w.warm < WARM_FRAMES { return (.Shaders, 0.95) }
+    w.counts.mark_playable = now - w.started
+    w.sites.warm(mut w.r)
+    w.sites.open = true
+    w.uploads.reset_peak()
+    (.Ready, 1.0)
+}
+
+/// El motivo si la carga falló.
+pub fn WorldView.failure(w: WorldView) -> Option<str> { if w.error == "" { .None } else { .Some(w.error.clone()) } }
+
+priv fn send_jobs(mut w: WorldView) needs { amon.web.Host } {
+    while w.jobs.next() is .Some(sent) {
+        let job = sent.job
+        let blob: u32 = 0
+        if job.kind == JOB_TILE {
+            blob = w.recycled.pop() ?? 0
+            let step = w.tree.levels[job.level].step.to_u32()
+            write_tile(mut w.out, sent.id, TileRequest { x: job.a, z: job.b, step })
+        } else if job.kind == JOB_SECTOR {
+            write_sector(mut w.out, sent.id, job.a.to_u32(), job.b.to_u32())
+        } else if job.kind == JOB_GRASS {
+            let per_metre = if w.grass.len() > 0 { w.grass[0].per_metre() } else { 0.0 }
+            write_grass(mut w.out, sent.id, job.a.to_u32(), job.b.to_u32(), per_metre)
+        } else {
+            write_depth(mut w.out, sent.id, DEPTH_STEP)
+        }
+        amon.web.Host.worker_post(sent.worker, w.out.view_of(), blob)
+    }
+}
+
+/// Lo que contestó un Worker. `blob` pasa a ser de acá.
+pub fn WorldView.worker_message(mut w: WorldView, worker: u32, data: [u8], blob: u32) needs { amon.web.Gl, amon.web.Host } {
+    let .Some(head) = read_head(data) else {
+        if blob != 0 { amon.web.Host.blob_free(blob) }
+        return
+    }
+    let body: [u8] = data[HEAD_BYTES..]
+    if head.kind == MSG_CREATED {
+        receive_world(mut w, worker, body)
+        return
+    }
+    if head.kind == MSG_FAILED {
+        let reason = read_failed(body)
+        if w.jobs.fail_job(head.id) is .None && w.world is .None { w.error = reason.clone() }
+        // Queda libre: el próximo repaso lo vuelve a pedir, hasta el tope de intentos de la cola.
+        amon.web.Host.log(3, "falló un trabajo del mundo (${head.id}): $reason")
+        w.replan = true
+        send_jobs(mut w)
+        return
+    }
+    if w.jobs.finish(head.id) is .Some(job) {
+        if !receive_job(mut w, job, head.kind, body, blob) && blob != 0 { amon.web.Host.blob_free(blob) }
+    } else if blob != 0 {
+        amon.web.Host.blob_free(blob)
+    }
+    send_jobs(mut w)
+}
+
+priv fn receive_world(mut w: WorldView, worker: u32, body: [u8]) needs { amon.web.Gl, amon.web.Host } {
+    if w.world is .Some(_) { return }
+    let .Some(created) = read_created(body) else {
+        w.error = "el Worker mandó un mundo que no se entiende"
+        return
+    }
+    let globals: [u8] = body[created.globals_at..]
+    let .Some(world) = amon.worldgen.world_from_bytes(w.params, globals) else {
+        w.error = "el Worker mandó un mundo que no se entiende"
+        return
+    }
+    // Se calcula una vez y se copia: los demás no repiten la fase global.
+    write_globals(mut w.out, w.params, globals)
+    for other in 0..w.workers { if other != worker { amon.web.Host.worker_post(other, w.out.view_of(), 0) } }
+    w.out = std.bytes.Bytes.new()
+    w.water = Water.new(mut w.r, world)
+    w.water.prepare(mut w.r)
+    w.ground.set_roads(mut w.r, w.ground_material, world)
+    w.sites.set_world(world)
+    w.counts.mark_world = amon.web.Host.now() - w.started
+    for s in created.spawns { w.spawns.push(s) }
+    w.world = .Some(move world)
+    if !w.placed && w.spawns.len() > 0 {
+        let s = w.spawns[0]
+        w.set_camera(s.x, s.y + EYES, s.z, s.yaw, 0.0, w.camera.fov)
+    }
+    w.replan = true
+}
+
+/// `true` = el blob quedó en la cola de subidas.
+priv fn receive_job(mut w: WorldView, job: Job, kind: u8, body: [u8], blob: u32) -> bool needs { amon.web.Host } {
+    if job.kind == JOB_TILE && kind == MSG_TILE_DONE {
+        let .Some(range) = read_tile_done(body) else { return false }
+        if amon.web.Host.blob_len(blob).to_u64() != TILE_BYTES { return false }
+        let x = job.a.to_f64()
+        let z = job.b.to_f64()
+        let .Some(node) = w.tree.find(job.level, x, z) else { return false }
+        if !w.tree.wanted(node) || w.tree.nodes[node].mesh != 0 { return false }
+        let near = square_distance(x, z, w.tree.levels[job.level].size, w.camera.position.x, w.camera.position.z)
+        w.uploads.add(Upload { job, priority: near - (if job.level == 0 { 1e6 } else { 0.0 }), steps: TILE_UPLOAD_STEPS, blob, min: range.min, max: range.max })
+        return true
+    }
+    if job.kind == JOB_SECTOR && kind == MSG_SECTOR_DONE {
+        // Las alturas quedan disponibles ya: `ground` no espera a la GPU.
+        if read_sector_done(body) is .Some(ground) { w.vegetation.add_ground(move ground) }
+        w.blocks_left = true
+        return false
+    }
+    if job.kind == JOB_GRASS && kind == MSG_GRASS_DONE {
+        w.uploads.add(Upload { job, priority: 20.0, blob })
+        return true
+    }
+    if job.kind == JOB_DEPTH && kind == MSG_DEPTH_DONE {
+        let side = read_number(body) ?? 0
+        if side != w.params.size / DEPTH_STEP + 1 || amon.web.Host.blob_len(blob) != side * side * 2 { return false }
+        w.depth_ready = true
+        w.uploads.add(Upload { job, priority: 5000.0, blob, side })
+        return true
+    }
+    false
+}
+
+/// `false` = no era para el mundo.
+pub fn WorldView.fetched(mut w: WorldView, id: u32, ok: bool, blob: u32, bytes: u32) -> bool needs { amon.web.Gl, amon.web.Host } {
+    if !w.assets.owns(id) { return false }
+    w.assets.fetched(id, ok, blob, bytes)
+    true
+}
+pub fn WorldView.image(mut w: WorldView, id: u32, image: u32, width: u32, height: u32) -> bool needs { amon.web.Gl, amon.web.Host } {
+    if !w.assets.owns(id) { return false }
+    w.assets.image(id, image, width, height)
+    true
+}
+
+pub fn WorldView.resize(mut w: WorldView, width: u32, height: u32, dpr: f64) needs { amon.web.Gl } {
+    w.page_width = width
+    w.page_height = height
+    w.page_dpr = dpr
+    let max = if w.r.settings.preset >= amon.gfx.Preset.HIGH { 2.0 } else { 1.0 }
+    let scale = (if dpr > 0.0 && dpr < max { dpr } else { max }) * w.r.settings.resolution
+    // Cada píxel de la escena ocupa unos 60 bytes con sus muestras: una pantalla enorme no puede llevarse la memoria.
+    let wanted = width.to_f64() * height.to_f64() * scale * scale
+    w.r.resize(width, height, if wanted > MAX_PIXELS { scale * (MAX_PIXELS / wanted).sqrt() } else { scale })
+}
+
+/// Cambia los ajustes con la partida andando. `textures` recién vale en la próxima entrada.
+pub fn WorldView.set_settings(mut w: WorldView, settings: amon.gfx.Settings) needs { amon.web.Gl } {
+    w.r.set_settings(settings)
+    if w.page_width > 0 { w.resize(w.page_width, w.page_height, w.page_dpr) }
+}
+pub fn WorldView.settings(w: WorldView) -> amon.gfx.Settings { w.r.settings }
+
+/// Se puede llamar antes de que cargue: así carga primero lo que rodea al jugador.
+pub fn WorldView.set_camera(mut w: WorldView, x: f64, y: f64, z: f64, yaw: f64, pitch: f64, fov_deg: f64) {
+    if !(x.is_finite() && y.is_finite() && z.is_finite() && yaw.is_finite() && pitch.is_finite() && fov_deg > 1.0 && fov_deg < 179.0) { return }
+    w.placed = true
+    w.yaw = yaw
+    w.camera.position = amon.gfx.vec3(x, y, z)
+    w.camera.rotation = amon.gfx.Quat.from_euler_yxz(pitch, yaw, w.roll)
+    w.camera.fov = fov_deg
+}
+/// Ladeo de la cámara, en radianes; vale desde el próximo `set_camera`.
+pub fn WorldView.set_roll(mut w: WorldView, roll: f64) { w.roll = if roll.is_finite() { roll.max(-0.2).min(0.2) } else { 0.0 } }
+pub fn WorldView.set_day(mut w: WorldView, day: f64) { w.sky.set_day(day) }
+
+/// Un cuadro entero: mundo y entidades.
+pub fn WorldView.frame(mut w: WorldView, mut e: amon.entities.Entities, dt: f64, now: f64) needs { amon.web.Gl, amon.web.Host } {
+    let begin = amon.web.Host.now()
+    w.since_plan += dt
+    // Los dos comparten los 3 ms: lo que gastan los recursos se le resta al mundo.
+    w.assets.pump(mut w.r, UPLOAD_BUDGET_MS)
+    if w.world is .Some(_) { pump_world(mut w, (UPLOAD_BUDGET_MS - w.assets.last_ms).max(1.0)) }
+    draw_world(mut w, mut e, dt)
+    w.counts.frames += 1
+    w.fps_frames += 1
+    w.fps_time += dt
+    if w.fps_time >= 0.5 {
+        w.counts.fps = w.fps_frames.to_f64() / w.fps_time
+        w.fps_frames = 0
+        w.fps_time = 0.0
+    }
+    w.counts.frame_ms = amon.web.Host.now() - begin
+}
+
+/// Trabajo de cada cuadro fuera del dibujo: pedir, recibir y subir dentro del presupuesto.
+priv fn pump_world(mut w: WorldView, budget: f64) needs { amon.web.Gl, amon.web.Host } {
+    let dx = w.camera.position.x - w.plan_x
+    let dz = w.camera.position.z - w.plan_z
+    let moved = dx * dx + dz * dz > REPLAN_METRES * REPLAN_METRES
+    if w.replan || moved || (w.yaw - w.plan_yaw).abs() > 0.5 || w.since_plan > REPLAN_SECONDS { plan(mut w) }
+    let start = amon.web.Host.now()
+    w.uploads.start()
+    while w.uploads.next(amon.web.Host.now() - start, budget, BLOCK_PRIORITY) is .Some(s) { do_upload(mut w, s) }
+    let left = budget - (amon.web.Host.now() - start)
+    if w.vegetation_ready && w.blocks_left && left > 0.6 { w.blocks_left = !w.vegetation.upload(mut w.r, left) }
+    if !w.blocks_left || !w.vegetation_ready {
+        while w.uploads.next(amon.web.Host.now() - start, budget, 1e9) is .Some(s) { do_upload(mut w, s) }
+    }
+    w.uploads.finish(amon.web.Host.now() - start)
+}
+
+priv fn do_upload(mut w: WorldView, s: UploadStep) needs { amon.web.Gl, amon.web.Host } {
+    let item = s.item
+    let job = item.job
+    if job.kind == JOB_TILE {
+        if s.step == 0 { w.uploading = w.pool.take(mut w.r) }
+        w.pool.upload(mut w.r, w.uploading, s.step, item.blob, w.tree.levels[job.level].size, TileRange { min: item.min, max: item.max })
+        if s.step + 1 < item.steps { return }
+        if w.recycled.len() < MAX_RECYCLED { w.recycled.push(item.blob) } else { amon.web.Host.blob_free(item.blob) }
+        // La rama pudo cerrarse mientras tanto: entonces la malla vuelve a la reserva.
+        let node = w.tree.find(job.level, job.a.to_f64(), job.b.to_f64())
+        if node is .Some(at) && w.tree.nodes[at].mesh == 0 { w.tree.attach(at, w.uploading) } else { w.pool.release(w.uploading) }
+        w.replan = true
+        return
+    }
+    if job.kind == JOB_GRASS {
+        let sx = job.a.to_u32()
+        let sz = job.b.to_u32()
+        if w.grass.len() > 0 && !w.grass[0].has(sx, sz) {
+            w.cells.resize_u8(amon.web.Host.blob_len(item.blob).to_u64(), 0)
+            amon.web.Host.blob_read(item.blob, 0, mut w.cells)
+            w.grass[0].add(mut w.r, sx, sz, w.params.size, w.cells)
+        }
+    } else if job.kind == JOB_DEPTH {
+        w.water.set_depth(mut w.r, item.blob, item.side)
+    }
+    amon.web.Host.blob_free(item.blob)
+}
+
+/// De cerca a lejos, con lo que está delante de la cámara primero.
+priv fn job_priority(w: WorldView, px: f64, pz: f64, side: f64) -> f64 {
+    let x = w.camera.position.x
+    let z = w.camera.position.z
+    let d = square_distance(px, pz, side, x, z)
+    if d < URGENT { return d - 500.0 }
+    let dx = px + side / 2.0 - x
+    let dz = pz + side / 2.0 - z
+    let facing = (dx * -w.yaw.sin() + dz * -w.yaw.cos()) / (dx * dx + dz * dz).sqrt().max(1.0)
+    d * (1.5 - 0.5 * facing)
+}
+
+/// Sectores de una fila que toca `reach` metros alrededor de `v`: del primero al último más uno.
+priv fn sector_range(size: u32, v: f64, reach: f64) -> (u32, u32) {
+    let half = size.to_f64() / 2.0
+    let count = (size / amon.config.SECTOR_SIZE).to_f64()
+    let from = ((v - reach + half) / SECTOR).floor().max(0.0).min(count)
+    let to = (((v + reach + half) / SECTOR).floor() + 1.0).max(from).min(count)
+    (from.to_u32(), to.to_u32())
+}
+
+/// Repasa anillos, sectores y pasto; la cola se rehace entera, así lo que quedó lejos se cancela solo.
+priv fn plan(mut w: WorldView) needs { amon.web.Gl, amon.web.Host } {
+    let x = w.camera.position.x
+    let z = w.camera.position.z
+    w.plan_x = x
+    w.plan_z = z
+    w.plan_yaw = w.yaw
+    w.since_plan = 0.0
+    w.replan = false
+    let half = w.params.size.to_f64() / 2.0
+    w.wanted.clear()
+    w.tree.update(x, z)
+    for i in 0..w.tree.released.len() { w.pool.release(w.tree.released[i]) }
+    w.counts.tiles_pending = w.tree.missing.len().to_u32()
+    for i in 0..w.tree.missing.len() {
+        let node = w.tree.nodes[w.tree.missing[i]]
+        let near = job_priority(w, node.x, node.z, w.tree.levels[node.level].size)
+        let job = Job { kind: JOB_TILE, level: node.level, a: node.x.to_i32(), b: node.z.to_i32(), priority: near - (if node.level == 0 { 1e6 } else { 0.0 }) }
+        if !w.uploads.has(job.key()) { w.wanted.push(job) }
+    }
+
+    let reach = w.vegetation.far()
+    let (x0, x1) = sector_range(w.params.size, x, reach)
+    let (z0, z1) = sector_range(w.params.size, z, reach)
+    w.counts.sectors_pending = 0
+    for sz in z0..z1 {
+        for sx in x0..x1 {
+            let px = sx.to_f64() * SECTOR - half
+            let pz = sz.to_f64() * SECTOR - half
+            if square_distance(px, pz, SECTOR, x, z) > reach || w.vegetation.has_ground(sx, sz) { continue }
+            w.counts.sectors_pending += 1
+            // Un poco antes que la malla del mismo lugar: sin alturas no se camina.
+            w.wanted.push(Job { kind: JOB_SECTOR, a: sx.to_i32(), b: sz.to_i32(), priority: job_priority(w, px, pz, SECTOR) - 1.0 })
+        }
+    }
+    w.sectors.clear()
+    w.vegetation.grounds(mut w.sectors)
+    w.counts.sectors_ready = w.sectors.len().to_u32()
+    for i in 0..w.sectors.len() {
+        let (sx, sz) = w.sectors[i]
+        if square_distance(sx.to_f64() * SECTOR - half, sz.to_f64() * SECTOR - half, SECTOR, x, z) > reach + 160.0 { w.vegetation.remove_ground(sx, sz) }
+    }
+
+    if w.grass.len() > 0 {
+        let around = w.grass[0].reach() + 12.0
+        let (gx0, gx1) = sector_range(w.params.size, x, around)
+        let (gz0, gz1) = sector_range(w.params.size, z, around)
+        for sz in gz0..gz1 {
+            for sx in gx0..gx1 {
+                if w.grass[0].has(sx, sz) { continue }
+                let near = square_distance(sx.to_f64() * SECTOR - half, sz.to_f64() * SECTOR - half, SECTOR, x, z)
+                let job = Job { kind: JOB_GRASS, a: sx.to_i32(), b: sz.to_i32(), priority: near + 30.0 }
+                if !w.uploads.has(job.key()) { w.wanted.push(job) }
+            }
+        }
+        w.sectors.clear()
+        w.grass[0].sectors(mut w.sectors)
+        for i in 0..w.sectors.len() {
+            let (sx, sz) = w.sectors[i]
+            if sx < gx0 || sx >= gx1 || sz < gz0 || sz >= gz1 { w.grass[0].remove(mut w.r, sx, sz) }
+        }
+    }
+    if !w.depth_ready { w.wanted.push(Job { kind: JOB_DEPTH, priority: 700.0 }) }
+    w.jobs.replace(w.wanted)
+    send_jobs(mut w)
+}
+
+/// Suelo a 1 m alrededor, ya en la GPU.
+priv fn near_ready(w: WorldView) -> bool {
+    if w.replan { return false }
+    for at in w.tree.visible {
+        let n = w.tree.nodes[at]
+        if n.level == 3 && square_distance(n.x, n.z, 64.0, w.camera.position.x, w.camera.position.z) == 0.0 { return true }
+    }
+    false
+}
+
+priv fn tile_draw(w: WorldView, at: u32) -> amon.gfx.Draw {
+    let node = w.tree.nodes[at]
+    // La sombra de las baldosas lejanas no llega a ninguna cascada.
+    let cast: u32 = if node.level >= 2 { amon.gfx.CAST_ALL } else { 0 }
+    amon.gfx.Draw { mesh: w.pool.tiles[node.mesh].mesh, material: w.ground_material, matrix: amon.gfx.Mat4.translation(amon.gfx.vec3(node.x, 0.0, node.z)), cast }
+}
+
+priv fn draw_world(mut w: WorldView, mut e: amon.entities.Entities, dt: f64) needs { amon.web.Gl, amon.web.Host } {
+    w.r.time += dt
+    w.r.begin_frame(w.camera)
+    // El cielo va primero: pone la luz y dice qué sombras se redibujan.
+    w.sky.frame(mut w.r, w.yaw)
+    e.frame(mut w.r, mut w.assets, dt)
+    w.sites.frame(mut w.r, mut w.assets, dt)
+    w.vegetation.step_falling(dt)
+    w.vegetation.frame(mut w.r)
+    // El suelo con relieve entra recién cuando su programa está listo: nadie lo espera.
+    if w.counts.mark_playable >= 0.0 && !w.ground_deep && w.r.settings.terrain >= 2 && w.tree.visible.len() > 0 {
+        if w.ground_next == 0 { w.ground_next = w.r.material(terrain_material(w.ground, w.vegetation.far(), w.r.settings.terrain)) }
+        let sample = tile_draw(w, w.tree.visible[0])
+        sample.material = w.ground_next
+        if w.r.compiled(sample) {
+            w.ground_material = w.ground_next
+            w.ground_next = 0
+            w.ground_deep = true
+        }
+    }
+    if w.grass.len() > 0 && w.ground_settings != w.r.settings_version {
+        w.ground_settings = w.r.settings_version
+        let deep = w.r.settings.terrain >= 2
+        if !deep && w.ground_deep {
+            w.ground_deep = false
+            w.ground_material = w.r.material(terrain_material(w.ground, w.vegetation.far(), w.r.settings.terrain))
+        }
+        let level: [f32; 1] = [w.r.settings.terrain.to_f64().to_f32()]
+        w.r.set_uniform(w.ground_material, "groundLevel", level)
+        if !w.grass[0].fits(w.r.settings.grass) {
+            let floors = w.grass[0].floor_spots()
+            w.grass[0].close(mut w.r)
+            w.grass[0] = amon.nature.Grass.new(mut w.r, w.r.settings.grass, w.ground.average)
+            for f in floors { w.grass[0].set_floor(mut w.r, f) }
+            w.replan = true
+        }
+    }
+    if w.grass.len() > 0 {
+        w.sites.take_floors(w.camera.position, mut w.floors)
+        for i in 0..w.floors.len() {
+            let (spot, here) = w.floors[i]
+            if here { w.grass[0].set_floor(mut w.r, spot) } else { w.grass[0].remove_floor(mut w.r, spot.id) }
+        }
+        w.floors.clear()
+        w.grass[0].frame(mut w.r)
+    }
+    if w.ground_material != 0 { for i in 0..w.tree.visible.len() { w.r.push(tile_draw(w, w.tree.visible[i])) } }
+    if w.world is .Some(_) { w.water.frame(mut w.r, w.sky) }
+    w.rain.frame(mut w.r)
+    if w.vegetation.height_at(w.camera.position.x, w.camera.position.z) is .Some(height) {
+        // Los bancos de niebla se apoyan en el suelo de alrededor, o en el mar.
+        let floor = height.max(0.0)
+        let gap = floor - w.r.ground
+        w.r.ground += if dt <= 0.0 || gap.abs() > 40.0 { gap } else { gap * (dt * GROUND_PACE).min(1.0) }
+    }
+    w.r.end_frame()
+}
+
+/// Fase global ya calculada.
+pub fn WorldView.has_world(w: WorldView) -> bool { w.world is .Some(_) }
+
+/// ¿El punto cae en el mapa? También descarta lo que no es un número.
+priv fn inside(w: WorldView, x: f64, z: f64) -> bool {
+    let half = w.params.size.to_f64() / 2.0
+    x >= -half && z >= -half && x < half && z < half
+}
+pub fn WorldView.ground(w: WorldView, x: f64, z: f64) -> Option<f64> { if inside(w, x, z) { w.vegetation.height_at(x, z) } else { .None } }
+pub fn WorldView.water(w: WorldView, x: f64, z: f64) -> Option<f64> {
+    if !inside(w, x, z) { return .None }
+    if w.world is .Some(world) { amon.worldgen.water_level_at(world, x, z) } else { .None }
+}
+/// Dónde está un recurso de un sector cargado.
+pub fn WorldView.resource_at(w: WorldView, resource_id: u32) -> Option<amon.gfx.Vec3> { w.vegetation.resource_at(resource_id) }
+pub fn WorldView.props_near(w: WorldView, min_x: f64, min_z: f64, max_x: f64, max_z: f64, mut out: Vec<amon.nature.NearProp>) { w.vegetation.props_near(min_x, min_z, max_x, max_z, mut out) }
+/// Una fundación: ahí no se dibuja pasto ni nada suelto. Se puede repetir y llamar antes de que cargue.
+pub fn WorldView.set_floor(mut w: WorldView, spot: amon.nature.FloorSpot) { w.floors.push((spot, true)) }
+/// Se fue una pieza; si no era una fundación, no pasa nada.
+pub fn WorldView.remove_floor(mut w: WorldView, id: u32) { w.floors.push((amon.nature.FloorSpot { id, x: 0.0, z: 0.0, yaw: 0.0 }, false)) }
+/// Se acaba de agotar acá cerca, por alguien parado en `from`: cae o se parte. Va antes de `set_resource`.
+pub fn WorldView.fell(mut w: WorldView, resource_id: u32, from_x: f64, from_z: f64) -> bool { w.vegetation.fell(resource_id, from_x, from_z) }
+/// Lo que pasó al caer, para el sonido y el polvo. Vacía la lista.
+pub fn WorldView.take_falls(mut w: WorldView, mut out: Vec<amon.nature.FallEvent>) {
+    out.clear()
+    for e in w.vegetation.falling.events { out.push(e) }
+    w.vegetation.falling.events.clear()
+}
+pub fn WorldView.set_resource(mut w: WorldView, resource_id: u32, hp: u8) { w.vegetation.set_resource(resource_id, hp) }
+
+/// Vuelve a contar el peor cuadro de subida desde ahora.
+pub fn WorldView.reset_peaks(mut w: WorldView) { w.uploads.reset_peak() }
+
+pub fn WorldView.stats(w: WorldView) -> Stats {
+    Stats {
+        quality: w.quality, upload_ms: w.uploads.last_ms, upload_max_ms: w.uploads.peak_ms, calls: w.r.calls, triangles: w.r.triangles.to_u32()
+        tiles_visible: w.tree.visible.len().to_u32(), uploads_queued: w.uploads.size().to_u32(), cancelled: w.jobs.cancelled
+        props: w.vegetation.prop_count(), workers: w.workers, ..w.counts
+    }
+}

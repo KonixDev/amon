@@ -1,0 +1,96 @@
+/// Malla de una baldosa de terreno: 65 × 65 vértices, más una pollera que tapa las uniones entre niveles.
+namespace amon.world
+
+pub const TILE_SIDE: u64 = 65
+priv const TILE_PAD: u64 = 67
+priv const TILE_CORE: u64 = 4225
+pub const TILE_VERTICES: u64 = 4485
+pub const TILE_INDICES: u64 = 26112
+/// Posición (3 × f32), normal (4 × i8) y dos bloques de materiales (4 × u8), uno atrás del otro.
+pub const TILE_BYTES: u64 = 107640
+
+const NORMAL_AT: u64 = 53820
+const MAT_A_AT: u64 = 71760
+const MAT_B_AT: u64 = 89700
+
+/// Alturas mínima y máxima de una malla, contando la pollera.
+@derive(Copy, Eq)
+pub struct TileRange { pub min: f64, pub max: f64 }
+
+/// `Math.round` de JavaScript.
+priv fn js_round(x: f64) -> f64 {
+    let low = x.floor()
+    if x - low >= 0.5 { low + 1.0 } else { low }
+}
+
+@inline
+priv fn signed_byte(v: f64) -> u32 { js_round(v).to_i32().to_u32() & 255 }
+
+/// Vértice del borde `edge` (0 norte, 1 sur, 2 oeste, 3 este) número `i`.
+priv fn edge_vertex(edge: u64, i: u64) -> u64 {
+    if edge == 0 { i } else if edge == 1 { TILE_CORE - TILE_SIDE + i } else if edge == 2 { i * TILE_SIDE } else { i * TILE_SIDE + TILE_SIDE - 1 }
+}
+
+/// Deja la malla en `out` (coordenadas relativas a la esquina).
+pub fn build_tile(tile: amon.worldgen.Tile, step: f64, mut out: std.bytes.Bytes) -> TileRange {
+    out.resize(TILE_BYTES, 0)
+    let heights: [f32] = tile.heights
+    let min: f64 = 1e30
+    let max: f64 = -1e30
+    let double = 2.0 * step
+    for iz in 0..TILE_SIDE {
+        let z = (iz.to_f64() * step).to_f32().to_bits()
+        for ix in 0..TILE_SIDE {
+            let i = iz * TILE_SIDE + ix
+            let p = (iz + 1) * TILE_PAD + ix + 1
+            let h = heights[p].to_f64()
+            if h < min { min = h }
+            if h > max { max = h }
+            out.put_u32_le(i * 12, (ix.to_f64() * step).to_f32().to_bits())
+            out.put_u32_le(i * 12 + 4, heights[p].to_bits())
+            out.put_u32_le(i * 12 + 8, z)
+            let nx = (heights[p - 1].to_f64() - heights[p + 1].to_f64()) / double
+            let nz = (heights[p - TILE_PAD].to_f64() - heights[p + TILE_PAD].to_f64()) / double
+            let k = 127.0 / (nx * nx + nz * nz + 1.0).sqrt()
+            out.put_u32_le(NORMAL_AT + i * 4, signed_byte(nx * k) | (signed_byte(k) << 8) | (signed_byte(nz * k) << 16))
+        }
+    }
+    out.copy_from_slice(MAT_A_AT, tile.materials, 0, TILE_CORE * 4)
+    out.copy_from_slice(MAT_B_AT, tile.materials, TILE_CORE * 4, TILE_CORE * 4)
+    let drop = 0.6 + step * 1.6
+    for edge in 0u64..4 {
+        for i in 0..TILE_SIDE {
+            let from = edge_vertex(edge, i)
+            let to = TILE_CORE + edge * TILE_SIDE + i
+            out.copy_within(to * 12, from * 12, 12)
+            let p = (from / TILE_SIDE + 1) * TILE_PAD + from % TILE_SIDE + 1
+            out.put_u32_le(to * 12 + 4, (heights[p].to_f64() - drop).to_f32().to_bits())
+            for at in [NORMAL_AT, MAT_A_AT, MAT_B_AT] { out.copy_within(at + to * 4, at + from * 4, 4) }
+        }
+    }
+    TileRange { min: min - drop, max }
+}
+
+/// Índices comunes a todas las baldosas. La diagonal va de (x+1, z) a (x, z+1), como `ground_from_heights`.
+pub fn tile_indices() -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(TILE_INDICES)
+    for z in 0u64..64 {
+        for x in 0u64..64 {
+            let a = z * TILE_SIDE + x
+            let c = a + TILE_SIDE
+            for v in [a, c, a + 1, a + 1, c, c + 1] { out.push(v.to_u16()) }
+        }
+    }
+    for edge in 0u64..4 {
+        // Cada pollera mira hacia afuera.
+        let flip = edge == 1 || edge == 2
+        for i in 0u64..64 {
+            let a = edge_vertex(edge, i)
+            let b = edge_vertex(edge, i + 1)
+            let c = TILE_CORE + edge * TILE_SIDE + i
+            let six: [u64; 6] = if flip { [a, c, b, b, c, c + 1] } else { [a, b, c, b, c + 1, c] }
+            for v in six { out.push(v.to_u16()) }
+        }
+    }
+    out
+}

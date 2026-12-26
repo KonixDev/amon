@@ -1,0 +1,213 @@
+/// Formas de choque de cada pieza y cuentas de geometría sobre ellas. Las medidas están en `pieces.blood`.
+/// Espejo de `shared/src/game/pieceShapes.ts`.
+namespace amon.game
+
+const STEPS: u64 = 8
+/// Un escalón de la escalera es más grueso que su salto: no queda luz entre uno y otro.
+const STAIR_THICKNESS: f64 = 0.45
+const ROOF_THICKNESS: f64 = 0.25
+
+/// Forma en los ejes de la pieza, con el centro respecto de `pos`. Con `inner` es un triángulo.
+@derive(Copy, Eq)
+priv struct Shape { x: f64, y: f64, z: f64, hx: f64 = 0.0, hy: f64, hz: f64 = 0.0, inner: f64 = 0.0 }
+
+/// Caja entre dos alturas, en el plano de la pared.
+priv fn panel(x: f64, width: f64, bottom: f64, top: f64) -> Shape {
+    Shape { x, y: (bottom + top) / 2.0, z: 0.0, hx: width / 2.0, hy: (top - bottom) / 2.0, hz: WALL_THICKNESS / 2.0 }
+}
+
+/// Pared con un hueco centrado: los dos costados, el dintel y el antepecho si tiene.
+priv fn frame(i: u64, width: f64, height: f64, sill: f64) -> Shape {
+    let side = (PIECE_SIZE - width) / 2.0
+    let at = (width + side) / 2.0
+    match i {
+        0 => panel(-at, side, 0.0, WALL_HEIGHT)
+        1 => panel(at, side, 0.0, WALL_HEIGHT)
+        2 => panel(0.0, width, sill + height, WALL_HEIGHT)
+        _ => panel(0.0, width, 0.0, sill)
+    }
+}
+
+/// Un escalón de los que van de +z a -z: `top` es su cara de arriba y no baja de `floor`.
+priv fn step(i: u64, top: f64, thickness: f64, floor: f64) -> Shape {
+    let depth = PIECE_SIZE / STEPS.to_f64()
+    let bottom = std.f64.max(floor, top - thickness)
+    Shape {
+        x: 0.0, y: (top + bottom) / 2.0, z: PIECE_SIZE / 2.0 - (i.to_f64() + 0.5) * depth,
+        hx: PIECE_SIZE / 2.0, hy: (top - bottom) / 2.0, hz: depth / 2.0,
+    }
+}
+
+priv fn whole(piece: u8) -> Shape {
+    let d = piece_def(piece)
+    Shape { x: d.center_x, y: d.center_y, z: d.center_z, hx: d.hx, hy: d.hy, hz: d.hz }
+}
+
+priv fn shape_count(piece: u8) -> u64 {
+    match piece {
+        amon.protocol.PieceKind.DOOR_FRAME => 3
+        amon.protocol.PieceKind.WINDOW_FRAME => 4
+        amon.protocol.PieceKind.STAIRS | amon.protocol.PieceKind.ROOF => STEPS
+        _ => if amon.protocol.PieceKind.known(piece) { 1 } else { 0 }
+    }
+}
+
+priv fn shape_at(piece: u8, i: u64) -> Shape {
+    match piece {
+        amon.protocol.PieceKind.FOUNDATION_TRI | amon.protocol.PieceKind.FLOOR_TRI => {
+            let d = piece_def(piece)
+            Shape { x: 0.0, y: d.center_y, z: TRI_DEPTH / 3.0, inner: TRI_DEPTH / 3.0, hy: d.hy }
+        }
+        amon.protocol.PieceKind.DOOR_FRAME => frame(i, DOOR_WIDTH, DOOR_HEIGHT, 0.0)
+        amon.protocol.PieceKind.WINDOW_FRAME => frame(i, WINDOW_WIDTH, WINDOW_HEIGHT, WINDOW_SILL)
+        amon.protocol.PieceKind.STAIRS => step(i, ((i.to_f64() + 1.0) * WALL_HEIGHT) / STEPS.to_f64(), STAIR_THICKNESS, 0.0)
+        // El plano inclinado pasa por el medio de cada escalón. Bajo el borde entra apenas en la pared.
+        amon.protocol.PieceKind.ROOF => step(i, ((i.to_f64() + 0.5) * ROOF_RISE) / STEPS.to_f64(), ROOF_THICKNESS, -WALL_THICKNESS / 2.0)
+        _ => whole(piece)
+    }
+}
+
+/// Giro ya resuelto de una pieza puesta.
+@derive(Copy)
+priv struct Turn { yaw: f64, cos: f64, sin: f64 }
+priv fn turn_of(yaw: f64) -> Turn { Turn { yaw, cos: yaw.cos(), sin: yaw.sin() } }
+
+priv fn place_shape(s: Shape, p: PlacedPiece, t: Turn) -> amon.sim.Collider {
+    amon.sim.Collider {
+        kind: if s.inner > 0.0 { amon.sim.ColliderKind.PRISM } else { amon.sim.ColliderKind.BOX },
+        x: p.pos.x + s.x * t.cos + s.z * t.sin,
+        y: p.pos.y + s.y,
+        z: p.pos.z + s.z * t.cos - s.x * t.sin,
+        yaw: t.yaw, hx: s.hx, hy: s.hy, hz: s.hz, inner: s.inner, id: p.id,
+    }
+}
+
+/// Cómo está girado lo que choca: la puerta abierta gira 90° hacia su +z.
+priv fn collider_turn(p: PlacedPiece) -> Turn {
+    let open = p.piece == amon.protocol.PieceKind.DOOR && (p.state & amon.protocol.PieceState.OPEN) != 0
+    turn_of(if open { p.yaw - std.f64.PI / 2.0 } else { p.yaw })
+}
+
+/// Agrega a `out` todas las formas que chocan. Se calcula una vez por pieza y cada vez que cambia su `state`.
+pub fn piece_colliders(p: PlacedPiece, mut out: Vec<amon.sim.Collider>) {
+    let turn = collider_turn(p)
+    // Los que se pisan sin que frenen; un tiro sí les pega.
+    let passable = p.piece == amon.protocol.PieceKind.LANTERN || p.piece == amon.protocol.PieceKind.SLEEPING_BAG
+    for i in 0..shape_count(p.piece) {
+        let c = place_shape(shape_at(p.piece, i), p, turn)
+        c.passable = passable
+        out.push(c)
+    }
+}
+
+/// Agrega a `out` lo que ocupa para las demás, que no siempre es lo que choca: los marcos, con su hueco, y la
+/// puerta, fina, el espesor del marco.
+pub fn piece_volumes(p: PlacedPiece, mut out: Vec<amon.sim.Collider>) {
+    let turn = turn_of(p.yaw)
+    match p.piece {
+        amon.protocol.PieceKind.DOOR_FRAME | amon.protocol.PieceKind.WINDOW_FRAME => out.push(place_shape(whole(p.piece), p, turn))
+        amon.protocol.PieceKind.DOOR => out.push(place_shape(panel(DOOR_WIDTH / 2.0, DOOR_WIDTH, 0.0, DOOR_HEIGHT), p, turn))
+        _ => { for i in 0..shape_count(p.piece) { out.push(place_shape(shape_at(p.piece, i), p, turn)) } }
+    }
+}
+
+const SQRT_3: f64 = 1.7320508075688772
+/// Hacia dónde mira cada lado de un triángulo.
+const PRISM_NX: [f64; 3] = [0.0, -0.8660254037844386, 0.8660254037844386]
+const PRISM_NZ: [f64; 3] = [-1.0, 0.5, 0.5]
+
+/// Las esquinas vistas desde arriba, en orden: x0, z0, x1, z1… Valen los primeros `count`.
+priv struct Corners { at: [f64; 8], count: u64 }
+
+priv fn corners(c: amon.sim.Collider) -> Corners {
+    let t = turn_of(c.yaw)
+    let prism = c.kind == amon.sim.ColliderKind.PRISM
+    let local: [f64; 8] = if prism {
+        [-SQRT_3 * c.inner, -c.inner, SQRT_3 * c.inner, -c.inner, 0.0, 2.0 * c.inner, 0.0, 0.0]
+    } else {
+        [-c.hx, -c.hz, c.hx, -c.hz, c.hx, c.hz, -c.hx, c.hz]
+    }
+    let count: u64 = if prism { 6 } else { 8 }
+    let at = [0.0f64; 8]
+    let i: u64 = 0
+    while i < count {
+        let x = local[i]
+        let z = local[i + 1]
+        at[i] = c.x + x * t.cos + z * t.sin
+        at[i + 1] = c.z + z * t.cos - x * t.sin
+        i += 2
+    }
+    Corners { at, count }
+}
+
+/// Entre qué valores queda una planta sobre un eje.
+priv fn span(p: Corners, nx: f64, nz: f64) -> (f64, f64) {
+    let low = std.f64.INFINITY
+    let high = std.f64.NEG_INFINITY
+    let k: u64 = 0
+    while k < p.count {
+        let d = p.at[k] * nx + p.at[k + 1] * nz
+        low = std.f64.min(low, d)
+        high = std.f64.max(high, d)
+        k += 2
+    }
+    (low, high)
+}
+
+/// Cuánto se pisan dos plantas en el eje en que menos se pisan, mirando los lados de `a`.
+priv fn overlap_along(a: amon.sim.Collider, pa: Corners, pb: Corners) -> f64 {
+    let t = turn_of(a.yaw)
+    let prism = a.kind == amon.sim.ColliderKind.PRISM
+    let least = std.f64.INFINITY
+    let sides: u64 = if prism { 3 } else { 2 }
+    for i in 0..sides {
+        let lx = if prism { PRISM_NX[i] } else { i.to_f64() }
+        let lz = if prism { PRISM_NZ[i] } else { 1.0 - i.to_f64() }
+        let nx = lx * t.cos + lz * t.sin
+        let nz = lz * t.cos - lx * t.sin
+        let (min_a, max_a) = span(pa, nx, nz)
+        let (min_b, max_b) = span(pb, nx, nz)
+        least = std.f64.min(least, std.f64.min(max_a - min_b, max_b - min_a))
+    }
+    least
+}
+
+/// ¿Se pisan más que `slack` en todos los ejes? Cajas y triángulos.
+pub fn shapes_overlap(a: amon.sim.Collider, b: amon.sim.Collider, slack: f64) -> bool {
+    if a.hy + b.hy - (a.y - b.y).abs() <= slack { return false }
+    let pa = corners(a)
+    let pb = corners(b)
+    overlap_along(a, pa, pb) > slack && overlap_along(b, pb, pa) > slack
+}
+
+/// Distancia en planta de un punto a la forma; 0 si cae adentro.
+pub fn flat_distance_to(c: amon.sim.Collider, x: f64, z: f64) -> f64 {
+    let p = corners(c)
+    let inside = true
+    let nearest = std.f64.INFINITY
+    let i: u64 = 0
+    while i < p.count {
+        let ax = p.at[i]
+        let az = p.at[i + 1]
+        let ex = p.at[(i + 2) % p.count] - ax
+        let ez = p.at[(i + 3) % p.count] - az
+        let px = x - ax
+        let pz = z - az
+        if ex * pz - ez * px < 0.0 { inside = false }
+        let t = std.f64.max(0.0, std.f64.min(1.0, (px * ex + pz * ez) / (ex * ex + ez * ez)))
+        nearest = std.f64.min(nearest, std.f64.hypot(px - ex * t, pz - ez * t))
+        i += 2
+    }
+    if inside { 0.0 } else { nearest }
+}
+
+/// Distancia de un punto a lo más cercano de una pieza, 0 adentro. Para explosiones y para saber en qué se apoya algo.
+pub fn distance_to_piece(p: PlacedPiece, x: f64, y: f64, z: f64) -> f64 {
+    let turn = collider_turn(p)
+    let nearest = std.f64.INFINITY
+    for i in 0..shape_count(p.piece) {
+        let c = place_shape(shape_at(p.piece, i), p, turn)
+        nearest = std.f64.min(nearest, std.f64.hypot(flat_distance_to(c, x, z), std.f64.max(0.0, (y - c.y).abs() - c.hy)))
+    }
+    nearest
+}

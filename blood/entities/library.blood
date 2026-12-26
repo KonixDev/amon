@@ -1,0 +1,104 @@
+/// Los modelos: se piden cuando hacen falta, una vez cada uno, y los materiales que se llaman igual son uno solo.
+/// Espejo de `client/src/render/entities/library.ts`.
+namespace amon.entities
+
+@derive(Copy, Eq)
+pub enum Arrival { Loading, Here, Missing }
+
+priv struct Entry {
+    path: str
+    file: u32
+    taken: bool = false
+    loaded: amon.gfx.Loaded = amon.gfx.Loaded {}
+}
+
+pub struct Library {
+    entries: Vec<Entry> = []
+    /// Materiales de lo que no va en lotes. Uno compartido con un lote cambiaría de programa en cada cuadro.
+    looks: Vec<(str, u32)> = []
+}
+
+/// Las piezas comparten con las piezas, y las cajas de herramientas con las armas; lo escaneado (`m_…`) tiene su propia resolución.
+pub fn scope_of(path: str, name: str) -> str {
+    if path.contains("/build/") { return "build/$name" }
+    if name.starts_with("m_") && path.contains("/weapons/") { "weapons/$name" } else { "kit/$name" }
+}
+
+/// Lo pide si hace falta y devuelve su lugar.
+pub fn Library.want(mut l: Library, mut a: amon.gfx.Assets, path: str, options: amon.gfx.ModelOptions) -> u64 {
+    for i in 0..l.entries.len() { if l.entries[i].path == path { return i } }
+    l.entries.push(Entry { path: path.clone(), file: a.model(path, options) })
+    l.entries.len() - 1
+}
+/// Los que se juntan en lotes o se arman a mano: con la geometría en CPU.
+pub fn Library.want_kit(mut l: Library, mut a: amon.gfx.Assets, path: str) -> u64 { l.want(mut a, path, amon.gfx.ModelOptions { gpu: false, keep: true, shared: true }) }
+
+pub fn Library.arrival(mut l: Library, mut a: amon.gfx.Assets, i: u64) -> Arrival {
+    if l.entries[i].taken { return if l.entries[i].loaded.model.node("LOD0").is_some() { .Here } else { .Missing } }
+    match a.stage(l.entries[i].file) {
+        .Ready => {
+            l.entries[i].loaded = a.take(l.entries[i].file)
+            l.entries[i].taken = true
+            return l.arrival(mut a, i)
+        }
+        .Failed => {
+            l.entries[i].taken = true
+            return .Missing
+        }
+        _ => {}
+    }
+    .Loading
+}
+
+/// Con las animaciones y todo: el personaje.
+pub fn Library.take(mut l: Library, i: u64) -> amon.gfx.Loaded { std.mem.replace(mut l.entries[i].loaded, amon.gfx.Loaded {}) }
+
+/// Material de una primitiva; sin material, uno gris.
+pub fn look_of(one: amon.gfx.Loaded, p: amon.gfx.Primitive) -> amon.gfx.Material {
+    if p.material is .Some(k) && k < one.materials.len() { return one.materials[k].clone() }
+    amon.gfx.Material { name: "sin material" }
+}
+
+/// El nodo de un nivel; el que falta usa el anterior. La geometría viene en metros: los nodos de los niveles lejanos traen escala 0 y no se usa.
+pub fn lod_parts(m: amon.gfx.Model, lod: u64) -> Vec<amon.gfx.Part> {
+    let at = lod
+    loop {
+        if m.node("LOD$at") is .Some(node) {
+            let parts = m.parts(node)
+            if parts.len() > 0 { return parts }
+        }
+        if at == 0 { return [] }
+        at -= 1
+    }
+}
+
+/// Las mallas sueltas de un nivel, para la mano. `scoped` = comparte materiales con los demás.
+pub fn Library.parts(mut l: Library, mut r: amon.gfx.Renderer, i: u64, lod: u64, scoped: bool) -> Vec<ModelPart> needs { amon.web.Gl } {
+    let out: Vec<ModelPart> = []
+    let path = l.entries[i].path.clone()
+    let small = path.contains("/props/") && scoped
+    let box = amon.gfx.Box3 {}
+    for part in lod_parts(l.entries[i].loaded.model, lod) {
+        let p = l.entries[i].loaded.model.meshes[part.mesh].primitives[part.primitive].clone()
+        let g = l.entries[i].loaded.model.geometry(p)
+        let look = look_of(l.entries[i].loaded, p)
+        let b = g.bounds().0
+        box = box.expand(b.min).expand(b.max)
+        let cord = look.name == "string"
+        let name = look.name.clone()
+        let key: str = if scoped { scope_of(path, name) } else { "$path:$name" }
+        let material: u32 = 0
+        for k in 0..l.looks.len() { if l.looks[k].0 == key { material = l.looks[k].1 } }
+        if material == 0 {
+            look.vertex_colors = !scoped && g.color.len() > 0
+            material = r.material(weathered(look, .Kit))
+            l.looks.push((move key, material))
+        }
+        out.push(ModelPart { mesh: r.geometry(g, amon.gfx.TRIANGLES), material, place: amon.gfx.Mat4.identity(), cord })
+    }
+    if small && out.len() > 0 {
+        let place = miniature_place(box)
+        for k in 0..out.len() { out[k].place = place }
+    }
+    out
+}

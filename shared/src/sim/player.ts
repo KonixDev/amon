@@ -22,10 +22,21 @@ export const MAX_SLOPE = 1.19175
 /** Con más agua que esto sobre el fondo se nada; con menos se camina. */
 export const SWIM_DEPTH = 1.25
 
-const GROUND_ACCEL = 45
-const GROUND_FRICTION = 35
-const AIR_ACCEL = 8
-const WATER_ACCEL = 10
+/** Ponerse a caminar y doblar: 3,2 m/s en dos décimas. */
+const GROUND_ACCEL = 16
+/** De caminar a correr hay que tomar envión. */
+const RUN_ACCEL = 6
+const GROUND_FRICTION = 14
+const AIR_ACCEL = 3
+const WATER_ACCEL = 6
+/** Velocidad que cuesta cada metro que se sube por metro que se avanza. */
+const CLIMB_COST = 0.4
+/** El golpe al caer frena desde esta velocidad (m/s), y al sumar `LANDING_RANGE` se lleva `LANDING_LOSS`. */
+const LANDING_SPEED = 4
+const LANDING_RANGE = 12
+const LANDING_LOSS = 0.7
+/** Con más agua que esto ya cuesta avanzar. */
+const WADE_DEPTH = 0.1
 const MAX_FALL_SPEED = 55
 /** Tope horizontal: solo se alcanza resbalando. */
 const MAX_SLIDE_SPEED = 10
@@ -318,6 +329,13 @@ function slide(s: PlayerState): void {
     s.vy -= into * inv
     s.vz -= into * nz
   }
+  if (s.vy > 0) {
+    // El envión no alcanza para treparla: solo se va de costado o para abajo.
+    const up = (s.vx * gradX + s.vz * gradZ) / (gradX * gradX + gradZ * gradZ)
+    s.vx -= up * gradX
+    s.vz -= up * gradZ
+    s.vy = 0
+  }
   const speed = Math.sqrt(s.vx * s.vx + s.vz * s.vz)
   if (speed > MAX_SLIDE_SPEED) {
     const k = MAX_SLIDE_SPEED / speed
@@ -335,6 +353,22 @@ function approach(s: PlayerState, wishX: number, wishZ: number, maxChange: numbe
   const k = d <= maxChange ? 1 : maxChange / d
   s.vx += dx * k
   s.vz += dz * k
+}
+
+/** Con los pies en el suelo: arrancar y doblar es rápido; pasar de caminar a correr, no. */
+function drive(s: PlayerState, wishX: number, wishZ: number, dt: number): void {
+  const dx = wishX - s.vx
+  const dz = wishZ - s.vz
+  const d = Math.sqrt(dx * dx + dz * dz)
+  const wish = Math.sqrt(wishX * wishX + wishZ * wishZ)
+  let rate = GROUND_ACCEL
+  if (d > 0 && wish > 0) {
+    const along = (s.vx * wishX + s.vz * wishZ) / wish
+    const toward = (dx * wishX + dz * wishZ) / (wish * d)
+    if (toward < 0) rate = GROUND_FRICTION
+    else if (along > WALK_SPEED) rate += (RUN_ACCEL - GROUND_ACCEL) * toward * toward
+  }
+  approach(s, wishX, wishZ, rate * dt)
 }
 
 /**
@@ -369,18 +403,31 @@ export function stepPlayer(state: PlayerState, input: PlayerInput, dt: number, w
   s.running = !swimming && !s.crouching && ahead > 0 && (buttons & Button.Run) !== 0 && (buttons & Button.Aim) === 0
   let speed = swimming ? SWIM_SPEED : s.crouching ? CROUCH_SPEED : s.running ? RUN_SPEED : WALK_SPEED
   if (!swimming && level !== null) {
-    const wade = Math.min(1, (level - s.y - 0.4) / (SWIM_DEPTH - 0.4))
+    const wade = Math.min(1, (level - s.y - WADE_DEPTH) / (SWIM_DEPTH - WADE_DEPTH))
     if (wade > 0 && speed > SWIM_SPEED) speed += (SWIM_SPEED - speed) * wade
   }
   if (ahead !== 0 && side !== 0) speed *= Math.SQRT1_2
   const yaw = Math.fround(input.yaw)
   const sin = Math.sin(yaw)
   const cos = Math.cos(yaw)
-  const wishX = (cos * side - sin * ahead) * speed
-  const wishZ = (-sin * side - cos * ahead) * speed
+  let wishX = (cos * side - sin * ahead) * speed
+  let wishZ = (-sin * side - cos * ahead) * speed
+  if (wishing && s.grounded && !swimming && s.y < start + 0.1) {
+    // Cuesta arriba se avanza menos; sobre un piso construido no importa lo que haga el terreno.
+    slopeAt(world, s.x, s.z, start)
+    const climb = (gradX * wishX + gradZ * wishZ) / Math.sqrt(wishX * wishX + wishZ * wishZ)
+    if (climb > 0) {
+      const k = 1 - CLIMB_COST * Math.min(climb, MAX_SLOPE)
+      wishX *= k
+      wishZ *= k
+    }
+  }
 
   if (swimming) approach(s, wishX, wishZ, WATER_ACCEL * dt)
-  else if (s.grounded) approach(s, wishX, wishZ, (wishing ? GROUND_ACCEL : GROUND_FRICTION) * dt)
+  else if (s.grounded) {
+    if (wishing) drive(s, wishX, wishZ, dt)
+    else approach(s, 0, 0, GROUND_FRICTION * dt)
+  }
   else if (wishing) approach(s, wishX, wishZ, AIR_ACCEL * dt)
 
   if (swimming) s.grounded = false
@@ -463,6 +510,13 @@ export function stepPlayer(state: PlayerState, input: PlayerInput, dt: number, w
       s.y = support
       if (support === ground && slopeAt(world, s.x, s.z, ground) > MAX_SLOPE) slide(s)
       else {
+        // Las rodillas se comen el golpe: cuanto más alto, menos envión queda.
+        const hard = -s.vy - LANDING_SPEED
+        if (hard > 0) {
+          const k = 1 - LANDING_LOSS * Math.min(hard / LANDING_RANGE, 1)
+          s.vx *= k
+          s.vz *= k
+        }
         s.grounded = true
         s.vy = 0
       }

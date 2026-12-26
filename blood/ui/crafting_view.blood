@@ -1,0 +1,185 @@
+/// Pantalla de fabricación.
+namespace amon.ui
+
+/// Cuántas tandas se piden con lo elegido.
+priv fn craft_count(v: ViewState, s: UiState) -> u32 {
+    match v.amount {
+        .One => 1
+        .Five => 5
+        .Max => std.num.max(max_craft(s.inventory, v.picked), 1)
+    }
+}
+
+/// Buscar mira todo: el nombre alcanza para encontrarlo.
+priv fn is_shown(v: ViewState, wanted: str, item: u8) -> bool {
+    if !wanted.is_empty() { return plain(item_name(item)).contains(wanted) }
+    if v.group is .Some(group) { group_of(item) == group } else { true }
+}
+
+priv fn draw_crafting(mut d: Dom, v: ViewState, s: UiState, now: f64) {
+    let wanted = plain(v.search)
+    d.open_key("section", "crafting", 1)
+    d.zone()
+    d.open("header", "")
+    d.leaf("h2", "", CraftingText.TITLE)
+    d.open("input", "")
+    d.attr("type", "search")
+    d.value(v.search, 0)
+    d.attr("placeholder", CraftingText.SEARCH)
+    d.attr("aria-label", CraftingText.SEARCH)
+    d.attr("maxlength", "30")
+    d.on(On.INPUT, act(Act.SEARCH, 0))
+    d.close()
+    d.close()
+    d.open("nav", "")
+    for i in 0u32..=5 {
+        let group: Option<RecipeGroup> = if i == 0 { .None } else { .Some(RECIPE_GROUPS[i - 1]) }
+        open_button(mut d, "", 0, act(Act.GROUP, i))
+        d.pressed(wanted.is_empty() && group == v.group)
+        d.text(if group is .Some(of) { CraftingText.group(of) } else { CraftingText.ALL })
+        d.close()
+    }
+    d.close()
+    d.open("div", "recipes")
+    d.open("ul", "")
+    let picked: Option<amon.game.Recipe> = .None
+    let shown: u64 = 0
+    for recipe in all_recipes() {
+        if recipe.item == v.picked { picked = .Some(recipe.clone()) }
+        if !is_shown(v, wanted, recipe.item) { continue }
+        shown += 1
+        draw_recipe(mut d, v, s, recipe)
+    }
+    if shown == 0 { d.leaf("li", "none", CraftingText.NOTHING) }
+    d.close()
+    if picked is .Some(recipe) { draw_detail(mut d, v, s, recipe) }
+    d.close()
+    draw_queue(mut d, s.stash, now)
+    d.close()
+}
+
+priv fn draw_recipe(mut d: Dom, v: ViewState, s: UiState, recipe: amon.game.Recipe) {
+    let known = amon.game.knows_recipe(s.stash.learned, recipe.item)
+    d.open_key("li", "", recipe.item.to_u32())
+    open_button(mut d, if known { "" } else { "unknown" }, 0, act(Act.RECIPE, recipe.item.to_u32()))
+    d.pressed(recipe.item == v.picked)
+    item_icon(mut d, recipe.item)
+    d.leaf("span", "", item_name(recipe.item))
+    if !known {
+        d.open("b", "price")
+        d.text("${recipe.learn_cost}")
+        item_icon(mut d, amon.protocol.ItemId.SCRAP)
+        d.close()
+    } else {
+        let can = max_craft(s.inventory, recipe.item)
+        if can > 0 { d.leaf("b", "", "$can") }
+    }
+    d.close()
+    d.close()
+}
+
+priv fn draw_detail(mut d: Dom, v: ViewState, s: UiState, recipe: amon.game.Recipe) {
+    let item = recipe.item
+    let count = craft_count(v, s)
+    let known = amon.game.knows_recipe(s.stash.learned, item)
+    let materials = materials_for(s.inventory, item, count)
+    let near = s.stash.workbench >= recipe.workbench
+    let code = if known { craft_code(s.inventory, s.stash, item, count) } else { learn_code(s.inventory, s.stash, item) }
+    d.open_key("div", "detail", item.to_u32())
+    d.open("h3", "")
+    item_icon(mut d, item)
+    d.text(item_name(item))
+    d.close()
+    d.open_key("p", "", 1)
+    d.text(seconds_text(recipe.craft_ms * count.to_f64()))
+    if recipe.yields > 1 { d.text(" · ${CraftingText.yields(recipe.yields * count)}") }
+    d.close()
+    d.open_key("p", if recipe.workbench > 0 && !near { "lacks" } else { "" }, 2)
+    d.text(if recipe.workbench > 0 { CraftingText.bench(recipe.workbench, near) } else { CraftingText.NO_BENCH })
+    d.close()
+    d.open("table", "")
+    d.open("tbody", "")
+    for m in materials {
+        d.open_key("tr", if m.missing > 0 { "lacks" } else { "" }, m.item.to_u32())
+        d.open("td", "")
+        item_icon(mut d, m.item)
+        d.close()
+        d.open("td", "")
+        d.text(item_name(m.item))
+        if m.missing > 0 { d.leaf("small", "", CraftingText.lacks(m.missing)) }
+        d.close()
+        d.leaf("td", "", CraftingText.has(m.have, m.need))
+        d.close()
+    }
+    d.close()
+    d.close()
+    d.open("div", "make")
+    if known {
+        d.open("div", "amount")
+        d.attr("role", "group")
+        d.attr("aria-label", CraftingText.AMOUNT)
+        draw_amount(mut d, 0, v.amount == .One, "1")
+        draw_amount(mut d, 1, v.amount == .Five, "5")
+        draw_amount(mut d, 2, v.amount == .Max, CraftingText.MAX)
+        d.close()
+    }
+    open_button(mut d, "main", 0, act(Act.MAKE, 0))
+    d.flag("disabled", code != amon.protocol.ActionCode.OK)
+    d.text(if known { CraftingText.make(count) } else { CraftingText.learn(recipe.learn_cost) })
+    d.close()
+    d.open("p", "why")
+    d.attr("role", "status")
+    d.text(why_not(code, known, recipe.workbench, s.inventory, materials))
+    d.close()
+    d.close()
+    d.close()
+}
+
+priv fn draw_amount(mut d: Dom, which: u32, on: bool, text: str) {
+    open_button(mut d, "", 0, act(Act.AMOUNT, which))
+    d.pressed(on)
+    d.text(text)
+    d.close()
+}
+
+priv fn why_not(code: u8, known: bool, workbench: u8, inventory: Vec<amon.protocol.InventorySlot>, materials: Vec<Material>) -> str {
+    match code {
+        amon.protocol.ActionCode.OK => if known { "" } else { CraftingText.UNKNOWN }
+        amon.protocol.ActionCode.NEEDS_WORKBENCH => if known { CraftingText.needs_bench(workbench) } else { CraftingText.learn_far(workbench) }
+        amon.protocol.ActionCode.NO_RESOURCES => {
+            if !known { return CraftingText.no_scrap(amon.game.count_item(inventory, amon.protocol.ItemId.SCRAP)) }
+            let names: Vec<str> = []
+            for m in materials { if m.missing > 0 { names.push(item_name(m.item)) } }
+            CraftingText.missing(names)
+        }
+        _ => code_text(code)
+    }
+}
+
+/// Lo único que se mueve solo.
+priv fn draw_queue(mut d: Dom, stash: StashState, now: f64) {
+    d.open_key("div", "queue", 1)
+    d.leaf("h3", "", CraftingText.QUEUE)
+    if stash.queue.is_empty() { d.leaf("p", "", CraftingText.EMPTY) }
+    d.open("ol", "")
+    for i in 0..stash.queue.len() {
+        let job = stash.queue[i]
+        let name = item_name(job.item)
+        let cancel = CraftingText.cancel(name)
+        d.open("li", "")
+        d.attr("title", name)
+        d.open("div", "slot")
+        item_icon(mut d, job.item)
+        if job.count > 1 { d.leaf("b", "", "${job.count}") }
+        d.close()
+        d.leaf("span", "", seconds_text(job_left_ms(stash.queue, i, stash.queue_at, now)))
+        open_button(mut d, "", 0, act(Act.CANCEL_JOB, i.to_u32()))
+        d.attr("aria-label", cancel)
+        d.attr("title", cancel)
+        d.text("×")
+        d.close()
+        d.close()
+    }
+    d.close()
+    d.close()
+}

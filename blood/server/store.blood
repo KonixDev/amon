@@ -1,0 +1,462 @@
+/// Guardado en SQLite (WAL). Un solo proceso por base, una transacción por guardado y migraciones numeradas
+/// por `PRAGMA user_version`: se agregan al final y nunca se editan. El mismo archivo que `server/src/store.ts`.
+namespace amon.server
+
+/// Falló algo de la partida ya abierta: lo que se quiso guardar no se guardó.
+@derive(Eq)
+pub struct StoreError { pub message: str }
+
+/// Todo lo que hay en la partida al abrirla. Sin `world`, es nueva.
+pub struct Saved {
+    pub world: Option<SavedWorld> = .None
+    pub players: Vec<SavedPlayer> = []
+    pub pieces: Vec<SavedPiece> = []
+    pub bags: Vec<SavedBag> = []
+    pub resources: Vec<SavedResource> = []
+    /// Identidades expulsadas.
+    pub bans: Vec<str> = []
+}
+
+pub linear struct Store {
+    /// Una, o ninguna si después de una falla no se pudo volver a abrir.
+    priv db: Vec<bsqlite.Database>
+    priv dir: str
+    priv file: str
+}
+
+const MIGRATIONS: [str; 2] = [
+    """
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value REAL NOT NULL) WITHOUT ROWID;
+    CREATE TABLE players (
+      id INTEGER PRIMARY KEY, identity TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+      x REAL NOT NULL, y REAL NOT NULL, z REAL NOT NULL, yaw REAL NOT NULL,
+      hp INTEGER NOT NULL, dead INTEGER NOT NULL, selected INTEGER NOT NULL, inventory TEXT NOT NULL
+    );
+    CREATE TABLE pieces (
+      id INTEGER PRIMARY KEY, piece INTEGER NOT NULL, tier INTEGER NOT NULL,
+      x REAL NOT NULL, y REAL NOT NULL, z REAL NOT NULL, yaw REAL NOT NULL, hp INTEGER NOT NULL, owner INTEGER NOT NULL
+    );
+    CREATE TABLE bags (
+      id INTEGER PRIMARY KEY, name TEXT NOT NULL, x REAL NOT NULL, y REAL NOT NULL, z REAL NOT NULL,
+      expires_at REAL NOT NULL, inventory TEXT NOT NULL
+    );
+    CREATE TABLE resources (
+      id INTEGER PRIMARY KEY, kind INTEGER NOT NULL, x REAL NOT NULL, z REAL NOT NULL,
+      remaining INTEGER NOT NULL, respawn_at REAL NOT NULL
+    );
+    CREATE TABLE bans (identity TEXT PRIMARY KEY, name TEXT NOT NULL) WITHOUT ROWID;
+    """,
+    """
+    ALTER TABLE pieces ADD COLUMN state INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE pieces ADD COLUMN placed_at REAL NOT NULL DEFAULT 0;
+    ALTER TABLE pieces ADD COLUMN items TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE pieces ADD COLUMN extra TEXT NOT NULL DEFAULT '{}';
+    ALTER TABLE players ADD COLUMN blueprints TEXT NOT NULL DEFAULT '[]';
+    """,
+]
+
+// ───────────────────────────── abrir y cerrar ─────────────────────────────
+
+/// `dir` es la carpeta de la partida; si no existe, se crea.
+pub fn Store.open(dir: str, seed: u32, size: u32) -> Store needs { std.sys.Fs, std.sys.Stdio } fails { StartError } {
+    let file = std.path.join(dir, "world.sqlite")
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { kind, .. } => fail StartError { message: Texts.io("$dir (${kind.message()})") } }
+    let db = try { open_exclusive(file)? } catch { e => fail StartError { message: if e is .Busy { Texts.store_busy(dir) } else { Texts.store_failed(bsqlite.error_text(e)) } } }
+    errdefer bsqlite.Database.close(move db)
+    try {
+        migrate(mut db)?
+        check_params(mut db, seed, size)?
+    } catch {
+        StartError { message, exit_code } => fail StartError { message, exit_code }
+        e => fail StartError { message: Texts.store_failed(bsqlite.error_text(e)) }
+    }
+    let one: Vec<bsqlite.Database> = Vec.new_linear()
+    one.push_linear(move db)
+    Store { db: move one, dir: dir.clone(), file }
+}
+
+/// Exclusivo antes de WAL: otro servidor con la misma carpeta falla al abrir en vez de pisar la partida.
+priv fn open_exclusive(file: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(file)?
+    errdefer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA locking_mode = EXCLUSIVE")?
+    let _ = db.exec("PRAGMA journal_mode = WAL")?
+    // Se escribe cada 30 s: esperar al disco no cuesta nada y un corte de luz no pierde lo ya guardado.
+    let _ = db.exec("PRAGMA synchronous = FULL")?
+    db
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { db, dir: _, file: _ } = move s
+    db.drain_with { move d => bsqlite.Database.close(move d) }
+}
+
+priv fn migrate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error, StartError } {
+    let version = int_at(db.query("PRAGMA user_version")?, 0, 0)
+    if version > MIGRATIONS.len().to_i64() { fail StartError { message: Texts.STORE_NEWER } }
+    if version == MIGRATIONS.len().to_i64() { return }
+    db.transaction_immediate { mut tx =>
+        for i in version.to_u64()..MIGRATIONS.len() { let _ = tx.exec(MIGRATIONS[i])? }
+        let _ = tx.exec("PRAGMA user_version = ${MIGRATIONS.len()}")?
+    }?
+}
+
+priv fn check_params(mut db: bsqlite.Database, seed: u32, size: u32) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, StartError } {
+    let saved_seed = meta(mut db, "seed")?
+    let saved_size = meta(mut db, "size")?
+    if saved_seed is .Some(s) && (s != seed.to_f64() || saved_size != .Some(size.to_f64())) {
+        fail StartError { message: Texts.other_world(js_number(s), js_number(saved_size ?? 0.0), seed, size) }
+    }
+    let worldgen = meta(mut db, "worldgen")?
+    let changed = worldgen is .Some(w) && w != amon.config.WORLDGEN_VERSION.to_f64()
+    if changed { std.sys.Stdio.eprintln(Texts.WORLDGEN_CHANGED) }
+    db.transaction_immediate { mut tx =>
+        set_meta(mut tx, "seed", seed.to_f64())?
+        set_meta(mut tx, "size", size.to_f64())?
+        if changed {
+            let _ = tx.exec("DELETE FROM resources")?
+            // Las cajas y recicladores del mundo se vuelven a poner donde quedaron los sitios.
+            for piece in 0..=255u8 {
+                if amon.protocol.PieceKind.known(piece) && amon.game.piece_def(piece).group == .World {
+                    let _ = tx.exec_params("DELETE FROM pieces WHERE piece = ?", [.Int(piece.to_i64())])?
+                }
+            }
+        }
+        set_meta(mut tx, "worldgen", amon.config.WORLDGEN_VERSION.to_f64())?
+    }?
+}
+
+priv fn meta(mut db: bsqlite.Database, key: str) -> Option<f64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT value FROM meta WHERE key = ?", [bsqlite.OwnedVal.text(key)])?
+    if rows.is_empty() { .None } else { .Some(real_at(rows, 0, 0)) }
+}
+
+priv fn set_meta(mut db: bsqlite.Database, key: str, value: f64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT OR REPLACE INTO meta VALUES (?, ?)", [bsqlite.OwnedVal.text(key), .Real(value)])?
+}
+
+// ───────────────────────────── celdas ─────────────────────────────
+
+priv fn real_at(rows: bsqlite.RowSet, row: u64, column: u64) -> f64 {
+    let .Some(v) = rows.cell(row, column) else { return 0.0 }
+    match v { .Real(x) => x, .Int(n) => n.to_f64(), _ => 0.0 }
+}
+priv fn int_at(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 { real_at(rows, row, column).to_i64() }
+priv fn text_at(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
+    let .Some(v) = rows.cell(row, column) else { return "" }
+    v.as_str() ?? ""
+}
+
+/// Los ids y los números chicos vienen de una base que escribimos nosotros, pero el archivo lo puede tocar
+/// cualquiera: lo que no entra se recorta en vez de dar la vuelta.
+priv fn clamp_int(n: i64, max: i64) -> i64 { std.num.clamp(n, 0, max) }
+
+// ───────────────────────────── inventarios y extra, en el mismo JSON ─────────────────────────────
+
+/// Solo las casillas ocupadas: `[casilla, objeto, cantidad, extra]`.
+pub fn pack_inventory(inventory: Vec<amon.protocol.InventorySlot>) -> str {
+    let out: str = "["
+    for i in 0..inventory.len() {
+        let slot = inventory[i]
+        if slot.item == amon.protocol.ItemId.NONE { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push("[$i,${slot.item},${slot.count},${slot.extra}]")
+    }
+    out.push("]")
+    out
+}
+
+priv fn bad_json(e: std.json.Bad) -> StoreError { StoreError { message: Texts.store_failed(e.format()) } }
+
+/// Una fila `[casilla, objeto, cantidad, extra]`.
+priv fn slot_row(row: std.json.Value) -> Option<[f64; 4]> {
+    let out: [f64; 4] = [0.0; 4]
+    for i in 0u64..4 {
+        let .Some(v) = row.at_view(i) else { return .None }
+        out[i] = v.as_f64() ?? { return .None }
+    }
+    .Some(out)
+}
+
+/// Llena un inventario de `slots` casillas. `grows` = hace lugar para todo lo guardado (una bolsa puede tener más
+/// casillas que un jugador). Un objeto que esta versión no conoce se pierde: es mejor que no poder abrir la partida.
+pub fn unpack_inventory(text: str, slots: u64, grows: bool) -> Vec<amon.protocol.InventorySlot> fails { StoreError } {
+    let rows = try { std.json.Value.parse(text)? } catch { e => fail bad_json(e) }
+    let out: Vec<amon.protocol.InventorySlot> = Vec.filled(slots, amon.protocol.InventorySlot {})
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { break }
+        let .Some(cell) = slot_row(row) else { continue }
+        let slot = cell[0]
+        if !(slot >= 0.0 && slot < 65536.0) || slot.floor() != slot { continue }
+        let at = slot.to_u64()
+        if grows { while at >= out.len() { out.push(amon.protocol.InventorySlot {}) } }
+        let item = cell[1].to_u8()
+        if at >= out.len() || item.to_f64() != cell[1] || item == amon.protocol.ItemId.NONE || !amon.protocol.ItemId.known(item) { continue }
+        if !(cell[2] >= 1.0 && cell[2] <= amon.game.item_def(item).max_stack.to_f64()) { continue }
+        out[at] = amon.protocol.InventorySlot { item, count: cell[2].to_u16(), extra: cell[3].to_u16() }
+    }
+    out
+}
+
+pub fn pack_ids(ids: Vec<u8>) -> str {
+    let out: str = "["
+    for i in 0..ids.len() { out.push(if i == 0 { "${ids[i]}" } else { ",${ids[i]}" }) }
+    out.push("]")
+    out
+}
+
+/// En orden de `ItemId` y solo lo que hoy se fabrica.
+pub fn unpack_blueprints(text: str) -> Vec<u8> fails { StoreError } {
+    let ids = try { std.json.Value.parse(text)? } catch { e => fail bad_json(e) }
+    let out: Vec<u8> = []
+    for item in 0..=255u8 {
+        if !amon.protocol.ItemId.known(item) || amon.game.recipe_of(item) is .None { continue }
+        for i in 0..ids.len() {
+            if ids.at_view(i) is .Some(v) && v.as_f64() == .Some(item.to_f64()) { out.push(item); break }
+        }
+    }
+    out
+}
+
+priv fn extra_key(mut out: str, key: str) { out.push(if out.len() > 1 { ",\"$key\":" } else { "\"$key\":" }) }
+priv fn extra_num(mut out: str, key: str, value: Option<f64>) {
+    let .Some(v) = value else { return }
+    extra_key(mut out, key)
+    out.push(js_number(v))
+}
+priv fn extra_ids(mut out: str, key: str, value: Option<Vec<u32>>) {
+    let .Some(ids) = value else { return }
+    extra_key(mut out, key)
+    out.push("[")
+    for i in 0..ids.len() { out.push(if i == 0 { "${ids[i]}" } else { ",${ids[i]}" }) }
+    out.push("]")
+}
+priv fn wide(n: Option<u32>) -> Option<f64> { if n is .Some(v) { .Some(v.to_f64()) } else { .None } }
+
+pub fn pack_extra(e: PieceExtra) -> str {
+    let out: str = "{"
+    extra_num(mut out, "litAt", e.lit_at)
+    extra_num(mut out, "ranMs", e.ran_ms)
+    extra_num(mut out, "refillAt", e.refill_at)
+    extra_num(mut out, "spot", wide(e.spot))
+    extra_num(mut out, "damagedAt", e.damaged_at)
+    extra_ids(mut out, "authorized", e.authorized)
+    extra_num(mut out, "upkeepAt", e.upkeep_at)
+    if e.owed is .Some(owed) {
+        extra_key(mut out, "owed")
+        out.push("{")
+        for i in 0..owed.len() { out.push("${if i == 0 { "" } else { "," }}\"${owed[i].item}\":${js_number(owed[i].count)}") }
+        out.push("}")
+    }
+    if e.unpaid is .Some(unpaid) {
+        extra_key(mut out, "unpaid")
+        out.push(pack_ids(unpaid))
+    }
+    if e.code is .Some(code) {
+        extra_key(mut out, "code")
+        let quoted = std.bytes.Bytes.new()
+        std.json.push_str(mut quoted, code)
+        out.push(quoted.to_str() ?? "\"\"")
+    }
+    extra_ids(mut out, "remembered", e.remembered)
+    extra_num(mut out, "readyAt", e.ready_at)
+    extra_num(mut out, "detonateAt", e.detonate_at)
+    extra_num(mut out, "attachedTo", wide(e.attached_to))
+    extra_num(mut out, "decayAt", e.decay_at)
+    extra_num(mut out, "decay", e.decay)
+    out.push("}")
+    out
+}
+
+priv fn num_in(v: std.json.Value, key: str) -> Option<f64> { if v.get_view(key) is .Some(x) { x.as_f64() } else { .None } }
+priv fn u32_in(v: std.json.Value, key: str) -> Option<u32> { if num_in(v, key) is .Some(x) { .Some(x.to_u32()) } else { .None } }
+priv fn ids_in(v: std.json.Value, key: str) -> Option<Vec<u32>> {
+    let .Some(list) = v.get_view(key) else { return .None }
+    let out: Vec<u32> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) && x.as_f64() is .Some(n) { out.push(n.to_u32()) } }
+    .Some(out)
+}
+
+pub fn unpack_extra(text: str) -> PieceExtra fails { StoreError } {
+    let v = try { std.json.Value.parse(text)? } catch { e => fail bad_json(e) }
+    let owed: Option<Vec<amon.game.Amount>> = .None
+    if v.get_view("owed") is .Some(o) && o is .Object { keys, values } {
+        let all: Vec<amon.game.Amount> = []
+        for i in 0..keys.len() {
+            if values[i].as_f64() is .Some(count) { all.push(amon.game.Amount { item: std.num.parse_u8(keys[i]) ?? { continue }, count }) }
+        }
+        all.sort_by { a, b => a.item.cmp(b.item) }
+        owed = .Some(all)
+    }
+    let unpaid: Option<Vec<u8>> = .None
+    if ids_in(v, "unpaid") is .Some(ids) { unpaid = .Some([id.to_u8() for id in ids]) }
+    PieceExtra {
+        lit_at: num_in(v, "litAt"), ran_ms: num_in(v, "ranMs"), refill_at: num_in(v, "refillAt"), spot: u32_in(v, "spot"),
+        damaged_at: num_in(v, "damagedAt"), authorized: ids_in(v, "authorized"), upkeep_at: num_in(v, "upkeepAt"), owed, unpaid,
+        code: if v.get_view("code") is .Some(c) { c.as_str() } else { .None },
+        remembered: ids_in(v, "remembered"), ready_at: num_in(v, "readyAt"), detonate_at: num_in(v, "detonateAt"),
+        attached_to: u32_in(v, "attachedTo"), decay_at: num_in(v, "decayAt"), decay: num_in(v, "decay"),
+    }
+}
+
+// ───────────────────────────── leer ─────────────────────────────
+
+/// Todo lo guardado.
+pub fn Store.load(mut s: Store) -> Saved needs { std.sys.Fs } fails { StoreError } {
+    if s.db.is_empty_linear() { return Saved {} }
+    try { load_all(mut s.db[0])? } catch {
+        StoreError { message } => fail StoreError { message }
+        e => fail StoreError { message: Texts.store_failed(bsqlite.error_text(e)) }
+    }
+}
+
+priv fn load_all(mut db: bsqlite.Database) -> Saved needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let out = Saved {}
+    if meta(mut db, "nextId")? is .Some(next) {
+        out.world = .Some(SavedWorld { next_id: next.to_u32(), world_ms: meta(mut db, "worldMs")? ?? 0.0, day_time: meta(mut db, "dayTime")? ?? 0.0 })
+    }
+    let r = db.query("SELECT id, identity, name, x, y, z, yaw, hp, dead, selected, inventory, blueprints FROM players")?
+    for i in 0..r.len() {
+        out.players.push(SavedPlayer {
+            id: clamp_int(int_at(r, i, 0), 0xffffffff).to_u32(), identity: text_at(r, i, 1), name: text_at(r, i, 2),
+            x: real_at(r, i, 3), y: real_at(r, i, 4), z: real_at(r, i, 5), yaw: real_at(r, i, 6),
+            hp: clamp_int(int_at(r, i, 7), 0xffffffff).to_u32(), dead: int_at(r, i, 8) != 0, selected: clamp_int(int_at(r, i, 9), 255).to_u8(),
+            inventory: unpack_inventory(text_at(r, i, 10), amon.protocol.INVENTORY_SLOTS, false)?, blueprints: unpack_blueprints(text_at(r, i, 11))?,
+        })
+    }
+    r = db.query("SELECT id, piece, tier, x, y, z, yaw, hp, owner, state, placed_at, items, extra FROM pieces")?
+    for i in 0..r.len() {
+        let kind = clamp_int(int_at(r, i, 1), 255).to_u8()
+        let tier = clamp_int(int_at(r, i, 2), 255).to_u8()
+        if !amon.protocol.PieceKind.known(kind) || !amon.protocol.Tier.known(tier) { continue }
+        let slots = amon.game.container_slots(kind)
+        out.pieces.push(SavedPiece {
+            piece: amon.protocol.BuildPiece {
+                id: clamp_int(int_at(r, i, 0), 0xffffffff).to_u32(), piece: kind, tier,
+                pos: amon.protocol.Vec3 { x: real_at(r, i, 3), y: real_at(r, i, 4), z: real_at(r, i, 5) }, yaw: real_at(r, i, 6),
+                hp: clamp_int(int_at(r, i, 7), 65535).to_u16(), owner: clamp_int(int_at(r, i, 8), 0xffffffff).to_u32(), state: clamp_int(int_at(r, i, 9), 255).to_u8(),
+            }
+            placed_at: real_at(r, i, 10)
+            items: if slots == 0 { .None } else { .Some(unpack_inventory(text_at(r, i, 11), slots, false)?) }
+            extra: unpack_extra(text_at(r, i, 12))?
+        })
+    }
+    r = db.query("SELECT id, name, x, y, z, expires_at, inventory FROM bags")?
+    for i in 0..r.len() {
+        out.bags.push(SavedBag {
+            id: clamp_int(int_at(r, i, 0), 0xffffffff).to_u32(), name: text_at(r, i, 1), x: real_at(r, i, 2), y: real_at(r, i, 3), z: real_at(r, i, 4),
+            expires_at: real_at(r, i, 5), inventory: unpack_inventory(text_at(r, i, 6), amon.protocol.INVENTORY_SLOTS, true)?,
+        })
+    }
+    r = db.query("SELECT id, kind, x, z, remaining, respawn_at FROM resources")?
+    for i in 0..r.len() {
+        let kind = clamp_int(int_at(r, i, 1), 255).to_u8()
+        if kind.to_u64() >= amon.worldgen.PropKind.COUNT { continue }
+        out.resources.push(SavedResource {
+            resource_id: clamp_int(int_at(r, i, 0), 0xffffffff).to_u32(), kind, x: real_at(r, i, 2), z: real_at(r, i, 3),
+            remaining: clamp_int(int_at(r, i, 4), 0xffffffff).to_u32(), respawn_at: real_at(r, i, 5),
+        })
+    }
+    r = db.query("SELECT identity FROM bans")?
+    for i in 0..r.len() { out.bans.push(text_at(r, i, 0)) }
+    out
+}
+
+// ───────────────────────────── escribir ─────────────────────────────
+
+/// Todo o nada: si algo falla, la partida queda como estaba.
+pub fn Store.save(mut s: Store, c: Changes) needs { std.sys.Fs } fails { StoreError } {
+    try {
+        open_again(mut s)?
+        let _ = s.db[0].exec("BEGIN IMMEDIATE")?
+        save_all(mut s.db[0], c)?
+        let _ = s.db[0].exec("COMMIT")?
+    } catch { e => fail broken(mut s, e) }
+}
+
+pub fn Store.ban(mut s: Store, identity: str, name: str) needs { std.sys.Fs } fails { StoreError } {
+    try {
+        open_again(mut s)?
+        let _ = s.db[0].exec_params("INSERT OR REPLACE INTO bans VALUES (?, ?)", [bsqlite.OwnedVal.text(identity), bsqlite.OwnedVal.text(name)])?
+    } catch { e => fail broken(mut s, e) }
+}
+
+priv fn open_again(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if s.db.is_empty_linear() { s.db.push_linear(open_exclusive(s.file)?) }
+}
+
+/// Después de una falla la base puede no saber qué llegó al disco: se la cierra, que además deshace lo que haya
+/// a medias, y la próxima escritura la abre de nuevo.
+priv fn broken(mut s: Store, e: bsqlite.Error) -> StoreError needs { std.sys.Fs } {
+    while (try s.db.pop_linear()) is .Ok(db) { bsqlite.Database.close(move db) }
+    StoreError { message: bsqlite.error_text(e) }
+}
+
+priv fn save_all(mut db: bsqlite.Database, c: Changes) needs { std.sys.Fs } fails { bsqlite.Error } {
+    set_meta(mut db, "nextId", c.world.next_id.to_f64())?
+    set_meta(mut db, "worldMs", c.world.world_ms)?
+    set_meta(mut db, "dayTime", c.world.day_time)?
+    for p in c.players {
+        let _ = db.exec_params("INSERT OR REPLACE INTO players VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+            .Int(p.id.to_i64()), bsqlite.OwnedVal.text(p.identity), bsqlite.OwnedVal.text(p.name), .Real(p.x), .Real(p.y), .Real(p.z), .Real(p.yaw),
+            .Int(p.hp.to_i64()), .Int(if p.dead { 1 } else { 0 }), .Int(p.selected.to_i64()), bsqlite.OwnedVal.text(pack_inventory(p.inventory)), bsqlite.OwnedVal.text(pack_ids(p.blueprints)),
+        ])?
+    }
+    for p in c.pieces {
+        let b = p.piece
+        let items = if p.items is .Some(inventory) { pack_inventory(inventory) } else { "[]" }
+        let _ = db.exec_params("INSERT OR REPLACE INTO pieces VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+            .Int(b.id.to_i64()), .Int(b.piece.to_i64()), .Int(b.tier.to_i64()), .Real(b.pos.x), .Real(b.pos.y), .Real(b.pos.z), .Real(b.yaw),
+            .Int(b.hp.to_i64()), .Int(b.owner.to_i64()), .Int(b.state.to_i64()), .Real(p.placed_at), bsqlite.OwnedVal.text(items), bsqlite.OwnedVal.text(pack_extra(p.extra)),
+        ])?
+    }
+    for b in c.bags {
+        let _ = db.exec_params("INSERT OR REPLACE INTO bags VALUES (?, ?, ?, ?, ?, ?, ?)", [
+            .Int(b.id.to_i64()), bsqlite.OwnedVal.text(b.name), .Real(b.x), .Real(b.y), .Real(b.z), .Real(b.expires_at), bsqlite.OwnedVal.text(pack_inventory(b.inventory)),
+        ])?
+    }
+    for r in c.resources {
+        let _ = db.exec_params("INSERT OR REPLACE INTO resources VALUES (?, ?, ?, ?, ?, ?)", [
+            .Int(r.resource_id.to_i64()), .Int(r.kind.to_i64()), .Real(r.x), .Real(r.z), .Int(r.remaining.to_i64()), .Real(r.respawn_at),
+        ])?
+    }
+    for id in c.removed_pieces { let _ = db.exec_params("DELETE FROM pieces WHERE id = ?", [.Int(id.to_i64())])? }
+    for id in c.removed_bags { let _ = db.exec_params("DELETE FROM bags WHERE id = ?", [.Int(id.to_i64())])? }
+    for id in c.removed_resources { let _ = db.exec_params("DELETE FROM resources WHERE id = ?", [.Int(id.to_i64())])? }
+}
+
+// ───────────────────────────── copias ─────────────────────────────
+
+/// Copia entera y consistente en `backups/`; deja las `keep` más nuevas. Devuelve el archivo.
+/// Nadie más tiene la base abierta: con el WAL pasado al archivo principal, copiarlo alcanza.
+pub fn Store.backup(mut s: Store, when: std.time.Timestamp, keep: u64) -> str needs { std.sys.Fs } fails { StoreError } {
+    if s.db.is_empty_linear() { fail StoreError { message: Texts.SAVE_FAILED } }
+    let left = try {
+        let r = s.db[0].query("PRAGMA wal_checkpoint(TRUNCATE)")?
+        int_at(r, 0, 0)
+    } catch { e => fail StoreError { message: bsqlite.error_text(e) } }
+    if left != 0 { fail StoreError { message: bsqlite.error_text(.Busy) } }
+    let dir = std.path.join(s.dir, "backups")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let file = std.path.join(dir, "world-${std.time.format_civil(std.time.utc(when), "%Y%m%d-%H%M%S")}.sqlite")
+        let partial = "$file.tmp"
+        let _ = std.sys.Fs.copy_file(s.file, partial)?
+        let copy = std.sys.Fs.open(partial, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move copy)
+        std.sys.Fs.sync(copy, .Stable)?
+        std.sys.Fs.rename(partial, file)?
+        let copies: Vec<str> = []
+        for entry in std.sys.Fs.list(dir)? { if is_backup(entry.name) { copies.push(entry.name.clone()) } }
+        copies.sort()
+        for i in 0..copies.len() { if i + keep < copies.len() { std.sys.Fs.remove(std.path.join(dir, copies[i])) ?? () } }
+        file
+    } catch { std.sys.IoError { kind, path } => fail StoreError { message: "${kind.message()} $path" } }
+}
+
+/// `world-AAAAMMDD-HHMMSS.sqlite`.
+priv fn is_backup(name: str) -> bool {
+    if name.len() != 28 || !name.starts_with("world-") || !name.ends_with(".sqlite") { return false }
+    for i in 6u64..21 { if (name.byte(i) == '-') != (i == 14) || (i != 14 && (name.byte(i) < '0' || name.byte(i) > '9')) { return false } }
+    true
+}

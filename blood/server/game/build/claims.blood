@@ -1,0 +1,330 @@
+/// Armario de herramientas: zona reclamada, autorizados, consulta de `Claim`, mantenimiento y desgaste. Espejo de `claims.ts`.
+namespace amon.server
+
+/// Máximo de personas autorizadas en un mismo armario.
+pub const MAX_AUTHORIZED: u64 = 32
+/// Cada cuánto cobra un armario, en ms de mundo.
+pub const UPKEEP_HOUR_MS: f64 = 3600000.0
+/// Si el tiempo de mantenimiento se corre más de esto respecto de lo que descuenta el cliente, se manda `Claim`.
+const CLAIM_DRIFT_SEC: f64 = 60.0
+/// Tope de armarios cobrados y piezas revisadas por paso, para evitar picos.
+const MAX_CUPBOARDS_PER_TICK: u64 = 2
+const MAX_CUPBOARDS_SCANNED: u64 = 8
+const MAX_DECAY_PER_TICK: u64 = 64
+const DECAY_SWEEP_TICKS: u64 = 1800
+
+/// Dónde está un armario.
+@derive(Copy)
+priv struct CupboardSpot { id: u32, pos: amon.protocol.Vec3 }
+
+priv fn apart(a: amon.protocol.Vec3, b: amon.protocol.Vec3) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    let dz = a.z - b.z
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Ni lo del mundo ni los explosivos se mantienen o se desgastan.
+priv fn has_upkeep(piece: u8) -> bool { amon.game.piece_def(piece).group != .World && amon.game.explosive_def(piece).is_none() }
+
+priv fn cupboards_near(g: Core, at: amon.protocol.Vec3, radius: f64) -> Vec<amon.game.Cupboard> {
+    let ids: Vec<u32> = []
+    g.cupboard_grid.near(at.x, at.z, radius, mut ids)
+    let list: Vec<amon.game.Cupboard> = []
+    for id in ids {
+        let .Some(i) = g.pieces.at(id) else { continue }
+        list.push(amon.game.Cupboard { id, pos: g.pieces.rows[i].piece.pos, authorized: authorized_in(g, i) })
+    }
+    list
+}
+
+priv fn authorized_in(g: Core, i: u64) -> Vec<u32> {
+    if g.pieces.rows[i].extra.authorized is .Some(list) { list.clone() } else { [] }
+}
+
+/// De quién es un lugar y qué armario manda, usando el índice por cercanía.
+pub fn claim_state_at(g: Core, at: amon.protocol.Vec3, player: u32) -> amon.game.ClaimResult {
+    amon.game.claim_at(at, player, cupboards_near(g, at, amon.game.CLAIM_RADIUS))
+}
+
+/// ¿Puede poner un armario ahí? A menos de 50 m de otro, solo si está autorizado en él.
+priv fn can_place_cupboard_at(g: Core, at: amon.protocol.Vec3, player: u32) -> bool {
+    amon.game.can_place_cupboard(at, player, cupboards_near(g, at, amon.game.CUPBOARD_SPACING))
+}
+
+/// Deja en `spots` los armarios cercanos; `ids` es memoria de trabajo.
+priv fn spots_near(g: Core, at: amon.protocol.Vec3, radius: f64, mut ids: Vec<u32>, mut spots: Vec<CupboardSpot>) {
+    ids.clear()
+    spots.clear()
+    g.cupboard_grid.near(at.x, at.z, radius, mut ids)
+    for id in ids { if g.pieces.at(id) is .Some(i) { spots.push(CupboardSpot { id, pos: g.pieces.rows[i].piece.pos }) } }
+}
+
+/// Armario más cercano que cubre `at` (de quien sea); 0 si no hay. Desempate por menor id.
+priv fn nearest_spot(spots: Vec<CupboardSpot>, at: amon.protocol.Vec3) -> u32 {
+    let best: u32 = 0
+    let nearest = std.f64.INFINITY
+    for s in spots {
+        let d = apart(at, s.pos)
+        if !(d <= amon.game.CLAIM_RADIUS) { continue }
+        if best == 0 || d < nearest - 1e-9 || ((d - nearest).abs() <= 1e-9 && s.id < best) {
+            best = s.id
+            nearest = d
+        }
+    }
+    best
+}
+
+/// Cambió algo que un armario paga: hay que volver a sumar. Vale también con la pieza recién sacada.
+pub fn invalidate_upkeep(mut g: Core, piece: amon.protocol.BuildPiece) {
+    if !has_upkeep(piece.piece) { return }
+    let is_cupboard = piece.piece == amon.protocol.PieceKind.TOOL_CUPBOARD
+    let ids: Vec<u32> = []
+    g.cupboard_grid.near(piece.pos.x, piece.pos.z, if is_cupboard { amon.game.CUPBOARD_SPACING } else { amon.game.CLAIM_RADIUS }, mut ids)
+    for id in ids { let _ = g.upkeep_cache.remove(id) }
+    if is_cupboard { let _ = g.upkeep_cache.remove(piece.id) }
+}
+
+/// Costo por hora de todas las piezas cuya cobertura corresponde a este armario.
+priv fn cupboard_cost(mut g: Core, cupboard: u32) -> Vec<amon.game.Amount> {
+    if g.upkeep_cache.lookup(cupboard) is .Some(cached) { return cached }
+    let .Some(c) = g.pieces.at(cupboard) else { return [] }
+    let center = g.pieces.rows[c].piece.pos
+    let ids: Vec<u32> = []
+    let spots: Vec<CupboardSpot> = []
+    // Todo armario que pueda ganarle una pieza está a dos radios o menos.
+    spots_near(g, center, amon.game.CLAIM_RADIUS * 2.0, mut ids, mut spots)
+    ids.clear()
+    g.piece_grid.near(center.x, center.z, amon.game.CLAIM_RADIUS, mut ids)
+    let covered: Vec<amon.game.Built> = []
+    for id in ids {
+        let .Some(i) = g.pieces.at(id) else { continue }
+        let p = g.pieces.rows[i].piece
+        if !has_upkeep(p.piece) || apart(p.pos, center) > amon.game.CLAIM_RADIUS { continue }
+        if nearest_spot(spots, p.pos) == cupboard { covered.push(amon.game.Built { piece: p.piece, tier: p.tier }) }
+    }
+    let per_hour = amon.game.upkeep_per_hour(covered)
+    g.upkeep_cache.insert(cupboard, per_hour.clone())
+    per_hour
+}
+
+pub fn authorize(mut g: Core, player: u32, piece: u32) -> u8 {
+    let .Some(i) = g.pieces.at(piece) else { return amon.protocol.ActionCode.INVALID }
+    if g.pieces.rows[i].piece.piece != amon.protocol.PieceKind.TOOL_CUPBOARD { return amon.protocol.ActionCode.INVALID }
+    if is_locked_for(g.pieces.rows[i], player) { return amon.protocol.ActionCode.LOCKED }
+    let list = authorized_in(g, i)
+    if list.contains(player) { return amon.protocol.ActionCode.OK }
+    if list.len() >= MAX_AUTHORIZED { return amon.protocol.ActionCode.NO_SPACE }
+    list.push(player)
+    g.pieces.rows[i].extra.authorized = .Some(move list)
+    g.dirty_pieces.change(piece)
+    sync_claim(mut g, player)
+    amon.protocol.ActionCode.OK
+}
+
+pub fn clear_authorized(mut g: Core, player: u32, piece: u32) -> u8 {
+    let .Some(i) = g.pieces.at(piece) else { return amon.protocol.ActionCode.INVALID }
+    if g.pieces.rows[i].piece.piece != amon.protocol.PieceKind.TOOL_CUPBOARD { return amon.protocol.ActionCode.INVALID }
+    if is_locked_for(g.pieces.rows[i], player) { return amon.protocol.ActionCode.LOCKED }
+    if !authorized_in(g, i).contains(player) { return amon.protocol.ActionCode.NOT_AUTHORIZED }
+    g.pieces.rows[i].extra.authorized = .Some([player])
+    g.dirty_pieces.change(piece)
+    sync_all_claims(mut g)
+    amon.protocol.ActionCode.OK
+}
+
+@derive(Copy)
+priv struct ClaimNow { state: u8, upkeep_sec: f64 }
+
+priv fn current_claim(mut g: Core, who: u64) -> ClaimNow {
+    let s = g.players.rows[who].state
+    let id = g.players.rows[who].id
+    let claim = claim_state_at(g, amon.protocol.Vec3 { x: s.x, y: s.y, z: s.z }, id)
+    if claim.state != amon.protocol.ClaimState.OWN { return ClaimNow { state: claim.state, upkeep_sec: 0.0 } }
+    let per_hour = cupboard_cost(mut g, claim.cupboard)
+    let .Some(i) = g.pieces.at(claim.cupboard) else { return ClaimNow { state: claim.state, upkeep_sec: 0.0 } }
+    let sec = if g.pieces.rows[i].items is .Some(stock) { amon.game.upkeep_seconds(stock, per_hour) } else { 0.0 }
+    // Un u32 en el mensaje: se corta igual que al mandarlo.
+    ClaimNow { state: claim.state, upkeep_sec: std.f64.min(sec, 4294967295.0) }
+}
+
+/// Revisa si hace falta mandar `Claim` a `player`: cambió el estado o el tiempo se corrió más de un minuto.
+pub fn sync_claim(mut g: Core, player: u32) {
+    let .Some(who) = g.players.at(player) else { return }
+    let now = current_claim(mut g, who)
+    let told = g.players.rows[who].claim_state
+    if told == 255 || now.state != told {
+        g.notify(player, Notice.CLAIM)
+        return
+    }
+    if now.state != amon.protocol.ClaimState.OWN { return }
+    let elapsed = std.f64.max(0.0, (g.world_ms - g.players.rows[who].claim_sent_at) / 1000.0)
+    let expected = std.f64.max(0.0, g.players.rows[who].claim_upkeep_sec - elapsed)
+    if (now.upkeep_sec - expected).abs() > CLAIM_DRIFT_SEC { g.notify(player, Notice.CLAIM) }
+}
+
+pub fn sync_all_claims(mut g: Core) {
+    for i in 0..g.players.rows.len() {
+        let id = g.players.rows[i].id
+        sync_claim(mut g, id)
+    }
+}
+
+/// Arma el mensaje `Claim` y guarda lo último que se le avisó al cliente.
+pub fn claim_message(mut g: Core, player: u32) -> amon.protocol.ServerMessage {
+    let .Some(who) = g.players.at(player) else { return .Claim { state: amon.protocol.ClaimState.NONE, upkeep_sec: 0 } }
+    let now = current_claim(mut g, who)
+    g.players.rows[who].claim_state = now.state
+    g.players.rows[who].claim_upkeep_sec = now.upkeep_sec
+    g.players.rows[who].claim_sent_at = g.world_ms
+    .Claim { state: now.state, upkeep_sec: now.upkeep_sec.to_u32() }
+}
+
+/// Lo que cubre un lugar arranca a desgastarse desde ahora; con `unpaid`, solo lo que se mantiene con eso.
+priv fn restart_decay(mut g: Core, at: amon.protocol.Vec3, unpaid: Option<Vec<u8>>) {
+    let ids: Vec<u32> = []
+    g.piece_grid.near(at.x, at.z, amon.game.CLAIM_RADIUS, mut ids)
+    for id in ids {
+        let .Some(i) = g.pieces.at(id) else { continue }
+        let p = g.pieces.rows[i].piece
+        if !has_upkeep(p.piece) || apart(p.pos, at) > amon.game.CLAIM_RADIUS { continue }
+        if unpaid is .Some(items) && amon.game.is_kept(p.piece, p.tier, items) { continue }
+        g.pieces.rows[i].extra.decay_at = .Some(g.world_ms)
+        g.dirty_pieces.change(id)
+    }
+}
+
+/// Al sacarse un armario, las piezas que cubría arrancan a desgastarse desde ahora, no retroactivamente.
+pub fn reset_decay_around(mut g: Core, at: amon.protocol.Vec3) {
+    if g.rules.upkeep { restart_decay(mut g, at, .None) }
+}
+
+priv fn owed_of(list: Vec<amon.game.Amount>, item: u8) -> f64 {
+    for a in list { if a.item == item { return a.count } }
+    0.0
+}
+
+/// Al cambiar el contenido de un armario con materiales impagos, cobra en el momento la hora de los que
+/// estaban en `unpaid` y ahora alcanzan (al menos 1 unidad para que meter y sacar no regale protección).
+/// No vuelve a cobrar lo ya pago ni mueve `upkeep_at`.
+pub fn settle_unpaid_upkeep(mut g: Core, cupboard: u32) {
+    if !g.rules.upkeep { return }
+    let .Some(i) = g.pieces.at(cupboard) else { return }
+    let .Some(before) = g.pieces.rows[i].extra.unpaid.clone() else { return }
+    if before.is_empty() { return }
+    let per_hour = cupboard_cost(mut g, cupboard)
+    let owed = g.pieces.rows[i].extra.owed.clone() ?? []
+    let still: Vec<u8> = []
+    let changed = false
+    let taken = false
+    let has_items = g.pieces.rows[i].items.is_some()
+    let stock = std.mem.replace(mut g.pieces.rows[i].items, .None) ?? []
+    for item in before {
+        let count = owed_of(per_hour, item)
+        if !(count > 0.0) {
+            changed = true
+            continue
+        }
+        let due = owed_of(owed, item) + count
+        let units = std.f64.max(1.0, (due + 1e-6).floor())
+        if !amon.game.take_item(mut stock, item, units.to_u32()) {
+            still.push(item)
+            continue
+        }
+        set_owed(mut owed, item, std.f64.max(0.0, due - units))
+        changed = true
+        taken = true
+    }
+    if has_items { g.pieces.rows[i].items = .Some(move stock) }
+    if !changed { return }
+    g.pieces.rows[i].extra.owed = .Some(move owed)
+    g.pieces.rows[i].extra.unpaid = .Some(move still)
+    if taken { g.items_changed(cupboard) }
+    g.dirty_pieces.change(cupboard)
+}
+
+/// En orden de `ItemId`, como los arma `pay_upkeep`.
+priv fn set_owed(mut list: Vec<amon.game.Amount>, item: u8, count: f64) {
+    for k in 0..list.len() { if list[k].item == item { list[k].count = count; return } }
+    list.push(amon.game.Amount { item, count })
+    list.sort_by { a, b => a.item.cmp(b.item) }
+}
+
+/// Cobra mantenimiento por hora a los armarios vencidos y desgasta piezas repartido entre pasos.
+pub fn step_upkeep(mut g: Core) {
+    if !g.rules.upkeep { return }
+    bill_cupboards(mut g)
+    step_decay(mut g)
+}
+
+priv fn bill_cupboards(mut g: Core) {
+    let total = g.cupboards.len()
+    let billed: u64 = 0
+    for _scanned in 0..std.num.min(total, MAX_CUPBOARDS_SCANNED) {
+        if billed >= MAX_CUPBOARDS_PER_TICK { return }
+        if g.cupboard_cursor >= g.cupboards.len() { g.cupboard_cursor = 0 }
+        let id = g.cupboards.items_view()[g.cupboard_cursor]
+        g.cupboard_cursor += 1
+        let .Some(i) = g.pieces.at(id) else { continue }
+        let .Some(due_at) = g.pieces.rows[i].extra.upkeep_at else { continue }
+        if g.world_ms < due_at { continue }
+        let per_hour = cupboard_cost(mut g, id)
+        let owed = g.pieces.rows[i].extra.owed.clone() ?? []
+        let before = g.pieces.rows[i].extra.unpaid.clone() ?? []
+        let has_items = g.pieces.rows[i].items.is_some()
+        let stock = std.mem.replace(mut g.pieces.rows[i].items, .None) ?? []
+        let unpaid = amon.game.pay_upkeep(mut stock, per_hour, mut owed)
+        if has_items { g.pieces.rows[i].items = .Some(move stock) }
+        let newly: Vec<u8> = []
+        for item in unpaid { if !before.contains(item) { newly.push(item) } }
+        if !newly.is_empty() { restart_decay(mut g, g.pieces.rows[i].piece.pos, .Some(move newly)) }
+        g.pieces.rows[i].extra.upkeep_at = .Some(due_at + UPKEEP_HOUR_MS)
+        g.pieces.rows[i].extra.owed = .Some(move owed)
+        g.pieces.rows[i].extra.unpaid = .Some(move unpaid)
+        g.items_changed(id)
+        g.dirty_pieces.change(id)
+        billed += 1
+    }
+}
+
+/// ¿La cubre un armario que tiene con qué mantenerla?
+priv fn is_maintained(g: Core, p: amon.protocol.BuildPiece, cupboard: u32) -> bool {
+    let .Some(c) = g.pieces.at(cupboard) else { return false }
+    if g.pieces.rows[c].extra.unpaid is .Some(unpaid) { amon.game.is_kept(p.piece, p.tier, unpaid) } else { true }
+}
+
+priv fn step_decay(mut g: Core) {
+    let total = g.pieces.len()
+    if total == 0 { return }
+    let ids: Vec<u32> = []
+    let spots: Vec<CupboardSpot> = []
+    for _i in 0..std.num.min(MAX_DECAY_PER_TICK, (total + DECAY_SWEEP_TICKS - 1) / DECAY_SWEEP_TICKS) {
+        if g.pieces.rows.is_empty() { return }
+        if g.decay_cursor >= g.pieces.rows.len() { g.decay_cursor = 0 }
+        let i = g.decay_cursor
+        g.decay_cursor += 1
+        let p = g.pieces.rows[i].piece
+        if !has_upkeep(p.piece) { continue }
+        spots_near(g, p.pos, amon.game.CLAIM_RADIUS, mut ids, mut spots)
+        if is_maintained(g, p, nearest_spot(spots, p.pos)) {
+            g.pieces.rows[i].extra.decay_at = .Some(g.world_ms)
+            continue
+        }
+        let elapsed = g.world_ms - (g.pieces.rows[i].extra.decay_at ?? g.world_ms)
+        if !(elapsed > 0.0) { continue }
+        let loss = (g.pieces.rows[i].extra.decay ?? 0.0) + amon.game.decay_damage(p.piece, p.tier, elapsed)
+        let whole = loss.floor()
+        g.pieces.rows[i].extra.decay_at = .Some(g.world_ms)
+        g.pieces.rows[i].extra.decay = .Some(loss - whole)
+        if !(whole > 0.0) { continue }
+        if whole >= p.hp.to_f64() {
+            g.pieces.rows[i].piece.hp = 0
+            g.remove_piece(p.id)
+            // En su lugar quedó otra: le toca ahora.
+            g.decay_cursor = i
+        } else {
+            g.pieces.rows[i].piece.hp = p.hp - whole.to_u16()
+            g.update_piece(p.id)
+        }
+    }
+}

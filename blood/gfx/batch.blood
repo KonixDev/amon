@@ -1,0 +1,217 @@
+/// Lotes: muchas formas distintas que comparten material, cada copia en su lugar, en una sola llamada por pasada
+/// (`multi_draw`). Es lo que hacía `BatchedMesh` con las piezas. Cada copia se recorta sola contra cada pasada.
+namespace amon.gfx
+
+/// Posición y normal en f32, uv en f32 y color en u16.
+const BATCH_STRIDE: u64 = 40
+/// Matrices por fila de su textura.
+const BATCH_ACROSS: u64 = 64
+/// Números de copia por fila de la suya.
+const BATCH_IDS_ACROSS: u64 = 256
+
+@derive(Copy)
+priv struct BatchShape { first: u32 = 0, count: u32 = 0, sphere: Sphere = Sphere {} }
+
+@derive(Copy)
+priv struct BatchCopy { shape: u32 = 0, shown: bool = false, alive: bool = false, sphere: Sphere = Sphere {}, matrix: Mat4 = Mat4 { m: IDENTITY } }
+
+@derive(std.Default)
+pub struct Batch {
+    priv bare: bool = false
+    priv vao: u32 = 0
+    priv vertex_buffer: u32 = 0
+    priv index_buffer: u32 = 0
+    priv vertices: Vec<u8> = []
+    priv indices: Vec<u32> = []
+    priv shapes: Vec<BatchShape> = []
+    priv copies: Vec<BatchCopy> = []
+    priv free: Vec<u32> = []
+    priv alive: u32 = 0
+    priv matrices: Vec<f32> = []
+    priv matrix_texture: u32 = 0
+    /// Filas de `matrices` que faltan subir: desde y hasta (sin incluir).
+    priv dirty_from: u64 = 0
+    priv dirty_to: u64 = 0
+    priv shapes_dirty: bool = false
+    /// Una por pasada: pisar la que otra pasada acaba de usar haría esperar a la GPU.
+    /// Una para la cámara y una por cascada (`MAX_CASCADES` + 1).
+    priv id_textures: [u32; 5] = [0; 5]
+    priv id_rows: u64 = 0
+    priv ids: Vec<u32> = []
+    priv counts: Vec<i32> = []
+    priv offsets: Vec<i32> = []
+}
+
+/// Un lote vacío. `bare` = solo posición: alcanza para la sombra.
+pub fn Renderer.batch(mut r: Renderer, bare: bool) -> u32 {
+    r.batches.push(Batch { bare })
+    (r.batches.len() - 1).to_u32()
+}
+
+priv fn unit16(v: f32) -> u16 { (v.to_f64().max(0.0).min(1.0) * 65535.0 + 0.5).floor().to_u16() }
+
+/// Suma una forma y devuelve su número. Lo que le falte queda en cero, y el color, en blanco.
+pub fn Renderer.batch_shape(mut r: Renderer, batch: u32, g: Geometry) -> u32 {
+    let b = std.mem.take(mut r.batches[batch])
+    let stride = if b.bare { 12u64 } else { BATCH_STRIDE }
+    let base = (b.vertices.len() / stride).to_u32()
+    for i in 0..g.count() {
+        for k in 0..3 { b.vertices.push_u32_le(g.position[i * 3 + k].to_bits()) }
+        if b.bare { continue }
+        for k in 0..3 { b.vertices.push_u32_le(if g.normal.len() > 0 { g.normal[i * 3 + k].to_bits() } else { 0 }) }
+        for k in 0..2 { b.vertices.push_u32_le(if g.uv.len() > 0 { g.uv[i * 2 + k].to_bits() } else { 0 }) }
+        for k in 0..4 { b.vertices.push_u16_le(if g.color.len() > 0 { unit16(g.color[i * 4 + k]) } else { 65535 }) }
+    }
+    let first = (b.indices.len() * 4).to_u32()
+    for i in g.index { b.indices.push(base + i) }
+    b.shapes.push(BatchShape { first, count: g.index.len().to_u32(), sphere: g.bounds().1 })
+    b.shapes_dirty = true
+    let id = (b.shapes.len() - 1).to_u32()
+    r.batches[batch] = b
+    id
+}
+
+/// Pone una copia y devuelve su número.
+pub fn Renderer.batch_add(mut r: Renderer, batch: u32, shape: u32, matrix: Mat4) -> u32 {
+    let id = r.batches[batch].free.pop() ?? r.batches[batch].copies.len().to_u32()
+    if id.to_u64() == r.batches[batch].copies.len() {
+        r.batches[batch].copies.push(BatchCopy {})
+        for _ in 0..16 { r.batches[batch].matrices.push(0.0) }
+    }
+    r.batches[batch].alive += 1
+    r.batches[batch].copies[id] = BatchCopy { shape, shown: true, alive: true }
+    r.batch_move(batch, id, matrix)
+    id
+}
+
+pub fn Renderer.batch_move(mut r: Renderer, batch: u32, id: u32, matrix: Mat4) {
+    matrix.write(mut r.batches[batch].matrices, id.to_u64() * 16)
+    let shape = r.batches[batch].copies[id].shape
+    r.batches[batch].copies[id].matrix = matrix
+    r.batches[batch].copies[id].sphere = r.batches[batch].shapes[shape].sphere.transform(matrix)
+    let row = id.to_u64() / BATCH_ACROSS
+    if r.batches[batch].dirty_from == r.batches[batch].dirty_to {
+        r.batches[batch].dirty_from = row
+        r.batches[batch].dirty_to = row + 1
+        return
+    }
+    r.batches[batch].dirty_from = std.num.min(r.batches[batch].dirty_from, row)
+    r.batches[batch].dirty_to = std.num.max(r.batches[batch].dirty_to, row + 1)
+}
+
+/// Cambia la forma de una copia (otro nivel de detalle); `None` la esconde.
+pub fn Renderer.batch_show(mut r: Renderer, batch: u32, id: u32, shape: Option<u32>) {
+    let .Some(s) = shape else {
+        r.batches[batch].copies[id].shown = false
+        return
+    }
+    r.batches[batch].copies[id].shown = true
+    if r.batches[batch].copies[id].shape == s { return }
+    r.batches[batch].copies[id].shape = s
+    r.batches[batch].copies[id].sphere = r.batches[batch].shapes[s].sphere.transform(r.batches[batch].copies[id].matrix)
+}
+
+pub fn Renderer.batch_remove(mut r: Renderer, batch: u32, id: u32) {
+    if !r.batches[batch].copies[id].alive { return }
+    r.batches[batch].copies[id] = BatchCopy {}
+    r.batches[batch].alive -= 1
+    r.batches[batch].free.push(id)
+}
+
+pub fn Renderer.batch_count(r: Renderer, batch: u32) -> u32 { r.batches[batch].alive }
+
+/// Sube lo que cambió desde la última vez.
+priv fn sync_batch(mut r: Renderer, batch: u32) needs { amon.web.Gl } {
+    if r.batches[batch].shapes_dirty {
+        r.batches[batch].shapes_dirty = false
+        let vertices = std.mem.take(mut r.batches[batch].vertices)
+        let indices = std.mem.take(mut r.batches[batch].indices)
+        if r.batches[batch].vao == 0 {
+            let vertex_buffer = r.vertex_space(16)
+            let index_buffer = r.index_space(16)
+            let vao = amon.web.Gl.vao_new()
+            use_vao(mut r, vao)
+            amon.web.Gl.bind_buffer(ARRAY_BUFFER, r.buffers[vertex_buffer].gl)
+            if r.batches[batch].bare {
+                amon.web.Gl.attribute(0, 3, FLOAT, false, 12, 0, 0)
+            } else {
+                let stride = BATCH_STRIDE.to_u32()
+                amon.web.Gl.attribute(0, 3, FLOAT, false, stride, 0, 0)
+                amon.web.Gl.attribute(1, 3, FLOAT, false, stride, 12, 0)
+                amon.web.Gl.attribute(2, 2, FLOAT, false, stride, 24, 0)
+                amon.web.Gl.attribute(3, 4, UNSIGNED_SHORT, true, stride, 32, 0)
+            }
+            amon.web.Gl.bind_buffer(ELEMENT_ARRAY_BUFFER, r.buffers[index_buffer].gl)
+            r.batches[batch].vao = vao
+            r.batches[batch].vertex_buffer = vertex_buffer
+            r.batches[batch].index_buffer = index_buffer
+        }
+        // Una familia de piezas llega de a poco: se reserva de más para no reservar en cada una.
+        let vb = r.batches[batch].vertex_buffer
+        let ib = r.batches[batch].index_buffer
+        if r.buffers[vb].bytes.to_u64() < vertices.len() { r.resize_buffer(vb, (vertices.len() * 2).to_u32()) }
+        if r.buffers[ib].bytes.to_u64() < indices.len() * 4 { r.resize_buffer(ib, (indices.len() * 8).to_u32()) }
+        r.write(vb, 0, vertices)
+        r.write_u32(ib, 0, indices)
+        r.batches[batch].vertices = vertices
+        r.batches[batch].indices = indices
+    }
+    let copies = r.batches[batch].copies.len()
+    let texture = r.batches[batch].matrix_texture
+    let rows = r.textures[texture].spec.height.to_u64()
+    if texture == 0 || copies > rows * BATCH_ACROSS {
+        let want = std.num.max((copies * 2 + BATCH_ACROSS - 1) / BATCH_ACROSS, 4)
+        r.free_texture(texture)
+        texture = r.texture(TextureSpec { width: (BATCH_ACROSS * 4).to_u32(), height: want.to_u32(), format: .Rgba32f, linear: false })
+        r.batches[batch].matrix_texture = texture
+        while r.batches[batch].matrices.len() < want * BATCH_ACROSS * 16 { r.batches[batch].matrices.push(0.0) }
+        r.batches[batch].dirty_from = 0
+        r.batches[batch].dirty_to = (copies + BATCH_ACROSS - 1) / BATCH_ACROSS
+    }
+    let from = r.batches[batch].dirty_from
+    let to = r.batches[batch].dirty_to
+    if from < to {
+        bind_to_write(mut r, UNIT_BATCH, texture)
+        amon.web.Gl.texture_write_f32(TEXTURE_2D, 0, from.to_u32(), 0, (BATCH_ACROSS * 4).to_u32(), (to - from).to_u32(), 0x1908, r.batches[batch].matrices.view_of()[from * BATCH_ACROSS * 16..])
+        r.batches[batch].dirty_from = 0
+        r.batches[batch].dirty_to = 0
+    }
+    let id_rows = (copies + BATCH_IDS_ACROSS - 1) / BATCH_IDS_ACROSS
+    if id_rows > r.batches[batch].id_rows {
+        id_rows *= 2
+        for i in 0..r.batches[batch].id_textures.len() {
+            r.free_texture(r.batches[batch].id_textures[i])
+            r.batches[batch].id_textures[i] = r.texture(TextureSpec { width: BATCH_IDS_ACROSS.to_u32(), height: id_rows.to_u32(), format: .R32ui, linear: false })
+        }
+        r.batches[batch].id_rows = id_rows
+    }
+}
+
+/// Recorta, arma la lista y dibuja. `slot` como en `run`.
+priv fn run_batch(mut r: Renderer, batch: u32, slot: u64, draw_id: i32) needs { amon.web.Gl } {
+    if r.batches[batch].alive == 0 { return }
+    sync_batch(mut r, batch)
+    let frustum = if slot == 0 { r.frustum } else { r.cascades[slot - 1].frustum }
+    r.batches[batch].ids.clear()
+    r.batches[batch].counts.clear()
+    r.batches[batch].offsets.clear()
+    for i in 0..r.batches[batch].copies.len() {
+        if !r.batches[batch].copies[i].shown || !frustum.sphere(r.batches[batch].copies[i].sphere) { continue }
+        let shape = r.batches[batch].shapes[r.batches[batch].copies[i].shape]
+        r.batches[batch].ids.push(i.to_u32())
+        r.batches[batch].counts.push(shape.count.to_i32())
+        r.batches[batch].offsets.push(shape.first.to_i32())
+        r.triangles += (shape.count / 3).to_u64()
+    }
+    let count = r.batches[batch].ids.len()
+    if count == 0 { return }
+    // La fila va entera: se completa.
+    while r.batches[batch].ids.len() % BATCH_IDS_ACROSS != 0 { r.batches[batch].ids.push(0) }
+    let rows = (r.batches[batch].ids.len() / BATCH_IDS_ACROSS).to_u32()
+    bind(mut r, UNIT_BATCH, r.batches[batch].matrix_texture)
+    bind_to_write(mut r, UNIT_BATCH_IDS, r.batches[batch].id_textures[slot])
+    amon.web.Gl.texture_write_u32(TEXTURE_2D, 0, 0, 0, BATCH_IDS_ACROSS.to_u32(), rows, 0x8D94, r.batches[batch].ids)
+    use_vao(mut r, r.batches[batch].vao)
+    amon.web.Gl.multi_draw(TRIANGLES, r.batches[batch].counts, r.batches[batch].offsets, count.to_u32(), draw_id)
+    r.calls += 1
+}

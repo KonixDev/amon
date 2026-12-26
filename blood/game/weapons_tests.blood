@@ -1,0 +1,90 @@
+/// Los casos de «daño», armas, perdigones y dispersión de `shared/test/game-rules.test.ts`.
+namespace amon.game
+
+test "daño por arma, zona y distancia" {
+    let head = amon.protocol.HitZone.HEAD
+    let torso = amon.protocol.HitZone.TORSO
+    let legs = amon.protocol.HitZone.LEGS
+    // Pistola al torso de cerca, a la cabeza, a las piernas, a 60 m (80 %), a 100 m (60 %) y a 400 m (no baja más).
+    assert compute_damage(amon.protocol.ItemId.PISTOL_9MM, torso, 5.0) == 35
+    assert compute_damage(amon.protocol.ItemId.PISTOL_9MM, head, 20.0) == 70
+    assert compute_damage(amon.protocol.ItemId.PISTOL_9MM, legs, 0.0) == 21
+    assert compute_damage(amon.protocol.ItemId.PISTOL_9MM, torso, 60.0) == 28
+    assert compute_damage(amon.protocol.ItemId.PISTOL_9MM, torso, 100.0) == 21
+    assert compute_damage(amon.protocol.ItemId.PISTOL_9MM, head, 400.0) == 42
+    // Una flecha a la cabeza mata; a 70 m, 90 %.
+    assert compute_damage(amon.protocol.ItemId.BOW, head, 30.0) == 100
+    assert compute_damage(amon.protocol.ItemId.BOW, torso, 70.0) == 45
+    assert compute_damage(amon.protocol.ItemId.ROCK, torso, 2.0) == 15
+    assert compute_damage(amon.protocol.ItemId.STONE_HATCHET, legs, 1.0) == 15
+    // Un perdigón de escopeta, y uno lejos, que casi no lastima.
+    assert compute_damage(amon.protocol.ItemId.SHOTGUN, torso, 5.0) == 9
+    assert compute_damage(amon.protocol.ItemId.SHOTGUN, torso, 60.0) == 3
+    // El fusil a la cabeza mata a 400 m.
+    assert compute_damage(amon.protocol.ItemId.BOLT_RIFLE, head, 400.0) == 120
+    assert compute_damage(amon.protocol.ItemId.CROSSBOW, torso, 30.0) == 70
+    assert compute_damage(amon.protocol.ItemId.SPEAR, torso, 2.8) == 30
+    // El martillo y una venda no lastiman.
+    assert compute_damage(amon.protocol.ItemId.HAMMER, head, 1.0) == 0
+    assert compute_damage(amon.protocol.ItemId.BANDAGE, head, 0.0) == 0
+}
+
+priv fn volley_damage(item: u8, distance: f64) -> u32 {
+    let .Some(def) = ranged_of(item) else { return 0 }
+    compute_damage(item, amon.protocol.HitZone.TORSO, distance) * def.pellets
+}
+
+test "armas: todo lo que se empuña como arma pega o tira, y los perdigones matan de cerca y no de lejos" {
+    let automatic: Vec<u8> = []
+    let firearms: Vec<u8> = []
+    for d in ITEMS {
+        if d.category == .Weapon { assert weapon_of(d.id).is_some() }
+        if weapon_of(d.id) is .Some(w) { assert w.item == d.id }
+        if ranged_of(d.id) is .Some(w) && w.automatic { automatic.push(d.id) }
+        if is_firearm(d.id) { firearms.push(d.id) }
+    }
+    assert volley_damage(amon.protocol.ItemId.PIPE_PISTOL, 3.0) == 84 && volley_damage(amon.protocol.ItemId.SHOTGUN, 3.0) == 108
+    assert volley_damage(amon.protocol.ItemId.SHOTGUN, 40.0) < 50
+    assert automatic == [amon.protocol.ItemId.SMG]
+    assert firearms == [amon.protocol.ItemId.PISTOL_9MM, amon.protocol.ItemId.PIPE_PISTOL, amon.protocol.ItemId.SHOTGUN, amon.protocol.ItemId.SMG, amon.protocol.ItemId.BOLT_RIFLE]
+}
+
+const AHEAD: amon.protocol.Vec3 = amon.protocol.Vec3 { z: -1.0 }
+
+priv fn pellets_of(shot: u32) -> Vec<amon.protocol.Vec3> {
+    let out: Vec<amon.protocol.Vec3> = []
+    for pellet in 0u32..12 {
+        let p = apply_spread(AHEAD, 0.065, shot, pellet)
+        assert (-p.z).acos() < 0.065001
+        out.push(p)
+    }
+    out
+}
+
+test "perdigones: cada uno se desvía distinto, siempre igual para el mismo tiro" {
+    let all = pellets_of(7)
+    assert pellets_of(7) == all
+    all.append_copy(pellets_of(8))
+    for i in 0u64..24 { for k in 0..i { assert all[i].x != all[k].x || all[i].y != all[k].y } }
+}
+
+test "la dispersión queda en el cono, llena el cono y es igual para el mismo tiro" {
+    for dir in [AHEAD, amon.protocol.Vec3 { y: 1.0 }, amon.protocol.Vec3 { x: 0.6, y: -0.8 }] {
+        let widest = 0.0f64
+        let sum = 0.0f64
+        for shot in 0u32..2000 {
+            let out = apply_spread(dir, 0.03, shot, 0)
+            assert ((out.x * out.x + out.y * out.y + out.z * out.z).sqrt() - 1.0).abs() < 1e-9
+            let angle = std.f64.min(1.0, out.x * dir.x + out.y * dir.y + out.z * dir.z).acos()
+            assert angle < 0.030001
+            widest = std.f64.max(widest, angle)
+            sum += angle
+        }
+        assert widest > 0.029
+        // Reparto parejo en el círculo: promedio 2/3 del radio.
+        assert (sum / 2000.0 - 0.02).abs() < 0.001
+    }
+    assert apply_spread(AHEAD, 0.03, 5, 0) == apply_spread(AHEAD, 0.03, 5, 0)
+    let far = apply_spread(AHEAD, 0.03, std.u32.MAX, std.u32.MAX)
+    assert far.z < -0.99
+}

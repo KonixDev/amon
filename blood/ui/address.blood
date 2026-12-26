@@ -1,0 +1,158 @@
+/// Dirección del servidor: lo que escribe la persona → `host:puerto` y URLs. Espejo de `client/src/net/address.ts`.
+/// También lo que contesta el programa de escritorio (`client/src/net/desktop.ts`). Todo eso llega de afuera: se valida.
+namespace amon.ui
+
+@derive(Eq)
+pub struct ServerInfo {
+    pub name: str = ""
+    pub players: u32 = 0
+    pub max_players: u32 = 0
+    pub password: bool = false
+    pub protocol: u32 = 0
+    pub worldgen: u32 = 0
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// `a.b.c.d` con cada parte de 0 a 255; las que faltan se completan con ceros, como en el navegador (`10.1` = `10.0.0.1`).
+priv fn ipv4(host: str) -> Option<str> {
+    let value: u64 = 0
+    let parts = host.split(".")
+    if parts.len() > 4 { return .None }
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.len() > 10 || (part.len() > 1 && part.byte(0) == '0') { return .None }
+        let n = std.num.parse_u64(part) ?? std.u32.MAX.to_u64() + 1
+        let last = i + 1 == parts.len()
+        let room: u64 = if last { 1u64 << (8 * (4 - i)) } else { 256 }
+        if n >= room { return .None }
+        value += if last { n } else { n << (8 * (3 - i)) }
+    }
+    .Some("${value >> 24}.${(value >> 16) & 255}.${(value >> 8) & 255}.${value & 255}")
+}
+
+/// `host:puerto` limpio, o nada si no es una dirección.
+pub fn parse_host(text: str) -> Option<str> {
+    let rest = std.text.lower(text.trim())
+    for scheme in ["http://", "https://", "ws://", "wss://"] {
+        if rest.starts_with(scheme) {
+            rest = rest[scheme.len()..].clone()
+            break
+        }
+    }
+    while rest.ends_with("/") { rest = rest[..rest.len() - 1].clone() }
+    let digits: u64 = 0
+    while digits < rest.len() && is_digit(rest.byte(rest.len() - 1 - digits)) { digits += 1 }
+    let port: u64 = amon.config.DEFAULT_PORT.to_u64()
+    let host = rest.clone()
+    if digits > 0 && digits < rest.len() && rest.byte(rest.len() - 1 - digits) == ':' {
+        if digits > 5 { return .None }
+        port = std.num.parse_u64(rest[rest.len() - digits..]) ?? 65536
+        host = rest[..rest.len() - digits - 1].clone()
+    }
+    if host.is_empty() || port > 65535 { return .None }
+    let last: u8 = host.byte(host.len() - 1)
+    if host.byte(0) == '[' {
+        if last != ']' || host.len() < 4 { return .None }
+        for i in 1..host.len() - 1 {
+            let c = host.byte(i)
+            if !is_digit(c) && !(c >= 'a' && c <= 'f') && c != ':' && c != '.' { return .None }
+        }
+        return .Some("$host:$port")
+    }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if !is_digit(c) && !(c >= 'a' && c <= 'z') && c != '-' && c != '.' && c != '_' { return .None }
+    }
+    // Si termina en un número, el navegador lo lee como IPv4 y rechaza el resto.
+    let labels = host.split(".")
+    let tail = labels[labels.len() - 1]
+    let numeric = !tail.is_empty()
+    for i in 0..tail.len() { if !is_digit(tail.byte(i)) { numeric = false } }
+    if numeric {
+        let .Some(ip) = ipv4(host) else { return .None }
+        return .Some("$ip:$port")
+    }
+    .Some("$host:$port")
+}
+
+/// `secure` = la página vino por https (`Host.page_flags`).
+pub fn socket_url(host: str, secure: bool) -> str { if secure { "wss://$host/ws" } else { "ws://$host/ws" } }
+pub fn info_url(host: str, secure: bool) -> str { if secure { "https://$host/info" } else { "http://$host/info" } }
+
+/// Corta por letras enteras a `max` bytes.
+priv fn cut(s: str, max: u64) -> str { s[..s.floor_char_boundary(max)].clone() }
+
+/// Un entero de afuera; lo que no sirve es 0.
+priv fn count_of(c: std.json.Cursor, key: str) -> u32 {
+    let x = try { c.f64_or(key, 0.0)? } catch { std.json.Bad => 0.0 }
+    if x.is_finite() { x.to_u32() } else { 0 }
+}
+priv fn text_of(c: std.json.Cursor, key: str) -> str { try { c.str_or(key, "")? } catch { std.json.Bad => "" } }
+priv fn bool_of(c: std.json.Cursor, key: str) -> bool { try { c.bool_or(key, false)? } catch { std.json.Bad => false } }
+
+/// Lo que contesta `/info`; nada si no es de un servidor.
+pub fn parse_info(data: [u8]) -> Option<ServerInfo> {
+    let c = std.json.Cursor.new(data)
+    let kind = try c.kind()
+    if !(kind is .Ok(k) && k is .Object) { return .None }
+    .Some(ServerInfo {
+        name: cut(text_of(c, "name"), 64), players: count_of(c, "players"), max_players: count_of(c, "maxPlayers"),
+        password: bool_of(c, "password"), protocol: count_of(c, "protocol"), worldgen: count_of(c, "worldgen"),
+    })
+}
+
+/// Lo que cuenta el programa de escritorio: la partida guardada y cómo se llega a esta PC.
+@derive(Eq)
+pub struct HostStatus {
+    pub name: str = ""
+    pub port: u32 = 28900
+    pub password: str = ""
+    pub size: u32 = 4096
+    /// Ya hay un mundo guardado en esta PC.
+    pub saved: bool = false
+    /// IP de esta PC en la red local, la más probable primero.
+    pub addresses: Vec<str> = []
+}
+
+/// Por qué no se abrió la partida propia.
+@derive(Copy, Eq)
+pub enum HostProblem { Name, Port, Timeout, Failed, Invalid }
+
+pub fn parse_status(data: [u8]) -> Option<HostStatus> {
+    let c = std.json.Cursor.new(data)
+    let game = try { c.field("game")? } catch { std.json.Bad => { return .None } }
+    let addresses: Vec<str> = []
+    try {
+        let list = c.field("addresses")?
+        while list.next_elem()? is .Some(e) { addresses.push(e.as_str()?) }
+    } catch { std.json.Bad => {} }
+    .Some(HostStatus {
+        name: text_of(game, "name"), port: count_of(game, "port"), password: text_of(game, "password"), size: count_of(game, "size"),
+        saved: bool_of(c, "saved"), addresses,
+    })
+}
+
+/// Nada = abrió. Si no, el motivo y lo último que dijo el servidor.
+pub fn parse_host_result(data: [u8]) -> Option<(HostProblem, str)> {
+    let c = std.json.Cursor.new(data)
+    if bool_of(c, "ok") { return .None }
+    let problem: HostProblem = match text_of(c, "error") {
+        "port" => .Port
+        "timeout" => .Timeout
+        "invalid" => .Invalid
+        _ => .Failed
+    }
+    .Some((problem, text_of(c, "detail")))
+}
+
+pub fn host_json(name: str, port: u32, password: str, size: u32) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_u64("port", port.to_u64())
+    w.field_str("password", password)
+    w.field_u64("size", size.to_u64())
+    w.end_object()
+    w.finish()
+}

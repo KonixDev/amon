@@ -1,0 +1,67 @@
+/// Contenedor abierto, cola de fabricación, recetas aprendidas y bolsas de dormir: el orden de los mensajes. Lo que se
+/// muestra está en `amon.ui.StashState`. Espejo de `client/src/game/stash.ts`.
+namespace amon.client
+
+@derive(Copy, Eq)
+pub struct Used { pub piece_id: u32, pub action: u8 }
+
+pub struct Stash {
+    /// Lo que se pidió abrir. Un `Container` de otra pieza llegó tarde: no se muestra.
+    priv wanted: Option<u32> = .None
+    /// `CloseContainer` sin contestar. Lo que llega mientras tanto es de antes de cerrar.
+    priv closing: u32 = 0
+    /// Los `Use` sin contestar: el servidor contesta uno por uno y en orden.
+    priv uses: Vec<Used> = []
+}
+
+/// Entró de nuevo: el servidor manda todo otra vez y no debe ninguna respuesta.
+pub fn Stash.reset(mut s: Stash, mut shown: amon.ui.StashState) {
+    s.wanted = .None
+    s.closing = 0
+    s.uses.clear()
+    shown = amon.ui.StashState {}
+}
+
+/// El `Use` ya salió.
+pub fn Stash.used(mut s: Stash, piece_id: u32, action: u8) {
+    s.uses.push(Used { piece_id, action })
+    if action == amon.protocol.UseAction.OPEN { s.wanted = .Some(piece_id) }
+}
+
+/// `true` = hay que mandar `CloseContainer`; si sale, llamar a `closed`.
+pub fn Stash.close(mut s: Stash, mut shown: amon.ui.StashState) -> bool {
+    if s.wanted.is_none() { return false }
+    s.wanted = .None
+    shown.container = .None
+    true
+}
+pub fn Stash.closed(mut s: Stash) { s.closing = s.closing.saturating_add(1) }
+
+/// Llegó `Container`: `true` si con esto se acaba de abrir.
+pub fn Stash.container(mut s: Stash, mut shown: amon.ui.StashState, move open: amon.ui.OpenContainer) -> bool {
+    if s.closing > 0 { return false }
+    let .Some(wanted) = s.wanted else { return false }
+    if wanted != open.piece_id { return false }
+    let opened = if shown.container is .Some(before) { before.piece_id != open.piece_id } else { true }
+    shown.container = .Some(move open)
+    opened
+}
+
+pub fn Stash.container_closed(mut s: Stash, mut shown: amon.ui.StashState) {
+    // Sin nada abierto es el eco de haber cerrado: no puede cancelar lo que se acaba de pedir.
+    if s.closing > 0 || shown.container.is_none() { return }
+    s.wanted = .None
+    shown.container = .None
+}
+
+/// Devuelve qué se había usado, si la respuesta es de un `Use`.
+pub fn Stash.result(mut s: Stash, shown: amon.ui.StashState, action: u8, code: u8) -> Option<Used> {
+    if action == amon.protocol.ActionKind.CLOSE_CONTAINER { s.closing = s.closing.saturating_sub(1) }
+    if action != amon.protocol.ActionKind.USE { return .None }
+    let .Some(used) = s.uses.try_remove(0) else { return .None }
+    if code != amon.protocol.ActionCode.OK && used.action == amon.protocol.UseAction.OPEN && s.wanted is .Some(wanted) && wanted == used.piece_id {
+        let shows = if shown.container is .Some(open) { open.piece_id == used.piece_id } else { false }
+        if !shows { s.wanted = .None }
+    }
+    .Some(used)
+}

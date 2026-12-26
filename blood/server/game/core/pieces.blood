@@ -1,0 +1,183 @@
+/// Piezas construidas: ponerlas, cambiarlas y sacarlas con todo lo que sostenían, avisando a quien las ve.
+/// Espejo de la segunda mitad de `server/src/game/core.ts`.
+namespace amon.server
+
+priv const FIRST_UPKEEP_MS: f64 = 3600000.0
+
+/// Pieza recién puesta: `placed_at` ahora, contenedor vacío si guarda algo. La deja marcada para guardar.
+pub fn Core.place_piece(mut g: Core, piece: amon.protocol.BuildPiece, extra: PieceExtra) {
+    let slots = amon.game.container_slots(piece.piece)
+    let items: Option<Vec<amon.protocol.InventorySlot>> = if slots > 0 { .Some(amon.game.create_inventory(slots)) } else { .None }
+    g.add_piece(SavedPiece { piece, placed_at: g.world_ms, items, extra: extra.clone() })
+    g.dirty_pieces.change(piece.id)
+}
+
+/// `addPiece` de TypeScript: también la usa la carga de la partida.
+pub fn Core.add_piece(mut g: Core, move piece: SavedPiece) {
+    let p = piece.piece
+    let changed = g.prepare_extra(mut piece)
+    g.pieces.put(p.id, move piece)
+    if changed { g.dirty_pieces.change(p.id) }
+    g.piece_grid.place(p.id, p.pos.x, p.pos.z)
+    g.terrain.add_piece(p)
+    g.structures.add(placed_of(p))
+    g.conns.clear()
+    for i in 0..g.players.len() {
+        let conn = g.players.rows[i].conn
+        if conn == 0 || !within(g.players.rows[i].state.x, g.players.rows[i].state.z, p.pos.x, p.pos.z, amon.config.RADIUS_BUILDINGS) { continue }
+        let .Some(s) = g.sessions.at(conn) else { continue }
+        let _ = g.sessions.rows[s].pieces.insert(p.id)
+        g.conns.push(conn)
+    }
+    if !g.conns.is_empty() { g.out.send_many(g.conns, .BuildAdd { pieces: [p] }) }
+    if p.piece == amon.protocol.PieceKind.TOOL_CUPBOARD {
+        let _ = g.cupboards.insert(p.id)
+        g.cupboard_grid.place(p.id, p.pos.x, p.pos.z)
+    }
+    if amon.game.explosive_def(p.piece).is_some() { let _ = g.explosives.insert(p.id) }
+    invalidate_upkeep(mut g, p)
+    if p.piece == amon.protocol.PieceKind.SCRAP_CRATE { let _ = g.crates.insert(p.id) }
+    g.watch(p)
+    g.tell_beds(p)
+}
+
+/// Relojes de mantenimiento y desgaste de una pieza que entra al mundo. Devuelve si cambió algo que hay que guardar.
+priv fn Core.prepare_extra(g: Core, mut row: SavedPiece) -> bool {
+    let changed = false
+    if row.piece.piece == amon.protocol.PieceKind.TOOL_CUPBOARD {
+        if row.extra.authorized.is_none() { row.extra.authorized = .Some(if row.piece.owner > 0 { [row.piece.owner] } else { [] }) }
+        if g.rules.upkeep {
+            if row.extra.upkeep_at.is_none() {
+                row.extra.upkeep_at = .Some(g.world_ms + FIRST_UPKEEP_MS)
+                changed = true
+            }
+        } else if row.extra.upkeep_at.is_some() || row.extra.unpaid.is_some() {
+            // Se limpian reloj e impagos para no desgastar al reactivar; `owed` (fracción ya devengada) se conserva.
+            row.extra.upkeep_at = .None
+            row.extra.unpaid = .None
+            changed = true
+        }
+    }
+    if amon.game.explosive_def(row.piece.piece).is_some() || amon.game.piece_def(row.piece.piece).group == .World { return changed }
+    if g.rules.upkeep {
+        if row.extra.decay_at.is_none() {
+            row.extra.decay_at = .Some(g.world_ms)
+            changed = true
+        }
+    } else if row.extra.decay_at.is_some() {
+        row.extra.decay_at = .None
+        changed = true
+    }
+    changed
+}
+
+/// Lo que gasta o transforma algo mientras está encendido. El farol no: alumbra y nada más.
+priv fn is_ticking_kind(piece: u8) -> bool {
+    piece == amon.protocol.PieceKind.CAMPFIRE || piece == amon.protocol.PieceKind.FURNACE || piece == amon.protocol.PieceKind.RECYCLER
+}
+
+priv fn Core.watch(mut g: Core, p: amon.protocol.BuildPiece) {
+    let _ = if (p.state & amon.protocol.PieceState.ON) != 0 && is_ticking_kind(p.piece) { g.lit.insert(p.id) } else { g.lit.remove(p.id) }
+}
+
+priv fn Core.tell_beds(mut g: Core, p: amon.protocol.BuildPiece) {
+    if p.piece == amon.protocol.PieceKind.SLEEPING_BAG { g.notify(p.owner, Notice.BEDS) }
+}
+
+/// Cambió la vida, el nivel o el estado.
+pub fn Core.update_piece(mut g: Core, piece: u32) {
+    let .Some(i) = g.pieces.at(piece) else { return }
+    let p = g.pieces.rows[i].piece
+    g.watch(p)
+    invalidate_upkeep(mut g, p)
+    if p.piece == amon.protocol.PieceKind.DOOR { g.terrain.add_piece(p) }
+    g.dirty_pieces.change(piece)
+    g.tell_piece(piece, .BuildUpdate { id: piece, hp: p.hp, tier: p.tier, state: p.state })
+    g.refresh_container(piece)
+}
+
+/// Cambió lo que hay adentro (ya escrito en `g.pieces`).
+pub fn Core.items_changed(mut g: Core, piece: u32) {
+    g.dirty_pieces.change(piece)
+    g.refresh_container(piece)
+}
+
+/// A todos los que lo tengan abierto, una vez por paso.
+priv fn Core.refresh_container(mut g: Core, piece: u32) {
+    for p in mut g.players.rows { if p.open == piece { p.stale |= Notice.CONTAINER } }
+}
+
+pub fn Core.close_container(mut g: Core, player: u32) {
+    let .Some(i) = g.players.at(player) else { return }
+    if g.players.rows[i].open == 0 { return }
+    g.players.rows[i].open = 0
+    g.players.rows[i].stale &= ~Notice.CONTAINER
+    g.send(player, .ContainerClosed)
+}
+
+/// Saca una pieza y todo lo que se sostenía en ella; lo que tenían adentro queda en bolsas y los explosivos sin apoyo explotan.
+pub fn Core.remove_piece(mut g: Core, piece: u32) {
+    let bombs = g.remove_pieces([piece])
+    if !bombs.is_empty() { detonate(mut g, bombs) }
+}
+
+/// Un lote. Devuelve los explosivos que quedaron sin apoyo, sin borrarlos.
+pub fn Core.remove_pieces(mut g: Core, pieces: Vec<u32>) -> Vec<u32> {
+    let initial: Vec<u32> = []
+    for id in pieces { if g.pieces.at(id).is_some() && !initial.contains(id) { initial.push(id) } }
+    if initial.is_empty() { return [] }
+    let fallen = g.structures.remove(initial)
+    for bomb in g.explosives.items_view() {
+        let .Some(i) = g.pieces.at(bomb) else { continue }
+        let host = g.pieces.rows[i].extra.attached_to ?? 0
+        if host != 0 && !initial.contains(bomb) && !fallen.contains(bomb) && (initial.contains(host) || fallen.contains(host)) { fallen.push(bomb) }
+    }
+    let bombs: Vec<u32> = []
+    let rest: Vec<u32> = []
+    for id in fallen {
+        let .Some(i) = g.pieces.at(id) else { continue }
+        if amon.game.explosive_def(g.pieces.rows[i].piece.piece).is_some() { bombs.push(id) } else { rest.push(id) }
+    }
+    if !rest.is_empty() { let _ = g.structures.remove(rest) }
+    for id in rest { if !initial.contains(id) { initial.push(id) } }
+    let gone: Vec<SavedPiece> = []
+    for id in initial { if g.drop_piece(id) is .Some(row) { gone.push(row) } }
+    // Recién con todo afuera se sabe hasta dónde cae cada bolsa.
+    for row in gone { if row.items is .Some(items) { leave_bag(mut g, row.piece.pos, "", items, 0) } }
+    bombs
+}
+
+fn Core.drop_piece(mut g: Core, id: u32) -> Option<SavedPiece> {
+    let .Some(i) = g.pieces.at(id) else { return .None }
+    let p = g.pieces.rows[i].piece
+    let _ = g.lit.remove(id)
+    let _ = g.crates.remove(id)
+    let _ = g.explosives.remove(id)
+    if p.piece == amon.protocol.PieceKind.TOOL_CUPBOARD {
+        let _ = g.cupboards.remove(id)
+        g.cupboard_grid.remove(id)
+        reset_decay_around(mut g, p.pos)
+    }
+    invalidate_upkeep(mut g, p)
+    for k in 0..g.players.len() {
+        if g.players.rows[k].open != id { continue }
+        let player = g.players.ids[k]
+        g.close_container(player)
+    }
+    let row = g.pieces.remove(id)
+    g.piece_grid.remove(id)
+    g.terrain.remove_piece(id)
+    g.lock_attempts.retain { a => a.piece != id }
+    g.dirty_pieces.remove(id)
+    g.tell_piece(id, .BuildRemove { id })
+    for s in mut g.sessions.rows { let _ = s.pieces.remove(id) }
+    g.tell_beds(p)
+    row
+}
+
+/// A las conexiones que la conocen.
+priv fn Core.tell_piece(mut g: Core, id: u32, m: amon.protocol.ServerMessage) {
+    g.conns.clear()
+    for s in g.sessions.rows { if s.pieces.contains(id) { g.conns.push(s.conn) } }
+    g.out.send_many(g.conns, m)
+}

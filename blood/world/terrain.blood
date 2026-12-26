@@ -1,0 +1,571 @@
+/// El suelo dibujado: material con ocho capas y las baldosas en la GPU.
+///
+/// Lecturas de textura por píxel, sin contar luz ni niebla: cerca, 6 de ruido y de 2 a 4 (2,6 en promedio) por material presente (lo normal
+/// son dos o tres materiales); en un acantilado, roca en dos caras y dos escalas; a más de `GROUND_NEAR` metros, 2 por
+/// material. En los caminos, 1 más para las huellas.
+namespace amon.world
+
+/// Todo lo que define el aspecto. Los pares «a, b» son «donde empieza, donde termina».
+const GROUND_LOOK: str = r#"
+// Metros hasta donde se ve la textura fina, y cuánto más grande es la que queda a lo lejos (fracción de la escala).
+#define GROUND_NEAR 62.0
+#define GROUND_FAR_SCALE 0.19
+// Fuerza del relieve de las texturas, y del relieve de escala media que sostiene la luz a lo lejos.
+#define GROUND_BUMP 2.2
+#define GROUND_HILLS 0.42
+// Mezcla por altura: cuánto manda lo que sobresale. Más = borde más recortado.
+#define GROUND_CRISP 13.0
+// Cuánto rompe el ruido los bordes entre materiales: manchones y detalle.
+#define GROUND_RAGGED 3.0
+#define GROUND_FRAYED 4.2
+// Tierra pelada dentro del pasto: desde qué valor de ruido (más bajo = más pelones) y cuánta.
+#define GROUND_BALD 0.57, 0.7
+#define GROUND_BALD_MAX 0.6
+// Cuánto se apagan las piedras claras del camino (0 = como en la foto).
+#define GROUND_STONES 1.2
+// Mojado: cuánto oscurece (0 = negro), rugosidad de la tierra mojada y del pasto mojado.
+#define WET_DARK 0.52
+#define WET_ROUGH 0.34
+#define WET_GRASS_ROUGH 0.8
+// Charcos: nivel del agua con el suelo empapado (más = más y más grandes) y con el suelo apenas húmedo.
+#define PUDDLE_FULL 0.47
+#define PUDDLE_START 0.2
+// Pendiente (metros por metro) en la que empiezan a faltar y ya no hay.
+#define PUDDLE_SLOPE 0.05, 0.15
+// Color del agua turbia, su rugosidad y cuánto oscurece el reflejo lo que hay alrededor (árboles, lomas).
+#define PUDDLE_COLOR vec3( 0.050, 0.044, 0.033 )
+#define PUDDLE_ROUGH 0.06
+#define PUDDLE_SURROUND 0.6
+// Huellas de ruedas: metros del eje a cada una, ancho, hondura para la luz y cuánta agua juntan.
+#define RUT_AT 0.95
+#define RUT_WIDE 0.3
+#define RUT_DEPTH 0.2
+#define RUT_WATER 0.17
+// Pasto en el lomo del camino y desde dónde (metros del eje) el pasto se come el borde.
+#define ROAD_CROWN 0.9
+#define ROAD_VERGE 1.35, 2.1
+// Acantilados: contraste de los estratos, manchas de agua, juntas, relieve de los estratos, y color y cantidad del musgo en lo que mira para arriba.
+#define ROCK_STRATA 0.55
+#define ROCK_STAINS 0.45
+#define ROCK_JOINTS 0.45
+#define ROCK_LEDGE 1.1
+#define MOSS_COLOR vec3( 0.085, 0.090, 0.034 )
+#define MOSS_MAX 0.85
+// Relieve por paralaje: metros hasta donde llega, y hondura en metros de cada material.
+#define DEEP_REACH 8.0, 14.0
+#define DEEP_BY_LAYER float[ 8 ]( 0.030, 0.030, 0.045, 0.050, 0.075, 0.0, 0.050, 0.060 )
+// Sombra propia: cuánta, contra el sol y con el cielo cubierto.
+#define DEEP_SHADE 0.85
+#define DEEP_SHADE_SKY 0.4
+// Relieve fino de cerca: cuántas veces más chico que la textura, fuerza y hasta dónde.
+#define MICRO_SCALE 5.3
+#define MICRO_BUMP 0.55
+#define MICRO_REACH 3.0, 8.0
+"#
+
+const GROUND_PARS: str = r#"
+uniform sampler2DArray groundColor;
+uniform sampler2DArray groundDetail;
+uniform sampler2D roadMap;
+uniform float groundScale[ 8 ];
+uniform vec3 groundTint[ 8 ];
+uniform vec2 forestFade;
+uniform float roadScale;
+uniform float groundLevel;
+varying vec4 vMatA;
+varying vec4 vMatB;
+varying vec3 vWorld;
+varying vec3 vWorldNormal;
+vec3 gAlbedo; vec3 gNormal; float gRough; float gAo; float gHeight; float gPuddle; float gShade; vec2 gShift;
+
+// Una repetición de la textura, corrida (y girada, si `spin`) según el número de zona.
+void groundRead( int layer, vec2 p, vec2 dx, vec2 dy, float index, bool spin, out vec4 c, out vec4 d, out vec2 b ) {
+  float s = groundScale[ layer ];
+  vec2 h = fract( vec2( 0.7548777, 0.5698403 ) * ( index + float( layer ) * 11.0 + 1.0 ) );
+  float angle = spin ? h.x * 6.2831853 : 0.0;
+  float ca = cos( angle ), sa = sin( angle );
+  mat2 turn = mat2( ca, sa, - sa, ca ) * s;
+  vec3 at = vec3( turn * p + h.yx, float( layer ) );
+  vec2 gx = turn * dx * 0.75, gy = turn * dy * 0.75;
+  c = textureGrad( groundColor, at, gx, gy );
+  d = textureGrad( groundDetail, at, gx, gy );
+  #ifdef GROUND_PACKED
+    // En las grandes la altura viene en el azul; lo tapado sale de la altura.
+    c.a = 0.5 + 0.5 * smoothstep( 0.05, 0.55, d.b );
+    d = vec4( d.rg, 0.92, d.b );
+  #endif
+  b = vec2( d.x - 0.5, 0.5 - d.y ) * ( turn / s );
+}
+
+// La altura sola, con el mismo giro que `groundRead`.
+float groundTall( int layer, mat2 turn, vec2 h, vec2 p, float lod ) {
+  vec4 d = textureLod( groundDetail, vec3( turn * p + h.yx, float( layer ) ), lod );
+  #ifdef GROUND_PACKED
+    return d.b;
+  #else
+    return d.a;
+  #endif
+}
+
+// Relieve por paralaje del material que manda: corre el punto que se lee y calcula la sombra de lo que sobresale.
+void groundDeep( int layer, vec3 n, vec2 dx, vec2 dy, float zone, float dist ) {
+  float deep = DEEP_BY_LAYER[ layer ];
+  vec3 ray = normalize( vFogRay );
+  float fade = ( 1.0 - smoothstep( DEEP_REACH, dist ) ) * smoothstep( 0.7, 0.9, n.y ) * smoothstep( 0.04, 0.14, - ray.y );
+  float k = zone * 11.0;
+  float index = floor( k );
+  float t = smoothstep( 0.36, 0.64, k - index );
+  if ( t > 0.5 ) index += 1.0;
+  fade *= abs( t - 0.5 ) * 2.0;
+  if ( deep <= 0.0 || fade < 0.01 ) return;
+  deep *= fade;
+  float s = groundScale[ layer ];
+  vec2 h = fract( vec2( 0.7548777, 0.5698403 ) * ( index + float( layer ) * 11.0 + 1.0 ) );
+  float ca = cos( h.x * 6.2831853 ), sa = sin( h.x * 6.2831853 );
+  mat2 turn = mat2( ca, sa, - sa, ca ) * s;
+  float lod = max( log2( max( length( dx ), length( dy ) ) * s * float( textureSize( groundDetail, 0 ).x ) ) - 0.5, 0.0 );
+  // Lo que avanza el rayo al bajar todo el espesor. Rasante, se acorta: no se arrastra.
+  vec2 run = ray.xz / max( - ray.y, 0.22 ) * deep;
+  // Las vueltas salen de un uniforme: con un número fijo, el compilador de Windows las desenrolla y la entrada se traba medio minuto.
+  int rounds = int( groundLevel * 9.0 ) - 5;
+  float steps = float( rounds );
+  float level = 1.0, was = 1.0;
+  float tall = groundTall( layer, turn, h, vWorld.xz, lod ), before = tall;
+  for ( int i = 0; i < rounds && tall < level; i ++ ) {
+    was = level; before = tall;
+    level -= 1.0 / steps;
+    tall = groundTall( layer, turn, h, vWorld.xz + run * ( 1.0 - level ), lod );
+  }
+  float under = max( tall - level, 0.0 ), over = max( was - before, 0.0 );
+  level = mix( level, was, under / max( under + over, 1e-4 ) );
+  gShift = run * ( 1.0 - level );
+  // De ahí hacia el sol: cuánto lo tapa lo que sobresale.
+  vec3 sun = ( vec4( keyLightDirection, 0.0 ) * viewMatrix ).xyz;
+  vec2 back = sun.xz / max( sun.y, 0.3 ) * deep;
+  float hidden = 0.0;
+  for ( int i = 1; i <= rounds / 4 + 1; i ++ ) {
+    float up = float( i ) * 0.2 * ( 1.0 - level );
+    hidden = max( hidden, ( groundTall( layer, turn, h, vWorld.xz + gShift + back * up, lod ) - level - up ) * ( 1.2 - float( i ) * 0.16 ) );
+  }
+  gShade = 1.0 - clamp( hidden * 5.0, 0.0, DEEP_SHADE ) * fade;
+}
+
+// La repetición cambia de zona en zona y no se la adivina; casi siempre alcanza con una lectura. `zone` = ruido suave, 0 a 1.
+void groundSpread( int layer, vec2 p, vec2 dx, vec2 dy, float zone, bool spin, out vec4 c, out vec4 d, out vec2 b ) {
+  #ifdef LOW_QUALITY
+    groundRead( layer, p, dx, dy, 0.0, spin, c, d, b );
+  #else
+    float k = zone * 11.0;
+    float index = floor( k );
+    float t = smoothstep( 0.36, 0.64, k - index );
+    groundRead( layer, p, dx, dy, t < 0.99 ? index : index + 1.0, spin, c, d, b );
+    if ( t > 0.01 && t < 0.99 ) {
+      vec4 c2, d2; vec2 b2;
+      groundRead( layer, p, dx, dy, index + 1.0, spin, c2, d2, b2 );
+      // Pasa de una a otra por lo que sobresale: sin doble imagen.
+      t = clamp( ( t - 0.5 ) * 2.2 + 0.5 + ( d2.a - d.a ) * 0.9, 0.0, 1.0 );
+      c = mix( c, c2, t ); d = mix( d, d2, t ); b = mix( b, b2, t );
+    }
+  #endif
+}
+
+// Cerca, la textura; lejos, la misma mucho más grande y borrosa.
+void groundSample( int layer, vec2 p, vec2 dx, vec2 dy, vec2 zone, float near, out vec4 c, out vec4 d, out vec2 b ) {
+  c = vec4( 0.0 ); d = vec4( 0.0 ); b = vec2( 0.0 );
+  if ( near > 0.01 ) groundSpread( layer, p, dx, dy, zone.x, true, c, d, b );
+  if ( near < 0.99 ) {
+    vec4 c2, d2; vec2 b2;
+    float s = GROUND_FAR_SCALE;
+    groundSpread( layer, p * s, dx * s * 2.5, dy * s * 2.5, zone.y, true, c2, d2, b2 );
+    c = mix( c2, c, near ); d = mix( d2, d, near ); b = mix( b2, b, near );
+  }
+}
+
+// Una cara de la roca: textura fina de cerca y la misma mucho más grande, que da las grietas y los bloques. A lo lejos se
+// suma otra, enorme.
+void rockFace( int layer, vec2 p, vec2 dx, vec2 dy, float near, out vec4 c, out vec4 d, out vec2 b ) {
+  vec2 zone = vec2( textureLod( noiseMap, p * 0.019, 4.0 ).g, textureLod( noiseMap, p * 0.0053, 3.0 ).r );
+  #ifdef LOW_QUALITY
+    groundSample( layer, p, dx, dy, zone, near, c, d, b );
+  #else
+    groundSpread( layer, p * 0.23, dx * 0.23, dy * 0.23, zone.y, false, c, d, b );
+    vec4 c2, d2; vec2 b2;
+    b *= 1.4;
+    if ( near > 0.01 ) {
+      groundSpread( layer, p, dx, dy, zone.x, false, c2, d2, b2 );
+      c.rgb = mix( c.rgb, c2.rgb * ( 0.3 + dot( c.rgb, vec3( 1.35 ) ) ), near );
+      c.a = mix( c.a, c.a * c2.a, near );
+      d = mix( d, vec4( d2.xyz, d.a * 0.5 + d2.a * 0.5 ), near );
+      b += b2 * near;
+    }
+    if ( near < 0.99 ) {
+      groundRead( layer, p * 0.047, dx * 0.047, dy * 0.047, 8.0, false, c2, d2, b2 );
+      c.rgb *= mix( 1.0, 0.3 + dot( c2.rgb, vec3( 1.35 ) ), 1.0 - near );
+      b += b2 * 1.2 * ( 1.0 - near );
+    }
+  #endif
+}
+
+void groundAdd( int layer, float w, vec3 n, vec3 axis, vec3 dpx, vec3 dpy, vec2 zone, float near, inout float total ) {
+  vec4 c, d; vec3 bump; vec2 b;
+  if ( layer == 5 || ( layer == 2 && axis.y < 0.8 ) ) {
+    // Triplanar: en los acantilados la textura no se estira.
+    c = vec4( 0.0 ); d = vec4( 0.0 ); bump = vec3( 0.0 );
+    vec4 ct, dt;
+    if ( axis.y > 0.0 ) {
+      rockFace( layer, vWorld.xz, dpx.xz, dpy.xz, near, ct, dt, b );
+      c += ct * axis.y; d += dt * axis.y; bump += vec3( b.x, 0.0, b.y ) * axis.y;
+    }
+    if ( axis.x > 0.0 ) {
+      rockFace( layer, vec2( vWorld.z, - vWorld.y ), vec2( dpx.z, - dpx.y ), vec2( dpy.z, - dpy.y ), near, ct, dt, b );
+      c += ct * axis.x; d += dt * axis.x; bump += vec3( 0.0, - b.y, b.x ) * axis.x;
+    }
+    if ( axis.z > 0.0 ) {
+      rockFace( layer, vec2( vWorld.x, - vWorld.y ), vec2( dpx.x, - dpx.y ), vec2( dpy.x, - dpy.y ), near, ct, dt, b );
+      c += ct * axis.z; d += dt * axis.z; bump += vec3( b.x, - b.y, 0.0 ) * axis.z;
+    }
+  } else {
+    groundSample( layer, vWorld.xz + gShift, dpx.xz, dpy.xz, zone, near, c, d, b );
+    bump = vec3( b.x, 0.0, b.y );
+  }
+  c.rgb *= groundTint[ layer ];
+  // El musgo del escaneo es verde de primavera: acá va apagado.
+  if ( layer == 0 ) c.rgb = mix( vec3( dot( c.rgb, vec3( 0.3, 0.6, 0.1 ) ) ) * vec3( 1.04, 1.0, 0.62 ), c.rgb, 0.45 );
+  // Las piedras más claras del camino, apagadas: secas o mojadas, blancas no son.
+  if ( layer == 4 ) c.rgb /= 0.75 + GROUND_STONES * dot( c.rgb, vec3( 0.333 ) );
+  if ( layer == 5 ) {
+    // Estratos casi horizontales, torcidos, y chorreaduras de agua.
+    float bend = textureLod( noiseMap, vWorld.xz * 0.006, 2.0 ).r * 7.0;
+    float level = vWorld.y + bend;
+    float side = dot( vWorld.xz, vec2( 0.8, 0.6 ) );
+    float lod = clamp( log2( length( vFogRay ) * 0.02 ), 0.0, 6.0 );
+    float strata = textureLod( noiseMap, vec2( side * 0.0035, level * 0.062 ), lod ).g;
+    float stain = textureLod( noiseMap, vec2( side * 0.07, vWorld.y * 0.009 ), lod ).b;
+    float steep = 1.0 - smoothstep( 0.6, 0.92, n.y );
+    c.rgb *= mix( 1.0, 0.45 + 1.1 * strata, ROCK_STRATA * 1.4 * steep );
+    // Juntas oscuras entre estrato y estrato.
+    float joint = min( abs( strata - 0.44 ), abs( strata - 0.6 ) );
+    c.rgb *= 1.0 - ROCK_JOINTS * steep * ( 1.0 - smoothstep( 0.004, 0.028 + 0.004 * lod, joint + ( d.a - 0.5 ) * 0.03 ) );
+    c.rgb = mix( c.rgb, c.rgb * vec3( 1.12, 1.0, 0.84 ), smoothstep( 0.5, 0.7, strata ) * 0.6 );
+    c.rgb *= 1.0 - ROCK_STAINS * smoothstep( 0.52, 0.72, stain ) * steep;
+    bump.y += ( strata - 0.5 ) * ROCK_LEDGE * steep;
+    // Musgo y pasto corto en los rellanos.
+    float up = n.y + bump.y * 1.2 + ( d.a - 0.5 ) * 0.35;
+    float moss = smoothstep( 0.6, 0.82, up + ( zone.x - 0.5 ) * 0.5 ) * MOSS_MAX;
+    c.rgb = mix( c.rgb, MOSS_COLOR * ( 0.55 + 0.9 * d.a ), moss );
+    d.b = mix( d.b, 0.95, moss );
+  }
+  // Mezcla por altura: asoma primero lo que sobresale (piedras antes que barro, y el pasto entre las piedras).
+  float k = w * exp2( ( d.a - 0.5 ) * mix( 3.0, GROUND_CRISP, near ) );
+  // Donde ya no se dibujan árboles, el suelo del bosque toma el color de las copas.
+  if ( layer == 3 ) c.rgb = mix( c.rgb, vec3( 0.021, 0.034, 0.021 ), smoothstep( forestFade.x, forestFade.y, length( vFogRay ) ) );
+  gAlbedo += c.rgb * k; gAo += c.a * k; gRough += d.b * k; gNormal += bump * k; gHeight += d.a * k;
+  total += k;
+}
+"#
+
+const GROUND_MAIN: str = r#"
+{
+  vec3 n = normalize( vWorldNormal );
+  vec3 dpx = dFdx( vWorld ), dpy = dFdy( vWorld );
+  float dist = length( vFogRay );
+  float near = 1.0 - smoothstep( GROUND_NEAR * 0.5, GROUND_NEAR, dist );
+  float far = smoothstep( 12.0, 170.0, dist );
+  vec3 axis = max( pow( abs( n ), vec3( 6.0 ) ) - 0.012, 0.0 );
+  axis /= axis.x + axis.y + axis.z;
+  gAlbedo = vec3( 0.0 ); gNormal = vec3( 0.0 ); gRough = 0.0; gAo = 0.0; gHeight = 0.0; gPuddle = 0.0; gShade = 1.0; gShift = vec2( 0.0 );
+  vec4 macro = texture2D( noiseMap, vWorld.xz * 0.0037 );
+  vec4 meso = texture2D( noiseMap, vWorld.xz * 0.029 );
+  vec4 fine = texture2D( noiseMap, vWorld.xz * 0.17 );
+  vec2 zone = vec2( textureLod( noiseMap, vWorld.xz * 0.014, 4.0 ).r, textureLod( noiseMap, vWorld.xz * 0.0041, 3.0 ).g );
+  // Los bordes entre materiales se rompen con ruido: la grilla de 1 m (o 16 m) no se adivina.
+  vec4 rag = ( meso - 0.5 ) * GROUND_RAGGED + ( fine - 0.5 ) * GROUND_FRAYED * ( 1.0 - far );
+  vec4 a = max( vMatA + vMatA * ( 1.0 - vMatA ) * rag, 0.0 );
+  vec4 b = max( vMatB + vMatB * ( 1.0 - vMatB ) * rag.wzyx, 0.0 );
+  // Pelones de tierra en el pasto.
+  float bald = smoothstep( GROUND_BALD, meso.b * 0.65 + fine.r * 0.35 ) * GROUND_BALD_MAX;
+  a.z += ( a.x + a.y * 0.6 ) * bald;
+  a.x *= 1.0 - bald; a.y *= 1.0 - bald * 0.6;
+
+  // El camino: dos huellas hundidas, un lomo con pasto y el borde comido.
+  float rut = 0.0;
+  vec2 rutSlope = vec2( 0.0 );
+  if ( vMatB.x > 0.25 && dist < 220.0 ) {
+    // Del eje del camino a este punto, con un poco de serpenteo.
+    vec2 off = textureLod( roadMap, vWorld.xz * roadScale + 0.5, 0.0 ).rg;
+    if ( dot( off, off ) < 49.0 ) {
+      off += ( meso.rg - 0.5 ) * 0.7;
+      float r = length( off ) + ( fine.b - 0.5 ) * 0.3;
+      float t = ( r - RUT_AT ) / RUT_WIDE;
+      rut = exp( - t * t ) * smoothstep( 0.25, 0.6, vMatB.x ) * ( 1.0 - far );
+      rutSlope = off / max( length( off ), 0.05 ) * ( 2.0 * t * rut * RUT_DEPTH );
+      float crown = ( 1.0 - smoothstep( 0.2, 0.62, r ) ) * ROAD_CROWN * smoothstep( 0.34, 0.52, meso.a * 0.5 + fine.g * 0.5 );
+      float verge = smoothstep( ROAD_VERGE, r + ( fine.a - 0.5 ) * 1.2 );
+      float turf = clamp( crown + verge * 0.9, 0.0, 1.0 ) * b.x;
+      float mud = ( rut * 0.85 ) * ( b.x - turf );
+      a.x += turf * 0.6; a.y += turf * 0.3; a.z += turf * 0.1 + mud;
+      b.x -= turf + mud;
+    }
+  }
+
+  float top = max( max( max( a.x, a.y ), max( a.z, a.w ) ), max( max( b.x, b.y ), max( b.z, b.w ) ) );
+  float total = 1e-5;
+  float cut = top * 0.09;
+  #ifdef GROUND_DEEP
+  int lead = 0;
+  for ( int i = 0; i < 4; i ++ ) {
+    if ( a[ i ] >= top ) lead = i;
+    if ( b[ i ] >= top ) lead = i + 4;
+  }
+  if ( groundLevel > 1.5 && dist < 14.0 ) groundDeep( lead, n, dpx.xz, dpy.xz, zone.x, dist );
+  #endif
+  for ( int i = 0; i < 4; i ++ ) {
+    if ( a[ i ] > cut ) groundAdd( i, a[ i ] - cut, n, axis, dpx, dpy, zone, near, total );
+    if ( b[ i ] > cut ) groundAdd( i + 4, b[ i ] - cut, n, axis, dpx, dpy, zone, near, total );
+  }
+  gAlbedo /= total; gNormal /= total; gRough /= total; gAo /= total; gHeight /= total;
+  #ifdef GROUND_DEEP
+  // Grano de cerca: la misma textura, mucho más chica.
+  float micro = ( 1.0 - smoothstep( MICRO_REACH, dist ) ) * axis.y;
+  if ( micro > 0.01 && lead != 5 ) {
+    vec4 mc, md; vec2 mb;
+    float ms = MICRO_SCALE;
+    groundRead( lead, ( vWorld.xz + gShift ) * ms, dpx.xz * ms, dpy.xz * ms, 3.0, false, mc, md, mb );
+    gNormal += vec3( mb.x, 0.0, mb.y ) * MICRO_BUMP * micro;
+    gAlbedo *= mix( 1.0, 0.72 + 0.56 * md.a, micro * 0.7 );
+  }
+  #endif
+  gAlbedo *= mix( 0.74, 1.24, macro.r * 0.6 + meso.g * 0.4 );
+  gAlbedo = mix( gAlbedo, gAlbedo * vec3( 1.09, 1.0, 0.86 ), macro.b );
+  // Manchones más oscuros y verdosos: humedad del suelo.
+  gAlbedo *= mix( vec3( 1.0 ), vec3( 0.72, 0.8, 0.74 ), smoothstep( 0.5, 0.75, macro.g * 0.5 + meso.a * 0.5 ) );
+  // Sombra propia entre los terrones y las piedras.
+  gAlbedo *= mix( 1.0, 0.62 + 0.76 * gHeight, 0.55 * near );
+  // Relieve de escala media: sostiene la luz donde la textura ya se promedió.
+  vec2 hill = ( texture2D( noiseMap, vWorld.xz * 0.011 ).rg - 0.5 ) + ( meso.ba - 0.5 ) * 0.6;
+  gNormal = gNormal * mix( GROUND_BUMP * 0.55, GROUND_BUMP, near ) + vec3( hill.x, 0.0, hill.y ) * mix( 0.1, GROUND_HILLS, far );
+  gNormal.xz += rutSlope;
+  // Seco, nada brilla contra el sol bajo.
+  gRough = max( gRough, 0.84 );
+
+  // Mojado: lo que junta agua (barro, camino, arena) se oscurece y brilla más que el pasto y la roca.
+  float sum = a.x + a.y + a.z + a.w + b.x + b.y + b.z + b.w + 1e-5;
+  float mudShare = clamp( ( a.z + b.x ) / sum, 0.0, 1.0 );
+  float soak = clamp( ( mudShare + b.z * 0.9 / sum + ( a.w + b.y ) * 0.65 / sum ), 0.35, 1.0 );
+  float low = clamp( 0.75 + ( 0.5 - gHeight ) * 1.2 + ( meso.r - 0.5 ) * 0.8 + rut * 0.3, 0.0, 1.0 );
+  float damp = weather.x * low * ( 1.0 - 0.8 * clamp( b.w, 0.0, 1.0 ) );
+  // Orilla y fondo del mar, siempre mojados.
+  float shore = 1.0 - smoothstep( 0.15, 0.95, vWorld.y + ( meso.r - 0.5 ) * 0.5 );
+  damp = max( damp, shore );
+
+  // Charcos: donde el suelo es barro casi plano y la altura del material queda debajo del nivel del agua.
+  float slope = sqrt( max( 1.0 - n.y * n.y, 0.0 ) ) / max( n.y, 0.05 );
+  float flatness = 1.0 - smoothstep( PUDDLE_SLOPE, slope );
+  if ( weather.x > 0.02 && flatness > 0.0 && mudShare > 0.2 && dist < 260.0 && vWorld.y > 0.4 ) {
+    float basin = meso.b * 0.5 + macro.a * 0.12 + fine.b * 0.18 + gHeight * 0.2;
+    float level = mix( PUDDLE_START, PUDDLE_FULL, weather.x ) + rut * RUT_WATER;
+    level -= ( 1.0 - smoothstep( 0.35, 0.8, mudShare ) ) * 0.3 + ( 1.0 - flatness ) * 0.3;
+    float under = level - basin;
+    float blur = 0.012 + far * 0.05;
+    gPuddle = smoothstep( 0.0, blur, under );
+    // Borde húmedo alrededor del agua.
+    damp = max( damp, smoothstep( - 0.07, 0.0, under ) );
+    // Lo playo deja ver el barro; lo hondo, agua turbia.
+    gAlbedo = mix( gAlbedo, mix( gAlbedo * 0.5, PUDDLE_COLOR, smoothstep( 0.0, 0.1, under ) ), gPuddle );
+  }
+  gAlbedo *= mix( 1.0, WET_DARK, damp * soak * ( 1.0 - gPuddle ) );
+  gRough = mix( gRough, mix( WET_GRASS_ROUGH, WET_ROUGH, smoothstep( 0.4, 0.9, soak ) ), damp );
+  gRough = mix( gRough, PUDDLE_ROUGH, gPuddle );
+  gAo = mix( gAo, 1.0, gPuddle );
+  // El agua empareja el relieve.
+  gNormal *= 1.0 - max( shore * 0.5, damp * 0.2 * soak );
+  gNormal = normalize( n + gNormal * ( 1.0 - gPuddle ) );
+  if ( gPuddle > 0.01 ) {
+    vec2 ripple = ( textureLod( noiseMap, vWorld.xz * 0.31 + time * vec2( 0.021, 0.013 ), clamp( log2( dist * 0.1 ), 0.0, 6.0 ) ).rg - 0.5 ) * 0.02 * weather.w;
+    #ifndef LOW_QUALITY
+      if ( weather.z > 0.02 && dist < 30.0 ) ripple += rainRings( vWorld.xz, weather.z ) * ( 1.0 - smoothstep( 15.0, 30.0, dist ) );
+    #endif
+    gNormal = normalize( mix( gNormal, vec3( ripple.x, 1.0, ripple.y ), gPuddle ) );
+  }
+  diffuseColor.rgb = gAlbedo;
+}
+"#
+
+/// La oclusión de las texturas y lo que tapan del cielo los árboles y las lomas en el reflejo de un charco.
+const GROUND_AO: str = r#"
+{
+  vec3 back = reflect( normalize( vFogRay ), gNormal );
+  float open = mix( 1.0, mix( PUDDLE_SURROUND, 1.0, smoothstep( 0.04, 0.4, back.y ) ), gPuddle );
+  float shade = mix( gShade, 1.0, gPuddle );
+  reflectedLight.directDiffuse *= shade;
+  reflectedLight.directSpecular *= shade;
+  gAo *= mix( 1.0, shade, DEEP_SHADE_SKY );
+  reflectedLight.indirectDiffuse *= gAo;
+  reflectedLight.indirectSpecular *= gAo * open;
+}
+"#
+
+/// `trees_end` = hasta dónde se dibujan árboles, en metros. `level` = `Settings.terrain`: entre 2 y 3 alcanza con
+/// `groundLevel`; para cruzar de 1 a 2 hay que armar otro.
+pub fn terrain_material(t: GroundTextures, trees_end: f64, level: u8) -> amon.gfx.Material {
+    let packed: str = if t.large { "#define GROUND_PACKED\n" } else { "" }
+    // El paralaje se compila solo si se usa: en Windows alarga la entrada.
+    let deep: str = if level >= 2 { "#define GROUND_DEEP\n" } else { "" }
+    let scale: Vec<f32> = []
+    let tint: Vec<f32> = []
+    for m in t.meters { scale.push((1.0 / m).to_f32()) }
+    for layer in GROUND_TINT { for v in layer { tint.push(v.to_f32()) } }
+    amon.gfx.Material {
+        name: "suelo", roughness: 1.0, metalness: 0.0, sky_fog: true
+        textures: [
+            amon.gfx.ExtraTexture { name: "groundColor", texture: t.color },
+            amon.gfx.ExtraTexture { name: "groundDetail", texture: t.detail },
+            amon.gfx.ExtraTexture { name: "roadMap", texture: t.road },
+        ]
+        uniforms: [
+            amon.gfx.Uniform { name: "groundScale", size: 1, values: scale },
+            amon.gfx.Uniform { name: "groundTint", size: 3, values: tint },
+            amon.gfx.Uniform { name: "forestFade", size: 2, values: [(trees_end * 0.6).to_f32(), (trees_end * 0.95).to_f32()] },
+            amon.gfx.Uniform { name: "roadScale", size: 1, values: [t.road_scale.to_f32()] },
+            amon.gfx.Uniform { name: "groundLevel", size: 1, values: [level.to_f64().to_f32()] },
+        ]
+        pieces: [
+            amon.gfx.replace_piece("pars_vertex", "attribute vec4 matA; attribute vec4 matB; varying vec4 vMatA; varying vec4 vMatB; varying vec3 vWorld; varying vec3 vWorldNormal;"),
+            amon.gfx.after_piece("begin_vertex", "vMatA = matA; vMatB = matB; vWorldNormal = normal; vWorld = ( modelMatrix * vec4( position, 1.0 ) ).xyz;"),
+            amon.gfx.replace_piece("pars_fragment", "$packed$deep$GROUND_LOOK$RAIN_RINGS$GROUND_PARS"),
+            amon.gfx.replace_piece("map_fragment", GROUND_MAIN),
+            amon.gfx.replace_piece("roughnessmap_fragment", "float roughnessFactor = clamp( gRough, 0.05, 1.0 );"),
+            amon.gfx.replace_piece("normal_fragment_maps", "normal = normalize( ( viewMatrix * vec4( gNormal, 0.0 ) ).xyz );"),
+            amon.gfx.replace_piece("aomap_fragment", GROUND_AO),
+        ]
+    }
+}
+
+/// Lo que vale el mapa de caminos lejos de todos.
+const ROAD_NONE: f64 = 100.0
+
+/// Puntos por lado del mapa de caminos: uno cada 4 m, y a lo sumo 1024.
+priv fn road_side(world_size: u32) -> u64 { std.num.min(world_size.to_u64() / 4, 1024) }
+
+/// Para cada punto del mapa, cuánto hay en x y en z desde el eje del camino más cercano: con eso el suelo sabe dónde van las
+/// huellas (y entre un punto y otro se interpola sin error, porque en un tramo recto cambia parejo). Es solo dibujo.
+/// `segments` = `Globals.roads`.
+pub fn road_offsets(segments: [f32], world_size: u32) -> Vec<f32> {
+    let side = road_side(world_size)
+    let texel = world_size.to_f64() / side.to_f64()
+    let half = world_size.to_f64() / 2.0
+    let reach = texel * 3.0
+    let out: Vec<f32> = Vec.filled(side * side * 2, ROAD_NONE.to_f32())
+    let last = side.to_f64() - 1.0
+    for k in 0..segments.len() / 8 {
+        let ax = segments[k * 8].to_f64()
+        let az = segments[k * 8 + 1].to_f64()
+        let bx = segments[k * 8 + 4].to_f64()
+        let bz = segments[k * 8 + 5].to_f64()
+        let dx = bx - ax
+        let dz = bz - az
+        let square = dx * dx + dz * dz
+        if !(square > 0.0001) { continue }
+        let x0 = ((ax.min(bx) - reach + half) / texel).floor().max(0.0).min(last).to_u64()
+        let x1 = ((ax.max(bx) + reach + half) / texel).ceil().max(0.0).min(last).to_u64()
+        let z0 = ((az.min(bz) - reach + half) / texel).floor().max(0.0).min(last).to_u64()
+        let z1 = ((az.max(bz) + reach + half) / texel).ceil().max(0.0).min(last).to_u64()
+        for z in z0..z1 + 1 {
+            let pz = (z.to_f64() + 0.5) * texel - half - az
+            for x in x0..x1 + 1 {
+                let px = (x.to_f64() + 0.5) * texel - half - ax
+                let t = ((px * dx + pz * dz) / square).max(0.0).min(1.0)
+                let ex = px - dx * t
+                let ez = pz - dz * t
+                let d2 = ex * ex + ez * ez
+                let at = (z * side + x) * 2
+                let ox = out[at].to_f64()
+                let oz = out[at + 1].to_f64()
+                if d2 > reach * reach || d2 >= ox * ox + oz * oz { continue }
+                out[at] = ex.to_f32()
+                out[at + 1] = ez.to_f32()
+            }
+        }
+    }
+    out
+}
+
+/// Pone el mapa de caminos del mundo. `material` = el del suelo, o 0 si todavía no se armó.
+pub fn GroundTextures.set_roads(mut t: GroundTextures, mut r: amon.gfx.Renderer, material: u32, w: amon.worldgen.World) needs { amon.web.Gl } {
+    if w.globals.roads.len() == 0 { return }
+    let side = road_side(w.params.size).to_u32()
+    let offsets = road_offsets(w.globals.roads, w.params.size)
+    let data: Vec<u16> = Vec.with_capacity(offsets.len())
+    for v in offsets { data.push(amon.gfx.half(v.to_f64())) }
+    let fresh = r.texture(amon.gfx.TextureSpec { width: side, height: side, format: .Rg16f })
+    r.write_half(fresh, data)
+    t.road_scale = 1.0 / w.params.size.to_f64()
+    if material != 0 {
+        r.set_texture(material, "roadMap", fresh)
+        let value: [f32; 1] = [t.road_scale.to_f32()]
+        r.set_uniform(material, "roadScale", value)
+    }
+    r.free_texture(t.road)
+    t.road = fresh
+}
+
+/// Una baldosa en la GPU: posición, normal y los dos bloques de materiales.
+@derive(Copy)
+pub struct TileMesh { pub mesh: u32 = 0, buffers: [u32; 4] = [0; 4] }
+
+/// Los buffers se reciclan: nunca se borran durante el juego. El 0 es «ninguna».
+pub struct TilePool {
+    pub tiles: Vec<TileMesh> = []
+    priv free: Vec<u32> = []
+    priv index: u32 = 0
+}
+
+/// Bytes por vértice y principio de cada atributo dentro de la malla que manda el Worker.
+const PART_BYTES: [u32; 4] = [12, 4, 4, 4]
+const PART_AT: [u64; 4] = [0, 53820, 71760, 89700]
+pub const TILE_UPLOAD_STEPS: u32 = 5
+
+/// Reserva memoria de antemano, así crear buffers no cuesta mientras se corre.
+pub fn TilePool.new(mut r: amon.gfx.Renderer, count: u32) -> TilePool needs { amon.web.Gl } {
+    let p = TilePool { tiles: [TileMesh {}], index: r.indices_u16(tile_indices()) }
+    for _ in 0..count {
+        let made = make_tile(mut p, mut r)
+        p.free.push(made)
+    }
+    p
+}
+
+priv fn make_tile(mut p: TilePool, mut r: amon.gfx.Renderer) -> u32 needs { amon.web.Gl } {
+    let tile = TileMesh {}
+    let attributes: Vec<amon.gfx.Attribute> = []
+    for i in 0u64..4 {
+        let buffer = r.vertex_space(TILE_VERTICES.to_u32() * PART_BYTES[i])
+        tile.buffers[i] = buffer
+        let name: str = if i == 0 { "position" } else if i == 1 { "normal" } else if i == 2 { "matA" } else { "matB" }
+        let location = amon.gfx.attribute_location(name) ?? 0
+        let kind = if i == 0 { amon.gfx.FLOAT } else if i == 1 { amon.gfx.BYTE } else { amon.gfx.UNSIGNED_BYTE }
+        attributes.push(amon.gfx.Attribute { location, buffer, size: if i == 0 { 3 } else { 4 }, kind, normalized: i > 0 })
+    }
+    tile.mesh = r.mesh(amon.gfx.MeshSpec { attributes, index: p.index, count: TILE_INDICES.to_u32() })
+    p.tiles.push(tile)
+    (p.tiles.len() - 1).to_u32()
+}
+
+pub fn TilePool.take(mut p: TilePool, mut r: amon.gfx.Renderer) -> u32 needs { amon.web.Gl } {
+    let old = p.free.pop() ?? 0
+    if old != 0 { old } else { make_tile(mut p, mut r) }
+}
+
+pub fn TilePool.release(mut p: TilePool, tile: u32) { p.free.push(tile) }
+
+/// Un paso por atributo y uno más para la esfera: así una baldosa se puede repartir entre dos cuadros.
+pub fn TilePool.upload(p: TilePool, mut r: amon.gfx.Renderer, tile: u32, step: u32, blob: u32, size: f64, range: TileRange) needs { amon.web.Gl } {
+    let t = p.tiles[tile]
+    if step < 4 {
+        r.write_blob(t.buffers[step], 0, blob, PART_AT[step].to_u32(), TILE_VERTICES.to_u32() * PART_BYTES[step])
+        return
+    }
+    let half = size / 2.0
+    let tall = (range.max - range.min) / 2.0
+    r.set_sphere(t.mesh, amon.gfx.Sphere { center: amon.gfx.vec3(half, (range.min + range.max) / 2.0, half), radius: (half * half * 2.0 + tall * tall).sqrt() })
+}

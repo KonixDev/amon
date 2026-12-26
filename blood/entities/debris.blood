@@ -1,0 +1,401 @@
+/// Lo chico que salta y cae: astillas, esquirlas, casquillos, terrones, agujas de pino, gotas y polvo. Mallas con luz y
+/// peso, contra el plano del suelo de donde salieron. Cupos fijos: no asigna memoria al jugar.
+namespace amon.entities
+
+/// El suelo cerca de un punto, como un plano. `water` = nivel del agua, o muy abajo si no hay.
+@derive(Copy)
+pub struct Patch { pub x: f64 = 0.0, pub z: f64 = 0.0, pub y: f64 = -1000.0, pub gx: f64 = 0.0, pub gz: f64 = 0.0, pub water: f64 = -1000.0 }
+pub fn Patch.height(p: Patch, x: f64, z: f64) -> f64 { p.y + p.gx * (x - p.x) + p.gz * (z - p.z) }
+
+/// El giro que acuesta algo parado sobre la ladera. Más arriba que el terreno hay un piso construido: queda derecho.
+pub fn lying_on(p: Patch, y: f64) -> amon.gfx.Quat {
+    if y > p.y + 0.25 { return amon.gfx.Quat {} }
+    let up = amon.gfx.vec3(0.0, 1.0, 0.0)
+    amon.gfx.Quat.from_unit_vectors(up, amon.gfx.vec3(-p.gx.max(-1.2).min(1.2), 1.0, -p.gz.max(-1.2).min(1.2)).normalize())
+}
+
+const CHIP: u8 = 0
+const BARK: u8 = 1
+const SHARD: u8 = 2
+const CLOD: u8 = 3
+const NEEDLE: u8 = 4
+const DROP: u8 = 5
+const CASING: u8 = 6
+const BIT_KINDS: u64 = 7
+/// Por nivel de `particles`.
+const BIT_LIMIT: [u64; 4] = [90, 200, 340, 480]
+const DUST_LIMIT: [u64; 4] = [10, 22, 40, 56]
+const GRAVITY: f64 = 9.81
+
+@derive(Copy)
+priv struct Bit {
+    kind: u8 = 0
+    at: amon.gfx.Vec3 = amon.gfx.Vec3 {}
+    vel: amon.gfx.Vec3 = amon.gfx.Vec3 {}
+    turn: amon.gfx.Quat = amon.gfx.Quat {}
+    axis: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    spin: f64 = 0.0
+    size: f64 = 1.0
+    left: f64 = 0.0
+    patch: Patch = Patch {}
+    touched: bool = false
+}
+
+/// Nube blanda: crece, frena y se va.
+@derive(Copy)
+priv struct Dust {
+    at: amon.gfx.Vec3 = amon.gfx.Vec3 {}
+    vel: amon.gfx.Vec3 = amon.gfx.Vec3 {}
+    left: f64 = 0.0
+    duration: f64 = 1.0
+    from: f64 = 0.2
+    to: f64 = 1.0
+    opacity: f64 = 0.4
+    color: amon.gfx.Vec3 = amon.gfx.Vec3 {}
+    turn: f64 = 0.0
+}
+
+/// Cuánto rebota, cuánto lo frena el aire y qué radio tiene cada cosa.
+@derive(Copy)
+priv struct BitWeight { bounce: f64, drag: f64, radius: f64, rub: f64 }
+priv fn weight_of(kind: u8) -> BitWeight {
+    match kind {
+        CHIP => BitWeight { bounce: 0.22, drag: 1.1, radius: 0.006, rub: 7.0 }
+        BARK => BitWeight { bounce: 0.15, drag: 1.4, radius: 0.007, rub: 8.0 }
+        SHARD => BitWeight { bounce: 0.34, drag: 0.2, radius: 0.012, rub: 3.5 }
+        CLOD => BitWeight { bounce: 0.08, drag: 0.4, radius: 0.012, rub: 9.0 }
+        NEEDLE => BitWeight { bounce: 0.0, drag: 4.5, radius: 0.003, rub: 12.0 }
+        DROP => BitWeight { bounce: 0.0, drag: 0.6, radius: 0.0, rub: 0.0 }
+        _ => BitWeight { bounce: 0.42, drag: 0.15, radius: 0.006, rub: 1.6 }
+    }
+}
+
+pub struct Debris {
+    pub patch: Patch = Patch {}
+    bits: Vec<Bit> = []
+    dust: Vec<Dust> = []
+    next_bit: u64 = 0
+    next_dust: u64 = 0
+    limit: u64 = 200
+    dust_limit: u64 = 22
+    pub alive: bool = false
+    /// Dónde pegó por primera vez cada casquillo: lo vacía quien pone los sonidos.
+    pub taps: Vec<amon.gfx.Vec3> = []
+    eye: amon.gfx.Vec3 = amon.gfx.Vec3 {}
+    /// Cuánto llovió: con barro no hay polvo.
+    wet: f64 = 0.0
+    meshes: Vec<u32> = []
+    looks: Vec<u32> = []
+    cloud: u32 = 0
+    rows: Vec<Vec<f32>> = []
+    dice: Dice = Dice { seed: 0x5bd1e995 }
+}
+
+pub fn Debris.new() -> Debris {
+    let d = Debris { bits: Vec.filled(480, Bit {}), dust: Vec.filled(56, Dust {}), taps: Vec.with_capacity(16) }
+    for _ in 0..BIT_KINDS { d.rows.push(Vec.with_capacity(16 * 480)) }
+    d
+}
+
+/// Mancha de humo: manchones sobre un redondel, sin borde que se note.
+priv fn cloud_pixels() -> Vec<u8> {
+    let dice = Dice { seed: 0x2545f491 }
+    let grid: Vec<f64> = []
+    for _ in 0..289 { grid.push(dice.roll()) }
+    let out: Vec<u8> = Vec.with_capacity(64 * 64 * 4)
+    for y in 0..64 {
+        for x in 0..64 {
+            let value: f64 = 0.0
+            let part: f64 = 0.55
+            let cells: f64 = 4.0
+            for _ in 0..3 {
+                let u = x.to_f64() / 64.0 * cells
+                let v = y.to_f64() / 64.0 * cells
+                let iu = u.floor()
+                let iv = v.floor()
+                let fu = (u - iu) * (u - iu) * (3.0 - 2.0 * (u - iu))
+                let fv = (v - iv) * (v - iv) * (3.0 - 2.0 * (v - iv))
+                let at = (iv * 17.0 + iu).to_u64()
+                let top = grid[at] + (grid[at + 1] - grid[at]) * fu
+                let low = grid[at + 17] + (grid[at + 18] - grid[at + 17]) * fu
+                value += (top + (low - top) * fv) * part
+                part *= 0.5
+                cells *= 2.0
+            }
+            let d = (x.to_f64() - 31.5).hypot(y.to_f64() - 31.5) / 31.5
+            let round = (1.0 - d).max(0.0)
+            let a = (round * round * (3.0 - 2.0 * round) * (0.25 + value * 1.25)).min(1.0)
+            for _ in 0..3 { out.push((215.0 + value * 40.0).min(255.0).to_u8()) }
+            out.push((a * 255.0).to_u8())
+        }
+    }
+    out
+}
+
+priv fn bit_shape(kind: u8) -> amon.gfx.Geometry {
+    match kind {
+        CHIP => cylinder_geometry(0.002, 0.009, 0.075, 3)
+        BARK => amon.gfx.box_geometry(0.030, 0.007, 0.052)
+        SHARD => cylinder_geometry(0.004, 0.017, 0.024, 4)
+        CLOD => amon.gfx.sphere_geometry(0.018, 6, 4)
+        NEEDLE => amon.gfx.box_geometry(0.0025, 0.0012, 0.055)
+        DROP => amon.gfx.sphere_geometry(0.007, 5, 4)
+        _ => cylinder_geometry(0.0049, 0.0052, 0.019, 9)
+    }
+}
+
+pub fn Debris.make(mut d: Debris, mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
+    if d.meshes.len() > 0 { return }
+    for kind in 0u8..7 {
+        let look = match kind {
+            CHIP => standard_look("astilla", 0xb98d57, 0.85, 0.0)
+            BARK => standard_look("corteza", 0x4b3a2b, 0.95, 0.0)
+            SHARD => standard_look("esquirla", 0x777670, 0.9, 0.0)
+            CLOD => standard_look("terrón", 0x3a2c1f, 0.95, 0.0)
+            NEEDLE => standard_look("aguja", 0x3c4a28, 0.9, 0.0)
+            DROP => amon.gfx.Material { opacity: 0.42, blending: .Alpha, depth_write: false, ..standard_look("gota", 0xa9bcc4, 0.08, 0.0) }
+            _ => standard_look("casquillo", 0xb98a3c, 0.32, 0.9)
+        }
+        let mesh = r.instanced(r.geometry(bit_shape(kind), amon.gfx.TRIANGLES), 480)
+        let material = r.material(look)
+        r.prepare(amon.gfx.Draw { mesh, material })
+        d.meshes.push(mesh)
+        d.looks.push(material)
+    }
+    let texture = r.texture(amon.gfx.TextureSpec { width: 64, height: 64, mipmaps: true })
+    r.write_pixels(texture, 0, cloud_pixels())
+    r.mipmaps(texture)
+    d.cloud = r.material(amon.gfx.Material { name: "polvo", kind: .Sprite, map: texture, blending: .Alpha, depth_write: false })
+}
+
+priv fn Debris.spread(mut d: Debris, amount: f64) -> f64 { (d.dice.roll() * 2.0 - 1.0) * amount }
+
+priv fn Debris.throw_bit(mut d: Debris, kind: u8, at: amon.gfx.Vec3, vel: amon.gfx.Vec3, size: f64, life: f64) {
+    let i = d.next_bit % d.limit
+    d.next_bit = (i + 1) % d.limit
+    let axis = amon.gfx.vec3(d.spread(1.0), d.spread(1.0), d.spread(1.0) + 0.01).normalize()
+    d.bits[i] = Bit {
+        kind, at, vel, axis, turn: amon.gfx.Quat.from_axis_angle(axis, d.dice.roll() * std.f64.TAU), spin: 6.0 + d.dice.roll() * 22.0
+        size, left: life * (0.75 + d.dice.roll() * 0.5), patch: d.patch
+    }
+    d.alive = true
+}
+
+priv fn Debris.puff(mut d: Debris, at: amon.gfx.Vec3, vel: amon.gfx.Vec3, from: f64, to: f64, seconds: f64, opacity: f64, hex: u32) {
+    let i = d.next_dust % d.dust_limit
+    d.next_dust = (i + 1) % d.dust_limit
+    let duration = seconds * (0.8 + d.dice.roll() * 0.4)
+    d.dust[i] = Dust { at, vel, left: duration, duration, from, to, opacity, color: amon.gfx.color(hex), turn: d.dice.roll() * std.f64.TAU }
+    d.alive = true
+}
+
+/// `count` pedazos que salen de `at` hacia quien pegó, en abanico.
+priv fn Debris.burst(mut d: Debris, kind: u8, at: amon.gfx.Vec3, count: u64, speed: f64, life: f64) {
+    let dx = d.eye.x - at.x
+    let dz = d.eye.z - at.z
+    let far = dx.hypot(dz).max(0.01)
+    let some = (count * d.limit + 199) / 200
+    for _ in 0..some {
+        let push = speed * (0.35 + d.dice.roll() * 0.75)
+        let vel = amon.gfx.vec3(dx / far * push * 0.6 + d.spread(speed * 0.55), push * (0.35 + d.dice.roll() * 0.6), dz / far * push * 0.6 + d.spread(speed * 0.55))
+        d.throw_bit(kind, at.add_scaled(vel, 0.01), vel, 0.55 + d.dice.roll() * 0.95, life)
+    }
+}
+
+pub fn Debris.impact(mut d: Debris, kind: u8, at: amon.gfx.Vec3) {
+    let still = amon.gfx.vec3(0.0, 0.25, 0.0)
+    match kind {
+        amon.protocol.ImpactKind.WOOD => {
+            d.burst(CHIP, at, 9, 2.6, 5.0)
+            d.burst(BARK, at, 5, 1.9, 5.0)
+            d.puff(at, still, 0.10, 0.45, 0.5, 0.20, 0x9a8059)
+        }
+        amon.protocol.ImpactKind.STONE => {
+            d.burst(SHARD, at, 11, 3.0, 5.0)
+            d.puff(at, still, 0.10, 0.6, 0.7, 0.32, 0x9b9890)
+        }
+        amon.protocol.ImpactKind.METAL => { d.burst(SHARD, at, 3, 2.6, 2.5) }
+        amon.protocol.ImpactKind.DIRT => {
+            d.burst(CLOD, at, 11, 2.4, 4.0)
+            d.puff(at, amon.gfx.vec3(0.0, 0.9, 0.0), 0.10, 0.75, 0.8, if d.wet > 0.4 { 0.22 } else { 0.42 }, 0x5e4c38)
+        }
+        amon.protocol.ImpactKind.EXPLOSION => {
+            d.burst(CLOD, at, 34, 7.0, 5.0)
+            d.burst(SHARD, at, 16, 8.0, 5.0)
+            for i in 0..10 {
+                let a = i.to_f64() / 10.0 * std.f64.TAU + d.spread(0.3)
+                d.puff(at.add(amon.gfx.vec3(a.cos() * 0.5, 0.25, a.sin() * 0.5)), amon.gfx.vec3(a.cos() * 4.2, 0.7 + d.dice.roll(), a.sin() * 4.2), 0.7, 3.4, 2.4, 0.5, 0x57493a)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Un pie en el suelo, a `going` m/s.
+pub fn Debris.footfall(mut d: Debris, patch: Patch, at: amon.gfx.Vec3, going: amon.gfx.Vec3, power: f64, wet: bool) {
+    d.patch = patch
+    if wet {
+        let drops = (5.0 + power * 14.0).to_u64()
+        for _ in 0..drops {
+            let a = d.dice.roll() * std.f64.TAU
+            let out = 0.5 + d.dice.roll() * 1.3 * power
+            d.throw_bit(DROP, amon.gfx.vec3(at.x + a.cos() * 0.1, at.y + 0.02, at.z + a.sin() * 0.1), amon.gfx.vec3(a.cos() * out + going.x * 0.35, 0.8 + d.dice.roll() * 1.7 * power, a.sin() * out + going.z * 0.35), 0.6 + d.dice.roll() * 1.2, 1.2)
+        }
+        d.puff(at, amon.gfx.vec3(0.0, 0.5, 0.0), 0.12, 0.5 + power * 0.4, 0.45, 0.16, 0xb9c6cb)
+        return
+    }
+    if power < 0.45 { return }
+    // El pie patea para atrás.
+    let bits = (power * 4.0).to_u64()
+    for _ in 0..bits {
+        d.throw_bit(CLOD, amon.gfx.vec3(at.x + d.spread(0.08), at.y + 0.02, at.z + d.spread(0.08)), amon.gfx.vec3(going.x * 0.1 + d.spread(0.5), 0.6 + d.dice.roll() * 1.1, going.z * 0.1 + d.spread(0.5)), 0.35 + d.dice.roll() * 0.5, 2.0)
+    }
+    if d.wet < 0.4 { d.puff(at.add(amon.gfx.vec3(0.0, 0.06, 0.0)), amon.gfx.vec3(going.x * 0.12, 0.22, going.z * 0.12), 0.14, 0.7, 0.9, 0.16 * power, 0x7a6a53) }
+}
+
+pub fn casing_of(item: u8) -> bool { item == amon.protocol.ItemId.PISTOL_9MM || item == amon.protocol.ItemId.SMG || item == amon.protocol.ItemId.SHOTGUN || item == amon.protocol.ItemId.BOLT_RIFLE }
+
+pub fn Debris.eject(mut d: Debris, at: amon.gfx.Vec3, way: amon.gfx.Vec3) {
+    let out = way.normalize().scale(1.7 + d.dice.roll() * 0.9)
+    d.throw_bit(CASING, at, amon.gfx.vec3(out.x + d.spread(0.25), out.y + 0.5, out.z + d.spread(0.25)), 1.0, 9.0)
+}
+
+/// Un árbol pegó en el suelo, de `base` a `tip`.
+pub fn Debris.tree_down(mut d: Debris, base: amon.gfx.Vec3, tip: amon.gfx.Vec3, power: f64) {
+    let way = tip.sub(base)
+    let flat = (way.x * way.x + way.z * way.z).max(0.01)
+    let old = d.patch
+    d.patch = Patch { x: base.x, z: base.z, y: base.y, gx: way.x * way.y / flat, gz: way.z * way.y / flat }
+    let long = flat.sqrt()
+    let side = amon.gfx.vec3(-way.z / long, 0.0, way.x / long)
+    let strong = (power / 9.0).min(1.0)
+    for i in 0..14 {
+        let along = 0.18 + i.to_f64() / 13.0 * 0.8
+        let where_ = if i % 2 == 0 { 1.0 } else { -1.0 }
+        let at = base.add_scaled(way, along).add_scaled(side, where_ * (0.3 + d.dice.roll() * 0.8))
+        let out = 0.8 + d.dice.roll() * 1.4 * strong
+        d.puff(at.add(amon.gfx.vec3(0.0, 0.25, 0.0)), amon.gfx.vec3(side.x * where_ * out, 0.35 + d.dice.roll() * 0.5, side.z * where_ * out), 0.6, 2.2 + d.dice.roll(), 1.9, (if d.wet > 0.4 { 0.20 } else { 0.34 }) * strong, 0x6d5f4b)
+    }
+    let needles = d.limit / 3
+    for _ in 0..needles {
+        let at = base.add_scaled(way, 0.3 + d.dice.roll() * 0.7).add_scaled(side, d.spread(1.6))
+        d.throw_bit(NEEDLE, at.add(amon.gfx.vec3(0.0, 0.4 + d.dice.roll() * 1.6, 0.0)), amon.gfx.vec3(d.spread(1.8), 0.8 + d.dice.roll() * 2.0, d.spread(1.8)), 0.8 + d.dice.roll() * 0.8, 6.0)
+    }
+    for _ in 0..d.limit / 14 {
+        let at = base.add_scaled(way, 0.1 + d.dice.roll() * 0.6)
+        d.throw_bit(BARK, at.add(amon.gfx.vec3(0.0, 0.3, 0.0)), amon.gfx.vec3(d.spread(1.6), 1.0 + d.dice.roll() * 1.4, d.spread(1.6)), 0.8 + d.dice.roll() * 0.9, 6.0)
+    }
+    d.patch = old
+}
+
+/// Una piedra se partió: `size` es su radio.
+pub fn Debris.rock_split(mut d: Debris, patch: Patch, at: amon.gfx.Vec3, size: f64) {
+    d.patch = patch
+    let middle = at.add(amon.gfx.vec3(0.0, size * 0.5, 0.0))
+    d.burst(SHARD, middle, 26, 3.2, 7.0)
+    for _ in 0..5 {
+        d.puff(middle.add(amon.gfx.vec3(d.spread(size * 0.7), d.spread(size * 0.3), d.spread(size * 0.7))), amon.gfx.vec3(d.spread(0.9), 0.3 + d.dice.roll() * 0.5, d.spread(0.9)), 0.4, 1.5 + d.dice.roll() * 0.6, 1.4, 0.34, 0x8f8b82)
+    }
+}
+
+/// Un cuadro de un pedazo: cae, rebota, rueda y se frena sobre el plano.
+priv fn fly(mut b: Bit, dt: f64) -> bool {
+    let w = weight_of(b.kind)
+    b.left -= dt
+    b.vel.y -= GRAVITY * dt
+    let slow = (-w.drag * dt).exp()
+    b.vel = b.vel.scale(slow)
+    b.at = b.at.add_scaled(b.vel, dt)
+    b.turn = amon.gfx.Quat.from_axis_angle(b.axis, b.spin * dt).mul(b.turn)
+    let floor = b.patch.height(b.at.x, b.at.z) + w.radius * b.size
+    if b.at.y < b.patch.water && b.kind != DROP {
+        // En el agua se hunde despacio.
+        b.vel = b.vel.scale((-6.0 * dt).exp())
+    }
+    if b.at.y > floor && !(b.kind == DROP && b.at.y < b.patch.water) { return false }
+    if b.kind == DROP {
+        b.left = 0.0
+        return false
+    }
+    let first = !b.touched
+    b.touched = true
+    b.at.y = floor
+    let up = 1.0 / (1.0 + b.patch.gx * b.patch.gx + b.patch.gz * b.patch.gz).sqrt()
+    let n = amon.gfx.vec3(-b.patch.gx * up, up, -b.patch.gz * up)
+    let into = b.vel.dot(n)
+    if into < 0.0 {
+        // Lo que rebota sale por la normal; lo que roza se frena.
+        let back = if into < -0.45 { 1.0 + w.bounce } else { 1.0 }
+        b.vel = b.vel.add_scaled(n, -into * back)
+        let grip = (-w.rub * dt).exp() * (if into < -0.45 { 0.72 } else { 1.0 })
+        b.vel = b.vel.scale(grip)
+        b.spin = if into < -0.45 { b.spin * 0.6 } else { b.vel.length() / (w.radius * 2.0 + 0.004) * 0.35 }
+    }
+    if b.vel.length() < 0.06 && n.y > 0.8 {
+        b.vel = amon.gfx.Vec3 {}
+        b.spin = 0.0
+    }
+    first
+}
+
+pub fn Debris.frame(mut d: Debris, mut r: amon.gfx.Renderer, look: EffectLook, dt: f64) needs { amon.web.Gl } {
+    d.eye = r.camera.position
+    d.wet = r.light.wetness
+    let level = std.num.min(r.settings.particles, 3)
+    d.limit = BIT_LIMIT[level]
+    d.dust_limit = DUST_LIMIT[level]
+    if !d.alive { return }
+    d.step(dt)
+    for kind in 0..BIT_KINDS {
+        if d.rows[kind].len() == 0 { continue }
+        r.set_matrices(d.meshes[kind], d.rows[kind])
+        r.push(amon.gfx.Draw { mesh: d.meshes[kind], material: d.looks[kind], cull: false })
+    }
+    // El polvo no tiene brillo propio: toma la luz del cielo y algo de la del sol.
+    let sun = (r.light.key_direction.y.max(0.0) * 0.5 + 0.1)
+    let light = r.light.sky.add_scaled(r.light.key_color, sun).scale(1.0 / std.f64.PI)
+    for p in d.dust {
+        if p.left <= 0.0 { continue }
+        let t = 1.0 - p.left / p.duration
+        let size = p.from + (p.to - p.from) * (1.0 - (1.0 - t) * (1.0 - t))
+        let shown = p.opacity * (t * 9.0).min(1.0) * (1.0 - t) * (1.0 - t * 0.4)
+        r.push(amon.gfx.Draw {
+            mesh: look.quad, material: d.cloud, matrix: amon.gfx.Mat4.compose(p.at, amon.gfx.Quat {}, amon.gfx.vec3(size, size, 1.0)), cull: false, receive: false
+            color: [(p.color.x * light.x).to_f32(), (p.color.y * light.y).to_f32(), (p.color.z * light.z).to_f32(), shown.to_f32()]
+            extra: [(p.turn + t * 0.5).to_f32(), 0.0, 0.0, 0.0]
+        })
+    }
+}
+
+/// Mueve todo y deja en `rows` las matrices de lo que se ve.
+pub fn Debris.step(mut d: Debris, dt: f64) {
+    for kind in 0..BIT_KINDS { d.rows[kind].clear() }
+    d.alive = false
+    for i in 0..d.bits.len() {
+        if d.bits[i].left <= 0.0 { continue }
+        d.alive = true
+        let b = d.bits[i]
+        let first = fly(mut b, dt)
+        d.bits[i] = b
+        if first && b.kind == CASING && d.taps.len() < 16 { d.taps.push(b.at) }
+        // Al final se achica en vez de cortarse de golpe.
+        let k = b.size * (b.left / 0.5).max(0.0).min(1.0)
+        if k > 0.0 { amon.gfx.Mat4.compose(b.at, b.turn, amon.gfx.vec3(k, k, k)).push(mut d.rows[b.kind]) }
+    }
+    for i in 0..d.dust.len() {
+        if d.dust[i].left <= 0.0 { continue }
+        d.alive = true
+        let p = d.dust[i]
+        p.left -= dt
+        p.at = p.at.add_scaled(p.vel, dt)
+        p.vel = p.vel.scale((-1.9 * dt).exp())
+        d.dust[i] = p
+    }
+}
+
+/// Cuántos pedazos hay en el aire o en el suelo.
+pub fn Debris.count(d: Debris) -> u64 {
+    let n: u64 = 0
+    for b in d.bits { if b.left > 0.0 { n += 1 } }
+    n
+}

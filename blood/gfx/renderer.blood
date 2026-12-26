@@ -1,0 +1,1472 @@
+/// El dibujo: texturas, buffers, mallas, materiales y los pasos de un cuadro. Cada cosa es un número (0 = ninguna).
+///
+/// Un cuadro: `begin_frame` → luces y `aim_cascade` → `push` de todo lo que se ve → `end_frame`, que ordena,
+/// dibuja las sombras que se hayan pedido, lo opaco, lo transparente y los pases finales (`post.blood`). Nadie llama a WebGL por su cuenta.
+/// Una vez que las listas llegaron a su tamaño, un cuadro no asigna memoria.
+namespace amon.gfx
+
+const ARRAY_BUFFER: u32 = 0x8892
+const ELEMENT_ARRAY_BUFFER: u32 = 0x8893
+const UNIFORM_BUFFER: u32 = 0x8A11
+const STATIC_DRAW: u32 = 0x88E4
+const DYNAMIC_DRAW: u32 = 0x88E8
+const TEXTURE_2D: u32 = 0x0DE1
+const TEXTURE_2D_ARRAY: u32 = 0x8C1A
+const HALF_FLOAT: u32 = 0x140B
+const CULL_FACE: u32 = 0x0B44
+const DEPTH_TEST: u32 = 0x0B71
+const BLEND: u32 = 0x0BE2
+const ALPHA_TO_COVERAGE: u32 = 0x809E
+const COLOR_ATTACHMENT: u32 = 0x8CE0
+const DEPTH_ATTACHMENT: u32 = 0x8D00
+const FRONT: u32 = 0x0404
+const BACK: u32 = 0x0405
+const CW: u32 = 0x0900
+const CCW: u32 = 0x0901
+
+pub const POINTS: u32 = 0
+pub const LINES: u32 = 1
+pub const TRIANGLES: u32 = 4
+
+/// Lugar fijo de cada textura: así un programa las recuerda desde que se enlaza.
+const UNIT_SHADOW: u32 = 0
+const UNIT_DFG: u32 = 1
+const UNIT_SKY: u32 = 2
+const UNIT_NOISE: u32 = 3
+const UNIT_BONES: u32 = 4
+const UNIT_BATCH: u32 = 5
+const UNIT_BATCH_IDS: u32 = 6
+const UNIT_MAP: u32 = 7
+const UNIT_NORMAL: u32 = 8
+const UNIT_ORM: u32 = 9
+const UNIT_EMISSIVE: u32 = 10
+const UNIT_EXTRA: u32 = 11
+/// El mapa de sombra otra vez, leído como número (`plain_unit`): busca quién tapa.
+const UNIT_SHADOW_PLAIN: u32 = 20
+const UNITS: u64 = 21
+
+/// Cada pasada tiene su tramo del bloque `Frame`, alineado a 256 bytes.
+const FRAME_STRIDE: u64 = 384
+const FRAME_BYTES: u32 = 1536
+
+const HAS_INSTANCES: u32 = 1
+const HAS_BONES: u32 = 2
+const HAS_MORPH: u32 = 4
+const HAS_BATCH: u32 = 8
+const FOR_DEPTH: u32 = 16
+
+/// Huesos por esqueleto: el ancho de la textura es cuatro veces esto.
+const MAX_BONES: u32 = 128
+
+// — Texturas —
+
+@derive(Copy, Eq)
+pub enum TextureFormat {
+    /// Color: se guarda en sRGB y el shader lo lee lineal.
+    Srgb8
+    /// Datos: normales, rugosidad, ruido.
+    Rgba8
+    Rgba16f
+    Rg16f
+    R16f
+    Rgba32f
+    R32ui
+    /// Mapa de sombra: el shader pregunta si algo está más lejos.
+    Depth
+    /// Profundidad que se lee como número. Va con `linear: false`.
+    DepthPlain
+}
+
+@derive(Copy)
+priv struct FormatCodes { internal: u32, format: u32, kind: u32 }
+
+priv fn TextureFormat.codes(f: TextureFormat) -> FormatCodes {
+    match f {
+        .Srgb8 => FormatCodes { internal: 0x8C43, format: 0x1908, kind: UNSIGNED_BYTE },
+        .Rgba8 => FormatCodes { internal: 0x8058, format: 0x1908, kind: UNSIGNED_BYTE },
+        .Rgba16f => FormatCodes { internal: 0x881A, format: 0x1908, kind: HALF_FLOAT },
+        .Rg16f => FormatCodes { internal: 0x822F, format: 0x8227, kind: HALF_FLOAT },
+        .R16f => FormatCodes { internal: 0x822D, format: 0x1903, kind: HALF_FLOAT },
+        .Rgba32f => FormatCodes { internal: 0x8814, format: 0x1908, kind: FLOAT },
+        .R32ui => FormatCodes { internal: 0x8236, format: 0x8D94, kind: UNSIGNED_INT },
+        .Depth | .DepthPlain => FormatCodes { internal: 0x81A6, format: 0x1902, kind: UNSIGNED_INT },
+    }
+}
+
+@derive(Copy)
+pub struct TextureSpec {
+    pub width: u32
+    pub height: u32
+    /// 0 = textura 2D; más = arreglo de esa cantidad de capas.
+    pub layers: u32 = 0
+    pub format: TextureFormat = .Rgba8
+    /// Con mapas chicos: hay que llamar a `mipmaps` después de subir.
+    pub mipmaps: bool = false
+    pub repeat_x: bool = false
+    pub repeat_y: bool = false
+    pub linear: bool = true
+    /// Se recorta al máximo de la placa. 1 = sin.
+    pub anisotropy: f64 = 1.0
+}
+
+@derive(Copy)
+priv struct Texture { gl: u32 = 0, target: u32 = TEXTURE_2D, spec: TextureSpec = TextureSpec { width: 1, height: 1 } }
+
+// — Buffers y mallas —
+
+@derive(Copy)
+priv struct Buffer { gl: u32 = 0, target: u32 = ARRAY_BUFFER, bytes: u32 = 0 }
+
+/// De dónde sale un atributo de los vértices (o de las copias, con `divisor` 1).
+@derive(Copy)
+pub struct Attribute {
+    /// De `attribute_location`.
+    pub location: u32
+    pub buffer: u32
+    pub size: u32
+    pub kind: u32 = FLOAT
+    pub normalized: bool = false
+    /// 0 = pegados.
+    pub stride: u32 = 0
+    pub offset: u32 = 0
+    pub divisor: u32 = 0
+}
+
+/// Lo que se dibuja: atributos, índices y su esfera.
+pub struct MeshSpec {
+    pub attributes: Vec<Attribute>
+    /// Buffer de índices; 0 = sin índices.
+    pub index: u32 = 0
+    pub index_kind: u32 = UNSIGNED_SHORT
+    /// Primer byte de los índices, o primer vértice.
+    pub first: u32 = 0
+    pub count: u32
+    pub mode: u32 = TRIANGLES
+    pub sphere: Sphere = Sphere {}
+    /// Copias cuando `Draw.instances` no dice otra cosa.
+    pub instances: u32 = 1
+}
+
+priv struct Mesh {
+    vao: u32 = 0
+    spec: MeshSpec
+    /// Buffer de matrices de `instanced`; 0 = no es de copias.
+    matrices: u32 = 0
+    morph: bool = false
+    /// Los que se sueltan con la malla.
+    owned: Vec<u32> = []
+}
+
+// — Materiales —
+
+@derive(Copy, Eq)
+pub enum Side { Front, Back, Double }
+
+@derive(Copy, Eq)
+pub enum Blending {
+    /// Opaco: va en la primera lista, de cerca a lejos.
+    Opaque
+    /// Transparente: va después, de lejos a cerca.
+    Alpha
+    Additive
+}
+
+pub struct ExtraTexture { pub name: str, pub texture: u32 }
+
+/// `size` números por elemento (1 a 4; 9 y 16 = matrices).
+pub struct Uniform { pub name: str, pub size: u32, pub values: Vec<f32> }
+
+/// Un material. Los valores por defecto son los de `MeshStandardMaterial`.
+pub struct Material {
+    /// Sale en los errores de compilación.
+    pub name: str
+    pub kind: ShaderKind = .Standard
+    /// Lineal.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub opacity: f64 = 1.0
+    pub roughness: f64 = 1.0
+    pub metalness: f64 = 0.0
+    pub emissive: Vec3 = Vec3 {}
+    pub map: u32 = 0
+    pub normal_map: u32 = 0
+    /// En X y en Y. Los `.glb` tienen la V para abajo: van con `[1, −1]`.
+    pub normal_scale: [f64; 2] = [1.0, 1.0]
+    /// Oclusión, rugosidad y metal en R, G y B.
+    pub orm_map: u32 = 0
+    pub has_ao: bool = false
+    pub ao_intensity: f64 = 1.0
+    pub emissive_map: u32 = 0
+    /// Nueve números por columnas; vacío = los uv como vienen.
+    pub uv_transform: Vec<f32> = []
+    /// 0 = sin recorte.
+    pub alpha_test: f64 = 0.0
+    /// El de la sombra; negativo = el mismo.
+    pub shadow_alpha_test: f64 = -1.0
+    /// El borde del recorte lo suaviza el MSAA.
+    pub alpha_to_coverage: bool = false
+    pub vertex_colors: bool = false
+    pub side: Side = .Front
+    /// Caras que hacen sombra; `None` = las de atrás, como Three.js.
+    pub shadow_side: Option<Side> = .None
+    /// El reverso se ilumina con la normal de frente: follaje.
+    pub soft_normal: bool = false
+    pub blending: Blending = .Opaque
+    pub depth_write: bool = true
+    pub depth_test: bool = true
+    pub tone_mapped: bool = true
+    pub fog: bool = true
+    /// Niebla con el color exacto del cielo detrás del punto; si no, con el del horizonte.
+    pub sky_fog: bool = false
+    /// Recibe sombra (además, cada `Draw` puede decir que no).
+    pub shadows: bool = true
+    pub pieces: Vec<Piece> = []
+    /// Solo con `kind: .Raw`: los dos shaders, sin encabezado y con `#include` de los trozos.
+    pub vertex: str = ""
+    pub fragment: str = ""
+    /// Hasta ocho texturas propias, si el shader no pasa de las 16 en total; el shader declara su `uniform sampler2D` o `sampler2DArray`.
+    pub textures: Vec<ExtraTexture> = []
+    pub uniforms: Vec<Uniform> = []
+}
+
+priv struct MaterialSlot {
+    spec: Material
+    /// Programa por combinación de `HAS_*` y `FOR_DEPTH`; 0 = sin armar.
+    programs: [u32; 32] = [0; 32]
+    version: u32 = 1
+}
+
+@derive(Copy)
+priv struct Locations {
+    model: i32 = -1
+    model_view: i32 = -1
+    normal: i32 = -1
+    color: i32 = -1
+    extra: i32 = -1
+    receive: i32 = -1
+    bone_row: i32 = -1
+    morph: i32 = -1
+    draw_id: i32 = -1
+    diffuse: i32 = -1
+    opacity: i32 = -1
+    roughness: i32 = -1
+    metalness: i32 = -1
+    emissive: i32 = -1
+    alpha_test: i32 = -1
+    ao: i32 = -1
+    normal_scale: i32 = -1
+    uv: i32 = -1
+}
+
+priv struct Program {
+    gl: u32 = 0
+    hash: u64 = 0
+    /// 0 = compilando, 1 = listo, 2 = falló.
+    state: u32 = 0
+    depth: bool = false
+    /// Samplers propios, en orden.
+    samplers: Vec<str> = []
+    names: Vec<str> = []
+    locations: Locations = Locations {}
+    uniforms: Vec<i32> = []
+    /// Lo último que se le subió.
+    material: u32 = 0
+    version: u32 = 0
+    draw_color: [f32; 4] = [-1.0; 4]
+    draw_extra: [f32; 4] = [-1.0; 4]
+    receive: i32 = -1
+}
+
+// — Lo que cambia en cada cuadro —
+
+@derive(Copy)
+pub struct Camera {
+    pub position: Vec3 = Vec3 {}
+    pub rotation: Quat = Quat {}
+    /// Vertical, en grados.
+    pub fov: f64 = 75.0
+    pub near: f64 = 0.2
+    pub far: f64 = 12000.0
+}
+
+/// Sol o luna, ambiente, niebla y exposición. Los colores son lineales y ya multiplicados por su intensidad.
+@derive(Copy)
+pub struct Lighting {
+    /// Hacia el astro.
+    pub key_direction: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub key_color: Vec3 = Vec3 { x: 3.0, y: 3.0, z: 3.0 }
+    pub sky: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub ground: Vec3 = Vec3 { x: 0.06, y: 0.06, z: 0.06 }
+    pub fog_color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub fog_density: f64 = 0.0002
+    pub fog_height: f64 = 160.0
+    pub exposure: f64 = 1.0
+    /// Clima, de 0 a 1. En los shaders, `weather.x y z w`.
+    pub wetness: f64 = 0.0
+    pub clouds: f64 = 0.5
+    pub rain: f64 = 0.0
+    pub wind: f64 = 0.3
+    /// El color del cielo hacia +x, −x, +z y −z respecto del promedio: le da rumbo a la luz ambiente. 1 = parejo.
+    pub sides: [Vec3; 4] = [Vec3 { x: 1.0, y: 1.0, z: 1.0 }; 4]
+}
+
+@derive(Copy)
+pub struct PointLight { pub position: Vec3, pub color: Vec3, pub distance: f64 = 0.0, pub decay: f64 = 2.0 }
+
+/// Un mapa de sombra: cubre `half` metros para cada lado.
+@derive(Copy)
+pub struct CascadeSpec {
+    pub half: f64
+    /// Texels de desenfoque.
+    pub radius: f64 = 1.0
+    pub bias: f64 = 0.0
+    pub normal_bias: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct Cascade {
+    spec: CascadeSpec
+    projection: Mat4 = Mat4 { m: IDENTITY }
+    view: Mat4 = Mat4 { m: IDENTITY }
+    matrix: Mat4 = Mat4 { m: IDENTITY }
+    frustum: Frustum = Frustum {}
+    /// Hay que redibujarla en este cuadro.
+    due: bool = false
+}
+
+/// Todas las cascadas, para `Draw.cast`. El bit 2 vale también para la cuarta, si la hay.
+pub const CAST_ALL: u32 = 7
+
+/// Un dibujo: qué, con qué material y dónde.
+@derive(Copy)
+pub struct Draw {
+    pub mesh: u32 = 0
+    pub material: u32 = 0
+    pub matrix: Mat4 = Mat4 { m: IDENTITY }
+    /// Multiplica al color y a la opacidad del material: con eso un solo material sirve para muchos carteles.
+    pub color: [f32; 4] = [1.0; 4]
+    /// Sprite: `[giro, 0, 0, 0]`. Puntos: `[tamaño en metros, 0, 0, 0]`. En un material propio, lo que quiera.
+    pub extra: [f32; 4] = [0.0; 4]
+    /// Textura en lugar de `Material.map` (que tiene que tener alguna): un material para todos los nombres.
+    pub map: u32 = 0
+    /// Copias; negativo = las de la malla.
+    pub instances: i32 = -1
+    /// Fila que devolvió `bones`; negativo = sin esqueleto.
+    pub bones: i32 = -1
+    /// Cuánto de la segunda forma, de 0 a 1.
+    pub morph: f64 = 0.0
+    /// Dentro de su lista (opaca o transparente), primero los más bajos. De −100 a 100.
+    pub order: i32 = 0
+    /// Sale en la pasada de la cámara.
+    pub visible: bool = true
+    /// Cascadas en las que hace sombra: bit 0 la más cercana, bit 2 de la tercera en adelante.
+    pub cast: u32 = 0
+    pub receive: bool = true
+    /// Descartar por la esfera de la malla. `false` si se deforma o ya se recortó.
+    pub cull: bool = true
+    /// Ocupa el frente del rango de profundidad: el arma no se mete en las paredes.
+    pub front: bool = false
+    /// Lote de `batch`; con eso no hace falta malla.
+    pub batch: u32 = 0
+}
+
+/// Estado de WebGL que ya está puesto: lo que no cambia no se vuelve a mandar.
+priv struct State {
+    program: u32 = 0
+    vao: u32 = 0
+    textures: [u32; 21] = [0; 21]
+    /// Unidad activa: sobre ella escriben las subidas.
+    unit: u32 = 99
+    cull: u32 = 0
+    front_face: u32 = CCW
+    blend: u32 = 0
+    depth_write: u32 = 9
+    depth_test: u32 = 9
+    coverage: u32 = 9
+    front: bool = false
+    frame: u32 = 99
+}
+
+pub struct Renderer {
+    /// Píxeles del canvas.
+    pub width: u32 = 1
+    pub height: u32 = 1
+    pub camera: Camera = Camera {}
+    pub light: Lighting = Lighting {}
+    pub grade: Grade = Grade {}
+    /// Se cambian con `set_settings`; `settings_version` sube cada vez.
+    pub settings: Settings = Settings {}
+    pub settings_version: u32 = 0
+    pub mist: Mist = Mist {}
+    /// Altura del suelo alrededor de la cámara: de ahí para arriba se afinan los bancos de niebla.
+    pub ground: f64 = 0.0
+    /// Segundos: el `time` de los shaders.
+    pub time: f64 = 0.0
+    /// Del último cuadro.
+    pub calls: u32 = 0
+    pub triangles: u64 = 0
+    /// Dibujos que se saltearon porque su programa todavía se compila.
+    pub waiting: u32 = 0
+    /// Recorte de la cámara, listo desde `begin_frame`.
+    pub frustum: Frustum = Frustum {}
+    pub view: Mat4 = Mat4 { m: IDENTITY }
+    pub projection: Mat4 = Mat4 { m: IDENTITY }
+
+    /// Mundo → pantalla del cuadro anterior, y dónde estaba el ojo: para volver a encontrar cada punto.
+    priv before: Mat4 = Mat4 { m: IDENTITY }
+    priv before_eye: Vec3 = Vec3 {}
+    priv frames: u32 = 0
+    priv anisotropy: f64 = 1.0
+    priv multi: bool = false
+    priv textures: Vec<Texture> = []
+    priv buffers: Vec<Buffer> = []
+    priv meshes: Vec<Mesh> = []
+    priv materials: Vec<MaterialSlot> = []
+    priv programs: Vec<Program> = []
+    priv batches: Vec<Batch> = []
+    priv free_textures: Vec<u32> = []
+    priv free_buffers: Vec<u32> = []
+    priv free_meshes: Vec<u32> = []
+    priv state: State = State {}
+    priv screen: Screen = Screen {}
+    priv lights: Vec<PointLight> = []
+    priv draws: Vec<Draw> = []
+    /// Programa de cada dibujo, en la cámara y en la sombra.
+    priv draw_programs: Vec<[u32; 2]> = []
+    priv opaque: Vec<u64> = []
+    priv clear: Vec<u64> = []
+    priv shadow: Vec<Vec<u64>> = []
+    priv cascades: Vec<Cascade> = []
+    priv frame: Vec<f32> = []
+    priv frame_buffer: u32 = 0
+    priv shadow_texture: u32 = 0
+    priv shadow_side: u32 = 0
+    priv shadow_framebuffers: Vec<u32> = []
+    priv sky_texture: u32 = 0
+    priv noise_texture: u32 = 0
+    priv dfg_texture: u32 = 0
+    priv bone_texture: u32 = 0
+    priv bone_rows: u32 = 0
+    priv next_row: u32 = 0
+    priv bone_data: Vec<f32> = []
+    priv scratch: Vec<f32> = []
+}
+
+pub fn Renderer.new() -> Renderer needs { amon.web.Gl } {
+    let r = Renderer {}
+    r.anisotropy = amon.web.Gl.info(0).to_f64()
+    r.multi = amon.web.Gl.info(2) != 0
+    // El 0 es «ninguno» en todas las tablas.
+    r.textures.push(Texture {})
+    r.buffers.push(Buffer {})
+    r.meshes.push(Mesh { spec: MeshSpec { attributes: [], count: 0 } })
+    r.materials.push(MaterialSlot { spec: Material { name: "" } })
+    r.programs.push(Program { state: 2 })
+    r.batches.push(Batch {})
+    r.scratch = Vec.filled(64, 0.0)
+    r.frame = Vec.filled(FRAME_STRIDE * (MAX_CASCADES + 1), 0.0)
+    for _ in 0..MAX_CASCADES { r.shadow.push([]) }
+    amon.web.Gl.plain_unit(UNIT_SHADOW_PLAIN)
+    amon.web.Gl.depth_func(0x0203)
+    amon.web.Gl.enable(DEPTH_TEST, true)
+    r.frame_buffer = r.reserve(UNIFORM_BUFFER, (r.frame.len() * 4).to_u32())
+    r.dfg_texture = r.texture(TextureSpec { width: 16, height: 16, format: .Rg16f })
+    r.write_half(r.dfg_texture, DFG)
+    // Un texel de cada una hasta que lleguen las de verdad.
+    let grey: [u8; 4] = [128; 4]
+    r.noise_texture = r.texture(TextureSpec { width: 1, height: 1 })
+    r.write_pixels(r.noise_texture, 0, grey)
+    r.sky_texture = r.texture(TextureSpec { width: 1, height: 1 })
+    r.write_pixels(r.sky_texture, 0, grey)
+    r.grow_bones(8)
+    r
+}
+
+/// `scale` = píxeles por píxel de la página. Se llama al empezar y cuando cambia la ventana.
+pub fn Renderer.resize(mut r: Renderer, width: u32, height: u32, scale: f64) needs { amon.web.Gl } {
+    r.width = (width.to_f64() * scale).floor().max(1.0).to_u32()
+    r.height = (height.to_f64() * scale).floor().max(1.0).to_u32()
+    amon.web.Gl.canvas_size(r.width, r.height)
+}
+
+// — Texturas —
+
+/// Deja la textura en `unit`, si no estaba.
+priv fn bind(mut r: Renderer, unit: u32, texture: u32) needs { amon.web.Gl } {
+    if r.state.textures[unit] == texture { return }
+    r.state.textures[unit] = texture
+    r.state.unit = unit
+    amon.web.Gl.bind_texture(unit, r.textures[texture].target, r.textures[texture].gl)
+}
+
+/// Lo mismo, y además la próxima subida va a parar ahí.
+priv fn bind_to_write(mut r: Renderer, unit: u32, texture: u32) needs { amon.web.Gl } {
+    if r.state.unit != unit { r.state.textures[unit] = 0 }
+    bind(mut r, unit, texture)
+}
+
+/// La unidad de trabajo para crear y subir.
+const UNIT_WORK: u32 = 15
+
+pub fn Renderer.texture(mut r: Renderer, spec: TextureSpec) -> u32 needs { amon.web.Gl } {
+    let target = if spec.layers == 0 { TEXTURE_2D } else { TEXTURE_2D_ARRAY }
+    let made = Texture { gl: amon.web.Gl.texture_new(), target, spec }
+    let id = r.free_textures.pop() ?? 0
+    if id == 0 {
+        id = r.textures.len().to_u32()
+        r.textures.push(made)
+    } else {
+        r.textures[id] = made
+    }
+    bind_to_write(mut r, UNIT_WORK, id)
+    let levels: u32 = 1
+    if spec.mipmaps {
+        let side = std.num.max(spec.width, spec.height)
+        while side > 1 {
+            side = side >> 1
+            levels += 1
+        }
+    }
+    amon.web.Gl.texture_storage(target, levels, spec.format.codes().internal, spec.width, spec.height, spec.layers)
+    let mag: u32 = if spec.linear { 0x2601 } else { 0x2600 }
+    let min: u32 = if spec.mipmaps { 0x2703 } else { mag }
+    let wrap_x: u32 = if spec.repeat_x { 0x2901 } else { 0x812F }
+    let wrap_y: u32 = if spec.repeat_y { 0x2901 } else { 0x812F }
+    amon.web.Gl.texture_params(target, min, mag, wrap_x, wrap_y, spec.anisotropy.min(r.anisotropy).to_f32(), spec.format == .Depth)
+    id
+}
+
+pub fn Renderer.free_texture(mut r: Renderer, texture: u32) needs { amon.web.Gl } {
+    if texture == 0 || r.textures[texture].gl == 0 { return }
+    for i in 0..UNITS { if r.state.textures[i] == texture { r.state.textures[i] = 0 } }
+    amon.web.Gl.texture_free(r.textures[texture].gl)
+    r.textures[texture] = Texture {}
+    r.free_textures.push(texture)
+}
+
+/// Una capa entera de 8 bits por canal, RGBA. En las 2D la capa es 0.
+pub fn Renderer.write_pixels(mut r: Renderer, texture: u32, layer: u32, data: [u8]) needs { amon.web.Gl } {
+    let t = r.textures[texture]
+    assert data.len() >= t.spec.width.to_u64() * t.spec.height.to_u64() * 4
+    bind_to_write(mut r, UNIT_WORK, texture)
+    amon.web.Gl.texture_write(t.target, 0, 0, layer, t.spec.width, t.spec.height, t.spec.format.codes().format, data)
+}
+
+/// Una textura 2D entera de números de 16 bits (`half`): tabla del cielo, profundidad del mar.
+pub fn Renderer.write_half(mut r: Renderer, texture: u32, data: [u16]) needs { amon.web.Gl } {
+    let t = r.textures[texture]
+    let codes = t.spec.format.codes()
+    let parts: u64 = match t.spec.format { .Rgba16f => 4, .Rg16f => 2, _ => 1 }
+    assert codes.kind == HALF_FLOAT && data.len() >= t.spec.width.to_u64() * t.spec.height.to_u64() * parts
+    bind_to_write(mut r, UNIT_WORK, texture)
+    amon.web.Gl.texture_write_u16(t.target, 0, 0, 0, t.spec.width, t.spec.height, codes.format, codes.kind, data)
+}
+
+/// Una capa entera desde un blob de JS (lo que manda un Worker).
+pub fn Renderer.write_blob_pixels(mut r: Renderer, texture: u32, layer: u32, blob: u32, offset: u32) needs { amon.web.Gl } {
+    let t = r.textures[texture]
+    let codes = t.spec.format.codes()
+    bind_to_write(mut r, UNIT_WORK, texture)
+    amon.web.Gl.texture_write_blob(t.target, layer, t.spec.width, t.spec.height, codes.format, codes.kind, blob, offset)
+}
+
+/// Una imagen decodificada, del mismo tamaño que la textura.
+pub fn Renderer.write_image(mut r: Renderer, texture: u32, layer: u32, image: u32) needs { amon.web.Gl } {
+    bind_to_write(mut r, UNIT_WORK, texture)
+    amon.web.Gl.texture_image(r.textures[texture].target, layer, image)
+}
+
+/// Texto con borde, para los nombres.
+pub fn Renderer.write_text(mut r: Renderer, texture: u32, pixels: u32, text: str) needs { amon.web.Gl } {
+    let t = r.textures[texture]
+    bind_to_write(mut r, UNIT_WORK, texture)
+    amon.web.Gl.texture_text(t.target, t.spec.width, t.spec.height, pixels, text)
+}
+
+pub fn Renderer.mipmaps(mut r: Renderer, texture: u32) needs { amon.web.Gl } {
+    bind_to_write(mut r, UNIT_WORK, texture)
+    amon.web.Gl.generate_mipmap(r.textures[texture].target)
+}
+
+/// La tabla del cielo (`skyTable`) y el ruido (`noiseMap`): las ven todos los shaders.
+pub fn Renderer.set_sky_table(mut r: Renderer, texture: u32) { r.sky_texture = texture }
+pub fn Renderer.set_noise(mut r: Renderer, texture: u32) { r.noise_texture = texture }
+
+// — Buffers —
+
+/// Los índices se atan al VAO que esté puesto: antes de tocarlos se lo saca.
+priv fn bind_buffer(mut r: Renderer, buffer: u32) needs { amon.web.Gl } {
+    if r.buffers[buffer].target == ELEMENT_ARRAY_BUFFER && r.state.vao != 0 {
+        r.state.vao = 0
+        amon.web.Gl.bind_vao(0)
+    }
+    amon.web.Gl.bind_buffer(r.buffers[buffer].target, r.buffers[buffer].gl)
+}
+
+priv fn Renderer.reserve(mut r: Renderer, target: u32, bytes: u32) -> u32 needs { amon.web.Gl } {
+    let made = Buffer { gl: amon.web.Gl.buffer_new(), target, bytes }
+    let id = r.free_buffers.pop() ?? 0
+    if id == 0 {
+        id = r.buffers.len().to_u32()
+        r.buffers.push(made)
+    } else {
+        r.buffers[id] = made
+    }
+    bind_buffer(mut r, id)
+    amon.web.Gl.buffer_alloc(target, bytes, DYNAMIC_DRAW)
+    id
+}
+
+/// Lugar para vértices que se van a escribir después.
+pub fn Renderer.vertex_space(mut r: Renderer, bytes: u32) -> u32 needs { amon.web.Gl } { r.reserve(ARRAY_BUFFER, bytes) }
+pub fn Renderer.index_space(mut r: Renderer, bytes: u32) -> u32 needs { amon.web.Gl } { r.reserve(ELEMENT_ARRAY_BUFFER, bytes) }
+
+pub fn Renderer.vertices(mut r: Renderer, data: [u8]) -> u32 needs { amon.web.Gl } {
+    let b = r.vertex_space(data.len().to_u32())
+    r.write(b, 0, data)
+    b
+}
+pub fn Renderer.vertices_f32(mut r: Renderer, data: [f32]) -> u32 needs { amon.web.Gl } {
+    let b = r.vertex_space((data.len() * 4).to_u32())
+    r.write_f32(b, 0, data)
+    b
+}
+pub fn Renderer.indices(mut r: Renderer, data: [u8]) -> u32 needs { amon.web.Gl } {
+    let b = r.index_space(data.len().to_u32())
+    r.write(b, 0, data)
+    b
+}
+pub fn Renderer.indices_u16(mut r: Renderer, data: [u16]) -> u32 needs { amon.web.Gl } {
+    let b = r.index_space((data.len() * 2).to_u32())
+    amon.web.Gl.buffer_write_u16(ELEMENT_ARRAY_BUFFER, 0, data)
+    b
+}
+pub fn Renderer.indices_u32(mut r: Renderer, data: [u32]) -> u32 needs { amon.web.Gl } {
+    let b = r.index_space((data.len() * 4).to_u32())
+    amon.web.Gl.buffer_write_u32(ELEMENT_ARRAY_BUFFER, 0, data)
+    b
+}
+
+/// `offset` en bytes.
+pub fn Renderer.write(mut r: Renderer, buffer: u32, offset: u32, data: [u8]) needs { amon.web.Gl } {
+    assert offset.to_u64() + data.len() <= r.buffers[buffer].bytes.to_u64()
+    bind_buffer(mut r, buffer)
+    amon.web.Gl.buffer_write(r.buffers[buffer].target, offset, data)
+}
+pub fn Renderer.write_f32(mut r: Renderer, buffer: u32, offset: u32, data: [f32]) needs { amon.web.Gl } {
+    assert offset.to_u64() + data.len() * 4 <= r.buffers[buffer].bytes.to_u64()
+    bind_buffer(mut r, buffer)
+    amon.web.Gl.buffer_write_f32(r.buffers[buffer].target, offset, data)
+}
+pub fn Renderer.write_u32(mut r: Renderer, buffer: u32, offset: u32, data: [u32]) needs { amon.web.Gl } {
+    assert offset.to_u64() + data.len() * 4 <= r.buffers[buffer].bytes.to_u64()
+    bind_buffer(mut r, buffer)
+    amon.web.Gl.buffer_write_u32(r.buffers[buffer].target, offset, data)
+}
+/// `bytes` desde `from` de un blob de JS, sin pasar por acá.
+pub fn Renderer.write_blob(mut r: Renderer, buffer: u32, offset: u32, blob: u32, from: u32, bytes: u32) needs { amon.web.Gl } {
+    assert offset.to_u64() + bytes.to_u64() <= r.buffers[buffer].bytes.to_u64()
+    bind_buffer(mut r, buffer)
+    amon.web.Gl.buffer_write_blob(r.buffers[buffer].target, offset, blob, from, bytes)
+}
+
+/// Cambia el tamaño; lo que había se pierde. Las mallas que lo usan siguen sirviendo.
+pub fn Renderer.resize_buffer(mut r: Renderer, buffer: u32, bytes: u32) needs { amon.web.Gl } {
+    r.buffers[buffer].bytes = bytes
+    bind_buffer(mut r, buffer)
+    amon.web.Gl.buffer_alloc(r.buffers[buffer].target, bytes, DYNAMIC_DRAW)
+}
+
+pub fn Renderer.free_buffer(mut r: Renderer, buffer: u32) needs { amon.web.Gl } {
+    if buffer == 0 || r.buffers[buffer].gl == 0 { return }
+    amon.web.Gl.buffer_free(r.buffers[buffer].gl)
+    r.buffers[buffer] = Buffer {}
+    r.free_buffers.push(buffer)
+}
+
+// — Mallas —
+
+/// Una malla sobre buffers que ya existen: siguen siendo de quien los hizo.
+pub fn Renderer.mesh(mut r: Renderer, move spec: MeshSpec) -> u32 needs { amon.web.Gl } {
+    let vao = amon.web.Gl.vao_new()
+    r.state.vao = vao
+    amon.web.Gl.bind_vao(vao)
+    for a in spec.attributes {
+        amon.web.Gl.bind_buffer(ARRAY_BUFFER, r.buffers[a.buffer].gl)
+        amon.web.Gl.attribute(a.location, a.size, a.kind, a.normalized, a.stride, a.offset, a.divisor)
+    }
+    if spec.index != 0 { amon.web.Gl.bind_buffer(ELEMENT_ARRAY_BUFFER, r.buffers[spec.index].gl) }
+    let made = Mesh { vao, spec }
+    let id = r.free_meshes.pop() ?? 0
+    if id == 0 {
+        id = r.meshes.len().to_u32()
+        r.meshes.push(move made)
+    } else {
+        r.meshes[id] = made
+    }
+    id
+}
+
+/// Sube una geometría y arma su malla. `mode` = `TRIANGLES`, `LINES` o `POINTS`.
+pub fn Renderer.geometry(mut r: Renderer, g: Geometry, mode: u32) -> u32 needs { amon.web.Gl } {
+    let owned: Vec<u32> = []
+    let attributes: Vec<Attribute> = []
+    if g.position.len() > 0 {
+        owned.push(r.vertices_f32(g.position))
+        attributes.push(Attribute { location: 0, buffer: owned[0], size: 3 })
+    }
+    if g.normal.len() > 0 {
+        owned.push(r.vertices_f32(g.normal))
+        attributes.push(Attribute { location: 1, buffer: owned[owned.len() - 1], size: 3 })
+    }
+    if g.uv.len() > 0 {
+        owned.push(r.vertices_f32(g.uv))
+        attributes.push(Attribute { location: 2, buffer: owned[owned.len() - 1], size: 2 })
+    }
+    if g.color.len() > 0 {
+        owned.push(r.vertices_f32(g.color))
+        attributes.push(Attribute { location: 3, buffer: owned[owned.len() - 1], size: 4 })
+    }
+    let index: u32 = 0
+    let count = g.count()
+    if g.index.len() > 0 {
+        index = r.indices_u32(g.index)
+        owned.push(index)
+        count = g.index.len()
+    }
+    let id = r.mesh(MeshSpec { attributes, index, index_kind: UNSIGNED_INT, count: count.to_u32(), mode, sphere: g.bounds().1 })
+    r.meshes[id].owned = owned
+    id
+}
+
+/// La misma forma con datos propios por copia (`divisor: 1`): comparte la geometría y tiene su propio VAO.
+pub fn Renderer.with_copies(mut r: Renderer, mesh: u32, extra: Vec<Attribute>) -> u32 needs { amon.web.Gl } {
+    let spec = r.meshes[mesh].spec.clone()
+    for a in extra { spec.attributes.push(a) }
+    spec.instances = 0
+    let morph = r.meshes[mesh].morph
+    let id = r.mesh(move spec)
+    r.meshes[id].morph = morph
+    id
+}
+
+/// La misma forma, con una matriz por copia. Arranca con lugar para `capacity` y ninguna copia.
+pub fn Renderer.instanced(mut r: Renderer, mesh: u32, capacity: u32) -> u32 needs { amon.web.Gl } {
+    let buffer = r.vertex_space(std.num.max(capacity, 1) * 64)
+    let columns: Vec<Attribute> = []
+    for k in 0u32..4 { columns.push(Attribute { location: 7 + k, buffer, size: 4, stride: 64, offset: k * 16, divisor: 1 }) }
+    let id = r.with_copies(mesh, columns)
+    r.meshes[id].matrices = buffer
+    r.meshes[id].owned.push(buffer)
+    id
+}
+
+/// La misma malla con una segunda forma (posición y normal de cada vértice): `Draw.morph` va de una a la otra.
+pub fn Renderer.with_morph(mut r: Renderer, mesh: u32, position: [f32], normal: [f32]) -> u32 needs { amon.web.Gl } {
+    let spec = r.meshes[mesh].spec.clone()
+    let owned: Vec<u32> = [r.vertices_f32(position), r.vertices_f32(normal)]
+    spec.attributes.push(Attribute { location: 11, buffer: owned[0], size: 3 })
+    spec.attributes.push(Attribute { location: 12, buffer: owned[1], size: 3 })
+    let id = r.mesh(move spec)
+    r.meshes[id].morph = true
+    r.meshes[id].owned = owned
+    id
+}
+
+/// El buffer de un atributo de la malla, para cambiarle los datos (la cuerda del arco). 0 = no lo tiene.
+pub fn Renderer.buffer_of(r: Renderer, mesh: u32, location: u32) -> u32 {
+    for a in r.meshes[mesh].spec.attributes { if a.location == location { return a.buffer } }
+    0
+}
+
+/// Las matrices de las copias: 16 números cada una (`Mat4.push`). Agranda el buffer si hace falta.
+pub fn Renderer.set_matrices(mut r: Renderer, mesh: u32, data: [f32]) needs { amon.web.Gl } {
+    let buffer = r.meshes[mesh].matrices
+    assert buffer != 0
+    let bytes = (data.len() * 4).to_u32()
+    let have = r.buffers[buffer].bytes
+    if have < bytes {
+        while have < bytes { have *= 2 }
+        r.resize_buffer(buffer, have)
+    }
+    r.write_f32(buffer, 0, data)
+    r.meshes[mesh].spec.instances = (data.len() / 16).to_u32()
+}
+
+/// Cuántas copias, en una malla con datos propios por copia.
+pub fn Renderer.set_copies(mut r: Renderer, mesh: u32, count: u32) { r.meshes[mesh].spec.instances = count }
+pub fn Renderer.set_sphere(mut r: Renderer, mesh: u32, sphere: Sphere) { r.meshes[mesh].spec.sphere = sphere }
+pub fn Renderer.sphere(r: Renderer, mesh: u32) -> Sphere { r.meshes[mesh].spec.sphere }
+
+/// Suelta la malla y los buffers que haya creado ella.
+pub fn Renderer.free_mesh(mut r: Renderer, mesh: u32) needs { amon.web.Gl } {
+    if mesh == 0 || r.meshes[mesh].vao == 0 { return }
+    if r.state.vao == r.meshes[mesh].vao { r.state.vao = 0 }
+    amon.web.Gl.vao_free(r.meshes[mesh].vao)
+    let owned = std.mem.replace(mut r.meshes[mesh].owned, [])
+    for b in owned { r.free_buffer(b) }
+    r.meshes[mesh] = Mesh { spec: MeshSpec { attributes: [], count: 0 } }
+    r.free_meshes.push(mesh)
+}
+
+// — Materiales —
+
+/// Guarda un material. El programa se arma la primera vez que se usa, o antes con `prepare`.
+pub fn Renderer.material(mut r: Renderer, move spec: Material) -> u32 {
+    assert spec.textures.len() <= 8
+    r.materials.push(MaterialSlot { spec })
+    (r.materials.len() - 1).to_u32()
+}
+
+/// El material como quedó, para copiarlo y cambiarle algo.
+pub fn Renderer.material_of(r: Renderer, material: u32) -> Material { r.materials[material].spec.clone() }
+
+/// Cambia un uniform propio. El largo tiene que ser el mismo.
+pub fn Renderer.set_uniform(mut r: Renderer, material: u32, name: str, values: [f32]) {
+    for i in 0..r.materials[material].spec.uniforms.len() {
+        if r.materials[material].spec.uniforms[i].name != name { continue }
+        assert values.len() == r.materials[material].spec.uniforms[i].values.len()
+        for k in 0..values.len() { r.materials[material].spec.uniforms[i].values[k] = values[k] }
+        r.materials[material].version += 1
+        return
+    }
+    assert false
+}
+
+/// Cambia una textura propia.
+pub fn Renderer.set_texture(mut r: Renderer, material: u32, name: str, texture: u32) {
+    for i in 0..r.materials[material].spec.textures.len() {
+        if r.materials[material].spec.textures[i].name == name {
+            r.materials[material].spec.textures[i].texture = texture
+            return
+        }
+    }
+    assert false
+}
+
+pub fn Renderer.set_color(mut r: Renderer, material: u32, color: Vec3, opacity: f64) {
+    r.materials[material].spec.color = color
+    r.materials[material].spec.opacity = opacity
+    r.materials[material].version += 1
+}
+
+priv fn define(mut out: str, on: bool, name: str) {
+    if !on { return }
+    out.push("#define ")
+    out.push(name)
+    out.push("\n")
+}
+
+/// Los `#define` de un material en una combinación. `multi` = hay `WEBGL_multi_draw`.
+pub fn material_defines(m: Material, bits: u32, multi: bool) -> str {
+    let out: str = ""
+    let depth = (bits & FOR_DEPTH) != 0
+    let alpha = if depth && m.shadow_alpha_test >= 0.0 { m.shadow_alpha_test } else { m.alpha_test }
+    define(mut out, (bits & HAS_INSTANCES) != 0, "USE_INSTANCING")
+    define(mut out, (bits & HAS_BONES) != 0, "USE_SKINNING")
+    define(mut out, (bits & HAS_MORPH) != 0, "USE_MORPH")
+    define(mut out, (bits & HAS_BATCH) != 0, "USE_BATCHING")
+    define(mut out, (bits & HAS_BATCH) != 0 && multi, "HAS_MULTI_DRAW")
+    define(mut out, m.uv_transform.len() == 9, "USE_UV_TRANSFORM")
+    define(mut out, alpha > 0.0, "USE_ALPHATEST")
+    if depth {
+        define(mut out, true, "DEPTH_PASS")
+        define(mut out, alpha > 0.0 && m.map != 0, "USE_MAP")
+        return out
+    }
+    define(mut out, m.map != 0, "USE_MAP")
+    define(mut out, m.normal_map != 0, "USE_NORMALMAP")
+    define(mut out, m.orm_map != 0, "USE_ORMMAP")
+    define(mut out, m.orm_map != 0 && m.has_ao, "USE_AOMAP")
+    define(mut out, m.emissive_map != 0, "USE_EMISSIVEMAP")
+    define(mut out, m.alpha_to_coverage, "ALPHA_TO_COVERAGE")
+    define(mut out, m.vertex_colors, "USE_COLOR")
+    define(mut out, m.side == .Double, "DOUBLE_SIDED")
+    define(mut out, m.side == .Back, "FLIP_SIDED")
+    define(mut out, m.soft_normal, "SOFT_NORMAL")
+    define(mut out, m.fog, "USE_FOG")
+    define(mut out, m.fog && m.sky_fog, "SKY_FOG")
+    define(mut out, m.tone_mapped, "TONE_MAPPING")
+    define(mut out, m.blending == .Opaque && !m.alpha_to_coverage, "OPAQUE")
+    define(mut out, m.blending == .Additive, "ADDITIVE")
+    define(mut out, m.blending != .Opaque, "BLENDED")
+    define(mut out, m.shadows && m.kind == .Standard, "USE_SHADOWMAP")
+    out
+}
+
+/// El GLSL que saldría para un material: sirve para revisarlo sin navegador.
+pub fn material_source(m: Material, bits: u32, multi: bool) -> Source fails { BadShader } {
+    any_source(m, bits, multi, false, false)?
+}
+
+/// `direct` = sin pase final: el material escribe el color terminado. `low` = con las cuentas recortadas.
+priv fn any_source(m: Material, bits: u32, multi: bool, direct: bool, low: bool) -> Source fails { BadShader } {
+    let depth = (bits & FOR_DEPTH) != 0
+    let defines = material_defines(m, bits, multi)
+    define(mut defines, direct && !depth, "DIRECT_OUTPUT")
+    define(mut defines, low && !depth, "LOW_QUALITY")
+    shader_source(m.kind, depth, defines, m.pieces, m.vertex, m.fragment)?
+}
+
+/// Programa para esa combinación: lo arma si es la primera vez. 0 = no se puede.
+priv fn program_for(mut r: Renderer, material: u32, bits: u32) -> u32 needs { amon.web.Gl } {
+    let known = r.materials[material].programs[bits]
+    if known != 0 { return known }
+    let name: str = "${r.materials[material].spec.name}${if (bits & FOR_DEPTH) != 0 { " (sombra)" } else { "" }}"
+    let source = any_source(r.materials[material].spec, bits, r.multi, !r.screen.post.hdr, !r.screen.post.hdr) catch { BadShader { why } => {
+        amon.web.Gl.log("material «$name»: $why")
+        r.programs.push(Program { state: 2 })
+        r.materials[material].programs[bits] = (r.programs.len() - 1).to_u32()
+        return r.materials[material].programs[bits]
+    } }
+    let samplers: Vec<str> = []
+    let names: Vec<str> = []
+    let hash = std.hash.xxh64(source.fragment, std.hash.xxh64(source.vertex, 7))
+    for t in r.materials[material].spec.textures {
+        hash = std.hash.xxh64(t.name, hash)
+        samplers.push(t.name.clone())
+    }
+    for u in r.materials[material].spec.uniforms {
+        hash = std.hash.xxh64(u.name, hash)
+        names.push(u.name.clone())
+    }
+    for i in 1..r.programs.len() {
+        if r.programs[i].hash == hash {
+            r.materials[material].programs[bits] = i.to_u32()
+            return i.to_u32()
+        }
+    }
+    let gl = amon.web.Gl.program_new(name, source.vertex, source.fragment, ATTRIBUTES)
+    r.programs.push(Program { gl, hash, samplers, names, depth: (bits & FOR_DEPTH) != 0 })
+    let id = (r.programs.len() - 1).to_u32()
+    r.materials[material].programs[bits] = id
+    id
+}
+
+priv fn use_program(mut r: Renderer, program: u32) needs { amon.web.Gl } {
+    if r.state.program == program { return }
+    r.state.program = program
+    amon.web.Gl.use_program(r.programs[program].gl)
+}
+
+priv fn sampler(gl: u32, name: str, unit: u32) needs { amon.web.Gl } {
+    let at = amon.web.Gl.uniform_location(gl, name)
+    if at >= 0 { amon.web.Gl.uniform_int(at, unit.to_i32()) }
+}
+
+/// Pregunta si terminó; la primera vez que está listo busca sus uniforms y fija las texturas.
+priv fn settle(mut r: Renderer, program: u32, wait: bool) needs { amon.web.Gl } {
+    if r.programs[program].state != 0 { return }
+    let gl = r.programs[program].gl
+    r.programs[program].state = amon.web.Gl.program_state(gl, wait)
+    if r.programs[program].state != 1 { return }
+    use_program(mut r, program)
+    amon.web.Gl.uniform_block(gl, "Frame", 0)
+    sampler(gl, "shadowMap", UNIT_SHADOW)
+    sampler(gl, "shadowDepth", UNIT_SHADOW_PLAIN)
+    sampler(gl, "dfgLUT", UNIT_DFG)
+    sampler(gl, "skyTable", UNIT_SKY)
+    sampler(gl, "noiseMap", UNIT_NOISE)
+    sampler(gl, "boneTexture", UNIT_BONES)
+    sampler(gl, "batchingTexture", UNIT_BATCH)
+    sampler(gl, "batchingIdTexture", UNIT_BATCH_IDS)
+    sampler(gl, "map", UNIT_MAP)
+    sampler(gl, "normalMap", UNIT_NORMAL)
+    sampler(gl, "ormMap", UNIT_ORM)
+    sampler(gl, "emissiveMap", UNIT_EMISSIVE)
+    for i in 0..r.programs[program].samplers.len() { sampler(gl, r.programs[program].samplers[i], UNIT_EXTRA + i.to_u32()) }
+    let uniforms: Vec<i32> = []
+    for name in r.programs[program].names { uniforms.push(amon.web.Gl.uniform_location(gl, name)) }
+    r.programs[program].uniforms = uniforms
+    r.programs[program].locations = Locations {
+        model: amon.web.Gl.uniform_location(gl, "modelMatrix")
+        model_view: amon.web.Gl.uniform_location(gl, "modelViewMatrix")
+        normal: amon.web.Gl.uniform_location(gl, "normalMatrix")
+        color: amon.web.Gl.uniform_location(gl, "drawColor")
+        extra: amon.web.Gl.uniform_location(gl, "drawExtra")
+        receive: amon.web.Gl.uniform_location(gl, "receiveShadow")
+        bone_row: amon.web.Gl.uniform_location(gl, "boneRow")
+        morph: amon.web.Gl.uniform_location(gl, "morphInfluence")
+        draw_id: amon.web.Gl.uniform_location(gl, "drawId")
+        diffuse: amon.web.Gl.uniform_location(gl, "diffuse")
+        opacity: amon.web.Gl.uniform_location(gl, "opacity")
+        roughness: amon.web.Gl.uniform_location(gl, "roughness")
+        metalness: amon.web.Gl.uniform_location(gl, "metalness")
+        emissive: amon.web.Gl.uniform_location(gl, "emissive")
+        alpha_test: amon.web.Gl.uniform_location(gl, "alphaTest")
+        ao: amon.web.Gl.uniform_location(gl, "aoMapIntensity")
+        normal_scale: amon.web.Gl.uniform_location(gl, "normalScale")
+        uv: amon.web.Gl.uniform_location(gl, "uvTransform")
+    }
+}
+
+/// Empieza a compilar lo que va a necesitar ese dibujo, así no aparece tarde.
+pub fn Renderer.prepare(mut r: Renderer, d: Draw) needs { amon.web.Gl } {
+    let bits = draw_bits(r, d)
+    if d.visible { let _ = program_for(mut r, d.material, bits) }
+    if d.cast != 0 { let _ = program_for(mut r, d.material, bits | FOR_DEPTH) }
+}
+
+/// Programas que todavía se compilan.
+pub fn Renderer.compiling(mut r: Renderer) -> u32 needs { amon.web.Gl } {
+    let n: u32 = 0
+    for i in 1..r.programs.len() {
+        settle(mut r, i.to_u32(), false)
+        if r.programs[i].state == 0 { n += 1 }
+    }
+    n
+}
+
+/// Espera a que terminen todos: Chrome a veces no los termina nunca si nadie le pide el resultado.
+pub fn Renderer.finish_programs(mut r: Renderer) needs { amon.web.Gl } { for i in 1..r.programs.len() { settle(mut r, i.to_u32(), true) } }
+
+/// Programas que no compilaron.
+pub fn Renderer.broken(r: Renderer) -> u32 {
+    let n: u32 = 0
+    for i in 1..r.programs.len() { if r.programs[i].state == 2 { n += 1 } }
+    n
+}
+
+// — Sombras —
+
+/// `side` = lado del mapa en píxeles, el mismo para todas. De la más chica a la más grande.
+pub fn Renderer.set_cascades(mut r: Renderer, side: u32, cascades: [CascadeSpec]) needs { amon.web.Gl } {
+    assert cascades.len() > 0 && cascades.len() <= MAX_CASCADES
+    r.free_texture(r.shadow_texture)
+    for f in r.shadow_framebuffers { amon.web.Gl.framebuffer_free(f) }
+    r.shadow_framebuffers.clear()
+    r.cascades.clear()
+    r.shadow_side = side
+    r.shadow_texture = r.texture(TextureSpec { width: side, height: side, layers: cascades.len().to_u32(), format: .Depth })
+    for i in 0..cascades.len() {
+        r.cascades.push(Cascade { spec: cascades[i], projection: Mat4.orthographic(cascades[i].half, 1.0, 900.0) })
+        let framebuffer = amon.web.Gl.framebuffer_new()
+        amon.web.Gl.bind_framebuffer(framebuffer)
+        let _ = amon.web.Gl.framebuffer_depth_layer(r.textures[r.shadow_texture].gl, i.to_u32())
+        r.shadow_framebuffers.push(framebuffer)
+    }
+    amon.web.Gl.bind_framebuffer(0)
+}
+
+/// Pide que la cascada `i` se redibuje en este cuadro, centrada un poco delante de la cámara y clavada a la
+/// grilla del mapa para que la sombra no tiemble. Sin pedirla, sigue valiendo la del cuadro anterior.
+/// Va después de `begin_frame` y antes de cualquier `push`.
+pub fn Renderer.aim_cascade(mut r: Renderer, i: u64) {
+    let dir = r.light.key_direction
+    let c = r.cascades[i].spec
+    let ahead = vec3(0.0, 0.0, -1.0).rotate(r.camera.rotation)
+    ahead.y = 0.0
+    if ahead.dot(ahead) > 1e-6 { ahead = ahead.normalize() }
+    let centre = ahead.scale(c.half * 0.55).add(r.camera.position)
+    let right = vec3(0.0, 1.0, 0.0).cross(dir).normalize()
+    let up = dir.cross(right)
+    let texel = (c.half * 2.0) / r.shadow_side.to_f64()
+    let across = (centre.dot(right) / texel + 0.5).floor() * texel
+    let along = (centre.dot(up) / texel + 0.5).floor() * texel
+    let target = Vec3 {}.add_scaled(right, across).add_scaled(up, along).add_scaled(dir, centre.dot(dir))
+    r.place_cascade(i, target, dir)
+}
+
+/// Cuántas cascadas hay.
+pub fn Renderer.cascade_count(r: Renderer) -> u64 { r.cascades.len() }
+
+/// Lo mismo con el centro a mano.
+pub fn Renderer.place_cascade(mut r: Renderer, i: u64, target: Vec3, dir: Vec3) {
+    let c = r.cascades[i]
+    c.view = Mat4.look(target.add_scaled(dir, 450.0), target, vec3(0.0, 1.0, 0.0)).inverse()
+    let whole = c.projection.mul(c.view)
+    c.frustum = Frustum.from_matrix(whole)
+    c.matrix = Mat4.compose(vec3(0.5, 0.5, 0.5), Quat {}, vec3(0.5, 0.5, 0.5)).mul(whole)
+    c.due = true
+    r.cascades[i] = c
+}
+
+// — Cuadro —
+
+pub fn Renderer.begin_frame(mut r: Renderer, camera: Camera) needs { amon.web.Gl } {
+    r.before = r.projection.mul(r.view)
+    r.before_eye = r.camera.position
+    r.camera = camera
+    r.view = Mat4.compose(camera.position, camera.rotation, vec3(1.0, 1.0, 1.0)).inverse()
+    r.projection = Mat4.perspective(camera.fov, r.width.to_f64() / r.height.to_f64(), camera.near, camera.far)
+    r.frustum = Frustum.from_matrix(r.projection.mul(r.view))
+    r.calls = 0
+    r.triangles = 0
+    r.waiting = 0
+    r.lights.clear()
+    r.draws.clear()
+    r.draw_programs.clear()
+    r.opaque.clear()
+    r.clear.clear()
+    for i in 0..r.shadow.len() { r.shadow[i].clear() }
+    if r.next_row > r.bone_rows { r.grow_bones(r.next_row * 2) }
+    r.next_row = 0
+    for i in 1..r.programs.len() { if r.programs[i].state == 0 { settle(mut r, i.to_u32(), false) } }
+}
+
+/// Luz puntual de este cuadro. Entran 6, o `MAX_POINT_LIGHTS` con las sombras en alto; las que sobran se ignoran.
+pub fn Renderer.point_light(mut r: Renderer, light: PointLight) {
+    let most: u64 = if r.settings.shadows >= 2 { MAX_POINT_LIGHTS } else { 6 }
+    if r.lights.len() >= most || light.color == vec3(0.0, 0.0, 0.0) { return }
+    r.lights.push(light)
+}
+
+priv fn Renderer.grow_bones(mut r: Renderer, rows: u32) needs { amon.web.Gl } {
+    r.free_texture(r.bone_texture)
+    r.bone_rows = rows
+    r.bone_texture = r.texture(TextureSpec { width: MAX_BONES * 4, height: rows, format: .Rgba32f, linear: false })
+}
+
+/// Sube los huesos de un cuerpo para este cuadro y devuelve su fila, para `Draw.bones`. −1 = todavía no hay lugar.
+pub fn Renderer.bones(mut r: Renderer, f: Figure, m: Model, skin: u64) -> i32 needs { amon.web.Gl } {
+    let joints = m.skins[skin].joints.len().to_u32()
+    let row = r.next_row
+    r.next_row += 1
+    if row >= r.bone_rows || joints > MAX_BONES { return -1 }
+    r.bone_data.clear()
+    f.bones(m, skin, mut r.bone_data)
+    bind_to_write(mut r, UNIT_BONES, r.bone_texture)
+    amon.web.Gl.texture_write_f32(TEXTURE_2D, 0, row, 0, joints * 4, 1, 0x1908, r.bone_data)
+    row.to_i32()
+}
+
+priv fn draw_bits(r: Renderer, d: Draw) -> u32 {
+    if d.batch != 0 { return HAS_BATCH }
+    let bits: u32 = 0
+    if r.meshes[d.mesh].matrices != 0 { bits |= HAS_INSTANCES }
+    if d.bones >= 0 { bits |= HAS_BONES }
+    if r.meshes[d.mesh].morph { bits |= HAS_MORPH }
+    bits
+}
+
+/// Pide un dibujo para este cuadro, en la cámara y en las sombras que se estén por redibujar.
+pub fn Renderer.push(mut r: Renderer, d: Draw) needs { amon.web.Gl } {
+    if r.draws.len() >= 65535 || (d.mesh == 0 && d.batch == 0) { return }
+    if d.batch == 0 && (d.instances == 0 || (d.instances < 0 && r.meshes[d.mesh].spec.instances == 0)) { return }
+    let sphere = if d.batch == 0 { r.meshes[d.mesh].spec.sphere.transform(d.matrix) } else { Sphere {} }
+    let cull = d.cull && d.batch == 0 && sphere.radius >= 0.0
+    let visible = d.visible && (!cull || r.frustum.sphere(sphere))
+    let cast: u32 = 0
+    if d.cast != 0 {
+        for i in 0..r.cascades.len() {
+            let bit = 1u32 << i.to_u32()
+            if (d.cast & (1u32 << std.num.min(i, 2).to_u32())) != 0 && r.cascades[i].due && (!cull || r.cascades[i].frustum.sphere(sphere)) { cast |= bit }
+        }
+    }
+    if !visible && cast == 0 { return }
+    let bits = draw_bits(r, d)
+    let main: u32 = 0
+    let depth: u32 = 0
+    if visible {
+        main = program_for(mut r, d.material, bits)
+        if r.programs[main].state == 0 { r.waiting += 1 }
+    }
+    if cast != 0 {
+        depth = program_for(mut r, d.material, bits | FOR_DEPTH)
+        if r.programs[depth].state == 0 { r.waiting += 1 }
+    }
+    let index = r.draws.len()
+    r.draws.push(d)
+    r.draw_programs.push([main, depth])
+    if visible && r.programs[main].state == 1 {
+        let at = if d.batch == 0 { sphere.center } else { d.matrix.position() }
+        let away = (-r.view.point(at).z).max(0.0)
+        let order = std.num.clamp(d.order + 128, 0, 255).to_u64() << 56
+        if r.materials[d.material].spec.blending == .Opaque {
+            // Mismo programa y mismo material juntos; entre iguales, de cerca a lejos.
+            let near = (away * 8.0).min(65535.0).to_u64()
+            r.opaque.push(order | (main.to_u64() << 44) | ((d.material.to_u64() & 4095) << 32) | (near << 16) | index)
+        } else {
+            r.clear.push(order | ((0xffff_ffffu64 - away.to_f32().to_bits().to_u64()) << 16) | index)
+        }
+    }
+    if cast != 0 && r.programs[depth].state == 1 {
+        for i in 0..r.cascades.len() {
+            if (cast & (1u32 << i.to_u32())) != 0 { r.shadow[i].push((depth.to_u64() << 44) | ((d.material.to_u64() & 4095) << 32) | index) }
+        }
+    }
+}
+
+priv fn put(mut out: Vec<f32>, at: u64, v: Vec3, w: f64) {
+    out[at] = v.x.to_f32()
+    out[at + 1] = v.y.to_f32()
+    out[at + 2] = v.z.to_f32()
+    out[at + 3] = w.to_f32()
+}
+
+/// Llena el tramo `slot` del bloque `Frame`: 0 = cámara, 1 en adelante = cascadas.
+priv fn fill_frame(mut r: Renderer, slot: u64) {
+    let at = slot * FRAME_STRIDE
+    let view = r.view
+    let projection = r.projection
+    if slot > 0 {
+        view = r.cascades[slot - 1].view
+        projection = r.cascades[slot - 1].projection
+    }
+    if slot == 0 { projection = jittered(r, projection) }
+    projection.write(mut r.frame, at)
+    view.write(mut r.frame, at + 16)
+    for i in 0..r.cascades.len() {
+        let c = r.cascades[i]
+        c.matrix.write(mut r.frame, at + 32 + i * 16)
+        put(mut r.frame, at + 96 + i * 4, vec3(c.spec.normal_bias, c.spec.bias, c.spec.radius), 1.0 / r.shadow_side.to_f64())
+    }
+    let l = r.light
+    put(mut r.frame, at + 112, r.camera.position, r.time)
+    put(mut r.frame, at + 116, l.sky, l.fog_density)
+    put(mut r.frame, at + 120, l.ground, l.fog_height)
+    put(mut r.frame, at + 124, l.key_color, l.exposure * r.grade.exposure)
+    put(mut r.frame, at + 128, view.direction(l.key_direction).normalize(), r.height.to_f64())
+    // Three.js la pasa a sRGB y `atmosphere.ts` la vuelve con 2.2: casi lineal, pero no igual.
+    let fog = vec3(linear_to_srgb(l.fog_color.x).max(0.0).pow(2.2), linear_to_srgb(l.fog_color.y).max(0.0).pow(2.2), linear_to_srgb(l.fog_color.z).max(0.0).pow(2.2))
+    put(mut r.frame, at + 132, fog, r.lights.len().to_f64())
+    put(mut r.frame, at + 136, view.direction(vec3(0.0, 1.0, 0.0)).normalize(), r.cascades.len().to_f64())
+    for i in 0..r.lights.len() {
+        let p = r.lights[i]
+        put(mut r.frame, at + 140 + i * 4, view.point(p.position), p.distance)
+        put(mut r.frame, at + 204 + i * 4, p.color, p.decay)
+    }
+    put(mut r.frame, at + 268, vec3(l.wetness, l.clouds, l.rain), l.wind)
+    fill_look(mut r, at + 272)
+    for i in 0..4 { put(mut r.frame, at + 300 + i * 4, l.sides[i], 0.0) }
+    // Del ojo de ahora a la pantalla de antes: en doble precisión, porque lejos del origen los metros no entran en 32 bits.
+    r.before.mul(r.view.inverse()).write(mut r.frame, at + 316)
+}
+
+priv fn use_frame(mut r: Renderer, slot: u32) needs { amon.web.Gl } {
+    if r.state.frame == slot { return }
+    r.state.frame = slot
+    amon.web.Gl.bind_buffer_range(UNIFORM_BUFFER, 0, r.buffers[r.frame_buffer].gl, slot * (FRAME_STRIDE * 4).to_u32(), FRAME_BYTES)
+}
+
+priv fn set_flag(mut known: u32, what: u32, on: bool) needs { amon.web.Gl } {
+    let next: u32 = if on { 1 } else { 0 }
+    if known == next { return }
+    known = next
+    amon.web.Gl.enable(what, on)
+}
+
+/// Caras, mezcla y profundidad.
+priv fn use_look(mut r: Renderer, material: u32, depth: bool, mirrored: bool, front: bool) needs { amon.web.Gl } {
+    let side = r.materials[material].spec.side
+    if depth {
+        side = r.materials[material].spec.shadow_side ?? match side { .Front => Side.Back, .Back => Side.Front, .Double => Side.Double }
+    }
+    let cull: u32 = match side { .Front => BACK, .Back => FRONT, .Double => 1 }
+    if r.state.cull != cull {
+        if cull == 1 {
+            amon.web.Gl.enable(CULL_FACE, false)
+        } else {
+            if r.state.cull < 2 { amon.web.Gl.enable(CULL_FACE, true) }
+            amon.web.Gl.cull_face(cull)
+        }
+        r.state.cull = cull
+    }
+    let winding = if mirrored { CW } else { CCW }
+    if r.state.front_face != winding {
+        r.state.front_face = winding
+        amon.web.Gl.front_face(winding)
+    }
+    let blending = if depth { Blending.Opaque } else { r.materials[material].spec.blending }
+    let blend: u32 = match blending { .Opaque => 1, .Alpha => 2, .Additive => 3 }
+    if r.state.blend != blend {
+        if blend == 1 {
+            amon.web.Gl.enable(BLEND, false)
+        } else {
+            if r.state.blend < 2 { amon.web.Gl.enable(BLEND, true) }
+            // El alfa del destino es la parte de luz ambiente (`post.blood`): lo que se pone encima la tapa.
+            if blend == 2 { amon.web.Gl.blend(0x0302, 0x0303, 0, 0x0303) } else { amon.web.Gl.blend(0x0302, 1, 0, 1) }
+        }
+        r.state.blend = blend
+    }
+    let write = depth || r.materials[material].spec.depth_write
+    let write_code: u32 = if write { 1 } else { 0 }
+    if r.state.depth_write != write_code {
+        r.state.depth_write = write_code
+        amon.web.Gl.depth_mask(write)
+    }
+    set_flag(mut r.state.depth_test, DEPTH_TEST, depth || r.materials[material].spec.depth_test)
+    set_flag(mut r.state.coverage, ALPHA_TO_COVERAGE, !depth && r.materials[material].spec.alpha_to_coverage)
+    if r.state.front != front {
+        r.state.front = front
+        amon.web.Gl.depth_range(0.0, if front { 0.04 } else { 1.0 })
+    }
+}
+
+priv fn send(mut r: Renderer, location: i32, size: u32, v: Vec3) needs { amon.web.Gl } {
+    if location < 0 { return }
+    r.scratch[0] = v.x.to_f32()
+    r.scratch[1] = v.y.to_f32()
+    r.scratch[2] = v.z.to_f32()
+    amon.web.Gl.uniform_floats(location, size, r.scratch, 1)
+}
+
+/// Texturas del material siempre; sus números, solo si el programa tenía los de otro.
+priv fn use_material(mut r: Renderer, program: u32, material: u32) needs { amon.web.Gl } {
+    if r.materials[material].spec.map != 0 { bind(mut r, UNIT_MAP, r.materials[material].spec.map) }
+    if !r.programs[program].depth {
+        if r.materials[material].spec.normal_map != 0 { bind(mut r, UNIT_NORMAL, r.materials[material].spec.normal_map) }
+        if r.materials[material].spec.orm_map != 0 { bind(mut r, UNIT_ORM, r.materials[material].spec.orm_map) }
+        if r.materials[material].spec.emissive_map != 0 { bind(mut r, UNIT_EMISSIVE, r.materials[material].spec.emissive_map) }
+    }
+    for i in 0..r.materials[material].spec.textures.len() {
+        let t = r.materials[material].spec.textures[i].texture
+        if t != 0 { bind(mut r, UNIT_EXTRA + i.to_u32(), t) }
+    }
+    if r.programs[program].material == material && r.programs[program].version == r.materials[material].version { return }
+    r.programs[program].material = material
+    r.programs[program].version = r.materials[material].version
+    let at = r.programs[program].locations
+    send(mut r, at.diffuse, 3, r.materials[material].spec.color)
+    send(mut r, at.opacity, 1, vec3(r.materials[material].spec.opacity, 0.0, 0.0))
+    send(mut r, at.roughness, 1, vec3(r.materials[material].spec.roughness, 0.0, 0.0))
+    send(mut r, at.metalness, 1, vec3(r.materials[material].spec.metalness, 0.0, 0.0))
+    send(mut r, at.emissive, 3, r.materials[material].spec.emissive)
+    let alpha = r.materials[material].spec.alpha_test
+    if r.programs[program].depth && r.materials[material].spec.shadow_alpha_test >= 0.0 { alpha = r.materials[material].spec.shadow_alpha_test }
+    send(mut r, at.alpha_test, 1, vec3(alpha, 0.0, 0.0))
+    send(mut r, at.ao, 1, vec3(r.materials[material].spec.ao_intensity, 0.0, 0.0))
+    let bump = r.materials[material].spec.normal_scale
+    send(mut r, at.normal_scale, 2, vec3(bump[0], bump[1], 0.0))
+    if at.uv >= 0 { amon.web.Gl.uniform_matrix(at.uv, 3, r.materials[material].spec.uv_transform, 1) }
+    for i in 0..r.programs[program].uniforms.len() {
+        let where_ = r.programs[program].uniforms[i]
+        let size = r.materials[material].spec.uniforms[i].size
+        let count = (r.materials[material].spec.uniforms[i].values.len() / size.to_u64()).to_u32()
+        if size == 9 {
+            amon.web.Gl.uniform_matrix(where_, 3, r.materials[material].spec.uniforms[i].values, count)
+        } else if size == 16 {
+            amon.web.Gl.uniform_matrix(where_, 4, r.materials[material].spec.uniforms[i].values, count)
+        } else {
+            amon.web.Gl.uniform_floats(where_, size, r.materials[material].spec.uniforms[i].values, count)
+        }
+    }
+}
+
+priv fn same_values(a: [f32; 4], b: [f32; 4]) -> bool { a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] }
+
+/// Lo que cambia de un dibujo a otro. `view` = la de la pasada.
+priv fn use_draw(mut r: Renderer, program: u32, d: Draw, view: Mat4) needs { amon.web.Gl } {
+    let at = r.programs[program].locations
+    if at.model >= 0 {
+        d.matrix.write(mut r.scratch, 0)
+        amon.web.Gl.uniform_matrix(at.model, 4, r.scratch, 1)
+    }
+    let model_view = view.mul(d.matrix)
+    if at.model_view >= 0 {
+        model_view.write(mut r.scratch, 0)
+        amon.web.Gl.uniform_matrix(at.model_view, 4, r.scratch, 1)
+    }
+    if at.normal >= 0 {
+        let n = model_view.normal()
+        for i in 0..9 { r.scratch[i] = n[i].to_f32() }
+        amon.web.Gl.uniform_matrix(at.normal, 3, r.scratch, 1)
+    }
+    if at.color >= 0 && !same_values(r.programs[program].draw_color, d.color) {
+        r.programs[program].draw_color = d.color
+        for i in 0..4 { r.scratch[i] = d.color[i] }
+        amon.web.Gl.uniform_floats(at.color, 4, r.scratch, 1)
+    }
+    if at.extra >= 0 && !same_values(r.programs[program].draw_extra, d.extra) {
+        r.programs[program].draw_extra = d.extra
+        for i in 0..4 { r.scratch[i] = d.extra[i] }
+        amon.web.Gl.uniform_floats(at.extra, 4, r.scratch, 1)
+    }
+    let receive: i32 = if d.receive { 1 } else { 0 }
+    if at.receive >= 0 && r.programs[program].receive != receive {
+        r.programs[program].receive = receive
+        amon.web.Gl.uniform_int(at.receive, receive)
+    }
+    if at.bone_row >= 0 { amon.web.Gl.uniform_int(at.bone_row, d.bones) }
+    if at.morph >= 0 { send(mut r, at.morph, 1, vec3(d.morph, 0.0, 0.0)) }
+}
+
+priv fn use_vao(mut r: Renderer, vao: u32) needs { amon.web.Gl } {
+    if r.state.vao == vao { return }
+    r.state.vao = vao
+    amon.web.Gl.bind_vao(vao)
+}
+
+/// Un dibujo de la lista. `slot` = 0 en la cámara, 1 en adelante en las cascadas.
+priv fn run(mut r: Renderer, index: u64, slot: u64) needs { amon.web.Gl } {
+    let d = r.draws[index]
+    let depth = slot > 0
+    let program = if depth { r.draw_programs[index][1] } else { r.draw_programs[index][0] }
+    let view = if depth { r.cascades[slot - 1].view } else { r.view }
+    use_program(mut r, program)
+    use_material(mut r, program, d.material)
+    if d.map != 0 { bind(mut r, UNIT_MAP, d.map) }
+    use_look(mut r, d.material, depth, d.matrix.determinant3() < 0.0, d.front && !depth)
+    use_draw(mut r, program, d, view)
+    if d.batch != 0 {
+        run_batch(mut r, d.batch, slot, r.programs[program].locations.draw_id)
+        return
+    }
+    use_vao(mut r, r.meshes[d.mesh].vao)
+    let count = r.meshes[d.mesh].spec.count
+    let first = r.meshes[d.mesh].spec.first
+    let mode = r.meshes[d.mesh].spec.mode
+    let copies = if d.instances >= 0 { d.instances.to_u32() } else { r.meshes[d.mesh].spec.instances }
+    if r.meshes[d.mesh].spec.index != 0 {
+        amon.web.Gl.draw_elements(mode, count, r.meshes[d.mesh].spec.index_kind, first, copies)
+    } else {
+        amon.web.Gl.draw_arrays(mode, first, count, copies)
+    }
+    r.calls += 1
+    if mode == TRIANGLES { r.triangles += (count / 3).to_u64() * copies.to_u64() }
+}
+
+/// Ordena y dibuja todo lo que se pidió.
+pub fn Renderer.end_frame(mut r: Renderer) needs { amon.web.Gl } {
+    fill_frame(mut r, 0)
+    for i in 0..r.cascades.len() { if r.cascades[i].due { fill_frame(mut r, i + 1) } }
+    amon.web.Gl.bind_buffer(UNIFORM_BUFFER, r.buffers[r.frame_buffer].gl)
+    amon.web.Gl.buffer_write_f32(UNIFORM_BUFFER, 0, r.frame)
+    bind(mut r, UNIT_DFG, r.dfg_texture)
+    bind(mut r, UNIT_SKY, r.sky_texture)
+    bind(mut r, UNIT_NOISE, r.noise_texture)
+    bind(mut r, UNIT_BONES, r.bone_texture)
+    r.frames = r.frames.wrapping_add(1)
+
+    for i in 0..r.cascades.len() {
+        if !r.cascades[i].due { continue }
+        r.shadow[i].sort()
+        amon.web.Gl.bind_framebuffer(r.shadow_framebuffers[i])
+        amon.web.Gl.viewport(0, 0, r.shadow_side, r.shadow_side)
+        clear_depth(mut r, false)
+        use_frame(mut r, i.to_u32() + 1)
+        for k in 0..r.shadow[i].len() { run(mut r, r.shadow[i][k] & 65535, i + 1) }
+        r.cascades[i].due = false
+    }
+
+    amon.web.Gl.bind_framebuffer(scene_framebuffer(mut r))
+    amon.web.Gl.viewport(0, 0, r.width, r.height)
+    clear_depth(mut r, true)
+    use_frame(mut r, 0)
+    if r.shadow_texture != 0 {
+        bind(mut r, UNIT_SHADOW, r.shadow_texture)
+        bind(mut r, UNIT_SHADOW_PLAIN, r.shadow_texture)
+    }
+    r.opaque.sort()
+    for k in 0..r.opaque.len() { run(mut r, r.opaque[k] & 65535, 0) }
+    r.clear.sort()
+    for k in 0..r.clear.len() { run(mut r, r.clear[k] & 65535, 0) }
+    finish_screen(mut r)
+}
+
+/// Borrar respeta la máscara y el rango de profundidad: hay que dejarlos abiertos.
+priv fn clear_depth(mut r: Renderer, color: bool) needs { amon.web.Gl } {
+    if r.state.depth_write != 1 {
+        r.state.depth_write = 1
+        amon.web.Gl.depth_mask(true)
+    }
+    if r.state.front {
+        r.state.front = false
+        amon.web.Gl.depth_range(0.0, 1.0)
+    }
+    if color {
+        amon.web.Gl.clear_color(0.0, 0.0, 0.0, 1.0)
+        amon.web.Gl.clear(0x4100)
+    } else {
+        amon.web.Gl.clear(0x0100)
+    }
+}

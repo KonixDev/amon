@@ -13,7 +13,8 @@ SRC, OUT, NAME, LIMITS = cli()
 
 
 def hammer():
-    scan("cross_pein_hammer", at=(0, 0, 0.09), turn=rot("Z", 90), scale=1.2)
+    # La cara de golpe va al frente; la cuña, del lado de quien lo empuña.
+    scan("cross_pein_hammer", at=(0, 0, 0.09), turn=rot("Z", -90), scale=1.2)
 
 
 def metal_hatchet():

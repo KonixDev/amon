@@ -1,0 +1,294 @@
+/// Golpes, disparos, daño y muerte. El cliente dice qué quiso hacer; acá se decide qué pasó.
+/// Espejo de `server/src/game/combat.ts`.
+namespace amon.server
+
+pub const TICK_MS: f64 = 1000.0 / 30.0
+pub const TICK_SEC: f64 = 1.0 / 30.0
+/// Del ojo que ve el servidor al origen del tiro: cubre el paso que el cliente lleva de ventaja.
+priv const MAX_ORIGIN_OFFSET: f64 = 1.0
+/// Vaivén de la red que se perdona en la cadencia (no sube la media).
+priv const CADENCE_TOLERANCE_MS: f64 = 50.0
+/// Un arbusto cuenta si está a menos de 40° del rumbo de la mirada, o pegado a los pies.
+priv const BUSH_COS: f64 = 0.766_044_443_118_978
+priv const BUSH_TOUCH: f64 = 0.7
+/// Proyectiles vivos por jugador: pasado esto se borran los más viejos.
+priv const MAX_PROJECTILES: u64 = 48
+
+/// Quién y con qué hizo un daño directo (cerradura, explosión). `killer` 0 = nadie.
+@derive(Eq)
+pub struct Blame { pub killer: u32 = 0, pub name: str = "", pub item: u8, pub distance: f64 = 0.0, pub from_x: f64, pub from_z: f64 }
+
+/// Cuánto hay que rebobinar para ver lo que veía el jugador: nunca más de `REWIND_MAX_MS` ni hacia adelante.
+priv fn lag_of(g: Core, seen_at: u32) -> f64 {
+    // `seen_at` viaja en u32 y da la vuelta a los 49,7 días: la resta se hace en 32 bits.
+    let lag = wire_time(g.time).wrapping_sub(seen_at).to_i32().to_f64() + (g.time - g.time.floor())
+    if lag < 0.0 { 0.0 } else if lag > amon.config.REWIND_MAX_MS { amon.config.REWIND_MAX_MS } else { lag }
+}
+
+/// Prueba `ray` contra los jugadores vivos en `time`. `hit` ya trae lo del mundo.
+priv fn raycast_players(g: Core, ray: amon.sim.Ray, except: u32, time: f64, mut hit: amon.sim.RayHit) {
+    let mid_x = ray.ox + ray.dx * ray.max * 0.5
+    let mid_z = ray.oz + ray.dz * ray.max * 0.5
+    // Lo que se puede haber corrido en 200 ms, con aire.
+    let reach = ray.max * 0.5 + 4.0
+    for i in 0..g.players.len() {
+        if g.players.ids[i] == except || g.players.rows[i].dead { continue }
+        let s = g.players.rows[i].state
+        if !within(s.x, s.z, mid_x, mid_z, reach) { continue }
+        let now = amon.sim.PlayerPose { x: s.x, y: s.y, z: s.z, crouching: s.crouching }
+        let pose = if time < g.time { g.players.rows[i].pose_at(time) ?? now } else { now }
+        let _ = amon.sim.raycast_player(pose, g.players.ids[i], ray, mut hit)
+    }
+}
+
+pub fn swing(mut g: Core, player: u32, yaw: f64, pitch: f64, time: u32, at: f64) -> u8 {
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    let code = amon.game.try_swing(mut g.players.rows[i].fire, mut g.players.rows[i].inventory, at, CADENCE_TOLERANCE_MS)
+    if code != amon.protocol.ActionCode.OK { return code }
+    let item = g.players.rows[i].fire.item
+    let .Some(def) = amon.game.weapon_of(item) else { return amon.protocol.ActionCode.INVALID }
+    if def.ranged { return amon.protocol.ActionCode.INVALID }
+    let s = g.players.rows[i].state
+    let hit = amon.sim.RayHit {}
+    let ray = amon.sim.ray_from_view(s.x, s.y + amon.sim.eye_height(s.crouching), s.z, yaw, pitch, def.range)
+    let _ = amon.sim.raycast_world(mut g.terrain, ray, mut hit, mut g.scratch)
+    raycast_players(g, ray, player, g.time - lag_of(g, time), mut hit)
+    if hit.kind == amon.sim.HitKind.NONE || hit.kind == amon.sim.HitKind.TERRAIN {
+        if find_bush(mut g, player, s, yaw, def.range) is .Some(bush) {
+            impact(mut g, amon.protocol.ImpactKind.WOOD, bush.x, bush.y, bush.z)
+            return gather(mut g, player, bush)
+        }
+    }
+    strike(mut g, player, item, hit, hit.distance)
+}
+
+/// El arbusto más cercano hacia donde mira, sin una pared en el medio.
+priv fn find_bush(mut g: Core, player: u32, s: amon.sim.PlayerState, yaw: f64, range: f64) -> Option<PropRef> {
+    let near: Vec<PropRef> = []
+    g.terrain.bushes(s.x, s.z, range, mut near)
+    let nearest = std.f64.INFINITY
+    let best: Option<PropRef> = .None
+    let (sin, cos) = yaw.sin_cos()
+    for bush in near {
+        let dx = bush.x - s.x
+        let dz = bush.z - s.z
+        let distance = dx.hypot(dz)
+        if distance >= nearest || (bush.y - s.y).abs() > range { continue }
+        if distance > BUSH_TOUCH && (-sin * dx - cos * dz) / distance < BUSH_COS { continue }
+        nearest = distance
+        best = .Some(bush)
+    }
+    let .Some(bush) = best else { return .None }
+    if is_clear(mut g, player, bush.x, bush.y + 0.4, bush.z) { best } else { .None }
+}
+
+/// ¿Hay línea directa de los ojos a un punto? Solo frenan las piezas.
+pub fn is_clear(mut g: Core, player: u32, x: f64, y: f64, z: f64) -> bool {
+    let .Some(i) = g.players.at(player) else { return false }
+    let s = g.players.rows[i].state
+    let block = amon.sim.RayHit {}
+    let line = amon.sim.ray_between(s.x, s.y + amon.sim.eye_height(s.crouching), s.z, x, y, z)
+    let _ = amon.sim.raycast_world(mut g.terrain, line, mut block, mut g.scratch)
+    block.kind != amon.sim.HitKind.BOX
+}
+
+/// Resuelve a quién o a qué le pegó `item`.
+priv fn strike(mut g: Core, attacker: u32, item: u8, hit: amon.sim.RayHit, distance: f64) -> u8 {
+    let ok = amon.protocol.ActionCode.OK
+    match hit.kind {
+        amon.sim.HitKind.TERRAIN => impact(mut g, amon.protocol.ImpactKind.DIRT, hit.x, hit.y, hit.z)
+        amon.sim.HitKind.CYLINDER => {
+            let .Some(prop) = g.terrain.prop(hit.id) else { return ok }
+            impact(mut g, impact_of(prop.kind), hit.x, hit.y, hit.z)
+            // Solo se junta a golpes: una bala no tala.
+            return if amon.game.ranged_of(item).is_some() { ok } else { gather(mut g, attacker, prop) }
+        }
+        amon.sim.HitKind.BOX => {
+            impact(mut g, amon.protocol.ImpactKind.WOOD, hit.x, hit.y, hit.z)
+            let .Some(i) = g.pieces.at(hit.id) else { return ok }
+            let p = g.pieces.rows[i].piece
+            if amon.game.piece_def(p.piece).group == .World { return ok }
+            let damage = amon.game.compute_piece_damage(item, p.tier, g.random.next())
+            if damage == 0 { return ok }
+            let hp = p.hp.to_u32()
+            g.pieces.rows[i].piece.hp = (if damage >= hp { 0 } else { hp - damage }).to_u16()
+            g.pieces.rows[i].extra.damaged_at = .Some(g.world_ms)
+            if damage >= hp { g.remove_piece(hit.id) } else { g.update_piece(hit.id) }
+        }
+        amon.sim.HitKind.PLAYER => {
+            impact(mut g, amon.protocol.ImpactKind.FLESH, hit.x, hit.y, hit.z)
+            if g.rules.pvp { hurt(mut g, hit.id, attacker, item, hit.zone, distance) }
+        }
+        _ => {}
+    }
+    ok
+}
+
+priv fn impact(mut g: Core, kind: u8, x: f64, y: f64, z: f64) {
+    g.broadcast_near(x, z, .ImpactFx { kind, pos: amon.protocol.Vec3 { x, y, z } })
+}
+
+/// El tirador puede haberse ido mientras volaba el tiro: su nombre está entre los que faltan guardar.
+priv fn hurt(mut g: Core, victim: u32, attacker: u32, item: u8, zone: u8, distance: f64) {
+    let .Some(v) = g.players.at(victim) else { return }
+    let blame = Blame { killer: attacker, item, distance, from_x: g.players.rows[v].state.x, from_z: g.players.rows[v].state.z }
+    if g.players.at(attacker) is .Some(a) {
+        blame.name = g.players.rows[a].name.clone()
+        blame.from_x = g.players.rows[a].state.x
+        blame.from_z = g.players.rows[a].state.z
+    } else {
+        for p in g.leaving {
+            if p.id != attacker { continue }
+            blame.name = p.name.clone()
+            blame.from_x = p.state.x
+            blame.from_z = p.state.z
+        }
+    }
+    hurt_zone(mut g, victim, amon.game.compute_damage(item, zone, distance).to_f64(), blame, zone)
+}
+
+/// Daño directo (cerradura, explosivos).
+pub fn hurt_direct(mut g: Core, victim: u32, damage: f64, blame: Blame) { hurt_zone(mut g, victim, damage, blame, 0) }
+
+/// Descuenta vida y resuelve la muerte si llega a 0. `zone` 0 = no hay a quién confirmarle el golpe.
+priv fn hurt_zone(mut g: Core, victim: u32, raw: f64, blame: Blame, zone: u8) {
+    let .Some(v) = g.players.at(victim) else { return }
+    if g.players.rows[v].dead { return }
+    let damage = std.num.min(255, (raw + 0.5).floor().to_u32())
+    if damage == 0 { return }
+    let hp = g.players.rows[v].hp
+    let left = if damage >= hp { 0 } else { hp - damage }
+    g.players.rows[v].hp = left
+    g.players.rows[v].heal_at = .None
+    let dx = blame.from_x - g.players.rows[v].state.x
+    let dz = blame.from_z - g.players.rows[v].state.z
+    g.send(victim, .Hurt { damage: damage.to_u8(), from_yaw: std.f64.atan2(-dx, -dz) })
+    if zone != 0 { g.send(blame.killer, .HitConfirm { zone, damage: damage.to_u8(), killed: left == 0 }) }
+    if left > 0 { return }
+    g.send(victim, .Death { killer_id: blame.killer, killer_name: blame.name.clone(), item: blame.item, distance: blame.distance })
+    let name = g.players.rows[v].name.clone()
+    g.broadcast(.KillFeed { killer: blame.name.clone(), victim: name.clone(), item: blame.item })
+    die(mut g, victim, name)
+}
+
+/// Deja la bolsa con todo, exactamente como estaba (balas cargadas incluidas), más lo que vuelve de la cola.
+priv fn die(mut g: Core, player: u32, name: str) {
+    let .Some(i) = g.players.at(player) else { return }
+    g.players.rows[i].dead = true
+    g.players.rows[i].hp = 0
+    g.players.rows[i].buttons = 0
+    g.players.rows[i].state.vx = 0.0
+    g.players.rows[i].state.vy = 0.0
+    g.players.rows[i].state.vz = 0.0
+    g.players.rows[i].state.running = false
+    g.close_container(player)
+    let s = g.players.rows[i].state
+    let left = std.mem.replace(mut g.players.rows[i].inventory, amon.game.create_inventory(amon.protocol.INVENTORY_SLOTS))
+    if !g.players.rows[i].craft.is_empty() {
+        pack(mut left, stacks_of(amon.game.cancel_all(mut g.players.rows[i].craft)))
+        g.notify(player, Notice.CRAFT_QUEUE)
+    }
+    leave_bag(mut g, amon.protocol.Vec3 { x: s.x, y: s.y, z: s.z }, name, left, 0)
+    g.notify(player, Notice.BEDS | Notice.INVENTORY)
+    let slot = g.players.rows[i].fire.slot
+    g.players.rows[i].fire = amon.game.create_fire_state(g.players.rows[i].inventory, slot, g.time)
+}
+
+/// `shot_id` ya viene revisado: acá se valida el tiro y salen sus proyectiles.
+pub fn fire(mut g: Core, player: u32, shot_id: u32, origin: amon.protocol.Vec3, dir: amon.protocol.Vec3, time: u32, at: f64) -> u8 {
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    let s = g.players.rows[i].state
+    let eye_y = s.y + amon.sim.eye_height(s.crouching)
+    let away = (origin.x - s.x).hypot(origin.y - eye_y).hypot(origin.z - s.z)
+    if !(away <= MAX_ORIGIN_OFFSET) { return amon.protocol.ActionCode.TOO_FAR }
+    // Ni asomar el arma del otro lado de una pared.
+    let hit = amon.sim.RayHit {}
+    let ray = amon.sim.ray_between(s.x, eye_y, s.z, origin.x, origin.y, origin.z)
+    if amon.sim.raycast_world(mut g.terrain, ray, mut hit, mut g.scratch) { return amon.protocol.ActionCode.INVALID }
+
+    let code = amon.game.try_fire(mut g.players.rows[i].fire, mut g.players.rows[i].inventory, at, CADENCE_TOLERANCE_MS)
+    if code != amon.protocol.ActionCode.OK { return code }
+    g.notify(player, Notice.INVENTORY)
+    let .Some(def) = amon.game.ranged_of(g.players.rows[i].fire.item) else { return code }
+    g.players.rows[i].heal_at = .None
+    g.broadcast_near(origin.x, origin.z, .ShotFx { shooter_id: player, item: def.item, origin, dir })
+
+    let aiming = (g.players.rows[i].buttons & amon.protocol.Button.AIM) != 0
+    // Los sectores de la trayectoria se piden por adelantado.
+    for step in 0u32..=12 { g.terrain.want_point(origin.x + dir.x * step.to_f64() * 32.0, origin.z + dir.z * step.to_f64() * 32.0) }
+    let steps = (lag_of(g, time) / TICK_MS + 0.5).floor().to_u32()
+    for pellet in 0..def.pellets {
+        let aimed = amon.game.apply_spread(dir, if aiming { def.spread_aim } else { def.spread_hip }, shot_id, pellet)
+        let p = Projectile {
+            id: g.new_projectile_id(), shooter: player, item: def.item, origin,
+            flight: amon.sim.create_projectile(origin.x, origin.y, origin.z, aimed.x * def.speed, aimed.y * def.speed, aimed.z * def.speed),
+        }
+        if !catch_up(mut g, mut p, def, steps) { g.add_projectile(p) }
+    }
+    trim_projectiles(mut g, player)
+    code
+}
+
+/// Lo que el tiro ya voló mientras viajaba el mensaje, contra lo que el tirador estaba viendo. Devuelve si terminó.
+priv fn catch_up(mut g: Core, mut p: Projectile, def: amon.game.WeaponDef, steps: u32) -> bool {
+    let left = steps
+    while left > 0 {
+        left -= 1
+        let time = g.time - left.to_f64() * TICK_MS
+        if advance(mut g, mut p, def, time) { return true }
+    }
+    false
+}
+
+priv fn trim_projectiles(mut g: Core, shooter: u32) {
+    loop {
+        let own: u64 = 0
+        let oldest: u32 = 0xffff_ffff
+        for p in g.projectiles.rows {
+            if p.shooter != shooter { continue }
+            own += 1
+            if p.id < oldest { oldest = p.id }
+        }
+        if own <= MAX_PROJECTILES { return }
+        g.remove_entity(oldest)
+    }
+}
+
+pub fn step_projectiles(mut g: Core) {
+    let i = g.projectiles.len()
+    while i > 0 {
+        i -= 1
+        if i >= g.projectiles.len() { continue }
+        let p = g.projectiles.rows[i]
+        let done = if amon.game.ranged_of(p.item) is .Some(def) { let time = g.time; advance(mut g, mut p, def, time) } else { true }
+        if done {
+            g.remove_entity(p.id)
+        } else {
+            if g.projectiles.at(p.id) is .Some(at) { g.projectiles.rows[at].flight = p.flight }
+            g.entity_grid.place(p.id, p.flight.x, p.flight.z)
+        }
+    }
+}
+
+/// Un paso de vuelo contra los jugadores en `time`. Devuelve si terminó.
+priv fn advance(mut g: Core, mut p: Projectile, def: amon.game.WeaponDef, time: f64) -> bool {
+    let next_x = p.flight.x + p.flight.vx * TICK_SEC
+    let next_z = p.flight.z + p.flight.vz * TICK_SEC
+    if !g.terrain.is_loaded(p.flight.x, p.flight.z) || !g.terrain.is_loaded(next_x, next_z) {
+        // Sin el sector no se sabe si hay un cerro: espera, no lo atraviesa.
+        g.terrain.want_point(p.flight.x, p.flight.z)
+        g.terrain.want_point(next_x, next_z)
+        return false
+    }
+    let hit = amon.sim.RayHit {}
+    let ray = amon.sim.Ray {}
+    let _ = amon.sim.sweep_projectile(mut p.flight, def.projectile, TICK_SEC, mut g.terrain, mut ray, mut hit, mut g.scratch)
+    raycast_players(g, ray, p.shooter, time, mut hit)
+    if hit.kind != amon.sim.HitKind.NONE {
+        let distance = (hit.x - p.origin.x).hypot(hit.y - p.origin.y).hypot(hit.z - p.origin.z)
+        let _ = strike(mut g, p.shooter, def.item, hit, distance)
+        return true
+    }
+    let half = g.terrain.half
+    p.flight.age >= def.projectile.life || p.flight.x.abs() > half || p.flight.z.abs() > half
+}

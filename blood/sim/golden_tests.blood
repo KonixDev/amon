@@ -1,0 +1,174 @@
+/// Los casos de `golden/gen/sim-extra.ts` contra el código TypeScript.
+namespace amon.sim
+
+priv fn golden_hills(x: f64, z: f64, _param: f64) -> Option<f64> {
+    if x > 26.0 { return .None }
+    .Some(2.0 + ((x + z) % 9.0).abs() * 0.3 + ((x - 2.0 * z) % 7.0).abs() * 0.1)
+}
+
+priv fn golden_steep(x: f64, z: f64, _param: f64) -> Option<f64> { .Some(((x * 0.7 + z) % 8.0).abs() * 1.3) }
+priv fn golden_beach(_x: f64, z: f64, _param: f64) -> Option<f64> { .Some((z * 0.35).maximum(-6.0)) }
+priv fn golden_lake(_x: f64, z: f64, _param: f64) -> Option<f64> { if z < 4.0 { .Some(0.2) } else { .None } }
+
+priv fn golden_worlds(all: Vec<amon.golden.Case>) -> Vec<TestWorld> {
+    let worlds: Vec<TestWorld> = [
+        test_world(golden_hills, 0.0, []),
+        test_world(golden_steep, 0.0, []),
+        TestWorld { ground_fn: golden_beach, water_fn: golden_lake, list: [] },
+    ]
+    for one in all {
+        if one.name != "collider" { continue }
+        let c = one.clone()
+        let w = c.int().to_u64()
+        worlds[w].list.push(Collider {
+            kind: c.u8(), x: c.f64(), y: c.f64(), z: c.f64(), yaw: c.f64(), radius: c.f64(), height: c.f64(),
+            hx: c.f64(), hy: c.f64(), hz: c.f64(), inner: c.f64(), id: c.u32(), passable: c.bool(),
+        })
+    }
+    worlds
+}
+
+priv fn golden_state(mut c: amon.golden.Case) -> PlayerState {
+    let pos = amon.protocol.Vec3 { x: c.f64(), y: c.f64(), z: c.f64() }
+    let vel = amon.protocol.Vec3 { x: c.f64(), y: c.f64(), z: c.f64() }
+    let s = PlayerState { x: 0.0, y: 0.0, z: 0.0 }
+    restore_player(mut s, amon.protocol.SelfState { pos, vel, flags: c.u8(), hp: 0, hunger: 0, thirst: 0 })
+    s
+}
+
+priv fn golden_ray(mut c: amon.golden.Case) -> Ray {
+    Ray { ox: c.f64(), oy: c.f64(), oz: c.f64(), dx: c.f64(), dy: c.f64(), dz: c.f64(), max: c.f64() }
+}
+
+/// `better kind id …`; lo que no se tocó queda como en un golpe recién hecho.
+priv fn golden_hit(mut c: amon.golden.Case) -> (bool, RayHit) {
+    let better = c.bool()
+    let kind = c.u8()
+    if kind == HitKind.NONE { return (better, RayHit {}) }
+    (better, RayHit { kind, id: c.u32(), distance: c.f64(), x: c.f64(), y: c.f64(), z: c.f64(), nx: c.f64(), ny: c.f64(), nz: c.f64() })
+}
+
+/// Iguales salvo el último bit de un seno o un coseno.
+priv fn near_f64(a: f64, b: f64) -> bool { a == b || (a - b).abs() <= 1e-11 * a.abs().maximum(1.0) }
+
+priv fn same_ray(a: Ray, b: Ray) -> bool {
+    near_f64(a.ox, b.ox) && near_f64(a.oy, b.oy) && near_f64(a.oz, b.oz) && near_f64(a.dx, b.dx) && near_f64(a.dy, b.dy)
+        && near_f64(a.dz, b.dz) && near_f64(a.max, b.max)
+}
+
+priv fn same_hit(a: RayHit, b: RayHit) -> bool {
+    a.kind == b.kind && a.id == b.id && a.zone == b.zone && near_f64(a.distance, b.distance) && near_f64(a.x, b.x)
+        && near_f64(a.y, b.y) && near_f64(a.z, b.z) && near_f64(a.nx, b.nx) && near_f64(a.ny, b.ny) && near_f64(a.nz, b.nz)
+}
+
+/// Cuántos casos hubo, cuántos salieron idénticos hasta el último bit y el renglón de los que no son iguales.
+priv struct Tally { total: u64 = 0, exact: u64 = 0, wrong: Vec<u64> = [] }
+
+priv fn Tally.add(mut t: Tally, line: u64, exact: bool, close: bool) {
+    t.total += 1
+    if exact { t.exact += 1 }
+    if !close { t.wrong.push(line) }
+}
+
+priv fn golden_text() -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("golden/casos/sim-extra.txt") ?? { assert false; "" }
+}
+
+test "pasos de jugador iguales a los de TypeScript" {
+    provide { std.sys.Host } {
+        let all = amon.golden.cases(golden_text(), "")
+        let worlds = golden_worlds(all)
+        let k = Scratch {}
+        let w: u64 = 0
+        let s = PlayerState { x: 0.0, y: 0.0, z: 0.0 }
+        let t = Tally {}
+        for one in all {
+            let c = one.clone()
+            if c.name == "player" {
+                w = c.int().to_u64()
+                s = golden_state(mut c)
+            } else if c.name == "step_player" {
+                let input = PlayerInput { buttons: c.int().to_u16(), yaw: c.f64(), pitch: 0.0 }
+                step_player(mut s, input, TEST_DT, mut worlds[w], mut k)
+                let want = golden_state(mut c)
+                assert c.left() == 0
+                t.add(c.line, s == want, s == want)
+                // Desde lo esperado: una diferencia no arrastra a los pasos que siguen.
+                s = want
+            }
+        }
+        assert t.total == 5400
+        assert t.wrong == []
+    }
+}
+
+test "rayos y proyectiles iguales a los de TypeScript" {
+    provide { std.sys.Host } {
+        let all = amon.golden.cases(golden_text(), "")
+        let worlds = golden_worlds(all)
+        let k = Scratch {}
+        let ray = Ray {}
+        let hit = RayHit {}
+        let p = create_projectile(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        let views = Tally {}
+        let casts = Tally {}
+        let flights = Tally {}
+        for one in all {
+            let c = one.clone()
+            if c.name == "ray_between" {
+                let got = ray_between(c.f64(), c.f64(), c.f64(), c.f64(), c.f64(), c.f64())
+                ray = golden_ray(mut c)
+                views.add(c.line, got == ray, got == ray)
+            } else if c.name == "ray_from_view" {
+                let got = ray_from_view(c.f64(), c.f64(), c.f64(), c.f64(), c.f64(), c.f64())
+                ray = golden_ray(mut c)
+                views.add(c.line, got == ray, same_ray(got, ray))
+            } else if c.name == "raycast_world" {
+                let w = c.int().to_u64()
+                reset_hit(mut hit)
+                let better = raycast_world(mut worlds[w], ray, mut hit, mut k)
+                let (want_better, want) = golden_hit(mut c)
+                if want.kind == HitKind.NONE { hit = RayHit {} }
+                casts.add(c.line, hit == want, better == want_better && same_hit(hit, want))
+            } else if c.name == "raycast_player" {
+                let pose = PlayerPose { x: c.f64(), y: c.f64(), z: c.f64(), crouching: c.bool() }
+                let id = c.u32()
+                let line = golden_ray(mut c)
+                let got = RayHit {}
+                let better = raycast_player(pose, id, line, mut got)
+                let (want_better, want) = golden_hit(mut c)
+                if want_better { want.zone = c.u8() }
+                casts.add(c.line, got == want, better == want_better && got == want)
+            } else if c.name == "create_projectile" {
+                p = create_projectile(c.f64(), c.f64(), c.f64(), c.f64(), c.f64(), c.f64())
+                hit = RayHit {}
+            } else if c.name == "sweep_projectile" {
+                let def = ProjectileDef { gravity: c.f64(), drag: c.f64(), life: c.f64() }
+                let w = c.int().to_u64()
+                let better = sweep_projectile(mut p, def, TEST_DT, mut worlds[w], mut ray, mut hit, mut k)
+                let want_p = ProjectileState {
+                    x: c.f64(), y: c.f64(), z: c.f64(), vx: c.f64(), vy: c.f64(), vz: c.f64(),
+                    px: c.f64(), py: c.f64(), pz: c.f64(), age: c.f64(),
+                }
+                let (want_better, want) = golden_hit(mut c)
+                flights.add(c.line, p == want_p && hit == want, p == want_p && better == want_better && same_hit(hit, want))
+            }
+        }
+        std.sys.Stdio.eprintln("miradas ${views.exact}/${views.total}, choques ${casts.exact}/${casts.total}, vuelos ${flights.exact}/${flights.total}")
+        assert views.total == 1000 && casts.total == 1400 && flights.total > 300
+        assert views.wrong == [] && casts.wrong == [] && flights.wrong == []
+    }
+}
+
+test "medidas de choque iguales a las de TypeScript" {
+    provide { std.sys.Host } {
+        let all = amon.golden.cases(golden_text(), "prop_collider")
+        assert all.len() == 12
+        for one in all {
+            let c = one.clone()
+            let got = prop_collider(c.u8(), c.f64())
+            let want: Option<PropShape> = if c.none() { .None } else { .Some(PropShape { radius: c.f64(), height: c.f64() }) }
+            assert got == want
+        }
+    }
+}

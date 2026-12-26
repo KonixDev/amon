@@ -1,0 +1,79 @@
+namespace amon.server
+
+/// Carga en una carpeta de mentira: `""` si anduvo o el error. `args` va separado por `|`.
+priv fn problem(args: str, file: str) -> str fails { std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/p")?
+        if file != "" { std.sys.write_text("/p/server.json", file)? }
+        let all: Vec<str> = []
+        for a in args.split("|") { if a != "" { all.push(a.clone()) } }
+        try { let _ = load_config(all, "/p", 9)?; "" } catch { e => e.message.clone() }
+    }
+}
+
+test "se crea con valores por defecto; las banderas ganan y quedan" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Null } {
+        let first = load_config(["--data", "/d", "--seed=7", "--size", "2048", "--name", "Mi isla"], "nada", 1)?
+        let c = first.config.clone()
+        assert c.seed == 7 && c.size == 2048 && c.name == "Mi isla" && c.port == 28900 && c.max_players == 50 && c.pvp && c.upkeep
+        assert first.file == "/d/server.json" && first.dir == "/d"
+        assert load_config(["--data", "/d", "--port", "31000"], "nada", 1)?.config.port == 31000
+        assert load_config([], "/d", 1)?.config == c
+        assert std.sys.Fs.read_text("/d/server.json")?.contains("\"port\": 28900")
+    }
+}
+
+test "el archivo es el de JSON.stringify" {
+    let c = default_config(5)
+    let text = "{\n  \"name\": \"Servidor de AMON\",\n  \"host\": \"0.0.0.0\",\n  \"port\": 28900,\n  \"maxPlayers\": 50,\n  \"seed\": 5,\n  \"size\": 4096,\n  \"password\": \"\",\n  \"pvp\": true,\n  \"gatherRate\": 1,\n  \"dayLength\": 60,\n  \"kit\": \"normal\",\n  \"upkeep\": true,\n  \"bots\": 0,\n  \"admins\": []\n}\n"
+    assert config_json(c) == text
+    c.admins = ["0123456789abcdef", "0123456789abcdee"]
+    assert config_json(c).ends_with("\"admins\": [\n    \"0123456789abcdef\",\n    \"0123456789abcdee\"\n  ]\n}\n")
+}
+
+test "server.json malo: error claro" {
+    for c in [("{", "JSON"), ("[]", "objeto"), ("{}", "seed"), ("{\"seed\":1,\"size\":3000}", "«size»"), ("{\"seed\":1,\"port\":\"x\"}", "«port»"),
+        ("{\"seed\":1,\"pvp\":1}", "«pvp»"), ("{\"seed\":1,\"admins\":[\"Ana\"]}", "«admins»"), ("{\"seed\":1,\"kit\":\"todo\"}", "«kit»"),
+        ("{\"seed\":1.5}", "«seed» de server.json tiene que ser un entero entre 0 y 4294967295"), ("{\"seed\":1,\"upkeep\":\"no\"}", "«upkeep»"),
+        ("{\"seed\":1,\"gatherRate\":0}", "un número entre 0.1 y 100"), ("{\"seed\":1,\"name\":\"\"}", "un texto de 1 a 64 letras"), ("{\"seed\":null}", "«seed»"),
+        ("{\"seed\":1e999}", "«seed»")] {
+        assert problem("", c.0)?.contains(c.1)
+    }
+    assert problem("", "\u{FEFF}{\"seed\":1,\"otra\":2,\"port\":\"31000\"}")? == ""
+}
+
+test "upkeep y equipo: lo que dice el archivo, y lo de siempre si no lo dice" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/server.json", "{\"seed\":1,\"upkeep\":false,\"kit\":\"prueba\"}")?
+        let c = load_config([], "/p", 9)?.config
+        assert !c.upkeep && c.test_kit && c.seed == 1
+        std.sys.write_text("/p/server.json", "{\"seed\":1}")?
+        assert !load_config([], "/p", 9)?.config.test_kit
+        assert load_config(["--kit", "prueba"], "/p", 9)?.config.test_kit
+    }
+}
+
+test "variables AMON_*: pisan al archivo, las banderas las pisan a ellas y las vacías no cuentan" {
+    let env = std.sys.EnvMap.from([("AMON_KIT", "prueba"), ("AMON_PORT", "31001"), ("AMON_NAME", ""), ("AMON_DATA", "/e"), ("AMON_SEED", "77")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Stdio.Null } {
+        let first = load_config(["--kit", "normal"], "/p", 9)?
+        assert first.dir == "/e" && first.config.port == 31001 && !first.config.test_kit && first.config.seed == 77
+        assert first.config.name == "Servidor de AMON"
+    }
+    for bad in [("AMON_SIZE", "3000"), ("AMON_SEED", "-1"), ("AMON_PORT", "nada"), ("AMON_MAX_PLAYERS", "251")] {
+        let one = std.sys.EnvMap.from([bad.clone()])?
+        provide { std.sys.Env.Fixed(move one) } {
+            let c = default_config(1)
+            let text = try { read_env(mut c)?; "" } catch { e => e.message.clone() }
+            assert text.starts_with(bad.0)
+        }
+    }
+}
+
+test "banderas mal puestas" {
+    assert problem("--kit|todo", "")? == "--kit tiene que ser normal o prueba"
+    assert problem("--nada", "")? == "No conozco --nada. Hay: --port --name --seed --size --day-length --data --kit"
+    assert problem("--port", "")? == "Falta el valor de --port"
+    assert problem("--port|x|--port=1", "")? == ""
+}

@@ -1,0 +1,906 @@
+/// Los casos de `golden/gen/game.ts` contra el TypeScript.
+namespace amon.game
+
+/// Un caso y lo primero que salió distinto; después de eso no se mira más, porque la lectura ya no coincide.
+priv struct Gold { c: amon.golden.Case, bad: str = "" }
+
+/// Lo que se junta en una prueba: cuántos casos hubo de cada función, cuántos fallaron y los primeros renglones.
+priv struct GoldReport { total: Map<str, u64> = [], bad: Map<str, u64> = [], text: str = "" }
+
+priv fn gold_fail(mut g: Gold, what: str, want: str, got: str) {
+    if g.bad == "" { g.bad = "$what: esperaba $want y dio $got" }
+}
+
+/// Exacto. `-0` y `0` son iguales; NaN solo es igual a NaN.
+priv fn gold_f64(mut g: Gold, what: str, got: f64) {
+    if g.bad != "" { return }
+    let want = g.c.f64()
+    if got != want && !(got.is_nan() && want.is_nan()) { gold_fail(mut g, what, "$want", "$got") }
+}
+
+priv fn gold_int(mut g: Gold, what: str, got: i64) {
+    if g.bad != "" { return }
+    let want = g.c.int()
+    if got != want { gold_fail(mut g, what, "$want", "$got") }
+}
+
+priv fn gold_bool(mut g: Gold, what: str, got: bool) {
+    if g.bad != "" { return }
+    let want = g.c.bool()
+    if got != want { gold_fail(mut g, what, "$want", "$got") }
+}
+
+/// Sigue un valor (`true`) o un `-`; anota si `some` dice otra cosa.
+priv fn gold_some(mut g: Gold, what: str, some: bool) -> bool {
+    if g.bad != "" { return false }
+    let want = !g.c.none()
+    if want != some { gold_fail(mut g, what, if want { "un valor" } else { "nada" }, if some { "un valor" } else { "nada" }) }
+    want && some
+}
+
+/// El largo de una lista: `false` = no coincide y no hay que recorrerla.
+priv fn gold_len(mut g: Gold, what: str, got: u64) -> bool {
+    gold_int(mut g, "cantidad de $what", got.to_i64())
+    g.bad == ""
+}
+
+priv fn gold_add(mut r: GoldReport, g: Gold) {
+    let name = g.c.name.clone()
+    r.total.insert(name.clone(), (r.total.lookup(name) ?? 0) + 1)
+    let bad = if g.bad != "" { g.bad.clone() } else if g.c.left() > 0 { "sobran ${g.c.left()} valores" } else { "" }
+    if bad == "" { return }
+    let before = r.bad.lookup(name) ?? 0
+    if before < 3 { r.text.push("\n  $name renglón ${g.c.line}: $bad") }
+    r.bad.insert(name, before + 1)
+}
+
+/// `""` si todo dio igual; si no, cuántos casos fallan de cada función y el renglón de los primeros. El `assert`
+/// va en la prueba, donde muestra el principio del texto; entero sale por stderr.
+priv fn gold_text_of(r: GoldReport) -> str needs { std.sys.Stdio } {
+    if r.total.len() == 0 { return "no hay casos" }
+    let text = ""
+    for name in r.bad.keys_view() { text.push("\n$name: fallan ${r.bad.lookup(name) ?? 0} de ${r.total.lookup(name) ?? 0}") }
+    text.push(r.text)
+    if text != "" { std.sys.Stdio.eprintln(text) }
+    text
+}
+
+/// Terreno de `golden/gen/escenas.ts`.
+priv struct GoldTerrain {
+    size: f64
+    kind: u8
+    a: f64
+    b: f64
+    c: f64 = 0.0
+    side: u64 = 0
+    heights: Vec<f64> = []
+    loaded_to: f64 = 0.0
+    water: Option<(f64, f64)> = .None
+}
+
+priv fn gold_terrain(mut c: amon.golden.Case) -> GoldTerrain {
+    let t = GoldTerrain { size: c.f64(), kind: c.u8(), a: c.f64(), b: c.f64() }
+    if t.kind == 2 {
+        t.side = c.int().to_u64()
+        for _ in 0..t.side * t.side { t.heights.push(c.f64()) }
+    } else {
+        t.c = c.f64()
+    }
+    t.loaded_to = c.f64()
+    if !c.none() { t.water = .Some((c.f64(), c.f64())) }
+    t
+}
+
+priv fn gold_ground(t: GoldTerrain, x: f64, z: f64) -> Option<f64> {
+    if x >= t.loaded_to { return .None }
+    if t.kind == 0 { return .Some(t.a + t.b * x + t.c * z) }
+    if t.kind == 1 { return .Some(if x < t.a { t.b } else { t.c }) }
+    let lx = x - t.a
+    let lz = z - t.b
+    let last = (t.side - 1).to_f64()
+    if !(lx >= 0.0 && lz >= 0.0 && lx <= last && lz <= last) { return .None }
+    let ix = lx.floor().minimum(last - 1.0)
+    let iz = lz.floor().minimum(last - 1.0)
+    let fx = lx - ix
+    let fz = lz - iz
+    let i = iz.to_u64() * t.side + ix.to_u64()
+    let h00 = t.heights[i]
+    let h10 = t.heights[i + 1]
+    let h01 = t.heights[i + t.side]
+    let h11 = t.heights[i + t.side + 1]
+    if fx + fz <= 1.0 { return .Some(h00 + (h10 - h00) * fx + (h01 - h00) * fz) }
+    .Some(h11 + (h01 - h11) * (1.0 - fx) + (h10 - h11) * (1.0 - fz))
+}
+
+priv fn gold_water(t: GoldTerrain, x: f64) -> Option<f64> {
+    let .Some(w) = t.water else { return .None }
+    if x < w.1 { .Some(w.0) } else { .None }
+}
+
+/// Lo que pasó por `sin`, `cos` o `hypot`: igual después de redondear a f32. La última cifra del f64 depende de la
+/// biblioteca (la de Blood y la de JavaScript difieren en 1 o 2 ulp) y lo que da menos de 1e-9 es el resto de una
+/// resta exacta: vale 0.
+priv fn gold_near(mut g: Gold, what: str, got: f64) {
+    if g.bad != "" { return }
+    let want = g.c.f64()
+    let cut = if got.abs() < 1e-9 { 0.0 } else { got.to_f32().to_f64() }
+    if cut != want && !(cut.is_nan() && want.is_nan()) { gold_fail(mut g, what, "$want", "$cut") }
+}
+
+/// Lo justo: solo lo que toca el rectángulo. Quien lo pide mal, algo pierde.
+priv fn gold_touches(c: amon.sim.Collider, min_x: f64, min_z: f64, max_x: f64, max_z: f64) -> bool {
+    let reach = if c.kind == amon.sim.ColliderKind.CYLINDER { c.radius } else if c.kind == amon.sim.ColliderKind.PRISM { c.inner * 2.0 }
+        else { (c.hx * c.hx + c.hz * c.hz).sqrt() }
+    c.x + reach >= min_x && c.x - reach <= max_x && c.z + reach >= min_z && c.z - reach <= max_z
+}
+
+priv struct GoldWorld { land: GoldTerrain, list: Vec<amon.sim.Collider>, pieces: Vec<PlacedPiece>, structures: Structures }
+
+impl amon.sim.CollisionWorld for GoldWorld {
+    fn size(w: Self) -> f64 { w.land.size }
+    fn ground(mut w: Self, x: f64, z: f64) -> Option<f64> { gold_ground(w.land, x, z) }
+    fn water(mut w: Self, x: f64, z: f64) -> Option<f64> { gold_water(w.land, x) }
+    fn colliders(mut w: Self, min_x: f64, min_z: f64, max_x: f64, max_z: f64, mut out: Vec<amon.sim.Collider>) {
+        for c in w.list { if gold_touches(c, min_x, min_z, max_x, max_z) { out.push(c) } }
+    }
+}
+
+impl BuildWorld for GoldWorld {
+    fn piece(w: Self, id: u32) -> Option<PlacedPiece> {
+        for p in w.pieces { if p.id == id { return .Some(p) } }
+        .None
+    }
+    fn pieces_near(w: Self, x: f64, z: f64, reach: f64, mut out: Vec<PlacedPiece>) {
+        for p in w.pieces { if (p.pos.x - x).abs() <= reach && (p.pos.z - z).abs() <= reach { out.push(p) } }
+    }
+}
+
+// --- Leer ---
+priv fn gold_vec(mut c: amon.golden.Case) -> amon.protocol.Vec3 { amon.protocol.Vec3 { x: c.f64(), y: c.f64(), z: c.f64() } }
+priv fn gold_at(mut c: amon.golden.Case) -> Transform { Transform { x: c.f64(), y: c.f64(), z: c.f64(), yaw: c.f64() } }
+
+priv fn gold_inv(mut c: amon.golden.Case) -> Vec<amon.protocol.InventorySlot> {
+    let out: Vec<amon.protocol.InventorySlot> = []
+    for _ in 0..c.int() { out.push(amon.protocol.InventorySlot {}) }
+    while !c.none() {
+        let i = c.int().to_u64()
+        out[i] = amon.protocol.InventorySlot { item: c.u8(), count: c.int().to_u16(), extra: c.int().to_u16() }
+    }
+    out
+}
+
+priv fn gold_costs(mut c: amon.golden.Case) -> Vec<Cost> {
+    let out: Vec<Cost> = []
+    for _ in 0..c.int() { out.push(Cost { item: c.u8(), count: c.u32() }) }
+    out
+}
+
+priv fn gold_items(mut c: amon.golden.Case) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..c.int() { out.push(c.u8()) }
+    out
+}
+
+priv fn gold_ids(mut c: amon.golden.Case) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for _ in 0..c.int() { out.push(c.u32()) }
+    out
+}
+
+priv fn gold_queue(mut c: amon.golden.Case) -> Vec<CraftJob> {
+    let out: Vec<CraftJob> = []
+    for _ in 0..c.int() { out.push(CraftJob { item: c.u8(), count: c.u32(), left_ms: c.f64() }) }
+    out
+}
+
+priv fn gold_fire(mut c: amon.golden.Case) -> FireState {
+    let s = FireState { slot: c.u8(), item: c.u8(), ready_at: c.f64() }
+    if !c.none() { s.reload_at = .Some(c.f64()) }
+    s
+}
+
+priv fn gold_placed(mut c: amon.golden.Case) -> PlacedPiece {
+    PlacedPiece { id: c.u32(), piece: c.u8(), pos: gold_vec(mut c), yaw: c.f64(), state: c.u8() }
+}
+
+priv fn gold_amounts(mut c: amon.golden.Case) -> Vec<Amount> {
+    let out: Vec<Amount> = []
+    for _ in 0..c.int() { out.push(Amount { item: c.u8(), count: c.f64() }) }
+    out
+}
+
+priv fn gold_cupboards(mut c: amon.golden.Case) -> Vec<Cupboard> {
+    let out: Vec<Cupboard> = []
+    for _ in 0..c.int() { out.push(Cupboard { id: c.u32(), pos: gold_vec(mut c), authorized: gold_ids(mut c) }) }
+    out
+}
+
+priv fn gold_collider(mut c: amon.golden.Case) -> amon.sim.Collider {
+    let v = amon.sim.Collider { kind: c.u8(), x: c.f64(), y: c.f64(), z: c.f64() }
+    if v.kind == amon.sim.ColliderKind.CYLINDER {
+        v.radius = c.f64()
+        v.height = c.f64()
+        v.id = c.u32()
+        return v
+    }
+    v.yaw = c.f64()
+    if v.kind == amon.sim.ColliderKind.PRISM {
+        v.inner = c.f64()
+        v.hy = c.f64()
+        v.id = c.u32()
+        return v
+    }
+    v.hx = c.f64()
+    v.hy = c.f64()
+    v.hz = c.f64()
+    v.id = c.u32()
+    v.passable = c.bool()
+    v
+}
+
+priv fn gold_works(text: str) -> Vec<GoldWorld> {
+    let out: Vec<GoldWorld> = []
+    for one in amon.golden.cases(text, "obra") {
+        let c = one.clone()
+        assert c.int().to_u64() == out.len()
+        let w = GoldWorld { land: gold_terrain(mut c), list: [], pieces: [], structures: Structures.new() }
+        for _ in 0..c.int() { w.list.push(gold_collider(mut c)) }
+        for _ in 0..c.int() {
+            let p = gold_placed(mut c)
+            w.pieces.push(p)
+            piece_colliders(p, mut w.list)
+            w.structures.add(p)
+        }
+        out.push(w)
+    }
+    out
+}
+
+// --- Comparar ---
+priv fn gold_same_inv(mut g: Gold, what: str, got: Vec<amon.protocol.InventorySlot>) {
+    if g.bad != "" { return }
+    let want = gold_inv(mut g.c)
+    if got.len() != want.len() { gold_fail(mut g, "casillas de $what", "${want.len()}", "${got.len()}") }
+    if g.bad != "" { return }
+    for i in 0..want.len() {
+        if got[i] == want[i] { continue }
+        let a = want[i]
+        let b = got[i]
+        gold_fail(mut g, "$what[$i] (objeto, unidades, extra)", "${a.item} ${a.count} ${a.extra}", "${b.item} ${b.count} ${b.extra}")
+        return
+    }
+}
+
+priv fn gold_same_costs(mut g: Gold, what: str, got: Vec<Cost>) {
+    if !gold_len(mut g, what, got.len()) { return }
+    for v in got {
+        gold_int(mut g, "objeto de $what", v.item.to_i64())
+        gold_int(mut g, "unidades de $what", v.count.to_i64())
+    }
+}
+
+priv fn gold_same_items(mut g: Gold, what: str, got: Vec<u8>) {
+    if !gold_len(mut g, what, got.len()) { return }
+    for v in got { gold_int(mut g, what, v.to_i64()) }
+}
+
+priv fn gold_same_queue(mut g: Gold, got: Vec<CraftJob>) {
+    if !gold_len(mut g, "trabajos", got.len()) { return }
+    for v in got {
+        gold_int(mut g, "objeto del trabajo", v.item.to_i64())
+        gold_int(mut g, "unidades del trabajo", v.count.to_i64())
+        gold_f64(mut g, "left_ms", v.left_ms)
+    }
+}
+
+priv fn gold_same_fire(mut g: Gold, s: FireState) {
+    gold_int(mut g, "slot", s.slot.to_i64())
+    gold_int(mut g, "item", s.item.to_i64())
+    gold_f64(mut g, "ready_at", s.ready_at)
+    if gold_some(mut g, "reload_at", s.reload_at.is_some()) { gold_f64(mut g, "reload_at", s.reload_at ?? 0.0) }
+}
+
+/// Lo que es 0 no cuenta: en TypeScript da igual que esté o no.
+priv fn gold_same_amounts(mut g: Gold, what: str, got: Vec<Amount>) {
+    let some: Vec<Amount> = []
+    for v in got { if v.count != 0.0 { some.push(v) } }
+    if !gold_len(mut g, what, some.len()) { return }
+    for v in some {
+        gold_int(mut g, "objeto de $what", v.item.to_i64())
+        gold_f64(mut g, "cantidad de $what", v.count)
+    }
+}
+
+priv fn gold_same_at(mut g: Gold, t: Transform) {
+    gold_near(mut g, "x", t.x)
+    gold_near(mut g, "y", t.y)
+    gold_near(mut g, "z", t.z)
+    gold_near(mut g, "yaw", t.yaw)
+}
+
+priv fn gold_same_collider(mut g: Gold, v: amon.sim.Collider) {
+    gold_int(mut g, "kind", v.kind.to_i64())
+    gold_near(mut g, "x", v.x)
+    gold_near(mut g, "y", v.y)
+    gold_near(mut g, "z", v.z)
+    if v.kind == amon.sim.ColliderKind.CYLINDER { gold_fail(mut g, "forma", "caja o prisma", "un cilindro") }
+    gold_near(mut g, "yaw", v.yaw)
+    if v.kind == amon.sim.ColliderKind.PRISM {
+        gold_near(mut g, "inner", v.inner)
+        gold_near(mut g, "hy", v.hy)
+        gold_int(mut g, "id", v.id.to_i64())
+        return
+    }
+    gold_near(mut g, "hx", v.hx)
+    gold_near(mut g, "hy", v.hy)
+    gold_near(mut g, "hz", v.hz)
+    gold_int(mut g, "id", v.id.to_i64())
+    gold_bool(mut g, "passable", v.passable)
+}
+
+priv fn gold_same_weapon(mut g: Gold, got: Option<WeaponDef>) {
+    if !gold_some(mut g, "arma", got.is_some()) { return }
+    let .Some(w) = got else { return }
+    gold_int(mut g, "item", w.item.to_i64())
+    gold_bool(mut g, "ranged", w.ranged)
+    gold_f64(mut g, "damage", w.damage)
+    gold_f64(mut g, "interval_ms", w.interval_ms)
+    gold_f64(mut g, "deploy_ms", w.deploy_ms)
+    if !w.ranged {
+        gold_f64(mut g, "range", w.range)
+        return
+    }
+    gold_int(mut g, "ammo", w.ammo.to_i64())
+    gold_int(mut g, "magazine", w.magazine.to_i64())
+    gold_f64(mut g, "reload_ms", w.reload_ms)
+    gold_bool(mut g, "auto_reload", w.auto_reload)
+    gold_bool(mut g, "automatic", w.automatic)
+    gold_int(mut g, "pellets", w.pellets.to_i64())
+    gold_f64(mut g, "speed", w.speed)
+    gold_f64(mut g, "gravity", w.projectile.gravity)
+    gold_f64(mut g, "drag", w.projectile.drag)
+    gold_f64(mut g, "life", w.projectile.life)
+    gold_f64(mut g, "spread_hip", w.spread_hip)
+    gold_f64(mut g, "spread_aim", w.spread_aim)
+    gold_f64(mut g, "recoil_pitch", w.recoil_pitch)
+    gold_f64(mut g, "recoil_yaw", w.recoil_yaw)
+    gold_f64(mut g, "falloff_start", w.falloff_start)
+    gold_f64(mut g, "falloff_end", w.falloff_end)
+    gold_f64(mut g, "falloff_min", w.falloff_min)
+}
+
+// --- Cada función. Devuelven `false`, sin leer nada, si el caso no es de las suyas. ---
+priv fn gold_items_rules(mut g: Gold) -> bool {
+    let name = g.c.name.clone()
+    if name == "item_def" {
+        let d = item_def(g.c.u8())
+        gold_int(mut g, "id", d.id.to_i64())
+        let category: i64 = match d.category {
+            .None => 0, .Tool => 1, .Weapon => 2, .Plan => 3, .Ammo => 4, .Medical => 5, .Resource => 6, .Placeable => 7, .Lock => 8,
+        }
+        gold_int(mut g, "category", category)
+        gold_int(mut g, "max_stack", d.max_stack.to_i64())
+    } else if name == "places" {
+        let got = places(g.c.u8())
+        if gold_some(mut g, "pieza", got.is_some()) { gold_int(mut g, "pieza", (got ?? 0).to_i64()) }
+    } else if name == "heal_of" {
+        let got = heal_of(g.c.u8())
+        if !gold_some(mut g, "cura", got.is_some()) { return true }
+        let .Some(v) = got else { return true }
+        gold_int(mut g, "hp", v.hp.to_i64())
+        gold_f64(mut g, "use_ms", v.use_ms)
+    } else if name == "recipe_of" {
+        let got = recipe_of(g.c.u8())
+        if !gold_some(mut g, "receta", got.is_some()) { return true }
+        let .Some(v) = got else { return true }
+        gold_int(mut g, "item", v.item.to_i64())
+        gold_int(mut g, "yields", v.yields.to_i64())
+        gold_same_costs(mut g, "costo", v.cost)
+        gold_f64(mut g, "craft_ms", v.craft_ms)
+        gold_int(mut g, "workbench", v.workbench.to_i64())
+        gold_int(mut g, "learn_cost", v.learn_cost.to_i64())
+    } else if name == "recycle" {
+        let got = recycle(g.c.u8())
+        if gold_some(mut g, "reciclado", got.is_some()) { gold_same_costs(mut g, "reciclado", got ?? []) }
+    } else if name == "weapon_of" {
+        gold_same_weapon(mut g, weapon_of(g.c.u8()))
+    } else if name == "ranged_of" {
+        gold_same_weapon(mut g, ranged_of(g.c.u8()))
+    } else if name == "is_firearm" {
+        gold_bool(mut g, name, is_firearm(g.c.u8()))
+    } else if name == "resource_def" {
+        let d = resource_def(g.c.u8())
+        gold_int(mut g, "item", d.item.to_i64())
+        gold_int(mut g, "total", d.total.to_i64())
+        let substance: i64 = match d.substance { .Wood => 0, .Ore => 1, .Plant => 2 }
+        gold_int(mut g, "substance", substance)
+    } else if name == "gather_hit" {
+        let kind = g.c.u8()
+        let tool = g.c.u8()
+        let r = gather_hit(kind, tool, g.c.u32())
+        gold_int(mut g, "item", r.item.to_i64())
+        gold_int(mut g, "gained", r.gained.to_i64())
+        gold_int(mut g, "remaining", r.remaining.to_i64())
+    } else if name == "resource_hp_byte" {
+        let kind = g.c.u8()
+        gold_int(mut g, name, resource_hp_byte(kind, g.c.u32()).to_i64())
+    } else if name == "container_slots" {
+        gold_int(mut g, name, container_slots(g.c.u8()).to_i64())
+    } else if name == "open_slots" {
+        gold_int(mut g, name, open_slots(g.c.u8()).to_i64())
+    } else if name == "workbench_level_of" {
+        gold_int(mut g, name, workbench_level_of(g.c.u8()).to_i64())
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn gold_piece_rules(mut g: Gold) -> bool {
+    let name = g.c.name.clone()
+    if name == "piece_def" {
+        let d = piece_def(g.c.u8())
+        let group: i64 = match d.group { .Structure => 0, .Placeable => 1, .World => 2 }
+        gold_int(mut g, "group", group)
+        gold_f64(mut g, "hx", d.hx)
+        gold_f64(mut g, "hy", d.hy)
+        gold_f64(mut g, "hz", d.hz)
+        gold_f64(mut g, "center_x", d.center_x)
+        gold_f64(mut g, "center_y", d.center_y)
+        gold_f64(mut g, "center_z", d.center_z)
+        gold_bool(mut g, "on_terrain", d.on_terrain)
+    } else if name == "build_tier_of" {
+        gold_int(mut g, name, build_tier_of(g.c.u8()).to_i64())
+    } else if name == "tier_rank" {
+        gold_int(mut g, name, tier_rank(g.c.u8()).to_i64())
+    } else if name == "explosive_def" {
+        let got = explosive_def(g.c.u8())
+        if !gold_some(mut g, "explosivo", got.is_some()) { return true }
+        let .Some(v) = got else { return true }
+        gold_f64(mut g, "fuse_ms", v.fuse_ms)
+        gold_int(mut g, "contact", v.contact.to_i64())
+        gold_int(mut g, "splash", v.splash.to_i64())
+        gold_f64(mut g, "radius", v.radius)
+        gold_f64(mut g, "player", v.player)
+    } else if name == "piece_max_hp" {
+        let piece = g.c.u8()
+        gold_int(mut g, name, piece_max_hp(piece, g.c.u8()).to_i64())
+    } else if name == "piece_cost" {
+        let piece = g.c.u8()
+        let got = piece_cost(piece, g.c.u8())
+        if gold_some(mut g, "costo", got.is_some()) { gold_same_costs(mut g, "costo", got ?? []) }
+    } else if name == "material_cost" {
+        let piece = g.c.u8()
+        gold_same_costs(mut g, "material", material_cost(piece, g.c.u8()))
+    } else if name == "can_upgrade" {
+        let piece = g.c.u8()
+        let from = g.c.u8()
+        gold_bool(mut g, name, can_upgrade(piece, from, g.c.u8()))
+    } else if name == "repair_cost" {
+        let piece = g.c.u8()
+        let tier = g.c.u8()
+        gold_same_costs(mut g, "arreglo", repair_cost(piece, tier, g.c.u32()))
+    } else if name == "decay_damage" {
+        let piece = g.c.u8()
+        let tier = g.c.u8()
+        gold_f64(mut g, name, decay_damage(piece, tier, g.c.f64()))
+    } else if name == "compute_damage" {
+        let item = g.c.u8()
+        let zone = g.c.u8()
+        gold_int(mut g, name, compute_damage(item, zone, g.c.f64()).to_i64())
+    } else if name == "compute_piece_damage" {
+        let item = g.c.u8()
+        let tier = g.c.u8()
+        gold_int(mut g, name, compute_piece_damage(item, tier, g.c.f64()).to_i64())
+    } else if name == "explosion_player_damage" {
+        let explosive = g.c.u8()
+        gold_int(mut g, name, explosion_player_damage(explosive, g.c.f64()).to_i64())
+    } else if name == "explosion_piece_damage" {
+        let explosive = g.c.u8()
+        let target = g.c.u8()
+        let distance = g.c.f64()
+        gold_int(mut g, name, explosion_piece_damage(explosive, target, distance, g.c.bool()).to_i64())
+    } else if name == "can_afford" {
+        let inv = gold_inv(mut g.c)
+        let piece = g.c.u8()
+        gold_bool(mut g, name, can_afford(inv, piece, g.c.u8()))
+    } else if name == "pay_for" {
+        let inv = gold_inv(mut g.c)
+        let piece = g.c.u8()
+        let tier = g.c.u8()
+        gold_bool(mut g, "alcanza", pay_for(mut inv, piece, tier))
+        gold_same_inv(mut g, "inventario", inv)
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn gold_inventory_rules(mut g: Gold) -> bool {
+    let name = g.c.name.clone()
+    if name == "is_slot" {
+        gold_bool(mut g, name, is_slot(g.c.u8()))
+    } else if name == "create_inventory" {
+        gold_same_inv(mut g, "inventario", create_inventory(g.c.int().to_u64()))
+    } else if name == "create_starter_inventory" {
+        gold_same_inv(mut g, "inventario", create_starter_inventory(g.c.bool()))
+    } else if name == "count_item" {
+        let inv = gold_inv(mut g.c)
+        gold_int(mut g, name, count_item(inv, g.c.u8()).to_i64())
+    } else if name == "is_empty" {
+        gold_bool(mut g, name, is_empty(gold_inv(mut g.c)))
+    } else if name == "add_item" {
+        let inv = gold_inv(mut g.c)
+        let item = g.c.u8()
+        let count = g.c.u32()
+        let extra = g.c.int().to_u16()
+        gold_int(mut g, "cuánto entró", add_item(mut inv, item, count, extra).to_i64())
+        gold_same_inv(mut g, "inventario", inv)
+    } else if name == "add_all" {
+        let inv = gold_inv(mut g.c)
+        let items = gold_costs(mut g.c)
+        gold_same_costs(mut g, "lo que no entró", add_all(mut inv, items))
+        gold_same_inv(mut g, "inventario", inv)
+    } else if name == "take_item" {
+        let inv = gold_inv(mut g.c)
+        let item = g.c.u8()
+        let count = g.c.u32()
+        gold_bool(mut g, "se pudo", take_item(mut inv, item, count))
+        gold_same_inv(mut g, "inventario", inv)
+    } else if name == "take_from_slot" {
+        let inv = gold_inv(mut g.c)
+        let index = g.c.u8()
+        let count = g.c.u32()
+        gold_bool(mut g, "se pudo", take_from_slot(mut inv, index, count))
+        gold_same_inv(mut g, "inventario", inv)
+    } else if name == "set_loaded" {
+        let inv = gold_inv(mut g.c)
+        let index = g.c.u8()
+        set_loaded(mut inv, index, g.c.int().to_u16())
+        gold_same_inv(mut g, "inventario", inv)
+    } else if name == "move_item" {
+        let inv = gold_inv(mut g.c)
+        let from = g.c.u8()
+        let to = g.c.u8()
+        let count = g.c.u32()
+        gold_bool(mut g, "se pudo", move_item(mut inv, from, to, count))
+        gold_same_inv(mut g, "inventario", inv)
+    } else if name == "transfer" {
+        let a = gold_inv(mut g.c)
+        let b = gold_inv(mut g.c)
+        let from = g.c.u8()
+        let to = g.c.u8()
+        let count = g.c.u32()
+        gold_bool(mut g, "se pudo", transfer(mut a, mut b, from, to, count))
+        gold_same_inv(mut g, "from_inv", a)
+        gold_same_inv(mut g, "to_inv", b)
+    } else if name == "transfer_all" {
+        let a = gold_inv(mut g.c)
+        let b = gold_inv(mut g.c)
+        transfer_all(mut a, mut b)
+        gold_same_inv(mut g, "from_inv", a)
+        gold_same_inv(mut g, "to_inv", b)
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn gold_machine_rules(mut g: Gold) -> bool {
+    let name = g.c.name.clone()
+    if name == "apply_transfer" {
+        let own = gold_inv(mut g.c)
+        let container = gold_inv(mut g.c)
+        let piece = g.c.u8()
+        let req = TransferRequest { from_side: g.c.u8(), from: g.c.u8(), to_side: g.c.u8(), to: g.c.u8(), count: g.c.u32() }
+        gold_bool(mut g, "se pudo", apply_transfer(mut own, mut container, piece, req))
+        gold_same_inv(mut g, "own", own)
+        gold_same_inv(mut g, "container", container)
+    } else if name == "Random.next" {
+        let r = Random { state: g.c.u32() }
+        gold_f64(mut g, name, r.next())
+        gold_int(mut g, "state", r.state.to_i64())
+    } else if name == "fill_scrap_crate" {
+        let r = Random { state: g.c.u32() }
+        gold_same_inv(mut g, "caja", fill_scrap_crate(mut r))
+        gold_int(mut g, "state", r.state.to_i64())
+    } else if name == "step_oven" {
+        let piece = g.c.u8()
+        let slots = gold_inv(mut g.c)
+        let on = g.c.bool()
+        let elapsed = g.c.f64()
+        gold_bool(mut g, "sigue prendido", step_oven(piece, mut slots, on, elapsed))
+        gold_same_inv(mut g, "casillas", slots)
+    } else if name == "step_recycler" {
+        let slots = gold_inv(mut g.c)
+        let on = g.c.bool()
+        let elapsed = g.c.f64()
+        gold_bool(mut g, "sigue prendido", step_recycler(mut slots, on, elapsed))
+        gold_same_inv(mut g, "casillas", slots)
+    } else if name == "knows_recipe" {
+        let learned = gold_items(mut g.c)
+        gold_bool(mut g, name, knows_recipe(learned, g.c.u8()))
+    } else if name == "enqueue" {
+        let queue = gold_queue(mut g.c)
+        let inv = gold_inv(mut g.c)
+        let learned = gold_items(mut g.c)
+        let item = g.c.u8()
+        let count = g.c.u32()
+        gold_int(mut g, "código", enqueue(mut queue, mut inv, learned, item, count, g.c.u8()).to_i64())
+        gold_same_queue(mut g, queue)
+        gold_same_inv(mut g, "inventario", inv)
+    } else if name == "learn" {
+        let learned = gold_items(mut g.c)
+        let inv = gold_inv(mut g.c)
+        let item = g.c.u8()
+        gold_int(mut g, "código", learn(mut learned, mut inv, item, g.c.u8()).to_i64())
+        gold_same_items(mut g, "aprendidos", learned)
+        gold_same_inv(mut g, "inventario", inv)
+    } else if name == "step_craft" {
+        let queue = gold_queue(mut g.c)
+        let elapsed = g.c.f64()
+        gold_same_costs(mut g, "lo que salió", step_craft(mut queue, elapsed))
+        gold_same_queue(mut g, queue)
+    } else if name == "cancel_craft" {
+        let queue = gold_queue(mut g.c)
+        let got = cancel_craft(mut queue, g.c.int().to_u64())
+        if gold_some(mut g, "devolución", got.is_some()) { gold_same_costs(mut g, "devolución", got ?? []) }
+        gold_same_queue(mut g, queue)
+    } else if name == "cancel_all" {
+        let queue = gold_queue(mut g.c)
+        gold_same_costs(mut g, "devolución", cancel_all(mut queue))
+        gold_same_queue(mut g, queue)
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn gold_weapon_rules(mut g: Gold) -> bool {
+    let name = g.c.name.clone()
+    if name == "apply_spread" {
+        let dir = gold_vec(mut g.c)
+        let spread = g.c.f64()
+        let seed = g.c.u32()
+        let v = apply_spread(dir, spread, seed, g.c.u32())
+        gold_near(mut g, "x", v.x)
+        gold_near(mut g, "y", v.y)
+        gold_near(mut g, "z", v.z)
+        return true
+    }
+    if name == "create_fire_state" {
+        let inv = gold_inv(mut g.c)
+        let slot = g.c.u8()
+        gold_same_fire(mut g, create_fire_state(inv, slot, g.c.f64()))
+        return true
+    }
+    if name != "select_slot" && name != "tick_fire" && name != "start_reload" && name != "try_fire" && name != "try_swing" { return false }
+    let s = gold_fire(mut g.c)
+    let inv = gold_inv(mut g.c)
+    if name == "select_slot" {
+        let slot = g.c.u8()
+        select_slot(mut s, inv, slot, g.c.f64())
+        gold_same_fire(mut g, s)
+        return true
+    }
+    let now = g.c.f64()
+    let code: u8 = 0
+    if name == "tick_fire" {
+        code = tick_fire(mut s, mut inv, now)
+    } else if name == "start_reload" {
+        code = start_reload(mut s, mut inv, now)
+    } else if name == "try_fire" {
+        code = try_fire(mut s, mut inv, now, g.c.f64())
+    } else {
+        code = try_swing(mut s, mut inv, now, g.c.f64())
+    }
+    gold_int(mut g, "código", code.to_i64())
+    gold_same_fire(mut g, s)
+    gold_same_inv(mut g, "inventario", inv)
+    true
+}
+
+priv fn gold_shape_rules(mut g: Gold) -> bool {
+    let name = g.c.name.clone()
+    if name == "piece_colliders" || name == "piece_volumes" {
+        let p = gold_placed(mut g.c)
+        // Se agregan al final de lo que ya había.
+        let out: Vec<amon.sim.Collider> = [amon.sim.Collider { kind: 0, x: 7.0, y: 7.0, z: 7.0 }]
+        if name == "piece_colliders" { piece_colliders(p, mut out) } else { piece_volumes(p, mut out) }
+        if out[0].x != 7.0 { gold_fail(mut g, "lo que ya estaba", "igual", "otro") }
+        if !gold_len(mut g, "formas", out.len() - 1) { return true }
+        for i in 1..out.len() { gold_same_collider(mut g, out[i]) }
+    } else if name == "piece_collider" {
+        let piece = g.c.u8()
+        let at = gold_at(mut g.c)
+        gold_same_collider(mut g, piece_collider(piece, at, g.c.u32()))
+    } else if name == "distance_to_piece" {
+        let p = gold_placed(mut g.c)
+        let x = g.c.f64()
+        let y = g.c.f64()
+        gold_near(mut g, name, distance_to_piece(p, x, y, g.c.f64()))
+    } else if name == "shapes_overlap" {
+        let a = gold_collider(mut g.c)
+        let b = gold_collider(mut g.c)
+        gold_bool(mut g, name, shapes_overlap(a, b, g.c.f64()))
+    } else if name == "flat_distance_to" {
+        let a = gold_collider(mut g.c)
+        let x = g.c.f64()
+        gold_near(mut g, name, flat_distance_to(a, x, g.c.f64()))
+    } else if name == "socket_transform" {
+        let piece = g.c.u8()
+        let target = gold_placed(mut g.c)
+        let got = socket_transform(piece, target, g.c.u8())
+        if gold_some(mut g, "encastre", got.is_some()) { gold_same_at(mut g, got ?? Transform { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0 }) }
+    } else if name == "nearest_socket" {
+        let piece = g.c.u8()
+        let target = gold_placed(mut g.c)
+        let got = nearest_socket(piece, target, gold_vec(mut g.c))
+        if !gold_some(mut g, "encastre", got.is_some()) { return true }
+        let .Some(fit) = got else { return true }
+        gold_int(mut g, "socket", fit.socket.to_i64())
+        gold_same_at(mut g, fit.transform)
+        gold_near(mut g, "distance", fit.distance)
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn gold_claim_rules(mut g: Gold) -> bool {
+    let name = g.c.name.clone()
+    if name == "claim_at" {
+        let at = gold_vec(mut g.c)
+        let who = g.c.u32()
+        let r = claim_at(at, who, gold_cupboards(mut g.c))
+        gold_int(mut g, "state", r.state.to_i64())
+        gold_int(mut g, "cupboard", r.cupboard.to_i64())
+    } else if name == "can_place_cupboard" {
+        let at = gold_vec(mut g.c)
+        let who = g.c.u32()
+        gold_bool(mut g, name, can_place_cupboard(at, who, gold_cupboards(mut g.c)))
+    } else if name == "upkeep_per_hour" {
+        let pieces: Vec<Built> = []
+        for _ in 0..g.c.int() { pieces.push(Built { piece: g.c.u8(), tier: g.c.u8() }) }
+        gold_same_amounts(mut g, name, upkeep_per_hour(pieces))
+    } else if name == "upkeep_seconds" {
+        let stock = gold_inv(mut g.c)
+        gold_f64(mut g, name, upkeep_seconds(stock, gold_amounts(mut g.c)))
+    } else if name == "pay_upkeep" {
+        let stock = gold_inv(mut g.c)
+        let per_hour = gold_amounts(mut g.c)
+        let owed = gold_amounts(mut g.c)
+        gold_same_items(mut g, "unpaid", pay_upkeep(mut stock, per_hour, mut owed))
+        gold_same_inv(mut g, "stock", stock)
+        gold_same_amounts(mut g, "owed", owed)
+    } else if name == "is_kept" {
+        let piece = g.c.u8()
+        let tier = g.c.u8()
+        gold_bool(mut g, name, is_kept(piece, tier, gold_items(mut g.c)))
+    } else {
+        return false
+    }
+    true
+}
+
+/// La misma obra armada de nuevo, sin una de las piezas (0 = con todas).
+priv fn gold_rebuilt(w: GoldWorld, without: u32) -> Structures {
+    let s = Structures.new()
+    for p in w.pieces { if p.id != without { s.add(p) } }
+    s
+}
+
+priv fn gold_structure_rules(mut g: Gold, works: Vec<GoldWorld>) -> bool {
+    let name = g.c.name.clone()
+    if !name.starts_with("Structures.") { return false }
+    let n = g.c.int().to_u64()
+    if name == "Structures.of" {
+        let id = g.c.u32()
+        gold_int(mut g, "obra $n, estabilidad de $id", works[n].structures.of(id).to_i64())
+    } else if name == "Structures.rests_on" {
+        let id = g.c.u32()
+        let piece = g.c.u8()
+        gold_bool(mut g, "obra $n, $id se apoya en $piece", works[n].structures.rests_on(id, piece))
+    } else if name == "Structures.at" {
+        let piece = g.c.u8()
+        gold_int(mut g, "obra $n, estabilidad de $piece", works[n].structures.at(piece, gold_at(mut g.c)).to_i64())
+    } else if name == "Structures.add" {
+        let id = g.c.u32()
+        let s = gold_rebuilt(works[n], id)
+        for p in works[n].pieces { if p.id == id { s.add(p) } }
+        if !gold_len(mut g, "piezas", works[n].pieces.len()) { return true }
+        for p in works[n].pieces { gold_int(mut g, "obra $n sin $id, estabilidad de ${p.id}", s.of(p.id).to_i64()) }
+    } else if name == "Structures.remove" {
+        let gone = gold_ids(mut g.c)
+        let s = gold_rebuilt(works[n], 0)
+        let fallen = s.remove(gone)
+        // El orden en que salen no importa.
+        let sorted = fallen.clone()
+        sorted.sort()
+        if !gold_len(mut g, "lo que cae en la obra $n", sorted.len()) { return true }
+        for id in sorted { gold_int(mut g, "obra $n, cae", id.to_i64()) }
+        let out = gone.clone()
+        while fallen.len() > 0 {
+            for id in fallen { out.push(id) }
+            fallen = s.remove(fallen)
+        }
+        let left: Vec<u32> = []
+        for p in works[n].pieces { if !out.contains(p.id) { left.push(p.id) } }
+        if !gold_len(mut g, "lo que queda en la obra $n", left.len()) { return true }
+        for id in left {
+            gold_int(mut g, "obra $n, queda", id.to_i64())
+            gold_int(mut g, "obra $n, estabilidad de $id", s.of(id).to_i64())
+        }
+        for id in out { if g.bad == "" && s.of(id) != 0 { gold_fail(mut g, "obra $n, estabilidad de $id, que ya no está", "0", "${s.of(id)}") } }
+    } else {
+        gold_fail(mut g, "caso", "una función conocida", name)
+    }
+    true
+}
+
+priv fn gold_placement(mut g: Gold, mut works: Vec<GoldWorld>, mut k: amon.sim.Scratch) {
+    let req = PlacementRequest { piece: g.c.u8(), target_id: g.c.u32(), socket: g.c.u8(), pos: gold_vec(mut g.c), yaw: g.c.f64() }
+    let builder = gold_vec(mut g.c)
+    let inv = gold_inv(mut g.c)
+    let n = g.c.int().to_u64()
+    let players: Vec<amon.sim.PlayerPose> = []
+    for _ in 0..g.c.int() { players.push(amon.sim.PlayerPose { x: g.c.f64(), y: g.c.f64(), z: g.c.f64(), crouching: g.c.bool() }) }
+    let structures = std.mem.replace(mut works[n].structures, Structures.new())
+    let r = validate_placement(req, builder, inv, mut works[n], structures, players, mut k)
+    works[n].structures = structures
+    gold_int(mut g, "obra $n, código de poner ${req.piece} en ${req.target_id}/${req.socket}", r.code.to_i64())
+    if !gold_some(mut g, "lugar", r.transform.is_some()) { return }
+    gold_same_at(mut g, r.transform ?? Transform { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0 })
+}
+
+priv fn gold_text() -> str needs { std.sys.Fs } { std.sys.Fs.read_text("golden/casos/game.txt") ?? "" }
+
+/// Corre sobre todo el archivo una de las tandas de arriba, por número.
+priv fn gold_batch(which: u64) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let r = GoldReport {}
+    for one in amon.golden.cases(gold_text(), "") {
+        let g = Gold { c: one.clone() }
+        let mine = if which == 0 { gold_items_rules(mut g) } else if which == 1 { gold_piece_rules(mut g) }
+            else if which == 2 { gold_inventory_rules(mut g) } else if which == 3 { gold_machine_rules(mut g) }
+            else if which == 4 { gold_weapon_rules(mut g) } else if which == 5 { gold_shape_rules(mut g) }
+            else { gold_claim_rules(mut g) }
+        if mine { gold_add(mut r, g) }
+    }
+    gold_text_of(r)
+}
+
+test "casos: tablas de objetos, recetas, armas y recursos" { provide { std.sys.Host } { assert gold_batch(0) == "" } }
+test "casos: tablas de piezas, costo, arreglo y daño" { provide { std.sys.Host } { assert gold_batch(1) == "" } }
+test "casos: inventario" { provide { std.sys.Host } { assert gold_batch(2) == "" } }
+test "casos: contenedores, máquinas y fabricación" { provide { std.sys.Host } { assert gold_batch(3) == "" } }
+test "casos: cadencia, recarga y dispersión" { provide { std.sys.Host } { assert gold_batch(4) == "" } }
+test "casos: formas y encastres" { provide { std.sys.Host } { assert gold_batch(5) == "" } }
+test "casos: armario y desgaste" { provide { std.sys.Host } { assert gold_batch(6) == "" } }
+
+test "casos: estabilidad" {
+    provide { std.sys.Host } {
+        let text = gold_text()
+        let works = gold_works(text)
+        let r = GoldReport {}
+        for one in amon.golden.cases(text, "") {
+            let g = Gold { c: one.clone() }
+            if gold_structure_rules(mut g, works) { gold_add(mut r, g) }
+        }
+        assert gold_text_of(r) == ""
+    }
+}
+
+test "casos: validate_placement" {
+    provide { std.sys.Host } {
+        let text = gold_text()
+        let works = gold_works(text)
+        let r = GoldReport {}
+        let k = amon.sim.Scratch {}
+        for one in amon.golden.cases(text, "validate_placement") {
+            let g = Gold { c: one.clone() }
+            gold_placement(mut g, mut works, mut k)
+            gold_add(mut r, g)
+        }
+        assert gold_text_of(r) == ""
+    }
+}

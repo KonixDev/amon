@@ -1,0 +1,579 @@
+/// Cielo: tabla rehecha de a tres filas por cuadro cuando cambia la hora, cúpula con sol, luna, estrellas y nubes,
+/// y las luces, la niebla, la exposición y las cascadas que salen de la tabla.
+/// Con el cielo limpio, espejo de `client/src/render/world/sky.ts`; lo nublado es propio y sale de `weather.blood`.
+namespace amon.nature
+
+pub struct Quality {}
+pub const Quality.LOW: u8 = 0
+pub const Quality.MEDIUM: u8 = 1
+pub const Quality.HIGH: u8 = 2
+pub const Quality.ULTRA: u8 = 3
+
+const TABLE_W: u64 = 64
+const TABLE_H: u64 = 48
+const LATITUDE: f64 = 0.74
+
+// — Números para ajustar: la luz de lo nublado —
+
+/// Entre estas nubes se pasa del cielo físico al cubierto. A ese paso, de 0 a 1, acá se le dice «manto».
+const VEIL_FROM: f64 = 0.25
+const VEIL_TO: f64 = 0.9
+/// Brillo del cielo cubierto con el sol alto, en el horizonte, y cuánto de eso queda arriba.
+const OVERCAST_LEVEL: f64 = 0.285
+const OVERCAST_ZENITH: f64 = 0.66
+/// Altura del sol (seno) con la que el manto empieza a aclarar y con la que llega a su brillo.
+const OVERCAST_DAWN: f64 = -0.16
+const OVERCAST_FULL: f64 = 0.32
+/// Gris azulado del manto.
+const OVERCAST_TINT: [f64; 3] = [0.9, 1.0, 1.12]
+/// Claridad hacia el sol, y lo que oscurece la lluvia.
+const OVERCAST_GLOW: f64 = 0.42
+const OVERCAST_RAIN_DIM: f64 = 0.22
+/// Color que se le suma a esa claridad cuando el sol está bajo.
+const OVERCAST_DUSK: [f64; 3] = [1.35, 0.92, 0.66]
+/// Lo que queda del sol detrás del manto, y lo que queda de la luna.
+const OVERCAST_KEY: f64 = 0.15
+const OVERCAST_MOON: f64 = 0.5
+/// Con el manto la poca luz con rumbo viene de más arriba: sombras cortas.
+const OVERCAST_LIFT: f64 = 0.35
+/// Ambiente de más con el manto: menos contraste.
+const OVERCAST_AMBIENT: f64 = 1.6
+/// Lo que oscurece el manto de noche.
+const OVERCAST_NIGHT_DIM: f64 = 0.2
+/// Niebla de más con el manto y con la lluvia (por metro).
+const OVERCAST_FOG: f64 = 0.00014
+const RAIN_FOG: f64 = 0.0004
+
+// — Números para ajustar: las nubes que se ven —
+
+const DOME_LOOK: str = r#"
+// Todo en kilómetros. La capa: a qué altura empieza, cuánto mide, y el radio de una Tierra más chica que la de verdad
+// para que las nubes del horizonte no queden aplastadas.
+const float CLOUD_FLOOR = 0.85;
+const float CLOUD_DEPTH = 0.95;
+const float CLOUD_EARTH = 150.0;
+const float CLOUD_SCALE = 0.088;   // más alto = nubes más chicas
+const vec2 CLOUD_DRIFT = vec2( 0.00087, 0.00049 ); // rumbo del viento por velocidad
+const float COVER_CLEAR = 0.7;     // umbral sin nubes y con el cielo cerrado
+const float COVER_FULL = 0.1;
+const float CLOUD_BODY = 0.44;     // más bajo = nubes más llenas
+const float CLOUD_TORN = 0.8;      // cuánto come el detalle los bordes
+const float CLOUD_THICK = 5.2;     // lo que tapa un kilómetro de nube llena
+const float CLOUD_LIGHT = 1.5;     // lo más claro y lo más oscuro, respecto del cielo de atrás
+const float CLOUD_DARK = 0.3;
+const vec3 CLOUD_SHADE_TINT = vec3( 0.93, 0.99, 1.06 );
+const float CLOUD_RELIEF = 0.5;    // luz de costado, hacia el sol
+const float CLOUD_AIR = 11.0;      // a esta distancia la bruma ya se las comió casi todas
+const float HIGH_CLOUD = 0.9;      // contraste de la capa alta, la que se ve por los huecos del manto
+const float HIGH_BRIGHT = 1.22;    // y cuánto más clara es que el manto
+const float SUN_GAP = 0.16;        // el manto se afina hacia el sol
+const float SUN_THROUGH = 0.42;    // y deja pasar esta luz
+"#
+
+const DOME_VERTEX: str = r#"
+varying vec3 vDir;
+void main() {
+	vDir = position;
+	vec4 p = projectionMatrix * vec4( mat3( viewMatrix ) * position, 1.0 );
+	gl_Position = p.xyww;
+}
+"#
+const DOME_FRAGMENT: str = r#"
+#include <common>
+#include <sky_lookup>
+#include <tonemapping_pars_fragment>
+uniform float night, veil;
+// Vueltas de la marcha por la nube, y relámpago: de dónde viene y cuánto alumbra.
+uniform float cloudSteps;
+uniform vec4 flash;
+uniform vec3 sunDir, moonDir, sunColor, cloudLight;
+varying vec3 vDir;
+// Metros (en km) hasta la altura `h` mirando con seno `y`, sobre una Tierra redonda.
+float shell( float y, float h ) { float b = CLOUD_EARTH * y; return sqrt( b * b + 2.0 * CLOUD_EARTH * h ) - b; }
+// La nube en un punto: `p.xz` en km y `p.y` de 0 a 1 dentro de la capa. Devuelve cuánta hay, cuánta tiene encima y la
+// panza. El mismo ruido plano a cuatro tamaños, corrido según la altura: así tiene bulto y no hace falta un ruido 3D.
+vec2 cloudAt( vec3 p, float from, float lod, bool fine ) {
+	// Inclinada por el viento: sin esto los costados de la nube son paredes y se ven como chorreaduras.
+	vec2 uv = p.xz * CLOUD_SCALE - time * CLOUD_DRIFT + p.y * vec2( 0.062, 0.031 );
+	vec4 a = textureLod( noiseMap, uv, 0.0 );
+	vec2 torn = a.ba - 0.5;
+	vec4 b = textureLod( noiseMap, uv * 2.7 + torn * 0.26 - time * CLOUD_DRIFT * 0.4 + p.y * vec2( - 0.11, 0.13 ), max( lod - 1.5, 0.0 ) );
+	float n = ( a.r * 0.56 + b.g * 0.44 - 0.5 ) * 1.35 + 0.5;
+	float body = clamp( ( n - from ) / CLOUD_BODY, 0.0, 1.0 );
+	float top = 0.4 + 0.6 * body;
+	// La panza no es plana: cuelga donde la nube es gruesa.
+	float low = 0.3 * ( 1.0 - body ) + 0.16 * b.a;
+	float d = body * smoothstep( low, low + 0.16, p.y ) * ( 1.0 - smoothstep( top - 0.34, top, p.y ) );
+	if ( fine && d > 0.0 ) {
+		vec4 c = textureLod( noiseMap, uv * 8.9 + torn * 0.55 + ( b.ba - 0.5 ) * 0.2 + p.y * vec2( 0.41, - 0.37 ), lod );
+		float bite = c.b * 0.62;
+		#ifndef LOW_SKY
+			bite += textureLod( noiseMap, uv * 27.0 + ( c.rg - 0.5 ) * 0.35 + p.y * vec2( 0.7, 0.9 ), lod + 1.4 ).r * 0.38;
+		#else
+			bite += 0.19;
+		#endif
+		d = clamp( d * 1.35 - bite * CLOUD_TORN * ( 1.0 - 0.72 * d ), 0.0, 1.0 );
+	}
+	return vec2( d, body * max( top - p.y, 0.0 ) );
+}
+float hash31( vec3 p ) { p = fract( p * 0.1031 ); p += dot( p, p.zyx + 31.32 ); return fract( ( p.x + p.y ) * p.z ); }
+// Estrellas (una por celda sobre la esfera, con brillo desparejo) y luna.
+vec3 stars( vec3 dir ) {
+	if ( dir.y <= 0.0 ) return vec3( 0.0 );
+	vec3 cell = dir * 210.0;
+	float h = hash31( floor( cell ) );
+	float d = length( fract( cell ) - 0.5 );
+	float star = step( 0.985, h ) * smoothstep( 0.42, 0.0, d ) * pow( fract( h * 917.0 ), 3.0 );
+	float moon = dot( dir, moonDir );
+	float disc = smoothstep( 0.99985, 0.99991, moon );
+	float mark = texture2D( noiseMap, dir.xy * 9.0 ).r;
+	return vec3( 0.82, 0.9, 1.0 ) * star * night * 0.5 * smoothstep( 0.02, 0.3, dir.y )
+		+ vec3( 0.75, 0.8, 0.86 ) * night * ( disc * ( 0.55 + 0.4 * mark ) + 0.035 * pow( max( moon, 0.0 ), 260.0 ) );
+}
+void main() {
+	vec3 dir = normalize( vDir );
+	vec3 color = skyColor( dir );
+	float mu = dot( dir, sunDir );
+	float above = smoothstep( -0.012, 0.004, dir.y );
+	float open = 1.0;
+	float toward = max( mu, 0.0 );
+	if ( dir.y > 0.004 ) {
+		float near = shell( dir.y, CLOUD_FLOOR );
+		float far = shell( dir.y, CLOUD_FLOOR + CLOUD_DEPTH );
+		vec3 plain = color;
+		// Capa alta y fina: vetas largas, para que por los huecos no se vea un gris liso.
+		vec2 up = dir.xz * shell( dir.y, 5.0 ) * 0.021 - time * CLOUD_DRIFT * 0.3;
+		vec4 wisp = texture2D( noiseMap, up * vec2( 1.0, 1.9 ) );
+		float high = wisp.a * 0.5 + texture2D( noiseMap, up * vec2( 3.3, 6.1 ) + ( wisp.rg - 0.5 ) * 0.3 ).b * 0.32
+			+ texture2D( noiseMap, up * vec2( 11.0, 17.0 ) + ( wisp.ba - 0.5 ) * 0.5 ).g * 0.18;
+		float air = exp( - pow2( near / CLOUD_AIR ) );
+		color *= mix( 1.0, HIGH_BRIGHT * ( 1.0 + ( high - 0.5 ) * HIGH_CLOUD * 2.0 ), veil * air );
+		float thin = smoothstep( 0.46, 0.78, high ) * ( 1.0 - veil ) * smoothstep( 0.1, 0.7, weather.y ) * air;
+		color = mix( color, cloudLight * 0.8 + sunColor * ( 0.1 + 0.3 * pow( toward, 6.0 ) ), thin * 0.55 );
+		// Capa baja: se la cruza de a tramos. Cada tramo pesa lo que tapa; adentro es oscura donde tiene mucha nube arriba y
+		// clara del lado del sol.
+		float gap = pow( toward, 14.0 );
+		float from = mix( COVER_CLEAR, COVER_FULL, weather.y ) + SUN_GAP * gap;
+		float parts = max( cloudSteps, 1.0 );
+		float stride = ( far - near ) / parts;
+		// El grano se reparte por píxel; con suavizado temporal, además, cambia en cada cuadro y se promedia solo.
+		float grain = fract( 52.9829189 * fract( dot( gl_FragCoord.xy + shadowFx.w * 5.588238, vec2( 0.06711056, 0.00583715 ) ) ) );
+		float at = near + stride * mix( 0.5, grain, screenFx.z > 0.0 ? 0.9 : 0.3 );
+		float lod = clamp( log2( near * 0.055 / sqrt( dir.y + 0.02 ) ), 0.0, 4.0 );
+		vec3 base = mix( cloudLight * 0.8, plain, max( veil, 1.0 - air ) );
+		vec3 sunward = vec3( sunDir.x, max( sunDir.y, 0.12 ), sunDir.z );
+		vec3 beam = sunColor * ( 0.34 + 1.25 * pow( toward, 7.0 ) ) * mix( 1.0, 0.1, veil );
+		vec3 body = vec3( 0.0 );
+		float left = 1.0;
+		for ( float i = 0.0; i < parts; i += 1.0 ) {
+			vec3 p = vec3( dir.x * at, ( dir.y * at + at * at / ( 2.0 * CLOUD_EARTH ) - CLOUD_FLOOR ) / CLOUD_DEPTH, dir.z * at );
+			vec2 here = cloudAt( p, from, lod, true );
+			if ( here.x > 0.004 ) {
+				float over = here.y * CLOUD_DEPTH * CLOUD_THICK;
+				float day = exp( - over * 1.05 ) * 0.7 + exp( - over * 0.22 ) * 0.3;
+				float side = cloudAt( p + sunward * vec3( 0.16, 0.16 / CLOUD_DEPTH, 0.16 ), from, lod, false ).x * 0.45;
+				if ( cloudSteps > 7.0 ) side += cloudAt( p + sunward * vec3( 0.46, 0.46 / CLOUD_DEPTH, 0.46 ), from, lod, false ).x * 0.75;
+				float lit = exp( - side * 2.3 );
+				vec3 tone = mix( CLOUD_DARK * CLOUD_SHADE_TINT, vec3( CLOUD_LIGHT ), day * ( 1.0 - CLOUD_RELIEF * 0.5 + CLOUD_RELIEF * lit ) );
+				vec3 glow = base * tone + beam * ( lit * 0.85 + 0.15 ) * ( 0.35 + 0.65 * here.x );
+				glow += cloudLight * flash.w * pow2( max( dot( dir, flash.xyz ), 0.0 ) ) * ( 1.5 + 3.0 * day );
+				float pass = exp( - here.x * CLOUD_THICK * min( stride, 0.6 ) );
+				body += glow * left * ( 1.0 - pass );
+				left *= pass;
+				if ( left < 0.02 ) break;
+			}
+			at += stride;
+		}
+		// La luz que se cuela por donde el manto es más fino, hacia el sol.
+		body += sunColor * SUN_THROUGH * gap * pow( toward, 24.0 ) * ( 0.25 + left ) * mix( 1.0, 0.5, veil ) * air;
+		open = left * left * pow( 1.0 - veil, 3.0 );
+		color = mix( plain, color * left + body, max( air, 0.0 ) );
+	}
+	color += sunColor * above * open * ( smoothstep( 0.99988, 0.99996, mu ) * 22.0 + 0.5 * pow( toward, 900.0 ) );
+	if ( night > 0.01 ) color += stars( dir ) * open;
+	gl_FragColor = vec4( color, 1.0 );
+	#include <tonemapping_fragment>
+	#include <colorspace_fragment>
+}
+"#
+
+pub struct Sky {
+    priv table: u32 = 0
+    priv dome: u32 = 0
+    priv dome_mesh: u32 = 0
+    /// Hacia el sol, según la hora de ahora.
+    priv sun: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    /// El sol con el que se hizo (o se está haciendo) la tabla.
+    priv table_sun: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.0, y: -2.0, z: 0.0 }
+    /// El sol que ya tiene la cúpula.
+    priv dome_sun: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.0, y: -2.0, z: 0.0 }
+    /// Próxima fila por calcular; `TABLE_H` = no hay trabajo.
+    priv row: u64 = 48
+    priv back: Vec<u16> = []
+    priv linear: Vec<f32> = []
+    priv light: amon.gfx.Lighting = amon.gfx.Lighting {}
+    priv stop: f64 = 1.0
+    /// 0 de noche, 1 de día.
+    priv daylight: f64 = 1.0
+    priv night: f64 = 0.0
+    priv moon: amon.gfx.Vec3 = amon.gfx.Vec3 {}
+    priv sun_color: amon.gfx.Vec3 = amon.gfx.Vec3 {}
+    priv cloud_light: amon.gfx.Vec3 = amon.gfx.Vec3 {}
+    /// El clima de ahora, y el de la tabla (que se hace de a poco).
+    priv weather: Weather = Weather {}
+    priv table_weather: Weather = Weather {}
+    priv frames: u32 = 0
+    /// Tramos con los que se cruza la nube, según `Settings.volumetrics`.
+    priv steps: f64 = 0.0
+    /// El nivel de sombras que tienen puesto las cascadas.
+    priv shadows: u8 = 1
+}
+
+/// Sol en el hemisferio sur: sale por el este (+x), pasa por el norte (-z) y anda bajo.
+pub fn sun_direction(day: f64) -> amon.gfx.Vec3 {
+    let h = (day - 0.5) * std.f64.PI * 2.0
+    amon.gfx.vec3(-h.sin(), h.cos() * LATITUDE.sin() + 0.07, -h.cos() * LATITUDE.cos()).normalize()
+}
+
+/// Lado del mapa de sombra según `Settings.shadows`.
+priv fn shadow_side(level: u8) -> u32 { if level == 0 { 1024 } else if level < 3 { 2048 } else { 4096 } }
+
+/// Mapas de sombra según `Settings.shadows`: dos cascadas en lo mínimo, tres en el medio y cuatro en alto y ultra.
+pub fn cascades_of(level: u8) -> Vec<amon.gfx.CascadeSpec> {
+    let halves: Vec<f64> = if level == 0 { [16.0, 60.0] } else if level == 1 { [14.0, 48.0, 180.0] } else if level == 2 { [10.0, 30.0, 90.0, 270.0] } else { [11.0, 36.0, 110.0, 330.0] }
+    // Blandas: casi siempre está nublado.
+    let radius: [f64; 4] = if level < 2 { [2.8, 2.0, 1.3, 1.3] } else if level == 2 { [2.0, 1.6, 1.3, 1.2] } else { [3.0, 2.4, 1.8, 1.5] }
+    let normal_bias: [f64; 4] = if level < 2 { [0.03, 0.08, 0.35, 0.6] } else { [0.02, 0.05, 0.16, 0.45] }
+    let out: Vec<amon.gfx.CascadeSpec> = []
+    for i in 0..halves.len() {
+        out.push(amon.gfx.CascadeSpec { half: halves[i], radius: radius[i], bias: -0.00006 * (1 + i).to_f64(), normal_bias: normal_bias[i] })
+    }
+    out
+}
+
+/// En cuántos tramos se cruza la capa de nubes según `Settings.volumetrics`.
+pub fn cloud_steps(level: u8) -> f64 { if level == 0 { 4.0 } else if level == 1 { 6.0 } else if level == 2 { 14.0 } else { 24.0 } }
+
+/// Cada cuánto puede caer un relámpago (segundos) y con cuánta lluvia empieza.
+const FLASH_SLOT: f64 = 11.0
+const FLASH_RAIN: f64 = 0.4
+
+/// Relámpago lejano: de dónde viene (radianes) y cuánto alumbra, de 0 a 1. Dos destellos cortos, en una de cada tres vueltas.
+pub fn flash_at(time: f64, rain: f64) -> (f64, f64) {
+    if !(rain > FLASH_RAIN) || !time.is_finite() { return (0.0, 0.0) }
+    let slot = (time / FLASH_SLOT).floor()
+    let dice = (slot * 12.9898).sin() * 43758.5453
+    let luck = dice - dice.floor()
+    let away = luck * 57.31
+    let turn = (away - away.floor()) * std.f64.PI * 2.0
+    if luck > 0.36 { return (turn, 0.0) }
+    let t = time - slot * FLASH_SLOT - luck * 14.0
+    let first = if t < 0.0 { 0.0 } else { (-t * 9.0).exp() }
+    let second = if t < 0.22 { 0.0 } else { (-(t - 0.22) * 5.0).exp() * 0.7 }
+    (turn, (first + second).min(1.0) * smooth(FLASH_RAIN, 0.65, rain))
+}
+
+priv fn dome_material(quality: u8 = Quality.MEDIUM) -> amon.gfx.Material {
+    let detail: str = if quality == Quality.LOW { "#define LOW_SKY\n" } else { "" }
+    amon.gfx.Material {
+        name: "cielo", kind: .Raw, side: .Back, depth_write: false, fog: false, shadows: false
+        vertex: DOME_VERTEX, fragment: "$detail$DOME_LOOK$DOME_FRAGMENT"
+        uniforms: [
+            amon.gfx.Uniform { name: "sunDir", size: 3, values: [0.0, 1.0, 0.0] }
+            amon.gfx.Uniform { name: "moonDir", size: 3, values: [0.0, 1.0, 0.0] }
+            amon.gfx.Uniform { name: "sunColor", size: 3, values: [0.0, 0.0, 0.0] }
+            amon.gfx.Uniform { name: "night", size: 1, values: [0.0] }
+            amon.gfx.Uniform { name: "cloudLight", size: 3, values: [0.0, 0.0, 0.0] }
+            amon.gfx.Uniform { name: "veil", size: 1, values: [0.0] }
+            amon.gfx.Uniform { name: "cloudSteps", size: 1, values: [5.0] }
+            amon.gfx.Uniform { name: "flash", size: 4, values: [0.0, 1.0, 0.0, 0.0] }
+        ]
+    }
+}
+
+priv fn three(v: amon.gfx.Vec3) -> [f32; 3] { [v.x.to_f32(), v.y.to_f32(), v.z.to_f32()] }
+
+/// Todo lo que no toca la GPU.
+priv fn bare_sky() -> Sky {
+    Sky { back: Vec.filled(TABLE_W * TABLE_H * 4, 15360), linear: Vec.filled(TABLE_W * TABLE_H * 3, 0.0) }
+}
+
+/// Cascadas, tabla del cielo (`r.set_sky_table`) y cúpula.
+pub fn Sky.new(mut r: amon.gfx.Renderer, quality: u8) -> Sky needs { amon.web.Gl } {
+    let s = bare_sky()
+    s.shadows = r.settings.shadows
+    r.set_cascades(shadow_side(s.shadows), cascades_of(s.shadows))
+    s.table = r.texture(amon.gfx.TextureSpec { width: 64, height: 48, format: .Rgba16f, repeat_x: true, mipmaps: true })
+    r.set_sky_table(s.table)
+    s.dome = r.material(dome_material(quality))
+    s.dome_mesh = r.geometry(amon.gfx.sphere_geometry(1.0, 48, 32), amon.gfx.TRIANGLES)
+    r.prepare(amon.gfx.Draw { mesh: s.dome_mesh, material: s.dome })
+    s.set_day(0.5)
+    s.finish_table(mut r)
+    s
+}
+
+pub fn Sky.set_day(mut s: Sky, day: f64) {
+    if !day.is_finite() { return }
+    s.sun = sun_direction(day - day.floor())
+    s.weather = weather_at(day)
+}
+
+/// Termina la tabla del cielo ya (al entrar); si no, se rehace de a poco.
+pub fn Sky.finish_table(mut s: Sky, mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
+    if s.row >= TABLE_H { start_table(mut s) }
+    while s.row < TABLE_H { compute_row(mut s) }
+    apply_table(mut s, mut r)
+}
+
+priv fn start_table(mut s: Sky) {
+    s.table_sun = s.sun
+    s.table_weather = s.weather
+    s.row = 0
+}
+
+/// Cuánto manto hay, de 0 a 1.
+priv fn veil_of(clouds: f64) -> f64 { smooth(VEIL_FROM, VEIL_TO, clouds) }
+
+/// La luz del sol después del aire. Con bruma, la del sol bajo es ámbar, no roja.
+priv fn sunlight(sun_y: f64) -> amon.gfx.Vec3 {
+    let through = sun_transmittance(sun_y)
+    let pale = through.x * 0.45 + through.y * 0.4 + through.z * 0.15
+    through.x += (pale * 1.12 - through.x) * 0.55
+    through.y += (pale * 0.98 - through.y) * 0.55
+    through.z += (pale * 0.78 - through.z) * 0.55
+    through
+}
+
+/// Cuánto sol queda: se apaga al tocar el horizonte.
+priv fn sun_power_at(sun_y: f64) -> f64 { smooth(-0.035, 0.045, sun_y) }
+
+priv fn daylight_at(sun_y: f64) -> f64 { smooth(-0.1, 0.12, sun_y) }
+
+/// Luz ambiente por cada unidad de cielo.
+priv fn ambient_factor(sun_y: f64, veil: f64) -> f64 {
+    std.f64.PI * (1.05 + (1.0 - daylight_at(sun_y)) * 2.6 + (1.0 - smooth(0.0, 0.5, sun_y)) * 0.85 * (1.0 - veil)) * (1.0 + (OVERCAST_AMBIENT - 1.0) * veil)
+}
+
+/// De noche el ojo se abre, pero no del todo: tiene que seguir siendo de noche.
+/// Cuánto se baja la exposición con el cielo del todo abierto y el sol alto.
+const CLEAR_STOP: f64 = 0.45
+
+priv fn exposure_at(sun_y: f64, veil: f64) -> f64 {
+    0.92 + (1.0 - smooth(0.0, 0.5, sun_y)) * 0.6 * (1.0 - 0.4 * veil) + (1.0 - daylight_at(sun_y)) * 2.4
+}
+
+/// Brillo del manto según el sol. Descuenta lo que se abre el ojo con el sol bajo: así amanece y oscurece de corrido.
+priv fn overcast_level(sun_y: f64) -> f64 {
+    let opened = exposure_at(sun_y, 1.0) / exposure_at(1.0, 1.0) * (ambient_factor(sun_y, 1.0) / ambient_factor(1.0, 1.0)).sqrt()
+    OVERCAST_LEVEL * smooth(OVERCAST_DAWN, OVERCAST_FULL, sun_y) / opened
+}
+
+/// Cielo cerrado: gris azulado, más claro en el horizonte y hacia el sol. `glow` = color del sol ya apagado.
+priv fn overcast(dir: amon.gfx.Vec3, sun: amon.gfx.Vec3, glow: amon.gfx.Vec3, rain: f64) -> amon.gfx.Vec3 {
+    let level = overcast_level(sun.y) * (1.0 - OVERCAST_RAIN_DIM * rain)
+    let flat = level * (1.0 + (OVERCAST_ZENITH - 1.0) * smooth(0.0, 0.75, dir.y))
+    let toward = dir.dot(sun)
+    let near = if toward > 0.0 { toward } else { 0.0 }
+    let four = near * near * near * near
+    let warm = level * OVERCAST_GLOW * 1.15 * (four * 0.6 + near.pow(22.0)) * (1.0 - 0.5 * dir.y) * (1.0 - 0.6 * rain)
+    let low = 1.0 - smooth(0.05, 0.4, sun.y)
+    let lit = amon.gfx.vec3(glow.x * (1.0 + (OVERCAST_DUSK[0] - 1.0) * low), glow.y * (1.0 + (OVERCAST_DUSK[1] - 1.0) * low), glow.z * (1.0 + (OVERCAST_DUSK[2] - 1.0) * low))
+    amon.gfx.vec3(flat * OVERCAST_TINT[0], flat * OVERCAST_TINT[1], flat * OVERCAST_TINT[2]).add(lit.scale(warm))
+}
+
+priv fn compute_row(mut s: Sky) {
+    let v = ((s.row.to_f64() + 0.5) / TABLE_H.to_f64()) * 2.0 - 1.0
+    let e = (if v < 0.0 { -1.0 } else { 1.0 }) * v * v * (std.f64.PI / 2.0)
+    let y = e.sin()
+    let veil = veil_of(s.table_weather.clouds)
+    let glow = sunlight(s.table_sun.y).scale(sun_power_at(s.table_sun.y))
+    let night = (1.0 - smooth(-0.22, 0.02, s.table_sun.y)) * (1.0 - OVERCAST_NIGHT_DIM * veil)
+    // Sin rebotes de luz el horizonte saldría oscuro: se mira apenas más arriba.
+    let lifted = (y * y + 0.006).sqrt()
+    let flat = 1.0 - lifted * lifted
+    let side = (if flat > 0.0 { flat } else { 0.0 }).sqrt()
+    let away = y.abs() * 2.2
+    let haze = 1.0 - (if away < 1.0 { away } else { 1.0 })
+    let tint = 0.42 + haze * 0.2
+    let dim = if y < 0.0 { 1.0 + y * 0.5 } else { 1.0 }
+    for i in 0..TABLE_W {
+        let a = ((i.to_f64() + 0.5) / TABLE_W.to_f64() - 0.5) * std.f64.PI * 2.0
+        let dir = amon.gfx.vec3(a.sin() * side, lifted, a.cos() * side)
+        let c = sky_radiance(dir, s.table_sun)
+        // Aire frío y cargado: se le saca azul y se le suma un velo parejo.
+        let grey = c.x * 0.3 + c.y * 0.5 + c.z * 0.2
+        let pale = amon.gfx.vec3(c.x + (grey * 0.96 - c.x) * tint, c.y + (grey * 1.0 - c.y) * tint, c.z + (grey * 1.07 - c.z) * tint)
+        if veil > 0.0 { pale = pale.add(overcast(dir, s.table_sun, glow, s.table_weather.rain).sub(pale).scale(veil)) }
+        let o = s.row * TABLE_W + i
+        s.linear[o * 3] = (pale.x * dim + night * (0.0032 + haze * 0.0035)).to_f32()
+        s.linear[o * 3 + 1] = (pale.y * dim + night * (0.0052 + haze * 0.0048)).to_f32()
+        s.linear[o * 3 + 2] = (pale.z * dim + night * (0.0098 + haze * 0.0062)).to_f32()
+        for k in 0..3 {
+            let value = s.linear[o * 3 + k].to_f64()
+            s.back[o * 4 + k] = amon.gfx.half(if value < 60.0 { value } else { 60.0 })
+        }
+    }
+    s.row += 1
+}
+
+priv fn sample_row(s: Sky, row: u64) -> amon.gfx.Vec3 {
+    let sum = amon.gfx.Vec3 {}
+    for i in 0..TABLE_W {
+        let o = (row * TABLE_W + i) * 3
+        sum.x += s.linear[o].to_f64()
+        sum.y += s.linear[o + 1].to_f64()
+        sum.z += s.linear[o + 2].to_f64()
+    }
+    amon.gfx.vec3(sum.x / TABLE_W.to_f64(), sum.y / TABLE_W.to_f64(), sum.z / TABLE_W.to_f64())
+}
+
+/// Cuánto más claro, y de qué color, está el cielo hacia +x, −x, +z y −z que el promedio.
+priv fn sides_of(s: Sky) -> [amon.gfx.Vec3; 4] {
+    let sums: [amon.gfx.Vec3; 4] = [amon.gfx.Vec3 {}; 4]
+    let all = amon.gfx.Vec3 {}
+    let weights = 0.0
+    for row in TABLE_H / 2 + 1..TABLE_H {
+        let v = ((row.to_f64() + 0.5) / TABLE_H.to_f64()) * 2.0 - 1.0
+        let e = v * v * (std.f64.PI / 2.0)
+        // Lo que ocupa la fila en la bóveda, por el coseno con una pared.
+        let share = e.cos() * e.cos() * v
+        for i in 0..TABLE_W {
+            let a = ((i.to_f64() + 0.5) / TABLE_W.to_f64() - 0.5) * std.f64.PI * 2.0
+            let o = (row * TABLE_W + i) * 3
+            let c = amon.gfx.vec3(s.linear[o].to_f64().min(4.0), s.linear[o + 1].to_f64().min(4.0), s.linear[o + 2].to_f64().min(4.0))
+            let ways: [f64; 4] = [a.sin(), -a.sin(), a.cos(), -a.cos()]
+            for k in 0..4 {
+                if ways[k] <= 0.0 { continue }
+                sums[k] = sums[k].add(c.scale(ways[k] * share))
+                all = all.add(c.scale(ways[k] * share * 0.25))
+                weights += ways[k] * share
+            }
+        }
+    }
+    let out: [amon.gfx.Vec3; 4] = [amon.gfx.vec3(1.0, 1.0, 1.0); 4]
+    if weights <= 0.0 || all.x <= 0.0 || all.y <= 0.0 || all.z <= 0.0 { return out }
+    for k in 0..4 {
+        out[k] = amon.gfx.vec3((sums[k].x / all.x).max(0.5).min(1.7), (sums[k].y / all.y).max(0.5).min(1.7), (sums[k].z / all.z).max(0.5).min(1.7))
+    }
+    out
+}
+
+/// De la tabla terminada salen todas las luces.
+priv fn derive_light(mut s: Sky) {
+    let sun_y = s.table_sun.y
+    s.daylight = daylight_at(sun_y)
+    let veil = veil_of(s.table_weather.clouds)
+    let rain = s.table_weather.rain
+    let through = sunlight(sun_y)
+    let sun_power = sun_power_at(sun_y)
+    s.night = 1.0 - smooth(-0.2, -0.04, sun_y)
+    s.moon = amon.gfx.vec3(-s.table_sun.x * 0.8 + 0.25, 0.62, -s.table_sun.z * 0.6).normalize()
+    s.sun_color = through.scale(sun_power)
+    let key = amon.gfx.Vec3 {}
+    if sun_power > 0.001 {
+        let dir = s.table_sun
+        if dir.y < 0.035 {
+            dir.y = 0.035
+            dir = dir.normalize()
+        }
+        s.light.key_direction = dir
+        key = through.scale(3.7 * sun_power)
+    } else {
+        s.light.key_direction = s.moon
+        key = amon.gfx.vec3(0.6, 0.76, 1.0).scale(0.17 * s.night)
+    }
+    // Detrás de las nubes queda poca luz con rumbo, y llega de más arriba.
+    let behind = OVERCAST_MOON + (OVERCAST_KEY - OVERCAST_MOON) * smooth(-0.1, 0.1, sun_y)
+    key = key.scale(1.0 + (behind - 1.0) * veil)
+    s.light.key_direction = s.light.key_direction.add(amon.gfx.vec3(0.0, OVERCAST_LIFT * veil, 0.0)).normalize()
+    s.light.key_color = key
+    // Ambiente: promedio de la bóveda, con más peso arriba.
+    let sky = sample_row(s, 40).scale(0.5).add(sample_row(s, 32).scale(0.5))
+    let up = (if s.light.key_direction.y > 0.0 { s.light.key_direction.y } else { 0.0 }) * 0.055
+    s.light.sky = sky.scale(ambient_factor(sun_y, veil))
+    s.light.ground = amon.gfx.vec3(sky.x * 1.1 + key.x * up * 1.3, sky.y * 1.0 + key.y * up * 1.2, sky.z * 0.85 + key.z * up)
+    s.light.sides = sides_of(s)
+    s.cloud_light = sky.scale(1.25).add(key.scale(0.07))
+    s.light.exposure = exposure_at(sun_y, veil)
+    // La corrección de color está puesta para el día cubierto: con el cielo abierto se cierra el diafragma al dibujar.
+    s.stop = 1.0 - (1.0 - veil) * smooth(0.0, 0.4, sun_y) * CLEAR_STOP
+    s.light.fog_density = 0.00019 + (1.0 - smooth(0.05, 0.6, sun_y)) * 0.00012 + OVERCAST_FOG * veil + RAIN_FOG * rain
+    s.light.fog_height = 170.0
+}
+
+/// Pone la tabla terminada en uso.
+priv fn apply_table(mut s: Sky, mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
+    r.write_half(s.table, s.back)
+    r.mipmaps(s.table)
+    derive_light(mut s)
+    r.set_uniform(s.dome, "moonDir", three(s.moon))
+    r.set_uniform(s.dome, "sunColor", three(s.sun_color))
+    r.set_uniform(s.dome, "night", [s.night.to_f32()])
+    r.set_uniform(s.dome, "cloudLight", three(s.cloud_light))
+    r.set_uniform(s.dome, "veil", [veil_of(s.table_weather.clouds).to_f32()])
+}
+
+/// Color del horizonte hacia donde se mira: lo usan los materiales sin tabla del cielo.
+priv fn horizon_color(s: Sky, yaw: f64) -> amon.gfx.Vec3 {
+    let a = std.f64.atan2(-yaw.sin(), -yaw.cos()) / (std.f64.PI * 2.0) + 0.5
+    let column = (a * TABLE_W.to_f64()).floor()
+    let i: u64 = if column >= 63.0 { 63 } else if column > 0.0 { column.to_u64() } else { 0 }
+    let o = ((TABLE_H / 2 + 2) * TABLE_W + i) * 3
+    amon.gfx.vec3(s.linear[o].to_f64(), s.linear[o + 1].to_f64(), s.linear[o + 2].to_f64())
+}
+
+/// ¿Cambió el clima lo suficiente como para rehacer la tabla? El salto no llega a verse.
+priv fn weather_moved(a: Weather, b: Weather) -> bool { (a.clouds - b.clouds).abs() > 0.01 || (a.rain - b.rain).abs() > 0.02 }
+
+/// ¿Toca redibujar la cascada? Las grandes cambian poco: cada 2, 4 y 8 cuadros.
+priv fn cascade_due(frames: u32, i: u64) -> bool {
+    if frames <= 8 || i == 0 { return true }
+    if i == 1 { frames % 2 == 1 } else if i == 2 { frames % 4 == 1 } else { frames % 8 == 3 }
+}
+
+/// Después de `begin_frame`: escribe `r.light`, pide las cascadas y empuja la cúpula.
+pub fn Sky.frame(mut s: Sky, mut r: amon.gfx.Renderer, yaw: f64) needs { amon.web.Gl } {
+    s.frames = s.frames.wrapping_add(1)
+    if s.shadows != r.settings.shadows {
+        s.shadows = r.settings.shadows
+        r.set_cascades(shadow_side(s.shadows), cascades_of(s.shadows))
+        s.frames = 1
+    }
+    if s.row < TABLE_H {
+        for _ in 0..3 { if s.row < TABLE_H { compute_row(mut s) } }
+        if s.row == TABLE_H { apply_table(mut s, mut r) }
+    } else {
+        let moved = s.table_sun.sub(s.sun)
+        if moved.dot(moved) > 0.00002 || weather_moved(s.table_weather, s.weather) { start_table(mut s) }
+    }
+    s.light.clouds = s.weather.clouds
+    s.light.rain = s.weather.rain
+    s.light.wetness = s.weather.wetness
+    s.light.wind = s.weather.wind
+    s.light.fog_color = horizon_color(s, yaw)
+    r.light = s.light
+    r.light.exposure *= s.stop
+    for i in 0..r.cascade_count() { if cascade_due(s.frames, i) { r.aim_cascade(i) } }
+    let (turn, flash) = flash_at(r.time, s.weather.rain)
+    if flash > 0.002 {
+        // Solo un respiro de luz en la escena: el destello se ve en las nubes.
+        r.light.sky = r.light.sky.scale(1.0 + 0.55 * flash)
+    }
+    let bolt: [f32; 4] = [(turn.sin() * 0.97).to_f32(), 0.24, (turn.cos() * 0.97).to_f32(), flash.to_f32()]
+    r.set_uniform(s.dome, "flash", bolt)
+    let steps = cloud_steps(r.settings.volumetrics)
+    if s.steps != steps {
+        s.steps = steps
+        r.set_uniform(s.dome, "cloudSteps", [steps.to_f32()])
+    }
+    if s.dome_sun != s.sun {
+        s.dome_sun = s.sun
+        r.set_uniform(s.dome, "sunDir", three(s.sun))
+    }
+    r.push(amon.gfx.Draw { mesh: s.dome_mesh, material: s.dome, order: 10, cull: false })
+}
+
+/// Hacia el sol o la luna, y su color, para el agua.
+pub fn Sky.key_direction(s: Sky) -> amon.gfx.Vec3 { s.light.key_direction }
+pub fn Sky.key_color(s: Sky) -> amon.gfx.Vec3 { s.light.key_color }

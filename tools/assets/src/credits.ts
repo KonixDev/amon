@@ -1,6 +1,8 @@
 import { RENDERED_ICONS, SHEET_A_NAMES, SHEET_B_NAMES } from './icons.ts'
 import { itemSources } from './items.ts'
 import { MODELS } from './limits.ts'
+import { SITE_TEXTURES } from './site-textures.ts'
+import { RAIL_STATION_MODEL, RAIL_STATION_SOURCES } from './rail-station.ts'
 import { TERRAIN } from './terrain.ts'
 
 export interface Credit {
@@ -18,7 +20,19 @@ const OWN = 'Generado por código en este repo (tools/assets)'
 
 /** Autores según la API de Poly Haven (25/12/2026). */
 const AUTHORS: Readonly<Record<string, string>> = {
+  sparse_grass: 'Amal Kumar',
+  rock_moss_set_01: 'Kless Gyzen',
+  forest_ground_06: 'Charlotte Baglioni',
+  forest_leaves_04: 'Rob Tuytel',
+  forest_ground_04: 'Rob Tuytel, Rico Cilliers',
+  mossy_rock: 'Rob Tuytel',
+  coast_sand_03: 'Rob Tuytel',
   boulder_01: 'Rico Cilliers',
+  fir_sapling: 'Rob Tuytel, Rico Cilliers',
+  pine_sapling_small: 'Rob Tuytel, Rico Cilliers',
+  rock_moss_set_02: 'Kless Gyzen',
+  tree_stump_01: 'Rob Tuytel',
+  dead_tree_trunk_02: 'Jenelle van Heerden, Rico Cilliers',
   namaqualand_boulder_02: 'Greg Zaal, Rico Cilliers',
   namaqualand_boulder_03: 'Jenelle van Heerden, Dario Barresi',
   namaqualand_boulder_04: 'Jenelle van Heerden',
@@ -34,6 +48,8 @@ const AUTHORS: Readonly<Record<string, string>> = {
   fabric_leather_02: 'Rob Tuytel',
   hessian_230: 'colormass, Rico Cilliers',
   rough_linen: 'colormass, Rico Cilliers',
+  brown_leather: 'Rob Tuytel',
+  denim_fabric: 'Rob Tuytel',
   rock_face_03: 'Dario Barresi, Rico Cilliers',
   denim_fabric_03: 'colormass, Rico Cilliers',
   knitted_fleece: 'colormass, Rico Cilliers',
@@ -60,16 +76,40 @@ const AUTHORS: Readonly<Record<string, string>> = {
   ammo_box: 'DanKit',
   rusty_metal_03: 'Amal Kumar',
   rusty_metal_04: 'Amal Kumar',
+  rusty_metal_05: 'Amal Kumar',
+  worn_corrugated_iron: 'Jenelle van Heerden, Dimitrios Savva',
+  old_planks_02: 'Rob Tuytel',
+  dark_wooden_planks: 'Amal Kumar',
+  dirty_concrete: 'Rob Tuytel',
+  worn_mossy_plasterwall: 'Amal Kumar',
+  red_bricks_04: 'Rob Tuytel',
+  worn_plaster_wall: 'Dimitrios Savva',
+  gravel_stones: 'Amal Kumar',
+  wood_planks_grey: 'Rob Tuytel',
+  asphalt_02: 'Rob Tuytel',
+  whitewashed_brick: 'Charlotte Baglioni',
   rusty_metal_sheet: 'Amal Kumar',
   green_metal_rust: 'Rob Tuytel',
   rust_coarse_01: 'Dimitrios Savva, Rico Cilliers',
-  leafy_grass: 'Charlotte Baglioni',
   withered_grass: 'Charlotte Baglioni',
-  dirt: 'Charlotte Baglioni',
   forrest_ground_01: 'Rob Tuytel',
-  gravel_floor_02: 'Jenelle van Heerden, Dimitrios Savva',
-  damp_sand: 'eye-candy.xyz',
+  forest_leaves_02: 'Rob Tuytel',
+  brown_mud_03: 'Rob Tuytel',
+  brown_mud_rocks_01: 'Rob Tuytel',
+  coast_sand_04: 'Rob Tuytel, Dario Barresi',
   snow_02: 'Rob Tuytel',
+  Barrel_01: 'Jorge Camacho',
+  Barrel_02: 'Jorge Camacho',
+  barrel_03: 'Serhii Khromov',
+  wooden_crate_02: 'James Ray Cock, Jurita Burger',
+  vintage_suitcase: 'Maximilian Schuster',
+  drawer_cabinet: 'Ulan Cabanilla',
+  utility_box_01: 'James Ray Cock',
+  painted_wooden_chair_01: 'Kuutti Siitonen',
+  WoodenTable_01: 'Ethan Place',
+  wooden_bookshelf_worn: 'Ulan Cabanilla',
+  old_tyre: 'MP',
+  hand_truck: 'Mutanzom3D',
 }
 
 const QUATERNIUS = 'https://quaternius.com/packs/universalanimationlibrary.html'
@@ -84,7 +124,6 @@ function scanned(pattern: string, ids: readonly string[], changes: string): Cred
 }
 
 const REDUCED = 'Reducido a tres niveles, detalle horneado en el mapa de normales, color a paleta fría, WebP y Meshopt'
-const VEINS = `${REDUCED}; vetas de mineral agregadas por código`
 const CODED = 'Geometría hecha por código en este repo (tools/assets/blender); texturas del origen reducidas y recoloreadas'
 const RECOLORED = 'Reducida, recoloreada, oclusión/rugosidad/metal en un mapa, WebP'
 
@@ -93,21 +132,31 @@ const DRAWN = 'Dibujado con el modelo del juego en tools/assets/src/icons-page.t
 /** Los íconos que se dibujan con un modelo propio llevan los créditos de ese modelo. */
 const OLD_ICONS: readonly string[] = ['rock', 'building_plan', 'metal_ore', 'sulfur', 'cloth', 'pistol']
 
+const OFL = 'SIL OFL 1.1'
+const FLOW = 'Imagen propia hecha con Google Flow'
+
 export const CREDITS: readonly Credit[] = [
+  { pattern: 'fonts/archivo.woff2', origin: 'https://github.com/Omnibus-Type/Archivo', author: 'The Archivo Project Authors (Omnibus-Type)', license: OFL, changes: 'Subconjunto latino variable de Google Fonts, sin cambios' },
+  { pattern: 'fonts/archivo-OFL.txt', origin: 'https://github.com/google/fonts/tree/main/ofl/archivo', author: 'The Archivo Project Authors (Omnibus-Type)', license: OFL, changes: 'Texto de la licencia' },
+  { pattern: 'fonts/big-shoulders-stencil.woff2', origin: 'https://github.com/xotypeco/big_shoulders', author: 'The Big Shoulders Project Authors (XO Type Co)', license: OFL, changes: 'Subconjunto latino variable de Google Fonts, sin cambios' },
+  { pattern: 'fonts/big-shoulders-stencil-OFL.txt', origin: 'https://github.com/google/fonts/tree/main/ofl/bigshouldersstencil', author: 'The Big Shoulders Project Authors (XO Type Co)', license: OFL, changes: 'Texto de la licencia' },
+  { pattern: 'ui/menu.webp', origin: FLOW, author: 'AMON', license: 'Propia del proyecto', changes: 'Frigorífico; reducida a 2560 px, WebP' },
+  { pattern: 'ui/carga.webp', origin: FLOW, author: 'AMON', license: 'Propia del proyecto', changes: 'Estación de tren; reducida a 2560 px, WebP' },
+  scanned('ui/chapa.webp', ['rusty_metal_04'], 'Reducida a 640, oscurecida y casi sin color, WebP: fondo de los paneles'),
   ...Object.entries(TERRAIN).map(([name, material]) =>
     scanned(
       `terrain/${name}_*.webp`,
       [material.source],
-      'Reducida a 1024, color llevado a paleta fría, oclusión/rugosidad/altura en un mapa, WebP',
+      'Reducida a 1024 y a 2048 (`_2k`), color llevado a paleta fría, oclusión/rugosidad/altura en un mapa, WebP',
     ),
   ),
-  scanned('models/trees/*', ['pine_bark'], `${CODED}. Follaje e impostores dibujados por código`),
-  scanned('models/rocks/rock_small.glb', ['namaqualand_boulder_05'], REDUCED),
-  scanned('models/rocks/rock_medium.glb', ['boulder_01'], REDUCED),
-  scanned('models/rocks/rock_large.glb', ['namaqualand_boulder_04'], REDUCED),
-  scanned('models/rocks/stone_node.glb', ['namaqualand_boulder_06'], VEINS),
-  scanned('models/rocks/metal_node.glb', ['namaqualand_boulder_03'], VEINS),
-  scanned('models/rocks/sulfur_node.glb', ['namaqualand_boulder_02'], VEINS),
+  scanned('models/trees/fallen_log.glb', ['dead_tree_trunk_02'], REDUCED),
+  scanned('models/trees/stump.glb', ['tree_stump_01'], REDUCED),
+  scanned('models/trees/pine_*', ['pine_bark', 'fir_sapling', 'pine_sapling_small'], `${CODED}. Ramitas dibujadas desde los renovales escaneados; impostores hechos con el modelo`),
+  scanned('models/trees/dead_tree*', ['pine_bark'], `${CODED}. Impostores hechos con el modelo`),
+  scanned('models/trees/bush*', ['pine_bark'], `${CODED}. Follaje e impostores dibujados por código`),
+  scanned('models/rocks/rock_*.glb', ['rock_moss_set_02'], REDUCED),
+  scanned('models/rocks/*_node.glb', ['rock_moss_set_02'], `${REDUCED}; veta agregada por código`),
   scanned('models/weapons/pistol.glb', ['service_pistol'], 'Una sola malla, girada y centrada en la empuñadura, WebP y Meshopt'),
   scanned('models/weapons/hatchet.glb', ['rock_09', 'rough_wood', 'fabric_leather_02'], `${CODED}. Cabeza: escaneo deformado`),
   scanned('models/weapons/rock_tool.glb', ['rock_07'], 'Reducido, escalado a la mano, color a paleta fría'),
@@ -116,19 +165,48 @@ export const CREDITS: readonly Credit[] = [
   ...Object.entries(MODELS).filter(([, spec]) => spec.script).map(([path]) =>
     scanned(path, itemSources(path.replace(/^.*\/|\.glb$/g, '')), 'Armado y unido por código en este repo (tools/assets/blender) con escaneos y texturas del origen, reducidos y recoloreados; tres niveles, WebP y Meshopt' + (path.endsWith('/large_box.glb') ? '; leyendas pintadas tapadas' : ''))),
   scanned('models/props/loot_bag.glb', ['hessian_230'], CODED),
+  scanned(RAIL_STATION_MODEL, RAIL_STATION_SOURCES, 'Edificio, andén, vías, locomotora, vagones y plantas hechos por código en este repo (tools/assets/blender/sites/rail_station.py); objetos chicos del origen reducidos y decolorados, 512 px, WebP y Meshopt'),
   scanned('models/build/*.glb', ['bark_brown_02', 'hessian_230', 'rough_wood', 'rock_boulder_dry', 'rusty_metal_sheet', 'rust_coarse_01'], 'Geometría hecha por código en este repo (tools/assets/blender/pieces.py); usan las texturas de `models/build/textures`'),
   scanned('models/build/textures/twig_*.webp', ['bark_brown_02'], RECOLORED),
   scanned('models/build/textures/rope_*.webp', ['hessian_230'], RECOLORED),
   scanned('models/build/textures/planks_*.webp', ['rough_wood'], RECOLORED),
   scanned('models/build/textures/stone_*.webp', ['rock_boulder_dry'], RECOLORED),
   scanned('models/build/textures/plate_*.webp', ['rusty_metal_sheet', 'rust_coarse_01'], `${RECOLORED}. Acero y óxido mezclados por código, con remaches dibujados`),
+  ...['', '1k/'].flatMap((folder): Credit[] => [
+    ...Object.entries(SITE_TEXTURES).map(([name, m]) =>
+      scanned(`models/sites/textures/${folder}${name}_*.webp`, m.rust ? [m.source, m.rust.color, m.rust.mask] : [m.source], m.rust ? `${RECOLORED}. Óxido de otro escaneo mezclado por código` : RECOLORED)),
+    scanned(`models/sites/textures/${folder}glass_dirty_*.webp`, ['worn_mossy_plasterwall', 'rusty_metal_05'], 'Vidrio sucio hecho por código (tools/assets/src/site-textures.ts) con las manchas del origen'),
+    { pattern: `models/sites/textures/${folder}lamp_glow_*.webp`, origin: OWN, author: 'AMON', license: CC0, changes: 'Color liso' },
+  ]),
+  { pattern: 'models/sites/fuel_stop.glb', origin: OWN, author: 'AMON', license: CC0, changes: 'Geometría hecha por código (tools/assets/blender/sites/fuel_stop.py); usa las texturas de `models/sites/textures`. Meshopt' },
+  { pattern: 'models/sites/meat_plant.glb', origin: OWN, author: 'AMON', license: CC0, changes: 'Geometría hecha por código (tools/assets/blender/sites/meat_plant.py); usa las texturas de `models/sites/textures`. Meshopt' },
+  { pattern: 'models/sites/lighthouse.glb', origin: OWN, author: 'AMON', license: CC0, changes: 'Geometría hecha por código (tools/assets/blender/sites/lighthouse.py); usa las texturas de `models/sites/textures`. Meshopt' },
+  { pattern: 'models/sites/quarry.glb', origin: OWN, author: 'AMON', license: CC0, changes: 'Geometría hecha por código (tools/assets/blender/sites/quarry.py), con la pala cargadora incluida; usa las texturas de `models/sites/textures`. Meshopt' },
+  {
+    pattern: 'models/sites/radar_base.glb', origin: ph('sparse_grass', 'rock_moss_set_01'), author: 'AMON; Amal Kumar, Kless Gyzen', license: CC0,
+    changes: 'Geometría hecha por código (tools/assets/blender/sites/radar_base.py); piedras, pasto y suelo de los escaneos, reducidos; lo demás usa las texturas de `models/sites/textures`. WebP y Meshopt',
+  },
   {
     pattern: 'models/player/player.glb',
-    origin: `${QUATERNIUS} · ${ph('rough_linen', 'denim_fabric_03', 'fabric_leather_02', 'knitted_fleece')}`,
-    author: 'Quaternius (cuerpo, esqueleto y clips); Rob Tuytel, colormass, Rico Cilliers (telas)',
-    license: CC0,
-    changes: 'Ropa, mochila y antiparras hechas por código sobre el cuerpo; 8 clips elegidos y renombrados',
+    origin: `https://github.com/microsoft/Microsoft-Rocketbox (Gardener_Male_01) · ${QUATERNIUS} · ${ph('knitted_fleece', 'hessian_230')}`,
+    author: 'Microsoft Rocketbox, Copyright (c) 2020 Microsoft (cuerpo y sus texturas); Quaternius (esqueleto y clips); colormass, Rico Cilliers (telas)',
+    license: 'MIT (cuerpo) · CC0 1.0 (lo demás)',
+    changes: 'Cuerpo llevado al esqueleto de los clips, ropa recoloreada con desgaste y barro; gorro, cuello, mochila y manta hechos por código; 10 clips elegidos y renombrados; tres niveles, WebP y Meshopt',
   },
+  {
+    pattern: 'models/player/rocketbox-MIT.txt',
+    origin: 'https://github.com/microsoft/Microsoft-Rocketbox/blob/master/LICENSE.md',
+    author: 'Microsoft Rocketbox, Copyright (c) 2020 Microsoft',
+    license: 'MIT',
+    changes: 'Texto de la licencia',
+  },
+  ...['models/player/hands.glb', 'models/player/hands_*.glb'].map((pattern): Credit => ({
+    pattern,
+    origin: `https://www.blender.org/download/demo-files/ (Human Base Meshes) · https://static.makehumancommunity.org/assets/assetpacks/makehuman_system_assets.html · ${ph('brown_leather', 'rough_linen', 'denim_fabric')}`,
+    author: 'Blender Studio (forma), MakeHuman Community (piel), Rob Tuytel, colormass, Rico Cilliers (cuero y telas)',
+    license: CC0,
+    changes: 'Mano y antebrazo del cuerpo esculpido, ensanchados y con esqueleto propio; piel de la foto de MakeHuman; guante, manga simulada, agarres y desgaste hechos por código (tools/assets/blender/hands.py); WebP y Meshopt',
+  })),
   ...SHEET_A_NAMES.map((name): Credit => ({
     pattern: `icons/${name}.webp`,
     origin: 'Lámina generada con IA para este proyecto, Nano Banana 3 (tools/assets/icons/sheet.webp)',

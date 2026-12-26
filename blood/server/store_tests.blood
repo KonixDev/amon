@@ -1,0 +1,176 @@
+namespace amon.server
+
+priv fn slot(item: u8, count: u16, extra: u16) -> amon.protocol.InventorySlot { amon.protocol.InventorySlot { item, count, extra } }
+priv fn inventory(slots: u64, at: u64, one: amon.protocol.InventorySlot) -> Vec<amon.protocol.InventorySlot> {
+    let out: Vec<amon.protocol.InventorySlot> = Vec.filled(slots, amon.protocol.InventorySlot {})
+    out[at] = one
+    out
+}
+
+/// Una partida con de todo.
+priv fn sample() -> Changes {
+    let ana = SavedPlayer {
+        id: 7, identity: "ab".replace("ab", "0123456789abcdef0123456789abcdef"), name: "Ana \"la\" ñandú", x: 1.5, y: -0.1, z: 1.0 / 3.0, yaw: 3.0, hp: 42, dead: false, selected: 3,
+        inventory: inventory(30, 29, slot(amon.protocol.ItemId.WOOD, 777, 0)), blueprints: [],
+    }
+    let beto = SavedPlayer { id: 4294967295, identity: "ffffffffffffffff", dead: true, hp: 0, inventory: inventory(30, 0, slot(amon.protocol.ItemId.WOOD, 1, 5)), ..ana.clone() }
+    let wall = SavedPiece {
+        piece: amon.protocol.BuildPiece { id: 9, piece: amon.protocol.PieceKind.WALL, tier: amon.protocol.Tier.WOOD, pos: amon.protocol.Vec3 { x: 1.0, y: 2.0, z: 3.25 }, yaw: 1.0, hp: 99, owner: 7, state: 1 }
+        placed_at: 123456.75, items: .None, extra: PieceExtra {}
+    }
+    let chest = wall.clone()
+    chest.piece.id = 10
+    chest.piece.piece = amon.protocol.PieceKind.SMALL_BOX
+    chest.items = .Some(inventory(amon.game.container_slots(amon.protocol.PieceKind.SMALL_BOX), 2, slot(amon.protocol.ItemId.STONE, 10, 0)))
+    chest.extra = PieceExtra {
+        lit_at: .Some(0.0), ran_ms: .Some(1.5), refill_at: .Some(1e21), spot: .Some(3), damaged_at: .Some(4.0), authorized: .Some([1, 4294967295]), upkeep_at: .Some(5.0),
+        owed: .Some([amon.game.Amount { item: 2, count: 0.1 }, amon.game.Amount { item: 11, count: 3.0 }]), unpaid: .Some([1, 2]), code: .Some("0042"), remembered: .Some([]),
+        ready_at: .Some(6.0), detonate_at: .Some(7.0), attached_to: .Some(0), decay_at: .Some(8.0), decay: .Some(0.25),
+    }
+    Changes {
+        world: SavedWorld { next_id: 11, world_ms: 98765.4321, day_time: 0.8333333333333334 }
+        players: [ana, beto], pieces: [wall, chest]
+        bags: [SavedBag { id: 5, name: "Beto", x: 1.0, y: 2.0, z: 3.0, expires_at: 1200000.0, inventory: inventory(36, 35, slot(amon.protocol.ItemId.WOOD, 3, 0)) }]
+        resources: [SavedResource { resource_id: 3000000000, kind: amon.worldgen.PropKind.PINE_B, x: -100.5, z: 7.0, remaining: 12, respawn_at: 1.0 }]
+    }
+}
+
+priv fn open_error(dir: str, seed: u32, size: u32) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    match try Store.open(dir, seed, size) {
+        .Ok(s) => { Store.close(move s); "" }
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "jugador, pieza, bolsa, recurso y hora vuelven iguales" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("amon")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "sub/partida")
+        let c = sample()
+        {
+            let s = Store.open(dir, 7, 2048)?
+            errdefer Store.close(move s)
+            assert s.load()?.world is .None
+            s.save(c)?
+            s.ban("0123456789abcdef", "Ana")?
+            Store.close(move s)
+        }
+
+        let again = Store.open(dir, 7, 2048)?
+        errdefer Store.close(move again)
+        let back = again.load()?
+        assert back.world == .Some(c.world) && back.players == c.players && back.pieces == c.pieces && back.bags == c.bags && back.resources == c.resources
+        assert back.bans == ["0123456789abcdef"]
+        // Lo que se saca, se va; lo demás queda.
+        let less = Changes { world: c.world, removed_pieces: [9, 1000], removed_bags: [5], removed_resources: [3000000000] }
+        again.save(less)?
+        let after = again.load()?
+        assert after.pieces.len() == 1 && after.pieces[0] == c.pieces[1] && after.bags.is_empty() && after.resources.is_empty() && after.players.len() == 2
+        Store.close(move again)
+    }
+}
+
+test "otra semilla u otro tamaño: avisa y no abre" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("amon")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        assert open_error(tmp.path(), 7, 2048) == ""
+        assert open_error(tmp.path(), 8, 2048).contains("semilla 7 y 2048 m, pero la configuración pide semilla 8 y 2048 m")
+        assert open_error(tmp.path(), 7, 4096).contains("2048 m")
+        assert open_error(tmp.path(), 7, 2048) == ""
+    }
+}
+
+test "dos servidores no abren la misma partida" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("amon")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let s = Store.open(tmp.path(), 7, 2048)?
+        errdefer Store.close(move s)
+        assert open_error(tmp.path(), 7, 2048).contains("Otro servidor")
+        s.save(sample())?
+        Store.close(move s)
+        assert open_error(tmp.path(), 7, 2048) == ""
+    }
+}
+
+test "quedan las 5 copias más nuevas y se pueden abrir" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("amon")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let last: str = ""
+        {
+            let s = Store.open(tmp.path(), 7, 2048)?
+            errdefer Store.close(move s)
+            s.save(sample())?
+            for hour in 0i64..7 { last = s.backup(std.time.Timestamp { ns: (1767225600 + hour * 3600) * 1000000000 }, 5)? }
+            // Se sigue guardando después de copiar, y la copia no se entera.
+            s.save(Changes { world: sample().world, removed_pieces: [9, 10] })?
+            Store.close(move s)
+        }
+        let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(std.path.join(tmp.path(), "backups"))?]
+        names.sort()
+        assert names.len() == 5 && names[0] == "world-20260101-020000.sqlite" && last.ends_with(names[4])
+        let other = std.path.join(tmp.path(), "otra")
+        std.sys.Fs.make_dir_all(other)?
+        let _ = std.sys.Fs.copy_file(last, std.path.join(other, "world.sqlite"))?
+        let restored = Store.open(other, 7, 2048)?
+        errdefer Store.close(move restored)
+        assert restored.load()?.pieces == sample().pieces
+        Store.close(move restored)
+    }
+}
+
+test "si no se puede guardar, no queda nada a medias y después se puede" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("amon")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let s = Store.open(tmp.path(), 7, 2048)?
+        errdefer Store.close(move s)
+        let _ = s.db[0].exec("ALTER TABLE resources RENAME TO escondida")?
+        assert (try s.save(sample())) is .Err(e) && e.message != ""
+        // La falla cerró la base: la próxima vez se abre sola.
+        let _ = s.save(Changes { world: sample().world })?
+        assert int_at(s.db[0].query("SELECT count(*) FROM players")?, 0, 0) == 0
+        let _ = s.db[0].exec("ALTER TABLE escondida RENAME TO resources")?
+        s.save(sample())?
+        assert s.load()?.players.len() == 2
+        Store.close(move s)
+    }
+}
+
+test "una partida más nueva no se abre, y otra generación del mundo devuelve árboles y cajas" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("amon")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        {
+            let s = Store.open(tmp.path(), 7, 2048)?
+            errdefer Store.close(move s)
+            let c = sample()
+            let crate = c.pieces[0].clone()
+            crate.piece.id = 20
+            crate.piece.piece = amon.protocol.PieceKind.SCRAP_CRATE
+            crate.items = .Some(Vec.filled(amon.game.container_slots(amon.protocol.PieceKind.SCRAP_CRATE), amon.protocol.InventorySlot {}))
+            c.pieces.push(crate)
+            s.save(c)?
+            let _ = s.db[0].exec("UPDATE meta SET value = 99 WHERE key = 'worldgen'")?
+            Store.close(move s)
+        }
+        let again = Store.open(tmp.path(), 7, 2048)?
+        errdefer Store.close(move again)
+        let back = again.load()?
+        assert back.resources.is_empty() && back.pieces.len() == 2 && back.bags.len() == 1
+        let _ = again.db[0].exec("PRAGMA user_version = 3")?
+        Store.close(move again)
+        assert open_error(tmp.path(), 7, 2048).contains("más nueva")
+    }
+}
+
+test "lo que no se conoce o no entra se pierde sin romper nada" {
+    let got = unpack_inventory("[[0,${amon.protocol.ItemId.WOOD},5,0],[1,250,1,0],[30,1,1,0],[-1,1,1,0],[2,1,0,0],[3,1,99999999,0],[4],[5.5,1,1,0]]", 30, false)?
+    assert got[0].count == 5 && got.len() == 30
+    for i in 1u64..30 { assert got[i].item == 0 }
+    assert (try unpack_inventory("[", 30, false)) is .Err(_)
+    assert unpack_extra("{\"otra\":1,\"owed\":{\"11\":0.5,\"2\":1,\"x\":1}}")?.owed == .Some([amon.game.Amount { item: 2, count: 1.0 }, amon.game.Amount { item: 11, count: 0.5 }])
+}

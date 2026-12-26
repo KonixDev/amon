@@ -1,0 +1,191 @@
+/// Los casos de `golden/gen/worldgen.ts`: cada función contra el TypeScript, bit a bit.
+namespace amon.worldgen
+
+priv fn same(a: f64, b: f64) -> bool { a.to_bits() == b.to_bits() }
+
+/// Lo que sigue en el caso es el largo y el FNV-1a de estos números.
+priv fn digest_f32(mut c: amon.golden.Case, data: [f32]) -> bool {
+    let len = c.int().to_u64()
+    let hash = c.u32()
+    data.len() == len && fnv_f32(FNV_START, data) == hash
+}
+
+priv fn digest_u8(mut c: amon.golden.Case, data: [u8]) -> bool {
+    let len = c.int().to_u64()
+    let hash = c.u32()
+    data.len() == len && fnv_u8(FNV_START, data) == hash
+}
+
+priv fn digest_index(mut c: amon.golden.Case, index: BucketIndex) -> bool {
+    let start: Vec<f32> = [std.f32.from_bits(v) for v in index.start]
+    let items: Vec<f32> = [std.f32.from_bits(v) for v in index.items]
+    let a = digest_f32(mut c, start)
+    let b = digest_f32(mut c, items)
+    a && b
+}
+
+priv fn golden_world(w: World, mut c: amon.golden.Case) -> bool {
+    let g: view Globals = w.globals
+    let ok = c.u32() == g.n
+    for grid in 0u64..4 {
+        let data: [f32] = if grid == 0 { g.height } else if grid == 1 { g.coast } else if grid == 2 { g.cliff } else { g.rough }
+        ok = digest_f32(mut c, data) && ok
+    }
+    ok = digest_u8(mut c, g.perm) && ok
+    ok = digest_f32(mut c, g.moisture) && ok
+    ok = digest_f32(mut c, g.rivers) && ok
+    ok = digest_index(mut c, g.river_index) && ok
+    ok = digest_f32(mut c, g.roads) && ok
+    ok = digest_index(mut c, g.road_index) && ok
+    ok = digest_f32(mut c, g.sites) && ok
+    ok = digest_index(mut c, g.site_index) && ok
+    digest_f32(mut c, g.spawns) && ok
+}
+
+priv fn golden_sites(w: World, mut c: amon.golden.Case) -> bool {
+    let sites = sites_of(w)
+    if c.int().to_u64() != sites.len() { return false }
+    let ok = true
+    for s in sites {
+        let kind = c.u8() == s.kind
+        ok = kind && same(c.f64(), s.x) && same(c.f64(), s.y) && same(c.f64(), s.z) && same(c.f64(), s.radius) && ok
+    }
+    ok
+}
+
+priv fn golden_sector(w: World, mut c: amon.golden.Case) -> bool {
+    let sx = c.u32()
+    let s = generate_sector(w, sx, c.u32())
+    digest_f32(mut c, s.heights) && digest_u8(mut c, s.materials) && digest_u8(mut c, s.props.kind) &&
+        digest_f32(mut c, s.props.x) && digest_f32(mut c, s.props.y) && digest_f32(mut c, s.props.z) &&
+        digest_f32(mut c, s.props.yaw) && digest_f32(mut c, s.props.scale) && c.u32() == hash_sector(s)
+}
+
+/// Un caso sobre un mundo, ya leídos la semilla y el tamaño.
+priv fn golden_matches(w: World, mut c: amon.golden.Case) -> bool {
+    if c.name == "create_world" { return golden_world(w, mut c) }
+    if c.name == "sites_of" { return golden_sites(w, mut c) }
+    if c.name == "generate_sector" { return golden_sector(w, mut c) }
+    if c.name == "find_spawn" {
+        let s = find_spawn(w, c.u32())
+        return same(c.f64(), s.x) && same(c.f64(), s.y) && same(c.f64(), s.z) && same(c.f64(), s.yaw)
+    }
+    let x = c.f64()
+    let z = c.f64()
+    if c.name == "height_at" { return same(c.f64(), height_at(w, x, z)) }
+    if c.name == "forest_at" {
+        let h = c.f64()
+        return same(c.f64(), forest_at(w, x, z, h))
+    }
+    if c.name == "water_level_at" {
+        return match water_level_at(w, x, z) {
+            .Some(level) => !c.none() && same(c.f64(), level),
+            .None => c.none(),
+        }
+    }
+    assert c.name == "generate_tile"
+    let t = generate_tile(w, x, z, c.f64())
+    digest_f32(mut c, t.heights) && digest_u8(mut c, t.materials)
+}
+
+priv const GOLDEN_FILE: str = "golden/casos/worldgen.txt"
+priv const GOLDEN_WORLDS: [WorldParams; 5] = [
+    WorldParams { seed: 1, size: 4096 },
+    WorldParams { seed: 0, size: 2048 },
+    WorldParams { seed: 4294967295, size: 2048 },
+    WorldParams { seed: 20260805, size: 4096 },
+    WorldParams { seed: 3735928559, size: 8192 },
+]
+
+/// Todos los casos de un mundo.
+priv fn check_golden_world(text: str, params: WorldParams) {
+    let w = create_world(params)
+    let seen: u64 = 0
+    let wrong: Vec<u64> = []
+    for one in amon.golden.cases(text, "") {
+        if one.name == "ground_from_heights" || one.name == "hash_sector" { continue }
+        let c = one.clone()
+        if c.u32() != params.seed || c.u32() != params.size { continue }
+        seen += 1
+        if !golden_matches(w, mut c) || c.left() != 0 { wrong.push(c.line) }
+    }
+    // Renglones de GOLDEN_FILE.
+    assert wrong == []
+    assert seen > 900
+}
+
+test "casos del TypeScript: mundos de 2 km" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text(GOLDEN_FILE)?
+        check_golden_world(text, GOLDEN_WORLDS[1])
+        check_golden_world(text, GOLDEN_WORLDS[2])
+    }
+}
+
+test "casos del TypeScript: mundos de 4 km" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text(GOLDEN_FILE)?
+        check_golden_world(text, GOLDEN_WORLDS[0])
+        check_golden_world(text, GOLDEN_WORLDS[3])
+    }
+}
+
+test "casos del TypeScript: mundo de 8 km" {
+    provide { std.sys.Host } { check_golden_world(std.sys.Fs.read_text(GOLDEN_FILE)?, GOLDEN_WORLDS[4]) }
+}
+
+test "casos del TypeScript: no queda ningún mundo sin probar" {
+    provide { std.sys.Host } {
+        let worlds = amon.golden.cases(std.sys.Fs.read_text(GOLDEN_FILE)?, "create_world")
+        assert worlds.len() == GOLDEN_WORLDS.len()
+        for i in 0..worlds.len() {
+            let c = worlds[i].clone()
+            assert WorldParams { seed: c.u32(), size: c.u32() } == GOLDEN_WORLDS[i]
+        }
+    }
+}
+
+test "casos del TypeScript: ground_from_heights" {
+    provide { std.sys.Host } {
+        let all = amon.golden.cases(std.sys.Fs.read_text(GOLDEN_FILE)?, "ground_from_heights")
+        let wrong: Vec<u64> = []
+        for one in all {
+            let c = one.clone()
+            let k = c.int().to_u64()
+            let heights: Vec<f32> = []
+            for i in 0..SIDE * SIDE { heights.push((((i * (7919 + k * 2)) % 1009).to_f64() / 37.0 - 9.0).to_f32()) }
+            let lx = c.f64()
+            let lz = c.f64()
+            if !same(c.f64(), ground_from_heights(heights, lx, lz)) { wrong.push(c.line) }
+        }
+        assert wrong == []
+        assert all.len() > 500
+    }
+}
+
+priv fn golden_floats(mut c: amon.golden.Case) -> Vec<f32> {
+    let count = c.int().to_u64()
+    let out: Vec<f32> = []
+    for _ in 0..count { out.push(c.f32()) }
+    out
+}
+
+test "casos del TypeScript: hash_sector" {
+    provide { std.sys.Host } {
+        let all = amon.golden.cases(std.sys.Fs.read_text(GOLDEN_FILE)?, "hash_sector")
+        let wrong: Vec<u64> = []
+        for one in all {
+            let c = one.clone()
+            let s = Sector {
+                sx: c.u32(), sz: c.u32(), heights: golden_floats(mut c), materials: c.bytes(),
+                props: Props {
+                    kind: c.bytes(), x: golden_floats(mut c), y: golden_floats(mut c), z: golden_floats(mut c),
+                    yaw: golden_floats(mut c), scale: golden_floats(mut c),
+                },
+            }
+            if c.u32() != hash_sector(s) { wrong.push(c.line) }
+        }
+        assert wrong == []
+        assert all.len() > 20
+    }
+}

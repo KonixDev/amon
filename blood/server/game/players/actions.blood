@@ -1,0 +1,101 @@
+/// Lo que un jugador hace con sus cosas: curarse, juntar bolsas, reaparecer. Espejo de `server/src/game/actions.ts`.
+namespace amon.server
+
+pub fn use_item(mut g: Core, player: u32, slot: u8) -> u8 {
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    let item = amon.game.slot_at(g.players.rows[i].inventory, slot).item
+    let .Some(heal) = amon.game.heal_of(item) else { return amon.protocol.ActionCode.INVALID }
+    if g.players.rows[i].hp >= amon.game.MAX_HP { return amon.protocol.ActionCode.INVALID }
+    if g.players.rows[i].heal_at.is_some() { return amon.protocol.ActionCode.TOO_FAST }
+    g.players.rows[i].heal_item = item
+    g.players.rows[i].heal_at = .Some(g.time + heal.use_ms)
+    amon.protocol.ActionCode.OK
+}
+
+/// Se gasta recién al terminar: si lo interrumpen, no lo pierde.
+pub fn finish_healing(mut g: Core, player: u32) {
+    let .Some(i) = g.players.at(player) else { return }
+    let .Some(until) = g.players.rows[i].heal_at else { return }
+    if g.time < until { return }
+    g.players.rows[i].heal_at = .None
+    let item = g.players.rows[i].heal_item
+    let .Some(heal) = amon.game.heal_of(item) else { return }
+    if !amon.game.take_item(mut g.players.rows[i].inventory, item, 1) { return }
+    g.players.rows[i].hp = std.num.min(amon.game.MAX_HP, g.players.rows[i].hp + heal.hp)
+    g.notify(player, Notice.INVENTORY)
+}
+
+/// Junta de la bolsa todo lo que entre.
+pub fn interact(mut g: Core, player: u32, entity: u32) -> u8 {
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    let .Some(b) = g.bags.at(entity) else { return amon.protocol.ActionCode.INVALID }
+    let s = g.players.rows[i].state
+    let x = g.bags.rows[b].bag.x
+    let y = g.bags.rows[b].bag.y
+    let z = g.bags.rows[b].bag.z
+    if (x - s.x).hypot(y - s.y).hypot(z - s.z) > amon.game.INTERACT_RANGE { return amon.protocol.ActionCode.TOO_FAR }
+    if !is_clear(mut g, player, x, y + 0.3, z) { return amon.protocol.ActionCode.OBSTRUCTED }
+    let before = units_in(g.bags.rows[b].bag.inventory)
+    amon.game.transfer_all(mut g.bags.rows[b].bag.inventory, mut g.players.rows[i].inventory)
+    if units_in(g.bags.rows[b].bag.inventory) == before { return amon.protocol.ActionCode.NO_SPACE }
+    g.notify(player, Notice.INVENTORY)
+    if amon.game.is_empty(g.bags.rows[b].bag.inventory) {
+        g.remove_entity(entity)
+        g.dirty_bags.remove(entity)
+    } else {
+        g.dirty_bags.change(entity)
+    }
+    amon.protocol.ActionCode.OK
+}
+
+priv fn units_in(slots: Vec<amon.protocol.InventorySlot>) -> u64 {
+    let total: u64 = 0
+    for s in slots { total += s.count.to_u64() }
+    total
+}
+
+/// Una costa al azar, mejor si nadie construyó encima.
+pub fn pick_spawn(mut g: Core) -> amon.worldgen.Spawn {
+    let spawn = random_coast(mut g)
+    let near: Vec<u32> = []
+    for _ in 0u32..8 {
+        near.clear()
+        g.piece_grid.near(spawn.x, spawn.z, 8.0, mut near)
+        if near.is_empty() { break }
+        spawn = random_coast(mut g)
+    }
+    spawn
+}
+
+priv fn random_coast(mut g: Core) -> amon.worldgen.Spawn { amon.worldgen.find_spawn(g.terrain.world, (g.random.next() * 2147483647.0).floor().to_u32()) }
+
+/// Lo hace reaparecer en ese lugar, vivo y con el equipo inicial.
+pub fn revive_at(mut g: Core, player: u32, x: f64, y: f64, z: f64, yaw: f64) {
+    if g.players.at(player).is_none() { return }
+    // Los demás lo ven irse y aparecer: no hay un recorrido entre los dos lugares.
+    g.hide(player)
+    let _ = g.terrain.want(x, z)
+    let .Some(i) = g.players.at(player) else { return }
+    g.players.rows[i].state = amon.sim.PlayerState { x, y, z }
+    g.players.rows[i].yaw = yaw
+    g.players.rows[i].pitch = 0.0
+    g.players.rows[i].buttons = 0
+    g.players.rows[i].dead = false
+    g.players.rows[i].hp = amon.game.MAX_HP
+    g.players.rows[i].heal_at = .None
+    g.players.rows[i].last_input_at = g.time
+    g.players.rows[i].history.clear()
+    g.players.rows[i].inventory = amon.game.create_starter_inventory(g.rules.test_kit)
+    g.players.rows[i].fire = amon.game.create_fire_state(g.players.rows[i].inventory, 0, g.time)
+    g.notify(player, Notice.INVENTORY)
+    g.entity_grid.place(player, x, z)
+    sync_claim(mut g, player)
+}
+
+pub fn respawn(mut g: Core, player: u32) -> u8 {
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    if !g.players.rows[i].dead { return amon.protocol.ActionCode.INVALID }
+    let at = pick_spawn(mut g)
+    revive_at(mut g, player, at.x, at.y, at.z, at.yaw)
+    amon.protocol.ActionCode.OK
+}

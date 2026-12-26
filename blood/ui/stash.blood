@@ -1,0 +1,43 @@
+/// Mover objetos entre lo propio y un contenedor. Espejo de lo que usan las vistas de `client/src/game/stash.ts`; el
+/// orden de los mensajes (`Stash`) es del cliente.
+namespace amon.ui
+
+/// Por qué no se puede soltar ahí: `OutOnly` = de esas casillas solo se saca; `Taken` = hay otra cosa o no entra.
+@derive(Copy, Eq)
+pub enum DropProblem { OutOnly, Taken }
+
+pub fn drop_problem(own: Vec<amon.protocol.InventorySlot>, open: Option<OpenContainer>, move_: amon.game.TransferRequest) -> Option<DropProblem> {
+    if move_.from_side == move_.to_side && move_.from == move_.to { return .None }
+    let mine = own.clone()
+    let .Some(box) = open else {
+        return if amon.game.move_item(mut mine, move_.from, move_.to, move_.count) { .None } else { .Some(.Taken) }
+    }
+    let theirs = box.slots.clone()
+    if amon.game.apply_transfer(mut mine, mut theirs, box.piece, move_) { return .None }
+    let limit = amon.game.open_slots(box.piece)
+    if move_.to_side == amon.protocol.Side.CONTAINER && (limit == 0 || (move_.to != amon.protocol.ANY_SLOT && move_.to >= limit)) {
+        return .Some(.OutOnly)
+    }
+    // Intercambiar también es dejar algo donde solo se saca.
+    if move_.from_side == amon.protocol.Side.CONTAINER && move_.from >= limit {
+        let side = if move_.to_side == amon.protocol.Side.OWN { own.view_of() } else { box.slots.view_of() }
+        if move_.to.to_u64() < side.len() && move_.from.to_u64() < box.slots.len() {
+            let there = side[move_.to].item
+            if there != amon.protocol.ItemId.NONE && there != box.slots[move_.from].item { return .Some(.OutOnly) }
+        }
+    }
+    .Some(.Taken)
+}
+
+/// Lo que hay que pedir para ese movimiento, o nada si el servidor lo rechazaría. Adentro de lo propio vale también sin
+/// nada abierto. `to` puede ser `ANY_SLOT`. Es `GameSession.transfer`: sirve también para `__amon.test.transfer`.
+pub fn plan_transfer(s: UiState, move_: amon.game.TransferRequest) -> Option<UiCommand> {
+    // Un clic sin arrastrar: el servidor lo rechazaría.
+    if move_.from_side == move_.to_side && move_.from == move_.to { return .None }
+    let inside = move_.from_side == amon.protocol.Side.OWN && move_.to_side == amon.protocol.Side.OWN
+    if move_.count < 1 || (s.stash.container.is_none() && !inside) { return .None }
+    if drop_problem(s.inventory, s.stash.container, move_).is_some() { return .None }
+    let count = move_.count.to_u16()
+    if inside { return .Some(.Move { from: move_.from, to: move_.to, count }) }
+    .Some(.Transfer { from_side: move_.from_side, from: move_.from, to_side: move_.to_side, to: move_.to, count })
+}

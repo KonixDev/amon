@@ -29,6 +29,56 @@ step() {
   printf "${GREEN}✓ %s${RESET} ${DIM}(%ss)${RESET}\n" "$label" "$(( $(date +%s) - start ))"
 }
 
+# Varios pasos a la vez: `launch` los larga y `gather` los espera a todos. La salida de cada uno va a un archivo y
+# se muestra entera si falla; con uno en rojo, corta después de nombrar a todos los que fallaron.
+LOGS="$(mktemp -d)"
+LABELS=(); PIDS=()
+cleanup() {
+  local pid
+  for pid in ${PIDS[@]+"${PIDS[@]}"}; do kill "$pid" 2>/dev/null || true; done
+  rm -rf "$LOGS"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+launch() {
+  local label="$1"; shift
+  local log="$LOGS/${#PIDS[@]}"
+  printf "${DIM}→ %s (a la vez)${RESET}\n" "$label"
+  ( start=$(date +%s); rc=0; "$@" > "$log" 2>&1 || rc=$?; echo "$(( $(date +%s) - start ))" > "$log.seconds"; exit "$rc" ) &
+  LABELS+=("$label"); PIDS+=("$!")
+}
+
+gather() {
+  local i rc failed=()
+  for i in "${!PIDS[@]}"; do
+    rc=0
+    wait "${PIDS[$i]}" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      printf "${GREEN}✓ %s${RESET} ${DIM}(%ss)${RESET}\n" "${LABELS[$i]}" "$(cat "$LOGS/$i.seconds")"
+    else
+      printf "${RED}✗ %s: salió con %d${RESET}\n" "${LABELS[$i]}" "$rc"
+      cat "$LOGS/$i"
+      failed+=("${LABELS[$i]}")
+    fi
+  done
+  LABELS=(); PIDS=()
+  if [ "${#failed[@]}" -gt 0 ]; then
+    printf "${RED}✗ Fallaron: %s${RESET}\n" "$(IFS=,; echo "${failed[*]}")"
+    exit 1
+  fi
+}
+
+# Dos órdenes de Blood sobre la misma base de datos se pisan: cada una usa la suya, afuera del repo porque adentro
+# Blood no la acepta. Queda guardada: la próxima corrida solo compila lo que cambió.
+unset AISLADO
+BLOOD_DBS="${TMPDIR:-/tmp}/amon-ci/$(pwd | cksum | cut -d' ' -f1)"
+with_db() {
+  local db="$1"; shift
+  mkdir -p "$BLOOD_DBS"
+  BLOOD_DB="$BLOOD_DBS/$db" "$@"
+}
+
 # Lo que tiene que estar commiteado para que la corrida hable de HEAD (node_modules puede ser un enlace).
 is_clean() {
   local out
@@ -43,11 +93,23 @@ if is_clean; then CLEAN_START=1; fi
 rm -f "$PASS_DIR/$HEAD_SHA"
 
 step "dependencias (lockfile congelado)" bun install --frozen-lockfile
-step "tipos"                             bun run typecheck
+step "casos de Blood al día"             bun blood/golden/gen/todo.ts --comprobar
+
+launch "tipos"                    bun run typecheck
+launch "build del cliente"        bun run build
+launch "Blood: tipos"             with_db check blood/scripts/blood.sh check
+launch "Blood: tests"             with_db test blood/scripts/blood.sh test
+launch "Blood: servidor"          with_db server blood/scripts/blood.sh build amon.server.main -o "$LOGS/amon-server"
+launch "Blood: cliente"           with_db client bun blood/scripts/build.ts
+gather
+
+# Miden tiempos: van solos.
 step "tests"                             bun test
-step "build del cliente"                 bun run build
 step "Chromium de Playwright"            bunx playwright install chromium
-step "mundo en Chromium"                 bun run test:browser
+
+launch "mundo en Chromium"        bun run test:browser
+launch "Blood: mundo en Chromium" bun run test:browser:blood
+gather
 
 printf "\n${GREEN}✓ ci-local en verde${RESET}\n"
 

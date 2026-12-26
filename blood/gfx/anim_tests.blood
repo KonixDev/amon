@@ -1,0 +1,94 @@
+/// La mezcla contra `AnimationMixer` (`pruebas/mezcla.txt`), con las órdenes que dan `players.ts` y `arm.ts`.
+namespace amon.gfx
+
+priv fn is_upper(name: view str) -> bool {
+    for p in ["spine_02", "spine_03", "neck_01", "Head", "clavicle", "upperarm", "lowerarm", "hand", "index", "middle", "ring", "pinky", "thumb"] {
+        if name.starts_with(p) { return true }
+    }
+    false
+}
+
+priv fn check_poses(f: Figure, m: Model, all: Vec<amon.golden.Case>, label: str) -> u64 needs { std.sys.Stdio } {
+    let bad_ones: u64 = 0
+    let seen: u64 = 0
+    for i in 0..all.len() {
+        let c = all[i].clone()
+        if c.str() != label { continue }
+        seen += 1
+        let name = c.str()
+        let .Some(node) = m.node(name) else { return 1 }
+        let worst: f64 = 0.0
+        for k in 0..16 { worst = worst.max((c.f64() - f.world[node].m[k]).abs()) }
+        if worst > 1e-6 {
+            std.sys.Stdio.eprintln("$label $name: ${worst}")
+            bad_ones += 1
+        }
+    }
+    if seen != 5 { 1 } else { bad_ones }
+}
+
+test "mezcla de animaciones como AnimationMixer" {
+    provide { std.sys.Host } {
+        let all = amon.golden.cases(std.sys.Fs.read_text("gfx/pruebas/mezcla.txt")?, "pose")
+        let m = read_glb(model_bytes("player/player.glb")?)?
+        let find = m.clip("aim") ?? 0
+        let upper = m.clips[find].only(m, "aim_upper", { n => is_upper(n) })
+        assert upper.tracks.len() < m.clips[find].tracks.len()
+        m.clips.push(move upper)
+        let f = Figure.new(m)
+        let idle = f.add(Action { clip: m.clip("idle") ?? 0, time: 0.4, playing: true })
+        let run = f.add(Action { clip: m.clip("run") ?? 0, weight: 0.0, playing: true })
+        let aim = f.add(Action { clip: m.clips.len() - 1, weight: 0.0, playing: true })
+        let death = f.add(Action { clip: m.clip("death") ?? 0, once: true, clamp: true })
+        f.update(m, 0.016)
+        f.solve(m)
+        assert check_poses(f, m, all, "quieto") == 0
+        f.actions[idle].weight = 0.3
+        f.actions[run].weight = 0.5
+        f.actions[run].speed = -1.4
+        f.update(m, 0.25)
+        f.solve(m)
+        assert check_poses(f, m, all, "mezcla") == 0
+        f.actions[run].weight = 1.0
+        f.actions[idle].weight = 0.0
+        f.actions[aim].weight = 30.0
+        for _ in 0..40 { f.update(m, 0.031) }
+        f.solve(m)
+        assert check_poses(f, m, all, "apunta") == 0
+        f.actions[run].weight = 0.0
+        f.actions[aim].weight = 0.0
+        f.actions[death].restart()
+        f.update(m, 0.2)
+        f.solve(m)
+        assert check_poses(f, m, all, "cae") == 0
+        for _ in 0..40 { f.update(m, 0.2) }
+        f.solve(m)
+        assert !f.actions[death].running() && check_poses(f, m, all, "caido") == 0
+        f.actions[death].stop()
+        f.actions[idle].weight = 1.0
+        f.update(m, 0.1)
+        f.solve(m)
+        assert check_poses(f, m, all, "vuelve") == 0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn many_frames(mut f: Figure, m: Model, mut bones: Vec<f32>) {
+    for _ in 0..30 {
+        f.update(m, 0.016)
+        f.solve(m)
+        bones.clear()
+        f.bones(m, 0, mut bones)
+    }
+}
+
+test "animar no asigna memoria" {
+    provide { std.sys.Host } {
+        let m = read_glb(model_bytes("player/player.glb")?)?
+        let f = Figure.new(m)
+        for clip in 0..m.clips.len() { let _ = f.add(Action { clip, playing: true }) }
+        let bones: Vec<f32> = Vec.with_capacity(65 * 16)
+        many_frames(mut f, m, mut bones)
+        assert bones.len() == 65 * 16
+    }
+}

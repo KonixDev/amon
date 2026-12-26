@@ -1,0 +1,295 @@
+/// Lo que llega del servidor. Es hostil igual que lo de un cliente: el códec ya revisó tamaños, rangos y enumerados; acá
+/// se corta lo que caería fuera del mundo y todo lo que se junta tiene tope.
+namespace amon.client
+
+const MAX_REMOTES: u64 = 512
+/// Metros hasta donde se ve caer un árbol; más lejos desaparece y listo.
+const FELL_RANGE: f64 = 90.0
+const MAX_BAGS: u64 = 4096
+const MAX_RESOURCES: u64 = 200_000
+
+/// Se queda con los últimos `keep`.
+priv fn keep_last<T>(mut list: Vec<T>, keep: u64) { if list.len() > keep { list.drop_front(list.len() - keep) } }
+
+priv fn Game.remote_at(mut g: Game, id: u32) -> Option<u64> {
+    if g.remotes.find_index({ r => r.id == id }) is .Some(i) { return .Some(i) }
+    if g.remotes.len() >= MAX_REMOTES { return .None }
+    g.remotes.push(Remote { id })
+    .Some(g.remotes.len() - 1)
+}
+
+priv fn Game.forget(mut g: Game, id: u32) {
+    let .Some(i) = g.remotes.find_index({ r => r.id == id }) else { return }
+    let _ = g.remotes.try_remove(i)
+    for e in mut g.entities { e.remove_player(id) }
+}
+
+priv fn Game.play_hit(mut g: Game, sound: u8, now: f64, at: Option<amon.protocol.Vec3>) {
+    if now - g.heard[sound] < SAME_HIT_MS { return }
+    g.heard[sound] = now
+    g.sounds.play(sound, at, 1.0)
+}
+
+/// Todo menos `Welcome`, `Reject` y `Pong`.
+pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
+    match m {
+        .Snapshot { time, ack_seq, me, players } => {
+            let at = unwrap_time(g.state_time, time)
+            if at < g.state_time || !is_near_world(me.pos) { return }
+            g.state_time = at
+            g.update_self(me, ack_seq, now)
+            for p in players {
+                if p.id == g.player_id || !is_near_world(amon.protocol.Vec3 { x: p.x, y: p.y, z: p.z }) { continue }
+                let .Some(i) = g.remote_at(p.id) else { continue }
+                g.remotes[i].buffer.push(at, amon.entities.PlayerView { x: p.x, y: p.y, z: p.z, yaw: p.yaw, pitch: p.pitch, flags: p.flags, item: p.item })
+            }
+        }
+        .EntityEnter { id, kind, name, pos, vel, item } => {
+            if kind == amon.protocol.EntityKind.PLAYER {
+                if id == g.player_id { return }
+                g.forget(id)
+                if g.remote_at(id) is .Some(i) { g.remotes[i].name = name.clone() }
+            } else if kind == amon.protocol.EntityKind.BAG {
+                if !is_near_world(pos) || g.bags.len() >= MAX_BAGS { return }
+                g.bags.retain { bag => bag.id != id }
+                g.bags.push(GroundBag { id, at: pos })
+                let patch = ground_patch(mut g.scene.world, pos.x, pos.z)
+                let s = g.predictor.state
+                // Las que ya estaban al llegar no caen de nuevo.
+                let fresh = g.running && now >= g.scenery_until && (pos.x - s.x).hypot(pos.z - s.z) < 40.0
+                for e in mut g.entities { e.lay_bag(id, pos.x, pos.y, pos.z, patch, fresh) }
+            } else {
+                g.projectiles.enter(id, item, pos, vel, now)
+            }
+        }
+        .EntityLeave { id } => {
+            g.forget(id)
+            let before = g.bags.len()
+            g.bags.retain { bag => bag.id != id }
+            if g.bags.len() < before { for e in mut g.entities { e.remove_bag(id) } }
+            g.projectiles.leave(id, now)
+        }
+        .BuildAdd { pieces } => {
+            let alone = pieces.len() == 1 && g.running && now >= g.scenery_until
+            let s = g.predictor.state
+            for p in pieces {
+                if !is_near_world(p.pos) { continue }
+                g.scene.add_piece(p)
+                for e in mut g.entities { e.set_piece(p) }
+                for v in mut g.scene.world.views { clear_grass(mut v, p) }
+                let away = ((p.pos.x - s.x) * (p.pos.x - s.x) + (p.pos.z - s.z) * (p.pos.z - s.z)).sqrt()
+                let fresh = alone && away < amon.config.RADIUS_BUILDINGS - FRESH_EDGE_MARGIN
+                g.fuses.add(p.id, p.piece, p.pos, p.yaw, now, fresh)
+                // De a una y dentro del radio es alguien construyendo; en lote o en el borde, algo que ya estaba.
+                if fresh { g.sounds.play(Sound.BUILD, .Some(p.pos), 1.0) }
+            }
+        }
+        .BuildUpdate { id, hp, tier, state } => {
+            let .Some(old) = g.scene.world.find_piece(id) else { return }
+            let updated = amon.protocol.BuildPiece { hp, tier, state, ..old }
+            g.scene.add_piece(updated)
+            for e in mut g.entities { e.set_piece(updated) }
+            if g.ui.hammer_target is .Some(p) && p.id == id { g.ui.hammer_target = .Some(updated) }
+            if g.ui.menu_piece is .Some(p) && p.id == id { g.ui.menu_piece = .Some(updated) }
+        }
+        .BuildRemove { id } => {
+            g.scene.remove_piece(id)
+            for e in mut g.entities { e.remove_piece(id) }
+            for v in mut g.scene.world.views { v.remove_floor(id) }
+            g.fuses.remove(id)
+            if g.ui.hammer_target is .Some(p) && p.id == id { g.ui.hammer_target = .None }
+            if g.ui.menu_piece is .Some(p) && p.id == id && (g.ui.panel == .Hammer || g.ui.panel == .Lock) { g.close_panel(false) }
+        }
+        .ResourceState { resources } => {
+            // De a pocos y ya jugando es alguien talando; en tanda, lo que ya estaba.
+            let fresh = g.running && resources.len() <= 4 && now >= g.scenery_until
+            for r in resources {
+                if fresh && r.hp == 0 { g.fell(r.resource_id) }
+                if r.hp == 255 { let _ = g.resources.remove(r.resource_id) }
+                else if g.resources.len() < MAX_RESOURCES { g.resources.insert(r.resource_id, r.hp) }
+                for v in mut g.scene.world.views { v.set_resource(r.resource_id, r.hp) }
+            }
+        }
+        .Inventory { slots, selected } => {
+            if slots.len() != amon.protocol.INVENTORY_SLOTS { return }
+            g.ui.inventory = slots.clone()
+            // Lo que se acaba de elegir acá todavía puede estar viajando.
+            let slot = if now - g.selected_at > 1000.0 { selected } else { g.fire.slot }
+            amon.game.select_slot(mut g.fire, g.ui.inventory, slot, now)
+            let _ = amon.game.tick_fire(mut g.fire, mut g.ui.inventory, now)
+            g.ui.selected = g.fire.slot
+        }
+        .ShotFx { shooter_id, item, origin, .. } => {
+            if shooter_id == g.player_id { return }
+            let ranged = amon.game.ranged_of(item).is_some()
+            for e in mut g.entities { e.player_used(shooter_id, ranged) }
+            g.sounds.play(if ranged { shot_sound(item) } else { Sound.SWING }, .Some(origin), 1.0)
+        }
+        .ImpactFx { kind, pos } => { g.impact(kind, pos, now) }
+        .HitConfirm { zone, killed, .. } => {
+            let key = next_key(mut g)
+            g.ui.hit = .Some(amon.ui.HitMark { key, until: now + 350.0, killed, head: zone == amon.protocol.HitZone.HEAD })
+            g.play_hit(Sound.HIT, now, .None)
+        }
+        .Hurt { damage, from_yaw } => {
+            g.body.jolt(0.35 + damage.to_f64() / 80.0, 1.2)
+            let key = next_key(mut g)
+            g.ui.hurt.push(amon.ui.HurtMark { key, until: now + 1200.0, angle: from_yaw - g.controls.yaw, damage: damage.to_u32() })
+            keep_last(mut g.ui.hurt, 4)
+            g.ui.busy = amon.ui.busy_after_hurt(g.ui.busy)
+            g.play_hit(Sound.HURT, now, .None)
+        }
+        .Death { killer_id, killer_name, item, distance } => {
+            g.last_death = .Some(LastDeath { killer_id, killer_name: killer_name.clone(), item, distance })
+            let own = killer_id != 0 && killer_id == g.player_id
+            g.die(amon.ui.DeathInfo { killer: if killer_id == 0 || own { "" } else { killer_name.clone() }, item, distance, own })
+        }
+        .KillFeed { killer, victim, item } => {
+            let key = next_key(mut g)
+            g.ui.feed.push(amon.ui.FeedLine { key, until: now + 8000.0, killer: killer.clone(), victim: victim.clone(), item })
+            keep_last(mut g.ui.feed, 5)
+        }
+        .ChatMsg { from, text, kind } => {
+            let key = next_key(mut g)
+            g.ui.chat.push(amon.ui.ChatLine { key, until: now + 12_000.0, from: from.clone(), text: text.clone(), kind })
+            keep_last(mut g.ui.chat, 60)
+        }
+        .ActionResult { action, code } => { g.action_result(action, code, now) }
+        .Gathered { item, count } => {
+            let total = count.to_u32()
+            for e in g.ui.gathered { if e.item == item { total = total.saturating_add(e.count) } }
+            g.ui.gathered.retain { e => e.item != item }
+            let key = next_key(mut g)
+            g.ui.gathered.push(amon.ui.Gathered { key, until: now + 3000.0, item, count: total })
+            keep_last(mut g.ui.gathered, 5)
+            g.sounds.play(Sound.PICKUP, .None, 1.0)
+        }
+        .DayTime { day_time } => {
+            g.day = day_time
+            for v in mut g.scene.world.views { v.set_day(day_time) }
+        }
+        .Claim { state, upkeep_sec } => { g.ui.claim = amon.ui.ClaimInfo { state, upkeep_sec, at: now } }
+        .Container { piece_id, piece, on, slots } => {
+            if !g.stash.container(mut g.ui.stash, amon.ui.OpenContainer { piece_id, piece, on, slots: slots.clone() }) { return }
+            if g.ui.panel == .None && !g.dead { g.open_panel(.Inventory, now) }
+            // Mientras llegaba se abrió el chat, o se murió: no hay dónde mostrarlo.
+            else if g.ui.panel != .Inventory { g.close_stash() }
+        }
+        .ContainerClosed => { g.stash.container_closed(mut g.ui.stash) }
+        .CraftQueue { jobs } => {
+            g.ui.stash.queue = jobs.clone()
+            g.ui.stash.queue_at = now
+        }
+        .Blueprints { items } => { g.ui.stash.learned = items.clone() }
+        .Beds { beds } => {
+            g.ui.stash.beds = beds.clone()
+            g.ui.stash.beds_at = now
+        }
+        _ => {}
+    }
+}
+
+/// Un recurso se agotó: si está cerca, cae para el lado contrario de quien estaba al lado.
+priv fn Game.fell(mut g: Game, id: u32) {
+    if g.scene.world.views.is_empty() { return }
+    let .Some(at) = g.scene.world.views[0].resource_at(id) else { return }
+    let s = g.predictor.state
+    let from_x = s.x
+    let from_z = s.z
+    let nearest = (at.x - s.x) * (at.x - s.x) + (at.z - s.z) * (at.z - s.z)
+    if nearest > FELL_RANGE * FELL_RANGE { return }
+    for r in g.remotes {
+        if !r.seen { continue }
+        let d = (at.x - r.pose.x) * (at.x - r.pose.x) + (at.z - r.pose.z) * (at.z - r.pose.z)
+        if d < nearest {
+            nearest = d
+            from_x = r.pose.x
+            from_z = r.pose.z
+        }
+    }
+    let _ = g.scene.world.views[0].fell(id, from_x, from_z)
+}
+
+priv fn Game.impact(mut g: Game, kind: u8, pos: amon.protocol.Vec3, now: f64) {
+    if !is_near_world(pos) { return }
+    let patch = ground_patch(mut g.scene.world, pos.x, pos.z)
+    for e in mut g.entities {
+        e.set_patch(patch)
+        e.impact(kind, pos.x, pos.y, pos.z)
+    }
+    if kind != amon.protocol.ImpactKind.EXPLOSION {
+        let sound = match kind {
+            amon.protocol.ImpactKind.DIRT => Sound.DIRT
+            amon.protocol.ImpactKind.WOOD => Sound.WOOD
+            amon.protocol.ImpactKind.STONE => Sound.STONE
+            amon.protocol.ImpactKind.METAL => Sound.METAL
+            _ => Sound.FLESH
+        }
+        g.play_hit(sound, now, .Some(pos))
+        return
+    }
+    g.sounds.play(Sound.EXPLOSION, .Some(pos), 1.0)
+    let s = g.predictor.state
+    let away = length3(amon.protocol.Vec3 { x: pos.x - s.x, y: pos.y - s.y, z: pos.z - s.z })
+    if away < EXPLOSION_SHAKE_RANGE { g.body.jolt((1.0 - away / EXPLOSION_SHAKE_RANGE).pow(1.5) * 1.4, 1.6) }
+}
+
+priv fn Game.update_self(mut g: Game, me: amon.protocol.SelfState, ack: u32, now: f64) {
+    g.ui.hp = me.hp.to_u32()
+    g.ui.hunger = me.hunger.to_u32()
+    g.ui.thirst = me.thirst.to_u32()
+    if me.flags & amon.protocol.PlayerFlag.DEAD != 0 {
+        g.saw_dead = true
+        if !g.dead { g.die(amon.ui.DeathInfo {}) }
+    } else if g.dead && g.saw_dead {
+        g.dead = false
+        g.saw_dead = false
+        g.scenery_until = now + SCENERY_SYNC_MS
+        g.ui.death = .None
+        g.predictor.follow(me, ack)
+        return
+    }
+    // Antes de poder jugar tampoco hay nada que predecir.
+    if g.dead || !g.running { g.predictor.follow(me, ack) } else { g.predictor.reconcile(me, ack, mut g.scene.world, mut g.scratch) }
+}
+
+priv fn Game.die(mut g: Game, move death: amon.ui.DeathInfo) {
+    g.dead = true
+    g.controls.release()
+    g.close_panel(false)
+    g.lock = .Some(false)
+    g.ui.death = .Some(move death)
+    g.ui.busy = .None
+    g.ui.build = .None
+    g.ui.target = .None
+    g.ui.hammer_target = .None
+    g.ui.menu_piece = .None
+    g.ui.can_take = false
+}
+
+priv fn Game.action_result(mut g: Game, action: u8, code: u8, now: f64) {
+    let done = g.stash.result(g.ui.stash, action, code)
+    let ok = code == amon.protocol.ActionCode.OK
+    let use_action: u8 = 0
+    if done is .Some(used) {
+        use_action = used.action
+        if ok && used.action == amon.protocol.UseAction.ADD_LOCK { g.ask_code(used.piece_id, true, now) }
+        if code == amon.protocol.ActionCode.LOCKED && used.action >= amon.protocol.UseAction.TOGGLE && used.action <= amon.protocol.UseAction.CLEAR_AUTHORIZED {
+            g.ask_code(used.piece_id, false, now)
+            return
+        }
+    }
+    if ok {
+        if action == amon.protocol.ActionKind.UPGRADE || action == amon.protocol.ActionKind.REPAIR { g.sounds.play(Sound.BUILD, .None, 1.0) }
+        return
+    }
+    if action == amon.protocol.ActionKind.USE_ITEM { g.ui.busy = .None }
+    if amon.ui.action_notice(action, code, use_action) is .Some(text) { g.show_notice(code, text.clone(), now, 2500.0) }
+}
+
+/// El piso de un cimiento queda más abajo que el pasto: ahí no crece.
+pub fn clear_grass(mut v: amon.world.WorldView, p: amon.protocol.BuildPiece) {
+    let triangle = p.piece == amon.protocol.PieceKind.FOUNDATION_TRI
+    if !triangle && p.piece != amon.protocol.PieceKind.FOUNDATION { return }
+    v.set_floor(amon.nature.FloorSpot { id: p.id, x: p.pos.x, z: p.pos.z, yaw: p.yaw, triangle })
+}

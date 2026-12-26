@@ -1,0 +1,187 @@
+/// Constructor del árbol de interfaz. Escribe a un búfer reutilizado que `web/puente/dom.ts` compara con lo que hay
+/// en la página. Formato (little-endian): versión u8, teclas u8 y después los nodos:
+///   1 elemento: largo total u32 (con esta cabecera), etiqueta u8, clave u32, y adentro lo que sigue
+///   2 texto: largo u32, UTF-8            3 atributo: número u8, largo u32, UTF-8
+///   4 estilo: número u8, largo u32, UTF-8    5 manejador: tipo de evento u8, número u32
+///   6 lugar donde soltar: u32            7 zona: afuera de todas = afuera del panel
+///   8 valor de un campo: revisión u32, largo u32, UTF-8    9 foco: revisión u32
+/// Etiquetas, atributos y estilos viajan como posición en estas listas, que son las mismas que en `dom.ts`.
+namespace amon.ui
+
+pub const DOM_VERSION: u8 = 1
+const TAGS: [str; 38] = [
+    "div", "span", "p", "i", "b", "img", "button", "em", "li", "td", "tr", "small", "strong", "kbd", "h1", "h2", "h3",
+    "section", "header", "nav", "main", "form", "label", "input", "select", "option", "ul", "ol", "table", "tbody",
+    "dl", "dt", "dd", "a", "u", "s", "hr", "br",
+]
+const ATTRS: [str; 26] = [
+    "class", "title", "src", "alt", "draggable", "type", "aria-pressed", "disabled", "data-slot", "data-box", "role",
+    "aria-label", "aria-labelledby", "aria-hidden", "id", "name", "placeholder", "maxlength", "inputmode", "autocomplete",
+    "spellcheck", "autofocus", "value", "min", "max", "step",
+]
+const STYLES: [str; 6] = ["transform", "left", "top", "opacity", "animation-duration", "--v"]
+
+/// Qué teclas le quita el juego al navegador (docs: `Controls` de TypeScript).
+@derive(Copy, Eq)
+pub enum Keys {
+    /// Ninguna: la entrada es una página común.
+    Page
+    /// Solo Tab: hay un panel abierto.
+    Panel
+    /// Todas las del juego.
+    Game
+}
+
+/// Tipos de evento de `amon_ui_event`. En los de puntero, `x` e `y` son de la ventana.
+pub struct On {}
+pub const On.CLICK: u8 = 1
+/// Escribieron en el campo: `value` = todo su texto.
+pub const On.INPUT: u8 = 2
+/// Eligieron en una lista: `value` = la opción.
+pub const On.CHANGE: u8 = 3
+pub const On.SUBMIT: u8 = 4
+/// Enter en un campo, sin estar componiendo una letra.
+pub const On.ENTER: u8 = 5
+/// Apretaron sobre el elemento mismo, no sobre lo que tiene adentro.
+pub const On.BACK: u8 = 6
+/// Apretaron: `value` = botón, Shift (0 o 1). Hasta que suelten, `RELEASE` o `CANCEL` van al mismo número.
+/// `CANCEL` llega también si el puntero sale del elemento.
+pub const On.PRESS: u8 = 7
+/// Como `PRESS`, pero sin que el navegador haga lo suyo, y con `MOVE`: `value` de `MOVE` y `RELEASE` = lugar
+/// que hay abajo (u32, `NO_SPOT` = ninguno) y si está afuera de las zonas (0 o 1).
+pub const On.GRAB: u8 = 8
+pub const On.MOVE: u8 = 9
+pub const On.RELEASE: u8 = 10
+pub const On.CANCEL: u8 = 11
+
+pub const NO_SPOT: u32 = 0xFFFF_FFFF
+
+pub struct Dom {
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// El último árbol que se pasó a la página.
+    priv last: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Dónde está el largo de cada elemento abierto.
+    priv open_at: Vec<u64> = []
+}
+
+priv fn index_in(list: [str], name: str) -> u8 {
+    for i in 0..list.len() { if list[i] == name { return i.to_u8() } }
+    // Fuera de la lista cerrada: es un error de la vista, y toda vista se dibuja en las pruebas.
+    assert false
+    0
+}
+
+/// Un árbol vacío: también lo usa el cartel del vuelo libre.
+pub fn Dom.new() -> Dom { Dom {} }
+
+pub fn Dom.begin(mut d: Dom, keys: Keys) {
+    d.out.clear()
+    d.open_at.clear()
+    d.out.push_byte(DOM_VERSION)
+    d.out.push_byte(match keys {
+        .Page => 0
+        .Panel => 1
+        .Game => 2
+    })
+}
+
+/// `true` si el árbol cambió desde la última vez: ahí hay que aplicar `tree()`. Si es igual no se cruza a JavaScript.
+pub fn Dom.finish(mut d: Dom) -> bool {
+    assert d.open_at.is_empty()
+    if d.out.view_of().eq(d.last.view_of()) { return false }
+    std.mem.swap(mut d.out, mut d.last)
+    true
+}
+
+pub fn Dom.tree(d: Dom) -> [u8] { d.last.view_of() }
+
+priv fn text_bytes(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+/// Dentro de un mismo padre, un elemento es «el mismo» que antes si coinciden etiqueta, clave y orden entre los que
+/// las comparten. Lo que aparece y desaparece al lado de otros iguales lleva `key`.
+pub fn Dom.open(mut d: Dom, tag: str, class: str) { d.open_key(tag, class, 0) }
+
+pub fn Dom.open_key(mut d: Dom, tag: str, class: str, key: u32) {
+    d.out.push_byte(1)
+    d.open_at.push(d.out.len())
+    d.out.push_u32_le(0)
+    d.out.push_byte(index_in(TAGS, tag))
+    d.out.push_u32_le(key)
+    if !class.is_empty() { d.attr("class", class) }
+}
+
+pub fn Dom.close(mut d: Dom) {
+    let top = d.open_at.len() - 1
+    let at = d.open_at[top]
+    d.open_at.truncate(top)
+    d.out.put_u32_le(at, (d.out.len() - at + 1).to_u32())
+}
+
+pub fn Dom.text(mut d: Dom, s: str) {
+    if s.is_empty() { return }
+    d.out.push_byte(2)
+    text_bytes(mut d.out, s)
+}
+
+/// Un elemento con solo texto.
+pub fn Dom.leaf(mut d: Dom, tag: str, class: str, s: str) {
+    d.open(tag, class)
+    d.text(s)
+    d.close()
+}
+
+pub fn Dom.attr(mut d: Dom, name: str, value: str) {
+    d.out.push_byte(3)
+    d.out.push_byte(index_in(ATTRS, name))
+    text_bytes(mut d.out, value)
+}
+
+/// Atributo que está o no está: `disabled`, `autofocus`.
+pub fn Dom.flag(mut d: Dom, name: str, on: bool) { if on { d.attr(name, "") } }
+
+pub fn Dom.pressed(mut d: Dom, on: bool) { d.attr("aria-pressed", if on { "true" } else { "false" }) }
+
+pub fn Dom.style(mut d: Dom, name: str, value: str) {
+    d.out.push_byte(4)
+    d.out.push_byte(index_in(STYLES, name))
+    text_bytes(mut d.out, value)
+}
+
+pub fn Dom.on(mut d: Dom, kind: u8, handler: u32) {
+    d.out.push_byte(5)
+    d.out.push_byte(kind)
+    d.out.push_u32_le(handler)
+}
+
+/// Dónde cae lo que se arrastra.
+pub fn Dom.spot(mut d: Dom, number: u32) {
+    d.out.push_byte(6)
+    d.out.push_u32_le(number)
+}
+
+/// El hueco entre dos zonas (`column-gap` de quien las contiene), y ese margen alrededor, todavía es adentro.
+pub fn Dom.zone(mut d: Dom) { d.out.push_byte(7) }
+
+/// Texto de un campo. La página lo escribe solo si cambió `value` o `rev` y no es lo que ya dice el campo: con el mismo
+/// `value`, subir `rev` pisa lo que la persona tipeó de más.
+pub fn Dom.value(mut d: Dom, value: str, rev: u32) {
+    d.out.push_byte(8)
+    d.out.push_u32_le(rev)
+    text_bytes(mut d.out, value)
+}
+
+/// Le da el foco al aparecer y cada vez que cambia `rev`.
+pub fn Dom.focus(mut d: Dom, rev: u32) {
+    d.out.push_byte(9)
+    d.out.push_u32_le(rev)
+}
+
+/// `scaleX(…)`, `rotate(…)`: el número con hasta 4 decimales.
+pub fn number_text(x: f64) -> str {
+    let out = ""
+    std.text.push_f64_trimmed(mut out, x, 4)
+    out
+}

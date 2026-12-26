@@ -1,0 +1,112 @@
+/// Qué sabe cada cliente: entra al acercarse, sale al alejarse. Lo que está fuera de radio no se manda nunca.
+/// Espejo de `server/src/game/interest.ts`. Las listas se arman en memoria que se reutiliza.
+namespace amon.server
+
+/// Se entra en el radio y se sale recién pasado este margen: en el borde nada titila.
+priv const HYSTERESIS: f64 = 16.0
+/// Hambre y sed viajan llenas hasta la etapa 3.
+priv const FULL_NEED: u8 = 250
+
+/// `s` y `i` son los lugares de la sesión y de su jugador.
+pub fn update_entities(mut g: Core, s: u64, i: u64) {
+    let conn = g.sessions.rows[s].conn
+    let me = g.players.ids[i]
+    let x = g.players.rows[i].state.x
+    let z = g.players.rows[i].state.z
+    let work = std.mem.take(mut g.work)
+    work.clear()
+    for id in g.sessions.rows[s].entities.items_view() {
+        if g.position_of(id) is .Some(at) && within(x, z, at.x, at.z, amon.config.RADIUS_ENTITIES + HYSTERESIS) { continue }
+        work.push(id)
+    }
+    for id in work {
+        let _ = g.sessions.rows[s].entities.remove(id)
+        g.out.send(conn, .EntityLeave { id })
+    }
+    work.clear()
+    g.entity_grid.near(x, z, amon.config.RADIUS_ENTITIES + 1.0, mut work)
+    for id in work {
+        if id == me || g.sessions.rows[s].entities.contains(id) { continue }
+        if g.position_of(id) is .Some(at) && within(x, z, at.x, at.z, amon.config.RADIUS_ENTITIES) { g.show(conn, id) }
+    }
+    g.work = move work
+}
+
+/// Piezas y recursos cambiados: se mueven poco, alcanza con mirarlos unas veces por segundo.
+pub fn update_scenery(mut g: Core, s: u64, i: u64) {
+    let conn = g.sessions.rows[s].conn
+    let x = g.players.rows[i].state.x
+    let z = g.players.rows[i].state.z
+    let work = std.mem.take(mut g.work)
+    work.clear()
+    for id in g.sessions.rows[s].pieces.items_view() {
+        if g.pieces.at(id) is .Some(p) && within(x, z, g.pieces.rows[p].piece.pos.x, g.pieces.rows[p].piece.pos.z, amon.config.RADIUS_BUILDINGS + HYSTERESIS) { continue }
+        work.push(id)
+    }
+    for id in work {
+        let _ = g.sessions.rows[s].pieces.remove(id)
+        g.out.send(conn, .BuildRemove { id })
+    }
+    work.clear()
+    g.piece_grid.near(x, z, amon.config.RADIUS_BUILDINGS, mut work)
+    let pieces: Vec<amon.protocol.BuildPiece> = []
+    for id in work {
+        if g.sessions.rows[s].pieces.contains(id) { continue }
+        let .Some(p) = g.pieces.at(id) else { continue }
+        let _ = g.sessions.rows[s].pieces.insert(id)
+        pieces.push(g.pieces.rows[p].piece)
+        if pieces.len() == amon.protocol.MAX_LIST { g.out.send(conn, .BuildAdd { pieces: std.mem.take(mut pieces) }) }
+    }
+    if !pieces.is_empty() { g.out.send(conn, .BuildAdd { pieces: move pieces }) }
+
+    let resources: Vec<amon.protocol.ResourceHp> = []
+    work.clear()
+    g.resource_grid.near(x, z, amon.config.RADIUS_BUILDINGS, mut work)
+    for id in work {
+        let .Some(k) = g.resources.at(id) else { continue }
+        let r = g.resources.rows[k]
+        let hp = amon.game.resource_hp_byte(r.kind, r.remaining)
+        if g.sessions.rows[s].resources.get_cloned(id) is .Some(known) && known.hp == hp { continue }
+        g.sessions.rows[s].resources.insert(id, KnownResource { hp, x: r.x, z: r.z })
+        resources.push(amon.protocol.ResourceHp { resource_id: id, hp })
+    }
+    // Los que volvieron a crecer mientras estaba lejos.
+    work.clear()
+    for id in g.sessions.rows[s].resources.keys_view() { if g.resources.at(id).is_none() { work.push(id) } }
+    for id in work {
+        let .Some(known) = g.sessions.rows[s].resources.get_cloned(id) else { continue }
+        if !within(x, z, known.x, known.z, amon.config.RADIUS_BUILDINGS) { continue }
+        let _ = g.sessions.rows[s].resources.remove(id)
+        resources.push(amon.protocol.ResourceHp { resource_id: id, hp: 255 })
+    }
+    let from: u64 = 0
+    while from < resources.len() {
+        let to = std.num.min(from + amon.protocol.MAX_LIST, resources.len())
+        g.out.send(conn, .ResourceState { resources: resources.slice(from, to) })
+        from = to
+    }
+    g.work = move work
+}
+
+priv fn flags_of(p: Player) -> u8 { amon.sim.player_flags(p.state, (p.buttons & amon.protocol.Button.AIM) != 0, p.dead) }
+
+pub fn send_snapshot(mut g: Core, s: u64, i: u64) {
+    let players = std.mem.take(mut g.seen)
+    players.clear()
+    for id in g.sessions.rows[s].entities.items_view() {
+        let .Some(k) = g.players.at(id) else { continue }
+        if players.len() == amon.protocol.MAX_SNAPSHOT_PLAYERS { break }
+        let p = g.players.rows.get_view(k) ?? { continue }
+        players.push(amon.protocol.PlayerSnapshot {
+            id, x: p.state.x, y: p.state.y, z: p.state.z, yaw: p.yaw, pitch: p.pitch, flags: flags_of(p), item: p.fire.item,
+        })
+    }
+    let body = g.players.rows[i].state
+    let me = amon.protocol.SelfState {
+        pos: amon.protocol.Vec3 { x: body.x, y: body.y, z: body.z }, vel: amon.protocol.Vec3 { x: body.vx, y: body.vy, z: body.vz },
+        flags: flags_of(g.players.rows[i]), hp: std.num.min(255, g.players.rows[i].hp).to_u8(), hunger: FULL_NEED, thirst: FULL_NEED,
+    }
+    let m: amon.protocol.ServerMessage = .Snapshot { time: wire_time(g.time), ack_seq: g.sessions.rows[s].last_seq, me, players: move players }
+    g.out.send(g.sessions.rows[s].conn, m)
+    if move m is .Snapshot { players: used, .. } { g.seen = move used }
+}

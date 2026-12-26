@@ -21,7 +21,7 @@ export interface Manifest {
   terrain: {
     size: number
     order: string[]
-    materials: Record<string, { color: string; normal: string; orm: string; meters: number }>
+    materials: Record<string, { color: string; normal: string; orm: string; color2k: string; detail2k: string; average: readonly number[]; meters: number }>
   }
   models: Record<string, ModelInfo & { impostor?: Impostor; collider?: Collider }>
   files: Record<string, number>
@@ -79,6 +79,9 @@ export async function buildManifest(): Promise<Manifest> {
             color: `terrain/${name}_color.webp`,
             normal: `terrain/${name}_normal.webp`,
             orm: `terrain/${name}_orm.webp`,
+            color2k: `terrain/${name}_color_2k.webp`,
+            detail2k: `terrain/${name}_detail_2k.webp`,
+            average: material.average,
             meters: material.meters,
           },
         ]),

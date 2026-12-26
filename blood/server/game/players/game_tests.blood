@@ -1,0 +1,474 @@
+/// Los casos de `server/test/connection.test.ts` y los de guardado y pasos.
+namespace amon.server
+
+priv const GT_OK: u8 = amon.protocol.ActionCode.OK
+priv const GT_INVALID: u8 = amon.protocol.ActionCode.INVALID
+priv const GT_FAST: u8 = amon.protocol.ActionCode.TOO_FAST
+
+test "entrar: bienvenida, inventario y 20 estados por segundo" {
+    let h = gt_new()
+    let c = gt_hello(mut h, "  Ana\u{202e}\n ", 1)
+    assert gt_count(h, c, { m => m is .Welcome { seed: 7, size: 2048, .. } }) == 1
+    assert h.game.core.players.rows[gt_row(h, c)].name == "Ana"
+    assert h.game.requests().greeted == [c]
+    gt_run(mut h, 1000.0)
+    assert gt_count(h, c, { m => m is .Snapshot { .. } }) == 20
+    for m in h.clients[c - 1].inbox {
+        if m is .Inventory { slots, .. } { assert slots[1].item == amon.protocol.ItemId.STONE_HATCHET }
+        if m is .Snapshot { me, .. } { assert me.hp == 100 && me.hunger == 250 && me.thirst == 250 }
+    }
+}
+
+test "entrar: equipo normal al llegar y al reaparecer" {
+    let h = gt_with(Config { test_kit: false, ..gt_config() }, Saved {})
+    let c = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    for round in 0u32..2 {
+        let i = gt_row(h, c)
+        let carried: Vec<u8> = []
+        for s in h.game.core.players.rows[i].inventory { if s.item != 0 { carried.push(s.item) } }
+        assert carried == [amon.protocol.ItemId.ROCK, amon.protocol.ItemId.TORCH, amon.protocol.ItemId.BANDAGE]
+        if round == 1 { break }
+        h.game.core.players.rows[i].inventory = amon.game.create_inventory(30)
+        h.game.core.players.rows[i].dead = true
+        gt_say(mut h, c, .Respawn)
+        gt_ticks(mut h, 1)
+    }
+}
+
+test "entrar: rechazos" {
+    let h = gt_with(Config { password: "sal", ..gt_config() }, Saved {})
+    let v = amon.config.PROTOCOL_VERSION
+    let w = amon.config.WORLDGEN_VERSION
+    let c1 = gt_hello_with(mut h, "Ana", 1, v + 1, w, "")
+    let c2 = gt_hello_with(mut h, "Ana", 1, v, 99, "")
+    let c3 = gt_hello_with(mut h, "Ana", 1, v, w, "")
+    let c4 = gt_hello_with(mut h, "Ana", 1, v, w, "nop")
+    let c5 = gt_hello_with(mut h, " \u{200b} ", 1, v, w, "sal")
+    let c6 = gt_open(mut h)
+    gt_raw(mut h, c6, [1, 99, 0, 42])
+    let c7 = gt_open(mut h)
+    gt_raw(mut h, c7, [1, v.to_u8(), 0, 42])
+    let codes: Vec<u8> = []
+    for c in [c1, c2, c3, c4, c5, c6, c7] {
+        codes.push(gt_reject(h, c))
+        assert h.clients[c - 1].closed
+    }
+    assert codes == [1, 1, 2, 2, 4, 1, 6]
+    assert h.game.core.players.len() == 0 && h.game.core.sessions.len() == 0
+}
+
+test "entrar: lleno, y la misma persona desplaza a su conexión anterior" {
+    let h = gt_with(Config { max_players: 1, ..gt_config() }, Saved {})
+    let a = gt_hello(mut h, "Ana", 1)
+    let b = gt_hello(mut h, "Beto", 2)
+    assert gt_reject(h, b) == amon.protocol.RejectCode.FULL
+    let again = gt_hello(mut h, "Ana", 1)
+    assert h.clients[a - 1].closed && !h.clients[again - 1].closed
+    assert gt_id(h, again) > 0
+}
+
+test "entrar: el mismo token recupera personaje y posición" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 5.0, 5.0)
+    let id = gt_id(h, a)
+    let again = gt_hello(mut h, "Ana", 1)
+    assert h.clients[a - 1].closed && gt_reject(h, a) == amon.protocol.RejectCode.OTHER
+    assert gt_id(h, again) == id
+    assert (gt_state(h, again).x - h.flat.x - 5.0).abs() < 0.001
+    assert h.game.core.players.len() == 1
+    // El corte tardío del socket viejo no saca al nuevo.
+    h.game.handle(.Closed(a), h.now, mut h.out)
+    assert h.game.core.players.len() == 1
+    h.game.handle(.Closed(again), h.now, mut h.out)
+    assert h.game.core.players.len() == 0
+    let last = gt_hello(mut h, "Ana", 1)
+    assert gt_id(h, last) == id
+}
+
+test "entrar: sin saludo en 10 s, afuera" {
+    let h = gt_new()
+    let c = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let mute = gt_open(mut h)
+    gt_run(mut h, 12000.0)
+    assert h.clients[mute - 1].closed && !h.clients[c - 1].closed
+}
+
+test "nombres y texto limpios" {
+    assert clean_name("\u{0}<b>Ñandú</b>") == .Some("<b>Ñandú</b>")
+    assert clean_name("!!!").is_none()
+    assert clean_name("Jose\u{301}") == .Some("José")
+    assert clean_text("  a \t\u{a0} b\u{2028}c ") == "a b c"
+    let long = "aaaaaaaaaaaaaaaaaaaaaaaa"
+    assert unique_name(long, [long.clone()]) == "aaaaaaaaaaaaaaaaaaaaaa 2"
+    assert js_slice("añ😀b", 3) == "añ" && js_slice("añ😀b", 4) == "añ😀"
+}
+
+priv fn gt_distance(per_tick: u64) -> f64 {
+    let h = gt_new()
+    let c = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let z = gt_state(h, c).z
+    for _ in 0u32..90 {
+        for _ in 0..per_tick { gt_input(mut h, c, amon.protocol.Button.FORWARD | amon.protocol.Button.RUN, 0.0, 0.0) }
+        gt_ticks(mut h, 1)
+    }
+    assert !h.clients[c - 1].closed
+    assert h.game.core.sessions.rows[0].last_seq == 90 * per_tick.to_u32()
+    z - gt_state(h, c).z
+}
+
+test "hostil: 90 entradas por segundo no avanzan más que 30" {
+    let honest = gt_distance(1)
+    assert honest > 16.0
+    // La ráfaga de 6 se gasta una sola vez: 6 pasos de 0,19 m.
+    assert gt_distance(3) < honest + 1.3
+}
+
+test "hostil: mensajes rotos y NaN no mueven nada, y a los 10 corta" {
+    let h = gt_new()
+    let c = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let before = gt_state(h, c)
+    let nan: Vec<u8> = [2, 1, 0, 0, 0, 0, 0, 0, 0, 192, 127, 0, 0, 0, 0]
+    let broken: Vec<Vec<u8>> = [[], [250], [3, 1], Vec.filled(5000, 0), nan]
+    for b in broken { gt_raw(mut h, c, b) }
+    gt_run(mut h, 200.0)
+    assert !h.clients[c - 1].closed && gt_state(h, c) == before
+    for b in broken { gt_raw(mut h, c, b) }
+    assert h.clients[c - 1].closed && h.game.core.players.len() == 0
+}
+
+test "hostil: una mirada pasada de rosca no rompe los estados" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 3.0, 0.0)
+    gt_input(mut h, a, 0, 1e30, 1.5708)
+    gt_run(mut h, 200.0)
+    assert !h.clients[a - 1].closed && !h.clients[b - 1].closed
+    assert gt_seen(h, b) == [gt_id(h, a)]
+}
+
+test "hostil: inundar corta la conexión y no afecta a los demás" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 3.0, 0.0)
+    for _ in 0u32..1000 { gt_say(mut h, a, .Reload) }
+    assert gt_reject(h, a) == amon.protocol.RejectCode.KICKED
+    gt_run(mut h, 100.0)
+    assert !h.clients[b - 1].closed
+}
+
+test "hostil: el chat tiene ritmo y las respuestas salen en orden" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    for i in 0u32..5 { gt_say(mut h, a, .Chat { text: "m$i" }) }
+    gt_say(mut h, a, .SelectSlot { slot: 1 })
+    assert gt_codes(h, a).is_empty()
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK, GT_OK, GT_OK, GT_OK, GT_FAST, GT_OK]
+    assert gt_count(h, a, { m => m is .ChatMsg { .. } }) == 4
+}
+
+test "hostil: tiro válido, número salteado y recarga en el mismo paso, en orden" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    gt_select(mut h, a, 4)
+    gt_fire_up(mut h, a)
+    let e = gt_eyes(h, a)
+    gt_say(mut h, a, .Fire { shot_id: 99, origin: e, dir: amon.protocol.Vec3 { y: 1.0 }, time: 0 })
+    gt_say(mut h, a, .Reload)
+    assert h.game.core.sessions.rows[0].next_shot == 2
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK, GT_INVALID, GT_OK]
+}
+
+test "hostil: Ping se contesta en el momento y un tiro de más igual avanza el número" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    gt_select(mut h, a, 4)
+    gt_say(mut h, a, .Ping { client_time: 1234.0 })
+    assert gt_count(h, a, { m => m is .Pong { .. } }) == 1
+    for _ in 0u32..13 { gt_fire_up(mut h, a) }
+    assert h.game.core.sessions.rows[0].next_shot == 14
+    gt_ticks(mut h, 1)
+    let codes = gt_codes(h, a)
+    assert codes.len() == 13 && codes[12] == GT_FAST
+}
+
+test "hostil: acciones sobre piezas que no valen contestan una vez y no cambian nada" {
+    let h = gt_new()
+    let c = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let i = gt_row(h, c)
+    let before = h.game.core.players.rows[i].inventory.clone()
+    let id: u32 = 1
+    gt_say(mut h, c, .Upgrade { piece_id: id, tier: 3 })
+    gt_say(mut h, c, .Repair { piece_id: id })
+    gt_say(mut h, c, .Demolish { piece_id: id })
+    gt_say(mut h, c, .RespawnAt { piece_id: id })
+    gt_say(mut h, c, .Use { piece_id: id, action: 3, code: "" })
+    gt_say(mut h, c, .Use { piece_id: id, action: 10, code: "" })
+    gt_say(mut h, c, .Use { piece_id: id, action: 5, code: "1234" })
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, c) == Vec.filled(7, GT_INVALID)
+    assert h.game.core.players.rows[i].inventory == before
+    gt_clear(mut h, c)
+    h.game.core.players.rows[i].dead = true
+    gt_say(mut h, c, .RespawnAt { piece_id: id })
+    gt_say(mut h, c, .Learn { item: amon.protocol.ItemId.SMG })
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, c) == [GT_INVALID, amon.protocol.ActionCode.DEAD]
+}
+
+test "hostil: miles de mensajes con cualquier número adentro no frenan el servidor" {
+    for seed in [77u32, 1, 2] { gt_storm(seed) }
+}
+
+priv fn gt_storm(seed: u32) {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 1.0, -1.5)
+    let r = amon.sim.TestRandom { state: seed }
+    let s = gt_state(h, a)
+    let box = gt_piece(mut h, amon.protocol.PieceKind.LARGE_BOX, s.x + 1.5, s.y, s.z, 200)
+    let wall = gt_piece(mut h, amon.protocol.PieceKind.WALL, s.x - 1.5, s.y, s.z, 250)
+    let wild: Vec<f64> = [0.0, -0.0, 1.0, -1.5, 1e30, -1e30, 3e38, 1e-40, 1023.9, -5000.0]
+    for round in 0u32..600 {
+        for c in [a, b] {
+            if h.clients[c - 1].closed { continue }
+            for _ in 0u32..4 {
+                let n = r.next()
+                let any = if n % 3 == 0 { box } else if n % 3 == 1 { wall } else { r.next() }
+                let u = (r.next() & 255).to_u8()
+                let v = (r.next() & 255).to_u8()
+                let low = u % 32
+                let count = (r.next() & 0xffff).to_u16()
+                let far = amon.protocol.Vec3 { x: wild[r.next() % 10], y: wild[r.next() % 10], z: wild[r.next() % 10] }
+                let near = amon.protocol.Vec3 { x: s.x + r.range(-4.0, 4.0), y: s.y + r.range(-1.0, 3.0), z: s.z + r.range(-4.0, 4.0) }
+                let pos = if n % 2 == 0 { far } else { near }
+                let turn = wild[r.next() % 10]
+                let e = gt_eyes(h, c)
+                let shot = h.game.core.sessions.rows[h.game.core.sessions.at(c) ?? 0].next_shot
+                let m: amon.protocol.ClientMessage = match r.next() % 21 {
+                    0 => .Fire { shot_id: shot, origin: if n % 2 == 0 { e } else { pos }, dir: far, time: r.next() }
+                    1 => .Swing { yaw: turn, pitch: r.range(-1.5, 1.5), time: r.next() }
+                    2 => .Reload
+                    3 => .SelectSlot { slot: u % 8 }
+                    4 => .MoveItem { from: low, to: v % 32, count: count % 40 }
+                    5 => .Build { piece: u % 66, target_id: any, socket: if n % 2 == 0 { 255 } else { v % 9 }, pos, yaw: turn }
+                    6 => .Interact { entity_id: any }
+                    7 => .Chat { text: "/give Ana Wood $n" }
+                    8 => .Respawn
+                    9 => .UseItem { slot: u }
+                    10 => .Craft { item: u % 50, count: v }
+                    11 => .CancelCraft { index: u }
+                    12 => .Upgrade { piece_id: any, tier: u % 6 }
+                    13 => .Repair { piece_id: any }
+                    14 => .Demolish { piece_id: any }
+                    15 => .Use { piece_id: any, action: u % 12, code: if n % 2 == 0 { "" } else { "1234" } }
+                    16 => .Transfer { from_side: u % 2, from: v, to_side: (n % 2).to_u8(), to: low, count }
+                    17 => .Learn { item: u % 50 }
+                    18 => .DropItem { slot: low, count: count % 60 }
+                    19 => .RespawnAt { piece_id: any }
+                    _ => .Input { seq: h.clients[c - 1].seq + round * 8 + 1, buttons: (count & 255), yaw: turn, pitch: r.range(-1.57, 1.57) }
+                }
+                let bytes = std.bytes.Bytes.new()
+                // Lo que el códec no deja escribir, tampoco puede llegar.
+                if !amon.protocol.encode_client(m, mut bytes) { continue }
+                h.clients[c - 1].seq += 1
+                h.game.handle(.Message { conn: c, data: std.bytes.Bytes.into_vec(move bytes) }, h.now, mut h.out)
+                gt_deliver(mut h)
+            }
+            if h.clients[c - 1].closed { continue }
+            let i = gt_row(h, c)
+            if round % 40 == 0 { h.game.core.players.rows[i].inventory = amon.game.create_starter_inventory(true) }
+            if round % 25 == 0 { h.game.core.players.rows[i].inventory[r.next() % 6] = amon.protocol.InventorySlot { item: (r.next() % 48).to_u8(), count: 1, extra: 5 } }
+        }
+        gt_ticks(mut h, 2)
+    }
+    assert h.game.core.players.len() == 2
+}
+
+test "sin entradas, el que está en el aire cae" {
+    let h = gt_new()
+    let c = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let i = gt_row(h, c)
+    let floor = gt_state(h, c).y
+    h.game.core.players.rows[i].state.y = floor + 5.0
+    h.game.core.players.rows[i].state.grounded = false
+    gt_run(mut h, 3000.0)
+    assert (gt_state(h, c).y - floor).abs() < 0.05
+}
+
+test "contrapresión: si no drena se saltean estados; si dura 10 s, afuera" {
+    let h = gt_new()
+    let c = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    h.clients[c - 1].buffered = 100000
+    gt_run(mut h, 1000.0)
+    assert gt_count(h, c, { m => m is .Snapshot { .. } }) == 0
+    h.clients[c - 1].buffered = 0
+    gt_run(mut h, 1000.0)
+    assert gt_count(h, c, { m => m is .Snapshot { .. } }) == 20
+    h.clients[c - 1].buffered = 100000
+    gt_run(mut h, 10500.0)
+    assert h.clients[c - 1].closed
+}
+
+test "interés: dos se ven, y dejan de verse por radio con margen" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 10.0, 0.0)
+    gt_run(mut h, 100.0)
+    assert gt_count(h, a, { m => m is .EntityEnter { .. } }) == 1
+    assert gt_seen(h, b) == [gt_id(h, a)]
+    let x = h.flat.x
+    let z = h.flat.z
+    gt_place(mut h, b, x + 260.0, z)
+    gt_run(mut h, 100.0)
+    assert gt_seen(h, a).len() == 1
+    gt_place(mut h, b, x + 280.0, z)
+    gt_run(mut h, 100.0)
+    assert gt_count(h, a, { m => m is .EntityLeave { .. } }) == 1
+    assert gt_seen(h, a).is_empty()
+    gt_clear(mut h, a)
+    gt_place(mut h, b, x + 265.0, z)
+    gt_run(mut h, 200.0)
+    assert gt_count(h, a, { m => m is .EntityEnter { .. } }) == 0
+    gt_place(mut h, b, x + 250.0, z)
+    gt_run(mut h, 100.0)
+    assert gt_count(h, a, { m => m is .EntityEnter { .. } }) == 1
+}
+
+test "interés: un mundo virgen no manda recursos ni entidades" {
+    let h = gt_new()
+    let c = gt_hello(mut h, "Ana", 1)
+    gt_run(mut h, 3000.0)
+    assert gt_count(h, c, { m => m is .ResourceState { .. } }) == 0
+    assert gt_count(h, c, { m => m is .EntityEnter { .. } }) == 0
+    for id in gt_added(h, c) {
+        let i = h.game.core.pieces.at(id) ?? 0
+        assert amon.game.piece_def(h.game.core.pieces.rows[i].piece.piece).group == .World
+    }
+    assert h.clients[c - 1].bytes < 5000
+}
+
+test "interés: piezas y recursos llegan aunque se salteen pasos o la conexión se tape" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    gt_place(mut h, a, 600.0, 600.0)
+    gt_run(mut h, 500.0)
+    h.game.core.terrain.load_around(-600.0, -600.0)
+    let y = h.game.core.terrain.ground_at(-600.0, -600.0) ?? 0.0
+    let piece = gt_piece(mut h, amon.protocol.PieceKind.FOUNDATION, -600.0, y, -600.0, 250)
+    let until = h.game.core.world_ms + 600000.0
+    restore_resource(mut h.game.core, SavedResource { resource_id: 123456, kind: 0, x: -595.0, z: -600.0, remaining: 0, respawn_at: until })
+    while (h.game.executed + gt_id(h, a) + 1) % SCENERY_EVERY != 0 { gt_ticks(mut h, 1) }
+    gt_clear(mut h, a)
+    gt_place(mut h, a, -600.0, -600.0)
+    h.clients[a - 1].buffered = 100000
+    gt_ticks(mut h, 1)
+    assert gt_added(h, a).is_empty()
+    h.clients[a - 1].buffered = 0
+    gt_ticks(mut h, 1)
+    assert gt_added(h, a).contains(piece)
+    assert gt_resource(h, a, 123456) == .Some(0)
+    gt_place(mut h, a, 600.0, 600.0)
+    for _ in 0u32..6 { h.now += TICK_MS * 8.0; gt_step(mut h) }
+    assert gt_count(h, a, { m => m is .BuildRemove { .. } }) >= 1
+    gt_clear(mut h, a)
+    gt_place(mut h, a, -600.0, -600.0)
+    for _ in 0u32..6 { h.now += TICK_MS * 8.0; gt_step(mut h) }
+    assert h.game.timer.read().skipped > 0
+    assert gt_added(h, a).contains(piece)
+}
+
+test "pasos: medición, atrasos y ventana de 30 s" {
+    let t = StepTimer {}
+    assert t.read() == StepStats {}
+    for _ in 0u32..10 { t.add(2.0) }
+    t.skip(5)
+    assert t.read() == StepStats { avg_ms: 2.0, p95_ms: 2.0, max_ms: 2.0, skipped: 5 }
+    for _ in 0u32..895 { t.add(4.0) }
+    assert t.read().skipped == 5
+    for _ in 0u32..5 { t.add(4.0) }
+    assert t.read() == StepStats { avg_ms: 4.0, p95_ms: 4.0, max_ms: 4.0, skipped: 0 }
+    t.skip(10_000_000)
+    assert t.read() == StepStats { skipped: 900 }
+    let h = gt_new()
+    gt_run(mut h, 100.0)
+    h.now += 36000000.0
+    gt_step(mut h)
+    assert h.game.timer.read().skipped == 900
+    gt_run(mut h, 30034.0)
+    assert h.game.timer.read().skipped == 0
+}
+
+test "administrador: por chat solo con la identidad en la lista; por consola siempre" {
+    let id = identity_of(gt_token(1))
+    let h = gt_with(Config { test_kit: false, admins: [id[0..16].clone()], ..gt_config() }, Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto Gómez", 2, 3.0, 0.0)
+    gt_say(mut h, b, .Chat { text: "/give Ana Wood 100" })
+    gt_say(mut h, a, .Chat { text: "/give \"beto gómez\" wood 1500" })
+    gt_ticks(mut h, 1)
+    assert gt_has(h, a, amon.protocol.ItemId.WOOD) == 0 && gt_has(h, b, amon.protocol.ItemId.WOOD) == 1500
+    assert h.game.command("time 18:30", mut h.out).contains("18:30")
+    assert (h.game.day_time - 18.5 / 24.0).abs() < 1e-9
+    assert h.game.command("say hola a todos", mut h.out) == "hola a todos"
+    for line in ["time 99", "give", "give nadie wood", "kick", "nada", "", "give Ana Wood -5", "give Ana Wood NaN"] { assert h.game.command(line, mut h.out).len() > 5 }
+    let who = gt_id(h, b)
+    let _ = h.game.command("kick #$who por molestar", mut h.out)
+    gt_deliver(mut h)
+    assert h.clients[b - 1].closed && h.game.core.players.len() == 1
+    gt_say(mut h, a, .Chat { text: "/save" })
+    gt_ticks(mut h, 1)
+    assert h.game.requests().save
+    gt_clear(mut h, a)
+    let _ = h.game.changes()
+    h.game.saved(true, mut h.out)
+    gt_deliver(mut h)
+    assert gt_count(h, a, { m => m is .ChatMsg { text: "Partida guardada.", .. } }) == 1
+}
+
+test "guardado: el que se fue vuelve de la partida, y un expulsado no" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 4.0, 0.0)
+    let box = gt_piece(mut h, amon.protocol.PieceKind.SMALL_BOX, h.flat.x, h.flat.y, h.flat.z, 150)
+    let i = gt_row(h, a)
+    h.game.core.players.rows[i].hp = 77
+    let id = gt_id(h, a)
+    h.game.handle(.Closed(a), h.now, mut h.out)
+    let failed = h.game.changes()
+    h.game.saved(false, mut h.out)
+    let c = h.game.changes()
+    h.game.saved(true, mut h.out)
+    assert failed.players == c.players && c.players.len() == 1 && c.players[0].hp == 77 && c.players[0].id == id
+    assert c.pieces.any({ p => p.piece.id == box })
+    assert h.game.core.leaving.is_empty()
+    assert h.game.changes().pieces.is_empty() && h.game.changes().players.is_empty()
+    let back = gt_hello(mut h, "Ana", 1)
+    assert gt_id(h, back) == id && gt_hp(h, back) == 77
+    // Otro servidor, con lo guardado.
+    let saved = Saved { world: .Some(c.world), players: c.players.clone(), pieces: c.pieces.clone(), bans: [identity_of(gt_token(9))] }
+    let h2 = gt_with(gt_config(), move saved)
+    let again = gt_hello(mut h2, "Ana", 1)
+    assert gt_id(h2, again) == id && gt_hp(h2, again) == 77
+    let bad = gt_hello(mut h2, "Malo", 9)
+    assert gt_reject(h2, bad) == amon.protocol.RejectCode.KICKED
+    assert h2.game.core.pieces.at(box).is_some()
+}
+
+test "hostil: mensajes buenos con bytes cambiados no frenan el servidor" {
+    let h = gt_new()
+    let r = amon.sim.TestRandom { state: 5 }
+    let c = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let token: u8 = 2
+    for round in 0u32..6000 {
+        if h.clients[c - 1].closed {
+            c = gt_hello(mut h, "Otro", token)
+            token = if token > 200 { 2 } else { token + 1 }
+        }
+        let data: Vec<u8> = [(r.next() % 26).to_u8()]
+        for _ in 0..r.next() % 40 { data.push((r.next() >> 3 & 255).to_u8()) }
+        gt_raw(mut h, c, data)
+        if round % 3 == 0 { gt_ticks(mut h, 1) }
+    }
+    assert h.game.core.players.len() <= 1
+}

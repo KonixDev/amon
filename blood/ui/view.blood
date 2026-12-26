@@ -1,0 +1,534 @@
+/// Lo propio de las vistas: qué pestaña, qué se busca, qué se arrastra. Y qué hace cada evento de la página.
+namespace amon.ui
+
+/// Qué se tocó: va en los 16 bits altos del número del manejador; en los bajos, cuál.
+pub struct Act {}
+pub const Act.TAB: u32 = 1
+pub const Act.NAME: u32 = 2
+pub const Act.SERVER: u32 = 3
+pub const Act.PASSWORD: u32 = 4
+pub const Act.JOIN: u32 = 5
+pub const Act.HOST_PASSWORD: u32 = 6
+pub const Act.PORT: u32 = 7
+pub const Act.SIZE: u32 = 8
+pub const Act.HOST: u32 = 9
+pub const Act.RESUME: u32 = 10
+pub const Act.LEAVE: u32 = 11
+pub const Act.CLOSE: u32 = 12
+pub const Act.CHAT: u32 = 13
+pub const Act.CODE: u32 = 14
+pub const Act.CODE_KEY: u32 = 15
+pub const Act.CODE_ERASE: u32 = 16
+pub const Act.CODE_SEND: u32 = 17
+pub const Act.PIECE: u32 = 18
+pub const Act.UPGRADE: u32 = 19
+pub const Act.REPAIR: u32 = 20
+pub const Act.DEMOLISH: u32 = 21
+/// Con una `UseAction` sobre la pieza del menú.
+pub const Act.LOCK_USE: u32 = 22
+/// 1 = poner un código, 0 = escribirlo.
+pub const Act.ASK_CODE: u32 = 23
+pub const Act.SEARCH: u32 = 24
+/// 0 = todo; si no, posición en `RECIPE_GROUPS` + 1.
+pub const Act.GROUP: u32 = 25
+pub const Act.RECIPE: u32 = 26
+pub const Act.AMOUNT: u32 = 27
+pub const Act.MAKE: u32 = 28
+pub const Act.CANCEL_JOB: u32 = 29
+/// El lugar: ver `spot_of`.
+pub const Act.SLOT: u32 = 30
+/// Con una `UseAction` sobre el contenedor abierto.
+pub const Act.BOX_USE: u32 = 31
+/// 1 = preguntar, 0 = arrepentirse.
+pub const Act.CONFIRM: u32 = 32
+pub const Act.RESPAWN: u32 = 33
+/// Posición en la lista de bolsas.
+pub const Act.BED: u32 = 34
+/// 1 = abrir, 0 = cerrar.
+pub const Act.OPTIONS: u32 = 35
+pub const Act.OPTIONS_TAB: u32 = 36
+/// `Opt` en los 8 bits altos y el nivel en los bajos; con `On.INPUT`, el valor es el del campo.
+pub const Act.OPTION: u32 = 37
+/// Esperar una tecla nueva para esa acción.
+pub const Act.BIND: u32 = 38
+pub const Act.FACTORY: u32 = 39
+
+pub fn act(what: u32, which: u32) -> u32 { what << 16 | which }
+
+/// Cuánto esperar sin que escriban para preguntarle a un servidor, y cuánto aguantar sin respuesta.
+const LOOK_DELAY_MS: f64 = 250.0
+const LOOK_TIMEOUT_MS: f64 = 4000.0
+
+/// Qué se sabe del servidor escrito.
+@derive(Eq)
+pub enum Look { Looking, Missing, Found { info: ServerInfo } }
+
+@derive(Copy, Eq)
+pub enum Amount { One, Five, Max }
+
+@derive(Copy, Eq)
+pub struct Spot { pub side: u8, pub index: u8 }
+@derive(Copy, Eq)
+pub struct Drag { pub spot: Spot, pub count: u32, pub x: f64, pub y: f64 }
+
+/// Número de un lugar para `Dom.spot`.
+pub fn Spot.number(p: Spot) -> u32 { p.side.to_u32() << 8 | p.index.to_u32() }
+pub fn spot_of(number: u32) -> Option<Spot> {
+    if number > 0x1FF { return .None }
+    .Some(Spot { side: (number >> 8).to_u8(), index: (number & 255).to_u8() })
+}
+
+pub struct ViewState {
+    // Entrada. `last_*` es lo que se usó para entrar: al volver, los campos arrancan de ahí.
+    pub last_name: str = ""
+    pub last_host: str = ""
+    pub last_password: str = ""
+    pub hosting: bool = false
+    pub name: str = ""
+    pub server: str = ""
+    pub password: str = ""
+    pub look: Look = .Looking
+    pub look_host: Option<str> = .None
+    pub look_seq: u32 = 0
+    /// Cuándo preguntar o, ya preguntado, cuándo darse por vencido.
+    pub look_at: f64 = 0.0
+    pub look_asked: bool = false
+    // Crear partida
+    pub status: Option<HostStatus> = .None
+    pub port: str = ""
+    pub host_password: str = ""
+    pub size: u32 = 0
+    pub busy: bool = false
+    pub problem: Option<(HostProblem, str)> = .None
+    /// Direcciones para pasarle a otro, mientras la partida es de esta PC.
+    pub shared: Option<Vec<str>> = .None
+    // Fabricar. `picked` = lo último que se miró: al volver a abrir el panel sigue ahí.
+    pub group: Option<RecipeGroup> = .None
+    pub search: str = ""
+    pub picked: u8 = amon.protocol.ItemId.STONE_HATCHET
+    pub amount: Amount = .One
+    // Inventario
+    pub drag: Option<Drag> = .None
+    pub over: Option<Spot> = .None
+    /// Armario sobre el que se pregunta si borrar a los demás.
+    pub confirming: Option<u32> = .None
+    // Código, martillo y chat
+    pub code: str = ""
+    pub code_rev: u32 = 0
+    /// Pieza que se está por demoler y desde cuándo se mantiene apretado.
+    pub holding: Option<(u32, f64)> = .None
+    pub chat: str = ""
+    // Opciones: los valores los cambia el cliente. `fps` = lo que dice el contador.
+    pub options: Options = Options.new()
+    pub options_open: bool = false
+    pub tab: u32 = 0
+    /// Acción que está esperando su tecla nueva.
+    pub capturing: Option<u8> = .None
+    pub fps: u32 = 0
+    /// El mundo cargado arrancó en Baja: subir la calidad se completa al volver a entrar.
+    pub low_world: bool = false
+    /// Ya se jugó algo desde que se entró: la pausa es una pausa y no una invitación.
+    pub played: bool = false
+    /// Botón de la pausa con el foco.
+    pub menu_at: u32 = 0
+    pub menu_rev: u32 = 0
+    /// Dónde murió.
+    pub died_at: Option<amon.protocol.Vec3> = .None
+    priv screen: Option<Screen> = .None
+    priv panel: Panel = .None
+}
+
+/// Con qué arranca. `served` = `host:puerto` de la página, vacío en el programa instalado.
+pub struct Boot {
+    /// Lo guardado en `NAME_KEY` y `HOST_KEY`; vacío = nada.
+    pub name: str = ""
+    pub host: str = ""
+    pub served: str = ""
+    /// De `Host.page_flags`.
+    pub desktop: bool = false
+    pub secure: bool = false
+}
+
+pub struct Ui {
+    pub view: ViewState
+    pub desktop: bool
+    priv secure: bool
+    priv commands: Vec<UiCommand> = []
+    priv dom: Dom = Dom {}
+}
+
+pub fn Ui.new(boot: Boot) -> Ui {
+    let host = if !boot.served.is_empty() { boot.served.clone() } else if !boot.host.is_empty() { boot.host.clone() } else { "localhost" }
+    Ui { view: ViewState { last_name: boot.name.clone(), last_host: host }, desktop: boot.desktop, secure: boot.secure }
+}
+
+/// Lo que hay que ejecutar, en orden.
+pub fn Ui.take_commands(mut u: Ui) -> Vec<UiCommand> { std.mem.take(mut u.commands) }
+
+/// Arma el árbol. `true` = cambió: hay que llamar `amon.web.Host.dom_apply(u.tree())`.
+pub fn Ui.draw(mut u: Ui, s: UiState, now: f64) -> bool {
+    u.sync(s, now)
+    draw_app(mut u.dom, u.view, s, u.desktop, now)
+    u.dom.finish()
+}
+pub fn Ui.tree(u: Ui) -> [u8] { u.dom.tree() }
+
+/// Lo que al abrir una pantalla o un panel arranca de cero, y lo que se pierde al cerrarlo.
+priv fn Ui.sync(mut u: Ui, s: UiState, now: f64) {
+    let first = if u.view.screen is .Some(before) { before != s.screen } else { true }
+    if first {
+        u.view.screen = .Some(s.screen)
+        u.view.options_open = false
+        u.view.capturing = .None
+        u.view.played = false
+        u.view.menu_at = 0
+        if s.screen == .Entry {
+            u.view.hosting = false
+            u.view.name = u.view.last_name.clone()
+            u.view.server = u.view.last_host.clone()
+            u.view.password = u.view.last_password.clone()
+            u.look_up(now)
+        }
+    }
+    if s.screen == .Game && s.locked {
+        u.view.played = true
+        u.view.options_open = false
+        u.view.capturing = .None
+        u.view.menu_at = 0
+    }
+    if u.view.panel != s.panel {
+        u.view.panel = s.panel
+        u.view.group = .None
+        u.view.search = ""
+        u.view.amount = .One
+        u.view.code = ""
+        u.view.holding = .None
+        u.view.drag = .None
+        u.view.over = .None
+    }
+    if u.view.confirming is .Some(id) {
+        let same = if s.stash.container is .Some(open) { open.piece_id == id } else { false }
+        if !same || s.panel != .Inventory { u.view.confirming = .None }
+    }
+    if u.view.holding is .Some(hold) {
+        let same = if s.menu_piece is .Some(piece) { piece.id == hold.0 } else { false }
+        if !same { u.view.holding = .None }
+    }
+    if s.death.is_none() { u.view.died_at = .None } else if u.view.died_at.is_none() { u.view.died_at = .Some(s.at) }
+}
+
+priv fn Ui.look_up(mut u: Ui, now: f64) {
+    u.view.look = .Looking
+    u.view.look_host = parse_host(u.view.server)
+    u.view.look_seq = u.view.look_seq.wrapping_add(1)
+    u.view.look_at = now + LOOK_DELAY_MS
+    u.view.look_asked = false
+}
+
+/// Lo que pasa solo con el tiempo. Una vez por cuadro, antes de `draw`.
+pub fn Ui.update(mut u: Ui, s: UiState, now: f64) {
+    u.sync(s, now)
+    if u.view.look == .Looking && s.screen == .Entry && !u.view.hosting && now >= u.view.look_at {
+        if !u.view.look_asked && u.view.look_host is .Some(host) {
+            u.commands.push(.FetchInfo { seq: u.view.look_seq, url: info_url(host, u.secure) })
+            u.view.look_asked = true
+            u.view.look_at = now + LOOK_TIMEOUT_MS
+        } else {
+            u.view.look = .Missing
+        }
+    }
+    if u.view.holding is .Some(hold) && now - hold.1 >= DEMOLISH_HOLD_MS {
+        u.view.holding = .None
+        u.commands.push(.Demolish { piece_id: hold.0 })
+        u.commands.push(.ClosePanel)
+    }
+}
+
+/// Lo que contestó `/info`. Una respuesta vieja (`seq`) no cuenta.
+pub fn Ui.info_arrived(mut u: Ui, seq: u32, ok: bool, data: [u8]) {
+    if seq != u.view.look_seq || u.view.look != .Looking { return }
+    let found: Option<ServerInfo> = if ok { parse_info(data) } else { .None }
+    u.view.look = if found is .Some(info) { Look.Found { info: info.clone() } } else { Look.Missing }
+}
+
+pub fn Ui.status_arrived(mut u: Ui, data: [u8]) {
+    if !u.view.hosting { return }
+    let .Some(status) = parse_status(data) else { return }
+    u.view.port = "${status.port}"
+    u.view.host_password = status.password.clone()
+    u.view.size = status.size
+    u.view.status = .Some(status)
+}
+
+pub fn Ui.host_arrived(mut u: Ui, data: [u8]) {
+    if !u.view.busy { return }
+    u.view.busy = false
+    let result = parse_host_result(data)
+    if result.is_some() {
+        u.view.problem = result
+        return
+    }
+    let port = port_number(u.view.port)
+    let shared: Vec<str> = []
+    if u.view.status is .Some(status) { for ip in status.addresses { shared.push("$ip:$port") } }
+    u.view.shared = .Some(shared)
+    u.view.last_name = u.view.name.trim()
+    u.commands.push(.Enter { name: u.view.name.trim(), host: "127.0.0.1:$port", password: u.view.host_password.clone(), own: true })
+}
+
+/// 0 = no es un puerto: el programa de escritorio lo rechaza y dice por qué.
+priv fn port_number(text: str) -> u32 {
+    let clean = text.trim()
+    if clean.len() > 5 { return 0 }
+    (std.num.parse_u64(clean) ?? 0).to_u32()
+}
+
+/// `true` = la tecla era de la interfaz y el juego no la tiene que ver. `code` = `KeyboardEvent.code`.
+pub fn Ui.key(mut u: Ui, s: UiState, code: str, repeat: bool) -> bool {
+    if u.menu_key(s, code, repeat) || u.hands_key(s, code, repeat) { return true }
+    if code != u.view.options.keys[Key.PIECE.to_u64()] || repeat || (s.panel != .Plan && s.panel != .Hammer) { return false }
+    u.commands.push(.ClosePanel)
+    true
+}
+
+/// ¿Con la clave que falta? La pide el servidor, o ya la rechazó.
+pub fn asks_password(v: ViewState, s: UiState) -> bool {
+    if v.look is .Found(info) && info.password { return true }
+    s.error is .Some(e) && e is .Reject { code, .. } && code == amon.protocol.RejectCode.PASSWORD
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u32 {
+    if b.len() < at + 4 { return NO_SPOT }
+    b[at].to_u32() | b[at + 1].to_u32() << 8 | b[at + 2].to_u32() << 16 | b[at + 3].to_u32() << 24
+}
+
+/// `amon_ui_event`. `value`, `x` e `y`: ver `On`.
+pub fn Ui.event(mut u: Ui, s: UiState, handler: u32, kind: u32, value: [u8], x: f64, y: f64, now: f64) {
+    u.sync(s, now)
+    let what = handler >> 16
+    let which = handler & 0xFFFF
+    if what >= Act.OPTIONS { u.option_event(s, what, which, kind.to_u8(), std.text.from_utf8_lossy(value)) }
+    else if what <= Act.HOST { u.entry_event(s, what, which, std.text.from_utf8_lossy(value), now) }
+    else if what >= Act.SEARCH && what <= Act.CONFIRM { u.workspace_event(s, what, which, kind.to_u8(), value, x, y) }
+    else { u.menu_event(s, what, which, kind.to_u8(), value, now) }
+}
+
+priv fn Ui.entry_event(mut u: Ui, s: UiState, what: u32, which: u32, text: str, now: f64) {
+    if s.screen != .Entry { return }
+    match what {
+        Act.TAB => {
+            u.commands.push(.SetError { error: .None })
+            let host = which == 1
+            if host == u.view.hosting { return }
+            u.view.hosting = host
+            u.view.name = u.view.last_name.clone()
+            u.view.server = u.view.last_host.clone()
+            u.view.password = u.view.last_password.clone()
+            if !host {
+                u.look_up(now)
+                return
+            }
+            u.view.status = .None
+            u.view.port = "${amon.config.DEFAULT_PORT}"
+            u.view.host_password = ""
+            u.view.size = amon.config.DEFAULT_WORLD_SIZE
+            u.view.busy = false
+            u.view.problem = .None
+            u.commands.push(.AskStatus)
+        }
+        Act.NAME => { u.view.name = text.clone() }
+        Act.SERVER => {
+            u.view.server = text.clone()
+            if parse_host(text) != u.view.look_host { u.look_up(now) }
+        }
+        Act.PASSWORD => { u.view.password = text.clone() }
+        Act.JOIN => {
+            let name = u.view.name.trim()
+            if name.is_empty() {
+                u.commands.push(.SetError { error: .Some(.Name) })
+                return
+            }
+            let .Some(host) = parse_host(u.view.server) else {
+                u.commands.push(.SetError { error: .Some(.Address) })
+                return
+            }
+            let password = if asks_password(u.view, s) { u.view.password.clone() } else { "" }
+            u.view.last_name = name.clone()
+            u.view.last_host = host.clone()
+            u.view.last_password = password.clone()
+            u.view.shared = .None
+            u.commands.push(.Enter { name, host, password, own: false })
+        }
+        Act.HOST_PASSWORD => { u.view.host_password = text.clone() }
+        Act.PORT => { u.view.port = text.clone() }
+        Act.SIZE => {
+            let size = (std.num.parse_u64(text) ?? 0).to_u32()
+            for known in amon.config.WORLD_SIZES { if known == size { u.view.size = size } }
+        }
+        Act.HOST => {
+            if u.view.busy { return }
+            let .Some(status) = u.view.status else { return }
+            let name = u.view.name.trim()
+            if name.is_empty() {
+                u.view.problem = .Some((.Name, ""))
+                return
+            }
+            let server = if status.saved { status.name.clone() } else { HostText.server_name(name) }
+            let size = amon.config.DEFAULT_WORLD_SIZE
+            for known in amon.config.WORLD_SIZES { if known == u.view.size { size = known } }
+            u.view.busy = true
+            u.view.problem = .None
+            u.commands.push(.StartHost { json: host_json(server, port_number(u.view.port), u.view.host_password, size) })
+        }
+        _ => {}
+    }
+}
+
+priv fn Ui.set_code(mut u: Ui, text: str) {
+    let clean = ""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= '0' && c <= '9' && clean.len() < amon.protocol.CODE_LENGTH { std.text.push_byte(mut clean, c) }
+    }
+    u.view.code = clean
+    // Siempre: si lo escrito no era una cifra, el valor no cambia y hay que borrarlo del campo igual.
+    u.view.code_rev = u.view.code_rev.wrapping_add(1)
+}
+
+priv fn Ui.menu_event(mut u: Ui, s: UiState, what: u32, which: u32, kind: u8, value: [u8], now: f64) {
+    match what {
+        Act.RESUME => { u.commands.push(.Resume) }
+        Act.LEAVE => { u.commands.push(.Leave) }
+        Act.CLOSE => { u.commands.push(.ClosePanel) }
+        Act.CHAT => {
+            if kind == On.INPUT {
+                u.view.chat = std.text.from_utf8_lossy(value)
+                return
+            }
+            let text = u.view.chat.trim()
+            u.view.chat = ""
+            if !text.is_empty() { u.commands.push(.Chat { text }) }
+            u.commands.push(.ClosePanel)
+        }
+        Act.CODE => { u.set_code(std.text.from_utf8_lossy(value)) }
+        Act.CODE_KEY => { u.set_code("${u.view.code}$which") }
+        Act.CODE_ERASE => {
+            let left = u.view.code.len().saturating_sub(1)
+            let code: str = u.view.code[..left].clone()
+            u.set_code(code)
+        }
+        Act.CODE_SEND => {
+            if u.view.code.len() != amon.protocol.CODE_LENGTH { return }
+            let code = std.mem.take(mut u.view.code)
+            u.commands.push(.SendCode { code })
+        }
+        Act.PIECE => {
+            u.commands.push(.SetPiece { piece: which.to_u8() })
+            u.commands.push(.ClosePanel)
+        }
+        Act.RESPAWN => { u.commands.push(.Respawn) }
+        Act.BED => { if s.stash.beds.get_view(which.to_u64()) is .Some(bed) { u.commands.push(.RespawnAt { piece_id: bed.piece_id }) } }
+        _ => { if s.menu_piece is .Some(piece) { u.piece_event(s, piece, what, which, kind, value, now) } }
+    }
+}
+
+priv fn Ui.piece_event(mut u: Ui, s: UiState, piece: amon.protocol.BuildPiece, what: u32, which: u32, kind: u8, value: [u8], now: f64) {
+    match what {
+        Act.UPGRADE => { u.commands.push(.Upgrade { piece_id: piece.id, tier: which.to_u8() }) }
+        Act.REPAIR => { u.commands.push(.Repair { piece_id: piece.id }) }
+        Act.DEMOLISH => {
+            u.view.holding = .None
+            if kind == On.PRESS && value.len() > 0 && value[0] == 0 && s.claim.state != amon.protocol.ClaimState.FOREIGN {
+                u.view.holding = .Some((piece.id, now))
+            }
+        }
+        Act.LOCK_USE => {
+            u.commands.push(.Use { piece_id: piece.id, action: which.to_u8() })
+            u.commands.push(.ClosePanel)
+        }
+        Act.ASK_CODE => { u.commands.push(.AskCode { piece_id: piece.id, set: which == 1 }) }
+        _ => {}
+    }
+}
+
+/// La casilla, si existe.
+pub fn slot_at(s: UiState, spot: Spot) -> Option<amon.protocol.InventorySlot> {
+    if spot.side == amon.protocol.Side.OWN { return s.inventory.get_cloned(spot.index.to_u64()) }
+    if s.stash.container is .Some(open) { return open.slots.get_cloned(spot.index.to_u64()) }
+    .None
+}
+
+priv fn Ui.workspace_event(mut u: Ui, s: UiState, what: u32, which: u32, kind: u8, value: [u8], x: f64, y: f64) {
+    match what {
+        Act.SEARCH => { u.view.search = std.text.from_utf8_lossy(value) }
+        Act.GROUP => {
+            u.view.group = if which == 0 || which > 5 { .None } else { .Some(RECIPE_GROUPS[which - 1]) }
+            u.view.search = ""
+        }
+        Act.RECIPE => {
+            if u.view.picked != which.to_u8() { u.view.amount = .One }
+            u.view.picked = which.to_u8()
+        }
+        Act.AMOUNT => {
+            u.view.amount = match which {
+                0 => .One
+                1 => .Five
+                _ => .Max
+            }
+        }
+        Act.MAKE => {
+            let item = u.view.picked
+            if amon.game.knows_recipe(s.stash.learned, item) { u.commands.push(.Craft { item, count: craft_count(u.view, s).to_u8() }) }
+            else { u.commands.push(.Learn { item }) }
+        }
+        Act.CANCEL_JOB => { u.commands.push(.CancelCraft { index: which.to_u8() }) }
+        Act.BOX_USE => {
+            let .Some(open) = s.stash.container else { return }
+            u.commands.push(.Use { piece_id: open.piece_id, action: which.to_u8() })
+            u.view.confirming = .None
+        }
+        Act.CONFIRM => {
+            u.view.confirming = .None
+            if which == 1 && s.stash.container is .Some(open) { u.view.confirming = .Some(open.piece_id) }
+        }
+        Act.SLOT => { if spot_of(which) is .Some(spot) { u.slot_event(s, spot, kind, value, x, y) } }
+        _ => {}
+    }
+}
+
+priv fn Ui.transfer(mut u: Ui, s: UiState, from: Spot, to: Spot, count: u32) {
+    let wanted = amon.game.TransferRequest { from_side: from.side, from: from.index, to_side: to.side, to: to.index, count }
+    if plan_transfer(s, wanted) is .Some(command) { u.commands.push(command.clone()) }
+}
+
+/// Se arrastra con eventos de puntero: el arrastre nativo de HTML no deja ver bien qué se lleva.
+priv fn Ui.slot_event(mut u: Ui, s: UiState, spot: Spot, kind: u8, value: [u8], x: f64, y: f64) {
+    if kind == On.GRAB {
+        let slot = slot_at(s, spot) ?? amon.protocol.InventorySlot {}
+        if value.len() < 2 || (value[0] != 0 && value[0] != 2) || slot.item == amon.protocol.ItemId.NONE { return }
+        let count = slot.count.to_u32()
+        if value[1] != 0 && s.stash.container.is_some() {
+            u.transfer(s, spot, Spot { side: 1 - spot.side, index: amon.protocol.ANY_SLOT }, count)
+            return
+        }
+        u.view.drag = .Some(Drag { spot, count: if value[0] == 2 { (count + 1) / 2 } else { count }, x, y })
+        u.view.over = .None
+        return
+    }
+    let .Some(drag) = u.view.drag else { return }
+    let below = spot_of(u32_at(value, 0))
+    if kind == On.MOVE {
+        u.view.drag = .Some(Drag { x, y, ..drag })
+        u.view.over = below
+        return
+    }
+    u.view.drag = .None
+    u.view.over = .None
+    if kind != On.RELEASE { return }
+    let source = slot_at(s, drag.spot) ?? amon.protocol.InventorySlot {}
+    let count = std.num.min(drag.count, source.count.to_u32())
+    if below is .Some(to) { u.transfer(s, drag.spot, to, count) }
+    else if drag.spot.side == amon.protocol.Side.OWN && count > 0 && value.len() > 4 && value[4] != 0 {
+        u.commands.push(.Drop { slot: drag.spot.index, count: count.to_u16() })
+    }
+}

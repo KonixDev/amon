@@ -1,0 +1,124 @@
+/// Ida y vuelta de cada mensaje de los Workers, los shaders y lo que lee `Fly` de la dirección.
+namespace amon.world
+
+/// El encabezado es el que tiene que ser.
+priv fn head_is(data: [u8], kind: u8, id: u32) -> bool { (read_head(data) ?? Head { kind: 0, id: 0 }) == Head { kind, id } }
+
+test "pedidos: ida y vuelta" {
+    let out = std.bytes.Bytes.new()
+    let params = amon.worldgen.WorldParams { seed: 0xffff_fff0, size: 2048 }
+    write_create(mut out, params)
+    assert head_is(out, MSG_CREATE, 0) && read_params(out.view_of()[5..]) == .Some(params)
+    let t = TileRequest { x: -2048, z: 1984, step: 16 }
+    write_tile(mut out, 77, t)
+    assert head_is(out, MSG_TILE, 77) && read_tile(out.view_of()[5..]) == .Some(t)
+    assert read_tile(out.view_of()[6..]) is .None
+    write_sector(mut out, 78, 3, 63)
+    assert head_is(out, MSG_SECTOR, 78) && read_sector(out.view_of()[5..]) == .Some(SectorRequest { sx: 3, sz: 63 })
+    write_grass(mut out, 79, 4, 5, 6.25)
+    assert head_is(out, MSG_GRASS, 79) && read_grass(out.view_of()[5..]) == .Some(SectorRequest { sx: 4, sz: 5, per_metre: 6.25 })
+    write_depth(mut out, 80, 8)
+    assert head_is(out, MSG_DEPTH, 80) && read_number(out.view_of()[5..]) == .Some(8)
+    let nothing: Vec<u8> = []
+    assert read_head(nothing) is .None && read_params(nothing) is .None && read_created(nothing) is .None && read_sector_done(nothing) is .None
+}
+
+test "respuestas: ida y vuelta" {
+    let out = std.bytes.Bytes.new()
+    let w = amon.worldgen.create_world(amon.worldgen.WorldParams { seed: 7, size: 2048 })
+    let spawns = [amon.worldgen.find_spawn(w, 0), amon.worldgen.find_spawn(w, 1)].to_vec()
+    write_created(mut out, 12.5, spawns, w)
+    assert head_is(out, MSG_CREATED, 0)
+    let whole = out.view_of().to_vec()
+    let body: [u8] = whole.view_of()[5..]
+    let .Some(created) = read_created(body) else {
+        assert false
+        return
+    }
+    assert created.ms == 12.5 && created.spawns == spawns
+    // Los globales se reenvían tal cual a los demás.
+    write_globals(mut out, w.params, body[created.globals_at..])
+    assert head_is(out, MSG_GLOBALS, 0)
+    let .Some(copy) = read_globals(out.view_of()[5..]) else {
+        assert false
+        return
+    }
+    assert copy.params == w.params && copy.globals.height == w.globals.height && copy.globals.spawns == w.globals.spawns
+
+    let s = amon.worldgen.generate_sector(w, 16, 17)
+    let count = s.props.kind.len()
+    assert count > 0
+    let matrices: Vec<f32> = []
+    for i in 0..count * 16 { matrices.push(i.to_f64().to_f32()) }
+    write_sector_done(mut out, 9, s, matrices)
+    assert head_is(out, MSG_SECTOR_DONE, 9)
+    let .Some(ground) = read_sector_done(out.view_of()[5..]) else {
+        assert false
+        return
+    }
+    assert ground.sx == 16 && ground.sz == 17 && ground.heights == s.heights && ground.matrices == matrices
+    assert ground.props.kind == s.props.kind && ground.props.x == s.props.x && ground.props.y == s.props.y && ground.props.z == s.props.z
+    assert ground.props.yaw == s.props.yaw && ground.props.scale == s.props.scale
+    assert read_sector_done(out.view_of()[5..out.len() - 1]) is .None
+
+    write_tile_done(mut out, 10, TileRange { min: -3.25, max: 8.5 })
+    assert head_is(out, MSG_TILE_DONE, 10) && read_tile_done(out.view_of()[5..]) == .Some(TileRange { min: -3.25, max: 8.5 })
+    write_grass_done(mut out, 11)
+    assert head_is(out, MSG_GRASS_DONE, 11)
+    write_depth_done(mut out, 12, 257)
+    assert head_is(out, MSG_DEPTH_DONE, 12) && read_number(out.view_of()[5..]) == .Some(257)
+    write_failed(mut out, 13, "se rompió")
+    assert head_is(out, MSG_FAILED, 13) && read_failed(out.view_of()[5..]) == "se rompió"
+}
+
+test "los shaders del suelo y del agua se arman" {
+    let ground = GroundTextures { color: 1, detail: 2, meters: Vec.filled(8, 2.0), size: 512 }
+    let folder = provide { std.sys.Host } { std.sys.Env.var("AMON_SHADERS") } ?? ""
+    for m in [terrain_material(ground, 900.0, 2), water_material(1, 4096)] {
+        for bits in [0u32, 16] {
+            let s = amon.gfx.material_source(m, bits, false)?
+            assert s.vertex.len() > 500 && s.fragment.len() > 200
+            if folder != "" {
+                provide { std.sys.Host } {
+                    std.sys.write_text("$folder/${m.name}$bits.vert", s.vertex)?
+                    std.sys.write_text("$folder/${m.name}$bits.frag", s.fragment)?
+                }
+            }
+        }
+    }
+}
+
+test "el mapa de caminos dice cuánto falta hasta el eje, a cada lado" {
+    // Un camino derecho, de oeste a este, por z = 10; un punto cada 4 m.
+    let side: u64 = 512
+    let map = road_offsets([-400.0, 10.0, 5.0, 3.0, 400.0, 10.0, 5.0, 3.0], 2048)
+    assert map.len() == side * side * 2
+    let north = (258 * side + 256) * 2
+    let south = (259 * side + 256) * 2
+    assert map[north].to_f64().abs() < 1e-6 && map[north + 1] == 0.0 && map[south + 1] == 4.0
+    assert map[((257 * side + 256) * 2) + 1] == -4.0
+    // Más allá de 12 m, y pasada la punta, no hay camino.
+    assert map[((262 * side + 256) * 2) + 1] == 100.0 && map[(258 * side + 370) * 2] == 100.0
+    // Un tramo sin largo o pegado al borde no rompe nada.
+    let edge = road_offsets([7.0, 7.0, 0.0, 3.0, 7.0, 7.0, 0.0, 3.0, 1020.0, -1023.0, 0.0, 3.0, 1023.0, 1023.0, 0.0, 3.0], 2048)
+    assert edge[(256 * side + 257) * 2] == 100.0 && edge[(256 * side + 511) * 2].to_f64().abs() < 4.0
+    assert road_side(4096) == 1024 && road_side(8192) == 1024
+}
+
+test "los ríos salen en cintas" {
+    let (position, bank, index) = river_mesh([0.0, 0.0, 5.0, 2.0, 10.0, 0.0, 4.0, 3.0, 0.0, 0.0, 0.0, 2.0, 5.0, 5.0, 0.0, 2.0])
+    assert position.len() == 12 && bank.len() == 12 && index == [0, 1, 2, 1, 3, 2]
+    // De un lado al otro, un poco más que el ancho.
+    assert (position[2].to_f64() + 2.7).abs() < 1e-6 && (bank[0].to_f64() + 1.35).abs() < 1e-6 && bank[2] == 1.0
+}
+
+test "vuelo: lo que dice la dirección" {
+    let f = Fly.new("?volar=1&semilla=4294967297&mapa=8192&correr=500&calidad=high&hora=0.8&fov=60&limpio=1")
+    assert f.params == amon.worldgen.WorldParams { seed: 1, size: 8192 }
+    assert f.metres == 500.0 && f.quality == amon.nature.Quality.HIGH && f.day == 0.8 && f.fov == 60.0 && f.clean
+    let plain = Fly.new("volar=1&mapa=5000&hora=nada")
+    assert plain.params == amon.worldgen.WorldParams { seed: 7, size: 4096 } && plain.metres == 0.0 && plain.day == 0.42 && !plain.clean
+    assert Fly.wanted("?volar=1") && !Fly.wanted("?seed=1")
+    plain.key("BracketLeft", true)
+    assert (plain.day - 0.41).abs() < 1e-9
+}

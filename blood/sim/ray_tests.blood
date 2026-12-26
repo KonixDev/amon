@@ -1,0 +1,218 @@
+/// Los casos de `shared/test/sim-rays.test.ts`.
+namespace amon.sim
+
+priv const SQRT2: f64 = 1.414_213_562_373_095_1
+
+// Vuelo de la flecha del arco y de la bala de la pistola: los de `game`.
+priv const ARROW: ProjectileDef = ProjectileDef { gravity: 9.81, drag: 0.002, life: 8.0 }
+priv const BULLET: ProjectileDef = ProjectileDef { gravity: 9.81, drag: 0.0018, life: 3.0 }
+
+priv fn cast(mut world: TestWorld, from: (f64, f64, f64), to: (f64, f64, f64)) -> RayHit {
+    let k = Scratch {}
+    let hit = RayHit {}
+    let _any = raycast_world(mut world, ray_between(from.0, from.1, from.2, to.0, to.1, to.2), mut hit, mut k)
+    hit
+}
+
+priv fn ground_bump(x: f64, _z: f64, param: f64) -> Option<f64> { .Some((1.0 - (x - param).abs()).maximum(0.0)) }
+
+test "raycast_world: terreno llano, rampa y lomada angosta" {
+    let flat = test_world(test_flat, 0.0, [])
+    let a = cast(mut flat, (0.0, 3.0, 0.0), (4.0, -3.0, 0.0))
+    assert a.kind == HitKind.TERRAIN && close(a.x, 2.0, 9.0) && close(a.ny, 1.0, 9.0)
+    // Rampa 1:1 hacia -z: un rayo horizontal a 2,5 m la toca en z = -2,5.
+    let rising = test_world(ground_ramp, 1.0, [])
+    let b = cast(mut rising, (0.3, 2.5, 5.0), (0.3, 2.5, -20.0))
+    assert close(b.z, -2.5, 9.0) && close(b.nz, SQRT1_2, 6.0)
+    // Lomada de 1 m de alto en x = 40, con base de 2 m, mirada a 0,9 m.
+    let bump = test_world(ground_bump, 40.0, [])
+    assert close(cast(mut bump, (0.0, 0.9, 0.5), (100.0, 0.9, 0.5)).x, 39.9, 6.0)
+}
+
+test "raycast_world: caja girada 45°, cilindro y tapa, con id y normal" {
+    let turned = test_world(ground_param, -10.0, [test_box(0.0, 1.0, 0.0, 1.0, 1.0, 1.0, PI / 4.0, 77)])
+    let a = cast(mut turned, (0.2, 1.0, 9.0), (0.2, 1.0, -9.0))
+    assert a.kind == HitKind.BOX && a.id == 77
+    // La esquina está en z = √2 y la cara baja 1:1 hacia los costados.
+    assert close(a.z, SQRT2 - 0.2, 6.0) && close(a.nz, SQRT1_2, 6.0) && close(a.nx, SQRT1_2, 6.0)
+    let world = test_world(ground_param, -10.0, [test_cylinder(0.0, 0.0, 0.0, 0.5, 2.0, 42)])
+    let side = cast(mut world, (5.0, 1.0, 0.0), (-5.0, 1.0, 0.0))
+    assert side.kind == HitKind.CYLINDER && side.id == 42 && side.x == 0.5 && side.nx == 1.0
+    let top = cast(mut world, (0.1, 9.0, 0.1), (0.1, -9.0, 0.1))
+    assert close(top.y, 2.0, 9.0) && top.ny == 1.0
+    assert cast(mut world, (5.0, 2.01, 0.0), (-5.0, 2.01, 0.0)).kind == HitKind.NONE
+}
+
+test "raycast_world: gana lo más cercano y no pasa del largo del rayo" {
+    let world = test_world(test_flat, 0.0, [
+        test_box(0.0, 1.0, -30.0, 2.0, 1.0, 0.1, 0.0, 2), test_cylinder(0.0, 0.0, -10.0, 0.3, 5.0, 1),
+        test_box(0.0, 1.0, -50.0, 2.0, 1.0, 0.1, 0.0, 3),
+    ])
+    assert cast(mut world, (0.0, 1.0, 0.0), (0.0, 1.0, -60.0)).id == 1
+    assert cast(mut world, (0.0, 1.0, 0.0), (0.0, 1.0, -9.0)).kind == HitKind.NONE
+    assert close(cast(mut world, (1.0, 1.0, 0.0), (1.0, 1.0, -60.0)).distance, 29.9, 9.0)
+}
+
+/// La zona que toca un rayo horizontal a la altura `y`; 0 = ninguna.
+priv fn zone_at(y: f64, crouching: bool, x: f64) -> u8 {
+    let hit = RayHit {}
+    if raycast_player(PlayerPose { x: 0.0, y: 0.0, z: 0.0, crouching }, 9, ray_between(x, y, 5.0, x, y, -5.0), mut hit) { hit.zone } else { 0 }
+}
+
+test "raycast_player: zonas de parado y agachado" {
+    let head = amon.protocol.HitZone.HEAD
+    let torso = amon.protocol.HitZone.TORSO
+    let legs = amon.protocol.HitZone.LEGS
+    assert zone_at(0.4, false, 0.0) == legs && zone_at(1.2, false, 0.0) == torso
+    assert zone_at(1.65, false, 0.0) == head && zone_at(1.85, false, 0.0) == 0
+    assert zone_at(0.3, true, 0.0) == legs && zone_at(0.8, true, 0.0) == torso
+    assert zone_at(1.1, true, 0.0) == head && zone_at(1.25, true, 0.0) == 0
+    // Al costado de la cabeza no hay nada; al costado del torso, sí.
+    assert zone_at(1.65, false, 0.2) == 0 && zone_at(1.2, false, 0.2) == torso
+}
+
+test "raycast_player: detrás de una pared gana la pared; la mirada apunta a -z" {
+    let world = test_world(test_flat, 0.0, [test_box(0.0, 1.5, 2.0, 2.0, 1.5, 0.1, 0.0, 5)])
+    let k = Scratch {}
+    let hit = RayHit {}
+    let pose = PlayerPose { x: 0.0, y: 0.0, z: 0.0, crouching: false }
+    let ray = ray_from_view(0.0, 1.2, 6.0, 0.0, 0.0, 20.0)
+    assert raycast_world(mut world, ray, mut hit, mut k)
+    assert !raycast_player(pose, 9, ray, mut hit) && hit.id == 5
+    reset_hit(mut hit)
+    assert raycast_player(pose, 9, ray, mut hit) && close(hit.distance, 5.72, 6.0)
+}
+
+/// Caída y tiempo al llegar a 50 m, tirando horizontal.
+priv fn drop_at_50(def: ProjectileDef, speed: f64) -> (f64, f64) {
+    let p = create_projectile(0.0, 0.0, 0.0, 0.0, 0.0, -speed)
+    while p.z > -50.0 && p.age < def.life { step_projectile(mut p, def, TEST_DT) }
+    let t = (p.pz + 50.0) / (p.pz - p.z);
+    (-(p.py + (p.y - p.py) * t), p.age - TEST_DT + t * TEST_DT)
+}
+
+test "proyectiles: a 50 m la flecha cae unos 4,3 m y la bala unos 11 cm" {
+    // Sin rozamiento serían 9,81 · (50/55)² / 2 = 4,05 m y 9,81 · (50/350)² / 2 = 0,100 m.
+    // Con rozamiento k el tiempo es (e^(50k) - 1) / (k · v): 0,956 s y 0,1495 s.
+    let (arrow_drop, arrow_time) = drop_at_50(ARROW, 55.0)
+    assert close(arrow_time, 0.956, 2.0) && (arrow_drop - 4.34).abs() < 0.05
+    let (bullet_drop, bullet_time) = drop_at_50(BULLET, 350.0)
+    assert close(bullet_time, 0.1495, 3.0) && (bullet_drop - 0.107).abs() < 0.004
+}
+
+test "proyectiles: ninguna bala atraviesa una pared de 0,2 m ni a un jugador, arranque donde arranque" {
+    let world = test_world(test_flat, 0.0, [test_box(0.0, 1.5, -30.0, 3.0, 1.5, 0.1, 0.0, 8)])
+    let k = Scratch {}
+    let ray = Ray {}
+    let hit = RayHit {}
+    for i in 0..200 {
+        let p = create_projectile(0.0, 1.5, i.to_f64() * 0.06, 0.0, 0.0, -350.0)
+        let wall: f64 = 0.0
+        let body = false
+        for _step in 0..6 {
+            reset_hit(mut hit)
+            let _any = sweep_projectile(mut p, BULLET, TEST_DT, mut world, mut ray, mut hit, mut k)
+            if raycast_player(PlayerPose { x: 0.0, y: 0.0, z: -15.0, crouching: false }, 3, ray, mut hit) {
+                body = true
+            } else if hit.kind == HitKind.BOX {
+                wall = hit.z
+                break
+            }
+        }
+        assert body && close(wall, -29.9, 6.0)
+    }
+}
+
+test "prisma, rayo: los lados, las tapas, y al costado de la punta no hay nada" {
+    let world = test_world(ground_param, -10.0, [test_prism(10.0, 1.0, 0.0, INNER, 0.5, 0.0, 7)])
+    let front = cast(mut world, (10.0, 1.0, -5.0), (10.0, 1.0, 5.0))
+    assert front.kind == HitKind.BOX && front.id == 7 && close(front.z, -INNER, 9.0) && front.nz == -1.0
+    // Cara inclinada: su normal mira a -x y a +z.
+    let side = cast(mut world, (5.0, 1.0, 0.0), (15.0, 1.0, 0.0))
+    assert close(side.x, 9.0, 9.0) && close(side.nx, -INNER, 9.0) && close(side.nz, 0.5, 9.0)
+    let top = cast(mut world, (10.0, 5.0, 1.0), (10.0, -5.0, 1.0))
+    assert close(top.y, 1.5, 9.0) && top.ny == 1.0
+    assert cast(mut world, (10.0, -5.0, 1.0), (10.0, 5.0, 1.0)).ny == -1.0
+    // Adentro de la caja que lo contiene, afuera del triángulo.
+    assert cast(mut world, (11.0, 1.0, 5.0), (11.0, 1.0, 0.1)).kind == HitKind.NONE
+    assert cast(mut world, (11.2, 5.0, 1.0), (11.2, 0.0, 1.0)).kind == HitKind.NONE
+}
+
+test "prisma, rayo: girado, gira con él; una bala rápida no lo saltea" {
+    // Con un cuarto de vuelta el lado 0 mira a -x.
+    let turned = test_world(ground_param, -10.0, [test_prism(0.0, 1.0, 0.0, INNER, 0.5, PI / 2.0, 7)])
+    assert close(cast(mut turned, (-5.0, 1.0, 0.0), (5.0, 1.0, 0.0)).x, -INNER, 9.0)
+    let world = test_world(ground_param, -10.0, [test_prism(10.0, 1.0, 0.0, INNER, 0.5, 0.0, 7)])
+    let k = Scratch {}
+    let p = create_projectile(10.0, 1.0, -30.0, 0.0, 0.0, 350.0)
+    let ray = Ray {}
+    let hit = RayHit {}
+    let def = ProjectileDef { gravity: 0.0, drag: 0.0, life: 3.0 }
+    for _i in 0..10 {
+        if sweep_projectile(mut p, def, TEST_DT, mut world, mut ray, mut hit, mut k) { break }
+    }
+    assert hit.kind == HitKind.BOX && close(hit.z, -INNER, 6.0)
+}
+
+test "prop_collider: tronco fino, roca baja, arbusto sin choque" {
+    assert prop_collider(amon.worldgen.PropKind.PINE_A, 0.5) == .Some(PropShape { radius: 0.12, height: 7.0 })
+    let .Some(rock) = prop_collider(amon.worldgen.PropKind.ROCK_LARGE, 1.0) else {
+        assert false
+        return
+    }
+    assert rock.height < rock.radius * 2.0
+    assert prop_collider(amon.worldgen.PropKind.BUSH, 1.0) == .None && prop_collider(255, 1.0) == .None
+}
+
+test "prop_collider_at: la cara de arriba queda a la altura del objeto sobre el suelo" {
+    let props = amon.worldgen.Props { kind: [amon.worldgen.PropKind.ROCK_MEDIUM], x: [5.0], y: [10.0], z: [-3.0], yaw: [0.0], scale: [1.0] }
+    let .Some(c) = prop_collider_at(props, 0, 4321) else {
+        assert false
+        return
+    }
+    assert c.kind == ColliderKind.CYLINDER && c.id == 4321
+    assert close(c.y + c.height, 11.0, 5.0) && close(c.y, 8.95, 5.0)
+    assert prop_collider_at(props, 1, 4321) == .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cast_many(mut world: TestWorld, mut k: Scratch, count: u64) -> u64 {
+    let hits: u64 = 0
+    let hit = RayHit {}
+    for i in 0..count {
+        reset_hit(mut hit)
+        if raycast_world(mut world, ray_from_view(0.0, 3.0, 0.0, i.to_f64() * 0.1, -0.1, 60.0), mut hit, mut k) { hits += 1 }
+    }
+    hits
+}
+
+test "raycast_world no asigna memoria una vez calentado" {
+    let world = test_crowded()
+    let k = Scratch {}
+    let _warm = cast(mut world, (0.0, 1.0, 0.0), (1.0, 1.0, 0.0))
+    let hit = RayHit {}
+    let _any = raycast_world(mut world, ray_between(0.0, 1.0, 0.0, 9.0, 1.0, 0.0), mut hit, mut k)
+    assert cast_many(mut world, mut k, 100) == 100
+}
+
+test "rayos raros terminan y no frenan el programa" {
+    let world = mixed_world()
+    let k = Scratch {}
+    let odd: [f64; 8] = [std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.MAX, 1e300, -3e38, 1e17, 5e-324]
+    for v in odd {
+        let hit = RayHit {}
+        let _a = raycast_world(mut world, Ray { oy: 9.0, max: v }, mut hit, mut k)
+        reset_hit(mut hit)
+        let _b = raycast_world(mut world, Ray { ox: v, oy: 9.0, max: 50.0 }, mut hit, mut k)
+        reset_hit(mut hit)
+        let _c = raycast_world(mut world, ray_from_view(0.0, 9.0, 0.0, v, v, 50.0), mut hit, mut k)
+        reset_hit(mut hit)
+        let _d = raycast_world(mut world, Ray { ox: v, oy: v, oz: v, dx: v, dy: v, dz: v, max: 50.0 }, mut hit, mut k)
+        let p = create_projectile(0.0, v, 0.0, v, v, 1.0)
+        let ray = Ray {}
+        reset_hit(mut hit)
+        let _e = sweep_projectile(mut p, BULLET, TEST_DT, mut world, mut ray, mut hit, mut k)
+        let _f = raycast_player(PlayerPose { x: v, y: 0.0, z: v, crouching: false }, 1, ray, mut hit)
+    }
+    assert k.near.len() == 3
+}

@@ -1,0 +1,845 @@
+/// Una partida: une red, predicción, dibujo, sonido e interfaz. No toca el puente: lo que hay que pedirle queda en
+/// `conn.out`, `sounds.queue`, `lock` y `load`, y lo hace `app.blood`. Espejo de `client/src/game/session.ts`.
+namespace amon.client
+
+const FOV: f64 = 75.0
+const FOV_AIM: f64 = 52.0
+/// Más atraso que esto en un cuadro (pestaña escondida) no se recupera: el servidor igual lo descartaría.
+const MAX_CATCH_UP: f64 = 0.2
+const BUILD_COOLDOWN_MS: f64 = 300.0
+const TURN_STEP: f64 = std.f64.PI / 4.0
+/// Los demás que dejaron de venir en los estados se esconden.
+const STALE_MS: f64 = 1500.0
+/// Cada cuánto se busca una mesa de trabajo cerca, con el panel abierto.
+const WORKBENCH_MS: f64 = 250.0
+/// Metros hasta donde se siente la sacudida de una explosión.
+const EXPLOSION_SHAKE_RANGE: f64 = 40.0
+/// Margen dentro de `RADIUS_BUILDINGS` para no confundir un explosivo que entra por cercanía con uno recién puesto.
+const FRESH_EDGE_MARGIN: f64 = 32.0
+/// Ventana tras reconectar o reaparecer en la que `BuildAdd` trae piezas que ya existían.
+const SCENERY_SYNC_MS: f64 = 1000.0
+/// Los perdigones pegan todos juntos: suena uno.
+const SAME_HIT_MS: f64 = 40.0
+const LONG_AGO: f64 = -1e12
+/// Las que ofrece el plano, en orden.
+const PLAN_ORDER: [u8; 11] = [1, 3, 2, 4, 5, 6, 7, 8, 9, 10, 11]
+
+pub struct Remote {
+    pub id: u32
+    pub name: str = ""
+    pub buffer: PoseBuffer = PoseBuffer {}
+    pub pose: amon.entities.PlayerView = amon.entities.PlayerView { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, flags: 0, item: 0 }
+    pub seen: bool = false
+    pub walked: f64 = 0.0
+}
+@derive(Copy, Eq)
+pub struct GroundBag { pub id: u32, pub at: amon.protocol.Vec3 }
+/// Pieza sobre la que se está manteniendo la E.
+@derive(Copy)
+priv struct Lift { id: u32, at: f64, lock: bool }
+/// ms de `Host.now`; -1 = todavía no pasó.
+@derive(Copy, Eq)
+pub struct Marks { pub enter: f64 = 0.0, pub world: f64 = -1.0, pub sector: f64 = -1.0, pub playable: f64 = -1.0 }
+@derive(Eq)
+pub struct LastDeath { pub killer_id: u32, pub killer_name: str, pub item: u8, pub distance: f64 }
+
+pub struct Game {
+    pub ui: amon.ui.UiState = amon.ui.UiState.new()
+    pub conn: Connection = Connection {}
+    pub controls: Controls = Controls {}
+    pub predictor: Predictor = Predictor {}
+    pub scene: Scene = Scene {}
+    /// Ninguna o una, como `scene.world.views`: hasta el primer `Welcome` no hay dibujo.
+    pub entities: Vec<amon.entities.Entities> = []
+    pub sounds: Sounds = Sounds {}
+    pub stash: Stash = Stash {}
+    pub fuses: FuseTracker = FuseTracker {}
+    pub projectiles: Projectiles = Projectiles {}
+    pub fire: amon.game.FireState = amon.game.FireState { slot: 0, item: 0, ready_at: 0.0 }
+    pub remotes: Vec<Remote> = []
+    pub bags: Vec<GroundBag> = []
+    pub resources: Map<u32, u8> = Map.new()
+    pub marks: Marks = Marks {}
+    pub last_death: Option<LastDeath> = .None
+    pub preview: Option<Preview> = .None
+    pub player_id: u32 = 0
+    /// Hay partida (cargando o jugando); se puede jugar; hay que levantar el mundo; el que hay ya cargó.
+    pub active: bool = false
+    pub running: bool = false
+    pub load: bool = false
+    pub ready: bool = false
+    pub load_started: f64 = 0.0
+    pub params: Option<amon.worldgen.WorldParams> = .None
+    /// Tomar (`true`) o soltar el mouse.
+    pub lock: Option<bool> = .None
+    /// La persona pidió menos movimiento.
+    pub calm: bool = false
+    pub dead: bool = false
+    priv saw_dead: bool = false
+    priv scratch: amon.sim.Scratch = amon.sim.Scratch {}
+    priv selected_at: f64 = LONG_AGO
+    priv shot_id: u32 = 1
+    /// Hora del último estado, sin la vuelta del u32: uno más viejo no puede matar ni revivir a nadie.
+    priv state_time: f64 = 0.0
+    priv last: f64 = 0.0
+    priv accumulator: f64 = 0.0
+    priv fov: f64 = FOV
+    /// El campo de visión de Opciones; apuntando se achica en la misma proporción.
+    pub fov_chosen: f64 = FOV
+    priv body: Body = Body {}
+    priv was_grounded: bool = true
+    /// Velocidad de caída del último paso en el aire.
+    priv falling: f64 = 0.0
+    priv turn: f64 = 0.0
+    /// Hora del día que vino en el saludo, hasta que haya mundo.
+    priv day: f64 = 0.0
+    priv built_at: f64 = LONG_AGO
+    priv scenery_until: f64 = 0.0
+    priv lift: Option<Lift> = .None
+    priv workbench_at: f64 = LONG_AGO
+    /// Cuándo sonó por última vez cada golpe.
+    priv heard: Vec<f64> = Vec.filled(SOUND_COUNT, LONG_AGO)
+    priv last_yaw: f64 = 0.0
+    priv last_pitch: f64 = 0.0
+    priv busy_until: f64 = 0.0
+    priv keys: u32 = 0
+    priv random: amon.game.Random = amon.game.Random { state: 1 }
+    // Memoria que se reutiliza en cada cuadro.
+    priv beeps: Vec<amon.protocol.Vec3> = []
+    priv lights: Vec<amon.entities.FuseLight> = []
+    priv drawn: Vec<DrawnProjectile> = []
+    priv falls: Vec<amon.nature.FallEvent> = []
+    priv taps: Vec<amon.gfx.Vec3> = []
+}
+
+/// Un número que no se repite hasta los 2^28, para las animaciones de la interfaz.
+priv fn next_key(mut g: Game) -> u32 {
+    g.keys = if g.keys >= 268_435_455 { 1 } else { g.keys + 1 }
+    g.keys
+}
+
+/// Otra partida. Lo dibujado y lo que muestra la entrada se conservan: si es el mismo mundo no se vuelve a cargar.
+pub fn Game.enter(mut g: Game, url: str, move credentials: Credentials, seed: u32, now: f64) {
+    let ui = std.mem.replace(mut g.ui, amon.ui.UiState.new())
+    let fresh = Game { calm: g.calm, marks: Marks { enter: now }, random: amon.game.Random { state: seed } }
+    fresh.conn = Connection.new(url, move credentials, g.conn.last_id())
+    fresh.sounds = std.mem.replace(mut g.sounds, Sounds {})
+    fresh.scene.world.views = std.mem.replace(mut g.scene.world.views, [])
+    fresh.entities = std.mem.replace(mut g.entities, [])
+    fresh.params = g.params
+    fresh.ready = g.ready
+    fresh.scene.world.side = g.scene.world.side
+    fresh.resources = std.mem.replace(mut g.resources, Map.new())
+    fresh.ui.scripted = ui.scripted
+    fresh.ui.locked = ui.locked
+    fresh.ui.piece = amon.protocol.PieceKind.FOUNDATION
+    fresh.ui.screen = .Loading
+    fresh.active = true
+    fresh.conn.connect(now)
+    g = move fresh
+}
+
+/// Se terminó: vuelve a la entrada con el motivo.
+pub fn Game.end(mut g: Game, move error: Option<amon.ui.EntryError>) {
+    if !g.active { return }
+    g.active = false
+    g.running = false
+    g.load = false
+    g.conn.close()
+    g.controls.release()
+    g.lock = .Some(false)
+    g.ui.screen = .Entry
+    g.ui.error = move error
+    g.ui.retry = 0
+    g.ui.locked = false
+    g.ui.panel = .None
+    g.ui.code = .None
+    g.ui.target = .None
+    g.ui.lifting = false
+    g.ui.hammer_target = .None
+    g.ui.menu_piece = .None
+    g.ui.death = .None
+}
+
+pub fn Game.net_event(mut g: Game, e: NetEvent, now: f64) {
+    match e {
+        .Message { message } => { if message is .Welcome { .. } { g.welcome(message, now) } else { g.receive(message, now) } }
+        .Rejected { code, detail } => { g.end(.Some(.Reject { code, detail: detail.clone() })) }
+        .Retrying { attempt } => { g.ui.retry = attempt }
+        .Failed => { g.end(.Some(.Offline)) }
+    }
+}
+
+// ——— Entrada ———
+
+pub fn Game.welcome(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
+    let .Welcome { player_id, seed, size, time, day_time, pos, yaw, .. } = m else { return }
+    g.player_id = player_id
+    // Un lugar imposible: se espera al primer estado, sin suelo.
+    let at = if is_near_world(pos) { pos } else { amon.protocol.Vec3 {} }
+    g.predictor.reset(at.x, at.y, at.z)
+    g.shot_id = 1
+    g.dead = false
+    g.saw_dead = false
+    g.state_time = time.to_f64()
+    g.selected_at = LONG_AGO
+    g.remotes.clear()
+    g.bags.clear()
+    g.scene.clear_pieces()
+    g.stash.reset(mut g.ui.stash)
+    g.ui.claim = amon.ui.ClaimInfo {}
+    g.fuses.clear()
+    g.lift = .None
+    g.preview = .None
+    g.projectiles.clear()
+    g.projectiles.removed.clear()
+    for e in mut g.entities { e.clear() }
+    // El servidor vuelve a mandar lo talado; lo que creció mientras tanto no, así que arranca entero.
+    for i in 0..g.scene.world.views.len() { for id in g.resources.keys_view() { g.scene.world.views[i].set_resource(id, 255) } }
+    g.resources.clear()
+    g.scenery_until = now + SCENERY_SYNC_MS
+    if g.ui.panel == .Hammer || g.ui.panel == .Lock || g.ui.panel == .Code { g.close_panel(false) }
+    g.ui.retry = 0
+    g.ui.death = .None
+    g.ui.target = .None
+    g.ui.lifting = false
+    g.ui.hammer_target = .None
+    g.ui.menu_piece = .None
+    g.ui.code = .None
+    g.ui.build = .None
+    for v in mut g.scene.world.views { v.set_day(day_time) }
+    let params = amon.worldgen.WorldParams { seed, size: size.to_u32() }
+    let same = if g.params is .Some(p) { p.seed == params.seed && p.size == params.size } else { false }
+    if same && (g.running || g.load || !g.ready) && !g.scene.world.views.is_empty() { return }
+    g.controls.look(yaw, 0.0)
+    if same && g.ready {
+        // El mismo mundo después de pasar por la entrada: ya está dibujado.
+        g.start_playing(now)
+        return
+    }
+    // Primera vez, u otro mundo en la misma dirección.
+    g.running = false
+    g.ready = false
+    g.params = .Some(params)
+    g.scene.world.side = params.size.to_f64()
+    g.ui.screen = .Loading
+    g.ui.step = .World
+    g.ui.fraction = 0.0
+    g.load = true
+    g.day = day_time
+}
+
+/// El mundo empezó a levantarse: se le pasa lo que llegó hasta ahora.
+pub fn Game.loading_started(mut g: Game, move view: amon.world.WorldView, move entities: amon.entities.Entities, now: f64) {
+    g.load = false
+    g.load_started = now
+    let s = g.predictor.state
+    view.set_day(g.day)
+    view.set_camera(s.x, s.y + amon.sim.EYE_HEIGHT, s.z, g.controls.yaw, 0.0, g.fov_chosen)
+    g.resources.for_each { id, hp => view.set_resource(id, hp) }
+    let pieces: Vec<amon.protocol.BuildPiece> = []
+    g.scene.world.all_pieces(mut pieces)
+    for p in pieces {
+        entities.set_piece(p)
+        clear_grass(mut view, p)
+    }
+    for bag in g.bags { entities.set_bag(bag.id, bag.at.x, bag.at.y, bag.at.z) }
+    g.scene.world.views = [move view]
+    g.entities = [move entities]
+}
+
+/// Un cuadro de la carga.
+pub fn Game.loaded(mut g: Game, step: amon.world.LoadStep, fraction: f64, now: f64) {
+    g.ui.step = match step {
+        .World => .World
+        .Assets => .Assets
+        .Terrain => .Terrain
+        .Shaders => .Shaders
+        .Ready => .Ready
+    }
+    g.ui.fraction = fraction
+    if step != .Ready || g.scene.world.views.is_empty() { return }
+    let stats = g.scene.world.views[0].stats()
+    if stats.mark_world >= 0.0 { g.marks.world = g.load_started + stats.mark_world }
+    if stats.mark_sector >= 0.0 { g.marks.sector = g.load_started + stats.mark_sector }
+    g.start_playing(now)
+}
+
+pub fn Game.start_playing(mut g: Game, now: f64) {
+    g.ready = true
+    g.running = true
+    g.marks.playable = now
+    g.ui.screen = .Game
+    g.last = now
+    g.accumulator = 0.0
+}
+
+// ——— Acciones ———
+
+/// Falso si no hay conexión: el mensaje se pierde.
+pub fn Game.send(mut g: Game, m: amon.protocol.ClientMessage) -> bool { g.conn.send(m) }
+
+pub fn Game.use_piece(mut g: Game, piece_id: u32, action: u8, code: str) {
+    if g.conn.send(.Use { piece_id, action, code: code.clone() }) { g.stash.used(piece_id, action) }
+}
+
+pub fn Game.act(mut g: Game, action: Action, now: f64) {
+    if action is .Escape {
+        g.close_panel(false)
+        return
+    }
+    if !g.running || g.dead { return }
+    let panel = g.ui.panel
+    match action {
+        .Inventory => { if panel == .Inventory { g.close_panel(true) } else if panel == .None { g.open_panel(.Inventory, now) } }
+        .Chat => { g.open_panel(.Chat, now) }
+        .Slot(slot) => { g.select(slot, now) }
+        .Wheel(forward) => {
+            if g.fire.item == amon.protocol.ItemId.BUILDING_PLAN { g.next_piece() }
+            else { g.select((g.fire.slot + (if forward { 1 } else { 5 })) % 6, now) }
+        }
+        .Piece => {
+            if panel == .Plan || panel == .Hammer { g.close_panel(true) }
+            else if panel != .None { return }
+            else if g.fire.item == amon.protocol.ItemId.BUILDING_PLAN { g.open_panel(.Plan, now) }
+            else if g.fire.item == amon.protocol.ItemId.HAMMER && g.ui.hammer_target.is_some() {
+                let piece = g.ui.hammer_target
+                g.open_panel(.Hammer, now)
+                g.ui.menu_piece = piece
+            }
+        }
+        .Rotate => { g.turn = (g.turn + TURN_STEP).rem_euclid(std.f64.TAU) }
+        .Reload => { g.reload(now) }
+        .Interact => { g.press_use(now) }
+        .InteractEnd => {
+            if g.lift is .Some(lift) && g.ui.target is .Some(target) && lift.id == target.id { g.interact(now) }
+            g.drop_lift()
+        }
+        .Escape => {}
+    }
+}
+
+pub fn Game.open_panel(mut g: Game, panel: amon.ui.Panel, now: f64) {
+    g.controls.pause(true)
+    g.drop_lift()
+    g.ui.panel = panel
+    g.ui.code = .None
+    g.ui.menu_piece = .None
+    if panel == .Inventory { g.find_workbench(now, true) }
+    g.lock = .Some(false)
+}
+
+/// `resume` vuelve a tomar el mouse: solo sirve desde una tecla o un clic.
+pub fn Game.close_panel(mut g: Game, resume: bool) {
+    if g.ui.panel == .None { return }
+    g.close_stash()
+    g.ui.panel = .None
+    g.ui.code = .None
+    g.ui.menu_piece = .None
+    g.controls.pause(false)
+    if resume { g.resume() }
+}
+
+pub fn Game.close_stash(mut g: Game) {
+    if g.stash.close(mut g.ui.stash) && g.conn.send(.CloseContainer) { g.stash.closed() }
+}
+
+pub fn Game.resume(mut g: Game) { if g.running && !g.ui.scripted { g.lock = .Some(true) } }
+
+pub fn Game.select(mut g: Game, slot: u8, now: f64) {
+    if g.dead || slot > 5 { return }
+    if slot == g.fire.slot && amon.game.slot_at(g.ui.inventory, slot).item == g.fire.item { return }
+    if !g.conn.send(.SelectSlot { slot }) { return }
+    g.selected_at = now
+    amon.game.select_slot(mut g.fire, g.ui.inventory, slot, now)
+    g.ui.selected = slot
+    g.ui.busy = .None
+}
+
+pub fn Game.next_piece(mut g: Game) {
+    let at: u64 = 0
+    for i in 0u64..11 { if PLAN_ORDER[i] == g.ui.piece { at = i } }
+    g.ui.piece = PLAN_ORDER[(at + 1) % 11]
+}
+
+pub fn Game.set_piece(mut g: Game, piece: u8) { if amon.protocol.PieceKind.known(piece) { g.ui.piece = piece } }
+
+pub fn Game.reload(mut g: Game, now: f64) {
+    if !g.conn.online() { return }
+    let before = g.fire.reload_at
+    if amon.game.start_reload(mut g.fire, mut g.ui.inventory, now) == amon.protocol.ActionCode.OK { let _ = g.conn.send(.Reload) }
+    g.after_fire(before, now)
+}
+
+/// Lo que se puede levantar o tiene cerradura espera a ver si se mantiene; lo demás se usa al apretar.
+pub fn Game.press_use(mut g: Game, now: f64) {
+    if g.ui.target is .Some(target) && (target.pick_up || target.lock_menu) {
+        g.lift = .Some(Lift { id: target.id, at: now, lock: target.lock_menu })
+        g.ui.lifting = true
+        return
+    }
+    g.interact(now)
+}
+
+pub fn Game.drop_lift(mut g: Game) {
+    g.lift = .None
+    g.ui.lifting = false
+}
+
+/// Un toque de E: la pieza que se mira o, si no, la bolsa más cercana.
+pub fn Game.interact(mut g: Game, now: f64) {
+    if g.ui.target is .Some(target) && target.tap is .Some(tap) {
+        if tap.action() is .Some(action) { g.use_piece(target.id, action, "") } else { g.open_panel(.Inventory, now) }
+        return
+    }
+    if g.nearest_bag() is .Some(id) { let _ = g.conn.send(.Interact { entity_id: id }) }
+}
+
+/// Abre la pantalla del código de una cerradura.
+pub fn Game.ask_code(mut g: Game, piece_id: u32, set: bool, now: f64) {
+    let panel = g.ui.panel
+    if g.dead || (panel != .None && panel != .Inventory && panel != .Lock) { return }
+    if panel == .Inventory { g.close_stash() }
+    g.open_panel(.Code, now)
+    g.ui.code = .Some(amon.ui.CodeAsk { piece_id, set })
+}
+
+pub fn Game.send_code(mut g: Game, code: str) {
+    if g.ui.code is .Some(ask) {
+        g.use_piece(ask.piece_id, if ask.set { amon.protocol.UseAction.SET_CODE } else { amon.protocol.UseAction.ENTER_CODE }, code)
+    }
+    g.close_panel(true)
+}
+
+pub fn Game.find_workbench(mut g: Game, now: f64, force: bool) {
+    if !force && now - g.workbench_at < WORKBENCH_MS { return }
+    g.workbench_at = now
+    let s = g.predictor.state
+    g.ui.stash.workbench = nearby_workbench(mut g.scene.world, amon.protocol.Vec3 { x: s.x, y: s.y, z: s.z }, amon.sim.eye_height(s.crouching), mut g.scratch)
+}
+
+pub fn Game.chat(mut g: Game, text: str) {
+    let clean = text.trim()
+    // El tope cuenta unidades UTF-16: se saca de a una letra.
+    while amon.protocol.utf16_len(clean) > amon.protocol.MAX_CHAT { clean = clean[..clean.floor_char_boundary(clean.len() - 1)].clone() }
+    if !clean.is_empty() { let _ = g.conn.send(.Chat { text: clean }) }
+}
+
+pub fn Game.respawn(mut g: Game) {
+    if !g.dead { return }
+    let _ = g.conn.send(.Respawn)
+    g.resume()
+}
+pub fn Game.respawn_at(mut g: Game, piece_id: u32) {
+    if !g.dead { return }
+    let _ = g.conn.send(.RespawnAt { piece_id })
+    g.resume()
+}
+
+/// Muestra la recarga si la máquina de disparo empezó o terminó una; `before` = `reload_at` de antes.
+pub fn Game.after_fire(mut g: Game, before: Option<f64>, now: f64) {
+    if g.fire.reload_at == before { return }
+    let .Some(at) = g.fire.reload_at else {
+        if g.ui.busy is .Some(busy) && busy.item == amon.protocol.ItemId.NONE { g.ui.busy = .None }
+        return
+    }
+    let ms = std.f64.max(at - now, 0.0)
+    for e in mut g.entities { e.reload(ms / 1000.0) }
+    g.sounds.play(Sound.RELOAD, .None, 1.0)
+    let key = next_key(mut g)
+    g.ui.busy = .Some(amon.ui.Busy { key, ms })
+    g.busy_until = std.f64.INFINITY
+}
+
+pub fn Game.nearest_bag(g: Game) -> Option<u32> {
+    let s = g.predictor.state
+    let (sin, cos) = g.controls.yaw.sin_cos()
+    let best: Option<u32> = .None
+    let nearest = amon.game.INTERACT_RANGE
+    for bag in g.bags {
+        let dx = bag.at.x - s.x
+        let dy = bag.at.y - s.y
+        let dz = bag.at.z - s.z
+        let distance = (dx * dx + dy * dy + dz * dz).sqrt()
+        if !(distance < nearest) { continue }
+        // Hacia donde se mira, o pegada a los pies.
+        if distance > 1.0 && -sin * dx - cos * dz < distance * 0.3 { continue }
+        nearest = distance
+        best = .Some(bag.id)
+    }
+    best
+}
+
+/// Hora del servidor que se está viendo: con esto se rebobina.
+pub fn Game.view_time(mut g: Game, now: f64) -> u32 {
+    std.f64.max(whole_of(g.conn.clock.now(now) - amon.config.INTERP_DELAY_MS), 0.0).to_u64().to_u32()
+}
+
+/// La pieza que se pone con lo que hay en la mano.
+pub fn Game.held_piece(g: Game) -> Option<u8> {
+    if g.fire.item == amon.protocol.ItemId.BUILDING_PLAN { .Some(g.ui.piece) } else { amon.game.places(g.fire.item) }
+}
+
+pub fn Game.show_notice(mut g: Game, code: u8, move text: str, now: f64, ms: f64) {
+    let key = next_key(mut g)
+    g.ui.notice = .Some(amon.ui.Notice { key, until: now + ms, code, text })
+}
+
+/// Pone lo que muestra la vista previa.
+pub fn Game.place(mut g: Game, now: f64) {
+    let .Some(preview) = g.preview else { return }
+    g.built_at = now
+    let code = preview.result.code
+    // La zona ajena del cliente mira dónde está parado el jugador, no el punto de colocación: en el borde el servidor
+    // puede aceptarlo, así que se manda y se lee su respuesta.
+    if code == amon.protocol.ActionCode.OK || code == amon.protocol.ActionCode.NOT_AUTHORIZED {
+        let r = preview.request
+        let _ = g.conn.send(.Build { piece: r.piece, target_id: r.target_id, socket: r.socket, pos: r.pos, yaw: r.yaw })
+    } else {
+        g.sounds.play(Sound.EMPTY, .None, 1.0)
+        g.show_notice(code, amon.ui.code_text(code), now, 2000.0)
+    }
+}
+
+priv fn shot_sound(item: u8) -> u8 {
+    if !amon.game.is_firearm(item) { return Sound.BOW }
+    if item == amon.protocol.ItemId.BOLT_RIFLE { return Sound.RIFLE }
+    if item == amon.protocol.ItemId.SHOTGUN || item == amon.protocol.ItemId.PIPE_PISTOL { Sound.SHOTGUN } else { Sound.PISTOL }
+}
+
+pub fn Game.use_held(mut g: Game, now: f64, clicked: bool) {
+    let item = g.fire.item
+    if g.held_piece().is_some() {
+        if clicked && now - g.built_at >= BUILD_COOLDOWN_MS { g.place(now) }
+        return
+    }
+    if item == amon.protocol.ItemId.HAMMER {
+        if !clicked { return }
+        let .Some(target) = g.ui.hammer_target else { return }
+        if target.hp.to_u32() >= amon.game.piece_max_hp(target.piece, target.tier) {
+            g.sounds.play(Sound.EMPTY, .None, 1.0)
+            g.show_notice(amon.protocol.ActionCode.INVALID, amon.ui.HammerText.reason(.Full), now, 2000.0)
+            return
+        }
+        let _ = g.conn.send(.Repair { piece_id: target.id })
+        return
+    }
+    if amon.game.heal_of(item) is .Some(heal) {
+        if !clicked || g.ui.busy.is_some() || !g.conn.send(.UseItem { slot: g.fire.slot }) { return }
+        let key = next_key(mut g)
+        g.ui.busy = .Some(amon.ui.Busy { key, ms: heal.use_ms, item })
+        g.busy_until = now + heal.use_ms
+        for e in mut g.entities { e.reload(heal.use_ms / 1000.0) }
+        return
+    }
+    let .Some(weapon) = amon.game.weapon_of(item) else { return }
+    if weapon.ranged { g.shoot(weapon, now, clicked) } else { g.swing(now) }
+}
+
+pub fn Game.swing(mut g: Game, now: f64) {
+    let before = g.fire.reload_at
+    let code = amon.game.try_swing(mut g.fire, mut g.ui.inventory, now, 0.0)
+    g.after_fire(before, now)
+    if code != amon.protocol.ActionCode.OK { return }
+    let time = g.view_time(now)
+    let _ = g.conn.send(.Swing { yaw: g.controls.yaw, pitch: g.controls.pitch, time })
+    for e in mut g.entities { e.swing() }
+    g.sounds.play(Sound.SWING, .None, 1.0)
+}
+
+pub fn Game.shoot(mut g: Game, weapon: amon.game.WeaponDef, now: f64, clicked: bool) {
+    if !clicked && !weapon.automatic { return }
+    // La automática tira en el paso más cercano a su hora: si no, los pasos de 33 ms le comen cadencia.
+    let before = g.fire.reload_at
+    let code = amon.game.try_fire(mut g.fire, mut g.ui.inventory, now, if weapon.automatic { STEP * 500.0 } else { 0.0 })
+    g.after_fire(before, now)
+    if code == amon.protocol.ActionCode.NO_AMMO {
+        if clicked { g.sounds.play(Sound.EMPTY, .None, 1.0) }
+        g.reload(now)
+        return
+    }
+    if code != amon.protocol.ActionCode.OK { return }
+    let s = g.predictor.state
+    let yaw = g.controls.yaw
+    let pitch = g.controls.pitch
+    let origin = amon.protocol.Vec3 { x: s.x, y: s.y + amon.sim.eye_height(s.crouching), z: s.z }
+    let flat = pitch.cos()
+    let dir = amon.protocol.Vec3 { x: -yaw.sin() * flat, y: pitch.sin(), z: -yaw.cos() * flat }
+    let shot_id = g.shot_id
+    let time = g.view_time(now)
+    if !g.conn.send(.Fire { shot_id, origin, dir, time }) { return }
+    g.shot_id = g.shot_id.wrapping_add(1)
+    let side = if g.ui.aiming { 0.02 } else { 0.17 }
+    let hand = amon.protocol.Vec3 { x: yaw.cos() * side, y: -0.12, z: -yaw.sin() * side }
+    let spread = if g.ui.aiming { weapon.spread_aim } else { weapon.spread_hip }
+    for pellet in 0..weapon.pellets {
+        g.projectiles.shoot(weapon.item, origin, amon.game.apply_spread(dir, spread, shot_id, pellet), hand, now)
+    }
+    let patch = ground_patch(mut g.scene.world, s.x, s.z)
+    // Sobre un piso construido, el casquillo cae en el piso.
+    if s.grounded && s.y > patch.y + 0.12 { patch = amon.entities.Patch { y: s.y, gx: 0.0, gz: 0.0, ..patch } }
+    for e in mut g.entities {
+        e.set_patch(patch)
+        e.shoot()
+    }
+    g.sounds.play(shot_sound(weapon.item), .None, 1.0)
+    let kick = (g.random.next() * 2.0 - 1.0) * weapon.recoil_yaw
+    // Además de lo que corre la puntería, la cabeza acusa el golpe y vuelve sola.
+    g.body.recoil(std.f64.min(weapon.recoil_pitch * 9.0, 0.5), if kick < 0.0 { -1.0 } else { 1.0 })
+    g.controls.look(yaw + kick, pitch + weapon.recoil_pitch)
+}
+
+// ——— Pasos y cuadros ———
+
+priv fn stride_of(speed: f64) -> f64 { if speed > 4.0 { 2.1 } else { 1.45 } }
+
+pub fn Game.step(mut g: Game, now: f64) {
+    g.projectiles.step(STEP, mut g.scene.world, now, mut g.scratch)
+    if g.dead || !g.conn.online() {
+        let _ = g.controls.take_click()
+        return
+    }
+    let buttons = g.controls.buttons(now)
+    g.falling = if g.predictor.state.grounded { 0.0 } else { std.f64.max(-g.predictor.state.vy, 0.0) }
+    let sent = g.predictor.step(buttons, g.controls.yaw, g.controls.pitch, mut g.scene.world, mut g.scratch)
+    if sent is .Some(input) { let _ = g.conn.send(.Input { seq: input.seq, buttons: input.buttons, yaw: input.yaw, pitch: input.pitch }) }
+    g.ui.aiming = buttons & amon.protocol.Button.AIM != 0
+    let before = g.fire.reload_at
+    let _ = amon.game.tick_fire(mut g.fire, mut g.ui.inventory, now)
+    g.after_fire(before, now)
+    let clicked = g.controls.take_click()
+    if clicked || g.controls.using { g.use_held(now, clicked) }
+    let s = g.predictor.state
+    if !g.was_grounded && s.grounded { g.land(g.falling) }
+    g.was_grounded = s.grounded
+    let eye = Aim { x: s.x, y: s.y + amon.sim.eye_height(s.crouching), z: s.z, yaw: g.controls.yaw, pitch: g.controls.pitch }
+    g.update_preview(eye)
+    g.update_target(eye, now)
+    if g.ui.panel == .Inventory { g.find_workbench(now, false) }
+}
+
+/// Los pies vuelven al suelo a `speed` m/s.
+priv fn Game.land(mut g: Game, speed: f64) {
+    if speed < 1.0 { return }
+    g.body.land(speed)
+    for e in mut g.entities { e.land(speed) }
+    g.sounds.play(Sound.STEP, .None, std.f64.min(0.9 + speed * 0.14, 2.6))
+    if speed > 9.0 { g.sounds.play(Sound.DIRT, .None, 0.9) }
+    g.kick_up(std.f64.min(speed / 7.0, 1.6), false)
+}
+
+/// Lo que levantan los pies: agua si hay, si no tierra.
+priv fn Game.kick_up(mut g: Game, power: f64, stepping: bool) {
+    let s = g.predictor.state
+    let patch = ground_patch(mut g.scene.world, s.x, s.z)
+    let wet = patch.water > s.y + 0.02
+    if wet { g.sounds.play(Sound.SPLASH, .None, std.f64.min(0.35 + power * 0.5, 1.2)) }
+    // Sobre un piso construido no hay tierra que levantar.
+    if !wet && s.y > patch.y + 0.12 { return }
+    let ahead = if stepping { 0.35 } else { 0.0 }
+    let (sin, cos) = g.controls.yaw.sin_cos()
+    let foot = if stepping { if g.body.phase < 0.5 { 0.12 } else { -0.12 } } else { 0.0 }
+    let at = amon.gfx.vec3(s.x - sin * ahead + cos * foot, if wet { patch.water } else { s.y }, s.z - cos * ahead - sin * foot)
+    for e in mut g.entities { e.footfall(patch, at, amon.gfx.vec3(s.vx, 0.0, s.vz), power, wet) }
+}
+
+/// Lo que cayó o rebotó en el último cuadro: ruido, polvo y temblor.
+pub fn Game.hear_falls(mut g: Game) {
+    g.falls.clear()
+    for v in mut g.scene.world.views { v.take_falls(mut g.falls) }
+    let s = g.predictor.state
+    for i in 0..g.falls.len() {
+        let f = g.falls[i]
+        let at = amon.protocol.Vec3 { x: f.at.x, y: f.at.y, z: f.at.z }
+        if f.kind == amon.nature.FallKind.CREAK {
+            g.sounds.play(Sound.CREAK, .Some(at), 1.0)
+        } else if f.kind == amon.nature.FallKind.DOWN {
+            let middle = f.at.lerp(f.tip, 0.55)
+            g.sounds.play(Sound.TREE_FALL, .Some(amon.protocol.Vec3 { x: middle.x, y: middle.y, z: middle.z }), 1.0)
+            for e in mut g.entities { e.tree_down(f.at, f.tip, f.power) }
+            let away = (middle.x - s.x).hypot(middle.z - s.z)
+            if away < 30.0 { g.body.jolt((1.0 - away / 30.0) * 0.45, 0.6) }
+        } else {
+            g.sounds.play(Sound.CRUMBLE, .Some(at), 1.0)
+            let patch = ground_patch(mut g.scene.world, f.at.x, f.at.z)
+            for e in mut g.entities { e.rock_split(patch, f.at, f.power) }
+        }
+    }
+    g.taps.clear()
+    for e in mut g.entities { e.take_taps(mut g.taps) }
+    for t in g.taps { g.sounds.play(Sound.CASING, .Some(amon.protocol.Vec3 { x: t.x, y: t.y, z: t.z }), 1.0) }
+}
+
+/// Un paso propio, cuando el pie toca el suelo en la cámara.
+priv fn Game.footstep(mut g: Game) {
+    let s = g.predictor.state
+    let speed = (s.vx * s.vx + s.vz * s.vz).sqrt()
+    if speed < 0.6 { return }
+    g.sounds.play(Sound.STEP, .None, if s.crouching { 0.35 } else { 0.7 + speed * 0.075 })
+    g.kick_up(speed / 5.8 * (if s.crouching { 0.4 } else { 0.7 }), true)
+}
+
+pub fn Game.update_target(mut g: Game, eye: Aim, now: f64) {
+    let target: Option<amon.ui.Target> = .None
+    if looked_piece(mut g.scene.world, eye, amon.game.INTERACT_RANGE, mut g.scratch) is .Some(piece) { target = amon.ui.target_of(piece, g.fire.item) }
+    g.ui.target = target
+    let taps = if target is .Some(t) { t.tap.is_some() } else { false }
+    g.ui.can_take = !taps && g.nearest_bag().is_some()
+    let hammered: Option<amon.protocol.BuildPiece> = .None
+    if g.fire.item == amon.protocol.ItemId.HAMMER && looked_piece(mut g.scene.world, eye, amon.game.BUILD_RANGE, mut g.scratch) is .Some(piece) {
+        if amon.game.piece_def(piece.piece).group != .World { hammered = .Some(piece) }
+    }
+    g.ui.hammer_target = hammered
+    if g.ui.panel == .Hammer && g.fire.item != amon.protocol.ItemId.HAMMER { g.close_panel(false) }
+    let .Some(lift) = g.lift else { return }
+    let same = if target is .Some(t) { t.id == lift.id } else { false }
+    if !g.controls.interacting || !same {
+        g.drop_lift()
+    } else if lift.lock && now - lift.at >= amon.ui.LOCK_MENU_MS {
+        let looked = g.scene.world.find_piece(lift.id)
+        g.drop_lift()
+        if looked.is_some() {
+            g.open_panel(.Lock, now)
+            g.ui.menu_piece = looked
+        }
+    } else if !lift.lock && now - lift.at >= amon.ui.PICK_UP_MS {
+        g.use_piece(lift.id, amon.protocol.UseAction.PICK_UP, "")
+        g.drop_lift()
+    }
+}
+
+pub fn Game.update_preview(mut g: Game, eye: Aim) {
+    let .Some(piece) = g.held_piece() else {
+        if g.preview.is_some() {
+            g.preview = .None
+            for e in mut g.entities { e.set_ghost(.None) }
+            g.ui.build = .None
+        }
+        return
+    }
+    let s = g.predictor.state
+    let feet = amon.protocol.Vec3 { x: s.x, y: s.y, z: s.z }
+    let players: Vec<amon.sim.PlayerPose> = [amon.sim.PlayerPose { x: s.x, y: s.y, z: s.z, crouching: s.crouching }]
+    for r in g.remotes {
+        if r.seen && r.pose.flags & amon.protocol.PlayerFlag.DEAD == 0 {
+            players.push(amon.sim.PlayerPose { x: r.pose.x, y: r.pose.y, z: r.pose.z, crouching: r.pose.flags & amon.protocol.PlayerFlag.CROUCHING != 0 })
+        }
+    }
+    let preview = if g.fire.item == amon.protocol.ItemId.BUILDING_PLAN {
+        let around: Vec<amon.game.PlacedPiece> = []
+        amon.game.BuildWorld.pieces_near(g.scene.world, s.x, s.z, 10.0, mut around)
+        let near: Vec<amon.game.PlacedPiece> = []
+        for p in around { if (p.pos.x - s.x) * (p.pos.x - s.x) + (p.pos.z - s.z) * (p.pos.z - s.z) < 100.0 { near.push(p) } }
+        preview_placement(piece, eye, g.turn, near, feet, g.ui.inventory, mut g.scene, players, mut g.scratch)
+    } else {
+        preview_object(piece, eye, g.turn, feet, g.ui.inventory, mut g.scene, players, mut g.scratch)
+    }
+    let code = preview.result.code
+    if g.ui.claim.state == amon.protocol.ClaimState.FOREIGN && amon.game.explosive_def(piece).is_none()
+        && (code == amon.protocol.ActionCode.OK || code == amon.protocol.ActionCode.NO_RESOURCES) {
+        preview.result.code = amon.protocol.ActionCode.NOT_AUTHORIZED
+    }
+    g.preview = .Some(preview)
+    let ghost: Option<amon.entities.Ghost> = .None
+    if preview.result.transform is .Some(at) {
+        ghost = .Some(amon.entities.Ghost { piece, x: at.x, y: at.y, z: at.z, yaw: at.yaw, ok: preview.result.code == amon.protocol.ActionCode.OK })
+    }
+    for e in mut g.entities { e.set_ghost(ghost) }
+    g.ui.build = .Some(amon.ui.BuildHint { piece, code: preview.result.code })
+}
+
+/// Todo lo de un cuadro menos dibujarlo. Devuelve los segundos que pasaron.
+pub fn Game.frame(mut g: Game, time: f64, now: f64) -> f64 {
+    let dt = std.f64.min(std.f64.max((time - g.last) / 1000.0, 0.0), 0.25)
+    g.last = time
+    g.accumulator = std.f64.min(g.accumulator + dt, MAX_CATCH_UP)
+    while g.accumulator >= STEP {
+        g.accumulator -= STEP
+        g.step(now)
+    }
+    let alpha = g.accumulator / STEP
+    g.draw_remotes(now, dt)
+    g.projectiles.draw(alpha, mut g.drawn)
+    for e in mut g.entities {
+        for id in g.projectiles.removed { e.remove_projectile(id) }
+        for p in g.drawn { e.set_projectile(p.id, p.item, p.at.x, p.at.y, p.at.z, p.vel.x, p.vel.y, p.vel.z) }
+    }
+    g.projectiles.removed.clear()
+
+    let view = g.predictor.view(if g.dead { 1.0 } else { alpha }, dt)
+    let zoomed = g.ui.aiming && amon.game.ranged_of(g.fire.item).is_some()
+    g.fov += ((if zoomed { FOV_AIM / FOV } else { 1.0 }) * g.fov_chosen - g.fov) * (1.0 - (-dt / 0.07).exp())
+    g.controls.zoom = g.fov / g.fov_chosen
+    let eyes = view.y + (if g.dead { 0.35 } else { view.eyes })
+    let yaw = g.controls.yaw
+    let pitch = g.controls.pitch
+    let body = g.predictor.state
+    let old_phase = g.body.phase
+    let wading = !body.in_water && amon.sim.CollisionWorld.water(mut g.scene.world, body.x, body.z) is .Some(level) && level > body.y + 0.1
+    let motion = BodyMotion { vx: body.vx, vz: body.vz, yaw, grounded: body.grounded, swimming: body.in_water, crouching: body.crouching, aiming: g.ui.aiming, wading }
+    let pose = if g.dead { CameraPose {} } else { g.body.step(motion, dt, g.calm) }
+    // Cada media vuelta apoya un pie.
+    if !g.dead && (old_phase * 2.0).floor() != (g.body.phase * 2.0).floor() { g.footstep() }
+    for v in mut g.scene.world.views {
+        v.set_roll(pose.roll)
+        v.set_camera(view.x + yaw.cos() * pose.right, eyes + pose.up, view.z - yaw.sin() * pose.right, yaw + pose.yaw, (pitch + pose.pitch).clamp(-1.56, 1.56), whole_of(g.fov * 10.0) / 10.0)
+    }
+    g.sounds.listen(view.x, eyes, view.z, yaw)
+    g.fuses.step(now, mut g.beeps, mut g.lights)
+    for at in g.beeps { g.sounds.play(Sound.BEEP, .Some(at), 1.0) }
+    let s = g.predictor.state
+    for e in mut g.entities {
+        e.set_held(g.fire.item, !g.dead)
+        e.set_motion((s.vx * s.vx + s.vz * s.vz).sqrt(), s.grounded, g.ui.aiming, yaw - g.last_yaw, pitch - g.last_pitch)
+        e.set_gait(g.body.phase, s.vx * yaw.cos() - s.vz * yaw.sin(), s.vy, g.calm)
+        e.set_fuse_lights(g.lights)
+    }
+    g.hear_falls()
+    g.last_yaw = yaw
+    g.last_pitch = pitch
+    g.ui.yaw = yaw
+    g.ui.at = amon.protocol.Vec3 { x: s.x, y: s.y, z: s.z }
+    dt
+}
+
+pub fn Game.draw_remotes(mut g: Game, now: f64, dt: f64) {
+    let time = g.conn.clock.now(now) - amon.config.INTERP_DELAY_MS
+    for i in 0..g.remotes.len() {
+        let id = g.remotes[i].id
+        let old = g.remotes[i].pose
+        let was_seen = g.remotes[i].seen
+        let found = if time - g.remotes[i].buffer.newest() > STALE_MS { Option<amon.entities.PlayerView>.None } else { g.remotes[i].buffer.sample(time) }
+        let .Some(pose) = found else {
+            if was_seen { for e in mut g.entities { e.remove_player(id) } }
+            g.remotes[i].seen = false
+            continue
+        }
+        g.remotes[i].pose = pose
+        g.remotes[i].seen = true
+        if was_seen {
+            let moved = ((pose.x - old.x) * (pose.x - old.x) + (pose.z - old.z) * (pose.z - old.z)).sqrt()
+            if pose.flags & amon.protocol.PlayerFlag.GROUNDED != 0 && moved < 1.0 { g.remotes[i].walked += moved }
+            if g.remotes[i].walked > stride_of(moved / std.f64.max(dt, 0.001)) {
+                g.remotes[i].walked = 0.0
+                let volume = if pose.flags & amon.protocol.PlayerFlag.CROUCHING != 0 { 0.6 } else { 2.0 }
+                g.sounds.play(Sound.STEP, .Some(amon.protocol.Vec3 { x: pose.x, y: pose.y, z: pose.z }), volume)
+            }
+        }
+        for e in mut g.entities { e.set_player(id, g.remotes[i].name, pose) }
+        if pose.flags & amon.protocol.PlayerFlag.DEAD != 0 {
+            let patch = ground_patch(mut g.scene.world, pose.x, pose.z)
+            for e in mut g.entities { e.set_slope(id, patch) }
+        }
+    }
+}
+
+/// Saca los avisos vencidos. Los del chat los esconde la interfaz.
+pub fn Game.expire(mut g: Game, now: f64) {
+    g.ui.gathered.retain { e => e.until > now }
+    g.ui.feed.retain { e => e.until > now }
+    g.ui.hurt.retain { e => e.until > now }
+    if g.ui.hit is .Some(hit) && hit.until <= now { g.ui.hit = .None }
+    let old = if g.ui.notice is .Some(notice) { notice.until <= now } else { false }
+    if old { g.ui.notice = .None }
+    if g.ui.busy is .Some(busy) && busy.item != amon.protocol.ItemId.NONE && now >= g.busy_until { g.ui.busy = .None }
+}

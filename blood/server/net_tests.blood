@@ -1,0 +1,300 @@
+namespace amon.server
+
+const HELLO_WS: str = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+
+priv fn dial(net: Net) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(net.port()), .None)?
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    fd
+}
+
+/// Atiende hasta que haya algo para leer en `fd` (o se corte) y lo agrega a `into`; `false` = se cortó.
+priv fn hear(mut net: Net, fd: std.os.Fd, mut into: std.bytes.Bytes, mut events: Vec<NetEvent>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let some: Vec<NetEvent> = []
+    for _ in 0..400u32 {
+        net.poll(1_000_000, mut some)?
+        for e in move std.mem.replace(mut some, []) { events.push(e) }
+        let got = try { std.sys.Net.recv_upto(fd, mut into, 65536)? } catch { std.sys.IoError { kind, .. } if kind is .WouldBlock => continue, _ => return false }
+        return got > 0
+    }
+    assert false
+    false
+}
+
+priv fn turns(mut net: Net, n: u32, mut events: Vec<NetEvent>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let some: Vec<NetEvent> = []
+    for _ in 0..n {
+        net.poll(2_000_000, mut some)?
+        for e in move std.mem.replace(mut some, []) { events.push(e) }
+    }
+}
+
+priv fn frame(first: u8, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [first]
+    if payload.len() < 126 {
+        out.push((payload.len() | 128).to_u8())
+    } else {
+        out.push(254)
+        out.push_u16_be(payload.len().to_u16())
+    }
+    let key: [u8; 4] = [1, 2, 3, 4]
+    out.push_bytes(key)
+    for i in 0..payload.len() { out.push(payload[i] ^ key[i & 3]) }
+    out
+}
+
+/// Un WebSocket ya abierto.
+priv fn dial_ws(mut net: Net, mut events: Vec<NetEvent>) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = dial(net)?
+    std.sys.Net.send(fd, HELLO_WS) ?? ()
+    let into = std.bytes.Bytes.new()
+    let _ = hear(mut net, fd, mut into, mut events) ?? false
+    assert (into.to_str() ?? "").contains("101 Switching") && (into.to_str() ?? "").contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    fd
+}
+
+test "archivos, /info y rechazos por una misma conexión" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("amon-net")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.write_text(std.path.join(root, "index.html"), "<h1>hola</h1>")?
+        std.sys.write_text(std.path.join(root, "a.js"), "let a")?
+        std.sys.Fs.symlink("/etc/hosts", std.path.join(root, "afuera.txt"))?
+        std.sys.Fs.symlink("a.js", std.path.join(root, "adentro.js"))?
+        let net = Net.listen("127.0.0.1", 0)?
+        net.set_root(root)
+        net.set_info("{\"game\":\"AMON\"}")
+        let fd = dial(net)?
+        defer std.sys.Net.close_quiet(move fd)
+        let events: Vec<NetEvent> = []
+        for c in [("GET / ", "200 OK", "\r\n\r\n<h1>hola</h1>"), ("GET /a.js ", "text/javascript", "let a"), ("HEAD /a.js ", "Content-Length: 5", "\r\n\r\n"), ("GET /info ", "Access-Control-Allow-Origin: *", "{\"game\":\"AMON\"}"),
+            ("GET /adentro.js ", "200 OK", "let a"), ("GET /afuera.txt ", "404 Not Found", "No existe"), ("GET /../a.js ", "404", "No existe"), ("PUT / ", "405 Method Not Allowed", "permitido"), ("GET /nada ", "nosniff", "")] {
+            let got = std.bytes.Bytes.new()
+            std.sys.Net.send(fd, "${c.0}HTTP/1.1\r\nHost: x\r\n\r\n")?
+            assert hear(mut net, fd, mut got, mut events)?
+            // El cuerpo de un archivo puede llegar después de las cabeceras.
+            turns(mut net, 2, mut events)?
+            let _ = std.sys.Net.recv_upto(fd, mut got, 65536) ?? 0
+            let text = got.to_str()?
+            if c.0 == "GET /nada " { assert !text.contains("nosniff") } else { assert text.contains(c.1) && text.ends_with(c.2) }
+        }
+        assert events.is_empty() && net.open_count() == 1
+        net.shutdown()
+    }
+}
+
+test "saludo y trama cortados en cualquier byte" {
+    provide { std.sys.Host } {
+        let net = Net.listen("127.0.0.1", 0)?
+        let all = std.bytes.Bytes.new()
+        all.push_str(HELLO_WS)
+        all.push_bytes(frame(130, "hola"))
+        let before: Vec<NetEvent> = []
+        for cut in 1..all.len() {
+            // La de la vuelta anterior ya cortó.
+            while net.open_count() > 0 { turns(mut net, 1, mut before)? }
+            let fd = dial(net)?
+            defer std.sys.Net.close_quiet(move fd)
+            let events: Vec<NetEvent> = []
+            std.sys.Net.send(fd, all.view_range(0, cut))?
+            turns(mut net, 2, mut events)?
+            std.sys.Net.send(fd, all.view_range(cut, all.len()))?
+            let got = std.bytes.Bytes.new()
+            assert hear(mut net, fd, mut got, mut events)?
+            while events.len() < 2 { turns(mut net, 1, mut events)? }
+            assert events.len() == 2 && events[0] is .Open(a) && events[1] is .Message { conn, data } && conn == a && data == std.bytes.of_str("hola")
+        }
+        net.shutdown()
+        assert net.open_count() == 0
+    }
+}
+
+test "tramas: partidas, ping, texto y todo lo que corta" {
+    provide { std.sys.Host } {
+        let net = Net.listen("127.0.0.1", 0)?
+        let events: Vec<NetEvent> = []
+        let fd = dial_ws(mut net, mut events)?
+        defer std.sys.Net.close_quiet(move fd)
+        let got = std.bytes.Bytes.new()
+        std.sys.Net.send(fd, frame(2, "ho"))?
+        std.sys.Net.send(fd, frame(137, "aviso"))?
+        std.sys.Net.send(fd, frame(0, "l"))?
+        std.sys.Net.send(fd, frame(128, "a"))?
+        std.sys.Net.send(fd, frame(129, "texto"))?
+        assert hear(mut net, fd, mut got, mut events)?
+        while events.len() < 3 { turns(mut net, 1, mut events)? }
+        assert got.len() == 7 && got.byte(0) == 138 && got.to_str_range(2, 7)? == "aviso"
+        assert events[1] is .Message { data, .. } && data == std.bytes.of_str("hola")
+        assert events[2] is .Message { data: text, .. } && text.is_empty()
+        // El cierre del cliente se contesta con el mismo código.
+        got.clear()
+        std.sys.Net.send(fd, frame(136, b"\x0f\xa0"))?
+        assert hear(mut net, fd, mut got, mut events)?
+        assert got.len() == 4 && got.byte(0) == 136 && got.byte(2) == 15 && got.byte(3) == 160
+        turns(mut net, 1, mut events)?
+        assert events[3] is .Closed(_) && events.len() == 4
+
+        let big: Vec<u8> = Vec.filled(4097, 0)
+        let half: Vec<u8> = Vec.filled(3000, 0)
+        let two = frame(2, half)
+        two.append_copy(frame(128, half))
+        let nested = frame(2, "a")
+        nested.append_copy(frame(130, "b"))
+        let cases: Vec<(Vec<u8>, u8)> = [
+            (frame(130, big), 241), (move two, 241), (move nested, 234), (frame(128, "a"), 234), ([130, 1, 7], 234), (frame(9, "x"), 234), (frame(136, "x"), 234), (frame(131, ""), 234),
+        ]
+        for c in cases {
+            let some: Vec<NetEvent> = []
+            let other = dial_ws(mut net, mut some)?
+            defer std.sys.Net.close_quiet(move other)
+            std.sys.Net.send(other, c.0)?
+            let reply = std.bytes.Bytes.new()
+            assert hear(mut net, other, mut reply, mut some)?
+            turns(mut net, 1, mut some)?
+            assert reply.len() == 4 && reply.byte(0) == 136 && reply.byte(2) == 3 && reply.byte(3) == c.1
+            assert some.len() == 2 && some[1] is .Closed(_)
+        }
+        net.shutdown()
+    }
+}
+
+test "mandar, cola llena, cerrar y conexiones sin saludar" {
+    provide { std.sys.Host } {
+        let net = Net.listen("127.0.0.1", 0)?
+        let events: Vec<NetEvent> = []
+        let fd = dial_ws(mut net, mut events)?
+        defer std.sys.Net.close_quiet(move fd)
+        let got = std.bytes.Bytes.new()
+        net.send(1, "uno")
+        net.close(1)
+        net.send(1, "tarde")
+        while hear(mut net, fd, mut got, mut events)? {}
+        assert got.len() == 9 && got.to_str_range(2, 5)? == "uno" && got.byte(5) == 136
+        assert events.len() == 2 && events[1] is .Closed(n) && n == 1
+
+        let slow = dial_ws(mut net, mut events)?
+        defer std.sys.Net.close_quiet(move slow)
+        net.greeted(2)
+        let lump: Vec<u8> = Vec.filled(1_000_000, 0)
+        for _ in 0..4u32 { net.send(2, lump) }
+        net.flush()
+        let waiting: Vec<Backlog> = []
+        net.backlog(mut waiting)
+        assert waiting.len() == 1 && waiting[0].conn == 2 && waiting[0].bytes == net.buffered(2) && net.buffered(2) > 2_000_000
+        for _ in 0..4u32 { net.send(2, lump) }
+        assert net.buffered(2) == 0
+        events.clear()
+        turns(mut net, 1, mut events)?
+        assert events.len() == 1 && events[0] is .Closed(n) && n == 2
+
+        // La 33 que no saludó no entra; si una saluda, hay lugar.
+        let first = net.next_number
+        let raw: Vec<i32> = []
+        for _ in 0..MAX_WAITING { raw.push(std.os.into_raw(dial_ws(mut net, mut events)?)) }
+        for n in 0..2u32 {
+            let extra = dial(net)?
+            defer std.sys.Net.close_quiet(move extra)
+            std.sys.Net.send(extra, HELLO_WS)?
+            got.clear()
+            assert hear(mut net, extra, mut got, mut events)?
+            assert got.to_str()?.contains(if n == 0 { "503 Service" } else { "101 Switching" })
+            net.greeted(first)
+            net.greeted(first)
+        }
+        for f in raw { close_raw(f) }
+        turns(mut net, 6, mut events)?
+        assert net.waiting == 0
+        net.shutdown()
+    }
+}
+
+test "basura al azar: el servidor sigue atendiendo y no pierde conexiones" {
+    provide { std.sys.Host } {
+        let net = Net.listen("127.0.0.1", 0)?
+        net.set_info("{}")
+        let events: Vec<NetEvent> = []
+        let state: u32 = 5
+        for round in 0..150u64 {
+            let fd = if round % 2 == 0 { dial(net)? } else { dial_ws(mut net, mut events)? }
+            defer std.sys.Net.close_quiet(move fd)
+            let data: Vec<u8> = []
+            for _ in 0..(round * 7) {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223)
+                data.push((state >> 24).to_u8())
+            }
+            std.sys.Net.send(fd, data) ?? ()
+            turns(mut net, 1, mut events)?
+        }
+        for _ in 0..100u32 { if net.open_count() > 0 { turns(mut net, 1, mut events)? } }
+        assert net.open_count() == 0 && net.waiting == 0
+        let opened: u64 = 0
+        let closed: u64 = 0
+        for e in events {
+            if e is .Open(_) { opened += 1 }
+            if e is .Closed(_) { closed += 1 }
+        }
+        assert opened == 75 && closed == 75
+        let fd = dial(net)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, "GET /info HTTP/1.1\r\nHost: x\r\n\r\n")?
+        let got = std.bytes.Bytes.new()
+        assert hear(mut net, fd, mut got, mut events)?
+        net.shutdown()
+    }
+}
+
+test "el puerto ocupado se distingue de cualquier otra falla" {
+    provide { std.sys.Host } {
+        let net = Net.listen("127.0.0.1", 0)?
+        let port = net.port()
+        let e = try { let _ = Net.listen("127.0.0.1", port)?; StartError { message: "" } } catch { e => e }
+        assert e.exit_code == 3 && e.message.contains("$port") && e.message.contains("ocupado")
+        let other = try { let _ = Net.listen("no existe", 0)?; StartError { message: "" } } catch { e => e }
+        assert other.exit_code == 1 && other.message.contains("no existe")
+        net.shutdown()
+    }
+}
+
+test "plazos: pedido sin terminar, WebSocket callado y cierre que nadie termina" {
+    provide { std.sys.Host } {
+        let net = Net.listen("127.0.0.1", 0)?
+        let events: Vec<NetEvent> = []
+        let half = dial(net)?
+        defer std.sys.Net.close_quiet(move half)
+        std.sys.Net.send(half, "GET / HT")?
+        let quiet = dial_ws(mut net, mut events)?
+        defer std.sys.Net.close_quiet(move quiet)
+        assert net.open_count() == 2
+        // En vez de esperar, se corre para atrás lo que cada una tiene anotado.
+        for i in 0..2u64 {
+            net.conns[i].deadline = net.conns[i].deadline - REQUEST_NS
+            net.conns[i].heard = net.conns[i].heard - PING_NS
+        }
+        net.next_sweep = 0
+        let got = std.bytes.Bytes.new()
+        assert hear(mut net, quiet, mut got, mut events)?
+        assert got.len() == 2 && got.byte(0) == 137 && net.open_count() == 1
+        // Contestó: vuelve a tener todo el plazo.
+        std.sys.Net.send(quiet, frame(138, ""))?
+        turns(mut net, 2, mut events)?
+        let slot = net.numbers.lookup(1) ?? 0
+        assert !net.conns[slot].pinged && events.len() == 1
+        net.conns[slot].heard = net.conns[slot].heard - IDLE_NS
+        net.next_sweep = 0
+        turns(mut net, 2, mut events)?
+        assert events.len() == 2 && events[1] is .Closed(_) && net.open_count() == 0
+
+        // Se le cierra y nunca corta de su lado.
+        let stuck = dial_ws(mut net, mut events)?
+        defer std.sys.Net.close_quiet(move stuck)
+        net.close(2)
+        turns(mut net, 3, mut events)?
+        assert net.open_count() == 1 && !net.unsent()
+        for i in 0..net.conns.len() { if net.conns[i].fd >= 0 { net.conns[i].deadline = 0 } }
+        net.next_sweep = 0
+        turns(mut net, 1, mut events)?
+        assert net.open_count() == 0
+        net.shutdown()
+    }
+}

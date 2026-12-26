@@ -12,6 +12,17 @@ function matcher(pattern: string): RegExp {
   return new RegExp(`^${escaped}$`)
 }
 
+/** Solo el personaje puede traer partes MIT (Microsoft Rocketbox), y con el texto de la licencia al lado. */
+const MIT_FOLDER = 'models/player/'
+const MIT_TEXT = `${MIT_FOLDER}rocketbox-MIT.txt`
+const MIT_LICENSES = ['MIT', 'MIT (cuerpo) · CC0 1.0 (lo demás)']
+
+/** CC0 en todos lados. Las letras pueden ser OFL; los fondos de la interfaz, imágenes propias, y el personaje, MIT. */
+function isAllowed(pattern: string, license: string, files: readonly string[]): boolean {
+  if (MIT_LICENSES.includes(license)) return pattern.startsWith(MIT_FOLDER) && files.includes(MIT_TEXT)
+  return /^CC0( 1\.0)?$/.test(license) || (pattern.startsWith('fonts/') && license === 'SIL OFL 1.1') || (pattern.startsWith('ui/') && license === 'Propia del proyecto')
+}
+
 /** Todo lo que está mal entre los archivos de assets/ y la tabla (vacío = en regla). */
 function creditProblems(files: readonly string[], markdown: string): string[] {
   const rows = markdown.split('\n')
@@ -29,7 +40,7 @@ function creditProblems(files: readonly string[], markdown: string): string[] {
       problems.push(`fila incompleta: ${pattern}`)
       continue
     }
-    if (!/^CC0( 1\.0)?$/.test(cells[3] ?? '')) {
+    if (!isAllowed(pattern, cells[3] ?? '', files)) {
       problems.push(`licencia que no es CC0: ${pattern}`)
       continue
     }
@@ -62,6 +73,21 @@ describe('reglas de la tabla', () => {
     const rows = [row('terrain/grass_*.webp'), row('models/trees/*'), row('manifest.json', 'CC0'), row(CREDITS_FILE)]
     expect(creditProblems(files, table(...rows))).toEqual([])
     expect(creditProblems([CREDITS_FILE], table())).toEqual([])
+  })
+
+  test('OFL solo en las letras y propia solo en la interfaz', () => {
+    const files = ['fonts/a.woff2', 'ui/a.webp']
+    expect(creditProblems(files, table(row('fonts/a.woff2', 'SIL OFL 1.1'), row('ui/a.webp', 'Propia del proyecto')))).toEqual([])
+    expect(creditProblems(['a.glb'], table(row('a.glb', 'SIL OFL 1.1')))).toContain('licencia que no es CC0: a.glb')
+    expect(creditProblems(['a.glb'], table(row('a.glb', 'Propia del proyecto')))).toContain('licencia que no es CC0: a.glb')
+  })
+
+  test('MIT solo en el personaje y con el texto de la licencia', () => {
+    const body = 'models/player/player.glb', text = 'models/player/rocketbox-MIT.txt', mixed = 'MIT (cuerpo) · CC0 1.0 (lo demás)'
+    expect(creditProblems([body, text], table(row(body, mixed), row(text, 'MIT')))).toEqual([])
+    expect(creditProblems([body], table(row(body, mixed)))).toContain(`licencia que no es CC0: ${body}`)
+    expect(creditProblems(['a.glb', text], table(row('a.glb', 'MIT'), row(text, 'MIT')))).toContain('licencia que no es CC0: a.glb')
+    expect(creditProblems([body, text], table(row(body, 'MIT o algo así'), row(text, 'MIT')))).toContain(`licencia que no es CC0: ${body}`)
   })
 
   test('falla un archivo sin cubrir', () => {

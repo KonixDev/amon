@@ -1,0 +1,434 @@
+/// Página de prueba de `gfx`: suelo, cubo, árboles, roca, arma, jugador animado, un lote de piezas, líneas, un
+/// cartel y una luz puntual, con sol, tres cascadas y niebla. Sirve también de ejemplo de uso.
+/// `bun blood/gfx/demo/correr.ts` la compila, la sirve y saca una captura; los `@export` los pone él, en un paquete
+/// de paso: acá saldrían también en `client.wasm`.
+namespace amon.gfx.demo
+
+const GROUND: str = r#"
+	// El ruido llega de `Renderer.set_noise`; `vFogRay` es el rayo del ojo al punto, en metros.
+	float grain = texture2D( noiseMap, vPlace.xz * 0.05 ).r;
+	vec3 patch0 = texture( groundColor, vec3( vPlace.xz * 0.5, 0.0 ) ).rgb;
+	vec3 patch1 = texture( groundColor, vec3( vPlace.xz * 0.5, 1.0 ) ).rgb;
+	diffuseColor.rgb *= mix( patch0, patch1, smoothstep( 0.4, 0.6, grain ) ) * 1.6;
+	diffuseColor.rgb *= mix( groundDark, vec3( 1.0 ), grain );
+"#
+
+/// Pasto: cada mata sale de `place` (posición y tamaño), no de una matriz.
+const TUFT_NORMAL: str = "vec3 objectNormal = vec3( 0.0, 1.0, 0.0 );"
+const TUFT: str = r#"
+	float turnAngle = place.x * 7.0 + place.z * 3.0;
+	mat2 tuftTurn = mat2( cos( turnAngle ), sin( turnAngle ), - sin( turnAngle ), cos( turnAngle ) );
+	vec3 transformed = position * place.w;
+	transformed.xz = tuftTurn * transformed.xz;
+	transformed.x += position.y * position.y * 0.3 * sin( time * 2.0 + place.x );
+	transformed += place.xyz;
+	vTip = position.y;
+"#
+
+const WIND: str = r#"
+	#ifdef USE_INSTANCING
+	{
+		vec3 root = instanceMatrix[ 3 ].xyz;
+		float gust = texture2D( noiseMap, root.xz * 0.0045 + vec2( time * 0.035, time * 0.012 ) ).r;
+		float lean = ( gust * 0.55 + 0.12 + 0.1 * sin( time * 1.3 + root.x * 0.21 + root.z * 0.17 ) ) * sway.r * sway.r;
+		mat3 turn = mat3( instanceMatrix );
+		transformed += transpose( turn ) * vec3( lean * 0.62, - lean * 0.06, lean * 0.3 ) / dot( turn[ 1 ], turn[ 1 ] );
+	}
+	#endif
+"#
+
+const SKY_VERTEX: str = r#"
+varying vec3 vDir;
+void main() {
+	vDir = position;
+	vec4 p = projectionMatrix * vec4( mat3( viewMatrix ) * position, 1.0 );
+	gl_Position = p.xyww;
+}
+"#
+const SKY_FRAGMENT: str = r#"
+#include <common>
+#include <sky_lookup>
+#include <tonemapping_pars_fragment>
+uniform vec3 sunGlow;
+uniform vec3 sunWay;
+varying vec3 vDir;
+void main() {
+	vec3 dir = normalize( vDir );
+	vec3 color = skyColor( dir ) + sunGlow * pow( max( dot( dir, sunWay ), 0.0 ), 900.0 );
+	gl_FragColor = vec4( color, 1.0 );
+	#include <tonemapping_fragment>
+	#include <colorspace_fragment>
+}
+"#
+
+pub struct State {
+    r: amon.gfx.Renderer
+    a: amon.gfx.Assets
+    files: Vec<u32> = []
+    built: bool = false
+    frames: u32 = 0
+    start: f64 = 0.0
+    last: f64 = 0.0
+    ground: u32 = 0
+    ground_mesh: u32 = 0
+    cube: u32 = 0
+    cube_mesh: u32 = 0
+    edges: u32 = 0
+    edges_mesh: u32 = 0
+    dome: u32 = 0
+    dome_mesh: u32 = 0
+    label: u32 = 0
+    name: u32 = 0
+    quad: u32 = 0
+    dust: u32 = 0
+    dust_mesh: u32 = 0
+    grass: u32 = 0
+    grass_mesh: u32 = 0
+    morph_mesh: u32 = 0
+    /// Lo que se repite en cada cuadro, ya armado.
+    still: Vec<amon.gfx.Draw> = []
+    player: amon.gfx.Loaded = amon.gfx.Loaded {}
+    player_materials: Vec<u32> = []
+    figure: amon.gfx.Figure
+    figure_nodes: Vec<amon.gfx.Part> = []
+    /// Memoria pedida al terminar el cuadro anterior: en régimen no crece.
+    allocs: u64 = 0
+    allocs_frame: u64 = 0
+}
+
+priv fn sun() -> amon.gfx.Vec3 { amon.gfx.vec3(0.55, 0.52, 0.38).normalize() }
+
+/// Una tabla de cielo sencilla y un ruido cualquiera: los de verdad son de `client`.
+priv fn tables(mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
+    let sky: Vec<u16> = []
+    for row in 0..48 {
+        let v = (row.to_f64() + 0.5) / 48.0 * 2.0 - 1.0
+        let up = v.max(0.0).pow(0.8)
+        for i in 0..64 {
+            let around = (i.to_f64() + 0.5) / 64.0
+            let warm = (1.0 - (around - 0.65).abs() * 2.0).max(0.0) * (1.0 - v.abs())
+            sky.push(amon.gfx.half(0.30 - up * 0.10 + warm * 0.12))
+            sky.push(amon.gfx.half(0.33 - up * 0.10 + warm * 0.08))
+            sky.push(amon.gfx.half(0.37 - up * 0.10 + warm * 0.04))
+            sky.push(amon.gfx.half(1.0))
+        }
+    }
+    let table = r.texture(amon.gfx.TextureSpec { width: 64, height: 48, format: .Rgba16f, repeat_x: true })
+    r.write_half(table, sky)
+    r.set_sky_table(table)
+    let noise: Vec<u8> = []
+    let seed: u32 = 7
+    for y in 0u32..64 {
+        for x in 0u32..64 {
+            for c in 0u32..4 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+                let wave = ((x + c * 9).to_f64() / 64.0 * std.f64.TAU * 3.0).sin() * (y.to_f64() / 64.0 * std.f64.TAU * 2.0).cos()
+                noise.push((128.0 + wave * 70.0 + ((seed >> 24).to_f64() - 128.0) * 0.4).max(0.0).min(255.0).to_u8())
+            }
+        }
+    }
+    let t = r.texture(amon.gfx.TextureSpec { width: 64, height: 64, mipmaps: true, repeat_x: true, repeat_y: true, anisotropy: 8.0 })
+    r.write_pixels(t, 0, noise)
+    r.mipmaps(t)
+    r.set_noise(t)
+}
+
+/// Dos baldosas de 8 × 8 en un arreglo de texturas.
+priv fn patches(mut r: amon.gfx.Renderer) -> u32 needs { amon.web.Gl } {
+    let t = r.texture(amon.gfx.TextureSpec { width: 8, height: 8, layers: 2, format: .Srgb8, mipmaps: true, repeat_x: true, repeat_y: true, anisotropy: 8.0 })
+    for layer in 0u32..2 {
+        let pixels: Vec<u8> = []
+        for i in 0u32..64 {
+            let light: u8 = if ((i + i / 8) & 1) == 0 { 190 } else { 215 }
+            pixels.push(light)
+            pixels.push(if layer == 0 { light } else { 185 })
+            pixels.push(150)
+            pixels.push(255)
+        }
+        r.write_pixels(t, layer, pixels)
+    }
+    r.mipmaps(t)
+    t
+}
+
+/// `served` y compañía no hacen falta: la página es chica.
+pub fn init(width: u32, height: u32, scale: f64, quality: u32) -> u64 needs { amon.web.Gl, amon.web.Host } {
+    let s = State { r: amon.gfx.Renderer.new(), a: amon.gfx.Assets.new(1000), figure: amon.gfx.Figure.empty() }
+    s.r.set_quality(std.num.min(quality, 2).to_u8())
+    s.r.resize(width, height, scale)
+    s.r.set_cascades(2048, [
+        amon.gfx.CascadeSpec { half: 14.0, radius: 2.2, bias: -0.00006, normal_bias: 0.03 },
+        amon.gfx.CascadeSpec { half: 48.0, radius: 1.6, bias: -0.00012, normal_bias: 0.08 },
+        amon.gfx.CascadeSpec { half: 180.0, radius: 1.1, bias: -0.00018, normal_bias: 0.35 },
+    ])
+    tables(mut s.r)
+
+    // Un material con trozos propios: declara lo suyo en `pars_*` y cambia el color.
+    s.ground = s.r.material(amon.gfx.Material {
+        name: "suelo", color: amon.gfx.vec3(0.16, 0.17, 0.09), roughness: 0.95, sky_fog: true
+        pieces: [
+            amon.gfx.replace_piece("pars_vertex", "varying vec3 vPlace;"),
+            amon.gfx.after_piece("begin_vertex", "vPlace = ( modelMatrix * vec4( position, 1.0 ) ).xyz;"),
+            amon.gfx.replace_piece("pars_fragment", "varying vec3 vPlace; uniform vec3 groundDark; uniform sampler2DArray groundColor;"),
+            amon.gfx.after_piece("map_fragment", GROUND),
+        ]
+        textures: [amon.gfx.ExtraTexture { name: "groundColor", texture: patches(mut s.r) }]
+        uniforms: [amon.gfx.Uniform { name: "groundDark", size: 3, values: [0.45, 0.5, 0.4] }]
+    })
+    let plane = amon.gfx.Geometry { position: [-600.0, 0.0, -600.0, -600.0, 0.0, 600.0, 600.0, 0.0, 600.0, 600.0, 0.0, -600.0], normal: [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0], index: [0, 1, 2, 0, 2, 3] }
+    s.ground_mesh = s.r.geometry(plane, amon.gfx.TRIANGLES)
+
+    s.cube = s.r.material(amon.gfx.Material { name: "cubo", color: amon.gfx.color(0xb5482f), roughness: 0.5, sky_fog: true })
+    s.cube_mesh = s.r.geometry(amon.gfx.box_geometry(1.2, 1.2, 1.2), amon.gfx.TRIANGLES)
+    // La segunda forma del cubo: aplastado y con las normales iguales.
+    let flat = amon.gfx.box_geometry(1.2, 1.2, 1.2)
+    flat.transform(amon.gfx.Mat4.scaling(amon.gfx.vec3(1.4, 0.4, 1.4)))
+    s.morph_mesh = s.r.with_morph(s.cube_mesh, flat.position, flat.normal)
+
+    s.grass = s.r.material(amon.gfx.Material {
+        name: "pasto", color: amon.gfx.vec3(0.10, 0.14, 0.05), roughness: 0.95, side: .Double, soft_normal: true, sky_fog: true
+        pieces: [
+            amon.gfx.replace_piece("pars_vertex", "attribute vec4 place; varying float vTip;"),
+            amon.gfx.replace_piece("beginnormal_vertex", TUFT_NORMAL),
+            amon.gfx.replace_piece("begin_vertex", TUFT),
+            amon.gfx.replace_piece("pars_fragment", "varying float vTip;"),
+            amon.gfx.replace_piece("map_fragment", "diffuseColor.rgb *= mix( 0.5, 1.4, vTip * 3.0 );"),
+        ]
+    })
+    let blades = amon.gfx.Geometry { position: [-0.03, 0.0, 0.0, 0.03, 0.0, 0.0, 0.0, 0.35, 0.05, 0.0, 0.0, -0.03, 0.0, 0.0, 0.03, 0.05, 0.3, 0.0], index: [0, 1, 2, 3, 4, 5] }
+    let blade = s.r.geometry(blades, amon.gfx.TRIANGLES)
+    let places: Vec<f32> = []
+    for i in 0..400 {
+        let a = i.to_f64() * 2.399
+        let d = (i.to_f64()).sqrt() * 0.45
+        for v in [a.cos() * d, 0.0, a.sin() * d - 7.0, 0.7 + (i % 5).to_f64() * 0.12] { places.push(v.to_f32()) }
+    }
+    let place = s.r.vertices_f32(places)
+    s.grass_mesh = s.r.with_copies(blade, [amon.gfx.Attribute { location: amon.gfx.attribute_location("place") ?? 0, buffer: place, size: 4, divisor: 1 }])
+    s.r.set_copies(s.grass_mesh, 400)
+
+    s.edges = s.r.material(amon.gfx.Material { name: "aristas", kind: .Basic, color: amon.gfx.color(0x9dffb0) })
+    s.edges_mesh = s.r.geometry(amon.gfx.box_edges(1.5, 1.5, 1.5), amon.gfx.LINES)
+    s.dome = s.r.material(amon.gfx.Material {
+        name: "cielo", kind: .Raw, side: .Back, depth_write: false, fog: false, vertex: SKY_VERTEX, fragment: SKY_FRAGMENT
+        uniforms: [
+            amon.gfx.Uniform { name: "sunGlow", size: 3, values: [0.6, 0.5, 0.35] },
+            amon.gfx.Uniform { name: "sunWay", size: 3, values: [sun().x.to_f32(), sun().y.to_f32(), sun().z.to_f32()] },
+        ]
+    })
+    s.dome_mesh = s.r.geometry(amon.gfx.sphere_geometry(1.0, 48, 32), amon.gfx.TRIANGLES)
+
+    let name = s.r.texture(amon.gfx.TextureSpec { width: 512, height: 80, format: .Srgb8, mipmaps: true })
+    s.r.write_text(name, 42, "Jugador de prueba")
+    s.r.mipmaps(name)
+    s.name = name
+    s.label = s.r.material(amon.gfx.Material { name: "nombre", kind: .Sprite, map: name, blending: .Alpha, depth_write: false, tone_mapped: false, fog: false })
+    s.quad = s.r.geometry(amon.gfx.quad_geometry(), amon.gfx.TRIANGLES)
+
+    let dust = amon.gfx.Geometry {}
+    for i in 0..60 {
+        let a = i.to_f64() * 2.399
+        for v in [a.cos() * 2.5 + 3.0, 0.3 + i.to_f64() * 0.03, a.sin() * 2.5 - 9.0] { dust.position.push(v.to_f32()) }
+        for v in [1.0f32, 0.6, 0.25, 1.0] { dust.color.push(v) }
+    }
+    s.dust_mesh = s.r.geometry(dust, amon.gfx.POINTS)
+    s.dust = s.r.material(amon.gfx.Material { name: "chispas", kind: .Points, vertex_colors: true, blending: .Additive, depth_write: false })
+
+    for path in ["models/trees/pine_a.glb", "models/rocks/rock_large.glb", "models/weapons/pistol.glb", "models/player/player.glb"] {
+        s.files.push(s.a.model(path, amon.gfx.ModelOptions {}))
+    }
+    for path in ["models/build/wall_wood.glb", "models/build/door_wood.glb", "models/props/campfire.glb"] {
+        s.files.push(s.a.model(path, amon.gfx.ModelOptions { gpu: false, keep: true, shared: true }))
+    }
+    std.hot.box_new(move s)
+}
+
+/// Cinco árboles y una roca: copias con una matriz cada una.
+priv fn plant(mut s: State, file: u32, places: Vec<amon.gfx.Mat4>, wind: bool) needs { amon.web.Gl } {
+    if s.a.stage(file) != .Ready { return }
+    let matrices: Vec<f32> = []
+    for m in places { m.push(mut matrices) }
+    let one = s.a.take(file)
+    let .Some(lod) = one.model.node("LOD0") else { return }
+    for part in one.model.parts(lod) {
+        let p = one.model.meshes[part.mesh].primitives[part.primitive].clone()
+        let look = one.materials[p.material ?? 0].clone()
+        look.sky_fog = true
+        look.metalness = look.metalness.min(0.25)
+        if look.alpha_test > 0.0 {
+            look.shadow_alpha_test = look.alpha_test
+            look.alpha_test = 0.5
+            look.alpha_to_coverage = true
+            look.soft_normal = true
+            look.shadow_side = .Some(.Double)
+        }
+        if wind {
+            // Las piezas de vértices valen también para la sombra: el árbol y su sombra se mueven juntos.
+            look.pieces.push(amon.gfx.replace_piece("pars_vertex", "attribute vec4 sway;"))
+            look.pieces.push(amon.gfx.after_piece("begin_vertex", WIND))
+        }
+        let mesh = s.r.instanced(one.meshes[part.mesh][part.primitive], places.len().to_u32())
+        s.r.set_matrices(mesh, matrices)
+        let material = s.r.material(move look)
+        // Las copias ya están repartidas por el mundo: la esfera de una sola no sirve para descartar.
+        s.still.push(amon.gfx.Draw { mesh, material, cast: amon.gfx.CAST_ALL, cull: false })
+    }
+}
+
+/// Paredes, puerta y fogata en lotes: uno por material, y uno pelado para la sombra.
+priv fn build(mut s: State) needs { amon.web.Gl } {
+    let shade = s.r.batch(true)
+    let black = s.r.material(amon.gfx.Material { name: "sombra de piezas", kind: .Basic })
+    for k in 4..7 {
+        if s.a.stage(s.files[k]) != .Ready { continue }
+        let one = s.a.take(s.files[k])
+        let .Some(lod) = one.model.node("LOD0") else { continue }
+        let at = amon.gfx.Mat4.at(amon.gfx.vec3(-6.0 + (k.to_f64() - 4.0) * 3.2, 0.0, -10.0), 0.4)
+        for part in one.model.parts(lod) {
+            let p = one.model.meshes[part.mesh].primitives[part.primitive].clone()
+            let look = one.materials[p.material ?? 0].clone()
+            let g = one.model.geometry(p)
+            if look.map == 0 { g.tint(look.color) }
+            look.color = amon.gfx.vec3(1.0, 1.0, 1.0)
+            look.vertex_colors = true
+            let batch = s.r.batch(false)
+            let shape = s.r.batch_shape(batch, g)
+            let _ = s.r.batch_add(batch, shape, at)
+            let far = s.r.batch_add(batch, shape, amon.gfx.Mat4.translation(amon.gfx.vec3(0.0, 0.0, -6.0)).mul(at))
+            s.r.batch_show(batch, far, .Some(shape))
+            let bare = s.r.batch_shape(shade, amon.gfx.Geometry { position: g.position.clone(), index: g.index.clone() })
+            let _ = s.r.batch_add(shade, bare, at)
+            let material = s.r.material(move look)
+            s.still.push(amon.gfx.Draw { batch, material })
+        }
+    }
+    s.still.push(amon.gfx.Draw { batch: shade, material: black, visible: false, cast: amon.gfx.CAST_ALL })
+}
+
+priv fn hold(mut s: State) needs { amon.web.Gl } {
+    if s.a.stage(s.files[2]) != .Ready { return }
+    let gun = s.a.take(s.files[2])
+    let .Some(lod) = gun.model.node("LOD0") else { return }
+    for part in gun.model.parts(lod) {
+        let p = gun.model.meshes[part.mesh].primitives[part.primitive].clone()
+        let material = s.r.material(gun.materials[p.material ?? 0].clone())
+        s.still.push(amon.gfx.Draw { mesh: gun.meshes[part.mesh][part.primitive], material, order: 50, receive: false, cull: false, front: true })
+    }
+}
+
+priv fn wake(mut s: State) needs { amon.web.Gl } {
+    if s.a.stage(s.files[3]) != .Ready { return }
+    s.player = s.a.take(s.files[3])
+    for m in s.player.materials { s.player_materials.push(s.r.material(m.clone())) }
+    s.figure = amon.gfx.Figure.new(s.player.model)
+    let _ = s.figure.add(amon.gfx.Action { clip: s.player.model.clip("walk") ?? 0, playing: true })
+    for node in 0..s.player.model.nodes.len() { if s.player.model.nodes[node].name == "LOD0" { s.figure_nodes = s.player.model.parts(node) } }
+    if s.figure_nodes.len() == 0 { s.figure_nodes = s.player.model.parts(s.player.model.order[0]) }
+}
+
+pub fn frame(h: u64, now: f64) needs { amon.web.Gl, amon.web.Host } {
+    let s = std.hot.box_take<State>(h)
+    let allocs = std.perf.heap_allocs()
+    if s.frames == 0 { s.start = now }
+    let t = (now - s.start) / 1000.0
+    let dt = ((now - s.last) / 1000.0).max(0.0).min(0.1)
+    s.last = now
+    s.frames += 1
+    s.a.pump(mut s.r, 6.0)
+    if !s.built && s.a.pending() == 0 {
+        s.built = true
+        let trees: Vec<amon.gfx.Mat4> = []
+        for (x, z, yaw) in [(-7.0f64, -16.0f64, 0.3f64), (6.0, -20.0, 2.0), (14.0, -34.0, 4.0), (-18.0, -42.0, 1.0), (2.0, -70.0, 5.0)] {
+            trees.push(amon.gfx.Mat4.at(amon.gfx.vec3(x, 0.0, z), yaw))
+        }
+        let tree = s.files[0]
+        plant(mut s, tree, trees, true)
+        let rock = s.files[1]
+        plant(mut s, rock, [amon.gfx.Mat4.at(amon.gfx.vec3(5.5, -0.2, -11.0), 0.8)], false)
+        hold(mut s)
+        wake(mut s)
+        build(mut s)
+    }
+
+    // 1. La cámara. Desde acá hay recorte.
+    let eye = amon.gfx.vec3(0.6 * (t * 0.3).sin(), 1.65, 0.0)
+    let turn = amon.gfx.Quat.from_euler_yxz(-0.06, 0.05 * (t * 0.2).sin(), 0.0)
+    s.r.time = t
+    s.r.begin_frame(amon.gfx.Camera { position: eye, rotation: turn, fov: 65.0 })
+
+    // 2. El cielo: luces, niebla y qué cascadas se redibujan.
+    s.r.light = amon.gfx.Lighting {
+        // Día cubierto: poca luz con rumbo y mucha del cielo.
+        key_direction: sun(), key_color: amon.gfx.vec3(0.7, 0.66, 0.58), sky: amon.gfx.vec3(1.0, 1.1, 1.22), ground: amon.gfx.vec3(0.2, 0.2, 0.17)
+        fog_color: amon.gfx.vec3(0.3, 0.33, 0.37), fog_density: 0.0005, fog_height: 170.0, exposure: 0.92, clouds: 0.8, rain: 0.2
+    }
+    s.r.aim_cascade(0)
+    if s.frames % 2 == 1 || s.frames < 8 { s.r.aim_cascade(1) }
+    if s.frames % 4 == 1 || s.frames < 8 { s.r.aim_cascade(2) }
+    s.r.point_light(amon.gfx.PointLight { position: amon.gfx.vec3(0.4, 0.6, -9.6), color: amon.gfx.color(0xff8a3c).scale(8.0), distance: 12.0 })
+
+    // 3. Cada cual pide lo suyo.
+    s.r.push(amon.gfx.Draw { mesh: s.dome_mesh, material: s.dome, order: 10, cull: false })
+    s.r.push(amon.gfx.Draw { mesh: s.ground_mesh, material: s.ground })
+    let spin = amon.gfx.Mat4.compose(amon.gfx.vec3(-2.4, 0.9, -6.0), amon.gfx.Quat.from_euler_xyz(t * 0.4, t * 0.6, 0.0), amon.gfx.vec3(1.0, 1.0, 1.0))
+    s.r.push(amon.gfx.Draw { mesh: s.cube_mesh, material: s.cube, matrix: spin, cast: amon.gfx.CAST_ALL })
+    let low = amon.gfx.Mat4.translation(amon.gfx.vec3(-0.2, 0.25, -7.5))
+    s.r.push(amon.gfx.Draw { mesh: s.morph_mesh, material: s.cube, matrix: low, morph: 0.5 + 0.5 * t.sin(), color: [0.5, 1.0, 1.6, 1.0], cast: amon.gfx.CAST_ALL })
+    s.r.push(amon.gfx.Draw { mesh: s.grass_mesh, material: s.grass, cull: false })
+    s.r.push(amon.gfx.Draw { mesh: s.edges_mesh, material: s.edges, matrix: spin })
+    s.r.push(amon.gfx.Draw { mesh: s.dust_mesh, material: s.dust, extra: [0.05, 0.0, 0.0, 0.0] })
+    let hand = amon.gfx.Mat4.compose(eye, turn, amon.gfx.vec3(1.0, 1.0, 1.0)).mul(amon.gfx.Mat4.translation(amon.gfx.vec3(0.16, -0.15, -0.42)))
+    for i in 0..s.still.len() {
+        let d = s.still[i]
+        if d.front { d.matrix = hand }
+        s.r.push(d)
+    }
+    if s.figure.actions.len() > 0 {
+        s.figure.update(s.player.model, dt)
+        s.figure.solve(s.player.model)
+        let place = amon.gfx.Mat4.at(amon.gfx.vec3(1.7, 0.0, -5.0), 2.6)
+        for i in 0..s.figure_nodes.len() {
+            let part = s.figure_nodes[i]
+            let .Some(skin) = s.player.model.nodes[part.node].skin else { continue }
+            let bones = s.r.bones(s.figure, s.player.model, skin)
+            let material = s.player_materials[s.player.model.meshes[part.mesh].primitives[part.primitive].material ?? 0]
+            s.r.push(amon.gfx.Draw { mesh: s.player.meshes[part.mesh][part.primitive], material, matrix: place, bones, cast: amon.gfx.CAST_ALL, cull: false })
+        }
+        let above = amon.gfx.Mat4.compose(amon.gfx.vec3(1.7, 2.05, -5.0), amon.gfx.Quat {}, amon.gfx.vec3(1.6, 0.25, 1.0))
+        s.r.push(amon.gfx.Draw { mesh: s.quad, material: s.label, map: s.name, matrix: above, cull: false })
+    }
+
+    // 4. A la GPU.
+    s.r.end_frame()
+    s.allocs_frame = std.perf.heap_allocs() - allocs
+    std.hot.box_put(h, move s)
+}
+
+pub fn fetched(h: u64, id: u32, ok: u32, blob: u32, bytes: u32) needs { amon.web.Host } {
+    let s = std.hot.box_take<State>(h)
+    if s.a.owns(id) { s.a.fetched(id, ok != 0, blob, bytes) }
+    std.hot.box_put(h, move s)
+}
+
+pub fn image(h: u64, id: u32, image: u32, width: u32, height: u32) {
+    let s = std.hot.box_take<State>(h)
+    if s.a.owns(id) { s.a.image(id, image, width, height) }
+    std.hot.box_put(h, move s)
+}
+
+/// 0 = cuadros desde que está todo cargado, 1 = programas compilándose, 2 = programas rotos, 3 = llamadas,
+/// 4 = triángulos, 5 = pedidos de memoria del último cuadro, 6 = dibujos esperando su programa.
+pub fn stat(h: u64, what: u32) -> u32 needs { amon.web.Gl } {
+    let s = std.hot.box_take<State>(h)
+    let out: u32 = match what {
+        0 => if s.built { s.frames } else { 0 },
+        1 => s.r.compiling(),
+        2 => s.r.broken(),
+        3 => s.r.calls,
+        4 => s.r.triangles.to_u32(),
+        5 => s.allocs_frame.to_u32(),
+        _ => s.r.waiting,
+    }
+    std.hot.box_put(h, move s)
+    out
+}

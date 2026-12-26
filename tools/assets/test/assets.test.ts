@@ -19,7 +19,8 @@ describe('créditos', () => {
     expect(files.filter((path) => !CREDITS.some((credit) => matches(credit.pattern, path)))).toEqual([])
     for (const credit of CREDITS) {
       expect(credit.author).not.toBe('')
-      expect(credit.license).toContain('CC0')
+      // Las tipografías son OFL, el cuerpo del jugador MIT y las dos pantallas del menú, propias: también se pueden usar.
+      expect(['CC0', 'SIL OFL', 'MIT', 'Propia del proyecto'].filter((known) => credit.license.includes(known))).not.toEqual([])
     }
   })
 

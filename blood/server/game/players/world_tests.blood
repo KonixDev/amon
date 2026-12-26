@@ -1,0 +1,284 @@
+/// Los casos de `server/test/{world,terrain,cost}.test.ts` que tocan recursos, sectores y tiempo de cada paso.
+namespace amon.server
+
+/// Un objeto de ese tipo sin otro a menos de 3 m, del sector más cercano al llano.
+priv fn gt_prop(h: Gt, kind: u8) -> PropRef {
+    let best: Option<PropRef> = .None
+    let nearest = std.f64.INFINITY
+    for sz in 8u32..24 {
+        for sx in 8u32..24 {
+            let away = (sx.to_f64() * 64.0 - 992.0 - h.flat.x).hypot(sz.to_f64() * 64.0 - 992.0 - h.flat.z)
+            if away >= nearest { continue }
+            let props = amon.worldgen.generate_sector(h.game.core.terrain.world, sx, sz).props
+            for i in 0..props.kind.len() {
+                if props.kind[i] != kind { continue }
+                let alone = true
+                for j in 0..props.kind.len() {
+                    if j != i && (props.x[i] - props.x[j]).to_f64().hypot((props.z[i] - props.z[j]).to_f64()) < 3.0 { alone = false }
+                }
+                if !alone { continue }
+                nearest = away
+                best = .Some(PropRef { resource_id: (sz * 32 + sx) * 1024 + i.to_u32(), kind, x: props.x[i].to_f64(), y: props.y[i].to_f64(), z: props.z[i].to_f64(), scale: 1.0 })
+                break
+            }
+        }
+    }
+    assert best.is_some()
+    best ?? PropRef { resource_id: 0, kind, x: 0.0, y: 0.0, z: 0.0, scale: 1.0 }
+}
+
+test "talar: madera justa, tronco que deja de chocar, y vuelve a los 20–40 min" {
+    let h = gt_new()
+    let c = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let tree = gt_prop(h, amon.worldgen.PropKind.PINE_A)
+    gt_place(mut h, c, tree.x, tree.z + 1.3)
+    gt_select(mut h, c, 1)
+    let before = gt_has(h, c, amon.protocol.ItemId.WOOD)
+    for _ in 0u32..6 { gt_swing(mut h, c, 0.0, 0.0); gt_run(mut h, 1000.0) }
+    assert gt_has(h, c, amon.protocol.ItemId.WOOD) - before == amon.game.resource_def(tree.kind).total
+    assert gt_count(h, c, { m => m is .Gathered { count: 20, .. } }) == 6
+    assert gt_resource(h, c, tree.resource_id) == .Some(0) && h.game.core.terrain.depleted.contains(tree.resource_id)
+    gt_clear(mut h, c)
+    gt_swing(mut h, c, 0.0, 0.0)
+    gt_run(mut h, 1000.0)
+    assert gt_count(h, c, { m => m is .Gathered { .. } }) == 0
+    // Llega alguien nuevo: se entera de que falta.
+    let b = gt_hello(mut h, "Beto", 2)
+    gt_place(mut h, b, tree.x + 50.0, tree.z)
+    gt_run(mut h, 500.0)
+    assert gt_resource(h, b, tree.resource_id) == .Some(0)
+    let x = h.flat.x
+    let z = h.flat.z
+    gt_place(mut h, c, x, z)
+    h.game.core.world_ms += 1500000.0
+    gt_run(mut h, 1100.0)
+    assert h.game.core.resources.len() == 1
+    // Al lado de una construcción no vuelve.
+    let near = gt_piece(mut h, amon.protocol.PieceKind.FOUNDATION, tree.x + 5.0, tree.y, tree.z, 250)
+    h.game.core.world_ms += 600000.0
+    gt_run(mut h, 1100.0)
+    assert h.game.core.resources.len() == 1
+    h.game.core.remove_piece(near)
+    h.game.core.world_ms += 360000.0
+    gt_run(mut h, 1100.0)
+    assert h.game.core.resources.len() == 0 && !h.game.core.terrain.depleted.contains(tree.resource_id)
+    assert gt_resource(h, b, tree.resource_id) == .Some(255)
+}
+
+test "talar: multiplicador del servidor, y lo que no entra queda en el árbol" {
+    let h = gt_with(Config { gather_rate: 3.0, ..gt_config() }, Saved {})
+    let c = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let tree = gt_prop(h, amon.worldgen.PropKind.PINE_A)
+    gt_place(mut h, c, tree.x, tree.z + 1.3)
+    gt_select(mut h, c, 1)
+    let before = gt_has(h, c, amon.protocol.ItemId.WOOD)
+    gt_swing(mut h, c, 0.0, 0.0)
+    gt_run(mut h, 1000.0)
+    assert gt_has(h, c, amon.protocol.ItemId.WOOD) - before == 60 && h.game.core.resources.rows[0].remaining == 100
+    let i = gt_row(h, c)
+    for s in mut h.game.core.players.rows[i].inventory {
+        if s.item == 0 { s = amon.protocol.InventorySlot { item: amon.protocol.ItemId.ROCK, count: 1 } }
+        if s.item == amon.protocol.ItemId.WOOD { s.count = 1000 }
+    }
+    gt_clear(mut h, c)
+    gt_swing(mut h, c, 0.0, 0.0)
+    gt_run(mut h, 1000.0)
+    assert gt_codes(h, c) == [amon.protocol.ActionCode.NO_SPACE] && h.game.core.resources.rows[0].remaining == 100
+    // Volvió a crecer mientras estaba lejos: se corrige al volver.
+    let away = if tree.x > 0.0 { tree.x - 500.0 } else { tree.x + 500.0 }
+    gt_place(mut h, c, away, tree.z)
+    gt_run(mut h, 500.0)
+    gt_clear(mut h, c)
+    h.game.core.world_ms += 2460000.0
+    gt_run(mut h, 1100.0)
+    assert gt_count(h, c, { m => m is .ResourceState { .. } }) == 0
+    gt_place(mut h, c, tree.x, tree.z + 5.0)
+    gt_run(mut h, 500.0)
+    assert gt_resource(h, c, tree.resource_id) == .Some(255)
+}
+
+test "arbusto: se busca por cercanía, mirando hacia él" {
+    let h = gt_new()
+    let c = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let bush = gt_prop(h, amon.worldgen.PropKind.BUSH)
+    gt_place(mut h, c, bush.x, bush.z + 1.5)
+    let before = gt_has(h, c, amon.protocol.ItemId.CLOTH)
+    gt_swing(mut h, c, std.f64.PI, 0.0)
+    gt_run(mut h, 1000.0)
+    assert gt_has(h, c, amon.protocol.ItemId.CLOTH) == before
+    gt_swing(mut h, c, 0.0, -0.5)
+    gt_run(mut h, 1000.0)
+    assert gt_has(h, c, amon.protocol.ItemId.CLOTH) - before == 5
+}
+
+test "sectores: un choque por grilla da la roca, y sin el sector el jugador espera" {
+    let h = gt_new()
+    let c = gt_hello(mut h, "Ana", 1)
+    let start = gt_state(h, c)
+    assert h.game.core.terrain.ground_at(start.x, start.z).is_none()
+    gt_input(mut h, c, 1, 0.0, 0.0)
+    gt_ticks(mut h, 1)
+    assert gt_state(h, c) == start
+    gt_run(mut h, 3000.0)
+    assert h.game.core.terrain.pending() == 0 && h.game.core.terrain.ground_at(start.x, start.z).is_some()
+    let rock = gt_prop(h, amon.worldgen.PropKind.ROCK_LARGE)
+    h.game.core.terrain.load_around(rock.x, rock.z)
+    assert h.game.core.terrain.prop(rock.resource_id) is .Some(p) && p.kind == rock.kind
+    let near: Vec<amon.sim.Collider> = []
+    h.game.core.terrain.colliders(rock.x + 1.0, rock.z + 1.0, rock.x + 1.1, rock.z + 1.1, mut near)
+    assert near.any({ n => n.id == rock.resource_id })
+}
+
+test "sectores: el tope escala, lo que se usa no se descarta y lo que nadie pide, sí" {
+    assert sector_limit(50, 4096) >= 2450 && sector_limit(50, 4096) <= 4096
+    assert sector_limit(250, 2048) == 1024
+    assert sector_limit(250, 8192) >= 12250 && sector_limit(250, 8192) < 16384
+    let t = Terrain.new(amon.worldgen.create_world(amon.worldgen.WorldParams { seed: 7, size: 2048 }), 1)
+    let limit = sector_limit(1, 2048)
+    let points: Vec<(f64, f64)> = [(-640.0, -640.0), (640.0, -640.0), (-640.0, 640.0), (640.0, 640.0)]
+    for p in points { let _ = t.want(p.0, p.1) }
+    while t.pending() > 0 { for p in points { let _ = t.want(p.0, p.1) }; t.pump(1000.0) }
+    assert t.loaded() > limit
+    for _ in 0u32..40 {
+        for i in 0..points.len() { if (t.round + i) % 10 == 0 { assert t.want(points[i].0, points[i].1) } }
+        t.pump(6.0)
+        assert t.pending() == 0
+    }
+    for p in points { assert t.want(p.0, p.1) }
+    for step in 0u32..30 { if step % 10 == 0 { assert t.want(640.0, 640.0) }; t.pump(6.0) }
+    assert t.loaded() <= limit && t.want(640.0, 640.0)
+    // Los lugares de los que quedaron siguen apuntando bien.
+    for i in 0..t.sectors.len() { assert t.slots[t.sectors[i].index].to_u64() == i + 1 }
+}
+
+test "grilla: encuentra lo cercano aunque se mueva o se saque" {
+    let g = Grid.new(16.0)
+    for i in 0u32..200 { g.place(i, (i % 20).to_f64() * 7.0 - 70.0, (i / 20).to_f64() * 7.0 - 35.0) }
+    for i in 0u32..200 { if i % 3 == 0 { g.remove(i) } else if i % 3 == 1 { g.place(i, (i % 20).to_f64() * 3.0, 0.0) } }
+    let found: Vec<u32> = []
+    g.near(0.0, 0.0, 20.0, mut found)
+    let want: Vec<u32> = []
+    for i in 0u32..200 {
+        if i % 3 == 0 { continue }
+        let x = if i % 3 == 1 { (i % 20).to_f64() * 3.0 } else { (i % 20).to_f64() * 7.0 - 70.0 }
+        let z = if i % 3 == 1 { 0.0 } else { (i / 20).to_f64() * 7.0 - 35.0 }
+        if x * x + z * z <= 400.0 { want.push(i) }
+    }
+    found.sort()
+    assert found == want
+    found.clear()
+    g.near(0.0, 0.0, 1e30, mut found)
+    assert found.len() == 133
+}
+
+/// Lo que tarda generar un sector es de `worldgen` y se reparte aparte: acá los del lugar ya están.
+test "costo: 20 jugadores juntos, corriendo y disparando" {
+    let h = gt_with(Config { pvp: false, ..gt_config() }, Saved {})
+    for i in 0u32..20 { let _ = gt_join(mut h, "J$i", (i + 1).to_u8(), (i % 5).to_f64() * 8.0 - 16.0, (i / 5).to_f64() * 8.0 - 12.0) }
+    for c in 1u32..=20 { gt_say(mut h, c, .SelectSlot { slot: 4 }) }
+    gt_run(mut h, 1000.0)
+    let fx = h.flat.x
+    let fz = h.flat.z
+    for a in [-250.0f64, 0.0, 250.0] { for b in [-250.0f64, 0.0, 250.0] { h.game.core.terrain.load_around(fx + a, fz + b) } }
+    h.game.timer = StepTimer {}
+    for c in 1u32..=20 { h.clients[c - 1].bytes = 0 }
+    for tick in 0u32..600 {
+        for c in 1u32..=20 {
+            let i = c - 1
+            gt_input(mut h, c, amon.protocol.Button.FORWARD | amon.protocol.Button.RUN, (i + tick / 30).to_f64(), 0.0)
+            if tick % 15 == i % 15 {
+                let e = gt_eyes(h, c)
+                let time = wire_time(h.game.core.time)
+                gt_fire(mut h, c, amon.protocol.Vec3 { x: e.x + i.to_f64().sin(), y: e.y + 0.1, z: e.z + i.to_f64().cos() }, e, time)
+            }
+            if tick % 300 == 0 { gt_say(mut h, c, .Reload) }
+            gt_clear(mut h, c)
+        }
+        gt_ticks(mut h, 1)
+    }
+    let stats = h.game.timer.read()
+    let sent: u64 = 0
+    for c in h.clients { assert !c.closed; sent += c.bytes }
+    // Optimizado y tranquilo, el promedio es de 0,2 ms; el margen es para la máquina cargada y sin optimizar.
+    assert stats.skipped == 0 && stats.p95_ms < TICK_MS
+    assert sent / 20 / 20 < 40960
+}
+
+test "costo: 20 que entran a la vez en lugares distintos no frenan el paso" {
+    let h = gt_new()
+    h.game.core.random.fixed = []
+    for i in 0u32..20 { let _ = gt_hello(mut h, "J$i", (i + 1).to_u8()) }
+    // Sin tiempo de sobra, un paso genera un solo sector: el resto queda para los que siguen.
+    let left = h.game.core.terrain.pending()
+    assert left > 100
+    h.game.core.terrain.pump(0.0)
+    assert h.game.core.terrain.pending() == left - 1
+    gt_run(mut h, 1000.0)
+    assert h.game.core.terrain.pending() < left - 29
+}
+
+test "costo: quietos y juntos, un paso no pide memoria" {
+    let h = gt_new()
+    for i in 0u32..4 { let _ = gt_join(mut h, "J$i", (i + 1).to_u8(), i.to_f64() * 2.0, 0.0) }
+    gt_run(mut h, 3000.0)
+    let backlog: Vec<Backlog> = []
+    let most: u64 = 0
+    let quiet: u32 = 0
+    for _ in 0u32..60 {
+        h.now += TICK_MS
+        let before = std.perf.heap_allocs()
+        h.game.step(h.now, backlog, mut h.out)
+        let used = std.perf.heap_allocs() - before
+        most = std.num.max(most, used)
+        if used == 0 { quiet += 1 }
+        gt_deliver(mut h)
+    }
+    // Alguna lista puede crecer una vez; lo común es cero.
+    assert quiet >= 55 && most <= 4
+}
+
+test "costo: 20.000 piezas, 50 armarios y desgaste repartido" {
+    let h = gt_new()
+    let g = Core.new(amon.worldgen.create_world(amon.worldgen.WorldParams { seed: 7, size: 2048 }), h.game.core.rules, 1)
+    h.game.core = move g
+    let y = h.flat.y
+    for c in 0u32..50 {
+        let cx = h.flat.x + (c % 10).to_f64() * 60.0 - 270.0
+        let cz = h.flat.z + (c / 10).to_f64() * 60.0 - 120.0
+        let stock = amon.game.create_inventory(amon.game.container_slots(amon.protocol.PieceKind.TOOL_CUPBOARD))
+        if c < 25 { let _ = amon.game.add_item(mut stock, amon.protocol.ItemId.WOOD, 1000, 0) }
+        let id = h.game.core.new_id()
+        h.game.core.add_piece(SavedPiece {
+            piece: amon.protocol.BuildPiece { id, piece: amon.protocol.PieceKind.TOOL_CUPBOARD, tier: 1, pos: amon.protocol.Vec3 { x: cx, y, z: cz }, yaw: 0.0, hp: 200, owner: 1 },
+            placed_at: 0.0, items: .Some(stock), extra: PieceExtra { authorized: .Some([1]), upkeep_at: .Some(500.0 + c.to_f64() * 10.0) },
+        })
+        for k in 0u32..399 {
+            let wall = h.game.core.new_id()
+            h.game.core.add_piece(SavedPiece {
+                piece: amon.protocol.BuildPiece {
+                    id: wall, piece: amon.protocol.PieceKind.WALL, tier: amon.protocol.Tier.STONE,
+                    pos: amon.protocol.Vec3 { x: cx + (k % 15).to_f64() * 1.4 - 10.0, y, z: cz + (k / 15).to_f64() * 0.8 - 10.0 }, yaw: 0.0, hp: 500, owner: 1,
+                },
+                placed_at: 0.0, items: .None, extra: PieceExtra { decay_at: .Some(-600000.0) },
+            })
+        }
+    }
+    assert h.game.core.pieces.len() == 20000 && h.game.core.cupboards.len() == 50
+    gt_run(mut h, 3000.0)
+    let stats = h.game.timer.read()
+    assert stats.skipped == 0 && stats.p95_ms < TICK_MS / 2.0
+}
+
+test "recursos: una caja del mundo no impide que vuelva a crecer lo de alrededor; algo construido, sí" {
+    let h = gt_new()
+    let i = h.game.core.pieces.at(h.game.core.crates.items_view()[0]) ?? 0
+    let at = h.game.core.pieces.rows[i].piece.pos
+    let stump = SavedResource { resource_id: 1, kind: 0, x: at.x + 6.0, z: at.z, remaining: 0, respawn_at: 0.0 }
+    restore_resource(mut h.game.core, stump)
+    gt_run(mut h, 1100.0)
+    assert h.game.core.resources.len() == 0
+    let _ = gt_piece(mut h, amon.protocol.PieceKind.SMALL_BOX, at.x + 3.0, at.y, at.z, 150)
+    restore_resource(mut h.game.core, stump)
+    gt_run(mut h, 1100.0)
+    assert h.game.core.resources.len() == 1
+}

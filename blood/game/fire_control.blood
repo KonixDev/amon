@@ -1,0 +1,79 @@
+/// Cadencia, cargador, recarga y cambio de arma: recibe estado + inventario + hora (ms) y los cambia. El
+/// cliente la usa para no mandar tiros imposibles; el servidor, para rechazarlos.
+/// Las balas cargadas viven en `extra` de la casilla; acá solo hay tiempos. Espejo de `shared/src/game/fireControl.ts`.
+/// Lo que devuelve es un `ActionCode`.
+namespace amon.game
+
+pub fn create_fire_state(inv: Vec<amon.protocol.InventorySlot>, slot: u8, now: f64) -> FireState {
+    let item = slot_at(inv, slot).item
+    let deploy = if weapon_of(item) is .Some(def) { def.deploy_ms } else { 0.0 }
+    auto_reload(FireState { slot, item, ready_at: now + deploy }, inv, now)
+}
+
+/// El arma que se recarga sola (arco) y salió vacía empieza a cargarse apenas está lista, si hay con qué.
+priv fn auto_reload(s: FireState, inv: Vec<amon.protocol.InventorySlot>, now: f64) -> FireState {
+    let .Some(def) = ranged_of(s.item) else { return s }
+    if !def.auto_reload || slot_at(inv, s.slot).extra > 0 || count_item(inv, def.ammo) == 0 { return s }
+    FireState { reload_at: .Some(std.f64.max(now, s.ready_at) + def.reload_ms), ..s }
+}
+
+/// Cambia de casilla: corta la recarga (el arco vacío la empieza de nuevo) y no saltea la espera del tiro anterior.
+pub fn select_slot(mut s: FireState, inv: Vec<amon.protocol.InventorySlot>, slot: u8, now: f64) {
+    if !is_slot(slot) || (slot == s.slot && slot_at(inv, slot).item == s.item) { return }
+    let next = create_fire_state(inv, slot, now)
+    s = auto_reload(FireState { ready_at: std.f64.max(next.ready_at, s.ready_at), ..next }, inv, now)
+}
+
+/// Llamar en cada tick y antes de cada acción: termina la recarga y nota si cambió el arma de la casilla.
+pub fn tick_fire(mut s: FireState, mut inv: Vec<amon.protocol.InventorySlot>, now: f64) -> u8 {
+    let held = slot_at(inv, s.slot)
+    if held.item != s.item {
+        let slot = s.slot
+        select_slot(mut s, inv, slot, now)
+        return amon.protocol.ActionCode.OK
+    }
+    let .Some(reload_at) = s.reload_at else { return amon.protocol.ActionCode.OK }
+    if now < reload_at { return amon.protocol.ActionCode.OK }
+    s.reload_at = .None
+    let .Some(def) = ranged_of(s.item) else { return amon.protocol.ActionCode.OK }
+    let loaded = held.extra.to_u32()
+    if loaded >= def.magazine { return amon.protocol.ActionCode.OK }
+    let moved = std.num.min(def.magazine - loaded, count_item(inv, def.ammo))
+    if take_item(mut inv, def.ammo, moved) { set_loaded(mut inv, s.slot, (loaded + moved).to_u16()) }
+    amon.protocol.ActionCode.OK
+}
+
+/// Empieza a recargar. `INVALID` si no hace falta, `TOO_FAST` si ya está, `NO_AMMO` si no hay con qué.
+pub fn start_reload(mut s: FireState, mut inv: Vec<amon.protocol.InventorySlot>, now: f64) -> u8 {
+    tick_fire(mut s, mut inv, now)
+    let .Some(def) = ranged_of(s.item) else { return amon.protocol.ActionCode.INVALID }
+    if slot_at(inv, s.slot).extra.to_u32() >= def.magazine { return amon.protocol.ActionCode.INVALID }
+    if s.reload_at.is_some() { return amon.protocol.ActionCode.TOO_FAST }
+    if count_item(inv, def.ammo) == 0 { return amon.protocol.ActionCode.NO_AMMO }
+    s.reload_at = .Some(std.f64.max(now, s.ready_at) + def.reload_ms)
+    amon.protocol.ActionCode.OK
+}
+
+/// Un tiro del arma en la mano: gasta una bala cargada. `tolerance_ms` perdona el vaivén de la red sin
+/// subir la cadencia media, porque la espera siguiente se cuenta desde la hora que correspondía.
+pub fn try_fire(mut s: FireState, mut inv: Vec<amon.protocol.InventorySlot>, now: f64, tolerance_ms: f64) -> u8 {
+    tick_fire(mut s, mut inv, now)
+    let .Some(def) = ranged_of(s.item) else { return amon.protocol.ActionCode.INVALID }
+    if s.reload_at.is_some() || now < s.ready_at - tolerance_ms { return amon.protocol.ActionCode.TOO_FAST }
+    let loaded = slot_at(inv, s.slot).extra
+    if loaded == 0 { return amon.protocol.ActionCode.NO_AMMO }
+    s.ready_at = std.f64.max(now, s.ready_at) + def.interval_ms
+    set_loaded(mut inv, s.slot, loaded - 1)
+    if def.auto_reload && loaded == 1 { start_reload(mut s, mut inv, now) }
+    amon.protocol.ActionCode.OK
+}
+
+/// Un golpe con la herramienta en la mano. Mismas reglas de tiempo que `try_fire`, sin munición.
+pub fn try_swing(mut s: FireState, mut inv: Vec<amon.protocol.InventorySlot>, now: f64, tolerance_ms: f64) -> u8 {
+    tick_fire(mut s, mut inv, now)
+    let .Some(def) = weapon_of(s.item) else { return amon.protocol.ActionCode.INVALID }
+    if def.ranged { return amon.protocol.ActionCode.INVALID }
+    if now < s.ready_at - tolerance_ms { return amon.protocol.ActionCode.TOO_FAST }
+    s.ready_at = std.f64.max(now, s.ready_at) + def.interval_ms
+    amon.protocol.ActionCode.OK
+}

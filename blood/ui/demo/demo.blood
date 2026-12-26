@@ -1,0 +1,212 @@
+/// Las vistas sin juego: el estado entra como JSON (`estados.ts`, con los nombres de TypeScript) y sale el árbol.
+/// Es para mirar y comparar, no va en `client.wasm`. Un JSON que no cierra frena el programa: lo escribimos nosotros.
+namespace amon.ui.demo
+
+struct Demo { ui: amon.ui.Ui, state: amon.ui.UiState }
+
+pub fn main() {}
+
+priv fn number(c: std.json.Cursor, key: str) -> f64 { try { c.f64_or(key, 0.0)? } catch { std.json.Bad => 0.0 } }
+priv fn whole(c: std.json.Cursor, key: str) -> u32 { number(c, key).to_u32() }
+priv fn byte(c: std.json.Cursor, key: str) -> u8 { whole(c, key).to_u8() }
+priv fn yes(c: std.json.Cursor, key: str) -> bool { try { c.bool_or(key, false)? } catch { std.json.Bad => false } }
+priv fn text(c: std.json.Cursor, key: str) -> str { try { c.str_or(key, "")? } catch { std.json.Bad => "" } }
+/// Nada si falta o es `null`.
+priv fn part(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> { try { c.opt_field(key)? } catch { std.json.Bad => .None } }
+/// Los elementos de una lista, cada uno con su texto.
+priv fn list(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if part(c, key) is .Some(found) {
+        let items = found
+        try {
+            while items.next_elem()? is .Some(e) { out.push(std.text.from_utf8_lossy(e.raw()?)) }
+        } catch { std.json.Bad => { assert false } }
+    }
+    out
+}
+
+priv fn slots(c: std.json.Cursor, key: str) -> Vec<amon.protocol.InventorySlot> {
+    let out: Vec<amon.protocol.InventorySlot> = []
+    for raw in list(c, key) {
+        let e = std.json.Cursor.new(raw)
+        out.push(amon.protocol.InventorySlot { item: byte(e, "item"), count: whole(e, "count").to_u16(), extra: whole(e, "extra").to_u16() })
+    }
+    out
+}
+priv fn vec3(c: std.json.Cursor) -> amon.protocol.Vec3 { amon.protocol.Vec3 { x: number(c, "x"), y: number(c, "y"), z: number(c, "z") } }
+priv fn piece(c: std.json.Cursor, key: str) -> Option<amon.protocol.BuildPiece> {
+    let .Some(p) = part(c, key) else { return .None }
+    .Some(amon.protocol.BuildPiece {
+        id: whole(p, "id"), piece: byte(p, "piece"), tier: byte(p, "tier"), pos: amon.protocol.Vec3 {}, yaw: 0.0, hp: whole(p, "hp").to_u16(),
+        owner: whole(p, "owner"), state: byte(p, "state"),
+    })
+}
+
+priv fn read_target(c: std.json.Cursor) -> amon.ui.Target {
+    let tap: Option<amon.ui.UseLabel> = match text(c, "tap") {
+        "open" => .Some(.Open)
+        "openDoor" => .Some(.OpenDoor)
+        "closeDoor" => .Some(.CloseDoor)
+        "turnOn" => .Some(.TurnOn)
+        "turnOff" => .Some(.TurnOff)
+        "craft" => .Some(.Craft)
+        "addLock" => .Some(.AddLock)
+        _ => .None
+    }
+    amon.ui.Target { id: whole(c, "id"), piece: byte(c, "piece"), tap, pick_up: yes(c, "pickUp"), lock_menu: yes(c, "lockMenu") }
+}
+
+priv fn read_error(c: std.json.Cursor) -> amon.ui.EntryError {
+    match text(c, "type") {
+        "offline" => .Offline
+        "address" => .Address
+        "name" => .Name
+        "webgl" => .Webgl
+        _ => .Reject { code: byte(c, "code"), detail: text(c, "detail") }
+    }
+}
+
+priv fn read_ui(mut s: amon.ui.UiState, c: std.json.Cursor) {
+    s.screen = match text(c, "screen") {
+        "loading" => .Loading
+        "game" => .Game
+        _ => .Entry
+    }
+    s.panel = match text(c, "panel") {
+        "inventory" => .Inventory
+        "chat" => .Chat
+        "code" => .Code
+        "hammer" => .Hammer
+        "plan" => .Plan
+        "lock" => .Lock
+        _ => .None
+    }
+    s.step = match text(c, "step") {
+        "world" => .World
+        "assets" => .Assets
+        "terrain" => .Terrain
+        "shaders" => .Shaders
+        "ready" => .Ready
+        _ => .Connect
+    }
+    if part(c, "error") is .Some(e) { s.error = .Some(read_error(e)) }
+    s.fraction = number(c, "fraction")
+    s.retry = whole(c, "retry")
+    s.locked = yes(c, "locked")
+    s.scripted = yes(c, "scripted")
+    if part(c, "code") is .Some(e) { s.code = .Some(amon.ui.CodeAsk { piece_id: whole(e, "pieceId"), set: text(e, "mode") == "set" }) }
+    s.hp = whole(c, "hp")
+    s.hunger = whole(c, "hunger")
+    s.thirst = whole(c, "thirst")
+    s.inventory = slots(c, "inventory")
+    s.selected = byte(c, "selected")
+    if part(c, "busy") is .Some(e) { s.busy = .Some(amon.ui.Busy { key: whole(e, "key"), ms: number(e, "ms"), item: byte(e, "item") }) }
+    s.aiming = yes(c, "aiming")
+    for raw in list(c, "gathered") {
+        let e = std.json.Cursor.new(raw)
+        s.gathered.push(amon.ui.Gathered { key: whole(e, "key"), until: number(e, "until"), item: byte(e, "item"), count: whole(e, "count") })
+    }
+    for raw in list(c, "feed") {
+        let e = std.json.Cursor.new(raw)
+        s.feed.push(amon.ui.FeedLine { key: whole(e, "key"), until: number(e, "until"), killer: text(e, "killer"), victim: text(e, "victim"), item: byte(e, "item") })
+    }
+    for raw in list(c, "chat") {
+        let e = std.json.Cursor.new(raw)
+        s.chat.push(amon.ui.ChatLine { key: whole(e, "key"), until: number(e, "until"), from: text(e, "from"), text: text(e, "text"), kind: byte(e, "kind") })
+    }
+    for raw in list(c, "hurt") {
+        let e = std.json.Cursor.new(raw)
+        s.hurt.push(amon.ui.HurtMark { key: whole(e, "key"), until: number(e, "until"), angle: number(e, "angle") })
+    }
+    if part(c, "hit") is .Some(e) { s.hit = .Some(amon.ui.HitMark { key: whole(e, "key"), until: number(e, "until"), killed: yes(e, "killed"), head: yes(e, "head") }) }
+    if part(c, "death") is .Some(e) {
+        s.death = .Some(amon.ui.DeathInfo { killer: text(e, "killer"), item: byte(e, "item"), distance: number(e, "distance"), own: yes(e, "self") })
+    }
+    s.can_take = yes(c, "canTake")
+    if part(c, "target") is .Some(e) { s.target = .Some(read_target(e)) }
+    s.lifting = yes(c, "lifting")
+    s.hammer_target = piece(c, "hammerTarget")
+    s.menu_piece = piece(c, "menuPiece")
+    if part(c, "build") is .Some(e) { s.build = .Some(amon.ui.BuildHint { piece: byte(e, "piece"), code: byte(e, "code") }) }
+    if part(c, "notice") is .Some(e) { s.notice = .Some(amon.ui.Notice { key: whole(e, "key"), until: number(e, "until"), code: byte(e, "code"), text: text(e, "text") }) }
+}
+
+priv fn read_stash(mut s: amon.ui.StashState, c: std.json.Cursor) {
+    if part(c, "container") is .Some(e) {
+        s.container = .Some(amon.ui.OpenContainer { piece_id: whole(e, "pieceId"), piece: byte(e, "piece"), on: yes(e, "on"), slots: slots(e, "slots") })
+    }
+    for raw in list(c, "queue") {
+        let e = std.json.Cursor.new(raw)
+        s.queue.push(amon.protocol.CraftJobView { item: byte(e, "item"), count: byte(e, "count"), left_ms: whole(e, "leftMs"), total_ms: whole(e, "totalMs") })
+    }
+    s.queue_at = number(c, "queueAt")
+    for raw in list(c, "learned") {
+        let e = std.json.Cursor.new(raw)
+        s.learned.push((try { e.as_u64()? } catch { std.json.Bad => 0 }).to_u8())
+    }
+    s.workbench = byte(c, "workbench")
+    for raw in list(c, "beds") {
+        let e = std.json.Cursor.new(raw)
+        let pos = if part(e, "pos") is .Some(p) { vec3(p) } else { amon.protocol.Vec3 {} }
+        s.beds.push(amon.protocol.Bed { piece_id: whole(e, "pieceId"), pos, ready_in_ms: whole(e, "readyInMs") })
+    }
+    s.beds_at = number(c, "bedsAt")
+}
+
+/// `state` = `DemoState` de `estados.ts`. Con `desktop` distinto de `null`, como en el programa instalado.
+@export("amon_demo_new")
+pub fn create(state: [u8]) -> u64 {
+    let c = std.json.Cursor.new(state)
+    let s = amon.ui.UiState.new()
+    if part(c, "ui") is .Some(e) { read_ui(mut s, e) }
+    if part(c, "stash") is .Some(e) { read_stash(mut s.stash, e) }
+    if part(c, "claim") is .Some(e) { s.claim = amon.ui.ClaimInfo { state: byte(e, "state"), upkeep_sec: whole(e, "upkeepSec"), at: number(e, "at") } }
+    if part(c, "at") is .Some(e) { s.at = vec3(e) }
+    s.piece = byte(c, "piece")
+    s.yaw = number(c, "yaw")
+    let boot = amon.ui.Boot { name: text(c, "name"), host: text(c, "host"), desktop: part(c, "desktop").is_some() }
+    let u = amon.ui.Ui.new(boot)
+    if part(c, "shared").is_some() {
+        let shared: Vec<str> = []
+        for raw in list(c, "shared") { shared.push(try { std.json.Cursor.new(raw).as_str()? } catch { std.json.Bad => "" }) }
+        u.view.shared = .Some(shared)
+    }
+    std.hot.box_new(Demo { ui: u, state: s })
+}
+
+/// 1 = el árbol cambió. Los pedidos al juego se descartan: acá no hay juego.
+@export("amon_demo_draw")
+pub fn draw(h: u64, now: f64) -> u32 {
+    let d = std.hot.box_take<Demo>(h)
+    d.ui.update(d.state, now)
+    let _ = d.ui.take_commands()
+    let changed = d.ui.draw(d.state, now)
+    std.hot.box_put(h, move d)
+    if changed { 1 } else { 0 }
+}
+
+/// Copia el árbol en `out` si entra; devuelve cuánto ocupa.
+@export("amon_demo_tree")
+pub fn tree(h: u64, mut out: [u8]) -> u32 {
+    let d = std.hot.box_take<Demo>(h)
+    let bytes = d.ui.tree()
+    let size = bytes.len()
+    if size <= out.len() { for i in 0..size { out[i] = bytes[i] } }
+    std.hot.box_put(h, move d)
+    size.to_u32()
+}
+
+@export("amon_demo_event")
+pub fn event(h: u64, handler: u32, kind: u32, value: [u8], x: f64, y: f64, now: f64) {
+    let d = std.hot.box_take<Demo>(h)
+    d.ui.event(d.state, handler, kind, value, x, y, now)
+    std.hot.box_put(h, move d)
+}
+
+/// Lo que contestaría `/info` (0) o el programa de escritorio (1), en JSON.
+@export("amon_demo_answer")
+pub fn answer(h: u64, what: u32, data: [u8]) {
+    let d = std.hot.box_take<Demo>(h)
+    if what == 0 { d.ui.info_arrived(d.ui.view.look_seq, data.len() > 0, data) } else { d.ui.status_arrived(data) }
+    std.hot.box_put(h, move d)
+}

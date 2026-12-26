@@ -1,0 +1,84 @@
+namespace amon.ui
+
+test "pared de paja sana en zona propia ofrece madera, piedra y metal, y reparar dice entera" {
+    let wall = piece_of(amon.protocol.PieceKind.WALL, amon.protocol.Tier.TWIG, 10, 0)
+    let plan = hammer_options(wall, bag_of([(amon.protocol.ItemId.WOOD, 120), (amon.protocol.ItemId.STONE, 50)]), amon.protocol.ClaimState.OWN)
+    assert plan.is_structure && !plan.max_tier && plan.upgrades.len() == 3
+    assert plan.upgrades[0].tier == amon.protocol.Tier.WOOD && plan.upgrades[0].reason.is_none()
+    assert plan.upgrades[1].tier == amon.protocol.Tier.STONE && plan.upgrades[1].reason == .Some(.NoResources)
+    assert plan.upgrades[2].tier == amon.protocol.Tier.METAL && plan.upgrades[2].reason == .Some(.NoResources)
+    assert plan.upgrades[1].cost == [CostLine { item: amon.protocol.ItemId.STONE, count: 180, have: 50, missing: 130 }]
+    assert plan.repair == .Some(.Full) && plan.can_demolish && plan.demolish.is_none()
+}
+
+test "pared de metal dañada no tiene más niveles y sí reparar con su costo" {
+    let wall = piece_of(amon.protocol.PieceKind.WALL, amon.protocol.Tier.METAL, 500, 0)
+    let plan = hammer_options(wall, bag_of([(amon.protocol.ItemId.METAL, 30)]), amon.protocol.ClaimState.NONE)
+    assert plan.upgrades.is_empty() && plan.max_tier && plan.repair.is_none()
+    assert plan.repair_cost == [CostLine { item: amon.protocol.ItemId.METAL, count: 30, have: 30, missing: 0 }]
+}
+
+test "en zona ajena todo queda bloqueado por zona ajena, salvo reparar lo entero" {
+    let rich = bag_of([(amon.protocol.ItemId.STONE, 500), (amon.protocol.ItemId.WOOD, 500)])
+    let foreign = amon.protocol.ClaimState.FOREIGN
+    let damaged = hammer_options(piece_of(amon.protocol.PieceKind.WALL, amon.protocol.Tier.WOOD, 100, 0), rich, foreign)
+    assert damaged.upgrades.len() > 0
+    for up in damaged.upgrades { assert up.reason == .Some(.Foreign) }
+    assert damaged.repair == .Some(.Foreign) && damaged.demolish == .Some(.Foreign)
+    assert hammer_options(piece_of(amon.protocol.PieceKind.WALL, amon.protocol.Tier.WOOD, 250, 0), rich, foreign).repair == .Some(.Full)
+}
+
+test "puerta solo mejora de madera a metal y lo colocable solo se repara" {
+    let own = amon.protocol.ClaimState.OWN
+    let door = hammer_options(piece_of(amon.protocol.PieceKind.DOOR, amon.protocol.Tier.WOOD, 100, 0),
+        bag_of([(amon.protocol.ItemId.METAL, 80), (amon.protocol.ItemId.WOOD, 30)]), own)
+    assert door.upgrades.len() == 1 && door.upgrades[0].tier == amon.protocol.Tier.METAL
+    assert door.repair.is_none() && door.can_demolish
+    let box = hammer_options(piece_of(amon.protocol.PieceKind.SMALL_BOX, amon.protocol.Tier.WOOD, 75, 0), bag_of([(amon.protocol.ItemId.WOOD, 10)]), own)
+    assert !box.is_structure && box.upgrades.is_empty() && !box.max_tier && !box.can_demolish
+    assert box.repair == .Some(.NoResources) && box.repair_cost[0].missing > 0
+}
+
+test "zona: descuenta segundos sin ir abajo de 0 y marca rojo con menos de 2 horas o sin materiales" {
+    let own = ClaimInfo { state: amon.protocol.ClaimState.OWN, upkeep_sec: 7210, at: 1000.0 }
+    assert upkeep_remaining_sec(own, 1000.0) == 7210 && !is_low_upkeep(own, 1000.0)
+    assert upkeep_remaining_sec(own, 16000.0) == 7195 && is_low_upkeep(own, 16000.0)
+    assert upkeep_remaining_sec(own, 9000000.0) == 0
+    assert is_low_upkeep(ClaimInfo { upkeep_sec: 0, ..own }, 1000.0)
+    assert upkeep_remaining_sec(ClaimInfo { state: amon.protocol.ClaimState.FOREIGN, ..own }, 1000.0) == 0
+    assert !is_low_upkeep(ClaimInfo { state: amon.protocol.ClaimState.FOREIGN, upkeep_sec: 0, ..own }, 1000.0)
+}
+
+test "mantenimiento y tiempos en español" {
+    assert ClaimText.upkeep(0) == "Sin materiales" && ClaimText.upkeep(45) == "< 1 min" && ClaimText.upkeep(300) == "5 min"
+    assert ClaimText.upkeep(7500) == "2 h 5 min" && ClaimText.upkeep(90000) == "1 d 1 h"
+    assert ClaimText.upkeep(86400) == "1 d" && ClaimText.upkeep(7200) == "2 h"
+    assert seconds_text(1500.0) == "2 s" && seconds_text(65000.0) == "1:05 min" && seconds_text(0.0) == "0 s"
+    assert MapText.km(4096) == "4 × 4 km" && MapText.ready(12.6, 0.417) == "Mundo generado en 13 ms. 42 % es tierra."
+}
+
+test "traduce cada rechazo especial del martillo y la cerradura" {
+    let too_fast = amon.protocol.ActionCode.TOO_FAST
+    let invalid = amon.protocol.ActionCode.INVALID
+    let enter = amon.protocol.UseAction.ENTER_CODE
+    assert action_notice(amon.protocol.ActionKind.REPAIR, too_fast, 0) == .Some(HammerText.DAMAGED_RECENTLY)
+    assert action_notice(amon.protocol.ActionKind.UPGRADE, too_fast, 0) == .Some(HammerText.DAMAGED_RECENTLY)
+    assert action_notice(amon.protocol.ActionKind.DEMOLISH, invalid, 0) == .Some(HammerText.DEMOLISH_EXPIRED)
+    assert action_notice(amon.protocol.ActionKind.REPAIR, invalid, 0) == .Some(HammerText.reason(.Full))
+    assert action_notice(amon.protocol.ActionKind.USE, amon.protocol.ActionCode.WRONG_CODE, enter) == .Some(LockText.WRONG_CODE)
+    assert action_notice(amon.protocol.ActionKind.USE, too_fast, enter) == .Some(LockText.WAIT)
+    assert action_notice(amon.protocol.ActionKind.FIRE, too_fast, 0).is_none()
+    assert action_notice(amon.protocol.ActionKind.BUILD, amon.protocol.ActionCode.NOT_AUTHORIZED, 0) == .Some("Esta zona es de otro")
+    assert action_notice(amon.protocol.ActionKind.UPGRADE, amon.protocol.ActionCode.OK, 0).is_none()
+    assert action_notice(amon.protocol.ActionKind.RESPAWN_AT, too_fast, 0) == .Some(DeathText.BED_COOLING)
+    assert action_notice(amon.protocol.ActionKind.CLOSE_CONTAINER, invalid, 0).is_none()
+}
+
+test "muerte: quién lo puso, sin dueño conectado, propio y descarga de cerradura" {
+    let charge = amon.protocol.ItemId.EXPLOSIVE_CHARGE
+    assert death_message(DeathInfo { killer: "Beto", item: charge, distance: 3.4 }) == .Some("Te mató Beto con carga explosiva, a 3 m.")
+    assert death_message(DeathInfo { item: charge, distance: 2.0 }) == .Some("Te mató una carga explosiva.")
+    assert death_message(DeathInfo { item: amon.protocol.ItemId.HOMEMADE_BOMB, own: true }) == .Some("Te mató tu propia bomba casera.")
+    assert death_message(DeathInfo { item: amon.protocol.ItemId.CODE_LOCK }) == .Some(DeathText.BY_CODE_LOCK)
+    assert death_message(DeathInfo {}).is_none()
+}

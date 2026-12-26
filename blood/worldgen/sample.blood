@@ -1,0 +1,327 @@
+/// Altura final del terreno en cualquier punto, y qué hay ahí.
+namespace amon.worldgen
+
+/// Lado de la celda gruesa, en metros.
+priv const CELL: f64 = 16.0
+priv const CELL_SIDE: u64 = 16
+/// Lado del cubo de los índices espaciales, en metros.
+priv const BUCKET: f64 = 64.0
+priv const BUCKET_SIDE: u64 = 64
+/// Ancho del talud a cada lado del río y del camino.
+priv const RIVER_BANK: f64 = 18.0
+priv const ROAD_BANK: f64 = 13.0
+/// Cuánto sube la cornisa de un acantilado pleno.
+priv const CLIFF_RISE: f64 = 21.0
+
+/// Radio hasta el que un sitio deforma el terreno.
+@inline
+priv fn site_outer_radius(radius: f64) -> f64 { radius * 1.8 + 30.0 }
+
+priv fn sample_grid(grid: [f32], n: u64, x: f64, z: f64) -> f64 {
+    let last = (n - 1).to_f64()
+    let half = last * CELL * 0.5
+    let gx = clamp((x + half) / CELL, 0.0, last)
+    let gz = clamp((z + half) / CELL, 0.0, last)
+    let cx = gx.floor().min(last - 1.0)
+    let cz = gz.floor().min(last - 1.0)
+    let fx = gx - cx
+    let fz = gz - cz
+    let i = cz.to_u64() * n + cx.to_u64()
+    let v0 = grid[i].to_f64()
+    let v1 = grid[i + n].to_f64()
+    let a = v0 + (grid[i + 1].to_f64() - v0) * fx
+    let b = v1 + (grid[i + n + 1].to_f64() - v1) * fx
+    a + (b - a) * fz
+}
+
+/// Nodos y pesos de la B-spline cúbica en un punto: segunda derivada continua, sin aristas de grilla ni rebotes.
+priv struct Spline {
+    rows: [u64; 4]
+    cols: [u64; 4]
+    u: [f64; 4]
+    v: f64
+    iv: f64
+    v1: f64
+    v2: f64
+}
+
+priv fn spline_at(n: u64, x: f64, z: f64) -> Spline {
+    let last = (n - 1).to_f64()
+    let half = last * CELL * 0.5
+    let gx = clamp((x + half) / CELL, 0.0, last)
+    let gz = clamp((z + half) / CELL, 0.0, last)
+    let cx = gx.floor().min(last - 1.0)
+    let cz = gz.floor().min(last - 1.0)
+    let u = gx - cx
+    let v = gz - cz
+    let iu = 1.0 - u
+    let iv = 1.0 - v
+    let ix = cx.to_u64()
+    let iz = cz.to_u64()
+    let r1 = iz * n
+    let r2 = r1 + n
+    Spline {
+        rows: [if iz > 0 { r1 - n } else { r1 }, r1, r2, if iz < n - 2 { r2 + n } else { r2 }],
+        cols: [if ix > 0 { ix - 1 } else { 0 }, ix, ix + 1, if ix < n - 2 { ix + 2 } else { n - 1 }],
+        u: [iu * iu * iu, 3.0 * u * u * u - 6.0 * u * u + 4.0, 3.0 * iu * iu * iu - 6.0 * iu * iu + 4.0, u * u * u],
+        v,
+        iv,
+        v1: 3.0 * v * v * v - 6.0 * v * v + 4.0,
+        v2: 3.0 * iv * iv * iv - 6.0 * iv * iv + 4.0,
+    }
+}
+
+@inline
+priv fn spline_row(grid: [f32], s: Spline, k: u64) -> f64 {
+    let r = s.rows[k]
+    grid[r + s.cols[0]].to_f64() * s.u[0] + grid[r + s.cols[1]].to_f64() * s.u[1] +
+        grid[r + s.cols[2]].to_f64() * s.u[2] + grid[r + s.cols[3]].to_f64() * s.u[3]
+}
+
+priv fn spline_value(grid: [f32], s: Spline) -> f64 {
+    let a = spline_row(grid, s, 0)
+    let b = spline_row(grid, s, 1)
+    let c = spline_row(grid, s, 2)
+    let d = spline_row(grid, s, 3)
+    (a * s.iv * s.iv * s.iv + b * s.v1 + c * s.v2 + d * s.v * s.v * s.v) / 36.0
+}
+
+/// Altura natural: sin ríos, caminos ni sitios.
+priv fn natural_height(g: Globals, x: f64, z: f64) -> f64 {
+    let n = g.n.to_u64()
+    let s = spline_at(n, x, z)
+    let base = spline_value(g.height, s)
+    let p: [u8] = g.perm
+    // El relieve fino se apaga en la orilla para que la línea de costa no se rompa en charcos.
+    let inland = smoothstep(1.5, 14.0, if base < 0.0 { -base * 0.7 } else { base })
+    let detail = noise(p, x * 0.083, z * 0.083, 60.0) * 0.16
+    if inland > 0.0 {
+        let rough = sample_grid(g.rough, n, x, z)
+        detail += inland * noise(p, x * 0.021, z * 0.021, 61.0) * (1.3 + rough * 2.5)
+        if rough > 0.02 {
+            detail += inland * rough * (ridged(p, x * 0.0083, z * 0.0083, 4, 62.0) - 0.42) * 34.0
+        }
+    }
+    let h = base + detail
+    let cliff = spline_value(g.cliff, s)
+    if cliff <= 0.0 || base < -3.0 { return h }
+    // La cornisa sube de golpe a pocos metros del agua, con el borde mordido por el ruido.
+    let d = spline_value(g.coast, s) + noise(p, x * 0.037, z * 0.037, 63.0) * 7.0
+    h + CLIFF_RISE * cliff * smoothstep(7.0, 24.0, d)
+}
+
+/// Lo que hay en un punto.
+priv struct Feature {
+    river_weight: f64 = 0.0
+    /// 1 en el cauce, 0 fuera.
+    river_core: f64 = 0.0
+    river_bed: f64 = 0.0
+    river_level: f64 = 0.0
+    road_weight: f64 = 0.0
+    road_height: f64 = 0.0
+    /// Metros hasta el borde de la calzada (negativo adentro).
+    road_edge: f64 = 1e9
+    site_weight: f64 = 0.0
+    site_height: f64 = 0.0
+    /// Metros hasta el borde del sitio (negativo adentro).
+    site_edge: f64 = 1e9
+}
+
+priv fn bucket_of(size: f64, x: f64, z: f64) -> u64 {
+    let nb = size / BUCKET
+    let bx = clamp(((x + size * 0.5) / BUCKET).floor(), 0.0, nb - 1.0)
+    let bz = clamp(((z + size * 0.5) / BUCKET).floor(), 0.0, nb - 1.0)
+    bz.to_u64() * nb.to_u64() + bx.to_u64()
+}
+
+priv fn sample_features(g: Globals, x: f64, z: f64) -> Feature {
+    let f = Feature {}
+    let b = bucket_of((g.n - 1).to_f64() * CELL, x, z)
+    sample_rivers(mut f, g.rivers, g.river_index, b, x, z)
+    sample_roads(mut f, g.roads, g.road_index, b, x, z)
+    sample_sites(mut f, g.sites, g.site_index, b, x, z)
+    f
+}
+
+priv fn sample_rivers(mut f: Feature, seg: [f32], index: BucketIndex, b: u64, x: f64, z: f64) {
+    let sum: f64 = 0.0
+    for k in index.start[b]..index.start[b + 1] {
+        let o = index.items[k].to_u64() * 8
+        let ax = seg[o].to_f64()
+        let az = seg[o + 1].to_f64()
+        let dx = seg[o + 4].to_f64() - ax
+        let dz = seg[o + 5].to_f64() - az
+        let t = clamp(((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz), 0.0, 1.0)
+        let ex = x - ax - dx * t
+        let ez = z - az - dz * t
+        let half = seg[o + 3].to_f64() + (seg[o + 7].to_f64() - seg[o + 3].to_f64()) * t
+        let d2 = ex * ex + ez * ez
+        let reach = half + RIVER_BANK
+        if d2 >= reach * reach { continue }
+        let d = d2.sqrt()
+        let w = 1.0 - smoothstep(half, reach, d)
+        let level = seg[o + 2].to_f64() + (seg[o + 6].to_f64() - seg[o + 2].to_f64()) * t
+        let q = if d < half { 1.0 - d2 / (half * half) } else { 0.0 }
+        let k2 = w / (0.5 + d2)
+        sum += k2
+        f.river_level += k2 * level
+        f.river_bed += k2 * (level - (0.3 + half * 0.14) * q)
+        if w > f.river_weight { f.river_weight = w }
+        let core = 1.0 - smoothstep(half, half + 3.0, d)
+        if core > f.river_core { f.river_core = core }
+    }
+    if sum > 0.0 {
+        f.river_level /= sum
+        f.river_bed /= sum
+    }
+}
+
+priv fn sample_roads(mut f: Feature, seg: [f32], index: BucketIndex, b: u64, x: f64, z: f64) {
+    let sum: f64 = 0.0
+    for k in index.start[b]..index.start[b + 1] {
+        let o = index.items[k].to_u64() * 8
+        let ax = seg[o].to_f64()
+        let az = seg[o + 1].to_f64()
+        let dx = seg[o + 4].to_f64() - ax
+        let dz = seg[o + 5].to_f64() - az
+        let t = clamp(((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz), 0.0, 1.0)
+        let ex = x - ax - dx * t
+        let ez = z - az - dz * t
+        let half = seg[o + 3].to_f64()
+        let d2 = ex * ex + ez * ez
+        let reach = half + ROAD_BANK
+        if d2 >= reach * reach { continue }
+        let edge = d2.sqrt() - half
+        if edge < f.road_edge { f.road_edge = edge }
+        let w = 1.0 - smoothstep(1.0, ROAD_BANK, edge)
+        let k2 = w / (0.5 + d2)
+        sum += k2
+        f.road_height += k2 * (seg[o + 2].to_f64() + (seg[o + 6].to_f64() - seg[o + 2].to_f64()) * t)
+        if w > f.road_weight { f.road_weight = w }
+    }
+    if sum > 0.0 { f.road_height /= sum }
+}
+
+priv fn sample_sites(mut f: Feature, sites: [f32], index: BucketIndex, b: u64, x: f64, z: f64) {
+    let sum: f64 = 0.0
+    for k in index.start[b]..index.start[b + 1] {
+        let o = index.items[k].to_u64() * 5
+        let dx = x - sites[o].to_f64()
+        let dz = z - sites[o + 2].to_f64()
+        let r = sites[o + 3].to_f64()
+        let edge = (dx * dx + dz * dz).sqrt() - r
+        if edge < f.site_edge { f.site_edge = edge }
+        let w = 1.0 - smoothstep(2.0, site_outer_radius(r) - r, edge)
+        if w <= 0.0 { continue }
+        if w > f.site_weight { f.site_weight = w }
+        let k2 = w * w * w
+        sum += k2
+        f.site_height += k2 * sites[o + 1].to_f64()
+    }
+    if sum > 0.0 { f.site_height /= sum }
+}
+
+/// Altura final y lo que se encontró en ese punto.
+priv struct Surface {
+    h: f64
+    at: Feature
+}
+
+priv fn surface(g: Globals, x: f64, z: f64) -> Surface {
+    let h = natural_height(g, x, z)
+    let f = sample_features(g, x, z)
+    if f.river_weight > 0.0 { h += (f.river_bed - h) * f.river_weight }
+    if f.site_weight > 0.0 { h += (f.site_height - h) * f.site_weight }
+    // El camino va al final: adentro del sitio ya tiene su misma altura y en el talud manda él.
+    if f.road_weight > 0.0 { h += (f.road_height - h) * f.road_weight }
+    Surface { h, at: f }
+}
+
+/// Bosque 0–1 según humedad, altura y claros. `h` es la altura del punto.
+priv fn forest_density(g: Globals, x: f64, z: f64, h: f64) -> f64 {
+    if h < 2.5 { return 0.0 }
+    let moisture = sample_grid(g.moisture, g.n.to_u64(), x, z)
+    let patch = noise(g.perm, x * 0.0061, z * 0.0061, 70.0) * 0.3 + noise(g.perm, x * 0.017, z * 0.017, 71.0) * 0.16
+    let clearing = smoothstep(0.42, 0.62, noise(g.perm, x * 0.0113, z * 0.0113, 72.0))
+    let wooded = smoothstep(0.4, 0.62, moisture + patch)
+    let altitude = smoothstep(2.5, 9.0, h) * (1.0 - smoothstep(95.0, 150.0, h))
+    wooded * altitude * (1.0 - clearing)
+}
+
+@derive(Copy)
+priv struct Rect {
+    x0: f64
+    z0: f64
+    x1: f64
+    z1: f64
+}
+
+/// Los cubos que toca un rectángulo, los dos extremos incluidos.
+@derive(Copy)
+priv struct BucketSpan {
+    x0: u64
+    z0: u64
+    x1: u64
+    z1: u64
+}
+
+priv fn bucket_span(size: u32, r: Rect) -> BucketSpan {
+    let half = size.to_f64() * 0.5
+    let last = size.to_f64() / BUCKET - 1.0
+    BucketSpan {
+        x0: clamp(((r.x0 + half) / BUCKET).floor(), 0.0, last).to_u64(),
+        z0: clamp(((r.z0 + half) / BUCKET).floor(), 0.0, last).to_u64(),
+        x1: clamp(((r.x1 + half) / BUCKET).floor(), 0.0, last).to_u64(),
+        z1: clamp(((r.z1 + half) / BUCKET).floor(), 0.0, last).to_u64(),
+    }
+}
+
+/// Reparte rectángulos en cubos de 64 m, en orden estable.
+priv fn build_index(size: u32, rects: [Rect]) -> BucketIndex {
+    let nb = size.to_u64() / BUCKET_SIDE
+    let start: Vec<u32> = Vec.filled(nb * nb + 1, 0)
+    for r in rects {
+        let s = bucket_span(size, r)
+        for bz in s.z0..=s.z1 { for bx in s.x0..=s.x1 { start[bz * nb + bx + 1] += 1 } }
+    }
+    for b in 0..nb * nb { start[b + 1] += start[b] }
+    let items: Vec<u32> = Vec.filled(start[nb * nb].to_u64(), 0)
+    let cursor = start.clone()
+    for i in 0..rects.len() {
+        let s = bucket_span(size, rects[i])
+        for bz in s.z0..=s.z1 {
+            for bx in s.x0..=s.x1 {
+                let b = bz * nb + bx
+                items[cursor[b]] = i.to_u32()
+                cursor[b] += 1
+            }
+        }
+    }
+    BucketIndex { start, items }
+}
+
+priv fn segment_index(size: u32, seg: [f32], bank: f64) -> BucketIndex {
+    let rects: Vec<Rect> = Vec.with_capacity(seg.len() / 8)
+    for i in 0..seg.len() / 8 {
+        let o = i * 8
+        let ax = seg[o].to_f64()
+        let az = seg[o + 1].to_f64()
+        let bx = seg[o + 4].to_f64()
+        let bz = seg[o + 5].to_f64()
+        let reach = seg[o + 3].to_f64().max(seg[o + 7].to_f64()) + bank + 1.0
+        rects.push(Rect { x0: ax.min(bx) - reach, z0: az.min(bz) - reach, x1: ax.max(bx) + reach, z1: az.max(bz) + reach })
+    }
+    build_index(size, rects)
+}
+
+priv fn site_index(size: u32, sites: [f32]) -> BucketIndex {
+    let rects: Vec<Rect> = Vec.with_capacity(sites.len() / 5)
+    for i in 0..sites.len() / 5 {
+        let o = i * 5
+        let x = sites[o].to_f64()
+        let z = sites[o + 2].to_f64()
+        let reach = site_outer_radius(sites[o + 3].to_f64()) + 1.0
+        rects.push(Rect { x0: x - reach, z0: z - reach, x1: x + reach, z1: z + reach })
+    }
+    build_index(size, rects)
+}

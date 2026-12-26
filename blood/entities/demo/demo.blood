@@ -1,0 +1,232 @@
+/// Escena de prueba de las entidades: una casa con sus colocables, explosivos con la mecha prendida, varios jugadores
+/// haciendo cosas distintas, bolsas, una flecha y una bala, la vista previa y cada objeto en la mano por turno.
+/// `bun blood/entities/demo/correr.ts` la abre en Chrome y saca capturas; `simulado.ts`, sin navegador.
+namespace amon.entities.demo
+
+pub struct State {
+    r: amon.gfx.Renderer
+    a: amon.gfx.Assets
+    e: amon.entities.Entities
+    frames: u32 = 0
+    start: f64 = 0.0
+    last: f64 = 0.0
+    loaded: bool = false
+    /// Ya pasó todo por la mano: desde acá no se baja ni se pide nada.
+    built: bool = false
+    ground: u32 = 0
+    ground_mesh: u32 = 0
+    /// Lo que se eligió ver desde afuera; 255 = de a uno.
+    pinned: u8 = 255
+    pinned_aim: bool = false
+    turn: u32 = 0
+    /// Cuadros seguidos sin nada por bajar: los suficientes para que pase una vez cada cosa y las listas lleguen a su tamaño.
+    quiet: u32 = 0
+    last_beat: u32 = 0
+    allocs: u64 = 0
+    fuses: Vec<amon.entities.FuseLight> = []
+}
+
+const SHOW: [u8; 24] = [
+    amon.protocol.ItemId.BOLT_RIFLE, amon.protocol.ItemId.ROCK, amon.protocol.ItemId.STONE_HATCHET, amon.protocol.ItemId.BUILDING_PLAN, amon.protocol.ItemId.BOW, amon.protocol.ItemId.PISTOL_9MM,
+    amon.protocol.ItemId.HAMMER, amon.protocol.ItemId.STONE_PICKAXE, amon.protocol.ItemId.METAL_HATCHET, amon.protocol.ItemId.METAL_PICKAXE, amon.protocol.ItemId.TORCH, amon.protocol.ItemId.SPEAR,
+    amon.protocol.ItemId.MACHETE, amon.protocol.ItemId.CROSSBOW, amon.protocol.ItemId.PIPE_PISTOL, amon.protocol.ItemId.SHOTGUN, amon.protocol.ItemId.SMG, amon.protocol.ItemId.BANDAGE,
+    amon.protocol.ItemId.SYRINGE, amon.protocol.ItemId.MEDKIT, amon.protocol.ItemId.WOOD, amon.protocol.ItemId.CAMPFIRE, amon.protocol.ItemId.CODE_LOCK, amon.protocol.ItemId.SLEEPING_BAG,
+]
+
+pub fn init(width: u32, height: u32, scale: f64) -> u64 needs { amon.web.Gl, amon.web.Host } {
+    let s = State { r: amon.gfx.Renderer.new(), a: amon.gfx.Assets.new(1000), e: amon.entities.Entities.new(1) }
+    s.r.resize(width, height, scale)
+    s.r.set_cascades(2048, [
+        amon.gfx.CascadeSpec { half: 14.0, radius: 2.2, bias: -0.00006, normal_bias: 0.03 },
+        amon.gfx.CascadeSpec { half: 48.0, radius: 1.6, bias: -0.00012, normal_bias: 0.08 },
+        amon.gfx.CascadeSpec { half: 180.0, radius: 1.1, bias: -0.00018, normal_bias: 0.35 },
+    ])
+    s.ground = s.r.material(amon.gfx.Material { name: "suelo", color: amon.gfx.vec3(0.10, 0.12, 0.06), roughness: 0.95 })
+    let plane = amon.gfx.Geometry { position: [-300.0, 0.0, -300.0, -300.0, 0.0, 300.0, 300.0, 0.0, 300.0, 300.0, 0.0, -300.0], normal: [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0], index: [0, 1, 2, 0, 2, 3] }
+    s.ground_mesh = s.r.geometry(plane, amon.gfx.TRIANGLES)
+    house(mut s.e)
+    std.hot.box_new(move s)
+}
+
+priv fn piece(mut e: amon.entities.Entities, id: u32, kind: u8, tier: u8, x: f64, y: f64, z: f64, yaw: f64, state: u8) {
+    e.set_piece(amon.protocol.BuildPiece { id, piece: kind, tier, pos: amon.protocol.Vec3 { x, y, z }, yaw, hp: 100, owner: 1, state })
+}
+
+/// Dos ambientes de 3 × 3 a la izquierda, de los cuatro niveles, y los colocables adelante. Se pide todo antes de cargar.
+priv fn house(mut e: amon.entities.Entities) {
+    let k = amon.protocol.PieceKind.WALL
+    let wood = amon.protocol.Tier.WOOD
+    let stone = amon.protocol.Tier.STONE
+    let metal = amon.protocol.Tier.METAL
+    let twig = amon.protocol.Tier.TWIG
+    let half = std.f64.PI / 2.0
+    let locked = amon.protocol.PieceState.HAS_LOCK | amon.protocol.PieceState.LOCKED
+    let on = amon.protocol.PieceState.ON
+    for (i, tier) in [(0u32, wood), (1, stone)] {
+        let x = -7.5 + i.to_f64() * 3.0
+        let at = 1 + i * 10
+        piece(mut e, at, amon.protocol.PieceKind.FOUNDATION, tier, x, 0.0, -9.0, 0.0, 0)
+        piece(mut e, at + 1, k, tier, x, 0.3, -10.5, 0.0, 0)
+        piece(mut e, at + 2, if i == 0 { amon.protocol.PieceKind.DOOR_FRAME } else { amon.protocol.PieceKind.WINDOW_FRAME }, tier, x, 0.3, -7.5, std.f64.PI, 0)
+        piece(mut e, at + 3, k, if i == 0 { twig } else { metal }, x - 1.5 + i.to_f64() * 3.0, 0.3, -9.0, half + i.to_f64() * std.f64.PI, 0)
+        piece(mut e, at + 4, if i == 0 { amon.protocol.PieceKind.ROOF } else { amon.protocol.PieceKind.FLOOR }, tier, x, 3.3, -9.0, 0.0, 0)
+    }
+    piece(mut e, 30, amon.protocol.PieceKind.DOOR, wood, -6.95, 0.3, -7.5, std.f64.PI, locked)
+    piece(mut e, 31, amon.protocol.PieceKind.FOUNDATION_TRI, metal, -1.5, 0.0, -10.5, 0.0, 0)
+    piece(mut e, 32, amon.protocol.PieceKind.FLOOR_TRI, twig, -1.5, 3.3, -10.5, 0.0, 0)
+    piece(mut e, 33, amon.protocol.PieceKind.STAIRS, stone, 9.0, 0.0, -13.0, 0.0, 0)
+    piece(mut e, 34, amon.protocol.PieceKind.HALF_WALL, metal, 5.5, 0.0, -13.0, 0.0, 0)
+    // Una puerta suelta, de metal, para verla girar.
+    piece(mut e, 35, amon.protocol.PieceKind.DOOR, metal, 2.2, 0.0, -10.0, 0.0, locked)
+
+    piece(mut e, 40, amon.protocol.PieceKind.CAMPFIRE, wood, -1.6, 0.0, -5.2, 0.3, on)
+    piece(mut e, 41, amon.protocol.PieceKind.FURNACE, wood, 4.2, 0.0, -8.0, std.f64.PI, on)
+    piece(mut e, 42, amon.protocol.PieceKind.LANTERN, wood, 0.6, 0.0, -4.4, 0.0, on)
+    piece(mut e, 43, amon.protocol.PieceKind.RECYCLER, wood, 7.0, 0.0, -9.0, std.f64.PI, on)
+    piece(mut e, 44, amon.protocol.PieceKind.SMALL_BOX, wood, -3.2, 0.0, -5.6, std.f64.PI + 0.4, 0)
+    piece(mut e, 45, amon.protocol.PieceKind.LARGE_BOX, wood, 5.0, 0.0, -5.6, std.f64.PI - 0.5, locked)
+    piece(mut e, 46, amon.protocol.PieceKind.TOOL_CUPBOARD, wood, 0.6, 0.0, -10.4, std.f64.PI, locked)
+    piece(mut e, 47, amon.protocol.PieceKind.WORKBENCH1, wood, 9.0, 0.0, -6.5, std.f64.PI, 0)
+    piece(mut e, 48, amon.protocol.PieceKind.WORKBENCH2, wood, 11.5, 0.0, -7.5, std.f64.PI, 0)
+    piece(mut e, 49, amon.protocol.PieceKind.WORKBENCH3, wood, 14.0, 0.0, -8.5, std.f64.PI, 0)
+    piece(mut e, 50, amon.protocol.PieceKind.SLEEPING_BAG, wood, 2.6, 0.0, -5.4, 0.9, 0)
+    piece(mut e, 51, amon.protocol.PieceKind.SCRAP_CRATE, wood, -9.6, 0.0, -6.2, 2.6, 0)
+    // Los explosivos se apoyan en la cara de afuera de la ventana: su -z va para afuera.
+    piece(mut e, 52, amon.protocol.PieceKind.HOMEMADE_BOMB, wood, -5.6, 1.0, -7.4, std.f64.PI, 0)
+    piece(mut e, 53, amon.protocol.PieceKind.EXPLOSIVE_CHARGE, wood, -3.4, 1.0, -7.4, std.f64.PI, 0)
+    // Lo que usan las comprobaciones.
+    piece(mut e, 60, k, metal, 0.0, 0.0, -60.0, 0.0, 0)
+    piece(mut e, 61, k, twig, 6.0, 0.0, -60.0, 0.0, 0)
+    e.set_bag(1, 1.6, 0.0, -4.0)
+    e.set_bag(2, -4.6, 0.0, -4.6)
+}
+
+/// Cada uno en lo suyo, según el reloj.
+priv fn act(mut s: State, t: f64) {
+    let ground = amon.protocol.PlayerFlag.GROUNDED
+    let look = std.f64.PI
+    let step = (t * 0.6).sin()
+    let away = -7.2 + 2.0 * step
+    s.e.set_player(1, "Caminante <b>ñandú</b>", amon.entities.PlayerView { x: -0.6, y: 0.0, z: away, yaw: if (t * 0.6).cos() > 0.0 { look } else { 0.0 }, pitch: 0.0, flags: ground, item: amon.protocol.ItemId.STONE_HATCHET })
+    let circle = t * 0.9
+    s.e.set_player(2, "Corredora", amon.entities.PlayerView { x: 3.5 + circle.cos() * 5.6, y: 0.0, z: -16.0 + circle.sin() * 5.6, yaw: -circle - look, pitch: 0.0, flags: ground | amon.protocol.PlayerFlag.RUNNING, item: amon.protocol.ItemId.SMG })
+    s.e.set_player(3, "Agachado", amon.entities.PlayerView { x: 3.3, y: 0.0, z: -6.6, yaw: look + 0.5, pitch: -0.2, flags: ground | amon.protocol.PlayerFlag.CROUCHING, item: amon.protocol.ItemId.SPEAR })
+    s.e.set_player(4, "Tiradora", amon.entities.PlayerView { x: 1.4, y: 0.0, z: -7.0, yaw: look - 0.35, pitch: 0.3 * step, flags: ground | amon.protocol.PlayerFlag.AIMING, item: amon.protocol.ItemId.PISTOL_9MM })
+    s.e.set_player(5, "Arquero", amon.entities.PlayerView { x: -2.5, y: 0.0, z: -6.8, yaw: look + 0.3, pitch: 0.1, flags: ground | amon.protocol.PlayerFlag.AIMING, item: amon.protocol.ItemId.BOW })
+    let leap = (t * 2.0) % 3.0
+    let height = (leap * (1.4 - leap) * 2.2).max(0.0)
+    s.e.set_player(6, "Saltarina", amon.entities.PlayerView { x: 6.4, y: height, z: -6.6, yaw: look, pitch: 0.0, flags: if height > 0.0 { 0 } else { ground }, item: amon.protocol.ItemId.TORCH })
+    let gone = t % 8.0 > 4.0
+    s.e.set_player(7, "Caído", amon.entities.PlayerView { x: 4.2, y: 0.0, z: -4.6, yaw: 0.8, pitch: 0.0, flags: if gone { ground | amon.protocol.PlayerFlag.DEAD } else { ground }, item: amon.protocol.ItemId.MACHETE })
+    let fly = (t * 0.25) % 1.0
+    s.e.set_projectile(1, amon.protocol.ItemId.ARROW, -6.0 + fly * 14.0, 2.4 - fly * 0.6, -5.8, 14.0, -0.6, 0.0)
+    s.e.set_projectile(2, amon.protocol.ItemId.PISTOL_9MM, 1.0 + fly * 2.0, 1.7, -7.0 - fly * 20.0, 2.0, 0.0, -20.0)
+    let blink = (t * 4.0) % 1.0 < 0.5
+    s.fuses.clear()
+    s.fuses.push(amon.entities.FuseLight { x: -5.6, y: 1.24, z: -7.2, lit: blink })
+    s.fuses.push(amon.entities.FuseLight { x: -3.4, y: 1.28, z: -7.25, lit: !blink })
+    s.e.set_fuse_lights(s.fuses)
+    s.e.set_ghost(.Some(amon.entities.Ghost { piece: if t % 6.0 < 3.0 { amon.protocol.PieceKind.WALL } else { amon.protocol.PieceKind.LARGE_BOX }, x: -10.5, y: 0.0, z: -9.5, yaw: 0.4, ok: t % 3.0 < 1.5 }))
+    piece(mut s.e, 35, amon.protocol.PieceKind.DOOR, amon.protocol.Tier.METAL, 2.2, 0.0, -10.0, 0.0, amon.protocol.PieceState.HAS_LOCK | if t % 4.0 < 2.0 { amon.protocol.PieceState.OPEN } else { amon.protocol.PieceState.LOCKED })
+}
+
+/// Lo que pasa una vez cada tanto: golpes, tiros, recargas y explosiones. `beat` = décimas de segundo.
+priv fn happen(mut s: State, beat: u32, item: u8) {
+    if beat % 15 == 0 {
+        s.e.player_used(1, false)
+        s.e.player_used(4, true)
+        s.e.impact(1 + ((beat / 15) % 5).to_u8(), 2.6, 0.6, -5.0)
+    }
+    if beat % 60 == 30 { s.e.impact(amon.protocol.ImpactKind.EXPLOSION, 8.0, 0.4, -12.0) }
+    if s.pinned != 255 { return }
+    if beat % 20 == 5 { if amon.game.ranged_of(item).is_some() { s.e.shoot() } else { s.e.swing() } }
+    if beat % 20 == 8 && amon.game.is_firearm(item) { s.e.reload(0.4) }
+}
+
+pub fn frame(h: u64, now: f64) needs { amon.web.Gl, amon.web.Host } {
+    let s = std.hot.box_take<State>(h)
+    let allocs = std.perf.heap_allocs()
+    let dt = ((now - s.last) / 1000.0).max(0.0).min(0.1)
+    s.last = now
+    s.a.pump(mut s.r, 6.0)
+    if !s.loaded && s.e.load(mut s.r, mut s.a) {
+        s.loaded = true
+        s.start = now
+    }
+    let t = if s.loaded { (now - s.start) / 1000.0 } else { 0.0 }
+    let beat = (t * 10.0).to_u32()
+    let item = SHOW[(beat / 20) % 24]
+    if s.loaded && !s.built {
+        // Todo por la mano una vez, para bajarlo; cuando no queda nada pendiente, empieza la función.
+        s.turn += 1
+        item = SHOW[s.turn % 24]
+        s.quiet = if s.a.pending() > 0 { 0 } else { s.quiet + 1 }
+        if s.quiet > 400 {
+            s.built = true
+            s.start = now
+            check_pieces(mut s)
+        }
+    }
+    if s.built { s.frames += 1 }
+
+    let eye = amon.gfx.vec3(0.4 * (t * 0.3).sin(), 1.65, 0.0)
+    let turn = amon.gfx.Quat.from_euler_yxz(-0.06, 0.05 * (t * 0.2).sin(), 0.0)
+    let aim = if s.pinned != 255 { s.pinned_aim } else { beat % 20 >= 10 }
+    if s.pinned != 255 { item = s.pinned }
+    s.r.time = t
+    s.r.begin_frame(amon.gfx.Camera { position: eye, rotation: turn, fov: if aim { 52.0 } else { 70.0 } })
+    s.r.light = amon.gfx.Lighting {
+        key_direction: amon.gfx.vec3(0.45, 0.5, 0.6).normalize(), key_color: amon.gfx.vec3(2.4, 2.1, 1.7), sky: amon.gfx.vec3(0.8, 0.95, 1.2), ground: amon.gfx.vec3(0.25, 0.23, 0.18)
+        fog_color: amon.gfx.vec3(0.62, 0.7, 0.8), fog_density: 0.004, fog_height: 170.0, exposure: 0.92
+    }
+    for i in 0..3 { s.r.aim_cascade(i) }
+    act(mut s, t)
+    s.e.set_held(item, true)
+    let walking = beat % 40 < 20 && s.pinned == 255
+    s.e.set_motion(if walking { 3.2 } else { 0.0 }, true, aim, 0.0, 0.0)
+    if beat != s.last_beat {
+        s.last_beat = beat
+        happen(mut s, beat, item)
+    }
+    s.r.push(amon.gfx.Draw { mesh: s.ground_mesh, material: s.ground })
+    s.e.frame(mut s.r, mut s.a, dt)
+    s.r.end_frame()
+    s.allocs = std.perf.heap_allocs() - allocs
+    std.hot.box_put(h, move s)
+}
+
+/// Deja un objeto fijo en la mano, para la captura; 255 = de a uno.
+pub fn pin(h: u64, item: u32, aim: u32) {
+    let s = std.hot.box_take<State>(h)
+    s.pinned = item.to_u8()
+    s.pinned_aim = aim != 0
+    std.hot.box_put(h, move s)
+}
+
+pub fn fetched(h: u64, id: u32, ok: u32, blob: u32, bytes: u32) needs { amon.web.Host } {
+    let s = std.hot.box_take<State>(h)
+    if s.a.owns(id) { s.a.fetched(id, ok != 0, blob, bytes) }
+    std.hot.box_put(h, move s)
+}
+
+pub fn image(h: u64, id: u32, image: u32, width: u32, height: u32) {
+    let s = std.hot.box_take<State>(h)
+    if s.a.owns(id) { s.a.image(id, image, width, height) }
+    std.hot.box_put(h, move s)
+}
+
+/// Lo mismo que cuenta la demo de `gfx`.
+pub fn stat(h: u64, what: u32) -> u32 needs { amon.web.Gl } {
+    let s = std.hot.box_take<State>(h)
+    let out: u32 = match what {
+        0 => s.frames,
+        1 => s.r.compiling(),
+        2 => s.r.broken(),
+        3 => s.r.calls,
+        4 => s.r.triangles.to_u32(),
+        5 => s.allocs.to_u32(),
+        _ => s.r.waiting,
+    }
+    std.hot.box_put(h, move s)
+    out
+}

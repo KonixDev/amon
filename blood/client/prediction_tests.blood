@@ -1,0 +1,178 @@
+namespace amon.client
+
+/// Lomas con, si `param` no es 0, una pared en ese z.
+priv fn hills(x: f64, z: f64, _param: f64) -> Option<f64> { .Some(20.0 + (x * 0.11).sin() * 1.5 + (z * 0.09).cos()) }
+priv fn no_ground(_x: f64, _z: f64, _param: f64) -> Option<f64> { .None }
+priv fn hill_world(wall: Option<f64>) -> amon.sim.TestWorld {
+    let list: Vec<amon.sim.Collider> = []
+    if wall is .Some(z) { list.push(amon.sim.test_box(0.0, 21.0, z, 50.0, 6.0, 0.1, 0.0, 1)) }
+    amon.sim.test_world(hills, 0.0, list)
+}
+priv fn self_of(s: amon.sim.PlayerState) -> amon.protocol.SelfState {
+    amon.protocol.SelfState {
+        pos: amon.protocol.Vec3 { x: s.x, y: s.y, z: s.z }, vel: amon.protocol.Vec3 { x: s.vx, y: s.vy, z: s.vz },
+        flags: amon.sim.player_flags(s, false, false), hp: 100, hunger: 250, thirst: 250,
+    }
+}
+priv fn self_at(x: f64) -> amon.protocol.SelfState { self_of(amon.sim.PlayerState { x, y: 0.0, z: 0.0, grounded: true }) }
+
+@derive(Copy)
+priv struct Upward { at: f64, input: NumberedInput }
+@derive(Copy)
+priv struct Downward { at: f64, me: amon.protocol.SelfState, ack: u32 }
+priv struct Played { me: Predictor, worst: f64, jump: f64 }
+
+/// Servidor falso: cola de ida y de vuelta con atraso; los estados llegan amontonados cuando `burst` > 1.
+priv fn play_net(one_way: f64, burst: f64, seconds: f64, server_wall: Option<f64>, client_wall: Option<f64>) -> Played {
+    let there = hill_world(server_wall)
+    let here = hill_world(client_wall)
+    let k = amon.sim.Scratch {}
+    let server = amon.sim.PlayerState { x: 0.0, y: 30.0, z: 0.0 }
+    for _i in 0..90 { amon.sim.step_player(mut server, amon.sim.PlayerInput { buttons: 0, yaw: 0.0, pitch: 0.0 }, STEP, mut there, mut k) }
+    let me = Predictor {}
+    me.reset(server.x, server.y, server.z)
+    me.state.grounded = true
+    let up: Vec<Upward> = []
+    let down: Vec<Downward> = []
+    let up_at: u64 = 0
+    let down_at: u64 = 0
+    let ack: u32 = 0
+    let tick: u64 = 0
+    let worst = 0.0
+    let jump = 0.0
+    let last = me.view(1.0, 0.0)
+    let ms = 0.0
+    while ms < seconds * 1000.0 {
+        tick += 1
+        while down_at < down.len() && down[down_at].at <= ms {
+            me.reconcile(down[down_at].me, down[down_at].ack, mut here, mut k)
+            worst = std.f64.max(worst, me.last_error)
+            down_at += 1
+        }
+        let buttons = amon.protocol.Button.FORWARD
+        if tick % 90 < 45 { buttons |= amon.protocol.Button.RUN }
+        if tick % 70 == 0 { buttons |= amon.protocol.Button.JUMP }
+        if tick % 130 > 100 { buttons |= amon.protocol.Button.LEFT }
+        if me.step(buttons, (ms / 1000.0).sin() * 0.8, 0.0, mut here, mut k) is .Some(input) { up.push(Upward { at: ms + one_way, input }) }
+        while up_at < up.len() && up[up_at].at <= ms {
+            let input = up[up_at].input
+            amon.sim.step_player(mut server, amon.sim.PlayerInput { buttons: input.buttons, yaw: input.yaw, pitch: input.pitch }, STEP, mut there, mut k)
+            ack = input.seq
+            up_at += 1
+        }
+        // `burst` estados salen juntos: el último trae todo y los anteriores llegan viejos.
+        let at = ms + one_way
+        down.push(Downward { at: if burst > 1.0 { (at / (burst * 50.0)).ceil() * burst * 50.0 } else { at }, me: self_of(server), ack })
+        let view = me.view(1.0, STEP)
+        let dx = view.x - last.x
+        let dy = view.y - last.y
+        let dz = view.z - last.z
+        jump = std.f64.max(jump, (dx * dx + dy * dy + dz * dz).sqrt())
+        last = view
+        ms += 1000.0 / 30.0
+    }
+    Played { me, worst, jump }
+}
+
+test "predicción: con 150 ms y llegada a ráfagas, repetir las entradas da exactamente lo mismo que el servidor" {
+    let p = play_net(75.0, 4.0, 12.0, .None, .None)
+    assert p.worst == 0.0 && p.me.corrections == 0
+    assert p.me.unconfirmed() > 3
+    assert p.me.state.x.hypot(p.me.state.z) > 20.0
+}
+
+test "predicción: una pared que el cliente no conocía: corrige sin saltos y termina de su lado" {
+    let p = play_net(75.0, 2.0, 5.0, .Some(-8.0), .None)
+    assert p.worst > 0.1
+    assert p.me.state.z > -10.0
+    // Corriendo se avanza 0,19 m por paso (y el salto sube 0,2): nada de tirones.
+    assert p.jump < 0.5
+}
+
+test "predicción: una diferencia chica se borra de a poco; una de más de 3 m va directo" {
+    let world = amon.sim.test_world(amon.sim.test_flat, 0.0, [])
+    let k = amon.sim.Scratch {}
+    let me = Predictor {}
+    me.reset(0.0, 0.0, 0.0)
+    me.reconcile(self_at(0.5), 0, mut world, mut k)
+    assert me.view(1.0, 0.0).x.abs() < 1e-5
+    assert me.view(1.0, 0.09).x > 0.25
+    let last = 0.0
+    for _i in 0..60 { last = me.view(1.0, 1.0 / 60.0).x }
+    assert (last - 0.5).abs() < 0.005
+    me.reconcile(self_at(10.0), 0, mut world, mut k)
+    assert me.view(1.0, 0.0).x == 10.0
+}
+
+test "predicción: sin el sector propio espera: ni se mueve ni gasta números" {
+    let k = amon.sim.Scratch {}
+    let empty = amon.sim.test_world(no_ground, 0.0, [])
+    let me = Predictor {}
+    me.reset(5.0, 50.0, 5.0)
+    assert me.step(amon.protocol.Button.FORWARD, 0.0, 0.0, mut empty, mut k).is_none()
+    assert me.state.x == 5.0 && me.state.y == 50.0 && me.state.z == 5.0
+    let world = hill_world(.None)
+    assert me.step(0, 0.0, 0.0, mut world, mut k) is .Some(input) && input.seq == 1
+}
+
+test "predicción: un estado más viejo que el último no lo hace retroceder" {
+    let world = amon.sim.test_world(amon.sim.test_flat, 0.0, [])
+    let k = amon.sim.Scratch {}
+    let me = Predictor {}
+    me.reset(0.0, 0.0, 0.0)
+    for _i in 0..5 { let _ = me.step(0, 0.0, 0.0, mut world, mut k) }
+    me.reconcile(self_at(1.0), 5, mut world, mut k)
+    me.reconcile(self_at(0.0), 3, mut world, mut k)
+    assert me.state.x == 1.0
+}
+
+priv fn pose_at(x: f64, yaw: f64) -> amon.entities.PlayerView { amon.entities.PlayerView { x, y: 0.0, z: 0.0, yaw, pitch: 0.0, flags: 1, item: 0 } }
+priv fn pose_x(b: PoseBuffer, time: f64) -> f64 { if b.sample(time) is .Some(p) { p.x } else { std.f64.NAN } }
+
+test "interpolación: entre dos estados mezcla posición y gira por el camino corto" {
+    let b = PoseBuffer {}
+    assert b.sample(0.0).is_none()
+    b.push(100.0, pose_at(0.0, 3.0))
+    b.push(150.0, pose_at(1.0, -3.0))
+    assert b.sample(125.0) is .Some(p) && (p.x - 0.5).abs() < 0.005 && (p.yaw.abs() - std.f64.PI).abs() < 0.05
+    assert (lerp_angle(3.0, -3.0, 0.5) - std.f64.PI).abs() < 1e-5
+    assert pose_x(b, 50.0) == 0.0
+}
+
+test "interpolación: sin estados nuevos sigue como mucho 100 ms y se queda quieto" {
+    let b = PoseBuffer {}
+    b.push(100.0, pose_at(0.0, 0.0))
+    b.push(150.0, pose_at(0.5, 0.0))
+    assert (pose_x(b, 200.0) - 1.0).abs() < 1e-9
+    let limit = pose_x(b, 250.0)
+    assert (limit - 1.5).abs() < 1e-9 && pose_x(b, 5000.0) == limit
+}
+
+test "interpolación: los repetidos y los que llegan tarde no cuentan; una reaparición no cruza el mapa" {
+    let b = PoseBuffer {}
+    b.push(100.0, pose_at(0.0, 0.0))
+    b.push(150.0, pose_at(1.0, 0.0))
+    b.push(120.0, pose_at(99.0, 0.0))
+    b.push(150.0, pose_at(99.0, 0.0))
+    assert pose_x(b, 150.0) == 1.0
+    b.push(200.0, pose_at(500.0, 0.0))
+    assert pose_x(b, 160.0) == 500.0 && pose_x(b, 260.0) == 500.0
+}
+
+test "interpolación: a ráfagas se mueve sin volver atrás" {
+    let b = PoseBuffer {}
+    let speed = 5.8 / 1000.0
+    let next: u64 = 0
+    let last = std.f64.NEG_INFINITY
+    let now: f64 = 400.0
+    while now < 3500.0 {
+        while next < 80 && ((next.to_f64() * 50.0 + 75.0) / 200.0).ceil() * 200.0 <= now {
+            b.push(next.to_f64() * 50.0, pose_at(next.to_f64() * 50.0 * speed, 0.0))
+            next += 1
+        }
+        let x = pose_x(b, now - 100.0)
+        assert x >= last - 1e-9 && (x - (now - 100.0) * speed).abs() < 1.0
+        last = x
+        now += 16.0
+    }
+}

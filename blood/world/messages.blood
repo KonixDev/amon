@@ -1,0 +1,225 @@
+/// Lo que va y viene entre el hilo principal y los Workers del mundo. Little-endian, sin rellenos:
+/// `tipo u8 · id u32 · cuerpo`. El `id` es el del trabajo (0 en `CREATE`, `GLOBALS` y `CREATED`).
+///
+///   CREATE   semilla u32 · tamaño u32                                    → CREATED  ms f64 · n u32 · n × (x y z rumbo f64) · globales
+///   GLOBALS  semilla u32 · tamaño u32 · globales (`globals_to_bytes`)    → nada
+///   TILE     x i32 · z i32 · paso u32 · blob para reciclar o 0           → TILE_DONE  mín f64 · máx f64 · blob con la malla
+///   SECTOR   sx u32 · sz u32                                             → SECTOR_DONE  sx sz u32 · n u32 · tipos n × u8 ·
+///                                                                          x y z rumbo escala n × f32 · 4225 alturas f32 · matrices 16n × f32
+///   GRASS    sx u32 · sz u32 · matas por m² f64                          → GRASS_DONE  blob con las celdas de `amon.nature.scatter_grass`
+///   DEPTH    paso u32                                                    → DEPTH_DONE  lado u32 · blob de lado² × f16
+///                                                                        → FAILED  motivo en UTF-8
+namespace amon.world
+
+pub const MSG_CREATE: u8 = 1
+pub const MSG_GLOBALS: u8 = 2
+pub const MSG_TILE: u8 = 3
+pub const MSG_SECTOR: u8 = 4
+pub const MSG_GRASS: u8 = 5
+pub const MSG_DEPTH: u8 = 6
+
+pub const MSG_CREATED: u8 = 65
+pub const MSG_TILE_DONE: u8 = 67
+pub const MSG_SECTOR_DONE: u8 = 68
+pub const MSG_GRASS_DONE: u8 = 69
+pub const MSG_DEPTH_DONE: u8 = 70
+pub const MSG_FAILED: u8 = 71
+
+const HEAD_BYTES: u64 = 5
+const SECTOR_HEIGHTS: u64 = 4225
+/// Lo más que puede traer un sector: el tope de `worldgen`.
+const SECTOR_MAX_PROPS: u64 = 1024
+
+@derive(Copy, Eq)
+pub struct Head { pub kind: u8, pub id: u32 }
+
+/// Tipo e id; el cuerpo es `data[5..]`.
+pub fn read_head(data: [u8]) -> Option<Head> {
+    let r = std.bytes.Reader.new(data)
+    let kind = r.u8()?
+    .Some(Head { kind, id: r.u32_le()? })
+}
+
+/// Vacía `out` y escribe el encabezado.
+priv fn start_message(mut out: std.bytes.Bytes, kind: u8, id: u32) {
+    out.clear()
+    out.push_byte(kind)
+    out.push_u32_le(id)
+}
+
+priv fn put_f64(mut out: std.bytes.Bytes, v: f64) { out.push_u64_le(v.to_bits()) }
+priv fn take_f64(mut r: std.bytes.Reader) -> Option<f64> { .Some(std.f64.from_bits(r.u64_le()?)) }
+
+priv fn put_floats(mut out: std.bytes.Bytes, values: [f32]) {
+    out.reserve(values.len() * 4)
+    for v in values { out.push_u32_le(v.to_bits()) }
+}
+priv fn take_floats(mut r: std.bytes.Reader, count: u64) -> Option<Vec<f32>> {
+    let raw = r.take(count * 4)?
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count { out.push(std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4))) }
+    .Some(out)
+}
+
+// — Pedidos —
+
+pub fn write_create(mut out: std.bytes.Bytes, p: amon.worldgen.WorldParams) {
+    start_message(mut out, MSG_CREATE, 0)
+    out.push_u32_le(p.seed)
+    out.push_u32_le(p.size)
+}
+/// Para `CREATE` y para el principio de `GLOBALS`.
+pub fn read_params(body: [u8]) -> Option<amon.worldgen.WorldParams> {
+    let r = std.bytes.Reader.new(body)
+    let seed = r.u32_le()?
+    .Some(amon.worldgen.WorldParams { seed, size: r.u32_le()? })
+}
+
+/// `globals` = los bytes tal cual vinieron en `CREATED`.
+pub fn write_globals(mut out: std.bytes.Bytes, p: amon.worldgen.WorldParams, globals: [u8]) {
+    write_create(mut out, p)
+    out.set(0, MSG_GLOBALS)
+    out.push_bytes(globals)
+}
+pub fn read_globals(body: [u8]) -> Option<amon.worldgen.World> {
+    let params = read_params(body)?
+    amon.worldgen.world_from_bytes(params, body[8..])
+}
+
+@derive(Copy, Eq)
+pub struct TileRequest { pub x: i32, pub z: i32, pub step: u32 }
+pub fn write_tile(mut out: std.bytes.Bytes, id: u32, t: TileRequest) {
+    start_message(mut out, MSG_TILE, id)
+    out.push_u32_le(t.x.to_u32())
+    out.push_u32_le(t.z.to_u32())
+    out.push_u32_le(t.step)
+}
+pub fn read_tile(body: [u8]) -> Option<TileRequest> {
+    let r = std.bytes.Reader.new(body)
+    let x = r.i32_le()?
+    let z = r.i32_le()?
+    .Some(TileRequest { x, z, step: r.u32_le()? })
+}
+
+@derive(Copy, Eq)
+pub struct SectorRequest { pub sx: u32, pub sz: u32, pub per_metre: f64 = 0.0 }
+pub fn write_sector(mut out: std.bytes.Bytes, id: u32, sx: u32, sz: u32) {
+    start_message(mut out, MSG_SECTOR, id)
+    out.push_u32_le(sx)
+    out.push_u32_le(sz)
+}
+pub fn read_sector(body: [u8]) -> Option<SectorRequest> {
+    let r = std.bytes.Reader.new(body)
+    let sx = r.u32_le()?
+    .Some(SectorRequest { sx, sz: r.u32_le()? })
+}
+
+pub fn write_grass(mut out: std.bytes.Bytes, id: u32, sx: u32, sz: u32, per_metre: f64) {
+    write_sector(mut out, id, sx, sz)
+    out.set(0, MSG_GRASS)
+    put_f64(mut out, per_metre)
+}
+pub fn read_grass(body: [u8]) -> Option<SectorRequest> {
+    let r = std.bytes.Reader.new(body)
+    let sx = r.u32_le()?
+    let sz = r.u32_le()?
+    .Some(SectorRequest { sx, sz, per_metre: take_f64(mut r)? })
+}
+
+/// Sirve también para `DEPTH_DONE`, con el lado en lugar del paso.
+priv fn write_number(mut out: std.bytes.Bytes, kind: u8, id: u32, value: u32) {
+    start_message(mut out, kind, id)
+    out.push_u32_le(value)
+}
+pub fn write_depth(mut out: std.bytes.Bytes, id: u32, step: u32) { write_number(mut out, MSG_DEPTH, id, step) }
+pub fn write_depth_done(mut out: std.bytes.Bytes, id: u32, side: u32) { write_number(mut out, MSG_DEPTH_DONE, id, side) }
+pub fn read_number(body: [u8]) -> Option<u32> {
+    let r = std.bytes.Reader.new(body)
+    r.u32_le()
+}
+
+// — Respuestas —
+
+pub struct Created {
+    pub ms: f64
+    pub spawns: Vec<amon.worldgen.Spawn>
+    /// Dónde empiezan los globales, dentro del cuerpo.
+    pub globals_at: u64
+}
+pub fn write_created(mut out: std.bytes.Bytes, ms: f64, spawns: Vec<amon.worldgen.Spawn>, w: amon.worldgen.World) {
+    start_message(mut out, MSG_CREATED, 0)
+    put_f64(mut out, ms)
+    out.push_u32_le(spawns.len().to_u32())
+    for s in spawns {
+        put_f64(mut out, s.x)
+        put_f64(mut out, s.y)
+        put_f64(mut out, s.z)
+        put_f64(mut out, s.yaw)
+    }
+    amon.worldgen.globals_to_bytes(w, mut out)
+}
+pub fn read_created(body: [u8]) -> Option<Created> {
+    let r = std.bytes.Reader.new(body)
+    let ms = take_f64(mut r)?
+    let count = r.u32_le()?.to_u64()
+    if count * 32 > r.remaining() { return .None }
+    let spawns: Vec<amon.worldgen.Spawn> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let x = take_f64(mut r)?
+        let y = take_f64(mut r)?
+        let z = take_f64(mut r)?
+        spawns.push(amon.worldgen.Spawn { x, y, z, yaw: take_f64(mut r)? })
+    }
+    .Some(Created { ms, spawns, globals_at: r.pos() })
+}
+
+pub fn write_tile_done(mut out: std.bytes.Bytes, id: u32, range: TileRange) {
+    start_message(mut out, MSG_TILE_DONE, id)
+    put_f64(mut out, range.min)
+    put_f64(mut out, range.max)
+}
+pub fn read_tile_done(body: [u8]) -> Option<TileRange> {
+    let r = std.bytes.Reader.new(body)
+    let min = take_f64(mut r)?
+    .Some(TileRange { min, max: take_f64(mut r)? })
+}
+
+pub fn write_sector_done(mut out: std.bytes.Bytes, id: u32, s: amon.worldgen.Sector, matrices: [f32]) {
+    start_message(mut out, MSG_SECTOR_DONE, id)
+    out.push_u32_le(s.sx)
+    out.push_u32_le(s.sz)
+    out.push_u32_le(s.props.kind.len().to_u32())
+    out.push_bytes(s.props.kind)
+    put_floats(mut out, s.props.x)
+    put_floats(mut out, s.props.y)
+    put_floats(mut out, s.props.z)
+    put_floats(mut out, s.props.yaw)
+    put_floats(mut out, s.props.scale)
+    put_floats(mut out, s.heights)
+    put_floats(mut out, matrices)
+}
+pub fn read_sector_done(body: [u8]) -> Option<amon.nature.Ground> {
+    let r = std.bytes.Reader.new(body)
+    let sx = r.u32_le()?
+    let sz = r.u32_le()?
+    let count = r.u32_le()?.to_u64()
+    if count > SECTOR_MAX_PROPS { return .None }
+    let kind: Vec<u8> = r.take(count)?.to_vec()
+    let x = take_floats(mut r, count)?
+    let y = take_floats(mut r, count)?
+    let z = take_floats(mut r, count)?
+    let yaw = take_floats(mut r, count)?
+    let scale = take_floats(mut r, count)?
+    let heights = take_floats(mut r, SECTOR_HEIGHTS)?
+    let matrices = take_floats(mut r, count * 16)?
+    if !r.is_empty() { return .None }
+    .Some(amon.nature.Ground { sx, sz, heights, props: amon.worldgen.Props { kind, x, y, z, yaw, scale }, matrices })
+}
+
+pub fn write_grass_done(mut out: std.bytes.Bytes, id: u32) { start_message(mut out, MSG_GRASS_DONE, id) }
+
+pub fn write_failed(mut out: std.bytes.Bytes, id: u32, reason: str) {
+    start_message(mut out, MSG_FAILED, id)
+    out.push_str(reason)
+}
+pub fn read_failed(body: [u8]) -> str { std.bytes.to_str(body) ?? "" }

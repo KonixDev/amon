@@ -1,0 +1,88 @@
+/// Ida y vuelta de los globales, y datos rotos.
+namespace amon.worldgen
+
+priv fn small_world() -> World { create_world(WorldParams { seed: 7, size: 2048 }) }
+
+test "world_from_bytes da los mismos sectores y los mismos bytes" {
+    let w = test_world_of(7)
+    let data = std.bytes.Bytes.new()
+    globals_to_bytes(w, mut data)
+    let .Some(back) = world_from_bytes(w.params, data) else {
+        assert false
+        return
+    }
+    for i in 0u32..24 {
+        let a = sample_sector(w, i)
+        assert hash_sector(generate_sector(back, a.sx, a.sz)) == hash_sector(a)
+    }
+    assert find_spawn(back, 5) == find_spawn(w, 5)
+    let again = std.bytes.Bytes.new()
+    globals_to_bytes(back, mut again)
+    assert again.view_of() == data.view_of()
+}
+
+test "globals_to_bytes agrega al final de lo que haya" {
+    let w = small_world()
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    data.push_byte(9)
+    globals_to_bytes(w, mut data)
+    let bytes: [u8] = data
+    assert bytes[0] == 9
+    assert world_from_bytes(w.params, bytes[1..]).is_some()
+    assert world_from_bytes(w.params, bytes).is_none()
+}
+
+/// Los bytes de `small_world` con el u32 de `at` cambiado por `value`.
+priv fn survives(data: [u8], at: u64, value: u32) -> bool {
+    let broken = data.to_vec()
+    broken.put_u32_le(at, value)
+    world_from_bytes(WorldParams { seed: 7, size: 2048 }, broken).is_some()
+}
+
+test "datos rotos dan .None" {
+    let w = small_world()
+    let data = std.bytes.Bytes.new()
+    globals_to_bytes(w, mut data)
+    let bytes: [u8] = data
+    let params = w.params
+    assert world_from_bytes(params, bytes).is_some()
+    assert world_from_bytes(params, []).is_none()
+    // Cortado en cualquier lado, o con algo de más.
+    for i in 0u64..200 { assert world_from_bytes(params, bytes[..bytes.len() * i / 200]).is_none() }
+    assert world_from_bytes(params, bytes[..bytes.len() - 1]).is_none()
+    let longer = bytes.to_vec()
+    longer.push(0)
+    assert world_from_bytes(params, longer).is_none()
+    // Los de otro tamaño de mundo, o de uno que no existe.
+    assert world_from_bytes(WorldParams { seed: 7, size: 4096 }, bytes).is_none()
+    assert world_from_bytes(WorldParams { seed: 7, size: 0 }, bytes).is_none()
+    assert world_from_bytes(WorldParams { seed: 7, size: 4294967295 }, bytes).is_none()
+}
+
+test "números y largos imposibles dan .None" {
+    let w = small_world()
+    let out = std.bytes.Bytes.new()
+    globals_to_bytes(w, mut out)
+    let data: [u8] = out
+    let g: view Globals = w.globals
+    let grid = 4 + g.height.len() * 4
+    assert survives(data, 8, 0x3f800000)
+    // Infinito y NaN en una altura; largos que no son; cantidades enormes.
+    assert !survives(data, 8, 0x7f800000)
+    assert !survives(data, 8, 0x7fc00000)
+    assert !survives(data, 0, 0)
+    assert !survives(data, 4, 0)
+    assert !survives(data, 4, 0xffffffff)
+    let perm = 4 + grid * 4
+    assert !survives(data, perm, 511)
+    let rivers = perm + 4 + 512 + grid
+    assert !survives(data, rivers, g.rivers.len().to_u32() - 1)
+    // El índice de ríos: que no empiece en 0, que baje, y que señale un tramo que no existe.
+    let start = rivers + 4 + g.rivers.len() * 4
+    assert !survives(data, start + 4, 1)
+    assert !survives(data, start + 8, 0xffffffff)
+    let items = start + 4 + g.river_index.start.len() * 4
+    assert g.river_index.items.len() > 0
+    assert survives(data, items + 4, 0)
+    assert !survives(data, items + 4, (g.rivers.len() / 8).to_u32())
+}

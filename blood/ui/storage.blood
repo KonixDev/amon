@@ -1,0 +1,145 @@
+/// Lo propio y el contenedor abierto.
+namespace amon.ui
+
+/// Lo que se está llevando, si todavía hay algo que soltar.
+@derive(Copy)
+priv struct Held {
+    drag: Option<Drag> = .None
+    /// Qué hay en la casilla de donde salió.
+    slot: amon.protocol.InventorySlot = amon.protocol.InventorySlot {}
+    over: Option<Spot> = .None
+    problem: Option<DropProblem> = .None
+}
+
+priv fn held_of(v: ViewState, s: UiState) -> Held {
+    let .Some(drag) = v.drag else { return Held {} }
+    // Lo que se llevaba se gastó, o cerraron el contenedor.
+    let slot = slot_at(s, drag.spot) ?? amon.protocol.InventorySlot {}
+    if slot.item == amon.protocol.ItemId.NONE { return Held {} }
+    let problem: Option<DropProblem> = .None
+    if v.over is .Some(to) {
+        let count = std.num.min(drag.count, slot.count.to_u32())
+        problem = drop_problem(s.inventory, s.stash.container, amon.game.TransferRequest {
+            from_side: drag.spot.side, from: drag.spot.index, to_side: to.side, to: to.index, count,
+        })
+    }
+    Held { drag: .Some(drag), slot, over: v.over, problem }
+}
+
+priv fn draw_storage(mut d: Dom, v: ViewState, s: UiState, now: f64) {
+    let held = held_of(v, s)
+    let size = s.inventory.len().to_u8()
+    d.open_key("section", "inventory", 2)
+    d.zone()
+    d.leaf("h2", "", InventoryText.TITLE)
+    draw_grid(mut d, s, held, amon.protocol.Side.OWN, amon.game.BELT_SLOTS, size)
+    d.leaf("h3", "", InventoryText.BELT)
+    draw_grid(mut d, s, held, amon.protocol.Side.OWN, 0, amon.game.BELT_SLOTS)
+    d.leaf("p", "", InventoryText.HELP)
+    d.close()
+    if s.stash.container is .Some(open) { draw_container(mut d, v, s, open, held, now) }
+    if held.drag is .Some(drag) {
+        d.open_key("div", "slot dragging", 1)
+        d.style("left", "${number_text(drag.x)}px")
+        d.style("top", "${number_text(drag.y)}px")
+        item_icon(mut d, held.slot.item)
+        if drag.count > 1 { d.leaf("b", "", "${std.num.min(drag.count, held.slot.count.to_u32())}") }
+        d.close()
+    }
+}
+
+priv fn draw_container(mut d: Dom, v: ViewState, s: UiState, open: OpenContainer, held: Held, now: f64) {
+    let size = open.slots.len().to_u8()
+    let cupboard = open.piece == amon.protocol.PieceKind.TOOL_CUPBOARD
+    d.open_key("section", "container", 3)
+    d.zone()
+    d.leaf("h2", "", piece_name(open.piece))
+    if open.piece == amon.protocol.PieceKind.RECYCLER {
+        d.leaf("h3", "", ContainerText.INPUT)
+        draw_grid(mut d, s, held, amon.protocol.Side.CONTAINER, 0, amon.game.RECYCLER_INPUTS)
+        d.leaf("h3", "", ContainerText.OUTPUT)
+        draw_grid(mut d, s, held, amon.protocol.Side.CONTAINER, amon.game.RECYCLER_INPUTS, size)
+    } else {
+        draw_grid(mut d, s, held, amon.protocol.Side.CONTAINER, 0, size)
+    }
+    draw_power(mut d, open)
+    if cupboard { draw_cupboard(mut d, v, s, open.piece_id, now) }
+    if held.problem is .Some(problem) {
+        d.leaf("p", "lacks", ContainerText.drop(problem))
+    } else {
+        d.leaf("p", "", ContainerText.note(open.piece) ?? (if amon.game.open_slots(open.piece) > 0 { ContainerText.HELP } else { "" }))
+    }
+    d.close()
+}
+
+priv fn draw_grid(mut d: Dom, s: UiState, held: Held, side: u8, from: u8, to: u8) {
+    d.open("div", "grid")
+    for index in from..to { draw_slot(mut d, s, held, Spot { side, index }) }
+    d.close()
+}
+
+priv fn draw_slot(mut d: Dom, s: UiState, held: Held, spot: Spot) {
+    let slot = slot_at(s, spot) ?? amon.protocol.InventorySlot {}
+    let mine = spot.side == amon.protocol.Side.OWN
+    let count = slot.count.to_u32()
+    let taken: u32 = 0
+    if held.drag is .Some(drag) && drag.spot == spot { taken = std.num.min(drag.count, count) }
+    let class = "slot"
+    if mine && spot.index == s.selected { class.push(" selected") }
+    if taken == count && count > 0 { class.push(" taken") }
+    if held.over is .Some(over) && over == spot { class.push(if held.problem.is_some() { " deny" } else { " over" }) }
+    d.open("div", class)
+    d.attr(if mine { "data-slot" } else { "data-box" }, "${spot.index}")
+    d.attr("title", if slot.item == amon.protocol.ItemId.NONE { "" } else { item_name(slot.item) })
+    d.spot(spot.number())
+    d.on(On.GRAB, act(Act.SLOT, spot.number()))
+    if mine && spot.index < amon.game.BELT_SLOTS { d.leaf("em", "", "${spot.index + 1}") }
+    item_icon(mut d, slot.item)
+    if amon.game.ranged_of(slot.item).is_some() { d.leaf("b", "", "${slot.extra}") } else if count - taken > 1 { d.leaf("b", "", "${count - taken}") }
+    d.close()
+}
+
+/// Botón de prender de la fogata, el horno y el reciclador, y por qué no prendería.
+priv fn draw_power(mut d: Dom, open: OpenContainer) {
+    let recycler = open.piece == amon.protocol.PieceKind.RECYCLER
+    if !recycler && open.piece != amon.protocol.PieceKind.FURNACE && open.piece != amon.protocol.PieceKind.CAMPFIRE { return }
+    let would = open.on
+    if !would {
+        // La misma regla que va a correr el servidor en el primer segundo.
+        let slots = open.slots.clone()
+        would = if recycler { amon.game.step_recycler(mut slots, true, amon.game.MACHINE_STEP_MS) }
+        else { amon.game.step_oven(open.piece, mut slots, true, amon.game.MACHINE_STEP_MS) }
+    }
+    d.open("div", "power")
+    open_button(mut d, "main", 0, act(Act.BOX_USE, amon.protocol.UseAction.TOGGLE.to_u32()))
+    d.flag("disabled", !would)
+    d.text(if open.on { ContainerText.TURN_OFF } else { ContainerText.TURN_ON })
+    d.close()
+    d.leaf("span", if open.on { "on" } else { "" }, if !would { if recycler { ContainerText.IDLE_RECYCLER } else { ContainerText.IDLE_OVEN } }
+        else if open.on { ContainerText.ON } else { ContainerText.OFF })
+    d.close()
+}
+
+/// Autorización y mantenimiento dentro del panel del armario (sin `confirm()`).
+priv fn draw_cupboard(mut d: Dom, v: ViewState, s: UiState, piece_id: u32, now: f64) {
+    let own = s.claim.state == amon.protocol.ClaimState.OWN
+    let warn = is_low_upkeep(s.claim, now) || s.claim.state == amon.protocol.ClaimState.FOREIGN
+    d.open("div", "cupboard-panel")
+    d.open("div", if warn { "cupboard-upkeep warn" } else { "cupboard-upkeep" })
+    d.leaf("span", "", CupboardText.UPKEEP)
+    d.leaf("b", "", if own { ClaimText.upkeep(upkeep_remaining_sec(s.claim, now)) } else { CupboardText.NOT_AUTHORIZED })
+    d.close()
+    if v.confirming == .Some(piece_id) {
+        d.open_key("div", "cupboard-confirm", 1)
+        d.leaf("span", "", CupboardText.CONFIRM_TEXT)
+        text_button(mut d, "main", 0, act(Act.BOX_USE, amon.protocol.UseAction.CLEAR_AUTHORIZED.to_u32()), CupboardText.CONFIRM)
+        text_button(mut d, "", 0, act(Act.CONFIRM, 0), CupboardText.CANCEL)
+        d.close()
+    } else {
+        d.open_key("div", "cupboard-actions", 2)
+        text_button(mut d, "main", 0, act(Act.BOX_USE, amon.protocol.UseAction.AUTHORIZE.to_u32()), CupboardText.AUTHORIZE)
+        text_button(mut d, "", 0, act(Act.CONFIRM, 1), CupboardText.CLEAR)
+        d.close()
+    }
+    d.close()
+}

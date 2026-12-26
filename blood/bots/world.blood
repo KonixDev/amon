@@ -1,0 +1,239 @@
+/// El mundo que ven los jugadores simulados: sectores generados acá, que comparten todos, más lo que le avisó el
+/// servidor a cada uno. Antes de preguntarle algo se elige de quién es la mirada con `look_as`.
+namespace amon.bots
+
+@derive(Copy, Eq)
+pub struct Point { pub x: f64 = 0.0, pub z: f64 = 0.0 }
+
+pub fn flat(a: Point, b: Point) -> f64 { ((a.x - b.x) * (a.x - b.x) + (a.z - b.z) * (a.z - b.z)).sqrt() }
+
+priv struct Ground {
+    heights: Vec<f32>
+    colliders: Vec<amon.sim.Collider> = []
+    /// Lugares en `colliders` de lo que da madera.
+    trees: Vec<u64> = []
+}
+
+/// Lo que cambia de un bot a otro.
+priv struct Known {
+    pieces: Map<u32, amon.protocol.BuildPiece> = Map.new()
+    /// Formas de todas las piezas; el `id` es el de la pieza.
+    shapes: Vec<amon.sim.Collider> = []
+    structures: amon.game.Structures = amon.game.Structures.new()
+    depleted: Set<u32> = Set.new()
+}
+
+pub struct Field {
+    world: amon.worldgen.World
+    /// Falso hasta saber qué mundo es.
+    made: bool = false
+    per_side: i64 = 0
+    /// Lugar en `grounds` + 1, por número de sector; 0 = sin generar.
+    index: Vec<u32> = []
+    grounds: Vec<Ground> = []
+    known: Vec<Known> = []
+    me: u64 = 0
+    sites: amon.sites.SiteMap = amon.sites.SiteMap {}
+}
+
+/// Más que cualquier roca escalada y que la media diagonal de una pieza.
+priv const REACH: f64 = 4.0
+priv const SECTOR: f64 = 64.0
+
+pub fn Field.new(bots: u64) -> Field {
+    let known: Vec<Known> = []
+    for _ in 0..bots { known.push(Known {}) }
+    Field { world: amon.worldgen.World { params: amon.worldgen.WorldParams { seed: 0, size: 0 }, globals: amon.worldgen.Globals {} }, known }
+}
+
+/// Calcula el mundo, si no es el que ya está.
+pub fn Field.prepare(mut w: Field, seed: u32, size: u32) {
+    if (w.made && w.world.params.seed == seed && w.world.params.size == size) || !amon.worldgen.is_world_size(size) { return }
+    w.world = amon.worldgen.create_world(amon.worldgen.WorldParams { seed, size })
+    w.sites = amon.sites.SiteMap.new(w.world)
+    w.made = true
+    w.per_side = (size / 64).to_i64()
+    w.index = Vec.filled((w.per_side * w.per_side).to_u64(), 0u32)
+    w.grounds = []
+}
+
+pub fn Field.look_as(mut w: Field, bot: u64) { w.me = bot }
+/// El que entra de nuevo no sabe nada.
+pub fn Field.forget(mut w: Field) { w.known[w.me] = Known {} }
+
+priv fn half_of(w: Field) -> f64 { w.world.params.size.to_f64() / 2.0 }
+
+/// Sector de una coordenada en una dimensión, o -1 si queda fuera del mundo.
+priv fn cell(w: Field, v: f64) -> i64 {
+    let half = half_of(w)
+    if !(v >= -half && v <= half) { return -1 }
+    let i = ((v + half) / SECTOR).floor().to_i64()
+    if i >= w.per_side { w.per_side - 1 } else { i }
+}
+
+priv fn ground_at(mut w: Field, sx: i64, sz: i64) -> u64 {
+    let number = (sz * w.per_side + sx).to_u64()
+    if w.index[number] > 0 { return (w.index[number] - 1).to_u64() }
+    let sector = amon.worldgen.generate_sector(w.world, sx.to_u32(), sz.to_u32())
+    let made = Ground { heights: sector.heights.clone() }
+    for i in 0..sector.props.kind.len() {
+        let .Some(c) = amon.sim.prop_collider_at(sector.props, i, (number * 1024 + i).to_u32()) else { continue }
+        if sector.props.kind[i] <= amon.worldgen.PropKind.DEAD_TREE { made.trees.push(made.colliders.len()) }
+        made.colliders.push(c)
+    }
+    w.grounds.push(move made)
+    w.index[number] = w.grounds.len().to_u32()
+    w.grounds.len() - 1
+}
+
+priv fn clamped(w: Field, v: f64) -> i64 {
+    let half = half_of(w)
+    cell(w, if v < -half { -half } else if v > half { half } else { v })
+}
+
+impl amon.sim.CollisionWorld for Field {
+    fn size(w: Field) -> f64 { w.world.params.size.to_f64() }
+
+    fn ground(mut w: Field, x: f64, z: f64) -> Option<f64> {
+        if !w.made { return .None }
+        let sx = cell(w, x)
+        let sz = cell(w, z)
+        if sx < 0 || sz < 0 { return .None }
+        let g = ground_at(mut w, sx, sz)
+        let half = half_of(w)
+        .Some(amon.worldgen.ground_from_heights(w.grounds[g].heights, x + half - sx.to_f64() * SECTOR, z + half - sz.to_f64() * SECTOR))
+    }
+
+    fn water(mut w: Field, x: f64, z: f64) -> Option<f64> { if w.made { amon.worldgen.water_level_at(w.world, x, z) } else { .None } }
+
+    fn colliders(mut w: Field, min_x: f64, min_z: f64, max_x: f64, max_z: f64, mut out: Vec<amon.sim.Collider>) {
+        if !w.made { return }
+        let x0 = min_x - REACH
+        let z0 = min_z - REACH
+        let x1 = max_x + REACH
+        let z1 = max_z + REACH
+        w.sites.colliders(min_x, min_z, max_x, max_z, mut out)
+        for c in w.known[w.me].shapes { if c.x >= x0 && c.x <= x1 && c.z >= z0 && c.z <= z1 { out.push(c) } }
+        let felled = !w.known[w.me].depleted.is_empty()
+        let last_x = clamped(w, x1)
+        let last_z = clamped(w, z1)
+        let sz = clamped(w, z0)
+        while sz <= last_z {
+            let sx = clamped(w, x0)
+            while sx <= last_x {
+                let g = ground_at(mut w, sx, sz)
+                for c in w.grounds[g].colliders {
+                    if c.x < x0 || c.x > x1 || c.z < z0 || c.z > z1 { continue }
+                    if felled && w.known[w.me].depleted.contains(c.id) { continue }
+                    out.push(c)
+                }
+                sx += 1
+            }
+            sz += 1
+        }
+    }
+}
+
+priv fn placed(p: amon.protocol.BuildPiece) -> amon.game.PlacedPiece { amon.game.PlacedPiece { id: p.id, piece: p.piece, pos: p.pos, yaw: p.yaw, state: p.state } }
+
+impl amon.game.BuildWorld for Field {
+    fn piece(w: Field, id: u32) -> Option<amon.game.PlacedPiece> {
+        let .Some(p) = w.known[w.me].pieces.lookup(id) else { return .None }
+        .Some(placed(p))
+    }
+    fn pieces_near(w: Field, x: f64, z: f64, reach: f64, mut out: Vec<amon.game.PlacedPiece>) {
+        for p in w.known[w.me].pieces.values_view() {
+            if (p.pos.x - x).abs() <= reach && (p.pos.z - z).abs() <= reach { out.push(placed(p)) }
+        }
+    }
+}
+
+/// Metros de agua sobre el fondo; 0 en seco.
+pub fn Field.depth(mut w: Field, at: Point) -> f64 {
+    let .Some(level) = w.water(at.x, at.z) else { return 0.0 }
+    let deep = level - (w.ground(at.x, at.z) ?? level)
+    if deep > 0.0 { deep } else { 0.0 }
+}
+
+/// El árbol en pie más cercano a no más de `radius`, que no esté en `skipped` ni 25 m más arriba o más abajo.
+pub fn Field.nearest_tree(mut w: Field, x: f64, y: f64, z: f64, radius: f64, skipped: Set<u32>) -> Option<amon.sim.Collider> {
+    if !w.made { return .None }
+    let best: Option<amon.sim.Collider> = .None
+    let nearest = radius
+    let last_x = clamped(w, x + radius)
+    let last_z = clamped(w, z + radius)
+    let sz = clamped(w, z - radius)
+    while sz <= last_z {
+        let sx = clamped(w, x - radius)
+        while sx <= last_x {
+            let g = ground_at(mut w, sx, sz)
+            for i in w.grounds[g].trees {
+                let t = w.grounds[g].colliders[i]
+                let away = flat(Point { x: t.x, z: t.z }, Point { x, z })
+                if away >= nearest || (t.y - y).abs() >= 25.0 || skipped.contains(t.id) || w.known[w.me].depleted.contains(t.id) { continue }
+                nearest = away
+                best = .Some(t)
+            }
+            sx += 1
+        }
+        sz += 1
+    }
+    best
+}
+
+/// Hacia dónde hay más bosque, mirando de a 40 m hasta 320, sin generar sectores. `.None` si es todo pelado.
+pub fn Field.forest_near(mut w: Field, from: Point) -> Option<Point> {
+    if !w.made { return .None }
+    let edge = half_of(w) - 32.0
+    let best: Option<Point> = .None
+    let most: f64 = 0.0
+    for ring in 1..9u64 {
+        let distance = ring.to_f64() * 40.0
+        for i in 0..16u64 {
+            let (sin, cos) = (i.to_f64() * std.f64.PI / 8.0).sin_cos()
+            let at = Point { x: from.x + cos * distance, z: from.z + sin * distance }
+            if at.x.abs() > edge || at.z.abs() > edge || w.water(at.x, at.z).is_some() { continue }
+            // Más lejos vale menos: alcanza con el primer monte razonable.
+            let worth = amon.worldgen.forest_at(w.world, at.x, at.z, amon.worldgen.height_at(w.world, at.x, at.z)) / (100.0 + distance)
+            if worth <= most { continue }
+            most = worth
+            best = .Some(at)
+        }
+    }
+    best
+}
+
+pub fn Field.is_depleted(w: Field, resource: u32) -> bool { w.known[w.me].depleted.contains(resource) }
+pub fn Field.set_resource(mut w: Field, resource: u32, hp: u8) {
+    if hp == 0 { let _ = w.known[w.me].depleted.insert(resource) } else { let _ = w.known[w.me].depleted.remove(resource) }
+}
+
+pub fn Field.has_piece(w: Field, id: u32) -> bool { w.known[w.me].pieces.contains(id) }
+/// Lugar en el orden en que se conocieron; `.None` después de la última.
+pub fn Field.piece_number(w: Field, i: u64) -> Option<amon.protocol.BuildPiece> {
+    let all = w.known[w.me].pieces.values_view()
+    if i < all.len() { .Some(all[i]) } else { .None }
+}
+
+pub fn Field.add_piece(mut w: Field, p: amon.protocol.BuildPiece) {
+    if w.known[w.me].pieces.contains(p.id) { w.known[w.me].shapes.retain { c => c.id != p.id } }
+    w.known[w.me].pieces.insert(p.id, p)
+    amon.game.piece_colliders(placed(p), mut w.known[w.me].shapes)
+    w.known[w.me].structures.add(placed(p))
+}
+
+pub fn Field.remove_piece(mut w: Field, id: u32) {
+    let _ = w.known[w.me].pieces.shift_remove(id)
+    w.known[w.me].shapes.retain { c => c.id != id }
+    let _ = w.known[w.me].structures.remove([id])
+}
+
+/// ¿Entra la pieza ahí?
+pub fn Field.fits(mut w: Field, req: amon.game.PlacementRequest, builder: amon.protocol.Vec3, inv: Vec<amon.protocol.InventorySlot>, players: Vec<amon.sim.PlayerPose>, mut k: amon.sim.Scratch) -> bool {
+    // El mundo se pasa entero y lo construido aparte: se lo saca un momento para no prestarlo dos veces.
+    let me = w.me
+    let structures = std.mem.replace(mut w.known[me].structures, amon.game.Structures.new())
+    let found = amon.game.validate_placement(req, builder, inv, mut w, structures, players, mut k)
+    w.known[me].structures = structures
+    found.code == amon.protocol.ActionCode.OK
+}

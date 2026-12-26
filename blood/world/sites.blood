@@ -1,0 +1,401 @@
+/// Los edificios de los sitios, dibujados: carga cada modelo al acercarse, elige el detalle por trozo, les pone las
+/// texturas que comparten y prende sus faroles. Con qué se choca y dónde están las cosas lo dice `amon.sites`.
+namespace amon.world
+
+// --- Números para ajustar mirando --------------------------------------------------------------------------------
+/// Metros del ojo al sitio desde los que se pide su modelo, y hasta los que se dibuja una vez cargado.
+const LOAD_FROM: f64 = 620.0
+const SEEN_TO: f64 = 1600.0
+/// Metros hasta donde un trozo va entero, por nivel del ajuste de vegetación (el que manda las distancias).
+const WHOLE_TO: [f64; 4] = [45.0, 90.0, 130.0, 190.0]
+/// Metros hasta donde hace sombra.
+const CASTS_TO: f64 = 170.0
+/// Faroles: cuántos alumbran a la vez, desde dónde y con cuánta fuerza. El brillo del foco se ve de más lejos.
+const LAMPS_AT_ONCE: u64 = 4
+const LAMP_FROM: f64 = 75.0
+const LAMP_POWER: f64 = 20.0
+const HALO_FROM: f64 = 420.0
+/// Segundos que tarda un farol en prenderse o apagarse.
+const LAMP_PACE: f64 = 0.5
+/// Luz del sol (luminancia) con la que están apagados, y con la que ya están prendidos del todo.
+const LAMPS_OFF: f64 = 2.0
+const LAMPS_ON: f64 = 0.8
+/// Cuánto musgo junta lo que mira para arriba.
+const MOSS: f64 = 0.8
+/// Pisos que se le avisan al pasto por cuadro.
+const FLOORS_AT_ONCE: u64 = 3
+const FLOORS_FROM: f64 = 260.0
+/// Números de pieza que nunca da el servidor: los pisos de los edificios.
+const FIRST_FLOOR: u32 = 0xf000_0000
+
+/// Lo que la isla le hace a un edificio: musgo donde da para arriba, agua que oscurece y brilla, y charcos en lo llano.
+const SITE_WEAR: str = r#"
+#ifdef USE_FOG
+	vec3 siteUp = ( vec4( normal, 0.0 ) * viewMatrix ).xyz;
+	vec3 siteFace = ( vec4( nonPerturbedNormal, 0.0 ) * viewMatrix ).xyz;
+	vec3 siteAt = cameraPosition + vFogRay;
+	vec2 sitePlan = siteAt.xz + siteAt.yy * vec2( 0.31, 0.57 );
+	float siteBlot = texture2D( noiseMap, sitePlan * 0.093 ).g * 0.55 + texture2D( noiseMap, sitePlan * 0.41 ).r * 0.45;
+	float siteFine = texture2D( noiseMap, sitePlan * 2.3 ).g;
+	float siteMoss = SITE_MOSS * smoothstep( 0.5, 0.92, siteFace.y ) * smoothstep( 0.5, 0.66, siteBlot + 0.16 * ( siteFine - 0.5 ) + 0.1 * ( siteUp.y - 0.8 ) );
+	diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.050, 0.058, 0.018 ) * ( 0.45 + 1.1 * siteFine ), siteMoss );
+	roughnessFactor = mix( roughnessFactor, 0.96, siteMoss );
+	metalnessFactor *= 1.0 - siteMoss;
+	// Las paredes se mojan menos y a chorros.
+	float siteWet = weather.x * mix( 0.35 + 0.4 * siteBlot, 1.0, smoothstep( 0.0, 0.6, siteFace.y ) );
+	float siteDrinks = ( 1.0 - metalnessFactor ) * smoothstep( 0.25, 0.8, roughnessFactor );
+	diffuseColor.rgb *= 1.0 - 0.38 * siteWet * siteDrinks;
+	roughnessFactor = mix( roughnessFactor, max( roughnessFactor * 0.5, 0.16 ), siteWet * ( 1.0 - 0.7 * siteMoss ) );
+	float sitePool = smoothstep( 0.35, 0.9, weather.x ) * smoothstep( 0.985, 0.998, siteFace.y ) * smoothstep( 0.47, 0.38, siteBlot );
+	roughnessFactor = mix( roughnessFactor, 0.06, sitePool );
+	metalnessFactor *= 1.0 - sitePool;
+	diffuseColor.rgb *= 1.0 - 0.35 * sitePool;
+	normal = normalize( mix( normal, nonPerturbedNormal, max( sitePool, siteMoss * 0.5 ) ) );
+#endif
+"#
+
+/// Un material de los que se comparten por nombre, con sus tres mapas en camino.
+priv struct SiteSkin { name: str, double: bool, pictures: [u32; 3], textures: [u32; 3] = [0; 3], next: u64 = 0, material: u32 = 0 }
+
+/// `skin` = lugar en `skins`; con textura propia, `material` ya está puesto.
+@derive(Copy)
+priv struct SitePart { mesh: u32, skin: u64, material: u32, glass: bool, place: amon.gfx.Mat4 }
+
+priv struct Chunk { center: amon.gfx.Vec3, radius: f64, near: Vec<SitePart> = [], far: Vec<SitePart> = [] }
+
+@derive(Copy, Eq)
+priv enum Arrived { No, Waiting, Here, Never }
+
+priv struct Building { kind: u8, stage: Arrived = .No, file: u32 = 0, loaded: amon.gfx.Loaded = amon.gfx.Loaded {}, chunks: Vec<Chunk> = [] }
+
+pub struct Sites {
+    /// Los edificios en el mundo; vacío hasta que se sabe qué mundo es.
+    pub map: amon.sites.SiteMap = amon.sites.SiteMap {}
+    buildings: Vec<Building> = []
+    skins: Vec<SiteSkin> = []
+    /// Lo encendido: un solo material, y su color dice cuánto.
+    glow: u32 = 0
+    halo: u32 = 0
+    quad: u32 = 0
+    /// Cuánto está prendido cada farol de `map.lamps`, de 0 a 1.
+    levels: Vec<f64> = []
+    near: Vec<u64> = []
+    /// Sitios cuyo piso ya conoce el pasto, y lo que falta avisarle.
+    floored: Vec<bool> = []
+    floors: Vec<amon.nature.FloorSpot> = []
+    next_floor: u32 = FIRST_FLOOR
+    /// Los edificios se piden recién jugando: la entrada no los espera.
+    pub open: bool = false
+    /// `manifest.json`: un sitio sin modelo todavía no se pide.
+    manifest: Option<u32> = .None
+    time: f64 = 0.0
+}
+
+priv fn worn(look: amon.gfx.Material) -> amon.gfx.Material {
+    let out = look.clone()
+    let moss = (MOSS * 1000.0).round().to_i64()
+    out.pieces.push(amon.gfx.after_piece("pars_fragment", "#define SITE_MOSS ( float( $moss ) / 1000.0 )\n"))
+    out.pieces.push(amon.gfx.after_piece("normal_fragment_maps", SITE_WEAR))
+    out
+}
+
+/// Aspecto de un material compartido con esos mapas.
+priv fn shared_look(name: str, double: bool, t: [u32; 3]) -> amon.gfx.Material {
+    let glass = name == "glass_dirty"
+    let look = amon.gfx.Material {
+        name: "sitio $name", map: t[0], normal_map: t[1], orm_map: t[2], has_ao: t[2] != 0, vertex_colors: true, normal_scale: [1.0, -1.0]
+        metalness: if t[2] != 0 { 1.0 } else { 0.0 }, side: if double || glass { .Double } else { .Front }
+        blending: if glass { .Alpha } else { .Opaque }, depth_write: !glass, shadow_side: if double { .Some(.Double) } else { .None }
+    }
+    if glass { look } else { worn(look) }
+}
+
+priv fn halo_pixels() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64 * 64 * 4)
+    for y in 0u64..64 {
+        for x in 0u64..64 {
+            let d = ((x.to_f64() - 31.5) * (x.to_f64() - 31.5) + (y.to_f64() - 31.5) * (y.to_f64() - 31.5)).sqrt() / 31.5
+            let k = (1.0 - d).max(0.0)
+            for _ in 0..3 { out.push(255) }
+            out.push((k * k * k * 255.0).round().to_u8())
+        }
+    }
+    out
+}
+
+pub fn Sites.new(mut r: amon.gfx.Renderer) -> Sites needs { amon.web.Gl } {
+    let t = r.texture(amon.gfx.TextureSpec { width: 64, height: 64, mipmaps: true })
+    r.write_pixels(t, 0, halo_pixels())
+    r.mipmaps(t)
+    let buildings: Vec<Building> = []
+    for kind in 0u8..amon.sites.KINDS.to_u8() { buildings.push(Building { kind }) }
+    Sites {
+        buildings, quad: r.geometry(amon.gfx.quad_geometry(), amon.gfx.TRIANGLES)
+        glow: r.material(amon.gfx.Material { name: "farol de sitio", kind: .Basic, vertex_colors: true })
+        halo: r.material(amon.gfx.Material { name: "halo de farol", kind: .Sprite, map: t, blending: .Additive, depth_write: false, tone_mapped: false })
+    }
+}
+
+/// Compila en la carga los programas que van a hacer falta: el primer edificio que se ve no traba el cuadro.
+pub fn Sites.warm(mut s: Sites, mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
+    let t = r.texture(amon.gfx.TextureSpec { width: 1, height: 1 })
+    r.write_pixels(t, 0, [128u8, 128, 255, 255])
+    let g = amon.gfx.box_geometry(1.0, 1.0, 1.0)
+    g.tint(amon.gfx.vec3(1.0, 1.0, 1.0))
+    let mesh = r.geometry(g, amon.gfx.TRIANGLES)
+    for (name, double) in [("chapa", false), ("chapa", true), ("glass_dirty", false)] {
+        let material = r.material(shared_look(name, double, [t, t, t]))
+        r.prepare(amon.gfx.Draw { mesh, material, cast: if name == "chapa" { amon.gfx.CAST_ALL } else { 0 } })
+    }
+    r.prepare(amon.gfx.Draw { mesh, material: s.glow })
+    r.prepare(amon.gfx.Draw { mesh: s.quad, material: s.halo })
+}
+
+/// Llegó la fase global.
+pub fn Sites.set_world(mut s: Sites, w: amon.worldgen.World) {
+    s.map = amon.sites.SiteMap.new(w)
+    s.levels = Vec.filled(s.map.lamps.len(), 0.0)
+    s.floored = Vec.filled(s.map.placed.len(), false)
+}
+
+/// El material compartido de ese nombre; la primera vez pide sus texturas.
+priv fn skin_for(mut s: Sites, r: amon.gfx.Renderer, mut a: amon.gfx.Assets, name: str, double: bool) -> u64 {
+    for i in 0..s.skins.len() { if s.skins[i].name == name && s.skins[i].double == double { return i } }
+    let folder = if r.settings.textures >= 2 { "" } else { "1k/" }
+    let pictures: [u32; 3] = [0; 3]
+    for (k, map) in [(0u64, "color"), (1u64, "normal"), (2u64, "orm")] { pictures[k] = a.picture("models/sites/textures/$folder${name}_$map.webp", 0) }
+    s.skins.push(SiteSkin { name: name.clone(), double, pictures })
+    s.skins.len() - 1
+}
+
+/// Sube como mucho una textura por cuadro. La misma imagen puede servir a dos materiales (una y dos caras).
+priv fn load_skins(mut s: Sites, mut r: amon.gfx.Renderer, a: amon.gfx.Assets) needs { amon.web.Gl, amon.web.Host } {
+    for i in 0..s.skins.len() {
+        if s.skins[i].material != 0 { continue }
+        let k = s.skins[i].next
+        if k == 3 {
+            s.skins[i].material = r.material(shared_look(s.skins[i].name, s.skins[i].double, s.skins[i].textures))
+            continue
+        }
+        let id = s.skins[i].pictures[k]
+        if !a.done(id) { continue }
+        let made: u32 = 0
+        for j in 0..s.skins.len() { if s.skins[j].pictures[k] == id && s.skins[j].textures[k] != 0 { made = s.skins[j].textures[k] } }
+        s.skins[i].next += 1
+        if made != 0 || a.stage(id) == .Failed {
+            s.skins[i].textures[k] = made
+            continue
+        }
+        let p = a.picture_of(id)
+        let format: amon.gfx.TextureFormat = if k == 0 { .Srgb8 } else { .Rgba8 }
+        let t = r.texture(amon.gfx.TextureSpec { width: p.width, height: p.height, format, mipmaps: true, repeat_x: true, repeat_y: true, anisotropy: 8.0 })
+        r.write_image(t, 0, p.image)
+        r.mipmaps(t)
+        amon.web.Host.image_free(p.image)
+        s.skins[i].textures[k] = t
+        return
+    }
+}
+
+const NO_SKIN: u64 = 0xffff
+
+/// Reparte los nodos `cNN_LOD0` y `cNN_LOD1` en trozos.
+priv fn take_building(mut s: Sites, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, i: u64) {
+    let one = a.take(s.buildings[i].file)
+    let names: Vec<str> = []
+    let own: Vec<u32> = Vec.filled(one.materials.len(), 0)
+    for n in 0..one.model.nodes.len() {
+        let name = one.model.nodes[n].name.clone()
+        let at = name.find("_LOD") catch { NotFound { .. } => continue }
+        let far = name.ends_with("_LOD1")
+        if !far && !name.ends_with("_LOD0") { continue }
+        let key: str = name[..at].clone()
+        let slot = names.len()
+        for k in 0..names.len() { if names[k] == key { slot = k } }
+        if slot == names.len() {
+            names.push(move key)
+            s.buildings[i].chunks.push(Chunk { center: amon.gfx.Vec3 {}, radius: -1.0 })
+        }
+        let box = amon.gfx.Box3 {}
+        for part in one.model.parts(n) {
+            let material = one.model.meshes[part.mesh].primitives[part.primitive].material
+            let mesh = one.meshes[part.mesh][part.primitive]
+            let place = one.model.world(part.node)
+            // Los niveles lejanos pueden venir con escala 0, para que un visor cualquiera no los muestre encimados.
+            if place.max_scale() < 1e-6 { place = amon.gfx.Mat4.identity() }
+            let ball = r.sphere(mesh).transform(place)
+            let wide = amon.gfx.vec3(ball.radius, ball.radius, ball.radius)
+            box = box.expand(ball.center.sub(wide)).expand(ball.center.add(wide))
+            let made = SitePart { mesh, skin: NO_SKIN, material: 0, glass: false, place }
+            if material is .Some(m) {
+                let look = one.materials[m].clone()
+                made.glass = look.name == "glass_dirty" || look.blending != .Opaque
+                if look.name == "lamp_glow" { made.material = s.glow } else if look.map != 0 {
+                    if own[m] == 0 {
+                        look.vertex_colors = true
+                        own[m] = r.material(if look.blending == .Opaque { worn(look) } else { look })
+                    }
+                    made.material = own[m]
+                } else { made.skin = skin_for(mut s, r, mut a, look.name, look.side == .Double) }
+            } else { made.skin = skin_for(mut s, r, mut a, "concrete_worn", false) }
+            if far { s.buildings[i].chunks[slot].far.push(made) } else { s.buildings[i].chunks[slot].near.push(made) }
+        }
+        if !far || s.buildings[i].chunks[slot].radius < 0.0 {
+            s.buildings[i].chunks[slot].center = box.center()
+            s.buildings[i].chunks[slot].radius = box.size().length() * 0.5
+        }
+    }
+}
+
+/// ¿El manifiesto nombra el modelo de ese sitio? Sin manifiesto se prueba igual.
+priv fn listed(a: amon.gfx.Assets, manifest: u32, kind: u8) -> bool {
+    if a.stage(manifest) != .Ready { return true }
+    let text = std.bytes.to_str(a.data(manifest).view_of()) ?? { return true }
+    text.contains("\"models/sites/${amon.sites.file_of(kind)}.glb\"")
+}
+
+/// Pide y arma lo que está cerca: un edificio por cuadro.
+priv fn load(mut s: Sites, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, eye: amon.gfx.Vec3) needs { amon.web.Gl, amon.web.Host } {
+    let list = s.manifest ?? a.file("manifest.json")
+    s.manifest = .Some(list)
+    if !a.done(list) { return }
+    for p in s.map.placed {
+        let i = p.kind.to_u64()
+        if s.buildings[i].stage != .No || (p.x - eye.x).hypot(p.z - eye.z) > LOAD_FROM + p.radius { continue }
+        if !listed(a, list, p.kind) {
+            s.buildings[i].stage = .Never
+            continue
+        }
+        s.buildings[i].stage = .Waiting
+        s.buildings[i].file = a.model("models/sites/${amon.sites.file_of(p.kind)}.glb", amon.gfx.ModelOptions {})
+    }
+    for i in 0..s.buildings.len() {
+        if s.buildings[i].stage != .Waiting { continue }
+        match a.stage(s.buildings[i].file) {
+            .Ready => {
+                take_building(mut s, mut r, mut a, i)
+                s.buildings[i].stage = .Here
+                return
+            }
+            .Failed => { s.buildings[i].stage = .Never }
+            _ => {}
+        }
+    }
+    load_skins(mut s, mut r, a)
+}
+
+/// Todo lo que tapa el suelo de un edificio, en cuadrados de 3 m como las fundaciones: ahí no crece pasto.
+priv fn cover_ground(mut s: Sites, site: u64) {
+    let p = s.map.placed[site]
+    let boxes: Vec<amon.sim.Collider> = []
+    s.map.solids_of(site, mut boxes)
+    let first = s.floors.len()
+    for b in boxes {
+        if b.hx < 0.7 || b.hz < 0.7 { continue }
+        let (sin, cos) = b.yaw.sin_cos()
+        let across = (b.hx / 1.5).ceil().max(1.0)
+        let along = (b.hz / 1.5).ceil().max(1.0)
+        for i in 0..across.to_u64() {
+            for k in 0..along.to_u64() {
+                let lx = if across > 1.0 { (i.to_f64() / (across - 1.0) * 2.0 - 1.0) * (b.hx - 1.5) } else { 0.0 }
+                let lz = if along > 1.0 { (k.to_f64() / (along - 1.0) * 2.0 - 1.0) * (b.hz - 1.5) } else { 0.0 }
+                let x = b.x + lx * cos + lz * sin
+                let z = b.z + lz * cos - lx * sin
+                let taken = false
+                for f in s.floors.view_of()[first..] { if (f.x - x).abs() < 0.7 && (f.z - z).abs() < 0.7 { taken = true } }
+                if taken { continue }
+                s.floors.push(amon.nature.FloorSpot { id: s.next_floor, x, z, yaw: b.yaw })
+                s.next_floor += 1
+            }
+        }
+    }
+}
+
+/// Los pisos que el pasto todavía no sabe, de a pocos.
+pub fn Sites.take_floors(mut s: Sites, eye: amon.gfx.Vec3, mut out: Vec<(amon.nature.FloorSpot, bool)>) {
+    for i in 0..s.map.placed.len() {
+        if s.floored[i] { continue }
+        let p = s.map.placed[i]
+        if (p.x - eye.x).hypot(p.z - eye.z) > FLOORS_FROM + p.radius { continue }
+        s.floored[i] = true
+        cover_ground(mut s, i)
+    }
+    for _ in 0..FLOORS_AT_ONCE {
+        let .Some(f) = (try s.floors.pop()).ok() else { return }
+        out.push((f, true))
+    }
+}
+
+priv fn smooth_step(from: f64, to: f64, v: f64) -> f64 {
+    let t = ((v - from) / (to - from)).max(0.0).min(1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Prende los faroles de noche y con el cielo cubierto: las luces, para los más cercanos; el halo, para todos.
+priv fn light_lamps(mut s: Sites, mut r: amon.gfx.Renderer, eye: amon.gfx.Vec3, dt: f64) needs { amon.web.Gl } {
+    let sun = r.light.key_color
+    let dark = 1.0 - smooth_step(LAMPS_ON, LAMPS_OFF, sun.x * 0.2126 + sun.y * 0.7152 + sun.z * 0.0722)
+    r.set_color(s.glow, amon.gfx.vec3(0.20 + 5.2 * dark, 0.17 + 3.1 * dark, 0.13 + 1.35 * dark), 1.0)
+    s.near.clear()
+    while s.near.len() < LAMPS_AT_ONCE {
+        let best: Option<u64> = .None
+        let nearest = LAMP_FROM
+        for i in 0..s.map.lamps.len() {
+            let l = s.map.lamps[i]
+            let away = eye.distance(amon.gfx.vec3(l.x, l.y, l.z))
+            if away >= nearest || s.near.contains(i) { continue }
+            nearest = away
+            best = .Some(i)
+        }
+        let .Some(i) = best else { break }
+        s.near.push(i)
+    }
+    let pace = if dt > 0.0 { 1.0 - (-dt / LAMP_PACE).exp() } else { 1.0 }
+    for i in 0..s.map.lamps.len() {
+        let l = s.map.lamps[i]
+        let at = amon.gfx.vec3(l.x, l.y, l.z)
+        let away = eye.distance(at)
+        let goal = if s.near.contains(i) { dark * (1.0 - smooth_step(LAMP_FROM * 0.7, LAMP_FROM, away)) } else { 0.0 }
+        s.levels[i] += (goal - s.levels[i]) * pace
+        if away > HALO_FROM || dark < 0.02 || s.buildings[s.map.placed[l.site].kind].stage != .Here { continue }
+        // Casi quieto, con un tironcito cada tanto: instalación vieja.
+        let phase = i.to_f64() * 2.7
+        let dip = smooth_step(0.965, 1.0, (s.time * 0.61 + phase).sin() * (s.time * 0.37 + phase * 1.7).sin().abs())
+        let beat = 1.0 + 0.025 * ((s.time * 9.0 + phase).sin() + (s.time * 14.3 + phase * 2.1).sin()) - 0.45 * dip * (0.5 + 0.5 * (s.time * 41.0).sin())
+        let color = amon.gfx.color(l.color)
+        if s.levels[i] > 0.01 { r.point_light(amon.gfx.PointLight { position: at, color: color.scale(LAMP_POWER * s.levels[i] * beat), distance: l.reach }) }
+        let size = 0.9 + away * 0.012
+        let strength = 0.85 * dark * beat * (1.0 - smooth_step(HALO_FROM * 0.6, HALO_FROM, away))
+        r.push(amon.gfx.Draw {
+            mesh: s.quad, material: s.halo, matrix: amon.gfx.Mat4.compose(at, amon.gfx.Quat {}, amon.gfx.vec3(size, size, 1.0)), cull: false, receive: false
+            color: [color.x.to_f32(), color.y.to_f32(), color.z.to_f32(), strength.to_f32()]
+        })
+    }
+}
+
+/// Un cuadro. Va después de las entidades: sus luces entran primero.
+pub fn Sites.frame(mut s: Sites, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, dt: f64) needs { amon.web.Gl, amon.web.Host } {
+    if s.map.placed.is_empty() { return }
+    s.time += dt
+    let eye = r.camera.position
+    if s.open { load(mut s, mut r, mut a, eye) }
+    light_lamps(mut s, mut r, eye, dt)
+    let whole = WHOLE_TO[std.num.min(r.settings.vegetation, 3)]
+    for p in s.map.placed {
+        if s.buildings[p.kind].stage != .Here { continue }
+        let base = amon.gfx.Mat4.at(amon.gfx.vec3(p.x, p.y, p.z), p.yaw)
+        if base.position().distance(eye) > SEEN_TO { continue }
+        for c in s.buildings[p.kind].chunks {
+            let away = (base.point(c.center).distance(eye) - c.radius).max(0.0)
+            let near = away < whole || c.far.is_empty()
+            let count = if near { c.near.len() } else { c.far.len() }
+            let cast: u32 = if away < CASTS_TO { amon.gfx.CAST_ALL } else { 0 }
+            for k in 0..count {
+                let part = if near { c.near[k] } else { c.far[k] }
+                let material = if part.skin == NO_SKIN { part.material } else { s.skins[part.skin].material }
+                if material == 0 { continue }
+                r.push(amon.gfx.Draw { mesh: part.mesh, material, matrix: base.mul(part.place), cast: if part.glass { 0 } else { cast }, order: if part.glass { 5 } else { 0 } })
+            }
+        }
+    }
+}

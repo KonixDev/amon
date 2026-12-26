@@ -1,0 +1,135 @@
+/// Los casos de `tools/bots/test/bots.test.ts` que no piden un servidor; los demás, en `pruebas/correr.ts`.
+namespace amon.bots
+
+test "parse_ws_url: puerto, ruta y lo que no es ws" {
+    assert parse_ws_url("ws://127.0.0.1:28900/ws") == .Some(Address { host: "127.0.0.1", port: 28900, path: "/ws" })
+    assert parse_ws_url("ws://casa") == .Some(Address { host: "casa", port: 80, path: "/" })
+    assert parse_ws_url("ws://[::1]:9/x") == .Some(Address { host: "::1", port: 9, path: "/x" })
+    assert parse_ws_url("http://casa/ws") == .None
+    assert parse_ws_url("ws://casa:nada/ws") == .None
+    assert parse_ws_url("ws://:80/ws") == .None
+}
+
+test "tramas: enteras, a medias y rotas" {
+    let ok: FrameResult = .Ready { fin: true, op: Op.BINARY, start: 2, len: 3 }
+    assert read_frame([0x82u8, 3, 1, 2, 3, 9]) == ok
+    assert read_frame([0x82u8, 3, 1, 2]) == .More
+    assert read_frame([0x82u8]) == .More
+    // Un servidor no pone máscara; ni bits reservados, ni un control partido.
+    assert read_frame([0x82u8, 0x83, 0, 0, 0, 0, 1, 2, 3]) == .Bad
+    assert read_frame([0xc2u8, 0]) == .Bad
+    assert read_frame([0x09u8, 0]) == .Bad
+    let long = std.bytes.Bytes.new()
+    long.push_bytes([0x82u8, 126, 1, 0])
+    for _ in 0..256u32 { long.push_byte(7) }
+    let medium: FrameResult = .Ready { fin: true, op: Op.BINARY, start: 4, len: 256 }
+    assert read_frame(long) == medium
+    assert read_frame([0x82u8, 127, 255, 255, 255, 255, 255, 255, 255, 255]) == .Bad
+}
+
+test "push_masked: la máscara se deshace" {
+    let out = std.bytes.Bytes.new()
+    push_masked(mut out, Op.BINARY, [1u8, 2, 3, 4, 5], 0xa1b2c3d4)
+    assert out.len() == 11 && out.byte(0) == 0x82 && out.byte(1) == 0x85
+    for i in 0..5u64 { assert (out.byte(6 + i) ^ out.byte(2 + (i & 3))).to_u64() == i + 1 }
+}
+
+test "read_greeting: el ejemplo del estándar" {
+    let good = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+    let accepted: Greeting = .Accepted(good.len())
+    assert read_greeting(good, "dGhlIHNhbXBsZSBub25jZQ==") == accepted
+    assert read_greeting(good, "otra") == .Refused
+    assert read_greeting("HTTP/1.1 503 No\r\n\r\n", "x") == .Refused
+    assert read_greeting("HTTP/1.1 101 Sw", "x") == .More
+}
+
+test "/info: lo que falta queda sin dato, no en cero" {
+    let old = server_report_of("{\"players\":3,\"step\":{\"avgMs\":1.5}}")
+    assert old == .Some(ServerReport { players: .Some(3.0), avg_ms: .Some(1.5) })
+    assert server_report_of("no es json").is_none()
+    assert http_body("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}") == .Some("{}")
+    assert http_body("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n{\"a\r\n4\r\n\":1}\r\n0\r\n\r\n") == .Some("{\"a\":1}")
+    assert http_body("HTTP/1.1 404 No\r\n\r\n{}") == .None
+}
+
+test "read_info: sin servidor no hay dato" {
+    provide { std.sys.Host } { assert read_info("ws://127.0.0.1:1/ws").is_none() }
+}
+
+test "memoria y CPU: lo que no se entiende es .None" {
+    assert ((parse_cpu_time("0:12.34") ?? 0.0) - 12.34).abs() < 0.001
+    assert parse_cpu_time("1-02:03:04") == .Some(93784.0)
+    assert parse_cpu_time("nada") == .None
+    assert parse_ps(" 204800   1:01.50\n") == .Some(ProcessSample { rss_mb: 200.0, cpu_sec: 61.5 })
+    assert parse_ps("") == .None
+    assert parse_get_process("{\"WorkingSet64\":1048576,\"CPU\":2.5}") == .Some(ProcessSample { rss_mb: 1.0, cpu_sec: 2.5 })
+    assert parse_get_process("{\"WorkingSet64\":1048576,\"CPU\":null}") == .None
+}
+
+test "sample_process: un pid que no existe y el propio" {
+    provide { std.sys.Host } {
+        assert sample_process(1073741824) == .None
+        let me = sample_process(std.sys.Process.pid()) ?? ProcessSample { rss_mb: 0.0, cpu_sec: -1.0 }
+        assert me.rss_mb > 0.0
+        assert me.cpu_sec >= 0.0
+    }
+}
+
+test "ProcessWatch: de a una pregunta, y calcula memoria y CPU" {
+    let w = ProcessWatch.new(1, 5.0)
+    let samples = [
+        ProcessSample { rss_mb: 100.0, cpu_sec: 1.0 }, ProcessSample { rss_mb: 250.0, cpu_sec: 1.5 },
+        ProcessSample { rss_mb: 180.0, cpu_sec: 2.0 }, ProcessSample { rss_mb: 150.0, cpu_sec: 2.5 },
+    ]
+    let now: f64 = 0.0
+    for s in samples {
+        assert w.due(now)
+        w.asked(now)
+        // Mientras contesta no se pregunta otra vez, por más que pase el tiempo.
+        assert !w.due(now + 1000.0)
+        now += 1000.0
+        w.answered(.Some(s), now)
+        assert !w.due(now + 4.0)
+        now += 5.0
+    }
+    let r = w.report()
+    assert r.rss_mb == .Some(150.0)
+    assert r.max_rss_mb == .Some(250.0)
+    // 1,5 s de CPU en 3015 ms.
+    assert r.cpu_percent == .Some(49.8)
+    assert ProcessWatch.new(1, 5.0).report() == ProcessReport {}
+}
+
+test "percentiles" {
+    assert percentile([], 0.5) == .None
+    assert percentile([5.0f64, 1.0, 3.0], 0.5) == .Some(3.0)
+    assert percentile([1.0f64, 2.0, 3.0, 4.0], 0.95) == .Some(4.0)
+}
+
+test "mode_for: mixto reparte de a cinco" {
+    assert [(mode_for("mixto", i) ?? Mode.Still).name() for i in 0..6u64] == ["construir", "pelear", "juntar", "caminar", "quieto", "construir"]
+    assert mode_for("pelear", 3) == .Some(Mode.Fight)
+    assert mode_for("volar", 0) == .None
+}
+
+test "las decisiones al azar son las de los bots de TypeScript" {
+    // `new Bot({ seed: Math.imul(1, 7919) })`, tres veces `random()`.
+    let b = Bot.new("Bot 1", .Still, Vec.filled(32, 1u8), "", 7919)
+    let got = [b.random(), b.random(), b.random()]
+    assert got == [0.6900994984898716f64, 0.7416439699009061, 0.37708328501321375]
+}
+
+test "número y JSON como los escribe JavaScript" {
+    assert number_text(3.0) == "3"
+    assert number_text(0.25) == "0.25"
+    assert number_text(-1.5) == "-1.5"
+    let r = Report { url: "ws://x/ws", seconds: 2.0, bots: [], total: Total {}, server: .None, process: .Some(ProcessReport { rss_mb: .Some(90.0) }) }
+    add_answers(mut r.total.counts.answers, amon.protocol.ActionKind.SWING, amon.protocol.ActionCode.TOO_FAST, 1)
+    add_answers(mut r.total.counts.answers, amon.protocol.ActionKind.SWING, amon.protocol.ActionCode.OK, 2)
+    let v = std.json.Value.parse(r.json())?
+    let swing = v.get("total")?.get("results")?.get("Swing")?
+    assert json_number(swing, "Ok") == .Some(2.0)
+    assert json_number(v.get("total")?.get("rejected")?, "TooFast") == .Some(1.0)
+    assert json_number(v.get("process")?, "rssMb") == .Some(90.0)
+    assert v.get("server")?.is_null()
+}

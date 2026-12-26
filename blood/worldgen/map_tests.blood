@@ -1,0 +1,160 @@
+/// Los casos de `mapa` de `shared/test/worldgen.test.ts`.
+namespace amon.worldgen
+
+/// Celdas de cada isla de una grilla de n × n, de mayor a menor.
+priv fn island_areas(height: [f64], n: u64) -> Vec<u64> {
+    let seen: Vec<bool> = Vec.filled(n * n, false)
+    let areas: Vec<u64> = []
+    for s in 0..n * n {
+        if seen[s] || height[s] <= 0.0 { continue }
+        let stack: Vec<u64> = [s]
+        seen[s] = true
+        let area: u64 = 0
+        while stack.try_pop() is .Some(i) {
+            area += 1
+            let near: Vec<u64> = []
+            if i % n > 0 { near.push(i - 1) }
+            if i % n < n - 1 { near.push(i + 1) }
+            if i >= n { near.push(i - n) }
+            if i + n < n * n { near.push(i + n) }
+            for j in near {
+                if seen[j] || height[j] <= 0.0 { continue }
+                seen[j] = true
+                stack.push(j)
+            }
+        }
+        areas.push(area)
+    }
+    areas.sort()
+    areas.reverse()
+    areas
+}
+
+priv fn check_archipelago(seed: u32) {
+    let w = test_world_of(seed)
+    let n: u64 = 256
+    let step = 4096.0 / n.to_f64()
+    let height: Vec<f64> = []
+    let land: u64 = 0
+    let top: f64 = 0.0
+    for i in 0..n * n {
+        let h = height_at(w, ((i % n).to_f64() + 0.5) * step - 2048.0, ((i / n).to_f64() + 0.5) * step - 2048.0)
+        height.push(h)
+        if h > 0.0 { land += 1 }
+        top = top.max(h)
+    }
+    let all = (n * n).to_f64()
+    assert land.to_f64() / all > 0.4
+    assert land.to_f64() / all < 0.6
+    // El borde del mapa siempre es mar.
+    for i in 0u64..=256 {
+        let k = i.to_f64() * 16.0 - 2048.0
+        assert height_at(w, k, -2048.0) < -1.0
+        assert height_at(w, k, 2048.0) < -1.0
+        assert height_at(w, -2048.0, k) < -1.0
+        assert height_at(w, 2048.0, k) < -1.0
+    }
+    // Una isla principal grande y alguna menor.
+    let areas = island_areas(height, n)
+    assert areas[0].to_f64() / all > 0.2
+    assert areas[1].to_f64() / all > 0.002
+    assert top > 80.0
+}
+
+test "semillas 0, 1, 2, 7 y 42: archipiélago válido" { for i in 0u64..5 { check_archipelago(TEST_SEEDS[i]) } }
+test "semillas 1337, 99999, 20261225, 3735928559 y 4294967295: archipiélago válido" {
+    for i in 5u64..10 { check_archipelago(TEST_SEEDS[i]) }
+}
+
+priv fn check_sites(w: World) {
+    let sites = sites_of(w)
+    let per_side = (w.params.size / 2048).to_u64()
+    for kind in 0u8..6 {
+        let count: u64 = 0
+        for s in sites { if s.kind == kind { count += 1 } }
+        assert count == per_side * per_side
+    }
+    for i in 0..sites.len() {
+        let s = sites[i]
+        assert s.y > 1.0
+        for k in 0u64..8 {
+            let a = k.to_f64() / 8.0 * TAU
+            let h = height_at(w, s.x + a.cos() * s.radius * 0.9, s.z + a.sin() * s.radius * 0.9)
+            assert (h - s.y).abs() < 0.6
+        }
+        for j in 0..sites.len() {
+            if i == j { continue }
+            assert (sites[j].x - s.x).hypot(sites[j].z - s.z) > sites[j].radius + s.radius
+        }
+    }
+}
+
+test "sitios: uno de cada tipo cada 4 km², planos y separados" {
+    for seed in TEST_SEEDS { check_sites(test_world_of(seed)) }
+    check_sites(create_world(WorldParams { seed: 5, size: 2048 }))
+    check_sites(create_world(WorldParams { seed: 5, size: 8192 }))
+}
+
+priv fn check_rivers(rivers: [f32]) {
+    assert rivers.len() > 0
+    let starts: Set<(u32, u32)> = Set.new()
+    for k in 0..rivers.len() / 8 { starts.insert((rivers[k * 8].to_bits(), rivers[k * 8 + 1].to_bits())) }
+    for k in 0..rivers.len() / 8 {
+        let o = k * 8
+        assert rivers[o + 6] <= rivers[o + 2]
+        // El final de cada tramo es el comienzo de otro o está en el mar.
+        if !starts.contains((rivers[o + 4].to_bits(), rivers[o + 5].to_bits())) { assert rivers[o + 6] == 0.0 }
+    }
+}
+
+priv fn check_roads(w: World) {
+    let roads: [f32] = w.globals.roads
+    let count = roads.len() / 8
+    assert count > 100
+    let steep: u64 = 0
+    for k in 0..count {
+        let o = k * 8
+        let ax = roads[o].to_f64()
+        let az = roads[o + 1].to_f64()
+        let ay = roads[o + 2].to_f64()
+        let bx = roads[o + 4].to_f64()
+        let bz = roads[o + 5].to_f64()
+        let by = roads[o + 6].to_f64()
+        if (by - ay).abs() / (bx - ax).hypot(bz - az) > 0.3 { steep += 1 }
+        assert (height_at(w, (ax + bx) / 2.0, (az + bz) / 2.0) - (ay + by) / 2.0).abs() < 3.0
+    }
+    assert steep.to_f64() / count.to_f64() < 0.01
+}
+
+test "ríos que siempre bajan y llegan al mar; caminos con pendiente moderada y el terreno a su altura" {
+    for seed in TEST_SEEDS {
+        let w = test_world_of(seed)
+        check_rivers(w.globals.rivers)
+        check_roads(w)
+    }
+}
+
+test "find_spawn: costa seca de la que se sale caminando" {
+    for seed in TEST_SEEDS {
+        let w = test_world_of(seed)
+        let places: Set<(u64, u64)> = Set.new()
+        for n in 0u32..40 {
+            let s = find_spawn(w, n)
+            assert find_spawn(w, n) == s
+            places.insert((s.x.to_bits(), s.z.to_bits()))
+            assert s.y > 0.5
+            assert s.y < 6.0
+            assert water_level_at(w, s.x, s.z).is_none()
+            // Adelante (-sin yaw, -cos yaw) hay 40 m de tierra caminable.
+            let prev = s.y
+            for i in 1u64..=10 {
+                let d = i.to_f64() * 4.0
+                let h = height_at(w, s.x - s.yaw.sin() * d, s.z - s.yaw.cos() * d)
+                assert h > 0.0
+                assert (h - prev).abs() / 4.0 < 1.0
+                prev = h
+            }
+        }
+        assert places.len() > 15
+    }
+}

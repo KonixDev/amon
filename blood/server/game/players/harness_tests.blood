@@ -1,0 +1,214 @@
+/// Servidor de juego en memoria: el tiempo avanza cuando la prueba lo dice y cada conexión de mentira lee lo que el
+/// juego dejó en su `Outbox`. Espejo de `server/test/harness.ts`.
+namespace amon.server
+
+priv const GT_START: f64 = 5000000.0
+priv struct GtClient { inbox: Vec<amon.protocol.ServerMessage> = [], closed: bool = false, bytes: u64 = 0, buffered: u64 = 0, seq: u32 = 0, shot: u32 = 0 }
+priv struct Gt { game: Game, out: Outbox, now: f64, clients: Vec<GtClient> = [], flat: Flat }
+
+priv fn gt_config() -> Config {
+    Config {
+        name: "Prueba", host: "", port: 0, max_players: 50, seed: 7, size: 2048, password: "", pvp: true, gather_rate: 1.0, day_length: 60.0,
+        test_kit: true, upkeep: true, bots: 0, admins: [],
+    }
+}
+
+priv fn gt_with(config: Config, move saved: Saved) -> Gt {
+    let world = amon.worldgen.create_world(amon.worldgen.WorldParams { seed: config.seed, size: config.size })
+    let flat = test_flat(world)
+    let game = Game.new(config, move world, move saved, GT_START)
+    game.core.random.fixed = Vec.filled(20000, 0.5)
+    Gt { game: move game, out: Outbox.new(), now: GT_START, flat }
+}
+priv fn gt_new() -> Gt { gt_with(gt_config(), Saved {}) }
+
+/// Reparte lo que mandó el juego, como haría la red.
+priv fn gt_deliver(mut h: Gt) {
+    assert h.out.failed.is_empty()
+    for s in h.out.sends {
+        let data = h.out.bytes.view_of()[s.start..s.end]
+        h.clients[s.conn - 1].bytes += s.end - s.start
+        let m = amon.protocol.decode_server(data)
+        assert m.is_some()
+        if m is .Some(got) { h.clients[s.conn - 1].inbox.push(got) }
+    }
+    let closes = h.out.closes.clone()
+    h.out.clear()
+    for conn in closes {
+        h.clients[conn - 1].closed = true
+        h.game.handle(.Closed(conn), h.now, mut h.out)
+    }
+}
+
+/// Número de conexión: el lugar en `clients` más 1.
+priv fn gt_open(mut h: Gt) -> u32 {
+    h.clients.push(GtClient {})
+    let conn = h.clients.len().to_u32()
+    h.game.handle(.Open(conn), h.now, mut h.out)
+    conn
+}
+priv fn gt_raw(mut h: Gt, c: u32, data: Vec<u8>) {
+    h.game.handle(.Message { conn: c, data: data.clone() }, h.now, mut h.out)
+    gt_deliver(mut h)
+}
+priv fn gt_say(mut h: Gt, c: u32, m: amon.protocol.ClientMessage) {
+    let bytes = std.bytes.Bytes.new()
+    assert amon.protocol.encode_client(m, mut bytes)
+    gt_raw(mut h, c, std.bytes.Bytes.into_vec(move bytes))
+}
+priv fn gt_token(n: u8) -> Vec<u8> { Vec.filled(32, n) }
+priv fn gt_hello_with(mut h: Gt, name: str, token: u8, protocol: u16, worldgen: u16, password: str) -> u32 {
+    let c = gt_open(mut h)
+    gt_say(mut h, c, .Hello { protocol, worldgen, name: name.clone(), token: gt_token(token), password: password.clone() })
+    c
+}
+priv fn gt_hello(mut h: Gt, name: str, token: u8) -> u32 { gt_hello_with(mut h, name, token, amon.config.PROTOCOL_VERSION, amon.config.WORLDGEN_VERSION, "") }
+
+priv fn gt_ticks(mut h: Gt, n: u64) {
+    for _ in 0..n {
+        h.now += TICK_MS
+        gt_step(mut h)
+    }
+}
+priv fn gt_step(mut h: Gt) {
+    let backlog: Vec<Backlog> = []
+    for i in 0..h.clients.len() { if h.clients[i].buffered > 0 { backlog.push(Backlog { conn: i.to_u32() + 1, bytes: h.clients[i].buffered }) } }
+    h.game.step(h.now, backlog, mut h.out)
+    gt_deliver(mut h)
+}
+priv fn gt_run(mut h: Gt, ms: f64) { gt_ticks(mut h, (ms / TICK_MS + 0.5).floor().to_u64()) }
+
+/// Fila de su jugador.
+priv fn gt_row(h: Gt, c: u32) -> u64 {
+    for i in 0..h.game.core.players.len() { if h.game.core.players.rows[i].conn == c { return i } }
+    assert false
+    0
+}
+priv fn gt_id(h: Gt, c: u32) -> u32 { h.game.core.players.ids[gt_row(h, c)] }
+priv fn gt_state(h: Gt, c: u32) -> amon.sim.PlayerState { h.game.core.players.rows[gt_row(h, c)].state }
+priv fn gt_hp(h: Gt, c: u32) -> u32 { h.game.core.players.rows[gt_row(h, c)].hp }
+priv fn gt_has(h: Gt, c: u32, item: u8) -> u32 { amon.game.count_item(h.game.core.players.rows[gt_row(h, c)].inventory, item) }
+priv fn gt_extra(h: Gt, c: u32, slot: u8) -> u16 { h.game.core.players.rows[gt_row(h, c)].inventory[slot].extra }
+
+/// Lo pone parado en un lugar, con su sector listo.
+priv fn gt_place(mut h: Gt, c: u32, x: f64, z: f64) {
+    h.game.core.terrain.load_around(x, z)
+    let y = h.game.core.terrain.ground_at(x, z) ?? 0.0
+    let i = gt_row(h, c)
+    h.game.core.players.rows[i].state = amon.sim.PlayerState { x, y, z, grounded: true }
+    h.game.core.players.rows[i].yaw = 0.0
+    h.game.core.players.rows[i].history.clear()
+}
+/// Entra y queda parado en el llano, corrido `dx`, `dz` del centro.
+priv fn gt_join(mut h: Gt, name: str, token: u8, dx: f64, dz: f64) -> u32 {
+    let c = gt_hello(mut h, name, token)
+    let x = h.flat.x + dx
+    let z = h.flat.z + dz
+    gt_place(mut h, c, x, z)
+    gt_run(mut h, 100.0)
+    gt_clear(mut h, c)
+    c
+}
+priv fn gt_clear(mut h: Gt, c: u32) { h.clients[c - 1].inbox.clear() }
+priv fn gt_select(mut h: Gt, c: u32, slot: u8) {
+    gt_say(mut h, c, .SelectSlot { slot })
+    gt_run(mut h, 1000.0)
+    gt_clear(mut h, c)
+}
+priv fn gt_input(mut h: Gt, c: u32, buttons: u16, yaw: f64, pitch: f64) {
+    h.clients[c - 1].seq += 1
+    let seq = h.clients[c - 1].seq
+    gt_say(mut h, c, .Input { seq, buttons, yaw, pitch })
+}
+priv fn gt_eyes(h: Gt, c: u32) -> amon.protocol.Vec3 {
+    let s = gt_state(h, c)
+    amon.protocol.Vec3 { x: s.x, y: s.y + amon.sim.EYE_HEIGHT, z: s.z }
+}
+/// Dispara hacia un punto desde `from`.
+priv fn gt_fire(mut h: Gt, c: u32, to: amon.protocol.Vec3, from: amon.protocol.Vec3, time: u32) {
+    let d = ((to.x - from.x) * (to.x - from.x) + (to.y - from.y) * (to.y - from.y) + (to.z - from.z) * (to.z - from.z)).sqrt()
+    h.clients[c - 1].shot += 1
+    let shot_id = h.clients[c - 1].shot
+    gt_say(mut h, c, .Fire { shot_id, origin: from, dir: amon.protocol.Vec3 { x: (to.x - from.x) / d, y: (to.y - from.y) / d, z: (to.z - from.z) / d }, time })
+}
+/// Al aire, delante y arriba.
+priv fn gt_fire_up(mut h: Gt, c: u32) {
+    let e = gt_eyes(h, c)
+    let time = wire_time(h.game.core.time)
+    gt_fire(mut h, c, amon.protocol.Vec3 { x: e.x, y: e.y + 5.0, z: e.z - 5.0 }, e, time)
+}
+priv fn gt_shoot(mut h: Gt, a: u32, b: u32, height: f64) {
+    let s = gt_state(h, b)
+    let e = gt_eyes(h, a)
+    let time = wire_time(h.game.core.time)
+    gt_fire(mut h, a, amon.protocol.Vec3 { x: s.x, y: s.y + height, z: s.z }, e, time)
+}
+priv fn gt_swing(mut h: Gt, c: u32, yaw: f64, pitch: f64) {
+    let time = wire_time(h.game.core.time)
+    gt_say(mut h, c, .Swing { yaw, pitch, time })
+}
+
+/// Códigos de respuesta, en orden.
+priv fn gt_codes(h: Gt, c: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for m in h.clients[c - 1].inbox { if m is .ActionResult { code, .. } { out.push(code) } }
+    out
+}
+priv fn gt_count(h: Gt, c: u32, wanted: amon.protocol.ServerMessage -> bool) -> u64 {
+    let n: u64 = 0
+    for m in h.clients[c - 1].inbox { if wanted(m) { n += 1 } }
+    n
+}
+priv fn gt_reject(h: Gt, c: u32) -> u8 {
+    let last: u8 = 0
+    for m in h.clients[c - 1].inbox { if m is .Reject { code, .. } { last = code } }
+    last
+}
+priv fn gt_seen(h: Gt, c: u32) -> Vec<u32> {
+    let last: Vec<u32> = [999]
+    for m in h.clients[c - 1].inbox {
+        if m is .Snapshot { players, .. } {
+            last.clear()
+            for p in players { last.push(p.id) }
+        }
+    }
+    last
+}
+priv fn gt_added(h: Gt, c: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for m in h.clients[c - 1].inbox { if m is .BuildAdd { pieces } { for p in pieces { out.push(p.id) } } }
+    out
+}
+priv fn gt_resource(h: Gt, c: u32, id: u32) -> Option<u8> {
+    let last: Option<u8> = .None
+    for m in h.clients[c - 1].inbox { if m is .ResourceState { resources } { for r in resources { if r.resource_id == id { last = .Some(r.hp) } } } }
+    last
+}
+priv fn gt_piece(mut h: Gt, piece: u8, x: f64, y: f64, z: f64, hp: u16) -> u32 {
+    let id = h.game.core.new_id()
+    h.game.core.place_piece(amon.protocol.BuildPiece { id, piece, tier: amon.protocol.Tier.WOOD, pos: amon.protocol.Vec3 { x, y, z }, yaw: 0.0, hp, owner: 0 }, PieceExtra {})
+    gt_deliver_core(mut h)
+    id
+}
+/// Lo que dejó una llamada directa al núcleo, fuera de un paso.
+priv fn gt_deliver_core(mut h: Gt) {
+    std.mem.swap(mut h.game.core.out, mut h.out)
+    gt_deliver(mut h)
+}
+priv fn gt_set_slot(mut h: Gt, c: u32, slot: u8, item: u8, count: u16, extra: u16) {
+    let i = gt_row(h, c)
+    h.game.core.players.rows[i].inventory[slot] = amon.protocol.InventorySlot { item, count, extra }
+}
+priv fn gt_empty(mut h: Gt, c: u32) {
+    let i = gt_row(h, c)
+    h.game.core.players.rows[i].inventory = amon.game.create_inventory(30)
+}
+/// Ana y, 8 m adelante, Beto. Ana con la pistola en la mano.
+priv fn gt_duel(config: Config) -> Gt {
+    let h = gt_with(config, Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 0.0, -8.0)
+    gt_select(mut h, a, 4)
+    gt_clear(mut h, b)
+    h
+}

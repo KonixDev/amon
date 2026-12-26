@@ -1,0 +1,403 @@
+/// Las vistas dibujadas y lo que hace la persona.
+namespace amon.ui
+
+priv fn wall() -> amon.protocol.BuildPiece { piece_of(amon.protocol.PieceKind.WALL, amon.protocol.Tier.WOOD, 100, 0) }
+priv fn fresh() -> Ui { Ui.new(Boot { name: "Ana", served: "localhost:28900" }) }
+priv fn press(mut u: Ui, s: UiState, spot: Spot, button: u8, shift: u8) {
+    u.event(s, act(Act.SLOT, spot.number()), On.GRAB.to_u32(), [button, shift], 5.0, 6.0, 0.0)
+}
+priv fn drag_to(mut u: Ui, s: UiState, from: Spot, kind: u8, to: Option<Spot>, outside: u8) {
+    let value = std.bytes.Bytes.new()
+    value.push_u32_le(if to is .Some(spot) { spot.number() } else { NO_SPOT })
+    value.push_byte(outside)
+    u.event(s, act(Act.SLOT, from.number()), kind.to_u32(), value, 40.0, 50.0, 0.0)
+}
+priv fn own(index: u8) -> Spot { Spot { side: 0, index } }
+priv fn there(index: u8) -> Spot { Spot { side: 1, index } }
+
+test "el aviso del servidor se lee una sola vez, haya o no un panel abierto" {
+    for panel in [Panel.None, .Chat, .Inventory, .Hammer, .Lock, .Code, .Plan] {
+        let s = playing()
+        s.notice = .Some(Notice { key: 1, until: 5000.0, code: amon.protocol.ActionCode.TOO_FAST, text: HammerText.DAMAGED_RECENTLY })
+        s.panel = panel
+        s.menu_piece = .Some(wall())
+        s.code = .Some(CodeAsk { piece_id: 10, set: false })
+        let u = fresh()
+        assert page_of(mut u, s, 0.0).count(HammerText.DAMAGED_RECENTLY) == 1
+    }
+    let s = playing()
+    s.death = .Some(DeathInfo { killer: "Beto", item: amon.protocol.ItemId.PISTOL_9MM, distance: 12.0 })
+    s.notice = .Some(Notice { key: 2, until: 5000.0, code: amon.protocol.ActionCode.TOO_FAST, text: DeathText.BED_COOLING })
+    let u = fresh()
+    assert page_of(mut u, s, 0.0).count(DeathText.BED_COOLING) == 1
+}
+
+test "qué teclas son del juego en cada pantalla" {
+    let u = fresh()
+    let s = UiState.new()
+    let _ = u.draw(s, 0.0)
+    assert u.tree()[1] == 0
+    s.screen = .Game
+    s.locked = true
+    let _ = u.draw(s, 0.0)
+    assert u.tree()[1] == 2
+    // En pausa se anda con Tab entre los botones.
+    s.locked = false
+    let _ = u.draw(s, 0.0)
+    assert u.tree()[1] == 0
+    s.panel = .Inventory
+    let _ = u.draw(s, 0.0)
+    assert u.tree()[1] == 1
+}
+
+test "la entrada busca el servidor con pausa, una vez, y no espera para siempre" {
+    let u = fresh()
+    let s = UiState.new()
+    u.update(s, 0.0)
+    u.update(s, 200.0)
+    assert u.take_commands().is_empty()
+    u.update(s, 260.0)
+    u.update(s, 300.0)
+    assert u.take_commands() == [UiCommand.FetchInfo { seq: 1, url: "http://localhost:28900/info" }]
+    assert page_of(mut u, s, 300.0).contains(EntryText.LOOKING)
+    // Escribir otra dirección descarta la respuesta de la anterior.
+    write(mut u, s, Act.SERVER, "mundo.com", 400.0)
+    u.info_arrived(1, true, "{\"name\":\"Viejo\"}")
+    assert u.view.look == .Looking
+    u.update(s, 700.0)
+    assert u.take_commands() == [UiCommand.FetchInfo { seq: 2, url: "http://mundo.com:28900/info" }]
+    u.info_arrived(2, true, "{\"name\":\"Casa\",\"players\":2,\"maxPlayers\":50,\"password\":true,\"protocol\":2,\"worldgen\":1}")
+    let page = page_of(mut u, s, 700.0)
+    assert page.contains("Casa · 2 de 50 jugando") && page.contains("name=\"password\"")
+    write(mut u, s, Act.SERVER, "otro", 800.0)
+    u.update(s, 1100.0)
+    u.update(s, 5200.0)
+    assert u.view.look == .Missing
+    write(mut u, s, Act.SERVER, "a b", 6000.0)
+    u.update(s, 6300.0)
+    assert u.view.look == .Missing && u.take_commands().len() == 1
+}
+
+test "entrar: pide nombre, pide dirección y manda la clave solo si hace falta" {
+    let u = fresh()
+    let s = UiState.new()
+    write(mut u, s, Act.NAME, "  ", 0.0)
+    write(mut u, s, Act.PASSWORD, "gaviota", 0.0)
+    tap(mut u, s, Act.JOIN, 0)
+    write(mut u, s, Act.NAME, " Ana ", 0.0)
+    write(mut u, s, Act.SERVER, "a b", 0.0)
+    tap(mut u, s, Act.JOIN, 0)
+    assert u.take_commands() == [UiCommand.SetError { error: .Some(.Name) }, UiCommand.SetError { error: .Some(.Address) }]
+    write(mut u, s, Act.SERVER, "10.0.0.5", 0.0)
+    tap(mut u, s, Act.JOIN, 0)
+    s.error = .Some(.Reject { code: amon.protocol.RejectCode.PASSWORD, detail: "" })
+    tap(mut u, s, Act.JOIN, 0)
+    assert u.take_commands() == [
+        UiCommand.Enter { name: "Ana", host: "10.0.0.5:28900", password: "", own: false },
+        UiCommand.Enter { name: "Ana", host: "10.0.0.5:28900", password: "gaviota", own: false },
+    ]
+    // Al volver de la carga con un error, los campos siguen llenos y se busca de nuevo.
+    s.screen = .Loading
+    let _ = u.draw(s, 10.0)
+    s.screen = .Entry
+    let page = page_of(mut u, s, 20.0)
+    assert page.contains("value=\"Ana\"") && page.contains("value=\"10.0.0.5:28900\"") && page.contains(ErrorText.reject(2))
+}
+
+test "el motivo del servidor suma solo cuando el nuestro es genérico" {
+    assert error_text(.Reject { code: amon.protocol.RejectCode.OTHER, detail: "Reinicio" }) == "Reinicio"
+    assert error_text(.Reject { code: amon.protocol.RejectCode.OTHER, detail: "" }) == "El servidor cerró la conexión."
+    assert error_text(.Reject { code: amon.protocol.RejectCode.FULL, detail: "x" }) == "El servidor está lleno. Probá en un rato."
+}
+
+test "crear partida: estado, datos, error y entrar a la propia" {
+    let u = Ui.new(Boot { name: "Ana", desktop: true })
+    let s = UiState.new()
+    assert page_of(mut u, s, 0.0).contains(EntryText.JOIN)
+    tap(mut u, s, Act.TAB, 1)
+    assert u.take_commands() == [UiCommand.SetError { error: .None }, UiCommand.AskStatus]
+    tap(mut u, s, Act.HOST, 0)
+    assert u.take_commands().is_empty()
+    u.status_arrived("{\"game\":{\"name\":\"\",\"port\":28900,\"password\":\"\",\"size\":4096},\"saved\":false,\"addresses\":[\"10.0.0.2\"]}")
+    let page = page_of(mut u, s, 0.0)
+    assert page.contains("10.0.0.2:28900") && page.contains("8 × 8 km") && page.contains(HostText.CREATE)
+    u.event(s, act(Act.SIZE, 0), On.CHANGE.to_u32(), "2048", 0.0, 0.0, 0.0)
+    write(mut u, s, Act.PORT, "29000", 0.0)
+    tap(mut u, s, Act.HOST, 0)
+    tap(mut u, s, Act.HOST, 0)
+    assert u.take_commands() == [UiCommand.StartHost { json: host_json("Partida de Ana", 29000, "", 2048) }]
+    u.host_arrived("{\"ok\":false,\"error\":\"port\",\"detail\":\"\"}")
+    assert page_of(mut u, s, 0.0).contains("El puerto 29000 está ocupado")
+    tap(mut u, s, Act.HOST, 0)
+    let _ = u.take_commands()
+    u.host_arrived("{\"ok\":true}")
+    assert u.take_commands() == [UiCommand.Enter { name: "Ana", host: "127.0.0.1:29000", password: "", own: true }]
+    s.screen = .Game
+    let paused = page_of(mut u, s, 0.0)
+    assert paused.contains("10.0.0.2:29000") && paused.contains(HostText.CLOSE)
+}
+
+test "la pausa se ve solo con el mouse suelto, sin paneles, sin muerte y sin script" {
+    let u = fresh()
+    let s = playing()
+    assert !page_of(mut u, s, 0.0).contains(PauseText.TITLE)
+    s.locked = false
+    assert page_of(mut u, s, 0.0).contains(PauseText.TITLE)
+    s.scripted = true
+    assert !page_of(mut u, s, 0.0).contains(PauseText.TITLE)
+    s.scripted = false
+    s.panel = .Chat
+    assert !page_of(mut u, s, 0.0).contains(PauseText.TITLE)
+    s.panel = .None
+    s.death = .Some(DeathInfo {})
+    assert !page_of(mut u, s, 0.0).contains(PauseText.TITLE)
+}
+
+test "un clic más corto que un cuadro no deja nada pegado al cursor" {
+    let u = fresh()
+    let s = playing()
+    s.panel = .Inventory
+    s.inventory[8] = slot_of(amon.protocol.ItemId.WOOD, 100)
+    let _ = u.draw(s, 0.0)
+    // Apretar y soltar sin que se haya dibujado nada en el medio.
+    press(mut u, s, own(8), 0, 0)
+    drag_to(mut u, s, own(8), On.RELEASE, .Some(own(8)), 0)
+    assert u.view.drag.is_none() && u.take_commands().is_empty()
+    assert !page_of(mut u, s, 0.0).contains("dragging")
+}
+
+test "arrastrar: todo, la mitad, a otro lado, afuera y al hueco entre columnas" {
+    let u = fresh()
+    let s = playing()
+    s.panel = .Inventory
+    s.inventory[8] = slot_of(amon.protocol.ItemId.WOOD, 25)
+    s.stash.container = .Some(box_of(amon.protocol.PieceKind.SMALL_BOX, amon.protocol.ItemId.STONE, 3, 10))
+    press(mut u, s, own(8), 0, 0)
+    drag_to(mut u, s, own(8), On.MOVE, .Some(there(0)), 0)
+    let page = page_of(mut u, s, 0.0)
+    assert page.contains("slot dragging") && page.contains("left=\"40px\"") && page.contains("slot over") && page.contains("slot taken")
+    drag_to(mut u, s, own(8), On.RELEASE, .Some(there(0)), 0)
+    press(mut u, s, own(8), 2, 0)
+    drag_to(mut u, s, own(8), On.RELEASE, .Some(own(9)), 0)
+    press(mut u, s, own(8), 2, 0)
+    drag_to(mut u, s, own(8), On.RELEASE, .None, 0)
+    press(mut u, s, own(8), 0, 0)
+    drag_to(mut u, s, own(8), On.RELEASE, .None, 1)
+    press(mut u, s, own(8), 0, 0)
+    u.event(s, act(Act.SLOT, 8), On.CANCEL.to_u32(), "", 0.0, 0.0, 0.0)
+    // Lo del contenedor no se tira.
+    press(mut u, s, there(3), 0, 0)
+    drag_to(mut u, s, there(3), On.RELEASE, .None, 1)
+    assert u.take_commands() == [
+        UiCommand.Transfer { from_side: 0, from: 8, to_side: 1, to: 0, count: 25 },
+        UiCommand.Move { from: 8, to: 9, count: 13 },
+        UiCommand.Drop { slot: 8, count: 25 },
+    ]
+    assert u.view.drag.is_none()
+}
+
+test "Shift y clic manda al otro lado; el botón del medio, una casilla vacía o una que no existe, nada" {
+    let u = fresh()
+    let s = playing()
+    s.panel = .Inventory
+    s.inventory[8] = slot_of(amon.protocol.ItemId.WOOD, 25)
+    s.stash.container = .Some(box_of(amon.protocol.PieceKind.SMALL_BOX, amon.protocol.ItemId.STONE, 3, 10))
+    press(mut u, s, own(8), 0, 1)
+    press(mut u, s, there(3), 2, 1)
+    press(mut u, s, own(8), 1, 0)
+    press(mut u, s, own(9), 0, 0)
+    press(mut u, s, there(200), 0, 0)
+    assert u.view.drag.is_none()
+    assert u.take_commands() == [
+        UiCommand.Transfer { from_side: 0, from: 8, to_side: 1, to: 255, count: 25 },
+        UiCommand.Transfer { from_side: 1, from: 3, to_side: 0, to: 255, count: 10 },
+    ]
+}
+
+test "lo que se llevaba se gastó o se cerró el panel: no queda nada que soltar" {
+    let u = fresh()
+    let s = playing()
+    s.panel = .Inventory
+    s.inventory[8] = slot_of(amon.protocol.ItemId.WOOD, 25)
+    press(mut u, s, own(8), 0, 0)
+    s.inventory[8] = amon.protocol.InventorySlot {}
+    assert !page_of(mut u, s, 0.0).contains("dragging")
+    drag_to(mut u, s, own(8), On.RELEASE, .None, 1)
+    s.inventory[8] = slot_of(amon.protocol.ItemId.WOOD, 25)
+    press(mut u, s, own(8), 0, 0)
+    s.panel = .None
+    let _ = u.draw(s, 0.0)
+    assert u.view.drag.is_none() && u.take_commands().is_empty()
+}
+
+test "fabricar: buscar, elegir, cantidad, aprender y cancelar" {
+    let u = fresh()
+    let s = playing()
+    s.panel = .Inventory
+    s.inventory = bag_of([(amon.protocol.ItemId.CLOTH, 1000), (amon.protocol.ItemId.SCRAP, 25)])
+    s.stash.workbench = 1
+    write(mut u, s, Act.SEARCH, "FLÉCHA", 0.0)
+    assert page_of(mut u, s, 0.0).count("<li") == 1
+    write(mut u, s, Act.SEARCH, "zzz", 0.0)
+    assert page_of(mut u, s, 0.0).contains(CraftingText.NOTHING)
+    tap(mut u, s, Act.GROUP, 4)
+    assert u.view.search == "" && page_of(mut u, s, 0.0).contains("Venda")
+    tap(mut u, s, Act.RECIPE, amon.protocol.ItemId.BANDAGE.to_u32())
+    tap(mut u, s, Act.MAKE, 0)
+    tap(mut u, s, Act.AMOUNT, 1)
+    tap(mut u, s, Act.MAKE, 0)
+    tap(mut u, s, Act.AMOUNT, 2)
+    tap(mut u, s, Act.MAKE, 0)
+    tap(mut u, s, Act.RECIPE, amon.protocol.ItemId.CODE_LOCK.to_u32())
+    assert u.view.amount == .One
+    assert page_of(mut u, s, 0.0).contains(CraftingText.learn(20))
+    tap(mut u, s, Act.MAKE, 0)
+    tap(mut u, s, Act.CANCEL_JOB, 2)
+    assert u.take_commands() == [
+        UiCommand.Craft { item: 8, count: 1 }, UiCommand.Craft { item: 8, count: 5 }, UiCommand.Craft { item: 8, count: 20 },
+        UiCommand.Learn { item: 39 }, UiCommand.CancelCraft { index: 2 },
+    ]
+    // Al cerrar se olvida lo buscado, pero no lo último que se miró.
+    s.panel = .None
+    let _ = u.draw(s, 0.0)
+    assert u.view.group.is_none() && u.view.picked == amon.protocol.ItemId.CODE_LOCK
+}
+
+test "armario: pregunta antes de borrar a los demás, y la pregunta se va con el armario" {
+    let u = fresh()
+    let s = playing()
+    s.panel = .Inventory
+    s.stash.container = .Some(box_of(amon.protocol.PieceKind.TOOL_CUPBOARD, 0, 0, 0))
+    tap(mut u, s, Act.CONFIRM, 1)
+    assert page_of(mut u, s, 0.0).contains(CupboardText.CONFIRM_TEXT) && u.take_commands().is_empty()
+    tap(mut u, s, Act.BOX_USE, amon.protocol.UseAction.CLEAR_AUTHORIZED.to_u32())
+    assert u.take_commands() == [UiCommand.Use { piece_id: 7, action: amon.protocol.UseAction.CLEAR_AUTHORIZED }]
+    tap(mut u, s, Act.CONFIRM, 1)
+    s.stash.container = .None
+    let _ = u.draw(s, 0.0)
+    assert u.view.confirming.is_none()
+}
+
+test "código: solo cifras, cuatro, y no queda en ningún lado después de mandarlo" {
+    let u = fresh()
+    let s = playing()
+    s.panel = .Code
+    s.code = .Some(CodeAsk { piece_id: 20, set: false })
+    let _ = u.draw(s, 0.0)
+    let _ = write(mut u, s, Act.CODE, "4x2", 0.0)
+    assert u.view.code == "42"
+    let before = u.view.code_rev
+    write(mut u, s, Act.CODE, "42a", 0.0)
+    assert u.view.code == "42" && u.view.code_rev != before && u.draw(s, 0.0)
+    tap(mut u, s, Act.CODE_SEND, 0)
+    tap(mut u, s, Act.CODE_KEY, 9)
+    tap(mut u, s, Act.CODE_ERASE, 0)
+    tap(mut u, s, Act.CODE_KEY, 4)
+    tap(mut u, s, Act.CODE_KEY, 0)
+    tap(mut u, s, Act.CODE_KEY, 7)
+    assert u.view.code == "4240"
+    tap(mut u, s, Act.CODE_SEND, 0)
+    assert u.take_commands() == [UiCommand.SendCode { code: "4240" }]
+    assert u.view.code == "" && !page_of(mut u, s, 0.0).contains("4240")
+}
+
+test "demoler pide mantener apretado; soltar, cambiar de pieza o zona ajena lo cortan" {
+    let u = fresh()
+    let s = playing()
+    s.panel = .Hammer
+    s.menu_piece = .Some(wall())
+    let hold = act(Act.DEMOLISH, 0)
+    u.event(s, hold, On.PRESS.to_u32(), [0, 0], 0.0, 0.0, 1000.0)
+    assert page_of(mut u, s, 1000.0).contains("hold-bar")
+    u.update(s, 1899.0)
+    u.event(s, hold, On.CANCEL.to_u32(), "", 0.0, 0.0, 1899.0)
+    u.update(s, 3000.0)
+    u.event(s, hold, On.PRESS.to_u32(), [2, 0], 0.0, 0.0, 3000.0)
+    u.update(s, 5000.0)
+    s.claim.state = amon.protocol.ClaimState.FOREIGN
+    u.event(s, hold, On.PRESS.to_u32(), [0, 0], 0.0, 0.0, 5000.0)
+    u.update(s, 7000.0)
+    s.claim.state = amon.protocol.ClaimState.OWN
+    u.event(s, hold, On.PRESS.to_u32(), [0, 0], 0.0, 0.0, 7000.0)
+    s.menu_piece = .Some(amon.protocol.BuildPiece { id: 11, ..wall() })
+    u.update(s, 9000.0)
+    assert u.take_commands().is_empty()
+    u.event(s, hold, On.PRESS.to_u32(), [0, 0], 0.0, 0.0, 9000.0)
+    u.update(s, 9900.0)
+    u.update(s, 9950.0)
+    assert u.take_commands() == [UiCommand.Demolish { piece_id: 11 }, UiCommand.ClosePanel]
+}
+
+test "martillo, plano y cerradura: qué pide cada botón, y la Q cierra" {
+    let u = fresh()
+    let s = playing()
+    assert !u.key(s, "KeyQ", false)
+    s.panel = .Hammer
+    s.menu_piece = .Some(wall())
+    tap(mut u, s, Act.UPGRADE, 3)
+    tap(mut u, s, Act.REPAIR, 0)
+    assert !u.key(s, "KeyQ", true) && !u.key(s, "KeyE", false) && u.key(s, "KeyQ", false)
+    s.panel = .Lock
+    tap(mut u, s, Act.LOCK_USE, amon.protocol.UseAction.UNLOCK.to_u32())
+    tap(mut u, s, Act.ASK_CODE, 1)
+    s.panel = .Plan
+    tap(mut u, s, Act.PIECE, amon.protocol.PieceKind.ROOF.to_u32())
+    assert u.take_commands() == [
+        UiCommand.Upgrade { piece_id: 10, tier: 3 }, UiCommand.Repair { piece_id: 10 }, UiCommand.ClosePanel,
+        UiCommand.Use { piece_id: 10, action: amon.protocol.UseAction.UNLOCK }, UiCommand.ClosePanel,
+        UiCommand.AskCode { piece_id: 10, set: true },
+        UiCommand.SetPiece { piece: amon.protocol.PieceKind.ROOF }, UiCommand.ClosePanel,
+    ]
+}
+
+test "chat: Enter manda sin espacios de más y cierra; vacío solo cierra; los renglones viejos se apagan" {
+    let u = fresh()
+    let s = playing()
+    s.panel = .Chat
+    write(mut u, s, Act.CHAT, " hola a todos ", 0.0)
+    u.event(s, act(Act.CHAT, 0), On.ENTER.to_u32(), "", 0.0, 0.0, 0.0)
+    u.event(s, act(Act.CHAT, 0), On.ENTER.to_u32(), "", 0.0, 0.0, 0.0)
+    assert u.take_commands() == [UiCommand.Chat { text: "hola a todos" }, UiCommand.ClosePanel, UiCommand.ClosePanel]
+    for i in 0u32..15 { s.chat.push(ChatLine { key: i + 1, until: 100.0 * i.to_f64(), from: "Beto", text: "n$i.", kind: amon.protocol.ChatKind.PLAYER }) }
+    let open = page_of(mut u, s, 1000.0)
+    assert open.count("<b>Beto</b>") == 12 && open.contains("n3.") && !open.contains("n2.")
+    s.panel = .None
+    let closed = page_of(mut u, s, 1000.0)
+    assert closed.count("<b>Beto</b>") == 4 && closed.contains("n11.") && !closed.contains("n10.")
+}
+
+test "muerte: las distancias son desde donde murió y la bolsa se habilita sola" {
+    let u = fresh()
+    let s = playing()
+    s.death = .Some(DeathInfo {})
+    s.at = amon.protocol.Vec3 { x: 10.0, y: 0.0, z: 10.0 }
+    s.stash.beds = [amon.protocol.Bed { piece_id: 70001, pos: amon.protocol.Vec3 { x: 40.0, y: 0.0, z: 10.0 }, ready_in_ms: 5000 }]
+    let page = page_of(mut u, s, 0.0)
+    assert page.contains("Bolsa 1, a 30 m al E") && page.contains("En 5 s") && page.contains(DeathText.RESPAWN)
+    s.at = amon.protocol.Vec3 {}
+    let later = page_of(mut u, s, 5000.0)
+    assert later.contains("a 30 m al E") && later.contains(DeathText.BED_READY) && !later.contains("disabled")
+    tap(mut u, s, Act.BED, 0)
+    tap(mut u, s, Act.BED, 3)
+    tap(mut u, s, Act.RESPAWN, 0)
+    assert u.take_commands() == [UiCommand.RespawnAt { piece_id: 70001 }, UiCommand.Respawn]
+}
+
+test "un evento que no corresponde a la pantalla no hace nada" {
+    let u = fresh()
+    let s = playing()
+    for what in 0u32..40 {
+        if what == Act.RESUME || what == Act.LEAVE || what == Act.CLOSE || what == Act.CHAT || what == Act.PIECE || what == Act.RESPAWN
+            || (what >= Act.SEARCH && what <= Act.CANCEL_JOB) || (what >= Act.CODE && what <= Act.CODE_SEND) { continue }
+        for which in [0u32, 1, 255, 65535] { for kind in 0u32..12 { u.event(s, act(what, which), kind, "zz", 0.0, 0.0, 0.0) } }
+    }
+    assert u.take_commands().is_empty()
+}
+
+test "un cuadro quieto no cambia el árbol" {
+    let u = fresh()
+    let s = playing()
+    s.panel = .Inventory
+    s.stash.container = .Some(box_of(amon.protocol.PieceKind.FURNACE, amon.protocol.ItemId.WOOD, 0, 50))
+    assert u.draw(s, 0.0) && !u.draw(s, 16.0) && !u.draw(s, 33.0)
+}

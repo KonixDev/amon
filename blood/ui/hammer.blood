@@ -1,0 +1,119 @@
+/// Reglas de interfaz del martillo, zona reclamada y avisos por acción. Espejo de `client/src/game/hammer.ts`.
+namespace amon.ui
+
+/// Mantener apretado para demoler, y no hacerlo sin querer.
+pub const DEMOLISH_HOLD_MS: f64 = 900.0
+/// Debajo de 2 horas de mantenimiento el indicador se pone en rojo.
+pub const UPKEEP_WARN_SEC: u64 = 7200
+/// Del peor al mejor.
+const TIER_ORDER: [u8; 4] = [amon.protocol.Tier.TWIG, amon.protocol.Tier.WOOD, amon.protocol.Tier.STONE, amon.protocol.Tier.METAL]
+
+@derive(Copy, Eq)
+pub enum HammerReason { Foreign, NoResources, Full, MaxTier }
+
+@derive(Copy, Eq)
+pub struct CostLine { pub item: u8, pub count: u32, pub have: u32, pub missing: u32 }
+
+@derive(Eq)
+pub struct HammerUpgrade { pub tier: u8, pub cost: Vec<CostLine>, pub reason: Option<HammerReason> }
+
+pub struct HammerPlan {
+    pub hp: u32
+    pub max_hp: u32
+    pub is_structure: bool
+    pub upgrades: Vec<HammerUpgrade>
+    pub max_tier: bool
+    pub repair_cost: Vec<CostLine>
+    pub repair: Option<HammerReason>
+    pub can_demolish: bool
+    pub demolish: Option<HammerReason>
+}
+
+priv fn with_inventory(costs: Vec<amon.game.Cost>, inventory: Vec<amon.protocol.InventorySlot>) -> Vec<CostLine> {
+    let out: Vec<CostLine> = []
+    for cost in costs {
+        let have = amon.game.count_item(inventory, cost.item)
+        out.push(CostLine { item: cost.item, count: cost.count, have, missing: cost.count.saturating_sub(have) })
+    }
+    out
+}
+
+priv fn lacks_any(lines: Vec<CostLine>) -> bool {
+    for line in lines { if line.missing > 0 { return true } }
+    false
+}
+
+/// Qué se puede hacer con el martillo sobre `piece`, cuánto cuesta y por qué no se podría.
+pub fn hammer_options(piece: amon.protocol.BuildPiece, inventory: Vec<amon.protocol.InventorySlot>, claim_state: u8) -> HammerPlan {
+    let is_structure = amon.game.piece_def(piece.piece).group == amon.game.PieceGroup.Structure
+    let max_hp = amon.game.piece_max_hp(piece.piece, piece.tier)
+    let hp = piece.hp.to_u32()
+    let foreign = claim_state == amon.protocol.ClaimState.FOREIGN
+    let blocked: Option<HammerReason> = if foreign { .Some(.Foreign) } else { .None }
+
+    let upgrades: Vec<HammerUpgrade> = []
+    if is_structure {
+        for i in 0u64..4 {
+            let tier = TIER_ORDER[i]
+            if !amon.game.can_upgrade(piece.piece, piece.tier, tier) { continue }
+            let .Some(raw) = amon.game.piece_cost(piece.piece, tier) else { continue }
+            let cost = with_inventory(raw, inventory)
+            let reason: Option<HammerReason> = if foreign { .Some(.Foreign) } else if lacks_any(cost) { .Some(.NoResources) } else { .None }
+            upgrades.push(HammerUpgrade { tier, cost, reason })
+        }
+    }
+
+    let repair_cost: Vec<CostLine> = []
+    let repair: Option<HammerReason> = .Some(.Full)
+    if hp < max_hp {
+        repair_cost = with_inventory(amon.game.repair_cost(piece.piece, piece.tier, hp), inventory)
+        repair = if foreign { .Some(.Foreign) } else if lacks_any(repair_cost) { .Some(.NoResources) } else { .None }
+    }
+    HammerPlan {
+        hp, max_hp, is_structure, max_tier: is_structure && upgrades.is_empty(), upgrades, repair_cost, repair,
+        can_demolish: is_structure, demolish: blocked,
+    }
+}
+
+/// Segundos de mantenimiento que quedan, descontando desde que llegó el último mensaje `Claim`.
+pub fn upkeep_remaining_sec(claim: ClaimInfo, now: f64) -> u64 {
+    if claim.state != amon.protocol.ClaimState.OWN { return 0 }
+    let elapsed = ((now - claim.at) / 1000.0).max(0.0)
+    (claim.upkeep_sec.to_f64() - elapsed).floor().max(0.0).to_u64()
+}
+
+/// En rojo con menos de 2 horas o sin materiales.
+pub fn is_low_upkeep(claim: ClaimInfo, now: f64) -> bool {
+    claim.state == amon.protocol.ClaimState.OWN && upkeep_remaining_sec(claim, now) < UPKEEP_WARN_SEC
+}
+
+/// Traduce el rechazo del servidor según la acción (`ActionKind`, `ActionCode`); `.None` = no molestar en pantalla.
+/// `use_action` = 0 si no fue un `Use`.
+pub fn action_notice(action: u8, code: u8, use_action: u8) -> Option<str> {
+    if code == amon.protocol.ActionCode.OK || code == amon.protocol.ActionCode.DEAD { return .None }
+    let too_fast = code == amon.protocol.ActionCode.TOO_FAST
+    let invalid = code == amon.protocol.ActionCode.INVALID
+    match action {
+        amon.protocol.ActionKind.CLOSE_CONTAINER => { return .None }
+        amon.protocol.ActionKind.SWING => { return .None }
+        amon.protocol.ActionKind.SELECT_SLOT => { return .None }
+        amon.protocol.ActionKind.RELOAD => { return .None }
+        amon.protocol.ActionKind.UPGRADE => { if too_fast { return .Some(HammerText.DAMAGED_RECENTLY) } }
+        amon.protocol.ActionKind.REPAIR => {
+            if too_fast { return .Some(HammerText.DAMAGED_RECENTLY) }
+            if invalid { return .Some(HammerText.reason(.Full)) }
+        }
+        amon.protocol.ActionKind.DEMOLISH => { if invalid { return .Some(HammerText.DEMOLISH_EXPIRED) } }
+        amon.protocol.ActionKind.USE => {
+            if use_action == amon.protocol.UseAction.ENTER_CODE {
+                if code == amon.protocol.ActionCode.WRONG_CODE { return .Some(LockText.WRONG_CODE) }
+                if too_fast { return .Some(LockText.WAIT) }
+            }
+        }
+        amon.protocol.ActionKind.RESPAWN_AT => { if too_fast { return .Some(DeathText.BED_COOLING) } }
+        _ => {}
+    }
+    if too_fast { return .None }
+    let text = code_text(code)
+    if text.is_empty() { .None } else { .Some(text) }
+}

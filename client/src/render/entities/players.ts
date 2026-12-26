@@ -67,7 +67,10 @@ export class PlayerFigure {
     const source = models.player
     this.body = source ? cloneSkinned(source.scene) : dummyPlayer()
     // El cuerpo se deforma: su caja quieta no sirve para descartarlo.
-    this.body.traverse((object) => { object.frustumCulled = false })
+    this.body.traverse((object) => {
+      object.frustumCulled = false
+      if (/^LOD[12]/.test(object.name)) object.visible = false
+    })
     this.root.add(this.body)
     this.label = nameLabel(name)
     this.root.add(this.label)

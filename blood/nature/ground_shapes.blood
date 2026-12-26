@@ -1,0 +1,435 @@
+/// Formas de lo que crece y de lo que queda tirado en el suelo, hechas por código: matas, brezo, helecho, musgo,
+/// piedritas y hojarasca. Cada parte lleva su `turno` (0 a 1): de lejos se van primero las de turno alto, y las mallas
+/// de menos detalle son las mismas sin esas partes; por eso el cambio de nivel no salta.
+namespace amon.nature
+
+// — Lo que define el aspecto —
+
+/// Hojas de cada mata, y segmentos por hoja en cada nivel de detalle.
+const LEAVES_SHORT: u64 = 16
+const LEAVES_TALL: u64 = 30
+const LEAVES_REED: u64 = 14
+const LEAF_SEGMENTS: [u32; 3] = [4, 2, 2]
+/// Partes que quedan en cada nivel: las de turno menor. Los shaders usan los mismos números.
+const LEVEL_SHARE: [f64; 3] = [1.01, 0.5, 0.3]
+/// Alto medio de la hoja en metros, con la copia en escala 1.
+const SHORT_HEIGHT: f64 = 0.43
+const TALL_HEIGHT: f64 = 0.7
+const SPIKE_HEIGHT: f64 = 0.95
+const REED_HEIGHT: f64 = 0.95
+/// Radio de la base de la mata: más abierta tapa más suelo, más cerrada se lee como mata.
+const SHORT_SPREAD: f64 = 0.125
+const TALL_SPREAD: f64 = 0.1
+/// Medio ancho de la hoja en la base.
+const LEAF_HALF_WIDTH: f64 = 0.0062
+/// Lo que se hunde la base: en una ladera no queda en el aire.
+const ROOT_DEPTH: f64 = 0.05
+/// Colores lineales. El suelo del bosque anda por 0.08 y el camino por 0.13 (`GROUND_TINT`).
+const HEATHER_LEAF: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.07, y: 0.078, z: 0.036 }
+const HEATHER_FLOWER: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.115, y: 0.072, z: 0.066 }
+const FERN_LEAF: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.076, y: 0.096, z: 0.034 }
+const MOSS_COLOR: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.086, y: 0.1, z: 0.028 }
+const STONE_COLOR: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.42, y: 0.405, z: 0.375 }
+const TWIG_COLOR: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.078, y: 0.061, z: 0.047 }
+const CONE_COLOR: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.086, y: 0.056, z: 0.036 }
+/// Madera gastada por el mar, y algas.
+const DRIFT_COLOR: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.33, y: 0.305, z: 0.265 }
+const KELP_COLOR: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.036, y: 0.029, z: 0.013 }
+const LITTER_COLOR: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.135, y: 0.09, z: 0.045 }
+/// Radio en metros de cada piedrita del grupo: ninguna pasa los 15 cm de punta a punta.
+const STONE_RADII: [f64; 5] = [0.044, 0.034, 0.026, 0.02, 0.015]
+/// `hue` de lo que nunca cambia de color.
+const NEVER: f64 = 2.0
+
+/// Un número de 0 a 1 que depende solo de `n` y de `k`.
+priv fn spread(n: u64, k: f64) -> f64 {
+    let v = (n.to_f64() + 1.0) * k
+    v - v.floor()
+}
+
+// — Matas —
+
+/// Una hoja o un tallo. `y` y `along`: desde dónde sale, para las espigas, que nacen del tallo.
+@derive(Copy)
+priv struct Leaf { x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0, yaw: f64, height: f64, lean: f64, droop: f64, half: f64, along: f64 = 0.0, along_end: f64 = 1.0, kind: f64 = 0.0 }
+
+priv fn leaf_point(l: Leaf, t: f64) -> amon.gfx.Vec3 {
+    let out = l.height * l.lean * t * t
+    amon.gfx.vec3(l.x + l.yaw.cos() * out, l.y + l.height * (t - l.droop * t * t * t), l.z + l.yaw.sin() * out)
+}
+
+/// En `position`, el eje de la hoja; en `normal`, medio ancho (x, z) y turno (y); en `uv`, altura en la mata y
+/// 0 = hoja, 1 = espiga, más el lado: 0 o 0,5 en los bordes y 0,25 en la punta. El ancho lo pone el shader, que lo agranda de lejos.
+priv fn add_leaf(mut g: amon.gfx.Geometry, l: Leaf, segments: u32, turn: f64) {
+    let first = g.count().to_u32()
+    let sx = -l.yaw.sin()
+    let sz = l.yaw.cos()
+    for i in 0..segments + 1 {
+        let t = i.to_f64() / segments.to_f64()
+        let p = leaf_point(l, t)
+        if l.along == 0.0 { p.y -= ROOT_DEPTH * (1.0 - t) }
+        let half = l.half * (0.7 + (if t < 0.3 { t } else { 0.3 })) * (1.0 - 0.6 * t * t)
+        let sides: u32 = if i == segments { 1 } else { 2 }
+        for s in 0..sides {
+            let k: f64 = if sides == 1 { 0.0 } else if s == 0 { -half } else { half }
+            add_vertex(mut g, p, amon.gfx.vec3(sx * k, turn, sz * k))
+            g.uv.push((l.along + (l.along_end - l.along) * t).to_f32())
+            g.uv.push((l.kind + (if sides == 1 { 0.25 } else if s == 0 { 0.0 } else { 0.5 })).to_f32())
+        }
+    }
+    for s in 0..segments - 1 { for k in [0u32, 1, 2, 1, 3, 2] { g.index.push(first + s * 2 + k) } }
+    let last = first + (segments - 1) * 2
+    for k in [0u32, 1, 2] { g.index.push(last + k) }
+}
+
+/// Mata de hojas curvas que se abren desde el centro. `tall` = la alta, con tallos y espigas secas.
+priv fn tuft_shape(tall: bool, level: u64) -> amon.gfx.Geometry {
+    let g = amon.gfx.Geometry {}
+    let share = LEVEL_SHARE[level]
+    let segments = LEAF_SEGMENTS[level]
+    if tall {
+        for i in 0u64..5 {
+            let turn = i.to_f64() * 0.1
+            if turn >= share { continue }
+            let yaw = i.to_f64() * 2.39996 + 0.4
+            let stem = Leaf {
+                x: yaw.cos() * 0.03, z: yaw.sin() * 0.03, yaw, height: SPIKE_HEIGHT * (0.86 + 0.14 * spread(i, 0.618))
+                lean: 0.22 + 0.1 * i.to_f64(), droop: 0.12, half: 0.0026
+            }
+            add_leaf(mut g, stem, segments, turn)
+            // La espiga: granos alternados que se van abriendo hacia la punta.
+            for j in 0u64..(if level == 0 { 11 } else { 6 }) {
+                let t = 0.68 + j.to_f64() * (if level == 0 { 0.03 } else { 0.055 })
+                let p = leaf_point(stem, t)
+                let side: f64 = if j % 2 == 0 { 0.4 } else { -0.4 }
+                add_leaf(mut g, Leaf {
+                    x: p.x, y: p.y, z: p.z, yaw: yaw + side, height: 0.062 - j.to_f64() * 0.002, lean: 0.3, droop: 0.15, half: 0.0052
+                    along: t, along_end: t + 0.05, kind: 1.0
+                }, 1, turn)
+            }
+        }
+    }
+    let leaves = if tall { LEAVES_TALL } else { LEAVES_SHORT }
+    for i in 0..leaves {
+        let turn = (i.to_f64() + 0.5) / leaves.to_f64()
+        if turn >= share { continue }
+        // De turno en turno saltan de lugar: con pocas hojas la mata sigue siendo redonda.
+        let yaw = i.to_f64() * 2.39996
+        let ring = spread(i, 0.7548)
+        let r = 0.015 + (if tall { TALL_SPREAD } else { SHORT_SPREAD }) * ring
+        // Las que se van primero llevan un segmento menos: en el montón no se nota.
+        let pieces = if level == 0 && turn >= 0.5 { segments - 1 } else { segments }
+        let height = (if tall { TALL_HEIGHT } else { SHORT_HEIGHT }) * (0.68 + 0.5 * spread(i, 0.5698))
+        add_leaf(mut g, Leaf {
+            x: yaw.cos() * r, z: yaw.sin() * r, yaw: yaw + (spread(i, 0.3247) - 0.5) * 1.5, height
+            // La alta cae en arco, como un coirón; la corta apenas se dobla.
+            lean: if tall { 0.2 + 0.75 * ring } else { 0.18 + 0.55 * ring }, droop: if tall { 0.12 + 0.42 * ring } else { 0.06 + 0.26 * ring }
+            half: LEAF_HALF_WIDTH * (if tall { 0.72 } else { 1.0 }) * (0.8 + 0.4 * spread(i, 0.4142))
+        }, pieces, turn)
+    }
+    g
+}
+
+/// Juncos: varas casi derechas, algunas con la flor oscura cerca de la punta.
+priv fn reed_shape(level: u64) -> amon.gfx.Geometry {
+    let g = amon.gfx.Geometry {}
+    for i in 0..LEAVES_REED {
+        let turn = (i.to_f64() + 0.5) / LEAVES_REED.to_f64()
+        if turn >= LEVEL_SHARE[level] { continue }
+        let yaw = i.to_f64() * 2.39996
+        let ring = spread(i, 0.7548)
+        let r = 0.02 + 0.13 * ring
+        let stem = Leaf { x: yaw.cos() * r, z: yaw.sin() * r, yaw, height: REED_HEIGHT * (0.62 + 0.38 * spread(i, 0.5698)), lean: 0.05 + 0.2 * ring, droop: 0.02, half: 0.0042 }
+        add_leaf(mut g, stem, LEAF_SEGMENTS[level], turn)
+        if i % 3 != 0 || level == 2 { continue }
+        for j in 0u64..4 {
+            let p = leaf_point(stem, 0.84)
+            add_leaf(mut g, Leaf { x: p.x, y: p.y, z: p.z, yaw: yaw + j.to_f64() * 1.6, height: 0.05, lean: 0.55, droop: 0.2, half: 0.006, along: 0.4, along_end: 0.5, kind: 1.0 }, 1, turn)
+        }
+    }
+    g
+}
+
+// — Plantas bajas y suelo suelto —
+
+/// Lo que comparten los vértices de una parte. `hue`: la copia que sortea más que esto la pinta de óxido (ladrillo,
+/// helecho seco). `sway`: cuánto la mueve el viento, y también si es hoja (deja pasar la luz).
+@derive(Copy)
+priv struct Paint { turn: f64, color: amon.gfx.Vec3, hue: f64 = NEVER, sway: f64 = 0.0 }
+
+priv fn add_bit(mut g: amon.gfx.Geometry, p: amon.gfx.Vec3, n: amon.gfx.Vec3, paint: Paint) {
+    add_vertex(mut g, p, n.normalize())
+    g.uv.push(paint.turn.to_f32())
+    g.uv.push(paint.hue.to_f32())
+    for v in [paint.color.x, paint.color.y, paint.color.z, paint.sway] { g.color.push(v.to_f32()) }
+    g.index.push((g.count() - 1).to_u32())
+}
+
+/// Un triángulo con la misma normal en las tres puntas: para hojas, inclinada hacia arriba.
+priv fn add_flat(mut g: amon.gfx.Geometry, a: amon.gfx.Vec3, b: amon.gfx.Vec3, c: amon.gfx.Vec3, n: amon.gfx.Vec3, paint: Paint) {
+    for p in [a, b, c] { add_bit(mut g, p, n, paint) }
+}
+
+/// Brezo: ramitas que salen en cúpula, con hojas chicas y algunas puntas en flor.
+priv fn heather_shape(share: f64) -> amon.gfx.Geometry {
+    let g = amon.gfx.Geometry {}
+    let sprigs: u64 = 28
+    for i in 0..sprigs {
+        let turn = (i.to_f64() + 0.5) / sprigs.to_f64()
+        if turn >= share { continue }
+        let yaw = i.to_f64() * 2.39996
+        let ring = spread(i, 0.7548).sqrt()
+        let length = 0.34 - 0.1 * ring + 0.06 * spread(i, 0.5698)
+        let way = amon.gfx.vec3(yaw.cos() * ring * 0.85, 1.0 - 0.45 * ring, yaw.sin() * ring * 0.85).normalize()
+        let root = amon.gfx.vec3(yaw.cos() * ring * 0.09, -0.03, yaw.sin() * ring * 0.09)
+        let side = amon.gfx.vec3(-yaw.sin(), 0.0, yaw.cos())
+        let other = way.cross(side)
+        let up = way.add(amon.gfx.vec3(0.0, 0.7, 0.0))
+        let flower = spread(i, 0.4142) > 0.62
+        add_flat(mut g, root.add_scaled(side, -0.004), root.add_scaled(side, 0.004), root.add_scaled(way, length), up, Paint { turn, color: TWIG_COLOR, sway: 0.1 })
+        for k in 0u64..6 {
+            let t = 0.24 + k.to_f64() * 0.14
+            let at = root.add_scaled(way, length * t)
+            let to = if k % 2 == 0 { side } else { other }
+            let tip = k >= 4 && flower
+            let paint = Paint { turn, color: if tip { HEATHER_FLOWER } else { HEATHER_LEAF.scale(0.55 + 0.7 * t) }, sway: 0.12 * t }
+            for s in [-1.0f64, 1.0] {
+                let out = at.add_scaled(to, s * 0.024).add_scaled(way, 0.034)
+                add_flat(mut g, at.add_scaled(way, -0.01), at.add_scaled(way, 0.013), out, up.add_scaled(to, s * 0.5), paint)
+            }
+        }
+    }
+    g
+}
+
+/// Helecho: frondes arqueadas con sus pinas a los dos lados.
+priv fn fern_shape(share: f64) -> amon.gfx.Geometry {
+    let g = amon.gfx.Geometry {}
+    let fronds: u64 = 9
+    for i in 0..fronds {
+        let turn = (i.to_f64() + 0.5) / fronds.to_f64()
+        if turn >= share { continue }
+        let yaw = i.to_f64() * 2.39996
+        let length = 0.46 + 0.16 * spread(i, 0.5698)
+        let rise = 0.95 + 0.25 * spread(i, 0.7548)
+        let ahead = amon.gfx.vec3(yaw.cos(), 0.0, yaw.sin())
+        let side = amon.gfx.vec3(-yaw.sin(), 0.0, yaw.cos())
+        let up = amon.gfx.vec3(ahead.x * 0.35, 1.0, ahead.z * 0.35)
+        // Las viejas se secan antes.
+        let hue = 0.8 + 0.19 * spread(i, 0.4142)
+        let steps: u64 = 10
+        let previous = amon.gfx.vec3(0.0, -0.03, 0.0)
+        for k in 1..steps + 1 {
+            let t = k.to_f64() / steps.to_f64()
+            let here = amon.gfx.vec3(0.0, length * (rise * t - 0.72 * t * t), 0.0).add_scaled(ahead, length * (0.25 * t + 0.65 * t * t))
+            let paint = Paint { turn, color: FERN_LEAF.scale(0.6 + 0.6 * t), hue, sway: 0.2 * t * t + 0.01 }
+            let wide = if t < 0.25 { t * 4.0 } else { 1.0 - (t - 0.25) / 0.78 }
+            for s in [-1.0f64, 1.0] {
+                // Cada pina va hacia afuera, un poco adelante y caída en la punta.
+                let tip = here.add_scaled(side, s * (0.02 + 0.13 * wide)).add_scaled(ahead, 0.045).add(amon.gfx.vec3(0.0, -0.035 * wide, 0.0))
+                add_flat(mut g, previous.lerp(here, 0.12), here, tip, up.add_scaled(side, s * 0.35), paint)
+            }
+            previous = here
+        }
+    }
+    g
+}
+
+/// Punto de un almohadón: `ring` de 0 (la cima) a 3 (el borde), `around` de 0 a 1.
+priv fn cushion_point(radius: f64, tall: f64, seed: f64, ring: u64, around: f64) -> amon.gfx.Vec3 {
+    let a = around * std.f64.TAU
+    let r = ring.to_f64() / 3.0
+    let out = r * radius * (1.0 + 0.16 * (a * 2.0 + seed).sin() + 0.09 * (a * 5.0).sin())
+    amon.gfx.vec3(a.cos() * out, tall * (1.0 - r * r) - 0.02 * r * r, a.sin() * out)
+}
+
+/// Musgo: tres almohadones pegados, abollados.
+priv fn moss_shape(share: f64) -> amon.gfx.Geometry {
+    let g = amon.gfx.Geometry {}
+    let sides: u64 = if share > 1.0 { 9 } else { 6 }
+    for i in 0u64..3 {
+        let turn = i.to_f64() * 0.2
+        if turn >= share { continue }
+        let radius = 0.2 - 0.045 * i.to_f64()
+        let tall = 0.075 - 0.012 * i.to_f64()
+        let yaw = i.to_f64() * 2.3
+        let off = if i == 0 { 0.0 } else { 0.19 }
+        let centre = amon.gfx.vec3(yaw.cos() * off, -0.015, yaw.sin() * off)
+        let paint = Paint { turn, color: MOSS_COLOR.scale(1.0 - 0.12 * i.to_f64()) }
+        for ring in 0u64..3 {
+            for s in 0..sides {
+                let here = s.to_f64() / sides.to_f64()
+                let next = (s + 1).to_f64() / sides.to_f64()
+                let a = cushion_point(radius, tall, i.to_f64(), ring, here)
+                let b = cushion_point(radius, tall, i.to_f64(), ring, next)
+                let c = cushion_point(radius, tall, i.to_f64(), ring + 1, here)
+                let d = cushion_point(radius, tall, i.to_f64(), ring + 1, next)
+                let corners: Vec<amon.gfx.Vec3> = [c, a, d]
+                if ring > 0 { for p in [a, b, d] { corners.push(p) } }
+                for p in corners { add_bit(mut g, p.add(centre), amon.gfx.vec3(p.x * 2.2, 0.1 + p.y, p.z * 2.2), paint) }
+            }
+        }
+    }
+    g
+}
+
+/// Un grupo de piedritas con volumen, medio enterradas.
+priv fn stones_shape(share: f64) -> amon.gfx.Geometry {
+    let g = amon.gfx.Geometry {}
+    for i in 0u64..5 {
+        let turn = i.to_f64() * 0.2
+        if turn >= share { continue }
+        let radius = STONE_RADII[i]
+        let yaw = i.to_f64() * 2.39996 + 0.7
+        let off = if i == 0 { 0.03 } else { 0.12 + 0.3 * spread(i, 0.618) }
+        let centre = amon.gfx.vec3(yaw.cos() * off, radius * 0.18, yaw.sin() * off)
+        let light = 0.75 + 0.5 * spread(i, 0.7548)
+        let paint = Paint { turn, color: STONE_COLOR.scale(light), hue: 0.8 + 0.18 * spread(i, 0.5698) }
+        let points = icosahedron(1.0, if i == 0 && share > 1.0 { 1 } else { 0 })
+        for k in 0..points.len() {
+            let p = points[k]
+            // Achatada, alargada y con aristas: cantos rodados y cascotes, no bolitas.
+            let bump = 1.0 + 0.2 * (p.x * 4.3 + i.to_f64() * 1.9).sin() + 0.16 * (p.z * 5.1 + p.y * 3.1 + i.to_f64()).sin()
+            points[k] = amon.gfx.vec3(p.x * bump * 1.12, p.y * bump * 0.66, p.z * bump * 0.86).scale(radius).add(centre)
+        }
+        for t in 0..points.len() / 3 {
+            let a = points[t * 3]
+            let b = points[t * 3 + 1]
+            let c = points[t * 3 + 2]
+            let n = c.sub(b).cross(a.sub(b)).normalize()
+            let middle = a.add(b).add(c).scale(1.0 / 3.0).sub(centre)
+            // Siempre para afuera, sea cual sea el sentido de la cara.
+            if n.dot(middle) < 0.0 { n = n.scale(-1.0) }
+            for p in [a, b, c] { add_bit(mut g, p, n.lerp(p.sub(centre).normalize(), 0.35), paint) }
+        }
+    }
+    g
+}
+
+/// Palito de tres caras entre dos puntos.
+priv fn add_stick(mut g: amon.gfx.Geometry, from: amon.gfx.Vec3, to: amon.gfx.Vec3, thick: f64, thin: f64, paint: Paint) {
+    let way = to.sub(from).normalize()
+    let side = way.cross(amon.gfx.vec3(0.0, 1.0, 0.0)).normalize()
+    let up = side.cross(way)
+    for k in 0u64..3 {
+        let a0 = k.to_f64() * 2.0944 + 0.5
+        let a1 = a0 + 2.0944
+        let n0 = side.scale(a0.cos()).add_scaled(up, a0.sin())
+        let n1 = side.scale(a1.cos()).add_scaled(up, a1.sin())
+        let a = from.add_scaled(n0, thick)
+        let b = from.add_scaled(n1, thick)
+        let c = to.add_scaled(n0, thin)
+        let d = to.add_scaled(n1, thin)
+        for (p, n) in [(a, n0), (c, n0), (b, n1), (b, n1), (c, n0), (d, n1)] { add_bit(mut g, p, n, paint) }
+    }
+}
+
+/// Hojarasca: ramitas, dos piñas acostadas y hojas secas sueltas.
+priv fn litter_shape(share: f64) -> amon.gfx.Geometry {
+    let g = amon.gfx.Geometry {}
+    for i in 0u64..2 {
+        let turn = i.to_f64() * 0.35
+        if turn >= share { continue }
+        let yaw = i.to_f64() * 1.9 + 0.3
+        let ahead = amon.gfx.vec3(yaw.cos(), 0.0, yaw.sin())
+        let side = amon.gfx.vec3(-yaw.sin(), 0.0, yaw.cos())
+        let start = side.scale(0.12 - 0.3 * i.to_f64()).add_scaled(ahead, -0.2).add(amon.gfx.vec3(0.0, 0.006, 0.0))
+        let elbow = start.add_scaled(ahead, 0.2).add_scaled(side, 0.03).add(amon.gfx.vec3(0.0, 0.012, 0.0))
+        let paint = Paint { turn, color: TWIG_COLOR.scale(1.0 + 0.25 * i.to_f64()) }
+        add_stick(mut g, start, elbow, 0.008, 0.006, paint)
+        add_stick(mut g, elbow, elbow.add_scaled(ahead, 0.19).add_scaled(side, -0.04), 0.006, 0.002, paint)
+        add_stick(mut g, elbow, elbow.add_scaled(ahead, 0.08).add_scaled(side, 0.1).add(amon.gfx.vec3(0.0, 0.02, 0.0)), 0.004, 0.0015, paint)
+    }
+    for i in 0u64..2 {
+        let turn = 0.2 + i.to_f64() * 0.35
+        if turn >= share { continue }
+        let yaw = i.to_f64() * 2.6 + 1.1
+        let ahead = amon.gfx.vec3(yaw.cos(), 0.0, yaw.sin())
+        let side = amon.gfx.vec3(-yaw.sin(), 0.0, yaw.cos())
+        let up = amon.gfx.vec3(0.0, 1.0, 0.0)
+        let centre = side.scale(0.24).add(amon.gfx.vec3(0.0, 0.018, 0.0))
+        let radii: [f64; 5] = [0.009, 0.026, 0.021, 0.022, 0.004]
+        for ring in 0u64..4 {
+            // Un anillo claro y uno oscuro: se leen las escamas.
+            let paint = Paint { turn, color: CONE_COLOR.scale(if ring % 2 == 0 { 1.25 } else { 0.7 }) }
+            for s in 0u64..5 {
+                let a0 = s.to_f64() * 1.2566 + ring.to_f64() * 0.5
+                let a1 = a0 + 1.2566
+                let n0 = side.scale(a0.cos()).add_scaled(up, a0.sin())
+                let n1 = side.scale(a1.cos()).add_scaled(up, a1.sin())
+                let near = centre.add_scaled(ahead, ring.to_f64() * 0.018 - 0.036)
+                let far = near.add_scaled(ahead, 0.018)
+                let a = near.add_scaled(n0, radii[ring])
+                let b = near.add_scaled(n1, radii[ring])
+                let c = far.add_scaled(n0, radii[ring + 1])
+                let d = far.add_scaled(n1, radii[ring + 1])
+                for (p, n) in [(a, n0), (c, n0), (b, n1), (b, n1), (c, n0), (d, n1)] { add_bit(mut g, p, n, paint) }
+            }
+        }
+    }
+    let leaves: u64 = 26
+    for i in 0..leaves {
+        let turn = (i.to_f64() + 0.5) / leaves.to_f64()
+        if turn >= share { continue }
+        let place = i.to_f64() * 2.39996
+        let r = 0.52 * spread(i, 0.7548).sqrt()
+        let yaw = i.to_f64() * 1.7
+        let ahead = amon.gfx.vec3(yaw.cos(), 0.25 * (spread(i, 0.3247) - 0.3), yaw.sin()).scale(0.03 + 0.022 * spread(i, 0.4142))
+        let side = amon.gfx.vec3(-yaw.sin(), 0.1, yaw.cos()).scale(0.011)
+        let at = amon.gfx.vec3(place.cos() * r, 0.012 + 0.012 * spread(i, 0.5698), place.sin() * r)
+        let paint = Paint { turn, color: LITTER_COLOR.scale(0.6 + 0.8 * spread(i, 0.618)), hue: 0.7 + 0.29 * spread(i, 0.5698) }
+        let up = amon.gfx.vec3(ahead.x * 3.0, 1.0, ahead.z * 3.0)
+        add_flat(mut g, at.sub(ahead), at.add(side), at.add(ahead), up, paint)
+        add_flat(mut g, at.sub(ahead), at.add(ahead), at.sub(side), up, paint)
+    }
+    g
+}
+
+/// Lo que trae el mar: un tronco gris con una rama partida y cintas de alga enredadas.
+priv fn drift_shape(share: f64) -> amon.gfx.Geometry {
+    let g = amon.gfx.Geometry {}
+    let wood = Paint { turn: 0.0, color: DRIFT_COLOR }
+    let a = amon.gfx.vec3(-0.46, 0.012, 0.05)
+    let b = amon.gfx.vec3(-0.08, 0.034, -0.03)
+    let c = amon.gfx.vec3(0.44, 0.02, 0.09)
+    add_stick(mut g, a, b, 0.026, 0.036, wood)
+    add_stick(mut g, b, c, 0.036, 0.017, wood)
+    if share > 0.3 { add_stick(mut g, b, amon.gfx.vec3(0.17, 0.085, -0.19), 0.017, 0.007, Paint { turn: 0.28, color: DRIFT_COLOR.scale(0.85) }) }
+    let ribbons: u64 = 22
+    for i in 0..ribbons {
+        let turn = (i.to_f64() + 0.5) / ribbons.to_f64()
+        if turn >= share { continue }
+        let place = i.to_f64() * 2.39996
+        let r = 0.12 + 0.55 * spread(i, 0.7548)
+        let yaw = i.to_f64() * 1.3
+        let at = amon.gfx.vec3(place.cos() * r, 0.008 + 0.01 * spread(i, 0.5698), place.sin() * r * 0.6)
+        let ahead = amon.gfx.vec3(yaw.cos(), 0.0, yaw.sin()).scale(0.05 + 0.06 * spread(i, 0.4142))
+        let side = amon.gfx.vec3(-yaw.sin(), 0.1, yaw.cos()).scale(0.012)
+        let paint = Paint { turn, color: KELP_COLOR.scale(0.7 + 0.9 * spread(i, 0.618)) }
+        let up = amon.gfx.vec3(ahead.x, 1.0, ahead.z)
+        // Una cinta doblada, del mismo ancho de punta a punta.
+        let tip = at.add(ahead).add_scaled(side, 1.6)
+        let tail = at.sub(ahead).add_scaled(side, 0.9)
+        for end in [tip, tail] {
+            add_flat(mut g, at.sub(side), at.add(side), end.add_scaled(side, 0.7), up, paint)
+            add_flat(mut g, at.sub(side), end.add_scaled(side, 0.7), end.add_scaled(side, -0.7), up, paint)
+        }
+    }
+    g
+}
+
+/// La forma de una especie en un nivel de detalle. Las que no son pasto tienen dos niveles.
+priv fn ground_shape(species: u64, level: u64) -> amon.gfx.Geometry {
+    let share = LEVEL_SHARE[level]
+    match species {
+        SHORT => tuft_shape(false, level),
+        TALL => tuft_shape(true, level),
+        REED => reed_shape(level),
+        HEATHER => heather_shape(share),
+        FERN => fern_shape(share),
+        MOSS => moss_shape(share),
+        STONES => stones_shape(share),
+        DRIFT => drift_shape(share),
+        _ => litter_shape(share),
+    }
+}

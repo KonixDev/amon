@@ -1,0 +1,346 @@
+/// El mundo que ve la simulación: sectores generados a pedido, recursos agotados y piezas construidas.
+/// Espejo de `server/src/game/terrain.ts`.
+///
+/// También es el `BuildWorld` de `validate_placement`: guarda de cada pieza lo que las reglas piden (`PlacedPiece`), así
+/// se le puede pasar `mut g.terrain` junto con `g.structures`, `mut g.scratch` y el inventario sin tomar `Core` entero.
+namespace amon.server
+
+/// Alrededor de cada jugador se tiene listo todo sector que toque este radio (192 m).
+priv const SECTOR_RING: i64 = 3
+/// Cada cuántas vueltas se refrescan los sectores alrededor de cada jugador.
+pub const TERRAIN_EVERY: u32 = 10
+priv const SIDE_STRIP: u64 = 7
+priv const SECTORS_PER_PLAYER: u64 = 49
+priv const MAX_SECTOR_MARGIN: u64 = 150
+priv const SECTOR: f64 = 64.0
+/// Dentro de un sector los colliders se buscan por cuadros de 8 m.
+priv const BIN: f64 = 8.0
+priv const BINS: i64 = 8
+
+/// Tope blando de sectores en memoria para `max_players` en un mundo de `size` m.
+pub fn sector_limit(max_players: u32, size: u32) -> u64 {
+    let side = (size / amon.config.SECTOR_SIZE).to_u64()
+    let players = std.num.max(1, max_players.to_u64())
+    std.num.min(side * side, players * SECTORS_PER_PLAYER + std.num.min(MAX_SECTOR_MARGIN, players * SIDE_STRIP))
+}
+
+pub struct LoadedSector {
+    pub index: u32
+    pub heights: Vec<f32>
+    pub props: amon.worldgen.Props
+    /// Colliders ordenados por cuadro: los del cuadro b son `colliders[start[b] .. start[b + 1])`.
+    pub start: Vec<u32>
+    pub colliders: Vec<amon.sim.Collider>
+    pub bushes: Vec<u32>
+    /// Vuelta y orden en que se lo pidió por última vez.
+    pub used_at: u64
+    pub order: u64
+}
+
+/// Una pieza construida y sus formas.
+pub struct BuiltPiece { pub piece: amon.game.PlacedPiece, pub shapes: Vec<amon.sim.Collider> }
+
+@derive(Copy)
+pub struct Wanted { pub index: u32, pub priority: f64 }
+
+/// El mundo de la simulación: sectores al vuelo, recursos agotados y piezas. Implementa `amon.sim.CollisionWorld`.
+pub struct Terrain {
+    pub world: amon.worldgen.World
+    pub half: f64
+    pub per_side: i64
+    /// Recursos agotados: no chocan ni frenan un tiro.
+    pub depleted: Set<u32>
+    /// Por índice de sector: su lugar en `sectors` más 1; 0 = sin cargar.
+    pub slots: Vec<u32>
+    pub sectors: Vec<LoadedSector>
+    pub built: Table<BuiltPiece>
+    pub built_grid: Grid
+    pub wanted: Vec<Wanted>
+    /// El collider más ancho cargado: cuánto hay que agrandar la búsqueda.
+    pub max_reach: f64
+    pub max_sectors: u64
+    pub round: u64
+    pub touches: u64
+    /// Los edificios de los sitios: chocan aunque su sector no esté cargado.
+    pub sites: amon.sites.SiteMap
+    /// Memoria de trabajo de las búsquedas.
+    pub found: Vec<u32>
+}
+
+pub fn Terrain.new(move world: amon.worldgen.World, max_players: u32) -> Terrain {
+    let size = world.params.size
+    let per_side = (size / amon.config.SECTOR_SIZE).to_u64()
+    let sites = amon.sites.SiteMap.new(world)
+    Terrain {
+        sites: move sites,
+        world: move world, half: size.to_f64() / 2.0, per_side: per_side.to_i64(), depleted: Set.new(), slots: Vec.filled(per_side * per_side, 0),
+        sectors: [], built: Table.new(), built_grid: Grid.new(16.0), wanted: [], max_reach: 0.0, max_sectors: sector_limit(max_players, size),
+        round: 0, touches: 0, found: [],
+    }
+}
+
+/// `.None` = fuera del mundo.
+priv fn Terrain.index_at(t: Terrain, x: f64, z: f64) -> Option<u64> {
+    let sx = ((x + t.half) / SECTOR).floor().to_i64()
+    let sz = ((z + t.half) / SECTOR).floor().to_i64()
+    // El borde exacto del mundo pertenece al último sector.
+    let cx = if sx == t.per_side { sx - 1 } else { sx }
+    let cz = if sz == t.per_side { sz - 1 } else { sz }
+    if cx < 0 || cz < 0 || cx >= t.per_side || cz >= t.per_side { return .None }
+    .Some((cz * t.per_side + cx).to_u64())
+}
+
+/// Lugar en `sectors`.
+priv fn Terrain.slot(t: Terrain, index: u64) -> Option<u64> {
+    if index >= t.slots.len() { return .None }
+    let slot = t.slots[index]
+    if slot == 0 { .None } else { .Some((slot - 1).to_u64()) }
+}
+
+pub fn Terrain.is_loaded(t: Terrain, x: f64, z: f64) -> bool {
+    let .Some(index) = t.index_at(x, z) else { return true }
+    t.slots[index] != 0
+}
+
+pub fn Terrain.ground_at(t: Terrain, x: f64, z: f64) -> Option<f64> {
+    let .Some(index) = t.index_at(x, z) else { return .None }
+    let .Some(slot) = t.slot(index) else { return .None }
+    let side = t.per_side.to_u64()
+    let lx = x + t.half - (index % side).to_f64() * SECTOR
+    let lz = z + t.half - (index / side).to_f64() * SECTOR
+    .Some(amon.worldgen.ground_from_heights(t.sectors[slot].heights, lx, lz))
+}
+
+impl amon.sim.CollisionWorld for Terrain {
+    fn size(w: Terrain) -> f64 { w.half * 2.0 }
+    fn ground(mut w: Terrain, x: f64, z: f64) -> Option<f64> { w.ground_at(x, z) }
+    fn water(mut w: Terrain, x: f64, z: f64) -> Option<f64> { amon.worldgen.water_level_at(w.world, x, z) }
+    fn colliders(mut w: Terrain, min_x: f64, min_z: f64, max_x: f64, max_z: f64, mut out: Vec<amon.sim.Collider>) {
+        if w.built.len() > 0 {
+            let reach = amon.game.PIECE_REACH
+            w.found.clear()
+            w.built_grid.inside(min_x - reach, min_z - reach, max_x + reach, max_z + reach, mut w.found)
+            for id in w.found {
+                if w.built.at(id) is .Some(i) { out.append_copy(w.built.rows[i].shapes) }
+            }
+        }
+        w.sites.colliders(min_x, min_z, max_x, max_z, mut out)
+        let last = w.per_side * BINS - 1
+        let bx0 = clamp_bin(((min_x - w.max_reach + w.half) / BIN).floor(), last)
+        let bz0 = clamp_bin(((min_z - w.max_reach + w.half) / BIN).floor(), last)
+        let bx1 = clamp_bin(((max_x + w.max_reach + w.half) / BIN).floor(), last)
+        let bz1 = clamp_bin(((max_z + w.max_reach + w.half) / BIN).floor(), last)
+        let all = w.depleted.is_empty()
+        for bz in bz0..=bz1 {
+            let sz = bz / BINS
+            for bx in bx0..=bx1 {
+                let sx = bx / BINS
+                let .Some(slot) = w.slot((sz * w.per_side + sx).to_u64()) else { continue }
+                let bin = ((bz - sz * BINS) * BINS + bx - sx * BINS).to_u64()
+                let from = w.sectors[slot].start[bin].to_u64()
+                let to = w.sectors[slot].start[bin + 1].to_u64()
+                for i in from..to {
+                    let c = w.sectors[slot].colliders[i]
+                    if all || !w.depleted.contains(c.id) { out.push(c) }
+                }
+            }
+        }
+    }
+}
+
+priv fn clamp_bin(v: f64, last: i64) -> i64 {
+    let b = v.to_i64()
+    if b < 0 { 0 } else if b > last { last } else { b }
+}
+
+impl amon.game.BuildWorld for Terrain {
+    fn piece(w: Terrain, id: u32) -> Option<amon.game.PlacedPiece> {
+        let .Some(i) = w.built.at(id) else { return .None }
+        .Some(w.built.rows[i].piece)
+    }
+    fn pieces_near(w: Terrain, x: f64, z: f64, reach: f64, mut out: Vec<amon.game.PlacedPiece>) {
+        let ids: Vec<u32> = []
+        w.built_grid.inside(x - reach, z - reach, x + reach, z + reach, mut ids)
+        for id in ids {
+            if w.built.at(id) is .Some(i) { out.push(w.built.rows[i].piece) }
+        }
+    }
+}
+
+pub fn placed_of(p: amon.protocol.BuildPiece) -> amon.game.PlacedPiece {
+    amon.game.PlacedPiece { id: p.id, piece: p.piece, pos: p.pos, yaw: p.yaw, state: p.state }
+}
+
+/// También cuando cambia de forma (una puerta que se abre).
+pub fn Terrain.add_piece(mut t: Terrain, piece: amon.protocol.BuildPiece) {
+    let placed = placed_of(piece)
+    let shapes: Vec<amon.sim.Collider> = []
+    amon.game.piece_colliders(placed, mut shapes)
+    t.built.put(piece.id, BuiltPiece { piece: placed, shapes })
+    t.built_grid.place(piece.id, piece.pos.x, piece.pos.z)
+}
+
+pub fn Terrain.remove_piece(mut t: Terrain, id: u32) {
+    let _ = t.built.remove(id)
+    t.built_grid.remove(id)
+}
+
+priv fn prop_ref(props: amon.worldgen.Props, resource_id: u32) -> PropRef {
+    let i = (resource_id & 1023).to_u64()
+    PropRef { resource_id, kind: props.kind[i], x: props.x[i].to_f64(), y: props.y[i].to_f64(), z: props.z[i].to_f64(), scale: props.scale[i].to_f64() }
+}
+
+/// El recurso, si está en pie y su sector, cargado.
+pub fn Terrain.prop(mut t: Terrain, resource_id: u32) -> Option<PropRef> {
+    if t.depleted.contains(resource_id) { return .None }
+    let .Some(slot) = t.slot((resource_id >> 10).to_u64()) else { return .None }
+    if (resource_id & 1023).to_u64() >= t.sectors[slot].props.kind.len() { return .None }
+    .Some(prop_ref(t.sectors[slot].props, resource_id))
+}
+
+/// Arbustos en pie a `radius` o menos: no chocan, así que hay que buscarlos.
+pub fn Terrain.bushes(mut t: Terrain, x: f64, z: f64, radius: f64, mut out: Vec<PropRef>) {
+    let seen: Vec<u64> = []
+    for dx in [-radius, radius] {
+        for dz in [-radius, radius] {
+            let .Some(index) = t.index_at(x + dx, z + dz) else { continue }
+            if seen.contains(index) { continue }
+            seen.push(index)
+            let .Some(slot) = t.slot(index) else { continue }
+            for i in t.sectors[slot].bushes {
+                let id = index.to_u32() * 1024 + i
+                if t.depleted.contains(id) { continue }
+                let bush = prop_ref(t.sectors[slot].props, id)
+                if (bush.x - x).hypot(bush.z - z) <= radius { out.push(bush) }
+            }
+        }
+    }
+}
+
+pub fn Terrain.set_depleted(mut t: Terrain, resource_id: u32, on: bool) {
+    let _ = if on { t.depleted.insert(resource_id) } else { t.depleted.remove(resource_id) }
+}
+
+/// Pide los alrededores de un jugador; lo más cercano sale primero. Devuelve si ya estaba todo.
+pub fn Terrain.want(mut t: Terrain, x: f64, z: f64) -> bool {
+    let cx = clamp_bin(((x + t.half) / SECTOR).floor(), t.per_side - 1)
+    let cz = clamp_bin(((z + t.half) / SECTOR).floor(), t.per_side - 1)
+    let ready = true
+    for sz in std.num.max(0, cz - SECTOR_RING)..=std.num.min(t.per_side - 1, cz + SECTOR_RING) {
+        for sx in std.num.max(0, cx - SECTOR_RING)..=std.num.min(t.per_side - 1, cx + SECTOR_RING) {
+            let index = (sz * t.per_side + sx).to_u64()
+            if t.slot(index) is .Some(slot) {
+                t.touch(slot)
+                continue
+            }
+            let dx = (sx.to_f64() + 0.5) * SECTOR - t.half - x
+            let dz = (sz.to_f64() + 0.5) * SECTOR - t.half - z
+            t.request(index.to_u32(), dx * dx + dz * dz)
+            ready = false
+        }
+    }
+    ready
+}
+
+/// Pide el sector de un punto antes que los alrededores de nadie (por ahí va a pasar un tiro).
+pub fn Terrain.want_point(mut t: Terrain, x: f64, z: f64) {
+    let .Some(index) = t.index_at(x, z) else { return }
+    if t.slot(index) is .Some(slot) { t.touch(slot) } else { t.request(index.to_u32(), 0.0) }
+}
+
+priv fn Terrain.touch(mut t: Terrain, slot: u64) {
+    t.touches += 1
+    t.sectors[slot].used_at = t.round
+    t.sectors[slot].order = t.touches
+}
+
+priv fn Terrain.request(mut t: Terrain, index: u32, priority: f64) {
+    for i in 0..t.wanted.len() {
+        if t.wanted[i].index != index { continue }
+        if priority < t.wanted[i].priority { t.wanted[i].priority = priority }
+        return
+    }
+    t.wanted.push(Wanted { index, priority })
+}
+
+pub fn Terrain.pending(t: Terrain) -> u64 { t.wanted.len() }
+pub fn Terrain.loaded(t: Terrain) -> u64 { t.sectors.len() }
+
+/// Genera lo pedido hasta gastar `budget_ms`: nunca arranca un sector que no entre en lo que queda.
+pub fn Terrain.pump(mut t: Terrain, budget_ms: f64) {
+    t.round += 1
+    t.evict()
+    if t.wanted.is_empty() { return }
+    let start = std.perf.now_ns()
+    let slowest: u64 = 0
+    let before = start
+    let budget = (budget_ms * 1e6).to_u64()
+    while !t.wanted.is_empty() {
+        let best: u64 = 0
+        for i in 1u64..t.wanted.len() { if t.wanted[i].priority < t.wanted[best].priority { best = i } }
+        let index = t.wanted[best].index
+        let last = t.wanted.len() - 1
+        t.wanted.swap(best, last)
+        t.wanted.truncate(last)
+        t.load(index)
+        let now = std.num.max(before, std.perf.now_ns())
+        slowest = std.num.max(slowest, now - before)
+        before = now
+        if now - start + slowest > budget { break }
+    }
+}
+
+/// Lo que alguien pidió, sin mirar el reloj.
+pub fn Terrain.load_around(mut t: Terrain, x: f64, z: f64) {
+    let _ = t.want(x, z)
+    while !t.wanted.is_empty() { t.pump(1000.0) }
+}
+
+priv fn Terrain.load(mut t: Terrain, index: u32) {
+    if index.to_u64() >= t.slots.len() || t.slots[index] != 0 { return }
+    let side = t.per_side.to_u32()
+    let sector = amon.worldgen.generate_sector(t.world, index % side, index / side)
+    let x0 = (index % side).to_f64() * SECTOR - t.half
+    let z0 = (index / side).to_f64() * SECTOR - t.half
+    let bushes: Vec<u32> = []
+    let bin_of: Vec<u32> = []
+    let loose: Vec<amon.sim.Collider> = []
+    let start: Vec<u32> = Vec.filled(65, 0)
+    for i in 0..sector.props.kind.len() {
+        if sector.props.kind[i] == amon.worldgen.PropKind.BUSH { bushes.push(i.to_u32()) }
+        let .Some(c) = amon.sim.prop_collider_at(sector.props, i, index * 1024 + i.to_u32()) else { continue }
+        if c.radius > t.max_reach { t.max_reach = c.radius }
+        let bx = clamp_bin(((c.x - x0) / BIN).floor(), BINS - 1)
+        let bz = clamp_bin(((c.z - z0) / BIN).floor(), BINS - 1)
+        let bin = (bz * BINS + bx).to_u32()
+        bin_of.push(bin)
+        loose.push(c)
+        start[bin + 1] += 1
+    }
+    for b in 0u64..64 { start[b + 1] += start[b] }
+    let next = start.clone()
+    let colliders = loose.clone()
+    for i in 0..loose.len() {
+        let bin = bin_of[i]
+        colliders[next[bin]] = loose[i]
+        next[bin] += 1
+    }
+    t.touches += 1
+    let amon.worldgen.Sector { heights, props, .. } = move sector
+    t.sectors.push(LoadedSector { index, heights, props, start, colliders, bushes, used_at: t.round, order: t.touches })
+    t.slots[index] = t.sectors.len().to_u32()
+    t.evict()
+}
+
+/// Descarta los más viejos que nadie pide hace más de dos ciclos, hasta volver al tope.
+priv fn Terrain.evict(mut t: Terrain) {
+    while t.sectors.len() > t.max_sectors {
+        let oldest: u64 = 0
+        for i in 1u64..t.sectors.len() { if t.sectors[i].order < t.sectors[oldest].order { oldest = i } }
+        if t.sectors[oldest].used_at + 2 * TERRAIN_EVERY.to_u64() >= t.round { return }
+        let gone = t.sectors[oldest].index
+        let _ = (try t.sectors.swap_remove(oldest)).ok()
+        t.slots[gone] = 0
+        if oldest < t.sectors.len() { t.slots[t.sectors[oldest].index] = (oldest + 1).to_u32() }
+    }
+}

@@ -1,0 +1,193 @@
+/// Cerraduras y bolsas de dormir. Los casos de `server/test/locks-beds.test.ts`.
+namespace amon.server
+
+test "puerta trabada: 5 códigos malos, 60 s de espera y el código bueno" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    lab_join(mut l, 2, "Beto", 0.0, 0.5)
+    let found = lab_foundation(mut l, 1, 0.0, -2.0)
+    let frame = lab_snap(mut l, 1, amon.protocol.PieceKind.DOOR_FRAME, found, 2)
+    let door = lab_snap(mut l, 1, amon.protocol.PieceKind.DOOR, frame, 6)
+    lab_stow(mut l, 1, 20, amon.protocol.ItemId.CODE_LOCK, 2)
+    assert set_code(mut l.g, 1, door, "1234") == amon.protocol.ActionCode.INVALID
+    // Sin zona, solo quien puso la puerta.
+    lab_stow(mut l, 2, 20, amon.protocol.ItemId.CODE_LOCK, 1)
+    assert add_lock(mut l.g, 2, door) == amon.protocol.ActionCode.NOT_AUTHORIZED
+    assert add_lock(mut l.g, 1, door) == amon.protocol.ActionCode.OK
+    assert add_lock(mut l.g, 1, door) == amon.protocol.ActionCode.INVALID
+    assert lab_piece(l, door).state == amon.protocol.PieceState.HAS_LOCK
+    assert lab_count(l, 1, amon.protocol.ItemId.CODE_LOCK) == 1 && lab_count(l, 2, amon.protocol.ItemId.CODE_LOCK) == 1
+    // Sin código todavía no se traba ni se prueba.
+    assert lock_piece(mut l.g, 1, door) == amon.protocol.ActionCode.INVALID
+    assert enter_code(mut l.g, 2, door, "0000") == amon.protocol.ActionCode.INVALID
+
+    for bad in ["", "1", "12a4", "42424", "４２４２", "12 4", "-123", "١٢٣٤"] { assert set_code(mut l.g, 1, door, bad) == amon.protocol.ActionCode.INVALID }
+    assert set_code(mut l.g, 1, door, "4242") == amon.protocol.ActionCode.OK
+    assert (lab_piece(l, door).state & amon.protocol.PieceState.LOCKED) != 0
+    let text = std.bytes.of_str("4242")
+    let sent = l.g.out.bytes.view_of()
+    let leaked = false
+    if sent.len() >= 4 { for i in 0..sent.len() - 3 { if sent[i] == text[0] && sent[i + 1] == text[1] && sent[i + 2] == text[2] && sent[i + 3] == text[3] { leaked = true } } }
+    assert !leaked && l.g.log.is_empty()
+
+    // Un desconocido no abre, traba, destraba ni cambia el código.
+    assert use_piece(mut l.g, 2, door, amon.protocol.UseAction.TOGGLE, "") == amon.protocol.ActionCode.LOCKED
+    assert is_locked_for(lab_saved(l, door), 2) && !is_locked_for(lab_saved(l, door), 1)
+    assert unlock_piece(mut l.g, 2, door) == amon.protocol.ActionCode.LOCKED
+    assert lock_piece(mut l.g, 2, door) == amon.protocol.ActionCode.LOCKED
+    assert set_code(mut l.g, 2, door, "9999") == amon.protocol.ActionCode.LOCKED
+    assert enter_code(mut l.g, 2, door, "12") == amon.protocol.ActionCode.INVALID
+    assert lab_player(l, 2).hp == 100
+
+    for _i in 0..5 {
+        assert enter_code(mut l.g, 2, door, "0000") == amon.protocol.ActionCode.WRONG_CODE
+        lab_run(mut l, 250.0)
+    }
+    assert lab_player(l, 2).hp == 75
+    assert enter_code(mut l.g, 2, door, "4242") == amon.protocol.ActionCode.TOO_FAST
+    // Irse y volver no lo borra.
+    let back = lab_player(l, 2)
+    let _ = l.g.players.remove(2)
+    lab_run(mut l, 250.0)
+    l.g.players.put(2, move back)
+    assert enter_code(mut l.g, 2, door, "4242") == amon.protocol.ActionCode.TOO_FAST
+    assert lab_player(l, 2).hp == 75
+
+    lab_run(mut l, 60500.0)
+    assert enter_code(mut l.g, 2, door, "4242") == amon.protocol.ActionCode.OK
+    assert l.g.lock_attempts.is_empty()
+    assert !is_locked_for(lab_saved(l, door), 2)
+    assert use_piece(mut l.g, 2, door, amon.protocol.UseAction.TOGGLE, "") == amon.protocol.ActionCode.OK
+    assert (lab_piece(l, door).state & amon.protocol.PieceState.OPEN) != 0
+    assert unlock_piece(mut l.g, 2, door) == amon.protocol.ActionCode.OK
+    assert (lab_piece(l, door).state & amon.protocol.PieceState.LOCKED) == 0
+    assert lock_piece(mut l.g, 2, door) == amon.protocol.ActionCode.OK
+    // Cambiar el código se olvida de los demás.
+    assert set_code(mut l.g, 1, door, "7777") == amon.protocol.ActionCode.OK
+    assert is_locked_for(lab_saved(l, door), 2)
+    assert use_piece(mut l.g, 2, door, amon.protocol.UseAction.TOGGLE, "") == amon.protocol.ActionCode.LOCKED
+    assert unlock_piece(mut l.g, 2, door) == amon.protocol.ActionCode.LOCKED
+}
+
+test "los códigos malos cuentan dentro de un minuto, por pieza y por persona" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    lab_join(mut l, 2, "Beto", 1.0, 0.0)
+    let box = lab_put(mut l, 1, amon.protocol.ItemId.SMALL_BOX, 0.0, -2.0)
+    let other = lab_put(mut l, 1, amon.protocol.ItemId.SMALL_BOX, 2.0, -2.0)
+    lab_stow(mut l, 1, 20, amon.protocol.ItemId.CODE_LOCK, 2)
+    for id in [box, other] {
+        assert add_lock(mut l.g, 1, id) == amon.protocol.ActionCode.OK
+        assert set_code(mut l.g, 1, id, "1111") == amon.protocol.ActionCode.OK
+    }
+    // El primero vence antes del quinto: siguen siendo cuatro.
+    assert enter_code(mut l.g, 2, box, "0000") == amon.protocol.ActionCode.WRONG_CODE
+    l.g.time += 30000.0
+    for _i in 0..3 { assert enter_code(mut l.g, 2, box, "0000") == amon.protocol.ActionCode.WRONG_CODE }
+    l.g.time += 31000.0
+    assert enter_code(mut l.g, 2, box, "0000") == amon.protocol.ActionCode.WRONG_CODE
+    assert enter_code(mut l.g, 2, other, "0000") == amon.protocol.ActionCode.WRONG_CODE
+    assert enter_code(mut l.g, 2, box, "0000") == amon.protocol.ActionCode.WRONG_CODE
+    assert enter_code(mut l.g, 2, box, "1111") == amon.protocol.ActionCode.TOO_FAST
+    assert enter_code(mut l.g, 2, other, "1111") == amon.protocol.ActionCode.OK
+    l.g.time += 60000.0
+    assert enter_code(mut l.g, 2, box, "1111") == amon.protocol.ActionCode.OK
+}
+
+test "caja y armario trabados: se le cierra a quien no está y nadie se autoriza" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    lab_join(mut l, 2, "Beto", 1.0, 0.0)
+    let box = lab_put(mut l, 1, amon.protocol.ItemId.SMALL_BOX, 0.0, -2.0)
+    let tc = lab_put(mut l, 1, amon.protocol.ItemId.TOOL_CUPBOARD, 1.5, -2.0)
+    assert use_piece(mut l.g, 2, box, amon.protocol.UseAction.OPEN, "") == amon.protocol.ActionCode.OK
+    assert lab_player(l, 2).open == box
+    lab_stow(mut l, 1, 20, amon.protocol.ItemId.CODE_LOCK, 2)
+    let _ = lab_inbox(mut l, 2)
+    assert add_lock(mut l.g, 1, box) == amon.protocol.ActionCode.OK && set_code(mut l.g, 1, box, "1111") == amon.protocol.ActionCode.OK
+    assert add_lock(mut l.g, 1, tc) == amon.protocol.ActionCode.OK && set_code(mut l.g, 1, tc, "2222") == amon.protocol.ActionCode.OK
+    assert lab_player(l, 2).open == 0
+    let closed: u32 = 0
+    for m in lab_inbox(mut l, 2) { if m is .ContainerClosed { closed += 1 } }
+    assert closed == 1
+    assert authorize(mut l.g, 2, tc) == amon.protocol.ActionCode.LOCKED
+    assert clear_authorized(mut l.g, 2, tc) == amon.protocol.ActionCode.LOCKED
+    for action in [amon.protocol.UseAction.OPEN, amon.protocol.UseAction.PICK_UP] { assert use_piece(mut l.g, 2, box, action, "") == amon.protocol.ActionCode.LOCKED }
+
+    // Levantar devuelve la caja y la cerradura, o nada.
+    for i in 0u64..29 { lab_stow(mut l, 1, i, amon.protocol.ItemId.ROCK, 1) }
+    lab_stow(mut l, 1, 29, 0, 0)
+    assert use_piece(mut l.g, 1, box, amon.protocol.UseAction.PICK_UP, "") == amon.protocol.ActionCode.NO_SPACE
+    assert lab_has(l, box)
+    lab_stow(mut l, 1, 28, 0, 0)
+    assert use_piece(mut l.g, 1, box, amon.protocol.UseAction.PICK_UP, "") == amon.protocol.ActionCode.OK
+    assert !lab_has(l, box) && lab_count(l, 1, amon.protocol.ItemId.SMALL_BOX) == 1 && lab_count(l, 1, amon.protocol.ItemId.CODE_LOCK) == 1
+}
+
+test "morir por la cerradura no tiene matador, tampoco sin pvp" {
+    let l = lab_new(false, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    lab_join(mut l, 2, "Beto", 1.0, 0.0)
+    let box = lab_put(mut l, 1, amon.protocol.ItemId.SMALL_BOX, 0.0, -2.0)
+    lab_stow(mut l, 1, 20, amon.protocol.ItemId.CODE_LOCK, 1)
+    assert add_lock(mut l.g, 1, box) == amon.protocol.ActionCode.OK && set_code(mut l.g, 1, box, "1234") == amon.protocol.ActionCode.OK
+    lab_set_life(mut l, 2, 5, false)
+    let _ = lab_inbox(mut l, 2)
+    assert enter_code(mut l.g, 2, box, "9999") == amon.protocol.ActionCode.WRONG_CODE
+    assert lab_player(l, 2).dead
+    let died = false
+    let told = false
+    for m in lab_inbox(mut l, 2) {
+        if m is .Death { killer_id, killer_name, item, .. } && killer_id == 0 && killer_name == "" && item == amon.protocol.ItemId.CODE_LOCK { died = true }
+        if m is .KillFeed { killer, victim, item } && killer == "" && victim == "Beto" && item == amon.protocol.ItemId.CODE_LOCK { told = true }
+    }
+    assert died && told
+}
+
+test "bolsa de dormir: muerto, propia, 120 s que sobreviven a un reinicio y sin nada encima" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    lab_join(mut l, 2, "Beto", 2.0, 0.0)
+    let bag1 = lab_put(mut l, 1, amon.protocol.ItemId.SLEEPING_BAG, 0.0, -2.0)
+    let bag2 = lab_put(mut l, 1, amon.protocol.ItemId.SLEEPING_BAG, 3.0, -2.0)
+    let theirs = lab_put(mut l, 2, amon.protocol.ItemId.SLEEPING_BAG, 0.0, -2.0)
+    assert respawn_at(mut l.g, 1, bag1) == amon.protocol.ActionCode.INVALID
+    lab_set_life(mut l, 1, 0, true)
+    assert respawn_at(mut l.g, 1, theirs) == amon.protocol.ActionCode.NOT_AUTHORIZED
+    for id in [999999u32, 0, std.u32.MAX] { assert respawn_at(mut l.g, 1, id) == amon.protocol.ActionCode.INVALID }
+    // Una caja encima: sigue muerto y puede elegir otra.
+    let _ = lab_add(mut l, amon.protocol.PieceKind.LARGE_BOX, amon.protocol.Tier.WOOD, lab_piece(l, bag1).pos, 2)
+    assert respawn_at(mut l.g, 1, bag1) == amon.protocol.ActionCode.OBSTRUCTED
+    assert lab_player(l, 1).dead
+    if l.g.players.at(1) is .Some(i) { l.g.players.rows[i].stale = 0 }
+    assert respawn_at(mut l.g, 1, bag2) == amon.protocol.ActionCode.OK
+    let ana = lab_player(l, 1)
+    let at = lab_piece(l, bag2).pos
+    assert !ana.dead && ana.hp == 100 && (ana.stale & Notice.BEDS) != 0
+    assert std.f64.hypot(ana.state.x - at.x, ana.state.z - at.z) < 0.01
+    let beds = beds_of(l.g, 1)
+    assert beds.len() == 2 && beds[0] == amon.protocol.Bed { piece_id: bag1, pos: lab_piece(l, bag1).pos, ready_in_ms: 0 }
+    assert beds[1].piece_id == bag2 && beds[1].ready_in_ms == 120000
+    lab_set_life(mut l, 1, 0, true)
+    assert respawn_at(mut l.g, 1, bag2) == amon.protocol.ActionCode.TOO_FAST
+
+    l.g.world_ms += 5000.0
+    let again = lab_reopen(l, true)
+    lab_join(mut again, 1, "Ana", 0.0, 0.0)
+    lab_set_life(mut again, 1, 0, true)
+    assert beds_of(again.g, 1)[1].ready_in_ms == 115000
+    assert respawn_at(mut again.g, 1, bag2) == amon.protocol.ActionCode.TOO_FAST
+    again.g.world_ms += BED_COOLDOWN_MS + 100.0
+    assert beds_of(again.g, 1)[1].ready_in_ms == 0
+    assert respawn_at(mut again.g, 1, bag2) == amon.protocol.ActionCode.OK
+}
+
+test "bolsas de dormir: tope de 8 por persona" {
+    let l = lab_new(true, true)
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    let s = lab_player(l, 1).state
+    for i in 0u64..8 { let _ = lab_add(mut l, amon.protocol.PieceKind.SLEEPING_BAG, amon.protocol.Tier.WOOD, amon.protocol.Vec3 { x: s.x + 10.0 + i.to_f64() * 2.0, y: s.y, z: s.z }, 1) }
+    lab_hold(mut l, 1, amon.protocol.ItemId.SLEEPING_BAG, 1)
+    assert lab_build(mut l, 1, amon.protocol.PieceKind.SLEEPING_BAG, 0, amon.protocol.FREE_SOCKET, s.x, s.y, s.z - 2.0) == amon.protocol.ActionCode.NO_SPACE
+    assert beds_of(l.g, 1).len() == 8 && beds_of(l.g, 2).is_empty()
+}

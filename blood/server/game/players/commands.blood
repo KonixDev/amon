@@ -1,0 +1,131 @@
+/// Órdenes de administrador: por el chat (`/kick …`) y por la consola del servidor. Espejo de `server/src/game/commands.ts`.
+namespace amon.server
+
+/// En orden de `ItemId`.
+priv const ITEM_NAMES: [str; 48] = [
+    "None", "Rock", "StoneHatchet", "BuildingPlan", "Bow", "Pistol9mm", "Arrow", "Ammo9mm", "Bandage", "Wood", "Stone", "MetalOre", "Sulfur", "Cloth",
+    "Hammer", "StonePickaxe", "MetalHatchet", "MetalPickaxe", "Torch", "Spear", "Machete", "Crossbow", "PipePistol", "Shotgun", "Smg", "BoltRifle",
+    "Shell", "Ammo762", "Syringe", "Medkit", "Scrap", "Metal", "SulfurPowder", "Charcoal", "Gunpowder", "SmallBox", "LargeBox", "SleepingBag",
+    "ToolCupboard", "CodeLock", "Campfire", "Furnace", "Workbench1", "Workbench2", "Workbench3", "Lantern", "HomemadeBomb", "ExplosiveCharge",
+]
+
+/// Nombre entero, `#número` o número.
+priv fn find_player(g: Core, who: str) -> Option<u32> {
+    let wanted = who.lower()
+    for p in g.players.rows { if p.name.lower() == wanted { return .Some(p.id) } }
+    let digits = if who.starts_with("#") { who[1..].clone() } else { who.clone() }
+    let n = std.num.parse_u64(digits) ?? { return .None }
+    if n > 0xffff_ffff || g.players.at(n.to_u32()).is_none() { .None } else { .Some(n.to_u32()) }
+}
+
+priv fn find_item(text: str) -> Option<u8> {
+    let wanted = text.lower()
+    for i in 1u64..ITEM_NAMES.len() { if ITEM_NAMES[i].lower() == wanted || "$i" == wanted { return .Some(i.to_u8()) } }
+    .None
+}
+
+priv fn clock_text(day_time: f64) -> str {
+    let minutes = (day_time * 1440.0).floor().to_u64()
+    let hour = minutes / 60
+    let rest = minutes % 60
+    "${if hour < 10 { "0" } else { "" }}$hour:${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+/// Separa por espacios; un nombre con espacios va entre comillas.
+priv fn words_of(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == ' ' || line.byte(i) == '\t' { i += 1; continue }
+        let from = i
+        if line.byte(i) == '"' {
+            let end = i + 1
+            while end < line.len() && line.byte(end) != '"' { end += 1 }
+            if end < line.len() {
+                out.push(line[from + 1..end].clone())
+                i = end + 1
+                continue
+            }
+        }
+        while i < line.len() && line.byte(i) != ' ' && line.byte(i) != '\t' { i += 1 }
+        out.push(line[from..i].clone())
+    }
+    out
+}
+
+/// `18` o `18:30`, en fracción de día.
+priv fn parse_hour(text: str) -> Option<f64> {
+    let colon = text.find(":") ?? text.len()
+    let hour = text[0..colon].clone()
+    if !is_digits(hour, 1, 2) { return .None }
+    let minutes: u64 = 0
+    if colon < text.len() {
+        let rest = text[colon + 1..].clone()
+        if !is_digits(rest, 2, 2) { return .None }
+        minutes = std.num.parse_u64(rest) ?? 0
+    }
+    let h = (std.num.parse_u64(hour) ?? 24).to_f64() + minutes.to_f64() / 60.0
+    if h < 24.0 { .Some(h / 24.0) } else { .None }
+}
+
+priv fn is_digits(text: str, min: u64, max: u64) -> bool {
+    if text.len() < min || text.len() > max { return false }
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return false } }
+    true
+}
+
+/// Ejecuta una orden ya autorizada y devuelve la respuesta.
+pub fn run_command(mut game: Game, raw: str) -> str {
+    let line = raw.trim()
+    if line.starts_with("/") { line = line[1..].clone() }
+    let words = words_of(line)
+    let verb = if words.len() > 0 { words[0].lower() } else { "" }
+    let first = if words.len() > 1 { words[1].clone() } else { "" }
+    if verb == "players" {
+        let list: Vec<str> = []
+        for p in game.core.players.rows { list.push("#${p.id} ${p.name}") }
+        return if list.is_empty() { Texts.NOBODY } else { std.text.join(list, ", ") }
+    }
+    if verb == "say" {
+        let text = if line.len() > 3 { line[3..].trim() } else { "" }
+        if text == "" { return Texts.usage("say <mensaje>") }
+        game.core.say(text)
+        return text
+    }
+    if verb == "save" {
+        game.ask_save()
+        return Texts.SAVED
+    }
+    if verb == "time" {
+        let .Some(day_time) = parse_hour(first) else { return Texts.usage("time <hora de 0 a 23, o 18:30>") }
+        game.set_day_time(day_time)
+        return Texts.time_set(clock_text(day_time))
+    }
+    if verb == "kick" || verb == "ban" {
+        if words.len() < 2 { return Texts.usage("$verb <jugador> [motivo]") }
+        let .Some(id) = find_player(game.core, first) else { return Texts.no_player(first) }
+        let .Some(i) = game.core.players.at(id) else { return Texts.no_player(first) }
+        let name = game.core.players.rows[i].name.clone()
+        let reason = std.text.join(words.slice(2, words.len()), " ")
+        if verb == "ban" { game.ban(id, reason) } else { game.kick(id, reason) }
+        return if verb == "ban" { Texts.banned_by(name) } else { Texts.kicked_by(name) }
+    }
+    if verb == "give" {
+        let count = if words.len() > 3 { std.num.parse_u64(words[3]) ?? 0 } else { 1 }
+        let item: Option<u8> = if words.len() > 2 { find_item(words[2]) } else { .None }
+        let .Some(id) = item else { return give_usage() }
+        if count < 1 || count > 30000 { return give_usage() }
+        let .Some(player) = find_player(game.core, first) else { return Texts.no_player(first) }
+        let .Some(i) = game.core.players.at(player) else { return Texts.no_player(first) }
+        let added = amon.game.add_item(mut game.core.players.rows[i].inventory, id, count.to_u32(), 0)
+        game.core.notify(player, Notice.INVENTORY)
+        return Texts.gave(game.core.players.rows[i].name, added, ITEM_NAMES[id])
+    }
+    Texts.UNKNOWN_COMMAND
+}
+
+priv fn give_usage() -> str {
+    let names: Vec<str> = []
+    for i in 1u64..ITEM_NAMES.len() { names.push(ITEM_NAMES[i].clone()) }
+    Texts.usage("give <jugador> <objeto> [cantidad] (objetos: ${std.text.join(names, " ")})")
+}

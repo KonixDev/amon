@@ -1,0 +1,64 @@
+/// Lo que corre en los Workers, sin GPU: matrices de los objetos (el suelo suelto y el pasto, en `ground_scatter`).
+/// Espejo de `propMatrices` de `client/src/workers/world.worker.ts`.
+namespace amon.nature
+
+/// Vértices por lado de un sector.
+const SECTOR_SIDE: u64 = 65
+
+priv fn round_up_half(x: f64) -> f64 {
+    let low = x.floor()
+    if x - low >= 0.5 { low + 1.0 } else { low }
+}
+
+/// Una matriz de 16 f32 por objeto, lista para la GPU. Las piedras se acuestan sobre la ladera; los árboles crecen
+/// derechos y se hunden lo justo para que no asome el lado de abajo.
+pub fn prop_matrices(size: u32, s: amon.worldgen.Sector) -> Vec<f32> {
+    let count = s.props.kind.len()
+    let out: Vec<f32> = Vec.with_capacity(count * 16)
+    let side = amon.config.SECTOR_SIZE.to_f64()
+    let x0 = s.sx.to_f64() * side - size.to_f64() / 2.0
+    let z0 = s.sz.to_f64() * side - size.to_f64() / 2.0
+    for i in 0..count {
+        let x = s.props.x[i].to_f64()
+        let y = s.props.y[i].to_f64()
+        let z = s.props.z[i].to_f64()
+        let yaw = s.props.yaw[i].to_f64()
+        let m = s.props.scale[i].to_f64()
+        let gx = (amon.worldgen.ground_from_heights(s.heights, x + 0.7 - x0, z - z0) - amon.worldgen.ground_from_heights(s.heights, x - 0.7 - x0, z - z0)) / 1.4
+        let gz = (amon.worldgen.ground_from_heights(s.heights, x - x0, z + 0.7 - z0) - amon.worldgen.ground_from_heights(s.heights, x - x0, z - 0.7 - z0)) / 1.4
+        let slope = (gx * gx + gz * gz).sqrt()
+        let kind = s.props.kind[i]
+        if kind >= amon.worldgen.PropKind.ROCK_SMALL && kind <= amon.worldgen.PropKind.SULFUR_NODE {
+            let k = 1.0 / (1.0 + slope * slope).sqrt()
+            let up = amon.gfx.vec3(-gx * k, k, -gz * k)
+            let c0 = yaw.cos()
+            let s0 = yaw.sin()
+            // Eje x girado y llevado al plano de la ladera; el z sale del producto.
+            let d = c0 * up.x - s0 * up.z
+            let ax = amon.gfx.vec3(c0 - up.x * d, -up.y * d, -s0 - up.z * d)
+            let len = ax.length()
+            ax = amon.gfx.vec3(ax.x / len, ax.y / len, ax.z / len)
+            let az = amon.gfx.vec3(ax.y * up.z - ax.z * up.y, ax.z * up.x - ax.x * up.z, ax.x * up.y - ax.y * up.x)
+            let sink = m * (0.05 + (if slope < 1.5 { slope } else { 1.5 }) * 0.12)
+            for v in [
+                ax.x * m, ax.y * m, ax.z * m, 0.0, up.x * m, up.y * m, up.z * m, 0.0, az.x * m, az.y * m, az.z * m, 0.0,
+                x - up.x * sink, y - up.y * sink, z - up.z * sink, 1.0,
+            ] { out.push(v.to_f32()) }
+            continue
+        }
+        let c = yaw.cos() * m
+        let n = yaw.sin() * m
+        let sink = slope * 0.25
+        if sink > 0.3 { sink = 0.3 }
+        for v in [c, 0.0, -n, 0.0, 0.0, m, 0.0, 0.0, n, 0.0, c, 0.0, x, y - sink, z, 1.0] { out.push(v.to_f32()) }
+    }
+    out
+}
+
+/// El azar de lo que crece en el suelo (xorshift de 32 bits).
+priv fn next_random(mut state: u32) -> f64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 17)
+    state = state ^ (state << 5)
+    state.to_f64() / 4294967296.0
+}

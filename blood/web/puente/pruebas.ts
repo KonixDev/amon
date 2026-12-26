@@ -1,0 +1,56 @@
+/** `window.__amon`: lo que leen las pruebas y las mediciones (docs/CONTRATOS.md §8), sobre `amon_query`. */
+import type { Module } from './modulo.ts'
+
+const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms) })
+
+/** Órdenes que pasan tal cual: el nombre y sus argumentos. */
+const COMMANDS = [
+  'look', 'select', 'reload', 'interact', 'piece', 'move', 'craft', 'cancelCraft', 'learn', 'open', 'toggle', 'upgrade', 'repair',
+  'demolish', 'authorize', 'lock', 'unlock', 'transfer', 'place', 'drop', 'chat', 'respawn',
+] as const
+
+export function exposeForTests(module: Module, scripted: boolean): void {
+  const ask = (name: string, ...args: unknown[]): unknown => module.query(name, args) ?? null
+  const handle = {
+    stats: () => ask('stats'),
+    net: () => ask('net'),
+    get marks() { return ask('marks') },
+    player: () => ask('player'),
+  }
+  Object.assign(window, { __amon: handle })
+  // Vuelo libre (`/?volar=1`): lo que leen `tools/medir`.
+  if (new URLSearchParams(location.search).has('volar')) {
+    Object.assign(handle, {
+      run: () => ask('run'), settled: () => ask('settled') === true, time: (day: number) => { ask('time', day) },
+      look: (x: number, y: number, z: number, yaw: number, pitch: number) => { ask('look', x, y, z, yaw, pitch) },
+      fell: (stone: number) => { ask('fell', stone) },
+      hold: (item: number, aiming: number, hands = 0) => { ask('hold', item, aiming, hands) },
+    })
+    return
+  }
+  if (!scripted) return
+  const commands = Object.fromEntries(COMMANDS.map((name) => [name, (...args: unknown[]) => { ask(name, ...args) }]))
+  Object.assign(handle, {
+    test: {
+      ...commands,
+      /** Aprieta una combinación de `Button` por un rato; la promesa termina cuando se suelta. */
+      press: (buttons: number, ms: number) => {
+        ask('press', buttons, ms)
+        return wait(ms)
+      },
+      /** Un clic izquierdo. */
+      use: () => {
+        ask('click')
+        ask('release')
+      },
+      /** Mantiene apretado el clic izquierdo. */
+      hold: async (ms: number) => {
+        ask('click')
+        await wait(ms)
+        ask('release')
+      },
+      props: (reach: number) => ask('props', reach) ?? [],
+      state: () => ask('state'),
+    },
+  })
+}

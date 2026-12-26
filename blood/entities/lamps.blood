@@ -1,0 +1,109 @@
+/// Luz de lo encendido: pocas luces fijas que se mudan a lo más cercano.
+/// Espejo de `client/src/render/entities/lamps.ts`.
+namespace amon.entities
+
+@derive(Copy)
+pub struct LampLook {
+    /// Dónde está el foco, respecto del origen de la pieza.
+    pub y: f64
+    pub z: f64
+    pub color: u32
+    pub power: f64
+    pub reach: f64
+    /// Alto de la llama, 0 si no tiene.
+    pub flame: f64
+}
+
+pub fn lamp_of(piece: u8) -> Option<LampLook> {
+    match piece {
+        amon.protocol.PieceKind.CAMPFIRE => .Some(LampLook { y: 0.55, z: 0.0, color: 0xff8a3c, power: 8.0, reach: 12.0, flame: 0.75 })
+        amon.protocol.PieceKind.FURNACE => .Some(LampLook { y: 0.55, z: -amon.game.piece_def(piece).hz - 0.2, color: 0xff7a30, power: 3.5, reach: 7.0, flame: 0.0 })
+        amon.protocol.PieceKind.LANTERN => .Some(LampLook { y: 0.2, z: 0.0, color: 0xffc47a, power: 5.0, reach: 11.0, flame: 0.22 })
+        amon.protocol.PieceKind.RECYCLER => .Some(LampLook { y: 1.3, z: -amon.game.piece_def(piece).hz - 0.25, color: 0x8dffa0, power: 1.2, reach: 4.0, flame: 0.0 })
+        _ => .None
+    }
+}
+
+pub fn lamp_slots(quality: u8) -> u64 { match quality { 0 => 2, 1 => 3, _ => 4 } }
+const LAMP_RANGE: f64 = 45.0
+const LAMP_FADE: f64 = 0.12
+
+@derive(Copy)
+pub struct LitPiece { pub id: u32, pub piece: u8, pub x: f64, pub y: f64, pub z: f64, pub yaw: f64 }
+
+/// Los lugares en `lit` de las más cercanas, sin pasar de `count`.
+pub fn nearest_lit(lit: Vec<LitPiece>, x: f64, y: f64, z: f64, count: u64, mut out: Vec<u64>) {
+    out.clear()
+    let eye = amon.gfx.vec3(x, y, z)
+    while out.len() < count {
+        let best: Option<u64> = .None
+        let nearest = LAMP_RANGE
+        for i in 0..lit.len() {
+            if lamp_of(lit[i].piece).is_none() || out.contains(i) { continue }
+            let d = eye.distance(amon.gfx.vec3(lit[i].x, lit[i].y, lit[i].z))
+            if d < nearest {
+                nearest = d
+                best = .Some(i)
+            }
+        }
+        let .Some(i) = best else { return }
+        out.push(i)
+    }
+}
+
+@derive(Copy)
+pub struct LampSlot { pub at: Option<LitPiece> = .None, pub level: f64 = 0.0 }
+
+pub struct Lamps {
+    pub slots: Vec<LampSlot> = []
+    wanted: Vec<u64> = []
+    time: f64 = 0.0
+}
+
+pub fn Lamps.new(quality: u8) -> Lamps { Lamps { slots: Vec.filled(lamp_slots(quality), LampSlot {}) } }
+
+priv fn lamp_wanted(l: Lamps, lit: Vec<LitPiece>, id: u32) -> bool {
+    for i in l.wanted { if lit[i].id == id { return true } }
+    false
+}
+priv fn lamp_taken(l: Lamps, id: u32) -> bool {
+    for s in l.slots { if s.at is .Some(p) && p.id == id { return true } }
+    false
+}
+
+/// Quién tiene cada luz. Una luz se apaga del todo antes de mudarse.
+pub fn Lamps.step(mut l: Lamps, dt: f64, lit: Vec<LitPiece>, eye: amon.gfx.Vec3) {
+    l.time += dt
+    nearest_lit(lit, eye.x, eye.y, eye.z, l.slots.len(), mut l.wanted)
+    for k in 0..l.slots.len() {
+        let stays = if l.slots[k].at is .Some(p) { lamp_wanted(l, lit, p.id) } else { false }
+        if !stays && l.slots[k].level < 0.02 {
+            l.slots[k].at = .None
+            for w in 0..l.wanted.len() {
+                let next = lit[l.wanted[w]]
+                if lamp_taken(l, next.id) { continue }
+                l.slots[k].at = .Some(next)
+                stays = true
+                break
+            }
+        }
+        l.slots[k].level += (if stays { 1.0 } else { 0.0 } - l.slots[k].level) * (1.0 - (-dt / LAMP_FADE).exp())
+    }
+}
+
+pub fn Lamps.draw(l: Lamps, mut r: amon.gfx.Renderer, fx: EffectLook) needs { amon.web.Gl } {
+    for s in l.slots {
+        let .Some(at) = s.at else { continue }
+        let .Some(look) = lamp_of(at.piece) else { continue }
+        let phase = at.id.to_f64()
+        let beat = 1.0 + (if look.flame > 0.3 { 0.13 } else { 0.03 }) * ((l.time * 11.0 + phase).sin() + (l.time * 17.3 + phase * 2.1).sin())
+        let color = amon.gfx.color(look.color)
+        r.point_light(amon.gfx.PointLight {
+            position: amon.gfx.vec3(at.x + look.z * at.yaw.sin(), at.y + look.y, at.z + look.z * at.yaw.cos())
+            color: color.scale(look.power * s.level * beat), distance: look.reach
+        })
+        if look.flame > 0.0 && s.level > 0.02 {
+            fx.sprite(mut r, fx.glow, amon.gfx.vec3(at.x, at.y + look.y * 0.75, at.z), look.flame * 0.7, look.flame * beat, color, 0.8 * s.level)
+        }
+    }
+}

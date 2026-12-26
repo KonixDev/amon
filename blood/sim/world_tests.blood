@@ -1,0 +1,75 @@
+/// La simulación sobre el mundo generado: el último caso de `shared/test/sim-player.test.ts`.
+namespace amon.sim
+
+/// Un sector generado, con sus choques.
+priv struct RealSector { key: u32, heights: Vec<f32>, colliders: Vec<Collider> }
+
+/// Mundo de 2048 m que genera cada sector la primera vez que se lo pisa.
+priv struct RealWorld { world: amon.worldgen.World, sectors: Vec<RealSector> = [] }
+
+/// `v` en metros → índice de sector.
+priv fn sector_index(v: f64) -> u32 { ((v + 1024.0) / 64.0).floor().maximum(0.0).minimum(31.0).to_u32() }
+
+priv fn real_sector(mut w: RealWorld, x: f64, z: f64) -> u64 {
+    let sx = sector_index(x)
+    let sz = sector_index(z)
+    let key = sz * 32 + sx
+    for i in 0..w.sectors.len() { if w.sectors[i].key == key { return i } }
+    let data = amon.worldgen.generate_sector(w.world, sx, sz)
+    let colliders: Vec<Collider> = []
+    for i in 0..data.props.kind.len() {
+        if prop_collider_at(data.props, i, (key << 10) | i.to_u32()) is .Some(c) { colliders.push(c) }
+    }
+    w.sectors.push(RealSector { key, heights: data.heights.clone(), colliders })
+    w.sectors.len() - 1
+}
+
+impl CollisionWorld for RealWorld {
+    fn size(_w: RealWorld) -> f64 { 2048.0 }
+    fn ground(mut w: RealWorld, x: f64, z: f64) -> Option<f64> {
+        let i = real_sector(mut w, x, z)
+        .Some(amon.worldgen.ground_from_heights(w.sectors[i].heights, x + 1024.0 - sector_index(x).to_f64() * 64.0, z + 1024.0 - sector_index(z).to_f64() * 64.0))
+    }
+    fn water(mut w: RealWorld, x: f64, z: f64) -> Option<f64> { amon.worldgen.water_level_at(w.world, x, z) }
+    fn colliders(mut w: RealWorld, min_x: f64, min_z: f64, max_x: f64, max_z: f64, mut out: Vec<Collider>) {
+        let z = min_z - 8.0
+        while z < max_z + 72.0 {
+            let x = min_x - 8.0
+            while x < max_x + 72.0 {
+                let i = real_sector(mut w, x, z)
+                for c in w.sectors[i].colliders { out.push(c) }
+                x += 64.0
+            }
+            z += 64.0
+        }
+    }
+}
+
+test "un minuto corriendo por la costa del mundo de verdad: nunca bajo tierra ni adentro de una roca" {
+    let w = RealWorld { world: amon.worldgen.create_world(amon.worldgen.WorldParams { seed: 7, size: 2048 }) }
+    let k = Scratch {}
+    let travelled: f64 = 0.0
+    for n in 0..6 {
+        let spawn = amon.worldgen.find_spawn(w.world, n.to_u32())
+        let s = test_standing(mut w, mut k, spawn.x, spawn.z)
+        let random = TestRandom { state: n.to_u32() + 1 }
+        let yaw = spawn.yaw
+        for i in 0..300 {
+            if i % 30 == 0 { yaw += ((random.next() % 100).to_f64() - 50.0) / 60.0 }
+            let x = s.x
+            let z = s.z
+            let buttons = FORWARD | RUN
+            if random.next() % 20 == 0 { buttons |= JUMP }
+            test_walk(mut w, mut k, mut s, buttons, yaw, 1)
+            travelled += (s.x - x).hypot(s.z - z)
+            assert s.y > (w.ground(s.x, s.z) ?? 0.0) - 0.001
+            let here = real_sector(mut w, s.x, s.z)
+            for c in w.sectors[here].colliders {
+                if s.y + 0.45 >= c.y + c.height { continue }
+                assert (s.x - c.x).hypot(s.z - c.z) > c.radius + 0.35 - 0.02
+            }
+        }
+    }
+    // 60 s a 5,8 m/s son 348 m: que los choques no lo dejen clavado.
+    assert travelled > 200.0
+}

@@ -1,0 +1,200 @@
+/// Conexión con el servidor: saludo, latido, reconexión y cuenta de bytes. No sabe nada del juego ni toca el puente: lo
+/// que hay que hacer queda en `out` y la hora de despertarla, en `next_wake`. Espejo de `client/src/net/connection.ts`.
+namespace amon.client
+
+pub struct Credentials { pub name: str = "", pub password: str = "", pub token: Vec<u8> = [] }
+
+/// Lo que hay que pedirle al puente.
+@derive(Eq)
+pub enum SocketOrder {
+    Open { id: u32, url: str }
+    Send { id: u32, data: Vec<u8> }
+    Close { id: u32 }
+}
+
+@derive(Eq)
+pub enum NetEvent {
+    /// Todo menos `Pong` y `Reject`. `Welcome` llega también en cada reconexión.
+    Message { message: amon.protocol.ServerMessage }
+    /// El servidor no nos quiere: no se reintenta.
+    Rejected { code: u8, detail: str }
+    /// Se cortó; empieza en 1.
+    Retrying { attempt: u32 }
+    /// Nunca se llegó a entrar.
+    Failed
+}
+
+const HELLO_TIMEOUT_MS: f64 = 8000.0
+/// Sin una sola palabra del servidor en este tiempo, se da por cortado.
+const SILENCE_MS: f64 = 10_000.0
+const PING_FAST_MS: f64 = 200.0
+const PING_MS: f64 = 1000.0
+const FAST_PINGS: u32 = 6
+const BACKOFF_MS: [f64; 5] = [500.0, 1000.0, 2000.0, 4000.0, 5000.0]
+
+pub struct Connection {
+    pub clock: ServerClock = ServerClock {}
+    pub received: f64 = 0.0
+    pub sent: f64 = 0.0
+    pub out: Vec<SocketOrder> = []
+    priv url: str = ""
+    priv credentials: Credentials = Credentials {}
+    /// Número del enchufe en uso; lo que llega de otro no cuenta. 0 = ninguno.
+    priv socket: u32 = 0
+    priv last_socket: u32 = 0
+    priv open: bool = false
+    priv joined: bool = false
+    priv ever_joined: bool = false
+    priv attempt: u32 = 0
+    priv closed: bool = true
+    priv pings: u32 = 0
+    priv heard: f64 = 0.0
+    /// Hasta cuándo se espera el `Welcome`, cuándo se vuelve a intentar y cuándo va el próximo latido.
+    priv hello_by: Option<f64> = .None
+    priv retry_at: Option<f64> = .None
+    priv beat_at: Option<f64> = .None
+}
+
+/// `after` = último número de enchufe usado: el puente no puede confundir uno viejo con uno nuevo.
+pub fn Connection.new(url: str, move credentials: Credentials, after: u32) -> Connection {
+    Connection { url: url.clone(), credentials, last_socket: after, closed: false }
+}
+
+pub fn Connection.online(c: Connection) -> bool { c.joined }
+pub fn Connection.last_id(c: Connection) -> u32 { c.last_socket }
+
+pub fn Connection.connect(mut c: Connection, now: f64) {
+    c.last_socket = c.last_socket.wrapping_add(1)
+    if c.last_socket == 0 { c.last_socket = 1 }
+    c.socket = c.last_socket
+    c.open = false
+    c.out.push(.Open { id: c.socket, url: c.url.clone() })
+    c.hello_by = .Some(now + HELLO_TIMEOUT_MS)
+    c.retry_at = .None
+}
+
+pub fn Connection.opened(mut c: Connection, id: u32) {
+    if id != c.socket || id == 0 { return }
+    c.open = true
+    let hello: amon.protocol.ClientMessage = .Hello {
+        protocol: amon.config.PROTOCOL_VERSION, worldgen: amon.config.WORLDGEN_VERSION, name: c.credentials.name.clone(),
+        token: c.credentials.token.clone(), password: c.credentials.password.clone(),
+    }
+    let _ = c.write(hello)
+}
+
+/// `false` si no hay conexión: el mensaje se pierde, no se guarda para después.
+pub fn Connection.send(mut c: Connection, m: amon.protocol.ClientMessage) -> bool { c.joined && c.write(m) }
+
+pub fn Connection.close(mut c: Connection) {
+    c.closed = true
+    c.stop()
+    c.hang_up()
+}
+
+priv fn Connection.write(mut c: Connection, m: amon.protocol.ClientMessage) -> bool {
+    if c.socket == 0 || !c.open { return false }
+    let bytes = std.bytes.Bytes.new()
+    if !amon.protocol.encode_client(m, mut bytes) { return false }
+    c.sent += bytes.len().to_f64()
+    c.out.push(.Send { id: c.socket, data: std.bytes.Bytes.into_vec(move bytes) })
+    true
+}
+
+/// Llegó un mensaje. Lo que no se entiende no cuenta.
+pub fn Connection.arrived(mut c: Connection, id: u32, data: [u8], now: f64) -> Option<NetEvent> {
+    if id != c.socket || id == 0 { return .None }
+    c.received += data.len().to_f64()
+    c.heard = now
+    let .Some(message) = amon.protocol.decode_server(data) else { return .None }
+    match message {
+        .Pong { client_time, time } => {
+            c.clock.pong(client_time, time, now)
+            return .None
+        }
+        .Reject { code, detail } => {
+            let why = detail.clone()
+            c.close()
+            return .Some(.Rejected { code, detail: why })
+        }
+        .Welcome { protocol, worldgen, time, .. } => {
+            if protocol != amon.config.PROTOCOL_VERSION || worldgen != amon.config.WORLDGEN_VERSION {
+                c.close()
+                return .Some(.Rejected { code: amon.protocol.RejectCode.VERSION, detail: "" })
+            }
+            c.hello_by = .None
+            c.joined = true
+            c.ever_joined = true
+            c.attempt = 0
+            c.pings = 0
+            c.clock.seed(time.to_f64(), now)
+            c.beat_at = .Some(now)
+        }
+        _ => {}
+    }
+    if !c.joined { return .None }
+    .Some(.Message { message })
+}
+
+/// El puente avisa que el enchufe se cerró.
+pub fn Connection.dropped(mut c: Connection, id: u32, now: f64) -> Option<NetEvent> {
+    if id != c.socket || id == 0 { return .None }
+    c.lost(now)
+}
+
+/// Lo que pasa solo con el tiempo.
+pub fn Connection.update(mut c: Connection, now: f64) -> Option<NetEvent> {
+    if c.closed { return .None }
+    if c.retry_at is .Some(at) && now >= at {
+        c.connect(now)
+        return .None
+    }
+    if c.hello_by is .Some(at) && now >= at && !c.joined {
+        c.hang_up()
+        return c.lost(now)
+    }
+    if c.joined && c.beat_at is .Some(at) && now >= at {
+        if now - c.heard > SILENCE_MS {
+            c.hang_up()
+            return c.lost(now)
+        }
+        let _ = c.write(.Ping { client_time: now })
+        c.pings = c.pings.saturating_add(1)
+        c.beat_at = .Some(now + (if c.pings < FAST_PINGS { PING_FAST_MS } else { PING_MS }))
+    }
+    .None
+}
+
+/// Cuándo hay que volver a llamar a `update`.
+pub fn Connection.next_wake(c: Connection) -> Option<f64> {
+    if c.closed { return .None }
+    if c.retry_at.is_some() { return c.retry_at }
+    if c.joined { c.beat_at } else { c.hello_by }
+}
+
+priv fn Connection.hang_up(mut c: Connection) {
+    if c.socket != 0 { c.out.push(.Close { id: c.socket }) }
+    c.socket = 0
+    c.open = false
+}
+
+priv fn Connection.stop(mut c: Connection) {
+    c.joined = false
+    c.hello_by = .None
+    c.retry_at = .None
+    c.beat_at = .None
+}
+
+priv fn Connection.lost(mut c: Connection, now: f64) -> Option<NetEvent> {
+    if c.closed { return .None }
+    c.stop()
+    c.socket = 0
+    c.open = false
+    if !c.ever_joined {
+        c.closed = true
+        return .Some(.Failed)
+    }
+    c.attempt = c.attempt.saturating_add(1)
+    c.retry_at = .Some(now + BACKOFF_MS[std.num.min(c.attempt, 5) - 1])
+    .Some(.Retrying { attempt: c.attempt })
+}

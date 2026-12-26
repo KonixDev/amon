@@ -1,0 +1,74 @@
+/// Mechas de explosivos puestos: luz que titila y pitido que se acelera según `ExplosiveDef.fuse_ms`. Espejo de
+/// `client/src/game/fuses.ts`.
+namespace amon.client
+
+const STEADY_INTERVAL_MS: f64 = 500.0
+const START_INTERVAL_MS: f64 = 700.0
+const END_INTERVAL_MS: f64 = 90.0
+
+/// Cadencia del pitido y del destello según cuánto pasó de la mecha (0 → 1).
+pub fn fuse_interval_ms(progress: f64) -> f64 {
+    let left = 1.0 - std.f64.min(std.f64.max(progress, 0.0), 1.0)
+    whole_of(END_INTERVAL_MS + (START_INTERVAL_MS - END_INTERVAL_MS) * left.pow(1.5))
+}
+
+priv fn steady_lit(now: f64) -> bool { (std.f64.max(now, 0.0) / (STEADY_INTERVAL_MS / 2.0)).floor().to_u64() % 2 == 0 }
+
+@derive(Copy)
+priv struct Fuse {
+    id: u32
+    piece: u8
+    pos: amon.protocol.Vec3
+    yaw: f64
+    fuse_ms: f64
+    /// Nada si el explosivo ya estaba puesto al entrar: titila parejo.
+    started_at: Option<f64>
+    last_beep: f64
+    next_beep: f64
+}
+
+/// Todos los explosivos vivos que se ven.
+pub struct FuseTracker { priv fuses: Vec<Fuse> = [] }
+
+pub fn FuseTracker.len(t: FuseTracker) -> u64 { t.fuses.len() }
+
+/// Cuándo se puso, si se lo vio poner.
+pub fn FuseTracker.started(t: FuseTracker, id: u32) -> Option<f64> {
+    for fuse in t.fuses { if fuse.id == id { return fuse.started_at } }
+    .None
+}
+
+pub fn FuseTracker.add(mut t: FuseTracker, id: u32, piece: u8, pos: amon.protocol.Vec3, yaw: f64, now: f64, known_start: bool) {
+    let .Some(def) = amon.game.explosive_def(piece) else { return }
+    t.remove(id)
+    t.fuses.push(Fuse {
+        id, piece, pos, yaw, fuse_ms: def.fuse_ms, started_at: if known_start { .Some(now) } else { .None }, last_beep: now,
+        next_beep: now + (if known_start { START_INTERVAL_MS } else { STEADY_INTERVAL_MS }),
+    })
+}
+
+pub fn FuseTracker.remove(mut t: FuseTracker, id: u32) { t.fuses.retain { fuse => fuse.id != id } }
+pub fn FuseTracker.clear(mut t: FuseTracker) { t.fuses.clear() }
+
+/// Avanza las mechas: deja en `beeps` dónde suena un pitido y en `lights`, las luces de este cuadro.
+pub fn FuseTracker.step(mut t: FuseTracker, now: f64, mut beeps: Vec<amon.protocol.Vec3>, mut lights: Vec<amon.entities.FuseLight>) {
+    beeps.clear()
+    lights.clear()
+    for i in 0..t.fuses.len() {
+        let fuse = t.fuses[i]
+        let interval = STEADY_INTERVAL_MS
+        if fuse.started_at is .Some(at) { interval = fuse_interval_ms(if fuse.fuse_ms > 0.0 { (now - at) / fuse.fuse_ms } else { 1.0 }) }
+        if now >= fuse.next_beep {
+            fuse.last_beep = now
+            fuse.next_beep = now + interval
+            t.fuses[i] = fuse
+            beeps.push(fuse.pos)
+        }
+        let lit = if fuse.started_at.is_none() { steady_lit(now) } else { now - fuse.last_beep < std.f64.min(90.0, interval * 0.45) }
+        let def = amon.game.piece_def(fuse.piece)
+        let out = def.hz * 2.0 + 0.04
+        lights.push(amon.entities.FuseLight {
+            x: fuse.pos.x - fuse.yaw.sin() * out, y: fuse.pos.y + def.center_y + 0.03, z: fuse.pos.z - fuse.yaw.cos() * out, lit,
+        })
+    }
+}

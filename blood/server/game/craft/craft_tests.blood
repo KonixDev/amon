@@ -1,0 +1,743 @@
+/// Casos de `server/test/{crafting,containers,sites}.test.ts` con el `Core` armado a mano, sin red ni guardado.
+namespace amon.server
+
+const CT_TICK: f64 = 33.333333333333336
+
+/// Mundo de semilla 7.
+priv fn ct_core() -> Core {
+    let world = amon.worldgen.create_world(amon.worldgen.WorldParams { seed: 7, size: 2048 })
+    let g = Core.new(move world, Rules { max_players: 50, pvp: true, gather_rate: 1.0, test_kit: true, upkeep: true }, 1)
+    g.random.fixed = Vec.filled(4000, 0.5)
+    g
+}
+
+/// Carga solo los sectores que toca un cuadro de 5 m alrededor.
+priv fn ct_load(mut g: Core, x: f64, z: f64) {
+    for dx in [-5.0f64, 5.0] { for dz in [-5.0f64, 5.0] { g.terrain.want_point(x + dx, z + dz) } }
+    while g.terrain.pending() > 0 { g.terrain.pump(1000.0) }
+}
+
+/// Lo pone parado a `dx`, `dz` del centro del llano.
+priv fn ct_place(mut g: Core, player: u32, dx: f64, dz: f64) {
+    let at = test_flat(g.terrain.world)
+    ct_load(mut g, at.x + dx, at.z + dz)
+    let y = g.terrain.ground(at.x + dx, at.z + dz) ?? { assert false; 0.0 }
+    let i = g.players.at(player) ?? { assert false; 0 }
+    g.players.rows[i].state = amon.sim.PlayerState { x: at.x + dx, y, z: at.z + dz, grounded: true }
+    g.entity_grid.place(player, at.x + dx, at.z + dz)
+}
+
+/// Un jugador puesto a mano, con el equipo de prueba. Su conexión es `id + 100`.
+priv fn ct_join(mut g: Core, name: str, dx: f64, dz: f64) -> u32 {
+    let id = g.new_id()
+    g.players.put(id, Player {
+        id, identity: "id-$name", name: name.clone(), conn: id + 100, state: amon.sim.PlayerState { x: 0.0, y: 0.0, z: 0.0 },
+        inventory: amon.game.create_starter_inventory(true), fire: amon.game.FireState { slot: 0, item: 0, ready_at: 0.0 },
+    })
+    ct_place(mut g, id, dx, dz)
+    id
+}
+
+priv fn ct_add(mut g: Core, kind: u8, dx: f64, dy: f64, dz: f64, owner: u32, state: u8, items: Vec<amon.game.Cost>) -> u32 {
+    let at = test_flat(g.terrain.world)
+    ct_load(mut g, at.x + dx, at.z + dz)
+    let y = g.terrain.ground(at.x + dx, at.z + dz) ?? { assert false; 0.0 }
+    let id = g.new_id()
+    let slots = amon.game.create_inventory(amon.game.container_slots(kind))
+    assert amon.game.add_all(mut slots, items).is_empty()
+    let piece = amon.protocol.BuildPiece { id, piece: kind, tier: amon.protocol.Tier.WOOD, pos: amon.protocol.Vec3 { x: at.x + dx, y: y + dy, z: at.z + dz }, yaw: 0.0, hp: 100, owner, state }
+    g.add_piece(SavedPiece { piece, placed_at: g.world_ms, items: if slots.is_empty() { .None } else { .Some(slots) }, extra: PieceExtra {} })
+    id
+}
+priv fn ct_spawn(mut g: Core, kind: u8, dx: f64, dz: f64, items: Vec<amon.game.Cost>) -> u32 { ct_add(mut g, kind, dx, 0.0, dz, 0, 0, items) }
+
+/// Lo que corre el servidor en cada paso, de lo que hay en esta carpeta.
+priv fn ct_run(mut g: Core, ms: f64) {
+    let steps = (ms / CT_TICK + 0.5).floor().to_u64()
+    for s in 0..steps {
+        g.time += CT_TICK
+        g.world_ms += CT_TICK
+        for i in 0..g.players.rows.len() {
+            let id = g.players.rows[i].id
+            step_crafting(mut g, id, CT_TICK)
+            close_if_far(mut g, id)
+        }
+        step_machines(mut g)
+        if s % 30 == 29 { refill_crates(mut g) }
+    }
+}
+
+priv fn ct_player(g: Core, player: u32) -> Player {
+    let i = g.players.at(player) ?? { assert false; 0 }
+    g.players.rows[i].clone()
+}
+priv fn ct_items(g: Core, piece: u32) -> Vec<amon.protocol.InventorySlot> {
+    let j = g.pieces.at(piece) ?? { assert false; 0 }
+    g.pieces.rows[j].items.clone() ?? []
+}
+priv fn ct_state(g: Core, piece: u32) -> u8 { if g.pieces.at(piece) is .Some(j) { g.pieces.rows[j].piece.state } else { 255 } }
+priv fn ct_in(g: Core, piece: u32, item: u8) -> u32 { amon.game.count_item(ct_items(g, piece), item) }
+priv fn ct_has(g: Core, player: u32, item: u8) -> u32 { amon.game.count_item(ct_player(g, player).inventory, item) }
+priv fn ct_set_inventory(mut g: Core, player: u32, inventory: Vec<amon.protocol.InventorySlot>) {
+    if g.players.at(player) is .Some(i) { g.players.rows[i].inventory = inventory.clone() }
+}
+/// Treinta casillas de piedras de mano: no entra nada más.
+priv fn ct_full() -> Vec<amon.protocol.InventorySlot> { Vec.filled(30, amon.protocol.InventorySlot { item: amon.protocol.ItemId.ROCK, count: 1 }) }
+
+/// ¿Quedó marcado ese aviso? Lo desmarca.
+priv fn ct_told(mut g: Core, player: u32, bit: u8) -> bool {
+    let i = g.players.at(player) ?? { assert false; 0 }
+    let told = (g.players.rows[i].stale & bit) != 0
+    g.players.rows[i].stale = g.players.rows[i].stale & (255 ^ bit)
+    told
+}
+
+/// Lo que se le mandó al jugador, y vacía lo pendiente de todos.
+priv fn ct_inbox(mut g: Core, player: u32) -> Vec<amon.protocol.ServerMessage> {
+    let out: Vec<amon.protocol.ServerMessage> = []
+    let bytes = g.out.bytes.view_of()
+    for s in g.out.sends {
+        if s.conn != player + 100 { continue }
+        let .Some(m) = amon.protocol.decode_server(bytes[s.start..s.end]) else { assert false; continue }
+        out.push(m)
+    }
+    g.out.clear()
+    out
+}
+priv fn ct_closed(mut g: Core, player: u32) -> u64 {
+    let n: u64 = 0
+    for m in ct_inbox(mut g, player) { if m == amon.protocol.ServerMessage.ContainerClosed { n += 1 } }
+    n
+}
+
+priv fn ct_cost(item: u8, count: u32) -> amon.game.Cost { amon.game.Cost { item, count } }
+priv fn ct_use(mut g: Core, player: u32, piece: u32, action: u8) -> u8 { use_piece(mut g, player, piece, action, "") }
+priv fn ct_move(mut g: Core, player: u32, from_side: u8, from: u8, to_side: u8, to: u8, count: u32) -> u8 {
+    transfer_item(mut g, player, amon.game.TransferRequest { from_side, from, to_side, to, count })
+}
+
+const CT_OK: u8 = amon.protocol.ActionCode.OK
+const CT_INVALID: u8 = amon.protocol.ActionCode.INVALID
+const CT_OPEN: u8 = amon.protocol.UseAction.OPEN
+const CT_TOGGLE: u8 = amon.protocol.UseAction.TOGGLE
+const CT_PICK_UP: u8 = amon.protocol.UseAction.PICK_UP
+const CT_OWN: u8 = amon.protocol.Side.OWN
+const CT_BOX: u8 = amon.protocol.Side.CONTAINER
+
+test "fabricar: se paga al encolar, sale a su hora y se avisa solo cuando cambia" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    assert craft(mut g, a, amon.protocol.ItemId.ARROW, 2) == CT_OK
+    assert ct_has(g, a, amon.protocol.ItemId.WOOD) == 950 && ct_has(g, a, amon.protocol.ItemId.ARROW) == 19
+    assert ct_told(mut g, a, Notice.CRAFT_QUEUE) && ct_told(mut g, a, Notice.INVENTORY)
+    ct_run(mut g, 2900.0)
+    assert !ct_told(mut g, a, Notice.CRAFT_QUEUE)
+    ct_run(mut g, 200.0)
+    assert ct_told(mut g, a, Notice.CRAFT_QUEUE) && ct_has(g, a, amon.protocol.ItemId.ARROW) == 21
+    ct_run(mut g, 3000.0)
+    assert ct_told(mut g, a, Notice.CRAFT_QUEUE) && ct_has(g, a, amon.protocol.ItemId.ARROW) == 23
+    assert ct_player(g, a).craft.is_empty()
+    ct_run(mut g, 3000.0)
+    assert !ct_told(mut g, a, Notice.CRAFT_QUEUE)
+}
+
+test "fabricar: cancelar devuelve lo que no salió" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    assert craft(mut g, a, amon.protocol.ItemId.BANDAGE, 5) == CT_OK
+    ct_run(mut g, 4100.0)
+    assert cancel_craft_job(mut g, a, 0) == CT_OK
+    assert cancel_craft_job(mut g, a, 0) == CT_INVALID && cancel_craft_job(mut g, a, 255) == CT_INVALID
+    assert ct_has(g, a, amon.protocol.ItemId.CLOTH) == 195 && ct_has(g, a, amon.protocol.ItemId.BANDAGE) == 3
+}
+
+test "fabricar: hasta ocho trabajos y solo recetas que se saben" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    for _ in 0..8 { assert craft(mut g, a, amon.protocol.ItemId.BANDAGE, 1) == CT_OK }
+    assert craft(mut g, a, amon.protocol.ItemId.BANDAGE, 1) == amon.protocol.ActionCode.QUEUE_FULL
+    assert craft(mut g, a, amon.protocol.ItemId.WOOD, 1) == CT_INVALID && craft(mut g, a, 255, 1) == CT_INVALID
+    assert craft(mut g, a, amon.protocol.ItemId.SMG, 1) == amon.protocol.ActionCode.NOT_LEARNED
+    assert craft(mut g, a, amon.protocol.ItemId.BANDAGE, 0) == CT_INVALID && craft(mut g, a, amon.protocol.ItemId.BANDAGE, 21) == CT_INVALID
+    assert craft(mut g, 999, amon.protocol.ItemId.BANDAGE, 1) == CT_INVALID
+}
+
+test "fabricar: la mesa cuenta cerca y sin una pared en el medio" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let needs = amon.protocol.ActionCode.NEEDS_WORKBENCH
+    assert craft(mut g, a, amon.protocol.ItemId.LANTERN, 1) == needs
+    ct_spawn(mut g, amon.protocol.PieceKind.WORKBENCH1, 0.0, -6.0, [])
+    assert craft(mut g, a, amon.protocol.ItemId.LANTERN, 1) == needs
+    ct_spawn(mut g, amon.protocol.PieceKind.WORKBENCH1, 0.0, 3.0, [])
+    assert craft(mut g, a, amon.protocol.ItemId.LANTERN, 1) == CT_OK
+    ct_spawn(mut g, amon.protocol.PieceKind.WALL, 0.0, 1.5, [])
+    assert craft(mut g, a, amon.protocol.ItemId.LANTERN, 1) == needs
+}
+
+test "aprender gasta chatarra junto a la mesa, una sola vez" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let machete = amon.protocol.ItemId.MACHETE
+    assert learn_recipe(mut g, a, machete) == amon.protocol.ActionCode.NEEDS_WORKBENCH
+    ct_spawn(mut g, amon.protocol.PieceKind.WORKBENCH1, 0.0, -2.0, [])
+    assert learn_recipe(mut g, a, machete) == CT_OK && ct_told(mut g, a, Notice.BLUEPRINTS)
+    assert ct_player(g, a).learned == [machete] && ct_has(g, a, amon.protocol.ItemId.SCRAP) == 470
+    assert learn_recipe(mut g, a, machete) == CT_INVALID && !ct_told(mut g, a, Notice.BLUEPRINTS)
+    assert learn_recipe(mut g, a, amon.protocol.ItemId.SMG) == amon.protocol.ActionCode.NEEDS_WORKBENCH
+    assert craft(mut g, a, machete, 1) == CT_OK
+}
+
+test "lo que no entra va a una bolsa a los pies, siempre la misma" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    assert craft(mut g, a, amon.protocol.ItemId.ARROW, 3) == CT_OK
+    ct_set_inventory(mut g, a, ct_full())
+    ct_run(mut g, 9500.0)
+    assert g.bags.rows.len() == 1
+    assert amon.game.count_item(g.bags.rows[0].bag.inventory, amon.protocol.ItemId.ARROW) == 6
+}
+
+test "irse con cola: lo pagado vuelve al inventario y lo que no entra, a una bolsa" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let b = ct_join(mut g, "Beto", 5.0, 0.0)
+    for id in [a, b] { assert craft(mut g, id, amon.protocol.ItemId.BOW, 1) == CT_OK }
+    ct_set_inventory(mut g, b, ct_full())
+    cancel_queue(mut g, a)
+    cancel_queue(mut g, b)
+    assert ct_has(g, a, amon.protocol.ItemId.WOOD) == 1000 && ct_has(g, a, amon.protocol.ItemId.CLOTH) == 200
+    assert ct_player(g, a).craft.is_empty() && ct_player(g, b).craft.is_empty()
+    assert g.bags.rows.len() == 1
+    let left = g.bags.rows[0].bag.inventory.clone()
+    assert amon.game.count_item(left, amon.protocol.ItemId.WOOD) == 200 && amon.game.count_item(left, amon.protocol.ItemId.CLOTH) == 30
+}
+
+test "tirar: junta en la misma bolsa con sus balas; lejos, otra" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    assert drop_item(mut g, a, 4, 1) == CT_OK && drop_item(mut g, a, 8, 300) == CT_OK && drop_item(mut g, a, 8, 300) == CT_OK
+    assert g.bags.rows.len() == 1
+    let inside = g.bags.rows[0].bag.inventory.clone()
+    assert inside[0] == amon.protocol.InventorySlot { item: amon.protocol.ItemId.PISTOL_9MM, count: 1, extra: 12 }
+    assert inside[1] == amon.protocol.InventorySlot { item: amon.protocol.ItemId.WOOD, count: 600 }
+    ct_place(mut g, a, 4.0, 0.0)
+    assert drop_item(mut g, a, 8, 1) == CT_OK && g.bags.rows.len() == 2
+}
+
+test "tirar de más, de una casilla vacía o cero: no cambia nada" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let before = ct_player(g, a).inventory
+    assert drop_item(mut g, a, 8, 1001) == CT_INVALID && drop_item(mut g, a, 25, 1) == CT_INVALID && drop_item(mut g, a, 8, 0) == CT_INVALID
+    assert drop_item(mut g, a, 255, 1) == CT_INVALID && drop_item(mut g, a, 8, 4000000000) == CT_INVALID
+    assert ct_player(g, a).inventory == before && g.bags.rows.is_empty()
+}
+
+test "tirar: no se junta con la bolsa de otro, y a las treinta se borra la más vieja" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let b = ct_join(mut g, "Beto", 0.8, 0.0)
+    assert drop_item(mut g, a, 8, 1) == CT_OK && drop_item(mut g, b, 8, 1) == CT_OK
+    assert g.bags.rows.len() == 2
+    let first = g.bags.rows[0].bag.id
+    for k in 1..31 {
+        ct_place(mut g, a, (k % 6).to_f64() * 3.0, (k / 6).to_f64() * 3.0)
+        assert drop_item(mut g, a, 8, 1) == CT_OK
+    }
+    assert g.bags.rows.len() == 31 && g.bags.at(first).is_none() && g.dirty_bags.removed.contains(first)
+}
+
+test "levantar: solo quien la puso, vacía y a mano" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let b = ct_join(mut g, "Beto", 1.0, 0.0)
+    let box = ct_add(mut g, amon.protocol.PieceKind.SMALL_BOX, 0.0, 0.0, -2.0, a, 0, [ct_cost(amon.protocol.ItemId.WOOD, 5)])
+    assert ct_use(mut g, b, box, CT_PICK_UP) == amon.protocol.ActionCode.NOT_AUTHORIZED
+    assert ct_use(mut g, a, box, CT_PICK_UP) == amon.protocol.ActionCode.NOT_EMPTY
+    if g.pieces.at(box) is .Some(j) { g.pieces.rows[j].items = .Some(amon.game.create_inventory(12)) }
+    ct_place(mut g, a, 0.0, 3.0)
+    assert ct_use(mut g, a, box, CT_PICK_UP) == amon.protocol.ActionCode.TOO_FAR
+    ct_place(mut g, a, 0.0, 0.0)
+    let inventory = ct_player(g, a).inventory
+    ct_set_inventory(mut g, a, ct_full())
+    assert ct_use(mut g, a, box, CT_PICK_UP) == amon.protocol.ActionCode.NO_SPACE
+    ct_set_inventory(mut g, a, inventory)
+    assert ct_use(mut g, a, box, CT_PICK_UP) == CT_OK
+    assert g.pieces.at(box).is_none() && ct_has(g, a, amon.protocol.ItemId.SMALL_BOX) == 1 && g.bags.rows.is_empty()
+    assert ct_use(mut g, a, box, CT_PICK_UP) == CT_INVALID
+    // Con cerradura vuelven las dos cosas.
+    let locked = ct_add(mut g, amon.protocol.PieceKind.SMALL_BOX, 0.0, 0.0, -2.0, a, amon.protocol.PieceState.HAS_LOCK, [])
+    assert ct_use(mut g, a, locked, CT_PICK_UP) == CT_OK && ct_has(g, a, amon.protocol.ItemId.CODE_LOCK) == 1
+}
+
+test "lo que cae con cosas adentro deja una bolsa en el piso, con todo" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 2.0)
+    let base = ct_spawn(mut g, amon.protocol.PieceKind.FOUNDATION, 0.0, 0.0, [])
+    let low = ct_add(mut g, amon.protocol.PieceKind.LARGE_BOX, 0.0, 0.3, 0.0, 0, 0, [ct_cost(amon.protocol.ItemId.WOOD, 1500)])
+    let high = ct_add(mut g, amon.protocol.PieceKind.SMALL_BOX, 0.0, 1.1, 0.0, 0, 0, [ct_cost(amon.protocol.ItemId.SCRAP, 7)])
+    assert ct_use(mut g, a, low, CT_OPEN) == CT_OK
+    let _ = ct_inbox(mut g, a)
+    g.remove_piece(base)
+    assert g.pieces.at(base).is_none() && g.pieces.at(low).is_none() && g.pieces.at(high).is_none()
+    assert ct_closed(mut g, a) == 1 && ct_player(g, a).open == 0
+    let wood: u32 = 0
+    let scrap: u32 = 0
+    assert g.bags.rows.len() == 2
+    for k in 0..2 {
+        let bag = g.bags.rows[k].bag.clone()
+        wood += amon.game.count_item(bag.inventory, amon.protocol.ItemId.WOOD)
+        scrap += amon.game.count_item(bag.inventory, amon.protocol.ItemId.SCRAP)
+        assert (bag.y - (g.terrain.ground(bag.x, bag.z) ?? 0.0)).abs() < 0.001
+    }
+    assert wood == 1500 && scrap == 7
+}
+
+test "contenedores: dos la tienen abierta y ven cada cambio; el que está lejos, no" {
+    let g = ct_core()
+    let box = ct_spawn(mut g, amon.protocol.PieceKind.SMALL_BOX, 0.0, -2.0, [ct_cost(amon.protocol.ItemId.WOOD, 100)])
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let b = ct_join(mut g, "Beto", 1.0, 0.0)
+    let far = ct_join(mut g, "Lejos", 0.0, 5.0)
+    assert ct_use(mut g, a, box, CT_OPEN) == CT_OK && ct_use(mut g, b, box, CT_OPEN) == CT_OK
+    assert ct_use(mut g, far, box, CT_OPEN) == amon.protocol.ActionCode.TOO_FAR
+    for id in [a, b] { assert ct_told(mut g, id, Notice.CONTAINER) }
+    assert ct_move(mut g, a, CT_BOX, 0, CT_OWN, amon.protocol.ANY_SLOT, 40) == CT_OK
+    for id in [a, b] {
+        assert ct_told(mut g, id, Notice.CONTAINER)
+        let .Some(.Container { piece_id, piece, on, slots }) = container_message(g, id) else { assert false; return }
+        assert piece_id == box && piece == amon.protocol.PieceKind.SMALL_BOX && !on && slots.len() == 12
+        assert slots[0] == amon.protocol.InventorySlot { item: amon.protocol.ItemId.WOOD, count: 60 }
+    }
+    assert ct_has(g, a, amon.protocol.ItemId.WOOD) == 1040
+    ct_run(mut g, 1000.0)
+    assert !ct_told(mut g, a, Notice.CONTAINER)
+    assert ct_move(mut g, far, CT_BOX, 0, CT_OWN, amon.protocol.ANY_SLOT, 1) == CT_INVALID
+    assert container_message(g, far).is_none() && !ct_told(mut g, far, Notice.CONTAINER)
+}
+
+test "contenedores: con una pared en el medio no abre" {
+    let g = ct_core()
+    let box = ct_spawn(mut g, amon.protocol.PieceKind.SMALL_BOX, 0.0, -2.0, [])
+    ct_spawn(mut g, amon.protocol.PieceKind.WALL, 0.0, -1.0, [])
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    assert ct_use(mut g, a, box, CT_OPEN) == amon.protocol.ActionCode.OBSTRUCTED && ct_player(g, a).open == 0
+}
+
+test "contenedores: se cierra al alejarse y al romperse" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let box = ct_spawn(mut g, amon.protocol.PieceKind.SMALL_BOX, 0.0, -2.0, [ct_cost(amon.protocol.ItemId.WOOD, 1)])
+    assert ct_use(mut g, a, box, CT_OPEN) == CT_OK
+    let _ = ct_inbox(mut g, a)
+    ct_place(mut g, a, 0.0, 1.2)
+    ct_run(mut g, CT_TICK)
+    assert ct_closed(mut g, a) == 0 && ct_player(g, a).open == box
+    ct_place(mut g, a, 0.0, 2.0)
+    assert ct_move(mut g, a, CT_BOX, 0, CT_OWN, 29, 1) == amon.protocol.ActionCode.TOO_FAR
+    ct_run(mut g, CT_TICK)
+    assert ct_closed(mut g, a) == 1 && ct_player(g, a).open == 0
+    ct_place(mut g, a, 0.0, 0.0)
+    assert ct_use(mut g, a, box, CT_OPEN) == CT_OK
+    let _ = ct_inbox(mut g, a)
+    g.remove_piece(box)
+    assert ct_closed(mut g, a) == 1 && ct_player(g, a).open == 0
+}
+
+test "contenedores: dos sacan lo mismo y uno solo se lo lleva" {
+    let g = ct_core()
+    let box = ct_spawn(mut g, amon.protocol.PieceKind.SMALL_BOX, 0.0, -2.0, [ct_cost(amon.protocol.ItemId.SCRAP, 50)])
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let b = ct_join(mut g, "Beto", 1.0, 0.0)
+    for id in [a, b] { assert ct_use(mut g, id, box, CT_OPEN) == CT_OK }
+    assert ct_move(mut g, a, CT_BOX, 0, CT_OWN, 29, 50) == CT_OK && ct_move(mut g, b, CT_BOX, 0, CT_OWN, 29, 50) == CT_INVALID
+    assert ct_has(g, a, amon.protocol.ItemId.SCRAP) == 550 && ct_has(g, b, amon.protocol.ItemId.SCRAP) == 500
+}
+
+test "contenedores: casillas y cantidades fuera de rango no cambian nada" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let box = ct_spawn(mut g, amon.protocol.PieceKind.SMALL_BOX, 0.0, -2.0, [ct_cost(amon.protocol.ItemId.WOOD, 10)])
+    let items = ct_items(g, box)
+    let inventory = ct_player(g, a).inventory
+    assert ct_move(mut g, a, CT_OWN, 8, CT_OWN, 20, 1) == CT_INVALID
+    assert ct_use(mut g, a, box, CT_OPEN) == CT_OK
+    assert ct_move(mut g, a, CT_BOX, 0, CT_OWN, 0, 60000) == CT_INVALID
+    assert ct_move(mut g, a, CT_BOX, 12, CT_OWN, 29, 1) == CT_INVALID
+    assert ct_move(mut g, a, CT_BOX, 0, CT_OWN, 47, 1) == CT_INVALID
+    assert ct_move(mut g, a, CT_OWN, 47, CT_BOX, 1, 1) == CT_INVALID
+    assert ct_move(mut g, a, CT_OWN, 8, CT_BOX, 12, 1) == CT_INVALID
+    assert ct_move(mut g, a, CT_OWN, 8, CT_BOX, 1, 0) == CT_INVALID
+    assert ct_move(mut g, a, 9, 255, 200, 255, 4294967295) == CT_INVALID
+    assert ct_use(mut g, a, 4294967295, CT_OPEN) == CT_INVALID && ct_use(mut g, a, box, CT_TOGGLE) == CT_INVALID
+    assert ct_use(mut g, a, box, 0) == CT_INVALID && ct_use(mut g, a, box, 255) == CT_INVALID
+    assert ct_items(g, box) == items && ct_player(g, a).inventory == inventory
+}
+
+test "la puerta sin cerradura la abre cualquiera" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 1.5)
+    let b = ct_join(mut g, "Beto", 1.0, 1.5)
+    let door = ct_add(mut g, amon.protocol.PieceKind.DOOR, -0.55, 0.0, 0.0, a, 0, [])
+    assert ct_use(mut g, b, door, CT_TOGGLE) == CT_OK && ct_state(g, door) == amon.protocol.PieceState.OPEN
+    assert g.dirty_pieces.changed.contains(door)
+    assert ct_use(mut g, b, door, CT_TOGGLE) == CT_OK && ct_state(g, door) == 0
+}
+
+test "el horno funde una vez cada 2 s y se apaga solo al quedarse sin madera" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let metal = amon.protocol.ItemId.METAL
+    let oven = ct_spawn(mut g, amon.protocol.PieceKind.FURNACE, 0.0, -2.0, [ct_cost(amon.protocol.ItemId.METAL_ORE, 50)])
+    assert ct_use(mut g, a, oven, CT_TOGGLE) == amon.protocol.ActionCode.NO_RESOURCES
+    assert ct_use(mut g, a, oven, CT_OPEN) == CT_OK
+    assert ct_move(mut g, a, CT_OWN, 8, CT_BOX, 5, 10) == CT_OK
+    assert ct_use(mut g, a, oven, CT_TOGGLE) == CT_OK
+    let .Some(.Container { on: lit, .. }) = container_message(g, a) else { assert false; return }
+    assert lit
+    ct_run(mut g, 1900.0)
+    assert ct_in(g, oven, metal) == 0
+    ct_run(mut g, 200.0)
+    assert ct_in(g, oven, metal) == 1
+    ct_run(mut g, 30000.0)
+    assert ct_in(g, oven, amon.protocol.ItemId.WOOD) == 0 && ct_in(g, oven, amon.protocol.ItemId.METAL_ORE) == 40
+    assert ct_in(g, oven, metal) == 10 && ct_in(g, oven, amon.protocol.ItemId.CHARCOAL) == 7
+    assert ct_state(g, oven) == 0 && g.lit.len() == 0
+}
+
+test "prender y apagar rápido no adelanta nada" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let oven = ct_spawn(mut g, amon.protocol.PieceKind.FURNACE, 0.0, -2.0, [ct_cost(amon.protocol.ItemId.METAL_ORE, 50), ct_cost(amon.protocol.ItemId.WOOD, 50)])
+    for _ in 0..20 {
+        assert ct_use(mut g, a, oven, CT_TOGGLE) == CT_OK
+        ct_run(mut g, 1500.0)
+    }
+    assert ct_in(g, oven, amon.protocol.ItemId.METAL) == 0
+}
+
+test "reciclador: cada 5 s una entrada, y a la salida no se le pone nada" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let machine = ct_spawn(mut g, amon.protocol.PieceKind.RECYCLER, 0.0, -2.0, [])
+    let held = ct_player(g, a).inventory
+    held[5] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.SMG, count: 1 }
+    ct_set_inventory(mut g, a, held)
+    assert ct_use(mut g, a, machine, CT_OPEN) == CT_OK
+    assert ct_move(mut g, a, CT_OWN, 5, CT_BOX, 6, 1) == CT_INVALID && ct_move(mut g, a, CT_OWN, 5, CT_BOX, 0, 1) == CT_OK
+    assert ct_use(mut g, a, machine, CT_TOGGLE) == CT_OK
+    ct_run(mut g, 4900.0)
+    assert ct_in(g, machine, amon.protocol.ItemId.METAL) == 0
+    ct_run(mut g, 300.0)
+    let slots = ct_items(g, machine)
+    assert slots[6] == amon.protocol.InventorySlot { item: amon.protocol.ItemId.METAL, count: 150 }
+    assert slots[7] == amon.protocol.InventorySlot { item: amon.protocol.ItemId.SCRAP, count: 60 }
+    ct_run(mut g, 2000.0)
+    assert ct_state(g, machine) == 0
+}
+
+test "el farol prende sin nada y no cuesta pasos" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let lantern = ct_spawn(mut g, amon.protocol.PieceKind.LANTERN, 0.0, -2.0, [])
+    assert ct_use(mut g, a, lantern, CT_TOGGLE) == CT_OK && ct_state(g, lantern) == amon.protocol.PieceState.ON && g.lit.len() == 0
+    assert ct_use(mut g, a, lantern, CT_TOGGLE) == CT_OK && ct_state(g, lantern) == 0
+}
+
+/// ¿Esa caja o reciclador es de un sitio con edificio?
+priv fn ct_housed(g: Core, spot: u32) -> bool {
+    let spots: Vec<amon.sites.Spot> = []
+    g.terrain.sites.placed[(spot / SITE_SPOTS).to_u64()].spots(mut spots)
+    !spots.is_empty()
+}
+
+test "sitios: las mismas cajas y recicladores, en el mismo lugar que en TypeScript" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("golden/casos/sites-extra.txt")?
+        let seen: u64 = 0
+        for c in amon.golden.cases(text, "place_site_pieces") {
+            let one = c.clone()
+            let seed = one.u32()
+            let world = amon.worldgen.create_world(amon.worldgen.WorldParams { seed, size: one.u32() })
+            let g = Core.new(move world, Rules { max_players: 5, pvp: true, gather_rate: 1.0, test_kit: false, upkeep: true }, 1)
+            place_site_pieces(mut g)
+            let count = one.int().to_u64()
+            assert g.pieces.rows.len() == count
+            for k in 0..count {
+                let p = g.pieces.rows[k].clone()
+                let b = p.piece
+                assert p.extra.spot == .Some(one.u32())
+                assert b.piece == one.u8() && b.tier == one.u8() && b.hp.to_u32() == one.u32()
+                let at = amon.protocol.Vec3 { x: one.f64(), y: one.f64(), z: one.f64() }
+                let yaw = one.f64()
+                // Con edificio, las cajas van adentro; TypeScript no lo sabe.
+                if ct_housed(g, p.extra.spot ?? 0) { continue }
+                assert b.pos == at && b.yaw == yaw
+                assert b.owner == 0 && b.state == 0 && g.dirty_pieces.changed.contains(b.id)
+                assert amon.game.is_empty(p.items ?? []) == (b.piece == amon.protocol.PieceKind.RECYCLER)
+            }
+            // Con todo puesto no suma nada; si falta la última, vuelve al mismo lugar.
+            place_site_pieces(mut g)
+            assert g.pieces.rows.len() == count
+            let last = g.pieces.rows[count - 1].clone()
+            g.remove_piece(last.piece.id)
+            place_site_pieces(mut g)
+            assert g.pieces.rows.len() == count
+            let again = g.pieces.rows[count - 1].clone()
+            assert again.extra.spot == last.extra.spot && again.piece.pos == last.piece.pos && again.piece.id != last.piece.id
+            seen += 1
+        }
+        assert seen == 2
+    }
+}
+
+test "sitios: tres cajas por sitio y su reciclador, en seco, a nivel y sin pisar nada" {
+    for seed in [1u32, 99, 31337] {
+        let world = amon.worldgen.create_world(amon.worldgen.WorldParams { seed, size: 2048 })
+        let g = Core.new(move world, Rules { max_players: 5, pvp: true, gather_rate: 1.0, test_kit: false, upkeep: true }, 1)
+        place_site_pieces(mut g)
+        let placed = g.pieces.rows.clone()
+        for site in amon.worldgen.sites_of(g.terrain.world) {
+            let crates: u32 = 0
+            let recyclers: u32 = 0
+            for p in placed {
+                if (p.piece.pos.x - site.x).hypot(p.piece.pos.z - site.z) >= site.radius { continue }
+                if p.piece.piece == amon.protocol.PieceKind.SCRAP_CRATE { crates += 1 } else { recyclers += 1 }
+            }
+            assert crates == 3 && recyclers == (if site.kind >= amon.worldgen.SiteKind.MEAT_PLANT { 1 } else { 0 })
+        }
+        let near: Vec<amon.sim.Collider> = []
+        for p in placed {
+            let at = p.piece.pos
+            let def = amon.game.piece_def(p.piece.piece)
+            ct_load(mut g, at.x, at.z)
+            near.clear()
+            g.terrain.colliders(at.x - 4.0, at.z - 4.0, at.x + 4.0, at.z + 4.0, mut near)
+            // Con edificio, la caja puede ir sobre el andén o el piso: apoyada en eso, no en el aire.
+            let below = (g.terrain.ground(at.x, at.z) ?? -99.0) - at.y
+            for c in near {
+                if c.id != amon.sim.FIXED_ID { continue }
+                let (dx, dz) = (at.x - c.x, at.z - c.z)
+                let (lx, lz) = (dx * c.yaw.cos() - dz * c.yaw.sin(), dx * c.yaw.sin() + dz * c.yaw.cos())
+                let top = c.y + c.hy - at.y
+                if lx.abs() <= c.hx && lz.abs() <= c.hz && top.abs() < below.abs() { below = top }
+            }
+            assert below.abs() < 0.3
+            assert (g.terrain.water(at.x, at.z) ?? -99.0) < at.y
+            for c in near {
+                if c.id == p.piece.id && c.kind == amon.sim.ColliderKind.BOX { continue }
+                if c.id == amon.sim.FIXED_ID {
+                    let own = amon.sim.Collider { kind: amon.sim.ColliderKind.BOX, x: at.x, y: at.y + def.hy, z: at.z, yaw: p.piece.yaw, hx: def.hx, hy: def.hy, hz: def.hz }
+                    assert !amon.game.shapes_overlap(own, c, 0.02)
+                    continue
+                }
+                let size = if c.kind == amon.sim.ColliderKind.CYLINDER { c.radius } else { c.hx.hypot(c.hz) }
+                assert (c.x - at.x).hypot(c.z - at.z) > size + def.hx.hypot(def.hz)
+            }
+        }
+    }
+}
+
+test "sitios: una partida guardada sin edificios muda sus cajas adentro, con lo que tenían" {
+    let world = amon.worldgen.create_world(amon.worldgen.WorldParams { seed: 7, size: 2048 })
+    let g = Core.new(move world, Rules { max_players: 5, pvp: true, gather_rate: 1.0, test_kit: false, upkeep: true }, 1)
+    place_site_pieces(mut g)
+    let count = g.pieces.rows.len()
+    let moved: u64 = 0
+    for row in g.pieces.rows.clone() {
+        if row.piece.piece != amon.protocol.PieceKind.SCRAP_CRATE || !ct_housed(g, row.extra.spot ?? 0) { continue }
+        let old = row.clone()
+        old.piece.pos.x += 5.0
+        let _ = g.drop_piece(row.piece.id)
+        g.add_piece(move old)
+        moved += 1
+    }
+    assert moved >= 3
+    place_site_pieces(mut g)
+    assert g.pieces.rows.len() == count
+    for row in g.pieces.rows {
+        if row.piece.piece != amon.protocol.PieceKind.SCRAP_CRATE || !ct_housed(g, row.extra.spot ?? 0) { continue }
+        let home = g.terrain.sites.placed[((row.extra.spot ?? 0) / SITE_SPOTS).to_u64()]
+        let spots: Vec<amon.sites.Spot> = []
+        home.spots(mut spots)
+        let at = spots[((row.extra.spot ?? 0) % SITE_SPOTS).to_u64()]
+        assert (row.piece.pos.x - at.x).abs() < 0.001 && (row.piece.pos.z - at.z).abs() < 0.001
+        assert !amon.game.is_empty(row.items ?? [])
+    }
+}
+
+test "la caja de chatarra se vacía, no acepta nada y vuelve a los 10 minutos sin nadie cerca" {
+    let g = ct_core()
+    let scrap = amon.protocol.ItemId.SCRAP
+    let crate = ct_spawn(mut g, amon.protocol.PieceKind.SCRAP_CRATE, 0.0, -1.5, [ct_cost(scrap, 30)])
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    assert ct_use(mut g, a, crate, CT_OPEN) == CT_OK
+    assert ct_move(mut g, a, CT_OWN, 8, CT_BOX, 3, 1) == CT_INVALID
+    assert ct_move(mut g, a, CT_BOX, 0, CT_OWN, amon.protocol.ANY_SLOT, 30) == CT_OK
+    assert ct_use(mut g, a, crate, CT_PICK_UP) == CT_INVALID
+    g.world_ms += amon.game.SCRAP_CRATE_REFILL_MS - 3000.0
+    ct_place(mut g, a, 0.0, 25.0)
+    ct_run(mut g, 1500.0)
+    assert ct_in(g, crate, scrap) == 0
+    ct_place(mut g, a, 0.0, 15.0)
+    ct_run(mut g, 5000.0)
+    assert ct_in(g, crate, scrap) == 0
+    ct_place(mut g, a, 0.0, 25.0)
+    ct_run(mut g, 1100.0)
+    assert ct_in(g, crate, scrap) == 30
+}
+
+priv struct CtRandom { state: u32 }
+/// De 0 a `n - 1`.
+priv fn CtRandom.below(mut r: CtRandom, n: u32) -> u32 {
+    r.state = r.state.wrapping_mul(1103515245).wrapping_add(12345)
+    (r.state >> 16) % n
+}
+
+/// Suma en materias primas: lo que se fabricó o está pago en la cola cuenta por lo que costó. Todo va por dos,
+/// porque una tanda de flechas da dos. El último renglón son las balas cargadas.
+priv fn ct_count(mut total: Vec<u64>, item: u8, count: u32) {
+    let n = count.to_u64()
+    if item == amon.protocol.ItemId.ARROW {
+        total[amon.protocol.ItemId.WOOD] += 25 * n
+        total[amon.protocol.ItemId.STONE] += 10 * n
+    } else if item == amon.protocol.ItemId.BANDAGE {
+        total[amon.protocol.ItemId.CLOTH] += 10 * n
+    } else if item == amon.protocol.ItemId.BOW {
+        total[amon.protocol.ItemId.WOOD] += 400 * n
+        total[amon.protocol.ItemId.CLOTH] += 60 * n
+    } else { total[item] += 2 * n }
+}
+priv fn ct_count_all(mut total: Vec<u64>, slots: Vec<amon.protocol.InventorySlot>) {
+    for s in slots {
+        ct_count(mut total, s.item, s.count.to_u32())
+        total[48] += s.extra.to_u64()
+    }
+}
+priv fn ct_totals(g: Core) -> Vec<u64> {
+    let total: Vec<u64> = Vec.filled(49, 0)
+    for p in g.players.rows {
+        ct_count_all(mut total, p.inventory)
+        // Una tanda de flechas en la cola vale por las dos que van a salir.
+        for job in p.craft { ct_count(mut total, job.item, if job.item == amon.protocol.ItemId.ARROW { job.count * 2 } else { job.count }) }
+    }
+    for b in g.bags.rows { ct_count_all(mut total, b.bag.inventory) }
+    for p in g.pieces.rows { if p.items is .Some(slots) { ct_count_all(mut total, slots) } }
+    total
+}
+
+test "miles de operaciones al azar: nunca aparece ni se pierde un objeto" {
+    let g = ct_core()
+    let who = [ct_join(mut g, "Ana", 0.0, 0.0), ct_join(mut g, "Beto", 1.0, 0.0)]
+    let first = ct_spawn(mut g, amon.protocol.PieceKind.SMALL_BOX, 0.0, -2.0, [ct_cost(amon.protocol.ItemId.SCRAP, 50), ct_cost(amon.protocol.ItemId.ARROW, 90)])
+    let boxes = [first, ct_spawn(mut g, amon.protocol.PieceKind.RECYCLER, 2.0, -2.2, [ct_cost(amon.protocol.ItemId.HAMMER, 1), ct_cost(amon.protocol.ItemId.METAL, 30)])]
+    let r = CtRandom { state: 1234 }
+    let start = ct_totals(g)
+    let done: Vec<u32> = Vec.filled(8, 0)
+    for step in 0..30000 {
+        let p = who[r.below(2)]
+        let op = r.below(20)
+        if op == 0 {
+            if drop_item(mut g, p, r.below(32).to_u8(), r.below(40)) == CT_OK { done[1] += 1 }
+        } else if op == 1 {
+            let item = [amon.protocol.ItemId.ARROW, amon.protocol.ItemId.BANDAGE, amon.protocol.ItemId.BOW][r.below(3)]
+            if craft(mut g, p, item, r.below(6)) == CT_OK { done[2] += 1 }
+        } else if op == 2 {
+            if cancel_craft_job(mut g, p, r.below(4).to_u8()) == CT_OK { done[3] += 1 }
+        } else if op == 3 {
+            // Lo que hace `interact`: junta de la bolsa todo lo que entre.
+            if g.bags.rows.is_empty() { continue }
+            let k = r.below(g.bags.rows.len().to_u32())
+            let i = g.players.at(p) ?? { assert false; 0 }
+            amon.game.transfer_all(mut g.bags.rows[k].bag.inventory, mut g.players.rows[i].inventory)
+            if amon.game.is_empty(g.bags.rows[k].bag.inventory) { g.remove_entity(g.bags.rows[k].bag.id) }
+            done[4] += 1
+        } else if op == 4 {
+            ct_run(mut g, 200.0)
+        } else if op == 5 && r.below(4) == 0 {
+            // Se va y vuelve a entrar un poco corrido.
+            ct_place(mut g, p, r.below(3).to_f64(), 0.0)
+            cancel_queue(mut g, p)
+            g.close_container(p)
+            assert ct_player(g, p).craft.is_empty()
+            done[5] += 1
+        } else if op == 6 && r.below(8) == 0 {
+            g.remove_piece(boxes[0])
+            boxes[0] = ct_spawn(mut g, amon.protocol.PieceKind.SMALL_BOX, 0.0, -2.0, [])
+            done[6] += 1
+        } else if op < 9 {
+            let _ = ct_use(mut g, p, boxes[r.below(2)], CT_OPEN)
+        } else {
+            let to = if r.below(5) == 0 { amon.protocol.ANY_SLOT } else { r.below(32).to_u8() }
+            let count = if r.below(3) == 0 { 1 } else { r.below(200) }
+            if ct_move(mut g, p, r.below(2).to_u8(), r.below(34).to_u8(), r.below(2).to_u8(), to, count) == CT_OK { done[0] += 1 }
+        }
+        if step % 20 == 0 { assert ct_totals(g) == start }
+    }
+    assert ct_totals(g) == start
+    assert done[0] > 500 && done[1] > 50 && done[2] > 20 && done[3] > 20 && done[4] > 100 && done[5] > 50 && done[6] > 20
+}
+
+test "mensajes con cualquier número adentro: nada frena el servidor" {
+    let g = ct_core()
+    let who = [ct_join(mut g, "Ana", 0.0, 0.0), ct_join(mut g, "Beto", 1.0, 0.0)]
+    let kinds = [
+        amon.protocol.PieceKind.SMALL_BOX, amon.protocol.PieceKind.TOOL_CUPBOARD, amon.protocol.PieceKind.FURNACE, amon.protocol.PieceKind.CAMPFIRE,
+        amon.protocol.PieceKind.RECYCLER, amon.protocol.PieceKind.SCRAP_CRATE, amon.protocol.PieceKind.DOOR, amon.protocol.PieceKind.LANTERN,
+        amon.protocol.PieceKind.WORKBENCH3, amon.protocol.PieceKind.SLEEPING_BAG, amon.protocol.PieceKind.WALL,
+    ]
+    let pieces: Vec<u32> = [0, 4294967295]
+    for k in 0..kinds.len() {
+        let angle = k.to_f64() * 0.57
+        let owner = who[k % 2]
+        pieces.push(ct_add(mut g, kinds[k], angle.cos() * 2.4, 0.0, angle.sin() * 2.4, owner, 0, []))
+    }
+    let codes = ["", "1234", "0000", "12345", "áéíó", "1 34"]
+    let r = CtRandom { state: 99 }
+    let fine: u32 = 0
+    for step in 0..20000 {
+        let p = if r.below(50) == 0 { r.below(65536) } else { who[r.below(2)] }
+        let any = r.below(256).to_u8()
+        let slot = if r.below(4) == 0 { any } else { r.below(32).to_u8() }
+        let count = if r.below(10) == 0 { 4294967295 - r.below(3) } else { r.below(100) }
+        let op = r.below(8)
+        let code = if op == 0 { craft(mut g, p, r.below(60).to_u8(), count) }
+            else if op == 1 { cancel_craft_job(mut g, p, slot) }
+            else if op == 2 { learn_recipe(mut g, p, if r.below(4) == 0 { any } else { r.below(48).to_u8() }) }
+            else if op == 3 { drop_item(mut g, p, slot, count) }
+            else if op < 6 { use_piece(mut g, p, pieces[r.below(pieces.len().to_u32())], if r.below(8) == 0 { any } else { r.below(11).to_u8() }, codes[r.below(6)]) }
+            else { ct_move(mut g, p, r.below(3).to_u8(), slot, r.below(3).to_u8(), if r.below(4) == 0 { 255 } else { slot / 2 }, count) }
+        assert amon.protocol.ActionCode.known(code)
+        if code == CT_OK { fine += 1 }
+        if step % 50 == 0 { ct_run(mut g, 1000.0) }
+        g.out.clear()
+    }
+    assert fine > 200
+}
+
+/// Metal, carbón y estado de un horno después de correr esos tramos, con un servidor nuevo entre uno y otro.
+priv fn ct_smelted(cuts: Vec<f64>) -> (u32, u32, u8) {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let oven = ct_spawn(mut g, amon.protocol.PieceKind.FURNACE, 0.0, -2.0, [ct_cost(amon.protocol.ItemId.METAL_ORE, 50), ct_cost(amon.protocol.ItemId.WOOD, 50)])
+    assert ct_use(mut g, a, oven, CT_TOGGLE) == CT_OK
+    for k in 0..cuts.len() {
+        ct_run(mut g, cuts[k])
+        if k + 1 == cuts.len() { break }
+        let saved = g.pieces.rows[g.pieces.at(oven) ?? 0].clone()
+        let now = g.world_ms
+        g = ct_core()
+        g.world_ms = now
+        g.add_piece(saved)
+        assert g.lit.contains(oven)
+    }
+    (ct_in(g, oven, amon.protocol.ItemId.METAL), ct_in(g, oven, amon.protocol.ItemId.CHARCOAL), ct_state(g, oven))
+}
+
+test "un reinicio no regala ni quita un ciclo del horno" {
+    let whole = ct_smelted([21000.0])
+    assert whole.0 == 10 && whole.1 == 7 && whole.2 == amon.protocol.PieceState.ON
+    let cut = ct_smelted([700.0, 3500.0, 1300.0, 5000.0, 2900.0, 7600.0])
+    assert cut.0 == whole.0 && cut.1 == whole.1 && cut.2 == whole.2
+}

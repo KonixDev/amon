@@ -1,0 +1,371 @@
+/// Materiales de árboles, rocas e impostores: viento, mezcla entre niveles por trama y luz del follaje.
+/// Nació de `client/src/render/world/vegetation.ts`; el tono del follaje, el musgo y lo mojado son solo de acá.
+namespace amon.nature
+
+// — Aspecto: los números para ajustar mirando —
+
+/// Follaje. Los tintes multiplican el color de la textura; cada árbol cae en algún punto entre oliva y azulado.
+const LEAF_LOOK: str = r#"
+#define LEAF_LIGHTNESS 1.3
+#define LEAF_OLIVE vec3( 1.02, 1.0, 0.76 )
+#define LEAF_BLUE vec3( 0.80, 0.97, 1.04 )
+// Uno de cada ocho, más o menos, amarronado.
+#define LEAF_DRY vec3( 1.2, 1.0, 0.7 )
+// Cuánto cambia de claro a oscuro entre árboles y entre ramas (LEAF_BRANCH e INNER, iguales a los de `trees.py`).
+#define LEAF_TREE vec2( 0.80, 1.18 )
+#define LEAF_BRANCH vec2( 0.78, 1.22 )
+// Luz que queda en el corazón de la copa.
+#define LEAF_INNER 0.34
+// Luz que pasa hacia el ojo: siempre y contra el sol.
+#define LEAF_THROUGH vec2( 0.03, 0.16 )
+#define LEAF_THROUGH_COLOR vec3( 1.15, 1.0, 0.42 )
+#define LEAF_WET_DARK 0.18
+// Alfa: nitidez del mapa (negativo = más fino) y relleno de los bordes. Más alto = copa más tupida.
+#define LEAF_SHARP - 0.9
+#define LEAF_COVER 1.0
+// Cuánto tapan las agujas de lejos.
+#define LEAF_FAR 1.35
+// Corteza mojada: cuánto oscurece y qué rugosidad le queda.
+#define BARK_WET vec2( 0.38, 0.55 )
+#define BARK_MOSS vec2( 0.62, 1.05 )
+#define BARK_MOSS_DARK vec3( 0.020, 0.027, 0.008 )
+#define BARK_MOSS_LIGHT vec3( 0.085, 0.095, 0.026 )
+// Vaivén con el viento en calma y con temporal.
+#define TREE_WIND vec2( 0.7, 1.7 )
+"#
+/// Piedras.
+const ROCK_LOOK: str = r#"
+#define ROCK_LIGHTNESS 1.0
+// Desde qué inclinación empieza el musgo y dónde es pleno (1 = mira al cielo). El bosque lo baja en ROCK_FOREST.
+#define ROCK_MOSS vec2( 0.74, 1.12 )
+#define ROCK_FOREST 0.42
+#define ROCK_MOSS_DARK vec3( 0.026, 0.032, 0.010 )
+#define ROCK_MOSS_LIGHT vec3( 0.088, 0.092, 0.026 )
+// Tierra al pie: cuánto oscurece y hasta qué alto, en metros.
+#define ROCK_FOOT vec2( 0.55, 0.28 )
+// Mojada: cuánto oscurece y qué rugosidad le queda.
+#define ROCK_WET vec2( 0.45, 0.24 )
+"#
+/// Musgo en las piedras sueltas y en los minerales: estos se tienen que reconocer de lejos.
+const MOSS_STONE: f64 = 0.95
+const MOSS_MINERAL: f64 = 0.22
+/// Árboles a menos de esto de una piedra, y cuántos hacen bosque cerrado.
+const FOREST_REACH: f64 = 9.0
+const FOREST_TREES: f64 = 4.0
+/// Corte de alfa de la sombra: la copa mapeada desde lejos ya perdió los bordes.
+const LEAF_SHADOW_CUT: f64 = 0.32
+
+/// Archivo de cada `PropKind`, en orden.
+pub const MODEL_PATHS: [str; 11] = [
+    "models/trees/pine_a.glb", "models/trees/pine_b.glb", "models/trees/pine_c.glb", "models/trees/dead_tree.glb",
+    "models/rocks/rock_small.glb", "models/rocks/rock_medium.glb", "models/rocks/rock_large.glb",
+    "models/rocks/stone_node.glb", "models/rocks/metal_node.glb", "models/rocks/sulfur_node.glb", "models/trees/bush.glb",
+]
+const KINDS: u64 = 11
+/// Decoración del bosque, sin choque: va en las listas después de los objetos del servidor.
+const DECOR_PATHS: [str; 2] = ["models/trees/fallen_log.glb", "models/trees/stump.glb"]
+const LOG: u64 = 11
+const STUMP: u64 = 12
+const DRAWN: u64 = 13
+/// Un tronco caído cada tantos árboles de bosque cerrado, y un tocón.
+const LOG_CHANCE: f64 = 0.055
+const STUMP_CHANCE: f64 = 0.12
+
+priv fn is_tree(kind: u8) -> bool { kind <= amon.worldgen.PropKind.DEAD_TREE || kind == amon.worldgen.PropKind.BUSH }
+
+/// Entrada y salida de cada nivel, en metros: dos niveles conviven en la franja y se reparten los píxeles.
+@derive(Copy)
+priv struct Band { in0: f64, in1: f64, out0: f64, out1: f64 }
+
+/// `level`: `Settings.vegetation`, de 0 a 3.
+priv fn bands_of(level: u8) -> [Band; 3] {
+    let k: f64 = if level == 0 { 0.5 } else if level == 1 { 0.8 } else if level == 2 { 1.1 } else { 1.7 }
+    [
+        Band { in0: -2.0, in1: -1.0, out0: 36.0 * k, out1: 40.0 * k },
+        Band { in0: 36.0 * k, in1: 40.0 * k, out0: 102.0 * k, out1: 110.0 * k },
+        Band { in0: 102.0 * k, in1: 110.0 * k, out0: 204.0 * k, out1: 220.0 * k },
+    ]
+}
+
+priv fn far_of(level: u8) -> f64 { if level == 0 { 600.0 } else if level == 1 { 900.0 } else { 1000.0 } }
+
+const FADE_PARS: str = r#"
+varying float vNear;
+uniform vec4 fadeBand;
+// Trama por píxel: lo que un nivel deja, lo pone el siguiente.
+void fadeClip() {
+	float grid = fract( 52.9829189 * fract( dot( floor( gl_FragCoord.xy ), vec2( 0.06711056, 0.00583715 ) ) ) );
+	if ( grid > smoothstep( fadeBand.x, fadeBand.y, vNear ) && fadeBand.y > 0.0 ) discard;
+	if ( grid < smoothstep( fadeBand.z, fadeBand.w, vNear ) ) discard;
+}
+"#
+
+const TREE_PARS_VERTEX: str = r#"
+#define HAS_SWAY
+attribute vec4 sway;
+#ifndef DEPTH_PASS
+	varying float vNear;
+	varying float vAo;
+	varying float vBranch;
+	varying vec3 vTint;
+	// Lugar en el mundo y alto sobre el piso.
+	varying vec4 vBark;
+#endif
+"#
+/// El tono de un árbol sale de su lugar: el impostor y los tres niveles caen en el mismo.
+const LEAF_TINT: str = r#"
+vec3 leafTint( vec2 root ) {
+	float a = fract( sin( dot( root, vec2( 12.9898, 78.233 ) ) ) * 43758.5453 );
+	vec3 tone = mix( LEAF_OLIVE, LEAF_BLUE, a );
+	tone = mix( tone, LEAF_DRY, 0.7 * smoothstep( 0.84, 0.96, fract( a * 7.31 ) ) );
+	return tone * mix( LEAF_TREE.x, LEAF_TREE.y, fract( a * 3.77 ) ) * LEAF_LIGHTNESS;
+}
+"#
+const ROCK_PARS_VERTEX: str = r#"
+#ifndef DEPTH_PASS
+	varying float vNear;
+	varying float vForest;
+	// Lugar en el mundo y alto sobre el piso.
+	varying vec4 vRock;
+#endif
+"#
+/// `instanceMatrix[ 0 ].w` no es parte de la matriz: `mark_forest` guarda ahí cuánto bosque hay alrededor.
+const ROCK_VERTEX: str = r#"
+#ifndef DEPTH_PASS
+	vNear = distance( cameraPosition.xz, instanceMatrix[ 3 ].xz );
+	vForest = instanceMatrix[ 0 ].w;
+	vRock = vec4( ( instanceMatrix * vec4( transformed, 1.0 ) ).xyz, position.y * length( instanceMatrix[ 1 ].xyz ) );
+#endif
+"#
+const ROCK_PROJECT: str = r#"
+vec4 mvPosition = modelViewMatrix * vec4( ( instanceMatrix * vec4( transformed, 1.0 ) ).xyz, 1.0 );
+gl_Position = projectionMatrix * mvPosition;
+"#
+const ROCK_WORLDPOS: str = r#"
+#ifdef USE_SHADOWMAP
+	vec4 worldPosition = modelMatrix * vec4( ( instanceMatrix * vec4( transformed, 1.0 ) ).xyz, 1.0 );
+#endif
+"#
+/// Va después del mapa de normales: el musgo busca lo que mira al cielo, grieta por grieta.
+const ROCK_FRAGMENT: str = r#"
+{
+	float upward = dot( normal, hemisphereUp );
+	float broad = texture2D( noiseMap, vRock.xz * 0.11 + vRock.y * 0.07 ).r;
+	float middle = texture2D( noiseMap, vRock.xz * 0.9 + vRock.y * vec2( 0.5, 0.37 ) ).r;
+	float grain = texture2D( noiseMap, vRock.xz * 4.1 + vRock.y * vec2( 2.7, 3.3 ) ).r;
+	float moss = upward + ( broad - 0.5 ) * 1.0 + ( middle - 0.5 ) * 0.9 + ( grain - 0.5 ) * 0.3 + vForest * ROCK_FOREST;
+	moss = smoothstep( ROCK_MOSS.x, ROCK_MOSS.y, moss ) * mossAmount;
+	diffuseColor.rgb *= ROCK_LIGHTNESS * mix( 0.84, 1.16, grain ) * mix( ROCK_FOOT.x, 1.0, smoothstep( 0.0, ROCK_FOOT.y, vRock.w ) );
+	diffuseColor.rgb = mix( diffuseColor.rgb, mix( ROCK_MOSS_DARK, ROCK_MOSS_LIGHT, middle * 0.6 + grain * 0.4 ), moss );
+	normal = normalize( mix( normal, nonPerturbedNormal, moss * 0.5 ) );
+	float wet = weather.x * ( 0.6 + 0.4 * saturate( upward ) ) * ( 1.0 - 0.6 * moss );
+	diffuseColor.rgb *= 1.0 - ROCK_WET.x * wet;
+	roughnessFactor = mix( max( roughnessFactor, moss ), ROCK_WET.y, wet * 0.85 );
+	metalnessFactor *= 1.0 - moss;
+}
+"#
+const TREE_VERTEX: str = r#"
+#ifndef DEPTH_PASS
+	vNear = distance( cameraPosition.xz, instanceMatrix[ 3 ].xz );
+	vAo = sway.b;
+	vBranch = sway.g;
+	vTint = leafTint( instanceMatrix[ 3 ].xz );
+	vBark = vec4( ( instanceMatrix * vec4( transformed, 1.0 ) ).xyz, position.y );
+#endif
+{
+	vec3 root = instanceMatrix[ 3 ].xyz;
+	float gust = texture2D( noiseMap, root.xz * 0.0045 + vec2( time * 0.035, time * 0.012 ) ).r;
+	float lean = ( gust * 0.55 + 0.12 + 0.1 * sin( time * 1.3 + root.x * 0.21 + root.z * 0.17 ) ) * sway.r * sway.r * mix( TREE_WIND.x, TREE_WIND.y, weather.w );
+	float flutter = sin( time * 4.1 + sway.g * 19.0 + position.y * 1.7 ) * sway.r * 0.035 * ( 0.4 + gust );
+	vec3 push = vec3( lean * 0.62, - lean * 0.06, lean * 0.3 ) + vec3( flutter, flutter * 0.6, - flutter );
+	mat3 turn = mat3( instanceMatrix );
+	transformed += transpose( turn ) * push / dot( turn[ 1 ], turn[ 1 ] );
+}
+"#
+
+/// Los mapas chicos de estas texturas cubren lo mismo que el grande con el corte en 0,5 (medido: 0,90 a 1,05 hasta 8 px).
+/// Lo que afina las copas es el borde suave de la cobertura, que empieza en el corte: se corre medio píxel hacia afuera.
+const LEAF_FRAGMENT: str = r#"
+vec4 leaf = texture2D( map, vMapUv, LEAF_SHARP );
+diffuseColor.rgb *= leaf.rgb * vTint * mix( LEAF_BRANCH.x, LEAF_BRANCH.y, vBranch ) * ( 1.0 - LEAF_WET_DARK * weather.x );
+diffuseColor.a *= leaf.a * LEAF_COVER;
+"#
+/// De cerca, el borde de cada aguja. De lejos entran varias en un píxel: ahí el alfa ya es cuánto tapan, y va tal cual a las
+/// muestras del suavizado, con una trama fina. Con un corte duro se funden y parecen hojas anchas.
+const LEAF_ALPHA: str = r#"
+#ifdef ALPHA_TO_COVERAGE
+{
+	vec2 texels = fwidth( vMapUv ) * vec2( textureSize( map, 0 ) );
+	float many = smoothstep( 0.35, 1.5, max( texels.x, texels.y ) );
+	float edge = smoothstep( alphaTest - 0.1, alphaTest - 0.1 + max( fwidth( diffuseColor.a ), 0.001 ), diffuseColor.a );
+	float grain = fract( 52.9829189 * fract( dot( gl_FragCoord.xy, vec2( 0.06711056, 0.00583715 ) ) ) ) - 0.5;
+	diffuseColor.a = mix( edge, clamp( diffuseColor.a * LEAF_FAR + grain * 0.24 * smoothstep( 0.0, 0.25, diffuseColor.a ), 0.0, 1.0 ), many );
+	if ( diffuseColor.a < 0.06 ) discard;
+}
+#else
+	if ( diffuseColor.a < alphaTest ) discard;
+#endif
+// Al final: `fwidth` necesita a los vecinos enteros.
+fadeClip();
+"#
+const BARK_FRAGMENT: str = r#"
+{
+	// Musgo del lado húmedo (el sur) y al pie; líquen claro en manchas sobre las placas.
+	vec3 outside = normalize( ( vec4( normalize( vNormal ), 0.0 ) * viewMatrix ).xyz );
+	float broad = texture2D( noiseMap, vec2( vBark.x + vBark.z, vBark.y * 0.55 ) * 0.42 ).r;
+	float fine = texture2D( noiseMap, vec2( vBark.x - vBark.z, vBark.y ) * 2.3 ).r;
+	float foot = 1.0 - smoothstep( 0.0, 1.5, vBark.w );
+	float moss = outside.z * 0.32 + foot * 0.62 + ( broad - 0.5 ) * 1.5 + ( fine - 0.5 ) * 0.7 + diffuseColor.g * 1.4;
+	moss = smoothstep( BARK_MOSS.x, BARK_MOSS.y, moss ) * ( 1.0 - smoothstep( 3.0, 7.5, vBark.w ) );
+	float crust = smoothstep( 0.60, 0.74, texture2D( noiseMap, vec2( vBark.x * 1.3 - vBark.z, vBark.y ) * 0.93 ).r + ( fine - 0.5 ) * 0.4 ) * ( 1.0 - moss );
+	diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.17, 0.185, 0.155 ) * ( 0.55 + 0.7 * fine ), crust * 0.42 );
+	diffuseColor.rgb = mix( diffuseColor.rgb, mix( BARK_MOSS_DARK, BARK_MOSS_LIGHT, fine ), moss * 0.88 );
+	roughnessFactor = max( roughnessFactor, moss );
+	diffuseColor.rgb *= 1.0 - BARK_WET.x * weather.x * ( 1.0 - 0.5 * moss );
+	roughnessFactor = mix( roughnessFactor, BARK_WET.y, 0.55 * weather.x * ( 1.0 - moss ) );
+}
+"#
+/// El mapa de normales del follaje trae x e y; en el azul, cuántas agujas hay una encima de la otra.
+const LEAF_NORMAL: str = r#"
+float leafThick = 0.4;
+#ifdef USE_NORMALMAP
+{
+	vec3 leafN = texture2D( normalMap, vMapUv ).xyz;
+	leafThick = leafN.z;
+	leafN.xy = leafN.xy * 2.0 - 1.0;
+	leafN.z = sqrt( max( 0.04, 1.0 - dot( leafN.xy, leafN.xy ) ) );
+	// La luz grande la da la copa (normal inflada); la aguja le pone el grano.
+	normal = normalize( mix( normal, normalize( tbn * leafN ), 0.65 ) );
+}
+#endif
+"#
+/// La luz atraviesa las agujas: contra el sol, los bordes de la copa se encienden y el centro no.
+const LEAF_LIGHT: str = r#"
+reflectedLight.directDiffuse += keyLightColor * cascadeShadow * diffuseColor.rgb * LEAF_THROUGH_COLOR * ( 1.25 - leafThick )
+	* ( LEAF_THROUGH.x + LEAF_THROUGH.y * vAo * vAo * pow( max( dot( - geometryViewDir, keyLightDirection ), 0.0 ), 4.0 ) );
+"#
+const CARD_LIGHT: str = r#"
+reflectedLight.directDiffuse += keyLightColor * diffuseColor.rgb * LEAF_THROUGH_COLOR
+	* ( LEAF_THROUGH.x + 0.5 * LEAF_THROUGH.y * pow( max( dot( - geometryViewDir, keyLightDirection ), 0.0 ), 4.0 ) );
+"#
+const TREE_AO: str = "{ float inside = mix( LEAF_INNER, 1.0, vAo ); reflectedLight.indirectDiffuse *= inside; reflectedLight.directDiffuse *= inside; }"
+/// Con normales infladas el brillo rasante blanquea la copa a contraluz.
+const LEAF_SHINE: str = "reflectedLight.directSpecular *= 0.05 + 0.10 * weather.x; reflectedLight.indirectSpecular *= 0.2 + 0.2 * weather.x;"
+
+/// La corteza es rugosa hasta en el borde: sin esto el canto del tronco brilla como plástico.
+const BARK_SHINE: str = "reflectedLight.directSpecular *= 0.5; reflectedLight.indirectSpecular *= 0.22 + 0.3 * weather.x;"
+
+priv fn band_uniform(b: Band) -> amon.gfx.Uniform {
+    amon.gfx.Uniform { name: "fadeBand", size: 4, values: [b.in0.to_f32(), b.in1.to_f32(), b.out0.to_f32(), b.out1.to_f32()] }
+}
+
+/// El material de una parte en un nivel. Sirve también para su sombra, con el recorte del archivo.
+priv fn prop_material(base: amon.gfx.Material, tree: bool, foliage: bool, band: Band, moss: f64) -> amon.gfx.Material {
+    let m = base.clone()
+    m.name = if foliage { "copa" } else if tree { "tronco" } else { "roca" }
+    m.sky_fog = true
+    m.vertex_colors = false
+    // Sin mapa de entorno un metal se ve negro.
+    if m.metalness > 0.25 { m.metalness = 0.25 }
+    m.ao_intensity = if tree { 0.9 } else { 1.0 }
+    if !foliage { m.normal_scale = if tree { [1.5, 1.5] } else { [1.25, 1.25] } }
+    m.uniforms = [band_uniform(band)]
+    m.pieces = [
+        amon.gfx.replace_piece("pars_vertex", if tree { "$LEAF_LOOK$TREE_PARS_VERTEX$LEAF_TINT" } else { ROCK_PARS_VERTEX }),
+        amon.gfx.after_piece("begin_vertex", if tree { TREE_VERTEX } else { ROCK_VERTEX }),
+        amon.gfx.replace_piece("pars_fragment", if tree { "$LEAF_LOOK$FADE_PARS\nvarying float vAo;\nvarying float vBranch;\nvarying vec3 vTint;\nvarying vec4 vBark;" } else { "$ROCK_LOOK$FADE_PARS\nvarying float vForest;\nvarying vec4 vRock;\nuniform float mossAmount;" }),
+    ]
+    if !tree {
+        m.uniforms.push(amon.gfx.Uniform { name: "mossAmount", size: 1, values: [moss.to_f32()] })
+        m.pieces.push(amon.gfx.replace_piece("project_vertex", ROCK_PROJECT))
+        m.pieces.push(amon.gfx.replace_piece("worldpos_vertex", ROCK_WORLDPOS))
+        m.pieces.push(amon.gfx.after_piece("normal_fragment_maps", ROCK_FRAGMENT))
+    }
+    if foliage {
+        m.shadow_side = .Some(.Double)
+        m.shadow_alpha_test = if base.alpha_test > 0.0 { LEAF_SHADOW_CUT } else { base.alpha_test }
+        m.alpha_to_coverage = true
+        m.alpha_test = 0.5
+        m.roughness = 1.0
+        m.soft_normal = true
+        m.pieces.push(amon.gfx.replace_piece("normal_fragment_maps", LEAF_NORMAL))
+        m.pieces.push(amon.gfx.after_piece("lights_fragment_end", LEAF_LIGHT))
+    }
+    if foliage && base.map != 0 {
+        m.pieces.push(amon.gfx.replace_piece("map_fragment", LEAF_FRAGMENT))
+        m.pieces.push(amon.gfx.replace_piece("alphatest_fragment", LEAF_ALPHA))
+    } else {
+        m.pieces.push(amon.gfx.before_piece("map_fragment", "fadeClip();"))
+        if tree && !foliage { m.pieces.push(amon.gfx.after_piece("roughnessmap_fragment", BARK_FRAGMENT)) }
+    }
+    if tree { m.pieces.push(amon.gfx.after_piece("aomap_fragment", if foliage { "$TREE_AO $LEAF_SHINE" } else { "$TREE_AO $BARK_SHINE" })) }
+    m
+}
+
+const CARD_PARS_VERTEX: str = r#"
+attribute vec4 place;
+attribute vec2 kindYaw;
+varying vec3 vTint;
+uniform float treesEnd;
+uniform vec4 impostorSize[ 11 ];
+varying vec3 vCard;
+varying float vNear;
+varying mat3 vFacing;
+"#
+const CARD_NORMAL_VERTEX: str = r#"
+vec4 cardSize = impostorSize[ int( kindYaw.x ) ];
+vec2 toEye = cameraPosition.xz - place.xz;
+vNear = length( toEye );
+vTint = leafTint( place.xz );
+toEye /= max( vNear, 0.001 );
+vec3 cardRight = vec3( toEye.y, 0.0, - toEye.x );
+vFacing = mat3( viewMatrix ) * mat3( cardRight, vec3( 0.0, 1.0, 0.0 ), vec3( toEye.x, 0.0, toEye.y ) );
+float turn = floor( ( atan( toEye.x, toEye.y ) - kindYaw.y ) / 0.78539816 + 0.5 );
+turn = mod( turn, 8.0 );
+vCard = vec3( ( turn + position.x + 0.5 ) / 8.0, 1.0 - position.y, kindYaw.x );
+vec3 objectNormal = vec3( toEye.x, 0.35, toEye.y );
+"#
+const CARD_VERTEX: str = r#"
+vec3 transformed = place.xyz + ( cardRight * position.x * cardSize.x + vec3( 0.0, position.y * cardSize.y + cardSize.z, 0.0 ) )
+	// En el borde se achican hasta el piso, cada árbol a su tiempo.
+	* place.w * ( 1.0 - smoothstep( 0.72, 0.98, vNear / treesEnd + 0.16 * fract( place.x * 0.37 + place.z * 0.73 ) ) );
+"#
+const CARD_PARS_FRAGMENT: str = r#"
+uniform sampler2DArray impostorColor;
+uniform sampler2DArray impostorNormal;
+varying vec3 vCard;
+varying vec3 vTint;
+varying mat3 vFacing;
+"#
+const CARD_FRAGMENT: str = r#"
+fadeClip();
+vec4 card = texture( impostorColor, vCard );
+// De lejos los mapas chicos pierden alfa: el umbral baja con la distancia para que el bosque no se ralee.
+if ( card.a < mix( 0.5, 0.3, smoothstep( 220.0, 800.0, vNear ) ) ) discard;
+// La oclusión y el tono por rama ya vienen en la imagen, con los mismos números que de cerca.
+diffuseColor.rgb = card.rgb * vTint * ( 1.0 - LEAF_WET_DARK * weather.x );
+"#
+const CARD_NORMAL: str = "normal = normalize( vFacing * ( texture( impostorNormal, vCard ).xyz * 2.0 - 1.0 ) );"
+
+/// `sizes` = ancho, alto, base y 1 si el tipo tiene impostor, por cada tipo.
+priv fn card_material(color: u32, normal: u32, sizes: Vec<f32>, start: Band, far: f64) -> amon.gfx.Material {
+    amon.gfx.Material {
+        name: "impostor", roughness: 1.0, metalness: 0.0, sky_fog: true
+        textures: [amon.gfx.ExtraTexture { name: "impostorColor", texture: color }, amon.gfx.ExtraTexture { name: "impostorNormal", texture: normal }]
+        uniforms: [
+            amon.gfx.Uniform { name: "impostorSize", size: 4, values: sizes.clone() }
+            band_uniform(Band { in0: start.out0, in1: start.out1, out0: 1000000.0, out1: 2000000.0 })
+            amon.gfx.Uniform { name: "treesEnd", size: 1, values: [far.to_f32()] }
+        ]
+        pieces: [
+            amon.gfx.replace_piece("pars_vertex", "$LEAF_LOOK$CARD_PARS_VERTEX$LEAF_TINT")
+            amon.gfx.replace_piece("beginnormal_vertex", CARD_NORMAL_VERTEX)
+            amon.gfx.replace_piece("begin_vertex", CARD_VERTEX)
+            amon.gfx.replace_piece("pars_fragment", "$LEAF_LOOK$FADE_PARS$CARD_PARS_FRAGMENT")
+            amon.gfx.replace_piece("map_fragment", CARD_FRAGMENT)
+            amon.gfx.replace_piece("normal_fragment_maps", CARD_NORMAL)
+            amon.gfx.after_piece("lights_fragment_end", CARD_LIGHT)
+            amon.gfx.replace_piece("aomap_fragment", LEAF_SHINE)
+        ]
+    }
+}

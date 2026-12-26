@@ -1,0 +1,153 @@
+/// Dónde van los monumentos.
+namespace amon.worldgen
+
+/// Radio de cada tipo, por número de SiteKind.
+priv const SITE_RADIUS: [f64; 6] = [22.0, 26.0, 42.0, 55.0, 58.0, 65.0]
+/// Los grandes y exigentes eligen primero.
+priv const PICK_ORDER: [u8; 6] = [
+    SiteKind.RADAR_BASE, SiteKind.QUARRY, SiteKind.MEAT_PLANT,
+    SiteKind.RAIL_STATION, SiteKind.FUEL_STOP, SiteKind.LIGHTHOUSE,
+]
+/// Un sitio de cada tipo por cuadrante de 2 × 2 km.
+priv const QUADRANT: u64 = 2048
+
+@derive(Copy)
+priv struct Spot {
+    rel: f64
+    mean: f64
+}
+
+/// Desnivel relativo y altura media de un disco.
+priv fn measure(ground: [f32], n: u64, ix: u64, iz: u64, radius: f64) -> Spot {
+    let lo = ground[iz * n + ix].to_f64()
+    let hi = lo
+    let sum = lo
+    let last = (n - 1).to_f64()
+    for ring in 1u64..=2 {
+        let r = (radius * ring.to_f64() * 0.55) / CELL
+        for half_k in 0u64..8 {
+            let k = half_k * 2
+            let x = (ix.to_f64() + DIR_X[k] * r + 0.5).floor().max(0.0).min(last).to_u64()
+            let z = (iz.to_f64() + DIR_Z[k] * r + 0.5).floor().max(0.0).min(last).to_u64()
+            let h = ground[z * n + x].to_f64()
+            if h < lo { lo = h }
+            if h > hi { hi = h }
+            sum += h
+        }
+    }
+    Spot { rel: (hi - lo) / radius, mean: sum / 17.0 }
+}
+
+/// Menor es mejor. `d` = metros a la costa.
+priv fn score(kind: u8, s: Spot, d: f64, cliff: f64) -> f64 {
+    match kind {
+        SiteKind.LIGHTHOUSE => s.rel * 1.5 + (d - 55.0).abs() / 40.0 - cliff - s.mean / 40.0,
+        SiteKind.FUEL_STOP => s.rel * 7.0 + s.mean / 60.0 + (if d < 90.0 { 1.0 } else { 0.0 }),
+        SiteKind.RAIL_STATION => s.rel * 7.0 + s.mean / 50.0 + (if d < 110.0 { 1.0 } else { 0.0 }),
+        SiteKind.MEAT_PLANT => s.rel * 6.0 + (d - 120.0).abs() / 80.0 + cliff + s.mean / 40.0,
+        SiteKind.QUARRY => s.rel * 2.0 + (s.mean - 55.0).abs() / 30.0,
+        _ => s.rel * 3.0 - s.mean / 45.0,
+    }
+}
+
+/// Qué parte del mapa se busca, en celdas, y con qué exigencia.
+@derive(Copy)
+priv struct Search {
+    x0: u64
+    z0: u64
+    side: u64
+    gap: f64
+    /// Acepta quedar al lado de un río.
+    wet: bool
+}
+
+priv fn search_site(g: Globals, ground: [f32], river_dist: [f32], out: [f64], seed: u32, kind: u8, s: Search) -> Option<u64> {
+    let n = g.n.to_u64()
+    let half = (n - 1).to_f64() * CELL * 0.5
+    let radius = SITE_RADIUS[kind]
+    let best: Option<u64> = .None
+    let best_score: f64 = 1e9
+    let iz = s.z0 + 1
+    while iz < s.z0 + s.side {
+        let ix = s.x0 + 1
+        while ix < s.x0 + s.side {
+            let i = iz * n + ix
+            if site_fits(g, ground, river_dist, out, i, ix.to_f64() * CELL - half, iz.to_f64() * CELL - half, radius, s) {
+                let value = score(kind, measure(ground, n, ix, iz, radius), g.coast[i].to_f64(), g.cliff[i].to_f64()) +
+                    (hash32(seed, i.to_u32(), 51).to_f64() / TWO_32) * 0.35
+                if value < best_score {
+                    best_score = value
+                    best = .Some(i)
+                }
+            }
+            ix += 3
+        }
+        iz += 3
+    }
+    best
+}
+
+/// Tierra firme, lejos del río y de los sitios ya puestos.
+priv fn site_fits(g: Globals, ground: [f32], river_dist: [f32], out: [f64], i: u64, x: f64, z: f64, radius: f64, s: Search) -> bool {
+    if g.coast[i].to_f64() < radius + 12.0 || ground[i] < 2.0 { return false }
+    if !s.wet && river_dist[i].to_f64() < radius + 34.0 { return false }
+    for k in 0..out.len() / 5 {
+        let dx = out[k * 5] - x
+        let dz = out[k * 5 + 2] - z
+        let min = site_outer_radius(radius) + site_outer_radius(out[k * 5 + 3]) + s.gap
+        if dx * dx + dz * dz < min * min { return false }
+    }
+    true
+}
+
+/// Elige los lugares planos para monumentos. `ground` es la altura final gruesa; se aplana ahí mismo para que
+/// los caminos ya vean cada sitio terminado.
+priv fn place_sites(g: Globals, mut ground: [f32], river_dist: [f32], seed: u32) -> Vec<f32> {
+    let n = g.n.to_u64()
+    let half = (n - 1).to_f64() * CELL * 0.5
+    let out: Vec<f64> = []
+    let span = QUADRANT / CELL_SIDE
+    let per_side = (n - 1) / span
+    for kind in PICK_ORDER {
+        for q in 0..per_side * per_side {
+            let own = Search { x0: (q % per_side) * span, z0: (q / per_side) * span, side: span, gap: 60.0, wet: false }
+            let found = search_site(g, ground, river_dist, out, seed, kind, own)
+            // Cuadrante casi todo mar: va al mejor lugar libre del resto del mapa.
+            let whole = Search { x0: 0, z0: 0, side: n - 1, gap: 60.0, wet: false }
+            if found.is_none() { found = search_site(g, ground, river_dist, out, seed, kind, whole) }
+            if found.is_none() {
+                found = search_site(g, ground, river_dist, out, seed, kind, Search { gap: 0.0, wet: true, ..whole })
+            }
+            let .Some(i) = found else { continue }
+            let ix = i % n
+            let iz = i / n
+            let radius = SITE_RADIUS[kind]
+            let y = measure(ground, n, ix, iz, radius).mean.max(3.0)
+            out.push(ix.to_f64() * CELL - half)
+            out.push(y)
+            out.push(iz.to_f64() * CELL - half)
+            out.push(radius)
+            out.push(kind.to_f64())
+            flatten(mut ground, n, ix, iz, y, radius)
+        }
+    }
+    let sites: Vec<f32> = Vec.with_capacity(out.len())
+    for v in out { sites.push(v.to_f32()) }
+    sites
+}
+
+priv fn flatten(mut ground: [f32], n: u64, ix: u64, iz: u64, y: f64, radius: f64) {
+    let outer = site_outer_radius(radius)
+    let reach = (outer / CELL).floor().to_u64() + 1
+    let x0 = if ix > reach { ix - reach } else { 0 }
+    let z0 = if iz > reach { iz - reach } else { 0 }
+    for z in z0..=std.num.min(iz + reach, n - 1) {
+        for x in x0..=std.num.min(ix + reach, n - 1) {
+            let dx = (x.to_f64() - ix.to_f64()) * CELL
+            let dz = (z.to_f64() - iz.to_f64()) * CELL
+            let w = 1.0 - smoothstep(radius + 2.0, outer, (dx * dx + dz * dz).sqrt())
+            let h = ground[z * n + x].to_f64()
+            ground[z * n + x] = (h + (y - h) * w).to_f32()
+        }
+    }
+}

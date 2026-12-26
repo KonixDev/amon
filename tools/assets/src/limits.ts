@@ -1,9 +1,10 @@
 import { PIECES as SHARED_PIECES } from '@amon/shared/game'
 import { PieceKind } from '@amon/shared/protocol'
+import { HAND_LOOKS, HAND_POSES } from './hands.ts'
 import { PIECES } from './pieces.ts'
 
-export const MAX_FILE_BYTES = 4 * 1024 * 1024
-export const MAX_TOTAL_BYTES = 60 * 1024 * 1024
+export const MAX_FILE_BYTES = 9 * 1024 * 1024
+export const MAX_TOTAL_BYTES = 160 * 1024 * 1024
 
 export interface ModelSpec {
   /** Tope de triángulos por malla: LOD0, LOD1, LOD2. */
@@ -24,8 +25,8 @@ export interface Collider {
   center: { x: number; y: number; z: number }
 }
 
-const tree: ModelSpec = { limits: [12000, 3000, 600], maxMaterials: 2, impostor: true }
-const rock: ModelSpec = { limits: [5000, 1200, 250], maxMaterials: 1 }
+const tree: ModelSpec = { limits: [40000, 7000, 1400], maxMaterials: 2, impostor: true }
+const rock: ModelSpec = { limits: [16000, 3500, 700], maxMaterials: 1 }
 const weapon: ModelSpec = { limits: [25000] }
 const piece: ModelSpec = { limits: [3000, 1200, 500], maxMaterials: 2 }
 /** Lo que va en la mano desde la etapa 2. */
@@ -45,6 +46,8 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   'models/trees/pine_c.glb': tree,
   'models/trees/dead_tree.glb': tree,
   'models/trees/bush.glb': tree,
+  'models/trees/fallen_log.glb': rock,
+  'models/trees/stump.glb': rock,
   'models/rocks/rock_small.glb': rock,
   'models/rocks/rock_medium.glb': rock,
   'models/rocks/rock_large.glb': rock,
@@ -86,7 +89,9 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   'models/props/scrap_crate.glb': placed(PieceKind.ScrapCrate),
   ...Object.fromEntries(PIECES.map((name) => [`models/build/${name}.glb`, piece])),
   'models/player/player.glb': {
-    limits: [12000],
-    clips: ['idle', 'walk', 'run', 'crouch_idle', 'crouch_walk', 'jump', 'aim', 'death'],
+    limits: [25000, 6000, 2000],
+    clips: ['idle', 'walk', 'run', 'crouch_idle', 'crouch_walk', 'jump', 'aim', 'death', 'swing', 'hurt'],
   },
+  // Una mano con su antebrazo: la otra es la misma, espejada. Entre las dos, 28 mil: es lo que más cerca se mira.
+  ...Object.fromEntries(Object.values(HAND_LOOKS).map((path) => [path, { limits: [14000], maxMaterials: 1, clips: HAND_POSES }])),
 }

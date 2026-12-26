@@ -1,0 +1,191 @@
+/// Configuración: `server.json` en la carpeta de la partida; encima, variables `AMON_*`; encima, banderas.
+/// Espejo de `server/src/config.ts`.
+namespace amon.server
+
+pub const EXIT_PORT_BUSY: u8 = 3
+
+pub fn default_config(seed: u32) -> Config {
+    Config {
+        name: "Servidor de ${amon.config.GAME_NAME}", host: "0.0.0.0", port: amon.config.DEFAULT_PORT, max_players: 50, seed,
+        size: amon.config.DEFAULT_WORLD_SIZE, password: "", pvp: true, gather_rate: 1.0, day_length: 60.0, test_kit: false,
+        upkeep: true, bots: 0, admins: [],
+    }
+}
+
+priv fn number(value: std.json.Value, label: str, min: f64, max: f64, whole: bool) -> f64 fails { StartError } {
+    let n: Option<f64> = match value {
+        .Number(n) => .Some(std.num.parse_f64(n.text) ?? std.f64.INFINITY)
+        .Str(s) => if s.trim() == "" { .None } else { js_parse_number(s) }
+        _ => .None
+    }
+    if n is .Some(v) && v >= min && v <= max && (!whole || v.floor() == v) { return v }
+    fail StartError { message: Texts.number_range(label, whole, js_number(min), js_number(max)) }
+}
+
+priv fn flag(value: std.json.Value, label: str) -> bool fails { StartError } {
+    if value is .Bool(b) { b } else { fail StartError { message: Texts.not_bool(label) } }
+}
+
+priv fn text(value: std.json.Value, label: str, min: u64, max: u64) -> str fails { StartError } {
+    if value is .Str(s) && js_len(s) >= min && js_len(s) <= max { return s.clone() }
+    fail StartError { message: Texts.text_range(label, min, max) }
+}
+
+priv fn world_size(value: std.json.Value, label: str) -> u32 fails { StartError } {
+    let n: Option<f64> = match value {
+        .Number(n) => .Some(std.num.parse_f64(n.text) ?? 0.0)
+        .Str(s) => js_parse_number(s)
+        _ => .None
+    }
+    let all: str = ""
+    for size in amon.config.WORLD_SIZES {
+        if n is .Some(v) && v == size.to_f64() { return size }
+        all.push(if all == "" { "$size" } else { ", $size" })
+    }
+    fail StartError { message: Texts.one_of(label, all) }
+}
+
+priv fn identities(value: std.json.Value, label: str) -> Vec<str> fails { StartError } {
+    let .List(items) = value else { fail StartError { message: Texts.not_identities(label) } }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        if items[i] is .Str(s) && s.len() >= 16 && s.len() <= 64 && std.enc.is_lower_hex(s) {
+            out.push(s.clone())
+        } else {
+            fail StartError { message: Texts.not_identities(label) }
+        }
+    }
+    out
+}
+
+/// Pisa un valor de `c`. `label` dice de dónde viene, para el error. `false` = esa clave no existe.
+priv fn put(mut c: Config, key: str, value: std.json.Value, label: str) -> bool fails { StartError } {
+    match key {
+        "name" => c.name = text(value, label, 1, 64)?
+        "host" => c.host = text(value, label, 1, 255)?
+        "port" => c.port = number(value, label, 0.0, 65535.0, true)?.to_u16()
+        "maxPlayers" => c.max_players = number(value, label, 1.0, amon.protocol.MAX_SNAPSHOT_PLAYERS.to_f64(), true)?.to_u32()
+        "seed" => c.seed = number(value, label, 0.0, 4294967295.0, true)?.to_u32()
+        "size" => c.size = world_size(value, label)?
+        "password" => c.password = text(value, label, 0, amon.protocol.MAX_PASSWORD)?
+        "pvp" => c.pvp = flag(value, label)?
+        "upkeep" => c.upkeep = flag(value, label)?
+        "gatherRate" => c.gather_rate = number(value, label, 0.1, 100.0, false)?
+        "dayLength" => c.day_length = number(value, label, 1.0, 1440.0, false)?
+        "kit" => {
+            c.test_kit = match value {
+                .Str(s) if s == "normal" => false
+                .Str(s) if s == "prueba" => true
+                _ => fail StartError { message: Texts.one_of(label, "normal o prueba") }
+            }
+        }
+        "bots" => c.bots = number(value, label, 0.0, 100.0, true)?.to_u32()
+        "admins" => c.admins = identities(value, label)?
+        _ => return false
+    }
+    true
+}
+
+const ENV_KEYS: [(str, str); 6] = [
+    ("name", "AMON_NAME"), ("port", "AMON_PORT"), ("maxPlayers", "AMON_MAX_PLAYERS"), ("seed", "AMON_SEED"), ("size", "AMON_SIZE"), ("kit", "AMON_KIT"),
+]
+
+/// Variables de entorno encima de `c`. Las vacías no cuentan.
+pub fn read_env(mut c: Config) needs { std.sys.Env } fails { StartError } {
+    for pair in ENV_KEYS {
+        let value = std.sys.Env.var(pair.1) ?? ""
+        if value != "" { let _ = put(mut c, pair.0, .Str(value), pair.1)? }
+    }
+}
+
+const FLAGS: [(str, str); 7] = [
+    ("--port", "port"), ("--name", "name"), ("--seed", "seed"), ("--size", "size"), ("--day-length", "dayLength"), ("--data", "data"), ("--kit", "kit"),
+]
+
+/// `--bandera valor` o `--bandera=valor`: (bandera, clave, valor). Repetida, vale la última.
+pub fn parse_flags(args: Vec<str>) -> Vec<(str, str, str)> fails { StartError } {
+    let out: Vec<(str, str, str)> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let equal = args[i].find("=") ?? args[i].len()
+        let name = args[i][0..equal].clone()
+        let key: str = ""
+        let all: Vec<str> = []
+        for f in FLAGS {
+            if f.0 == name { key = f.1.clone() }
+            all.push(f.0.clone())
+        }
+        if key == "" { fail StartError { message: Texts.unknown_flag(name, std.text.join(all, " ")) } }
+        let value: str = ""
+        if equal < args[i].len() {
+            value = args[i][equal + 1..].clone()
+        } else {
+            i += 1
+            if i >= args.len() { fail StartError { message: Texts.flag_without_value(name) } }
+            value = args[i].clone()
+        }
+        out.retain { f => f.0 != name }
+        out.push((name, key, value))
+        i += 1
+    }
+    out
+}
+
+pub struct LoadedConfig { pub config: Config, pub dir: str, pub file: str }
+
+/// Lee `server.json`; si no está, lo crea con lo que se pidió por bandera o variable y el resto por defecto.
+/// `seed` es la semilla al azar para una partida nueva.
+pub fn load_config(args: Vec<str>, default_dir: str, seed: u32) -> LoadedConfig needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { StartError } {
+    let flags = parse_flags(args)?
+    let from_env = std.sys.Env.var("AMON_DATA") ?? ""
+    let dir = if from_env == "" { default_dir.clone() } else { from_env }
+    for f in flags { if f.1 == "data" { dir = f.2.clone() } }
+    let file = std.path.normalize(std.path.join(dir, "server.json"))
+    let exists = std.sys.Fs.exists(file) ?? false
+    let config = default_config(seed)
+    if exists { merge_file(mut config, file)? }
+    read_env(mut config)?
+    for f in flags { if f.1 != "data" { let _ = put(mut config, f.1, .Str(f.2.clone()), f.0)? } }
+    if !exists {
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text(file, config_json(config))?
+        } catch { std.sys.IoError { kind, .. } => fail StartError { message: Texts.io("$file (${kind.message()})") } }
+    }
+    LoadedConfig { config, dir, file }
+}
+
+priv fn merge_file(mut config: Config, file: str) needs { std.sys.Fs, std.sys.Stdio } fails { StartError } {
+    let raw = try { std.sys.Fs.read(file)? } catch { std.sys.IoError { kind, .. } => fail StartError { message: Texts.io("$file (${kind.message()})") } }
+    let content = std.text.from_utf8_lossy(raw)
+    if content.starts_with("\u{FEFF}") { content = content[3..].clone() }
+    let parsed = try { std.json.Value.parse(content)? } catch { _ => fail StartError { message: Texts.not_json(file) } }
+    let .Object { keys, values } = parsed else { fail StartError { message: Texts.not_object(file) } }
+    let has_seed = false
+    for i in 0..keys.len() { if keys[i] == "seed" { has_seed = true } }
+    if !has_seed { fail StartError { message: Texts.no_seed(file) } }
+    for i in 0..keys.len() {
+        let label = Texts.config_key(keys[i])
+        if !put(mut config, keys[i], values[i], label)? { std.sys.Stdio.eprintln(Texts.unknown_key(label)) }
+    }
+}
+
+/// `JSON.stringify(config, null, 2)` y un salto: byte por byte lo que escribe el servidor de TypeScript.
+pub fn config_json(c: Config) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"name\": ")
+    std.json.push_str(mut out, c.name)
+    out.push_str(",\n  \"host\": ")
+    std.json.push_str(mut out, c.host)
+    out.push_str(",\n  \"port\": ${c.port},\n  \"maxPlayers\": ${c.max_players},\n  \"seed\": ${c.seed},\n  \"size\": ${c.size},\n  \"password\": ")
+    std.json.push_str(mut out, c.password)
+    out.push_str(",\n  \"pvp\": ${c.pvp},\n  \"gatherRate\": ${js_number(c.gather_rate)},\n  \"dayLength\": ${js_number(c.day_length)},\n  \"kit\": ")
+    out.push_str(if c.test_kit { "\"prueba\"" } else { "\"normal\"" })
+    out.push_str(",\n  \"upkeep\": ${c.upkeep},\n  \"bots\": ${c.bots},\n  \"admins\": [")
+    for i in 0..c.admins.len() {
+        out.push_str(if i == 0 { "\n    " } else { ",\n    " })
+        std.json.push_str(mut out, c.admins[i])
+    }
+    out.push_str(if c.admins.is_empty() { "]\n}\n" } else { "\n  ]\n}\n" })
+    out.to_str() ?? ""
+}

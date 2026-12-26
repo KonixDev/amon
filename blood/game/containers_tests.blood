@@ -1,0 +1,403 @@
+/// Los casos de `shared/test/game-containers.test.ts`: contenedores, hornos y reciclador.
+namespace amon.game
+
+const OWN: u8 = amon.protocol.Side.OWN
+const INSIDE: u8 = amon.protocol.Side.CONTAINER
+const ANY: u8 = amon.protocol.ANY_SLOT
+
+/// Contenedor de esa pieza con esto adentro; tiene que entrar todo.
+priv fn box_of(piece: u8, items: Vec<Cost>) -> Vec<amon.protocol.InventorySlot> {
+    let v = create_inventory(container_slots(piece))
+    assert !v.is_empty()
+    assert add_all(mut v, items) == []
+    v
+}
+priv fn shown(v: Vec<amon.protocol.InventorySlot>) -> Vec<Cost> {
+    let out: Vec<Cost> = []
+    for s in v { if s.count > 0 { out.push(of(s.item, s.count.to_u32())) } }
+    out
+}
+priv fn my_things() -> Vec<amon.protocol.InventorySlot> { bag_of([of(amon.protocol.ItemId.WOOD, 1500), of(amon.protocol.ItemId.ROCK, 1)]) }
+priv fn small_box() -> Vec<amon.protocol.InventorySlot> { box_of(amon.protocol.PieceKind.SMALL_BOX, [of(amon.protocol.ItemId.WOOD, 900), of(amon.protocol.ItemId.STONE, 40)]) }
+
+test "tamaños del contrato" {
+    let sizes: Vec<u64> = []
+    for piece in [amon.protocol.PieceKind.SMALL_BOX, amon.protocol.PieceKind.LARGE_BOX, amon.protocol.PieceKind.TOOL_CUPBOARD, amon.protocol.PieceKind.CAMPFIRE, amon.protocol.PieceKind.FURNACE, amon.protocol.PieceKind.RECYCLER, amon.protocol.PieceKind.SCRAP_CRATE] { sizes.push(container_slots(piece)) }
+    assert sizes == [12, 30, 24, 4, 6, 12, 6]
+    assert container_slots(amon.protocol.PieceKind.WALL) == 0
+}
+
+test "pasar: mover, partir, apilar e intercambiar" {
+    let own = my_things()
+    let small = small_box()
+    assert transfer(mut own, mut small, 0, 11, 300)
+    assert own[0].count == 700 && small[11] == amon.protocol.InventorySlot { item: amon.protocol.ItemId.WOOD, count: 300 }
+    own = my_things()
+    small = small_box()
+    assert transfer(mut own, mut small, 2, 5, 1)
+    assert own[2].item == amon.protocol.ItemId.NONE && small[5].item == amon.protocol.ItemId.ROCK
+    // Solo entra lo que falta para llenar la pila.
+    own = my_things()
+    small = small_box()
+    assert transfer(mut own, mut small, 0, 0, 1000)
+    assert own[0].count == 900 && small[0].count == 1000
+    own = my_things()
+    small = small_box()
+    assert transfer(mut own, mut small, 2, 1, 1)
+    assert own[2] == small_box()[1] && small[1] == my_things()[2]
+}
+
+test "donde entre: completa pilas, sigue en vacías y deja el resto" {
+    let own = my_things()
+    let small = small_box()
+    assert transfer(mut own, mut small, 0, ANY, 1000)
+    assert shown(small) == [of(amon.protocol.ItemId.WOOD, 1000), of(amon.protocol.ItemId.STONE, 40), of(amon.protocol.ItemId.WOOD, 900)]
+    own = my_things()
+    let tight = box_of(amon.protocol.PieceKind.CAMPFIRE, [of(amon.protocol.ItemId.WOOD, 3900)])
+    assert transfer(mut own, mut tight, 0, ANY, 1000)
+    assert own[0].count == 900 && count_item(tight, amon.protocol.ItemId.WOOD) == 4000
+    assert !transfer(mut own, mut tight, 0, ANY, 1)
+}
+
+test "las balas cargadas viajan con el arma" {
+    let armed = pack()
+    add_item(mut armed, amon.protocol.ItemId.SMG, 1, 17)
+    let copy = armed.clone()
+    let small = small_box()
+    assert transfer(mut copy, mut small, 0, ANY, 1) && small[2] == amon.protocol.InventorySlot { item: amon.protocol.ItemId.SMG, count: 1, extra: 17 }
+    small = small_box()
+    assert transfer(mut armed, mut small, 0, 1, 1) && small[1].extra == 17
+}
+
+test "pasar: pedidos imposibles no hacen nada" {
+    let own = my_things()
+    let small = small_box()
+    let max = std.u32.MAX
+    let asks: Vec<(u8, u8, u32)> = [
+        (0, 12, 1), (30, 0, 1), (254, 0, 1), (255, 0, 1), (0, 254, 1), (0, 5, 0), (0, 5, 1001), (0, 5, max), (9, 5, 1), (9, ANY, 1),
+        (0, ANY, 1001), (0, ANY, 0), (0, ANY, max), (0, 1, 500),
+    ]
+    for a in asks { assert !transfer(mut own, mut small, a.0, a.1, a.2) }
+    assert own == my_things() && small == small_box()
+}
+
+/// Un `Transfer` sobre copias frescas: `.None` si no se pudo, y entonces no cambió nada.
+priv fn send(piece: u8, container: Vec<amon.protocol.InventorySlot>, from_side: u8, from: u8, to_side: u8, to: u8, count: u32) -> Option<(Vec<amon.protocol.InventorySlot>, Vec<amon.protocol.InventorySlot>)> {
+    let own = my_things()
+    let inside = container.clone()
+    if apply_transfer(mut own, mut inside, piece, TransferRequest { from_side, from, to_side, to, count }) { return .Some((move own, move inside)) }
+    assert own == my_things() && inside == container
+    .None
+}
+
+test "de la caja de chatarra solo se saca y a la salida del reciclador no se pone" {
+    let crate = box_of(amon.protocol.PieceKind.SCRAP_CRATE, [of(amon.protocol.ItemId.SCRAP, 30)])
+    assert send(amon.protocol.PieceKind.SCRAP_CRATE, crate, OWN, 2, INSIDE, 3, 1).is_none()
+    assert send(amon.protocol.PieceKind.SCRAP_CRATE, crate, OWN, 2, INSIDE, ANY, 1).is_none()
+    // Intercambiar también sería dejar algo.
+    assert send(amon.protocol.PieceKind.SCRAP_CRATE, crate, INSIDE, 0, OWN, 2, 30).is_none()
+    let taken = send(amon.protocol.PieceKind.SCRAP_CRATE, crate, INSIDE, 0, OWN, ANY, 30)
+    assert taken is .Some(r) && r.0[3].item == amon.protocol.ItemId.SCRAP && r.0[3].count == 30
+}
+
+test "del reciclador se saca todo y solo se pone en la entrada" {
+    let recycler = box_of(amon.protocol.PieceKind.RECYCLER, [])
+    add_item_in(mut recycler, amon.protocol.ItemId.METAL, 10, 0, 6, 12)
+    assert send(amon.protocol.PieceKind.RECYCLER, recycler, OWN, 2, INSIDE, 6, 1).is_none()
+    assert send(amon.protocol.PieceKind.RECYCLER, recycler, OWN, 2, INSIDE, 9, 1).is_none()
+    let a = send(amon.protocol.PieceKind.RECYCLER, recycler, OWN, 2, INSIDE, ANY, 1)
+    assert a is .Some(r) && r.1[0].item == amon.protocol.ItemId.ROCK
+    let b = send(amon.protocol.PieceKind.RECYCLER, recycler, INSIDE, 6, INSIDE, 0, 10)
+    assert b is .Some(r) && r.1[0].item == amon.protocol.ItemId.METAL
+    let c = send(amon.protocol.PieceKind.RECYCLER, recycler, INSIDE, 6, OWN, 10, 4)
+    assert c is .Some(r) && r.0[10].item == amon.protocol.ItemId.METAL && r.0[10].count == 4
+    let d = send(amon.protocol.PieceKind.SMALL_BOX, small_box(), OWN, 0, OWN, 9, 100)
+    assert d is .Some(r) && r.0[9].count == 100
+    assert send(amon.protocol.PieceKind.SMALL_BOX, small_box(), INSIDE, 0, INSIDE, ANY, 100).is_none()
+    // Lados y casillas que no existen.
+    for side in [2u8, 255] {
+        assert send(amon.protocol.PieceKind.SMALL_BOX, small_box(), side, 0, side, 3, 1).is_none() && send(amon.protocol.PieceKind.SMALL_BOX, small_box(), side, 0, INSIDE, 3, 1).is_none()
+    }
+    assert send(amon.protocol.PieceKind.SMALL_BOX, small_box(), INSIDE, 99, OWN, 3, 1).is_none() && send(amon.protocol.PieceKind.WALL, small_box(), OWN, 0, INSIDE, 3, 1).is_none()
+}
+
+priv struct Ran { slots: Vec<amon.protocol.InventorySlot>, on: bool, seconds: u64 }
+/// Segundos encendido hasta `seconds` o hasta que se apaga. `piece` = `RECYCLER` o un horno.
+priv fn run_machine(piece: u8, start: Vec<amon.protocol.InventorySlot>, seconds: u64) -> Ran {
+    let r = Ran { slots: start.clone(), on: true, seconds: 0 }
+    while r.on && r.seconds < seconds {
+        r.seconds += 1
+        let ms = r.seconds.to_f64() * 1000.0
+        r.on = if piece == amon.protocol.PieceKind.RECYCLER { step_recycler(mut r.slots, true, ms) } else { step_oven(piece, mut r.slots, true, ms) }
+    }
+    r
+}
+
+test "horno: diez maderas son 20 s, 7 de carbón y una unidad de cada pila cada 2 s" {
+    let r = run_machine(amon.protocol.PieceKind.FURNACE, box_of(amon.protocol.PieceKind.FURNACE, [of(amon.protocol.ItemId.WOOD, 10), of(amon.protocol.ItemId.METAL_ORE, 1000), of(amon.protocol.ItemId.SULFUR, 3)]), 100)
+    assert !r.on && r.seconds == 20
+    let counts: Vec<u32> = []
+    for item in [amon.protocol.ItemId.WOOD, amon.protocol.ItemId.CHARCOAL, amon.protocol.ItemId.METAL, amon.protocol.ItemId.METAL_ORE, amon.protocol.ItemId.SULFUR_POWDER, amon.protocol.ItemId.SULFUR] { counts.push(count_item(r.slots, item)) }
+    assert counts == [0, 7, 10, 990, 3, 0]
+    assert r.seconds.to_f64() * 1000.0 == 10.0 * BURN_MS
+    // Dos pilas funden el doble.
+    let two = run_machine(amon.protocol.PieceKind.FURNACE, box_of(amon.protocol.PieceKind.FURNACE, [of(amon.protocol.ItemId.WOOD, 10), of(amon.protocol.ItemId.METAL_ORE, 1004)]), 100)
+    assert count_item(two.slots, amon.protocol.ItemId.METAL) == 14 && count_item(two.slots, amon.protocol.ItemId.METAL_ORE) == 990
+}
+
+test "la fogata quema y no funde; apagado o sin madera no pasa nada" {
+    let start = box_of(amon.protocol.PieceKind.CAMPFIRE, [of(amon.protocol.ItemId.WOOD, 5), of(amon.protocol.ItemId.METAL_ORE, 5)])
+    assert shown(run_machine(amon.protocol.PieceKind.CAMPFIRE, start, 100).slots) == [of(amon.protocol.ItemId.METAL_ORE, 5), of(amon.protocol.ItemId.CHARCOAL, 3)]
+    let v = start.clone()
+    assert !step_oven(amon.protocol.PieceKind.CAMPFIRE, mut v, false, 2000.0) && v == start
+    let cold = box_of(amon.protocol.PieceKind.FURNACE, [of(amon.protocol.ItemId.METAL_ORE, 5)])
+    let same = cold.clone()
+    assert !step_oven(amon.protocol.PieceKind.FURNACE, mut same, true, 1000.0) && same == cold
+}
+
+test "horno sin lugar para la salida: se apaga sin gastar nada" {
+    let full = box_of(amon.protocol.PieceKind.FURNACE, [of(amon.protocol.ItemId.WOOD, 1000), of(amon.protocol.ItemId.METAL_ORE, 3000), of(amon.protocol.ItemId.CHARCOAL, 500), of(amon.protocol.ItemId.STONE, 1000)])
+    let v = full.clone()
+    assert !step_oven(amon.protocol.PieceKind.FURNACE, mut v, true, 2000.0) && v == full
+}
+
+test "horas raras no frenan las máquinas" {
+    for ms in [-5000.0f64, 0.0, 1e300, std.f64.NAN, std.f64.INFINITY] {
+        let oven = box_of(amon.protocol.PieceKind.FURNACE, [of(amon.protocol.ItemId.WOOD, 10), of(amon.protocol.ItemId.SULFUR, 10)])
+        let recycler = box_of(amon.protocol.PieceKind.RECYCLER, [of(amon.protocol.ItemId.LANTERN, 2)])
+        step_oven(amon.protocol.PieceKind.FURNACE, mut oven, true, ms)
+        step_recycler(mut recycler, true, ms)
+        assert count_item(oven, amon.protocol.ItemId.SULFUR) + count_item(oven, amon.protocol.ItemId.SULFUR_POWDER) == 10
+        assert step_craft(mut [CraftJob { item: amon.protocol.ItemId.HAMMER, count: 2, left_ms: 5000.0 }], ms).len() <= 1
+    }
+}
+
+test "reciclar: mitad del costo más la chatarra de su nivel, por unidad de rinde" {
+    assert recycle(amon.protocol.ItemId.STONE_HATCHET) == Option.Some([of(amon.protocol.ItemId.WOOD, 50), of(amon.protocol.ItemId.STONE, 25)])
+    assert recycle(amon.protocol.ItemId.MACHETE) == Option.Some([of(amon.protocol.ItemId.METAL, 45), of(amon.protocol.ItemId.SCRAP, 3)])
+    assert recycle(amon.protocol.ItemId.SHOTGUN) == Option.Some([of(amon.protocol.ItemId.METAL, 75), of(amon.protocol.ItemId.WOOD, 50), of(amon.protocol.ItemId.SCRAP, 23)])
+    assert recycle(amon.protocol.ItemId.SMG) == Option.Some([of(amon.protocol.ItemId.METAL, 150), of(amon.protocol.ItemId.SCRAP, 60)])
+    assert recycle(amon.protocol.ItemId.AMMO_9MM) == Option.Some([of(amon.protocol.ItemId.METAL, 1)])
+    for item in [amon.protocol.ItemId.GUNPOWDER, amon.protocol.ItemId.METAL, amon.protocol.ItemId.WOOD, amon.protocol.ItemId.ROCK, amon.protocol.ItemId.NONE] { assert recycle(item).is_none() }
+}
+
+test "fabricar y reciclar nunca deja más de nada, salvo chatarra de lo que no la pide" {
+    let seen: u64 = 0
+    for r in recipes() {
+        let .Some(back) = recycle(r.item) else { continue }
+        seen += 1
+        for c in back {
+            let paid = r.cost.find { p => p.item == c.item }
+            if paid is .Some(p) { assert c.count * r.yields < p.count } else { assert c.item == amon.protocol.ItemId.SCRAP }
+        }
+    }
+    // Las 37 menos la pólvora, que es un recurso.
+    assert seen == 36
+}
+
+test "reciclador: una unidad cada 5 s, saltea lo que no se recicla y se apaga al terminar" {
+    let start = box_of(amon.protocol.PieceKind.RECYCLER, [of(amon.protocol.ItemId.WOOD, 7), of(amon.protocol.ItemId.LANTERN, 2)])
+    let five = run_machine(amon.protocol.PieceKind.RECYCLER, start, 5)
+    assert five.on && five.slots[1].count == 1
+    assert shown(five.slots.slice(6, 12)) == [of(amon.protocol.ItemId.METAL, 20), of(amon.protocol.ItemId.SCRAP, 3)]
+    let all = run_machine(amon.protocol.PieceKind.RECYCLER, start, 60)
+    assert all.seconds.to_f64() * 1000.0 == 2.0 * RECYCLE_MS + 1000.0
+    assert shown(all.slots) == [of(amon.protocol.ItemId.WOOD, 7), of(amon.protocol.ItemId.METAL, 40), of(amon.protocol.ItemId.SCRAP, 6)]
+}
+
+test "las balas cargadas salen; sin lugar en la salida no se come el objeto" {
+    let armed = box_of(amon.protocol.PieceKind.RECYCLER, [])
+    add_item(mut armed, amon.protocol.ItemId.SMG, 1, 17)
+    assert count_item(run_machine(amon.protocol.PieceKind.RECYCLER, armed, 5).slots, amon.protocol.ItemId.AMMO_9MM) == 17
+    let full = armed.clone()
+    add_item_in(mut full, amon.protocol.ItemId.BANDAGE, 25, 0, 6, 12)
+    let r = run_machine(amon.protocol.PieceKind.RECYCLER, full, 60)
+    assert r.slots == full && !r.on && r.seconds == 5
+}
+
+test "caja de chatarra: de 20 a 40, y a veces tela o metal" {
+    let random = Random { state: 5 }
+    let low: u32 = 1000
+    let high: u32 = 0
+    let seen = [0u32; 48]
+    for _i in 0u64..4000 {
+        let crate = fill_scrap_crate(mut random)
+        assert crate.len() == 6
+        low = std.num.min(low, count_item(crate, amon.protocol.ItemId.SCRAP))
+        high = std.num.max(high, count_item(crate, amon.protocol.ItemId.SCRAP))
+        for c in shown(crate) { seen[c.item] += 1 }
+    }
+    assert low == 20 && high == 40
+    for d in ITEMS { assert (seen[d.id] > 0) == (d.id == amon.protocol.ItemId.CLOTH || d.id == amon.protocol.ItemId.SCRAP || d.id == amon.protocol.ItemId.METAL) }
+    for item in [amon.protocol.ItemId.CLOTH, amon.protocol.ItemId.METAL] { assert (seen[item].to_f64() / 4000.0 - 0.2).abs() < 0.05 }
+}
+
+test "Random: valores fijos primero, después la semilla, y siempre de 0 a 1" {
+    let r = Random { state: 0, fixed: [0.25, 0.75] }
+    assert r.next() == 0.25 && r.next() == 0.75
+    for _i in 0u64..1000 {
+        let v = r.next()
+        assert v > 0.0 && v < 1.0
+    }
+    let a = Random { state: 9 }
+    let b = Random { state: 9 }
+    assert a.next() == b.next() && a.next() != r.next()
+}
+
+/// Lo que hay y lo que tendría que haber, contando lo pagado que está en la cola y las balas cargadas.
+priv struct Ledger { own: Vec<amon.protocol.InventorySlot>, boxes: Vec<Vec<amon.protocol.InventorySlot>>, queue: Vec<CraftJob>, learned: Vec<u8>, expected: [i64; 48], done: [u64; 9] }
+
+priv fn loaded_ammo(item: u8) -> u8 {
+    match item {
+        amon.protocol.ItemId.SMG => amon.protocol.ItemId.AMMO_9MM
+        amon.protocol.ItemId.CROSSBOW => amon.protocol.ItemId.ARROW
+        _ => amon.protocol.ItemId.NONE
+    }
+}
+priv fn bump(mut l: Ledger, item: u8, by: i64) { if item != amon.protocol.ItemId.NONE { l.expected[item] += by } }
+/// Lo que no entra se tira al piso: sale de la cuenta.
+priv fn stow(mut l: Ledger, list: Vec<Cost>) { for c in add_all(mut l.own, list) { bump(mut l, c.item, -c.count.to_i64()) } }
+
+priv fn change(a: Vec<amon.protocol.InventorySlot>, b: Vec<amon.protocol.InventorySlot>, item: u8) -> i64 { count_item(b, item).to_i64() - count_item(a, item).to_i64() }
+
+/// Un segundo de máquina en la caja `b`: lo que cambió es exactamente lo que dice la receta.
+priv fn ledger_machine(mut l: Ledger, mut d: Dice, b: u64, piece: u8) {
+    let before = l.boxes[b].clone()
+    let after = before.clone()
+    if piece == amon.protocol.PieceKind.RECYCLER { step_recycler(mut after, true, (roll(mut d, 4) * 5000).to_f64()) } else { step_oven(piece, mut after, true, (roll(mut d, 20) * 1000).to_f64()) }
+    if after == before { return }
+    for i in ITEMS { bump(mut l, i.id, change(before, after, i.id)) }
+    if piece != amon.protocol.PieceKind.RECYCLER {
+        l.done[6] += 1
+        assert change(before, after, amon.protocol.ItemId.WOOD) == -1
+        let charcoal = change(before, after, amon.protocol.ItemId.CHARCOAL)
+        assert charcoal == 0 || charcoal == 1
+        assert change(before, after, amon.protocol.ItemId.METAL_ORE) + change(before, after, amon.protocol.ItemId.METAL) == 0
+        assert change(before, after, amon.protocol.ItemId.SULFUR) + change(before, after, amon.protocol.ItemId.SULFUR_POWDER) == 0
+    } else {
+        l.done[7] += 1
+        let at: u64 = 0
+        while before[at].count == after[at].count { at += 1 }
+        let slot = before[at]
+        assert at < 6 && slot.count - after[at].count == 1
+        let gained = [0i64; 48]
+        for c in recycle(slot.item) ?? [] { gained[c.item] += c.count.to_i64() }
+        gained[slot.item] -= 1
+        let ammo = loaded_ammo(slot.item)
+        if ammo != amon.protocol.ItemId.NONE { gained[ammo] += slot.extra.to_i64() }
+        for i in ITEMS { if i.id != amon.protocol.ItemId.NONE { assert change(before, after, i.id) == gained[i.id] } }
+        // Las cargadas ya estaban en la cuenta.
+        bump(mut l, ammo, -slot.extra.to_i64())
+    }
+    l.boxes[b] = move after
+}
+
+priv const LEDGER_BOXES: [u8; 6] = [amon.protocol.PieceKind.SMALL_BOX, amon.protocol.PieceKind.LARGE_BOX, amon.protocol.PieceKind.TOOL_CUPBOARD, amon.protocol.PieceKind.CAMPFIRE, amon.protocol.PieceKind.FURNACE, amon.protocol.PieceKind.RECYCLER]
+
+priv fn ledger_step(mut l: Ledger, mut d: Dice) {
+    let b = roll(mut d, 6).to_u64()
+    let any = (1 + roll(mut d, 47)).to_u8()
+    match roll(mut d, 10) {
+        0 => {
+            let common: [u8; 6] = [amon.protocol.ItemId.WOOD, amon.protocol.ItemId.METAL, amon.protocol.ItemId.SCRAP, amon.protocol.ItemId.CLOTH, amon.protocol.ItemId.STONE, amon.protocol.ItemId.METAL_ORE]
+            let item = if roll(mut d, 2) == 0 { any } else { common[roll(mut d, 6)] }
+            let ammo = loaded_ammo(item)
+            let extra = if ammo == amon.protocol.ItemId.NONE { 0 } else { roll(mut d, 2) }
+            let added = add_item(mut l.own, item, 1 + roll(mut d, item_def(item).max_stack), extra.to_u16())
+            bump(mut l, item, added.to_i64())
+            bump(mut l, ammo, (added * extra).to_i64())
+        }
+        1 => {
+            let from = roll(mut d, 32).to_u8()
+            let count = if roll(mut d, 2) == 0 { slot_at(l.own, from).count.to_u32() } else { 1 + roll(mut d, 50) }
+            if move_item(mut l.own, from, roll(mut d, 32).to_u8(), count) { l.done[0] += 1 }
+        }
+        2 | 3 | 4 => {
+            let from_side = roll(mut d, 2).to_u8()
+            let size = if from_side == OWN { l.own.len() } else { l.boxes[b].len() }
+            let from = roll(mut d, size.to_u32() + 1).to_u8()
+            let held = if from_side == OWN { slot_at(l.own, from) } else { slot_at(l.boxes[b], from) }
+            let to_side = roll(mut d, 2).to_u8()
+            let to = if roll(mut d, 4) == 0 { ANY } else { roll(mut d, 32).to_u8() }
+            let count = if roll(mut d, 2) == 0 { held.count.to_u32() } else { roll(mut d, 80) }
+            if apply_transfer(mut l.own, mut l.boxes[b], LEDGER_BOXES[b], TransferRequest { from_side, from, to_side, to, count }) { l.done[1] += 1 }
+        }
+        5 => {
+            let before = (l.queue.clone(), l.own.clone())
+            if enqueue(mut l.queue, mut l.own, l.learned, any, 1 + roll(mut d, 3), roll(mut d, 4).to_u8()) == amon.protocol.ActionCode.OK {
+                l.done[2] += 1
+            } else {
+                assert (l.queue.clone(), l.own.clone()) == before
+            }
+        }
+        6 => {
+            let made = step_craft(mut l.queue, roll(mut d, 20000).to_f64())
+            for m in made {
+                l.done[3] += 1
+                bump(mut l, m.item, m.count.to_i64())
+                let .Some(r) = recipe_of(m.item) else { continue }
+                for c in r.cost { bump(mut l, c.item, -(c.count * (m.count / r.yields)).to_i64()) }
+            }
+            stow(mut l, made)
+        }
+        7 => {
+            if roll(mut d, 8) == 0 {
+                let back = cancel_all(mut l.queue)
+                stow(mut l, back)
+                l.done[5] += 1
+                return
+            }
+            let .Some(back) = cancel_craft(mut l.queue, roll(mut d, 9).to_u64()) else { return }
+            l.done[4] += 1
+            stow(mut l, back)
+        }
+        8 => ledger_machine(mut l, mut d, b, LEDGER_BOXES[b])
+        _ => {
+            if roll(mut d, 3) > 0 {
+                let slot = roll(mut d, 30).to_u8()
+                let held = l.own[slot]
+                if !take_from_slot(mut l.own, slot, held.count.to_u32()) { return }
+                bump(mut l, held.item, -held.count.to_i64())
+                bump(mut l, loaded_ammo(held.item), -held.extra.to_i64())
+                return
+            }
+            let before = count_item(l.own, amon.protocol.ItemId.SCRAP).to_i64()
+            if learn(mut l.learned, mut l.own, any, roll(mut d, 4).to_u8()) != amon.protocol.ActionCode.OK { return }
+            l.done[8] += 1
+            let now = count_item(l.own, amon.protocol.ItemId.SCRAP).to_i64()
+            bump(mut l, amon.protocol.ItemId.SCRAP, now - before)
+        }
+    }
+}
+
+priv fn ledger_count(mut total: [i64; 48], v: Vec<amon.protocol.InventorySlot>) {
+    for s in v {
+        assert s.count.to_u32() <= item_def(s.item).max_stack && (s.count > 0) == (s.item != amon.protocol.ItemId.NONE)
+        if s.item == amon.protocol.ItemId.NONE { continue }
+        total[s.item] += s.count.to_i64()
+        let ammo = loaded_ammo(s.item)
+        if ammo != amon.protocol.ItemId.NONE { total[ammo] += s.extra.to_i64() }
+    }
+}
+
+test "12.000 operaciones al azar: el total de cada objeto es siempre el que corresponde" {
+    let d = Dice { seed: 2026 }
+    let l = Ledger { own: pack(), boxes: [], queue: [], learned: [], expected: [0i64; 48], done: [0u64; 9] }
+    for piece in LEDGER_BOXES { l.boxes.push(create_inventory(container_slots(piece))) }
+    for _i in 0u64..12000 {
+        ledger_step(mut l, mut d)
+        let total = [0i64; 48]
+        ledger_count(mut total, l.own)
+        assert l.own.len() == 30
+        for b in 0u64..6 {
+            assert l.boxes[b].len() == container_slots(LEDGER_BOXES[b])
+            ledger_count(mut total, l.boxes[b])
+        }
+        let queue = l.queue.clone()
+        for c in cancel_all(mut queue) { total[c.item] += c.count.to_i64() }
+        assert total == l.expected
+    }
+    // Que el azar haya ejercido todo de verdad.
+    for times in l.done { assert times >= 10 }
+    assert !is_empty(l.own)
+}

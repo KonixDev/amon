@@ -1,0 +1,81 @@
+/// IP de esta PC para pasarle a otro. Espejo de `server/src/network.ts`.
+/// `std` da las direcciones en los tres sistemas, pero no de qué placa son. El nombre hace falta para dejar al
+/// final las máquinas virtuales y las VPN: se le pide a `ifconfig`, `ip` o `ipconfig`, y si no se puede, se ordena sin él.
+namespace amon.server
+
+@derive(Eq)
+pub struct Interface { pub name: str, pub address: str }
+
+const VIRTUAL_ANYWHERE: [str; 8] = ["vethernet", "wsl", "virtualbox", "vmware", "hyper-v", "docker", "tailscale", "zerotier"]
+const VIRTUAL_START: [str; 6] = ["utun", "bridge", "veth", "br-", "tun", "tap"]
+
+priv fn is_virtual(name: str) -> bool {
+    let low = name.lower()
+    for part in VIRTUAL_ANYWHERE { if low.contains(part) { return true } }
+    for part in VIRTUAL_START { if low.starts_with(part) { return true } }
+    false
+}
+
+priv fn rank(i: Interface) -> u32 {
+    let home: u32 = 3
+    if i.address.starts_with("192.168.") {
+        home = 0
+    } else if i.address.starts_with("10.") {
+        home = 1
+    } else if i.address.starts_with("172.") {
+        let second = std.num.parse_u64(i.address.split(".")[1]) ?? 0
+        if second >= 16 && second <= 31 { home = 2 }
+    }
+    home + (if is_virtual(i.name) { 10 } else { 0 })
+}
+
+/// Primero la de la red de la casa, al final las de máquinas virtuales y VPN. Sin las internas ni las 169.254
+/// (placa sin red). `interfaces` trae solo IPv4.
+pub fn lan_addresses(interfaces: Vec<Interface>) -> Vec<str> {
+    let found: Vec<(u32, str)> = []
+    for i in interfaces {
+        if i.address.starts_with("127.") || i.address.starts_with("169.254.") { continue }
+        found.push((rank(i), i.address.clone()))
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    [f.1.clone() for f in found]
+}
+
+/// A cada dirección le pone el título del bloque donde aparece: en las tres salidas, una línea sin sangría
+/// abre cada placa (`en0: flags…`, `2: eth0: <…>`, `Adaptador de Ethernet vEthernet (WSL):`).
+pub fn name_interfaces(addresses: Vec<str>, listing: str) -> Vec<Interface> {
+    let out: Vec<Interface> = [Interface { name: "", address: a.clone() } for a in addresses]
+    let title: str = ""
+    for line in listing.lines() {
+        if line.trim() == "" { continue }
+        if !line.starts_with(" ") && !line.starts_with("\t") {
+            title = line.clone()
+            let start = title.find(": ") ?? 0
+            if (std.num.parse_u64(title[0..start]) ?? 0) > 0 { title = title[start + 2..].clone() }
+            continue
+        }
+        for word in line.split(" ") {
+            let bare = word.trim()
+            let slash = bare.find("/") ?? bare.len()
+            for i in 0..out.len() { if out[i].name == "" && out[i].address == bare[0..slash] { out[i].name = title.clone() } }
+        }
+    }
+    out
+}
+
+priv fn listing() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(match std.os.target() { .Windows => "ipconfig", .Linux => "ip", _ => "/sbin/ifconfig" })
+    if std.os.target() is .Linux {
+        std.sys.arg(mut cmd, "-4")
+        std.sys.arg(mut cmd, "addr")
+    }
+    std.sys.timeout(mut cmd, 2_000_000_000)
+    // Lossy: `ipconfig` contesta en la página de códigos de Windows.
+    let got = try { std.sys.run_bytes(cmd, 1 << 20)?.stdout } catch { _ => return "" }
+    std.text.from_utf8_lossy(got)
+}
+
+pub fn interfaces() -> Vec<Interface> needs { std.sys.Net, std.sys.Process } {
+    let local = std.sys.Net.local_addrs() ?? []
+    name_interfaces([a.text() for a in local], listing())
+}

@@ -1,6 +1,7 @@
 import { join } from 'node:path'
 import { creditsMarkdown } from './credits.ts'
 import { buildProps, buildWeapons } from './gear.ts'
+import { buildHands } from './hands.ts'
 import { buildIcons } from './icons.ts'
 import { buildArms, buildPlaceables } from './items.ts'
 import { MANIFEST_PATH, buildManifest } from './manifest.ts'
@@ -21,6 +22,7 @@ const GROUPS: Readonly<Record<string, () => Promise<void>>> = {
   placeables: buildPlaceables,
   build: buildPieces,
   player: buildPlayer,
+  hands: buildHands,
   icons: buildIcons,
 }
 

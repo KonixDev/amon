@@ -1,0 +1,210 @@
+/// Qué baldosas de terreno hacen falta y cuáles se ven. No sabe nada de la GPU ni de Workers.
+namespace amon.world
+
+@derive(Copy)
+pub struct RingLevel {
+    /// Lado de la baldosa y metros por vértice.
+    pub size: f64
+    pub step: f64
+    /// Se parte en el nivel siguiente si está más cerca que esto (0 = nunca).
+    pub split: f64
+}
+
+/// De grueso a fino: resto a 16 m, –1 km a 4 m, –384 m a 2 m, 0–128 m a 1 m.
+pub fn ring_levels(scale: f64) -> [RingLevel; 4] {
+    [
+        RingLevel { size: 1024.0, step: 16.0, split: 1000.0 * scale },
+        RingLevel { size: 256.0, step: 4.0, split: 384.0 * scale },
+        RingLevel { size: 128.0, step: 2.0, split: 128.0 },
+        RingLevel { size: 64.0, step: 1.0, split: 0.0 },
+    ]
+}
+
+/// Para volver al nivel grueso hay que alejarse un poco más: evita que parpadee en el límite.
+const HYSTERESIS: f64 = 1.12
+
+/// Distancia a un cuadrado; 0 adentro.
+pub fn square_distance(x: f64, z: f64, size: f64, px: f64, pz: f64) -> f64 {
+    let dx = (x - px).max(0.0).max(px - x - size)
+    let dz = (z - pz).max(0.0).max(pz - z - size)
+    (dx * dx + dz * dz).sqrt()
+}
+
+@derive(Copy)
+pub struct TileNode {
+    pub x: f64 = 0.0
+    pub z: f64 = 0.0
+    pub level: u8 = 0
+    pub split: bool = false
+    /// Baldosa lista para dibujar; 0 = ninguna.
+    pub mesh: u32 = 0
+    /// Primer hijo (van seguidos); 0 = no tiene.
+    children: u32 = 0
+    /// Última pasada en la que hizo falta.
+    used: u32 = 0
+}
+
+/// Los nodos viven en una lista y se nombran por su lugar; los de las ramas olvidadas se vuelven a usar.
+pub struct TileTree {
+    pub levels: [RingLevel; 4]
+    pub nodes: Vec<TileNode> = []
+    /// Los primeros nodos son las raíces.
+    pub roots: u32 = 0
+    /// Resultado de `update`: nodos para dibujar, nodos que faltan y mallas que ya no hacen falta.
+    pub visible: Vec<u32> = []
+    pub missing: Vec<u32> = []
+    pub released: Vec<u32> = []
+    priv half: f64 = 0.0
+    priv per_side: u32 = 0
+    priv pass: u32 = 0
+    /// Nodos con malla.
+    priv live: Vec<u32> = []
+    /// Grupos de 16 y de 4 hermanos sin usar.
+    priv free_large: Vec<u32> = []
+    priv free_small: Vec<u32> = []
+}
+
+pub fn TileTree.new(world_size: u32, levels: [RingLevel; 4]) -> TileTree {
+    let t = TileTree { levels, half: world_size.to_f64() / 2.0, per_side: world_size / 1024 }
+    for z in 0..t.per_side {
+        for x in 0..t.per_side { t.nodes.push(TileNode { x: x.to_f64() * 1024.0 - t.half, z: z.to_f64() * 1024.0 - t.half }) }
+    }
+    t.roots = t.nodes.len().to_u32()
+    t
+}
+
+/// Hijos por lado de un nodo de ese nivel.
+priv fn split_side(level: u8) -> u32 { if level == 0 { 4 } else { 2 } }
+
+/// Repasa todo para una cámara en ese punto y llena `visible`, `missing` y `released`.
+pub fn TileTree.update(mut t: TileTree, px: f64, pz: f64) {
+    t.pass = t.pass.wrapping_add(1)
+    t.visible.clear()
+    t.missing.clear()
+    t.released.clear()
+    for root in 0..t.roots {
+        want_node(mut t, root, px, pz)
+        show_node(mut t, root)
+    }
+    let kept: u64 = 0
+    for i in 0..t.live.len() {
+        let at = t.live[i]
+        let node = t.nodes[at]
+        if node.mesh != 0 && node.used != t.pass {
+            t.released.push(node.mesh)
+            t.nodes[at].mesh = 0
+        } else if node.mesh != 0 {
+            t.live[kept] = at
+            kept += 1
+        }
+    }
+    t.live.truncate(kept)
+    for root in 0..t.roots { let _ = prune_node(mut t, root) }
+}
+
+/// La malla de `node` ya está en la GPU. Si mientras tanto dejó de hacer falta, la próxima pasada la suelta.
+pub fn TileTree.attach(mut t: TileTree, node: u32, mesh: u32) {
+    t.nodes[node].mesh = mesh
+    t.live.push(node)
+}
+
+/// ¿Lo pidió la última pasada?
+pub fn TileTree.wanted(t: TileTree, node: u32) -> bool { t.nodes[node].used == t.pass }
+
+/// El nodo de esa esquina y nivel, si la rama está abierta.
+pub fn TileTree.find(t: TileTree, level: u8, x: f64, z: f64) -> Option<u32> {
+    let cx = ((x + t.half) / 1024.0).floor()
+    let cz = ((z + t.half) / 1024.0).floor()
+    if !(cx >= 0.0 && cz >= 0.0 && cx < t.per_side.to_f64() && cz < t.per_side.to_f64()) { return .None }
+    let at = cz.to_u32() * t.per_side + cx.to_u32()
+    while t.nodes[at].level < level {
+        let node = t.nodes[at]
+        if node.children == 0 { return .None }
+        let side = split_side(node.level)
+        let size = t.levels[node.level].size / side.to_f64()
+        at = node.children + ((z - node.z) / size).floor().to_u32() * side + ((x - node.x) / size).floor().to_u32()
+    }
+    .Some(at)
+}
+
+/// Cuántas raíces tienen malla.
+pub fn TileTree.roots_ready(t: TileTree) -> u32 {
+    let n: u32 = 0
+    for i in 0..t.roots { if t.nodes[i].mesh != 0 { n += 1 } }
+    n
+}
+
+priv fn open_node(mut t: TileTree, at: u32) {
+    let node = t.nodes[at]
+    let side = split_side(node.level)
+    let first = (if side == 4 { t.free_large.pop() ?? 0 } else { t.free_small.pop() ?? 0 })
+    if first == 0 {
+        first = t.nodes.len().to_u32()
+        for _ in 0..side * side { t.nodes.push(TileNode {}) }
+    }
+    let size = t.levels[node.level].size / side.to_f64()
+    for i in 0..side * side {
+        t.nodes[first + i] = TileNode { x: node.x + (i % side).to_f64() * size, z: node.z + (i / side).to_f64() * size, level: node.level + 1 }
+    }
+    t.nodes[at].children = first
+}
+
+priv fn want_node(mut t: TileTree, at: u32, px: f64, pz: f64) {
+    let node = t.nodes[at]
+    let level = t.levels[node.level]
+    let distance = square_distance(node.x, node.z, level.size, px, pz)
+    let split = distance < level.split * (if node.split { HYSTERESIS } else { 1.0 })
+    t.nodes[at].split = split
+    if split {
+        if node.children == 0 { open_node(mut t, at) }
+        let first = t.nodes[at].children
+        let side = split_side(node.level)
+        for i in 0..side * side { want_node(mut t, first + i, px, pz) }
+    }
+    // La raíz siempre está: es la isla que se ve antes que nada.
+    if !split || node.level == 0 {
+        t.nodes[at].used = t.pass
+        if node.mesh == 0 { t.missing.push(at) }
+    }
+}
+
+priv fn children_cover(t: TileTree, node: TileNode) -> bool {
+    if node.children == 0 { return false }
+    let side = split_side(node.level)
+    for i in 0..side * side { if !node_covers(t, node.children + i) { return false } }
+    true
+}
+
+priv fn node_covers(t: TileTree, at: u32) -> bool {
+    let node = t.nodes[at]
+    node.mesh != 0 || children_cover(t, node)
+}
+
+/// Dibuja lo pedido si está entero; si no, lo que haya que tape el mismo cuadrado.
+priv fn show_node(mut t: TileTree, at: u32) {
+    let node = t.nodes[at]
+    if (node.split || node.mesh == 0) && children_cover(t, node) {
+        let side = split_side(node.level)
+        for i in 0..side * side { show_node(mut t, node.children + i) }
+    } else if node.mesh != 0 {
+        t.nodes[at].used = t.pass
+        t.visible.push(at)
+    }
+}
+
+/// Olvida las ramas sin mallas. Devuelve si ésta quedó vacía.
+priv fn prune_node(mut t: TileTree, at: u32) -> bool {
+    let node = t.nodes[at]
+    if node.children != 0 {
+        let side = split_side(node.level)
+        let empty = true
+        for i in 0..side * side { if !prune_node(mut t, node.children + i) { empty = false } }
+        if empty && !node.split {
+            if side == 4 { t.free_large.push(node.children) } else { t.free_small.push(node.children) }
+            t.nodes[at].children = 0
+            return node.mesh == 0
+        }
+        return false
+    }
+    node.mesh == 0
+}

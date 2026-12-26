@@ -1,0 +1,74 @@
+# AMON en Blood · Contratos
+
+`docs/DISENO.md` y `docs/CONTRATOS.md` siguen mandando: mismo juego, mismos números, mismo protocolo, mismo mundo. Acá va solo lo propio de Blood. El TypeScript de `shared/`, `server/` y `client/` es la referencia: ante una duda, se lee y se corre.
+
+## Paquetes
+| Carpeta | Paquete | Qué tiene | Reemplaza a |
+|---|---|---|---|
+| `config` | `amon.config` | constantes | `shared/src/config.ts` |
+| `worldgen` | `amon.worldgen` | generación del mundo | `shared/src/worldgen/` |
+| `protocol` | `amon.protocol` | enumerados, mensajes y códec | `shared/src/protocol/` |
+| `sim` | `amon.sim` | movimiento, choques, rayos, proyectiles | `shared/src/sim/` |
+| `game` | `amon.game` | reglas, recetas, construcción | `shared/src/game/` |
+| `server` | `amon.server` | servidor | `server/src/` |
+| `sites` | `amon.sites` | edificios de los sitios: rumbo, cajas de choque, faroles y lugares de botín; un archivo de datos por edificio, que escribe Blender | – |
+| `web` | `amon.web` | puente con el navegador: declaraciones en Blood y `puente/*.ts` | lo que toca el DOM |
+| `gfx` | `amon.gfx` | WebGL2: shaders, sombras, `.glb`, texturas | Three.js |
+| `ui` | `amon.ui` | interfaz: estado → árbol de elementos | `client/src/ui/`, `textos.ts` |
+| `nature` | `amon.nature` | cielo, luz, vegetación y pasto | `client/src/render/world/{sky,scattering,vegetation,grass,models}.ts` |
+| `entities` | `amon.entities` | jugadores, piezas, bolsas, proyectiles, arma en mano, efectos | `client/src/render/entities/` |
+| `world` | `amon.world` | terreno, agua, Workers; junta todo lo dibujado | el resto de `client/src/render/world/`, `client/src/workers/` |
+| `client` | `amon.client` | `client.wasm`: juego, red, sonido y las funciones que exporta | `client/src/game`, `client/src/net` |
+| `worker` | `amon.worker` | `worker.wasm`: una instancia por Worker, sobre `amon.world` | – |
+| `bots` | `amon.bots` | jugadores simulados | `tools/bots/` |
+| `golden` | `amon.golden` | lector de casos y casos generados con el TypeScript | – |
+
+Un paquete no usa a otro que no esté en su `package.blood`. `caps: []` en todo salvo `server` y `bots`.
+
+## Reglas
+- Blood 0.0.23, fijada. Antes de escribir: `tc/share/skill/SKILL.md` y sus `references/` (en la Mac, `~/.commercy-ops/tmp-C-1131/blood/tc/share/skill/`). Las firmas de `std` están en `std.sig` y las de los paquetes, en `pkg.sig`, al lado; ejemplos y fuentes en `~/.commercy-ops/tmp-C-1131/blood/src-blood` (commit posterior: ante diferencias manda 0.0.23).
+- Se compila con `blood/scripts/blood.sh`. Con más gente trabajando a la vez, `AISLADO="<mis paquetes>"`: copia propia, donde lo de los demás está como en el último commit.
+- `firmas.blood` tiene las firmas públicas sin cuerpo. Al implementar una se la borra de ahí; el archivo desaparece cuando queda vacío. Una firma no se cambia por cuenta propia: se avisa a quien integra. Sumar funciones propias, sí.
+- **Números:** en TypeScript todo es f64. Acá también: se calcula en `f64`, en el mismo orden de operaciones, y `f32` aparece solo donde allá hay `Float32Array` o `Math.fround` (`.to_f32()`). `Math.imul`, `>>>` y compañía van en `u32`/`i32` con `@overflow(wrap)` o `wrapping_*`. `Math.round(x)` no es `(x + 0.5).floor()` en los bordes: ver `js_round` en `protocol/codec.blood`. En `worldgen`, solo `+ - * /`, enteros, `sqrt`, `floor`, `abs`, `min` y `max`: ni `mul_add` ni trigonometría.
+- Enumerados de red: `u8` con constantes (`amon.protocol.ItemId.WOOD`). `null` es `Option`. Inventarios: `mut` + `bool`, todo o nada.
+- Lo que llega por red es hostil: tamaño, rango y finitud antes de usarlo, sin `[i]` que pueda pasarse ni aritmética que pueda desbordar (en Blood las dos cosas frenan el programa). Tablas con claves que elige un cliente: `std.SecureMap`.
+- Código e identificadores en inglés; comentarios y textos visibles en español rioplatense. Los textos, solo en `ui/textos.blood` y `server/texts.blood`.
+- Sin copias escondidas en lo que corre por paso o por cuadro: búferes reutilizados, `get_view`, `v[i]`.
+- Tests en `*_tests.blood` al lado del código. Cada caso de las pruebas de TypeScript del módulo tiene el suyo.
+
+## Servidor de juego
+`server/game/` se reparte en `core` (estado y avisos), `players` (jugadores, combate, recursos, bucle), `build` (construcción, armario, cerraduras, explosivos) y `craft` (fabricación, contenedores, bolsas, sitios). El estado es un solo `Core`; se pasa él y el número de lo que se toca. Las filas se editan en su lugar: `if g.players.at(id) is .Some(i) { g.players.rows[i].hp -= 5 }`; `i` no se guarda de una llamada a otra.
+
+## Casos generados
+`golden/gen/<modulo>.ts` corre el TypeScript actual y escribe `golden/casos/<modulo>.txt` (formato en `golden/golden.blood`). Cada módulo tiene un `golden_tests.blood` que los recorre: `std.sys.Fs.read_text("golden/casos/<modulo>.txt")` (la raíz es `blood/`). El nombre de cada caso es el de la función en Blood y los argumentos van en el orden de su firma.
+
+## Estado en WASM
+Blood no tiene variables globales: el estado vive en una caja (`std.hot.box_new`) y cada `@export` recibe su número. Se saca con `box_take`, se usa y se devuelve con `box_put`. Por eso JavaScript nunca llama a un `@export` mientras corre otro: el puente encola.
+
+### Lo que exportan `client.wasm` y `worker.wasm`
+`h` es la caja de estado. `[u8]` llega como puntero + largo, en memoria pedida con `blood_alloc` y liberada por el puente al volver. Los `u32` llamados `on`, `ok` o `down` son 0 o 1.
+```
+amon_init(query: [u8], served: [u8], width: u32, height: u32, dpr: f64) -> u64     served = host:puerto de la página, vacío en el programa instalado
+amon_frame(h, now: f64)                      un cuadro (requestAnimationFrame)
+amon_resize(h, width: u32, height: u32, dpr: f64)
+amon_key(h, code: [u8], down: u32, repeat: u32)          code = KeyboardEvent.code
+amon_pointer_move(h, dx: f64, dy: f64)       con el mouse tomado
+amon_pointer_button(h, button: u32, down: u32)
+amon_wheel(h, dy: f64)
+amon_lock_changed(h, on: u32)                pointer lock
+amon_blur(h)
+amon_fetched(h, id: u32, ok: u32, blob: u32, bytes: u32)
+amon_image(h, id: u32, image: u32, width: u32, height: u32)     image 0 = falló
+amon_worker_message(h, worker: u32, data: [u8], blob: u32)
+amon_socket_open(h, id: u32) · amon_socket_message(h, id: u32, data: [u8]) · amon_socket_close(h, id: u32)
+amon_timer(h, id: u32)
+amon_ui_event(h, handler: u32, kind: u32, value: [u8], x: f64, y: f64)     lo que declaró `ui`
+amon_query(h, name: [u8], args: [u8], mut out: [u8]) -> u32     `window.__amon`: JSON; devuelve el largo (si no entra, se repite con más lugar)
+
+worker.wasm:  amon_worker_init() -> u64 · amon_worker_message(h, data: [u8], blob: u32)
+```
+
+## Lo que queda en TypeScript, y por qué
+- `web/puente/`: WebGL2, WebSocket, mouse, audio, imágenes y DOM solo existen en JavaScript.
+- `desktop/` (Electron), `tools/assets/` (Blender) y `tools/e2e`, `tools/medir` (Playwright).
+- `golden/gen/`: saca los casos del código TypeScript; se va con él.

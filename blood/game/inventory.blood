@@ -1,0 +1,166 @@
+/// Inventario de 30 casillas (0–5 = barra rápida) y contenedores de cualquier tamaño: son la misma lista.
+/// Cambian el que reciben y nunca crean ni pierden unidades. Con `false` no cambió nada.
+/// Espejo de `shared/src/game/inventory.ts`.
+namespace amon.game
+
+const EMPTY: amon.protocol.InventorySlot = amon.protocol.InventorySlot {}
+
+pub fn create_inventory(slots: u64) -> Vec<amon.protocol.InventorySlot> { Vec.filled(slots, EMPTY) }
+
+/// Casilla del inventario del jugador.
+pub fn is_slot(index: u8) -> bool { index.to_u64() < amon.protocol.INVENTORY_SLOTS }
+
+/// La casilla, o una vacía si el número no existe.
+pub fn slot_at(inv: Vec<amon.protocol.InventorySlot>, index: u8) -> amon.protocol.InventorySlot { if index.to_u64() < inv.len() { inv[index] } else { EMPTY } }
+
+/// Unidades de un objeto en todo el inventario (sin contar las balas cargadas en un arma).
+pub fn count_item(inv: Vec<amon.protocol.InventorySlot>, item: u8) -> u32 {
+    let total: u32 = 0
+    for slot in inv { if slot.item == item { total += slot.count.to_u32() } }
+    total
+}
+
+/// Agrega lo que entre: primero completa pilas y después usa casillas vacías. `extra` = balas cargadas.
+/// Devuelve cuánto entró.
+pub fn add_item(mut inv: Vec<amon.protocol.InventorySlot>, item: u8, count: u32, extra: u16) -> u32 {
+    let end = inv.len()
+    add_item_in(mut inv, item, count, extra, 0, end)
+}
+
+/// `add_item` solo en las casillas de `start` a `end` (sin contar `end`).
+pub fn add_item_in(mut inv: Vec<amon.protocol.InventorySlot>, item: u8, count: u32, extra: u16, start: u64, end: u64) -> u32 {
+    let max = item_def(item).max_stack
+    if max == 0 { return 0 }
+    let last = std.num.min(end, inv.len())
+    let left = count
+    if max > 1 {
+        for i in start..last {
+            if left == 0 { break }
+            let slot = inv[i]
+            let has = slot.count.to_u32()
+            if slot.item != item || has >= max { continue }
+            let room = std.num.min(left, max - has)
+            inv[i].count = (has + room).to_u16()
+            left -= room
+        }
+    }
+    for i in start..last {
+        if left == 0 { break }
+        if inv[i].item != amon.protocol.ItemId.NONE { continue }
+        let put = std.num.min(left, max)
+        inv[i] = amon.protocol.InventorySlot { item, count: put.to_u16(), extra }
+        left -= put
+    }
+    count - left
+}
+
+/// Agrega una lista (lo fabricado, lo devuelto). Devuelve lo que no entró: va a una bolsa.
+pub fn add_all(mut inv: Vec<amon.protocol.InventorySlot>, items: Vec<Cost>) -> Vec<Cost> {
+    let rest: Vec<Cost> = []
+    for c in items {
+        let added = add_item(mut inv, c.item, c.count, 0)
+        if added < c.count { rest.push(Cost { item: c.item, count: c.count - added }) }
+    }
+    rest
+}
+
+/// Saca `count` unidades de donde haya, empezando por el fondo. `false` si no alcanza.
+pub fn take_item(mut inv: Vec<amon.protocol.InventorySlot>, item: u8, count: u32) -> bool {
+    if count == 0 || item == amon.protocol.ItemId.NONE || count_item(inv, item) < count { return false }
+    let left = count
+    let i = inv.len()
+    while i > 0 && left > 0 {
+        i -= 1
+        if inv[i].item != item { continue }
+        let taken = std.num.min(left, inv[i].count.to_u32())
+        reduce(mut inv, i, taken)
+        left -= taken
+    }
+    true
+}
+
+/// Saca `count` unidades de una casilla puntual. `false` si no están.
+pub fn take_from_slot(mut inv: Vec<amon.protocol.InventorySlot>, index: u8, count: u32) -> bool {
+    if count == 0 || slot_at(inv, index).count.to_u32() < count { return false }
+    reduce(mut inv, index.to_u64(), count)
+    true
+}
+
+/// Quien llama ya miró que haya `count`.
+priv fn reduce(mut inv: Vec<amon.protocol.InventorySlot>, index: u64, count: u32) { inv[index] = less(inv[index], count) }
+
+priv fn less(slot: amon.protocol.InventorySlot, count: u32) -> amon.protocol.InventorySlot {
+    let left = slot.count.to_u32() - count
+    if left == 0 { EMPTY } else { amon.protocol.InventorySlot { count: left.to_u16(), ..slot } }
+}
+
+/// Mover `count` de una casilla a otra: a una vacía mueve o parte; a una igual, apila lo que entre; a una
+/// distinta, intercambia si se mueve la pila entera. Devuelve cómo quedan las dos.
+priv fn move_between(source: amon.protocol.InventorySlot, target: amon.protocol.InventorySlot, count: u32) -> Option<(amon.protocol.InventorySlot, amon.protocol.InventorySlot)> {
+    if source.item == amon.protocol.ItemId.NONE || count == 0 || count > source.count.to_u32() { return .None }
+    if target.item == amon.protocol.ItemId.NONE { return .Some((less(source, count), amon.protocol.InventorySlot { count: count.to_u16(), ..source })) }
+    let max = item_def(source.item).max_stack
+    if target.item == source.item && max > 1 {
+        let has = target.count.to_u32()
+        if has >= max { return .None }
+        let moved = std.num.min(count, max - has)
+        return .Some((less(source, moved), amon.protocol.InventorySlot { count: (has + moved).to_u16(), ..target }))
+    }
+    if count == source.count.to_u32() { .Some((target, source)) } else { .None }
+}
+
+/// Lo que pide `MoveItem`: mueve, parte, apila o intercambia. `false` si no se puede o no cambia nada.
+pub fn move_item(mut inv: Vec<amon.protocol.InventorySlot>, from: u8, to: u8, count: u32) -> bool {
+    if from.to_u64() >= inv.len() || to.to_u64() >= inv.len() || from == to { return false }
+    let .Some(moved) = move_between(inv[from], inv[to], count) else { return false }
+    inv[from] = moved.0
+    inv[to] = moved.1
+    true
+}
+
+/// Como `move_item`, de un contenedor a otro de cualquier tamaño. `to = ANY_SLOT` deja lo que entre donde
+/// entre, sin intercambiar.
+pub fn transfer(mut from_inv: Vec<amon.protocol.InventorySlot>, mut to_inv: Vec<amon.protocol.InventorySlot>, from: u8, to: u8, count: u32) -> bool {
+    let end = to_inv.len()
+    transfer_in(mut from_inv, mut to_inv, from, to, count, 0, end)
+}
+
+/// `transfer` solo a las casillas de `start` a `end` (sin contar `end`).
+pub fn transfer_in(mut from_inv: Vec<amon.protocol.InventorySlot>, mut to_inv: Vec<amon.protocol.InventorySlot>, from: u8, to: u8, count: u32, start: u64, end: u64) -> bool {
+    if from.to_u64() >= from_inv.len() { return false }
+    let source = from_inv[from]
+    if to == amon.protocol.ANY_SLOT {
+        if source.item == amon.protocol.ItemId.NONE || count == 0 || count > source.count.to_u32() { return false }
+        let added = add_item_in(mut to_inv, source.item, count, source.extra, start, end)
+        if added == 0 { return false }
+        reduce(mut from_inv, from.to_u64(), added)
+        return true
+    }
+    let at = to.to_u64()
+    if at >= to_inv.len() || at < start || at >= end { return false }
+    let .Some(moved) = move_between(source, to_inv[at], count) else { return false }
+    from_inv[from] = moved.0
+    to_inv[at] = moved.1
+    true
+}
+
+/// Pasa todo lo que entre de un inventario a otro (bolsa → jugador), con las balas cargadas.
+pub fn transfer_all(mut from_inv: Vec<amon.protocol.InventorySlot>, mut to_inv: Vec<amon.protocol.InventorySlot>) {
+    for i in 0..from_inv.len() {
+        let slot = from_inv[i]
+        if slot.item == amon.protocol.ItemId.NONE { continue }
+        let added = add_item(mut to_inv, slot.item, slot.count.to_u32(), slot.extra)
+        reduce(mut from_inv, i, added)
+    }
+}
+
+/// ¿No queda nada?
+pub fn is_empty(inv: Vec<amon.protocol.InventorySlot>) -> bool {
+    for slot in inv { if slot.item != amon.protocol.ItemId.NONE { return false } }
+    true
+}
+
+/// Cambia las balas cargadas de una casilla. Quien llama compensa la munición (ver `fire_control.blood`).
+pub fn set_loaded(mut inv: Vec<amon.protocol.InventorySlot>, index: u8, loaded: u16) {
+    if index.to_u64() < inv.len() { inv[index].extra = loaded }
+}

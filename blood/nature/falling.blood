@@ -1,0 +1,357 @@
+/// Lo que pasa cuando un recurso se agota cerca: el árbol se inclina, cruje, cae siguiendo la ladera, rebota y se hunde;
+/// la piedra se parte en pedazos que ruedan. Es solo dibujo: para el choque ya no están. Se dibujan con las mismas
+/// mallas y materiales que los que siguen en pie, así que no cambian de aspecto al caer.
+namespace amon.nature
+
+const MAX_FALLS: u64 = 10
+const MAX_CHUNKS: u64 = 48
+const FALL_GRAVITY: f64 = 9.81
+/// Segundos acostado antes de hundirse, y lo que tarda.
+const LYING_SECONDS: f64 = 7.0
+const SINK_SECONDS: f64 = 4.0
+const CHUNK_SECONDS: f64 = 9.0
+/// El tronco se apoya en el tocón: la base sube hasta acá a medida que se acuesta.
+const STUMP_HEIGHT: f64 = 0.42
+
+pub struct FallKind {}
+/// Empieza a caer; `at` = la base.
+pub const FallKind.CREAK: u8 = 0
+/// Pegó en el suelo, de `at` a `tip`.
+pub const FallKind.DOWN: u8 = 1
+/// Se partió una piedra; `power` = su radio.
+pub const FallKind.SPLIT: u8 = 2
+
+/// Para el sonido, el polvo y la sacudida.
+@derive(Copy)
+pub struct FallEvent { pub kind: u8, pub at: amon.gfx.Vec3, pub tip: amon.gfx.Vec3 = amon.gfx.Vec3 {}, pub power: f64 = 0.0 }
+
+@derive(Copy)
+priv struct Fall {
+    prop: u8
+    /// La raíz no se mueve: de ahí sale el tono del árbol.
+    root: amon.gfx.Vec3
+    /// Matriz de cuando estaba en pie, sin el lugar.
+    base: amon.gfx.Mat4
+    way_x: f64
+    way_z: f64
+    length: f64
+    /// Desde la vertical, y su rapidez.
+    angle: f64 = 0.015
+    pace: f64 = 0.06
+    rest: f64
+    down: bool = false
+    lying: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct Chunk { prop: u8, at: amon.gfx.Vec3, vel: amon.gfx.Vec3, turn: amon.gfx.Quat, axis: amon.gfx.Vec3, spin: f64, size: f64, radius: f64, left: f64 }
+
+pub struct Falling {
+    falls: Vec<Fall> = []
+    chunks: Vec<Chunk> = []
+    pub events: Vec<FallEvent> = []
+    seed: u32 = 0x1f123bb5
+    row: Vec<f32> = []
+}
+
+priv fn Falling.roll(mut f: Falling) -> f64 {
+    f.seed ^= f.seed << 13
+    f.seed ^= f.seed >> 17
+    f.seed ^= f.seed << 5
+    f.seed.to_f64() / 4294967296.0
+}
+
+pub fn Falling.busy(f: Falling) -> bool { f.falls.len() > 0 || f.chunks.len() > 0 }
+
+/// Hasta dónde se inclina: lo primero de la copa que toca el suelo de ese lado.
+priv fn rest_angle(v: Vegetation, root: amon.gfx.Vec3, way_x: f64, way_z: f64, length: f64) -> f64 {
+    let highest: f64 = -1.2
+    for part in [0.3f64, 0.5, 0.7, 0.85, 1.0] {
+        let far = length * part
+        let ground = v.height_at(root.x + way_x * far, root.z + way_z * far) ?? root.y
+        // Las ramas de abajo no dejan que el tronco toque el suelo.
+        let cushion = if part < 0.8 { 0.55 } else { 0.15 }
+        highest = highest.max((ground + cushion - root.y - STUMP_HEIGHT).atan2(far))
+    }
+    (std.f64.PI / 2.0 - highest).max(0.6).min(2.3)
+}
+
+/// Se agotó `resource_id`; quien lo hizo está en `from`. Hay que llamarla antes de `set_resource`. `false` = nada que mostrar.
+pub fn Vegetation.fell(mut v: Vegetation, resource_id: u32, from_x: f64, from_z: f64) -> bool {
+    let key = resource_id >> RESOURCE_BITS
+    if key >= v.per_side * v.per_side || v.gone.contains(resource_id) { return false }
+    let .Some(p) = plot_index(v, key % v.per_side, key / v.per_side) else { return false }
+    let i = (resource_id & RESOURCE_MASK).to_u64()
+    if i >= v.plots[p].gone.len() || (i + 1) * 16 > v.plots[p].ground.matrices.len() { return false }
+    let kind = v.plots[p].ground.props.kind[i]
+    if kind == amon.worldgen.PropKind.BUSH { return false }
+    let root = amon.gfx.vec3(v.plots[p].ground.props.x[i].to_f64(), v.plots[p].ground.props.y[i].to_f64(), v.plots[p].ground.props.z[i].to_f64())
+    let scale = v.plots[p].ground.props.scale[i].to_f64()
+    v.dirty = true
+    if !is_tree(kind) {
+        split(mut v, kind, root, scale)
+        return true
+    }
+    if v.falling.falls.len() >= MAX_FALLS { let _ = try v.falling.falls.swap_remove(0) }
+    let base = amon.gfx.Mat4.identity()
+    for k in 0..12 { base.m[k] = v.plots[p].ground.matrices[i * 16 + k].to_f64() }
+    base.m[3] = 0.0
+    base.m[7] = 0.0
+    base.m[11] = 0.0
+    // Se va para el lado contrario de quien pega, apenas torcido.
+    let dx = root.x - from_x
+    let dz = root.z - from_z
+    let away = if dx * dx + dz * dz > 0.01 { dx.atan2(dz) } else { v.falling.roll() * std.f64.TAU }
+    let (way_x, way_z) = (away + (v.falling.roll() - 0.5) * 0.7).sin_cos()
+    let tall = v.card_sizes[kind.to_u64() * 4 + 1].to_f64()
+    let length = (if tall > 1.0 { tall } else { simple_height(kind) }) * scale
+    let rest = rest_angle(v, root, way_x, way_z, length)
+    v.falling.falls.push(Fall { prop: kind, root, base, way_x, way_z, length, rest })
+    v.falling.events.push(FallEvent { kind: FallKind.CREAK, at: root })
+    true
+}
+
+/// Dónde está un recurso de un sector cargado.
+pub fn Vegetation.resource_at(v: Vegetation, resource_id: u32) -> Option<amon.gfx.Vec3> {
+    let key = resource_id >> RESOURCE_BITS
+    if key >= v.per_side * v.per_side { return .None }
+    let .Some(p) = plot_index(v, key % v.per_side, key / v.per_side) else { return .None }
+    let i = (resource_id & RESOURCE_MASK).to_u64()
+    if i >= v.plots[p].gone.len() { return .None }
+    .Some(amon.gfx.vec3(v.plots[p].ground.props.x[i].to_f64(), v.plots[p].ground.props.y[i].to_f64(), v.plots[p].ground.props.z[i].to_f64()))
+}
+
+/// De 5 a 8 pedazos con la misma piedra, achicada.
+priv fn split(mut v: Vegetation, kind: u8, root: amon.gfx.Vec3, scale: f64) {
+    let radius = (if kind == amon.worldgen.PropKind.ROCK_LARGE { 1.75 } else if kind == amon.worldgen.PropKind.ROCK_SMALL { 0.5 } else { 1.05 }) * scale
+    let count = 5 + (v.falling.roll() * 3.99).to_u64()
+    for i in 0..count {
+        if v.falling.chunks.len() >= MAX_CHUNKS { let _ = try v.falling.chunks.swap_remove(0) }
+        let a = (i.to_f64() + v.falling.roll() * 0.7) / count.to_f64() * std.f64.TAU
+        let (sin, cos) = a.sin_cos()
+        let part = 0.24 + v.falling.roll() * 0.20
+        let out = radius * (0.25 + v.falling.roll() * 0.3)
+        let push = 0.9 + v.falling.roll() * 1.5
+        let axis = amon.gfx.vec3(v.falling.roll() - 0.5, v.falling.roll() - 0.5, v.falling.roll() - 0.49).normalize()
+        v.falling.chunks.push(Chunk {
+            prop: kind, at: amon.gfx.vec3(root.x + cos * out, root.y + radius * (0.3 + v.falling.roll() * 0.45), root.z + sin * out)
+            vel: amon.gfx.vec3(cos * push, 0.8 + v.falling.roll() * 1.6, sin * push)
+            turn: amon.gfx.Quat.from_axis_angle(axis, v.falling.roll() * std.f64.TAU), axis, spin: 2.0 + v.falling.roll() * 5.0
+            size: scale * part, radius: radius * part * 0.62, left: CHUNK_SECONDS * (0.85 + v.falling.roll() * 0.3)
+        })
+    }
+    v.falling.events.push(FallEvent { kind: FallKind.SPLIT, at: root, power: radius })
+}
+
+/// Péndulo invertido: arranca despacio y se acelera solo.
+priv fn lean(mut f: Fall, dt: f64) -> f64 {
+    let hit: f64 = 0.0
+    let parts = (dt / 0.01).ceil().max(1.0)
+    let h = dt / parts
+    for _ in 0..parts.to_u64() {
+        f.pace += 2.1 * FALL_GRAVITY / f.length.max(3.0) * f.angle.sin() * h
+        // Las fibras que todavía aguantan, y el aire en la copa.
+        f.pace -= f.pace * (if f.angle < 0.12 { 0.5 } else { 0.12 }) * h
+        f.angle += f.pace * h
+        if f.angle < f.rest { continue }
+        f.angle = f.rest
+        if f.pace > 0.12 {
+            hit = hit.max(f.pace * f.length)
+            f.pace *= -0.17
+        } else { f.pace = 0.0 }
+    }
+    hit
+}
+
+priv fn roll_chunk(mut c: Chunk, v: Vegetation, dt: f64) {
+    c.left -= dt
+    c.vel.y -= FALL_GRAVITY * dt
+    c.at = c.at.add_scaled(c.vel, dt)
+    c.turn = amon.gfx.Quat.from_axis_angle(c.axis, c.spin * dt).mul(c.turn).normalize()
+    let .Some(ground) = v.height_at(c.at.x, c.at.z) else { return }
+    if c.at.y > ground + c.radius { return }
+    let e = 0.3
+    let gx = ((v.height_at(c.at.x + e, c.at.z) ?? ground) - (v.height_at(c.at.x - e, c.at.z) ?? ground)) / (2.0 * e)
+    let gz = ((v.height_at(c.at.x, c.at.z + e) ?? ground) - (v.height_at(c.at.x, c.at.z - e) ?? ground)) / (2.0 * e)
+    let up = 1.0 / (1.0 + gx * gx + gz * gz).sqrt()
+    let n = amon.gfx.vec3(-gx * up, up, -gz * up)
+    c.at.y = ground + c.radius
+    let into = c.vel.dot(n)
+    if into < 0.0 { c.vel = c.vel.add_scaled(n, -into * (if into < -0.6 { 1.24 } else { 1.0 })) }
+    // Rueda sobre el suelo: el giro sale de la velocidad. En llano se frena; en la ladera sigue.
+    let rub: f64 = if into < -0.6 { 6.0 } else { 1.7 }
+    c.vel = c.vel.scale((-rub * dt).exp())
+    let speed = c.vel.length()
+    if speed < 0.12 && n.y > 0.85 {
+        c.vel = amon.gfx.Vec3 {}
+        c.spin = 0.0
+        return
+    }
+    let across = n.cross(c.vel)
+    if across.length() > 0.01 { c.axis = across.normalize() }
+    c.spin = speed / c.radius.max(0.05)
+}
+
+/// Avanza lo que está cayendo; mientras haya algo, el reparto se rehace en cada cuadro.
+pub fn Vegetation.step_falling(mut v: Vegetation, dt: f64) {
+    if !v.falling.busy() || !(dt > 0.0) { return }
+    v.dirty = true
+    let i: u64 = 0
+    while i < v.falling.falls.len() {
+        let f = v.falling.falls[i]
+        let hit = lean(mut f, dt)
+        if hit > 0.0 && !f.down {
+            f.down = true
+            let from = f.root.add(amon.gfx.vec3(0.0, STUMP_HEIGHT * 0.5, 0.0))
+            let reach = f.length * f.rest.sin()
+            let x = f.root.x + f.way_x * reach
+            let z = f.root.z + f.way_z * reach
+            v.falling.events.push(FallEvent { kind: FallKind.DOWN, at: from, tip: amon.gfx.vec3(x, v.height_at(x, z) ?? f.root.y, z), power: hit })
+        }
+        if f.down { f.lying += dt }
+        v.falling.falls[i] = f
+        if f.lying > LYING_SECONDS + SINK_SECONDS { let _ = try v.falling.falls.swap_remove(i) } else { i += 1 }
+    }
+    let k: u64 = 0
+    while k < v.falling.chunks.len() {
+        let c = v.falling.chunks[k]
+        roll_chunk(mut c, v, dt)
+        v.falling.chunks[k] = c
+        if c.left <= 0.0 { let _ = try v.falling.chunks.swap_remove(k) } else { k += 1 }
+    }
+}
+
+priv fn fall_matrix(f: Fall) -> amon.gfx.Mat4 {
+    // Girar alrededor de la raíz, hacia `way`.
+    let turn = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(f.way_z, 0.0, -f.way_x), f.angle)
+    let s = f.angle.sin()
+    let sunk = ((f.lying - LYING_SECONDS) / SINK_SECONDS).max(0.0)
+    let at = f.root.add(amon.gfx.vec3(0.0, STUMP_HEIGHT * s * s - sunk * sunk * 3.2, 0.0))
+    amon.gfx.Mat4.compose(at, turn, amon.gfx.vec3(1.0, 1.0, 1.0)).mul(f.base)
+}
+
+/// Lo suma a las listas ya repartidas, en el nivel que toca por distancia y en la sombra cercana.
+priv fn list_falling(mut lists: Vec<PropList>, mut f: Falling, bands: [Band; 3], cx: f64, cz: f64) {
+    for i in 0..f.falls.len() + f.chunks.len() {
+        f.row.clear()
+        let kind: u8 = 0
+        let x: f64 = 0.0
+        let z: f64 = 0.0
+        if i < f.falls.len() {
+            let one = f.falls[i]
+            kind = one.prop
+            x = one.root.x
+            z = one.root.z
+            fall_matrix(one).push(mut f.row)
+        } else {
+            let c = f.chunks[i - f.falls.len()]
+            kind = c.prop
+            x = c.at.x
+            z = c.at.z
+            let sunk = (1.0 - c.left).max(0.0) * c.radius * 2.2
+            let size = amon.gfx.vec3(c.size, c.size, c.size)
+            // El modelo se apoya en su base: se gira por el medio.
+            amon.gfx.Mat4.compose(c.at.add(amon.gfx.vec3(0.0, -sunk, 0.0)), c.turn, size).mul(amon.gfx.Mat4.translation(amon.gfx.vec3(0.0, -0.45, 0.0))).push(mut f.row)
+        }
+        let d = (x - cx).hypot(z - cz)
+        let k = kind.to_u64() * LISTS
+        if d < bands[0].out1 { put_copy(mut lists[k], f.row, 0) }
+        if d > bands[1].in0 && d < bands[1].out1 { put_copy(mut lists[k + 1], f.row, 0) }
+        if d > bands[2].in0 { put_copy(mut lists[k + 2], f.row, 0) }
+        if d < 85.0 { put_copy(mut lists[k + 3], f.row, 0) }
+    }
+}
+
+// — Tocones —
+
+const RING_SIDE: u64 = 64
+
+/// La madera cortada: anillos corridos del centro y alguna rajadura.
+priv fn ring_pixels() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(RING_SIDE * RING_SIDE * 4)
+    for y in 0..RING_SIDE {
+        for x in 0..RING_SIDE {
+            let u = (x.to_f64() + 0.5) / 32.0 - 1.0
+            let w = (y.to_f64() + 0.5) / 32.0 - 1.0
+            let a = w.atan2(u)
+            let d = (u + 0.07).hypot(w - 0.05) * (1.0 + 0.05 * (a * 3.0).sin() + 0.03 * (a * 7.0 + 1.0).sin())
+            let ring = 0.5 + 0.5 * (d * 44.0 + (a * 2.0).sin()).sin()
+            let crack = if (a - 0.8).abs() < 0.05 * (1.1 - d) || (a + 2.1).abs() < 0.04 * (1.0 - d * 0.6) { 0.45 } else { 1.0 }
+            // La corteza al borde y el corazón más oscuro.
+            let shade = (0.74 + 0.26 * ring) * crack * (if d > 0.93 { 0.35 } else if d < 0.16 { 0.8 } else { 1.0 })
+            for c in [196.0f64, 158.0, 108.0] { out.push((c * shade).to_u8()) }
+            out.push(255)
+        }
+    }
+    out
+}
+
+/// Tronco cortado, con las raíces que se abren. `top` da la tapa; si no, el costado.
+priv fn stump_shape(top: bool) -> amon.gfx.Geometry {
+    let g = amon.gfx.Geometry {}
+    let around: u64 = 18
+    let rows: [[f64; 2]; 5] = [[-0.35, 0.40], [0.0, 0.345], [0.10, 0.285], [0.24, 0.255], [STUMP_HEIGHT, 0.245]]
+    let count: u64 = if top { 1 } else { 5 }
+    for k in 0..count {
+        let row = rows[if top { 4 } else { k }]
+        for i in 0..around + 1 {
+            let a = i.to_f64() / around.to_f64() * std.f64.TAU
+            let (sin, cos) = a.sin_cos()
+            let flare = (row[1] - 0.24).max(0.0) * 1.6
+            let r = row[1] * (1.0 + 0.04 * (a * 3.0).sin() + 0.03 * (a * 5.0 + 1.0).sin()) + flare * (0.5 + 0.5 * (a * 4.0 + 0.6).sin()) * 0.5
+            // El corte queda en dos escalones, como de hacha.
+            let y = row[0] + (if row[0] == STUMP_HEIGHT { (if cos > 0.15 { 0.05 } else { 0.0 }) + 0.012 * (a * 7.0).sin() } else { 0.0 })
+            let spot: [f64; 3] = [cos * r, y, sin * r]
+            for n in spot { g.position.push(n.to_f32()) }
+            let out: [f64; 3] = if top { [0.0, 1.0, 0.0] } else { [cos * 0.95, 0.3, sin * 0.95] }
+            for n in out { g.normal.push(n.to_f32()) }
+            if top {
+                g.uv.push((0.5 + cos * 0.49).to_f32())
+                g.uv.push((0.5 + sin * 0.49).to_f32())
+            } else {
+                g.uv.push((i.to_f64() / around.to_f64()).to_f32())
+                g.uv.push((row[0] * 0.6).to_f32())
+            }
+            // Cuánto se mueve con el viento, rama y oclusión: lo leen los materiales de los árboles.
+            let sway: [f64; 4] = [0.0, 0.0, if k == 0 { 0.35 } else { 0.9 }, 1.0]
+            for n in sway { g.color.push(n.to_f32()) }
+        }
+    }
+    let across = (around + 1).to_u32()
+    if top {
+        let middle = g.count().to_u32()
+        for n in [0.0f64, STUMP_HEIGHT + 0.02, 0.0] { g.position.push(n.to_f32()) }
+        for n in [0.0f64, 1.0, 0.0] { g.normal.push(n.to_f32()) }
+        for _ in 0..2 { g.uv.push(0.5) }
+        for n in [0.0f64, 0.0, 0.95, 1.0] { g.color.push(n.to_f32()) }
+        for i in 0u32..18 { for n in [middle, i + 1, i] { g.index.push(n) } }
+        return g
+    }
+    for k in 0u32..4 {
+        for i in 0u32..18 {
+            let a = k * across + i
+            let b = a + across
+            for n in [a, b, a + 1, a + 1, b, b + 1] { g.index.push(n) }
+        }
+    }
+    g
+}
+
+/// Suma los tocones a la última lista; `bark` = el material del tronco de un pino.
+priv fn make_stumps(mut v: Vegetation, mut r: amon.gfx.Renderer, bark: u32) needs { amon.web.Gl } {
+    let list = DRAWN * LISTS
+    if v.lists[list].parts.len() > 0 { return }
+    let texture = r.texture(amon.gfx.TextureSpec { width: 64, height: 64, format: .Srgb8, mipmaps: true, anisotropy: 4.0 })
+    r.write_pixels(texture, 0, ring_pixels())
+    r.mipmaps(texture)
+    let cut = r.material(prop_material(amon.gfx.Material { name: "corte", map: texture, roughness: 0.9 }, true, false, v.bands[0], 0.0))
+    for top in [false, true] {
+        let shape = r.geometry(stump_shape(top), amon.gfx.TRIANGLES)
+        let sway = r.buffer_of(shape, amon.gfx.attribute_location("color") ?? 3)
+        let ready = r.with_copies(shape, [amon.gfx.Attribute { location: amon.gfx.attribute_location("sway") ?? 6, buffer: sway, size: 4 }])
+        let mesh = r.instanced(ready, 128)
+        let material = if top { cut } else { bark }
+        v.lists[list].parts.push(ListPart { mesh, material })
+        r.prepare(amon.gfx.Draw { mesh, material })
+    }
+}

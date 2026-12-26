@@ -1,0 +1,116 @@
+/// Los casos de `shared/test/game-crafting.test.ts`.
+namespace amon.game
+
+/// Encola todo, sin nada aprendido y con la mejor mesa.
+priv fn queue_of(mut v: Vec<amon.protocol.InventorySlot>, wanted: Vec<Cost>) -> Vec<CraftJob> {
+    let queue: Vec<CraftJob> = []
+    for w in wanted { assert enqueue(mut queue, mut v, [], w.item, w.count, 3) == amon.protocol.ActionCode.OK }
+    queue
+}
+
+test "encolar cobra todo junto y arranca con el tiempo entero" {
+    let v = bag_of([of(amon.protocol.ItemId.WOOD, 100), of(amon.protocol.ItemId.STONE, 50)])
+    let queue = queue_of(mut v, [of(amon.protocol.ItemId.ARROW, 3)])
+    assert queue == [CraftJob { item: amon.protocol.ItemId.ARROW, count: 3, left_ms: 3000.0 }]
+    assert count_item(v, amon.protocol.ItemId.WOOD) == 25 && count_item(v, amon.protocol.ItemId.STONE) == 20
+}
+
+test "encolar sin poder, no cambia nada y dice por qué" {
+    let v = bag_of([of(amon.protocol.ItemId.WOOD, 5000), of(amon.protocol.ItemId.METAL, 5000), of(amon.protocol.ItemId.SCRAP, 1000)])
+    let rich = v.clone()
+    let queue: Vec<CraftJob> = []
+    let cases: Vec<(u8, u32, u8, u8)> = [
+        (amon.protocol.ItemId.METAL, 1, 3, amon.protocol.ActionCode.INVALID),
+        (amon.protocol.ItemId.NONE, 1, 3, amon.protocol.ActionCode.INVALID),
+        (200, 1, 3, amon.protocol.ActionCode.INVALID),
+        (amon.protocol.ItemId.HAMMER, 0, 3, amon.protocol.ActionCode.INVALID),
+        (amon.protocol.ItemId.HAMMER, 21, 3, amon.protocol.ActionCode.INVALID),
+        (amon.protocol.ItemId.HAMMER, std.u32.MAX, 3, amon.protocol.ActionCode.INVALID),
+        (amon.protocol.ItemId.MACHETE, 1, 3, amon.protocol.ActionCode.NOT_LEARNED),
+        (amon.protocol.ItemId.LANTERN, 1, 0, amon.protocol.ActionCode.NEEDS_WORKBENCH),
+        (amon.protocol.ItemId.WORKBENCH3, 1, 1, amon.protocol.ActionCode.NEEDS_WORKBENCH),
+        // Alcanza la madera pero no la tela: tampoco se lleva la madera.
+        (amon.protocol.ItemId.TORCH, 1, 0, amon.protocol.ActionCode.NO_RESOURCES),
+    ]
+    for t in cases { assert enqueue(mut queue, mut v, [], t.0, t.1, t.2) == t.3 }
+    assert queue.is_empty() && v == rich
+    for _i in 0..amon.protocol.MAX_CRAFT_JOBS { assert enqueue(mut queue, mut v, [], amon.protocol.ItemId.HAMMER, 1, 3) == amon.protocol.ActionCode.OK }
+    let paid = v.clone()
+    let full = queue.clone()
+    assert enqueue(mut queue, mut v, [], amon.protocol.ItemId.HAMMER, 1, 0) == amon.protocol.ActionCode.QUEUE_FULL
+    assert queue == full && v == paid
+}
+
+test "solo corre la primera, entrega lo que rinde y el tiempo que sobra pasa a la siguiente" {
+    let v = bag_of([of(amon.protocol.ItemId.WOOD, 1000), of(amon.protocol.ItemId.STONE, 100)])
+    let queue = queue_of(mut v, [of(amon.protocol.ItemId.ARROW, 2), of(amon.protocol.ItemId.HAMMER, 1)])
+    let whole = queue.clone()
+    assert step_craft(mut queue, 2999.0) == []
+    assert queue == [CraftJob { item: amon.protocol.ItemId.ARROW, count: 2, left_ms: 1.0 }, CraftJob { item: amon.protocol.ItemId.HAMMER, count: 1, left_ms: 5000.0 }]
+    assert step_craft(mut queue, 1.0) == [of(amon.protocol.ItemId.ARROW, 2)]
+    assert step_craft(mut queue, 4000.0) == [of(amon.protocol.ItemId.ARROW, 2)]
+    assert queue == [CraftJob { item: amon.protocol.ItemId.HAMMER, count: 1, left_ms: 4000.0 }]
+    assert step_craft(mut queue, 60000.0) == [of(amon.protocol.ItemId.HAMMER, 1)] && queue.is_empty()
+    // De una sola vez da lo mismo que de a pasos.
+    assert step_craft(mut whole, 11000.0) == [of(amon.protocol.ItemId.ARROW, 4), of(amon.protocol.ItemId.HAMMER, 1)] && whole.is_empty()
+}
+
+test "cancelar devuelve lo que falta, también la que está a medio hacer" {
+    let v = bag_of([of(amon.protocol.ItemId.WOOD, 1000), of(amon.protocol.ItemId.STONE, 100)])
+    let queue = queue_of(mut v, [of(amon.protocol.ItemId.ARROW, 3), of(amon.protocol.ItemId.HAMMER, 2)])
+    step_craft(mut queue, 4000.0)
+    let stepped = queue.clone()
+    assert cancel_craft(mut queue, 0) == Option.Some([of(amon.protocol.ItemId.WOOD, 50), of(amon.protocol.ItemId.STONE, 20)])
+    // La siguiente arranca de cero: no hereda el tiempo.
+    assert queue == [CraftJob { item: amon.protocol.ItemId.HAMMER, count: 2, left_ms: 5000.0 }]
+    let same = stepped.clone()
+    for index in [2u64, 255, std.u64.MAX] { assert cancel_craft(mut same, index).is_none() }
+    assert same == stepped
+    assert cancel_all(mut stepped) == [of(amon.protocol.ItemId.WOOD, 170), of(amon.protocol.ItemId.STONE, 20)] && stepped.is_empty()
+    assert cancel_all(mut stepped) == []
+}
+
+test "una cola guardada con una cantidad absurda no desborda" {
+    let job = CraftJob { item: amon.protocol.ItemId.WORKBENCH3, count: std.u32.MAX, left_ms: 1.0 }
+    let queue: Vec<CraftJob> = [job, job]
+    assert cancel_all(mut queue) == [of(amon.protocol.ItemId.METAL, std.u32.MAX), of(amon.protocol.ItemId.SCRAP, std.u32.MAX)]
+}
+
+test "lo devuelto que no entra se informa" {
+    let full = bag_of([of(amon.protocol.ItemId.BANDAGE, 145), of(amon.protocol.ItemId.WOOD, 900)])
+    assert add_all(mut full, [of(amon.protocol.ItemId.WOOD, 170), of(amon.protocol.ItemId.STONE, 20)]) == [of(amon.protocol.ItemId.WOOD, 70), of(amon.protocol.ItemId.STONE, 20)]
+}
+
+test "aprender: pide la mesa, gasta la chatarra y no se paga dos veces" {
+    let v = bag_of([of(amon.protocol.ItemId.SCRAP, 100)])
+    let rich = v.clone()
+    let learned: Vec<u8> = []
+    assert learn(mut learned, mut v, amon.protocol.ItemId.MACHETE, 0) == amon.protocol.ActionCode.NEEDS_WORKBENCH
+    // De fábrica o sin receta no hay nada que aprender.
+    assert learn(mut learned, mut v, amon.protocol.ItemId.HAMMER, 3) == amon.protocol.ActionCode.INVALID
+    assert learn(mut learned, mut v, amon.protocol.ItemId.METAL, 3) == amon.protocol.ActionCode.INVALID
+    let poor = bag_of([of(amon.protocol.ItemId.SCRAP, 29)])
+    assert learn(mut learned, mut poor, amon.protocol.ItemId.MACHETE, 1) == amon.protocol.ActionCode.NO_RESOURCES
+    assert learned.is_empty() && v == rich && poor == bag_of([of(amon.protocol.ItemId.SCRAP, 29)])
+    assert learn(mut learned, mut v, amon.protocol.ItemId.MACHETE, 2) == amon.protocol.ActionCode.OK
+    assert learned == [amon.protocol.ItemId.MACHETE] && count_item(v, amon.protocol.ItemId.SCRAP) == 70 && knows_recipe(learned, amon.protocol.ItemId.MACHETE)
+    assert learn(mut learned, mut v, amon.protocol.ItemId.MACHETE, 2) == amon.protocol.ActionCode.INVALID
+    assert learned == [amon.protocol.ItemId.MACHETE] && count_item(v, amon.protocol.ItemId.SCRAP) == 70
+}
+
+test "mesas y curaciones del contrato" {
+    assert workbench_level_of(amon.protocol.PieceKind.WORKBENCH1) == 1 && workbench_level_of(amon.protocol.PieceKind.WORKBENCH2) == 2
+    assert workbench_level_of(amon.protocol.PieceKind.WORKBENCH3) == 3 && workbench_level_of(amon.protocol.PieceKind.FURNACE) == 0
+    for d in ITEMS { assert heal_of(d.id).is_some() == (d.category == .Medical) }
+    assert heal_of(amon.protocol.ItemId.BANDAGE) == Option.Some(HealDef { hp: 20, use_ms: 2000.0 })
+    assert heal_of(amon.protocol.ItemId.SYRINGE) == Option.Some(HealDef { hp: 40, use_ms: 1000.0 })
+    assert heal_of(amon.protocol.ItemId.MEDKIT) == Option.Some(HealDef { hp: MAX_HP, use_ms: 4000.0 })
+}
+
+test "lo que se fabrica con un inventario casi lleno no se pierde" {
+    let v = bag_of([of(amon.protocol.ItemId.WOOD, 25), of(amon.protocol.ItemId.STONE, 10)])
+    assert add_item(mut v, amon.protocol.ItemId.ROCK, 28, 0) == 28
+    let queue = queue_of(mut v, [of(amon.protocol.ItemId.ARROW, 1)])
+    let rest = add_all(mut v, step_craft(mut queue, 3000.0))
+    assert rest == [] && count_item(v, amon.protocol.ItemId.ARROW) == 2
+}

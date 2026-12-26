@@ -1,0 +1,116 @@
+/// Dispersión simple de la luz en la atmósfera. En CPU: da la tabla del cielo y también la luz ambiente.
+/// Espejo de `client/src/render/world/scattering.ts`, con las mismas cuentas en el mismo orden.
+namespace amon.nature
+
+const EARTH: f64 = 6360000.0
+const TOP: f64 = 6420000.0
+const RAYLEIGH_R: f64 = 5.8e-6
+const RAYLEIGH_G: f64 = 13.5e-6
+const RAYLEIGH_B: f64 = 33.1e-6
+const OZONE_R: f64 = 0.65e-6
+const OZONE_G: f64 = 1.88e-6
+const OZONE_B: f64 = 0.085e-6
+const MIE: f64 = 1.1e-5
+const AIR_HEIGHT: f64 = 8000.0
+const HAZE_HEIGHT: f64 = 1200.0
+const FORWARD: f64 = 0.72
+const SKY_STEPS: u32 = 14
+const LIGHT_STEPS: u32 = 6
+const SUN_POWER: f64 = 21.0
+
+/// Metros hasta salir de la atmósfera.
+priv fn exit_length(y: f64, r2: f64, dy: f64) -> f64 {
+    let b = y * dy
+    let inside = b * b - r2 + TOP * TOP
+    -b + (if inside > 0.0 { inside } else { 0.0 }).sqrt()
+}
+
+/// Luz que llega desde `dir` (unitario, `y` arriba) con el astro en `sun`.
+pub fn sky_radiance(dir: amon.gfx.Vec3, sun: amon.gfx.Vec3) -> amon.gfx.Vec3 {
+    let dy = if dir.y > 0.0 { dir.y } else { 0.0 }
+    let y0 = EARTH + 60.0
+    let length = exit_length(y0, y0 * y0, dy)
+    let mu = dir.x * sun.x + dir.y * sun.y + dir.z * sun.z
+    let phase_r = 0.0596831 * (1.0 + mu * mu)
+    let phase_m = (0.1193662 * (1.0 - FORWARD * FORWARD) * (1.0 + mu * mu)) / ((2.0 + FORWARD * FORWARD) * (1.0 + FORWARD * FORWARD - 2.0 * FORWARD * mu).pow(1.5))
+    let od_r: f64 = 0.0
+    let od_m: f64 = 0.0
+    let red: f64 = 0.0
+    let green: f64 = 0.0
+    let blue: f64 = 0.0
+    // Pasos más cortos cerca del ojo, donde el aire es denso.
+    let previous: f64 = 0.0
+    for i in 0..SKY_STEPS {
+        let f = (i + 1).to_f64() / SKY_STEPS.to_f64()
+        let t1 = length * f * f
+        let step = t1 - previous
+        let t = previous + step * 0.5
+        previous = t1
+        let px = dir.x * t
+        let py = y0 + dy * t
+        let pz = dir.z * t
+        let r = (px * px + py * py + pz * pz).sqrt()
+        let h = r - EARTH
+        let d_r = (-h / AIR_HEIGHT).exp() * step
+        let d_m = (-h / HAZE_HEIGHT).exp() * step
+        od_r += d_r
+        od_m += d_m
+        let mu_s = (px * sun.x + py * sun.y + pz * sun.z) / r
+        // Sombra de la Tierra, con borde suave.
+        let under = 1.0 - (EARTH / r) * (EARTH / r)
+        let horizon = -(if under > 0.0 { under } else { 0.0 }).sqrt()
+        let lit = clamp01((mu_s - horizon + 0.035) / 0.05)
+        if lit <= 0.0 { continue }
+        let b = r * mu_s
+        let inside = b * b - r * r + TOP * TOP
+        let light_length = -b + (if inside > 0.0 { inside } else { 0.0 }).sqrt()
+        let l_r: f64 = 0.0
+        let l_m: f64 = 0.0
+        for j in 0..LIGHT_STEPS {
+            let tl = (light_length * (j.to_f64() + 0.5)) / LIGHT_STEPS.to_f64()
+            let high = (r * r + tl * tl + 2.0 * r * tl * mu_s).sqrt() - EARTH
+            let hl = if high > 0.0 { high } else { 0.0 }
+            l_r += (-hl / AIR_HEIGHT).exp()
+            l_m += (-hl / HAZE_HEIGHT).exp()
+        }
+        l_r *= light_length / LIGHT_STEPS.to_f64()
+        l_m *= light_length / LIGHT_STEPS.to_f64()
+        let air = od_r + l_r
+        let haze = MIE * 1.1 * (od_m + l_m)
+        red += (-(RAYLEIGH_R * air + haze + OZONE_R * air * 0.9)).exp() * lit * (d_r * RAYLEIGH_R * phase_r + d_m * MIE * phase_m)
+        green += (-(RAYLEIGH_G * air + haze + OZONE_G * air * 0.9)).exp() * lit * (d_r * RAYLEIGH_G * phase_r + d_m * MIE * phase_m)
+        blue += (-(RAYLEIGH_B * air + haze + OZONE_B * air * 0.9)).exp() * lit * (d_r * RAYLEIGH_B * phase_r + d_m * MIE * phase_m)
+    }
+    amon.gfx.vec3(red * SUN_POWER, green * SUN_POWER, blue * SUN_POWER)
+}
+
+/// Color de la luz directa después de cruzar el aire.
+pub fn sun_transmittance(sun_y: f64) -> amon.gfx.Vec3 {
+    let y0 = EARTH + 60.0
+    let mu = if sun_y > 0.004 { sun_y } else { 0.004 }
+    let length = exit_length(y0, y0 * y0, mu)
+    let od_r: f64 = 0.0
+    let od_m: f64 = 0.0
+    for i in 0u32..24 {
+        let f0 = i.to_f64() / 24.0
+        let f1 = (i + 1).to_f64() / 24.0
+        let t0 = length * f0 * f0
+        let t1 = length * f1 * f1
+        let t = (t0 + t1) / 2.0
+        let h = (y0 * y0 + t * t + 2.0 * y0 * t * mu).sqrt() - EARTH
+        od_r += (-h / AIR_HEIGHT).exp() * (t1 - t0)
+        od_m += (-h / HAZE_HEIGHT).exp() * (t1 - t0)
+    }
+    amon.gfx.vec3(
+        (-(RAYLEIGH_R + OZONE_R * 0.9) * od_r - MIE * 1.1 * od_m).exp(),
+        (-(RAYLEIGH_G + OZONE_G * 0.9) * od_r - MIE * 1.1 * od_m).exp(),
+        (-(RAYLEIGH_B + OZONE_B * 0.9) * od_r - MIE * 1.1 * od_m).exp(),
+    )
+}
+
+priv fn clamp01(v: f64) -> f64 { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+
+priv fn smooth(a: f64, b: f64, v: f64) -> f64 {
+    let t = clamp01((v - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}

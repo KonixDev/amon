@@ -1,0 +1,426 @@
+/// Vectores, cuaterniones, matrices 4×4 por columnas y recorte. Mismas cuentas y mismo orden que Three.js.
+/// En CPU todo es f64, como allá: con la cámara a miles de metros del origen, el arma en la mano temblaría en
+/// f32. Lo que va a la GPU sale con `Mat4.write` ya restado y en f32.
+namespace amon.gfx
+
+@derive(Copy, Eq)
+pub struct Vec3 {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+}
+
+pub fn vec3(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x, y, z } }
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { vec3(a.x + b.x, a.y + b.y, a.z + b.z) }
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { vec3(a.x - b.x, a.y - b.y, a.z - b.z) }
+pub fn Vec3.scale(a: Vec3, k: f64) -> Vec3 { vec3(a.x * k, a.y * k, a.z * k) }
+/// `a + b·k`.
+pub fn Vec3.add_scaled(a: Vec3, b: Vec3, k: f64) -> Vec3 { vec3(a.x + b.x * k, a.y + b.y * k, a.z + b.z * k) }
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+pub fn Vec3.length(a: Vec3) -> f64 { (a.x * a.x + a.y * a.y + a.z * a.z).sqrt() }
+pub fn Vec3.distance(a: Vec3, b: Vec3) -> f64 { a.sub(b).length() }
+/// El vector nulo queda nulo.
+pub fn Vec3.normalize(a: Vec3) -> Vec3 {
+    let l = a.length()
+    if l == 0.0 { a } else { a.scale(1.0 / l) }
+}
+pub fn Vec3.lerp(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+    vec3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t)
+}
+/// `v` girado por `q`.
+pub fn Vec3.rotate(v: Vec3, q: Quat) -> Vec3 {
+    let tx = 2.0 * (q.y * v.z - q.z * v.y)
+    let ty = 2.0 * (q.z * v.x - q.x * v.z)
+    let tz = 2.0 * (q.x * v.y - q.y * v.x)
+    vec3(v.x + q.w * tx + q.y * tz - q.z * ty, v.y + q.w * ty + q.z * tx - q.x * tz, v.z + q.w * tz + q.x * ty - q.y * tx)
+}
+
+@derive(Copy, Eq)
+pub struct Quat {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub w: f64 = 1.0
+}
+
+pub fn quat(x: f64, y: f64, z: f64, w: f64) -> Quat { Quat { x, y, z, w } }
+
+/// `axis` unitario.
+pub fn Quat.from_axis_angle(axis: Vec3, angle: f64) -> Quat {
+    let s = (angle / 2.0).sin()
+    quat(axis.x * s, axis.y * s, axis.z * s, (angle / 2.0).cos())
+}
+
+/// Giro de Euler en orden XYZ, el de `Object3D.rotation`.
+pub fn Quat.from_euler_xyz(x: f64, y: f64, z: f64) -> Quat {
+    let c1 = (x / 2.0).cos(); let c2 = (y / 2.0).cos(); let c3 = (z / 2.0).cos()
+    let s1 = (x / 2.0).sin(); let s2 = (y / 2.0).sin(); let s3 = (z / 2.0).sin()
+    quat(s1 * c2 * c3 + c1 * s2 * s3, c1 * s2 * c3 - s1 * c2 * s3, c1 * c2 * s3 + s1 * s2 * c3, c1 * c2 * c3 - s1 * s2 * s3)
+}
+
+/// Orden YXZ: cámara (`x` = pitch, `y` = yaw) y arma en la mano.
+pub fn Quat.from_euler_yxz(x: f64, y: f64, z: f64) -> Quat {
+    let c1 = (x / 2.0).cos(); let c2 = (y / 2.0).cos(); let c3 = (z / 2.0).cos()
+    let s1 = (x / 2.0).sin(); let s2 = (y / 2.0).sin(); let s3 = (z / 2.0).sin()
+    quat(s1 * c2 * c3 + c1 * s2 * s3, c1 * s2 * c3 - s1 * c2 * s3, c1 * c2 * s3 - s1 * s2 * c3, c1 * c2 * c3 + s1 * s2 * s3)
+}
+
+/// El giro que lleva `from` a `to`, los dos unitarios.
+pub fn Quat.from_unit_vectors(from: Vec3, to: Vec3) -> Quat {
+    let r = from.dot(to) + 1.0
+    if r < 1e-8 {
+        if from.x.abs() > from.z.abs() { return quat(-from.y, from.x, 0.0, 0.0).normalize() }
+        return quat(0.0, -from.z, from.y, 0.0).normalize()
+    }
+    let c = from.cross(to)
+    quat(c.x, c.y, c.z, r).normalize()
+}
+
+pub fn Quat.normalize(q: Quat) -> Quat {
+    let l = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt()
+    if l == 0.0 { return Quat {} }
+    let k = 1.0 / l
+    quat(q.x * k, q.y * k, q.z * k, q.w * k)
+}
+
+/// Primero `b`, después `a`.
+pub fn Quat.mul(a: Quat, b: Quat) -> Quat {
+    quat(
+        a.x * b.w + a.w * b.x + a.y * b.z - a.z * b.y,
+        a.y * b.w + a.w * b.y + a.z * b.x - a.x * b.z,
+        a.z * b.w + a.w * b.z + a.x * b.y - a.y * b.x,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    )
+}
+
+/// Inverso de uno unitario.
+pub fn Quat.invert(q: Quat) -> Quat { quat(-q.x, -q.y, -q.z, q.w) }
+
+pub fn Quat.slerp(a: Quat, b: Quat, t: f64) -> Quat {
+    if t <= 0.0 { return a }
+    if t >= 1.0 { return b }
+    if a == b { return a }
+    let bb = b
+    let s = 1.0 - t
+    let dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+    if dot < 0.0 {
+        bb = quat(-b.x, -b.y, -b.z, -b.w)
+        dot = -dot
+    }
+    if dot < 0.9995 {
+        let theta = dot.acos()
+        let sin = theta.sin()
+        let ka = (s * theta).sin() / sin
+        let kb = (t * theta).sin() / sin
+        return quat(a.x * ka + bb.x * kb, a.y * ka + bb.y * kb, a.z * ka + bb.z * kb, a.w * ka + bb.w * kb)
+    }
+    quat(a.x * s + bb.x * t, a.y * s + bb.y * t, a.z * s + bb.z * t, a.w * s + bb.w * t).normalize()
+}
+
+/// Por columnas: `m[12..15]` es la traslación.
+@derive(Copy)
+pub struct Mat4 { pub m: [f64; 16] }
+
+const IDENTITY: [f64; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+
+pub fn Mat4.identity() -> Mat4 { Mat4 { m: IDENTITY } }
+
+pub fn Mat4.translation(p: Vec3) -> Mat4 {
+    let m = IDENTITY
+    m[12] = p.x
+    m[13] = p.y
+    m[14] = p.z
+    Mat4 { m }
+}
+
+pub fn Mat4.scaling(s: Vec3) -> Mat4 {
+    let m = IDENTITY
+    m[0] = s.x
+    m[5] = s.y
+    m[10] = s.z
+    Mat4 { m }
+}
+
+/// Primero escala, después gira, después traslada.
+pub fn Mat4.compose(p: Vec3, q: Quat, s: Vec3) -> Mat4 {
+    let x2 = q.x + q.x; let y2 = q.y + q.y; let z2 = q.z + q.z
+    let xx = q.x * x2; let xy = q.x * y2; let xz = q.x * z2
+    let yy = q.y * y2; let yz = q.y * z2; let zz = q.z * z2
+    let wx = q.w * x2; let wy = q.w * y2; let wz = q.w * z2
+    Mat4 { m: [
+        (1.0 - (yy + zz)) * s.x, (xy + wz) * s.x, (xz - wy) * s.x, 0.0,
+        (xy - wz) * s.y, (1.0 - (xx + zz)) * s.y, (yz + wx) * s.y, 0.0,
+        (xz + wy) * s.z, (yz - wx) * s.z, (1.0 - (xx + yy)) * s.z, 0.0,
+        p.x, p.y, p.z, 1.0,
+    ] }
+}
+
+/// Lo que se apoya en el piso: posición y giro alrededor del eje Y.
+pub fn Mat4.at(p: Vec3, yaw: f64) -> Mat4 {
+    let c = yaw.cos()
+    let s = yaw.sin()
+    Mat4 { m: [c, 0.0, -s, 0.0, 0.0, 1.0, 0.0, 0.0, s, 0.0, c, 0.0, p.x, p.y, p.z, 1.0] }
+}
+
+/// `a · b`: primero actúa `b`.
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    let out: [f64; 16] = [0.0; 16]
+    let c: u64 = 0
+    while c < 16 {
+        let b0 = b.m[c]; let b1 = b.m[c + 1]; let b2 = b.m[c + 2]; let b3 = b.m[c + 3]
+        for r in 0..4 { out[c + r] = a.m[r] * b0 + a.m[r + 4] * b1 + a.m[r + 8] * b2 + a.m[r + 12] * b3 }
+        c += 4
+    }
+    Mat4 { m: out }
+}
+
+pub fn Mat4.position(a: Mat4) -> Vec3 { vec3(a.m[12], a.m[13], a.m[14]) }
+
+/// Con división por `w`.
+pub fn Mat4.point(a: Mat4, v: Vec3) -> Vec3 {
+    let w = 1.0 / (a.m[3] * v.x + a.m[7] * v.y + a.m[11] * v.z + a.m[15])
+    vec3(
+        (a.m[0] * v.x + a.m[4] * v.y + a.m[8] * v.z + a.m[12]) * w,
+        (a.m[1] * v.x + a.m[5] * v.y + a.m[9] * v.z + a.m[13]) * w,
+        (a.m[2] * v.x + a.m[6] * v.y + a.m[10] * v.z + a.m[14]) * w,
+    )
+}
+
+/// Solo el giro (y la escala), sin normalizar.
+pub fn Mat4.direction(a: Mat4, v: Vec3) -> Vec3 {
+    vec3(
+        a.m[0] * v.x + a.m[4] * v.y + a.m[8] * v.z,
+        a.m[1] * v.x + a.m[5] * v.y + a.m[9] * v.z,
+        a.m[2] * v.x + a.m[6] * v.y + a.m[10] * v.z,
+    )
+}
+
+/// Escala más grande de los tres ejes: para mover esferas.
+pub fn Mat4.max_scale(a: Mat4) -> f64 {
+    let x = a.m[0] * a.m[0] + a.m[1] * a.m[1] + a.m[2] * a.m[2]
+    let y = a.m[4] * a.m[4] + a.m[5] * a.m[5] + a.m[6] * a.m[6]
+    let z = a.m[8] * a.m[8] + a.m[9] * a.m[9] + a.m[10] * a.m[10]
+    x.max(y).max(z).sqrt()
+}
+
+pub fn Mat4.determinant3(a: Mat4) -> f64 {
+    a.m[0] * (a.m[5] * a.m[10] - a.m[6] * a.m[9]) - a.m[4] * (a.m[1] * a.m[10] - a.m[2] * a.m[9]) +
+        a.m[8] * (a.m[1] * a.m[6] - a.m[2] * a.m[5])
+}
+
+@derive(Copy)
+pub struct Transform { pub position: Vec3 = Vec3 {}, pub rotation: Quat = Quat {}, pub scale: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 } }
+
+pub fn Transform.matrix(t: Transform) -> Mat4 { Mat4.compose(t.position, t.rotation, t.scale) }
+
+pub fn Mat4.decompose(a: Mat4) -> Transform {
+    let det = a.determinant3()
+    let position = a.position()
+    if det == 0.0 { return Transform { position } }
+    let sx = vec3(a.m[0], a.m[1], a.m[2]).length()
+    let sy = vec3(a.m[4], a.m[5], a.m[6]).length()
+    let sz = vec3(a.m[8], a.m[9], a.m[10]).length()
+    if det < 0.0 { sx = -sx }
+    let rotation = rotation_of(
+        a.m[0] / sx, a.m[4] / sy, a.m[8] / sz,
+        a.m[1] / sx, a.m[5] / sy, a.m[9] / sz,
+        a.m[2] / sx, a.m[6] / sy, a.m[10] / sz,
+    )
+    Transform { position, rotation, scale: vec3(sx, sy, sz) }
+}
+
+/// Matriz de giro, por filas, a cuaternión.
+priv fn rotation_of(m11: f64, m12: f64, m13: f64, m21: f64, m22: f64, m23: f64, m31: f64, m32: f64, m33: f64) -> Quat {
+    let trace = m11 + m22 + m33
+    if trace > 0.0 {
+        let s = 0.5 / (trace + 1.0).sqrt()
+        return quat((m32 - m23) * s, (m13 - m31) * s, (m21 - m12) * s, 0.25 / s)
+    }
+    if m11 > m22 && m11 > m33 {
+        let s = 2.0 * (1.0 + m11 - m22 - m33).sqrt()
+        return quat(0.25 * s, (m12 + m21) / s, (m13 + m31) / s, (m32 - m23) / s)
+    }
+    if m22 > m33 {
+        let s = 2.0 * (1.0 + m22 - m11 - m33).sqrt()
+        return quat((m12 + m21) / s, 0.25 * s, (m23 + m32) / s, (m13 - m31) / s)
+    }
+    let s = 2.0 * (1.0 + m33 - m11 - m22).sqrt()
+    quat((m13 + m31) / s, (m23 + m32) / s, 0.25 * s, (m21 - m12) / s)
+}
+
+/// Inversa general; la de una matriz sin inversa es todo ceros, como en Three.js.
+pub fn Mat4.inverse(a: Mat4) -> Mat4 {
+    let n11 = a.m[0]; let n21 = a.m[1]; let n31 = a.m[2]; let n41 = a.m[3]
+    let n12 = a.m[4]; let n22 = a.m[5]; let n32 = a.m[6]; let n42 = a.m[7]
+    let n13 = a.m[8]; let n23 = a.m[9]; let n33 = a.m[10]; let n43 = a.m[11]
+    let n14 = a.m[12]; let n24 = a.m[13]; let n34 = a.m[14]; let n44 = a.m[15]
+    let t1 = n11 * n22 - n21 * n12
+    let t2 = n11 * n32 - n31 * n12
+    let t3 = n11 * n42 - n41 * n12
+    let t4 = n21 * n32 - n31 * n22
+    let t5 = n21 * n42 - n41 * n22
+    let t6 = n31 * n42 - n41 * n32
+    let t7 = n13 * n24 - n23 * n14
+    let t8 = n13 * n34 - n33 * n14
+    let t9 = n13 * n44 - n43 * n14
+    let t10 = n23 * n34 - n33 * n24
+    let t11 = n23 * n44 - n43 * n24
+    let t12 = n33 * n44 - n43 * n34
+    let det = t1 * t12 - t2 * t11 + t3 * t10 + t4 * t9 - t5 * t8 + t6 * t7
+    if det == 0.0 { return Mat4 { m: [0.0; 16] } }
+    let k = 1.0 / det
+    Mat4 { m: [
+        (n22 * t12 - n32 * t11 + n42 * t10) * k, (n31 * t11 - n21 * t12 - n41 * t10) * k,
+        (n24 * t6 - n34 * t5 + n44 * t4) * k, (n33 * t5 - n23 * t6 - n43 * t4) * k,
+        (n32 * t9 - n12 * t12 - n42 * t8) * k, (n11 * t12 - n31 * t9 + n41 * t8) * k,
+        (n34 * t3 - n14 * t6 - n44 * t2) * k, (n13 * t6 - n33 * t3 + n43 * t2) * k,
+        (n12 * t11 - n22 * t9 + n42 * t7) * k, (n21 * t9 - n11 * t11 - n41 * t7) * k,
+        (n14 * t5 - n24 * t3 + n44 * t1) * k, (n23 * t3 - n13 * t5 - n43 * t1) * k,
+        (n22 * t8 - n12 * t10 - n32 * t7) * k, (n11 * t10 - n21 * t8 + n31 * t7) * k,
+        (n24 * t2 - n14 * t4 - n34 * t1) * k, (n13 * t4 - n23 * t2 + n33 * t1) * k,
+    ] }
+}
+
+/// Inversa transpuesta del 3×3, por columnas: con lo que se transforman las normales.
+pub fn Mat4.normal(a: Mat4) -> [f64; 9] {
+    let n11 = a.m[0]; let n21 = a.m[1]; let n31 = a.m[2]
+    let n12 = a.m[4]; let n22 = a.m[5]; let n32 = a.m[6]
+    let n13 = a.m[8]; let n23 = a.m[9]; let n33 = a.m[10]
+    let t11 = n33 * n22 - n32 * n23
+    let t12 = n32 * n13 - n33 * n12
+    let t13 = n23 * n12 - n22 * n13
+    let det = n11 * t11 + n21 * t12 + n31 * t13
+    if det == 0.0 { return [0.0; 9] }
+    let k = 1.0 / det
+    [
+        t11 * k, t12 * k, t13 * k,
+        (n31 * n23 - n33 * n21) * k, (n33 * n11 - n31 * n13) * k, (n21 * n13 - n23 * n11) * k,
+        (n32 * n21 - n31 * n22) * k, (n31 * n12 - n32 * n11) * k, (n22 * n11 - n21 * n12) * k,
+    ]
+}
+
+/// `fov` vertical en grados. Profundidad de −1 a 1, la de WebGL.
+pub fn Mat4.perspective(fov: f64, aspect: f64, near: f64, far: f64) -> Mat4 {
+    let top = near * (fov * 0.5 * (std.f64.PI / 180.0)).tan()
+    let right = top * aspect
+    let m: [f64; 16] = [0.0; 16]
+    m[0] = 2.0 * near / (2.0 * right)
+    m[5] = 2.0 * near / (2.0 * top)
+    m[10] = -(far + near) / (far - near)
+    m[11] = -1.0
+    m[14] = (-2.0 * far * near) / (far - near)
+    Mat4 { m }
+}
+
+/// Caja centrada de medio lado `half`: la cámara de una cascada.
+pub fn Mat4.orthographic(half: f64, near: f64, far: f64) -> Mat4 {
+    let m = IDENTITY
+    m[0] = 1.0 / half
+    m[5] = 1.0 / half
+    m[10] = -2.0 / (far - near)
+    m[14] = -((far + near) / (far - near))
+    Mat4 { m }
+}
+
+/// Matriz de mundo de una cámara en `eye` que mira a `target` (−Z hacia adelante). La vista es su `inverse()`.
+pub fn Mat4.look(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+    let z = eye.sub(target)
+    if z.dot(z) == 0.0 { z = vec3(0.0, 0.0, 1.0) }
+    z = z.normalize()
+    let x = up.cross(z)
+    if x.dot(x) == 0.0 {
+        if up.z.abs() == 1.0 { z = vec3(z.x + 0.0001, z.y, z.z) } else { z = vec3(z.x, z.y, z.z + 0.0001) }
+        z = z.normalize()
+        x = up.cross(z)
+    }
+    x = x.normalize()
+    let y = z.cross(x)
+    Mat4 { m: [x.x, x.y, x.z, 0.0, y.x, y.y, y.z, 0.0, z.x, z.y, z.z, 0.0, eye.x, eye.y, eye.z, 1.0] }
+}
+
+/// 16 números f32 desde `out[at]`.
+pub fn Mat4.write(a: Mat4, mut out: [f32], at: u64) {
+    for i in 0..16 { out[at + i] = a.m[i].to_f32() }
+}
+
+/// Al final de `out`: para juntar matrices de copias.
+pub fn Mat4.push(a: Mat4, mut out: Vec<f32>) {
+    for i in 0..16 { out.push(a.m[i].to_f32()) }
+}
+
+@derive(Copy)
+pub struct Sphere { pub center: Vec3 = Vec3 {}, pub radius: f64 = -1.0 }
+
+pub fn Sphere.transform(s: Sphere, m: Mat4) -> Sphere {
+    Sphere { center: m.point(s.center), radius: s.radius * m.max_scale() }
+}
+
+@derive(Copy)
+pub struct Box3 {
+    pub min: Vec3 = Vec3 { x: std.f64.INFINITY, y: std.f64.INFINITY, z: std.f64.INFINITY }
+    pub max: Vec3 = Vec3 { x: std.f64.NEG_INFINITY, y: std.f64.NEG_INFINITY, z: std.f64.NEG_INFINITY }
+}
+
+pub fn Box3.expand(b: Box3, p: Vec3) -> Box3 {
+    Box3 {
+        min: vec3(b.min.x.min(p.x), b.min.y.min(p.y), b.min.z.min(p.z))
+        max: vec3(b.max.x.max(p.x), b.max.y.max(p.y), b.max.z.max(p.z))
+    }
+}
+pub fn Box3.center(b: Box3) -> Vec3 { b.min.add(b.max).scale(0.5) }
+pub fn Box3.size(b: Box3) -> Vec3 { b.max.sub(b.min) }
+/// La esfera que envuelve a la caja.
+pub fn Box3.sphere(b: Box3) -> Sphere { Sphere { center: b.center(), radius: b.size().length() * 0.5 } }
+
+/// Lado visible: `normal · p + d >= 0`.
+@derive(Copy)
+pub struct Plane { pub normal: Vec3 = Vec3 {}, pub d: f64 = 0.0 }
+
+pub fn Plane.distance(p: Plane, v: Vec3) -> f64 { p.normal.dot(v) + p.d }
+
+@derive(Copy)
+pub struct Frustum { pub planes: [Plane; 6] = [Plane {}; 6] }
+
+/// De `proyección · vista`.
+pub fn Frustum.from_matrix(a: Mat4) -> Frustum {
+    let plane = [Plane {}; 6]
+    // derecha, izquierda, abajo, arriba, lejos, cerca
+    for i in 0..6 {
+        let row = i / 2
+        let k = if i == 0 || i == 3 || i == 4 { -1.0 } else { 1.0 }
+        let n = vec3(a.m[3] + k * a.m[row], a.m[7] + k * a.m[4 + row], a.m[11] + k * a.m[8 + row])
+        let d = a.m[15] + k * a.m[12 + row]
+        let inv = 1.0 / n.length()
+        plane[i] = Plane { normal: n.scale(inv), d: d * inv }
+    }
+    Frustum { planes: plane }
+}
+
+pub fn Frustum.sphere(f: Frustum, s: Sphere) -> bool {
+    for i in 0..6 { if f.planes[i].distance(s.center) < -s.radius { return false } }
+    true
+}
+
+pub fn Frustum.box(f: Frustum, b: Box3) -> bool {
+    for i in 0..6 {
+        let p = f.planes[i]
+        let v = vec3(
+            if p.normal.x > 0.0 { b.max.x } else { b.min.x },
+            if p.normal.y > 0.0 { b.max.y } else { b.min.y },
+            if p.normal.z > 0.0 { b.max.z } else { b.min.z },
+        )
+        if p.distance(v) < 0.0 { return false }
+    }
+    true
+}
+
+/// sRGB de 0 a 255 en un entero (`0xff8a3c`) a color lineal.
+pub fn color(hex: u32) -> Vec3 {
+    vec3(srgb_to_linear(((hex >> 16) & 255).to_f64() / 255.0), srgb_to_linear(((hex >> 8) & 255).to_f64() / 255.0), srgb_to_linear((hex & 255).to_f64() / 255.0))
+}
+pub fn srgb_to_linear(c: f64) -> f64 { if c < 0.04045 { c * 0.0773993808 } else { (c * 0.9478672986 + 0.0521327014).pow(2.4) } }
+pub fn linear_to_srgb(c: f64) -> f64 { if c < 0.0031308 { c * 12.92 } else { 1.055 * c.pow(0.41666) - 0.055 } }

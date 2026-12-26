@@ -1,0 +1,145 @@
+/// Cerraduras con código en puertas, cajas y armario. Ningún código ni recordado sale por red ni a la consola.
+/// Espejo de `locks.ts`.
+namespace amon.server
+
+/// Castigo por código equivocado y bloqueo temporal tras 5 errores en un minuto.
+const WRONG_CODE_DAMAGE: f64 = 5.0
+const MAX_WRONG_CODES: u64 = 5
+const WRONG_CODE_WINDOW_MS: f64 = 60000.0
+const LOCKOUT_MS: f64 = 60000.0
+
+priv fn is_lockable(piece: u8) -> bool {
+    piece == amon.protocol.PieceKind.DOOR || piece == amon.protocol.PieceKind.SMALL_BOX || piece == amon.protocol.PieceKind.LARGE_BOX || piece == amon.protocol.PieceKind.TOOL_CUPBOARD
+}
+
+/// Cuatro dígitos.
+priv fn is_code(code: str) -> bool {
+    if code.len() != amon.protocol.CODE_LENGTH { return false }
+    for i in 0..code.len() {
+        let c = code.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+priv fn is_remembered(piece: SavedPiece, player: u32) -> bool {
+    if piece.extra.remembered is .Some(list) { list.contains(player) } else { false }
+}
+
+/// ¿Está trabada para esta persona?
+pub fn is_locked_for(piece: SavedPiece, player: u32) -> bool {
+    (piece.piece.state & amon.protocol.PieceState.LOCKED) != 0 && !is_remembered(piece, player)
+}
+
+/// Autorizado en la zona o, sin zona, quien puso la pieza.
+priv fn can_install_lock(g: Core, piece: amon.protocol.BuildPiece, player: u32) -> bool {
+    let state = claim_state_at(g, piece.pos, player).state
+    state == amon.protocol.ClaimState.OWN || (state == amon.protocol.ClaimState.NONE && piece.owner == player)
+}
+
+/// A quien tenía abierta la caja o el armario y no está recordado, se le cierra.
+priv fn evict_unremembered(mut g: Core, i: u64) {
+    let piece = g.pieces.rows[i].piece.id
+    for k in 0..g.players.rows.len() {
+        let id = g.players.rows[k].id
+        if g.players.rows[k].open == piece && !is_remembered(g.pieces.rows[i], id) { g.close_container(id) }
+    }
+}
+
+pub fn add_lock(mut g: Core, player: u32, piece: u32) -> u8 {
+    let .Some(who) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    let .Some(i) = g.pieces.at(piece) else { return amon.protocol.ActionCode.INVALID }
+    let target = g.pieces.rows[i].piece
+    if !is_lockable(target.piece) || (target.state & amon.protocol.PieceState.HAS_LOCK) != 0 { return amon.protocol.ActionCode.INVALID }
+    if !can_install_lock(g, target, player) { return amon.protocol.ActionCode.NOT_AUTHORIZED }
+    if !amon.game.take_item(mut g.players.rows[who].inventory, amon.protocol.ItemId.CODE_LOCK, 1) { return amon.protocol.ActionCode.NO_RESOURCES }
+    g.notify(player, Notice.INVENTORY)
+    g.pieces.rows[i].piece.state |= amon.protocol.PieceState.HAS_LOCK
+    g.update_piece(piece)
+    amon.protocol.ActionCode.OK
+}
+
+priv fn has_lock(piece: amon.protocol.BuildPiece) -> bool { is_lockable(piece.piece) && (piece.state & amon.protocol.PieceState.HAS_LOCK) != 0 }
+
+/// Lo que se le contesta a un desconocido.
+priv fn refuse_stranger(piece: amon.protocol.BuildPiece) -> u8 {
+    if (piece.state & amon.protocol.PieceState.LOCKED) != 0 { amon.protocol.ActionCode.LOCKED } else { amon.protocol.ActionCode.NOT_AUTHORIZED }
+}
+
+pub fn set_code(mut g: Core, player: u32, piece: u32, code: str) -> u8 {
+    let .Some(i) = g.pieces.at(piece) else { return amon.protocol.ActionCode.INVALID }
+    let target = g.pieces.rows[i].piece
+    if !has_lock(target) || !is_code(code) { return amon.protocol.ActionCode.INVALID }
+    if g.pieces.rows[i].extra.code.is_none() {
+        if !can_install_lock(g, target, player) { return amon.protocol.ActionCode.NOT_AUTHORIZED }
+    } else if !is_remembered(g.pieces.rows[i], player) {
+        return refuse_stranger(target)
+    }
+    g.pieces.rows[i].extra.code = .Some(code.clone())
+    g.pieces.rows[i].extra.remembered = .Some([player])
+    g.pieces.rows[i].piece.state |= amon.protocol.PieceState.LOCKED
+    evict_unremembered(mut g, i)
+    g.update_piece(piece)
+    amon.protocol.ActionCode.OK
+}
+
+/// En `g.lock_attempts` hay una fila por error (`since` = cuándo) y una por bloqueo (`count` 0): así la ventana
+/// de un minuto corre con cada error, como en TypeScript.
+pub fn enter_code(mut g: Core, player: u32, piece: u32, code: str) -> u8 {
+    let .Some(i) = g.pieces.at(piece) else { return amon.protocol.ActionCode.INVALID }
+    let target = g.pieces.rows[i].piece
+    let .Some(right) = g.pieces.rows[i].extra.code.clone() else { return amon.protocol.ActionCode.INVALID }
+    if !has_lock(target) || !is_code(code) { return amon.protocol.ActionCode.INVALID }
+
+    let now = g.time
+    for a in g.lock_attempts { if a.piece == piece && a.player == player && now < a.blocked_until { return amon.protocol.ActionCode.TOO_FAST } }
+
+    if code == right {
+        if !is_remembered(g.pieces.rows[i], player) {
+            let list = g.pieces.rows[i].extra.remembered.clone() ?? []
+            list.push(player)
+            g.pieces.rows[i].extra.remembered = .Some(move list)
+            g.dirty_pieces.change(piece)
+        }
+        g.lock_attempts.retain { a => a.piece != piece || a.player != player }
+        return amon.protocol.ActionCode.OK
+    }
+
+    // De paso se va lo vencido de todos: la lista no crece sola.
+    g.lock_attempts.retain { a => now < a.blocked_until || (a.count > 0 && now - a.since < WRONG_CODE_WINDOW_MS) }
+    g.lock_attempts.push(LockAttempt { piece, player, count: 1, since: now })
+    let fails: u64 = 0
+    for a in g.lock_attempts { if a.piece == piece && a.player == player { fails += 1 } }
+    if fails >= MAX_WRONG_CODES {
+        g.lock_attempts.retain { a => a.piece != piece || a.player != player }
+        g.lock_attempts.push(LockAttempt { piece, player, since: now, blocked_until: now + LOCKOUT_MS })
+    }
+    hurt_direct(mut g, player, WRONG_CODE_DAMAGE, Blame { item: amon.protocol.ItemId.CODE_LOCK, from_x: target.pos.x, from_z: target.pos.z })
+    amon.protocol.ActionCode.WRONG_CODE
+}
+
+/// `OK` si puede trabar y destrabar.
+priv fn may_turn_lock(piece: SavedPiece, player: u32) -> u8 {
+    if !has_lock(piece.piece) || piece.extra.code.is_none() { return amon.protocol.ActionCode.INVALID }
+    if !is_remembered(piece, player) { return refuse_stranger(piece.piece) }
+    amon.protocol.ActionCode.OK
+}
+
+pub fn lock_piece(mut g: Core, player: u32, piece: u32) -> u8 {
+    let .Some(i) = g.pieces.at(piece) else { return amon.protocol.ActionCode.INVALID }
+    let code = may_turn_lock(g.pieces.rows[i], player)
+    if code != amon.protocol.ActionCode.OK || (g.pieces.rows[i].piece.state & amon.protocol.PieceState.LOCKED) != 0 { return code }
+    g.pieces.rows[i].piece.state |= amon.protocol.PieceState.LOCKED
+    evict_unremembered(mut g, i)
+    g.update_piece(piece)
+    amon.protocol.ActionCode.OK
+}
+
+pub fn unlock_piece(mut g: Core, player: u32, piece: u32) -> u8 {
+    let .Some(i) = g.pieces.at(piece) else { return amon.protocol.ActionCode.INVALID }
+    let code = may_turn_lock(g.pieces.rows[i], player)
+    if code != amon.protocol.ActionCode.OK || (g.pieces.rows[i].piece.state & amon.protocol.PieceState.LOCKED) == 0 { return code }
+    g.pieces.rows[i].piece.state &= ~amon.protocol.PieceState.LOCKED
+    g.update_piece(piece)
+    amon.protocol.ActionCode.OK
+}

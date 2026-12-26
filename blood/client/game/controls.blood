@@ -1,0 +1,174 @@
+/// Teclado y mouse → intención. No sabe de red ni de dibujo. Espejo de `client/src/game/controls.ts`.
+namespace amon.client
+
+const MAX_PITCH: f64 = 1.55
+const SENSITIVITY: f64 = 0.0022
+/// Un trackpad manda decenas de eventos por gesto: como mucho un cambio cada tanto.
+const WHEEL_MS: f64 = 80.0
+
+@derive(Copy, Eq)
+pub enum Action {
+    Slot(u8)
+    /// `true` = hacia adelante.
+    Wheel(bool)
+    Reload
+    Interact
+    InteractEnd
+    Rotate
+    Piece
+    Chat
+    Inventory
+    Escape
+}
+
+pub struct Controls {
+    pub yaw: f64 = 0.0
+    pub pitch: f64 = 0.0
+    /// Botón izquierdo apretado.
+    pub using: bool = false
+    /// E apretada: manteniéndola se levanta lo que se mira.
+    pub interacting: bool = false
+    /// Multiplicador de sensibilidad: apuntando se mueve más despacio.
+    pub zoom: f64 = 1.0
+    /// De Opciones: sensibilidad, la de apuntar, si mirar arriba y abajo van al revés y la tecla de cada `amon.ui.Key`.
+    pub speed: f64 = 1.0
+    pub aim_speed: f64 = 1.0
+    pub inverted: bool = false
+    pub keys: Vec<str> = amon.ui.factory_keys()
+    /// Con un panel abierto el juego no recibe teclas, salvo las que cierran.
+    priv paused: bool = false
+    /// Un bit por tecla de `move_key`.
+    priv held: u16 = 0
+    priv aiming: bool = false
+    priv clicks: u32 = 0
+    priv forced: u16 = 0
+    priv forced_until: f64 = 0.0
+    priv wheel_at: f64 = -1e12
+}
+
+/// Las siete del movimiento, en el orden de `amon.ui.Key`, y las que valen lo mismo de fábrica.
+const KEY_BUTTONS: [u16; 14] = [1, 2, 4, 8, 16, 32, 64, 1, 2, 4, 8, 32, 64, 64]
+
+priv fn Controls.action_of(c: Controls, code: str) -> Option<u8> {
+    for i in 0..c.keys.len() { if c.keys[i] == code { return .Some(i.to_u8()) } }
+    .None
+}
+
+/// Una tecla que la persona usa para otra cosa deja de ser la de al lado.
+priv fn Controls.move_key(c: Controls, code: str) -> Option<u32> {
+    if c.action_of(code) is .Some(which) { return if which <= amon.ui.Key.CROUCH { .Some(which.to_u32()) } else { .None } }
+    match code {
+        "ArrowUp" => .Some(7)
+        "ArrowDown" => .Some(8)
+        "ArrowLeft" => .Some(9)
+        "ArrowRight" => .Some(10)
+        "ShiftRight" => .Some(11)
+        "ControlLeft" => .Some(12)
+        "ControlRight" => .Some(13)
+        _ => .None
+    }
+}
+
+priv fn Controls.key_action(c: Controls, code: str) -> Option<Action> {
+    let size = code.len()
+    if (size == 6 && code.starts_with("Digit")) || (size == 7 && code.starts_with("Numpad")) {
+        let digit = code.byte(size - 1)
+        if digit >= '1' && digit <= '6' { return .Some(.Slot(digit - '1')) }
+    }
+    let .Some(which) = c.action_of(code) else { return if code == "Enter" || code == "NumpadEnter" { .Some(.Chat) } else { .None } }
+    match which {
+        amon.ui.Key.RELOAD => .Some(.Reload)
+        amon.ui.Key.INTERACT => .Some(.Interact)
+        amon.ui.Key.ROTATE => .Some(.Rotate)
+        amon.ui.Key.PIECE => .Some(.Piece)
+        amon.ui.Key.CHAT => .Some(.Chat)
+        _ => .None
+    }
+}
+
+/// `code` = `KeyboardEvent.code`. Lo que se escribe en un campo no llega hasta acá: lo separa el puente.
+pub fn Controls.key_down(mut c: Controls, code: str, repeat: bool) -> Option<Action> {
+    if code == "Escape" { return if repeat { .None } else { .Some(.Escape) } }
+    if c.action_of(code) == .Some(amon.ui.Key.INVENTORY) { return if repeat { .None } else { .Some(.Inventory) } }
+    if c.paused { return .None }
+    if c.move_key(code) is .Some(bit) {
+        c.held |= 1u16 << bit.to_u16()
+        return .None
+    }
+    if repeat { return .None }
+    let action = c.key_action(code)
+    if action is .Some(a) && a is .Interact { c.interacting = true }
+    action
+}
+
+pub fn Controls.key_up(mut c: Controls, code: str) -> Option<Action> {
+    if c.move_key(code) is .Some(bit) { c.held &= ~(1u16 << bit.to_u16()) }
+    if c.action_of(code) != .Some(amon.ui.Key.INTERACT) || !c.interacting { return .None }
+    c.interacting = false
+    .Some(.InteractEnd)
+}
+
+pub fn Controls.wheel(mut c: Controls, dy: f64, now: f64) -> Option<Action> {
+    if dy == 0.0 || now - c.wheel_at < WHEEL_MS { return .None }
+    c.wheel_at = now
+    .Some(.Wheel(dy > 0.0))
+}
+
+pub fn Controls.button(mut c: Controls, button: u32, down: bool) {
+    if button == 0 { if down { c.click() } else { c.using = false } }
+    if button == 2 { c.aiming = down }
+}
+
+pub fn Controls.pause(mut c: Controls, paused: bool) {
+    c.paused = paused
+    if paused { c.release() }
+}
+
+/// Suelta todo: al perder el foco no queda nadie caminando solo.
+pub fn Controls.release(mut c: Controls) {
+    c.held = 0
+    c.using = false
+    c.interacting = false
+    c.aiming = false
+    c.clicks = 0
+}
+
+pub fn Controls.turn(mut c: Controls, dx: f64, dy: f64) {
+    // Chrome a veces informa un salto enorme al tomar el mouse.
+    if !(dx.abs() <= 600.0 && dy.abs() <= 600.0) { return }
+    let turn = SENSITIVITY * c.zoom * c.speed * (if c.zoom < 0.95 { c.aim_speed } else { 1.0 })
+    let yaw = c.yaw - dx * turn
+    let pitch = c.pitch - dy * (if c.inverted { -turn } else { turn })
+    c.look(yaw, pitch)
+}
+
+pub fn Controls.look(mut c: Controls, yaw: f64, pitch: f64) {
+    if !(yaw + pitch).is_finite() { return }
+    c.yaw = yaw - whole_of(yaw / std.f64.TAU) * std.f64.TAU
+    c.pitch = pitch.clamp(-MAX_PITCH, MAX_PITCH)
+}
+
+pub fn Controls.click(mut c: Controls) {
+    c.using = true
+    if c.clicks < 2 { c.clicks += 1 }
+}
+
+/// `true` una vez por clic.
+pub fn Controls.take_click(mut c: Controls) -> bool {
+    if c.clicks == 0 { return false }
+    c.clicks -= 1
+    true
+}
+
+/// Botones apretados desde un script, por un rato.
+pub fn Controls.force(mut c: Controls, buttons: u16, until: f64) {
+    c.forced = buttons & amon.protocol.BUTTONS_MASK.to_u16()
+    c.forced_until = until
+}
+
+pub fn Controls.buttons(c: Controls, now: f64) -> u16 {
+    let mask: u16 = if now < c.forced_until { c.forced } else { 0 }
+    for i in 0u16..14 { if (c.held >> i) & 1 == 1 { mask |= KEY_BUTTONS[i] } }
+    if c.aiming { mask |= amon.protocol.Button.AIM }
+    mask
+}

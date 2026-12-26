@@ -1,0 +1,569 @@
+/// Lector de `.glb`: nodos, mallas, materiales, imágenes, esqueletos y animaciones. Todo queda en CPU; a la GPU
+/// lo sube `Renderer.primitive`. Es un archivo de afuera: índices, tamaños y cuentas se revisan acá una vez y
+/// después se usan sin miedo.
+namespace amon.gfx
+
+const MAGIC: u32 = 0x46546C67
+const CHUNK_JSON: u32 = 0x4E4F534A
+const CHUNK_BIN: u32 = 0x004E4942
+/// Tope de lo descomprimido por archivo.
+const MAX_DECODED: u64 = 268_435_456
+
+// — Lo que dice el JSON, con sus nombres —
+
+@derive(std.Json)
+priv struct JMeshopt { buffer: u64, byteOffset: u64 = 0, byteLength: u64, byteStride: u64, count: u64, mode: str, filter: str = "NONE" }
+@derive(std.Json)
+priv struct JViewExt { EXT_meshopt_compression: Option<JMeshopt> = .None }
+@derive(std.Json)
+priv struct JView { buffer: u64, byteOffset: u64 = 0, byteLength: u64, byteStride: u64 = 0, extensions: Option<JViewExt> = .None }
+@derive(std.Json)
+priv struct JAccessor {
+    bufferView: Option<u64> = .None
+    byteOffset: u64 = 0
+    componentType: u32
+    count: u64
+    r#type: str
+    normalized: bool = false
+}
+@derive(std.Json)
+priv struct JAttributes {
+    POSITION: Option<u64> = .None
+    NORMAL: Option<u64> = .None
+    TEXCOORD_0: Option<u64> = .None
+    COLOR_0: Option<u64> = .None
+    JOINTS_0: Option<u64> = .None
+    WEIGHTS_0: Option<u64> = .None
+}
+@derive(std.Json)
+priv struct JPrimitive { attributes: JAttributes, indices: Option<u64> = .None, material: Option<u64> = .None, mode: u32 = 4 }
+@derive(std.Json)
+priv struct JMesh { name: str = "", primitives: Vec<JPrimitive> }
+@derive(std.Json)
+priv struct JNode {
+    name: str = ""
+    children: Vec<u64> = []
+    mesh: Option<u64> = .None
+    skin: Option<u64> = .None
+    translation: Vec<f64> = []
+    rotation: Vec<f64> = []
+    scale: Vec<f64> = []
+    matrix: Vec<f64> = []
+}
+@derive(std.Json)
+priv struct JUvTransform { offset: Vec<f64> = [], scale: Vec<f64> = [], rotation: f64 = 0.0 }
+@derive(std.Json)
+priv struct JTextureRefExt { KHR_texture_transform: Option<JUvTransform> = .None }
+@derive(std.Json)
+priv struct JTextureRef { index: u64, scale: f64 = 1.0, strength: f64 = 1.0, extensions: Option<JTextureRefExt> = .None }
+@derive(std.Json)
+priv struct JPbr {
+    baseColorFactor: Vec<f64> = []
+    metallicFactor: f64 = 1.0
+    roughnessFactor: f64 = 1.0
+    baseColorTexture: Option<JTextureRef> = .None
+    metallicRoughnessTexture: Option<JTextureRef> = .None
+}
+@derive(std.Json)
+priv struct JMaterial {
+    name: str = ""
+    pbrMetallicRoughness: Option<JPbr> = .None
+    normalTexture: Option<JTextureRef> = .None
+    occlusionTexture: Option<JTextureRef> = .None
+    emissiveTexture: Option<JTextureRef> = .None
+    emissiveFactor: Vec<f64> = []
+    alphaMode: str = "OPAQUE"
+    alphaCutoff: f64 = 0.5
+    doubleSided: bool = false
+}
+@derive(std.Json)
+priv struct JWebp { source: u64 }
+@derive(std.Json)
+priv struct JTextureExt { EXT_texture_webp: Option<JWebp> = .None }
+@derive(std.Json)
+priv struct JTexture { source: Option<u64> = .None, extensions: Option<JTextureExt> = .None }
+@derive(std.Json)
+priv struct JImage { name: str = "", uri: str = "", bufferView: Option<u64> = .None }
+@derive(std.Json)
+priv struct JSkin { joints: Vec<u64>, inverseBindMatrices: Option<u64> = .None }
+@derive(std.Json)
+priv struct JTarget { node: Option<u64> = .None, path: str }
+@derive(std.Json)
+priv struct JChannel { sampler: u64, target: JTarget }
+@derive(std.Json)
+priv struct JSampler { input: u64, output: u64, interpolation: str = "LINEAR" }
+@derive(std.Json)
+priv struct JAnimation { name: str = "", channels: Vec<JChannel>, samplers: Vec<JSampler> }
+@derive(std.Json)
+priv struct JFile {
+    bufferViews: Vec<JView> = []
+    accessors: Vec<JAccessor> = []
+    meshes: Vec<JMesh> = []
+    nodes: Vec<JNode> = []
+    materials: Vec<JMaterial> = []
+    textures: Vec<JTexture> = []
+    images: Vec<JImage> = []
+    skins: Vec<JSkin> = []
+    animations: Vec<JAnimation> = []
+}
+
+// — Lo que queda listo para usar —
+
+pub const BYTE: u32 = 0x1400
+pub const UNSIGNED_BYTE: u32 = 0x1401
+pub const SHORT: u32 = 0x1402
+pub const UNSIGNED_SHORT: u32 = 0x1403
+pub const UNSIGNED_INT: u32 = 0x1405
+pub const FLOAT: u32 = 0x1406
+
+/// Una lista de números dentro de `Model.views[view]`. Ya se comprobó que entra.
+@derive(Copy)
+pub struct Accessor {
+    pub view: u64
+    pub offset: u64
+    pub stride: u64
+    pub count: u64
+    /// Números por elemento: 1 a 4, o 16.
+    pub parts: u64
+    /// `FLOAT`, `UNSIGNED_SHORT`…
+    pub kind: u32
+    pub normalized: bool
+}
+
+pub struct Primitive {
+    pub material: Option<u64> = .None
+    pub indices: Option<Accessor> = .None
+    pub position: Accessor
+    pub normal: Option<Accessor> = .None
+    pub uv: Option<Accessor> = .None
+    /// En los árboles no es un color: es viento, fase y oclusión.
+    pub color: Option<Accessor> = .None
+    pub joints: Option<Accessor> = .None
+    pub weights: Option<Accessor> = .None
+}
+
+pub struct GlbMesh { pub name: str, pub primitives: Vec<Primitive> }
+
+pub struct Node {
+    pub name: str
+    pub parent: Option<u64> = .None
+    pub mesh: Option<u64> = .None
+    pub skin: Option<u64> = .None
+    /// Posición, giro y escala de reposo.
+    pub rest: Transform = Transform {}
+}
+
+/// Una imagen: adentro del archivo (`bytes` > 0, desde `offset`) o en otro (`uri`, relativo a éste).
+pub struct GlbImage { pub name: str, pub uri: str, pub offset: u64, pub bytes: u64 }
+
+/// Los mapas son números de `Model.images`.
+pub struct GlbMaterial {
+    pub name: str = ""
+    /// Lineal.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub opacity: f64 = 1.0
+    pub roughness: f64 = 1.0
+    pub metalness: f64 = 1.0
+    pub emissive: Vec3 = Vec3 {}
+    pub map: Option<u64> = .None
+    pub normal_map: Option<u64> = .None
+    pub normal_scale: f64 = 1.0
+    /// Oclusión, rugosidad y metal en R, G y B.
+    pub orm_map: Option<u64> = .None
+    /// El mapa anterior trae también la oclusión.
+    pub has_ao: bool = false
+    pub emissive_map: Option<u64> = .None
+    /// 0 = sin recorte por alfa.
+    pub alpha_test: f64 = 0.0
+    pub blend: bool = false
+    pub double_sided: bool = false
+    /// `KHR_texture_transform` de la imagen de color: escala, corrimiento y giro.
+    pub uv_scale: [f64; 2] = [1.0, 1.0]
+    pub uv_offset: [f64; 2] = [0.0, 0.0]
+    pub uv_rotation: f64 = 0.0
+}
+
+pub struct Skin { pub joints: Vec<u64>, pub inverse: Vec<Mat4> }
+
+@derive(Copy, Eq)
+pub enum TrackPath { Position, Rotation, Scale }
+
+/// Lo que le pasa a una propiedad de un nodo: tiempos y valores están en `Clip.keys`.
+@derive(Copy)
+pub struct Track {
+    pub node: u64
+    pub path: TrackPath
+    /// Salta de un valor al otro en vez de mezclarlos.
+    pub step: bool
+    pub times: u64
+    pub count: u64
+    pub values: u64
+}
+
+pub struct Clip { pub name: str, pub duration: f64, pub tracks: Vec<Track>, pub keys: Vec<f32> }
+
+pub struct Model {
+    pub views: Vec<Vec<u8>> = []
+    pub nodes: Vec<Node> = []
+    /// Los nodos con cada padre antes que sus hijos.
+    pub order: Vec<u64> = []
+    pub meshes: Vec<GlbMesh> = []
+    pub materials: Vec<GlbMaterial> = []
+    pub images: Vec<GlbImage> = []
+    pub skins: Vec<Skin> = []
+    pub clips: Vec<Clip> = []
+}
+
+/// Una malla de un nodo: lo que `Model.parts` encuentra debajo de `LOD0`.
+@derive(Copy)
+pub struct Part { pub node: u64, pub mesh: u64, pub primitive: u64 }
+
+priv fn size_of_kind(kind: u32) -> u64 {
+    match kind { 0x1400 | 0x1401 => 1, 0x1402 | 0x1403 => 2, 0x1405 | 0x1406 => 4, _ => 0 }
+}
+
+pub fn Accessor.component_bytes(a: Accessor) -> u64 { size_of_kind(a.kind) }
+
+/// Número `k` del elemento `i`, ya sin normalizar (`-1..1` o `0..1`).
+pub fn Model.number(m: Model, a: Accessor, i: u64, k: u64) -> f64 {
+    let size = size_of_kind(a.kind)
+    let at = a.offset + i * a.stride + k * size
+    let v = m.views[a.view].view_of()
+    match a.kind {
+        0x1406 => std.f32.from_bits(std.bytes.load_u32_le(v, at)).to_f64(),
+        0x1400 => {
+            let n = v[at].to_i8().to_f64()
+            if a.normalized { (n / 127.0).max(-1.0) } else { n }
+        }
+        0x1401 => {
+            let n = v[at].to_f64()
+            if a.normalized { n / 255.0 } else { n }
+        }
+        0x1402 => {
+            let n = std.bytes.load_i16_le(v, at).to_f64()
+            if a.normalized { (n / 32767.0).max(-1.0) } else { n }
+        }
+        0x1403 => {
+            let n = std.bytes.load_u16_le(v, at).to_f64()
+            if a.normalized { n / 65535.0 } else { n }
+        }
+        _ => std.bytes.load_u32_le(v, at).to_f64(),
+    }
+}
+
+/// Todo el accesor como f32 seguidos.
+pub fn Model.floats(m: Model, a: Accessor) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(a.count * a.parts)
+    for i in 0..a.count { for k in 0..a.parts { out.push(m.number(a, i, k).to_f32()) } }
+    out
+}
+
+/// Todos los índices; sin índices, 0, 1, 2…
+pub fn Model.indices(m: Model, p: Primitive) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if p.indices is .Some(a) {
+        out.reserve(a.count)
+        for i in 0..a.count { out.push(m.number(a, i, 0).to_u32()) }
+    } else {
+        for i in 0..p.position.count { out.push(i.to_u32()) }
+    }
+    out
+}
+
+pub fn Model.vector(m: Model, a: Accessor, i: u64) -> Vec3 { vec3(m.number(a, i, 0), m.number(a, i, 1), m.number(a, i, 2)) }
+
+pub fn Model.bounds(m: Model, p: Primitive) -> (Box3, Sphere) {
+    let box = Box3 {}
+    for i in 0..p.position.count { box = box.expand(m.vector(p.position, i)) }
+    if p.position.count == 0 { return (Box3 { min: Vec3 {}, max: Vec3 {} }, Sphere {}) }
+    let center = box.center()
+    let most: f64 = 0.0
+    for i in 0..p.position.count {
+        let d = m.vector(p.position, i).sub(center)
+        most = most.max(d.dot(d))
+    }
+    (box, Sphere { center, radius: most.sqrt() })
+}
+
+pub fn Model.node(m: Model, name: str) -> Option<u64> {
+    for i in 0..m.nodes.len() { if m.nodes[i].name == name { return .Some(i) } }
+    .None
+}
+
+pub fn Model.clip(m: Model, name: str) -> Option<u64> {
+    for i in 0..m.clips.len() { if m.clips[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// ¿`node` es `root` o cuelga de él?
+pub fn Model.under(m: Model, node: u64, root: u64) -> bool {
+    let at = node
+    loop {
+        if at == root { return true }
+        let .Some(up) = m.nodes[at].parent else { return false }
+        at = up
+    }
+}
+
+/// Las mallas que hay en `root` y debajo.
+pub fn Model.parts(m: Model, root: u64) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for node in m.order {
+        let .Some(mesh) = m.nodes[node].mesh else { continue }
+        if !m.under(node, root) { continue }
+        for primitive in 0..m.meshes[mesh].primitives.len() { out.push(Part { node, mesh, primitive }) }
+    }
+    out
+}
+
+/// Matriz de reposo del nodo respecto del archivo.
+pub fn Model.world(m: Model, node: u64) -> Mat4 {
+    let out = m.nodes[node].rest.matrix()
+    let at = node
+    loop {
+        let .Some(up) = m.nodes[at].parent else { return out }
+        out = m.nodes[up].rest.matrix().mul(out)
+        at = up
+    }
+}
+
+// — Lectura —
+
+priv fn bad(why: str) -> BadModel { BadModel { why: why.clone() } }
+
+priv fn vec3_of(v: Vec<f64>, fallback: Vec3) -> Vec3 { if v.len() >= 3 { vec3(v[0], v[1], v[2]) } else { fallback } }
+
+/// Descomprime (o copia) los datos de cada lista que algún accesor use.
+priv fn read_views(file: JFile, bin: [u8], accessors_only: Vec<bool>) -> Vec<Vec<u8>> fails { BadModel } {
+    let out: Vec<Vec<u8>> = []
+    let total: u64 = 0
+    for i in 0..file.bufferViews.len() {
+        let view = file.bufferViews[i]
+        if !accessors_only[i] {
+            out.push([])
+            continue
+        }
+        if view.extensions is .Some(ext) && ext.EXT_meshopt_compression is .Some(c) {
+            if c.buffer != 0 || c.byteOffset > bin.len() || c.byteLength > bin.len() - c.byteOffset { fail bad("datos comprimidos fuera del archivo") }
+            if c.filter != "NONE" { fail bad("filtro de meshopt sin soporte") }
+            if c.count > MAX_DECODED || c.byteStride > 256 { fail bad("datos comprimidos demasiado grandes") }
+            total += c.count * c.byteStride
+            if total > MAX_DECODED { fail bad("el modelo es demasiado grande") }
+            let mode = if c.mode == "ATTRIBUTES" { MeshoptMode.Attributes } else if c.mode == "TRIANGLES" { MeshoptMode.Triangles } else if c.mode == "INDICES" { MeshoptMode.Indices } else { fail bad("modo de meshopt desconocido") }
+            out.push(meshopt_decode(bin[c.byteOffset..c.byteOffset + c.byteLength], mode, c.count, c.byteStride)?)
+        } else {
+            if view.buffer != 0 || view.byteOffset > bin.len() || view.byteLength > bin.len() - view.byteOffset { fail bad("datos fuera del archivo") }
+            out.push(bin[view.byteOffset..view.byteOffset + view.byteLength].to_vec())
+        }
+    }
+    out
+}
+
+priv fn parts_of(kind: str) -> u64 {
+    if kind == "SCALAR" { 1 } else if kind == "VEC2" { 2 } else if kind == "VEC3" { 3 } else if kind == "VEC4" { 4 } else if kind == "MAT4" { 16 } else { 0 }
+}
+
+priv fn accessor(file: JFile, views: Vec<Vec<u8>>, index: u64) -> Accessor fails { BadModel } {
+    let .Some(a) = file.accessors.get_view(index) else { fail bad("accesor que no existe") }
+    let .Some(view) = a.bufferView else { fail bad("accesor sin datos") }
+    if view >= views.len() { fail bad("accesor sin datos") }
+    let parts = parts_of(a.r#type)
+    let size = size_of_kind(a.componentType)
+    if parts == 0 || size == 0 { fail bad("accesor de un tipo desconocido") }
+    let source = file.bufferViews[view]
+    let stride = source.byteStride
+    if stride == 0 && source.extensions is .Some(ext) && ext.EXT_meshopt_compression is .Some(c) && c.mode == "ATTRIBUTES" { stride = c.byteStride }
+    if stride == 0 { stride = parts * size }
+    let bytes = views[view].len()
+    if stride > 256 || stride < parts * size || a.count > MAX_DECODED || a.byteOffset > bytes { fail bad("accesor fuera de rango") }
+    if a.count > 0 && a.byteOffset + (a.count - 1) * stride + parts * size > bytes { fail bad("accesor fuera de rango") }
+    Accessor { view, offset: a.byteOffset, stride, count: a.count, parts, kind: a.componentType, normalized: a.normalized }
+}
+
+priv fn attribute(file: JFile, views: Vec<Vec<u8>>, index: Option<u64>, count: u64, parts: u64) -> Option<Accessor> fails { BadModel } {
+    let .Some(i) = index else { return .None }
+    let a = accessor(file, views, i)?
+    if a.count != count || a.parts < parts { fail bad("atributos de distinto largo") }
+    .Some(a)
+}
+
+priv fn image_of(file: JFile, reference: Option<JTextureRef>) -> Option<u64> fails { BadModel } {
+    let .Some(r) = reference else { return .None }
+    let .Some(t) = file.textures.get_view(r.index) else { fail bad("textura que no existe") }
+    let image = t.source
+    if t.extensions is .Some(ext) && ext.EXT_texture_webp is .Some(webp) { image = .Some(webp.source) }
+    let .Some(i) = image else { fail bad("textura sin imagen") }
+    if i >= file.images.len() { fail bad("imagen que no existe") }
+    .Some(i)
+}
+
+priv fn read_material(file: JFile, m: JMaterial) -> GlbMaterial fails { BadModel } {
+    let out = GlbMaterial { name: m.name.clone(), double_sided: m.doubleSided, blend: m.alphaMode == "BLEND" }
+    if m.alphaMode == "MASK" { out.alpha_test = m.alphaCutoff }
+    if m.pbrMetallicRoughness is .Some(pbr) {
+        out.color = vec3_of(pbr.baseColorFactor, out.color)
+        if pbr.baseColorFactor.len() > 3 { out.opacity = pbr.baseColorFactor[3] }
+        out.roughness = pbr.roughnessFactor
+        out.metalness = pbr.metallicFactor
+        out.map = image_of(file, pbr.baseColorTexture)?
+        out.orm_map = image_of(file, pbr.metallicRoughnessTexture)?
+        if pbr.baseColorTexture is .Some(t) && t.extensions is .Some(ext) && ext.KHR_texture_transform is .Some(uv) {
+            if uv.scale.len() == 2 { out.uv_scale = [uv.scale[0], uv.scale[1]] }
+            if uv.offset.len() == 2 { out.uv_offset = [uv.offset[0], uv.offset[1]] }
+            out.uv_rotation = uv.rotation
+        }
+    }
+    out.normal_map = image_of(file, m.normalTexture)?
+    if m.normalTexture is .Some(t) { out.normal_scale = t.scale }
+    let occlusion = image_of(file, m.occlusionTexture)?
+    if occlusion is .Some(i) {
+        // Todos los del juego llevan las tres cosas en la misma imagen.
+        if out.orm_map is .Some(j) && i != j { fail bad("oclusión y rugosidad en imágenes distintas") }
+        out.orm_map = occlusion
+        out.has_ao = true
+    }
+    out.emissive_map = image_of(file, m.emissiveTexture)?
+    out.emissive = vec3_of(m.emissiveFactor, Vec3 {})
+    out
+}
+
+priv fn read_primitive(file: JFile, m: Model, p: JPrimitive) -> Primitive fails { BadModel } {
+    if p.mode != 4 { fail bad("solo triángulos") }
+    let .Some(at) = p.attributes.POSITION else { fail bad("malla sin posiciones") }
+    let position = accessor(file, m.views, at)?
+    if position.parts != 3 { fail bad("posiciones de otro tipo") }
+    let n = position.count
+    if p.material is .Some(i) && i >= file.materials.len() { fail bad("material que no existe") }
+    let indices: Option<Accessor> = .None
+    if p.indices is .Some(i) {
+        let a = accessor(file, m.views, i)?
+        if a.parts != 1 || a.kind == FLOAT || a.normalized || a.stride != size_of_kind(a.kind) { fail bad("índices de otro tipo") }
+        for k in 0..a.count { if m.number(a, k, 0) >= n.to_f64() { fail bad("índice fuera de la malla") } }
+        indices = .Some(a)
+    }
+    Primitive {
+        material: p.material, indices, position
+        normal: attribute(file, m.views, p.attributes.NORMAL, n, 3)?
+        uv: attribute(file, m.views, p.attributes.TEXCOORD_0, n, 2)?
+        color: attribute(file, m.views, p.attributes.COLOR_0, n, 3)?
+        joints: attribute(file, m.views, p.attributes.JOINTS_0, n, 4)?
+        weights: attribute(file, m.views, p.attributes.WEIGHTS_0, n, 4)?
+    }
+}
+
+priv fn read_node(file: JFile, n: JNode) -> Node fails { BadModel } {
+    if n.mesh is .Some(i) && i >= file.meshes.len() { fail bad("malla que no existe") }
+    if n.skin is .Some(i) && i >= file.skins.len() { fail bad("esqueleto que no existe") }
+    let rest = Transform { position: vec3_of(n.translation, Vec3 {}), scale: vec3_of(n.scale, vec3(1.0, 1.0, 1.0)) }
+    if n.rotation.len() == 4 { rest.rotation = quat(n.rotation[0], n.rotation[1], n.rotation[2], n.rotation[3]) }
+    if n.matrix.len() == 16 {
+        let m = Mat4.identity()
+        for i in 0..16 { m.m[i] = n.matrix[i] }
+        rest = m.decompose()
+    }
+    Node { name: n.name.clone(), mesh: n.mesh, skin: n.skin, rest }
+}
+
+priv fn read_clip(file: JFile, m: Model, a: JAnimation) -> Clip fails { BadModel } {
+    let out = Clip { name: a.name.clone(), duration: 0.0, tracks: [], keys: [] }
+    for c in a.channels {
+        let .Some(node) = c.target.node else { continue }
+        let .Some(sampler) = a.samplers.get_view(c.sampler) else { fail bad("animación sin datos") }
+        if node >= file.nodes.len() { fail bad("animación de un nodo que no existe") }
+        let path = if c.target.path == "translation" { TrackPath.Position } else if c.target.path == "rotation" { TrackPath.Rotation } else if c.target.path == "scale" { TrackPath.Scale } else { continue }
+        let step = sampler.interpolation == "STEP"
+        if !step && sampler.interpolation != "LINEAR" { fail bad("animación de un tipo sin soporte") }
+        let input = accessor(file, m.views, sampler.input)?
+        let output = accessor(file, m.views, sampler.output)?
+        let parts: u64 = if path == .Rotation { 4 } else { 3 }
+        if input.parts != 1 || output.parts != parts || input.count == 0 || output.count != input.count { fail bad("animación mal armada") }
+        let times = out.keys.len()
+        let before: f64 = -1.0
+        for i in 0..input.count {
+            let t = m.number(input, i, 0)
+            if !(t > before) { fail bad("animación con tiempos desordenados") }
+            before = t
+            out.keys.push(t.to_f32())
+        }
+        out.duration = out.duration.max(before)
+        let values = out.keys.len()
+        for i in 0..output.count { for k in 0..parts { out.keys.push(m.number(output, i, k).to_f32()) } }
+        out.tracks.push(Track { node, path, step, times, count: input.count, values })
+    }
+    out
+}
+
+/// Marca qué listas hacen falta en CPU: las imágenes se leen directo del archivo.
+priv fn wanted_views(file: JFile) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(file.bufferViews.len(), false)
+    for a in file.accessors { if a.bufferView is .Some(v) && v < out.len() { out[v] = true } }
+    out
+}
+
+/// Lee un `.glb` entero.
+pub fn read_glb(bytes: [u8]) -> Model fails { BadModel } {
+    if bytes.len() < 20 || std.bytes.load_u32_le(bytes, 0) != MAGIC || std.bytes.load_u32_le(bytes, 4) != 2 { fail bad("no es un .glb") }
+    let json = std.bytes.load_u32_le(bytes, 12).to_u64()
+    if std.bytes.load_u32_le(bytes, 16) != CHUNK_JSON || json > bytes.len() - 20 { fail bad("el .glb está cortado") }
+    let bin_at = 20 + json
+    let bin = bytes[bin_at..bin_at]
+    if bin_at + 8 <= bytes.len() && std.bytes.load_u32_le(bytes, bin_at + 4) == CHUNK_BIN {
+        let size = std.bytes.load_u32_le(bytes, bin_at).to_u64()
+        bin_at += 8
+        if size > bytes.len() - bin_at { fail bad("el .glb está cortado") }
+        bin = bytes[bin_at..bin_at + size]
+    }
+    let file = std.json.decode_bytes<JFile>(bytes[20..20 + json]) catch { std.json.Bad { .. } => fail bad("el JSON del .glb está mal") }
+
+    let m = Model { views: read_views(file, bin, wanted_views(file))? }
+    for i in file.images {
+        let image = GlbImage { name: i.name.clone(), uri: i.uri.clone(), offset: 0, bytes: 0 }
+        if i.bufferView is .Some(v) {
+            let .Some(view) = file.bufferViews.get_view(v) else { fail bad("imagen sin datos") }
+            if view.buffer != 0 || view.byteOffset > bin.len() || view.byteLength > bin.len() - view.byteOffset { fail bad("imagen fuera del archivo") }
+            image.offset = bin_at + view.byteOffset
+            image.bytes = view.byteLength
+        }
+        m.images.push(image)
+    }
+    for x in file.materials { m.materials.push(read_material(file, x)?) }
+    for x in file.meshes {
+        let mesh = GlbMesh { name: x.name.clone(), primitives: [] }
+        for p in x.primitives { mesh.primitives.push(read_primitive(file, m, p)?) }
+        m.meshes.push(mesh)
+    }
+    for x in file.nodes { m.nodes.push(read_node(file, x)?) }
+    for i in 0..file.nodes.len() {
+        for child in file.nodes[i].children {
+            if child >= m.nodes.len() || child == i || m.nodes[child].parent.is_some() { fail bad("nodos mal enganchados") }
+            m.nodes[child].parent = .Some(i)
+        }
+    }
+    // Los padres primero; si alguno no aparece, los nodos forman un círculo.
+    for i in 0..m.nodes.len() { if m.nodes[i].parent.is_none() { m.order.push(i) } }
+    let at: u64 = 0
+    while at < m.order.len() {
+        for child in file.nodes[m.order[at]].children { m.order.push(child) }
+        at += 1
+    }
+    if m.order.len() != m.nodes.len() { fail bad("nodos en círculo") }
+    for x in file.skins {
+        let skin = Skin { joints: x.joints.clone(), inverse: [] }
+        for j in x.joints { if j >= m.nodes.len() { fail bad("hueso que no existe") } }
+        if x.inverseBindMatrices is .Some(i) {
+            let a = accessor(file, m.views, i)?
+            if a.parts != 16 || a.count < x.joints.len() { fail bad("esqueleto mal armado") }
+            for j in 0..x.joints.len() {
+                let t = Mat4.identity()
+                for k in 0..16 { t.m[k] = m.number(a, j, k) }
+                skin.inverse.push(t)
+            }
+        } else {
+            for _ in x.joints { skin.inverse.push(Mat4.identity()) }
+        }
+        m.skins.push(skin)
+    }
+    for x in file.meshes { for p in x.primitives { if p.attributes.JOINTS_0.is_some() != p.attributes.WEIGHTS_0.is_some() { fail bad("huesos sin pesos") } } }
+    for x in file.animations { m.clips.push(read_clip(file, m, x)?) }
+    m
+}

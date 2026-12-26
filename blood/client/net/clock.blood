@@ -1,0 +1,76 @@
+/// Hora del servidor estimada con Ping/Pong. Tiempos en ms; la hora local la pasa quien llama. Espejo de
+/// `client/src/net/clock.ts`.
+namespace amon.client
+
+/// `Math.round`.
+priv fn whole_of(x: f64) -> f64 {
+    let low = x.floor()
+    if x - low >= 0.5 { low + 1.0 } else { low }
+}
+
+/// La hora viaja en u32 y da la vuelta a los 49,7 días de servidor. Devuelve la que está más cerca de `near`, que ya
+/// viene sin vuelta: puede pasar de 2^32.
+pub fn unwrap_time(near: f64, wire: u32) -> f64 {
+    let base = whole_of(near)
+    // Lejos de cualquier hora posible no hay cuenta que hacer.
+    if !(base.abs() < 1e15) { return wire.to_f64() }
+    base + (wire.to_i64() - base.to_i64()).to_i32().to_f64()
+}
+
+const CLOCK_SAMPLES: u64 = 12
+/// Si la estimación se fue más que esto, se salta; si no, se acerca de a poco para no torcer el movimiento.
+const JUMP_MS: f64 = 250.0
+/// Cuánto se corrige por ms transcurrido.
+const SLEW: f64 = 0.05
+
+@derive(Copy)
+priv struct ClockSample { offset: f64, rtt: f64 }
+
+pub struct ServerClock {
+    priv samples: Vec<ClockSample> = []
+    priv offset: Option<f64> = .None
+    priv target: f64 = 0.0
+    priv last: f64 = 0.0
+    /// Mejor ida y vuelta de la ventana.
+    pub rtt: f64 = 0.0
+}
+
+/// Hora del `Welcome`: sirve hasta el primer Pong (atrasa lo que tardó en llegar).
+pub fn ServerClock.seed(mut c: ServerClock, server_time: f64, now: f64) {
+    c.samples.clear()
+    c.target = server_time - now
+    c.offset = .Some(c.target)
+    c.last = now
+    c.rtt = 0.0
+}
+
+pub fn ServerClock.pong(mut c: ServerClock, client_time: f64, server_time: u32, now: f64) {
+    let rtt = now - client_time
+    // Un Pong que no es nuestro o que viene del futuro no dice nada.
+    if !(rtt >= 0.0 && rtt < 10_000.0) { return }
+    let time = if c.offset is .Some(offset) { unwrap_time(now + offset, server_time) } else { server_time.to_f64() }
+    c.samples.push(ClockSample { offset: time + rtt / 2.0 - now, rtt })
+    if c.samples.len() > CLOCK_SAMPLES { c.samples.drop_front(1) }
+    // El viaje más corto es el que menos cola hizo: su mitad es la mejor estimación de la ida.
+    let best = c.samples[0]
+    for sample in c.samples { if sample.rtt <= best.rtt { best = sample } }
+    c.rtt = best.rtt
+    c.target = best.offset
+    c.advance(now)
+    let far = if c.offset is .Some(offset) { (c.target - offset).abs() > JUMP_MS } else { true }
+    if far { c.offset = .Some(c.target) }
+}
+
+/// Hora del servidor ahora. Nunca vuelve para atrás salvo en un salto grande.
+pub fn ServerClock.now(mut c: ServerClock, now: f64) -> f64 {
+    c.advance(now)
+    now + (c.offset ?? 0.0)
+}
+
+priv fn ServerClock.advance(mut c: ServerClock, now: f64) {
+    let elapsed = std.f64.max(now - c.last, 0.0)
+    c.last = std.f64.max(c.last, now)
+    let .Some(offset) = c.offset else { return }
+    let step = elapsed * SLEW
+    c.offset = .Some(offset + std.f64.min(std.f64.max(c.target - offset, -step), step))
+}

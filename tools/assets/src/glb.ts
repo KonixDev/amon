@@ -1,6 +1,6 @@
 import { existsSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { type Document, NodeIO, type Primitive } from '@gltf-transform/core'
+import { type Accessor, type Document, NodeIO, type Primitive } from '@gltf-transform/core'
 import { ALL_EXTENSIONS, EXTMeshoptCompression, EXTTextureWebP } from '@gltf-transform/extensions'
 import { dedup, getBounds, prune, quantize, reorder, weld } from '@gltf-transform/functions'
 import { MeshoptDecoder, MeshoptEncoder } from 'meshoptimizer'
@@ -32,8 +32,19 @@ export interface PackOptions {
   textureSize?: Record<string, number>
   /** Materiales con recorte de alfa y doble cara. */
   cutout?: readonly string[]
+  /** Materiales que se mezclan con lo de atrás por su alfa, a doble cara: tejidos que de lejos tienen que esfumarse, no cortarse. */
+  blended?: readonly string[]
   /** `LOD1` y `LOD2` con escala 0, como las piezas: quien dibuja la escena entera ve solo `LOD0`. */
   hideFar?: boolean
+  /** Los materiales sin textura que solo cambian de nombre siguen separados: el juego los viste por ese nombre. */
+  keepNames?: boolean
+  /** Materiales que usan el azul del ORM para otra cosa (qué se tiñe): su metal es cero. */
+  dyed?: readonly string[]
+  /**
+   * Pasos por unidad a los que se redondea lo que Blender deja con todos sus decimales: 1024 en `position` es 1 mm. No se
+   * ve, comprime mucho mejor y junta los vértices que diferían en la última cifra.
+   */
+  steps?: Readonly<{ position: number; uv: number; normal: number }>
 }
 
 function findMap(dir: string, material: string, kind: MapKind): string | undefined {
@@ -55,7 +66,8 @@ async function attachTextures(doc: Document, dir: string, options: PackOptions):
   for (const material of doc.getRoot().listMaterials()) {
     const name = material.getName()
     const size = options.textureSize?.[name] ?? 1024
-    const cutout = options.cutout?.includes(name) ?? false
+    const blended = options.blended?.includes(name) ?? false
+    const cutout = blended || (options.cutout?.includes(name) ?? false)
     for (const kind of MAP_KINDS) {
       const path = findMap(dir, name, kind)
       if (!path) continue
@@ -72,9 +84,24 @@ async function attachTextures(doc: Document, dir: string, options: PackOptions):
         material.setMetallicFactor(1).setRoughnessFactor(1)
       }
     }
+    if (options.dyed?.includes(name)) material.setMetallicFactor(0)
     if (cutout) material.setRoughnessFactor(0.92).setMetallicFactor(0)
     if (cutout) material.setAlphaMode('MASK').setAlphaCutoff(0.4).setDoubleSided(true)
     else material.setAlphaMode('OPAQUE').setDoubleSided(false)
+    if (blended) material.setAlphaMode('BLEND')
+  }
+}
+
+function roundAttributes(doc: Document, steps: NonNullable<PackOptions['steps']>): void {
+  const done = new Set<Accessor>()
+  for (const primitive of doc.getRoot().listMeshes().flatMap((mesh) => mesh.listPrimitives())) {
+    for (const [semantic, perUnit] of [['POSITION', steps.position], ['TEXCOORD_0', steps.uv], ['NORMAL', steps.normal]] as const) {
+      const attribute = primitive.getAttribute(semantic)
+      const values = attribute?.getArray()
+      if (!attribute || !values || done.has(attribute)) continue
+      done.add(attribute)
+      attribute.setArray(Float32Array.from(values, (value) => Math.round(value * perUnit) / perUnit))
+    }
   }
 }
 
@@ -83,7 +110,8 @@ export async function packModel(raw: string, target: string, options: PackOption
   const io = await gltfIO()
   const doc = await io.read(raw)
   await attachTextures(doc, dirname(raw), options)
-  await doc.transform(dedup(), prune({ keepAttributes: true, keepLeaves: true }), weld())
+  if (options.steps) roundAttributes(doc, options.steps)
+  await doc.transform(dedup({ keepUniqueNames: options.keepNames ?? false }), prune({ keepAttributes: true, keepLeaves: true }), weld())
   await io.write(raw.replace(/\.glb$/, '.view.glb'), doc)
   if (options.hideFar) for (const node of doc.getRoot().listNodes()) if (/^LOD[12]$/.test(node.getName())) node.setScale([0, 0, 0])
   // Las posiciones quedan en metros y en coma flotante: así la geometría se puede instanciar sin la matriz del nodo.

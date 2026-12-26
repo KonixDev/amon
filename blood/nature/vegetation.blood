@@ -1,0 +1,877 @@
+/// Árboles, piedras y arbustos: tres niveles cerca, impostores a lo lejos en bloques de 2 × 2 sectores, y las
+/// alturas del suelo, que llegan en el mismo mensaje. Espejo de `client/src/render/world/vegetation.ts`.
+namespace amon.nature
+
+/// Un sector que llegó de un Worker.
+pub struct Ground {
+    pub sx: u32
+    pub sz: u32
+    /// 65 × 65.
+    pub heights: Vec<f32>
+    pub props: amon.worldgen.Props
+    /// 16 f32 por objeto.
+    pub matrices: Vec<f32>
+}
+
+/// Un objeto se nombra con el número de su sector y, en los 10 bits de abajo, su lugar en él.
+const RESOURCE_BITS: u32 = 10
+const RESOURCE_MASK: u32 = 1023
+/// Listas por tipo: tres niveles, sombra cercana y sombra lejana.
+const LISTS: u64 = 5
+const NO_SLOT: u32 = 0xffff_ffff
+const QUEUED: u32 = 0xffff_ffff
+
+priv struct Plot {
+    ground: Ground
+    min_y: f64
+    max_y: f64
+    /// Uno por objeto: agotado.
+    gone: Vec<bool>
+    /// Lugar de cada objeto en su bloque de impostores.
+    slots: Vec<u32> = []
+    /// Troncos caídos y tocones: tipo (`LOG` o `STUMP`) y matriz.
+    decor: Vec<u64> = []
+    decor_at: Vec<f32> = []
+}
+
+@derive(Copy)
+priv struct ListPart { mesh: u32, material: u32 }
+
+/// Copias de un tipo en un nivel (o en una sombra).
+priv struct PropList {
+    parts: Vec<ListPart> = []
+    count: u64 = 0
+    /// Lugar para `len / 16` copias; crece solo.
+    matrices: Vec<f32> = []
+}
+
+/// Imágenes planas de 2 × 2 sectores en un solo dibujo.
+@derive(Copy)
+priv struct CardBlock {
+    key: u32
+    mesh: u32 = 0
+    place: u32 = 0
+    kind_yaw: u32 = 0
+    count: u32 = 0
+    x: f64 = 0.0
+    z: f64 = 0.0
+    min_y: f64 = 0.0
+    max_y: f64 = 0.0
+    visible: bool = false
+}
+
+/// Una imagen de impostor por cargar: la de color o la de normales de un tipo.
+@derive(Copy)
+priv struct CardFile { kind: u8, file: u32, normal: bool, done: bool = false }
+
+pub struct Vegetation {
+    priv size: f64
+    priv per_side: u32
+    priv bands: [Band; 3]
+    priv far_m: f64
+    priv far_shadow: bool
+    /// Ajustes que ya están puestos (`Renderer.settings_version`).
+    priv settings_seen: u32 = 0
+    /// Con la vegetación en lo mínimo no hay troncos caídos ni tocones.
+    priv decor_on: bool = true
+    /// Tamaño de la tira de vistas de cada impostor.
+    priv card_width: u64 = 1024
+    priv card_height: u64 = 256
+    priv plots: Vec<Plot> = []
+    /// Por sector: su lugar en `plots` más uno; 0 = no llegó.
+    priv plot_at: Vec<u32>
+    /// Agotados, también de sectores que no llegaron.
+    priv gone: Set<u32> = Set.new()
+    /// `lists[tipo * LISTS + lista]`.
+    priv lists: Vec<PropList> = []
+    priv blocks: Vec<CardBlock> = []
+    /// Por bloque: su lugar en `blocks` más uno; 0 = no está; `QUEUED` = espera su turno en `queue`.
+    priv block_at: Vec<u32>
+    priv queue: Vec<u32> = []
+    priv queue_head: u64 = 0
+    /// Bloques sueltos: se borran de la GPU en el próximo `upload` o `frame`.
+    priv trash: Vec<CardBlock> = []
+    /// Objetos que cambiaron de estado y tienen impostor.
+    priv changed: Vec<u32> = []
+    priv props: u32 = 0
+    priv dirty: bool = true
+    priv last: amon.gfx.Mat4 = amon.gfx.Mat4.identity()
+    priv scratch: Vec<f32> = []
+    priv scratch_yaw: Vec<f32> = []
+    /// Lo que está cayendo (`falling.blood`).
+    pub falling: Falling = Falling {}
+
+    // — Carga —
+    priv models: Vec<u32> = []
+    priv models_done: [bool; 13] = [false; 13]
+    priv manifest: u32 = 0
+    priv manifest_read: bool = false
+    priv cards: Vec<CardFile> = []
+    /// Ancho, alto, base y 1 si el tipo tiene impostor.
+    priv card_sizes: Vec<f32>
+    priv card_color: u32 = 0
+    priv card_normal: u32 = 0
+    priv card_look: u32 = 0
+    priv card_mesh: u32 = 0
+    /// Imágenes ya usadas, para soltar.
+    priv images: Vec<u32> = []
+}
+
+@derive(Copy, Eq)
+pub struct NearProp { pub resource_id: u32, pub kind: u8, pub x: f64, pub y: f64, pub z: f64, pub yaw: f64, pub scale: f64 }
+
+/// Todo lo que no toca la GPU.
+priv fn bare_vegetation(size: u32, quality: u8) -> Vegetation {
+    let per_side = size / amon.config.SECTOR_SIZE
+    let v = Vegetation {
+        size: size.to_f64(), per_side, bands: bands_of(quality), far_m: far_of(quality), far_shadow: quality != 0
+        plot_at: Vec.filled((per_side * per_side).to_u64(), 0), block_at: Vec.filled((per_side * per_side).to_u64(), 0)
+        card_sizes: Vec.filled(KINDS * 4, 0.0)
+    }
+    // La última lista es la de los tocones.
+    for _ in 0..DRAWN * LISTS + 1 { v.lists.push(PropList { matrices: Vec.filled(512 * 16, 0.0) }) }
+    v
+}
+
+pub fn Vegetation.new(mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, size: u32, quality: u8) -> Vegetation needs { amon.web.Gl } {
+    let v = bare_vegetation(size, r.settings.vegetation)
+    v.settings_seen = r.settings_version
+    v.decor_on = r.settings.vegetation > 0
+    let fine = r.settings.textures >= 2
+    if fine {
+        v.card_width = 2048
+        v.card_height = 512
+    }
+    let texture_size: u32 = if fine { 0 } else if r.settings.textures == 1 { 1024 } else { 512 }
+    for path in MODEL_PATHS { v.models.push(a.model(path, amon.gfx.ModelOptions { texture_size })) }
+    for path in DECOR_PATHS { v.models.push(a.model(path, amon.gfx.ModelOptions { texture_size })) }
+    v.manifest = a.file("manifest.json")
+    v.card_color = r.texture(amon.gfx.TextureSpec { width: v.card_width.to_u32(), height: v.card_height.to_u32(), layers: 11, format: .Srgb8, mipmaps: true, anisotropy: 4.0 })
+    v.card_normal = r.texture(amon.gfx.TextureSpec { width: v.card_width.to_u32(), height: v.card_height.to_u32(), layers: 11, format: .Rgba8, mipmaps: true, anisotropy: 4.0 })
+    v.card_mesh = r.geometry(card(), amon.gfx.TRIANGLES)
+    v
+}
+
+/// Hasta dónde hay árboles, en metros.
+pub fn Vegetation.far(v: Vegetation) -> f64 { v.far_m }
+
+// — Carga de modelos e impostores —
+
+/// Suma una parte a la lista `level` del tipo y, si es la 1 o la 2, también a la de su sombra. La sombra usa el
+/// mismo material: la pasada de profundidad solo toma el viento y el recorte.
+priv fn add_part(mut v: Vegetation, mut r: amon.gfx.Renderer, kind: u64, level: u64, shape: u32, material: u32) needs { amon.web.Gl } {
+    let mesh = r.instanced(shape, 256)
+    v.lists[kind * LISTS + level].parts.push(ListPart { mesh, material })
+    r.prepare(amon.gfx.Draw { mesh, material })
+    if level == 0 || (level == 2 && !v.far_shadow) { return }
+    let shade = r.instanced(shape, 256)
+    v.lists[kind * LISTS + level + 2].parts.push(ListPart { mesh: shade, material })
+    r.prepare(amon.gfx.Draw { mesh: shade, material, visible: false, cast: amon.gfx.CAST_ALL })
+}
+
+/// Arma un tipo con su archivo. `false` = le falta algún nivel.
+priv fn use_model(mut v: Vegetation, mut r: amon.gfx.Renderer, kind: u64, one: amon.gfx.Loaded) -> bool needs { amon.web.Gl } {
+    let nodes: Vec<u64> = []
+    for name in ["LOD0", "LOD1", "LOD2"] {
+        let .Some(node) = one.model.node(name) else { return false }
+        if one.model.parts(node).len() == 0 { return false }
+        nodes.push(node)
+    }
+    for level in 0u64..3 {
+        // Un material por cada uno del archivo; las partes que lo comparten, también acá.
+        let made: Vec<u32> = Vec.filled(one.materials.len() + 1, 0)
+        for part in one.model.parts(nodes[level]) {
+            let which = one.model.meshes[part.mesh].primitives[part.primitive].material ?? one.materials.len()
+            if made[which] == 0 {
+                let base = if which < one.materials.len() { one.materials[which].clone() } else { amon.gfx.Material { name: "" } }
+                made[which] = r.material(prop_material(base, is_tree(kind.to_u8()), base.alpha_test > 0.0, v.bands[level], moss_of(kind.to_u8())))
+            }
+            add_part(mut v, mut r, kind, level, one.meshes[part.mesh][part.primitive], made[which])
+            if level == 0 && kind == 0 && base_is_bark(one, which) { make_stumps(mut v, mut r, made[which]) }
+        }
+    }
+    true
+}
+
+/// El tronco es lo que no se recorta por transparencia.
+priv fn base_is_bark(one: amon.gfx.Loaded, which: u64) -> bool { which < one.materials.len() && one.materials[which].alpha_test == 0.0 }
+
+/// Lo mismo con formas simples: el archivo no está o vino roto.
+priv fn use_simple(mut v: Vegetation, mut r: amon.gfx.Renderer, kind: u64) needs { amon.web.Gl } {
+    let tree = is_tree(kind.to_u8())
+    for level in 0u64..3 {
+        for part in simple_parts(kind.to_u8(), (2 - level).to_u32()) {
+            let base = amon.gfx.Material { name: "", color: amon.gfx.color(part.color), roughness: part.roughness, side: if part.foliage { .Double } else { .Front } }
+            let shape = r.geometry(part.shape, amon.gfx.TRIANGLES)
+            if tree {
+                let sway = r.buffer_of(shape, amon.gfx.attribute_location("color") ?? 3)
+                shape = r.with_copies(shape, [amon.gfx.Attribute { location: amon.gfx.attribute_location("sway") ?? 6, buffer: sway, size: 4 }])
+            }
+            let material = r.material(prop_material(base, tree, part.foliage, v.bands[level], moss_of(kind.to_u8())))
+            add_part(mut v, mut r, kind, level, shape, material)
+        }
+    }
+}
+
+/// Tamaño del impostor que se dibuja acá si no hay archivo.
+priv fn simple_card(kind: u8) -> [f64; 3] { [if kind == amon.worldgen.PropKind.BUSH { 2.0 } else { 5.4 }, simple_height(kind), 0.0] }
+
+/// Medidas de cada impostor y pedido de sus imágenes.
+priv fn read_manifest(mut v: Vegetation, mut a: amon.gfx.Assets) {
+    let nothing = std.json.decode_value_bytes(std.bytes.of_str("{}"), 4) ?? std.json.Value.Null
+    let root = if a.stage(v.manifest) == .Ready { std.json.decode_value_bytes(a.data(v.manifest).view_of(), 32) ?? nothing.clone() } else { nothing }
+    for k in 0..KINDS {
+        let kind = k.to_u8()
+        if !is_tree(kind) { continue }
+        let size = simple_card(kind)
+        let color = NO_SLOT
+        let normal = NO_SLOT
+        if root.get_view("models") is .Some(models) {
+            if models.get_view(MODEL_PATHS[k]) is .Some(model) {
+                if model.get_view("impostor") is .Some(info) {
+                    size = [json_number(info, "width", size[0]), json_number(info, "height", size[1]), json_number(info, "bottom", size[2])]
+                    if info.get_view("color") is .Some(path) { if path.as_str() is .Some(p) { color = a.picture(p, 0) } }
+                    if info.get_view("normal") is .Some(path) { if path.as_str() is .Some(p) { normal = a.picture(p, 0) } }
+                }
+            }
+        }
+        for i in 0..3 { v.card_sizes[k * 4 + i] = size[i].to_f32() }
+        v.card_sizes[k * 4 + 3] = 1.0
+        v.cards.push(CardFile { kind, file: color, normal: false })
+        v.cards.push(CardFile { kind, file: normal, normal: true })
+    }
+    v.manifest_read = true
+}
+
+priv fn json_number(from: std.json.Value, key: str, otherwise: f64) -> f64 {
+    if from.get_view(key) is .Some(n) { return n.as_f64() ?? otherwise }
+    otherwise
+}
+
+/// Achica (o agranda) una imagen RGBA promediando el área que cubre cada píxel.
+priv fn resample(from: [u8], w: u64, h: u64, width: u64, height: u64) -> Vec<u8> {
+    let rows: Vec<f32> = Vec.with_capacity(width * h * 4)
+    let step_x = w.to_f64() / width.to_f64()
+    for y in 0..h {
+        for x in 0..width {
+            let a = x.to_f64() * step_x
+            let b = a + step_x
+            let sum: [f64; 4] = [0.0; 4]
+            let i = a.floor().to_u64()
+            while i < w && i.to_f64() < b {
+                let part = b.minimum((i + 1).to_f64()) - a.maximum(i.to_f64())
+                for c in 0..4 { sum[c] += from[(y * w + i) * 4 + c].to_f64() * part }
+                i += 1
+            }
+            for c in 0..4 { rows.push((sum[c] / step_x).to_f32()) }
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(width * height * 4)
+    let step_y = h.to_f64() / height.to_f64()
+    for y in 0..height {
+        let a = y.to_f64() * step_y
+        let b = a + step_y
+        for x in 0..width {
+            let sum: [f64; 4] = [0.0; 4]
+            let i = a.floor().to_u64()
+            while i < h && i.to_f64() < b {
+                let part = b.minimum((i + 1).to_f64()) - a.maximum(i.to_f64())
+                for c in 0..4 { sum[c] += rows[(i * width + x) * 4 + c].to_f64() * part }
+                i += 1
+            }
+            for c in 0..4 { out.push((sum[c] / step_y + 0.5).floor().minimum(255.0).to_u8()) }
+        }
+    }
+    out
+}
+
+/// Color de la copa en los píxeles vacíos: sin esto los bordes salen negros al achicar.
+priv fn bleed(mut data: Vec<u8>) {
+    let sum: [u64; 3] = [0; 3]
+    let n: u64 = 0
+    for i in 0..data.len() / 4 {
+        if data[i * 4 + 3] < 200 { continue }
+        for c in 0..3 { sum[c] += data[i * 4 + c].to_u64() }
+        n += 1
+    }
+    if n == 0 { return }
+    for i in 0..data.len() / 4 {
+        if data[i * 4 + 3] > 8 { continue }
+        for c in 0..3 { data[i * 4 + c] = (sum[c] / n).to_u8() }
+    }
+}
+
+/// Silueta de un pino o de un arbusto: `normal` da el mapa de normales; si no, el de color.
+priv fn simple_picture(bush: bool, normal: bool, width: u64, height: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(width * height * 4)
+    let view = width / 8
+    for y in 0..height {
+        for x in 0..width {
+            let u = ((x % view).to_f64() + 0.5) / view.to_f64() * 2.0 - 1.0
+            let v = 1.0 - (y.to_f64() + 0.5) / height.to_f64()
+            if normal {
+                for c in [128.0 + u * 90.0, 160.0, 210.0, 255.0] { out.push(c.to_u8()) }
+                continue
+            }
+            let tier = 1.0 - (v * 4.5 - (v * 4.5).floor()) * 0.35
+            let across = v * 1.6 - 0.6
+            let round = 1.0 - across * across
+            let reach = if bush { (if round > 0.0 { round } else { 0.0 }).sqrt() } else if v < 0.12 { 0.05 } else { (1.0 - v) * 0.95 * tier }
+            for c in [48.0 + v * 14.0, 64.0 + v * 16.0, 44.0, if u.abs() < reach { 255.0 } else { 0.0 }] { out.push(c.to_u8()) }
+        }
+    }
+    out
+}
+
+/// Los píxeles de una imagen a la medida de la textura; vacío = no está.
+priv fn card_pixels(mut v: Vegetation, a: amon.gfx.Assets, file: u32) -> Vec<u8> needs { amon.web.Gl } {
+    if file == NO_SLOT || a.stage(file) != .Ready { return [] }
+    let p = a.picture_of(file)
+    let whole = p.pixels()
+    v.images.push(p.image)
+    if p.width == 0 || p.height == 0 { return [] }
+    resample(whole, p.width.to_u64(), p.height.to_u64(), v.card_width, v.card_height)
+}
+
+/// Los archivos ya traen el color de la copa en lo vacío (`tools/assets`): van derecho a la placa, que los lleva a la medida.
+priv fn use_card(mut v: Vegetation, mut r: amon.gfx.Renderer, a: amon.gfx.Assets, c: CardFile) needs { amon.web.Gl } {
+    if c.file != NO_SLOT && a.stage(c.file) == .Ready && a.picture_of(c.file).width > 0 {
+        r.fit_image(if c.normal { v.card_normal } else { v.card_color }, c.kind.to_u32(), a.picture_of(c.file).image)
+        v.images.push(a.picture_of(c.file).image)
+        return
+    }
+    let data = card_pixels(mut v, a, c.file)
+    if data.len() == 0 { data = simple_picture(c.kind == amon.worldgen.PropKind.BUSH, c.normal, v.card_width, v.card_height) } else if !c.normal { bleed(mut data) }
+    r.write_pixels(if c.normal { v.card_normal } else { v.card_color }, c.kind.to_u32(), data)
+}
+
+/// Toma los modelos e impostores a medida que `Assets` los tiene; `true` cuando está todo. Hace un paso por llamada.
+pub fn Vegetation.load(mut v: Vegetation, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets) -> bool needs { amon.web.Gl } {
+    if !v.manifest_read && a.done(v.manifest) { read_manifest(mut v, mut a) }
+    for k in 0..DRAWN {
+        if v.models_done[k] || !a.done(v.models[k]) { continue }
+        v.models_done[k] = true
+        let good = a.stage(v.models[k]) == .Ready
+        if good {
+            let one = a.take(v.models[k])
+            good = use_model(mut v, mut r, k, one)
+        }
+        if !good && k < KINDS { use_simple(mut v, mut r, k) }
+        v.dirty = true
+        return false
+    }
+    for i in 0..v.cards.len() {
+        let c = v.cards[i]
+        if c.done || (c.file != NO_SLOT && !a.done(c.file)) { continue }
+        v.cards[i].done = true
+        use_card(mut v, mut r, a, c)
+        return false
+    }
+    if !v.manifest_read { return false }
+    for c in v.cards { if !c.done { return false } }
+    if v.card_look == 0 {
+        r.mipmaps(v.card_color)
+        r.mipmaps(v.card_normal)
+        v.card_look = r.material(card_material(v.card_color, v.card_normal, v.card_sizes, v.bands[2], v.far_m))
+        r.prepare(amon.gfx.Draw { mesh: v.card_mesh, material: v.card_look })
+        queue_waiting(mut v)
+    }
+    for done in v.models_done { if !done { return false } }
+    true
+}
+
+// — Sectores —
+
+priv fn plot_index(v: Vegetation, sx: u32, sz: u32) -> Option<u64> {
+    if sx >= v.per_side || sz >= v.per_side { return .None }
+    let at = v.plot_at[sz * v.per_side + sx]
+    if at == 0 { return .None }
+    .Some((at - 1).to_u64())
+}
+
+/// ¿Están los cuatro sectores del bloque?
+priv fn block_ready(v: Vegetation, key: u32) -> bool {
+    let sx = key % v.per_side * 2
+    let sz = key / v.per_side * 2
+    for k in 0u32..4 { if plot_index(v, sx + (k & 1), sz + (k >> 1)).is_none() { return false } }
+    true
+}
+
+/// Anota el bloque del sector, si ya se puede armar y no está anotado ni hecho.
+priv fn queue_block(mut v: Vegetation, sx: u32, sz: u32) {
+    if v.card_look == 0 { return }
+    let key = (sz >> 1) * v.per_side + (sx >> 1)
+    if v.block_at[key] != 0 || !block_ready(v, key) { return }
+    v.block_at[key] = QUEUED
+    v.queue.push(key)
+}
+
+/// Bloques que quedaron esperando: sus sectores llegaron antes que las imágenes de los impostores.
+priv fn queue_waiting(mut v: Vegetation) {
+    for i in 0..v.plots.len() {
+        let sx = v.plots[i].ground.sx
+        let sz = v.plots[i].ground.sz
+        queue_block(mut v, sx, sz)
+    }
+}
+
+/// Próximo bloque por subir; salta los que perdieron un sector mientras esperaban.
+priv fn next_block(mut v: Vegetation) -> Option<u32> {
+    while v.queue_head < v.queue.len() {
+        let key = v.queue[v.queue_head]
+        v.queue_head += 1
+        if v.block_at[key] == QUEUED { return .Some(key) }
+    }
+    v.queue.clear()
+    v.queue_head = 0
+    .None
+}
+
+/// Musgo de cada tipo: poco en los minerales.
+priv fn moss_of(kind: u8) -> f64 { if kind <= amon.worldgen.PropKind.ROCK_LARGE || kind.to_u64() >= KINDS { MOSS_STONE } else { MOSS_MINERAL } }
+
+/// Cuánto bosque rodea a cada piedra, de 0 a 1, en un lugar de su matriz que siempre es 0 (`ROCK_VERTEX` lo lee).
+priv fn mark_forest(mut g: Ground) {
+    let count = g.props.kind.len()
+    for i in 0..count {
+        if is_tree(g.props.kind[i]) { continue }
+        let x = g.props.x[i].to_f64()
+        let z = g.props.z[i].to_f64()
+        let near: f64 = 0.0
+        for j in 0..count {
+            if g.props.kind[j] > amon.worldgen.PropKind.PINE_C { continue }
+            let dx = g.props.x[j].to_f64() - x
+            let dz = g.props.z[j].to_f64() - z
+            if dx * dx + dz * dz < FOREST_REACH * FOREST_REACH { near += 1.0 }
+        }
+        g.matrices[i * 16 + 3] = (if near < FOREST_TREES { near / FOREST_TREES } else { 1.0 }).to_f32()
+    }
+}
+
+/// Apoya un tronco o un tocón a unos metros de algunos árboles del bosque cerrado. Sale del lugar del árbol: siempre igual.
+priv fn scatter_decor(g: Ground, size: f64, mut kinds: Vec<u64>, mut at: Vec<f32>) {
+    let side = amon.config.SECTOR_SIZE.to_f64()
+    let x0 = g.sx.to_f64() * side - size / 2.0
+    let z0 = g.sz.to_f64() * side - size / 2.0
+    let count = g.props.kind.len()
+    for i in 0..count {
+        if g.props.kind[i] > amon.worldgen.PropKind.PINE_C { continue }
+        let tx = g.props.x[i].to_f64()
+        let tz = g.props.z[i].to_f64()
+        let ix = (tx * 8.0).floor().to_i32()
+        let iz = (tz * 8.0).floor().to_i32()
+        let luck = lattice(ix, iz, 71)
+        if luck > STUMP_CHANCE { continue }
+        let long = luck < LOG_CHANCE
+        let a = lattice(ix, iz, 73) * std.f64.TAU
+        let turn = lattice(ix, iz, 79) * std.f64.TAU
+        let away = (if long { 2.4 } else { 1.7 }) + 1.4 * lattice(ix, iz, 83)
+        let x = tx + a.cos() * away
+        let z = tz + a.sin() * away
+        let ux = turn.cos()
+        let uz = -turn.sin()
+        let half: f64 = if long { 1.6 } else { 0.45 }
+        // Entero adentro del sector: afuera no se sabe la altura.
+        let gx = x - x0
+        let gz = z - z0
+        if gx < 2.0 || gz < 2.0 || gx > side - 2.0 || gz > side - 2.0 { continue }
+        let near: f64 = 0.0
+        let free = true
+        for j in 0..count {
+            let dx = g.props.x[j].to_f64() - x
+            let dz = g.props.z[j].to_f64() - z
+            let d2 = dx * dx + dz * dz
+            if d2 > FOREST_REACH * FOREST_REACH { continue }
+            if g.props.kind[j] <= amon.worldgen.PropKind.PINE_C { near += 1.0 }
+            let along = (dx * ux + dz * uz).max(-half).min(half)
+            let ex = dx - ux * along
+            let ez = dz - uz * along
+            if ex * ex + ez * ez < 1.0 { free = false }
+        }
+        if !free || near < FOREST_TREES { continue }
+        let one = amon.worldgen.ground_from_heights(g.heights, gx - ux * half, gz - uz * half)
+        let two = amon.worldgen.ground_from_heights(g.heights, gx + ux * half, gz + uz * half)
+        let rise = (two - one) / (2.0 * half)
+        if rise.abs() > 0.55 || one < LOWEST_PLANT { continue }
+        let scale = 0.8 + 0.4 * lattice(ix, iz, 89)
+        let right = amon.gfx.vec3(ux, rise, uz).normalize()
+        let back = right.cross(amon.gfx.vec3(0.0, 1.0, 0.0)).normalize()
+        let up = back.cross(right)
+        kinds.push(if long { LOG } else { STUMP })
+        // El cuarto número de la primera columna es cuánto bosque hay (`ROCK_VERTEX`).
+        for n in [right.x * scale, right.y * scale, right.z * scale, 1.0, up.x * scale, up.y * scale, up.z * scale, 0.0,
+            back.x * scale, back.y * scale, back.z * scale, 0.0, x, (one + two) / 2.0, z, 1.0] { at.push(n.to_f32()) }
+    }
+}
+
+pub fn Vegetation.add_ground(mut v: Vegetation, move g: Ground) {
+    let sx = g.sx
+    let sz = g.sz
+    if sx >= v.per_side || sz >= v.per_side { return }
+    v.remove_ground(sx, sz)
+    mark_forest(mut g)
+    let min_y = std.f64.INFINITY
+    let max_y = std.f64.NEG_INFINITY
+    for h in g.heights {
+        let y = h.to_f64()
+        if y < min_y { min_y = y }
+        if y > max_y { max_y = y }
+    }
+    let key = sz * v.per_side + sx
+    let count = g.props.kind.len()
+    let gone: Vec<bool> = Vec.filled(count, false)
+    if v.gone.len() > 0 {
+        for i in 0..count { if v.gone.contains((key << RESOURCE_BITS) + i.to_u32()) { gone[i] = true } }
+    }
+    v.props += count.to_u32()
+    let decor: Vec<u64> = []
+    let decor_at: Vec<f32> = []
+    scatter_decor(g, v.size, mut decor, mut decor_at)
+    v.plots.push(Plot { ground: g, min_y, max_y, gone, decor, decor_at })
+    v.plot_at[key] = v.plots.len().to_u32()
+    v.dirty = true
+    queue_block(mut v, sx, sz)
+}
+
+pub fn Vegetation.remove_ground(mut v: Vegetation, sx: u32, sz: u32) {
+    let .Some(i) = plot_index(v, sx, sz) else { return }
+    v.props -= v.plots[i].ground.props.kind.len().to_u32()
+    v.plot_at[sz * v.per_side + sx] = 0
+    let _ = try v.plots.swap_remove(i)
+    if i < v.plots.len() {
+        let moved = v.plots[i].ground.sz * v.per_side + v.plots[i].ground.sx
+        v.plot_at[moved] = (i + 1).to_u32()
+    }
+    drop_block(mut v, (sz >> 1) * v.per_side + (sx >> 1))
+    v.dirty = true
+}
+
+/// El bloque se queda sin un sector: a la basura, y sus objetos sin lugar.
+priv fn drop_block(mut v: Vegetation, key: u32) {
+    let at = v.block_at[key]
+    v.block_at[key] = 0
+    if at == 0 || at == QUEUED { return }
+    let i = (at - 1).to_u64()
+    v.trash.push(v.blocks[i])
+    let _ = try v.blocks.swap_remove(i)
+    if i < v.blocks.len() {
+        let moved = v.blocks[i].key
+        v.block_at[moved] = (i + 1).to_u32()
+    }
+    for k in 0u32..4 {
+        let p = plot_index(v, key % v.per_side * 2 + (k & 1), key / v.per_side * 2 + (k >> 1))
+        if p is .Some(j) { v.plots[j].slots.clear() }
+    }
+}
+
+pub fn Vegetation.has_ground(v: Vegetation, sx: u32, sz: u32) -> bool { plot_index(v, sx, sz).is_some() }
+/// Agrega a `out` cada sector cargado.
+pub fn Vegetation.grounds(v: Vegetation, mut out: Vec<(u32, u32)>) {
+    for i in 0..v.plots.len() { out.push((v.plots[i].ground.sx, v.plots[i].ground.sz)) }
+}
+
+/// Altura del suelo; `.None` si el sector no llegó.
+pub fn Vegetation.height_at(v: Vegetation, x: f64, z: f64) -> Option<f64> {
+    let gx = x + v.size / 2.0
+    let gz = z + v.size / 2.0
+    if !(gx >= 0.0 && gz >= 0.0 && gx < v.size && gz < v.size) { return .None }
+    let side = amon.config.SECTOR_SIZE.to_f64()
+    let sx = (gx / side).floor()
+    let sz = (gz / side).floor()
+    let .Some(i) = plot_index(v, sx.to_u32(), sz.to_u32()) else { return .None }
+    .Some(amon.worldgen.ground_from_heights(v.plots[i].ground.heights, gx - sx * side, gz - sz * side))
+}
+
+/// 0 = agotado. Vale aunque el sector no haya llegado.
+pub fn Vegetation.set_resource(mut v: Vegetation, resource_id: u32, hp: u8) {
+    let key = resource_id >> RESOURCE_BITS
+    if key >= v.per_side * v.per_side { return }
+    let gone = hp == 0
+    if gone == v.gone.contains(resource_id) { return }
+    if gone { let _ = v.gone.insert(resource_id) } else { let _ = v.gone.remove(resource_id) }
+    let i = (resource_id & RESOURCE_MASK).to_u64()
+    if plot_index(v, key % v.per_side, key / v.per_side) is .Some(p) {
+        if i < v.plots[p].gone.len() { v.plots[p].gone[i] = gone }
+        if i < v.plots[p].slots.len() && v.plots[p].slots[i] != NO_SLOT { v.changed.push(resource_id) }
+    }
+    v.dirty = true
+}
+
+/// Sector de una coordenada, sin salirse del mundo.
+priv fn sector_of(v: Vegetation, at: f64) -> u32 {
+    let k = ((at + v.size / 2.0) / amon.config.SECTOR_SIZE.to_f64()).floor()
+    if !(k > 0.0) { return 0 }
+    if k >= v.per_side.to_f64() { v.per_side - 1 } else { k.to_u32() }
+}
+
+/// Agrega a `out` lo que está en pie en el rectángulo.
+pub fn Vegetation.props_near(v: Vegetation, min_x: f64, min_z: f64, max_x: f64, max_z: f64, mut out: Vec<NearProp>) {
+    for sz in sector_of(v, min_z)..sector_of(v, max_z) + 1 {
+        for sx in sector_of(v, min_x)..sector_of(v, max_x) + 1 {
+            let .Some(p) = plot_index(v, sx, sz) else { continue }
+            let base = (sz * v.per_side + sx) << RESOURCE_BITS
+            for i in 0..v.plots[p].gone.len() {
+                let x = v.plots[p].ground.props.x[i].to_f64()
+                let z = v.plots[p].ground.props.z[i].to_f64()
+                if x < min_x || x > max_x || z < min_z || z > max_z || v.plots[p].gone[i] { continue }
+                out.push(NearProp {
+                    resource_id: base + i.to_u32(), kind: v.plots[p].ground.props.kind[i], x, y: v.plots[p].ground.props.y[i].to_f64(), z
+                    yaw: v.plots[p].ground.props.yaw[i].to_f64(), scale: v.plots[p].ground.props.scale[i].to_f64()
+                })
+            }
+        }
+    }
+}
+
+pub fn Vegetation.prop_count(v: Vegetation) -> u32 { v.props }
+
+// — Bloques de impostores —
+
+/// Junta los datos de los cuatro sectores en `scratch` y `scratch_yaw`.
+priv fn fill_block(mut v: Vegetation, key: u32) -> CardBlock {
+    v.scratch.clear()
+    v.scratch_yaw.clear()
+    let first_x = key % v.per_side * 2
+    let first_z = key / v.per_side * 2
+    let side = amon.config.SECTOR_SIZE.to_f64()
+    let b = CardBlock {
+        key, x: (first_x + 1).to_f64() * side - v.size / 2.0, z: (first_z + 1).to_f64() * side - v.size / 2.0
+        min_y: std.f64.INFINITY, max_y: std.f64.NEG_INFINITY
+    }
+    for k in 0u32..4 {
+        let .Some(p) = plot_index(v, first_x + (k & 1), first_z + (k >> 1)) else { continue }
+        if v.plots[p].min_y < b.min_y { b.min_y = v.plots[p].min_y }
+        if v.plots[p].max_y + 20.0 > b.max_y { b.max_y = v.plots[p].max_y + 20.0 }
+        v.plots[p].slots.clear()
+        for i in 0..v.plots[p].gone.len() {
+            let kind = v.plots[p].ground.props.kind[i]
+            if v.card_sizes[kind.to_u64() * 4 + 3] == 0.0 {
+                v.plots[p].slots.push(NO_SLOT)
+                continue
+            }
+            v.plots[p].slots.push(b.count)
+            b.count += 1
+            v.scratch.push(v.plots[p].ground.props.x[i])
+            v.scratch.push(v.plots[p].ground.props.y[i])
+            v.scratch.push(v.plots[p].ground.props.z[i])
+            v.scratch.push(if v.plots[p].gone[i] { 0.0 } else { v.plots[p].ground.props.scale[i] })
+            v.scratch_yaw.push(kind.to_f32())
+            v.scratch_yaw.push(v.plots[p].ground.props.yaw[i])
+        }
+    }
+    b
+}
+
+/// Deja anotado un bloque ya armado. Nace escondido: el repaso del próximo cuadro lo muestra.
+priv fn keep_block(mut v: Vegetation, b: CardBlock) {
+    v.blocks.push(b)
+    v.block_at[b.key] = v.blocks.len().to_u32()
+    v.dirty = true
+}
+
+priv fn upload_block(mut v: Vegetation, mut r: amon.gfx.Renderer, key: u32) needs { amon.web.Gl } {
+    let b = fill_block(mut v, key)
+    if b.count > 0 {
+        b.place = r.vertices_f32(v.scratch)
+        b.kind_yaw = r.vertices_f32(v.scratch_yaw)
+        b.mesh = r.with_copies(v.card_mesh, [
+            amon.gfx.Attribute { location: amon.gfx.attribute_location("place") ?? 0, buffer: b.place, size: 4, divisor: 1 },
+            amon.gfx.Attribute { location: amon.gfx.attribute_location("kindYaw") ?? 0, buffer: b.kind_yaw, size: 2, divisor: 1 },
+        ])
+        r.set_copies(b.mesh, b.count)
+        r.set_sphere(b.mesh, block_sphere(b))
+    }
+    keep_block(mut v, b)
+}
+
+priv fn block_sphere(b: CardBlock) -> amon.gfx.Sphere {
+    let half = (b.max_y - b.min_y) / 2.0
+    amon.gfx.Sphere { center: amon.gfx.vec3(b.x, (b.min_y + b.max_y) / 2.0, b.z), radius: (91.0 * 91.0 + half * half).sqrt() }
+}
+
+priv fn empty_trash(mut v: Vegetation, mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
+    for b in v.trash {
+        r.free_mesh(b.mesh)
+        r.free_buffer(b.place)
+        r.free_buffer(b.kind_yaw)
+    }
+    v.trash.clear()
+}
+
+/// Sube a la GPU los bloques de impostores que falten hasta gastar `budget_ms`; `false` = quedó trabajo.
+pub fn Vegetation.upload(mut v: Vegetation, mut r: amon.gfx.Renderer, budget_ms: f64) -> bool needs { amon.web.Gl, amon.web.Host } {
+    for image in v.images { amon.web.Host.image_free(image) }
+    v.images.clear()
+    empty_trash(mut v, mut r)
+    if v.queue.len() == 0 { return true }
+    let start = amon.web.Host.now()
+    while amon.web.Host.now() - start < budget_ms {
+        let .Some(key) = next_block(mut v) else { return true }
+        upload_block(mut v, mut r, key)
+    }
+    false
+}
+
+// — Cuadro —
+
+priv fn still(a: amon.gfx.Mat4, b: amon.gfx.Mat4) -> bool {
+    for i in 0..16 { if (a.m[i] - b.m[i]).abs() > (if i > 11 { 0.05 } else { 0.0008 }) { return false } }
+    true
+}
+
+/// Copia la matriz `i` al final de la lista. Pide memoria solo cuando se llena.
+priv fn put_copy(mut l: PropList, from: Vec<f32>, i: u64) {
+    let o = l.count * 16
+    if o == l.matrices.len() { for _ in 0..l.matrices.len() { l.matrices.push(0.0) } }
+    std.buf.copy_from_slice(mut l.matrices.items, o, from, i * 16, 16)
+    l.count += 1
+}
+
+/// Reparte los objetos de un sector en las listas.
+priv fn collect(mut lists: Vec<PropList>, p: Plot, bands: [Band; 3], far_shadow: bool, seen: bool, cx: f64, cz: f64) {
+    let near_out = bands[0].out1
+    let mid_in = bands[1].in0
+    let mid_out = bands[1].out1
+    let low_in = bands[2].in0
+    let low_out = bands[2].out1
+    // Comparar cuadrados ahorra una raíz por objeto. En Media los árboles llegan a 176 m: atrás no pueden dar sombra desde
+    // más lejos que adelante, o la sombra aparece y se va al girar.
+    let reach = if seen { low_out } else if far_shadow { low_out.min(215.0) } else { 85.0 }
+    let reach2 = reach * reach
+    for i in 0..p.gone.len() {
+        let dx = p.ground.props.x[i].to_f64() - cx
+        let dz = p.ground.props.z[i].to_f64() - cz
+        let d2 = dx * dx + dz * dz
+        if d2 > reach2 { continue }
+        if p.gone[i] {
+            if seen && d2 < near_out * near_out && p.ground.props.kind[i] <= amon.worldgen.PropKind.DEAD_TREE { put_copy(mut lists[DRAWN * LISTS], p.ground.matrices, i) }
+            continue
+        }
+        let d = d2.sqrt()
+        let kind = p.ground.props.kind[i]
+        let k = kind.to_u64() * LISTS
+        if seen {
+            if d < near_out { put_copy(mut lists[k], p.ground.matrices, i) }
+            if d > mid_in && d < mid_out { put_copy(mut lists[k + 1], p.ground.matrices, i) }
+            if d > low_in { put_copy(mut lists[k + 2], p.ground.matrices, i) }
+        }
+        // Lo que queda atrás también da sombra.
+        if d < 85.0 { put_copy(mut lists[k + 3], p.ground.matrices, i) }
+        if far_shadow && d < 215.0 && kind != amon.worldgen.PropKind.ROCK_SMALL { put_copy(mut lists[k + 4], p.ground.matrices, i) }
+    }
+}
+
+/// Lo mismo con los troncos caídos y los tocones: a lo lejos no se ven y no dan sombra.
+priv fn collect_decor(mut lists: Vec<PropList>, p: Plot, bands: [Band; 3], seen: bool, cx: f64, cz: f64) {
+    for i in 0..p.decor.len() {
+        let dx = p.decor_at[i * 16 + 12].to_f64() - cx
+        let dz = p.decor_at[i * 16 + 14].to_f64() - cz
+        let d = (dx * dx + dz * dz).sqrt()
+        let k = p.decor[i] * LISTS
+        if seen {
+            if d < bands[0].out1 { put_copy(mut lists[k], p.decor_at, i) }
+            if d > bands[1].in0 && d < bands[1].out1 { put_copy(mut lists[k + 1], p.decor_at, i) }
+            if d > bands[2].in0 && d < bands[2].out1 { put_copy(mut lists[k + 2], p.decor_at, i) }
+        }
+        if d < 40.0 { put_copy(mut lists[k + 3], p.decor_at, i) }
+    }
+}
+
+/// Qué se ve desde la cámara: bloques de impostores y listas por nivel.
+priv fn sort_out(mut v: Vegetation, frustum: amon.gfx.Frustum, cx: f64, cz: f64) {
+    let near = v.bands[2].out0
+    for i in 0..v.blocks.len() {
+        let b = v.blocks[i]
+        let dx = b.x - cx
+        let dz = b.z - cz
+        let d = (dx * dx + dz * dz).sqrt()
+        v.blocks[i].visible = b.count > 0 && d + 91.0 > near && d - 91.0 < v.far_m && frustum.sphere(block_sphere(b))
+    }
+    for i in 0..v.lists.len() { v.lists[i].count = 0 }
+    let reach = v.bands[2].out1
+    let side = amon.config.SECTOR_SIZE.to_f64()
+    let half = v.size / 2.0
+    let lists = std.mem.replace(mut v.lists, [])
+    for sz in sector_of(v, cz - reach)..sector_of(v, cz + reach) + 1 {
+        for sx in sector_of(v, cx - reach)..sector_of(v, cx + reach) + 1 {
+            let .Some(p) = plot_index(v, sx, sz) else { continue }
+            let x = sx.to_f64() * side - half
+            let z = sz.to_f64() * side - half
+            if square_distance(x, z, side, cx, cz) > reach + 1.0 { continue }
+            let height = v.plots[p].max_y - v.plots[p].min_y + 20.0
+            let around = amon.gfx.Sphere {
+                center: amon.gfx.vec3(x + side / 2.0, v.plots[p].min_y + height / 2.0, z + side / 2.0)
+                radius: (46.0 * 46.0 + height / 2.0 * (height / 2.0)).sqrt()
+            }
+            collect(mut lists, v.plots[p], v.bands, v.far_shadow, frustum.sphere(around), cx, cz)
+            if v.decor_on { collect_decor(mut lists, v.plots[p], v.bands, frustum.sphere(around), cx, cz) }
+        }
+    }
+    if v.falling.busy() { list_falling(mut lists, mut v.falling, v.bands, cx, cz) }
+    v.lists = lists
+}
+
+/// Pone en la GPU lo que se taló o volvió a crecer en los bloques ya subidos.
+priv fn write_changed(mut v: Vegetation, mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
+    for c in 0..v.changed.len() {
+        let id = v.changed[c]
+        let key = id >> RESOURCE_BITS
+        let sx = key % v.per_side
+        let sz = key / v.per_side
+        let i = (id & RESOURCE_MASK).to_u64()
+        let .Some(p) = plot_index(v, sx, sz) else { continue }
+        let at = v.block_at[(sz >> 1) * v.per_side + (sx >> 1)]
+        if at == 0 || at == QUEUED || i >= v.plots[p].slots.len() { continue }
+        let scale: f32 = if v.plots[p].gone[i] { 0.0 } else { v.plots[p].ground.props.scale[i] }
+        r.write_f32(v.blocks[at - 1].place, (v.plots[p].slots[i] * 4 + 3) * 4, [scale])
+    }
+    v.changed.clear()
+}
+
+/// Cambió un ajuste: nuevas distancias para los tres niveles y los impostores, sin volver a cargar nada.
+priv fn apply_settings(mut v: Vegetation, mut r: amon.gfx.Renderer) {
+    v.settings_seen = r.settings_version
+    v.bands = bands_of(r.settings.vegetation)
+    v.decor_on = r.settings.vegetation > 0
+    v.far_m = far_of(r.settings.vegetation)
+    for i in 0..v.lists.len() {
+        let which = i % LISTS
+        let level = if which < 3 { which } else { which - 2 }
+        for k in 0..v.lists[i].parts.len() { r.set_uniform(v.lists[i].parts[k].material, "fadeBand", band_uniform(v.bands[level]).values) }
+    }
+    if v.card_look != 0 {
+        r.set_uniform(v.card_look, "fadeBand", band_uniform(Band { in0: v.bands[2].out0, in1: v.bands[2].out1, out0: 1000000.0, out1: 2000000.0 }).values)
+        r.set_uniform(v.card_look, "treesEnd", [v.far_m.to_f32()])
+    }
+    v.dirty = true
+}
+
+pub fn Vegetation.frame(mut v: Vegetation, mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
+    if v.settings_seen != r.settings_version { apply_settings(mut v, mut r) }
+    empty_trash(mut v, mut r)
+    if v.changed.len() > 0 { write_changed(mut v, mut r) }
+    let whole = r.projection.mul(r.view)
+    if v.dirty || !still(whole, v.last) {
+        v.last = whole
+        v.dirty = false
+        sort_out(mut v, r.frustum, r.camera.position.x, r.camera.position.z)
+        for i in 0..v.lists.len() {
+            let numbers = v.lists[i].count * 16
+            for part in v.lists[i].parts {
+                if numbers == 0 { r.set_copies(part.mesh, 0) } else { r.set_matrices(part.mesh, v.lists[i].matrices[0..numbers]) }
+            }
+        }
+    }
+    for i in 0..v.lists.len() {
+        if v.lists[i].count == 0 { continue }
+        let which = i % LISTS
+        // Sombra cercana: cascadas 0 y 1. Lejana: la 2.
+        let cast: u32 = if which == 3 { 3 } else if which == 4 { 4 } else { 0 }
+        for part in v.lists[i].parts {
+            r.push(amon.gfx.Draw { mesh: part.mesh, material: part.material, visible: cast == 0, cast, cull: false })
+        }
+    }
+    for i in 0..v.blocks.len() {
+        if v.blocks[i].visible { r.push(amon.gfx.Draw { mesh: v.blocks[i].mesh, material: v.card_look, receive: false, cull: false }) }
+    }
+}

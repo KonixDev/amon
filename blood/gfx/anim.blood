@@ -1,0 +1,171 @@
+/// Animación de esqueletos: varias acciones que se mezclan por peso, con las reglas de `AnimationMixer`:
+/// - cada propiedad de cada nodo es el promedio por peso de las acciones que la tocan, en el orden de `actions`;
+/// - si los pesos no llegan a 1, lo que falta lo pone la pose de reposo (con 30, una acción les gana a todas);
+/// - `once` + `clamp` se queda en el último cuadro.
+namespace amon.gfx
+
+@derive(Copy)
+pub struct Action {
+    /// Número en `Model.clips`.
+    pub clip: u64
+    pub weight: f64 = 1.0
+    /// Segundos dentro del clip.
+    pub time: f64 = 0.0
+    /// 1 = normal; negativo = para atrás.
+    pub speed: f64 = 1.0
+    pub once: bool = false
+    pub clamp: bool = false
+    pub playing: bool = false
+    /// Llegó al final con `clamp`: sigue pesando, quieta.
+    pub paused: bool = false
+}
+
+/// Desde el principio.
+pub fn Action.restart(mut a: Action) {
+    a.time = 0.0
+    a.paused = false
+    a.playing = true
+}
+pub fn Action.stop(mut a: Action) {
+    a.time = 0.0
+    a.paused = false
+    a.playing = false
+}
+/// `false` si terminó o no arrancó.
+pub fn Action.running(a: Action) -> bool { a.playing && !a.paused && a.speed != 0.0 }
+
+priv fn advance(mut a: Action, duration: f64, dt: f64) {
+    let step = if a.paused { 0.0 } else { dt * a.speed }
+    if step == 0.0 { return }
+    a.time += step
+    if a.once {
+        if a.time < duration && a.time >= 0.0 { return }
+        a.time = if a.time >= duration { duration } else { 0.0 }
+        if a.clamp { a.paused = true } else { a.playing = false }
+        return
+    }
+    if duration <= 0.0 { a.time = 0.0 } else if a.time >= duration || a.time < 0.0 { a.time -= duration * (a.time / duration).floor() }
+}
+
+/// Un cuerpo animado: sus acciones y dónde quedó cada nodo. Las matrices son respecto del cuerpo, no del mundo.
+pub struct Figure {
+    pub actions: Vec<Action> = []
+    /// Después de `update` y antes de `solve` se puede tocar a mano: el torso que acompaña la mirada.
+    pub local: Vec<Transform> = []
+    pub world: Vec<Mat4> = []
+    priv weights: Vec<[f64; 3]> = []
+}
+
+/// Sin cuerpo: para declarar un campo que se llena después.
+pub fn Figure.empty() -> Figure { Figure {} }
+
+pub fn Figure.new(m: Model) -> Figure {
+    let f = Figure {}
+    for n in m.nodes {
+        f.local.push(n.rest)
+        f.world.push(Mat4.identity())
+        f.weights.push([0.0; 3])
+    }
+    f.solve(m)
+    f
+}
+
+/// Suma una acción y devuelve su número en `actions`.
+pub fn Figure.add(mut f: Figure, action: Action) -> u64 {
+    f.actions.push(action)
+    f.actions.len() - 1
+}
+
+/// La clave anterior a `t` y cuánto falta para la siguiente (0..1).
+priv fn key_at(keys: Vec<f32>, t: Track, time: f64) -> (u64, f64) {
+    let last = t.count - 1
+    if time < keys[t.times].to_f64() { return (0, 0.0) }
+    if time >= keys[t.times + last].to_f64() { return (last, 0.0) }
+    let low: u64 = 0
+    let high = last
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if time < keys[t.times + middle].to_f64() { high = middle } else { low = middle }
+    }
+    let from = keys[t.times + low].to_f64()
+    (low, (time - from) / (keys[t.times + high].to_f64() - from))
+}
+
+@inline
+priv fn key_vec3(keys: Vec<f32>, at: u64) -> Vec3 { vec3(keys[at].to_f64(), keys[at + 1].to_f64(), keys[at + 2].to_f64()) }
+
+@inline
+priv fn key_quat(keys: Vec<f32>, at: u64) -> Quat { quat(keys[at].to_f64(), keys[at + 1].to_f64(), keys[at + 2].to_f64(), keys[at + 3].to_f64()) }
+
+@inline
+priv fn mix3(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+    let s = 1.0 - t
+    vec3(a.x * s + b.x * t, a.y * s + b.y * t, a.z * s + b.z * t)
+}
+
+priv fn accumulate(mut f: Figure, clip: Clip, time: f64, weight: f64) {
+    for t in clip.tracks {
+        let (key, rest) = key_at(clip.keys, t, time)
+        let blend = !t.step && rest > 0.0
+        let slot: u64 = match t.path { .Position => 0, .Rotation => 1, .Scale => 2 }
+        let before = f.weights[t.node][slot]
+        let total = before + weight
+        let mix = weight / total
+        if t.path == .Rotation {
+            let q = key_quat(clip.keys, t.values + key * 4)
+            if blend { q = q.slerp(key_quat(clip.keys, t.values + key * 4 + 4), rest) }
+            f.local[t.node].rotation = if before == 0.0 { q } else { f.local[t.node].rotation.slerp(q, mix) }
+        } else {
+            let v = key_vec3(clip.keys, t.values + key * 3)
+            if blend { v = mix3(v, key_vec3(clip.keys, t.values + key * 3 + 3), rest) }
+            if t.path == .Position {
+                f.local[t.node].position = if before == 0.0 { v } else { mix3(f.local[t.node].position, v, mix) }
+            } else {
+                f.local[t.node].scale = if before == 0.0 { v } else { mix3(f.local[t.node].scale, v, mix) }
+            }
+        }
+        f.weights[t.node][slot] = total
+    }
+}
+
+/// Avanza las acciones y deja en `local` la mezcla. Falta `solve`.
+pub fn Figure.update(mut f: Figure, m: Model, dt: f64) {
+    for i in 0..f.weights.len() { f.weights[i] = [0.0; 3] }
+    for i in 0..f.actions.len() {
+        if !f.actions[i].playing { continue }
+        let clip = f.actions[i].clip
+        advance(mut f.actions[i], m.clips[clip].duration, dt)
+        let a = f.actions[i]
+        if a.playing && a.weight > 0.0 { accumulate(mut f, m.clips[clip], a.time, a.weight) }
+    }
+    for i in 0..f.local.len() {
+        let w = f.weights[i]
+        let rest = m.nodes[i].rest
+        if w[0] == 0.0 { f.local[i].position = rest.position } else if w[0] < 1.0 { f.local[i].position = mix3(f.local[i].position, rest.position, 1.0 - w[0]) }
+        if w[1] == 0.0 { f.local[i].rotation = rest.rotation } else if w[1] < 1.0 { f.local[i].rotation = f.local[i].rotation.slerp(rest.rotation, 1.0 - w[1]) }
+        if w[2] == 0.0 { f.local[i].scale = rest.scale } else if w[2] < 1.0 { f.local[i].scale = mix3(f.local[i].scale, rest.scale, 1.0 - w[2]) }
+    }
+}
+
+/// De `local` a `world`.
+pub fn Figure.solve(mut f: Figure, m: Model) {
+    for i in m.order {
+        let here = f.local[i].matrix()
+        f.world[i] = if m.nodes[i].parent is .Some(up) { f.world[up].mul(here) } else { here }
+    }
+}
+
+/// Giro acumulado de un nodo respecto del cuerpo.
+pub fn Figure.rotation(f: Figure, node: u64) -> Quat { f.world[node].decompose().rotation }
+
+/// Las matrices de los huesos de `skin`, 16 f32 cada una, al final de `out`.
+pub fn Figure.bones(f: Figure, m: Model, skin: u64, mut out: Vec<f32>) {
+    for j in 0..m.skins[skin].joints.len() { f.world[m.skins[skin].joints[j]].mul(m.skins[skin].inverse[j]).push(mut out) }
+}
+
+/// El mismo clip con solo los nodos que `keep` acepta por nombre: `aim` de la cintura para arriba.
+pub fn Clip.only(c: Clip, m: Model, name: str, keep: view str -> bool) -> Clip {
+    let tracks: Vec<Track> = []
+    for t in c.tracks { if keep(m.nodes[t.node].name) { tracks.push(t) } }
+    Clip { name: name.clone(), duration: c.duration, tracks, keys: c.keys.clone() }
+}

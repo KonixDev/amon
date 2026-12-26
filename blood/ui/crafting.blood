@@ -1,0 +1,101 @@
+/// Lo que la pantalla de fabricación necesita saber. Las reglas son las de `amon.game`: acá solo se consultan.
+/// Espejo de `client/src/game/crafting.ts`, sin `nearbyWorkbench`, que necesita el mundo del cliente.
+namespace amon.ui
+
+@derive(Copy, Eq)
+pub enum RecipeGroup { Tools, Weapons, Ammo, Medical, Base }
+pub const RECIPE_GROUPS: [RecipeGroup; 5] = [.Tools, .Weapons, .Ammo, .Medical, .Base]
+
+/// Objetos que se fabrican, en orden de `ItemId`.
+pub fn all_recipes() -> Vec<amon.game.Recipe> {
+    let out: Vec<amon.game.Recipe> = []
+    for item in 1u8..=amon.protocol.ItemId.EXPLOSIVE_CHARGE {
+        if amon.game.recipe_of(item) is .Some(recipe) { out.push(recipe.clone()) }
+    }
+    out
+}
+
+pub fn group_of(item: u8) -> RecipeGroup {
+    if amon.game.places(item) is .Some(piece) {
+        return if amon.game.explosive_def(piece).is_some() { .Weapons } else { .Base }
+    }
+    match amon.game.item_def(item).category {
+        .Weapon => .Weapons
+        // La pólvora es un recurso, pero solo sirve para esto.
+        .Ammo => .Ammo
+        .Resource => .Ammo
+        .Medical => .Medical
+        .Lock => .Base
+        _ => .Tools
+    }
+}
+
+/// Letra sin acento, ya en minúscula; 0 = es solo un acento.
+priv fn bare(c: u32) -> u32 {
+    if c < 0xE0 { return c }
+    if c <= 0xE5 { return 'a' }
+    if c == 0xE7 { return 'c' }
+    if c >= 0xE8 && c <= 0xEB { return 'e' }
+    if c >= 0xEC && c <= 0xEF { return 'i' }
+    if c == 0xF1 { return 'n' }
+    if c >= 0xF2 && c <= 0xF6 { return 'o' }
+    if c >= 0xF9 && c <= 0xFC { return 'u' }
+    if c == 0xFD || c == 0xFF { return 'y' }
+    if c >= 0x300 && c <= 0x36F { return 0 }
+    c
+}
+
+/// Para buscar: sin mayúsculas ni acentos (los del latín; los demás alfabetos quedan como están).
+pub fn plain(text: str) -> str {
+    let out = ""
+    for c in std.text.lower(text).chars() {
+        let letter = bare(c)
+        if letter != 0 { std.text.push_scalar(mut out, letter) }
+    }
+    out.trim()
+}
+
+/// Cuántas tandas alcanzan con lo que hay, hasta lo que acepta un pedido.
+pub fn max_craft(inventory: Vec<amon.protocol.InventorySlot>, item: u8) -> u32 {
+    let .Some(recipe) = amon.game.recipe_of(item) else { return 0 }
+    let most = amon.protocol.MAX_CRAFT_COUNT.to_u32()
+    for cost in recipe.cost { most = std.num.min(most, amon.game.count_item(inventory, cost.item) / cost.count) }
+    most
+}
+
+/// `ActionCode`: OK, o por qué el servidor diría que no.
+pub fn craft_code(inventory: Vec<amon.protocol.InventorySlot>, stash: StashState, item: u8, count: u32) -> u8 {
+    let queue: Vec<amon.game.CraftJob> = []
+    for job in stash.queue { queue.push(amon.game.CraftJob { item: job.item, count: job.count.to_u32(), left_ms: job.left_ms.to_f64() }) }
+    let left = inventory.clone()
+    amon.game.enqueue(mut queue, mut left, stash.learned, item, count, stash.workbench)
+}
+
+pub fn learn_code(inventory: Vec<amon.protocol.InventorySlot>, stash: StashState, item: u8) -> u8 {
+    let learned = stash.learned.clone()
+    let left = inventory.clone()
+    amon.game.learn(mut learned, mut left, item, stash.workbench)
+}
+
+/// Cada material de `count` tandas: lo que pide, lo que hay y lo que falta.
+@derive(Copy, Eq)
+pub struct Material { pub item: u8, pub need: u32, pub have: u32, pub missing: u32 }
+
+pub fn materials_for(inventory: Vec<amon.protocol.InventorySlot>, item: u8, count: u32) -> Vec<Material> {
+    let out: Vec<Material> = []
+    let .Some(recipe) = amon.game.recipe_of(item) else { return out }
+    for cost in recipe.cost {
+        let need = cost.count * count
+        let have = amon.game.count_item(inventory, cost.item)
+        out.push(Material { item: cost.item, need, have, missing: need.saturating_sub(have) })
+    }
+    out
+}
+
+/// Lo que le falta al trabajo `index`, contando todas sus unidades. Solo corre el primero. `at` = cuándo llegó la cola.
+pub fn job_left_ms(queue: Vec<amon.protocol.CraftJobView>, index: u64, at: f64, now: f64) -> f64 {
+    if index >= queue.len() { return 0.0 }
+    let job = queue[index]
+    let left = job.left_ms.to_f64() + (job.count.to_f64() - 1.0) * job.total_ms.to_f64()
+    (if index == 0 { left - (now - at) } else { left }).max(0.0)
+}

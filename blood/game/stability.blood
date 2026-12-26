@@ -1,0 +1,397 @@
+/// Estabilidad: qué sostiene a cada pieza y qué cae si una falta. No se guarda ni viaja: sale de dónde
+/// está cada una. Reglas en docs/CONTRATOS.md §14. Espejo de `shared/src/game/stability.ts`.
+namespace amon.game
+
+/// Dos encastres a menos de esto son el mismo: cubre el redondeo a f32 de una cadena de piezas.
+const SNAP: f64 = 0.05
+/// Un objeto se apoya en lo que tenga a menos de esto de su base.
+const REST: f64 = 0.03
+
+/// Lugares donde una pieza sostiene a otra.
+@derive(Copy, Eq)
+priv enum Anchor { BaseEdge, FloorEdge, Top, Cell, Hinge }
+
+/// Un lugar de sostén o de apoyo: respecto de la pieza o ya en el mundo.
+@derive(Copy)
+priv struct Spot { x: f64, y: f64, z: f64, anchor: Anchor = .Cell }
+
+/// Cuántos lugares tiene una pieza para sostener a otras.
+priv fn anchor_count(piece: u8) -> u64 {
+    match piece {
+        amon.protocol.PieceKind.DOOR_FRAME => 2
+        amon.protocol.PieceKind.WALL | amon.protocol.PieceKind.HALF_WALL | amon.protocol.PieceKind.WINDOW_FRAME => 1
+        amon.protocol.PieceKind.FOUNDATION | amon.protocol.PieceKind.FLOOR => 5
+        amon.protocol.PieceKind.FOUNDATION_TRI | amon.protocol.PieceKind.FLOOR_TRI => 3
+        _ => 0
+    }
+}
+
+/// Dónde sostiene a otras, respecto de su `pos`.
+priv fn anchor_at(piece: u8, i: u64) -> Spot {
+    if is_vertical(piece) {
+        if i == 0 { return Spot { x: 0.0, y: piece_def(piece).hy * 2.0, z: 0.0, anchor: .Top } }
+        return Spot { x: -DOOR_WIDTH / 2.0, y: 0.0, z: 0.0, anchor: .Hinge }
+    }
+    let base = is_foundation(piece)
+    let y = if base { FLOOR_HEIGHT } else { 0.0 }
+    if i == 4 { return Spot { x: 0.0, y, z: 0.0, anchor: .Cell } }
+    let edge = if is_tri(piece) { TRI_EDGES[i] } else { SQUARE_EDGES[i] }
+    Spot { x: edge.x, y, z: edge.z, anchor: if base { .BaseEdge } else { .FloorEdge } }
+}
+
+/// En cuántos lugares se puede apoyar una pieza; 0 = no depende de encastres (cimientos y objetos).
+priv fn need_count(piece: u8) -> u64 {
+    match piece {
+        amon.protocol.PieceKind.WALL | amon.protocol.PieceKind.HALF_WALL | amon.protocol.PieceKind.DOOR_FRAME | amon.protocol.PieceKind.WINDOW_FRAME | amon.protocol.PieceKind.ROOF | amon.protocol.PieceKind.STAIRS | amon.protocol.PieceKind.DOOR => 1
+        amon.protocol.PieceKind.FLOOR => 4
+        amon.protocol.PieceKind.FLOOR_TRI => 3
+        _ => 0
+    }
+}
+
+/// Dónde se apoya, respecto de su `pos`.
+priv fn need_at(piece: u8, i: u64) -> Spot {
+    match piece {
+        amon.protocol.PieceKind.FLOOR => Spot { x: SQUARE_EDGES[i].x, y: 0.0, z: SQUARE_EDGES[i].z }
+        amon.protocol.PieceKind.FLOOR_TRI => Spot { x: TRI_EDGES[i].x, y: 0.0, z: TRI_EDGES[i].z }
+        amon.protocol.PieceKind.ROOF => Spot { x: 0.0, y: 0.0, z: PIECE_SIZE / 2.0 }
+        _ => Spot { x: 0.0, y: 0.0, z: 0.0 }
+    }
+}
+
+/// Cuánto le llega (en %) según qué la sostiene; 0 = eso no la sostiene.
+priv fn percent_of(piece: u8, anchor: Anchor) -> u32 {
+    match piece {
+        amon.protocol.PieceKind.WALL | amon.protocol.PieceKind.HALF_WALL | amon.protocol.PieceKind.DOOR_FRAME | amon.protocol.PieceKind.WINDOW_FRAME => match anchor { .BaseEdge | .FloorEdge | .Top => 90, _ => 0 }
+        amon.protocol.PieceKind.FLOOR | amon.protocol.PieceKind.FLOOR_TRI => match anchor { .Top => 80, .FloorEdge => 60, _ => 0 }
+        amon.protocol.PieceKind.ROOF => if anchor == .Top { 80 } else { 0 }
+        amon.protocol.PieceKind.STAIRS => if anchor == .Cell { 90 } else { 0 }
+        amon.protocol.PieceKind.DOOR => if anchor == .Hinge { 90 } else { 0 }
+        _ => 0
+    }
+}
+
+priv fn share(value: u32, percent: u32) -> u32 { value * percent / 100 }
+
+@derive(Copy)
+priv struct Site { at: Spot, node: u32 }
+
+/// Cosas por punto. Una consulta puede traer de más (mismo casillero), nunca de menos.
+priv struct PointMap { size: f64, cells: Map<u32, Vec<Site>> }
+
+priv fn point_map(size: f64) -> PointMap { PointMap { size, cells: Map.new() } }
+
+@overflow(wrap)
+priv fn cell_key(ix: i32, iy: i32, iz: i32) -> u32 { ((ix * 73856093) ^ (iy * 19349663) ^ (iz * 83492791)).to_u32() }
+
+priv fn cell_of(v: f64, size: f64) -> i32 { (v / size).floor().to_i32() }
+
+priv fn PointMap.key(m: PointMap, s: Spot) -> u32 { cell_key(cell_of(s.x, m.size), cell_of(s.y, m.size), cell_of(s.z, m.size)) }
+
+priv fn PointMap.add(mut m: PointMap, at: Spot, node: u32) {
+    let key = m.key(at)
+    m.cells.push_entry(key, Site { at, node })
+}
+
+priv fn PointMap.remove(mut m: PointMap, at: Spot, node: u32) {
+    let key = m.key(at)
+    m.cells.modify(key) { mut cell => cell.retain { s => s.node != node } }
+    if m.cells.get_view(key) is .Some(cell) && cell.is_empty() { let _ = m.cells.remove(key) }
+}
+
+priv fn PointMap.near(m: PointMap, at: Spot, reach: f64, each: (Site) -> ()) {
+    for ix in cell_of(at.x - reach, m.size)..=cell_of(at.x + reach, m.size) {
+        for iy in cell_of(at.y - reach, m.size)..=cell_of(at.y + reach, m.size) {
+            for iz in cell_of(at.z - reach, m.size)..=cell_of(at.z + reach, m.size) {
+                if m.cells.get_view(cell_key(ix, iy, iz)) is .Some(cell) { for site in cell.view_of() { each(site) } }
+            }
+        }
+    }
+}
+
+/// Qué sostiene a una pieza, y cuánto le llega (en %).
+@derive(Copy)
+priv struct Support { node: u32, percent: u32 }
+
+const GONE: u8 = 1
+const DOUBT: u8 = 2
+const TOUCHED: u8 = 4
+const FALLEN: u8 = 8
+
+priv struct Node {
+    piece: PlacedPiece
+    value: u32 = 0
+    /// Qué la sostiene. En un objeto colocable, en qué está apoyado.
+    supports: Vec<Support> = []
+    dependents: Vec<u32> = []
+    /// Solo adentro de `remove`.
+    marks: u8 = 0
+}
+
+/// Lo construido, con lo que sostiene a cada pieza al día. La tienen el servidor (que manda) y el
+/// cliente (para la vista previa). Agregar o sacar cuesta según lo que cambia, no según el mundo.
+pub struct Structures {
+    priv nodes: Vec<Node>
+    /// Lugares de `nodes` para volver a usar.
+    priv free: Vec<u32>
+    /// De id de pieza a lugar en `nodes`.
+    priv ids: Map<u32, u32>
+    priv anchors: PointMap
+    priv feet: PointMap
+    /// Por `pos`, para saber sobre qué se apoya un objeto.
+    priv solids: PointMap
+    priv loose: PointMap
+}
+
+priv fn is_near(a: Spot, b: Spot) -> bool { (a.x - b.x).abs() <= SNAP && (a.y - b.y).abs() <= SNAP && (a.z - b.z).abs() <= SNAP }
+
+priv fn place_spot(p: PlacedPiece, t: Turn, s: Spot) -> Spot {
+    Spot {
+        x: p.pos.x + s.x * t.cos + s.z * t.sin, y: p.pos.y + s.y, z: p.pos.z + s.z * t.cos - s.x * t.sin, anchor: s.anchor,
+    }
+}
+
+priv fn spot_of(p: PlacedPiece) -> Spot { Spot { x: p.pos.x, y: p.pos.y, z: p.pos.z } }
+
+pub fn Structures.new() -> Structures {
+    Structures {
+        nodes: [], free: [], ids: Map.new(),
+        anchors: point_map(0.5), feet: point_map(0.5), solids: point_map(4.0), loose: point_map(4.0),
+    }
+}
+
+/// Cuántas piezas hay.
+pub fn Structures.len(s: Structures) -> u64 { s.ids.len() }
+
+/// De 0 a 100; 0 si no existe. Los objetos y los cimientos, 100.
+pub fn Structures.of(s: Structures, id: u32) -> u32 {
+    let .Some(n) = s.ids.get_cloned(id) else { return 0 }
+    s.nodes[n].value
+}
+
+/// Estabilidad que tendría una pieza puesta ahí.
+pub fn Structures.at(s: Structures, piece: u8, at: Transform) -> u32 {
+    if need_count(piece) == 0 { return 100 }
+    let p = PlacedPiece { id: 0, piece, pos: amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }, yaw: at.yaw }
+    let best: u32 = 0
+    each_support(s, p) { h => best = std.num.max(best, share(s.nodes[h.node].value, h.percent)) }
+    best
+}
+
+/// ¿Esa pieza se apoya en alguna de ese tipo?
+pub fn Structures.rests_on(s: Structures, id: u32, piece: u8) -> bool {
+    let .Some(n) = s.ids.get_cloned(id) else { return false }
+    for h in s.nodes[n].supports { if s.nodes[h.node].piece.piece == piece { return true } }
+    false
+}
+
+priv fn each_support(s: Structures, p: PlacedPiece, each: (Support) -> ()) {
+    let turn = turn_of(p.yaw)
+    for i in 0..need_count(p.piece) {
+        let at = place_spot(p, turn, need_at(p.piece, i))
+        s.anchors.near(at, SNAP) { site =>
+            let percent = percent_of(p.piece, site.at.anchor)
+            if percent > 0 && s.nodes[site.node].piece.id != p.id && is_near(at, site.at) { each(Support { node: site.node, percent }) }
+        }
+    }
+}
+
+/// Las piezas no se mueven: volver a agregar una que ya está no cambia nada.
+pub fn Structures.add(mut s: Structures, p: PlacedPiece) {
+    if s.ids.contains(p.id) { return }
+    let node = Node { piece: p }
+    let n: u32 = 0
+    if s.free.try_pop() is .Some(spare) {
+        n = spare
+        s.nodes[n] = move node
+    } else {
+        n = s.nodes.len().to_u32()
+        s.nodes.push(move node)
+    }
+    s.ids.insert(p.id, n)
+
+    // Un objeto se busca por lo que tiene debajo; lo demás, por sus encastres.
+    let here = spot_of(p)
+    let around: Vec<u32> = []
+    if piece_def(p.piece).group == .Placeable {
+        s.solids.near(here, PIECE_REACH + 0.5) { site => around.push(site.node) }
+        for under in around { rest(mut s, n, under) }
+        s.loose.add(here, n)
+    }
+    around.clear()
+    s.loose.near(here, PIECE_REACH + 0.5) { site => around.push(site.node) }
+    for over in around { rest(mut s, over, n) }
+    s.solids.add(here, n)
+
+    let turn = turn_of(p.yaw)
+    let links: Vec<Support> = []
+    for i in 0..anchor_count(p.piece) {
+        let at = place_spot(p, turn, anchor_at(p.piece, i))
+        links.clear()
+        s.feet.near(at, SNAP) { foot =>
+            let percent = percent_of(s.nodes[foot.node].piece.piece, at.anchor)
+            if foot.node != n && percent > 0 && is_near(at, foot.at) { links.push(Support { node: foot.node, percent }) }
+        }
+        for over in links { link(mut s, over.node, n, over.percent) }
+        s.anchors.add(at, n)
+    }
+    let needs = need_count(p.piece)
+    if needs > 0 {
+        links.clear()
+        each_support(s, p) { h => links.push(h) }
+        for h in links { link(mut s, n, h.node, h.percent) }
+        for i in 0..needs { s.feet.add(place_spot(p, turn, need_at(p.piece, i)), n) }
+    }
+    s.nodes[n].value = if needs > 0 { best_of(s, n) } else { 100 }
+    spread(mut s, [n])
+}
+
+/// Saca piezas y devuelve las que se quedan sin apoyo, sin sacarlas: hay que llamarla otra vez con
+/// esas. Lo que ya estaba en el aire (una partida vieja) no cae hasta que le saquen algo.
+pub fn Structures.remove(mut s: Structures, ids: Vec<u32>) -> Vec<u32> {
+    let gone: Vec<u32> = []
+    for id in ids {
+        let .Some(n) = s.ids.remove(id) else { continue }
+        s.nodes[n].marks = GONE
+        gone.push(n)
+        forget(mut s, n)
+    }
+    // Primero se duda de todo lo que pudo haber sacado su valor de lo que ya no está: así dos pisos
+    // que se tocan no se sostienen entre ellos.
+    let doubt: Vec<u32> = []
+    let queue = gone.clone()
+    while queue.try_pop() is .Some(n) {
+        for i in 0..s.nodes[n].dependents.len() {
+            let over = s.nodes[n].dependents[i]
+            if has(s, over, GONE | DOUBT) || need_count(s.nodes[over].piece.piece) == 0 { continue }
+            if share(s.nodes[n].value, percent_from(s, over, n)) != s.nodes[over].value { continue }
+            mark(mut s, over, DOUBT)
+            doubt.push(over)
+            queue.push(over)
+        }
+    }
+    // Lo que perdió algo de abajo.
+    let lost: Vec<u32> = []
+    for n in gone {
+        for i in 0..s.nodes[n].dependents.len() {
+            let over = s.nodes[n].dependents[i]
+            s.nodes[over].supports.retain { h => h.node != n }
+            if !has(s, over, GONE | TOUCHED) {
+                mark(mut s, over, TOUCHED)
+                lost.push(over)
+            }
+        }
+        for i in 0..s.nodes[n].supports.len() {
+            let under = s.nodes[n].supports[i].node
+            s.nodes[under].dependents.retain { d => d != n }
+        }
+    }
+    let touched = lost.clone()
+    for n in doubt { s.nodes[n].value = 0 }
+    for n in doubt { s.nodes[n].value = best_of(s, n) }
+    spread(mut s, doubt.clone())
+
+    let fallen: Vec<u32> = []
+    for n in doubt {
+        if s.nodes[n].value >= MIN_STABILITY { continue }
+        mark(mut s, n, FALLEN)
+        fallen.push(n)
+    }
+    // Los objetos caen con lo último que tenían debajo. Las cajas apiladas, en cadena.
+    for n in fallen { lost.append_copy(s.nodes[n].dependents) }
+    while lost.try_pop() is .Some(n) {
+        if need_count(s.nodes[n].piece.piece) > 0 || has(s, n, FALLEN) || is_held(s, n) { continue }
+        mark(mut s, n, FALLEN)
+        fallen.push(n)
+        lost.append_copy(s.nodes[n].dependents)
+    }
+
+    let out: Vec<u32> = []
+    for n in fallen {
+        out.push(s.nodes[n].piece.id)
+        s.nodes[n].marks = 0
+    }
+    for n in doubt { s.nodes[n].marks = 0 }
+    for n in touched { s.nodes[n].marks = 0 }
+    for n in gone {
+        s.nodes[n].supports = []
+        s.nodes[n].dependents = []
+        s.nodes[n].marks = 0
+        s.free.push(n)
+    }
+    out
+}
+
+priv fn has(s: Structures, n: u32, marks: u8) -> bool { (s.nodes[n].marks & marks) != 0 }
+priv fn mark(mut s: Structures, n: u32, bit: u8) { s.nodes[n].marks |= bit }
+
+/// ¿Tiene debajo algo que no cae?
+priv fn is_held(s: Structures, n: u32) -> bool {
+    for h in s.nodes[n].supports { if !has(s, h.node, FALLEN) { return true } }
+    false
+}
+
+priv fn percent_from(s: Structures, over: u32, under: u32) -> u32 {
+    for h in s.nodes[over].supports { if h.node == under { return h.percent } }
+    0
+}
+
+priv fn link(mut s: Structures, over: u32, under: u32, percent: u32) {
+    for h in mut s.nodes[over].supports {
+        if h.node == under {
+            h.percent = std.num.max(h.percent, percent)
+            return
+        }
+    }
+    s.nodes[over].supports.push(Support { node: under, percent })
+    s.nodes[under].dependents.push(over)
+}
+
+priv fn rest(mut s: Structures, over: u32, under: u32) {
+    if over == under || percent_from(s, under, over) > 0 { return }
+    let pos = s.nodes[over].piece.pos
+    if distance_to_piece(s.nodes[under].piece, pos.x, pos.y, pos.z) <= REST { link(mut s, over, under, 100) }
+}
+
+priv fn best_of(s: Structures, n: u32) -> u32 {
+    let best: u32 = 0
+    for h in s.nodes[n].supports { best = std.num.max(best, share(s.nodes[h.node].value, h.percent)) }
+    best
+}
+
+/// Lleva para arriba lo que haya mejorado.
+priv fn spread(mut s: Structures, move queue: Vec<u32>) {
+    while queue.try_pop() is .Some(n) {
+        for i in 0..s.nodes[n].dependents.len() {
+            let over = s.nodes[n].dependents[i]
+            if need_count(s.nodes[over].piece.piece) == 0 { continue }
+            let value = share(s.nodes[n].value, percent_from(s, over, n))
+            if value <= s.nodes[over].value { continue }
+            s.nodes[over].value = value
+            queue.push(over)
+        }
+    }
+}
+
+/// La saca de los índices.
+priv fn forget(mut s: Structures, n: u32) {
+    let p = s.nodes[n].piece
+    let turn = turn_of(p.yaw)
+    s.solids.remove(spot_of(p), n)
+    if piece_def(p.piece).group == .Placeable { s.loose.remove(spot_of(p), n) }
+    for i in 0..anchor_count(p.piece) { s.anchors.remove(place_spot(p, turn, anchor_at(p.piece, i)), n) }
+    for i in 0..need_count(p.piece) { s.feet.remove(place_spot(p, turn, need_at(p.piece, i)), n) }
+}
+
+/// Lo construido de una lista suelta.
+pub fn structures_of(pieces: Vec<PlacedPiece>) -> Structures {
+    let all = Structures.new()
+    for p in pieces { all.add(p) }
+    all
+}
+
+/// Qué cae al sacar una pieza de una base, sin contarla a ella.
+pub fn collapse_after(pieces: Vec<PlacedPiece>, removed: u32) -> Vec<u32> {
+    let all = structures_of(pieces)
+    all.remove([removed])
+}

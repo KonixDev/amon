@@ -1,0 +1,159 @@
+/// Los casos de «fireControl» de `shared/test/game-rules.test.ts`.
+namespace amon.game
+
+const PISTOL: u8 = 4
+const BOW: u8 = 3
+
+/// El arma en la mano, con todo lo que hace falta para usarla.
+priv struct Hand { v: Vec<amon.protocol.InventorySlot>, s: FireState }
+priv fn ready(slot: u8) -> Hand {
+    let v = create_starter_inventory(true)
+    let s = create_fire_state(v, slot, 0.0)
+    Hand { v: move v, s }
+}
+priv fn fire(mut h: Hand, now: f64) -> u8 { try_fire(mut h.s, mut h.v, now, 0.0) }
+/// Lo que daría tirar, sin tirar.
+priv fn would_fire(h: Hand, now: f64) -> u8 {
+    let copy = h.clone()
+    fire(mut copy, now)
+}
+priv fn reload(mut h: Hand, now: f64) -> u8 { start_reload(mut h.s, mut h.v, now) }
+priv fn pick(mut h: Hand, slot: u8, now: f64) { select_slot(mut h.s, h.v, slot, now) }
+priv fn wait(mut h: Hand, now: f64) { let _ = tick_fire(mut h.s, mut h.v, now) }
+
+test "pistola: medio segundo para sacarla y un tiro cada 150 ms" {
+    let h = ready(PISTOL)
+    assert fire(mut h, 499.0) == amon.protocol.ActionCode.TOO_FAST
+    assert fire(mut h, 500.0) == amon.protocol.ActionCode.OK
+    assert h.v[PISTOL].extra == 11
+    assert fire(mut h, 649.0) == amon.protocol.ActionCode.TOO_FAST
+    assert fire(mut h, 650.0) == amon.protocol.ActionCode.OK
+}
+
+test "12 tiros, sin munición, recarga de 2 s y total conservado" {
+    let h = ready(PISTOL)
+    let now = 500.0f64
+    for _i in 0u64..12 {
+        assert fire(mut h, now) == amon.protocol.ActionCode.OK
+        now += 150.0
+    }
+    assert fire(mut h, now) == amon.protocol.ActionCode.NO_AMMO
+    assert reload(mut h, now) == amon.protocol.ActionCode.OK && reload(mut h, now) == amon.protocol.ActionCode.TOO_FAST
+    assert would_fire(h, now + 1999.0) == amon.protocol.ActionCode.TOO_FAST
+    assert count_item(h.v, amon.protocol.ItemId.AMMO_9MM) == 24
+    wait(mut h, now + 2000.0)
+    assert h.v[PISTOL].extra == 12 && count_item(h.v, amon.protocol.ItemId.AMMO_9MM) == 12
+    assert reload(mut h, now + 2001.0) == amon.protocol.ActionCode.INVALID
+}
+
+test "sin reserva no recarga, y con 5 balas carga 5" {
+    let h = ready(PISTOL)
+    for i in 0u64..12 { fire(mut h, 500.0 + i.to_f64() * 150.0) }
+    let five = h.clone()
+    assert take_item(mut h.v, amon.protocol.ItemId.AMMO_9MM, 24) && take_item(mut five.v, amon.protocol.ItemId.AMMO_9MM, 19)
+    assert reload(mut h, 5000.0) == amon.protocol.ActionCode.NO_AMMO
+    assert reload(mut five, 5000.0) == amon.protocol.ActionCode.OK
+    wait(mut five, 7000.0)
+    assert five.v[PISTOL].extra == 5 && count_item(five.v, amon.protocol.ItemId.AMMO_9MM) == 0
+}
+
+test "cambiar de arma corta la recarga y no saltea la espera" {
+    let h = ready(PISTOL)
+    fire(mut h, 500.0)
+    reload(mut h, 700.0)
+    pick(mut h, BOW, 800.0)
+    pick(mut h, PISTOL, 900.0)
+    assert h.s.reload_at.is_none()
+    assert would_fire(h, 1300.0) == amon.protocol.ActionCode.TOO_FAST
+    assert would_fire(h, 1400.0) == amon.protocol.ActionCode.OK
+    let before = h.s
+    pick(mut h, 99, 1500.0)
+    assert h.s == before
+}
+
+test "el arco se vuelve a cargar solo: una flecha por segundo hasta gastar las 20" {
+    let h = ready(BOW)
+    let shots: u64 = 0
+    let now = 0.0f64
+    while now < 60000.0 {
+        if fire(mut h, now) == amon.protocol.ActionCode.OK { shots += 1 }
+        now += 33.0
+    }
+    assert shots == 20 && count_item(h.v, amon.protocol.ItemId.ARROW) == 0
+}
+
+test "el arco vacío se carga solo al volver a sacarlo, también si se cambió antes de terminar" {
+    let h = ready(BOW)
+    fire(mut h, 600.0)
+    pick(mut h, PISTOL, 700.0)
+    wait(mut h, 5000.0)
+    assert h.v[BOW].extra == 0
+    pick(mut h, BOW, 5000.0)
+    assert would_fire(h, 6599.0) == amon.protocol.ActionCode.TOO_FAST
+    wait(mut h, 6600.0)
+    assert h.v[BOW].extra == 1 && count_item(h.v, amon.protocol.ItemId.ARROW) == 18
+    assert would_fire(h, 6600.0) == amon.protocol.ActionCode.OK
+    assert take_item(mut h.v, amon.protocol.ItemId.ARROW, 18)
+    set_loaded(mut h.v, BOW, 0)
+    assert create_fire_state(h.v, BOW, 7000.0).reload_at.is_none()
+    pick(mut h, PISTOL, 7000.0)
+    assert h.s.reload_at.is_none()
+}
+
+test "la tolerancia de red no sube la cadencia: en 1,5 s salen 10 tiros más el primero" {
+    let h = ready(PISTOL)
+    let shots: u64 = 0
+    for now in 500u64..=2000 { if try_fire(mut h.s, mut h.v, now.to_f64(), 50.0) == amon.protocol.ActionCode.OK { shots += 1 } }
+    assert shots == 11
+}
+
+test "cada botón con su arma: la piedra no dispara y la pistola no golpea" {
+    let rock = ready(0)
+    assert fire(mut rock, 1000.0) == amon.protocol.ActionCode.INVALID
+    assert try_swing(mut rock.s, mut rock.v, 1000.0, 0.0) == amon.protocol.ActionCode.OK
+    assert try_swing(mut rock.s, mut rock.v, 1899.0, 0.0) == amon.protocol.ActionCode.TOO_FAST
+    assert try_swing(mut rock.s, mut rock.v, 1900.0, 0.0) == amon.protocol.ActionCode.OK
+    let pistol = ready(PISTOL)
+    assert try_swing(mut pistol.s, mut pistol.v, 1000.0, 0.0) == amon.protocol.ActionCode.INVALID
+}
+
+priv fn check_magazine(item: u8, magazine: u32, reload_ms: f64) {
+    let .Some(def) = ranged_of(item) else {
+        assert false
+        return
+    }
+    let v = bag_of([of(item, 1), of(def.ammo, 60)])
+    let h = Hand { s: create_fire_state(v, 0, 0.0), v: move v }
+    assert fire(mut h, 1000.0) == amon.protocol.ActionCode.NO_AMMO
+    reload(mut h, 1000.0)
+    wait(mut h, 1000.0 + reload_ms)
+    assert h.v[0].extra.to_u32() == magazine && count_item(h.v, def.ammo) == 60 - magazine
+    let now = 1000.0 + reload_ms
+    for shot in 0..magazine {
+        assert fire(mut h, now) == amon.protocol.ActionCode.OK
+        assert would_fire(h, now + def.interval_ms - 1.0) == amon.protocol.ActionCode.TOO_FAST
+        assert h.v[0].extra.to_u32() == magazine - 1 - shot
+        now += def.interval_ms
+    }
+    assert fire(mut h, now) == amon.protocol.ActionCode.NO_AMMO
+}
+
+test "cada arma vacía el cargador a su cadencia, recarga entero y no pierde munición" {
+    check_magazine(amon.protocol.ItemId.CROSSBOW, 1, 2600.0)
+    check_magazine(amon.protocol.ItemId.PIPE_PISTOL, 1, 2000.0)
+    check_magazine(amon.protocol.ItemId.SHOTGUN, 2, 2800.0)
+    check_magazine(amon.protocol.ItemId.SMG, 24, 2400.0)
+    check_magazine(amon.protocol.ItemId.BOLT_RIFLE, 5, 3200.0)
+}
+
+test "si el arma se va de la casilla no se puede seguir disparando" {
+    let h = ready(PISTOL)
+    assert move_item(mut h.v, PISTOL, 20, 1)
+    assert fire(mut h, 1000.0) == amon.protocol.ActionCode.INVALID
+}
+
+test "una casilla que no existe es una mano vacía" {
+    let h = ready(200)
+    assert h.s.item == amon.protocol.ItemId.NONE
+    assert fire(mut h, 1000.0) == amon.protocol.ActionCode.INVALID && reload(mut h, 1000.0) == amon.protocol.ActionCode.INVALID && try_swing(mut h.s, mut h.v, 1000.0, 0.0) == amon.protocol.ActionCode.INVALID
+}

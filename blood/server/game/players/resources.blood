@@ -1,0 +1,95 @@
+/// Árboles, rocas, minerales y arbustos: juntar, agotarse y volver. Espejo de `server/src/game/resources.ts`.
+namespace amon.server
+
+/// Nada vuelve a crecer a menos de esto de una pieza, ni encima de alguien.
+priv const CLEAR_OF_PIECES: f64 = 12.0
+priv const CLEAR_OF_PLAYERS: f64 = 4.0
+/// Si el lugar está ocupado, se prueba de nuevo más tarde.
+priv const RETRY_MS: f64 = 300000.0
+
+pub fn impact_of(kind: u8) -> u8 {
+    if kind == amon.worldgen.PropKind.METAL_NODE { return amon.protocol.ImpactKind.METAL }
+    if amon.game.resource_def(kind).substance == .Ore { amon.protocol.ImpactKind.STONE } else { amon.protocol.ImpactKind.WOOD }
+}
+
+/// Un golpe de herramienta. Lo que no entra en el inventario queda en el recurso.
+pub fn gather(mut g: Core, player: u32, prop: PropRef) -> u8 {
+    let ok = amon.protocol.ActionCode.OK
+    let .Some(i) = g.players.at(player) else { return ok }
+    let before = if g.resources.at(prop.resource_id) is .Some(r) { g.resources.rows[r].remaining } else { amon.game.resource_def(prop.kind).total }
+    let got = amon.game.gather_hit(prop.kind, g.players.rows[i].fire.item, before)
+    if got.gained == 0 { return ok }
+    let amount = std.num.max(1, (got.gained.to_f64() * g.rules.gather_rate + 0.5).floor().to_u32())
+    let added = amon.game.add_item(mut g.players.rows[i].inventory, got.item, amount, 0)
+    if added == 0 { return amon.protocol.ActionCode.NO_SPACE }
+    g.notify(player, Notice.INVENTORY)
+    g.send(player, .Gathered { item: got.item, count: std.num.min(added, 65535).to_u16() })
+
+    let wait = amon.game.RESOURCE_RESPAWN_MIN_MS + g.random.next() * (amon.game.RESOURCE_RESPAWN_MAX_MS - amon.game.RESOURCE_RESPAWN_MIN_MS)
+    let spent = std.num.min(before, (got.gained.to_f64() * added.to_f64() / amount.to_f64()).ceil().to_u32())
+    let resource = SavedResource { resource_id: prop.resource_id, kind: prop.kind, x: prop.x, z: prop.z, remaining: before - spent, respawn_at: g.world_ms + wait }
+    restore_resource(mut g, resource)
+    g.dirty_resources.change(prop.resource_id)
+    announce_resource(mut g, resource)
+    ok
+}
+
+/// Lo pone en el mundo sin avisar: al cargar la partida o después de un golpe.
+pub fn restore_resource(mut g: Core, resource: SavedResource) {
+    g.resources.put(resource.resource_id, resource)
+    g.resource_grid.place(resource.resource_id, resource.x, resource.z)
+    if resource.remaining == 0 { g.terrain.set_depleted(resource.resource_id, true) }
+}
+
+priv fn announce_resource(mut g: Core, r: SavedResource) {
+    let hp = amon.game.resource_hp_byte(r.kind, r.remaining)
+    g.conns.clear()
+    for i in 0..g.players.len() {
+        let conn = g.players.rows[i].conn
+        if conn == 0 || !within(g.players.rows[i].state.x, g.players.rows[i].state.z, r.x, r.z, amon.config.RADIUS_BUILDINGS) { continue }
+        let .Some(s) = g.sessions.at(conn) else { continue }
+        g.sessions.rows[s].resources.insert(r.resource_id, KnownResource { hp, x: r.x, z: r.z })
+        g.conns.push(conn)
+    }
+    g.out.send_many(g.conns, .ResourceState { resources: [amon.protocol.ResourceHp { resource_id: r.resource_id, hp }] })
+}
+
+/// Una vez por segundo: lo vencido vuelve a estar entero, salvo que ahora estorbe.
+pub fn regrow(mut g: Core) {
+    let i = g.resources.len()
+    while i > 0 {
+        i -= 1
+        let r = g.resources.rows[i]
+        if g.world_ms < r.respawn_at { continue }
+        if r.remaining == 0 && is_taken(g, r.x, r.z) {
+            g.resources.rows[i].respawn_at = g.world_ms + RETRY_MS
+            g.dirty_resources.change(r.resource_id)
+            continue
+        }
+        let _ = g.resources.remove(r.resource_id)
+        g.resource_grid.remove(r.resource_id)
+        g.terrain.set_depleted(r.resource_id, false)
+        g.dirty_resources.remove(r.resource_id)
+        g.conns.clear()
+        for k in 0..g.players.len() {
+            let conn = g.players.rows[k].conn
+            if !within(g.players.rows[k].state.x, g.players.rows[k].state.z, r.x, r.z, amon.config.RADIUS_BUILDINGS) { continue }
+            let .Some(s) = g.sessions.at(conn) else { continue }
+            if g.sessions.rows[s].resources.remove(r.resource_id).is_some() { g.conns.push(conn) }
+        }
+        g.out.send_many(g.conns, .ResourceState { resources: [amon.protocol.ResourceHp { resource_id: r.resource_id, hp: 255 }] })
+    }
+}
+
+priv fn is_taken(g: Core, x: f64, z: f64) -> bool {
+    let near: Vec<u32> = []
+    g.piece_grid.near(x, z, CLEAR_OF_PIECES, mut near)
+    for id in near {
+        let .Some(i) = g.pieces.at(id) else { continue }
+        let p = g.pieces.rows[i].piece
+        // Lo de los sitios se puso donde no estorba a ningún recurso.
+        if amon.game.piece_def(p.piece).group != .World && (p.pos.x - x).hypot(p.pos.z - z) < CLEAR_OF_PIECES { return true }
+    }
+    for p in g.players.rows { if within(p.state.x, p.state.z, x, z, CLEAR_OF_PLAYERS) { return true } }
+    false
+}

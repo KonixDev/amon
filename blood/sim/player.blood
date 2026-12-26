@@ -1,0 +1,536 @@
+/// Movimiento del jugador. Lo corren igual el servidor (que manda) y el cliente (que predice).
+namespace amon.sim
+
+/// Ponerse a caminar y doblar: 3,2 m/s en dos décimas.
+priv const GROUND_ACCEL: f64 = 16.0
+/// De caminar a correr hay que tomar envión.
+priv const RUN_ACCEL: f64 = 6.0
+priv const GROUND_FRICTION: f64 = 14.0
+priv const AIR_ACCEL: f64 = 3.0
+priv const WATER_ACCEL: f64 = 6.0
+/// Velocidad que cuesta cada metro que se sube por metro que se avanza.
+priv const CLIMB_COST: f64 = 0.4
+/// El golpe al caer frena desde esta velocidad (m/s), y al sumar `LANDING_RANGE` se lleva `LANDING_LOSS`.
+priv const LANDING_SPEED: f64 = 4.0
+priv const LANDING_RANGE: f64 = 12.0
+priv const LANDING_LOSS: f64 = 0.7
+/// Con más agua que esto ya cuesta avanzar.
+priv const WADE_DEPTH: f64 = 0.1
+priv const MAX_FALL_SPEED: f64 = 55.0
+/// Tope horizontal: solo se alcanza resbalando.
+priv const MAX_SLIDE_SPEED: f64 = 10.0
+/// En el aire no hay escalón automático, solo esta tolerancia.
+priv const AIR_STEP: f64 = 0.1
+/// Menos que medio radio: el centro nunca llega a cruzar una cara en un tramo.
+priv const SUBSTEP: f64 = 0.15
+/// Roce que no cuenta como estar encima ni debajo de algo.
+priv const TOUCH: f64 = 0.01
+priv const MAX_PASSES: u64 = 8
+/// Resbalar nunca aleja más que el tramo; esto deja lugar para el roce.
+priv const MAX_PUSH: f64 = SUBSTEP * 1.25
+priv const SQRT1_2: f64 = 0.707_106_781_186_547_6
+/// Muy por encima de lo que se alcanza jugando: un estado con más que esto (o no finito) no avanza.
+priv const MAX_SANE_SPEED: f64 = 1000.0
+
+/// En `Near.radius`: es una caja o un prisma, con la distancia a sus lados en `hx`.
+priv const IS_BOX: f64 = -1.0
+priv const IS_PRISM: f64 = -2.0
+
+pub fn jump_speed() -> f64 { (2.0 * PLAYER_GRAVITY * JUMP_HEIGHT).sqrt() }
+
+/// Alto actual del cuerpo.
+pub fn player_height(crouching: bool) -> f64 { if crouching { PLAYER_CROUCH_HEIGHT } else { PLAYER_HEIGHT } }
+
+/// Altura de los ojos sobre los pies.
+pub fn eye_height(crouching: bool) -> f64 { if crouching { EYE_CROUCH_HEIGHT } else { EYE_HEIGHT } }
+
+/// `flags` del protocolo a partir del estado.
+pub fn player_flags(s: PlayerState, aiming: bool, dead: bool) -> u8 {
+    let f: u8 = 0
+    if s.grounded { f |= amon.protocol.PlayerFlag.GROUNDED }
+    if s.crouching { f |= amon.protocol.PlayerFlag.CROUCHING }
+    if s.running { f |= amon.protocol.PlayerFlag.RUNNING }
+    if s.in_water { f |= amon.protocol.PlayerFlag.IN_WATER }
+    if aiming { f |= amon.protocol.PlayerFlag.AIMING }
+    if dead { f |= amon.protocol.PlayerFlag.DEAD }
+    f
+}
+
+/// Carga en `s` lo que llegó en `Snapshot.me`, para volver a aplicar las entradas pendientes.
+pub fn restore_player(mut s: PlayerState, me: amon.protocol.SelfState) {
+    s.x = me.pos.x
+    s.y = me.pos.y
+    s.z = me.pos.z
+    s.vx = me.vel.x
+    s.vy = me.vel.y
+    s.vz = me.vel.z
+    s.grounded = me.flags & amon.protocol.PlayerFlag.GROUNDED != 0
+    s.crouching = me.flags & amon.protocol.PlayerFlag.CROUCHING != 0
+    s.running = me.flags & amon.protocol.PlayerFlag.RUNNING != 0
+    s.in_water = me.flags & amon.protocol.PlayerFlag.IN_WATER != 0
+}
+
+/// Deja en `k.solid` lo que frena el cuerpo y está al alcance del centro.
+priv fn collect(mut k: Scratch, area_x: f64, area_z: f64, area_reach: f64) {
+    k.solid.clear()
+    for c in k.near {
+        if c.passable { continue }
+        let extent = if c.kind == ColliderKind.CYLINDER { c.radius } else if c.kind == ColliderKind.PRISM { c.inner * 2.0 } else { (c.hx * c.hx + c.hz * c.hz).sqrt() }
+        let dx = c.x - area_x
+        let dz = c.z - area_z
+        let reach = area_reach + extent
+        if dx * dx + dz * dz > reach * reach { continue }
+        if c.kind == ColliderKind.CYLINDER {
+            k.solid.push(Near { x: c.x, z: c.z, bottom: c.y, top: c.y + c.height, radius: c.radius })
+        } else {
+            let prism = c.kind == ColliderKind.PRISM
+            let (sin, cos) = c.yaw.sin_cos()
+            k.solid.push(Near {
+                x: c.x, z: c.z, bottom: c.y - c.hy, top: c.y + c.hy,
+                radius: if prism { IS_PRISM } else { IS_BOX }, cos, sin,
+                hx: if prism { c.inner } else { c.hx }, hz: if prism { 0.0 } else { c.hz },
+            })
+        }
+    }
+}
+
+/// Cuánto entra el círculo del jugador y hacia dónde sale: la normal horizontal, hacia afuera del collider.
+@derive(Copy)
+priv struct Push { depth: f64, nx: f64 = 0.0, nz: f64 = 0.0 }
+
+/// Cuánto entra el círculo del jugador en `c`, visto desde arriba.
+priv fn penetration(c: Near, x: f64, z: f64) -> Push {
+    let dx = x - c.x
+    let dz = z - c.z
+    if c.radius >= 0.0 {
+        let reach = c.radius + PLAYER_RADIUS
+        let d2 = dx * dx + dz * dz
+        if d2 >= reach * reach { return Push { depth: 0.0 } }
+        let d = d2.sqrt()
+        return if d > 1e-9 { Push { depth: reach - d, nx: dx / d, nz: dz / d } } else { Push { depth: reach - d, nx: 1.0 } }
+    }
+    let lx = dx * c.cos - dz * c.sin
+    let lz = dx * c.sin + dz * c.cos
+    if c.radius == IS_PRISM { return prism_penetration(lx, lz, c.hx, c.cos, c.sin) }
+    let ex = lx - within(lx, c.hx)
+    let ez = lz - within(lz, c.hz)
+    let nx: f64 = 0.0
+    let nz: f64 = 0.0
+    let depth: f64 = 0.0
+    if ex != 0.0 || ez != 0.0 {
+        let d2 = ex * ex + ez * ez
+        if d2 >= PLAYER_RADIUS * PLAYER_RADIUS { return Push { depth: 0.0 } }
+        let d = d2.sqrt()
+        nx = ex / d
+        nz = ez / d
+        depth = PLAYER_RADIUS - d
+    } else if c.hx - lx.abs() < c.hz - lz.abs() {
+        nx = if lx < 0.0 { -1.0 } else { 1.0 }
+        depth = c.hx - lx.abs() + PLAYER_RADIUS
+    } else {
+        nz = if lz < 0.0 { -1.0 } else { 1.0 }
+        depth = c.hz - lz.abs() + PLAYER_RADIUS
+    }
+    Push { depth, nx: nx * c.cos + nz * c.sin, nz: nz * c.cos - nx * c.sin }
+}
+
+/// `v` llevado a ±half.
+@inline
+priv fn within(v: f64, half: f64) -> f64 { most(-half, least(half, v)) }
+
+/// Lo mismo contra un triángulo; `lx, lz` es el centro del círculo en los ejes del prisma.
+priv fn prism_penetration(lx: f64, lz: f64, inner: f64, cos: f64, sin: f64) -> Push {
+    let half = inner * SQRT3
+    let nx: f64 = 0.0
+    let nz: f64 = 0.0
+    let side = std.f64.NEG_INFINITY
+    let closest = std.f64.INFINITY
+    for i in 0..3 {
+        let ax = PRISM_NX[i]
+        let az = PRISM_NZ[i]
+        let out = lx * ax + lz * az - inner
+        if out <= 0.0 {
+            // Adentro de los tres, sale por el lado que tiene más cerca.
+            if closest == std.f64.INFINITY && out > side {
+                side = out
+                nx = ax
+                nz = az
+            }
+            continue
+        }
+        let along = lz * ax - lx * az
+        let over = along - within(along, half)
+        let d = (out * out + over * over).sqrt()
+        if d >= closest { continue }
+        closest = d
+        nx = (ax * out - az * over) / d
+        nz = (az * out + ax * over) / d
+    }
+    let depth = PLAYER_RADIUS - (if closest == std.f64.INFINITY { side } else { closest })
+    if depth <= 0.0 { return Push { depth: 0.0 } }
+    Push { depth, nx: nx * cos + nz * sin, nz: nz * cos - nx * sin }
+}
+
+/// ¿Hay algo macizo entre `low` y `high` en ese punto?
+priv fn blocked(near: [Near], x: f64, z: f64, low: f64, high: f64) -> bool {
+    for c in near {
+        if c.bottom < high - TOUCH && c.top > low + TOUCH && penetration(c, x, z).depth > TOUCH { return true }
+    }
+    false
+}
+
+/// La cara de arriba más alta que esté bajo los pies y no pase de `limit`.
+priv fn top_below(near: [Near], x: f64, z: f64, limit: f64) -> f64 {
+    let best = std.f64.NEG_INFINITY
+    for c in near {
+        if c.top > best && c.top <= limit && penetration(c, x, z).depth > TOUCH { best = c.top }
+    }
+    best
+}
+
+/// El techo más bajo por encima de `head`.
+priv fn ceiling_above(near: [Near], x: f64, z: f64, head: f64) -> f64 {
+    let best = std.f64.INFINITY
+    for c in near {
+        if c.bottom < best && c.bottom >= head - TOUCH && penetration(c, x, z).depth > TOUCH { best = c.bottom }
+    }
+    best
+}
+
+/// Saca al jugador de lo que lo frena, de lo más hundido a lo menos: así no se engancha en las uniones.
+priv fn push_out(mut s: PlayerState, near: [Near], low: f64, high: f64, from_x: f64, from_z: f64) {
+    for _pass in 0..MAX_PASSES {
+        let deepest = Push { depth: 0.0 }
+        for c in near {
+            if c.bottom >= high || c.top <= low { continue }
+            let push = penetration(c, s.x, s.z)
+            if push.depth > deepest.depth { deepest = push }
+        }
+        if deepest.depth < 1e-6 { break }
+        s.x += deepest.nx * deepest.depth
+        s.z += deepest.nz * deepest.depth
+        let into = s.vx * deepest.nx + s.vz * deepest.nz
+        if into < 0.0 {
+            s.vx -= into * deepest.nx
+            s.vz -= into * deepest.nz
+        }
+    }
+    // Rincón sin salida, o hueco más angosto que él que lo escupiría del otro lado: vuelve a donde
+    // estaba, salvo que ya estuviera adentro de algo.
+    let dx = s.x - from_x
+    let dz = s.z - from_z
+    let squeezed = dx * dx + dz * dz > MAX_PUSH * MAX_PUSH
+    if (squeezed || blocked(near, s.x, s.z, low, high)) && !blocked(near, from_x, from_z, low, high) {
+        s.x = from_x
+        s.z = from_z
+    }
+}
+
+/// Pendiente del terreno: dy/dx, dy/dz y su largo.
+@derive(Copy)
+priv struct Slope { gx: f64, gz: f64, len: f64 }
+
+priv fn slope_at<W: CollisionWorld>(mut w: W, x: f64, z: f64, here: f64) -> Slope {
+    let e = PLAYER_RADIUS
+    let gx = ((w.ground(x + e, z) ?? here) - (w.ground(x - e, z) ?? here)) / (2.0 * e)
+    let gz = ((w.ground(x, z + e) ?? here) - (w.ground(x, z - e) ?? here)) / (2.0 * e)
+    Slope { gx, gz, len: (gx * gx + gz * gz).sqrt() }
+}
+
+/// Apoyado en una pendiente imposible: la velocidad se acuesta sobre la ladera y resbala.
+priv fn slide(mut s: PlayerState, g: Slope) {
+    let inv = 1.0 / (1.0 + g.gx * g.gx + g.gz * g.gz).sqrt()
+    let nx = -g.gx * inv
+    let nz = -g.gz * inv
+    let into = s.vx * nx + s.vy * inv + s.vz * nz
+    if into < 0.0 {
+        s.vx -= into * nx
+        s.vy -= into * inv
+        s.vz -= into * nz
+    }
+    if s.vy > 0.0 {
+        // El envión no alcanza para treparla: solo se va de costado o para abajo.
+        let up = (s.vx * g.gx + s.vz * g.gz) / (g.gx * g.gx + g.gz * g.gz)
+        s.vx -= up * g.gx
+        s.vz -= up * g.gz
+        s.vy = 0.0
+    }
+    let speed = (s.vx * s.vx + s.vz * s.vz).sqrt()
+    if speed > MAX_SLIDE_SPEED {
+        let k = MAX_SLIDE_SPEED / speed
+        s.vx *= k
+        s.vy *= k
+        s.vz *= k
+    }
+}
+
+/// Acerca la velocidad horizontal a la pedida. Nunca supera a la mayor de las dos.
+priv fn approach(mut s: PlayerState, wish_x: f64, wish_z: f64, max_change: f64) {
+    let dx = wish_x - s.vx
+    let dz = wish_z - s.vz
+    let d = (dx * dx + dz * dz).sqrt()
+    let k = if d <= max_change { 1.0 } else { max_change / d }
+    s.vx += dx * k
+    s.vz += dz * k
+}
+
+/// Con los pies en el suelo: arrancar y doblar es rápido; pasar de caminar a correr, no.
+priv fn drive(mut s: PlayerState, wish_x: f64, wish_z: f64, dt: f64) {
+    let dx = wish_x - s.vx
+    let dz = wish_z - s.vz
+    let d = (dx * dx + dz * dz).sqrt()
+    let wish = (wish_x * wish_x + wish_z * wish_z).sqrt()
+    let rate = GROUND_ACCEL
+    if d > 0.0 && wish > 0.0 {
+        let along = (s.vx * wish_x + s.vz * wish_z) / wish
+        let toward = (dx * wish_x + dz * wish_z) / (wish * d)
+        if toward < 0.0 {
+            rate = GROUND_FRICTION
+        } else if along > WALK_SPEED {
+            rate += (RUN_ACCEL - GROUND_ACCEL) * toward * toward
+        }
+    }
+    approach(mut s, wish_x, wish_z, rate * dt)
+}
+
+/// Finito y sin velocidades imposibles: con eso ningún lazo del paso se puede ir de largo.
+priv fn sane(s: PlayerState) -> bool {
+    s.x.is_finite() && s.y.is_finite() && s.z.is_finite() && s.vy.is_finite()
+        && s.vx.abs() <= MAX_SANE_SPEED && s.vz.abs() <= MAX_SANE_SPEED
+}
+
+@inline
+priv fn held(buttons: u16, button: u16) -> bool { buttons & button != 0 }
+
+@inline
+priv fn axis(plus: bool, minus: bool) -> f64 { (if plus { 1.0 } else { 0.0 }) - (if minus { 1.0 } else { 0.0 }) }
+
+@inline
+priv fn fround(v: f64) -> f64 { v.to_f32().to_f64() }
+
+/// Avanza un paso (1/30 s por entrada). No asigna memoria una vez que `k` creció lo que hacía falta. Si el
+/// sector no está cargado no cambia nada.
+pub fn step_player<W: CollisionWorld>(mut s: PlayerState, input: PlayerInput, dt: f64, mut w: W, mut k: Scratch) {
+    if !sane(s) { return }
+    let .Some(start) = w.ground(s.x, s.z) else { return }
+
+    let area_x = s.x
+    let area_z = s.z
+    let area_reach = PLAYER_RADIUS + 0.25 + most(RUN_SPEED, (s.vx * s.vx + s.vz * s.vz).sqrt()) * dt
+    k.near.clear()
+    w.colliders(area_x - area_reach, area_z - area_reach, area_x + area_reach, area_z + area_reach, mut k.near)
+    collect(mut k, area_x, area_z, area_reach)
+
+    let buttons = input.buttons
+    // En seco `level` no se usa: `wet` lo cuida.
+    let water = w.water(s.x, s.z)
+    let wet = water.is_some()
+    let level = water ?? 0.0
+    let swimming = wet && level - start > SWIM_DEPTH && s.y < level - SWIM_DEPTH + 0.3
+    s.in_water = swimming
+
+    if held(buttons, amon.protocol.Button.CROUCH) && !swimming {
+        s.crouching = true
+    } else if s.crouching && !blocked(k.solid, s.x, s.z, s.y + STEP_HEIGHT, s.y + PLAYER_HEIGHT) {
+        s.crouching = false
+    }
+    let height = player_height(s.crouching)
+
+    // Dirección pedida, sin que la diagonal vaya más rápido.
+    let ahead = axis(held(buttons, amon.protocol.Button.FORWARD), held(buttons, amon.protocol.Button.BACK))
+    let side = axis(held(buttons, amon.protocol.Button.RIGHT), held(buttons, amon.protocol.Button.LEFT))
+    let wishing = ahead != 0.0 || side != 0.0
+    s.running = !swimming && !s.crouching && ahead > 0.0 && held(buttons, amon.protocol.Button.RUN) && !held(buttons, amon.protocol.Button.AIM)
+    let speed = if swimming { SWIM_SPEED } else if s.crouching { CROUCH_SPEED } else if s.running { RUN_SPEED } else { WALK_SPEED }
+    if !swimming && wet {
+        let wade = least((level - s.y - WADE_DEPTH) / (SWIM_DEPTH - WADE_DEPTH), 1.0)
+        if wade > 0.0 && speed > SWIM_SPEED { speed += (SWIM_SPEED - speed) * wade }
+    }
+    if ahead != 0.0 && side != 0.0 { speed *= SQRT1_2 }
+    let asked = fround(input.yaw)
+    let (sin, cos) = (if asked.is_finite() { asked } else { 0.0 }).sin_cos()
+    let wish_x = (cos * side - sin * ahead) * speed
+    let wish_z = (-sin * side - cos * ahead) * speed
+    if wishing && s.grounded && !swimming && s.y < start + 0.1 {
+        // Cuesta arriba se avanza menos; sobre un piso construido no importa lo que haga el terreno.
+        let hill = slope_at(mut w, s.x, s.z, start)
+        let climb = (hill.gx * wish_x + hill.gz * wish_z) / (wish_x * wish_x + wish_z * wish_z).sqrt()
+        if climb > 0.0 {
+            let k = 1.0 - CLIMB_COST * least(climb, MAX_SLOPE)
+            wish_x *= k
+            wish_z *= k
+        }
+    }
+
+    if swimming {
+        approach(mut s, wish_x, wish_z, WATER_ACCEL * dt)
+    } else if s.grounded {
+        if wishing { drive(mut s, wish_x, wish_z, dt) } else { approach(mut s, 0.0, 0.0, GROUND_FRICTION * dt) }
+    } else if wishing {
+        approach(mut s, wish_x, wish_z, AIR_ACCEL * dt)
+    }
+
+    if swimming {
+        s.grounded = false
+    } else if s.grounded && held(buttons, amon.protocol.Button.JUMP) {
+        s.grounded = false
+        s.vy = jump_speed()
+    }
+
+    // Horizontal, en tramos cortos.
+    let limit = w.size() * 0.5 - PLAYER_RADIUS
+    let distance = (s.vx * s.vx + s.vz * s.vz).sqrt() * dt
+    let parts = (distance / SUBSTEP).ceil()
+    let h = if parts > 0.0 { dt / parts } else { 0.0 }
+    let ground = start
+    for _part in 0..parts.to_u64() {
+        let from_x = s.x
+        let from_z = s.z
+        let low = s.y + (if s.grounded || swimming { STEP_HEIGHT } else { AIR_STEP })
+        s.x += s.vx * h
+        s.z += s.vz * h
+        push_out(mut s, k.solid, low, s.y + height, from_x, from_z)
+        if s.x.abs() > limit {
+            s.x = if s.x < 0.0 { -limit } else { limit }
+            s.vx = 0.0
+        }
+        if s.z.abs() > limit {
+            s.z = if s.z < 0.0 { -limit } else { limit }
+            s.vz = 0.0
+        }
+        let .Some(next) = ground_after_move(mut s, mut w, k.solid, from_x, from_z, low, height) else { break }
+        ground = next
+        let support = most(ground, top_below(k.solid, s.x, s.z, low))
+        if support > s.y && blocked(k.solid, s.x, s.z, support, support + height) {
+            // El piso lo levantaría sin lugar para la cabeza: no pasa.
+            s.x = from_x
+            s.z = from_z
+            s.vx = 0.0
+            s.vz = 0.0
+            ground = w.ground(from_x, from_z) ?? ground
+            break
+        }
+        if !s.grounded { continue }
+        if support < s.y - STEP_HEIGHT {
+            s.grounded = false
+            s.vy = 0.0
+        } else {
+            s.y = support
+        }
+    }
+
+    if swimming {
+        let rise = within((level - SWIM_DEPTH - s.y) * 5.0, 3.0)
+        s.vy += within(rise - s.vy, 40.0 * dt)
+        let support = most(ground, top_below(k.solid, s.x, s.z, s.y + STEP_HEIGHT))
+        let y = s.y + s.vy * dt
+        if y <= support {
+            s.y = support
+            s.vy = 0.0
+            s.grounded = true
+        } else {
+            clamp_to_ceiling(mut s, k.solid, y, height)
+        }
+    } else if s.grounded {
+        // Quieto también cuenta: puede haber aparecido o desaparecido un piso debajo.
+        let support = most(ground, top_below(k.solid, s.x, s.z, s.y + STEP_HEIGHT))
+        s.vy = 0.0
+        if support < s.y - STEP_HEIGHT {
+            s.grounded = false
+        } else {
+            if support <= s.y || !blocked(k.solid, s.x, s.z, support, support + height) { s.y = support }
+            if support == ground {
+                let slope = slope_at(mut w, s.x, s.z, ground)
+                if slope.len > MAX_SLOPE {
+                    s.grounded = false
+                    slide(mut s, slope)
+                }
+            }
+        }
+    } else {
+        // Parábola exacta: la altura del salto no depende del paso.
+        let y = s.y + s.vy * dt - 0.5 * PLAYER_GRAVITY * dt * dt
+        s.vy = most(s.vy - PLAYER_GRAVITY * dt, -MAX_FALL_SPEED)
+        // El apoyo se busca desde la altura anterior: por rápido que caiga, no lo saltea.
+        let support = most(ground, top_below(k.solid, s.x, s.z, s.y + AIR_STEP))
+        if y > support {
+            clamp_to_ceiling(mut s, k.solid, y, height)
+        } else {
+            s.y = support
+            let slope = if support == ground { slope_at(mut w, s.x, s.z, ground) } else { Slope { gx: 0.0, gz: 0.0, len: 0.0 } }
+            if slope.len > MAX_SLOPE {
+                slide(mut s, slope)
+            } else {
+                // Las rodillas se comen el golpe: cuanto más alto, menos envión queda.
+                let hard = -s.vy - LANDING_SPEED
+                if hard > 0.0 {
+                    let k = 1.0 - LANDING_LOSS * least(hard / LANDING_RANGE, 1.0)
+                    s.vx *= k
+                    s.vz *= k
+                }
+                s.grounded = true
+                s.vy = 0.0
+            }
+        }
+    }
+
+    s.x = fround(s.x)
+    s.y = fround(s.y)
+    s.z = fround(s.z)
+    s.vx = fround(s.vx)
+    s.vy = fround(s.vy)
+    s.vz = fround(s.vz)
+}
+
+/// Lleva los pies a `y`, o hasta donde dé el techo.
+priv fn clamp_to_ceiling(mut s: PlayerState, near: [Near], y: f64, height: f64) {
+    if y > s.y {
+        let ceiling = ceiling_above(near, s.x, s.z, s.y + height)
+        if y + height > ceiling {
+            if s.vy > 0.0 { s.vy = 0.0 }
+            s.y = most(s.y, ceiling - height)
+            return
+        }
+    }
+    s.y = y
+}
+
+/// Altura del terreno tras un tramo. Una ladera imposible funciona como pared: se resbala por la curva de
+/// nivel o no se avanza. `.None` = sector sin cargar, y el jugador quedó donde estaba.
+priv fn ground_after_move<W: CollisionWorld>(mut s: PlayerState, mut w: W, near: [Near], from_x: f64, from_z: f64, low: f64, height: f64) -> Option<f64> {
+    let .Some(ground) = w.ground(s.x, s.z) else {
+        s.x = from_x
+        s.z = from_z
+        s.vx = 0.0
+        s.vz = 0.0
+        return .None
+    }
+    if ground <= too_high(s, from_x, from_z) { return .Some(ground) }
+    let slope = slope_at(mut w, s.x, s.z, ground)
+    if slope.len > 0.0 {
+        let ux = slope.gx / slope.len
+        let uz = slope.gz / slope.len
+        let move_up = (s.x - from_x) * ux + (s.z - from_z) * uz
+        if move_up > 0.0 {
+            s.x -= move_up * ux
+            s.z -= move_up * uz
+        }
+        let into = s.vx * ux + s.vz * uz
+        if into > 0.0 {
+            s.vx -= into * ux
+            s.vz -= into * uz
+        }
+        if w.ground(s.x, s.z) is .Some(along) && along <= too_high(s, from_x, from_z) && !blocked(near, s.x, s.z, low, s.y + height) {
+            return .Some(along)
+        }
+    }
+    s.x = from_x
+    s.z = from_z
+    w.ground(from_x, from_z)
+}
+
+priv fn too_high(s: PlayerState, from_x: f64, from_z: f64) -> f64 {
+    let dx = s.x - from_x
+    let dz = s.z - from_z
+    s.y + (dx * dx + dz * dz).sqrt() * MAX_SLOPE + 0.05
+}

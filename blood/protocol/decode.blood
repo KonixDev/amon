@@ -1,0 +1,207 @@
+/// De bytes a mensaje: la puerta de entrada de datos hostiles. Los topes se miran antes de leer o reservar.
+namespace amon.protocol
+
+/// Nunca lee fuera de `data` ni frena el programa: ante cualquier problema, `.None`.
+pub fn decode_client(data: [u8]) -> Option<ClientMessage> {
+    if data.len() > amon.config.MAX_MESSAGE_BYTES { return .None }
+    let r = std.bytes.Reader.new(data)
+    try {
+        let m = get_client(mut r)?
+        accept(r.is_empty())?
+        .Some(m)
+    } catch { Refused {} => .None }
+}
+
+pub fn decode_server(data: [u8]) -> Option<ServerMessage> {
+    if data.len() > MAX_SERVER_MESSAGE_BYTES { return .None }
+    let r = std.bytes.Reader.new(data)
+    try {
+        let m = get_server(mut r)?
+        accept(r.is_empty())?
+        .Some(m)
+    } catch { Refused {} => .None }
+}
+
+priv fn slot_ok(v: u8) -> bool { v < INVENTORY_SLOTS }
+priv fn job_ok(v: u8) -> bool { v < MAX_CRAFT_JOBS }
+priv fn from_slot_ok(v: u8) -> bool { v < MAX_CONTAINER_SLOTS }
+priv fn to_slot_ok(v: u8) -> bool { v < MAX_CONTAINER_SLOTS || v == ANY_SLOT }
+
+priv fn get_client(mut r: std.bytes.Reader) -> ClientMessage fails { Refused } {
+    match get_u8(mut r)? {
+        1 => .Hello {
+            protocol: get_u16(mut r)?, worldgen: get_u16(mut r)?, name: get_str(mut r, MAX_NAME)?,
+            token: get_bytes(mut r, TOKEN_BYTES)?, password: get_str(mut r, MAX_PASSWORD)?,
+        }
+        2 => {
+            let seq = get_u32(mut r)?
+            let buttons = get_u16(mut r)?
+            accept(buttons <= BUTTONS_MASK)?
+            .Input { seq, buttons, yaw: get_f32(mut r)?, pitch: get_f32_if(mut r, pitch_ok)? }
+        }
+        3 => .Fire { shot_id: get_u32(mut r)?, origin: get_vec3(mut r)?, dir: get_unit3(mut r)?, time: get_u32(mut r)? }
+        4 => .Swing { yaw: get_f32(mut r)?, pitch: get_f32_if(mut r, pitch_ok)?, time: get_u32(mut r)? }
+        5 => .Reload
+        6 => .SelectSlot(get_u8_if(mut r, slot_ok)?)
+        7 => .MoveItem { from: get_u8_if(mut r, slot_ok)?, to: get_u8_if(mut r, slot_ok)?, count: get_u16(mut r)? }
+        8 => .Build {
+            piece: get_u8_if(mut r, PieceKind.known)?, target_id: get_u32(mut r)?, socket: get_u8(mut r)?,
+            pos: get_vec3(mut r)?, yaw: get_f32(mut r)?,
+        }
+        9 => .Interact(get_u32(mut r)?)
+        10 => .Chat(get_str(mut r, MAX_CHAT)?)
+        11 => .Respawn
+        12 => .Ping(get_f64(mut r)?)
+        13 => .UseItem(get_u8_if(mut r, slot_ok)?)
+        14 => .Craft { item: get_u8_if(mut r, ItemId.known)?, count: get_u8_if(mut r, craft_count_ok)? }
+        15 => .CancelCraft(get_u8_if(mut r, job_ok)?)
+        16 => .Upgrade { piece_id: get_u32(mut r)?, tier: get_u8_if(mut r, Tier.known)? }
+        17 => .Repair(get_u32(mut r)?)
+        18 => .Demolish(get_u32(mut r)?)
+        19 => .Use { piece_id: get_u32(mut r)?, action: get_u8_if(mut r, UseAction.known)?, code: get_str(mut r, CODE_LENGTH)? }
+        20 => .CloseContainer
+        21 => .Transfer {
+            from_side: get_u8_if(mut r, Side.known)?, from: get_u8_if(mut r, from_slot_ok)?,
+            to_side: get_u8_if(mut r, Side.known)?, to: get_u8_if(mut r, to_slot_ok)?, count: get_u16(mut r)?,
+        }
+        22 => .Learn(get_u8_if(mut r, ItemId.known)?)
+        23 => .DropItem { slot: get_u8_if(mut r, slot_ok)?, count: get_u16(mut r)? }
+        24 => .RespawnAt(get_u32(mut r)?)
+        _ => fail Refused {}
+    }
+}
+
+priv fn get_self(mut r: std.bytes.Reader) -> SelfState fails { Refused } {
+    SelfState {
+        pos: get_vec3(mut r)?, vel: get_vec3(mut r)?, flags: get_bits8(mut r, PLAYER_FLAGS_MASK)?,
+        hp: get_u8(mut r)?, hunger: get_u8(mut r)?, thirst: get_u8(mut r)?,
+    }
+}
+
+priv fn get_player(mut r: std.bytes.Reader) -> PlayerSnapshot fails { Refused } {
+    PlayerSnapshot {
+        id: get_u32(mut r)?, x: get_centimetres(mut r)?, y: get_centimetres(mut r)?, z: get_centimetres(mut r)?,
+        yaw: get_yaw16(mut r)?, pitch: get_pitch16(mut r)?, flags: get_bits8(mut r, PLAYER_FLAGS_MASK)?,
+        item: get_u8_if(mut r, ItemId.known)?,
+    }
+}
+
+priv fn get_piece(mut r: std.bytes.Reader) -> BuildPiece fails { Refused } {
+    BuildPiece {
+        id: get_u32(mut r)?, piece: get_u8_if(mut r, PieceKind.known)?, tier: get_u8_if(mut r, Tier.known)?,
+        pos: get_vec3(mut r)?, yaw: get_f32(mut r)?, hp: get_u16(mut r)?, owner: get_u32(mut r)?,
+        state: get_bits8(mut r, PIECE_STATE_MASK)?,
+    }
+}
+
+priv fn get_slots(mut r: std.bytes.Reader, count: u64) -> Vec<InventorySlot> fails { Refused } {
+    let out: Vec<InventorySlot> = Vec.with_capacity(count)
+    for _ in 0..count {
+        out.push(InventorySlot { item: get_u8_if(mut r, ItemId.known)?, count: get_u16(mut r)?, extra: get_u16(mut r)? })
+    }
+    out
+}
+
+priv fn get_server(mut r: std.bytes.Reader) -> ServerMessage fails { Refused } {
+    match get_u8(mut r)? {
+        64 => {
+            let protocol = get_u16(mut r)?
+            let worldgen = get_u16(mut r)?
+            let player_id = get_u32(mut r)?
+            let seed = get_u32(mut r)?
+            let size = get_u16(mut r)?
+            accept(world_size_ok(size))?
+            .Welcome {
+                protocol, worldgen, player_id, seed, size, time: get_u32(mut r)?, day_time: get_f32_if(mut r, day_time_ok)?,
+                day_length_sec: get_u32(mut r)?, server_name: get_str(mut r, MAX_SERVER_NAME)?, pos: get_vec3(mut r)?, yaw: get_f32(mut r)?,
+            }
+        }
+        65 => .Reject { code: get_u8_if(mut r, RejectCode.known)?, detail: get_str(mut r, MAX_DETAIL)? }
+        66 => {
+            let time = get_u32(mut r)?
+            let ack_seq = get_u32(mut r)?
+            let me = get_self(mut r)?
+            let count = get_count(mut r, MAX_SNAPSHOT_PLAYERS, PLAYER_BYTES)?
+            let players: Vec<PlayerSnapshot> = Vec.with_capacity(count)
+            for _ in 0..count { players.push(get_player(mut r)?) }
+            .Snapshot { time, ack_seq, me, players }
+        }
+        67 => .EntityEnter {
+            id: get_u32(mut r)?, kind: get_u8_if(mut r, EntityKind.known)?, name: get_str(mut r, MAX_NAME)?,
+            pos: get_vec3(mut r)?, vel: get_vec3(mut r)?, item: get_u8_if(mut r, ItemId.known)?,
+        }
+        68 => .EntityLeave(get_u32(mut r)?)
+        69 => {
+            let count = get_count(mut r, MAX_LIST, PIECE_BYTES)?
+            let pieces: Vec<BuildPiece> = Vec.with_capacity(count)
+            for _ in 0..count { pieces.push(get_piece(mut r)?) }
+            .BuildAdd(pieces)
+        }
+        70 => .BuildUpdate {
+            id: get_u32(mut r)?, hp: get_u16(mut r)?, tier: get_u8_if(mut r, Tier.known)?, state: get_bits8(mut r, PIECE_STATE_MASK)?,
+        }
+        71 => .BuildRemove(get_u32(mut r)?)
+        72 => {
+            let count = get_count(mut r, MAX_LIST, RESOURCE_BYTES)?
+            let resources: Vec<ResourceHp> = Vec.with_capacity(count)
+            for _ in 0..count { resources.push(ResourceHp { resource_id: get_u32(mut r)?, hp: get_u8(mut r)? }) }
+            .ResourceState(resources)
+        }
+        73 => {
+            accept(r.remaining() == INVENTORY_SLOTS * SLOT_BYTES + 1)?
+            .Inventory { slots: get_slots(mut r, INVENTORY_SLOTS)?, selected: get_u8_if(mut r, slot_ok)? }
+        }
+        74 => .ShotFx {
+            shooter_id: get_u32(mut r)?, item: get_u8_if(mut r, ItemId.known)?, origin: get_vec3(mut r)?, dir: get_unit3(mut r)?,
+        }
+        75 => .ImpactFx { kind: get_u8_if(mut r, ImpactKind.known)?, pos: get_vec3(mut r)? }
+        76 => .HitConfirm { zone: get_u8_if(mut r, HitZone.known)?, damage: get_u8(mut r)?, killed: get_bool(mut r)? }
+        77 => .Hurt { damage: get_u8(mut r)?, from_yaw: get_f32(mut r)? }
+        78 => .Death {
+            killer_id: get_u32(mut r)?, killer_name: get_str(mut r, MAX_NAME)?, item: get_u8_if(mut r, ItemId.known)?,
+            distance: get_f32(mut r)?,
+        }
+        79 => .KillFeed {
+            killer: get_str(mut r, MAX_NAME)?, victim: get_str(mut r, MAX_NAME)?, item: get_u8_if(mut r, ItemId.known)?,
+        }
+        80 => .ChatMsg {
+            from: get_str(mut r, MAX_NAME)?, text: get_str(mut r, MAX_CHAT)?, kind: get_u8_if(mut r, ChatKind.known)?,
+        }
+        81 => .ActionResult { action: get_u8_if(mut r, ActionKind.known)?, code: get_u8_if(mut r, ActionCode.known)? }
+        82 => .Pong { client_time: get_f64(mut r)?, time: get_u32(mut r)? }
+        83 => .Gathered { item: get_u8_if(mut r, ItemId.known)?, count: get_u16(mut r)? }
+        84 => .DayTime(get_f32_if(mut r, day_time_ok)?)
+        85 => {
+            let piece_id = get_u32(mut r)?
+            let piece = get_u8_if(mut r, PieceKind.known)?
+            let on = get_bool(mut r)?
+            let count = get_count(mut r, MAX_CONTAINER_SLOTS, SLOT_BYTES)?
+            .Container { piece_id, piece, on, slots: get_slots(mut r, count)? }
+        }
+        86 => .ContainerClosed
+        87 => {
+            let count = get_count(mut r, MAX_CRAFT_JOBS, JOB_BYTES)?
+            let jobs: Vec<CraftJobView> = Vec.with_capacity(count)
+            for _ in 0..count {
+                jobs.push(CraftJobView {
+                    item: get_u8_if(mut r, ItemId.known)?, count: get_u8(mut r)?, left_ms: get_u32(mut r)?, total_ms: get_u32(mut r)?,
+                })
+            }
+            .CraftQueue(jobs)
+        }
+        88 => {
+            let count = get_count(mut r, MAX_BLUEPRINTS, 1)?
+            let items: Vec<u8> = Vec.with_capacity(count)
+            for _ in 0..count { items.push(get_u8_if(mut r, ItemId.known)?) }
+            .Blueprints(items)
+        }
+        89 => .Claim { state: get_u8_if(mut r, ClaimState.known)?, upkeep_sec: get_u32(mut r)? }
+        90 => {
+            let count = get_count(mut r, MAX_BEDS, BED_BYTES)?
+            let beds: Vec<Bed> = Vec.with_capacity(count)
+            for _ in 0..count { beds.push(Bed { piece_id: get_u32(mut r)?, pos: get_vec3(mut r)?, ready_in_ms: get_u32(mut r)? }) }
+            .Beds(beds)
+        }
+        _ => fail Refused {}
+    }
+}

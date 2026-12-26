@@ -20,9 +20,9 @@ export interface RunMeasure {
   triangles: number
 }
 
-/** Sirve `client/dist` y abre un Chrome con GPU. */
+/** Sirve `client/dist` (o la carpeta de `AMON_CLIENT`) y abre un Chrome con GPU. */
 export async function withClient<T>(use: (browser: Browser, origin: string) => Promise<T>): Promise<T> {
-  const dist = join(import.meta.dir, '../../../client/dist')
+  const dist = process.env['AMON_CLIENT'] ?? join(import.meta.dir, '../../../client/dist')
   const server = Bun.serve({
     port: 30_000 + Math.floor(Math.random() * 9_999),
     hostname: '127.0.0.1',
@@ -48,7 +48,7 @@ export async function openFly(browser: Browser, origin: string, query: Record<st
   page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') console.error(`  [${m.type()}] ${m.text().slice(0, 1500)}`) })
   page.on('pageerror', (e) => { console.error(`  [página] ${e.message}`) })
   await page.goto(`${origin}/?${new URLSearchParams({ volar: '1', ...query })}`)
-  await page.waitForFunction(() => window.__amon?.marks.playable, undefined, { timeout: 90_000 })
+  await page.waitForFunction(() => window.__amon?.marks?.playable, undefined, { timeout: 90_000 })
   return page
 }
 

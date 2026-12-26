@@ -1,0 +1,127 @@
+/// Brazo de la primera persona: el antebrazo y la mano del personaje, congelados en la pose de apuntar.
+/// Espejo de `client/src/render/entities/arm.ts`.
+namespace amon.entities
+
+/// `lowerarm… hand… dedos…` del lado derecho.
+pub fn is_arm_bone(name: str) -> bool {
+    if !name.ends_with("_r") { return false }
+    for start in ["lowerarm", "hand", "index", "middle", "ring", "pinky", "thumb"] { if name.starts_with(start) { return true } }
+    false
+}
+
+/// Desde acá para atrás ya no es la mano.
+const WRIST: f64 = 0.09
+/// Con la mira en el ojo el antebrazo no puede venir de atrás: taparía el arma y media pantalla.
+/// Segunda forma de la misma malla (`Draw.morph`): desde la muñeca cae a la derecha y sale enseguida de cuadro.
+const CUFF: amon.gfx.Vec3 = amon.gfx.Vec3 { x: -0.012, y: 0.01, z: 0.03 }
+/// La manga empieza más atrás que el borde del guante: al doblar se corre hacia la mano para taparlo.
+const SLEEVE_SLIDE: f64 = 0.045
+
+priv fn drop_forearm(point: amon.gfx.Vec3, normal: amon.gfx.Vec3, slide: f64) -> (amon.gfx.Vec3, amon.gfx.Vec3) {
+    if point.z <= CUFF.z { return (point, normal) }
+    let drop = amon.gfx.vec3(0.62, -0.74, 0.28).normalize()
+    let bend = amon.gfx.Quat.from_unit_vectors(amon.gfx.vec3(0.0, 0.0, 1.0), drop)
+    let back = (point.z - CUFF.z - slide).max(0.0)
+    // Se alarga hacia el codo para que el corte quede siempre fuera de cuadro.
+    // El puño gira de a poco y se afina hacia el codo: si no, la manga se quiebra en la muñeca.
+    let t = (back / 0.05).min(1.0)
+    let turned = amon.gfx.Quat {}.slerp(bend, t * t * (3.0 - 2.0 * t))
+    let width = 1.0 - 0.48 * (back / 0.14).min(1.0)
+    let bent = amon.gfx.vec3((point.x - CUFF.x) * width, (point.y - CUFF.y) * width, 0.0).rotate(turned).add(CUFF).add_scaled(drop, back * (1.2 + back * 4.0))
+    (bent, normal.rotate(turned))
+}
+
+/// Una malla del brazo, estirada y caída. `material` = número en el archivo.
+pub struct ArmShape { pub shape: amon.gfx.Geometry, pub dropped: amon.gfx.Geometry, pub material: u64 }
+
+/// Origen en la palma y frente a `-Z`, como las armas. Vacío si el modelo no tiene lo necesario.
+pub fn bake_arm(m: amon.gfx.Model) -> Vec<ArmShape> {
+    let out: Vec<ArmShape> = []
+    let .Some(hand) = m.node("hand_r") else { return out }
+    if m.clip("aim").is_none() { return out }
+    let body = aim_pose(m)
+    let palm = palm_of(body, m, hand)
+    for node in m.nodes {
+        let .Some(skin) = node.skin else { continue }
+        let .Some(mesh) = node.mesh else { continue }
+        if node.name.starts_with("LOD") && node.name != "LOD0" { continue }
+        let bones: Vec<amon.gfx.Mat4> = []
+        let in_arm: Vec<bool> = []
+        for j in 0..m.skins[skin].joints.len() {
+            let joint = m.skins[skin].joints[j]
+            bones.push(body.world[joint].mul(m.skins[skin].inverse[j]))
+            in_arm.push(is_arm_bone(m.nodes[joint].name))
+        }
+        for p in m.meshes[mesh].primitives {
+            let .Some(joints) = p.joints else { continue }
+            let .Some(weights) = p.weights else { continue }
+            let .Some(normal) = p.normal else { continue }
+            let glove = if p.material is .Some(k) { m.materials[k].name == "leather" } else { false }
+            let shape = amon.gfx.Geometry {}
+            let dropped = amon.gfx.Geometry {}
+            // Vértice viejo → nuevo, más uno; 0 = todavía no se usó.
+            let renumbered: Vec<u32> = Vec.filled(p.position.count, 0)
+            let belongs: Vec<bool> = []
+            for v in 0..p.position.count {
+                let sum: f64 = 0.0
+                for k in 0..4 {
+                    let j = m.number(joints, v, k).to_u64()
+                    if j < in_arm.len() && in_arm[j] { sum += m.number(weights, v, k) }
+                }
+                belongs.push(sum > 0.5)
+            }
+            let index = m.indices(p)
+            let i: u64 = 0
+            while i + 2 < index.len() {
+                if belongs[index[i]] && belongs[index[i + 1]] && belongs[index[i + 2]] {
+                    for c in 0..3 {
+                        let v = index[i + c].to_u64()
+                        if renumbered[v] == 0 {
+                            let at = m.vector(p.position, v)
+                            // La normal se deforma como un segundo punto apenas más afuera.
+                            let tip = m.vector(normal, v).scale(0.01).add(at)
+                            let (point, end) = bend_vertex(m, bones, joints, weights, v, at, tip)
+                            let n = end.sub(point).normalize()
+                            let q = point.sub(palm)
+                            // Apuntando el brazo viene derecho hacia el ojo: acá baja y se alarga hasta salir de cuadro.
+                            let back = (q.z - WRIST).max(0.0)
+                            push3(mut shape.position, amon.gfx.vec3(q.x + back * 0.25, q.y - back * 1.15, q.z + back * 0.7))
+                            push3(mut shape.normal, n)
+                            for k in 0..2 { shape.uv.push(if p.uv is .Some(uv) { m.number(uv, v, k).to_f32() } else { 0.0 }) }
+                            let (low, low_normal) = drop_forearm(q, n, if glove { 0.0 } else { SLEEVE_SLIDE })
+                            push3(mut dropped.position, low)
+                            push3(mut dropped.normal, low_normal)
+                            renumbered[v] = shape.count().to_u32()
+                        }
+                        shape.index.push(renumbered[v] - 1)
+                    }
+                }
+                i += 3
+            }
+            if shape.index.len() > 0 { out.push(ArmShape { shape, dropped, material: p.material ?? 0 }) }
+        }
+    }
+    out
+}
+
+priv fn push3(mut out: Vec<f32>, v: amon.gfx.Vec3) {
+    out.push(v.x.to_f32())
+    out.push(v.y.to_f32())
+    out.push(v.z.to_f32())
+}
+
+priv fn bend_vertex(m: amon.gfx.Model, bones: Vec<amon.gfx.Mat4>, joints: amon.gfx.Accessor, weights: amon.gfx.Accessor, v: u64, at: amon.gfx.Vec3, tip: amon.gfx.Vec3) -> (amon.gfx.Vec3, amon.gfx.Vec3) {
+    let a = amon.gfx.Vec3 {}
+    let b = amon.gfx.Vec3 {}
+    let total: f64 = 0.0
+    for k in 0..4 {
+        let w = m.number(weights, v, k)
+        let j = m.number(joints, v, k).to_u64()
+        if w == 0.0 || j >= bones.len() { continue }
+        a = a.add_scaled(bones[j].point(at), w)
+        b = b.add_scaled(bones[j].point(tip), w)
+        total += w
+    }
+    if total == 0.0 { return (at, tip) }
+    (a.scale(1.0 / total), b.scale(1.0 / total))
+}

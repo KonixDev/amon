@@ -1,0 +1,424 @@
+/// Conecta los bots, los deja jugar y arma el informe. Un solo hilo: entre paso y paso se duerme esperando a la red.
+namespace amon.bots
+
+/// Entran de a uno: el servidor admite 32 conexiones sin saludar y así no entran todas en el mismo paso.
+priv const JOIN_EVERY_MS: f64 = 50.0
+priv const UNTIL_EVERY_MS: f64 = 100.0
+priv const WATCH_EVERY_MS: f64 = 5000.0
+priv const INFO_TIMEOUT_MS: f64 = 5000.0
+priv const READ_BYTES: u64 = 65536
+
+pub struct RunOptions {
+    /// `ws://host:puerto/ws`
+    pub url: str
+    /// Un modo por bot.
+    pub modes: Vec<Mode>
+    pub seconds: f64
+    pub password: str = ""
+    /// Identidad de cada bot, de 32 bytes; sin esto son jugadores nuevos.
+    pub tokens: Vec<Vec<u8>> = []
+    /// Semilla de las decisiones.
+    pub seed: u32 = 1
+    /// Proceso del servidor, para medirlo.
+    pub pid: Option<u32> = .None
+}
+
+pub struct RunError { pub message: str }
+
+/// El enchufe de un bot.
+priv struct Link {
+    fd: i32 = -1
+    key: str = ""
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Cuánto de `tx` ya salió.
+    sent: u64 = 0
+    /// Espera que el sistema acepte más.
+    blocked: bool = false
+    partial: bool = false
+    parts: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv linear struct Crew {
+    address: Address
+    place: std.sys.SocketAddr
+    bots: Vec<Bot>
+    brains: Vec<Brain>
+    links: Vec<Link>
+    mates: Vec<Mate>
+    world: Field
+    k: amon.sim.Scratch = amon.sim.Scratch {}
+    poller: std.sys.Poller
+    ready: Vec<std.sys.PollEvent> = []
+    watch: Option<ProcessWatch> = .None
+    asking: Option<std.sys.IoChild> = .None
+}
+
+pub fn now_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1e6 }
+
+priv enum Moved { Some { n: u64 }, Blocked, Failed }
+priv fn moved_of(e: std.sys.IoError) -> Moved { if e.kind is .WouldBlock || e.is_interrupted() { .Blocked } else { .Failed } }
+
+/// `Some(0)` = el otro lado cortó.
+priv fn read_fd(fd: i32, mut into: std.bytes.Bytes) -> Moved needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Moved = try { .Some(std.sys.Net.recv_upto(f, mut into, READ_BYTES)?) } catch { e => moved_of(e) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+priv fn write_fd(fd: i32, tx: std.bytes.Bytes, from: u64) -> Moved needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Moved = try { .Some(std.sys.Net.send_from(f, tx, from)?) } catch { e => moved_of(e) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+priv fn close_fd(fd: i32) needs { std.sys.Net } { if fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(fd)) } }
+
+/// Empieza a conectarse. El `bool` = ya está conectado.
+priv fn dial(place: std.sys.SocketAddr) -> Option<(i32, bool)> needs { std.sys.Net } {
+    try {
+        let start = std.sys.Net.connect_start(place)?
+        match move start {
+            .Connected { fd } => .Some((std.os.into_raw(move fd), true))
+            .InProgress { fd } => .Some((std.os.into_raw(move fd), false))
+        }
+    } catch { std.sys.IoError { .. } => .None }
+}
+priv fn finish_dial(fd: i32) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let ok = try { std.sys.Net.connect_finish(f)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+/// Dirección de un nombre. `localhost` suele ser dos (IPv6 e IPv4) y el servidor escuchar en una sola: vale la
+/// primera que contesta.
+priv fn resolve(at: Address) -> Option<std.sys.SocketAddr> needs { std.sys.Dns, std.sys.Net } {
+    if (try std.sys.SocketAddr.parse_ip(at.host, at.port)).ok() is .Some(place) { return .Some(place) }
+    let all = std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(at.host) ?? [], at.port) ?? []
+    if all.is_empty() { return .None }
+    if all.len() > 1 {
+        for place in all {
+            let answers = try {
+                std.sys.Net.close_quiet(std.sys.Net.connect(place, .Some(std.os.Timespec { sec: 1, nsec: 0 }))?)
+                true
+            } catch { std.sys.IoError { .. } => false }
+            if answers { return .Some(place) }
+        }
+    }
+    .Some(all[0])
+}
+
+/// `GET /info` del servidor de esa dirección; `.None` si no contesta bien en 5 s.
+pub fn read_info(url: str) -> Option<ServerReport> needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock } {
+    let .Some(address) = parse_ws_url(url) else { return .None }
+    let .Some(place) = resolve(address) else { return .None }
+    let .Some(dialed) = dial(place) else { return .None }
+    let (fd, connected) = dialed
+    let data = std.bytes.Bytes.new()
+    let done = fetch_info(fd, connected, address, mut data)
+    close_fd(fd)
+    if !done { return .None }
+    let .Some(body) = http_body(data) else { return .None }
+    server_report_of(body)
+}
+
+priv fn fetch_info(fd: i32, connected: bool, at: Address, mut data: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let poller = std.sys.Poll.open() ?? { return false }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("GET /info HTTP/1.1\r\nHost: ${at.host}:${at.port}\r\nConnection: close\r\n\r\n")
+    let sent: u64 = 0
+    let open = connected
+    let end = now_ms() + INFO_TIMEOUT_MS
+    let events: Vec<std.sys.PollEvent> = []
+    let token = std.sys.Token { raw: 0 }
+    std.sys.Poll.register(mut poller, fd, token, std.sys.Interest.of(.Writable)) ?? { return false }
+    loop {
+        let left = end - now_ms()
+        if left <= 0.0 { return false }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some((left * 1e6).to_u64())) ?? { return false }
+        if events.is_empty() { continue }
+        if !open {
+            if !finish_dial(fd) { return false }
+            open = true
+        }
+        if sent < tx.len() {
+            match write_fd(fd, tx, sent) {
+                .Some(n) => sent += n
+                .Blocked => {}
+                .Failed => return false
+            }
+            if sent == tx.len() { std.sys.Poll.modify(mut poller, fd, token, std.sys.Interest.of(.Readable)) ?? { return false } }
+            continue
+        }
+        match read_fd(fd, mut data) {
+            .Some(n) => if n == 0 { return true }
+            .Blocked => {}
+            .Failed => return false
+        }
+        if data.len() > MAX_FRAME { return false }
+    }
+}
+
+// ───────────────────────────── cada conexión ─────────────────────────────
+
+priv fn token_of(i: u64) -> std.sys.Token { std.sys.Token { raw: i } }
+
+/// Le avisa al sistema qué esperar.
+priv fn await_io(mut c: Crew, i: u64, reads: bool, writes: bool) -> bool needs { std.sys.Poll } {
+    let interest = if reads && writes { std.sys.Interest.of(.Readable).with(.Writable) } else if writes { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    try { std.sys.Poll.modify(mut c.poller, c.links[i].fd, token_of(i), interest)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn cut(mut c: Crew, i: u64, code: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.bots[i].phase == .Closed { return }
+    if c.links[i].fd >= 0 {
+        std.sys.Poll.deregister(mut c.poller, c.links[i].fd) ?? ()
+        close_fd(c.links[i].fd)
+        c.links[i].fd = -1
+    }
+    c.bots[i].closed(code, now_ms())
+    c.mates[i].playing = false
+}
+
+priv fn connect(mut c: Crew, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let .Some(dialed) = dial(c.place) else { cut(mut c, i, 1006); return }
+    let (fd, connected) = dialed
+    c.links[i].fd = fd
+    let raw = std.sys.Random.bytes(16) ?? Vec.filled(16, 7u8)
+    c.links[i].key = std.enc.base64_str(raw, .Standard)
+    c.bots[i].phase = .Connecting
+    let ok = try { std.sys.Poll.register(mut c.poller, fd, token_of(i), std.sys.Interest.of(.Writable))?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { cut(mut c, i, 1006); return }
+    if connected { greet(mut c, i) }
+}
+
+priv fn greet(mut c: Crew, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    c.bots[i].phase = .Greeting
+    c.bots[i].tx.push_str(upgrade_request(c.address, c.links[i].key))
+    // Venía esperando escribir: queda anotado para que `flush` pase a leer.
+    c.links[i].blocked = true
+    flush(mut c, i)
+}
+
+/// Saca lo que el sistema acepte ahora.
+priv fn flush(mut c: Crew, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd = c.links[i].fd
+    if fd < 0 { return }
+    while c.links[i].sent < c.bots[i].tx.len() {
+        match write_fd(fd, c.bots[i].tx, c.links[i].sent) {
+            .Some(n) => c.links[i].sent += n
+            .Blocked => {
+                if !c.links[i].blocked {
+                    c.links[i].blocked = true
+                    if !await_io(mut c, i, true, true) { cut(mut c, i, 1006) }
+                }
+                return
+            }
+            .Failed => { cut(mut c, i, 1006); return }
+        }
+    }
+    c.bots[i].tx.clear()
+    c.links[i].sent = 0
+    if c.links[i].blocked {
+        c.links[i].blocked = false
+        if !await_io(mut c, i, true, false) { cut(mut c, i, 1006) }
+    }
+}
+
+priv fn on_event(mut c: Crew, i: u64, e: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.links[i].fd < 0 { return }
+    if c.bots[i].phase == .Connecting {
+        if finish_dial(c.links[i].fd) { greet(mut c, i) } else { cut(mut c, i, 1006) }
+        return
+    }
+    if e.writable { flush(mut c, i) }
+    if c.links[i].fd < 0 || !(e.readable || e.hangup || e.error) { return }
+    let now = now_ms()
+    match read_fd(c.links[i].fd, mut c.links[i].rx) {
+        .Some(n) => if n == 0 { cut(mut c, i, 1006) } else { on_data(mut c, i, now) }
+        .Blocked => {}
+        .Failed => cut(mut c, i, 1006)
+    }
+}
+
+/// `now` = cuándo llegó.
+priv fn on_data(mut c: Crew, i: u64, now: f64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.bots[i].phase == .Greeting {
+        match read_greeting(c.links[i].rx, c.links[i].key) {
+            .More => return
+            .Refused => { cut(mut c, i, 1002); return }
+            .Accepted { used } => {
+                c.links[i].rx.consume(used)
+                c.bots[i].opened()
+            }
+        }
+    }
+    let rx = std.mem.replace(mut c.links[i].rx, std.bytes.Bytes.new())
+    let at: u64 = 0
+    c.world.look_as(i)
+    while c.bots[i].phase == .Open {
+        let data = rx.view_of()[at..rx.len()]
+        match read_frame(data) {
+            .More => break
+            .Bad => cut(mut c, i, 1002)
+            .Ready { fin, op, start, len } => {
+                at += start + len
+                on_frame(mut c, i, fin, op, data[start..start + len], now)
+            }
+        }
+    }
+    rx.consume(at)
+    c.links[i].rx = rx
+    c.mates[i] = Mate { at: c.bots[i].at(), playing: c.bots[i].online() && !c.bots[i].dead }
+    flush(mut c, i)
+}
+
+priv fn on_frame(mut c: Crew, i: u64, fin: bool, op: u8, payload: [u8], now: f64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match op {
+        Op.PONG => {}
+        Op.PING => c.bots[i].push(Op.PONG, payload)
+        Op.CLOSE => {
+            c.bots[i].push(Op.CLOSE, payload)
+            flush(mut c, i)
+            cut(mut c, i, close_code(payload))
+        }
+        _ => {
+            if (op == Op.CONTINUE) != c.links[i].partial { cut(mut c, i, 1002); return }
+            if op != Op.CONTINUE && fin { deliver(mut c, i, payload, now); return }
+            if c.links[i].parts.len() + payload.len() > MAX_FRAME { cut(mut c, i, 1009); return }
+            c.links[i].parts.push_bytes(payload)
+            c.links[i].partial = !fin
+            if !fin { return }
+            let whole = std.mem.replace(mut c.links[i].parts, std.bytes.Bytes.new())
+            deliver(mut c, i, whole, now)
+        }
+    }
+}
+
+priv fn deliver(mut c: Crew, i: u64, payload: [u8], now: f64) needs { std.sys.Clock } {
+    if c.bots[i].receive(mut c.world, mut c.k, payload, now) { c.bots[i].enter(now_ms()) }
+}
+
+// ───────────────────────────── la corrida ─────────────────────────────
+
+/// Pasos que tocan, y después esperar a la red como mucho hasta `until`.
+priv fn turn(mut c: Crew, until: f64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { RunError } {
+    let wake = until
+    for i in 0..c.bots.len() {
+        if !c.bots[i].online() { continue }
+        let now = now_ms()
+        if c.bots[i].next_step <= now {
+            c.world.look_as(i)
+            c.bots[i].run(mut c.brains[i], mut c.world, mut c.k, c.mates, now)
+            c.mates[i] = Mate { at: c.bots[i].at(), playing: !c.bots[i].dead }
+            flush(mut c, i)
+        }
+        if c.bots[i].next_step < wake { wake = c.bots[i].next_step }
+    }
+    look(mut c)
+    // Con `ps` trabajando se vuelve a mirar pronto, para leer lo que contestó.
+    let now = now_ms()
+    if c.asking.is_some() && wake > now + 20.0 { wake = now + 20.0 }
+    let wait = if wake > now { ((wake - now) * 1e6).to_u64() } else { 0 }
+    let ready = std.mem.replace(mut c.ready, [])
+    ready.clear()
+    let _ = std.sys.Poll.wait(mut c.poller, mut ready, .Some(wait)) ?? { fail RunError { message: "El sistema no deja esperar a la red" } }
+    for e in ready { on_event(mut c, e.token.raw, e) }
+    c.ready = ready
+}
+
+/// Guarda la pregunta en curso. Nunca hay una anterior; si la hubiera, se la corta en vez de perderla.
+priv fn keep_asking(mut c: Crew, move child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    let before = std.mem.replace(mut c.asking, move child)
+    if move before is .Some(old) { std.sys.IoChild.abort(move old) }
+}
+
+/// Le pregunta al sistema por el servidor, si toca, y junta la respuesta si ya llegó.
+priv fn look(mut c: Crew) needs { std.sys.Clock, std.sys.Process } {
+    let .Some(watch) = c.watch else { return }
+    if c.asking.is_some() {
+        let child = std.mem.replace(mut c.asking, .None) ?? { return }
+        if (std.sys.IoChild.try_wait(mut child) ?? .Some(std.sys.Exit.Unknown)) is .None { keep_asking(mut c, .Some(move child)); return }
+        watch.answered(answer_of(move child), now_ms())
+    } else if watch.due(now_ms()) {
+        watch.asked(now_ms())
+        keep_asking(mut c, ask_process(watch.pid))
+        if c.asking.is_none() { watch.answered(.None, now_ms()) }
+    } else {
+        return
+    }
+    c.watch = .Some(watch)
+}
+
+/// Espera la respuesta que falte, pregunta una vez más y arma el informe.
+priv fn end_watch(mut c: Crew) -> Option<ProcessReport> needs { std.sys.Clock, std.sys.Process } {
+    let .Some(watch) = c.watch else { return .None }
+    if watch.asking {
+        let child = std.mem.replace(mut c.asking, .None) ?? { return .None }
+        watch.answered(answer_of(move child), now_ms())
+    }
+    watch.asked(now_ms())
+    watch.answered(sample_process(watch.pid), now_ms())
+    .Some(watch.report())
+}
+
+/// `until` se mira 10 veces por segundo: `true` termina antes.
+pub fn run_bots(o: RunOptions, until: Vec<Bot> -> bool) -> Report needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Process } fails { RunError } {
+    let .Some(address) = parse_ws_url(o.url) else { fail RunError { message: "No entiendo la dirección «${o.url}»" } }
+    let .Some(place) = resolve(address) else { fail RunError { message: "No encuentro «${address.host}»" } }
+    let count = o.modes.len()
+    let c = Crew {
+        address, place, bots: [], brains: [], links: [], mates: Vec.filled(count, Mate {}), world: Field.new(count),
+        poller: std.sys.Poll.open() ?? { fail RunError { message: "El sistema no deja esperar a la red" } },
+    }
+    let result: Result<Report, RunError> = try play(mut c, o, until)
+    for i in 0..c.bots.len() {
+        c.bots[i].leave(now_ms())
+        flush(mut c, i)
+        cut(mut c, i, 1000)
+    }
+    std.sys.Poll.close(mut c.poller) ?? ()
+    let Crew { asking, address: _, place: _, bots: _, brains: _, links: _, mates: _, world: _, k: _, poller: _, ready: _, watch: _ } = move c
+    if move asking is .Some(child) { std.sys.IoChild.abort(move child) }
+    result?
+}
+
+priv fn play(mut c: Crew, o: RunOptions, until: Vec<Bot> -> bool) -> Report needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Process } fails { RunError } {
+    let count = o.modes.len()
+    // El mundo se calcula antes de conectar: con los bots adentro frenaría a todos.
+    if read_info(o.url) is .Some(info) && info.seed is .Some(seed) && info.size is .Some(size) { c.world.prepare(seed.to_u32(), size.to_u32()) }
+    if o.pid is .Some(pid) {
+        let watch = ProcessWatch.new(pid, WATCH_EVERY_MS)
+        watch.asked(now_ms())
+        watch.answered(sample_process(pid), now_ms())
+        c.watch = .Some(watch)
+    }
+    for i in 0..count {
+        let token = if i < o.tokens.len() { o.tokens[i].clone() } else { std.sys.Random.bytes(32) ?? { fail RunError { message: "El sistema no da números al azar" } } }
+        c.bots.push(Bot.new("Bot ${i + 1}", o.modes[i], token, o.password, o.seed.wrapping_mul(7919).wrapping_add(i.to_u32())))
+        c.brains.push(Brain.new())
+        c.links.push(Link {})
+    }
+    for i in 0..count {
+        connect(mut c, i)
+        let next = now_ms() + JOIN_EVERY_MS
+        while now_ms() < next { turn(mut c, next)? }
+    }
+    let end = now_ms() + o.seconds * 1000.0
+    let next_look = now_ms()
+    loop {
+        let now = now_ms()
+        if now >= end { break }
+        if now >= next_look {
+            if until(c.bots) { break }
+            next_look = now + UNTIL_EVERY_MS
+        }
+        turn(mut c, if next_look < end { next_look } else { end })?
+    }
+    let now = now_ms()
+    let bots = [report_of(b, now) for b in c.bots]
+    let process = end_watch(mut c)
+    let server = read_info(o.url)
+    Report { url: o.url.clone(), seconds: round_to((now - end) / 1000.0 + o.seconds, 1), total: total_of(c.bots, bots), bots, server, process }
+}

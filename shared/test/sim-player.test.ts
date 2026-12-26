@@ -37,18 +37,40 @@ describe('velocidad en 100 m', () => {
     ['para atrás no se corre', Back | Run, 31.25],
     ['apuntando no se corre', Forward | Run | Aim, 31.25],
     ['agachado no se corre', Forward | Run | Crouch, 62.5],
-    ['saltando sin parar no va más rápido', Forward | Run | Jump, 17.24],
   ])('%s', (_name, buttons, seconds) => {
     expect(Math.abs(secondsFor100m(buttons) - seconds)).toBeLessThan(0.06)
   })
 
-  test('arranca y frena en menos de un cuarto de segundo', () => {
+  // Antes empataba con correr (17,24 s): ahora cada caída se come parte del envión.
+  test('saltar sin parar es más lento que correr', () => {
+    const seconds = secondsFor100m(Forward | Run | Jump)
+    expect(seconds).toBeGreaterThan(17.3)
+    expect(seconds).toBeLessThan(21)
+  })
+
+  // Antes llegaba a 5,8 m/s y frenaba en 7 pasos: el cuerpo no pesaba.
+  test('camina en 0,2 s, corre en 0,7 s y frena de correr en 1,2 m', () => {
     const world = makeWorld()
     const s = standing(world, 0, 0)
+    walk(world, s, Forward | Run, 0, 6)
+    expect(s.vz).toBeCloseTo(-3.2, 1)
     walk(world, s, Forward | Run, 0, 7)
+    expect(s.vz).toBeGreaterThan(-5.79)
+    walk(world, s, Forward | Run, 0, 8)
     expect(s.vz).toBeCloseTo(-5.8, 3)
-    walk(world, s, 0, 0, 7)
+    const { z } = s
+    walk(world, s, 0, 0, 13)
     expect(s.vz).toBe(0)
+    expect(z - s.z).toBeGreaterThan(0.95)
+    expect(z - s.z).toBeLessThan(1.25)
+  })
+
+  test('caer de 3 m corriendo se come más de un tercio del envión', () => {
+    const world = makeWorld()
+    const s = createPlayerState(0, 3, 0)
+    s.vz = -5.8
+    walk(world, s, 0, 0, 30, () => { if (s.grounded && s.vz < -3.6) throw new Error(`cayó a ${s.vz}`) })
+    expect(s.grounded).toBe(true)
   })
 
   test('yaw 0 va a -z y girar a la izquierda, a -x', () => {
@@ -217,11 +239,13 @@ describe('terreno', () => {
     return makeWorld((_x, z) => Math.max(0, -z) * k)
   }
 
-  test('sube 45° sin perder velocidad y pegado al piso', () => {
+  // Antes subía a 5,8 m/s como si fuera llano; la cuesta de 45° ahora saca el 40 %.
+  test('sube 45° más lento que en el llano y pegado al piso', () => {
     const world = ramp(45)
     const s = standing(world, 0, -1)
     walk(world, s, Forward | Run, 0, 60, () => expect(s.grounded).toBe(true))
-    expect(s.z).toBeLessThan(-11)
+    expect(s.z).toBeLessThan(-7)
+    expect(s.z).toBeGreaterThan(-8.5)
     expect(s.y).toBeCloseTo(-s.z, 3)
   })
 

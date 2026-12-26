@@ -1,0 +1,222 @@
+/// Caminos entre los sitios de cada isla.
+namespace amon.worldgen
+
+priv const ROAD_HALF_WIDTH: f64 = 3.0
+priv const MAX_GRADE: f64 = 0.16
+
+/// La red en construcción y los datos de trabajo de cada búsqueda.
+priv struct RoadNet {
+    node_of: Vec<u32>
+    nodes: Vec<u32> = []
+    /// De a dos: los nodos de cada tramo.
+    edges: Vec<u32> = []
+    links: Vec<Vec<u32>> = []
+    cost: Vec<f64>
+    /// En qué búsqueda se llegó a cada celda.
+    stamp: Vec<u32>
+    from: Vec<u32>
+    heap: MinHeap = MinHeap {}
+    run: u32 = 0
+}
+
+priv fn road_node(mut r: RoadNet, cell: u32) -> u32 {
+    if r.node_of[cell] == NONE {
+        r.node_of[cell] = r.nodes.len().to_u32()
+        r.nodes.push(cell)
+        r.links.push([])
+    }
+    r.node_of[cell]
+}
+
+/// Busca el camino más barato de `a` a `b` y suma sus tramos a la red.
+priv fn connect_sites(mut r: RoadNet, g: Globals, ground: [f32], river_dist: [f32], a: u32, b: u32) {
+    let n = g.n.to_u64()
+    let side = n.to_i64()
+    r.run += 1
+    r.heap.items.clear()
+    let tx = (b.to_u64() % n).to_f64()
+    let tz = (b.to_u64() / n).to_f64()
+    r.cost[a] = 0.0
+    r.stamp[a] = r.run
+    r.from[a] = NONE
+    heap_push(mut r.heap, 0.0, a)
+    while heap_pop(mut r.heap) is .Some(top) {
+        if top == b { break }
+        let i = top.to_u64()
+        let ix = (i % n).to_i64()
+        let iz = (i / n).to_i64()
+        for k in 0u64..8 {
+            let x = ix + NX[k]
+            let z = iz + NZ[k]
+            if x < 1 || z < 1 || x >= side - 1 || z >= side - 1 { continue }
+            let j = (z * side + x).to_u64()
+            if ground[j].to_f64() < 1.6 || g.coast[j] < 14.0 { continue }
+            let length = ND[k] * CELL
+            let grade = (ground[j].to_f64() - ground[i].to_f64()).abs() / length
+            let steep = grade / 0.09
+            let cost = ND[k] * (1.0 + steep * steep * 4.0)
+            if river_dist[j] < 20.0 { cost += ND[k] * 5.0 }
+            if r.node_of[j] != NONE { cost *= 0.35 }
+            let total = r.cost[i] + cost
+            if r.stamp[j] == r.run && r.cost[j] <= total { continue }
+            r.stamp[j] = r.run
+            r.cost[j] = total
+            r.from[j] = top
+            let dx = x.to_f64() - tx
+            let dz = z.to_f64() - tz
+            heap_push(mut r.heap, total + (dx * dx + dz * dz).sqrt() * 0.7, j.to_u32())
+        }
+    }
+    if r.stamp[b] != r.run { return }
+    let i = b
+    while r.from[i] != NONE {
+        let back = r.from[i]
+        let p = road_node(mut r, i)
+        let q = road_node(mut r, back)
+        i = back
+        if r.links[p].contains(q) { continue }
+        r.links[p].push(q)
+        r.links[q].push(p)
+        r.edges.push(p)
+        r.edges.push(q)
+    }
+}
+
+/// Árbol mínimo (Prim) por isla, por distancia en línea recta.
+priv fn join_sites(mut r: RoadNet, g: Globals, ground: [f32], island: [u32], river_dist: [f32], sites: [f32], cell_of: [u32]) {
+    let count = cell_of.len()
+    let joined: Vec<bool> = Vec.filled(count, false)
+    for s in 0..count {
+        if joined[s] { continue }
+        joined[s] = true
+        let group: Vec<u64> = [s]
+        while true {
+            let best: f64 = 1e18
+            let a = s
+            let b = count
+            for p in group {
+                for q in 0..count {
+                    if joined[q] || island[cell_of[q]] != island[cell_of[p]] { continue }
+                    let dx = sites[p * 5].to_f64() - sites[q * 5].to_f64()
+                    let dz = sites[p * 5 + 2].to_f64() - sites[q * 5 + 2].to_f64()
+                    let d = dx * dx + dz * dz
+                    if d < best {
+                        best = d
+                        a = p
+                        b = q
+                    }
+                }
+            }
+            if b == count { break }
+            joined[b] = true
+            group.push(b)
+            connect_sites(mut r, g, ground, river_dist, cell_of[a], cell_of[b])
+        }
+    }
+}
+
+/// Une los sitios de cada isla con caminos que esquivan pendientes, agua y mar.
+priv fn build_roads(g: Globals, ground: [f32], island: [u32], river_dist: [f32], sites: [f32]) -> Vec<f32> {
+    let n = g.n.to_u64()
+    let half = (n - 1).to_f64() * CELL * 0.5
+    let count = sites.len() / 5
+    let cell_of: Vec<u32> = Vec.with_capacity(count)
+    for s in 0..count {
+        let iz = ((sites[s * 5 + 2].to_f64() + half) / CELL + 0.5).floor().to_u64()
+        let ix = ((sites[s * 5].to_f64() + half) / CELL + 0.5).floor().to_u64()
+        cell_of.push((iz * n + ix).to_u32())
+    }
+    let r = RoadNet {
+        node_of: Vec.filled(n * n, NONE),
+        cost: Vec.filled(n * n, 0.0),
+        stamp: Vec.filled(n * n, 0),
+        from: Vec.filled(n * n, 0),
+    }
+    join_sites(mut r, g, ground, island, river_dist, sites, cell_of)
+
+    // Suaviza la traza y después el perfil. Los sitios quedan fijos.
+    let total = r.nodes.len()
+    let px: Vec<f64> = Vec.with_capacity(total)
+    let pz: Vec<f64> = Vec.with_capacity(total)
+    let py: Vec<f64> = Vec.with_capacity(total)
+    let fixed: Vec<bool> = Vec.filled(total, false)
+    for cell in r.nodes {
+        px.push((cell.to_u64() % n).to_f64() * CELL - half)
+        pz.push((cell.to_u64() / n).to_f64() * CELL - half)
+    }
+    for cell in cell_of { if r.node_of[cell] != NONE { fixed[r.node_of[cell]] = true } }
+    relax(mut px, r.links, fixed, 5)
+    relax(mut pz, r.links, fixed, 5)
+    for a in 0..total {
+        let y = sample_grid(ground, n, px[a], pz[a]).max(1.8)
+        for s in 0..count {
+            let dx = px[a] - sites[s * 5].to_f64()
+            let dz = pz[a] - sites[s * 5 + 2].to_f64()
+            // Un tramo de margen: así ninguno empieza a subir o bajar adentro del sitio.
+            let reach = sites[s * 5 + 3].to_f64() + CELL * 1.5
+            if dx * dx + dz * dz < reach * reach {
+                y = sites[s * 5 + 1].to_f64()
+                fixed[a] = true
+            }
+        }
+        py.push(y)
+    }
+    relax(mut py, r.links, fixed, 6)
+    limit_grade(px, pz, mut py, r.edges, fixed)
+
+    let out: Vec<f32> = Vec.with_capacity(r.edges.len() * 4)
+    for e in 0..r.edges.len() / 2 {
+        let a = r.edges[e * 2]
+        let b = r.edges[e * 2 + 1]
+        let dx = px[a] - px[b]
+        let dz = pz[a] - pz[b]
+        if dx * dx + dz * dz < 0.01 { continue }
+        push_segment(mut out, [px[a], pz[a], py[a], ROAD_HALF_WIDTH, px[b], pz[b], py[b], ROAD_HALF_WIDTH])
+    }
+    out
+}
+
+/// Sube y baja nodos hasta que ningún tramo pase de MAX_GRADE.
+priv fn limit_grade(px: [f64], pz: [f64], mut py: [f64], edges: [u32], fixed: [bool]) {
+    for _ in 0u64..400 {
+        let moved = false
+        for e in 0..edges.len() / 2 {
+            let a = edges[e * 2]
+            let b = edges[e * 2 + 1]
+            let dx = px[a] - px[b]
+            let dz = pz[a] - pz[b]
+            let most = (dx * dx + dz * dz).sqrt() * MAX_GRADE
+            let dy = py[a] - py[b]
+            let over = dy.abs() - most
+            if over <= 0.01 || (fixed[a] && fixed[b]) { continue }
+            moved = true
+            let fix = if dy > 0.0 { over } else { -over }
+            if fixed[a] {
+                py[b] += fix
+            } else if fixed[b] {
+                py[a] -= fix
+            } else {
+                py[a] -= fix * 0.5
+                py[b] += fix * 0.5
+            }
+        }
+        if !moved { break }
+    }
+}
+
+priv fn relax(mut v: Vec<f64>, links: [Vec<u32>], fixed: [bool], passes: u64) {
+    let next: Vec<f64> = Vec.filled(v.len(), 0.0)
+    for _ in 0..passes {
+        for a in 0..v.len() {
+            let count = links[a].len()
+            if fixed[a] || count < 2 {
+                next[a] = v[a]
+                continue
+            }
+            let sum: f64 = 0.0
+            for b in links[a] { sum += v[b] }
+            next[a] = v[a] * 0.4 + (sum / count.to_f64()) * 0.6
+        }
+        std.mem.swap(mut v, mut next)
+    }
+}

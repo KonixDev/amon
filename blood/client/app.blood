@@ -1,0 +1,301 @@
+/// El programa entero: la partida, la interfaz y lo que se le pide al navegador. Las reglas de cada cosa están en `game/`
+/// y `net/`; acá se junta con el puente. Los `@export` están en `main.blood`.
+namespace amon.client
+
+/// Números de los pedidos al puente que son del cliente: el mundo usa de 1000 para arriba.
+const FIRST_WORLD_ID: u32 = 1000
+const ASK_STATUS: u32 = 1
+const ASK_HOST: u32 = 2
+const ASK_STOP: u32 = 3
+const ASK_INFO: u32 = 4
+const TIMER_NET: u32 = 1
+/// Lo que contestan `/info` y el programa de escritorio entra de sobra; más que esto no es de ellos.
+const MAX_ANSWER: u32 = 65_536
+
+pub struct App {
+    pub ui: amon.ui.Ui
+    pub game: Game = Game {}
+    secure: bool = false
+    settings: amon.gfx.Settings = amon.gfx.Settings {}
+    /// La calidad es la de `?calidad=`: no se guarda.
+    asked_quality: bool = false
+    /// Lo último que se guardó de Opciones.
+    saved_options: str = ""
+    /// El mundo cargado arrancó en Baja.
+    started_low: bool = false
+    /// Se eligió otra mano y falta decir cuál quedó.
+    hands_asked: bool = false
+    /// Efectos y ambiente que ya tiene el puente.
+    effects_level: f64 = -1.0
+    wind_level: f64 = -1.0
+    no_gl: bool = false
+    width: u32 = 0
+    height: u32 = 0
+    dpr: f64 = 1.0
+    /// Pregunta de `/info` en curso.
+    info_seq: u32 = 0
+    info_turn: u32 = 0
+    /// Para cuándo está pedido el reloj de la red.
+    armed: Option<f64> = .None
+    sound_ids: Vec<u32> = []
+    /// `/?volar=1`: uno, y entonces no hay partida. El mundo y las entidades son los de `game`.
+    pub fly: Vec<amon.world.Fly> = []
+    fly_text: amon.ui.Dom = amon.ui.Dom.new()
+    fly_said: f64 = 0.0
+    fly_clean: bool = false
+}
+
+/// El valor de `name` en `?a=1&b=2`; vacío si está sin valor, nada si no está.
+pub fn query_param(query: str, name: str) -> Option<str> {
+    let rest = if query.starts_with("?") { query[1..].clone() } else { query.clone() }
+    for part in rest.split("&") {
+        if part == name { return .Some("") }
+        let start = "$name="
+        if part.starts_with(start) { return .Some(part[start.len()..].clone()) }
+    }
+    .None
+}
+
+pub fn App.new(query: str, served: str, width: u32, height: u32, dpr: f64) -> App needs { amon.web.Host } {
+    let flags = amon.web.Host.page_flags()
+    let secure = flags & amon.web.PAGE_SECURE != 0
+    let boot = amon.ui.Boot {
+        name: stored_text(amon.ui.NAME_KEY), host: stored_text(amon.ui.HOST_KEY), served: served.clone(),
+        desktop: flags & amon.web.PAGE_DESKTOP != 0, secure,
+    }
+    let asked = query_param(query, "calidad")
+    let (options, saved) = start_options(asked)
+    let a = App {
+        ui: amon.ui.Ui.new(boot), secure, no_gl: flags & amon.web.PAGE_NO_GL != 0, width, height, dpr,
+        settings: settings_from(options), asked_quality: asked.is_some(), saved_options: saved,
+    }
+    a.ui.view.options = move options
+    a.apply_options()
+    a.game.calm = flags & amon.web.PAGE_CALM != 0
+    a.game.ui.scripted = (query_param(query, "prueba") ?? "") == "1"
+    if amon.world.Fly.wanted(query) { a.fly.push(amon.world.Fly.new(query)) }
+    a
+}
+
+/// Un cuadro.
+pub fn App.frame(mut a: App, time: f64) needs { amon.web.Gl, amon.web.Host } {
+    let now = amon.web.Host.now()
+    if !a.fly.is_empty() {
+        a.fly_frame(now)
+        return
+    }
+    if a.game.running && !a.game.entities.is_empty() && !a.game.scene.world.views.is_empty() {
+        let dt = a.game.frame(time, now)
+        a.ui.view.fps = (a.game.scene.world.views[0].stats().fps + 0.5).floor().to_u32()
+        a.game.scene.world.views[0].frame(mut a.game.entities[0], dt, now)
+        a.tell_hands(now)
+    } else if a.game.active && !a.game.ready && !a.game.entities.is_empty() && !a.game.scene.world.views.is_empty() {
+        let step = a.game.scene.world.views[0].loading(mut a.game.entities[0], now)
+        if a.game.scene.world.views[0].failure() is .Some(why) {
+            amon.web.Host.log(3, why)
+            a.game.end(.Some(.Webgl))
+            // Lo que quedó a medias no sirve: la próxima vez arranca de nuevo.
+            a.game.scene.world.views.clear()
+            a.game.entities.clear()
+            a.game.params = .None
+        } else { a.game.loaded(step.0, step.1, now) }
+    }
+    if a.game.active { a.game.expire(now) }
+    a.settle(now)
+}
+
+/// Lo que quedó pedido: mundo nuevo, red, sonido, mouse y pantalla. Al final de todo lo que pueda cambiar algo.
+pub fn App.settle(mut a: App, now: f64) needs { amon.web.Gl, amon.web.Host } {
+    if !a.fly.is_empty() { return }
+    a.ui.update(a.game.ui, now)
+    for command in a.ui.take_commands() { a.run(command, now) }
+    if a.game.load { a.load_world(now) }
+    a.flush(now)
+    if a.ui.draw(a.game.ui, now) { amon.web.Host.dom_apply(a.ui.tree()) }
+}
+
+priv fn App.load_world(mut a: App, now: f64) needs { amon.web.Gl, amon.web.Host } {
+    a.game.load = false
+    let .Some(params) = a.game.params else { return }
+    if a.no_gl {
+        a.game.end(.Some(.Webgl))
+        return
+    }
+    prepare_sounds(mut a.sound_ids)
+    a.started_low = a.settings.preset == amon.gfx.Preset.LOW
+    a.ui.view.low_world = a.started_low
+    let view = amon.world.WorldView.start(params, a.settings, now)
+    view.resize(a.width, a.height, a.dpr)
+    let entities = amon.entities.Entities.new(if a.settings.preset == amon.gfx.Preset.CUSTOM { a.settings.textures } else { a.settings.preset })
+    entities.wear(a.ui.view.options.get(amon.ui.Opt.HANDS).to_u64())
+    a.game.loading_started(move view, move entities, now)
+}
+
+/// Le pasa al puente lo de la red, los sonidos y el mouse.
+priv fn App.flush(mut a: App, now: f64) needs { amon.web.Host } {
+    for order in std.mem.replace(mut a.game.conn.out, []) {
+        match order {
+            .Open { id, url } => { amon.web.Host.socket_open(id, url) }
+            .Send { id, data } => { let _ = amon.web.Host.socket_send(id, data) }
+            .Close { id } => { amon.web.Host.socket_close(id) }
+        }
+    }
+    play_sounds(mut a.game.sounds, a.sound_ids)
+    a.apply_sound()
+    if a.game.lock is .Some(on) {
+        amon.web.Host.pointer_lock(on)
+        a.game.lock = .None
+    }
+    let .Some(at) = a.game.conn.next_wake() else { return }
+    if a.armed is .Some(armed) && armed <= at { return }
+    a.armed = .Some(at)
+    amon.web.Host.timer(TIMER_NET, std.f64.max(at - now, 0.0) + 1.0)
+}
+
+pub fn App.timer(mut a: App, id: u32, now: f64) {
+    if id != TIMER_NET { return }
+    a.armed = .None
+    if a.game.conn.update(now) is .Some(event) { a.game.net_event(event, now) }
+}
+
+priv fn App.run(mut a: App, c: amon.ui.UiCommand, now: f64) needs { amon.web.Gl, amon.web.Host } {
+    if a.game.item_command(c) || a.option_command(c) { return }
+    match c {
+        .Enter { name, host, password, own } => {
+            let _ = amon.web.Host.storage_set(amon.ui.NAME_KEY, name)
+            if !own { let _ = amon.web.Host.storage_set(amon.ui.HOST_KEY, host) }
+            let token = token_for(if own { amon.ui.OWN_GAME } else { host })
+            let seed: Vec<u8> = Vec.filled(4, 0)
+            amon.web.Host.random_bytes(mut seed)
+            let start = seed[0].to_u32() | seed[1].to_u32() << 8 | seed[2].to_u32() << 16 | seed[3].to_u32() << 24
+            a.game.enter(amon.ui.socket_url(host, a.secure), Credentials { name: name.clone(), password: password.clone(), token }, start, now)
+            a.apply_options()
+        }
+        .SetError { error } => { a.game.ui.error = error.clone() }
+        .FetchInfo { seq, url } => {
+            a.info_seq = seq
+            // Una vuelta de números: la respuesta de una pregunta vieja no se confunde con la nueva.
+            a.info_turn = (a.info_turn + 1) % (FIRST_WORLD_ID - ASK_INFO)
+            amon.web.Host.fetch(ASK_INFO + a.info_turn, url)
+        }
+        .AskStatus => { amon.web.Host.desktop(ASK_STATUS, amon.web.DESKTOP_STATUS, "") }
+        .StartHost { json } => { amon.web.Host.desktop(ASK_HOST, amon.web.DESKTOP_HOST, json) }
+        .Leave => {
+            a.game.conn.close()
+            a.game.running = false
+            if a.ui.desktop { amon.web.Host.desktop(ASK_STOP, amon.web.DESKTOP_STOP, "") } else { amon.web.Host.reload_page() }
+        }
+        .Resume => { a.game.resume() }
+        .ClosePanel => { a.game.close_panel(true) }
+        .Chat { text } => { a.game.chat(text) }
+        .SendCode { code } => { a.game.send_code(code) }
+        .AskCode { piece_id, set } => { a.game.ask_code(piece_id, set, now) }
+        .SetPiece { piece } => { a.game.set_piece(piece) }
+        .Use { piece_id, action } => { a.game.use_piece(piece_id, action, "") }
+        .Respawn => { a.game.respawn() }
+        .RespawnAt { piece_id } => { a.game.respawn_at(piece_id) }
+        _ => {}
+    }
+}
+
+/// Lo del cliente viene con un número menor que `FIRST_WORLD_ID`; lo demás es del mundo.
+pub fn App.fetched(mut a: App, id: u32, ok: bool, blob: u32, bytes: u32) needs { amon.web.Gl, amon.web.Host } {
+    if id >= FIRST_WORLD_ID {
+        for v in mut a.game.scene.world.views { if v.fetched(id, ok, blob, bytes) { return } }
+        if blob != 0 { amon.web.Host.blob_free(blob) }
+        return
+    }
+    let data: Vec<u8> = []
+    if ok && blob != 0 && bytes <= MAX_ANSWER {
+        data = Vec.filled(bytes.to_u64(), 0)
+        amon.web.Host.blob_read(blob, 0, mut data)
+    }
+    if blob != 0 { amon.web.Host.blob_free(blob) }
+    if id == ASK_STATUS { a.ui.status_arrived(data) }
+    else if id == ASK_HOST { a.ui.host_arrived(data) }
+    else if id == ASK_STOP { amon.web.Host.reload_page() }
+    else if id == ASK_INFO + a.info_turn { a.ui.info_arrived(a.info_seq, ok, data) }
+}
+
+pub fn App.image(mut a: App, id: u32, image: u32, width: u32, height: u32) needs { amon.web.Gl, amon.web.Host } {
+    for v in mut a.game.scene.world.views { if v.image(id, image, width, height) { return } }
+    if image != 0 { amon.web.Host.image_free(image) }
+}
+
+pub fn App.worker_message(mut a: App, worker: u32, data: [u8], blob: u32) needs { amon.web.Gl, amon.web.Host } {
+    if a.game.scene.world.views.is_empty() {
+        if blob != 0 { amon.web.Host.blob_free(blob) }
+        return
+    }
+    a.game.scene.world.views[0].worker_message(worker, data, blob)
+}
+
+pub fn App.resize(mut a: App, width: u32, height: u32, dpr: f64) needs { amon.web.Gl } {
+    a.width = width
+    a.height = height
+    a.dpr = dpr
+    for v in mut a.game.scene.world.views { v.resize(width, height, dpr) }
+}
+
+pub fn App.key(mut a: App, code: str, down: bool, repeat: bool, now: f64) {
+    if !a.fly.is_empty() {
+        a.fly[0].key(code, down)
+        return
+    }
+    let action: Option<Action> = .None
+    if down {
+        if a.ui.key(a.game.ui, code, repeat) { return }
+        if !a.game.active { return }
+        action = a.game.controls.key_down(code, repeat)
+    } else { action = a.game.controls.key_up(code) }
+    if action is .Some(found) { a.game.act(found, now) }
+}
+
+/// Con el mouse tomado.
+pub fn App.pointer_move(mut a: App, dx: f64, dy: f64) { if a.fly.is_empty() { a.game.controls.turn(dx, dy) } else { a.fly[0].pointer(dx, dy) } }
+
+pub fn App.blur(mut a: App) {
+    a.game.controls.release()
+    for f in mut a.fly { f.blur() }
+}
+
+pub fn App.pointer_button(mut a: App, button: u32, down: bool) needs { amon.web.Host } {
+    if !a.fly.is_empty() {
+        if down && a.fly[0].metres <= 0.0 { amon.web.Host.pointer_lock(true) }
+        return
+    }
+    if down && !a.game.ui.locked {
+        // El primer clic toma el mouse: no pega.
+        if a.game.running && a.game.ui.panel == .None && !a.game.dead { a.game.resume() }
+        return
+    }
+    a.game.controls.button(button, down)
+}
+
+pub fn App.wheel(mut a: App, dy: f64, now: f64) {
+    if !a.game.ui.locked { return }
+    if a.game.controls.wheel(dy, now) is .Some(action) { a.game.act(action, now) }
+}
+
+pub fn App.lock_changed(mut a: App, on: bool) {
+    a.game.controls.release()
+    a.game.ui.locked = on
+}
+
+/// `window.__amon`: el JSON, o vacío si no hay nada que contestar.
+pub fn App.query(mut a: App, name: str, args: [u8], now: f64) -> str {
+    if !a.fly.is_empty() { return a.fly_query(name, query_args(args)) }
+    if !a.game.active { return "" }
+    match name {
+        "stats" => a.game.stats_json()
+        "net" => a.game.net_json()
+        "marks" => a.game.marks_json()
+        "player" => a.game.player_json()
+        "state" => a.game.state_json(now)
+        "props" => a.game.props_json(query_args(args).number(0))
+        _ => {
+            let _ = a.game.command(name, query_args(args), now)
+            ""
+        }
+    }
+}

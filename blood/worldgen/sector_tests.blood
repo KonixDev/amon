@@ -1,0 +1,125 @@
+/// Los casos de `sectores` de `shared/test/worldgen.test.ts`.
+namespace amon.worldgen
+
+/// Alturas y materiales de los 65 vértices de un borde.
+priv fn edge_bits(s: Sector, first: u64, step: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for k in 0..SIDE {
+        let v = first + k * step
+        out.push(s.heights[v].to_bits())
+        for c in 0u64..8 { out.push(s.materials[material_at(v, c)].to_u32()) }
+    }
+    out
+}
+
+test "los bordes vecinos coinciden bit a bit, alturas y materiales" {
+    for n in 0u64..4 {
+        let w = test_world_of(TEST_SEEDS[n])
+        for i in 0u32..12 {
+            let sx = 8 + (i * 7) % 46
+            let sz = 8 + (i * 13) % 46
+            let a = generate_sector(w, sx, sz)
+            let right = generate_sector(w, sx + 1, sz)
+            let down = generate_sector(w, sx, sz + 1)
+            assert edge_bits(a, 64, SIDE) == edge_bits(right, 0, SIDE)
+            assert edge_bits(a, 64 * SIDE, 1) == edge_bits(down, 0, 1)
+        }
+    }
+}
+
+test "alturas finitas e iguales a height_at; los pesos de material suman 255" {
+    let w = test_world_of(2)
+    for i in 0u32..30 {
+        let d = sample_sector(w, i)
+        for k in 0u64..115 {
+            let v = k * 37
+            let x = (d.sx * 64).to_f64() - 2048.0 + (v % SIDE).to_f64()
+            let z = (d.sz * 64).to_f64() - 2048.0 + (v / SIDE).to_f64()
+            assert d.heights[v].is_finite()
+            assert d.heights[v] == height_at(w, x, z).to_f32()
+            let sum: u32 = 0
+            for c in 0u64..8 { sum += d.materials[material_at(v, c)].to_u32() }
+            assert sum == 255
+        }
+    }
+}
+
+priv fn vertex(h: [f32], x: u64, z: u64) -> f64 { h[z * SIDE + x].to_f64() }
+
+test "ground_from_heights pasa por los vértices y es plano en cada triángulo" {
+    let s = generate_sector(test_world_of(7), 32, 32)
+    let h: [f32] = s.heights
+    assert ground_from_heights(h, 10.0, 20.0) == vertex(h, 10, 20)
+    assert ground_from_heights(h, 64.0, 64.0) == vertex(h, 64, 64)
+    // El centro cae sobre la diagonal (x+1, z)–(x, z+1).
+    let mid = (vertex(h, 11, 20) + vertex(h, 10, 21)) / 2.0
+    assert (ground_from_heights(h, 10.5, 20.5) - mid).abs() < 0.0000005
+    let third = (vertex(h, 10, 20) + vertex(h, 11, 20) + vertex(h, 10, 21)) / 3.0
+    assert (ground_from_heights(h, 10.0 + 1.0 / 3.0, 20.0 + 1.0 / 3.0) - third).abs() < 0.000005
+}
+
+priv struct PropCount {
+    trees: u64 = 0
+    kinds: Set<u8> = Set.new()
+}
+
+priv fn check_tree(w: World, sites: [Site], x: f64, z: f64) {
+    assert water_level_at(w, x, z).is_none()
+    for s in sites { assert (s.x - x).hypot(s.z - z) > s.radius }
+    let roads: [f32] = w.globals.roads
+    for k in 0..roads.len() / 8 {
+        let o = k * 8
+        let ax = roads[o].to_f64()
+        let az = roads[o + 1].to_f64()
+        if (ax - x).abs() > 40.0 || (az - z).abs() > 40.0 { continue }
+        let dx = roads[o + 4].to_f64() - ax
+        let dz = roads[o + 5].to_f64() - az
+        let t = clamp(((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz), 0.0, 1.0)
+        assert (x - ax - dx * t).hypot(z - az - dz * t) > roads[o + 3].to_f64()
+    }
+    let gx = height_at(w, x + 1.0, z) - height_at(w, x - 1.0, z)
+    let gz = height_at(w, x, z + 1.0) - height_at(w, x, z - 1.0)
+    assert gx.hypot(gz) / 2.0 < 1.2
+}
+
+priv fn check_props(w: World, sites: [Site], d: Sector, mut count: PropCount) {
+    let p: view Props = d.props
+    let x0 = (d.sx * 64).to_f64() - 2048.0
+    let z0 = (d.sz * 64).to_f64() - 2048.0
+    let total = p.kind.len()
+    assert total <= 1024
+    assert p.x.len() == total && p.y.len() == total && p.z.len() == total
+    assert p.yaw.len() == total && p.scale.len() == total
+    let nodes: Vec<u64> = []
+    for i in 0..total {
+        let kind = p.kind[i]
+        count.kinds.insert(kind)
+        let x = p.x[i].to_f64()
+        let z = p.z[i].to_f64()
+        let lx = x - x0
+        let lz = z - z0
+        assert lx >= 0.0 && lx <= 64.0 && lz >= 0.0 && lz <= 64.0
+        assert (ground_from_heights(d.heights, lx, lz) - p.y[i].to_f64()).abs() < 0.01
+        if kind >= PropKind.STONE_NODE && kind <= PropKind.SULFUR_NODE { nodes.push(i) }
+        if kind > PropKind.DEAD_TREE { continue }
+        count.trees += 1
+        check_tree(w, sites, x, z)
+    }
+    for a in nodes {
+        for b in nodes {
+            if a >= b { continue }
+            assert (p.x[a].to_f64() - p.x[b].to_f64()).hypot(p.z[a].to_f64() - p.z[b].to_f64()) > 11.9
+        }
+    }
+}
+
+test "objetos: apoyados, dentro del sector y sin árboles en agua, caminos, sitios ni pendientes" {
+    let count = PropCount {}
+    for seed in TEST_SEEDS {
+        let w = test_world_of(seed)
+        let sites = sites_of(w)
+        for i in 0u32..60 { check_props(w, sites, sample_sector(w, i), mut count) }
+    }
+    assert count.trees > 5000
+    assert count.kinds.len() == PropKind.COUNT
+}

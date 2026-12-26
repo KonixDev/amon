@@ -1,0 +1,48 @@
+/// El armado de shaders, sin placa. Que además compilen lo revisa `pruebas/simulado.ts` con `glslangValidator`.
+namespace amon.gfx
+
+priv fn full() -> Material {
+    Material { name: "todo", map: 1, normal_map: 1, orm_map: 1, has_ao: true, emissive_map: 1, alpha_test: 0.5, alpha_to_coverage: true, vertex_colors: true, side: .Double, sky_fog: true }
+}
+
+test "todas las combinaciones se arman enteras" {
+    for kind in [ShaderKind.Standard, .Basic, .Sprite, .Points] {
+        for bits in 0u32..32 {
+            let m = full()
+            m.kind = kind
+            let s = material_source(m, bits, true)?
+            assert s.vertex.starts_with("#version 300 es\n") && s.fragment.starts_with("#version 300 es\n")
+            assert !s.vertex.contains("#include") && !s.fragment.contains("#include")
+            assert s.vertex.contains("void main()") && s.fragment.contains("void main()")
+            assert s.fragment.contains("#define DEPTH_PASS") == ((bits & FOR_DEPTH) != 0)
+        }
+    }
+}
+
+test "los cambios de un material van a su lugar" {
+    let m = Material { name: "propio", pieces: [
+        replace_piece("map_fragment", "diffuseColor.rgb = vec3( 0.25 );"),
+        after_piece("begin_vertex", "transformed.y += 9.0;"),
+        before_piece("lights_fragment_end", "irradiance *= 0.5;"),
+    ] }
+    let s = material_source(m, 0, false)?
+    assert s.fragment.contains("vec3( 0.25 )") && !s.fragment.contains("texture2D( map, vMapUv )")
+    let base = s.vertex.find("vec3 transformed = vec3( position );")?
+    assert s.vertex.find("transformed.y += 9.0;")? > base
+    assert s.fragment.find("irradiance *= 0.5;")? < s.fragment.find("RE_IndirectDiffuse( irradiance, material")?
+    // La sombra se deforma igual, y no lleva lo de los fragmentos.
+    let shade = material_source(m, FOR_DEPTH, false)?
+    assert shade.vertex.contains("transformed.y += 9.0;") && !shade.fragment.contains("vec3( 0.25 )")
+}
+
+test "un trozo mal escrito se rechaza" {
+    let m = Material { name: "mal", pieces: [replace_piece("map_fragmento", "")] }
+    let why = try { let _ = material_source(m, 0, false)?; "" } catch { BadShader { why } => why.clone() }
+    assert why.contains("map_fragmento")
+    let raw = Material { name: "crudo", kind: .Raw, vertex: "#include <common>\nvoid main() {}", fragment: "#include <no_existe>" }
+    assert (try material_source(raw, 0, false)).is_err()
+}
+
+test "lugares de los atributos" {
+    assert attribute_location("position") == .Some(0) && attribute_location("instanceMatrix") == .Some(7) && attribute_location("nada").is_none()
+}

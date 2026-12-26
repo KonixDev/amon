@@ -1,0 +1,116 @@
+/// El cuerpo detrás de la cámara: paso, respiración, golpe al caer, retroceso y sacudida. Es solo dibujo: la puntería
+/// (`Controls.yaw` y `pitch`) no se entera, y apuntando casi todo se apaga.
+namespace amon.client
+
+/// Metros que avanza el cuerpo en dos pasos, uno con cada pie.
+priv fn stride_pair(speed: f64) -> f64 { 1.9 + speed * 0.36 }
+
+/// Un resorte con masa: `value` vuelve a cero con la rapidez de `stiff` y sin quedarse rebotando.
+@derive(Copy)
+priv struct Spring { value: f64 = 0.0, pace: f64 = 0.0 }
+
+priv fn Spring.step(mut s: Spring, stiff: f64, damp: f64, dt: f64) {
+    // En tramos cortos: con un cuadro largo no se dispara.
+    let parts = (dt / 0.008).ceil().max(1.0)
+    let h = dt / parts
+    for _ in 0..parts.to_u64() {
+        s.pace += (-stiff * s.value - damp * s.pace) * h
+        s.value += s.pace * h
+    }
+}
+
+/// Lo que la cámara necesita saber del cuerpo en este cuadro.
+@derive(Copy)
+pub struct BodyMotion {
+    pub vx: f64 = 0.0
+    pub vz: f64 = 0.0
+    pub yaw: f64 = 0.0
+    pub grounded: bool = true
+    pub swimming: bool = false
+    pub crouching: bool = false
+    pub aiming: bool = false
+    /// Con agua en los pies el paso es más corto y pesado.
+    pub wading: bool = false
+}
+
+/// Corrimiento de los ojos (derecha y arriba, en metros) y giros que se suman al dibujar.
+@derive(Copy, Eq)
+pub struct CameraPose { pub right: f64 = 0.0, pub up: f64 = 0.0, pub pitch: f64 = 0.0, pub yaw: f64 = 0.0, pub roll: f64 = 0.0 }
+
+pub struct Body {
+    /// En vueltas: un paso con cada pie son una vuelta entera.
+    pub phase: f64 = 0.0
+    amount: f64 = 0.0
+    lean: f64 = 0.0
+    push: f64 = 0.0
+    breath: f64 = 0.0
+    /// Cuánto lleva corriendo: agita la respiración un rato después de parar.
+    effort: f64 = 0.0
+    aim: f64 = 0.0
+    dip: Spring = Spring {}
+    punch: Spring = Spring {}
+    twist: Spring = Spring {}
+    /// Sacudida por golpes y explosiones, de 0 a 1,6.
+    pub shake: f64 = 0.0
+    clock: f64 = 0.0
+}
+
+priv fn toward(from: f64, to: f64, dt: f64, seconds: f64) -> f64 { from + (to - from) * (1.0 - (-dt / seconds).exp()) }
+
+/// Tocó el suelo a `speed` m/s: las rodillas ceden.
+pub fn Body.land(mut b: Body, speed: f64) {
+    let hard = ((speed - 1.5) / 12.0).max(0.0).min(1.0)
+    b.dip.pace -= 0.35 + hard * 2.6
+    b.twist.pace += hard * 0.5
+}
+/// Un disparo: sube, se tuerce apenas y vuelve.
+pub fn Body.recoil(mut b: Body, strength: f64, side: f64) {
+    b.punch.pace += strength
+    b.twist.pace += strength * 0.5 * side
+}
+pub fn Body.jolt(mut b: Body, amount: f64, top: f64) { b.shake = (b.shake + amount).min(top.max(b.shake)) }
+
+/// `calm` = la persona pidió menos movimiento: queda apenas el golpe al caer.
+pub fn Body.step(mut b: Body, m: BodyMotion, dt: f64, calm: bool) -> CameraPose {
+    let speed = (m.vx * m.vx + m.vz * m.vz).sqrt()
+    let walking = m.grounded && !m.swimming
+    b.clock = (b.clock + dt) % 3600.0
+    if walking { b.phase = (b.phase + speed * dt / stride_pair(speed) * (if m.wading { 1.15 } else { 1.0 })).fract() }
+    // En marcha entra rápido; al parar, el cuerpo termina el paso.
+    let wanted = if walking { (speed / 5.8).min(1.0) } else { 0.0 }
+    b.amount = toward(b.amount, wanted, dt, if wanted > b.amount { 0.14 } else { 0.2 })
+    b.aim = toward(b.aim, if m.aiming { 1.0 } else { 0.0 }, dt, 0.08)
+    b.effort = toward(b.effort, if speed > 4.0 { 1.0 } else { 0.0 }, dt, if speed > 4.0 { 6.0 } else { 9.0 })
+    b.breath = (b.breath + dt * (0.24 + b.effort * 0.32)).fract()
+    let (sin, cos) = m.yaw.sin_cos()
+    let side = m.vx * cos - m.vz * sin
+    let ahead = -m.vx * sin - m.vz * cos
+    let old_push = b.push
+    b.lean = toward(b.lean, if walking { side } else { side * 0.4 }, dt, 0.13)
+    b.push = toward(b.push, ahead, dt, 0.16)
+    b.dip.step(190.0, 21.0, dt)
+    b.punch.step(260.0, 24.0, dt)
+    b.twist.step(210.0, 20.0, dt)
+    b.shake *= (-dt / 0.16).exp()
+
+    let still = if calm { 0.0 } else { 1.0 }
+    let loose = still * (1.0 - b.aim * 0.88)
+    let turn = b.phase * std.f64.TAU
+    let heavy = (if m.crouching { 0.6 } else { 1.0 }) * (if m.wading { 1.35 } else { 1.0 })
+    let bob = b.amount * heavy * loose
+    // El talón apoya de golpe y el cuerpo sube despacio: la bajada es más corta que la subida.
+    let fall = (turn * 2.0 + 0.35 * (turn * 2.0).sin()).cos()
+    let air = (b.breath * std.f64.TAU).sin() * (0.0016 + b.effort * 0.004) * loose
+    // Lo que tironea al arrancar y al frenar.
+    let surge = if dt > 0.0 { ((b.push - old_push) / dt).max(-14.0).min(14.0) } else { 0.0 }
+    let t = b.clock
+    let rattle = b.shake * 0.030 * still
+    CameraPose {
+        right: turn.sin() * 0.020 * bob
+        up: -fall * 0.024 * bob + air + b.dip.value * (if calm { 0.25 } else { 1.0 })
+        pitch: fall * 0.0016 * bob - surge * 0.0005 * loose + b.dip.value * 0.10 * still + b.punch.value * still
+            + ((t * 71.0).sin() * 0.6 + (t * 43.0).sin() * 0.4) * rattle
+        yaw: ((t * 59.0).sin() * 0.6 + (t * 37.0 + 1.3).sin() * 0.4) * rattle
+        roll: -b.lean * 0.0035 * loose + turn.sin() * 0.0022 * bob + b.twist.value * 0.12 * still + (t * 47.0 + 0.7).sin() * rattle * 0.8
+    }
+}

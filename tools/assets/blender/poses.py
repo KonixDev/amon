@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bpy
 
 out, path = sys.argv[sys.argv.index("--") + 1:]
-CLIPS = ["idle", "walk", "run", "crouch_idle", "crouch_walk", "jump", "aim", "death"]
+CLIPS = ["idle", "walk", "run", "crouch_idle", "crouch_walk", "jump", "aim", "swing", "hurt", "death"]
 bpy.ops.wm.read_factory_settings(use_empty=True)
 sc = bpy.context.scene
 sc.render.fps = 24
@@ -53,8 +53,8 @@ w.node_tree.nodes["Background"].inputs[0].default_value = (0.55, 0.65, 0.78, 1)
 sc.world = w
 cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam"))
 cam.data.type = "ORTHO"
-cam.data.ortho_scale = 11.2
-cam.location = (4.75, -30, 4.2)
+cam.data.ortho_scale = 13.9
+cam.location = (6.1, -30, 4.2)
 cam.rotation_euler = (math.radians(84), 0, 0)
 sc.collection.objects.link(cam)
 sc.camera = cam

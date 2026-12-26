@@ -1,0 +1,49 @@
+/// Lo que la base del servidor le pide al juego. La base pone los sockets, el reloj, la consola y el disco; el
+/// juego recibe eventos con la hora y deja lo que quiere mandar en `Outbox`. Todo corre en un hilo, de a una
+/// llamada por vez. Las horas son ms de un reloj que no retrocede, siempre el mismo.
+///
+///     Game.new(config, move world, move saved, now_ms) -> Game
+///     Game.handle(mut g, event, now_ms, mut out)            llegó algo de la red
+///     Game.ms_until_next_step(g, now_ms) -> f64             0 = ya toca
+///     Game.step(mut g, now_ms, backlog, mut out)            los pasos que correspondan hasta `now_ms`
+///     Game.command(mut g, line, mut out) -> str             orden de la consola; `stop` y `save` las hace la base
+///     Game.requests(mut g) -> Requests                      lo que le pide a la base; se lo consulta después de cada
+///                                                           llamada de las de arriba, y queda vacío
+///     Game.changes(mut g) -> Changes                        lo que hay que guardar ahora
+///     Game.saved(mut g, ok, mut out)                        cómo salió: con `false`, lo sucio sigue sucio
+///     Game.info_json(g) -> str                              `GET /info` (ver `server_info`)
+///     Game.shutdown(mut g, mut out)                         avisa y corta a todos; después viene `changes`
+///
+/// - De una conexión llega un `Open`, cero o más `Message` y exactamente un `Closed`, también si la cortó el
+///   juego con `Outbox.close`. Entre ese corte y su `Closed` pueden quedar `Message` ya leídos: se ignoran.
+/// - Mandarle algo a una conexión que ya no está no hace nada.
+namespace amon.server
+
+/// Lo que el juego necesita que haga la base.
+pub struct Requests {
+    /// Conexiones que saludaron bien: dejan de contar para el tope de las que esperan.
+    pub greeted: Vec<u32> = []
+    /// Renglones para la consola.
+    pub log: Vec<str> = []
+    /// Expulsados, para guardar ya.
+    pub bans: Vec<Ban> = []
+    /// Toca guardar (cada 30 s, o lo pidió un administrador): la base llama a `changes`, guarda y avisa con `saved`.
+    pub save: bool = false
+}
+
+@derive(Eq)
+pub struct Ban { pub identity: str, pub name: str }
+
+/// Duración de los pasos de los últimos 30 s, en ms, y pasos que se perdieron por no llegar.
+@derive(Copy, Eq)
+pub struct StepStats { pub avg_ms: f64 = 0.0, pub p95_ms: f64 = 0.0, pub max_ms: f64 = 0.0, pub skipped: u32 = 0 }
+
+pub fn server_info(c: Config, players: u32, step: StepStats) -> str {
+    let name = std.bytes.Bytes.new()
+    std.json.push_str(mut name, c.name)
+    let quoted = name.to_str() ?? "\"\""
+    let game = "\"game\":\"${amon.config.GAME_NAME}\",\"version\":\"${amon.config.GAME_VERSION}\",\"protocol\":${amon.config.PROTOCOL_VERSION},\"worldgen\":${amon.config.WORLDGEN_VERSION}"
+    let rules = "\"players\":$players,\"maxPlayers\":${c.max_players},\"seed\":${c.seed},\"size\":${c.size},\"password\":${c.password != ""},\"pvp\":${c.pvp}"
+    let steps = "\"avgMs\":${js_number(step.avg_ms)},\"p95Ms\":${js_number(step.p95_ms)},\"maxMs\":${js_number(step.max_ms)},\"skipped\":${step.skipped}"
+    "{$game,\"name\":$quoted,$rules,\"step\":{$steps}}"
+}

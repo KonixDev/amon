@@ -1,0 +1,226 @@
+/// Campos del protocolo: cada tipo de valor sabe escribirse y leerse. Little-endian. Espejo de
+/// `shared/src/protocol/codec.ts`: los `put_*` rechazan lo que no entra y los `get_*`, lo que no se puede creer.
+namespace amon.protocol
+
+// Topes que en TypeScript van escritos en la tabla de mensajes.
+priv const TOKEN_BYTES: u64 = 32
+priv const MAX_SERVER_NAME: u64 = 64
+priv const MAX_DETAIL: u64 = 200
+priv const MAX_BLUEPRINTS: u64 = 255
+priv const MAX_SERVER_MESSAGE_BYTES: u64 = 1_048_576
+
+// Lo que ocupa cada elemento de una lista.
+priv const PLAYER_BYTES: u64 = 22
+priv const PIECE_BYTES: u64 = 29
+priv const RESOURCE_BYTES: u64 = 5
+priv const SLOT_BYTES: u64 = 5
+priv const JOB_BYTES: u64 = 10
+priv const BED_BYTES: u64 = 20
+
+/// Al escribir, un valor que no entra en su campo; al leer, un mensaje que no es válido.
+priv struct Refused {}
+
+priv fn accept(ok: bool) fails { Refused } { if !ok { fail Refused {} } }
+
+/// Cuántas unidades UTF-16 ocupa un texto: `.length` de JavaScript.
+pub fn utf16_len(s: str) -> u64 {
+    let bytes: [u8] = s
+    let units: u64 = 0
+    for b in bytes {
+        // Cuenta los bytes que empiezan un carácter; los de cuatro bytes son un par sustituto.
+        if b & 0xc0 != 0x80 { units += 1 }
+        if b >= 0xf0 { units += 1 }
+    }
+    units
+}
+
+/// `Math.round` exacto. `(x + 0.5).floor()` se equivoca con 0.49999999999999994 y arriba de 2^52.
+priv fn js_round(x: f64) -> f64 {
+    let low = x.floor()
+    if x - low >= 0.5 { low + 1.0 } else { low }
+}
+
+priv fn pitch_ok(v: f64) -> bool { v.abs() <= 1.5708 }
+priv fn day_time_ok(v: f64) -> bool { v >= 0.0 && v <= 1.0 }
+priv fn craft_count_ok(v: u8) -> bool { v >= 1 && v <= MAX_CRAFT_COUNT }
+/// Dirección unitaria: tolera el redondeo a f32 y nada más.
+priv fn unit_ok(v: Vec3) -> bool { (v.x * v.x + v.y * v.y + v.z * v.z - 1.0).abs() < 0.001 }
+priv fn world_size_ok(v: u16) -> bool {
+    for size in amon.config.WORLD_SIZES { if v == size { return true } }
+    false
+}
+
+// Escritura.
+
+priv fn put_u8_if(mut out: std.bytes.Bytes, v: u8, ok: bool) fails { Refused } {
+    accept(ok)?
+    out.push_byte(v)
+}
+
+priv fn put_bool(mut out: std.bytes.Bytes, v: bool) { out.push_byte(if v { 1 } else { 0 }) }
+
+priv fn put_f32(mut out: std.bytes.Bytes, v: f64) fails { Refused } {
+    let small = v.to_f32()
+    accept(small.is_finite())?
+    out.push_u32_le(small.to_bits())
+}
+
+priv fn put_f64(mut out: std.bytes.Bytes, v: f64) fails { Refused } {
+    accept(v.is_finite())?
+    out.push_u64_le(v.to_bits())
+}
+
+priv fn put_vec3(mut out: std.bytes.Bytes, v: Vec3) fails { Refused } {
+    put_f32(mut out, v.x)?
+    put_f32(mut out, v.y)?
+    put_f32(mut out, v.z)?
+}
+
+priv fn put_unit3(mut out: std.bytes.Bytes, v: Vec3) fails { Refused } {
+    accept(unit_ok(v))?
+    put_vec3(mut out, v)?
+}
+
+/// u16 de bytes + UTF-8. El tope cuenta unidades UTF-16.
+priv fn put_str(mut out: std.bytes.Bytes, s: str, max: u64) fails { Refused } {
+    accept(s.len() <= max * 3 && utf16_len(s) <= max)?
+    out.push_u16_le(s.len().to_u16())
+    out.push_str(s)
+}
+
+/// Cantidad de una lista; reserva de una vez los `size` bytes de cada elemento.
+priv fn put_count(mut out: std.bytes.Bytes, count: u64, max: u64, size: u64) fails { Refused } {
+    accept(count <= max)?
+    out.reserve(2 + count * size)
+    out.push_u16_le(count.to_u16())
+}
+
+/// Metros que viajan como i32 en centímetros.
+priv fn put_centimetres(mut out: std.bytes.Bytes, v: f64) fails { Refused } {
+    let cm = js_round(v * 100.0)
+    accept(cm >= -2147483648.0 && cm <= 2147483647.0)?
+    out.push_u32_le(cm.to_i32().to_u32())
+}
+
+/// Ángulo en radianes que viaja como u16: una vuelta = 65536.
+priv fn put_yaw16(mut out: std.bytes.Bytes, v: f64) fails { Refused } {
+    accept(v.is_finite())?
+    let steps = js_round(v / std.f64.TAU * 65536.0)
+    // `& 0xffff` de JavaScript. Exacto: 65536 es potencia de dos. Un infinito da NaN, que pasa a 0.
+    out.push_u16_le((steps - (steps / 65536.0).floor() * 65536.0).to_u16())
+}
+
+/// Inclinación en radianes, de -π/2 a π/2, que viaja como i16.
+priv fn put_pitch16(mut out: std.bytes.Bytes, v: f64) fails { Refused } {
+    let half = std.f64.PI / 2.0
+    accept(v.abs() <= half + 0.000001)?
+    let steps = js_round(v / half * 32767.0)
+    out.push_u16_le(steps.clamp(-32767.0, 32767.0).to_i16().to_u16())
+}
+
+// Lectura. Lo primero que no cierra corta: nada se lee ni se reserva después.
+
+priv fn get_u8(mut r: std.bytes.Reader) -> u8 fails { Refused } {
+    let .Some(v) = r.u8() else { fail Refused {} }
+    v
+}
+
+priv fn get_u16(mut r: std.bytes.Reader) -> u16 fails { Refused } {
+    let .Some(v) = r.u16_le() else { fail Refused {} }
+    v
+}
+
+priv fn get_u32(mut r: std.bytes.Reader) -> u32 fails { Refused } {
+    let .Some(v) = r.u32_le() else { fail Refused {} }
+    v
+}
+
+/// Un byte que tiene que cumplir `valid`: enumerados, casillas y topes.
+priv fn get_u8_if(mut r: std.bytes.Reader, valid: fn(u8) -> bool) -> u8 fails { Refused } {
+    let v = get_u8(mut r)?
+    accept(valid(v))?
+    v
+}
+
+/// Un byte con solo los bits de `mask`.
+priv fn get_bits8(mut r: std.bytes.Reader, mask: u8) -> u8 fails { Refused } {
+    let v = get_u8(mut r)?
+    accept(v & ~mask == 0)?
+    v
+}
+
+priv fn get_bool(mut r: std.bytes.Reader) -> bool fails { Refused } {
+    let v = get_u8(mut r)?
+    accept(v <= 1)?
+    v == 1
+}
+
+priv fn get_f32(mut r: std.bytes.Reader) -> f64 fails { Refused } {
+    let v = std.f32.from_bits(get_u32(mut r)?)
+    accept(v.is_finite())?
+    v.to_f64()
+}
+
+priv fn get_f32_if(mut r: std.bytes.Reader, valid: fn(f64) -> bool) -> f64 fails { Refused } {
+    let v = get_f32(mut r)?
+    accept(valid(v))?
+    v
+}
+
+priv fn get_f64(mut r: std.bytes.Reader) -> f64 fails { Refused } {
+    let .Some(bits) = r.u64_le() else { fail Refused {} }
+    let v = std.f64.from_bits(bits)
+    accept(v.is_finite())?
+    v
+}
+
+priv fn get_vec3(mut r: std.bytes.Reader) -> Vec3 fails { Refused } {
+    let x = get_f32(mut r)?
+    let y = get_f32(mut r)?
+    let z = get_f32(mut r)?
+    Vec3 { x, y, z }
+}
+
+priv fn get_unit3(mut r: std.bytes.Reader) -> Vec3 fails { Refused } {
+    let v = get_vec3(mut r)?
+    accept(unit_ok(v))?
+    v
+}
+
+priv fn get_bytes(mut r: std.bytes.Reader, size: u64) -> Vec<u8> fails { Refused } {
+    let .Some(bytes) = r.take(size) else { fail Refused {} }
+    let out: Vec<u8> = Vec.with_capacity(size)
+    out.push_bytes(bytes)
+    out
+}
+
+priv fn get_str(mut r: std.bytes.Reader, max: u64) -> str fails { Refused } {
+    let size = get_u16(mut r)?.to_u64()
+    accept(size <= max * 3)?
+    let .Some(bytes) = r.take(size) else { fail Refused {} }
+    let text = std.bytes.to_str(bytes) catch { std.Malformed { .. } => fail Refused {} }
+    accept(utf16_len(text) <= max)?
+    text
+}
+
+/// Cantidad de una lista de elementos de `size` bytes: además del tope, tienen que estar todos en el mensaje.
+priv fn get_count(mut r: std.bytes.Reader, max: u64, size: u64) -> u64 fails { Refused } {
+    let count = get_u16(mut r)?.to_u64()
+    accept(count <= max && count * size <= r.remaining())?
+    count
+}
+
+priv fn get_centimetres(mut r: std.bytes.Reader) -> f64 fails { Refused } {
+    get_u32(mut r)?.to_i32().to_f64() / 100.0
+}
+
+/// En [0, 2π).
+priv fn get_yaw16(mut r: std.bytes.Reader) -> f64 fails { Refused } {
+    get_u16(mut r)?.to_f64() / 65536.0 * std.f64.TAU
+}
+
+priv fn get_pitch16(mut r: std.bytes.Reader) -> f64 fails { Refused } {
+    let v = get_u16(mut r)?.to_i16()
+    accept(v != -32768)?
+    v.to_f64() / 32767.0 * (std.f64.PI / 2.0)
+}

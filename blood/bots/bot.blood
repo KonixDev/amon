@@ -1,0 +1,346 @@
+/// Un jugador sin gráficos: habla el protocolo real, predice su cuerpo con `step_player` como el cliente y sabe
+/// solo lo que el servidor le contó. Qué hacer en cada paso lo decide su comportamiento (`behaviors.blood`).
+/// Acá no hay sockets: lo que manda queda en `tx` y lo que llega entra por `receive`.
+namespace amon.bots
+
+priv const DT: f64 = 1.0 / 30.0
+pub const STEP_MS: f64 = 1000.0 / 30.0
+/// Pasos atrasados que se recuperan juntos: menos que la ráfaga de 6 que acepta el servidor.
+priv const MAX_CATCH_UP: u32 = 4
+priv const PING_EVERY_MS: f64 = 1000.0
+/// Menos que esto es el mismo lugar (igual que el cliente).
+priv const SAME_PLACE: f64 = 1e-4
+/// Aire sobre los tiempos de las armas, para que el vaivén de la red no los vuelva rechazos.
+priv const MARGIN_MS: f64 = 60.0
+priv const RESPAWN_AFTER_MS: f64 = 1500.0
+priv const HEAL_BELOW: u8 = 60
+
+@derive(Copy, Eq)
+pub enum Phase {
+    /// Todavía no se conectó.
+    Waiting
+    Connecting
+    /// Se conectó y pidió el WebSocket.
+    Greeting
+    Open
+    Closed
+}
+
+/// Lo que se hace después de moverse, desde la posición nueva.
+@derive(Copy)
+pub enum Act {
+    None
+    /// Golpe hacia un punto.
+    Swing { at: Point, pitch: f64 }
+    /// Tiro; sin balas, recarga si `reloads`.
+    Shoot { at: amon.protocol.Vec3, reloads: bool }
+    Build { request: amon.game.PlacementRequest }
+    Interact { id: u32 }
+}
+
+/// Lo que decide un comportamiento para un paso.
+@derive(Copy)
+pub struct Intent { pub buttons: u16 = 0, pub yaw: f64 = 0.0, pub pitch: f64 = 0.0, pub act: Act = .None }
+
+@derive(Copy)
+priv struct Numbered { seq: u32, input: amon.sim.PlayerInput }
+
+@derive(Copy, Eq)
+pub struct Bag { pub id: u32, pub at: Point }
+
+pub struct Bot {
+    pub name: str
+    pub mode: Mode
+    pub token: Vec<u8>
+    pub password: str
+    pub metrics: Metrics = Metrics {}
+    pub players: Vec<amon.protocol.PlayerSnapshot> = []
+    pub bags: Vec<Bag> = []
+    pub state: amon.sim.PlayerState = amon.sim.PlayerState { x: 0.0, y: 0.0, z: 0.0 }
+    pub id: u32 = 0
+    pub hp: u8 = 100
+    pub dead: bool = false
+    pub inventory: Vec<amon.protocol.InventorySlot> = amon.game.create_inventory(amon.protocol.INVENTORY_SLOTS)
+    pub selected: u8 = 0
+    /// Hora del servidor del último `Snapshot`: el instante que el bot «está viendo». Se devuelve tal cual.
+    pub seen_at: u32 = 0
+    /// Desde cuándo se puede usar lo que tiene en la mano.
+    pub ready_at: f64 = 0.0
+    pub entered_at: Option<f64> = .None
+    pub left_at: Option<f64> = .None
+    /// Por qué se cortó sin que lo pidiera; `.None` si sigue o si se fue solo.
+    pub dropped: Option<str> = .None
+    pub phase: Phase = .Waiting
+    /// Lo que falta mandar, ya en tramas.
+    pub tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv leaving: bool = false
+    priv rejected: str = ""
+    priv message: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv seq: u32 = 0
+    priv shot: u32 = 0
+    priv pending: Vec<Numbered> = []
+    /// Prediciendo. Al entrar y al reaparecer el servidor puede tardar unos pasos en generar el suelo y el
+    /// jugador espera: hasta que apoya, se sigue al servidor sin adivinar.
+    priv predicting: bool = false
+    next_step: f64 = 0.0
+    priv next_ping: f64 = 0.0
+    priv next_respawn: f64 = 0.0
+    priv next_heal: f64 = 0.0
+    priv next_select: f64 = 0.0
+    priv rng: u32
+    priv mask: u32
+}
+
+pub fn Bot.new(name: str, mode: Mode, token: [u8], password: str, seed: u32) -> Bot {
+    Bot { name: name.clone(), mode, token: token.to_vec(), password: password.clone(), rng: seed, mask: seed ^ 0x9e3779b9 }
+}
+
+pub fn Bot.online(b: Bot) -> bool { b.entered_at.is_some() && b.left_at.is_none() }
+pub fn Bot.at(b: Bot) -> Point { Point { x: b.state.x, z: b.state.z } }
+pub fn Bot.feet(b: Bot) -> amon.protocol.Vec3 { amon.protocol.Vec3 { x: b.state.x, y: b.state.y, z: b.state.z } }
+pub fn Bot.eyes(b: Bot) -> amon.protocol.Vec3 { amon.protocol.Vec3 { x: b.state.x, y: b.state.y + amon.sim.eye_height(b.state.crouching), z: b.state.z } }
+pub fn Bot.count(b: Bot, item: u8) -> u32 { amon.game.count_item(b.inventory, item) }
+/// Lo que tiene en la mano.
+pub fn Bot.held(b: Bot) -> amon.protocol.InventorySlot { amon.game.slot_at(b.inventory, b.selected) }
+
+/// 0–1, repetible con la misma semilla y con los mismos números que los bots de TypeScript.
+pub fn Bot.random(mut b: Bot) -> f64 {
+    b.rng = b.rng.wrapping_add(0x6d2b79f5)
+    let t = (b.rng ^ (b.rng >> 15)).wrapping_mul(b.rng | 1)
+    t = t ^ t.wrapping_add((t ^ (t >> 7)).wrapping_mul(t | 61));
+    (t ^ (t >> 14)).to_f64() / 4294967296.0
+}
+
+// ───────────────────────────── conexión ─────────────────────────────
+
+/// Una trama hacia el servidor.
+pub fn Bot.push(mut b: Bot, op: u8, payload: [u8]) {
+    b.mask = b.mask.wrapping_mul(1664525).wrapping_add(1013904223)
+    push_masked(mut b.tx, op, payload, b.mask)
+}
+
+priv fn send(mut b: Bot, message: amon.protocol.ClientMessage) {
+    if b.phase != .Open { return }
+    b.message.clear()
+    if !amon.protocol.encode_client(message, mut b.message) { return }
+    b.metrics.bytes_up += b.message.len()
+    if amon.protocol.ActionKind.known(b.message.byte(0)) { b.metrics.sent += 1 }
+    b.mask = b.mask.wrapping_mul(1664525).wrapping_add(1013904223)
+    push_masked(mut b.tx, Op.BINARY, b.message, b.mask)
+}
+
+/// El WebSocket quedó abierto: saluda.
+pub fn Bot.opened(mut b: Bot) {
+    b.phase = .Open
+    send(mut b, .Hello {
+        protocol: amon.config.PROTOCOL_VERSION, worldgen: amon.config.WORLDGEN_VERSION, name: b.name.clone(), token: b.token.clone(), password: b.password.clone(),
+    })
+}
+
+/// Se cortó, por el motivo que sea.
+pub fn Bot.closed(mut b: Bot, code: u16, now: f64) {
+    b.phase = .Closed
+    if b.left_at is .None { b.left_at = .Some(now) }
+    if !b.leaving && b.dropped is .None { b.dropped = .Some(if b.rejected != "" { b.rejected.clone() } else { "se cortó ($code)" }) }
+}
+
+/// Se va porque quiere: lo que pase después no cuenta como corte.
+pub fn Bot.leave(mut b: Bot, now: f64) {
+    b.leaving = true
+    if b.left_at is .None { b.left_at = .Some(now) }
+    if b.phase == .Open { b.push(Op.CLOSE, "") }
+}
+
+/// Un mensaje del servidor. El mundo ya mira como este bot. `true` = recién entró: hay que llamar a `enter`.
+pub fn Bot.receive(mut b: Bot, mut w: Field, mut k: amon.sim.Scratch, data: [u8], now: f64) -> bool {
+    b.metrics.bytes_down += data.len()
+    let .Some(message) = amon.protocol.decode_server(data) else {
+        b.metrics.unreadable += 1
+        return false
+    }
+    match message {
+        .Welcome { player_id, seed, size, pos, .. } => {
+            w.prepare(seed, size.to_u32())
+            w.forget()
+            b.id = player_id
+            b.state = amon.sim.PlayerState { x: pos.x, y: pos.y, z: pos.z }
+            // Los sectores de alrededor se generan ahora y no en medio de un paso.
+            for dx in [-64.0f64, 0.0, 64.0] { for dz in [-64.0f64, 0.0, 64.0] { let _ = w.ground(pos.x + dx, pos.z + dz) } }
+            return true
+        }
+        .Reject { code, detail } => b.rejected = "rechazado ($code): $detail"
+        .Snapshot { time, ack_seq, me, players } => {
+            b.seen_at = time
+            b.hp = me.hp
+            b.players.clear()
+            b.players.append_copy(players)
+            if b.entered_at.is_some() { reconcile(mut b, mut w, mut k, me, ack_seq, now) }
+        }
+        .EntityEnter { id, kind, pos, .. } => {
+            if kind != amon.protocol.EntityKind.BAG { return false }
+            b.metrics.bags_seen += 1
+            let at = Point { x: pos.x, z: pos.z }
+            for i in 0..b.bags.len() { if b.bags[i].id == id { b.bags[i].at = at; return false } }
+            b.bags.push(Bag { id, at })
+        }
+        .EntityLeave { id } => b.bags.retain { bag => bag.id != id }
+        .BuildAdd { pieces } => { for p in pieces { w.add_piece(p) } }
+        .BuildRemove { id } => w.remove_piece(id)
+        .ResourceState { resources } => { for r in resources { w.set_resource(r.resource_id, r.hp) } }
+        .Inventory { slots, selected } => {
+            b.inventory.clear()
+            b.inventory.append_copy(slots)
+            b.selected = selected
+        }
+        .Gathered { item, count } => if item == amon.protocol.ItemId.WOOD { b.metrics.wood += count.to_u64() }
+        .HitConfirm { killed, .. } => if killed { b.metrics.kills += 1 }
+        .Death { .. } => b.metrics.deaths += 1
+        .ActionResult { action, code } => add_answers(mut b.metrics.answers, action, code, 1)
+        .Pong { client_time, .. } => if now >= client_time { b.metrics.rtts.push(now - client_time) }
+        _ => {}
+    }
+    false
+}
+
+/// Ya está adentro: desde `now` da sus pasos.
+pub fn Bot.enter(mut b: Bot, now: f64) {
+    b.entered_at = .Some(now)
+    b.next_step = now
+    b.next_ping = now + b.random() * PING_EVERY_MS
+}
+
+// ───────────────────────────── cuerpo ─────────────────────────────
+
+priv fn reconcile(mut b: Bot, mut w: Field, mut k: amon.sim.Scratch, me: amon.protocol.SelfState, ack_seq: u32, now: f64) {
+    let was_dead = b.dead
+    b.dead = (me.flags & amon.protocol.PlayerFlag.DEAD) != 0
+    if b.dead && !was_dead { b.next_respawn = now + RESPAWN_AFTER_MS }
+    if was_dead && !b.dead {
+        b.metrics.respawns += 1
+        b.ready_at = now + 1000.0
+    }
+    let kept: u64 = 0
+    for i in 0..b.pending.len() {
+        if b.pending[i].seq > ack_seq {
+            b.pending[kept] = b.pending[i]
+            kept += 1
+        }
+    }
+    b.pending.truncate(kept)
+    let x = b.state.x
+    let y = b.state.y
+    let z = b.state.z
+    amon.sim.restore_player(mut b.state, me)
+    let settled = (me.flags & (amon.protocol.PlayerFlag.GROUNDED | amon.protocol.PlayerFlag.IN_WATER)) != 0
+    if b.dead || was_dead || !(b.predicting || settled) {
+        b.predicting = false
+        return
+    }
+    for i in 0..b.pending.len() { amon.sim.step_player(mut b.state, b.pending[i].input, DT, mut w, mut k) }
+    let dx = b.state.x - x
+    let dy = b.state.y - y
+    let dz = b.state.z - z
+    let error = (dx * dx + dy * dy + dz * dz).sqrt()
+    if b.predicting && error >= SAME_PLACE {
+        b.metrics.corrections += 1
+        if error > b.metrics.worst_correction { b.metrics.worst_correction = error }
+    }
+    b.predicting = true
+}
+
+/// Da los pasos que tocan. `mates` = los demás bots del proceso.
+pub fn Bot.run(mut b: Bot, mut brain: Brain, mut w: Field, mut k: amon.sim.Scratch, mates: Vec<Mate>, now: f64) {
+    let done: u32 = 0
+    while done < MAX_CATCH_UP && b.next_step <= now {
+        step(mut b, mut brain, mut w, mut k, mates, now)
+        b.next_step += STEP_MS
+        done += 1
+    }
+    if b.next_step <= now {
+        let late = ((now - b.next_step) / STEP_MS).floor().to_u64() + 1
+        b.metrics.late_steps += late
+        b.next_step += late.to_f64() * STEP_MS
+    }
+}
+
+priv fn step(mut b: Bot, mut brain: Brain, mut w: Field, mut k: amon.sim.Scratch, mates: Vec<Mate>, now: f64) {
+    if now >= b.next_ping {
+        b.next_ping = now + PING_EVERY_MS
+        send(mut b, .Ping(now))
+    }
+    let playing = b.predicting && !b.dead
+    let intent = if playing { think(mut brain, mut b, mut w, mut k, mates, now) } else { Intent {} }
+    let input = amon.sim.PlayerInput { buttons: intent.buttons, yaw: intent.yaw.to_f32().to_f64(), pitch: intent.pitch.to_f32().to_f64() }
+    b.seq = b.seq.wrapping_add(1)
+    b.pending.push(Numbered { seq: b.seq, input })
+    send(mut b, .Input { seq: b.seq, buttons: input.buttons, yaw: input.yaw, pitch: input.pitch })
+    if playing {
+        let from = b.at()
+        amon.sim.step_player(mut b.state, input, DT, mut w, mut k)
+        b.metrics.walked += flat(b.at(), from)
+        match intent.act {
+            .None => {}
+            .Swing { at, pitch } => swing(mut b, yaw_to(b.at(), at), pitch, now)
+            .Shoot { at, reloads } => if b.held().extra > 0 { fire_at(mut b, at, now) } else if reloads { reload(mut b, now) }
+            .Build(r) => send(mut b, .Build { piece: r.piece, target_id: r.target_id, socket: r.socket, pos: r.pos, yaw: r.yaw })
+            .Interact(id) => send(mut b, .Interact(id))
+        }
+        heal(mut b, now)
+    } else if b.dead && now >= b.next_respawn {
+        b.next_respawn = now + 1000.0
+        send(mut b, .Respawn)
+    }
+}
+
+// ───────────────────────────── acciones ─────────────────────────────
+
+/// Casilla con `item` entre las primeras `end`.
+priv fn slot_with(b: Bot, item: u8, end: u8) -> Option<u8> {
+    for i in 0..end { if amon.game.slot_at(b.inventory, i).item == item { return .Some(i) } }
+    .None
+}
+
+/// Pide tener `item` en la mano. `true` cuando ya se puede usar.
+pub fn Bot.equip(mut b: Bot, item: u8, now: f64) -> bool {
+    if b.held().item == item { return now >= b.ready_at }
+    if slot_with(b, item, amon.game.BELT_SLOTS) is .Some(slot) && now >= b.next_select {
+        b.next_select = now + 500.0
+        let deploy = if amon.game.weapon_of(item) is .Some(def) { def.deploy_ms } else { 0.0 }
+        let ready = now + deploy + MARGIN_MS
+        if ready > b.ready_at { b.ready_at = ready }
+        send(mut b, .SelectSlot(slot))
+    }
+    false
+}
+
+priv fn busy(mut b: Bot, ms: f64, now: f64) { b.ready_at = now + ms + MARGIN_MS }
+
+priv fn swing(mut b: Bot, yaw: f64, pitch: f64, now: f64) {
+    busy(mut b, if amon.game.weapon_of(b.held().item) is .Some(def) { def.interval_ms } else { 0.0 }, now)
+    send(mut b, .Swing { yaw, pitch, time: b.seen_at })
+}
+
+priv fn fire_at(mut b: Bot, at: amon.protocol.Vec3, now: f64) {
+    let origin = b.eyes()
+    let dx = at.x - origin.x
+    let dy = at.y - origin.y
+    let dz = at.z - origin.z
+    let length = (dx * dx + dy * dy + dz * dz).sqrt()
+    let .Some(def) = amon.game.ranged_of(b.held().item) else { return }
+    if !(length > 0.0) { return }
+    busy(mut b, def.interval_ms + (if def.auto_reload { def.reload_ms } else { 0.0 }), now)
+    b.shot += 1
+    send(mut b, .Fire { shot_id: b.shot, origin, dir: amon.protocol.Vec3 { x: dx / length, y: dy / length, z: dz / length }, time: b.seen_at })
+}
+
+priv fn reload(mut b: Bot, now: f64) {
+    busy(mut b, if amon.game.ranged_of(b.held().item) is .Some(def) { def.reload_ms } else { 0.0 }, now)
+    send(mut b, .Reload)
+}
+
+priv fn heal(mut b: Bot, now: f64) {
+    if b.hp >= HEAL_BELOW || now < b.next_heal { return }
+    let .Some(slot) = slot_with(b, amon.protocol.ItemId.BANDAGE, amon.protocol.INVENTORY_SLOTS.to_u8()) else { return }
+    b.next_heal = now + amon.game.BANDAGE_USE_MS + 500.0
+    send(mut b, .UseItem(slot))
+}

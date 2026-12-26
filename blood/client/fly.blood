@@ -1,0 +1,131 @@
+/// `/?volar=1`: mirar y medir el mundo sin servidor. El vuelo es de `amon.world.Fly`; acá se le da el mundo, se escribe
+/// el cartel y se contesta `window.__amon`.
+namespace amon.client
+
+priv fn fly_loading(step: amon.world.LoadStep) -> str {
+    amon.ui.loading_text(match step {
+        .World => amon.ui.LoadStep.World
+        .Assets => amon.ui.LoadStep.Assets
+        .Terrain => amon.ui.LoadStep.Terrain
+        .Shaders => amon.ui.LoadStep.Shaders
+        .Ready => amon.ui.LoadStep.Ready
+    })
+}
+
+pub fn App.fly_frame(mut a: App, now: f64) needs { amon.web.Gl, amon.web.Host } {
+    if a.game.scene.world.views.is_empty() && !a.no_gl {
+        let view = amon.world.WorldView.start(a.fly[0].params, amon.gfx.settings_of(a.fly[0].quality), now)
+        view.resize(a.width, a.height, a.dpr)
+        a.game.scene.world.views.push(move view)
+        a.game.entities.push(amon.entities.Entities.new(a.fly[0].quality))
+    }
+    let flying = false
+    if !a.no_gl { flying = a.fly[0].frame(mut a.game.scene.world.views[0], mut a.game.entities[0], now) }
+    if flying { a.game.hear_falls() }
+    // Con `limpio` se borra el cartel de la carga, una vez.
+    if a.fly[0].clean && flying && a.fly_clean { return }
+    let text = if a.no_gl || a.fly[0].failed { amon.ui.FlyText.FAILED } else { fly_loading(a.fly[0].step) }
+    if a.fly[0].clean && flying {
+        text = ""
+    } else if flying {
+        let s = a.game.scene.world.views[0].stats()
+        let f = amon.protocol.Vec3 { x: a.fly[0].x, y: a.fly[0].y, z: a.fly[0].z }
+        text = amon.ui.FlyText.hud(amon.ui.FlyStats {
+            fps: s.fps, frame_ms: s.frame_ms, upload_ms: s.upload_ms, upload_max_ms: s.upload_max_ms, calls: s.calls,
+            triangles: s.triangles.to_f64(), sectors_ready: s.sectors_ready, sectors_pending: s.sectors_pending,
+        }, f, a.fly[0].day)
+        text.push("\n")
+        text.push(amon.ui.FlyText.HELP)
+    }
+    // Cuatro veces por segundo alcanza: el cartel no puede ensuciar lo que se mide.
+    if flying && now < a.fly_said + 250.0 { return }
+    a.fly_clean = flying
+    a.fly_said = now
+    a.fly_text.begin(.Page)
+    a.fly_text.open("div", "hud")
+    for line in text.split("\n") { a.fly_text.leaf("p", "", line) }
+    a.fly_text.close()
+    if a.fly_text.finish() { amon.web.Host.dom_apply(a.fly_text.tree()) }
+}
+
+/// Las de siempre, más `run`, `settled`, `look [x, y, z, yaw, pitch]` y `time [hora]`.
+/// Agota lo que está adelante, como si lo hubiera hecho quien mira.
+priv fn App.fell_ahead(mut a: App, stone: bool) {
+    let x = a.fly[0].x
+    let z = a.fly[0].z
+    let (sin, cos) = a.fly[0].yaw.sin_cos()
+    let near: Vec<amon.nature.NearProp> = []
+    a.game.scene.world.views[0].props_near(x - 30.0, z - 30.0, x + 30.0, z + 30.0, mut near)
+    let best: Option<u32> = .None
+    let score: f64 = 1e9
+    for p in near {
+        let dx = p.x - x
+        let dz = p.z - z
+        let d = dx.hypot(dz)
+        let ahead = (-sin * dx - cos * dz) / d.max(0.01)
+        if d < 4.0 || ahead < 0.8 || (p.kind > amon.worldgen.PropKind.DEAD_TREE) != stone || p.kind == amon.worldgen.PropKind.BUSH { continue }
+        let cost = (d - 11.0).abs() + (1.0 - ahead) * 60.0
+        if cost < score {
+            score = cost
+            best = .Some(p.resource_id)
+        }
+    }
+    if best is .Some(id) {
+        let _ = a.game.scene.world.views[0].fell(id, x, z)
+        a.game.scene.world.views[0].set_resource(id, 0)
+    }
+}
+
+pub fn App.fly_query(mut a: App, name: str, args: QueryArgs) -> str {
+    if a.game.scene.world.views.is_empty() { return "" }
+    if name == "look" {
+        a.fly[0].look(args.number(0), args.number(1), args.number(2), args.number(3), args.number(4))
+        return ""
+    }
+    if name == "time" {
+        a.fly[0].set_time(args.number(0))
+        return ""
+    }
+    if name == "fell" {
+        // Para mirar cómo cae: lo más cercano a la vista, árbol (0) o piedra (1), a no más de 30 m.
+        a.fell_ahead(args.number(0) > 0.5)
+        return ""
+    }
+    if name == "hold" {
+        // Para mirar un objeto en la mano, en la cadera (0) o apuntando (1), y con cuál de las manos.
+        let item = args.number(0)
+        a.game.entities[0].set_held(if item >= 0.0 && item < 256.0 { item.to_u8() } else { 0 }, item >= 0.0)
+        a.game.entities[0].view.set_motion(0.0, true, args.number(1) > 0.5, 0.0, 0.0)
+        a.game.entities[0].wear(args.number(2).max(0.0).to_u64())
+        return ""
+    }
+    if name == "stats" { return stats_text(a.game.scene.world.views[0].stats()) }
+    if name == "settled" { return if amon.world.settled(a.game.scene.world.views[0]) { "true" } else { "false" } }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if name == "marks" { put_marks(mut w, a.game.scene.world.views[0].stats()) }
+    if name == "player" {
+        let f = amon.protocol.Vec3 { x: a.fly[0].x, y: a.fly[0].y, z: a.fly[0].z }
+        put_vec3_at(mut w, f)
+        put_num(mut w, "yaw", a.fly[0].yaw)
+        put_num(mut w, "pitch", a.fly[0].pitch)
+        if a.game.scene.world.views[0].ground(f.x, f.z) is .Some(ground) { put_num(mut w, "ground", ground) } else { w.field_null("ground") }
+    }
+    if name == "run" {
+        let r = a.fly[0].run
+        w.field_bool("done", r.done)
+        put_num(mut w, "metres", r.metres)
+        put_num(mut w, "seconds", r.seconds)
+        put_u32(mut w, "frames", r.frames)
+        put_num(mut w, "fps", r.fps)
+        put_num(mut w, "worstMs", r.worst_ms)
+        put_u32(mut w, "over50", r.over50)
+        put_num(mut w, "p99Ms", r.p99_ms)
+        put_u32(mut w, "groundNull", r.ground_null)
+        put_num(mut w, "uploadMaxMs", r.upload_max_ms)
+        put_num(mut w, "frameMaxMs", r.frame_max_ms)
+        put_num(mut w, "heading", r.heading)
+    }
+    w.end_object()
+    w.finish()
+}

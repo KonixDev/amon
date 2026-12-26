@@ -1,0 +1,136 @@
+/// Los sitios de un mundo de verdad y la búsqueda de cajas.
+namespace amon.sites
+
+const HERE: amon.worldgen.Site = amon.worldgen.Site { kind: 1, x: 100.0, y: 12.0, z: -40.0, radius: 26.0 }
+
+test "sitios: el rumbo de la tabla es el de las piezas" {
+    for k in 0..HEADINGS {
+        let m = SiteMap {}
+        m.add(HERE, k)
+        let p = m.placed[0]
+        assert (p.yaw.sin() - p.sin).abs() < 1e-12 && (p.yaw.cos() - p.cos).abs() < 1e-12
+        assert p.yaw >= -3.15 && p.yaw <= 3.15
+        // El frente queda sobre el rumbo.
+        let (x, z) = p.point(0.0, -10.0)
+        assert (x - 100.0 - HEAD_X[k] * 10.0).abs() < 1e-9 && (z + 40.0 - HEAD_Z[k] * 10.0).abs() < 1e-9
+    }
+}
+
+test "sitios: miran a un camino que llega" {
+    let w = amon.worldgen.create_world(amon.worldgen.WorldParams { seed: 7, size: 2048 })
+    let m = SiteMap.new(w)
+    assert m.placed.len() == amon.worldgen.sites_of(w).len()
+    let roads = w.globals.roads.clone()
+    for p in m.placed {
+        // Cerca del borde, sobre el frente, pasa un camino. Al faro de esta semilla no llega ninguno (el más cercano pasa
+        // a 336 m): ahí el frente mira hacia ese camino.
+        let (x, z) = p.point(0.0, -p.radius)
+        let near = std.f64.INFINITY
+        let nearest = std.f64.INFINITY
+        let to_x: f64 = 0.0
+        let to_z: f64 = 0.0
+        for i in 0..roads.len() / 8 {
+            let ax = roads[i * 8].to_f64()
+            let az = roads[i * 8 + 1].to_f64()
+            let dx = roads[i * 8 + 4].to_f64() - ax
+            let dz = roads[i * 8 + 5].to_f64() - az
+            let t = (((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz).max(1e-9)).max(0.0).min(1.0)
+            near = near.min((x - ax - dx * t).hypot(z - az - dz * t))
+            let u = (((p.x - ax) * dx + (p.z - az) * dz) / (dx * dx + dz * dz).max(1e-9)).max(0.0).min(1.0)
+            let away = (p.x - ax - dx * u).hypot(p.z - az - dz * u)
+            if away < nearest {
+                nearest = away
+                to_x = ax + dx * u - p.x
+                to_z = az + dz * u - p.z
+            }
+        }
+        if nearest < p.radius { assert near < 8.0 } else {
+            // Hay 64 rumbos: como mucho queda a medio paso (2,8 grados).
+            assert p.kind == amon.worldgen.SiteKind.LIGHTHOUSE
+            assert ((x - p.x) * to_x + (z - p.z) * to_z) / (p.radius * nearest) > 0.9987
+        }
+    }
+}
+
+test "sitios: la búsqueda da lo mismo que mirar todas, sin repetir" {
+    let m = SiteMap {}
+    for kind in 0u8..6 { m.add(amon.worldgen.Site { kind, x: kind.to_f64() * 300.0, ..HERE }, kind.to_u64() * 9 + 2) }
+    let found: Vec<amon.sim.Collider> = []
+    let checked: u64 = 0
+    for site in 0..m.placed.len() {
+        let p = m.placed[site]
+        for i in 0u64..400 {
+            let x = p.x + (i % 20).to_f64() * 4.1 - 40.0
+            let z = p.z + (i / 20).to_f64() * 4.1 - 40.0
+            let half = 0.4 + (i % 7).to_f64() * 2.0
+            found.clear()
+            m.colliders(x - half, z - half, x + half, z + half, mut found)
+            let expected: u64 = 0
+            for s in m.solids { if s.x1 >= x - half && s.x0 <= x + half && s.z1 >= z - half && s.z0 <= z + half { expected += 1 } }
+            assert found.len() == expected
+            for c in found { assert c.id == amon.sim.FIXED_ID && c.kind == amon.sim.ColliderKind.BOX }
+            checked += expected
+        }
+    }
+    assert m.solids.is_empty() || checked > 0
+}
+
+/// Las cajas de un edificio, sin girar y con el origen en el centro.
+priv fn raw_boxes(rows: [[f64; 7]]) -> Vec<amon.sim.Collider> {
+    let out: Vec<amon.sim.Collider> = []
+    for b in rows { out.push(amon.sim.test_box(b[0], b[1], b[2], b[3], b[4], b[5], b[6], amon.sim.FIXED_ID)) }
+    out
+}
+
+/// Camina con la física del juego hacia ese punto: hasta llegar o hasta gastar los pasos.
+priv fn walk_to(mut w: amon.sim.TestWorld, mut k: amon.sim.Scratch, mut s: amon.sim.PlayerState, x: f64, z: f64, close: f64, steps: u64) -> bool {
+    for _ in 0..steps {
+        let dx = x - s.x
+        let dz = z - s.z
+        if dx.hypot(dz) < close { return true }
+        // Adelante es (−seno, −coseno).
+        amon.sim.test_walk(mut w, mut k, mut s, amon.protocol.Button.FORWARD, (-dx).atan2(-dz), 1)
+    }
+    (x - s.x).hypot(z - s.z) < close
+}
+
+test "faro: se sube por la escalera hasta el balcón y se vuelve a bajar" {
+    let w = amon.sim.test_world(amon.sim.test_flat, 0.0, raw_boxes(LIGHTHOUSE_BOXES))
+    let k = amon.sim.Scratch {}
+    let s = amon.sim.test_standing(mut w, mut k, 4.5, -4.0)
+    // Por la puerta y al pie de la escalera.
+    assert walk_to(mut w, mut k, mut s, 4.5, 2.75, 0.2, 200)
+    assert s.y > 0.15 && s.y < 0.65
+    let step = TAU / 18.0
+    for i in 0..101 {
+        let a = TAU / 9.0 + step * i.to_f64()
+        assert walk_to(mut w, mut k, mut s, 4.5 + a.sin() * 1.35, 4.0 - a.cos() * 1.35, 0.2, 40)
+    }
+    assert (s.y - 19.8).abs() < 0.02
+    // Sale al balcón y le da la vuelta.
+    for i in 0..16 {
+        let a = TAU * (240.0 + i.to_f64() * 20.0) / 360.0
+        assert walk_to(mut w, mut k, mut s, 4.5 + a.sin() * 2.72, 4.0 - a.cos() * 2.72, 0.35, 60)
+        assert (s.y - 19.8).abs() < 0.02
+    }
+    for i in 0..16 {
+        let a = TAU * (540.0 - i.to_f64() * 20.0) / 360.0
+        assert walk_to(mut w, mut k, mut s, 4.5 + a.sin() * 2.72, 4.0 - a.cos() * 2.72, 0.35, 60)
+    }
+    for i in 0..101 {
+        let a = TAU / 9.0 + step * (100 - i).to_f64()
+        assert walk_to(mut w, mut k, mut s, 4.5 + a.sin() * 1.35, 4.0 - a.cos() * 1.35, 0.2, 40)
+    }
+    assert walk_to(mut w, mut k, mut s, 4.5, 2.75, 0.2, 60)
+    assert walk_to(mut w, mut k, mut s, 4.5, -4.5, 0.2, 200)
+    assert s.y < 0.15
+}
+
+test "faro: se entra a la casa y se llega al catre, la mesa y la estufa" {
+    let w = amon.sim.test_world(amon.sim.test_flat, 0.0, raw_boxes(LIGHTHOUSE_BOXES))
+    let k = amon.sim.Scratch {}
+    let s = amon.sim.test_standing(mut w, mut k, -8.78, -1.5)
+    let route: [(f64, f64); 7] = [(-8.78, 1.0), (-8.78, 2.6), (-11.2, 3.6), (-11.4, 5.4), (-11.2, 3.6), (-8.4, 4.0), (-7.4, 4.6)]
+    for (x, z) in route { assert walk_to(mut w, mut k, mut s, x, z, 0.3, 200) }
+    assert (s.y - 0.2).abs() < 0.05
+}

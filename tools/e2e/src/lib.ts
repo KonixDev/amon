@@ -45,6 +45,9 @@ export async function eventually<T>(name: string, read: () => Promise<T>, ok: (v
 
 export const tokenOf = (n: number): Uint8Array => new Uint8Array(32).fill(n)
 
+/** `AMON_SERVIDOR=<binario>` prueba otro servidor; `AMON_CLIENT=<carpeta>`, otro cliente (lo lee el servidor). */
+const SERVER = process.env['AMON_SERVIDOR'] ? [process.env['AMON_SERVIDOR']] : [process.execPath, join(ROOT, 'server/src/main.ts')]
+
 export class TestServer {
   readonly port = 30_000 + Math.floor(Math.random() * 9_999)
   readonly dir = mkdtempSync(join(tmpdir(), 'amon-e2e-'))
@@ -55,7 +58,7 @@ export class TestServer {
   /** `env` y `dir` alcanzan para otra partida en el mismo puerto. */
   async start({ env = {}, seed = this.seed, dir = this.dir }: { env?: Record<string, string>; seed?: number; dir?: string } = {}): Promise<void> {
     const child = Bun.spawn(
-      [process.execPath, join(ROOT, 'server/src/main.ts'), '--port', String(this.port), '--seed', String(seed), '--size', String(this.size), '--data', dir],
+      [...SERVER, '--port', String(this.port), '--seed', String(seed), '--size', String(this.size), '--data', dir],
       { env: { ...process.env, AMON_NO_CLIENT: '1', AMON_KIT: 'prueba', ...env }, stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' },
     )
     this.child = child
@@ -149,7 +152,7 @@ export async function openChrome(name: string, host: string, tokenNumber: number
   const page = context.pages()[0] ?? await context.newPage()
   // Sin esto Chrome no le da el mouse a la primera pestaña de un perfil.
   await page.bringToFront()
-  page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') browserErrors.push(`${name}: ${m.text().slice(0, 300)}`) })
+  page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') browserErrors.push(`${name}: ${m.text().slice(0, 300)} ${m.location().url}`) })
   page.on('pageerror', (e) => { browserErrors.push(`${name}: ${e.stack ?? e.message}`) })
   await page.addInitScript(([key, value]) => { localStorage.setItem(key!, value!) }, [`amon.token.${host}`, String(tokenNumber).padStart(2, '0').repeat(32)])
   return page

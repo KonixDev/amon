@@ -1,0 +1,260 @@
+/// Texturas del suelo y ruido. Si un archivo falta, se reemplaza por un color liso con grano.
+namespace amon.world
+
+const LAYERS: u64 = 8
+const FALLBACK: [[f64; 3]; 8] = [
+    [84.0, 92.0, 52.0], [132.0, 120.0, 78.0], [96.0, 78.0, 58.0], [70.0, 58.0, 42.0],
+    [118.0, 114.0, 108.0], [104.0, 102.0, 98.0], [168.0, 154.0, 124.0], [226.0, 232.0, 238.0],
+]
+/// Corrección de color por capa (lineal): isla fría y húmeda. Multiplica el color medio de cada textura; al lado, el color
+/// lineal que queda. Los usa también el pasto, por `average`.
+pub const GROUND_TINT: [[f64; 3]; 8] = [
+    // pasto → 0.099 0.109 0.044
+    [0.80, 0.91, 0.88],
+    // pasto seco → 0.159 0.137 0.072
+    [0.71, 0.72, 0.61],
+    // barro oscuro → 0.087 0.072 0.055
+    [0.75, 0.72, 0.69],
+    // suelo de bosque → 0.080 0.063 0.039
+    [0.76, 0.68, 0.67],
+    // camino: barro con piedras → 0.113 0.100 0.083
+    [0.93, 0.88, 0.83],
+    // roca → 0.139 0.140 0.127
+    [0.83, 0.86, 0.87],
+    // arena: canto rodado y arena gruesa → 0.150 0.138 0.117
+    [0.97, 0.91, 0.87],
+    // nieve → 0.520 0.560 0.620
+    [0.82, 0.84, 0.88],
+]
+
+/// Los tres archivos de un material (los grandes son dos: `normal` trae también la altura); 0 archivos = va el color liso.
+priv struct GroundFiles { color: str = "", normal: str = "", orm: str = "", meters: f64 = 2.0, average: Vec<f64> = [] }
+
+/// Dos texturas para los ocho materiales: la mitad de lecturas por píxel.
+pub struct GroundTextures {
+    /// RGB color, A oclusión.
+    pub color: u32 = 0
+    /// RG normal, B rugosidad, A altura.
+    pub detail: u32 = 0
+    /// Metros que cubre una repetición, por capa.
+    pub meters: Vec<f64> = []
+    /// Color medio lineal por capa: con eso se pinta el pasto.
+    pub average: Vec<f32> = []
+    pub done: u32 = 0
+    /// De 1024 para arriba: dos imágenes por material que suben derecho a la placa, sin pasar por la memoria del programa.
+    pub large: bool = false
+    priv averages: Vec<f64> = []
+    /// Del eje del camino más cercano a cada punto (`set_roads`); hasta que llega el mundo, un punto sin caminos.
+    pub road: u32 = 0
+    /// 1 / lado del mundo.
+    pub road_scale: f64 = 0.0
+    priv size: u32
+    priv manifest: u32 = 0
+    priv asked: bool = false
+    /// Tres imágenes por material.
+    priv pictures: Vec<u32> = []
+    priv found: Vec<bool> = []
+    priv finished: Vec<bool> = []
+}
+
+pub fn GroundTextures.new(mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, size: u32, anisotropy: f64) -> GroundTextures needs { amon.web.Gl } {
+    let spec = amon.gfx.TextureSpec { width: size, height: size, layers: LAYERS.to_u32(), format: .Srgb8, mipmaps: true, repeat_x: true, repeat_y: true, anisotropy }
+    let color = r.texture(spec)
+    let detail = r.texture(amon.gfx.TextureSpec { format: .Rgba8, ..spec })
+    let road = r.texture(amon.gfx.TextureSpec { width: 1, height: 1, format: .Rg16f })
+    r.write_half(road, [amon.gfx.half(ROAD_NONE), amon.gfx.half(ROAD_NONE)])
+    GroundTextures { color, detail, road, size, large: size >= 1024, manifest: a.file("manifest.json"), average: Vec.filled(LAYERS * 3, 0.0), finished: Vec.filled(LAYERS, false) }
+}
+
+priv fn files_of(materials: std.json.Cursor, name: str, large: bool) -> GroundFiles fails { std.json.Bad } {
+    let entry = materials.field(name)?
+    if large {
+        let average: Vec<f64> = []
+        for k in 0u64..3 { average.push(entry.field("average")?.index(k)?.as_f64()?) }
+        return GroundFiles { color: entry.field("color2k")?.as_str()?, normal: entry.field("detail2k")?.as_str()?, meters: entry.field("meters")?.as_f64()?, average }
+    }
+    GroundFiles { color: entry.field("color")?.as_str()?, normal: entry.field("normal")?.as_str()?, orm: entry.field("orm")?.as_str()?, meters: entry.field("meters")?.as_f64()? }
+}
+
+/// Lo que dice `manifest.json` de cada material; lo que no esté queda vacío.
+priv fn ground_files(manifest: [u8], large: bool) -> Vec<GroundFiles> {
+    let out: Vec<GroundFiles> = []
+    for name in amon.worldgen.MATERIALS {
+        let one = try { files_of(std.json.Cursor.new(manifest).field("terrain")?.field("materials")?, name, large)? } catch { _ => GroundFiles {} }
+        if !(one.meters > 0.01) { one.meters = 2.0 }
+        out.push(move one)
+    }
+    out
+}
+
+/// ¿Ya se saben las medidas y los colores medios? Con eso se arman los materiales, antes de que lleguen las imágenes.
+pub fn GroundTextures.known(t: GroundTextures, done: bool) -> bool { done || (t.asked && t.large) }
+
+/// Arma a lo sumo una capa por llamada; `true` cuando están las ocho.
+pub fn GroundTextures.load(mut t: GroundTextures, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets) -> bool needs { amon.web.Gl, amon.web.Host } {
+    if t.done.to_u64() == LAYERS { return true }
+    if !t.asked {
+        if !a.done(t.manifest) { return false }
+        t.asked = true
+        let none: Vec<u8> = []
+        let files = if a.stage(t.manifest) == .Ready { ground_files(a.data(t.manifest).view_of(), t.large) } else { ground_files(none, t.large) }
+        for f in files {
+            t.meters.push(f.meters)
+            let layer = t.found.len()
+            t.found.push(f.color != "")
+            for k in 0u64..3 {
+                t.averages.push(if k < f.average.len() { f.average[k] } else { 0.1 })
+                t.average[layer * 3 + k] = (t.averages[layer * 3 + k] * GROUND_TINT[layer][k]).to_f32()
+            }
+            if f.color == "" { for _ in 0..3 { t.pictures.push(0) } } else {
+                // Las grandes las achica la placa al subirlas.
+                let side = if t.large { 0 } else { t.size }
+                t.pictures.push(a.picture(f.color, side))
+                t.pictures.push(a.picture(f.normal, side))
+                t.pictures.push(if t.large { 0 } else { a.picture(f.orm, t.size) })
+            }
+        }
+        return false
+    }
+    for k in 0..LAYERS {
+        if t.finished[k] { continue }
+        if t.found[k] && !(a.done(t.pictures[k * 3]) && a.done(t.pictures[k * 3 + 1]) && (t.large || a.done(t.pictures[k * 3 + 2]))) { continue }
+        if !(t.large && t.found[k] && send_layer(mut t, mut r, a, k)) { fill_layer(mut t, mut r, a, k) }
+        t.finished[k] = true
+        t.done += 1
+        if t.done.to_u64() == LAYERS {
+            r.mipmaps(t.color)
+            r.mipmaps(t.detail)
+        }
+        return false
+    }
+    false
+}
+
+/// Los píxeles de una imagen ya decodificada, y la suelta; vacío si no está o no tiene la medida.
+priv fn take_pixels(t: GroundTextures, a: amon.gfx.Assets, k: u64, which: u64) -> Vec<u8> needs { amon.web.Gl, amon.web.Host } {
+    if !t.found[k] { return [] }
+    let id = t.pictures[k * 3 + which]
+    if a.stage(id) != .Ready { return [] }
+    let p = a.picture_of(id)
+    let out: Vec<u8> = if p.width == t.size && p.height == t.size { p.pixels() } else { [] }
+    amon.web.Host.image_free(p.image)
+    out
+}
+
+/// Una capa grande, de la imagen a la placa. `false` = no están las dos.
+priv fn send_layer(mut t: GroundTextures, mut r: amon.gfx.Renderer, a: amon.gfx.Assets, k: u64) -> bool needs { amon.web.Gl, amon.web.Host } {
+    for which in 0u64..2 {
+        let id = t.pictures[k * 3 + which]
+        if a.stage(id) != .Ready { return false }
+    }
+    for which in 0u64..2 {
+        let p = a.picture_of(t.pictures[k * 3 + which])
+        r.fit_image(if which == 0 { t.color } else { t.detail }, k.to_u32(), p.image)
+        amon.web.Host.image_free(p.image)
+    }
+    for j in 0u64..3 { t.average[k * 3 + j] = (t.averages[k * 3 + j] * GROUND_TINT[k][j]).to_f32() }
+    true
+}
+
+priv fn fill_layer(mut t: GroundTextures, mut r: amon.gfx.Renderer, a: amon.gfx.Assets, k: u64) needs { amon.web.Gl, amon.web.Host } {
+    let c = take_pixels(t, a, k, 0)
+    let n = take_pixels(t, a, k, 1)
+    let o = take_pixels(t, a, k, 2)
+    let has_c = c.len() > 0
+    let has_n = n.len() > 0
+    let has_o = o.len() > 0
+    let linear: Vec<f64> = []
+    for v in 0..256 { linear.push((v.to_f64() / 255.0).pow(2.2)) }
+    let texels = t.size.to_u64() * t.size.to_u64()
+    let color = Vec.zeroed_u8(texels * 4)
+    let detail = Vec.zeroed_u8(texels * 4)
+    let sum: [f64; 3] = [0.0, 0.0, 0.0]
+    let flat = FALLBACK[k]
+    for p in 0..texels {
+        let i = p * 4
+        let grain = (((p + k * 77).to_u32().wrapping_mul(2654435761) >> 24).to_f64() - 128.0) * 0.12
+        if has_c {
+            for j in 0u64..3 {
+                color[i + j] = c[i + j]
+                sum[j] += linear[c[i + j]]
+            }
+        } else {
+            for j in 0u64..3 {
+                let v = (flat[j] + grain).max(0.0).min(255.0).to_u8()
+                color[i + j] = v
+                sum[j] += linear[v]
+            }
+        }
+        color[i + 3] = if has_o { o[i] } else { 255 }
+        detail[i] = if has_n { n[i] } else { 128 }
+        detail[i + 1] = if has_n { n[i + 1] } else { 128 }
+        detail[i + 2] = if has_o { o[i + 1] } else { 235 }
+        detail[i + 3] = if has_o { o[i + 2] } else if has_c { 128 } else { (128.0 + grain * 4.0).to_u8() }
+    }
+    for j in 0u64..3 { t.average[k * 3 + j] = (sum[j] / texels.to_f64() * GROUND_TINT[k][j]).to_f32() }
+    r.write_pixels(t.color, k.to_u32(), color)
+    r.write_pixels(t.detail, k.to_u32(), detail)
+}
+
+pub const NOISE_SIDE: u64 = 256
+
+/// Ruido que se repite sin costura: cuatro canales con distinta escala. Lo usan nubes, agua, suelo y viento.
+pub fn noise_pixels() -> Vec<u8> {
+    let texels = NOISE_SIDE * NOISE_SIDE
+    let data = Vec.zeroed_u8(texels * 4)
+    for c in 0u32..4 {
+        let sum: Vec<f32> = Vec.filled(texels, 0.0)
+        let amplitude: f64 = 1.0
+        let cells: u32 = 4 << (c & 1)
+        while cells <= 128 {
+            let n = cells.to_u64()
+            let grid: Vec<f32> = []
+            for i in 0..cells * cells {
+                let h = (i + 1).wrapping_mul(374761393) ^ (cells + c * 1013).wrapping_mul(668265263)
+                h = (h ^ (h >> 13)).wrapping_mul(1274126177)
+                grid.push(((h ^ (h >> 16)).to_f64() / 4294967296.0).to_f32())
+            }
+            let step = cells.to_f64() / NOISE_SIDE.to_f64()
+            for y in 0..NOISE_SIDE {
+                let gy = y.to_f64() * step
+                let fy = gy - gy.floor()
+                let wy = fy * fy * (3.0 - 2.0 * fy)
+                let y0 = gy.to_u64() * n
+                let y1 = ((gy.to_u64() + 1) % n) * n
+                for x in 0..NOISE_SIDE {
+                    let gx = x.to_f64() * step
+                    let ix = gx.to_u64()
+                    let fx = gx - gx.floor()
+                    let wx = fx * fx * (3.0 - 2.0 * fx)
+                    let x1 = (ix + 1) % n
+                    let a0 = grid[y0 + ix].to_f64()
+                    let b0 = grid[y1 + ix].to_f64()
+                    let a = a0 + (grid[y0 + x1].to_f64() - a0) * wx
+                    let b = b0 + (grid[y1 + x1].to_f64() - b0) * wx
+                    let at = y * NOISE_SIDE + x
+                    sum[at] = (sum[at].to_f64() + (a + (b - a) * wy) * amplitude).to_f32()
+                }
+            }
+            amplitude *= 0.55
+            cells *= 2
+        }
+        let lo: f64 = 1e30
+        let hi: f64 = -1e30
+        for v in sum {
+            lo = lo.min(v.to_f64())
+            hi = hi.max(v.to_f64())
+        }
+        for i in 0..texels { data[i * 4 + c.to_u64()] = ((sum[i].to_f64() - lo) / (hi - lo) * 255.0).to_u8() }
+    }
+    data
+}
+
+/// Crea el ruido y se lo deja a todos los shaders (`noiseMap`).
+pub fn make_noise(mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
+    let side = NOISE_SIDE.to_u32()
+    let t = r.texture(amon.gfx.TextureSpec { width: side, height: side, mipmaps: true, repeat_x: true, repeat_y: true, anisotropy: 8.0 })
+    r.write_pixels(t, 0, noise_pixels())
+    r.mipmaps(t)
+    r.set_noise(t)
+}

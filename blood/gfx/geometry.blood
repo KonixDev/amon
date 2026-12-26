@@ -1,0 +1,235 @@
+/// Geometría en CPU: formas simples, y lo que hace falta para copiar, unir o deformar la de un modelo antes de
+/// subirla (el brazo de la primera persona, los lotes de piezas).
+namespace amon.gfx
+
+/// Listas paralelas: 3 números por vértice en `position` y `normal`, 2 en `uv`, 4 en `color`. Las vacías no están.
+pub struct Geometry {
+    pub position: Vec<f32> = []
+    pub normal: Vec<f32> = []
+    pub uv: Vec<f32> = []
+    pub color: Vec<f32> = []
+    pub index: Vec<u32> = []
+}
+
+pub fn Geometry.count(g: Geometry) -> u64 { g.position.len() / 3 }
+
+/// La malla de un modelo, copiada.
+pub fn Model.geometry(m: Model, p: Primitive) -> Geometry {
+    let g = Geometry { position: m.floats(p.position), index: m.indices(p) }
+    if p.normal is .Some(a) { g.normal = m.floats(a) }
+    if p.uv is .Some(a) { g.uv = m.floats(a) }
+    if p.color is .Some(a) {
+        g.color.reserve(a.count * 4)
+        for i in 0..a.count { for k in 0..4 { g.color.push(if k < a.parts { m.number(a, i, k).to_f32() } else { 1.0 }) } }
+    }
+    g
+}
+
+/// Todos los vértices de un color.
+pub fn Geometry.tint(mut g: Geometry, color: Vec3) {
+    g.color.clear()
+    for _ in 0..g.count() {
+        g.color.push(color.x.to_f32())
+        g.color.push(color.y.to_f32())
+        g.color.push(color.z.to_f32())
+        g.color.push(1.0)
+    }
+}
+
+pub fn Geometry.transform(mut g: Geometry, m: Mat4) {
+    for i in 0..g.count() {
+        let p = m.point(vec3(g.position[i * 3].to_f64(), g.position[i * 3 + 1].to_f64(), g.position[i * 3 + 2].to_f64()))
+        g.position[i * 3] = p.x.to_f32()
+        g.position[i * 3 + 1] = p.y.to_f32()
+        g.position[i * 3 + 2] = p.z.to_f32()
+    }
+    let n = m.normal()
+    let i: u64 = 0
+    while i + 2 < g.normal.len() {
+        let x = g.normal[i].to_f64()
+        let y = g.normal[i + 1].to_f64()
+        let z = g.normal[i + 2].to_f64()
+        let v = vec3(n[0] * x + n[3] * y + n[6] * z, n[1] * x + n[4] * y + n[7] * z, n[2] * x + n[5] * y + n[8] * z).normalize()
+        g.normal[i] = v.x.to_f32()
+        g.normal[i + 1] = v.y.to_f32()
+        g.normal[i + 2] = v.z.to_f32()
+        i += 3
+    }
+}
+
+/// Suma `more` al final. Lo que una de las dos no tenga se completa: normal y uv en cero, color blanco.
+pub fn Geometry.append(mut g: Geometry, more: Geometry) {
+    let base = g.count()
+    let total = base + more.count()
+    for v in more.position { g.position.push(v) }
+    if g.normal.len() > 0 || more.normal.len() > 0 {
+        while g.normal.len() < base * 3 { g.normal.push(0.0) }
+        for v in more.normal { g.normal.push(v) }
+        while g.normal.len() < total * 3 { g.normal.push(0.0) }
+    }
+    if g.uv.len() > 0 || more.uv.len() > 0 {
+        while g.uv.len() < base * 2 { g.uv.push(0.0) }
+        for v in more.uv { g.uv.push(v) }
+        while g.uv.len() < total * 2 { g.uv.push(0.0) }
+    }
+    if g.color.len() > 0 || more.color.len() > 0 {
+        while g.color.len() < base * 4 { g.color.push(1.0) }
+        for v in more.color { g.color.push(v) }
+        while g.color.len() < total * 4 { g.color.push(1.0) }
+    }
+    for i in more.index { g.index.push(i + base.to_u32()) }
+}
+
+/// Caja y esfera, como las de Three.js: la esfera va centrada en la caja.
+pub fn Geometry.bounds(g: Geometry) -> (Box3, Sphere) {
+    if g.count() == 0 { return (Box3 { min: Vec3 {}, max: Vec3 {} }, Sphere {}) }
+    let box = Box3 {}
+    for i in 0..g.count() { box = box.expand(vec3(g.position[i * 3].to_f64(), g.position[i * 3 + 1].to_f64(), g.position[i * 3 + 2].to_f64())) }
+    let center = box.center()
+    let most: f64 = 0.0
+    for i in 0..g.count() {
+        let d = vec3(g.position[i * 3].to_f64(), g.position[i * 3 + 1].to_f64(), g.position[i * 3 + 2].to_f64()).sub(center)
+        most = most.max(d.dot(d))
+    }
+    (box, Sphere { center, radius: most.sqrt() })
+}
+
+priv fn vertex(mut g: Geometry, p: Vec3, n: Vec3, u: f64, v: f64) {
+    for x in [p.x, p.y, p.z] { g.position.push(x.to_f32()) }
+    for x in [n.x, n.y, n.z] { g.normal.push(x.to_f32()) }
+    g.uv.push(u.to_f32())
+    g.uv.push(v.to_f32())
+}
+
+/// Caja centrada en el origen, con caras planas.
+pub fn box_geometry(width: f64, height: f64, depth: f64) -> Geometry {
+    let g = Geometry {}
+    let half = vec3(width / 2.0, height / 2.0, depth / 2.0)
+    // Por cara: hacia afuera, hacia la derecha y hacia arriba.
+    let faces: [[f64; 9]; 6] = [
+        [1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0], [-1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0], [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0.0, 0.0, -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+    ]
+    for f in 0..6 {
+        let k = faces[f]
+        let n = vec3(k[0], k[1], k[2])
+        let base = g.count().to_u32()
+        for c in 0..4 {
+            let u: f64 = if c == 1 || c == 2 { 1.0 } else { 0.0 }
+            let v: f64 = if c >= 2 { 1.0 } else { 0.0 }
+            let a = u * 2.0 - 1.0
+            let b = v * 2.0 - 1.0
+            let p = vec3((n.x + k[3] * a + k[6] * b) * half.x, (n.y + k[4] * a + k[7] * b) * half.y, (n.z + k[5] * a + k[8] * b) * half.z)
+            vertex(mut g, p, n, u, v)
+        }
+        for i in [0u32, 1, 2, 0, 2, 3] { g.index.push(base + i) }
+    }
+    g
+}
+
+/// Las doce aristas de la misma caja, de a dos vértices: para `LINES`.
+pub fn box_edges(width: f64, height: f64, depth: f64) -> Geometry {
+    let g = Geometry {}
+    for i in 0u32..8 {
+        let x = if (i & 1) == 0 { -0.5 } else { 0.5 }
+        let y = if (i & 2) == 0 { -0.5 } else { 0.5 }
+        let z = if (i & 4) == 0 { -0.5 } else { 0.5 }
+        for v in [x * width, y * height, z * depth] { g.position.push(v.to_f32()) }
+        for bit in [1u32, 2, 4] {
+            if (i & bit) != 0 { continue }
+            g.index.push(i)
+            g.index.push(i | bit)
+        }
+    }
+    g
+}
+
+/// Rectángulo de lado 1 en el plano XY, centrado, mirando a +Z: el de los carteles.
+/// La fila 0 de la imagen queda arriba, como en glTF.
+pub fn quad_geometry() -> Geometry {
+    let g = Geometry {}
+    for c in 0..4 {
+        let u: f64 = if c == 1 || c == 2 { 1.0 } else { 0.0 }
+        let up: f64 = if c >= 2 { 1.0 } else { 0.0 }
+        vertex(mut g, vec3(u - 0.5, up - 0.5, 0.0), vec3(0.0, 0.0, 1.0), u, 1.0 - up)
+    }
+    g.index = [0, 1, 2, 0, 2, 3]
+    g
+}
+
+/// Esfera por meridianos y paralelos: la cúpula del cielo.
+pub fn sphere_geometry(radius: f64, around: u32, rows: u32) -> Geometry {
+    let g = Geometry {}
+    for j in 0..rows + 1 {
+        let v = j.to_f64() / rows.to_f64()
+        for i in 0..around + 1 {
+            let u = i.to_f64() / around.to_f64()
+            let ring = (v * std.f64.PI).sin()
+            let n = vec3(-(u * std.f64.TAU).cos() * ring, (v * std.f64.PI).cos(), (u * std.f64.TAU).sin() * ring)
+            vertex(mut g, n.scale(radius), n, u, 1.0 - v)
+        }
+    }
+    let side = around + 1
+    for j in 0..rows {
+        for i in 0..around {
+            let a = j * side + i + 1
+            let b = j * side + i
+            let c = (j + 1) * side + i
+            let d = (j + 1) * side + i + 1
+            if j != 0 { for k in [a, b, d] { g.index.push(k) } }
+            if j != rows - 1 { for k in [b, c, d] { g.index.push(k) } }
+        }
+    }
+    g
+}
+
+/// f64 a los bits de un número de 16 bits, como `DataUtils.toHalfFloat` (corta, no redondea).
+pub fn half(value: f64) -> u16 {
+    let bits = value.max(-65504.0).min(65504.0).to_f32().to_bits()
+    let sign = ((bits >> 16) & 0x8000).to_u16()
+    let exponent = ((bits >> 23) & 255).to_i32() - 127
+    let mantissa = bits & 0x7fffff
+    if exponent < -24 { return sign }
+    if exponent < -14 {
+        let shift = (-exponent - 1).to_u32()
+        return sign | ((mantissa | 0x800000) >> shift).to_u16()
+    }
+    sign | ((exponent + 15).to_u32() << 10).to_u16() | (mantissa >> 13).to_u16()
+}
+
+test "caja, aristas y esfera" {
+    let g = box_geometry(2.0, 4.0, 6.0)
+    let (box, sphere) = g.bounds()
+    assert box.max == vec3(1.0, 2.0, 3.0) && box.min == vec3(-1.0, -2.0, -3.0) && g.index.len() == 36
+    assert (sphere.radius - 14.0f64.sqrt()).abs() < 1e-9
+    // Cada triángulo mira para el lado de su normal.
+    for whole in [box_geometry(2.0, 4.0, 6.0), sphere_geometry(1.0, 12, 8), quad_geometry()] {
+        for t in 0..whole.index.len() / 3 {
+            let p = [Vec3 {}; 3]
+            for k in 0..3 {
+                let i = whole.index[t * 3 + k].to_u64() * 3
+                p[k] = vec3(whole.position[i].to_f64(), whole.position[i + 1].to_f64(), whole.position[i + 2].to_f64())
+            }
+            let i = whole.index[t * 3].to_u64() * 3
+            let n = vec3(whole.normal[i].to_f64(), whole.normal[i + 1].to_f64(), whole.normal[i + 2].to_f64())
+            assert p[1].sub(p[0]).cross(p[2].sub(p[0])).dot(n) > 0.0
+        }
+    }
+    assert box_edges(1.0, 1.0, 1.0).index.len() == 24
+}
+
+test "unir y mover" {
+    let g = quad_geometry()
+    let b = box_geometry(1.0, 1.0, 1.0)
+    b.tint(vec3(1.0, 0.0, 0.0))
+    b.transform(Mat4.translation(vec3(5.0, 0.0, 0.0)))
+    g.append(b)
+    assert g.count() == 28 && g.color.len() == 28 * 4 && g.color[0] == 1.0 && g.color[4 * 4 + 1] == 0.0
+    assert g.index[6] == 4 && g.bounds().0.max.x == 5.5
+}
+
+test "medios números" {
+    assert half(1.0) == 0x3c00 && half(-2.0) == 0xc000 && half(0.0) == 0 && half(65504.0) == 0x7bff && half(1e9) == 0x7bff
+    assert half(0.5) == 0x3800 && half(5.960464477539063e-8) == 1 && half(0.333251953125) == 0x3555
+}

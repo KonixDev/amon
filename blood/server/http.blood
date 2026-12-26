@@ -1,0 +1,170 @@
+/// HTTP/1.1 sin sockets: entender un pedido, encontrar su archivo y armar la respuesta. Todo lo que entra es hostil.
+namespace amon.server
+
+/// Renglón del pedido y cabeceras, con los saltos.
+pub const MAX_HEAD: u64 = 16384
+
+@derive(Eq)
+pub struct Request {
+    pub method: str
+    /// Tal cual vino, sin `?…`.
+    pub path: str
+    pub upgrade: bool = false
+    /// `Sec-WebSocket-Key`; vacía si falta o no son 16 bytes.
+    pub key: str = ""
+    /// `Sec-WebSocket-Version: 13`.
+    pub version_ok: bool = false
+    pub keep_alive: bool = true
+    /// `If-None-Match`: la versión que ya tiene el navegador.
+    pub known: str = ""
+}
+
+@derive(Eq)
+pub enum HeadResult {
+    /// Falta el final.
+    More
+    Bad
+    /// `used` = bytes del pedido.
+    Ready { request: Request, used: u64 }
+}
+
+/// Primer `\r\n\r\n` desde `from`: la posición de lo que sigue.
+priv fn head_end(data: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + 3 < data.len() {
+        if data[i + 3] == '\n' && data[i + 2] == '\r' && data[i + 1] == '\n' && data[i] == '\r' { return .Some(i + 4) }
+        i += (if data[i + 3] == '\r' || data[i + 3] == '\n' { 1 } else { 4 })
+    }
+    .None
+}
+
+/// Lee un pedido del principio de `data`. `scanned` recuerda hasta dónde ya se buscó el final, para no
+/// empezar de nuevo con cada byte que llega.
+pub fn read_head(data: [u8], mut scanned: u64) -> HeadResult {
+    let .Some(end) = head_end(data, scanned) else {
+        if data.len() > MAX_HEAD { return .Bad }
+        scanned = if data.len() > 3 { data.len() - 3 } else { 0 }
+        return .More
+    }
+    scanned = 0
+    if end > MAX_HEAD { return .Bad }
+    let text = std.bytes.to_str(data[0..end - 4]) ?? { return .Bad }
+    let lines = text.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 || first[0] == "" || !(first[2] == "HTTP/1.1" || first[2] == "HTTP/1.0") { return .Bad }
+    let request = Request { method: first[0].clone(), path: "", keep_alive: first[2] == "HTTP/1.1" }
+    let target = first[1].clone()
+    if target.starts_with("http://") {
+        let slash = target.find_from("/", 7) ?? target.len()
+        target = if slash == target.len() { "/" } else { target[slash..].clone() }
+    }
+    if !target.starts_with("/") { return .Bad }
+    let cut = target.find("?") ?? target.len()
+    request.path = target[0..cut].clone()
+    let has_host = first[2] == "HTTP/1.0"
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        let colon = line.find(":") ?? 0
+        if colon == 0 { return .Bad }
+        for j in 0..line.len() {
+            let c = line.byte(j)
+            // Ni saltos sueltos ni espacios en el nombre: es como se esconde un pedido adentro de otro.
+            if (c < 32 && c != '\t') || c == 127 || (j < colon && (c <= 32 || c >= 127)) { return .Bad }
+        }
+        let value = line[colon + 1..].trim()
+        match line[0..colon].lower() {
+            "host" => has_host = true
+            "upgrade" => request.upgrade = value.lower() == "websocket"
+            "connection" => {
+                for part in value.lower().split(",") {
+                    if part.trim() == "close" { request.keep_alive = false }
+                    if part.trim() == "keep-alive" { request.keep_alive = true }
+                }
+            }
+            "sec-websocket-key" => {
+                let raw: [u8; 18] = [0; 18]
+                if value.len() == 24 && (std.enc.base64_decode_into(value, .Standard, mut raw) ?? 0) == 16 { request.key = value }
+            }
+            "if-none-match" => request.known = value
+            "sec-websocket-version" => request.version_ok = value == "13"
+            // El cuerpo no interesa: se contesta y se corta, así no se confunde con el pedido que sigue.
+            "content-length" => if value != "0" { request.keep_alive = false }
+            "transfer-encoding" => request.keep_alive = false
+            _ => {}
+        }
+    }
+    if !has_host { return .Bad }
+    .Ready { request, used: end }
+}
+
+/// Archivo del cliente para una ruta, relativo a su carpeta; `.None` si no puede ser uno. Los enlaces
+/// simbólicos se miran aparte, al abrirlo.
+pub fn static_path(path: str) -> Option<str> {
+    let raw = std.enc.percent_decode_bytes(path) ?? { return .None }
+    let decoded = std.bytes.to_str(raw) ?? { return .None }
+    if decoded == "/" { return .Some("index.html") }
+    if !decoded.starts_with("/") || decoded.ends_with("/") { return .None }
+    // `:` es una unidad o un flujo escondido de NTFS.
+    for i in 0..decoded.len() { if decoded.byte(i) < 32 || decoded.byte(i) == '\\' || decoded.byte(i) == ':' { return .None } }
+    for part in decoded.split("/") { if part == ".." || part == "." { return .None } }
+    let rest = std.text.trim_bytes(decoded) { c => c == '/' }
+    if rest == "" { .None } else { .Some(rest) }
+}
+
+/// Los mismos tipos que contestaba Bun para lo que hay en la carpeta del cliente.
+pub fn mime_type(path: str) -> str {
+    match (std.path.extension(path) ?? "").lower() {
+        "html" => "text/html;charset=utf-8"
+        "js" | "mjs" => "text/javascript;charset=utf-8"
+        "css" => "text/css;charset=utf-8"
+        "json" | "map" => "application/json;charset=utf-8"
+        "txt" => "text/plain;charset=utf-8"
+        "wasm" => "application/wasm"
+        "glb" => "model/gltf-binary"
+        "gltf" => "model/gltf+json"
+        "webp" => "image/webp"
+        "woff2" => "font/woff2"
+        "png" => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "svg" => "image/svg+xml"
+        "ico" => "image/x-icon"
+        "ktx2" => "image/ktx2"
+        "mp3" => "audio/mpeg"
+        "ogg" => "audio/ogg"
+        "wav" => "audio/x-wav"
+        "webmanifest" => "application/manifest+json"
+        _ => "application/octet-stream"
+    }
+}
+
+/// Versión de un archivo: cambia con su fecha o su largo.
+pub fn file_tag(modified: std.time.Timestamp, length: u64) -> str { "\"${modified.ns}-$length\"" }
+
+/// ¿Lo que tiene el navegador es esa versión? `known` puede traer varias, y con `W/` adelante.
+pub fn same_tag(known: str, tag: str) -> bool {
+    for part in known.split(",") {
+        let one = part.trim()
+        if one == "*" || one == tag || one == "W/$tag" { return true }
+    }
+    false
+}
+
+/// Cabeceras de una respuesta. `extra` son renglones enteros, con su salto.
+pub fn push_head(mut out: std.bytes.Bytes, status: str, content_type: str, length: u64, extra: str, now: std.time.Timestamp, keep_alive: bool) {
+    let date = std.time.format_civil(std.time.utc(now), "%a, %d %b %Y %H:%M:%S GMT")
+    out.push_str("HTTP/1.1 $status\r\nContent-Type: $content_type\r\n${extra}Date: $date\r\nContent-Length: $length\r\n")
+    out.push_str(if keep_alive { "\r\n" } else { "Connection: close\r\n\r\n" })
+}
+
+/// 304: sin cuerpo ni largo.
+pub fn push_not_modified(mut out: std.bytes.Bytes, extra: str, now: std.time.Timestamp, keep_alive: bool) {
+    let date = std.time.format_civil(std.time.utc(now), "%a, %d %b %Y %H:%M:%S GMT")
+    out.push_str("HTTP/1.1 304 Not Modified\r\n${extra}Date: $date\r\n")
+    out.push_str(if keep_alive { "\r\n" } else { "Connection: close\r\n\r\n" })
+}
+
+/// `Sec-WebSocket-Accept` para una clave.
+pub fn accept_key(key: str) -> str {
+    let digest = std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    std.enc.base64_str(digest, .Standard)
+}

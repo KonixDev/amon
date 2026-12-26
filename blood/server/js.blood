@@ -1,0 +1,97 @@
+/// Lo que `server.json` y la partida tienen escrito como lo escribe JavaScript: así los abre también el servidor
+/// de TypeScript.
+namespace amon.server
+
+/// `.length` de JavaScript.
+pub fn js_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += (if c > 0xffff { 2 } else { 1 }) }
+    n
+}
+
+/// `String(x)`. NaN e infinitos, que JSON no tiene, salen `null` como en `JSON.stringify`.
+pub fn push_js_number(mut out: std.bytes.Bytes, x: f64) {
+    if !x.is_finite() { out.push_str("null"); return }
+    if x == 0.0 { out.push_byte('0'); return }
+    // Las cifras más cortas que vuelven a dar `x`; después se las acomoda con las reglas de ECMAScript.
+    let raw: [u8; 32] = [0; 32]
+    let len: u64 = 0
+    std.json.put_f64(mut raw, mut len, x.abs())
+    let digits: [u8; 32] = [0; 32]
+    let count: u64 = 0
+    // `point` = dónde va la coma, contando desde la primera cifra que no es cero.
+    let point: i64 = 0
+    let seen_dot = false
+    let exponent: i64 = 0
+    for i in 0..len {
+        let c = raw[i]
+        if c == '.' { seen_dot = true; continue }
+        if c == 'e' {
+            let from = i + 1
+            if raw[from] == '+' { from += 1 }
+            exponent = std.num.parse_i64_bytes(raw[from..len]) ?? 0
+            break
+        }
+        if count == 0 && c == '0' {
+            if seen_dot { point -= 1 }
+            continue
+        }
+        digits[count] = c
+        count += 1
+        if !seen_dot { point += 1 }
+    }
+    point += exponent
+    while count > 1 && digits[count - 1] == '0' { count -= 1 }
+    if x < 0.0 { out.push_byte('-') }
+    let k = count.to_i64()
+    if point >= k && point <= 21 {
+        out.push_bytes(digits[0..count])
+        for _ in 0..(point - k).to_u64() { out.push_byte('0') }
+    } else if point > 0 && point <= 21 {
+        out.push_bytes(digits[0..point.to_u64()])
+        out.push_byte('.')
+        out.push_bytes(digits[point.to_u64()..count])
+    } else if point > -6 && point <= 0 {
+        out.push_str("0.")
+        for _ in 0..(0 - point).to_u64() { out.push_byte('0') }
+        out.push_bytes(digits[0..count])
+    } else {
+        out.push_byte(digits[0])
+        if count > 1 {
+            out.push_byte('.')
+            out.push_bytes(digits[1..count])
+        }
+        out.push_str(if point > 0 { "e+" } else { "e" })
+        out.push_i64(point - 1)
+    }
+}
+
+pub fn js_number(x: f64) -> str {
+    let out = std.bytes.Bytes.new()
+    push_js_number(mut out, x)
+    out.to_str() ?? ""
+}
+
+/// `Number(texto)`; `.None` = NaN.
+pub fn js_parse_number(text: str) -> Option<f64> {
+    let s = text.trim()
+    if s == "" { return .Some(0.0) }
+    let low = s.lower()
+    let radix: u8 = if low.starts_with("0x") { 16 } else if low.starts_with("0o") { 8 } else if low.starts_with("0b") { 2 } else { 10 }
+    if radix != 10 { return .Some((std.num.parse_u64_radix(s[2..], radix) ?? { return .None }).to_f64()) }
+    let digits: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= '0' && c <= '9' { digits += 1; continue }
+        if c != '.' && c != 'e' && c != 'E' && c != '+' && c != '-' { return .None }
+    }
+    if digits == 0 { return .None }
+    // `parse_f64` no acepta lo que JavaScript sí: `+1`, `.5` y `5.`.
+    let sign = if s.starts_with("-") { "-" } else { "" }
+    let rest = if s.starts_with("-") || s.starts_with("+") { s[1..].clone() } else { s.clone() }
+    if rest.starts_with("-") || rest.starts_with("+") { return .None }
+    if rest.starts_with(".") { rest = "0$rest" }
+    rest = rest.replace(".e", ".0e").replace(".E", ".0E")
+    if rest.ends_with(".") { rest.push("0") }
+    .Some(std.num.parse_f64("$sign$rest") ?? { return .None })
+}

@@ -1,0 +1,133 @@
+/// Los `.glb` de `assets/models` contra lo que leen Three.js y `meshoptimizer` (`pruebas/modelos.txt`).
+/// La carpeta sale de `AMON_ASSETS`, o es `../assets` cuando se corre sobre la carpeta real.
+namespace amon.gfx
+
+priv fn model_bytes(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let root = std.sys.Env.var("AMON_ASSETS") ?? "../assets"
+    std.sys.Fs.read("$root/models/$path")?
+}
+
+priv fn weighted_sum(m: Model, a: Option<Accessor>, parts: u64) -> Option<f64> {
+    let .Some(x) = a else { return .None }
+    let total: f64 = 0.0
+    for i in 0..x.count {
+        for k in 0..parts {
+            // Un color sin alfa cuenta como opaco.
+            let v = if k < x.parts { m.number(x, i, k) } else { 1.0 }
+            total += v * (k + 1).to_f64()
+        }
+    }
+    .Some(total)
+}
+
+priv fn same_sum(mut c: amon.golden.Case, got: Option<f64>) -> bool {
+    if c.none() { return got.is_none() }
+    let want = c.f64()
+    if got is .Some(v) { v == want } else { false }
+}
+
+priv fn check_primitive(mut c: amon.golden.Case, m: Model) -> bool {
+    let mesh = c.int().to_u64()
+    let k = c.int().to_u64()
+    if mesh >= m.meshes.len() || k >= m.meshes[mesh].primitives.len() { return false }
+    let p = m.meshes[mesh].primitives[k].clone()
+    let mat = if p.material is .Some(i) { m.materials[i].clone() } else { GlbMaterial {} }
+    let ok = c.str() == mat.name
+    ok = c.int().to_u64() == p.position.count && ok
+    ok = c.int().to_u64() == m.indices(p).len() && ok
+    let (box, sphere) = m.bounds(p)
+    for v in [box.min, box.max, sphere.center] { ok = (c.f64() == v.x) && (c.f64() == v.y) && (c.f64() == v.z) && ok }
+    ok = (c.f64() - sphere.radius).abs() < 1e-12 && ok
+    ok = same_sum(mut c, weighted_sum(m, .Some(p.position), 3)) && ok
+    ok = same_sum(mut c, weighted_sum(m, p.normal, 3)) && ok
+    ok = same_sum(mut c, weighted_sum(m, p.uv, 2)) && ok
+    ok = same_sum(mut c, weighted_sum(m, p.color, 4)) && ok
+    ok = same_sum(mut c, weighted_sum(m, p.joints, 4)) && ok
+    ok = same_sum(mut c, weighted_sum(m, p.weights, 4)) && ok
+    ok = same_sum(mut c, weighted_sum(m, p.indices, 1)) && ok
+    for v in [mat.color.x, mat.color.y, mat.color.z, mat.roughness, mat.metalness, mat.alpha_test] { ok = c.f64() == v && ok }
+    for v in [mat.double_sided, mat.map.is_some(), mat.normal_map.is_some(), mat.orm_map.is_some()] { ok = c.bool() == v && ok }
+    ok
+}
+
+test "abre los 99 modelos del juego" {
+    provide { std.sys.Host } {
+        let all = amon.golden.cases(std.sys.Fs.read_text("gfx/pruebas/modelos.txt")?, "")
+        let models: u64 = 0
+        let checked: u64 = 0
+        let path = ""
+        let m = Model {}
+        for i in 0..all.len() {
+            let c = all[i].clone()
+            let name = c.str()
+            if name != path {
+                path = name.clone()
+                let bytes = model_bytes(path)?
+                m = read_glb(bytes) catch { BadModel { why } => { std.sys.Stdio.eprintln("$path: $why"); assert false; Model {} } }
+            }
+            let ok = false
+            if c.name == "model" {
+                models += 1
+                ok = true
+                for n in [m.nodes.len(), m.meshes.len(), m.materials.len(), m.images.len(), m.skins.len(), m.clips.len()] { ok = c.int().to_u64() == n && ok }
+            } else if c.name == "primitive" {
+                ok = check_primitive(mut c, m)
+            } else if c.name == "clip" {
+                let clip = m.clips[c.int().to_u64()].clone()
+                ok = c.str() == clip.name
+                ok = c.f64() == clip.duration && ok
+                ok = c.int().to_u64() == clip.tracks.len() && ok
+                let times: f64 = 0.0
+                let values: f64 = 0.0
+                for t in clip.tracks {
+                    let parts: u64 = if t.path == .Rotation { 4 } else { 3 }
+                    for k in 0..t.count { times += clip.keys[t.times + k].to_f64() }
+                    for k in 0..t.count * parts { values += clip.keys[t.values + k].to_f64() }
+                }
+                ok = c.f64() == times && ok
+                ok = c.f64() == values && ok
+            }
+            if !ok { std.sys.Stdio.eprintln("modelos.txt:${all[i].line} $path ${all[i].name}") }
+            assert ok && c.left() == 0
+            checked += 1
+        }
+        assert models == 99 && checked == all.len()
+    }
+}
+
+test "un archivo roto se rechaza sin caerse" {
+    provide { std.sys.Host } {
+        let good = model_bytes("props/campfire.glb")?
+        assert (try read_glb(good)).is_ok()
+        // Cortado en cualquier lado.
+        let n: u64 = 0
+        while n < good.len() {
+            assert (try read_glb(good.view_of()[..n])).is_err()
+            n += good.len() / 40 + 1
+        }
+        // Un byte cambiado: puede dar otro modelo o un error, nunca frenar el programa.
+        let rng: u32 = 12345
+        for _ in 0..400 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223)
+            let at = (rng >> 3).to_u64() % good.len()
+            let before = good[at]
+            good[at] = (rng >> 24).to_u8()
+            let r = try read_glb(good)
+            if r is .Ok(m) { for x in m.meshes { for p in x.primitives { let _ = m.bounds(p) } } }
+            good[at] = before
+        }
+    }
+}
+
+test "piezas y nodos por nombre" {
+    provide { std.sys.Host } {
+        let m = read_glb(model_bytes("build/door_wood.glb")?)?
+        let .Some(lock) = m.node("lock") else { fail BadModel { why: "sin lock" } }
+        assert (m.world(lock).position().x - 0.985).abs() < 1e-6
+        let .Some(near) = m.node("LOD0") else { fail BadModel { why: "sin LOD0" } }
+        assert m.parts(near).len() == 2 && m.images[0].uri == "textures/planks_color.webp"
+        let tree = read_glb(model_bytes("trees/pine_a.glb")?)?
+        // El pino escaneado trae su propia textura, más grande que la dibujada de antes (26090).
+        assert tree.images[0].bytes == 370748 && tree.materials[1].alpha_test == 0.4 && tree.materials[1].double_sided
+    }
+}

@@ -1,0 +1,234 @@
+/// Estado del mundo y formas de avisarlo. Las reglas (combate, recursos, construcción) trabajan sobre esto.
+/// Espejo de `server/src/game/{core,entities}.ts`.
+namespace amon.server
+
+/// Pasos que se recuerdan: alcanza para rebobinar 200 ms con un paso de cada lado.
+priv const HISTORY: u64 = 9
+
+pub fn Core.new(move world: amon.worldgen.World, rules: Rules, seed: u32) -> Core {
+    Core {
+        terrain: Terrain.new(move world, rules.max_players), rules, random: amon.game.Random { state: if seed == 0 { 1 } else { seed } },
+        out: Outbox.new(), sessions: Table.new(), players: Table.new(), leaving: [], bags: Table.new(), projectiles: Table.new(),
+        entity_grid: Grid.new(128.0), pieces: Table.new(), piece_grid: Grid.new(64.0), cupboards: Set.new(), cupboard_grid: Grid.new(64.0),
+        upkeep_cache: Map.new(), lock_attempts: [], explosives: Set.new(), dropped_bags: Map.new(), lit: Set.new(), crates: Set.new(),
+        structures: amon.game.Structures.new(), resources: Table.new(), resource_grid: Grid.new(64.0),
+        dirty_pieces: Dirty.new(), dirty_bags: Dirty.new(), dirty_resources: Dirty.new(), scratch: amon.sim.Scratch {},
+    }
+}
+
+pub fn Core.new_id(mut g: Core) -> u32 {
+    let id = g.next_id
+    g.next_id = g.next_id.wrapping_add(1)
+    id
+}
+
+/// Los proyectiles no se guardan: usan la mitad de arriba, que nunca choca con lo guardado.
+pub fn Core.new_projectile_id(mut g: Core) -> u32 {
+    g.next_projectile = (g.next_projectile + 1) & 0x7fff_ffff
+    0x8000_0000 | g.next_projectile
+}
+
+/// ¿Está a `radius` o menos en el plano?
+pub fn within(x0: f64, z0: f64, x: f64, z: f64, radius: f64) -> bool {
+    let dx = x0 - x
+    let dz = z0 - z
+    dx * dx + dz * dz <= radius * radius
+}
+
+/// Hasta `units` unidades UTF-16, como `slice` de JavaScript, sin partir una letra.
+pub fn js_slice(text: str, units: u64) -> str {
+    if text.len() <= units { return text.clone() }
+    let at: u64 = 0
+    let used: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        let (bytes, wide): (u64, u64) = if b < 0x80 { (1, 1) } else if b < 0xe0 { (2, 1) } else if b < 0xf0 { (3, 1) } else { (4, 2) }
+        if used + wide > units { break }
+        used += wide
+        at += bytes
+    }
+    text[0..std.num.min(at, text.len())].clone()
+}
+
+/// El `time` del protocolo.
+pub fn wire_time(ms: f64) -> u32 { (ms.floor().to_u64() & 0xffff_ffff).to_u32() }
+
+/// Al jugador, si está conectado.
+pub fn Core.send(mut g: Core, player: u32, m: amon.protocol.ServerMessage) {
+    let .Some(i) = g.players.at(player) else { return }
+    let conn = g.players.rows[i].conn
+    if conn != 0 { g.out.send(conn, m) }
+}
+
+/// A una conexión que sigue abierta, haya entrado o no.
+pub fn Core.send_to(mut g: Core, conn: u32, m: amon.protocol.ServerMessage) {
+    if g.sessions.at(conn).is_some() { g.out.send(conn, m) }
+}
+
+pub fn Core.broadcast(mut g: Core, m: amon.protocol.ServerMessage) {
+    g.conns.clear()
+    for p in g.players.rows { if p.conn != 0 { g.conns.push(p.conn) } }
+    g.out.send_many(g.conns, m)
+}
+
+/// A quien esté a menos de `RADIUS_ENTITIES`.
+pub fn Core.broadcast_near(mut g: Core, x: f64, z: f64, m: amon.protocol.ServerMessage) {
+    g.conns.clear()
+    for p in g.players.rows {
+        if p.conn != 0 && within(p.state.x, p.state.z, x, z, amon.config.RADIUS_ENTITIES) { g.conns.push(p.conn) }
+    }
+    g.out.send_many(g.conns, m)
+}
+
+/// Aviso del sistema en el chat de todos.
+pub fn Core.say(mut g: Core, text: str) {
+    g.broadcast(.ChatMsg { from: "", text: js_slice(text, amon.protocol.MAX_CHAT), kind: amon.protocol.ChatKind.SYSTEM })
+}
+
+/// Marca `bits` de `Notice` para mandar al final del paso.
+pub fn Core.notify(mut g: Core, player: u32, bits: u8) {
+    if g.players.at(player) is .Some(i) { g.players.rows[i].stale |= bits }
+}
+
+// ───────────────────────────── entidades ─────────────────────────────
+
+/// Suma la bolsa, la marca para guardar y se la muestra a quien esté cerca. Devuelve su número (`bag.id` 0 = uno nuevo).
+pub fn Core.add_bag(mut g: Core, move bag: Bag) -> u32 {
+    if bag.bag.id == 0 { bag.bag.id = g.new_id() }
+    let id = bag.bag.id
+    let x = bag.bag.x
+    let z = bag.bag.z
+    g.bags.put(id, move bag)
+    g.dirty_bags.change(id)
+    g.appear(id, x, z)
+    id
+}
+
+pub fn Core.add_projectile(mut g: Core, move p: Projectile) {
+    let id = p.id
+    let x = p.flight.x
+    let z = p.flight.z
+    g.projectiles.put(id, move p)
+    g.appear(id, x, z)
+}
+
+pub fn Core.add_player(mut g: Core, move p: Player) {
+    let id = p.id
+    let x = p.state.x
+    let z = p.state.z
+    g.players.put(id, move p)
+    g.appear(id, x, z)
+}
+
+/// Se la muestra ya mismo a quien esté cerca.
+pub fn Core.appear(mut g: Core, id: u32, x: f64, z: f64) {
+    g.entity_grid.place(id, x, z)
+    for i in 0..g.players.len() {
+        if g.players.ids[i] == id || g.players.rows[i].conn == 0 { continue }
+        if !within(g.players.rows[i].state.x, g.players.rows[i].state.z, x, z, amon.config.RADIUS_ENTITIES) { continue }
+        let conn = g.players.rows[i].conn
+        g.show(conn, id)
+    }
+}
+
+/// Dónde está una entidad.
+pub fn Core.position_of(g: Core, id: u32) -> Option<amon.protocol.Vec3> {
+    if g.players.at(id) is .Some(i) {
+        let s = g.players.rows[i].state
+        return .Some(amon.protocol.Vec3 { x: s.x, y: s.y, z: s.z })
+    }
+    if g.bags.at(id) is .Some(i) { return .Some(amon.protocol.Vec3 { x: g.bags.rows[i].bag.x, y: g.bags.rows[i].bag.y, z: g.bags.rows[i].bag.z }) }
+    if g.projectiles.at(id) is .Some(i) {
+        let f = g.projectiles.rows[i].flight
+        return .Some(amon.protocol.Vec3 { x: f.x, y: f.y, z: f.z })
+    }
+    .None
+}
+
+/// Le muestra una entidad a una conexión, si no la conocía.
+pub fn Core.show(mut g: Core, conn: u32, id: u32) {
+    let .Some(s) = g.sessions.at(conn) else { return }
+    let .Some(pos) = g.position_of(id) else { return }
+    if !g.sessions.rows[s].entities.insert(id) { return }
+    let kind = amon.protocol.EntityKind.BAG
+    let name = ""
+    let vel = amon.protocol.Vec3 {}
+    let item: u8 = 0
+    if g.players.at(id) is .Some(i) {
+        kind = amon.protocol.EntityKind.PLAYER
+        name = g.players.rows[i].name.clone()
+        let state = g.players.rows[i].state
+        vel = amon.protocol.Vec3 { x: state.vx, y: state.vy, z: state.vz }
+        item = g.players.rows[i].fire.item
+    } else if g.projectiles.at(id) is .Some(i) {
+        kind = amon.protocol.EntityKind.PROJECTILE
+        let f = g.projectiles.rows[i].flight
+        vel = amon.protocol.Vec3 { x: f.vx, y: f.vy, z: f.vz }
+        item = g.projectiles.rows[i].item
+    } else if g.bags.at(id) is .Some(i) {
+        name = g.bags.rows[i].bag.name.clone()
+    }
+    g.out.send(conn, .EntityEnter { id, kind, name, pos, vel, item })
+}
+
+/// Se la saca a todos los que la veían.
+pub fn Core.hide(mut g: Core, id: u32) {
+    g.conns.clear()
+    for s in mut g.sessions.rows { if s.entities.remove(id) { g.conns.push(s.conn) } }
+    g.out.send_many(g.conns, .EntityLeave { id })
+}
+
+/// Jugador, bolsa o proyectil: lo saca y avisa a quienes lo veían. No toca lo que falta guardar.
+pub fn Core.remove_entity(mut g: Core, id: u32) {
+    g.hide(id)
+    g.entity_grid.remove(id)
+    if g.projectiles.remove(id).is_some() || g.bags.remove(id).is_some() { return }
+    let _ = g.players.remove(id)
+}
+
+/// Saca al jugador del mundo y lo devuelve: falta guardarlo.
+pub fn Core.take_player(mut g: Core, id: u32) -> Option<Player> {
+    g.hide(id)
+    g.entity_grid.remove(id)
+    g.players.remove(id)
+}
+
+pub fn create_player(id: u32, identity: str, name: str, at: amon.worldgen.Spawn, move inventory: Vec<amon.protocol.InventorySlot>, selected: u8, now: f64) -> Player {
+    let fire = amon.game.create_fire_state(inventory, selected, now)
+    Player {
+        id, identity: identity.clone(), name: name.clone(), state: amon.sim.PlayerState { x: at.x, y: at.y, z: at.z }, yaw: at.yaw,
+        inventory: move inventory, fire, last_input_at: now,
+    }
+}
+
+/// Anota dónde está ahora.
+pub fn Player.remember(mut p: Player, time: f64) {
+    let pose = Pose { time, x: p.state.x, y: p.state.y, z: p.state.z, crouching: p.state.crouching }
+    if p.history.len() >= HISTORY {
+        for i in 1u64..p.history.len() { p.history[i - 1] = p.history[i] }
+        let last = p.history.len() - 1
+        p.history[last] = pose
+    } else {
+        p.history.push(pose)
+    }
+}
+
+/// Pose en `time`, interpolada; antes de lo que se recuerda, la más vieja. `.None` si no hay nada.
+pub fn Player.pose_at(p: Player, time: f64) -> Option<amon.sim.PlayerPose> {
+    if p.history.is_empty() { return .None }
+    let i = p.history.len()
+    while i > 0 {
+        i -= 1
+        let a = p.history[i]
+        if a.time > time { continue }
+        if i + 1 >= p.history.len() { return .Some(amon.sim.PlayerPose { x: a.x, y: a.y, z: a.z, crouching: a.crouching }) }
+        let b = p.history[i + 1]
+        let k = (time - a.time) / (b.time - a.time)
+        return .Some(amon.sim.PlayerPose {
+            x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, z: a.z + (b.z - a.z) * k,
+            crouching: if k < 0.5 { a.crouching } else { b.crouching },
+        })
+    }
+    let a = p.history[0]
+    .Some(amon.sim.PlayerPose { x: a.x, y: a.y, z: a.z, crouching: a.crouching })
+}

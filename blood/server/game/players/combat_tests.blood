@@ -1,0 +1,355 @@
+/// Los casos de `server/test/combat.test.ts`. Ana es la conexión 1 y Beto, 8 m adelante, la 2.
+namespace amon.server
+
+priv const PISTOL_SLOT: u8 = 4
+priv fn gt_aim(mut h: Gt, c: u32) { gt_input(mut h, c, amon.protocol.Button.AIM, 0.0, 0.0) }
+priv fn gt_wall(mut h: Gt, x: f64, y: f64, z: f64, hp: u16) -> u32 { gt_piece(mut h, amon.protocol.PieceKind.WALL, x, y, z, hp) }
+/// Ana con `item` cargado en la casilla 0 y munición de sobra; Beto a `distance`.
+priv fn gt_armed(item: u8, ammo: u8, loaded: u16, distance: f64) -> Gt {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 0.0, -distance)
+    gt_empty(mut h, a)
+    gt_set_slot(mut h, a, 0, item, 1, loaded)
+    let i = gt_row(h, a)
+    let _ = amon.game.add_item(mut h.game.core.players.rows[i].inventory, ammo, 100, 0)
+    gt_run(mut h, 1000.0)
+    gt_clear(mut h, a)
+    gt_clear(mut h, b)
+    h
+}
+priv fn gt_bag(h: Gt) -> SavedBag {
+    assert h.game.core.bags.len() == 1
+    h.game.core.bags.rows[0].bag.clone()
+}
+priv fn gt_carried(slots: Vec<amon.protocol.InventorySlot>) -> Vec<amon.protocol.InventorySlot> { slots.filter { s => s.item != 0 } }
+
+test "tiro al torso: proyectil, daño y avisos a los dos" {
+    let h = gt_duel(gt_config())
+    gt_aim(mut h, 1)
+    gt_shoot(mut h, 1, 2, 1.1)
+    gt_run(mut h, 200.0)
+    assert gt_codes(h, 1) == [amon.protocol.ActionCode.OK]
+    assert gt_count(h, 1, { m => m is .HitConfirm { zone: 2, damage: 35, killed: false } }) == 1
+    assert gt_count(h, 2, { m => m is .Hurt { damage: 35, from_yaw } && from_yaw.abs() > 3.0 }) == 1
+    assert gt_count(h, 2, { m => m is .ShotFx { .. } }) == 1
+    assert gt_hp(h, 2) == 65 && gt_extra(h, 1, PISTOL_SLOT) == 11
+}
+
+test "tiro: más rápido que la cadencia no crea proyectil ni gasta balas" {
+    let h = gt_duel(gt_config())
+    for _ in 0u32..6 { gt_fire_up(mut h, 1) }
+    gt_ticks(mut h, 1)
+    let fast = amon.protocol.ActionCode.TOO_FAST
+    assert gt_codes(h, 1) == [amon.protocol.ActionCode.OK, fast, fast, fast, fast, fast]
+    assert h.game.core.projectiles.len() == 1 && gt_extra(h, 1, PISTOL_SLOT) == 11
+}
+
+test "tiro: sin balas no sale nada, y recargar las repone" {
+    let h = gt_duel(gt_config())
+    for _ in 0u32..12 { gt_fire_up(mut h, 1); gt_run(mut h, 200.0) }
+    gt_run(mut h, 3000.0)
+    gt_clear(mut h, 1)
+    gt_fire_up(mut h, 1)
+    gt_run(mut h, 100.0)
+    assert gt_codes(h, 1) == [amon.protocol.ActionCode.NO_AMMO]
+    assert h.game.core.projectiles.len() == 0
+    gt_say(mut h, 1, .Reload)
+    gt_run(mut h, 2100.0)
+    assert gt_extra(h, 1, PISTOL_SLOT) == 12 && gt_has(h, 1, amon.protocol.ItemId.AMMO_9MM) == 12
+}
+
+test "tiro: desde 5 m del cuerpo, o del otro lado de una pared, no vale" {
+    let h = gt_duel(gt_config())
+    let e = gt_eyes(h, 1)
+    let to = amon.protocol.Vec3 { z: e.z - 8.0, ..e }
+    gt_fire(mut h, 1, to, amon.protocol.Vec3 { z: e.z - 5.0, ..e }, 0)
+    let y = gt_state(h, 1).y
+    let _ = gt_wall(mut h, e.x, y, e.z - 0.6, 250)
+    gt_fire(mut h, 1, to, amon.protocol.Vec3 { z: e.z - 0.9, ..e }, 0)
+    gt_run(mut h, 200.0)
+    assert gt_codes(h, 1) == [amon.protocol.ActionCode.TOO_FAR, amon.protocol.ActionCode.INVALID]
+    assert gt_hp(h, 2) == 100 && gt_extra(h, 1, PISTOL_SLOT) == 12
+}
+
+test "tiro: una pared frena la bala y se lastima" {
+    let h = gt_duel(gt_config())
+    let s = gt_state(h, 1)
+    let id = gt_wall(mut h, s.x, s.y, s.z - 4.0, 250)
+    gt_shoot(mut h, 1, 2, 1.1)
+    gt_run(mut h, 200.0)
+    assert gt_hp(h, 2) == 100
+    let hp = h.game.core.pieces.rows[h.game.core.pieces.at(id) ?? 0].piece.hp
+    assert hp == 246 || hp == 247
+    assert gt_count(h, 2, { m => m is .BuildUpdate { .. } }) == 1
+}
+
+test "tiro: rebobina 200 ms y no más" {
+    for ago in [100.0f64, 400.0] {
+        let h = gt_duel(gt_config())
+        gt_run(mut h, 300.0)
+        let seen = wire_time(h.game.core.time)
+        let target = gt_state(h, 2)
+        // Un paso después se corre 3 m de golpe; el tiro llega más tarde, apuntado a donde estaba.
+        gt_ticks(mut h, 1)
+        let i = gt_row(h, 2)
+        h.game.core.players.rows[i].state.x += 3.0
+        gt_run(mut h, ago)
+        gt_aim(mut h, 1)
+        let e = gt_eyes(h, 1)
+        gt_fire(mut h, 1, amon.protocol.Vec3 { x: target.x, y: target.y + 1.1, z: target.z }, e, seen)
+        gt_run(mut h, 300.0)
+        assert gt_hp(h, 2) == (if ago < 200.0 { 65 } else { 100 })
+    }
+}
+
+test "tiro: pasados los 49,7 días la hora da la vuelta" {
+    let h = gt_duel(gt_config())
+    h.now += 4294967296.0
+    gt_run(mut h, 500.0)
+    assert h.game.core.time > 4294967296.0
+    let i = gt_row(h, 2)
+    h.game.core.players.rows[i].state.x += 3.0
+    gt_ticks(mut h, 1)
+    gt_aim(mut h, 1)
+    gt_shoot(mut h, 1, 2, 1.1)
+    gt_run(mut h, 300.0)
+    assert gt_hp(h, 2) == 65
+}
+
+test "tiro: con PvP apagado la bala pega y no lastima" {
+    let h = gt_duel(Config { pvp: false, ..gt_config() })
+    gt_shoot(mut h, 1, 2, 1.1)
+    gt_run(mut h, 200.0)
+    assert gt_hp(h, 2) == 100
+    assert gt_count(h, 1, { m => m is .ImpactFx { .. } }) == 1 && gt_count(h, 1, { m => m is .HitConfirm { .. } }) == 0
+}
+
+test "tiro: la flecha tarda y cae" {
+    let h = gt_duel(gt_config())
+    gt_select(mut h, 1, 3)
+    let x = h.flat.x
+    let z = h.flat.z - 40.0
+    gt_place(mut h, 2, x, z)
+    gt_aim(mut h, 1)
+    gt_shoot(mut h, 1, 2, 3.2)
+    gt_run(mut h, 400.0)
+    assert gt_hp(h, 2) == 100
+    assert gt_count(h, 2, { m => m is .EntityEnter { kind: 3, .. } }) == 1
+    gt_run(mut h, 800.0)
+    assert gt_hp(h, 2) < 100 && h.game.core.projectiles.len() == 0
+}
+
+test "tiro: el que disparó se fue y el daño igual lleva su nombre" {
+    let h = gt_duel(gt_config())
+    gt_select(mut h, 1, 3)
+    let x = h.flat.x
+    let z = h.flat.z - 40.0
+    gt_place(mut h, 2, x, z)
+    let i = gt_row(h, 2)
+    h.game.core.players.rows[i].hp = 1
+    gt_aim(mut h, 1)
+    gt_shoot(mut h, 1, 2, 3.2)
+    gt_ticks(mut h, 1)
+    h.game.handle(.Closed(1), h.now, mut h.out)
+    gt_run(mut h, 1200.0)
+    assert gt_count(h, 2, { m => m is .Death { killer_name: "Ana", .. } }) == 1
+}
+
+test "golpes: cadencia, distancia y paredes" {
+    let h = gt_duel(gt_config())
+    gt_select(mut h, 1, 1)
+    gt_swing(mut h, 1, 0.0, -0.3)
+    gt_run(mut h, 1000.0)
+    assert gt_hp(h, 2) == 100
+    let x = h.flat.x
+    let z = h.flat.z
+    gt_place(mut h, 2, x, z - 1.5)
+    gt_swing(mut h, 1, 0.0, -0.3)
+    gt_swing(mut h, 1, 0.0, -0.3)
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, 1) == [amon.protocol.ActionCode.OK, amon.protocol.ActionCode.OK, amon.protocol.ActionCode.TOO_FAST]
+    assert gt_hp(h, 2) == 75
+    gt_place(mut h, 2, x + 10.0, z)
+    let s = gt_state(h, 1)
+    let id = gt_wall(mut h, s.x, s.y, s.z - 1.5, 14)
+    for _ in 0u32..2 { gt_run(mut h, 1000.0); gt_swing(mut h, 1, 0.0, 0.0) }
+    gt_run(mut h, 100.0)
+    assert h.game.core.pieces.at(id).is_none()
+    assert gt_count(h, 2, { m => m is .BuildRemove { .. } }) == 1
+}
+
+test "muerte: la bolsa conserva todo, se junta, y se reaparece en la costa" {
+    let h = gt_duel(gt_config())
+    let i = gt_row(h, 2)
+    let _ = amon.game.add_item(mut h.game.core.players.rows[i].inventory, amon.protocol.ItemId.WOOD, 1234, 0)
+    h.game.core.players.rows[i].inventory[PISTOL_SLOT].extra = 5
+    let carried = h.game.core.players.rows[i].inventory.clone()
+    h.game.core.players.rows[i].hp = 30
+    gt_aim(mut h, 1)
+    gt_shoot(mut h, 1, 2, 1.1)
+    gt_run(mut h, 200.0)
+    assert gt_count(h, 1, { m => m is .HitConfirm { killed: true, .. } }) == 1
+    assert gt_count(h, 2, { m => m is .Death { killer_name: "Ana", distance, .. } && (distance - 8.0).abs() < 0.5 }) == 1
+    assert gt_count(h, 1, { m => m is .KillFeed { killer: "Ana", victim: "Beto", .. } }) == 1
+    assert amon.game.is_empty(h.game.core.players.rows[i].inventory)
+    let bag = gt_bag(h)
+    assert bag.inventory == carried
+    assert gt_count(h, 1, { m => m is .EntityEnter { kind: 2, .. } }) == 1
+    // Muerto no hace nada.
+    gt_clear(mut h, 2)
+    gt_swing(mut h, 2, 0.0, 0.0)
+    gt_clear(mut h, 1)
+    gt_say(mut h, 1, .Interact { entity_id: bag.id })
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, 2) == [amon.protocol.ActionCode.DEAD] && gt_codes(h, 1) == [amon.protocol.ActionCode.TOO_FAR]
+    gt_empty(mut h, 1)
+    gt_place(mut h, 1, bag.x + 1.0, bag.z)
+    gt_say(mut h, 1, .Interact { entity_id: bag.id })
+    gt_ticks(mut h, 1)
+    assert gt_carried(h.game.core.players.rows[gt_row(h, 1)].inventory) == gt_carried(carried)
+    assert h.game.core.bags.len() == 0 && gt_count(h, 1, { m => m is .EntityLeave { .. } }) == 1
+    gt_say(mut h, 2, .Respawn)
+    gt_say(mut h, 2, .Respawn)
+    gt_run(mut h, 100.0)
+    assert gt_codes(h, 2) == [amon.protocol.ActionCode.DEAD, amon.protocol.ActionCode.OK, amon.protocol.ActionCode.INVALID]
+    assert gt_hp(h, 2) == 100 && gt_extra(h, 2, PISTOL_SLOT) == 12
+    assert (gt_state(h, 2).x - h.flat.x).hypot(gt_state(h, 2).z - h.flat.z) > 20.0
+}
+
+test "muerte: la bolsa dura 20 minutos" {
+    let h = gt_duel(gt_config())
+    let i = gt_row(h, 2)
+    h.game.core.players.rows[i].hp = 1
+    gt_shoot(mut h, 1, 2, 1.1)
+    gt_run(mut h, 200.0)
+    h.game.core.world_ms += 1140000.0
+    gt_run(mut h, 2000.0)
+    assert h.game.core.bags.len() == 1
+    h.game.core.world_ms += 60000.0
+    gt_run(mut h, 2000.0)
+    assert h.game.core.bags.len() == 0
+}
+
+test "muerte: en agua honda la bolsa flota" {
+    let h = gt_duel(gt_config())
+    let x: f64 = 0.0
+    let z: f64 = 0.0
+    let water: f64 = 0.0
+    for row in 0u32..64 {
+        for col in 0u32..64 {
+            let at_x = col.to_f64() * 32.0 - 992.0
+            let at_z = row.to_f64() * 32.0 - 992.0
+            let .Some(level) = amon.worldgen.water_level_at(h.game.core.terrain.world, at_x, at_z) else { continue }
+            if water == 0.0 && level - amon.worldgen.height_at(h.game.core.terrain.world, at_x, at_z) > 6.0 && at_x < 990.0 && at_z < 980.0 { x = at_x; z = at_z; water = level }
+        }
+    }
+    for c in [1u32, 2] {
+        gt_place(mut h, c, x, z + (if c == 1 { 4.0 } else { 0.0 }))
+        let i = gt_row(h, c)
+        h.game.core.players.rows[i].state.y = water + 4.0
+        h.game.core.players.rows[i].state.grounded = false
+    }
+    let i = gt_row(h, 2)
+    h.game.core.players.rows[i].hp = 1
+    gt_aim(mut h, 1)
+    gt_shoot(mut h, 1, 2, 1.1)
+    gt_run(mut h, 200.0)
+    assert h.game.core.players.rows[i].dead
+    assert (gt_bag(h).y - (water - 0.3)).abs() < 0.001
+}
+
+test "curarse: al terminar, y un golpe la interrumpe" {
+    let h = gt_duel(gt_config())
+    let i = gt_row(h, 2)
+    h.game.core.players.rows[i].hp = 50
+    gt_set_slot(mut h, 2, 5, amon.protocol.ItemId.BANDAGE, 2, 0)
+    let had = gt_has(h, 2, amon.protocol.ItemId.BANDAGE)
+    gt_say(mut h, 2, .UseItem { slot: 5 })
+    gt_run(mut h, 1900.0)
+    assert gt_hp(h, 2) == 50
+    gt_run(mut h, 200.0)
+    assert gt_hp(h, 2) == 70
+    gt_say(mut h, 2, .UseItem { slot: 5 })
+    gt_run(mut h, 500.0)
+    gt_shoot(mut h, 1, 2, 1.1)
+    gt_run(mut h, 3000.0)
+    assert gt_hp(h, 2) < 70 && gt_has(h, 2, amon.protocol.ItemId.BANDAGE) == had - 1
+}
+
+test "escopeta: 12 perdigones, un cartucho, y de cerca mata una sola vez" {
+    let h = gt_armed(amon.protocol.ItemId.SHOTGUN, amon.protocol.ItemId.SHELL, 2, 3.0)
+    gt_aim(mut h, 1)
+    gt_shoot(mut h, 1, 2, 1.1)
+    gt_run(mut h, 200.0)
+    assert gt_codes(h, 1) == [amon.protocol.ActionCode.OK] && gt_extra(h, 1, 0) == 1
+    assert gt_count(h, 1, { m => m is .ShotFx { .. } }) == 1 && gt_count(h, 1, { m => m is .HitConfirm { .. } }) > 5
+    assert gt_count(h, 2, { m => m is .Death { .. } }) == 1
+}
+
+test "nunca hay más de 48 proyectiles vivos de un jugador" {
+    let h = gt_armed(amon.protocol.ItemId.SHOTGUN, amon.protocol.ItemId.SHELL, 2, 8.0)
+    let most: u64 = 0
+    let e = gt_eyes(h, 1)
+    for _ in 0u32..6 {
+        gt_set_slot(mut h, 1, 0, amon.protocol.ItemId.SHOTGUN, 1, 2)
+        let i = gt_row(h, 1)
+        h.game.core.players.rows[i].fire.ready_at = 0.0
+        let time = wire_time(h.game.core.time)
+        gt_fire(mut h, 1, amon.protocol.Vec3 { x: e.x, y: e.y + 5.0, z: e.z - 1.0 }, e, time)
+        gt_ticks(mut h, 1)
+        most = std.num.max(most, h.game.core.projectiles.len())
+    }
+    assert most == 48
+    assert gt_count(h, 1, { m => m is .EntityEnter { .. } }) == 72
+}
+
+test "la lanza llega a 2,7 m y el machete no" {
+    for item in [amon.protocol.ItemId.SPEAR, amon.protocol.ItemId.MACHETE] {
+        let h = gt_armed(item, amon.protocol.ItemId.BANDAGE, 0, 2.9)
+        gt_swing(mut h, 1, 0.0, -0.2)
+        gt_run(mut h, 100.0)
+        assert gt_codes(h, 1) == [amon.protocol.ActionCode.OK]
+        assert gt_hp(h, 2) == (if item == amon.protocol.ItemId.SPEAR { 70 } else { 100 })
+    }
+}
+
+test "inventario: solo se elige de la barra rápida y mover mal no cambia nada" {
+    let h = gt_duel(gt_config())
+    let before = h.game.core.players.rows[gt_row(h, 1)].inventory.clone()
+    gt_say(mut h, 1, .SelectSlot { slot: 6 })
+    gt_say(mut h, 1, .MoveItem { from: 29, to: 11, count: 1 })
+    gt_say(mut h, 1, .MoveItem { from: 7, to: 20, count: 60000 })
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, 1) == Vec.filled(3, amon.protocol.ActionCode.INVALID)
+    assert h.game.core.players.rows[gt_row(h, 1)].inventory == before
+}
+
+test "construir: con el plano y con madera; el piso que se queda sin pared cae y todos se enteran" {
+    let h = gt_duel(gt_config())
+    let s = gt_state(h, 1)
+    let base = amon.protocol.Vec3 { x: s.x, y: s.y, z: s.z - 4.0 }
+    gt_say(mut h, 1, .Build { piece: amon.protocol.PieceKind.FOUNDATION, target_id: 0, socket: 0, pos: base, yaw: 0.0 })
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, 1) == [amon.protocol.ActionCode.INVALID]
+    gt_select(mut h, 1, 2)
+    gt_say(mut h, 1, .Build { piece: amon.protocol.PieceKind.FOUNDATION, target_id: 0, socket: 0, pos: amon.protocol.Vec3 { z: s.z - 15.0, ..base }, yaw: 0.0 })
+    gt_say(mut h, 1, .Build { piece: amon.protocol.PieceKind.FOUNDATION, target_id: 0, socket: 0, pos: base, yaw: 0.0 })
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, 1) == [amon.protocol.ActionCode.TOO_FAR, amon.protocol.ActionCode.OK]
+    let floor = gt_added(h, 1)[0]
+    gt_say(mut h, 1, .Build { piece: amon.protocol.PieceKind.DOOR_FRAME, target_id: floor, socket: 2, pos: base, yaw: 0.0 })
+    gt_ticks(mut h, 1)
+    let frame = gt_added(h, 1)[1]
+    gt_say(mut h, 1, .Build { piece: amon.protocol.PieceKind.DOOR, target_id: frame, socket: 6, pos: base, yaw: 0.0 })
+    gt_say(mut h, 1, .Build { piece: amon.protocol.PieceKind.FLOOR, target_id: frame, socket: 4, pos: base, yaw: 0.0 })
+    gt_ticks(mut h, 1)
+    let ok = amon.protocol.ActionCode.OK
+    assert gt_codes(h, 1) == [amon.protocol.ActionCode.TOO_FAR, ok, ok, ok, ok]
+    let built = gt_added(h, 1)
+    assert built.len() == 4
+    h.game.core.remove_piece(frame)
+    gt_deliver_core(mut h)
+    for id in built { assert h.game.core.pieces.at(id).is_some() == (id == floor) }
+    assert gt_count(h, 2, { m => m is .BuildRemove { .. } }) == 3
+}

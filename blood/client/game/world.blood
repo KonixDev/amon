@@ -1,0 +1,190 @@
+/// Mundo de choque del cliente: terreno y árboles que presta el dibujo, más las piezas que mandó el servidor. Espejo de
+/// `client/src/game/world.ts`.
+namespace amon.client
+
+/// Lo más ancho que puede ser un tronco o una roca: su centro puede quedar afuera del rectángulo pedido.
+const PROP_REACH: f64 = 4.0
+const CELL: f64 = 8.0
+/// Celdas por lado: alcanza para el mundo más grande, con margen.
+const CELL_SIDE: i64 = 2048
+/// Más celdas que estas: sale más barato mirar todas las piezas.
+const MANY_CELLS: i64 = 1024
+/// Afuera de esto no puede haber nada: es basura que llegó por red.
+const FAR_AWAY: f64 = 9000.0
+
+priv struct BuiltPiece {
+    used: bool = false
+    piece: amon.protocol.BuildPiece
+    shapes: Vec<amon.sim.Collider> = []
+    cell: u32 = 0
+}
+
+/// Suelo parejo y objetos a mano, para probar sin dibujo.
+pub struct StandIn { pub ground: f64 = 0.0, pub props: Vec<amon.nature.NearProp> = [] }
+
+pub struct ClientWorld {
+    pub side: f64 = 4096.0
+    /// El mundo dibujado: ninguno o uno.
+    pub views: Vec<amon.world.WorldView> = []
+    pub stand_in: Option<StandIn> = .None
+    priv rows: Vec<BuiltPiece> = []
+    priv free: Vec<u64> = []
+    priv index: Map<u32, u64> = Map.new()
+    /// Celda → lugares en `rows`.
+    priv cells: Map<u32, Vec<u64>> = Map.new()
+    priv props: Vec<amon.nature.NearProp> = []
+}
+
+/// El mundo y qué sostiene a cada pieza de las que se ven: van separados porque las reglas piden los dos a la vez.
+pub struct Scene {
+    pub world: ClientWorld = ClientWorld {}
+    pub structures: amon.game.Structures = amon.game.Structures.new()
+}
+
+pub fn placed(p: amon.protocol.BuildPiece) -> amon.game.PlacedPiece {
+    amon.game.PlacedPiece { id: p.id, piece: p.piece, pos: p.pos, yaw: p.yaw, state: p.state }
+}
+
+/// Lo que llegó por red está adentro de cualquier mundo posible.
+pub fn is_near_world(p: amon.protocol.Vec3) -> bool { p.x.abs() < FAR_AWAY && p.y.abs() < FAR_AWAY && p.z.abs() < FAR_AWAY }
+
+priv fn cell_index(v: f64) -> i64 {
+    let i = ((v + 8192.0) / CELL).floor()
+    if !(i > 0.0) { 0 } else if i >= CELL_SIDE.to_f64() { CELL_SIDE - 1 } else { i.to_i64() }
+}
+priv fn cell_key(ix: i64, iz: i64) -> u32 { (iz * CELL_SIDE + ix).to_u32() }
+
+/// Deja en `out` los lugares de las piezas que pueden tocar el rectángulo.
+priv fn slots_near(w: ClientWorld, min_x: f64, min_z: f64, max_x: f64, max_z: f64, mut out: Vec<u64>) {
+    if w.index.len() == 0 { return }
+    let x0 = cell_index(min_x - amon.game.PIECE_REACH)
+    let x1 = cell_index(max_x + amon.game.PIECE_REACH)
+    let z0 = cell_index(min_z - amon.game.PIECE_REACH)
+    let z1 = cell_index(max_z + amon.game.PIECE_REACH)
+    if x1 < x0 || z1 < z0 { return }
+    if (x1 - x0 + 1) * (z1 - z0 + 1) > MANY_CELLS {
+        for i in 0..w.rows.len() { if w.rows[i].used { out.push(i) } }
+        return
+    }
+    let iz = z0
+    while iz <= z1 {
+        let ix = x0
+        while ix <= x1 {
+            if w.cells.get_view(cell_key(ix, iz)) is .Some(list) { for slot in list.view_of() { out.push(slot) } }
+            ix += 1
+        }
+        iz += 1
+    }
+}
+
+impl amon.sim.CollisionWorld for ClientWorld {
+    fn size(w: ClientWorld) -> f64 { w.side }
+    fn ground(mut w: ClientWorld, x: f64, z: f64) -> Option<f64> {
+        if w.stand_in is .Some(flat) { return .Some(flat.ground) }
+        if w.views.is_empty() { .None } else { w.views[0].ground(x, z) }
+    }
+    fn water(mut w: ClientWorld, x: f64, z: f64) -> Option<f64> {
+        if w.views.is_empty() { .None } else { w.views[0].water(x, z) }
+    }
+    fn colliders(mut w: ClientWorld, min_x: f64, min_z: f64, max_x: f64, max_z: f64, mut out: Vec<amon.sim.Collider>) {
+        w.props.clear()
+        if w.stand_in is .Some(flat) {
+            for p in flat.props {
+                if p.x > min_x - PROP_REACH && p.x < max_x + PROP_REACH && p.z > min_z - PROP_REACH && p.z < max_z + PROP_REACH { w.props.push(p) }
+            }
+        }
+        if !w.views.is_empty() {
+            w.views[0].props_near(min_x - PROP_REACH, min_z - PROP_REACH, max_x + PROP_REACH, max_z + PROP_REACH, mut w.props)
+            w.views[0].sites.map.colliders(min_x, min_z, max_x, max_z, mut out)
+        }
+        for p in w.props {
+            let .Some(shape) = amon.sim.prop_collider(p.kind, p.scale) else { continue }
+            if p.x + shape.radius < min_x || p.x - shape.radius > max_x || p.z + shape.radius < min_z || p.z - shape.radius > max_z { continue }
+            // Mismas cuentas que `prop_collider_at`.
+            out.push(amon.sim.Collider {
+                kind: amon.sim.ColliderKind.CYLINDER, x: p.x, y: p.y - shape.radius, z: p.z,
+                radius: shape.radius, height: shape.height + shape.radius, id: p.resource_id,
+            })
+        }
+        if w.index.len() == 0 { return }
+        let slots: Vec<u64> = []
+        slots_near(w, min_x, min_z, max_x, max_z, mut slots)
+        for slot in slots { out.append_copy(w.rows[slot].shapes) }
+    }
+}
+
+/// El suelo alrededor de un punto, como un plano: alcanza para que lo suelto rebote y ruede cerca.
+pub fn ground_patch(mut w: ClientWorld, x: f64, z: f64) -> amon.entities.Patch {
+    let here = amon.sim.CollisionWorld.ground(mut w, x, z) ?? -1000.0
+    let e = 0.5
+    let gx = ((amon.sim.CollisionWorld.ground(mut w, x + e, z) ?? here) - (amon.sim.CollisionWorld.ground(mut w, x - e, z) ?? here)) / (2.0 * e)
+    let gz = ((amon.sim.CollisionWorld.ground(mut w, x, z + e) ?? here) - (amon.sim.CollisionWorld.ground(mut w, x, z - e) ?? here)) / (2.0 * e)
+    amon.entities.Patch { x, z, y: here, gx, gz, water: amon.sim.CollisionWorld.water(mut w, x, z) ?? -1000.0 }
+}
+
+impl amon.game.BuildWorld for ClientWorld {
+    fn piece(w: ClientWorld, id: u32) -> Option<amon.game.PlacedPiece> {
+        let .Some(p) = w.find_piece(id) else { return .None }
+        .Some(placed(p))
+    }
+    fn pieces_near(w: ClientWorld, x: f64, z: f64, reach: f64, mut out: Vec<amon.game.PlacedPiece>) {
+        let slots: Vec<u64> = []
+        slots_near(w, x - reach, z - reach, x + reach, z + reach, mut slots)
+        for slot in slots { out.push(placed(w.rows[slot].piece)) }
+    }
+}
+
+pub fn ClientWorld.find_piece(w: ClientWorld, id: u32) -> Option<amon.protocol.BuildPiece> {
+    let .Some(slot) = w.index.lookup(id) else { return .None }
+    .Some(w.rows[slot].piece)
+}
+
+pub fn ClientWorld.all_pieces(w: ClientWorld, mut out: Vec<amon.protocol.BuildPiece>) {
+    for i in 0..w.rows.len() { if w.rows[i].used { out.push(w.rows[i].piece) } }
+}
+
+priv fn detach_piece(mut w: ClientWorld, id: u32) {
+    let .Some(slot) = w.index.remove(id) else { return }
+    let cell = w.rows[slot].cell
+    w.rows[slot].used = false
+    w.rows[slot].shapes.clear()
+    w.free.push(slot)
+    let rest: Vec<u64> = []
+    if w.cells.remove(cell) is .Some(list) { for other in list { if other != slot { rest.push(other) } } }
+    if !rest.is_empty() { w.cells.insert(cell, rest) }
+}
+
+/// También con una que ya estaba, cuando le cambian la vida, el nivel o el estado.
+pub fn Scene.add_piece(mut s: Scene, p: amon.protocol.BuildPiece) {
+    if !is_near_world(p.pos) || !p.yaw.is_finite() { return }
+    detach_piece(mut s.world, p.id)
+    let where_ = placed(p)
+    s.structures.add(where_)
+    let shapes: Vec<amon.sim.Collider> = []
+    amon.game.piece_colliders(where_, mut shapes)
+    let cell = cell_key(cell_index(p.pos.x), cell_index(p.pos.z))
+    let row = BuiltPiece { used: true, piece: p, shapes, cell }
+    let slot = s.world.rows.len()
+    if s.world.free.try_pop() is .Some(spare) {
+        slot = spare
+        s.world.rows[slot] = move row
+    } else {
+        s.world.rows.push(move row)
+    }
+    s.world.index.insert(p.id, slot)
+    s.world.cells.push_entry(cell, slot)
+}
+
+/// Solo ella: lo que cae con ella lo avisa el servidor.
+pub fn Scene.remove_piece(mut s: Scene, id: u32) {
+    detach_piece(mut s.world, id)
+    let _ = s.structures.remove([id])
+}
+
+pub fn Scene.clear_pieces(mut s: Scene) {
+    s.world.rows.clear()
+    s.world.free.clear()
+    s.world.index.clear()
+    s.world.cells.clear()
+    s.structures = amon.game.Structures.new()
+}

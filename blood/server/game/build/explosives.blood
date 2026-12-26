@@ -1,0 +1,117 @@
+/// Explosivos colocados: mecha con la hora del mundo, explosión por daño precalculado y cadenas en cola.
+/// Espejo de `explosives.ts`.
+namespace amon.server
+
+/// Margen al llegar a la cara donde está apoyado o pegado algo para que esa misma cara no tape a quien la ve.
+const BLAST_FACE_MARGIN: f64 = 0.08
+/// Profundidad máxima detrás del plano golpeado: menos que media puerta (0,08 m) para bloquear la cara interior.
+const BLAST_DEPTH_MARGIN: f64 = 0.025
+
+@derive(Copy)
+priv struct PieceHit { piece: u32, damage: u32 }
+@derive(Copy)
+priv struct PlayerHit { victim: u32, damage: u32, distance: f64 }
+
+/// Línea de vista libre hasta un punto sobre una cara o superficie, rechazando el otro lado incluso de una puerta (0,08 m).
+priv fn blast_clear(mut g: Core, x: f64, y: f64, z: f64, to: amon.protocol.Vec3) -> bool {
+    let dist = apart(to, amon.protocol.Vec3 { x, y, z })
+    if dist <= 1e-4 { return true }
+    let hit = amon.sim.RayHit {}
+    if !amon.sim.raycast_world(mut g.terrain, amon.sim.ray_between(x, y, z, to.x, to.y, to.z), mut hit, mut g.scratch) { return true }
+    if hit.distance < dist - BLAST_FACE_MARGIN { return false }
+    let along = (to.x - hit.x) * hit.nx + (to.y - hit.y) * hit.ny + (to.z - hit.z) * hit.nz
+    -along <= BLAST_DEPTH_MARGIN
+}
+
+/// Desde el pecho o desde los ojos.
+priv fn sees_blast(mut g: Core, s: amon.sim.PlayerState, pos: amon.protocol.Vec3) -> bool {
+    blast_clear(mut g, s.x, s.y + amon.sim.player_height(s.crouching) * 0.5, s.z, pos) || blast_clear(mut g, s.x, s.y + amon.sim.eye_height(s.crouching), s.z, pos)
+}
+
+/// Explotan ahora, y en cadena lo que alcancen: siempre con cola, sin recursión.
+pub fn detonate(mut g: Core, bombs: Vec<u32>) {
+    let queue: Vec<u32> = []
+    for id in bombs { enqueue_bomb(g, mut queue, id) }
+    let next: u64 = 0
+    while next < queue.len() {
+        let id = queue[next]
+        next += 1
+        blow_up(mut g, id, mut queue)
+    }
+}
+
+/// `queue` guarda también las que ya explotaron: ninguna entra dos veces.
+priv fn enqueue_bomb(g: Core, mut queue: Vec<u32>, id: u32) {
+    if g.pieces.at(id).is_some() && !queue.contains(id) { queue.push(id) }
+}
+
+priv fn blow_up(mut g: Core, id: u32, mut queue: Vec<u32>) {
+    let .Some(b) = g.pieces.at(id) else { return }
+    let bomb = g.pieces.rows[b].piece
+    let .Some(def) = amon.game.explosive_def(bomb.piece) else { return }
+    let pos = bomb.pos
+    let attached_to = g.pieces.rows[b].extra.attached_to ?? 0
+
+    // Sacar el explosivo antes de calcular rayos y daños para que no tape ni se pegue a sí mismo.
+    let _ = g.remove_pieces([id])
+    g.broadcast_near(pos.x, pos.z, .ImpactFx { kind: amon.protocol.ImpactKind.EXPLOSION, pos })
+
+    // 1. Precalcular todo el daño a piezas y jugadores antes de sacar nada.
+    let ids: Vec<u32> = []
+    g.piece_grid.near(pos.x, pos.z, def.radius + amon.game.PIECE_REACH, mut ids)
+    let piece_hits: Vec<PieceHit> = []
+    for other in ids {
+        let .Some(i) = g.pieces.at(other) else { continue }
+        let p = g.pieces.rows[i].piece
+        let distance = amon.game.distance_to_piece(placed_of(p), pos.x, pos.y, pos.z)
+        let damage = amon.game.explosion_piece_damage(bomb.piece, p.piece, distance, attached_to != 0 && other == attached_to)
+        if damage > 0 { piece_hits.push(PieceHit { piece: other, damage }) }
+    }
+    let player_hits: Vec<PlayerHit> = []
+    for k in 0..g.players.rows.len() {
+        let victim = g.players.rows[k].id
+        if g.players.rows[k].dead || (!g.rules.pvp && victim != bomb.owner) { continue }
+        let s = g.players.rows[k].state
+        let y = std.f64.max(s.y, std.f64.min(s.y + amon.sim.player_height(s.crouching), pos.y))
+        let distance = apart(amon.protocol.Vec3 { x: s.x, y, z: s.z }, pos)
+        if !(distance <= def.radius) || !sees_blast(mut g, s, pos) { continue }
+        let damage = amon.game.explosion_player_damage(bomb.piece, distance)
+        if damage > 0 { player_hits.push(PlayerHit { victim, damage, distance }) }
+    }
+
+    // 2. Aplicar daño a piezas y encolar explosivos que se rompen o pierden apoyo.
+    let broken: Vec<u32> = []
+    for h in piece_hits {
+        let .Some(i) = g.pieces.at(h.piece) else { continue }
+        let p = g.pieces.rows[i].piece
+        g.pieces.rows[i].extra.damaged_at = .Some(g.world_ms)
+        if h.damage < p.hp {
+            g.pieces.rows[i].piece.hp = p.hp - h.damage.to_u16()
+            g.update_piece(h.piece)
+            continue
+        }
+        g.pieces.rows[i].piece.hp = 0
+        if amon.game.explosive_def(p.piece).is_some() { enqueue_bomb(g, mut queue, h.piece) } else { broken.push(h.piece) }
+    }
+    if !broken.is_empty() { for fallen in g.remove_pieces(broken) { enqueue_bomb(g, mut queue, fallen) } }
+
+    // 3. Aplicar daño a jugadores.
+    let killer: u32 = 0
+    let name = ""
+    if g.players.at(bomb.owner) is .Some(k) {
+        killer = bomb.owner
+        name = g.players.rows[k].name.clone()
+    }
+    let item = amon.game.item_of_piece(bomb.piece)
+    for h in player_hits { hurt_direct(mut g, h.victim, h.damage.to_f64(), Blame { killer, name: name.clone(), item, distance: h.distance, from_x: pos.x, from_z: pos.z }) }
+}
+
+/// Revisa mechas vencidas en cada paso.
+pub fn step_explosives(mut g: Core) {
+    if g.explosives.len() == 0 { return }
+    let due: Vec<u32> = []
+    for id in g.explosives.items_view() {
+        if g.pieces.at(id) is .Some(i) && g.world_ms >= (g.pieces.rows[i].extra.detonate_at ?? 0.0) { due.push(id) }
+    }
+    if !due.is_empty() { detonate(mut g, due) }
+}

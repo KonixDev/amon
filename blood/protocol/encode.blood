@@ -1,0 +1,358 @@
+/// De mensaje a bytes: el id y los campos en el orden de docs/CONTRATOS.md §5 y §11.
+namespace amon.protocol
+
+/// Agrega el mensaje al final de `out`. `false` = algún valor no entra en su campo (el `RangeError` de
+/// TypeScript) y `out` queda como estaba.
+pub fn encode_client(m: ClientMessage, mut out: std.bytes.Bytes) -> bool {
+    let start = out.len()
+    try {
+        put_client(m, mut out)?
+        true
+    } catch {
+        Refused {} => {
+            out.truncate(start)
+            false
+        }
+    }
+}
+
+pub fn encode_server(m: ServerMessage, mut out: std.bytes.Bytes) -> bool {
+    let start = out.len()
+    try {
+        put_server(m, mut out)?
+        true
+    } catch {
+        Refused {} => {
+            out.truncate(start)
+            false
+        }
+    }
+}
+
+/// Id del mensaje (el primer byte).
+pub fn ClientMessage.id(m: ClientMessage) -> u8 {
+    match m {
+        .Hello { .. } => 1
+        .Input { .. } => 2
+        .Fire { .. } => 3
+        .Swing { .. } => 4
+        .Reload => 5
+        .SelectSlot { .. } => 6
+        .MoveItem { .. } => 7
+        .Build { .. } => 8
+        .Interact { .. } => 9
+        .Chat { .. } => 10
+        .Respawn => 11
+        .Ping { .. } => 12
+        .UseItem { .. } => 13
+        .Craft { .. } => 14
+        .CancelCraft { .. } => 15
+        .Upgrade { .. } => 16
+        .Repair { .. } => 17
+        .Demolish { .. } => 18
+        .Use { .. } => 19
+        .CloseContainer => 20
+        .Transfer { .. } => 21
+        .Learn { .. } => 22
+        .DropItem { .. } => 23
+        .RespawnAt { .. } => 24
+    }
+}
+
+priv fn put_slot(mut out: std.bytes.Bytes, slot: u8) fails { Refused } {
+    put_u8_if(mut out, slot, slot < INVENTORY_SLOTS)?
+}
+
+priv fn put_item(mut out: std.bytes.Bytes, item: u8) fails { Refused } {
+    put_u8_if(mut out, item, ItemId.known(item))?
+}
+
+priv fn put_client(m: ClientMessage, mut out: std.bytes.Bytes) fails { Refused } {
+    out.push_byte(m.id())
+    match m {
+        .Hello { protocol, worldgen, name, token, password } => {
+            out.push_u16_le(protocol)
+            out.push_u16_le(worldgen)
+            put_str(mut out, name, MAX_NAME)?
+            accept(token.len() == TOKEN_BYTES)?
+            out.push_bytes(token)
+            put_str(mut out, password, MAX_PASSWORD)?
+        }
+        .Input { seq, buttons, yaw, pitch } => {
+            accept(buttons <= BUTTONS_MASK && pitch_ok(pitch))?
+            out.push_u32_le(seq)
+            out.push_u16_le(buttons)
+            put_f32(mut out, yaw)?
+            put_f32(mut out, pitch)?
+        }
+        .Fire { shot_id, origin, dir, time } => {
+            out.push_u32_le(shot_id)
+            put_vec3(mut out, origin)?
+            put_unit3(mut out, dir)?
+            out.push_u32_le(time)
+        }
+        .Swing { yaw, pitch, time } => {
+            accept(pitch_ok(pitch))?
+            put_f32(mut out, yaw)?
+            put_f32(mut out, pitch)?
+            out.push_u32_le(time)
+        }
+        .Reload | .Respawn | .CloseContainer => {}
+        .SelectSlot { slot } | .UseItem { slot } => put_slot(mut out, slot)?
+        .MoveItem { from, to, count } => {
+            put_slot(mut out, from)?
+            put_slot(mut out, to)?
+            out.push_u16_le(count)
+        }
+        .Build { piece, target_id, socket, pos, yaw } => {
+            put_u8_if(mut out, piece, PieceKind.known(piece))?
+            out.push_u32_le(target_id)
+            out.push_byte(socket)
+            put_vec3(mut out, pos)?
+            put_f32(mut out, yaw)?
+        }
+        .Interact { entity_id } => out.push_u32_le(entity_id)
+        .Chat { text } => put_str(mut out, text, MAX_CHAT)?
+        .Ping { client_time } => put_f64(mut out, client_time)?
+        .Craft { item, count } => {
+            put_item(mut out, item)?
+            put_u8_if(mut out, count, craft_count_ok(count))?
+        }
+        .CancelCraft { index } => put_u8_if(mut out, index, index < MAX_CRAFT_JOBS)?
+        .Upgrade { piece_id, tier } => {
+            out.push_u32_le(piece_id)
+            put_u8_if(mut out, tier, Tier.known(tier))?
+        }
+        .Repair { piece_id } | .Demolish { piece_id } | .RespawnAt { piece_id } => out.push_u32_le(piece_id)
+        .Use { piece_id, action, code } => {
+            out.push_u32_le(piece_id)
+            put_u8_if(mut out, action, UseAction.known(action))?
+            put_str(mut out, code, CODE_LENGTH)?
+        }
+        .Transfer { from_side, from, to_side, to, count } => {
+            put_u8_if(mut out, from_side, Side.known(from_side))?
+            put_u8_if(mut out, from, from < MAX_CONTAINER_SLOTS)?
+            put_u8_if(mut out, to_side, Side.known(to_side))?
+            put_u8_if(mut out, to, to < MAX_CONTAINER_SLOTS || to == ANY_SLOT)?
+            out.push_u16_le(count)
+        }
+        .Learn { item } => put_item(mut out, item)?
+        .DropItem { slot, count } => {
+            put_slot(mut out, slot)?
+            out.push_u16_le(count)
+        }
+    }
+}
+
+priv fn put_self(mut out: std.bytes.Bytes, me: SelfState) fails { Refused } {
+    put_vec3(mut out, me.pos)?
+    put_vec3(mut out, me.vel)?
+    put_u8_if(mut out, me.flags, me.flags <= PLAYER_FLAGS_MASK)?
+    out.push_byte(me.hp)
+    out.push_byte(me.hunger)
+    out.push_byte(me.thirst)
+}
+
+priv fn put_player(mut out: std.bytes.Bytes, p: PlayerSnapshot) fails { Refused } {
+    out.push_u32_le(p.id)
+    put_centimetres(mut out, p.x)?
+    put_centimetres(mut out, p.y)?
+    put_centimetres(mut out, p.z)?
+    put_yaw16(mut out, p.yaw)?
+    put_pitch16(mut out, p.pitch)?
+    put_u8_if(mut out, p.flags, p.flags <= PLAYER_FLAGS_MASK)?
+    put_item(mut out, p.item)?
+}
+
+priv fn put_piece(mut out: std.bytes.Bytes, p: BuildPiece) fails { Refused } {
+    out.push_u32_le(p.id)
+    put_u8_if(mut out, p.piece, PieceKind.known(p.piece))?
+    put_u8_if(mut out, p.tier, Tier.known(p.tier))?
+    put_vec3(mut out, p.pos)?
+    put_f32(mut out, p.yaw)?
+    out.push_u16_le(p.hp)
+    out.push_u32_le(p.owner)
+    put_u8_if(mut out, p.state, p.state <= PIECE_STATE_MASK)?
+}
+
+priv fn put_inventory_slot(mut out: std.bytes.Bytes, s: InventorySlot) fails { Refused } {
+    put_item(mut out, s.item)?
+    out.push_u16_le(s.count)
+    out.push_u16_le(s.extra)
+}
+
+priv fn put_server(m: ServerMessage, mut out: std.bytes.Bytes) fails { Refused } {
+    match m {
+        .Welcome { protocol, worldgen, player_id, seed, size, time, day_time, day_length_sec, server_name, pos, yaw } => {
+            accept(world_size_ok(size) && day_time_ok(day_time))?
+            out.push_byte(64)
+            out.push_u16_le(protocol)
+            out.push_u16_le(worldgen)
+            out.push_u32_le(player_id)
+            out.push_u32_le(seed)
+            out.push_u16_le(size)
+            out.push_u32_le(time)
+            put_f32(mut out, day_time)?
+            out.push_u32_le(day_length_sec)
+            put_str(mut out, server_name, MAX_SERVER_NAME)?
+            put_vec3(mut out, pos)?
+            put_f32(mut out, yaw)?
+        }
+        .Reject { code, detail } => {
+            out.push_byte(65)
+            put_u8_if(mut out, code, RejectCode.known(code))?
+            put_str(mut out, detail, MAX_DETAIL)?
+        }
+        .Snapshot { time, ack_seq, me, players } => {
+            out.push_byte(66)
+            out.push_u32_le(time)
+            out.push_u32_le(ack_seq)
+            put_self(mut out, me)?
+            put_count(mut out, players.len(), MAX_SNAPSHOT_PLAYERS, PLAYER_BYTES)?
+            for p in players { put_player(mut out, p)? }
+        }
+        .EntityEnter { id, kind, name, pos, vel, item } => {
+            out.push_byte(67)
+            out.push_u32_le(id)
+            put_u8_if(mut out, kind, EntityKind.known(kind))?
+            put_str(mut out, name, MAX_NAME)?
+            put_vec3(mut out, pos)?
+            put_vec3(mut out, vel)?
+            put_item(mut out, item)?
+        }
+        .EntityLeave { id } => {
+            out.push_byte(68)
+            out.push_u32_le(id)
+        }
+        .BuildAdd { pieces } => {
+            out.push_byte(69)
+            put_count(mut out, pieces.len(), MAX_LIST, PIECE_BYTES)?
+            for p in pieces { put_piece(mut out, p)? }
+        }
+        .BuildUpdate { id, hp, tier, state } => {
+            out.push_byte(70)
+            out.push_u32_le(id)
+            out.push_u16_le(hp)
+            put_u8_if(mut out, tier, Tier.known(tier))?
+            put_u8_if(mut out, state, state <= PIECE_STATE_MASK)?
+        }
+        .BuildRemove { id } => {
+            out.push_byte(71)
+            out.push_u32_le(id)
+        }
+        .ResourceState { resources } => {
+            out.push_byte(72)
+            put_count(mut out, resources.len(), MAX_LIST, RESOURCE_BYTES)?
+            for e in resources {
+                out.push_u32_le(e.resource_id)
+                out.push_byte(e.hp)
+            }
+        }
+        .Inventory { slots, selected } => {
+            out.push_byte(73)
+            accept(slots.len() == INVENTORY_SLOTS)?
+            for s in slots { put_inventory_slot(mut out, s)? }
+            put_slot(mut out, selected)?
+        }
+        .ShotFx { shooter_id, item, origin, dir } => {
+            out.push_byte(74)
+            out.push_u32_le(shooter_id)
+            put_item(mut out, item)?
+            put_vec3(mut out, origin)?
+            put_unit3(mut out, dir)?
+        }
+        .ImpactFx { kind, pos } => {
+            out.push_byte(75)
+            put_u8_if(mut out, kind, ImpactKind.known(kind))?
+            put_vec3(mut out, pos)?
+        }
+        .HitConfirm { zone, damage, killed } => {
+            out.push_byte(76)
+            put_u8_if(mut out, zone, HitZone.known(zone))?
+            out.push_byte(damage)
+            put_bool(mut out, killed)
+        }
+        .Hurt { damage, from_yaw } => {
+            out.push_byte(77)
+            out.push_byte(damage)
+            put_f32(mut out, from_yaw)?
+        }
+        .Death { killer_id, killer_name, item, distance } => {
+            out.push_byte(78)
+            out.push_u32_le(killer_id)
+            put_str(mut out, killer_name, MAX_NAME)?
+            put_item(mut out, item)?
+            put_f32(mut out, distance)?
+        }
+        .KillFeed { killer, victim, item } => {
+            out.push_byte(79)
+            put_str(mut out, killer, MAX_NAME)?
+            put_str(mut out, victim, MAX_NAME)?
+            put_item(mut out, item)?
+        }
+        .ChatMsg { from, text, kind } => {
+            out.push_byte(80)
+            put_str(mut out, from, MAX_NAME)?
+            put_str(mut out, text, MAX_CHAT)?
+            put_u8_if(mut out, kind, ChatKind.known(kind))?
+        }
+        .ActionResult { action, code } => {
+            out.push_byte(81)
+            put_u8_if(mut out, action, ActionKind.known(action))?
+            put_u8_if(mut out, code, ActionCode.known(code))?
+        }
+        .Pong { client_time, time } => {
+            out.push_byte(82)
+            put_f64(mut out, client_time)?
+            out.push_u32_le(time)
+        }
+        .Gathered { item, count } => {
+            out.push_byte(83)
+            put_item(mut out, item)?
+            out.push_u16_le(count)
+        }
+        .DayTime { day_time } => {
+            out.push_byte(84)
+            accept(day_time_ok(day_time))?
+            put_f32(mut out, day_time)?
+        }
+        .Container { piece_id, piece, on, slots } => {
+            out.push_byte(85)
+            out.push_u32_le(piece_id)
+            put_u8_if(mut out, piece, PieceKind.known(piece))?
+            put_bool(mut out, on)
+            put_count(mut out, slots.len(), MAX_CONTAINER_SLOTS, SLOT_BYTES)?
+            for s in slots { put_inventory_slot(mut out, s)? }
+        }
+        .ContainerClosed => out.push_byte(86)
+        .CraftQueue { jobs } => {
+            out.push_byte(87)
+            put_count(mut out, jobs.len(), MAX_CRAFT_JOBS, JOB_BYTES)?
+            for j in jobs {
+                put_item(mut out, j.item)?
+                out.push_byte(j.count)
+                out.push_u32_le(j.left_ms)
+                out.push_u32_le(j.total_ms)
+            }
+        }
+        .Blueprints { items } => {
+            out.push_byte(88)
+            put_count(mut out, items.len(), MAX_BLUEPRINTS, 1)?
+            for item in items { put_item(mut out, item)? }
+        }
+        .Claim { state, upkeep_sec } => {
+            out.push_byte(89)
+            put_u8_if(mut out, state, ClaimState.known(state))?
+            out.push_u32_le(upkeep_sec)
+        }
+        .Beds { beds } => {
+            out.push_byte(90)
+            put_count(mut out, beds.len(), MAX_BEDS, BED_BYTES)?
+            for b in beds {
+                out.push_u32_le(b.piece_id)
+                put_vec3(mut out, b.pos)?
+                out.push_u32_le(b.ready_in_ms)
+            }
+        }
+    }
+}

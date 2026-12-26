@@ -1,0 +1,164 @@
+namespace amon.server
+
+const BACKUP_EVERY_MS: f64 = 3600000.0
+const BACKUPS_KEPT: u64 = 5
+const INFO_EVERY_MS: f64 = 250.0
+
+/// Un renglón de la consola, o que se cortó.
+enum Typed { Line { text: str }, End }
+
+priv fn now_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1e6 }
+/// Que nadie lea la consola no es motivo para caerse.
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+/// Espera renglones en su propio hilo: leer la entrada estándar traba, y en Windows no se la puede sumar a `Poll`.
+priv fn read_console(lines: std.sync.Channel<Typed>) needs { std.sys.Stdio } {
+    let text = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut text) ?? 0
+        let at: u64 = 0
+        loop (i: u64 = 0) {
+            if i >= text.len() { break }
+            if text.byte(i) == '\n' {
+                let _ = lines.send(.Line(std.text.from_utf8_lossy(text.view_range(at, i))))
+                at = i + 1
+            }
+            continue(i + 1)
+        }
+        text.consume(at)
+        if text.len() > 65536 { text.clear() }
+        if n == 0 { break }
+    }
+    let _ = lines.send(.End)
+}
+
+/// La partida, el juego y la red juntos: lo que pasa entre un aviso y el siguiente.
+linear struct Server { store: Store, game: Game, net: Net, out: Outbox }
+
+/// Manda lo que dejó el juego y hace lo que pidió.
+priv fn settle(mut s: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio } {
+    let asked = s.game.requests()
+    for conn in asked.greeted { s.net.greeted(conn) }
+    for line in asked.log { say(line) }
+    for ban in asked.bans {
+        try { s.store.ban(ban.identity, ban.name)? } catch { e => std.sys.Stdio.eprintln(Texts.save_error(e.message)) }
+    }
+    s.net.flush_outbox(mut s.out)
+    if asked.save { let _ = save(mut s) }
+}
+
+priv fn save(mut s: Server) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio } {
+    let changes = s.game.changes()
+    let ok = try { s.store.save(changes)?; true } catch { e => { std.sys.Stdio.eprintln(Texts.save_error(e.message)); false } }
+    s.game.saved(ok, mut s.out)
+    s.net.flush_outbox(mut s.out)
+    ok
+}
+
+/// Lee la configuración, abre la partida, arma el mundo y escucha. Deja dicho dónde está.
+priv fn start() -> Server needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Dns } fails { StartError } {
+    let layout = layout_of(std.sys.Process.self_path() ?? "", std.sys.Env.var("AMON_CLIENT") ?? "", std.sys.Fs.resolve(".") ?? "/")
+    let random = std.sys.Random.bytes(4) ?? { fail StartError { message: Texts.NO_RANDOM } }
+    let loaded = load_config(std.os.args(), layout.data_dir, std.bytes.load_u32_le(random, 0))?
+    let config = loaded.config.clone()
+    let store = Store.open(loaded.dir, config.seed, config.size)?
+    errdefer Store.close(move store)
+    let saved = try { store.load()? } catch { e => fail StartError { message: e.message } }
+    let world = amon.worldgen.create_world(amon.worldgen.WorldParams { seed: config.seed, size: config.size })
+    let game = Game.new(config, move world, move saved, now_ms())
+    let net = Net.listen(config.host, config.port)?
+    net.set_root(layout.client_dir)
+    net.set_info(game.info_json())
+    let title = "${amon.config.GAME_NAME} ${amon.config.GAME_VERSION}"
+    say(Texts.started(title, config.name, net.port(), config.seed, config.size, loaded.dir, lan_addresses(interfaces())))
+    Server { store: move store, game, net, out: Outbox.new() }
+}
+
+/// Avisa, guarda y corta. El código de salida.
+priv fn stop(move s: Server) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    s.game.shutdown(mut s.out)
+    settle(mut s)
+    let ok = save(mut s)
+    let events: Vec<NetEvent> = []
+    // Un instante para que salga el aviso de cierre antes de cortar.
+    let until = now_ms() + 500.0
+    while s.net.unsent() && now_ms() < until { try { s.net.poll(10_000_000, mut events)? } catch { _ => break } }
+    s.net.shutdown()
+    let Server { store, game: _, net: _, out: _ } = move s
+    Store.close(move store)
+    if ok { 0 } else { 1 }
+}
+
+/// Un paso cada 1/30 s: entre uno y otro se duerme esperando a la red.
+priv fn run(mut s: Server, lines: std.sync.Channel<Typed>, signals: std.sys.SignalWatcher, is_child: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    let events: Vec<NetEvent> = []
+    let backlog: Vec<Backlog> = []
+    let next_backup = now_ms() + BACKUP_EVERY_MS
+    let next_info: f64 = 0.0
+    loop {
+        s.net.poll((s.game.ms_until_next_step(now_ms()) * 1e6).to_u64(), mut events)?
+        let now = now_ms()
+        for e in events { s.game.handle(e, now, mut s.out) }
+        if !events.is_empty() { settle(mut s) }
+        if s.game.ms_until_next_step(now) <= 0.0 {
+            s.net.backlog(mut backlog)
+            s.game.step(now, backlog, mut s.out)
+            settle(mut s)
+        }
+        while lines.try_recv() is .Ok(typed) {
+            let .Line(text) = typed else {
+                if is_child { return }
+                break
+            }
+            let order = text.trim()
+            if order == "" { continue }
+            if order == "stop" { return }
+            if order.lower() == "save" || order.lower() == "/save" { say(if save(mut s) { Texts.SAVED } else { Texts.SAVE_FAILED }); continue }
+            let answer = s.game.command(order, mut s.out)
+            settle(mut s)
+            say(answer)
+        }
+        if std.sys.Signals.try_recv(signals)? is .Some(_) { return }
+        if now >= next_info {
+            next_info = now + INFO_EVERY_MS
+            s.net.set_info(s.game.info_json())
+        }
+        if now >= next_backup {
+            next_backup = now + BACKUP_EVERY_MS
+            try { let _ = s.store.backup(std.sys.Clock.wall(), BACKUPS_KEPT)? } catch { e => std.sys.Stdio.eprintln(Texts.backup_failed(e.message)) }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Si se va quien leía la consola, se guarda y se cierra como siempre en vez de morir ahí.
+        std.sys.Process.ignore_sigpipe()
+        // Lo levantó el programa de escritorio: sin consola propia, y se cierra guardando cuando el programa deja de estar.
+        let is_child = std.sys.Env.var("AMON_CHILD") == .Some("1")
+        let server = try { start()? } catch {
+            e => {
+                std.sys.Stdio.eprintln(e.message)
+                // Con doble clic, la ventana se cierra junto con el proceso y nadie llega a leer el motivo.
+                if !is_child && std.sys.Stdio.is_tty(0) {
+                    std.sys.Stdio.write_out(Texts.PRESS_ENTER) ?? ()
+                    let _ = std.sys.Stdio.read_in(mut std.bytes.Bytes.new()) ?? 0
+                }
+                return e.exit_code
+            }
+        }
+        // Antes que cualquier hilo, para que en Linux ninguno se quede con la señal.
+        let signals = std.sys.Signals.open([.Int, .Term, .Hup]) ?? { return stop(move server) }
+        let lines: std.sync.Channel<Typed> = std.sync.Channel.new(64)
+        scope {
+            let console = fork { read_console(lines) }
+            try { run(mut server, lines, signals, is_child)? } catch { e => std.sys.Stdio.eprintln(Texts.io("")) }
+            // El hilo de la consola sigue esperando un renglón que no va a llegar: se sale sin él.
+            std.sys.Process.exit(stop(move server))
+            std.tasks.Task.join_ok(move console)
+        }
+        std.sync.Channel.release(move lines)
+        signals.close() ?? ()
+        0
+    }
+}

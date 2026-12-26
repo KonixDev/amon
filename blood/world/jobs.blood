@@ -1,0 +1,168 @@
+/// Cola con prioridad delante de los Workers. Lo que deja de hacer falta se cancela antes de salir.
+namespace amon.world
+
+pub const JOB_TILE: u8 = 1
+pub const JOB_SECTOR: u8 = 2
+pub const JOB_GRASS: u8 = 3
+pub const JOB_DEPTH: u8 = 4
+
+@derive(Copy, Eq)
+pub struct Job {
+    pub kind: u8
+    /// Nivel de la baldosa.
+    pub level: u8 = 0
+    /// Esquina de la baldosa en metros, o número de sector.
+    pub a: i32 = 0
+    pub b: i32 = 0
+    /// Metros a la cámara, ya corregidos por dirección: sale primero el menor.
+    pub priority: f64 = 0.0
+}
+
+/// Dos trabajos con la misma clave son el mismo pedido.
+pub fn Job.key(j: Job) -> u64 {
+    (j.kind.to_u64() << 60) | (j.level.to_u64() << 56) | ((j.a + 1048576).to_u64() << 28) | (j.b + 1048576).to_u64()
+}
+
+/// Un trabajo que sale para un Worker.
+@derive(Copy)
+pub struct Sent { pub id: u32, pub worker: u32, pub job: Job }
+
+@derive(Copy)
+priv struct Failure { key: u64, times: u32 }
+
+/// Pocos trabajos adentro de cada Worker: lo recién pedido no espera atrás de lo viejo.
+const PER_WORKER: u32 = 2
+/// Un trabajo que falla esta cantidad de veces no se vuelve a pedir.
+pub const MAX_ATTEMPTS: u32 = 3
+const FALLEN: u32 = 0xffff_ffff
+
+pub struct JobQueue {
+    pub cancelled: u32 = 0
+    priv pending: Vec<Job> = []
+    priv flying: Vec<Sent> = []
+    /// Trabajos por Worker; `FALLEN` = caído.
+    priv load: Vec<u32> = []
+    priv failures: Vec<Failure> = []
+    priv next_id: u32 = 1
+    /// Claves de lo pedido, ordenadas: para saber qué se cancela.
+    priv keys: Vec<u64> = []
+}
+
+pub fn JobQueue.new(workers: u32) -> JobQueue { JobQueue { load: Vec.filled(workers.to_u64(), 0) } }
+
+priv fn has_key(sorted: [u64], key: u64) -> bool {
+    let low: u64 = 0
+    let high = sorted.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if sorted[mid] < key { low = mid + 1 } else { high = mid }
+    }
+    low < sorted.len() && sorted[low] == key
+}
+
+/// Reemplaza todo lo pendiente por la lista nueva; lo que ya está adentro de un Worker sigue. Después hay que vaciar `next`.
+pub fn JobQueue.replace(mut q: JobQueue, jobs: Vec<Job>) {
+    q.keys.clear()
+    for j in jobs { q.keys.push(j.key()) }
+    q.keys.sort()
+    for i in 0..q.pending.len() { if !has_key(q.keys, q.pending[i].key()) { q.cancelled += 1 } }
+    q.pending.clear()
+    for j in jobs { if !q.is_flying(j.key()) && q.failed_times(j.key()) < MAX_ATTEMPTS { q.pending.push(j) } }
+}
+
+pub fn JobQueue.is_flying(q: JobQueue, key: u64) -> bool {
+    for i in 0..q.flying.len() { if q.flying[i].job.key() == key { return true } }
+    false
+}
+
+pub fn JobQueue.failed_times(q: JobQueue, key: u64) -> u32 {
+    for i in 0..q.failures.len() { if q.failures[i].key == key { return q.failures[i].times } }
+    0
+}
+
+/// El próximo trabajo para mandar; `.None` si no queda nada o están todos ocupados.
+pub fn JobQueue.next(mut q: JobQueue) -> Option<Sent> {
+    if q.pending.len() == 0 || q.load.len() == 0 { return .None }
+    let worker: u64 = 0
+    for i in 1..q.load.len() { if q.load[i] < q.load[worker] { worker = i } }
+    if q.load[worker] >= PER_WORKER { return .None }
+    let best: u64 = 0
+    for i in 1..q.pending.len() { if q.pending[i].priority < q.pending[best].priority { best = i } }
+    let sent = Sent { id: q.next_id, worker: worker.to_u32(), job: q.pending[best] }
+    q.next_id = q.next_id.wrapping_add(1)
+    let last = q.pending.len() - 1
+    q.pending[best] = q.pending[last]
+    q.pending.truncate(last)
+    q.flying.push(sent)
+    q.load[worker] += 1
+    .Some(sent)
+}
+
+/// Saca de vuelo el trabajo `id` y lo devuelve.
+priv fn land(mut q: JobQueue, id: u32) -> Option<Job> {
+    for i in 0..q.flying.len() {
+        let sent = q.flying[i]
+        if sent.id != id { continue }
+        let last = q.flying.len() - 1
+        q.flying[i] = q.flying[last]
+        q.flying.truncate(last)
+        if q.load[sent.worker] != FALLEN { q.load[sent.worker] -= 1 }
+        return .Some(sent.job)
+    }
+    .None
+}
+
+/// El trabajo terminado; `.None` si nadie lo esperaba.
+pub fn JobQueue.finish(mut q: JobQueue, id: u32) -> Option<Job> {
+    let .Some(job) = land(mut q, id) else { return .None }
+    for i in 0..q.failures.len() {
+        if q.failures[i].key != job.key() { continue }
+        let last = q.failures.len() - 1
+        q.failures[i] = q.failures[last]
+        q.failures.truncate(last)
+        break
+    }
+    .Some(job)
+}
+
+/// El trabajo falló: queda libre para pedirlo de nuevo, hasta `MAX_ATTEMPTS`.
+pub fn JobQueue.fail_job(mut q: JobQueue, id: u32) -> Option<Job> {
+    let .Some(job) = land(mut q, id) else { return .None }
+    for i in 0..q.failures.len() {
+        if q.failures[i].key == job.key() {
+            q.failures[i].times += 1
+            return .Some(job)
+        }
+    }
+    q.failures.push(Failure { key: job.key(), times: 1 })
+    .Some(job)
+}
+
+/// El Worker se cayó: no recibe más nada y lo que tenía adentro queda libre.
+pub fn JobQueue.retire(mut q: JobQueue, worker: u32) {
+    q.load[worker] = FALLEN
+    let kept: u64 = 0
+    for i in 0..q.flying.len() {
+        if q.flying[i].worker == worker { continue }
+        q.flying[kept] = q.flying[i]
+        kept += 1
+    }
+    q.flying.truncate(kept)
+}
+
+/// Lo que espera más lo que está en un Worker.
+pub fn JobQueue.size(q: JobQueue) -> u64 { q.pending.len() + q.flying.len() }
+
+/// Ya no va a llegar nada más: no quedan Workers, o lo único que falta agotó sus intentos.
+pub fn JobQueue.stuck(q: JobQueue) -> bool {
+    let alive = false
+    for i in 0..q.load.len() { if q.load[i] != FALLEN { alive = true } }
+    if !alive { return true }
+    if q.size() > 0 { return false }
+    for i in 0..q.failures.len() { if q.failures[i].times >= MAX_ATTEMPTS { return true } }
+    false
+}
+
+/// ¿Hay que cortar la carga? Solo si no alcanza para jugar y ya no queda nada por llegar: un trabajo no
+/// esencial (pasto, profundidad del mar) que agotó sus intentos no puede frenar la entrada.
+pub fn load_failed(ready: bool, idle: bool, stuck: bool) -> bool { !ready && idle && stuck }

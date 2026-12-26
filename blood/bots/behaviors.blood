@@ -1,0 +1,363 @@
+/// Qué hace cada bot. Juegan con las reglas: lo que gastan lo juntan.
+namespace amon.bots
+
+@derive(Copy, Eq)
+pub enum Mode { Still, Walk, Gather, Build, Fight }
+
+pub const MODE_NAMES: [str; 5] = ["quieto", "caminar", "juntar", "construir", "pelear"]
+priv const MODES: [Mode; 5] = [Mode.Still, Mode.Walk, Mode.Gather, Mode.Build, Mode.Fight]
+/// Cómo se reparten en `mixto`: de a cinco, uno de cada uno.
+priv const MIX: [Mode; 5] = [Mode.Build, Mode.Fight, Mode.Gather, Mode.Walk, Mode.Still]
+
+pub fn Mode.name(m: Mode) -> str {
+    for i in 0..5u64 { if MODES[i] == m { return MODE_NAMES[i].clone() } }
+    ""
+}
+
+/// Modo del bot número `index` según lo que se pidió; `.None` si no existe.
+pub fn mode_for(name: str, index: u64) -> Option<Mode> {
+    if name == "mixto" { return .Some(MIX[index % 5]) }
+    for i in 0..5u64 { if MODE_NAMES[i] == name { return .Some(MODES[i]) } }
+    .None
+}
+
+/// Lo que se sabe de otro bot del mismo proceso.
+@derive(Copy, Eq)
+pub struct Mate { pub at: Point = Point {}, pub playing: bool = false }
+
+pub fn yaw_to(from: Point, to: Point) -> f64 { std.f64.atan2(from.x - to.x, from.z - to.z) }
+priv fn spot_of_player(p: amon.protocol.PlayerSnapshot) -> Point { Point { x: p.x, z: p.z } }
+
+// ───────────────────────────── caminar ─────────────────────────────
+
+priv const LOOK_AHEAD: f64 = 1.8
+/// Agua hasta la cintura: más hondo se rodea.
+priv const MAX_WADE: f64 = 0.9
+priv const DETOURS: [f64; 10] = [0.0, 0.5, -0.5, 1.0, -1.0, 1.6, -1.6, 2.3, -2.3, 3.141592653589793]
+priv const THINK_MS: f64 = 150.0
+priv const STUCK_MS: f64 = 1200.0
+
+/// Va a un punto rodeando árboles, piezas y agua. Sin mapa: tantea adelante y, si no avanza, salta y se corre.
+priv struct Walker {
+    yaw: f64 = 0.0
+    think_at: f64 = 0.0
+    check_at: f64 = 0.0
+    from: Point = Point {}
+    escape_until: f64 = 0.0
+    side: f64 = 1.0
+}
+
+/// `ignore` = el árbol al que va, que no estorba.
+priv fn go(mut r: Walker, b: Bot, mut w: Field, mut k: amon.sim.Scratch, now: f64, to: Point, run: bool, ignore: u32) -> Intent {
+    let here = b.at()
+    if now >= r.check_at {
+        if r.check_at > 0.0 && now < r.check_at + STUCK_MS && flat(r.from, here) < 0.8 {
+            r.escape_until = now + 700.0
+            r.side = -r.side
+        }
+        r.check_at = now + STUCK_MS
+        r.from = here
+    }
+    if now < r.escape_until { return Intent { buttons: amon.protocol.Button.FORWARD | amon.protocol.Button.JUMP, yaw: r.yaw + r.side * 1.4 } }
+    if now >= r.think_at {
+        r.think_at = now + THINK_MS
+        let straight = yaw_to(here, to)
+        r.yaw = straight
+        for turn in DETOURS {
+            if is_clear(b, mut w, mut k, straight + turn * r.side, ignore) { r.yaw = straight + turn * r.side; break }
+        }
+    }
+    Intent { buttons: if run { amon.protocol.Button.FORWARD | amon.protocol.Button.RUN } else { amon.protocol.Button.FORWARD }, yaw: r.yaw }
+}
+
+priv fn is_clear(b: Bot, mut w: Field, mut k: amon.sim.Scratch, yaw: f64, ignore: u32) -> bool {
+    let here = b.at()
+    let (sin, cos) = yaw.sin_cos()
+    let ahead = w.depth(Point { x: here.x - sin * 2.5, z: here.z - cos * 2.5 })
+    if ahead > MAX_WADE && ahead > w.depth(here) { return false }
+    let hit = amon.sim.RayHit {}
+    let _ = amon.sim.raycast_world(mut w, amon.sim.ray_from_view(here.x, b.state.y + 0.6, here.z, yaw, 0.0, LOOK_AHEAD), mut hit, mut k)
+    // Una loma no frena; un tronco, una roca o una pared, sí.
+    hit.kind == amon.sim.HitKind.NONE || hit.kind == amon.sim.HitKind.TERRAIN || (hit.kind == amon.sim.HitKind.CYLINDER && hit.id == ignore)
+}
+
+/// Un lugar seco a no más de `radius` de `home`.
+priv fn dry_point(mut b: Bot, mut w: Field, home: Point, radius: f64) -> Point {
+    for _ in 0..12u32 {
+        let (sin, cos) = (b.random() * std.f64.PI * 2.0).sin_cos()
+        let distance = radius * (0.3 + 0.7 * b.random())
+        let at = Point { x: home.x + cos * distance, z: home.z + sin * distance }
+        if w.ground(at.x, at.z).is_some() && w.depth(at) == 0.0 { return at }
+    }
+    home
+}
+
+/// Pasea alrededor de donde empezó, un tramo caminando y otro corriendo.
+priv struct Wander {
+    radius: f64
+    walker: Walker = Walker {}
+    home: Option<Point> = .None
+    to: Point = Point {}
+    until: f64 = 0.0
+    run: bool = false
+}
+
+priv fn wander(mut s: Wander, mut b: Bot, mut w: Field, mut k: amon.sim.Scratch, now: f64) -> Intent {
+    let home = s.home ?? b.at()
+    // Reapareció lejos: el paseo sigue desde ahí.
+    if s.home is .None || flat(home, b.at()) > s.radius * 3.0 {
+        home = b.at()
+        s.home = .Some(home)
+        s.until = 0.0
+    }
+    if now >= s.until || flat(s.to, b.at()) < 1.0 {
+        s.to = dry_point(mut b, mut w, home, s.radius)
+        s.until = now + 15000.0
+        s.run = b.random() < 0.5
+    }
+    go(mut s.walker, b, mut w, mut k, now, s.to, s.run, 0)
+}
+
+// ───────────────────────────── juntar ─────────────────────────────
+
+/// Tala el árbol más cercano; si no hay a la vista, va para donde hay bosque.
+priv struct Gatherer {
+    walker: Walker = Walker {}
+    roam: Wander = Wander { radius: 60.0 }
+    skipped: Set<u32> = Set.new()
+    tree: Option<amon.sim.Collider> = .None
+    give_up_at: f64 = 0.0
+    forest: Option<Point> = .None
+    look_at: f64 = 0.0
+}
+
+priv fn trunk(t: amon.sim.Collider) -> Point { Point { x: t.x, z: t.z } }
+
+priv fn gather(mut s: Gatherer, mut b: Bot, mut w: Field, mut k: amon.sim.Scratch, now: f64) -> Intent {
+    if s.tree is .Some(t) && (w.is_depleted(t.id) || flat(trunk(t), b.at()) > 80.0) { s.tree = .None }
+    if s.tree is .Some(t) && now > s.give_up_at {
+        let _ = s.skipped.insert(t.id)
+        s.tree = .None
+    }
+    if s.tree is .None {
+        s.tree = w.nearest_tree(b.state.x, b.state.y, b.state.z, 60.0, s.skipped)
+        s.give_up_at = now + 25000.0
+    }
+    let .Some(tree) = s.tree else {
+        if now >= s.look_at {
+            s.look_at = now + 20000.0
+            s.forest = w.forest_near(b.at())
+        }
+        if s.forest is .Some(forest) && flat(forest, b.at()) > 5.0 { return go(mut s.walker, b, mut w, mut k, now, forest, true, 0) }
+        return wander(mut s.roam, mut b, mut w, mut k, now)
+    }
+    let ready = b.equip(amon.protocol.ItemId.STONE_HATCHET, now)
+    if flat(trunk(tree), b.at()) - tree.radius > amon.game.MELEE_RANGE - 0.9 { return go(mut s.walker, b, mut w, mut k, now, trunk(tree), true, tree.id) }
+    let act: Act = if ready { .Swing { at: trunk(tree), pitch: 0.0 } } else { .None }
+    Intent { yaw: yaw_to(b.at(), trunk(tree)), act }
+}
+
+// ───────────────────────────── construir ─────────────────────────────
+
+/// Lo que tarda como mucho en verse una pieza pedida. Después se prueba otra cosa.
+priv const BUILD_WAIT_MS: f64 = 1500.0
+priv const FIRST_WOOD: u32 = 70
+
+/// Junta madera, pone un cimiento, lo rodea de paredes y empieza otro.
+priv struct Builder {
+    collect: Gatherer = Gatherer {}
+    roam: Wander = Wander { radius: 20.0 }
+    walker: Walker = Walker {}
+    mine: Set<u32> = Set.new()
+    base: Option<amon.protocol.BuildPiece> = .None
+    wait_until: f64 = 0.0
+    move_until: f64 = 0.0
+    walls: u32 = 0
+    spin: f64 = 0.0
+}
+
+/// Los que están de pie cerca: el bot y los que ve.
+priv fn bodies(b: Bot) -> Vec<amon.sim.PlayerPose> {
+    let out: Vec<amon.sim.PlayerPose> = [amon.sim.PlayerPose { x: b.state.x, y: b.state.y, z: b.state.z, crouching: b.state.crouching }]
+    for p in b.players {
+        if (p.flags & amon.protocol.PlayerFlag.DEAD) == 0 { out.push(amon.sim.PlayerPose { x: p.x, y: p.y, z: p.z, crouching: (p.flags & amon.protocol.PlayerFlag.CROUCHING) != 0 }) }
+    }
+    out
+}
+
+/// Dónde entra un cimiento alrededor.
+priv fn foundation_spot(mut b: Bot, mut w: Field, mut k: amon.sim.Scratch) -> Option<amon.game.PlacementRequest> {
+    let start = b.random() * std.f64.PI * 2.0
+    let players = bodies(b)
+    for distance in [3.2f64, 4.2, 5.2] {
+        for i in 0..12u64 {
+            let angle = start + i.to_f64() * std.f64.PI / 6.0
+            let (sin, cos) = angle.sin_cos()
+            let pos = amon.protocol.Vec3 { x: b.state.x + cos * distance, y: b.state.y, z: b.state.z + sin * distance }
+            let request = amon.game.PlacementRequest { piece: amon.protocol.PieceKind.FOUNDATION, target_id: 0, socket: 0, pos, yaw: angle }
+            if w.fits(request, b.feet(), b.inventory, players, mut k) { return .Some(request) }
+        }
+    }
+    .None
+}
+
+/// Una pared que entre desde donde está parado, en alguno de los lados del cimiento.
+priv fn wall_spot(b: Bot, mut w: Field, mut k: amon.sim.Scratch, base: amon.protocol.BuildPiece) -> Option<amon.game.PlacementRequest> {
+    let target = amon.game.PlacedPiece { id: base.id, piece: base.piece, pos: base.pos, yaw: base.yaw, state: base.state }
+    let players = bodies(b)
+    for socket in 0..4u8 {
+        let .Some(at) = amon.game.socket_transform(amon.protocol.PieceKind.WALL, target, socket) else { continue }
+        let request = amon.game.PlacementRequest { piece: amon.protocol.PieceKind.WALL, target_id: base.id, socket, pos: amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }, yaw: at.yaw }
+        if w.fits(request, b.feet(), b.inventory, players, mut k) { return .Some(request) }
+    }
+    .None
+}
+
+priv fn around(at: Point, angle: f64) -> Point {
+    let (sin, cos) = angle.sin_cos()
+    Point { x: at.x + cos * 3.6, z: at.z + sin * 3.6 }
+}
+
+priv fn can_build(b: Bot, piece: u8) -> bool { amon.game.can_afford(b.inventory, piece, amon.game.build_tier_of(piece)) }
+
+priv fn construct(mut s: Builder, mut b: Bot, mut w: Field, mut k: amon.sim.Scratch, now: f64) -> Intent {
+    let i: u64 = 0
+    while w.piece_number(i) is .Some(p) {
+        i += 1
+        if p.owner != b.id || s.mine.contains(p.id) { continue }
+        let _ = s.mine.insert(p.id)
+        b.metrics.pieces += 1
+        s.wait_until = now + 300.0
+        if p.piece == amon.protocol.PieceKind.FOUNDATION {
+            s.base = .Some(p)
+            s.walls = 0
+        } else {
+            s.walls += 1
+        }
+    }
+    if s.base is .Some(base) && (s.walls >= 4 || !w.has_piece(base.id) || flat(Point { x: base.pos.x, z: base.pos.z }, b.at()) > 80.0) {
+        s.base = .None
+        s.move_until = now + 3000.0
+    }
+    let lacks = if s.base.is_some() { !can_build(b, amon.protocol.PieceKind.WALL) } else { b.count(amon.protocol.ItemId.WOOD) < FIRST_WOOD }
+    if lacks { return gather(mut s.collect, mut b, mut w, mut k, now) }
+
+    let idle = Intent { pitch: -0.3 }
+    if s.base is .Some(base) {
+        let at = Point { x: base.pos.x, z: base.pos.z }
+        if now < s.move_until { return go(mut s.walker, b, mut w, mut k, now, around(at, s.spin), false, 0) }
+        idle.yaw = yaw_to(b.at(), at)
+        if flat(at, b.at()) > amon.game.BUILD_RANGE - 1.0 { return go(mut s.walker, b, mut w, mut k, now, around(at, s.spin), true, 0) }
+    } else if now < s.move_until {
+        return wander(mut s.roam, mut b, mut w, mut k, now)
+    }
+    if !b.equip(amon.protocol.ItemId.BUILDING_PLAN, now) || now < s.wait_until { return idle }
+    let found = if s.base is .Some(base) { wall_spot(b, mut w, mut k, base) } else { foundation_spot(mut b, mut w, mut k) }
+    let .Some(request) = found else {
+        // Acá no entra: se corre un poco y prueba de nuevo.
+        s.spin += 1.3
+        s.move_until = now + 1200.0
+        return idle
+    }
+    s.wait_until = now + BUILD_WAIT_MS
+    idle.act = .Build(request)
+    idle
+}
+
+// ───────────────────────────── pelear ─────────────────────────────
+
+priv const FIGHT_RANGE: f64 = 14.0
+priv const BAG_RADIUS: f64 = 25.0
+
+/// Persigue al jugador más cercano que ve y le tira. Si no ve a nadie va hacia el bot más cercano del proceso: en
+/// un mapa de 4 km, por azar no se cruzan. Después de pelear se lleva la bolsa.
+priv struct Fighter { walker: Walker = Walker {}, roam: Wander = Wander { radius: 60.0 }, visited: Set<u32> = Set.new() }
+
+priv fn nearest_enemy(b: Bot) -> Option<amon.protocol.PlayerSnapshot> {
+    let best: Option<amon.protocol.PlayerSnapshot> = .None
+    let nearest = std.f64.INFINITY
+    for p in b.players {
+        let distance = flat(spot_of_player(p), b.at())
+        if (p.flags & amon.protocol.PlayerFlag.DEAD) != 0 || distance >= nearest { continue }
+        nearest = distance
+        best = .Some(p)
+    }
+    best
+}
+
+priv fn can_see(b: Bot, mut w: Field, mut k: amon.sim.Scratch, at: amon.protocol.Vec3) -> bool {
+    let eyes = b.eyes()
+    let hit = amon.sim.RayHit {}
+    !amon.sim.raycast_world(mut w, amon.sim.ray_between(eyes.x, eyes.y, eyes.z, at.x, at.y, at.z), mut hit, mut k)
+}
+
+priv fn usable(b: Bot, gun: u8, ammo: u8) -> bool {
+    let spare = b.count(ammo) > 0
+    for s in b.inventory { if s.item == gun && (s.extra > 0 || spare) { return true } }
+    false
+}
+
+/// Con qué pelea: pistola, arco cuando se queda sin balas y hacha cuando no le queda nada.
+priv fn weapon_for(b: Bot) -> u8 {
+    if usable(b, amon.protocol.ItemId.PISTOL_9MM, amon.protocol.ItemId.AMMO_9MM) { return amon.protocol.ItemId.PISTOL_9MM }
+    if usable(b, amon.protocol.ItemId.BOW, amon.protocol.ItemId.ARROW) { amon.protocol.ItemId.BOW } else { amon.protocol.ItemId.STONE_HATCHET }
+}
+
+priv fn fight(mut s: Fighter, mut b: Bot, mut w: Field, mut k: amon.sim.Scratch, mates: Vec<Mate>, now: f64) -> Intent {
+    let seen = nearest_enemy(b)
+    let near = seen is .Some(e) && flat(spot_of_player(e), b.at()) < BAG_RADIUS
+    if !near {
+        for i in 0..b.bags.len() {
+            let bag = b.bags[i]
+            let away = flat(bag.at, b.at())
+            if away > BAG_RADIUS || s.visited.contains(bag.id) { continue }
+            if away > amon.game.INTERACT_RANGE - 1.2 { return go(mut s.walker, b, mut w, mut k, now, bag.at, true, 0) }
+            let _ = s.visited.insert(bag.id)
+            return Intent { yaw: yaw_to(b.at(), bag.at), pitch: -0.5, act: .Interact(bag.id) }
+        }
+    }
+    let .Some(enemy) = seen else {
+        let best: Option<Point> = .None
+        let nearest = std.f64.INFINITY
+        for i in 0..mates.len() {
+            let away = flat(mates[i].at, b.at())
+            if i == w.me || !mates[i].playing || away >= nearest { continue }
+            nearest = away
+            best = .Some(mates[i].at)
+        }
+        if best is .Some(to) { return go(mut s.walker, b, mut w, mut k, now, to, true, 0) }
+        return wander(mut s.roam, mut b, mut w, mut k, now)
+    }
+    let weapon = weapon_for(b)
+    let ready = b.equip(weapon, now)
+    let there = spot_of_player(enemy)
+    let at = amon.protocol.Vec3 { x: enemy.x, y: enemy.y + (if (enemy.flags & amon.protocol.PlayerFlag.CROUCHING) != 0 { 0.7 } else { 1.1 }), z: enemy.z }
+    let distance = flat(there, b.at())
+    let melee = weapon == amon.protocol.ItemId.STONE_HATCHET
+    if distance > (if melee { amon.game.MELEE_RANGE - 0.7 } else { FIGHT_RANGE }) || !can_see(b, mut w, mut k, at) { return go(mut s.walker, b, mut w, mut k, now, there, true, 0) }
+    let pitch = std.f64.atan2(at.y - b.eyes().y, if distance > 0.1 { distance } else { 0.1 })
+    let act: Act = if !ready { .None } else if melee { .Swing { at: there, pitch } } else { .Shoot { at, reloads: weapon == amon.protocol.ItemId.PISTOL_9MM } }
+    Intent { buttons: if melee { 0 } else { amon.protocol.Button.AIM }, yaw: yaw_to(b.at(), there), pitch, act }
+}
+
+// ───────────────────────────── cada uno ─────────────────────────────
+
+/// Lo que un bot recuerda para decidir. Cada modo usa solo lo suyo.
+pub struct Brain {
+    priv stroll: Wander = Wander { radius: 30.0 }
+    priv gatherer: Gatherer = Gatherer {}
+    priv builder: Builder = Builder {}
+    priv fighter: Fighter = Fighter {}
+}
+
+pub fn Brain.new() -> Brain { Brain {} }
+
+priv fn think(mut brain: Brain, mut b: Bot, mut w: Field, mut k: amon.sim.Scratch, mates: Vec<Mate>, now: f64) -> Intent {
+    match b.mode {
+        .Still => Intent { yaw: (now / 4000.0).sin() }
+        .Walk => wander(mut brain.stroll, mut b, mut w, mut k, now)
+        .Gather => gather(mut brain.gatherer, mut b, mut w, mut k, now)
+        .Build => construct(mut brain.builder, mut b, mut w, mut k, now)
+        .Fight => fight(mut brain.fighter, mut b, mut w, mut k, mates, now)
+    }
+}

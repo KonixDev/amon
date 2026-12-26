@@ -1,0 +1,95 @@
+/// Abre una partida desde afuera, para cruzarla con el servidor de TypeScript (`base.ts`):
+///   leer <carpeta> <semilla> <lado>        la escribe entera, un renglón por cosa
+///   cambiar <carpeta> <semilla> <lado>     saca, cambia y agrega, guarda y la escribe
+///   tener <carpeta> <semilla> <lado>       la deja abierta hasta que se corta la entrada
+///   medir <carpeta> <semilla> <lado>       cuánto tarda en guardar 5000 piezas
+namespace amon.server.pruebas
+
+priv fn row(cells: Vec<str>) needs { std.sys.Stdio } { std.sys.Stdio.write_out("${std.text.join(cells, "\t")}\n") ?? () }
+priv fn n(x: f64) -> str { amon.server.js_number(x) }
+
+priv fn dump(s: amon.server.Saved) needs { std.sys.Stdio } {
+    if s.world is .Some(w) { row(["mundo", "${w.next_id}", n(w.world_ms), n(w.day_time)]) }
+    for p in s.players {
+        row(["jugador", "${p.id}", p.identity.clone(), p.name.clone(), n(p.x), n(p.y), n(p.z), n(p.yaw), "${p.hp}", "${p.dead}", "${p.selected}", amon.server.pack_inventory(p.inventory), amon.server.pack_ids(p.blueprints)])
+    }
+    for p in s.pieces {
+        let b = p.piece
+        let items = if p.items is .Some(list) { "${list.len()} ${amon.server.pack_inventory(list)}" } else { "null" }
+        row(["pieza", "${b.id}", "${b.piece}", "${b.tier}", n(b.pos.x), n(b.pos.y), n(b.pos.z), n(b.yaw), "${b.hp}", "${b.owner}", "${b.state}", n(p.placed_at), items, amon.server.pack_extra(p.extra)])
+    }
+    for b in s.bags { row(["bolsa", "${b.id}", b.name.clone(), n(b.x), n(b.y), n(b.z), n(b.expires_at), "${b.inventory.len()} ${amon.server.pack_inventory(b.inventory)}"]) }
+    for r in s.resources { row(["recurso", "${r.resource_id}", "${r.kind}", n(r.x), n(r.z), "${r.remaining}", n(r.respawn_at)]) }
+    for identity in s.bans { row(["expulsado", identity.clone()]) }
+}
+
+priv fn change(s: amon.server.Saved) -> amon.server.Changes {
+    let c = amon.server.Changes { world: s.world ?? amon.server.SavedWorld { next_id: 1, world_ms: 0.0, day_time: 0.0 } }
+    c.world.next_id += 100
+    c.world.world_ms += 0.1
+    c.removed_pieces.push(s.pieces[0].piece.id)
+    c.removed_bags.push(s.bags[0].id)
+    c.removed_resources.push(s.resources[0].resource_id)
+    for p in s.players {
+        let one = p.clone()
+        one.name.push("'; DROP TABLE players; --")
+        one.y -= 0.1
+        c.players.push(one)
+    }
+    for p in s.pieces[1..] {
+        let one = p.clone()
+        one.piece.hp += 1
+        one.piece.yaw = -1.0 / 3.0
+        c.pieces.push(one)
+    }
+    let added = s.pieces[1].clone()
+    added.piece.id = 900
+    added.extra.code = .Some("0007")
+    added.extra.owed = .Some([amon.game.Amount { item: 11, count: 1e-7 }])
+    c.pieces.push(added)
+    let resource = s.resources[0]
+    resource.resource_id = 4000000000
+    c.resources.push(resource)
+    c
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            let s = amon.server.Store.open(args[1], std.num.parse_u32(args[2]) ?? 0, std.num.parse_u32(args[3]) ?? 0)?
+            defer amon.server.Store.close(move s)
+            let saved = s.load()?
+            match args[0] {
+                "cambiar" => {
+                    s.save(change(saved))?
+                    s.ban("feedfacefeedface", "Malo")?
+                    let _ = s.backup(std.sys.Clock.wall(), 5)?
+                    dump(s.load()?)
+                }
+                "tener" => {
+                    std.sys.Stdio.write_out("abierta\n") ?? ()
+                    let _ = std.sys.Stdio.read_all_bytes(1024) ?? std.bytes.Bytes.new()
+                }
+                "medir" => {
+                    let c = amon.server.Changes { world: amon.server.SavedWorld { next_id: 1, world_ms: 0.0, day_time: 0.0 } }
+                    for i in 0..5000u32 {
+                        let one = saved.pieces[0].clone()
+                        one.piece.id = 10000 + i
+                        c.pieces.push(one)
+                    }
+                    for _ in 0..4u32 {
+                        let from = std.sys.Clock.now()
+                        s.save(c)?
+                        row(["${(std.sys.Clock.now() - from) / 1000} us"])
+                    }
+                }
+                _ => dump(saved)
+            }
+            0
+        } catch {
+            amon.server.StartError { message, .. } => { std.sys.Stdio.eprintln(message); 1 }
+            amon.server.StoreError { message } => { std.sys.Stdio.eprintln(message); 1 }
+        }
+    }
+}

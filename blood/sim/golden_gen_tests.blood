@@ -1,0 +1,453 @@
+/// Los casos de `golden/gen/sim.ts` contra el TypeScript.
+namespace amon.sim
+
+/// Un caso y lo primero que salió distinto; después de eso no se mira más, porque la lectura ya no coincide.
+priv struct Gold { c: amon.golden.Case, bad: str = "" }
+
+/// Lo que se junta en una prueba: cuántos casos hubo de cada función, cuántos fallaron y los primeros renglones.
+priv struct GoldReport { total: Map<str, u64> = [], bad: Map<str, u64> = [], text: str = "" }
+
+priv fn gold_fail(mut g: Gold, what: str, want: str, got: str) {
+    if g.bad == "" { g.bad = "$what: esperaba $want y dio $got" }
+}
+
+/// Exacto. `-0` y `0` son iguales; NaN solo es igual a NaN.
+priv fn gold_f64(mut g: Gold, what: str, got: f64) {
+    if g.bad != "" { return }
+    let want = g.c.f64()
+    if got != want && !(got.is_nan() && want.is_nan()) { gold_fail(mut g, what, "$want", "$got") }
+}
+
+priv fn gold_int(mut g: Gold, what: str, got: i64) {
+    if g.bad != "" { return }
+    let want = g.c.int()
+    if got != want { gold_fail(mut g, what, "$want", "$got") }
+}
+
+priv fn gold_bool(mut g: Gold, what: str, got: bool) {
+    if g.bad != "" { return }
+    let want = g.c.bool()
+    if got != want { gold_fail(mut g, what, "$want", "$got") }
+}
+
+/// Sigue un valor (`true`) o un `-`; anota si `some` dice otra cosa.
+priv fn gold_some(mut g: Gold, what: str, some: bool) -> bool {
+    if g.bad != "" { return false }
+    let want = !g.c.none()
+    if want != some { gold_fail(mut g, what, if want { "un valor" } else { "nada" }, if some { "un valor" } else { "nada" }) }
+    want && some
+}
+
+/// El largo de una lista: `false` = no coincide y no hay que recorrerla.
+priv fn gold_len(mut g: Gold, what: str, got: u64) -> bool {
+    gold_int(mut g, "cantidad de $what", got.to_i64())
+    g.bad == ""
+}
+
+priv fn gold_add(mut r: GoldReport, g: Gold) {
+    let name = g.c.name.clone()
+    r.total.insert(name.clone(), (r.total.lookup(name) ?? 0) + 1)
+    let bad = if g.bad != "" { g.bad.clone() } else if g.c.left() > 0 { "sobran ${g.c.left()} valores" } else { "" }
+    if bad == "" { return }
+    let before = r.bad.lookup(name) ?? 0
+    if before < 3 { r.text.push("\n  $name renglón ${g.c.line}: $bad") }
+    r.bad.insert(name, before + 1)
+}
+
+/// `""` si todo dio igual; si no, cuántos casos fallan de cada función y el renglón de los primeros. El `assert`
+/// va en la prueba, donde muestra el principio del texto; entero sale por stderr.
+priv fn gold_text_of(r: GoldReport) -> str needs { std.sys.Stdio } {
+    if r.total.len() == 0 { return "no hay casos" }
+    let text = ""
+    for name in r.bad.keys_view() { text.push("\n$name: fallan ${r.bad.lookup(name) ?? 0} de ${r.total.lookup(name) ?? 0}") }
+    text.push(r.text)
+    if text != "" { std.sys.Stdio.eprintln(text) }
+    text
+}
+
+/// Terreno de `golden/gen/escenas.ts`.
+priv struct GoldTerrain {
+    size: f64
+    kind: u8
+    a: f64
+    b: f64
+    c: f64 = 0.0
+    side: u64 = 0
+    heights: Vec<f64> = []
+    loaded_to: f64 = 0.0
+    water: Option<(f64, f64)> = .None
+}
+
+priv fn gold_terrain(mut c: amon.golden.Case) -> GoldTerrain {
+    let t = GoldTerrain { size: c.f64(), kind: c.u8(), a: c.f64(), b: c.f64() }
+    if t.kind == 2 {
+        t.side = c.int().to_u64()
+        for _ in 0..t.side * t.side { t.heights.push(c.f64()) }
+    } else {
+        t.c = c.f64()
+    }
+    t.loaded_to = c.f64()
+    if !c.none() { t.water = .Some((c.f64(), c.f64())) }
+    t
+}
+
+priv fn gold_ground(t: GoldTerrain, x: f64, z: f64) -> Option<f64> {
+    if x >= t.loaded_to { return .None }
+    if t.kind == 0 { return .Some(t.a + t.b * x + t.c * z) }
+    if t.kind == 1 { return .Some(if x < t.a { t.b } else { t.c }) }
+    let lx = x - t.a
+    let lz = z - t.b
+    let last = (t.side - 1).to_f64()
+    if !(lx >= 0.0 && lz >= 0.0 && lx <= last && lz <= last) { return .None }
+    let ix = lx.floor().minimum(last - 1.0)
+    let iz = lz.floor().minimum(last - 1.0)
+    let fx = lx - ix
+    let fz = lz - iz
+    let i = iz.to_u64() * t.side + ix.to_u64()
+    let h00 = t.heights[i]
+    let h10 = t.heights[i + 1]
+    let h01 = t.heights[i + t.side]
+    let h11 = t.heights[i + t.side + 1]
+    if fx + fz <= 1.0 { return .Some(h00 + (h10 - h00) * fx + (h01 - h00) * fz) }
+    .Some(h11 + (h01 - h11) * (1.0 - fx) + (h10 - h11) * (1.0 - fz))
+}
+
+priv fn gold_water(t: GoldTerrain, x: f64) -> Option<f64> {
+    let .Some(w) = t.water else { return .None }
+    if x < w.1 { .Some(w.0) } else { .None }
+}
+
+/// Lo que pasó por `sin`, `cos` o `hypot`: igual después de redondear a f32. La última cifra del f64 depende de la
+/// biblioteca (la de Blood y la de JavaScript difieren en 1 o 2 ulp) y lo que da menos de 1e-9 es el resto de una
+/// resta exacta: vale 0.
+priv fn gold_near(mut g: Gold, what: str, got: f64) {
+    if g.bad != "" { return }
+    let want = g.c.f64()
+    let cut = if got.abs() < 1e-9 { 0.0 } else { got.to_f32().to_f64() }
+    if cut != want && !(cut.is_nan() && want.is_nan()) { gold_fail(mut g, what, "$want", "$cut") }
+}
+
+/// Lo justo: solo lo que toca el rectángulo. Quien lo pide mal, algo pierde.
+priv fn gold_touches(c: Collider, min_x: f64, min_z: f64, max_x: f64, max_z: f64) -> bool {
+    let reach = if c.kind == ColliderKind.CYLINDER { c.radius } else if c.kind == ColliderKind.PRISM { c.inner * 2.0 }
+        else { (c.hx * c.hx + c.hz * c.hz).sqrt() }
+    c.x + reach >= min_x && c.x - reach <= max_x && c.z + reach >= min_z && c.z - reach <= max_z
+}
+
+priv struct GoldWorld { land: GoldTerrain, list: Vec<Collider> }
+
+impl CollisionWorld for GoldWorld {
+    fn size(w: Self) -> f64 { w.land.size }
+    fn ground(mut w: Self, x: f64, z: f64) -> Option<f64> { gold_ground(w.land, x, z) }
+    fn water(mut w: Self, x: f64, z: f64) -> Option<f64> { gold_water(w.land, x) }
+    fn colliders(mut w: Self, min_x: f64, min_z: f64, max_x: f64, max_z: f64, mut out: Vec<Collider>) {
+        for c in w.list { if gold_touches(c, min_x, min_z, max_x, max_z) { out.push(c) } }
+    }
+}
+
+priv fn gold_collider(mut c: amon.golden.Case) -> Collider {
+    let v = Collider { kind: c.u8(), x: c.f64(), y: c.f64(), z: c.f64() }
+    if v.kind == ColliderKind.CYLINDER {
+        v.radius = c.f64()
+        v.height = c.f64()
+        v.id = c.u32()
+        return v
+    }
+    v.yaw = c.f64()
+    if v.kind == ColliderKind.PRISM {
+        v.inner = c.f64()
+        v.hy = c.f64()
+        v.id = c.u32()
+        return v
+    }
+    v.hx = c.f64()
+    v.hy = c.f64()
+    v.hz = c.f64()
+    v.id = c.u32()
+    v.passable = c.bool()
+    v
+}
+
+priv fn gold_worlds(text: str) -> Vec<GoldWorld> {
+    let out: Vec<GoldWorld> = []
+    for one in amon.golden.cases(text, "escena") {
+        let c = one.clone()
+        assert c.int().to_u64() == out.len()
+        let w = GoldWorld { land: gold_terrain(mut c), list: [] }
+        for _ in 0..c.int() { w.list.push(gold_collider(mut c)) }
+        out.push(w)
+    }
+    out
+}
+
+priv fn gold_text() -> str needs { std.sys.Fs } { std.sys.Fs.read_text("golden/casos/sim.txt") ?? "" }
+
+priv fn gold_state(mut c: amon.golden.Case) -> PlayerState {
+    PlayerState {
+        x: c.f64(), y: c.f64(), z: c.f64(), vx: c.f64(), vy: c.f64(), vz: c.f64(),
+        grounded: c.bool(), crouching: c.bool(), running: c.bool(), in_water: c.bool(),
+    }
+}
+
+/// La salida de un paso ya viene redondeada a f32: tiene que dar igual.
+priv fn gold_same_state(mut g: Gold, s: PlayerState) {
+    gold_near(mut g, "x", s.x)
+    gold_near(mut g, "y", s.y)
+    gold_near(mut g, "z", s.z)
+    gold_near(mut g, "vx", s.vx)
+    gold_near(mut g, "vy", s.vy)
+    gold_near(mut g, "vz", s.vz)
+    gold_bool(mut g, "grounded", s.grounded)
+    gold_bool(mut g, "crouching", s.crouching)
+    gold_bool(mut g, "running", s.running)
+    gold_bool(mut g, "in_water", s.in_water)
+}
+
+priv fn gold_ray(mut c: amon.golden.Case) -> Ray {
+    Ray { ox: c.f64(), oy: c.f64(), oz: c.f64(), dx: c.f64(), dy: c.f64(), dz: c.f64(), max: c.f64() }
+}
+
+/// Con `exact` en falso compara redondeado a f32.
+priv fn gold_num(mut g: Gold, what: str, got: f64, exact: bool) {
+    if exact { gold_f64(mut g, what, got) } else { gold_near(mut g, what, got) }
+}
+
+priv fn gold_same_ray(mut g: Gold, r: Ray, exact: bool) {
+    gold_num(mut g, "ox", r.ox, exact)
+    gold_num(mut g, "oy", r.oy, exact)
+    gold_num(mut g, "oz", r.oz, exact)
+    gold_num(mut g, "dx", r.dx, exact)
+    gold_num(mut g, "dy", r.dy, exact)
+    gold_num(mut g, "dz", r.dz, exact)
+    gold_num(mut g, "max", r.max, exact)
+}
+
+priv fn gold_hit(mut c: amon.golden.Case) -> RayHit {
+    let h = RayHit { kind: c.u8() }
+    if h.kind == HitKind.NONE { return h }
+    h.id = c.u32()
+    let zone = c.u8()
+    if h.kind == HitKind.PLAYER { h.zone = zone }
+    h.distance = c.f64()
+    h.x = c.f64()
+    h.y = c.f64()
+    h.z = c.f64()
+    h.nx = c.f64()
+    h.ny = c.f64()
+    h.nz = c.f64()
+    h
+}
+
+priv fn gold_same_hit(mut g: Gold, h: RayHit, exact: bool) {
+    gold_int(mut g, "kind", h.kind.to_i64())
+    if h.kind == HitKind.NONE { return }
+    gold_int(mut g, "id", h.id.to_i64())
+    gold_int(mut g, "zone", if h.kind == HitKind.PLAYER { h.zone.to_i64() } else { 0 })
+    gold_num(mut g, "distance", h.distance, exact)
+    gold_num(mut g, "x", h.x, exact)
+    gold_num(mut g, "y", h.y, exact)
+    gold_num(mut g, "z", h.z, exact)
+    gold_num(mut g, "nx", h.nx, exact)
+    gold_num(mut g, "ny", h.ny, exact)
+    gold_num(mut g, "nz", h.nz, exact)
+}
+
+priv fn gold_projectile(mut c: amon.golden.Case) -> ProjectileState {
+    ProjectileState {
+        x: c.f64(), y: c.f64(), z: c.f64(), vx: c.f64(), vy: c.f64(), vz: c.f64(), px: c.f64(), py: c.f64(), pz: c.f64(), age: c.f64(),
+    }
+}
+
+priv fn gold_same_projectile(mut g: Gold, p: ProjectileState) {
+    gold_f64(mut g, "x", p.x)
+    gold_f64(mut g, "y", p.y)
+    gold_f64(mut g, "z", p.z)
+    gold_f64(mut g, "vx", p.vx)
+    gold_f64(mut g, "vy", p.vy)
+    gold_f64(mut g, "vz", p.vz)
+    gold_f64(mut g, "px", p.px)
+    gold_f64(mut g, "py", p.py)
+    gold_f64(mut g, "pz", p.pz)
+    gold_f64(mut g, "age", p.age)
+}
+
+test "casos: step_player" {
+    provide { std.sys.Host } {
+        let text = gold_text()
+        let worlds = gold_worlds(text)
+        let r = GoldReport {}
+        // Una sola memoria de trabajo para todos: lo que quedó de un paso no puede cambiar el siguiente.
+        let k = Scratch {}
+        for one in amon.golden.cases(text, "step_player") {
+            let g = Gold { c: one.clone() }
+            let s = gold_state(mut g.c)
+            let input = PlayerInput { buttons: g.c.int().to_u16(), yaw: g.c.f64(), pitch: g.c.f64() }
+            let dt = g.c.f64()
+            let w = g.c.int().to_u64()
+            step_player(mut s, input, dt, mut worlds[w], mut k)
+            gold_same_state(mut g, s)
+            if g.bad != "" { g.bad = "escena $w, ${g.bad}" }
+            gold_add(mut r, g)
+        }
+        assert gold_text_of(r) == ""
+    }
+}
+
+test "casos: raycast_world" {
+    provide { std.sys.Host } {
+        let text = gold_text()
+        let worlds = gold_worlds(text)
+        let r = GoldReport {}
+        let k = Scratch {}
+        for one in amon.golden.cases(text, "raycast_world") {
+            let g = Gold { c: one.clone() }
+            let w = g.c.int().to_u64()
+            let ray = gold_ray(mut g.c)
+            let hit = gold_hit(mut g.c)
+            let better = raycast_world(mut worlds[w], ray, mut hit, mut k)
+            gold_bool(mut g, "mejoró", better)
+            gold_same_hit(mut g, hit, false)
+            if g.bad != "" { g.bad = "escena $w, ${g.bad}" }
+            gold_add(mut r, g)
+        }
+        assert gold_text_of(r) == ""
+    }
+}
+
+test "casos: sweep_projectile" {
+    provide { std.sys.Host } {
+        let text = gold_text()
+        let worlds = gold_worlds(text)
+        let r = GoldReport {}
+        let k = Scratch {}
+        for one in amon.golden.cases(text, "sweep_projectile") {
+            let g = Gold { c: one.clone() }
+            let p = gold_projectile(mut g.c)
+            let def = ProjectileDef { gravity: g.c.f64(), drag: g.c.f64(), life: g.c.f64() }
+            let dt = g.c.f64()
+            let w = g.c.int().to_u64()
+            let ray = Ray {}
+            let hit = RayHit {}
+            let better = sweep_projectile(mut p, def, dt, mut worlds[w], mut ray, mut hit, mut k)
+            gold_bool(mut g, "tocó", better)
+            gold_same_projectile(mut g, p)
+            gold_same_ray(mut g, ray, true)
+            gold_same_hit(mut g, hit, false)
+            if g.bad != "" { g.bad = "escena $w, ${g.bad}" }
+            gold_add(mut r, g)
+        }
+        assert gold_text_of(r) == ""
+    }
+}
+
+priv fn gold_simple(mut g: Gold) {
+    let name = g.c.name.clone()
+    if name == "jump_speed" {
+        gold_f64(mut g, name, jump_speed())
+    } else if name == "player_height" {
+        gold_f64(mut g, name, player_height(g.c.bool()))
+    } else if name == "eye_height" {
+        gold_f64(mut g, name, eye_height(g.c.bool()))
+    } else if name == "player_flags" {
+        let s = gold_state(mut g.c)
+        let aiming = g.c.bool()
+        gold_int(mut g, name, player_flags(s, aiming, g.c.bool()).to_i64())
+    } else if name == "restore_player" {
+        let s = gold_state(mut g.c)
+        let pos = amon.protocol.Vec3 { x: g.c.f64(), y: g.c.f64(), z: g.c.f64() }
+        let vel = amon.protocol.Vec3 { x: g.c.f64(), y: g.c.f64(), z: g.c.f64() }
+        restore_player(mut s, amon.protocol.SelfState { pos, vel, flags: g.c.u8(), hp: g.c.u8(), hunger: g.c.u8(), thirst: g.c.u8() })
+        gold_f64(mut g, "x", s.x)
+        gold_f64(mut g, "y", s.y)
+        gold_f64(mut g, "z", s.z)
+        gold_f64(mut g, "vx", s.vx)
+        gold_f64(mut g, "vy", s.vy)
+        gold_f64(mut g, "vz", s.vz)
+        gold_bool(mut g, "grounded", s.grounded)
+        gold_bool(mut g, "crouching", s.crouching)
+        gold_bool(mut g, "running", s.running)
+        gold_bool(mut g, "in_water", s.in_water)
+    } else if name == "reset_hit" {
+        let hit = gold_hit(mut g.c)
+        reset_hit(mut hit)
+        gold_same_hit(mut g, hit, true)
+        if hit.id != 0 || hit.distance != std.f64.MAX { gold_fail(mut g, "golpe", "vacío", "id ${hit.id} a ${hit.distance}") }
+    } else if name == "ray_between" {
+        let x0 = g.c.f64()
+        let y0 = g.c.f64()
+        let z0 = g.c.f64()
+        let x1 = g.c.f64()
+        let y1 = g.c.f64()
+        gold_same_ray(mut g, ray_between(x0, y0, z0, x1, y1, g.c.f64()), true)
+    } else if name == "ray_from_view" {
+        let x = g.c.f64()
+        let y = g.c.f64()
+        let z = g.c.f64()
+        let yaw = g.c.f64()
+        let pitch = g.c.f64()
+        gold_same_ray(mut g, ray_from_view(x, y, z, yaw, pitch, g.c.f64()), false)
+    } else if name == "raycast_player" {
+        let pose = PlayerPose { x: g.c.f64(), y: g.c.f64(), z: g.c.f64(), crouching: g.c.bool() }
+        let id = g.c.u32()
+        let ray = gold_ray(mut g.c)
+        let hit = gold_hit(mut g.c)
+        gold_bool(mut g, "mejoró", raycast_player(pose, id, ray, mut hit))
+        gold_same_hit(mut g, hit, true)
+    } else if name == "create_projectile" {
+        let x = g.c.f64()
+        let y = g.c.f64()
+        let z = g.c.f64()
+        let vx = g.c.f64()
+        let vy = g.c.f64()
+        gold_same_projectile(mut g, create_projectile(x, y, z, vx, vy, g.c.f64()))
+    } else if name == "step_projectile" {
+        let p = gold_projectile(mut g.c)
+        let def = ProjectileDef { gravity: g.c.f64(), drag: g.c.f64(), life: g.c.f64() }
+        step_projectile(mut p, def, g.c.f64())
+        gold_same_projectile(mut g, p)
+    } else if name == "projectile_ray" {
+        gold_same_ray(mut g, projectile_ray(gold_projectile(mut g.c)), true)
+    } else if name == "prop_collider" {
+        let kind = g.c.u8()
+        let got = prop_collider(kind, g.c.f64())
+        if !gold_some(mut g, "choque de $kind", got.is_some()) { return }
+        let shape = got ?? PropShape { radius: 0.0, height: 0.0 }
+        gold_f64(mut g, "radius", shape.radius)
+        gold_f64(mut g, "height", shape.height)
+    } else if name == "prop_collider_at" {
+        let count = g.c.int()
+        let props = amon.worldgen.Props {}
+        for _ in 0..count { props.kind.push(g.c.u8()) }
+        for _ in 0..count { props.x.push(g.c.f32()) }
+        for _ in 0..count { props.y.push(g.c.f32()) }
+        for _ in 0..count { props.z.push(g.c.f32()) }
+        for _ in 0..count { props.yaw.push(g.c.f32()) }
+        for _ in 0..count { props.scale.push(g.c.f32()) }
+        let index = g.c.int().to_u64()
+        let got = prop_collider_at(props, index, g.c.u32())
+        if !gold_some(mut g, "choque de $index", got.is_some()) { return }
+        let .Some(c) = got else { return }
+        gold_int(mut g, "kind", c.kind.to_i64())
+        gold_f64(mut g, "x", c.x)
+        gold_f64(mut g, "y", c.y)
+        gold_f64(mut g, "z", c.z)
+        gold_f64(mut g, "radius", c.radius)
+        gold_f64(mut g, "height", c.height)
+        gold_int(mut g, "id", c.id.to_i64())
+    } else {
+        gold_fail(mut g, "caso", "una función conocida", name)
+    }
+}
+
+test "casos: lo que no pide un mundo" {
+    provide { std.sys.Host } {
+        let r = GoldReport {}
+        for one in amon.golden.cases(gold_text(), "") {
+            if one.name == "escena" || one.name == "step_player" || one.name == "raycast_world" || one.name == "sweep_projectile" { continue }
+            let g = Gold { c: one.clone() }
+            gold_simple(mut g)
+            gold_add(mut r, g)
+        }
+        assert gold_text_of(r) == ""
+    }
+}

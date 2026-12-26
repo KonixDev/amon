@@ -1,0 +1,74 @@
+/// Los demás jugadores se dibujan un poco en el pasado, entre dos estados conocidos. Espejo de
+/// `client/src/game/interpolation.ts`.
+namespace amon.client
+
+/// Sin estados nuevos se sigue de largo hasta acá; después se queda quieto.
+pub const MAX_EXTRAPOLATION_MS: f64 = 100.0
+/// Entre dos estados seguidos nadie recorre esto: reapareció.
+const TELEPORT: f64 = 5.0
+const KEEP_MS: f64 = 1000.0
+
+@derive(Copy)
+priv struct PoseSample { time: f64, pose: amon.entities.PlayerView }
+
+/// Por el camino corto.
+pub fn lerp_angle(a: f64, b: f64, t: f64) -> f64 {
+    let d = b - a
+    a + (d - whole_of(d / std.f64.TAU) * std.f64.TAU) * t
+}
+
+pub struct PoseBuffer { priv samples: Vec<PoseSample> = [] }
+
+pub fn PoseBuffer.push(mut b: PoseBuffer, time: f64, pose: amon.entities.PlayerView) {
+    if time <= b.newest() { return }
+    b.samples.push(PoseSample { time, pose })
+    let old: u64 = 0
+    while b.samples.len() - old > 2 && b.samples[old + 1].time < time - KEEP_MS { old += 1 }
+    if old > 0 { b.samples.drop_front(old) }
+}
+
+pub fn PoseBuffer.newest(b: PoseBuffer) -> f64 {
+    if b.samples.is_empty() { std.f64.NEG_INFINITY } else { b.samples[b.samples.len() - 1].time }
+}
+
+priv fn pose_gap(a: amon.entities.PlayerView, b: amon.entities.PlayerView) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    let dz = a.z - b.z
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Pose en `time` (hora del servidor); nada si todavía no llegó ninguna.
+pub fn PoseBuffer.sample(b: PoseBuffer, time: f64) -> Option<amon.entities.PlayerView> {
+    let count = b.samples.len()
+    if count == 0 { return .None }
+    let i = count - 1
+    while i > 0 && b.samples[i].time > time { i -= 1 }
+    let a = b.samples[i]
+    if i + 1 < count {
+        if time <= a.time { return .Some(a.pose) }
+        let next = b.samples[i + 1]
+        if pose_gap(a.pose, next.pose) > TELEPORT { return .Some(next.pose) }
+        return .Some(blend_pose(a.pose, next.pose, (time - a.time) / (next.time - a.time)))
+    }
+    if i == 0 || time <= a.time { return .Some(a.pose) }
+    let before = b.samples[i - 1]
+    if pose_gap(a.pose, before.pose) > TELEPORT { return .Some(a.pose) }
+    // Más nuevo que lo último que se sabe: misma velocidad, por un ratito.
+    let k = std.f64.min(time - a.time, MAX_EXTRAPOLATION_MS) / (a.time - before.time)
+    .Some(amon.entities.PlayerView {
+        x: a.pose.x + (a.pose.x - before.pose.x) * k,
+        y: a.pose.y + (a.pose.y - before.pose.y) * k,
+        z: a.pose.z + (a.pose.z - before.pose.z) * k,
+        ..a.pose
+    })
+}
+
+priv fn blend_pose(a: amon.entities.PlayerView, b: amon.entities.PlayerView, t: f64) -> amon.entities.PlayerView {
+    // Lo que no se mezcla cambia en la mitad del tramo.
+    let from = if t < 0.5 { a } else { b }
+    amon.entities.PlayerView {
+        x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t,
+        yaw: lerp_angle(a.yaw, b.yaw, t), pitch: a.pitch + (b.pitch - a.pitch) * t, flags: from.flags, item: from.item,
+    }
+}

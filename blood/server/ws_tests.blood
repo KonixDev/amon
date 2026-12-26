@@ -1,0 +1,83 @@
+namespace amon.server
+
+priv fn masked(first: u8, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = [first]
+    if len < 126 {
+        out.push((len | 128).to_u8())
+    } else if len < 65536 {
+        out.push(254)
+        out.push_u16_be(len.to_u16())
+    } else {
+        out.push(255)
+        out.push_u64_be(len)
+    }
+    let key: [u8; 4] = [9, 200, 33, 7]
+    out.push_bytes(key)
+    for i in 0..len { out.push((i & 255).to_u8() ^ key[i & 3]) }
+    out
+}
+
+test "tramas de todos los largos, cortadas en cualquier byte" {
+    let lengths: [u64; 7] = [0, 1, 5, 125, 126, 127, 4096]
+    for len in lengths {
+        let data = masked(130, len)
+        assert read_frame(data, 4096) is .Ready { fin, op, start, len: n } && fin && op == Op.BINARY && n == len && start + n == data.len()
+        let out: Vec<u8> = []
+        unmask(data, data.len() - len, len, mut out)
+        assert out.len() == len
+        for i in 0..len { if out[i] != (i & 255).to_u8() { assert false } }
+        for cut in 0..data.len() { if !(read_frame(data[0..cut], 4096) is .More) { assert false } }
+    }
+}
+
+test "lo que está mal se corta apenas se sabe" {
+    let big = masked(130, 4097)
+    assert read_frame(big[0..4], 4096) == .Bad(CLOSE_TOO_BIG)
+    let huge: Vec<u8> = [130, 255, 255, 255, 255, 255, 255, 255, 255, 255]
+    assert read_frame(huge, 4096) == .Bad(CLOSE_TOO_BIG)
+    let bad: Vec<Vec<u8>> = [
+        [130, 5], [194, 133], [131], [139], [9, 128], [8, 128], [137, 254], [130, 254, 0, 5], [130, 255, 0, 0, 0, 0, 0, 0, 0, 9],
+    ]
+    for data in bad { assert read_frame(data, 4096) == .Bad(CLOSE_PROTOCOL) }
+}
+
+test "cierres" {
+    let empty: Vec<u8> = []
+    let ok: Vec<u8> = [3, 232, 'c']
+    assert close_code(empty) == .Some(1000) && close_code(ok) == .Some(1000)
+    let bad: Vec<Vec<u8>> = [[3], [3, 237], [0, 0], [3, 232, 255], [19, 136]]
+    for data in bad { assert close_code(data) is .None }
+}
+
+test "lo que manda el servidor" {
+    let payload: Vec<u8> = Vec.filled(70000, 7)
+    let sizes: [(u64, u64); 5] = [(5, 7), (125, 127), (126, 130), (65535, 65539), (65536, 65546)]
+    for n in sizes {
+        let out = std.bytes.Bytes.new()
+        push_frame(mut out, Op.BINARY, payload[0..n.0])
+        assert out.len() == n.1 && out.byte(0) == 130
+    }
+}
+
+test "tramas al azar no rompen nada" {
+    let state: u32 = 99
+    let fine: u32 = 0
+    for _ in 0..3000 {
+        let data: Vec<u8> = []
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223)
+        for _ in 0..(state >> 27) {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223)
+            data.push((state >> 24).to_u8())
+        }
+        // La mitad empieza bien, para que el azar llegue también a los largos.
+        if data.len() > 1 && (state & 256) != 0 {
+            data[0] = 130
+            data[1] = data[1] | 128
+        }
+        if read_frame(data, 4096) is .Ready { start, len, .. } {
+            fine += 1
+            assert start + len <= data.len()
+        }
+    }
+    assert fine > 20
+}

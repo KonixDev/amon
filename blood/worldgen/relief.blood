@@ -1,0 +1,350 @@
+/// Relieve grueso: islas, costa, montañas y erosión.
+namespace amon.worldgen
+
+priv const DIAG: f64 = 1.4142135623730951
+/// Vecinos en orden fijo: 4 rectos y 4 diagonales.
+priv const NX: [i64; 8] = [1, -1, 0, 0, 1, -1, 1, -1]
+priv const NZ: [i64; 8] = [0, 0, 1, -1, 1, 1, -1, -1]
+priv const ND: [f64; 8] = [1.0, 1.0, 1.0, 1.0, 1.4142135623730951, 1.4142135623730951, 1.4142135623730951, 1.4142135623730951]
+/// El `-1` de los índices en TypeScript: sin celda, sin nodo.
+priv const NONE: u32 = 0xffff_ffff
+
+/// Por dónde corre el agua.
+priv struct Drainage {
+    /// Celda hacia la que drena cada celda de tierra; NONE en el mar.
+    receiver: Vec<u32>
+    /// Celdas de tierra ordenadas de aguas abajo a aguas arriba.
+    order: Vec<u32>
+    /// Celdas que drenan por acá, contada la propia.
+    flow: Vec<f32>
+}
+
+@derive(Copy)
+priv struct Blob {
+    x: f64
+    z: f64
+    ca: f64
+    sa: f64
+    rx: f64
+    rz: f64
+}
+
+priv fn range(mut r: Rng, a: f64, b: f64) -> f64 { a + (b - a) * rng_next(mut r) }
+
+priv fn make_blob(mut r: Rng, x: f64, z: f64, rx: f64, rz: f64) -> Blob {
+    let k = (rng_next(mut r) * 16.0).floor().to_u64()
+    Blob { x, z, ca: DIR_X[k], sa: DIR_Z[k], rx, rz }
+}
+
+/// Una isla principal alargada y varias menores alrededor. Coordenadas en fracción del lado.
+priv fn place_islands(seed: u32) -> Vec<Blob> {
+    let rng = Rng { state: hash32(seed, 11, 0) }
+    let mx = range(mut rng, -0.07, 0.07)
+    let mz = range(mut rng, -0.07, 0.07)
+    let mrx = range(mut rng, 0.31, 0.36)
+    let mrz = range(mut rng, 0.22, 0.27)
+    let main_blob = make_blob(mut rng, mx, mz, mrx, mrz)
+    let blobs: Vec<Blob> = [main_blob]
+    let wanted = 6 + (rng_next(mut rng) * 4.0).floor().to_u64()
+    let tries: u64 = 0
+    while tries < 200 && blobs.len() < wanted + 1 {
+        tries += 1
+        let r = range(mut rng, 0.045, 0.125)
+        let x = range(mut rng, -0.45 + r, 0.45 - r)
+        let z = range(mut rng, -0.45 + r, 0.45 - r)
+        if blob_value(main_blob, x, z) > -0.28 { continue }
+        let free = true
+        for i in 1..blobs.len() {
+            let o = blobs[i]
+            let dx = o.x - x
+            let dz = o.z - z
+            let gap = o.rx + r + 0.015
+            if dx * dx + dz * dz < gap * gap { free = false }
+        }
+        if free {
+            let rz = r * range(mut rng, 0.6, 1.0)
+            blobs.push(make_blob(mut rng, x, z, r, rz))
+        }
+    }
+    blobs
+}
+
+@inline
+priv fn blob_value(b: Blob, x: f64, z: f64) -> f64 {
+    let dx = x - b.x
+    let dz = z - b.z
+    let u = (dx * b.ca + dz * b.sa) / b.rx
+    let v = (dz * b.ca - dx * b.sa) / b.rz
+    // Cerca de una distancia real también en las islas chicas.
+    (1.0 - (u * u + v * v).sqrt()) * (0.5 + 2.0 * b.rx.min(b.rz))
+}
+
+/// Continente: > 0 tierra, < 0 mar, con el porcentaje de tierra elegido por la semilla.
+priv fn build_field(seed: u32, perm: [u8], n: u64) -> Vec<f32> {
+    let blobs = place_islands(seed)
+    let field: Vec<f32> = Vec.with_capacity(n * n)
+    let lo: f64 = 1e9
+    let hi: f64 = -1e9
+    let last = (n - 1).to_f64()
+    for iz in 0..n {
+        let v = iz.to_f64() / last - 0.5
+        for ix in 0..n {
+            let u = ix.to_f64() / last - 0.5
+            let wx = u + fbm(perm, u * 4.3, v * 4.3, 4, 1.0) * 0.1
+            let wz = v + fbm(perm, u * 4.3 + 40.0, v * 4.3 - 17.0, 4, 5.0) * 0.1
+            let best: f64 = -1e9
+            let second: f64 = -1e9
+            for b in blobs {
+                let value = blob_value(b, wx, wz)
+                if value > best {
+                    second = best
+                    best = value
+                } else if value > second { second = value }
+            }
+            // Estrecho donde dos islas pesan igual: así las menores no se pegan a la principal.
+            best -= (1.0 - smoothstep(0.02, 0.2, best - second)) * 0.9
+            best += fbm(perm, u * 11.0 + 3.7, v * 11.0 + 9.1, 4, 9.0) * 0.2
+            // Borde redondeado y deformado: el mar rodea todo sin que la costa quede recta.
+            let eu = u + (wx - u) * 0.9
+            let ev = v + (wz - v) * 0.9
+            let edge = (eu * eu * eu * eu + ev * ev * ev * ev).sqrt().sqrt()
+            best -= smoothstep(0.36, 0.47, edge) * 1.6
+            best -= smoothstep(0.46, 0.49, u.abs().max(v.abs())) * 3.0
+            field.push(best.to_f32())
+            if best < lo { lo = best }
+            if best > hi { hi = best }
+        }
+    }
+    let land = 0.425 + (hash32(seed, 12, 0).to_f64() / TWO_32) * 0.07
+    let bins: u64 = 8192
+    let histogram: Vec<i64> = Vec.filled(bins, 0)
+    let k = (bins - 1).to_f64() / (hi - lo)
+    for f in field {
+        // El mínimo puede redondear a f32 por debajo de `lo`: en TypeScript cae en el casillero -1 y se pierde.
+        let bin = ((f.to_f64() - lo) * k).floor().to_i64()
+        if bin >= 0 { histogram[bin.to_u64()] += 1 }
+    }
+    let need = (field.len().to_f64() * land).floor().to_i64()
+    let bin = bins - 1
+    while bin > 0 && need > 0 {
+        need -= histogram[bin]
+        bin -= 1
+    }
+    let threshold = lo + (bin + 1).to_f64() / k
+    for f in mut field { f = (f.to_f64() - threshold).to_f32() }
+    field
+}
+
+/// Distancia con signo a la línea de costa, por barridos, con cruce subcelda.
+priv fn signed_distance(field: [f32], n: u64) -> Vec<f32> {
+    let dist: Vec<f32> = Vec.filled(n * n, 1e9)
+    let side = n.to_i64()
+    for iz in 0..n {
+        for ix in 0..n {
+            let i = iz * n + ix
+            let a = field[i].to_f64()
+            for k in 0u64..4 {
+                let x = ix.to_i64() + NX[k]
+                let z = iz.to_i64() + NZ[k]
+                if x < 0 || z < 0 || x >= side || z >= side { continue }
+                let b = field[(z * side + x).to_u64()].to_f64()
+                if (a > 0.0) == (b > 0.0) { continue }
+                let d = (CELL * a.abs()) / (a.abs() + b.abs() + 1e-9)
+                if d < dist[i].to_f64() { dist[i] = d.to_f32() }
+            }
+        }
+    }
+    chamfer(mut dist, n)
+    for i in 0..dist.len() { if field[i] <= 0.0 { dist[i] = -dist[i] } }
+    dist
+}
+
+/// Propaga distancias mínimas en metros sobre la grilla (dos barridos).
+priv fn chamfer(mut dist: [f32], n: u64) {
+    let s = CELL
+    let d = CELL * DIAG
+    for iz in 0..n {
+        for ix in 0..n {
+            let i = iz * n + ix
+            let v = dist[i].to_f64()
+            if ix > 0 { v = v.min(dist[i - 1].to_f64() + s) }
+            if iz > 0 {
+                v = v.min(dist[i - n].to_f64() + s)
+                if ix > 0 { v = v.min(dist[i - n - 1].to_f64() + d) }
+                if ix < n - 1 { v = v.min(dist[i - n + 1].to_f64() + d) }
+            }
+            dist[i] = v.to_f32()
+        }
+    }
+    let iz = n
+    while iz > 0 {
+        iz -= 1
+        let ix = n
+        while ix > 0 {
+            ix -= 1
+            let i = iz * n + ix
+            let v = dist[i].to_f64()
+            if ix < n - 1 { v = v.min(dist[i + 1].to_f64() + s) }
+            if iz < n - 1 {
+                v = v.min(dist[i + n].to_f64() + s)
+                if ix < n - 1 { v = v.min(dist[i + n + 1].to_f64() + d) }
+                if ix > 0 { v = v.min(dist[i + n - 1].to_f64() + d) }
+            }
+            dist[i] = v.to_f32()
+        }
+    }
+}
+
+/// Llena `n`, `perm`, `coast`, `height`, `cliff` y `rough` de `g`.
+priv fn build_relief(params: WorldParams, mut g: Globals) -> Drainage {
+    let n = params.size.to_u64() / CELL_SIDE + 1
+    let cells = n * n
+    g.n = n.to_u32()
+    g.perm = build_perm(params.seed)
+    g.coast = signed_distance(build_field(params.seed, g.perm, n), n)
+    g.height = Vec.filled(cells, 0.0)
+    g.cliff = Vec.filled(cells, 0.0)
+    g.rough = Vec.filled(cells, 0.0)
+    // En mapas chicos las montañas entran más cerca de la costa; en los grandes, más lejos y más altas.
+    let spread: f64 = if params.size == 2048 { 0.55 } else if params.size == 4096 { 1.0 } else { 1.35 }
+    let middle = (n - 1).to_f64() * 0.5
+    for iz in 0..n {
+        let z = (iz.to_f64() - middle) * CELL
+        for ix in 0..n {
+            let x = (ix.to_f64() - middle) * CELL
+            raise_cell(mut g, iz * n + ix, x, z, spread)
+        }
+    }
+    let r = Drainage { receiver: Vec.filled(cells, NONE), order: [], flow: Vec.filled(cells, 0.0) }
+    let heap = MinHeap {}
+    drain(mut g, mut r, mut heap)
+    erode(mut g, r, 0.022)
+    drain(mut g, mut r, mut heap)
+    erode(mut g, r, 0.014)
+    for _ in 0u64..5 { settle(mut g) }
+    drain(mut g, mut r, mut heap)
+    r
+}
+
+/// Altura, acantilado y aspereza iniciales de una celda.
+priv fn raise_cell(mut g: Globals, i: u64, x: f64, z: f64, spread: f64) {
+    let d = g.coast[i].to_f64()
+    let k = smoothstep(-0.2, 0.32, noise(g.perm, x * 0.0017, z * 0.0017, 20.0) + noise(g.perm, x * 0.0061, z * 0.0061, 21.0) * 0.25)
+    g.cliff[i] = k.to_f32()
+    if d <= 0.0 {
+        let shelf = -d * lerp(0.045, 0.16, k)
+        g.height[i] = (-(if shelf < 45.0 { shelf } else { 45.0 })).to_f32()
+        return
+    }
+    let shore = lerp(0.05 * d.min(90.0), 0.24 * d.min(42.0), k)
+    let hills = smoothstep(35.0, 300.0 * spread, d) * (16.0 + 26.0 * fbm(g.perm, x * 0.0021, z * 0.0021, 3, 22.0))
+    let wx = x + fbm(g.perm, x * 0.0014, z * 0.0014, 2, 25.0) * 260.0
+    let wz = z + fbm(g.perm, x * 0.0014 + 9.0, z * 0.0014 + 4.0, 2, 27.0) * 260.0
+    let chain = smoothstep(-0.28, 0.32, noise(g.perm, x * 0.00072 + 0.4, z * 0.00072 + 0.7, 30.0))
+    let mountain = smoothstep(110.0 * spread, 780.0 * spread, d) * chain
+    let crest = ridged(g.perm, wx * 0.00115, wz * 0.00115, 4, 31.0)
+    let h = (shore + hills.max(0.0) + mountain * (30.0 + 250.0 * crest) * (0.75 + 0.25 * spread)).to_f32()
+    // Irregularidad chica: sin esto el agua correría derecho por los llanos.
+    let bumps = smoothstep(20.0, 90.0, d) * (noise(g.perm, x * 0.0131, z * 0.0131, 36.0) * 5.0 + noise(g.perm, x * 0.031, z * 0.031, 37.0) * 2.5)
+    g.height[i] = (h.to_f64() + bumps).to_f32()
+    g.rough[i] = (mountain * smoothstep(0.1, 0.6, crest)).to_f32()
+}
+
+/// Lo que hay que sumarle al índice de una celda para llegar a cada vecino.
+priv fn neighbour_offsets(n: u64) -> [i64; 8] {
+    let out: [i64; 8] = [0; 8]
+    for k in 0u64..8 { out[k] = NZ[k] * n.to_i64() + NX[k] }
+    out
+}
+
+/// Rellena pozos desde el mar hacia adentro (Barnes) y deja para cada celda por dónde drena.
+/// Después de esto `height` no tiene mínimos locales en tierra: todo río llega al mar.
+priv fn drain(mut g: Globals, mut r: Drainage, mut heap: MinHeap) {
+    let n = g.n.to_u64()
+    let cells = n * n
+    let near = neighbour_offsets(n)
+    let done: Vec<u8> = Vec.filled(cells, 0)
+    let fill: Vec<f64> = Vec.filled(cells, 0.0)
+    r.order.clear()
+    heap.items.clear()
+    for i in 0..cells {
+        r.receiver[i] = NONE
+        r.flow[i] = 0.0
+        if g.coast[i] <= 0.0 { done[i] = 1 }
+    }
+    for iz in 1..n - 1 {
+        for ix in 1..n - 1 {
+            let i = iz * n + ix
+            if done[i] != 1 { continue }
+            for off in near {
+                let j = (i.to_i64() + off).to_u64()
+                if done[j] != 0 { continue }
+                done[j] = 2
+                fill[j] = g.height[j].to_f64().max(0.05)
+                heap_push(mut heap, fill[j], j.to_u32())
+            }
+        }
+    }
+    while heap_pop(mut heap) is .Some(top) {
+        let i = top.to_u64()
+        r.order.push(top)
+        let here = fill[i]
+        let best = NONE
+        let steepest: f64 = -1e9
+        for k in 0u64..8 {
+            let j = (i.to_i64() + near[k]).to_u64()
+            if done[j] == 0 {
+                done[j] = 2
+                let floor_at = here + 0.004 + (hash32(j.to_u32(), 43, 0) & 255).to_f64() * 0.0004
+                fill[j] = g.height[j].to_f64().max(floor_at)
+                heap_push(mut heap, fill[j], j.to_u32())
+            } else if fill[j] < here {
+                let s = (here - fill[j]) / ND[k]
+                if s > steepest {
+                    steepest = s
+                    best = j.to_u32()
+                }
+            }
+        }
+        r.receiver[i] = best
+    }
+    let k = r.order.len()
+    while k > 0 {
+        k -= 1
+        let i = r.order[k].to_u64()
+        g.height[i] = fill[i].to_f32()
+        let flow = (r.flow[i].to_f64() + 1.0).to_f32()
+        r.flow[i] = flow
+        if r.receiver[i] != NONE {
+            let j = r.receiver[i].to_u64()
+            r.flow[j] = (r.flow[j].to_f64() + flow.to_f64()).to_f32()
+        }
+    }
+}
+
+/// Derrumbe: redondea los escalones que deja el agua al seguir la grilla. Las cumbres casi no cambian.
+priv fn settle(mut g: Globals) {
+    let n = g.n.to_u64()
+    let before = g.height.clone()
+    for i in n..before.len() - n {
+        if g.coast[i] <= 0.0 { continue }
+        let cross = before[i - 1].to_f64() + before[i + 1].to_f64() + before[i - n].to_f64() + before[i + n].to_f64()
+        let corners = before[i - n - 1].to_f64() + before[i - n + 1].to_f64() + before[i + n - 1].to_f64() + before[i + n + 1].to_f64()
+        let mean = (cross * 2.0 + corners) / 12.0
+        let h = g.height[i].to_f64()
+        g.height[i] = (h + (mean - h) * (0.9 - 0.78 * g.rough[i].to_f64())).to_f32()
+    }
+}
+
+/// Erosión fluvial implícita: cada celda baja hacia su desagüe según cuánta agua junta.
+priv fn erode(mut g: Globals, r: Drainage, strength: f64) {
+    let n = g.n.to_u64()
+    for cell in r.order {
+        let i = cell.to_u64()
+        let j = r.receiver[i].to_u64()
+        let straight = j == i + 1 || j + 1 == i || j == i + n || j + n == i
+        let f = (strength * r.flow[i].to_f64().sqrt() * CELL) / (if straight { 1.0 } else { DIAG })
+        let base = g.height[j].to_f64().max(0.0)
+        g.height[i] = ((g.height[i].to_f64() + f * base) / (1.0 + f)).max(0.05).to_f32()
+    }
+}

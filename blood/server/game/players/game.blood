@@ -1,0 +1,670 @@
+/// El servidor de juego, sin sockets ni reloj (ver `game_api.blood`). Todo lo que manda un cliente se encola y se
+/// resuelve en orden dentro del paso. Espejo de `server/src/game/server.ts`.
+///
+/// En TypeScript un error con un cliente lo sacaba a él; acá un `trap` tira el servidor. Por eso nada de lo que llega
+/// en un mensaje se usa como índice ni en una cuenta que pueda pasarse sin mirarlo antes.
+namespace amon.server
+
+/// Pasos atrasados que se recuperan de una; más que eso se pierde, para no hundirse.
+priv const MAX_CATCH_UP: u32 = 5
+/// Lo que puede gastar un paso generando sectores.
+priv const TERRAIN_BUDGET_MS: f64 = 6.0
+/// Cada cuántos pasos ejecutados se revisa lo construido alrededor de cada jugador.
+pub const SCENERY_EVERY: u32 = 8
+priv const SAVE_EVERY_MS: f64 = 30000.0
+priv const HELLO_TIMEOUT_MS: f64 = 10000.0
+priv const DAY_TIME_EVERY_MS: f64 = 60000.0
+/// Sin entradas por este rato el cuerpo se mueve solo: cae y frena, no queda colgado en el aire.
+priv const IDLE_MS: f64 = 500.0
+/// Con esto sin salir se saltean estados; si dura, o si llega al tope, se corta.
+priv const CLOGGED_BYTES: u64 = 65536
+priv const CLOGGED_LIMIT_BYTES: u64 = 2097152
+priv const CLOGGED_LIMIT_MS: f64 = 10000.0
+/// Un mundo nuevo arranca a las 9.
+priv const FIRST_DAY_TIME: f64 = 0.375
+
+pub struct Game {
+    pub config: Config
+    pub core: Core
+    pub start_ms: f64
+    pub timer: StepTimer = StepTimer {}
+    pub next_save: f64 = SAVE_EVERY_MS
+    pub next_tick: u64 = 1
+    /// Pasos ejecutados (no salteados): da el turno de escenario sin huecos.
+    pub executed: u32 = 0
+    pub snapshot_debt: u32 = 0
+    pub day_time: f64 = FIRST_DAY_TIME
+    pub asked: Requests = Requests {}
+    pub banned: Set<str>
+    /// Lo último guardado de cada uno, por identidad.
+    pub known: std.SecureMap<str, SavedPlayer>
+    /// Bolsas de sobrante que dejan de hacer falta si el guardado sale bien.
+    pub clearing: Vec<u32> = []
+    /// Administradores que pidieron guardar por el chat y esperan la respuesta.
+    pub save_asked_by: Vec<u32> = []
+    /// Conexiones a atender en este paso.
+    pub turn: Vec<u32> = []
+}
+
+pub fn Game.new(config: Config, move world: amon.worldgen.World, move saved: Saved, now_ms: f64) -> Game {
+    let rules = Rules { max_players: config.max_players, pvp: config.pvp, gather_rate: config.gather_rate, test_kit: config.test_kit, upkeep: config.upkeep }
+    let salt = std.crypto.sha256(std.bytes.of_str("${now_ms} ${config.seed} ${std.perf.now_ns()}"))
+    let key: [u8; 16] = [0; 16]
+    for i in 0u64..16 { key[i] = salt[i] }
+    let core = Core.new(move world, rules, std.bytes.load_u32_le(salt, 16))
+    let day_time = FIRST_DAY_TIME
+    let banned: Set<str> = Set.new()
+    let known: std.SecureMap<str, SavedPlayer> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes(key))
+    let Saved { world: at, players, pieces, bags, resources, bans: out_list } = move saved
+    for identity in out_list { let _ = banned.insert(identity.clone()) }
+    if at is .Some(w) {
+        core.next_id = w.next_id
+        core.world_ms = w.world_ms
+        day_time = w.day_time
+        for p in move pieces { core.add_piece(move p) }
+        place_site_pieces(mut core)
+        for bag in move bags {
+            core.entity_grid.place(bag.id, bag.x, bag.z)
+            core.bags.put(bag.id, Bag { bag: bag.clone() })
+        }
+        for r in resources { restore_resource(mut core, r) }
+        for p in move players { known.insert(p.identity.clone(), p.clone()) }
+    } else {
+        place_site_pieces(mut core)
+    }
+    Game { config: config.clone(), core: move core, start_ms: now_ms, day_time, banned: move banned, known: move known }
+}
+
+// ───────────────────────────── conexiones ─────────────────────────────
+
+pub fn Game.handle(mut g: Game, event: NetEvent, now_ms: f64, mut out: Outbox) {
+    std.mem.swap(mut g.core.out, mut out)
+    match event {
+        .Open(conn) => g.core.sessions.put(conn, Session.new(conn, now_ms - g.start_ms))
+        .Message { conn, data } => g.receive(conn, data, now_ms)
+        .Closed(conn) => g.disconnect(conn)
+    }
+    std.mem.swap(mut g.core.out, mut out)
+}
+
+/// Se cortó, de cualquiera de los dos lados.
+pub fn Game.disconnect(mut g: Game, conn: u32) {
+    let .Some(session) = g.core.sessions.remove(conn) else { return }
+    let id = session.player
+    let .Some(i) = g.core.players.at(id) else { return }
+    g.core.players.rows[i].conn = 0
+    g.core.players.rows[i].buttons = 0
+    g.core.players.rows[i].open = 0
+    cancel_queue(mut g.core, id)
+    let .Some(player) = g.core.take_player(id) else { return }
+    let text = Texts.left(player.name)
+    g.core.leaving.push(move player)
+    g.core.say(text)
+    g.asked.log.push(text)
+}
+
+priv fn Game.reject(mut g: Game, conn: u32, code: u8, detail: str) {
+    if g.core.sessions.at(conn).is_none() { return }
+    g.core.out.send(conn, .Reject { code, detail: js_slice(detail, 200) })
+    g.disconnect(conn)
+    g.core.out.close(conn)
+}
+
+pub fn Game.kick(mut g: Game, player: u32, reason: str) {
+    if g.core.players.at(player) is .Some(i) {
+        let conn = g.core.players.rows[i].conn
+        g.reject(conn, amon.protocol.RejectCode.KICKED, Texts.kicked(reason))
+    }
+}
+
+pub fn Game.ban(mut g: Game, player: u32, reason: str) {
+    if g.core.players.at(player) is .Some(i) {
+        let identity = g.core.players.rows[i].identity.clone()
+        let _ = g.banned.insert(identity.clone())
+        g.asked.bans.push(Ban { identity, name: g.core.players.rows[i].name.clone() })
+        g.kick(player, reason)
+    }
+}
+
+/// `data` es hostil: puede ser cualquier cosa, a cualquier ritmo.
+priv fn Game.receive(mut g: Game, conn: u32, data: Vec<u8>, now_ms: f64) {
+    let .Some(s) = g.core.sessions.at(conn) else { return }
+    let at = now_ms - g.start_ms
+    if !g.core.sessions.rows[s].allow_message(at) {
+        g.reject(conn, amon.protocol.RejectCode.KICKED, Texts.FLOOD)
+        return
+    }
+    let decoded = amon.protocol.decode_client(data)
+    if g.core.sessions.rows[s].player == 0 {
+        g.greet(conn, data, decoded)
+        return
+    }
+    let .Some(message) = move decoded else {
+        g.core.sessions.rows[s].broken += 1
+        if g.core.sessions.rows[s].broken >= MAX_BROKEN { g.reject(conn, amon.protocol.RejectCode.OTHER, Texts.BROKEN) }
+        return
+    }
+    let allowed = g.core.sessions.rows[s].allow(message.id(), at)
+    let rejected = if allowed { ACCEPTED } else { amon.protocol.ActionCode.TOO_FAST }
+    match message {
+        .Hello { .. } => return
+        .Ping { client_time } => {
+            // Se contesta ya: esperar al paso le metería hasta 33 ms de error al reloj del cliente.
+            if allowed { g.core.out.send(conn, .Pong { client_time, time: wire_time(at) }) }
+            return
+        }
+        .Input { seq, .. } => {
+            if seq <= g.core.sessions.rows[s].last_seq { return }
+            g.core.sessions.rows[s].last_seq = seq
+            if !allowed { return }
+        }
+        .Fire { shot_id, .. } => {
+            // El número avanza aunque el tiro no valga: así los dos lados cuentan siempre igual.
+            if shot_id != g.core.sessions.rows[s].next_shot {
+                rejected = amon.protocol.ActionCode.INVALID
+            } else {
+                g.core.sessions.rows[s].next_shot = shot_id.wrapping_add(1)
+            }
+        }
+        _ => {}
+    }
+    g.core.sessions.rows[s].queue.push(Queued { message: move message, at, rejected })
+}
+
+/// Primer mensaje: tiene que ser un `Hello` que cierre por todos lados.
+priv fn Game.greet(mut g: Game, conn: u32, data: Vec<u8>, message: Option<amon.protocol.ClientMessage>) {
+    if !(message is .Some(.Hello { .. })) {
+        // Un `Hello` de otra versión puede tener otros campos: la versión va siempre primero.
+        let other = data.len() >= 3 && data[0] == 1 && data[1].to_u32() + data[2].to_u32() * 256 != amon.config.PROTOCOL_VERSION.to_u32()
+        if other {
+            g.reject(conn, amon.protocol.RejectCode.VERSION, Texts.version(amon.config.GAME_VERSION))
+        } else {
+            g.reject(conn, amon.protocol.RejectCode.OTHER, Texts.BROKEN)
+        }
+        return
+    }
+    let .Some(.Hello { protocol, worldgen, name: wanted, token, password }) = message else { return }
+    if protocol != amon.config.PROTOCOL_VERSION || worldgen != amon.config.WORLDGEN_VERSION {
+        g.reject(conn, amon.protocol.RejectCode.VERSION, Texts.version(amon.config.GAME_VERSION))
+        return
+    }
+    if g.config.password != "" && !password_matches(g.config.password, password) {
+        g.reject(conn, amon.protocol.RejectCode.PASSWORD, if password == "" { Texts.PASSWORD_NEEDED } else { Texts.PASSWORD })
+        return
+    }
+    let identity = identity_of(token)
+    if g.banned.contains(identity) {
+        g.reject(conn, amon.protocol.RejectCode.KICKED, Texts.BANNED)
+        return
+    }
+    let .Some(name) = clean_name(wanted) else {
+        g.reject(conn, amon.protocol.RejectCode.NAME, Texts.NAME)
+        return
+    }
+    let present: u32 = 0
+    for p in g.core.players.rows { if p.identity == identity { present = p.conn } }
+    if present != 0 { g.reject(present, amon.protocol.RejectCode.OTHER, Texts.REPLACED) }
+    if g.core.players.len() >= g.config.max_players.to_u64() {
+        g.reject(conn, amon.protocol.RejectCode.FULL, Texts.FULL)
+        return
+    }
+    g.enter(conn, identity, name)
+}
+
+priv fn Game.enter(mut g: Game, conn: u32, identity: str, wanted: str) {
+    let taken: Vec<str> = []
+    for p in g.core.players.rows { taken.push(p.name.lower()) }
+    let name = unique_name(wanted, taken)
+    let player = g.recall_player(identity, name)
+    let id = player.id
+    let dead = player.dead
+    player.name = name.clone()
+    // Entra al mundo sin conexión: recién se lo muestra a los demás después de su `Welcome`.
+    g.core.players.put(id, move player)
+    if dead { let _ = respawn(mut g.core, id) }
+    let .Some(i) = g.core.players.at(id) else { return }
+    let .Some(s) = g.core.sessions.at(conn) else { return }
+    g.core.players.rows[i].last_input_at = g.core.time
+    g.core.players.rows[i].heal_at = .None
+    g.core.players.rows[i].claim_state = 255
+    g.core.players.rows[i].history.clear()
+    g.core.players.rows[i].stale |= Notice.INVENTORY | Notice.BLUEPRINTS | Notice.CRAFT_QUEUE | Notice.BEDS | Notice.CLAIM
+    g.core.players.rows[i].conn = conn
+    g.core.sessions.rows[s].player = id
+    let at = g.core.players.rows[i].state
+    let _ = g.core.terrain.want(at.x, at.z)
+    let params = g.core.terrain.world.params
+    g.core.out.send(conn, .Welcome {
+        protocol: amon.config.PROTOCOL_VERSION, worldgen: amon.config.WORLDGEN_VERSION, player_id: id, seed: params.seed, size: params.size.to_u16(),
+        time: wire_time(g.core.time), day_time: g.day_time, day_length_sec: (g.config.day_length * 60.0 + 0.5).floor().to_u32(),
+        server_name: js_slice(g.config.name, 64), pos: amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }, yaw: g.core.players.rows[i].yaw,
+    })
+    g.core.appear(id, at.x, at.z)
+    g.asked.greeted.push(conn)
+    g.core.say(Texts.joined(name))
+    g.asked.log.push("${Texts.joined(name)} Es el #$id, identidad ${identity[0..16]}")
+}
+
+/// El que se fue hace un rato, el de la partida guardada o uno nuevo.
+priv fn Game.recall_player(mut g: Game, identity: str, name: str) -> Player {
+    for i in 0..g.core.leaving.len() {
+        if g.core.leaving[i].identity != identity { continue }
+        if g.core.leaving.try_remove(i) is .Some(player) { return player }
+        break
+    }
+    let now = g.core.time
+    if g.known.get_cloned(identity) is .Some(saved) {
+        let at = amon.worldgen.Spawn { x: saved.x, y: saved.y, z: saved.z, yaw: saved.yaw }
+        let player = create_player(saved.id, identity, name, at, saved.inventory.clone(), saved.selected, now)
+        player.hp = saved.hp
+        player.dead = saved.dead
+        player.learned = saved.blueprints.clone()
+        return player
+    }
+    let id = g.core.new_id()
+    let at = pick_spawn(mut g.core)
+    create_player(id, identity, name, at, amon.game.create_starter_inventory(g.config.test_kit), 0, now)
+}
+
+// ───────────────────────────── bucle ─────────────────────────────
+
+/// Cuánto falta para que haya un paso que dar.
+pub fn Game.ms_until_next_step(g: Game, now_ms: f64) -> f64 {
+    let left = g.next_tick.to_f64() * TICK_MS - (now_ms - g.start_ms)
+    if left > 0.0 { left } else { 0.0 }
+}
+
+/// Da los pasos que correspondan hasta `now_ms`.
+pub fn Game.step(mut g: Game, now_ms: f64, backlog: Vec<Backlog>, mut out: Outbox) {
+    std.mem.swap(mut g.core.out, mut out)
+    let now = now_ms - g.start_ms
+    for _ in 0..MAX_CATCH_UP {
+        if g.next_tick.to_f64() * TICK_MS > now + 1e-6 { break }
+        let start = std.perf.now_ns()
+        g.tick(g.next_tick.to_f64() * TICK_MS, backlog)
+        g.next_tick += 1
+        let end = std.perf.now_ns()
+        g.timer.add(if end > start { (end - start).to_f64() / 1e6 } else { 0.0 })
+    }
+    let due = ((now + 1e-6) / TICK_MS).floor().to_u64() + 1
+    if due > g.next_tick {
+        g.timer.skip(due - g.next_tick)
+        g.next_tick = due
+    }
+    std.mem.swap(mut g.core.out, mut out)
+}
+
+priv fn Game.tick(mut g: Game, time: f64, backlog: Vec<Backlog>) {
+    let elapsed = time - g.core.time
+    let second = (time / 1000.0).floor() != (g.core.time / 1000.0).floor()
+    let minute = (time / DAY_TIME_EVERY_MS).floor() != (g.core.time / DAY_TIME_EVERY_MS).floor()
+    g.core.world_ms += elapsed
+    let day = g.day_time + elapsed / (g.config.day_length * 60000.0)
+    g.day_time = day - day.floor()
+    g.core.time = time
+
+    g.take_turns()
+    for k in 0..g.turn.len() { let conn = g.turn[k]; g.run_queue(conn) }
+    let i: u64 = 0
+    while i < g.core.players.len() {
+        g.step_body(g.core.players.ids[i], elapsed)
+        i += 1
+    }
+    step_machines(mut g.core)
+    step_explosives(mut g.core)
+    step_upkeep(mut g.core)
+    step_projectiles(mut g.core)
+    let round = g.core.terrain.round
+    for k in 0..g.core.players.len() {
+        let x = g.core.players.rows[k].state.x
+        let z = g.core.players.rows[k].state.z
+        if (round + g.core.players.ids[k].to_u64()) % TERRAIN_EVERY.to_u64() == 0 || !g.core.terrain.is_loaded(x, z) { let _ = g.core.terrain.want(x, z) }
+    }
+    g.core.terrain.pump(TERRAIN_BUDGET_MS)
+    if second { g.every_second() }
+    if minute { g.core.broadcast(.DayTime { day_time: g.day_time }) }
+
+    g.executed = g.executed.wrapping_add(1)
+    g.snapshot_debt += amon.config.SNAPSHOT_HZ
+    let snapshot = g.snapshot_debt >= amon.config.TICK_HZ
+    if snapshot { g.snapshot_debt -= amon.config.TICK_HZ }
+    g.take_turns()
+    for k in 0..g.turn.len() { let conn = g.turn[k]; g.publish(conn, snapshot, backlog) }
+
+    if time >= g.next_save { g.ask_save() }
+}
+
+/// Las conexiones de este momento: mientras se las atiende, alguna puede irse.
+priv fn Game.take_turns(mut g: Game) {
+    g.turn.clear()
+    g.turn.append_copy(g.core.sessions.ids)
+}
+
+priv fn Game.run_queue(mut g: Game, conn: u32) {
+    let .Some(s) = g.core.sessions.at(conn) else { return }
+    if g.core.sessions.rows[s].queue.is_empty() { return }
+    let queue = std.mem.take(mut g.core.sessions.rows[s].queue)
+    for q in queue {
+        // Una orden de administrador puede sacar a cualquiera, también a quien la dio.
+        let .Some(at) = g.core.sessions.at(conn) else { return }
+        let player = g.core.sessions.rows[at].player
+        if q.message is .Input { .. } {
+            g.move_body(player, q.message, q.at)
+            continue
+        }
+        let code = if q.rejected == ACCEPTED { g.act(player, q.message, q.at) } else { q.rejected }
+        g.core.send_to(conn, .ActionResult { action: q.message.id(), code })
+    }
+    queue.clear()
+    // La lista vuelve a su lugar: el próximo mensaje no pide memoria.
+    if g.core.sessions.at(conn) is .Some(back) { g.core.sessions.rows[back].queue = move queue }
+}
+
+priv fn Game.move_body(mut g: Game, player: u32, message: amon.protocol.ClientMessage, at: f64) {
+    let .Input { buttons, yaw, pitch, .. } = message else { return }
+    let .Some(i) = g.core.players.at(player) else { return }
+    g.core.players.rows[i].last_input_at = at
+    if g.core.players.rows[i].dead { return }
+    g.core.players.rows[i].yaw = yaw
+    // El protocolo deja pasar un pelo más que π/2; `Snapshot` no.
+    g.core.players.rows[i].pitch = std.f64.max(-std.f64.HALF_PI, std.f64.min(std.f64.HALF_PI, pitch))
+    g.core.players.rows[i].buttons = buttons
+    amon.sim.step_player(mut g.core.players.rows[i].state, amon.sim.PlayerInput { buttons, yaw, pitch }, TICK_SEC, mut g.core.terrain, mut g.core.scratch)
+}
+
+/// Recarga que venció o arma que cambió: avisa solo si tocó algo.
+priv fn settle_fire(mut g: Core, player: u32, at: f64) {
+    let .Some(i) = g.players.at(player) else { return }
+    let slot = g.players.rows[i].fire.slot
+    let loaded = amon.game.slot_at(g.players.rows[i].inventory, slot).extra
+    let _ = amon.game.tick_fire(mut g.players.rows[i].fire, mut g.players.rows[i].inventory, at)
+    if amon.game.slot_at(g.players.rows[i].inventory, slot).extra != loaded { g.notify(player, Notice.INVENTORY) }
+}
+
+/// Lo que pidió un cliente, ya decodificado: nada de adentro está garantizado salvo que los números sean finitos.
+priv fn Game.act(mut g: Game, player: u32, message: amon.protocol.ClientMessage, at: f64) -> u8 {
+    let ok = amon.protocol.ActionCode.OK
+    let invalid = amon.protocol.ActionCode.INVALID
+    let .Some(i) = g.core.players.at(player) else { return invalid }
+    if message is .Chat { text } { return g.chat(player, text) }
+    if message is .Respawn { return respawn(mut g.core, player) }
+    if message is .RespawnAt { piece_id } { return respawn_at(mut g.core, player, piece_id) }
+    if g.core.players.rows[i].dead { return amon.protocol.ActionCode.DEAD }
+    // Termina la recarga que venció y nota si cambió el arma, antes de decidir nada.
+    settle_fire(mut g.core, player, at)
+    match message {
+        .Fire { shot_id, origin, dir, time } => fire(mut g.core, player, shot_id, origin, dir, time, at)
+        .Swing { yaw, pitch, time } => {
+            g.core.players.rows[i].heal_at = .None
+            swing(mut g.core, player, yaw, pitch, time, at)
+        }
+        .Reload => amon.game.start_reload(mut g.core.players.rows[i].fire, mut g.core.players.rows[i].inventory, at)
+        .SelectSlot { slot } => {
+            if slot >= amon.game.BELT_SLOTS { return invalid }
+            let next = g.core.players.rows[i].fire
+            amon.game.select_slot(mut next, g.core.players.rows[i].inventory, slot, at)
+            if next == g.core.players.rows[i].fire { return ok }
+            g.core.players.rows[i].fire = next
+            g.core.players.rows[i].heal_at = .None
+            g.core.notify(player, Notice.INVENTORY)
+            ok
+        }
+        .MoveItem { from, to, count } => {
+            if !amon.game.move_item(mut g.core.players.rows[i].inventory, from, to, count.to_u32()) { return invalid }
+            g.core.notify(player, Notice.INVENTORY)
+            settle_fire(mut g.core, player, at)
+            ok
+        }
+        .Build { piece, target_id, socket, pos, yaw } => build(mut g.core, player, amon.game.PlacementRequest { piece, target_id, socket, pos, yaw })
+        .Interact { entity_id } => interact(mut g.core, player, entity_id)
+        .UseItem { slot } => use_item(mut g.core, player, slot)
+        .Craft { item, count } => craft(mut g.core, player, item, count.to_u32())
+        .CancelCraft { index } => cancel_craft_job(mut g.core, player, index)
+        .Upgrade { piece_id, tier } => upgrade(mut g.core, player, piece_id, tier)
+        .Repair { piece_id } => repair(mut g.core, player, piece_id)
+        .Demolish { piece_id } => demolish(mut g.core, player, piece_id)
+        .Learn { item } => learn_recipe(mut g.core, player, item)
+        .Use { piece_id, action, code } => use_piece(mut g.core, player, piece_id, action, code)
+        .Transfer { from_side, from, to_side, to, count } => {
+            transfer_item(mut g.core, player, amon.game.TransferRequest { from_side, from, to_side, to, count: count.to_u32() })
+        }
+        .CloseContainer => {
+            if g.core.players.rows[i].open == 0 { return invalid }
+            g.core.close_container(player)
+            ok
+        }
+        .DropItem { slot, count } => drop_item(mut g.core, player, slot, count.to_u32())
+        _ => invalid
+    }
+}
+
+priv fn Game.chat(mut g: Game, player: u32, raw: str) -> u8 {
+    let text = clean_text(raw)
+    if text == "" { return amon.protocol.ActionCode.INVALID }
+    let .Some(i) = g.core.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    let name = g.core.players.rows[i].name.clone()
+    if !text.starts_with("/") {
+        g.core.broadcast(.ChatMsg { from: name.clone(), text: text.clone(), kind: amon.protocol.ChatKind.PLAYER })
+        g.asked.log.push("<$name> $text")
+        return amon.protocol.ActionCode.OK
+    }
+    let allowed = false
+    for admin in g.config.admins { if admin.len() >= 16 && g.core.players.rows[i].identity.starts_with(admin) { allowed = true } }
+    let reply = Texts.NOT_ADMIN
+    if allowed {
+        g.asked.log.push("$name: $text")
+        if text.lower() == "/save" {
+            // La respuesta sale cuando se sepa cómo salió.
+            g.ask_save()
+            g.save_asked_by.push(player)
+            return amon.protocol.ActionCode.OK
+        }
+        reply = run_command(mut g, text)
+    }
+    g.core.send(player, .ChatMsg { from: "", text: js_slice(reply, amon.protocol.MAX_CHAT), kind: amon.protocol.ChatKind.SYSTEM })
+    amon.protocol.ActionCode.OK
+}
+
+/// Orden de la consola.
+pub fn Game.command(mut g: Game, line: str, mut out: Outbox) -> str {
+    std.mem.swap(mut g.core.out, mut out)
+    let answer = run_command(mut g, line)
+    std.mem.swap(mut g.core.out, mut out)
+    answer
+}
+
+pub fn Game.set_day_time(mut g: Game, day_time: f64) {
+    g.day_time = day_time
+    g.core.broadcast(.DayTime { day_time })
+}
+
+priv fn Game.step_body(mut g: Game, player: u32, elapsed: f64) {
+    let .Some(i) = g.core.players.at(player) else { return }
+    let now = g.core.time
+    if !g.core.players.rows[i].dead {
+        // Gasta del mismo cupo que las entradas: callarse no regala pasos.
+        if now - g.core.players.rows[i].last_input_at > IDLE_MS && g.core.sessions.at(g.core.players.rows[i].conn) is .Some(s) {
+            if g.core.sessions.rows[s].allow(INPUT_MESSAGE, now) {
+                g.core.players.rows[i].buttons = 0
+                let input = amon.sim.PlayerInput { buttons: 0, yaw: g.core.players.rows[i].yaw, pitch: g.core.players.rows[i].pitch }
+                amon.sim.step_player(mut g.core.players.rows[i].state, input, TICK_SEC, mut g.core.terrain, mut g.core.scratch)
+            }
+        }
+        settle_fire(mut g.core, player, now)
+        finish_healing(mut g.core, player)
+        step_crafting(mut g.core, player, elapsed)
+        close_if_far(mut g.core, player)
+    }
+    let .Some(k) = g.core.players.at(player) else { return }
+    g.core.players.rows[k].remember(now)
+    g.core.entity_grid.place(player, g.core.players.rows[k].state.x, g.core.players.rows[k].state.z)
+}
+
+priv fn Game.every_second(mut g: Game) {
+    regrow(mut g.core)
+    refill_crates(mut g.core)
+    sync_all_claims(mut g.core)
+    let i = g.core.bags.len()
+    while i > 0 {
+        i -= 1
+        if g.core.world_ms < g.core.bags.rows[i].bag.expires_at { continue }
+        let id = g.core.bags.ids[i]
+        g.core.remove_entity(id)
+        g.core.dirty_bags.remove(id)
+    }
+    g.take_turns()
+    for k in 0..g.turn.len() {
+        let conn = g.turn[k]
+        let .Some(s) = g.core.sessions.at(conn) else { continue }
+        if g.core.sessions.rows[s].player == 0 && g.core.time - g.core.sessions.rows[s].opened_at > HELLO_TIMEOUT_MS {
+            g.reject(conn, amon.protocol.RejectCode.OTHER, Texts.TIMEOUT)
+        }
+    }
+}
+
+priv fn Game.publish(mut g: Game, conn: u32, snapshot: bool, backlog: Vec<Backlog>) {
+    let .Some(s) = g.core.sessions.at(conn) else { return }
+    let player = g.core.sessions.rows[s].player
+    let .Some(i) = g.core.players.at(player) else { return }
+    if (g.executed.to_u64() + player.to_u64()) % SCENERY_EVERY.to_u64() == 0 { g.core.sessions.rows[s].scenery_due = true }
+    let waiting: u64 = 0
+    for b in backlog { if b.conn == conn { waiting = b.bytes } }
+    if waiting > CLOGGED_BYTES {
+        let since = g.core.sessions.rows[s].clogged_since ?? g.core.time
+        g.core.sessions.rows[s].clogged_since = .Some(since)
+        if waiting > CLOGGED_LIMIT_BYTES || g.core.time - since > CLOGGED_LIMIT_MS { g.reject(conn, amon.protocol.RejectCode.OTHER, Texts.SLOW) }
+        return
+    }
+    g.core.sessions.rows[s].clogged_since = .None
+    let stale = g.core.players.rows[i].stale
+    if stale != 0 {
+        g.core.players.rows[i].stale = 0
+        g.send_notices(conn, player, i, stale)
+    }
+    if g.core.sessions.rows[s].scenery_due {
+        g.core.sessions.rows[s].scenery_due = false
+        update_scenery(mut g.core, s, i)
+    }
+    if !snapshot { return }
+    update_entities(mut g.core, s, i)
+    send_snapshot(mut g.core, s, i)
+}
+
+priv fn Game.send_notices(mut g: Game, conn: u32, player: u32, i: u64, stale: u8) {
+    if (stale & Notice.INVENTORY) != 0 {
+        g.core.out.send(conn, .Inventory { slots: g.core.players.rows[i].inventory.clone(), selected: g.core.players.rows[i].fire.slot })
+    }
+    if (stale & Notice.BLUEPRINTS) != 0 { g.core.out.send(conn, .Blueprints { items: g.core.players.rows[i].learned.clone() }) }
+    if (stale & Notice.CRAFT_QUEUE) != 0 {
+        let jobs: Vec<amon.protocol.CraftJobView> = []
+        for job in g.core.players.rows[i].craft {
+            let total = if amon.game.recipe_row(job.item) is .Some(r) { r.craft_ms } else { 0.0 }
+            jobs.push(amon.protocol.CraftJobView { item: job.item, count: std.num.min(job.count, 255).to_u8(), left_ms: job.left_ms.ceil().to_u32(), total_ms: total.to_u32() })
+        }
+        g.core.out.send(conn, .CraftQueue { jobs })
+    }
+    if (stale & Notice.BEDS) != 0 { g.core.out.send(conn, .Beds { beds: beds_of(g.core, player) }) }
+    if (stale & Notice.CLAIM) != 0 {
+        let m = claim_message(mut g.core, player)
+        g.core.out.send(conn, m)
+    }
+    if (stale & Notice.CONTAINER) != 0 && container_message(g.core, player) is .Some(m) { g.core.out.send(conn, m) }
+}
+
+// ───────────────────────────── guardado ─────────────────────────────
+
+pub fn Game.requests(mut g: Game) -> Requests {
+    let asked = std.mem.replace(mut g.asked, Requests {})
+    for line in std.mem.take(mut g.core.log) { asked.log.push(line.clone()) }
+    asked
+}
+
+pub fn Game.ask_save(mut g: Game) {
+    g.next_save = g.core.time + SAVE_EVERY_MS
+    g.asked.save = true
+}
+
+/// Con cola, se guarda como si la cancelara: si el servidor se corta, no pierde ni lo que no entra (lo segundo).
+priv fn saved_of(p: Player) -> (SavedPlayer, Vec<amon.game.Cost>) {
+    let inventory = p.inventory.clone()
+    let rest: Vec<amon.game.Cost> = []
+    if !p.craft.is_empty() {
+        let queue = p.craft.clone()
+        rest = amon.game.add_all(mut inventory, amon.game.cancel_all(mut queue))
+    }
+    let saved = SavedPlayer {
+        id: p.id, identity: p.identity.clone(), name: p.name.clone(), x: p.state.x, y: p.state.y, z: p.state.z, yaw: p.yaw, hp: p.hp, dead: p.dead,
+        selected: p.fire.slot, inventory: move inventory, blueprints: p.learned.clone(),
+    }
+    (move saved, move rest)
+}
+
+/// Todo lo sucio, para una transacción. Lo sucio se olvida recién en `saved`.
+pub fn Game.changes(mut g: Game) -> Changes {
+    g.next_save = g.core.time + SAVE_EVERY_MS
+    g.clearing.clear()
+    let players: Vec<SavedPlayer> = []
+    let bags: Vec<SavedBag> = []
+    let removed_bags = g.core.dirty_bags.removed.items()
+    let present = g.core.players.len()
+    for n in 0..present + g.core.leaving.len() {
+        let (saved, rest) = if n < present { saved_of(g.core.players.rows[n]) } else { saved_of(g.core.leaving[n - present]) }
+        let bag_id = if n < present { g.core.players.rows[n].overflow_bag_id } else { g.core.leaving[n - present].overflow_bag_id }
+        if !rest.is_empty() {
+            if bag_id == 0 {
+                bag_id = g.core.new_id()
+                if n < present { g.core.players.rows[n].overflow_bag_id = bag_id } else { g.core.leaving[n - present].overflow_bag_id = bag_id }
+            }
+            let inventory = amon.game.create_inventory(amon.protocol.INVENTORY_SLOTS)
+            pack(mut inventory, stacks_of(rest))
+            let y = floor_below(mut g.core, amon.protocol.Vec3 { x: saved.x, y: saved.y, z: saved.z })
+            bags.push(SavedBag { id: bag_id, name: saved.name.clone(), x: saved.x, y, z: saved.z, expires_at: g.core.world_ms + BAG_LIFE_MS, inventory })
+        } else if bag_id != 0 {
+            g.clearing.push(bag_id)
+            removed_bags.push(bag_id)
+        }
+        players.push(move saved)
+    }
+    let pieces: Vec<SavedPiece> = []
+    for id in g.core.dirty_pieces.changed.items_view() { if g.core.pieces.at(id) is .Some(i) { pieces.push(g.core.pieces.rows[i].clone()) } }
+    for id in g.core.dirty_bags.changed.items_view() { if g.core.bags.at(id) is .Some(i) { bags.push(g.core.bags.rows[i].bag.clone()) } }
+    let resources: Vec<SavedResource> = []
+    for id in g.core.dirty_resources.changed.items_view() { if g.core.resources.at(id) is .Some(i) { resources.push(g.core.resources.rows[i]) } }
+    Changes {
+        world: SavedWorld { next_id: g.core.next_id, world_ms: g.core.world_ms, day_time: g.day_time },
+        players, pieces, removed_pieces: g.core.dirty_pieces.removed.items(), bags, removed_bags,
+        resources, removed_resources: g.core.dirty_resources.removed.items(),
+    }
+}
+
+/// Cómo salió lo último que dio `changes`. Si falló, queda sucio y se reintenta.
+pub fn Game.saved(mut g: Game, ok: bool, mut out: Outbox) {
+    std.mem.swap(mut g.core.out, mut out)
+    if ok {
+        for p in mut g.core.players.rows { if g.clearing.contains(p.overflow_bag_id) { p.overflow_bag_id = 0 } }
+        for p in g.core.leaving {
+            let (saved, _rest) = saved_of(p)
+            g.known.insert(p.identity.clone(), move saved)
+        }
+        g.core.leaving.clear()
+        g.core.dirty_pieces.clear()
+        g.core.dirty_bags.clear()
+        g.core.dirty_resources.clear()
+    }
+    g.clearing.clear()
+    for player in std.mem.take(mut g.save_asked_by) {
+        let text = if ok { Texts.SAVED } else { Texts.SAVE_FAILED }
+        g.core.send(player, .ChatMsg { from: "", text, kind: amon.protocol.ChatKind.SYSTEM })
+    }
+    std.mem.swap(mut g.core.out, mut out)
+}
+
+pub fn Game.info_json(g: Game) -> str { server_info(g.config, g.core.players.len().to_u32(), g.timer.read()) }
+
+/// Avisa y corta a todos; después viene `changes`.
+pub fn Game.shutdown(mut g: Game, mut out: Outbox) {
+    std.mem.swap(mut g.core.out, mut out)
+    g.take_turns()
+    for k in 0..g.turn.len() { let conn = g.turn[k]; g.reject(conn, amon.protocol.RejectCode.OTHER, Texts.STOPPING) }
+    std.mem.swap(mut g.core.out, mut out)
+}

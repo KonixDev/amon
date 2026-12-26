@@ -1,0 +1,504 @@
+/// Los casos de `client/test/pieces.test.ts` y `client/test/viewmodel.test.ts` que no necesitan GPU. Los que ponen y sacan
+/// copias de los lotes están en `demo/comprobaciones.blood`: corren con `bun blood/entities/demo/simulado.ts`.
+/// Con la copia aislada hace falta `AMON_ASSETS`.
+namespace amon.entities
+
+priv const ALL_PIECES: [u8; 25] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 64, 65]
+
+priv fn asset_root() -> str needs { std.sys.Env } { std.sys.Env.var("AMON_ASSETS") ?? "../assets" }
+priv fn asset_model(path: str) -> amon.gfx.Model needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, amon.gfx.BadModel } {
+    let root = asset_root()
+    amon.gfx.read_glb(std.sys.Fs.read("$root/$path")?)?
+}
+
+test "toda pieza en todo nivel tiene su modelo" {
+    provide { std.sys.Host } {
+        let root = asset_root()
+        for piece in ALL_PIECES {
+            for tier in [1u8, 2, 3, 4] {
+                let path = piece_path(piece, tier)
+                assert std.sys.Fs.exists("$root/$path")?
+            }
+        }
+    }
+    assert piece_path(amon.protocol.PieceKind.FOUNDATION_TRI, amon.protocol.Tier.STONE) == "models/build/foundation_tri_stone.glb"
+    assert piece_path(amon.protocol.PieceKind.DOOR, amon.protocol.Tier.METAL) == "models/build/door_metal.glb"
+    assert piece_path(amon.protocol.PieceKind.DOOR, amon.protocol.Tier.STONE) == "models/build/door_wood.glb"
+    assert piece_path(amon.protocol.PieceKind.WORKBENCH2, amon.protocol.Tier.WOOD) == "models/props/workbench_2.glb"
+}
+
+test "lo que va en la mano también, y los recursos no tienen" {
+    provide { std.sys.Host } {
+        let root = asset_root()
+        for item in 0u8..48 {
+            if item_path(item) is .Some(path) { assert std.sys.Fs.exists("$root/$path")? }
+        }
+    }
+    for item in [amon.protocol.ItemId.NONE, amon.protocol.ItemId.SYRINGE, amon.protocol.ItemId.MEDKIT, amon.protocol.ItemId.SCRAP, amon.protocol.ItemId.METAL, amon.protocol.ItemId.CHARCOAL, 200] {
+        assert item_path(item).is_none()
+    }
+    for item in amon.protocol.ItemId.HAMMER..=amon.protocol.ItemId.BOLT_RIFLE { assert item_path(item).is_some() }
+}
+
+test "de cerca a lejos, y lo chico desaparece antes" {
+    let m = lod_metres(1)
+    assert choose_lod(m[0] - 1.0, 2.0, 1, -1) == 0
+    assert choose_lod(m[0] + 1.0, 2.0, 1, -1) == 1
+    assert choose_lod(m[1] + 1.0, 2.0, 1, -1) == 2
+    assert choose_lod(200.0, 2.0, 1, -1) == 2
+    assert choose_lod(200.0, 0.2, 1, -1) == HIDDEN
+    let r: f64 = 1.5
+    assert choose_lod(384.0, (r * r + r * r + 0.01).sqrt(), 1, -1) == 2
+}
+
+test "parado en el límite no va y viene" {
+    let near = lod_metres(1)[0]
+    assert choose_lod(near * 1.05, 2.0, 1, 0) == 0
+    assert choose_lod(near * 1.2, 2.0, 1, 0) == 1
+    assert choose_lod(near * 1.05, 2.0, 1, 1) == 1
+    assert choose_lod(near * 0.99, 2.0, 1, 1) == 0
+}
+
+priv fn fires(count: u32, piece: u8) -> Vec<LitPiece> {
+    let out: Vec<LitPiece> = []
+    for i in 0..count { out.push(LitPiece { id: i, piece, x: i.to_f64() * 4.0, y: 0.0, z: 0.0, yaw: 0.0 }) }
+    out
+}
+
+test "se prenden solo las luces más cercanas, y siempre hay la misma cantidad" {
+    let near: Vec<u64> = []
+    let lit = fires(9, amon.protocol.PieceKind.CAMPFIRE)
+    nearest_lit(lit, 0.0, 0.0, 0.0, lamp_slots(1), mut near)
+    assert near == [0, 1, 2]
+    nearest_lit(fires(1, amon.protocol.PieceKind.SMALL_BOX), 0.0, 0.0, 0.0, 3, mut near)
+    assert near.len() == 0
+    let lamps = Lamps.new(1)
+    for _ in 0..60 { lamps.step(1.0 / 60.0, lit, amon.gfx.vec3(0.0, 0.0, 0.0)) }
+    assert lamps.slots.len() == lamp_slots(1)
+    for s in lamps.slots { assert s.level > 0.9 }
+    // Al irse para la otra punta, las mismas luces se mudan.
+    for _ in 0..120 { lamps.step(1.0 / 60.0, lit, amon.gfx.vec3(32.0, 0.0, 0.0)) }
+    let sum: u32 = 0
+    for s in lamps.slots { if s.at is .Some(p) { sum += p.id } }
+    assert sum == 6 + 7 + 8
+    assert lamp_slots(0) == 2 && lamp_slots(2) == 4
+}
+
+test "la cerradura va en las dos caras de la puerta, y al frente en lo demás" {
+    let node: Option<amon.gfx.Vec3> = .Some(amon.gfx.vec3(1.0, 1.0, -0.5))
+    let front = lock_place(amon.protocol.PieceKind.DOOR, node, 0)
+    let back = lock_place(amon.protocol.PieceKind.DOOR, node, 1)
+    assert front is .Some(p) && p.z == -0.5 && !p.back
+    assert back is .Some(p) && p.z == 0.5 && p.back
+    assert lock_place(amon.protocol.PieceKind.DOOR, node, 2).is_none()
+    assert lock_place(amon.protocol.PieceKind.DOOR, .None, 0) is .Some(p) && p.x == 0.985 && p.y == 1.02
+    assert lock_place(amon.protocol.PieceKind.TOOL_CUPBOARD, .None, 0) is .Some(p) && (p.y - 0.62).abs() < 1e-9 && p.z == -0.25
+    assert lock_place(amon.protocol.PieceKind.SMALL_BOX, .None, 0) is .Some(p) && (p.y - 0.3).abs() < 1e-9
+    assert lock_place(amon.protocol.PieceKind.SMALL_BOX, .None, 1).is_none()
+}
+
+test "la hoja gira 90° hacia +z" {
+    let door = Standing { id: 1, piece: amon.protocol.PieceKind.DOOR, tier: 1, x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, state: 0 }
+    let tip = amon.gfx.vec3(1.0, 0.0, 0.0)
+    assert (standing_matrix(door, 0.0).point(tip).x - 1.0).abs() < 1e-9
+    let end = standing_matrix(door, 1.0).point(tip)
+    assert (end.z - 1.0).abs() < 1e-9 && end.x.abs() < 1e-9
+    // El cuerpo de un explosivo va del lado de afuera de la cara tocada.
+    let bomb = Standing { piece: amon.protocol.PieceKind.HOMEMADE_BOMB, ..door }
+    assert standing_matrix(bomb, 0.0).position().z == -amon.game.piece_def(bomb.piece).hz
+}
+
+test "poner, cambiar y sacar antes de tener modelos" {
+    let f = Field.new(1)
+    let fire = Standing { id: 7, piece: amon.protocol.PieceKind.CAMPFIRE, tier: 1, x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, state: amon.protocol.PieceState.ON }
+    f.set(fire)
+    f.set(Standing { id: 8, piece: amon.protocol.PieceKind.WALL, ..fire })
+    assert f.size() == 2 && f.lit.len() == 1
+    f.set(Standing { state: 0, ..fire })
+    assert f.size() == 2 && f.lit.len() == 0
+    f.set(fire)
+    f.remove(7)
+    f.remove(7)
+    assert f.size() == 1 && f.lit.len() == 0
+    f.set(Standing { id: 9, ..fire })
+    f.clear()
+    assert f.size() == 0 && f.lit.len() == 0
+}
+
+/// Todos los vértices de `LOD0`.
+priv fn model_vertices(m: amon.gfx.Model) -> Vec<amon.gfx.Vec3> {
+    let out: Vec<amon.gfx.Vec3> = []
+    for part in lod_parts(m, 0) {
+        let p = m.meshes[part.mesh].primitives[part.primitive].clone()
+        for i in 0..p.position.count { out.push(m.vector(p.position, i)) }
+    }
+    out
+}
+/// El centro de lo más alto de una franja de la pistola: ahí están el alza y el guion.
+priv fn crest(points: Vec<amon.gfx.Vec3>, from: f64, to: f64) -> amon.gfx.Vec3 {
+    let top: f64 = -1.0
+    for p in points { if p.z >= from && p.z <= to && p.y > top { top = p.y } }
+    let low: f64 = 1.0
+    let high: f64 = -1.0
+    for p in points {
+        if p.z < from || p.z > to || p.y <= top - 0.001 { continue }
+        low = low.min(p.x)
+        high = high.max(p.x)
+    }
+    amon.gfx.vec3((low + high) / 2.0, top, (from + to) / 2.0)
+}
+
+/// Píxeles entre el centro de la pantalla y un punto del arma, apuntando desde hace `seconds`.
+priv fn off_centre(item: u8, marker: amon.gfx.Vec3, width: f64, height: f64, seconds: f64) -> f64 {
+    let v = View {}
+    let dice = Dice {}
+    v.set_held(item, true)
+    let t: f64 = 0.0
+    while t < seconds {
+        v.set_motion(0.0, true, true, 0.0, 0.0)
+        v.step(1.0 / 60.0, mut dice)
+        t += 1.0 / 60.0
+    }
+    let camera = amon.gfx.Mat4.compose(amon.gfx.vec3(120.0, 14.0, -340.0), amon.gfx.Quat.from_euler_yxz(-0.31, 2.2, 0.0), ONE)
+    let whole = amon.gfx.Mat4.perspective(52.0, width / height, 0.2, 100.0).mul(camera.inverse()).mul(camera).mul(v.pivot)
+    let p = whole.point(marker)
+    (p.x * width / 2.0).hypot(p.y * height / 2.0)
+}
+
+test "las miras de la pistola están donde dice la tabla y quedan en el centro" {
+    provide { std.sys.Host } {
+        let points = model_vertices(asset_model("models/weapons/pistol.glb")?)
+        let .Some(s) = sights_of(amon.protocol.ItemId.PISTOL_9MM) else { return }
+        let rear = crest(points, -0.017, -0.007)
+        let front = crest(points, -0.184, -0.179)
+        assert rear.distance(s.rear) < 0.003
+        assert front.distance(s.front) < 0.001
+        // Nada del arma asoma por encima de la línea de tiro.
+        for p in points { if p.y > s.rear.y + 0.0005 { assert false } }
+        for (width, height) in [(1366.0f64, 768.0f64), (1440.0, 900.0), (2560.0, 1080.0)] {
+            // En varios momentos: la respiración tampoco la saca del centro.
+            for seconds in [0.8f64, 1.5, 3.0, 5.0] {
+                assert off_centre(amon.protocol.ItemId.PISTOL_9MM, rear, width, height, seconds) < 2.0 * height / 768.0
+                assert off_centre(amon.protocol.ItemId.PISTOL_9MM, front, width, height, seconds) < 2.0 * height / 768.0
+            }
+        }
+    }
+}
+
+test "armas de la etapa 2: la mira está en la malla y queda en el centro" {
+    provide { std.sys.Host } {
+        for item in [amon.protocol.ItemId.PIPE_PISTOL, amon.protocol.ItemId.SHOTGUN, amon.protocol.ItemId.SMG, amon.protocol.ItemId.BOLT_RIFLE, amon.protocol.ItemId.CROSSBOW] {
+            let points = model_vertices(asset_model(item_path(item) ?? "")?)
+            let .Some(s) = sights_of(item) else { return }
+            for marker in [s.rear, s.front] {
+                // Algún vértice está ahí: la mira puede ser un aro o dos orejas alrededor del punto.
+                let nearest: f64 = 1.0
+                for p in points { nearest = nearest.min(p.distance(marker)) }
+                assert nearest < 0.02
+                assert off_centre(item, marker, 1440.0, 900.0, 1.5) < 2.4
+            }
+        }
+    }
+}
+
+test "todo objeto se sostiene, y con la mano vacía se ven las manos" {
+    let v = View {}
+    let dice = Dice {}
+    for item in 0u8..48 {
+        v.set_held(item, true)
+        v.step(1.0 / 60.0, mut dice)
+        assert v.shown()
+    }
+    v.set_held(amon.protocol.ItemId.ROCK, false)
+    assert !v.shown()
+}
+
+test "la pieza sin modelo mide lo mismo que la de verdad" {
+    for piece in ALL_PIECES {
+        let def = amon.game.piece_def(piece)
+        let size = generic_piece(piece).bounds().0.size()
+        assert size.distance(amon.gfx.vec3(def.hx * 2.0, def.hy * 2.0, def.hz * 2.0)) < 0.01
+    }
+}
+
+/// Un cilindro y una cápsula: medidas, y las caras para afuera.
+priv fn faces_out(g: amon.gfx.Geometry) -> bool {
+    let i: u64 = 0
+    while i + 2 < g.index.len() {
+        let p: [amon.gfx.Vec3; 3] = [amon.gfx.Vec3 {}; 3]
+        for k in 0..3 {
+            let v = g.index[i + k].to_u64() * 3
+            p[k] = amon.gfx.vec3(g.position[v].to_f64(), g.position[v + 1].to_f64(), g.position[v + 2].to_f64())
+        }
+        let across = p[1].sub(p[0]).cross(p[2].sub(p[0]))
+        if across.dot(p[0].add(p[1]).add(p[2])) < -1e-9 { return false }
+        i += 3
+    }
+    true
+}
+
+test "las formas simples miran para afuera" {
+    assert faces_out(cylinder_geometry(0.5, 0.5, 1.0, 12))
+    assert faces_out(cylinder_geometry(0.3, 0.6, 1.0, 3))
+    assert faces_out(capsule_geometry(0.2, 0.5, 4, 8))
+    let box = capsule_geometry(0.2, 0.5, 4, 8).bounds().0
+    assert (box.max.y - 0.45).abs() < 1e-6 && (box.min.y + 0.45).abs() < 1e-6
+}
+
+test "el brazo sale del personaje: de la palma para atrás, y caído queda abajo" {
+    provide { std.sys.Host } {
+        let m = asset_model("models/player/player.glb")?
+        let arm = bake_arm(m)
+        assert arm.len() >= 2
+        for one in arm {
+            assert one.shape.count() == one.dropped.count() && one.shape.index.len() > 0
+            let box = one.shape.bounds().0
+            // La mano llega adelante de la palma, nunca más de un palmo.
+            assert box.min.z > -0.25 && box.min.x > -0.4 && box.max.x < 0.6
+            assert one.dropped.bounds().0.min.y <= box.max.y
+            for v in one.shape.position { if !v.to_f64().is_finite() { assert false } }
+            for v in one.dropped.position { if !v.to_f64().is_finite() { assert false } }
+        }
+    }
+}
+
+test "otro jugador: camina, corre, salta, apunta y muere" {
+    provide { std.sys.Host } {
+        let rig = Rig { loaded: amon.gfx.Loaded { model: asset_model("models/player/player.glb")? } }
+        rig.prepare()
+        for c in rig.clips { assert c >= 0 }
+        let dice = Dice {}
+        let ground = amon.protocol.PlayerFlag.GROUNDED
+        let v = PlayerView { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, flags: ground, item: 0 }
+        let p = Player.new(1, "Ana", v)
+        p.figure = rig.figure(mut dice)
+        for _ in 0..60 { p.step(rig, 1.0 / 60.0) }
+        assert p.figure.actions[0].weight > 0.95
+        for _ in 0..60 {
+            p.view.z -= 3.2 / 60.0
+            p.step(rig, 1.0 / 60.0)
+        }
+        assert p.figure.actions[1].weight > 0.95 && (p.figure.actions[1].speed - 3.2 / 1.5).abs() < 0.01
+        // Para atrás, el ciclo va al revés.
+        for _ in 0..60 {
+            p.view.z += 5.8 / 60.0
+            p.step(rig, 1.0 / 60.0)
+        }
+        assert p.figure.actions[2].weight > 0.95 && p.figure.actions[2].speed < 0.0
+        p.view.flags = 0
+        for _ in 0..30 { p.step(rig, 1.0 / 60.0) }
+        assert p.figure.actions[JUMP].weight > 0.8
+        p.view.flags = ground | amon.protocol.PlayerFlag.AIMING
+        p.view.item = amon.protocol.ItemId.PISTOL_9MM
+        for _ in 0..60 { p.step(rig, 1.0 / 60.0) }
+        assert p.figure.actions[AIM].weight > 29.0
+        // Apuntando, lo que lleva en la mano mira hacia adelante.
+        let hand = rig.hand ?? 0
+        let ahead = p.figure.world[hand].mul(rig.grip).direction(amon.gfx.vec3(0.0, 0.0, -1.0))
+        assert ahead.z < -0.9
+        p.view.flags = amon.protocol.PlayerFlag.DEAD
+        for _ in 0..240 { p.step(rig, 1.0 / 60.0) }
+        assert p.figure.actions[DEATH].weight == 1.0 && p.figure.actions[DEATH].paused
+        // Acostado: la cabeza queda cerca del piso.
+        assert p.figure.world[rig.loaded.model.node("Head") ?? 0].position().y < 0.7
+        p.view.flags = ground
+        for _ in 0..60 { p.step(rig, 1.0 / 60.0) }
+        assert !p.figure.actions[DEATH].playing && p.figure.world[rig.loaded.model.node("Head") ?? 0].position().y > 1.2
+    }
+}
+
+/// Quieto, con el hacha: el mismo azar y los mismos cuadros, para que lo único distinto sea el golpe.
+priv fn with_hatchet(rig: Rig) -> Player {
+    let dice = Dice {}
+    let p = Player.new(1, "Ana", PlayerView { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, flags: 1, item: amon.protocol.ItemId.STONE_HATCHET })
+    p.figure = rig.figure(mut dice)
+    for _ in 0..40 { p.step(rig, 1.0 / 60.0) }
+    p
+}
+
+test "los demás pegan con el brazo y vuelven a la postura" {
+    provide { std.sys.Host } {
+        let rig = Rig { loaded: amon.gfx.Loaded { model: asset_model("models/player/player.glb")? } }
+        rig.prepare()
+        let hand = rig.hand ?? 0
+        let still = with_hatchet(rig)
+        let striking = with_hatchet(rig)
+        striking.kick = 1.0
+        let far: f64 = 0.0
+        for _ in 0..60 {
+            still.step(rig, 1.0 / 60.0)
+            striking.step(rig, 1.0 / 60.0)
+            far = far.max(striking.figure.world[hand].position().sub(still.figure.world[hand].position()).length())
+        }
+        assert far > 0.15
+        for _ in 0..120 {
+            still.step(rig, 1.0 / 60.0)
+            striking.step(rig, 1.0 / 60.0)
+        }
+        assert striking.figure.world[hand].position().sub(still.figure.world[hand].position()).length() < 0.02
+    }
+}
+
+test "los pedazos vuelan, caen y se apagan" {
+    let e = Effects.new()
+    e.impact(amon.protocol.ImpactKind.EXPLOSION, 1.0, 2.0, 3.0)
+    e.impact(99, 0.0, 0.0, 0.0)
+    assert e.alive
+    let flying: u32 = 0
+    for l in e.life { if l > 0.0 { flying += 1 } }
+    assert flying == 48
+    for _ in 0..120 { e.step(1.0 / 60.0) }
+    assert !e.alive
+    for i in 0..48 { assert e.position[i * 3 + 1] == -9999.0 }
+}
+
+test "qué se comparte entre archivos" {
+    assert scope_of("models/build/wall_wood.glb", "planks") == "build/planks"
+    assert scope_of("models/weapons/shotgun.glb", "m_shotgun") == "weapons/m_shotgun"
+    assert scope_of("models/weapons/hammer.glb", "rust") == "kit/rust"
+    assert scope_of("models/props/campfire.glb", "m_stone") == "kit/m_stone"
+}
+
+/// Cada mano que se puede elegir pasa por lo mismo: una prueba por archivo, así dice cuál falla.
+priv fn check_grips(h: HandModel) needs { std.sys.Stdio } {
+    assert h.ready
+    assert h.clips.len() == POSES.len()
+    // Dos manos, hasta 28 mil triángulos.
+    assert h.index.len() / 3 * 2 <= 28000
+    for item in 1u8..48 {
+        let hold = hold_of(item)
+        let hip = amon.gfx.Quat.from_euler_yxz(hold.rx, hold.ry, hold.rz)
+        let aim = amon.gfx.Quat.from_euler_yxz(hold.aim_rx, hold.aim_ry, hold.aim_rz)
+        let grips: Vec<Grip> = [grip_of(item)]
+        if support_of(item) is .Some(g) { grips.push(g) }
+        for g in grips {
+            let one = h.close(g, hip, aim)
+            assert one.shape.count() == h.position.len() / 3 && one.dropped.count() == one.shape.count()
+            let place = g.place()
+            for (shape, turn) in [(one.shape, hip), (one.dropped, aim)] {
+                let lowest: f64 = 9.0
+                let nearest: f64 = 9.0
+                let backmost: f64 = -9.0
+                for v in 0..shape.count() {
+                    let p = amon.gfx.vec3(shape.position[v * 3].to_f64(), shape.position[v * 3 + 1].to_f64(), shape.position[v * 3 + 2].to_f64())
+                    if !(p.x + p.y + p.z).is_finite() { assert false }
+                    nearest = nearest.min((p.x * p.x + p.z * p.z).sqrt() + (p.y.abs() - 0.05).max(0.0))
+                    let seen = place.point(p).rotate(turn)
+                    lowest = lowest.min(seen.y)
+                    backmost = backmost.max(seen.z)
+                }
+                // La mano está sobre el mango, no al lado, y el codo queda abajo y hacia el ojo.
+                if !(nearest < 0.05 && backmost > g.z + 0.12 && lowest < -0.08) { std.sys.Stdio.eprintln("objeto $item, mano izquierda ${g.left}: $nearest $backmost $lowest") }
+                assert nearest < 0.05 && backmost > g.z + 0.12 && lowest < -0.08
+            }
+        }
+    }
+}
+
+/// Con el arma apuntada ninguna mano tapa la línea de las miras.
+priv fn check_sights(h: HandModel) needs { std.sys.Stdio } {
+    for item in [amon.protocol.ItemId.PISTOL_9MM, amon.protocol.ItemId.PIPE_PISTOL, amon.protocol.ItemId.SHOTGUN, amon.protocol.ItemId.SMG, amon.protocol.ItemId.BOLT_RIFLE, amon.protocol.ItemId.CROSSBOW] {
+        let hold = hold_of(item)
+        let aim = amon.gfx.Quat.from_euler_yxz(hold.aim_rx, hold.aim_ry, hold.aim_rz)
+        let eye = amon.gfx.Mat4.compose(amon.gfx.vec3(hold.aim_x, hold.aim_y, hold.aim_z), aim, ONE)
+        let grips: Vec<Grip> = [grip_of(item)]
+        if support_of(item) is .Some(g) { grips.push(g) }
+        for g in grips {
+            let one = h.close(g, aim, aim)
+            let whole = eye.mul(g.place())
+            for v in 0..one.dropped.count() {
+                let p = whole.point(amon.gfx.vec3(one.dropped.position[v * 3].to_f64(), one.dropped.position[v * 3 + 1].to_f64(), one.dropped.position[v * 3 + 2].to_f64()))
+                // A menos de un grado y medio del centro no hay nada.
+                if p.z < -0.05 && p.x.hypot(p.y) < -p.z * 0.026 {
+                    std.sys.Stdio.eprintln("objeto $item, mano izquierda ${g.left}: ${p.x} ${p.y} ${p.z}")
+                    assert false
+                }
+            }
+        }
+    }
+}
+
+/// El codo cuelga: en la cadera el antebrazo sale hacia abajo, y no estirado hacia adelante ni acostado hacia un costado.
+test "en la cadera el codo queda abajo de la mano, más de lo que se abre" {
+    provide { std.sys.Host } {
+        let h = HandModel.read(asset_model(HANDS_MODELS[0])?)
+        let stretched: u32 = 0
+        for item in 1u8..48 {
+            let hold = hold_of(item)
+            let hip = amon.gfx.Quat.from_euler_yxz(hold.rx, hold.ry, hold.rz)
+            let g = grip_of(item)
+            // Lo que va apoyado en la palma no se empuña.
+            if g.pose == SHEET || g.pose == CRADLE { continue }
+            let one = h.close(g, hip, hip)
+            let elbow = amon.gfx.Vec3 {}
+            let far: f64 = 0.0
+            for v in 0..one.shape.count() {
+                let p = g.place().point(amon.gfx.vec3(one.shape.position[v * 3].to_f64(), one.shape.position[v * 3 + 1].to_f64(), one.shape.position[v * 3 + 2].to_f64())).rotate(hip)
+                if p.length() > far {
+                    far = p.length()
+                    elbow = p
+                }
+            }
+            // Con un arma larga el codo se abre un poco más.
+            let fall: f64 = if g.pose == STOCK { -0.40 } else { -0.45 }
+            if !(elbow.y < fall * far && elbow.x.abs() < -elbow.y * 1.2) {
+                std.sys.Stdio.eprintln("objeto $item: ${elbow.x} ${elbow.y} ${elbow.z}")
+                stretched += 1
+            }
+        }
+        assert stretched == 0
+    }
+}
+
+test "manos, mitones: agarran el mango, el antebrazo sale para atrás y no tapan las miras" {
+    provide { std.sys.Host } {
+        let h = HandModel.read(asset_model(HANDS_MODELS[0])?)
+        check_grips(h)
+        check_sights(h)
+    }
+}
+
+test "manos, guantes: agarran el mango, el antebrazo sale para atrás y no tapan las miras" {
+    provide { std.sys.Host } {
+        let h = HandModel.read(asset_model(HANDS_MODELS[1])?)
+        check_grips(h)
+        check_sights(h)
+    }
+}
+
+test "manos, vendas: agarran el mango, el antebrazo sale para atrás y no tapan las miras" {
+    provide { std.sys.Host } {
+        let h = HandModel.read(asset_model(HANDS_MODELS[2])?)
+        check_grips(h)
+        check_sights(h)
+    }
+}
+
+test "manos, desnudas: agarran el mango, el antebrazo sale para atrás y no tapan las miras" {
+    provide { std.sys.Host } {
+        let h = HandModel.read(asset_model(HANDS_MODELS[3])?)
+        check_grips(h)
+        check_sights(h)
+    }
+}
+
+test "la mano de apoyo suelta al recargar y vuelve" {
+    let v = View {}
+    let dice = Dice {}
+    v.set_held(amon.protocol.ItemId.SHOTGUN, true)
+    assert v.fumble() == 0.0
+    v.reload(1.0)
+    for _ in 0..30 { v.step(1.0 / 60.0, mut dice) }
+    assert v.fumble() > 0.9
+    for _ in 0..40 { v.step(1.0 / 60.0, mut dice) }
+    assert v.fumble() == 0.0
+}
+
+test "los materiales gastados y el guante compilan: sus trozos existen" {
+    for wear in [Wear.Kit, Wear.Clothes, Wear.Built] {
+        let s = amon.gfx.material_source(weathered(amon.gfx.Material { name: "x", map: 1, orm_map: 1, normal_map: 1 }, wear), 0, false)?
+        assert s.fragment.contains("wornWet") && s.fragment.contains("#define WORN_METAL")
+    }
+    let s = amon.gfx.material_source(glove_look(amon.gfx.Material { name: "x", map: 1, orm_map: 1 }), 0, false)?
+    assert s.fragment.contains("gloveCloth")
+}

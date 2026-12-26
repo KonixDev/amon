@@ -1,0 +1,728 @@
+/// Los casos de `shared/test/game-building.test.ts` y `game-structures.test.ts` que necesitan un mundo, y los
+/// de `validate_placement` de `golden/gen/game-extra.ts`.
+namespace amon.game
+
+const FREE: u8 = amon.protocol.FREE_SOCKET
+const FRONT: u8 = 0
+const LEFT: u8 = 1
+const BACK: u8 = 2
+const RIGHT: u8 = 3
+const UP: u8 = 4
+const OUT: u8 = 5
+const HINGE: u8 = 6
+const STAIRS_UP: u8 = 4
+
+priv struct Ground { world: amon.sim.TestWorld, pieces: Vec<PlacedPiece> = [] }
+impl amon.sim.CollisionWorld for Ground {
+    fn size(w: Self) -> f64 { w.world.size() }
+    fn ground(mut w: Self, x: f64, z: f64) -> Option<f64> { w.world.ground(x, z) }
+    fn water(mut w: Self, x: f64, z: f64) -> Option<f64> { w.world.water(x, z) }
+    fn colliders(mut w: Self, min_x: f64, min_z: f64, max_x: f64, max_z: f64, mut out: Vec<amon.sim.Collider>) { w.world.colliders(min_x, min_z, max_x, max_z, mut out) }
+}
+impl BuildWorld for Ground {
+    fn piece(w: Self, id: u32) -> Option<PlacedPiece> { w.pieces.find { p => p.id == id } }
+    fn pieces_near(w: Self, x: f64, z: f64, reach: f64, mut out: Vec<PlacedPiece>) {
+        for p in w.pieces { if (p.pos.x - x).abs() <= reach && (p.pos.z - z).abs() <= reach { out.push(p) } }
+    }
+}
+
+/// Obra de prueba: valida, guarda la pieza y suma su collider, como el servidor.
+priv struct Yard {
+    w: Ground
+    structures: Structures
+    players: Vec<amon.sim.PlayerPose> = []
+    inv: Vec<amon.protocol.InventorySlot>
+    builder: amon.protocol.Vec3 = amon.protocol.Vec3 {}
+    /// Quien construye está donde haga falta: para no mover al jugador en cada paso.
+    near: bool = false
+    last: u32 = 0
+    k: amon.sim.Scratch
+}
+/// Un pedido, con lo que casi siempre es 0 por defecto.
+@derive(Copy)
+priv struct Ask { piece: u8, target: u32 = 0, socket: u8 = 0, x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0, yaw: f64 = 0.0 }
+
+priv fn yard_on(ground: fn(f64, f64, f64) -> Option<f64>, param: f64) -> Yard {
+    Yard { w: Ground { world: amon.sim.test_world(ground, param, []) }, structures: Structures.new(), inv: bag_of([of(amon.protocol.ItemId.WOOD, 1000)]), k: amon.sim.Scratch {} }
+}
+priv fn yard() -> Yard { yard_on(amon.sim.test_flat, 0.0) }
+/// Donde quien construye está siempre cerca y sobra madera.
+priv fn big_yard() -> Yard {
+    let s = yard()
+    s.near = true
+    add_item(mut s.inv, amon.protocol.ItemId.WOOD, 5000, 0)
+    s
+}
+
+priv fn check(mut s: Yard, a: Ask) -> Placement {
+    let pos = amon.protocol.Vec3 { x: a.x, y: a.y, z: a.z }
+    let builder = s.builder
+    if s.near { builder = if s.w.piece(a.target) is .Some(t) { t.pos } else { pos } }
+    let req = PlacementRequest { piece: a.piece, target_id: a.target, socket: a.socket, pos, yaw: a.yaw }
+    validate_placement(req, builder, s.inv, mut s.w, s.structures, s.players, mut s.k)
+}
+priv fn code(mut s: Yard, a: Ask) -> u8 { check(mut s, a).code }
+/// Sin validar.
+priv fn put(mut s: Yard, p: PlacedPiece) {
+    s.w.pieces.push(p)
+    piece_colliders(p, mut s.w.world.list)
+    s.structures.add(p)
+}
+priv fn build(mut s: Yard, a: Ask) -> u32 {
+    let r = check(mut s, a)
+    assert (a.piece, a.target, a.socket, r.code) == (a.piece, a.target, a.socket, amon.protocol.ActionCode.OK)
+    let .Some(at) = r.transform else { return 0 }
+    s.last += 1
+    put(mut s, PlacedPiece { id: s.last, piece: a.piece, pos: amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }, yaw: at.yaw })
+    s.last
+}
+priv fn on(mut s: Yard, piece: u8, target: u32, socket: u8) -> u32 { build(mut s, Ask { piece, target, socket }) }
+priv fn code_on(mut s: Yard, piece: u8, target: u32, socket: u8) -> u8 { code(mut s, Ask { piece, target, socket }) }
+/// Saca una pieza y lo que cae con ella, que devuelve ordenado.
+priv fn pull(mut s: Yard, id: u32) -> Vec<u32> {
+    let fallen = s.structures.remove([id])
+    assert s.structures.remove(fallen) == []
+    s.w.pieces.retain { p => p.id != id && !fallen.contains(p.id) }
+    let live: Vec<u32> = []
+    for p in s.w.pieces { live.push(p.id) }
+    s.w.world.list.retain { c => c.kind == amon.sim.ColliderKind.CYLINDER || live.contains(c.id) }
+    fallen.sort()
+    fallen
+}
+priv fn is_there(s: Yard, id: u32) -> bool { s.w.piece(id).is_some() }
+priv fn get(s: Yard, id: u32) -> PlacedPiece {
+    let .Some(p) = s.w.piece(id) else {
+        assert false
+        return piece_at(0, 0, 0.0, 0.0, 0.0)
+    }
+    p
+}
+priv fn walk(mut s: Yard, mut p: amon.sim.PlayerState, buttons: u16, yaw: f64, steps: u64) {
+    amon.sim.test_walk(mut s.w, mut s.k, mut p, buttons, yaw, steps)
+}
+priv fn standing_at(mut s: Yard, x: f64, y: f64, z: f64) -> amon.sim.PlayerState { amon.sim.test_standing_at(mut s.w, mut s.k, x, y, z) }
+
+/// Casa de dos pisos en tres cimientos en fila (z = 3, 0 y -3): se entra por el marco del fondo (+z), la
+/// escalera del medio sube hacia -z y arriba hay un cuarto techado.
+priv struct House {
+    s: Yard, middle: u32, entry: u32, far: u32, doorway: u32, window: u32, right: u32, mid_left: u32, mid_right: u32, far_left: u32,
+    far_right: u32, far_front: u32, stairs: u32, floor: u32, entry_floor: u32, up_left: u32, up_right: u32, up_right_top: u32,
+    up_front: u32, roof: u32, door: u32,
+}
+priv fn house() -> House {
+    let s = big_yard()
+    let middle = on(mut s, amon.protocol.PieceKind.FOUNDATION, 0, 0)
+    let entry = on(mut s, amon.protocol.PieceKind.FOUNDATION, middle, BACK)
+    let far = on(mut s, amon.protocol.PieceKind.FOUNDATION, middle, FRONT)
+    let doorway = on(mut s, amon.protocol.PieceKind.DOOR_FRAME, entry, BACK)
+    let window = on(mut s, amon.protocol.PieceKind.WINDOW_FRAME, entry, LEFT)
+    let right = on(mut s, amon.protocol.PieceKind.WALL, entry, RIGHT)
+    let mid_left = on(mut s, amon.protocol.PieceKind.WALL, middle, LEFT)
+    let mid_right = on(mut s, amon.protocol.PieceKind.WALL, middle, RIGHT)
+    let far_left = on(mut s, amon.protocol.PieceKind.WALL, far, LEFT)
+    let far_right = on(mut s, amon.protocol.PieceKind.WALL, far, RIGHT)
+    let far_front = on(mut s, amon.protocol.PieceKind.WALL, far, FRONT)
+    let stairs = on(mut s, amon.protocol.PieceKind.STAIRS, middle, STAIRS_UP)
+    let floor = on(mut s, amon.protocol.PieceKind.FLOOR, far_front, UP)
+    let entry_floor = on(mut s, amon.protocol.PieceKind.FLOOR, doorway, UP)
+    let up_left = on(mut s, amon.protocol.PieceKind.WALL, floor, LEFT)
+    let up_right = on(mut s, amon.protocol.PieceKind.HALF_WALL, far_right, UP)
+    let up_right_top = on(mut s, amon.protocol.PieceKind.HALF_WALL, up_right, UP)
+    let up_front = on(mut s, amon.protocol.PieceKind.WINDOW_FRAME, floor, FRONT)
+    let roof = on(mut s, amon.protocol.PieceKind.ROOF, up_front, UP)
+    let door = on(mut s, amon.protocol.PieceKind.DOOR, doorway, HINGE)
+    House {
+        s: move s, middle, entry, far, doorway, window, right, mid_left, mid_right, far_left, far_right, far_front, stairs, floor, entry_floor,
+        up_left, up_right, up_right_top, up_front, roof, door,
+    }
+}
+
+// Cimiento
+
+test "cimiento libre en el llano: el marco apoya en el suelo, con el giro pedido" {
+    let s = yard()
+    assert check(mut s, Ask { piece: amon.protocol.PieceKind.FOUNDATION, x: 3.0, z: -2.0, yaw: 0.5 })
+        == Placement { code: amon.protocol.ActionCode.OK, transform: .Some(Transform { x: 3.0, y: 0.0, z: -2.0, yaw: 0.5 }) }
+}
+
+test "cimientos pegados a los cuatro lados, a 3 m y a la misma altura" {
+    let s = yard()
+    let first = on(mut s, amon.protocol.PieceKind.FOUNDATION, 0, 0)
+    for socket in 0u8..4 {
+        let id = on(mut s, amon.protocol.PieceKind.FOUNDATION, first, socket)
+        let pos = get(s, id).pos
+        assert about(pos.x, SQUARE_EDGES[socket].x * 2.0, 0.000005) && about(pos.z, SQUARE_EDGES[socket].z * 2.0, 0.000005)
+        assert pos.y == get(s, first).pos.y
+    }
+}
+
+test "girado 90° a la izquierda, su frente queda hacia -x" {
+    let s = yard()
+    let first = build(mut s, Ask { piece: amon.protocol.PieceKind.FOUNDATION, yaw: std.f64.PI / 2.0 })
+    let next = on(mut s, amon.protocol.PieceKind.FOUNDATION, first, FRONT)
+    assert about(get(s, next).pos.x, -3.0, 0.000005) && about(get(s, next).pos.z, 0.0, 0.000005)
+}
+
+priv fn down_z(_x: f64, z: f64, k: f64) -> Option<f64> { .Some(-z * k) }
+priv fn up_x(x: f64, _z: f64, k: f64) -> Option<f64> { .Some(x * k) }
+
+test "desnivel: 1,2 m entra y 1,5 m no; colgado de otro tampoco" {
+    let gentle = yard_on(down_z, 0.399)
+    assert code_on(mut gentle, amon.protocol.PieceKind.FOUNDATION, 0, 0) == amon.protocol.ActionCode.OK
+    let steep = yard_on(down_z, 0.5)
+    assert code_on(mut steep, amon.protocol.PieceKind.FOUNDATION, 0, 0) == amon.protocol.ActionCode.SLOPE
+    // Baja 0,2 m por metro: el vecino queda con 0,6 m más de aire debajo y el siguiente ya no llega.
+    let s = yard_on(down_z, 0.2)
+    let a = on(mut s, amon.protocol.PieceKind.FOUNDATION, 0, 0)
+    let b = on(mut s, amon.protocol.PieceKind.FOUNDATION, a, BACK)
+    s.builder = amon.protocol.Vec3 { x: 0.0, y: -0.6, z: 3.0 }
+    assert code_on(mut s, amon.protocol.PieceKind.FOUNDATION, b, BACK) == amon.protocol.ActionCode.SLOPE
+    // Para arriba, el terreno taparía el piso.
+    s.builder = amon.protocol.Vec3 {}
+    assert code_on(mut s, amon.protocol.PieceKind.FOUNDATION, a, FRONT) == amon.protocol.ActionCode.SLOPE
+}
+
+priv fn sea_west(x: f64, _z: f64, _param: f64) -> Option<f64> { if x < 0.0 { .Some(0.0) } else { .None } }
+
+test "en el agua no, aunque sea una esquina" {
+    let s = yard_on(up_x, 0.1)
+    s.w.world.water_fn = sea_west
+    assert code(mut s, Ask { piece: amon.protocol.PieceKind.FOUNDATION, x: 1.4 }) == amon.protocol.ActionCode.WATER
+    assert code(mut s, Ask { piece: amon.protocol.PieceKind.FOUNDATION, x: 1.6 }) == amon.protocol.ActionCode.OK
+}
+
+// Pared
+
+test "pared en los cuatro bordes, parada en el piso y mirando para afuera" {
+    let s = yard()
+    let base = on(mut s, amon.protocol.PieceKind.FOUNDATION, 0, 0)
+    for socket in 0u8..4 {
+        let id = on(mut s, amon.protocol.PieceKind.WALL, base, socket)
+        let p = get(s, id)
+        let edge = SQUARE_EDGES[socket]
+        assert about(p.pos.x, edge.x, 0.000005) && about(p.pos.z, edge.z, 0.000005) && about(p.pos.y, 0.3, 0.000005)
+        // Hacia dónde mira: -z girado.
+        assert about(-p.yaw.sin() * 1.5, edge.x, 0.000005) && about(-p.yaw.cos() * 1.5, edge.z, 0.000005)
+    }
+}
+
+test "arriba de otra pared, 3 m más alto" {
+    let s = yard()
+    let base = on(mut s, amon.protocol.PieceKind.FOUNDATION, 0, 0)
+    let wall = on(mut s, amon.protocol.PieceKind.WALL, base, FRONT)
+    let above = on(mut s, amon.protocol.PieceKind.WALL, wall, UP)
+    assert about(get(s, above).pos.y, 3.3, 0.000005)
+}
+
+test "sin apoyo: suelta, en una pieza que no existe o en un encastre que no es" {
+    let s = yard()
+    let base = on(mut s, amon.protocol.PieceKind.FOUNDATION, 0, 0)
+    let wall = on(mut s, amon.protocol.PieceKind.WALL, base, FRONT)
+    assert code(mut s, Ask { piece: amon.protocol.PieceKind.WALL, x: 5.0 }) == amon.protocol.ActionCode.NO_SNAP
+    assert code_on(mut s, amon.protocol.PieceKind.WALL, 999, 0) == amon.protocol.ActionCode.NO_SNAP
+    assert code_on(mut s, amon.protocol.PieceKind.WALL, base, 4) == amon.protocol.ActionCode.NO_SNAP
+    assert code_on(mut s, amon.protocol.PieceKind.WALL, base, FREE) == amon.protocol.ActionCode.NO_SNAP
+    assert code_on(mut s, amon.protocol.PieceKind.WALL, wall, 0) == amon.protocol.ActionCode.NO_SNAP
+    assert code_on(mut s, amon.protocol.PieceKind.FOUNDATION, wall, 4) == amon.protocol.ActionCode.NO_SNAP
+}
+
+// Motivos de rechazo
+
+test "sin recursos, y es el último motivo" {
+    let s = yard()
+    s.inv = bag_of([of(amon.protocol.ItemId.WOOD, 19)])
+    assert code_on(mut s, amon.protocol.PieceKind.FOUNDATION, 0, 0) == amon.protocol.ActionCode.NO_RESOURCES
+    s.inv = bag_of([of(amon.protocol.ItemId.WOOD, 20)])
+    assert code_on(mut s, amon.protocol.PieceKind.FOUNDATION, 0, 0) == amon.protocol.ActionCode.OK
+    s.inv = pack()
+    assert code(mut s, Ask { piece: amon.protocol.PieceKind.FOUNDATION, x: 50.0 }) == amon.protocol.ActionCode.TOO_FAR
+}
+
+test "lejos: 6 m sí, 6,1 no; el rechazo dice dónde iba" {
+    let s = yard()
+    assert code(mut s, Ask { piece: amon.protocol.PieceKind.FOUNDATION, x: 5.99 }) == amon.protocol.ActionCode.OK
+    let far = check(mut s, Ask { piece: amon.protocol.PieceKind.FOUNDATION, x: 6.1 })
+    assert far.code == amon.protocol.ActionCode.TOO_FAR && far.transform is .Some(at) && at.x == fround(6.1)
+}
+
+test "ocupado: encima, a medias, girado, y la misma pared desde el cimiento vecino" {
+    let s = yard()
+    let a = on(mut s, amon.protocol.PieceKind.FOUNDATION, 0, 0)
+    assert code_on(mut s, amon.protocol.PieceKind.FOUNDATION, 0, 0) == amon.protocol.ActionCode.OCCUPIED
+    assert code(mut s, Ask { piece: amon.protocol.PieceKind.FOUNDATION, x: 2.5 }) == amon.protocol.ActionCode.OCCUPIED
+    assert code(mut s, Ask { piece: amon.protocol.PieceKind.FOUNDATION, x: 3.4, yaw: std.f64.PI / 4.0 }) == amon.protocol.ActionCode.OCCUPIED
+    assert code(mut s, Ask { piece: amon.protocol.PieceKind.FOUNDATION, x: 3.8, yaw: std.f64.PI / 4.0 }) == amon.protocol.ActionCode.OK
+    let b = on(mut s, amon.protocol.PieceKind.FOUNDATION, a, RIGHT)
+    on(mut s, amon.protocol.PieceKind.WALL, a, RIGHT)
+    assert code_on(mut s, amon.protocol.PieceKind.WALL, a, RIGHT) == amon.protocol.ActionCode.OCCUPIED
+    assert code_on(mut s, amon.protocol.PieceKind.WALL, b, LEFT) == amon.protocol.ActionCode.OCCUPIED
+    assert code_on(mut s, amon.protocol.PieceKind.WALL, b, FRONT) == amon.protocol.ActionCode.OK
+}
+
+test "árbol o roca en el medio; una piedra que queda abajo del piso no molesta" {
+    let tree = yard()
+    tree.w.world.list.push(amon.sim.test_cylinder(1.6, 0.0, 0.0, 0.25, 8.0, 1))
+    assert code_on(mut tree, amon.protocol.PieceKind.FOUNDATION, 0, 0) == amon.protocol.ActionCode.OBSTRUCTED
+    assert code(mut tree, Ask { piece: amon.protocol.PieceKind.FOUNDATION, x: -0.2 }) == amon.protocol.ActionCode.OK
+    let pebble = yard()
+    pebble.w.world.list.push(amon.sim.test_cylinder(0.0, -0.3, 0.0, 0.3, 0.45, 1))
+    assert code_on(mut pebble, amon.protocol.PieceKind.FOUNDATION, 0, 0) == amon.protocol.ActionCode.OK
+    let branch = yard()
+    let base = on(mut branch, amon.protocol.PieceKind.FOUNDATION, 0, 0)
+    branch.w.world.list.push(amon.sim.test_cylinder(0.0, 0.0, -1.8, 0.25, 8.0, 1))
+    assert code_on(mut branch, amon.protocol.PieceKind.WALL, base, FRONT) == amon.protocol.ActionCode.OBSTRUCTED
+    assert code_on(mut branch, amon.protocol.PieceKind.WALL, base, BACK) == amon.protocol.ActionCode.OK
+}
+
+priv fn pose(x: f64, y: f64, z: f64) -> amon.sim.PlayerPose { amon.sim.PlayerPose { x, y, z, crouching: false } }
+
+test "jugador en el medio: la pared no entra; el cimiento bajito lo levanta" {
+    let s = yard()
+    s.players.push(pose(0.0, 0.0, 0.0))
+    let base = on(mut s, amon.protocol.PieceKind.FOUNDATION, 0, 0)
+    assert code_on(mut s, amon.protocol.PieceKind.WALL, base, FRONT) == amon.protocol.ActionCode.OK
+    s.players[0] = pose(0.5, 0.3, -1.2)
+    assert code_on(mut s, amon.protocol.PieceKind.WALL, base, FRONT) == amon.protocol.ActionCode.PLAYER_IN_WAY
+    s.players[0] = pose(0.5, 0.3, -1.0)
+    assert code_on(mut s, amon.protocol.PieceKind.WALL, base, FRONT) == amon.protocol.ActionCode.OK
+    // En el pie de la ladera el piso le quedaría a 1,11 m: no lo puede levantar.
+    let hill = yard_on(down_z, 0.3)
+    hill.players.push(pose(0.0, -0.36, 1.2))
+    assert code_on(mut hill, amon.protocol.PieceKind.FOUNDATION, 0, 0) == amon.protocol.ActionCode.PLAYER_IN_WAY
+}
+
+test "números rotos, pieza que no existe, sector sin cargar y borde del mundo" {
+    let s = yard()
+    assert code(mut s, Ask { piece: amon.protocol.PieceKind.FOUNDATION, x: std.f64.NAN }) == amon.protocol.ActionCode.INVALID
+    assert code(mut s, Ask { piece: amon.protocol.PieceKind.FOUNDATION, yaw: std.f64.INFINITY }) == amon.protocol.ActionCode.INVALID
+    for piece in [0u8, 12, 200, 255] { assert code_on(mut s, piece, 0, 0) == amon.protocol.ActionCode.INVALID }
+    for piece in all_pieces() { for far in [1e300f64, -1e300] { assert code(mut s, Ask { piece, x: far, y: far, z: far, socket: FREE, yaw: 1e300 }) != amon.protocol.ActionCode.OK } }
+    s.builder = amon.protocol.Vec3 { x: 1022.0 }
+    assert code(mut s, Ask { piece: amon.protocol.PieceKind.FOUNDATION, x: 1022.0 }) == amon.protocol.ActionCode.INVALID
+    let missing = yard_on(amon.sim.test_dry, 0.0)
+    assert code_on(mut missing, amon.protocol.PieceKind.FOUNDATION, 0, 0) == amon.protocol.ActionCode.INVALID
+}
+
+test "nearest_socket elige el borde al que se apunta" {
+    let s = yard()
+    let id = on(mut s, amon.protocol.PieceKind.FOUNDATION, 0, 0)
+    let base = get(s, id)
+    assert nearest_socket(amon.protocol.PieceKind.WALL, base, amon.protocol.Vec3 { x: 1.2, y: 0.2, z: 0.3 }) is .Some(fit) && fit.socket == 3
+    assert nearest_socket(amon.protocol.PieceKind.FOUNDATION, base, amon.protocol.Vec3 { x: -1.0, z: 0.2 }) is .Some(fit) && fit.socket == 1
+    assert socket_transform(amon.protocol.PieceKind.WALL, base, 3) is .Some(at) && about(at.x, 1.5, 0.0000005)
+    assert nearest_socket(amon.protocol.PieceKind.FOUNDATION, PlacedPiece { piece: amon.protocol.PieceKind.WALL, ..base }, base.pos).is_none()
+}
+
+test "de punta a punta: sube al cimiento que construyó y las cuatro paredes lo encierran" {
+    let s = yard_on(down_z, 0.1)
+    let p = standing_at(mut s, 0.0, -0.4, 4.0)
+    s.builder = amon.protocol.Vec3 { x: p.x, y: p.y, z: p.z }
+    s.players.push(pose(p.x, p.y, p.z))
+    let base = on(mut s, amon.protocol.PieceKind.FOUNDATION, 0, 0)
+    // Lado de abajo: el piso queda a 0,15 + 0,3 + 0,15 = 0,6 m, no sube; por el de arriba, a 0,3 m, sí.
+    walk(mut s, mut p, amon.protocol.Button.FORWARD, 0.0, 60)
+    assert about(p.z, 1.85, 0.005)
+    let up = standing_at(mut s, 0.0, 0.4, -4.0)
+    walk(mut s, mut up, amon.protocol.Button.FORWARD, std.f64.PI, 40)
+    assert about(up.y, 0.45, 0.000005)
+    s.builder = amon.protocol.Vec3 { x: up.x, y: up.y, z: up.z }
+    for socket in 0u8..4 { on(mut s, amon.protocol.PieceKind.WALL, base, socket) }
+    let yaw = 0.0f64
+    while yaw < 6.3 {
+        walk(mut s, mut up, amon.protocol.Button.FORWARD | amon.protocol.Button.RUN | amon.protocol.Button.JUMP, yaw, 45)
+        assert std.f64.max(up.x.abs(), up.z.abs()) < 1.051
+        yaw += 0.35
+    }
+}
+
+// Encastres
+
+test "casa de dos pisos, encastre por encastre, y cada cosa a su altura" {
+    let h = house()
+    for id in [h.floor, h.entry_floor, h.up_left, h.up_front] { assert get(h.s, id).pos.y == fround(3.3) }
+    assert get(h.s, h.stairs).pos.y == fround(0.3)
+    assert about(get(h.s, h.up_right_top).pos.y, 4.8, 0.000005) && about(get(h.s, h.roof).pos.y, 6.3, 0.000005)
+    // El techo cubre el cuarto de arriba.
+    assert about(get(h.s, h.roof).pos.x, 0.0, 0.000005) && about(get(h.s, h.roof).pos.z, -3.0, 0.000005)
+}
+
+test "escalera: deja libre el hueco de arriba, y no entra donde ya hay piso" {
+    let h = house()
+    assert code_on(mut h.s, amon.protocol.PieceKind.FLOOR, h.mid_left, UP) == amon.protocol.ActionCode.OCCUPIED
+    assert code_on(mut h.s, amon.protocol.PieceKind.FLOOR, h.floor, BACK) == amon.protocol.ActionCode.OCCUPIED
+    assert code_on(mut h.s, amon.protocol.PieceKind.STAIRS, h.middle, STAIRS_UP + 1) == amon.protocol.ActionCode.OCCUPIED
+    // Dos escaleras enfrentadas en el mismo cimiento.
+    assert code_on(mut h.s, amon.protocol.PieceKind.STAIRS, h.middle, STAIRS_UP + 2) == amon.protocol.ActionCode.OCCUPIED
+    pull(mut h.s, h.stairs)
+    // Heredó el giro del marco, que mira a +z: su lado de atrás es el del medio.
+    on(mut h.s, amon.protocol.PieceKind.FLOOR, h.entry_floor, BACK)
+    assert code_on(mut h.s, amon.protocol.PieceKind.STAIRS, h.middle, STAIRS_UP) == amon.protocol.ActionCode.OCCUPIED
+}
+
+test "dos techos enfrentados en la misma celda se pisan; a dos aguas en celdas vecinas valen" {
+    let s = big_yard()
+    let f1 = on(mut s, amon.protocol.PieceKind.FOUNDATION, 0, 0)
+    let front = on(mut s, amon.protocol.PieceKind.WALL, f1, FRONT)
+    let back = on(mut s, amon.protocol.PieceKind.WALL, f1, BACK)
+    on(mut s, amon.protocol.PieceKind.ROOF, front, UP)
+    // Desde la pared opuesta hacia la misma celda: cruzado.
+    assert code_on(mut s, amon.protocol.PieceKind.ROOF, back, UP) == amon.protocol.ActionCode.OCCUPIED
+    // En la celda de al lado, tocando cumbrera.
+    let f2 = on(mut s, amon.protocol.PieceKind.FOUNDATION, f1, BACK)
+    let far = on(mut s, amon.protocol.PieceKind.WALL, f2, BACK)
+    assert code_on(mut s, amon.protocol.PieceKind.ROOF, far, UP) == amon.protocol.ActionCode.OK
+}
+
+test "el piso va sobre una pared entera o dos medias; el techo, también sobre una media" {
+    let s = big_yard()
+    let base = on(mut s, amon.protocol.PieceKind.FOUNDATION, 0, 0)
+    let half = on(mut s, amon.protocol.PieceKind.HALF_WALL, base, FRONT)
+    assert code_on(mut s, amon.protocol.PieceKind.FLOOR, half, UP) == amon.protocol.ActionCode.NO_SNAP
+    assert code_on(mut s, amon.protocol.PieceKind.ROOF, half, UP) == amon.protocol.ActionCode.OK
+    let second = on(mut s, amon.protocol.PieceKind.HALF_WALL, half, UP)
+    let floor = on(mut s, amon.protocol.PieceKind.FLOOR, second, UP)
+    assert about(get(s, floor).pos.y, 3.3, 0.000005)
+}
+
+test "puerta solo en su marco, una sola" {
+    let s = big_yard()
+    let base = on(mut s, amon.protocol.PieceKind.FOUNDATION, 0, 0)
+    let frame = on(mut s, amon.protocol.PieceKind.DOOR_FRAME, base, FRONT)
+    let wall = on(mut s, amon.protocol.PieceKind.WALL, base, LEFT)
+    let bad: Vec<(u32, u8)> = [(base, FRONT), (wall, HINGE), (wall, UP), (0, 0)]
+    for t in bad { assert code_on(mut s, amon.protocol.PieceKind.DOOR, t.0, t.1) == amon.protocol.ActionCode.NO_SNAP }
+    on(mut s, amon.protocol.PieceKind.DOOR, frame, HINGE)
+    assert code_on(mut s, amon.protocol.PieceKind.DOOR, frame, HINGE) == amon.protocol.ActionCode.OCCUPIED
+}
+
+test "triángulos: comparten lados de 3 m con los cuadrados, sin pisarse, y se pueden cerrar en ronda" {
+    let s = big_yard()
+    let square = build(mut s, Ask { piece: amon.protocol.PieceKind.FOUNDATION, yaw: 0.4 })
+    for i in 0u8..4 { on(mut s, amon.protocol.PieceKind.FOUNDATION_TRI, square, i) }
+    // Encima de uno ya puesto, ni cuadrado ni triángulo; en el lado libre del triángulo, sí.
+    assert code_on(mut s, amon.protocol.PieceKind.FOUNDATION_TRI, square, 0) == amon.protocol.ActionCode.OCCUPIED
+    assert code_on(mut s, amon.protocol.PieceKind.FOUNDATION, square, 0) == amon.protocol.ActionCode.OCCUPIED
+    assert code_on(mut s, amon.protocol.PieceKind.FOUNDATION, 2, 1) == amon.protocol.ActionCode.OK
+
+    let round = big_yard()
+    let last = build(mut round, Ask { piece: amon.protocol.PieceKind.FOUNDATION_TRI, yaw: 1.1 })
+    for _i in 0u64..5 { last = on(mut round, amon.protocol.PieceKind.FOUNDATION_TRI, last, 1) }
+    // Seis cierran la vuelta justo: el séptimo cae sobre el primero.
+    assert code_on(mut round, amon.protocol.PieceKind.FOUNDATION_TRI, last, 1) == amon.protocol.ActionCode.OCCUPIED
+    let loose = big_yard()
+    on(mut loose, amon.protocol.PieceKind.FOUNDATION_TRI, 0, 0)
+    // La caja que lo contiene no cuenta: al lado de la punta hay lugar.
+    assert code(mut loose, Ask { piece: amon.protocol.PieceKind.FOUNDATION_TRI, x: 1.75, z: 2.7, yaw: std.f64.PI }) == amon.protocol.ActionCode.OK
+    assert code(mut loose, Ask { piece: amon.protocol.PieceKind.FOUNDATION_TRI, x: 1.0, z: 2.4, yaw: std.f64.PI }) == amon.protocol.ActionCode.OCCUPIED
+}
+
+test "las paredes en esquina de 30° y 60° entran, y arriba va su piso" {
+    let s = big_yard()
+    let tri = on(mut s, amon.protocol.PieceKind.FOUNDATION_TRI, 0, 0)
+    let a = on(mut s, amon.protocol.PieceKind.WALL, tri, 0)
+    let b = on(mut s, amon.protocol.PieceKind.WALL, tri, 1)
+    let c = on(mut s, amon.protocol.PieceKind.WALL, tri, 2)
+    let floor = on(mut s, amon.protocol.PieceKind.FLOOR_TRI, a, UP)
+    // Desde cualquiera de las tres paredes es el mismo lugar.
+    assert code_on(mut s, amon.protocol.PieceKind.FLOOR_TRI, b, UP) == amon.protocol.ActionCode.OCCUPIED && code_on(mut s, amon.protocol.PieceKind.FLOOR_TRI, c, UP) == amon.protocol.ActionCode.OCCUPIED
+    assert s.structures.of(floor) == 72
+    assert code_on(mut s, amon.protocol.PieceKind.WALL, tri, 0) == amon.protocol.ActionCode.OCCUPIED
+
+    // Tres cuadrados y un triángulo alrededor de un punto dejan 30° libres, con una pared de cada lado.
+    let corner = big_yard()
+    let f1 = on(mut corner, amon.protocol.PieceKind.FOUNDATION, 0, 0)
+    let f2 = on(mut corner, amon.protocol.PieceKind.FOUNDATION, f1, RIGHT)
+    let f3 = on(mut corner, amon.protocol.PieceKind.FOUNDATION, f2, FRONT)
+    let t = on(mut corner, amon.protocol.PieceKind.FOUNDATION_TRI, f1, FRONT)
+    on(mut corner, amon.protocol.PieceKind.WALL, f3, LEFT)
+    assert code_on(mut corner, amon.protocol.PieceKind.WALL, t, 2) == amon.protocol.ActionCode.OK
+}
+
+// Caminar y tirar
+
+priv fn open_door(mut s: Yard, id: u32) {
+    s.w.world.list.retain { c => c.id != id }
+    piece_colliders(PlacedPiece { state: amon.protocol.PieceState.OPEN, ..get(s, id) }, mut s.w.world.list)
+}
+
+test "entra por la puerta abierta, sube la escalera y llega al cuarto de arriba" {
+    let h = house()
+    let p = standing_at(mut h.s, 0.0, 0.0, 6.5)
+    walk(mut h.s, mut p, amon.protocol.Button.FORWARD, 0.0, 90)
+    // Cerrada no pasa.
+    assert p.z > 4.8
+    open_door(mut h.s, h.door)
+    let highest = 0.0f64
+    for _i in 0u64..110 {
+        walk(mut h.s, mut p, amon.protocol.Button.FORWARD, 0.0, 1)
+        assert p.y - highest < 0.451
+        highest = std.f64.max(highest, p.y)
+    }
+    assert about(p.y, 3.3, 0.000005) && about(p.z, -3.0 - 1.5 + 0.1 + 0.35, 0.05) && p.grounded
+    // Y baja por donde subió.
+    walk(mut h.s, mut p, amon.protocol.Button.FORWARD, std.f64.PI, 65)
+    assert about(p.y, 0.3, 0.000005)
+}
+
+test "el techo se sube caminando de punta a punta" {
+    let s = big_yard()
+    let base = on(mut s, amon.protocol.PieceKind.FOUNDATION, 0, 0)
+    let wall = on(mut s, amon.protocol.PieceKind.WALL, base, FRONT)
+    on(mut s, amon.protocol.PieceKind.FLOOR, wall, UP)
+    on(mut s, amon.protocol.PieceKind.ROOF, wall, OUT)
+    let p = standing_at(mut s, 0.0, 3.3, 0.5)
+    assert about(p.y, 3.3, 0.000005)
+    walk(mut s, mut p, amon.protocol.Button.FORWARD, 0.0, 42)
+    assert p.z < -3.5 && p.y > 4.4 && p.y < 4.8
+}
+
+test "por el marco se pasa; por la ventana, ni saltando" {
+    let h = house()
+    pull(mut h.s, h.door)
+    let run = amon.protocol.Button.FORWARD | amon.protocol.Button.RUN
+    let inside = standing_at(mut h.s, 0.0, 0.0, 6.5)
+    walk(mut h.s, mut inside, run, 0.0, 25)
+    assert inside.z < 4.0
+    // Corrido un metro, pega en el costado del marco.
+    let beside = standing_at(mut h.s, 1.0, 0.0, 6.5)
+    walk(mut h.s, mut beside, run, 0.0, 25)
+    assert beside.z > 4.8
+    let window = standing_at(mut h.s, -4.0, 0.0, 3.0)
+    walk(mut h.s, mut window, run | amon.protocol.Button.JUMP, -std.f64.PI / 2.0, 90)
+    assert window.x < -1.9
+}
+
+/// A qué pieza le pega un tiro; 0 si a ninguna.
+priv fn shoot(mut s: Yard, ray: amon.sim.Ray) -> u32 {
+    let hit = amon.sim.RayHit {}
+    amon.sim.raycast_world(mut s.w, ray, mut hit, mut s.k)
+    if hit.kind == amon.sim.HitKind.BOX { hit.id } else { 0 }
+}
+
+test "un tiro pasa por la ventana y no por la pared" {
+    let h = house()
+    // Antepecho hasta 1,4 (0,3 del piso + 1,1) y dintel desde 2,5.
+    let hits: Vec<u32> = []
+    for y in [1.35f64, 1.45, 2.45, 2.55] { hits.push(shoot(mut h.s, amon.sim.ray_between(-6.0, y, 3.0, 1.0, y, 3.0))) }
+    for z in [2.35f64, 2.45, 3.55, 3.65] { hits.push(shoot(mut h.s, amon.sim.ray_between(-6.0, 2.0, z, 1.0, 2.0, z))) }
+    assert hits == [h.window, 0, 0, h.window, h.window, 0, 0, h.window]
+    assert shoot(mut h.s, amon.sim.ray_between(-6.0, 2.0, 0.0, 1.0, 2.0, 0.0)) != 0
+}
+
+test "farol y bolsa de dormir no frenan el cuerpo, sí un tiro" {
+    for piece in [amon.protocol.PieceKind.LANTERN, amon.protocol.PieceKind.SLEEPING_BAG, amon.protocol.PieceKind.SMALL_BOX] {
+        let s = yard()
+        piece_colliders(piece_at(5, piece, 0.0, 0.4, 0.0), mut s.w.world.list)
+        let p = standing_at(mut s, 0.0, 0.0, 3.0)
+        walk(mut s, mut p, amon.protocol.Button.FORWARD, 0.0, 60)
+        assert (piece, p.z < -1.0) == (piece, piece != amon.protocol.PieceKind.SMALL_BOX)
+        assert shoot(mut s, amon.sim.ray_between(0.0, 0.5, 5.0, 0.0, 0.5, -5.0)) == 5
+    }
+}
+
+// Estabilidad
+
+test "altura máxima: 13 paredes una arriba de otra" {
+    let s = big_yard()
+    let last = on(mut s, amon.protocol.PieceKind.FOUNDATION, 0, 0)
+    let values: Vec<u32> = []
+    for i in 0u64..13 {
+        last = on(mut s, amon.protocol.PieceKind.WALL, last, if i == 0 { FRONT } else { UP })
+        values.push(s.structures.of(last))
+    }
+    assert values == [90, 81, 72, 64, 57, 51, 45, 40, 36, 32, 28, 25, 22]
+    assert code_on(mut s, amon.protocol.PieceKind.WALL, last, UP) == amon.protocol.ActionCode.UNSTABLE
+}
+
+test "voladizo máximo: tres pisos" {
+    let s = big_yard()
+    let base = on(mut s, amon.protocol.PieceKind.FOUNDATION, 0, 0)
+    let wall = on(mut s, amon.protocol.PieceKind.WALL, base, FRONT)
+    let last = on(mut s, amon.protocol.PieceKind.FLOOR, wall, OUT)
+    let values: Vec<u32> = [s.structures.of(last)]
+    for _i in 0u64..2 {
+        last = on(mut s, amon.protocol.PieceKind.FLOOR, last, FRONT)
+        values.push(s.structures.of(last))
+    }
+    assert values == [72, 43, 25]
+    assert code_on(mut s, amon.protocol.PieceKind.FLOOR, last, FRONT) == amon.protocol.ActionCode.UNSTABLE
+    // Con una pared abajo del último, sigue, y el del medio también mejora.
+    let post = build(mut s, Ask { piece: amon.protocol.PieceKind.FOUNDATION, z: -9.0 })
+    let support = on(mut s, amon.protocol.PieceKind.WALL, post, FRONT)
+    assert s.structures.of(last - 1) == 43 && s.structures.of(last) == 72
+    assert code_on(mut s, amon.protocol.PieceKind.FLOOR, last, FRONT) == amon.protocol.ActionCode.OK
+    pull(mut s, support)
+    assert code_on(mut s, amon.protocol.PieceKind.FLOOR, last, FRONT) == amon.protocol.ActionCode.UNSTABLE
+}
+
+test "sin una pared cae justo lo que se apoyaba en ella" {
+    let h = house()
+    let before = h.s.w.pieces.clone()
+    let fresh = structures_of(before)
+    for p in before { assert fresh.of(p.id) == h.s.structures.of(p.id) }
+    // El piso de arriba sigue por las paredes de los costados.
+    assert collapse_after(before, h.far_front) == []
+    // Sin el marco de entrada caen la puerta y nada más: el piso de encima tiene otras dos paredes.
+    assert collapse_after(before, h.doorway) == [h.door]
+    // La media pared de arriba cae con la de abajo.
+    assert collapse_after(before, h.up_right) == [h.up_right_top]
+    assert collapse_after(before, h.up_front) == [h.roof]
+
+    pull(mut h.s, h.far_left)
+    pull(mut h.s, h.far_right)
+    // Las de arriba siguen: además de la pared que ya no está, se paran en el borde del piso.
+    for id in [h.floor, h.up_left, h.up_right, h.up_right_top] { assert is_there(h.s, id) }
+    // La última que sostenía el cuarto: cae entero, y la escalera y la entrada quedan.
+    assert pull(mut h.s, h.far_front) == [h.floor, h.up_left, h.up_right, h.up_right_top, h.up_front, h.roof]
+    for id in [h.stairs, h.entry_floor, h.mid_left, h.far] { assert is_there(h.s, id) }
+}
+
+test "una ronda de pisos no se sostiene sola" {
+    let s = big_yard()
+    let base = on(mut s, amon.protocol.PieceKind.FOUNDATION, 0, 0)
+    let wall = on(mut s, amon.protocol.PieceKind.WALL, base, FRONT)
+    let a = on(mut s, amon.protocol.PieceKind.FLOOR, wall, OUT)
+    let b = on(mut s, amon.protocol.PieceKind.FLOOR, a, LEFT)
+    let c = on(mut s, amon.protocol.PieceKind.FLOOR, b, BACK)
+    let d = on(mut s, amon.protocol.PieceKind.FLOOR, a, FRONT)
+    let e = on(mut s, amon.protocol.PieceKind.FLOOR, d, LEFT)
+    assert pull(mut s, wall) == [a, b, c, d, e]
+}
+
+test "el orden en que llegan no cambia nada" {
+    let h = house()
+    let pieces = h.s.w.pieces.clone()
+    pieces.sort_by { a, b => a.id.wrapping_mul(0x9e3779b1).cmp(b.id.wrapping_mul(0x9e3779b1)) }
+    assert pieces != h.s.w.pieces
+    let other = structures_of(pieces)
+    for p in pieces { assert (p.id, other.of(p.id)) == (p.id, h.s.structures.of(p.id)) }
+}
+
+test "sacar de a una da lo mismo que recalcular todo" {
+    let h = house()
+    let order: Vec<u32> = []
+    for p in h.s.w.pieces { order.push(p.id) }
+    order.sort_by { a, b => ((a * 7) % 23).cmp((b * 7) % 23) }
+    for id in order {
+        if !is_there(h.s, id) { continue }
+        pull(mut h.s, id)
+        let fresh = structures_of(h.s.w.pieces)
+        for p in h.s.w.pieces {
+            assert (p.id, h.s.structures.of(p.id)) == (p.id, fresh.of(p.id))
+            assert h.s.structures.of(p.id) >= MIN_STABILITY
+        }
+    }
+    assert h.s.w.pieces.is_empty()
+}
+
+// Objetos colocables
+
+priv fn stocked(items: Vec<u8>) -> Yard {
+    let s = big_yard()
+    for item in items { add_item(mut s.inv, item, 1, 0) }
+    s
+}
+priv fn free_on(piece: u8, target: u32, x: f64, z: f64, y: f64) -> Ask { Ask { piece, target, socket: FREE, x, y, z } }
+
+test "apoyados en el terreno, el cimiento, un piso o una caja; con el encastre libre y no otro" {
+    let s = stocked([amon.protocol.ItemId.SMALL_BOX, amon.protocol.ItemId.LANTERN])
+    let ground = check(mut s, Ask { yaw: 0.3, ..free_on(amon.protocol.PieceKind.SMALL_BOX, 0, 10.0, 10.0, 0.0) })
+    assert ground == Placement { code: amon.protocol.ActionCode.OK, transform: .Some(Transform { x: 10.0, y: 0.0, z: 10.0, yaw: fround(0.3) }) }
+    let base = on(mut s, amon.protocol.PieceKind.FOUNDATION, 0, 0)
+    // La altura la pone la superficie, aunque el pedido le erre un poco.
+    let small = build(mut s, free_on(amon.protocol.PieceKind.SMALL_BOX, base, 0.5, 0.5, 0.35))
+    assert about(get(s, small).pos.y, 0.3, 0.0000005)
+    assert code(mut s, Ask { socket: 0, ..free_on(amon.protocol.PieceKind.SMALL_BOX, base, 0.5, 0.5, 0.3) }) == amon.protocol.ActionCode.NO_SNAP
+    assert code(mut s, free_on(amon.protocol.PieceKind.SMALL_BOX, base, -0.7, -0.7, 2.0)) == amon.protocol.ActionCode.NO_SNAP
+    assert code(mut s, free_on(amon.protocol.PieceKind.SMALL_BOX, 0, 0.0, 0.0, 0.0)) == amon.protocol.ActionCode.OCCUPIED
+    let lantern = build(mut s, free_on(amon.protocol.PieceKind.LANTERN, small, 0.5, 0.5, 0.8))
+    assert about(get(s, lantern).pos.y, 0.8, 0.0000005)
+    // Colgada del borde, no. En la unión de dos cimientos, sí.
+    assert code(mut s, free_on(amon.protocol.PieceKind.SMALL_BOX, base, -1.4, 0.0, 0.3)) == amon.protocol.ActionCode.NO_SNAP
+    on(mut s, amon.protocol.PieceKind.FOUNDATION, base, LEFT)
+    assert code(mut s, free_on(amon.protocol.PieceKind.SMALL_BOX, base, -1.4, 0.0, 0.3)) == amon.protocol.ActionCode.OK
+    s.inv = pack()
+    assert code(mut s, free_on(amon.protocol.PieceKind.SMALL_BOX, base, -0.7, -0.7, 0.3)) == amon.protocol.ActionCode.NO_RESOURCES
+}
+
+priv fn lake(_x: f64, _z: f64, _param: f64) -> Option<f64> { .Some(1.0) }
+
+test "en una ladera fuerte o en el agua, no; tampoco en la escalera ni en el techo" {
+    let hill = yard_on(up_x, 0.8)
+    hill.near = true
+    hill.inv = bag_of([of(amon.protocol.ItemId.SMALL_BOX, 1)])
+    assert code(mut hill, free_on(amon.protocol.PieceKind.SMALL_BOX, 0, 0.0, 0.0, 0.0)) == amon.protocol.ActionCode.SLOPE
+    let wet = yard()
+    wet.w.world.water_fn = lake
+    assert code(mut wet, free_on(amon.protocol.PieceKind.SMALL_BOX, 0, 0.0, 0.0, 0.0)) == amon.protocol.ActionCode.WATER
+    let h = house()
+    assert code(mut h.s, free_on(amon.protocol.PieceKind.SMALL_BOX, h.stairs, 0.0, 0.0, 1.8)) == amon.protocol.ActionCode.NO_SNAP
+    assert code(mut h.s, free_on(amon.protocol.PieceKind.SMALL_BOX, h.roof, 0.0, -3.0, 7.0)) == amon.protocol.ActionCode.NO_SNAP
+}
+
+test "un explosivo va en cualquier cara, también de una pared o la puerta" {
+    let h = house()
+    add_item(mut h.s.inv, amon.protocol.ItemId.EXPLOSIVE_CHARGE, 1, 0)
+    let charge = amon.protocol.PieceKind.EXPLOSIVE_CHARGE
+    let on_wall = build(mut h.s, Ask { yaw: std.f64.PI / 2.0, ..free_on(charge, h.mid_left, -1.6, 0.3, 1.5) })
+    assert distance_to_piece(get(h.s, h.mid_left), -1.6, 1.5, 0.3) < 0.0000005
+    assert code(mut h.s, free_on(charge, h.mid_left, -1.9, 0.3, 1.5)) == amon.protocol.ActionCode.NO_SNAP
+    assert code(mut h.s, free_on(charge, h.door, 0.0, 4.54, 1.3)) == amon.protocol.ActionCode.OK
+    // Si la pared cae, se va con ella.
+    assert pull(mut h.s, h.mid_left).contains(on_wall)
+}
+
+test "un objeto cae con lo que tiene debajo, en cadena; apoyado en el terreno no cae nunca" {
+    let s = stocked([amon.protocol.ItemId.SMALL_BOX, amon.protocol.ItemId.LANTERN])
+    let base = on(mut s, amon.protocol.PieceKind.FOUNDATION, 0, 0)
+    let wall = on(mut s, amon.protocol.PieceKind.WALL, base, FRONT)
+    let floor = on(mut s, amon.protocol.PieceKind.FLOOR, wall, UP)
+    let small = build(mut s, free_on(amon.protocol.PieceKind.SMALL_BOX, floor, 0.0, 0.0, 3.3))
+    let lantern = build(mut s, free_on(amon.protocol.PieceKind.LANTERN, small, 0.0, 0.0, 3.8))
+    let loose = build(mut s, free_on(amon.protocol.PieceKind.SMALL_BOX, 0, 4.0, 4.0, 0.0))
+    assert pull(mut s, wall) == [floor, small, lantern]
+    assert is_there(s, loose)
+}
+
+// Contra TypeScript
+
+priv fn golden_slope(x: f64, z: f64, _param: f64) -> Option<f64> { .Some(x * 0.1 - z * 0.12) }
+priv fn golden_waves(x: f64, z: f64, _param: f64) -> Option<f64> { if x > 22.0 { .None } else { .Some(((x + z) % 9.0).abs() * 0.22) } }
+priv fn golden_shore(x: f64, _z: f64, _param: f64) -> Option<f64> { if x < -9.0 { .Some(0.4) } else { .None } }
+
+test "validate_placement igual a TypeScript, en obras hechas al azar" {
+    provide { std.sys.Host } {
+        let s = yard()
+        let full = pack()
+        let seen: u64 = 0
+        for one in amon.golden.cases(std.sys.Fs.read_text("golden/casos/game-extra.txt")?, "") {
+            let c = one.clone()
+            let name = one.name.clone()
+            if name == "site" {
+                let ground = c.int()
+                s = if ground == 0 { yard() } else if ground == 1 { yard_on(golden_slope, 0.0) } else { yard_on(golden_waves, 0.0) }
+                if ground == 1 { s.w.world.water_fn = golden_shore }
+            } else if name == "cylinder" {
+                s.w.world.list.push(golden_shape(mut c))
+            } else if name == "stock" {
+                c.int()
+                full = golden_inv(mut c)
+            } else if name == "put" {
+                c.int()
+                put(mut s, golden_piece(mut c))
+            } else if name == "validate_placement" {
+                let req = PlacementRequest { piece: c.u8(), target_id: c.u32(), socket: c.u8(), pos: golden_vec3(mut c), yaw: c.f64() }
+                let builder = golden_vec3(mut c)
+                let players: Vec<amon.sim.PlayerPose> = [amon.sim.PlayerPose { x: builder.x, y: builder.y, z: builder.z, crouching: c.bool() }]
+                let inv = if c.bool() { pack() } else { full.clone() }
+                c.int()
+                let got = validate_placement(req, builder, inv, mut s.w, s.structures, players, mut s.k)
+                let want = Placement { code: c.u8() }
+                if !c.none() { want.transform = .Some(golden_transform(mut c)) }
+                assert (one.line, got) == (one.line, want)
+                seen += 1
+            }
+        }
+        assert seen > 900
+    }
+}

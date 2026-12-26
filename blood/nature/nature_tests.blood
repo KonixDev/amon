@@ -1,0 +1,290 @@
+/// Contra el TypeScript de hoy (`pruebas/casos.txt`): dispersión, luces por hora, formas simples y lo de los Workers.
+namespace amon.nature
+
+priv fn golden_file() -> str needs { std.sys.Fs } { std.sys.Fs.read_text("nature/pruebas/casos.txt") ?? "" }
+
+/// Igual salvo el último dígito: `sin`, `exp` y `pow` no son los mismos en las dos bibliotecas.
+priv fn expect_near(what: str, got: f64, want: f64, slack: f64) {
+    let size = 1.0f64.maximum(want.abs())
+    if !((got - want).abs() <= slack * size) { assert "$what: $got" == "$what: $want" }
+}
+
+priv fn expect_vec(what: str, got: amon.gfx.Vec3, mut c: amon.golden.Case, slack: f64) {
+    expect_near("$what x", got.x, c.f64(), slack)
+    expect_near("$what y", got.y, c.f64(), slack)
+    expect_near("$what z", got.z, c.f64(), slack)
+}
+
+priv fn golden_vec(mut c: amon.golden.Case) -> amon.gfx.Vec3 {
+    let x = c.f64()
+    let y = c.f64()
+    let z = c.f64()
+    amon.gfx.vec3(x, y, z)
+}
+
+priv fn golden_floats(b: Vec<u8>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..b.len() / 4 { out.push(std.f32.from_bits(u32_at(b, i * 4))) }
+    out
+}
+
+test "dispersión del cielo en varios ángulos y horas" {
+    provide { std.sys.Host } {
+        let text = golden_file()
+        let seen: u64 = 0
+        for one in amon.golden.cases(text, "sky_radiance") {
+            let c = one.clone()
+            let dir = golden_vec(mut c)
+            let sun = golden_vec(mut c)
+            expect_vec("cielo ${one.line}", sky_radiance(dir, sun), mut c, 1e-12)
+            seen += 1
+        }
+        for one in amon.golden.cases(text, "sun_transmittance") {
+            let c = one.clone()
+            expect_vec("sol ${one.line}", sun_transmittance(c.f64()), mut c, 1e-12)
+            seen += 1
+        }
+        for one in amon.golden.cases(text, "sun_direction") {
+            let c = one.clone()
+            expect_vec("hora ${one.line}", sun_direction(c.f64()), mut c, 1e-14)
+            seen += 1
+        }
+        assert seen == 127
+    }
+}
+
+/// `None` = el clima de esa hora.
+priv fn finished_sky(day: f64, weather: Option<Weather>) -> Sky {
+    let s = bare_sky()
+    s.set_day(day)
+    if weather is .Some(w) { s.weather = w }
+    start_table(mut s)
+    while s.row < TABLE_H { compute_row(mut s) }
+    derive_light(mut s)
+    s
+}
+
+/// Sin nubes tiene que dar el cielo físico de siempre.
+test "luces, niebla, exposición y nubes por hora" {
+    provide { std.sys.Host } {
+        let text = golden_file()
+        let rows = amon.golden.cases(text, "table_row")
+        let seen: u64 = 0
+        for one in amon.golden.cases(text, "light") {
+            let c = one.clone()
+            let day = c.f64()
+            let yaw = c.f64()
+            let s = finished_sky(day, .Some(Weather {}))
+            expect_vec("astro $day", s.key_direction(), mut c, 1e-9)
+            expect_vec("su color $day", s.key_color(), mut c, 1e-9)
+            expect_vec("ambiente $day", s.light.sky, mut c, 1e-6)
+            expect_vec("piso $day", s.light.ground, mut c, 1e-6)
+            expect_vec("niebla $day", horizon_color(s, yaw), mut c, 1e-6)
+            expect_near("densidad", s.light.fog_density, c.f64(), 1e-12)
+            expect_near("altura", s.light.fog_height, c.f64(), 0.0)
+            expect_near("exposición", s.light.exposure, c.f64(), 1e-9)
+            expect_vec("luna", s.moon, mut c, 1e-9)
+            expect_vec("disco", s.sun_color, mut c, 1e-9)
+            expect_near("noche", s.night, c.f64(), 1e-9)
+            expect_vec("nube clara", s.cloud_light, mut c, 1e-6)
+            // Tres números que ya no se usan: lo oscuro de una nube ahora sale de su relieve, en el shader.
+            let _ = golden_vec(mut c)
+            assert c.left() == 0
+            for row in rows {
+                let t = row.clone()
+                if t.f64() != day { continue }
+                let from = t.int().to_u64() * 192
+                for i in 0..t.int().to_u64() { expect_near("tabla $day $i", s.linear[from + i].to_f64(), t.f64(), 1e-6) }
+                seen += 1
+            }
+        }
+        assert seen == 64
+    }
+}
+
+priv fn grey_of(v: amon.gfx.Vec3) -> f64 { v.x * 0.3 + v.y * 0.5 + v.z * 0.2 }
+
+test "clima: casi siempre cubierto, con claros y llovizna, sin saltos" {
+    let before = weather_at(-0.001)
+    let covered: u32 = 0
+    let clear: u32 = 0
+    let raining: u32 = 0
+    for i in 0u32..1000 {
+        let w = weather_at(i.to_f64() / 1000.0)
+        for v in [w.clouds, w.rain, w.wetness, w.wind] { assert v >= 0.0 && v <= 1.0 }
+        // Un milésimo de día son 86 segundos del juego.
+        assert (w.clouds - before.clouds).abs() < 0.04 && (w.rain - before.rain).abs() < 0.05
+        assert (w.wetness - before.wetness).abs() < 0.05 && (w.wind - before.wind).abs() < 0.03
+        if w.clouds > 0.75 { covered += 1 }
+        if w.clouds < 0.6 { clear += 1 }
+        if w.rain > 0.05 {
+            raining += 1
+            assert w.clouds > 0.7
+        }
+        before = w
+    }
+    assert covered > 550 && clear > 120 && clear < 300 && raining > 80 && raining < 250
+    for day in [0.1f64, 0.375, 0.7] {
+        let a = weather_at(day)
+        let b = weather_at(day + 3.0)
+        assert (a.clouds - b.clouds).abs() < 1e-9 && (a.rain - b.rain).abs() < 1e-9 && (a.wetness - b.wetness).abs() < 1e-9
+    }
+    assert weather_at(std.f64.NAN) == weather_at(0.375)
+}
+
+test "clima de las 9 y suelo que tarda en secarse" {
+    let nine = weather_at(0.375)
+    assert nine.clouds > 0.8 && nine.clouds < 0.95 && nine.rain == 0.0
+    assert nine.wetness > 0.4 && nine.wetness < 0.8
+    // Una hora después de la lluvia fuerte sigue mojado; horas más tarde, bastante menos.
+    let after = weather_at(0.74)
+    assert after.rain == 0.0 && after.wetness > 0.8
+    assert weather_at(0.98).wetness < after.wetness * 0.75
+    assert weather_at(0.62).wetness < nine.wetness
+}
+
+test "cubierto: poco sol, mucho ambiente, cielo gris y exposición pareja" {
+    let nine = finished_sky(0.375, .None)
+    let bare = finished_sky(0.375, .Some(Weather {}))
+    assert grey_of(nine.light.key_color) < grey_of(bare.light.key_color) * 0.25
+    // Lo que llega al suelo con rumbo es menos que lo parejo, pero no desaparece.
+    let part = grey_of(nine.light.key_color) * nine.light.key_direction.y / grey_of(nine.light.sky)
+    assert part > 0.12 && part < 0.5
+    assert nine.light.key_direction.y > bare.light.key_direction.y
+    assert (nine.light.exposure - bare.light.exposure).abs() < 0.05
+    // La tabla (niebla y reflejos) es gris azulada en todos lados, y más clara en el horizonte.
+    for row in [26u64, 32, 40] {
+        let c = sample_row(nine, row)
+        assert c.z / c.x > 1.0 && c.z / c.x < 1.45
+    }
+    assert grey_of(sample_row(nine, 26)) > grey_of(sample_row(nine, 44))
+    assert horizon_color(nine, 0.0).z < bare.light.sky.z
+    // Más niebla que con el cielo limpio, y más todavía cuando llueve.
+    let wet = finished_sky(0.675, .None)
+    assert nine.light.fog_density > bare.light.fog_density && wet.light.fog_density > nine.light.fog_density
+}
+
+test "de noche con nubes: más oscuro, pero se ve" {
+    let overcast_night = finished_sky(0.0, .Some(Weather { clouds: 0.95 }))
+    let clear_night = finished_sky(0.0, .Some(Weather {}))
+    assert grey_of(overcast_night.light.key_color) < grey_of(clear_night.light.key_color) * 0.6
+    assert grey_of(sample_row(overcast_night, 40)) < grey_of(sample_row(clear_night, 40))
+    assert grey_of(overcast_night.light.sky) > grey_of(clear_night.light.sky) * 0.8
+    assert overcast_night.light.exposure == clear_night.light.exposure || overcast_night.light.exposure > 3.0
+}
+
+/// Las luces de esa hora con las dos únicas filas de la tabla que miran.
+priv fn quick_light(day: f64, weather: Option<Weather>) -> amon.gfx.Lighting {
+    let s = bare_sky()
+    s.set_day(day)
+    if weather is .Some(w) { s.weather = w }
+    start_table(mut s)
+    for row in [32u64, 40] {
+        s.row = row
+        compute_row(mut s)
+    }
+    derive_light(mut s)
+    s.light
+}
+
+/// Lo que ve el ojo: ambiente por exposición.
+priv fn seen_light(l: amon.gfx.Lighting) -> f64 { grey_of(l.sky) * l.exposure }
+
+test "la luz no salta de una hora a la otra, y cubierto amanece de corrido" {
+    // Al amanecer y al atardecer, que es cuando más cambia: de a un milésimo de día (menos de 2 segundos reales).
+    let largest: f64 = 0.0
+    for start in [0.19f64, 0.7] {
+        let before = seen_light(quick_light(start, .None))
+        for i in 1u32..=110 {
+            let now = seen_light(quick_light(start + i.to_f64() * 0.001, .None))
+            largest = largest.maximum((now - before).abs() / (0.3 + before))
+            before = now
+        }
+    }
+    assert largest < 0.08
+    let last: f64 = 0.0
+    for i in 0u32..16 {
+        let now = seen_light(quick_light(0.215 + i.to_f64() * 0.01, .Some(Weather { clouds: 0.95 })))
+        assert now > last * 0.98
+        last = now
+    }
+}
+
+test "los shaders del cielo y de la lluvia se arman, y la baja no lleva lluvia" {
+    for quality in [Quality.LOW, Quality.HIGH] {
+        let s = try amon.gfx.material_source(dome_material(quality), 0, false)
+        assert s is .Ok(source) && source.fragment.contains("#define LOW_SKY") == (quality == Quality.LOW)
+    }
+    let rain = try amon.gfx.material_source(rain_material(), 0, false)
+    assert rain is .Ok(source) && source.vertex.contains("viewportHeight")
+    assert drops_of(Quality.LOW) == 0 && drops_of(Quality.MEDIUM) < drops_of(Quality.HIGH)
+    let places = drop_places(500)
+    let sum: f64 = 0.0
+    for v in places {
+        assert v >= 0.0 && v <= 1.0
+        sum += v.to_f64()
+    }
+    assert places.len() == 2000 && (sum / 2000.0 - 0.5).abs() < 0.03
+    assert in_box(-1.0) == RAIN_BOX - 1.0 && in_box(RAIN_BOX * 3.0 + 2.0) == 2.0
+    let drizzle = rain_velocity(0.0, 0.0)
+    assert drizzle.x == 0.0 && drizzle.y == -DRIZZLE_FALL && rain_velocity(1.0, 1.0).y == -RAIN_FALL
+    let w = Rain {}
+    w.set_covered(3.0)
+    w.set_covered(std.f64.NAN)
+    assert w.covered == 1.0
+}
+
+test "cascadas por calidad y su ritmo" {
+    assert cascades_of(Quality.LOW).len() == 2 && cascades_of(Quality.ULTRA).len() == 4 && cascades_of(Quality.MEDIUM)[1].half == 48.0
+    let drawn: [u32; 3] = [0; 3]
+    for f in 9u32..25 { for i in 0u64..3 { if cascade_due(f, i) { drawn[i] += 1 } } }
+    assert drawn == [16, 8, 4]
+    assert cascade_due(3, 2) && cascade_due(9, 2) && !cascade_due(10, 2) && cascade_due(13, 2)
+}
+
+test "formas simples iguales a las de Three.js" {
+    provide { std.sys.Host } {
+        let seen: u64 = 0
+        for one in amon.golden.cases(golden_file(), "simple_part") {
+            let c = one.clone()
+            let kind = c.u8()
+            let detail = c.u32()
+            let parts = simple_parts(kind, detail)
+            let i = c.int().to_u64()
+            let g = parts[i].shape.clone()
+            let order = g.index.clone()
+            if order.len() == 0 { for k in 0..g.position.len() / 3 { order.push(k.to_u32()) } }
+            for (data, size) in [(g.position.clone(), 3u64), (g.normal.clone(), 3), (g.color.clone(), 4)] {
+                if c.none() {
+                    assert data.len() == 0
+                    continue
+                }
+                let want = golden_floats(c.bytes())
+                assert want.len() == order.len() * size
+                for k in 0..want.len() { expect_near("forma $kind $detail $i $size $k", data[order[k / size].to_u64() * size + k % size].to_f64(), want[k].to_f64(), 1e-6) }
+            }
+            expect_vec("color $kind", amon.gfx.color(parts[i].color), mut c, 1e-9)
+            expect_near("rugosidad", parts[i].roughness, c.f64(), 0.0)
+            seen += 1
+        }
+        assert seen == 42
+    }
+}
+
+test "matrices de los objetos" {
+    provide { std.sys.Host } {
+        let text = golden_file()
+        let w = amon.worldgen.create_world(amon.worldgen.WorldParams { seed: 7, size: 2048 })
+        let leaning: u64 = 0
+        for one in amon.golden.cases(text, "prop_matrices") {
+            let c = one.clone()
+            let s = amon.worldgen.generate_sector(w, c.u32(), c.u32())
+            let got = prop_matrices(2048, s)
+            let want = golden_floats(c.bytes())
+            assert got.len() == want.len()
+            for i in 0..got.len() { expect_near("matriz ${one.line} $i", got[i].to_f64(), want[i].to_f64(), 3e-7) }
+            for k in s.props.kind { if k >= 4 && k <= 9 { leaning += 1 } }
+        }
+        assert leaning > 0
+    }
+}

@@ -1,0 +1,260 @@
+/// Tabla de piezas: medidas, encastres, costo y vida por nivel. Un objeto que se coloca (caja, horno, mesa)
+/// también es una pieza. Espejo de `shared/src/game/pieces.ts`.
+///
+/// `pos` de una pieza es el origen de su modelo: en el cimiento, el centro de la base del marco (el piso
+/// queda `FLOOR_HEIGHT` más arriba); en lo vertical y los colocables, el centro de la base; en el piso, el
+/// centro de la cara de arriba; en los triángulos, el centro del lado 0, con el cuerpo hacia `+z`; en la
+/// puerta, la bisagra.
+namespace amon.game
+
+pub const FLOOR_THICKNESS: f64 = 0.2
+/// Huecos, centrados en el ancho; `sill` es la altura del antepecho.
+pub const DOOR_WIDTH: f64 = 1.1
+pub const DOOR_HEIGHT: f64 = 2.2
+pub const WINDOW_WIDTH: f64 = 1.2
+pub const WINDOW_HEIGHT: f64 = 1.1
+pub const WINDOW_SILL: f64 = 1.1
+pub const DOOR_THICKNESS: f64 = 0.08
+
+/// Los niveles, del más débil al más fuerte. El número de `Tier` no sirve para comparar.
+pub const TIER_ORDER: [u8; 4] = [amon.protocol.Tier.TWIG, amon.protocol.Tier.WOOD, amon.protocol.Tier.STONE, amon.protocol.Tier.METAL]
+
+/// Lugar en `TIER_ORDER`; 255 si el nivel no existe.
+pub fn tier_rank(tier: u8) -> u8 {
+    match tier {
+        amon.protocol.Tier.TWIG => 0
+        amon.protocol.Tier.WOOD => 1
+        amon.protocol.Tier.STONE => 2
+        amon.protocol.Tier.METAL => 3
+        _ => 255
+    }
+}
+
+const HALF: f64 = 1.5
+
+/// Caja apoyada en `pos`, con las medidas enteras.
+priv fn standing(group: PieceGroup, width: f64, height: f64, depth: f64) -> PieceDef {
+    PieceDef { group, hx: width / 2.0, hy: height / 2.0, hz: depth / 2.0, center_y: height / 2.0 }
+}
+
+const WALL_DEF: PieceDef = standing(.Structure, PIECE_SIZE, WALL_HEIGHT, WALL_THICKNESS)
+const FLOOR_DEF: PieceDef = PieceDef { center_y: -FLOOR_THICKNESS / 2.0, ..standing(.Structure, PIECE_SIZE, FLOOR_THICKNESS, PIECE_SIZE) }
+const FOUNDATION_DEF: PieceDef = PieceDef {
+    hy: (FLOOR_HEIGHT + PILE_DEPTH) / 2.0, center_y: (FLOOR_HEIGHT - PILE_DEPTH) / 2.0, on_terrain: true, ..FLOOR_DEF
+}
+
+/// Un número que no existe da una pieza del mundo sin medidas: no se construye, no se paga y no se rompe.
+pub fn piece_def(piece: u8) -> PieceDef {
+    match piece {
+        amon.protocol.PieceKind.FOUNDATION => FOUNDATION_DEF
+        amon.protocol.PieceKind.FOUNDATION_TRI => PieceDef { hz: TRI_DEPTH / 2.0, center_z: TRI_DEPTH / 2.0, ..FOUNDATION_DEF }
+        amon.protocol.PieceKind.WALL | amon.protocol.PieceKind.DOOR_FRAME | amon.protocol.PieceKind.WINDOW_FRAME => WALL_DEF
+        amon.protocol.PieceKind.HALF_WALL => standing(.Structure, PIECE_SIZE, WALL_HEIGHT / 2.0, WALL_THICKNESS)
+        amon.protocol.PieceKind.FLOOR => FLOOR_DEF
+        amon.protocol.PieceKind.FLOOR_TRI => PieceDef { hz: TRI_DEPTH / 2.0, center_z: TRI_DEPTH / 2.0, ..FLOOR_DEF }
+        amon.protocol.PieceKind.ROOF => standing(.Structure, PIECE_SIZE, ROOF_RISE, PIECE_SIZE)
+        amon.protocol.PieceKind.STAIRS => standing(.Structure, PIECE_SIZE, WALL_HEIGHT, PIECE_SIZE)
+        amon.protocol.PieceKind.DOOR => PieceDef { center_x: DOOR_WIDTH / 2.0, ..standing(.Structure, DOOR_WIDTH, DOOR_HEIGHT, DOOR_THICKNESS) }
+
+        amon.protocol.PieceKind.SMALL_BOX => standing(.Placeable, 0.9, 0.5, 0.5)
+        amon.protocol.PieceKind.LARGE_BOX => standing(.Placeable, 1.7, 0.8, 0.8)
+        amon.protocol.PieceKind.SLEEPING_BAG => standing(.Placeable, 0.8, 0.15, 2.0)
+        amon.protocol.PieceKind.TOOL_CUPBOARD => standing(.Placeable, 1.0, 2.0, 0.5)
+        amon.protocol.PieceKind.CAMPFIRE => standing(.Placeable, 0.9, 0.35, 0.9)
+        amon.protocol.PieceKind.FURNACE => standing(.Placeable, 1.1, 1.5, 1.1)
+        amon.protocol.PieceKind.WORKBENCH1 | amon.protocol.PieceKind.WORKBENCH2 | amon.protocol.PieceKind.WORKBENCH3 => standing(.Placeable, 2.0, 1.0, 0.9)
+        amon.protocol.PieceKind.LANTERN => standing(.Placeable, 0.2, 0.35, 0.2)
+        amon.protocol.PieceKind.HOMEMADE_BOMB => standing(.Placeable, 0.3, 0.2, 0.2)
+        amon.protocol.PieceKind.EXPLOSIVE_CHARGE => standing(.Placeable, 0.35, 0.25, 0.15)
+
+        amon.protocol.PieceKind.RECYCLER => standing(.World, 1.6, 1.6, 1.0)
+        amon.protocol.PieceKind.SCRAP_CRATE => standing(.World, 1.0, 0.6, 0.6)
+        _ => standing(.World, 0.0, 0.0, 0.0)
+    }
+}
+
+/// Las piezas paradas: van en los bordes y unas arriba de otras. Miden de ancho un lado entero.
+pub fn is_vertical(piece: u8) -> bool {
+    piece == amon.protocol.PieceKind.WALL || piece == amon.protocol.PieceKind.HALF_WALL || piece == amon.protocol.PieceKind.DOOR_FRAME || piece == amon.protocol.PieceKind.WINDOW_FRAME
+}
+priv fn is_tri(piece: u8) -> bool { piece == amon.protocol.PieceKind.FOUNDATION_TRI || piece == amon.protocol.PieceKind.FLOOR_TRI }
+priv fn is_floor(piece: u8) -> bool { piece == amon.protocol.PieceKind.FLOOR || piece == amon.protocol.PieceKind.FLOOR_TRI }
+priv fn is_foundation(piece: u8) -> bool { piece == amon.protocol.PieceKind.FOUNDATION || piece == amon.protocol.PieceKind.FOUNDATION_TRI }
+
+/// Lado de una pieza plana: su punto medio y el giro con el que el -z local queda mirando para afuera.
+@derive(Copy, Eq)
+pub struct Edge { pub x: f64, pub z: f64, pub yaw: f64 }
+
+/// 0 = adelante (-z local) y sigue girando hacia la izquierda, como el yaw.
+pub const SQUARE_EDGES: [Edge; 4] = [
+    Edge { x: 0.0, z: -HALF, yaw: 0.0 },
+    Edge { x: -HALF, z: 0.0, yaw: std.f64.PI / 2.0 },
+    Edge { x: 0.0, z: HALF, yaw: std.f64.PI },
+    Edge { x: HALF, z: 0.0, yaw: std.f64.PI * 1.5 },
+]
+pub const TRI_EDGES: [Edge; 3] = [
+    Edge { x: 0.0, z: 0.0, yaw: 0.0 },
+    Edge { x: -HALF / 2.0, z: TRI_DEPTH / 2.0, yaw: (std.f64.PI * 2.0) / 3.0 },
+    Edge { x: HALF / 2.0, z: TRI_DEPTH / 2.0, yaw: (std.f64.PI * 4.0) / 3.0 },
+]
+
+/// Cuántos números de encastre tiene una pieza (alguno puede no recibir nada).
+pub fn socket_count(piece: u8) -> u8 {
+    match piece {
+        amon.protocol.PieceKind.FOUNDATION | amon.protocol.PieceKind.FLOOR => 8
+        amon.protocol.PieceKind.FOUNDATION_TRI | amon.protocol.PieceKind.FLOOR_TRI => 3
+        amon.protocol.PieceKind.WALL | amon.protocol.PieceKind.HALF_WALL | amon.protocol.PieceKind.WINDOW_FRAME => 6
+        amon.protocol.PieceKind.DOOR_FRAME => 7
+        _ => 0
+    }
+}
+
+priv fn local(x: f64, y: f64, z: f64, yaw: f64) -> Option<Transform> { .Some(Transform { x, y, z, yaw }) }
+
+/// Dónde queda `piece` en un encastre de `host`, respecto de `host`. `.None` = ahí no va.
+pub fn socket_local(host: u8, socket: u8, piece: u8) -> Option<Transform> {
+    if socket >= socket_count(host) { return .None }
+    if is_vertical(host) { return upright(host, socket, piece) }
+    // Pieza plana: 0 a 3 (o 2) = los lados; 4 a 7 = la escalera subiendo hacia cada uno.
+    let base = is_foundation(host)
+    let top = if base { FLOOR_HEIGHT } else { 0.0 }
+    if socket >= 4 { return if piece == amon.protocol.PieceKind.STAIRS { local(0.0, top, 0.0, SQUARE_EDGES[socket - 4].yaw) } else { .None } }
+    let tri = is_tri(host)
+    let edge = if tri { TRI_EDGES[socket] } else { SQUARE_EDGES[socket] }
+    if is_vertical(piece) { return local(edge.x, top, edge.z, edge.yaw) }
+    if piece == (if base { amon.protocol.PieceKind.FOUNDATION } else { amon.protocol.PieceKind.FLOOR }) {
+        // Entre cuadrados no se gira: toda la planta queda con el mismo frente.
+        let yaw = if tri { edge.yaw } else { 0.0 }
+        return local(edge.x - edge.yaw.sin() * HALF, 0.0, edge.z - edge.yaw.cos() * HALF, yaw)
+    }
+    if piece == (if base { amon.protocol.PieceKind.FOUNDATION_TRI } else { amon.protocol.PieceKind.FLOOR_TRI }) { return local(edge.x, 0.0, edge.z, edge.yaw + std.f64.PI) }
+    .None
+}
+
+/// Borde de arriba: 4 = lo que sigue para arriba y lo que va hacia atrás (+z); 5 = lo que va hacia adelante.
+/// 6 = la puerta en su marco.
+priv fn upright(host: u8, socket: u8, piece: u8) -> Option<Transform> {
+    let height = if host == amon.protocol.PieceKind.HALF_WALL { WALL_HEIGHT / 2.0 } else { WALL_HEIGHT }
+    if socket == 4 {
+        if is_vertical(piece) { return local(0.0, height, 0.0, 0.0) }
+        return match piece {
+            amon.protocol.PieceKind.FLOOR => local(0.0, height, HALF, 0.0)
+            amon.protocol.PieceKind.FLOOR_TRI => local(0.0, height, 0.0, 0.0)
+            // El lado bajo del techo queda en el borde y sube alejándose.
+            amon.protocol.PieceKind.ROOF => local(0.0, height, HALF, std.f64.PI)
+            _ => .None
+        }
+    }
+    if socket == 5 {
+        return match piece {
+            amon.protocol.PieceKind.FLOOR => local(0.0, height, -HALF, 0.0)
+            amon.protocol.PieceKind.FLOOR_TRI => local(0.0, height, 0.0, std.f64.PI)
+            amon.protocol.PieceKind.ROOF => local(0.0, height, -HALF, 0.0)
+            _ => .None
+        }
+    }
+    if socket == 6 && piece == amon.protocol.PieceKind.DOOR { local(-DOOR_WIDTH / 2.0, 0.0, 0.0, 0.0) } else { .None }
+}
+
+/// Tamaño de una pieza de construcción comparada con un cimiento: de ahí sale el costo.
+priv fn cost_factor(piece: u8) -> f64 {
+    match piece {
+        amon.protocol.PieceKind.FOUNDATION_TRI | amon.protocol.PieceKind.HALF_WALL | amon.protocol.PieceKind.FLOOR => 0.5
+        amon.protocol.PieceKind.DOOR_FRAME | amon.protocol.PieceKind.WINDOW_FRAME => 0.8
+        amon.protocol.PieceKind.FLOOR_TRI => 0.25
+        _ => 1.0
+    }
+}
+
+/// Qué objeto pone una pieza colocable; 0 si no es colocable.
+pub fn item_of_piece(piece: u8) -> u8 {
+    match piece {
+        amon.protocol.PieceKind.SMALL_BOX => amon.protocol.ItemId.SMALL_BOX
+        amon.protocol.PieceKind.LARGE_BOX => amon.protocol.ItemId.LARGE_BOX
+        amon.protocol.PieceKind.SLEEPING_BAG => amon.protocol.ItemId.SLEEPING_BAG
+        amon.protocol.PieceKind.TOOL_CUPBOARD => amon.protocol.ItemId.TOOL_CUPBOARD
+        amon.protocol.PieceKind.CAMPFIRE => amon.protocol.ItemId.CAMPFIRE
+        amon.protocol.PieceKind.FURNACE => amon.protocol.ItemId.FURNACE
+        amon.protocol.PieceKind.WORKBENCH1 => amon.protocol.ItemId.WORKBENCH1
+        amon.protocol.PieceKind.WORKBENCH2 => amon.protocol.ItemId.WORKBENCH2
+        amon.protocol.PieceKind.WORKBENCH3 => amon.protocol.ItemId.WORKBENCH3
+        amon.protocol.PieceKind.LANTERN => amon.protocol.ItemId.LANTERN
+        amon.protocol.PieceKind.HOMEMADE_BOMB => amon.protocol.ItemId.HOMEMADE_BOMB
+        amon.protocol.PieceKind.EXPLOSIVE_CHARGE => amon.protocol.ItemId.EXPLOSIVE_CHARGE
+        _ => amon.protocol.ItemId.NONE
+    }
+}
+
+/// `piece_cost` sin lista: toda pieza cuesta un solo objeto.
+pub fn piece_price(piece: u8, tier: u8) -> Option<Cost> {
+    if !amon.protocol.PieceKind.known(piece) { return .None }
+    let def = piece_def(piece)
+    if def.group == .World { return .None }
+    if def.group == .Placeable { return if tier == amon.protocol.Tier.WOOD { .Some(Cost { item: item_of_piece(piece), count: 1 }) } else { .None } }
+    if piece == amon.protocol.PieceKind.DOOR {
+        return match tier {
+            amon.protocol.Tier.WOOD => .Some(Cost { item: amon.protocol.ItemId.WOOD, count: 60 })
+            amon.protocol.Tier.METAL => .Some(Cost { item: amon.protocol.ItemId.METAL, count: 80 })
+            _ => .None
+        }
+    }
+    let factor = cost_factor(piece)
+    match tier {
+        amon.protocol.Tier.TWIG => .Some(Cost { item: amon.protocol.ItemId.WOOD, count: (20.0 * factor).ceil().to_u32() })
+        amon.protocol.Tier.WOOD => .Some(Cost { item: amon.protocol.ItemId.WOOD, count: (120.0 * factor).ceil().to_u32() })
+        amon.protocol.Tier.STONE => .Some(Cost { item: amon.protocol.ItemId.STONE, count: (180.0 * factor).ceil().to_u32() })
+        amon.protocol.Tier.METAL => .Some(Cost { item: amon.protocol.ItemId.METAL, count: (120.0 * factor).ceil().to_u32() })
+        _ => .None
+    }
+}
+
+/// Nivel con el que se pone una pieza: ramas, salvo lo que no tiene ese nivel (la puerta y los objetos).
+pub fn build_tier_of(piece: u8) -> u8 { if piece_max_hp(piece, amon.protocol.Tier.TWIG) == 0 { amon.protocol.Tier.WOOD } else { amon.protocol.Tier.TWIG } }
+
+/// Vida de una pieza recién puesta. 0 si no tiene ese nivel.
+pub fn piece_max_hp(piece: u8, tier: u8) -> u32 {
+    if !amon.protocol.PieceKind.known(piece) { return 0 }
+    if piece == amon.protocol.PieceKind.DOOR { return match tier { amon.protocol.Tier.WOOD => 200, amon.protocol.Tier.METAL => 800, _ => 0 } }
+    let group = piece_def(piece).group
+    if group == .Structure {
+        return match tier { amon.protocol.Tier.TWIG => 10, amon.protocol.Tier.WOOD => 250, amon.protocol.Tier.STONE => 500, amon.protocol.Tier.METAL => 1000, _ => 0 }
+    }
+    if tier != amon.protocol.Tier.WOOD { return 0 }
+    match piece {
+        amon.protocol.PieceKind.SMALL_BOX => 150
+        amon.protocol.PieceKind.LARGE_BOX | amon.protocol.PieceKind.FURNACE => 300
+        amon.protocol.PieceKind.TOOL_CUPBOARD => 200
+        amon.protocol.PieceKind.WORKBENCH1 | amon.protocol.PieceKind.WORKBENCH2 | amon.protocol.PieceKind.WORKBENCH3 => 400
+        amon.protocol.PieceKind.LANTERN => 50
+        // Bolsa, fogata y explosivos: más que lo que se les puede pegar antes de que exploten.
+        // Las del mundo no se rompen: su vida es solo lo que viaja.
+        _ => if group == .World { 1000 } else { 100 }
+    }
+}
+
+/// Lo que cuesta; `.None` si no se construye en ese nivel.
+pub fn piece_cost(piece: u8, tier: u8) -> Option<Vec<Cost>> {
+    let .Some(price) = piece_price(piece, tier) else { return .None }
+    .Some([price])
+}
+
+/// ¿Se puede mejorar de un nivel a otro? Saltear niveles vale; se paga entero el nuevo (`pay_for`).
+pub fn can_upgrade(piece: u8, from: u8, to: u8) -> bool { piece_price(piece, to).is_some() && tier_rank(to) > tier_rank(from) }
+
+/// Lo que costó en materiales: en un objeto colocable, los de su receta.
+pub fn material_cost(piece: u8, tier: u8) -> Vec<Cost> {
+    let .Some(price) = piece_price(piece, tier) else { return [] }
+    if piece_def(piece).group != .Placeable { return [price] }
+    let .Some(recipe) = recipe_row(price.item) else { return [] }
+    recipe.cost_of(1)
+}
+
+/// Lo que cuesta dejarla entera: la mitad de lo que costó, por la parte de vida que le falta. Vacío si está entera.
+pub fn repair_cost(piece: u8, tier: u8, hp: u32) -> Vec<Cost> {
+    let max = piece_max_hp(piece, tier)
+    if hp >= max { return [] }
+    let missing = std.f64.min(1.0, 1.0 - hp.to_f64() / max.to_f64())
+    let out = material_cost(piece, tier)
+    for c in mut out { c.count = ((c.count.to_f64() / 2.0) * missing).ceil().to_u32() }
+    out
+}

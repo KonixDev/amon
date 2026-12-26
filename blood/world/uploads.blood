@@ -1,0 +1,78 @@
+/// Subidas a la GPU con presupuesto por cuadro. Cada subida viene partida en pasos; los da quien llama a `next`.
+namespace amon.world
+
+pub const UPLOAD_BUDGET_MS: f64 = 3.0
+/// Margen para no pasarse con el paso que está por empezar.
+const UPLOAD_RESERVE_MS: f64 = 0.6
+
+/// Datos que llegaron de un Worker (en `blob`) y esperan su turno.
+@derive(Copy)
+pub struct Upload {
+    pub job: Job
+    /// Sale primero el de menor prioridad.
+    pub priority: f64
+    pub steps: u32 = 1
+    pub blob: u32 = 0
+    /// Lado de la profundidad del mar.
+    pub side: u32 = 0
+    pub min: f64 = 0.0
+    pub max: f64 = 0.0
+    next: u32 = 0
+}
+
+@derive(Copy)
+pub struct UploadStep { pub item: Upload, pub step: u32 }
+
+pub struct Uploads {
+    priv queue: Vec<Upload> = []
+    priv ran: bool = false
+    pub last_ms: f64 = 0.0
+    pub peak_ms: f64 = 0.0
+}
+
+pub fn Uploads.add(mut u: Uploads, item: Upload) {
+    let at = u.queue.len()
+    u.queue.push(item)
+    // Lo empezado se termina: no se le cuela nadie.
+    while at > 0 && u.queue[at - 1].priority > item.priority && u.queue[at - 1].next == 0 {
+        u.queue[at] = u.queue[at - 1]
+        at -= 1
+    }
+    u.queue[at] = item
+}
+
+pub fn Uploads.size(u: Uploads) -> u64 { u.queue.len() }
+
+/// ¿Ese pedido ya llegó y está por subir?
+pub fn Uploads.has(u: Uploads, key: u64) -> bool {
+    for i in 0..u.queue.len() { if u.queue[i].job.key() == key { return true } }
+    false
+}
+
+/// Empieza un cuadro.
+pub fn Uploads.start(mut u: Uploads) { u.ran = false }
+
+/// El paso que toca, o `.None` si se acabó el presupuesto o no queda nada con prioridad menor que `below`. En cada cuadro
+/// avanza al menos uno, aunque la máquina sea lenta.
+pub fn Uploads.next(mut u: Uploads, elapsed: f64, budget: f64, below: f64) -> Option<UploadStep> {
+    if u.queue.len() == 0 || (u.queue[0].next == 0 && u.queue[0].priority >= below) { return .None }
+    if u.ran && elapsed > budget - UPLOAD_RESERVE_MS { return .None }
+    let item = u.queue[0]
+    let step = item.next
+    u.ran = true
+    if step + 1 < item.steps {
+        u.queue[0].next = step + 1
+    } else {
+        let last = u.queue.len() - 1
+        for i in 0..last { u.queue[i] = u.queue[i + 1] }
+        u.queue.truncate(last)
+    }
+    .Some(UploadStep { item, step })
+}
+
+pub fn Uploads.finish(mut u: Uploads, elapsed: f64) {
+    u.last_ms = elapsed
+    if elapsed > u.peak_ms { u.peak_ms = elapsed }
+}
+
+pub fn Uploads.reset_peak(mut u: Uploads) { u.peak_ms = 0.0 }
