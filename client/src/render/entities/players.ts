@@ -199,7 +199,7 @@ export class PlayerFigure {
   }
 
   private hold(item: ItemId): void {
-    if (item === this.item) return
+    if (item === this.item && item === this.shown) return
     if (item !== this.shown) this.grip.clear()
     this.shown = item
     const model = itemModel(this.models, item, true)

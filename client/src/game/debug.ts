@@ -1,5 +1,5 @@
 /** `window.__amon`: lo que leen las pruebas y las mediciones. Ver docs/CONTRATOS.md §8. */
-import type { ItemId, PieceKind, Side } from '@amon/shared/protocol'
+import type { ItemId, PieceKind, Side, Tier } from '@amon/shared/protocol'
 import type { GameSession, Marks } from './session.ts'
 
 export interface AmonTest {
@@ -22,6 +22,12 @@ export interface AmonTest {
   open(pieceId: number): void
   /** Puerta, farol, fogata, horno o reciclador. */
   toggle(pieceId: number): void
+  upgrade(pieceId: number, tier: Tier): void
+  repair(pieceId: number): void
+  demolish(pieceId: number): void
+  authorize(pieceId: number): void
+  lock(pieceId: number): void
+  unlock(pieceId: number): void
   transfer(fromSide: Side, from: number, toSide: Side, to: number, count: number): void
   /** Pone lo que muestra la vista previa. */
   place(): void
@@ -79,6 +85,12 @@ export function exposeForTests(scripted: boolean): (session: GameSession | null)
       learn: (item) => { current?.learn(item) },
       open: (pieceId) => { current?.open(pieceId) },
       toggle: (pieceId) => { current?.toggle(pieceId) },
+      upgrade: (pieceId, tier) => { current?.upgrade(pieceId, tier) },
+      repair: (pieceId) => { current?.repair(pieceId) },
+      demolish: (pieceId) => { current?.demolish(pieceId) },
+      authorize: (pieceId) => { current?.authorize(pieceId) },
+      lock: (pieceId) => { current?.lock(pieceId) },
+      unlock: (pieceId) => { current?.unlock(pieceId) },
       transfer: (fromSide, from, toSide, to, count) => { current?.transfer(fromSide, from, toSide, to, count) },
       place: () => { current?.place() },
       drop: (slot, count) => { current?.drop(slot, count) },

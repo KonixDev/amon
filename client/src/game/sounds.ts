@@ -1,6 +1,7 @@
 /** Sonidos provisorios hechos por código, ubicados en el espacio. */
 export type SoundName =
-  | 'step' | 'swing' | 'pistol' | 'shotgun' | 'rifle' | 'bow' | 'dirt' | 'wood' | 'stone' | 'metal' | 'flesh' | 'build' | 'empty' | 'reload' | 'hurt' | 'hit' | 'pickup'
+  | 'step' | 'swing' | 'pistol' | 'shotgun' | 'rifle' | 'bow' | 'dirt' | 'wood' | 'stone' | 'metal' | 'flesh' | 'explosion' | 'beep'
+  | 'build' | 'empty' | 'reload' | 'hurt' | 'hit' | 'pickup'
 
 /** Ruido filtrado + tono que cae: con eso alcanza para distinguir cada cosa. */
 interface Recipe {
@@ -11,6 +12,8 @@ interface Recipe {
   tail?: number
   /** Metros a los que empieza a bajar. */
   near: number
+  /** Alcance máximo en metros (opcional; por defecto `MAX_DISTANCE`). */
+  maxDistance?: number
 }
 const RECIPES: Record<SoundName, Recipe> = {
   step: { gain: 0.16, noise: { type: 'lowpass', from: 900, to: 260, q: 0.6, seconds: 0.09 }, near: 1.5 },
@@ -24,6 +27,15 @@ const RECIPES: Record<SoundName, Recipe> = {
   stone: { gain: 0.5, noise: { type: 'bandpass', from: 3200, to: 1500, q: 2.2, seconds: 0.07 }, tone: { type: 'square', from: 900, to: 500, seconds: 0.03, gain: 0.25 }, near: 4 },
   metal: { gain: 0.45, noise: { type: 'highpass', from: 3500, to: 2600, q: 1, seconds: 0.06 }, tone: { type: 'sine', from: 1850, to: 1700, seconds: 0.35, gain: 0.5 }, near: 5 },
   flesh: { gain: 0.5, noise: { type: 'lowpass', from: 600, to: 180, q: 1, seconds: 0.1 }, tone: { type: 'sine', from: 120, to: 60, seconds: 0.09, gain: 0.8 }, near: 3 },
+  explosion: {
+    gain: 1.25,
+    noise: { type: 'lowpass', from: 1100, to: 90, q: 0.5, seconds: 0.95 },
+    tone: { type: 'triangle', from: 115, to: 26, seconds: 0.65, gain: 1.1 },
+    tail: 2.2,
+    near: 36,
+    maxDistance: 420,
+  },
+  beep: { gain: 0.22, tone: { type: 'sine', from: 2400, to: 2350, seconds: 0.045, gain: 0.9 }, near: 4 },
   build: { gain: 0.65, noise: { type: 'bandpass', from: 800, to: 300, q: 1, seconds: 0.12 }, tone: { type: 'triangle', from: 170, to: 80, seconds: 0.18, gain: 0.9 }, near: 5 },
   empty: { gain: 0.25, noise: { type: 'highpass', from: 2600, to: 2600, q: 1, seconds: 0.025 }, near: 2 },
   reload: { gain: 0.3, noise: { type: 'bandpass', from: 2400, to: 1500, q: 2, seconds: 0.05 }, near: 2 },
@@ -83,9 +95,9 @@ export class Sounds {
   play(name: SoundName, at?: { x: number; y: number; z: number }, volume = 1): void {
     const { ctx, out, noise } = this
     if (!ctx || !out || !noise || ctx.state !== 'running' || this.voices >= MAX_VOICES) return
-    const distance = at ? Math.hypot(at.x - this.x, at.y - this.y, at.z - this.z) : 0
-    if (distance > MAX_DISTANCE) return
     const recipe = RECIPES[name]
+    const distance = at ? Math.hypot(at.x - this.x, at.y - this.y, at.z - this.z) : 0
+    if (distance > (recipe.maxDistance ?? MAX_DISTANCE)) return
     // El sonido viaja a 343 m/s: de lejos el tiro se escucha después.
     const start = ctx.currentTime + distance / 343
     const pitch = 0.92 + Math.random() * 0.16

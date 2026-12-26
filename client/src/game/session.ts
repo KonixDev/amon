@@ -1,14 +1,14 @@
 /** Una partida: une red, predicción, dibujo, sonido e interfaz. */
-import { INTERP_DELAY_MS } from '@amon/shared/config'
+import { INTERP_DELAY_MS, RADIUS_BUILDINGS } from '@amon/shared/config'
 import {
-  INTERACT_RANGE, PLACES, applySpread, createFireState, createInventory, healOf, isFirearm, rangedOf, selectSlot, startReload, tickFire,
+  BUILD_RANGE, EXPLOSIVES, INTERACT_RANGE, PIECES, PLACES, applySpread, createFireState, createInventory, healOf, isFirearm, pieceMaxHp, rangedOf, selectSlot, startReload, tickFire,
   tryFire, trySwing, weaponOf,
 } from '@amon/shared/game'
 import type { FireResult, FireState, Occupant, PlacementContext } from '@amon/shared/game'
 import {
-  ActionCode, ActionKind, Button, EntityKind, HitZone, ImpactKind, ItemId, PieceKind, PlayerFlag, Side, UseAction,
+  ActionCode, ActionKind, Button, ClaimState, EntityKind, HitZone, ImpactKind, ItemId, PieceKind, PlayerFlag, Side, UseAction,
 } from '@amon/shared/protocol'
-import type { ServerMessage } from '@amon/shared/protocol'
+import type { BuildPiece, ServerMessage, Tier } from '@amon/shared/protocol'
 import { eyeHeight } from '@amon/shared/sim'
 import { Connection } from '../net/connection.ts'
 import type { Credentials, Welcome } from '../net/connection.ts'
@@ -17,12 +17,16 @@ import { createRenderer } from '../render/api.ts'
 import type { GameRenderer, Quality, RenderStats } from '../render/api.ts'
 import { createEntities } from '../render/entities/api.ts'
 import type { GameEntities } from '../render/entities/api.ts'
+import { TEXTOS } from '../textos.ts'
 import { Controls, lock as lockCanvas } from './controls.ts'
 import type { Action } from './controls.ts'
 import { nearbyWorkbench } from './crafting.ts'
+import { FuseTracker } from './fuses.ts'
+import { actionNotice, upkeepRemainingSec } from './hammer.ts'
+import type { ClaimInfo } from './hammer.ts'
 import { PoseBuffer, createPose } from './interpolation.ts'
 import type { Pose } from './interpolation.ts'
-import { PICK_UP_MS, USE_OF, lookedPiece, sameTarget, targetOf } from './look.ts'
+import { LOCK_MENU_MS, PICK_UP_MS, USE_OF, lookedPiece, sameTarget, targetOf } from './look.ts'
 import type { Target } from './look.ts'
 import { PLAN_PIECES, previewObject, previewPlacement } from './placement.ts'
 import type { Aim, Preview } from './placement.ts'
@@ -31,8 +35,8 @@ import { Projectiles } from './projectiles.ts'
 import { Sounds } from './sounds.ts'
 import type { SoundName } from './sounds.ts'
 import { Stash, dropProblem } from './stash.ts'
-import { busyAfterHurt } from './state.ts'
-import type { CodePad, UiStore } from './state.ts'
+import { Store, busyAfterHurt } from './state.ts'
+import type { CodePad, UiState, UiStore } from './state.ts'
 import { ClientWorld } from './world.ts'
 
 const FOV = 75
@@ -47,7 +51,17 @@ const STALE_MS = 1500
 const WORKBENCH_MS = 250
 const IMPACT_SOUND: Record<ImpactKind, SoundName> = {
   [ImpactKind.Dirt]: 'dirt', [ImpactKind.Wood]: 'wood', [ImpactKind.Stone]: 'stone', [ImpactKind.Metal]: 'metal',
-  [ImpactKind.Flesh]: 'flesh', [ImpactKind.Explosion]: 'shotgun',
+  [ImpactKind.Flesh]: 'flesh', [ImpactKind.Explosion]: 'explosion',
+}
+/** Metros hasta donde se siente la sacudida de una explosión. */
+const EXPLOSION_SHAKE_RANGE = 40
+/** Margen dentro de `RADIUS_BUILDINGS` para no confundir un explosivo que entra por cercanía con uno recién puesto. */
+const FRESH_EDGE_MARGIN = 32
+/** Ventana tras reconectar o reaparecer en la que `BuildAdd` trae piezas que ya existían. */
+const SCENERY_SYNC_MS = 1000
+
+function prefersReducedMotion(): boolean {
+  return typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
 /** Los perdigones pegan todos juntos: suena uno. */
@@ -70,6 +84,9 @@ export class GameSession {
   readonly world = new ClientWorld(() => this.renderer)
   readonly predictor = new Predictor()
   readonly stash = new Stash((message) => this.connection.send(message))
+  /** Zona reclamada y mantenimiento: va aparte de `UiState` para que el reloj no redibuje todo el HUD. */
+  readonly claim = new Store<ClaimInfo>({ state: ClaimState.None, upkeepSec: 0, at: 0 })
+  private readonly fuses = new FuseTracker()
   playerId = 0
   lastDeath: Extract<ServerMessage, { type: 'Death' }> | null = null
   private readonly connection: Connection
@@ -102,8 +119,9 @@ export class GameSession {
   private turn = 0
   private preview: Preview | null = null
   private builtAt = -Infinity
-  /** Pieza que se está por levantar, desde cuándo se mantiene la E. */
-  private lift: { id: number; at: number } | null = null
+  private scenerySyncUntil = 0
+  /** Pieza sobre la que se está manteniendo la E (levantar o abrir opciones de cerradura). */
+  private lift: { id: number; at: number; mode: 'pickUp' | 'lock' } | null = null
   private workbenchAt = -Infinity
   private readonly heard = new Map<SoundName, number>()
   private lastYaw = 0
@@ -133,7 +151,7 @@ export class GameSession {
 
   private end(error: NonNullable<UiStore['value']['error']>): void {
     this.dispose()
-    this.ui.set({ screen: 'entry', error, retry: 0, locked: false, panel: 'none', code: null, target: null, lifting: false, death: null })
+    this.ui.set({ screen: 'entry', error, retry: 0, locked: false, panel: 'none', code: null, target: null, lifting: false, hammerTarget: null, menuPiece: null, death: null })
     this.onEnd()
   }
 
@@ -163,13 +181,18 @@ export class GameSession {
     this.bags.clear()
     this.world.clearPieces()
     this.stash.reset()
+    this.claim.set({ state: ClaimState.None, upkeepSec: 0, at: 0 })
+    this.fuses.clear()
     this.lift = null
     this.projectiles?.clear()
     this.entities?.clear()
     // El servidor vuelve a mandar lo talado; lo que creció mientras tanto no, así que arranca entero.
     for (const id of this.resources.keys()) this.renderer?.setResource(id, 255)
     this.resources.clear()
-    this.ui.set({ retry: 0, death: null })
+    this.scenerySyncUntil = performance.now() + SCENERY_SYNC_MS
+    const { panel } = this.ui.value
+    if (panel === 'hammer' || panel === 'lock' || panel === 'code') this.closePanel()
+    this.ui.set({ retry: 0, death: null, target: null, lifting: false, hammerTarget: null, menuPiece: null, code: null })
     this.renderer?.setDayTime(m.dayTime)
     if (this.params) {
       if (this.params.seed === m.seed && this.params.size === m.size) return
@@ -262,24 +285,37 @@ export class GameSession {
         if (this.bags.delete(m.id)) this.entities?.removeBag(m.id)
         this.projectiles?.leave(m.id, now)
         return
-      case 'BuildAdd':
+      case 'BuildAdd': {
+        const batchOfOne = m.pieces.length === 1 && this.running && now >= this.scenerySyncUntil
+        const { x, z } = this.predictor.state
         for (const p of m.pieces) {
           this.world.addPiece(p)
           this.entities?.setPiece(p.id, p.piece, p.pos.x, p.pos.y, p.pos.z, p.yaw, p.tier, p.state)
-          // De a una es alguien construyendo; de a muchas, lo que ya estaba.
-          if (m.pieces.length === 1 && this.running) this.sounds.play('build', p.pos)
+          const fresh = batchOfOne && Math.hypot(p.pos.x - x, p.pos.z - z) < RADIUS_BUILDINGS - FRESH_EDGE_MARGIN
+          if (EXPLOSIVES[p.piece]) this.fuses.add(p.id, p.piece, p.pos, p.yaw, now, fresh)
+          // De a una y dentro del radio es alguien construyendo; en lote o en el borde, algo que ya estaba.
+          if (fresh) this.sounds.play('build', p.pos)
         }
         return
+      }
       case 'BuildUpdate': {
         const piece = this.world.piece(m.id)
         if (!piece) return
-        this.world.addPiece({ ...piece, hp: m.hp, tier: m.tier, state: m.state })
+        const updated: BuildPiece = { ...piece, hp: m.hp, tier: m.tier, state: m.state }
+        this.world.addPiece(updated)
         this.entities?.setPiece(piece.id, piece.piece, piece.pos.x, piece.pos.y, piece.pos.z, piece.yaw, m.tier, m.state)
+        const { hammerTarget, menuPiece } = this.ui.value
+        if (hammerTarget?.id === m.id) this.ui.set({ hammerTarget: updated })
+        if (menuPiece?.id === m.id) this.ui.set({ menuPiece: updated })
         return
       }
       case 'BuildRemove': {
         this.world.removePiece(m.id)
         this.entities?.removePiece(m.id)
+        this.fuses.remove(m.id)
+        const { hammerTarget, menuPiece, panel } = this.ui.value
+        if (hammerTarget?.id === m.id) this.ui.set({ hammerTarget: null })
+        if (menuPiece?.id === m.id && (panel === 'hammer' || panel === 'lock')) this.closePanel()
         return
       }
       case 'ResourceState':
@@ -306,7 +342,17 @@ export class GameSession {
       }
       case 'ImpactFx':
         this.entities?.impact(m.kind, m.pos.x, m.pos.y, m.pos.z)
-        this.playHit(IMPACT_SOUND[m.kind], now, m.pos)
+        if (m.kind === ImpactKind.Explosion) {
+          this.sounds.play('explosion', m.pos)
+          if (!prefersReducedMotion()) {
+            const { x, y, z } = this.predictor.state
+            const dist = Math.hypot(m.pos.x - x, m.pos.y - y, m.pos.z - z)
+            if (dist < EXPLOSION_SHAKE_RANGE) {
+              const force = Math.pow(1 - dist / EXPLOSION_SHAKE_RANGE, 1.5) * 1.4
+              this.shake = Math.min(this.shake + force, 1.6)
+            }
+          }
+        } else this.playHit(IMPACT_SOUND[m.kind], now, m.pos)
         return
       case 'HitConfirm':
         this.ui.set({ hit: { key: this.keys++, until: now + 350, killed: m.killed, head: m.zone === HitZone.Head } })
@@ -320,7 +366,12 @@ export class GameSession {
         return
       case 'Death':
         this.lastDeath = m
-        this.die({ killer: m.killerId === 0 || m.killerId === this.playerId ? '' : m.killerName, item: m.item, distance: m.distance })
+        this.die({
+          killer: m.killerId === 0 || m.killerId === this.playerId ? '' : m.killerName,
+          item: m.item,
+          distance: m.distance,
+          self: m.killerId !== 0 && m.killerId === this.playerId,
+        })
         return
       case 'KillFeed':
         this.ui.set({ feed: [...this.ui.value.feed, { ...m, key: this.keys++, until: now + 8000 }].slice(-5) })
@@ -341,6 +392,9 @@ export class GameSession {
       case 'DayTime':
         this.renderer?.setDayTime(m.dayTime)
         return
+      case 'Claim':
+        this.claim.set({ state: m.state, upkeepSec: m.upkeepSec, at: now })
+        return
       case 'Container': case 'ContainerClosed': case 'CraftQueue': case 'Blueprints': case 'Beds':
         if (!this.stash.receive(m, now)) return
         if (this.ui.value.panel === 'none' && !this.dead) this.openPanel('inventory')
@@ -360,10 +414,11 @@ export class GameSession {
     this.ui.set({ hp: self.hp, hunger: self.hunger, thirst: self.thirst })
     if ((self.flags & PlayerFlag.Dead) !== 0) {
       this.sawDead = true
-      if (!this.dead) this.die({ killer: '', item: ItemId.None, distance: 0 })
+      if (!this.dead) this.die({ killer: '', item: ItemId.None, distance: 0, self: false })
     } else if (this.dead && this.sawDead) {
       this.dead = false
       this.sawDead = false
+      this.scenerySyncUntil = performance.now() + SCENERY_SYNC_MS
       this.ui.set({ death: null })
       this.predictor.follow(self, m.ackSeq)
       return
@@ -378,24 +433,30 @@ export class GameSession {
     this.controls.release()
     this.closePanel()
     if (document.pointerLockElement) document.exitPointerLock()
-    this.ui.set({ death, busy: null, build: null, target: null, canTake: false })
+    this.ui.set({ death, busy: null, build: null, target: null, hammerTarget: null, menuPiece: null, canTake: false })
   }
 
   private result(action: ActionKind, code: ActionCode, now: number): void {
     const used = this.stash.result(action, code)
     if (used?.action === UseAction.AddLock && code === ActionCode.Ok) this.askCode({ pieceId: used.pieceId, mode: 'set' })
-    if (used && code === ActionCode.Locked && (used.action === UseAction.Open || used.action === UseAction.Toggle)) {
+    if (used && code === ActionCode.Locked && (
+      used.action === UseAction.Open || used.action === UseAction.Toggle ||
+      used.action === UseAction.Authorize || used.action === UseAction.ClearAuthorized
+    )) {
       this.askCode({ pieceId: used.pieceId, mode: 'enter' })
       return
     }
-    if (code === ActionCode.Ok) return
+    if (code === ActionCode.Ok) {
+      if (action === ActionKind.Upgrade || action === ActionKind.Repair) this.sounds.play('build')
+      return
+    }
     if (action === ActionKind.UseItem) this.ui.set({ busy: null })
-    // Cadencia y «muerto» son carreras normales de la red: no se le cuentan a nadie.
-    if (code === ActionCode.TooFast || code === ActionCode.Dead) return
-    if (action === ActionKind.Swing || action === ActionKind.SelectSlot || action === ActionKind.Reload) return
-    // Se cerró de los dos lados a la vez.
-    if (action === ActionKind.CloseContainer) return
-    this.ui.set({ notice: { key: this.keys++, until: now + 2500, code } })
+    const text = actionNotice(action, code, used?.action)
+    if (text) this.showNotice(code, text, now)
+  }
+
+  private showNotice(code: ActionCode, text: string, now: number, ms = 2500): void {
+    this.ui.set({ notice: { key: this.keys++, until: now + ms, code, text } })
   }
 
   private remote(id: number): Remote {
@@ -431,7 +492,12 @@ export class GameSession {
         if (this.fire.item === ItemId.BuildingPlan) this.nextPiece()
         else this.select((this.fire.slot + action.by + 6) % 6)
         return
-      case 'piece': if (this.fire.item === ItemId.BuildingPlan) this.nextPiece(); return
+      case 'piece':
+        if (panel === 'plan' || panel === 'hammer') this.closePanel(true)
+        else if (panel !== 'none') return
+        else if (this.fire.item === ItemId.BuildingPlan) this.openPanel('plan')
+        else if (this.fire.item === ItemId.Hammer && this.ui.value.hammerTarget) this.openPanel('hammer', null, this.ui.value.hammerTarget)
+        return
       case 'rotate': this.turn = (this.turn + ROTATE) % (Math.PI * 2); return
       case 'reload': this.reload(); return
       case 'interact': this.pressUse(); return
@@ -441,10 +507,10 @@ export class GameSession {
     }
   }
 
-  private openPanel(panel: 'inventory' | 'chat' | 'code', code: CodePad | null = null): void {
+  private openPanel(panel: Exclude<UiState['panel'], 'none'>, code: CodePad | null = null, menuPiece: BuildPiece | null = null): void {
     this.controls.pause(true)
     this.dropLift()
-    this.ui.set({ panel, code })
+    this.ui.set({ panel, code, menuPiece })
     if (panel === 'inventory') this.findWorkbench(performance.now(), true)
     if (document.pointerLockElement) document.exitPointerLock()
   }
@@ -453,7 +519,7 @@ export class GameSession {
   closePanel(resume = false): void {
     if (this.ui.value.panel === 'none') return
     this.stash.close()
-    this.ui.set({ panel: 'none', code: null })
+    this.ui.set({ panel: 'none', code: null, menuPiece: null })
     this.controls.pause(false)
     if (resume) this.resume()
   }
@@ -484,14 +550,14 @@ export class GameSession {
     if (result.code === ActionCode.Ok && this.connection.send({ type: 'Reload' })) this.apply(result)
   }
 
-  /** Lo que se puede levantar espera a ver si se mantiene; lo demás se usa al apretar. */
+  /** Lo que se puede levantar o tiene cerradura espera a ver si se mantiene; lo demás se usa al apretar. */
   private pressUse(): void {
     const { target } = this.ui.value
-    if (!target?.pickUp) {
+    if (!target?.pickUp && !target?.lockMenu) {
       this.interact()
       return
     }
-    this.lift = { id: target.id, at: performance.now() }
+    this.lift = { id: target.id, at: performance.now(), mode: target.lockMenu ? 'lock' : 'pickUp' }
     this.ui.set({ lifting: true })
   }
 
@@ -517,13 +583,22 @@ export class GameSession {
     if (from !== to && count > 0) this.connection.send({ type: 'MoveItem', from, to, count })
   }
 
-  // ——— Fabricación y contenedores ———
+  // ——— Fabricación, martillo, armario y cerraduras ———
 
   craft(item: ItemId, count: number): void { this.connection.send({ type: 'Craft', item, count }) }
   cancelCraft(index: number): void { this.connection.send({ type: 'CancelCraft', index }) }
   learn(item: ItemId): void { this.connection.send({ type: 'Learn', item }) }
   open(pieceId: number): void { this.stash.use(pieceId, UseAction.Open) }
   toggle(pieceId: number): void { this.stash.use(pieceId, UseAction.Toggle) }
+  upgrade(pieceId: number, tier: Tier): void { this.connection.send({ type: 'Upgrade', pieceId, tier }) }
+  repair(pieceId: number): void { this.connection.send({ type: 'Repair', pieceId }) }
+  demolish(pieceId: number): void { this.connection.send({ type: 'Demolish', pieceId }) }
+  authorize(pieceId: number): void { this.stash.use(pieceId, UseAction.Authorize) }
+  clearAuthorized(pieceId: number): void { this.stash.use(pieceId, UseAction.ClearAuthorized) }
+  lock(pieceId: number): void { this.stash.use(pieceId, UseAction.Lock) }
+  unlock(pieceId: number): void { this.stash.use(pieceId, UseAction.Unlock) }
+  pickUp(pieceId: number): void { this.stash.use(pieceId, UseAction.PickUp) }
+  selectedPiece(): PieceKind { return this.piece }
 
   /** Mover adentro de lo propio vale también sin nada abierto. `to` puede ser `ANY_SLOT`. */
   transfer(fromSide: Side, from: number, toSide: Side, to: number, count: number): void {
@@ -542,7 +617,9 @@ export class GameSession {
 
   /** Abre la pantalla del código de una cerradura. */
   askCode(code: CodePad): void {
-    if (this.dead || this.ui.value.panel !== 'none') return
+    const { panel } = this.ui.value
+    if (this.dead || (panel !== 'none' && panel !== 'inventory' && panel !== 'lock')) return
+    if (panel === 'inventory') this.stash.close()
     this.openPanel('code', code)
   }
 
@@ -629,10 +706,12 @@ export class GameSession {
     const now = performance.now()
     this.builtAt = now
     const { request, result } = this.preview
-    if (result.ok) this.connection.send({ type: 'Build', ...request })
+    // La zona ajena del cliente mira dónde está parado el jugador, no el punto de colocación:
+    // en el borde el servidor puede aceptarlo, así que se manda y se lee su respuesta.
+    if (result.ok || result.code === ActionCode.NotAuthorized) this.connection.send({ type: 'Build', ...request })
     else {
       this.sounds.play('empty')
-      this.ui.set({ notice: { key: this.keys++, until: now + 2000, code: result.code } })
+      this.showNotice(result.code, TEXTOS.codes[result.code], now, 2000)
     }
   }
 
@@ -641,6 +720,18 @@ export class GameSession {
     const { yaw, pitch } = this.controls
     if (this.heldPiece() !== null) {
       if (clicked && now - this.builtAt >= BUILD_COOLDOWN_MS) this.place()
+      return
+    }
+    if (item === ItemId.Hammer) {
+      if (!clicked) return
+      const target = this.ui.value.hammerTarget
+      if (!target) return
+      if (target.hp >= pieceMaxHp(target.piece, target.tier)) {
+        this.sounds.play('empty')
+        this.showNotice(ActionCode.Invalid, TEXTOS.hammer.reasons.full, now, 2000)
+        return
+      }
+      this.repair(target.id)
       return
     }
     const heal = healOf(item)
@@ -730,10 +821,19 @@ export class GameSession {
     const target: Target | null = piece && targetOf(piece, this.fire.item)
     if (!sameTarget(target, this.ui.value.target)) this.ui.set({ target })
     this.ui.set({ canTake: !target?.tap && this.nearestBag() !== null })
+    const rawHammer = this.fire.item === ItemId.Hammer ? lookedPiece(this.world, eye, BUILD_RANGE) : null
+    const hammerTarget = rawHammer && PIECES[rawHammer.piece].group !== 'world' ? rawHammer : null
+    const prev = this.ui.value.hammerTarget
+    if (!samePiece(prev, hammerTarget)) this.ui.set({ hammerTarget })
+    if (this.ui.value.panel === 'hammer' && this.fire.item !== ItemId.Hammer) this.closePanel()
     const { lift } = this
     if (!lift) return
     if (!this.controls.interacting || target?.id !== lift.id) this.dropLift()
-    else if (now - lift.at >= PICK_UP_MS) {
+    else if (lift.mode === 'lock' && now - lift.at >= LOCK_MENU_MS) {
+      const looked = this.world.piece(lift.id)
+      this.dropLift()
+      if (looked) this.openPanel('lock', null, looked)
+    } else if (lift.mode === 'pickUp' && now - lift.at >= PICK_UP_MS) {
       this.stash.use(lift.id, UseAction.PickUp)
       this.dropLift()
     }
@@ -765,6 +865,15 @@ export class GameSession {
       const near = this.world.allPieces().filter((p) => Math.hypot(p.pos.x - state.x, p.pos.z - state.z) < 10)
       this.preview = previewPlacement(piece, eye, this.turn, near, ctx)
     } else this.preview = previewObject(piece, eye, this.turn, ctx)
+    if (
+      this.claim.value.state === ClaimState.Foreign && !EXPLOSIVES[piece] &&
+      (this.preview.result.ok || this.preview.result.code === ActionCode.NoResources)
+    ) {
+      this.preview = {
+        request: this.preview.request,
+        result: { ok: false, code: ActionCode.NotAuthorized, transform: this.preview.result.transform },
+      }
+    }
     const { result } = this.preview
     const at = result.transform
     this.entities?.setGhost(at && { piece, x: at.x, y: at.y, z: at.z, yaw: at.yaw, ok: result.ok })
@@ -808,6 +917,7 @@ export class GameSession {
     this.lastYaw = controls.yaw
     this.lastPitch = controls.pitch
     this.sounds.listen(view.x, view.y + eyes, view.z, controls.yaw)
+    entities.setFuseLights(this.fuses.step(now, (pos) => { this.sounds.play('beep', pos) }))
     renderer.frame(dt)
     this.expire(now)
   }
@@ -871,6 +981,7 @@ export class GameSession {
       panel, target, busy: busy && { item: busy.item, ms: busy.ms },
       container: container && { ...container, slots: container.slots.map((slot) => ({ ...slot })) },
       queue: queue.map((job) => ({ ...job })), learned: [...learned], beds: beds.map((bed) => ({ ...bed })), workbench,
+      claim: { state: this.claim.value.state, upkeepSec: upkeepRemainingSec(this.claim.value, performance.now()) },
       build: build && { ...build, transform: this.preview?.result.transform ?? null },
     }
   }
@@ -886,3 +997,5 @@ export class GameSession {
 }
 
 const stride = (speed: number): number => (speed > 4 ? 2.1 : 1.45)
+const samePiece = (a: BuildPiece | null, b: BuildPiece | null): boolean =>
+  a === b || (a !== null && b !== null && a.id === b.id && a.tier === b.tier && a.hp === b.hp && a.state === b.state)

@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { buildClient, clientIsStale } from '../../../server/src/client-build.ts'
 import { ROOT } from './lib.ts'
 
-const LANES = [['juego', 'mundo'], ['teclado', 'puerta', 'armas'], ['fabricar']] as const
+const LANES = [['juego', 'mundo'], ['teclado', 'puerta', 'armas'], ['fabricar', 'base']] as const
 const all: readonly string[] = LANES.flat()
 const asked = process.argv.slice(2)
 const unknown = asked.find((name) => !all.includes(name))

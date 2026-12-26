@@ -69,6 +69,14 @@ Licencia de Poly Haven: https://polyhaven.com/license (CC0). Universal Animation
 | `icons/wood.webp` | Lámina generada con IA para este proyecto, Nano Banana 3 (tools/assets/icons/sheet.webp) | AMON (sin autor externo) | CC0 1.0 | Recortado, fondo transparente, 128 px, WebP |
 | `icons/stone.webp` | Lámina generada con IA para este proyecto, Nano Banana 3 (tools/assets/icons/sheet.webp) | AMON (sin autor externo) | CC0 1.0 | Recortado, fondo transparente, 128 px, WebP |
 | `icons/scrap.webp` | Lámina generada con IA para este proyecto, Nano Banana 3 (tools/assets/icons/sheet.webp) | AMON (sin autor externo) | CC0 1.0 | Recortado, fondo transparente, 128 px, WebP |
+| `icons/metal.webp` | Lámina generada con IA para este proyecto, Nano Banana 3 (tools/assets/icons/sheet_b.webp) | AMON (sin autor externo) | CC0 1.0 | Recortado, fondo transparente, 128 px, WebP |
+| `icons/sulfur_powder.webp` | Lámina generada con IA para este proyecto, Nano Banana 3 (tools/assets/icons/sheet_b.webp) | AMON (sin autor externo) | CC0 1.0 | Recortado, fondo transparente, 128 px, WebP |
+| `icons/charcoal.webp` | Lámina generada con IA para este proyecto, Nano Banana 3 (tools/assets/icons/sheet_b.webp) | AMON (sin autor externo) | CC0 1.0 | Recortado, fondo transparente, 128 px, WebP |
+| `icons/gunpowder.webp` | Lámina generada con IA para este proyecto, Nano Banana 3 (tools/assets/icons/sheet_b.webp) | AMON (sin autor externo) | CC0 1.0 | Recortado, fondo transparente, 128 px, WebP |
+| `icons/shell.webp` | Lámina generada con IA para este proyecto, Nano Banana 3 (tools/assets/icons/sheet_b.webp) | AMON (sin autor externo) | CC0 1.0 | Recortado, fondo transparente, 128 px, WebP |
+| `icons/ammo_762.webp` | Lámina generada con IA para este proyecto, Nano Banana 3 (tools/assets/icons/sheet_b.webp) | AMON (sin autor externo) | CC0 1.0 | Recortado, fondo transparente, 128 px, WebP |
+| `icons/syringe.webp` | Lámina generada con IA para este proyecto, Nano Banana 3 (tools/assets/icons/sheet_b.webp) | AMON (sin autor externo) | CC0 1.0 | Recortado, fondo transparente, 128 px, WebP |
+| `icons/medkit.webp` | Lámina generada con IA para este proyecto, Nano Banana 3 (tools/assets/icons/sheet_b.webp) | AMON (sin autor externo) | CC0 1.0 | Recortado, fondo transparente, 128 px, WebP |
 | `icons/rock.webp` | https://polyhaven.com/a/rock_07 | Jenelle van Heerden | CC0 1.0 | Dibujado con el modelo del juego en tools/assets/src/icons-page.ts, 128 px, WebP |
 | `icons/building_plan.webp` | Generado por código en este repo (tools/assets) | AMON | CC0 1.0 | Dibujado con el modelo del juego en tools/assets/src/icons-page.ts, 128 px, WebP |
 | `icons/metal_ore.webp` | https://polyhaven.com/a/namaqualand_boulder_03 | Jenelle van Heerden, Dario Barresi | CC0 1.0 | Dibujado con el modelo del juego en tools/assets/src/icons-page.ts, 128 px, WebP |
@@ -86,14 +94,6 @@ Licencia de Poly Haven: https://polyhaven.com/license (CC0). Universal Animation
 | `icons/shotgun.webp` | https://polyhaven.com/a/green_metal_rust · https://polyhaven.com/a/hessian_230 · https://polyhaven.com/a/rough_wood · https://polyhaven.com/a/rusty_metal_04 | Rob Tuytel, colormass, Rico Cilliers, Amal Kumar | CC0 1.0 | Dibujado con el modelo del juego en tools/assets/src/icons-page.ts, 128 px, WebP |
 | `icons/smg.webp` | https://polyhaven.com/a/green_metal_rust · https://polyhaven.com/a/fabric_leather_02 · https://polyhaven.com/a/rough_wood · https://polyhaven.com/a/rusty_metal_04 | Rob Tuytel, Amal Kumar | CC0 1.0 | Dibujado con el modelo del juego en tools/assets/src/icons-page.ts, 128 px, WebP |
 | `icons/rifle.webp` | https://polyhaven.com/a/bolt_action_rifle_7_62 | Mateusz Sadek | CC0 1.0 | Dibujado con el modelo del juego en tools/assets/src/icons-page.ts, 128 px, WebP |
-| `icons/shell.webp` | https://polyhaven.com/a/green_metal_rust | Rob Tuytel | CC0 1.0 | Dibujado con el modelo del juego en tools/assets/src/icons-page.ts, 128 px, WebP |
-| `icons/ammo_762.webp` | https://polyhaven.com/a/green_metal_rust | Rob Tuytel | CC0 1.0 | Dibujado con el modelo del juego en tools/assets/src/icons-page.ts, 128 px, WebP |
-| `icons/syringe.webp` | https://polyhaven.com/a/rusty_metal_04 | Amal Kumar | CC0 1.0 | Dibujado con el modelo del juego en tools/assets/src/icons-page.ts, 128 px, WebP |
-| `icons/medkit.webp` | https://polyhaven.com/a/medical_box | Ulan Cabanilla | CC0 1.0 | Dibujado con el modelo del juego en tools/assets/src/icons-page.ts, 128 px, WebP |
-| `icons/metal.webp` | https://polyhaven.com/a/green_metal_rust | Rob Tuytel | CC0 1.0 | Dibujado con el modelo del juego en tools/assets/src/icons-page.ts, 128 px, WebP |
-| `icons/sulfur_powder.webp` | https://polyhaven.com/a/rock_face_03 | Dario Barresi, Rico Cilliers | CC0 1.0 | Dibujado con el modelo del juego en tools/assets/src/icons-page.ts, 128 px, WebP |
-| `icons/charcoal.webp` | https://polyhaven.com/a/rock_face_03 | Dario Barresi, Rico Cilliers | CC0 1.0 | Dibujado con el modelo del juego en tools/assets/src/icons-page.ts, 128 px, WebP |
-| `icons/gunpowder.webp` | https://polyhaven.com/a/rock_face_03 · https://polyhaven.com/a/rusty_metal_04 | Dario Barresi, Rico Cilliers, Amal Kumar | CC0 1.0 | Dibujado con el modelo del juego en tools/assets/src/icons-page.ts, 128 px, WebP |
 | `icons/small_box.webp` | https://polyhaven.com/a/wooden_crate_01 | James Ray Cock | CC0 1.0 | Dibujado con el modelo del juego en tools/assets/src/icons-page.ts, 128 px, WebP |
 | `icons/large_box.webp` | https://polyhaven.com/a/wooden_military_crate | Prabhjinder Singh | CC0 1.0 | Dibujado con el modelo del juego en tools/assets/src/icons-page.ts, 128 px, WebP |
 | `icons/sleeping_bag.webp` | https://polyhaven.com/a/rough_linen · https://polyhaven.com/a/fabric_leather_02 · https://polyhaven.com/a/hessian_230 | colormass, Rico Cilliers, Rob Tuytel | CC0 1.0 | Dibujado con el modelo del juego en tools/assets/src/icons-page.ts, 128 px, WebP |

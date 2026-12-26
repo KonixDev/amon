@@ -13,20 +13,27 @@ export const SHEET_ICONS = [
   'arrow', null, null, 'ammo',
   'bandage', 'wood', 'stone', 'scrap',
 ] as const
-export const SHEET_NAMES = SHEET_ICONS.filter((name) => name !== null)
-/** Los que la lámina no trae, o donde no coincide con lo que hay en la mano (martillo, pistola y fusil). Ver `icons-page.ts`. `rifle` es `bolt_rifle` y `pickaxe`, `stone_pickaxe`: el cliente ya los pide así. */
+/** Segunda lámina: lingote, polvos, munición y curación (se leen mejor a 48 px que el modelo 3D). */
+export const SHEET_B_ICONS = [
+  'metal', 'sulfur_powder', 'charcoal', 'gunpowder',
+  'shell', 'ammo_762', 'syringe', 'medkit',
+  null, null, null, null,
+] as const
+export const SHEET_A_NAMES = SHEET_ICONS.filter((name) => name !== null)
+export const SHEET_B_NAMES = SHEET_B_ICONS.filter((name) => name !== null)
+export const SHEET_NAMES = [...SHEET_A_NAMES, ...SHEET_B_NAMES] as const
+/** Los que las láminas no traen, o donde no coincide con lo que hay en la mano (martillo, pistola y fusil). Ver `icons-page.ts`. `rifle` es `bolt_rifle` y `pickaxe`, `stone_pickaxe`: el cliente ya los pide así. */
 export const RENDERED_ICONS = [
   'rock', 'building_plan', 'metal_ore', 'sulfur', 'cloth', 'pistol',
   'hammer', 'metal_hatchet', 'metal_pickaxe', 'torch', 'spear', 'machete', 'crossbow', 'pipe_pistol', 'shotgun', 'smg', 'rifle',
-  'shell', 'ammo_762', 'syringe', 'medkit', 'metal', 'sulfur_powder', 'charcoal', 'gunpowder',
   'small_box', 'large_box', 'sleeping_bag', 'tool_cupboard', 'code_lock', 'campfire', 'furnace',
   'workbench_1', 'workbench_2', 'workbench_3', 'lantern', 'homemade_bomb', 'explosive_charge',
 ] as const
 
 const CELL = { width: 400, height: 300, margin: 6 }
 
-/** Deja transparente el fondo gris de la lámina, también el que encierran el arco y su cuerda. */
-function cutout(data: Buffer, width: number, height: number): Buffer {
+/** Deja transparente el fondo gris de la lámina, también el que encierran el arco y su cuerda. `darkSubject` conserva objetos oscuros (carbón, pólvora). */
+function cutout(data: Buffer, width: number, height: number, darkSubject = false): Buffer {
   const count = width * height
   const at = (i: number, c: number): number => data[i * 3 + c] ?? 0
   // El fondo tiene un degradé suave: se toma de cada borde y se interpola.
@@ -37,14 +44,16 @@ function cutout(data: Buffer, width: number, height: number): Buffer {
   const borders = [0, 1, 2].map((c) => ({
     top: edge((k) => k, width, c), bottom: edge((k) => (height - 1) * width + k, width, c),
   }))
-  /** Cuánto se aparta del fondo. La sombra (más oscura y sin color) cuenta como fondo. */
+  /** Cuánto se aparta del fondo. Sin `darkSubject`, la sombra (más oscura y sin color) cuenta como fondo. */
   const away = new Float32Array(count)
   for (let i = 0; i < count; i++) {
     const t = Math.floor(i / width) / (height - 1)
     const d = borders.map(({ top, bottom }, c) => at(i, c) - (top + (bottom - top) * t))
-    away[i] = Math.max(Math.max(...d), Math.max(...d) - Math.min(...d))
+    const chroma = Math.max(...d) - Math.min(...d)
+    const diff = darkSubject ? Math.max(...d.map(Math.abs)) : Math.max(...d)
+    away[i] = Math.max(diff, chroma)
   }
-  const LIMIT = 15
+  const LIMIT = darkSubject ? 18 : 15
   const outside = new Uint8Array(count)
   const seen = new Uint8Array(count)
   for (let start = 0; start < count; start++) {
@@ -97,16 +106,22 @@ async function save(name: string, rgba: Buffer, width: number, height: number): 
     .toFile(join(ASSETS_DIR, 'icons', `${name}.webp`))
 }
 
-async function fromSheet(): Promise<void> {
-  const sheet = join(TOOL_DIR, 'icons', 'sheet.webp')
-  const width = CELL.width - CELL.margin * 2, height = CELL.height - CELL.margin * 2
-  await Promise.all(SHEET_ICONS.map(async (name, i) => {
+async function fromSheet(file: string, icons: readonly (string | null)[], darkSubject = false): Promise<void> {
+  const sheet = join(TOOL_DIR, 'icons', file)
+  const margin = darkSubject ? 12 : CELL.margin
+  const width = CELL.width - margin * 2, height = CELL.height - margin * 2
+  await Promise.all(icons.map(async (name, i) => {
     if (!name) return
     const data = await sharp(sheet)
-      .extract({ left: (i % 4) * CELL.width + CELL.margin, top: Math.floor(i / 4) * CELL.height + CELL.margin, width, height })
+      .extract({ left: (i % 4) * CELL.width + margin, top: Math.floor(i / 4) * CELL.height + margin, width, height })
       .removeAlpha().raw().toBuffer()
-    await save(name, cutout(data, width, height), width, height)
+    await save(name, cutout(data, width, height, darkSubject), width, height)
   }))
+}
+
+export async function buildSheetB(): Promise<void> {
+  ensureDir(join(ASSETS_DIR, 'icons'))
+  await fromSheet('sheet_b.webp', SHEET_B_ICONS, true)
 }
 
 /** Abre la página de `icons-page.ts` y entrega cada dibujo en PNG. También la usa `review.ts`. */
@@ -151,5 +166,5 @@ async function fromModels(): Promise<void> {
 
 export async function buildIcons(): Promise<void> {
   ensureDir(join(ASSETS_DIR, 'icons'))
-  await Promise.all([fromSheet(), fromModels()])
+  await Promise.all([fromSheet('sheet.webp', SHEET_ICONS), fromSheet('sheet_b.webp', SHEET_B_ICONS, true), fromModels()])
 }

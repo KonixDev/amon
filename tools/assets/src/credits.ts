@@ -1,4 +1,4 @@
-import { RENDERED_ICONS, SHEET_NAMES } from './icons.ts'
+import { RENDERED_ICONS, SHEET_A_NAMES, SHEET_B_NAMES } from './icons.ts'
 import { itemSources } from './items.ts'
 import { MODELS } from './limits.ts'
 import { TERRAIN } from './terrain.ts'
@@ -129,9 +129,16 @@ export const CREDITS: readonly Credit[] = [
     license: CC0,
     changes: 'Ropa, mochila y antiparras hechas por código sobre el cuerpo; 8 clips elegidos y renombrados',
   },
-  ...SHEET_NAMES.map((name): Credit => ({
+  ...SHEET_A_NAMES.map((name): Credit => ({
     pattern: `icons/${name}.webp`,
     origin: 'Lámina generada con IA para este proyecto, Nano Banana 3 (tools/assets/icons/sheet.webp)',
+    author: 'AMON (sin autor externo)',
+    license: CC0,
+    changes: 'Recortado, fondo transparente, 128 px, WebP',
+  })),
+  ...SHEET_B_NAMES.map((name): Credit => ({
+    pattern: `icons/${name}.webp`,
+    origin: 'Lámina generada con IA para este proyecto, Nano Banana 3 (tools/assets/icons/sheet_b.webp)',
     author: 'AMON (sin autor externo)',
     license: CC0,
     changes: 'Recortado, fondo transparente, 128 px, WebP',

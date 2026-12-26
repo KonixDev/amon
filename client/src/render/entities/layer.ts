@@ -3,7 +3,7 @@ import { BoxGeometry, EdgesGeometry, Group, LineBasicMaterial, LineSegments, Mes
 import type { Object3D, Texture } from 'three'
 import { ItemId, PieceKind, Tier } from '@amon/shared/protocol'
 import type { ImpactKind } from '@amon/shared/protocol'
-import { PIECES, isFirearm } from '@amon/shared/game'
+import { EXPLOSIVES, PIECES, isFirearm } from '@amon/shared/game'
 import type { EntityHost } from '../api.ts'
 import type { GameEntities, PlayerView } from './api.ts'
 import { Effects, glowTexture } from './effects.ts'
@@ -59,7 +59,8 @@ export class Entities implements GameEntities {
     host.add(this.view.root)
     for (const piece of Object.values(PieceKind)) {
       const def = PIECES[piece]
-      const box = new BoxGeometry(def.hx * 2 + 0.02, def.hy * 2 + 0.02, def.hz * 2 + 0.02).translate(def.centerX, def.centerY, def.centerZ)
+      const zShift = EXPLOSIVES[piece] ? -def.hz : 0
+      const box = new BoxGeometry(def.hx * 2 + 0.02, def.hy * 2 + 0.02, def.hz * 2 + 0.02).translate(def.centerX, def.centerY, def.centerZ + zShift)
       const ghost = new Group()
       ghost.add(new Mesh(box, this.good), new LineSegments(new EdgesGeometry(box), this.goodLine))
       ghost.visible = false
@@ -178,6 +179,7 @@ export class Entities implements GameEntities {
   shoot(): void { this.view?.shoot() }
   reload(seconds: number): void { this.view?.reload(seconds) }
   impact(kind: ImpactKind, x: number, y: number, z: number): void { this.effects?.impact(kind, x, y, z) }
+  setFuseLights(lights: readonly { x: number; y: number; z: number; lit: boolean }[]): void { this.effects?.setFuseLights(lights) }
 
   clear(): void {
     for (const id of [...this.players.keys()]) this.removePlayer(id)

@@ -1,7 +1,8 @@
 /** Todos los textos visibles del cliente. */
-import { ActionCode, ItemId, PieceKind, RejectCode } from '@amon/shared/protocol'
+import { ActionCode, ItemId, PieceKind, RejectCode, Tier } from '@amon/shared/protocol'
 import type { SiteKind } from '@amon/shared/worldgen'
 import type { RecipeGroup } from './game/crafting.ts'
+import type { HammerReason } from './game/hammer.ts'
 import type { UseLabel } from './game/look.ts'
 import type { DropProblem } from './game/stash.ts'
 import type { HostError } from './net/desktop.ts'
@@ -115,7 +116,69 @@ export const TEXTOS = {
     } satisfies Record<UseLabel, string>,
     pickUp: 'Levantar',
     pickUpHold: 'mantené',
+    lockMenu: 'Cerradura',
     cost: (count: number, item: string, have: number): string => `${count} de ${item.toLowerCase()} (tenés ${have})`,
+    hammerKeys: 'Clic repara · Q opciones',
+    hammerMenuKey: 'Q opciones',
+    hpOf: (hp: number, max: number): string => `${hp} / ${max}`,
+  },
+  tiers: {
+    [Tier.Twig]: 'Paja', [Tier.Wood]: 'Madera', [Tier.Stone]: 'Piedra', [Tier.Metal]: 'Metal',
+  } satisfies Record<Tier, string>,
+  plan: {
+    title: 'Elegir pieza',
+    help: 'Clic para elegir · rueda para cambiar · Esc para cerrar',
+  },
+  hammer: {
+    upgradeTo: (tier: string): string => `Mejorar a ${tier.toLowerCase()}`,
+    repair: 'Reparar',
+    demolish: 'Demoler',
+    holdDemolish: 'Mantené apretado para demoler',
+    demolishNote: 'No devuelve materiales.',
+    damagedRecently: 'La dañaron hace poco, esperá unos segundos',
+    demolishExpired: 'Solo se puede demoler durante los primeros 10 minutos',
+    reasons: {
+      foreign: 'Zona ajena',
+      noResources: 'Faltan materiales',
+      full: 'Está entera',
+      maxTier: 'No tiene más niveles',
+    } satisfies Record<HammerReason, string>,
+  },
+  claim: {
+    own: 'Zona propia',
+    foreign: 'Zona ajena',
+    noMaterials: 'Sin materiales',
+    upkeep: (sec: number): string => {
+      if (sec <= 0) return 'Sin materiales'
+      if (sec < 60) return '< 1 min'
+      const days = Math.floor(sec / 86_400)
+      const hours = Math.floor((sec % 86_400) / 3600)
+      const mins = Math.floor((sec % 3600) / 60)
+      if (days > 0) return hours > 0 ? `${days} d ${hours} h` : `${days} d`
+      if (hours > 0) return mins > 0 ? `${hours} h ${mins} min` : `${hours} h`
+      return `${mins} min`
+    },
+  },
+  cupboard: {
+    authorize: 'Autorizarme',
+    clear: 'Borrar a los demás',
+    confirmText: '¿Sacar a los demás autorizados?',
+    confirm: 'Sí, borrarlos',
+    cancel: 'Cancelar',
+    upkeep: 'Mantenimiento',
+    notAuthorized: 'No estás autorizado acá.',
+  },
+  lock: {
+    title: 'Cerradura',
+    lockedState: 'Trabada',
+    unlockedState: 'Destrabada',
+    lock: 'Trabar',
+    unlock: 'Destrabar',
+    changeCode: 'Cambiar el código',
+    enterCode: 'Escribir el código',
+    pickUp: 'Levantar',
+    wrongCode: 'Código equivocado (−5 de vida)',
+    wait: 'Demasiados intentos, esperá 60 segundos',
   },
   inventory: { title: 'Inventario', belt: 'En la mano', help: 'Clic derecho lleva la mitad. Soltá afuera del panel para tirar.' },
   container: {
@@ -169,6 +232,9 @@ export const TEXTOS = {
   death: {
     title: 'Moriste',
     by: (killer: string, item: string, metres: number): string => `Te mató ${killer} con ${item.toLowerCase()}, a ${metres} m.`,
+    byCodeLock: 'Te mató la descarga de una cerradura con código.',
+    byExplosive: (item: string): string => `Te mató una ${item.toLowerCase()}.`,
+    byOwnExplosive: (item: string): string => `Te mató tu propia ${item.toLowerCase()}.`,
     alone: 'Quedó una bolsa con tus cosas en el lugar.',
     respawn: 'Reaparecer en la costa',
     respawnOnly: 'Reaparecer',
@@ -176,6 +242,7 @@ export const TEXTOS = {
     bed: (n: number, metres: number, point: number): string => `Bolsa ${n}, a ${metres} m al ${POINTS[point]}`,
     bedReady: 'Lista',
     bedWait: (left: string): string => `En ${left}`,
+    bedCooling: 'Esa bolsa todavía se está enfriando',
   },
   items: {
     [ItemId.None]: 'Nada', [ItemId.Rock]: 'Piedra de mano', [ItemId.StoneHatchet]: 'Hacha de piedra', [ItemId.BuildingPlan]: 'Plano de construcción',
@@ -205,7 +272,7 @@ export const TEXTOS = {
     [ActionCode.Occupied]: 'Ya hay una pieza ahí', [ActionCode.Slope]: 'El terreno está muy inclinado', [ActionCode.TooFar]: 'Está muy lejos',
     [ActionCode.NoAmmo]: 'No te quedan municiones', [ActionCode.TooFast]: 'Muy rápido', [ActionCode.Water]: 'No se puede construir en el agua',
     [ActionCode.NoSpace]: 'No te entra nada más', [ActionCode.Invalid]: 'Eso no se puede', [ActionCode.Dead]: 'Estás muerto',
-    [ActionCode.Obstructed]: 'Hay un árbol o una roca en el medio', [ActionCode.PlayerInWay]: 'Hay alguien en el medio',
+    [ActionCode.Obstructed]: 'Hay algo en el medio', [ActionCode.PlayerInWay]: 'Hay alguien en el medio',
     [ActionCode.NotAuthorized]: 'Esta zona es de otro', [ActionCode.NeedsWorkbench]: 'Te falta una mesa de trabajo cerca', [ActionCode.NotLearned]: 'Todavía no lo aprendiste',
     [ActionCode.WrongCode]: 'El código no es ese', [ActionCode.QueueFull]: 'La cola está llena', [ActionCode.Unstable]: 'No tiene apoyo suficiente',
     [ActionCode.Locked]: 'Está trabada', [ActionCode.NotEmpty]: 'Primero vaciala',

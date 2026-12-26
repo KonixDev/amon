@@ -1,12 +1,9 @@
 /** Lo que abre Tab: a la izquierda se fabrica, en el centro está lo propio y a la derecha lo que esté abierto. */
 import type { GameSession } from '../game/session.ts'
-import type { UiState, UiStore } from '../game/state.ts'
-import { TEXTOS } from '../textos.ts'
+import type { UiStore } from '../game/state.ts'
 import { Crafting } from './Crafting.tsx'
-import { useSelect } from './hooks.ts'
+import { PanelNotice } from './PanelNotice.tsx'
 import { Storage } from './Storage.tsx'
-
-const noticeOf = (ui: UiState): UiState['notice'] => ui.notice
 
 export function Workspace({ store, session }: { store: UiStore; session: GameSession }) {
   return (
@@ -15,13 +12,7 @@ export function Workspace({ store, session }: { store: UiStore; session: GameSes
         <Crafting store={store} session={session} />
         <Storage store={store} session={session} />
       </div>
-      <Notice store={store} />
+      <PanelNotice store={store} />
     </div>
   )
-}
-
-/** Los avisos del HUD quedan tapados por el panel. */
-function Notice({ store }: { store: UiStore }) {
-  const notice = useSelect(store, noticeOf)
-  return <p class="panel-notice" role="status">{notice && TEXTOS.codes[notice.code]}</p>
 }

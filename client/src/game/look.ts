@@ -15,9 +15,13 @@ export interface Target {
   tap: UseLabel | null
   /** Manteniendo la E se levanta. */
   pickUp: boolean
+  /** Tiene cerradura: manteniendo la E abre sus opciones. */
+  lockMenu: boolean
 }
 /** Cuánto hay que mantener la E para levantar. */
 export const PICK_UP_MS = 700
+/** Cuánto hay que mantener la E para abrir las opciones de la cerradura. */
+export const LOCK_MENU_MS = 350
 
 /** `craft` abre el panel: no le pide nada al servidor. */
 export const USE_OF: Readonly<Record<UseLabel, UseAction | null>> = {
@@ -34,16 +38,17 @@ const ray = createRay()
 const hit = createRayHit()
 
 /** La primera pieza que toca la mirada, si está al alcance. Lo que está detrás de una pared no cuenta. */
-export function lookedPiece(world: CollisionWorld & { piece(id: number): BuildPiece | null }, eye: Aim): BuildPiece | null {
-  setRayFromView(ray, eye.x, eye.y, eye.z, eye.yaw, eye.pitch, INTERACT_RANGE)
+export function lookedPiece(world: CollisionWorld & { piece(id: number): BuildPiece | null }, eye: Aim, range = INTERACT_RANGE): BuildPiece | null {
+  setRayFromView(ray, eye.x, eye.y, eye.z, eye.yaw, eye.pitch, range)
   resetHit(hit)
   return raycastWorld(world, ray, hit) && hit.kind === 'box' ? world.piece(hit.id) : null
 }
 
 export function targetOf(piece: BuildPiece, held: ItemId): Target | null {
   const tap = labelOf(piece, held)
-  const pickUp = PIECES[piece.piece].group === 'placeable' && !EXPLOSIVES[piece.piece]
-  return tap || pickUp ? { id: piece.id, piece: piece.piece, tap, pickUp } : null
+  const lockMenu = LOCKABLE.includes(piece.piece) && (piece.state & PieceState.HasLock) !== 0
+  const pickUp = !lockMenu && PIECES[piece.piece].group === 'placeable' && !EXPLOSIVES[piece.piece]
+  return tap || pickUp || lockMenu ? { id: piece.id, piece: piece.piece, tap, pickUp, lockMenu } : null
 }
 
 function labelOf({ piece, state }: BuildPiece, held: ItemId): UseLabel | null {
@@ -56,4 +61,4 @@ function labelOf({ piece, state }: BuildPiece, held: ItemId): UseLabel | null {
 
 /** Para no avisar a la interfaz en cada paso si se sigue mirando lo mismo. */
 export const sameTarget = (a: Target | null, b: Target | null): boolean =>
-  a === b || (a !== null && b !== null && a.id === b.id && a.tap === b.tap && a.pickUp === b.pickUp)
+  a === b || (a !== null && b !== null && a.id === b.id && a.tap === b.tap && a.pickUp === b.pickUp && a.lockMenu === b.lockMenu)

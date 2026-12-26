@@ -1,10 +1,13 @@
-import { ActionCode, ChatKind, ItemId, MAX_CHAT } from '@amon/shared/protocol'
-import { BELT_SLOTS, PIECES, countItem, pieceCost, rangedOf } from '@amon/shared/game'
+import { ActionCode, ChatKind, ClaimState, ItemId, MAX_CHAT } from '@amon/shared/protocol'
+import { BELT_SLOTS, PIECES, countItem, pieceCost, pieceMaxHp, rangedOf } from '@amon/shared/game'
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
-import { PICK_UP_MS } from '../game/look.ts'
+import { isLowUpkeep, upkeepRemainingSec } from '../game/hammer.ts'
+import type { ClaimInfo } from '../game/hammer.ts'
+import { LOCK_MENU_MS, PICK_UP_MS } from '../game/look.ts'
 import type { GameSession } from '../game/session.ts'
 import type { UiState } from '../game/state.ts'
 import { TEXTOS } from '../textos.ts'
+import { useSelect, useTicker } from './hooks.ts'
 import { ItemIcon } from './icons.tsx'
 
 const T = TEXTOS.hud
@@ -24,7 +27,8 @@ export function Hud({ ui, session }: { ui: UiState; session: GameSession }) {
       <Feed ui={ui} />
       <Chat ui={ui} session={session} />
       {ui.retry > 0 && <p class="banner" role="status">{TEXTOS.retrying(ui.retry)}</p>}
-      {playing && ui.panel !== 'inventory' && ui.panel !== 'code' && <Center ui={ui} />}
+      {playing && (ui.panel === 'none' || ui.panel === 'chat') && <Center ui={ui} />}
+      {playing && <ClaimBadge session={session} />}
       {playing && (
         <div class="gathered">
           {ui.gathered.map((g) => <p key={g.key}><ItemIcon item={g.item} />{TEXTOS.items[g.item]} <b>+{g.count}</b></p>)}
@@ -59,20 +63,33 @@ function Vital({ name, value, max, kind }: { name: string; value: number; max: n
   )
 }
 
-/** Lo que pasa cerca de la mira: construir, juntar, recargar y avisos. */
+/** Lo que pasa cerca de la mira: construir, martillo, juntar, recargar y avisos. */
 function Center({ ui }: { ui: UiState }) {
-  const { build, busy, notice, target } = ui
+  const { build, busy, notice, target, hammerTarget } = ui
   const cost = build && pieceCost(build.piece)?.[0]
   // Lo que se coloca cuesta lo que se tiene en la mano: no hay nada que contar.
   const object = build !== null && PIECES[build.piece].group === 'placeable'
+  const hammerMax = hammerTarget ? pieceMaxHp(hammerTarget.piece, hammerTarget.tier) : 0
+  const hammerStructure = hammerTarget !== null && PIECES[hammerTarget.piece].group === 'structure'
   return (
     <div class="center">
-      {notice && <p key={notice.key} class="notice">{TEXTOS.codes[notice.code]}</p>}
+      {notice && <p key={notice.key} class="notice">{notice.text}</p>}
       {busy && <div class="busy" key={busy.key}><span>{T.healing[busy.item] ?? T.reload}</span><i style={{ animationDuration: `${busy.ms}ms` }} /></div>}
       {target?.tap && <p class="use"><kbd>E</kbd> {T.use[target.tap]}</p>}
       {ui.canTake && <p class="use"><kbd>E</kbd> {T.take}</p>}
+      {target?.lockMenu && (
+        <p class="use hold"><kbd>E</kbd> <small>{T.pickUpHold}</small> {T.lockMenu}{ui.lifting && <i style={{ animationDuration: `${LOCK_MENU_MS}ms` }} />}</p>
+      )}
       {target?.pickUp && (
         <p class="use hold"><kbd>E</kbd> <small>{T.pickUpHold}</small> {T.pickUp}{ui.lifting && <i style={{ animationDuration: `${PICK_UP_MS}ms` }} />}</p>
+      )}
+      {hammerTarget && (
+        <div class="build hammer-hud">
+          <strong>{TEXTOS.pieces[hammerTarget.piece]}</strong>
+          {hammerStructure && ` · ${TEXTOS.tiers[hammerTarget.tier]}`}
+          {` · ${T.hpOf(hammerTarget.hp, hammerMax)}`}
+          <small>{hammerTarget.hp < hammerMax ? T.hammerKeys : T.hammerMenuKey}</small>
+        </div>
       )}
       {build && cost && (
         <div class={`build ${build.code === ActionCode.Ok ? 'ok' : 'bad'}`}>
@@ -81,6 +98,26 @@ function Center({ ui }: { ui: UiState }) {
           <small>{object ? T.placeKeys : T.buildKeys}</small>
         </div>
       )}
+    </div>
+  )
+}
+
+const claimOf = (claim: ClaimInfo): ClaimInfo => claim
+
+/** Indicador fijo de zona reclamada y mantenimiento: corre su propio reloj sin redibujar el HUD. */
+function ClaimBadge({ session }: { session: GameSession }) {
+  const claim = useSelect(session.claim, claimOf)
+  const now = useTicker(1000, claim.state === ClaimState.Own)
+  if (claim.state === ClaimState.None) return null
+  if (claim.state === ClaimState.Foreign) {
+    return <div class="claim foreign" role="status"><strong>{TEXTOS.claim.foreign}</strong></div>
+  }
+  const left = upkeepRemainingSec(claim, now)
+  const low = isLowUpkeep(claim, now)
+  return (
+    <div class={`claim own${low ? ' low-upkeep' : ''}`} role="status">
+      <strong>{TEXTOS.claim.own}</strong>
+      <span>{TEXTOS.claim.upkeep(left)}</span>
     </div>
   )
 }
@@ -120,7 +157,11 @@ function Feed({ ui }: { ui: UiState }) {
   return (
     <div class="feed">
       {ui.feed.map((f) => (
-        <p key={f.key}>{f.killer !== '' && f.killer !== f.victim && <b>{f.killer}</b>}<ItemIcon item={f.item === ItemId.None ? ItemId.Rock : f.item} /><span>{f.victim}</span></p>
+        <p key={f.key} title={TEXTOS.items[f.item]}>
+          {f.killer !== '' && f.killer !== f.victim && <b>{f.killer}</b>}
+          <ItemIcon item={f.item === ItemId.None ? ItemId.Rock : f.item} />
+          <span>{f.victim}</span>
+        </p>
       ))}
     </div>
   )

@@ -36,6 +36,8 @@ export interface GameEntities extends EntityLayer {
   shoot(): void
   reload(seconds: number): void
   impact(kind: ImpactKind, x: number, y: number, z: number): void
+  /** Luces que titilan sobre los explosivos puestos (cupo fijo, sin luces nuevas). */
+  setFuseLights(lights: readonly { x: number; y: number; z: number; lit: boolean }[]): void
   /** Al reconectar: se borra todo y el servidor lo manda de nuevo. */
   clear(): void
   /** Lo que se está dibujando ahora. */

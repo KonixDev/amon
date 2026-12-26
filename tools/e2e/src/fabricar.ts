@@ -1,12 +1,10 @@
 /**
- * Colocar, abrir y llenar una caja, prender un horno, aprender y fabricar, levantar un farol y volver en la bolsa de dormir.
- * Con `AMON_FALSO=1` va contra `falso.ts`, que suma lo que el servidor todavía no hace: la cerradura y una muerte a pedido.
+ * Colocar, abrir y llenar una caja, prender un horno, aprender y fabricar, levantar un farol, poner cerradura y bolsa de dormir.
  */
 import type { Page } from 'playwright'
 import { createInventory } from '@amon/shared/game'
-import { ActionCode, ItemId, PieceKind } from '@amon/shared/protocol'
+import { ActionCode, ItemId, PieceKind, PieceState } from '@amon/shared/protocol'
 import { createWorld, heightAt } from '@amon/shared/worldgen'
-import { fakeStage2 } from './falso.ts'
 import { TestServer, check, countOf, eventually, look, openChrome, scenario, select, shot, stateOf, submitEntry, use, waitForGame } from './lib.ts'
 import type { State } from './lib.ts'
 import { findPlace } from './lugar.ts'
@@ -77,8 +75,7 @@ async function fits(page: Page, name: string): Promise<void> {
 await scenario('fabricar', [server], async () => {
   server.seedPlayers([{ name: 'Ana', at: { ...spot, y: heightAt(world, spot.x, spot.z) + 0.3, yaw: outward }, inventory: kit }])
   await server.start()
-  const fake = process.env['AMON_FALSO'] ? fakeStage2(server.port) : null
-  const host = `localhost:${fake?.port ?? server.port}`
+  const host = `localhost:${server.port}`
   const page = await openChrome('Ana', host, 1, { width: 1366, height: 768 })
   page.setDefaultTimeout(4000)
   await page.goto(`http://${host}/?prueba=1`)
@@ -173,43 +170,22 @@ await scenario('fabricar', [server], async () => {
   await eventually('manteniendo la E se levanta', () => stateOf(page), (s) => !s.pieces.some((p) => p.piece === PieceKind.Lantern) && countOf(s, ItemId.Lantern) === 2, 2000)
   await page.keyboard.up('KeyE')
 
-  // ——— Cerradura: todavía no tiene reglas en el servidor ———
-  if (fake) {
-    await look(page, outward, DOWN)
-    await select(page, LOCK)
-    await eventually('con la cerradura en la mano, la E la pone', () => stateOf(page), (s) => s.target?.tap === 'addLock', 2000, (s) => s.target)
-    await page.keyboard.press('KeyE')
-    await eventually('pide un código nuevo', () => stateOf(page), (s) => s.panel === 'code', 2000)
-    await page.keyboard.type('12a34')
-    await shot(page, 'fabricar-7-codigo')
-    await page.keyboard.press('Enter')
-    await eventually('se cierra al mandarlo', () => stateOf(page), (s) => s.panel === 'none', 2000)
-    const enter = async (code: string): Promise<void> => {
-      await page.keyboard.press('KeyE')
-      await eventually('trabada, pide el código', () => stateOf(page), (s) => s.panel === 'code', 2000)
-      for (const digit of code) await page.locator('.code .keys button', { hasText: digit }).click()
-      await page.locator('.code button[type=submit]').click()
-    }
-    await enter('9999')
-    await eventually('con otro código avisa', () => page.locator('.notice').innerText(), (text) => text.includes('código'), 2000, (t) => t)
-    await enter('1234')
-    await Bun.sleep(200)
-    await page.keyboard.press('KeyE')
-    await eventually('con el código abre', () => stateOf(page), (s) => s.container?.pieceId === boxId, 2000)
-    await page.keyboard.press('Tab')
-  }
+  // ——— Cerradura contra el servidor real ———
+  await look(page, outward, DOWN)
+  await select(page, LOCK)
+  await eventually('con la cerradura en la mano, la E la pone', () => stateOf(page), (s) => s.target?.tap === 'addLock', 2000, (s) => s.target)
+  await page.keyboard.press('KeyE')
+  await eventually('pide un código nuevo', () => stateOf(page), (s) => s.panel === 'code', 2000)
+  await page.locator('.code input').fill('1234')
+  await shot(page, 'fabricar-7-codigo')
+  await page.locator('.code button[type=submit]').click()
+  await eventually('se cierra y la caja queda trabada', () => stateOf(page), (s) =>
+    s.panel === 'none' && ((s.pieces.find((p) => p.id === boxId)?.state ?? 0) & PieceState.Locked) !== 0, 2000)
+  await page.keyboard.press('KeyE')
+  await eventually('quien puso el código abre directo', () => stateOf(page), (s) => s.container?.pieceId === boxId, 2000)
+  await page.keyboard.press('Tab')
 
   // ——— Bolsa de dormir ———
   const bed = await put(page, BED, PieceKind.SleepingBag, outward + 2.6)
-  if (!fake) {
-    await eventually('la bolsa está en la lista', () => stateOf(page), (s) => s.beds.some((b) => b.pieceId === bed), 2000)
-    return
-  }
-  fake.kill()
-  await page.waitForSelector('.beds button', { timeout: 3000 })
-  await Bun.sleep(300)
-  await shot(page, 'fabricar-6-muerte')
-  await page.locator('.beds button').click()
-  await eventually('vuelve en la bolsa, que ahora espera', () => stateOf(page), (s) => !s.dead && s.beds.some((b) => b.pieceId === bed && b.readyInMs > 0), 3000)
-  await fake.stop()
+  await eventually('la bolsa está en la lista', () => stateOf(page), (s) => s.beds.some((b) => b.pieceId === bed), 2000)
 })

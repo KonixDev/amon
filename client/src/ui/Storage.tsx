@@ -1,14 +1,16 @@
 import { BELT_SLOTS, MACHINE_STEP_MS, RECYCLER_INPUTS, openSlots, rangedOf, stepOven, stepRecycler } from '@amon/shared/game'
 import type { Inventory } from '@amon/shared/game'
-import { ANY_SLOT, ItemId, PieceKind, Side } from '@amon/shared/protocol'
+import { ANY_SLOT, ClaimState, ItemId, PieceKind, Side } from '@amon/shared/protocol'
 import type { InventorySlot } from '@amon/shared/protocol'
 import { useEffect, useRef, useState } from 'preact/hooks'
+import { isLowUpkeep, upkeepRemainingSec } from '../game/hammer.ts'
+import type { ClaimInfo } from '../game/hammer.ts'
 import type { GameSession } from '../game/session.ts'
 import { dropProblem } from '../game/stash.ts'
 import type { OpenContainer, StashState } from '../game/stash.ts'
 import type { UiState, UiStore } from '../game/state.ts'
 import { TEXTOS } from '../textos.ts'
-import { useSelect } from './hooks.ts'
+import { useSelect, useTicker } from './hooks.ts'
 import { ItemIcon } from './icons.tsx'
 
 const T = TEXTOS.container
@@ -135,6 +137,7 @@ export function Storage({ store, session }: { store: UiStore; session: GameSessi
             </>
           ) : grid(Side.Container, 0)}
           <Power open={open} session={session} />
+          {piece === PieceKind.ToolCupboard && <Cupboard open={open} session={session} />}
           <p class={problem ? 'lacks' : ''}>{problem ? T.drop[problem] : T.notes[piece] ?? (openSlots(piece) > 0 ? T.help : '')}</p>
         </section>
       )}
@@ -157,6 +160,39 @@ function Power({ open: { pieceId, piece, on, slots }, session }: { open: OpenCon
     <div class="power">
       <button type="button" class="main" disabled={!would} onClick={() => { session.toggle(pieceId) }}>{on ? T.turnOff : T.turnOn}</button>
       <span class={on ? 'on' : ''}>{would ? (on ? T.on : T.off) : recycler ? T.idle.recycler : T.idle.oven}</span>
+    </div>
+  )
+}
+
+const claimOf = (claim: ClaimInfo): ClaimInfo => claim
+
+/** Autorización y mantenimiento dentro del panel del armario (sin `confirm()`). */
+function Cupboard({ open: { pieceId }, session }: { open: OpenContainer; session: GameSession }) {
+  const claim = useSelect(session.claim, claimOf)
+  const now = useTicker(1000, claim.state === ClaimState.Own)
+  const [confirming, setConfirming] = useState(false)
+  useEffect(() => { setConfirming(false) }, [pieceId])
+  const left = upkeepRemainingSec(claim, now)
+  const low = isLowUpkeep(claim, now)
+  const TC = TEXTOS.cupboard
+  return (
+    <div class="cupboard-panel">
+      <div class={`cupboard-upkeep${low || claim.state === ClaimState.Foreign ? ' warn' : ''}`}>
+        <span>{TC.upkeep}</span>
+        <b>{claim.state === ClaimState.Own ? TEXTOS.claim.upkeep(left) : TC.notAuthorized}</b>
+      </div>
+      {!confirming ? (
+        <div class="cupboard-actions">
+          <button type="button" class="main" onClick={() => { session.authorize(pieceId) }}>{TC.authorize}</button>
+          <button type="button" onClick={() => { setConfirming(true) }}>{TC.clear}</button>
+        </div>
+      ) : (
+        <div class="cupboard-confirm">
+          <span>{TC.confirmText}</span>
+          <button type="button" class="main" onClick={() => { session.clearAuthorized(pieceId); setConfirming(false) }}>{TC.confirm}</button>
+          <button type="button" onClick={() => { setConfirming(false) }}>{TC.cancel}</button>
+        </div>
+      )}
     </div>
   )
 }

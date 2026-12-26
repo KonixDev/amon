@@ -10,6 +10,7 @@ import { CodePad } from './CodePad.tsx'
 import { Death } from './Death.tsx'
 import { Entry, Loading } from './Entry.tsx'
 import type { EntryForm } from './Entry.tsx'
+import { HammerMenu, LockMenu, PlanMenu } from './HammerMenu.tsx'
 import type { Hosted } from './Host.tsx'
 import { useUi } from './hooks.ts'
 import { Hud } from './Hud.tsx'
@@ -74,8 +75,11 @@ export function App({ store, served, quality, scripted, world, onSession }: AppP
     <>
       <Hud ui={ui} session={session} />
       {ui.panel === 'inventory' && workspace}
-      {ui.panel === 'code' && ui.code && <CodePad pad={ui.code} session={session} />}
-      {ui.death && <Death death={ui.death} session={session} />}
+      {ui.panel === 'code' && ui.code && <CodePad pad={ui.code} store={store} session={session} />}
+      {ui.panel === 'plan' && <PlanMenu store={store} session={session} />}
+      {ui.panel === 'hammer' && ui.menuPiece && <HammerMenu piece={ui.menuPiece} store={store} session={session} />}
+      {ui.panel === 'lock' && ui.menuPiece && <LockMenu piece={ui.menuPiece} store={store} session={session} />}
+      {ui.death && <Death death={ui.death} store={store} session={session} />}
       {paused && <Pause session={session} shared={shared} />}
     </>
   )

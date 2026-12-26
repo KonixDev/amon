@@ -4,6 +4,7 @@ import type { BuildPiece } from '@amon/shared/protocol'
 import { BUILD_RANGE, EXPLOSIVES, PIECES, socketTransform, validatePlacement } from '@amon/shared/game'
 import type { Placement, PlacementContext, PlacementRequest } from '@amon/shared/game'
 import { createRay, createRayHit, raycastWorld, resetHit, setRayBetween, setRayFromView } from '@amon/shared/sim'
+import type { CollisionWorld } from '@amon/shared/sim'
 
 /** Las que ofrece el plano. */
 export const PLAN_PIECES: readonly PieceKind[] = [
@@ -71,6 +72,22 @@ export function previewPlacement(
 const DROP_REACH = 4
 /** Más inclinado que esto no es un piso. */
 const FLAT = 0.9
+/** Margen al llegar a la cara de apoyo (misma regla que `blastClear` en el servidor). */
+const LOS_FACE_MARGIN = 0.08
+/** Profundidad máxima detrás de la cara golpeada: bloquea el otro lado incluso de una puerta (0,08 m). */
+const LOS_DEPTH_MARGIN = 0.025
+
+/** Línea de vista libre desde los ojos hasta el punto donde queda apoyado o pegado un colocable. */
+function hasLineOfSight(world: CollisionWorld, from: Aim, to: { x: number; y: number; z: number }): boolean {
+  const dist = Math.hypot(to.x - from.x, to.y - from.y, to.z - from.z)
+  if (dist <= 1e-4) return true
+  resetHit(hit)
+  setRayBetween(ray, from.x, from.y, from.z, to.x, to.y, to.z)
+  if (!raycastWorld(world, ray, hit)) return true
+  if (hit.distance < dist - LOS_FACE_MARGIN) return false
+  const depth = -((to.x - hit.x) * hit.nx + (to.y - hit.y) * hit.ny + (to.z - hit.z) * hit.nz)
+  return depth <= LOS_DEPTH_MARGIN
+}
 
 /**
  * Dónde quedaría un objeto que se coloca: parado en lo que se mira. Mirando una pared va al pie; un explosivo, en
@@ -84,7 +101,8 @@ export function previewObject(piece: PieceKind, eye: Aim, turn: number, ctx: Pla
   let yaw = eye.yaw + turn
   const flat = found && (hit.kind === 'terrain' || (hit.kind === 'box' && hit.ny > FLAT))
   if (EXPLOSIVES[piece] && found && hit.kind === 'box') {
-    if (!flat) yaw = Math.atan2(hit.nx, hit.nz) + turn
+    // `-z` mira hacia afuera de la cara tocada (paredes, marcos y techos); en horizontal sigue la mirada.
+    yaw = Math.hypot(hit.nx, hit.nz) > 0.05 ? Math.atan2(-hit.nx, -hit.nz) : eye.yaw + turn
   } else if (!flat) {
     // Al pie de lo que se mira, separado lo que ocupa el objeto; mirando al vacío, abajo de ese punto.
     const reach = found ? hit.distance : FREE_DISTANCE
@@ -100,5 +118,9 @@ export function previewObject(piece: PieceKind, eye: Aim, turn: number, ctx: Pla
   const request: PlacementRequest = {
     piece, targetId: hit.kind === 'box' ? hit.id : 0, socket: FREE_SOCKET, pos: { x: hit.x, y: hit.y, z: hit.z }, yaw,
   }
-  return { request, result: validatePlacement(request, ctx) }
+  const result = validatePlacement(request, ctx)
+  if ((result.ok || result.code === ActionCode.NoResources) && result.transform && !hasLineOfSight(world, eye, result.transform)) {
+    return { request, result: { ok: false, code: ActionCode.Obstructed, transform: result.transform } }
+  }
+  return { request, result }
 }
