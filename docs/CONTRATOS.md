@@ -146,6 +146,7 @@ Los proyectiles viajan por `EntityEnter`/`EntityLeave`; el cliente los simula co
 - **Contrapresión:** con más de 64 KB sin salir se saltean estados; a los 10 s o a los 2 MB se corta.
 - **Etapa 2, servidor completo:** todas las acciones 14 a 24 (`Craft`, `CancelCraft`, `Upgrade`, `Repair`, `Demolish`, `Use` incluidas cerraduras y armario, `CloseContainer`, `Transfer`, `Learn`, `DropItem`, `RespawnAt`) y la colocación de explosivos están implementadas. `Dead` si está muerto, salvo `Chat`, `Respawn` y `RespawnAt`.
 - **`GET /info`:** `game, version, protocol, worldgen, name, players, maxPlayers, seed, size, password, pvp` y `step {avgMs, p95Ms, maxMs, skipped}` de los últimos 30 s.
+- **Conexiones HTTP:** TypeScript contesta un pedido por conexión (`Connection: close`); Blood mantiene la conexión y no junta más de 32 KB de pedidos sin atender.
 
 ### Servidor como proceso
 - Compilado, los datos van en `data/` y el cliente se busca en `client/`, los dos al lado del ejecutable. `AMON_CLIENT` cambia la carpeta del cliente (acepta ruta relativa a la carpeta desde donde se abre, y no lo construye); `--data` o `AMON_DATA`, la de la partida.

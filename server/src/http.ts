@@ -68,33 +68,47 @@ function connectionOf(ws: Bun.ServerWebSocket<SocketData>): Connection {
   }
 }
 
+async function route(
+  config: ServerConfig, clientDir: string, game: GameServer, request: Request, server: HttpServer,
+): Promise<Response | undefined> {
+  const { pathname } = new URL(request.url)
+  if (request.headers.get('upgrade')?.toLowerCase() === 'websocket') {
+    if (game.connectionCount - game.playerCount >= MAX_WAITING) return new Response('Probá de nuevo', { status: 503 })
+    return server.upgrade(request, { data: { session: null } }) ? undefined : new Response('No se pudo', { status: 400 })
+  }
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return new Response('Método no permitido', { status: 405 })
+  }
+  if (pathname === '/info') {
+    // La lista de servidores la consulta desde otro origen.
+    return Response.json(serverInfo(config, game), { headers: { 'access-control-allow-origin': '*' } })
+  }
+  const path = staticPath(clientDir, pathname)
+  const file = path === null ? null : Bun.file(path)
+  if (file === null || !(await file.exists())) return new Response('No existe', { status: 404 })
+  return new Response(file, {
+    headers: {
+      'cache-control': pathname.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
+      'x-content-type-options': 'nosniff',
+    },
+  })
+}
+
 /** Capa fina: archivos del cliente, `/info` y un WebSocket (en cualquier ruta) por jugador. */
 export function startHttp(config: ServerConfig, clientDir: string, game: GameServer): HttpServer {
   return Bun.serve<SocketData>({
     hostname: config.host,
     port: config.port,
     async fetch(request, server) {
-      const { pathname } = new URL(request.url)
-      if (request.headers.get('upgrade')?.toLowerCase() === 'websocket') {
-        if (game.connectionCount - game.playerCount >= MAX_WAITING) return new Response('Probá de nuevo', { status: 503 })
-        return server.upgrade(request, { data: { session: null } }) ? undefined : new Response('No se pudo', { status: 400 })
-      }
-      if (request.method !== 'GET' && request.method !== 'HEAD') {
-        return new Response('Método no permitido', { status: 405 })
-      }
-      if (pathname === '/info') {
-        // La lista de servidores la consulta desde otro origen.
-        return Response.json(serverInfo(config, game), { headers: { 'access-control-allow-origin': '*' } })
-      }
-      const path = staticPath(clientDir, pathname)
-      const file = path === null ? null : Bun.file(path)
-      if (file === null || !(await file.exists())) return new Response('No existe', { status: 404 })
-      return new Response(file, {
-        headers: {
-          'cache-control': pathname.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
-          'x-content-type-options': 'nosniff',
-        },
+      // Lo que tira (un `Host` roto, una ruta larguísima) también se contesta acá: el 500 de Bun no cortaba.
+      const response = await route(config, clientDir, game, request, server).catch((error: unknown) => {
+        console.error(error)
+        return new Response(null, { status: 500 })
       })
+      // Un pedido por conexión (el 101 del upgrade no pasa por acá): Bun no deja pausar la lectura, y con
+      // pedidos encadenados juntaba respuestas sin tope y dejaba de atender.
+      response?.headers.set('connection', 'close')
+      return response
     },
     websocket: {
       maxPayloadLength: MAX_MESSAGE_BYTES,

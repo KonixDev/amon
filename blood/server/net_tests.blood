@@ -245,6 +245,49 @@ test "basura al azar: el servidor sigue atendiendo y no pierde conexiones" {
     }
 }
 
+test "pedidos encadenados sin parar: rx tiene tope, se contestan todos y los demás siguen atendidos" {
+    provide { std.sys.Host } {
+        let net = Net.listen("127.0.0.1", 0)?
+        net.set_info("{\"game\":\"AMON\"}")
+        let events: Vec<NetEvent> = []
+        let fd = dial(net)?
+        defer std.sys.Net.close_quiet(move fd)
+        turns(mut net, 2, mut events)?
+        let one = "GET /x HTTP/1.1\r\nHost: a\r\n\r\n"
+        let chunk = std.bytes.Bytes.new()
+        for _ in 0..2000u32 { chunk.push_str(one) }
+        let other = dial(net)?
+        defer std.sys.Net.close_quiet(move other)
+        let info = std.bytes.Bytes.new()
+        let got = std.bytes.Bytes.new()
+        let sent: u64 = 0
+        for turn in 0..400u32 {
+            sent += std.sys.Net.send_from(fd, chunk, sent % chunk.len()) ?? 0
+            if turn == 100 { std.sys.Net.send(other, "GET /info HTTP/1.1\r\nHost: a\r\n\r\n")? }
+            turns(mut net, 1, mut events)?
+            assert net.conns[0].rx.len() <= MAX_HEAD + READ_BYTES
+            let _ = std.sys.Net.recv_upto(fd, mut got, 65536) ?? 0
+            let _ = std.sys.Net.recv_upto(other, mut info, 65536) ?? 0
+        }
+        assert info.to_str()?.contains("{\"game\":\"AMON\"}")
+        // Deja de mandar: lo que quedó en el camino se contesta todo.
+        let quiet: u32 = 0
+        while quiet < 100 {
+            turns(mut net, 1, mut events)?
+            assert net.conns[0].rx.len() <= MAX_HEAD + READ_BYTES
+            if (std.sys.Net.recv_upto(fd, mut got, 65536) ?? 0) > 0 { quiet = 0 } else { quiet += 1 }
+        }
+        let whole = sent / one.len()
+        assert whole > 1000 && got.to_str()?.split("404 Not Found").len() == whole + 1
+        // Sigue abierta: se termina el pedido que salió a medias (o va uno más) y también se contesta.
+        got.clear()
+        std.sys.Net.send(fd, one[sent % one.len()..])?
+        assert hear(mut net, fd, mut got, mut events)?
+        assert got.to_str()?.contains("404 Not Found") && net.open_count() == 2
+        net.shutdown()
+    }
+}
+
 test "el puerto ocupado se distingue de cualquier otra falla" {
     provide { std.sys.Host } {
         let net = Net.listen("127.0.0.1", 0)?
