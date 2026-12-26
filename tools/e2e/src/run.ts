@@ -1,23 +1,28 @@
 /**
  * Pruebas con navegadores de verdad (Chrome instalado). Construye el cliente si hace falta.
  *
- *   bun run e2e                 todo, en filas que corren a la vez
+ *   bun run e2e                 todo lo que corre contra el servidor TypeScript, en filas que corren a la vez
  *   bun run e2e juego           una sola: juego, teclado, puerta, mundo, armas, fabricar, base o sitio
+ *
+ * `sitio` recorre los edificios, que solo tiene el servidor Blood: sin AMON_SERVIDOR se saltea (y pedida a mano,
+ * falla). Para correrla, con el cliente Blood armado (`bun blood/scripts/build.ts`) y el servidor compilado
+ * (`blood/scripts/blood.sh build amon.server.main -o <binario>`):
+ *
+ *   AMON_SERVIDOR=<binario> AMON_CLIENT=<blood/dist/client> bun run e2e sitio juego
  *
  * Las capturas quedan en tools/e2e/salida/. Con AMON_VER=1 muestra también la consola del servidor.
  */
 import { join } from 'node:path'
 import { buildClient, clientIsStale } from '../../../server/src/client-build.ts'
 import { ROOT } from './lib.ts'
+import { planRun, summary } from './plan.ts'
 
-const LANES = [['juego', 'mundo'], ['teclado', 'puerta', 'armas'], ['fabricar', 'base', 'sitio']] as const
-const all: readonly string[] = LANES.flat()
-const asked = process.argv.slice(2)
-const unknown = asked.find((name) => !all.includes(name))
-if (unknown !== undefined) {
-  console.error(`No conozco «${unknown}». Hay: ${all.join(', ')}`)
-  process.exit(2)
+const plan = planRun(process.argv.slice(2), process.env)
+if ('error' in plan) {
+  console.error(plan.error)
+  process.exit(plan.code)
 }
+for (const note of plan.notes) console.log(note)
 if (clientIsStale(ROOT)) await buildClient(ROOT)
 
 const children = new Set<Bun.Subprocess>()
@@ -39,11 +44,10 @@ async function runOne(name: string): Promise<{ name: string; ok: boolean; output
 }
 
 const started = Date.now()
-const results = (await Promise.all(LANES.map(async (lane) => {
+const results = (await Promise.all(plan.lanes.map(async (lane) => {
   const done = []
   for (const name of lane) {
     if (interrupted !== null) break
-    if (asked.length > 0 && !asked.includes(name)) continue
     const result = await runOne(name)
     console.log(result.output)
     done.push(result)
@@ -56,5 +60,5 @@ if (interrupted !== null) {
   process.exit(interrupted)
 }
 const bad = results.filter((r) => !r.ok).map((r) => r.name)
-console.log(bad.length === 0 ? `TODO BIEN (${Math.round((Date.now() - started) / 1000)} s)` : `FALLÓ: ${bad.join(', ')}`)
+console.log(summary(bad, plan.skipped, Math.round((Date.now() - started) / 1000)))
 process.exit(bad.length === 0 ? 0 : 1)

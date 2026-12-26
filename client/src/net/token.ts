@@ -1,5 +1,7 @@
 /** Identidad por servidor: 32 bytes al azar guardados en esta PC. Nunca se le manda a otro servidor. */
 
+import { MAX_NAME } from '@amon/shared/protocol'
+
 const KEY = 'amon.token.'
 
 export type TokenStore = Pick<Storage, 'getItem' | 'setItem'>
@@ -24,6 +26,13 @@ export function read(store: TokenStore | null, key: string): string | null {
   } catch {
     return null
   }
+}
+
+/** El nombre guardado. Uno más largo de lo que entra en el saludo (tocado a mano) se recorta, sin partir un par sustituto. */
+export function storedName(store: TokenStore | null, key: string): string {
+  const cut = (read(store, key) ?? '').slice(0, MAX_NAME)
+  const last = cut.charCodeAt(cut.length - 1)
+  return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut
 }
 
 export function browserStore(): TokenStore | null {

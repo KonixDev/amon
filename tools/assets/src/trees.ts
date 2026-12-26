@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync } from 'node:fs'
+import { copyFileSync } from 'node:fs'
 import { join } from 'node:path'
 import sharp from 'sharp'
 import { SOURCE_DIR, rawDir, runBlender } from './blender.ts'
@@ -22,7 +22,6 @@ const FOLIAGE = ['needles_spruce', 'needles_pine', 'leaves_bush', 'leaves_birch'
 /** Baja un material de ambientCG y deja sus mapas de 1K en `ambientcg/<id>/`. */
 async function ambientMaps(id: string): Promise<void> {
   const dir = ensureDir(join(CACHE_DIR, 'ambientcg', id))
-  if (existsSync(join(dir, `${id}_1K-JPG_Color.jpg`))) return
   const zip = await download(`https://ambientcg.com/get?file=${id}_1K-JPG.zip`, join(dir, `${id}.zip`))
   const unzip = Bun.spawnSync(['unzip', '-qoj', zip, `${id}_1K-JPG_*.jpg`, '-d', dir])
   if (unzip.exitCode !== 0) throw new Error(`No se pudo abrir ${id} de ambientCG`)

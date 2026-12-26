@@ -1,18 +1,26 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { CACHE_DIR, ensureDir } from './paths.ts'
+import { download } from './polyhaven.ts'
 
 const PAGE = 'https://quaternius.itch.io/universal-animation-library'
 const UPLOAD = '17958403'
-const SHA256 = 'cc73fc4e495b82958207316596317a3f40b9fa38065bde1027937452da537724'
 const MODEL = 'Universal Animation Library[Standard]/Unreal-Godot/UAL1_Standard.glb'
 
 /** Baja la versión gratuita oficial (CC0) desde itch.io y devuelve el .glb con cuerpo, esqueleto y clips. */
 export async function animationLibrary(): Promise<string> {
   const dir = ensureDir(join(CACHE_DIR, 'quaternius'))
   const model = join(dir, MODEL)
-  if (existsSync(model)) return model
+  const zip = join(dir, 'ual.zip')
+  // El enlace de itch.io es temporal: el hash se anota por la página y el número de archivo.
+  await download(`${PAGE}/file/${UPLOAD}`, zip, fromItch)
+  // Se vuelve a abrir siempre: lo que se usa sale del paquete controlado.
+  const unzip = Bun.spawnSync(['unzip', '-qo', zip, '-d', dir])
+  if (unzip.exitCode !== 0 || !existsSync(model)) throw new Error('No se pudo abrir el paquete de Quaternius')
+  return model
+}
 
+async function fromItch(): Promise<Response> {
   const jar = new Map<string, string>()
   const request = async (url: string, body?: URLSearchParams): Promise<Response> => {
     const cookie = [...jar].map(([key, value]) => `${key}=${value}`).join('; ')
@@ -37,13 +45,5 @@ export async function animationLibrary(): Promise<string> {
   }
 
   const downloadPage = await link(`${PAGE}/download_url`, await token(await request(PAGE)))
-  const file = await link(`${PAGE}/file/${UPLOAD}?source=game_download`, await token(await request(downloadPage)))
-  const data = new Uint8Array(await (await fetch(file)).arrayBuffer())
-  const hash = new Bun.CryptoHasher('sha256').update(data).digest('hex')
-  if (hash !== SHA256) throw new Error(`El paquete de Quaternius cambió: ${hash}`)
-  const zip = join(dir, 'ual.zip')
-  await Bun.write(zip, data)
-  const unzip = Bun.spawnSync(['unzip', '-qo', zip, '-d', dir])
-  if (unzip.exitCode !== 0 || !existsSync(model)) throw new Error('No se pudo abrir el paquete de Quaternius')
-  return model
+  return fetch(await link(`${PAGE}/file/${UPLOAD}?source=game_download`, await token(await request(downloadPage))))
 }

@@ -20,7 +20,7 @@ const LOOK_NAMES = Object.keys(HAND_LOOKS) as HandLook[]
 /** Cueros y telas que se leen punto por punto sobre la mano. */
 export const HAND_CLOTHS = ['brown_leather', 'rough_linen', 'denim_fabric'] as const
 
-const MAKEHUMAN = 'https://raw.githubusercontent.com/makehumancommunity/makehuman/master/makehuman/data'
+const MAKEHUMAN = 'https://raw.githubusercontent.com/makehumancommunity/makehuman/a8bc2d54ff0ac92e78ff71431b1023eda42bf482/makehuman/data'
 const SOURCES: ReadonlyArray<readonly [url: string, file: string]> = [
   ['https://download.blender.org/demo/asset-bundles/human-base-meshes/human-base-meshes-bundle-v1.4.1.zip', 'studio/bundle.zip'],
   ['https://files.makehumancommunity.org/asset_packs/makehuman_system_assets/makehuman_system_assets_cc0.zip', 'mh/sys.zip'],

@@ -55,3 +55,7 @@ test('la CSP no deja código de afuera ni armado al vuelo', () => {
   expect(CSP).toStartWith("default-src 'none'")
   expect(CSP).not.toContain('unsafe-inline')
 })
+
+test('la CSP deja cargar las fuentes instaladas y ninguna de afuera', () => {
+  expect(CSP.split('; ')).toContain("font-src 'self'")
+})

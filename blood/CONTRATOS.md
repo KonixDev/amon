@@ -32,7 +32,7 @@ Un paquete no usa a otro que no esté en su `package.blood`. `caps: []` en todo 
 - **Números:** en TypeScript todo es f64. Acá también: se calcula en `f64`, en el mismo orden de operaciones, y `f32` aparece solo donde allá hay `Float32Array` o `Math.fround` (`.to_f32()`). `Math.imul`, `>>>` y compañía van en `u32`/`i32` con `@overflow(wrap)` o `wrapping_*`. `Math.round(x)` no es `(x + 0.5).floor()` en los bordes: ver `js_round` en `protocol/codec.blood`. En `worldgen`, solo `+ - * /`, enteros, `sqrt`, `floor`, `abs`, `min` y `max`: ni `mul_add` ni trigonometría.
 - Enumerados de red: `u8` con constantes (`amon.protocol.ItemId.WOOD`). `null` es `Option`. Inventarios: `mut` + `bool`, todo o nada.
 - Lo que llega por red es hostil: tamaño, rango y finitud antes de usarlo, sin `[i]` que pueda pasarse ni aritmética que pueda desbordar (en Blood las dos cosas frenan el programa). Tablas con claves que elige un cliente: `std.SecureMap`.
-- Código e identificadores en inglés; comentarios y textos visibles en español rioplatense. Los textos, solo en `ui/textos.blood` y `server/texts.blood`.
+- Código e identificadores en inglés; comentarios y textos visibles en español rioplatense. Los textos, solo en `ui/textos.blood` y `server/texts.blood`. La excepción es `web/puente/textos.ts`: lo que dice el puente cuando el juego no puede hablar (todavía no arrancó o se cayó).
 - Sin copias escondidas en lo que corre por paso o por cuadro: búferes reutilizados, `get_view`, `v[i]`.
 - Tests en `*_tests.blood` al lado del código. Cada caso de las pruebas de TypeScript del módulo tiene el suyo.
 

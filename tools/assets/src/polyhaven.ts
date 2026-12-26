@@ -1,6 +1,6 @@
-import { existsSync, renameSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { CACHE_DIR, ensureDir } from './paths.ts'
+import { CACHE_DIR, TOOL_DIR, ensureDir } from './paths.ts'
 
 const API = 'https://api.polyhaven.com'
 const HEADERS = { 'User-Agent': 'asset-pipeline/1.0' }
@@ -11,29 +11,70 @@ interface RemoteFile {
 }
 type FileTree = { [key: string]: FileTree | RemoteFile }
 
-const inFlight = new Map<string, Promise<string>>()
+/** SHA-256 de cada original que se baja: lo que llega, y lo que ya está en el caché, tiene que coincidir. */
+export const HASHES_FILE = join(TOOL_DIR, 'descargas.json')
 
-/** Dos materiales pueden pedir el mismo mapa a la vez: se baja una sola vez. */
-export function download(url: string, target: string): Promise<string> {
-  const pending = inFlight.get(target) ?? fetchTo(url, target).finally(() => inFlight.delete(target))
-  inFlight.set(target, pending)
-  return pending
-}
+type Get = () => Promise<Response>
 
-async function fetchTo(url: string, target: string): Promise<string> {
-  if (existsSync(target)) return target
-  const response = await fetch(url, { headers: HEADERS })
+async function body(url: string, get: Get): Promise<Uint8Array> {
+  const response = await get()
   if (!response.ok) throw new Error(`No se pudo bajar ${url}: ${response.status}`)
-  ensureDir(dirname(target))
-  const partial = `${target}.part`
-  await Bun.write(partial, await response.arrayBuffer())
-  renameSync(partial, target)
-  return target
+  return new Uint8Array(await response.arrayBuffer())
 }
 
+function save(target: string, data: Uint8Array): void {
+  ensureDir(dirname(target))
+  writeFileSync(`${target}.part`, data)
+  renameSync(`${target}.part`, target)
+}
+
+const readHashes = (file: string): Record<string, string> => JSON.parse(readFileSync(file, 'utf8')) as Record<string, string>
+
+function annotate(file: string, url: string, hash: string): void {
+  const all = Object.entries({ ...readHashes(file), [url]: hash }).sort(([a], [b]) => (a < b ? -1 : 1))
+  writeFileSync(file, `${JSON.stringify(Object.fromEntries(all), null, 2)}\n`)
+}
+
+/**
+ * Baja `url` a `target` y controla el hash anotado. `record` anota las direcciones que faltan con lo que contesta el
+ * servidor en ese momento; las ya anotadas se controlan igual. `get` = cómo pedirlo, si no es un GET directo.
+ */
+export function downloader(hashesFile: string, record: boolean): (url: string, target: string, get?: Get) => Promise<string> {
+  const inFlight = new Map<string, Promise<string>>()
+
+  async function fetchTo(url: string, target: string, get: Get): Promise<string> {
+    const expected = readHashes(hashesFile)[url]
+    if (expected === undefined && !record) {
+      throw new Error(`No está anotado el hash de ${url}. Para sumarlo, corré lo mismo con AMON_ASSETS_ANOTAR=1 (tools/assets/README.md).`)
+    }
+    // Para anotar no vale lo del caché: nadie sabe de dónde salió.
+    const cached = expected !== undefined && existsSync(target)
+    const data = cached ? new Uint8Array(await Bun.file(target).arrayBuffer()) : await body(url, get)
+    const hash = new Bun.CryptoHasher('sha256').update(data).digest('hex')
+    if (expected !== undefined && hash !== expected) {
+      const what = cached ? `${target} (borralo y volvé a correr)` : `Lo que llegó de ${url}`
+      throw new Error(`${what} no coincide con el hash anotado: tiene ${hash} y se esperaba ${expected}`)
+    }
+    if (!cached) save(target, data)
+    if (expected === undefined) annotate(hashesFile, url, hash)
+    return target
+  }
+
+  /** Dos materiales pueden pedir el mismo mapa a la vez: se baja una sola vez. */
+  return (url, target, get = () => fetch(url, { headers: HEADERS })) => {
+    const pending = inFlight.get(target) ?? fetchTo(url, target, get).finally(() => inFlight.delete(target))
+    inFlight.set(target, pending)
+    return pending
+  }
+}
+
+export const download = downloader(HASHES_FILE, process.env['AMON_ASSETS_ANOTAR'] === '1')
+
+/** La lista de archivos cambia del lado de Poly Haven: no se anota. Lo que se controla son los archivos que nombra. */
 async function fileTree(id: string): Promise<FileTree> {
-  const cached = await download(`${API}/files/${id}`, join(CACHE_DIR, 'polyhaven', id, 'files.json'))
-  return (await Bun.file(cached).json()) as FileTree
+  const file = join(CACHE_DIR, 'polyhaven', id, 'files.json')
+  if (!existsSync(file)) save(file, await body(`${API}/files/${id}`, () => fetch(`${API}/files/${id}`, { headers: HEADERS })))
+  return (await Bun.file(file).json()) as FileTree
 }
 
 function pick(tree: FileTree, id: string, ...path: string[]): RemoteFile {

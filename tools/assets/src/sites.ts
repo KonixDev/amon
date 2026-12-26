@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { rawDir, runBlender } from './blender.ts'
 import { type PackOptions, packModel } from './glb.ts'
 import { ASSETS_DIR, REPO_DIR, ensureDir } from './paths.ts'
+import { modelGltf, textureMap } from './polyhaven.ts'
 
 /**
  * Los edificios de los sitios: cada `blender/sites/<sitio>.py` deja el modelo crudo y `blood/sites/<sitio>.blood`; acá se
@@ -21,9 +22,18 @@ const OWN_TEXTURES: Readonly<Record<string, PackOptions>> = {
   },
 }
 
+/** Originales que lee el script de un sitio desde la carpeta temporal: se bajan antes de correr Blender. */
+const SOURCES: Readonly<Record<string, () => Promise<unknown>>> = {
+  // Las piedras de los montones y del piso, y el pasto seco del suelo.
+  radar_base: () => Promise.all([modelGltf('rock_moss_set_01', '2k'), textureMap('sparse_grass', 'Diffuse', '2k'), textureMap('sparse_grass', 'nor_gl', '2k')]),
+}
+
 export async function buildSite(name: string, blender = true): Promise<void> {
   const raw = ensureDir(rawDir('sites'))
-  if (blender) await runBlender(`sites/${name}.py`, [raw, join(REPO_DIR, 'blood', 'sites')])
+  if (blender) {
+    await SOURCES[name]?.()
+    await runBlender(`sites/${name}.py`, [raw, join(REPO_DIR, 'blood', 'sites')])
+  }
   const target = join(ASSETS_DIR, 'models', 'sites', `${name}.glb`)
   await packModel(join(raw, `${name}.glb`), target, { keepNames: true, ...OWN_TEXTURES[name] })
   console.log(`sitio ${name}: ${(statSync(target).size / 1024).toFixed(0)} KB`)

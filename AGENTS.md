@@ -25,4 +25,5 @@
 - `bun run test:browser`: hash de 64 sectores en Chromium (antes, una vez, `bunx playwright install chromium`).
 - `bun start` y jugar: `http://localhost:28900/`. Ver el mapa de una semilla: `/?seed=7&size=4096`; volar: `/?volar=1`.
 - `bun run e2e`: servidor real y dos Chrome (verse, talar, construir, pelear, bolsa, reinicios, clave, IP de la red), con capturas en `tools/e2e/salida/`. No corre en CI: si tocás cliente, servidor o protocolo, corrélo vos.
+  - La tanda `sitio` (edificios) solo pasa contra Blood: sin `AMON_SERVIDOR` se saltea. Con el cliente y el servidor Blood armados: `AMON_SERVIDOR=<binario> AMON_CLIENT=<blood/dist/client> bun run e2e sitio`.
 - `bun run medir`: entrada y cuadros por segundo; solo, con la máquina tranquila.

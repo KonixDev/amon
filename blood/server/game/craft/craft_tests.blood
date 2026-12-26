@@ -567,6 +567,139 @@ test "sitios: una partida guardada sin edificios muda sus cajas adentro, con lo 
     }
 }
 
+/// Una partida recién puesta en el mundo de semilla 7, sin jugadores.
+priv fn ct_sites() -> Core {
+    let world = amon.worldgen.create_world(amon.worldgen.WorldParams { seed: 7, size: 2048 })
+    let g = Core.new(move world, Rules { max_players: 5, pvp: true, gather_rate: 1.0, test_kit: false, upkeep: true }, 1)
+    place_site_pieces(mut g)
+    g
+}
+priv fn ct_row(g: Core, id: u32) -> SavedPiece {
+    let i = g.pieces.at(id) ?? { assert false; 0 }
+    g.pieces.rows[i].clone()
+}
+priv fn ct_recyclers(g: Core) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for row in g.pieces.rows { if row.piece.piece == amon.protocol.PieceKind.RECYCLER { out.push(row.piece.id) } }
+    assert !out.is_empty()
+    out
+}
+priv fn ct_site_of(g: Core, id: u32) -> u64 { ((ct_row(g, id).extra.spot ?? 0) / SITE_SPOTS).to_u64() }
+/// ¿Se pisa con algo del edificio de su sitio?
+priv fn ct_in_building(g: Core, id: u32) -> bool {
+    let own: Vec<amon.sim.Collider> = []
+    amon.game.piece_colliders(placed_of(ct_row(g, id).piece), mut own)
+    let solids: Vec<amon.sim.Collider> = []
+    g.terrain.sites.solids_of(ct_site_of(g, id), mut solids)
+    for c in solids { if amon.game.shapes_overlap(own[0], c, 0.02) { return true } }
+    false
+}
+priv fn ct_carry(mut g: Core, id: u32, pos: amon.protocol.Vec3) {
+    let row = g.drop_piece(id) ?? { assert false; return }
+    row.piece.pos = pos
+    g.add_piece(move row)
+}
+/// Lo deja parado adentro de la pared más fina y alta de su edificio; si no hay, adentro de cualquier caja alta.
+priv fn ct_bury(mut g: Core, id: u32) {
+    let solids: Vec<amon.sim.Collider> = []
+    g.terrain.sites.solids_of(ct_site_of(g, id), mut solids)
+    let wall: Option<amon.sim.Collider> = .None
+    for c in solids {
+        if c.hy < 1.0 { continue }
+        if wall.is_none() || std.f64.min(c.hx, c.hz) <= 0.3 { wall = .Some(c) }
+        if std.f64.min(c.hx, c.hz) <= 0.3 { break }
+    }
+    let c = wall ?? { assert false; return }
+    ct_carry(mut g, id, amon.protocol.Vec3 { x: c.x, y: c.y - c.hy, z: c.z })
+    assert ct_in_building(g, id)
+}
+
+test "sitios: un reciclador guardado adentro de una pared se muda con lo que tenía, y una sola vez" {
+    let g = ct_sites()
+    let count = g.pieces.rows.len()
+    for id in ct_recyclers(g) {
+        ct_bury(mut g, id)
+        let i = g.pieces.at(id) ?? { assert false; 0 }
+        let items = g.pieces.rows[i].items.clone() ?? []
+        items[0] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.METAL_ORE, count: 5 }
+        g.pieces.rows[i].items = .Some(move items)
+        let _ = g.dirty_pieces.remove(id)
+        let before = ct_row(g, id)
+        place_site_pieces(mut g)
+        let after = ct_row(g, id)
+        assert !ct_in_building(g, id) && after.piece.pos != before.piece.pos
+        assert after.extra.spot == before.extra.spot && after.items == before.items && g.dirty_pieces.changed.contains(id)
+        assert (g.terrain.ground(after.piece.pos.x, after.piece.pos.z) ?? -99.0) - after.piece.pos.y < 0.3
+        // Volver a abrir la partida lo deja donde quedó.
+        place_site_pieces(mut g)
+        assert ct_row(g, id).piece.pos == after.piece.pos && g.pieces.rows.len() == count
+    }
+}
+
+test "sitios: un reciclador que quedó debajo de una caja mudada también se corre" {
+    let g = ct_sites()
+    let id = ct_recyclers(g)[0]
+    let crate = (ct_site_of(g, id).to_u32()) * SITE_SPOTS
+    let at = amon.protocol.Vec3 {}
+    for row in g.pieces.rows { if row.extra.spot == .Some(crate) { at = row.piece.pos } }
+    ct_carry(mut g, id, at)
+    place_site_pieces(mut g)
+    assert ct_row(g, id).piece.pos != at
+}
+
+test "sitios: un reciclador libre se queda donde está guardado" {
+    let g = ct_sites()
+    for id in ct_recyclers(g) {
+        let at = ct_row(g, id).piece.pos
+        let near = amon.protocol.Vec3 { x: at.x + 0.2, y: at.y, z: at.z }
+        ct_carry(mut g, id, near)
+        assert !ct_in_building(g, id)
+        place_site_pieces(mut g)
+        assert ct_row(g, id).piece.pos == near
+    }
+}
+
+test "sitios: el reciclador mudado no cae sobre lo que construyeron los jugadores" {
+    let first = ct_sites()
+    let id = ct_recyclers(first)[0]
+    ct_bury(mut first, id)
+    place_site_pieces(mut first)
+    let chosen = ct_row(first, id).piece.pos
+    // Una bolsa de dormir no frena a nadie, pero tampoco se le pone nada encima.
+    for kind in [amon.protocol.PieceKind.SMALL_BOX, amon.protocol.PieceKind.SLEEPING_BAG] {
+        let g = ct_sites()
+        let same = ct_recyclers(g)[0]
+        ct_bury(mut g, same)
+        let mine = g.new_id()
+        g.add_piece(SavedPiece { piece: amon.protocol.BuildPiece { id: mine, piece: kind, tier: amon.protocol.Tier.WOOD, pos: chosen, yaw: 0.0, hp: 100, owner: 7 }, placed_at: 0.0, items: .None, extra: PieceExtra {} })
+        place_site_pieces(mut g)
+        let pos = ct_row(g, same).piece.pos
+        assert !ct_in_building(g, same) && (pos.x - chosen.x).hypot(pos.z - chosen.z) > 1.0
+    }
+}
+
+test "sitios: sin lugar libre, el reciclador encerrado se queda donde está" {
+    let g = ct_sites()
+    let id = ct_recyclers(g)[0]
+    ct_bury(mut g, id)
+    let at = ct_row(g, id).piece.pos
+    let home = g.terrain.sites.placed[ct_site_of(g, id)]
+    let side = (home.radius / 3.0).floor().to_i64() + 1
+    // Cimientos de 3 m en todo el sitio.
+    for ix in -side..=side {
+        for iz in -side..=side {
+            let piece = amon.protocol.BuildPiece {
+                id: g.new_id(), piece: amon.protocol.PieceKind.FOUNDATION, tier: amon.protocol.Tier.WOOD,
+                pos: amon.protocol.Vec3 { x: home.x + ix.to_f64() * 3.0, y: home.y, z: home.z + iz.to_f64() * 3.0 }, yaw: 0.0, hp: 100, owner: 7,
+            }
+            g.add_piece(SavedPiece { piece, placed_at: 0.0, items: .None, extra: PieceExtra {} })
+        }
+    }
+    let count = g.pieces.rows.len()
+    place_site_pieces(mut g)
+    assert ct_row(g, id).piece.pos == at && g.pieces.rows.len() == count
+}
+
 test "la caja de chatarra se vacía, no acepta nada y vuelve a los 10 minutos sin nadie cerca" {
     let g = ct_core()
     let scrap = amon.protocol.ItemId.SCRAP

@@ -4,6 +4,10 @@
 
 - **Blender 4.5** en `/Applications`, o su ruta en `BLENDER` (sirve el del .dmg sin instalar). Corre sin ventana, hasta tres a la vez.
 - Los originales quedan en una carpeta temporal (`AMON_ASSETS_CACHE` para elegirla), nunca en el repo.
+- **Cada original tiene su SHA-256** en `descargas.json` (`url: hash`), y se controla al bajar y también lo que ya está en el caché. Si no coincide, o la dirección no está anotada, falla. Las listas de archivos de `api.polyhaven.com` cambian y no se anotan; los archivos que nombran, sí.
+  - Para sumar un original nuevo: corré lo que lo usa con `AMON_ASSETS_ANOTAR=1` (por ejemplo `AMON_ASSETS_ANOTAR=1 bun tools/assets/src/build.ts hands`). Lo vuelve a bajar, anota lo que falte y nunca pisa un hash ya anotado. Revisá el diff antes de commitearlo.
+  - Si un original cambió de verdad del otro lado, borrá su renglón y anotalo de nuevo, después de mirar qué cambió.
+  - Rocketbox y MakeHuman se piden por SHA de commit, no por `master`.
 - **Objetos de la etapa 2** (`src/items.ts`): `blender/arms.py` lo que va en la mano, `blender/placeables.py` lo que se apoya, con las piezas de `blender/kit.py`. Agregar uno: su función en el script, su receta en `RECIPES` (de ahí salen los créditos) y su tope en `limits.ts`.
 - Íconos: `icons/sheet.webp` se recorta con sharp y los que no trae, o no coinciden con el modelo, se dibujan en el Chromium de Playwright. Los `icon_*` de `arms.py` (munición, polvos, curación) existen solo para su ícono. `icons` necesita los modelos ya armados.
 - `bun test` controla créditos, topes de triángulos, pesos y que `assets/manifest.json` coincida con el disco.

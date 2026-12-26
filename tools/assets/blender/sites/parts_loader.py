@@ -235,6 +235,9 @@ HALF = 1.46
 
 
 def bucket(s, tone):
+    # Choque propio: quebrada en la articulación, la punta izquierda sale de la caja de la pala. De la cuchilla al
+    # lomo, sin los dientes (se pisan) y sin llegar a las ruedas.
+    s.solid((0, 0.63, -3.40), (2 * HALF + 0.04, 1.26, 1.60))
     inside = worn((0.86, 0.80, 0.74), 0.15)
     n = len(BUCKET)
     normal = []

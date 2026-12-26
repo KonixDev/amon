@@ -6,7 +6,7 @@ import { parseHost } from '../src/net/address.ts'
 import { ServerClock, unwrapTime } from '../src/net/clock.ts'
 import { Connection } from '../src/net/connection.ts'
 import type { ConnectionEvents } from '../src/net/connection.ts'
-import { tokenFor } from '../src/net/token.ts'
+import { storedName, tokenFor } from '../src/net/token.ts'
 
 test('reloj: con ida y vuelta de 150 ms y colas al azar queda a menos de 15 ms', () => {
   const clock = new ServerClock()
@@ -148,4 +148,14 @@ test('conexión: un rechazo o un servidor que no está no se reintentan', async 
   nobody.connect()
   await b.until('failed')
   expect(b.log).toEqual(['failed'])
+})
+
+test('nombre guardado: el que no entra en el saludo se recorta sin partir un par sustituto', () => {
+  const stored = (value: string | null): string => storedName({ getItem: () => value, setItem: () => undefined }, 'amon.name')
+  expect(stored('a'.repeat(40))).toBe('a'.repeat(24))
+  expect(stored(`${'a'.repeat(23)}😀`)).toBe('a'.repeat(23))
+  expect(stored(`${'a'.repeat(22)}😀bb`)).toBe(`${'a'.repeat(22)}😀`)
+  expect(stored('Ana 😀')).toBe('Ana 😀')
+  expect(stored(null)).toBe('')
+  expect(storedName(null, 'amon.name')).toBe('')
 })

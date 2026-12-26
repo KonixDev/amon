@@ -3,7 +3,7 @@ import { GameSession } from '../game/session.ts'
 import type { UiStore } from '../game/state.ts'
 import { socketUrl } from '../net/address.ts'
 import { desktop } from '../net/desktop.ts'
-import { browserStore, read, tokenFor } from '../net/token.ts'
+import { browserStore, read, storedName, tokenFor } from '../net/token.ts'
 import type { Quality } from '../render/api.ts'
 import { TEXTOS } from '../textos.ts'
 import { CodePad } from './CodePad.tsx'
@@ -36,7 +36,7 @@ export function App({ store, served, quality, scripted, world, onSession }: AppP
   const [session, setSession] = useState<GameSession | null>(null)
   const storage = useMemo(browserStore, [])
   const [form, setForm] = useState<EntryForm>(() => ({
-    name: read(storage, NAME_KEY) ?? '', host: served ?? read(storage, HOST_KEY) ?? 'localhost', password: '',
+    name: storedName(storage, NAME_KEY), host: served ?? read(storage, HOST_KEY) ?? 'localhost', password: '',
   }))
 
   /** Direcciones para pasarle a otro, mientras la partida es de esta PC. */

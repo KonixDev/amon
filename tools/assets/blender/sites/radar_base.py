@@ -18,6 +18,8 @@ from common_site import BOTH, FAR, NEAR, UV, Site, lerp
 
 OUT, DATA = sys.argv[sys.argv.index("--") + 1:][:2]
 CACHE = os.path.join(OUT, "..", "..")
+# Los baja `src/sites.ts` antes de correr este script.
+ROCK_SCAN = os.path.join(CACHE, "polyhaven", "rock_moss_set_01", "2k")
 GROUND, TUFT, FENCE, ROCK = "radar_ground", "radar_tuft", "radar_fence", "radar_rock"
 OWN = {GROUND: 0.95, TUFT: 0.85, FENCE: 0.6, ROCK: 0.9}
 THIN = {TUFT, FENCE, "glass_dirty", "lamp_glow"}
@@ -936,7 +938,7 @@ fence([(46, 34), (34, 46), (18, 55), (0, 57), (-18, 54), (-36, 44)], 0.25, "c15"
 
 def load_rocks():
     """Piedras escaneadas (Poly Haven): cada una como lista de caras ya reducidas."""
-    folder = os.path.join(CACHE, "bosque_rock_moss_set_01")
+    folder = ROCK_SCAN
     before = set(bpy.data.objects)
     bpy.ops.import_scene.gltf(filepath=os.path.join(folder, "rock_moss_set_01.gltf"))
     out = []
@@ -1097,7 +1099,7 @@ q = np.stack([tone * 0.95, tone * 0.84, tone * 0.74, alpha], -1)
 save_image(FENCE, q)
 ph = os.path.join(CACHE, "polyhaven", "sparse_grass")
 for src, dst in ((os.path.join(ph, "Diffuse_2k.jpg"), f"{GROUND}.color.jpg"), (os.path.join(ph, "nor_gl_2k.jpg"), f"{GROUND}.normal.jpg"),
-                 (os.path.join(CACHE, "bosque_rock_moss_set_01", "textures", "rock_moss_set_01_diff_2k.jpg"), f"{ROCK}.color.jpg"),
-                 (os.path.join(CACHE, "bosque_rock_moss_set_01", "textures", "rock_moss_set_01_nor_gl_2k.jpg"), f"{ROCK}.normal.jpg")):
+                 (os.path.join(ROCK_SCAN, "textures", "rock_moss_set_01_diff_2k.jpg"), f"{ROCK}.color.jpg"),
+                 (os.path.join(ROCK_SCAN, "textures", "rock_moss_set_01_nor_gl_2k.jpg"), f"{ROCK}.normal.jpg")):
     shutil.copyfile(src, os.path.join(OUT, dst))
 s.save(OUT, DATA, "base de radar")
