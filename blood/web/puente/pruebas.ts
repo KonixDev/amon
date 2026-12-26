@@ -26,7 +26,7 @@ export function exposeForTests(module: Module, scripted: boolean): void {
       tally: () => ask('tally'),
       setting: (id: number, value: number) => { ask('setting', id, value) },
       fell: (stone: number) => { ask('fell', stone) },
-      hold: (item: number, aiming: number, hands = 0) => { ask('hold', item, aiming, hands) },
+      hold: (item: number, aiming: number, hands = 0, stride = -1) => { ask('hold', item, aiming, hands, stride) },
     })
     return
   }

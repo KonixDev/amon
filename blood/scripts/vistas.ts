@@ -6,6 +6,7 @@
  * `camino` y `claro` se eligen a la altura de los ojos, como las láminas de referencia; el resto son las de `tools/medir`.
  * `--mano 11,1,5`: cada objeto (número de `ItemId`) en la primera persona, en la cadera y apuntando, en la primera vista pedida.
  * `--espera 500`: milisegundos antes de cada una de esas capturas; con menos de 500 todavía se está sacando.
+ * `--corre 0,0.25,0.5,0.75`: en vez de apuntando, corriendo, congelado en esos momentos de la zancada.
  * `--manos 0,1,2,3`: con cuáles de las manos que se eligen en Opciones (de fábrica, la primera).
  * `--sitio rail_station` (o los demás): parado en el camino que llega, mirando el edificio, y dos vistas más de cerca.
  */
@@ -26,6 +27,7 @@ const quality = option('calidad', 'medium')
 const siteName = option('sitio', '')
 const held = option('mano', '').split(',').filter(Boolean).map(Number)
 const hands = option('manos', '0').split(',').map(Number)
+const strides = option('corre', '').split(',').filter(Boolean).map(Number)
 const pause = Number(option('espera', '1100'))
 process.env['AMON_CLIENT'] = resolve(option('cliente', join(ROOT, 'blood/dist/client')))
 const { openFly, withClient } = await import('../../tools/medir/src/correr.ts')
@@ -76,10 +78,11 @@ await withClient(async (browser, origin) => {
     await page.waitForFunction(() => window.__amon.settled(), undefined, { timeout: 20_000 })
     await page.waitForTimeout(siteName ? 3500 : 1200)
     if (held.length > 0) {
-      for (const look of hands) for (const item of held) for (const aiming of [0, 1]) {
-        await page.evaluate(([i, a, h]) => { (window.__amon as unknown as { hold(item: number, aiming: number, hands: number): void }).hold(i!, a!, h!) }, [item, aiming, look])
+      const poses = strides.length > 0 ? strides.map((at) => ({ aiming: 0, at, tag: `-corre-${at}` })) : [{ aiming: 0, at: -1, tag: '' }, { aiming: 1, at: -1, tag: '-apuntando' }]
+      for (const look of hands) for (const item of held) for (const { aiming, at, tag } of poses) {
+        await page.evaluate(([i, a, h, t]) => { (window.__amon as unknown as { hold(item: number, aiming: number, hands: number, stride: number): void }).hold(i!, a!, h!, t!) }, [item, aiming, look, at])
         await page.waitForTimeout(pause)
-        await page.screenshot({ path: join(folder, `mano-${item}${aiming ? '-apuntando' : ''}${look > 0 ? `-${look}` : ''}.png`) })
+        await page.screenshot({ path: join(folder, `mano-${item}${tag}${look > 0 ? `-${look}` : ''}.png`) })
       }
       break
     }

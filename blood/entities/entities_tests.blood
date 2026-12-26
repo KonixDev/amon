@@ -201,13 +201,13 @@ test "armas de la etapa 2: la mira está en la malla y queda en el centro" {
     }
 }
 
-test "todo objeto se sostiene, y con la mano vacía se ven las manos" {
+test "todo objeto se sostiene, y con la mano vacía no se ve nada" {
     let v = View {}
     let dice = Dice {}
     for item in 0u8..48 {
         v.set_held(item, true)
         v.step(1.0 / 60.0, mut dice)
-        assert v.shown()
+        assert v.shown() == (item != amon.protocol.ItemId.NONE)
     }
     v.set_held(amon.protocol.ItemId.ROCK, false)
     assert !v.shown()
@@ -510,16 +510,23 @@ priv fn on_screen(item: u8, point: amon.gfx.Vec3) -> amon.gfx.Vec3 {
     amon.gfx.Mat4.perspective(LENS, 16.0 / 9.0, 0.02, 100.0).mul(pivot).point(point)
 }
 
-test "en la cadera se ve lo que importa: la cabeza de la herramienta, la boca del arma y la mano que la sostiene" {
-    // Alto de la cabeza, o de la punta, en la malla de cada una.
-    let heads = [
+/// Dónde está la cabeza de cada herramienta, o la punta, contada desde la mano: el alto sale de la malla.
+priv fn heads() -> Vec<(u8, amon.gfx.Vec3)> {
+    let out: Vec<(u8, amon.gfx.Vec3)> = []
+    for (item, top) in [
         (amon.protocol.ItemId.STONE_HATCHET, 0.40f64), (amon.protocol.ItemId.METAL_HATCHET, 0.46), (amon.protocol.ItemId.HAMMER, 0.30)
         (amon.protocol.ItemId.STONE_PICKAXE, 0.43), (amon.protocol.ItemId.METAL_PICKAXE, 0.69), (amon.protocol.ItemId.TORCH, 0.46), (amon.protocol.ItemId.MACHETE, 0.67)
-    ]
-    for (item, top) in heads {
-        let head = on_screen(item, fit_of(item).point(amon.gfx.vec3(0.0, top, 0.0)))
+    ] { out.push((item, fit_of(item).point(amon.gfx.vec3(0.0, top, 0.0)))) }
+    out
+}
+
+test "en la cadera se ve lo que importa: la cabeza de la herramienta, la boca del arma y la mano que la sostiene" {
+    for (item, head_at) in heads() {
+        let head = on_screen(item, head_at)
         let hand = on_screen(item, amon.gfx.Vec3 {})
-        assert head.y < 0.98 && head.y > 0.0 && head.x > 0.0 && head.x < 0.9 && hand.y > -0.95 && hand.y < -0.5 && hand.x > 0.2 && hand.x < 0.7
+        // La mano, contra la esquina de abajo a la derecha; la cabeza no pasa de los tres cuartos del alto ni se acerca a la mira.
+        assert hand.x > 0.55 && hand.x < 0.75 && hand.y > -0.95 && hand.y < -0.75
+        assert head.y > -0.3 && head.y < 0.6 && head.x > 0.3 && head.x < 0.9
     }
     for item in [amon.protocol.ItemId.SHOTGUN, amon.protocol.ItemId.SMG, amon.protocol.ItemId.BOLT_RIFLE, amon.protocol.ItemId.CROSSBOW] {
         // La boca abajo a la derecha del centro, sin tapar la mira; la izquierda entera en cuadro; la derecha, en el borde.
@@ -533,7 +540,62 @@ test "en la cadera se ve lo que importa: la cabeza de la herramienta, la boca de
     }
 }
 
-test "el golpe de una herramienta de perfil baja hacia el frente" {
+test "al correr nada se va al centro: el brazo bombea adelante y atrás, una vez cada dos pasos" {
+    let dice = Dice {}
+    for item in 1u8..48 {
+        let hold = hold_of(item)
+        let v = View {}
+        v.set_held(item, true)
+        let rest = on_screen(item, amon.gfx.Vec3 {})
+        let head: Option<amon.gfx.Vec3> = .None
+        for (tool, at) in heads() { if tool == item { head = .Some(at) } }
+        let lens_at = amon.gfx.Mat4.perspective(LENS, 16.0 / 9.0, 0.02, 100.0)
+        let near: f64 = 9.0
+        let far: f64 = -9.0
+        let high: f64 = -9.0
+        let low: f64 = 9.0
+        // Medio segundo para tomar carrera y después una vuelta entera del paso.
+        for i in 0..60 {
+            v.set_motion(5.8, true, false, 0.0, 0.0)
+            v.set_gait(if i < 30 { 0.0 } else { (i - 30).to_f64() / 30.0 }, 0.0, 0.0, false)
+            v.step(1.0 / 60.0, mut dice)
+            if i < 30 { continue }
+            let hand = lens_at.mul(v.pivot).point(amon.gfx.Vec3 {})
+            // Hacia el centro no va nunca más que un pelo; el arco, del otro lado, hacia la izquierda.
+            if hold.left { assert hand.x < rest.x + 0.03 } else { assert hand.x > rest.x - 0.03 }
+            // Tampoco la cabeza de la herramienta, que está más alta.
+            if head is .Some(at) { assert lens_at.mul(v.pivot).point(at).x > on_screen(item, at).x - 0.06 }
+            near = near.min(v.pivot.position().z)
+            far = far.max(v.pivot.position().z)
+            high = high.max(hand.y)
+            low = low.min(hand.y)
+        }
+        // Con una mano sola el brazo recorre; con las dos ocupadas, apenas.
+        if support_of(item).is_none() { assert far - near > 0.11 && high - low > 0.1 } else { assert far - near < 0.04 && high < rest.y }
+    }
+}
+
+priv fn sprint(mut v: View, frames: u32, mut dice: Dice) {
+    for _ in 0..frames {
+        v.set_motion(5.8, true, false, 0.0, 0.0)
+        v.step(1.0 / 60.0, mut dice)
+    }
+}
+
+test "corriendo, un tiro levanta el arma y después vuelve a bajar" {
+    let v = View {}
+    let dice = Dice {}
+    v.set_held(amon.protocol.ItemId.SHOTGUN, true)
+    sprint(mut v, 60, mut dice)
+    assert v.run > 0.95
+    v.shoot(mut dice)
+    sprint(mut v, 12, mut dice)
+    assert v.run < 0.02
+    sprint(mut v, 120, mut dice)
+    assert v.run > 0.95
+}
+
+test "el golpe de una herramienta de perfil baja hacia el frente y cae sobre la mira" {
     let v = View {}
     let dice = Dice {}
     v.set_held(amon.protocol.ItemId.STONE_HATCHET, true)
@@ -548,6 +610,16 @@ test "el golpe de una herramienta de perfil baja hacia el frente" {
     // Y el filo, que descansa hacia la izquierda, mira al frente.
     let edge = v.pivot.direction(amon.gfx.vec3(0.0, 0.0, -1.0))
     assert edge.x.abs() < 0.45
+    // En el impacto la cabeza está sobre la vertical de la mira, apenas por debajo.
+    for (item, at) in heads() {
+        let w = View {}
+        w.set_held(item, true)
+        for _ in 0..60 { w.step(1.0 / 60.0, mut dice) }
+        w.swing()
+        for _ in 0..15 { w.step(1.0 / 60.0, mut dice) }
+        let hit = amon.gfx.Mat4.perspective(LENS, 16.0 / 9.0, 0.02, 100.0).mul(w.pivot).point(at)
+        assert hit.x.abs() < 0.12 && hit.y > -0.45 && hit.y < 0.1
+    }
 }
 
 test "la mano de apoyo suelta al recargar y vuelve" {
