@@ -16,8 +16,8 @@ const LATITUDE: f64 = 0.74
 // — Números para ajustar: la luz de lo nublado —
 
 /// Entre estas nubes se pasa del cielo físico al cubierto. A ese paso, de 0 a 1, acá se le dice «manto».
-const VEIL_FROM: f64 = 0.25
-const VEIL_TO: f64 = 0.9
+const VEIL_FROM: f64 = 0.52
+const VEIL_TO: f64 = 0.95
 /// Brillo del cielo cubierto con el sol alto, en el horizonte, y cuánto de eso queda arriba.
 const OVERCAST_LEVEL: f64 = 0.285
 const OVERCAST_ZENITH: f64 = 0.66
@@ -44,6 +44,33 @@ const OVERCAST_NIGHT_DIM: f64 = 0.2
 const OVERCAST_FOG: f64 = 0.00014
 const RAIN_FOG: f64 = 0.0004
 
+// — Números para ajustar: el día de sol —
+
+/// Todo esto se suma al cielo físico según `Sky.fair` (0 = el físico solo, que es con el que comparan las pruebas).
+/// Cuánto velo gris se le saca al azul, y cuánto se lo aviva.
+const FAIR_CLEAN: f64 = 0.8
+const FAIR_VIVID: f64 = 1.12
+/// Lo mismo con el sol bajo: ahí el color es el del horizonte.
+const DUSK_CLEAN: f64 = 0.5
+const DUSK_VIVID: f64 = 1.35
+/// Tinte de todo el cielo con el sol bajo, y el que se le suma al horizonte: naranja y rosa, no amarillo verdoso.
+const DUSK_TINT: [f64; 3] = [1.07, 0.93, 1.02]
+const DUSK_HORIZON: [f64; 3] = [1.14, 0.92, 0.94]
+/// Cuánto se cierra el diafragma con el sol en el horizonte: sin esto el amanecer y el atardecer salen blancos.
+const DUSK_STOP: f64 = 0.55
+/// Sol: cuánto más fuerte, y su color.
+const FAIR_KEY: f64 = 2.05
+const FAIR_KEY_TINT: [f64; 3] = [1.08, 1.0, 0.84]
+/// Relleno: cuánto más ambiente hay a la sombra.
+const FAIR_AMBIENT: f64 = 1.4
+/// Lo que el suelo y las nubes le sacan de azul a ese relleno.
+const FAIR_BOUNCE: f64 = 0.45
+/// Color del horizonte: sin esto la lejanía tira a verde.
+const FAIR_HORIZON: [f64; 3] = [0.98, 0.955, 1.08]
+/// Bruma baja al amanecer: densidad por metro que suma, y la de siempre.
+const DAWN_MIST: f64 = 0.0034
+const FAIR_MIST: f64 = 0.00015
+
 // — Números para ajustar: las nubes que se ven —
 
 const DOME_LOOK: str = r#"
@@ -54,13 +81,15 @@ const float CLOUD_DEPTH = 0.95;
 const float CLOUD_EARTH = 150.0;
 const float CLOUD_SCALE = 0.088;   // más alto = nubes más chicas
 const vec2 CLOUD_DRIFT = vec2( 0.00087, 0.00049 ); // rumbo del viento por velocidad
-const float COVER_CLEAR = 0.7;     // umbral sin nubes y con el cielo cerrado
+const float COVER_CLEAR = 0.67;    // umbral sin nubes y con el cielo cerrado
 const float COVER_FULL = 0.1;
-const float CLOUD_BODY = 0.44;     // más bajo = nubes más llenas
-const float CLOUD_TORN = 0.8;      // cuánto come el detalle los bordes
-const float CLOUD_THICK = 5.2;     // lo que tapa un kilómetro de nube llena
+const float CLOUD_BODY = 0.34;     // más bajo = nubes más llenas
+const float CLOUD_TORN = 0.75;     // cuánto come el detalle los bordes
+const float CLOUD_CRISP = 5.0;     // más alto = borde más recortado: con suavizado temporal y sin él
+const float CLOUD_CRISP_STILL = 2.4;
+const float CLOUD_THICK = 8.0;     // lo que tapa un kilómetro de nube llena
 const float CLOUD_LIGHT = 1.5;     // lo más claro y lo más oscuro, respecto del cielo de atrás
-const float CLOUD_DARK = 0.3;
+const float CLOUD_DARK = 0.5;
 const vec3 CLOUD_SHADE_TINT = vec3( 0.93, 0.99, 1.06 );
 const float CLOUD_RELIEF = 0.5;    // luz de costado, hacia el sol
 const float CLOUD_AIR = 11.0;      // a esta distancia la bruma ya se las comió casi todas
@@ -90,30 +119,34 @@ uniform vec3 sunDir, moonDir, sunColor, cloudLight;
 varying vec3 vDir;
 // Metros (en km) hasta la altura `h` mirando con seno `y`, sobre una Tierra redonda.
 float shell( float y, float h ) { float b = CLOUD_EARTH * y; return sqrt( b * b + 2.0 * CLOUD_EARTH * h ) - b; }
-// La nube en un punto: `p.xz` en km y `p.y` de 0 a 1 dentro de la capa. Devuelve cuánta hay, cuánta tiene encima y la
-// panza. El mismo ruido plano a cuatro tamaños, corrido según la altura: así tiene bulto y no hace falta un ruido 3D.
+// Un corte de ruido a la altura `z`: los cuatro canales son cuatro cortes seguidos, y entre uno y otro se pasa de a poco. Con
+// eso el mismo ruido plano tiene bulto de verdad: sin cortes, los costados de la nube son cortinas estiradas.
+float slice( vec4 t, float z ) {
+	vec4 w = max( 1.0 - abs( mod( vec4( z ) - vec4( 0.0, 1.0, 2.0, 3.0 ) + 2.0, 4.0 ) - 2.0 ), 0.0 );
+	return ( dot( t, w ) - 0.5 ) / sqrt( dot( w, w ) ) + 0.5;
+}
+// La nube en un punto: `p.xz` en km y `p.y` de 0 a 1 dentro de la capa. Devuelve cuánta hay y cuánta tiene encima.
 vec2 cloudAt( vec3 p, float from, float lod, bool fine ) {
-	// Inclinada por el viento: sin esto los costados de la nube son paredes y se ven como chorreaduras.
-	vec2 uv = p.xz * CLOUD_SCALE - time * CLOUD_DRIFT + p.y * vec2( 0.062, 0.031 );
-	vec4 a = textureLod( noiseMap, uv, 0.0 );
-	vec2 torn = a.ba - 0.5;
-	vec4 b = textureLod( noiseMap, uv * 2.7 + torn * 0.26 - time * CLOUD_DRIFT * 0.4 + p.y * vec2( - 0.11, 0.13 ), max( lod - 1.5, 0.0 ) );
-	float n = ( a.r * 0.56 + b.g * 0.44 - 0.5 ) * 1.35 + 0.5;
+	vec2 uv = p.xz * CLOUD_SCALE - time * CLOUD_DRIFT;
+	vec4 a = textureLod( noiseMap, uv, 1.5 );
+	vec4 b = textureLod( noiseMap, uv * 2.9 + ( a.ba - 0.5 ) * 0.2 - time * CLOUD_DRIFT * 0.4, max( lod - 1.5, 1.5 ) );
+	float n = ( a.r * 0.58 + slice( b, p.y * 2.2 ) * 0.42 - 0.5 ) * 1.35 + 0.5;
 	float body = clamp( ( n - from ) / CLOUD_BODY, 0.0, 1.0 );
-	float top = 0.4 + 0.6 * body;
-	// La panza no es plana: cuelga donde la nube es gruesa.
-	float low = 0.3 * ( 1.0 - body ) + 0.16 * b.a;
-	float d = body * smoothstep( low, low + 0.16, p.y ) * ( 1.0 - smoothstep( top - 0.34, top, p.y ) );
-	if ( fine && d > 0.0 ) {
-		vec4 c = textureLod( noiseMap, uv * 8.9 + torn * 0.55 + ( b.ba - 0.5 ) * 0.2 + p.y * vec2( 0.41, - 0.37 ), lod );
-		float bite = c.b * 0.62;
+	if ( fine && body > 0.0 ) {
+		// Copos: bultos redondos con surcos filosos entre uno y otro, a dos tamaños.
+		vec4 c = textureLod( noiseMap, uv * 7.3 + ( b.ba - 0.5 ) * 0.2, max( lod - 0.5, 0.8 ) );
+		float bite = ( 1.0 - abs( slice( c, p.y * 5.0 ) * 2.0 - 1.0 ) ) * 0.64;
 		#ifndef LOW_SKY
-			bite += textureLod( noiseMap, uv * 27.0 + ( c.rg - 0.5 ) * 0.35 + p.y * vec2( 0.7, 0.9 ), lod + 1.4 ).r * 0.38;
+			bite += ( 1.0 - abs( slice( textureLod( noiseMap, uv * 23.0 + ( c.rg - 0.5 ) * 0.25, lod + 0.8 ), p.y * 15.0 ) * 2.0 - 1.0 ) ) * 0.36;
 		#else
-			bite += 0.19;
+			bite += 0.25;
 		#endif
-		d = clamp( d * 1.35 - bite * CLOUD_TORN * ( 1.0 - 0.72 * d ), 0.0, 1.0 );
+		body = clamp( body - ( bite - 0.35 ) * CLOUD_TORN, 0.0, 1.0 );
 	}
+	// La base es casi plana y arriba crece en copa.
+	float top = 0.18 + 0.82 * body;
+	float low = 0.05 + 0.1 * ( 1.0 - body );
+	float d = clamp( body * ( screenFx.z > 0.0 ? CLOUD_CRISP : CLOUD_CRISP_STILL ), 0.0, 1.0 ) * smoothstep( low, low + 0.08, p.y ) * ( 1.0 - smoothstep( top - 0.16, top, p.y ) );
 	return vec2( d, body * max( top - p.y, 0.0 ) );
 }
 float hash31( vec3 p ) { p = fract( p * 0.1031 ); p += dot( p, p.zyx + 31.32 ); return fract( ( p.x + p.y ) * p.z ); }
@@ -154,11 +187,12 @@ void main() {
 		// clara del lado del sol.
 		float gap = pow( toward, 14.0 );
 		float from = mix( COVER_CLEAR, COVER_FULL, weather.y ) + SUN_GAP * gap;
-		float parts = max( cloudSteps, 1.0 );
+		// Sin suavizado temporal no hay grano, que se vería punteado: van más tramos y el borde más blando.
+		float parts = max( cloudSteps, 1.0 ) + ( screenFx.z > 0.0 ? 0.0 : cloudSteps > 5.0 ? 6.0 : 2.0 );
 		float stride = ( far - near ) / parts;
-		// El grano se reparte por píxel; con suavizado temporal, además, cambia en cada cuadro y se promedia solo.
+		// El grano se reparte por píxel, cambia en cada cuadro y el suavizado temporal lo promedia.
 		float grain = fract( 52.9829189 * fract( dot( gl_FragCoord.xy + shadowFx.w * 5.588238, vec2( 0.06711056, 0.00583715 ) ) ) );
-		float at = near + stride * mix( 0.5, grain, screenFx.z > 0.0 ? 0.9 : 0.3 );
+		float at = near + stride * mix( 0.5, grain, screenFx.z > 0.0 ? 0.9 : 0.0 );
 		float lod = clamp( log2( near * 0.055 / sqrt( dir.y + 0.02 ) ), 0.0, 4.0 );
 		vec3 base = mix( cloudLight * 0.8, plain, max( veil, 1.0 - air ) );
 		vec3 sunward = vec3( sunDir.x, max( sunDir.y, 0.12 ), sunDir.z );
@@ -219,6 +253,8 @@ pub struct Sky {
     priv moon: amon.gfx.Vec3 = amon.gfx.Vec3 {}
     priv sun_color: amon.gfx.Vec3 = amon.gfx.Vec3 {}
     priv cloud_light: amon.gfx.Vec3 = amon.gfx.Vec3 {}
+    /// Cuánto del aspecto propio del día de sol se le suma al cielo físico, de 0 a 1.
+    priv fair: f64 = 1.0
     /// El clima de ahora, y el de la tabla (que se hace de a poco).
     priv weather: Weather = Weather {}
     priv table_weather: Weather = Weather {}
@@ -241,8 +277,8 @@ priv fn shadow_side(level: u8) -> u32 { if level == 0 { 1024 } else if level < 3
 /// Mapas de sombra según `Settings.shadows`: dos cascadas en lo mínimo, tres en el medio y cuatro en alto y ultra.
 pub fn cascades_of(level: u8) -> Vec<amon.gfx.CascadeSpec> {
     let halves: Vec<f64> = if level == 0 { [16.0, 60.0] } else if level == 1 { [14.0, 48.0, 180.0] } else if level == 2 { [10.0, 30.0, 90.0, 270.0] } else { [11.0, 36.0, 110.0, 330.0] }
-    // Blandas: casi siempre está nublado.
-    let radius: [f64; 4] = if level < 2 { [2.8, 2.0, 1.3, 1.3] } else if level == 2 { [2.0, 1.6, 1.3, 1.2] } else { [3.0, 2.4, 1.8, 1.5] }
+    // Apenas blandas: casi siempre hay sol.
+    let radius: [f64; 4] = if level < 2 { [1.8, 1.4, 1.1, 1.1] } else if level == 2 { [1.5, 1.3, 1.1, 1.1] } else { [2.2, 1.8, 1.4, 1.3] }
     let normal_bias: [f64; 4] = if level < 2 { [0.03, 0.08, 0.35, 0.6] } else { [0.02, 0.05, 0.16, 0.45] }
     let out: Vec<amon.gfx.CascadeSpec> = []
     for i in 0..halves.len() {
@@ -357,11 +393,14 @@ priv fn ambient_factor(sun_y: f64, veil: f64) -> f64 {
 
 /// De noche el ojo se abre, pero no del todo: tiene que seguir siendo de noche.
 /// Cuánto se baja la exposición con el cielo del todo abierto y el sol alto.
-const CLEAR_STOP: f64 = 0.45
+const CLEAR_STOP: f64 = 0.46
 
 priv fn exposure_at(sun_y: f64, veil: f64) -> f64 {
     0.92 + (1.0 - smooth(0.0, 0.5, sun_y)) * 0.6 * (1.0 - 0.4 * veil) + (1.0 - daylight_at(sun_y)) * 2.4
 }
+
+/// `open` = cuánto del día de sol hay. Empieza a cerrarse mucho antes de que salga el sol: el ojo no lo nota.
+priv fn dusk_stop(sun_y: f64, open: f64) -> f64 { 1.0 - DUSK_STOP * open * smooth(-0.24, 0.02, sun_y) * (1.0 - smooth(0.05, 0.5, sun_y)) }
 
 /// Brillo del manto según el sol. Descuenta lo que se abre el ojo con el sol bajo: así amanece y oscurece de corrido.
 priv fn overcast_level(sun_y: f64) -> f64 {
@@ -395,7 +434,13 @@ priv fn compute_row(mut s: Sky) {
     let side = (if flat > 0.0 { flat } else { 0.0 }).sqrt()
     let away = y.abs() * 2.2
     let haze = 1.0 - (if away < 1.0 { away } else { 1.0 })
-    let tint = 0.42 + haze * 0.2
+    // Con sol alto el aire es limpio; al amanecer y al atardecer queda parte del velo.
+    let clean = s.fair * smooth(0.0, 0.35, s.table_sun.y)
+    let low = s.fair - clean
+    let tint = (0.42 + haze * 0.2) * (1.0 - FAIR_CLEAN * clean - DUSK_CLEAN * low)
+    let vivid = 1.0 + (FAIR_VIVID - 1.0) * clean + (DUSK_VIVID - 1.0) * low
+    let hue: [f64; 3] = [1.0; 3]
+    for c in 0..3 { hue[c] = (1.0 + (FAIR_HORIZON[c] - 1.0) * haze * clean) * (1.0 + (DUSK_TINT[c] - 1.0) * low) * (1.0 + (DUSK_HORIZON[c] - 1.0) * haze * low) }
     let dim = if y < 0.0 { 1.0 + y * 0.5 } else { 1.0 }
     for i in 0..TABLE_W {
         let a = ((i.to_f64() + 0.5) / TABLE_W.to_f64() - 0.5) * std.f64.PI * 2.0
@@ -404,6 +449,8 @@ priv fn compute_row(mut s: Sky) {
         // Aire frío y cargado: se le saca azul y se le suma un velo parejo.
         let grey = c.x * 0.3 + c.y * 0.5 + c.z * 0.2
         let pale = amon.gfx.vec3(c.x + (grey * 0.96 - c.x) * tint, c.y + (grey * 1.0 - c.y) * tint, c.z + (grey * 1.07 - c.z) * tint)
+        pale = amon.gfx.vec3((grey + (pale.x - grey) * vivid).max(0.0), (grey + (pale.y - grey) * vivid).max(0.0), (grey + (pale.z - grey) * vivid).max(0.0))
+        pale = amon.gfx.vec3(pale.x * hue[0], pale.y * hue[1], pale.z * hue[2])
         if veil > 0.0 { pale = pale.add(overcast(dir, s.table_sun, glow, s.table_weather.rain).sub(pale).scale(veil)) }
         let o = s.row * TABLE_W + i
         s.linear[o * 3] = (pale.x * dim + night * (0.0032 + haze * 0.0035)).to_f32()
@@ -479,6 +526,8 @@ priv fn derive_light(mut s: Sky) {
         }
         s.light.key_direction = dir
         key = through.scale(3.7 * sun_power)
+        let sunny = amon.gfx.vec3(key.x * FAIR_KEY_TINT[0], key.y * FAIR_KEY_TINT[1], key.z * FAIR_KEY_TINT[2]).scale(FAIR_KEY)
+        key = key.add(sunny.sub(key).scale(s.fair * (1.0 - veil)))
     } else {
         s.light.key_direction = s.moon
         key = amon.gfx.vec3(0.6, 0.76, 1.0).scale(0.17 * s.night)
@@ -491,11 +540,14 @@ priv fn derive_light(mut s: Sky) {
     // Ambiente: promedio de la bóveda, con más peso arriba.
     let sky = sample_row(s, 40).scale(0.5).add(sample_row(s, 32).scale(0.5))
     let up = (if s.light.key_direction.y > 0.0 { s.light.key_direction.y } else { 0.0 }) * 0.055
-    s.light.sky = sky.scale(ambient_factor(sun_y, veil))
+    let sunny = s.fair * (1.0 - veil) * smooth(0.05, 0.5, sun_y)
+    let even = sky.x * 0.3 + sky.y * 0.5 + sky.z * 0.2
+    let fill = sky.add(amon.gfx.vec3(even * 0.96, even, even * 1.08).sub(sky).scale(FAIR_BOUNCE * sunny))
+    s.light.sky = fill.scale(ambient_factor(sun_y, veil) * (1.0 + (FAIR_AMBIENT - 1.0) * sunny))
     s.light.ground = amon.gfx.vec3(sky.x * 1.1 + key.x * up * 1.3, sky.y * 1.0 + key.y * up * 1.2, sky.z * 0.85 + key.z * up)
     s.light.sides = sides_of(s)
     s.cloud_light = sky.scale(1.25).add(key.scale(0.07))
-    s.light.exposure = exposure_at(sun_y, veil)
+    s.light.exposure = exposure_at(sun_y, veil) * dusk_stop(sun_y, s.fair * (1.0 - veil))
     // La corrección de color está puesta para el día cubierto: con el cielo abierto se cierra el diafragma al dibujar.
     s.stop = 1.0 - (1.0 - veil) * smooth(0.0, 0.4, sun_y) * CLEAR_STOP
     s.light.fog_density = 0.00019 + (1.0 - smooth(0.05, 0.6, sun_y)) * 0.00012 + OVERCAST_FOG * veil + RAIN_FOG * rain
@@ -554,6 +606,9 @@ pub fn Sky.frame(mut s: Sky, mut r: amon.gfx.Renderer, yaw: f64) needs { amon.we
     s.light.fog_color = horizon_color(s, yaw)
     r.light = s.light
     r.light.exposure *= s.stop
+    // La bruma del amanecer: crece antes de que salga el sol y se levanta a media mañana.
+    let low = if s.sun.x > 0.0 { smooth(-0.16, 0.02, s.sun.y) * (1.0 - smooth(0.12, 0.42, s.sun.y)) } else { 0.0 }
+    r.mist.density = FAIR_MIST + DAWN_MIST * low
     for i in 0..r.cascade_count() { if cascade_due(s.frames, i) { r.aim_cascade(i) } }
     let (turn, flash) = flash_at(r.time, s.weather.rain)
     if flash > 0.002 {

@@ -54,8 +54,12 @@ test "dispersión del cielo en varios ángulos y horas" {
 }
 
 /// `None` = el clima de esa hora.
-priv fn finished_sky(day: f64, weather: Option<Weather>) -> Sky {
+priv fn finished_sky(day: f64, weather: Option<Weather>) -> Sky { sky_with(day, weather, 1.0) }
+
+/// `fair` = cuánto del aspecto propio lleva; 0 deja el cielo físico solo, el de TypeScript.
+priv fn sky_with(day: f64, weather: Option<Weather>, fair: f64) -> Sky {
     let s = bare_sky()
+    s.fair = fair
     s.set_day(day)
     if weather is .Some(w) { s.weather = w }
     start_table(mut s)
@@ -64,7 +68,7 @@ priv fn finished_sky(day: f64, weather: Option<Weather>) -> Sky {
     s
 }
 
-/// Sin nubes tiene que dar el cielo físico de siempre.
+/// Sin nubes ni aspecto propio tiene que dar el cielo físico de siempre.
 test "luces, niebla, exposición y nubes por hora" {
     provide { std.sys.Host } {
         let text = golden_file()
@@ -74,7 +78,7 @@ test "luces, niebla, exposición y nubes por hora" {
             let c = one.clone()
             let day = c.f64()
             let yaw = c.f64()
-            let s = finished_sky(day, .Some(Weather {}))
+            let s = sky_with(day, .Some(Weather {}), 0.0)
             expect_vec("astro $day", s.key_direction(), mut c, 1e-9)
             expect_vec("su color $day", s.key_color(), mut c, 1e-9)
             expect_vec("ambiente $day", s.light.sky, mut c, 1e-6)
@@ -104,11 +108,14 @@ test "luces, niebla, exposición y nubes por hora" {
 
 priv fn grey_of(v: amon.gfx.Vec3) -> f64 { v.x * 0.3 + v.y * 0.5 + v.z * 0.2 }
 
-test "clima: casi siempre cubierto, con claros y llovizna, sin saltos" {
+test "clima: casi siempre sol con cúmulos, una sola lluvia a la tarde, sin saltos" {
     let before = weather_at(-0.001)
     let covered: u32 = 0
     let clear: u32 = 0
     let raining: u32 = 0
+    let showers: u32 = 0
+    let first: f64 = 0.0
+    let last: f64 = 0.0
     for i in 0u32..1000 {
         let w = weather_at(i.to_f64() / 1000.0)
         for v in [w.clouds, w.rain, w.wetness, w.wind] { assert v >= 0.0 && v <= 1.0 }
@@ -116,14 +123,26 @@ test "clima: casi siempre cubierto, con claros y llovizna, sin saltos" {
         assert (w.clouds - before.clouds).abs() < 0.04 && (w.rain - before.rain).abs() < 0.05
         assert (w.wetness - before.wetness).abs() < 0.05 && (w.wind - before.wind).abs() < 0.03
         if w.clouds > 0.75 { covered += 1 }
-        if w.clouds < 0.6 { clear += 1 }
+        if w.clouds >= 0.28 && w.clouds <= 0.5 { clear += 1 }
         if w.rain > 0.05 {
+            if before.rain <= 0.05 {
+                showers += 1
+                first = i.to_f64() / 1000.0
+            }
+            last = i.to_f64() / 1000.0
             raining += 1
             assert w.clouds > 0.7
         }
         before = w
     }
-    assert covered > 550 && clear > 120 && clear < 300 && raining > 80 && raining < 250
+    // Nublado, menos de tres horas; lluvia, una sola, de tarde y de alrededor de una hora.
+    assert covered > 30 && covered < 120 && clear > 740 && raining > 25 && raining < 60
+    assert showers == 1 && first > 0.625 && last < 0.72
+    // De 8 a 14, siempre sol con cúmulos.
+    for i in 0u32..=25 {
+        let w = weather_at(0.333 + i.to_f64() * 0.01)
+        assert w.clouds >= 0.3 && w.clouds <= 0.5 && w.rain == 0.0
+    }
     for day in [0.1f64, 0.375, 0.7] {
         let a = weather_at(day)
         let b = weather_at(day + 3.0)
@@ -134,17 +153,20 @@ test "clima: casi siempre cubierto, con claros y llovizna, sin saltos" {
 
 test "clima de las 9 y suelo que tarda en secarse" {
     let nine = weather_at(0.375)
-    assert nine.clouds > 0.8 && nine.clouds < 0.95 && nine.rain == 0.0
-    assert nine.wetness > 0.4 && nine.wetness < 0.8
-    // Una hora después de la lluvia fuerte sigue mojado; horas más tarde, bastante menos.
-    let after = weather_at(0.74)
-    assert after.rain == 0.0 && after.wetness > 0.8
-    assert weather_at(0.98).wetness < after.wetness * 0.75
-    assert weather_at(0.62).wetness < nine.wetness
+    assert nine.clouds > 0.3 && nine.clouds < 0.5 && nine.rain == 0.0
+    // De mañana, el suelo está casi seco.
+    assert nine.wetness >= DAMP && nine.wetness < 0.12
+    // Apenas para la lluvia sigue mojado; horas más tarde, bastante menos.
+    let after = weather_at(0.7)
+    assert after.rain == 0.0 && after.wetness > 0.6
+    assert weather_at(0.8).wetness < after.wetness * 0.75
+    assert weather_at(0.98).wetness < after.wetness * 0.2
 }
 
+const COVERED: Weather = Weather { clouds: 0.88 }
+
 test "cubierto: poco sol, mucho ambiente, cielo gris y exposición pareja" {
-    let nine = finished_sky(0.375, .None)
+    let nine = finished_sky(0.375, .Some(COVERED))
     let bare = finished_sky(0.375, .Some(Weather {}))
     assert grey_of(nine.light.key_color) < grey_of(bare.light.key_color) * 0.25
     // Lo que llega al suelo con rumbo es menos que lo parejo, pero no desaparece.
@@ -160,8 +182,25 @@ test "cubierto: poco sol, mucho ambiente, cielo gris y exposición pareja" {
     assert grey_of(sample_row(nine, 26)) > grey_of(sample_row(nine, 44))
     assert horizon_color(nine, 0.0).z < bare.light.sky.z
     // Más niebla que con el cielo limpio, y más todavía cuando llueve.
-    let wet = finished_sky(0.675, .None)
+    let wet = finished_sky(0.676, .None)
     assert nine.light.fog_density > bare.light.fog_density && wet.light.fog_density > nine.light.fog_density
+}
+
+test "día de sol: cielo azul, sombras marcadas y con relleno" {
+    for day in [0.375f64, 0.42, 0.5, 0.58] {
+        let s = finished_sky(day, .None)
+        let plain = sky_with(day, .None, 0.0)
+        // Azul arriba, más claro en el horizonte, y más azul que el cielo físico con su velo.
+        let high = sample_row(s, 44)
+        let old = sample_row(plain, 44)
+        assert high.z / high.x > 1.9 && high.z / high.x > old.z / old.x
+        assert grey_of(sample_row(s, 26)) > grey_of(high) * 1.3
+        // El sol manda, y a la sombra queda luz, más azul que él.
+        let sun = grey_of(s.light.key_color) * s.light.key_direction.y
+        let fill = grey_of(s.light.sky)
+        assert sun > fill && fill > sun * 0.2
+        assert s.light.sky.z / s.light.sky.x > s.light.key_color.z / s.light.key_color.x * 1.5
+    }
 }
 
 test "de noche con nubes: más oscuro, pero se ve" {

@@ -92,12 +92,19 @@ def inset(poly, d):
     return out
 
 
+def edges(poly, gap=0.0):
+    small = inset(poly, gap) if gap else poly
+    return list(zip(small, small[1:] + small[:1]))
+
+
 class Piece(Builder):
     """Malla de una pieza en un nivel de detalle."""
 
-    def __init__(self, seed, lod):
+    def __init__(self, seed, lod, wood=None):
         super().__init__()
         self.rng, self.lod = random.Random(seed), lod
+        # Qué material es el de tablones (cada tabla usa una del escaneo), y a qué altura caen los clavos.
+        self.wood, self.nails = wood, self.rng.random()
 
     def tint(self, lo=0.72, hi=1.0, warm=0.03):
         k, w = self.rng.uniform(lo, hi), self.rng.uniform(-warm, warm)
@@ -109,7 +116,7 @@ class Piece(Builder):
         self.face(ids if flat.dot(facing) >= 0 else ids[::-1], mat)
 
     def slab(self, poly, n0, n1, at, mat=0, bevel=0.0, back=True, sides=True, front=True, grain="v", scale=1.0,
-             offset=None, color=(1, 1, 1), bump=0.0, uv=None, lift=None):
+             offset=None, color=(1, 1, 1), bump=0.0, uv=None, lift=None, side_uv=1.0):
         """Polígono con espesor y canto matado. `uv` reemplaza a la proyección en metros."""
         rng = self.rng
         off = offset or (rng.random(), rng.random())
@@ -121,7 +128,7 @@ class Piece(Builder):
             # En los costados el espesor `c` se suma al eje que cruza el borde: la textura no se estira ni se tuerce.
             if uv:
                 x, g = uv(a, b)
-                return (x + c, g) if along else (x, g + c)
+                return (x + c * side_uv, g) if along else (x, g + c * side_uv)
             cu, cv = (c, 0.0) if along else (0.0, c)
             a, b = a + cu, b + cv
             g, x = (b, a) if grain == "v" else (a, b)
@@ -174,28 +181,51 @@ class Piece(Builder):
         j = lambda: self.rng.uniform(-jitter, jitter)
         at = plane(a + side * j() + up * j(), side, along, up)
         length = (b - a).length
-        mapping = None
+        mapping, side_uv = None, 1.0
+        if mat == self.wood and not uv_wrap:
+            mapping, side_uv = strip_uv(self, -width / 2, width / 2), 0.12
         if uv_wrap:
             shift = self.rng.randrange(8) / 8
             mapping = lambda u, v: ((u + width / 2) * uv_wrap, shift + v)
-        self.slab(rect(-width / 2, width / 2, 0, length), -depth / 2, depth / 2, at, mat, bevel, color=color or self.tint(), scale=scale, uv=mapping)
+        self.slab(rect(-width / 2, width / 2, 0, length), -depth / 2, depth / 2, at, mat, bevel, color=color or self.tint(), scale=scale, uv=mapping, side_uv=side_uv)
 
 
-# ---------------------------------------------------------------- ramas
+# Juntas entre tabla y tabla en la textura `planks`, de 0 a 1.
+STRIPS = [0.0605, 0.168, 0.2793, 0.3936, 0.5039, 0.6162, 0.7285, 0.8418, 0.9502]
 
-BARK, ROPE = 0, 1
+
+def strip_uv(b, lo, hi, across=0):
+    """Una tabla de la geometría usa una tabla del escaneo: con sus cantos, su veta y sus clavos."""
+    k = b.rng.randrange(8)
+    u0, u1 = STRIPS[k] + 0.004, STRIPS[k + 1] - 0.004
+    # Un listón angosto toma una parte: la veta no se aprieta.
+    part = min(1.0, (hi - lo) / 0.2)
+    u0 += (u1 - u0) * (1 - part) * b.rng.random()
+    u1 = u0 + (STRIPS[k + 1] - STRIPS[k] - 0.008) * part
+    flip, shift = b.rng.random() < 0.5, b.nails + b.rng.choice((0, 0.4)) + b.rng.uniform(-0.006, 0.006)
+
+    def mapping(u, v):
+        x, g = (v, u) if across else (u, v)
+        t = min(1.0, max(0.0, (x - lo) / (hi - lo)))
+        return (u0 + (u1 - u0) * (1 - t if flip else t), shift + g / 2)
+    return mapping
 
 
-def stick(b, p, q, r, bend=0.012, knots=True, parts=4):
-    """Rama entre dos puntos: algo torcida, más fina en una punta, con nudos."""
+# ---------------------------------------------------------------- ramas y paja
+
+BRUSH, STRAW = 0, 1
+
+
+def stick(b, p, q, r, bend=0.012, parts=4, tone=None):
+    """Rama entre dos puntos: algo torcida y más fina en una punta."""
     rng = b.rng
     p, q = Vector(p), Vector(q)
     length = (q - p).length
     axis = (q - p).normalized()
     s = axis.orthogonal().normalized()
     o = axis.cross(s)
-    phase, wave, thin = rng.uniform(0, 6.3), rng.uniform(1.6, 3.2), rng.uniform(0.72, 0.9)
-    knot, tone, spin = rng.uniform(0.2, 0.8), b.tint(0.55, 1.0, 0.07), rng.uniform(0, 6.3)
+    phase, wave, thin = rng.uniform(0, 6.3), rng.uniform(1.6, 3.2), rng.uniform(0.74, 0.92)
+    tone, spin = tone or b.tint(0.72, 1.0, 0.05), rng.uniform(0, 6.3)
     if rng.random() < 0.5:
         p, q, axis = q, p, -axis
     n = max(1, [min(parts, round(length / 0.75) + 1), min(2, round(length / 1.2)), 1][b.lod])
@@ -205,13 +235,17 @@ def stick(b, p, q, r, bend=0.012, knots=True, parts=4):
         # En las puntas el desvío es cero: la pieza de al lado empalma.
         d = math.sin(t * math.pi) * bend * min(1, length)
         path.append(p.lerp(q, t) + (s * math.sin(phase + t * wave * 2) + o * math.cos(phase + t * wave * 3)) * d)
-        k = 1 - (1 - thin) * t + (0.12 * math.exp(-((t - knot) * 9) ** 2) if knots else 0)
+        k = 1 - (1 - thin) * t
         radii.append(lambda a, k=k: r * k * (1 + 0.06 * math.cos(2 * a + spin)))
-    b.tube(path, radii, [6 if r > 0.045 else 5, 4, 3][b.lod], BARK, v_scale=1.0, u_repeat=0.3, color=lambda *_: tone, cap=b.lod < 2)
+    start = len(b.uvs)
+    b.tube(path, radii, [6 if r > 0.03 else 4, 4, 3][b.lod], BRUSH, v_scale=0.7, u_repeat=min(0.2, r * 3.2), color=lambda *_: tone, cap=b.lod < 2 and r > 0.02)
+    # Cada palo cae en otra parte de la textura.
+    du, dv = rng.random(), rng.random()
+    b.uvs[start:] = [(u + du, v + dv) for u, v in b.uvs[start:]]
 
 
 def lash(b, center, axis, rx, ry=None, width=0.045):
-    """Atadura: un anillo de soga ancho, con el bulto de las vueltas."""
+    """Atadura: un anillo de fibra ancho, con el bulto de las vueltas."""
     if b.lod == 2:
         return
     axis = Vector(axis).normalized()
@@ -219,9 +253,9 @@ def lash(b, center, axis, rx, ry=None, width=0.045):
     s = (s - axis * s.dot(axis)).normalized()
     o = axis.cross(s)
     ry = ry or rx
-    sides = 7 if b.lod == 0 else 4
-    prof = [(-1, 0.9), (-0.35, 1.08), (0.35, 1.0), (1, 0.9)] if b.lod == 0 else [(-1, 1.0), (1, 1.0)]
-    tone, tilt = b.tint(0.8, 1.0), b.rng.uniform(-0.25, 0.25)
+    sides = 6 if b.lod == 0 else 4
+    prof = [(-1, 0.92), (0, 1.08), (1, 0.92)] if b.lod == 0 else [(-1, 1.0), (1, 1.0)]
+    tone, tilt, shift = b.tint(0.50, 0.66), b.rng.uniform(-0.25, 0.25), b.rng.random()
     rows = []
     for t, k in prof:
         row = []
@@ -229,9 +263,9 @@ def lash(b, center, axis, rx, ry=None, width=0.045):
             a = -2 * math.pi * i / sides
             n = s * math.cos(a) + o * math.sin(a)
             pos = Vector(center) + s * math.cos(a) * ry * k + o * math.sin(a) * rx * k + axis * (t * width / 2 + math.cos(a) * tilt * rx)
-            row.append(b.vert(pos, (t * width * 4, i / sides * 1.2), n + axis * t * 0.5, tone))
+            row.append(b.vert(pos, (shift + t * width * 0.6, i / sides * 0.35), n + axis * t * 0.5, tone))
         rows.append(row)
-    b.grid(rows, ROPE)
+    b.grid(rows, BRUSH)
     # El sentido depende del eje: se corrige mirando la primera cara.
     count = (len(prof) - 1) * sides
     f = b.faces[-count]
@@ -241,110 +275,175 @@ def lash(b, center, axis, rx, ry=None, width=0.045):
             b.faces[i] = b.faces[i][::-1]
 
 
-def twig_columns(b, poly, at, n, step=0.112, r=(0.022, 0.044), top=None, trim=0.0):
-    """Ramas paralelas a v que llenan un polígono. Con `top`, la cara de arriba queda a esa altura."""
-    u0, u1, _, _ = box2(poly)
-    count = max(1, round((u1 - u0) / step))
+def bundles(b, poly, at, n0, n1, ragged=0.03, tones=(0.74, 1.0), back=True):
+    """Atados de varillas uno al lado del otro: cierran la pared, cada uno con su tono y su punta."""
+    u0, u1, v0, v1 = box2(poly)
+    count = max(1, round((u1 - u0) / (0.27 if b.lod < 2 else 1.2)))
     w = (u1 - u0) / count
     for i in range(count):
-        rad = b.rng.uniform(*r)
-        u = u0 + w * (i + 0.5) + b.rng.uniform(-1, 1) * max(0, w / 2 - rad) * 0.7
-        strip = cell(poly, u - 0.004, u + 0.004, -9, 9)
-        if not strip:
+        top = v1 - (b.rng.uniform(0, ragged) if b.lod < 2 else 0)
+        part = cell(poly, u0 + w * i, u0 + w * (i + 1), v0, top)
+        if not part or area(part) < 0.002:
             continue
-        _, _, v0, v1 = box2(strip)
-        lo, hi = v0 + trim, v1 - trim - (b.rng.uniform(0, 0.03) if trim else 0)
-        if hi - lo < 0.12:
-            continue
-        h = n if top is None else top - rad * 1.06 - b.rng.uniform(0.001, 0.007)
-        lean = 0 if top is not None else b.rng.uniform(-0.022, 0.022)
-        a, c = max(u0 + 0.02, min(u1 - 0.02, u - lean)), max(u0 + 0.02, min(u1 - 0.02, u + lean))
-        stick(b, at(a, lo, h), at(c, hi, h), rad, 0.004 if top is not None else 0.022, knots=top is None)
+        d = b.rng.uniform(-0.014, 0)
+        b.slab(part, n0 - d, n1 + d, at, BRUSH, 0.012 if n1 - n0 > 0.04 else 0, back=back, color=b.tint(*tones, 0.05), scale=1.0)
+
+
+def ties(b, y, z, x0, x1, r=0.013):
+    """Travesaño fino atado por delante de las varillas."""
+    stick(b, (x0, y, z + b.rng.uniform(-0.015, 0.015)), (x1, y, z + b.rng.uniform(-0.015, 0.015)), r, 0.005, 3, b.tint(0.72, 0.98, 0.04))
 
 
 def twig_wall(b, h=3.0, hole=None):
     lo, hi = LOW, h + HIGH
-    cols = [rect(-1.44, 1.44, lo, hi)]
+    edge = 1.42
+    cols = [rect(-edge, edge, lo, hi)]
     if hole:
         w, z0, z1 = hole
-        cols = [rect(-1.44, -w - 0.09, lo, hi), rect(w + 0.09, 1.44, lo, hi), rect(-w - 0.08, w + 0.08, z1 + 0.09, hi)]
+        cols = [rect(-edge, -w - 0.05, lo, hi), rect(w + 0.05, edge, lo, hi), rect(-w - 0.05, w + 0.05, z1 + 0.05, hi)]
         if z0 > 0.2:
-            cols.append(rect(-w - 0.08, w + 0.08, lo, z0 - 0.09))
+            cols.append(rect(-w - 0.05, w + 0.05, lo, z0 - 0.05))
     for c in cols:
-        twig_columns(b, c, WALL, 0.042)
-    posts = [-1.445, 1.445]
-    for x in posts:
-        stick(b, (x, 0, lo), (x, 0, hi), 0.052, 0.004)
-    rails = [0.2, h / 2, h - 0.16] if h > 2 else [0.2, h - 0.16]
-    for z in rails:
-        if hole and hole[1] - 0.02 < z < hole[2]:
-            for s in (-1, 1):
-                stick(b, (s * 1.495, -0.045, z), (s * (hole[0] + 0.05), -0.045, z), 0.038)
-        else:
-            stick(b, (-1.495, -0.045, z), (1.495, -0.045, z), 0.038, 0.008)
-        for x in posts:
-            lash(b, (x, -0.016, z), (0.5 * math.copysign(1, x), 0, 1), 0.068, 0.082, 0.075)
+        bundles(b, c, WALL, -0.035, 0.045)
+    # Varillas sueltas por delante: dan bulto y rompen la línea.
+    if b.lod < 2:
+        for c in cols:
+            u0, u1, v0, v1 = box2(c)
+            for i in range(round((u1 - u0) / (0.15 if b.lod == 0 else 0.4))):
+                u = b.rng.uniform(u0 + 0.03, u1 - 0.03)
+                lean = b.rng.uniform(-0.05, 0.05)
+                a, k = max(u0 + 0.02, min(u1 - 0.02, u - lean)), max(u0 + 0.02, min(u1 - 0.02, u + lean))
+                tall = (v1 - v0) * b.rng.uniform(0.55, 0.98)
+                s = b.rng.uniform(0, v1 - v0 - tall)
+                stick(b, (a, 0.05, v0 + s), (k, 0.05, v0 + s + tall), b.rng.uniform(0.009, 0.017), 0.01, 2)
+    # Marco de palos: parados en las puntas, acostados arriba y abajo.
+    for x in (-1.45, 1.45):
+        stick(b, (x, 0, lo), (x, 0, hi), 0.05, 0.004, 3, b.tint(0.9, 1.0))
+    for z in (lo + 0.05, hi - 0.05):
+        spans = [(-1.434, 1.434)]
+        if hole and hole[1] < 0.2 and z < 1:
+            spans = [(-1.434, -hole[0] - 0.05), (hole[0] + 0.05, 1.434)]
+        for p, q in spans:
+            stick(b, (p, 0.012, z), (q, 0.012, z), 0.045, 0.004, 3)
+    rails = [0.5, 1.03, 1.55, 2.08, 2.6] if h > 2 else [0.45, 1.0]
+    if b.lod == 2:
+        rails = rails[1::2]
+    for i, z in enumerate(rails):
+        spans = [(-1.47, 1.47)]
+        if hole and hole[1] - 0.08 < z < hole[2] + 0.08:
+            spans = [(-1.47, -hole[0] - 0.05), (hole[0] + 0.05, 1.47)]
+        for p, q in spans:
+            ties(b, 0.07, z, p, q, 0.016)
+            if b.lod == 0:
+                ties(b, 0.068, z + 0.04, p, q, 0.011)
+            if i % 2 == 0 or b.lod == 0:
+                ties(b, -0.055, z, p, q, 0.022)
+        if b.lod == 0:
+            for x in (-1.45, 1.45):
+                lash(b, (x, 0, z + 0.02), (0.25 * math.copysign(1, x), 0, 1), 0.06, 0.082, 0.07)
     if hole:
         w, z0, z1 = hole
+        window = z0 > 0.2
         for s in (-1, 1):
-            stick(b, (s * (w + 0.047), 0, lo), (s * (w + 0.047), 0, hi), 0.042, 0.0)
-        stick(b, (-w - 0.12, 0, z1 + 0.047), (w + 0.12, 0, z1 + 0.047), 0.042, 0.0)
-        if z0 > 0.2:
-            stick(b, (-w - 0.12, 0, z0 - 0.047), (w + 0.12, 0, z0 - 0.047), 0.042, 0.0)
+            stick(b, (s * (w + 0.045), 0.01, z0 - 0.09 if window else lo), (s * (w + 0.045), 0.01, z1 + 0.09), 0.043, 0.0, 2)
+        stick(b, (-w - 0.1, 0.01, z1 + 0.046), (w + 0.1, 0.01, z1 + 0.046), 0.043, 0.0, 2)
+        if window:
+            stick(b, (-w - 0.1, 0.01, z0 - 0.046), (w + 0.1, 0.01, z0 - 0.046), 0.043, 0.0, 2)
         for s in (-1, 1):
-            for z in ([z1 + 0.05, z0 - 0.05] if z0 > 0.2 else [z1 + 0.05]):
-                lash(b, (s * (w + 0.055), 0, z), (s, 0, 1), 0.06, 0.056)
-    else:
-        # Diagonal del lado de adentro.
-        stick(b, (-1.35, -0.062, 0.12), (1.35, -0.062, h - 0.12), 0.028, 0.004)
-        lash(b, (0, -0.03, h / 2), (1, 0, 1), 0.055, 0.075)
-        for x in (-0.72, 0.72):
-            for z in rails:
-                lash(b, (x, -0.002, z), (0.6 * math.copysign(1, x), 0, 1), 0.058, 0.094, 0.07)
+            for z in ([z1 + 0.05, z0 - 0.05] if window else [z1 + 0.05]):
+                lash(b, (s * (w + 0.05), 0.01, z), (s, 0, 1), 0.06, 0.058)
 
 
-def twig_deck(b, poly, top, low, at=GROUND, trim=0.0):
-    twig_columns(b, poly, at, 0, 0.088, (0.036, 0.043), top, trim)
+def bed(b, poly, at, top, thick=0.07, gap=0.075):
+    """Colchón de paja: apenas ondulado arriba, tejido más oscuro abajo."""
+    small = inset(poly, gap)
+    u0, u1, v0, v1 = box2(small)
+    n = [6, 3, 1][b.lod]
+    off = (b.rng.random(), b.rng.random())
+    seed = b.rng.randrange(1000)
+
+    def dip(u, v):
+        # El mismo punto da siempre lo mismo, así las celdas vecinas empalman. El borde queda parejo.
+        inner = min(u - u0, u1 - u, v - v0, v1 - v)
+        if b.lod == 2:
+            return -0.004
+        if inner < 0.01:
+            return -0.012
+        return -0.013 * random.Random(f"{seed} {u:.3f} {v:.3f}").random()
+    up, down = at(0, 0, 1) - at(0, 0, 0), at(0, 0, 0) - at(0, 0, 1)
+    tone = (1.0, 0.985, 0.96)
+    for i in range(n):
+        for j in range(n):
+            part = cell(small, u0 + (u1 - u0) * i / n, u0 + (u1 - u0) * (i + 1) / n, v0 + (v1 - v0) * j / n, v0 + (v1 - v0) * (j + 1) / n)
+            if not part or area(part) < 1e-5:
+                continue
+            k = b.rng.uniform(0.9, 1.0)
+            b.poly([at(*p, top + dip(*p)) for p in part], [up] * len(part), [(off[0] + p[0] / 1.5, off[1] + p[1] / 1.5) for p in part], tone if b.lod else (tone[0], tone[1], tone[2]), STRAW, up)
+    b.poly([at(*p, top - thick) for p in small], [down] * len(small), [(off[0] + p[0] / 1.5, off[1] - p[1] / 1.5) for p in small], (0.62, 0.57, 0.5), STRAW, down)
+
+
+def twig_deck(b, poly, top, at=GROUND, r=0.046, beams=True):
+    """Paja sobre un marco de palos, que se ve alrededor de cada piso."""
+    bed(b, poly, at, top)
+    corners = inset(poly, r * 0.96)
+    for p, q in edges(corners):
+        stick(b, at(*p, top - r - 0.003), at(*q, top - r - 0.003), r, 0.0, 3, b.tint(0.82, 1.0))
+    if b.lod < 2:
+        for p in corners:
+            if b.lod == 0 and len(poly) == 4:
+                along = at(1, 0, 0) - at(0, 0, 0)
+                lash(b, at(p[0] * 0.985, p[1] * 0.985, top - r - 0.006), along, r * 1.12, r * 1.12, 0.06)
+    if not beams:
+        return
     _, _, v0, v1 = box2(poly)
-    count = max(3, round((v1 - v0) / 0.75))
-    for i in range(count):
-        v = v0 + 0.09 + (v1 - v0 - 0.18) * i / (count - 1)
-        strip = cell(poly, -9, 9, v - 0.004, v + 0.004)
-        if not strip:
-            continue
-        a, c, _, _ = box2(strip)
-        if c - a < 0.25:
-            continue
-        r = 0.05
-        n = top - 0.08 - r
-        stick(b, at(a + 0.01, v, n), at(c - 0.01, v, n), r, 0.006)
-        for u in (a + 0.14, c - 0.14):
-            along = at(1, 0, 0) - at(0, 0, 0)
-            lash(b, at(u, v, n + 0.02), along, 0.064, 0.064, 0.06)
-    return low
+    for t in (0.25, 0.5, 0.75) if b.lod < 2 else (0.5,):
+        v = v0 + (v1 - v0) * t
+        a, c, _, _ = box2(cell(poly, -9, 9, v - 0.004, v + 0.004))
+        n = top - 0.118
+        stick(b, at(a + 0.05, v, n), at(c - 0.05, v, n), 0.048, 0.006, 3)
+    # Encañado que sostiene la paja, visto desde abajo.
+    if b.lod == 0:
+        u0, u1, _, _ = box2(poly)
+        for i in range(9):
+            u = u0 + (u1 - u0) * (i + 0.5) / 9
+            strip = cell(inset(poly, 0.05), u - 0.004, u + 0.004, -9, 9)
+            if not strip:
+                continue
+            _, _, a, c = box2(strip)
+            if c - a > 0.2:
+                stick(b, at(u, a, top - 0.083), at(u, c, top - 0.083), 0.014, 0.004, 1)
 
 
-def edges(poly, gap=0.0):
-    small = inset(poly, gap) if gap else poly
-    return list(zip(small, small[1:] + small[:1]))
+def outward(poly, p, q):
+    """Marco (a lo largo, hacia arriba, hacia afuera) del lado `p`-`q` de una planta, y su largo."""
+    p, q = Vector((*p, 0)), Vector((*q, 0))
+    d = (q - p).normalized()
+    out = Vector((d.y, -d.x, 0))
+    mid = Vector((sum(a[0] for a in poly) / len(poly), sum(a[1] for a in poly) / len(poly), 0))
+    if out.dot((p + q) / 2 - mid) < 0:
+        out = -out
+    return plane(p, d, (0, 0, 1), out), (q - p).length, d, out
 
 
 def twig_foundation(b, poly):
-    twig_deck(b, poly, 0.30, 0)
-    for p, q in edges(poly, 0.075):
-        stick(b, (*p, 0.075), (*q, 0.075), 0.072, 0.0)
-    for p in inset(poly, 0.16):
-        stick(b, (*p, -1.5), (*p, 0.2), 0.082, 0.006, parts=2)
-        lash(b, (p[0], p[1], 0.06), (0, 0, 1), 0.098, 0.098, 0.09)
-    for p, q in edges(poly, 0.16):
-        m = ((p[0] + q[0]) / 2, (p[1] + q[1]) / 2)
-        stick(b, (*m, -1.5), (*m, 0.2), 0.07, 0.006, parts=2)
-        stick(b, (*p, -0.95), (*m, 0.0), 0.036, parts=2)
-        stick(b, (*q, -0.95), (*m, 0.0), 0.036, parts=2)
+    twig_deck(b, poly, 0.30, beams=False)
+    # Costados cerrados con varillas hasta el fondo, atadas cada tanto.
+    for p, q in edges(poly):
+        at, length, _, _ = outward(poly, p, q)
+        bundles(b, rect(0.06, length - 0.06, -1.5, 0.235), at, -0.075, -0.028, 0.02, back=False)
+        for z in (0.08, -0.35, -0.8) if b.lod < 2 else (-0.1,):
+            stick(b, at(0.05, z, -0.022), at(length - 0.05, z, -0.022), 0.018, 0.004, 3, b.tint(0.6, 0.85))
+        if b.lod == 0:
+            for _ in range(9):
+                u, lean = b.rng.uniform(0.15, length - 0.15), b.rng.uniform(-0.05, 0.05)
+                stick(b, at(u - lean, b.rng.uniform(-1.5, -0.9), -0.026), at(u + lean, b.rng.uniform(0.05, 0.21), -0.026), b.rng.uniform(0.010, 0.017), 0.008, 2)
+    for p in inset(poly, 0.052):
+        stick(b, (*p, -1.5), (*p, 0.22), 0.052, 0.004, 2)
+        lash(b, (p[0], p[1], 0.05), (0, 0, 1), 0.066, 0.066, 0.08)
 
 
 def twig_roof(b):
-    twig_deck(b, rect(-1.5, 1.5, 0, SLOPE_LEN), 0, 0, SLOPE)
+    twig_deck(b, rect(-1.5, 1.5, 0, SLOPE_LEN - 0.04), -0.001, SLOPE)
 
 
 def stair_rail(b, post, bar):
@@ -360,15 +459,16 @@ def stair_rail(b, post, bar):
 
 def twig_stairs(b):
     for x in (-1.05, 0, 1.05):
-        stick(b, (x, -1.42, 0.02), (x, 1.44, 2.86), 0.075, 0.0)
+        stick(b, (x, -1.42, 0.0), (x, 1.44, 2.84), 0.07, 0.0)
     for i in range(STEPS):
         y, z = -1.5 + STEP * i, STEP * (i + 1)
-        for k in range(4):
-            r = b.rng.uniform(0.042, 0.047)
-            stick(b, (-STAIR_W, y + 0.047 + 0.0935 * k, z - r), (STAIR_W, y + 0.047 + 0.0935 * k, z - r), r, 0.006)
-        if i % 2 == 0:
-            for x in (-1.05, 1.05):
-                lash(b, (x, y + 0.19, z - 0.09), (0, 1, 1), 0.09, 0.09, 0.07)
+        # Cada escalón: un atado de paja entre dos palos.
+        poly = rect(-STAIR_W + 0.04, STAIR_W - 0.04, y + 0.06, y + STEP - 0.05)
+        b.slab(poly, z - 0.075, z - 0.008, GROUND, STRAW, 0.012, color=b.tint(0.88, 1.0), scale=1 / 1.5, side_uv=1.0)
+        for v in (0.042, STEP - 0.045):
+            stick(b, (-STAIR_W, y + v, z - 0.046), (STAIR_W, y + v, z - 0.046), 0.042, 0.004, 2)
+        for x in (-1.15, 1.15):
+            lash(b, (x, y + 0.042, z - 0.046), (1, 0, 0), 0.05, 0.05, 0.06)
     stair_rail(b, lambda p, q: stick(b, p, q, 0.036, 0.0), lambda p, q: stick(b, p, q, 0.032, 0.006))
 
 
@@ -391,7 +491,10 @@ def boards(b, poly, at, n0, n1, width=0.25, wobble=0.004, joints=0.34, bevel=0.0
             part = cell(poly, a + (gap if i else 0), c - (gap if i < count - 1 else 0), lo + (0.002 if lo > v0 else 0), hi - (0.002 if hi < v1 else 0))
             if part and area(part) > 0.004:
                 d = b.rng.uniform(-wobble, 0)
-                b.slab(part, n0 + d, n1 + d, at, 0, bevel, color=b.tint(0.66, 1.0) if b.lod < 2 else (0.83, 0.83, 0.83), sides=sides)
+                if b.lod == 2:
+                    b.slab(part, n0 + d, n1 + d, at, 0, bevel, color=(0.74, 0.73, 0.72), sides=sides, scale=0.5)
+                else:
+                    b.slab(part, n0 + d, n1 + d, at, 0, bevel, color=b.tint(0.52, 0.84, 0.04), sides=sides, uv=strip_uv(b, a, c), side_uv=0.12)
 
 
 def wood_wall(b, h=3.0, hole=None):
@@ -419,7 +522,7 @@ def wood_wall(b, h=3.0, hole=None):
             if hole and hole[1] - 0.07 < z < hole[2] + 0.07:
                 spans = [(-1.499, -hole[0] - 0.14), (hole[0] + 0.14, 1.499)]
             for p, q in spans:
-                b.beam((p, -0.04, z), (q, -0.04, z), 0.115, 0.14)
+                b.beam((p, -0.04, z), (q, -0.04, z), 0.115, 0.14, jitter=0)
         uprights = [-1.43, 1.43] + ([] if hole else [0])
         for z0, z1 in zip(rails, rails[1:]):
             for x in uprights:
@@ -497,9 +600,9 @@ def wood_roof(b):
             cut = b.rng.uniform(-0.7, 0.7)
             for lo, hi in ((-1.5, cut - 0.002), (cut + 0.002, 1.5)):
                 tone = b.tint(0.6, 0.95)
-                b.slab(rect(lo, hi, v0, v1), -0.030, -0.002, shingle(v0), 0, 0.005, grain="u", color=tone)
+                b.slab(rect(lo, hi, v0, v1), -0.030, -0.002, shingle(v0), 0, 0.005, color=tone, uv=strip_uv(b, v0, v1, 1), side_uv=0.12)
     else:
-        b.slab(rect(-1.5, 1.5, 0, SLOPE_LEN), -0.03, -0.004, SLOPE, 0, grain="u", color=(0.78, 0.78, 0.78), back=False)
+        b.slab(rect(-1.5, 1.5, 0, SLOPE_LEN), -0.03, -0.004, SLOPE, 0, grain="u", color=(0.72, 0.71, 0.7), back=False, scale=0.5)
     for u in (-1.44, -0.48, 0.48, 1.44) if b.lod < 2 else (-1.44, 1.44):
         b.beam(SLOPE(u, 0.004, -0.13), SLOPE(u, SLOPE_LEN - 0.004, -0.13), 0.09, 0.11, SLOPE(0, 0, 1) - SLOPE(0, 0, 0))
     for v in (0.05, SLOPE_LEN - 0.05):
@@ -520,8 +623,9 @@ def wood_stairs(b):
         for k in range(parts):
             d = (STEP + 0.02) / parts
             lo = y - 0.02 + d * k
-            b.slab(rect(-STAIR_W, STAIR_W, max(-1.5, lo), min(1.5, lo + d - 0.004)), z - 0.05, z - b.rng.uniform(0, 0.003), GROUND, 0, 0.007, grain="u", color=b.tint())
-        b.slab(rect(-STAIR_W + 0.03, STAIR_W - 0.03, z - STEP + 0.002, z - 0.052), -(y + 0.045), -(y + 0.015), INNER, 0, 0.0, grain="u", color=b.tint(0.5, 0.72))
+            v0, v1 = max(-1.5, lo), min(1.5, lo + d - 0.004)
+            b.slab(rect(-STAIR_W, STAIR_W, v0, v1), z - 0.05, z - b.rng.uniform(0, 0.003), GROUND, 0, 0.007, color=b.tint(0.66, 0.95), uv=strip_uv(b, v0, v1, 1), side_uv=0.12)
+        b.slab(rect(-STAIR_W + 0.03, STAIR_W - 0.03, z - STEP + 0.002, z - 0.052), -(y + 0.045), -(y + 0.015), INNER, 0, 0.0, color=b.tint(0.45, 0.62), uv=strip_uv(b, z - STEP, z - 0.052, 1), side_uv=0.12)
     stair_rail(b, lambda p, q: b.beam(p, q, 0.08, 0.08, (0, 1, 0)), lambda p, q: b.beam(p, q, 0.05, 0.10))
 
 
@@ -589,115 +693,120 @@ def block(b, poly, n0, n1, at, joint=0.009, bevel=0.016, amount=0.026, tone=None
            color=tone or b.tint(0.46, 0.80, 0.045), bump=min(0.0, d + proud) * 0.5, lift=lift)
 
 
-def courses(b, poly, at, n0, n1, height=0.375, width=0.56, ends=False, **more):
-    """Hiladas trabadas que llenan un polígono."""
-    u0, u1, v0, v1 = box2(poly)
+MORTAR = (0.52, 0.51, 0.49)
+# Igual que `QUOINS` de `pieces-bake.ts`: la textura `masonry` es una pared entera de 3 x 3 m con sus sillares.
+QUOIN_ROWS, QUOIN_LONG, QUOIN_SHORT = 8, 0.46, 0.29
+STONE, MASONRY, TIMBER = 0, 1, 2
+
+
+def face_uv(u, v):
+    return ((u + 1.5) / 3, v / 3)
+
+
+def quoins(b, at, n0, n1, v0, v1, uv=face_uv, level=True):
+    """Los sillares de las puntas, con bulto sobre los que ya trae dibujados la textura. Sus cantos van apenas torcidos:
+    donde se cruzan dos paredes, dos cantos a nivel quedarían encimados y titilarían."""
     if b.lod == 2:
-        height, width = height * 2, width * 2.7
-    rows = max(1, round((v1 - v0) / height))
-    h = (v1 - v0) / rows
-    for r in range(rows):
-        lo, hi = v0 + h * r, v0 + h * (r + 1)
-        strip = cell(poly, -9, 9, lo, hi)
-        if not strip:
+        return
+    tall = 3 / QUOIN_ROWS
+    for i in range(math.floor(v0 / tall + 0.06), math.ceil(v1 / tall - 0.06)):
+        z0, z1 = max(v0, tall * i), min(v1, tall * (i + 1))
+        for s in (-1, 1):
+            reach = (QUOIN_LONG if (i % QUOIN_ROWS + (0 if s < 0 else 1)) % 2 == 0 else QUOIN_SHORT) - 0.010
+            # Entra 3 mm: más afuera quedaría encimado con el canto del piso.
+            u0, u1 = sorted((s * 1.4962, s * (1.5 - reach)))
+            d = b.rng.uniform(-0.004, 0)
+            skew = lambda: b.rng.choice(((0.002, 0.014), (0.014, 0.002)))
+            low = skew() if z0 > v0 or not level else (0, 0)
+            high = skew() if z1 < v1 or not level else (0, 0)
+            b.slab([(u0, z0 + low[0]), (u1, z0 + low[1]), (u1, z1 - high[1]), (u0, z1 - high[0])], n0, n1 + d, at, MASONRY, 0.012,
+                   back=False, color=b.tint(0.86, 1.0, 0.01), uv=uv, side_uv=0.33)
+
+
+def timber(b):
+    """Madera clara y lavada, menos naranja que la del nivel de madera."""
+    k = b.rng.uniform(0.9, 1.0)
+    return (k * 0.96, k * 0.99, k)
+
+
+def flags(b, poly, at, n0, n1, size=0.62, joint=0.008):
+    """Lajas de forma irregular: se parte la planta con cortes torcidos hasta que ninguna queda grande."""
+    pending, done = [poly], []
+    while pending:
+        part = pending.pop()
+        u0, u1, v0, v1 = box2(part)
+        wide, tall = u1 - u0, v1 - v0
+        if max(wide, tall) < size * (1.55 if b.lod < 2 else 3) or len(done) > 60:
+            done.append(part)
             continue
-        a, c, _, _ = box2(strip)
-        count = max(1, round((c - a) / width))
-        w = (c - a) / count
-        cuts = [a] + [a + w * (i + (0.27 if r % 2 else -0.23) + b.rng.uniform(-0.13, 0.13)) for i in range(1, count)] + [c]
-        if count > 1 and r % 2:
-            cuts.insert(1, a + w * 0.52)
-        cuts = sorted(cuts)
-        for p, q in zip(cuts, cuts[1:]):
-            part = cell(strip, p, q, lo, hi)
-            if part and ends:
-                part = [(u + math.copysign(0.0085, u) if abs(abs(u) - 1.5) < 1e-4 else u, v) for u, v in part]
-            if part and area(part) > 0.006:
-                block(b, part, n0, n1, at, **more)
+        cut = b.rng.uniform(0.38, 0.62)
+        slant = b.rng.uniform(-0.16, 0.16) * min(wide, tall)
+        cu, cv = u0 + wide * cut, v0 + tall * cut
+        p, q = ((cu - slant, v0), (cu + slant, v1)) if wide > tall else ((u0, cv - slant), (u1, cv + slant))
+        halves = [slice_poly(part, p, q, k) for k in (1, -1)]
+        pending += [h for h in halves if h]
+    for part in done:
+        block(b, part, n0, n1, at, joint=joint, bevel=0.010, amount=0.03, proud=0.004, tone=b.tint(0.68, 1.0, 0.03))
 
 
-MORTAR = (0.30, 0.285, 0.27)
-PLASTER = (1.0, 0.97, 0.92)
+def slice_poly(poly, p, q, keep):
+    """Lo que queda de un polígono convexo de un lado de la recta `p`-`q`."""
+    side = lambda a: keep * ((q[0] - p[0]) * (a[1] - p[1]) - (q[1] - p[1]) * (a[0] - p[0]))
+    out = []
+    for a, c in zip(poly, poly[1:] + poly[:1]):
+        da, dc = side(a), side(c)
+        if da >= 0:
+            out.append(a)
+        if da * dc < 0:
+            t = da / (da - dc)
+            out.append((a[0] + (c[0] - a[0]) * t, a[1] + (c[1] - a[1]) * t))
+    clean = [a for i, a in enumerate(out) if math.dist(a, out[i - 1]) > 1e-5]
+    return clean if len(clean) >= 3 and area(clean) > 1e-4 else []
 
 
 def stone_wall(b, h=3.0, hole=None):
     lo, hi = LOW, h + HIGH
     if hole:
         w, z0, z1 = hole
-        areas = [rect(-1.5, -w, lo, hi), rect(w, 1.5, lo, hi), rect(-w, w, z1, hi)]
+        areas = [rect(-1.5, -w - 0.02, lo, hi), rect(w + 0.02, 1.5, lo, hi), rect(-w - 0.02, w + 0.02, z1 + 0.02, hi)]
         if z0 > 0.2:
-            areas.append(rect(-w, w, lo, z0))
+            areas.append(rect(-w - 0.02, w + 0.02, lo, z0 - 0.02))
     else:
         areas = [rect(-1.5, 1.5, lo, hi)]
+    # El paño queda apenas hundido entre los sillares, igual de los dos lados.
+    # La punta entra 6 mm: la tapan los sillares y no titila con la pared de al lado.
     for a in areas:
-        u0, u1, v0, v1 = box2(a)
-        # Núcleo: junta hundida afuera, revoque adentro.
-        core = [(max(-1.496, min(1.496, p[0])), p[1]) for p in a]
-        b.slab(core, -0.05, 0.080, WALL, 0, 0, back=False, color=MORTAR, scale=STONE_UV)
-        inner = [(-p[0], p[1]) for p in core]
-        flip = plane((0, 0, 0), (-1, 0, 0), (0, 0, 1), (0, -1, 0))
-        b.slab(inner, 0.0, 0.074, flip, 0, 0, back=False, color=PLASTER, scale=0.45)
-        full = v1 - v0 > 1.2
-        if hole and full and b.lod < 2:
-            # Jamba: bloques largos y cortos, pasantes al hueco.
-            s = -1 if u1 < 0 else 1
-            edge = s * hole[0]
-            rows = 8
-            for r in range(rows):
-                z, zz = v0 + (v1 - v0) * r / rows, v0 + (v1 - v0) * (r + 1) / rows
-                reach = 0.34 if r % 2 else 0.22
-                block(b, rect(*sorted((edge, edge + s * reach)), z, zz), -0.1, 0.1, WALL, joint=0.006, proud=0, back=True)
-                rest = rect(*sorted((edge + s * reach, s * 1.5)), z, zz)
-                half = (rest[0][0] + rest[1][0]) / 2 + b.rng.uniform(-0.08, 0.08)
-                grow = [0.0085 if abs(abs(u) - 1.5) < 1e-4 else 0 for u in (rest[0][0], rest[1][0])]
-                block(b, rect(rest[0][0] - grow[0], half, z, zz), 0.03, 0.1, WALL)
-                block(b, rect(half, rest[1][0] + grow[1], z, zz), 0.03, 0.1, WALL)
-        elif hole and not full and b.lod < 2:
-            # Dintel o antepecho: una piedra entera contra el hueco.
-            top = v0 >= hole[2] - 0.01
-            near = (v0, v0 + 0.3) if top else (v1 - 0.16, v1)
-            block(b, rect(u0, u1, *near), -0.1, 0.1, WALL, joint=0.004, proud=0, back=True, tone=(0.8, 0.79, 0.77))
-            far = (near[1], v1) if top else (v0, near[0])
-            courses(b, rect(u0, u1, *far), WALL, 0.03, 0.1, 0.32 if not top else 0.5, 0.5)
-        else:
-            courses(b, a, WALL, 0.03, 0.1, ends=True)
-    # Adentro: zócalo, remate y pilastras de piedra labrada sobre el revoque.
-    flat = dict(joint=0.004, bevel=0.012, amount=0.012, proud=0.003)
+        core = [(max(-1.494, min(1.494, p[0])), p[1]) for p in a]
+        b.slab(core, -0.079, 0.079, WALL, MASONRY, 0, color=(0.97, 0.97, 0.97) if b.lod < 2 else (0.92, 0.92, 0.92), uv=face_uv, side_uv=0.33)
+    quoins(b, WALL, 0.0, 0.1, lo, hi)
+    quoins(b, INNER, 0.0, 0.1, lo, hi)
     if b.lod == 2:
+        for s in (-1, 1):
+            b.slab(rect(*sorted((s * 1.5, s * 1.3)), lo, hi), -0.1, 0.1, WALL, MASONRY, 0, color=(0.92, 0.92, 0.92), uv=face_uv, side_uv=0.33)
+    if not hole:
         return
-    bands = [(lo, 0.2), (hi - 0.2, hi)]
-    for z0, z1 in bands:
-        spans = [(-1.5, 1.5)]
-        if hole and not (hole[1] > 0.3 or z0 > 1):
-            spans = [(-1.5, -hole[0] - 0.34), (hole[0] + 0.34, 1.5)]
-        for p, q in spans:
-            n = max(1, round((q - p) / 0.6))
-            for i in range(n):
-                block(b, rect(p + (q - p) * i / n, p + (q - p) * (i + 1) / n, z0, z1), 0.05, 0.1, INNER, tone=b.tint(0.50, 0.70), **flat)
+    # Marco de madera clara: grueso, asoma de los dos lados.
+    w, z0, z1 = hole
+    window = z0 > 0.2
     for s in (-1, 1):
-        n = 5 if h > 2 else 2
-        for i in range(n):
-            z0, z1 = 0.2 + (hi - 0.4) * i / n, 0.2 + (hi - 0.4) * (i + 1) / n
-            block(b, rect(*sorted((s * 1.5, s * 1.28)), z0, z1), 0.05, 0.1, INNER, tone=b.tint(0.50, 0.70), **flat)
+        b.beam((s * (w + 0.061), 0, z0 - 0.09 if window else LOW), (s * (w + 0.061), 0, z1 + 0.12), 0.12, 0.196, (0, 1, 0), TIMBER, color=timber(b), jitter=0)
+    b.beam((-w, 0, z1 + 0.061), (w, 0, z1 + 0.061), 0.12, 0.19, (0, 1, 0), TIMBER, color=timber(b), jitter=0)
+    if window:
+        b.beam((-w, 0, z0 - 0.051), (w, 0, z0 - 0.051), 0.10, 0.2, (0, 1, 0), TIMBER, color=timber(b), jitter=0)
 
 
 def stone_deck(b, poly, top, thick):
-    b.slab(poly, top - thick, top - 0.022, GROUND, 0, 0, color=MORTAR, scale=STONE_UV)
-    courses(b, poly, GROUND, top - 0.05, top, 0.5, 0.62, joint=0.007, bevel=0.010, amount=0.022, proud=0.004)
+    b.slab(poly, top - thick, top - 0.018, GROUND, STONE, 0, color=MORTAR, scale=STONE_UV)
+    flags(b, poly, GROUND, top - 0.04, top)
     if b.lod == 2:
         return
-    # Canto a la vista y nervios de abajo.
+    # Canto a la vista.
     for p, q in edges(poly):
-        p, q = Vector((*p, 0)), Vector((*q, 0))
-        d = (q - p).normalized()
-        out = Vector((d.y, -d.x, 0))
-        if out.dot((p + q) / 2 - Vector((sum(a[0] for a in poly) / len(poly), sum(a[1] for a in poly) / len(poly), 0))) < 0:
-            out = -out
-        at = plane(p, d, (0, 0, 1), out)
-        n = 5
-        for i in range(n):
-            length = (q - p).length
-            block(b, rect(length * i / n, length * (i + 1) / n, top - thick, top - 0.024), -0.03, 0.0, at, joint=0.005, bevel=0.009, amount=0.012, proud=0.002)
+        at, length, _, _ = outward(poly, p, q)
+        n = 4
+        cuts = [0] + [length * (i + b.rng.uniform(-0.2, 0.2)) / n for i in range(1, n)] + [length]
+        for a, c in zip(cuts, cuts[1:]):
+            block(b, rect(a, c, top - thick, top - 0.024), -0.03, 0.0, at, joint=0.005, bevel=0.009, amount=0.012, proud=0.002, tone=b.tint(0.62, 0.9, 0.03))
 
 
 def stone_floor(b, poly):
@@ -713,20 +822,16 @@ def stone_floor(b, poly):
 
 
 def stone_foundation(b, poly):
-    """Losas arriba y muro de contención hasta el fondo."""
-    b.slab(poly, 0.0, 0.278, GROUND, 0, 0, color=MORTAR, scale=STONE_UV, sides=False, back=False)
-    courses(b, poly, GROUND, 0.25, 0.30, 0.5, 0.62, joint=0.007, bevel=0.010, amount=0.022, proud=0.004)
-    mid = Vector((sum(a[0] for a in poly) / len(poly), sum(a[1] for a in poly) / len(poly), 0))
+    """Lajas arriba y muro de piedra hasta el fondo."""
+    b.slab(poly, 0.0, 0.282, GROUND, STONE, 0, color=MORTAR, scale=STONE_UV, sides=False, back=False)
+    flags(b, poly, GROUND, 0.26, 0.30)
     for p, q in edges(poly):
-        p, q = Vector((*p, 0)), Vector((*q, 0))
-        d = (q - p).normalized()
-        out = Vector((d.y, -d.x, 0))
-        if out.dot((p + q) / 2 - mid) < 0:
-            out = -out
-        at = plane(p, d, (0, 0, 1), out)
-        length = (q - p).length
-        b.slab(rect(0, length, -1.5, 0.296), -0.05, -0.022, at, 0, 0, back=False, color=MORTAR, scale=STONE_UV, sides=False)
-        courses(b, rect(0, length, -1.5, 0.299), at, -0.06, 0.0, 0.45, 0.86)
+        at, length, _, _ = outward(poly, p, q)
+        # La hilada de arriba coincide con la de la pared que se apoya: por eso la altura corre 1,5 m.
+        uv = lambda u, v: (u / 3, (v - 0.3) / 3)
+        b.slab(rect(0, length, -1.5, 0.284), -0.05, -0.021, at, MASONRY, 0, back=False, color=(0.95, 0.95, 0.95), uv=uv, side_uv=0.33, sides=b.lod == 2)
+        middle = plane(at(length / 2, 0.3, 0), at(1, 0, 0) - at(0, 0, 0), (0, 0, 1), at(0, 0, 1) - at(0, 0, 0))
+        quoins(b, middle, -0.06, 0.0, -1.8, -0.016, uv=lambda u, v: ((u + 1.5) / 3, v / 3), level=False)
 
 
 def stone_roof(b):
@@ -741,7 +846,7 @@ def stone_roof(b):
         x = 3 / count
         cuts = [-1.5] + [-1.5 + x * (i + (0.25 if r % 2 else -0.2) + b.rng.uniform(-0.12, 0.12)) for i in range(1, count)] + [1.5]
         for p, q in zip(cuts, cuts[1:]):
-            block(b, rect(p, q, w * r, min(SLOPE_LEN, w * (r + 1) + 0.03)), -0.055, 0.0, at, joint=0.005, bevel=0.010, amount=0.03, proud=0.007)
+            block(b, rect(p, q, w * r, min(SLOPE_LEN, w * (r + 1) + 0.03)), -0.055, 0.0, at, joint=0.005, bevel=0.010, amount=0.03, proud=0.007, tone=b.tint(0.6, 0.95, 0.03))
     if b.lod < 2:
         for u in (-1.38, 0, 1.38):
             b.beam(SLOPE(u, 0.01, -0.175), SLOPE(u, SLOPE_LEN - 0.01, -0.175), 0.2, 0.06, SLOPE(0, 0, 1) - SLOPE(0, 0, 0), bevel=0.012, color=b.tint(0.5, 0.7), scale=STONE_UV)
@@ -753,7 +858,7 @@ def stone_stairs(b):
         n = 4 if b.lod < 2 else 1
         cuts = [-STAIR_W] + [-STAIR_W + 2 * STAIR_W * (k + (0.2 if i % 2 else -0.2) + b.rng.uniform(-0.08, 0.08)) / n for k in range(1, n)] + [STAIR_W]
         for p, q in zip(cuts, cuts[1:]):
-            tone = b.tint(0.55, 0.92, 0.045)
+            tone = b.tint(0.68, 1.0, 0.03)
             # Huella y contrahuella en un solo bloque.
             block(b, rect(p, q, y, min(1.5, y + STEP + 0.02)), z - 0.16, z, GROUND, joint=0.004, bevel=0.016, amount=0.02, tone=tone, proud=0.003)
             block(b, rect(p, q, z - STEP, z - 0.155), -(y + 0.08), -(y + 0.018), INNER, joint=0.004, bevel=0.008, amount=0.012, tone=tuple(c * 0.82 for c in tone), proud=0.002)
@@ -791,7 +896,7 @@ def iron(b, p, q, width, depth, mat=0, up=(0, 1, 0), tone=None):
     b.beam(p, q, width, depth, up, mat, 0.003 if depth < 0.03 else 0.006, tone or b.tint(0.6, 0.85), uv_wrap=min(1.0, 0.1 / width * 1.0), jitter=0)
 
 
-def plates(b, poly, at, n0, n1, size=1.0, back=True, lap=0.004, tones=(0.72, 1.0)):
+def plates(b, poly, at, n0, n1, size=1.0, back=True, lap=0.004, tones=(0.72, 1.0), mat=0, front=True):
     """Chapas: cada una usa la textura entera, así el óxido cae en sus bordes. Las cortadas en diagonal conservan la escala."""
     u0, u1, v0, v1 = box2(poly)
     cu, cv = max(1, round((u1 - u0) / size)), max(1, round((v1 - v0) / size))
@@ -810,7 +915,96 @@ def plates(b, poly, at, n0, n1, size=1.0, back=True, lap=0.004, tones=(0.72, 1.0
                 x, y = (u - a) / du * ku, (v - c) / dv * kv
                 return (1 - x if fu else x, 1 - y if fv else y)
             d = -lap * ((i + j) % 2)
-            b.slab(part, n0, n1 + d, at, 0, 0.003, back=back, uv=mapping, color=b.tint(*tones, 0.02))
+            b.slab(part, n0, n1 + d, at, mat, 0.003 if front else 0, back=back, front=front, uv=mapping, color=b.tint(*tones, 0.02), side_uv=0.3)
+
+
+IRON, PLATE = 0, 1
+# Ondas por metro, igual que `WAVES` de `pieces-bake.ts`. Franjas de la textura: óxido oscuro, naranja, zinc y amarillento.
+WAVES = 12
+DARK, ORANGE, ZINC, YELLOW = range(4)
+
+
+def corrugated(b, center, size, angle, at, n, bounds, strip=DARK, lying=False, tone=None, amp=0.003, rim=0.010):
+    """Chapa acanalada recortada a `bounds`: `size` es ancho (cruza las ondas, hasta 1 m) y largo."""
+    w, l = size
+    if lying:
+        angle += 90
+    c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+    spot = lambda x, y: (center[0] + x * c - y * s, center[1] + x * s + y * c)
+    local = lambda p: ((p[0] - center[0]) * c + (p[1] - center[1]) * s, -(p[0] - center[0]) * s + (p[1] - center[1]) * c)
+    tone = tone or b.tint(0.76, 1.0, 0.04)
+    first, down = math.floor(b.rng.uniform(0, 1 - w) * WAVES + 0.001) / WAVES, b.rng.random()
+    first = max(0.0, min(first, 1 - w))
+    mapping = lambda x, y: ((strip + min(0.998, max(0.002, first + x + w / 2))) / 4, down + y / 2)
+    up = at(0, 0, 1) - at(0, 0, 0)
+    dark = tuple(k * 0.5 for k in tone)
+    u0, u1, v0, v1 = bounds
+
+    def lift(x):
+        # Cresta en la mitad de cada onda, como en la textura.
+        t = (first + x + w / 2) * WAVES
+        return amp * (1 - 4 * abs(t - math.floor(t) - 0.5)) if b.lod == 0 else 0.0
+    cuts = [-w / 2, w / 2]
+    if b.lod == 0:
+        k = math.ceil(first * WAVES * 2 + 1e-6)
+        while k / (WAVES * 2) < first + w - 1e-6:
+            cuts.append(k / (WAVES * 2) - first - w / 2)
+            k += 1
+        cuts.sort()
+    for a, e in zip(cuts, cuts[1:]):
+        if e - a < 1e-5:
+            continue
+        part = cell([spot(a, -l / 2), spot(e, -l / 2), spot(e, l / 2), spot(a, l / 2)], u0, u1, v0, v1)
+        if part and area(part) > 1e-6:
+            inner = [local(p) for p in part]
+            b.poly([at(*p, n + lift(q[0])) for p, q in zip(part, inner)], [up] * len(part), [mapping(*q) for q in inner], tone, IRON, up)
+    # Canto de la chapa: es lo que la separa de la de abajo.
+    whole = cell([spot(-w / 2, -l / 2), spot(w / 2, -l / 2), spot(w / 2, l / 2), spot(-w / 2, l / 2)], u0, u1, v0, v1)
+    if not whole or b.lod == 2:
+        return
+    mid = at(sum(p[0] for p in whole) / len(whole), sum(p[1] for p in whole) / len(whole), n)
+    for p, q in edges(whole):
+        x, y = at(*p, n), at(*q, n)
+        out = (y - x).cross(up).normalized()
+        if out.dot((x + y) / 2 - mid) < 0:
+            out = -out
+        m, k = mapping(*local(p)), mapping(*local(q))
+        b.poly([at(*p, n - rim), at(*q, n - rim), y, x], [out] * 4, [m, k, k, m], dark, IRON, out)
+
+
+def patchwork(b, u0, u1, v0, v1, at, n, extra=1.0, dim=1.0):
+    """Paño cerrado de chapas de distinto tamaño que se pisan, con remiendos torcidos encima."""
+    rng, bounds = b.rng, (u0, u1, v0, v1)
+    wide, tall = u1 - u0, v1 - v0
+
+    def look(low=0.72, high=1.0):
+        pick = rng.random() * (1 if b.lod < 2 else 0.86)
+        return dict(strip=DARK if pick < 0.42 else ORANGE if pick < 0.86 else ZINC if pick < 0.94 else YELLOW,
+                    tone=tuple(k * dim for k in b.tint(low, high, 0.04)))
+    # Chapas de base, en columnas: nunca queda un agujero entre dos.
+    columns = max(1, math.ceil(wide / 0.92))
+    w = wide / columns
+    for i in range(columns):
+        rows = max(1, round(tall / 1.15)) if b.lod < 2 else 1
+        cuts = [0] + [tall * (k + rng.uniform(-0.16, 0.16)) / rows for k in range(1, rows)] + [tall]
+        for k, (a, c) in enumerate(zip(cuts, cuts[1:])):
+            over = 0.05 if rows > 1 else 0
+            corrugated(b, (u0 + w * (i + 0.5), v0 + (a + c) / 2), (min(1.0, w + 0.07), c - a + over * 2), rng.uniform(-1.4, 1.4) if b.lod < 2 else 0,
+                       at, n + 0.006 * ((i + k) % 2), bounds, **look())
+    if b.lod == 2:
+        return
+    # Remiendos: en cuatro capas separadas más que la onda; en una misma capa nunca se tocan.
+    taken = [[], [], [], []]
+    for i in range(round(wide * tall * 1.9 * extra)):
+        spot = (u0 + wide * ((i * 0.618 + rng.uniform(0, 0.2)) % 1), v0 + tall * ((i * 0.381 + rng.uniform(0, 0.25)) % 1))
+        size, turn, lying = (rng.uniform(0.3, 0.72), rng.uniform(0.4, 1.05)), rng.gauss(0, 5), rng.random() < 0.36
+        reach = math.hypot(*size) / 2
+        style = look()
+        for k, layer in enumerate(taken):
+            if all(math.dist(spot, other) > reach + far for other, far in layer):
+                layer.append((spot, reach))
+                corrugated(b, spot, size, turn, at, n + 0.0155 + 0.0075 * k, bounds, lying=lying, **style)
+                break
 
 
 def metal_wall(b, h=3.0, hole=None):
@@ -823,109 +1017,91 @@ def metal_wall(b, h=3.0, hole=None):
     else:
         areas = [rect(-1.5, 1.5, lo, hi)]
     for a in areas:
-        plates(b, a, WALL, 0.030, 0.062)
-    # Afuera: flejes que tapan las juntas.
-    strap = 0.074
-    full = [(-1.5 + 0.045, lo, hi), (1.5 - 0.045, lo, hi)] + ([] if hole else [(-0.5, lo, hi), (0.5, lo, hi)])
-    for x, z0_, z1_ in full:
-        iron(b, (x, strap, z0_), (x, strap, z1_), 0.09, 0.026, tone=(0.74, 0.70, 0.67))
-        for i in range(round((z1_ - z0_) / 0.25)):
-            rivet(b, (x, strap + 0.012, z0_ + 0.125 + 0.25 * i), (0, 1, 0))
-    for z in (0.06, h - 0.06):
-        spans = [(-1.41, 1.41)]
-        if hole and z < 1 and hole[1] < 0.2:
-            spans = [(-1.41, -hole[0] - 0.09), (hole[0] + 0.09, 1.41)]
-        for p, q in spans:
-            iron(b, (p, strap - 0.003, z), (q, strap - 0.003, z), 0.10, 0.024, tone=(0.70, 0.66, 0.63))
-    # Adentro: bastidor de perfiles, rehundido entre ellos.
+        u0, u1, v0, v1 = box2(a)
+        # Plancha de atrás: da los cantos y lo que se ve de adentro.
+        plates(b, a, WALL, 0.030, 0.052, mat=PLATE, front=False, tones=(0.6, 0.82))
+        patchwork(b, u0, u1, v0, v1, WALL, 0.060)
+    # Adentro: chapas grandes entre los perfiles del bastidor.
+    if b.lod < 2:
+        for a in areas:
+            u0, u1, v0, v1 = box2(a)
+            patchwork(b, -u1, -u0, v0, v1, plane((0, 0, 0), (-1, 0, 0), (0, 0, 1), (0, -1, 0)), -0.018, 0.0, 0.8)
     ins = -0.034
     for z in ((0.055, h / 2, h - 0.06) if h > 2 and b.lod < 2 else (0.055, h - 0.06)):
         spans = [(-1.499, 1.499)]
         if hole and hole[1] - 0.06 < z < hole[2] + 0.05:
             spans = [(-1.499, -hole[0] - 0.08), (hole[0] + 0.08, 1.499)]
         for p, q in spans:
-            iron(b, (p, ins, z), (q, ins, z), 0.10, 0.125)
-            for i in range(round((q - p) / 0.3)):
-                rivet(b, (p + 0.15 + 0.3 * i, ins - 0.0615, z), (0, -1, 0), 0.013)
+            iron(b, (p, ins, z), (q, ins, z), 0.10, 0.125, PLATE)
+            for i in range(round((q - p) / 0.5)):
+                rivet(b, (p + 0.25 + 0.5 * i, ins - 0.0615, z), (0, -1, 0), 0.013, PLATE)
     for x in (-1.45, 1.45) + (() if hole or b.lod == 2 else (0,)):
-        iron(b, (x, ins + 0.002, 0.1), (x, ins + 0.002, h - 0.11), 0.095, 0.118)
-    if not hole and b.lod < 2:
-        for x in (-0.725, 0.725):
-            s = 1 if x > 0 else -1
-            for z0_, z1_ in (((0.12, h / 2 - 0.06), (h / 2 + 0.06, h - 0.12)) if h > 2 else ((0.12, h - 0.12),)):
-                k = s if z0_ < 1 else -s
-                iron(b, (x - k * 0.64, 0.004, z0_), (x + k * 0.64, 0.004, z1_), 0.07, 0.03, tone=(0.55, 0.52, 0.5))
+        iron(b, (x, ins + 0.002, 0.1), (x, ins + 0.002, h - 0.11), 0.095, 0.118, PLATE)
     if hole:
         w, z0, z1 = hole
         window = z0 > 0.2
         base = z0 - 0.08 if window else LOW
+        tone = (0.85, 0.8, 0.76)
         for s in (-1, 1):
-            iron(b, (s * (w + 0.041), 0, base), (s * (w + 0.041), 0, z1 + 0.08), 0.08, 0.192, tone=(0.78, 0.72, 0.68))
-            for i in range(round((z1 - base) / 0.24)):
+            iron(b, (s * (w + 0.041), 0.004, base), (s * (w + 0.041), 0.004, z1 + 0.08), 0.08, 0.200, PLATE, tone=tone)
+            for i in range(round((z1 - base) / 0.4)):
                 for n in (1, -1):
-                    rivet(b, (s * (w + 0.041), n * 0.094, base + 0.14 + 0.24 * i), (0, n, 0), 0.012)
-        iron(b, (-w, 0, z1 + 0.041), (w, 0, z1 + 0.041), 0.08, 0.188, tone=(0.78, 0.72, 0.68))
+                    rivet(b, (s * (w + 0.041), 0.004 + n * 0.098, base + 0.2 + 0.4 * i), (0, n, 0), 0.012, PLATE)
+        iron(b, (-w, 0.004, z1 + 0.041), (w, 0.004, z1 + 0.041), 0.08, 0.196, PLATE, tone=tone)
         if window:
-            iron(b, (-w, 0, z0 - 0.041), (w, 0, z0 - 0.041), 0.08, 0.188, tone=(0.78, 0.72, 0.68))
+            iron(b, (-w, 0.004, z0 - 0.041), (w, 0.004, z0 - 0.041), 0.08, 0.196, PLATE, tone=tone)
 
 
-def metal_deck(b, poly, top, thick, at=GROUND, frame=0.15):
-    plates(b, poly, at, top - thick, top, tones=(0.66, 0.92), lap=0.003)
+def metal_deck(b, poly, top, thick, at=GROUND, frame=0.15, cover=True):
+    if cover:
+        plates(b, poly, at, top - thick, top, tones=(0.72, 1.0), lap=0.003, mat=PLATE)
     normal = at(0, 0, 1) - at(0, 0, 0)
     n = top - thick - 0.001 - frame / 2
     for p, q in edges(poly, 0.045):
-        iron(b, at(*p, n), at(*q, n), 0.08, frame, up=normal)
+        iron(b, at(*p, n), at(*q, n), 0.08, frame, PLATE, normal)
     if b.lod == 2:
         return
     _, _, v0, v1 = box2(poly)
     for t in (0.333, 0.667):
         v = v0 + (v1 - v0) * t
         a, c, _, _ = box2(cell(poly, -9, 9, v - 0.004, v + 0.004))
-        iron(b, at(a + 0.08, v, n), at(c - 0.08, v, n), 0.09, frame - 0.02, up=normal)
+        iron(b, at(a + 0.08, v, n), at(c - 0.08, v, n), 0.09, frame - 0.02, PLATE, normal)
+    if not cover:
+        return
     for p, q in edges(poly, 0.05):
         length = math.dist(p, q)
         for i in range(round(length / 0.375)):
             t = (i + 0.5) / round(length / 0.375)
-            rivet(b, at(p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, top - 0.002), normal, 0.013)
+            rivet(b, at(p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, top - 0.002), normal, 0.013, PLATE)
 
 
 def metal_foundation(b, poly):
     metal_deck(b, poly, 0.30, 0.03, GROUND, 0.265)
-    corners = inset(poly, 0.12)
-    for p in corners:
-        iron(b, (*p, -1.5), (*p, 0.1), 0.16, 0.16)
-    mid = Vector((sum(a[0] for a in poly) / len(poly), sum(a[1] for a in poly) / len(poly), 0))
-    # Faldón de chapa entre pilotes.
+    for p in inset(poly, 0.12):
+        iron(b, (*p, -1.5), (*p, 0.1), 0.16, 0.16, PLATE)
+    # Faldón de chapas remendadas entre pilotes, con un fleje arriba.
     for p, q in edges(poly, 0.012):
-        p, q = Vector((*p, 0)), Vector((*q, 0))
-        d = (q - p).normalized()
-        out = Vector((d.y, -d.x, 0))
-        if out.dot((p + q) / 2 - mid) < 0:
-            out = -out
-        at = plane(p, d, (0, 0, 1), out)
-        length = (q - p).length
-        plates(b, rect(0.03, length - 0.03, -1.5, 0.0), at, -0.05, -0.03, tones=(0.5, 0.75), back=False)
-        iron(b, p + d * 0.02 + Vector((0, 0, 0.13)) + out * -0.01, q - d * 0.02 + Vector((0, 0, 0.13)) + out * -0.01, 0.1, 0.03, up=out, tone=(0.75, 0.68, 0.63))
-        for i in range(8):
-            rivet(b, p + d * (length * (i + 0.5) / 8) + Vector((0, 0, 0.13)) + out * 0.004, out)
+        at, length, d, out = outward(poly, p, q)
+        patchwork(b, 0.0, length, -1.5, 0.10, at, -0.036, 0.8, 0.94)
+        p, q = Vector((*p, 0.16)), Vector((*q, 0.16))
+        iron(b, p + d * 0.02 + out * -0.006, q - d * 0.02 + out * -0.006, 0.17, 0.03, PLATE, out, (0.86, 0.8, 0.76))
+        for i in range(6):
+            rivet(b, p + d * (length * (i + 0.5) / 6) + out * 0.008, out, mat=PLATE)
 
 
 def metal_roof(b):
-    poly = rect(-1.5, 1.5, 0, SLOPE_LEN)
-    metal_deck(b, poly, -0.012, 0.02, SLOPE, 0.12)
-    normal = SLOPE(0, 0, 1) - SLOPE(0, 0, 0)
-    for u in (-0.5, 0.5):
-        iron(b, SLOPE(u, 0.003, -0.012), SLOPE(u, SLOPE_LEN - 0.003, -0.012), 0.085, 0.024, up=normal, tone=(0.76, 0.7, 0.66))
-        for i in range(12):
-            rivet(b, SLOPE(u, 0.14 + 0.28 * i, -0.001), normal)
+    metal_deck(b, rect(-1.5, 1.5, 0, SLOPE_LEN), -0.012, 0.02, SLOPE, 0.12, cover=False)
+    # De abajo, planchas; de arriba, chapas acanaladas a favor de la pendiente.
+    plates(b, rect(-1.5, 1.5, 0, SLOPE_LEN), SLOPE, -0.034, -0.026, mat=PLATE, front=False, tones=(0.6, 0.85))
+    patchwork(b, -1.5, 1.5, 0, SLOPE_LEN, SLOPE, -0.024, 0.6)
 
 
 def metal_stairs(b):
     for s in (-1, 1):
         x = s * (STAIR_W - 0.03)
-        iron(b, (x, -1.42, 0.07), (x, 1.44, 2.89), 0.05, 0.26, up=(0, -1, 1), tone=(0.66, 0.6, 0.56))
+        iron(b, (x, -1.42, 0.07), (x, 1.44, 2.89), 0.05, 0.26, PLATE, (0, -1, 1), (0.8, 0.75, 0.7))
     if b.lod < 2:
-        iron(b, (0, -1.38, 0.0), (0, 1.44, 2.80), 0.08, 0.12, up=(0, -1, 1))
+        iron(b, (0, -1.38, 0.0), (0, 1.44, 2.80), 0.08, 0.12, PLATE, (0, -1, 1))
     for i in range(STEPS):
         y, z = -1.5 + STEP * i, STEP * (i + 1)
         for k in range(3 if b.lod < 2 else 1):
@@ -933,11 +1109,11 @@ def metal_stairs(b):
             p, q = -STAIR_W + 0.055 + (2 * STAIR_W - 0.11) * k / n, -STAIR_W + 0.055 + (2 * STAIR_W - 0.11) * (k + 1) / n
             flip = b.rng.random() < 0.5
             mapping = lambda u, v, p=p, q=q, y=y, flip=flip: ((u - p) / (q - p), (v - y) / 0.93 if flip else 1 - (v - y) / 0.93)
-            b.slab(rect(p, q, y, y + STEP), z - 0.018, z, GROUND, 0, 0.003, uv=mapping, color=b.tint(0.66, 0.92))
-        iron(b, (-STAIR_W + 0.055, y + 0.012, z - 0.065), (STAIR_W - 0.055, y + 0.012, z - 0.065), 0.09, 0.022, tone=(0.72, 0.64, 0.58))
+            b.slab(rect(p, q, y, y + STEP), z - 0.018, z, GROUND, PLATE, 0.003, uv=mapping, color=b.tint(0.72, 1.0))
+        iron(b, (-STAIR_W + 0.055, y + 0.012, z - 0.065), (STAIR_W - 0.055, y + 0.012, z - 0.065), 0.09, 0.022, PLATE, tone=(0.8, 0.74, 0.7))
         for x in (-1.2, -0.6, 0, 0.6, 1.2):
-            rivet(b, (x, y + 0.001, z - 0.065), (0, -1, 0), 0.011)
-    pipe = lambda p, q, r: b.tube([p, q], [r] * 2, [8, 5, 3][b.lod], 0, u_repeat=0.12, color=lambda *_: (0.66, 0.6, 0.56), cap=b.lod < 2)
+            rivet(b, (x, y + 0.001, z - 0.065), (0, -1, 0), 0.011, PLATE)
+    pipe = lambda p, q, r: b.tube([p, q], [r] * 2, [8, 5, 3][b.lod], PLATE, u_repeat=0.12, color=lambda *_: (0.8, 0.74, 0.7), cap=b.lod < 2)
     stair_rail(b, lambda p, q: pipe(p, q, 0.024), lambda p, q: pipe(p, q, 0.022))
 
 
@@ -945,22 +1121,28 @@ def metal_door(b):
     lo, hi, top = 0.006, 1.094, 2.192
     split = 1.1
     for z0, z1 in ((0.008, split), (split, top)):
-        plates(b, rect(lo, hi, z0, z1), WALL, -0.018, 0.018, 1.1, lap=0)
-    # Marco de perfil de los dos lados, cruz de refuerzo afuera y travesaños adentro.
-    for n in (0.025, -0.025):
+        plates(b, rect(lo, hi, z0, z1), WALL, -0.018, 0.018, 1.1, lap=0, mat=PLATE)
+    # Remiendos: chapas acostadas en el medio y parches torcidos, de los dos lados.
+    back = plane((hi + lo, 0, 0), (-1, 0, 0), (0, 0, 1), (0, -1, 0))
+    patches = [((0.55, 1.62), (0.42, 0.74), 1.5, ORANGE, True), ((0.50, 1.26), (0.24, 0.70), -2.0, ZINC, True), ((0.36, 0.52), (0.36, 0.62), 4.0, DARK, False),
+               ((0.74, 0.38), (0.40, 0.34), -5.0, YELLOW, True), ((0.80, 1.93), (0.34, 0.26), 3.0, DARK, True)]
+    inner = (lo + 0.05, hi - 0.05, 0.06, top - 0.05)
+    for k, (at, side) in enumerate(((WALL, 1), (back, -1))):
+        for i, (spot, size, turn, strip, lying) in enumerate(patches[k * 2:] if b.lod == 0 or k == 0 else []):
+            corrugated(b, spot, size, turn * side, at, 0.0215 + 0.0048 * i, inner, strip, lying, b.tint(0.8, 1.0), 0.003, 0.008)
+    # Marco de perfil de los dos lados y un travesaño.
+    for n in (0.027, -0.027):
         up = (0, 1, 0)
         for x in (lo + 0.045, hi - 0.045):
-            iron(b, (x, n, 0.008), (x, n, top), 0.09, 0.022, up=up, tone=(0.74, 0.67, 0.62))
-            for i in range(9):
-                rivet(b, (x, n + math.copysign(0.0105, n), 0.13 + 0.24 * i), (0, n, 0), 0.0055 * 2, 0)
-        for z in (0.053, split, top - 0.045):
-            iron(b, (lo + 0.09, n, z), (hi - 0.09, n, z), 0.09, 0.0215, up=up, tone=(0.7, 0.63, 0.58))
+            iron(b, (x, n, 0.008), (x, n, top), 0.09, 0.022, PLATE, up, (0.86, 0.8, 0.75))
+            for i in range(6):
+                rivet(b, (x, n + math.copysign(0.0085, n), 0.2 + 0.36 * i), (0, n, 0), 0.011, PLATE)
+        for z in (0.053, 0.86, top - 0.045):
+            iron(b, (lo + 0.09, n, z), (hi - 0.09, n, z), 0.09, 0.0215, PLATE, up, (0.82, 0.75, 0.7))
     if b.lod < 2:
-        for z0, z1 in ((0.10, split - 0.05), (split + 0.05, top - 0.1)):
-            iron(b, (lo + 0.1, 0.022, z0), (hi - 0.1, 0.022, z1), 0.07, 0.016, tone=(0.62, 0.56, 0.52))
         for z in (0.35, 1.1, 1.85):
-            b.tube([(0.004, 0.0, z - 0.09), (0.004, 0.0, z + 0.09)], [0.022] * 2, 8 if b.lod == 0 else 5, 0, u_repeat=0.1, color=lambda *_: (0.6, 0.54, 0.5))
-    handles(b, 0)
+            b.tube([(0.004, 0.0, z - 0.09), (0.004, 0.0, z + 0.09)], [0.022] * 2, 8 if b.lod == 0 else 5, PLATE, u_repeat=0.1, color=lambda *_: (0.7, 0.64, 0.6))
+    handles(b, PLATE)
 
 
 # ---------------------------------------------------------------- armado
@@ -979,10 +1161,10 @@ def tier(wall, foundation, floor, roof, stairs):
 
 
 TIERS = {
-    "twig": (["twig", "rope"], tier(twig_wall, twig_foundation, lambda b, p: twig_deck(b, p, 0, -0.2), twig_roof, twig_stairs)),
+    "twig": (["brush", "straw"], tier(twig_wall, twig_foundation, lambda b, p: twig_deck(b, p, 0), twig_roof, twig_stairs)),
     "wood": (["planks", "plate"], {**tier(wood_wall, wood_foundation, lambda b, p: wood_deck(b, p, 0), wood_roof, wood_stairs), "door": wood_door}),
-    "stone": (["stone"], tier(stone_wall, stone_foundation, stone_floor, stone_roof, stone_stairs)),
-    "metal": (["plate"], {**tier(metal_wall, metal_foundation, lambda b, p: metal_deck(b, p, 0, 0.03, GROUND, 0.165), metal_roof, metal_stairs), "door": metal_door}),
+    "stone": (["stone", "masonry", "planks"], tier(stone_wall, stone_foundation, stone_floor, stone_roof, stone_stairs)),
+    "metal": (["iron", "plate"], {**tier(metal_wall, metal_foundation, lambda b, p: metal_deck(b, p, 0, 0.03, GROUND, 0.165), metal_roof, metal_stairs), "door": metal_door}),
 }
 
 def settle(b, name):
@@ -999,7 +1181,7 @@ for index, (name, make) in enumerate(pieces.items()):
     reset()
     counts = []
     for lod in range(3):
-        b = Piece(index * 7 + len(TIER), lod)
+        b = Piece(index * 7 + len(TIER), lod, materials.index("planks") if "planks" in materials else None)
         make(b)
         settle(b, name)
         used = sorted(set(b.mats))

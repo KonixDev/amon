@@ -44,9 +44,9 @@ describe('pesos y manifiesto', () => {
 })
 
 describe('terreno', () => {
-  test('las 8 capas existen y miden lo mismo', async () => {
+  test('las 8 capas del mundo y la de canto rodado existen y miden lo mismo', async () => {
     expect(manifest.terrain.order).toEqual([
-      'grass', 'dryGrass', 'dirt', 'forestFloor', 'gravel', 'rock', 'sand', 'snow',
+      'grass', 'dryGrass', 'dirt', 'forestFloor', 'gravel', 'rock', 'sand', 'snow', 'pebbles',
     ])
     for (const name of Object.keys(TERRAIN)) {
       for (const map of ['color', 'normal', 'orm']) {

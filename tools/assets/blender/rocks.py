@@ -17,14 +17,16 @@ ROCKS = {
     "rock_small": dict(scan="rock08", half=0.56, high=0.42, sink=0.14),
     "rock_medium": dict(scan="rock10", half=1.14, high=1.10, sink=0.20),
     "rock_large": dict(scan="rock11", half=1.86, high=2.62, sink=0.35),
-    "stone_node": dict(scan="rock12", half=0.98, high=1.18, sink=0.18, vein=((0.42, 0.42, 0.40), (0.24, 0.245, 0.24), 0.0, 0.55, 0.60), base=0.62),
+    "stone_node": dict(scan="rock12", half=0.98, high=1.18, sink=0.18, vein=((0.56, 0.55, 0.52), (0.32, 0.32, 0.31), 0.0, 0.55, 0.60), base=0.62),
     "metal_node": dict(scan="rock13", half=1.24, high=1.24, sink=0.20, vein=((0.42, 0.155, 0.052), (0.115, 0.036, 0.016), 0.35, 0.42, 0.52), base=0.50),
     "sulfur_node": dict(scan="rock07", half=1.18, high=1.10, sink=0.16, vein=((0.66, 0.52, 0.10), (0.33, 0.235, 0.035), 0.0, 0.62, 0.54), base=0.55),
 }
 SIZE = 2048
-# Gris medio, lineal, y cuanto queda del color del escaneo.
-GREY, KEEP = 0.150, 0.75
 spec = ROCKS[NAME]
+# Gris medio, lineal, y cuanto queda del color del escaneo. Las sueltas, gris claro; los nodos, mas oscuros que su veta.
+GREY, KEEP = (0.150, 0.45) if "vein" in spec else (0.225, 0.22)
+# Grietas y vetas marcadas: cuanto se separa lo oscuro de lo claro.
+CONTRAST = 1.35
 
 
 def bake(obj, socket):
@@ -93,7 +95,9 @@ place = bake(rock, geo.outputs["Position"])
 
 grey = rgb.mean(axis=2, keepdims=True)
 used = grey[grey > 0.004]
-rgb = (rgb * KEEP + grey * (1 - KEEP)) * np.array((0.985, 1.0, 1.01)) * GREY / used.mean()
+rgb = (rgb * KEEP + grey * (1 - KEEP)) * np.array((1.0, 1.0, 1.0)) * GREY / used.mean()
+if "vein" not in spec:
+    rgb = GREY * np.power(np.clip(rgb / GREY, 0.02, 6), CONTRAST)
 if "vein" in spec:
     light, dark, metal, rough, cover = spec["vein"]
     # Veta en 3D, sin costuras: vetas finas que serpentean y nidos de cristal donde se juntan. Sigue las grietas del escaneo.

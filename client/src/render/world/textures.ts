@@ -64,8 +64,8 @@ const FALLBACK: Record<(typeof MATERIALS)[number], [number, number, number]> = {
 
 /** Corrección de color por capa (lineal): isla fría y húmeda, no desierto. */
 const TINT: Record<(typeof MATERIALS)[number], [number, number, number]> = {
-  grass: [0.7, 0.86, 0.66], dryGrass: [0.5, 0.58, 0.5], dirt: [0.62, 0.64, 0.68], forestFloor: [0.5, 0.56, 0.56],
-  gravel: [0.42, 0.42, 0.43], rock: [0.62, 0.64, 0.67], sand: [0.86, 0.92, 1.0], snow: [0.8, 0.83, 0.88],
+  grass: [0.65, 0.79, 0.77], dryGrass: [0.5, 0.64, 0.74], dirt: [0.39, 0.46, 0.63], forestFloor: [0.37, 0.45, 0.65],
+  gravel: [0.24, 0.27, 0.34], rock: [0.61, 0.61, 0.59], sand: [0.46, 0.58, 0.73], snow: [0.8, 0.83, 0.88],
 }
 
 export interface TerrainTextures {

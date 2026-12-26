@@ -13,30 +13,35 @@ const STONES: u64 = 6
 const LITTER: u64 = 7
 /// Lo que deja el mar: troncos y algas.
 const DRIFT: u64 = 8
-const SPECIES: u64 = 9
+/// Flores de pradera: blancas y amarillas, y en otros manchones rojas con alguna violeta.
+const FLOWER: u64 = 9
+const SPECIES: u64 = 10
 
 /// Dos grupos de celdas: las matas (`SHORT`, `TALL` y `REED`) en celdas chicas, porque cambian de detalle con la distancia;
 /// lo demás en celdas grandes, para dibujar en pocas llamadas.
 const GROUPS: u64 = 2
 const GROUP_CELLS: [u32; 2] = [5, 2]
-const GROUP_FIRST: [u64; 3] = [0, 3, 9]
+const GROUP_FIRST: [u64; 3] = [0, 3, 10]
 
 // — Lo que define cuánto hay —
 
-/// Lugares por m² de cada especie, por cada mata por m² que se pide. Con 14: 2,8 altas, 1,1 juncos, 0,7 brezos, 0,35
-/// helechos, nada de musgo (de cerca, los almohadones parecían objetos), 1,5 grupos de piedritas y 1,1 de hojarasca.
-const PLACES: [f64; 9] = [1.0, 0.2, 0.08, 0.05, 0.025, 0.0, 0.11, 0.08, 0.02]
+/// Lugares por m² de cada especie, por cada mata por m² que se pide. Con 14: 2,7 altas, 1,1 juncos, 0,4 brezos, 0,35
+/// helechos, nada de musgo (de cerca, los almohadones parecían objetos), 1,5 grupos de piedritas, 1,1 de hojarasca y, donde hay
+/// flores, hasta 1,3 matas.
+const PLACES: [f64; 10] = [1.0, 0.19, 0.08, 0.03, 0.025, 0.0, 0.11, 0.08, 0.02, 0.095]
 /// Metros alrededor de un árbol o de una piedra en los que el pasto cambia.
 const TREE_REACH: f64 = 3.4
 const ROCK_REACH: f64 = 1.7
 /// Lado de los manchones de pasto tupido y ralo, y de brezo, en metros.
 const PATCH_SIZE: f64 = 5.0
 const HEATH_SIZE: f64 = 13.0
+/// Manchones de flores.
+const BLOOM_SIZE: f64 = 17.0
 /// Pasto en los manchones de la tierra pelada, de 0 a 1.
 const DIRT_TUFTS: f64 = 0.62
 /// Debajo de esta altura no crece nada: es playa mojada.
 const LOWEST_PLANT: f64 = 1.2
-const LOWEST_STONE: f64 = 0.7
+const LOWEST_STONE: f64 = 0.12
 /// Hasta dónde llega lo que trae el mar.
 const HIGHEST_DRIFT: f64 = 2.6
 /// Metros del eje del camino: el lomo con pasto, dónde empieza la banquina y dónde ya está cerrada. Los usa igual el
@@ -69,6 +74,11 @@ priv struct Soil {
     heath: f64 = 0.0
     /// Bajo y mojado: orilla y hondonadas.
     wet: f64 = 0.0
+    /// La franja de canto rodado junto al agua.
+    shore: f64 = 0.0
+    /// Manchones de margaritas y de amapolas.
+    daisy: f64 = 0.0
+    poppy: f64 = 0.0
 }
 
 /// Los tramos de camino que pasan cerca de un sector, en metros desde su esquina: ax, az, bx, bz.
@@ -111,7 +121,7 @@ priv fn beside_road(g: Soil, away: f64) -> Soil {
     let o = g
     let far = ramp(3.5, ROAD_REACH, away)
     let bank = ramp(ROAD_BANK[0], ROAD_BANK[1], away)
-    let crown = (1.0 - ramp(0.25, ROAD_CROWN_TO, away)) * ramp(0.38, 0.6, g.tuft) * 0.75
+    let crown = (1.0 - ramp(0.25, ROAD_CROWN_TO, away)) * ramp(0.5, 0.7, g.tuft) * 0.4
     let keep = if bank > crown { bank } else { crown }
     let fill = 0.9 * (1.0 - unit(g.sand + g.rock))
     let grown = if g.plant > fill { g.plant } else { fill + (g.plant - fill) * far }
@@ -184,6 +194,8 @@ priv fn read_soil(size: u32, s: amon.worldgen.Sector) -> Vec<Soil> {
                 path: unit(dirt * 0.3 + share_of(s, second + v)), rock: share_of(s, second + v + 1), sand: share_of(s, second + v + 2)
                 tuft: patches(x, z, PATCH_SIZE, 11) * 0.65 + patches(x, z, PATCH_SIZE * 0.37, 23) * 0.35
                 heath: patches(x, z, HEATH_SIZE, 37) * 0.7 + patches(x, z, PATCH_SIZE, 41) * 0.3
+                shore: ramp(2.4, 1.1, y), daisy: patches(x, z, BLOOM_SIZE, 67) * 0.6 + patches(x, z, PATCH_SIZE, 71) * 0.4
+                poppy: patches(x, z, BLOOM_SIZE * 0.8, 73) * 0.6 + patches(x, z, PATCH_SIZE, 79) * 0.4
                 wet: unit(ramp(3.6, 1.6, y) + 0.7 * ramp(0.7, 0.84, patches(x, z, 19.0, 53)))
             })
         }
@@ -243,6 +255,17 @@ priv fn read_soil(size: u32, s: amon.worldgen.Sector) -> Vec<Soil> {
     out
 }
 
+/// Dónde puede haber flores: pradera abierta y banquina, no en el bosque.
+priv fn bloom(g: Soil) -> f64 { unit(g.plant * 1.2) * (1.0 - unit(g.forest * 1.6)) * (1.0 - 0.7 * g.tree) * (1.0 - unit(g.path + g.rock)) }
+
+/// El color de una flor, como lo lee `BITS_VERTEX`: hasta 0,25 blanca, hasta 0,5 amarilla, hasta 0,75 roja y más allá violeta.
+priv fn flower_hue(g: Soil, r: f64) -> f64 {
+    let red = ramp(0.54, 0.68, g.poppy)
+    let pale = ramp(0.46, 0.6, g.daisy)
+    // Donde se cruzan los dos manchones, mezcladas.
+    if r * (red + pale + 0.001) < red { if r * 7.0 - (r * 7.0).floor() < 0.84 { 0.62 } else { 0.9 } } else if r * 9.0 - (r * 9.0).floor() < 0.68 { 0.12 } else { 0.38 }
+}
+
 /// Probabilidad de que un lugar de la especie quede ocupado.
 priv fn chance(species: u64, g: Soil) -> f64 {
     let open = 1.0 - unit(g.path + g.rock)
@@ -253,7 +276,8 @@ priv fn chance(species: u64, g: Soil) -> f64 {
         HEATHER => g.plant * (0.9 * ramp(0.5, 0.66, g.heath) + 0.12 * g.stone) * (1.0 - 0.6 * g.forest) * (1.0 - 0.7 * g.edge),
         FERN => open * (g.forest * (0.2 + 0.75 * ramp(0.4, 0.6, g.heath)) + 0.25 * g.tree) * (1.0 - g.edge),
         MOSS => open * (0.35 * g.forest + 0.3 * g.tree + 0.55 * g.stone) * (0.35 + 0.9 * g.tuft),
-        STONES => 0.34 * g.path + 0.5 * g.rock + 0.6 * g.edge + 0.25 * g.stone + 0.55 * g.sand * ramp(0.35, 0.62, g.tuft) + 0.05 * g.forest + 0.03 * g.plant,
+        STONES => 0.34 * g.path + 0.5 * g.rock + 0.6 * g.edge + 0.25 * g.stone + g.sand * (0.25 * ramp(0.35, 0.62, g.tuft) + 0.75 * g.shore) + 0.05 * g.forest + 0.03 * g.plant,
+        FLOWER => bloom(g) * (ramp(0.46, 0.6, g.daisy) + 0.6 * ramp(0.54, 0.68, g.poppy)),
         DRIFT => g.sand * (0.12 + 0.6 * ramp(0.5, 0.7, g.heath)),
         _ => open * (0.6 * g.forest + 0.8 * g.tree),
     }
@@ -262,12 +286,13 @@ priv fn chance(species: u64, g: Soil) -> f64 {
 /// Tamaño de la copia; en escala 1, la forma mide lo que dice `ground_shapes`.
 priv fn size_of(species: u64, g: Soil, r: f64) -> f64 {
     let v = match species {
-        SHORT => 0.7 + 0.45 * r + 0.35 * g.tuft + 0.3 * g.edge + 0.25 * g.stone + 0.12 * g.dry - 0.3 * g.path,
+        SHORT => 0.62 + 0.4 * r + 0.28 * g.tuft + 0.42 * g.edge + 0.25 * g.stone + 0.12 * g.dry - 0.3 * g.path,
         TALL => 0.72 + 0.34 * r + 0.1 * g.edge + 0.06 * g.stone,
         REED => 0.72 + 0.45 * r,
         DRIFT => 0.45 + 1.3 * r * r * r,
         HEATHER => 0.75 + 0.5 * r,
         FERN => 0.7 + 0.55 * r,
+        FLOWER => 0.78 + 0.35 * r,
         MOSS => 0.6 + 0.8 * r * r,
         STONES => 0.65 + 0.6 * r * r,
         _ => 0.85 + 0.3 * r,
@@ -331,14 +356,14 @@ pub fn scatter_ground(size: u32, s: amon.worldgen.Sector, per_metre: f64, roads:
                     for p in [x0 + lx, y, z0 + lz, size_of(species, g, next_random(mut rng))] { place.push_u32_le(p.to_f32().to_bits()) }
                     let r = next_random(mut rng)
                     if group == 0 {
-                        tint.push(byte_of(0.2 + 0.55 * g.dry + 0.35 * (1.0 - g.tuft) + (r - 0.5) * 0.45 + (if species == TALL { 0.18 } else { 0.0 })))
+                        tint.push(byte_of(0.06 + 0.62 * g.dry + 0.3 * (1.0 - g.tuft) + (r - 0.5) * 0.45 + (if species == TALL { 0.18 } else { 0.0 })))
                         tint.push(byte_of(g.forest + 0.5 * g.tree))
                         tint.push((packed_slope(gx) * 16 + packed_slope(gz)).to_u8())
                     } else {
                         tint.push(byte_of(gx / 2.8 + 0.5))
                         tint.push(byte_of(gz / 2.8 + 0.5))
                         // Los cascotes de ladrillo, solo al borde del camino.
-                        tint.push(byte_of(if species == STONES && g.edge < 0.3 { r * 0.78 } else { r }))
+                        tint.push(byte_of(if species == FLOWER { flower_hue(g, r) } else if species == STONES && g.edge < 0.3 { r * 0.78 } else { r }))
                     }
                     tint.push(0)
                     if y < low { low = y }

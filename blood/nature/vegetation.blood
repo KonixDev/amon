@@ -36,8 +36,9 @@ priv struct Plot {
     ground: Ground
     min_y: f64
     max_y: f64
-    /// Uno por objeto: agotado.
+    /// Uno por objeto: agotado, y qué se dibuja (`species.blood`).
     gone: Vec<bool>
+    looks: Vec<Look>
     /// Lugar de cada objeto en su bloque de impostores.
     slots: Vec<u32> = []
     /// Troncos caídos y tocones: tipo (`LOG` o `STUMP`) y matriz.
@@ -111,7 +112,7 @@ pub struct Vegetation {
     priv last_shade: [amon.gfx.Mat4; 4] = [amon.gfx.Mat4.identity(); 4]
     priv shade_dirty: [bool; 4] = [true; 4]
     /// Esfera de cada tipo sin escalar: con ella se recorta cada copia.
-    priv balls: [amon.gfx.Sphere; 14] = [SOME_BALL; 14]
+    priv balls: [amon.gfx.Sphere; 16] = [SOME_BALL; 16]
     priv picks: Vec<u64> = []
     priv scratch: Vec<f32> = []
     priv scratch_yaw: Vec<f32> = []
@@ -120,7 +121,7 @@ pub struct Vegetation {
 
     // — Carga —
     priv models: Vec<u32> = []
-    priv models_done: [bool; 13] = [false; 13]
+    priv models_done: [bool; 15] = [false; 15]
     priv manifest: u32 = 0
     priv manifest_read: bool = false
     priv cards: Vec<CardFile> = []
@@ -145,8 +146,8 @@ priv fn bare_vegetation(size: u32, quality: u8) -> Vegetation {
         plot_at: Vec.filled((per_side * per_side).to_u64(), 0), block_at: Vec.filled((per_side * per_side).to_u64(), 0)
         card_sizes: Vec.filled(KINDS * 4, 0.0)
     }
-    // La última lista es la de los tocones.
-    for _ in 0..DRAWN * LISTS + 1 { v.lists.push(PropList { matrices: Vec.filled(512 * 16, 0.0) }) }
+    // Las últimas listas son las de los tocones.
+    for _ in 0..DRAWN * LISTS + STUMPS { v.lists.push(PropList { matrices: Vec.filled(512 * 16, 0.0) }) }
     v
 }
 
@@ -163,8 +164,8 @@ pub fn Vegetation.new(mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, size: u3
     for path in MODEL_PATHS { v.models.push(a.model(path, amon.gfx.ModelOptions { texture_size })) }
     for path in DECOR_PATHS { v.models.push(a.model(path, amon.gfx.ModelOptions { texture_size })) }
     v.manifest = a.file("manifest.json")
-    v.card_color = r.texture(amon.gfx.TextureSpec { width: v.card_width.to_u32(), height: v.card_height.to_u32(), layers: 11, format: .Srgb8, mipmaps: true, anisotropy: 4.0 })
-    v.card_normal = r.texture(amon.gfx.TextureSpec { width: v.card_width.to_u32(), height: v.card_height.to_u32(), layers: 11, format: .Rgba8, mipmaps: true, anisotropy: 4.0 })
+    v.card_color = r.texture(amon.gfx.TextureSpec { width: v.card_width.to_u32(), height: v.card_height.to_u32(), layers: KINDS.to_u32(), format: .Srgb8, mipmaps: true, anisotropy: 4.0 })
+    v.card_normal = r.texture(amon.gfx.TextureSpec { width: v.card_width.to_u32(), height: v.card_height.to_u32(), layers: KINDS.to_u32(), format: .Rgba8, mipmaps: true, anisotropy: 4.0 })
     v.card_mesh = r.geometry(card(), amon.gfx.TRIANGLES)
     v
 }
@@ -221,7 +222,7 @@ priv fn use_model(mut v: Vegetation, mut r: amon.gfx.Renderer, kind: u64, one: a
                 made[which] = r.material(prop_material(base, is_tree(kind.to_u8()), base.alpha_test > 0.0, v.bands[level], moss_of(kind.to_u8())))
             }
             add_part(mut v, mut r, kind, level, one.meshes[part.mesh][part.primitive], made[which])
-            if level == 0 && kind == 0 && base_is_bark(one, which) { make_stumps(mut v, mut r, one.materials[which]) }
+            if level == 0 && base_is_bark(one, which) { if stump_of(kind.to_u8()) is .Some(s) { make_stumps(mut v, mut r, s, one.materials[which]) } }
         }
     }
     true
@@ -462,8 +463,17 @@ priv fn next_block(mut v: Vegetation) -> Option<u32> {
     .None
 }
 
-/// Musgo de cada tipo: poco en los minerales.
-priv fn moss_of(kind: u8) -> f64 { if kind <= amon.worldgen.PropKind.ROCK_LARGE || kind.to_u64() >= KINDS { MOSS_STONE } else { MOSS_MINERAL } }
+/// Musgo de cada tipo: poco en los minerales y casi nada en el abedul, que tiene que verse blanco.
+priv fn moss_of(kind: u8) -> f64 {
+    if kind == BIRCH { return MOSS_BIRCH }
+    if is_tree(kind) { return 1.0 }
+    if kind <= amon.worldgen.PropKind.ROCK_LARGE || kind.to_u64() >= KINDS { MOSS_STONE } else { MOSS_MINERAL }
+}
+
+/// Qué tocón deja: 0 = pino (y los muertos), 1 = abedul, 2 = copa redonda.
+priv fn stump_of(kind: u8) -> Option<u64> {
+    if kind <= amon.worldgen.PropKind.DEAD_TREE { .Some(0) } else if kind == BIRCH { .Some(1) } else if kind == BROADLEAF { .Some(2) } else { .None }
+}
 
 /// Cuánto bosque rodea a cada piedra, de 0 a 1, en un lugar de su matriz que siempre es 0 (`ROCK_VERTEX` lo lee).
 priv fn mark_forest(mut g: Ground) {
@@ -545,6 +555,7 @@ pub fn Vegetation.add_ground(mut v: Vegetation, move g: Ground) {
     if sx >= v.per_side || sz >= v.per_side { return }
     v.remove_ground(sx, sz)
     mark_forest(mut g)
+    let looks = choose_looks(mut g, v.size)
     let min_y = std.f64.INFINITY
     let max_y = std.f64.NEG_INFINITY
     for h in g.heights {
@@ -562,7 +573,7 @@ pub fn Vegetation.add_ground(mut v: Vegetation, move g: Ground) {
     let decor: Vec<u64> = []
     let decor_at: Vec<f32> = []
     scatter_decor(g, v.size, mut decor, mut decor_at)
-    v.plots.push(Plot { ground: g, min_y, max_y, gone, decor, decor_at })
+    v.plots.push(Plot { ground: g, min_y, max_y, gone, looks, decor, decor_at })
     v.plot_at[key] = v.plots.len().to_u32()
     touch(mut v)
     queue_block(mut v, sx, sz)
@@ -679,8 +690,8 @@ priv fn fill_block(mut v: Vegetation, key: u32) -> CardBlock {
         if v.plots[p].max_y + 20.0 > b.max_y { b.max_y = v.plots[p].max_y + 20.0 }
         v.plots[p].slots.clear()
         for i in 0..v.plots[p].gone.len() {
-            let kind = v.plots[p].ground.props.kind[i]
-            if v.card_sizes[kind.to_u64() * 4 + 3] == 0.0 {
+            let look = v.plots[p].looks[i]
+            if v.card_sizes[look.kind.to_u64() * 4 + 3] == 0.0 {
                 v.plots[p].slots.push(NO_SLOT)
                 continue
             }
@@ -690,7 +701,7 @@ priv fn fill_block(mut v: Vegetation, key: u32) -> CardBlock {
             v.scratch.push(v.plots[p].ground.props.y[i])
             v.scratch.push(v.plots[p].ground.props.z[i])
             v.scratch.push(if v.plots[p].gone[i] { 0.0 } else { v.plots[p].ground.props.scale[i] })
-            v.scratch_yaw.push(kind.to_f32())
+            v.scratch_yaw.push((look.kind.to_f64() + leaf_mark(look)).to_f32())
             v.scratch_yaw.push(v.plots[p].ground.props.yaw[i])
         }
     }
@@ -782,7 +793,7 @@ priv fn copy_seen(f: amon.gfx.Frustum, ball: amon.gfx.Sphere, from: Vec<f32>, i:
 priv fn pick(list: u64, d: f64, plot: u64, i: u64) -> u64 { (list << 56) | ((d * 64.0).to_u64() << 32) | (plot << 11) | i }
 
 /// Los objetos de un sector que ve la cámara, en sus niveles.
-priv fn collect(mut picks: Vec<u64>, p: Plot, plot: u64, bands: [Band; 3], balls: [amon.gfx.Sphere; 14], f: amon.gfx.Frustum, cx: f64, cz: f64) {
+priv fn collect(mut picks: Vec<u64>, p: Plot, plot: u64, bands: [Band; 3], balls: [amon.gfx.Sphere; 16], f: amon.gfx.Frustum, cx: f64, cz: f64) {
     let reach2 = bands[2].out1 * bands[2].out1
     for i in 0..p.gone.len() {
         let dx = p.ground.props.x[i].to_f64() - cx
@@ -790,12 +801,13 @@ priv fn collect(mut picks: Vec<u64>, p: Plot, plot: u64, bands: [Band; 3], balls
         let d2 = dx * dx + dz * dz
         // Comparar cuadrados ahorra una raíz por objeto.
         if d2 > reach2 { continue }
-        let kind = p.ground.props.kind[i].to_u64()
-        if p.gone[i] && (kind > amon.worldgen.PropKind.DEAD_TREE.to_u64() || d2 >= STUMP_TO[1] * STUMP_TO[1]) { continue }
+        // Lo que se dibuja, no lo que ve el servidor: un pino puede ser un abedul.
+        let kind = p.looks[i].kind.to_u64()
+        if p.gone[i] && (stump_of(p.looks[i].kind).is_none() || d2 >= STUMP_TO[1] * STUMP_TO[1]) { continue }
         if !copy_seen(f, balls[kind], p.ground.matrices, i) { continue }
         let d = d2.sqrt()
         if p.gone[i] {
-            picks.push(pick(DRAWN * LISTS, d, plot, i))
+            if stump_of(p.looks[i].kind) is .Some(s) { picks.push(pick(DRAWN * LISTS + s, d, plot, i)) }
             continue
         }
         let k = kind * LISTS
@@ -806,7 +818,7 @@ priv fn collect(mut picks: Vec<u64>, p: Plot, plot: u64, bands: [Band; 3], balls
 }
 
 /// Lo mismo con los troncos caídos y los tocones: a lo lejos no se ven.
-priv fn collect_decor(mut picks: Vec<u64>, p: Plot, plot: u64, bands: [Band; 3], balls: [amon.gfx.Sphere; 14], f: amon.gfx.Frustum, cx: f64, cz: f64) {
+priv fn collect_decor(mut picks: Vec<u64>, p: Plot, plot: u64, bands: [Band; 3], balls: [amon.gfx.Sphere; 16], f: amon.gfx.Frustum, cx: f64, cz: f64) {
     for i in 0..p.decor.len() {
         let dx = p.decor_at[i * 16 + 12].to_f64() - cx
         let dz = p.decor_at[i * 16 + 14].to_f64() - cz
@@ -820,10 +832,10 @@ priv fn collect_decor(mut picks: Vec<u64>, p: Plot, plot: u64, bands: [Band; 3],
 }
 
 /// Lo de un sector que entra en el mapa de sombra `shade`, esté o no a la vista: lo que queda atrás también da sombra.
-priv fn collect_shade(mut picks: Vec<u64>, p: Plot, plot: u64, shade: u64, reach: f64, decor: bool, balls: [amon.gfx.Sphere; 14], f: amon.gfx.Frustum, cx: f64, cz: f64) {
+priv fn collect_shade(mut picks: Vec<u64>, p: Plot, plot: u64, shade: u64, reach: f64, decor: bool, balls: [amon.gfx.Sphere; 16], f: amon.gfx.Frustum, cx: f64, cz: f64) {
     for i in 0..p.gone.len() {
         if p.gone[i] { continue }
-        let kind = p.ground.props.kind[i]
+        let kind = p.looks[i].kind
         if shade >= 2 && kind == amon.worldgen.PropKind.ROCK_SMALL { continue }
         let dx = p.ground.props.x[i].to_f64() - cx
         let dz = p.ground.props.z[i].to_f64() - cz
@@ -858,8 +870,8 @@ priv fn plot_sphere(p: Plot, x: f64, z: f64, side: f64) -> amon.gfx.Sphere {
     let height = p.max_y - p.min_y + 20.0
     amon.gfx.Sphere {
         center: amon.gfx.vec3(x + side / 2.0, p.min_y + height / 2.0, z + side / 2.0)
-        // Un poco más que medio sector: las copas del borde se asoman.
-        radius: (49.0 * 49.0 + height / 2.0 * (height / 2.0)).sqrt()
+        // La esquina del sector más lo que asoma la copa más ancha.
+        radius: (52.0 * 52.0 + height / 2.0 * (height / 2.0)).sqrt()
     }
 }
 
@@ -946,7 +958,7 @@ priv fn apply_settings(mut v: Vegetation, mut r: amon.gfx.Renderer) {
     for i in 0..v.lists.len() {
         let which = i % LISTS
         let level = if which < 3 { which } else { (which - 3) / 2 + 1 }
-        for k in 0..v.lists[i].parts.len() { r.set_uniform(v.lists[i].parts[k].material, "fadeBand", band_uniform(if i == DRAWN * LISTS { STUMP_BAND } else { v.bands[level] }).values) }
+        for k in 0..v.lists[i].parts.len() { r.set_uniform(v.lists[i].parts[k].material, "fadeBand", band_uniform(if i >= DRAWN * LISTS { STUMP_BAND } else { v.bands[level] }).values) }
     }
     if v.card_look != 0 {
         r.set_uniform(v.card_look, "fadeBand", band_uniform(Band { in0: v.bands[2].out0, in1: v.bands[2].out1, out0: 1000000.0, out1: 2000000.0 }).values)

@@ -1,0 +1,85 @@
+/// Qué árbol se dibuja en cada pino del servidor. Es solo aspecto: el choque, la vida y la madera siguen siendo los del pino.
+/// Sale del lugar y de los vecinos del sector, sin azar: todos ven el mismo bosque y no cambia al volver.
+namespace amon.nature
+
+// — Números para ajustar —
+
+/// Metros de una arboleda de hoja ancha y de una mancha de otoño.
+const GROVE_SIZE: f64 = 88.0
+const AUTUMN_SIZE: f64 = 115.0
+/// Media ventana, en metros, con la que se mide si es borde o corazón de bosque.
+const CROWD_REACH: f64 = 11.0
+/// Árboles cada 100 m²: hasta acá es borde, y desde acá, corazón.
+const CROWD: [f64; 2] = [0.9, 2.6]
+/// Parte de hoja ancha en el borde y en el corazón, fuera y dentro de una arboleda.
+const BROAD_EDGE: [f64; 2] = [0.34, 0.93]
+const BROAD_HEART: [f64; 2] = [0.06, 0.78]
+/// De la hoja ancha, cuántos son abedules en una mancha verde y en una de otoño.
+const BIRCH_SHARE: [f64; 2] = [0.16, 0.66]
+
+/// El árbol dibujado y su tono: 0 = pleno verano, 1 = fin de otoño.
+@derive(Copy, Eq)
+priv struct Look { kind: u8, tone: f64 = 0.0 }
+
+/// Lo que va en el cuarto número de la matriz y en la fracción de `kindYaw.x`: 0 en lo que no es hoja ancha.
+priv fn leaf_mark(l: Look) -> f64 {
+    if l.kind == BIRCH || l.kind == BROADLEAF || l.kind == amon.worldgen.PropKind.BUSH { 0.25 + 0.5 * unit(l.tone) } else { 0.0 }
+}
+
+/// `crowd` = árboles cada 100 m² alrededor.
+priv fn look_of(kind: u8, x: f64, z: f64, crowd: f64) -> Look {
+    let ix = (x * 8.0).floor().to_i32()
+    let iz = (z * 8.0).floor().to_i32()
+    let own = lattice(ix, iz, 107)
+    let autumn = ramp(0.50, 0.68, patches(x, z, AUTUMN_SIZE, 103))
+    if kind == amon.worldgen.PropKind.BUSH {
+        return Look { kind, tone: if own < 0.1 + 0.35 * autumn { 0.35 + 0.4 * lattice(ix, iz, 113) } else { 0.12 * lattice(ix, iz, 113) } }
+    }
+    if kind > amon.worldgen.PropKind.PINE_C { return Look { kind } }
+    let grove = ramp(0.50, 0.62, patches(x + 311.0, z - 97.0, GROVE_SIZE, 101))
+    let heart = ramp(CROWD[0], CROWD[1], crowd)
+    let edge = BROAD_EDGE[0] + (BROAD_EDGE[1] - BROAD_EDGE[0]) * grove
+    let deep = BROAD_HEART[0] + (BROAD_HEART[1] - BROAD_HEART[0]) * grove
+    if own > edge + (deep - edge) * heart { return Look { kind } }
+    let r = lattice(ix, iz, 109)
+    let t = lattice(ix, iz, 113)
+    if r < BIRCH_SHARE[0] + (BIRCH_SHARE[1] - BIRCH_SHARE[0]) * autumn {
+        // El abedul se pone amarillo antes que nadie: fuera de la mancha ya está virando.
+        return Look { kind: BIRCH, tone: 0.34 + 0.30 * autumn + 0.30 * t }
+    }
+    // En la mancha de otoño, uno de cada dos sigue verde.
+    if t < 0.06 + 0.5 * autumn { return Look { kind: BROADLEAF, tone: 0.55 + 0.45 * lattice(ix, iz, 127) } }
+    Look { kind: BROADLEAF, tone: 0.24 * lattice(ix, iz, 127) }
+}
+
+/// Elige el aspecto de cada objeto y anota el tono en su matriz.
+priv fn choose_looks(mut g: Ground, size: f64) -> Vec<Look> {
+    let side = amon.config.SECTOR_SIZE.to_f64()
+    let x0 = g.sx.to_f64() * side - size / 2.0
+    let z0 = g.sz.to_f64() * side - size / 2.0
+    let count = g.props.kind.len()
+    let out: Vec<Look> = Vec.with_capacity(count)
+    for i in 0..count {
+        let kind = g.props.kind[i]
+        if !is_tree(kind) {
+            out.push(Look { kind })
+            continue
+        }
+        let x = g.props.x[i].to_f64()
+        let z = g.props.z[i].to_f64()
+        let near: f64 = 0.0
+        if kind <= amon.worldgen.PropKind.PINE_C {
+            for j in 0..count {
+                if g.props.kind[j] > amon.worldgen.PropKind.PINE_C { continue }
+                if (g.props.x[j].to_f64() - x).abs() < CROWD_REACH && (g.props.z[j].to_f64() - z).abs() < CROWD_REACH { near += 1.0 }
+            }
+        }
+        // Del otro lado del sector no se sabe qué hay: se cuenta solo la parte de la ventana que cae adentro.
+        let wide = (x + CROWD_REACH).min(x0 + side) - (x - CROWD_REACH).max(x0)
+        let deep = (z + CROWD_REACH).min(z0 + side) - (z - CROWD_REACH).max(z0)
+        let look = look_of(kind, x, z, near * 100.0 / (wide * deep).max(1.0))
+        g.matrices[i * 16 + 3] = leaf_mark(look).to_f32()
+        out.push(look)
+    }
+    out
+}

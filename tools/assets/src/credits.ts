@@ -16,11 +16,18 @@ export interface Credit {
 
 const CC0 = 'CC0 1.0'
 const ph = (...ids: string[]): string => ids.map((id) => `https://polyhaven.com/a/${id}`).join(' · ')
+const acg = (...ids: string[]): string => ids.map((id) => `https://ambientcg.com/view?id=${id}`).join(' · ')
 const OWN = 'Generado por código en este repo (tools/assets)'
 
 /** Autores según la API de Poly Haven (25/12/2026). */
 const AUTHORS: Readonly<Record<string, string>> = {
   sparse_grass: 'Amal Kumar',
+  leafy_grass: 'Charlotte Baglioni',
+  dry_ground_rocks: 'Rob Tuytel',
+  forest_leaves_02: 'Rob Tuytel',
+  rocky_trail: 'Amal Kumar',
+  marble_cliff_02: 'Amal Kumar',
+  ganges_river_pebbles: 'Amal Kumar',
   rock_moss_set_01: 'Kless Gyzen',
   forest_ground_06: 'Charlotte Baglioni',
   forest_leaves_04: 'Rob Tuytel',
@@ -43,6 +50,10 @@ const AUTHORS: Readonly<Record<string, string>> = {
   service_pistol: 'Mateusz Sadek',
   pine_bark: 'Dimitrios Savva',
   rough_wood: 'Rob Tuytel',
+  thatch_roof_angled: 'Rob Tuytel, Dimitrios Savva',
+  weathered_planks: 'Dario Barresi, Dimitrios Savva',
+  castle_wall_slates: 'Rob Tuytel',
+  rusty_metal_02: 'Rob Tuytel',
   bark_brown_02: 'Rob Tuytel',
   rock_boulder_dry: 'Dimitrios Savva, Rico Cilliers',
   fabric_leather_02: 'Rob Tuytel',
@@ -93,7 +104,6 @@ const AUTHORS: Readonly<Record<string, string>> = {
   rust_coarse_01: 'Dimitrios Savva, Rico Cilliers',
   withered_grass: 'Charlotte Baglioni',
   forrest_ground_01: 'Rob Tuytel',
-  forest_leaves_02: 'Rob Tuytel',
   brown_mud_03: 'Rob Tuytel',
   brown_mud_rocks_01: 'Rob Tuytel',
   coast_sand_04: 'Rob Tuytel, Dario Barresi',
@@ -147,14 +157,16 @@ export const CREDITS: readonly Credit[] = [
     scanned(
       `terrain/${name}_*.webp`,
       [material.source],
-      'Reducida a 1024 y a 2048 (`_2k`), color llevado a paleta fría, oclusión/rugosidad/altura en un mapa, WebP',
+      `Reducida a 1024 y a 2048 (\`_2k\`), color medio llevado a la paleta del juego, oclusión/rugosidad/altura en un mapa, WebP${material.cracks ? '; grietas grandes hechas por código' : ''}`,
     ),
   ),
   scanned('models/trees/fallen_log.glb', ['dead_tree_trunk_02'], REDUCED),
   scanned('models/trees/stump.glb', ['tree_stump_01'], REDUCED),
   scanned('models/trees/pine_*', ['pine_bark', 'fir_sapling', 'pine_sapling_small'], `${CODED}. Ramitas dibujadas desde los renovales escaneados; impostores hechos con el modelo`),
   scanned('models/trees/dead_tree*', ['pine_bark'], `${CODED}. Impostores hechos con el modelo`),
-  scanned('models/trees/bush*', ['pine_bark'], `${CODED}. Follaje e impostores dibujados por código`),
+  { ...scanned('models/trees/bush*', ['pine_bark'], `${CODED}. Ramitas armadas con las hojas escaneadas; impostores hechos con el modelo`), origin: `${ph('pine_bark')} · ${acg('LeafSet024')}`, author: 'Dimitrios Savva, ambientCG' },
+  { pattern: 'models/trees/birch*', origin: acg('LeafSet007', 'Bark009'), author: 'ambientCG', license: CC0, changes: `${CODED}. Corteza de abedul horneada sobre el escaneo; ramitas armadas con las hojas; impostores hechos con el modelo` },
+  { ...scanned('models/trees/broadleaf*', ['bark_brown_02'], `${CODED}. Ramitas armadas con las hojas escaneadas; impostores hechos con el modelo`), origin: `${ph('bark_brown_02')} · ${acg('LeafSet024')}`, author: 'Rob Tuytel, ambientCG' },
   scanned('models/rocks/rock_*.glb', ['rock_moss_set_02'], REDUCED),
   scanned('models/rocks/*_node.glb', ['rock_moss_set_02'], `${REDUCED}; veta agregada por código`),
   scanned('models/weapons/pistol.glb', ['service_pistol'], 'Una sola malla, girada y centrada en la empuñadura, WebP y Meshopt'),
@@ -166,12 +178,14 @@ export const CREDITS: readonly Credit[] = [
     scanned(path, itemSources(path.replace(/^.*\/|\.glb$/g, '')), 'Armado y unido por código en este repo (tools/assets/blender) con escaneos y texturas del origen, reducidos y recoloreados; tres niveles, WebP y Meshopt' + (path.endsWith('/large_box.glb') ? '; leyendas pintadas tapadas' : ''))),
   scanned('models/props/loot_bag.glb', ['hessian_230'], CODED),
   scanned(RAIL_STATION_MODEL, RAIL_STATION_SOURCES, 'Edificio, andén, vías, locomotora, vagones y plantas hechos por código en este repo (tools/assets/blender/sites/rail_station.py); objetos chicos del origen reducidos y decolorados, 512 px, WebP y Meshopt'),
-  scanned('models/build/*.glb', ['bark_brown_02', 'hessian_230', 'rough_wood', 'rock_boulder_dry', 'rusty_metal_sheet', 'rust_coarse_01'], 'Geometría hecha por código en este repo (tools/assets/blender/pieces.py); usan las texturas de `models/build/textures`'),
-  scanned('models/build/textures/twig_*.webp', ['bark_brown_02'], RECOLORED),
-  scanned('models/build/textures/rope_*.webp', ['hessian_230'], RECOLORED),
-  scanned('models/build/textures/planks_*.webp', ['rough_wood'], RECOLORED),
+  scanned('models/build/*.glb', ['thatch_roof_angled', 'withered_grass', 'weathered_planks', 'rough_wood', 'rock_boulder_dry', 'castle_wall_slates', 'rock_face_03', 'rusty_metal_02', 'rusty_metal_03', 'rusty_metal_04', 'rusty_metal_05', 'rust_coarse_01'], 'Geometría hecha por código en este repo (tools/assets/blender/pieces.py); usan las texturas de `models/build/textures`'),
+  scanned('models/build/textures/brush_*.webp', ['thatch_roof_angled'], RECOLORED),
+  scanned('models/build/textures/straw_*.webp', ['withered_grass'], `${RECOLORED}. Solo el fondo: las hebras de paja están dibujadas por código`),
+  scanned('models/build/textures/planks_*.webp', ['weathered_planks', 'rough_wood'], `${RECOLORED}. Tablas y clavos de una, veta de la otra`),
   scanned('models/build/textures/stone_*.webp', ['rock_boulder_dry'], RECOLORED),
-  scanned('models/build/textures/plate_*.webp', ['rusty_metal_sheet', 'rust_coarse_01'], `${RECOLORED}. Acero y óxido mezclados por código, con remaches dibujados`),
+  scanned('models/build/textures/masonry_*.webp', ['castle_wall_slates', 'rock_face_03'], `${RECOLORED}. Sillares de las puntas armados por código`),
+  scanned('models/build/textures/iron_*.webp', ['rust_coarse_01', 'rusty_metal_02', 'rusty_metal_03', 'rusty_metal_04', 'rusty_metal_05'], `${RECOLORED}. Ondas y tornillos dibujados por código`),
+  scanned('models/build/textures/plate_*.webp', ['rusty_metal_04', 'rust_coarse_01'], `${RECOLORED}. Mezcladas por código, con remaches dibujados`),
   ...['', '1k/'].flatMap((folder): Credit[] => [
     ...Object.entries(SITE_TEXTURES).map(([name, m]) =>
       scanned(`models/sites/textures/${folder}${name}_*.webp`, m.rust ? [m.source, m.rust.color, m.rust.mask] : [m.source], m.rust ? `${RECOLORED}. Óxido de otro escaneo mezclado por código` : RECOLORED)),
