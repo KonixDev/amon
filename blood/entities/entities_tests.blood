@@ -439,6 +439,11 @@ test "en la cadera el codo queda abajo de la mano, más de lo que se abre" {
                     elbow = p
                 }
             }
+            // La lanza va bajo el brazo: el antebrazo acompaña al asta y el codo queda atrás, no colgando.
+            if g.pose == SHAFT {
+                assert elbow.z > far * 0.7 && elbow.y < 0.0
+                continue
+            }
             // Con un arma larga el codo se abre un poco más.
             let fall: f64 = if g.pose == STOCK { -0.40 } else { -0.45 }
             if !(elbow.y < fall * far && elbow.x.abs() < -elbow.y * 1.2) {
@@ -482,6 +487,69 @@ test "manos, desnudas: agarran el mango, el antebrazo sale para atrás y no tapa
     }
 }
 
+test "el lente de las manos no corre las miras y deja lo mismo en pantalla con cualquier campo de visión" {
+    let grip = amon.gfx.vec3(0.1, -0.12, -0.3)
+    let seen: Vec<amon.gfx.Vec3> = []
+    for fov in [52.0f64, 75.0, 100.0] {
+        let whole = amon.gfx.Mat4.perspective(fov, 16.0 / 9.0, 0.1, 100.0).mul(lens_matrix(fov))
+        assert whole.point(amon.gfx.vec3(0.0, 0.0, -0.5)).x.abs() < 1e-9 && whole.point(amon.gfx.vec3(0.0, 0.0, -0.5)).y.abs() < 1e-9
+        seen.push(whole.point(grip))
+        // Al shader le llega ese mismo número.
+        let sent = near_draw(1, 1, amon.gfx.Mat4.identity(), 0.0, lens(fov)).extra[3].to_f64()
+        assert (sent - lens_matrix(fov).m[0]).abs() < 1e-6 && (sent - lens_matrix(fov).m[5]).abs() < 1e-6
+    }
+    // Con el campo más cerrado posible (60° en Opciones, apuntando) el shader lo sigue tomando como algo de la mano.
+    assert lens(60.0 * 52.0 / 75.0) > 0.6
+    assert seen[0].distance(seen[1]) < 1e-9 && seen[0].distance(seen[2]) < 1e-9
+}
+
+/// Dónde cae un punto del objeto en la pantalla (1 = borde), en la cadera, a 16:9.
+priv fn on_screen(item: u8, point: amon.gfx.Vec3) -> amon.gfx.Vec3 {
+    let hold = hold_of(item)
+    let pivot = amon.gfx.Mat4.compose(amon.gfx.vec3(hold.x, hold.y, hold.z), amon.gfx.Quat.from_euler_yxz(hold.rx, hold.ry, hold.rz), ONE)
+    amon.gfx.Mat4.perspective(LENS, 16.0 / 9.0, 0.02, 100.0).mul(pivot).point(point)
+}
+
+test "en la cadera se ve lo que importa: la cabeza de la herramienta, la boca del arma y la mano que la sostiene" {
+    // Alto de la cabeza, o de la punta, en la malla de cada una.
+    let heads = [
+        (amon.protocol.ItemId.STONE_HATCHET, 0.40f64), (amon.protocol.ItemId.METAL_HATCHET, 0.46), (amon.protocol.ItemId.HAMMER, 0.30)
+        (amon.protocol.ItemId.STONE_PICKAXE, 0.43), (amon.protocol.ItemId.METAL_PICKAXE, 0.69), (amon.protocol.ItemId.TORCH, 0.46), (amon.protocol.ItemId.MACHETE, 0.67)
+    ]
+    for (item, top) in heads {
+        let head = on_screen(item, fit_of(item).point(amon.gfx.vec3(0.0, top, 0.0)))
+        let hand = on_screen(item, amon.gfx.Vec3 {})
+        assert head.y < 0.98 && head.y > 0.0 && head.x > 0.0 && head.x < 0.9 && hand.y > -0.95 && hand.y < -0.5 && hand.x > 0.2 && hand.x < 0.7
+    }
+    for item in [amon.protocol.ItemId.SHOTGUN, amon.protocol.ItemId.SMG, amon.protocol.ItemId.BOLT_RIFLE, amon.protocol.ItemId.CROSSBOW] {
+        // La boca abajo a la derecha del centro, sin tapar la mira; la izquierda entera en cuadro; la derecha, en el borde.
+        let mouth = on_screen(item, amon.gfx.vec3(0.0, hold_of(item).bore, -hold_of(item).muzzle))
+        assert mouth.x > 0.05 && mouth.x < 0.4 && mouth.y < -0.05 && mouth.y > -0.4
+        let .Some(g) = support_of(item) else { assert false }
+        let left = on_screen(item, amon.gfx.vec3(g.x, g.y, g.z))
+        assert left.x.abs() < 0.5 && left.y > -0.8 && left.y < -0.2
+        let right = on_screen(item, amon.gfx.Vec3 {})
+        assert right.y < -0.9 && right.y > -1.4
+    }
+}
+
+test "el golpe de una herramienta de perfil baja hacia el frente" {
+    let v = View {}
+    let dice = Dice {}
+    v.set_held(amon.protocol.ItemId.STONE_HATCHET, true)
+    for _ in 0..60 { v.step(1.0 / 60.0, mut dice) }
+    let head = amon.gfx.vec3(0.0, 0.2, 0.0)
+    let still = v.pivot.direction(head)
+    v.swing()
+    // A mitad del golpe: la cabeza está bien adelante de la mano y más abajo que quieta.
+    for _ in 0..15 { v.step(1.0 / 60.0, mut dice) }
+    let struck = v.pivot.direction(head)
+    assert struck.z < still.z - 0.08 && struck.y < still.y - 0.03
+    // Y el filo, que descansa hacia la izquierda, mira al frente.
+    let edge = v.pivot.direction(amon.gfx.vec3(0.0, 0.0, -1.0))
+    assert edge.x.abs() < 0.45
+}
+
 test "la mano de apoyo suelta al recargar y vuelve" {
     let v = View {}
     let dice = Dice {}
@@ -499,6 +567,7 @@ test "los materiales gastados y el guante compilan: sus trozos existen" {
         let s = amon.gfx.material_source(weathered(amon.gfx.Material { name: "x", map: 1, orm_map: 1, normal_map: 1 }, wear), 0, false)?
         assert s.fragment.contains("wornWet") && s.fragment.contains("#define WORN_METAL")
     }
+    // El guante se dibuja con su propio campo de visión.
     let s = amon.gfx.material_source(glove_look(amon.gfx.Material { name: "x", map: 1, orm_map: 1 }), 0, false)?
-    assert s.fragment.contains("gloveCloth")
+    assert s.fragment.contains("gloveCloth") && s.vertex.contains("mvPosition.xy * drawExtra.w")
 }

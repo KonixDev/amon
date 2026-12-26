@@ -54,7 +54,11 @@ POSES = {
     "tool": Pose(Handle(0.0215, 0.0225, 0.020), yaw=-12, along=0.080, tilt=34, reach=5, seat=0.005, thumb=(-0.046, 0.018, -0.012)),
     "tool_thin": Pose(Handle(0.0130, 0.0190, 0.011), yaw=-12, along=0.086, tilt=34, reach=5, seat=0.005, thumb=(-0.038, 0.018, -0.012)),
     # Guardamano, desde abajo: la palma abierta y los dedos subiendo por el costado.
-    "guard": Pose(Handle(0.0185, 0.0255, 0.014), yaw=4, along=0.082, tilt=20, limit={n: (66, 52, 34) for n in FINGERS}, thumb=(-0.006, 0.076, 0.034)),
+    "guard": Pose(Handle(0.0185, 0.0255, 0.014), yaw=4, along=0.082, tilt=46, limit={n: (62, 44, 28) for n in FINGERS}, thumb=(-0.006, 0.076, 0.034)),
+    # La otra mano en una pistola: rodea por adelante los dedos de la primera, con el pulgar estirado sobre el costado.
+    "cup": Pose(Handle(0.0300, 0.0400, 0.022), yaw=-24, along=0.082, tilt=8, reach=5, seat=0.004, thumb=(-0.044, 0.055, -0.030)),
+    # Un asta que va para adelante, casi en línea con el antebrazo: la lanza.
+    "shaft": Pose(Handle(0.0170, 0.0170, 0.016), yaw=-6, along=0.084, tilt=58, reach=5, seat=0.005, thumb=(-0.036, 0.030, -0.004)),
     # La piedra: los dedos la rodean por adelante y el pulgar la cruza del lado del ojo.
     "rock": Pose(Handle(0.0310, 0.0350, 0.026, -0.070, 0.070), yaw=-12, along=0.080, tilt=32, reach=5, seat=0.004, thumb=(-0.040, 0.030, 0.006)),
     # Tres dedos enganchando la cuerda.

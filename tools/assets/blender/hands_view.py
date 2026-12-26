@@ -24,13 +24,17 @@ poses = re.search(r"pub const POSES.*?= \[(.*?)\]", table).group(1).replace('"',
 codes = {name: poses[int(k)] for name, k in re.findall(r"const (\w+): u64 = (\d+)", table)}
 SCALE = float(re.search(r"HAND_SIZE: f64 = " + NUMBER, table).group(1))
 LIMIT = float(re.search(r"WRIST_LIMIT: f64 = " + NUMBER, table).group(1))
-ways = {name: Vector([float(v) for v in xyz]) for name, *xyz in re.findall(rf"const (DOWN|BRACED|AIMED|LEFT)\b.*?x: {NUMBER}, y: {NUMBER}, z: {NUMBER}", table)}
+ways = {name: Vector([float(v) for v in xyz]) for name, *xyz in re.findall(rf"const (DOWN|BRACED|AIMED|LEFT|SWUNG|PAIRED|PAIRED_LEFT|LOW|LOW_LEFT)\b.*?x: {NUMBER}, y: {NUMBER}, z: {NUMBER}", table)}
+
+
+# Los que no siguen a los demás: a dónde va el antebrazo en la cadera y apuntando.
+FIXED = {"left": ("LEFT", "LEFT"), "swing": ("SWUNG", "SWUNG"), "paired": ("LOW", "PAIRED"), "cupped": ("LOW_LEFT", "PAIRED_LEFT")}
 
 
 def grips(section):
     body = re.search(rf"pub fn {section}\(.*?\n}}", table, re.S).group(0)
     out = {}
-    for item, side, pose, numbers in re.findall(r"ItemId\.(\w+) => (?:\.Some\()?(at|braced|left)\((\w+), ([^)]*)\)", body):
+    for item, side, pose, numbers in re.findall(r"ItemId\.(\w+) => (?:\.Some\()?(at|braced|left|swing|paired|cupped)\((\w+), ([^)]*)\)", body):
         out[item] = (side, codes[pose], [float(v) for v in numbers.split(",")])
     return out
 
@@ -41,7 +45,7 @@ sights = {n: [float(v) for v in xs] for n, *xs in re.findall(rf"ItemId\.(\w+) =>
 
 def hold(item):
     line = re.search(rf"ItemId\.{item} => (.*?(?:Hold \{{|resting|sight_line).*?)\n(?:        amon|        //|        _)", holds[holds.index("pub fn hold_of"):], re.S).group(1)
-    found = re.search(rf"(?:resting|gun)\(([^)]*)\)", line)
+    found = re.search(rf"(?:resting|gun|swung)\(([^)]*)\)", line)
     if found:
         v = [float(x) for x in found.group(1).split(",")] + [0.0]
         v = v[:6]
@@ -89,13 +93,13 @@ def hand(grip, base):
     rig.animation_data.action = action
     if action.slots:
         rig.animation_data.action_slot = action.slots[0]
-    mirror = Matrix.Diagonal((-1 if side == "left" else 1, 1, 1, 1))
+    mirror = Matrix.Diagonal((-1 if side in ("left", "cupped") else 1, 1, 1, 1))
     local = Matrix.Translation((x, y, z)) @ mirror @ turn(rx, ry, rz) @ Matrix.Scale(SCALE, 4)
     whole = base @ local
     rig.matrix_world = GAME @ whole @ GAME.inverted()
     bpy.context.view_layer.update()
     # El antebrazo mira para donde dice la tabla, sin quebrar la muñeca.
-    way = ways["LEFT" if side == "left" else "AIMED" if AIM else "BRACED" if side == "braced" else "DOWN"].normalized()
+    way = ways[FIXED[side][AIM] if side in FIXED else "AIMED" if AIM else "BRACED" if side == "braced" else "DOWN"].normalized()
     bone = rig.pose.bones["forearm"]
     now = rig.matrix_world @ bone.matrix
     along = (now.to_3x3() @ Vector((0, 1, 0))).normalized()
@@ -130,7 +134,7 @@ cam = bpy.data.objects.new("c", bpy.data.cameras.new("c"))
 scene.collection.objects.link(cam)
 scene.camera = cam
 cam.data.sensor_fit = "VERTICAL"
-cam.data.angle = math.radians(52 if AIM else 70)
+cam.data.angle = math.radians(float(re.search(r"LENS: f64 = " + NUMBER, holds).group(1)))
 cam.data.clip_start = 0.02
 cam.rotation_euler = (math.pi / 2, 0, 0)
 for rotation, power in (((0.7, 0.3, 0.4), 2.4), ((1.1, -0.5, -0.9), 0.7)):
@@ -155,7 +159,10 @@ for item_name in items:
         bpy.data.actions.remove(a)
     x, y, z, rx, ry, rz = hold(item_name)
     base = Matrix.Translation((x, y, z)) @ Euler((0, 0, 0)).to_matrix().to_4x4() @ Matrix.Rotation(ry, 4, "Y") @ Matrix.Rotation(rx, 4, "X") @ Matrix.Rotation(rz, 4, "Z")
-    fit = Matrix.Translation((0.0, 0.012, 0.0)) @ Matrix.Rotation(1.42, 4, "X") if item_name == "ROCK" else Matrix.Identity(4)
+    moved = re.search(rf"ItemId\.{item_name} => shift\({NUMBER}, {NUMBER}, {NUMBER}\)", holds)
+    fit = Matrix.Translation([float(v) for v in moved.groups()]) if moved and not BOXES.get(item_name) else Matrix.Identity(4)
+    if item_name == "ROCK":
+        fit = Matrix.Translation((0.0, 0.012, 0.0)) @ Matrix.Rotation(1.42, 4, "X")
     if BOXES.get(item_name):
         box(*BOXES[item_name], base)
     for o in [] if BOXES.get(item_name) or item_name == "NONE" else load(os.path.join(WEAPONS, f"{FILES.get(item_name, item_name.lower())}.glb")):

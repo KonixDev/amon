@@ -5,7 +5,7 @@ import { ASSETS_DIR, CACHE_DIR, ensureDir } from './paths.ts'
 import { download, textureMap } from './polyhaven.ts'
 
 /** Las formas en que la mano agarra las cosas: un clip quieto por cada una. */
-export const HAND_POSES = ['pistol', 'grip', 'stock', 'tool', 'tool_thin', 'guard', 'draw', 'sheet', 'cradle', 'relaxed', 'rock'] as const
+export const HAND_POSES = ['pistol', 'grip', 'stock', 'tool', 'tool_thin', 'guard', 'draw', 'sheet', 'cradle', 'relaxed', 'rock', 'cup', 'shaft'] as const
 
 /** Cómo se visten y en qué archivo va cada una. Se eligen jugando: el orden es el de `HANDS_MODELS` en `blood/entities/hands.blood`. */
 export const HAND_LOOKS = {

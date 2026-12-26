@@ -5,6 +5,7 @@
  *
  * `camino` y `claro` se eligen a la altura de los ojos, como las láminas de referencia; el resto son las de `tools/medir`.
  * `--mano 11,1,5`: cada objeto (número de `ItemId`) en la primera persona, en la cadera y apuntando, en la primera vista pedida.
+ * `--espera 500`: milisegundos antes de cada una de esas capturas; con menos de 500 todavía se está sacando.
  * `--manos 0,1,2,3`: con cuáles de las manos que se eligen en Opciones (de fábrica, la primera).
  * `--sitio rail_station` (o los demás): parado en el camino que llega, mirando el edificio, y dos vistas más de cerca.
  */
@@ -24,6 +25,7 @@ const quality = option('calidad', 'medium')
 const siteName = option('sitio', '')
 const held = option('mano', '').split(',').filter(Boolean).map(Number)
 const hands = option('manos', '0').split(',').map(Number)
+const pause = Number(option('espera', '1100'))
 process.env['AMON_CLIENT'] = resolve(option('cliente', join(ROOT, 'blood/dist/client')))
 const { openFly, withClient } = await import('../../tools/medir/src/correr.ts')
 const { findViews } = await import('../../tools/medir/src/capturas.ts')
@@ -94,7 +96,7 @@ await withClient(async (browser, origin) => {
     if (held.length > 0) {
       for (const look of hands) for (const item of held) for (const aiming of [0, 1]) {
         await page.evaluate(([i, a, h]) => { (window.__amon as unknown as { hold(item: number, aiming: number, hands: number): void }).hold(i!, a!, h!) }, [item, aiming, look])
-        await page.waitForTimeout(1100)
+        await page.waitForTimeout(pause)
         await page.screenshot({ path: join(folder, `mano-${item}${aiming ? '-apuntando' : ''}${look > 0 ? `-${look}` : ''}.png`) })
       }
       break
