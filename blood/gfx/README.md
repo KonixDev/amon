@@ -131,7 +131,7 @@ for part in tree.model.parts(lod) {
     let material = r.material(move look)
 }
 ```
-`ModelOptions`: `gpu: false, keep: true` para lotes y para el brazo (geometría en CPU con `Model.geometry`); `shared: true` para armas y piezas, que comparten texturas. En los árboles `COLOR_0` es el atributo `sway`. `assets.picture(path, size)` + `Picture.pixels()` da los píxeles de una imagen; `assets.file("manifest.json")`, los bytes.
+`ModelOptions`: `gpu: false, keep: true` para lotes y para el brazo (geometría en CPU con `Model.geometry`); `shared: true` para armas y piezas, que comparten texturas (las que se llaman igual y pesan lo mismo). En los árboles `COLOR_0` es el atributo `sway`. `assets.picture(path, size)` + `Picture.pixels()` da los píxeles de una imagen; `assets.file("manifest.json")`, los bytes.
 Quien recibe `amon_fetched` y `amon_image` pregunta `assets.owns(id)` y se los pasa a `assets.fetched` y `assets.image`.
 
 ## Animar un esqueleto
