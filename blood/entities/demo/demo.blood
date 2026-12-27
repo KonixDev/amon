@@ -18,6 +18,12 @@ pub struct State {
     /// Lo que se eligió ver desde afuera; 255 = de a uno.
     pinned: u8 = 255
     pinned_aim: bool = false
+    /// Golpe congelado: segundos desde que arrancó (negativo = nada) y cómo terminó.
+    frozen: f64 = -1.0
+    frozen_end: amon.game.Contact = .Air
+    frozen_back: bool = false
+    post: u32 = 0
+    post_look: u32 = 0
     turn: u32 = 0
     /// Cuadros seguidos sin nada por bajar: los suficientes para que pase una vez cada cosa y las listas lleguen a su tamaño.
     quiet: u32 = 0
@@ -49,6 +55,9 @@ pub fn init(width: u32, height: u32, scale: f64) -> u64 needs { amon.web.Gl, amo
     s.ground = s.r.material(amon.gfx.Material { name: "suelo", color: amon.gfx.vec3(0.10, 0.12, 0.06), roughness: 0.95 })
     let plane = amon.gfx.Geometry { position: [-300.0, 0.0, -300.0, -300.0, 0.0, 300.0, 300.0, 0.0, 300.0, 300.0, 0.0, -300.0], normal: [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0], index: [0, 1, 2, 0, 2, 3] }
     s.ground_mesh = s.r.geometry(plane, amon.gfx.TRIANGLES)
+    // Un tronco a mano, para ver los golpes: aparece con `freeze`.
+    s.post = s.r.geometry(amon.entities.cylinder_geometry(0.23, 0.26, 4.0, 24), amon.gfx.TRIANGLES)
+    s.post_look = s.r.material(amon.gfx.Material { name: "poste", color: amon.gfx.vec3(0.12, 0.085, 0.055), roughness: 0.95 })
     house(mut s.e)
     std.hot.box_new(move s)
 }
@@ -172,7 +181,7 @@ priv fn happen(mut s: State, beat: u32, item: u8) {
     }
     if beat % 60 == 30 { s.e.impact(amon.protocol.ImpactKind.EXPLOSION, 8.0, 0.4, -12.0) }
     if s.pinned != 255 { return }
-    if beat % 20 == 5 { if amon.game.ranged_of(item).is_some() { s.e.shoot() } else { s.e.swing() } }
+    if beat % 20 == 5 { if amon.game.ranged_of(item).is_some() { s.e.shoot() } else if amon.game.swing_of(item) is .Some(def) { s.e.begin_swing(def.contact_ms / 1000.0, def.total_ms / 1000.0) } }
     if beat % 20 == 8 && amon.game.is_firearm(item) { s.e.reload(0.4) }
 }
 
@@ -229,6 +238,19 @@ pub fn frame(h: u64, now: f64) needs { amon.web.Gl, amon.web.Host } {
         happen(mut s, beat, item)
     }
     s.r.push(amon.gfx.Draw { mesh: s.ground_mesh, material: s.ground })
+    if s.frozen >= 0.0 && amon.game.swing_of(item) is .Some(def) {
+        let contact = def.contact_ms / 1000.0
+        s.r.push(amon.gfx.Draw { mesh: s.post, material: s.post_look, matrix: amon.gfx.Mat4.translation(amon.gfx.vec3(eye.x, 1.8, -1.35)) })
+        s.e.view.swing = amon.entities.Swing { back_hand: !s.frozen_back }
+        s.e.begin_swing(contact, def.total_ms / 1000.0)
+        s.e.view.swing.step(s.frozen.min(contact))
+        if s.frozen >= contact {
+            s.e.land_swing(s.frozen_end)
+            s.e.view.swing.step(s.frozen - contact)
+        }
+        s.e.view.draw = 1.0
+        dt = 0.0
+    }
     s.e.frame(mut s.r, mut s.a, dt)
     s.r.end_frame()
     s.allocs = std.perf.heap_allocs() - allocs
@@ -247,6 +269,31 @@ pub fn pin(h: u64, item: u32, aim: u32) {
 pub fn look(h: u64, which: u32) {
     let s = std.hot.box_take<State>(h)
     if which < VIEWS { s.look = which }
+    std.hot.box_put(h, move s)
+}
+
+/// Deja el golpe de `item` quieto a los `ms`: 0 = sigue de largo, 1 = clavado, 2 = rebote, 3 = blando; más 10, el revés del
+/// machete. Negativo = lo suelta.
+pub fn freeze(h: u64, item: u32, ms: f64, end: u32) {
+    let s = std.hot.box_take<State>(h)
+    s.pinned = item.to_u8()
+    s.frozen = ms / 1000.0
+    s.frozen_end = match end % 10 {
+        1 => .Bite
+        2 => .Bounce
+        3 => .Soft
+        _ => .Air
+    }
+    s.frozen_back = end >= 10
+    std.hot.box_put(h, move s)
+}
+
+/// Prueba una pose de golpe: mano, mango y filo (ver `amon.entities.swing_pose`) y cuánto se acomoda el antebrazo.
+pub fn pose(h: u64, item: u32, at: [f64; 3], up: [f64; 3], edge: [f64; 3], reach: f64) {
+    let s = std.hot.box_take<State>(h)
+    s.pinned = item.to_u8()
+    s.frozen = 0.0
+    s.e.view.tried = if reach < 0.0 { .None } else { .Some((amon.entities.swing_pose(at, up, edge), reach)) }
     std.hot.box_put(h, move s)
 }
 

@@ -1,0 +1,496 @@
+/// El golpe propio. El brazo arranca con el clic, pero el golpe se manda y se resuelve cuando el filo llega: en ese mismo
+/// cuadro suena, salta y frena acá, sin esperar al servidor, que sigue siendo quien decide el daño y lo que se junta.
+/// Los choques son los de `server/game/players/combat.blood`: si aquello cambia, esto también.
+namespace amon.client
+
+/// Un clic apurado vale: el golpe sale solo cuando el brazo queda libre.
+const EAGER_MS: f64 = 220.0
+/// Cuánto antes del contacto suena el aire.
+const WHOOSH_MS: f64 = 110.0
+/// Lo que se espera el aviso del servidor de un golpe ya mostrado, y a cuánto puede caer del lugar que se vio acá.
+const ECHO_MS: f64 = 1500.0
+const ECHO_REACH: f64 = 0.9
+const ECHO_REACH_ALIVE: f64 = 1.8
+/// Mismos números que el servidor para juntar un arbusto.
+const BUSH_COS: f64 = 0.766_044_443_118_978
+const BUSH_TOUCH: f64 = 0.7
+
+/// Un golpe que todavía no llegó. `contact_at` y `whoosh_at` en ms de `Host.now`.
+@derive(Copy)
+pub struct Blow { pub item: u8, pub slot: u8, pub contact_at: f64, whoosh_at: f64 }
+
+/// Un golpe ya mostrado acá, que el servidor va a contar de nuevo.
+@derive(Copy)
+priv struct Echo { kind: u8 = 0, at: amon.protocol.Vec3 = amon.protocol.Vec3 {}, until: f64 = -1.0 }
+
+/// El punto marcado que mandó el servidor.
+@derive(Copy)
+pub struct SpotSeen { pub resource_id: u32, pub pos: amon.protocol.Vec3, pub streak: u8, pub until: f64, pub hidden_until: f64 = 0.0 }
+
+/// Qué tocó el filo. `kind` = `ImpactKind`.
+@derive(Copy)
+pub struct Struck {
+    pub kind: u8
+    /// Dónde se ve el golpe.
+    pub at: amon.protocol.Vec3
+    /// Dónde lo cuenta el servidor, si no es en el mismo lugar: el tronco dibujado puede no estar justo en su cilindro.
+    pub solid: Option<amon.protocol.Vec3> = .None
+    /// Recurso y su `PropKind`; 0 y 255 = no es uno.
+    pub resource_id: u32 = 0
+    pub prop: u8 = 255
+    /// Es de los que juntan: en un tronco deja el corte.
+    pub carves: bool = false
+}
+
+/// Todo lo del golpe propio que se guarda de un cuadro a otro. Cupos fijos.
+pub struct Strikes {
+    pub blow: Option<Blow> = .None
+    pub spot: Option<SpotSeen> = .None
+    eager_until: f64 = -1.0
+    echoes: [Echo; 6] = [Echo {}; 6]
+    next_echo: u64 = 0
+    near: Vec<amon.nature.NearProp> = []
+    /// Para las pruebas y la medición: cuántos se mostraron y cuándo fue el último, en ms.
+    pub shown: u32 = 0
+    pub shown_at: f64 = -1.0
+    pub last: Option<Struck> = .None
+}
+
+/// Quiere golpear con lo que tiene en la mano: arranca el brazo si está libre.
+pub fn Game.swing(mut g: Game, now: f64, clicked: bool) {
+    let .Some(def) = amon.game.swing_of(g.fire.item) else { return }
+    if g.strikes.blow.is_some() {
+        if clicked { g.strikes.eager_until = g.strikes.blow_end(def, now) }
+        return
+    }
+    // La espera se cuenta de contacto a contacto, como la cuenta el servidor.
+    if now + def.contact_ms + STEP * 500.0 < g.fire.ready_at {
+        if clicked { g.strikes.eager_until = g.fire.ready_at - def.contact_ms + STEP * 1000.0 }
+        return
+    }
+    g.strikes.eager_until = -1.0
+    let contact_at = std.f64.max(g.fire.ready_at, now + def.contact_ms)
+    g.strikes.blow = .Some(Blow { item: g.fire.item, slot: g.fire.slot, contact_at, whoosh_at: contact_at - WHOOSH_MS })
+    for e in mut g.entities { e.begin_swing((contact_at - now) / 1000.0, (contact_at - now + def.total_ms - def.contact_ms) / 1000.0) }
+}
+
+/// Hasta cuándo vale un clic dado con el brazo en el aire: solo si el golpe siguiente está por salir.
+priv fn Strikes.blow_end(s: Strikes, def: amon.game.SwingDef, now: f64) -> f64 {
+    let .Some(b) = s.blow else { return -1.0 }
+    let free = b.contact_at + def.total_ms - def.contact_ms
+    if free - now < EAGER_MS + def.total_ms * 0.5 { free + STEP * 1000.0 } else { -1.0 }
+}
+
+/// Un clic que llegó antes de tiempo todavía cuenta.
+pub fn Game.wants_swing(g: Game, now: f64) -> bool { now < g.strikes.eager_until && g.strikes.blow.is_none() }
+
+/// Cambió de objeto, murió o se cortó la conexión: el golpe no llega a salir.
+pub fn Game.cancel_blow(mut g: Game) {
+    g.strikes.eager_until = -1.0
+    if g.strikes.blow.is_none() { return }
+    g.strikes.blow = .None
+    for e in mut g.entities { e.cancel_swing() }
+}
+
+/// Un cuadro: el aire antes de tocar y, cuando el filo llega, el golpe.
+pub fn Game.step_blow(mut g: Game, now: f64) {
+    if g.strikes.spot is .Some(s) && now >= s.until { g.strikes.spot = .None }
+    let .Some(b) = g.strikes.blow else { return }
+    if g.dead || !g.conn.online() || g.fire.item != b.item || g.fire.slot != b.slot {
+        g.cancel_blow()
+        return
+    }
+    if now >= b.whoosh_at && b.whoosh_at >= 0.0 {
+        let (rate, volume) = whoosh_of(b.item)
+        g.sounds.play_at(Sound.SWING, .None, volume, rate)
+        g.strikes.blow = .Some(Blow { whoosh_at: -1.0, ..b })
+    }
+    if now < b.contact_at { return }
+    g.strikes.blow = .None
+    if b.item == amon.protocol.ItemId.HAMMER {
+        g.tap_hammer(now)
+        return
+    }
+    if amon.game.try_swing(mut g.fire, mut g.ui.inventory, now, 0.0) != amon.protocol.ActionCode.OK {
+        for e in mut g.entities { e.cancel_swing() }
+        return
+    }
+    let time = g.view_time(now)
+    let range = if amon.game.weapon_of(b.item) is .Some(def) { def.range } else { amon.game.MELEE_RANGE }
+    let hit = g.find_struck(range)
+    let (yaw, pitch) = g.solid_aim(hit)
+    let _ = g.conn.send(.Swing { yaw, pitch, time })
+    g.show_blow(b.item, hit, now)
+}
+
+/// Con qué tono y volumen corta el aire: lo liviano, agudo; lo pesado, grave.
+priv fn whoosh_of(item: u8) -> (f64, f64) {
+    match item {
+        amon.protocol.ItemId.MACHETE => (1.28, 0.9)
+        amon.protocol.ItemId.SPEAR => (1.12, 0.8)
+        amon.protocol.ItemId.STONE_PICKAXE | amon.protocol.ItemId.METAL_PICKAXE => (0.80, 1.0)
+        amon.protocol.ItemId.ROCK | amon.protocol.ItemId.HAMMER => (1.05, 0.55)
+        _ => (0.94, 0.95)
+    }
+}
+
+/// Hacia dónde mira el golpe para el servidor: a lo mismo que se ve, pero sobre su cilindro.
+priv fn Game.solid_aim(g: Game, hit: Option<Struck>) -> (f64, f64) {
+    let raw = (g.controls.yaw, g.controls.pitch)
+    let .Some(s) = hit else { return raw }
+    let .Some(at) = s.solid else { return raw }
+    let p = g.predictor.state
+    let dx = at.x - p.x
+    let dz = at.z - p.z
+    (std.f64.atan2(-dx, -dz), std.f64.atan2(at.y - p.y - amon.sim.eye_height(p.crouching), dx.hypot(dz)))
+}
+
+/// Muestra todo lo que da un golpe: mano, cámara, ruido y lo que salta.
+pub fn Game.show_blow(mut g: Game, item: u8, hit: Option<Struck>, now: f64) {
+    g.strikes.shown += 1
+    g.strikes.shown_at = now
+    g.strikes.last = hit
+    let .Some(s) = hit else {
+        for e in mut g.entities { e.land_swing(.Air) }
+        return
+    }
+    let contact = amon.game.contact_of(item, s.kind)
+    for e in mut g.entities { e.land_swing(contact) }
+    let heavy = match item {
+        amon.protocol.ItemId.STONE_PICKAXE | amon.protocol.ItemId.METAL_PICKAXE => 1.25
+        amon.protocol.ItemId.MACHETE | amon.protocol.ItemId.HAMMER => 0.6
+        _ => 1.0
+    }
+    let landed = g.on_spot(s, item, now)
+    // El cuerpo acusa el golpe; la puntería no se entera.
+    g.body.thump(heavy * (if contact == .Bounce { 1.2 } else if contact == .Soft { 0.5 } else { 0.85 }) * (if landed { 1.25 } else { 1.0 }))
+    g.remember_echo(s, now)
+    g.impact(Struck { carves: s.prop != 255 && amon.game.has_spot(s.prop, item), ..s }, now)
+    if !landed { return }
+    let .Some(spot) = g.strikes.spot else { return }
+    // Medio tono más arriba con cada acierto seguido.
+    let step = std.num.min(spot.streak, amon.game.SPOT_STREAK_TOP).to_f64()
+    g.sounds.play_at(Sound.SPOT, .None, 1.0, std.f64.pow(2.0, step / 12.0))
+    let shown = g.spot_shown(spot)
+    for e in mut g.entities { e.spot_hit(shown) }
+    // Hasta que el servidor diga dónde quedó la siguiente no hay nada que marcar. Si no contesta, vuelve.
+    g.strikes.spot = .Some(SpotSeen { hidden_until: now + 700.0, ..spot })
+}
+
+/// ¿Dio en la marca, con las mismas reglas que el servidor?
+priv fn Game.on_spot(g: Game, s: Struck, item: u8, now: f64) -> bool {
+    let .Some(spot) = g.strikes.spot else { return false }
+    if s.prop == 255 || s.resource_id != spot.resource_id || now < spot.hidden_until || !amon.game.has_spot(s.prop, item) { return false }
+    let reach = amon.game.spot_reach(s.prop)
+    let at = s.solid ?? s.at
+    let away = (at.x - spot.pos.x).hypot(at.y - spot.pos.y).hypot(at.z - spot.pos.z)
+    away <= reach
+}
+
+/// Lo primero que encuentra el filo desde los ojos.
+priv fn Game.find_struck(mut g: Game, range: f64) -> Option<Struck> {
+    let s = g.predictor.state
+    let yaw = g.controls.yaw
+    let hit = amon.sim.RayHit {}
+    let ray = amon.sim.ray_from_view(s.x, s.y + amon.sim.eye_height(s.crouching), s.z, yaw, g.controls.pitch, range)
+    let _ = amon.sim.raycast_world(mut g.scene.world, ray, mut hit, mut g.scratch)
+    let trunk = g.trunk_struck(ray, hit)
+    if trunk is .Some((_, at)) { hit.distance = at }
+    for r in g.remotes {
+        if !r.seen || r.pose.flags & amon.protocol.PlayerFlag.DEAD != 0 { continue }
+        let _ = amon.sim.raycast_player(amon.sim.PlayerPose { x: r.pose.x, y: r.pose.y, z: r.pose.z, crouching: r.pose.flags & amon.protocol.PlayerFlag.CROUCHING != 0 }, r.id, ray, mut hit)
+    }
+    if g.beast_struck(ray, hit.distance) is .Some(at) { return .Some(Struck { kind: amon.protocol.ImpactKind.FLESH, at }) }
+    if trunk.is_none() && (hit.kind == amon.sim.HitKind.NONE || hit.kind == amon.sim.HitKind.TERRAIN) {
+        if g.body_struck(range) is .Some(at) { return .Some(Struck { kind: amon.protocol.ImpactKind.FLESH, at }) }
+        if g.bush_struck(range) is .Some(bush) { return .Some(bush) }
+    }
+    if trunk is .Some((s, _)) && hit.kind != amon.sim.HitKind.PLAYER { return .Some(s) }
+    let at = amon.protocol.Vec3 { x: hit.x, y: hit.y, z: hit.z }
+    match hit.kind {
+        amon.sim.HitKind.TERRAIN => .Some(Struck { kind: amon.protocol.ImpactKind.DIRT, at })
+        amon.sim.HitKind.PLAYER => .Some(Struck { kind: amon.protocol.ImpactKind.FLESH, at })
+        amon.sim.HitKind.CYLINDER => {
+            let prop = g.prop_kind(hit.id, at) ?? amon.worldgen.PropKind.PINE_A
+            // Una piedra, o un tronco al que se le apuntó justo al costado.
+            let shift = g.trunk_shift(hit.id, at)
+            .Some(Struck { kind: amon.game.impact_of_resource(prop), at: amon.protocol.Vec3 { x: at.x + shift.x, y: at.y, z: at.z + shift.z }, solid: .Some(at), resource_id: hit.id, prop })
+        }
+        amon.sim.HitKind.BOX => {
+            let kind = if g.scene.world.find_piece(hit.id) is .Some(p) { amon.game.impact_of_piece(p.piece, p.tier) } else { amon.protocol.ImpactKind.STONE }
+            .Some(Struck { kind, at })
+        }
+        _ => .None
+    }
+}
+
+/// Cuánto se aparta el tronco dibujado del cilindro de choque, a la altura de `at`.
+priv fn Game.trunk_shift(g: Game, id: u32, at: amon.protocol.Vec3) -> amon.gfx.Vec3 {
+    if g.scene.world.views.is_empty() { return amon.gfx.Vec3 {} }
+    let .Some(root) = g.scene.world.views[0].resource_at(id) else { return amon.gfx.Vec3 {} }
+    g.scene.world.views[0].trunk_shift(id, at.y - root.y)
+}
+
+/// El tronco que se ve bajo la mira y a cuántos metros, si está antes que `block` y el servidor lo puede dar por bueno.
+priv fn Game.trunk_struck(mut g: Game, ray: amon.sim.Ray, block: amon.sim.RayHit) -> Option<(Struck, f64)> {
+    if g.scene.world.views.is_empty() { return .None }
+    g.gather_near(amon.protocol.Vec3 { x: ray.ox, y: ray.oy, z: ray.oz }, ray.max + 0.8)
+    let best: Option<(Struck, f64)> = .None
+    let nearest = ray.max
+    for k in 0..g.strikes.near.len() {
+        let p = g.strikes.near[k]
+        if amon.game.resource_def(p.kind).substance != .Wood { continue }
+        let .Some(shape) = amon.sim.prop_collider(p.kind, p.scale) else { continue }
+        // El tronco va torcido: se lo busca a la altura en que lo cruza el rayo, afinando un par de veces.
+        let height = ray.oy + ray.dy * (p.x - ray.ox).hypot(p.z - ray.oz) - p.y
+        let shift = amon.gfx.Vec3 {}
+        let t: f64 = -1.0
+        for _ in 0..3 {
+            shift = g.scene.world.views[0].trunk_shift(p.resource_id, height)
+            t = ray_circle(ray, p.x + shift.x, p.z + shift.z, shape.radius)
+            if t < 0.0 { break }
+            height = ray.oy + ray.dy * t - p.y
+        }
+        if t < 0.0 || t >= nearest || height < -0.2 || height > shape.height { continue }
+        // Algo que no es este árbol queda antes.
+        if block.kind != amon.sim.HitKind.NONE && block.id != p.resource_id && block.distance < t { continue }
+        let at = amon.protocol.Vec3 { x: ray.ox + ray.dx * t, y: ray.oy + ray.dy * t, z: ray.oz + ray.dz * t }
+        let solid = amon.protocol.Vec3 { x: at.x - shift.x, y: at.y, z: at.z - shift.z }
+        if !g.can_strike(ray, solid, p.resource_id) { continue }
+        nearest = t
+        best = .Some((Struck { kind: amon.protocol.ImpactKind.WOOD, at, solid: .Some(solid), resource_id: p.resource_id, prop: p.kind }, t))
+    }
+    best
+}
+
+/// ¿El mismo golpe apuntado a `solid` le da a ese recurso y no a otra cosa?
+priv fn Game.can_strike(mut g: Game, ray: amon.sim.Ray, solid: amon.protocol.Vec3, id: u32) -> bool {
+    let line = amon.sim.Ray { max: ray.max, ..amon.sim.ray_between(ray.ox, ray.oy, ray.oz, solid.x, solid.y, solid.z) }
+    let hit = amon.sim.RayHit {}
+    let _ = amon.sim.raycast_world(mut g.scene.world, line, mut hit, mut g.scratch)
+    hit.kind == amon.sim.HitKind.CYLINDER && hit.id == id
+}
+
+/// A cuántos metros del origen cruza el rayo un círculo visto de arriba; negativo = no lo cruza.
+priv fn ray_circle(ray: amon.sim.Ray, x: f64, z: f64, radius: f64) -> f64 {
+    let px = ray.ox - x
+    let pz = ray.oz - z
+    let a = ray.dx * ray.dx + ray.dz * ray.dz
+    if a < 1e-9 { return -1.0 }
+    let b = px * ray.dx + pz * ray.dz
+    let disc = b * b - a * (px * px + pz * pz - radius * radius)
+    if disc < 0.0 { return -1.0 }
+    (-b - disc.sqrt()) / a
+}
+
+/// Lo que hay parado a `reach` metros de un punto, en `strikes.near`.
+priv fn Game.gather_near(mut g: Game, at: amon.protocol.Vec3, reach: f64) {
+    g.strikes.near.clear()
+    if g.scene.world.stand_in is .Some(flat) { for p in flat.props { if (p.x - at.x).abs() < reach && (p.z - at.z).abs() < reach { g.strikes.near.push(p) } } }
+    for v in g.scene.world.views { v.props_near(at.x - reach, at.z - reach, at.x + reach, at.z + reach, mut g.strikes.near) }
+}
+
+priv fn Game.prop_kind(mut g: Game, id: u32, at: amon.protocol.Vec3) -> Option<u8> {
+    g.gather_near(at, PROP_REACH)
+    for p in g.strikes.near { if p.resource_id == id { return .Some(p.kind) } }
+    .None
+}
+
+/// El recurso al que le pegó otro: el servidor manda solo el lugar.
+pub fn Game.prop_at(mut g: Game, at: amon.protocol.Vec3) -> Option<(u32, u8)> {
+    g.gather_near(at, PROP_REACH)
+    let best: Option<(u32, u8)> = .None
+    let nearest = 0.12
+    for p in g.strikes.near {
+        let .Some(shape) = amon.sim.prop_collider(p.kind, p.scale) else { continue }
+        let off = (p.x - at.x).hypot(p.z - at.z) - shape.radius
+        if off > nearest || at.y > p.y + shape.height + 0.1 || at.y < p.y - shape.radius { continue }
+        nearest = off
+        best = .Some((p.resource_id, p.kind))
+    }
+    best
+}
+
+/// Medio largo, alto del lomo y radio de cada animal, a ojo: solo para lo que se muestra antes de que conteste el servidor.
+priv fn bulk_of(kind: u8) -> (f64, f64, f64) {
+    match kind {
+        amon.protocol.AnimalKind.BEAR | amon.protocol.AnimalKind.POLAR_BEAR => (0.75, 0.85, 0.48)
+        amon.protocol.AnimalKind.BOAR => (0.45, 0.50, 0.32)
+        amon.protocol.AnimalKind.WOLF | amon.protocol.AnimalKind.WHITE_WOLF => (0.50, 0.58, 0.26)
+        _ => (0.60, 0.95, 0.30)
+    }
+}
+
+/// Dónde le da el rayo a un animal vivo, antes de `limit` metros.
+priv fn Game.beast_struck(g: Game, ray: amon.sim.Ray, limit: f64) -> Option<amon.protocol.Vec3> {
+    let best = std.f64.min(ray.max, limit)
+    let found: Option<amon.protocol.Vec3> = .None
+    for b in g.beasts {
+        if !b.seen || b.is_dead() || (b.pose.x - ray.ox).hypot(b.pose.z - ray.oz) > ray.max + 1.0 { continue }
+        let (long, tall, thick) = bulk_of(b.kind)
+        let (sin, cos) = b.pose.yaw.sin_cos()
+        for k in 0u64..12 {
+            let t = ray.max * (k + 1).to_f64() / 12.0
+            if t >= best { break }
+            let x = ray.ox + ray.dx * t - b.pose.x
+            let y = ray.oy + ray.dy * t - b.pose.y
+            let z = ray.oz + ray.dz * t - b.pose.z
+            let along = (-x * sin - z * cos).max(-long).min(long)
+            if (x + sin * along).hypot(y - tall).hypot(z + cos * along) > thick { continue }
+            best = t
+            found = .Some(amon.protocol.Vec3 { x: ray.ox + ray.dx * t, y: ray.oy + ray.dy * t, z: ray.oz + ray.dz * t })
+        }
+    }
+    found
+}
+
+/// El cuerpo más cercano hacia donde mira, como `find_body` del servidor.
+priv fn Game.body_struck(g: Game, range: f64) -> Option<amon.protocol.Vec3> {
+    if !g.body_near() { return .None }
+    let s = g.predictor.state
+    let nearest = range + 0.8
+    let best: Option<amon.protocol.Vec3> = .None
+    for b in g.beasts {
+        if !b.seen || !b.is_dead() || (b.pose.y - s.y).abs() > range { continue }
+        let away = (b.pose.x - s.x).hypot(b.pose.z - s.z)
+        if away >= nearest { continue }
+        nearest = away
+        best = .Some(amon.protocol.Vec3 { x: b.pose.x, y: b.pose.y + 0.3, z: b.pose.z })
+    }
+    best
+}
+
+/// El arbusto más cercano hacia donde mira, como `find_bush` del servidor.
+priv fn Game.bush_struck(mut g: Game, range: f64) -> Option<Struck> {
+    let s = g.predictor.state
+    let (sin, cos) = g.controls.yaw.sin_cos()
+    g.gather_near(amon.protocol.Vec3 { x: s.x, y: s.y, z: s.z }, range)
+    let nearest = range
+    let best: Option<Struck> = .None
+    for p in g.strikes.near {
+        if p.kind != amon.worldgen.PropKind.BUSH || (p.y - s.y).abs() > range { continue }
+        let dx = p.x - s.x
+        let dz = p.z - s.z
+        let away = dx.hypot(dz)
+        if away >= nearest || (away > BUSH_TOUCH && (-sin * dx - cos * dz) / away < BUSH_COS) { continue }
+        nearest = away
+        best = .Some(Struck { kind: amon.protocol.ImpactKind.WOOD, at: amon.protocol.Vec3 { x: p.x, y: p.y, z: p.z }, resource_id: p.resource_id, prop: p.kind })
+    }
+    best
+}
+
+/// Lo que se está martillando: se repara al tocar, no al apretar.
+priv fn Game.tap_hammer(mut g: Game, now: f64) {
+    let .Some(target) = g.ui.hammer_target else {
+        for e in mut g.entities { e.land_swing(.Air) }
+        return
+    }
+    let _ = g.conn.send(.Repair { piece_id: target.id })
+    let hit = g.find_struck(amon.game.BUILD_RANGE)
+    g.show_blow(amon.protocol.ItemId.HAMMER, hit, now)
+}
+
+// ——— El eco del servidor ———
+
+priv fn Game.remember_echo(mut g: Game, s: Struck, now: f64) {
+    g.strikes.echoes[g.strikes.next_echo] = Echo { kind: s.kind, at: s.solid ?? s.at, until: now + ECHO_MS }
+    g.strikes.next_echo = (g.strikes.next_echo + 1) % 6
+}
+
+/// ¿Es el aviso de un golpe que ya se mostró? Cada uno se gasta una vez.
+pub fn Game.is_echo(mut g: Game, kind: u8, at: amon.protocol.Vec3, now: f64) -> bool {
+    for i in 0u64..6 {
+        let e = g.strikes.echoes[i]
+        if e.until < now || e.kind != kind { continue }
+        let reach = if kind == amon.protocol.ImpactKind.FLESH { ECHO_REACH_ALIVE } else { ECHO_REACH }
+        if (e.at.x - at.x).hypot(e.at.y - at.y).hypot(e.at.z - at.z) > reach { continue }
+        g.strikes.echoes[i].until = -1.0
+        return true
+    }
+    false
+}
+
+/// La marca llegó, se corrió o ya no está.
+pub fn Game.spot_changed(mut g: Game, resource_id: u32, pos: amon.protocol.Vec3, streak: u8, left_ms: f64, now: f64) {
+    g.strikes.spot = if left_ms <= 0.0 || !is_near_world(pos) { .None } else { .Some(SpotSeen { resource_id, pos, streak, until: now + left_ms }) }
+}
+
+/// La marca, sobre el tronco que se ve.
+pub fn Game.spot_shown(g: Game, s: SpotSeen) -> amon.gfx.Vec3 {
+    let shift = g.trunk_shift(s.resource_id, s.pos)
+    amon.gfx.vec3(s.pos.x + shift.x, s.pos.y, s.pos.z + shift.z)
+}
+
+/// Lo que hay que dibujar de la marca en este cuadro.
+pub fn Game.show_spot(mut g: Game, now: f64) {
+    let shown: Option<amon.entities.SpotMark> = .None
+    if g.strikes.spot is .Some(s) && now >= s.hidden_until && !g.dead {
+        let left = s.until - now
+        shown = .Some(amon.entities.SpotMark { at: g.spot_shown(s), streak: s.streak, fade: (left / 1200.0).min(1.0).max(0.0) })
+    }
+    for e in mut g.entities { e.set_spot(shown) }
+}
+
+// ——— Lo golpeado ———
+
+/// Metros hasta donde se ve temblar un árbol.
+const SHAKE_RANGE: f64 = 60.0
+
+/// A qué recurso le pegó otro. Un tiro que da en un tronco también lo sacude.
+pub fn Game.struck_by_other(mut g: Game, kind: u8, at: amon.protocol.Vec3) -> Struck {
+    let plain = Struck { kind, at }
+    if kind != amon.protocol.ImpactKind.WOOD && kind != amon.protocol.ImpactKind.STONE && kind != amon.protocol.ImpactKind.METAL { return plain }
+    if !is_near_world(at) { return plain }
+    let .Some((id, prop)) = g.prop_at(at) else { return plain }
+    // El primero no se sabe si fue un hachazo o una bala; si ya le faltaba algo, lo están talando.
+    let shift = g.trunk_shift(id, at)
+    Struck { at: amon.protocol.Vec3 { x: at.x + shift.x, y: at.y, z: at.z + shift.z }, solid: .Some(at), kind, resource_id: id, prop, carves: g.resources.contains(id) }
+}
+
+/// El árbol o la piedra acusan el golpe, y de la copa cae lo que estaba flojo.
+pub fn Game.shake_prop(mut g: Game, hit: Struck) {
+    if hit.prop == 255 || g.scene.world.views.is_empty() { return }
+    let at = hit.solid ?? hit.at
+    let s = g.predictor.state
+    if (at.x - s.x).hypot(at.z - s.z) > SHAKE_RANGE { return }
+    let .Some(root) = g.scene.world.views[0].resource_at(hit.resource_id) else { return }
+    // Quien pega está del lado del golpe: alcanza para saber hacia dónde se va.
+    let from_x = root.x + (at.x - root.x) * 4.0
+    let from_z = root.z + (at.z - root.z) * 4.0
+    let drawn = g.scene.world.views[0].strike(hit.resource_id, amon.gfx.vec3(at.x, at.y, at.z), from_x, from_z, 1.0, hit.carves)
+    if drawn is .Some(look) && amon.nature.has_leaves(look) { for e in mut g.entities { e.shed_leaves(root, amon.nature.has_broad_leaves(look), if hit.prop == amon.worldgen.PropKind.BUSH { 0.0 } else { 1.0 }) } }
+}
+
+/// De qué es lo que se pisa: tierra, madera o piedra.
+pub fn Game.step_sound(mut g: Game) -> u8 {
+    let s = g.predictor.state
+    let hit = amon.sim.RayHit {}
+    let ray = amon.sim.ray_between(s.x, s.y + 0.4, s.z, s.x, s.y - 0.2, s.z)
+    let _ = amon.sim.raycast_world(mut g.scene.world, ray, mut hit, mut g.scratch)
+    if hit.kind == amon.sim.HitKind.CYLINDER { return Sound.STEP_STONE }
+    if hit.kind != amon.sim.HitKind.BOX { return Sound.STEP }
+    let made = if g.scene.world.find_piece(hit.id) is .Some(p) { amon.game.impact_of_piece(p.piece, p.tier) } else { amon.protocol.ImpactKind.STONE }
+    if made == amon.protocol.ImpactKind.WOOD { Sound.STEP_WOOD } else { Sound.STEP_STONE }
+}
+
+/// Para las pruebas de navegador: `{ shown, shownAt, kind, spot: { resourceId, x, y, z, streak } }`.
+pub fn Game.strikes_json(g: Game) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("shown", g.strikes.shown.to_u64())
+    w.field_f64("shownAt", g.strikes.shown_at)
+    if g.strikes.last is .Some(s) { w.field_u64("kind", s.kind.to_u64()) } else { w.field_null("kind") }
+    w.key("spot")
+    if g.strikes.spot is .Some(s) {
+        w.begin_object()
+        w.field_u64("resourceId", s.resource_id.to_u64())
+        let at = g.spot_shown(s)
+        w.field_f64("x", at.x)
+        w.field_f64("y", at.y)
+        w.field_f64("z", at.z)
+        w.field_u64("streak", s.streak.to_u64())
+        w.end_object()
+    } else { w.null() }
+    w.end_object()
+    w.finish()
+}

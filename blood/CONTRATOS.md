@@ -165,6 +165,16 @@ Las reglas están en `game/survival.blood` (puras, con todos los números para a
 - **En la pantalla:** clic derecho; con ella en la mano no se apunta, y `AIM` no se manda.
 - **Luces de las piezas:** los números, en `entities/lamps.blood`. A la vez alumbran 6, 8, 10 o 14 según la calidad de las sombras, las más cercanas; desde media, cada una con su sombra. En baja no hay sombra y la luz pasa las paredes. Los edificios de los sitios tampoco les hacen sombra.
 
+## Golpes y punto marcado
+- **El golpe sale en el contacto.** El clic arranca el brazo; `Swing` se manda `contact_ms` después (`game/swings.blood`), con la mira de ese momento. Cambiar de objeto, morir o cortarse la conexión lo cancelan. El servidor no conoce esos tiempos: para él la cadencia sigue siendo `interval_ms`, contada de golpe a golpe.
+- **Se muestra acá, se decide allá.** `client/game/strike.blood` resuelve el choque con las mismas reglas que `server/game/players/combat.blood` y en ese cuadro pone ruido, astillas, freno y temblor. El `ImpactFx` propio que llega después se descarta (mismo tipo, a menos de 0,9 m y 1,5 s; con algo vivo, 1,8 m). Daño, recolección y marca son solo del servidor. El tronco dibujado puede apartarse de su cilindro de choque (`trunk_of`): se apunta a lo que se ve, y `Swing` lleva la mira al punto que le corresponde en el cilindro, que es lo que valida el servidor. **Si cambia a qué le pega un golpe en uno de los dos, cambia en el otro.**
+- **Qué suena y qué salta** según lo golpeado: `amon.game.impact_of_resource` e `impact_of_piece`, en los dos lados.
+- **Punto marcado.** Servidor → cliente, 109 `SweetSpot { resource_id: u32, pos: Vec3, streak: u8, left_ms: u16 }`, solo a quien golpea: después de cada golpe que junta algo de un árbol, piedra o mineral (no arbustos). `left_ms` 0 = ya no está. Acertarle (el rayo del golpe a menos de `spot_reach` de `pos`) rinde `SPOT_YIELD` = 1,5 veces por golpe y la corre; el total del recurso es el mismo. Errarle la deja y pone `streak` en 0. Vence a los 10 s sin golpes. El lugar se elige probando el rayo: siempre se alcanza desde donde está parado. No se guarda.
+- **Lo que se ve de un recurso empezado** (corte en el tronco, piedra gastada en cuatro etapas) sale de `ResourceState.hp`, es solo dibujo y vive en `nature/struck.blood`. El choque no cambia.
+- **Tomas de sonido:** `assets/sounds/golpes.bin`, formato en `blood/scripts/sonidos.ts`. Números de `Sound` 44 a 46.
+
+**Protocolo 10.**
+
 ## Lo que queda en TypeScript, y por qué
 - `web/puente/`: WebGL2, WebSocket, mouse, audio, imágenes y DOM solo existen en JavaScript.
 - `desktop/` (Electron), `tools/assets/` (Blender) y `tools/e2e`, `tools/medir` (Playwright).

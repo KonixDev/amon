@@ -1,0 +1,74 @@
+/// Las tomas grabadas de golpes y pasos (`assets/sounds/golpes.bin`, que arma `blood/scripts/sonidos.ts`). Mientras no
+/// llegan, o si faltan, suena lo que arma `sounds.blood` por código.
+namespace amon.client
+
+pub const TAKES_FILE: str = "sounds/golpes.bin"
+/// Más que esto no es ese archivo.
+pub const MAX_TAKES_BYTES: u32 = 4_000_000
+const TAKES_MAGIC: u32 = 0x31534d41
+const MAX_TAKES: u64 = 256
+
+/// Tomas de un sonido: lugar de la primera entre los búferes del puente, y cuántas.
+@derive(Copy, Eq)
+pub struct TakeRow { pub first: u32 = 0, pub count: u32 = 0 }
+
+/// Una toma ya leída: su sonido y dónde están sus muestras en el archivo.
+@derive(Copy, Eq)
+pub struct TakeSpan { pub sound: u8, pub at: u64, pub samples: u64 }
+
+priv fn word_at(data: [u8], at: u64) -> u32 { data[at].to_u32() | data[at + 1].to_u32() << 8 | data[at + 2].to_u32() << 16 | data[at + 3].to_u32() << 24 }
+
+/// Muestras por segundo y tomas; vacío si el archivo no es lo que dice ser.
+pub fn read_takes(data: [u8]) -> (u32, Vec<TakeSpan>) {
+    let out: Vec<TakeSpan> = []
+    if data.len() < 12 || word_at(data, 0) != TAKES_MAGIC { return (0, out) }
+    let rate = word_at(data, 4)
+    let count = word_at(data, 8).to_u64()
+    if rate < 8000 || rate > 96000 || count > MAX_TAKES || data.len() < 12 + count * 8 { return (0, []) }
+    let at = 12 + count * 8
+    for i in 0..count {
+        let sound = word_at(data, 12 + i * 8)
+        let samples = word_at(data, 16 + i * 8).to_u64()
+        if sound.to_u64() >= SOUND_COUNT || samples == 0 || samples > data.len() || at + samples * 2 > data.len() { return (0, []) }
+        out.push(TakeSpan { sound: sound.to_u8(), at, samples })
+        at += samples * 2
+    }
+    (rate, out)
+}
+
+/// Pasa las tomas al puente, después de los sonidos hechos por código y de las voces, y le dice a `Sounds` cuáles hay.
+pub fn load_takes(mut s: Sounds, mut ids: Vec<u32>, data: [u8]) needs { amon.web.Host } {
+    if ids.len() != SOUND_COUNT + VOICE_COUNT.to_u64() { return }
+    let (rate, spans) = read_takes(data)
+    let samples: Vec<f32> = []
+    for t in spans {
+        samples.clear()
+        for i in 0..t.samples {
+            let raw = data[t.at + i * 2].to_i32() | data[t.at + i * 2 + 1].to_i32() << 8
+            samples.push(((if raw > 32767 { raw - 65536 } else { raw }).to_f64() / 32768.0).to_f32())
+        }
+        let place = ids.len().to_u32()
+        ids.push(amon.web.Host.sound_new(samples, samples.len().to_u32(), rate))
+        s.add_take(t.sound, place)
+    }
+}
+
+/// Las de un sonido vienen seguidas.
+pub fn Sounds.add_take(mut s: Sounds, sound: u8, place: u32) {
+    let row = s.takes[sound]
+    s.takes[sound] = if row.count == 0 { TakeRow { first: place, count: 1 } } else { TakeRow { count: row.count + 1, ..row } }
+}
+
+/// Qué búfer suena: una toma al azar que no sea la última.
+priv fn choose_take(mut s: Sounds, sound: u8) -> u32 {
+    let row = s.takes[sound]
+    if row.count == 0 { return sound.to_u32() }
+    let last = s.last_take[sound]
+    let k = (s.random.next() * row.count.to_f64()).to_u32()
+    if row.count > 1 && last < row.count {
+        k = (s.random.next() * (row.count - 1).to_f64()).to_u32()
+        if k >= last { k += 1 }
+    }
+    s.last_take[sound] = k
+    row.first + k
+}

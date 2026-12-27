@@ -1,0 +1,165 @@
+/// El golpe en primera persona: llega cuando tiene que llegar, cae sobre la mira y vuelve a tiempo.
+namespace amon.entities
+
+const FRAME: f64 = 1.0 / 60.0
+
+priv fn drawn(item: u8) -> View {
+    let v = View {}
+    let dice = Dice {}
+    v.set_held(item, true)
+    for _ in 0..60 { v.step(FRAME, mut dice) }
+    v
+}
+priv fn run_view(mut v: View, seconds: f64) {
+    let dice = Dice {}
+    let left = seconds
+    while left > 1e-9 {
+        let dt = left.min(FRAME)
+        v.step(dt, mut dice)
+        left -= dt
+    }
+}
+/// En la pantalla, −1 a 1, con el campo de visión de las manos.
+priv fn seen_at(v: View, point: amon.gfx.Vec3) -> amon.gfx.Vec3 { amon.gfx.Mat4.perspective(LENS, 16.0 / 9.0, 0.02, 100.0).mul(v.pivot).point(point) }
+priv fn gap(a: amon.gfx.Mat4, b: amon.gfx.Mat4) -> f64 { a.position().distance(b.position()) }
+
+/// Qué parte de cada herramienta toca, contada desde la mano.
+priv fn striking_points() -> Vec<(u8, amon.gfx.Vec3)> {
+    [
+        (amon.protocol.ItemId.ROCK, amon.gfx.vec3(0.0, 0.04, -0.03)), (amon.protocol.ItemId.STONE_HATCHET, amon.gfx.vec3(0.0, 0.24, -0.06))
+        (amon.protocol.ItemId.METAL_HATCHET, amon.gfx.vec3(0.0, 0.26, -0.06)), (amon.protocol.ItemId.STONE_PICKAXE, amon.gfx.vec3(0.0, 0.27, -0.13))
+        (amon.protocol.ItemId.METAL_PICKAXE, amon.gfx.vec3(0.0, 0.29, -0.13)), (amon.protocol.ItemId.MACHETE, amon.gfx.vec3(0.0, 0.42, -0.02))
+        (amon.protocol.ItemId.SPEAR, amon.gfx.vec3(0.0, 0.0, -1.0)), (amon.protocol.ItemId.HAMMER, amon.gfx.vec3(0.0, 0.19, -0.05)), (amon.protocol.ItemId.TORCH, amon.gfx.vec3(0.0, 0.30, 0.0))
+    ]
+}
+
+test "todo lo que golpea tiene su gesto, y lo demás no" {
+    for item in 0u8..76 { assert swings(item) == amon.game.swing_of(item).is_some() }
+}
+
+test "en el contacto la herramienta cae sobre la mira, venga de donde venga" {
+    for (item, point) in striking_points() {
+        let .Some(def) = amon.game.swing_of(item) else { assert false }
+        let v = drawn(item)
+        let rest = seen_at(v, point)
+        v.begin_swing(def.contact_ms / 1000.0, def.total_ms / 1000.0)
+        // A mitad de la carga está lejos de la mira.
+        run_view(mut v, def.contact_ms / 1000.0 * 0.6)
+        let back = seen_at(v, point)
+        assert back.x.hypot(back.y) > 0.3 || item == amon.protocol.ItemId.SPEAR
+        run_view(mut v, def.contact_ms / 1000.0 * 0.4)
+        let hit = seen_at(v, point)
+        assert hit.x.abs() < 0.16 && hit.y.abs() < 0.30
+        assert hit.x.hypot(hit.y) < rest.x.hypot(rest.y)
+    }
+}
+
+test "los golpes no son todos iguales: la carga del pico es la más alta y la lanza va derecho" {
+    let tops: Vec<f64> = []
+    for item in [amon.protocol.ItemId.STONE_PICKAXE, amon.protocol.ItemId.STONE_HATCHET, amon.protocol.ItemId.SPEAR] {
+        let .Some(def) = amon.game.swing_of(item) else { assert false }
+        let v = drawn(item)
+        v.begin_swing(def.contact_ms / 1000.0, def.total_ms / 1000.0)
+        let top: f64 = -9.0
+        for _ in 0..(def.contact_ms / 1000.0 / FRAME).to_u64() {
+            run_view(mut v, FRAME)
+            top = top.max(v.pivot.position().y - hold_of(item).y)
+        }
+        tops.push(top)
+    }
+    assert tops[0] > tops[1] + 0.03 && tops[1] > tops[2] + 0.1
+}
+
+test "se clava, rebota o sigue de largo: cada final es otro, y a su hora está de vuelta en la cadera" {
+    let item = amon.protocol.ItemId.STONE_HATCHET
+    let .Some(def) = amon.game.swing_of(item) else { assert false }
+    let contact = def.contact_ms / 1000.0
+    let total = def.total_ms / 1000.0
+    let still = drawn(item)
+    let moved: Vec<f64> = []
+    for outcome in [amon.game.Contact.Air, amon.game.Contact.Bite, amon.game.Contact.Bounce] {
+        let v = drawn(item)
+        v.begin_swing(contact, total)
+        run_view(mut v, contact)
+        v.land_swing(outcome)
+        let touch = v.pivot
+        run_view(mut v, 0.04)
+        moved.push(gap(touch, v.pivot))
+        assert v.swing.busy()
+        run_view(mut v, total - contact - 0.04 + FRAME)
+        assert !v.swing.busy() && gap(v.pivot, still.pivot) < 0.02
+    }
+    // Lo que da en algo frena en seco unos cuadros; en el aire no.
+    assert moved[0] > 0.05 && moved[1] < 0.035 && moved[2] < 0.02
+}
+
+test "sin nadie que avise el contacto el brazo no se queda colgado, y cortado a la mitad vuelve sin saltos" {
+    let v = drawn(amon.protocol.ItemId.ROCK)
+    let rest = v.pivot
+    v.begin_swing(0.24, 0.9)
+    run_view(mut v, 1.2)
+    assert !v.swing.busy()
+    v.begin_swing(0.24, 0.9)
+    run_view(mut v, 0.15)
+    let at = v.pivot
+    v.cancel_swing()
+    run_view(mut v, FRAME)
+    assert gap(at, v.pivot) < 0.05
+    run_view(mut v, 0.3)
+    assert !v.swing.busy() && gap(v.pivot, rest) < 0.02
+    // Cambiar de objeto lo borra.
+    v.begin_swing(0.24, 0.9)
+    v.set_held(amon.protocol.ItemId.TORCH, true)
+    assert !v.swing.busy()
+}
+
+test "ningún cuadro del golpe pega un salto, tampoco encadenando uno con otro" {
+    for (item, _) in striking_points() {
+        let .Some(def) = amon.game.swing_of(item) else { assert false }
+        let v = drawn(item)
+        let before = v.pivot.position()
+        let clock: f64 = 0.0
+        let next: f64 = 0.0
+        let landed = true
+        let started: f64 = 0.0
+        for _ in 0..240 {
+            if clock >= next {
+                v.begin_swing(def.contact_ms / 1000.0, def.total_ms / 1000.0)
+                started = clock
+                next = clock + def.total_ms / 1000.0
+                landed = false
+            }
+            run_view(mut v, FRAME)
+            clock += FRAME
+            if !landed && clock - started >= def.contact_ms / 1000.0 {
+                v.land_swing(.Bounce)
+                landed = true
+            }
+            let now = v.pivot.position()
+            // La mano más rápida, la de la lanza, hace unos 8 m/s.
+            assert now.distance(before) < 0.19
+            before = now
+        }
+    }
+}
+
+test "el machete va y viene: un golpe de derecha y el otro de revés" {
+    let sides: Vec<f64> = []
+    let v = drawn(amon.protocol.ItemId.MACHETE)
+    for _ in 0..2 {
+        v.begin_swing(0.18, 0.7)
+        run_view(mut v, 0.11)
+        sides.push(v.pivot.point(amon.gfx.vec3(0.0, 0.5, 0.0)).x)
+        run_view(mut v, 0.9)
+    }
+    assert (sides[0] > 0.3) != (sides[1] > 0.3)
+}
+
+test "la marca se corre hacia el ojo sin salirse de la línea, y se ve del mismo tamaño" {
+    let eye = amon.gfx.vec3(1.0, 2.0, 3.0)
+    let at = amon.gfx.vec3(1.6, 1.4, 1.9)
+    let (near, k) = toward_eye(eye, at, 0.3)
+    assert (at.distance(eye) - near.distance(eye) - 0.3).abs() < 1e-9
+    assert near.sub(eye).normalize().distance(at.sub(eye).normalize()) < 1e-9
+    assert (0.2 / at.distance(eye) - 0.2 * k / near.distance(eye)).abs() < 1e-9
+}

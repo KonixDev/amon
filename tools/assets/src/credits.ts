@@ -164,6 +164,7 @@ const OFL = 'SIL OFL 1.1'
 const FLOW = 'Imagen propia hecha con Google Flow'
 
 export const CREDITS: readonly Credit[] = [
+  { pattern: 'sounds/golpes.bin', origin: 'https://kenney.nl/assets/impact-sounds', author: 'Kenney', license: CC0, changes: 'Cada toma mezcla dos grabaciones de «Impact Sounds» con ruido y tonos hechos por código en este repo (blood/scripts/sonidos.ts); mono, 32 kHz, 16 bits, todas en un archivo' },
   { pattern: 'fonts/archivo.woff2', origin: 'https://github.com/Omnibus-Type/Archivo', author: 'The Archivo Project Authors (Omnibus-Type)', license: OFL, changes: 'Subconjunto latino variable de Google Fonts, sin cambios' },
   { pattern: 'fonts/archivo-OFL.txt', origin: 'https://github.com/google/fonts/tree/main/ofl/archivo', author: 'The Archivo Project Authors (Omnibus-Type)', license: OFL, changes: 'Texto de la licencia' },
   { pattern: 'fonts/big-shoulders-stencil.woff2', origin: 'https://github.com/xotypeco/big_shoulders', author: 'The Big Shoulders Project Authors (XO Type Co)', license: OFL, changes: 'Subconjunto latino variable de Google Fonts, sin cambios' },

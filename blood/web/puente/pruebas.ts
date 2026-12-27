@@ -58,6 +58,7 @@ export function exposeForTests(module: Module, scripted: boolean): void {
       },
       props: (reach: number) => ask('props', reach) ?? [],
       state: () => ask('state'),
+      strikes: () => ask('strikes'),
     },
   })
 }

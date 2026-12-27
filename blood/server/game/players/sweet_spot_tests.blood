@@ -1,0 +1,160 @@
+/// El punto marcado: quién lo ve, qué rinde y qué no se puede forzar.
+namespace amon.server
+
+@derive(Copy)
+priv struct SpotSeen { resource_id: u32, pos: amon.protocol.Vec3, streak: u8, left_ms: u16 }
+
+/// El último aviso de marca que recibió.
+priv fn sp_last(h: Gt, c: u32) -> Option<SpotSeen> {
+    let last: Option<SpotSeen> = .None
+    for m in h.clients[c - 1].inbox { if m is .SweetSpot { resource_id, pos, streak, left_ms } { last = .Some(SpotSeen { resource_id, pos, streak, left_ms }) } }
+    last
+}
+priv fn sp_swing_at(mut h: Gt, c: u32, at: amon.protocol.Vec3) {
+    let e = gt_eyes(h, c)
+    let dx = at.x - e.x
+    let dz = at.z - e.z
+    gt_swing(mut h, c, std.f64.atan2(-dx, -dz), std.f64.atan2(at.y - e.y, dx.hypot(dz)))
+    gt_ticks(mut h, 1)
+}
+/// Derecho al tronco, sin buscar la marca.
+priv fn sp_swing(mut h: Gt, c: u32) {
+    gt_swing(mut h, c, 0.0, 0.0)
+    gt_ticks(mut h, 1)
+}
+priv fn sp_gained(h: Gt, c: u32) -> u32 {
+    let last: u32 = 0
+    for m in h.clients[c - 1].inbox { if m is .Gathered { count, .. } { last = count.to_u32() } }
+    last
+}
+priv fn sp_gap(a: amon.protocol.Vec3, b: amon.protocol.Vec3) -> f64 { (a.x - b.x).hypot(a.y - b.y).hypot(a.z - b.z) }
+
+/// Ana con el hacha frente a un pino, y Beto al lado.
+priv fn sp_forest() -> (Gt, u32, u32, PropRef) {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 5.0, 0.0)
+    let tree = gt_prop(h, amon.worldgen.PropKind.PINE_A)
+    gt_place(mut h, a, tree.x, tree.z + 1.3)
+    gt_place(mut h, b, tree.x + 1.3, tree.z)
+    gt_select(mut h, a, 1)
+    gt_select(mut h, b, 1)
+    gt_run(mut h, 1000.0)
+    gt_clear(mut h, a)
+    gt_clear(mut h, b)
+    (move h, a, b, tree)
+}
+
+test "la marca aparece con el primer golpe, solo para quien pega, y acertarle rinde la mitad más y la corre" {
+    let (h, a, b, tree) = sp_forest()
+    sp_swing(mut h, a)
+    assert sp_gained(h, a) == 20
+    let .Some(first) = sp_last(h, a) else { assert false }
+    assert first.resource_id == tree.resource_id && first.streak == 0 && first.left_ms == 10000
+    // Del lado de Ana, y donde le llega el brazo.
+    assert first.pos.z > tree.z && sp_gap(gt_eyes(h, a), first.pos) < 2.1
+    gt_run(mut h, 1000.0)
+    sp_swing_at(mut h, a, first.pos)
+    assert sp_gained(h, a) == 30
+    let .Some(second) = sp_last(h, a) else { assert false }
+    assert second.streak == 1 && sp_gap(first.pos, second.pos) > 0.19
+    // Beto lo tiene al lado y no se entera.
+    assert sp_last(h, b).is_none()
+}
+
+test "errarle la deja donde está y corta la racha; a los diez segundos se vence" {
+    let (h, a, _, tree) = sp_forest()
+    sp_swing(mut h, a)
+    let .Some(first) = sp_last(h, a) else { assert false }
+    gt_run(mut h, 1000.0)
+    sp_swing_at(mut h, a, first.pos)
+    let .Some(second) = sp_last(h, a) else { assert false }
+    gt_run(mut h, 1000.0)
+    // Al tronco, pero a 40 cm de la marca.
+    sp_swing_at(mut h, a, amon.protocol.Vec3 { x: tree.x, y: second.pos.y + (if second.pos.y > gt_eyes(h, a).y - 0.4 { -0.4 } else { 0.4 }), z: tree.z })
+    assert sp_gained(h, a) == 20
+    let .Some(third) = sp_last(h, a) else { assert false }
+    assert third.streak == 0 && third.pos == second.pos && third.left_ms == 10000
+    gt_run(mut h, 10200.0)
+    sp_swing_at(mut h, a, third.pos)
+    assert sp_gained(h, a) == 20
+    let .Some(fourth) = sp_last(h, a) else { assert false }
+    assert fourth.streak == 0
+}
+
+test "la marca de uno no le sirve al otro, y con lo que no junta no hay marca" {
+    let (h, a, b, tree) = sp_forest()
+    sp_swing(mut h, a)
+    let .Some(first) = sp_last(h, a) else { assert false }
+    // Beto se para justo donde estaba Ana, y apunta al mismo lugar.
+    gt_place(mut h, a, tree.x, tree.z + 6.0)
+    gt_place(mut h, b, tree.x, tree.z + 1.3)
+    gt_run(mut h, 1000.0)
+    sp_swing_at(mut h, b, first.pos)
+    gt_place(mut h, b, tree.x + 6.0, tree.z)
+    gt_place(mut h, a, tree.x, tree.z + 1.3)
+    assert sp_gained(h, b) == 20 && sp_last(h, b) is .Some(own) && own.streak == 0
+    // Ana cambia a la antorcha: no junta, no rinde y no aparece otra.
+    gt_set_slot(mut h, a, 5, amon.protocol.ItemId.TORCH, 1, 0)
+    gt_select(mut h, a, 5)
+    gt_run(mut h, 1000.0)
+    gt_clear(mut h, a)
+    sp_swing_at(mut h, a, first.pos)
+    assert gt_count(h, a, { m => m is .Gathered { .. } }) == 0
+    assert sp_last(h, a) is .Some(gone) && gone.left_ms == 0
+}
+
+test "apurarse no sirve: la cadencia es la de siempre, también sobre la marca" {
+    let (h, a, _, tree) = sp_forest()
+    sp_swing(mut h, a)
+    let .Some(first) = sp_last(h, a) else { assert false }
+    let before = gt_has(h, a, amon.protocol.ItemId.WOOD)
+    gt_run(mut h, 1000.0)
+    for _ in 0u32..5 { sp_swing_at(mut h, a, first.pos) }
+    assert gt_has(h, a, amon.protocol.ItemId.WOOD) - before == 30
+    assert h.game.core.resources.rows[0].remaining == amon.game.resource_def(tree.kind).total - 50
+    // Desde lejos el rayo no llega, aunque apunte bien.
+    let .Some(second) = sp_last(h, a) else { assert false }
+    gt_place(mut h, a, tree.x, tree.z + 4.0)
+    gt_run(mut h, 1000.0)
+    sp_swing_at(mut h, a, second.pos)
+    assert gt_has(h, a, amon.protocol.ItemId.WOOD) - before == 30
+}
+
+test "en cada árbol y cada piedra se la alcanza siempre, y del recurso sale lo mismo que sin ella" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    // Azar de verdad: acá importa que ningún lugar sorteado quede fuera de alcance.
+    h.game.core.random.fixed.clear()
+    h.game.core.random.used = 0
+    for kind in [amon.worldgen.PropKind.PINE_A, amon.worldgen.PropKind.PINE_C, amon.worldgen.PropKind.DEAD_TREE, amon.worldgen.PropKind.ROCK_MEDIUM, amon.worldgen.PropKind.ROCK_LARGE, amon.worldgen.PropKind.STONE_NODE, amon.worldgen.PropKind.METAL_NODE] {
+        let found = gt_prop(h, kind)
+        let .Some(prop) = h.game.core.terrain.prop(found.resource_id) else { assert false }
+        let .Some(shape) = amon.sim.prop_collider(kind, prop.scale) else { assert false }
+        let wood = amon.game.resource_def(kind).substance == .Wood
+        gt_empty(mut h, a)
+        gt_set_slot(mut h, a, 0, if wood { amon.protocol.ItemId.STONE_HATCHET } else { amon.protocol.ItemId.STONE_PICKAXE }, 1, 0)
+        gt_place(mut h, a, prop.x, prop.z + shape.radius + 0.75)
+        gt_select(mut h, a, 0)
+        gt_run(mut h, 1200.0)
+        gt_clear(mut h, a)
+        let item = amon.game.resource_def(kind).item
+        let blows: u32 = 0
+        let landed: u32 = 0
+        let aim = amon.protocol.Vec3 { x: prop.x, y: prop.y + std.f64.min(shape.height * 0.6, 1.2), z: prop.z }
+        while blows < 40 && gt_has(h, a, item) < amon.game.resource_def(kind).total {
+            let streak = if sp_last(h, a) is .Some(s) { s.streak } else { 0 }
+            sp_swing_at(mut h, a, aim)
+            blows += 1
+            if sp_last(h, a) is .Some(s) && s.left_ms > 0 {
+                aim = s.pos
+                if s.streak > streak { landed += 1 }
+            }
+            gt_run(mut h, 1000.0)
+        }
+        assert gt_has(h, a, item) == amon.game.resource_def(kind).total
+        // Todos menos el primero y el último, que ya no deja marca.
+        assert landed + 2 == blows
+        assert sp_last(h, a) is .Some(end) && end.left_ms == 0
+    }
+}

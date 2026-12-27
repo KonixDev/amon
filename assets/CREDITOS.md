@@ -5,6 +5,7 @@ Licencia de Poly Haven: https://polyhaven.com/license (CC0). Universal Animation
 
 | archivo | origen (URL) | autor | licencia | cambios |
 | --- | --- | --- | --- | --- |
+| `sounds/golpes.bin` | https://kenney.nl/assets/impact-sounds | Kenney | CC0 1.0 | Cada toma mezcla dos grabaciones de «Impact Sounds» con ruido y tonos hechos por código en este repo (blood/scripts/sonidos.ts); mono, 32 kHz, 16 bits, todas en un archivo |
 | `fonts/archivo.woff2` | https://github.com/Omnibus-Type/Archivo | The Archivo Project Authors (Omnibus-Type) | SIL OFL 1.1 | Subconjunto latino variable de Google Fonts, sin cambios |
 | `fonts/archivo-OFL.txt` | https://github.com/google/fonts/tree/main/ofl/archivo | The Archivo Project Authors (Omnibus-Type) | SIL OFL 1.1 | Texto de la licencia |
 | `fonts/big-shoulders-stencil.woff2` | https://github.com/xotypeco/big_shoulders | The Big Shoulders Project Authors (XO Type Co) | SIL OFL 1.1 | Subconjunto latino variable de Google Fonts, sin cambios |

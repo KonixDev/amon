@@ -1,0 +1,202 @@
+/// El golpe del lado del que juega: cuándo sale, qué se muestra en el acto y qué se descarta de lo que cuenta el servidor.
+namespace amon.client
+
+/// Ana frente a un pino de tronco fino, a 1,2 m, con esos objetos.
+priv fn facing_tree(items: Vec<u8>) -> Game {
+    let g = playing_game()
+    g.predictor.reset(0.0, 0.0, 0.0)
+    let tree = amon.nature.NearProp { resource_id: 77, kind: amon.worldgen.PropKind.PINE_A, x: 0.0, y: 0.0, z: -1.2, yaw: 0.0, scale: 1.0 }
+    g.scene.world.stand_in = .Some(StandIn { props: [tree] })
+    give(mut g, items)
+    g.last = 3000.0
+    frames(mut g, 3000.0, 3400.0)
+    let _ = sent_by(mut g)
+    g.sounds.queue.clear()
+    g
+}
+priv fn swings_sent(mut g: Game) -> u32 {
+    let n: u32 = 0
+    for m in sent_by(mut g) { if m is .Swing { .. } { n += 1 } }
+    n
+}
+priv fn noises(g: Game, sound: u8) -> u32 {
+    let n: u32 = 0
+    for p in g.sounds.queue { if p.sound == sound { n += 1 } }
+    n
+}
+
+test "cada herramienta manda el golpe cuando llega el filo, y ahí mismo suena lo que tocó" {
+    for item in [amon.protocol.ItemId.ROCK, amon.protocol.ItemId.STONE_HATCHET, amon.protocol.ItemId.METAL_HATCHET, amon.protocol.ItemId.STONE_PICKAXE, amon.protocol.ItemId.METAL_PICKAXE, amon.protocol.ItemId.TORCH, amon.protocol.ItemId.SPEAR, amon.protocol.ItemId.MACHETE] {
+        let .Some(def) = amon.game.swing_of(item) else { assert false }
+        let g = facing_tree([item])
+        g.controls.click()
+        g.controls.release_hands()
+        g.controls.clicks = 1
+        frames(mut g, 3400.0, 3400.0 + def.contact_ms - 20.0)
+        assert swings_sent(mut g) == 0 && noises(g, Sound.WOOD) == 0 && g.strikes.blow.is_some()
+        // El paso que ve el clic, más un cuadro.
+        frames(mut g, 3400.0 + def.contact_ms - 20.0, 3400.0 + def.contact_ms + 56.0)
+        assert swings_sent(mut g) == 1 && noises(g, Sound.WOOD) == 1 && noises(g, Sound.SWING) == 1
+        assert g.strikes.last is .Some(s) && s.resource_id == 77 && g.strikes.shown == 1
+    }
+}
+
+test "apretado, la cadencia es la del arma: ni más rápido ni bastante más lento" {
+    let g = facing_tree([amon.protocol.ItemId.STONE_HATCHET])
+    g.controls.using = true
+    let times: Vec<f64> = []
+    let now: f64 = 3400.0
+    while now < 11500.0 {
+        let _ = g.frame(now, now)
+        for m in sent_by(mut g) { if m is .Swing { .. } { times.push(now) } }
+        now += 16.0
+    }
+    assert times.len() >= 9
+    for i in 1..times.len() { assert times[i] - times[i - 1] >= 800.0 && times[i] - times[i - 1] <= 850.0 }
+}
+
+test "cambiar de objeto o morir a mitad del golpe lo cancela: no sale nada" {
+    let g = facing_tree([amon.protocol.ItemId.STONE_PICKAXE, amon.protocol.ItemId.ROCK])
+    g.controls.clicks = 1
+    frames(mut g, 3400.0, 3560.0)
+    assert g.strikes.blow.is_some()
+    g.select(1, 3560.0)
+    frames(mut g, 3560.0, 4500.0)
+    assert swings_sent(mut g) == 0 && noises(g, Sound.WOOD) == 0
+    g.controls.clicks = 1
+    frames(mut g, 4500.0, 4560.0)
+    assert g.strikes.blow.is_some()
+    tell(mut g, .Death { killer_id: 0, killer_name: "", item: 0, distance: 0.0 }, 4560.0)
+    frames(mut g, 4560.0, 5200.0)
+    assert swings_sent(mut g) == 0 && g.strikes.blow.is_none()
+}
+
+test "un clic apurado sale solo cuando el brazo queda libre; uno muy temprano no" {
+    let g = facing_tree([amon.protocol.ItemId.STONE_HATCHET])
+    g.controls.clicks = 1
+    // El contacto cae a los 290 ms y el golpe siguiente puede arrancar a los 800.
+    frames(mut g, 3400.0, 4000.0)
+    assert swings_sent(mut g) == 1
+    g.controls.clicks = 1
+    frames(mut g, 4000.0, 4800.0)
+    assert swings_sent(mut g) == 1
+    frames(mut g, 4800.0, 6400.0)
+    assert swings_sent(mut g) == 0
+}
+
+test "el aviso del servidor de un golpe propio no se repite; el de otro, sí suena" {
+    let g = facing_tree([amon.protocol.ItemId.STONE_HATCHET])
+    g.controls.clicks = 1
+    frames(mut g, 3400.0, 3800.0)
+    let .Some(s) = g.strikes.last else { assert false }
+    assert noises(g, Sound.WOOD) == 1
+    let near = amon.protocol.Vec3 { x: s.at.x + 0.1, y: s.at.y, z: s.at.z }
+    tell(mut g, .ImpactFx { kind: amon.protocol.ImpactKind.WOOD, pos: near }, 3850.0)
+    assert noises(g, Sound.WOOD) == 1
+    // Otro igual ya es de alguien más, y uno lejos o de otra cosa también.
+    tell(mut g, .ImpactFx { kind: amon.protocol.ImpactKind.WOOD, pos: near }, 4000.0)
+    assert noises(g, Sound.WOOD) == 2
+    tell(mut g, .ImpactFx { kind: amon.protocol.ImpactKind.STONE, pos: near }, 4100.0)
+    assert noises(g, Sound.STONE) == 1
+}
+
+test "al aire no hay astillas ni freno: solo el silbido" {
+    let g = facing_tree([amon.protocol.ItemId.STONE_HATCHET])
+    g.controls.look(0.0, 1.2)
+    g.controls.clicks = 1
+    frames(mut g, 3400.0, 3800.0)
+    assert swings_sent(mut g) == 1 && g.strikes.last.is_none() && g.strikes.shown == 1
+    assert noises(g, Sound.SWING) == 1 && noises(g, Sound.WOOD) == 0 && g.body.shake == 0.0
+}
+
+test "la marca: acertarle suena medio tono más arriba con cada una, errarle no, y vencida desaparece" {
+    let g = facing_tree([amon.protocol.ItemId.STONE_HATCHET, amon.protocol.ItemId.TORCH])
+    // Justo donde va a dar el rayo: el tronco tiene 0,24 de radio.
+    let on = amon.protocol.Vec3 { x: 0.0, y: amon.sim.EYE_HEIGHT, z: -0.96 }
+    let off = amon.protocol.Vec3 { y: on.y - 0.4, ..on }
+    tell(mut g, .SweetSpot { resource_id: 77, pos: on, streak: 3, left_ms: 10000 }, 3400.0)
+    g.controls.clicks = 1
+    frames(mut g, 3400.0, 3800.0)
+    let rate: f64 = 0.0
+    for p in g.sounds.queue { if p.sound == Sound.SPOT { rate = p.rate } }
+    assert (rate - std.f64.pow(2.0, 0.25)).abs() < 1e-9
+    // Hasta que el servidor conteste no hay nada que marcar; después, donde diga él.
+    assert g.strikes.spot is .Some(s) && s.hidden_until > 3800.0
+    g.sounds.queue.clear()
+    tell(mut g, .SweetSpot { resource_id: 77, pos: off, streak: 4, left_ms: 10000 }, 3820.0)
+    assert g.strikes.spot is .Some(t) && t.hidden_until == 0.0
+    g.controls.clicks = 1
+    frames(mut g, 4300.0, 4900.0)
+    assert noises(g, Sound.WOOD) == 1 && noises(g, Sound.SPOT) == 0
+    frames(mut g, 4900.0, 13900.0)
+    assert g.strikes.spot.is_none()
+    // El servidor la saca con 0.
+    tell(mut g, .SweetSpot { resource_id: 77, pos: on, streak: 0, left_ms: 5000 }, 13900.0)
+    tell(mut g, .SweetSpot { resource_id: 77, pos: on, streak: 0, left_ms: 0 }, 13950.0)
+    assert g.strikes.spot.is_none()
+}
+
+test "el martillo repara al tocar y no al apretar" {
+    let g = facing_tree([amon.protocol.ItemId.HAMMER])
+    let wall = amon.protocol.BuildPiece { id: 5, piece: amon.protocol.PieceKind.WALL, tier: amon.protocol.Tier.WOOD, pos: amon.protocol.Vec3 { z: -0.7 }, yaw: 0.0, hp: 10, owner: 7, state: 0 }
+    tell(mut g, .BuildAdd { pieces: [wall] }, 3400.0)
+    frames(mut g, 3400.0, 3460.0)
+    let _ = sent_by(mut g)
+    g.controls.clicks = 1
+    frames(mut g, 3460.0, 3600.0)
+    assert sent_by(mut g).is_empty()
+    frames(mut g, 3600.0, 3800.0)
+    assert sent_by(mut g) == [amon.protocol.ClientMessage.Repair { piece_id: 5 }]
+}
+
+test "nunca suena la misma toma dos veces seguidas" {
+    let s = Sounds {}
+    for k in 0u32..5 { s.add_take(Sound.WOOD, 100 + k) }
+    s.add_take(Sound.STONE, 200)
+    let last: u32 = 0
+    let seen: Set<u32> = Set.new()
+    for _ in 0..200 {
+        s.queue.clear()
+        s.play(Sound.WOOD, .None, 1.0)
+        let clip = s.queue[0].clip
+        assert clip != last && clip >= 100 && clip < 105
+        let _ = seen.insert(clip)
+        last = clip
+    }
+    assert seen.len() == 5
+    s.queue.clear()
+    s.play(Sound.STONE, .None, 1.0)
+    s.play(Sound.METAL, .None, 1.0)
+    // Con una sola toma, esa; sin tomas, el sonido hecho por código.
+    assert s.queue[0].clip == 200 && s.queue[1].clip == Sound.METAL.to_u32()
+}
+
+test "el archivo de tomas: de cuatro a seis por material y por paso, y uno roto no se usa" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("../assets/sounds/golpes.bin")?
+        let (rate, spans) = read_takes(data)
+        assert rate == 32000
+        for sound in [Sound.WOOD, Sound.STONE, Sound.METAL, Sound.DIRT, Sound.FLESH, Sound.STEP, Sound.STEP_WOOD, Sound.STEP_STONE] {
+            let n: u32 = 0
+            for t in spans { if t.sound == sound { n += 1 } }
+            assert n >= 4 && n <= 6
+        }
+        let last = spans[spans.len() - 1]
+        assert last.at + last.samples * 2 == data.len()
+        assert read_takes(data[..data.len() - 2]).1.is_empty() && read_takes(data[..40]).1.is_empty() && read_takes([]).1.is_empty()
+        let bad = data.clone()
+        bad[0] = 0
+        assert read_takes(bad).1.is_empty()
+    }
+}
+
+test "lo que se junta suma en su renglón: mismo lugar, misma clave, y late" {
+    let g = facing_tree([amon.protocol.ItemId.STONE_HATCHET])
+    tell(mut g, .Gathered { item: amon.protocol.ItemId.WOOD, count: 20 }, 3400.0)
+    tell(mut g, .Gathered { item: amon.protocol.ItemId.STONE, count: 4 }, 3500.0)
+    let key = g.ui.gathered[0].key
+    tell(mut g, .Gathered { item: amon.protocol.ItemId.WOOD, count: 30 }, 4300.0)
+    assert g.ui.gathered.len() == 2 && g.ui.gathered[0] == amon.ui.Gathered { key, until: 7800.0, item: amon.protocol.ItemId.WOOD, count: 50, times: 1 }
+    g.expire(7100.0)
+    assert g.ui.gathered.len() == 1
+}

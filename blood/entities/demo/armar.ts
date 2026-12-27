@@ -36,6 +36,12 @@ pub fn stat(h: u64, what: u32) -> u32 needs { amon.web.Gl } { amon.entities.demo
 pub fn pin(h: u64, item: u32, aim: u32) { amon.entities.demo.pin(h, item, aim) }
 @export("demo_look")
 pub fn look(h: u64, which: u32) { amon.entities.demo.look(h, which) }
+@export("demo_pose")
+pub fn pose(h: u64, item: u32, ax: f64, ay: f64, az: f64, ux: f64, uy: f64, uz: f64, ex: f64, ey: f64, ez: f64, reach: f64) {
+    amon.entities.demo.pose(h, item, [ax, ay, az], [ux, uy, uz], [ex, ey, ez], reach)
+}
+@export("demo_freeze")
+pub fn freeze(h: u64, item: u32, ms: f64, end: u32) { amon.entities.demo.freeze(h, item, ms, end) }
 `
 
 /** Devuelve la carpeta con `demo.wasm`. */

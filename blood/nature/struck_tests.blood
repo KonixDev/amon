@@ -1,0 +1,89 @@
+/// Lo que se ve al pegarle a un árbol o a una piedra.
+namespace amon.nature
+
+test "el árbol da un latigazo para el lado del golpe y se queda quieto; la piedra, una sacudida seca" {
+    let top: f64 = 0.0
+    for i in 0..75 { top = top.max(tremble(i.to_f64() / 100.0, 1.0).abs()) }
+    // A la altura de los ojos, cerca de un centímetro; en la copa de 14 m, menos de diez.
+    assert top * 1.6 > 0.006 && top * 14.0 < 0.10
+    assert tremble(0.0, 1.0) == 0.0 && tremble(0.04, 1.0) > 0.0 && tremble(SHAKE_SECONDS, 1.0).abs() < 0.0001
+    assert jar(0.0, 1.0) == 0.010 && jar(0.2, 1.0).abs() < 0.0002
+}
+
+test "la piedra se gasta en cuatro etapas y el último pedazo todavía se ve" {
+    assert stage_of(255) == 0 && stage_of(192) == 0 && stage_of(191) == 1 && stage_of(127) == 2 && stage_of(63) == 3 && stage_of(1) == 3
+    for k in 1u64..4 { assert WORN[k][0] < WORN[k - 1][0] && WORN[k][1] < WORN[k - 1][1] && WORN[k][1] > 0.6 }
+    // Ida y vuelta por las etapas deja la matriz como estaba, sin tocar el lugar ni la marca del bosque.
+    let m: Vec<f32> = [for_test(i) for i in 0..32]
+    let before = m.clone()
+    shrink(mut m, 1, 0, 1)
+    shrink(mut m, 1, 1, 3)
+    assert (m[16].to_f64() / before[16].to_f64() - WORN[3][0]).abs() < 1e-6 && (m[21].to_f64() / before[21].to_f64() - WORN[3][1]).abs() < 1e-6
+    for i in [19u64, 28, 29, 30, 31] { assert m[i] == before[i] }
+    for i in 0..16 { assert m[i] == before[i] }
+    shrink(mut m, 1, 3, 0)
+    for i in 0..32 { assert (m[i].to_f64() - before[i].to_f64()).abs() < 1e-5 }
+}
+priv fn for_test(i: u64) -> f32 { (1.0 + i.to_f64() * 0.25).to_f32() }
+
+test "temblar no corre la raíz ni cambia el tamaño" {
+    let m: Vec<f32> = []
+    amon.gfx.Mat4.compose(amon.gfx.vec3(10.0, 5.0, -3.0), amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 1.0, 0.0), 0.7), amon.gfx.vec3(1.2, 1.2, 1.2)).push(mut m)
+    m[3] = 0.6
+    let before = m.clone()
+    put_shaken(mut m, 0, Shake { id: 1, way_x: 1.0, way_z: 0.0, power: 1.0, age: 0.045, tree: true })
+    for i in [3u64, 12, 13, 14] { assert m[i] == before[i] }
+    let tall = (m[4].to_f64() * m[4].to_f64() + m[5].to_f64() * m[5].to_f64() + m[6].to_f64() * m[6].to_f64()).sqrt()
+    assert (tall - 1.2).abs() < 1e-5
+    // La copa se va para el lado contrario de quien pega.
+    assert m[4] > before[4]
+}
+
+test "el corte es una madera abierta: borde recortado, cara de arriba en sombra y fondo oscuro" {
+    let p = cut_pixels()
+    assert p.len() == CUT_WIDE * CUT_TALL * 4
+    let middle = CUT_WIDE / 2
+    assert p[3] == 0 && p[(CUT_TALL / 2 * CUT_WIDE + middle) * 4 + 3] == 255
+    let high = p[(CUT_TALL / 5 * CUT_WIDE + middle) * 4].to_u32()
+    let low = p[(CUT_TALL * 4 / 5 * CUT_WIDE + middle) * 4].to_u32()
+    let deep = p[(CUT_TALL * 45 / 100 * CUT_WIDE + middle) * 4].to_u32()
+    assert low > high && high > deep
+}
+
+test "el eje y el radio de cada tronco son los de su malla" {
+    provide { std.sys.Host } {
+        let root = std.sys.Env.var("AMON_ASSETS") ?? "../assets"
+        for look in [amon.worldgen.PropKind.PINE_A, amon.worldgen.PropKind.PINE_B, amon.worldgen.PropKind.PINE_C, BIRCH, BROADLEAF, ACACIA, CACTUS] {
+            let model = amon.gfx.read_glb(std.sys.Fs.read("$root/${MODEL_PATHS[look]}")?)?
+            let .Some(node) = model.node("LOD0") else { assert false }
+            let t = trunk_of(look)
+            // La acacia se abre en ramas, y el cactus en brazos, a la altura del pecho.
+            let heights: [f64; 3] = if look == ACACIA || look == CACTUS { [0.6, 0.8, 1.0] } else { [0.6, 1.0, 1.4] }
+            for y in heights {
+                let x = t.x + t.dx * y
+                let z = t.z + t.dz * y
+                let low: [f64; 2] = [9.0, 9.0]
+                let high: [f64; 2] = [-9.0, -9.0]
+                let count: u32 = 0
+                for part in model.parts(node) {
+                    let one = model.meshes[part.mesh].primitives[part.primitive].clone()
+                    if one.material is .Some(m) && model.materials[m].alpha_test > 0.0 { continue }
+                    let g = model.geometry(one)
+                    for i in 0..g.count() {
+                        let px = g.position[i * 3].to_f64()
+                        let pz = g.position[i * 3 + 2].to_f64()
+                        // Solo el tronco: las ramas salen más lejos.
+                        if (g.position[i * 3 + 1].to_f64() - y).abs() > 0.22 || (px - x).hypot(pz - z) > t.radius * 1.45 { continue }
+                        low = [low[0].min(px), low[1].min(pz)]
+                        high = [high[0].max(px), high[1].max(pz)]
+                        count += 1
+                    }
+                }
+                let off = ((low[0] + high[0]) / 2.0 - x).hypot((low[1] + high[1]) / 2.0 - z)
+                let wide = (high[0] - low[0] + high[1] - low[1]) / 4.0
+                if count < 6 || off > 0.08 || (wide - t.radius).abs() > 0.09 { std.sys.Stdio.eprintln("${MODEL_PATHS[look]} a $y m: $count puntos, corrido $off, radio $wide") }
+                assert count >= 6 && off <= 0.08 && (wide - t.radius).abs() <= 0.09
+            }
+        }
+    }
+}

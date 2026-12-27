@@ -29,8 +29,6 @@ pub struct Hold {
     pub sighted: bool = false
     /// Mano izquierda: el arco se tensa con la otra.
     pub left: bool = false
-    /// Herramienta que se ve de perfil: al golpear, cuánto gira el filo de vuelta al frente, en radianes. 0 = no es una.
-    pub chop: f64 = 0.0
 }
 
 /// Las manos y lo que llevan se miran con su propio campo de visión, sea cual sea el del mundo: con el del mundo, que es más
@@ -85,8 +83,8 @@ priv fn sight_line(item: u8, distance: f64, h: Hold) -> Hold {
 priv fn resting(x: f64, y: f64, z: f64, rx: f64, ry: f64, rz: f64) -> Hold {
     Hold { x, y, z, rx, ry, rz, aim_x: x * 0.84, aim_y: y * 0.98, aim_z: z * 1.12, aim_rx: rx * 1.3, aim_ry: ry, aim_rz: rz }
 }
-/// De perfil, con el filo hacia la izquierda: `ry` gira la mano con el mango.
-priv fn swung(x: f64, y: f64, z: f64, rx: f64, ry: f64, rz: f64) -> Hold { Hold { chop: ry * 0.75, ..resting(x, y, z, rx, ry, rz) } }
+/// De perfil, con el filo hacia la izquierda: `ry` gira la mano con el mango. El golpe está en `swings.blood`.
+priv fn swung(x: f64, y: f64, z: f64, rx: f64, ry: f64, rz: f64) -> Hold { resting(x, y, z, rx, ry, rz) }
 priv fn gun(x: f64, y: f64, z: f64, rx: f64, ry: f64) -> Hold { Hold { x, y, z, rx, ry, rz: 0.0, aim_x: 0.0, aim_y: 0.0, aim_z: 0.0 } }
 
 pub fn hold_of(item: u8) -> Hold {
@@ -171,7 +169,11 @@ pub struct View {
     walk: f64 = 0.0
     amount: f64 = 0.0
     pub aim: f64 = 0.0
-    swing_at: f64 = 1.0
+    pub swing: Swing = Swing {}
+    /// Una pose puesta a mano desde la escena de prueba, con su `reach`: para ajustar los golpes sin compilar.
+    pub tried: Option<(SwingPose, f64)> = .None
+    /// Cuánto se acomodó el antebrazo al golpe.
+    pub reach: f64 = 0.0
     kick: f64 = 0.0
     pub flash_left: f64 = 0.0
     flash_turn: f64 = 0.0
@@ -215,7 +217,8 @@ pub fn View.set_held(mut v: View, item: u8, visible: bool) {
     v.hold = hold_of(item)
     v.draw = 0.0
     v.reload_left = 0.0
-    v.swing_at = 1.0
+    v.swing = Swing { back_hand: v.swing.back_hand }
+    v.reach = 0.0
     v.raised = 0.0
     // Se guarda: la que se saque prende de cero.
     v.burn = 0.0
@@ -237,7 +240,22 @@ pub fn View.set_gait(mut v: View, phase: f64, side: f64, rising: f64, calm: bool
 }
 /// Los brazos siguen de largo cuando los pies tocan el suelo.
 pub fn View.land(mut v: View, speed: f64) { v.dip_pace -= 0.16 + ((speed - 1.5) / 12.0).max(0.0).min(1.0) * 1.3 }
-pub fn View.swing(mut v: View) { v.swing_at = 0.0 }
+/// La mano en la cadera, sin balanceo.
+priv fn View.resting(v: View) -> SwingPose { SwingPose { at: amon.gfx.vec3(v.hold.x, v.hold.y, v.hold.z), turn: amon.gfx.Quat.from_euler_yxz(v.hold.rx, v.hold.ry, v.hold.rz) } }
+/// Dónde está ahora por el golpe.
+priv fn View.swung_to(v: View) -> SwingPose { v.swing.pose(v.item, v.resting()).0 }
+/// Arranca un golpe: el filo llega en `contact` segundos y el brazo queda libre a los `total`.
+pub fn View.begin_swing(mut v: View, contact: f64, total: f64) {
+    if !swings(v.item) { return }
+    let from = v.swung_to()
+    v.swing.start(contact, total, from)
+}
+/// El filo llegó.
+pub fn View.land_swing(mut v: View, outcome: amon.game.Contact) { v.swing.land(outcome) }
+pub fn View.cancel_swing(mut v: View) {
+    let from = v.swung_to()
+    v.swing.cancel(from)
+}
 pub fn View.shoot(mut v: View, mut dice: Dice) {
     v.kick = 1.0
     v.raised = 0.7
@@ -276,9 +294,10 @@ pub fn View.step(mut v: View, dt: f64, mut dice: Dice) {
     v.burn = burn_step(v.burn, v.lit && v.item == amon.protocol.ItemId.TORCH, dt)
     // Al apuntar con mira, el antebrazo cae hacia abajo y afuera.
     v.bend = if hold.sighted { hold.drop + (1.0 - hold.drop) * v.aim } else { hold.drop }
-    v.swing_at = (v.swing_at + dt / 0.5).min(1.0)
+    v.swing.step(dt)
+    let striking = v.swing.busy() || v.tried.is_some()
     v.kick = ease(v.kick, 0.0, dt, 0.07)
-    v.aim = ease(v.aim, if v.aiming { 1.0 } else { 0.0 }, dt, 0.06)
+    v.aim = ease(v.aim, if v.aiming && !striking { 1.0 } else { 0.0 }, dt, 0.06)
     let parts = (dt / 0.008).ceil().max(1.0)
     let h = dt / parts
     for _ in 0..parts.to_u64() {
@@ -292,7 +311,7 @@ pub fn View.step(mut v: View, dt: f64, mut dice: Dice) {
     v.lean = ease(v.lean, if v.grounded { v.side } else { 0.0 }, dt, 0.15)
     v.lift = ease(v.lift, if v.grounded { 0.0 } else { (-v.rising * 0.006).max(-0.03).min(0.05) }, dt, 0.09)
     v.raised = (v.raised - dt).max(0.0)
-    v.run = ease(v.run, if v.grounded && v.speed > 4.2 && !v.aiming && v.swing_at >= 1.0 && v.reload_left <= 0.0 && v.raised <= 0.0 { 1.0 } else { 0.0 }, dt, if v.raised > 0.0 { 0.04 } else { 0.16 })
+    v.run = ease(v.run, if v.grounded && v.speed > 4.2 && !v.aiming && !striking && v.reload_left <= 0.0 && v.raised <= 0.0 { 1.0 } else { 0.0 }, dt, if v.raised > 0.0 { 0.04 } else { 0.16 })
     v.amount = ease(v.amount, if v.grounded { (v.speed / 5.8).min(1.0) } else { 0.0 }, dt, 0.12)
     v.walk += dt * (4.5 + v.speed * 1.15)
     v.reload_left = (v.reload_left - dt).max(0.0)
@@ -308,24 +327,23 @@ pub fn View.step(mut v: View, dt: f64, mut dice: Dice) {
     let stride = stride_of(hold, support_of(v.item).is_some(), turn_at.sin() * still, (turn_at * 2.0).cos() * still)
     let lean = v.lean * loose * still
     let drop = (v.dip * still + v.lift * still) * loose
-    // Golpe: arma atrás, baja con fuerza y vuelve. Desde la esquina, cae sobre la mira.
-    let chop = hold.chop > 0.0
-    let s = v.swing_at
-    let wind = if s < 0.25 { s / 0.25 } else if s < 0.5 { 1.0 - (s - 0.25) / 0.25 * 2.0 } else { -1.0 + (s - 0.5) / 0.5 }
-    let hit = if s >= 1.0 { 0.0 } else { wind }
+    // El golpe: lo que se corre la mano de la cadera, y la vuelta que le agrega al arma.
+    let still_at = v.resting()
+    let (struck, reach) = v.tried ?? v.swing.pose(v.item, still_at)
+    v.reach = reach
+    let moved = struck.at.sub(still_at.at)
     let done = 1.0 - v.reload_left / v.reload_total
     let tilt = if v.reload_left > 0.0 { ((done * 1.15).min(1.0) * std.f64.PI).sin() } else { 0.0 }
     let hidden = (1.0 - v.draw) * (1.0 - v.draw)
     let at = amon.gfx.vec3(
-        hold.x + (hold.aim_x - hold.x) * aim + bob_x * shake + v.sway_x * 0.4 * loose - lean * 0.0035 + run * stride.x + hit.min(0.0) * (if chop { hold.x - 0.02 } else { 0.14 }),
-        hold.y + (hold.aim_y - hold.y) * aim + bob_y * shake - v.sway_y * 0.4 * loose - hidden * 0.35 - tilt * 0.09 + hit * (if chop && hit < 0.0 { 0.05 } else { 0.09 }) + drop + run * stride.y,
-        hold.z + (hold.aim_z - hold.z) * aim + v.kick * 0.055 + (if hit < 0.0 { hit * 0.16 } else { hit * 0.06 }) + run * stride.z)
-    // Con la herramienta de perfil, el golpe baja hacia el frente del ojo y no hacia donde mira el filo.
+        hold.x + (hold.aim_x - hold.x) * aim + bob_x * shake + v.sway_x * 0.4 * loose - lean * 0.0035 + run * stride.x + moved.x,
+        hold.y + (hold.aim_y - hold.y) * aim + bob_y * shake - v.sway_y * 0.4 * loose - hidden * 0.35 - tilt * 0.09 + drop + run * stride.y + moved.y,
+        hold.z + (hold.aim_z - hold.z) * aim + v.kick * 0.055 + run * stride.z + moved.z)
     let turn = amon.gfx.Quat.from_euler_yxz(
-        hold.rx + (hold.aim_rx - hold.rx) * aim + v.kick * 0.16 + (if chop { 0.0 } else { hit * 0.95 }) - hidden * 0.8 - tilt * 0.35 + v.sway_y * loose + drop * 0.9 + run * stride.rx,
-        hold.ry + (hold.aim_ry - hold.ry) * aim + v.sway_x * 1.4 * loose + (if chop { hit.min(0.0) * hold.chop } else { -hit.min(0.0) * 0.35 }) + run * stride.ry + v.kick * v.kick_side * 0.02 * loose,
+        hold.rx + (hold.aim_rx - hold.rx) * aim + v.kick * 0.16 - hidden * 0.8 - tilt * 0.35 + v.sway_y * loose + drop * 0.9 + run * stride.rx,
+        hold.ry + (hold.aim_ry - hold.ry) * aim + v.sway_x * 1.4 * loose + run * stride.ry + v.kick * v.kick_side * 0.02 * loose,
         hold.rz + (hold.aim_rz - hold.rz) * aim + tilt * 0.7 + bob_x * 0.6 * shake + run * stride.rz - lean * 0.012 + v.sway_x * 0.7 * loose + v.kick * v.kick_side * 0.05 * loose)
-    if chop { turn = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(1.0, 0.0, 0.0), hit * 0.95).mul(turn) }
+    if striking { turn = struck.turn.mul(still_at.turn.invert()).mul(turn) }
     v.pivot = amon.gfx.Mat4.compose(at, turn, ONE)
     v.flash_size = 0.2 + dice.roll() * 0.08
 }
@@ -401,7 +419,8 @@ pub fn Gloves.of_item(mut h: Gloves, mut r: amon.gfx.Renderer, item: u8) -> Glov
     for g in h.gloved { if g.item == key { return g } }
     let hold = hold_of(key)
     let hip = amon.gfx.Quat.from_euler_yxz(hold.rx, hold.ry, hold.rz)
-    let aim = amon.gfx.Quat.from_euler_yxz(hold.aim_rx, hold.aim_ry, hold.aim_rz)
+    // Lo que golpea no apunta: su segunda forma es el antebrazo en el momento del contacto.
+    let aim = touch_turn(key) ?? amon.gfx.Quat.from_euler_yxz(hold.aim_rx, hold.aim_ry, hold.aim_rz)
     let main = closed(h.model, mut r, grip_of(key), hip, aim)
     let support: u32 = 0
     if support_of(key) is .Some(g) { support = closed(h.model, mut r, g, hip, aim) }
@@ -494,14 +513,15 @@ pub fn Hands.draw(mut h: Hands, mut r: amon.gfx.Renderer, v: View, look: EffectL
     let k = h.worn
     let dressed = h.sets[k].model.ready
     let skin = h.sets[k].skin
+    let bent = if swings(v.item) { v.reach } else { v.aim }
     if dressed {
         let g = h.sets[k].of_item(mut r, v.item)
-        r.push(near_draw(g.main, skin, base.mul(grip_of(v.item).place()), v.aim, zoom))
+        r.push(near_draw(g.main, skin, base.mul(grip_of(v.item).place()), bent, zoom))
         if g.support != 0 && support_of(v.item) is .Some(grip) {
             // Al recargar suelta el guardamano, busca el cargador y vuelve.
             let away = v.fumble()
             let hand = shift(-0.02 * away, -0.13 * away, 0.10 * away).mul(grip.place())
-            r.push(near_draw(g.support, skin, base.mul(hand), v.aim, zoom))
+            r.push(near_draw(g.support, skin, base.mul(hand), bent, zoom))
         }
     } else {
         let arm = base.mul(amon.gfx.Mat4.compose(hold.hand, amon.gfx.Quat {}, amon.gfx.vec3(if hold.left { -hold.size } else { hold.size }, hold.size, hold.size)))

@@ -103,6 +103,18 @@ AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/cuerpo.ts /tmp/amon-cuerpo
 
 Tarda unos tres minutos: abre una partida de antes de la supervivencia, toma agua, llena la cantimplora, se viste, pasa frío y reinicia el servidor. La ropa y lo que va en la mano se miran con `bun blood/entities/demo/correr.ts <carpeta> --armas 60,65`.
 
+## Los golpes
+
+```sh
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/golpes.ts /tmp/amon-golpes tiras hacha pico     # sin nombres, todas
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/golpes.ts /tmp/amon-golpes medir
+bun blood/entities/demo/correr.ts /tmp/amon-golpes --golpes 2,15                                  # sin partida
+```
+
+`tiras` saca el golpe de cada herramienta cuadro por cuadro con el reloj de la página parado; con el `AMON_CLIENT` y el servidor de otra versión, las de antes. `medir` pone dos jugadores y 100 ms de ida y vuelta: del contacto al ruido, la marca y lo que rinde. Las poses están en `entities/swings.blood`, escritas como se las ve.
+
+Los ruidos de golpes y pasos los mezcla `bun blood/scripts/sonidos.ts <Audio de Impact Sounds de Kenney> --escuchar <carpeta>`.
+
 ## Pruebas con navegador contra Blood
 
 Las herramientas en TypeScript le preguntan el mundo al juego con `blood/mundo/index.ts`: las mismas funciones que `shared/src/worldgen`, más `biomeAt` y `reservedSitesOf`, contestadas por `blood/worldgen` compilado a WASM. Compila solo la primera vez después de un cambio. Las que sirven para los dos juegos (`e2e`, `bots`, `medir`) importan `tools/mundo.ts`, que elige según `AMON_SERVIDOR` o el cliente de `AMON_CLIENT`.

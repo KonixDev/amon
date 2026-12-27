@@ -1,0 +1,89 @@
+/// El golpe de cada herramienta: cuánto tarda el filo en llegar y qué pasa al tocar. El cliente lo anima y manda el golpe
+/// recién en el contacto; el servidor no usa los tiempos: para él la cadencia sigue siendo la de `weapon_of`.
+namespace amon.game
+
+/// ms desde que arranca el brazo hasta que toca, y lo que dura el gesto entero (la cadencia del arma).
+@derive(Copy, Eq)
+pub struct SwingDef { pub contact_ms: f64, pub total_ms: f64 }
+
+/// El martillo no es un arma: su cadencia es solo la del gesto.
+pub const HAMMER_MS: f64 = 600.0
+
+/// `.None` = con eso no se golpea.
+pub fn swing_of(item: u8) -> Option<SwingDef> {
+    if item == amon.protocol.ItemId.HAMMER { return .Some(SwingDef { contact_ms: 230.0, total_ms: HAMMER_MS }) }
+    let .Some(def) = weapon_of(item) else { return .None }
+    if def.ranged { return .None }
+    let contact_ms = match item {
+        amon.protocol.ItemId.ROCK => 240.0
+        amon.protocol.ItemId.STONE_HATCHET => 290.0
+        amon.protocol.ItemId.METAL_HATCHET => 280.0
+        // El pico sube, se detiene arriba y cae.
+        amon.protocol.ItemId.STONE_PICKAXE => 370.0
+        amon.protocol.ItemId.METAL_PICKAXE => 370.0
+        amon.protocol.ItemId.MACHETE => 180.0
+        amon.protocol.ItemId.SPEAR => 280.0
+        _ => 250.0
+    }
+    .Some(SwingDef { contact_ms, total_ms: def.interval_ms })
+}
+
+/// Cómo termina el golpe en la mano: siguió de largo, quedó clavado, rebotó o entró en algo blando.
+@derive(Copy, Eq)
+pub enum Contact { Air, Bite, Bounce, Soft }
+
+/// `kind` = `ImpactKind`. Lo que tiene filo o punta se clava en la madera; en la piedra y el metal rebota todo.
+pub fn contact_of(item: u8, kind: u8) -> Contact {
+    let blunt = item == amon.protocol.ItemId.ROCK || item == amon.protocol.ItemId.HAMMER || item == amon.protocol.ItemId.TORCH
+    match kind {
+        amon.protocol.ImpactKind.WOOD => if blunt { .Bounce } else { .Bite }
+        amon.protocol.ImpactKind.DIRT => if blunt { .Bounce } else { .Bite }
+        amon.protocol.ImpactKind.FLESH => .Soft
+        _ => .Bounce
+    }
+}
+
+/// De qué suena y qué suelta un recurso.
+pub fn impact_of_resource(kind: u8) -> u8 {
+    if kind == amon.worldgen.PropKind.METAL_NODE { return amon.protocol.ImpactKind.METAL }
+    if resource_def(kind).substance == .Ore { amon.protocol.ImpactKind.STONE } else { amon.protocol.ImpactKind.WOOD }
+}
+
+/// Lo mismo para una pieza construida o del mundo.
+pub fn impact_of_piece(piece: u8, tier: u8) -> u8 {
+    match piece {
+        amon.protocol.PieceKind.MILITARY_CRATE | amon.protocol.PieceKind.ELITE_CRATE | amon.protocol.PieceKind.SECURITY_DOOR => return amon.protocol.ImpactKind.METAL
+        amon.protocol.PieceKind.CARD_READER | amon.protocol.PieceKind.FUSE_BOX | amon.protocol.PieceKind.TIMED_SWITCH | amon.protocol.PieceKind.RECYCLER => return amon.protocol.ImpactKind.METAL
+        amon.protocol.PieceKind.FURNACE => return amon.protocol.ImpactKind.STONE
+        _ => {}
+    }
+    if piece_def(piece).group == .World { return amon.protocol.ImpactKind.WOOD }
+    match tier {
+        amon.protocol.Tier.STONE => amon.protocol.ImpactKind.STONE
+        amon.protocol.Tier.METAL => amon.protocol.ImpactKind.METAL
+        _ => amon.protocol.ImpactKind.WOOD
+    }
+}
+
+// ——— El punto marcado ———
+
+/// Lo que dura sin que le peguen al recurso.
+pub const SPOT_MS: f64 = 10000.0
+/// Cuánto más rinde el golpe que lo acierta. El recurso tiene las mismas unidades: se junta antes, no más.
+pub const SPOT_YIELD: f64 = 1.5
+/// Hasta acá sube el tono de la racha; el número sigue.
+pub const SPOT_STREAK_TOP: u8 = 12
+
+/// A cuántos metros del centro de la marca cuenta como acierto.
+pub fn spot_reach(kind: u8) -> f64 { if resource_def(kind).substance == .Wood { 0.15 } else { 0.19 } }
+
+/// Solo árboles, piedras y minerales, y solo con algo que los junte.
+pub fn has_spot(kind: u8, tool: u8) -> bool { resource_def(kind).substance != .Plant && gather_hit(kind, tool, 1).gained > 0 }
+
+/// `gather_hit` para el golpe que dio en la marca.
+pub fn gather_spot(kind: u8, tool: u8, remaining: u32) -> GatherResult {
+    let plain = gather_hit(kind, tool, 0xffff_ffff)
+    let most = (plain.gained.to_f64() * SPOT_YIELD + 0.5).floor().to_u32()
+    let gained = if resource_def(kind).total == 0 { 0 } else { std.num.min(remaining, most) }
+    GatherResult { item: plain.item, gained, remaining: remaining - gained }
+}

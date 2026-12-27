@@ -5,6 +5,7 @@
  * Desde la raíz del repo:
  *   bun blood/entities/demo/correr.ts [carpeta] [--armas] [--guardias]     en /tmp/amon-c1172/entidades
  *   bun blood/entities/demo/correr.ts [carpeta] --armas 60,65            solo esos `ItemId`
+ *   bun blood/entities/demo/correr.ts [carpeta] --golpes 2,33            el golpe de esas herramientas, cuadro por cuadro
  *   bun blood/entities/demo/correr.ts --servir                la deja abierta para mirarla a mano
  * La página es la de la demo de `gfx`.
  */
@@ -32,7 +33,7 @@ const server = Bun.serve({
 })
 console.log(`escena en ${server.url}`)
 
-interface Shown { gfx?: { failed?: string; ready?: boolean; frames?: number }; pin?: (item: number, aim: number) => void; look?: (which: number) => void }
+interface Shown { gfx?: { failed?: string; ready?: boolean; frames?: number }; pin?: (item: number, aim: number) => void; look?: (which: number) => void; freeze?: (item: number, ms: number, end: number) => void }
 
 if (!process.argv.includes('--servir')) {
   const { chromium } = await import('playwright')
@@ -57,9 +58,11 @@ if (!process.argv.includes('--servir')) {
         const init = exports['demo_init'] as (...a: number[]) => bigint
         const pin = exports['demo_pin'] as (h: bigint, item: number, aim: number) => void
         const look = exports['demo_look'] as (h: bigint, which: number) => void
+        const pose = exports['demo_pose'] as (h: bigint, item: number, ...n: number[]) => void
+        const freeze = exports['demo_freeze'] as (h: bigint, item: number, ms: number, end: number) => void
         return { exports: { ...exports, demo_init: (...a: number[]) => {
           const h = init(...a)
-          Object.assign(window, { pin: (item: number, aim: number) => { pin(h, item, aim) }, look: (which: number) => { look(h, which) } })
+          Object.assign(window, { pin: (item: number, aim: number) => { pin(h, item, aim) }, look: (which: number) => { look(h, which) }, freeze: (item: number, ms: number, end: number) => { freeze(h, item, ms, end) }, pose: (item: number, ...n: number[]) => { pose(h, item, ...n) } })
           return h
         } } }
       },
@@ -105,6 +108,32 @@ if (!process.argv.includes('--servir')) {
         await page.waitForTimeout(350)
       }
       console.log(name, JSON.stringify(await page.evaluate(() => (window as unknown as Shown).gfx)))
+    }
+  }
+  if (process.argv.includes('--golpes')) {
+    // Contacto y cadencia de `amon.game.swing_of`; `ends`: 0 sigue de largo, 1 clavado, 2 rebota, 11 el revés del machete.
+    const tools: Record<number, [string, number, number, number[]]> = {
+      1: ['piedra', 240, 900, [2]], 2: ['hacha', 290, 800, [0, 1]], 14: ['martillo', 230, 600, [2]], 15: ['pico', 370, 900, [2]],
+      16: ['hacha-metal', 280, 800, [1]], 17: ['pico-metal', 370, 900, [2]], 18: ['antorcha', 250, 900, [2]], 19: ['lanza', 280, 1000, [0]],
+      20: ['machete', 180, 700, [1, 10]],
+    }
+    const chosen = process.argv[process.argv.indexOf('--golpes') + 1]?.split(',').map(Number).filter(Boolean) ?? []
+    for (const [id, tool] of Object.entries(tools)) {
+      if (chosen.length > 0 && !chosen.includes(Number(id))) continue
+      const [name, contact, total, ends] = tool
+      for (const end of ends) {
+        const times = [0, contact * 0.3, contact * 0.62, contact * 0.8, contact * 0.92, contact, contact + 35, contact + 85, contact + 150, contact + 230, contact + 320, total - 30]
+        const files: string[] = []
+        for (const [k, ms] of times.entries()) {
+          await page.evaluate(([i, t, e]) => { (window as unknown as Shown).freeze?.(i!, t!, e!) }, [Number(id), ms, end])
+          await page.waitForTimeout(k === 0 ? 600 : 90)
+          const path = join(output, `golpe-${name}-${end}-${String(k).padStart(2, '0')}.png`)
+          await page.screenshot({ path })
+          files.push(path)
+        }
+        Bun.spawnSync(['ffmpeg', '-v', 'error', '-y', '-i', join(output, `golpe-${name}-${end}-%02d.png`), '-vf', 'scale=480:-1,tile=4x3:padding=4', '-frames:v', '1', join(output, `tira-${name}-${end}.png`)])
+        for (const file of files) await Bun.file(file).delete()
+      }
     }
   }
   console.log(`capturas en ${output} · ${problems} problemas`)

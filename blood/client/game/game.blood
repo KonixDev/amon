@@ -65,6 +65,8 @@ pub struct Game {
     pub fuses: FuseTracker = FuseTracker {}
     pub projectiles: Projectiles = Projectiles {}
     pub rooms: Rooms = Rooms {}
+    /// El golpe propio en curso, el punto marcado y los avisos por descartar (`strike.blood`).
+    pub strikes: Strikes = Strikes {}
     pub fire: amon.game.FireState = amon.game.FireState { slot: 0, item: 0, ready_at: 0.0 }
     pub remotes: Vec<Remote> = []
     pub beasts: Vec<Beast> = []
@@ -214,6 +216,7 @@ pub fn Game.welcome(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
     g.ui.body = amon.ui.BodyView {}
     g.ui.worn = [0; 4]
     g.ui.water = .None
+    g.strikes = Strikes {}
     g.fuses.clear()
     g.rooms = Rooms {}
     g.ui.radiation = amon.ui.RadiationInfo {}
@@ -400,6 +403,7 @@ pub fn Game.select(mut g: Game, slot: u8, now: f64) {
     if g.dead || slot > 5 { return }
     if slot == g.fire.slot && amon.game.slot_at(g.ui.inventory, slot).item == g.fire.item { return }
     if !g.conn.send(.SelectSlot { slot }) { return }
+    g.cancel_blow()
     g.selected_at = now
     amon.game.select_slot(mut g.fire, g.ui.inventory, slot, now)
     g.ui.selected = slot
@@ -579,14 +583,18 @@ pub fn Game.use_held(mut g: Game, now: f64, clicked: bool) {
         return
     }
     if item == amon.protocol.ItemId.HAMMER {
-        if !clicked { return }
-        let .Some(target) = g.ui.hammer_target else { return }
+        // Golpea al aire también: el martillo siempre contesta.
+        if !clicked && !g.wants_swing(now) { return }
+        let .Some(target) = g.ui.hammer_target else {
+            g.swing(now, clicked)
+            return
+        }
         if target.hp.to_u32() >= amon.game.piece_max_hp(target.piece, target.tier) {
             g.sounds.play(Sound.EMPTY, .None, 1.0)
             g.show_notice(amon.protocol.ActionCode.INVALID, amon.ui.HammerText.reason(.Full), now, 2000.0)
             return
         }
-        let _ = g.conn.send(.Repair { piece_id: target.id })
+        g.swing(now, clicked)
         return
     }
     if amon.game.garment_of(item).is_some() {
@@ -608,7 +616,7 @@ pub fn Game.use_held(mut g: Game, now: f64, clicked: bool) {
         return
     }
     let .Some(weapon) = amon.game.weapon_of(item) else { return }
-    if weapon.ranged { g.shoot(weapon, now, clicked) } else { g.swing(now) }
+    if weapon.ranged { g.shoot(weapon, now, clicked) } else { g.swing(now, clicked) }
 }
 
 /// Se lo pide al servidor: prendida o apagada queda recién cuando él lo dice (`Game.hear_torch`).
@@ -638,17 +646,6 @@ priv fn Game.no_need_for(g: Game, item: u8) -> Option<str> {
     if amon.game.can_use(b, g.ui.hp, held) { return .None }
     if food.gulps && held.extra == 0 { return .Some(amon.ui.BodyText.EMPTY_CANTEEN) }
     .Some(if food.hunger > 0.0 { amon.ui.BodyText.NOT_HUNGRY } else { amon.ui.BodyText.NOT_THIRSTY })
-}
-
-pub fn Game.swing(mut g: Game, now: f64) {
-    let before = g.fire.reload_at
-    let code = amon.game.try_swing(mut g.fire, mut g.ui.inventory, now, 0.0)
-    g.after_fire(before, now)
-    if code != amon.protocol.ActionCode.OK { return }
-    let time = g.view_time(now)
-    let _ = g.conn.send(.Swing { yaw: g.controls.yaw, pitch: g.controls.pitch, time })
-    for e in mut g.entities { e.swing() }
-    g.sounds.play(Sound.SWING, .None, 1.0)
 }
 
 pub fn Game.shoot(mut g: Game, weapon: amon.game.WeaponDef, now: f64, clicked: bool) {
@@ -719,7 +716,7 @@ pub fn Game.step(mut g: Game, now: f64) {
     let _ = amon.game.tick_fire(mut g.fire, mut g.ui.inventory, now)
     g.after_fire(before, now)
     let clicked = g.controls.take_click()
-    if clicked || g.controls.using { g.use_held(now, clicked) }
+    if clicked || g.controls.using || g.wants_swing(now) { g.use_held(now, clicked) }
     let s = g.predictor.state
     if !g.was_grounded && s.grounded { g.land(g.falling) }
     g.was_grounded = s.grounded
@@ -734,7 +731,8 @@ priv fn Game.land(mut g: Game, speed: f64) {
     if speed < 1.0 { return }
     g.body.land(speed)
     for e in mut g.entities { e.land(speed) }
-    g.sounds.play(Sound.STEP, .None, std.f64.min(0.9 + speed * 0.14, 2.6))
+    let sound = g.step_sound()
+    g.sounds.play(sound, .None, std.f64.min(0.9 + speed * 0.14, 2.6))
     if speed > 9.0 { g.sounds.play(Sound.DIRT, .None, 0.9) }
     g.kick_up(std.f64.min(speed / 7.0, 1.6), false)
 }
@@ -762,7 +760,11 @@ pub fn Game.hear_falls(mut g: Game) {
     for i in 0..g.falls.len() {
         let f = g.falls[i]
         let at = amon.protocol.Vec3 { x: f.at.x, y: f.at.y, z: f.at.z }
-        if f.kind == amon.nature.FallKind.CREAK {
+        if f.kind == amon.nature.FallKind.CHIP {
+            g.sounds.play_at(Sound.CRUMBLE, .Some(at), 0.45, 1.35)
+            let patch = ground_patch(mut g.scene.world, f.at.x, f.at.y, f.at.z)
+            for e in mut g.entities { e.rock_split(patch, f.at, f.power) }
+        } else if f.kind == amon.nature.FallKind.CREAK {
             g.sounds.play(Sound.CREAK, .Some(at), 1.0)
         } else if f.kind == amon.nature.FallKind.DOWN {
             let middle = f.at.lerp(f.tip, 0.55)
@@ -786,7 +788,8 @@ priv fn Game.footstep(mut g: Game) {
     let s = g.predictor.state
     let speed = (s.vx * s.vx + s.vz * s.vz).sqrt()
     if speed < 0.6 { return }
-    g.sounds.play(Sound.STEP, .None, if s.crouching { 0.35 } else { 0.7 + speed * 0.075 })
+    let sound = g.step_sound()
+    g.sounds.play(sound, .None, if s.crouching { 0.35 } else { 0.7 + speed * 0.075 })
     g.kick_up(speed / 5.8 * (if s.crouching { 0.4 } else { 0.7 }), true)
 }
 
@@ -891,6 +894,8 @@ pub fn Game.frame(mut g: Game, time: f64, now: f64) -> f64 {
         g.accumulator -= STEP
         g.step(now)
     }
+    g.step_blow(now)
+    g.show_spot(now)
     let alpha = g.accumulator / STEP
     g.draw_remotes(now, dt)
     g.draw_beasts(now)

@@ -1,0 +1,305 @@
+/// Lo que le pasa a un árbol o a una piedra mientras le pegan: el árbol tiembla, le queda el corte en el tronco y se agranda;
+/// la piedra acusa el golpe, se gasta por etapas y suelta pedazos. Es solo dibujo: para el choque no cambia nada.
+/// Lo que pasa cuando se agota está en `falling.blood`.
+namespace amon.nature
+
+const MAX_SHAKES: u64 = 8
+const MAX_CUTS: u64 = 24
+/// Más lejos el corte no se distingue.
+const CUT_SEEN: f64 = 30.0
+const SHAKE_SECONDS: f64 = 0.75
+/// Cuatro tamaños de corte, según lo que falta para caer: medio ancho en radianes y alto en metros.
+const CUT_SIZES: [[f64; 2]; 4] = [[0.42, 0.095], [0.58, 0.135], [0.76, 0.175], [0.95, 0.215]]
+/// Lo que queda de una piedra en cada etapa: a lo ancho y a lo alto.
+const WORN: [[f64; 2]; 4] = [[1.0, 1.0], [0.95, 0.92], [0.90, 0.83], [0.85, 0.73]]
+
+@derive(Copy)
+priv struct Shake { id: u32, way_x: f64, way_z: f64, power: f64, age: f64 = 0.0, tree: bool }
+
+/// El tronco dibujado de cada árbol entre 0,5 y 1,9 m, con escala 1: por dónde va su eje (`x + dx · alto`, `z + dz · alto`) y su
+/// radio. El choque es un cilindro derecho; el abedul, a la altura de los ojos, se le aparta 26 cm. Medido en las mallas
+/// (`struck_tests.blood` lo vuelve a mirar).
+@derive(Copy)
+pub struct Trunk { pub x: f64 = 0.0, pub dx: f64 = 0.0, pub z: f64 = 0.0, pub dz: f64 = 0.0, pub radius: f64 }
+pub fn trunk_of(look: u8) -> Trunk {
+    match look {
+        amon.worldgen.PropKind.PINE_A => Trunk { radius: 0.215 }
+        amon.worldgen.PropKind.PINE_B => Trunk { z: -0.02, dz: 0.11, radius: 0.19 }
+        amon.worldgen.PropKind.PINE_C => Trunk { x: -0.05, z: 0.03, radius: 0.26 }
+        BIRCH => Trunk { x: -0.08, dx: 0.212, z: 0.03, dz: -0.10, radius: 0.165 }
+        BROADLEAF => Trunk { x: -0.02, dx: 0.078, radius: 0.22 }
+        ACACIA => Trunk { x: -0.02, dx: 0.17, z: 0.05, dz: 0.10, radius: 0.18 }
+        CACTUS => Trunk { x: -0.12, dx: 0.25, z: 0.04, dz: -0.09, radius: 0.30 }
+        _ => Trunk { radius: 0.25 }
+    }
+}
+
+/// Corte en un tronco: hacia qué lado mira y a qué altura de la raíz.
+@derive(Copy)
+priv struct Cut { id: u32, root: amon.gfx.Vec3, middle: amon.gfx.Vec3, turn: f64, radius: f64, size: u64 }
+
+pub struct Struck {
+    shakes: Vec<Shake> = []
+    cuts: Vec<Cut> = []
+    /// Etapa de cada piedra gastada; las enteras no están.
+    worn: Map<u32, u64> = Map.new()
+    meshes: Vec<u32> = []
+    look: u32 = 0
+    row: Vec<f32> = []
+}
+
+/// Etapa según `hp` (255 = entero).
+pub fn stage_of(hp: u8) -> u64 { if hp > 191 { 0 } else if hp > 127 { 1 } else if hp > 63 { 2 } else { 3 } }
+
+priv fn prop_spot(v: Vegetation, id: u32) -> Option<(u64, u64)> {
+    let key = id >> RESOURCE_BITS
+    if key >= v.per_side * v.per_side { return .None }
+    let .Some(p) = plot_index(v, key % v.per_side, key / v.per_side) else { return .None }
+    let i = (id & RESOURCE_MASK).to_u64()
+    if i >= v.plots[p].gone.len() || (i + 1) * 16 > v.plots[p].ground.matrices.len() { return .None }
+    .Some((p, i))
+}
+
+/// Cuánto se aparta del cilindro de choque el tronco que se ve, a `height` metros de la raíz. Cero si no es un árbol con tronco.
+pub fn Vegetation.trunk_shift(v: Vegetation, id: u32, height: f64) -> amon.gfx.Vec3 {
+    let .Some((p, i)) = prop_spot(v, id) else { return amon.gfx.Vec3 {} }
+    let kind = v.plots[p].ground.props.kind[i]
+    if !is_tree(kind) || kind == amon.worldgen.PropKind.BUSH { return amon.gfx.Vec3 {} }
+    let t = trunk_of(v.plots[p].looks[i].kind)
+    let scale = v.plots[p].ground.props.scale[i].to_f64().max(0.01)
+    let y = (height / scale).max(0.4).min(1.9)
+    let o = i * 16
+    let across = t.x + t.dx * y
+    let deep = t.z + t.dz * y
+    let row: [f64; 11] = [0.0; 11]
+    for k in 0u64..11 { row[k] = v.plots[p].ground.matrices[o + k].to_f64() }
+    // La matriz trae el giro y la inclinación de este árbol.
+    amon.gfx.vec3(row[0] * across + row[4] * y + row[8] * deep, 0.0, row[2] * across + row[6] * y + row[10] * deep)
+}
+
+/// Un golpe en `id`, dado desde `from`; `at` = dónde dio en el cilindro de choque. `power` 1 = un hachazo. Devuelve qué se dibuja
+/// ahí (`Look.kind`) si es un árbol.
+pub fn Vegetation.strike(mut v: Vegetation, id: u32, at: amon.gfx.Vec3, from_x: f64, from_z: f64, power: f64, cuts: bool) -> Option<u8> {
+    let .Some((p, i)) = prop_spot(v, id) else { return .None }
+    if v.plots[p].gone[i] { return .None }
+    let kind = v.plots[p].ground.props.kind[i]
+    let tree = is_tree(kind)
+    let root = amon.gfx.vec3(v.plots[p].ground.props.x[i].to_f64(), v.plots[p].ground.props.y[i].to_f64(), v.plots[p].ground.props.z[i].to_f64())
+    let away = (root.x - from_x).hypot(root.z - from_z).max(0.01)
+    let shake = Shake { id, way_x: (root.x - from_x) / away, way_z: (root.z - from_z) / away, power, tree }
+    let slot = v.struck.shakes.len()
+    for k in 0..v.struck.shakes.len() { if v.struck.shakes[k].id == id { slot = k } }
+    // Los perdigones pegan todos juntos: cuentan como uno.
+    if slot < v.struck.shakes.len() && v.struck.shakes[slot].age < 0.05 { return .None }
+    if slot < v.struck.shakes.len() { v.struck.shakes[slot] = shake }
+    else if slot < MAX_SHAKES { v.struck.shakes.push(shake) }
+    else { v.struck.shakes[0] = shake }
+    if !tree { return .None }
+    let drawn = v.plots[p].looks[i].kind
+    if kind != amon.worldgen.PropKind.BUSH && cuts { v.cut(id, root, at, trunk_of(drawn).radius * v.plots[p].ground.props.scale[i].to_f64()) }
+    .Some(drawn)
+}
+
+/// El primer golpe elige el lugar del corte; los demás lo agrandan.
+priv fn Vegetation.cut(mut v: Vegetation, id: u32, root: amon.gfx.Vec3, at: amon.gfx.Vec3, radius: f64) {
+    let size = stage_of(v.struck_hp(id))
+    for k in 0..v.struck.cuts.len() {
+        if v.struck.cuts[k].id != id { continue }
+        v.struck.cuts[k].size = size
+        return
+    }
+    if v.struck.cuts.len() >= MAX_CUTS { let _ = try v.struck.cuts.swap_remove(0) }
+    let turn = (at.x - root.x).atan2(at.z - root.z)
+    let height = (at.y - root.y).max(0.55).min(1.9)
+    let middle = v.trunk_shift(id, height).add(amon.gfx.vec3(0.0, height, 0.0))
+    v.struck.cuts.push(Cut { id, root, middle, turn, radius, size })
+}
+
+priv fn Vegetation.struck_hp(v: Vegetation, id: u32) -> u8 { v.hurt.lookup(id) ?? 255 }
+
+/// Cuánto le queda a un recurso (255 = entero, 0 = agotado). La piedra que pasa de etapa se achica.
+pub fn Vegetation.wear(mut v: Vegetation, id: u32, hp: u8) {
+    if hp == 255 || hp == 0 { let _ = v.hurt.remove(id) } else { v.hurt.insert(id, hp) }
+    if hp == 255 || hp == 0 { v.struck.cuts.retain { c => c.id != id } }
+    let stage = if hp == 0 { 0 } else { stage_of(hp) }
+    for k in 0..v.struck.cuts.len() { if v.struck.cuts[k].id == id { v.struck.cuts[k].size = stage } }
+    let .Some((p, i)) = prop_spot(v, id) else { return }
+    let kind = v.plots[p].ground.props.kind[i]
+    if is_tree(kind) { return }
+    let old = v.struck.worn.lookup(id) ?? 0
+    if old == stage { return }
+    shrink(mut v.plots[p].ground.matrices, i, old, stage)
+    if stage == 0 { let _ = v.struck.worn.remove(id) } else { v.struck.worn.insert(id, stage) }
+    touch(mut v)
+    // Pasó de etapa a golpes: suelta un par de pedazos. De una vez, es algo que ya estaba.
+    if stage != old + 1 { return }
+    let scale = v.plots[p].ground.props.scale[i].to_f64()
+    let root = amon.gfx.vec3(v.plots[p].ground.props.x[i].to_f64(), v.plots[p].ground.props.y[i].to_f64(), v.plots[p].ground.props.z[i].to_f64())
+    let found: Option<Shake> = .None
+    for s in v.struck.shakes { if s.id == id { found = .Some(s) } }
+    if found is .Some(s) { shed(mut v, kind, root, scale, -s.way_x, -s.way_z) }
+}
+
+/// De una etapa a otra, sobre la matriz ya puesta: los tres primeros números de cada columna.
+priv fn shrink(mut m: Vec<f32>, i: u64, from: u64, to: u64) {
+    let wide = WORN[to][0] / WORN[from][0]
+    let tall = WORN[to][1] / WORN[from][1]
+    for c in 0u64..3 { for k in 0u64..3 { m[i * 16 + c * 4 + k] = (m[i * 16 + c * 4 + k].to_f64() * (if c == 1 { tall } else { wide })).to_f32() } }
+}
+
+/// Un sector recién llegado: lo que ya estaba gastado se dibuja gastado.
+priv fn wear_plot(mut v: Vegetation, p: u64, base: u32) {
+    if v.hurt.len() == 0 { return }
+    for i in 0..v.plots[p].gone.len() {
+        let id = base + i.to_u32()
+        let .Some(hp) = v.hurt.lookup(id) else { continue }
+        if is_tree(v.plots[p].ground.props.kind[i]) { continue }
+        let stage = stage_of(hp)
+        shrink(mut v.plots[p].ground.matrices, i, 0, stage)
+        if stage == 0 { let _ = v.struck.worn.remove(id) } else { v.struck.worn.insert(id, stage) }
+    }
+}
+
+/// Dos o tres pedazos que saltan hacia quien pega.
+priv fn shed(mut v: Vegetation, kind: u8, root: amon.gfx.Vec3, scale: f64, way_x: f64, way_z: f64) {
+    let radius = split_radius(kind) * scale
+    let count = 2 + (v.falling.roll() * 1.99).to_u64()
+    for _ in 0..count {
+        if v.falling.chunks.len() >= MAX_CHUNKS { let _ = try v.falling.chunks.swap_remove(0) }
+        let side = v.falling.roll() * 1.6 - 0.8
+        let x = way_x - way_z * side
+        let z = way_z + way_x * side
+        let part = 0.10 + v.falling.roll() * 0.09
+        let push = 0.7 + v.falling.roll() * 1.1
+        let axis = amon.gfx.vec3(v.falling.roll() - 0.5, v.falling.roll() - 0.5, v.falling.roll() - 0.49).normalize()
+        v.falling.chunks.push(Chunk {
+            prop: kind, at: amon.gfx.vec3(root.x + x * radius * 0.75, root.y + radius * (0.45 + v.falling.roll() * 0.4), root.z + z * radius * 0.75)
+            vel: amon.gfx.vec3(x * push, 0.7 + v.falling.roll() * 1.2, z * push)
+            turn: amon.gfx.Quat.from_axis_angle(axis, v.falling.roll() * std.f64.TAU), axis, spin: 3.0 + v.falling.roll() * 6.0
+            size: scale * part, radius: radius * part * 0.62, left: CHUNK_SECONDS * (0.6 + v.falling.roll() * 0.3)
+        })
+    }
+    v.falling.events.push(FallEvent { kind: FallKind.CHIP, at: root.add(amon.gfx.vec3(way_x * radius * 0.8, radius * 0.6, way_z * radius * 0.8)), power: radius * 0.45 })
+}
+
+// ——— El temblor ———
+
+/// Cuánto se inclina un árbol: un latigazo y dos o tres vueltas que se apagan. En radianes, para el lado del golpe.
+pub fn tremble(age: f64, power: f64) -> f64 { (age * 34.0).sin() * (-age * 6.5).exp() * 0.0085 * power }
+/// Metros que se corre una piedra: una sacudida seca.
+pub fn jar(age: f64, power: f64) -> f64 { (-age * 26.0).exp() * (age * 60.0).cos() * 0.010 * power }
+
+pub fn Vegetation.step_struck(mut v: Vegetation, dt: f64) {
+    if v.struck.shakes.len() == 0 { return }
+    let i: u64 = 0
+    while i < v.struck.shakes.len() {
+        v.struck.shakes[i].age += dt
+        if v.struck.shakes[i].age > SHAKE_SECONDS { let _ = try v.struck.shakes.swap_remove(i) } else { i += 1 }
+    }
+    // Solo lo que ve la cámara: la sombra de un temblor de centímetros no se nota y rehacer sus listas cuesta.
+    v.dirty = true
+}
+
+/// La matriz de un objeto que tiembla, sobre la que se acaba de poner al final de una lista. `at` = dónde empieza.
+priv fn put_shaken(mut out: Vec<f32>, at: u64, s: Shake) {
+    let root = amon.gfx.vec3(out[at + 12].to_f64(), out[at + 13].to_f64(), out[at + 14].to_f64())
+    if !s.tree {
+        let off = jar(s.age, s.power)
+        out[at + 12] = (root.x + s.way_x * off).to_f32()
+        out[at + 14] = (root.z + s.way_z * off).to_f32()
+        return
+    }
+    // Girar alrededor de la raíz: las tres primeras columnas; el cuarto número de cada una no es de la matriz.
+    let turn = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(s.way_z, 0.0, -s.way_x), tremble(s.age, s.power))
+    for c in 0u64..3 {
+        let o = at + c * 4
+        let w = amon.gfx.vec3(out[o].to_f64(), out[o + 1].to_f64(), out[o + 2].to_f64()).rotate(turn)
+        out[o] = w.x.to_f32()
+        out[o + 1] = w.y.to_f32()
+        out[o + 2] = w.z.to_f32()
+    }
+}
+
+/// El temblor de ese objeto, si tiembla.
+priv fn shake_of(v: Vegetation, plot: u64, i: u64) -> Option<Shake> {
+    let base = (v.plots[plot].ground.sz * v.per_side + v.plots[plot].ground.sx) << RESOURCE_BITS
+    let id = base + i.to_u32()
+    for s in v.struck.shakes { if s.id == id { return .Some(s) } }
+    .None
+}
+
+// ——— El corte ———
+
+const CUT_WIDE: u64 = 128
+const CUT_TALL: u64 = 64
+
+/// Madera abierta: la cara de arriba en sombra, la de abajo clara y con vetas, el fondo oscuro y el borde astillado.
+priv fn cut_pixels() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(CUT_WIDE * CUT_TALL * 4)
+    for y in 0..CUT_TALL {
+        for x in 0..CUT_WIDE {
+            let u = (x.to_f64() + 0.5) / CUT_WIDE.to_f64() * 2.0 - 1.0
+            // Positivo hacia abajo: la fila 0 es la de arriba.
+            let w = (y.to_f64() + 0.5) / CUT_TALL.to_f64() * 2.0 - 1.0
+            // Astillas de distinto largo, cada lado con las suyas.
+            let side = if w < 0.0 { 1.7 } else { 0.0 }
+            let torn = 0.055 * (u * 17.0 + side * 3.0 + 1.6 * (u * 5.3).sin()).sin() + 0.045 * (u * 37.0 + side + 2.1 * (u * 11.0 + side).sin()).sin() + 0.05 * (u * 71.0 + 2.6 * (u * 19.0).sin()).sin() * (0.5 + 0.5 * (u * 8.7 + side).sin())
+            let edge = (1.0 - u * u).max(0.0).sqrt() * 0.86 + torn * (1.0 - u.abs() * 0.7)
+            let inside = edge - w.abs()
+            // El fondo va un poco más arriba del medio: el hacha entra de arriba.
+            let deep = (1.0 - (w + 0.10).abs() * 3.4 / (0.35 + edge)).max(0.0)
+            let grain = 0.86 + 0.09 * (w * 62.0 + (u * 9.0).sin() * 1.6).sin() + 0.06 * (u * 55.0 + w * 12.0).sin()
+            let face = if w < -0.10 { 0.58 } else { 1.0 }
+            let shade = (face * grain * (1.0 - deep * 0.72)).max(0.08)
+            // Junto al borde asoma la madera de afuera, más oscura.
+            let rim = (inside / 0.13).min(1.0).max(0.0)
+            for c in [226.0f64, 178.0, 116.0] { out.push((c * shade * (0.55 + 0.45 * rim)).min(255.0).max(0.0).to_u8()) }
+            out.push(if inside > 0.0 { 255 } else { 0 })
+        }
+    }
+    out
+}
+
+/// Un pedazo de cilindro de radio 1 y alto 1, centrado, de medio ancho `wide` radianes. El medio mira a +z.
+priv fn cut_shape(wide: f64) -> amon.gfx.Geometry {
+    let g = amon.gfx.Geometry {}
+    let across: u64 = 12
+    for row in 0u64..2 {
+        for k in 0..across + 1 {
+            let u = k.to_f64() / across.to_f64()
+            let (sin, cos) = ((u * 2.0 - 1.0) * wide).sin_cos()
+            for n in [sin, if row == 0 { 0.5 } else { -0.5 }, cos] { g.position.push(n.to_f32()) }
+            for n in [sin * 0.96, 0.28, cos * 0.96] { g.normal.push(n.to_f32()) }
+            g.uv.push(u.to_f32())
+            g.uv.push(row.to_f64().to_f32())
+        }
+    }
+    let one = (across + 1).to_u32()
+    for k in 0..across.to_u32() { for n in [k, k + one, k + 1, k + 1, k + one, k + one + 1] { g.index.push(n) } }
+    g
+}
+
+/// Con la carga del mundo: así el primer hachazo no espera a que compile.
+priv fn make_cuts(mut v: Vegetation, mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
+    if v.struck.look != 0 { return }
+    let texture = r.texture(amon.gfx.TextureSpec { width: CUT_WIDE.to_u32(), height: CUT_TALL.to_u32(), format: .Srgb8, mipmaps: true, anisotropy: 4.0 })
+    r.write_pixels(texture, 0, cut_pixels())
+    r.mipmaps(texture)
+    v.struck.look = r.material(amon.gfx.Material { name: "tajo", map: texture, roughness: 0.92, alpha_test: 0.5 })
+    for size in CUT_SIZES { v.struck.meshes.push(r.geometry(cut_shape(size[0]), amon.gfx.TRIANGLES)) }
+    r.prepare(amon.gfx.Draw { mesh: v.struck.meshes[0], material: v.struck.look })
+}
+
+priv fn draw_cuts(v: Vegetation, mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
+    let eye = r.camera.position
+    for c in v.struck.cuts {
+        if (c.root.x - eye.x).hypot(c.root.z - eye.z) > CUT_SEEN { continue }
+        let wide = c.radius * 1.035 + 0.006
+        let turn = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 1.0, 0.0), c.turn)
+        let place = amon.gfx.Mat4.compose(c.middle, turn, amon.gfx.vec3(wide, CUT_SIZES[c.size][1], wide))
+        // Se mueve con su árbol.
+        let lean = amon.gfx.Quat {}
+        for s in v.struck.shakes { if s.id == c.id { lean = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(s.way_z, 0.0, -s.way_x), tremble(s.age, s.power)) } }
+        r.push(amon.gfx.Draw { mesh: v.struck.meshes[c.size], material: v.struck.look, matrix: amon.gfx.Mat4.compose(c.root, lean, amon.gfx.vec3(1.0, 1.0, 1.0)).mul(place), order: 1 })
+    }
+}

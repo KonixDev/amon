@@ -158,7 +158,7 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
             for e in mut g.entities { e.player_used(shooter_id, ranged) }
             g.sounds.play(if ranged { shot_sound(item) } else { Sound.SWING }, .Some(origin), 1.0)
         }
-        .ImpactFx { kind, pos } => { g.impact(kind, pos, now) }
+        .ImpactFx { kind, pos } => { if !g.is_echo(kind, pos, now) { g.impact(g.struck_by_other(kind, pos), now) } }
         .HitConfirm { zone, killed, .. } => {
             let key = next_key(mut g)
             g.ui.hit = .Some(amon.ui.HitMark { key, until: now + 350.0, killed, head: zone == amon.protocol.HitZone.HEAD })
@@ -197,13 +197,17 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
         }
         .ActionResult { action, code } => { g.action_result(action, code, now) }
         .Gathered { item, count } => {
-            let total = count.to_u32()
-            for e in g.ui.gathered { if e.item == item { total = total.saturating_add(e.count) } }
-            g.ui.gathered.retain { e => e.item != item }
-            let key = next_key(mut g)
-            g.ui.gathered.push(amon.ui.Gathered { key, until: now + 3000.0, item, count: total })
-            keep_last(mut g.ui.gathered, 5)
-            g.sounds.play(Sound.PICKUP, .None, 1.0)
+            // Suma en su renglón, sin cambiar de lugar ni volver a aparecer.
+            if g.ui.gathered.find_index({ e => e.item == item }) is .Some(i) {
+                g.ui.gathered[i].count = g.ui.gathered[i].count.saturating_add(count.to_u32())
+                g.ui.gathered[i].times = g.ui.gathered[i].times.wrapping_add(1)
+                g.ui.gathered[i].until = now + 3500.0
+            } else {
+                let key = next_key(mut g)
+                g.ui.gathered.push(amon.ui.Gathered { key, until: now + 3500.0, item, count: count.to_u32() })
+                keep_last(mut g.ui.gathered, 5)
+            }
+            g.sounds.play(Sound.PICKUP, .None, 0.7)
         }
         .DayTime { day_time } => {
             g.day = day_time
@@ -231,6 +235,7 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
         .Team { leader, mates, invites } => { g.team_changed(leader, mates, invites, now) }
         .TeamPlaces { places } => { g.team_places(places) }
         .TeamMarks { marks } => { g.team_marks(marks, now) }
+        .SweetSpot { resource_id, pos, streak, left_ms } => { g.spot_changed(resource_id, pos, streak, left_ms.to_f64(), now) }
         .AnimalCall { call, pos, .. } => { g.hear_beast(call, pos) }
         _ => {}
     }
@@ -271,11 +276,16 @@ priv fn Game.fell(mut g: Game, id: u32) {
     let _ = g.scene.world.views[0].fell(id, from_x, from_z)
 }
 
-priv fn Game.impact(mut g: Game, kind: u8, pos: amon.protocol.Vec3, now: f64) {
+/// Ruido, astillas y reacción de lo golpeado.
+pub fn Game.impact(mut g: Game, hit: Struck, now: f64) {
+    let kind = hit.kind
+    let pos = hit.at
     if !is_near_world(pos) { return }
+    g.shake_prop(hit)
     let patch = ground_patch(mut g.scene.world, pos.x, pos.y, pos.z)
     for e in mut g.entities {
         e.set_patch(patch)
+        e.set_ore(hit.prop)
         e.impact(kind, pos.x, pos.y, pos.z)
     }
     if kind != amon.protocol.ImpactKind.EXPLOSION {
@@ -318,6 +328,8 @@ priv fn Game.update_self(mut g: Game, me: amon.protocol.SelfState, ack: u32, now
 
 priv fn Game.die(mut g: Game, move death: amon.ui.DeathInfo) {
     g.dead = true
+    g.cancel_blow()
+    g.strikes.spot = .None
     g.controls.release()
     g.close_panel(false)
     g.lock = .Some(false)
@@ -349,7 +361,7 @@ priv fn Game.action_result(mut g: Game, action: u8, code: u8, now: f64) {
     if ok {
         if action == amon.protocol.ActionKind.DRINK { g.sounds.play(Sound.SPLASH, .None, 0.5) }
         if action == amon.protocol.ActionKind.WEAR { g.sounds.play(Sound.PICKUP, .None, 0.8) }
-        if action == amon.protocol.ActionKind.UPGRADE || action == amon.protocol.ActionKind.REPAIR { g.sounds.play(Sound.BUILD, .None, 1.0) }
+        if action == amon.protocol.ActionKind.UPGRADE { g.sounds.play(Sound.BUILD, .None, 1.0) }
         if action == amon.protocol.ActionKind.TEAM_INVITE { g.show_notice(code, amon.ui.TeamText.INVITED.clone(), now, 2500.0) }
         return
     }

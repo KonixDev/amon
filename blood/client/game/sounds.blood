@@ -1,5 +1,5 @@
-/// Sonidos provisorios hechos por código: ruido filtrado + tono que cae alcanzan para distinguir cada cosa. Se arman una
-/// vez y el puente los reproduce ubicados alrededor de la cabeza. Espejo de `client/src/game/sounds.ts`.
+/// Sonidos hechos por código: ruido filtrado + tono que cae alcanzan para distinguir cada cosa. Los golpes y los pasos tienen
+/// además tomas grabadas (`takes.blood`). Se arman una vez y el puente los reproduce ubicados alrededor de la cabeza. Espejo de `client/src/game/sounds.ts`.
 namespace amon.client
 
 pub struct Sound {}
@@ -53,7 +53,11 @@ pub const Sound.DRIP: u8 = 41
 /// La antorcha que prende (un soplido que crece) y la que se apaga.
 pub const Sound.TORCH_ON: u8 = 42
 pub const Sound.TORCH_OFF: u8 = 43
-pub const SOUND_COUNT: u64 = 44
+/// Un acierto en el punto marcado, y pasos sobre madera y sobre piedra.
+pub const Sound.SPOT: u8 = 44
+pub const Sound.STEP_WOOD: u8 = 45
+pub const Sound.STEP_STONE: u8 = 46
+pub const SOUND_COUNT: u64 = 47
 
 pub const SOUND_RATE: u32 = 32000
 
@@ -131,6 +135,9 @@ priv fn sound_recipe(sound: u8) -> SoundRecipe {
         Sound.DRIP => SoundRecipe { gain: 0.3, near: 2.5, filter: BANDPASS, hiss_from: 2600.0, hiss_to: 1900.0, q: 3.0, hiss_sec: 0.012, wave: SINE, tone_from: 780.0, tone_to: 1650.0, tone_sec: 0.075, tone_gain: 0.8, reach: 60.0 }
         Sound.TORCH_ON => SoundRecipe { gain: 0.42, near: 3.0, filter: BANDPASS, hiss_from: 420.0, hiss_to: 1500.0, q: 0.7, hiss_sec: 0.55, tail: 0.4, reach: 40.0 }
         Sound.TORCH_OFF => SoundRecipe { gain: 0.34, near: 3.0, filter: HIGHPASS, hiss_from: 1500.0, hiss_to: 3800.0, q: 0.8, hiss_sec: 0.32, reach: 40.0 }
+        Sound.SPOT => SoundRecipe { gain: 0.42, near: 3.0, wave: SINE, tone_from: 784.0, tone_to: 780.0, tone_sec: 0.3, tone_gain: 0.7, filter: HIGHPASS, hiss_from: 4200.0, hiss_to: 4200.0, q: 1.0, hiss_sec: 0.01 }
+        Sound.STEP_WOOD => SoundRecipe { gain: 0.17, near: 1.8, filter: BANDPASS, hiss_from: 700.0, hiss_to: 260.0, q: 1.0, hiss_sec: 0.08, wave: TRIANGLE, tone_from: 150.0, tone_to: 80.0, tone_sec: 0.07, tone_gain: 0.6 }
+        Sound.STEP_STONE => SoundRecipe { gain: 0.16, near: 1.8, filter: BANDPASS, hiss_from: 1700.0, hiss_to: 700.0, q: 0.9, hiss_sec: 0.06 }
         _ => SoundRecipe { gain: 0.18, near: 2.0, wave: TRIANGLE, tone_from: 420.0, tone_to: 640.0, tone_sec: 0.09, tone_gain: 1.0 }
     }
 }
@@ -231,7 +238,7 @@ const VOICE_TAKES: u8 = 25
 pub const VOICE_CASTS: u8 = 2
 pub const VOICE_COUNT: u8 = 50
 /// Las voces van después de los sonidos hechos por código.
-pub const Sound.VOICE: u8 = 44
+pub const Sound.VOICE: u8 = 47
 /// Ninguna frase dura más que esto.
 pub const VOICE_MS: f64 = 1900.0
 /// Metros hasta donde se escucha, y hasta donde llega entera.
@@ -252,13 +259,17 @@ pub fn voice_sound(call: u8, id: u32, turn: u32) -> Option<u8> {
 pub fn voice_pitch(id: u32) -> f64 { 0.90 + (id / VOICE_CASTS.to_u32() * 2 % 5).to_f64() * 0.045 }
 
 /// Un sonido por salir. `at` respecto de la cabeza, en sus ejes (-z = adelante).
+/// `clip` = lugar entre los búferes del puente: el del sonido o el de una de sus tomas.
 @derive(Copy, Eq)
-pub struct SoundPlay { pub sound: u8, pub volume: f64, pub rate: f64, pub at: amon.protocol.Vec3 }
+pub struct SoundPlay { pub sound: u8, pub clip: u32, pub volume: f64, pub rate: f64, pub at: amon.protocol.Vec3 }
 
 pub struct Sounds {
     /// Lo que hay que pedirle al puente: lo vacía `play_sounds`.
     pub queue: Vec<SoundPlay> = []
     priv random: amon.game.Random = amon.game.Random { state: 77_777 }
+    /// Tomas de cada sonido y cuál salió la última vez.
+    takes: Vec<TakeRow> = Vec.filled(SOUND_COUNT, TakeRow {})
+    last_take: Vec<u32> = Vec.filled(SOUND_COUNT, 9999)
     priv ear: amon.protocol.Vec3 = amon.protocol.Vec3 {}
     priv yaw: f64 = 0.0
     /// Cuánto rebota lo que suena, de 0 (afuera) a 1 (en lo hondo de una cueva).
@@ -285,15 +296,21 @@ pub fn Sounds.listen(mut s: Sounds, x: f64, y: f64, z: f64, yaw: f64) {
 pub fn Sounds.within_earshot(s: Sounds, at: amon.protocol.Vec3, reach: f64) -> bool { (at.x - s.ear.x).hypot(at.y - s.ear.y).hypot(at.z - s.ear.z) <= reach }
 
 /// Sin lugar = en la cabeza de uno.
-pub fn Sounds.play(mut s: Sounds, sound: u8, at: Option<amon.protocol.Vec3>, volume: f64) {
+pub fn Sounds.play(mut s: Sounds, sound: u8, at: Option<amon.protocol.Vec3>, volume: f64) { s.play_at(sound, at, volume, 1.0) }
+/// `rate` = más agudo y corto (arriba de 1) o más grave y largo.
+pub fn Sounds.play_at(mut s: Sounds, sound: u8, at: Option<amon.protocol.Vec3>, volume: f64, rate: f64) {
+    if s.queue.len() >= 32 { return }
     let r = sound_recipe(sound)
-    s.send(sound, r.gain * volume, r.near, r.reach, 0.92 + s.random.next() * 0.16, at)
+    // Con varias tomas alcanza con variarlas un poco; la marca va afinada.
+    let loose = if sound == Sound.SPOT { 0.0 } else if s.takes[sound].count > 0 { 0.09 } else { 0.16 }
+    let clip = choose_take(mut s, sound)
+    s.send(sound, clip, r.gain * volume, r.near, r.reach, rate * (1.0 - loose / 2.0 + s.random.next() * loose), at)
 }
 
 /// Una frase de un guardia, en su lugar.
-pub fn Sounds.speak(mut s: Sounds, sound: u8, id: u32, at: amon.protocol.Vec3) { s.send(sound, VOICE_GAIN, VOICE_NEAR, VOICE_REACH, voice_pitch(id), .Some(at)) }
+pub fn Sounds.speak(mut s: Sounds, sound: u8, id: u32, at: amon.protocol.Vec3) { s.send(sound, sound.to_u32(), VOICE_GAIN, VOICE_NEAR, VOICE_REACH, voice_pitch(id), .Some(at)) }
 
-priv fn Sounds.send(mut s: Sounds, sound: u8, loud: f64, near: f64, reach: f64, rate: f64, at: Option<amon.protocol.Vec3>) {
+priv fn Sounds.send(mut s: Sounds, sound: u8, clip: u32, loud: f64, near: f64, reach: f64, rate: f64, at: Option<amon.protocol.Vec3>) {
     // Nadie escucha treinta y tantas cosas juntas: el puente tampoco las pasa.
     if s.queue.len() >= 32 { return }
     let side = amon.protocol.Vec3 {}
@@ -310,13 +327,13 @@ priv fn Sounds.send(mut s: Sounds, sound: u8, loud: f64, near: f64, reach: f64, 
             side = amon.protocol.Vec3 { x: dx * cos - dz * sin, y: dy, z: dx * sin + dz * cos }
         }
     }
-    let play = SoundPlay { sound, volume, rate, at: side }
+    let play = SoundPlay { sound, clip, volume, rate, at: side }
     s.queue.push(play)
     if s.echo < 0.05 { return }
     for (wait, volume, rate) in ECHOES {
         if s.later.len() >= 48 { return }
         // El rebote viene de todos lados: pierde el rumbo.
-        s.later.push((wait * (0.8 + s.echo * 0.5), SoundPlay { sound, volume: play.volume * volume * s.echo, rate: play.rate * rate, at: amon.protocol.Vec3 { x: side.x * -0.4, y: side.y * 0.5, z: side.z * -0.4 } }))
+        s.later.push((wait * (0.8 + s.echo * 0.5), SoundPlay { sound, clip, volume: play.volume * volume * s.echo, rate: play.rate * rate, at: amon.protocol.Vec3 { x: side.x * -0.4, y: side.y * 0.5, z: side.z * -0.4 } }))
     }
 }
 
@@ -334,7 +351,7 @@ pub fn prepare_sounds(mut ids: Vec<u32>) needs { amon.web.Host } {
 
 pub fn play_sounds(mut s: Sounds, ids: Vec<u32>) needs { amon.web.Host } {
     for p in s.queue {
-        let .Some(id) = ids.get_cloned(p.sound.to_u64()) else { continue }
+        let .Some(id) = ids.get_cloned(p.clip.to_u64()) else { continue }
         if id != 0 { amon.web.Host.sound_play(id, p.volume.to_f32(), p.rate.to_f32(), p.at.x.to_f32(), p.at.y.to_f32(), p.at.z.to_f32()) }
     }
     s.queue.clear()
