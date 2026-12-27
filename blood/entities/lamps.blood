@@ -160,3 +160,84 @@ pub fn Lamps.draw(l: Lamps, mut r: amon.gfx.Renderer, fx: EffectLook) needs { am
         }
     }
 }
+
+/// La antorcha en la mano: alcanza para ver una sala, no la de al lado.
+pub const TORCH_COLOR: u32 = 0xffb878
+pub const TORCH_POWER: f64 = 75.0
+pub const TORCH_REACH: f64 = 26.0
+/// Dónde arde, en metros sobre la empuñadura.
+pub const TORCH_HEAD: f64 = 0.44
+/// Antorchas ajenas que alumbran a la vez, y hasta qué distancia.
+const TORCHES_AT_ONCE: u64 = 3
+const TORCH_FROM: f64 = 60.0
+
+/// Cuánto se nota una antorcha con la luz que hay: a pleno sol, casi nada; de noche o bajo tierra, entera.
+pub fn torch_need(r: amon.gfx.Renderer) -> f64 {
+    let sun = r.light.key_color
+    let day = ((sun.x * 0.2126 + sun.y * 0.7152 + sun.z * 0.0722 - 0.3) / 2.0).max(0.0).min(1.0) * r.cave.eye
+    1.0 - 0.88 * day
+}
+
+/// El temblor de una llama. `phase` = de quién es.
+pub fn torch_beat(time: f64, phase: f64) -> f64 {
+    let t = time + phase * 1.7
+    1.0 + 0.09 * (t * 9.3).sin() + 0.06 * (t * 15.1 + 1.0).sin() + 0.05 * (t * 27.7 + 2.0).sin()
+}
+
+/// Una lengua de la llama: ancho, alto y cuánto sube, en metros, y su color.
+pub const FLAME: [(f64, f64, f64); 5] = [(0.112, 0.10, 0.0), (0.095, 0.11, 0.035), (0.068, 0.11, 0.075), (0.042, 0.10, 0.115), (0.022, 0.07, 0.155)]
+const FLAME_TINT: [amon.gfx.Vec3; 5] = [
+    amon.gfx.Vec3 { x: 1.0, y: 0.36, z: 0.08 }, amon.gfx.Vec3 { x: 1.0, y: 0.52, z: 0.14 }, amon.gfx.Vec3 { x: 1.0, y: 0.55, z: 0.16 }
+    amon.gfx.Vec3 { x: 1.0, y: 0.42, z: 0.10 }, amon.gfx.Vec3 { x: 0.9, y: 0.28, z: 0.05 },
+]
+/// La lengua `k` en este momento: corrimiento de costado y arriba, ancho, alto y color con su fuerza. La punta se mueve más.
+pub fn flame_tongue(k: u64, time: f64) -> (f64, f64, f64, f64, [f32; 4]) {
+    let (wide, tall, up) = FLAME[k]
+    let n = k.to_f64()
+    let sway = ((time * 6.1 + n * 0.8).sin() * 0.6 + (time * 11.7 + n * 1.3).sin() * 0.4) * 0.006 * n
+    let breath = 1.0 + 0.16 * (time * 13.0 + n * 1.9).sin()
+    let c = FLAME_TINT[k]
+    (sway, up * breath, wide, tall * breath, [c.x.to_f32(), c.y.to_f32(), c.z.to_f32(), 0.62])
+}
+
+priv fn torch_flame(mut r: amon.gfx.Renderer, fx: EffectLook, at: amon.gfx.Vec3, time: f64, phase: f64) needs { amon.web.Gl } {
+    for k in 0u64..5 {
+        let (sway, up, wide, tall, tint) = flame_tongue(k, time + phase * 1.7)
+        fx.sprite(mut r, fx.glow, at.add(amon.gfx.vec3(sway, up, sway * 0.5)), wide * 1.3, tall * 1.3, amon.gfx.vec3(tint[0].to_f64(), tint[1].to_f64(), tint[2].to_f64()), tint[3].to_f64())
+    }
+    fx.sprite(mut r, fx.glow, at, 0.8, 0.8, amon.gfx.color(TORCH_COLOR), 0.1)
+}
+
+/// La antorcha de otro: dónde está la llama, dónde pisa y un número propio, para que no tiemblen todas a la vez.
+@derive(Copy)
+pub struct HeldTorch { pub flame: amon.gfx.Vec3, pub feet: amon.gfx.Vec3, pub phase: f64 }
+
+/// Dónde va su luz: un poco más arriba que la llama, para que el piso no se queme, y siempre adentro del lugar que ocupa el
+/// cuerpo, que nunca toca la roca: del otro lado del techo alumbraría el pasto de arriba.
+pub fn HeldTorch.light(t: HeldTorch) -> amon.gfx.Vec3 {
+    let out = amon.gfx.vec3(t.flame.x - t.feet.x, 0.0, t.flame.z - t.feet.z)
+    let long = out.length()
+    let k = if long > 0.3 { 0.3 / long } else { 1.0 }
+    amon.gfx.vec3(t.feet.x + out.x * k, (t.flame.y + 0.35).min(t.feet.y + 1.65), t.feet.z + out.z * k)
+}
+
+/// Las antorchas prendidas de los demás. Con pocas luces a la vez alumbra solo la más cercana.
+pub fn draw_torches(mut r: amon.gfx.Renderer, fx: EffectLook, held: Vec<HeldTorch>, time: f64) needs { amon.web.Gl } {
+    let eye = r.camera.position
+    let used: Vec<u64> = []
+    let most: u64 = if r.settings.shadows >= 2 { TORCHES_AT_ONCE } else { 1 }
+    while used.len() < most {
+        let best: Option<u64> = .None
+        let nearest = TORCH_FROM
+        for i in 0..held.len() {
+            let away = held[i].flame.distance(eye)
+            if away >= nearest || used.contains(i) { continue }
+            nearest = away
+            best = .Some(i)
+        }
+        let .Some(i) = best else { break }
+        used.push(i)
+        r.point_light(amon.gfx.PointLight { position: held[i].light(), color: amon.gfx.color(TORCH_COLOR).scale(TORCH_POWER * 0.42 * torch_need(r) * torch_beat(time, held[i].phase)), distance: TORCH_REACH })
+    }
+    for h in held { if h.flame.distance(eye) < 160.0 { torch_flame(mut r, fx, h.flame, time, h.phase) } }
+}

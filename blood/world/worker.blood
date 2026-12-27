@@ -10,6 +10,8 @@ pub struct WorkerState {
     pub data: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Ninguno o uno, del mundo de ahora: recién con el primer trozo de mapa.
     pub painter: Vec<MapPainter> = []
+    /// Las cuevas del mundo; se tallan recién cuando un pedido las toca.
+    pub caves: amon.caves.CaveMap = amon.caves.CaveMap {}
 }
 
 const RECENT_SECTORS: u64 = 12
@@ -45,6 +47,7 @@ priv fn answer(mut s: WorkerState, head: Head, body: [u8], blob: u32) -> Option<
         let w = amon.worldgen.create_world(params)
         let spawns = [amon.worldgen.find_spawn(w, k) for k in 0..SPAWNS]
         write_created(mut s.out, amon.web.Host.now() - started, spawns, w)
+        s.caves = amon.caves.CaveMap.places(w)
         s.world = .Some(move w)
         s.recent.clear()
         s.painter.clear()
@@ -52,6 +55,7 @@ priv fn answer(mut s: WorkerState, head: Head, body: [u8], blob: u32) -> Option<
     }
     if head.kind == MSG_GLOBALS {
         let w = read_globals(body)?
+        s.caves = amon.caves.CaveMap.places(w)
         s.world = .Some(move w)
         s.recent.clear()
         s.painter.clear()
@@ -80,7 +84,10 @@ priv fn answer(mut s: WorkerState, head: Head, body: [u8], blob: u32) -> Option<
         }
         if !(q.per_metre >= 0.0 && q.per_metre <= 64.0) { return .None }
         s.data.clear()
-        if s.world is .Some(w) { amon.nature.scatter_ground(size, s.recent[i], q.per_metre, w.globals.roads, mut s.data) }
+        // Aparte un momento: el filtro las mira mientras se escribe.
+        let caves = std.mem.replace(mut s.caves, amon.caves.CaveMap {})
+        if s.world is .Some(w) { amon.nature.scatter_ground(size, s.recent[i], q.per_metre, w.globals.roads, { x, y, z => caves.is_open_near(x, y, z, 0.3) }, mut s.data) }
+        s.caves = caves
         write_grass_done(mut s.out, head.id)
         return .Some(send_data(s.data, 0))
     }
@@ -95,6 +102,22 @@ priv fn answer(mut s: WorkerState, head: Head, body: [u8], blob: u32) -> Option<
             s.painter[0].paint(w, q.cx.to_f64() * side - half, q.cz.to_f64() * side - half, step, mut s.data)
         }
         write_map_done(mut s.out, head.id)
+        return .Some(send_data(s.data, 0))
+    }
+    if head.kind == MSG_CAVE {
+        let number = read_number(body)?.to_u64()
+        if number >= s.caves.dens.len() { return .None }
+        if s.world is .Some(w) { s.caves.dig_one(w, number) }
+        // Donde no entró ninguna, una vacía: no se vuelve a pedir.
+        let made = amon.caves.Cave { kind: s.caves.dens[number].kind, site: s.caves.dens[number].site }
+        let mesh = CaveMesh {}
+        if s.caves.dens[number].cave is .Some(c) {
+            mesh = build_cave(c)
+            write_cave_done(mut s.out, head.id, c, mesh)
+        } else { write_cave_done(mut s.out, head.id, made, mesh) }
+        s.data.clear()
+        s.data.push_bytes(mesh.vertices)
+        s.data.push_bytes(mesh.indices)
         return .Some(send_data(s.data, 0))
     }
     if head.kind == MSG_DEPTH {
@@ -137,6 +160,9 @@ priv fn recent_sector(mut s: WorkerState, sx: u32, sz: u32) -> u64 {
     let at = s.recent.len()
     if s.world is .Some(w) {
         let made = amon.worldgen.generate_sector(w, sx, sz)
+        let half = w.params.size.to_f64() / 2.0
+        s.caves.dig_near(w, sx.to_f64() * 64.0 - half - 8.0, sz.to_f64() * 64.0 - half - 8.0, sx.to_f64() * 64.0 - half + 72.0, sz.to_f64() * 64.0 - half + 72.0)
+        s.caves.edit_sector(half, mut made)
         if at < RECENT_SECTORS {
             s.recent.push(move made)
         } else {

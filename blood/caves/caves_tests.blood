@@ -1,0 +1,141 @@
+namespace amon.caves
+
+priv fn world(seed: u32) -> amon.worldgen.World { amon.worldgen.create_world(amon.worldgen.WorldParams { seed, size: 4096 }) }
+
+test "en cada ladera entra una cueva, con todo lo suyo" {
+    let dug: u64 = 0
+    for seed in [1u32, 7, 1234, 77, 94113867] {
+        let w = world(seed)
+        for kind in [SMALL, LARGE] {
+            let list = trial_sites(w, kind, 6)
+            for i in 0..list.len() {
+                let found = dig(w, list[i], i.to_u32())
+                assert found.is_some()
+                let .Some(c) = found else { continue }
+                dug += 1
+                let large = kind == LARGE
+                assert c.mouths.len() == (if large { 2 } else { 1 })
+                assert c.rooms.len() >= (if large { 5 } else { 1 })
+                assert c.crates.len() >= 2 && c.veins.len() >= 8
+                assert !large || (c.pools.len() == 1 && c.camps.len() == 1 && c.guards.len() >= 3)
+                // Lo hondo está a oscuras.
+                let darkest = 1.0
+                for r in c.rooms { darkest = least(darkest, c.light_at(r.x, r.z)) }
+                assert darkest < 0.02
+            }
+        }
+    }
+    assert dug >= 50
+}
+
+test "dos semillas dan cuevas distintas, y la misma, la misma" {
+    let w = world(7)
+    let list = trial_sites(w, LARGE, 3)
+    let one = dig(w, list[0], 0)
+    let again = dig(w, list[0], 0)
+    let other = dig(w, list[0], 1)
+    let .Some(a) = one else { return }
+    let .Some(b) = again else { return }
+    let .Some(c) = other else { return }
+    assert a.floor == b.floor && a.roof == b.roof && a.light == b.light && a.veins == b.veins
+    assert a.floor != c.floor
+}
+
+test "una cueva va y vuelve en bytes sin perder nada" {
+    let w = world(7)
+    let list = trial_sites(w, LARGE, 1)
+    let .Some(c) = dig(w, list[0], 0) else { return }
+    let out = std.bytes.Bytes.new()
+    write_cave(c, mut out)
+    let r = std.bytes.Reader.new(out.view_of())
+    let back = read_cave(mut r)
+    assert back.is_some() && r.is_empty()
+    let .Some(b) = back else { return }
+    assert b.kind == c.kind && b.site == c.site && b.x0 == c.x0 && b.z0 == c.z0 && b.side == c.side
+    assert b.floor == c.floor && b.roof == c.roof && b.light == c.light
+    assert b.rooms == c.rooms && b.mouths == c.mouths && b.pools == c.pools && b.camps == c.camps && b.spikes == c.spikes
+    assert b.trails.len() == c.trails.len() && b.trails[0].points == c.trails[0].points
+    // Cortada en cualquier parte no frena el programa.
+    for cut in [0u64, 1, 20, 21, 500, out.len() - 1] {
+        let part = std.bytes.Reader.new(out.view_of()[0..cut])
+        assert read_cave(mut part).is_none()
+    }
+}
+
+test "cada galería une dos salas o una sala con la boca" {
+    let w = world(7)
+    for kind in [SMALL, LARGE] {
+        for s in trial_sites(w, kind, 6) {
+            let .Some(c) = dig(w, s, 3) else { continue }
+            for t in c.trails {
+                assert t.points.len() >= 6 && t.to.to_u64() < c.rooms.len()
+                let to = c.rooms[t.to]
+                assert (t.points[t.points.len() - 2] - to.x).abs() < 0.01
+                if t.from == OUTSIDE { continue }
+                assert (t.points[0] - c.rooms[t.from].x).abs() < 0.01
+            }
+        }
+    }
+}
+
+test "los recursos de un sector no cambian de número: lo que estorba se entierra y lo nuevo va al final" {
+    let w = world(7)
+    let sites = trial_sites(w, SMALL, 5)
+    for s in trial_sites(w, LARGE, 2) { sites.push(s) }
+    let gone: u64 = 0
+    // De a una: así las vetas de una no se cuentan en la de al lado.
+    for s in sites { gone += verify_props(w, trial_map(w, [s])) }
+    // Entre siete bocas y pico, alguna tenía algo delante.
+    assert gone > 0
+}
+
+/// Compara los sectores de una cueva antes y después; devuelve cuántos objetos se enterraron.
+priv fn verify_props(w: amon.worldgen.World, m: CaveMap) -> u64 {
+    assert m.dens[0].cave.is_some()
+    let .Some(c) = m.dens[0].cave else { return 0 }
+    let half = 2048.0
+    let gone: u64 = 0
+    let added: u64 = 0
+    let sx = ((c.x0 + half) / 64.0).floor().to_u32()
+    let sz = ((c.z0 + half) / 64.0).floor().to_u32()
+    for dz in 0u32..3 {
+        for dx in 0u32..3 {
+            let before = amon.worldgen.generate_sector(w, sx + dx, sz + dz)
+            let after = amon.worldgen.generate_sector(w, sx + dx, sz + dz)
+            m.edit_sector(half, mut after)
+            assert after.props.kind.len() >= before.props.kind.len()
+            added += after.props.kind.len() - before.props.kind.len()
+            for i in 0..before.props.kind.len() {
+                assert after.props.x[i] == before.props.x[i] && after.props.z[i] == before.props.z[i]
+                let x = before.props.x[i].to_f64()
+                let y = before.props.y[i].to_f64()
+                let z = before.props.z[i].to_f64()
+                if after.props.scale[i] == before.props.scale[i] {
+                    assert after.props.kind[i] == before.props.kind[i] && after.props.y[i] == before.props.y[i]
+                    // Lo que quedó tiene suelo debajo.
+                    assert !m.is_open_near(x, y, z, 0.0)
+                } else {
+                    gone += 1
+                    assert after.props.kind[i] == amon.worldgen.PropKind.ROCK_SMALL && after.props.y[i].to_f64() < y - 1.9
+                    if c.at(x, z) is .Some(g) && g.floor < g.roof { assert after.props.y[i].to_f64() < g.floor - 1.0 }
+                }
+            }
+        }
+    }
+    assert added == c.veins.len()
+    gone
+}
+
+test "cerca de la boca y en la franja que llega a ella no se construye; atrás y a los costados, sí" {
+    let c = Cave { kind: SMALL, site: 0, mouths: [Mouth { x: 100.0, y: 5.0, z: 50.0, in_x: 1.0, in_z: 0.0 }] }
+    let m = CaveMap { dens: [Den { site: 0, kind: SMALL, x: 120.0, z: 50.0, radius: 36.0, cave: .Some(c) }] }
+    assert m.mouth_distance(100.0, 50.0) == 0.0
+    assert (m.mouth_distance(110.0, 50.0) - 10.0).abs() < 1e-9
+    // Delante, a 20 m: todavía es la entrada.
+    assert m.mouth_distance(80.0, 50.0) < 16.0
+    assert m.mouth_distance(80.0, 44.5) < 16.0
+    assert m.mouth_distance(80.0, 42.0) > 16.0
+    assert m.mouth_distance(60.0, 50.0) > 16.0
+    assert m.mouth_distance(120.0, 50.0) > 16.0
+    assert CaveMap {}.mouth_distance(0.0, 0.0) == std.f64.INFINITY
+}

@@ -1,0 +1,217 @@
+/// La malla de una cueva: el piso, el techo y las puntas de piedra, en trozos de 16 m. Sale de la misma grilla que el choque,
+/// recortada justo donde el piso toca al techo y donde el hueco sale del terreno. La arma un Worker.
+namespace amon.world
+
+/// Posición (3 × f32) y normal (4 × i8).
+pub const CAVE_VERTEX: u64 = 16
+/// Celdas de medio metro por lado de un trozo.
+priv const CHUNK_CELLS: u64 = 32
+/// Cuánto se pasa la roca del borde del hueco: tapa la rendija con el terreno.
+priv const LIP: f64 = 0.06
+
+@derive(Copy, Eq)
+pub struct CaveChunk {
+    /// Primer índice y cuántos.
+    pub first: u32
+    pub count: u32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub radius: f64
+    /// Le llega luz del día: es lo único que se puede ver desde afuera.
+    pub day: bool
+}
+
+pub struct CaveMesh { pub vertices: std.bytes.Bytes = std.bytes.Bytes.new(), pub indices: std.bytes.Bytes = std.bytes.Bytes.new(), pub chunks: Vec<CaveChunk> = [], count: u32 = 0 }
+
+/// Un vértice por recortar: `gap` = aire entre piso y techo, y `under` = cuánto queda bajo el terreno.
+@derive(Copy)
+priv struct Corner { x: f64, y: f64, z: f64, nx: f64, ny: f64, nz: f64, gap: f64, under: f64 }
+
+priv const NOTHING: Corner = Corner { x: 0.0, y: 0.0, z: 0.0, nx: 0.0, ny: 1.0, nz: 0.0, gap: 0.0, under: 0.0 }
+
+@inline
+priv fn between(a: Corner, b: Corner, t: f64) -> Corner {
+    Corner {
+        x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t
+        nx: a.nx + (b.nx - a.nx) * t, ny: a.ny + (b.ny - a.ny) * t, nz: a.nz + (b.nz - a.nz) * t
+        gap: a.gap + (b.gap - a.gap) * t, under: a.under + (b.under - a.under) * t
+    }
+}
+
+priv fn CaveMesh.vertex(mut m: CaveMesh, v: Corner) -> u32 {
+    m.vertices.push_u32_le(v.x.to_f32().to_bits())
+    m.vertices.push_u32_le(v.y.to_f32().to_bits())
+    m.vertices.push_u32_le(v.z.to_f32().to_bits())
+    let k = 127.0 / (v.nx * v.nx + v.ny * v.ny + v.nz * v.nz).sqrt().max(1e-9)
+    m.vertices.push_u32_le(signed_byte(v.nx * k) | (signed_byte(v.ny * k) << 8) | (signed_byte(v.nz * k) << 16))
+    m.count += 1
+    m.count - 1
+}
+
+/// El vértice `ix, iz` del piso o del techo. `x0`, `z0`, `base` = origen de la malla.
+priv fn corner_at(c: amon.caves.Cave, roof: bool, ix: u64, iz: u64) -> Corner {
+    let i = iz * c.side + ix
+    let values: [f32] = if roof { c.roof } else { c.floor }
+    let y = values[i].to_f64()
+    let e = amon.caves.STEP
+    let gx = (values[i + 1].to_f64() - values[i - 1].to_f64()) / (2.0 * e)
+    let gz = (values[i + c.side].to_f64() - values[i - c.side].to_f64()) / (2.0 * e)
+    // Junto a la roca sin tallar la cuenta se dispara.
+    gx = gx.max(-6.0).min(6.0)
+    gz = gz.max(-6.0).min(6.0)
+    let gap = c.roof[i].to_f64() - c.floor[i].to_f64()
+    // Donde se juntan, los dos miran de costado: la pared se ve de una pieza, sin costura.
+    let k = (gap / 1.5).max(0.0).min(1.0)
+    let up = (if roof { -1.0 } else { 1.0 }) * (0.04 + 0.96 * k * k * (3.0 - 2.0 * k))
+    let way = if roof { -1.0 } else { 1.0 }
+    Corner { x: ix.to_f64() * e, y, z: iz.to_f64() * e, nx: -gx * way, ny: up, nz: -gz * way, gap, under: c.top[i].to_f64() - y + LIP }
+}
+
+/// Recorta un polígono por donde `value` cruza el cero.
+priv fn clip(from: [Corner; 8], count: u64, by_gap: bool, mut out: [Corner; 8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..count {
+        let a = from[i]
+        let b = from[(i + 1) % count]
+        let va = if by_gap { a.gap } else { a.under }
+        let vb = if by_gap { b.gap } else { b.under }
+        if va > 0.0 && n < 8 {
+            out[n] = a
+            n += 1
+        }
+        if (va > 0.0) != (vb > 0.0) && n < 8 {
+            out[n] = between(a, b, va / (va - vb))
+            n += 1
+        }
+    }
+    n
+}
+
+priv struct ChunkBox { first: u64, low: amon.gfx.Vec3 = amon.gfx.vec3(1e9, 1e9, 1e9), high: amon.gfx.Vec3 = amon.gfx.vec3(-1e9, -1e9, -1e9), day: bool = false }
+
+priv fn grow(mut b: ChunkBox, v: Corner) {
+    b.low = amon.gfx.vec3(b.low.x.min(v.x), b.low.y.min(v.y), b.low.z.min(v.z))
+    b.high = amon.gfx.vec3(b.high.x.max(v.x), b.high.y.max(v.y), b.high.z.max(v.z))
+}
+
+/// Lo de una superficie que cae en las celdas de un trozo.
+priv fn add_surface(mut m: CaveMesh, c: amon.caves.Cave, roof: bool, bx: u64, bz: u64, mut made: Vec<u32>, mut box: ChunkBox) {
+    let last = c.side - 2
+    let first: [Corner; 8] = [NOTHING; 8]
+    let second: [Corner; 8] = [NOTHING; 8]
+    for iz in std.num.max(bz, 1)..std.num.min(bz + CHUNK_CELLS, last) {
+        for ix in std.num.max(bx, 1)..std.num.min(bx + CHUNK_CELLS, last) {
+            let i = iz * c.side + ix
+            // Rápido: nada de aire en las cuatro esquinas.
+            if c.floor[i] >= c.roof[i] && c.floor[i + 1] >= c.roof[i + 1] && c.floor[i + c.side] >= c.roof[i + c.side] && c.floor[i + c.side + 1] >= c.roof[i + c.side + 1] { continue }
+            if c.light[i] > 0 { box.day = true }
+            for half in 0u64..2 {
+                // Como `tile_indices`: la diagonal va de (x+½, z) a (x, z+½).
+                let corners: [(u64, u64); 3] = if half == 0 { [(ix, iz), (ix, iz + 1), (ix + 1, iz)] } else { [(ix + 1, iz), (ix, iz + 1), (ix + 1, iz + 1)] }
+                let whole = true
+                for k in 0u64..3 {
+                    first[k] = corner_at(c, roof, corners[k].0, corners[k].1)
+                    if first[k].gap <= 0.0 || first[k].under <= 0.0 { whole = false }
+                }
+                if whole {
+                    let ids: [u32; 3] = [0; 3]
+                    for k in 0u64..3 {
+                        let at = corners[k].1 * c.side + corners[k].0
+                        if made[at] == 0 {
+                            made[at] = m.vertex(first[k]) + 1
+                            grow(mut box, first[k])
+                        }
+                        ids[k] = made[at] - 1
+                    }
+                    for k in (if roof { [0u64, 2, 1] } else { [0u64, 1, 2] }) { m.indices.push_u32_le(ids[k]) }
+                    continue
+                }
+                let n = clip(first, 3, true, mut second)
+                if n < 3 { continue }
+                let count = clip(second, n, false, mut first)
+                if count < 3 { continue }
+                let start = m.count
+                for k in 0..count {
+                    let _ = m.vertex(first[k])
+                    grow(mut box, first[k])
+                }
+                for k in 1..count - 1 {
+                    let one = start + k.to_u32()
+                    m.indices.push_u32_le(start)
+                    m.indices.push_u32_le(if roof { one + 1 } else { one })
+                    m.indices.push_u32_le(if roof { one } else { one + 1 })
+                }
+            }
+        }
+    }
+}
+
+/// Una punta de piedra: tres anillos torcidos y la punta.
+priv fn add_spike(mut m: CaveMesh, c: amon.caves.Cave, s: amon.caves.Spike, seed: u64, mut box: ChunkBox) {
+    let sides: u64 = 7
+    let start = m.count
+    let up = if s.hanging { -1.0 } else { 1.0 }
+    let rings: [(f64, f64); 4] = [(0.0, 1.25), (0.22, 0.82), (0.58, 0.45), (0.86, 0.17)]
+    for r in 0u64..4 {
+        let (high, wide) = rings[r]
+        for k in 0..sides {
+            let jitter = 0.86 + 0.28 * (((seed * 31 + r * 17 + k * 7) * 2654435761) % 1000).to_f64() / 1000.0
+            let (sin, cos) = (k.to_f64() / sides.to_f64() * std.f64.TAU + r.to_f64() * 0.35).sin_cos()
+            let v = Corner {
+                x: s.x - c.x0 + cos * s.radius * wide * jitter, y: s.y + up * s.height * high, z: s.z - c.z0 + sin * s.radius * wide * jitter
+                nx: cos, ny: up * 0.3, nz: sin, gap: 1.0, under: 1.0
+            }
+            let _ = m.vertex(v)
+            grow(mut box, v)
+        }
+    }
+    let tip = Corner { x: s.x - c.x0, y: s.y + up * s.height, z: s.z - c.z0, nx: 0.0, ny: up, nz: 0.0, gap: 1.0, under: 1.0 }
+    grow(mut box, tip)
+    let _ = m.vertex(tip)
+    let ring = sides.to_u32()
+    for k in 0..ring {
+        let next = (k + 1) % ring
+        for r in 0u32..3 {
+            let a = start + r * ring + k
+            let b = start + r * ring + next
+            for v in (if s.hanging { [a, b, a + ring, b, b + ring, a + ring] } else { [a, a + ring, b, b, a + ring, b + ring] }) { m.indices.push_u32_le(v) }
+        }
+        let a = start + 3 * ring + k
+        let b = start + 3 * ring + next
+        for v in (if s.hanging { [a, b, start + 4 * ring] } else { [a, start + 4 * ring, b] }) { m.indices.push_u32_le(v) }
+    }
+}
+
+/// Todo lo sólido de la cueva, respecto de su esquina (`x0`, `z0`) en el mapa y del mar en altura.
+pub fn build_cave(c: amon.caves.Cave) -> CaveMesh {
+    let m = CaveMesh {}
+    if c.side < 4 { return m }
+    let floor_ids: Vec<u32> = Vec.filled(c.side * c.side, 0)
+    let roof_ids: Vec<u32> = Vec.filled(c.side * c.side, 0)
+    let bz: u64 = 0
+    while bz < c.side {
+        let bx: u64 = 0
+        while bx < c.side {
+            let box = ChunkBox { first: m.indices.len() / 4 }
+            add_surface(mut m, c, false, bx, bz, mut floor_ids, mut box)
+            add_surface(mut m, c, true, bx, bz, mut roof_ids, mut box)
+            for i in 0..c.spikes.len() {
+                let s = c.spikes[i]
+                let gx = ((s.x - c.x0) / amon.caves.STEP).floor().to_u64()
+                let gz = ((s.z - c.z0) / amon.caves.STEP).floor().to_u64()
+                if gx >= bx && gx < bx + CHUNK_CELLS && gz >= bz && gz < bz + CHUNK_CELLS { add_spike(mut m, c, s, i, mut box) }
+            }
+            let count = m.indices.len() / 4 - box.first
+            if count > 0 {
+                // Los vértices compartidos con el trozo de al lado pueden no estar en la caja: un metro de más.
+                let half = box.high.sub(box.low).length() * 0.5 + 1.0
+                let middle = box.high.add(box.low).scale(0.5)
+                m.chunks.push(CaveChunk { first: box.first.to_u32(), count: count.to_u32(), x: middle.x, y: middle.y, z: middle.z, radius: half, day: box.day })
+            }
+            bx += CHUNK_CELLS
+        }
+        bz += CHUNK_CELLS
+    }
+    m
+}

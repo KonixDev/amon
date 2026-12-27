@@ -1,0 +1,155 @@
+/// Sitios de prueba: laderas donde podría ir una cueva, buscadas a mano. Público: lo usan las pruebas de otros paquetes.
+namespace amon.caves
+
+/// Hasta `count` lugares lejos de caminos, ríos, sitios y costa, con ladera.
+pub fn trial_sites(w: amon.worldgen.World, kind: u8, count: u64) -> Vec<amon.worldgen.Site> {
+    let radius: f64 = if kind == LARGE { 72.0 } else { 36.0 }
+    let half = w.params.size.to_f64() / 2.0 - 200.0
+    let out: Vec<amon.worldgen.Site> = []
+    for n in 0u32..4000 {
+        if out.len() >= count { break }
+        let x = (mix32(w.params.seed, n, 900 + kind.to_u32()).to_f64() / TWO_32 * 2.0 - 1.0) * half
+        let z = (mix32(w.params.seed, n, 950 + kind.to_u32()).to_f64() / TWO_32 * 2.0 - 1.0) * half
+        x = x.floor()
+        z = z.floor()
+        let y = amon.worldgen.height_at(w, x, z)
+        if y < 14.0 || y > 120.0 { continue }
+        let low = y
+        let high = y
+        let ok = true
+        for k in 0u64..16 {
+            for ring in [0.4f64, 0.8, 1.15] {
+                let px = x + DIR_X[k] * radius * ring
+                let pz = z + DIR_Z[k] * radius * ring
+                let h = amon.worldgen.height_at(w, px, pz)
+                low = least(low, h)
+                high = most(high, h)
+                if h < 4.0 || amon.worldgen.water_level_at(w, px, pz).is_some() { ok = false }
+            }
+        }
+        if !ok || high - low < 8.0 { continue }
+        for s in amon.worldgen.sites_of(w) {
+            let gap = radius + s.radius * 1.8 + 40.0
+            if (s.x - x) * (s.x - x) + (s.z - z) * (s.z - z) < gap * gap { ok = false }
+        }
+        for s in out {
+            let gap = radius * 2.0 + 60.0
+            if (s.x - x) * (s.x - x) + (s.z - z) * (s.z - z) < gap * gap { ok = false }
+        }
+        let roads: [f32] = w.globals.roads
+        for i in 0..roads.len() / 8 {
+            let rx = roads[i * 8].to_f64() - x
+            let rz = roads[i * 8 + 1].to_f64() - z
+            if rx * rx + rz * rz < (radius + 25.0) * (radius + 25.0) { ok = false }
+        }
+        if ok { out.push(amon.worldgen.Site { kind, x, y, z, radius }) }
+    }
+    out
+}
+
+/// Un mapa de cuevas en esos sitios.
+pub fn trial_map(w: amon.worldgen.World, sites: Vec<amon.worldgen.Site>) -> CaveMap {
+    let m = CaveMap {}
+    for i in 0..sites.len() {
+        let s = sites[i]
+        m.dens.push(Den { site: i.to_u32(), kind: s.kind, x: s.x, z: s.z, radius: s.radius, tried: true, cave: dig(w, s, i.to_u32()) })
+    }
+    m
+}
+
+/// El mundo entero, con sus sectores y sus cuevas, para caminarlo sin servidor.
+pub struct TrialWorld {
+    pub world: amon.worldgen.World
+    pub caves: CaveMap
+    heights: Map<u32, Vec<f32>> = Map.new()
+    props: Map<u32, Vec<amon.sim.Collider>> = Map.new()
+}
+
+pub fn TrialWorld.new(move world: amon.worldgen.World, move caves: CaveMap) -> TrialWorld { TrialWorld { world, caves } }
+
+priv fn sector_of(w: TrialWorld, x: f64, z: f64) -> (u32, u32) {
+    let half = w.world.params.size.to_f64() / 2.0
+    let last = half * 2.0 / SECTOR - 1.0
+    (clamped(((x + half) / SECTOR).floor(), 0.0, last).to_u32(), clamped(((z + half) / SECTOR).floor(), 0.0, last).to_u32())
+}
+
+priv fn load_sector(mut w: TrialWorld, sx: u32, sz: u32) -> u32 {
+    let key = sz * 4096 + sx
+    if w.heights.contains(key) { return key }
+    let s = amon.worldgen.generate_sector(w.world, sx, sz)
+    w.caves.edit_sector(w.world.params.size.to_f64() / 2.0, mut s)
+    let list: Vec<amon.sim.Collider> = []
+    for i in 0..s.props.kind.len() { if amon.sim.prop_collider_at(s.props, i, key * 1024 + i.to_u32()) is .Some(c) { list.push(c) } }
+    w.heights.insert(key, s.heights.clone())
+    w.props.insert(key, list)
+    key
+}
+
+impl amon.sim.CollisionWorld for TrialWorld {
+    fn size(w: TrialWorld) -> f64 { w.world.params.size.to_f64() }
+    fn ground(mut w: TrialWorld, x: f64, z: f64) -> Option<f64> {
+        let (sx, sz) = sector_of(w, x, z)
+        let key = load_sector(mut w, sx, sz)
+        let half = w.world.params.size.to_f64() / 2.0
+        let .Some(h) = w.heights.get_view(key) else { return .None }
+        .Some(amon.worldgen.ground_from_heights(h.view_of(), x + half - sx.to_f64() * SECTOR, z + half - sz.to_f64() * SECTOR))
+    }
+    fn water(mut w: TrialWorld, x: f64, z: f64) -> Option<f64> { amon.worldgen.water_level_at(w.world, x, z) }
+    fn colliders(mut w: TrialWorld, min_x: f64, min_z: f64, max_x: f64, max_z: f64, mut out: Vec<amon.sim.Collider>) {
+        w.caves.colliders(min_x, min_z, max_x, max_z, mut out)
+        let (x0, z0) = sector_of(w, min_x - 4.0, min_z - 4.0)
+        let (x1, z1) = sector_of(w, max_x + 4.0, max_z + 4.0)
+        for sz in z0..=z1 {
+            for sx in x0..=x1 {
+                let key = load_sector(mut w, sx, sz)
+                let .Some(list) = w.props.get_view(key) else { continue }
+                for c in list.view_of() { if c.x + c.radius >= min_x && c.x - c.radius <= max_x && c.z + c.radius >= min_z && c.z - c.radius <= max_z { out.push(c) } }
+            }
+        }
+    }
+    fn under(mut w: TrialWorld, x: f64, z: f64) -> Option<amon.sim.CaveGap> { w.caves.at(x, z) }
+    fn has_cave(w: TrialWorld, min_x: f64, min_z: f64, max_x: f64, max_z: f64) -> bool { w.caves.touches(min_x, min_z, max_x, max_z) }
+    fn mouth_distance(w: TrialWorld, x: f64, z: f64) -> f64 { w.caves.mouth_distance(x, z) }
+}
+
+/// Por dónde se camina de una sala a otra: los ejes de las galerías, x y z de a pares. Los saltos solo se bajan. Vacío = no hay.
+pub fn way_between(c: Cave, from: u32, to: u32) -> Vec<f64> {
+    let count = c.rooms.len()
+    let came: Vec<Option<(u32, u64)>> = Vec.filled(count, .None)
+    let queue: Vec<u32> = [from]
+    let at: u64 = 0
+    while at < queue.len() && queue[at] != to {
+        let here = queue[at]
+        at += 1
+        for i in 0..c.trails.len() {
+            let t = c.trails[i]
+            if t.from == OUTSIDE || (t.from != here && t.to != here) || (t.drop && t.to == here) { continue }
+            let next = if t.from == here { t.to } else { t.from }
+            if next == from || came[next].is_some() { continue }
+            came[next] = .Some((here, i))
+            queue.push(next)
+        }
+    }
+    let legs: Vec<(u32, u64)> = []
+    let here = to
+    while here != from {
+        let .Some(step) = came[here] else { return [] }
+        legs.push(step)
+        here = step.0
+    }
+    let out: Vec<f64> = []
+    for k in 0..legs.len() {
+        let (start, i) = legs[legs.len() - 1 - k]
+        push_trail(c.trails[i], c.trails[i].from != start, mut out)
+    }
+    out
+}
+
+pub fn push_trail(t: Trail, backwards: bool, mut out: Vec<f64>) {
+    let n = t.points.len() / 2
+    for i in 0..n {
+        let k = if backwards { n - 1 - i } else { i }
+        out.push(t.points[k * 2])
+        out.push(t.points[k * 2 + 1])
+    }
+}

@@ -1,0 +1,123 @@
+/// Una cueva ya tallada. Las unidades son metros del mundo; `y`, sobre el mar.
+namespace amon.caves
+
+/// Vértices por metro: los triángulos de la cueva parten en cuatro justos los del terreno.
+pub const PER_METRE: u64 = 2
+pub const STEP: f64 = 0.5
+/// Piso de lo que es roca maciza sin nada cerca; el techo es el opuesto.
+pub const SOLID: f64 = 600.0
+
+pub struct Role {}
+pub const Role.HALL: u8 = 0
+pub const Role.POOL: u8 = 1
+pub const Role.CAMP: u8 = 2
+/// El fondo: lo mejor y lo peor.
+pub const Role.DEEP: u8 = 3
+pub const Role.LEDGE: u8 = 4
+pub const Role.NOOK: u8 = 5
+
+@derive(Copy, Eq)
+pub struct Room { pub x: f64, pub z: f64, pub radius: f64, pub floor: f64, pub roof: f64, pub role: u8 }
+
+/// Una boca: dónde se pisa el terreno, y hacia adentro.
+@derive(Copy, Eq)
+pub struct Mouth { pub x: f64, pub y: f64, pub z: f64, pub in_x: f64, pub in_z: f64 }
+
+@derive(Copy, Eq)
+pub struct Pool { pub x: f64, pub z: f64, pub radius: f64, pub level: f64 }
+
+/// Una veta o una piedra: va con los objetos del sector y se pica igual que las de afuera.
+@derive(Copy, Eq)
+pub struct Vein { pub kind: u8, pub x: f64, pub y: f64, pub z: f64, pub scale: f64, pub turn: u8 }
+
+/// Un lugar para una caja, un guardia o el campamento. `turn` = hacia dónde mira, en dieciseisavos de vuelta.
+@derive(Copy, Eq)
+pub struct Spot { pub x: f64, pub y: f64, pub z: f64, pub turn: u8, pub role: u8 }
+
+/// Una punta de piedra: del piso para arriba, o colgada del techo.
+@derive(Copy, Eq)
+pub struct Spike { pub x: f64, pub y: f64, pub z: f64, pub radius: f64, pub height: f64, pub hanging: bool }
+
+/// El eje de una galería, de sala a sala: x, z de a pares. `from` = `OUTSIDE` si empieza en una boca. `drop` = con un
+/// salto en el medio: se baja y no se sube.
+pub struct Trail { pub from: u32, pub to: u32, pub drop: bool = false, pub points: Vec<f64> = [] }
+pub const OUTSIDE: u32 = 9999
+
+pub struct Cave {
+    pub kind: u8
+    /// Lugar en `amon.worldgen.sites_of`.
+    pub site: u32
+    /// Esquina de la grilla: enteros, sobre los vértices del terreno.
+    pub x0: f64 = 0.0
+    pub z0: f64 = 0.0
+    /// Vértices por lado: `side` × `side`, uno cada medio metro, fila z y columna x.
+    pub side: u64 = 0
+    /// Donde el piso queda sobre el techo hay roca.
+    pub floor: Vec<f32> = []
+    pub roof: Vec<f32> = []
+    /// El terreno en los mismos vértices, solo donde hay cueva cerca. No viaja al navegador.
+    pub top: Vec<f32> = []
+    /// Luz del día que llega, de 0 a 255: 255 a cielo abierto y 0 en lo hondo.
+    pub light: Vec<u8> = []
+    pub rooms: Vec<Room> = []
+    pub mouths: Vec<Mouth> = []
+    pub pools: Vec<Pool> = []
+    pub veins: Vec<Vein> = []
+    pub crates: Vec<Spot> = []
+    pub guards: Vec<Spot> = []
+    pub camps: Vec<Spot> = []
+    pub spikes: Vec<Spike> = []
+    pub trails: Vec<Trail> = []
+}
+
+/// Metros por lado.
+pub fn Cave.width(c: Cave) -> f64 { (c.side - 1).to_f64() * STEP }
+
+/// `values` en un punto, plano en cada triángulo: la diagonal va de (x+½, z) a (x, z+½), como la del terreno.
+@inline
+priv fn read_grid(values: [f32], side: u64, gx: f64, gz: f64) -> f64 {
+    let last = (side - 2).to_f64()
+    let cx = clamped(gx.floor(), 0.0, last)
+    let cz = clamped(gz.floor(), 0.0, last)
+    let fx = gx - cx
+    let fz = gz - cz
+    let i = cz.to_u64() * side + cx.to_u64()
+    let h10 = values[i + 1].to_f64()
+    let h01 = values[i + side].to_f64()
+    if fx + fz <= 1.0 {
+        let h00 = values[i].to_f64()
+        return h00 + (h10 - h00) * fx + (h01 - h00) * fz
+    }
+    let h11 = values[i + side + 1].to_f64()
+    h11 + (h01 - h11) * (1.0 - fx) + (h10 - h11) * (1.0 - fz)
+}
+
+/// `.None` = fuera de la grilla.
+pub fn Cave.at(c: Cave, x: f64, z: f64) -> Option<amon.sim.CaveGap> {
+    if c.side < 2 { return .None }
+    let gx = (x - c.x0) / STEP
+    let gz = (z - c.z0) / STEP
+    let last = (c.side - 1).to_f64()
+    if !(gx >= 0.0 && gz >= 0.0 && gx <= last && gz <= last) { return .None }
+    let gap = amon.sim.CaveGap { floor: read_grid(c.floor, c.side, gx, gz), roof: read_grid(c.roof, c.side, gx, gz) }
+    for p in c.pools {
+        let dx = x - p.x
+        let dz = z - p.z
+        if dx * dx + dz * dz < p.radius * p.radius { gap.water = p.level }
+    }
+    .Some(gap)
+}
+
+/// Luz del día en un punto, de 0 a 1.
+pub fn Cave.light_at(c: Cave, x: f64, z: f64) -> f64 {
+    if c.side < 2 { return 1.0 }
+    let last = (c.side - 1).to_f64()
+    let ix = clamped(((x - c.x0) / STEP + 0.5).floor(), 0.0, last).to_u64()
+    let iz = clamped(((z - c.z0) / STEP + 0.5).floor(), 0.0, last).to_u64()
+    c.light[iz * c.side + ix].to_f64() / 255.0
+}
+
+pub fn Cave.touches(c: Cave, min_x: f64, min_z: f64, max_x: f64, max_z: f64) -> bool {
+    let wide = c.width()
+    max_x >= c.x0 && max_z >= c.z0 && min_x <= c.x0 + wide && min_z <= c.z0 + wide
+}

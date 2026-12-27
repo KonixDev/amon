@@ -41,6 +41,7 @@ const UNIT_NORMAL: u32 = 8
 const UNIT_ORM: u32 = 9
 const UNIT_EMISSIVE: u32 = 10
 const UNIT_EXTRA: u32 = 11
+const UNIT_CAVE: u32 = 19
 /// El mapa de sombra otra vez, leído como número (`plain_unit`): busca quién tapa.
 const UNIT_SHADOW_PLAIN: u32 = 20
 const UNITS: u64 = 21
@@ -220,6 +221,8 @@ pub struct Material {
     pub fog: bool = true
     /// Niebla con el color exacto del cielo detrás del punto; si no, con el del horizonte.
     pub sky_fog: bool = false
+    /// Nunca está adentro de una cueva: el suelo, el pasto, los árboles. Se ahorra la pregunta en cada píxel.
+    pub outdoors: bool = false
     /// Recibe sombra (además, cada `Draw` puede decir que no).
     pub shadows: bool = true
     pub pieces: Vec<Piece> = []
@@ -313,7 +316,29 @@ pub struct Lighting {
 }
 
 @derive(Copy)
-pub struct PointLight { pub position: Vec3, pub color: Vec3, pub distance: f64 = 0.0, pub decay: f64 = 2.0 }
+pub struct PointLight {
+    pub position: Vec3
+    pub color: Vec3
+    pub distance: f64 = 0.0
+    pub decay: f64 = 2.0
+    /// Bajo tierra: luz del día que llega a ese lugar, de 0 a 1. `.None` = afuera.
+    pub buried: Option<f64> = .None
+}
+
+/// La cueva que está cerca: qué hay bajo tierra y cuánta luz del día le llega (`CAVE_LOOKUP` en `shader.blood`).
+@derive(Copy)
+pub struct CaveShade {
+    /// Techo, piso (respecto de `base`), luz del día; de `side` × `side`. 0 = ninguna.
+    pub texture: u32 = 0
+    pub x: f64 = 0.0
+    pub z: f64 = 0.0
+    /// Metros por lado.
+    pub width: f64 = 1.0
+    pub side: f64 = 2.0
+    pub base: f64 = 0.0
+    /// Luz del día en el ojo, de 0 a 1.
+    pub eye: f64 = 1.0
+}
 
 /// Un mapa de sombra: cubre `half` metros para cada lado.
 @derive(Copy)
@@ -402,6 +427,7 @@ pub struct Renderer {
     pub settings: Settings = Settings {}
     pub settings_version: u32 = 0
     pub mist: Mist = Mist {}
+    pub cave: CaveShade = CaveShade {}
     /// Altura del suelo alrededor de la cámara: de ahí para arriba se afinan los bancos de niebla.
     pub ground: f64 = 0.0
     /// Segundos: el `time` de los shaders.
@@ -889,6 +915,7 @@ pub fn material_defines(m: Material, bits: u32, multi: bool) -> str {
     define(mut out, m.side == .Back, "FLIP_SIDED")
     define(mut out, m.soft_normal, "SOFT_NORMAL")
     define(mut out, m.fog, "USE_FOG")
+    define(mut out, m.outdoors, "OUTDOORS")
     define(mut out, m.fog && m.sky_fog, "SKY_FOG")
     define(mut out, m.tone_mapped, "TONE_MAPPING")
     define(mut out, m.blending == .Opaque && !m.alpha_to_coverage, "OPAQUE")
@@ -971,6 +998,7 @@ priv fn settle(mut r: Renderer, program: u32, wait: bool) needs { amon.web.Gl } 
     sampler(gl, "dfgLUT", UNIT_DFG)
     sampler(gl, "skyTable", UNIT_SKY)
     sampler(gl, "noiseMap", UNIT_NOISE)
+    sampler(gl, "caveMap", UNIT_CAVE)
     sampler(gl, "boneTexture", UNIT_BONES)
     sampler(gl, "batchingTexture", UNIT_BATCH)
     sampler(gl, "batchingIdTexture", UNIT_BATCH_IDS)
@@ -1139,6 +1167,11 @@ pub fn Renderer.point_light(mut r: Renderer, light: PointLight) {
     r.lights.push(light)
 }
 
+/// Las luces puntuales de este cuadro, para marcar las que quedaron bajo tierra.
+pub fn Renderer.light_count(r: Renderer) -> u64 { r.lights.len() }
+pub fn Renderer.light_place(r: Renderer, i: u64) -> Vec3 { r.lights[i].position }
+pub fn Renderer.bury_light(mut r: Renderer, i: u64, day: Option<f64>) { r.lights[i].buried = day }
+
 priv fn Renderer.grow_bones(mut r: Renderer, rows: u32) needs { amon.web.Gl } {
     r.free_texture(r.bone_texture)
     r.bone_rows = rows
@@ -1253,13 +1286,15 @@ priv fn fill_frame(mut r: Renderer, slot: u64) {
     for i in 0..r.lights.len() {
         let p = r.lights[i]
         put(mut r.frame, at + 140 + i * 4, view.point(p.position), p.distance)
-        put(mut r.frame, at + 204 + i * 4, p.color, p.decay)
+        put(mut r.frame, at + 204 + i * 4, p.color, if p.buried is .Some(day) { -1.0 - day } else { p.decay })
     }
     put(mut r.frame, at + 268, vec3(l.wetness, l.clouds, l.rain), l.wind)
     fill_look(mut r, at + 272)
     for i in 0..4 { put(mut r.frame, at + 300 + i * 4, l.sides[i], 0.0) }
     // Del ojo de ahora a la pantalla de antes: en doble precisión, porque lejos del origen los metros no entran en 32 bits.
     r.before.mul(r.view.inverse()).write(mut r.frame, at + 316)
+    put(mut r.frame, at + 332, vec3(r.cave.x, r.cave.z, 1.0 / r.cave.width), if r.cave.texture != 0 { 1.0 } else { 0.0 })
+    put(mut r.frame, at + 336, vec3(r.cave.base, r.cave.side, r.cave.eye), 0.0)
 }
 
 priv fn use_frame(mut r: Renderer, slot: u32) needs { amon.web.Gl } {
@@ -1455,6 +1490,7 @@ pub fn Renderer.end_frame(mut r: Renderer) needs { amon.web.Gl } {
     bind(mut r, UNIT_DFG, r.dfg_texture)
     bind(mut r, UNIT_SKY, r.sky_texture)
     bind(mut r, UNIT_NOISE, r.noise_texture)
+    bind(mut r, UNIT_CAVE, if r.cave.texture != 0 { r.cave.texture } else { r.noise_texture })
     bind(mut r, UNIT_BONES, r.bone_texture)
     r.frames = r.frames.wrapping_add(1)
 

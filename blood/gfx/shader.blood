@@ -103,6 +103,10 @@ layout(std140) uniform Frame {
 	vec4 skySide[ 4 ];
 	// Del ojo de ahora a la pantalla del cuadro anterior.
 	mat4 reproject;
+	// La cueva más cercana (`CaveShade`): esquina en x y z, 1 / lado y 1 si hay. Después, altura base, texeles por lado y
+	// cuánta luz del día le llega al ojo.
+	vec4 cave;
+	vec4 caveLook;
 };
 "#
 
@@ -697,10 +701,37 @@ const FOG_PARS_FRAGMENT: str = r#"
 #endif
 "#
 
+/// La cueva más cercana, en una textura vista desde arriba: techo, piso, luz del día. Sin ninguna cerca no se lee.
+/// `caveAt`: cuánta luz del día llega a un punto, y 1 si está adentro. `caveCut`: ¿el hueco se comió el terreno ahí?
+pub const CAVE_LOOKUP: str = r#"
+#ifndef CAVE_LOOKUP
+#define CAVE_LOOKUP
+	uniform sampler2D caveMap;
+	vec4 caveTexel( vec3 world ) {
+		vec2 at = ( world.xz - cave.xy ) * cave.z;
+		if ( min( at.x, at.y ) < 0.0 || max( at.x, at.y ) > 1.0 ) return vec4( - 1000.0, 1000.0, 1.0, 0.0 );
+		return textureLod( caveMap, ( at * ( caveLook.y - 1.0 ) + 0.5 ) / caveLook.y, 0.0 );
+	}
+	vec2 caveAt( vec3 world ) {
+		if ( cave.w < 0.5 ) return vec2( 1.0, 0.0 );
+		vec4 here = caveTexel( world );
+		// Por encima del techo es el terreno, no la cueva.
+		return world.y - caveLook.x > here.x + 0.35 ? vec2( 1.0, 0.0 ) : vec2( here.z, 1.0 );
+	}
+	bool caveCut( vec3 world ) {
+		if ( cave.w < 0.5 ) return false;
+		vec4 here = caveTexel( world );
+		float y = world.y - caveLook.x;
+		return y > here.y + 0.02 && y < here.x - 0.02;
+	}
+#endif
+"#
+
 /// La luz ambiente. `AMBIENT_WALLS` = cuánto pierde una pared contra el suelo con el cielo cubierto (la bóveda nublada
 /// alumbra más de arriba); `AMBIENT_SIDE` = cuánto más claro es el lado del sol, aunque no se lo vea.
 const LIGHTS_PARS_BEGIN: str = r#"
 #include <sky_lookup>
+#include <cave_lookup>
 #define AMBIENT_WALLS 0.5
 #define AMBIENT_SIDE 0.2
 uniform bool receiveShadow;
@@ -1075,19 +1106,29 @@ vec3 geometryNormal = normal;
 vec3 geometryViewDir = normalize( vViewPosition );
 material.dfg = textureLod( dfgLUT, vec2( material.roughness, saturate( dot( geometryNormal, geometryViewDir ) ) ), 0.0 ).rg;
 material.multiScatteringCompensation = 1.0 + material.specularColorBlended * ( 1.0 / ( material.dfg.x + material.dfg.y ) - 1.0 );
+// Adentro de una cueva no hay cielo: todo lo que viene de él se apaga con el camino hasta la boca.
+#ifdef OUTDOORS
+	vec2 caveHere = vec2( 1.0, 0.0 );
+#else
+	vec2 caveHere = caveAt( cameraPosition + ( vec4( - vViewPosition, 0.0 ) * viewMatrix ).xyz );
+#endif
 IncidentLight directLight;
 int pointLights = int( pointLightCount );
 for ( int i = 0; i < 16; i ++ ) {
 	if ( i >= pointLights ) break;
 	vec3 lVector = pointLightPosition[ i ].xyz - geometryPosition;
 	directLight.direction = normalize( lVector );
-	directLight.color = pointLightColor[ i ].rgb * getDistanceAttenuation( length( lVector ), pointLightPosition[ i ].w, pointLightColor[ i ].w );
+	// Una luz bajo tierra manda, en lugar del exponente, −1 − la luz del día donde está. La roca no la deja pasar.
+	bool buried = pointLightColor[ i ].w < 0.0;
+	directLight.color = pointLightColor[ i ].rgb * getDistanceAttenuation( length( lVector ), pointLightPosition[ i ].w, buried ? 2.0 : pointLightColor[ i ].w );
+	if ( buried != ( caveHere.y > 0.5 ) ) directLight.color *= buried ? - 1.0 - pointLightColor[ i ].w : caveHere.x;
 	RE_Direct( directLight, geometryNormal, geometryViewDir, material, reflectedLight );
 }
 float cascadeShadow = 1.0;
 #ifdef USE_SHADOWMAP
-	if ( receiveShadow ) cascadeShadow = getCascadeShadow();
+	if ( receiveShadow && caveHere.x > 0.02 ) cascadeShadow = getCascadeShadow();
 #endif
+cascadeShadow *= smoothstep( 0.02, 0.3, caveHere.x );
 directLight.direction = keyLightDirection;
 directLight.color = keyLightColor * cascadeShadow;
 vec3 withoutKey = reflectedLight.directDiffuse + reflectedLight.directSpecular;
@@ -1099,6 +1140,8 @@ vec3 radiance = getIndirectLightRadiance( bounceDir, geometryNormal, material.ro
 // Lo mojado y lo pulido reflejan el cielo de verdad; lo áspero, el promedio de la bóveda.
 float mirrorShare = 1.0 - smoothstep( 0.3, 0.7, material.roughness );
 if ( mirrorShare > 0.0 ) radiance = mix( radiance, skyReflection( normalize( ( vec4( bounceDir, 0.0 ) * viewMatrix ).xyz ), material.roughness ), mirrorShare );
+irradiance *= caveHere.x;
+radiance *= caveHere.x;
 "#
 const LIGHTS_FRAGMENT_END: str = r#"
 RE_IndirectDiffuse( irradiance, material, reflectedLight );
@@ -1127,7 +1170,7 @@ const TONEMAPPING_FRAGMENT: str = r#"
 	#ifdef ADDITIVE
 		gl_FragColor.rgb *= ( 1.0 - fogHaze ) * ( 1.0 - fogBank );
 	#else
-		vec3 fogAir = fogTint( vFogRay );
+		vec3 fogAir = fogTint( vFogRay ) * caveLook.z;
 		gl_FragColor.rgb = mix( mix( gl_FragColor.rgb, fogAir + mistGlow( vFogRay ) * ( 1.0 - screenFx.y ), fogBank ), fogAir, fogHaze );
 	#endif
 	ambientShare *= ( 1.0 - fogHaze ) * ( 1.0 - fogBank );
@@ -1209,6 +1252,7 @@ priv fn chunk(name: view str) -> Option<str> {
         "map_pars_fragment" => MAP_PARS_FRAGMENT,
         "alphatest_pars_fragment" => ALPHATEST_PARS_FRAGMENT,
         "sky_lookup" => SKY_LOOKUP,
+        "cave_lookup" => CAVE_LOOKUP,
         "mist_pars_fragment" => MIST_PARS_FRAGMENT,
         "fog_pars_fragment" => FOG_PARS_FRAGMENT,
         "lights_pars_begin" => LIGHTS_PARS_BEGIN,

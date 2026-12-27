@@ -54,6 +54,16 @@ AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/animales.ts /tmp/amon-animales 
 bun blood/bots/pruebas/animales.ts --servidor /tmp/amon-server --bots /tmp/amon-bots      # --sin: lo mismo sin animales
 ```
 
+## Las cuevas
+
+El paquete es `caves/` y el dibujo, `world/caves.blood`. `plan.blood` arma el plano, `carve.blood` lo talla y comprueba que de cada rincón se pueda volver a la salida; si no, prueba con otro. Para mirarlas y medirlas volando, con y sin antorcha:
+
+```sh
+bun blood/scripts/cuevas.ts /tmp/amon-cuevas --semilla 7 --cuantas 2
+```
+
+`caves/walk_tests.blood` las recorre enteras con la física del juego: de afuera a cada sala, de vuelta, por las dos bocas y minutos a los golpes, en cinco semillas.
+
 ## La supervivencia en Chrome
 
 ```sh

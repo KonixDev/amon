@@ -1,0 +1,161 @@
+/// El servidor con una cueva grande de verdad debajo: cajas, lo que se alcanza y lo que no a través de la roca, y las vetas.
+namespace amon.server
+
+/// El laboratorio con una cueva tallada en una ladera, y un jugador en el fondo.
+priv struct Pit { l: Lab, c: amon.caves.Cave, x: f64, y: f64, z: f64, top: f64 }
+
+priv fn pit() -> Pit {
+    let l = lab_new(true, false)
+    let sites = amon.caves.trial_sites(l.g.terrain.world, amon.caves.LARGE, 1)
+    assert sites.len() == 1
+    let map = amon.caves.trial_map(l.g.terrain.world, sites)
+    l.g.terrain.caves = move map
+    let c = amon.caves.Cave { kind: 0, site: 0 }
+    if l.g.terrain.caves.dens[0].cave is .Some(found) { c = found.clone() }
+    let deep = c.rooms[0]
+    for r in c.rooms { if r.role == amon.caves.Role.DEEP { deep = r } }
+    lab_join(mut l, 1, "Ana", 0.0, 0.0)
+    let top = lab_ground(mut l, deep.x, deep.z)
+    let y = if l.g.terrain.caves.at(deep.x, deep.z) is .Some(gap) { gap.floor } else { 0.0 }
+    assert y < top - 5.0
+    pit_move(mut l, deep.x, y, deep.z)
+    Pit { l, c, x: deep.x, y, z: deep.z, top }
+}
+
+priv fn pit_move(mut l: Lab, x: f64, y: f64, z: f64) {
+    let i = l.g.players.at(1) ?? { assert false; 0 }
+    l.g.players.rows[i].state = amon.sim.PlayerState { x, y, z, grounded: true }
+    l.g.entity_grid.place(1, x, z)
+}
+
+test "cuevas: las cajas van adentro, sobre el piso, y no se duplican" {
+    let p = pit()
+    let before = p.l.g.pieces.rows.len()
+    place_site_pieces(mut p.l.g)
+    let found: u64 = 0
+    let military: u64 = 0
+    for row in p.l.g.pieces.rows {
+        let spot = row.extra.spot ?? 0
+        if spot < CAVE_SPOTS { continue }
+        let at = row.piece.pos
+        if spot >= SECURE_SPOTS { continue }
+        if row.piece.piece == amon.protocol.PieceKind.MILITARY_CRATE { military += 1 } else { assert row.piece.piece == amon.protocol.PieceKind.SCRAP_CRATE }
+        assert !amon.game.is_empty(row.items ?? [])
+        assert p.l.g.terrain.is_buried(at.x, at.y, at.z)
+        if p.l.g.terrain.caves.at(at.x, at.z) is .Some(gap) { assert (gap.floor - at.y).abs() < 0.01 }
+        found += 1
+    }
+    assert found == p.c.crates.len() && found >= 3
+    assert military == 1
+    let all = p.l.g.pieces.rows.len()
+    assert all > before
+    place_site_pieces(mut p.l.g)
+    assert p.l.g.pieces.rows.len() == all
+}
+
+test "cuevas: la caja de al lado se abre, el armario de arriba no" {
+    let p = pit()
+    let wood = amon.protocol.Tier.WOOD
+    let crate = lab_add(mut p.l, amon.protocol.PieceKind.SCRAP_CRATE, wood, amon.protocol.Vec3 { x: p.x + 1.4, y: p.y, z: p.z }, 0)
+    let above = lab_add(mut p.l, amon.protocol.PieceKind.TOOL_CUPBOARD, wood, amon.protocol.Vec3 { x: p.x, y: p.top, z: p.z }, 2)
+    assert reach(mut p.l.g, 1, crate, amon.game.INTERACT_RANGE) == amon.protocol.ActionCode.OK
+    // Aunque diera la distancia, hay roca en el medio.
+    assert reach(mut p.l.g, 1, above, 100.0) == amon.protocol.ActionCode.OBSTRUCTED
+    assert !is_clear(mut p.l.g, 1, p.x, p.top + 1.0, p.z)
+    // Parado arriba, al revés.
+    pit_move(mut p.l, p.x + 1.5, p.top, p.z)
+    assert reach(mut p.l.g, 1, above, amon.game.INTERACT_RANGE) == amon.protocol.ActionCode.OK
+    assert reach(mut p.l.g, 1, crate, 100.0) == amon.protocol.ActionCode.OBSTRUCTED
+}
+
+test "cuevas: la base de arriba no frena a las vetas, ni el fogón de abajo a los árboles" {
+    let p = pit()
+    let vein = p.c.veins[0]
+    for v in p.c.veins { if (v.x - p.x).hypot(v.z - p.z) < (vein.x - p.x).hypot(vein.z - p.z) { vein = v } }
+    pit_move(mut p.l, p.x + 60.0, p.top, p.z)
+    let surface = lab_ground(mut p.l, vein.x, vein.z)
+    let _ = lab_add(mut p.l, amon.protocol.PieceKind.FOUNDATION, amon.protocol.Tier.WOOD, amon.protocol.Vec3 { x: vein.x, y: surface, z: vein.z }, 1)
+    assert !is_taken(p.l.g, vein.x, vein.z)
+    let fire = lab_add(mut p.l, amon.protocol.PieceKind.CAMPFIRE, amon.protocol.Tier.WOOD, amon.protocol.Vec3 { x: vein.x + 2.0, y: vein.y, z: vein.z }, 1)
+    assert is_taken(p.l.g, vein.x, vein.z) == p.l.g.terrain.is_buried(vein.x + 2.0, vein.y, vein.z)
+    let _ = fire
+    // Un árbol arriba, con el fogón solo abajo.
+    let q = pit()
+    pit_move(mut q.l, q.x, q.y, q.z)
+    let _ = lab_add(mut q.l, amon.protocol.PieceKind.CAMPFIRE, amon.protocol.Tier.WOOD, amon.protocol.Vec3 { x: q.x, y: q.y, z: q.z }, 1)
+    assert !is_taken(q.l.g, q.x + 1.0, q.z)
+}
+
+test "cuevas: en el fondo hay lugar para despertarse, y en un techo bajo no" {
+    let p = pit()
+    assert has_body_space(mut p.l.g, amon.protocol.Vec3 { x: p.x, y: p.y, z: p.z }, 0)
+    // Con los pies un metro más arriba, la cabeza queda en la roca.
+    let gap = p.l.g.terrain.caves.at(p.x, p.z) ?? { assert false; amon.sim.CaveGap { floor: 0.0, roof: 0.0 } }
+    assert !has_body_space(mut p.l.g, amon.protocol.Vec3 { x: p.x, y: gap.roof - 1.5, z: p.z }, 0)
+}
+
+test "cuevas: la caja militar vuelve a la media hora, y no con alguien al lado" {
+    let p = pit()
+    place_site_pieces(mut p.l.g)
+    let id: u32 = 0
+    for row in p.l.g.pieces.rows { if row.piece.piece == amon.protocol.PieceKind.MILITARY_CRATE && is_cave_spot(row.extra.spot) { id = row.piece.id } }
+    let j = p.l.g.pieces.at(id) ?? { assert false; 0 }
+    assert p.l.g.crates.contains(id)
+    // Vaciada como la deja `transfer_item`.
+    p.l.g.pieces.rows[j].items = .Some(amon.game.create_inventory(amon.game.container_slots(amon.protocol.PieceKind.MILITARY_CRATE)))
+    p.l.g.pieces.rows[j].extra.refill_at = .Some(p.l.g.world_ms + crate_refill_ms(amon.protocol.PieceKind.MILITARY_CRATE))
+    let at = p.l.g.pieces.rows[j].piece.pos
+    pit_move(mut p.l, at.x + 300.0, 20.0, at.z)
+    p.l.g.world_ms += 1700000.0
+    refill_crates(mut p.l.g)
+    assert amon.game.is_empty(p.l.g.pieces.rows[j].items ?? [])
+    pit_move(mut p.l, at.x + 3.0, at.y, at.z)
+    p.l.g.world_ms += 200000.0
+    refill_crates(mut p.l.g)
+    assert amon.game.is_empty(p.l.g.pieces.rows[j].items ?? [])
+    pit_move(mut p.l, at.x + 300.0, 20.0, at.z)
+    refill_crates(mut p.l.g)
+    assert !amon.game.is_empty(p.l.g.pieces.rows[j].items ?? [])
+}
+
+test "cuevas: adentro no llueve, y del lago se toma" {
+    let p = pit()
+    let i = p.l.g.players.at(1) ?? { assert false; 0 }
+    assert surroundings_of(mut p.l.g, i, 0.5).roof
+    pit_move(mut p.l, p.x, p.top, p.z)
+    assert !surroundings_of(mut p.l.g, i, 0.5).roof
+    // En la boca se ve el cielo.
+    let open: u64 = 0
+    for m in p.c.mouths {
+        let gap = p.l.g.terrain.caves.at(m.x, m.z) ?? amon.sim.CaveGap { floor: 0.0, roof: 0.0 }
+        if gap.floor >= gap.roof || gap.roof < lab_ground(mut p.l, m.x, m.z) { continue }
+        pit_move(mut p.l, m.x, gap.floor, m.z)
+        assert !surroundings_of(mut p.l.g, i, 0.5).roof
+        open += 1
+    }
+    assert open > 0
+    // La orilla: el primer punto seco pegado al agua.
+    let shores: u64 = 0
+    for r in p.c.rooms {
+        for k in 0u64..64 {
+            let turn = k.to_f64() / 64.0 * std.f64.TAU
+            for step in 1u64..40 {
+                let away = step.to_f64() * 0.5
+                let x = r.x + turn.sin() * away
+                let z = r.z + turn.cos() * away
+                let .Some(dry) = p.l.g.terrain.caves.at(x, z) else { break }
+                if dry.floor >= dry.roof || dry.water > dry.floor { continue }
+                // Un paso para atrás, mirando al centro, hay agua.
+                let .Some(wet) = p.l.g.terrain.caves.at(x - turn.sin() * 0.7, z - turn.cos() * 0.7) else { break }
+                if wet.water <= wet.floor || wet.floor >= wet.roof { continue }
+                if dry.floor - wet.water > 0.5 { continue }
+                shores += 1
+                assert amon.game.water_in_reach(mut p.l.g.terrain, x, dry.floor, z, turn.sin().atan2(turn.cos())) == .Some(true)
+                // Desde la loma, no.
+                let above = lab_ground(mut p.l, x, z)
+                assert amon.game.water_in_reach(mut p.l.g.terrain, x, above, z, turn.sin().atan2(turn.cos())) != .Some(true)
+            }
+        }
+    }
+    assert shores > 5
+}

@@ -32,12 +32,19 @@ const PICK_DECOR: u64 = 1024
 const NO_SLOT: u32 = 0xffff_ffff
 const QUEUED: u32 = 0xffff_ffff
 
+/// Metros bajo el terreno desde los que un objeto es de una cueva: las raíces y las bases se hunden bastante menos.
+priv const BURIED: f64 = 1.5
+/// Desde afuera, hasta qué distancia se dibuja lo que está bajo tierra: lo que se alcanza a ver por una boca.
+priv const BURIED_SEEN: f64 = 26.0
+
 priv struct Plot {
     ground: Ground
     min_y: f64
     max_y: f64
     /// Uno por objeto: agotado, y qué se dibuja (`species.blood`).
     gone: Vec<bool>
+    /// Está bajo tierra, en una cueva.
+    buried: Vec<bool>
     looks: Vec<Look>
     /// Lugar de cada objeto en su bloque de impostores.
     slots: Vec<u32> = []
@@ -86,6 +93,9 @@ pub struct Vegetation {
     priv settings_seen: u32 = 0
     /// Con la vegetación en lo mínimo no hay troncos caídos ni tocones.
     priv decor_on: bool = true
+    priv underground: bool = false
+    /// Bocas de cueva: x, radio, z.
+    priv clearings: Vec<amon.gfx.Vec3> = []
     /// Tamaño de la tira de vistas de cada impostor.
     priv card_width: u64 = 1024
     priv card_height: u64 = 256
@@ -573,7 +583,14 @@ pub fn Vegetation.add_ground(mut v: Vegetation, move g: Ground) {
     let decor: Vec<u64> = []
     let decor_at: Vec<f32> = []
     scatter_decor(g, v.size, mut decor, mut decor_at)
-    v.plots.push(Plot { ground: g, min_y, max_y, gone, looks, decor, decor_at })
+    let buried: Vec<bool> = []
+    let half = v.size / 2.0
+    let side = amon.config.SECTOR_SIZE.to_f64()
+    for i in 0..count {
+        let top = amon.worldgen.ground_from_heights(g.heights, g.props.x[i].to_f64() + half - sx.to_f64() * side, g.props.z[i].to_f64() + half - sz.to_f64() * side)
+        buried.push(g.props.y[i].to_f64() < top - BURIED)
+    }
+    v.plots.push(Plot { ground: g, min_y, max_y, gone, buried, looks, decor, decor_at })
     v.plot_at[key] = v.plots.len().to_u32()
     touch(mut v)
     queue_block(mut v, sx, sz)
@@ -608,6 +625,18 @@ priv fn drop_block(mut v: Vegetation, key: u32) {
         let p = plot_index(v, key % v.per_side * 2 + (k & 1), key / v.per_side * 2 + (k >> 1))
         if p is .Some(j) { v.plots[j].slots.clear() }
     }
+}
+
+/// El ojo está bajo tierra: se dibuja también lo de las cuevas que queda lejos.
+pub fn Vegetation.set_underground(mut v: Vegetation, on: bool) {
+    if v.underground == on { return }
+    v.underground = on
+    touch(mut v)
+}
+/// Una boca de cueva: ahí no hay troncos ni tocones. `radius` en metros.
+pub fn Vegetation.clear_mouth(mut v: Vegetation, x: f64, z: f64, radius: f64) {
+    v.clearings.push(amon.gfx.vec3(x, radius, z))
+    touch(mut v)
 }
 
 pub fn Vegetation.has_ground(v: Vegetation, sx: u32, sz: u32) -> bool { plot_index(v, sx, sz).is_some() }
@@ -793,14 +822,14 @@ priv fn copy_seen(f: amon.gfx.Frustum, ball: amon.gfx.Sphere, from: Vec<f32>, i:
 priv fn pick(list: u64, d: f64, plot: u64, i: u64) -> u64 { (list << 56) | ((d * 64.0).to_u64() << 32) | (plot << 11) | i }
 
 /// Los objetos de un sector que ve la cámara, en sus niveles.
-priv fn collect(mut picks: Vec<u64>, p: Plot, plot: u64, bands: [Band; 3], balls: [amon.gfx.Sphere; 16], f: amon.gfx.Frustum, cx: f64, cz: f64) {
+priv fn collect(mut picks: Vec<u64>, p: Plot, plot: u64, bands: [Band; 3], balls: [amon.gfx.Sphere; 16], f: amon.gfx.Frustum, cx: f64, cz: f64, underground: bool) {
     let reach2 = bands[2].out1 * bands[2].out1
     for i in 0..p.gone.len() {
         let dx = p.ground.props.x[i].to_f64() - cx
         let dz = p.ground.props.z[i].to_f64() - cz
         let d2 = dx * dx + dz * dz
         // Comparar cuadrados ahorra una raíz por objeto.
-        if d2 > reach2 { continue }
+        if d2 > reach2 || (p.buried[i] && !underground && d2 > BURIED_SEEN * BURIED_SEEN) { continue }
         // Lo que se dibuja, no lo que ve el servidor: un pino puede ser un abedul.
         let kind = p.looks[i].kind.to_u64()
         if p.gone[i] && (stump_of(p.looks[i].kind).is_none() || d2 >= STUMP_TO[1] * STUMP_TO[1]) { continue }
@@ -817,13 +846,19 @@ priv fn collect(mut picks: Vec<u64>, p: Plot, plot: u64, bands: [Band; 3], balls
     }
 }
 
+/// Un tronco caído no cruza el agujero de una boca.
+priv fn is_cleared(clearings: Vec<amon.gfx.Vec3>, x: f64, z: f64) -> bool {
+    for c in clearings { if (c.x - x) * (c.x - x) + (c.z - z) * (c.z - z) < c.y * c.y { return true } }
+    false
+}
+
 /// Lo mismo con los troncos caídos y los tocones: a lo lejos no se ven.
-priv fn collect_decor(mut picks: Vec<u64>, p: Plot, plot: u64, bands: [Band; 3], balls: [amon.gfx.Sphere; 16], f: amon.gfx.Frustum, cx: f64, cz: f64) {
+priv fn collect_decor(mut picks: Vec<u64>, p: Plot, plot: u64, bands: [Band; 3], balls: [amon.gfx.Sphere; 16], f: amon.gfx.Frustum, cx: f64, cz: f64, clearings: Vec<amon.gfx.Vec3>) {
     for i in 0..p.decor.len() {
         let dx = p.decor_at[i * 16 + 12].to_f64() - cx
         let dz = p.decor_at[i * 16 + 14].to_f64() - cz
         let d = (dx * dx + dz * dz).sqrt()
-        if d >= bands[2].out1 || !copy_seen(f, balls[p.decor[i]], p.decor_at, i) { continue }
+        if d >= bands[2].out1 || !copy_seen(f, balls[p.decor[i]], p.decor_at, i) || is_cleared(clearings, dx + cx, dz + cz) { continue }
         let k = p.decor[i] * LISTS
         if d < bands[0].out1 { picks.push(pick(k, d, plot, i | PICK_DECOR)) }
         if d > bands[1].in0 && d < bands[1].out1 { picks.push(pick(k + 1, d, plot, i | PICK_DECOR)) }
@@ -832,9 +867,10 @@ priv fn collect_decor(mut picks: Vec<u64>, p: Plot, plot: u64, bands: [Band; 3],
 }
 
 /// Lo de un sector que entra en el mapa de sombra `shade`, esté o no a la vista: lo que queda atrás también da sombra.
-priv fn collect_shade(mut picks: Vec<u64>, p: Plot, plot: u64, shade: u64, reach: f64, decor: bool, balls: [amon.gfx.Sphere; 16], f: amon.gfx.Frustum, cx: f64, cz: f64) {
+priv fn collect_shade(mut picks: Vec<u64>, p: Plot, plot: u64, shade: u64, reach: f64, decor: bool, balls: [amon.gfx.Sphere; 16], f: amon.gfx.Frustum, cx: f64, cz: f64, clearings: Vec<amon.gfx.Vec3>) {
     for i in 0..p.gone.len() {
-        if p.gone[i] { continue }
+        // Bajo tierra no llega el sol.
+        if p.gone[i] || p.buried[i] { continue }
         let kind = p.looks[i].kind
         if shade >= 2 && kind == amon.worldgen.PropKind.ROCK_SMALL { continue }
         let dx = p.ground.props.x[i].to_f64() - cx
@@ -848,7 +884,7 @@ priv fn collect_shade(mut picks: Vec<u64>, p: Plot, plot: u64, shade: u64, reach
         let dx = p.decor_at[i * 16 + 12].to_f64() - cx
         let dz = p.decor_at[i * 16 + 14].to_f64() - cz
         let d2 = dx * dx + dz * dz
-        if d2 >= DECOR_SHADE * DECOR_SHADE || !copy_seen(f, balls[p.decor[i]], p.decor_at, i) { continue }
+        if d2 >= DECOR_SHADE * DECOR_SHADE || !copy_seen(f, balls[p.decor[i]], p.decor_at, i) || is_cleared(clearings, dx + cx, dz + cz) { continue }
         picks.push(pick(p.decor[i] * LISTS + 3 + shade, d2.sqrt(), plot, i | PICK_DECOR))
     }
 }
@@ -896,8 +932,8 @@ priv fn sort_out(mut v: Vegetation, frustum: amon.gfx.Frustum, cx: f64, cz: f64)
             let x = sx.to_f64() * side - half
             let z = sz.to_f64() * side - half
             if square_distance(x, z, side, cx, cz) > reach + 1.0 || !frustum.sphere(plot_sphere(v.plots[p], x, z, side)) { continue }
-            collect(mut picks, v.plots[p], p, v.bands, v.balls, frustum, cx, cz)
-            if v.decor_on { collect_decor(mut picks, v.plots[p], p, v.bands, v.balls, frustum, cx, cz) }
+            collect(mut picks, v.plots[p], p, v.bands, v.balls, frustum, cx, cz, v.underground)
+            if v.decor_on { collect_decor(mut picks, v.plots[p], p, v.bands, v.balls, frustum, cx, cz, v.clearings) }
         }
     }
     v.picks = move picks
@@ -918,7 +954,7 @@ priv fn sort_shade(mut v: Vegetation, shade: u64, frustum: amon.gfx.Frustum, cx:
         for sx in sector_of(v, cx - reach)..sector_of(v, cx + reach) + 1 {
             let .Some(p) = plot_index(v, sx, sz) else { continue }
             if !frustum.sphere(plot_sphere(v.plots[p], sx.to_f64() * side - half, sz.to_f64() * side - half, side)) { continue }
-            collect_shade(mut picks, v.plots[p], p, shade, reach, v.decor_on, v.balls, frustum, cx, cz)
+            collect_shade(mut picks, v.plots[p], p, shade, reach, v.decor_on, v.balls, frustum, cx, cz, v.clearings)
         }
     }
     v.picks = move picks

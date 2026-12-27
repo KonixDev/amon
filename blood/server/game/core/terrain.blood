@@ -63,6 +63,8 @@ pub struct Terrain {
     pub touches: u64
     /// Los edificios de los sitios: chocan aunque su sector no esté cargado.
     pub sites: amon.sites.SiteMap
+    /// Las cuevas, todas talladas desde el arranque.
+    pub caves: amon.caves.CaveMap
     /// Memoria de trabajo de las búsquedas.
     pub found: Vec<u32>
 }
@@ -71,8 +73,9 @@ pub fn Terrain.new(move world: amon.worldgen.World, max_players: u32) -> Terrain
     let size = world.params.size
     let per_side = (size / amon.config.SECTOR_SIZE).to_u64()
     let sites = amon.sites.SiteMap.new(world)
+    let caves = amon.caves.CaveMap.new(world)
     Terrain {
-        sites: move sites,
+        sites: move sites, caves: move caves,
         world: move world, half: size.to_f64() / 2.0, per_side: per_side.to_i64(), depleted: Set.new(), slots: Vec.filled(per_side * per_side, 0),
         sectors: [], built: Table.new(), built_grid: Grid.new(16.0), wanted: [], max_reach: 0.0, max_sectors: sector_limit(max_players, size),
         round: 0, touches: 0, found: [],
@@ -111,10 +114,20 @@ pub fn Terrain.ground_at(t: Terrain, x: f64, z: f64) -> Option<f64> {
     .Some(amon.worldgen.ground_from_heights(t.sectors[slot].heights, lx, lz))
 }
 
+/// ¿Ese punto está en una cueva? Sin sector cargado, no.
+pub fn Terrain.is_buried(t: Terrain, x: f64, y: f64, z: f64) -> bool {
+    let .Some(gap) = t.caves.at(x, z) else { return false }
+    let .Some(top) = t.ground_at(x, z) else { return false }
+    amon.sim.is_in_cave(gap, top, y + 0.3)
+}
+
 impl amon.sim.CollisionWorld for Terrain {
     fn size(w: Terrain) -> f64 { w.half * 2.0 }
     fn ground(mut w: Terrain, x: f64, z: f64) -> Option<f64> { w.ground_at(x, z) }
     fn water(mut w: Terrain, x: f64, z: f64) -> Option<f64> { amon.worldgen.water_level_at(w.world, x, z) }
+    fn under(mut w: Terrain, x: f64, z: f64) -> Option<amon.sim.CaveGap> { w.caves.at(x, z) }
+    fn has_cave(w: Terrain, min_x: f64, min_z: f64, max_x: f64, max_z: f64) -> bool { w.caves.touches(min_x, min_z, max_x, max_z) }
+    fn mouth_distance(w: Terrain, x: f64, z: f64) -> f64 { w.caves.mouth_distance(x, z) }
     fn colliders(mut w: Terrain, min_x: f64, min_z: f64, max_x: f64, max_z: f64, mut out: Vec<amon.sim.Collider>) {
         if w.built.len() > 0 {
             let reach = amon.game.PIECE_REACH
@@ -125,6 +138,7 @@ impl amon.sim.CollisionWorld for Terrain {
             }
         }
         w.sites.colliders(min_x, min_z, max_x, max_z, mut out)
+        w.caves.colliders(min_x, min_z, max_x, max_z, mut out)
         let last = w.per_side * BINS - 1
         let bx0 = clamp_bin(((min_x - w.max_reach + w.half) / BIN).floor(), last)
         let bz0 = clamp_bin(((min_z - w.max_reach + w.half) / BIN).floor(), last)
@@ -300,6 +314,7 @@ priv fn Terrain.load(mut t: Terrain, index: u32) {
     if index.to_u64() >= t.slots.len() || t.slots[index] != 0 { return }
     let side = t.per_side.to_u32()
     let sector = amon.worldgen.generate_sector(t.world, index % side, index / side)
+    t.caves.edit_sector(t.half, mut sector)
     let x0 = (index % side).to_f64() * SECTOR - t.half
     let z0 = (index / side).to_f64() * SECTOR - t.half
     let bushes: Vec<u32> = []

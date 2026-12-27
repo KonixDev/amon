@@ -94,6 +94,8 @@ pub struct Game {
     priv was_grounded: bool = true
     /// Velocidad de caída del último paso en el aire.
     priv falling: f64 = 0.0
+    /// Segundos hasta la próxima gota, bajo tierra.
+    priv next_drip: f64 = 1.0
     priv turn: f64 = 0.0
     /// Hora del día que vino en el saludo, hasta que haya mundo.
     priv day: f64 = 0.0
@@ -650,7 +652,7 @@ pub fn Game.shoot(mut g: Game, weapon: amon.game.WeaponDef, now: f64, clicked: b
     for pellet in 0..weapon.pellets {
         g.projectiles.shoot(weapon.item, origin, amon.game.apply_spread(dir, spread, shot_id, pellet), hand, now)
     }
-    let patch = ground_patch(mut g.scene.world, s.x, s.z)
+    let patch = ground_patch(mut g.scene.world, s.x, s.y, s.z)
     // Sobre un piso construido, el casquillo cae en el piso.
     if s.grounded && s.y > patch.y + 0.12 { patch = amon.entities.Patch { y: s.y, gx: 0.0, gz: 0.0, ..patch } }
     for e in mut g.entities {
@@ -706,7 +708,7 @@ priv fn Game.land(mut g: Game, speed: f64) {
 /// Lo que levantan los pies: agua si hay, si no tierra.
 priv fn Game.kick_up(mut g: Game, power: f64, stepping: bool) {
     let s = g.predictor.state
-    let patch = ground_patch(mut g.scene.world, s.x, s.z)
+    let patch = ground_patch(mut g.scene.world, s.x, s.y, s.z)
     let wet = patch.water > s.y + 0.02
     if wet { g.sounds.play(Sound.SPLASH, .None, std.f64.min(0.35 + power * 0.5, 1.2)) }
     // Sobre un piso construido no hay tierra que levantar.
@@ -736,7 +738,7 @@ pub fn Game.hear_falls(mut g: Game) {
             if away < 30.0 { g.body.jolt((1.0 - away / 30.0) * 0.45, 0.6) }
         } else {
             g.sounds.play(Sound.CRUMBLE, .Some(at), 1.0)
-            let patch = ground_patch(mut g.scene.world, f.at.x, f.at.z)
+            let patch = ground_patch(mut g.scene.world, f.at.x, f.at.y, f.at.z)
             for e in mut g.entities { e.rock_split(patch, f.at, f.power) }
         }
     }
@@ -832,6 +834,20 @@ pub fn Game.update_preview(mut g: Game, eye: Aim) {
     g.ui.build = .Some(amon.ui.BuildHint { piece, code: preview.result.code, near_room })
 }
 
+/// Bajo tierra todo rebota, y cada tanto cae una gota cerca.
+priv fn Game.hear_cave(mut g: Game, ear: amon.protocol.Vec3, dt: f64) {
+    let deep: f64 = 0.0
+    for v in g.scene.world.views { if v.caves.inside { deep = 1.0 - v.caves.day } }
+    g.sounds.echo += (deep - g.sounds.echo) * (1.0 - (-dt / 0.4).exp())
+    if deep < 0.3 { return }
+    g.next_drip -= dt
+    if g.next_drip > 0.0 { return }
+    g.next_drip = 0.5 + g.random.next() * g.random.next() * 5.0
+    let (sin, cos) = (g.random.next() * std.f64.TAU).sin_cos()
+    let away = 2.0 + g.random.next() * 11.0
+    g.sounds.play(Sound.DRIP, .Some(amon.protocol.Vec3 { x: ear.x + cos * away, y: ear.y - 1.2, z: ear.z + sin * away }), 0.5 + g.random.next() * 0.7)
+}
+
 /// Todo lo de un cuadro menos dibujarlo. Devuelve los segundos que pasaron.
 pub fn Game.frame(mut g: Game, time: f64, now: f64) -> f64 {
     let dt = std.f64.min(std.f64.max((time - g.last) / 1000.0, 0.0), 0.25)
@@ -860,7 +876,7 @@ pub fn Game.frame(mut g: Game, time: f64, now: f64) -> f64 {
     let pitch = g.controls.pitch
     let body = g.predictor.state
     let old_phase = g.body.phase
-    let wading = !body.in_water && amon.sim.CollisionWorld.water(mut g.scene.world, body.x, body.z) is .Some(level) && level > body.y + 0.1
+    let wading = !body.in_water && amon.sim.water_at(mut g.scene.world, body.x, body.y, body.z) is .Some(level) && level > body.y + 0.1
     let motion = BodyMotion { vx: body.vx, vz: body.vz, yaw, grounded: body.grounded, swimming: body.in_water, crouching: body.crouching, aiming: g.ui.aiming, wading }
     let pose = if g.dead { CameraPose {} } else { g.body.step(motion, dt, g.calm) }
     // Cada media vuelta apoya un pie.
@@ -870,6 +886,8 @@ pub fn Game.frame(mut g: Game, time: f64, now: f64) -> f64 {
         v.set_camera(view.x + yaw.cos() * pose.right, eyes + pose.up, view.z - yaw.sin() * pose.right, yaw + pose.yaw, (pitch + pose.pitch).clamp(-1.56, 1.56), whole_of(g.fov * 10.0) / 10.0)
     }
     g.sounds.listen(view.x, eyes, view.z, yaw)
+    g.sounds.tick(dt)
+    g.hear_cave(amon.protocol.Vec3 { x: view.x, y: eyes, z: view.z }, dt)
     g.fuses.step(now, mut g.beeps, mut g.lights)
     for at in g.beeps { g.sounds.play(Sound.BEEP, .Some(at), 1.0) }
     let s = g.predictor.state
@@ -918,7 +936,7 @@ pub fn Game.draw_remotes(mut g: Game, now: f64, dt: f64) {
             e.set_worn(id, g.remotes[i].worn)
         }
         if pose.flags & amon.protocol.PlayerFlag.DEAD != 0 {
-            let patch = ground_patch(mut g.scene.world, pose.x, pose.z)
+            let patch = ground_patch(mut g.scene.world, pose.x, pose.y, pose.z)
             for e in mut g.entities { e.set_slope(id, patch) }
         }
     }

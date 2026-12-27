@@ -1,0 +1,251 @@
+/// Un jugador simulado que recorre cuevas de verdad, con la misma física que el servidor.
+namespace amon.caves
+
+priv const DT: f64 = 1.0 / 30.0
+
+priv fn trial(seed: u32, kind: u8, count: u64) -> TrialWorld {
+    let w = amon.worldgen.create_world(amon.worldgen.WorldParams { seed, size: 4096 })
+    let m = trial_map(w, trial_sites(w, kind, count))
+    TrialWorld.new(w, m)
+}
+
+/// Qué está mal con esa posición: vacío si nada.
+priv fn wrong(mut w: TrialWorld, s: amon.sim.PlayerState) -> str {
+    let top = amon.sim.CollisionWorld.ground(mut w, s.x, s.z) ?? -999.0
+    let .Some(c) = amon.sim.cave_at(mut w, s.x, s.y, s.z) else {
+        return if s.y < top - 0.06 { "quedó bajo el terreno: y=${s.y} terreno=$top" } else { "" }
+    }
+    if s.y < c.floor - 0.06 { return "atravesó el piso: y=${s.y} piso=${c.floor}" }
+    let eye = s.y + amon.sim.eye_height(s.crouching)
+    if c.roof < top && eye > c.roof - 0.05 { return "la cabeza salió por el techo: ojos=$eye techo=${c.roof}" }
+    // La cámara: ni a 25 cm de costado hay que ver a través de la roca.
+    for k in 0u64..8 {
+        let x = s.x + DIR_X[k * 2] * 0.25
+        let z = s.z + DIR_Z[k * 2] * 0.25
+        let over = amon.sim.CollisionWorld.ground(mut w, x, z) ?? -999.0
+        if eye > over { continue }
+        let .Some(g) = w.caves.at(x, z) else { return "la cámara ve a través de la pared" }
+        if eye < g.floor || eye > g.roof { return "la cámara se mete en la roca: ojos=$eye piso=${g.floor} techo=${g.roof}" }
+    }
+    ""
+}
+
+priv struct Walk { s: amon.sim.PlayerState, k: amon.sim.Scratch = amon.sim.Scratch {}, ticks: u64 = 0, fault: str = "" }
+
+priv fn tick(mut w: TrialWorld, mut g: Walk, buttons: u16, yaw: f64) {
+    let y = g.s.y
+    amon.sim.step_player(mut g.s, amon.sim.PlayerInput { buttons, yaw, pitch: 0.0 }, DT, mut w, mut g.k)
+    g.ticks += 1
+    if g.fault == "" { g.fault = wrong(mut w, g.s) }
+    // Nadie sube de golpe: ni por adentro de la roca ni de la cueva a la superficie.
+    if g.fault == "" && g.s.y - y > 0.7 { g.fault = "subió ${g.s.y - y} m en un paso" }
+}
+
+/// Sigue un camino corriendo. Devuelve si llegó.
+priv fn follow(mut w: TrialWorld, mut g: Walk, path: [f64]) -> bool {
+    let at: u64 = 0
+    let last = path.len() / 2 - 1
+    let stuck: u64 = 0
+    while at <= last {
+        let dx = path[at * 2] - g.s.x
+        let dz = path[at * 2 + 1] - g.s.z
+        let away = (dx * dx + dz * dz).sqrt()
+        if away < 0.75 {
+            at += 1
+            stuck = 0
+            continue
+        }
+        let buttons = amon.protocol.Button.FORWARD
+        if stuck % 60 > 45 { buttons |= amon.protocol.Button.JUMP }
+        tick(mut w, mut g, buttons, std.f64.atan2(-dx, -dz))
+        stuck += 1
+        if stuck > 240 { return false }
+    }
+    true
+}
+
+/// De afuera a cada sala por las galerías, de vuelta, y por cada boca afuera y otra vez adentro.
+priv fn tour(mut w: TrialWorld, den: u64) -> str {
+    let c = Cave { kind: 0, site: 0 }
+    if w.caves.dens[den].cave is .Some(found) { c = found.clone() } else { return "sin cueva" }
+    let m = c.mouths[0]
+    let out_x = m.x - m.in_x * 9.0
+    let out_z = m.z - m.in_z * 9.0
+    let y = amon.sim.CollisionWorld.ground(mut w, out_x, out_z) ?? 0.0
+    let g = Walk { s: amon.sim.PlayerState { x: out_x, y, z: out_z, grounded: true } }
+    let doors: Vec<u64> = []
+    for i in 0..c.trails.len() { if c.trails[i].from == OUTSIDE { doors.push(i) } }
+    let path: Vec<f64> = []
+    push_trail(c.trails[doors[0]], false, mut path)
+    if !follow(mut w, mut g, path) { return "no pudo entrar: ${g.s.x - m.x} ${g.s.z - m.z}" }
+    let here = c.trails[doors[0]].to
+    let first = here
+    // Cada sala, y siempre de vuelta a la primera: de ninguna se queda encerrado.
+    for room in 0u32..c.rooms.len().to_u32() {
+        if room == first { continue }
+        for goal in [room, first] {
+            let there = way_between(c, here, goal)
+            if there.is_empty() { return "sin galería de $here a $goal" }
+            if !follow(mut w, mut g, there) { return "se trabó de $here a $goal: ${g.s.x} ${g.s.y} ${g.s.z}" }
+            here = goal
+        }
+    }
+    for i in doors {
+        let q = c.mouths[if i == doors[0] { 0 } else { 1 }]
+        path = way_between(c, here, c.trails[i].to)
+        push_trail(c.trails[i], true, mut path)
+        path.push(q.x - q.in_x * 9.0)
+        path.push(q.z - q.in_z * 9.0)
+        if !follow(mut w, mut g, path) { return "no pudo salir: ${g.s.x} ${g.s.y} ${g.s.z}" }
+        if amon.sim.cave_at(mut w, g.s.x, g.s.y, g.s.z).is_some() { return "salió y sigue adentro" }
+        path.clear()
+        push_trail(c.trails[i], false, mut path)
+        if !follow(mut w, mut g, path) { return "no pudo volver a entrar" }
+        here = c.trails[i].to
+    }
+    if g.fault != "" { "${g.fault} en ${g.s.x} ${g.s.z}" } else { "" }
+}
+
+/// Baja por la ladera de arriba y se mete en la boca saltando el borde; y la cruza corriendo de costado.
+priv fn drop_in(mut w: TrialWorld, den: u64) -> str {
+    let mouths: Vec<Mouth> = []
+    if w.caves.dens[den].cave is .Some(c) { for m in c.mouths { mouths.push(m) } }
+    for m in mouths {
+        // Desde el techo de la cueva se cae adentro; de los costados puede haber rocas: alcanza con que nada salga mal.
+        for (along, across) in [(15.0f64, 0.0f64), (4.0, 7.0), (4.0, -7.0), (10.0, 5.0), (0.0, 12.0)] {
+            let x = m.x + m.in_x * along - m.in_z * across
+            let z = m.z + m.in_z * along + m.in_x * across
+            let y = amon.sim.CollisionWorld.ground(mut w, x, z) ?? 0.0
+            let g = Walk { s: amon.sim.PlayerState { x, y, z, grounded: true } }
+            let to_x = m.x + m.in_x * 2.0
+            let to_z = m.z + m.in_z * 2.0
+            let fell = false
+            for _ in 0..300 {
+                let dx = to_x - g.s.x
+                let dz = to_z - g.s.z
+                if dx * dx + dz * dz < 0.5 { break }
+                tick(mut w, mut g, amon.protocol.Button.FORWARD | amon.protocol.Button.RUN, std.f64.atan2(-dx, -dz))
+                if amon.sim.cave_at(mut w, g.s.x, g.s.y, g.s.z).is_some() { fell = true }
+            }
+            if g.fault != "" { return "${g.fault} desde $along $across" }
+            if !fell && across == 0.0 { return "no entró desde $along $across: quedó a ${(to_x - g.s.x).hypot(to_z - g.s.z)} m" }
+        }
+    }
+    ""
+}
+
+/// Cruza por arriba de la cueva, cerca de la boca, ida y vuelta: el techo ahí mide centímetros y no tiene que notarse.
+priv fn cross_over(mut w: TrialWorld, den: u64) -> str {
+    let mouths: Vec<Mouth> = []
+    if w.caves.dens[den].cave is .Some(c) { for m in c.mouths { mouths.push(m) } }
+    for m in mouths {
+        for n in 0u64..6 {
+            let along = 9.5 + n.to_f64() * 0.7
+            for side in [-1.0f64, 1.0] {
+                let x = m.x + m.in_x * along - m.in_z * side * 6.0
+                let z = m.z + m.in_z * along + m.in_x * side * 6.0
+                let to_x = m.x + m.in_x * along + m.in_z * side * 6.0
+                let to_z = m.z + m.in_z * along - m.in_x * side * 6.0
+                // Un árbol o una piedra en el camino no es lo que se prueba.
+                let near: Vec<amon.sim.Collider> = []
+                amon.sim.CollisionWorld.colliders(mut w, least(x, to_x) - 1.0, least(z, to_z) - 1.0, most(x, to_x) + 1.0, most(z, to_z) + 1.0, mut near)
+                let y = amon.sim.CollisionWorld.ground(mut w, x, z) ?? 0.0
+                let clear = true
+                for q in near { if q.y + q.height + q.hy > y - 2.5 { clear = false } }
+                if !clear { continue }
+                let g = Walk { s: amon.sim.PlayerState { x, y, z, grounded: true } }
+                let left = 99.0
+                for _ in 0..240 {
+                    let dx = to_x - g.s.x
+                    let dz = to_z - g.s.z
+                    left = (dx * dx + dz * dz).sqrt()
+                    if left < 0.6 || amon.sim.cave_at(mut w, g.s.x, g.s.y, g.s.z).is_some() { break }
+                    tick(mut w, mut g, amon.protocol.Button.FORWARD, std.f64.atan2(-dx, -dz))
+                }
+                if g.fault != "" { return g.fault }
+                if left >= 0.6 && amon.sim.cave_at(mut w, g.s.x, g.s.y, g.s.z).is_none() { return "frenado por nada a $left m, $along adentro" }
+            }
+        }
+    }
+    ""
+}
+
+test "por arriba de la boca se cruza sin paredes invisibles" {
+    for kind in [SMALL, LARGE] {
+        for seed in [7u32, 1234] {
+            let w = trial(seed, kind, 4)
+            for i in 0..w.caves.dens.len() {
+                let said = cross_over(mut w, i)
+                assert said == ""
+            }
+        }
+    }
+}
+
+/// Camina al azar chocándose contra todo: corre, salta, se agacha y dobla.
+priv fn wander(mut w: TrialWorld, den: u64, ticks: u64, seed: u32) -> str {
+    let d = Dice { state: seed }
+    let start = Room { x: 0.0, z: 0.0, radius: 0.0, floor: 0.0, roof: 0.0, role: 0 }
+    if w.caves.dens[den].cave is .Some(c) { start = c.rooms[roll_of(mut d, c.rooms.len())] }
+    let y = if w.caves.at(start.x, start.z) is .Some(g) { g.floor } else { start.floor }
+    let g = Walk { s: amon.sim.PlayerState { x: start.x, y, z: start.z, grounded: true } }
+    let yaw: f64 = 0.0
+    let buttons: u16 = 0
+    for n in 0..ticks {
+        if n % 20 == 0 {
+            if roll(mut d, 0.0, 1.0) < 0.5 { yaw = roll(mut d, -3.14, 3.14) }
+            buttons = amon.protocol.Button.FORWARD
+            if roll(mut d, 0.0, 1.0) < 0.6 { buttons |= amon.protocol.Button.RUN }
+            if roll(mut d, 0.0, 1.0) < 0.25 { buttons |= amon.protocol.Button.CROUCH }
+            if roll(mut d, 0.0, 1.0) < 0.4 { buttons |= amon.protocol.Button.JUMP }
+        }
+        tick(mut w, mut g, buttons, yaw)
+        if g.fault != "" { return "${g.fault} · paso $n en ${g.s.x} ${g.s.y} ${g.s.z}" }
+    }
+    ""
+}
+
+priv fn verify_tours(seed: u32, kind: u8) {
+    let w = trial(seed, kind, 4)
+    assert w.caves.dens.len() >= 3
+    for i in 0..w.caves.dens.len() {
+        let said = tour(mut w, i)
+        assert said == ""
+    }
+}
+priv fn verify_wander(seed: u32) {
+    for kind in [SMALL, LARGE] {
+        let w = trial(seed, kind, 2)
+        for i in 0..w.caves.dens.len() {
+            // Cinco minutos de juego en cada una.
+            let said = wander(mut w, i, 9000, seed * 31 + i.to_u32())
+            assert said == ""
+        }
+    }
+}
+
+test "a la boca también se entra por arriba y de costado" {
+    for kind in [SMALL, LARGE] {
+        let w = trial(7, kind, 4)
+        for i in 0..w.caves.dens.len() {
+            let said = drop_in(mut w, i)
+            assert said == ""
+        }
+    }
+}
+
+test "recorrido entero de las chicas, semilla 1" { verify_tours(1, SMALL) }
+test "recorrido entero de las chicas, semilla 7" { verify_tours(7, SMALL) }
+test "recorrido entero de las chicas, semilla 1234" { verify_tours(1234, SMALL) }
+test "recorrido entero de las chicas, semilla 77" { verify_tours(77, SMALL) }
+test "recorrido entero de las chicas, semilla 94113867" { verify_tours(94113867, SMALL) }
+test "recorrido entero de las grandes, semilla 1" { verify_tours(1, LARGE) }
+test "recorrido entero de las grandes, semilla 7" { verify_tours(7, LARGE) }
+test "recorrido entero de las grandes, semilla 1234" { verify_tours(1234, LARGE) }
+test "recorrido entero de las grandes, semilla 77" { verify_tours(77, LARGE) }
+test "recorrido entero de las grandes, semilla 94113867" { verify_tours(94113867, LARGE) }
+test "minutos a los golpes, semilla 1" { verify_wander(1) }
+test "minutos a los golpes, semilla 7" { verify_wander(7) }
+test "minutos a los golpes, semilla 1234" { verify_wander(1234) }
+test "minutos a los golpes, semilla 77" { verify_wander(77) }
+test "minutos a los golpes, semilla 94113867" { verify_wander(94113867) }

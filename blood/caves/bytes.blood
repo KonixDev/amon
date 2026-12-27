@@ -1,0 +1,108 @@
+/// Una cueva en bytes, para que un Worker se la pase al hilo principal ya tallada. Little-endian, sin rellenos.
+namespace amon.caves
+
+priv fn put(mut out: std.bytes.Bytes, v: f64) { out.push_u64_le(v.to_bits()) }
+priv fn get(mut r: std.bytes.Reader) -> Option<f64> { .Some(std.f64.from_bits(r.u64_le()?)) }
+
+pub fn write_cave(c: Cave, mut out: std.bytes.Bytes) {
+    out.push_byte(c.kind)
+    out.push_u32_le(c.site)
+    put(mut out, c.x0)
+    put(mut out, c.z0)
+    out.push_u32_le(c.side.to_u32())
+    out.reserve(c.floor.len() * 9)
+    for v in c.floor { out.push_u32_le(v.to_bits()) }
+    for v in c.roof { out.push_u32_le(v.to_bits()) }
+    out.push_bytes(c.light)
+    out.push_u32_le(c.rooms.len().to_u32())
+    for r in c.rooms {
+        for v in [r.x, r.z, r.radius, r.floor, r.roof] { put(mut out, v) }
+        out.push_byte(r.role)
+    }
+    out.push_u32_le(c.mouths.len().to_u32())
+    for m in c.mouths { for v in [m.x, m.y, m.z, m.in_x, m.in_z] { put(mut out, v) } }
+    out.push_u32_le(c.pools.len().to_u32())
+    for p in c.pools { for v in [p.x, p.z, p.radius, p.level] { put(mut out, v) } }
+    out.push_u32_le(c.camps.len().to_u32())
+    for s in c.camps {
+        for v in [s.x, s.y, s.z] { put(mut out, v) }
+        out.push_byte(s.turn)
+        out.push_byte(s.role)
+    }
+    out.push_u32_le(c.spikes.len().to_u32())
+    for s in c.spikes {
+        for v in [s.x, s.y, s.z, s.radius, s.height] { put(mut out, v) }
+        out.push_byte(if s.hanging { 1 } else { 0 })
+    }
+    out.push_u32_le(c.trails.len().to_u32())
+    for t in c.trails {
+        out.push_u32_le(t.from)
+        out.push_u32_le(t.to)
+        out.push_byte(if t.drop { 1 } else { 0 })
+        out.push_u32_le(t.points.len().to_u32())
+        for v in t.points { put(mut out, v) }
+    }
+}
+
+priv fn floats(mut r: std.bytes.Reader, count: u64) -> Option<Vec<f32>> {
+    let raw = r.take(count * 4)?
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count { out.push(std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4))) }
+    .Some(out)
+}
+
+/// Lo que hace falta para verla, oírla y chocarla; vetas, cajas y guardias llegan por otro lado.
+pub fn read_cave(mut r: std.bytes.Reader) -> Option<Cave> {
+    let kind = r.u8()?
+    let c = Cave { kind, site: r.u32_le()? }
+    c.x0 = get(mut r)?
+    c.z0 = get(mut r)?
+    c.side = r.u32_le()?.to_u64()
+    if c.side > 1024 { return .None }
+    let all = c.side * c.side
+    c.floor = floats(mut r, all)?
+    c.roof = floats(mut r, all)?
+    c.light = r.take(all)?.to_vec()
+    for _ in 0..r.u32_le()? {
+        let x = get(mut r)?
+        let z = get(mut r)?
+        let radius = get(mut r)?
+        let floor = get(mut r)?
+        let roof = get(mut r)?
+        c.rooms.push(Room { x, z, radius, floor, roof, role: r.u8()? })
+    }
+    for _ in 0..r.u32_le()? {
+        let x = get(mut r)?
+        let y = get(mut r)?
+        let z = get(mut r)?
+        let in_x = get(mut r)?
+        c.mouths.push(Mouth { x, y, z, in_x, in_z: get(mut r)? })
+    }
+    for _ in 0..r.u32_le()? {
+        let x = get(mut r)?
+        let z = get(mut r)?
+        let radius = get(mut r)?
+        c.pools.push(Pool { x, z, radius, level: get(mut r)? })
+    }
+    for _ in 0..r.u32_le()? {
+        let x = get(mut r)?
+        let y = get(mut r)?
+        let z = get(mut r)?
+        let turn = r.u8()?
+        c.camps.push(Spot { x, y, z, turn, role: r.u8()? })
+    }
+    for _ in 0..r.u32_le()? {
+        let x = get(mut r)?
+        let y = get(mut r)?
+        let z = get(mut r)?
+        let radius = get(mut r)?
+        let height = get(mut r)?
+        c.spikes.push(Spike { x, y, z, radius, height, hanging: r.u8()? == 1 })
+    }
+    for _ in 0..r.u32_le()? {
+        let t = Trail { from: r.u32_le()?, to: r.u32_le()?, drop: r.u8()? == 1 }
+        for _ in 0..r.u32_le()? { t.points.push(get(mut r)?) }
+        c.trails.push(move t)
+    }
+    .Some(c)
+}

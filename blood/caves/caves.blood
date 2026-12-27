@@ -1,0 +1,251 @@
+/// Las cuevas de un mundo: las arma, y contesta por ellas al choque, a los sectores y a la construcción.
+///
+/// Dónde van lo decide la fase global (`amon.worldgen`, sitios 6 y 7). La boca, el plano y todo lo de adentro salen de
+/// acá, de la misma semilla.
+namespace amon.caves
+
+/// Números de `amon.worldgen.SiteKind`.
+pub const SMALL: u8 = 6
+pub const LARGE: u8 = 7
+
+/// Planos que se prueban antes de darse por vencido: el terreno no siempre deja.
+priv const ATTEMPTS: u32 = 160
+/// Lo que se le saca a la vegetación alrededor del hueco.
+priv const CLEARING: f64 = 1.6
+
+pub fn is_cave(kind: u8) -> bool { kind == SMALL || kind == LARGE }
+
+/// La cueva de un sitio; `.None` si en ese terreno no entra ninguna.
+pub fn dig(w: amon.worldgen.World, s: amon.worldgen.Site, number: u32) -> Option<Cave> {
+    let seed = mix32(w.params.seed, number, 0xca7e)
+    let doors = mouths_of(w, s, seed)
+    if doors.is_empty() { return .None }
+    for n in 0..ATTEMPTS {
+        let d = Dice { state: mix32(seed, n, 3) }
+        let m = doors[n.to_u64() % std.num.min(doors.len(), 24)]
+        let p = if s.kind == LARGE { large_plan(w, s, m, mut d) } else { small_plan(w, m, mut d) }
+        if !p.ok || p.mouths.is_empty() || is_tangled(p) { continue }
+        let out = Cave { kind: s.kind, site: number, rooms: p.rooms.clone(), mouths: p.mouths.clone() }
+        // El agua junta en lo bajo de su sala: el piso se hunde y la orilla queda en seco.
+        for i in 0..p.rooms.len() {
+            let r = p.rooms[i]
+            if r.role != Role.POOL { continue }
+            out.pools.push(Pool { x: r.x, z: r.z, radius: r.radius * 0.72, level: r.floor - 0.12 })
+        }
+        let c = clay_for(p)
+        carve(w, p, seed, mut c, mut out)
+        for i in 0..out.pools.len() {
+            let q = out.pools[i]
+            sink(c, mut out, q)
+        }
+        if !is_walkable(c, out, p) { continue }
+        let_light_in(c, mut out)
+        furnish(c, p, mut d, mut out)
+        frame_mouths(w, mut out, mut d)
+        out.top = c.top.clone()
+        let path: u32 = 0
+        for b in p.beads {
+            let last = out.trails.len()
+            if last == 0 || path != b.path { out.trails.push(Trail { from: b.a.to_u32(), to: b.b.to_u32(), drop: b.drop }) }
+            path = b.path
+            let at = out.trails.len() - 1
+            out.trails[at].points.push(b.x)
+            out.trails[at].points.push(b.z)
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+/// Hunde el fondo de un pozo: 1,5 m en el medio y la orilla suave.
+priv fn sink(c: Clay, mut out: Cave, q: Pool) {
+    for iz in 0..c.side {
+        for ix in 0..c.side {
+            let dx = c.x0 + ix.to_f64() * STEP - q.x
+            let dz = c.z0 + iz.to_f64() * STEP - q.z
+            let k = (dx * dx + dz * dz).sqrt() / q.radius
+            if k >= 1.0 { continue }
+            let i = iz * c.side + ix
+            out.floor[i] = (out.floor[i].to_f64() - 1.55 * (1.0 - soft(0.25, 1.0, k))).to_f32()
+        }
+    }
+}
+
+/// Un sitio de cueva, tallada o todavía no.
+pub struct Den {
+    pub site: u32
+    pub kind: u8
+    pub x: f64
+    pub z: f64
+    pub radius: f64
+    pub cave: Option<Cave> = .None
+    pub tried: bool = false
+}
+
+pub struct CaveMap { pub dens: Vec<Den> = [] }
+
+/// Solo los lugares, sin tallar: el navegador recibe cada cueva de un Worker cuando se acerca.
+pub fn CaveMap.places(w: amon.worldgen.World) -> CaveMap {
+    let m = CaveMap {}
+    let number: u32 = 0
+    for s in amon.worldgen.sites_of(w) {
+        if is_cave(s.kind) { m.dens.push(Den { site: number, kind: s.kind, x: s.x, z: s.z, radius: s.radius }) }
+        number += 1
+    }
+    m
+}
+
+/// Talla una, si todavía no se probó.
+pub fn CaveMap.dig_one(mut m: CaveMap, w: amon.worldgen.World, i: u64) {
+    if m.dens[i].tried { return }
+    m.dens[i].tried = true
+    let sites = amon.worldgen.sites_of(w)
+    m.dens[i].cave = dig(w, sites[m.dens[i].site], m.dens[i].site)
+}
+
+/// Talla las que pueden tocar ese rectángulo.
+pub fn CaveMap.dig_near(mut m: CaveMap, w: amon.worldgen.World, min_x: f64, min_z: f64, max_x: f64, max_z: f64) {
+    for i in 0..m.dens.len() {
+        let d = m.dens[i].radius * 2.0
+        if m.dens[i].tried || m.dens[i].x + d < min_x || m.dens[i].x - d > max_x || m.dens[i].z + d < min_z || m.dens[i].z - d > max_z { continue }
+        m.dig_one(w, i)
+    }
+}
+
+/// Con todas talladas.
+pub fn CaveMap.new(w: amon.worldgen.World) -> CaveMap {
+    let m = CaveMap.places(w)
+    for i in 0..m.dens.len() { m.dig_one(w, i) }
+    m
+}
+
+/// La cueva que pasa por ese punto. Dos nunca se pisan.
+pub fn CaveMap.at(m: CaveMap, x: f64, z: f64) -> Option<amon.sim.CaveGap> {
+    let rock: Option<amon.sim.CaveGap> = .None
+    for d in m.dens {
+        if (x - d.x).abs() > d.radius * 2.0 || (z - d.z).abs() > d.radius * 2.0 { continue }
+        if d.cave is .Some(c) && c.at(x, z) is .Some(gap) {
+            if gap.floor < gap.roof { return .Some(gap) }
+            // Maciza acá: puede ser el margen de una y el aire de la de al lado.
+            if rock is .Some(was) && was.floor - was.roof < gap.floor - gap.roof { continue }
+            rock = .Some(gap)
+        }
+    }
+    rock
+}
+
+pub fn CaveMap.touches(m: CaveMap, min_x: f64, min_z: f64, max_x: f64, max_z: f64) -> bool {
+    for d in m.dens { if d.cave is .Some(c) && c.touches(min_x, min_z, max_x, max_z) { return true } }
+    false
+}
+
+/// Metros del camino de entrada que también queda libre: nadie cierra la boca con un muro alrededor.
+priv const APPROACH: f64 = 26.0
+
+/// Metros a la boca más cercana o a la franja que lleva a ella.
+pub fn CaveMap.mouth_distance(m: CaveMap, x: f64, z: f64) -> f64 {
+    let best = std.f64.INFINITY
+    for d in m.dens {
+        if d.cave is .Some(c) {
+            for q in c.mouths {
+                let along = clamped((q.x - x) * q.in_x + (q.z - z) * q.in_z, 0.0, APPROACH)
+                let ex = x - q.x + q.in_x * along
+                let ez = z - q.z + q.in_z * along
+                // La franja es más angosta que el círculo de la boca.
+                best = least(best, least(((x - q.x) * (x - q.x) + (z - q.z) * (z - q.z)).sqrt(), (ex * ex + ez * ez).sqrt() + least(along, 8.0) * 1.25))
+            }
+        }
+    }
+    best
+}
+
+/// Altura de la veta o piedra que haya en ese punto; `.None` = no es de una cueva.
+pub fn CaveMap.vein_at(m: CaveMap, x: f64, z: f64) -> Option<f64> {
+    for d in m.dens {
+        let .Some(c) = d.cave else { continue }
+        for v in c.veins { if (v.x - x).abs() < 0.01 && (v.z - z).abs() < 0.01 { return .Some(v.y) } }
+    }
+    .None
+}
+
+/// Las puntas de roca del piso, como cajas fijas: ni se rompen ni sostienen nada.
+pub fn CaveMap.colliders(m: CaveMap, min_x: f64, min_z: f64, max_x: f64, max_z: f64, mut out: Vec<amon.sim.Collider>) {
+    for d in m.dens {
+        let .Some(c) = d.cave else { continue }
+        if !c.touches(min_x, min_z, max_x, max_z) { continue }
+        for s in c.spikes {
+            if s.hanging || s.x + s.radius < min_x || s.x - s.radius > max_x || s.z + s.radius < min_z || s.z - s.radius > max_z { continue }
+            let half = s.radius * 0.72
+            out.push(amon.sim.Collider { kind: amon.sim.ColliderKind.BOX, x: s.x, y: s.y + s.height * 0.45, z: s.z, yaw: 0.6, hx: half, hy: s.height * 0.45, hz: half, id: amon.sim.FIXED_ID })
+        }
+    }
+}
+
+/// ¿El hueco de la boca se come el suelo en ese punto, o le pasa a menos de `margin`?
+pub fn Cave.is_open_near(c: Cave, x: f64, y: f64, z: f64, margin: f64) -> bool {
+    for k in 0u64..9 {
+        let px = if k == 8 { x } else { x + DIR_X[k * 2] * margin }
+        let pz = if k == 8 { z } else { z + DIR_Z[k * 2] * margin }
+        if c.at(px, pz) is .Some(g) && g.floor < g.roof && g.floor < y - 0.02 && g.roof > y - 0.6 { return true }
+    }
+    false
+}
+
+/// Lo mismo, para las que ya están talladas.
+pub fn CaveMap.is_open_near(m: CaveMap, x: f64, y: f64, z: f64, margin: f64) -> bool {
+    for d in m.dens {
+        let .Some(c) = d.cave else { continue }
+        for q in c.mouths { if (q.x - x) * (q.x - x) + (q.z - z) * (q.z - z) < 24.0 * 24.0 && c.is_open_near(x, y, z, margin) { return true } }
+    }
+    false
+}
+
+priv const SECTOR: f64 = 64.0
+
+/// Entierra lo que quedaría flotando en una boca y agrega al final las vetas y piedras de adentro. Servidor, Worker y bots
+/// pasan por acá: el número de cada recurso es su lugar en la lista, y por eso nadie se saca, así una partida guardada vale.
+pub fn CaveMap.edit_sector(m: CaveMap, half: f64, mut s: amon.worldgen.Sector) {
+    let x0 = s.sx.to_f64() * SECTOR - half
+    let z0 = s.sz.to_f64() * SECTOR - half
+    for d in m.dens {
+        let .Some(c) = d.cave else { continue }
+        if !c.touches(x0 - 4.0, z0 - 4.0, x0 + SECTOR + 4.0, z0 + SECTOR + 4.0) { continue }
+        let kept = amon.worldgen.Props {}
+        for i in 0..s.props.kind.len() {
+            let wide = if s.props.kind[i] == amon.worldgen.PropKind.ROCK_LARGE { CLEARING + 1.5 } else { CLEARING }
+            let x = s.props.x[i].to_f64()
+            let z = s.props.z[i].to_f64()
+            let near = false
+            let blocks = false
+            for q in c.mouths {
+                if (q.x - x) * (q.x - x) + (q.z - z) * (q.z - z) < 24.0 * 24.0 { near = true }
+                // Y nada plantado justo delante.
+                let along = (x - q.x) * q.in_x + (z - q.z) * q.in_z
+                let across = (z - q.z) * q.in_x - (x - q.x) * q.in_z
+                if along > -9.0 && along < 3.0 && across.abs() < 2.4 + wide { blocks = true }
+            }
+            if blocks || (near && c.is_open_near(x, s.props.y[i].to_f64(), z, wide)) {
+                // Una piedrita bajo el piso de la cueva: no se ve ni se toca.
+                let low = s.props.y[i].to_f64()
+                if c.at(x, z) is .Some(g) && g.floor < g.roof { low = least(low, g.floor) }
+                put_prop(mut kept, amon.worldgen.PropKind.ROCK_SMALL, x, low - 2.0, z, s.props.yaw[i], 0.01)
+                continue
+            }
+            put_prop(mut kept, s.props.kind[i], x, s.props.y[i].to_f64(), z, s.props.yaw[i], s.props.scale[i])
+        }
+        for v in c.veins {
+            if v.x < x0 || v.z < z0 || v.x >= x0 + SECTOR || v.z >= z0 + SECTOR || kept.kind.len() >= 1024 { continue }
+            put_prop(mut kept, v.kind, v.x, v.y, v.z, (v.turn.to_f64() * 0.39269908169872414).to_f32(), v.scale.to_f32())
+        }
+        s.props = move kept
+    }
+}
+
+priv fn put_prop(mut p: amon.worldgen.Props, kind: u8, x: f64, y: f64, z: f64, yaw: f32, scale: f32) {
+    p.kind.push(kind)
+    p.x.push(x.to_f32())
+    p.y.push(y.to_f32())
+    p.z.push(z.to_f32())
+    p.yaw.push(yaw)
+    p.scale.push(scale)
+}

@@ -1,0 +1,120 @@
+namespace amon.sim
+
+/// Una loma de 8 m con un túnel recto que la cruza a lo largo de x: piso en 0, techo en 3, paredes en z = ±2,5.
+priv struct Hill { list: Vec<Collider> = [], water: f64 = std.f64.NEG_INFINITY }
+priv fn hill_top(x: f64) -> f64 { (8.0 - (x.abs() - 10.0).max(0.0) * 0.5).max(0.0) }
+impl CollisionWorld for Hill {
+    fn size(w: Hill) -> f64 { 2048.0 }
+    fn ground(mut w: Hill, x: f64, z: f64) -> Option<f64> { .Some(hill_top(x)) }
+    fn water(mut w: Hill, x: f64, z: f64) -> Option<f64> { .None }
+    fn colliders(mut w: Hill, _min_x: f64, _min_z: f64, _max_x: f64, _max_z: f64, mut out: Vec<Collider>) { for c in w.list { out.push(c) } }
+    fn under(mut w: Hill, x: f64, z: f64) -> Option<CaveGap> {
+        if x.abs() > 40.0 || z.abs() > 8.0 { return .None }
+        let past = (z.abs() - 2.0).max(0.0)
+        // Las paredes, bien empinadas: piso y techo se juntan a medio metro.
+        .Some(CaveGap { floor: past * 3.0, roof: 3.0 - past * 3.0, water: w.water })
+    }
+    fn has_cave(w: Hill, min_x: f64, min_z: f64, max_x: f64, max_z: f64) -> bool { max_x > -40.0 && min_x < 40.0 && max_z > -8.0 && min_z < 8.0 }
+}
+
+/// Rumbo para ir hacia +x.
+priv const EAST: f64 = -1.5707963267948966
+
+test "el túnel se cruza caminando y no se sale por el techo" {
+    let w = Hill {}
+    let k = Scratch {}
+    let s = PlayerState { x: -38.0, y: 0.0, z: 0.3, grounded: true }
+    for n in 0u64..700 {
+        let jump = if n % 40 < 3 { amon.protocol.Button.JUMP } else { 0 }
+        step_player(mut s, PlayerInput { buttons: amon.protocol.Button.FORWARD | amon.protocol.Button.RUN | jump, yaw: EAST, pitch: 0.0 }, TEST_DT, mut w, mut k)
+        assert s.y >= -0.01 && s.y < 1.4
+        if s.x > 35.0 { break }
+    }
+    assert s.x > 35.0
+}
+
+test "por arriba de la loma se camina por arriba" {
+    let w = Hill {}
+    let k = Scratch {}
+    let s = PlayerState { x: 0.0, y: 8.0, z: 0.0, grounded: true }
+    test_walk(mut w, mut k, mut s, amon.protocol.Button.FORWARD, EAST, 60)
+    assert s.y > 7.9 && s.x > 5.0
+}
+
+test "la pared de roca frena y se resbala por ella" {
+    let w = Hill {}
+    let k = Scratch {}
+    let s = PlayerState { x: 0.0, y: 0.0, z: 0.0, grounded: true }
+    // En diagonal contra la pared del costado.
+    test_walk(mut w, mut k, mut s, amon.protocol.Button.FORWARD | amon.protocol.Button.RUN, EAST - 0.8, 60)
+    assert s.z.abs() < 2.4
+    assert s.x > 3.0
+    assert s.y < 0.8
+}
+
+test "el que salta se da contra el techo, no lo cruza" {
+    let w = Hill {}
+    let k = Scratch {}
+    let s = PlayerState { x: 0.0, y: 0.0, z: 0.0, grounded: true }
+    for _ in 0..200 {
+        step_player(mut s, PlayerInput { buttons: amon.protocol.Button.JUMP, yaw: 0.0, pitch: 0.0 }, TEST_DT, mut w, mut k)
+        assert s.y + PLAYER_HEIGHT <= 3.001
+    }
+}
+
+test "un tiro no cruza la roca, y sí la boca" {
+    let w = Hill {}
+    let k = Scratch {}
+    // De arriba para abajo: el terreno.
+    let hit = RayHit {}
+    assert raycast_world(mut w, ray_between(0.0, 12.0, 0.0, 0.0, -5.0, 0.0), mut hit, mut k)
+    assert (hit.y - 8.0).abs() < 1e-6 && hit.ny > 0.99
+    // De adentro para arriba: el techo, y mira para abajo.
+    hit = RayHit {}
+    assert raycast_world(mut w, ray_between(0.0, 1.0, 0.0, 0.0, 12.0, 0.0), mut hit, mut k)
+    assert (hit.y - 3.0).abs() < 1e-6 && hit.ny < -0.99
+    // De adentro para abajo: el piso.
+    hit = RayHit {}
+    assert raycast_world(mut w, ray_between(0.0, 1.0, 0.0, 0.0, -9.0, 0.0), mut hit, mut k)
+    assert hit.y.abs() < 1e-6 && hit.ny > 0.99
+    // A lo largo del túnel, de punta a punta: nada.
+    hit = RayHit {}
+    assert !raycast_world(mut w, ray_between(-39.0, 1.5, 0.0, 39.0, 1.5, 0.0), mut hit, mut k)
+    // De afuera, de costado a la loma: la ladera.
+    hit = RayHit {}
+    assert raycast_world(mut w, ray_between(-39.0, 1.5, 20.0, 0.0, 1.5, 20.0), mut hit, mut k)
+    assert hit.x < -20.0
+    // Contra la pared.
+    hit = RayHit {}
+    assert raycast_world(mut w, ray_between(0.0, 1.5, 0.0, 0.0, 1.5, 9.0), mut hit, mut k)
+    assert hit.z > 2.0 && hit.z < 2.6 && hit.nz < -0.5
+}
+
+test "el agua de la cueva es la de la cueva" {
+    let w = Hill { water: 0.6 }
+    assert water_at(mut w, 0.0, 0.1, 0.0) == .Some(0.6)
+    assert water_at(mut w, 0.0, 8.0, 0.0).is_none()
+    assert floor_at(mut w, 0.0, 0.1, 0.0) == .Some(0.0)
+    assert floor_at(mut w, 0.0, 8.0, 0.0) == .Some(8.0)
+}
+
+test "de un lado y del otro de la roca" {
+    let w = Hill {}
+    let k = Scratch {}
+    assert same_side(mut w, 0.0, 1.0, 0.0, 3.0, 1.0, 0.0) && same_side(mut w, 0.0, 9.0, 0.0, 3.0, 9.0, 0.0)
+    assert !same_side(mut w, 0.0, 1.0, 0.0, 0.0, 9.0, 0.0)
+    // De adentro a algo apoyado arriba: hay roca. A algo de la misma cueva: no.
+    let up = ray_between(0.0, 1.6, 0.0, 0.5, 8.4, 0.0)
+    let hit = RayHit {}
+    let _ = raycast_world(mut w, up, mut hit, mut k)
+    assert is_rock_between(mut w, up, hit)
+    let along = ray_between(0.0, 1.6, 0.0, 6.0, 0.1, 0.0)
+    hit = RayHit {}
+    let _ = raycast_world(mut w, along, mut hit, mut k)
+    assert !is_rock_between(mut w, along, hit)
+    // Afuera el terreno sigue sin tapar piezas.
+    let hill = ray_between(-30.0, 1.0, 20.0, 30.0, 1.0, 20.0)
+    hit = RayHit {}
+    assert raycast_world(mut w, hill, mut hit, mut k)
+    assert !is_rock_between(mut w, hill, hit)
+}

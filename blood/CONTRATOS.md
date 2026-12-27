@@ -12,6 +12,7 @@
 | `game` | `amon.game` | reglas, recetas, construcción | `shared/src/game/` |
 | `server` | `amon.server` | servidor | `server/src/` |
 | `sites` | `amon.sites` | edificios de los sitios: rumbo, cajas de choque, faroles y lugares de botín; un archivo de datos por edificio, que escribe Blender | – |
+| `caves` | `amon.caves` | cuevas: plano por módulos según la semilla, grilla de piso y techo, luz, vetas y lugares de adentro | – |
 | `web` | `amon.web` | puente con el navegador: declaraciones en Blood y `puente/*.ts` | lo que toca el DOM |
 | `gfx` | `amon.gfx` | WebGL2: shaders, sombras, `.glb`, texturas | Three.js |
 | `ui` | `amon.ui` | interfaz: estado → árbol de elementos | `client/src/ui/`, `textos.ts` |
@@ -102,6 +103,16 @@ Todo esto existe solo en Blood; los números son de `protocol/enums.blood`.
 - **Números:** los de los animales arrancan en `0x6000_0000` (`fauna.FIRST_ID`). No se guardan en la partida: la población sale sola, por zonas de 256 m.
 - **Quién decide:** la conducta es toda de `amon.fauna`, que recibe `Surroundings` (personas vivas, ruidos, fuegos, hora y viento) y contesta con `Event`. `server/game/life/animals.blood` resuelve daño, sonidos y avisos. Todo lo que hace ruido llama a `make_noise`; el bioma entra solo por `Land.biome`.
 - **Frente** −Z; velocidades naturales de cada ciclo en `entities/animals.blood`. Para probar: `animal <tipo> [cantidad] [jugador]` en la consola o el chat de administrador, y `blood/ui/demo/animales.ts`.
+
+## Cuevas
+- **Dónde:** los sitios 6 (chica) y 7 (grande) de la fase global reservan un disco; la boca, su rumbo y el plano los calcula `amon.caves` con la misma semilla, solo con `+ - * /`, `sqrt`, `floor`, `abs`, `min` y `max`. Servidor, Worker y bots llegan al mismo resultado.
+- **Qué es:** una segunda capa de suelo. En cada punto del mapa hay a lo sumo una cueva (`amon.sim.CaveGap`: piso, techo, agua), plana en triángulos de medio metro que parten justos los del terreno. Donde el piso queda sobre el techo hay roca. El hueco se le resta al terreno: donde el techo sale por arriba no hay suelo, y eso es la boca.
+- **Quién la pregunta:** `CollisionWorld.under`, `has_cave` y `mouth_distance` (sin cuevas no hace falta escribirlas). El suelo de alguien es `amon.sim.floor_at(w, x, y, z)` y el agua, `water_at`: `ground(x, z)` es siempre el terreno de arriba.
+- **Vetas y piedras:** se agregan al final de los objetos de su sector (`CaveMap.edit_sector`), que también entierra lo que flotaría sobre la boca: nadie se saca, así no se corre ningún número. Todo el que genere un sector pasa por ahí.
+- **Construir:** nada a menos de 16 m de una boca (5 m para lo que se apoya), ni en la franja de 26 m que llega a ella, más angosta (`CaveMap.mouth_distance`). Adentro, solo fogón, farol y bolsa de dormir, sobre el piso y sin apilar. Ni desde adentro se construye arriba ni al revés.
+- **Cuerpo:** con roca arriba abriga como un techo y no moja la lluvia; el agua de la cueva se toma (`water_at`).
+- **Cajas:** lugares `0x10000 + sitio · 16 + n`.
+- **Luz:** `CAVE_LOOKUP` en `gfx/shader.blood`. Todo material con luz pregunta cuánta luz del día llega a cada punto; una luz puntual no cruza la roca. La antorcha propia entra primero en la lista de luces, que tiene tope.
 
 ## Supervivencia
 Las reglas están en `game/survival.blood` (puras, con todos los números para ajustar arriba de todo) y el servidor las corre una vez por segundo por jugador (`server/game/players/survival.blood`). El cliente solo muestra lo que llega.

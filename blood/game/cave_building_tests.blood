@@ -1,0 +1,73 @@
+/// Construir en una cueva y arriba de una: qué se puede y qué no.
+namespace amon.game
+
+/// Suelo a 20 m con una cueva de piso en 10 y techo en 14 que ocupa x de −30 a 30; la boca, en x = 60.
+priv struct CaveYard { pieces: Vec<PlacedPiece> = [], solid: Vec<amon.sim.Collider> = [] }
+impl amon.sim.CollisionWorld for CaveYard {
+    fn size(w: Self) -> f64 { 2048.0 }
+    fn ground(mut w: Self, x: f64, z: f64) -> Option<f64> { .Some(20.0) }
+    fn water(mut w: Self, x: f64, z: f64) -> Option<f64> { .None }
+    fn colliders(mut w: Self, min_x: f64, min_z: f64, max_x: f64, max_z: f64, mut out: Vec<amon.sim.Collider>) { for c in w.solid { out.push(c) } }
+    fn under(mut w: Self, x: f64, z: f64) -> Option<amon.sim.CaveGap> { if x.abs() < 30.0 { .Some(amon.sim.CaveGap { floor: 10.0, roof: 14.0 }) } else { .None } }
+    fn has_cave(w: Self, min_x: f64, min_z: f64, max_x: f64, max_z: f64) -> bool { true }
+    fn mouth_distance(w: Self, x: f64, z: f64) -> f64 { (x - 60.0).hypot(z) }
+}
+impl BuildWorld for CaveYard {
+    fn piece(w: Self, id: u32) -> Option<PlacedPiece> { w.pieces.find { p => p.id == id } }
+    fn pieces_near(w: Self, x: f64, z: f64, reach: f64, mut out: Vec<PlacedPiece>) {}
+}
+
+priv fn try_at(piece: u8, socket: u8, x: f64, y: f64) -> Placement { try_from(piece, socket, x, y, y) }
+/// `feet` = altura de quien construye.
+priv fn try_from(piece: u8, socket: u8, x: f64, y: f64, feet: f64) -> Placement {
+    let w = CaveYard {}
+    let k = amon.sim.Scratch {}
+    let inv = create_inventory(24)
+    for item in [amon.protocol.ItemId.WOOD, amon.protocol.ItemId.CAMPFIRE, amon.protocol.ItemId.LANTERN, amon.protocol.ItemId.SLEEPING_BAG, amon.protocol.ItemId.SMALL_BOX] { let _ = add_item(mut inv, item, if item == amon.protocol.ItemId.WOOD { 500 } else { 2 }, 0) }
+    let pos = amon.protocol.Vec3 { x, y, z: 0.0 }
+    validate_placement(PlacementRequest { piece, target_id: 0, socket, pos, yaw: 0.0 }, amon.protocol.Vec3 { x, y: feet, z: 0.0 }, inv, mut w, Structures.new(), [], mut k)
+}
+
+test "arriba de una cueva se construye como siempre" {
+    let on_top = try_at(amon.protocol.PieceKind.FOUNDATION, 0, 0.0, 20.0)
+    assert on_top.code == amon.protocol.ActionCode.OK
+    if on_top.transform is .Some(at) { assert at.y == 20.0 }
+}
+
+test "la boca no se puede tapar" {
+    assert try_at(amon.protocol.PieceKind.FOUNDATION, 0, 60.0, 20.0).code == amon.protocol.ActionCode.OBSTRUCTED
+    assert try_at(amon.protocol.PieceKind.FOUNDATION, 0, 60.0 - MOUTH_NO_BUILD + 0.5, 20.0).code == amon.protocol.ActionCode.OBSTRUCTED
+    assert try_at(amon.protocol.PieceKind.FOUNDATION, 0, 60.0 - MOUTH_NO_BUILD - 0.5, 20.0).code == amon.protocol.ActionCode.OK
+    assert try_at(amon.protocol.PieceKind.LANTERN, amon.protocol.FREE_SOCKET, 60.0, 20.0).code == amon.protocol.ActionCode.OBSTRUCTED
+    assert try_at(amon.protocol.PieceKind.LANTERN, amon.protocol.FREE_SOCKET, 60.0 - MOUTH_NO_PLACE - 0.5, 20.0).code == amon.protocol.ActionCode.OK
+}
+
+test "adentro: fogón, farol y bolsa de dormir sobre el piso de la cueva, y nada que cierre el paso" {
+    for piece in [amon.protocol.PieceKind.CAMPFIRE, amon.protocol.PieceKind.LANTERN, amon.protocol.PieceKind.SLEEPING_BAG] {
+        let placed = try_at(piece, amon.protocol.FREE_SOCKET, 0.0, 10.0)
+        assert placed.code == amon.protocol.ActionCode.OK
+        if placed.transform is .Some(at) { assert at.y == 10.0 }
+    }
+    assert try_at(amon.protocol.PieceKind.FOUNDATION, 0, 0.0, 10.0).code == amon.protocol.ActionCode.OBSTRUCTED
+    assert try_at(amon.protocol.PieceKind.SMALL_BOX, amon.protocol.FREE_SOCKET, 0.0, 10.0).code == amon.protocol.ActionCode.OBSTRUCTED
+}
+
+test "a través del techo no se construye, ni para arriba ni para abajo" {
+    assert try_from(amon.protocol.PieceKind.FOUNDATION, 0, 0.0, 20.0, 15.0).code == amon.protocol.ActionCode.OK
+    assert try_from(amon.protocol.PieceKind.FOUNDATION, 0, 0.0, 20.0, 13.5).code == amon.protocol.ActionCode.OBSTRUCTED
+    assert try_from(amon.protocol.PieceKind.CAMPFIRE, amon.protocol.FREE_SOCKET, 0.0, 10.0, 15.0).code == amon.protocol.ActionCode.OBSTRUCTED
+}
+
+test "adentro no se apila: una pila de fogones cerraría el paso" {
+    let w = CaveYard {}
+    let k = amon.sim.Scratch {}
+    let inv = create_inventory(24)
+    let _ = add_item(mut inv, amon.protocol.ItemId.CAMPFIRE, 2, 0)
+    let below = PlacedPiece { id: 7, piece: amon.protocol.PieceKind.CAMPFIRE, pos: amon.protocol.Vec3 { x: 0.0, y: 10.0, z: 0.0 }, yaw: 0.0 }
+    w.pieces.push(below)
+    piece_colliders(below, mut w.solid)
+    let top = piece_def(amon.protocol.PieceKind.CAMPFIRE).hy * 2.0
+    let at = amon.protocol.Vec3 { x: 0.0, y: 10.0 + top, z: 0.0 }
+    let request = PlacementRequest { piece: amon.protocol.PieceKind.CAMPFIRE, target_id: 7, socket: amon.protocol.FREE_SOCKET, pos: at, yaw: 0.0 }
+    assert validate_placement(request, amon.protocol.Vec3 { x: 0.0, y: 10.0, z: 1.0 }, inv, mut w, Structures.new(), [], mut k).code == amon.protocol.ActionCode.OBSTRUCTED
+}

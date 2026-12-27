@@ -230,10 +230,11 @@ priv fn push_out(mut s: PlayerState, near: [Near], low: f64, high: f64, from_x: 
 @derive(Copy)
 priv struct Slope { gx: f64, gz: f64, len: f64 }
 
-priv fn slope_at<W: CollisionWorld>(mut w: W, x: f64, z: f64, here: f64) -> Slope {
+priv fn slope_at<W: CollisionWorld>(mut w: W, x: f64, y: f64, z: f64, here: f64) -> Slope {
     let e = PLAYER_RADIUS
-    let gx = ((w.ground(x + e, z) ?? here) - (w.ground(x - e, z) ?? here)) / (2.0 * e)
-    let gz = ((w.ground(x, z + e) ?? here) - (w.ground(x, z - e) ?? here)) / (2.0 * e)
+    let inside = cave_at(mut w, x, y, z).is_some()
+    let gx = (floor_beside(mut w, x + e, y, z, here, inside) - floor_beside(mut w, x - e, y, z, here, inside)) / (2.0 * e)
+    let gz = (floor_beside(mut w, x, y, z + e, here, inside) - floor_beside(mut w, x, y, z - e, here, inside)) / (2.0 * e)
     Slope { gx, gz, len: (gx * gx + gz * gz).sqrt() }
 }
 
@@ -312,7 +313,7 @@ priv fn fround(v: f64) -> f64 { v.to_f32().to_f64() }
 /// sector no está cargado no cambia nada.
 pub fn step_player<W: CollisionWorld>(mut s: PlayerState, input: PlayerInput, dt: f64, mut w: W, mut k: Scratch) {
     if !sane(s) { return }
-    let .Some(start) = w.ground(s.x, s.z) else { return }
+    let .Some(start) = floor_at(mut w, s.x, s.y, s.z) else { return }
 
     let area_x = s.x
     let area_z = s.z
@@ -323,7 +324,7 @@ pub fn step_player<W: CollisionWorld>(mut s: PlayerState, input: PlayerInput, dt
 
     let buttons = input.buttons
     // En seco `level` no se usa: `wet` lo cuida.
-    let water = w.water(s.x, s.z)
+    let water = water_at(mut w, s.x, s.y, s.z)
     let wet = water.is_some()
     let level = water ?? 0.0
     let swimming = wet && level - start > SWIM_DEPTH && s.y < level - SWIM_DEPTH + 0.3
@@ -331,7 +332,7 @@ pub fn step_player<W: CollisionWorld>(mut s: PlayerState, input: PlayerInput, dt
 
     if held(buttons, amon.protocol.Button.CROUCH) && !swimming {
         s.crouching = true
-    } else if s.crouching && !blocked(k.solid, s.x, s.z, s.y + STEP_HEIGHT, s.y + PLAYER_HEIGHT) {
+    } else if s.crouching && !blocked(k.solid, s.x, s.z, s.y + STEP_HEIGHT, s.y + PLAYER_HEIGHT) && fits_in_cave(mut w, s, PLAYER_HEIGHT) {
         s.crouching = false
     }
     let height = player_height(s.crouching)
@@ -353,7 +354,7 @@ pub fn step_player<W: CollisionWorld>(mut s: PlayerState, input: PlayerInput, dt
     let wish_z = (-sin * side - cos * ahead) * speed
     if wishing && s.grounded && !swimming && s.y < start + 0.1 {
         // Cuesta arriba se avanza menos; sobre un piso construido no importa lo que haga el terreno.
-        let hill = slope_at(mut w, s.x, s.z, start)
+        let hill = slope_at(mut w, s.x, s.y, s.z, start)
         let climb = (hill.gx * wish_x + hill.gz * wish_z) / (wish_x * wish_x + wish_z * wish_z).sqrt()
         if climb > 0.0 {
             let k = 1.0 - CLIMB_COST * least(climb, MAX_SLOPE)
@@ -390,6 +391,7 @@ pub fn step_player<W: CollisionWorld>(mut s: PlayerState, input: PlayerInput, dt
         s.x += s.vx * h
         s.z += s.vz * h
         push_out(mut s, k.solid, low, s.y + height, from_x, from_z)
+        push_out_of_rock(mut s, mut w, k.solid, low, height, from_x, from_z)
         if s.x.abs() > limit {
             s.x = if s.x < 0.0 { -limit } else { limit }
             s.vx = 0.0
@@ -401,13 +403,13 @@ pub fn step_player<W: CollisionWorld>(mut s: PlayerState, input: PlayerInput, dt
         let .Some(next) = ground_after_move(mut s, mut w, k.solid, from_x, from_z, low, height) else { break }
         ground = next
         let support = most(ground, top_below(k.solid, s.x, s.z, low))
-        if support > s.y && blocked(k.solid, s.x, s.z, support, support + height) {
+        if support > s.y && (blocked(k.solid, s.x, s.z, support, support + height) || lifts_into_rock(mut w, s, support, height, from_x, from_z)) {
             // El piso lo levantaría sin lugar para la cabeza: no pasa.
             s.x = from_x
             s.z = from_z
             s.vx = 0.0
             s.vz = 0.0
-            ground = w.ground(from_x, from_z) ?? ground
+            ground = floor_at(mut w, from_x, s.y, from_z) ?? ground
             break
         }
         if !s.grounded { continue }
@@ -429,7 +431,7 @@ pub fn step_player<W: CollisionWorld>(mut s: PlayerState, input: PlayerInput, dt
             s.vy = 0.0
             s.grounded = true
         } else {
-            clamp_to_ceiling(mut s, k.solid, y, height)
+            clamp_to_ceiling(mut s, mut w, k.solid, y, height)
         }
     } else if s.grounded {
         // Quieto también cuenta: puede haber aparecido o desaparecido un piso debajo.
@@ -440,7 +442,7 @@ pub fn step_player<W: CollisionWorld>(mut s: PlayerState, input: PlayerInput, dt
         } else {
             if support <= s.y || !blocked(k.solid, s.x, s.z, support, support + height) { s.y = support }
             if support == ground {
-                let slope = slope_at(mut w, s.x, s.z, ground)
+                let slope = slope_at(mut w, s.x, s.y, s.z, ground)
                 if slope.len > MAX_SLOPE {
                     s.grounded = false
                     slide(mut s, slope)
@@ -454,10 +456,10 @@ pub fn step_player<W: CollisionWorld>(mut s: PlayerState, input: PlayerInput, dt
         // El apoyo se busca desde la altura anterior: por rápido que caiga, no lo saltea.
         let support = most(ground, top_below(k.solid, s.x, s.z, s.y + AIR_STEP))
         if y > support {
-            clamp_to_ceiling(mut s, k.solid, y, height)
+            clamp_to_ceiling(mut s, mut w, k.solid, y, height)
         } else {
             s.y = support
-            let slope = if support == ground { slope_at(mut w, s.x, s.z, ground) } else { Slope { gx: 0.0, gz: 0.0, len: 0.0 } }
+            let slope = if support == ground { slope_at(mut w, s.x, s.y, s.z, ground) } else { Slope { gx: 0.0, gz: 0.0, len: 0.0 } }
             if slope.len > MAX_SLOPE {
                 slide(mut s, slope)
             } else {
@@ -483,9 +485,9 @@ pub fn step_player<W: CollisionWorld>(mut s: PlayerState, input: PlayerInput, dt
 }
 
 /// Lleva los pies a `y`, o hasta donde dé el techo.
-priv fn clamp_to_ceiling(mut s: PlayerState, near: [Near], y: f64, height: f64) {
+priv fn clamp_to_ceiling<W: CollisionWorld>(mut s: PlayerState, mut w: W, near: [Near], y: f64, height: f64) {
     if y > s.y {
-        let ceiling = ceiling_above(near, s.x, s.z, s.y + height)
+        let ceiling = least(ceiling_above(near, s.x, s.z, s.y + height), rock_above(mut w, s.x, s.y, s.z))
         if y + height > ceiling {
             if s.vy > 0.0 { s.vy = 0.0 }
             s.y = most(s.y, ceiling - height)
@@ -498,7 +500,7 @@ priv fn clamp_to_ceiling(mut s: PlayerState, near: [Near], y: f64, height: f64) 
 /// Altura del terreno tras un tramo. Una ladera imposible funciona como pared: se resbala por la curva de
 /// nivel o no se avanza. `.None` = sector sin cargar, y el jugador quedó donde estaba.
 priv fn ground_after_move<W: CollisionWorld>(mut s: PlayerState, mut w: W, near: [Near], from_x: f64, from_z: f64, low: f64, height: f64) -> Option<f64> {
-    let .Some(ground) = w.ground(s.x, s.z) else {
+    let .Some(ground) = floor_after(mut w, s.x, s.y, s.z, from_x, from_z) else {
         s.x = from_x
         s.z = from_z
         s.vx = 0.0
@@ -506,7 +508,7 @@ priv fn ground_after_move<W: CollisionWorld>(mut s: PlayerState, mut w: W, near:
         return .None
     }
     if ground <= too_high(s, from_x, from_z) { return .Some(ground) }
-    let slope = slope_at(mut w, s.x, s.z, ground)
+    let slope = slope_at(mut w, s.x, s.y, s.z, ground)
     if slope.len > 0.0 {
         let ux = slope.gx / slope.len
         let uz = slope.gz / slope.len
@@ -520,13 +522,13 @@ priv fn ground_after_move<W: CollisionWorld>(mut s: PlayerState, mut w: W, near:
             s.vx -= into * ux
             s.vz -= into * uz
         }
-        if w.ground(s.x, s.z) is .Some(along) && along <= too_high(s, from_x, from_z) && !blocked(near, s.x, s.z, low, s.y + height) {
+        if floor_after(mut w, s.x, s.y, s.z, from_x, from_z) is .Some(along) && along <= too_high(s, from_x, from_z) && !blocked(near, s.x, s.z, low, s.y + height) {
             return .Some(along)
         }
     }
     s.x = from_x
     s.z = from_z
-    w.ground(from_x, from_z)
+    floor_at(mut w, from_x, s.y, from_z)
 }
 
 priv fn too_high(s: PlayerState, from_x: f64, from_z: f64) -> f64 {

@@ -1,0 +1,358 @@
+/// Del plano a la grilla: piso y techo en cada vértice, la luz que entra y la prueba de que se puede caminar entera.
+namespace amon.caves
+
+/// Metros de la pared hacia adentro en los que el piso termina de bajar, y de alto a qué parte se juntan piso y techo.
+priv const FOOT: f64 = 1.2
+priv const WAIST: f64 = 0.4
+/// Lo que crecen piso y techo por metro adentro de la roca.
+priv const ROCK_SLOPE: f64 = 1.6
+/// Hasta dónde pesa un tramo fuera de su pared.
+priv const BLEND: f64 = 1.6
+/// Donde un salto corta: más lejos, los dos lados se mezclan como siempre.
+priv const CUT_REACH: f64 = 9.0
+/// Metros que entra la luz por el camino.
+priv const DAYLIGHT: f64 = 24.0
+
+priv const FAR_IN: f64 = -9.0
+/// Alto libre para caminar sin tocar la cabeza.
+priv const HEADROOM: f64 = 1.95
+
+/// La grilla mientras se talla.
+priv struct Clay {
+    x0: f64 = 0.0
+    z0: f64 = 0.0
+    side: u64 = 0
+    /// Metros a la pared, positivo adentro.
+    inner: Vec<f32> = []
+    weight: Vec<f32> = []
+    low: Vec<f32> = []
+    high: Vec<f32> = []
+    arch: Vec<f32> = []
+    /// Lo de la galería que se está tallando.
+    own: Vec<f32> = []
+    /// El terreno, en los mismos vértices; solo donde hay cueva cerca.
+    top: Vec<f32> = []
+}
+
+priv const UNKNOWN: f64 = -9000.0
+
+/// Medidas de la grilla: lo que ocupa el plano, con margen.
+priv fn clay_for(p: Plan) -> Clay {
+    let x0: f64 = 1e9
+    let z0: f64 = 1e9
+    let x1: f64 = -1e9
+    let z1: f64 = -1e9
+    for t in p.tubes {
+        let r = most(t.ra, t.rb) + 4.0
+        x0 = least(x0, least(t.ax, t.bx) - r)
+        z0 = least(z0, least(t.az, t.bz) - r)
+        x1 = most(x1, most(t.ax, t.bx) + r)
+        z1 = most(z1, most(t.az, t.bz) + r)
+    }
+    let c = Clay { x0: x0.floor(), z0: z0.floor() }
+    let metres = most(x1 - c.x0, z1 - c.z0).floor() + 1.0
+    c.side = metres.to_u64() * PER_METRE + 1
+    let all = c.side * c.side
+    c.inner = Vec.filled(all, FAR_IN.to_f32())
+    c.own = Vec.filled(all, FAR_IN.to_f32())
+    c.weight = Vec.filled(all, 0.0)
+    c.low = Vec.filled(all, 0.0)
+    c.high = Vec.filled(all, 0.0)
+    c.arch = Vec.filled(all, 0.0)
+    c.top = Vec.filled(all, UNKNOWN.to_f32())
+    c
+}
+
+@derive(Copy)
+priv struct Span { x0: u64, z0: u64, x1: u64, z1: u64 }
+
+priv fn span_of(c: Clay, t: Tube, reach: f64) -> Span {
+    let r = most(t.ra, t.rb) + reach
+    let last = (c.side - 1).to_f64()
+    Span {
+        x0: clamped(((least(t.ax, t.bx) - r - c.x0) / STEP).floor(), 0.0, last).to_u64()
+        z0: clamped(((least(t.az, t.bz) - r - c.z0) / STEP).floor(), 0.0, last).to_u64()
+        x1: clamped(((most(t.ax, t.bx) + r - c.x0) / STEP).floor() + 1.0, 0.0, last).to_u64()
+        z1: clamped(((most(t.az, t.bz) + r - c.z0) / STEP).floor() + 1.0, 0.0, last).to_u64()
+    }
+}
+
+/// Suma un tramo a lo de su galería.
+priv fn carve_tube(mut c: Clay, t: Tube, ledges: [Ledge], seed: u32) {
+    let s = span_of(c, t, 3.0)
+    let dx = t.bx - t.ax
+    let dz = t.bz - t.az
+    let square = dx * dx + dz * dz
+    for iz in s.z0..=s.z1 {
+        let z = c.z0 + iz.to_f64() * STEP
+        for ix in s.x0..=s.x1 {
+            let x = c.x0 + ix.to_f64() * STEP
+            let k = if square > 1e-9 { clamped(((x - t.ax) * dx + (z - t.az) * dz) / square, 0.0, 1.0) } else { 0.0 }
+            let ex = x - t.ax - dx * k
+            let ez = z - t.az - dz * k
+            let e = t.ra + (t.rb - t.ra) * k - (ex * ex + ez * ez).sqrt()
+            if e < -3.0 { continue }
+            if t.side != 0 {
+                let hidden = false
+                for l in ledges {
+                    let lx = x - l.x
+                    let lz = z - l.z
+                    if lx * lx + lz * lz > CUT_REACH * CUT_REACH { continue }
+                    let past = lx * l.nx + lz * l.nz + wobble(seed ^ 77, x * 0.6, z * 0.6) * 0.45
+                    if (t.side == 1) == (past > 0.0) { hidden = true }
+                }
+                if hidden { continue }
+            }
+            let i = iz * c.side + ix
+            if e > c.own[i].to_f64() { c.own[i] = e.to_f32() }
+            let w = e + BLEND
+            if w <= 0.0 { continue }
+            w = w * w
+            c.weight[i] = (c.weight[i].to_f64() + w).to_f32()
+            c.low[i] = (c.low[i].to_f64() + w * (t.floor_a + (t.floor_b - t.floor_a) * k)).to_f32()
+            c.high[i] = (c.high[i].to_f64() + w * (t.roof_a + (t.roof_b - t.roof_a) * k)).to_f32()
+            c.arch[i] = (c.arch[i].to_f64() + w * t.arch).to_f32()
+        }
+    }
+}
+
+/// Junta la galería terminada con el resto, redondeando el encuentro.
+priv fn merge_path(mut c: Clay, tubes: [Tube], from: u64, to: u64) {
+    for n in from..to {
+        let s = span_of(c, tubes[n], 3.0)
+        for iz in s.z0..=s.z1 {
+            for i in iz * c.side + s.x0..iz * c.side + s.x1 + 1 {
+                let own = c.own[i].to_f64()
+                if own <= FAR_IN { continue }
+                let was = c.inner[i].to_f64()
+                let near = most(1.3 - (own - was).abs(), 0.0) / 1.3
+                c.inner[i] = (most(own, was) + near * near * 0.33).to_f32()
+                c.own[i] = FAR_IN.to_f32()
+            }
+        }
+    }
+}
+
+/// El terreno en un vértice de la grilla: los de medio metro caen en el medio de un lado o de la diagonal.
+priv fn top_at(w: amon.worldgen.World, mut c: Clay, ix: u64, iz: u64) -> f64 {
+    let i = iz * c.side + ix
+    let known = c.top[i].to_f64()
+    if known > UNKNOWN { return known }
+    let odd_x = ix % 2
+    let odd_z = iz % 2
+    let h: f64 = 0.0
+    if odd_x == 0 && odd_z == 0 {
+        h = amon.worldgen.height_at(w, c.x0 + ix.to_f64() * STEP, c.z0 + iz.to_f64() * STEP).to_f32().to_f64()
+    } else if odd_x == 1 && odd_z == 1 {
+        h = (top_at(w, mut c, ix + 1, iz - 1) + top_at(w, mut c, ix - 1, iz + 1)) * 0.5
+    } else {
+        h = (top_at(w, mut c, ix - odd_x, iz - odd_z) + top_at(w, mut c, ix + odd_x, iz + odd_z)) * 0.5
+    }
+    c.top[i] = h.to_f32()
+    h
+}
+
+/// Talla el plano. Deja `floor` y `roof` de `out`.
+priv fn carve(w: amon.worldgen.World, p: Plan, seed: u32, mut c: Clay, mut out: Cave) {
+    // Las galerías van de a una: los tramos de cada una están seguidos, salvo los lóbulos, que comparten el de su sala.
+    let from: u64 = 0
+    while from < p.tubes.len() {
+        let to = from + 1
+        while to < p.tubes.len() && p.tubes[to].path == p.tubes[from].path { to += 1 }
+        for n in from..to { carve_tube(mut c, p.tubes[n], p.ledges, seed) }
+        merge_path(mut c, p.tubes, from, to)
+        from = to
+    }
+    let all = c.side * c.side
+    out.x0 = c.x0
+    out.z0 = c.z0
+    out.side = c.side
+    out.floor = Vec.filled(all, SOLID.to_f32())
+    out.roof = Vec.filled(all, (-SOLID).to_f32())
+    for iz in 0..c.side {
+        let z = c.z0 + iz.to_f64() * STEP
+        for ix in 0..c.side {
+            let i = iz * c.side + ix
+            let weight = c.weight[i].to_f64()
+            if weight <= 0.0 { continue }
+            let x = c.x0 + ix.to_f64() * STEP
+            let near: f64 = 1e9
+            for m in p.mouths { near = least(near, ((x - m.x) * (x - m.x) + (z - m.z) * (z - m.z)).sqrt()) }
+            // Lejos de la boca las paredes se muerden más.
+            let rough = 0.6 + 0.4 * soft(6.0, 16.0, near)
+            let e = c.inner[i].to_f64() + rough * (wobble(seed ^ 11, x * 0.23, z * 0.23) * 0.6 + wobble(seed ^ 12, x * 0.71, z * 0.71) * 0.24)
+            let low = c.low[i].to_f64() / weight
+            let tall = c.high[i].to_f64() / weight - low
+            let arch = most(c.arch[i].to_f64() / weight, 1.3)
+            // Piso y techo se juntan a una altura que va cambiando: si no, queda una línea pareja por toda la cueva.
+            let share = WAIST + wobble(seed ^ 41, x * 0.13, z * 0.13) * 0.2
+            let waist = low + tall * share
+            let floor: f64 = 0.0
+            let roof: f64 = 0.0
+            if e > 0.0 {
+                let foot = 1.0 - least(e / FOOT, 1.0)
+                let vault = 1.0 - least(e / arch, 1.0)
+                let fade = least(e / 1.5, 1.0)
+                floor = low + foot * foot * tall * share + fade * (wobble(seed ^ 21, x * 0.31, z * 0.31) * 0.14 + wobble(seed ^ 22, x * 1.1, z * 1.1) * 0.045)
+                roof = low + tall - vault * vault * tall * (1.0 - share) - fade * (0.35 + wobble(seed ^ 31, x * 0.27, z * 0.27) * 0.4 + wobble(seed ^ 32, x * 0.83, z * 0.83) * 0.2)
+            } else {
+                floor = waist - e * ROCK_SLOPE
+                roof = waist + e * ROCK_SLOPE
+            }
+            let top = top_at(w, mut c, ix, iz)
+            // Siempre queda roca arriba, menos en la boca.
+            let cover = 1.9 * soft(MOUTH_RUN + 1.5, MOUTH_RUN + 6.0, near)
+            if cover > 0.0 { roof = least(roof, top - cover) }
+            c.inner[i] = e.to_f32()
+            out.floor[i] = floor.to_f32()
+            out.roof[i] = roof.to_f32()
+        }
+    }
+}
+
+/// Aire de verdad en ese vértice, debajo del terreno.
+@inline
+priv fn is_air(c: Clay, out: Cave, i: u64) -> bool {
+    let floor = out.floor[i]
+    floor < out.roof[i] && floor < c.top[i]
+}
+/// Sin techo: el hueco pasa por encima del terreno.
+@inline
+priv fn is_cut(c: Clay, out: Cave, i: u64) -> bool { is_air(c, out, i) && out.roof[i] >= c.top[i] }
+
+/// ¿Se puede estar parado ahí? Con lugar para la cabeza y para los hombros.
+priv fn can_stand(c: Clay, out: Cave, i: u64) -> bool {
+    if !is_air(c, out, i) || c.inner[i] < 0.55 { return false }
+    is_cut(c, out, i) || out.roof[i].to_f64() - out.floor[i].to_f64() >= HEADROOM
+}
+
+/// La luz del día camina desde lo que está a cielo abierto y se gasta en el camino.
+priv fn let_light_in(c: Clay, mut out: Cave) {
+    let all = c.side * c.side
+    let far: Vec<f32> = Vec.filled(all, 1e6)
+    let queue: Vec<u64> = []
+    for i in 0..all {
+        // La rampa de entrada, antes de meterse en el terreno, también está a la luz.
+        if is_cut(c, out, i) || (c.weight[i] > 0.0 && out.floor[i] >= c.top[i] && c.inner[i] > 0.0) {
+            far[i] = 0.0
+            queue.push(i)
+        }
+    }
+    let at: u64 = 0
+    let side = c.side.to_i64()
+    while at < queue.len() {
+        let i = queue[at]
+        at += 1
+        let here = far[i].to_f64()
+        if here > DAYLIGHT { continue }
+        let x = (i % c.side).to_i64()
+        let z = (i / c.side).to_i64()
+        for dz in -1i64..2 {
+            for dx in -1i64..2 {
+                let nx = x + dx
+                let nz = z + dz
+                if (dx == 0 && dz == 0) || nx < 0 || nz < 0 || nx >= side || nz >= side { continue }
+                let n = (nz * side + nx).to_u64()
+                if !is_air(c, out, n) { continue }
+                let next = here + (if dx != 0 && dz != 0 { 0.7071067811865476 } else { 0.5 })
+                if next + 0.01 < far[n].to_f64() {
+                    far[n] = next.to_f32()
+                    queue.push(n)
+                }
+            }
+        }
+    }
+    out.light = Vec.filled(all, 0)
+    for i in 0..all {
+        let k = most(1.0 - far[i].to_f64() / DAYLIGHT, 0.0)
+        if k > 0.0 { out.light[i] = (k * k * k * 255.0 + 0.5).floor().to_u8() }
+    }
+    // La roca toma la luz del hueco que tiene al lado: si no, el borde queda oscuro.
+    for _ in 0..3 {
+        let was = out.light.clone()
+        for iz in 1..c.side - 1 {
+            for ix in 1..c.side - 1 {
+                let i = iz * c.side + ix
+                if is_air(c, out, i) { continue }
+                let best = was[i]
+                for n in [i - 1, i + 1, i - c.side, i + c.side] { if was[n] > best { best = was[n] } }
+                out.light[i] = best
+            }
+        }
+    }
+    // Donde no hay nada tallado es a cielo abierto: el pasto de al lado de la rampa no se oscurece.
+    for i in 0..all { if c.weight[i] <= 0.0 || out.floor[i] >= c.top[i] { out.light[i] = 255 } }
+}
+
+/// Todo lo que se alcanza desde `starts`; con `back`, desde dónde se llega a ellos. Caer siempre se puede; subir, no.
+priv fn reach(c: Clay, out: Cave, starts: [u64], back: bool) -> Vec<bool> {
+    let all = c.side * c.side
+    let seen: Vec<bool> = Vec.filled(all, false)
+    let queue: Vec<u64> = []
+    for i in starts {
+        if seen[i] { continue }
+        seen[i] = true
+        queue.push(i)
+    }
+    let at: u64 = 0
+    while at < queue.len() {
+        let i = queue[at]
+        at += 1
+        let x = i % c.side
+        let z = i / c.side
+        if x == 0 || z == 0 || x + 1 >= c.side || z + 1 >= c.side { continue }
+        for n in [i - 1, i + 1, i - c.side, i + c.side] {
+            if seen[n] || !can_stand(c, out, n) { continue }
+            let climb = out.floor[n].to_f64() - out.floor[i].to_f64()
+            if (if back { -climb } else { climb }) > 0.5 { continue }
+            seen[n] = true
+            queue.push(n)
+        }
+    }
+    seen
+}
+
+/// Los vértices donde se puede estar parado junto a una boca.
+priv fn doorstep(c: Clay, out: Cave, m: Mouth, mut found: Vec<u64>) {
+    for iz in 0..c.side {
+        for ix in 0..c.side {
+            let i = iz * c.side + ix
+            let dx = c.x0 + ix.to_f64() * STEP - m.x
+            let dz = c.z0 + iz.to_f64() * STEP - m.z
+            if dx * dx + dz * dz < 16.0 && can_stand(c, out, i) { found.push(i) }
+        }
+    }
+}
+
+/// ¿Se llega caminando a todas las salas y a la otra boca, y de todo lo que se alcanza se puede volver a salir?
+priv fn is_walkable(c: Clay, out: Cave, p: Plan) -> bool {
+    let doors: Vec<u64> = []
+    for m in p.mouths {
+        let own: Vec<u64> = []
+        doorstep(c, out, m, mut own)
+        if own.is_empty() { return false }
+        for i in own { doors.push(i) }
+    }
+    let first: Vec<u64> = []
+    doorstep(c, out, p.mouths[0], mut first)
+    let there = reach(c, out, first, false)
+    let home = reach(c, out, first, true)
+    for i in 0..there.len() { if there[i] && !home[i] { return false } }
+    for i in doors { if !there[i] { return false } }
+    for r in p.rooms {
+        let ix = clamped(((r.x - c.x0) / STEP + 0.5).floor(), 0.0, (c.side - 1).to_f64()).to_u64()
+        let iz = clamped(((r.z - c.z0) / STEP + 0.5).floor(), 0.0, (c.side - 1).to_f64()).to_u64()
+        if !there[iz * c.side + ix] { return false }
+    }
+    // Y que la rampa llegue afuera: la fila de la puerta sale a menos de un paso del terreno.
+    for m in p.mouths {
+        let open = false
+        for i in doors {
+            let dx = c.x0 + (i % c.side).to_f64() * STEP - m.x
+            let dz = c.z0 + (i / c.side).to_f64() * STEP - m.z
+            if dx * dx + dz * dz < 16.0 && is_cut(c, out, i) && c.top[i].to_f64() - out.floor[i].to_f64() < 0.5 { open = true }
+        }
+        if !open { return false }
+    }
+    true
+}

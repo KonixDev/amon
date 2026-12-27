@@ -1,0 +1,476 @@
+/// El plano de una cueva: salas unidas por galerías que en el mapa nunca se cruzan, a distintas alturas. Cada plano se arma
+/// con módulos (entrada, sala, vuelta, bifurcación, pozo de agua, salto, rincón, segunda boca) y números de la semilla.
+namespace amon.caves
+
+/// Un tramo de galería, o una sala si los dos extremos son el mismo punto.
+@derive(Copy)
+priv struct Tube {
+    ax: f64, az: f64, bx: f64, bz: f64
+    ra: f64, rb: f64
+    floor_a: f64, floor_b: f64
+    roof_a: f64, roof_b: f64
+    /// Metros de la pared hacia adentro en los que el techo termina de subir.
+    arch: f64
+    /// Galería a la que pertenece: las salas van primero.
+    path: u32
+    /// Con un salto en el medio: 1 = solo del lado alto; 2 = solo del bajo.
+    side: u8 = 0
+}
+
+/// Un salto: el corte pasa por el punto y `nx, nz` mira al lado bajo.
+@derive(Copy)
+priv struct Ledge { x: f64, z: f64, nx: f64, nz: f64 }
+
+/// Un punto del eje de una galería, para que otra no se le acerque.
+@derive(Copy)
+priv struct Bead { x: f64, z: f64, r: f64, path: u32, a: u64, b: u64, drop: bool = false }
+
+priv struct Plan {
+    rooms: Vec<Room> = []
+    /// El tramo de cada sala en `tubes`.
+    bodies: Vec<u64> = []
+    tubes: Vec<Tube> = []
+    beads: Vec<Bead> = []
+    ledges: Vec<Ledge> = []
+    mouths: Vec<Mouth> = []
+    paths: u32 = 1
+    ok: bool = true
+}
+
+priv const NO_ROOM: u64 = 9999
+/// Roca que queda entre dos galerías, y entre el techo y el terreno.
+priv const WALL: f64 = 2.4
+priv const COVER: f64 = 2.1
+/// Lo más empinado que puede ser el piso de una galería.
+priv const STEEP: f64 = 0.58
+/// Metros desde la boca en los que ya hay techo.
+priv const MOUTH_RUN: f64 = 9.0
+priv const MOUTH_ROOF: f64 = 3.3
+priv const MOUTH_RADIUS: f64 = 2.5
+
+/// Ejes de la cueva: `u` hacia adentro desde la boca y `v` de costado.
+@derive(Copy)
+priv struct Axes { x: f64, z: f64, dx: f64, dz: f64, flip: f64 }
+@inline
+priv fn Axes.x_of(a: Axes, u: f64, v: f64) -> f64 { a.x + a.dx * u - a.dz * v * a.flip }
+@inline
+priv fn Axes.z_of(a: Axes, u: f64, v: f64) -> f64 { a.z + a.dz * u + a.dx * v * a.flip }
+
+@inline
+priv fn ground(w: amon.worldgen.World, x: f64, z: f64) -> f64 { amon.worldgen.height_at(w, x, z) }
+
+/// Lo más bajo del terreno sobre un disco.
+priv fn lowest_over(w: amon.worldgen.World, x: f64, z: f64, r: f64) -> f64 {
+    let low = ground(w, x, z)
+    for k in 0u64..8 {
+        for ring in [0.5f64, 1.0] { low = least(low, ground(w, x + DIR_X[k * 2] * r * ring, z + DIR_Z[k * 2] * r * ring)) }
+    }
+    low
+}
+
+/// Pone una sala con el piso en `floor`, o más abajo si el terreno no la tapa. Devuelve su número.
+priv fn add_room(w: amon.worldgen.World, mut p: Plan, a: Axes, u: f64, v: f64, radius: f64, height: f64, floor: f64, role: u8) -> u64 {
+    let x = a.x_of(u, v)
+    let z = a.z_of(u, v)
+    let y = least(floor, lowest_over(w, x, z, radius + 1.5) - height - COVER - 0.4)
+    for r in p.rooms {
+        let gap = radius + r.radius + WALL
+        if (r.x - x) * (r.x - x) + (r.z - z) * (r.z - z) < gap * gap { p.ok = false }
+    }
+    p.bodies.push(p.tubes.len())
+    p.rooms.push(Room { x, z, radius, floor: y, roof: y + height, role })
+    p.tubes.push(Tube { ax: x, az: z, bx: x, bz: z, ra: radius, rb: radius, floor_a: y, floor_b: y, roof_a: y + height, roof_b: y + height, arch: radius * 0.6, path: p.paths })
+    p.paths += 1
+    p.rooms.len() - 1
+}
+
+/// Un lóbulo pegado a una sala, para que no sea redonda.
+priv fn add_lobe(mut p: Plan, mut d: Dice, room: u64) {
+    let r = p.rooms[room]
+    let k = roll_of(mut d, 16)
+    let away = r.radius * roll(mut d, 0.35, 0.55)
+    let size = r.radius * roll(mut d, 0.6, 0.72)
+    let x = r.x + DIR_X[k] * away
+    let z = r.z + DIR_Z[k] * away
+    let body = p.tubes[p.bodies[room]]
+    let roof = r.floor + (r.roof - r.floor) * roll(mut d, 0.6, 0.85)
+    p.tubes.push(Tube { ax: x, az: z, bx: x, bz: z, ra: size, rb: size, roof_a: roof, roof_b: roof, arch: size * 0.6, ..body })
+}
+
+/// Dobla las esquinas de un camino: cada una se cambia por dos puntos, a un cuarto y a tres cuartos.
+priv fn rounded_corners(from: [f64]) -> Vec<f64> {
+    let n = from.len() / 2
+    let out: Vec<f64> = [from[0], from[1]]
+    for i in 0..n - 1 {
+        let ax = from[i * 2]
+        let az = from[i * 2 + 1]
+        let bx = from[i * 2 + 2]
+        let bz = from[i * 2 + 3]
+        if i > 0 {
+            out.push(ax + (bx - ax) * 0.25)
+            out.push(az + (bz - az) * 0.25)
+        }
+        if i + 2 < n {
+            out.push(ax + (bx - ax) * 0.75)
+            out.push(az + (bz - az) * 0.75)
+        }
+    }
+    out.push(from[n * 2 - 2])
+    out.push(from[n * 2 - 1])
+    out
+}
+
+/// Un camino en el mapa con puntos a no más de 2,5 m. De a 3: x, z y metros recorridos.
+priv fn walk_line(points: [f64]) -> Vec<f64> {
+    let line = rounded_corners(points)
+    line = rounded_corners(line)
+    let out: Vec<f64> = [line[0], line[1], 0.0]
+    let far: f64 = 0.0
+    for i in 0..line.len() / 2 - 1 {
+        let ax = line[i * 2]
+        let az = line[i * 2 + 1]
+        let dx = line[i * 2 + 2] - ax
+        let dz = line[i * 2 + 3] - az
+        let long = (dx * dx + dz * dz).sqrt()
+        let parts = (long / 2.5).floor() + 1.0
+        for k in 1..parts.to_u64() + 1 {
+            let t = k.to_f64() / parts
+            out.push(ax + dx * t)
+            out.push(az + dz * t)
+            out.push(far + long * t)
+        }
+        far += long
+    }
+    out
+}
+
+/// Una galería de una sala a otra, pasando por `middle`: de a 4, entre qué `u` y entre qué `v` cae cada punto. `wide` = radio, de a otro. `drop` = con un salto en el medio.
+priv fn add_path(w: amon.worldgen.World, mut p: Plan, mut d: Dice, a: Axes, from: u64, to: u64, middle: [f64], wide: [f64; 2], drop: bool) {
+    let radius = roll(mut d, wide[0], wide[1])
+    let one = p.rooms[from]
+    let two = p.rooms[to]
+    let points: Vec<f64> = [one.x, one.z]
+    for i in 0..middle.len() / 4 {
+        let u = roll(mut d, middle[i * 4], middle[i * 4 + 1])
+        let v = roll(mut d, middle[i * 4 + 2], middle[i * 4 + 3])
+        points.push(a.x_of(u, v))
+        points.push(a.z_of(u, v))
+    }
+    points.push(two.x)
+    points.push(two.z)
+    let line = walk_line(points)
+    let n = line.len() / 3
+    let long = line[n * 3 - 1]
+    let start = one.radius * 0.75
+    let end = long - two.radius * 0.75
+    if end - start < 2.0 {
+        p.ok = false
+        return
+    }
+    let height = roll(mut d, 2.9, 3.5)
+    // Donde el terreno baja, la galería se comba para no asomar.
+    let sag: f64 = 0.0
+    if !drop {
+        for i in 0..n {
+            let k = clamped((line[i * 3 + 2] - start) / (end - start), 0.0, 1.0)
+            let bump = 4.0 * k * (1.0 - k)
+            if bump < 0.1 { continue }
+            let over = one.floor + (two.floor - one.floor) * k + height + COVER - lowest_over(w, line[i * 3], line[i * 3 + 1], radius)
+            sag = most(sag, over / bump)
+        }
+    }
+    if sag > 5.0 { p.ok = false }
+    let path = p.paths
+    p.paths += 1
+    let half = long * 0.5
+    let cut: Option<Ledge> = .None
+    let before: (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    for i in 0..n {
+        let x = line[i * 3]
+        let z = line[i * 3 + 1]
+        let s = line[i * 3 + 2]
+        let k = clamped((s - start) / (end - start), 0.0, 1.0)
+        let r = radius * roll(mut d, 0.88, 1.14)
+        let floor = one.floor + (two.floor - one.floor) * k - sag * 4.0 * k * (1.0 - k)
+        let roof = floor + height
+        if i > 0 {
+            let run = s - line[i * 3 - 1]
+            if !drop && (floor - before.2).abs() > STEEP * run { p.ok = false }
+            let tube = Tube { ax: before.0, az: before.1, bx: x, bz: z, ra: before.3, rb: r, floor_a: before.2, floor_b: floor, roof_a: before.2 + height, roof_b: roof, arch: radius * 0.8, path }
+            if drop {
+                // Dos mesetas y el corte justo en el medio, con el mismo techo.
+                let top = most(one.floor + height, two.floor + height)
+                tube.roof_a = top
+                tube.roof_b = top
+                if (s + line[i * 3 - 1]) * 0.5 < half {
+                    tube.floor_a = one.floor
+                    tube.floor_b = one.floor
+                    tube.side = 1
+                } else {
+                    tube.floor_a = two.floor
+                    tube.floor_b = two.floor
+                    tube.side = 2
+                }
+                if cut.is_none() && s >= half {
+                    let long_step = most(run, 1e-6)
+                    cut = .Some(Ledge { x: (before.0 + x) * 0.5, z: (before.1 + z) * 0.5, nx: (x - before.0) / long_step, nz: (z - before.1) / long_step })
+                }
+            }
+            p.tubes.push(tube)
+            // Los dos lados llegan hasta pasar el corte.
+            if drop && (s - half).abs() < 3.5 {
+                let other = tube
+                other.side = 3 - tube.side
+                other.floor_a = if other.side == 1 { one.floor } else { two.floor }
+                other.floor_b = other.floor_a
+                p.tubes.push(other)
+            }
+        }
+        p.beads.push(Bead { x, z, r: radius, path, a: from, b: to, drop })
+        before = (x, z, floor, r)
+    }
+    if cut is .Some(c) { p.ledges.push(c) }
+    if drop {
+        p.tubes[p.bodies[from]].side = 1
+        p.tubes[p.bodies[to]].side = 2
+    }
+}
+
+/// De la boca a la primera sala: baja rápido hasta tener techo y después, parejo.
+priv fn add_entry(w: amon.worldgen.World, mut p: Plan, mut d: Dice, m: Mouth, room: u64, points: [f64]) {
+    let to = p.rooms[room]
+    let line = walk_line(points)
+    let n = line.len() / 3
+    let long = line[n * 3 - 1]
+    let end = long - to.radius * 0.75
+    // Los primeros metros del camino están afuera, antes de la boca.
+    let out_x = points[0] - m.x
+    let out_z = points[1] - m.z
+    let outside = (out_x * out_x + out_z * out_z).sqrt()
+    let inner = lowest_over(w, m.x + m.in_x * MOUTH_RUN, m.z + m.in_z * MOUTH_RUN, 1.5)
+    let fast = clamped((MOUTH_ROOF + 0.7 - (inner - m.y)) / MOUTH_RUN, 0.14, 0.56)
+    let turn = outside + MOUTH_RUN + 2.0
+    let knee = m.y - fast * (turn - outside)
+    if end < turn + 3.0 {
+        p.ok = false
+        return
+    }
+    let slow = (knee - to.floor) / (end - turn)
+    if slow > STEEP || slow < -STEEP { p.ok = false }
+    let path = p.paths
+    p.paths += 1
+    let before: (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    for i in 0..n {
+        let x = line[i * 3]
+        let z = line[i * 3 + 1]
+        let s = line[i * 3 + 2]
+        // Antes de la boca sube de golpe: la roca no se asoma sobre el pasto.
+        let floor = if s < outside { m.y + 0.8 * (outside - s) } else if s <= turn { m.y - fast * (s - outside) } else if s < end { knee - slow * (s - turn) } else { to.floor }
+        let r = MOUTH_RADIUS * (if s < turn { 1.0 } else { roll(mut d, 0.84, 1.08) })
+        if s > turn + 1.0 && s < end && floor + MOUTH_ROOF + COVER > ground(w, x, z) { p.ok = false }
+        if i > 0 {
+            p.tubes.push(Tube {
+                ax: before.0, az: before.1, bx: x, bz: z, ra: before.3, rb: r, floor_a: before.2, floor_b: floor
+                roof_a: before.2 + MOUTH_ROOF, roof_b: floor + MOUTH_ROOF, arch: MOUTH_RADIUS * 0.8, path
+            })
+        }
+        p.beads.push(Bead { x, z, r: MOUTH_RADIUS, path, a: NO_ROOM, b: room })
+        before = (x, z, floor, r)
+    }
+    p.mouths.push(m)
+}
+
+/// ¿Dos galerías, o una galería y una sala ajena, quedan demasiado cerca?
+priv fn is_tangled(p: Plan) -> bool {
+    for i in 0..p.beads.len() {
+        let one = p.beads[i]
+        for k in 0..p.rooms.len() {
+            if k == one.a || k == one.b { continue }
+            let r = p.rooms[k]
+            let gap = one.r + r.radius + WALL
+            if (r.x - one.x) * (r.x - one.x) + (r.z - one.z) * (r.z - one.z) < gap * gap { return true }
+        }
+        for j in i + 1..p.beads.len() {
+            let two = p.beads[j]
+            if two.path == one.path { continue }
+            let gap = one.r + two.r + WALL
+            if (two.x - one.x) * (two.x - one.x) + (two.z - one.z) * (two.z - one.z) >= gap * gap { continue }
+            // Al salir de la misma sala están juntas a la fuerza; dos galerías pueden compartir las dos puntas.
+            let excused = false
+            for room in [one.a, one.b] {
+                if room == NO_ROOM || (room != two.a && room != two.b) { continue }
+                let r = p.rooms[room]
+                let near = r.radius + 4.5
+                if (r.x - one.x) * (r.x - one.x) + (r.z - one.z) * (r.z - one.z) <= near * near { excused = true }
+            }
+            if !excused { return true }
+        }
+    }
+    false
+}
+
+/// Terreno seco y caminable delante de una boca, y que adentro suba lo suficiente para taparla.
+priv fn mouth_works(w: amon.worldgen.World, m: Mouth) -> bool {
+    if m.y < 3.0 { return false }
+    let last = m.y
+    for i in 1u64..11 {
+        let x = m.x - m.in_x * i.to_f64()
+        let z = m.z - m.in_z * i.to_f64()
+        let h = ground(w, x, z)
+        if (h - last).abs() > 0.8 || amon.worldgen.water_level_at(w, x, z).is_some() { return false }
+        last = h
+    }
+    // De costado no puede ser un barranco: la rampa se saldría por el flanco.
+    for side in [-1.0f64, 1.0] {
+        let h = ground(w, m.x - m.in_z * side * 4.0, m.z + m.in_x * side * 4.0)
+        if (h - m.y).abs() > 2.6 { return false }
+        let deep = ground(w, m.x + m.in_x * MOUTH_RUN - m.in_z * side * 3.0, m.z + m.in_z * MOUTH_RUN + m.in_x * side * 3.0)
+        if deep < m.y - 0.56 * MOUTH_RUN + MOUTH_ROOF + 0.4 { return false }
+    }
+    ground(w, m.x + m.in_x * MOUTH_RUN, m.z + m.in_z * MOUTH_RUN) >= m.y - 0.56 * MOUTH_RUN + MOUTH_ROOF + 0.7
+}
+
+/// Las bocas posibles de un sitio, de mejor a peor: las que entran en la ladera.
+priv fn mouths_of(w: amon.worldgen.World, s: amon.worldgen.Site, seed: u32) -> Vec<Mouth> {
+    let found: Vec<(f64, Mouth)> = []
+    for ring in 0u64..4 {
+        let away = s.radius * (0.42 + 0.13 * ring.to_f64())
+        for k in 0u64..16 {
+            // Alrededor del centro, mirando al centro o un poco de costado.
+            for lean in [0u64, 1, 15] {
+                let x = s.x - DIR_X[k] * away
+                let z = s.z - DIR_Z[k] * away
+                let way = (k + lean) % 16
+                let m = Mouth { x, y: ground(w, x, z), z, in_x: DIR_X[way], in_z: DIR_Z[way] }
+                if !mouth_works(w, m) { continue }
+                let rise = ground(w, x + m.in_x * 8.0, z + m.in_z * 8.0) - m.y
+                let deep = ground(w, x + m.in_x * s.radius * 0.6, z + m.in_z * s.radius * 0.6) - m.y
+                let value = least(rise, 6.0) + least(deep, 14.0) * 0.4 + mix32(seed, (ring * 100 + k).to_u32(), lean.to_u32()).to_f64() / TWO_32 * 2.5
+                found.push((value, m))
+            }
+        }
+    }
+    found.sort_by { a, b => if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { Ordering.Equal } }
+    let out: Vec<Mouth> = []
+    for f in found { out.push(f.1) }
+    out
+}
+
+/// Cuevas chicas: una vuelta y una o dos salas.
+priv fn small_plan(w: amon.worldgen.World, m: Mouth, mut d: Dice) -> Plan {
+    let p = Plan {}
+    let a = Axes { x: m.x, z: m.z, dx: m.in_x, dz: m.in_z, flip: if roll(mut d, 0.0, 1.0) < 0.5 { 1.0 } else { -1.0 } }
+    let shape = roll_of(mut d, 3)
+    if shape == 0 {
+        // Dos salas y dos galerías: se da la vuelta entera.
+        let v1 = roll(mut d, 0.0, 3.0)
+        let one = add_room(w, mut p, a, roll(mut d, 20.0, 22.0), v1, roll(mut d, 4.6, 5.6), roll(mut d, 4.2, 5.2), m.y - 4.0, Role.HALL)
+        let u2 = roll(mut d, 41.0, 45.0)
+        let two = add_room(w, mut p, a, u2, roll(mut d, -3.0, 2.0), roll(mut d, 5.0, 6.4), roll(mut d, 4.6, 6.0), p.rooms[one].floor - roll(mut d, 0.6, 2.6), Role.DEEP)
+        add_path(w, mut p, mut d, a, one, two, [28.0, 30.0, 9.0, 11.0, 35.0, 37.0, 9.0, 11.5], [1.9, 2.3], false)
+        add_path(w, mut p, mut d, a, one, two, [28.0, 30.0, -9.5, -7.0, 35.0, 37.0, -11.0, -8.0], [1.8, 2.2], false)
+        add_entry(w, mut p, mut d, m, one, [a.x_of(-5.0, 0.0), a.z_of(-5.0, 0.0), a.x_of(0.0, 0.0), a.z_of(0.0, 0.0), a.x_of(12.0, 0.0), a.z_of(12.0, 0.0), p.rooms[one].x, p.rooms[one].z])
+    } else if shape == 1 {
+        // Una curva cerrada y una sala grande.
+        let u = roll(mut d, 28.0, 32.0)
+        let one = add_room(w, mut p, a, u, roll(mut d, -5.0, -2.0), roll(mut d, 7.0, 8.4), roll(mut d, 5.5, 7.0), m.y - 5.0, Role.DEEP)
+        add_lobe(mut p, mut d, one)
+        add_lobe(mut p, mut d, one)
+        let bend = roll(mut d, 6.5, 9.0)
+        add_entry(w, mut p, mut d, m, one, [a.x_of(-5.0, 0.0), a.z_of(-5.0, 0.0), a.x_of(0.0, 0.0), a.z_of(0.0, 0.0), a.x_of(12.0, 0.0), a.z_of(12.0, 0.0), a.x_of(17.0, bend), a.z_of(17.0, bend), p.rooms[one].x, p.rooms[one].z])
+    } else {
+        // Dos salas en ese y un rincón ciego.
+        let one = add_room(w, mut p, a, roll(mut d, 20.0, 22.5), roll(mut d, 3.0, 6.0), roll(mut d, 5.0, 6.0), roll(mut d, 4.4, 5.4), m.y - 4.0, Role.HALL)
+        add_lobe(mut p, mut d, one)
+        let two = add_room(w, mut p, a, roll(mut d, 38.0, 42.0), roll(mut d, -9.0, -6.0), roll(mut d, 5.0, 6.4), roll(mut d, 4.6, 6.0), p.rooms[one].floor - roll(mut d, 0.8, 3.0), Role.DEEP)
+        add_lobe(mut p, mut d, two)
+        add_path(w, mut p, mut d, a, one, two, [30.0, 32.0, 3.0, 6.0], [1.9, 2.3], false)
+        let nook = add_room(w, mut p, a, roll(mut d, 28.0, 32.0), roll(mut d, 17.0, 19.0), roll(mut d, 3.5, 4.1), 3.5, p.rooms[one].floor + roll(mut d, 0.0, 1.0), Role.NOOK)
+        add_path(w, mut p, mut d, a, one, nook, [], [2.0, 2.3], false)
+        add_entry(w, mut p, mut d, m, one, [a.x_of(-5.0, 0.0), a.z_of(-5.0, 0.0), a.x_of(0.0, 0.0), a.z_of(0.0, 0.0), a.x_of(12.0, 0.0), a.z_of(12.0, 0.0), p.rooms[one].x, p.rooms[one].z])
+    }
+    p
+}
+
+/// Cuevas grandes: varias salas a distinta altura, bifurcación, agua, un salto y dos bocas.
+priv fn large_plan(w: amon.worldgen.World, s: amon.worldgen.Site, m: Mouth, mut d: Dice) -> Plan {
+    let p = Plan {}
+    let a = Axes { x: m.x, z: m.z, dx: m.in_x, dz: m.in_z, flip: if roll(mut d, 0.0, 1.0) < 0.5 { 1.0 } else { -1.0 } }
+    let shape = roll_of(mut d, 3)
+    let hall = add_room(w, mut p, a, roll(mut d, 25.0, 28.0), roll(mut d, -2.0, 2.0), roll(mut d, 7.0, 8.6), roll(mut d, 6.0, 7.5), m.y - roll(mut d, 4.5, 6.0), Role.HALL)
+    let base = p.rooms[hall].floor
+    let drop = roll(mut d, 3.0, 3.8)
+    let camp: u64 = 0
+    let pool: u64 = 0
+    let deep: u64 = 0
+    let ledge: u64 = 0
+    if shape < 2 {
+        // La rama del agua baja de a poco; la del campamento termina en un salto sobre el fondo.
+        let wide = if shape == 0 { 1.0 } else { 0.86 }
+        pool = add_room(w, mut p, a, roll(mut d, 47.0, 51.0), roll(mut d, 18.0, 21.0) * wide, roll(mut d, 7.5, 9.0), roll(mut d, 5.5, 7.0), base - roll(mut d, 1.5, 3.0), Role.POOL)
+        deep = add_room(w, mut p, a, roll(mut d, 77.0, 81.0), roll(mut d, 0.0, 4.0), roll(mut d, 9.0, 10.5), roll(mut d, 7.5, 9.0), p.rooms[pool].floor - roll(mut d, 1.0, 2.5), Role.DEEP)
+        ledge = add_room(w, mut p, a, roll(mut d, 66.0, 69.0), roll(mut d, -22.0, -19.0), roll(mut d, 4.6, 5.4), 4.4, p.rooms[deep].floor + drop, Role.LEDGE)
+        if (p.rooms[ledge].floor - p.rooms[deep].floor - drop).abs() > 0.01 { p.ok = false }
+        camp = add_room(w, mut p, a, roll(mut d, 45.0, 48.0), roll(mut d, -22.0, -18.5), roll(mut d, 6.0, 7.2), roll(mut d, 4.8, 6.0), (base + p.rooms[ledge].floor) * 0.5, Role.CAMP)
+        add_path(w, mut p, mut d, a, hall, pool, [35.0, 38.0, 13.0, 16.0], [2.2, 2.7], false)
+        add_path(w, mut p, mut d, a, pool, deep, [64.0, 67.0, 16.0, 19.0], [2.2, 2.6], false)
+        add_path(w, mut p, mut d, a, hall, camp, [34.0, 37.0, -14.0, -11.0], [2.0, 2.4], false)
+        add_path(w, mut p, mut d, a, camp, ledge, [57.0, 59.0, -26.0, -22.0], [1.9, 2.2], false)
+    } else {
+        // Un anillo arriba y el fondo en el medio: se llega por el agua o saltando desde el campamento.
+        camp = add_room(w, mut p, a, roll(mut d, 47.0, 50.0), roll(mut d, 23.0, 25.0), roll(mut d, 6.0, 7.0), roll(mut d, 4.8, 6.0), base + roll(mut d, -0.5, 0.5), Role.CAMP)
+        pool = add_room(w, mut p, a, roll(mut d, 78.0, 81.0), roll(mut d, -2.0, 2.0), roll(mut d, 7.5, 8.6), roll(mut d, 5.5, 7.0), base - roll(mut d, 2.0, 3.0), Role.POOL)
+        deep = add_room(w, mut p, a, roll(mut d, 53.0, 55.0), roll(mut d, -4.0, -2.0), roll(mut d, 8.0, 9.0), roll(mut d, 7.5, 9.0), base - drop, Role.DEEP)
+        ledge = camp
+        if p.rooms[camp].floor - p.rooms[deep].floor < 2.6 { p.ok = false }
+        let far = add_room(w, mut p, a, roll(mut d, 50.0, 53.0), roll(mut d, -29.0, -26.0), roll(mut d, 5.4, 6.4), roll(mut d, 4.6, 5.6), base - roll(mut d, 0.0, 1.0), Role.HALL)
+        add_path(w, mut p, mut d, a, hall, camp, [34.0, 36.0, 15.0, 18.0], [2.0, 2.4], false)
+        add_path(w, mut p, mut d, a, camp, pool, [66.0, 69.0, 21.0, 24.0], [2.0, 2.4], false)
+        add_path(w, mut p, mut d, a, hall, far, [34.0, 36.0, -19.0, -16.0], [2.0, 2.4], false)
+        add_path(w, mut p, mut d, a, far, pool, [68.0, 71.0, -24.0, -21.0], [2.0, 2.4], false)
+        add_path(w, mut p, mut d, a, pool, deep, [], [2.2, 2.5], false)
+    }
+    add_path(w, mut p, mut d, a, ledge, deep, [], [2.0, 2.3], true)
+    if !p.ok { return p }
+    for room in [hall, camp, deep] { add_lobe(mut p, mut d, room) }
+    add_entry(w, mut p, mut d, m, hall, [a.x_of(-5.0, 0.0), a.z_of(-5.0, 0.0), a.x_of(0.0, 0.0), a.z_of(0.0, 0.0), a.x_of(12.0, 0.0), a.z_of(12.0, 0.0), p.rooms[hall].x, p.rooms[hall].z])
+    if !p.ok || is_tangled(p) {
+        p.ok = false
+        return p
+    }
+    add_back_door(w, s, mut p, mut d, [camp, pool, ledge, hall], m)
+    p
+}
+
+/// La segunda boca: desde alguna sala, el camino más corto hasta donde el terreno baja a su altura.
+priv fn add_back_door(w: amon.worldgen.World, s: amon.worldgen.Site, mut p: Plan, mut d: Dice, rooms: [u64], first: Mouth) {
+    for number in rooms {
+        let room = p.rooms[number]
+        let turn = roll_of(mut d, 16)
+        let best: Option<Mouth> = .None
+        let shortest: f64 = 1e9
+        for i in 0u64..16 {
+            let k = (turn + i) % 16
+            let away = room.radius + 17.0
+            while away < 52.0 && away < shortest {
+                let x = room.x + DIR_X[k] * away
+                let z = room.z + DIR_Z[k] * away
+                let m = Mouth { x, y: ground(w, x, z), z, in_x: -DIR_X[k], in_z: -DIR_Z[k] }
+                away += 2.0
+                let from_site = (x - s.x) * (x - s.x) + (z - s.z) * (z - s.z)
+                if from_site > (s.radius + 6.0) * (s.radius + 6.0) { break }
+                if (x - first.x) * (x - first.x) + (z - first.z) * (z - first.z) < 900.0 || !mouth_works(w, m) { continue }
+                let trial = Plan { rooms: p.rooms.clone(), beads: p.beads.clone(), paths: p.paths }
+                add_entry(w, mut trial, mut d, m, number, [x - m.in_x * 5.0, z - m.in_z * 5.0, x, z, room.x, room.z])
+                if !trial.ok || is_tangled(trial) { continue }
+                shortest = away
+                best = .Some(m)
+            }
+        }
+        if best is .Some(m) {
+            add_entry(w, mut p, mut d, m, number, [m.x - m.in_x * 5.0, m.z - m.in_z * 5.0, m.x, m.z, room.x, room.z])
+            return
+        }
+    }
+    p.ok = false
+}

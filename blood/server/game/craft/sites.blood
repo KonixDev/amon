@@ -30,6 +30,11 @@ pub fn place_site_pieces(mut g: Core) {
         homes[number].spots(mut spots)
         let home = number
         number += 1
+        // Las cuevas llevan las suyas, adentro.
+        if amon.caves.is_cave(site.kind) {
+            base += SITE_SPOTS
+            continue
+        }
         rehome(mut g, base, spots)
         for k in 0..SITE_SPOTS {
             let spot = base + k
@@ -39,7 +44,7 @@ pub fn place_site_pieces(mut g: Core) {
             let found = if inside.is_some() { inside } else { find_site_spot(mut g, site, piece, spot) }
             let .Some(at) = found else { continue }
             let tier = amon.game.build_tier_of(piece)
-            let items = if k < SITE_CRATES { stock_crate(mut g) } else { amon.game.create_inventory(amon.game.container_slots(piece)) }
+            let items = if k < SITE_CRATES { fill_loose_crate(piece, mut g.random) } else { amon.game.create_inventory(amon.game.container_slots(piece)) }
             let id = g.new_id()
             let made = amon.protocol.BuildPiece {
                 id, piece, tier, pos: amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }, yaw: at.yaw,
@@ -51,13 +56,50 @@ pub fn place_site_pieces(mut g: Core) {
         rehome_recycler(mut g, site, home, base)
         base += SITE_SPOTS
     }
+    place_cave_crates(mut g, taken)
 }
 
-/// Lo que trae una caja de chatarra nueva o repuesta.
-pub fn stock_crate(mut g: Core) -> Vec<amon.protocol.InventorySlot> {
-    let crate = amon.game.fill_scrap_crate(mut g.random)
-    amon.game.add_rations(mut g.random, mut crate)
+/// Lugares numerados de las cuevas: 16 por cueva, desde acá.
+const CAVE_SPOTS: u32 = 0x10000
+
+/// Las cajas de adentro. En la chica, de chatarra; el fondo de la grande guarda lo mejor.
+priv fn place_cave_crates(mut g: Core, taken: Set<u32>) {
+    for i in 0..g.terrain.caves.dens.len() {
+        let spots: Vec<amon.caves.Spot> = []
+        if g.terrain.caves.dens[i].cave is .Some(c) { for s in c.crates { spots.push(s) } }
+        for k in 0..std.num.min(spots.len(), 16) {
+            let spot = CAVE_SPOTS + g.terrain.caves.dens[i].site * 16 + k.to_u32()
+            if taken.contains(spot) { continue }
+            // Adelante es (−seno, −coseno): para mirar al rumbo k · 22,5°.
+            let yaw = -std.f64.PI * 0.5 - spots[k].turn.to_f64() * std.f64.PI / 8.0
+            let at = amon.game.Transform { x: spots[k].x, y: spots[k].y, z: spots[k].z, yaw: (if yaw < -std.f64.PI { yaw + std.f64.PI * 2.0 } else { yaw }).to_f32().to_f64() }
+            // La primera es la del fondo: en la grande, militar.
+            add_cave_crate(mut g, at, spot, if k == 0 && g.terrain.caves.dens[i].kind == amon.caves.LARGE { amon.protocol.PieceKind.MILITARY_CRATE } else { amon.protocol.PieceKind.SCRAP_CRATE })
+        }
+    }
+}
+
+/// ¿Es la caja de una cueva? Se repone sola, no con una sala.
+pub fn is_cave_spot(spot: Option<u32>) -> bool { if spot is .Some(n) { n >= CAVE_SPOTS && n < SECURE_SPOTS } else { false } }
+
+/// Milisegundos hasta que vuelve lo de una caja suelta: la militar vale el viaje y tarda el triple.
+pub fn crate_refill_ms(piece: u8) -> f64 { if piece == amon.protocol.PieceKind.MILITARY_CRATE { amon.game.SCRAP_CRATE_REFILL_MS * 3.0 } else { amon.game.SCRAP_CRATE_REFILL_MS } }
+
+/// Lo que trae una caja suelta, nueva o repuesta.
+pub fn fill_loose_crate(piece: u8, mut random: amon.game.Random) -> Vec<amon.protocol.InventorySlot> {
+    if piece != amon.protocol.PieceKind.SCRAP_CRATE { return amon.game.fill_room_crate(piece, mut random) }
+    let crate = amon.game.fill_scrap_crate(mut random)
+    amon.game.add_rations(mut random, mut crate)
     crate
+}
+
+priv fn add_cave_crate(mut g: Core, at: amon.game.Transform, spot: u32, piece: u8) {
+    let tier = amon.game.build_tier_of(piece)
+    let items = fill_loose_crate(piece, mut g.random)
+    let id = g.new_id()
+    let made = amon.protocol.BuildPiece { id, piece, tier, pos: amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }, yaw: at.yaw, hp: amon.game.piece_max_hp(piece, tier).to_u16(), owner: 0 }
+    g.add_piece(SavedPiece { piece: made, placed_at: g.world_ms, items: .Some(items), extra: PieceExtra { spot: .Some(spot) } })
+    g.dirty_pieces.change(id)
 }
 
 priv fn spot_transform(s: amon.sites.Spot) -> amon.game.Transform {

@@ -1,0 +1,342 @@
+/// Las cuevas, dibujadas: pide cada una a un Worker al acercarse, sube su malla y su mapa de luz, y le dice al terreno
+/// dónde tiene el agujero. Dónde están y cómo son lo dice `amon.caves`.
+namespace amon.world
+
+// --- Números para ajustar mirando --------------------------------------------------------------------------------
+/// Metros del ojo al sitio desde los que se pide.
+const CAVE_FROM: f64 = 420.0
+/// Metros desde los que se ve el agujero: más lejos, el terreno se dibuja entero.
+const HOLE_FROM: f64 = 300.0
+/// Adentro, hasta dónde se dibuja.
+const INSIDE_TO: f64 = 95.0
+/// Segundos que tarda el ojo en pasar de afuera a adentro.
+const EYE_PACE: f64 = 0.35
+
+/// La roca: la misma textura que los acantilados en tres caras y dos escalas; el piso, ripio y tierra; vetas de humedad que
+/// brillan con la antorcha.
+const CAVE_PARS: str = r#"
+uniform sampler2DArray groundColor;
+uniform sampler2DArray groundDetail;
+uniform float groundScale[ 9 ];
+varying vec3 vWorld;
+varying vec3 vWorldNormal;
+vec3 cAlbedo; vec3 cNormal; float cRough; float cAo;
+void caveRead( float layer, vec2 p, float s, out vec3 c, out vec3 d, out vec2 b ) {
+  vec3 at = vec3( p * s + layer * 0.37, layer );
+  c = texture( groundColor, at ).rgb;
+  vec4 t = texture( groundDetail, at );
+  #ifdef GROUND_PACKED
+    d = vec3( 0.5 + 0.5 * smoothstep( 0.05, 0.55, t.b ), 0.92, t.b );
+  #else
+    d = vec3( texture( groundColor, at ).a, t.b, t.a );
+  #endif
+  b = vec2( t.x - 0.5, 0.5 - t.y );
+}
+void caveFace( vec2 p, out vec3 c, out vec3 d, out vec2 b ) {
+  float s = groundScale[ 5 ];
+  caveRead( 5.0, p, s * 0.31, c, d, b );
+  vec3 c2, d2; vec2 b2;
+  caveRead( 5.0, p.yx + 3.7, s * 1.13, c2, d2, b2 );
+  c *= 0.35 + dot( c2, vec3( 1.5 ) );
+  d = vec3( d.x * d2.x, d2.y, d.z * 0.5 + d2.z * 0.5 );
+  b = b * 1.3 + b2.yx * 0.9;
+}
+"#
+const CAVE_MAIN: str = r#"
+{
+  vec3 n = normalize( vWorldNormal );
+  vec3 axis = max( pow( abs( n ), vec3( 5.0 ) ) - 0.01, 0.0 );
+  axis /= axis.x + axis.y + axis.z;
+  cAlbedo = vec3( 0.0 ); cNormal = vec3( 0.0 ); cRough = 0.0; cAo = 0.0;
+  float tall = 0.0;
+  vec3 c, d; vec2 b;
+  if ( axis.y > 0.0 ) { caveFace( vWorld.xz, c, d, b ); cAlbedo += c * axis.y; cNormal += vec3( b.x, 0.0, b.y ) * axis.y; cAo += d.x * axis.y; tall += d.z * axis.y; }
+  if ( axis.x > 0.0 ) { caveFace( vec2( vWorld.z, - vWorld.y ), c, d, b ); cAlbedo += c * axis.x; cNormal += vec3( 0.0, - b.y, b.x ) * axis.x; cAo += d.x * axis.x; tall += d.z * axis.x; }
+  if ( axis.z > 0.0 ) { caveFace( vec2( vWorld.x, - vWorld.y ), c, d, b ); cAlbedo += c * axis.z; cNormal += vec3( b.x, - b.y, 0.0 ) * axis.z; cAo += d.x * axis.z; tall += d.z * axis.z; }
+  vec4 broad = texture2D( noiseMap, vWorld.xz * 0.043 + vWorld.y * 0.031 );
+  vec4 fine = texture2D( noiseMap, vWorld.xz * 0.31 + vWorld.y * 0.17 );
+  // Capas de la piedra, torcidas, y manchas de óxido.
+  float level = vWorld.y * 0.9 + broad.r * 3.0;
+  float strata = texture2D( noiseMap, vec2( dot( vWorld.xz, vec2( 0.8, 0.6 ) ) * 0.05, level * 0.13 ) + fine.ba * 0.05 ).g;
+  float wall = 1.0 - smoothstep( 0.55, 0.85, n.y );
+  cAlbedo *= mix( 1.0, 0.5 + strata, 0.5 * wall );
+  cAlbedo *= mix( vec3( 0.80, 0.82, 0.86 ), vec3( 1.12, 0.98, 0.80 ), smoothstep( 0.38, 0.66, broad.g * 0.7 + strata * 0.3 ) );
+  cRough = 0.9;
+  // El piso: ripio, y tierra pisada en manchones.
+  float flatness = smoothstep( 0.72, 0.9, n.y + ( fine.r - 0.5 ) * 0.25 );
+  if ( flatness > 0.01 ) {
+    vec3 c1, d1, c2, d2; vec2 b1, b2;
+    caveRead( 4.0, vWorld.xz, groundScale[ 4 ], c1, d1, b1 );
+    caveRead( 2.0, vWorld.xz, groundScale[ 2 ], c2, d2, b2 );
+    float mud = smoothstep( 0.42, 0.58, broad.b * 0.6 + fine.g * 0.4 + ( d2.z - d1.z ) * 0.2 );
+    cAlbedo = mix( cAlbedo, mix( c1 * 0.62, c2 * 0.72, mud ), flatness );
+    cNormal = mix( cNormal, vec3( mix( b1, b2, mud ).x, 0.0, mix( b1, b2, mud ).y ), flatness );
+    cAo = mix( cAo, mix( d1.x, d2.x, mud ), flatness );
+  }
+  // Humedad: chorreaduras en las paredes y charquitos en lo bajo.
+  float run = texture2D( noiseMap, vec2( dot( vWorld.xz, vec2( 0.7, 0.7 ) ) * 0.11 + vWorld.z * 0.05, vWorld.y * 0.021 ) ).b;
+  float wet = max( smoothstep( 0.54, 0.7, run ) * wall, smoothstep( 0.58, 0.7, broad.a * 0.6 + ( 1.0 - tall ) * 0.4 ) * flatness );
+  cAlbedo *= mix( 1.0, 0.55, wet );
+  cRough = mix( cRough, 0.28, wet );
+  cNormal = normalize( n + cNormal * mix( 2.0, 0.9, wet ) );
+  diffuseColor.rgb = cAlbedo * 0.85;
+}
+"#
+
+const POOL_MAIN: str = r#"
+{
+  float t = time * 0.13;
+  vec2 one = texture2D( noiseMap, vWorld.xz * 0.21 + vec2( t, t * 0.7 ) * 0.11 ).rg - 0.5;
+  vec2 two = texture2D( noiseMap, vWorld.xz * 0.67 - vec2( t * 0.6, t ) * 0.13 ).ba - 0.5;
+  normal = normalize( ( viewMatrix * vec4( normalize( vec3( ( one + two * 0.6 ) * 0.16, 1.0 ).xzy ), 0.0 ) ).xyz );
+}
+"#
+
+/// Una cueva en la GPU.
+priv struct Drawn { meshes: Vec<(u32, CaveChunk)>, buffers: [u32; 2], texture: u32, base: f64, pools: Vec<u32> }
+
+pub struct Caves {
+    pub map: amon.caves.CaveMap = amon.caves.CaveMap {}
+    /// Una por lugar de `map.dens`.
+    priv drawn: Vec<Option<Drawn>> = []
+    priv rock: u32 = 0
+    priv pool: u32 = 0
+    /// El suelo que se recorta, para las baldosas con una boca; 0 = todavía no.
+    priv cut: u32 = 0
+    /// Con qué suelo se hizo.
+    priv cut_of: u32 = 0
+    /// La cueva de este cuadro.
+    pub near: Option<u64> = .None
+    /// Luz del día en el ojo, de 0 a 1, ya suavizada, y si está adentro.
+    pub day: f64 = 1.0
+    pub inside: bool = false
+    /// Qué campamentos ya están puestos, y con qué `Entities.cleared`.
+    priv camped: Vec<bool> = []
+    priv camped_at: u32 = 0
+}
+
+pub fn Caves.set_world(mut s: Caves, w: amon.worldgen.World) {
+    s.map = amon.caves.CaveMap.places(w)
+    s.drawn = []
+    for _ in s.map.dens { s.drawn.push(.None) }
+    s.camped = Vec.filled(s.map.dens.len(), false)
+}
+
+/// Los materiales salen de las texturas del suelo.
+pub fn Caves.prepare(mut s: Caves, mut r: amon.gfx.Renderer, t: GroundTextures) needs { amon.web.Gl } {
+    if s.rock != 0 || s.map.dens.is_empty() { return }
+    let packed: str = if t.large { "#define GROUND_PACKED\n" } else { "" }
+    let scale: Vec<f32> = []
+    for m in t.meters { scale.push((1.0 / m).to_f32()) }
+    let place: Vec<amon.gfx.Piece> = [amon.gfx.replace_piece("pars_vertex", "varying vec3 vWorld; varying vec3 vWorldNormal;"), amon.gfx.after_piece("begin_vertex", "vWorldNormal = normal; vWorld = ( modelMatrix * vec4( position, 1.0 ) ).xyz;")]
+    let rock = amon.gfx.Material {
+        name: "cueva", roughness: 1.0
+        textures: [amon.gfx.ExtraTexture { name: "groundColor", texture: t.color }, amon.gfx.ExtraTexture { name: "groundDetail", texture: t.detail }]
+        uniforms: [amon.gfx.Uniform { name: "groundScale", size: 1, values: scale }]
+        pieces: place.clone()
+    }
+    rock.pieces.push(amon.gfx.replace_piece("pars_fragment", "$packed$CAVE_PARS"))
+    rock.pieces.push(amon.gfx.replace_piece("map_fragment", CAVE_MAIN))
+    rock.pieces.push(amon.gfx.replace_piece("roughnessmap_fragment", "float roughnessFactor = cRough;"))
+    rock.pieces.push(amon.gfx.replace_piece("normal_fragment_maps", "normal = normalize( ( viewMatrix * vec4( cNormal, 0.0 ) ).xyz );"))
+    rock.pieces.push(amon.gfx.replace_piece("aomap_fragment", "reflectedLight.indirectDiffuse *= cAo; reflectedLight.indirectSpecular *= cAo;"))
+    s.rock = r.material(rock)
+    let pool = amon.gfx.Material { name: "agua de cueva", color: amon.gfx.vec3(0.004, 0.0075, 0.008), opacity: 0.8, roughness: 0.09, blending: .Alpha, depth_write: false, pieces: place }
+    pool.pieces.push(amon.gfx.replace_piece("pars_fragment", "varying vec3 vWorld; varying vec3 vWorldNormal;"))
+    pool.pieces.push(amon.gfx.after_piece("normal_fragment_maps", POOL_MAIN))
+    s.pool = r.material(pool)
+}
+
+/// Llegó una tallada. `blob` = vértices e índices.
+pub fn Caves.receive(mut s: Caves, mut r: amon.gfx.Renderer, number: u64, move done: CaveDone, blob: u32) needs { amon.web.Gl, amon.web.Host } {
+    if number >= s.map.dens.len() || s.map.dens[number].tried { return }
+    s.map.dens[number].tried = true
+    let c = done.cave.clone()
+    if c.side < 4 || done.chunks.is_empty() { return }
+    let all = amon.web.Host.blob_len(blob)
+    if done.bytes >= all { return }
+    let vertices = r.vertex_space(done.bytes)
+    r.write_blob(vertices, 0, blob, 0, done.bytes)
+    let indices = r.index_space(all - done.bytes)
+    r.write_blob(indices, 0, blob, done.bytes, all - done.bytes)
+    let meshes: Vec<(u32, CaveChunk)> = []
+    for k in done.chunks {
+        let mesh = r.mesh(amon.gfx.MeshSpec {
+            attributes: [
+                amon.gfx.Attribute { location: 0, buffer: vertices, size: 3, stride: CAVE_VERTEX.to_u32() },
+                amon.gfx.Attribute { location: 1, buffer: vertices, size: 4, kind: amon.gfx.BYTE, normalized: true, stride: CAVE_VERTEX.to_u32(), offset: 12 },
+            ]
+            index: indices, index_kind: amon.gfx.UNSIGNED_INT, first: k.first * 4, count: k.count
+            sphere: amon.gfx.Sphere { center: amon.gfx.vec3(k.x, k.y, k.z), radius: k.radius }
+        })
+        meshes.push((mesh, k))
+    }
+    let base = if c.mouths.is_empty() { 0.0 } else { c.mouths[0].y }
+    let pixels: Vec<u16> = Vec.with_capacity(c.floor.len() * 4)
+    for i in 0..c.floor.len() {
+        for v in [c.roof[i].to_f64() - base, c.floor[i].to_f64() - base, c.light[i].to_f64() / 255.0, 0.0] { pixels.push(amon.gfx.half(v.max(-1000.0).min(1000.0))) }
+    }
+    let texture = r.texture(amon.gfx.TextureSpec { width: c.side.to_u32(), height: c.side.to_u32(), format: .Rgba16f })
+    r.write_half(texture, pixels)
+    let pools: Vec<u32> = []
+    for p in c.pools { pools.push(r.geometry(disc(p.radius), amon.gfx.TRIANGLES)) }
+    s.drawn[number] = .Some(Drawn { meshes, buffers: [vertices, indices], texture, base, pools })
+    s.map.dens[number].cave = .Some(c)
+}
+
+priv fn disc(radius: f64) -> amon.gfx.Geometry {
+    let g = amon.gfx.Geometry {}
+    for v in [0.0f32, 0.0, 0.0] { g.position.push(v) }
+    for v in [0.0f32, 1.0, 0.0] { g.normal.push(v) }
+    for k in 0u32..32 {
+        let (sin, cos) = (k.to_f64() / 32.0 * std.f64.TAU).sin_cos()
+        for v in [cos * radius, 0.0, sin * radius] { g.position.push(v.to_f32()) }
+        for v in [0.0f32, 1.0, 0.0] { g.normal.push(v) }
+        for v in [0u32, (k + 1) % 32 + 1, k + 1] { g.index.push(v) }
+    }
+    g
+}
+
+/// Las que hay que pedir, con la distancia.
+pub fn Caves.missing(s: Caves, x: f64, z: f64, mut out: Vec<Job>) {
+    for i in 0..s.map.dens.len() {
+        let d = s.map.dens[i]
+        if d.tried { continue }
+        let away = (d.x - x).hypot(d.z - z) - d.radius
+        if away < CAVE_FROM { out.push(Job { kind: JOB_CAVE, a: i.to_i32(), priority: away - 120.0 }) }
+    }
+}
+
+/// ¿Falta la cueva que pasa por ahí? Mientras tanto no se camina: caería por un agujero que todavía no conoce.
+pub fn Caves.pending_at(s: Caves, x: f64, z: f64) -> bool {
+    for d in s.map.dens { if !d.tried && (d.x - x).abs() < d.radius * 1.5 && (d.z - z).abs() < d.radius * 1.5 { return true } }
+    false
+}
+
+/// Elige la cueva de este cuadro y le cuenta al dibujo. `top` = el terreno sobre el ojo. Va después de `begin_frame` y antes
+/// de cualquier luz.
+pub fn Caves.aim(mut s: Caves, mut r: amon.gfx.Renderer, top: Option<f64>, dt: f64) {
+    let eye = r.camera.position
+    s.near = .None
+    let nearest = HOLE_FROM
+    for i in 0..s.map.dens.len() {
+        if s.drawn[i].is_none() { continue }
+        let d = s.map.dens[i]
+        let away = (d.x - eye.x).hypot(d.z - eye.z) - d.radius
+        if away < nearest {
+            nearest = away
+            s.near = .Some(i)
+        }
+    }
+    let goal: f64 = 1.0
+    s.inside = false
+    r.cave = amon.gfx.CaveShade {}
+    if s.near is .Some(i) && s.drawn[i] is .Some(drawn) && s.map.dens[i].cave is .Some(c) {
+        if c.at(eye.x, eye.z) is .Some(gap) && amon.sim.is_in_cave(gap, top ?? eye.y - 1.0, eye.y) {
+            s.inside = true
+            goal = c.light_at(eye.x, eye.z)
+        }
+        r.cave = amon.gfx.CaveShade { texture: drawn.texture, x: c.x0, z: c.z0, width: c.width(), side: c.side.to_f64(), base: drawn.base }
+    }
+    s.day += (goal - s.day) * (if dt > 0.0 { 1.0 - (-dt / EYE_PACE).exp() } else { 1.0 })
+    r.cave.eye = s.day
+}
+
+/// Luz del día en un punto si está bajo tierra; `.None` = afuera. Para las luces.
+pub fn Caves.buried(s: Caves, top: Option<f64>, x: f64, y: f64, z: f64) -> Option<f64> {
+    let .Some(i) = s.near else { return .None }
+    let .Some(c) = s.map.dens[i].cave else { return .None }
+    let .Some(gap) = c.at(x, z) else { return .None }
+    if !amon.sim.is_in_cave(gap, top ?? y - 1.0, y) { return .None }
+    .Some(c.light_at(x, z))
+}
+
+/// Metros alrededor de una boca en los que puede faltar suelo. Recortar cuesta: cuantas menos baldosas, mejor.
+const HOLE_REACH: f64 = 10.0
+
+/// ¿Esa baldosa tiene una boca de la cueva de este cuadro?
+pub fn Caves.holes(s: Caves, x: f64, z: f64, size: f64) -> bool {
+    let .Some(i) = s.near else { return false }
+    let .Some(c) = s.map.dens[i].cave else { return false }
+    for m in c.mouths { if m.x > x - HOLE_REACH && m.x < x + size + HOLE_REACH && m.z > z - HOLE_REACH && m.z < z + size + HOLE_REACH { return true } }
+    false
+}
+
+/// El suelo que se recorta: el mismo material con el hueco. Devuelve el común mientras no esté listo.
+pub fn Caves.cut_material(mut s: Caves, mut r: amon.gfx.Renderer, ground: u32, sample: amon.gfx.Draw) -> u32 needs { amon.web.Gl } {
+    if s.cut_of != ground {
+        let look = r.material_of(ground)
+        look.name = "suelo con boca"
+        look.pieces.push(amon.gfx.before_piece("map_fragment", "if ( caveCut( vWorld ) ) discard;"))
+        look.pieces.push(amon.gfx.replace_piece("depth_pars_fragment", "varying vec3 vWorld;\n#include <cave_lookup>"))
+        look.pieces.push(amon.gfx.replace_piece("depth_fragment", "if ( caveCut( vWorld ) ) discard;"))
+        s.cut = r.material(look)
+        s.cut_of = ground
+    }
+    let own = sample
+    own.material = s.cut
+    if r.compiled(own) { s.cut } else { ground }
+}
+
+/// Hasta dónde llega la vista por una boca, en metros.
+const PEEK: f64 = 46.0
+priv fn is_near_mouth(c: amon.caves.Cave, k: CaveChunk) -> bool {
+    for m in c.mouths { if (k.x + c.x0 - m.x).hypot(k.z + c.z0 - m.z) - k.radius < PEEK { return true } }
+    false
+}
+
+/// El suelo recortado sigue el mismo ajuste que el común.
+pub fn Caves.set_ground_level(s: Caves, mut r: amon.gfx.Renderer, ground: u32, level: [f32; 1]) { if s.cut != 0 && s.cut_of == ground { r.set_uniform(s.cut, "groundLevel", level) } }
+
+pub fn Caves.frame(s: Caves, mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
+    let .Some(i) = s.near else { return }
+    let .Some(d) = s.drawn[i] else { return }
+    let .Some(c) = s.map.dens[i].cave else { return }
+    if s.rock == 0 { return }
+    let eye = r.camera.position
+    let place = amon.gfx.Mat4.translation(amon.gfx.vec3(c.x0, 0.0, c.z0))
+    for (mesh, k) in d.meshes {
+        // De afuera se ve el principio de cada galería; de adentro, lo que está cerca.
+        if !s.inside && !k.day && !is_near_mouth(c, k) { continue }
+        if (k.x + c.x0 - eye.x).hypot(k.z + c.z0 - eye.z) - k.radius > (if s.inside { INSIDE_TO } else { HOLE_FROM }) { continue }
+        r.push(amon.gfx.Draw { mesh, material: s.rock, matrix: place })
+    }
+    if !s.inside { return }
+    for n in 0..c.pools.len() {
+        let p = c.pools[n]
+        r.push(amon.gfx.Draw { mesh: d.pools[n], material: s.pool, matrix: amon.gfx.Mat4.translation(amon.gfx.vec3(p.x, p.level, p.z)) })
+    }
+}
+
+/// Números de pieza que nunca da el servidor: los restos de campamento.
+const FIRST_RELIC: u32 = 0xe000_0000
+
+/// Lo que quedó de quien durmió ahí: el fogón apagado, dos bolsas y un farol sin combustible.
+pub fn Caves.camp(mut s: Caves, mut e: amon.entities.Entities) {
+    if s.camped_at != e.cleared {
+        s.camped_at = e.cleared
+        for i in 0..s.camped.len() { s.camped[i] = false }
+    }
+    let .Some(i) = s.near else { return }
+    if s.camped[i] { return }
+    let .Some(c) = s.map.dens[i].cave else { return }
+    s.camped[i] = true
+    for n in 0..c.camps.len() {
+        let at = c.camps[n]
+        let turn = at.turn.to_f64() * std.f64.PI / 8.0
+        let parts: [(u8, f64, f64, f64); 4] = [
+            (amon.protocol.PieceKind.CAMPFIRE, 0.0, 0.0, 0.4), (amon.protocol.PieceKind.SLEEPING_BAG, 1.55, 0.25, 0.2)
+            (amon.protocol.PieceKind.SLEEPING_BAG, -0.5, 1.6, 1.9), (amon.protocol.PieceKind.LANTERN, 0.95, -0.95, 0.0),
+        ]
+        for k in 0u64..4 {
+            let (piece, across, along, yaw) = parts[k]
+            let (sin, cos) = turn.sin_cos()
+            let x = at.x + across * cos + along * sin
+            let z = at.z + along * cos - across * sin
+            let .Some(gap) = c.at(x, z) else { continue }
+            // Sobre una pared o en el agua, no.
+            if (gap.floor - at.y).abs() > 0.35 || gap.roof - gap.floor < 1.2 || gap.water > gap.floor { continue }
+            e.set_relic(FIRST_RELIC + (i * 64 + n * 8 + k).to_u32(), piece, x, gap.floor, z, turn + yaw)
+        }
+    }
+}

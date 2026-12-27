@@ -18,6 +18,7 @@ export function exposeForTests(module: Module, scripted: boolean): void {
     player: () => ask('player'),
     map: () => ask('map'),
     team: () => ask('team'),
+    caves: () => ask('caves'),
   }
   Object.assign(window, { __amon: handle })
   // Vuelo libre (`/?volar=1`): lo que leen `tools/medir`.
