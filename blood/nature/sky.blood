@@ -263,6 +263,8 @@ pub struct Sky {
     priv frames: u32 = 0
     /// Tramos con los que se cruza la nube, según `Settings.volumetrics`.
     priv steps: f64 = 0.0
+    /// Segundos desde que se dibujó cada mapa de sombra.
+    priv since: [f64; 4] = [0.0; 4]
     /// El nivel de sombras que tienen puesto las cascadas.
     priv shadows: u8 = 1
 }
@@ -580,10 +582,35 @@ priv fn horizon_color(s: Sky, yaw: f64) -> amon.gfx.Vec3 {
 /// ¿Cambió el clima lo suficiente como para rehacer la tabla? El salto no llega a verse.
 priv fn weather_moved(a: Weather, b: Weather) -> bool { (a.clouds - b.clouds).abs() > 0.01 || (a.rain - b.rain).abs() > 0.02 }
 
-/// ¿Toca redibujar la cascada? Las grandes cambian poco: cada 2, 4 y 8 cuadros, y nunca dos de ellas en el mismo.
-priv fn cascade_due(frames: u32, i: u64) -> bool {
-    if frames <= 8 || i == 0 { return true }
-    if i == 1 { frames % 2 == 1 } else if i == 2 { frames % 4 == 2 } else { frames % 8 == 4 }
+/// Cada cuántos segundos se redibuja cada mapa de sombra. Las grandes cambian poco: a 60 cuadros por segundo son 1, 2, 4 y 8.
+/// Va por tiempo y no por cuadros: a 144, rehacer todo el doble de veces no se ve y se paga.
+const CASCADE_EVERY: [f64; 4] = [0.0118, 0.0333, 0.0667, 0.1333]
+
+/// En la carga el reloj está quieto, pero lo que va llegando tiene que tener su sombra (y estrenar sus programas) antes de jugar.
+const LOADING_STEP: f64 = 1.0 / 60.0
+
+/// Las que tocan en este cuadro, un bit cada una. `since` = segundos desde que se dibujó cada una. Nunca dos de las grandes en el
+/// mismo: va la más atrasada.
+priv fn cascades_due(mut since: [f64; 4], count: u64, dt: f64) -> u32 {
+    let due: u32 = 0
+    let worst: f64 = 0.0
+    let which: Option<u64> = .None
+    for i in 0..count {
+        since[i] += dt
+        // Medio cuadro antes o medio después, lo que quede más cerca.
+        let over = (since[i] + dt * 0.5) / CASCADE_EVERY[i]
+        if over < 1.0 { continue }
+        if i == 0 { due |= 1 } else if over > worst {
+            worst = over
+            which = .Some(i)
+        }
+    }
+    if which is .Some(i) { due |= 1u32 << i.to_u32() }
+    // En las grandes, lo que se atrasó (o adelantó) se descuenta de la vuelta que sigue: así cada una conserva su ritmo. La chica va
+    // pareja: un cuadro salteado cada tanto se notaría en lo que se mueve cerca.
+    if due & 1 != 0 { since[0] = 0.0 }
+    for i in 1..count { if due & (1u32 << i.to_u32()) != 0 { since[i] = (since[i] - CASCADE_EVERY[i]).max(-dt).min(CASCADE_EVERY[i] * 0.5) } }
+    due
 }
 
 /// Segundos en los que el aire de un bioma pasa al de otro.
@@ -643,7 +670,8 @@ pub fn Sky.frame(mut s: Sky, mut r: amon.gfx.Renderer, yaw: f64, biome: [f64; 4]
     // La bruma del amanecer: crece antes de que salga el sol y se levanta a media mañana.
     let low = if s.sun.x > 0.0 { smooth(-0.16, 0.02, s.sun.y) * (1.0 - smooth(0.12, 0.42, s.sun.y)) } else { 0.0 }
     r.mist.density = FAIR_MIST + DAWN_MIST * low
-    for i in 0..r.cascade_count() { if cascade_due(s.frames, i) { r.aim_cascade(i) } }
+    let due: u32 = if s.frames <= 8 { 15 } else { cascades_due(mut s.since, r.cascade_count(), if dt > 0.0 { dt } else { LOADING_STEP }) }
+    for i in 0..r.cascade_count() { if due & (1u32 << i.to_u32()) != 0 { r.aim_cascade(i) } }
     let (turn, flash) = flash_at(r.time, s.weather.rain)
     if flash > 0.002 {
         // Solo un respiro de luz en la escena: el destello se ve en las nubes.

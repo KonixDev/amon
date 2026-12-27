@@ -27,6 +27,7 @@ export function exposeForTests(module: Module, scripted: boolean): void {
       run: () => ask('run'), settled: () => ask('settled') === true, time: (day: number) => { ask('time', day) },
       look: (x: number, y: number, z: number, yaw: number, pitch: number) => { ask('look', x, y, z, yaw, pitch) },
       tally: () => ask('tally'),
+      share: (part: number) => { ask('share', part) },
       setting: (id: number, value: number) => { ask('setting', id, value) },
       stand: (...piece: number[]) => { ask('stand', ...piece) },
       person: (...who: number[]) => { ask('person', ...who) },

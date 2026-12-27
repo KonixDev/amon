@@ -259,7 +259,7 @@ const RESERVED_SECTORS: [u64; 4] = [9, 9, 12, 20]
 @derive(Copy)
 priv struct Patch { buffer: u32, meshes: [u32; 21] = [0; 21] }
 @derive(Copy)
-priv struct Placed { group: u64, at: u64, patch: Patch, counts: [u32; 7] = [0; 7], sx: u32, sz: u32, x: f64, z: f64, low: f64, high: f64 }
+priv struct Placed { group: u64, at: u64, patch: Patch, counts: [u32; 7] = [0; 7], sx: u32, sz: u32, x: f64, z: f64, low: f64, high: f64, stale: bool = false }
 
 /// Los bytes de un sector, como llegaron: hacen falta para sacar y devolver lo que tapa un piso.
 priv struct Kept { sx: u32, sz: u32, cells: Vec<u8> }
@@ -500,9 +500,10 @@ pub fn Grass.add(mut g: Grass, mut r: amon.gfx.Renderer, sx: u32, sz: u32, world
 }
 
 /// ¿El punto cae adentro del piso?
-priv fn floor_covers(f: FloorSpot, x: f64, z: f64) -> bool {
-    let c = f.yaw.cos()
-    let s = f.yaw.sin()
+priv fn floor_covers(f: FloorSpot, x: f64, z: f64) -> bool { turned_covers(f, f.yaw.cos(), f.yaw.sin(), x, z) }
+
+/// Lo mismo con el coseno y el seno del giro ya calculados: se pregunta por cada mata de la celda.
+priv fn turned_covers(f: FloorSpot, c: f64, s: f64, x: f64, z: f64) -> bool {
     let dx = x - f.x
     let dz = z - f.z
     // Al espacio de la pieza: la inversa del giro alrededor de Y.
@@ -516,8 +517,8 @@ priv fn floor_covers(f: FloorSpot, x: f64, z: f64) -> bool {
 /// Sube los lugares de una celda. Lo que cae en un piso va con tamaño 0.
 priv fn write_places(mut g: Grass, mut r: amon.gfx.Renderer, c: Placed, cells: [u8]) needs { amon.web.Gl } {
     let side = amon.config.SECTOR_SIZE.to_f64() / GROUP_CELLS[c.group].to_f64()
-    let near: Vec<FloorSpot> = []
-    for f in g.floors { if square_distance(c.x, c.z, side, f.x, f.z) < FLOOR_TRI_DEPTH + FLOOR_MARGIN { near.push(f) } }
+    let near: Vec<(FloorSpot, f64, f64)> = []
+    for f in g.floors { if square_distance(c.x, c.z, side, f.x, f.z) < FLOOR_TRI_DEPTH + FLOOR_MARGIN { near.push((f, f.yaw.cos(), f.yaw.sin())) } }
     let at = c.at
     for k in 0..GROUP_FIRST[c.group + 1] - GROUP_FIRST[c.group] {
         let count = c.counts[k].to_u64()
@@ -532,7 +533,7 @@ priv fn write_places(mut g: Grass, mut r: amon.gfx.Renderer, c: Placed, cells: [
                 for i in 0..count {
                     let x = std.f32.from_bits(u32_at(cells, at + i * 16)).to_f64()
                     let z = std.f32.from_bits(u32_at(cells, at + i * 16 + 8)).to_f64()
-                    for f in near { if floor_covers(f, x, z) { for b in 12u64..16 { g.scratch[i * 16 + b] = 0 } } }
+                    for (f, cos, sin) in near { if turned_covers(f, cos, sin, x, z) { for b in 12u64..16 { g.scratch[i * 16 + b] = 0 } } }
                 }
                 r.write(c.patch.buffer, start, g.scratch.view_of())
             }
@@ -541,12 +542,27 @@ priv fn write_places(mut g: Grass, mut r: amon.gfx.Renderer, c: Placed, cells: [
     }
 }
 
-/// Vuelve a subir las celdas que toca un piso.
-priv fn refresh_floor(mut g: Grass, mut r: amon.gfx.Renderer, f: FloorSpot) needs { amon.web.Gl } {
+/// Celdas que se rehacen por cuadro.
+const STALE_AT_ONCE: u64 = 2
+
+/// Anota las celdas que toca un piso. Un edificio son cientos de pisos y cada uno toca varias: rehacerlas con cada piso trababa
+/// la llegada; así cada celda se rehace una vez, con todos.
+priv fn mark_floor(mut g: Grass, f: FloorSpot) {
     for i in 0..g.placed.len() {
+        let side = amon.config.SECTOR_SIZE.to_f64() / GROUP_CELLS[g.placed[i].group].to_f64()
+        if square_distance(g.placed[i].x, g.placed[i].z, side, f.x, f.z) < FLOOR_TRI_DEPTH + FLOOR_MARGIN { g.placed[i].stale = true }
+    }
+}
+
+/// Vuelve a subir las celdas anotadas, de a pocas.
+priv fn refresh_stale(mut g: Grass, mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
+    let left = STALE_AT_ONCE
+    for i in 0..g.placed.len() {
+        if !g.placed[i].stale { continue }
+        if left == 0 { return }
+        left -= 1
+        g.placed[i].stale = false
         let c = g.placed[i]
-        let side = amon.config.SECTOR_SIZE.to_f64() / GROUP_CELLS[c.group].to_f64()
-        if square_distance(c.x, c.z, side, f.x, f.z) >= FLOOR_TRI_DEPTH + FLOOR_MARGIN { continue }
         for k in 0..g.loaded.len() {
             if g.loaded[k].sx != c.sx || g.loaded[k].sz != c.sz { continue }
             let cells = std.mem.take(mut g.loaded[k].cells)
@@ -557,19 +573,19 @@ priv fn refresh_floor(mut g: Grass, mut r: amon.gfx.Renderer, f: FloorSpot) need
 }
 
 /// Una fundación nueva o que ya estaba (entonces no hace nada).
-pub fn Grass.set_floor(mut g: Grass, mut r: amon.gfx.Renderer, f: FloorSpot) needs { amon.web.Gl } {
+pub fn Grass.set_floor(mut g: Grass, f: FloorSpot) {
     for old in g.floors { if old == f { return } }
-    g.remove_floor(mut r, f.id)
+    g.remove_floor(f.id)
     g.floors.push(f)
-    refresh_floor(mut g, mut r, f)
+    mark_floor(mut g, f)
 }
 
-pub fn Grass.remove_floor(mut g: Grass, mut r: amon.gfx.Renderer, id: u32) needs { amon.web.Gl } {
+pub fn Grass.remove_floor(mut g: Grass, id: u32) {
     for i in 0..g.floors.len() {
         if g.floors[i].id != id { continue }
         let old = g.floors[i]
         let _ = try g.floors.swap_remove(i)
-        refresh_floor(mut g, mut r, old)
+        mark_floor(mut g, old)
         return
     }
 }
@@ -617,6 +633,7 @@ priv fn copies_at(quality: u64, group: u64, away: f64, count: u32) -> u32 {
 }
 
 pub fn Grass.frame(mut g: Grass, mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
+    refresh_stale(mut g, mut r)
     let eye = r.camera.position
     for i in 0..g.placed.len() {
         let c = g.placed[i]

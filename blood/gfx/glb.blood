@@ -333,30 +333,45 @@ priv fn bad(why: str) -> BadModel { BadModel { why: why.clone() } }
 
 priv fn vec3_of(v: Vec<f64>, fallback: Vec3) -> Vec3 { if v.len() >= 3 { vec3(v[0], v[1], v[2]) } else { fallback } }
 
-/// Descomprime (o copia) los datos de cada lista que algún accesor use.
-priv fn read_views(file: JFile, bin: [u8], accessors_only: Vec<bool>) -> Vec<Vec<u8>> fails { BadModel } {
-    let out: Vec<Vec<u8>> = []
-    let total: u64 = 0
-    for i in 0..file.bufferViews.len() {
-        let view = file.bufferViews[i]
-        if !accessors_only[i] {
-            out.push([])
+/// Un `.glb` a medio leer. Descomprimir un edificio entero son 14 MB y traba el cuadro 100 ms: jugando se hace de a una lista por
+/// vez. `open_glb`, después `step` hasta que dé `false`, y `finish`; siempre con los mismos `bytes`.
+pub struct GlbReader {
+    priv file: JFile
+    /// Dónde está la parte binaria.
+    priv from: u64
+    priv to: u64
+    /// Qué listas hacen falta en CPU, y las que ya están.
+    priv wanted: Vec<bool>
+    priv views: Vec<Vec<u8>> = []
+    priv total: u64 = 0
+}
+
+/// Descomprime (o copia) la próxima lista que algún accesor use. `false` = no queda ninguna.
+pub fn GlbReader.step(mut g: GlbReader, bytes: [u8]) -> bool fails { BadModel } {
+    if g.to > bytes.len() { fail bad("el .glb está cortado") }
+    let bin = bytes[g.from..g.to]
+    while g.views.len() < g.file.bufferViews.len() {
+        let i = g.views.len()
+        if !g.wanted[i] {
+            g.views.push([])
             continue
         }
+        let view = g.file.bufferViews[i]
         if view.extensions is .Some(ext) && ext.EXT_meshopt_compression is .Some(c) {
             if c.buffer != 0 || c.byteOffset > bin.len() || c.byteLength > bin.len() - c.byteOffset { fail bad("datos comprimidos fuera del archivo") }
             if c.filter != "NONE" { fail bad("filtro de meshopt sin soporte") }
             if c.count > MAX_DECODED || c.byteStride > 256 { fail bad("datos comprimidos demasiado grandes") }
-            total += c.count * c.byteStride
-            if total > MAX_DECODED { fail bad("el modelo es demasiado grande") }
+            g.total += c.count * c.byteStride
+            if g.total > MAX_DECODED { fail bad("el modelo es demasiado grande") }
             let mode = if c.mode == "ATTRIBUTES" { MeshoptMode.Attributes } else if c.mode == "TRIANGLES" { MeshoptMode.Triangles } else if c.mode == "INDICES" { MeshoptMode.Indices } else { fail bad("modo de meshopt desconocido") }
-            out.push(meshopt_decode(bin[c.byteOffset..c.byteOffset + c.byteLength], mode, c.count, c.byteStride)?)
+            g.views.push(meshopt_decode(bin[c.byteOffset..c.byteOffset + c.byteLength], mode, c.count, c.byteStride)?)
         } else {
             if view.buffer != 0 || view.byteOffset > bin.len() || view.byteLength > bin.len() - view.byteOffset { fail bad("datos fuera del archivo") }
-            out.push(bin[view.byteOffset..view.byteOffset + view.byteLength].to_vec())
+            g.views.push(bin[view.byteOffset..view.byteOffset + view.byteLength].to_vec())
         }
+        return true
     }
-    out
+    false
 }
 
 priv fn parts_of(kind: str) -> u64 {
@@ -502,6 +517,13 @@ priv fn wanted_views(file: JFile) -> Vec<bool> {
 
 /// Lee un `.glb` entero.
 pub fn read_glb(bytes: [u8]) -> Model fails { BadModel } {
+    let g = open_glb(bytes)?
+    while g.step(bytes)? {}
+    g.finish(bytes)?
+}
+
+/// Lo primero de `GlbReader`: el encabezado y el JSON.
+pub fn open_glb(bytes: [u8]) -> GlbReader fails { BadModel } {
     if bytes.len() < 20 || std.bytes.load_u32_le(bytes, 0) != MAGIC || std.bytes.load_u32_le(bytes, 4) != 2 { fail bad("no es un .glb") }
     let json = std.bytes.load_u32_le(bytes, 12).to_u64()
     if std.bytes.load_u32_le(bytes, 16) != CHUNK_JSON || json > bytes.len() - 20 { fail bad("el .glb está cortado") }
@@ -515,7 +537,17 @@ pub fn read_glb(bytes: [u8]) -> Model fails { BadModel } {
     }
     let file = std.json.decode_bytes<JFile>(bytes[20..20 + json]) catch { std.json.Bad { .. } => fail bad("el JSON del .glb está mal") }
 
-    let m = Model { views: read_views(file, bin, wanted_views(file))? }
+    let wanted = wanted_views(file)
+    GlbReader { file, from: bin_at, to: bin_at + bin.len(), wanted }
+}
+
+/// Lo último, con todas las listas ya leídas: materiales, mallas, huesos y animaciones. El lector queda vacío.
+pub fn GlbReader.finish(mut g: GlbReader, bytes: [u8]) -> Model fails { BadModel } {
+    if g.to > bytes.len() || g.views.len() < g.file.bufferViews.len() { fail bad("el .glb está a medio leer") }
+    let bin = bytes[g.from..g.to]
+    let bin_at = g.from
+    let m = Model { views: std.mem.take(mut g.views) }
+    let file = g.file
     for i in file.images {
         let image = GlbImage { name: i.name.clone(), uri: i.uri.clone(), offset: 0, bytes: 0 }
         if i.bufferView is .Some(v) {

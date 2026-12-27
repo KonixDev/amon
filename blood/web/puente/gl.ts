@@ -73,6 +73,8 @@ export function createGl(
   const gl = context
   const parallel = gl.getExtension('KHR_parallel_shader_compile')
   const anisotropic = gl.getExtension('EXT_texture_filter_anisotropic')
+  // Preguntarle algo a la placa espera a que termine toda la cola: jugando, un cuadro entero. Se pregunta una vez.
+  const sharpest = anisotropic ? Number(gl.getParameter(MAX_ANISOTROPY)) : 1
   const multi = gl.getExtension('WEBGL_multi_draw')
   const wide = gl.getExtension('EXT_color_buffer_float')
   const floats = wide ?? gl.getExtension('EXT_color_buffer_half_float')
@@ -172,7 +174,7 @@ export function createGl(
 
   return {
     gl_info(what: number): number {
-      if (what === 0) return anisotropic ? Number(gl.getParameter(MAX_ANISOTROPY)) : 1
+      if (what === 0) return sharpest
       if (what === 1) return Number(gl.getParameter(gl.MAX_TEXTURE_SIZE))
       if (what === 2) return multi ? 1 : 0
       if (what === 3) return gl.isContextLost() ? 1 : 0
@@ -307,7 +309,7 @@ export function createGl(
       gl.texParameteri(target, gl.TEXTURE_MAG_FILTER, mag)
       gl.texParameteri(target, gl.TEXTURE_WRAP_S, wrapS)
       gl.texParameteri(target, gl.TEXTURE_WRAP_T, wrapT)
-      if (anisotropic && anisotropy > 1) gl.texParameterf(target, TEXTURE_MAX_ANISOTROPY, Math.min(anisotropy, Number(gl.getParameter(MAX_ANISOTROPY))))
+      if (anisotropic && anisotropy > 1) gl.texParameterf(target, TEXTURE_MAX_ANISOTROPY, Math.min(anisotropy, sharpest))
       if (compare !== 0) {
         gl.texParameteri(target, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE)
         gl.texParameteri(target, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL)
@@ -341,9 +343,14 @@ export function createGl(
           : kind === gl.UNSIGNED_INT ? new Uint32Array(data, from) : new Uint16Array(data, from)
       write(target, 0, 0, layer, width, height, format, kind, view, 0)
     },
-    gl_texture_image(target: number, layer: number, id: number): void {
+    gl_texture_image_rows(target: number, layer: number, id: number, from: number, rows: number): void {
       const source = image(id)
-      if (source) place(target, layer, source)
+      if (!source || from >= source.height) return
+      const count = Math.min(rows, source.height - from)
+      gl.pixelStorei(gl.UNPACK_SKIP_ROWS, from)
+      if (target === gl.TEXTURE_2D) gl.texSubImage2D(target, 0, 0, from, source.width, count, gl.RGBA, gl.UNSIGNED_BYTE, source)
+      else gl.texSubImage3D(target, 0, 0, from, layer, source.width, count, 1, gl.RGBA, gl.UNSIGNED_BYTE, source)
+      gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0)
     },
     gl_texture_fit(target: number, layer: number, id: number, width: number, height: number, srgb: number): void {
       const source = image(id)

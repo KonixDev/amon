@@ -13,9 +13,13 @@ blood/scripts/blood.sh test           # pruebas
 
 ## Rendimiento
 
-- `bun blood/scripts/gpu.ts`: cuánto tarda un cuadro sin el tope de la pantalla, por vista y resolución. `--reparto` dice en qué se van los triángulos y `--partes`, cuánto ahorra apagar cada efecto. `bun blood/scripts/vistas.ts` saca las mismas vistas para comparar cómo se ve.
+- **En la PC de quien juega:** `bun blood/scripts/pc.ts antes=<carpeta> ahora=blood/dist/client` sirve el juego en la red y la otra máquina abre el enlace. En Windows dice cuánto tarda la placa en cada material y en cada pase (`&partes`), saca capturas con el reloj clavado (`&fotos`), corre y cuenta los tirones (`&correr=200`) y prueba un cambio de shader sin compilar (`&cambio=`). `--ver antes,ahora` compara. No mira el monitor: sirve con la pantalla apagada.
+- `bun blood/scripts/gpu.ts`: lo mismo en esta máquina, sin el reloj de la placa. `--reparto` dice en qué se van los triángulos y `--partes`, cuánto ahorra apagar cada efecto. `bun blood/scripts/vistas.ts` saca las mismas vistas para comparar cómo se ve.
 - En una Mac lo que ahoga son los bytes por píxel que escribe la escena y los triángulos, no las cuentas de los shaders: antes de sumar un destino o agrandar un formato en `gfx/post.blood`, medir.
-- `world/pace.blood` baja y sube sola la resolución para llegar a 60 cuadros por segundo (Opciones → Resolución automática). En `/?volar=1` está apagada, para poder comparar.
+- **Los bucles de un shader, con el tope en un uniforme** cuando el cuerpo es largo (`terrain.blood`, las luces en `shader.blood`). Con un número fijo el compilador de Windows repite el cuerpo: el suelo tardaba 25 s en compilar y un tercio más en cada cuadro.
+- **Lo recortado que se tapa a sí mismo** (copas, carteles de árboles) va con `Material.prepass`: primero su profundidad y después la luz, una vez por píxel.
+- **Un programa se estrena en la carga:** la placa lo termina en su primer dibujo, y el suelo congelaba el juego 6 s. Lo que se pide con `Renderer.prepare` antes de jugar lo estrena `Renderer.prime`. Las texturas que llegan jugando suben de a franjas (`write_image_rows`).
+- `world/pace.blood` baja y sube sola la parte del lado que se dibuja (Opciones → Resolución automática) para llegar a 60 cuadros por segundo; en una pantalla rápida, a 90 mientras no se note. El canvas no cambia: el suavizado temporal completa lo que falta (`TEMPORAL_FRAGMENT`). En `/?volar=1` está apagada, para poder comparar.
 
 ## Los biomas
 

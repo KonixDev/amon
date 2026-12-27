@@ -44,8 +44,10 @@ const BLOCK_PRIORITY: f64 = 400.0
 const LOAD_BUDGET_MS: f64 = 24.0
 /// Texturas y modelos que se toman por cuadro en la carga, si entran en el tiempo.
 const LOAD_STEPS: u32 = 12
-/// Lo que se espera a que los shaders se terminen solos antes de exigirlos.
+/// Lo que se espera a que los shaders se terminen solos antes de exigirlos todos; y sin que termine ninguno, antes de exigir uno:
+/// Chrome a veces los tiene listos y no lo dice.
 const SHADERS_MS: f64 = 12000.0
+const SHADERS_STUCK_MS: f64 = 500.0
 /// Cuadros enteros que se dibujan antes de dar el control.
 const WARM_FRAMES: u32 = 4
 const WORKERS: u32 = 4
@@ -77,6 +79,8 @@ pub struct WorldView {
     priv page_dpr: f64 = 1.0
     /// La resolución que se acomoda sola, con lo que tardan los cuadros.
     priv pace: Pace = Pace {}
+    /// La parte del lado que se dibuja con la resolución automática apagada: solo para medir y comparar.
+    priv share: f64 = 1.0
     priv r: amon.gfx.Renderer
     priv assets: amon.gfx.Assets
     priv sky: amon.nature.Sky
@@ -92,7 +96,7 @@ pub struct WorldView {
     /// `settings_version` con la que se armaron el suelo y el pasto.
     priv ground_settings: u32 = 0
     priv ground_deep: bool = false
-    /// El suelo con relieve, compilándose: en Windows tarda unos 25 s, y mientras tanto se ve el simple.
+    /// El suelo con relieve, compilándose, si se lo eligió jugando: mientras tanto se ve el simple.
     priv ground_next: u32 = 0
     priv water: Water = Water {}
     pub sites: Sites
@@ -119,6 +123,9 @@ pub struct WorldView {
     priv replan: bool = true
     priv started: f64 = 0.0
     priv shaders_at: f64 = -1.0
+    /// Cuántos programas faltaban, y desde cuándo son esos.
+    priv shaders_left: u32 = 0
+    priv shaders_since: f64 = 0.0
     priv warm: u32 = 0
     priv vegetation_ready: bool = false
     priv error: str = ""
@@ -180,12 +187,12 @@ pub fn WorldView.loading(mut w: WorldView, mut e: amon.entities.Entities, now: f
         if amon.web.Host.now() - begin > LOAD_BUDGET_MS { break }
     }
     if w.ground_material == 0 && w.ground.known(ground_done) {
-        w.ground_material = w.r.material(terrain_material(w.ground, w.vegetation.far(), std.num.min(w.r.settings.terrain, 1)))
+        w.ground_material = w.r.material(terrain_material(w.ground, w.vegetation.far(), w.r.settings.terrain))
         let level: [f32; 1] = [w.r.settings.terrain.to_f64().to_f32()]
         w.r.set_uniform(w.ground_material, "groundLevel", level)
         w.grass.push(amon.nature.Grass.new(mut w.r, w.r.settings.grass, w.ground.average))
         w.ground_settings = w.r.settings_version
-        w.ground_deep = false
+        w.ground_deep = w.r.settings.terrain >= 2
         w.replan = true
     }
     let entities_ready = e.load(mut w.r, mut w.assets)
@@ -207,17 +214,32 @@ pub fn WorldView.loading(mut w: WorldView, mut e: amon.entities.Entities, now: f
         if !ready { return (.Terrain, 0.55 + 0.3 * w.tree.roots_ready().to_f64() / w.tree.roots.to_f64()) }
         w.sky.finish_table(mut w.r)
         w.shaders_at = now
+        // Lo que se va a ver recién jugando también se compila y se estrena acá: después, cada uno sería un tirón.
+        w.sites.warm(mut w.r)
+        if w.tree.visible.len() > 0 {
+            let sample = tile_draw(w, w.tree.visible[0])
+            sample.cast = amon.gfx.CAST_ALL
+            let _ = w.caves.cut_material(mut w.r, w.ground_material, sample)
+        }
     }
     if !entities_ready { return (.Shaders, 0.88) }
-    if w.r.waiting > 0 {
+    w.r.prime(LOAD_BUDGET_MS)
+    if w.r.waiting > 0 || w.r.unused_programs() > 0 {
         w.warm = 0
-        if now - w.shaders_at > SHADERS_MS { w.r.finish_programs() }
+        let left = w.r.waiting + w.r.unused_programs()
+        if left != w.shaders_left {
+            w.shaders_left = left
+            w.shaders_since = now
+        }
+        if now - w.shaders_at > SHADERS_MS { w.r.finish_programs() } else if now - w.shaders_since > SHADERS_STUCK_MS {
+            w.r.finish_one()
+            w.shaders_since = amon.web.Host.now()
+        }
         return (.Shaders, 0.9)
     }
     w.warm += 1
     if w.warm < WARM_FRAMES { return (.Shaders, 0.95) }
     w.counts.mark_playable = now - w.started
-    w.sites.warm(mut w.r)
     w.sites.open = true
     w.uploads.reset_peak()
     (.Ready, 1.0)
@@ -374,7 +396,7 @@ pub fn WorldView.resize(mut w: WorldView, width: u32, height: u32, dpr: f64) nee
     w.page_height = height
     w.page_dpr = dpr
     let scale = page_scale(w)
-    w.pace = Pace.new(width.to_f64() * height.to_f64() * scale * scale)
+    w.pace = Pace.new(width.to_f64() * height.to_f64() * scale * scale, w.r.post().temporal)
     fit_page(mut w)
 }
 
@@ -387,9 +409,15 @@ priv fn page_scale(w: WorldView) -> f64 {
     if wanted > MAX_PIXELS { scale * (MAX_PIXELS / wanted).sqrt() } else { scale }
 }
 
+/// Para medir: con cuánto del lado se dibuja si la resolución automática está apagada.
+pub fn WorldView.set_share(mut w: WorldView, share: f64) needs { amon.web.Gl } {
+    w.share = if share.is_finite() { share.max(0.3).min(1.0) } else { 1.0 }
+    if w.page_width > 0 { fit_page(mut w) }
+}
+
 /// Va antes de dibujar: cambiar el tamaño borra lo que haya en la pantalla.
 priv fn fit_page(mut w: WorldView) needs { amon.web.Gl } {
-    w.r.resize(w.page_width, w.page_height, page_scale(w) * (if w.r.settings.auto_resolution { w.pace.scale() } else { 1.0 }))
+    w.r.resize(w.page_width, w.page_height, page_scale(w), if w.r.settings.auto_resolution { w.pace.scale() } else { w.share })
 }
 
 /// Cambia los ajustes con la partida andando. `textures` recién vale en la próxima entrada.
@@ -699,7 +727,7 @@ priv fn draw_world(mut w: WorldView, mut e: amon.entities.Entities, dt: f64) nee
             let floors = w.grass[0].floor_spots()
             w.grass[0].close(mut w.r)
             w.grass[0] = amon.nature.Grass.new(mut w.r, w.r.settings.grass, w.ground.average)
-            for f in floors { w.grass[0].set_floor(mut w.r, f) }
+            for f in floors { w.grass[0].set_floor(f) }
             w.replan = true
         }
     }
@@ -707,7 +735,7 @@ priv fn draw_world(mut w: WorldView, mut e: amon.entities.Entities, dt: f64) nee
         w.sites.take_floors(w.camera.position, mut w.floors)
         for i in 0..w.floors.len() {
             let (spot, here) = w.floors[i]
-            if here { w.grass[0].set_floor(mut w.r, spot) } else { w.grass[0].remove_floor(mut w.r, spot.id) }
+            if here { w.grass[0].set_floor(spot) } else { w.grass[0].remove_floor(spot.id) }
         }
         w.floors.clear()
         w.grass[0].frame(mut w.r)

@@ -104,7 +104,7 @@ priv struct Band { in0: f64, in1: f64, out0: f64, out1: f64 }
 /// alcanzan a ver las ramas.
 const LEVEL_ENDS: [[f64; 6]; 4] = [
     [8.0, 10.0, 40.0, 45.0, 102.0, 110.0], [12.0, 14.0, 55.0, 60.0, 163.0, 176.0],
-    [17.0, 20.0, 78.0, 85.0, 224.0, 242.0], [44.0, 50.0, 140.0, 150.0, 347.0, 374.0],
+    [17.0, 20.0, 78.0, 85.0, 172.0, 188.0], [44.0, 50.0, 140.0, 150.0, 347.0, 374.0],
 ]
 /// Los tocones tienen un solo nivel, y pocos triángulos: hasta dónde se ven no depende de nada.
 const STUMP_TO: [f64; 2] = [40.0, 44.0]
@@ -250,13 +250,20 @@ const TREE_VERTEX: str = r#"
 /// Los mapas chicos de estas texturas cubren lo mismo que el grande con el corte en 0,5 (medido: 0,90 a 1,05 hasta 8 px).
 /// Lo que afina las copas es el borde suave de la cobertura, que empieza en el corte: se corre medio píxel hacia afuera.
 const LEAF_FRAGMENT: str = r#"
-vec4 leaf = texture2D( map, vMapUv, LEAF_SHARP );
-diffuseColor.rgb *= leaf.rgb * vTint * mix( LEAF_BRANCH.x, LEAF_BRANCH.y, vBranch ) * ( 1.0 - LEAF_WET_DARK * weather.x );
+vec4 leaf = texture2D( map, vMapUv, LEAF_SHARP + caveLook.w );
+#ifndef PREPASS_DEPTH
+	diffuseColor.rgb *= leaf.rgb * vTint * mix( LEAF_BRANCH.x, LEAF_BRANCH.y, vBranch ) * ( 1.0 - LEAF_WET_DARK * weather.x );
+#endif
 diffuseColor.a *= leaf.a * LEAF_COVER;
 "#
 /// De cerca, el borde de cada aguja. De lejos entran varias en un píxel: ahí el alfa ya es cuánto tapan, y va tal cual a las
 /// muestras del suavizado, con una trama fina. Con un corte duro se funden y parecen hojas anchas.
 const LEAF_ALPHA: str = r#"
+// En la pasada con luz ya llega recortada por su profundidad (`Material.prepass`), salvo con varias muestras por píxel.
+#if defined( PREPASS ) && ! defined( PREPASS_DEPTH ) && ! defined( DIRECT_OUTPUT )
+if ( screenFx.x < 0.5 )
+#endif
+{
 #ifdef ALPHA_TO_COVERAGE
 {
 	vec2 texels = fwidth( vMapUv ) * vec2( textureSize( map, 0 ) );
@@ -271,6 +278,7 @@ const LEAF_ALPHA: str = r#"
 #endif
 // Al final: `fwidth` necesita a los vecinos enteros.
 fadeClip();
+}
 "#
 const BARK_FRAGMENT: str = r#"
 {
@@ -358,6 +366,8 @@ priv fn prop_material(base: amon.gfx.Material, tree: bool, foliage: bool, band: 
         m.shadow_side = .Some(.Double)
         m.shadow_alpha_test = if base.alpha_test > 0.0 { LEAF_SHADOW_CUT } else { base.alpha_test }
         m.alpha_to_coverage = true
+        // La copa se tapa a sí misma muchas veces: primero la profundidad, y la luz una sola vez por píxel.
+        m.prepass = base.map != 0
         m.alpha_test = 0.5
         m.roughness = 1.0
         m.soft_normal = true
@@ -414,12 +424,22 @@ varying mat3 vFacing;
 varying float vSnow;
 "#
 const CARD_FRAGMENT: str = r#"
-fadeClip();
-vec4 card = texture( impostorColor, vCard );
-// De lejos los mapas chicos pierden alfa: el umbral baja con la distancia para que el bosque no se ralee.
-if ( card.a < mix( 0.5, 0.3, smoothstep( 220.0, 800.0, vNear ) ) ) discard;
-// La oclusión y el tono por rama ya vienen en la imagen, con los mismos números que de cerca.
-diffuseColor.rgb = card.rgb * vTint * ( 1.0 - LEAF_WET_DARK * weather.x );
+vec4 card = texture( impostorColor, vCard, caveLook.w );
+// Un bosque de carteles se tapa muchas veces: con luz llega ya recortado por su profundidad (`Material.prepass`).
+#if ! defined( PREPASS ) || defined( PREPASS_DEPTH ) || defined( DIRECT_OUTPUT )
+	fadeClip();
+	// De lejos los mapas chicos pierden alfa: el umbral baja con la distancia para que el bosque no se ralee.
+	if ( card.a < mix( 0.5, 0.3, smoothstep( 220.0, 800.0, vNear ) ) ) discard;
+#else
+	if ( screenFx.x < 0.5 ) {
+		fadeClip();
+		if ( card.a < mix( 0.5, 0.3, smoothstep( 220.0, 800.0, vNear ) ) ) discard;
+	}
+#endif
+#ifndef PREPASS_DEPTH
+	// La oclusión y el tono por rama ya vienen en la imagen, con los mismos números que de cerca.
+	diffuseColor.rgb = card.rgb * vTint * ( 1.0 - LEAF_WET_DARK * weather.x );
+#endif
 "#
 const CARD_NORMAL: str = r#"
 normal = normalize( vFacing * ( texture( impostorNormal, vCard ).xyz * 2.0 - 1.0 ) );
@@ -429,7 +449,7 @@ diffuseColor.rgb = mix( diffuseColor.rgb, SNOW_ALBEDO, smoothstep( SNOW_LEAF.x, 
 /// `sizes` = ancho, alto, base y 1 si el tipo tiene impostor, por cada tipo.
 priv fn card_material(color: u32, normal: u32, sizes: Vec<f32>, start: Band, far: f64) -> amon.gfx.Material {
     amon.gfx.Material {
-        name: "impostor", roughness: 1.0, metalness: 0.0, sky_fog: true, outdoors: true
+        name: "impostor", roughness: 1.0, metalness: 0.0, sky_fog: true, outdoors: true, prepass: true
         textures: [amon.gfx.ExtraTexture { name: "impostorColor", texture: color }, amon.gfx.ExtraTexture { name: "impostorNormal", texture: normal }]
         uniforms: [
             amon.gfx.Uniform { name: "impostorSize", size: 4, values: sizes.clone() }

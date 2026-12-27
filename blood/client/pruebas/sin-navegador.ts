@@ -104,6 +104,7 @@ class Player {
       },
       web_sound_volume: () => {},
       web_gpu_name: () => 0,
+      web_gpu_speed: () => 0,
       web_dom_apply: () => { this.drawn++ },
     }
     const imports = importsFor(compiled, { ...commonHost(current, blobs), ...page }, () => {})

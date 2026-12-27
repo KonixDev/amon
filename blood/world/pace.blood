@@ -14,6 +14,16 @@ const PACE_FRAMES: u32 = 12
 /// Más que esto por cuadro es tarde (54 por segundo); menos que lo otro, a tiempo.
 const PACE_LATE: f64 = 0.0185
 const PACE_FINE: f64 = 0.0178
+/// En una pantalla rápida (se la reconoce porque algún rato pasó de 85 por segundo) se buscan 90, pero solo mientras la parte
+/// que se dibuja no baje de esto: hasta ahí el suavizado temporal la completa y no se nota. Más abajo, 60 como siempre.
+const PACE_SWIFT: f64 = 0.0118
+const PACE_SWIFT_FINE: f64 = 0.0111
+const PACE_SWIFT_SHARE: f64 = 0.68
+/// La cuenta para subir supone que frenan los píxeles; si frena otra cosa (el procesador, una pantalla más lenta), solo probando se
+/// sabe: si al subir tarda lo mismo, `chasing` apaga la búsqueda de 90.
+const PACE_PROBE: f64 = 30.0
+/// Lo que baja el tiempo de un cuadro con los píxeles no es todo: una parte es fija.
+const PACE_PIXELS: f64 = 0.8
 /// Un tirón suelto (una carga) no cuenta más que esto; y si pasó un cuarto de segundo, la pestaña estaba tapada.
 const PACE_HICCUP: f64 = 0.07
 const PACE_AWAY: f64 = 0.24
@@ -49,11 +59,22 @@ pub struct Pace {
     priv cap: f64 = 0.0
     priv cap_left: f64 = 0.0
     priv retry: f64 = PACE_RETRY
+    /// El suavizado temporal completa lo que no se dibuja.
+    priv grows: bool = false
+    /// La pantalla muestra más de 85 cuadros por segundo, y segundos hasta volver a creerlo si no sirvió bajar por eso.
+    priv swift: bool = false
+    priv swift_wait: f64 = 0.0
+    /// El escalón de antes de una bajada por ir a 90, hasta que se la juzga.
+    priv chasing: Option<u64> = .None
+    /// Segundos a tiempo tras los que se prueba subir aunque la cuenta diga que no. Cada vez más de tarde en tarde.
+    priv probe: f64 = PACE_PROBE
+    /// El rato más rápido visto: con eso o menos, la que frena es la pantalla.
+    priv quickest: f64 = 1.0
 }
 
-/// `pixels` = los de la pantalla entera, sin achicar.
-pub fn Pace.new(pixels: f64) -> Pace {
-    let p = Pace {}
+/// `pixels` = los de la pantalla entera, sin achicar. `grows` = hay suavizado temporal que complete los que faltan.
+pub fn Pace.new(pixels: f64, grows: bool = false) -> Pace {
+    let p = Pace { grows }
     for i in 0..PACE_STEPS.len() {
         let size = pixels * PACE_STEPS[i] * PACE_STEPS[i]
         if i == 0 || size >= PACE_FLOOR { p.last = i }
@@ -65,6 +86,9 @@ pub fn Pace.new(pixels: f64) -> Pace {
 
 /// Parte del lado que hay que dibujar.
 pub fn Pace.scale(p: Pace) -> f64 { PACE_STEPS[p.step] }
+
+/// ¿En ese escalón se buscan 90 por segundo?
+priv fn swift_at(p: Pace, step: u64) -> bool { p.grows && p.swift && step < p.last && PACE_STEPS[step + 1] >= PACE_SWIFT_SHARE - 0.001 }
 
 /// Un cuadro que tardó `dt` segundos. `true` = cambió `scale`.
 pub fn Pace.frame(mut p: Pace, dt: f64) -> bool {
@@ -81,21 +105,35 @@ pub fn Pace.frame(mut p: Pace, dt: f64) -> bool {
     p.time = 0.0
     p.frames = 0
     p.trial += passed
+    p.quickest = p.quickest.min(each)
+    p.swift_wait = (p.swift_wait - passed).max(0.0)
+    if each < PACE_SWIFT && p.swift_wait <= 0.0 { p.swift = true }
+    let late = if swift_at(p, p.step) { PACE_SWIFT } else { PACE_LATE }
     if p.before > 0.0 {
         p.useful = each < p.before * PACE_USEFUL
         p.before = 0.0
+        let was = p.chasing
+        p.chasing = .None
+        if was is .Some(step) && !p.useful {
+            // Se bajó por ir a 90 y tarda lo mismo: frena el procesador, o la ventana pasó a una pantalla lenta. Todo como estaba.
+            p.step = step
+            p.swift = false
+            p.swift_wait = PACE_RETRY
+            p.late = 0
+            return true
+        }
     }
     if p.cap > 0.0 {
         p.cap_left -= passed
         if p.cap_left <= 0.0 || each < p.cap * 0.9 { p.cap = 0.0 }
     }
-    if each > PACE_LATE.max(p.cap * 1.08) {
+    if each > late.max(p.cap * 1.08) {
         p.fine = 0.0
         p.late += 1
         p.stuck = if p.step >= p.last { p.stuck + passed } else { 0.0 }
         // Apenas tarde: puede ser un mal rato. Muy tarde: ya.
-        if p.late < 2 && each < PACE_LATE * 1.3 { return false }
-        return go_down(mut p, each)
+        if p.late < 2 && each < late * 1.3 { return false }
+        return go_down(mut p, each, late)
     }
     p.late = 0
     if each > PACE_FINE.max(p.cap * 1.04) { return false }
@@ -104,13 +142,21 @@ pub fn Pace.frame(mut p: Pace, dt: f64) -> bool {
     // La última subida salió bien: la próxima no hace falta pensarla tanto.
     if p.trial > PACE_TRIAL && p.trial < 100.0 { p.patience = PACE_PATIENCE }
     if p.step == 0 || p.fine < p.patience { return false }
+    if swift_at(p, p.step - 1) {
+        // Se puede sacar la cuenta antes de probar, salvo que la que frene sea la pantalla: ahí no se sabe cuánto sobra.
+        let more = PACE_STEPS[p.step - 1] / PACE_STEPS[p.step]
+        if each * (1.0 + (more * more - 1.0) * PACE_PIXELS) > PACE_SWIFT_FINE && each > p.quickest * 1.05 {
+            if p.fine < p.probe { return false }
+            p.probe = (p.probe * 4.0).min(PACE_RETRY_MOST)
+        }
+    }
     p.step -= 1
     p.fine = 0.0
     p.trial = 0.0
     true
 }
 
-priv fn go_down(mut p: Pace, each: f64) -> bool {
+priv fn go_down(mut p: Pace, each: f64, late: f64) -> bool {
     p.late = 0
     if p.trial < PACE_TRIAL { p.patience = (p.patience * 2.0).min(PACE_PATIENCE_MOST) }
     p.trial = 1000.0
@@ -123,8 +169,12 @@ priv fn go_down(mut p: Pace, each: f64) -> bool {
         }
         return false
     }
-    let jump: u64 = if each > PACE_LATE * 2.2 { 3 } else if each > PACE_LATE * 1.4 { 2 } else { 1 }
-    p.step = std.num.min(p.step + jump, p.last)
+    let jump: u64 = if each > late * 2.2 { 3 } else if each > late * 1.4 { 2 } else { 1 }
+    let next = std.num.min(p.step + jump, p.last)
+    // Por ir a 90 no se baja de lo que se completa bien.
+    while late < PACE_LATE && next > p.step + 1 && PACE_STEPS[next] < PACE_SWIFT_SHARE - 0.001 && each < PACE_LATE { next -= 1 }
+    if late < PACE_LATE { p.chasing = .Some(p.step) }
+    p.step = next
     p.before = each
     true
 }

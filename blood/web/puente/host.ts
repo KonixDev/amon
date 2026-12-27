@@ -1,4 +1,5 @@
 /** Lo que declara `web/host.blood`, función por función. Un puntero llega como i32: `Module.bytes/copy/text` lo acomodan. */
+import { gpuSpeed } from './placa.ts'
 import type { DomView } from './dom.ts'
 import type { GlImage } from './gl.ts'
 import type { Import, Module } from './modulo.ts'
@@ -270,6 +271,7 @@ export function pageHost(module: () => Module, blobs: Blobs, { canvas, dom, audi
       module().bytes().set(encoded, pointer >>> 0)
       return encoded.length
     },
+    web_gpu_speed: () => gpuSpeed(),
 
     web_picture_open: (id: number, width: number, height: number) => {
       const picture = dom.picture(id)

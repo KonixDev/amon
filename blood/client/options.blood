@@ -58,6 +58,46 @@ pub fn preset_for_gpu(name: str) -> u8 {
     amon.gfx.Preset.MEDIUM
 }
 
+/// ¿El navegador esconde qué placa es? (Brave dice «Brave» y otros no dicen nada). Los que lo dicen nombran a quien la hizo.
+pub fn gpu_hidden(name: str) -> bool {
+    for maker in ["ANGLE", "NVIDIA", "GeForce", "Radeon", "AMD", "Intel", "Apple", "Mali", "Adreno", "Mesa", "SwiftShader", "llvmpipe"] { if name.contains(maker) { return false } }
+    true
+}
+
+/// Milisegundos de `gpu_speed` con los que una placa sin nombre va en Alta.
+const SPEED_HIGH: f64 = 15.0
+
+/// Lo mismo cuando no hay nombre: por lo que tardó en una cuenta fija. 0 = no se sabe.
+pub fn preset_for_speed(ms: f64) -> u8 { if ms > 0.0 && ms <= SPEED_HIGH { amon.gfx.Preset.HIGH } else { amon.gfx.Preset.MEDIUM } }
+
+/// Lo que dio medir una placa sin nombre (`high` o `medium`): se mide una sola vez, porque frena la página un instante.
+const GPU_KEY: str = "amon.placa"
+
+priv fn gpu_here() -> str needs { amon.web.Host } {
+    let room: Vec<u8> = Vec.filled(256, 0)
+    let bytes = std.num.min(amon.web.Host.gpu_name(mut room).to_u64(), 256)
+    std.text.from_utf8_lossy(room.view_of()[0..bytes])
+}
+
+/// La calidad que le conviene a esta placa.
+priv fn preset_here() -> u8 needs { amon.web.Host } {
+    let name = gpu_here()
+    if !gpu_hidden(name) { return preset_for_gpu(name) }
+    if measured_before() is .Some(known) { return known }
+    let ms = amon.web.Host.gpu_speed()
+    let preset = preset_for_speed(ms)
+    // Lo que no se pudo medir se prueba de nuevo la próxima vez.
+    if ms > 0.0 { let _ = amon.web.Host.storage_set(GPU_KEY, if preset == amon.gfx.Preset.HIGH { "high" } else { "medium" }) }
+    preset
+}
+
+priv fn measured_before() -> Option<u8> needs { amon.web.Host } {
+    let room: Vec<u8> = Vec.filled(16, 0)
+    let size = amon.web.Host.storage_get(GPU_KEY, mut room)
+    if size <= 0 || size > 16 { return .None }
+    .Some(amon.gfx.preset_named(std.text.from_utf8_lossy(room.view_of()[0..size.to_u64()])))
+}
+
 /// Lo guardado; la primera vez, lo que le conviene a la placa. `asked` = `?calidad=`: le gana a todo y no se guarda.
 priv fn start_options(asked: Option<str>) -> (amon.ui.Options, str) needs { amon.web.Host } {
     let room: Vec<u8> = Vec.filled(MAX_OPTIONS, 0)
@@ -65,13 +105,16 @@ priv fn start_options(asked: Option<str>) -> (amon.ui.Options, str) needs { amon
     let o = amon.ui.Options.new()
     if size > 0 && size.to_u64() <= MAX_OPTIONS {
         o = amon.ui.read_options(std.text.from_utf8_lossy(room.view_of()[0..size.to_u64()]))
+        // Antes, toda placa sin nombre quedaba en Media: la primera vez que se la puede medir, y solo a esas, se les pone la suya.
+        if asked is .None && o.get(amon.ui.Opt.PRESET).to_u8() == amon.gfx.Preset.MEDIUM && gpu_hidden(gpu_here()) && measured_before().is_none() {
+            o.set(amon.ui.Opt.PRESET, preset_here().to_f64())
+            renew_preset(mut o)
+            let _ = amon.web.Host.storage_set(amon.ui.OPTIONS_KEY, o.to_text())
+        }
         renew_preset(mut o)
     }
-    else {
-        let name: Vec<u8> = Vec.filled(256, 0)
-        let bytes = std.num.min(amon.web.Host.gpu_name(mut name).to_u64(), 256)
-        put_settings(mut o, amon.gfx.settings_of(preset_for_gpu(std.text.from_utf8_lossy(name.view_of()[0..bytes]))))
-    }
+    else { put_settings(mut o, amon.gfx.settings_of(preset_here())) }
+
     let saved = o.to_text()
     if asked is .Some(quality) { put_settings(mut o, amon.gfx.settings_of(amon.gfx.preset_named(quality))) }
     (move o, saved)
@@ -128,9 +171,7 @@ pub fn App.option_command(mut a: App, c: amon.ui.UiCommand) -> bool needs { amon
             let fresh = amon.ui.Options.new()
             if tab == 0 {
                 graphics = true
-                let name: Vec<u8> = Vec.filled(256, 0)
-                let bytes = std.num.min(amon.web.Host.gpu_name(mut name).to_u64(), 256)
-                put_settings(mut a.ui.view.options, amon.gfx.settings_of(preset_for_gpu(std.text.from_utf8_lossy(name.view_of()[0..bytes]))))
+                put_settings(mut a.ui.view.options, amon.gfx.settings_of(preset_here()))
                 for id in [amon.ui.Opt.FOV, amon.ui.Opt.SHOW_FPS, amon.ui.Opt.HANDS, amon.ui.Opt.AUTO_RESOLUTION] { a.ui.view.options.set(id, fresh.get(id)) }
             } else if tab == 1 {
                 for id in [amon.ui.Opt.SENSITIVITY, amon.ui.Opt.AIM_SENSITIVITY, amon.ui.Opt.INVERT_Y] { a.ui.view.options.set(id, fresh.get(id)) }

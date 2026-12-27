@@ -109,7 +109,8 @@ void groundRead( int layer, vec2 p, vec2 dx, vec2 dy, float index, bool spin, ou
   float ca = cos( angle ), sa = sin( angle );
   mat2 turn = mat2( ca, sa, - sa, ca ) * s;
   vec3 at = vec3( turn * p + h.yx, float( layer ) );
-  vec2 gx = turn * dx * 0.75, gy = turn * dy * 0.75;
+  float sharp = 0.75 * exp2( caveLook.w );
+  vec2 gx = turn * dx * sharp, gy = turn * dy * sharp;
   c = textureGrad( groundColor, at, gx, gy );
   d = textureGrad( groundDetail, at, gx, gy );
   #ifdef GROUND_PACKED
@@ -250,17 +251,16 @@ void groundAdd( int layer, float w, vec3 n, vec3 axis, vec3 dpx, vec3 dpy, vec2 
     // Triplanar: en los acantilados la textura no se estira.
     c = vec4( 0.0 ); d = vec4( 0.0 ); bump = vec3( 0.0 );
     vec4 ct, dt;
-    if ( axis.y > 0.0 ) {
-      rockFace( layer, vWorld.xz, dpx.xz, dpy.xz, near, ct, dt, b );
-      c += ct * axis.y; d += dt * axis.y; bump += vec3( b.x, 0.0, b.y ) * axis.y;
-    }
-    if ( axis.x > 0.0 ) {
-      rockFace( layer, vec2( vWorld.z, - vWorld.y ), vec2( dpx.z, - dpx.y ), vec2( dpy.z, - dpy.y ), near, ct, dt, b );
-      c += ct * axis.x; d += dt * axis.x; bump += vec3( 0.0, - b.y, b.x ) * axis.x;
-    }
-    if ( axis.z > 0.0 ) {
-      rockFace( layer, vec2( vWorld.x, - vWorld.y ), vec2( dpx.x, - dpx.y ), vec2( dpy.x, - dpy.y ), near, ct, dt, b );
-      c += ct * axis.z; d += dt * axis.z; bump += vec3( b.x, - b.y, 0.0 ) * axis.z;
+    int faces = 3 + int( groundLevel * 0.01 );
+    for ( int f = 0; f < faces; f ++ ) {
+      float part = f == 0 ? axis.y : f == 1 ? axis.x : axis.z;
+      if ( part <= 0.0 ) continue;
+      vec2 at = f == 0 ? vWorld.xz : f == 1 ? vec2( vWorld.z, - vWorld.y ) : vec2( vWorld.x, - vWorld.y );
+      vec2 gx = f == 0 ? dpx.xz : f == 1 ? vec2( dpx.z, - dpx.y ) : vec2( dpx.x, - dpx.y );
+      vec2 gy = f == 0 ? dpy.xz : f == 1 ? vec2( dpy.z, - dpy.y ) : vec2( dpy.x, - dpy.y );
+      rockFace( layer, at, gx, gy, near, ct, dt, b );
+      c += ct * part; d += dt * part;
+      bump += ( f == 0 ? vec3( b.x, 0.0, b.y ) : f == 1 ? vec3( 0.0, - b.y, b.x ) : vec3( b.x, - b.y, 0.0 ) ) * part;
     }
   } else {
     groundSample( layer, vWorld.xz + gShift, dpx.xz, dpy.xz, zone, near, c, d, b );
@@ -402,13 +402,15 @@ const GROUND_MAIN: str = r#"
   if ( desert >= top ) lead = 10;
   if ( groundLevel > 1.5 && dist < 14.0 ) groundDeep( lead, n, dpx.xz, dpy.xz, zone.x, dist );
   #endif
-  for ( int i = 0; i < 4; i ++ ) {
-    if ( a[ i ] > cut ) groundAdd( i, a[ i ] - cut, n, axis, dpx, dpy, zone, near, total );
-    if ( b[ i ] > cut ) groundAdd( i + 4, b[ i ] - cut, n, axis, dpx, dpy, zone, near, total );
+  // Las tres últimas son solo del dibujo. El tope de la vuelta sale de un uniforme a propósito: con un número fijo, el compilador de
+  // Windows escribe el cuerpo once veces, tarda medio minuto y la placa lo corre un tercio más lento. Igual con las caras de la roca.
+  vec4 extra = vec4( shingle, heath, desert, 0.0 );
+  int layers = 11 + int( groundLevel * 0.01 );
+  for ( int i = 0; i < layers; i ++ ) {
+    vec4 one = vec4( equal( ivec4( i & 3 ), ivec4( 0, 1, 2, 3 ) ) );
+    float w = dot( i < 4 ? a : i < 8 ? b : extra, one );
+    if ( w > cut ) groundAdd( i, w - cut, n, axis, dpx, dpy, zone, near, total );
   }
-  // Las tres que son solo del dibujo, en una vuelta: cada llamada escrita aparte alarga el shader.
-  vec3 extra = vec3( shingle, heath, desert );
-  for ( int i = 0; i < 3; i ++ ) if ( extra[ i ] > cut ) groundAdd( 8 + i, extra[ i ] - cut, n, axis, dpx, dpy, zone, near, total );
   gAlbedo /= total; gNormal /= total; gRough /= total; gAo /= total; gHeight /= total;
   #ifdef GROUND_DEEP
   // Grano de cerca: la misma textura, mucho más chica.
@@ -516,12 +518,16 @@ pub fn terrain_material(t: GroundTextures, trees_end: f64, level: u8) -> amon.gf
             amon.gfx.Uniform { name: "forestFade", size: 2, values: [(trees_end * 0.6).to_f32(), (trees_end * 0.95).to_f32()] },
             amon.gfx.Uniform { name: "roadScale", size: 1, values: [t.road_scale.to_f32()] },
             amon.gfx.Uniform { name: "groundLevel", size: 1, values: [level.to_f64().to_f32()] },
+            amon.gfx.Uniform { name: "groundHole", size: 1, values: [0.0] },
         ]
         pieces: [
-            amon.gfx.replace_piece("pars_vertex", "attribute vec4 matA; attribute vec4 matB; varying vec4 vMatA; varying vec4 vMatB; varying vec3 vWorld; varying vec3 vWorldNormal; varying vec4 vLand;"),
+            amon.gfx.replace_piece("pars_vertex", "invariant gl_Position; attribute vec4 matA; attribute vec4 matB; varying vec4 vMatA; varying vec4 vMatB; varying vec3 vWorld; varying vec3 vWorldNormal; varying vec4 vLand;"),
             amon.gfx.after_piece("begin_vertex", "vMatA = matA; vMatB = matB; vWorldNormal = normal; vWorld = ( modelMatrix * vec4( position, 1.0 ) ).xyz; vLand = biomeOf( vWorld.xz );"),
-            amon.gfx.replace_piece("pars_fragment", "$packed$deep$GROUND_LOOK$RAIN_RINGS${amon.nature.GROUND_CRAGS}$GROUND_PARS"),
-            amon.gfx.replace_piece("map_fragment", GROUND_MAIN),
+            // Con una boca de cueva (`Caves.cut_material`), la pasada de profundidad es solo el recorte.
+            amon.gfx.replace_piece("pars_fragment", "#ifdef PREPASS_DEPTH\nvarying vec3 vWorld;\n#include <cave_lookup>\n#else\n$packed$deep$GROUND_LOOK$RAIN_RINGS${amon.nature.GROUND_CRAGS}$GROUND_PARS\n#endif"),
+            amon.gfx.replace_piece("map_fragment", "#ifdef PREPASS_DEPTH\nif ( caveCut( vWorld ) ) discard;\n#else\n$GROUND_MAIN\n#endif"),
+            amon.gfx.replace_piece("depth_pars_fragment", "varying vec3 vWorld;\nuniform float groundHole;\n#include <cave_lookup>"),
+            amon.gfx.replace_piece("depth_fragment", "if ( groundHole > 0.5 && caveCut( vWorld ) ) discard;"),
             amon.gfx.replace_piece("roughnessmap_fragment", "float roughnessFactor = clamp( gRough, 0.05, 1.0 );"),
             amon.gfx.replace_piece("normal_fragment_maps", "normal = normalize( ( viewMatrix * vec4( gNormal, 0.0 ) ).xyz );"),
             amon.gfx.replace_piece("aomap_fragment", GROUND_AO),

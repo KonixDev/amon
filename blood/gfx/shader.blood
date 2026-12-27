@@ -28,6 +28,10 @@ pub enum ShaderKind {
     Raw
 }
 
+/// Para qué pasada es el programa: la cámara, los mapas de sombra o la profundidad previa de lo recortado (`Material.prepass`).
+@derive(Copy, Eq)
+pub enum Pass { Camera, Shadow, Ahead }
+
 pub struct BadShader { pub why: str }
 
 pub struct Source { pub vertex: str, pub fragment: str }
@@ -112,7 +116,8 @@ layout(std140) uniform Frame {
 	// Del ojo de ahora a la pantalla del cuadro anterior.
 	mat4 reproject;
 	// La cueva más cercana (`CaveShade`): esquina en x y z, 1 / lado y 1 si hay. Después, altura base, texeles por lado y
-	// cuánta luz del día le llega al ojo.
+	// cuánta luz del día le llega al ojo. En el último, cuánto más nítidas se leen las texturas (0 o menos): lo pide el
+	// suavizado temporal cuando agranda.
 	vec4 cave;
 	vec4 caveLook;
 };
@@ -535,6 +540,26 @@ void main() {
 		if ( diffuseColor.a < alphaTest ) discard;
 	#endif
 	#include <depth_fragment>
+}
+"#
+
+/// Solo el recorte, igual que en la pasada con luz: lo que acá se descarta no deja profundidad. Los trozos del material pueden
+/// ahorrarse el color con `PREPASS_DEPTH`.
+const AHEAD_FRAGMENT: str = r#"
+uniform vec3 diffuse;
+uniform float opacity;
+#include <common>
+#include <color_pars_fragment>
+#include <uv_pars_fragment>
+#include <map_pars_fragment>
+#include <alphatest_pars_fragment>
+#include <pars_fragment>
+void main() {
+	vec4 diffuseColor = vec4( diffuse, opacity ) * drawColor;
+	#include <map_fragment>
+	#include <color_fragment>
+	#include <alphatest_fragment>
+	#include <coverage_fragment>
 }
 "#
 
@@ -967,8 +992,8 @@ const SHADOWMAP_PARS_FRAGMENT: str = r#"
 				float search = max( min( SHADOW_SEARCH, 40.0 * shadowFx.z ) * perMetre, radius );
 				float gap = 0.0;
 				float found = 0.0;
-				for ( int k = 0; k < 16; k ++ ) {
-					if ( k >= seekers ) break;
+				// Sin tope fijo, como en las luces: así el compilador de Windows no lo repite veinte veces.
+				for ( int k = 0; k < seekers; k ++ ) {
 					vec2 off = vogelDiskSample( k, seekers, phi + 1.7 ) * search;
 					float over = coord.z + dot( off, slope ) - 0.05 * depthPerMetre - textureLod( shadowDepth, vec3( coord.xy + off, float( layer ) ), 0.0 ).r;
 					if ( over > 0.0 ) { gap += over; found += 1.0; }
@@ -978,8 +1003,7 @@ const SHADOWMAP_PARS_FRAGMENT: str = r#"
 			}
 		#endif
 		float shadow = 0.0;
-		for ( int k = 0; k < 20; k ++ ) {
-			if ( k >= taps ) break;
+		for ( int k = 0; k < taps; k ++ ) {
 			vec2 off = vogelDiskSample( k, taps, phi ) * radius;
 			shadow += texture( shadowMap, vec4( coord.xy + off, float( layer ), coord.z + dot( off, slope ) ) );
 		}
@@ -994,18 +1018,19 @@ const SHADOWMAP_PARS_FRAGMENT: str = r#"
 		#else
 			float seam = mix( 0.8, 0.97, interleavedGradientNoise( gl_FragCoord.yx + shadowFx.w + 31.0 ) );
 		#endif
-		for ( int i = 0; i < 4; i ++ ) {
-			if ( i >= count ) break;
-			vec3 coord = ( shadowMatrix[ i ] * vec4( vShadowPlace + facing * shadowLook[ i ].x, 1.0 ) ).xyz;
-			vec2 cascadeEdge = abs( coord.xy * 2.0 - 1.0 );
-			float cascadeReach = max( cascadeEdge.x, cascadeEdge.y );
-			bool last = i == count - 1;
-			if ( cascadeReach < ( last ? 0.97 : seam ) ) {
-				float shadow = getShadow( i, shadowLook[ i ], coord, facing );
-				return last ? mix( shadow, 1.0, smoothstep( 0.8, 0.97, cascadeReach ) ) : shadow;
-			}
+		// Primero cuál, y después una sola búsqueda: adentro de la vuelta quedaría escrita una vez por cascada.
+		int layer = - 1;
+		vec3 place = vec3( 0.0 );
+		float reach = 0.0;
+		for ( int i = 0; i < count; i ++ ) {
+			place = ( shadowMatrix[ i ] * vec4( vShadowPlace + facing * shadowLook[ i ].x, 1.0 ) ).xyz;
+			vec2 cascadeEdge = abs( place.xy * 2.0 - 1.0 );
+			reach = max( cascadeEdge.x, cascadeEdge.y );
+			if ( reach < ( i == count - 1 ? 0.97 : seam ) ) { layer = i; break; }
 		}
-		return 1.0;
+		if ( layer < 0 ) return 1.0;
+		float shadow = getShadow( layer, shadowLook[ layer ], place, facing );
+		return layer == count - 1 ? mix( shadow, 1.0, smoothstep( 0.8, 0.97, reach ) ) : shadow;
 	}
 #endif
 "#
@@ -1090,7 +1115,7 @@ vec4 linearToOutputTexel( in vec4 value ) {
 "#
 const MAP_FRAGMENT: str = r#"
 #ifdef USE_MAP
-	diffuseColor *= texture2D( map, vMapUv );
+	diffuseColor *= texture2D( map, vMapUv, caveLook.w );
 #endif
 "#
 const MAP_PARTICLE_FRAGMENT: str = r#"
@@ -1125,6 +1150,14 @@ float metalnessFactor = metalness;
 	metalnessFactor *= texture2D( ormMap, vMapUv ).b;
 #endif
 "#
+/// Con recorte suavizado y una sola muestra por píxel, el borde se reparte entre cuadros y lo junta el suavizado temporal.
+const COVERAGE_FRAGMENT: str = r#"
+{
+	float covered = screenFx.z > 0.5 ? fract( 52.9829189 * fract( dot( gl_FragCoord.xy + shadowFx.w, vec2( 0.06711056, 0.00583715 ) ) ) ) : 0.5;
+	// Un poco más fino que la cobertura: al juntar cuadros, lo oscuro le gana a los huecos claros.
+	if ( diffuseColor.a < 0.24 + 0.74 * covered ) discard;
+}
+"#
 /// `SOFT_NORMAL` = el reverso no invierte la normal: el follaje trae normales infladas y se ilumina parejo.
 const NORMAL_FRAGMENT_BEGIN: str = r#"
 float faceDirection = gl_FrontFacing ? 1.0 : - 1.0;
@@ -1143,7 +1176,7 @@ vec3 nonPerturbedNormal = normal;
 "#
 const NORMAL_FRAGMENT_MAPS: str = r#"
 #ifdef USE_NORMALMAP
-	vec3 mapN = texture2D( normalMap, vMapUv ).xyz * 2.0 - 1.0;
+	vec3 mapN = texture2D( normalMap, vMapUv, caveLook.w ).xyz * 2.0 - 1.0;
 	mapN.xy *= normalScale;
 	normal = normalize( tbn * mapN );
 #endif
@@ -1182,8 +1215,8 @@ int pointLights = int( pointLightCount );
 #ifndef LOW_QUALITY
 	vec3 lampFacing = ( vec4( nonPerturbedNormal, 0.0 ) * viewMatrix ).xyz;
 #endif
-for ( int i = 0; i < 24; i ++ ) {
-	if ( i >= pointLights ) break;
+// Sin tope fijo: el compilador de Windows repetiría el cuerpo por cada lugar.
+for ( int i = 0; i < pointLights; i ++ ) {
 	vec3 lVector = pointLightPosition[ i ].xyz - geometryPosition;
 	float distance2 = dot( lVector, lVector );
 	float reach = pointLightPosition[ i ].w;
@@ -1280,12 +1313,12 @@ const TONEMAPPING_FRAGMENT: str = r#"
 		pc_surface = vec4( surfaceInfo.xy * 0.5 + 0.5, pairUp( surfaceInfo.z, 0.0, 0.5 ), surfaceOver );
 	#else
 		// Con recorte suavizado el alfa es la cobertura, pero solo si hay varias muestras que cubrir.
-		// Con una sola, el borde se reparte entre cuadros y lo junta el suavizado temporal.
 		#ifndef OPAQUE
 			if ( screenFx.x > 0.5 ) {
-				float covered = screenFx.z > 0.5 ? fract( 52.9829189 * fract( dot( gl_FragCoord.xy + shadowFx.w, vec2( 0.06711056, 0.00583715 ) ) ) ) : 0.5;
-				// Un poco más fino que la cobertura: al juntar cuadros, lo oscuro le gana a los huecos claros.
-				if ( gl_FragColor.a < 0.24 + 0.74 * covered ) discard;
+				// Lo que ya dejó su profundidad llega recortado.
+				#ifndef PREPASS
+					#include <coverage_fragment>
+				#endif
 				gl_FragColor.a = ambientShare;
 			}
 		#else
@@ -1352,6 +1385,7 @@ priv fn chunk(name: view str) -> Option<str> {
         "map_particle_fragment" => MAP_PARTICLE_FRAGMENT,
         "color_fragment" => COLOR_FRAGMENT,
         "alphatest_fragment" => ALPHATEST_FRAGMENT,
+        "coverage_fragment" => COVERAGE_FRAGMENT,
         "roughnessmap_fragment" => ROUGHNESSMAP_FRAGMENT,
         "metalnessmap_fragment" => METALNESSMAP_FRAGMENT,
         "normal_fragment_begin" => NORMAL_FRAGMENT_BEGIN,
@@ -1400,12 +1434,13 @@ priv fn expand(source: str, pieces: Vec<Piece>, depth: u64, mut used: Vec<bool>,
     }
 }
 
-/// Los dos shaders de un material. `defines` = líneas `#define` ya armadas; `depth` = para la pasada de sombra.
-pub fn shader_source(kind: ShaderKind, depth: bool, defines: str, pieces: Vec<Piece>, vertex: str, fragment: str) -> Source fails { BadShader } {
+/// Los dos shaders de un material. `defines` = líneas `#define` ya armadas; `pass` = para qué pasada.
+pub fn shader_source(kind: ShaderKind, pass: Pass, defines: str, pieces: Vec<Piece>, vertex: str, fragment: str) -> Source fails { BadShader } {
+    let depth = pass == .Shadow
     let vs: str = if depth && kind != .Raw { DEPTH_VERTEX } else {
         match kind { .Standard => STANDARD_VERTEX, .Basic => BASIC_VERTEX, .Sprite => SPRITE_VERTEX, .Points => POINTS_VERTEX, .Raw => vertex.clone() }
     }
-    let fs: str = if depth { DEPTH_FRAGMENT } else {
+    let fs: str = if depth { DEPTH_FRAGMENT } else if pass == .Ahead { AHEAD_FRAGMENT } else {
         match kind { .Standard => STANDARD_FRAGMENT, .Basic | .Sprite => BASIC_FRAGMENT, .Points => POINTS_FRAGMENT, .Raw => fragment.clone() }
     }
     let used: Vec<bool> = Vec.filled(pieces.len(), false)
@@ -1418,18 +1453,20 @@ pub fn shader_source(kind: ShaderKind, depth: bool, defines: str, pieces: Vec<Pi
     v.push_str(defines)
     v.push_str(PRECISION)
     v.push_str(FRAME)
+    // Las dos pasadas tienen que caer en la misma profundidad, hasta el último bit.
+    if defines.contains("#define PREPASS\n") { v.push_str("invariant gl_Position;\n") }
     v.push_str(VERTEX_PREFIX)
     expand(vs, pieces, 0, mut used, mut v)?
     let f = std.bytes.Bytes.new()
     f.push_str(version)
     f.push_str(defines)
     f.push_str(PRECISION)
-    if !depth { f.push_str(FRAGMENT_OUT) }
+    if pass == .Camera { f.push_str(FRAGMENT_OUT) }
     f.push_str(FRAME)
     f.push_str(FRAGMENT_PREFIX)
     expand(fs, pieces, 0, mut used, mut f)?
-    // En la pasada de sombra faltan lugares a propósito.
-    if !depth {
+    // En las pasadas de profundidad faltan lugares a propósito.
+    if pass == .Camera {
         for i in 0..pieces.len() {
             if used[i] || pieces[i].at.starts_with("depth_") { continue }
             fail BadShader { why: "este material no tiene el trozo ${pieces[i].at}" }

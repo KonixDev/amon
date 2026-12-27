@@ -33,28 +33,31 @@ integrador   r.end_frame()                        sombras → opaco → transpar
 
 `push` recorta por la esfera de la malla contra la cámara y contra cada cascada pedida, así que las cascadas se piden **antes** que cualquier `push`. Una cascada sin pedir conserva su mapa anterior.
 Orden: primero lo opaco (por `order`, después por programa y material, de cerca a lejos), después lo transparente (por `order`, de lejos a cerca). Los números de hoy: cielo 10, río 19, mar 20, arma 50.
-Un dibujo cuyo programa todavía se compila se saltea en ese cuadro (`r.waiting`). Para que no pase jugando, en la carga: `r.prepare(draw)` de todo lo que vaya a aparecer, esperar `r.compiling() == 0` y, si tarda más de 800 ms, `r.finish_programs()`.
+Un dibujo cuyo programa todavía se compila se saltea en ese cuadro (`r.waiting`). Para que no pase jugando, en la carga: `r.prepare(draw)` de todo lo que vaya a aparecer y `r.prime(ms)` en cada cuadro hasta que `r.unused_programs() == 0`; si no avanza, `r.finish_one()`. `prime` estrena cada programa con un triángulo que no pinta nada: en Windows el primer dibujo lo compila otra vez, para dos destinos, y traba medio segundo por material.
+Las texturas que llegan jugando suben con `write_image_rows` y los `.glb` se leen de a una lista por paso (`GlbReader`). Jugando no se le pregunta nada a la placa (`getParameter`, `getError`): espera a que termine la cola.
+
+`r.resize(ancho, alto, escala, parte)`: `parte` es cuánto del lado del canvas se dibuja de verdad. `r.width` y `r.height` son los de la escena; `r.out_width` y `r.out_height`, los del canvas.
 
 ## Imagen final
 `r.set_quality(0 | 1 | 2)` antes de crear materiales (o `r.set_post(Post { … })`, para elegir pase por pase). Sin llamarla, en baja o si la placa no dibuja en RGBA16F, los materiales escriben el color terminado en el canvas.
 
-| Pase | Qué hace | Cómo se apaga | GPU, M4 a 1080p |
+| Pase | Qué hace | Cómo se apaga | GTX 1080 Ti a 1080p |
 |---|---|---|---|
 | escena | luz lineal en RGBA16F; MSAA 4× solo con `antialias` 2 | `samples: 0` | – |
-| oclusión + 2 desenfoques | nivel 1: contacto simple a media resolución; 2: horizontes (GTAO) a media; 3: entera. Los dos últimos suman la sombra corta del sol | `contact_samples: 0`, `horizons: 0` | sin medir |
-| niebla con volumen + 2 desenfoques | a media resolución, contra el mapa de sombra; suma el halo de las luces puntuales | `volume: 0` | sin medir |
-| reflejos | a media resolución, un rayo por punto liso (rugosidad menor a 0,5) | `reflections: 0` | sin medir |
-| unión | escena × oclusión + reflejos + niebla | sola, si no hay ninguno de los de arriba | sin medir |
-| suavizado temporal | proyección corrida, historia buscada con la profundidad y recortada por los vecinos | `temporal: false` | sin medir |
-| exposición | un píxel que se acostumbra de a poco, de 0,78 a 1,18 | `adapt: false` | sin medir |
-| brillo | de 1/4 a 1/64 | `bloom: false` | sin medir |
-| final (+ FXAA) | nitidez, viñeta, curva ACES, `Grade`, sRGB | `fxaa: false` | 0,2 a 0,7 ms |
+| oclusión + 2 desenfoques | nivel 1: contacto simple a media resolución; 2: horizontes (GTAO) a media; 3: entera. Los dos últimos suman la sombra corta del sol | `contact_samples: 0`, `horizons: 0` | 0,24 ms |
+| niebla con volumen + 2 desenfoques | a media resolución, contra el mapa de sombra; suma el halo de las luces puntuales | `volume: 0` | 0,34 ms |
+| reflejos | a media resolución, un rayo por punto liso (rugosidad menor a 0,5) | `reflections: 0` | 0,05 ms |
+| unión | escena × oclusión + reflejos + niebla | sola, si no hay ninguno de los de arriba | 0,12 ms |
+| suavizado temporal | proyección corrida, historia buscada con la profundidad y recortada por los vecinos; si la escena tiene menos píxeles que el canvas, los completa | `temporal: false` | 0,23 ms |
+| exposición | un píxel que se acostumbra de a poco, de 0,78 a 1,18 | `adapt: false` | 0,03 ms |
+| brillo | de 1/4 a 1/64 | `bloom: false` | 0,04 ms |
+| final (+ FXAA) | nitidez, viñeta, curva ACES, `Grade`, sRGB | `fxaa: false` | 0,08 ms |
 
 `post_of(settings)` traduce `r.settings` a estos pases y `set_settings` los cambia en vivo: se sueltan los búferes y se rehacen en el cuadro siguiente. Los programas de los materiales no se rearman (los niveles van en el bloque `Frame`: `shadowFx`, `screenFx`), salvo al pasar a la calidad baja o salir de ella.
 
 **Segundo destino (`surface`).** Con `antialias` distinto de 2, la escena escribe además normal, rugosidad y cuánto es sol y cuánto espeja. Lo llena solo todo `.Standard`. Un `.Raw` tiene que terminar con `tonemapping_fragment` (si no, WebGL rechaza el dibujo); si es transparente y quiere reflejos, llama antes a `setSurface( normalDeLaCámara, rugosidad )` y escribe profundidad, como el agua. Con MSAA no hay reflejos en pantalla ni sombra corta: queda el cielo.
 
-**Recorte de hojas.** `alpha_to_coverage` sirve igual sin MSAA: el alfa se toma como probabilidad de pintar y lo junta el suavizado temporal.
+**Recorte de hojas.** `alpha_to_coverage` sirve igual sin MSAA: el alfa se toma como probabilidad de pintar y lo junta el suavizado temporal. Con `prepass`, además, primero se dibuja solo la profundidad con ese mismo recorte y después la luz con `EQUAL`, una vez por píxel: en un bosque es la tercera parte. Los dos programas comparten los vértices letra por letra (`invariant gl_Position`); lo que recorte un material tiene que estar en los trozos del fragmento de los dos (`PREPASS_DEPTH`).
 
 - `r.grade` y `r.mist` son los números del aspecto; valen desde el próximo cuadro. `r.ground` es la altura del suelo alrededor de la cámara: ahí se apoyan los bancos de niebla.
 - Los materiales entregan luz lineal: nada de curva ni sRGB propios. Un `.Raw` termina con `tonemapping_fragment` y `colorspace_fragment`, que ya saben si hay pase final.

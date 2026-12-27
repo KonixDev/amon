@@ -45,6 +45,9 @@ priv struct File {
     picture: Picture = Picture { image: 0, width: 0, height: 0 }
     options: ModelOptions = ModelOptions {}
     parsed: bool = false
+    /// El modelo a medio leer, y el archivo; vacíos antes y después.
+    reader: Option<GlbReader> = .None
+    raw: Vec<u8> = []
     loaded: Loaded = Loaded {}
     buffers: Vec<u32> = []
     /// Lugar en `slots` de cada imagen del modelo.
@@ -66,6 +69,8 @@ priv struct Slot {
     path: str = ""
     picture: Picture = Picture { image: 0, width: 0, height: 0 }
     texture: u32 = 0
+    /// Hasta qué fila está subida.
+    row: u32 = 0
 }
 
 pub struct Assets {
@@ -125,7 +130,9 @@ pub fn Assets.picture_of(a: Assets, id: u32) -> Picture { a.files[id].picture }
 /// Pide el programa de ese dibujo y dice si ya terminó de compilarse.
 pub fn Renderer.compiled(mut r: Renderer, d: Draw) -> bool needs { amon.web.Gl } {
     r.prepare(d)
-    r.programs[r.materials[d.material].programs[draw_bits(r, d)]].state != 0
+    let bits = draw_bits(r, d)
+    if goes_ahead(r, d.material) && r.programs[r.materials[d.material].programs[bits | FOR_PREPASS]].state == 0 { return false }
+    r.programs[r.materials[d.material].programs[bits]].state != 0
 }
 
 /// Una imagen a una capa, llevada a la medida de la textura.
@@ -271,7 +278,7 @@ priv fn material_from(m: GlbMaterial) -> Material {
     out
 }
 
-/// Lee el archivo y anota las texturas que necesita.
+/// Abre el archivo. El modelo se sigue leyendo en `read_on`.
 priv fn parse(mut a: Assets, file: u32) needs { amon.web.Host } {
     let bytes: Vec<u8> = Vec.zeroed_u8(a.files[file].bytes.to_u64())
     amon.web.Host.blob_read(a.files[file].blob, 0, mut bytes)
@@ -282,13 +289,40 @@ priv fn parse(mut a: Assets, file: u32) needs { amon.web.Host } {
         a.files[file].stage = .Ready
         return
     }
-    let model = read_glb(bytes) catch { BadModel { why } => {
-        amon.web.Host.log(2, "${a.files[file].path}: $why")
-        a.files[file].stage = .Failed
-        amon.web.Host.blob_free(a.files[file].blob)
-        a.files[file].blob = 0
+    let reader = open_glb(bytes) catch { BadModel { why } => {
+        spoil(mut a, file, why)
         return
     } }
+    a.files[file].reader = .Some(move reader)
+    a.files[file].raw = bytes
+}
+
+/// El archivo no sirve.
+priv fn spoil(mut a: Assets, file: u32, why: str) needs { amon.web.Host } {
+    amon.web.Host.log(2, "${a.files[file].path}: $why")
+    a.files[file].stage = .Failed
+    a.files[file].reader = .None
+    a.files[file].raw = []
+    amon.web.Host.blob_free(a.files[file].blob)
+    a.files[file].blob = 0
+}
+
+/// Un paso de la lectura: una lista de datos o, con todas, el modelo y las texturas que necesita.
+priv fn read_on(mut a: Assets, file: u32) needs { amon.web.Host } {
+    let .Some(reader) = std.mem.replace(mut a.files[file].reader, .None) else { return }
+    let more = try { reader.step(a.files[file].raw)? } catch { BadModel { why } => {
+        spoil(mut a, file, why)
+        return
+    } }
+    if more {
+        a.files[file].reader = .Some(move reader)
+        return
+    }
+    let model = reader.finish(a.files[file].raw) catch { BadModel { why } => {
+        spoil(mut a, file, why)
+        return
+    } }
+    a.files[file].raw = []
     for m in model.materials { a.files[file].loaded.materials.push(material_from(m)) }
     a.files[file].loaded.model = model
     let slots: Vec<u32> = Vec.filled(a.files[file].loaded.model.images.len(), 0xffff_ffff)
@@ -308,35 +342,31 @@ priv fn attribute_of(buffers: Vec<u32>, location: u32, a: Accessor) -> Attribute
     }
 }
 
-/// Mallas sobre las listas de datos que ya están en la GPU.
-priv fn build_meshes(mut r: Renderer, m: Model, buffers: Vec<u32>) -> Vec<Vec<u32>> needs { amon.web.Gl } {
-    let out: Vec<Vec<u32>> = []
-    for mesh in m.meshes {
-        let row: Vec<u32> = []
-        for p in mesh.primitives {
-            let attributes: Vec<Attribute> = [attribute_of(buffers, 0, p.position)]
-            if p.normal is .Some(a) { attributes.push(attribute_of(buffers, 1, a)) }
-            if p.uv is .Some(a) { attributes.push(attribute_of(buffers, 2, a)) }
-            if p.color is .Some(a) {
-                // `color` para las piezas y `sway` para los árboles: el mismo dato con dos nombres.
-                attributes.push(attribute_of(buffers, 3, a))
-                attributes.push(attribute_of(buffers, 6, a))
-            }
-            if p.joints is .Some(a) { attributes.push(attribute_of(buffers, 4, a)) }
-            if p.weights is .Some(a) { attributes.push(attribute_of(buffers, 5, a)) }
-            let sphere = m.bounds(p).1
-            let spec = MeshSpec { attributes, count: p.position.count.to_u32(), sphere }
-            if p.indices is .Some(a) {
-                spec.index = buffers[a.view]
-                spec.index_kind = a.kind
-                spec.first = a.offset.to_u32()
-                spec.count = a.count.to_u32()
-            }
-            row.push(r.mesh(move spec))
+/// La malla `which` del modelo sobre las listas de datos que ya están en la GPU: una por primitiva.
+priv fn build_mesh(mut r: Renderer, m: Model, which: u64, buffers: Vec<u32>) -> Vec<u32> needs { amon.web.Gl } {
+    let row: Vec<u32> = []
+    for p in m.meshes[which].primitives {
+        let attributes: Vec<Attribute> = [attribute_of(buffers, 0, p.position)]
+        if p.normal is .Some(a) { attributes.push(attribute_of(buffers, 1, a)) }
+        if p.uv is .Some(a) { attributes.push(attribute_of(buffers, 2, a)) }
+        if p.color is .Some(a) {
+            // `color` para las piezas y `sway` para los árboles: el mismo dato con dos nombres.
+            attributes.push(attribute_of(buffers, 3, a))
+            attributes.push(attribute_of(buffers, 6, a))
         }
-        out.push(row)
+        if p.joints is .Some(a) { attributes.push(attribute_of(buffers, 4, a)) }
+        if p.weights is .Some(a) { attributes.push(attribute_of(buffers, 5, a)) }
+        let sphere = m.bounds(p).1
+        let spec = MeshSpec { attributes, count: p.position.count.to_u32(), sphere }
+        if p.indices is .Some(a) {
+            spec.index = buffers[a.view]
+            spec.index_kind = a.kind
+            spec.first = a.offset.to_u32()
+            spec.count = a.count.to_u32()
+        }
+        row.push(r.mesh(move spec))
     }
-    out
+    row
 }
 
 /// ¿Esa lista de datos es de índices? En WebGL un buffer es de una cosa o de la otra.
@@ -351,12 +381,16 @@ priv fn view_use(m: Model, view: u64) -> u32 {
     0
 }
 
-/// Un paso de un modelo: leer, subir una lista de datos o armar las mallas. `false` = no había nada para hacer.
+/// Un paso de un modelo: leer o subir una lista de datos, o armar una malla. `false` = no había nada para hacer.
 priv fn step_file(mut a: Assets, mut r: Renderer, i: u64) -> bool needs { amon.web.Gl, amon.web.Host } {
     if a.files[i].stage != .Working { return false }
     if !a.files[i].parsed {
         a.files[i].parsed = true
         parse(mut a, i.to_u32())
+        return true
+    }
+    if a.files[i].reader.is_some() {
+        read_on(mut a, i.to_u32())
         return true
     }
     if a.files[i].options.gpu {
@@ -370,9 +404,12 @@ priv fn step_file(mut a: Assets, mut r: Renderer, i: u64) -> bool needs { amon.w
             a.files[i].buffers.push(buffer)
             if buffer != 0 { return true }
         }
-        if a.files[i].loaded.meshes.len() == 0 && a.files[i].loaded.model.meshes.len() > 0 {
-            a.files[i].loaded.meshes = build_meshes(mut r, a.files[i].loaded.model, a.files[i].buffers)
-            if !a.files[i].options.keep { a.files[i].loaded.model.views.clear() }
+        let built = a.files[i].loaded.meshes.len()
+        if built < a.files[i].loaded.model.meshes.len() {
+            // De a una: medir la esfera de cada malla recorre todos sus vértices.
+            let made = build_mesh(mut r, a.files[i].loaded.model, built, a.files[i].buffers)
+            a.files[i].loaded.meshes.push(made)
+            if built + 1 == a.files[i].loaded.model.meshes.len() && !a.files[i].options.keep { a.files[i].loaded.model.views.clear() }
             return true
         }
     }
@@ -399,16 +436,16 @@ priv fn texture_at(a: Assets, file: u64, image: Option<u64>) -> u32 {
     a.slots[a.files[file].slots[i]].texture
 }
 
-/// Sube una imagen que ya está decodificada, con sus mapas chicos.
+/// Sube una imagen que ya está decodificada, de a una franja por vez, y al final sus mapas chicos.
 priv fn step_slot(mut a: Assets, mut r: Renderer, i: u64) -> bool needs { amon.web.Gl, amon.web.Host } {
     if a.slots[i].stage != .Working { return false }
     let p = a.slots[i].picture
     let format: TextureFormat = if a.slots[i].srgb { .Srgb8 } else { .Rgba8 }
-    let t = r.texture(TextureSpec { width: p.width, height: p.height, format, mipmaps: true, repeat_x: true, repeat_y: true })
-    r.write_image(t, 0, p.image)
-    r.mipmaps(t)
+    if a.slots[i].texture == 0 { a.slots[i].texture = r.texture(TextureSpec { width: p.width, height: p.height, format, mipmaps: true, repeat_x: true, repeat_y: true }) }
+    a.slots[i].row = r.write_image_rows(a.slots[i].texture, 0, p.image, a.slots[i].row)
+    if a.slots[i].row < p.height { return true }
+    r.mipmaps(a.slots[i].texture)
     amon.web.Host.image_free(p.image)
-    a.slots[i].texture = t
     a.slots[i].stage = .Ready
     true
 }

@@ -79,7 +79,8 @@ pub struct Post {
 /// Los pases que piden unos ajustes. La calidad baja escribe derecho en el canvas.
 pub fn post_of(s: Settings) -> Post {
     if s.preset == Preset.LOW { return Post {} }
-    let marches: [u32; 4] = [0, 0, 16, 28]
+    // Con suavizado temporal cada cuadro corre los tramos: entre varios hacen los que faltan.
+    let marches: [u32; 4] = if s.antialias == 3 { [0, 0, 10, 18] } else { [0, 0, 16, 28] }
     let rays: [u32; 4] = [0, 0, 26, 44]
     Post {
         hdr: true, samples: if s.antialias == 2 { 4 } else { 0 }, contact_samples: if s.occlusion == 1 { 9 } else { 0 }
@@ -91,6 +92,8 @@ pub fn post_of(s: Settings) -> Post {
 
 /// ¿Hace falta el segundo destino?
 pub fn Post.surface(p: Post) -> bool { p.samples <= 1 && (p.horizons > 0 || p.reflections > 0) }
+/// ¿Alguien lee la profundidad a la mitad?
+priv fn Post.halved(p: Post) -> bool { p.volume > 0 || p.horizons == 1 }
 /// ¿Hay algo que unir a la escena antes del pase final?
 pub fn Post.composed(p: Post) -> bool { p.contact_samples > 0 || p.horizons > 0 || p.volume > 0 || p.reflections > 0 }
 
@@ -100,8 +103,9 @@ const DEPTH24: u32 = 0x81A6
 
 /// Niveles del brillo: de 1/4 a 1/64 del lado.
 const BLOOM_LEVELS: u64 = 5
-/// Vuelta del corrimiento de la proyección, en cuadros.
+/// Vuelta del corrimiento de la proyección, en cuadros; agrandando hacen falta más lugares distintos.
 const JITTER_FRAMES: u32 = 16
+const JITTER_GROWING: u32 = 48
 
 const SCREEN_VERTEX: str = r#"
 varying vec2 vPlace;
@@ -131,6 +135,16 @@ vec3 octDecode( vec2 e ) {
 	vec3 n = vec3( e, 1.0 - abs( e.x ) - abs( e.y ) );
 	if ( n.z < 0.0 ) n.xy = ( 1.0 - abs( n.yx ) ) * vec2( n.x >= 0.0 ? 1.0 : - 1.0, n.y >= 0.0 ? 1.0 : - 1.0 );
 	return normalize( n );
+}
+"#
+
+/// La profundidad en metros a media resolución: uno de cada cuatro puntos, tal cual, sin promediar. La leen la oclusión, la niebla
+/// y la unión: saltear píxeles en la entera trae de la memoria cuatro veces lo que se usa.
+const HALVE_FRAGMENT: str = r#"
+uniform sampler2D sceneDepth;
+varying vec2 vPlace;
+void main() {
+	gl_FragColor = vec4( min( viewDistance( texelFetch( sceneDepth, min( ivec2( gl_FragCoord.xy ) * 2, textureSize( sceneDepth, 0 ) - 1 ), 0 ).r ), 100000.0 ), 0.0, 0.0, 1.0 );
 }
 "#
 
@@ -211,7 +225,7 @@ const HORIZONS_FRAGMENT: str = r#"
 #define AO_FLOOR 0.26
 #define AO_FADE_FROM 90.0
 #define AO_FADE_TO 200.0
-uniform sampler2D sceneDepth;
+uniform sampler2D sceneDepth, halfDepth;
 // Vueltas, pasos por lado, píxeles de la escena por píxel de acá y 1 si va la sombra corta del sol.
 uniform vec4 look;
 varying vec2 vPlace;
@@ -219,6 +233,12 @@ ivec2 whole;
 vec3 placeAt( ivec2 at ) {
 	at = clamp( at, ivec2( 0 ), whole - 1 );
 	return viewAt( ( vec2( at ) + 0.5 ) / vec2( whole ), viewDistance( texelFetch( sceneDepth, at, 0 ).r ) );
+}
+// Los horizontes van lejos: a media resolución alcanza con la profundidad a la mitad.
+vec3 farPlaceAt( ivec2 at ) {
+	if ( look.z < 1.5 ) return placeAt( at );
+	ivec2 low = clamp( at / 2, ivec2( 0 ), textureSize( halfDepth, 0 ) - 1 );
+	return viewAt( ( vec2( low * 2 ) + 0.5 ) / vec2( whole ), texelFetch( halfDepth, low, 0 ).r );
 }
 void main() {
 	whole = textureSize( sceneDepth, 0 );
@@ -261,8 +281,8 @@ void main() {
 			if ( s >= steps ) break;
 			float k = ( float( s ) + jump ) / look.y;
 			ivec2 off = ivec2( round( way * ( 1.5 + reach * k * k ) ) );
-			vec3 one = placeAt( here + off ) - p;
-			vec3 two = placeAt( here - off ) - p;
+			vec3 one = farPlaceAt( here + off ) - p;
+			vec3 two = farPlaceAt( here - off ) - p;
 			float la = max( length( one ), 1e-4 );
 			float lb = max( length( two ), 1e-4 );
 			highA = max( highA, mix( lowA, dot( one, v ) / la, saturate( ( radius - la ) / ( radius * 0.6 ) ) ) );
@@ -410,10 +430,10 @@ void main() {
 
 /// El desenfoque de la niebla: la distancia sale de la profundidad de la escena.
 const VOLUME_SMOOTH_FRAGMENT: str = r#"
-uniform sampler2D source, sceneDepth;
+uniform sampler2D source, halfDepth;
 uniform vec2 way;
 varying vec2 vPlace;
-float farAt( ivec2 at ) { return min( viewDistance( texelFetch( sceneDepth, min( at * 2, textureSize( sceneDepth, 0 ) - 1 ), 0 ).r ), 400.0 ); }
+float farAt( ivec2 at ) { return min( texelFetch( halfDepth, at, 0 ).r, 400.0 ); }
 void main() {
 	ivec2 last = textureSize( source, 0 ) - 1;
 	ivec2 here = ivec2( gl_FragCoord.xy );
@@ -492,7 +512,7 @@ void main() {
 const COMPOSE_FRAGMENT: str = r#"
 #include <common>
 #include <sky_lookup>
-uniform sampler2D sceneColor, sceneDepth, shadeMap, volumeMap, reflectMap, surfaceMap;
+uniform sampler2D sceneColor, sceneDepth, halfDepth, shadeMap, volumeMap, reflectMap, surfaceMap;
 uniform vec4 parts;
 varying vec2 vPlace;
 void main() {
@@ -526,7 +546,7 @@ void main() {
 		}
 		if ( parts.y > 0.0 ) {
 			ivec2 at = min( base + off, last );
-			float there = min( viewDistance( texelFetch( sceneDepth, min( at * 2, whole - 1 ), 0 ).r ), 1000.0 );
+			float there = min( texelFetch( halfDepth, at, 0 ).r, 1000.0 );
 			float s = w / ( 0.02 + abs( there - near1 ) / near1 );
 			sumAir += texelFetch( volumeMap, at, 0 ) * s;
 			airWeights += s;
@@ -571,11 +591,19 @@ void main() {
 /// Suavizado temporal: la proyección se corre menos de un píxel por cuadro y acá se junta con lo que ya se había visto,
 /// buscado con la profundidad y la cámara de antes. Lo viejo no puede salirse de los colores que hay alrededor: así no
 /// deja estela. `keep` = cuánto queda de lo viejo; 0 = empezar de nuevo.
+///
+/// Si la escena tiene menos píxeles que el canvas, acá se la agranda: cada cuadro cae en otro lugar, así que entre varios
+/// terminan pasando por todos los puntos finos. Lo de ahora pesa según qué tan cerca cayó del punto que se escribe.
 const TEMPORAL_FRAGMENT: str = r#"
 #include <common>
 uniform sampler2D source, sceneDepth, past;
 uniform float keep;
 varying vec2 vPlace;
+// Al agrandar: cuánto pesa una muestra según a cuántos píxeles finales cayó (más = más nítido y más lento en juntarse), lo menos
+// que pesa una lejana, y cuánto más que sus vecinos puede salirse lo viejo donde nada se mueve: ahí está el detalle fino.
+#define GROW_SHARP 2.3
+#define GROW_LEAST 0.06
+#define GROW_LOOSE 1.7
 vec3 toYcc( vec3 c ) { return vec3( 0.25 * c.r + 0.5 * c.g + 0.25 * c.b, 0.5 * ( c.r - c.b ), - 0.25 * c.r + 0.5 * c.g - 0.25 * c.b ); }
 vec3 fromYcc( vec3 c ) { return vec3( c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z ); }
 // Lo muy claro pesa menos: un punto brillante no titila.
@@ -601,43 +629,65 @@ vec3 pastAt( vec2 uv, vec2 size ) {
 	return max( sum.rgb / sum.w, vec3( 0.0 ) );
 }
 void main() {
-	ivec2 here = ivec2( gl_FragCoord.xy );
 	ivec2 last = textureSize( source, 0 ) - 1;
-	vec2 size = vec2( last + 1 );
+	vec2 size = vec2( textureSize( past, 0 ) );
+	vec2 grow = size / vec2( last + 1 );
+	bool larger = grow.x > 1.001;
+	// Dónde está este punto en la escena, que se dibujó corrida.
+	vec2 place = larger ? vPlace - projectionMatrix[ 2 ].xy * 0.5 : vPlace;
+	vec2 spot = place * vec2( last + 1 );
+	ivec2 here = larger ? clamp( ivec2( floor( spot ) ), ivec2( 0 ), last ) : ivec2( gl_FragCoord.xy );
 	vec3 now = squeeze( max( texelFetch( source, here, 0 ).rgb, vec3( 0.0 ) ) );
-	gl_FragColor = vec4( loosen( now ), 1.0 );
-	if ( keep <= 0.0 ) return;
+	float weight = 1.0;
 	vec3 mean = vec3( 0.0 );
 	vec3 square = vec3( 0.0 );
 	float closest = 1.0;
+	vec3 blend = vec3( 0.0 );
+	float blended = 0.0;
+	float near = 0.0;
 	for ( int y = - 1; y <= 1; y ++ ) {
 		for ( int x = - 1; x <= 1; x ++ ) {
 			ivec2 at = clamp( here + ivec2( x, y ), ivec2( 0 ), last );
-			vec3 c = toYcc( squeeze( max( texelFetch( source, at, 0 ).rgb, vec3( 0.0 ) ) ) );
+			vec3 raw = squeeze( max( texelFetch( source, at, 0 ).rgb, vec3( 0.0 ) ) );
+			if ( larger ) {
+				vec2 fine = ( vec2( here + ivec2( x, y ) ) + 0.5 - spot ) * grow;
+				float w = exp( - GROW_SHARP * dot( fine, fine ) );
+				blend += raw * w;
+				blended += w;
+				near = max( near, w );
+			}
+			vec3 c = toYcc( raw );
 			mean += c;
 			square += c * c;
 			closest = min( closest, texelFetch( sceneDepth, at, 0 ).r );
 		}
 	}
+	if ( larger ) {
+		now = blend / max( blended, 1e-6 );
+		weight = max( near, GROW_LEAST );
+	}
+	gl_FragColor = vec4( loosen( now ), 1.0 );
+	if ( keep <= 0.0 ) return;
 	mean /= 9.0;
 	vec3 spread = sqrt( max( square / 9.0 - mean * mean, vec3( 0.0 ) ) );
 	vec2 moved = vec2( 0.0 );
 	// Lo que va en la mano se mueve con el ojo: está donde estaba.
 	bool held = closest < 0.04;
 	if ( ! held ) {
-		vec4 clip = reproject * vec4( viewAt( vPlace, viewDistance( closest ) ), 1.0 );
-		moved = clip.xy / clip.w * 0.5 - ( vPlace - 0.5 + projectionMatrix[ 2 ].xy * 0.5 );
+		vec4 clip = reproject * vec4( viewAt( place, viewDistance( closest ) ), 1.0 );
+		moved = clip.xy / clip.w * 0.5 - ( place - 0.5 + projectionMatrix[ 2 ].xy * 0.5 );
 	}
 	vec2 uv = vPlace + moved;
 	if ( uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 ) return;
 	vec3 old = toYcc( squeeze( pastAt( uv, size ) ) );
 	// Recorte hacia el centro de lo que hay alrededor.
 	vec3 off = old - mean;
-	vec3 units = abs( off / ( spread * 1.15 + 1e-4 ) );
+	float pixels = length( moved * size );
+	vec3 units = abs( off / ( spread * ( larger ? mix( GROW_LOOSE, 1.15, saturate( pixels * 0.5 ) ) : 1.15 ) + 1e-4 ) );
 	float most = max( units.x, max( units.y, units.z ) );
 	if ( most > 1.0 ) old = mean + off / most;
-	float pixels = length( moved * size );
 	float trust = keep * ( held ? 0.8 : 1.0 ) * mix( 1.0, 0.92, saturate( pixels * 0.05 ) );
+	trust = 1.0 - ( 1.0 - trust ) * weight;
 	gl_FragColor = vec4( loosen( mix( now, max( fromYcc( old ), vec3( 0.0 ) ), trust ) ), 1.0 );
 }
 "#
@@ -773,12 +823,17 @@ priv struct Screen {
     post: Post = Post {}
     width: u32 = 0
     height: u32 = 0
+    /// Los del canvas, que son los de `history`, `bloom` y `done`: si cambia solo la escena, lo ya visto sirve.
+    out_width: u32 = 0
+    out_height: u32 = 0
     /// Escena con varias muestras: dos renderbuffers. Con una sola se dibuja directo en `scene`.
     framebuffer: u32 = 0
     color: u32 = 0
     depth: u32 = 0
     scene: Target = Target {}
     scene_depth: u32 = 0
+    /// Lo mismo en metros y a la mitad: `HALVE_FRAGMENT`.
+    halved: Target = Target {}
     surface: u32 = 0
     shade: [Target; 2] = [Target {}; 2]
     volume: [Target; 2] = [Target {}; 2]
@@ -794,6 +849,7 @@ priv struct Screen {
     bloom: [Target; 5] = [Target {}; 5]
     done: Target = Target {}
     triangle: u32 = 0
+    halve_material: u32 = 0
     contact_material: u32 = 0
     horizons_material: u32 = 0
     smooth_materials: [u32; 2] = [0; 2]
@@ -820,16 +876,17 @@ priv fn screen_material(name: str, fragment: str, textures: Vec<str>, move unifo
 
 priv fn make_screen_materials(mut r: Renderer) needs { amon.web.Gl } {
     r.screen.triangle = r.geometry(Geometry { position: [-1.0, -1.0, 0.0, 3.0, -1.0, 0.0, -1.0, 3.0, 0.0] }, TRIANGLES)
+    r.screen.halve_material = r.material(screen_material("profundidad a la mitad", HALVE_FRAGMENT, ["sceneDepth"], [], .Opaque))
     r.screen.contact_material = r.material(screen_material("sombra de contacto", CONTACT_FRAGMENT, ["sceneDepth"], [Uniform { name: "contactSamples", size: 1, values: [0.0] }], .Opaque))
-    r.screen.horizons_material = r.material(screen_material("oclusión", HORIZONS_FRAGMENT, ["sceneDepth"], [Uniform { name: "look", size: 4, values: [2.0, 4.0, 2.0, 0.0] }], .Opaque))
+    r.screen.horizons_material = r.material(screen_material("oclusión", HORIZONS_FRAGMENT, ["sceneDepth", "halfDepth"], [Uniform { name: "look", size: 4, values: [2.0, 4.0, 2.0, 0.0] }], .Opaque))
     r.screen.volume_material = r.material(screen_material("niebla con volumen", VOLUME_FRAGMENT, ["sceneDepth"], [Uniform { name: "volumeSteps", size: 1, values: [16.0] }], .Opaque))
     for i in 0..2 {
         let way: Vec<f32> = if i == 0 { [1.0, 0.0] } else { [0.0, 1.0] }
         r.screen.smooth_materials[i] = r.material(screen_material("desenfoque", SMOOTH_FRAGMENT, ["source"], [Uniform { name: "way", size: 2, values: way.clone() }], .Opaque))
-        r.screen.volume_smooth[i] = r.material(screen_material("desenfoque de la niebla", VOLUME_SMOOTH_FRAGMENT, ["source", "sceneDepth"], [Uniform { name: "way", size: 2, values: way }], .Opaque))
+        r.screen.volume_smooth[i] = r.material(screen_material("desenfoque de la niebla", VOLUME_SMOOTH_FRAGMENT, ["source", "halfDepth"], [Uniform { name: "way", size: 2, values: way }], .Opaque))
     }
     r.screen.reflect_material = r.material(screen_material("reflejos", REFLECT_FRAGMENT, ["sceneColor", "sceneDepth", "surfaceMap", "volumeMap"], [Uniform { name: "raySteps", size: 1, values: [24.0] }], .Opaque))
-    r.screen.compose_material = r.material(screen_material("unión", COMPOSE_FRAGMENT, ["sceneColor", "sceneDepth", "shadeMap", "volumeMap", "reflectMap", "surfaceMap"], [Uniform { name: "parts", size: 4, values: [0.0, 0.0, 0.0, 0.0] }], .Opaque))
+    r.screen.compose_material = r.material(screen_material("unión", COMPOSE_FRAGMENT, ["sceneColor", "sceneDepth", "halfDepth", "shadeMap", "volumeMap", "reflectMap", "surfaceMap"], [Uniform { name: "parts", size: 4, values: [0.0, 0.0, 0.0, 0.0] }], .Opaque))
     r.screen.temporal_material = r.material(screen_material("suavizado temporal", TEMPORAL_FRAGMENT, ["source", "sceneDepth", "past"], [Uniform { name: "keep", size: 1, values: [0.0] }], .Opaque))
     r.screen.adapt_material = r.material(screen_material("exposición", ADAPT_FRAGMENT, ["source", "past"], [Uniform { name: "quick", size: 1, values: [1.0] }], .Opaque))
     for i in 0..BLOOM_LEVELS {
@@ -850,7 +907,7 @@ pub fn Renderer.set_post(mut r: Renderer, post: Post) needs { amon.web.Gl } {
     if can.contact_samples > 24 { can.contact_samples = 24 }
     if can.samples > 1 { can.reflections = 0 }
     if can == r.screen.post { return }
-    if can.hdr != r.screen.post.hdr { for i in 1..r.materials.len() { r.materials[i].programs = [0; 32] } }
+    if can.hdr != r.screen.post.hdr { for i in 1..r.materials.len() { r.materials[i].programs = [0; 64] } }
     r.screen.post = can
     drop_screen(mut r)
     if !can.hdr { return }
@@ -879,6 +936,7 @@ pub fn Renderer.post(r: Renderer) -> Post { r.screen.post }
 priv fn screen_ready(mut r: Renderer) -> bool needs { amon.web.Gl } {
     let p = r.screen.post
     let ready = screen_program(mut r, r.screen.final_material)
+    if p.halved() { ready = screen_program(mut r, r.screen.halve_material) && ready }
     if p.contact_samples > 0 { ready = screen_program(mut r, r.screen.contact_material) && ready }
     if p.horizons > 0 { ready = screen_program(mut r, r.screen.horizons_material) && ready }
     if p.contact_samples > 0 || p.horizons > 0 { for i in 0..2 { ready = screen_program(mut r, r.screen.smooth_materials[i]) && ready } }
@@ -917,6 +975,29 @@ priv fn free_target(mut r: Renderer, t: Target) needs { amon.web.Gl } {
 }
 
 priv fn drop_screen(mut r: Renderer) needs { amon.web.Gl } {
+    drop_scene(mut r)
+    drop_out(mut r)
+}
+
+/// Lo que tiene el tamaño del canvas.
+priv fn drop_out(mut r: Renderer) needs { amon.web.Gl } {
+    r.screen.out_width = 0
+    r.screen.out_height = 0
+    for i in 0..2 {
+        free_target(mut r, r.screen.history[i])
+        free_target(mut r, r.screen.adapted[i])
+    }
+    free_target(mut r, r.screen.done)
+    for i in 0..BLOOM_LEVELS { free_target(mut r, r.screen.bloom[i]) }
+    r.screen.history = [Target {}; 2]
+    r.screen.adapted = [Target {}; 2]
+    r.screen.done = Target {}
+    r.screen.bloom = [Target {}; 5]
+    r.screen.fresh = true
+}
+
+/// Lo que tiene el tamaño de la escena.
+priv fn drop_scene(mut r: Renderer) needs { amon.web.Gl } {
     r.screen.width = 0
     r.screen.height = 0
     free_target(mut r, r.screen.scene)
@@ -930,32 +1011,29 @@ priv fn drop_screen(mut r: Renderer) needs { amon.web.Gl } {
     for i in 0..2 {
         free_target(mut r, r.screen.shade[i])
         free_target(mut r, r.screen.volume[i])
-        free_target(mut r, r.screen.history[i])
-        free_target(mut r, r.screen.adapted[i])
     }
+    free_target(mut r, r.screen.halved)
     free_target(mut r, r.screen.reflect)
     free_target(mut r, r.screen.lit)
-    free_target(mut r, r.screen.done)
-    for i in 0..BLOOM_LEVELS { free_target(mut r, r.screen.bloom[i]) }
     r.screen.scene = Target {}
     r.screen.scene_depth = 0
+    r.screen.halved = Target {}
     r.screen.surface = 0
     r.screen.framebuffer = 0
     r.screen.shade = [Target {}; 2]
     r.screen.volume = [Target {}; 2]
-    r.screen.history = [Target {}; 2]
-    r.screen.adapted = [Target {}; 2]
     r.screen.reflect = Target {}
     r.screen.lit = Target {}
-    r.screen.done = Target {}
-    r.screen.bloom = [Target {}; 5]
-    r.screen.fresh = true
 }
 
 /// Búferes a la medida del canvas. Solo hace algo cuando cambió.
 priv fn fit_screen(mut r: Renderer) needs { amon.web.Gl } {
-    if r.screen.width == r.width && r.screen.height == r.height { return }
-    drop_screen(mut r)
+    let resized = r.screen.out_width != r.out_width || r.screen.out_height != r.out_height
+    if r.screen.width == r.width && r.screen.height == r.height && !resized { return }
+    drop_scene(mut r)
+    if resized { drop_out(mut r) }
+    r.screen.out_width = r.out_width
+    r.screen.out_height = r.out_height
     let w = r.width
     let h = r.height
     let post = r.screen.post
@@ -988,6 +1066,12 @@ priv fn fit_screen(mut r: Renderer) needs { amon.web.Gl } {
     }
     let half_w = (w + 1) / 2
     let half_h = (h + 1) / 2
+    let half_map = nothing
+    if post.halved() {
+        r.screen.halved = new_target(mut r, half_w, half_h, if amon.web.Gl.info(6) != 0 { .R32f } else { .R16f }, false)
+        half_map = r.screen.halved.texture
+        r.set_texture(r.screen.halve_material, "sceneDepth", depth)
+    }
     let shade_map = nothing
     if post.contact_samples > 0 || post.horizons > 0 {
         let whole = post.horizons > 1
@@ -997,6 +1081,7 @@ priv fn fit_screen(mut r: Renderer) needs { amon.web.Gl } {
         shade_map = r.screen.shade[0].texture
         r.set_texture(r.screen.contact_material, "sceneDepth", depth)
         r.set_texture(r.screen.horizons_material, "sceneDepth", depth)
+        r.set_texture(r.screen.horizons_material, "halfDepth", half_map)
         for i in 0..2 { r.set_texture(r.screen.smooth_materials[i], "source", r.screen.shade[i].texture) }
     }
     let volume_map = nothing
@@ -1004,7 +1089,7 @@ priv fn fit_screen(mut r: Renderer) needs { amon.web.Gl } {
         for i in 0..2 {
             r.screen.volume[i] = new_target(mut r, half_w, half_h, .Rgba16f, false)
             r.set_texture(r.screen.volume_smooth[i], "source", r.screen.volume[i].texture)
-            r.set_texture(r.screen.volume_smooth[i], "sceneDepth", depth)
+            r.set_texture(r.screen.volume_smooth[i], "halfDepth", half_map)
         }
         volume_map = r.screen.volume[0].texture
         r.set_texture(r.screen.volume_material, "sceneDepth", depth)
@@ -1024,6 +1109,7 @@ priv fn fit_screen(mut r: Renderer) needs { amon.web.Gl } {
         let m = r.screen.compose_material
         r.set_texture(m, "sceneColor", image)
         r.set_texture(m, "sceneDepth", depth)
+        r.set_texture(m, "halfDepth", half_map)
         r.set_texture(m, "shadeMap", shade_map)
         r.set_texture(m, "volumeMap", volume_map)
         r.set_texture(m, "reflectMap", reflect_map)
@@ -1031,19 +1117,19 @@ priv fn fit_screen(mut r: Renderer) needs { amon.web.Gl } {
         image = r.screen.lit.texture
     }
     if post.temporal {
-        for i in 0..2 { r.screen.history[i] = new_target(mut r, w, h, .Rgba16f, true) }
+        if resized { for i in 0..2 { r.screen.history[i] = new_target(mut r, r.out_width, r.out_height, .Rgba16f, true) } }
         r.set_texture(r.screen.temporal_material, "source", image)
         r.set_texture(r.screen.temporal_material, "sceneDepth", depth)
         image = r.screen.history[0].texture
     }
-    if post.adapt { for i in 0..2 { r.screen.adapted[i] = new_target(mut r, 1, 1, .Rgba16f, false) } }
+    if post.adapt && resized { for i in 0..2 { r.screen.adapted[i] = new_target(mut r, 1, 1, .Rgba16f, false) } }
     r.set_texture(r.screen.adapt_material, "source", image)
     let bloom_map = nothing
     if post.bloom {
         let source = image
         for i in 0..BLOOM_LEVELS {
             let by = 4u32 << i.to_u32()
-            r.screen.bloom[i] = new_target(mut r, std.num.max(w / by, 1), std.num.max(h / by, 1), slim, true)
+            if resized { r.screen.bloom[i] = new_target(mut r, std.num.max(r.out_width / by, 1), std.num.max(r.out_height / by, 1), slim, true) }
             r.set_texture(r.screen.shrink_materials[i], "source", source)
             source = r.screen.bloom[i].texture
         }
@@ -1054,7 +1140,7 @@ priv fn fit_screen(mut r: Renderer) needs { amon.web.Gl } {
     r.set_texture(r.screen.final_material, "bloomMap", bloom_map)
     r.set_texture(r.screen.final_material, "adaptMap", nothing)
     if post.fxaa {
-        r.screen.done = new_target(mut r, w, h, .Rgba8, true)
+        if resized { r.screen.done = new_target(mut r, r.out_width, r.out_height, .Rgba8, true) }
         r.set_texture(r.screen.fxaa_material, "image", r.screen.done.texture)
     }
 }
@@ -1075,7 +1161,7 @@ priv fn pass(mut r: Renderer, to: Target, material: u32) needs { amon.web.Gl } {
     let program = program_for(mut r, material, 0)
     use_program(mut r, program)
     use_material(mut r, program, material)
-    use_look(mut r, material, false, false, false)
+    use_look(mut r, material, false, false, false, false)
     use_vao(mut r, r.meshes[r.screen.triangle].vao)
     amon.web.Gl.draw_arrays(TRIANGLES, 0, 3, 1)
     r.calls += 1
@@ -1095,6 +1181,7 @@ priv fn finish_screen(mut r: Renderer) needs { amon.web.Gl } {
         amon.web.Gl.bind_framebuffer(0)
         return
     }
+    if post.halved() { pass(mut r, r.screen.halved, r.screen.halve_material) }
     if (post.contact_samples > 0 || post.horizons > 0) && r.grade.contact > 0.0 {
         pass(mut r, r.screen.shade[0], if post.horizons > 0 { r.screen.horizons_material } else { r.screen.contact_material })
         pass(mut r, r.screen.shade[1], r.screen.smooth_materials[0])
@@ -1139,7 +1226,7 @@ priv fn finish_screen(mut r: Renderer) needs { amon.web.Gl } {
             pass(mut r, r.screen.bloom[i], r.screen.grow_materials[i])
         }
     }
-    let canvas = Target { width: r.width, height: r.height }
+    let canvas = Target { width: r.out_width, height: r.out_height }
     if post.fxaa {
         pass(mut r, r.screen.done, r.screen.final_material)
         pass(mut r, canvas, r.screen.fxaa_material)
@@ -1164,7 +1251,7 @@ priv fn halton(index: u32, base: u32) -> f64 {
 /// La proyección con la que se dibuja: con el suavizado temporal, corrida menos de un píxel, distinto en cada cuadro.
 priv fn jittered(r: Renderer, projection: Mat4) -> Mat4 {
     if !r.screen.post.temporal { return projection }
-    let i = r.frames % JITTER_FRAMES + 1
+    let i = r.frames % (if r.out_width > r.width { JITTER_GROWING } else { JITTER_FRAMES }) + 1
     let p = projection
     p.m[8] += (halton(i, 2) - 0.5) * 2.0 / r.width.to_f64()
     p.m[9] += (halton(i, 3) - 0.5) * 2.0 / r.height.to_f64()
@@ -1180,7 +1267,8 @@ priv fn fill_look(mut r: Renderer, at: u64) {
     put(mut r.frame, at + 8, g.light_tint, g.vignette)
     let bloom = if post.bloom { g.bloom } else { 0.0 }
     // Juntar cuadros ablanda un poco: se devuelve al final.
-    let sharpen = if post.temporal { g.sharpen * 1.8 } else { g.sharpen }
+    let grow = r.out_width.to_f64() / r.width.to_f64()
+    let sharpen = if post.temporal { g.sharpen * 1.8 * grow } else { g.sharpen }
     put(mut r.frame, at + 12, vec3(sharpen, bloom, g.contact), g.bloom_threshold)
     let m = r.mist
     let l = r.light
@@ -1190,7 +1278,7 @@ priv fn fill_look(mut r: Renderer, at: u64) {
     put(mut r.frame, at + 16, vec3(r.ground, (m.density + m.clouds * cover + m.rain * l.rain) * share, m.height + m.rain_height * l.rain), m.limit)
     let level = r.settings.shadows
     // En alto, el suavizado temporal junta las lecturas de varios cuadros; sin él hacen falta más en cada uno.
-    let taps: [f64; 4] = [5.0, 5.0, if post.temporal { 6.0 } else { 10.0 }, 16.0]
+    let taps: [f64; 4] = [5.0, if post.temporal { 4.0 } else { 5.0 }, if post.temporal { 4.0 } else { 10.0 }, if post.temporal { 10.0 } else { 16.0 }]
     // De a 4 por mapa que busca, y a lo sumo dos mapas.
     let seekers: [f64; 4] = [0.0, 0.0, if post.temporal { 4.0 } else { 8.0 }, 12.0]
     let noise = if post.temporal { (r.frames % 64).to_f64() * 5.588238 } else { 0.0 }
