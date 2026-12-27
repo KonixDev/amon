@@ -200,7 +200,7 @@ def heap(x, z, r, h, seed, tint=(0.9, 0.9, 0.88)):
         return (x + math.cos(a) * q, y if t < 0.999 else -0.25, z + math.sin(a) * q)
     for lod, n, m in ((0, 40, 11), (1, 14, 4)):
         surf(s, shape, [2 * math.pi * i / n for i in range(n + 1)], [k / m for k in range(m + 1)], "gravel_ballast",
-             lambda a, t, p: [c * (0.80 + 0.3 * fbm((p.x * 0.4, p.y, p.z * 0.4), 3)) for c in tint], (lod,), lambda a, t, p: (p.x * UV, p.z * UV + p.y * 0.2), flip=True)
+             lambda a, t, p: [c * (0.80 + 0.3 * fbm((p.x * 0.4, p.y, p.z * 0.4), 3)) for c in tint], (lod,), lambda a, t, p: (p.x * UV, p.z * UV + p.y * 0.2))
     for i in range(14):
         a = R.uniform(0, 6.28)
         q = r * R.uniform(0.85, 1.15)
@@ -249,7 +249,7 @@ for i in range(4):
     n = Vector(((rim[i][0] + rim[k][0]) / 2, -1.6, (rim[i][1] + rim[k][1]) / 2))
     for side, tint in ((1, YELLOW), (-1, (0.7, 0.66, 0.62))):
         surf(s, lambda u, v: (a.lerp(b, u)).lerp(d.lerp(c, u), v) + n.normalized() * 0.03 * side, [q / 5 for q in range(6)], [q / 4 for q in range(5)], "metal_painted" if side > 0 else "metal_rust",
-             tint, BOTH, lambda u, v, p: ((p.x + p.z) * UV, p.y * UV), flip=side < 0, smooth=False)
+             tint, BOTH, lambda u, v, p: ((p.x + p.z) * UV, p.y * UV), flip=side > 0, smooth=False)
     s.beam(d, c, 0.14, 0.16, "metal_rust")
     for q in (0.2, 0.5, 0.8):
         s.beam(a.lerp(b, q) + n.normalized() * 0.07, d.lerp(c, q) + n.normalized() * 0.07, 0.07, 0.09, "metal_rust", lods=NEAR)

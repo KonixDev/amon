@@ -307,9 +307,9 @@ U = B + UP
 HEAD = FOOT - STEP_UP * WIDE_DEG
 OUTER, GAP = 3.18, 252.0 - 360.0
 slab = lambda r0, r1, a0, a1, y0, y1, n, lods=BOTH: [
-    (surf(s, lambda u, q: dir_of(u) * q + Vector((0, y, 0)), [a0 + (a1 - a0) * i / n for i in range(n + 1)], [r0, r1], "metal_rust", (0.66, 0.60, 0.55) if up else (0.42, 0.38, 0.35), lods, lambda u, q, p: (p.x * UV, p.z * UV), flip=up, smooth=False))
+    (surf(s, lambda u, q: dir_of(u) * q + Vector((0, y, 0)), [a0 + (a1 - a0) * i / n for i in range(n + 1)], [r0, r1], "metal_rust", (0.66, 0.60, 0.55) if up else (0.42, 0.38, 0.35), lods, lambda u, q, p: (p.x * UV, p.z * UV), flip=not up, smooth=False))
     for y, up in ((y1, True), (y0, False))] + [
-    (surf(s, lambda u, q: dir_of(u) * r1 + Vector((0, q, 0)), [a0 + (a1 - a0) * i / n for i in range(n + 1)], [y0, y1], "metal_rust", (0.6, 0.55, 0.5), lods, lambda u, q, p: (u * 0.03, q * UV), flip=False, smooth=False))]
+    (surf(s, lambda u, q: dir_of(u) * r1 + Vector((0, q, 0)), [a0 + (a1 - a0) * i / n for i in range(n + 1)], [y0, y1], "metal_rust", (0.6, 0.55, 0.5), lods, lambda u, q, p: (u * 0.03, q * UV), flip=True, smooth=False))]
 slab(0.02, 2.24, 0, 360, U - 0.14, U, 20)
 slab(2.24, OUTER, GAP, HEAD, U - 0.14, U, 20)
 for i in range(12):
@@ -706,8 +706,8 @@ for sg in (-1, 1):
             lap = 0.014 * (t - t0) / (t1 - t0)
             return ((u - 0.5) * LEN, h * tall(u) + lap, sg * (w * wide(u) + lap))
         surf(s, strake, [i / 16 for i in range(17)], [t0, (t0 + t1) / 2, t1], "planks_weathered",
-             lambda u, t, p: [c * q * (0.82 + 0.4 * fbm((p.x * 1.4, p.z * 3, j), 3)) for c, q in zip(colour, tone)], BOTH, lambda u, t, p: (t * 0.5 + j * 0.13, p.x * UV), flip=sg < 0)
-        surf(s, lambda u, t: Vector(strake(u, t)) * 0.97, [i / 6 for i in range(7)], [t0, t1], "timber_dark", (0.7, 0.68, 0.64), NEAR, lambda u, t, p: (t * 0.5, p.x * UV), flip=sg > 0)
+             lambda u, t, p: [c * q * (0.82 + 0.4 * fbm((p.x * 1.4, p.z * 3, j), 3)) for c, q in zip(colour, tone)], BOTH, lambda u, t, p: (t * 0.5 + j * 0.13, p.x * UV), flip=sg > 0)
+        surf(s, lambda u, t: Vector(strake(u, t)) * 0.97, [i / 6 for i in range(7)], [t0, t1], "timber_dark", (0.7, 0.68, 0.64), NEAR, lambda u, t, p: (t * 0.5, p.x * UV), flip=sg < 0)
 stern = [strake for strake in [(-LEN / 2 + 0.01, flat(t)[1] * tall(0), flat(t)[0] * wide(0)) for t in [i / 8 for i in range(9)]]]
 hull = stern + [(x, y, -z) for x, y, z in reversed(stern[1:])]
 s.poly(hull, (-1, 0, 0), [(z * UV, y * UV) for _, y, z in hull], "planks_weathered", (0.62, 0.68, 0.68))

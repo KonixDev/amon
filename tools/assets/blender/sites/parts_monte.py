@@ -335,7 +335,7 @@ def mound(s, x, z, rx, rz, h, mat, tint, seed=0.0, sides=18, rings=5, sharp=1.0,
         return (x + math.cos(a) * rx * k, y + up - 0.05 * v, z + math.sin(a) * rz * k)
     for lod in lods:
         n, m = (sides, rings) if lod == 0 else (max(6, sides // 2), 2)
-        surf(s, fn, [i / n for i in range(n + 1)], [k / m for k in range(m + 1)], mat, tint, (lod,), lambda u, v, p: (p.x * UV, p.z * UV), flip=True)
+        surf(s, fn, [i / n for i in range(n + 1)], [k / m for k in range(m + 1)], mat, tint, (lod,), lambda u, v, p: (p.x * UV, p.z * UV))
     if solid:
         for lo, hi, k in ((0.0, 0.42, 1.18), (0.42, 0.85, 0.72)):
             if h * hi > 0.18:

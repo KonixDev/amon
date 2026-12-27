@@ -180,7 +180,7 @@ def heap(s, x, z, r, h, tint=(0.9, 0.9, 0.88), long=1.0, yaw=0.0, mat="gravel_ba
     s.push(x, 0, z, yaw)
     for lod, n, m in ((0, 26, 7), (1, 11, 3)):
         surf(s, shape, [2 * math.pi * i / n for i in range(n + 1)], [k / m for k in range(m + 1)], mat,
-             lambda a, t, p: [c * (0.88 + 0.3 * noise.noise(Vector(p) * 0.5)) for c in tint], (lod,), lambda a, t, p: (p.x * UV, p.z * UV + p.y * 0.2), flip=True)
+             lambda a, t, p: [c * (0.88 + 0.3 * noise.noise(Vector(p) * 0.5)) for c in tint], (lod,), lambda a, t, p: (p.x * UV, p.z * UV + p.y * 0.2))
     k = max(2, math.ceil(h / 0.42))
     for i in range(k):
         t = (i + 0.5) / k
