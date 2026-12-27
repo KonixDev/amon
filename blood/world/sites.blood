@@ -34,6 +34,9 @@ const MOSS: f64 = 0.8
 /// Pisos que se le avisan al pasto por cuadro.
 const FLOORS_AT_ONCE: u64 = 40
 const FLOORS_FROM: f64 = 260.0
+/// Trozos que se ven por primera vez en un cuadro: el navegador prepara cada malla en su primer dibujo, y la base del radar
+/// entera eran 20 a 40 ms.
+const CHUNKS_AT_ONCE: u64 = 2
 /// Números de pieza que nunca da el servidor: los pisos de los edificios.
 const FIRST_FLOOR: u32 = 0xf000_0000
 
@@ -77,7 +80,7 @@ priv struct SiteSkin { name: str, double: bool, pictures: [u32; 3], textures: [u
 @derive(Copy)
 priv struct SitePart { mesh: u32, skin: u64, material: u32, glass: bool, place: amon.gfx.Mat4 }
 
-priv struct Chunk { center: amon.gfx.Vec3, radius: f64, near: Vec<SitePart> = [], far: Vec<SitePart> = [] }
+priv struct Chunk { center: amon.gfx.Vec3, radius: f64, near: Vec<SitePart> = [], far: Vec<SitePart> = [], shown: bool = false }
 
 @derive(Copy, Eq)
 priv enum Arrived { No, Waiting, Here, Never }
@@ -107,6 +110,8 @@ pub struct Sites {
     /// `manifest.json`: un sitio sin modelo todavía no se pide.
     manifest: Option<u32> = .None
     time: f64 = 0.0
+    /// En el último cuadro quedaron trozos esperando su turno de verse por primera vez.
+    held: bool = false
 }
 
 priv fn is_wayside(kind: u8) -> bool { kind >= amon.worldgen.SiteKind.SHIPWRECK }
@@ -139,6 +144,21 @@ priv fn shared_look(name: str, double: bool, t: [u32; 3]) -> amon.gfx.Material {
     if glass { look } else { worn(look) }
 }
 
+/// Un material con textura propia del modelo.
+priv fn own_look(from: amon.gfx.Material) -> amon.gfx.Material {
+    let look = from.clone()
+    look.vertex_colors = true
+    if look.blending == .Opaque { worn(look) } else { look }
+}
+
+/// Las clases de material propio que traen los modelos, para estrenarlas en la carga: con relieve, transparente, de dos caras. El que
+/// trae los tres mapas es igual a uno compartido. Una prueba avisa si un modelo nuevo trae otra.
+const OWN_LOOKS: [(bool, bool, bool); 3] = [(true, false, false), (false, false, false), (false, true, true)]
+
+priv fn sample_look(normal: bool, blended: bool, double: bool, t: u32) -> amon.gfx.Material {
+    own_look(amon.gfx.Material { name: "sitio propio", map: t, normal_map: if normal { t } else { 0 }, blending: if blended { .Alpha } else { .Opaque }, side: if double { .Double } else { .Front } })
+}
+
 priv fn halo_pixels() -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(64 * 64 * 4)
     for y in 0u64..64 {
@@ -165,18 +185,36 @@ pub fn Sites.new(mut r: amon.gfx.Renderer) -> Sites needs { amon.web.Gl } {
     }
 }
 
+/// Los vértices de los modelos: normal y color comprimidos, y la textura en 32 bits o, `short`, en 16. Una prueba avisa si uno nuevo viene
+/// de otra forma.
+priv fn site_format(short: bool) -> Vec<amon.gfx.Attribute> {
+    let color = amon.gfx.Attribute { location: 3, buffer: 0, size: 4, kind: amon.gfx.UNSIGNED_BYTE, normalized: true, stride: 4 }
+    [
+        amon.gfx.Attribute { location: 0, buffer: 0, size: 3, stride: 12 }
+        amon.gfx.Attribute { location: 1, buffer: 0, size: 3, kind: amon.gfx.SHORT, normalized: true, stride: 8 }
+        amon.gfx.Attribute { location: 2, buffer: 0, size: 2, kind: if short { amon.gfx.UNSIGNED_SHORT } else { amon.gfx.FLOAT }, normalized: short, stride: if short { 4 } else { 8 } }
+        color
+        amon.gfx.Attribute { location: 6, ..color }
+    ]
+}
+
 /// Compila en la carga los programas que van a hacer falta: el primer edificio que se ve no traba el cuadro.
 pub fn Sites.warm(mut s: Sites, mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
     let t = r.texture(amon.gfx.TextureSpec { width: 1, height: 1 })
     r.write_pixels(t, 0, [128u8, 128, 255, 255])
-    let g = amon.gfx.box_geometry(1.0, 1.0, 1.0)
-    g.tint(amon.gfx.vec3(1.0, 1.0, 1.0))
-    let mesh = r.geometry(g, amon.gfx.TRIANGLES)
+    let looks: Vec<(u32, u32)> = []
     for (name, double) in [("chapa", false), ("chapa", true), ("glass_dirty", false)] {
         let material = r.material(shared_look(name, double, [t, t, t]))
-        r.prepare(amon.gfx.Draw { mesh, material, cast: if name == "chapa" { amon.gfx.CAST_ALL } else { 0 } })
+        looks.push((material, if name == "chapa" { amon.gfx.CAST_ALL } else { 0 }))
     }
-    r.prepare(amon.gfx.Draw { mesh, material: s.glow })
+    for (normal, blended, double) in OWN_LOOKS {
+        looks.push((r.material(sample_look(normal, blended, double, t)), if blended { 0 } else { amon.gfx.CAST_ALL }))
+    }
+    looks.push((s.glow, amon.gfx.CAST_ALL))
+    for short in [false, true] {
+        let mesh = r.blank(site_format(short))
+        for (material, cast) in looks { r.prepare_format(amon.gfx.Draw { mesh, material, cast }) }
+    }
     r.prepare(amon.gfx.Draw { mesh: s.quad, material: s.halo })
 }
 
@@ -242,7 +280,7 @@ priv fn load_skins(mut s: Sites, mut r: amon.gfx.Renderer, a: amon.gfx.Assets) n
 /// Falta subir texturas de algún edificio.
 pub fn Sites.busy(s: Sites) -> bool {
     for i in 0..s.skins.len() { if s.skins[i].material == 0 { return true } }
-    false
+    s.held
 }
 
 const NO_SKIN: u64 = 0xffff
@@ -280,8 +318,7 @@ priv fn take_building(mut s: Sites, mut r: amon.gfx.Renderer, mut a: amon.gfx.As
                 made.glass = look.name == "glass_dirty" || look.blending != .Opaque
                 if look.name == "lamp_glow" { made.material = s.glow } else if look.map != 0 {
                     if own[m] == 0 {
-                        look.vertex_colors = true
-                        own[m] = r.material(if look.blending == .Opaque { worn(look) } else { look })
+                        own[m] = r.material(own_look(look))
                     }
                     made.material = own[m]
                 } else { made.skin = skin_for(mut s, r, mut a, look.name, look.side == .Double) }
@@ -337,12 +374,31 @@ priv fn load(mut s: Sites, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, eye
     load_skins(mut s, mut r, a)
 }
 
-/// Todo lo que tapa el suelo de un edificio, en cuadrados de 3 m como las fundaciones: ahí no crece pasto.
-priv fn cover_ground(mut s: Sites, site: u64) {
-    let p = s.map.placed[site]
-    let boxes: Vec<amon.sim.Collider> = []
-    s.map.solids_of(site, mut boxes)
-    let first = s.floors.len()
+/// Dos cuadrados a menos de esto en los dos ejes son el mismo.
+const SAME_FLOOR: f64 = 0.7
+
+/// Todo lo que tapa el suelo de un edificio, en cuadrados de 3 m como las fundaciones: `x`, `z` y giro. Los que ya están se buscan por
+/// celda: en la base del radar son 38 000 candidatos para 3 300 pisos, y comparar cada uno con todos trababa la llegada casi 80 ms.
+priv fn floors_of(boxes: Vec<amon.sim.Collider>) -> Vec<(f64, f64, f64)> {
+    let out: Vec<(f64, f64, f64)> = []
+    let min_x: f64 = 1.0e9
+    let min_z: f64 = 1.0e9
+    let max_x: f64 = -1.0e9
+    let max_z: f64 = -1.0e9
+    for b in boxes {
+        if b.hx < 0.7 || b.hz < 0.7 { continue }
+        let wide = b.hx + b.hz
+        min_x = min_x.min(b.x - wide)
+        min_z = min_z.min(b.z - wide)
+        max_x = max_x.max(b.x + wide)
+        max_z = max_z.max(b.z + wide)
+    }
+    if min_x > max_x { return out }
+    // Una celda libre de cada lado, así las ocho vecinas siempre existen.
+    let columns = ((max_x - min_x) / SAME_FLOOR).floor().to_u64() + 3
+    let rows = ((max_z - min_z) / SAME_FLOOR).floor().to_u64() + 3
+    // En una celda no entran dos: estarían a menos de `SAME_FLOOR`. Va el lugar en `out` más uno.
+    let cells: Vec<u32> = Vec.filled(columns * rows, 0)
     for b in boxes {
         if b.hx < 0.7 || b.hz < 0.7 { continue }
         let (sin, cos) = b.yaw.sin_cos()
@@ -354,13 +410,32 @@ priv fn cover_ground(mut s: Sites, site: u64) {
                 let lz = if along > 1.0 { (k.to_f64() / (along - 1.0) * 2.0 - 1.0) * (b.hz - 1.5) } else { 0.0 }
                 let x = b.x + lx * cos + lz * sin
                 let z = b.z + lz * cos - lx * sin
+                let column = ((x - min_x) / SAME_FLOOR).floor().to_u64() + 1
+                let row = ((z - min_z) / SAME_FLOOR).floor().to_u64() + 1
                 let taken = false
-                for f in s.floors.view_of()[first..] { if (f.x - x).abs() < 0.7 && (f.z - z).abs() < 0.7 { taken = true } }
+                for r in row - 1..row + 2 {
+                    for c in column - 1..column + 2 {
+                        let at = cells[r * columns + c]
+                        if at == 0 { continue }
+                        let (fx, fz, _) = out[at - 1]
+                        if (fx - x).abs() < SAME_FLOOR && (fz - z).abs() < SAME_FLOOR { taken = true }
+                    }
+                }
                 if taken { continue }
-                s.floors.push(amon.nature.FloorSpot { id: s.next_floor, x, z, yaw: b.yaw })
-                s.next_floor += 1
+                out.push((x, z, b.yaw))
+                cells[row * columns + column] = out.len().to_u32()
             }
         }
+    }
+    out
+}
+
+priv fn cover_ground(mut s: Sites, site: u64) {
+    let boxes: Vec<amon.sim.Collider> = []
+    s.map.solids_of(site, mut boxes)
+    for (x, z, yaw) in floors_of(boxes) {
+        s.floors.push(amon.nature.FloorSpot { id: s.next_floor, x, z, yaw })
+        s.next_floor += 1
     }
 }
 
@@ -436,14 +511,27 @@ pub fn Sites.frame(mut s: Sites, mut r: amon.gfx.Renderer, mut a: amon.gfx.Asset
     light_lamps(mut s, mut r, eye, dt)
     let whole = WHOLE_TO[std.num.min(r.settings.vegetation, 3)]
     let shading: u32 = 0
+    let fresh: u64 = 0
+    s.held = false
     for p in s.map.placed {
         if p.kind.to_u64() >= s.buildings.len() || s.buildings[p.kind].stage != .Here { continue }
         // Antes que ninguna otra cuenta: casi todos quedan lejos.
         if (p.x - eye.x).hypot(p.z - eye.z) > seen_to(p.kind) { continue }
         let base = amon.gfx.Mat4.at(amon.gfx.vec3(p.x, p.y, p.z), p.yaw)
         let whole = if is_wayside(p.kind) { whole * WAYSIDE_WHOLE } else { whole }
-        for c in s.buildings[p.kind].chunks {
-            let away = (base.point(c.center).distance(eye) - c.radius).max(0.0)
+        for n in 0..s.buildings[p.kind].chunks.len() {
+            let center = base.point(s.buildings[p.kind].chunks[n].center)
+            // A un lado o atrás no gasta el turno: se estrenaría todo junto al darse vuelta.
+            if !s.buildings[p.kind].chunks[n].shown && r.frustum.sphere(amon.gfx.Sphere { center, radius: s.buildings[p.kind].chunks[n].radius }) {
+                if fresh == CHUNKS_AT_ONCE {
+                    s.held = true
+                    continue
+                }
+                fresh += 1
+                s.buildings[p.kind].chunks[n].shown = true
+            }
+            let c = s.buildings[p.kind].chunks[n]
+            let away = (center.distance(eye) - c.radius).max(0.0)
             let near = away < whole || c.far.is_empty()
             let count = if near { c.near.len() } else { c.far.len() }
             let cast: u32 = if away < CASTS_TO { amon.gfx.CAST_ALL } else { 0 }

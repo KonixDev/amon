@@ -158,7 +158,7 @@ pub struct Attribute {
 
 /// Un programa pedido con `prepare` que todavía no dibujó nada.
 @derive(Copy)
-priv struct Unused { program: u32, material: u32, mesh: u32, ahead: bool }
+priv struct Unused { program: u32, material: u32, mesh: u32, ahead: bool, again: bool }
 
 /// Lo que se dibuja: atributos, índices y su esfera.
 pub struct MeshSpec {
@@ -828,6 +828,19 @@ pub fn Renderer.mesh(mut r: Renderer, move spec: MeshSpec) -> u32 needs { amon.w
     id
 }
 
+/// Un triángulo en cero con los vértices en ese formato, que no pinta nada: para `prepare_format`. `buffer` lo pone solo.
+pub fn Renderer.blank(mut r: Renderer, format: Vec<Attribute>) -> u32 needs { amon.web.Gl } {
+    let bytes: u32 = 0
+    for a in format { bytes = std.num.max(bytes, a.offset + a.stride * 3) }
+    let zeros: Vec<u8> = Vec.zeroed_u8(bytes.to_u64())
+    let buffer = r.vertices(zeros)
+    let attributes: Vec<Attribute> = []
+    for a in format { attributes.push(Attribute { buffer, ..a }) }
+    let id = r.mesh(MeshSpec { attributes, count: 3 })
+    r.meshes[id].owned = [buffer]
+    id
+}
+
 /// Sube una geometría y arma su malla. `mode` = `TRIANGLES`, `LINES` o `POINTS`.
 pub fn Renderer.geometry(mut r: Renderer, g: Geometry, mode: u32) -> u32 needs { amon.web.Gl } {
     let owned: Vec<u32> = []
@@ -1131,17 +1144,25 @@ priv fn settle(mut r: Renderer, program: u32, wait: bool) needs { amon.web.Gl } 
 
 /// Empieza a compilar lo que va a necesitar ese dibujo, así no aparece tarde.
 pub fn Renderer.prepare(mut r: Renderer, d: Draw) needs { amon.web.Gl } {
-    let bits = draw_bits(r, d)
-    if d.visible { ask_for(mut r, d, bits) }
-    if d.visible && goes_ahead(r, d.material) { ask_for(mut r, d, bits | FOR_PREPASS) }
-    if d.cast != 0 { ask_for(mut r, d, bits | FOR_DEPTH) }
+    ask_each(mut r, d, false)
 }
 
-priv fn ask_for(mut r: Renderer, d: Draw, bits: u32) needs { amon.web.Gl } {
+/// Lo mismo para una malla con los vértices en otro formato, aunque el programa ya se haya estrenado: la placa arma una versión por
+/// formato, y también lo hace en el primer dibujo. Ver `blank`.
+pub fn Renderer.prepare_format(mut r: Renderer, d: Draw) needs { amon.web.Gl } { ask_each(mut r, d, true) }
+
+priv fn ask_each(mut r: Renderer, d: Draw, again: bool) needs { amon.web.Gl } {
+    let bits = draw_bits(r, d)
+    if d.visible { ask_for(mut r, d, bits, again) }
+    if d.visible && goes_ahead(r, d.material) { ask_for(mut r, d, bits | FOR_PREPASS, again) }
+    if d.cast != 0 { ask_for(mut r, d, bits | FOR_DEPTH, again) }
+}
+
+priv fn ask_for(mut r: Renderer, d: Draw, bits: u32, again: bool) needs { amon.web.Gl } {
     let program = program_for(mut r, d.material, bits)
-    if r.programs[program].used || r.programs[program].state == 2 { return }
-    for u in r.unused { if u.program == program { return } }
-    r.unused.push(Unused { program, material: d.material, mesh: d.mesh, ahead: (bits & FOR_PREPASS) != 0 })
+    if r.programs[program].used && !again || r.programs[program].state == 2 { return }
+    for u in r.unused { if u.program == program && (!again || u.mesh == d.mesh) { return } }
+    r.unused.push(Unused { program, material: d.material, mesh: d.mesh, ahead: (bits & FOR_PREPASS) != 0, again })
 }
 
 /// Lo preparado que falta compilar o estrenar.
@@ -1157,7 +1178,7 @@ pub fn Renderer.prime(mut r: Renderer, budget: f64) needs { amon.web.Gl, amon.we
     for i in 0..r.unused.len() {
         let u = r.unused[i]
         settle(mut r, u.program, false)
-        if r.programs[u.program].used || r.programs[u.program].state == 2 { continue }
+        if r.programs[u.program].used && !u.again || r.programs[u.program].state == 2 { continue }
         if r.programs[u.program].state == 0 || amon.web.Host.now() - start > budget {
             kept.push(u)
             continue

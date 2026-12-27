@@ -1,0 +1,83 @@
+/// Lo que se hace al acercarse a un edificio, que no puede trabar el cuadro.
+namespace amon.world
+
+/// Como `floors_of`, pero comparando cada cuadrado con todos los anteriores.
+priv fn floors_one_by_one(boxes: Vec<amon.sim.Collider>) -> Vec<(f64, f64, f64)> {
+    let out: Vec<(f64, f64, f64)> = []
+    for b in boxes {
+        if b.hx < 0.7 || b.hz < 0.7 { continue }
+        let (sin, cos) = b.yaw.sin_cos()
+        let across = (b.hx / 1.5).ceil().max(1.0)
+        let along = (b.hz / 1.5).ceil().max(1.0)
+        for i in 0..across.to_u64() {
+            for k in 0..along.to_u64() {
+                let lx = if across > 1.0 { (i.to_f64() / (across - 1.0) * 2.0 - 1.0) * (b.hx - 1.5) } else { 0.0 }
+                let lz = if along > 1.0 { (k.to_f64() / (along - 1.0) * 2.0 - 1.0) * (b.hz - 1.5) } else { 0.0 }
+                let x = b.x + lx * cos + lz * sin
+                let z = b.z + lz * cos - lx * sin
+                let taken = false
+                for (fx, fz, _) in out { if (fx - x).abs() < 0.7 && (fz - z).abs() < 0.7 { taken = true } }
+                if !taken { out.push((x, z, b.yaw)) }
+            }
+        }
+    }
+    out
+}
+
+test "pisos de un edificio: buscar por celda da los mismos, en el mismo orden, que comparar todos con todos" {
+    let map = amon.sites.SiteMap.new(amon.worldgen.create_world(amon.worldgen.WorldParams { seed: BENCH_SEED, size: BENCH_SIZE }))
+    let seen: Set<u8> = Set.new()
+    let most: u64 = 0
+    for site in 0..map.placed.len() {
+        if !seen.insert(map.placed[site].kind) { continue }
+        let boxes: Vec<amon.sim.Collider> = []
+        map.solids_of(site, mut boxes)
+        let floors = floors_of(boxes)
+        assert floors == floors_one_by_one(boxes)
+        most = std.num.max(most, floors.len())
+    }
+    // La base del radar, que es la que trababa, tiene que estar entre los probados.
+    assert most > 3000 && floors_of([]).len() == 0
+}
+
+/// ¿Los datos de una malla vienen como los primeros atributos de `format`?
+priv fn is_format(format: Vec<amon.gfx.Attribute>, parts: Vec<Option<amon.gfx.Accessor>>) -> bool {
+    for i in 0..parts.len() {
+        let .Some(p) = parts[i] else { return false }
+        let a = format[i]
+        if p.parts.to_u32() != a.size || p.kind != a.kind || p.normalized != a.normalized || p.stride.to_u32() != a.stride { return false }
+    }
+    true
+}
+
+test "edificios: los formatos y los materiales propios de cada modelo se estrenan en la carga" {
+    provide { std.sys.Host } {
+        let found: u32 = 0
+        for kind in 0u8..amon.sites.KINDS.to_u8() {
+            let name = amon.sites.file_of(kind)
+            if name == "" { continue }
+            let bytes = std.sys.Fs.read("../assets/models/sites/$name.glb")?
+            let reader = amon.gfx.open_glb(bytes)?
+            while reader.step(bytes)? {}
+            let model = reader.finish(bytes)?
+            for mesh in model.meshes {
+                for p in mesh.primitives {
+                    let known = false
+                    for short in [false, true] { known = known || is_format(site_format(short), [.Some(p.position), p.normal, p.uv, p.color]) }
+                    assert known
+                }
+            }
+            for m in model.materials {
+                if m.map.is_none() { continue }
+                found += 1
+                // El que trae los tres mapas usa el programa de los compartidos.
+                let whole = m.normal_map.is_some() && m.orm_map.is_some() && m.has_ao && !m.blend
+                let plain = false
+                for look in OWN_LOOKS { plain = plain || m.orm_map.is_none() && look == (m.normal_map.is_some(), m.blend, m.double_sided) }
+                let straight = m.uv_scale == [1.0, 1.0] && m.uv_offset == [0.0, 0.0] && m.uv_rotation == 0.0
+                assert m.alpha_test == 0.0 && m.emissive_map.is_none() && straight && (whole || plain)
+            }
+        }
+        assert found > 10
+    }
+}
