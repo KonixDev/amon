@@ -23,11 +23,12 @@ priv fn item_label(item: u8) -> str {
     ""
 }
 
-/// Nombre entero, `#número` o número.
+/// Nombre entero, `#número` o número. Con `#` es siempre el número: alguien puede llamarse «#7» para recibir lo del 7.
 priv fn find_player(g: Core, who: str) -> Option<u32> {
+    let numbered = who.starts_with("#")
     let wanted = who.lower()
-    for p in g.players.rows { if p.name.lower() == wanted { return .Some(p.id) } }
-    let digits = if who.starts_with("#") { who[1..].clone() } else { who.clone() }
+    if !numbered { for p in g.players.rows { if p.name.lower() == wanted { return .Some(p.id) } } }
+    let digits = if numbered { who[1..].clone() } else { who.clone() }
     let n = std.num.parse_u64(digits) ?? { return .None }
     if n > 0xffff_ffff || g.players.at(n.to_u32()).is_none() { .None } else { .Some(n.to_u32()) }
 }
@@ -97,6 +98,8 @@ pub fn run_command(mut game: Game, raw: str, by: u32) -> str {
     if line.starts_with("/") { line = line[1..].clone() }
     let words = words_of(line)
     let verb = if words.len() > 0 { words[0].lower() } else { "" }
+    // Por el chat, `/give Wood 50` y `/tp radar_base` sin nombre son para quien lo escribe.
+    if by != 0 && is_for_oneself(verb, words) { let _ = try words.insert(1, "#$by") }
     let first = if words.len() > 1 { words[1].clone() } else { "" }
     if verb == "players" {
         let list: Vec<str> = []
@@ -129,6 +132,7 @@ pub fn run_command(mut game: Game, raw: str, by: u32) -> str {
     }
     if verb == "guards" { return guards_report(game.core, first.lower()) }
     if verb == "tp" { return teleport_order(mut game, words) }
+    if verb == "fly" || verb == "god" { return power_order(mut game.core, verb, first, by) }
     if verb == "give" {
         let count = if words.len() > 3 { std.num.parse_u64(words[3]) ?? 0 } else { 1 }
         let item: Option<u8> = if words.len() > 2 { find_item(words[2]) } else { .None }
@@ -150,6 +154,46 @@ pub fn run_command(mut game: Game, raw: str, by: u32) -> str {
         return Texts.animals_called(call_animals(mut game.core, near, kind, count), first)
     }
     Texts.UNKNOWN_COMMAND
+}
+
+/// ¿Le falta el nombre? Solo si así como está se lee de una sola manera: `give <objeto> [cantidad]`, `tp <x> <z>` o
+/// `tp <sitio> [metros]`. Un objeto por número no alcanza: podría ser el de un jugador.
+priv fn is_for_oneself(verb: str, words: Vec<str>) -> bool {
+    let n = words.len()
+    if n < 2 || n > 3 { return false }
+    let first = js_parse_number(words[1]).is_some()
+    let second = n == 3 && js_parse_number(words[2]).is_some()
+    if verb == "give" { return !first && find_item(words[1]).is_some() && (n == 2 || second) }
+    if verb != "tp" { return false }
+    if first { second } else { is_site(words[1].lower()) && (n == 2 || second) }
+}
+
+priv fn is_site(name: str) -> bool {
+    for kind in 0u8..amon.sites.KINDS.to_u8() { if amon.sites.file_of(kind) == name { return true } }
+    false
+}
+
+/// `fly` y `god`: prende o apaga, a quien se nombre o a quien lo pide.
+priv fn power_order(mut g: Core, verb: str, who: str, by: u32) -> str {
+    if who == "" && by == 0 { return Texts.usage(Texts.power_usage(verb)) }
+    let wanted = if who == "" { "#$by" } else { who.clone() }
+    let .Some(id) = find_player(g, wanted) else { return Texts.no_player(wanted) }
+    let .Some(i) = g.players.at(id) else { return Texts.no_player(who) }
+    let name = g.players.rows[i].name.clone()
+    if verb == "god" {
+        let on = !g.players.rows[i].god
+        g.players.rows[i].god = on
+        if on && !g.players.rows[i].dead {
+            make_whole(mut g.players.rows[i])
+            g.notify(id, Notice.BODY)
+        }
+        return Texts.god(name, on)
+    }
+    let on = !g.players.rows[i].state.flying
+    g.players.rows[i].state.flying = on
+    g.players.rows[i].falling = 0.0
+    g.send(id, .Flying { on })
+    Texts.fly(name, on)
 }
 
 /// `tp Ana 120 -340` o `tp Ana radar_base 120`: del sitio más cercano de esos, por el frente y a esos metros del centro.
@@ -202,7 +246,8 @@ priv fn teleport(mut g: Core, player: u32, x: f64, z: f64) -> bool {
     guards_forget(mut g, player)
     // Los demás lo ven irse y aparecer: no hay un recorrido entre los dos lugares.
     g.hide(player)
-    g.players.rows[i].state = amon.sim.PlayerState { x: x.to_f32().to_f64(), y: y.to_f32().to_f64(), z: z.to_f32().to_f64(), grounded: true }
+    let flying = g.players.rows[i].state.flying
+    g.players.rows[i].state = amon.sim.PlayerState { x: x.to_f32().to_f64(), y: y.to_f32().to_f64(), z: z.to_f32().to_f64(), grounded: !flying, flying }
     g.players.rows[i].history.clear()
     g.players.rows[i].heal_at = .None
     g.players.rows[i].falling = 0.0

@@ -29,6 +29,12 @@ priv const MAX_PASSES: u64 = 8
 /// Resbalar nunca aleja más que el tramo; esto deja lugar para el roce.
 priv const MAX_PUSH: f64 = SUBSTEP * 1.25
 priv const SQRT1_2: f64 = 0.707_106_781_186_547_6
+/// Volar: despacio, con la tecla de correr, y lo que tarda en llegar a esa velocidad y en frenar.
+priv const FLY_SPEED: f64 = 12.0
+priv const FLY_FAST: f64 = 36.0
+priv const FLY_ACCEL: f64 = 90.0
+/// Más arriba no hay nada que mirar.
+priv const FLY_CEILING: f64 = 400.0
 /// Muy por encima de lo que se alcanza jugando: un estado con más que esto (o no finito) no avanza.
 priv const MAX_SANE_SPEED: f64 = 1000.0
 
@@ -56,7 +62,8 @@ pub fn player_flags(s: PlayerState, aiming: bool, dead: bool) -> u8 {
     f
 }
 
-/// Carga en `s` lo que llegó en `Snapshot.me`, para volver a aplicar las entradas pendientes.
+/// Carga en `s` lo que llegó en `Snapshot.me`, para volver a aplicar las entradas pendientes. `flying` no viene ahí: lo
+/// cambia `Flying`.
 pub fn restore_player(mut s: PlayerState, me: amon.protocol.SelfState) {
     s.x = me.pos.x
     s.y = me.pos.y
@@ -309,11 +316,52 @@ priv fn axis(plus: bool, minus: bool) -> f64 { (if plus { 1.0 } else { 0.0 }) - 
 @inline
 priv fn fround(v: f64) -> f64 { v.to_f32().to_f64() }
 
+/// Un paso volando: las teclas de moverse, saltar para subir y agacharse para bajar. Nada lo frena, salvo el suelo y el
+/// borde del mundo.
+priv fn fly<W: CollisionWorld>(mut s: PlayerState, input: PlayerInput, dt: f64, mut w: W) {
+    let buttons = input.buttons
+    s.grounded = false
+    s.crouching = false
+    s.running = false
+    s.in_water = false
+    let ahead = axis(held(buttons, amon.protocol.Button.FORWARD), held(buttons, amon.protocol.Button.BACK))
+    let side = axis(held(buttons, amon.protocol.Button.RIGHT), held(buttons, amon.protocol.Button.LEFT))
+    let up = axis(held(buttons, amon.protocol.Button.JUMP), held(buttons, amon.protocol.Button.CROUCH))
+    let speed = if held(buttons, amon.protocol.Button.RUN) { FLY_FAST } else { FLY_SPEED }
+    let level = if ahead != 0.0 && side != 0.0 { speed * SQRT1_2 } else { speed }
+    let asked = fround(input.yaw)
+    let (sin, cos) = (if asked.is_finite() { asked } else { 0.0 }).sin_cos()
+    approach(mut s, (cos * side - sin * ahead) * level, (-sin * side - cos * ahead) * level, FLY_ACCEL * dt)
+    s.vy += within(up * speed - s.vy, FLY_ACCEL * dt)
+    let limit = w.size() * 0.5 - PLAYER_RADIUS
+    let x = within(s.x + s.vx * dt, limit)
+    let z = within(s.z + s.vz * dt, limit)
+    if floor_at(mut w, x, s.y, z) is .Some(floor) {
+        let y = s.y + s.vy * dt
+        if y < floor || y > FLY_CEILING { s.vy = 0.0 }
+        s.x = fround(x)
+        s.y = fround(most(floor, least(FLY_CEILING, y)))
+        s.z = fround(z)
+    } else {
+        // Lo de adelante todavía no está cargado: lo espera quieto.
+        s.vx = 0.0
+        s.vy = 0.0
+        s.vz = 0.0
+    }
+    s.vx = fround(s.vx)
+    s.vy = fround(s.vy)
+    s.vz = fround(s.vz)
+}
+
 /// Avanza un paso (1/30 s por entrada). No asigna memoria una vez que `k` creció lo que hacía falta. Si el
 /// sector no está cargado no cambia nada.
 pub fn step_player<W: CollisionWorld>(mut s: PlayerState, input: PlayerInput, dt: f64, mut w: W, mut k: Scratch) {
     if !sane(s) { return }
     let .Some(start) = floor_at(mut w, s.x, s.y, s.z) else { return }
+    if s.flying {
+        fly(mut s, input, dt, mut w)
+        return
+    }
 
     let area_x = s.x
     let area_z = s.z

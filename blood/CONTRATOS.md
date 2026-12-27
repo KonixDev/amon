@@ -105,6 +105,11 @@ Todo esto existe solo en Blood; los números son de `protocol/enums.blood`.
 - **Partida:** tabla `teams` (`mates` y `marks` en JSON), creada al abrir y sin subir `user_version`: el `Store` de TypeScript, con el que se preparan las pruebas, no abre una versión más nueva que la suya.
 - Sobre la gente no se dibuja ningún nombre: el de los compañeros es de la interfaz (`UiState.team.beacons`, que arma `client/game/team.blood` con `WorldView.project`).
 
+## Administrador
+- **`/fly [jugador]` y `/god [jugador]`** prenden y apagan, por el chat de quien está en `admins` o por la consola (ahí, con nombre). Ninguno se guarda: al salir de la partida se apagan. Por el chat, `/give` y `/tp` sin nombre son para quien los escribe.
+- **Protocolo 11.** Volar es `PlayerState.flying`. Servidor → cliente: 110 `Flying { on: bool }`, solo a quien vuela y cada vez que cambia, así predice lo mismo que el servidor. Ningún mensaje del cliente lo pide. 12 m/s, 36 con correr; saltar sube y agacharse baja; atraviesa todo menos el suelo y no pasa de 400 m de alto.
+- **Invencible** es `Player.god`: corta en `hurt_zone`, y `step_survival` lo deja como nuevo cada segundo, sin hambre, frío, sangrado ni radiación. Todo daño nuevo a un jugador pasa por ahí o mira `god`.
+
 ## Guardias
 - **Protocolo 8.** `EntityKind.GUARD` = 4: viaja en la lista de `Snapshot` como un jugador. Servidor → cliente: 91 `GuardLook` (número u32, `GuardRank` u8), justo después de su `EntityEnter`; 92 `GuardSpeak` (número u32, `GuardCall` u8 de 1 a 11, lugar). `PlayerFlag.RELOADING` = 64, también en jugadores. En un rayo un guardia es `HitKind.PLAYER`: qué es lo dice el número.
 - **Números:** desde `0x7f00_0000` (`FIRST_GUARD`), y nunca se guardan en la partida; su bolsa, sí.

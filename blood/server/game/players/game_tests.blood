@@ -489,3 +489,124 @@ test "textos: la consola y los usos de las órdenes salen letra por letra" {
     assert h.game.command("BAN", mut h.out) == "Se usa así: ban <jugador> [motivo]"
     assert h.game.command("give", mut h.out) == "Se usa así: give <jugador> <objeto> [cantidad] (objetos: Rock StoneHatchet BuildingPlan Bow Pistol9mm Arrow Ammo9mm Bandage Wood Stone MetalOre Sulfur Cloth Hammer StonePickaxe MetalHatchet MetalPickaxe Torch Spear Machete Crossbow PipePistol Shotgun Smg BoltRifle Shell Ammo762 Syringe Medkit Scrap Metal SulfurPowder Charcoal Gunpowder SmallBox LargeBox SleepingBag ToolCupboard CodeLock Campfire Furnace Workbench1 Workbench2 Workbench3 Lantern HomemadeBomb ExplosiveCharge GreenCard BlueCard RedCard Fuse AssaultRifle Iodine Can HotCan Berries Potato RoastPotato Canteen WoolHat StrawHat Coat MetalVest Pants Boots RawMeat Leather AnimalFat RoastMeat)"
 }
+
+test "volar e invencible: solo administradores, y se prende y se apaga" {
+    let id = identity_of(gt_token(1))
+    let h = gt_with(Config { admins: [id[0..16].clone()], ..gt_config() }, Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 3.0, 0.0)
+    for order in ["/fly", "/god", "/fly Beto", "/god Beto"] { gt_say(mut h, b, .Chat { text: order.clone() }) }
+    gt_ticks(mut h, 1)
+    assert !gt_state(h, b).flying && !h.game.core.players.rows[gt_row(h, b)].god
+    gt_say(mut h, a, .Chat { text: "/fly" })
+    gt_say(mut h, a, .Chat { text: "/god" })
+    gt_ticks(mut h, 1)
+    assert gt_state(h, a).flying && h.game.core.players.rows[gt_row(h, a)].god && !gt_state(h, b).flying
+    // Se entera quien vuela, y nadie más.
+    assert gt_count(h, a, { m => m == .Flying { on: true } }) == 1 && gt_count(h, b, { m => m is .Flying { .. } }) == 0
+    assert gt_count(h, b, { m => if m is .ChatMsg { text, .. } { text == Texts.NOT_ADMIN } else { false } }) == 4
+    gt_clear(mut h, a)
+    let ground = gt_state(h, a).y
+    for _ in 0u32..30 {
+        gt_input(mut h, a, amon.protocol.Button.JUMP, 0.0, 0.0)
+        gt_ticks(mut h, 1)
+    }
+    assert gt_state(h, a).y > ground + 9.0
+    // Moverlo no lo baja.
+    assert h.game.command("tp Ana 130 -640", mut h.out).starts_with("Ana") && gt_state(h, a).flying
+    assert h.game.command("fly ana", mut h.out) == Texts.fly("Ana", false)
+    assert h.game.command("fly", mut h.out) == "Se usa así: fly <jugador>"
+    assert h.game.command("god Nadie", mut h.out) == Texts.no_player("Nadie")
+    gt_run(mut h, 4000.0)
+    assert !gt_state(h, a).flying && gt_state(h, a).grounded
+}
+
+test "invencible: ni golpes, ni hambre, ni heridas, ni radiación; al apagarlo vuelve a doler" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let i = gt_row(h, a)
+    let me = gt_id(h, a)
+    let blow = Blame { item: amon.protocol.ItemId.ROCK, from_x: 0.0, from_z: 0.0 }
+    h.game.core.players.rows[i].hp = 7
+    h.game.core.players.rows[i].dose = 95.0
+    h.game.core.players.rows[i].body = amon.game.BodyState { hunger: 0.0, thirst: 0.0, bleed: 30.0 }
+    let _ = h.game.command("god Ana", mut h.out)
+    assert gt_hp(h, a) == 100
+    hurt_direct(mut h.game.core, me, 250.0, blow.clone())
+    hurt_by_beast(mut h.game.core, me, 90.0, blow.clone())
+    hurt(mut h.game.core, me, 0, amon.protocol.ItemId.MACHETE, amon.protocol.HitZone.HEAD, 1.0)
+    gt_run(mut h, 5000.0)
+    let p: view Player = h.game.core.players.rows[i]
+    assert p.hp == 100 && !p.dead && p.dose == 0.0 && p.body.bleed == 0.0 && p.body.hunger == amon.game.MAX_NEED
+    assert gt_count(h, a, { m => m is .Hurt { .. } }) == 0
+    assert h.game.command("god Ana", mut h.out) == Texts.god("Ana", false)
+    hurt_direct(mut h.game.core, me, 30.0, blow.clone())
+    assert gt_hp(h, a) == 70
+}
+
+test "volar e invencible: se apagan al cortar, y reaparecer no los apaga" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let _ = h.game.command("fly Ana", mut h.out)
+    gt_input(mut h, a, 0, 0.0, 0.0)
+    gt_ticks(mut h, 1)
+    let i = gt_row(h, a)
+    // Muere en el aire: el cuerpo queda en el suelo.
+    h.game.core.players.rows[i].state.y += 300.0
+    let high = gt_state(h, a).y
+    hurt_direct(mut h.game.core, gt_id(h, a), 250.0, Blame { item: amon.protocol.ItemId.ROCK, from_x: 0.0, from_z: 0.0 })
+    assert h.game.core.players.rows[i].dead && (high - 300.0 - gt_state(h, a).y).abs() < 1.0
+    for b in h.game.core.bags.rows { assert (high - 300.0 - b.bag.y).abs() < 1.0 }
+    gt_say(mut h, a, .Respawn)
+    gt_ticks(mut h, 1)
+    assert !h.game.core.players.rows[i].dead && gt_state(h, a).flying
+    let _ = h.game.command("god Ana", mut h.out)
+    h.game.handle(.Closed(a), h.now, mut h.out)
+    let again = gt_hello(mut h, "Ana", 1)
+    assert !gt_state(h, again).flying && !h.game.core.players.rows[gt_row(h, again)].god
+    // Lo mismo si entra desde otro lado sin haber cortado.
+    let _ = h.game.command("fly Ana", mut h.out)
+    let _ = h.game.command("god Ana", mut h.out)
+    let last = gt_hello(mut h, "Ana", 1)
+    assert !gt_state(h, last).flying && !h.game.core.players.rows[gt_row(h, last)].god
+}
+
+test "administrador: dar y mover sin nombre es para uno mismo" {
+    let id = identity_of(gt_token(1))
+    let h = gt_with(Config { test_kit: false, admins: [id[0..16].clone()], ..gt_config() }, Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    gt_say(mut h, a, .Chat { text: "/give Wood 50" })
+    gt_say(mut h, a, .Chat { text: "/give Stone" })
+    gt_say(mut h, a, .Chat { text: "/give Ana Wood 5" })
+    gt_say(mut h, a, .Chat { text: "/tp 130 -640" })
+    gt_ticks(mut h, 1)
+    assert gt_has(h, a, amon.protocol.ItemId.WOOD) == 55 && gt_has(h, a, amon.protocol.ItemId.STONE) == 1
+    assert (gt_state(h, a).x - 130.0).abs() < 0.5 && (gt_state(h, a).z + 640.0).abs() < 0.5
+    // Lo que podría ser el número de otro no se adivina: ni mueve ni da.
+    let still = gt_state(h, a).x
+    for order in ["/tp 999 10 20", "/give 9 50", "/tp 5"] { gt_say(mut h, a, .Chat { text: order.clone() }) }
+    gt_ticks(mut h, 1)
+    assert gt_state(h, a).x == still && gt_has(h, a, amon.protocol.ItemId.WOOD) == 55
+    // Por la consola no hay un «uno mismo».
+    assert h.game.command("give Wood 50", mut h.out) == Texts.no_player("Wood")
+}
+
+test "administrador: llamarse como el número o como un objeto no se queda con lo suyo" {
+    let id = identity_of(gt_token(1))
+    let h = gt_with(Config { test_kit: false, admins: [id[0..16].clone()], ..gt_config() }, Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let who = gt_id(h, a)
+    let b = gt_join(mut h, "#$who", 2, 3.0, 0.0)
+    let c = gt_join(mut h, "Wood", 3, -3.0, 0.0)
+    assert h.game.core.players.rows[gt_row(h, b)].name == "#$who"
+    for order in ["/fly", "/god", "/give Wood 50"] { gt_say(mut h, a, .Chat { text: order.clone() }) }
+    gt_ticks(mut h, 1)
+    assert gt_state(h, a).flying && h.game.core.players.rows[gt_row(h, a)].god && gt_has(h, a, amon.protocol.ItemId.WOOD) == 50
+    for other in [b, c] {
+        assert !gt_state(h, other).flying && !h.game.core.players.rows[gt_row(h, other)].god && gt_has(h, other, amon.protocol.ItemId.WOOD) == 0
+    }
+    // Con el nombre adelante, a quien se nombra.
+    gt_say(mut h, a, .Chat { text: "/give Wood Stone 3" })
+    gt_ticks(mut h, 1)
+    assert gt_has(h, c, amon.protocol.ItemId.STONE) == 3
+}
