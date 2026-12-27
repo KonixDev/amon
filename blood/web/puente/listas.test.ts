@@ -30,5 +30,6 @@ test('el puente implementa todo lo que declara host.blood, y nada más', () => {
 })
 
 test('cada ícono está en assets', () => {
-  for (const name of strings(read('ui/icons.blood'), 'ICONS').slice(1)) expect(existsSync(join(BLOOD, `../assets/icons/${name}.webp`))).toBe(true)
+  // Vacío = número reservado sin objeto todavía. Que todo `ItemId` conocido tenga su ícono lo mira `ui/body_tests.blood`.
+  for (const name of strings(read('ui/icons.blood'), 'ICONS').filter((icon) => icon !== '')) expect(existsSync(join(BLOOD, `../assets/icons/${name}.webp`))).toBe(true)
 })

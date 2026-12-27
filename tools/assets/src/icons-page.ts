@@ -111,6 +111,7 @@ const prop = (exposure = 1, height = 0.5, turn = Math.PI - 0.6): View => ({ turn
 const WEAPONS: Record<string, View> = {
   pistol: gun(0.3, 1.3), pipe_pistol: gun(0.35), shotgun: gun(0.62, 1.6), smg: gun(0.45, 1.9), assault_rifle: gun(0.55, 1.2), iodine: prop(0.7, 0.35, Math.PI - 0.25), bolt_rifle: gun(0.68),
   crossbow: { turn: -0.75, roll: 0.35, height: 0.75, exposure: 1, shine: 0.8 }, spear: { ...gun(0.76), turn: -1.35, squash: 0.42 },
+  can: prop(1.15, 0.55), hot_can: prop(1.3, 0.45), berries: prop(1.35, 0.75, 0.4), potato: { turn: 0.5, roll: -0.9, height: 0.35, exposure: 1.25, shine: 0.4 }, roast_potato: { turn: 0.25, roll: -0.9, height: 0.25, exposure: 1.5, shine: 0.5 }, canteen: prop(1.4, 0.2),
   hammer: tool(), stone_pickaxe: tool(), metal_hatchet: tool(-0.72, 1.3), metal_pickaxe: tool(-0.72), torch: tool(-0.6, 1.5), machete: tool(-0.8, 1.7),
 }
 const PROPS: Record<string, View> = {
@@ -126,6 +127,9 @@ const PROPS: Record<string, View> = {
 /** Lo que no tiene modelo en el juego: `items.ts` lo deja en la carpeta temporal. */
 const LOOSE: Record<string, View> = {
   shell: prop(1, 0.45, 0.2), ammo_762: prop(1, 0.4, 0.2), syringe: { turn: 0.35, roll: -0.75, height: 0.2, exposure: 1, shine: 0.9 },
+  wool_hat: { turn: 0.6, height: 0.25, exposure: 1.5, shine: 0.5 }, straw_hat: { turn: 0.5, height: 0.42, exposure: 1.1, shine: 0.4 },
+  coat: { turn: 0.3, height: 0.12, exposure: 1.5, shine: 0.5 }, metal_vest: { turn: 0.5, height: 0.15, exposure: 1.7, shine: 1.1 },
+  pants: { turn: 0.35, height: 0.12, exposure: 2, shine: 0.5 }, boots: { turn: 0.7, height: 0.35, exposure: 1.4, shine: 0.6 },
   medkit: { turn: Math.PI + 0.5, height: 0.95, exposure: 1.2, shine: 0.6 }, metal: { ...prop(1.1, 0.6), shine: 1.3 }, sulfur_powder: prop(1, 0.45), charcoal: prop(1.6, 0.55), gunpowder: prop(1.2, 0.75),
 }
 

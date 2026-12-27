@@ -71,7 +71,7 @@ Todo lo demás del primer pedido sigue vigente, también el orden de etapas y lo
 ## 7. Jugar
 
 ### Personaje
-Vida 100, hambre 250, sed 250. Con hambre o sed en 0 se pierde vida. Frío de noche y en altura si no hay fuego ni abrigo. Sangrado por bala o mordida, que corta la venda. Correr, agacharse, saltar, nadar. Al morir queda una **bolsa** con todo durante 20 minutos y se reaparece en una costa al azar o en la bolsa de dormir propia.
+Vida 100, hambre 250, sed 250. Con hambre o sed en 0 se pierde vida; bien comido, con agua y cómodo, se cura solo de a poco. Frío y calor según el bioma, la hora, la altura, estar mojado, el fuego, el techo y la ropa: la nieve de noche mata sin preparación y el árido pide agua. Un recién llegado en templado pasa los primeros 20 minutos sin tocar nada. Se toma agua de los ríos, no del mar. Sangrado por bala, flecha, filo o mordida, que corta la venda. Correr, agacharse, saltar, nadar. Al morir queda una **bolsa** con todo durante 20 minutos y se reaparece en una costa al azar o en la bolsa de dormir propia.
 
 ### Recursos
 Madera, piedra, mineral de metal, azufre, tela, cuero, grasa, carne, chatarra. Se juntan golpeando; la herramienta correcta rinde más, y acertar al punto marcado también. Vuelven a aparecer a los 20–40 minutos, nunca cerca de una construcción.
@@ -84,7 +84,7 @@ Cola de fabricación con tiempo. **Mesa de trabajo de nivel 1, 2 y 3**: hay que 
 - **Armas:** lanza, machete, arco, ballesta, pistola casera, pistola 9 mm, escopeta de caño, subfusil, rifle de cerrojo.
 - **Munición:** flecha, 9 mm, cartucho, 7,62.
 - **Curación y comida:** venda, jeringa, botiquín, latas, carne cruda y cocida, bayas, cantimplora.
-- **Ropa:** tela, cuero, chapa; cada una con protección y abrigo.
+- **Ropa:** tela, cuero, chapa; cada una con protección y abrigo, en cuatro lugares (cabeza, torso, piernas y pies), y se ve puesta.
 - **Base:** cofre chico y grande, bolsa de dormir, armario de herramientas, cerradura con código, fogata, horno, mesas 1–3, farol.
 - **Romper bases:** bomba casera y carga explosiva.
 

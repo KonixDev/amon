@@ -154,11 +154,28 @@ priv fn hurt(mut g: Core, victim: u32, attacker: u32, item: u8, zone: u8, distan
             blame.from_z = p.state.z
         }
     }
-    hurt_zone(mut g, victim, amon.game.compute_damage(item, zone, distance).to_f64(), blame, zone)
+    let raw = amon.game.compute_damage(item, zone, distance).to_f64() * amon.game.guard_factor(g.players.rows[v].worn, zone)
+    let before = g.players.rows[v].hp
+    let wound = blame.clone()
+    hurt_zone(mut g, victim, raw, blame, zone)
+    let .Some(k) = g.players.at(victim) else { return }
+    if g.players.rows[k].dead { return }
+    // El último que la abrió, aunque ya sangrara todo lo que se puede.
+    if amon.game.wound(mut g.players.rows[k].body, item, before - g.players.rows[k].hp) { g.players.rows[k].wounded_by = .Some(wound) }
 }
 
 /// Daño directo (cerradura, explosivos).
 pub fn hurt_direct(mut g: Core, victim: u32, damage: f64, blame: Blame) { hurt_zone(mut g, victim, damage, blame, 0) }
+
+/// Mordida, zarpazo o topetazo: la ropa del torso frena una parte y lo demás puede abrir una herida.
+pub fn hurt_by_beast(mut g: Core, victim: u32, damage: f64, blame: Blame) {
+    let .Some(v) = g.players.at(victim) else { return }
+    let before = g.players.rows[v].hp
+    hurt_direct(mut g, victim, damage * amon.game.guard_factor(g.players.rows[v].worn, amon.protocol.HitZone.TORSO), blame)
+    let .Some(k) = g.players.at(victim) else { return }
+    if g.players.rows[k].dead { return }
+    if amon.game.tear(mut g.players.rows[k].body, before - g.players.rows[k].hp) { g.players.rows[k].wounded_by = .Some(blame.clone()) }
+}
 
 /// Descuenta vida y resuelve la muerte si llega a 0. `zone` 0 = no hay a quién confirmarle el golpe.
 priv fn hurt_zone(mut g: Core, victim: u32, raw: f64, blame: Blame, zone: u8) {
@@ -176,6 +193,13 @@ priv fn hurt_zone(mut g: Core, victim: u32, raw: f64, blame: Blame, zone: u8) {
     if zone != 0 { g.send(blame.killer, .HitConfirm { zone, damage: damage.to_u8(), killed: left == 0 }) }
     if same_team(g, blame.killer, victim) { g.send(blame.killer, .ActionResult { action: amon.protocol.ActionKind.FIRE, code: amon.protocol.ActionCode.TEAM_HIT }) }
     if left > 0 { return }
+    g.players.rows[v].harm = amon.game.Harm.NONE
+    finish_off(mut g, victim, blame)
+}
+
+/// Se quedó sin vida: se lo cuenta a él y a todos, y deja la bolsa.
+pub fn finish_off(mut g: Core, victim: u32, blame: Blame) {
+    let .Some(v) = g.players.at(victim) else { return }
     g.send(victim, .Death { killer_id: blame.killer, killer_name: blame.name.clone(), item: blame.item, distance: blame.distance })
     let name = g.players.rows[v].name.clone()
     g.broadcast(.KillFeed { killer: blame.name.clone(), victim: name.clone(), item: blame.item })
@@ -195,6 +219,11 @@ priv fn die(mut g: Core, player: u32, name: str) {
     g.close_container(player)
     let s = g.players.rows[i].state
     let left = std.mem.replace(mut g.players.rows[i].inventory, amon.game.create_inventory(amon.protocol.INVENTORY_SLOTS))
+    pack(mut left, worn_stacks(g.players.rows[i].worn))
+    if g.players.rows[i].worn != [0u8; 4] {
+        g.players.rows[i].worn = [0; 4]
+        announce_worn(mut g, player)
+    }
     if !g.players.rows[i].craft.is_empty() {
         pack(mut left, stacks_of(amon.game.cancel_all(mut g.players.rows[i].craft)))
         g.notify(player, Notice.CRAFT_QUEUE)

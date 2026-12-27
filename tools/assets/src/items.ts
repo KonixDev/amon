@@ -41,6 +41,9 @@ const MATERIALS: Readonly<Record<string, Look>> = {
   /** Chapa pintada de gris claro. */
   panel: { source: 'green_metal_rust', saturation: 0.12, brightness: 1.35 },
   blanket: { source: 'rough_linen', saturation: 0.6, brightness: 0.36, hue: -125 },
+  /** Cáscara de papa, cruda y quemada. */
+  tuber: { source: 'fabric_leather_02', saturation: 0.85, brightness: 1.75, hue: 12 },
+  char: { source: 'fabric_leather_02', saturation: 0.45, brightness: 0.55 },
   lining: { source: 'rough_linen', saturation: 0.5, brightness: 0.42, hue: -195 },
 }
 
@@ -91,6 +94,13 @@ const RECIPES: Readonly<Record<string, Recipe>> = {
   beacon: { scans: [], looks: ['gunmetal', 'worn'] },
   assault_rifle: { scans: [], looks: ['burnt', 'gunmetal', 'stock', 'worn'] },
   iodine: { scans: [], looks: [] },
+  // Supervivencia (etapa 3).
+  can: { scans: [], looks: ['ingot', 'sack'] },
+  hot_can: { scans: [], looks: ['burnt', 'ingot'] },
+  berries: { scans: [], looks: [] },
+  potato: { scans: [], looks: ['tuber'] },
+  roast_potato: { scans: [], looks: ['char'] },
+  canteen: { scans: [], looks: ['blanket', 'hide', 'ingot', 'string', 'worn'] },
   icon_metal: { scans: [], looks: ['ingot'] },
   icon_sulfur_powder: { scans: [], looks: ['sulfur'] },
   icon_charcoal: { scans: [], looks: ['coal'] },
@@ -117,7 +127,8 @@ const FINE = ['string', 'wire', 'brass', 'copper', 'red', 'burnt', 'hide', 'sack
 const STARS: Readonly<Record<string, string>> = { hammer: 'cross_pein_hammer', homemade_bomb: 'oil_tin' }
 
 const textureSize = (name: string): Record<string, number> => Object.fromEntries([
-  ...Object.keys(MATERIALS).map((material) => [material, FINE.includes(material) ? 256 : 512]),
+  // La comida mide diez centímetros: con 256 sobra.
+  ...Object.keys(MATERIALS).map((material) => [material, FINE.includes(material) || (FOOD as readonly string[]).includes(name) ? 256 : 512]),
   ...ACCESSORIES.filter((id) => STARS[name] !== id).map((id) => [`m_${id}`, 256]),
 ])
 
@@ -166,6 +177,9 @@ const buildAll = (script: NonNullable<ModelSpec['script']>): Promise<void> =>
   buildItems(script, Object.entries(MODELS).filter(([path, spec]) => spec.script === script && (!ONLY || ONLY.includes(path.replace(/^.*\/|\.glb$/g, '')))).map(([path, spec]) =>
     ({ name: path.replace(/^.*\/|\.glb$/g, ''), limits: spec.limits, target: join(ASSETS_DIR, path) })))
 
+/** Los de la supervivencia solos. */
+export const FOOD = ['can', 'hot_can', 'berries', 'potato', 'roast_potato', 'canteen'] as const
+export const buildFood = (): Promise<void> => buildItems('arms.py', FOOD.map((name) => ({ name, limits: MODELS[`models/weapons/${name}.glb`]?.limits ?? [], target: join(ASSETS_DIR, `models/weapons/${name}.glb`) })))
 export const buildArms = (): Promise<void> => buildAll('arms.py')
 export const buildPlaceables = async (): Promise<void> => { await buildAll('placeables.py'); await buildAll('security.py') }
 export const iconModelPath = (name: string): string => join(rawDir('items'), `${name}.packed.glb`)

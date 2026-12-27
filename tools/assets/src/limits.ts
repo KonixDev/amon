@@ -33,6 +33,9 @@ const piece: ModelSpec = { limits: [3000, 1200, 500], maxMaterials: 2 }
 /** Lo que va en la mano desde la etapa 2. */
 const arm: ModelSpec = { limits: [25000, 5000, 1000], script: 'arms.py' }
 
+/** Comida y bebida: se mira de cerca al usarla y es chica. */
+const food: ModelSpec = { limits: [9000, 2200, 500], script: 'arms.py' }
+
 const PLACED: readonly number[] = [3000, 1000, 300]
 /** Colocable con la caja de choque que usa el servidor (`@amon/shared/game`): el modelo se arma a esa medida. */
 function placed(piece: PieceKind): ModelSpec {
@@ -80,6 +83,19 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   'models/weapons/shotgun.glb': arm,
   'models/weapons/smg.glb': arm,
   'models/weapons/bolt_rifle.glb': arm,
+  'models/weapons/can.glb': food,
+  'models/weapons/hot_can.glb': food,
+  'models/weapons/berries.glb': food,
+  'models/weapons/potato.glb': food,
+  'models/weapons/roast_potato.glb': food,
+  'models/weapons/canteen.glb': food,
+  // Ropa en miniatura: la arma `clothes.py` sobre el cuerpo.
+  'models/weapons/wool_hat.glb': { limits: [7000, 1000, 260] },
+  'models/weapons/straw_hat.glb': { limits: [7000, 1000, 260] },
+  'models/weapons/coat.glb': { limits: [7000, 1000, 260] },
+  'models/weapons/metal_vest.glb': { limits: [7000, 1000, 260] },
+  'models/weapons/pants.glb': { limits: [7000, 1000, 260] },
+  'models/weapons/boots.glb': { limits: [7000, 1000, 260] },
   'models/props/loot_bag.glb': { limits: [3000] },
   'models/props/small_box.glb': placed(PieceKind.SmallBox),
   'models/props/large_box.glb': placed(PieceKind.LargeBox),

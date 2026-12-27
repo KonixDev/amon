@@ -54,6 +54,14 @@ AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/animales.ts /tmp/amon-animales 
 bun blood/bots/pruebas/animales.ts --servidor /tmp/amon-server --bots /tmp/amon-bots      # --sin: lo mismo sin animales
 ```
 
+## La supervivencia en Chrome
+
+```sh
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/cuerpo.ts /tmp/amon-cuerpo
+```
+
+Tarda unos tres minutos: abre una partida de antes de la supervivencia, toma agua, llena la cantimplora, se viste, pasa frío y reinicia el servidor. La ropa y lo que va en la mano se miran con `bun blood/entities/demo/correr.ts <carpeta> --armas 60,65`.
+
 ## Pruebas con navegador contra Blood
 
 `bun run e2e` corre contra el servidor TypeScript y saltea la tanda `sitio`, que necesita los edificios. Contra Blood (las rutas, absolutas):

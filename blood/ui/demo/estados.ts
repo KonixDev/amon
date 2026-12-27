@@ -35,7 +35,14 @@ export interface DemoState {
   /** Direcciones de la partida propia, en la pausa. */
   shared: string[] | null
   steps: Step[]
+  /** Solo de Blood (etapa 3): el cuerpo, la ropa puesta y objetos que TypeScript no conoce. */
+  body?: {
+    heat?: number; wet?: number; bleed?: number; why?: number; harm?: number; water?: boolean
+    worn?: number[]; extra?: { slot: number; item: number; count: number; extra?: number }[]
+  }
 }
+/** `ItemId` de la supervivencia. */
+const Item = { Can: 60, HotCan: 61, Berries: 62, Potato: 63, RoastPotato: 64, Canteen: 65, WoolHat: 66, StrawHat: 67, Coat: 68, MetalVest: 69, Pants: 70, Boots: 71 } as const
 
 const later = NOW + 60_000
 const bag = (...items: [ItemId, number][]): Inventory => items.reduce((all, [item, count]) => addItem(all, item, count).inventory, createInventory() as Inventory)
@@ -135,6 +142,17 @@ export const VIEWS: Readonly<Record<string, DemoState>> = {
   'lock-door': demo({ ui: { panel: 'lock', menuPiece: wall({ piece: PieceKind.Door, state: PieceState.HasLock }) } }),
   'code': demo({ ui: { panel: 'code', code: { pieceId: 7, mode: 'set' } }, rest: { steps: [{ click: '.keys button' }, { click: '.keys button:nth-child(5)' }] } }),
   'code-enter': demo({ ui: { panel: 'code', code: { pieceId: 7, mode: 'enter' } }, rest: { steps: [{ type: '.code input', text: '4a242' }] } }),
+  'body-cold': demo({ ui: { hp: 61, hunger: 140, thirst: 180 }, rest: { body: { heat: -78, wet: 60, bleed: 6, why: 1 | 4 | 8, harm: 1 } } }),
+  'body-heat': demo({ ui: { hp: 88, hunger: 44, thirst: 0, selected: 5 }, rest: { body: { heat: 62, why: 8 | 16, harm: 4, water: true, extra: [{ slot: 5, item: Item.Canteen, count: 1, extra: 1 }] } } }),
+  'body-outfit': demo({
+    ui: { panel: 'inventory' }, stash: { container: box(PieceKind.Campfire, [[0, ItemId.Wood, 80]], true) },
+    rest: { body: { worn: [Item.WoolHat, Item.Coat, 0, Item.Boots], extra: [
+      { slot: 5, item: Item.Canteen, count: 1, extra: 3 }, { slot: 18, item: Item.Can, count: 3 }, { slot: 19, item: Item.HotCan, count: 1 }, { slot: 20, item: Item.Berries, count: 24 },
+      { slot: 21, item: Item.Potato, count: 5 }, { slot: 22, item: Item.RoastPotato, count: 2 }, { slot: 23, item: Item.Pants, count: 1 }, { slot: 24, item: Item.MetalVest, count: 1 }, { slot: 25, item: Item.StrawHat, count: 1 },
+    ] } },
+  }),
+  'body-craft': demo({ ui: { panel: 'inventory', inventory: bag([ItemId.Cloth, 90], [ItemId.Wood, 200]) }, rest: { body: {}, steps: [{ click: '.crafting nav button:last-child' }, { click: '.recipes li:nth-child(4) button' }] } }),
+  'body-death': demo({ ui: { death: { killer: '', item: ItemId.None, distance: 0, self: false }, hp: 0 }, rest: { body: { harm: 1 } } }),
   'death': demo({ ui: { death: { killer: '', item: ItemId.HomemadeBomb, distance: 0, self: true }, hp: 0 } }),
   'death-beds': demo({
     ui: { death: { killer: 'Beto', item: ItemId.BoltRifle, distance: 84.6, self: false }, hp: 0, notice: { key: 1, until: later, code: ActionCode.TooFast, text: 'Esa bolsa todavía se está enfriando' } },

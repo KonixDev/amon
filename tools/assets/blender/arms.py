@@ -346,6 +346,113 @@ def iodine():
 
 # --- Solo para dibujar su ícono: no se copian a assets/.
 
+def tin(food, soot=False):
+    """Lata de conserva abierta, con la tapa doblada y la etiqueta gastada. El origen, en el medio: va en la mano."""
+    r, h = 0.036, 0.100
+    ribs = [(r - (0.0014 if i % 2 else 0), 0.018 + i * 0.0085) for i in range(9)]
+    lathe([(0, 0.002), (r - 0.002, 0.002), (r + 0.0016, 0), (r + 0.0016, 0.0035), (r, 0.0045)] + ribs + [(r, h - 0.006), (r + 0.0016, h - 0.004), (r + 0.0016, h), (r - 0.0012, h), (r - 0.002, h - 0.004), (r - 0.002, h - 0.022)], "ingot", (0, 0, -h / 2), None, 32, 7)
+    lathe([(r + 0.0004, 0.022), (r + 0.0010, 0.0225), (r + 0.0010, 0.0775), (r + 0.0004, 0.078)], "burnt" if soot else "label", (0, 0, -h / 2), None, 32, 9)
+    if not soot:
+        lathe([(r + 0.0011, 0.040), (r + 0.0014, 0.0405), (r + 0.0014, 0.0595), (r + 0.0011, 0.060)], "sack", (0, 0, -h / 2), None, 32, 9)
+    # Guiso: una superficie con trozos.
+    flat("broth", (0.20, 0.060, 0.018) if soot else (0.24, 0.10, 0.035), 0.25 if soot else 0.4)
+    flat("bean", food, 0.45)
+    lathe([(r - 0.002, h - 0.020), (r * 0.5, h - 0.0185), (0, h - 0.018)], "broth", (0, 0, -h / 2), None, 32, 6)
+    for i in range(17):
+        a, d = i * 2.4, (r - 0.008) * math.sqrt((i + 0.5) / 17)
+        at = Vector((math.cos(a) * d, math.sin(a) * d, h / 2 - 0.0185))
+        loft([(at + rot("Z", i * 71) @ Vector((x, 0, 0)), w, w * 0.8) for x, w in ((-0.0062, 0.0014), (-0.0045, 0.0036), (0, 0.0046), (0.0045, 0.0036), (0.0062, 0.0014))], "bean", 8, 2.0, 6)
+    # La tapa, apenas agarrada de un lado.
+    turn = rot("X", -68)
+    lathe([(0, 0), (r * 0.80, 0), (r * 0.82, 0.0010), (r * 0.94, 0.0008), (r * 0.955, 0.0016), (r * 0.94, 0.0020), (0, 0.0012)], "ingot", Vector((0, r * 0.93, h / 2)) + turn @ Vector((0, r * 0.93, 0)), turn, 32, 7)
+
+
+def can():
+    flat("label", (0.33, 0.055, 0.030), 0.7)
+    tin((0.42, 0.20, 0.075))
+
+
+def hot_can():
+    tin((0.55, 0.25, 0.09), True)
+    # Vapor quieto: dos hilos claros que se leen a 48 px.
+    flat("steam", (0.86, 0.88, 0.88), 1.0)
+    for s in (-1, 1):
+        tube(smooth_path([(s * 0.012, 0.004 * s, 0.058), (s * 0.020, 0, 0.078), (s * 0.006, 0, 0.096), (s * 0.018, 0, 0.118)], 5), [0.0020, 0.0026, 0.0030, 0.0032, 0.0034, 0.0034, 0.0034, 0.0032, 0.0030, 0.0028, 0.0025, 0.0021, 0.0017, 0.0012, 0.0008, 0.0004], "steam", 7)
+
+
+def spud(mat, at, turn, size, seed):
+    """Papa: un bulto alargado con ojos."""
+    import bmesh
+    from mathutils import noise
+    bm = bmesh.new()
+    bmesh.ops.create_icosphere(bm, subdivisions=4, radius=1)
+    eyes = [Vector((math.cos(i * 2.4 + seed) * 0.85, math.sin(i * 2.4 + seed) * 0.8, -0.7 + i * 0.24)).normalized() for i in range(7)]
+    for v in bm.verts:
+        n = v.co.normalized()
+        k = 1 + 0.13 * noise.noise(n * 1.3 + Vector((seed, 0, 0))) + 0.025 * noise.noise(n * 5 + Vector((0, seed, 0)))
+        for e in eyes:
+            d = (n - e).length
+            k -= 0.055 * math.exp(-(d / 0.13) ** 2)
+        v.co = Vector((n.x * 0.030, n.y * 0.026, n.z * 0.042)) * k * size
+    kit.finish(bm, mat, at, turn, 9, angle=80)
+
+
+def potato():
+    spud("tuber", (0, 0, 0), rot("X", 18), 1.05, 3)
+
+
+def roast_potato():
+    """Asada al rescoldo: cáscara quemada y partida, con la pulpa a la vista."""
+    flat("pulp", (0.62, 0.38, 0.10), 0.75)
+    spud("char", (0, 0, 0), rot("X", 18), 1.05, 3)
+    split = [Vector((0.004 * math.sin(i * 1.9), -0.0292 + 0.012 * abs(i / 8 - 0.5) ** 2 * 4, -0.026 + 0.052 * i / 8)) for i in range(9)]
+    tube([rot("X", 18) @ p for p in split], [0.002, 0.0055, 0.0075, 0.0086, 0.0088, 0.0084, 0.0074, 0.0052, 0.002], "pulp", 8)
+
+
+def berries():
+    """Un puñado sobre una hoja."""
+    flat("berry", (0.10, 0.012, 0.055), 0.28)
+    flat("leaf", (0.075, 0.13, 0.03), 0.6)
+    import bmesh
+    from mathutils import noise
+    for k, (turn, size) in enumerate(((20, 1.0), (150, 0.92), (262, 0.85))):
+        b = kit.Builder()
+        rows = []
+        for i in range(9):
+            t = i / 8
+            half = 0.030 * size * math.sin(math.pi * min(1, t * 0.94 + 0.04)) ** 0.8
+            rows.append([b.vert(rot("Z", turn) @ Vector((half * s, 0.010 + 0.075 * size * t, -0.022 + 0.030 * t * t + 0.008 * abs(s) + 0.002 * math.sin(s * 9 + t * 20))), (s * 0.5, t), (0, 0, 1)) for s in (-1, -0.5, 0, 0.5, 1)])
+        b.grid(rows, 0)
+        under = [[b.vert(Vector(b.verts[i]) - Vector((0, 0, 0.0015)), b.uvs[i], (0, 0, -1)) for i in row] for row in rows]
+        b.grid(under, 0)
+        b.face_outwards(0)
+        kit.from_builder(b, ["leaf"], 80)
+    for i in range(15):
+        t = i / 15
+        a, d = i * 2.4, 0.030 * math.sqrt(1 - t * 0.95)
+        at = (math.cos(a) * d, math.sin(a) * d, -0.012 + 0.030 * t)
+        bm = bmesh.new()
+        bmesh.ops.create_icosphere(bm, subdivisions=3, radius=0.0108 + 0.0012 * math.sin(i * 4.1))
+        for v in bm.verts:
+            v.co *= 1 + 0.03 * noise.noise(v.co * 160 + Vector((i, 0, 0)))
+        kit.finish(bm, "berry", at, rot("Z", i * 50), 5, angle=80)
+        lathe([(0.0030, 0), (0.0036, 0.0010), (0.0012, 0.0006), (0, 0.0002)], "leaf", Vector(at) + Vector((0, 0, 0.0104)), None, 6, 5)
+
+
+def canteen():
+    """Cantimplora de lata forrada en tela, con correa de cuero."""
+    loft([((0, 0, z), w, d) for z, w, d in ((-0.092, 0.020, 0.012), (-0.089, 0.046, 0.024), (-0.078, 0.064, 0.031), (-0.050, 0.079, 0.036), (-0.010, 0.084, 0.038), (0.026, 0.076, 0.036), (0.050, 0.056, 0.031), (0.062, 0.032, 0.024), (0.066, 0.018, 0.017))], "blanket", 28, 2.3, 7, 1.4, 0.03, 70)
+    lathe([(0.018, 0.060), (0.0165, 0.066), (0.0165, 0.078), (0.0185, 0.080), (0.0185, 0.083)], "ingot", (0, 0, 0), None, 24, 8)
+    lathe([(0.0205, 0.082), (0.0215, 0.084), (0.0215, 0.099), (0.019, 0.102), (0, 0.1025)], "worn", (0, 0, 0), None, 20, 8, 30)
+    # Costura del forro y correa que la abraza.
+    for k in (-1, 1):
+        tube(smooth_path([(x, k * y, z) for x, y, z in ((-0.050, 0.030, 0.045), (-0.020, 0.0385, 0.010), (0.0, 0.0395, -0.020), (0.020, 0.0385, -0.050), (0.030, 0.033, -0.078))], 5), 0.0016, "string", 6)
+    path = smooth_path([(-0.087, 0, -0.030), (-0.092, 0, 0.010), (-0.080, 0, 0.050), (-0.050, 0.002, 0.086), (0.0, 0.006, 0.128), (0.050, 0.002, 0.086), (0.080, 0, 0.050), (0.092, 0, 0.010), (0.087, 0, -0.030)], 5)
+    tube(path, [lambda a: 0.0065 * abs(math.sin(a)) + 0.0020] * len(path), "hide", 8, 5)
+    for s in (-1, 1):
+        box((0.010, 0.022, 0.016), (s * 0.086, 0, -0.030), "worn", None, 0.002, 6)
+
+
 def icon_shell():
     for i, (x, y, tilt, turn) in enumerate(((0, 0, 0, 0.4), (0.032, 0.014, 0, 2.0), (-0.03, 0.02, 0, 3.3), (0.008, -0.045, 90, 0.5))):
         t = (rot("Z", 28) @ rot("Y", tilt)) if tilt else rot("Z", math.degrees(turn))

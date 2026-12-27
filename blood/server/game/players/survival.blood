@@ -1,0 +1,136 @@
+/// Hambre, sed, frío, calor, heridas y ropa de cada jugador. Las cuentas están en `amon.game` (`survival.blood`); acá se
+/// mira qué lo rodea, se aplica a la vida y se avisa.
+namespace amon.server
+
+/// Hasta dónde calienta un fuego, y desde dónde ya no es estar al lado.
+priv const FIRE_RANGE: f64 = 6.0
+priv const FIRE_CLOSE: f64 = 2.0
+/// Lo que calienta un horno o una antorcha, contra una fogata.
+priv const FURNACE_HEAT: f64 = 0.7
+priv const TORCH_HEAT: f64 = 0.15
+/// Un techo más alto que esto no abriga.
+priv const ROOF_REACH: f64 = 12.0
+/// Con el agua así de alta sobre los pies se moja la ropa.
+priv const WADE_DEPTH: f64 = 0.25
+
+/// Cuánto de cada `amon.game.Biome` hay en un lugar.
+pub fn biomes_at(_g: Core, _x: f64, _z: f64) -> [f64; 4] { [1.0, 0.0, 0.0, 0.0] }
+
+/// De 0 a 1, el fuego más cercano.
+priv fn fire_near(g: Core, s: amon.sim.PlayerState, held: u8) -> f64 {
+    let best = if held == amon.protocol.ItemId.TORCH && !s.in_water { TORCH_HEAT } else { 0.0 }
+    if g.lit.is_empty() { return best }
+    let near: Vec<u32> = []
+    g.piece_grid.near(s.x, s.z, FIRE_RANGE, mut near)
+    for id in near {
+        if !g.lit.contains(id) { continue }
+        let .Some(j) = g.pieces.at(id) else { continue }
+        let p = g.pieces.rows[j].piece
+        let power = if p.piece == amon.protocol.PieceKind.CAMPFIRE { 1.0 } else if p.piece == amon.protocol.PieceKind.FURNACE { FURNACE_HEAT } else { continue }
+        let away = (p.pos.x - s.x).hypot(p.pos.y - s.y).hypot(p.pos.z - s.z)
+        best = std.f64.max(best, power * std.f64.min(1.0, (FIRE_RANGE - away) / (FIRE_RANGE - FIRE_CLOSE)))
+    }
+    best
+}
+
+/// Lo que rodea ahora mismo al jugador de la fila `i`.
+pub fn surroundings_of(mut g: Core, i: u64, day_time: f64) -> amon.game.Surroundings {
+    let s = g.players.rows[i].state
+    let eye = s.y + amon.sim.eye_height(s.crouching)
+    let above = amon.sim.RayHit {}
+    let _ = amon.sim.raycast_world(mut g.terrain, amon.sim.ray_between(s.x, eye, s.z, s.x, eye + ROOF_REACH, s.z), mut above, mut g.scratch)
+    let water: f64 = 0.0
+    if s.in_water { water = 1.0 } else if amon.sim.CollisionWorld.water(mut g.terrain, s.x, s.z) is .Some(level) && level > s.y + WADE_DEPTH { water = 0.4 }
+    let moving = s.vx * s.vx + s.vz * s.vz > 1.0
+    amon.game.Surroundings {
+        biomes: biomes_at(g, s.x, s.z), day_time, height: s.y, rain: amon.game.rain_at(day_time), water, fire: fire_near(g, s, g.players.rows[i].fire.item),
+        roof: above.kind == amon.sim.HitKind.BOX, effort: if !moving { 0.0 } else if s.in_water { 0.5 } else if s.running { 1.0 } else { 0.0 },
+    }
+}
+
+/// Una vez por segundo, a todos los que están vivos.
+pub fn step_survival(mut g: Core, day_time: f64) {
+    let i: u64 = 0
+    while i < g.players.len() {
+        let id = g.players.ids[i]
+        i += 1
+        let .Some(k) = g.players.at(id) else { continue }
+        if g.players.rows[k].dead { continue }
+        let around = surroundings_of(mut g, k, day_time)
+        let worn = g.players.rows[k].worn
+        let change = amon.game.step_body(mut g.players.rows[k].body, around, worn, 1.0)
+        let hp = g.players.rows[k].hp
+        g.players.rows[k].hp = hp - std.num.min(hp, change.lost)
+        if hp < amon.game.MAX_HP { g.players.rows[k].hp = std.num.min(amon.game.MAX_HP, g.players.rows[k].hp + change.healed) }
+        g.players.rows[k].harm = change.harm
+        g.players.rows[k].why = amon.game.why_of(g.players.rows[k].body, around, worn)
+        if body_bytes(g.players.rows[k]) != g.players.rows[k].body_sent { g.notify(id, Notice.BODY) }
+        if g.players.rows[k].body.bleed == 0.0 && change.harm != amon.game.Harm.BLEEDING { g.players.rows[k].wounded_by = .None }
+        if g.players.rows[k].hp > 0 { continue }
+        // Primero de qué, después que murió: la pantalla lo cuenta.
+        let last = body_message(g.players.rows[k])
+        g.send(id, last)
+        let blame = Blame { item: amon.protocol.ItemId.NONE, from_x: 0.0, from_z: 0.0 }
+        if change.harm == amon.game.Harm.BLEEDING && g.players.rows[k].wounded_by is .Some(by) { blame = by.clone() }
+        finish_off(mut g, id, blame)
+    }
+}
+
+/// `heat`, `wet`, `bleed`, `why` y `harm`, como viajan. De a pasos: que se enfríe un pelo no es una novedad.
+pub fn body_bytes(p: Player) -> [u8; 5] {
+    let heat = ((p.body.heat * 50.0).round() * 2.0 + 100.0).to_u8()
+    let wet = ((p.body.wet * 20.0).round() * 5.0).to_u8()
+    [heat, wet, p.body.bleed.ceil().to_u8(), p.why, p.harm]
+}
+
+pub fn body_message(p: Player) -> amon.protocol.ServerMessage {
+    let b = body_bytes(p)
+    .Body { heat: b[0], wet: b[1], bleed: b[2], why: b[3], harm: b[4] }
+}
+
+/// Le muestra la ropa a él y a quienes lo ven.
+pub fn announce_worn(mut g: Core, player: u32) {
+    let .Some(i) = g.players.at(player) else { return }
+    let items = g.players.rows[i].worn
+    g.conns.clear()
+    if g.players.rows[i].conn != 0 { g.conns.push(g.players.rows[i].conn) }
+    for s in g.sessions.rows { if s.entities.contains(player) { g.conns.push(s.conn) } }
+    g.out.send_many(g.conns, .Worn { id: player, items })
+}
+
+pub fn wear(mut g: Core, player: u32, place: u8, slot: u8) -> u8 {
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    let taking_off = slot == amon.protocol.ANY_SLOT && place < 4 && g.players.rows[i].worn[place] != amon.protocol.ItemId.NONE
+    if !amon.game.swap_garment(mut g.players.rows[i].worn, mut g.players.rows[i].inventory, place, slot) {
+        return if taking_off { amon.protocol.ActionCode.NO_SPACE } else { amon.protocol.ActionCode.INVALID }
+    }
+    g.notify(player, Notice.INVENTORY)
+    announce_worn(mut g, player)
+    amon.protocol.ActionCode.OK
+}
+
+/// Tomar con las manos o llenar la cantimplora de `slot`. `TOO_FAR` = no hay agua a mano; `WATER` = es de mar.
+pub fn drink(mut g: Core, player: u32, slot: u8) -> u8 {
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    let s = g.players.rows[i].state
+    let .Some(fresh) = amon.game.water_in_reach(mut g.terrain, s.x, s.y, s.z, g.players.rows[i].yaw) else { return amon.protocol.ActionCode.TOO_FAR }
+    if !fresh { return amon.protocol.ActionCode.WATER }
+    if slot == amon.protocol.ANY_SLOT {
+        let thirst = g.players.rows[i].body.thirst
+        if thirst > amon.game.MAX_NEED - 5.0 { return amon.protocol.ActionCode.INVALID }
+        g.players.rows[i].body.thirst = std.f64.min(amon.game.MAX_NEED, thirst + amon.game.HAND_GULP)
+        return amon.protocol.ActionCode.OK
+    }
+    let held = amon.game.slot_at(g.players.rows[i].inventory, slot)
+    if held.item != amon.protocol.ItemId.CANTEEN || held.extra >= amon.game.CANTEEN_GULPS { return amon.protocol.ActionCode.INVALID }
+    amon.game.set_loaded(mut g.players.rows[i].inventory, slot, amon.game.CANTEEN_GULPS)
+    g.notify(player, Notice.INVENTORY)
+    amon.protocol.ActionCode.OK
+}
+
+/// La ropa puesta, como pilas para la bolsa.
+pub fn worn_stacks(worn: [u8; 4]) -> Vec<amon.protocol.InventorySlot> {
+    let out: Vec<amon.protocol.InventorySlot> = []
+    for item in worn { if item != amon.protocol.ItemId.NONE { out.push(amon.protocol.InventorySlot { item, count: 1 }) } }
+    out
+}

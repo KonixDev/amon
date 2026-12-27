@@ -1,0 +1,256 @@
+/// Hambre, sed, frío, heridas y ropa dentro del servidor: con mensajes de verdad y el tiempo corriendo.
+namespace amon.server
+
+priv fn sv_body(h: Gt, c: u32) -> amon.game.BodyState { h.game.core.players.rows[gt_row(h, c)].body }
+priv fn sv_worn(h: Gt, c: u32) -> [u8; 4] { h.game.core.players.rows[gt_row(h, c)].worn }
+priv fn sv_last(h: Gt, c: u32) -> u8 {
+    let codes = gt_codes(h, c)
+    if codes.is_empty() { 255 } else { codes[codes.len() - 1] }
+}
+/// Manda y devuelve qué contestó.
+priv fn sv_ask(mut h: Gt, c: u32, m: amon.protocol.ClientMessage) -> u8 {
+    gt_clear(mut h, c)
+    gt_say(mut h, c, m)
+    gt_run(mut h, 100.0)
+    sv_last(h, c)
+}
+/// La última ropa que le mostraron de `id`.
+priv fn sv_seen(h: Gt, c: u32, id: u32) -> [u8; 4] {
+    let last: [u8; 4] = [99; 4]
+    for m in h.clients[c - 1].inbox { if m is .Worn { id: who, items } && who == id { last = items } }
+    last
+}
+/// Un punto con agua dulce (`fresh`) o de mar, y su altura.
+priv fn sv_water(h: Gt, fresh: bool) -> (f64, f64, f64) {
+    for iz in 0i32..256 {
+        for ix in 0i32..256 {
+            let x = ix.to_f64() * 8.0 - 1020.0
+            let z = iz.to_f64() * 8.0 - 1020.0
+            let .Some(level) = amon.worldgen.water_level_at(h.game.core.terrain.world, x, z) else { continue }
+            let deep = level - amon.worldgen.height_at(h.game.core.terrain.world, x, z)
+            if (level > 0.0) == fresh && deep > 0.1 && deep < 0.9 { return (x, z, level) }
+        }
+    }
+    assert false
+    (0.0, 0.0, 0.0)
+}
+
+test "comer: gasta de la casilla, tarda y con el estómago lleno no se puede" {
+    let h = gt_new()
+    let c = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    gt_set_slot(mut h, c, 5, amon.protocol.ItemId.CAN, 3, 0)
+    let before = sv_body(h, c).hunger
+    assert sv_ask(mut h, c, .UseItem { slot: 5 }) == amon.protocol.ActionCode.OK
+    assert sv_ask(mut h, c, .UseItem { slot: 5 }) == amon.protocol.ActionCode.TOO_FAST
+    assert gt_has(h, c, amon.protocol.ItemId.CAN) == 3
+    gt_run(mut h, 2600.0)
+    assert gt_has(h, c, amon.protocol.ItemId.CAN) == 2 && sv_body(h, c).hunger > before + 45.0
+    assert sv_ask(mut h, c, .UseItem { slot: 5 }) == amon.protocol.ActionCode.INVALID
+    assert sv_ask(mut h, c, .UseItem { slot: 9 }) == amon.protocol.ActionCode.INVALID
+}
+
+test "beber: el río se toma y llena la cantimplora, el mar no, y en seco no hay agua" {
+    let h = gt_new()
+    let c = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    gt_set_slot(mut h, c, 5, amon.protocol.ItemId.CANTEEN, 1, 0)
+    let any = amon.protocol.ANY_SLOT
+    assert sv_ask(mut h, c, .Drink { slot: any }) == amon.protocol.ActionCode.TOO_FAR
+    let sea = sv_water(h, false)
+    gt_place(mut h, c, sea.0, sea.1)
+    assert sv_ask(mut h, c, .Drink { slot: any }) == amon.protocol.ActionCode.WATER && sv_ask(mut h, c, .Drink { slot: 5 }) == amon.protocol.ActionCode.WATER
+    let river = sv_water(h, true)
+    gt_place(mut h, c, river.0, river.1)
+    let i = gt_row(h, c)
+    h.game.core.players.rows[i].body.thirst = 50.0
+    gt_run(mut h, 1000.0)
+    assert sv_ask(mut h, c, .Drink { slot: any }) == amon.protocol.ActionCode.OK
+    assert sv_body(h, c).thirst > 70.0 && sv_body(h, c).thirst <= 75.0
+    // Vacía no se toma; llena, cuatro tragos y vuelve a quedar vacía.
+    assert sv_ask(mut h, c, .UseItem { slot: 5 }) == amon.protocol.ActionCode.INVALID
+    assert sv_ask(mut h, c, .Drink { slot: 0 }) == amon.protocol.ActionCode.INVALID
+    assert sv_ask(mut h, c, .Drink { slot: 5 }) == amon.protocol.ActionCode.OK && gt_extra(h, c, 5) == amon.game.CANTEEN_GULPS
+    gt_run(mut h, 1000.0)
+    assert sv_ask(mut h, c, .Drink { slot: 5 }) == amon.protocol.ActionCode.INVALID
+    for left in [3u16, 2, 1, 0] {
+        let k = gt_row(h, c)
+        h.game.core.players.rows[k].body.thirst = 50.0
+        assert sv_ask(mut h, c, .UseItem { slot: 5 }) == amon.protocol.ActionCode.OK
+        gt_run(mut h, 1300.0)
+        assert gt_extra(h, c, 5) == left && sv_body(h, c).thirst > 105.0
+    }
+    assert gt_has(h, c, amon.protocol.ItemId.CANTEEN) == 1
+    // A los apurados se los frena.
+    gt_clear(mut h, c)
+    for _ in 0u32..8 { gt_say(mut h, c, .Drink { slot: any }) }
+    gt_run(mut h, 100.0)
+    assert gt_codes(h, c).contains(amon.protocol.ActionCode.TOO_FAST)
+}
+
+test "ropa: se pone, la ven los demás aunque lleguen después, y al morir queda en la bolsa" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 0.0, -8.0)
+    let id = gt_id(h, a)
+    gt_empty(mut h, a)
+    gt_set_slot(mut h, a, 7, amon.protocol.ItemId.COAT, 1, 0)
+    gt_set_slot(mut h, a, 8, amon.protocol.ItemId.METAL_VEST, 1, 0)
+    gt_clear(mut h, b)
+    assert sv_ask(mut h, a, .Wear { place: 0, slot: 7 }) == amon.protocol.ActionCode.INVALID
+    assert sv_ask(mut h, a, .Wear { place: 1, slot: 7 }) == amon.protocol.ActionCode.OK
+    let coat: [u8; 4] = [0, amon.protocol.ItemId.COAT, 0, 0]
+    assert sv_worn(h, a) == coat && sv_seen(h, a, id) == coat && sv_seen(h, b, id) == coat && gt_has(h, a, amon.protocol.ItemId.COAT) == 0
+    let late = gt_join_loud(mut h, "Ciro", 3, 4.0, 0.0)
+    assert sv_seen(h, late, id) == coat
+    assert sv_ask(mut h, a, .Wear { place: 1, slot: 8 }) == amon.protocol.ActionCode.OK && gt_has(h, a, amon.protocol.ItemId.COAT) == 1
+    // Con el inventario lleno no se la puede sacar.
+    let i = gt_row(h, a)
+    let _ = amon.game.add_item(mut h.game.core.players.rows[i].inventory, amon.protocol.ItemId.ROCK, 40, 0)
+    assert sv_ask(mut h, a, .Wear { place: 1, slot: amon.protocol.ANY_SLOT }) == amon.protocol.ActionCode.NO_SPACE
+    gt_clear(mut h, b)
+    hurt_direct(mut h.game.core, id, 500.0, Blame { item: 0, from_x: 0.0, from_z: 0.0 })
+    gt_deliver_core(mut h)
+    assert sv_worn(h, a) == [0u8; 4] && sv_seen(h, b, id) == [0u8; 4]
+    let bagged: u32 = 0
+    for bag in h.game.core.bags.rows { bagged += amon.game.count_item(bag.bag.inventory, amon.protocol.ItemId.METAL_VEST) }
+    assert bagged == 1
+}
+
+test "la pechera frena la bala, la herida sangra, la venda la corta y sin venda mata el que disparó" {
+    let h = gt_duel(gt_config())
+    let id = gt_id(h, 2)
+    gt_shoot(mut h, 1, 2, 1.1)
+    gt_run(mut h, 200.0)
+    let bare = 100 - gt_hp(h, 2)
+    assert bare > 10 && sv_body(h, 2).bleed > 0.0
+    let i = gt_row(h, 2)
+    h.game.core.players.rows[i].hp = 100
+    h.game.core.players.rows[i].body.bleed = 0.0
+    h.game.core.players.rows[i].worn = [0, amon.protocol.ItemId.METAL_VEST, 0, 0]
+    gt_run(mut h, 600.0)
+    gt_shoot(mut h, 1, 2, 1.1)
+    gt_run(mut h, 200.0)
+    let guarded = 100 - gt_hp(h, 2)
+    assert guarded < bare && guarded.to_f64() >= bare.to_f64() * 0.6
+    // La venda sirve aunque la vida esté llena, si sangra.
+    let k = gt_row(h, 2)
+    h.game.core.players.rows[k].hp = 100
+    h.game.core.players.rows[k].body.bleed = 20.0
+    gt_clear(mut h, 2)
+    gt_run(mut h, 3000.0)
+    assert gt_hp(h, 2) < 100 && gt_count(h, 2, { m => m is .Body { harm: 5, .. } }) > 0
+    assert sv_ask(mut h, 2, .UseItem { slot: 5 }) == amon.protocol.ActionCode.OK
+    gt_run(mut h, 2200.0)
+    assert sv_body(h, 2).bleed == 0.0 && gt_hp(h, 2) == 100
+    // Desangrado: la muerte se la lleva quien disparó.
+    gt_shoot(mut h, 1, 2, 1.1)
+    gt_run(mut h, 100.0)
+    let n = gt_row(h, 2)
+    h.game.core.players.rows[n].hp = 1
+    gt_clear(mut h, 2)
+    gt_run(mut h, 5000.0)
+    assert h.game.core.players.rows[h.game.core.players.at(id) ?? 0].dead
+    assert gt_count(h, 2, { m => m is .Death { killer_name: "Ana", item: amon.protocol.ItemId.PISTOL_9MM, .. } }) == 1
+}
+
+test "mordida: la ropa la frena, sangra y, si se muere de eso, fue el animal" {
+    let h = gt_new()
+    let c = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let id = gt_id(h, c)
+    let wolf = Blame { name: "un lobo", item: 0, from_x: 0.0, from_z: 0.0 }
+    hurt_by_beast(mut h.game.core, id, 20.0, wolf)
+    assert gt_hp(h, c) == 80 && sv_body(h, c).bleed == 7.0
+    let i = gt_row(h, c)
+    h.game.core.players.rows[i].worn = [0, amon.protocol.ItemId.METAL_VEST, 0, 0]
+    hurt_by_beast(mut h.game.core, id, 20.0, wolf)
+    assert gt_hp(h, c) == 67
+    h.game.core.players.rows[i].hp = 1
+    gt_clear(mut h, c)
+    gt_run(mut h, 5000.0)
+    assert gt_count(h, c, { m => m is .Death { killer_name: "un lobo", item: 0, .. } }) == 1
+}
+
+test "frío y sed: avisa de qué se muere antes de morir, y reaparece entero" {
+    let h = gt_new()
+    let c = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let i = gt_row(h, c)
+    h.game.core.players.rows[i].body.thirst = 0.0
+    h.game.core.players.rows[i].hp = 2
+    gt_run(mut h, 9000.0)
+    assert h.game.core.players.rows[i].dead
+    let told: u8 = 0
+    for m in h.clients[c - 1].inbox {
+        if m is .Body { harm, .. } { told = harm }
+        if m is .Death { killer_id, killer_name, item, .. } { assert told == amon.game.Harm.THIRST && killer_id == 0 && killer_name == "" && item == 0 }
+    }
+    assert gt_count(h, c, { m => m is .Death { .. } }) == 1
+    // Muerto no gasta nada.
+    let spent = sv_body(h, c)
+    gt_run(mut h, 3000.0)
+    assert sv_body(h, c) == spent
+    assert sv_ask(mut h, c, .Respawn) == amon.protocol.ActionCode.OK
+    assert gt_hp(h, c) == 100 && sv_body(h, c).thirst > amon.game.START_NEED - 1.0 && sv_body(h, c).heat == 0.0
+}
+
+test "fuego, techo y agua: se notan donde está parado" {
+    let h = gt_new()
+    let c = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let i = gt_row(h, c)
+    let open = surroundings_of(mut h.game.core, i, 0.5)
+    assert open.fire == 0.0 && !open.roof && open.water == 0.0 && open.effort == 0.0
+    let s = gt_state(h, c)
+    let fire = gt_piece(mut h, amon.protocol.PieceKind.CAMPFIRE, s.x + 1.5, s.y, s.z, 100)
+    assert surroundings_of(mut h.game.core, i, 0.5).fire == 0.0
+    if h.game.core.pieces.at(fire) is .Some(j) { h.game.core.pieces.rows[j].items = .Some([amon.protocol.InventorySlot { item: amon.protocol.ItemId.WOOD, count: 50 }, amon.protocol.InventorySlot {}, amon.protocol.InventorySlot {}, amon.protocol.InventorySlot {}]) }
+    assert sv_ask(mut h, c, .Use { piece_id: fire, action: amon.protocol.UseAction.TOGGLE, code: "" }) == amon.protocol.ActionCode.OK
+    assert surroundings_of(mut h.game.core, i, 0.5).fire == 1.0
+    let _ = gt_piece(mut h, amon.protocol.PieceKind.FLOOR, s.x, s.y + 3.0, s.z, 100)
+    assert surroundings_of(mut h.game.core, i, 0.5).roof
+    let river = sv_water(h, true)
+    gt_place(mut h, c, river.0, river.1)
+    let wet = surroundings_of(mut h.game.core, i, 0.5)
+    assert !wet.roof && wet.fire == 0.0 && wet.height > 0.0
+    h.game.core.players.rows[i].state.in_water = true
+    assert surroundings_of(mut h.game.core, i, 0.5).water == 1.0
+}
+
+test "arbusto: al terminarlo da bayas y una papa, y se avisa cada cosa" {
+    let h = gt_new()
+    let c = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    h.game.core.random.fixed = Vec.filled(200, 0.3)
+    h.game.core.random.used = 0
+    let bush = gt_prop(h, amon.worldgen.PropKind.BUSH)
+    gt_place(mut h, c, bush.x, bush.z + 1.5)
+    gt_run(mut h, 1000.0)
+    gt_clear(mut h, c)
+    for _ in 0u32..2 {
+        gt_swing(mut h, c, 0.0, -0.5)
+        gt_run(mut h, 1200.0)
+    }
+    assert gt_has(h, c, amon.protocol.ItemId.BERRIES) == 2 && gt_has(h, c, amon.protocol.ItemId.POTATO) == 1
+    assert gt_count(h, c, { m => m is .Gathered { item: amon.protocol.ItemId.BERRIES, count: 2 } }) == 1
+}
+
+test "el estado del cuerpo se manda al cambiar, no todo el tiempo" {
+    let h = gt_new()
+    let c = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    gt_run(mut h, 2000.0)
+    gt_clear(mut h, c)
+    gt_run(mut h, 10000.0)
+    assert gt_count(h, c, { m => m is .Body { .. } }) <= 2
+}
+
+test "se va y vuelve: hambre, sed, herida y ropa son las mismas" {
+    let h = gt_new()
+    let c = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let i = gt_row(h, c)
+    let body = amon.game.BodyState { hunger: 33.5, thirst: 44.25, heat: -0.25, wet: 0.5, bleed: 12.0 }
+    h.game.core.players.rows[i].body = body
+    h.game.core.players.rows[i].worn = [amon.protocol.ItemId.WOOL_HAT, 0, 0, amon.protocol.ItemId.BOOTS]
+    let changes = h.game.changes()
+    assert changes.players[0].body == body && changes.players[0].worn == [amon.protocol.ItemId.WOOL_HAT, 0u8, 0, amon.protocol.ItemId.BOOTS]
+    h.game.handle(.Closed(c), h.now, mut h.out)
+    let _ = h.game.changes()
+    h.game.saved(true, mut h.out)
+    let again = gt_hello(mut h, "Ana", 1)
+    assert sv_body(h, again) == body && sv_seen(h, again, gt_id(h, again))[3] == amon.protocol.ItemId.BOOTS
+}

@@ -1,0 +1,429 @@
+/// El cuerpo: hambre, sed, temperatura, ropa mojada y sangrado (docs/DISENO.md §7). Reglas puras: el servidor las corre una
+/// vez por segundo con lo que rodea a cada jugador, y el cliente solo muestra lo que llega en `Body`.
+/// Los números para ajustar están todos acá arriba. Los grados son los que siente el cuerpo, no los de un termómetro.
+namespace amon.game
+
+pub const MAX_NEED: f64 = 250.0
+/// Con cuánto se entra y se reaparece: alcanza para más de 20 minutos corriendo por un lugar templado.
+pub const START_NEED: f64 = 200.0
+
+/// De lleno a vacío, quieto y cómodo: 75 minutos de hambre y 60 de sed.
+const HUNGER_PER_SEC: f64 = 250.0 / 4500.0
+const THIRST_PER_SEC: f64 = 250.0 / 3600.0
+/// Cuánto más se gasta corriendo, con todo el frío y con todo el calor.
+const HUNGER_EFFORT: f64 = 0.6
+const HUNGER_COLD: f64 = 0.8
+const THIRST_EFFORT: f64 = 0.9
+const THIRST_HEAT: f64 = 3.5
+/// Vida por segundo con la necesidad en cero.
+const STARVING: f64 = 0.12
+const PARCHED: f64 = 0.25
+
+/// Grados de cada bioma (templado, árido, tundra y nieve) en lo peor de la noche y en lo mejor del día.
+const NIGHT_AIR: [f64; 4] = [7.0, 9.0, -6.0, -20.0]
+const DAY_AIR: [f64; 4] = [17.0, 38.0, 6.0, -5.0]
+/// Hora de más calor. Doce horas después es la de más frío.
+const WARMEST: f64 = 0.58
+/// Desde esta altura, cada metro enfría.
+const HIGH_GROUND: f64 = 40.0
+const COLD_PER_METRE: f64 = 0.06
+/// Lo que quita estar empapado, y cuánto del abrigo se pierde.
+const SOAKED: f64 = 12.0
+const WET_CLOTHES: f64 = 0.5
+/// Hasta acá calientan la ropa y el fuego.
+const SNUG: f64 = 23.0
+/// Al lado del fuego.
+const FIRE: f64 = 30.0
+/// Bajo techo: corta el viento y da sombra.
+const ROOF_WARMTH: f64 = 4.0
+const ROOF_SHADE: f64 = 9.0
+
+/// Entre estos grados el cuerpo está cómodo; más allá, cuántos hacen falta para estar en lo peor.
+const COMFORT_LOW: f64 = 12.0
+const COMFORT_HIGH: f64 = 30.0
+const COLD_SPAN: f64 = 28.0
+const HOT_SPAN: f64 = 20.0
+/// Segundos: lo que tarda en enfriarse (o insolarse) y en reponerse.
+const STRAIN_SEC: f64 = 110.0
+const RELIEF_SEC: f64 = 35.0
+/// Desde acá lastima (`BodyState.heat` va de -1 a 1), y vida por segundo en lo peor.
+pub const HARM_HEAT: f64 = 0.5
+const EXPOSURE: f64 = 0.5
+/// Desde acá se avisa que falta abrigo o sombra.
+pub const WARN_HEAT: f64 = 0.2
+
+/// Lo que se moja o se seca por segundo.
+const RAIN_SOAK: f64 = 0.015
+const DRY_AIR: f64 = 1.0 / 240.0
+const DRY_FIRE: f64 = 1.0 / 40.0
+/// Hasta dónde se moja con el agua por las rodillas; con botas, la mitad.
+const WADING: f64 = 0.5
+
+/// Sangrado: qué parte del daño queda abierta, cuánta vida se va por segundo y el tope de lo que falta perder.
+const BLEED_SHARE: f64 = 0.35
+const BLEED_PER_SEC: f64 = 0.5
+const MAX_BLEED: f64 = 30.0
+const MIN_BLEED: f64 = 2.0
+
+/// Bien comido, con agua y cómodo, se cura solo: 100 de vida en unos 20 minutos.
+const MEND_NEED: f64 = 100.0
+const MEND_PER_SEC: f64 = 0.08
+
+pub struct Biome {}
+pub const Biome.TEMPERATE: u8 = 0
+pub const Biome.ARID: u8 = 1
+pub const Biome.TUNDRA: u8 = 2
+pub const Biome.SNOW: u8 = 3
+
+/// De qué se está perdiendo vida. Viaja en `Body.harm`.
+pub struct Harm {}
+pub const Harm.NONE: u8 = 0
+pub const Harm.COLD: u8 = 1
+pub const Harm.HEAT: u8 = 2
+pub const Harm.HUNGER: u8 = 3
+pub const Harm.THIRST: u8 = 4
+pub const Harm.BLEEDING: u8 = 5
+
+/// Por qué se siente así: bits de `Body.why`.
+pub struct Why {}
+pub const Why.NIGHT: u8 = 1
+pub const Why.HEIGHT: u8 = 2
+pub const Why.WET: u8 = 4
+/// El lugar es así: nieve o tundra, o el árido de día.
+pub const Why.LAND: u8 = 8
+/// Mucha ropa para este calor.
+pub const Why.BUNDLED: u8 = 16
+pub const Why.FIRE: u8 = 32
+pub const Why.ROOF: u8 = 64
+
+@derive(Copy, Eq)
+pub struct BodyState {
+    pub hunger: f64 = START_NEED
+    pub thirst: f64 = START_NEED
+    /// -1 helado, 0 cómodo, 1 insolado.
+    pub heat: f64 = 0.0
+    /// 0 seco, 1 empapado.
+    pub wet: f64 = 0.0
+    /// Vida que falta perder por la herida abierta.
+    pub bleed: f64 = 0.0
+    /// Fracción de vida que todavía no llega a un punto: positiva se pierde, negativa se gana.
+    pub debt: f64 = 0.0
+}
+
+/// Lo que rodea a un jugador en este segundo.
+@derive(Copy, Eq)
+pub struct Surroundings {
+    /// Cuánto de cada `Biome`; suman 1.
+    pub biomes: [f64; 4] = [1.0, 0.0, 0.0, 0.0]
+    pub day_time: f64 = 0.5
+    /// Metros sobre el mar.
+    pub height: f64 = 0.0
+    /// 0 a 1.
+    pub rain: f64 = 0.0
+    /// 0 en seco, 1 nadando; en el medio, con el agua por las piernas.
+    pub water: f64 = 0.0
+    /// 0 lejos, 1 al lado.
+    pub fire: f64 = 0.0
+    pub roof: bool = false
+    /// 0 quieto o caminando, 1 corriendo.
+    pub effort: f64 = 0.0
+}
+
+/// Lo que pasó en un segundo.
+@derive(Copy, Eq)
+pub struct BodyChange { pub lost: u32 = 0, pub healed: u32 = 0, pub harm: u8 = 0 }
+
+priv fn unit(v: f64) -> f64 { std.f64.max(0.0, std.f64.min(1.0, v)) }
+
+/// 0 en lo peor de la noche, 1 a la hora de más calor.
+pub fn sun_warmth(day_time: f64) -> f64 {
+    let s = 0.5 + 0.5 * ((day_time - WARMEST) * std.f64.TAU).cos()
+    s * s * (3.0 - 2.0 * s)
+}
+
+/// Lluvia (0 a 1) a esa hora: la misma que dibuja `amon.nature.weather_at`; una prueba de ese paquete las compara.
+pub fn rain_at(day_time: f64) -> f64 {
+    let t = day_time - day_time.floor()
+    let k = if t < 0.675 { (t - 0.652) / 0.023 } else { (0.698 - t) / 0.023 }
+    let s = unit(k)
+    0.65 * s * s * (3.0 - 2.0 * s)
+}
+
+/// Grados del aire, sin contar a quien está parado ahí.
+pub fn air_at(around: Surroundings) -> f64 {
+    let sun = sun_warmth(around.day_time)
+    let air: f64 = 0.0
+    for i in 0u64..4 { air += around.biomes[i] * (NIGHT_AIR[i] + (DAY_AIR[i] - NIGHT_AIR[i]) * sun) }
+    air - std.f64.max(0.0, around.height - HIGH_GROUND) * COLD_PER_METRE
+}
+
+/// Grados que siente el cuerpo.
+pub fn felt_at(around: Surroundings, wet: f64, worn: [u8; 4]) -> f64 {
+    let air = air_at(around)
+    let hot = unit((air - 22.0) / 10.0)
+    let warmth: f64 = 0.0
+    let shade: f64 = 0.0
+    for item in worn {
+        if garment_of(item) is .Some(g) {
+            warmth += g.warmth
+            shade += g.shade
+        }
+    }
+    let felt = air - SOAKED * wet
+    if around.roof { felt += ROOF_WARMTH * (1.0 - hot) - ROOF_SHADE * hot } else { felt -= shade * hot }
+    // La ropa y el fuego sacan el frío, no cocinan a nadie: calientan hasta estar bien. El abrigo de más pesa solo con calor.
+    let cover = warmth * (1.0 - WET_CLOTHES * wet)
+    let used = std.f64.min(cover, std.f64.max(0.0, SNUG - felt))
+    felt += used + (cover - used) * hot
+    std.f64.max(felt, std.f64.min(SNUG, felt + FIRE * around.fire))
+}
+
+/// A dónde va la temperatura del cuerpo si se queda ahí, de -1 a 1.
+pub fn strain_of(felt: f64) -> f64 {
+    if felt < COMFORT_LOW { return 0.0 - unit((COMFORT_LOW - felt) / COLD_SPAN) }
+    unit((felt - COMFORT_HIGH) / HOT_SPAN)
+}
+
+/// Bits de `Why` para explicarlo en pantalla.
+pub fn why_of(b: BodyState, around: Surroundings, worn: [u8; 4]) -> u8 {
+    let out: u8 = 0
+    let sun = sun_warmth(around.day_time)
+    let land = air_at(Surroundings { day_time: WARMEST, height: 0.0, ..around })
+    if sun < 0.35 { out |= Why.NIGHT }
+    if (around.height - HIGH_GROUND) * COLD_PER_METRE > 3.0 { out |= Why.HEIGHT }
+    if b.wet > 0.25 { out |= Why.WET }
+    if land < COMFORT_LOW || (land > COMFORT_HIGH && sun >= 0.35) { out |= Why.LAND }
+    if strain_of(felt_at(around, b.wet, worn)) > strain_of(felt_at(around, b.wet, [0; 4])) { out |= Why.BUNDLED }
+    if around.fire > 0.0 { out |= Why.FIRE }
+    if around.roof { out |= Why.ROOF }
+    out
+}
+
+/// Cómo queda de mojado después de `seconds`.
+priv fn soak(wet: f64, around: Surroundings, worn: [u8; 4], seconds: f64) -> f64 {
+    if around.water >= 1.0 { return 1.0 }
+    let up: f64 = 0.0
+    if around.water > 0.0 {
+        let most = if worn[WearPlace.FEET] == amon.protocol.ItemId.BOOTS { WADING * 0.5 } else { WADING }
+        if wet < most { return std.f64.min(most, wet + 0.2 * seconds) }
+    }
+    if !around.roof {
+        // La nieve moja menos que la lluvia.
+        up = around.rain * RAIN_SOAK * (1.0 - 0.7 * around.biomes[Biome.SNOW])
+        // En el árido casi no llueve.
+        up *= 1.0 - around.biomes[Biome.ARID]
+    }
+    let sun = 1.0 + unit((air_at(around) - 20.0) / 10.0) * 2.0
+    let down = if up > 0.0 && around.fire == 0.0 { 0.0 } else { DRY_AIR * sun + DRY_FIRE * around.fire }
+    unit(wet + (up - down) * seconds)
+}
+
+/// Pasa `seconds` (el servidor llama con 1). No toca la vida: devuelve lo que hay que sacar o dar.
+pub fn step_body(mut b: BodyState, around: Surroundings, worn: [u8; 4], seconds: f64) -> BodyChange {
+    b.wet = soak(b.wet, around, worn, seconds)
+    let strain = strain_of(felt_at(around, b.wet, worn))
+    let worse = strain.abs() > b.heat.abs() && strain * b.heat >= 0.0
+    b.heat += (strain - b.heat) * (1.0 - (0.0 - seconds / (if worse { STRAIN_SEC } else { RELIEF_SEC })).exp())
+    let cold = std.f64.max(0.0, 0.0 - strain)
+    let hot = std.f64.max(0.0, strain)
+    b.hunger = std.f64.max(0.0, b.hunger - HUNGER_PER_SEC * (1.0 + HUNGER_EFFORT * around.effort + HUNGER_COLD * cold) * seconds)
+    b.thirst = std.f64.max(0.0, b.thirst - THIRST_PER_SEC * (1.0 + THIRST_EFFORT * around.effort + THIRST_HEAT * hot) * seconds)
+
+    let bled = std.f64.min(b.bleed, BLEED_PER_SEC * seconds)
+    b.bleed -= bled
+    let exposed = std.f64.max(0.0, b.heat.abs() - HARM_HEAT) / (1.0 - HARM_HEAT) * EXPOSURE * seconds
+    let losses = [
+        (Harm.BLEEDING, bled), (if b.heat < 0.0 { Harm.COLD } else { Harm.HEAT }, exposed),
+        (Harm.THIRST, if b.thirst == 0.0 { PARCHED * seconds } else { 0.0 }), (Harm.HUNGER, if b.hunger == 0.0 { STARVING * seconds } else { 0.0 }),
+    ]
+    let total: f64 = 0.0
+    let most: f64 = 0.0
+    let harm = Harm.NONE
+    for l in losses {
+        total += l.1
+        if l.1 > most {
+            most = l.1
+            harm = l.0
+        }
+    }
+    if total > 0.0 {
+        b.debt = std.f64.max(0.0, b.debt) + total
+        // El margen absorbe el error de sumar medios puntos.
+        let lost = (b.debt + 1e-9).floor()
+        b.debt -= lost
+        return BodyChange { lost: lost.to_u32(), harm }
+    }
+    if b.hunger < MEND_NEED || b.thirst < MEND_NEED || b.heat.abs() > WARN_HEAT { return BodyChange {} }
+    b.debt = std.f64.min(0.0, b.debt) - MEND_PER_SEC * seconds
+    let healed = (0.0 - b.debt + 1e-9).floor()
+    b.debt += healed
+    BodyChange { healed: healed.to_u32() }
+}
+
+/// Un arma con filo, punta o bala abre una herida; un golpe seco, no.
+pub fn opens_wound(item: u8) -> bool {
+    weapon_of(item).is_some() && item != amon.protocol.ItemId.ROCK && item != amon.protocol.ItemId.TORCH && item != amon.protocol.ItemId.HAMMER
+}
+
+/// La herida que deja un golpe que sacó `damage`. Devuelve si abrió una.
+pub fn wound(mut b: BodyState, item: u8, damage: u32) -> bool { opens_wound(item) && tear(mut b, damage) }
+
+/// Lo mismo sin arma: una mordida o un zarpazo.
+pub fn tear(mut b: BodyState, damage: u32) -> bool {
+    let open = damage.to_f64() * BLEED_SHARE
+    if open < MIN_BLEED { return false }
+    b.bleed = std.f64.min(MAX_BLEED, b.bleed + open)
+    true
+}
+
+/// Curarse cierra la herida.
+pub fn close_wound(mut b: BodyState) { b.bleed = 0.0 }
+
+// ───────────────────────────── comida y bebida ─────────────────────────────
+
+/// `gulps`: se toma de a tragos y el objeto queda (los que tiene van en `extra` de la casilla).
+@derive(Copy, Eq)
+pub struct FoodDef { pub hunger: f64 = 0.0, pub thirst: f64 = 0.0, pub heat: f64 = 0.0, pub use_ms: f64, pub gulps: bool = false }
+
+/// Tragos de una cantimplora llena.
+pub const CANTEEN_GULPS: u16 = 4
+/// Lo que da un trago con las manos.
+pub const HAND_GULP: f64 = 25.0
+/// Hasta dónde se llega al agua, y con cuánta diferencia de altura.
+pub const WATER_REACH: f64 = 1.8
+const WATER_DROP: f64 = 1.4
+
+pub fn food_of(item: u8) -> Option<FoodDef> {
+    match item {
+        amon.protocol.ItemId.CAN => .Some(FoodDef { hunger: 70.0, thirst: 15.0, use_ms: 2500.0 })
+        amon.protocol.ItemId.HOT_CAN => .Some(FoodDef { hunger: 110.0, thirst: 15.0, heat: 0.5, use_ms: 2500.0 })
+        amon.protocol.ItemId.BERRIES => .Some(FoodDef { hunger: 8.0, thirst: 6.0, use_ms: 600.0 })
+        amon.protocol.ItemId.POTATO => .Some(FoodDef { hunger: 15.0, use_ms: 1500.0 })
+        amon.protocol.ItemId.ROAST_POTATO => .Some(FoodDef { hunger: 60.0, heat: 0.25, use_ms: 1500.0 })
+        amon.protocol.ItemId.CANTEEN => .Some(FoodDef { thirst: 60.0, use_ms: 1200.0, gulps: true })
+        _ => .None
+    }
+}
+
+/// Lo que sale de dejarlo en la fogata.
+pub fn cooked(item: u8) -> u8 {
+    match item {
+        amon.protocol.ItemId.CAN => amon.protocol.ItemId.HOT_CAN
+        amon.protocol.ItemId.POTATO => amon.protocol.ItemId.ROAST_POTATO
+        _ => amon.protocol.ItemId.NONE
+    }
+}
+
+/// Cuánto tarda curarse, comer o tomar un trago. `.None` = no se usa así.
+pub fn use_ms_of(item: u8) -> Option<f64> {
+    if heal_of(item) is .Some(heal) { return .Some(heal.use_ms) }
+    if food_of(item) is .Some(food) { return .Some(food.use_ms) }
+    .None
+}
+
+/// ¿Le sirve ahora? Con el estómago lleno no se gasta comida; `hp` es la vida.
+pub fn can_use(b: BodyState, hp: u32, slot: amon.protocol.InventorySlot) -> bool {
+    if heal_of(slot.item).is_some() { return hp < MAX_HP || b.bleed > 0.0 }
+    let .Some(food) = food_of(slot.item) else { return false }
+    if food.gulps && slot.extra == 0 { return false }
+    // Lo que da agua de paso (una lata) no alcanza para comerla sin hambre.
+    if food.hunger > 0.0 { b.hunger <= MAX_NEED - 5.0 } else { b.thirst <= MAX_NEED - 5.0 }
+}
+
+pub fn eat(mut b: BodyState, food: FoodDef) {
+    b.hunger = std.f64.min(MAX_NEED, b.hunger + food.hunger)
+    b.thirst = std.f64.min(MAX_NEED, b.thirst + food.thirst)
+    // Algo caliente saca el frío, pero no acalora.
+    if b.heat < 0.0 { b.heat = std.f64.min(0.0, b.heat + food.heat) }
+}
+
+/// El agua que se alcanza desde ahí, mirando hacia `yaw`: `.Some(true)` = se toma; `.Some(false)` = es de mar.
+pub fn water_in_reach<W: amon.sim.CollisionWorld>(mut world: W, x: f64, y: f64, z: f64, yaw: f64) -> Option<bool> {
+    let (sin, cos) = yaw.sin_cos()
+    let salty = false
+    for step in 0u64..4 {
+        let away = step.to_f64() * WATER_REACH / 3.0
+        let .Some(level) = amon.sim.CollisionWorld.water(mut world, x - sin * away, z - cos * away) else { continue }
+        // Ni desde un puente ni por debajo del piso.
+        if y - level > WATER_DROP || level - y > 3.0 { continue }
+        // El mar está siempre en 0; un río, más arriba.
+        if level > 0.0 { return .Some(true) }
+        salty = true
+    }
+    if salty { .Some(false) } else { .None }
+}
+
+// ───────────────────────────── ropa ─────────────────────────────
+
+/// Lugares de la ropa: uno por parte del cuerpo.
+pub struct WearPlace {}
+pub const WearPlace.HEAD: u8 = 0
+pub const WearPlace.TORSO: u8 = 1
+pub const WearPlace.LEGS: u8 = 2
+pub const WearPlace.FEET: u8 = 3
+
+/// `warmth` en grados; `shade`, lo que alivia el sol; `guard`, qué parte de un golpe en esa zona no llega.
+@derive(Copy, Eq)
+pub struct GarmentDef { pub place: u8, pub warmth: f64, pub shade: f64 = 0.0, pub guard: f64 }
+
+pub fn garment_of(item: u8) -> Option<GarmentDef> {
+    match item {
+        amon.protocol.ItemId.WOOL_HAT => .Some(GarmentDef { place: WearPlace.HEAD, warmth: 5.0, guard: 0.05 })
+        amon.protocol.ItemId.STRAW_HAT => .Some(GarmentDef { place: WearPlace.HEAD, warmth: 0.0, shade: 7.0, guard: 0.0 })
+        amon.protocol.ItemId.COAT => .Some(GarmentDef { place: WearPlace.TORSO, warmth: 12.0, guard: 0.1 })
+        amon.protocol.ItemId.METAL_VEST => .Some(GarmentDef { place: WearPlace.TORSO, warmth: 2.0, guard: 0.35 })
+        amon.protocol.ItemId.PANTS => .Some(GarmentDef { place: WearPlace.LEGS, warmth: 6.0, guard: 0.1 })
+        amon.protocol.ItemId.BOOTS => .Some(GarmentDef { place: WearPlace.FEET, warmth: 4.0, guard: 0.05 })
+        _ => .None
+    }
+}
+
+/// Qué parte del daño en esa `HitZone` llega al cuerpo.
+pub fn guard_factor(worn: [u8; 4], zone: u8) -> f64 {
+    let through = 1.0
+    for item in worn {
+        let .Some(g) = garment_of(item) else { continue }
+        let covers = match g.place {
+            WearPlace.HEAD => amon.protocol.HitZone.HEAD
+            WearPlace.TORSO => amon.protocol.HitZone.TORSO
+            _ => amon.protocol.HitZone.LEGS
+        }
+        if covers == zone { through -= g.guard }
+    }
+    through
+}
+
+/// Lo que pide `Wear`: cambia lo que hay en un lugar de la ropa por lo de una casilla. `ANY_SLOT` = sacársela y dejarla
+/// donde entre. `false` si no va ahí, no hay lugar o no cambia nada.
+pub fn swap_garment(mut worn: [u8; 4], mut inv: Vec<amon.protocol.InventorySlot>, place: u8, slot: u8) -> bool {
+    if place >= 4 { return false }
+    let old = worn[place]
+    if slot == amon.protocol.ANY_SLOT {
+        if old == amon.protocol.ItemId.NONE || add_item(mut inv, old, 1, 0) == 0 { return false }
+        worn[place] = amon.protocol.ItemId.NONE
+        return true
+    }
+    if slot.to_u64() >= inv.len() { return false }
+    let put = inv[slot].item
+    if put == amon.protocol.ItemId.NONE && old == amon.protocol.ItemId.NONE { return false }
+    if put != amon.protocol.ItemId.NONE {
+        let .Some(g) = garment_of(put) else { return false }
+        if g.place != place { return false }
+    }
+    worn[place] = put
+    inv[slot] = if old == amon.protocol.ItemId.NONE { EMPTY } else { amon.protocol.InventorySlot { item: old, count: 1 } }
+    true
+}
+
+// ───────────────────────────── de dónde sale ─────────────────────────────
+
+/// Lo que da un arbusto al terminar de cortarlo, además de la tela: bayas casi siempre y, a veces, una papa abajo.
+/// `biomes` como en `Surroundings`: en la nieve no hay, y en el árido muy pocas.
+pub fn forage(mut random: Random, biomes: [f64; 4]) -> Vec<Cost> {
+    let plenty = biomes[Biome.TEMPERATE] + biomes[Biome.TUNDRA] * 0.7 + biomes[Biome.ARID] * 0.25
+    let out: Vec<Cost> = []
+    let berries = (random.next() * 5.0 * plenty + plenty).floor().to_u32()
+    if berries > 0 { out.push(Cost { item: amon.protocol.ItemId.BERRIES, count: berries }) }
+    if random.next() < 0.4 * plenty { out.push(Cost { item: amon.protocol.ItemId.POTATO, count: 1 + (random.next() * 2.0).floor().to_u32() }) }
+    out
+}

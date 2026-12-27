@@ -103,6 +103,31 @@ Todo esto existe solo en Blood; los números son de `protocol/enums.blood`.
 - **Quién decide:** la conducta es toda de `amon.fauna`, que recibe `Surroundings` (personas vivas, ruidos, fuegos, hora y viento) y contesta con `Event`. `server/game/life/animals.blood` resuelve daño, sonidos y avisos. Todo lo que hace ruido llama a `make_noise`; el bioma entra solo por `Land.biome`.
 - **Frente** −Z; velocidades naturales de cada ciclo en `entities/animals.blood`. Para probar: `animal <tipo> [cantidad] [jugador]` en la consola o el chat de administrador, y `blood/ui/demo/animales.ts`.
 
+## Supervivencia
+Las reglas están en `game/survival.blood` (puras, con todos los números para ajustar arriba de todo) y el servidor las corre una vez por segundo por jugador (`server/game/players/survival.blood`). El cliente solo muestra lo que llega.
+
+- **Necesidades:** hambre y sed de 0 a 250; se entra y se reaparece con 200. De lleno a vacío, quieto: 75 y 60 minutos. En cero sacan vida.
+- **Temperatura:** `air_at` (bioma, hora, altura) más ropa, fuego, techo y mojado da los grados que siente el cuerpo (la ropa y el fuego calientan hasta estar bien, nunca de más; el abrigo sobra solo con calor); fuera de 12–30 empieza a enfriarse o insolarse de a poco. `BodyState.heat` va de −1 a 1 y lastima desde 0,5. El bioma entra por un solo lugar: `amon.server.biomes_at`.
+- **Lluvia:** `amon.game.rain_at` es la de `amon.nature.weather_at`; una prueba del cliente las compara.
+- **Heridas:** si se muere desangrado, la muerte es de quien la abrió. Eso no se guarda: al volver de otra sesión la herida sigue, sin autor.
+- **Agua:** se toma la que está por encima de 0 (ríos); en 0 es mar. `water_in_reach` corre igual en los dos lados.
+- **Ropa:** cuatro lugares (`WearPlace`) fuera de las 30 casillas. `guard` baja el daño de su `HitZone`. Al morir va a la bolsa.
+- **Fogata:** cocina una unidad de cada pila (`cooked`) cada 8 s, junto con una madera que se quema.
+- **Cantimplora:** los tragos van en `extra`, como las balas de un arma.
+
+**Protocolo 6** (cada fase con mensajes suma uno a la versión y su renglón en `config/config_tests.blood`):
+
+| id | Mensaje | Campos |
+|---|---|---|
+| 32 | Drink | `slot: u8` (`ANY_SLOT` = con las manos; si no, llena la cantimplora de esa casilla). `TooFar` = no hay agua; `Water` = es de mar |
+| 33 | Wear | `place: u8`, `slot: u8` (cambia lo puesto por lo de la casilla; `ANY_SLOT` = sacárselo) |
+| 101 | Body | `heat: u8` (0–200, 100 cómodo), `wet: u8` (0–100), `bleed: u8`, `why: u8` (`Why`), `harm: u8` (`Harm`). Solo al propio, cuando cambia; antes de `Death` si no lo mató nadie |
+| 102 | Worn | `id: u32`, 4 × `ItemId`. A quien lo ve, al aparecer (si lleva algo) y al cambiar; al propio, al entrar |
+
+`ItemId` 60–71: lata, lata caliente, bayas, papa, papa asada, cantimplora, gorro de lana, sombrero de paja, campera, pechera de chapa, pantalón grueso y botas. **Toda tabla por `ItemId` mide `amon.game.ITEM_COUNT`** (los que vienen después van por `later_*`); los números reservados sin objeto son `vacant` y no los deja pasar `ItemId.known`.
+
+**Guardado:** tabla `bodies` (JSON con las necesidades y `worn`), aparte como la de los equipos. Una partida de antes abre con todos como recién llegados.
+
 ## Lo que queda en TypeScript, y por qué
 - `web/puente/`: WebGL2, WebSocket, mouse, audio, imágenes y DOM solo existen en JavaScript.
 - `desktop/` (Electron), `tools/assets/` (Blender) y `tools/e2e`, `tools/medir` (Playwright).

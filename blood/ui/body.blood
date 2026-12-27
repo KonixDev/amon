@@ -1,0 +1,161 @@
+/// El cuerpo en pantalla: qué falta, por qué y qué hacer. Solo aparece lo que molesta; cómodo y sano no se ve nada.
+namespace amon.ui
+
+/// Lo que llegó en `Body`. `heat`: -100 helado, 0 cómodo, 100 insolado; `wet`: 0 a 100.
+@derive(Copy, Eq)
+pub struct BodyView { pub heat: i32 = 0, pub wet: u32 = 0, pub bleed: u32 = 0, pub why: u8 = 0, pub harm: u8 = 0 }
+
+@derive(Copy, Eq)
+pub enum NeedKind { Bleeding, Cold, Heat, Thirst, Hunger, Wet }
+
+/// Un renglón del aviso. `bad` = está sacando vida.
+@derive(Eq)
+pub struct Need { pub kind: NeedKind, pub bad: bool, pub name: str, pub help: str }
+
+/// Desde acá se avisa (un quinto de la barra).
+const LOW_NEED: u32 = 50
+const WARN_BODY: i32 = 20
+const HARM_BODY: i32 = 50
+const WET_BODY: u32 = 25
+/// Más renglones que esto no se leen jugando.
+const MOST_NEEDS: u64 = 3
+
+priv fn has(why: u8, bit: u8) -> bool { why & bit != 0 }
+
+/// Qué hacer con el frío: primero lo que más pesa.
+priv fn cold_help(b: BodyView, worn: [u8; 4]) -> str {
+    if has(b.why, amon.game.Why.FIRE) { return BodyText.COLD_BY_FIRE }
+    if has(b.why, amon.game.Why.WET) { return BodyText.COLD_WET }
+    let bare = worn[amon.game.WearPlace.TORSO] == amon.protocol.ItemId.NONE || worn[amon.game.WearPlace.LEGS] == amon.protocol.ItemId.NONE
+    if has(b.why, amon.game.Why.LAND) { return if bare { BodyText.COLD_LAND } else { BodyText.COLD_LAND_DRESSED } }
+    if has(b.why, amon.game.Why.HEIGHT) { return BodyText.COLD_HEIGHT }
+    if has(b.why, amon.game.Why.NIGHT) { return BodyText.COLD_NIGHT }
+    BodyText.COLD
+}
+
+/// De lo más urgente a lo menos.
+pub fn needs_of(s: UiState) -> Vec<Need> {
+    let out: Vec<Need> = []
+    let b = s.body
+    if b.bleed > 0 { out.push(Need { kind: .Bleeding, bad: true, name: BodyText.BLEEDING, help: BodyText.BLEEDING_HELP }) }
+    if b.heat <= 0 - WARN_BODY {
+        let bad = b.heat <= 0 - HARM_BODY
+        out.push(Need { kind: .Cold, bad, name: if bad { BodyText.FREEZING } else { BodyText.CHILLY }, help: cold_help(b, s.worn) })
+    } else if b.heat >= WARN_BODY {
+        let bad = b.heat >= HARM_BODY
+        out.push(Need { kind: .Heat, bad, name: if bad { BodyText.BURNING } else { BodyText.HOT }, help: if has(b.why, amon.game.Why.BUNDLED) { BodyText.HOT_BUNDLED } else { BodyText.HOT_HELP } })
+    }
+    if s.thirst <= LOW_NEED { out.push(Need { kind: .Thirst, bad: s.thirst == 0, name: if s.thirst == 0 { BodyText.PARCHED } else { BodyText.THIRSTY }, help: BodyText.THIRST_HELP }) }
+    if s.hunger <= LOW_NEED { out.push(Need { kind: .Hunger, bad: s.hunger == 0, name: if s.hunger == 0 { BodyText.STARVING } else { BodyText.HUNGRY }, help: BodyText.HUNGER_HELP }) }
+    if b.wet >= WET_BODY && b.heat > 0 - WARN_BODY && b.heat < WARN_BODY { out.push(Need { kind: .Wet, bad: false, name: BodyText.WET, help: BodyText.WET_HELP }) }
+    out.truncate(std.num.min(out.len(), MOST_NEEDS))
+    out
+}
+
+priv fn need_class(kind: NeedKind) -> str {
+    match kind {
+        .Bleeding => "need bleeding"
+        .Cold => "need cold"
+        .Heat => "need heat"
+        .Thirst => "need thirst"
+        .Hunger => "need hunger"
+        .Wet => "need wet"
+    }
+}
+
+priv fn draw_needs(mut d: Dom, s: UiState) {
+    let needs = needs_of(s)
+    if needs.is_empty() { return }
+    d.open_key("div", "needs", 13)
+    d.attr("role", "status")
+    for n in needs {
+        d.open_key("p", if n.bad { "${need_class(n.kind)} bad" } else { need_class(n.kind) }, need_key(n.kind))
+        d.leaf("strong", "", n.name)
+        d.leaf("span", "", n.help)
+        d.close()
+    }
+    d.close()
+}
+
+priv fn need_key(kind: NeedKind) -> u32 {
+    match kind { .Bleeding => 1, .Cold => 2, .Heat => 3, .Thirst => 4, .Hunger => 5, .Wet => 6 }
+}
+
+/// Los bordes se escarchan o se ponen ámbar de a poco, antes de que duela.
+priv fn draw_weathering(mut d: Dom, b: BodyView) {
+    let strength = (b.heat.to_f64().abs() - WARN_BODY.to_f64()) / 60.0
+    if strength <= 0.0 { return }
+    let cold = b.heat < 0
+    d.open_key("div", if cold { "frost" } else { "swelter" }, if cold { 14 } else { 15 })
+    d.style("opacity", number_text(strength.min(1.0)))
+    d.close()
+}
+
+// ───────────────────────────── ropa en el inventario ─────────────────────────────
+
+/// `Spot.side` de la ropa puesta; `index` es el `WearPlace`. No viaja por red.
+pub const WORN_SIDE: u8 = 2
+
+/// El pedido para soltar `from` en `to` cuando uno de los dos es un lugar de la ropa. `.None` = ahí no va.
+pub fn plan_wear(s: UiState, from: Spot, to: Spot) -> Option<UiCommand> {
+    let (place, slot) = if to.side == WORN_SIDE && from.side == amon.protocol.Side.OWN { (to.index, from.index) }
+        else if from.side == WORN_SIDE && to.side == amon.protocol.Side.OWN { (from.index, to.index) }
+        else { return .None }
+    let worn = s.worn
+    let inventory = s.inventory.clone()
+    if !amon.game.swap_garment(mut worn, mut inventory, place, slot) { return .None }
+    .Some(.Wear { place, slot })
+}
+
+/// Vestirse con lo que hay en una casilla, en el lugar que le toca.
+pub fn plan_dress(s: UiState, slot: u8) -> Option<UiCommand> {
+    let item = (s.inventory.get_cloned(slot.to_u64()) ?? amon.protocol.InventorySlot {}).item
+    let .Some(g) = amon.game.garment_of(item) else { return .None }
+    .Some(.Wear { place: g.place, slot })
+}
+
+/// De 0 a 4: cuánto abriga y cuánto protege lo puesto.
+pub fn outfit_marks(worn: [u8; 4]) -> (u32, u32) {
+    let warmth: f64 = 0.0
+    let guard: f64 = 0.0
+    for item in worn {
+        if amon.game.garment_of(item) is .Some(g) {
+            warmth += g.warmth
+            guard += g.guard
+        }
+    }
+    (((warmth / 27.0) * 4.0 + 0.5).floor().min(4.0).to_u32(), ((guard / 0.55) * 4.0 + 0.5).floor().min(4.0).to_u32())
+}
+
+priv fn draw_marks(mut d: Dom, name: str, marks: u32) {
+    d.open("p", "marks")
+    d.leaf("span", "", name)
+    for i in 0u32..4 { d.leaf("i", if i < marks { "on" } else { "" }, "") }
+    d.close()
+}
+
+/// Los cuatro lugares de la ropa y, al lado, cuánto abrigan y protegen.
+priv fn draw_outfit(mut d: Dom, s: UiState, held: Held) {
+    d.leaf("h3", "", BodyText.OUTFIT)
+    d.open("div", "outfit")
+    for place in 0u8..4 {
+        let spot = Spot { side: WORN_SIDE, index: place }
+        let item = s.worn[place]
+        let class = "slot"
+        if held.drag is .Some(drag) && drag.spot == spot { class.push(" taken") }
+        if held.over is .Some(over) && over == spot { class.push(if held.problem.is_some() { " deny" } else { " over" }) }
+        d.open("div", class)
+        d.attr("data-wear", "$place")
+        d.attr("title", if item == amon.protocol.ItemId.NONE { BodyText.place(place) } else { item_name(item) })
+        d.spot(spot.number())
+        d.on(On.GRAB, act(Act.SLOT, spot.number()))
+        if item == amon.protocol.ItemId.NONE { d.leaf("small", "", BodyText.place(place)) } else { item_icon(mut d, item) }
+        d.close()
+    }
+    d.open("div", "outfit-marks")
+    let (warmth, guard) = outfit_marks(s.worn)
+    draw_marks(mut d, BodyText.WARMTH, warmth)
+    draw_marks(mut d, BodyText.GUARD, guard)
+    d.close()
+    d.close()
+}

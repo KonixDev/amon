@@ -12,6 +12,7 @@ priv fn sample() -> Changes {
     let ana = SavedPlayer {
         id: 7, identity: "ab".replace("ab", "0123456789abcdef0123456789abcdef"), name: "Ana \"la\" ñandú", x: 1.5, y: -0.1, z: 1.0 / 3.0, yaw: 3.0, hp: 42, dead: false, selected: 3,
         inventory: inventory(30, 29, slot(amon.protocol.ItemId.WOOD, 777, 0)), blueprints: [],
+        body: amon.game.BodyState { hunger: 12.5, thirst: 0.0, heat: -0.75, wet: 1.0 / 3.0, bleed: 4.5 }, worn: [amon.protocol.ItemId.STRAW_HAT, 0, amon.protocol.ItemId.PANTS, 0],
     }
     let beto = SavedPlayer { id: 4294967295, identity: "ffffffffffffffff", dead: true, hp: 0, inventory: inventory(30, 0, slot(amon.protocol.ItemId.WOOD, 1, 5)), ..ana.clone() }
     let wall = SavedPiece {
@@ -165,10 +166,43 @@ test "una partida más nueva no se abre, y otra generación del mundo devuelve �
         errdefer Store.close(move again)
         let back = again.load()?
         assert back.resources.is_empty() && back.pieces.len() == 2 && back.bags.len() == 1
-        let _ = again.db[0].exec("PRAGMA user_version = 3")?
+        let _ = again.db[0].exec("PRAGMA user_version = ${MIGRATIONS.len() + 1}")?
         Store.close(move again)
         assert open_error(tmp.path(), 7, 2048).contains("más nueva")
     }
+}
+
+test "una partida de antes de la supervivencia abre con todo y cada uno como recién llegado" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("amon")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        {
+            let db = bsqlite.Database.open_rw(std.path.join(tmp.path(), "world.sqlite"))?
+            errdefer bsqlite.Database.close(move db)
+            for i in 0u64..2 { let _ = db.exec(MIGRATIONS[i])? }
+            let _ = db.exec("PRAGMA user_version = 2")?
+            let _ = db.exec("INSERT INTO players VALUES (7, 'abc', 'Ana', 1.5, 2, 3, 0.5, 42, 0, 3, '[[29,9,777,0]]', '[]')")?
+            let _ = db.exec("INSERT INTO pieces VALUES (9, 32, 1, 1, 2, 3, 0, 99, 7, 0, 0, '[[2,10,10,0]]', '{}')")?
+            for m in [("seed", 7.0f64), ("size", 2048.0), ("nextId", 11.0)] { set_meta(mut db, m.0, m.1)? }
+            set_meta(mut db, "worldgen", amon.config.WORLDGEN_VERSION.to_f64())?
+            bsqlite.Database.close(move db)
+        }
+        let s = Store.open(tmp.path(), 7, 2048)?
+        errdefer Store.close(move s)
+        let back = s.load()?
+        assert back.players.len() == 1 && back.pieces.len() == 1 && back.players[0].hp == 42 && back.players[0].inventory[29].count == 777
+        assert back.players[0].body == amon.game.BodyState {} && back.players[0].worn == [0u8; 4]
+        // Y vuelve a guardar con lo nuevo.
+        s.save(Changes { world: SavedWorld { next_id: 11, world_ms: 1.0, day_time: 0.5 }, players: sample().players })?
+        assert s.load()?.players.len() == 2
+        Store.close(move s)
+    }
+}
+
+test "el cuerpo guardado: lo que está fuera de rango o en otro lugar se ignora" {
+    let (body, worn) = unpack_body("{\"hunger\":-5,\"thirst\":9999,\"heat\":2,\"wet\":0.5,\"bleed\":1e9,\"worn\":[68,68,300,71,71]}")?
+    assert body == amon.game.BodyState { wet: 0.5 } && worn == [0u8, amon.protocol.ItemId.COAT, 0, amon.protocol.ItemId.BOOTS]
+    assert (try unpack_body("no")) is .Err(_)
 }
 
 test "lo que no se conoce o no entra se pierde sin romper nada" {

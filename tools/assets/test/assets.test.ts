@@ -4,9 +4,10 @@ import { join } from 'node:path'
 import { ItemId } from '@amon/shared/protocol'
 import sharp from 'sharp'
 import { CREDITS, creditsMarkdown, matches } from '../src/credits.ts'
+import { GARMENTS } from '../src/clothes.ts'
 import { BLOOD_ICONS, ICON_SIZE, MAX_ICONS_BYTES, RENDERED_ICONS, SHEET_NAMES } from '../src/icons.ts'
 import { gltfIO } from '../src/glb.ts'
-import { isLook, looksOf } from '../src/items.ts'
+import { FOOD, isLook, looksOf } from '../src/items.ts'
 import { MAX_FILE_BYTES, MAX_TOTAL_BYTES, MODELS } from '../src/limits.ts'
 import { MANIFEST_PATH, type Manifest, buildManifest, imageSize, listAssets } from '../src/manifest.ts'
 import { ASSETS_DIR } from '../src/paths.ts'
@@ -88,6 +89,8 @@ test('cada objeto del juego tiene su ícono', () => {
   const blood = ['green_card', 'blue_card', 'red_card', 'fuse', 'assault_rifle', 'iodine'].map((name) => `icons/${name}.webp`)
   const icons = Object.keys(ItemId).filter((name) => name !== 'None').map((name) =>
     `icons/${special[name] ?? name.replace(/(?<=[a-z])(?=[A-Z\d])/g, '_').toLowerCase()}.webp`).concat(blood, BLOOD_ICONS.map((name) => `icons/${name}.webp`))
+  // Los de la etapa 3 existen solo en Blood (`blood/ui/icons.blood`).
+  icons.push(...[...FOOD, ...GARMENTS].map((name) => `icons/${name}.webp`))
   expect(files.filter((path) => path.startsWith('icons/'))).toEqual(icons.sort())
 })
 
@@ -145,6 +148,19 @@ describe('objetos armados por código', () => {
   test('lo armado por código pesa menos de 25 MB', () => {
     expect(items.reduce((sum, [path]) => sum + (manifest.models[path]?.bytes ?? 0), 0)).toBeLessThan(25 * 1024 * 1024)
   })
+})
+
+test('ropa: cada prenda con sus dos niveles, sobre el esqueleto del jugador', async () => {
+  const io = await gltfIO()
+  const [clothes, player] = await Promise.all(['clothes', 'player'].map((name) => io.read(join(ASSETS_DIR, `models/player/${name}.glb`))))
+  const bones = new Set(player?.getRoot().listNodes().map((node) => node.getName()))
+  const nodes = clothes?.getRoot().listNodes().filter((node) => node.getMesh()) ?? []
+  expect(nodes.map((node) => node.getName()).sort()).toEqual(GARMENTS.flatMap((name) => [`${name}_0`, `${name}_1`]).sort())
+  for (const node of nodes) {
+    const triangles = node.getMesh()?.listPrimitives().reduce((sum, p) => sum + (p.getIndices()?.getCount() ?? 0) / 3, 0) ?? 0
+    expect(triangles).toBeLessThanOrEqual(node.getName().endsWith('_0') ? 7000 : 1000)
+    expect(node.getSkin()?.listJoints().filter((joint) => !bones.has(joint.getName()))).toEqual([])
+  }
 })
 
 describe('modelos', () => {

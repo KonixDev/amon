@@ -1,0 +1,102 @@
+/// La ropa que se ponen los demás (`assets/models/player/clothes.glb`, de `tools/assets/blender/clothes.py`). Va sobre el cuerpo
+/// con sus mismos huesos: al llegar el archivo se le cambia la numeración por la del jugador, y desde ahí lo mueve la misma
+/// animación. Se pide la primera vez que alguien se viste.
+namespace amon.entities
+
+const CLOTHES_FILE: str = "models/player/clothes.glb"
+/// Cada prenda es un nodo por nivel: `coat_0` de cerca, `coat_1` de lejos.
+priv const NEAR_CUT: f64 = 14.0
+
+pub fn garment_name(item: u8) -> str {
+    match item {
+        amon.protocol.ItemId.WOOL_HAT => "wool_hat"
+        amon.protocol.ItemId.STRAW_HAT => "straw_hat"
+        amon.protocol.ItemId.COAT => "coat"
+        amon.protocol.ItemId.METAL_VEST => "metal_vest"
+        amon.protocol.ItemId.PANTS => "pants"
+        amon.protocol.ItemId.BOOTS => "boots"
+        _ => ""
+    }
+}
+
+@derive(Copy)
+priv struct Cloth { item: u8, level: u64, mesh: u32, material: u32, skin: u64 }
+
+pub struct Wardrobe {
+    file: Option<u32> = .None
+    done: bool = false
+    cloths: Vec<Cloth> = []
+}
+
+/// El mismo esqueleto con los huesos numerados como en `body`. `.None` = le falta alguno.
+pub fn fit_skin(clothes: amon.gfx.Model, skin: u64, body: amon.gfx.Model) -> Option<amon.gfx.Skin> {
+    let joints: Vec<u64> = []
+    for j in clothes.skins[skin].joints {
+        let .Some(node) = body.node(clothes.nodes[j].name) else { return .None }
+        joints.push(node)
+    }
+    .Some(amon.gfx.Skin { joints, inverse: clothes.skins[skin].inverse.clone() })
+}
+
+priv fn anyone_dressed(players: Vec<Player>) -> bool {
+    for p in players { if p.worn != [0u8; 4] { return true } }
+    false
+}
+
+priv fn wears(worn: [u8; 4], item: u8) -> bool { worn[0] == item || worn[1] == item || worn[2] == item || worn[3] == item }
+
+/// Pide el archivo cuando hace falta y lo arma cuando llega.
+pub fn Wardrobe.step(mut w: Wardrobe, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, mut rig: Rig, players: Vec<Player>) needs { amon.web.Gl } {
+    if w.done || rig.parts.len() == 0 { return }
+    let file = w.file ?? {
+        if !anyone_dressed(players) { return }
+        let asked = a.model(CLOTHES_FILE, amon.gfx.ModelOptions { keep: true })
+        w.file = .Some(asked)
+        asked
+    }
+    if !a.done(file) { return }
+    w.done = true
+    if a.stage(file) != .Ready { return }
+    let loaded = a.take(file)
+    let materials: Vec<u32> = []
+    for m in loaded.materials { materials.push(r.material(cloth_look(m))) }
+    let skins: Vec<Option<u64>> = []
+    for k in 0..loaded.model.skins.len() {
+        if fit_skin(loaded.model, k, rig.loaded.model) is .Some(skin) {
+            rig.loaded.model.skins.push(skin.clone())
+            skins.push(.Some(rig.loaded.model.skins.len() - 1))
+        } else { skins.push(.None) }
+    }
+    for item in 0u8..amon.game.ITEM_COUNT.to_u8() {
+        let name = garment_name(item)
+        if name == "" { continue }
+        for level in 0u64..2 {
+            let .Some(node) = loaded.model.node("${name}_$level") else { continue }
+            let .Some(mesh) = loaded.model.nodes[node].mesh else { continue }
+            let .Some(own) = loaded.model.nodes[node].skin else { continue }
+            let .Some(skin) = skins[own] else { continue }
+            for k in 0..loaded.model.meshes[mesh].primitives.len() {
+                let material = loaded.model.meshes[mesh].primitives[k].material ?? 0
+                if material >= materials.len() { continue }
+                w.cloths.push(Cloth { item, level, mesh: loaded.meshes[mesh][k], material: materials[material], skin })
+            }
+        }
+    }
+}
+
+/// Lo que lleva puesto. Los huesos se mandan una vez por esqueleto.
+pub fn Wardrobe.draw(w: Wardrobe, mut r: amon.gfx.Renderer, rig: Rig, p: Player, place: amon.gfx.Mat4, far: f64, seen: bool) needs { amon.web.Gl } {
+    if w.cloths.is_empty() || p.worn == [0u8; 4] { return }
+    let level: u64 = if far < NEAR_CUT { 0 } else { 1 }
+    let bones: i32 = -1
+    let posed: u64 = 0
+    for c in w.cloths {
+        if c.level != level || !wears(p.worn, c.item) { continue }
+        if bones < 0 || posed != c.skin {
+            bones = r.bones(p.figure, rig.loaded.model, c.skin)
+            posed = c.skin
+            if bones < 0 { return }
+        }
+        r.push(amon.gfx.Draw { mesh: c.mesh, material: c.material, matrix: place, bones, visible: seen, cast: amon.gfx.CAST_ALL, cull: false })
+    }
+}

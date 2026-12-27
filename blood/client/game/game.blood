@@ -31,6 +31,8 @@ pub struct Remote {
     pub pose: amon.entities.PlayerView = amon.entities.PlayerView { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, flags: 0, item: 0 }
     pub seen: bool = false
     pub walked: f64 = 0.0
+    /// Lo que lleva puesto, por `amon.game.WearPlace`.
+    pub worn: [u8; 4] = [0; 4]
 }
 @derive(Copy, Eq)
 pub struct GroundBag { pub id: u32, pub at: amon.protocol.Vec3 }
@@ -199,6 +201,9 @@ pub fn Game.welcome(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
     g.ui.claim = amon.ui.ClaimInfo {}
     // El servidor vuelve a contar el equipo entero, o nada si no hay.
     g.ui.team = amon.ui.TeamState { me: player_id }
+    g.ui.body = amon.ui.BodyView {}
+    g.ui.worn = [0; 4]
+    g.ui.water = .None
     g.fuses.clear()
     g.rooms = Rooms {}
     g.ui.radiation = amon.ui.RadiationInfo {}
@@ -431,7 +436,15 @@ pub fn Game.interact(mut g: Game, now: f64) {
         let _ = g.conn.send(.Interact { entity_id: id })
         return
     }
-    if g.ui.can_invite && g.looked is .Some(id) { let _ = g.conn.send(.TeamInvite { player_id: id, name: "" }) }
+    if g.ui.can_invite && g.looked is .Some(id) {
+        let _ = g.conn.send(.TeamInvite { player_id: id, name: "" })
+        return
+    }
+    if g.ui.water.is_none() { return }
+    // Con la cantimplora en la mano y lugar adentro, se llena; si no, se toma con las manos.
+    let held = amon.game.slot_at(g.ui.inventory, g.fire.slot)
+    let fills = held.item == amon.protocol.ItemId.CANTEEN && held.extra < amon.game.CANTEEN_GULPS
+    let _ = g.conn.send(.Drink { slot: if fills { g.fire.slot } else { amon.protocol.ANY_SLOT } })
 }
 
 /// Abre la pantalla del código de una cerradura.
@@ -566,16 +579,36 @@ pub fn Game.use_held(mut g: Game, now: f64, clicked: bool) {
         let _ = g.conn.send(.Repair { piece_id: target.id })
         return
     }
-    if amon.game.heal_of(item) is .Some(heal) {
-        if !clicked || g.ui.busy.is_some() || !g.conn.send(.UseItem { slot: g.fire.slot }) { return }
+    if amon.game.garment_of(item).is_some() {
+        if clicked && amon.ui.plan_dress(g.ui, g.fire.slot) is .Some(.Wear { place, slot }) { let _ = g.conn.send(.Wear { place, slot }) }
+        return
+    }
+    if amon.game.use_ms_of(item) is .Some(ms) {
+        if !clicked || g.ui.busy.is_some() { return }
+        if g.no_need_for(item) is .Some(why) {
+            g.sounds.play(Sound.EMPTY, .None, 1.0)
+            g.show_notice(amon.protocol.ActionCode.INVALID, why.clone(), now, 2000.0)
+            return
+        }
+        if !g.conn.send(.UseItem { slot: g.fire.slot }) { return }
         let key = next_key(mut g)
-        g.ui.busy = .Some(amon.ui.Busy { key, ms: heal.use_ms, item })
-        g.busy_until = now + heal.use_ms
-        for e in mut g.entities { e.reload(heal.use_ms / 1000.0) }
+        g.ui.busy = .Some(amon.ui.Busy { key, ms, item })
+        g.busy_until = now + ms
+        for e in mut g.entities { e.reload(ms / 1000.0) }
         return
     }
     let .Some(weapon) = amon.game.weapon_of(item) else { return }
     if weapon.ranged { g.shoot(weapon, now, clicked) } else { g.swing(now) }
+}
+
+/// Por qué no sirve comer o tomar eso ahora, con lo mismo que va a mirar el servidor.
+priv fn Game.no_need_for(g: Game, item: u8) -> Option<str> {
+    let .Some(food) = amon.game.food_of(item) else { return .None }
+    let held = amon.game.slot_at(g.ui.inventory, g.fire.slot)
+    let b = amon.game.BodyState { hunger: g.ui.hunger.to_f64(), thirst: g.ui.thirst.to_f64() }
+    if amon.game.can_use(b, g.ui.hp, held) { return .None }
+    if food.gulps && held.extra == 0 { return .Some(amon.ui.BodyText.EMPTY_CANTEEN) }
+    .Some(if food.hunger > 0.0 { amon.ui.BodyText.NOT_HUNGRY } else { amon.ui.BodyText.NOT_THIRSTY })
 }
 
 pub fn Game.swing(mut g: Game, now: f64) {
@@ -733,6 +766,8 @@ pub fn Game.update_target(mut g: Game, eye: Aim, now: f64) {
     g.looked = if taps || g.ui.can_take { .None } else { g.looked_stranger(eye) }
     g.ui.can_invite = g.looked.is_some()
     g.ui.body_near = g.body_near()
+    let feet = g.predictor.state
+    g.ui.water = if taps || g.ui.can_take || g.ui.can_invite { .None } else { amon.game.water_in_reach(mut g.scene.world, feet.x, feet.y, feet.z, eye.yaw) }
     let hammered: Option<amon.protocol.BuildPiece> = .None
     if g.fire.item == amon.protocol.ItemId.HAMMER && looked_piece(mut g.scene.world, eye, amon.game.BUILD_RANGE, mut g.scratch) is .Some(piece) {
         if amon.game.piece_def(piece.piece).group != .World { hammered = .Some(piece) }
@@ -878,7 +913,10 @@ pub fn Game.draw_remotes(mut g: Game, now: f64, dt: f64) {
                 g.sounds.play(Sound.STEP, .Some(amon.protocol.Vec3 { x: pose.x, y: pose.y, z: pose.z }), volume)
             }
         }
-        for e in mut g.entities { e.set_player(id, pose) }
+        for e in mut g.entities {
+            e.set_player(id, pose)
+            e.set_worn(id, g.remotes[i].worn)
+        }
         if pose.flags & amon.protocol.PlayerFlag.DEAD != 0 {
             let patch = ground_patch(mut g.scene.world, pose.x, pose.z)
             for e in mut g.entities { e.set_slope(id, patch) }

@@ -3,11 +3,12 @@ import { basename, join } from 'node:path'
 import { chromium } from 'playwright'
 import sharp from 'sharp'
 import { rawDir, runBlender } from './blender.ts'
+import { buildClothes } from './clothes.ts'
 import { buildIconModels, iconModelPath } from './items.ts'
 import { ASSETS_DIR, TOOL_DIR, ensureDir } from './paths.ts'
 
 export const ICON_SIZE = 128
-export const MAX_ICONS_BYTES = 420 * 1024
+export const MAX_ICONS_BYTES = 540 * 1024
 /** La lámina, de izquierda a derecha y de arriba abajo. `null`: ese dibujo no se usa. */
 export const SHEET_ICONS = [
   'stone_hatchet', 'pickaxe', null, 'bow',
@@ -30,6 +31,8 @@ export const RENDERED_ICONS = [
   'small_box', 'large_box', 'sleeping_bag', 'tool_cupboard', 'code_lock', 'campfire', 'furnace',
   'workbench_1', 'workbench_2', 'workbench_3', 'lantern', 'homemade_bomb', 'explosive_charge',
   'green_card', 'blue_card', 'red_card', 'fuse', 'assault_rifle', 'iodine',
+  // Supervivencia (etapa 3): solo existen en Blood.
+  'can', 'hot_can', 'berries', 'potato', 'roast_potato', 'canteen', 'wool_hat', 'straw_hat', 'coat', 'metal_vest', 'pants', 'boots',
 ] as const
 
 /** Los íconos que se llaman distinto que su modelo. */
@@ -175,7 +178,7 @@ export const drawIcons = (names: readonly (typeof RENDERED_ICONS)[number][]): Pr
   })
 
 async function fromModels(): Promise<void> {
-  await buildIconModels()
+  await Promise.all([buildIconModels(), buildClothes()])
   await drawIcons(RENDERED_ICONS)
 }
 

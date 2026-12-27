@@ -1,16 +1,18 @@
 /// Lo que un jugador hace con sus cosas: curarse, juntar bolsas, reaparecer. Espejo de `server/src/game/actions.ts`.
 namespace amon.server
 
+/// Curarse, comer o tomar un trago: empieza ahora y hace efecto al terminar.
 pub fn use_item(mut g: Core, player: u32, slot: u8) -> u8 {
     let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
-    let item = amon.game.slot_at(g.players.rows[i].inventory, slot).item
-    let .Some(heal) = amon.game.heal_of(item) else { return amon.protocol.ActionCode.INVALID }
+    let held = amon.game.slot_at(g.players.rows[i].inventory, slot)
+    let .Some(ms) = amon.game.use_ms_of(held.item) else { return amon.protocol.ActionCode.INVALID }
     // El yodo es para la radiación, no para la vida.
-    let needless = if item == amon.protocol.ItemId.IODINE { g.players.rows[i].dose <= 0.0 } else { g.players.rows[i].hp >= amon.game.MAX_HP }
-    if needless { return amon.protocol.ActionCode.INVALID }
+    let needed = if held.item == amon.protocol.ItemId.IODINE { g.players.rows[i].dose > 0.0 } else { amon.game.can_use(g.players.rows[i].body, g.players.rows[i].hp, held) }
+    if !needed { return amon.protocol.ActionCode.INVALID }
     if g.players.rows[i].heal_at.is_some() { return amon.protocol.ActionCode.TOO_FAST }
-    g.players.rows[i].heal_item = item
-    g.players.rows[i].heal_at = .Some(g.time + heal.use_ms)
+    g.players.rows[i].heal_item = held.item
+    g.players.rows[i].heal_slot = slot
+    g.players.rows[i].heal_at = .Some(g.time + ms)
     amon.protocol.ActionCode.OK
 }
 
@@ -21,11 +23,32 @@ pub fn finish_healing(mut g: Core, player: u32) {
     if g.time < until { return }
     g.players.rows[i].heal_at = .None
     let item = g.players.rows[i].heal_item
+    let slot = g.players.rows[i].heal_slot
+    let held = amon.game.slot_at(g.players.rows[i].inventory, slot)
+    if amon.game.food_of(item) is .Some(food) {
+        if food.gulps {
+            // La movió mientras tomaba: ese trago no fue.
+            if held.item != item || held.extra == 0 { return }
+            amon.game.set_loaded(mut g.players.rows[i].inventory, slot, held.extra - 1)
+        } else if !spend(mut g.players.rows[i].inventory, item, slot) { return }
+        amon.game.eat(mut g.players.rows[i].body, food)
+        g.notify(player, Notice.INVENTORY)
+        return
+    }
     let .Some(heal) = amon.game.heal_of(item) else { return }
-    if !amon.game.take_item(mut g.players.rows[i].inventory, item, 1) { return }
+    if !spend(mut g.players.rows[i].inventory, item, slot) { return }
     g.players.rows[i].hp = std.num.min(amon.game.MAX_HP, g.players.rows[i].hp + heal.hp)
-    if item == amon.protocol.ItemId.IODINE { take_iodine(mut g, i) }
+    if item == amon.protocol.ItemId.IODINE { take_iodine(mut g, i) } else {
+        amon.game.close_wound(mut g.players.rows[i].body)
+        g.players.rows[i].wounded_by = .None
+    }
     g.notify(player, Notice.INVENTORY)
+}
+
+/// Una unidad: de la casilla que se usó o, si la movió, de donde haya.
+priv fn spend(mut inventory: Vec<amon.protocol.InventorySlot>, item: u8, slot: u8) -> bool {
+    if amon.game.slot_at(inventory, slot).item == item { return amon.game.take_from_slot(mut inventory, slot, 1) }
+    amon.game.take_item(mut inventory, item, 1)
 }
 
 /// Junta de la bolsa todo lo que entre.
@@ -85,6 +108,9 @@ pub fn revive_at(mut g: Core, player: u32, x: f64, y: f64, z: f64, yaw: f64) {
     g.players.rows[i].buttons = 0
     g.players.rows[i].dead = false
     g.players.rows[i].hp = amon.game.MAX_HP
+    g.players.rows[i].body = amon.game.BodyState {}
+    g.players.rows[i].harm = 0
+    g.players.rows[i].wounded_by = .None
     g.players.rows[i].heal_at = .None
     g.players.rows[i].dose = 0.0
     g.players.rows[i].burn = 0.0

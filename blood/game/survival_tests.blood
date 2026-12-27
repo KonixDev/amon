@@ -1,0 +1,329 @@
+/// Supervivencia: cada tasa por separado, cómo se combinan, y una hora entera en cada bioma.
+namespace amon.game
+
+priv const NAKED: [u8; 4] = [0, 0, 0, 0]
+priv const DRESSED: [u8; 4] = [amon.protocol.ItemId.WOOL_HAT, amon.protocol.ItemId.COAT, amon.protocol.ItemId.PANTS, amon.protocol.ItemId.BOOTS]
+priv const NOON: f64 = 0.55
+priv const MIDNIGHT: f64 = 0.08
+
+priv fn at_biome(biome: u8, day_time: f64) -> Surroundings {
+    let biomes: [f64; 4] = [0.0; 4]
+    biomes[biome] = 1.0
+    Surroundings { biomes, day_time }
+}
+priv fn near(a: f64, b: f64, by: f64) -> bool { (a - b).abs() <= by }
+
+/// Lo que quedó después de pasar un rato con todo igual.
+priv struct Stay { b: BodyState, hp: u32 = 100, died_at: f64 = 0.0, harm: u8 = 0 }
+priv fn stay(from: BodyState, around: Surroundings, worn: [u8; 4], seconds: u32) -> Stay {
+    let s = Stay { b: from }
+    for i in 0..seconds {
+        let c = step_body(mut s.b, around, worn, 1.0)
+        assert s.b.heat >= -1.0 && s.b.heat <= 1.0 && s.b.wet >= 0.0 && s.b.wet <= 1.0
+        if c.lost > 0 { s.harm = c.harm }
+        s.hp = std.num.min(100, s.hp - std.num.min(s.hp, c.lost) + c.healed)
+        if s.hp == 0 {
+            s.died_at = (i + 1).to_f64()
+            break
+        }
+    }
+    s
+}
+priv const FULL: BodyState = BodyState { hunger: 250.0, thirst: 250.0 }
+
+test "hambre y sed: 75 y 60 minutos quieto; correr, el frío y el calor gastan más" {
+    let mild = at_biome(Biome.TEMPERATE, NOON)
+    let quiet = stay(FULL, mild, NAKED, 1800)
+    assert near(quiet.b.hunger, 250.0 - 100.0, 0.5) && near(quiet.b.thirst, 250.0 - 125.0, 0.5) && quiet.hp == 100
+    let running = stay(FULL, Surroundings { effort: 1.0, ..mild }, NAKED, 900)
+    assert near(running.b.hunger, 250.0 - 50.0 * 1.6, 0.5) && near(running.b.thirst, 250.0 - 62.5 * 1.9, 0.5)
+    // El árido de día pide más del doble de agua, sin tocar el hambre; el frío, al revés.
+    let desert = stay(FULL, at_biome(Biome.ARID, NOON), NAKED, 900)
+    assert 250.0 - desert.b.thirst > 62.5 * 2.2 && near(desert.b.hunger, 200.0, 0.5)
+    let cold = stay(FULL, at_biome(Biome.TUNDRA, MIDNIGHT), DRESSED, 900)
+    let colder = stay(FULL, at_biome(Biome.TUNDRA, MIDNIGHT), NAKED, 120)
+    assert cold.b.hunger >= 199.0 && (250.0 - colder.b.hunger) > 120.0 * 250.0 / 4500.0 * 1.4 && near(colder.b.thirst, 250.0 - 120.0 * 250.0 / 3600.0, 0.5)
+}
+
+test "sin agua se muere antes que sin comida, y se dice de qué" {
+    let mild = at_biome(Biome.TEMPERATE, NOON)
+    let dry = stay(BodyState { hunger: 200.0, thirst: 0.0 }, mild, NAKED, 3600)
+    assert near(dry.died_at, 400.0, 2.0) && dry.harm == Harm.THIRST
+    let empty = stay(BodyState { hunger: 0.0, thirst: 250.0 }, mild, NAKED, 3600)
+    assert near(empty.died_at, 834.0, 2.0) && empty.harm == Harm.HUNGER
+    let both = stay(BodyState { hunger: 0.0, thirst: 0.0 }, mild, NAKED, 3600)
+    assert both.died_at < dry.died_at && both.harm == Harm.THIRST
+}
+
+test "la hora: el mediodía entibia, la madrugada enfría y no hay saltos" {
+    assert sun_warmth(0.58) == 1.0 && sun_warmth(0.08) < 1e-9
+    let before = sun_warmth(0.0)
+    for i in 1u64..=1000 {
+        let now = sun_warmth(i.to_f64() / 1000.0)
+        assert (now - before).abs() < 0.006
+        before = now
+    }
+    assert near(before, sun_warmth(0.0), 1e-9)
+}
+
+test "nieve de noche: sin nada mata en pocos minutos; con la ropa, con fuego o las dos cosas, no" {
+    let night = at_biome(Biome.SNOW, MIDNIGHT)
+    let naked = stay(BodyState {}, night, NAKED, 3600)
+    assert naked.died_at > 180.0 && naked.died_at < 480.0 && naked.harm == Harm.COLD
+    assert stay(BodyState {}, night, DRESSED, 1800).hp == 100
+    assert stay(BodyState {}, Surroundings { fire: 1.0, ..night }, NAKED, 1800).hp == 100
+    // Media ropa da tiempo, no la noche.
+    let half = stay(BodyState {}, night, [0, amon.protocol.ItemId.COAT, 0, 0], 3600)
+    assert half.died_at > naked.died_at + 240.0 && half.harm == Harm.COLD
+    // Empapado, la ropa rinde la mitad.
+    let soaked = stay(BodyState { wet: 1.0 }, Surroundings { water: 1.0, ..night }, DRESSED, 3600)
+    assert soaked.died_at > 0.0 && soaked.died_at < 1200.0
+}
+
+test "en templado nadie se muere por abrigarse ni por el fuego, a ninguna hora, y en la nieve sirven las dos cosas juntas" {
+    for i in 0u32..12 {
+        for worn in [NAKED, DRESSED, [amon.protocol.ItemId.STRAW_HAT, amon.protocol.ItemId.METAL_VEST, amon.protocol.ItemId.PANTS, 0]] {
+            for fire in [0.0f64, 0.4, 1.0] {
+                for roof in [false, true] {
+                    for biome in [Biome.TEMPERATE, Biome.TUNDRA] {
+                        let around = Surroundings { fire, roof, ..at_biome(biome, i.to_f64() / 12.0) }
+                        let s = stay(FULL, around, worn, 1800)
+                        assert s.b.heat <= WARN_HEAT
+                        if biome == Biome.TEMPERATE { assert s.hp == 100 && s.b.heat >= 0.0 - WARN_HEAT }
+                    }
+                }
+            }
+        }
+    }
+    let night = Surroundings { fire: 1.0, roof: true, ..at_biome(Biome.SNOW, MIDNIGHT) }
+    let warm = stay(BodyState { heat: -0.9, wet: 1.0 }, night, DRESSED, 1800)
+    assert warm.hp >= 97 && warm.b.heat.abs() < 0.01 && warm.b.wet == 0.0
+    // En el árido un fuego no agrega calor al que ya hay.
+    let noon = at_biome(Biome.ARID, WARMEST)
+    assert felt_at(Surroundings { fire: 1.0, ..noon }, 0.0, NAKED) == felt_at(noon, 0.0, NAKED)
+}
+
+test "tundra: de noche hace falta abrigo; de día se aguanta" {
+    let naked = stay(BodyState {}, at_biome(Biome.TUNDRA, MIDNIGHT), NAKED, 3600)
+    assert naked.died_at > 480.0 && naked.harm == Harm.COLD
+    assert stay(BodyState {}, at_biome(Biome.TUNDRA, MIDNIGHT), [0, amon.protocol.ItemId.COAT, amon.protocol.ItemId.PANTS, 0], 1800).hp == 100
+    assert stay(BodyState {}, at_biome(Biome.TUNDRA, NOON), NAKED, 1800).hp == 100
+}
+
+test "árido: de día da sed y con campera insola; el sombrero, la sombra y el agua alivian" {
+    let noon = at_biome(Biome.ARID, WARMEST)
+    let naked = stay(FULL, noon, NAKED, 1200)
+    assert naked.hp == 100 && naked.b.heat > WARN_HEAT
+    let wrapped = stay(FULL, noon, DRESSED, 1200)
+    assert wrapped.hp < 100 && wrapped.harm == Harm.HEAT
+    let hat: [u8; 4] = [amon.protocol.ItemId.STRAW_HAT, 0, 0, 0]
+    assert stay(FULL, noon, hat, 600).b.thirst > stay(FULL, noon, NAKED, 600).b.thirst + 40.0
+    assert felt_at(Surroundings { roof: true, ..noon }, 0.0, NAKED) < COMFORT_HIGH
+    assert felt_at(noon, 1.0, NAKED) < COMFORT_HIGH
+    // De noche refresca, pero no mata.
+    assert stay(FULL, at_biome(Biome.ARID, MIDNIGHT), NAKED, 1800).hp == 100
+}
+
+test "altura, techo y lo que hay cerca suman o restan grados, y se explica por qué" {
+    let base = at_biome(Biome.TEMPERATE, NOON)
+    assert near(air_at(base) - air_at(Surroundings { height: 140.0, ..base }), 6.0, 1e-9) && air_at(base) == air_at(Surroundings { height: 30.0, ..base })
+    let night = at_biome(Biome.SNOW, MIDNIGHT)
+    assert near(felt_at(Surroundings { roof: true, ..night }, 0.0, NAKED) - felt_at(night, 0.0, NAKED), ROOF_WARMTH, 1e-9)
+    assert felt_at(night, 0.0, DRESSED) == felt_at(night, 0.0, NAKED) + 27.0
+    let dry = BodyState {}
+    assert why_of(dry, base, NAKED) == 0
+    assert why_of(dry, night, NAKED) == Why.NIGHT | Why.LAND
+    assert why_of(BodyState { wet: 0.5 }, Surroundings { height: 120.0, fire: 0.5, roof: true, ..base }, NAKED) == Why.WET | Why.HEIGHT | Why.FIRE | Why.ROOF
+    assert why_of(dry, at_biome(Biome.ARID, WARMEST), DRESSED) == Why.LAND | Why.BUNDLED
+    assert why_of(dry, at_biome(Biome.ARID, MIDNIGHT), NAKED) == Why.NIGHT
+    // En el borde de dos biomas, la mezcla queda en el medio.
+    let edge = Surroundings { biomes: [0.5, 0.0, 0.0, 0.5], day_time: MIDNIGHT }
+    assert near(air_at(edge), (air_at(at_biome(Biome.TEMPERATE, MIDNIGHT)) + air_at(night)) / 2.0, 1e-9)
+}
+
+test "mojarse: nadar empapa, vadear a medias, la lluvia de a poco; el fuego seca seis veces más rápido" {
+    let mild = at_biome(Biome.TEMPERATE, NOON)
+    assert stay(FULL, Surroundings { water: 1.0, ..mild }, NAKED, 1).b.wet == 1.0
+    assert near(stay(FULL, Surroundings { water: 0.4, ..mild }, NAKED, 60).b.wet, WADING, 0.01)
+    assert stay(FULL, Surroundings { water: 0.4, ..mild }, DRESSED, 60).b.wet <= WADING * 0.5 + 0.01
+    let rain = Surroundings { rain: 0.65, ..mild }
+    assert stay(FULL, rain, NAKED, 60).b.wet > 0.5 && stay(FULL, Surroundings { roof: true, ..rain }, NAKED, 60).b.wet == 0.0
+    let soaked = BodyState { wet: 1.0, ..FULL }
+    assert near(stay(soaked, mild, NAKED, 120).b.wet, 0.5, 0.02)
+    assert stay(soaked, Surroundings { fire: 1.0, ..mild }, NAKED, 40).b.wet == 0.0
+    assert near(rain_at(0.675), 0.65, 1e-9) && rain_at(0.64) == 0.0 && rain_at(0.71) == 0.0 && rain_at(3.675) > 0.64
+}
+
+test "herida: una bala abre, una piedra no; se pierde de a medio punto y la venda la corta" {
+    let b = FULL
+    assert !wound(mut b, amon.protocol.ItemId.ROCK, 40) && !wound(mut b, amon.protocol.ItemId.MACHETE, 4) && b.bleed == 0.0
+    assert wound(mut b, amon.protocol.ItemId.PISTOL_9MM, 40)
+    assert near(b.bleed, 14.0, 1e-9)
+    let mild = at_biome(Biome.TEMPERATE, NOON)
+    let half = stay(b, mild, NAKED, 10)
+    assert half.hp == 95 && half.harm == Harm.BLEEDING && near(half.b.bleed, 9.0, 1e-9)
+    close_wound(mut half.b)
+    assert stay(half.b, mild, NAKED, 5).hp == 100
+    let whole = stay(b, mild, NAKED, 28)
+    assert whole.hp == 86 && whole.b.bleed == 0.0
+    for _ in 0u32..20 { assert wound(mut b, amon.protocol.ItemId.BOLT_RIFLE, 80) }
+    assert b.bleed == MAX_BLEED
+}
+
+test "bien comido y cómodo se cura solo; con hambre, sed, frío o herido, no" {
+    let mild = at_biome(Biome.TEMPERATE, NOON)
+    let healed: u32 = 0
+    let b = FULL
+    for _ in 0u32..100 { healed += step_body(mut b, mild, NAKED, 1.0).healed }
+    assert healed == 8
+    for poor in [BodyState { hunger: 90.0, ..FULL }, BodyState { thirst: 90.0, ..FULL }, BodyState { heat: -0.6, ..FULL }] {
+        let p = poor
+        assert step_body(mut p, mild, NAKED, 13.0).healed == 0
+    }
+}
+
+test "comer y beber: llena hasta el tope, lo caliente saca el frío y lleno no se gasta" {
+    let b = BodyState { hunger: 200.0, thirst: 240.0, heat: -0.4 }
+    if food_of(amon.protocol.ItemId.HOT_CAN) is .Some(f) { eat(mut b, f) } else { assert false }
+    assert b.hunger == 250.0 && b.thirst == 250.0 && b.heat == 0.0
+    let slot = amon.protocol.InventorySlot { item: amon.protocol.ItemId.CAN, count: 1 }
+    assert !can_use(b, 100, slot) && can_use(BodyState {}, 100, slot)
+    let canteen = amon.protocol.InventorySlot { item: amon.protocol.ItemId.CANTEEN, count: 1 }
+    assert !can_use(BodyState {}, 100, canteen) && can_use(BodyState {}, 100, amon.protocol.InventorySlot { extra: 1, ..canteen })
+    let bandage = amon.protocol.InventorySlot { item: amon.protocol.ItemId.BANDAGE, count: 1 }
+    assert !can_use(b, 100, bandage) && can_use(b, 99, bandage) && can_use(BodyState { bleed: 1.0 }, 100, bandage)
+    for d in ITEMS {
+        assert food_of(d.id).is_some() == (d.category == .Food) && garment_of(d.id).is_some() == (d.category == .Clothing)
+        assert use_ms_of(d.id).is_some() == (d.category == .Food || d.category == .Medical)
+        if cooked(d.id) != 0 {
+            let raw = food_of(d.id) ?? FoodDef { use_ms: 0.0 }
+            let done = food_of(cooked(d.id)) ?? FoodDef { use_ms: 0.0 }
+            assert done.hunger > raw.hunger * 1.5 && done.heat > 0.0
+        }
+    }
+}
+
+test "ropa: cada una en su lugar, cambia por lo que había y nunca se pierde ni se duplica" {
+    let inv = create_inventory(30)
+    add_item(mut inv, amon.protocol.ItemId.COAT, 1, 0)
+    add_item(mut inv, amon.protocol.ItemId.METAL_VEST, 1, 0)
+    add_item(mut inv, amon.protocol.ItemId.WOOD, 10, 0)
+    let worn = NAKED
+    assert !swap_garment(mut worn, mut inv, WearPlace.HEAD, 0) && !swap_garment(mut worn, mut inv, WearPlace.TORSO, 2)
+    assert !swap_garment(mut worn, mut inv, WearPlace.TORSO, 9) && !swap_garment(mut worn, mut inv, 4, 0) && !swap_garment(mut worn, mut inv, 1, 40)
+    assert worn == NAKED
+    assert swap_garment(mut worn, mut inv, WearPlace.TORSO, 0) && worn[1] == amon.protocol.ItemId.COAT && inv[0].item == 0
+    assert swap_garment(mut worn, mut inv, WearPlace.TORSO, 1) && worn[1] == amon.protocol.ItemId.METAL_VEST && inv[1].item == amon.protocol.ItemId.COAT
+    assert swap_garment(mut worn, mut inv, WearPlace.TORSO, amon.protocol.ANY_SLOT) && worn == NAKED && count_item(inv, amon.protocol.ItemId.METAL_VEST) == 1
+    assert !swap_garment(mut worn, mut inv, WearPlace.TORSO, amon.protocol.ANY_SLOT)
+    // Sin lugar, queda puesta.
+    let full = create_inventory(30)
+    add_item(mut full, amon.protocol.ItemId.ROCK, 30, 0)
+    worn = DRESSED
+    assert !swap_garment(mut worn, mut full, WearPlace.HEAD, amon.protocol.ANY_SLOT) && worn == DRESSED
+}
+
+test "la ropa frena parte del golpe en su zona y nada en las demás" {
+    let vest: [u8; 4] = [0, amon.protocol.ItemId.METAL_VEST, 0, 0]
+    assert near(guard_factor(vest, amon.protocol.HitZone.TORSO), 0.65, 1e-9) && guard_factor(vest, amon.protocol.HitZone.HEAD) == 1.0 && guard_factor(vest, amon.protocol.HitZone.LEGS) == 1.0
+    assert near(guard_factor(DRESSED, amon.protocol.HitZone.LEGS), 0.85, 1e-9)
+    assert guard_factor(NAKED, amon.protocol.HitZone.TORSO) == 1.0
+}
+
+test "fogata: cocina una unidad cada 8 s mientras quema, y si no entra lo cocido no se apaga" {
+    let fire = create_inventory(4)
+    add_item(mut fire, amon.protocol.ItemId.WOOD, 100, 0)
+    add_item(mut fire, amon.protocol.ItemId.CAN, 2, 0)
+    let on = true
+    for i in 1u32..=40 { on = step_oven(amon.protocol.PieceKind.CAMPFIRE, mut fire, on, i.to_f64() * 1000.0) }
+    assert on && count_item(fire, amon.protocol.ItemId.HOT_CAN) == 2 && count_item(fire, amon.protocol.ItemId.CAN) == 0 && count_item(fire, amon.protocol.ItemId.WOOD) == 80
+    let packed: Vec<amon.protocol.InventorySlot> = [
+        amon.protocol.InventorySlot { item: amon.protocol.ItemId.WOOD, count: 100 }, amon.protocol.InventorySlot { item: amon.protocol.ItemId.POTATO, count: 5 },
+        amon.protocol.InventorySlot { item: amon.protocol.ItemId.CHARCOAL, count: 1 }, amon.protocol.InventorySlot { item: amon.protocol.ItemId.CAN, count: 5 },
+    ]
+    on = true
+    for i in 1u32..=20 { on = step_oven(amon.protocol.PieceKind.CAMPFIRE, mut packed, on, i.to_f64() * 1000.0) }
+    assert on && count_item(packed, amon.protocol.ItemId.POTATO) == 5 && count_item(packed, amon.protocol.ItemId.CAN) == 5
+    // El horno no cocina.
+    let oven = create_inventory(6)
+    add_item(mut oven, amon.protocol.ItemId.WOOD, 100, 0)
+    add_item(mut oven, amon.protocol.ItemId.POTATO, 1, 0)
+    for i in 1u32..=20 { let _ = step_oven(amon.protocol.PieceKind.FURNACE, mut oven, true, i.to_f64() * 1000.0) }
+    assert count_item(oven, amon.protocol.ItemId.POTATO) == 1
+}
+
+test "bayas y papas: en templado casi siempre, en el árido pocas y en la nieve ninguna; conservas en dos de cada tres cajas" {
+    let random = Random { state: 77 }
+    let found: [f64; 4] = [0.0; 4]
+    let roots: [f64; 4] = [0.0; 4]
+    for biome in 0u8..4 {
+        let around = at_biome(biome, NOON)
+        for _ in 0u32..4000 {
+            for c in forage(mut random, around.biomes) {
+                if c.item == amon.protocol.ItemId.BERRIES { found[biome] += c.count.to_f64() / 4000.0 } else { roots[biome] += c.count.to_f64() / 4000.0 }
+                assert c.count >= 1 && c.count <= 6
+            }
+        }
+    }
+    assert near(found[0], 3.0, 0.1) && found[2] > 1.2 && found[1] < 0.6 && found[3] == 0.0
+    assert near(roots[0], 0.6, 0.06) && roots[3] == 0.0
+    let boxes: f64 = 0.0
+    for _ in 0u32..4000 {
+        let crate = create_inventory(6)
+        add_rations(mut random, mut crate)
+        assert count_item(crate, amon.protocol.ItemId.CAN) <= 2
+        if !is_empty(crate) { boxes += 1.0 / 4000.0 }
+    }
+    assert near(boxes, 0.65, 0.03)
+}
+
+/// Un jugador que hace lo mínimo: come y toma cuando le falta (si `careful`), y descansa la mitad del tiempo.
+priv struct Hour { hp: u32 = 100, died_at: f64 = 0.0, harm: u8 = 0, meals: u32 = 0, gulps: u32 = 0, lowest: u32 = 100 }
+priv fn hour_in(biome: u8, start: f64, worn: [u8; 4], careful: bool) -> Hour {
+    let h = Hour {}
+    let b = BodyState {}
+    for i in 0u32..3600 {
+        // Un día del juego dura una hora.
+        let around = Surroundings { effort: if (i / 30) % 2 == 0 { 1.0 } else { 0.0 }, rain: rain_at(start + i.to_f64() / 3600.0), ..at_biome(biome, start + i.to_f64() / 3600.0) }
+        let c = step_body(mut b, around, worn, 1.0)
+        h.hp = std.num.min(100, h.hp - std.num.min(h.hp, c.lost) + c.healed)
+        h.lowest = std.num.min(h.lowest, h.hp)
+        if c.lost > 0 { h.harm = c.harm }
+        if h.hp == 0 {
+            h.died_at = i.to_f64() / 60.0
+            return h
+        }
+        if careful && b.hunger < 90.0 {
+            if food_of(amon.protocol.ItemId.CAN) is .Some(f) { eat(mut b, f) }
+            h.meals += 1
+        }
+        if careful && b.thirst < 90.0 {
+            if food_of(amon.protocol.ItemId.CANTEEN) is .Some(f) { eat(mut b, f) }
+            h.gulps += 1
+        }
+    }
+    h
+}
+
+test "una hora por bioma: el nuevo en templado pasa los 20 minutos sin hacer nada; los demás piden prepararse" {
+    // Sin comer, sin tomar y sin ropa, empiece a la hora que empiece.
+    for i in 0u32..24 {
+        let h = hour_in(Biome.TEMPERATE, i.to_f64() / 24.0, NAKED, false)
+        assert h.died_at == 0.0 || h.died_at > 30.0
+        assert h.died_at == 0.0 || h.harm == Harm.THIRST || h.harm == Harm.HUNGER
+    }
+    let calm = hour_in(Biome.TEMPERATE, 0.375, NAKED, true)
+    assert calm.hp == 100 && calm.lowest == 100 && calm.meals <= 3 && calm.gulps <= 5
+    let desert = hour_in(Biome.ARID, 0.375, [amon.protocol.ItemId.STRAW_HAT, 0, 0, 0], true)
+    let bare = hour_in(Biome.ARID, 0.375, NAKED, true)
+    assert desert.hp == 100 && desert.gulps >= calm.gulps && bare.gulps > desert.gulps + 1
+    assert hour_in(Biome.ARID, 0.375, NAKED, false).died_at < hour_in(Biome.TEMPERATE, 0.375, NAKED, false).died_at
+    let tundra = hour_in(Biome.TUNDRA, 0.375, DRESSED, true)
+    assert tundra.hp == 100 && tundra.lowest > 90
+    let night = hour_in(Biome.TUNDRA, 0.8, NAKED, true)
+    assert night.died_at > 5.0 && night.harm == Harm.COLD
+    let snow = hour_in(Biome.SNOW, 0.375, DRESSED, true)
+    assert snow.hp > 90 && snow.meals >= calm.meals
+    let frozen = hour_in(Biome.SNOW, 0.9, NAKED, true)
+    assert frozen.died_at < 8.0 && frozen.harm == Harm.COLD
+}

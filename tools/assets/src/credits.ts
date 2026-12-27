@@ -1,3 +1,4 @@
+import { CLOTHES, GARMENTS } from './clothes.ts'
 import { BLOOD_ICONS, RENDERED_ICONS, iconModel, SHEET_A_NAMES, SHEET_B_NAMES } from './icons.ts'
 import { itemSources } from './items.ts'
 import { MODELS } from './limits.ts'
@@ -186,7 +187,8 @@ export const CREDITS: readonly Credit[] = [
   scanned('models/weapons/rock_tool.glb', ['rock_07'], 'Reducido, escalado a la mano, color a paleta fría'),
   scanned('models/weapons/bow.glb', ['rough_wood', 'fabric_leather_02', 'hessian_230'], CODED),
   scanned('models/weapons/arrow.glb', ['rough_wood', 'fabric_leather_02', 'rock_face_03', 'rough_linen'], CODED),
-  ...Object.entries(MODELS).filter(([, spec]) => spec.script).map(([path]) =>
+  { pattern: 'models/weapons/berries.glb', origin: OWN, author: 'AMON', license: CC0, changes: 'Geometría hecha por código (tools/assets/blender/arms.py), en colores lisos; tres niveles, Meshopt' },
+  ...Object.entries(MODELS).filter(([path, spec]) => spec.script && !path.endsWith('/berries.glb')).map(([path]) =>
     scanned(path, itemSources(path.replace(/^.*\/|\.glb$/g, '')), 'Armado y unido por código en este repo (tools/assets/blender) con escaneos y texturas del origen, reducidos y recoloreados; tres niveles, WebP y Meshopt' + (path.endsWith('/large_box.glb') ? '; leyendas pintadas tapadas' : ''))),
   scanned('models/props/loot_bag.glb', ['hessian_230'], CODED),
   scanned(RAIL_STATION_MODEL, RAIL_STATION_SOURCES, 'Edificio, andén, vías, locomotora, vagones y plantas hechos por código en este repo (tools/assets/blender/sites/rail_station.py); objetos chicos del origen reducidos y decolorados, 512 px, WebP y Meshopt'),
@@ -226,6 +228,7 @@ export const CREDITS: readonly Credit[] = [
     license: CC0,
     changes: `Original hecho con IA (Meshy) y corregido en Blender por su autor. Acá: ${changes}reducido a tres niveles con color y relieve horneados, a escala real, largo del pelo pintado y ${name.endsWith('wolf') ? 13 : 11} clips (paso y carrera del original, los demás por código); WebP y Meshopt`,
   })),
+  scanned('models/player/clothes.glb', [...new Set(Object.values(CLOTHES).map((look) => look.source))], 'Prendas hechas por código sobre el cuerpo del jugador (tools/assets/blender/clothes.py); telas y chapa recoloreadas; dos niveles, WebP y Meshopt'),
   {
     pattern: 'models/player/rocketbox-MIT.txt',
     origin: 'https://github.com/microsoft/Microsoft-Rocketbox/blob/master/LICENSE.md',
@@ -260,7 +263,10 @@ export const CREDITS: readonly Credit[] = [
   scanned('icons/sulfur.webp', ['namaqualand_boulder_02'], DRAWN),
   scanned('icons/cloth.webp', ['hessian_230'], `${DRAWN}. Tela doblada hecha por código con la textura de la bolsa`),
   scanned('icons/pistol.webp', ['service_pistol'], DRAWN),
-  ...RENDERED_ICONS.filter((name) => !OLD_ICONS.includes(name)).map((name) => scanned(`icons/${name}.webp`, itemSources(iconModel(name)), DRAWN)),
+  ...GARMENTS.map((name) => scanned(`models/weapons/${name}.glb`, [...new Set(Object.values(CLOTHES).map((look) => look.source))], 'La prenda de `models/player/clothes.glb` en miniatura, para llevarla en la mano; WebP y Meshopt')),
+  ...GARMENTS.map((name) => scanned(`icons/${name}.webp`, [...new Set(Object.values(CLOTHES).map((look) => look.source))], DRAWN)),
+  { pattern: 'icons/berries.webp', origin: OWN, author: 'AMON', license: CC0, changes: DRAWN },
+  ...RENDERED_ICONS.filter((name) => !OLD_ICONS.includes(name) && name !== 'berries' && !(GARMENTS as readonly string[]).includes(name)).map((name) => scanned(`icons/${name}.webp`, itemSources(iconModel(name)), DRAWN)),
   ...BLOOD_ICONS.map((name): Credit => ({
     pattern: `icons/${name}.webp`, origin: OWN, author: 'AMON', license: CC0, changes: 'Modelado, pintado y dibujado por código en Blender (tools/assets/blender/animal_icons.py), 128 px, WebP',
   })),

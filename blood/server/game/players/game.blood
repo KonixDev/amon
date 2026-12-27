@@ -238,7 +238,7 @@ priv fn Game.enter(mut g: Game, conn: u32, identity: str, wanted: str) {
     g.core.players.rows[i].claim_state = 255
     g.core.players.rows[i].history.clear()
     g.core.players.rows[i].geiger = Geiger {}
-    g.core.players.rows[i].stale |= Notice.INVENTORY | Notice.BLUEPRINTS | Notice.CRAFT_QUEUE | Notice.BEDS | Notice.CLAIM
+    g.core.players.rows[i].stale |= Notice.INVENTORY | Notice.BLUEPRINTS | Notice.CRAFT_QUEUE | Notice.BEDS | Notice.CLAIM | Notice.BODY
     g.core.players.rows[i].conn = conn
     g.core.sessions.rows[s].player = id
     return_to_team(mut g.core, id)
@@ -250,6 +250,7 @@ priv fn Game.enter(mut g: Game, conn: u32, identity: str, wanted: str) {
         time: wire_time(g.core.time), day_time: g.day_time, day_length_sec: (g.config.day_length * 60.0 + 0.5).floor().to_u32(),
         server_name: js_slice(g.config.name, 64), pos: amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }, yaw: g.core.players.rows[i].yaw,
     })
+    g.core.out.send(conn, .Worn { id, items: g.core.players.rows[i].worn })
     g.core.appear(id, at.x, at.z)
     g.asked.greeted.push(conn)
     g.core.say(Texts.joined(name))
@@ -271,6 +272,8 @@ priv fn Game.recall_player(mut g: Game, identity: str, name: str) -> Player {
         player.dead = saved.dead
         player.learned = saved.blueprints.clone()
         player.dose = saved.dose
+        player.body = saved.body
+        player.worn = saved.worn
         return player
     }
     let id = g.core.new_id()
@@ -456,6 +459,8 @@ priv fn Game.act(mut g: Game, player: u32, message: amon.protocol.ClientMessage,
             g.core.close_container(player)
             ok
         }
+        .Drink { slot } => drink(mut g.core, player, slot)
+        .Wear { place, slot } => wear(mut g.core, player, place, slot)
         .DropItem { slot, count } => drop_item(mut g.core, player, slot, count.to_u32())
         _ => invalid
     }
@@ -524,6 +529,7 @@ priv fn Game.step_body(mut g: Game, player: u32, elapsed: f64) {
 }
 
 priv fn Game.every_second(mut g: Game) {
+    step_survival(mut g.core, g.day_time)
     regrow(mut g.core)
     refill_crates(mut g.core)
     renew_rooms(mut g.core)
@@ -577,7 +583,7 @@ priv fn Game.publish(mut g: Game, conn: u32, snapshot: bool, backlog: Vec<Backlo
     send_snapshot(mut g.core, s, i)
 }
 
-priv fn Game.send_notices(mut g: Game, conn: u32, player: u32, i: u64, stale: u8) {
+priv fn Game.send_notices(mut g: Game, conn: u32, player: u32, i: u64, stale: u16) {
     if (stale & Notice.INVENTORY) != 0 {
         g.core.out.send(conn, .Inventory { slots: g.core.players.rows[i].inventory.clone(), selected: g.core.players.rows[i].fire.slot })
     }
@@ -597,6 +603,11 @@ priv fn Game.send_notices(mut g: Game, conn: u32, player: u32, i: u64, stale: u8
     }
     if (stale & Notice.TEAM) != 0 { let m = team_message(g.core, player); g.core.out.send(conn, m) }
     if (stale & Notice.MARKS) != 0 { let m = team_marks_message(g.core, player); g.core.out.send(conn, m) }
+    if (stale & Notice.BODY) != 0 {
+        g.core.players.rows[i].body_sent = body_bytes(g.core.players.rows[i])
+        let m = body_message(g.core.players.rows[i])
+        g.core.out.send(conn, m)
+    }
     if (stale & Notice.CONTAINER) != 0 && container_message(g.core, player) is .Some(m) { g.core.out.send(conn, m) }
 }
 
@@ -623,7 +634,7 @@ priv fn saved_of(p: Player) -> (SavedPlayer, Vec<amon.game.Cost>) {
     }
     let saved = SavedPlayer {
         id: p.id, identity: p.identity.clone(), name: p.name.clone(), x: p.state.x, y: p.state.y, z: p.state.z, yaw: p.yaw, hp: p.hp, dead: p.dead,
-        selected: p.fire.slot, inventory: move inventory, blueprints: p.learned.clone(), dose: p.dose,
+        selected: p.fire.slot, inventory: move inventory, blueprints: p.learned.clone(), dose: p.dose, body: p.body, worn: p.worn,
     }
     (move saved, move rest)
 }
