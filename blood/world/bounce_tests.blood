@@ -1,0 +1,110 @@
+namespace amon.world
+
+test "las medidas de la textura son las de la grilla" {
+    assert amon.gfx.BOUNCE_WIDE.to_i64() == amon.bounce.WIDE && amon.gfx.BOUNCE_TALL.to_i64() == amon.bounce.TALL
+    let s = amon.bounce.Solver.new()
+    s.grid.clear(amon.bounce.Frame {})
+    s.grid.finish([])
+    let _ = s.turn()
+    let out = std.bytes.Bytes.new()
+    pack_bounce(s, mut out)
+    assert out.len() == amon.gfx.BOUNCE_BYTES.to_u64()
+    // Vacía: cielo entero en el alfa de la primera celda.
+    assert out.view_of()[6] == 0 && out.view_of()[7] == 0x3c
+}
+
+test "un pedido va y vuelve igual, y uno cortado o absurdo se rechaza" {
+    let q = BounceRequest { frame: amon.bounce.Frame { x: 1.5, y: -2.0, z: 3.25, yaw: 0.7 }, shift: [3i64, -1, 0] }
+    q.pieces = .Some([Screening { piece: amon.protocol.PieceKind.WALL, tier: 3, state: 0, x: 1.0, y: 2.0, z: 3.0, yaw: 0.5 }])
+    q.light = .Some(([amon.bounce.Glow { x: 1.0, y: 2.0, z: 3.0, red: 4.0, green: 5.0, blue: 6.0, reach: 7.0, size: 0.5, aim_z: -1.0 }], amon.bounce.Sun { red: 2.0 }))
+    let out = std.bytes.Bytes.new()
+    write_bounce(mut out, FIRST_BOUNCE + 7, q)
+    let .Some(head) = read_head(out.view_of()) else { assert false; return }
+    assert head.kind == MSG_BOUNCE && head.id == FIRST_BOUNCE + 7
+    let body: [u8] = out.view_of()[HEAD_BYTES..]
+    let .Some(back) = read_bounce(body) else { assert false; return }
+    assert back.frame == q.frame && back.shift == q.shift && !back.fresh && back.pieces == q.pieces
+    let .Some((lamps, sun)) = back.light else { assert false; return }
+    assert lamps.len() == 1 && lamps[0].reach == 7.0 && lamps[0].aim_z == -1.0 && sun.red == 2.0
+    for cut in [0u64, 20, 60, body.len() - 1] { assert read_bounce(body[..cut]).is_none() }
+}
+
+test "todas las piezas de una casa cuelgan de la misma grilla, y las de otra no" {
+    let yaw = 0.6
+    // Un cimiento, y una pared puesta en su borde: a metro y medio, girada un cuarto de vuelta.
+    let .Some(a) = anchor_of(amon.protocol.PieceKind.FOUNDATION, 100.0, 5.0, -40.0, yaw) else { assert false; return }
+    let (x, _, z) = amon.bounce.Frame { x: 100.0, y: 0.0, z: -40.0, yaw }.outside(1.5, 0.0, 0.0)
+    let .Some(wall) = anchor_of(amon.protocol.PieceKind.WALL, x, 5.0 + amon.game.FLOOR_HEIGHT, z, yaw + std.f64.PI / 2.0) else { assert false; return }
+    let .Some(roof) = anchor_of(amon.protocol.PieceKind.FLOOR, 100.0, 5.0 + amon.game.FLOOR_HEIGHT + 3.0, -40.0, yaw) else { assert false; return }
+    assert a.fits(wall) && a.fits(roof) && wall.fits(a)
+    let .Some(other) = anchor_of(amon.protocol.PieceKind.FOUNDATION, 109.4, 5.0, -40.0, yaw) else { assert false; return }
+    assert !a.fits(other)
+    assert anchor_of(amon.protocol.PieceKind.CAMPFIRE, 0.0, 0.0, 0.0, 0.0).is_none()
+}
+
+test "los números de 16 bits vuelven enteros" {
+    for v in [0.0f64, 0.0001, 0.25, 1.0, 3.5, 900.0] { assert (from_half(amon.gfx.half(v).to_u32()) - v).abs() <= v * 0.001 + 0.0000001 }
+}
+
+test "adentro de lo oscuro el ojo se abre de día, y de noche no cambia nada" {
+    let b = Bounce { open: 0.0 }
+    assert b.opening(0.45) > 2.0 && b.opening(NIGHT_APERTURE) == 1.0
+    b.open = 1.0
+    assert b.opening(0.45) == 1.0
+}
+
+/// Lo que lee el shader para una celda y un lado, de la textura ya armada.
+priv fn texel(out: std.bytes.Bytes, side: u64, x: u64, y: u64, z: u64, channel: u64) -> f64 {
+    let at = ((side * 40 + z) * 560 + y * 40 + x) * 8 + channel * 2
+    from_half(out.view_of()[at].to_u32() | (out.view_of()[at + 1].to_u32() << 8))
+}
+
+test "un pedido entero: la casa cerrada queda a oscuras, el farol la llena y al abrir la puerta entra el día" {
+    let w = amon.worldgen.create_world(amon.worldgen.WorldParams { seed: 7, size: 2048 })
+    let spawn = amon.worldgen.find_spawn(w, 0)
+    let desk = BounceDesk.new(w)
+    let caves = amon.caves.CaveMap.places(w)
+    let (x, y, z) = (spawn.x, spawn.y + 2.0, spawn.z)
+    // Un cuarto de 3 × 3 × 3 con la puerta en −z, y la grilla con la celda (18, 5, 18) en su esquina.
+    let frame = amon.bounce.Frame { x: x - 19.5, y: y + amon.game.FLOOR_HEIGHT - 5.0, z: z - 19.5, yaw: 0.0 }
+    let top = y + amon.game.FLOOR_HEIGHT
+    let house: Vec<Screening> = []
+    for (piece, dx, dy, dz, yaw) in [
+        (amon.protocol.PieceKind.FOUNDATION, 0.0f64, -amon.game.FLOOR_HEIGHT, 0.0f64, 0.0f64), (amon.protocol.PieceKind.FLOOR, 0.0, 3.0, 0.0, 0.0)
+        (amon.protocol.PieceKind.DOOR_FRAME, 0.0, 0.0, -1.5, 0.0), (amon.protocol.PieceKind.WALL, 0.0, 0.0, 1.5, 0.0)
+        (amon.protocol.PieceKind.WALL, -1.5, 0.0, 0.0, std.f64.PI / 2.0), (amon.protocol.PieceKind.WALL, 1.5, 0.0, 0.0, std.f64.PI / 2.0)
+        (amon.protocol.PieceKind.DOOR, -amon.game.DOOR_WIDTH / 2.0, 0.0, -1.5, 0.0),
+    ] { house.push(Screening { piece, tier: amon.protocol.Tier.STONE, state: 0, x: x + dx, y: top + dy, z: z + dz, yaw }) }
+    let out = std.bytes.Bytes.new()
+    let more = desk.serve(w, mut caves, BounceRequest { frame, fresh: true, pieces: .Some(house.clone()), light: .Some(([], amon.bounce.Sun {})) }, mut out)
+    while more { more = desk.serve(w, mut caves, BounceRequest { frame }, mut out) }
+    for side in 0u64..6 { assert texel(out, side, 19, 5, 19, 3) < 0.01 }
+    // Un farol en el piso, contra −x: rebota en todos lados, más hacia la pared de enfrente.
+    let lamp = amon.bounce.Glow { x: x - 1.0, y: top + 0.4, z, red: 4.0, green: 3.0, blue: 2.0, reach: 10.0, size: 0.5 }
+    more = desk.serve(w, mut caves, BounceRequest { frame, light: .Some(([lamp], amon.bounce.Sun {})) }, mut out)
+    while more { more = desk.serve(w, mut caves, BounceRequest { frame }, mut out) }
+    for side in 0u64..6 { assert texel(out, side, 19, 6, 19, 0) > 0.05 }
+    // Lo de arriba recibe más del piso que del techo, y afuera no salió nada.
+    assert texel(out, 3, 19, 7, 19, 0) > texel(out, 2, 19, 7, 19, 0) && texel(out, 0, 24, 6, 19, 0) == 0.0
+    // Al apagarlo no queda nada, y prendido otra vez da lo mismo que antes.
+    let bright = texel(out, 0, 19, 6, 19, 0)
+    more = desk.serve(w, mut caves, BounceRequest { frame, light: .Some(([], amon.bounce.Sun {})) }, mut out)
+    while more { more = desk.serve(w, mut caves, BounceRequest { frame }, mut out) }
+    assert texel(out, 0, 19, 6, 19, 0) < bright * 0.01
+    more = desk.serve(w, mut caves, BounceRequest { frame, light: .Some(([lamp], amon.bounce.Sun {})) }, mut out)
+    while more { more = desk.serve(w, mut caves, BounceRequest { frame }, mut out) }
+    assert (texel(out, 0, 19, 6, 19, 0) - bright).abs() < bright * 0.01
+    house[6] = Screening { state: amon.protocol.PieceState.OPEN, ..house[6] }
+    more = desk.serve(w, mut caves, BounceRequest { frame, pieces: .Some(house), light: .Some(([], amon.bounce.Sun {})) }, mut out)
+    while more { more = desk.serve(w, mut caves, BounceRequest { frame }, mut out) }
+    // El lado 5 mira a −z, a la puerta.
+    assert texel(out, 5, 19, 5, 19, 3) > 0.05 && texel(out, 5, 19, 5, 19, 3) > texel(out, 4, 19, 5, 19, 3) * 1.5 && texel(out, 0, 19, 6, 19, 0) < bright * 0.01
+}
+
+test "números que no son números no llegan a la grilla" {
+    let out = std.bytes.Bytes.new()
+    write_bounce(mut out, FIRST_BOUNCE, BounceRequest { frame: amon.bounce.Frame { x: std.f64.NAN } })
+    assert read_bounce(out.view_of()[HEAD_BYTES..]).is_none()
+    write_bounce(mut out, FIRST_BOUNCE, BounceRequest { light: .Some(([amon.bounce.Glow { x: std.f64.INFINITY, y: 0.0, z: 0.0, red: 1.0, green: 1.0, blue: 1.0, reach: 5.0 }], amon.bounce.Sun {})) })
+    assert read_bounce(out.view_of()[HEAD_BYTES..]).is_none()
+}

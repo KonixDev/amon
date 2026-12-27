@@ -1,0 +1,300 @@
+/// Quién decide dónde va la grilla de luz que rebota y cuándo se recalcula. El reparto lo hace un Worker (`bounce_messages.blood`),
+/// el dibujo es de `gfx/bounce.blood`.
+namespace amon.world
+
+/// Metros hasta una casa, un edificio o una cueva para que haya grilla.
+const HOUSE_FROM: f64 = 16.0
+/// Metros a los que se siguen mirando las piezas: medio lado de la grilla y lo que asoma una.
+const SCREENING_FROM: f64 = 33.0
+/// Celdas que se aleja el ojo del centro antes de correrla, a lo ancho y a lo alto.
+const DRIFT: f64 = 4.0
+const DRIFT_UP: f64 = 2.5
+/// Celdas que quedan por debajo del ojo.
+const BELOW: f64 = 5.0
+/// Segundos entre dos pedidos mientras algo cambia, y cuando solo falta que termine de asentarse.
+const BOUNCE_BUSY: f64 = 0.1
+const BOUNCE_CALM: f64 = 0.18
+/// Cada cuánto se busca la casa más cercana.
+const ANCHOR_EVERY: f64 = 0.25
+/// Segundos sin respuesta después de los que se da por perdido el pedido; a los tres seguidos se apaga y se prueba más tarde.
+const BOUNCE_LOST: f64 = 6.0
+const BOUNCE_RETRY: f64 = 30.0
+/// Segundos que tarda el ojo en acostumbrarse, y cuánto del camino hacia la apertura de la noche hace adentro de lo oscuro.
+const ROOM_PACE: f64 = 0.9
+const ROOM_OPENING: f64 = 0.6
+const NIGHT_APERTURE: f64 = 3.9
+/// Los pedidos de luz usan números desde acá: no se cruzan con los de la cola.
+pub const FIRST_BOUNCE: u32 = 0x8000_0000
+
+/// De qué cuelga la grilla: un punto por el que pasan los bordes de las celdas, y el giro.
+@derive(Copy, Eq)
+pub struct Anchor { pub x: f64, pub y: f64, pub z: f64, pub yaw: f64 }
+
+priv fn off_grid(v: f64) -> f64 { (v - v.round()).abs() }
+/// ¿Las celdas de una caen justo sobre las de la otra?
+pub fn Anchor.fits(a: Anchor, b: Anchor) -> bool {
+    let turns = (a.yaw - b.yaw) / (std.f64.PI / 2.0)
+    if off_grid(turns) > 0.006 { return false }
+    let f = amon.bounce.Frame { x: a.x, y: a.y, z: a.z, yaw: a.yaw }
+    let (x, y, z) = f.inside(b.x, b.y, b.z)
+    off_grid(x) < 0.08 && off_grid(y) < 0.08 && off_grid(z) < 0.08
+}
+
+/// Dónde caen los bordes de una pieza que sirve de guía; las demás, nada.
+pub fn anchor_of(piece: u8, x: f64, y: f64, z: f64, yaw: f64) -> Option<Anchor> {
+    let (along, across, up) = match piece {
+        amon.protocol.PieceKind.FOUNDATION => (0.5f64, 0.5f64, amon.game.FLOOR_HEIGHT)
+        amon.protocol.PieceKind.FLOOR => (0.5f64, 0.5f64, 0.0f64)
+        amon.protocol.PieceKind.WALL | amon.protocol.PieceKind.DOOR_FRAME | amon.protocol.PieceKind.WINDOW_FRAME => (0.5f64, 0.0f64, 0.0f64)
+        _ => { return .None }
+    }
+    let (px, py, pz) = amon.bounce.Frame { x, y, z, yaw }.outside(along, up, across)
+    .Some(Anchor { x: px, y: py, z: pz, yaw })
+}
+
+/// ¿Esta pieza tapa la luz de un cuarto? Los muebles no: su sombra ya la hacen las lámparas.
+pub fn screens(piece: u8) -> bool {
+    match piece {
+        amon.protocol.PieceKind.FOUNDATION | amon.protocol.PieceKind.FOUNDATION_TRI | amon.protocol.PieceKind.FLOOR | amon.protocol.PieceKind.FLOOR_TRI => true
+        amon.protocol.PieceKind.WALL | amon.protocol.PieceKind.HALF_WALL | amon.protocol.PieceKind.DOOR_FRAME | amon.protocol.PieceKind.WINDOW_FRAME => true
+        amon.protocol.PieceKind.ROOF | amon.protocol.PieceKind.STAIRS | amon.protocol.PieceKind.DOOR | amon.protocol.PieceKind.SECURITY_DOOR => true
+        _ => false
+    }
+}
+
+pub struct Bounce {
+    /// El Worker que la calcula. Guarda lo anterior: tiene que ser siempre el mismo.
+    worker: u32 = 0
+    anchor: Option<Anchor> = .None
+    /// Celda del ojo con la que se puso la grilla, desde `anchor`.
+    center: [f64; 3] = [0.0; 3]
+    /// La que ya se ve y la que se pidió.
+    asked: amon.gfx.BouncePlace = amon.gfx.BouncePlace {}
+    asked_shift: Option<[i64; 3]> = .None
+    asked_center: [f64; 3] = [0.0; 3]
+    waiting: bool = false
+    /// Falta pedir: es otra grilla, cambió qué hay alrededor, le quedan vueltas.
+    fresh: bool = true
+    more: bool = false
+    shape: u32 = 0
+    /// Con qué piezas se buscó la casa más cercana.
+    searched: u32 = 0
+    lamps: Vec<amon.bounce.Glow> = []
+    sun: amon.bounce.Sun = amon.bounce.Sun {}
+    since: f64 = 0.0
+    since_anchor: f64 = 1.0e9
+    number: u32 = 0
+    lost: u32 = 0
+    /// Lo último que llegó: de ahí sale cuánto cielo ve el ojo.
+    last: u32 = 0
+    /// Lo mismo, ya suavizado.
+    pub open: f64 = 1.0
+    near: Vec<amon.entities.Standing> = []
+}
+
+/// Cuánto se abre el ojo por estar en lo oscuro: multiplica la exposición. De noche ya está abierto.
+pub fn Bounce.opening(b: Bounce, exposure: f64) -> f64 {
+    if exposure >= NIGHT_APERTURE || exposure <= 0.0 { return 1.0 }
+    (NIGHT_APERTURE / exposure).pow(ROOM_OPENING * (1.0 - b.open))
+}
+
+priv fn same_glow(a: amon.bounce.Glow, b: amon.bounce.Glow) -> bool {
+    let moved = (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z)
+    let (was, is) = (a.red + a.green + a.blue, b.red + b.green + b.blue)
+    moved < 0.06 && (was - is).abs() <= 0.08 * was.max(is) + 0.0005 && a.reach == b.reach
+}
+priv fn same_glows(a: Vec<amon.bounce.Glow>, b: Vec<amon.bounce.Glow>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !same_glow(a[i], b[i]) { return false } }
+    true
+}
+priv fn same_sun(a: amon.bounce.Sun, b: amon.bounce.Sun) -> bool {
+    let (was, is) = (a.red + a.green + a.blue, b.red + b.green + b.blue)
+    a.x * b.x + a.y * b.y + a.z * b.z > 0.9994 && (was - is).abs() <= 0.03 * was.max(is) + 0.0005
+}
+
+/// Lo que alumbra en este cuadro, sin el temblor. La que lleva uno mismo va en el ojo: detrás del hombro puede quedar del otro lado de
+/// una pared.
+priv fn glows_of(r: amon.gfx.Renderer) -> Vec<amon.bounce.Glow> {
+    let out: Vec<amon.bounce.Glow> = []
+    let eye = r.camera.position
+    for l in r.glows {
+        if out.len() >= MOST_GLOWS { break }
+        let at = if l.shade == 0 && l.position.distance(eye) < 1.0 { eye } else { l.position }
+        let c = l.color.scale(1.0 / l.beat.max(0.1))
+        out.push(amon.bounce.Glow { x: at.x, y: at.y, z: at.z, red: c.x, green: c.y, blue: c.z, reach: l.distance, size: l.size, aim_x: l.aim.x, aim_y: l.aim.y, aim_z: l.aim.z })
+    }
+    out
+}
+
+/// El temblor que se ve: el de las luces cercanas, según cuánto alumbran.
+priv fn beat_of(r: amon.gfx.Renderer) -> f64 {
+    let sum = 0.0
+    let whole = 0.0
+    for l in r.glows {
+        let away = l.position.distance(r.camera.position)
+        let w = (l.color.x + l.color.y + l.color.z) / l.beat.max(0.1) / (away * away + 6.0)
+        sum += w * l.beat
+        whole += w
+    }
+    // El sol no tiembla: cuanto más claro está afuera, menos se nota.
+    let day = (r.light.key_color.x + r.light.key_color.y) * r.bounce.eye * 0.2
+    if whole <= 0.0 { 1.0 } else { (sum + day) / (whole + day) }
+}
+
+/// La casa de la que cuelga la grilla: la de ahora mientras siga cerca, si no la más próxima; después los edificios y las cuevas.
+priv fn find_anchor(b: Bounce, eye: amon.gfx.Vec3, sites: Sites, caves: Caves) -> Option<Anchor> {
+    let best: Option<Anchor> = .None
+    let nearest = HOUSE_FROM
+    let kept = 1.0e9
+    for p in b.near {
+        let .Some(a) = anchor_of(p.piece, p.x, p.y, p.z, p.yaw) else { continue }
+        let away = eye.distance(amon.gfx.vec3(p.x, p.y, p.z))
+        if b.anchor is .Some(own) && away < kept && own.fits(a) { kept = away }
+        if away < nearest {
+            nearest = away
+            best = .Some(a)
+        }
+    }
+    if kept <= HOUSE_FROM && kept < nearest + 4.0 { return b.anchor }
+    if best.is_some() { return best }
+    for p in sites.map.placed {
+        if (p.x - eye.x).hypot(p.z - eye.z) > p.reach + HOUSE_FROM { continue }
+        return .Some(Anchor { x: p.x, y: p.y, z: p.z, yaw: p.yaw })
+    }
+    if caves.inside { return .Some(Anchor { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0 }) }
+    .None
+}
+
+/// Va después de que cada parte pidió sus luces: `r.glows` tiene que estar completo.
+pub fn Bounce.frame(mut b: Bounce, mut r: amon.gfx.Renderer, e: amon.entities.Entities, sites: Sites, caves: Caves, mut out: std.bytes.Bytes, dt: f64) needs { amon.web.Host } {
+    let eye = r.camera.position
+    b.since += dt
+    b.since_anchor += dt
+    if b.since_anchor >= ANCHOR_EVERY || b.searched != e.field.shape {
+        b.since_anchor = 0.0
+        b.searched = e.field.shape
+        b.near.clear()
+        e.field.standing_near(eye, SCREENING_FROM + DRIFT * 2.0, mut b.near)
+        let found = find_anchor(b, eye, sites, caves)
+        if found != b.anchor {
+            b.anchor = found
+            b.fresh = true
+            b.more = true
+        }
+    }
+    r.bounce.beat = beat_of(r)
+    see_sky(mut b, mut r, eye, caves.inside, dt)
+    let .Some(a) = b.anchor else {
+        r.bounce.on = false
+        return
+    }
+    if b.lost >= 3 {
+        // Peor que no tener rebote es uno viejo, que no se entera de las puertas ni de las lámparas.
+        r.bounce.on = false
+        if b.since < BOUNCE_RETRY { return }
+        b.lost = 2
+        b.waiting = false
+        b.fresh = true
+    }
+    if b.waiting {
+        if b.since < BOUNCE_LOST { return }
+        b.waiting = false
+        b.lost += 1
+        b.fresh = true
+    }
+    let lattice = amon.bounce.Frame { x: a.x, y: a.y, z: a.z, yaw: a.yaw }
+    let (x, y, z) = lattice.inside(eye.x, eye.y, eye.z)
+    let shift: [i64; 3] = [0; 3]
+    let center = b.center
+    if b.fresh { center = [x.floor(), y.floor(), z.floor()] } else if (x - center[0]).abs() > DRIFT || (y - center[1]).abs() > DRIFT_UP || (z - center[2]).abs() > DRIFT {
+        center = [x.floor(), y.floor(), z.floor()]
+        for k in 0u64..3 { shift[k] = (center[k] - b.center[k]).to_i64() }
+        if shift[0].to_f64().abs().max(shift[2].to_f64().abs()) >= amon.bounce.WIDE.to_f64() || shift[1].to_f64().abs() >= amon.bounce.TALL.to_f64() { b.fresh = true }
+    }
+    let moved = b.fresh || shift != [0i64; 3]
+    let shaped = moved || b.shape != e.field.shape
+    let glows = glows_of(r)
+    let sun = amon.bounce.Sun { x: r.light.key_direction.x, y: r.light.key_direction.y, z: r.light.key_direction.z, red: r.light.key_color.x, green: r.light.key_color.y, blue: r.light.key_color.z }
+    let relit = b.fresh || !same_glows(b.lamps, glows) || !same_sun(b.sun, sun)
+    if !shaped && !relit && (!b.more || b.since < BOUNCE_CALM) || !moved && b.since < BOUNCE_BUSY { return }
+    let q = BounceRequest { fresh: b.fresh, shift: if b.fresh { [0i64; 3] } else { shift } }
+    let half = amon.bounce.WIDE.to_f64() / 2.0
+    let (cx, cy, cz) = lattice.outside(center[0] - half, center[1] - BELOW, center[2] - half)
+    q.frame = amon.bounce.Frame { x: cx, y: cy, z: cz, yaw: a.yaw }
+    if shaped {
+        b.shape = e.field.shape
+        b.near.clear()
+        e.field.standing_near(eye, SCREENING_FROM, mut b.near)
+        let list: Vec<Screening> = []
+        for p in b.near { if screens(p.piece) && list.len() < MOST_SCREENING { list.push(Screening { piece: p.piece, tier: p.tier, state: p.state, x: p.x, y: p.y, z: p.z, yaw: p.yaw }) } }
+        q.pieces = .Some(list)
+    }
+    if relit {
+        b.lamps = glows.clone()
+        b.sun = sun
+        q.light = .Some((glows, sun))
+    }
+    b.asked = amon.gfx.BouncePlace { on: true, x: cx, y: cy, z: cz, yaw: a.yaw }
+    b.asked_shift = if b.fresh { .None } else { .Some(shift) }
+    b.center = center
+    b.fresh = false
+    b.waiting = true
+    b.since = 0.0
+    b.number = (b.number + 1) & 0xffff
+    write_bounce(mut out, FIRST_BOUNCE + b.number, q)
+    amon.web.Host.worker_post(b.worker, out.view_of(), 0)
+}
+
+/// Llegó una vuelta. El blob pasa a ser de acá.
+pub fn Bounce.receive(mut b: Bounce, mut r: amon.gfx.Renderer, id: u32, body: [u8], blob: u32) needs { amon.web.Gl, amon.web.Host } {
+    let expected = b.waiting && id == FIRST_BOUNCE + b.number
+    if !expected || amon.web.Host.blob_len(blob) != amon.gfx.BOUNCE_BYTES || body.len() == 0 {
+        if blob != 0 { amon.web.Host.blob_free(blob) }
+        if expected { b.failed(id) }
+        return
+    }
+    b.waiting = false
+    b.lost = 0
+    b.more = body[0] == 1
+    r.receive_bounce(blob, b.asked, b.asked_shift)
+    if b.last != 0 { amon.web.Host.blob_free(b.last) }
+    b.last = blob
+}
+
+/// El Worker no pudo.
+pub fn Bounce.failed(mut b: Bounce, id: u32) {
+    if !b.waiting || id != FIRST_BOUNCE + b.number { return }
+    b.waiting = false
+    b.fresh = true
+    b.lost += 1
+}
+
+/// Qué parte del cielo ve el ojo, de a poco. En las cuevas ya lo cuenta `CaveShade.eye`.
+priv fn see_sky(mut b: Bounce, mut r: amon.gfx.Renderer, eye: amon.gfx.Vec3, buried: bool, dt: f64) needs { amon.web.Host } {
+    let goal = 1.0
+    if b.last != 0 && r.bounce.on && !buried {
+        let (x, y, z) = amon.bounce.Frame { x: r.bounce.x, y: r.bounce.y, z: r.bounce.z, yaw: r.bounce.yaw }.inside(eye.x, eye.y, eye.z)
+        let (i, j, k) = (x.floor().to_i64(), y.floor().to_i64(), z.floor().to_i64())
+        if amon.bounce.cell_holds(i, j, k) {
+            let pair: [u8; 2] = [0; 2]
+            let sum = 0.0
+            for side in 0i64..6 {
+                amon.web.Host.blob_read(b.last, ((((side * amon.bounce.WIDE + k) * amon.bounce.TALL + j) * amon.bounce.WIDE + i) * 8 + 6).to_u32(), mut pair)
+                sum += from_half(pair[0].to_u32() | (pair[1].to_u32() << 8))
+            }
+            goal = (sum / 6.0).max(0.0).min(1.0)
+        }
+    }
+    // Media ventana ya alcanza para ver: el ojo se abre recién cuando queda poca luz.
+    goal = (goal * 3.0).min(1.0)
+    b.open += (goal - b.open) * (if dt > 0.0 { 1.0 - (-dt / ROOM_PACE).exp() } else { 1.0 })
+    r.bounce.eye = b.open
+}
+
+/// De 16 bits, sin negativos ni infinitos.
+pub fn from_half(bits: u32) -> f64 {
+    let exponent = (bits >> 10) & 31
+    let part = (bits & 1023).to_f64() / 1024.0
+    if exponent == 0 { part / 16384.0 } else { (1.0 + part) * (1u64 << exponent).to_f64() / 32768.0 }
+}

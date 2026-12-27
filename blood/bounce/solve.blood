@@ -1,0 +1,302 @@
+/// Reparte la luz por la grilla. Desde cada celda salen rayos para todos lados: el que se escapa trae cielo, el que choca trae lo
+/// que esa pared recibe por el color de la pared. Como lo que recibe la pared incluye lo que rebotó la vez pasada, cada vuelta
+/// suma un rebote más.
+///
+/// Es la idea de los volúmenes de irradiancia (Enlisted, GDC 2019; DDGI, 2019) con el «cubo ambiente» de Half-Life 2: por celda,
+/// la luz que llega a una superficie que mira a cada uno de los seis lados. Lo que viene directo de cada lámpara y del sol no se
+/// guarda acá: lo hace el shader por píxel, con su sombra.
+namespace amon.bounce
+
+/// Una luz de este momento, en el mundo. `size`, `reach` y `aim` son los de `amon.gfx.PointLight`.
+@derive(Copy)
+pub struct Glow {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub red: f64
+    pub green: f64
+    pub blue: f64
+    pub reach: f64
+    pub size: f64 = 0.1
+    pub aim_x: f64 = 0.0
+    pub aim_y: f64 = 0.0
+    pub aim_z: f64 = 0.0
+}
+
+/// El sol o la luna: hacia dónde está y su luz.
+@derive(Copy)
+pub struct Sun { pub x: f64 = 0.0, pub y: f64 = 1.0, pub z: f64 = 0.0, pub red: f64 = 0.0, pub green: f64 = 0.0, pub blue: f64 = 0.0 }
+
+/// Seis lados: +x, −x, +y, −y, +z, −z. Por cada uno, rojo, verde y azul de lo que rebota y qué parte del cielo se ve.
+pub const SIDES: u64 = 6
+const PER_CELL: u64 = 24
+/// Rayos por celda en cada vuelta: giran de una vuelta a la otra y se promedian.
+const RAYS: u64 = 40
+/// Por debajo de esto un rayo ya no trae nada.
+const SPENT: f32 = 0.03
+/// Vueltas hasta que la luz deja de cambiar, y lo menos que pesa cada una.
+pub const TURNS: u32 = 14
+const LEAST_SHARE: f64 = 0.16
+/// Metros del centro de una celda a la pared que la cierra, por adentro.
+const FACE: f64 = 0.45
+
+@derive(Copy)
+priv struct Step { axis: u8, forward: bool }
+priv struct Way { x: f64, y: f64, z: f64, steps: Vec<Step> }
+
+pub struct Solver {
+    pub grid: Grid
+    /// `PER_CELL` números por celda.
+    pub field: Vec<f32>
+    next: Vec<f32>
+    /// Lo que llega derecho de las lámparas y del sol, por lado: 18 por celda.
+    direct: Vec<f32>
+    /// Vueltas desde el último cambio. También elige los rayos: mientras algo cambia sin parar son siempre los mismos, y no titila.
+    pub turns: u32 = 0
+}
+
+pub fn Solver.new() -> Solver {
+    let s = Solver { grid: Grid.new(), field: Vec.filled(CELLS * PER_CELL, 0.0), next: Vec.filled(CELLS * PER_CELL, 0.0), direct: Vec.filled(CELLS * 18, 0.0) }
+    s.reset()
+    s
+}
+
+/// Sin nada sabido: todo a oscuras, y las primeras vueltas traen la luz.
+pub fn Solver.reset(mut s: Solver) {
+    for i in 0..CELLS * PER_CELL { s.field[i] = 0.0 }
+    s.turns = 0
+}
+
+/// La grilla se corrió esas celdas: lo que ya se sabía va con ella.
+pub fn Solver.shift(mut s: Solver, dx: i64, dy: i64, dz: i64) {
+    for y in 0..TALL { for z in 0..WIDE { for x in 0..WIDE {
+        let to = cell_index(x, y, z) * PER_CELL
+        let known = cell_holds(x + dx, y + dy, z + dz)
+        let from = if known { cell_index(x + dx, y + dy, z + dz) * PER_CELL } else { 0 }
+        for k in 0..PER_CELL { s.next[to + k] = if known { s.field[from + k] } else { 0.0 } }
+    } } }
+    std.mem.swap(mut s.field, mut s.next)
+}
+
+/// Cuánta luz pasa de (x, y, z) hasta `goal`, en celdas: camina de celda en celda. `far` = hasta salir de la grilla.
+priv fn Grid.passes(g: Grid, x: f64, y: f64, z: f64, dx: f64, dy: f64, dz: f64, length: f64) -> f64 {
+    let at: [i64; 3] = [x.floor().to_i64(), y.floor().to_i64(), z.floor().to_i64()]
+    let from: [f64; 3] = [x, y, z]
+    let way: [f64; 3] = [dx, dy, dz]
+    let until: [f64; 3] = [1.0e9; 3]
+    let every: [f64; 3] = [1.0e9; 3]
+    for a in 0u64..3 {
+        if way[a].abs() < 1.0e-6 { continue }
+        every[a] = 1.0 / way[a].abs()
+        until[a] = (if way[a] > 0.0 { at[a].to_f64() + 1.0 - from[a] } else { from[a] - at[a].to_f64() }) * every[a]
+    }
+    let left = 1.0
+    for _ in 0u64..96 {
+        let a: u64 = if until[0] <= until[1] && until[0] <= until[2] { 0 } else if until[1] <= until[2] { 1 } else { 2 }
+        if until[a] >= length { return left }
+        let forward = way[a] > 0.0
+        left *= 1.0 - g.between(at[0], at[1], at[2], a, forward)
+        at[a] += if forward { 1 } else { -1 }
+        until[a] += every[a]
+        if left < 0.02 { return 0.0 }
+        if !cell_holds(at[0], at[1], at[2]) { return left }
+        // La celda de llegada puede ser la de la propia luz.
+        if g.solid[cell_index(at[0], at[1], at[2])] != 0 && until[0].min(until[1]).min(until[2]) < length { return 0.0 }
+    }
+    0.0
+}
+
+/// Lo que llega derecho a cada celda. Va una vez por cambio.
+pub fn Solver.light(mut s: Solver, lamps: Vec<Glow>, sun: Sun) {
+    for i in 0..CELLS * 18 { s.direct[i] = 0.0 }
+    let (sin, cos) = s.grid.frame.yaw.sin_cos()
+    for l in lamps {
+        let (lx, ly, lz) = s.grid.frame.inside(l.x, l.y, l.z)
+        let ax = l.aim_x * cos - l.aim_z * sin
+        let az = l.aim_x * sin + l.aim_z * cos
+        let leaning = (ax * ax + l.aim_y * l.aim_y + az * az).sqrt()
+        let reach = if l.reach > 0.0 { l.reach.min(26.0) } else { 14.0 }
+        for y in (ly - reach).floor().max(0.0).to_i64()..(ly + reach).ceil().max(0.0).min(TALL.to_f64()).to_i64() {
+            for z in (lz - reach).floor().max(0.0).to_i64()..(lz + reach).ceil().max(0.0).min(WIDE.to_f64()).to_i64() {
+                for x in (lx - reach).floor().max(0.0).to_i64()..(lx + reach).ceil().max(0.0).min(WIDE.to_f64()).to_i64() {
+                    let i = cell_index(x, y, z)
+                    if s.grid.solid[i] != 0 || !s.grid.busy[i] { continue }
+                    let dx = lx - x.to_f64() - 0.5
+                    let dy = ly - y.to_f64() - 0.5
+                    let dz = lz - z.to_f64() - 0.5
+                    let square = dx * dx + dy * dy + dz * dz
+                    if square >= reach * reach { continue }
+                    let length = square.sqrt().max(0.05)
+                    let (ux, uy, uz) = (dx / length, dy / length, dz / length)
+                    let most = 1.0 / (square + l.size * l.size + 0.05)
+                    if most * l.red.max(l.green) < 0.0005 { continue }
+                    if leaning > 0.01 {
+                        let toward = ((-(ux * ax + uy * l.aim_y + uz * az) / leaning + 0.25) / 1.05).max(0.0).min(1.0)
+                        most = 1.0 + (toward * toward * (3.0 - 2.0 * toward) - 1.0) * leaning
+                    } else { most = 1.0 }
+                    most *= s.grid.passes(x.to_f64() + 0.5, y.to_f64() + 0.5, z.to_f64() + 0.5, ux, uy, uz, length)
+                    if most <= 0.0 { continue }
+                    // Se mide sobre la pared que mira a cada lado, no en el medio de la celda: un farol en el piso está más abajo que el
+                    // medio, y es al piso al que más alumbra.
+                    let way: [f64; 3] = [dx, dy, dz]
+                    for side in 0..SIDES {
+                        let a = side / 2
+                        let ahead = (if side % 2 == 0 { way[a] } else { -way[a] }) + FACE
+                        if ahead <= 0.0 { continue }
+                        let far = square - way[a] * way[a] + ahead * ahead
+                        let edge = (1.0 - (far / (reach * reach)) * (far / (reach * reach))).max(0.0)
+                        let power = most * edge * edge / (far + l.size * l.size + 0.05) * ahead / far.sqrt().max(0.05)
+                        s.direct[i * 18 + side * 3] += (l.red * power).to_f32()
+                        s.direct[i * 18 + side * 3 + 1] += (l.green * power).to_f32()
+                        s.direct[i * 18 + side * 3 + 2] += (l.blue * power).to_f32()
+                    }
+                }
+            }
+        }
+    }
+    if sun.red + sun.green + sun.blue <= 0.0 || sun.y <= 0.0 { return }
+    let ux = sun.x * cos - sun.z * sin
+    let uz = sun.x * sin + sun.z * cos
+    for y in 0..TALL { for z in 0..WIDE { for x in 0..WIDE {
+        let i = cell_index(x, y, z)
+        if s.grid.solid[i] != 0 || !s.grid.busy[i] { continue }
+        let open = s.grid.passes(x.to_f64() + 0.5, y.to_f64() + 0.5, z.to_f64() + 0.5, ux, sun.y, uz, 1.0e8)
+        if open > 0.0 { receive(mut s.direct, i, ux, sun.y, uz, sun.red * open, sun.green * open, sun.blue * open) }
+    } } }
+}
+
+/// Suma a los tres lados que miran hacia la luz.
+priv fn receive(mut direct: Vec<f32>, cell: u64, ux: f64, uy: f64, uz: f64, red: f64, green: f64, blue: f64) {
+    let way: [f64; 3] = [ux, uy, uz]
+    for a in 0u64..3 {
+        let side = a * 2 + (if way[a] > 0.0 { 0 } else { 1 })
+        let at = cell * 18 + side * 3
+        direct[at] += (red * way[a].abs()).to_f32()
+        direct[at + 1] += (green * way[a].abs()).to_f32()
+        direct[at + 2] += (blue * way[a].abs()).to_f32()
+    }
+}
+
+/// Los rayos de la vuelta `spin`, parejos por la esfera (espiral de Fibonacci) y girados de una a otra. Como salen todos del centro de su
+/// celda, el camino es el mismo para todas: se arma una sola vez.
+priv fn ways(spin: u32) -> Vec<Way> {
+    let turn = spin.to_f64() * 1.324717957
+    let slide = spin.to_f64() * 0.754877666
+    slide -= slide.floor()
+    let out: Vec<Way> = []
+    for k in 0..RAYS {
+        let y = 1.0 - 2.0 * (k.to_f64() + slide) / RAYS.to_f64()
+        let flat = (1.0 - y * y).max(0.0).sqrt()
+        let (sin, cos) = (k.to_f64() * 2.399963229728653 + turn).sin_cos()
+        let way: [f64; 3] = [flat * cos, y, flat * sin]
+        let every: [f64; 3] = [1.0e9; 3]
+        let until: [f64; 3] = [1.0e9; 3]
+        for a in 0u64..3 {
+            if way[a].abs() < 1.0e-6 { continue }
+            every[a] = 1.0 / way[a].abs()
+            until[a] = every[a] * 0.5
+        }
+        let steps: Vec<Step> = []
+        while steps.len() < 64 {
+            let a: u64 = if until[0] <= until[1] && until[0] <= until[2] { 0 } else if until[1] <= until[2] { 1 } else { 2 }
+            steps.push(Step { axis: a.to_u8(), forward: way[a] > 0.0 })
+            until[a] += every[a]
+        }
+        out.push(Way { x: way[0], y: way[1], z: way[2], steps })
+    }
+    out
+}
+
+/// Una vuelta más. Devuelve si todavía vale la pena dar otra.
+pub fn Solver.turn(mut s: Solver) -> bool {
+    let all = ways(s.turns)
+    // Lo que pesa cada rayo en cada lado, y cuánto suman.
+    let whole: [f32; 6] = [0.0; 6]
+    let weights: Vec<f32> = Vec.filled(RAYS * 3, 0.0)
+    let sides: Vec<u64> = Vec.filled(RAYS * 3, 0)
+    for r in 0..RAYS {
+        let way: [f64; 3] = [all[r].x, all[r].y, all[r].z]
+        for a in 0u64..3 {
+            let side = a * 2 + (if way[a] > 0.0 { 0 } else { 1 })
+            weights[r * 3 + a] = way[a].abs().to_f32()
+            sides[r * 3 + a] = side
+            whole[side] += way[a].abs().to_f32()
+        }
+    }
+    // Las primeras olvidan lo de antes: si no, al cerrar una puerta la claridad vieja quedaría rebotando. Después se promedia.
+    let share = (1.0 / (s.turns.to_f64() - 2.0).max(1.0)).max(LEAST_SHARE).to_f32()
+    for y in 0..TALL { for z in 0..WIDE { for x in 0..WIDE {
+        let i = cell_index(x, y, z)
+        let at = i * PER_CELL
+        if !s.grid.busy[i] || s.grid.solid[i] != 0 {
+            for k in 0..PER_CELL { s.next[at + k] = if k % 4 == 3 && s.grid.solid[i] == 0 { 1.0 } else { 0.0 } }
+            continue
+        }
+        let sum: [f32; 24] = [0.0; 24]
+        for r in 0..RAYS {
+            let (red, green, blue, sky) = follow(s, all[r].steps, x, y, z)
+            for a in 0u64..3 {
+                let w = weights[r * 3 + a]
+                let to = sides[r * 3 + a] * 4
+                sum[to] += red * w
+                sum[to + 1] += green * w
+                sum[to + 2] += blue * w
+                sum[to + 3] += sky * w
+            }
+        }
+        for k in 0..PER_CELL {
+            let was = s.field[at + k]
+            s.next[at + k] = was + (sum[k] / whole[k / 4] - was) * share
+        }
+    } } }
+    std.mem.swap(mut s.field, mut s.next)
+    s.turns += 1
+    s.turns < TURNS
+}
+
+/// Lo que trae un rayo: luz y cielo.
+@inline
+priv fn follow(s: Solver, steps: Vec<Step>, x0: i64, y0: i64, z0: i64) -> (f32, f32, f32, f32) {
+    let at: [i64; 3] = [x0, y0, z0]
+    let cell = cell_index(x0, y0, z0).to_i64()
+    let left: f32 = 1.0
+    let red: f32 = 0.0
+    let green: f32 = 0.0
+    let blue: f32 = 0.0
+    let sky: f32 = 0.0
+    for k in 0..steps.len() {
+        let a = steps[k].axis.to_u64()
+        let forward = steps[k].forward
+        let to = at[a] + (if forward { 1 } else { -1 })
+        if to < 0 || to >= (if a == 1 { TALL } else { WIDE }) { return (red, green, blue, sky + left) }
+        let there = if forward { cell + STRIDE[a] } else { cell - STRIDE[a] }
+        // La cara es de la celda de más atrás.
+        let face = (if forward { cell } else { there }).to_u64() * 3 + a
+        let shut = s.grid.shut[face]
+        let rock = s.grid.solid[there.to_u64()]
+        if shut > 0.0 || rock != 0 {
+            let part = if rock != 0 { left } else { left * shut }
+            let tint = (if shut > 0.0 { s.grid.tints[face] } else { rock }).to_u64()
+            // La pared mira al revés que el rayo.
+            let side = a * 2 + (if forward { 1 } else { 0 })
+            let from = cell.to_u64() * PER_CELL + side * 4
+            let lit = cell.to_u64() * 18 + side * 3
+            red += part * RETURNS[tint][0] * (s.field[from] + s.direct[lit])
+            green += part * RETURNS[tint][1] * (s.field[from + 1] + s.direct[lit + 1])
+            blue += part * RETURNS[tint][2] * (s.field[from + 2] + s.direct[lit + 2])
+            // Afuera, lo que el suelo devuelve del cielo ya está en la luz ambiente: ahí cuenta entero.
+            sky += part * (if tint == Tint.GROUND.to_u64() { 1.0 } else { RETURNS[tint][1] }) * s.field[from + 3]
+            left -= part
+            if left < SPENT { return (red, green, blue, sky) }
+        }
+        at[a] = to
+        cell = there
+    }
+    (red, green, blue, sky + left)
+}
+
+/// Lo que llega a una superficie que mira a `side` en esa celda: luz que rebota y parte del cielo.
+pub fn Solver.at(s: Solver, x: i64, y: i64, z: i64, side: u64) -> (f64, f64, f64, f64) {
+    let i = cell_index(x, y, z) * PER_CELL + side * 4
+    (s.field[i].to_f64(), s.field[i + 1].to_f64(), s.field[i + 2].to_f64(), s.field[i + 3].to_f64())
+}

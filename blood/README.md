@@ -99,6 +99,16 @@ AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/antorcha.ts /tmp/amon-antorcha
 
 Lo primero, volando y sin servidor: cuartos con farol, horno y fogata, los mismos del otro lado de la pared, una base con ocho faroles y la antorcha propia y ajena. Lo segundo, dos Chrome en una partida: prender y apagar con el mouse, cambiar de objeto y meterse al agua. Al tocar una luz, mirar de noche **y** de día: la exposición cambia siete veces.
 
+**La luz que rebota** (`bounce/`). Una lámpara no es solo lo que alumbra derecho: la mitad de lo que se ve en un cuarto es luz que devolvieron las paredes. Eso, y cuánto cielo entra por las puertas, sale de una grilla de 40 × 14 × 40 celdas de un metro alrededor del ojo:
+
+- `bounce/grid.blood` dice qué caras tapan, con las formas de choque de piezas, edificios, suelo y cuevas. La grilla se cuelga de la casa más cercana, con su giro: las paredes caen entre dos celdas y no hay fugas.
+- `bounce/solve.blood` tira 40 rayos por celda y por vuelta; cada vuelta suma un rebote. Corre en el último Worker (`world/bounce_messages.blood`), unos 25 ms por vuelta, y solo mientras algo cambia.
+- `world/bounce.blood` decide dónde va y cuándo se recalcula. `gfx/bounce.blood` la sube, la funde de una vuelta a otra y tiene la cuenta del shader (`BOUNCE_LOOKUP`).
+- Una pieza nueva que tape la luz se agrega en `screens`; un material nuevo, en `Tint`. Una luz nueva rebota sola: basta con `r.point_light`. Los destellos llevan `brief: true`.
+- Las paredes, pisos y cimientos llevan un alma maciza (`core_of` en `entities/shapes.blood`): los modelos son piedras y tablas sueltas, y el sol pasaba por las juntas.
+
+De dónde sale la idea: los volúmenes de irradiancia de Enlisted (Gaijin, GDC 2019) y DDGI (Majercik y otros, 2019). Costo en una Mac, con ocho faroles a la vista en alta: 40,6 contra 37,9 ms por cuadro.
+
 ## Las cuevas
 
 El paquete es `caves/` y el dibujo, `world/caves.blood`. `plan.blood` arma el plano, `carve.blood` lo talla y comprueba que de cada rincón se pueda volver a la salida; si no, prueba con otro. Para mirarlas y medirlas volando, con y sin antorcha:

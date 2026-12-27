@@ -4,7 +4,7 @@
  *
  *   bun blood/scripts/luces.ts <carpeta> [vista,vista…] [--hora 0.98] [--calidad high] [--cliente blood/dist/client] [--medir]
  *
- * `--medir` no saca capturas: dice cuánto tarda un cuadro a 1080p, sin el tope de la pantalla, en las vistas de la base.
+ * `--medir` no saca capturas: dice cuánto tarda un cuadro a 1080p, sin el tope de la pantalla, en las vistas de la base (o en las que se nombren).
  */
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -108,6 +108,10 @@ const alone = (k: keyof typeof lamp): Piece[] => all.map((p) => p === lamp[k] ? 
 
 interface View { name: string; from: [number, number, number]; to: [number, number, number]; pieces: Piece[]; torch?: boolean; friend?: [number, number, number]; wide?: boolean }
 const views: View[] = [
+  // Sin nada prendido: cerrado tiene que quedar negro, y por la puerta entrar claridad que se apaga hacia el fondo.
+  { name: 'cerrado', from: [2.3, 1.65, 2.3], to: [-0.8, 0.7, -1.8], pieces: [...rooms, ...none] },
+  { name: 'puerta', from: [-5.2, 1.65, -2.2], to: [-4.5, 1.0, 3], pieces: [...rooms, ...none] },
+  { name: 'puerta-de-afuera', from: [-5.4, 1.65, 8], to: [-4.6, 1.0, 0], pieces: [...rooms, ...all] },
   { name: 'farol', from: [-8.4, 1.65, 2.4], to: [-5.4, 0.9, -1.2], pieces: [...rooms, ...alone('lantern')] },
   { name: 'farol-cerca', from: [-6.9, 1.0, 1.2], to: [-6, 0.2, 0.2], pieces: [...rooms, ...alone('lantern')] },
   { name: 'horno', from: [2.3, 1.65, 2.3], to: [-0.8, 0.7, -1.8], pieces: [...rooms, ...alone('furnace')] },
@@ -159,7 +163,7 @@ try {
     await page.waitForTimeout(ms)
   }
   for (const v of views) {
-    if (measure ? !['base-pasillo', 'base-centro', 'fogata'].includes(v.name) : only && !only.includes(v.name)) continue
+    if (!(only ?? (measure ? ['base-pasillo', 'base-centro', 'fogata'] : [v.name])).includes(v.name)) continue
     const next = new Map<number, string>()
     for (const p of v.pieces) {
       const place = p.slice(0, 6).join()

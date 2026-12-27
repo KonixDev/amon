@@ -20,6 +20,9 @@ const CASTS_TO: f64 = 170.0
 const LAMPS_AT_ONCE: u64 = 4
 const LAMP_FROM: f64 = 75.0
 const LAMP_POWER: f64 = 20.0
+/// Lo que mide el foco con su pantalla, y para que el número de su sombra no se cruce con el de una pieza ni el de una antorcha.
+const LAMP_SIZE: f64 = 0.35
+const LAMP_SHADE: u32 = 0x4000_0000
 const HALO_FROM: f64 = 420.0
 /// Segundos que tarda un farol en prenderse o apagarse.
 const LAMP_PACE: f64 = 0.5
@@ -82,6 +85,8 @@ priv enum Arrived { No, Waiting, Here, Never }
 priv struct Building { kind: u8, stage: Arrived = .No, file: u32 = 0, loaded: amon.gfx.Loaded = amon.gfx.Loaded {}, chunks: Vec<Chunk> = [] }
 
 pub struct Sites {
+    /// Cuántas partes les hacen sombra a las lámparas.
+    priv shading: u32 = 0
     /// Los edificios en el mundo; vacío hasta que se sabe qué mundo es.
     pub map: amon.sites.SiteMap = amon.sites.SiteMap {}
     buildings: Vec<Building> = []
@@ -406,7 +411,7 @@ priv fn light_lamps(mut s: Sites, mut r: amon.gfx.Renderer, eye: amon.gfx.Vec3, 
         let dip = smooth_step(0.965, 1.0, (s.time * 0.61 + phase).sin() * (s.time * 0.37 + phase * 1.7).sin().abs())
         let beat = 1.0 + 0.025 * ((s.time * 9.0 + phase).sin() + (s.time * 14.3 + phase * 2.1).sin()) - 0.45 * dip * (0.5 + 0.5 * (s.time * 41.0).sin())
         let color = amon.gfx.color(l.color)
-        if s.levels[i] > 0.01 { r.point_light(amon.gfx.PointLight { position: at, color: color.scale(LAMP_POWER * s.levels[i] * beat), distance: l.reach }) }
+        if s.levels[i] > 0.01 { r.point_light(amon.gfx.PointLight { position: at, color: color.scale(LAMP_POWER * s.levels[i] * beat), distance: l.reach, size: LAMP_SIZE, shade: LAMP_SHADE | i.to_u32(), skip: 0.6, beat }) }
         let size = 0.9 + away * 0.012
         let strength = 0.85 * lit * beat * (1.0 - smooth_step(HALO_FROM * 0.6, HALO_FROM, away))
         r.push(amon.gfx.Draw {
@@ -424,6 +429,7 @@ pub fn Sites.frame(mut s: Sites, mut r: amon.gfx.Renderer, mut a: amon.gfx.Asset
     if s.open { load(mut s, mut r, mut a, eye) }
     light_lamps(mut s, mut r, eye, dt)
     let whole = WHOLE_TO[std.num.min(r.settings.vegetation, 3)]
+    let shading: u32 = 0
     for p in s.map.placed {
         if p.kind.to_u64() >= s.buildings.len() || s.buildings[p.kind].stage != .Here { continue }
         // Antes que ninguna otra cuenta: casi todos quedan lejos.
@@ -439,8 +445,14 @@ pub fn Sites.frame(mut s: Sites, mut r: amon.gfx.Renderer, mut a: amon.gfx.Asset
                 let part = if near { c.near[k] } else { c.far[k] }
                 let material = if part.skin == NO_SKIN { part.material } else { s.skins[part.skin].material }
                 if material == 0 { continue }
-                r.push(amon.gfx.Draw { mesh: part.mesh, material, matrix: base.mul(part.place), cast: if part.glass { 0 } else { cast }, order: if part.glass { 5 } else { 0 } })
+                if away < LAMP_FROM * 0.5 && !part.glass { shading += 1 }
+                r.push(amon.gfx.Draw { mesh: part.mesh, material, matrix: base.mul(part.place), cast: if part.glass { 0 } else { cast }, lamps: away < LAMP_FROM && !part.glass, order: if part.glass { 5 } else { 0 } })
             }
         }
+    }
+    // Terminó de llegar un modelo o una textura, o cambió el detalle: las sombras de estos faroles se rehacen.
+    if shading != s.shading {
+        s.shading = shading
+        for i in s.near { r.stir_shades(amon.gfx.vec3(s.map.lamps[i].x, s.map.lamps[i].y, s.map.lamps[i].z), 0.5) }
     }
 }

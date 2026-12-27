@@ -1,0 +1,224 @@
+/// La luz que rebota y el cielo que se ve desde adentro. Una grilla de celdas de un metro alrededor del ojo, girada y corrida como
+/// la casa que tiene cerca: así las paredes caen justo entre dos celdas y la luz de un cuarto nunca se mezcla con la del otro.
+///
+/// `grid.blood` dice qué caras tapan y de qué color son; `solve.blood` reparte la luz. No sabe de placas ni de mensajes:
+/// quien lo usa es el Worker (`world/worker.blood`), y lo dibuja `gfx/bounce.blood`.
+namespace amon.bounce
+
+/// Celdas por lado. Las lee también el shader (`BOUNCE_LOOKUP`).
+pub const WIDE: i64 = 40
+pub const TALL: i64 = 14
+pub const CELLS: u64 = 22400
+/// Lo que se avanza en la lista al pasar a la celda de al lado en +x, +y y +z.
+const STRIDE: [i64; 3] = [1, 1600, 40]
+
+/// De qué es una cara: el color con el que devuelve la luz.
+pub struct Tint {}
+pub const Tint.NONE: u8 = 0
+pub const Tint.TWIG: u8 = 1
+pub const Tint.WOOD: u8 = 2
+pub const Tint.STONE: u8 = 3
+pub const Tint.METAL: u8 = 4
+pub const Tint.CONCRETE: u8 = 5
+pub const Tint.GROUND: u8 = 6
+pub const Tint.ROCK: u8 = 7
+/// Parte de la luz que devuelve cada uno, en rojo, verde y azul.
+const RETURNS: [[f32; 3]; 8] = [
+    [0.0, 0.0, 0.0], [0.34, 0.25, 0.15], [0.36, 0.23, 0.13], [0.36, 0.34, 0.30], [0.33, 0.33, 0.34], [0.38, 0.37, 0.34], [0.14, 0.12, 0.07], [0.22, 0.20, 0.18],
+]
+
+/// Dónde está la grilla: su esquina en el mundo y su giro, como el de las piezas.
+@derive(Copy, Eq)
+pub struct Frame {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub yaw: f64 = 0.0
+}
+
+/// Del mundo a la grilla, en celdas.
+pub fn Frame.inside(f: Frame, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let (sin, cos) = f.yaw.sin_cos()
+    let dx = x - f.x
+    let dz = z - f.z
+    (dx * cos - dz * sin, y - f.y, dx * sin + dz * cos)
+}
+/// De la grilla al mundo.
+pub fn Frame.outside(f: Frame, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let (sin, cos) = f.yaw.sin_cos()
+    (f.x + x * cos + z * sin, f.y + y, f.z - x * sin + z * cos)
+}
+
+pub fn cell_index(x: i64, y: i64, z: i64) -> u64 { ((y * WIDE + z) * WIDE + x).to_u64() }
+pub fn cell_holds(x: i64, y: i64, z: i64) -> bool { x >= 0 && y >= 0 && z >= 0 && x < WIDE && y < TALL && z < WIDE }
+
+pub struct Grid {
+    pub frame: Frame = Frame {}
+    /// Por celda, la cara de +x, la de +y y la de +z: cuáles de sus nueve partes están tapadas.
+    masks: Vec<u16> = []
+    /// De qué son.
+    tints: Vec<u8> = []
+    /// Lo mismo que `masks`, de 0 a 1.
+    pub shut: Vec<f32> = []
+    /// La celda está adentro de algo macizo (suelo, roca, un cimiento): de qué. 0 = no.
+    pub solid: Vec<u8> = []
+    /// Vale la pena calcularla: tiene algo cerca. A las demás les llega todo el cielo.
+    pub busy: Vec<bool> = []
+}
+
+pub fn Grid.new() -> Grid {
+    Grid { masks: Vec.filled(CELLS * 3, 0), tints: Vec.filled(CELLS * 3, 0), shut: Vec.filled(CELLS * 3, 0.0), solid: Vec.filled(CELLS, 0), busy: Vec.filled(CELLS, false) }
+}
+
+pub fn Grid.clear(mut g: Grid, frame: Frame) {
+    g.frame = frame
+    for i in 0..CELLS * 3 {
+        g.masks[i] = 0
+        g.tints[i] = 0
+    }
+    for i in 0..CELLS { g.solid[i] = 0 }
+}
+
+/// Un cuerpo en los ejes de la grilla.
+@derive(Copy)
+priv struct Body { x: f64, y: f64, z: f64, sin: f64, cos: f64, hx: f64, hy: f64, hz: f64, inner: f64 }
+
+priv fn body_of(f: Frame, c: amon.sim.Collider) -> Body {
+    let round = c.kind == amon.sim.ColliderKind.CYLINDER
+    let (x, y, z) = f.inside(c.x, if round { c.y + c.height / 2.0 } else { c.y }, c.z)
+    let (sin, cos) = (c.yaw - f.yaw).sin_cos()
+    // Un cilindro va como la caja que entra adentro.
+    let side = c.radius * 0.8
+    if round { return Body { x, y, z, sin: 0.0, cos: 1.0, hx: side, hy: c.height / 2.0, hz: side, inner: 0.0 } }
+    Body { x, y, z, sin, cos, hx: c.hx, hy: c.hy, hz: c.hz, inner: if c.kind == amon.sim.ColliderKind.PRISM { c.inner } else { 0.0 } }
+}
+
+/// Recorta el tramo [`from`, `to`] a donde `at + t · step` no pasa de `half`; vacío si termina antes de empezar.
+priv fn clip(mut from: f64, mut to: f64, at: f64, step: f64, half: f64) {
+    if step.abs() < 1.0e-9 {
+        if at > half { to = -1.0 }
+        return
+    }
+    let t = (half - at) / step
+    if step > 0.0 { to = to.min(t) } else { from = from.max(t) }
+}
+
+/// ¿El segmento desde (x, y, z) de un metro hacia el eje `axis` toca el cuerpo? Con `length` 0 dice si el punto está adentro.
+priv fn Body.crossed(b: Body, x: f64, y: f64, z: f64, axis: u64, length: f64) -> bool {
+    let dx = x - b.x
+    let dz = z - b.z
+    let lx = dx * b.cos - dz * b.sin
+    let lz = dx * b.sin + dz * b.cos
+    let ly = y - b.y
+    let sx = if axis == 0 { length * b.cos } else if axis == 2 { -length * b.sin } else { 0.0 }
+    let sz = if axis == 0 { length * b.sin } else if axis == 2 { length * b.cos } else { 0.0 }
+    let sy = if axis == 1 { length } else { 0.0 }
+    let from = 0.0
+    let to = 1.0
+    clip(mut from, mut to, ly, sy, b.hy)
+    clip(mut from, mut to, -ly, -sy, b.hy)
+    if b.inner > 0.0 {
+        for k in 0u64..3 { clip(mut from, mut to, lx * amon.sim.PRISM_NX[k] + lz * amon.sim.PRISM_NZ[k], sx * amon.sim.PRISM_NX[k] + sz * amon.sim.PRISM_NZ[k], b.inner) }
+    } else {
+        clip(mut from, mut to, lx, sx, b.hx)
+        clip(mut from, mut to, -lx, -sx, b.hx)
+        clip(mut from, mut to, lz, sz, b.hz)
+        clip(mut from, mut to, -lz, -sz, b.hz)
+    }
+    to >= from
+}
+
+const THIRDS: [f64; 3] = [-0.333, 0.0, 0.333]
+
+/// Suma algo que tapa la luz.
+pub fn Grid.add(mut g: Grid, c: amon.sim.Collider, tint: u8) {
+    let b = body_of(g.frame, c)
+    let reach = if b.inner > 0.0 { b.inner * 2.0 } else { b.hx * b.cos.abs() + b.hz * b.sin.abs() }
+    let deep = if b.inner > 0.0 { b.inner * 2.0 } else { b.hx * b.sin.abs() + b.hz * b.cos.abs() }
+    let x0 = (b.x - reach - 1.0).floor().max(0.0).to_i64()
+    let x1 = (b.x + reach + 1.0).floor().min((WIDE - 1).to_f64()).to_i64()
+    let y0 = (b.y - b.hy - 1.0).floor().max(0.0).to_i64()
+    let y1 = (b.y + b.hy + 1.0).floor().min((TALL - 1).to_f64()).to_i64()
+    let z0 = (b.z - deep - 1.0).floor().max(0.0).to_i64()
+    let z1 = (b.z + deep + 1.0).floor().min((WIDE - 1).to_f64()).to_i64()
+    for y in y0..y1 + 1 {
+        for z in z0..z1 + 1 {
+            for x in x0..x1 + 1 {
+                let i = cell_index(x, y, z)
+                let cx = x.to_f64() + 0.5
+                let cy = y.to_f64() + 0.5
+                let cz = z.to_f64() + 0.5
+                if b.crossed(cx, cy, cz, 0, 0.0) { g.solid[i] = tint }
+                for axis in 0u64..3 {
+                    let mask: u16 = 0
+                    for k in 0u64..9 {
+                        let u = THIRDS[k % 3]
+                        let v = THIRDS[k / 3]
+                        let hit = match axis {
+                            0 => b.crossed(cx, cy + u, cz + v, 0, 1.0)
+                            1 => b.crossed(cx + u, cy, cz + v, 1, 1.0)
+                            _ => b.crossed(cx + u, cy + v, cz, 2, 1.0)
+                        }
+                        if hit { mask |= (1u32 << k.to_u32()).to_u16() }
+                    }
+                    if mask == 0 { continue }
+                    let at = i * 3 + axis
+                    // Manda el que más tapa.
+                    if mask.popcount() >= g.masks[at].popcount() { g.tints[at] = tint }
+                    g.masks[at] |= mask
+                }
+            }
+        }
+    }
+}
+
+/// Maciza la columna (x, z) entre dos alturas de la grilla.
+pub fn Grid.fill(mut g: Grid, x: i64, z: i64, from: f64, to: f64, tint: u8) {
+    for y in 0..TALL {
+        let middle = y.to_f64() + 0.5
+        if middle > from && middle < to { g.solid[cell_index(x, y, z)] = tint }
+    }
+}
+
+/// Hasta cuántas celdas de algo se calcula.
+const NEAR: i64 = 4
+
+/// Cierra la grilla: después de esto se puede repartir luz. `lamps` = celdas con una luz, que también cuentan como algo cerca.
+pub fn Grid.finish(mut g: Grid, lamps: Vec<(i64, i64, i64)>) {
+    let marks: Vec<bool> = Vec.filled(CELLS, false)
+    for i in 0..CELLS {
+        for axis in 0u64..3 {
+            g.shut[i * 3 + axis] = g.masks[i * 3 + axis].popcount().to_f32() / 9.0
+            if g.masks[i * 3 + axis] != 0 { marks[i] = true }
+        }
+    }
+    // Bajo techo de roca, todo: una sala de cueva puede ser más ancha que `NEAR`.
+    for z in 0..WIDE { for x in 0..WIDE {
+        let under = false
+        for down in 1..TALL + 1 {
+            let i = cell_index(x, TALL - down, z)
+            if g.solid[i] == Tint.ROCK { under = true } else if under && g.solid[i] == 0 { marks[i] = true }
+        }
+    } }
+    for (x, y, z) in lamps { if cell_holds(x, y, z) { marks[cell_index(x, y, z)] = true } }
+    // Se agranda de a un eje por vez.
+    for axis in 0u64..3 {
+        let next: Vec<bool> = Vec.filled(CELLS, false)
+        for y in 0..TALL { for z in 0..WIDE { for x in 0..WIDE {
+            let i = cell_index(x, y, z)
+            if !marks[i] { continue }
+            for k in -NEAR..NEAR + 1 {
+                let (px, py, pz) = match axis { 0 => (x + k, y, z), 1 => (x, y + k, z), _ => (x, y, z + k) }
+                if cell_holds(px, py, pz) { next[cell_index(px, py, pz)] = true }
+            }
+        } } }
+        marks = next
+    }
+    g.busy = marks
+}
+
+/// Cuánto tapa la cara entre una celda y la de al lado: 0 a 1. Lo de afuera de la grilla no tapa.
+pub fn Grid.between(g: Grid, x: i64, y: i64, z: i64, axis: u64, forward: bool) -> f64 {
+    let (px, py, pz) = if forward { (x, y, z) } else { match axis { 0 => (x - 1, y, z), 1 => (x, y - 1, z), _ => (x, y, z - 1) } }
+    if cell_holds(px, py, pz) { g.shut[cell_index(px, py, pz) * 3 + axis].to_f64() } else { 0.0 }
+}

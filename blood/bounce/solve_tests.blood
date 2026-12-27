@@ -1,0 +1,116 @@
+namespace amon.bounce
+
+/// Una caja en el mundo, sin girar.
+priv fn slab(x: f64, y: f64, z: f64, hx: f64, hy: f64, hz: f64) -> amon.sim.Collider { amon.sim.Collider { kind: amon.sim.ColliderKind.BOX, x, y, z, hx, hy, hz } }
+
+/// Dos cuartos de 6 × 3 × 6 pegados, de x = 10 a 22 y z = 10 a 16, sobre un suelo a la altura 4. `gap` = con una puerta de 1,1 × 2,2
+/// en la pared de z = 16 del primero.
+priv fn rooms(gap: bool, lamps: Vec<Glow>, frame: Frame) -> Solver {
+    let s = Solver.new()
+    s.grid.clear(frame)
+    for x in 0..WIDE { for z in 0..WIDE { s.grid.fill(x, z, -1.0, 4.0, Tint.GROUND) } }
+    let put: Vec<amon.sim.Collider> = [
+        slab(16.0, 6.9, 13.0, 6.0, 0.1, 3.0), slab(16.0, 5.5, 10.0, 6.0, 1.5, 0.1)
+        slab(10.0, 5.5, 13.0, 0.1, 1.5, 3.0), slab(16.0, 5.5, 13.0, 0.1, 1.5, 3.0), slab(22.0, 5.5, 13.0, 0.1, 1.5, 3.0)
+        slab(19.0, 5.5, 16.0, 3.0, 1.5, 0.1),
+    ]
+    if gap {
+        put.push(slab(10.975, 5.5, 16.0, 0.975, 1.5, 0.1))
+        put.push(slab(14.525, 5.5, 16.0, 1.475, 1.5, 0.1))
+        put.push(slab(12.5, 6.6, 16.0, 0.55, 0.4, 0.1))
+    } else { put.push(slab(13.0, 5.5, 16.0, 3.0, 1.5, 0.1)) }
+    for c in put {
+        let (x, y, z) = frame.outside(c.x, c.y, c.z)
+        s.grid.add(amon.sim.Collider { x, y, z, yaw: frame.yaw, ..c }, Tint.STONE)
+    }
+    s.grid.finish([])
+    s.light(lamps, Sun {})
+    while s.turn() {}
+    s
+}
+priv fn lamp(x: f64, y: f64, z: f64) -> Glow { Glow { x, y, z, red: 4.0, green: 3.0, blue: 2.0, reach: 12.0, size: 0.5 } }
+priv fn sky_in(s: Solver, x: i64, y: i64, z: i64) -> f64 {
+    let most = 0.0
+    for side in 0..SIDES { let (_, _, _, sky) = s.at(x, y, z, side); most = most.max(sky) }
+    most
+}
+priv fn red_in(s: Solver, x: i64, y: i64, z: i64) -> f64 {
+    let least = 1.0e9
+    for side in 0..SIDES { let (red, _, _, _) = s.at(x, y, z, side); least = least.min(red) }
+    least
+}
+
+test "a campo abierto llega todo el cielo y no rebota nada" {
+    let s = rooms(true, [], Frame {})
+    // Pegado a la casa pero por encima del techo: ahí sí se tiran rayos.
+    assert s.grid.busy[cell_index(13, 8, 13)] && !s.grid.busy[cell_index(30, 4, 30)]
+    let (red, _, _, up) = s.at(13, 8, 13, 2)
+    assert red == 0.0 && (up - 1.0).abs() < 0.001 && sky_in(s, 30, 4, 30) == 1.0
+}
+
+test "un cuarto cerrado y sin lámparas queda negro, derecho o girado" {
+    for yaw in [0.0f64, 0.7] {
+        let s = rooms(false, [], Frame { x: 5.0, y: -3.0, z: 9.0, yaw })
+        for x in 10i64..22 { for y in 4i64..7 { for z in 10i64..16 { assert sky_in(s, x, y, z) < 0.002 } } }
+        // Afuera, pegado a la pared, falta la mitad.
+        assert sky_in(s, 12, 5, 17) > 0.8
+    }
+}
+
+test "por la puerta entra claridad, y se apaga hacia el fondo y no pasa al cuarto de al lado" {
+    let s = rooms(true, [], Frame {})
+    let door = sky_in(s, 12, 4, 15)
+    let back = sky_in(s, 14, 4, 10)
+    assert door > 0.15 && back > 0.002 && back < door * 0.4
+    for x in 16i64..22 { for z in 10i64..16 { assert sky_in(s, x, 4, z) < 0.002 } }
+}
+
+test "una lámpara llena de luz su cuarto, también lo que no mira para ella, y no el de al lado" {
+    let s = rooms(false, [lamp(12.5, 4.6, 12.5)], Frame {})
+    for x in 10i64..16 { for y in 4i64..7 { for z in 10i64..16 { assert red_in(s, x, y, z) > 0.01 } } }
+    for x in 16i64..22 { for y in 4i64..7 { for z in 10i64..16 { assert red_in(s, x, y, z) == 0.0 } } }
+    // La piedra devuelve menos azul que rojo: lo que rebota es más cálido que la llama.
+    let (red, _, blue, _) = s.at(14, 5, 14, 3)
+    assert red / blue > 2.0
+}
+
+test "un paso de la grilla lleva consigo lo que ya se sabía" {
+    let s = rooms(false, [lamp(12.5, 4.6, 12.5)], Frame {})
+    let (red, _, _, _) = s.at(14, 5, 14, 3)
+    s.shift(3, 0, -2)
+    let (moved, _, _, _) = s.at(11, 5, 16, 3)
+    assert red == moved
+}
+
+test "el hueco de una puerta queda abierto y el dintel tapa" {
+    let s = rooms(true, [], Frame {})
+    assert s.grid.between(12, 4, 15, 2, true) == 0.0 && s.grid.between(12, 5, 15, 2, true) == 0.0
+    assert s.grid.between(12, 6, 15, 2, true) > 0.6 && s.grid.between(11, 4, 15, 2, true) == 1.0
+    assert s.grid.between(12, 6, 13, 1, true) == 1.0
+}
+
+test "al cerrar la puerta la claridad se va" {
+    let s = rooms(true, [], Frame {})
+    s.grid.add(slab(12.5, 5.1, 16.0, 0.55, 1.1, 0.05), Tint.WOOD)
+    s.grid.finish([])
+    s.turns = 0
+    while s.turn() {}
+    assert sky_in(s, 12, 4, 15) < 0.01
+}
+
+test "bajo tierra se calcula toda la sala, también el medio de una muy ancha" {
+    let s = Solver.new()
+    s.grid.clear(Frame {})
+    // Una sala de 20 × 5 × 20 en la roca, con el terreno a 12.
+    for x in 0..WIDE { for z in 0..WIDE {
+        let inside = x >= 10 && x < 30 && z >= 10 && z < 30
+        s.grid.fill(x, z, -1.0, if inside { 3.0 } else { 12.0 }, Tint.ROCK)
+        if inside { s.grid.fill(x, z, 8.0, 12.0, Tint.ROCK) }
+    } }
+    s.grid.finish([])
+    s.light([], Sun {})
+    while s.turn() {}
+    assert s.grid.busy[cell_index(20, 5, 20)] && sky_in(s, 20, 5, 20) < 0.002
+    // Arriba de todo sigue siendo campo.
+    assert sky_in(s, 20, 13, 20) > 0.9
+}

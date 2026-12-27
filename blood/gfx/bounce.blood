@@ -1,0 +1,150 @@
+/// La grilla de luz que rebota (`amon.bounce`) en la placa: una textura que leen todos los materiales con luz (`BOUNCE_LOOKUP`).
+/// Llega de un Worker varias veces por segundo mientras algo cambia, y de una a otra se pasa de a poco: prender un farol no salta.
+///
+/// Renglones de la textura: por cada uno de los seis lados, `BOUNCE_WIDE` filas (z) con las alturas una al lado de la otra; al
+/// final, un renglón más con qué caras de cada celda tapan. Rojo, verde y azul son luz; el alfa, la parte del cielo que se ve.
+namespace amon.gfx
+
+/// Las medidas de `amon.bounce` (lo controla una prueba de `world`).
+pub const BOUNCE_WIDE: u32 = 40
+pub const BOUNCE_TALL: u32 = 14
+const BOUNCE_W: u32 = 560
+const BOUNCE_H: u32 = 280
+/// Lo que tiene que medir lo que manda el Worker.
+pub const BOUNCE_BYTES: u32 = 1254400
+/// Cuánto se acerca por segundo a lo último que llegó, y cuántos segundos hace falta seguir.
+const BOUNCE_PACE: f64 = 7.0
+const BOUNCE_LAST: f64 = 1.2
+
+/// Dónde está la grilla de este cuadro.
+@derive(Copy)
+pub struct BouncePlace {
+    pub on: bool = false
+    /// Esquina en el mundo y giro.
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub yaw: f64 = 0.0
+    /// Cuánto brilla lo que rebota en este momento respecto de lo normal: el temblor del fuego.
+    pub beat: f64 = 1.0
+    /// Qué parte del cielo ve el ojo, de 0 a 1.
+    pub eye: f64 = 1.0
+}
+
+@derive(std.Default)
+priv struct BounceScreen {
+    fresh: u32 = 0
+    kept: [Target; 2] = [Target {}; 2]
+    turn: u64 = 0
+    /// Ya hay algo en `kept`.
+    filled: bool = false
+    material: u32 = 0
+    /// Celdas que se corrió la grilla desde lo guardado; con `jump`, no sirve lo de antes.
+    shift: [f64; 3] = [0.0; 3]
+    jump: bool = true
+    left: f64 = 0.0
+    time: f64 = 0.0
+}
+
+const BOUNCE_BLEND_FRAGMENT: str = r#"
+uniform sampler2D fresh, past;
+// Corrimiento en celdas y cuánto entra de lo nuevo.
+uniform vec4 blend;
+void main() {
+	ivec2 at = ivec2( gl_FragCoord.xy );
+	vec4 now = texelFetch( fresh, at, 0 );
+	if ( at.y < 240 && blend.w < 1.0 ) {
+		ivec3 from = ivec3( at.x % 40, at.x / 40, at.y % 40 ) + ivec3( blend.xyz );
+		if ( all( greaterThanEqual( from, ivec3( 0 ) ) ) && all( lessThan( from, ivec3( 40, 14, 40 ) ) ) )
+			now = mix( texelFetch( past, ivec2( from.y * 40 + from.x, at.y / 40 * 40 + from.z ), 0 ), now, blend.w );
+	}
+	gl_FragColor = now;
+}
+"#
+
+/// Llegó una grilla. `shift` = cuántas celdas se corrió respecto de la anterior; `.None` = es otra.
+pub fn Renderer.receive_bounce(mut r: Renderer, blob: u32, place: BouncePlace, shift: Option<[i64; 3]>) needs { amon.web.Gl } {
+    if r.glow.fresh == 0 { r.glow.fresh = r.texture(TextureSpec { width: BOUNCE_W, height: BOUNCE_H, format: .Rgba16f }) }
+    r.write_blob_pixels(r.glow.fresh, 0, blob, 0)
+    r.bounce = BouncePlace { beat: r.bounce.beat, eye: r.bounce.eye, ..place }
+    if shift is .Some(by) { for k in 0u64..3 { r.glow.shift[k] += by[k].to_f64() } } else { r.glow.jump = true }
+    r.glow.left = BOUNCE_LAST
+}
+
+/// Acerca lo que se ve a lo que llegó. Va antes de la escena.
+priv fn blend_bounce(mut r: Renderer) needs { amon.web.Gl } {
+    let passed = (r.time - r.glow.time).max(0.0)
+    r.glow.time = r.time
+    if r.glow.fresh == 0 { return }
+    // Sin destinos de 16 bits (calidad baja) se ve directo lo que llega, y lo guardado deja de servir.
+    if !r.screen.post.hdr {
+        r.glow.filled = false
+        return
+    }
+    if !r.glow.filled { r.glow.left = BOUNCE_LAST }
+    if r.glow.left <= 0.0 { return }
+    r.glow.left -= passed
+    if r.glow.material == 0 {
+        r.glow.material = r.material(screen_material("rebote", BOUNCE_BLEND_FRAGMENT, ["fresh", "past"], [Uniform { name: "blend", size: 4, values: [0.0, 0.0, 0.0, 1.0] }], .Opaque))
+        for i in 0..2 { r.glow.kept[i] = new_target(mut r, BOUNCE_W, BOUNCE_H, .Rgba16f, true) }
+    }
+    if !screen_program(mut r, r.glow.material) { return }
+    let jump = r.glow.jump || !r.glow.filled || passed <= 0.0 || r.glow.left <= 0.0
+    let part = if jump { 1.0 } else { 1.0 - (-passed * BOUNCE_PACE).exp() }
+    r.set_uniform(r.glow.material, "blend", [r.glow.shift[0].to_f32(), r.glow.shift[1].to_f32(), r.glow.shift[2].to_f32(), part.to_f32()])
+    r.set_texture(r.glow.material, "fresh", r.glow.fresh)
+    r.set_texture(r.glow.material, "past", r.glow.kept[r.glow.turn].texture)
+    r.glow.turn = 1 - r.glow.turn
+    pass(mut r, r.glow.kept[r.glow.turn], r.glow.material)
+    r.glow.filled = true
+    r.glow.jump = false
+    r.glow.shift = [0.0; 3]
+}
+
+/// La que leen los materiales.
+priv fn bounce_texture(r: Renderer) -> u32 { if !r.bounce.on || r.glow.fresh == 0 { r.noise_texture } else if r.glow.filled && r.screen.post.hdr { r.glow.kept[r.glow.turn].texture } else { r.glow.fresh } }
+
+/// En las cuentas del shader, adentro de una casa cerrada siempre queda este poquito de la luz de afuera: a oscuras, pero no a ciegas.
+pub const BOUNCE_LOOKUP: str = r#"
+#ifndef BOUNCE_LOOKUP
+#define BOUNCE_LOOKUP
+	#define BOUNCE_BLIND 0.045
+	// El ojo compensa la penumbra: con menos de 1, la claridad que entra por una puerta se nota hasta el fondo.
+	#define BOUNCE_DUSK 0.62
+	uniform sampler2D bounceMap;
+	/// Un lado (0 a 5) en un punto de la grilla, en celdas.
+	vec4 bounceSide( float side, vec3 at ) {
+		float level = at.y - 0.5;
+		float low = min( floor( level ), 12.0 );
+		vec2 scale = vec2( 1.0 / 560.0, 1.0 / 280.0 );
+		float row = ( side * 40.0 + at.z ) * scale.y;
+		return mix( textureLod( bounceMap, vec2( ( low * 40.0 + at.x ) * scale.x, row ), 0.0 ), textureLod( bounceMap, vec2( ( low * 40.0 + 40.0 + at.x ) * scale.x, row ), 0.0 ), clamp( level - low, 0.0, 1.0 ) );
+	}
+	/// Lo que rebota hacia una superficie y qué parte del cielo le llega. `facing` = para dónde mira la cara, y `toward`, con su relieve.
+	vec4 bounceAt( vec3 world, vec3 facing, vec3 toward ) {
+		vec3 gap = world - bouncePlace.xyz;
+		mat3 turn = mat3( bounceTurn.x, 0.0, bounceTurn.y, 0.0, 1.0, 0.0, - bounceTurn.y, 0.0, bounceTurn.x );
+		vec3 at = turn * gap;
+		vec3 edge = min( at, vec3( 40.0, 14.0, 40.0 ) - at );
+		float inner = clamp( min( edge.x, min( edge.y, edge.z ) ) * 0.4, 0.0, 1.0 );
+		if ( inner <= 0.0 ) return vec4( 0.0, 0.0, 0.0, 1.0 );
+		// Medio metro para adelante: en la celda que tiene enfrente, no en la que está adentro de la pared.
+		at = clamp( at + turn * facing * 0.5, vec3( 0.5 ), vec3( 39.5, 13.5, 39.5 ) );
+		vec3 cell = floor( at );
+		vec3 off = at - cell - 0.5;
+		// Donde la cara de al lado tapa, no se mezcla con la otra celda.
+		vec3 walls = texelFetch( bounceMap, ivec2( int( cell.y * 40.0 + cell.x ), 240 + int( cell.z ) ), 0 ).rgb;
+		vec3 ahead = floor( walls / 16.0 );
+		at = cell + 0.5 + off * ( 1.0 - mix( walls - ahead * 16.0, ahead, step( 0.0, off ) ) / 15.0 );
+		vec3 n = turn * toward;
+		// Casi todo mira derecho a un lado: lo que pesa poco no se lee.
+		vec3 share = max( n * n - 0.06, 0.0 );
+		share /= share.x + share.y + share.z;
+		vec4 sum = vec4( 0.0 );
+		if ( share.x > 0.0 ) sum += share.x * bounceSide( n.x > 0.0 ? 0.0 : 1.0, at );
+		if ( share.y > 0.0 ) sum += share.y * bounceSide( n.y > 0.0 ? 2.0 : 3.0, at );
+		if ( share.z > 0.0 ) sum += share.z * bounceSide( n.z > 0.0 ? 4.0 : 5.0, at );
+		return mix( vec4( 0.0, 0.0, 0.0, 1.0 ), vec4( sum.rgb * bounceTurn.z, mix( BOUNCE_BLIND, 1.0, pow( clamp( sum.a, 0.0001, 1.0 ), BOUNCE_DUSK ) ) ), inner );
+	}
+#endif
+"#

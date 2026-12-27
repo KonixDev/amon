@@ -13,6 +13,7 @@ Reemplaza a Three.js. Está hecho a la medida de `client/src/render/`: lo que es
 | `post.blood` | lo que va después de la escena: oclusión, niebla con volumen, reflejos, suavizado temporal, exposición, brillo, corrección de color (`Grade`) y números de la niebla baja (`Mist`) |
 | `batch.blood` | lotes (`BatchedMesh`) |
 | `shades.blood` | la sombra de las luces puntuales: seis mapas por luz, guardados de un cuadro al otro |
+| `bounce.blood` | la grilla de luz que rebota: la sube, la funde y la cuenta que hacen los materiales |
 | `assets.blood` | `Assets`: pedir y subir archivos de a poco |
 | `demo/` | todo lo anterior junto, en una página |
 
@@ -49,7 +50,7 @@ Las texturas que llegan jugando suben con `write_image_rows` y los `.glb` se lee
 | reflejos | a media resolución, un rayo por punto liso (rugosidad menor a 0,5) | `reflections: 0` | 0,05 ms |
 | unión | escena × oclusión + reflejos + niebla | sola, si no hay ninguno de los de arriba | 0,12 ms |
 | suavizado temporal | proyección corrida, historia buscada con la profundidad y recortada por los vecinos; si la escena tiene menos píxeles que el canvas, los completa | `temporal: false` | 0,23 ms |
-| exposición | un píxel que se acostumbra de a poco, de 0,78 a 1,18 | `adapt: false` | 0,03 ms |
+| exposición | un píxel que se acostumbra de a poco, de 0,78 a 1,18; con el cuadro lleno de luz baja hasta 0,3 | `adapt: false` | 0,03 ms |
 | brillo | de 1/4 a 1/64 | `bloom: false` | 0,04 ms |
 | final (+ FXAA) | nitidez, viñeta, curva ACES, `Grade`, sRGB | `fxaa: false` | 0,08 ms |
 

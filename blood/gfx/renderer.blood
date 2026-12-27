@@ -47,7 +47,9 @@ const UNIT_SHADOW_PLAIN: u32 = 20
 const UNIT_BIOME: u32 = 21
 /// Los mapas de sombra de las luces puntuales (`shades.blood`).
 const UNIT_SHADE: u32 = 22
-const UNITS: u64 = 23
+/// La luz que rebota (`bounce.blood`).
+const UNIT_BOUNCE: u32 = 23
+const UNITS: u64 = 24
 
 /// Cada pasada tiene su tramo del bloque `Frame`, alineado a 256 bytes.
 const FRAME_STRIDE: u64 = 640
@@ -365,6 +367,10 @@ pub struct PointLight {
     pub skip: f64 = 0.0
     /// Bajo tierra: luz del día que llega a ese lugar, de 0 a 1. `.None` = afuera.
     pub buried: Option<f64> = .None
+    /// Cuánto de `color` es temblor en este momento: 1 = lo normal.
+    pub beat: f64 = 1.0
+    /// Un destello: dura tan poco que no se le calcula el rebote.
+    pub brief: bool = false
 }
 
 /// La cueva que está cerca: qué hay bajo tierra y cuánta luz del día le llega (`CAVE_LOOKUP` en `shader.blood`).
@@ -447,7 +453,7 @@ pub struct Draw {
 priv struct State {
     program: u32 = 0
     vao: u32 = 0
-    textures: [u32; 23] = [0; 23]
+    textures: [u32; 24] = [0; 24]
     /// Unidad activa: sobre ella escriben las subidas.
     unit: u32 = 99
     cull: u32 = 0
@@ -477,6 +483,11 @@ pub struct Renderer {
     pub settings_version: u32 = 0
     pub mist: Mist = Mist {}
     pub cave: CaveShade = CaveShade {}
+    /// La luz que rebota alrededor del ojo.
+    pub bounce: BouncePlace = BouncePlace {}
+    /// Todas las luces puntuales de este cuadro, también las que no se ven: sus rebotes sí.
+    pub glows: Vec<PointLight> = []
+    priv glow: BounceScreen = BounceScreen {}
     /// Altura del suelo alrededor de la cámara: de ahí para arriba se afinan los bancos de niebla.
     pub ground: f64 = 0.0
     /// Segundos: el `time` de los shaders.
@@ -1081,6 +1092,7 @@ priv fn settle(mut r: Renderer, program: u32, wait: bool) needs { amon.web.Gl } 
     sampler(gl, "noiseMap", UNIT_NOISE)
     sampler(gl, "biomeMap", UNIT_BIOME)
     sampler(gl, "caveMap", UNIT_CAVE)
+    sampler(gl, "bounceMap", UNIT_BOUNCE)
     sampler(gl, "boneTexture", UNIT_BONES)
     sampler(gl, "batchingTexture", UNIT_BATCH)
     sampler(gl, "batchingIdTexture", UNIT_BATCH_IDS)
@@ -1303,6 +1315,7 @@ pub fn Renderer.begin_frame(mut r: Renderer, camera: Camera) needs { amon.web.Gl
     r.triangles = 0
     r.waiting = 0
     r.lights.clear()
+    r.glows.clear()
     r.draws.clear()
     r.draw_programs.clear()
     r.opaque.clear()
@@ -1320,7 +1333,9 @@ pub fn Renderer.begin_frame(mut r: Renderer, camera: Camera) needs { amon.web.Gl
 /// Luz puntual de este cuadro. Entran 8, 14 o `MAX_POINT_LIGHTS` según las sombras; las que sobran se ignoran.
 pub fn Renderer.point_light(mut r: Renderer, light: PointLight) {
     let most: u64 = if r.settings.shadows >= 2 { MAX_POINT_LIGHTS } else if r.settings.shadows == 1 { 14 } else { 8 }
-    if r.lights.len() >= most || light.color == vec3(0.0, 0.0, 0.0) { return }
+    if light.color == vec3(0.0, 0.0, 0.0) { return }
+    if !light.brief { r.glows.push(light) }
+    if r.lights.len() >= most { return }
     // La que no toca nada de lo que se ve no cuesta: su sombra queda guardada para cuando se dé vuelta.
     if light.distance > 0.0 && !r.frustum.sphere(Sphere { center: light.position, radius: light.distance }) { return }
     r.lights.push(light)
@@ -1480,6 +1495,10 @@ priv fn fill_frame(mut r: Renderer, slot: u64) {
     // Lo que después se agranda lee las texturas como si ya tuviera el tamaño final: sin esto queda lavado.
     let bias = (r.width.to_f64() / r.out_width.to_f64()).min(1.0).log2()
     put(mut r.frame, rest + 68, vec3(r.cave.base, r.cave.side, r.cave.eye), bias)
+    let b = r.bounce
+    let (sin, cos) = b.yaw.sin_cos()
+    put(mut r.frame, rest + 72, vec3(b.x, b.y, b.z), if b.on && r.glow.fresh != 0 { 1.0 } else { 0.0 })
+    put(mut r.frame, rest + 76, vec3(cos, sin, b.beat), b.eye)
 }
 
 priv fn use_frame(mut r: Renderer, slot: u32) needs { amon.web.Gl } {
@@ -1712,6 +1731,8 @@ pub fn Renderer.end_frame(mut r: Renderer) needs { amon.web.Gl } {
     }
 
     draw_shades(mut r)
+    blend_bounce(mut r)
+    bind(mut r, UNIT_BOUNCE, bounce_texture(r))
 
     amon.web.Gl.bind_framebuffer(scene_framebuffer(mut r))
     amon.web.Gl.viewport(0, 0, r.width, r.height)

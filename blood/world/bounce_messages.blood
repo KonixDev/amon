@@ -1,0 +1,216 @@
+/// Los mensajes de la luz que rebota y lo que hace el Worker con ellos. Los demás, en `messages.blood`.
+namespace amon.world
+
+/// Una pieza que puede tapar la luz.
+@derive(Copy, Eq)
+pub struct Screening { pub piece: u8, pub tier: u8, pub state: u8, pub x: f64, pub y: f64, pub z: f64, pub yaw: f64 }
+
+/// Otra vuelta de luz. El Worker guarda lo de la anterior: va solo lo que cambió.
+pub struct BounceRequest {
+    pub frame: amon.bounce.Frame = amon.bounce.Frame {}
+    /// Es otra grilla: lo de antes no sirve.
+    pub fresh: bool = false
+    /// Celdas que se corrió desde el pedido anterior.
+    pub shift: [i64; 3] = [0; 3]
+    /// Qué hay alrededor, si cambió.
+    pub pieces: Option<Vec<Screening>> = .None
+    /// Las luces, si cambiaron.
+    pub light: Option<(Vec<amon.bounce.Glow>, amon.bounce.Sun)> = .None
+}
+
+const MOST_SCREENING: u64 = 20000
+const MOST_GLOWS: u64 = 64
+
+pub fn write_bounce(mut out: std.bytes.Bytes, id: u32, q: BounceRequest) {
+    start_message(mut out, MSG_BOUNCE, id)
+    for v in [q.frame.x, q.frame.y, q.frame.z, q.frame.yaw] { put_f64(mut out, v) }
+    out.push_byte(if q.fresh { 1 } else { 0 })
+    for v in q.shift { put_f64(mut out, v.to_f64()) }
+    if q.pieces is .Some(list) {
+        out.push_byte(1)
+        out.push_u32_le(list.len().to_u32())
+        for p in list {
+            out.push_byte(p.piece)
+            out.push_byte(p.tier)
+            out.push_byte(p.state)
+            for v in [p.x, p.y, p.z, p.yaw] { put_f64(mut out, v) }
+        }
+    } else { out.push_byte(0) }
+    if q.light is .Some((lamps, sun)) {
+        out.push_byte(1)
+        for v in [sun.x, sun.y, sun.z, sun.red, sun.green, sun.blue] { put_f64(mut out, v) }
+        out.push_u32_le(lamps.len().to_u32())
+        for l in lamps { for v in [l.x, l.y, l.z, l.red, l.green, l.blue, l.reach, l.size, l.aim_x, l.aim_y, l.aim_z] { put_f64(mut out, v) } }
+    } else { out.push_byte(0) }
+}
+
+/// Nada infinito ni que no sea un número: más adelante se vuelve una celda.
+priv fn take_finite(mut r: std.bytes.Reader) -> Option<f64> {
+    let v = take_f64(mut r)?
+    if v.is_finite() && v.abs() < 1.0e6 { .Some(v) } else { .None }
+}
+
+pub fn read_bounce(body: [u8]) -> Option<BounceRequest> {
+    let r = std.bytes.Reader.new(body)
+    let q = BounceRequest {}
+    q.frame.x = take_finite(mut r)?
+    q.frame.y = take_finite(mut r)?
+    q.frame.z = take_finite(mut r)?
+    q.frame.yaw = take_finite(mut r)?
+    q.fresh = r.u8()? == 1
+    for k in 0u64..3 { q.shift[k] = take_finite(mut r)?.max(-100.0).min(100.0).to_i64() }
+    if r.u8()? == 1 {
+        let count = r.u32_le()?.to_u64()
+        if count > MOST_SCREENING { return .None }
+        let list: Vec<Screening> = Vec.with_capacity(count)
+        for _ in 0..count {
+            let piece = r.u8()?
+            let tier = r.u8()?
+            let state = r.u8()?
+            let x = take_finite(mut r)?
+            let y = take_finite(mut r)?
+            let z = take_finite(mut r)?
+            list.push(Screening { piece, tier, state, x, y, z, yaw: take_finite(mut r)? })
+        }
+        q.pieces = .Some(list)
+    }
+    if r.u8()? == 1 {
+        let sun: [f64; 6] = [0.0; 6]
+        for k in 0u64..6 { sun[k] = take_finite(mut r)? }
+        let count = r.u32_le()?.to_u64()
+        if count > MOST_GLOWS { return .None }
+        let lamps: Vec<amon.bounce.Glow> = []
+        for _ in 0..count {
+            let v: [f64; 11] = [0.0; 11]
+            for k in 0u64..11 { v[k] = take_finite(mut r)? }
+            lamps.push(amon.bounce.Glow { x: v[0], y: v[1], z: v[2], red: v[3], green: v[4], blue: v[5], reach: v[6], size: v[7], aim_x: v[8], aim_y: v[9], aim_z: v[10] })
+        }
+        q.light = .Some((lamps, amon.bounce.Sun { x: sun[0], y: sun[1], z: sun[2], red: sun[3], green: sun[4], blue: sun[5] }))
+    }
+    .Some(q)
+}
+
+pub fn write_bounce_done(mut out: std.bytes.Bytes, id: u32, more: bool) {
+    start_message(mut out, MSG_BOUNCE_DONE, id)
+    out.push_byte(if more { 1 } else { 0 })
+}
+
+/// Lo que se guarda entre pedido y pedido.
+pub struct BounceDesk {
+    solver: amon.bounce.Solver
+    pieces: Vec<Screening> = []
+    lamps: Vec<amon.bounce.Glow> = []
+    sun: amon.bounce.Sun = amon.bounce.Sun {}
+    sites: amon.sites.SiteMap
+    solids: Vec<amon.sim.Collider> = []
+}
+pub fn BounceDesk.new(w: amon.worldgen.World) -> BounceDesk { BounceDesk { solver: amon.bounce.Solver.new(), sites: amon.sites.SiteMap.new(w) } }
+
+priv fn tint_of(tier: u8) -> u8 {
+    match tier {
+        amon.protocol.Tier.WOOD => amon.bounce.Tint.WOOD
+        amon.protocol.Tier.TWIG => amon.bounce.Tint.TWIG
+        amon.protocol.Tier.METAL => amon.bounce.Tint.METAL
+        _ => amon.bounce.Tint.STONE
+    }
+}
+
+/// Medio lado de la grilla con sus esquinas, y lo que puede asomar una pieza.
+const GRID_REACH: f64 = 34.0
+
+/// Arma otra vez qué tapa la luz: suelo, cuevas, edificios de los sitios y piezas.
+priv fn rebuild(mut d: BounceDesk, w: amon.worldgen.World, mut caves: amon.caves.CaveMap, frame: amon.bounce.Frame) {
+    let half = amon.bounce.WIDE.to_f64() / 2.0
+    let (mx, _, mz) = frame.outside(half, 0.0, half)
+    d.solver.grid.clear(frame)
+    caves.dig_near(w, mx - GRID_REACH, mz - GRID_REACH, mx + GRID_REACH, mz + GRID_REACH)
+    let dug = caves.touches(mx - GRID_REACH, mz - GRID_REACH, mx + GRID_REACH, mz + GRID_REACH)
+    for z in 0..amon.bounce.WIDE {
+        for x in 0..amon.bounce.WIDE {
+            let (px, _, pz) = frame.outside(x.to_f64() + 0.5, 0.0, z.to_f64() + 0.5)
+            let top = amon.worldgen.height_at(w, px, pz) - frame.y
+            if dug && caves.at(px, pz) is .Some(gap) && gap.floor < gap.roof {
+                d.solver.grid.fill(x, z, -1.0, (gap.floor - frame.y).min(top), amon.bounce.Tint.ROCK)
+                d.solver.grid.fill(x, z, gap.roof - frame.y, top, amon.bounce.Tint.ROCK)
+            } else { d.solver.grid.fill(x, z, -1.0, top, amon.bounce.Tint.GROUND) }
+        }
+    }
+    d.solids.clear()
+    d.sites.colliders(mx - GRID_REACH, mz - GRID_REACH, mx + GRID_REACH, mz + GRID_REACH, mut d.solids)
+    for c in d.solids { d.solver.grid.add(c, amon.bounce.Tint.CONCRETE) }
+    for p in d.pieces {
+        d.solids.clear()
+        amon.game.piece_colliders(amon.game.PlacedPiece { id: 1, piece: p.piece, pos: amon.protocol.Vec3 { x: p.x, y: p.y, z: p.z }, yaw: p.yaw, state: p.state }, mut d.solids)
+        for c in d.solids { d.solver.grid.add(c, tint_of(p.tier)) }
+    }
+}
+
+/// Atiende un pedido y deja la textura en `out`. Devuelve si conviene pedir otra vuelta.
+pub fn BounceDesk.serve(mut d: BounceDesk, w: amon.worldgen.World, mut caves: amon.caves.CaveMap, move q: BounceRequest, mut out: std.bytes.Bytes) -> bool {
+    let moved = q.shift != [0i64; 3]
+    if q.fresh { d.solver.reset() } else if moved { d.solver.shift(q.shift[0], q.shift[1], q.shift[2]) }
+    let shaped = q.fresh || moved || q.pieces.is_some()
+    if q.pieces is .Some(list) { d.pieces = list.clone() }
+    if q.light is .Some((lamps, sun)) {
+        d.lamps = lamps.clone()
+        d.sun = sun
+    }
+    if shaped { rebuild(mut d, w, mut caves, q.frame) }
+    if shaped || q.light.is_some() {
+        let spots: Vec<(i64, i64, i64)> = []
+        for l in d.lamps {
+            let (x, y, z) = q.frame.inside(l.x, l.y, l.z)
+            spots.push((x.floor().to_i64(), y.floor().to_i64(), z.floor().to_i64()))
+        }
+        d.solver.grid.finish(spots)
+        d.solver.light(d.lamps, d.sun)
+        d.solver.turns = 0
+    }
+    let more = d.solver.turn()
+    pack_bounce(d.solver, mut out)
+    more
+}
+
+/// Una celda maciza no tiene luz propia, pero el relieve del suelo la asoma: va el promedio de las de al lado que no tapa nada.
+priv fn beside(s: amon.bounce.Solver, x: i64, y: i64, z: i64, side: u64) -> (f64, f64, f64, f64) {
+    let sum: [f64; 4] = [0.0; 4]
+    let count: f64 = 0.0
+    for a in 0u64..3 {
+        for forward in [true, false] {
+            let by: i64 = if forward { 1 } else { -1 }
+            let (px, py, pz) = match a { 0 => (x + by, y, z), 1 => (x, y + by, z), _ => (x, y, z + by) }
+            if !amon.bounce.cell_holds(px, py, pz) || s.grid.solid[amon.bounce.cell_index(px, py, pz)] != 0 || s.grid.between(x, y, z, a, forward) > 0.5 { continue }
+            let (red, green, blue, sky) = s.at(px, py, pz, side)
+            sum[0] += red
+            sum[1] += green
+            sum[2] += blue
+            sum[3] += sky
+            count += 1.0
+        }
+    }
+    if count == 0.0 { return (0.0, 0.0, 0.0, 0.0) }
+    (sum[0] / count, sum[1] / count, sum[2] / count, sum[3] / count)
+}
+
+/// Los renglones que espera `gfx/bounce.blood`.
+pub fn pack_bounce(s: amon.bounce.Solver, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.reserve(amon.gfx.BOUNCE_BYTES.to_u64())
+    for side in 0..amon.bounce.SIDES {
+        for z in 0..amon.bounce.WIDE { for y in 0..amon.bounce.TALL { for x in 0..amon.bounce.WIDE {
+            let i = amon.bounce.cell_index(x, y, z)
+            let (red, green, blue, sky) = if s.grid.solid[i] != 0 { beside(s, x, y, z, side) } else { s.at(x, y, z, side) }
+            out.push_u16_le(amon.gfx.half(red))
+            out.push_u16_le(amon.gfx.half(green))
+            out.push_u16_le(amon.gfx.half(blue))
+            out.push_u16_le(amon.gfx.half(sky))
+        } } }
+    }
+    for z in 0..amon.bounce.WIDE { for y in 0..amon.bounce.TALL { for x in 0..amon.bounce.WIDE {
+        for a in 0u64..3 {
+            let ahead = (s.grid.between(x, y, z, a, true) * 15.0).round()
+            out.push_u16_le(amon.gfx.half(ahead * 16.0 + (s.grid.between(x, y, z, a, false) * 15.0).round()))
+        }
+        out.push_u16_le(0)
+    } } }
+}

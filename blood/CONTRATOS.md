@@ -13,6 +13,7 @@
 | `server` | `amon.server` | servidor | `server/src/` |
 | `sites` | `amon.sites` | edificios de los sitios: rumbo, cajas de choque, faroles y lugares de botín; un archivo de datos por edificio, que escribe Blender | – |
 | `caves` | `amon.caves` | cuevas: plano por módulos según la semilla, grilla de piso y techo, luz, vetas y lugares de adentro | – |
+| `bounce` | `amon.bounce` | la luz que rebota y el cielo que se ve desde adentro, en una grilla alrededor del ojo; corre en un Worker | – |
 | `web` | `amon.web` | puente con el navegador: declaraciones en Blood y `puente/*.ts` | lo que toca el DOM |
 | `gfx` | `amon.gfx` | WebGL2: shaders, sombras, `.glb`, texturas | Three.js |
 | `ui` | `amon.ui` | interfaz: estado → árbol de elementos | `client/src/ui/`, `textos.ts` |
@@ -170,7 +171,7 @@ Las reglas están en `game/survival.blood` (puras, con todos los números para a
 - **Protocolo 9.** `PlayerFlag.TORCH_LIT` = 128: la antorcha que lleva en la mano está prendida, en `Snapshot.me` y en los demás. Con el 64 de los guardias (`RELOADING`) ya no queda ningún bit libre. No hay mensaje nuevo: `UseItem { slot }` con la antorcha en la mano la prende o la apaga. `Invalid` = no la tiene en la mano; `Water` = está nadando.
 - **Manda el servidor** (`Player.torch` y `torch_lit`, en `players/actions.blood`). Apagada no calienta ni la ven los animales y los guardias. La apagan nadar, morir y quedarse sin ninguna; guardada no alumbra y al sacarla sigue prendida. No se guarda en la partida: quien vuelve a entrar la tiene apagada.
 - **En la pantalla:** clic derecho; con ella en la mano no se apunta, y `AIM` no se manda.
-- **Luces de las piezas:** los números, en `entities/lamps.blood`. A la vez alumbran 6, 8, 10 o 14 según la calidad de las sombras, las más cercanas; desde media, cada una con su sombra. En baja no hay sombra y la luz pasa las paredes. Los edificios de los sitios tampoco les hacen sombra.
+- **Luces de las piezas:** los números, en `entities/lamps.blood`. Lo que rebota en las paredes va aparte, en todas las calidades (`README.md`, «Las luces y la antorcha»). A la vez alumbran 6, 8, 10 o 14 según la calidad de las sombras, las más cercanas; desde media, cada una con su sombra. En baja no hay sombra y la luz pasa las paredes. Los edificios de los sitios también les hacen sombra, y sus faroles tienen la suya.
 
 ## Golpes y punto marcado
 - **El golpe sale en el contacto.** El clic arranca el brazo; `Swing` se manda `contact_ms` después (`game/swings.blood`), con la mira de ese momento. Cambiar de objeto, morir o cortarse la conexión lo cancelan. El servidor no conoce esos tiempos: para él la cadencia sigue siendo `interval_ms`, contada de golpe a golpe.

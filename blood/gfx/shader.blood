@@ -120,6 +120,10 @@ layout(std140) uniform Frame {
 	// suavizado temporal cuando agranda.
 	vec4 cave;
 	vec4 caveLook;
+	// La luz que rebota (`BouncePlace`): esquina de la grilla y 1 si hay. Después, coseno y seno de su giro, cuánto tiembla y qué
+	// parte del cielo ve el ojo.
+	vec4 bouncePlace;
+	vec4 bounceTurn;
 };
 "#
 
@@ -772,6 +776,7 @@ pub const CAVE_LOOKUP: str = r#"
 const LIGHTS_PARS_BEGIN: str = r#"
 #include <sky_lookup>
 #include <cave_lookup>
+#include <bounce_lookup>
 #define AMBIENT_WALLS 0.5
 #define AMBIENT_SIDE 0.2
 uniform bool receiveShadow;
@@ -904,7 +909,7 @@ vec3 computeMultiBounceOcclusion( const in float visibility, const in vec3 albed
 "#
 
 /// La sombra de las luces puntuales: seis caras por luz, cada una en su capa. `away` va de la luz al punto y `facing` es la
-/// normal, las dos en el mundo. Las caras son las de `shade_view` en `renderer.blood`.
+/// normal, las dos en el mundo. `blur` = cuánto se ablanda el borde: más cuanto más grande es la fuente. Las caras son las de `shade_view` en `renderer.blood`.
 const LAMP_SHADOW_PARS_FRAGMENT: str = r#"
 #ifndef LOW_QUALITY
 	uniform sampler2DArrayShadow lampShade;
@@ -919,13 +924,13 @@ const LAMP_SHADOW_PARS_FRAGMENT: str = r#"
 		float major = max( size.x, max( size.y, size.z ) );
 		return vec4( at.xy / major * look.y * 0.5 + 0.5, look.x + at.z, LAMP_DEPTH( major * 0.995 ) );
 	}
-	float getLampShadow( vec4 look, vec3 away, vec3 facing ) {
+	float getLampShadow( vec4 look, vec3 away, vec3 facing, float blur ) {
 		// Un poco despegado de la superficie, más cuanto más grande es el texel a esa distancia.
 		vec4 at = lampPlace( look, away + facing * ( 0.015 + length( away ) * look.z * 1.5 ) );
 		float depth = at.w;
 		float phi = fract( 52.9829189 * fract( dot( gl_FragCoord.xy + shadowFx.w, vec2( 0.06711056, 0.00583715 ) ) ) ) * PI2;
 		// Tres lecturas en el borde del redondel. Si dicen lo mismo, es eso: solo la penumbra paga las demás.
-		vec2 spin = vec2( cos( phi ), sin( phi ) ) * 0.011;
+		vec2 spin = vec2( cos( phi ), sin( phi ) ) * blur;
 		float layer = at.z;
 		float light = texture( lampShade, vec4( at.xy + spin, layer, depth ) )
 			+ texture( lampShade, vec4( at.xy + vec2( - 0.5 * spin.x - 0.866 * spin.y, 0.866 * spin.x - 0.5 * spin.y ), layer, depth ) )
@@ -936,7 +941,7 @@ const LAMP_SHADOW_PARS_FRAGMENT: str = r#"
 		for ( int k = 0; k < 10; k ++ ) {
 			if ( k >= taps ) break;
 			float turn = float( k ) * 2.399963229728653 + phi + 0.5;
-			light += texture( lampShade, vec4( at.xy + vec2( cos( turn ), sin( turn ) ) * sqrt( ( float( k ) + 0.5 ) / float( taps ) ) * 0.011, layer, depth ) );
+			light += texture( lampShade, vec4( at.xy + vec2( cos( turn ), sin( turn ) ) * sqrt( ( float( k ) + 0.5 ) / float( taps ) ) * blur, layer, depth ) );
 		}
 		return light / float( taps + 3 );
 	}
@@ -1235,7 +1240,7 @@ for ( int i = 0; i < pointLights; i ++ ) {
 	#ifndef LOW_QUALITY
 		if ( pointLightShade[ i ].x >= 0.0 ) {
 			// Lo que ya casi no llega no paga la sombra, y donde da la sombra no se hace ninguna otra cuenta.
-			float lit = max( directLight.color.r, directLight.color.g ) * toneMappingExposure < 0.004 ? 0.0 : getLampShadow( pointLightShade[ i ], - ( vec4( lVector, 0.0 ) * viewMatrix ).xyz, lampFacing );
+			float lit = max( directLight.color.r, directLight.color.g ) * toneMappingExposure < 0.004 ? 0.0 : getLampShadow( pointLightShade[ i ], - ( vec4( lVector, 0.0 ) * viewMatrix ).xyz, lampFacing, 0.009 + 0.008 * min( sqrt( lampAim.w ), 1.2 ) );
 			if ( lit <= 0.0 ) continue;
 			directLight.color *= lit;
 		}
@@ -1260,6 +1265,16 @@ float mirrorShare = 1.0 - smoothstep( 0.3, 0.7, material.roughness );
 if ( mirrorShare > 0.0 ) radiance = mix( radiance, skyReflection( normalize( ( vec4( bounceDir, 0.0 ) * viewMatrix ).xyz ), material.roughness ), mirrorShare );
 irradiance *= caveHere.x;
 radiance *= caveHere.x;
+// Bajo techo llega solo el cielo que entra por los huecos, y se suma lo que devuelven las paredes.
+if ( bouncePlace.w > 0.5 ) {
+	// Lo que va en la mano recibe lo mismo que la cara de quien lo lleva.
+	vec3 bounceFacing = ( vec4( nonPerturbedNormal, 0.0 ) * viewMatrix ).xyz;
+	vec4 around = bounceAt( cameraPosition + ( drawExtra.w > 0.5 ? vec3( 0.0 ) : ( vec4( - vViewPosition, 0.0 ) * viewMatrix ).xyz ), drawExtra.w > 0.5 ? vec3( 0.0 ) : bounceFacing, ( vec4( geometryNormal, 0.0 ) * viewMatrix ).xyz );
+	if ( drawExtra.w > 0.5 ) around.rgb *= 0.55;
+	if ( caveHere.y > 0.5 ) around.a = 1.0;
+	irradiance = irradiance * around.a + around.rgb;
+	radiance = radiance * around.a + around.rgb * RECIPROCAL_PI;
+}
 "#
 const LIGHTS_FRAGMENT_END: str = r#"
 RE_IndirectDiffuse( irradiance, material, reflectedLight );
@@ -1371,6 +1386,7 @@ priv fn chunk(name: view str) -> Option<str> {
         "alphatest_pars_fragment" => ALPHATEST_PARS_FRAGMENT,
         "sky_lookup" => SKY_LOOKUP,
         "cave_lookup" => CAVE_LOOKUP,
+        "bounce_lookup" => BOUNCE_LOOKUP,
         "mist_pars_fragment" => MIST_PARS_FRAGMENT,
         "fog_pars_fragment" => FOG_PARS_FRAGMENT,
         "lights_pars_begin" => LIGHTS_PARS_BEGIN,

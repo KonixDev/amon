@@ -83,6 +83,8 @@ pub struct Field {
     /// Dónde estaban las que se fueron desde el último cuadro.
     gone: Vec<amon.gfx.Vec3> = []
     pub lamps: Lamps
+    /// Sube cuando cambia qué hay o qué está abierto: la luz que rebota se reparte de nuevo.
+    pub shape: u32 = 0
     /// Lucecitas de las salas cerradas (`signal_of`).
     pub signals: Vec<LitPiece> = []
     /// Lo que golpeó su tope y todavía no se escuchó.
@@ -202,6 +204,7 @@ pub fn Field.set(mut f: Field, next: Standing) {
     if f.index.lookup(next.id) is .Some(s) {
         slot = s
         let before = f.pieces[s].at
+        if before.piece != next.piece || before.tier != next.tier || wants_open(before.piece, before.state) != goal || before.x != next.x || before.y != next.y || before.z != next.z || before.yaw != next.yaw { f.shape = f.shape.wrapping_add(1) }
         if f.pieces[s].kind != kind || before.piece != next.piece {
             // Lo que cambia de nivel conserva cómo estaba la hoja, y sigue a la vista hasta que esté el modelo nuevo.
             if before.piece != next.piece { drop_copies(mut f, s) }
@@ -221,11 +224,17 @@ pub fn Field.set(mut f: Field, next: Standing) {
             f.pieces[slot].alive = true
         }
         f.index.insert(next.id, slot)
+        f.shape = f.shape.wrapping_add(1)
         wait(mut f, slot)
     }
     touch(mut f, slot)
     set_lit(mut f, next, true)
     if !f.pieces[slot].leaf.is_still(goal) { stir(mut f, slot) }
+}
+
+/// Agrega a `out` las piezas a menos de `reach` metros de un punto, a lo ancho.
+pub fn Field.standing_near(f: Field, at: amon.gfx.Vec3, reach: f64, mut out: Vec<Standing>) {
+    for p in f.pieces { if p.alive && (p.at.x - at.x).abs() < reach && (p.at.z - at.z).abs() < reach { out.push(p.at) } }
 }
 
 /// Se está por poner una de estas: su modelo se pide ya, así la primera no aparece tarde.
@@ -331,6 +340,7 @@ priv fn knock(mut f: Field, slot: u64, k: Strike) {
 
 pub fn Field.remove(mut f: Field, id: u32) {
     let .Some(slot) = f.index.remove(id) else { return }
+    f.shape = f.shape.wrapping_add(1)
     drop_copies(mut f, slot)
     f.pieces[slot].alive = false
     f.gone.push(amon.gfx.vec3(f.pieces[slot].at.x, f.pieces[slot].at.y, f.pieces[slot].at.z))
@@ -376,6 +386,10 @@ priv fn bright_key(name: str) -> str { if name == "go" || name == "stop" || name
 priv fn look_for(key: str) -> amon.gfx.Material { if key == "signal" { signal_look() } else { bright_look() } }
 priv fn shade_look() -> amon.gfx.Material { amon.gfx.Material { name: "sombra de piezas", kind: .Basic } }
 
+/// El alma de las piezas (`core_of`) va en su lote y después de todo lo demás: casi entera queda tapada, y así no se paga.
+const CORE_KEY: str = "core"
+const CORE_ORDER: i32 = 6
+
 priv struct Bundle { key: str, when: When, look: amon.gfx.Material, lods: [amon.gfx.Geometry; 3] }
 priv fn add_bundle(mut list: Vec<Bundle>, key: str, when: When, look: amon.gfx.Material, lod: u64, g: amon.gfx.Geometry) {
     for i in 0..list.len() {
@@ -406,10 +420,10 @@ priv fn figure_of(mut f: Field, mut r: amon.gfx.Renderer, list: Vec<Bundle>, who
     f.figures.len() - 1
 }
 
-priv fn figure_from(mut f: Field, mut r: amon.gfx.Renderer, one: amon.gfx.Loaded, path: str) -> u64 {
-    let figure = figure_part(mut f, mut r, one, path, false)
+priv fn figure_from(mut f: Field, mut r: amon.gfx.Renderer, one: amon.gfx.Loaded, path: str, piece: u8, tier: u8) -> u64 {
+    let figure = figure_part(mut f, mut r, one, path, false, piece, tier)
     if lid_parts(one.model, 0).len() == 0 { return figure }
-    let lid = figure_part(mut f, mut r, one, path, true)
+    let lid = figure_part(mut f, mut r, one, path, true, 0, 0)
     f.figures[figure].lid = .Some(lid)
     f.figures[figure].hinge = hinge_point(one.model)
     figure
@@ -426,8 +440,8 @@ priv fn hinge_point(m: amon.gfx.Model) -> amon.gfx.Vec3 {
     amon.gfx.vec3(0.0, box.min.y, box.max.z)
 }
 
-/// El cuerpo del modelo, o su tapa.
-priv fn figure_part(mut f: Field, mut r: amon.gfx.Renderer, one: amon.gfx.Loaded, path: str, lid: bool) -> u64 {
+/// El cuerpo del modelo, con su alma si lleva, o su tapa.
+priv fn figure_part(mut f: Field, mut r: amon.gfx.Renderer, one: amon.gfx.Loaded, path: str, lid: bool, piece: u8, tier: u8) -> u64 {
     let list: Vec<Bundle> = []
     let whole: Vec<amon.gfx.Geometry> = [amon.gfx.Geometry {}, amon.gfx.Geometry {}]
     for lod in 0..3 {
@@ -458,6 +472,8 @@ priv fn figure_part(mut f: Field, mut r: amon.gfx.Renderer, one: amon.gfx.Loaded
             } else { add_bundle(mut list, "flat", .Always, flat_look(), lod, g) }
         }
     }
+    if core_of(piece, tier, false) is .Some(inside) { for lod in 0..3 { add_bundle(mut list, CORE_KEY, .Always, flat_look(), lod, inside) } }
+    if core_of(piece, tier, true) is .Some(inside) { for k in 0..2 { whole[k].append(inside) } }
     let lock: Option<amon.gfx.Vec3> = .None
     if one.model.node("lock") is .Some(n) { lock = .Some(one.model.nodes[n].rest.position) }
     figure_of(mut f, mut r, list, whole, lock)
@@ -481,7 +497,7 @@ priv fn figure_ready(mut f: Field, mut r: amon.gfx.Renderer, mut a: amon.gfx.Ass
     let arrival = l.arrival(mut a, entry)
     if arrival == .Loading || made > 0 { return .None }
     made += 1
-    let figure = if arrival == .Here { figure_from(mut f, mut r, l.entries[entry].loaded, f.kinds[kind].path) } else { figure_simple(mut f, mut r, f.kinds[kind].piece) }
+    let figure = if arrival == .Here { figure_from(mut f, mut r, l.entries[entry].loaded, f.kinds[kind].path, f.kinds[kind].piece, f.kinds[kind].tier) } else { figure_simple(mut f, mut r, f.kinds[kind].piece) }
     f.kinds[kind].figure = .Some(figure)
     .Some(figure)
 }
@@ -682,7 +698,7 @@ pub fn Field.draw(f: Field, mut r: amon.gfx.Renderer, look: EffectLook) needs { 
     for b in f.batches {
         if b.key == "bright" { r.set_color(b.material, amon.gfx.vec3(ember, ember, ember), 1.0) }
         if r.batch_count(b.batch) == 0 { continue }
-        r.push(if b.shadow { amon.gfx.Draw { batch: b.batch, material: b.material, visible: false, cast: amon.gfx.CAST_ALL, lamps: true } } else { amon.gfx.Draw { batch: b.batch, material: b.material } })
+        r.push(if b.shadow { amon.gfx.Draw { batch: b.batch, material: b.material, visible: false, cast: amon.gfx.CAST_ALL, lamps: true } } else { amon.gfx.Draw { batch: b.batch, material: b.material, order: if b.key == CORE_KEY { CORE_ORDER } else { 0 } } })
     }
     f.lamps.draw(mut r, look)
     let eye = r.camera.position
