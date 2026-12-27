@@ -144,6 +144,9 @@ if (!process.argv.includes('--servir')) {
       lata: [3, 0, 60, 0, 2], carne: [3, 0, 75, 0, 2], cantimplora: [3, 0, 65, 0, 2], venda: [3, 0, 8, 0, 3], jeringa: [3, 0, 28, 0, 2], botiquin: [3, 0, 29, 0, 3], yodo: [3, 0, 53, 0, 2],
       tocar: [5, 0, 2, 0, 0.6], empujar: [6, 0, 52, 0, 0.6], levantar: [7, 0, 2, 0, 0.8], forzar: [8, 0, 15, 0, 1.2], asentar: [9, 0, 14, 0, 0.5], cortar: [3, 0, 60, 0, 1],
       morir: [20, 0, 2, 0, 1.6], herido: [21, 0, 2, 0, 0.6], correr: [22, 0, 2, 0, 1.6], saltar: [23, 0, 2, 0, 1.2], quieto: [22, 0, 2, -0.1, 0],
+      // Doce momentos de la recarga entera; `dato` 1 = vacía.
+      'cargar-pistola': [10, 1, 5, 0.04, 1.96], 'cargar-escopeta': [10, 1, 23, 0.04, 2.76], 'cargar-subfusil': [10, 1, 24, 0.04, 2.36], 'cargar-cerrojo': [10, 1, 25, 0.04, 3.16],
+      'cargar-fusil': [10, 0, 52, 0.04, 2.96], 'cargar-ballesta': [10, 1, 21, 0.04, 2.56], 'cargar-cano': [10, 1, 22, 0.04, 1.96], 'cargar-arco': [10, 1, 4, 0.04, 1.1],
     }
     const flag = (name: string, other: number): number => Number(process.argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3) ?? other)
     const some = process.argv[process.argv.indexOf('--filas') + 1]?.split(',').filter((name) => name in rows) ?? []

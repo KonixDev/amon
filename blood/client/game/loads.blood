@@ -1,0 +1,54 @@
+/// A qué suena la recarga de los demás: los mismos ruidos que la propia (`amon.entities.reload_act`), en la misma parte y desde donde
+/// está quien carga. El servidor avisa cuándo empieza y si se corta; muerto o fuera de la vista, tampoco suena.
+namespace amon.client
+
+/// `who` está cargando desde `since`; `arg` = el de `PlayerAct.RELOAD` y `next`, cuántos ruidos ya sonaron.
+@derive(Copy)
+pub struct Load { who: u32, arg: u8, since: f64, next: u64 = 0 }
+/// Más gente cargando a la vez no se distingue.
+const MOST_LOADS: u64 = 12
+
+/// El ruido número `k` de cargar `item`: en qué parte y cuál. `None` = no hay más.
+pub fn load_noise(item: u8, empty: bool, k: u64) -> Option<(f64, u8)> {
+    if !amon.entities.is_jointed(item) { return if item == amon.protocol.ItemId.BOW && k == 0 { .Some((amon.entities.ARROW_NOCKED, Sound.RELOAD)) } else { .None } }
+    let cues = amon.entities.reload_act(item, empty).cues
+    if k >= cues.len() { return .None }
+    let (at, cue) = cues[k]
+    if cue == amon.entities.Cue.NONE { .None } else { .Some((at, cue_sound(cue))) }
+}
+
+pub fn Game.hear_load(mut g: Game, who: u32, arg: u8, now: f64) {
+    g.hush_load(who)
+    if g.loads.len() < MOST_LOADS { g.loads.push(Load { who, arg, since: now }) }
+}
+/// Se cortó: no suena nada más.
+pub fn Game.hush_load(mut g: Game, who: u32) { g.loads.retain { l => l.who != who } }
+
+/// Un cuadro: lo que le toca sonar a cada uno. Con qué arma se mira acá: lo que lleva se ve cambiar un rato después que el aviso.
+pub fn Game.step_loads(mut g: Game, now: f64) {
+    for i in 0..g.loads.len() {
+        let l = g.loads[i]
+        let over = true
+        if g.remotes.find_index({ r => r.id == l.who }) is .Some(r) && g.remotes[r].seen {
+            let pose = g.remotes[r].pose
+            let (empty, wait) = amon.protocol.PlayerAct.reload_of(l.arg)
+            if pose.flags & amon.protocol.PlayerFlag.DEAD == 0 {
+                over = now - l.since > LATEST_ITEM_MS
+                if amon.game.ranged_of(pose.item) is .Some(def) {
+                    let total = wait + def.reload_ms
+                    while load_noise(pose.item, empty, l.next) is .Some((part, sound)) {
+                        if now < l.since + part * total { break }
+                        l.next += 1
+                        g.sounds.play_at(sound, .Some(amon.protocol.Vec3 { x: pose.x, y: pose.y + 1.2, z: pose.z }), 1.0, 1.0)
+                    }
+                    over = now >= l.since + total
+                }
+            }
+        }
+        if over { l.who = 0 }
+        g.loads[i] = l
+    }
+    g.loads.retain { l => l.who != 0 }
+}
+/// Con el arma recién sacada, lo que tarda en verse que la tiene.
+const LATEST_ITEM_MS: f64 = 350.0

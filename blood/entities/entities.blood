@@ -12,6 +12,10 @@ pub struct FuseLight { pub x: f64, pub y: f64, pub z: f64, pub lit: bool }
 @derive(Copy, Eq)
 pub struct Counts { pub players: u32 = 0, pub pieces: u32 = 0, pub bags: u32 = 0, pub projectiles: u32 = 0 }
 
+/// Cómo aparece una bolsa: ya estaba, la soltaron recién o la dejó uno al morir.
+@derive(Copy, Eq)
+pub enum BagEntrance { There, Falls, Lies }
+
 @derive(Copy)
 priv struct Bag {
     id: u32
@@ -19,6 +23,8 @@ priv struct Bag {
     /// Metros que le faltan para llegar al suelo, y a qué velocidad cae.
     drop: f64 = 0.0
     pace: f64 = 0.0
+    /// Segundos desde que apareció apoyada; negativo = todavía no se ve.
+    since: f64 = 9.0
     /// Segundos en que, si se va del mundo, se va con la mano propia; y cuánto hace que se la está llevando (negativo = no).
     mine: f64 = 0.0
     going: f64 = -1.0
@@ -26,6 +32,11 @@ priv struct Bag {
 /// Lo que tarda una bolsa en ir del suelo al cuerpo, y cuándo la mano ya cerró y tira.
 const BAG_LIFT: f64 = 0.34
 const BAG_GRAB: f64 = 0.12
+/// La de un muerto se ve recién cuando el cuerpo ya se está cayendo (a los demás se los dibuja un rato después), y en cuánto se abulta.
+const BAG_WAIT: f64 = 0.55
+const BAG_SWELL: f64 = 0.28
+/// Metros hasta los que se ven salir y entrar las piezas del arma que otro recarga.
+const APART_REACH: f64 = 18.0
 @derive(Copy)
 priv struct Shot { id: u32, item: u8, matrix: amon.gfx.Mat4 }
 /// Lo que se lleva en la mano: de cerca (0) y el de los demás (1).
@@ -275,7 +286,9 @@ pub fn Entities.frame(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx
         let item = held_index(e.players[i].view.item)
         // Con las manos vacías mientras baja el modelo.
         let _ = item_ready(mut e, mut r, mut a, item, 1)
-        let grip = e.players[i].draw(mut r, e.rig, e.wardrobe, e.items[item].parts[1], e.bodies, shape)
+        // Recargando cerca, el arma por piezas: la de la mano propia.
+        let apart = e.players[i].load.shows(item) && e.players[i].away < APART_REACH && item_ready(mut e, mut r, mut a, item, 0)
+        let grip = e.players[i].draw(mut r, e.rig, e.wardrobe, e.items[item].parts[if apart { 0 } else { 1 }], e.arrow, e.bodies, shape)
         let v = e.players[i].view
         // Cuerpo que se mueve, se agacha o cae al lado de una lámpara: su sombra va con él.
         if e.players[i].restless > 0.0 { r.stir_shades(amon.gfx.vec3(v.x, v.y + 0.9, v.z), 1.0) }
@@ -298,18 +311,7 @@ pub fn Entities.frame(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx
             let at = from.lerp(to, k)
             matrix = shift(at.x, at.y, at.z).mul(amon.gfx.Mat4.compose(amon.gfx.Vec3 {}, amon.gfx.Quat {}, amon.gfx.vec3(size, size, size))).mul(shift(-from.x, -from.y, -from.z)).mul(b.matrix)
         }
-        if b.drop > 0.0 || b.pace != 0.0 {
-            b.pace -= 9.81 * dt
-            b.drop += b.pace * dt
-            if b.drop <= 0.0 {
-                b.drop = 0.0
-                // Una bolsa llena rebota una vez, apenas.
-                b.pace = if b.pace < -1.2 { b.pace * -0.22 } else { 0.0 }
-            }
-            e.bags[i] = b
-            // Al tocar se aplasta un poco y vuelve.
-            matrix = shift(0.0, b.drop, 0.0).mul(b.matrix)
-        }
+        if e.bags[i].settle(dt) is .Some(at) { matrix = if b.going >= 0.0 { matrix } else { at } } else { continue }
         for p in e.bag { r.push(amon.gfx.Draw { mesh: p.mesh, material: p.material, matrix: matrix.mul(p.place), cast: amon.gfx.CAST_ALL }) }
     }
     e.bags.retain { b => b.going < BAG_LIFT }
@@ -358,6 +360,33 @@ pub fn Entities.frame(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx
     e.spot.frame(mut r, e.look, dt)
 }
 
+/// Avanza la aparición y dice dónde se dibuja; `None` = todavía no se ve.
+priv fn Bag.settle(mut b: Bag, dt: f64) -> Option<amon.gfx.Mat4> {
+    if b.drop > 0.0 || b.pace != 0.0 {
+        b.pace -= 9.81 * dt
+        b.drop += b.pace * dt
+        if b.drop <= 0.0 {
+            b.drop = 0.0
+            // Una bolsa llena rebota una vez, apenas.
+            b.pace = if b.pace < -1.2 { b.pace * -0.22 } else { 0.0 }
+        }
+        return .Some(shift(0.0, b.drop, 0.0).mul(b.matrix))
+    }
+    b.since += dt
+    if b.since <= 0.0 { return .None }
+    if b.since >= BAG_SWELL { return .Some(b.matrix) }
+    // Se abulta desde el piso, sin despegarse.
+    let k = smooth(b.since / BAG_SWELL)
+    .Some(b.matrix.mul(amon.gfx.Mat4.compose(amon.gfx.Vec3 {}, amon.gfx.Quat {}, amon.gfx.vec3(0.55 + 0.45 * k, 0.12 + 0.88 * k, 0.55 + 0.45 * k))))
+}
+
+/// Avanza las bolsas sin dibujarlas y da la altura de las que se ven: para las pruebas.
+pub fn Entities.bag_heights(mut e: Entities, dt: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..e.bags.len() { if e.bags[i].settle(dt) is .Some(at) { out.push(at.m[13]) } }
+    out
+}
+
 /// Lo que llega de la red puede no existir: queda la mano vacía.
 priv fn held_index(item: u8) -> u8 { if item.to_u64() < ITEMS { item } else { 0 } }
 
@@ -374,6 +403,7 @@ pub fn Entities.set_worn(mut e: Entities, id: u32, worn: [u8; 4]) { if player_at
 /// Golpe o disparo de otro jugador.
 pub fn Entities.player_used(mut e: Entities, id: u32, shot: bool) {
     let .Some(i) = player_at(e, id) else { return }
+    if shot { e.players[i].load.nocked = false }
     if shot { e.players[i].kick = 1.0 } else { e.players[i].does(amon.protocol.PlayerAct.SWING, 0) }
     let v = e.players[i].view
     if !shot || !amon.game.is_firearm(v.item) { return }
@@ -409,13 +439,13 @@ pub fn Entities.set_bag(mut e: Entities, id: u32, x: f64, y: f64, z: f64) {
     }
     e.bags.push(Bag { id, matrix })
 }
-/// Apoyada en la ladera; `fresh` = la acaban de soltar, y cae desde la mano.
-pub fn Entities.lay_bag(mut e: Entities, id: u32, x: f64, y: f64, z: f64, patch: Patch, fresh: bool) {
+/// Apoyada en la ladera. La que soltaron recién cae desde la mano; la de un muerto aparece en el piso.
+pub fn Entities.lay_bag(mut e: Entities, id: u32, x: f64, y: f64, z: f64, patch: Patch, entrance: BagEntrance) {
     e.set_bag(id, x, y, z)
     for i in 0..e.bags.len() {
         if e.bags[i].id != id { continue }
         e.bags[i].matrix = amon.gfx.Mat4.compose(amon.gfx.vec3(x, y, z), lying_on(patch, y).mul(amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 1.0, 0.0), id.to_f64() * 2.4)), ONE)
-        if fresh { e.bags[i].drop = 0.75 }
+        if entrance == .Falls { e.bags[i].drop = 0.75 } else if entrance == .Lies { e.bags[i].since = -BAG_WAIT }
         return
     }
 }
@@ -439,7 +469,7 @@ pub fn Entities.fall_way(e: Entities, id: u32) -> Option<amon.gfx.Vec3> {
 /// Cae hacia `way`, con los pies corridos `slide`: quien llama ya miró que ahí entre.
 pub fn Entities.fall_to(mut e: Entities, id: u32, way: amon.gfx.Vec3, slide: amon.gfx.Vec3) { if player_at(e, id) is .Some(i) { e.players[i].fall_to(way, slide) } }
 /// La persona la está agarrando: cuando el servidor la saque, sube con la mano en vez de desaparecer.
-pub fn Entities.lift_bag(mut e: Entities, id: u32) { for b in mut e.bags { if b.id == id { b.mine = 1.0 } } }
+pub fn Entities.lift_bag(mut e: Entities, id: u32) { for b in mut e.bags { if b.id == id { b.mine = 1.0; b.since = BAG_SWELL } } }
 pub fn Entities.remove_bag(mut e: Entities, id: u32) {
     for b in mut e.bags { if b.id == id && b.mine > 0.0 && b.going < 0.0 { b.going = 0.0 } }
     e.bags.retain { b => b.id != id || b.going >= 0.0 }

@@ -147,12 +147,12 @@ Todos los ruidos grabados los mezcla `bun blood/scripts/sonidos.ts <Audio de Imp
 
 ## Lo que se le ve hacer al otro
 
-Todo por código sobre el esqueleto, encima del ciclo que esté andando: golpes por herramienta, comer, curarse y tocar en `entities/deeds.blood`; arrancar, frenar, caer y el empujón de un golpe, en `entities/heft.blood`; para dónde cae el que muere, en `client/game/falls.blood`. El servidor avisa qué empieza y cómo termina (`CONTRATOS.md`, «Lo que se le ve hacer a cada uno»); los tiempos son los de los gestos propios.
+Todo por código sobre el esqueleto, encima del ciclo que esté andando: golpes por herramienta, comer, curarse y tocar en `entities/deeds.blood`; arrancar, frenar, caer y el empujón de un golpe, en `entities/heft.blood`; para dónde cae el que muere, en `client/game/falls.blood`. El servidor avisa qué empieza y cómo termina (`CONTRATOS.md`, «Lo que se le ve hacer a cada uno»); los tiempos son los de los gestos propios. La recarga está en `entities/reloads.blood` y se apoya en la planilla de `gunplay.blood`: un arma nueva con sus pasos ya se ve recargar de afuera.
 
 ```sh
-bun blood/entities/demo/correr.ts /tmp/amon-filas --filas hacha,lata,morir       # doce personas congeladas, una por momento; --persona, --ropa=1, --posturas=2
+bun blood/entities/demo/correr.ts /tmp/amon-filas --filas hacha,lata,morir,cargar-fusil       # doce personas congeladas, una por momento; --persona, --ropa=1, --posturas=2
 bun blood/entities/demo/correr.ts /tmp/amon-filas --multitud                     # cuánto cuesta animar veinte por cuadro
-AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/otros.ts /tmp/amon-otros golpes  # también usar, tocar, pelea y medir; --propio, --ropa, --agachada
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/otros.ts /tmp/amon-otros golpes  # también usar, tocar, pelea, recargas, caer y medir; --propio, --ropa, --agachada
 ```
 
 Lo segundo, dos Chrome con 100 ms de ida y vuelta: graba lo que ve el que mira, y `medir` compara cuándo cae el brazo con cuándo suena el golpe.

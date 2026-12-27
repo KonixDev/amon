@@ -159,6 +159,8 @@ pub struct Player {
     shoved_for: f64 = 0.0
     /// Lo que hace con las manos.
     pub deed: Deed = Deed {}
+    /// La recarga que avisó el servidor.
+    pub load: Reloading = Reloading {}
     /// El peso: hacia dónde se va el cuerpo por un golpe, por arrancar o frenar, y cuánto ceden las rodillas al caer.
     heft: Heft = Heft {}
     /// Segundos que le quedan de moverse, caer o agacharse: mientras tanto, las sombras que da se rehacen. Al aparecer, también.
@@ -169,7 +171,7 @@ pub struct Player {
     /// Cuánto giran las piernas hacia donde va, en radianes.
     side: f64 = 0.0
     airborne: f64 = 0.0
-    /// Cambiando el cargador: cuánto se nota, de 0 a 1, y por qué vuelta va.
+    /// Cambiando el cargador sin que se sepa desde cuándo (un guardia, el que aparece a mitad): cuánto se nota, de 0 a 1, y por qué vuelta va.
     pub reloading: f64 = 0.0
     work: f64 = 0.0
     /// Cómo queda el cuerpo si muere acá: lo pone `Entities.set_slope`.
@@ -199,7 +201,10 @@ pub fn Rig.figure(rig: Rig, mut dice: Dice) -> amon.gfx.Figure {
 }
 
 /// Lo que está haciendo con las manos (`PlayerAct`), recién avisado.
-pub fn Player.does(mut p: Player, act: u8, arg: u8) { if !p.dead { p.deed.start(act, arg, p.view.item) } }
+pub fn Player.does(mut p: Player, act: u8, arg: u8) {
+    if p.dead { return }
+    if act == amon.protocol.PlayerAct.RELOAD { p.load.start(arg, p.view.item) } else if act == amon.protocol.PlayerAct.HALT { p.load.halt() } else { p.deed.start(act, arg, p.view.item) }
+}
 
 pub fn Player.has(p: Player, flag: u8) -> bool { (p.view.flags & flag) != 0 }
 
@@ -261,13 +266,16 @@ pub fn Player.step(mut p: Player, rig: Rig, dt: f64) {
 priv fn Player.gesture(mut p: Player, rig: Rig, dt: f64, armed: bool, dead: bool) {
     let item = p.view.item
     let soft = 1.0 - (-dt / 0.12).exp()
-    let reload = armed && !dead && p.has(amon.protocol.PlayerFlag.RELOADING)
+    let flagged = p.has(amon.protocol.PlayerFlag.RELOADING)
+    p.load.step(item, flagged, dt)
+    let reload = armed && !dead && flagged && !p.load.told
     p.deed.step(item, dt)
     p.reloading += (if reload { 1.0 } else { 0.0 } - p.reloading) * soft
     // La vuelta empieza con la mano en el arma.
     if p.reloading < 0.02 { p.work = 0.0 } else { p.work += dt / MAGAZINE_TIME }
     if dead {
         p.deed = Deed {}
+        p.load = Reloading {}
         return
     }
     if p.figure.actions.len() == 0 { return }
@@ -279,13 +287,19 @@ priv fn Player.gesture(mut p: Player, rig: Rig, dt: f64, armed: bool, dead: bool
         if p.reloading > 0.02 { change_magazine(mut p.figure, rig, item, p.work, p.reloading * raised(p.figure)) }
     }
     // De lejos no se nota y cuesta igual.
-    if p.away > DEEDS_REACH { return }
+    if p.away > DEEDS_REACH {
+        p.load.arms(mut p.figure, rig, item, raised(p.figure))
+        return
+    }
     let s = p.deed.stance()
     let (tilt, sag) = p.heft.bend(p.view.yaw)
     sink_body(mut p.figure, rig, s.sink + sag)
     let y = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 1.0, 0.0), s.twist)
     let x = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(1.0, 0.0, 0.0), -s.lean)
-    if s.twist != 0.0 || s.lean != 0.0 || s.nod != 0.0 || p.heft.shaken() { bend_torso(mut p.figure, rig, tilt.mul(y).mul(x), s.nod) }
+    // Recargando mira lo que hace.
+    let nod = s.nod + if armed { p.load.nod() } else { 0.0 }
+    if s.twist != 0.0 || s.lean != 0.0 || nod != 0.0 || p.heft.shaken() { bend_torso(mut p.figure, rig, tilt.mul(y).mul(x), nod) }
+    if armed { p.load.arms(mut p.figure, rig, item, raised(p.figure)) }
     p.deed.arms(mut p.figure, rig, p.view.pitch)
 }
 
@@ -351,7 +365,8 @@ priv fn twist(mut f: amon.gfx.Figure, rig: Rig, node: u64, angle: f64) {
 }
 
 /// `held` = lo que lleva en la mano, con el detalle de lejos; `shape`, el cuerpo que se le ve. Devuelve dónde quedó la empuñadura.
-pub fn Player.draw(p: Player, mut r: amon.gfx.Renderer, rig: Rig, wardrobe: Wardrobe, held: Vec<ModelPart>, bodies: Vec<Body>, shape: Shape) -> amon.gfx.Mat4 needs { amon.web.Gl } {
+/// `arrow` = la flecha, para el arco.
+pub fn Player.draw(p: Player, mut r: amon.gfx.Renderer, rig: Rig, wardrobe: Wardrobe, held: Vec<ModelPart>, arrow: Vec<ModelPart>, bodies: Vec<Body>, shape: Shape) -> amon.gfx.Mat4 needs { amon.web.Gl } {
     let v = p.view
     let feet = amon.gfx.vec3(v.x, v.y, v.z)
     // Arrancando se echa adelante y frenando, atrás: gira entero alrededor de los pies.
@@ -381,6 +396,11 @@ pub fn Player.draw(p: Player, mut r: amon.gfx.Renderer, rig: Rig, wardrobe: Ward
         grip = laid.mul(rig.grip)
     }
     if p.dead { return grip }
-    for part in held { r.push(amon.gfx.Draw { mesh: part.mesh, material: part.material, matrix: grip.mul(part.place), cast: amon.gfx.CAST_ALL }) }
+    if p.load.arrow is .Some(at) { for part in arrow { r.push(amon.gfx.Draw { mesh: part.mesh, material: part.material, matrix: place.mul(at).mul(part.place), cast: amon.gfx.CAST_ALL }) } }
+    let apart = p.load.shows(v.item)
+    for part in held {
+        if apart && !p.load.seen[part.moves] { continue }
+        r.push(amon.gfx.Draw { mesh: part.mesh, material: part.material, matrix: (if apart { place.mul(p.load.parts[part.moves]) } else { grip }).mul(part.place), cast: amon.gfx.CAST_ALL })
+    }
     grip
 }

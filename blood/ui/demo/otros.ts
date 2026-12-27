@@ -2,12 +2,14 @@
  * Lo que uno le ve hacer al otro, en una partida de verdad: servidor Blood y dos Chrome, los dos con 100 ms de ida y vuelta.
  * Ana hace cosas y Beto la mira; se graba la pantalla de Beto (o la de Ana, con `--propio`).
  *
- *   AMON_SERVIDOR=<binario> [AMON_CLIENT=<cliente>] bun blood/ui/demo/otros.ts <carpeta> <golpes|usar|tocar|pelea|medir> [--propio] [--ropa] [--agachada]
+ *   AMON_SERVIDOR=<binario> [AMON_CLIENT=<cliente>] bun blood/ui/demo/otros.ts <carpeta> <golpes|usar|tocar|pelea|recargas|caer|medir> [--propio] [--ropa] [--agachada]
  *
  *   golpes   piedra, hacha, pico, machete, lanza y antorcha contra un árbol
  *   usar     comer, tomar, vendarse, inyectarse y el botiquín; y una venda cortada a la mitad
  *   tocar    forzar una caja, abrirla, levantar una bolsa y colocar un cofre
  *   pelea    Beto le pega a Ana de frente, de costado y de atrás hasta matarla, con una pared a su espalda
+ *   recargas las ocho armas de a una, y dos cortadas a la mitad; anota los ruidos que le llegan a Beto. `--resto`: subfusil y caño
+ *   caer     Beto mata a Ana mientras recarga: se corta, cae y su bolsa aparece apoyada
  *   medir    ms entre que a Beto le llega el ruido del golpe y que ve caer el brazo, golpe por golpe
  *
  * Cada orden tarda menos de un minuto. Con una versión de antes saca lo mismo: lo que no exista, no se ve.
@@ -123,7 +125,7 @@ interface Two { ana: Page; beto: Page; target: Prop }
 async function both(target: Prop, items: ReturnType<typeof bag>, { hp = 100, look = 1.9, away = 2.7, before }: { hp?: number; look?: number; away?: number; before?: (ana: Spot) => void } = {}): Promise<Two> {
   const ana = at(target, 0, 1.15)
   const beto: Spot = { x: ana.x + Math.sin(look) * away, y: ana.y + 0.3, z: ana.z + Math.cos(look) * away, yaw: look }
-  server.seedPlayers([{ name: 'Ana', at: ana, hp, inventory: items }, { name: 'Beto', at: beto, inventory: bag(mode === 'pelea' ? [[Item.machete, 1]] : []) }])
+  server.seedPlayers([{ name: 'Ana', at: ana, hp, inventory: items }, { name: 'Beto', at: beto, inventory: bag(mode === 'pelea' || mode === 'caer' ? [[Item.machete, 1]] : []) }])
   if (before || process.argv.includes('--ropa')) {
     await server.start()
     await server.stop('SIGTERM')
@@ -233,6 +235,64 @@ async function fight(target: Prop): Promise<void> {
   check('Ana murió', (await stateOf(t.ana) as unknown as { dead: boolean }).dead)
 }
 
+/** Nombre, `ItemId`, cargadas, ms de la recarga y en qué parte suena cada paso (`reload_act`; el arco, al apoyar la flecha). */
+type Gun = readonly [name: string, item: number, loaded: number, ms: number, noises: readonly number[]]
+const GUNS: readonly Gun[] = [
+  ['pistola', 5, 0, 2000, [0.13, 0.64, 0.78]], ['escopeta', 23, 0, 2800, [0.13, 0.60, 0.83]], ['fusil', 52, 6, 3000, [0.23, 0.725]],
+  ['cerrojo', 25, 0, 3200, [0.18, 0.29, 0.66, 0.875]], ['ballesta', 21, 0, 2600, [0.385, 0.76]], ['arco', 4, 1, 1500, [0.65]],
+]
+const REST: readonly Gun[] = [['subfusil', 24, 0, 2400, [0.205, 0.64, 0.79, 0.835]], ['cano', 22, 0, 2000, [0.26, 0.63, 0.79]]]
+const AMMO: readonly (readonly [number, number])[] = [[7, 100], [27, 100], [26, 20], [6, 10]]
+const reload = (page: Page): Promise<void> => page.evaluate(() => { (window as unknown as { __amon: { test: { reload: () => void } } }).__amon.test.reload() })
+const heard = (page: Page): Promise<{ at: number; length: number }[]> => page.evaluate(() => (window as unknown as Hooks).__heard.splice(0))
+
+async function reloads(target: Prop): Promise<void> {
+  const guns = process.argv.includes('--resto') ? REST : GUNS
+  const t = await both(target, bag([...guns.map(([, item, loaded]) => [item, 1, loaded] as const), ...AMMO]), { look: 1.15, away: 1.9 })
+  const s = await stateOf(t.ana)
+  // Mirando a lo lejos, no al árbol.
+  await lookAt(t.ana, s.x + 3, s.y + 1.5, s.z + 9)
+  await film(watched(t), `recargas${process.argv.includes('--resto') ? '-resto' : ''}${suffix}`, async () => {
+    for (const [slot, [name, item, , ms, noises]] of guns.entries()) {
+      await select(t.ana, slot)
+      await t.ana.waitForTimeout(900)
+      await Promise.all([heard(t.beto), t.beto.evaluate(() => { (window as unknown as Hooks).__seen.length = 0 })])
+      // El arco se carga solo después de cada tiro.
+      if (item === 4) await use(t.ana)
+      else await reload(t.ana)
+      await t.ana.waitForTimeout(ms + 350)
+      const list = await heard(t.beto)
+      const start = await t.beto.evaluate(() => (window as unknown as Hooks).__seen.find((m) => m.id === 112 && m.bytes[5] === 10)?.at)
+      // De cada paso, el ruido más cercano a su hora; los pájaros y el viento también suenan, pero no ahí.
+      const off = start === undefined ? [] : noises.map((part) => list.map((n) => Math.round(n.at - start - part * ms)).toSorted((x, y) => Math.abs(x) - Math.abs(y))[0] ?? 9999)
+      check(`${name}: la recarga le llega a Beto y cada ruido cae a su hora (±60 ms)`, off.length === noises.length && off.every((n) => Math.abs(n) <= 60), start === undefined ? 'no hay aviso' : off)
+    }
+    // Cortadas a la mitad: cambia de arma, y no suena nada más.
+    for (const slot of [0, 1]) {
+      await t.ana.evaluate(() => { (window as unknown as { __amon: { test: { hold: (ms: number) => Promise<void> } } }).__amon.test.hold(60) })
+      await select(t.ana, slot)
+      await t.ana.waitForTimeout(1100)
+      await use(t.ana)
+      await t.ana.waitForTimeout(500)
+      await reload(t.ana)
+      await t.ana.waitForTimeout(700)
+      await select(t.ana, 1 - slot)
+      await t.ana.waitForTimeout(1200)
+    }
+  })
+}
+
+async function dying(target: Prop): Promise<void> {
+  const t = await both(target, bag([[23, 1, 0], ...AMMO, [Item.wood, 500]]), { look: 0.6, away: 1.7, hp: 8 })
+  await film(t.beto, 'caer', async () => {
+    await reload(t.ana)
+    await t.ana.waitForTimeout(1100)
+    await use(t.beto)
+    await t.beto.waitForTimeout(3200)
+  })
+  check('Ana murió recargando', (await stateOf(t.ana) as unknown as { dead: boolean }).dead)
+}
+
 /** Los números de `amon.game.swing_of`. */
 const CONTACT: readonly (readonly [string, number])[] = [['piedra', 240], ['hacha', 290], ['pico', 370], ['machete', 180], ['lanza', 280], ['antorcha', 250]]
 async function measure(target: Prop): Promise<void> {
@@ -261,6 +321,8 @@ await scenario(`otros ${mode}`, [server], async () => {
   else if (mode === 'usar') await uses(target)
   else if (mode === 'tocar') await touches(target)
   else if (mode === 'pelea') await fight(target)
+  else if (mode === 'recargas') await reloads(target)
+  else if (mode === 'caer') await dying(target)
   else if (mode === 'medir') await measure(target)
   else throw new Error(`no hay «${mode}»`)
 })

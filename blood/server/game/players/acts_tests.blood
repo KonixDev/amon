@@ -132,6 +132,87 @@ test "el que está lejos no se entera" {
     assert ac_seen(h, 2).is_empty()
 }
 
+/// Ana con `item` cargado con `loaded` y munición de sobra, y ya lista para usarlo.
+priv fn ac_armed(item: u8, loaded: u16) -> Gt {
+    let h = ac_pair()
+    gt_set_slot(mut h, 1, 0, item, 1, loaded)
+    if amon.game.ranged_of(item) is .Some(def) { gt_set_slot(mut h, 1, 8, def.ammo, 20, 0) }
+    gt_run(mut h, 3000.0)
+    ac_forget(mut h)
+    h
+}
+
+test "una recarga se ve empezar, dice si estaba vacía, y la que termina no avisa" {
+    for (item, loaded, arg) in [(amon.protocol.ItemId.PISTOL_9MM, 0u16, 1u8), (amon.protocol.ItemId.PISTOL_9MM, 5, 0), (amon.protocol.ItemId.SHOTGUN, 0, 1), (amon.protocol.ItemId.CROSSBOW, 0, 1)] {
+        let h = ac_armed(item, loaded)
+        gt_say(mut h, 1, .Reload)
+        gt_ticks(mut h, 1)
+        assert ac_seen(h, 2) == [(amon.protocol.PlayerAct.RELOAD, arg)]
+        // La R de más se rechaza y no se ve.
+        gt_say(mut h, 1, .Reload)
+        gt_run(mut h, 4000.0)
+        assert ac_seen(h, 2) == [(amon.protocol.PlayerAct.RELOAD, arg)] && ac_seen(h, 1).is_empty()
+        assert amon.game.slot_at(h.game.core.players.rows[gt_row(h, 1)].inventory, 0).extra > loaded
+    }
+}
+
+test "el arco se carga solo después del tiro, y los demás ven también lo que espera" {
+    let h = ac_armed(amon.protocol.ItemId.BOW, 1)
+    let s = gt_state(h, 1)
+    gt_say(mut h, 1, .Fire { shot_id: 1, origin: amon.protocol.Vec3 { x: s.x, y: s.y + amon.sim.eye_height(false), z: s.z }, dir: amon.protocol.Vec3 { x: 0.0, y: 0.5, z: -0.8660254 }, time: 0 })
+    gt_ticks(mut h, 1)
+    let seen = ac_seen(h, 2)
+    assert seen.len() == 1 && seen[0].0 == amon.protocol.PlayerAct.RELOAD
+    let (empty, wait) = amon.protocol.PlayerAct.reload_of(seen[0].1)
+    assert empty && wait > 440.0 && wait <= 500.0
+}
+
+test "cambiar de arma o morir corta la recarga a la vista, y lo que empieza después no se corta" {
+    for dies in [false, true] {
+        let h = ac_armed(amon.protocol.ItemId.PISTOL_9MM, 0)
+        gt_set_slot(mut h, 1, 1, amon.protocol.ItemId.BANDAGE, 3, 0)
+        let i = gt_row(h, 1)
+        h.game.core.players.rows[i].hp = 40
+        gt_say(mut h, 1, .Reload)
+        gt_run(mut h, 500.0)
+        if dies { hurt_direct(mut h.game.core, gt_id(h, 1), 500.0, Blame { item: 0, from_x: 0.0, from_z: 0.0 }) } else {
+            // En el mismo paso: el corte sale antes que la venda.
+            gt_say(mut h, 1, .SelectSlot { slot: 1 })
+            gt_say(mut h, 1, .UseItem { slot: 1 })
+        }
+        gt_run(mut h, 1000.0)
+        let start: Vec<(u8, u8)> = [(amon.protocol.PlayerAct.RELOAD, 1u8), (amon.protocol.PlayerAct.HALT, 0)]
+        if !dies { start.push((amon.protocol.PlayerAct.USE, amon.protocol.ItemId.BANDAGE)) }
+        assert ac_seen(h, 2) == start
+    }
+}
+
+test "la bolsa de un muerto se anuncia como suya y en el piso; la que alguien suelta, no" {
+    for dies in [false, true] {
+        let h = ac_pair()
+        // Muerto en el aire: también queda apoyada.
+        let i = gt_row(h, 1)
+        if dies {
+            h.game.core.players.rows[i].state.y += 3.0
+            h.game.core.players.rows[i].state.grounded = false
+            hurt_direct(mut h.game.core, gt_id(h, 1), 500.0, Blame { item: 0, from_x: 0.0, from_z: 0.0 })
+            gt_deliver_core(mut h)
+        } else { gt_say(mut h, 1, .DropItem { slot: 0, count: 1 }) }
+        gt_run(mut h, 200.0)
+        let bags = h.game.core.bags.rows.len()
+        assert bags == 1
+        let y = h.game.core.bags.rows[0].bag.y
+        let found = false
+        for m in h.clients[1].inbox {
+            if m is .EntityEnter { kind: 2, item, pos, .. } {
+                found = true
+                assert item == (if dies { amon.protocol.BagOrigin.REMAINS } else { amon.protocol.BagOrigin.LOOSE }) && (pos.y - y).abs() < 0.01 && (y - h.flat.y).abs() < 0.3
+            }
+        }
+        assert found
+    }
+}
+
 test "un martillazo se ve; a una pieza lejana no hay martillazo que ver, y no se cuenta de qué es" {
     let h = ac_pair()
     let s = gt_state(h, 1)
@@ -140,11 +221,17 @@ test "un martillazo se ve; a una pieza lejana no hay martillazo que ver, y no se
     gt_set_slot(mut h, 1, 0, amon.protocol.ItemId.HAMMER, 1, 0)
     gt_run(mut h, 200.0)
     ac_forget(mut h)
-    for id in [far, 999999] {
+    // Una caja del mundo no se repara nunca, pero de lejos eso no se contesta: contaría que está ahí y de qué es.
+    let crate = gt_piece(mut h, amon.protocol.PieceKind.MILITARY_CRATE, s.x + 8.0, s.y, s.z - 40.0, 1000)
+    // Y otra al alcance de la mano, pero detrás de la pared.
+    let hidden = gt_piece(mut h, amon.protocol.PieceKind.MILITARY_CRATE, s.x, s.y, s.z - 2.6, 1000)
+    for (id, code) in [(far, amon.protocol.ActionCode.TOO_FAR), (999999u32, amon.protocol.ActionCode.INVALID), (crate, amon.protocol.ActionCode.TOO_FAR), (hidden, amon.protocol.ActionCode.OBSTRUCTED)] {
+        ac_forget(mut h)
         gt_say(mut h, 1, .Repair { piece_id: id })
         gt_run(mut h, 300.0)
+        assert gt_codes(h, 1) == [code]
+        assert ac_seen(h, 2).is_empty()
     }
-    assert ac_seen(h, 2).is_empty()
     gt_say(mut h, 1, .Repair { piece_id: near })
     gt_run(mut h, 100.0)
     let seen = ac_seen(h, 2)

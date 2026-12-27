@@ -1,0 +1,172 @@
+/// La recarga de otro, vista de afuera: la misma planilla que la mano propia (`reload_act`), llevada al esqueleto. El arma baja al
+/// pecho y se vuelca, la mano izquierda va del cargador al cinturón y vuelve, y las piezas que se mueven son las del arma. El servidor
+/// avisa cuándo empieza (`PlayerAct.RELOAD`) y si se corta (`HALT`); lo que dura sale de la tabla de armas. Los lugares van en los
+/// ejes del cuerpo. Los guardias, y quien aparece a mitad de una, siguen con la vuelta de `change_magazine`.
+namespace amon.entities
+
+/// El arco no tiene planilla: en qué parte la mano toma una flecha y en cuál la apoya en la cuerda.
+const ARROW_TAKEN: f64 = 0.36
+pub const ARROW_NOCKED: f64 = 0.65
+/// Metros que se corre una pieza hasta que, vista de afuera, ya va al cinturón.
+const TO_BELT: (f64, f64) = (0.20, 0.42)
+
+pub struct Reloading {
+    /// Con qué: 0 = todavía no se le vio un arma.
+    item: u8 = 0
+    empty: bool = false
+    clock: f64 = 0.0
+    /// Segundos que espera antes de los de la tabla, y los que dura entera.
+    wait: f64 = 0.0
+    total: f64 = 0.0
+    going: bool = false
+    /// Cuánto se nota, de 0 a 1.
+    pub share: f64 = 0.0
+    /// El servidor avisó ésta: `RELOADING`, que llega después, no la repite.
+    told: bool = false
+    /// La flecha que se puso sigue en el arco hasta el tiro.
+    pub nocked: bool = false
+    /// Cómo quedó en este cuadro: el arma, sus piezas y qué se ve. `None` = va en la mano, entera.
+    pub gun: Option<amon.gfx.Mat4> = .None
+    pub parts: [amon.gfx.Mat4; 6] = [STAY; 6]
+    pub seen: [bool; 6] = [true; 6]
+    /// La flecha que lleva en la mano o ya apoyó.
+    pub arrow: Option<amon.gfx.Mat4> = .None
+}
+
+/// `arg` = el de `PlayerAct.RELOAD`.
+pub fn Reloading.start(mut r: Reloading, arg: u8, item: u8) {
+    let (empty, wait_ms) = amon.protocol.PlayerAct.reload_of(arg)
+    let share = r.share
+    r = Reloading { empty, wait: wait_ms / 1000.0, share, going: true, told: true }
+    r.bind(item)
+}
+/// Con qué arma es: lo que lleva se ve cambiar un rato después que los avisos.
+priv fn Reloading.bind(mut r: Reloading, item: u8) {
+    r.item = 0
+    let .Some(def) = amon.game.ranged_of(item) else { return }
+    r.item = item
+    r.total = r.wait + def.reload_ms / 1000.0
+}
+pub fn Reloading.halt(mut r: Reloading) { r.going = false }
+/// Cuánto va, de 0 a 1.
+pub fn Reloading.done(r: Reloading) -> f64 { if r.total <= 0.0 { 0.0 } else { (r.clock / r.total).min(1.0) } }
+/// Se dibuja con las piezas sueltas.
+pub fn Reloading.shows(r: Reloading, item: u8) -> bool { r.gun.is_some() && r.item == item }
+
+/// `flagged` = el servidor todavía lo da por recargando.
+fn Reloading.step(mut r: Reloading, item: u8, flagged: bool, dt: f64) {
+    r.gun = .None
+    r.arrow = .None
+    if r.going {
+        r.clock += dt
+        if item != r.item { if r.clock < LATE_ITEM { r.bind(item) } else { r.going = false } }
+        if r.item == amon.protocol.ItemId.BOW && r.clock >= r.total * ARROW_NOCKED { r.nocked = true }
+        if r.item != 0 && r.clock >= r.total { r.going = false }
+    } else if !flagged { r.told = false }
+    if item != amon.protocol.ItemId.BOW { r.nocked = false }
+    r.share += ((if r.going && r.item != 0 { 1.0 } else { 0.0 }) - r.share) * (1.0 - (-dt / (if r.going { 0.05 } else { 0.08 })).exp())
+    if !r.going && r.share < 0.01 { r.share = 0.0 }
+}
+
+/// Cuánto baja la cabeza, en radianes.
+fn Reloading.nod(r: Reloading) -> f64 {
+    let t = r.done()
+    0.30 * r.share * smooth(part(t, 0.02, 0.18)) * (1.0 - smooth(part(t, 0.80, 0.97)))
+}
+
+/// Un punto de la palma, corrido a donde va la muñeca.
+priv fn wrist_for(f: amon.gfx.Figure, arm: Vec<u64>, palm: amon.gfx.Vec3) -> amon.gfx.Vec3 { palm.add_scaled(f.world[arm[0]].position().sub(palm).normalize(), 0.07) }
+
+/// Los brazos y las piezas en este momento, con el torso ya puesto. `raised` = cuánto tiene el arma levantada.
+fn Reloading.arms(mut r: Reloading, mut f: amon.gfx.Figure, rig: Rig, item: u8, raised: f64) {
+    if rig.left.len() != 3 || rig.right.len() != 3 { return }
+    let share = r.share * raised
+    let bow = item == amon.protocol.ItemId.BOW
+    if item != r.item || share <= 0.0 {
+        if bow && r.nocked { r.arrow = .Some(f.world[rig.right[2]].mul(rig.grip).mul(shift(REST.x, REST.y, REST.z))) }
+        return
+    }
+    let t = r.done()
+    // Dónde sostiene el arma cada mano antes de bajarla: al volver, vuelven ahí.
+    let held = f.world[rig.right[2]].mul(rig.grip)
+    let home = held.inverse().point(f.world[rig.left[2]].position())
+    let act = reload_act(item, r.empty)
+    let low = smooth(part(t, 0.0, 0.13)) * (1.0 - smooth(part(t, 0.86, 1.0))) * (if bow { 0.45 } else { 1.0 })
+    let lift = sample(act.gun, t)
+    let hand = f.world[rig.right[2]].position()
+    // Las largas ya vienen pegadas al hombro: para trabajar hay que alejarlas; las cortas, traerlas.
+    let long = support_of(item) is .Some(g) && g.pose == GUARD
+    let near = hand.lerp(f.world[rig.right[0]].position(), if long { 0.0 } else { 0.16 * low })
+    let to = near.add(amon.gfx.vec3(lift.x - 0.02 * low, lift.y - 0.15 * low, lift.z - (if long { 0.13 * low } else { 0.0 })))
+    bend_arm(mut f, rig, rig.right, to, amon.gfx.vec3(0.7, -1.0, 0.0), share, true)
+    turn_bone(mut f, rig, rig.right[2], amon.gfx.Quat {}.slerp(amon.gfx.Quat.from_euler_yxz(lift.rx + 0.14 * low, lift.ry + 0.10 * low, lift.rz), share))
+    let gun = f.world[rig.right[2]].mul(rig.grip)
+    let pouch = amon.gfx.vec3(-0.19, 0.12, -0.15)
+    if rig.hips is .Some(hips) { pouch = pouch.add(f.world[hips].position()) }
+    // El codo abierto: con el arma cerca, para abajo la mano terminaría en la cara.
+    let out = amon.gfx.vec3(-1.0, -0.22, 0.15)
+    if bow {
+        let nock = gun.mul(shift(REST.x, REST.y, REST.z))
+        // Del cinturón al arco, con la punta para abajo hasta que la sube.
+        let k = smooth(part(t, ARROW_TAKEN + 0.05, ARROW_NOCKED))
+        let gone = smooth(part(t, 0.06, 0.32)) * (1.0 - smooth(part(t, 0.74, 0.96)))
+        let from = pouch.lerp(nock.position(), k)
+        let hanging = amon.gfx.Mat4.compose(pouch, amon.gfx.Quat.from_euler_yxz(-1.15, 0.0, 0.0), ONE)
+        bend_arm(mut f, rig, rig.left, gun.point(home).lerp(wrist_for(f, rig.left, from), gone).add_scaled(amon.gfx.vec3(-0.4, 0.0, -1.0), 0.10 * 4.0 * k * (1.0 - k)), out, share, false)
+        if r.nocked { r.arrow = .Some(nock) } else if t > ARROW_TAKEN && r.going { r.arrow = .Some(between(hanging, nock, k)) }
+        return
+    }
+    let now = pieces_at(item, act, t)
+    r.gun = .Some(gun)
+    r.seen = now.seen
+    for k in 0..GUN_PARTS { r.parts[k] = gun.mul(now.parts[k]) }
+    // La cuerda va de punta a punta de la pala en ve: correr el medio es achicar la ve.
+    if item == amon.protocol.ItemId.CROSSBOW { r.parts[GunPart.STRING] = gun.mul(slack_string(now.slack)) }
+    // En la mano propia el cargador sale del cuadro; de afuera se lo ve llegar al cinturón.
+    let falling = item == amon.protocol.ItemId.PISTOL_9MM && t < 0.29
+    for k in [GunPart.MAG, GunPart.ROUND] {
+        if falling { continue }
+        let .Some(g) = reach_of(item, k) else { continue }
+        let spot = amon.gfx.vec3(g.x, g.y, g.z)
+        let palm = r.parts[k].point(spot)
+        let away = smooth(part(now.parts[k].point(spot).distance(spot), TO_BELT.0, TO_BELT.1))
+        let by = pouch.sub(palm).scale(away)
+        r.parts[k] = shift(by.x, by.y, by.z).mul(r.parts[k])
+    }
+    // El cargador vacío de la pistola cae solo, y el que trae la mano recién aparece en el cinturón.
+    if falling && t > 0.235 { r.seen[GunPart.MAG] = false }
+    // El cartucho aparece cuando la mano lo tiene.
+    for s in act.left { if s.at == GunPart.ROUND && s.t <= 1.0 { if t < s.t - 0.015 { r.seen[GunPart.ROUND] = false }; break } }
+    if stations_at(act.left, t) is .Some((a, b, k)) {
+        // Al que se cae la mano no lo sigue: va a buscar el otro.
+        let from = r.spot_of(f, rig, item, if falling && a == GunPart.MAG { AT_POCKET } else { a }, home, gun, pouch)
+        let into = r.spot_of(f, rig, item, if falling && b == GunPart.MAG { AT_POCKET } else { b }, home, gun, pouch)
+        let bulge = (from.distance(into) * 0.25).min(0.10) * 4.0 * k * (1.0 - k)
+        bend_arm(mut f, rig, rig.left, from.lerp(into, k).add_scaled(amon.gfx.vec3(-0.5, 0.0, -1.0), bulge), out, share, false)
+    }
+    // La derecha al cerrojo: el arma queda en la izquierda, donde está.
+    if stations_at(act.right, t) is .Some((a, b, k)) {
+        let still = f.world[rig.right[2]].position()
+        let at = [still, still]
+        for (n, place) in [(0u64, a), (1, b)] { if place < AT_HOME { if reach_of(item, place) is .Some(g) { at[n] = wrist_for(f, rig.right, r.parts[place].point(amon.gfx.vec3(g.x, g.y, g.z))) } } }
+        let gone = (if a < AT_HOME { 1.0 - k } else { 0.0 }) + (if b < AT_HOME { k } else { 0.0 })
+        if gone > 0.0 { bend_arm(mut f, rig, rig.right, at[0].lerp(at[1], k), amon.gfx.vec3(0.9, -0.7, 0.1), share, true) }
+    }
+}
+
+/// Dónde va la muñeca izquierda.
+priv fn Reloading.spot_of(r: Reloading, f: amon.gfx.Figure, rig: Rig, item: u8, at: u8, home: amon.gfx.Vec3, gun: amon.gfx.Mat4, pouch: amon.gfx.Vec3) -> amon.gfx.Vec3 {
+    if at == AT_POCKET { return wrist_for(f, rig.left, pouch) }
+    // El guardamano de la escopeta es de los caños.
+    if at == AT_HOME { return (if item == amon.protocol.ItemId.SHOTGUN { r.parts[GunPart.BARREL] } else { gun }).point(home) }
+    let .Some(g) = reach_of(item, at) else { return gun.point(home) }
+    wrist_for(f, rig.left, r.parts[at].point(amon.gfx.vec3(g.x, g.y, g.z)))
+}
+
+/// Dónde atan la cuerda de la ballesta y dónde está el medio, tensa.
+const STRING_TIP: f64 = -0.277
+const STRING_NUT: f64 = -0.045
+fn slack_string(slack: f64) -> amon.gfx.Mat4 {
+    let k = (1.0 + slack / (STRING_NUT - STRING_TIP)).max(0.04)
+    shift(0.0, 0.0, STRING_TIP).mul(amon.gfx.Mat4.compose(amon.gfx.Vec3 {}, amon.gfx.Quat {}, amon.gfx.vec3(1.0, 1.0, k))).mul(shift(0.0, 0.0, -STRING_TIP))
+}

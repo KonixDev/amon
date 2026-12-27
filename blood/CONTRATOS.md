@@ -209,6 +209,16 @@ Las reglas están en `game/survival.blood` (puras, con todos los números para a
 
 **Protocolo 13.**
 
+## La recarga de los demás
+- **`PlayerAct` 10 `RELOAD` y 11 `HALT`** en el mismo `Doing` (112). `RELOAD` sale cuando empieza una carga, la haya empezado la R, un tiro (el arco) o sacar un arma vacía que se carga sola. En `arg`, el bit 0 dice si no le quedaba ninguna y los otros siete, de a 20 ms, lo que espera antes de los `reload_ms` de la tabla (`PlayerAct.reload_arg` y `reload_of`). `HALT` sale solo si se corta: otra casilla o la muerte; la que termina no avisa. No cambia ningún tiempo del juego: el servidor mira `reload_at` después de cada orden y una vez por paso (`settle_loading`).
+- **Qué arma es lo dice lo que lleva en la mano,** que se ve cambiar un rato después que el aviso; el cliente lo espera 350 ms.
+- **El dibujo y los ruidos salen de la planilla de la mano propia** (`reload_act`, y `load_noise` para el oído): lo que se corra ahí cambia en los dos lados. El arco no tiene planilla: toma la flecha y la apoya al 65 %.
+- **`PlayerFlag.RELOADING` sigue igual:** es lo que muestran los guardias, que no mandan `Doing`, y quien aparece a mitad de una recarga.
+- **`item` en el `EntityEnter` de una bolsa** es `BagOrigin`: 0 la soltaron o quedó de algo que se rompió (se la ve caer), 1 la dejó un jugador o un guardia al morir (aparece apoyada, cuando el cuerpo ya se está cayendo). Es solo dibujo: el lugar, el alcance y desde cuándo se puede juntar no dependen de eso, y no se guarda.
+- **Martillo:** `Upgrade`, `Repair` y `Demolish` miran el alcance antes que la clase de pieza. Lejos o tapada contestan `TooFar` u `Obstructed` sea lo que sea, y no se ve ningún martillazo.
+
+**Protocolo 14.**
+
 ## Lo que queda en TypeScript, y por qué
 - `web/puente/`: WebGL2, WebSocket, mouse, audio, imágenes y DOM solo existen en JavaScript.
 - `desktop/` (Electron), `tools/assets/` (Blender) y `tools/e2e`, `tools/medir` (Playwright).

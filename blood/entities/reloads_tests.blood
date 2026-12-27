@@ -1,0 +1,97 @@
+/// La recarga de otro, sobre el esqueleto: la mano llega a cada pieza cuando corresponde, sin saltos, y se corta cuando se corta.
+namespace amon.entities
+
+const RT_GUNS: [u8; 7] = [
+    amon.protocol.ItemId.PISTOL_9MM, amon.protocol.ItemId.PIPE_PISTOL, amon.protocol.ItemId.SHOTGUN, amon.protocol.ItemId.SMG, amon.protocol.ItemId.BOLT_RIFLE,
+    amon.protocol.ItemId.ASSAULT_RIFLE, amon.protocol.ItemId.CROSSBOW,
+]
+priv fn rt_left(p: Player, rig: Rig) -> amon.gfx.Vec3 { p.figure.world[rig.left[2]].position() }
+
+test "cada arma: la izquierda va al cinturón y vuelve con la pieza, ninguna mano salta y al final quedan donde estaban" {
+    provide { std.sys.Host } {
+        let rig = dt_rig()
+        for item in RT_GUNS {
+            let .Some(def) = amon.game.ranged_of(item) else { assert false }
+            for (arg, crouch) in [(1u8, 0u8), (0, 0), (1, amon.protocol.PlayerFlag.CROUCHING)] {
+                let p = dt_person(rig, item, crouch)
+                let still = dt_person(rig, item, crouch)
+                p.does(amon.protocol.PlayerAct.RELOAD, arg)
+                let last = [rt_left(p, rig), p.figure.world[rig.right[2]].position()]
+                let fastest: f64 = 0.0
+                let to_belt: f64 = 9.0
+                let clock: f64 = 0.0
+                let load = GunPart.MAG
+                if reach_of(item, GunPart.MAG).is_none() { load = GunPart.ROUND }
+                let apart: f64 = 0.0
+                while clock < def.reload_ms / 1000.0 {
+                    p.step(rig, DT_STEP)
+                    still.step(rig, DT_STEP)
+                    clock += DT_STEP
+                    let now = [rt_left(p, rig), p.figure.world[rig.right[2]].position()]
+                    for k in 0..2 { fastest = fastest.max(now[k].distance(last[k])) }
+                    last = now
+                    let .Some(hips) = rig.hips else { assert false }
+                    to_belt = to_belt.min(now[0].distance(p.figure.world[hips].position()))
+                    // La pieza y el arma son siempre las de este cuadro.
+                    assert p.load.shows(item)
+                    if p.load.gun is .Some(gun) { apart = apart.max(p.load.parts[load].position().distance(gun.position())) }
+                }
+                assert to_belt < 0.36 && apart > 0.3
+                // En 1/120 s: rápido, pero ninguna aparece en otro lado.
+                assert fastest < 0.06
+                dt_run(mut p, rig, 0.6)
+                dt_run(mut still, rig, 0.6)
+                assert rt_left(p, rig).distance(rt_left(still, rig)) < 0.02 && !p.load.shows(item) == p.load.gun.is_none()
+            }
+        }
+    }
+}
+
+test "en el cerrojo la derecha suelta el arma para abrirlo, y el arma no se cae con ella" {
+    provide { std.sys.Host } {
+        let rig = dt_rig()
+        let p = dt_person(rig, amon.protocol.ItemId.BOLT_RIFLE, 0)
+        p.does(amon.protocol.PlayerAct.RELOAD, 1)
+        dt_run(mut p, rig, 3.2 * 0.16)
+        let .Some(gun) = p.load.gun else { assert false }
+        assert p.figure.world[rig.right[2]].mul(rig.grip).position().distance(gun.position()) > 0.05
+    }
+}
+
+test "el arco: la flecha sale del cinturón, queda en la cuerda y se va con el tiro" {
+    provide { std.sys.Host } {
+        let rig = dt_rig()
+        let p = dt_person(rig, amon.protocol.ItemId.BOW, 0)
+        let rest = rt_left(p, rig)
+        p.does(amon.protocol.PlayerAct.RELOAD, amon.protocol.PlayerAct.reload_arg(true, 500.0))
+        dt_run(mut p, rig, 1.5 * 0.33)
+        assert rt_left(p, rig).distance(rest) > 0.3 && p.load.arrow.is_none()
+        dt_run(mut p, rig, 1.5 * 0.17)
+        assert p.load.arrow.is_some() && !p.load.nocked
+        dt_run(mut p, rig, 2.0)
+        assert p.load.nocked && p.load.arrow.is_some() && rt_left(p, rig).distance(rest) < 0.03
+        p.view.item = amon.protocol.ItemId.ROCK
+        dt_run(mut p, rig, 0.1)
+        assert !p.load.nocked && p.load.arrow.is_none()
+    }
+}
+
+test "cortada, se suelta enseguida; muerto, en el acto; y `RELOADING`, que llega tarde, no la repite" {
+    provide { std.sys.Host } {
+        let rig = dt_rig()
+        for dies in [false, true] {
+            let p = dt_person(rig, amon.protocol.ItemId.SMG, 0)
+            p.does(amon.protocol.PlayerAct.RELOAD, 1)
+            dt_run(mut p, rig, 0.1)
+            p.view.flags |= amon.protocol.PlayerFlag.RELOADING
+            dt_run(mut p, rig, 0.8)
+            assert p.load.share > 0.9 && p.reloading == 0.0
+            if dies { p.view.flags = p.view.flags | amon.protocol.PlayerFlag.DEAD } else { p.does(amon.protocol.PlayerAct.HALT, 0) }
+            dt_run(mut p, rig, if dies { 0.01 } else { 0.5 })
+            assert p.load.share == 0.0 && p.load.gun.is_none() && p.reloading < 0.001
+        }
+        // Un guardia no manda el aviso: sigue con su vuelta.
+        let g = dt_person(rig, amon.protocol.ItemId.SMG, amon.protocol.PlayerFlag.RELOADING)
+        assert g.reloading > 0.9 && g.load.share == 0.0
+    }
+}

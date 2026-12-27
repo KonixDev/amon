@@ -1,0 +1,79 @@
+/// La recarga de los demás: qué se oye y cuándo se calla; y cómo aparece la bolsa de un muerto.
+namespace amon.client
+
+priv fn lo_game(item: u8) -> Game {
+    let g = playing_game()
+    g.last = 3000.0
+    g.remotes.push(Remote { id: 9, seen: true, pose: amon.entities.PlayerView { x: 2.0, y: 0.0, z: -2.0, yaw: 0.0, pitch: 0.0, flags: 1, item } })
+    g.sounds.queue.clear()
+    g
+}
+priv fn lo_heard(mut g: Game, from: f64, to: f64) -> Vec<(u8, f64)> {
+    let out: Vec<(u8, f64)> = []
+    let now = from
+    while now <= to {
+        g.sounds.queue.clear()
+        g.step_loads(now)
+        for p in g.sounds.queue { out.push((p.sound, now - from)) }
+        now += 10.0
+    }
+    out
+}
+
+test "la recarga de otro suena paso por paso, a la hora de la planilla, y termina" {
+    for item in [amon.protocol.ItemId.PISTOL_9MM, amon.protocol.ItemId.SHOTGUN, amon.protocol.ItemId.SMG, amon.protocol.ItemId.BOLT_RIFLE, amon.protocol.ItemId.ASSAULT_RIFLE, amon.protocol.ItemId.CROSSBOW, amon.protocol.ItemId.PIPE_PISTOL, amon.protocol.ItemId.BOW] {
+        let .Some(def) = amon.game.ranged_of(item) else { assert false }
+        for (empty, wait) in [(true, 0.0f64), (false, 0.0), (true, 500.0)] {
+            let g = lo_game(item)
+            tell(mut g, .Doing { id: 9, act: amon.protocol.PlayerAct.RELOAD, arg: amon.protocol.PlayerAct.reload_arg(empty, wait) }, 3000.0)
+            let heard = lo_heard(mut g, 3000.0, 3000.0 + def.reload_ms + wait + 200.0)
+            let k: u64 = 0
+            while load_noise(item, empty, k) is .Some((part, sound)) {
+                assert heard[k].0 == sound && (heard[k].1 - part * (def.reload_ms + wait)).abs() <= 10.0
+                k += 1
+            }
+            assert k > 0 && heard.len() == k && g.loads.is_empty()
+        }
+    }
+}
+
+test "si se corta, se muere o se pierde de vista, la recarga ajena se calla" {
+    for how in 0u32..3 {
+        let g = lo_game(amon.protocol.ItemId.PISTOL_9MM)
+        tell(mut g, .Doing { id: 9, act: amon.protocol.PlayerAct.RELOAD, arg: 1 }, 3000.0)
+        assert lo_heard(mut g, 3000.0, 3600.0).len() == 1
+        match how {
+            0 => tell(mut g, .Doing { id: 9, act: amon.protocol.PlayerAct.HALT, arg: 0 }, 3600.0)
+            1 => g.remotes[0].pose.flags |= amon.protocol.PlayerFlag.DEAD
+            _ => g.remotes[0].seen = false
+        }
+        assert lo_heard(mut g, 3610.0, 5400.0).is_empty() && g.loads.is_empty()
+    }
+}
+
+test "el aviso llega antes que el cambio de arma: suena la que se termina viendo" {
+    let g = lo_game(amon.protocol.ItemId.ROCK)
+    tell(mut g, .Doing { id: 9, act: amon.protocol.PlayerAct.RELOAD, arg: 1 }, 3000.0)
+    assert lo_heard(mut g, 3000.0, 3100.0).is_empty()
+    g.remotes[0].pose.item = amon.protocol.ItemId.SHOTGUN
+    assert lo_heard(mut g, 3110.0, 6000.0).len() == 3
+}
+
+test "la bolsa de un muerto no cae de ningún lado; la que alguien suelta, sí, y las dos quedan en el mismo lugar" {
+    for item in [amon.protocol.BagOrigin.REMAINS, amon.protocol.BagOrigin.LOOSE] {
+        let g = playing_game()
+        g.entities.push(amon.entities.Entities.new(1))
+        tell(mut g, .EntityEnter { id: 70, kind: amon.protocol.EntityKind.BAG, name: "Beto", pos: amon.protocol.Vec3 { x: 2.0, y: 0.0, z: -2.0 }, vel: amon.protocol.Vec3 {}, item }, 90000.0)
+        let highest: f64 = 0.0
+        let last: f64 = 9.0
+        for _ in 0..240 {
+            for y in g.entities[0].bag_heights(1.0 / 120.0) {
+                highest = highest.max(y)
+                last = y
+            }
+        }
+        assert last == 0.0 && (if item == amon.protocol.BagOrigin.REMAINS { highest == 0.0 } else { highest > 0.6 })
+        // Para juntarla no hay que esperar a verla.
+        assert g.bags.len() == 1 && g.bags[0].at == amon.protocol.Vec3 { x: 2.0, y: 0.0, z: -2.0 }
+    }
+}
