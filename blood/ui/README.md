@@ -47,6 +47,7 @@ El de `client/src/game/state.ts`, campo por campo, más lo que las vistas le ped
 | `ClosePanel` | cierra el panel y toma el mouse |
 | `SendCode`, `AskCode`, `SetPiece`, `Respawn`, `RespawnAt` | como los métodos de `GameSession` con ese nombre |
 | `Use { piece_id, action }` | mensaje `Use` sin código (`Stash.use`) |
+| `Go { panel, crafting }` | pasa a otra página sin volver al juego; irse del inventario cierra lo abierto |
 | `SetOption { id, value }`, `BindKey { which, code }`, `ResetOptions { tab }` | cambia `u.view.options`, lo aplica (`client/options.blood`) y guarda `Options.to_text()` en `OPTIONS_KEY` |
 | `ChatTo { team }` | el chat abierto pasa a ser para todos o para el equipo |
 | `TeamChat`, `TeamInvite`, `TeamAnswer`, `TeamOrder`, `TeamPlace`, `TeamUnplace` | el mensaje de equipo que corresponde |
@@ -61,6 +62,16 @@ Para `__amon.test.transfer`: `plan_transfer(s, pedido)`. También sirven al clie
 ## Mapa
 `map.blood`. El tamaño de la ventana (`u.view.page_width` y `page_height`) lo escribe el cliente al cambiar. `Ui.map_window` dice qué se está mirando; el cliente pide con eso las láminas y las deja en `UiState.map`. Las marcas y la última muerte (`MapNotes`) son de la persona: están en `u.view.notes`.
 
+## Las páginas y el aspecto
+`pages.blood`: inventario, fabricación, mapa y equipo comparten la barra de arriba (`draw_topbar`); pasar de una a otra es `UiCommand.Go`, que ejecuta `Game.go_to`. Fabricar es el mismo panel que el inventario con `UiState.crafting`, así que la caja abierta sigue abierta. La F y la R fabrican solo ahí; en el inventario, la F viste.
+- **La ficha de un objeto** sale de las tablas de `amon.game` (`facts_of`); lo escrito, de `ItemText.about`. Un objeto nuevo necesita su ícono, su grabado y su texto: lo controla `pages_tests.blood`.
+- **Aspecto** (`web/pagina/style.css`): negro oliva translúcido, renglón fino y esquinas marcadas (`--esquinas`); el dorado es solo para lo elegido y lo principal. Un dato que el juego no tiene no se inventa.
+- **Símbolos:** `glyph(d, Glyph.X)`, de la tira `assets/ui/symbols.webp`. **Grabados:** `engraving(d, item)`, para lo grande y las listas; en las casillas va el ícono a color, que se distingue de reojo. Todo se arma con `bun tools/assets/src/interface.ts <carpeta de originales>`.
+
+```sh
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/paginas.ts /tmp/amon-paginas 1366x768     # una partida, todas las páginas, con teclado y mouse
+```
+
 ## `amon_query`
 Lo que pide `web/puente/pruebas.ts`, con los argumentos como lista JSON. Contestan: `stats`, `net`, `marks`, `player`, `map` (qué se mira, cuánto está pintado y lo anotado), `team` (compañeros, invitaciones, señales y lo que cae en pantalla), `state`, `props [radio]`. Órdenes, sin respuesta: `press [botones, ms]`, `click`, `release` y `look`, `select`, `reload`, `interact`, `piece`, `move`, `craft`, `cancelCraft`, `learn`, `open`, `toggle`, `upgrade`, `repair`, `demolish`, `authorize`, `lock`, `unlock`, `transfer`, `place`, `drop`, `chat`, `respawn`, con los argumentos de `docs/CONTRATOS.md` §8.
 
@@ -69,7 +80,7 @@ Todo pasa por `Dom` (`dom.blood`). Lo que aparece y desaparece al lado de otro e
 
 ```sh
 bun blood/ui/demo/armar.ts --servir     # cada vista con un estado inventado: /?vista=hud, y con &actual=1 la de Preact
-bun blood/ui/demo/estructura.ts         # las compara con las de Preact elemento por elemento: la entrada, la carga y la pausa ya son otras
+bun blood/ui/demo/estructura.ts         # las compara con las de Preact elemento por elemento: hoy casi todas son otras
 bun blood/ui/demo/pantallas.ts <carpeta>  # las de verdad, con servidor y Chrome: menú, opciones en vivo, carga, HUD, pausa y muerte
 bun blood/ui/demo/capturas.ts           # y con capturas a 1440 y 390 px, en /tmp/amon-c1172/ui/
 ```

@@ -6,13 +6,16 @@ Licencia de Poly Haven: https://polyhaven.com/license (CC0). Universal Animation
 | archivo | origen (URL) | autor | licencia | cambios |
 | --- | --- | --- | --- | --- |
 | `sounds/golpes.bin` | https://kenney.nl/assets/impact-sounds | Kenney | CC0 1.0 | Cada toma mezcla dos grabaciones de «Impact Sounds» con ruido y tonos hechos por código en este repo (blood/scripts/sonidos.ts); mono, 32 kHz, 16 bits, todas en un archivo |
-| `fonts/archivo.woff2` | https://github.com/Omnibus-Type/Archivo | The Archivo Project Authors (Omnibus-Type) | SIL OFL 1.1 | Subconjunto latino variable de Google Fonts, sin cambios |
-| `fonts/archivo-OFL.txt` | https://github.com/google/fonts/tree/main/ofl/archivo | The Archivo Project Authors (Omnibus-Type) | SIL OFL 1.1 | Texto de la licencia |
+| `fonts/rajdhani-*.woff2` | https://github.com/itfoundry/rajdhani | Indian Type Foundry | SIL OFL 1.1 | Subconjunto latino de Google Fonts, un archivo por grosor, sin cambios |
+| `fonts/rajdhani-OFL.txt` | https://github.com/google/fonts/tree/main/ofl/rajdhani | Indian Type Foundry | SIL OFL 1.1 | Texto de la licencia |
 | `fonts/big-shoulders-stencil.woff2` | https://github.com/xotypeco/big_shoulders | The Big Shoulders Project Authors (XO Type Co) | SIL OFL 1.1 | Subconjunto latino variable de Google Fonts, sin cambios |
 | `fonts/big-shoulders-stencil-OFL.txt` | https://github.com/google/fonts/tree/main/ofl/bigshouldersstencil | The Big Shoulders Project Authors (XO Type Co) | SIL OFL 1.1 | Texto de la licencia |
-| `ui/menu.webp` | Imagen propia hecha con Google Flow | AMON | Propia del proyecto | Frigorífico; reducida a 2560 px, WebP |
-| `ui/carga.webp` | Imagen propia hecha con Google Flow | AMON | Propia del proyecto | Estación de tren; reducida a 2560 px, WebP |
-| `ui/chapa.webp` | https://polyhaven.com/a/rusty_metal_04 | Amal Kumar | CC0 1.0 | Reducida a 640, oscurecida y casi sin color, WebP: fondo de los paneles |
+| `ui/menu.webp` | Imagen propia hecha con Google Flow | AMON | Propia del proyecto | Campamento frente al frigorífico, con Nano Banana 3; reducida a 2560 px, WebP |
+| `ui/carga.webp` | Imagen propia hecha con Google Flow | AMON | Propia del proyecto | Estación de tren, con Nano Banana 3; reducida a 2560 px, WebP |
+| `ui/body.webp` | Imagen propia hecha con Google Flow | AMON | Propia del proyecto | Cuerpo del inventario, con Nano Banana 3; la luz pasada a transparencia (tools/assets/src/interface.ts) |
+| `ui/engravings/*.webp` | Imagen propia hecha con Google Flow | AMON | Propia del proyecto | Los íconos de los objetos redibujados como grabado con Nano Banana 3; recortados y con la luz pasada a transparencia (tools/assets/src/interface.ts) |
+| `ui/worn.webp` | https://polyhaven.com/a/rusty_metal_04 | Amal Kumar | CC0 1.0 | Máscara de desgaste de la marca, sacada de sus manchas (tools/assets/src/interface.ts) |
+| `ui/symbols.webp` | Imagen propia hecha con Google Flow | AMON | Propia del proyecto | Símbolos de la interfaz, con Nano Banana 3, en una sola tira; «todo» y la tilde, dibujados por código (tools/assets/src/interface.ts) |
 | `terrain/grass_*.webp` | https://polyhaven.com/a/leafy_grass | Charlotte Baglioni | CC0 1.0 | Reducida a 1024 y a 2048 (`_2k`), color medio llevado a la paleta del juego, oclusión/rugosidad/altura en un mapa, WebP |
 | `terrain/dryGrass_*.webp` | https://polyhaven.com/a/withered_grass | Charlotte Baglioni | CC0 1.0 | Reducida a 1024 y a 2048 (`_2k`), color medio llevado a la paleta del juego, oclusión/rugosidad/altura en un mapa, WebP |
 | `terrain/dirt_*.webp` | https://polyhaven.com/a/dry_ground_rocks | Rob Tuytel | CC0 1.0 | Reducida a 1024 y a 2048 (`_2k`), color medio llevado a la paleta del juego, oclusión/rugosidad/altura en un mapa, WebP |

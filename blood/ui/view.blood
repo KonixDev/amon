@@ -65,6 +65,16 @@ pub const Act.TEAM_KICK: u32 = 46
 pub const Act.TEAM_PROMOTE: u32 = 47
 /// 1 = al equipo, 0 = a todos.
 pub const Act.CHAT_TO: u32 = 48
+/// Posición en `PAGES`.
+pub const Act.PAGE: u32 = 49
+/// Posición en `BAG_FILTERS`.
+pub const Act.BAG_FILTER: u32 = 50
+/// Con lo elegido en el inventario: 0 = ponérselo, 1 = tirarlo, 2 = tirar la mitad.
+pub const Act.ITEM: u32 = 51
+/// Un `MapLayer`.
+pub const Act.MAP_LAYER: u32 = 52
+/// 1 = abrir, 0 = cerrar.
+pub const Act.CREDITS: u32 = 53
 
 pub fn act(what: u32, which: u32) -> u32 { what << 16 | which }
 
@@ -75,9 +85,6 @@ const LOOK_TIMEOUT_MS: f64 = 4000.0
 /// Qué se sabe del servidor escrito.
 @derive(Eq)
 pub enum Look { Looking, Missing, Found { info: ServerInfo } }
-
-@derive(Copy, Eq)
-pub enum Amount { One, Five, Max }
 
 @derive(Copy, Eq)
 pub struct Spot { pub side: u8, pub index: u8 }
@@ -119,10 +126,14 @@ pub struct ViewState {
     pub group: Option<RecipeGroup> = .None
     pub search: str = ""
     pub picked: u8 = amon.protocol.ItemId.STONE_HATCHET
-    pub amount: Amount = .One
+    /// Cuántas tandas se piden.
+    pub amount: u32 = 1
     // Inventario
     pub drag: Option<Drag> = .None
     pub over: Option<Spot> = .None
+    /// La casilla de la que se muestra la ficha.
+    pub looked: Option<Spot> = .None
+    pub bag_filter: u32 = 0
     /// Armario sobre el que se pregunta si borrar a los demás.
     pub confirming: Option<u32> = .None
     // Código, martillo y chat
@@ -138,6 +149,7 @@ pub struct ViewState {
     pub options: Options = Options.new()
     pub options_open: bool = false
     pub tab: u32 = 0
+    pub credits_open: bool = false
     /// Acción que está esperando su tecla nueva.
     pub capturing: Option<u8> = .None
     pub fps: u32 = 0
@@ -157,6 +169,8 @@ pub struct ViewState {
     pub notes: MapNotes = MapNotes {}
     /// Dónde estaba el puntero mientras se arrastra.
     pub map_drag: Option<(f64, f64)> = .None
+    /// Lo que se eligió no ver, un bit por `MapLayer`.
+    pub map_hidden: u32 = 0
     /// Hasta cuándo se avisa que no entran más marcas.
     pub map_full_until: f64 = 0.0
     priv map_dead: bool = false
@@ -205,6 +219,7 @@ priv fn Ui.sync(mut u: Ui, s: UiState, now: f64) {
     if first {
         u.view.screen = .Some(s.screen)
         u.view.options_open = false
+        u.view.credits_open = false
         u.view.capturing = .None
         u.view.played = false
         u.view.menu_at = 0
@@ -226,7 +241,9 @@ priv fn Ui.sync(mut u: Ui, s: UiState, now: f64) {
         u.view.panel = s.panel
         u.view.group = .None
         u.view.search = ""
-        u.view.amount = .One
+        u.view.amount = 1
+        u.view.looked = .None
+        u.view.bag_filter = 0
         u.view.code = ""
         u.view.holding = .None
         u.view.team_name = ""
@@ -320,7 +337,7 @@ priv fn port_number(text: str) -> u32 {
 
 /// `true` = la tecla era de la interfaz y el juego no la tiene que ver. `code` = `KeyboardEvent.code`.
 pub fn Ui.key(mut u: Ui, s: UiState, code: str, repeat: bool) -> bool {
-    if u.menu_key(s, code, repeat) || u.hands_key(s, code, repeat) { return true }
+    if u.menu_key(s, code, repeat) || u.hands_key(s, code, repeat) || u.page_key(s, code, repeat) { return true }
     if s.panel == .Team && code == u.view.options.keys[Key.TEAM.to_u64()] {
         if !repeat { u.commands.push(.ClosePanel) }
         return true
@@ -346,7 +363,8 @@ pub fn Ui.event(mut u: Ui, s: UiState, handler: u32, kind: u32, value: [u8], x: 
     u.sync(s, now)
     let what = handler >> 16
     let which = handler & 0xFFFF
-    if what >= Act.TEAM_NAME { u.team_event(s, what, which, kind.to_u8(), value) }
+    if what >= Act.PAGE { u.page_event(s, what, which) }
+    else if what >= Act.TEAM_NAME { u.team_event(s, what, which, kind.to_u8(), value) }
     else if what >= Act.MAP { u.map_event(s, what, kind.to_u8(), value, x, y, now) }
     else if what >= Act.OPTIONS { u.option_event(s, what, which, kind.to_u8(), std.text.from_utf8_lossy(value)) }
     else if what <= Act.HOST { u.entry_event(s, what, which, std.text.from_utf8_lossy(value), now) }
@@ -504,7 +522,7 @@ pub fn slot_at(s: UiState, spot: Spot) -> Option<amon.protocol.InventorySlot> {
     .None
 }
 
-priv fn Ui.workspace_event(mut u: Ui, s: UiState, what: u32, which: u32, kind: u8, value: [u8], x: f64, y: f64) {
+pub fn Ui.workspace_event(mut u: Ui, s: UiState, what: u32, which: u32, kind: u8, value: [u8], x: f64, y: f64) {
     match what {
         Act.SEARCH => { u.view.search = std.text.from_utf8_lossy(value) }
         Act.GROUP => {
@@ -512,19 +530,20 @@ priv fn Ui.workspace_event(mut u: Ui, s: UiState, what: u32, which: u32, kind: u
             u.view.search = ""
         }
         Act.RECIPE => {
-            if u.view.picked != which.to_u8() { u.view.amount = .One }
+            if u.view.picked != which.to_u8() { u.view.amount = 1 }
             u.view.picked = which.to_u8()
         }
         Act.AMOUNT => {
-            u.view.amount = match which {
-                0 => .One
-                1 => .Five
-                _ => .Max
-            }
+            // De a una, sin pasar de lo que alcanza.
+            let now = craft_count(u.view, s)
+            u.view.amount = if which == 0 { std.num.max(now.saturating_sub(1), 1) } else { std.num.min(now + 1, most_crafts(u.view, s)) }
         }
         Act.MAKE => {
             let item = u.view.picked
-            if amon.game.knows_recipe(s.stash.learned, item) { u.commands.push(.Craft { item, count: craft_count(u.view, s).to_u8() }) }
+            // 1 = todo lo que alcance: aprender no es eso, y gasta chatarra.
+            if which == 1 && !amon.game.knows_recipe(s.stash.learned, item) { return }
+            let count = if which == 1 { most_crafts(u.view, s) } else { craft_count(u.view, s) }
+            if amon.game.knows_recipe(s.stash.learned, item) { u.commands.push(.Craft { item, count: count.to_u8() }) }
             else { u.commands.push(.Learn { item }) }
         }
         Act.CANCEL_JOB => { u.commands.push(.CancelCraft { index: which.to_u8() }) }
@@ -557,6 +576,7 @@ priv fn Ui.slot_event(mut u: Ui, s: UiState, spot: Spot, kind: u8, value: [u8], 
         let slot = slot_at(s, spot) ?? amon.protocol.InventorySlot {}
         if value.len() < 2 || (value[0] != 0 && value[0] != 2) || slot.item == amon.protocol.ItemId.NONE { return }
         let count = slot.count.to_u32()
+        u.view.looked = .Some(spot)
         // Shift y clic: la ropa puesta se saca, y sin nada abierto la que está guardada se pone.
         if value[1] != 0 && spot.side == WORN_SIDE {
             u.commands.push(.Wear { place: spot.index, slot: amon.protocol.ANY_SLOT })
@@ -566,6 +586,8 @@ priv fn Ui.slot_event(mut u: Ui, s: UiState, spot: Spot, kind: u8, value: [u8], 
             u.commands.push(command.clone())
             return
         }
+        // Fabricando, la caja sigue abierta pero no se ve: nada se manda ahí.
+        if value[1] != 0 && s.stash.container.is_some() && s.crafting { return }
         if value[1] != 0 && s.stash.container.is_some() {
             u.transfer(s, spot, Spot { side: 1 - spot.side, index: amon.protocol.ANY_SLOT }, count)
             return

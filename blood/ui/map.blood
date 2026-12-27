@@ -109,10 +109,19 @@ priv fn zoomed_view(v: MapView, size: u32, times: f64, px: f64, py: f64) -> MapV
     settled_view(MapView { scale, x: x - (px - v.width / 2.0) / scale, z: z - (py - v.height / 2.0) / scale, ..v }, size)
 }
 
-/// Dónde va en una página de ese tamaño: casi toda, con un marco parejo.
+/// Un `em` de la interfaz en píxeles: el mismo `clamp` de la hoja de estilos (`--u`).
+pub fn em_of(page_height: f64) -> f64 { (page_height * 0.0195).max(14.0).min(27.0) }
+/// Ancho del panel de la izquierda, en `em`; en una ventana angosta no está.
+const SIDE_WIDTH: f64 = 18.5
+priv fn side_width(page_width: f64, page_height: f64) -> f64 { if page_width < 900.0 { 0.0 } else { (SIDE_WIDTH * em_of(page_height)).floor() } }
+
+/// Dónde va en una página de ese tamaño: abajo de la barra de las páginas, al lado del panel y arriba de la barra rápida.
 priv fn placed_view(v: MapView, page_width: f64, page_height: f64) -> MapView {
-    let gap = if page_width < 640.0 { 0.0 } else { (page_width.min(page_height) * 0.028).floor() }
-    MapView { left: gap, top: gap, width: (page_width - gap * 2.0).max(1.0), height: (page_height - gap * 2.0).max(1.0), ..v }
+    let em = em_of(page_height)
+    let gap = if page_width < 900.0 { 0.0 } else { (em * 2.0).floor() }
+    let left = gap + side_width(page_width, page_height)
+    let top = (em * (if gap > 0.0 { 5.4 } else { 3.6 })).floor()
+    MapView { left, top, width: (page_width - left - gap).max(1.0), height: (page_height - top - (em * 6.6).floor()).max(1.0), ..v }
 }
 
 // ——— Marcas ———
@@ -219,7 +228,10 @@ priv fn Ui.toggle_mark(mut u: Ui, s: UiState, px: f64, py: f64, now: f64) {
     let v = u.view.map
     let near: Option<u64> = .None
     let best = MARK_REACH
-    for i in 0..u.view.notes.marks.len() {
+    // Lo que no se ve no se saca: marcar con las marcas tapadas las muestra y pone una.
+    let seen = u.view.shows(MapLayer.MARKS)
+    u.view.map_hidden &= ~(1u32 << MapLayer.MARKS)
+    for i in 0..(if seen { u.view.notes.marks.len() } else { 0 }) {
         let (mx, my) = v.to_screen(u.view.notes.marks[i].x, u.view.notes.marks[i].z)
         let d = (mx - px).hypot(my - py)
         if d <= best {
@@ -287,14 +299,21 @@ priv fn draw_map(mut d: Dom, view: ViewState, s: UiState, now: f64) {
         d.close()
         d.open_key("div", "atlas-move", 9)
         place(mut d, v.width / 2.0 - v.x * v.scale, v.height / 2.0 - v.z * v.scale)
-        draw_map_team(mut d, v, s)
+        if view.shows(MapLayer.TEAM) { draw_map_team(mut d, v, s) }
         d.close()
         draw_me(mut d, v, s)
         draw_rules(mut d, v, s)
     }
     d.close()
+    if s.map.size > 0 {
+        d.open_key("div", "atlas-title", 4)
+        d.leaf("strong", "", WorldMapText.GENERAL)
+        d.leaf("span", "", MapText.km(s.map.size))
+        d.close()
+    }
     draw_map_foot(mut d, view, s, now)
     d.close()
+    if side_width(view.page_width, view.page_height) > 0.0 { draw_map_side(mut d, view, s) }
 }
 
 /// Primera y última celda que se ven en un eje. `middle` = lo que está en el centro; `length` = píxeles.
@@ -400,53 +419,52 @@ priv fn draw_site_card(mut d: Dom, level: u8, door: bool) {
 /// Nombres de los lugares, bolsas de dormir, la última muerte y las marcas. Las posiciones son de mundo por escala.
 priv fn draw_places(mut d: Dom, view: ViewState, s: UiState) {
     let v = view.map
-    // Un `em` de la interfaz: el mismo `clamp` de la hoja de estilos.
-    let em = (view.page_height * 0.0195).max(14.0).min(27.0)
+    let em = em_of(view.page_height)
     let taken: Vec<Label> = []
     for rank in 0u64..=8 {
+        if !view.shows(MapLayer.SITES) { break }
         for i in 0..s.map.sites.len() {
             let site = s.map.sites[i]
             if site_rank(site.kind) != rank { continue }
             let name = MapText.site(site.kind)
             if name.is_empty() { continue }
-            let label = Label { x: site.x * v.scale, y: site.z * v.scale + site.radius * v.scale * 0.8 + em * 0.6, half: amon.protocol.utf16_len(name).to_f64() * em * 0.235 + 4.0 + (if site_card(site.kind).is_some() { em * 0.45 } else { 0.0 }) }
+            let card = if view.shows(MapLayer.CARDS) { site_card(site.kind) } else { Option<(u8, bool)>.None }
+            let half = amon.protocol.utf16_len(name).to_f64() * em * 0.21 + em * (if card.is_some() { 1.5 } else { 1.05 })
+            // El símbolo va en el lugar y el nombre a su derecha: el cartel entero está corrido.
+            let label = Label { x: site.x * v.scale + half - em * 0.7, y: site.z * v.scale, half }
             let free = true
-            for t in taken { if (t.x - label.x).abs() < t.half + label.half && (t.y - label.y).abs() < em * 1.05 { free = false } }
+            for t in taken { if (t.x - label.x).abs() < t.half + label.half && (t.y - label.y).abs() < em * 1.3 { free = false } }
             if free { taken.push(label) }
             d.open_key("div", if free { "atlas-site" } else { "atlas-site quiet" }, 1000 + i.to_u32())
-            place(mut d, label.x, if free { label.y } else { site.z * v.scale })
-            let card = site_card(site.kind)
+            place(mut d, site.x * v.scale, site.z * v.scale)
             let about = if card is .Some(c) { if c.1 { WorldMapText.door(c.0) } else { WorldMapText.card(c.0) } } else { "" }
+            if !free { d.attr("title", if about.is_empty() { name } else { "$name · $about" }) } else if !about.is_empty() { d.attr("title", about) }
+            glyph(mut d, site_glyph(site.kind))
             if free {
-                if !about.is_empty() { d.attr("title", about) }
                 d.open("span", "")
-                if card is .Some(c) { draw_site_card(mut d, c.0, c.1) }
                 d.text(name)
+                if card is .Some(c) { draw_site_card(mut d, c.0, c.1) }
                 d.close()
-            } else { d.attr("title", if about.is_empty() { name } else { "$name · $about" }) }
+            }
             d.close()
         }
     }
-    for i in 0..s.stash.beds.len() {
+    for i in 0..(if view.shows(MapLayer.BEDS) { s.stash.beds.len() } else { 0 }) {
         let bed = s.stash.beds[i]
         d.open_key("div", "atlas-bed", 2000 + i.to_u32())
         place(mut d, bed.pos.x * v.scale, bed.pos.z * v.scale)
         d.attr("title", WorldMapText.bed(i + 1))
-        d.open("img", "")
-        d.attr("src", icon_path(amon.protocol.ItemId.SLEEPING_BAG))
-        d.attr("alt", WorldMapText.bed(i + 1))
-        d.attr("draggable", "false")
-        d.close()
+        glyph(mut d, Glyph.BED)
         d.close()
     }
-    if view.notes.death is .Some(at) {
+    if view.notes.death is .Some(at) && view.shows(MapLayer.DEATH) {
         d.open_key("div", "atlas-death", 3000)
         place(mut d, at.x * v.scale, at.z * v.scale)
-        d.leaf("i", "", "")
+        glyph(mut d, Glyph.DEATH)
         d.leaf("span", "", WorldMapText.DEATH)
         d.close()
     }
-    for i in 0..view.notes.marks.len() {
+    for i in 0..(if view.shows(MapLayer.MARKS) { view.notes.marks.len() } else { 0 }) {
         let m = view.notes.marks[i]
         d.open_key("div", "atlas-mark", 4000 + i.to_u32())
         place(mut d, m.x * v.scale, m.z * v.scale)
@@ -473,27 +491,108 @@ priv fn draw_me(mut d: Dom, v: MapView, s: UiState) {
     d.close()
 }
 
+/// Abajo a la derecha, las teclas; a la izquierda, lo que haya que avisar.
 priv fn draw_map_foot(mut d: Dom, view: ViewState, s: UiState, now: f64) {
     d.open_key("div", "atlas-here", 2)
-    d.leaf("strong", "", if s.map.size > 0 { cell_name(s.map.size, s.at.x, s.at.z) } else { "" })
     d.open("p", "")
     d.attr("role", "status")
     if now < view.map_full_until { d.text(WorldMapText.FULL) }
     else if s.map.ready < 1.0 { d.text(WorldMapText.drawing(s.map.ready)) }
-    else {
-        d.text(WorldMapText.help(view.key(Key.MAP)))
-        if s.team.active() { d.text(WorldMapText.TEAM_HELP) }
-    }
-    d.close()
-    d.open("p", "legend")
-    draw_site_card(mut d, amon.game.CardLevel.GREEN, false)
-    d.text("${WorldMapText.LEGEND_CARD} ")
-    draw_site_card(mut d, amon.game.CardLevel.GREEN, true)
-    d.text(WorldMapText.LEGEND_DOOR)
     d.close()
     d.close()
+    d.open_key("div", "atlas-keys", 5)
+    draw_hint(mut d, WorldMapText.WHEEL, WorldMapText.ZOOM)
+    draw_hint(mut d, InventoryText.RIGHT_CLICK, WorldMapText.MARK)
+    if s.team.active() { draw_hint(mut d, WorldMapText.SHIFT_RIGHT, WorldMapText.TEAM_MARK) }
+    draw_hint(mut d, view.key(Key.MAP), PageText.CLOSE)
     open_button(mut d, if view.map.follow { "atlas-center on" } else { "atlas-center" }, 3, act(Act.MAP_CENTER, 0))
     d.text(WorldMapText.CENTER)
+    d.close()
+    d.close()
+}
+
+/// Símbolo de cada lugar, por `SiteKind`.
+priv fn site_glyph(kind: u8) -> u32 {
+    match kind {
+        amon.worldgen.SiteKind.LIGHTHOUSE => Glyph.LIGHTHOUSE
+        amon.worldgen.SiteKind.FUEL_STOP => Glyph.FUEL
+        amon.worldgen.SiteKind.RAIL_STATION => Glyph.TRAIN
+        amon.worldgen.SiteKind.MEAT_PLANT => Glyph.COW
+        amon.worldgen.SiteKind.QUARRY => Glyph.QUARRY
+        amon.worldgen.SiteKind.RADAR_BASE => Glyph.RADAR
+        6 | 7 => Glyph.CAVE
+        _ => Glyph.MARK
+    }
+}
+
+/// A más de esto ya no se está cerca de un lugar.
+const NEAR_SITE: f64 = 500.0
+
+/// El lugar con nombre más cercano a donde se está parado.
+priv fn nearest_site(s: UiState) -> str {
+    let name = ""
+    let best = NEAR_SITE
+    for site in s.map.sites {
+        let far = (site.x - s.at.x).hypot(site.z - s.at.z)
+        if far < best && !MapText.site(site.kind).is_empty() {
+            best = far
+            name = MapText.site(site.kind)
+        }
+    }
+    name
+}
+
+/// Los largos que puede tener la regla de abajo.
+const RULER_METRES: [f64; 7] = [2000.0, 1000.0, 500.0, 200.0, 100.0, 50.0, 25.0]
+
+/// El panel de la izquierda: dónde se está, las marcas propias, qué se muestra, el norte y la escala.
+priv fn draw_map_side(mut d: Dom, view: ViewState, s: UiState) {
+    let v = view.map
+    let wide = side_width(view.page_width, view.page_height)
+    d.open_key("section", "atlas-side", 62)
+    d.style("left", px(v.left - wide))
+    d.style("top", px(v.top))
+    d.style("width", px(wide))
+    d.style("height", px(v.height))
+    d.leaf("h2", "", WorldMapText.INFO)
+    d.leaf("h3", "", WorldMapText.WHERE)
+    let near = nearest_site(s)
+    d.open("p", "where")
+    if s.map.size > 0 { d.leaf("strong", "", WorldMapText.sector(cell_name(s.map.size, s.at.x, s.at.z))) }
+    if !near.is_empty() { d.text(" · ${WorldMapText.near(near)}") }
+    d.leaf("small", "", WorldMapText.position(s.at.x, 0.0 - s.at.z))
+    d.close()
+    d.leaf("h3", "", WorldMapText.MARKS)
+    d.leaf("p", "", if view.notes.marks.is_empty() { WorldMapText.NO_MARKS } else { WorldMapText.marks(view.notes.marks.len(), MAX_MARKS) })
+    d.leaf("h3", "", WorldMapText.LEGEND)
+    d.open("div", "layers")
+    for layer in 0u32..MAP_LAYERS {
+        open_button(mut d, "layer layer-$layer", layer, act(Act.MAP_LAYER, layer))
+        d.pressed(view.shows(layer))
+        d.open("span", "box")
+        if view.shows(layer) { glyph(mut d, Glyph.CHECK) }
+        d.close()
+        glyph(mut d, WorldMapText.layer_glyph(layer))
+        d.text(WorldMapText.layer(layer))
+        d.close()
+    }
+    d.close()
+    d.open("div", "atlas-scale")
+    d.open("div", "rose")
+    d.leaf("b", "", HudText.point(0))
+    d.leaf("i", "", "")
+    d.close()
+    if v.scale > 0.0 {
+        let room = em_of(view.page_height) * 9.0
+        let metres = RULER_METRES[6]
+        for m in RULER_METRES { if m * v.scale <= room { metres = m; break } }
+        d.open("div", "ruler")
+        d.style("width", px((metres * v.scale).min(room)))
+        d.leaf("span", "", "0")
+        d.leaf("span", "", WorldMapText.length(metres))
+        d.close()
+    }
+    d.close()
     d.close()
 }
 

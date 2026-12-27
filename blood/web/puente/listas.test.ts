@@ -29,7 +29,19 @@ test('el puente implementa todo lo que declara host.blood, y nada más', () => {
   expect(written.sort()).toEqual(declared.sort())
 })
 
-test('cada ícono está en assets', () => {
+test('cada ícono está en assets, con su grabado', () => {
   // Vacío = número reservado sin objeto todavía. Que todo `ItemId` conocido tenga su ícono lo mira `ui/body_tests.blood`.
-  for (const name of strings(read('ui/icons.blood'), 'ICONS').filter((icon) => icon !== '')) expect(existsSync(join(BLOOD, `../assets/icons/${name}.webp`))).toBe(true)
+  for (const name of strings(read('ui/icons.blood'), 'ICONS').filter((icon) => icon !== '')) for (const folder of ['icons', 'ui/engravings']) expect(existsSync(join(BLOOD, `../assets/${folder}/${name}.webp`))).toBe(true)
+})
+
+test('los símbolos: uno por lugar de la tira, en el mismo orden', () => {
+  const glyphs = [...read('ui/icons.blood').matchAll(/pub const Glyph\.\w+: u32 = (\d+)/g)].map(([, at]) => Number(at))
+  const count = Number(/GLYPH_COUNT: u32 = (\d+)/.exec(read('ui/icons.blood'))?.[1])
+  expect(glyphs).toEqual(Array.from({ length: count }, (_, i) => i))
+  // WebP sin pérdida: el ancho menos uno va en 14 bits después de la firma. Cada símbolo mide 128.
+  const strip = readFileSync(join(BLOOD, '../assets/ui/symbols.webp'))
+  expect(strip.toString('latin1', 12, 16)).toBe('VP8L')
+  expect((strip.readUInt32LE(21) & 0x3fff) + 1).toBe(count * 128)
+  // La hoja de estilos corre la tira de a un lugar.
+  expect(read('web/pagina/style.css')).toContain(`calc(var(--v) * 100% / ${count - 1}) 0 / ${count}00% 100%`)
 })

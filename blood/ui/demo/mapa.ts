@@ -154,9 +154,9 @@ await scenario('mapa', servers, async () => {
     check('arrastrar mueve', Math.abs(m.x - dragX - 200 / m.scale) < 2, { x: m.x - dragX, quieto: zoomed, arrastrando: drag })
 
     // Marcas: hasta cinco, y el clic derecho encima saca.
-    for (let i = 0; i < 6; i++) await page.mouse.click(500 + i * 90, 300 + (i % 2) * 130, { button: 'right' })
+    for (let i = 0; i < 6; i++) await page.mouse.click(620 + i * 90, 300 + (i % 2) * 130, { button: 'right' })
     check('entran cinco marcas y la sexta avisa', (await mapOf(page)).notes.match(/m /g)?.length === 5 && await page.locator('.atlas-here p', { hasText: '5 marcas' }).count() === 1)
-    await page.mouse.click(500, 300, { button: 'right' })
+    await page.mouse.click(620, 300, { button: 'right' })
     check('el clic derecho encima saca', (await mapOf(page)).notes.match(/m /g)?.length === 4)
     await shot(page, name('3-marcas'))
 

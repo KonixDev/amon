@@ -165,13 +165,16 @@ const FLOW = 'Imagen propia hecha con Google Flow'
 
 export const CREDITS: readonly Credit[] = [
   { pattern: 'sounds/golpes.bin', origin: 'https://kenney.nl/assets/impact-sounds', author: 'Kenney', license: CC0, changes: 'Cada toma mezcla dos grabaciones de «Impact Sounds» con ruido y tonos hechos por código en este repo (blood/scripts/sonidos.ts); mono, 32 kHz, 16 bits, todas en un archivo' },
-  { pattern: 'fonts/archivo.woff2', origin: 'https://github.com/Omnibus-Type/Archivo', author: 'The Archivo Project Authors (Omnibus-Type)', license: OFL, changes: 'Subconjunto latino variable de Google Fonts, sin cambios' },
-  { pattern: 'fonts/archivo-OFL.txt', origin: 'https://github.com/google/fonts/tree/main/ofl/archivo', author: 'The Archivo Project Authors (Omnibus-Type)', license: OFL, changes: 'Texto de la licencia' },
+  { pattern: 'fonts/rajdhani-*.woff2', origin: 'https://github.com/itfoundry/rajdhani', author: 'Indian Type Foundry', license: OFL, changes: 'Subconjunto latino de Google Fonts, un archivo por grosor, sin cambios' },
+  { pattern: 'fonts/rajdhani-OFL.txt', origin: 'https://github.com/google/fonts/tree/main/ofl/rajdhani', author: 'Indian Type Foundry', license: OFL, changes: 'Texto de la licencia' },
   { pattern: 'fonts/big-shoulders-stencil.woff2', origin: 'https://github.com/xotypeco/big_shoulders', author: 'The Big Shoulders Project Authors (XO Type Co)', license: OFL, changes: 'Subconjunto latino variable de Google Fonts, sin cambios' },
   { pattern: 'fonts/big-shoulders-stencil-OFL.txt', origin: 'https://github.com/google/fonts/tree/main/ofl/bigshouldersstencil', author: 'The Big Shoulders Project Authors (XO Type Co)', license: OFL, changes: 'Texto de la licencia' },
-  { pattern: 'ui/menu.webp', origin: FLOW, author: 'AMON', license: 'Propia del proyecto', changes: 'Frigorífico; reducida a 2560 px, WebP' },
-  { pattern: 'ui/carga.webp', origin: FLOW, author: 'AMON', license: 'Propia del proyecto', changes: 'Estación de tren; reducida a 2560 px, WebP' },
-  scanned('ui/chapa.webp', ['rusty_metal_04'], 'Reducida a 640, oscurecida y casi sin color, WebP: fondo de los paneles'),
+  { pattern: 'ui/menu.webp', origin: FLOW, author: 'AMON', license: 'Propia del proyecto', changes: 'Campamento frente al frigorífico, con Nano Banana 3; reducida a 2560 px, WebP' },
+  { pattern: 'ui/carga.webp', origin: FLOW, author: 'AMON', license: 'Propia del proyecto', changes: 'Estación de tren, con Nano Banana 3; reducida a 2560 px, WebP' },
+  { pattern: 'ui/body.webp', origin: FLOW, author: 'AMON', license: 'Propia del proyecto', changes: 'Cuerpo del inventario, con Nano Banana 3; la luz pasada a transparencia (tools/assets/src/interface.ts)' },
+  { pattern: 'ui/engravings/*.webp', origin: FLOW, author: 'AMON', license: 'Propia del proyecto', changes: 'Los íconos de los objetos redibujados como grabado con Nano Banana 3; recortados y con la luz pasada a transparencia (tools/assets/src/interface.ts)' },
+  scanned('ui/worn.webp', ['rusty_metal_04'], 'Máscara de desgaste de la marca, sacada de sus manchas (tools/assets/src/interface.ts)'),
+  { pattern: 'ui/symbols.webp', origin: FLOW, author: 'AMON', license: 'Propia del proyecto', changes: 'Símbolos de la interfaz, con Nano Banana 3, en una sola tira; «todo» y la tilde, dibujados por código (tools/assets/src/interface.ts)' },
   ...Object.entries(TERRAIN).map(([name, material]) =>
     scanned(
       `terrain/${name}_*.webp`,

@@ -184,7 +184,7 @@ async function hosting(app: Program, port: number, busyPort: number): Promise<vo
 
     page = await app.open()
     await fillHost(page, port)
-    check('ofrece seguir la partida', (await page.innerText('button[type=submit]')) === TEXTOS.host.resume)
+    check('ofrece seguir la partida', await page.textContent('button[type=submit]') === TEXTOS.host.resume)
     await shot(page, '4-seguir-la-partida')
     await page.click('button[type=submit]')
     await inGame(page)

@@ -103,7 +103,7 @@ Faro, estación de servicio, estación de tren, frigorífico, cantera, base de r
 Cada 40–60 minutos pasa un avión y suelta una caja con paracaídas, visible desde lejos y anunciada en el mapa de todos. Tarda en abrirse, así que se pelea por ella.
 
 ### Interfaz
-HUD mínimo (vida, sed, hambre, brújula, barra rápida, munición, recolección), inventario con arrastrar y soltar, fabricación, menú circular de construcción, mapa (G) con cuadrícula de 128 m —letras de oeste a este, números de norte a sur— y marcas propias, chat, tabla de jugadores, pantalla de muerte. Menú principal, servidores, crear partida y opciones (gráficos, sonido, sensibilidad, teclas, FOV). Todo en español, con los textos en un solo archivo para traducir.
+HUD mínimo (vida, sed, hambre, brújula, barra rápida, munición, recolección). Con una barra arriba se pasa de una página a otra: inventario con arrastrar y soltar, fabricación, mapa y equipo. Además, menú circular de construcción, mapa (G) con cuadrícula de 128 m —letras de oeste a este, números de norte a sur— y marcas propias, chat, tabla de jugadores, pantalla de muerte. Menú principal, servidores, crear partida y opciones (gráficos, sonido, sensibilidad, teclas, FOV). Todo en español, con los textos en un solo archivo para traducir.
 
 ## 8. Que se vea realista
 - PBR con texturas escaneadas, luz de sol con sombras en cascada, cielo físico, niebla con altura, oclusión ambiental, corrección de color de cine, antialiasing temporal, viento en la vegetación, agua con reflejo y espuma en la orilla. Clima: despejado, nublado, lluvia y niebla.

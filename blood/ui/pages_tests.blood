@@ -1,0 +1,185 @@
+/// Las páginas: ir de una a otra, la ficha del objeto, los filtros y los créditos.
+namespace amon.ui
+
+priv fn with_bag() -> (Ui, UiState) {
+    let s = playing()
+    s.locked = false
+    s.panel = .Inventory
+    s.inventory[0] = slot_of(amon.protocol.ItemId.BOW, 1)
+    s.inventory[8] = slot_of(amon.protocol.ItemId.WOOD, 25)
+    s.inventory[9] = slot_of(amon.protocol.ItemId.COAT, 1)
+    s.inventory[10] = slot_of(amon.protocol.ItemId.SCRAP, 40)
+    let u = fresh()
+    let _ = u.draw(s, 0.0)
+    (move u, move s)
+}
+
+test "la barra está en las cuatro páginas y en ninguna otra pantalla, y cada pestaña pide la suya" {
+    let (u, s) = with_bag()
+    let page = page_of(mut u, s, 0.0)
+    assert page.count("topbar") == 1 && page.contains("4 / 30") && page.contains("<b>40</b>") && page.contains("<b>Ana</b>")
+    for i in 0u32..5 { tap(mut u, s, Act.PAGE, i) }
+    assert u.take_commands() == [
+        UiCommand.Go { panel: .Inventory, crafting: false }, UiCommand.Go { panel: .Inventory, crafting: true },
+        UiCommand.Go { panel: .Map, crafting: false }, UiCommand.Go { panel: .Team, crafting: false },
+    ]
+    for panel in [Panel.Map, .Team] {
+        s.panel = panel
+        assert page_of(mut u, s, 0.0).count("topbar") == 1
+    }
+    for panel in [Panel.None, .Chat, .Plan, .Code] {
+        s.panel = panel
+        assert !page_of(mut u, s, 0.0).contains("topbar")
+        tap(mut u, s, Act.PAGE, 1)
+    }
+    s.panel = .Inventory
+    s.death = .Some(DeathInfo {})
+    assert !page_of(mut u, s, 0.0).contains("topbar")
+    tap(mut u, s, Act.PAGE, 1)
+    assert u.take_commands() == [UiCommand.SaveNotes]
+}
+
+test "inventario y fabricación son dos páginas del mismo panel, y la barra rápida está en las dos" {
+    let (u, s) = with_bag()
+    let bag = page_of(mut u, s, 0.0)
+    assert bag.contains("equipment") && !bag.contains("class=\"crafting\"") && bag.contains("data-slot=\"0\"") && bag.contains("data-slot=\"29\"")
+    s.crafting = true
+    let make = page_of(mut u, s, 0.0)
+    assert make.contains("class=\"crafting\"") && !make.contains("equipment") && make.contains("data-slot=\"0\"") && !make.contains("data-slot=\"8\"")
+}
+
+test "teclas: la U va al equipo; F y R fabrican solo en su página; las que cierran siguen siendo del juego" {
+    let (u, s) = with_bag()
+    assert u.key(s, "KeyU", false) && u.key(s, "KeyU", true) && !u.key(s, "Tab", false) && !u.key(s, "KeyG", false) && !u.key(s, "KeyR", false)
+    s.panel = .Map
+    assert u.key(s, "KeyU", false) && !u.key(s, "KeyF", false)
+    assert u.take_commands() == [UiCommand.Go { panel: .Team, crafting: false }, UiCommand.Go { panel: .Team, crafting: false }]
+    s.panel = .Inventory
+    s.crafting = true
+    s.inventory = bag_of([(amon.protocol.ItemId.CLOTH, 25)])
+    tap(mut u, s, Act.RECIPE, amon.protocol.ItemId.BANDAGE.to_u32())
+    assert u.key(s, "KeyF", false) && u.key(s, "KeyR", false) && !u.key(s, "KeyF", true)
+    assert u.take_commands() == [UiCommand.Craft { item: 8, count: 1 }, UiCommand.Craft { item: 8, count: 5 }]
+    // Quien cierra el inventario con la F lo sigue cerrando.
+    u.view.options.keys[Key.INVENTORY.to_u64()] = "KeyF"
+    assert !u.key(s, "KeyF", false) && u.take_commands().is_empty()
+    // Y el botón no promete una tecla que hace otra cosa.
+    let page = page_of(mut u, s, 0.0)
+    assert !page.contains("[F] ${CraftingText.make(1)}") && page.contains("[F]</b> ${PageText.CLOSE}") && page.contains("[R] ${CraftingText.MAKE_ALL}")
+}
+
+test "la R no aprende: gastar chatarra pide el botón o la F" {
+    let (u, s) = with_bag()
+    s.crafting = true
+    s.stash.workbench = 1
+    tap(mut u, s, Act.RECIPE, amon.protocol.ItemId.CODE_LOCK.to_u32())
+    assert u.key(s, "KeyR", false) && u.take_commands().is_empty()
+    assert u.key(s, "KeyF", false) && u.take_commands() == [UiCommand.Learn { item: amon.protocol.ItemId.CODE_LOCK }]
+}
+
+test "fabricando con una caja abierta: Shift y clic no manda nada a lo que no se ve, y el filtro no apaga la barra rápida" {
+    let (u, s) = with_bag()
+    s.stash.container = .Some(box_of(amon.protocol.PieceKind.SMALL_BOX, amon.protocol.ItemId.STONE, 3, 10))
+    tap(mut u, s, Act.BAG_FILTER, 4)
+    s.crafting = true
+    press(mut u, s, own(0), 0, 1)
+    assert u.take_commands().is_empty() && u.view.drag.is_none() && !page_of(mut u, s, 0.0).contains(" dim")
+}
+
+test "la barra de la cola es de la unidad que se está haciendo" {
+    let (u, s) = with_bag()
+    s.crafting = true
+    s.stash.queue = [amon.protocol.CraftJobView { item: amon.protocol.ItemId.ARROW, count: 4, left_ms: 2000, total_ms: 4000 }]
+    assert page_of(mut u, s, 0.0).contains("<i transform=\"scaleX(0.5)\">") && page_of(mut u, s, 1000.0).contains("<i transform=\"scaleX(0.75)\">")
+}
+
+test "con el inventario abierto se siguen viendo el reloj de la sala, la reconexión y el chat, una sola vez" {
+    let (u, s) = with_bag()
+    s.retry = 2
+    s.clocks.push(Clock { piece_id: 10, piece: amon.protocol.PieceKind.TIMED_SWITCH, until: 8200.0, total_ms: 20_000.0 })
+    s.chat.push(ChatLine { key: 1, until: 5000.0, from: "Beto", text: "vení", kind: amon.protocol.ChatKind.TEAM })
+    for crafting in [false, true] {
+        s.crafting = crafting
+        let page = page_of(mut u, s, 0.0)
+        assert page.count("class=\"banner\"") == 1 && page.count("class=\"clocks\"") == 1 && page.count("vení") == 1
+    }
+}
+
+test "la ficha: qué es, sus números de verdad y qué se puede hacer" {
+    let (u, s) = with_bag()
+    assert page_of(mut u, s, 0.0).contains(InventoryText.NOTHING_PICKED)
+    press(mut u, s, own(8), 0, 0)
+    drag_to(mut u, s, own(8), On.RELEASE, .Some(own(8)), 0)
+    let wood = page_of(mut u, s, 0.0)
+    assert wood.contains(ItemText.about(amon.protocol.ItemId.WOOD)) && wood.contains("<b>1000</b>") && !wood.contains(InventoryText.DRESS)
+    tap(mut u, s, Act.ITEM, 0)
+    tap(mut u, s, Act.ITEM, 2)
+    tap(mut u, s, Act.ITEM, 1)
+    assert u.take_commands() == [UiCommand.Drop { slot: 8, count: 13 }, UiCommand.Drop { slot: 8, count: 25 }]
+    press(mut u, s, own(9), 0, 0)
+    drag_to(mut u, s, own(9), On.RELEASE, .Some(own(9)), 0)
+    assert page_of(mut u, s, 0.0).contains(InventoryText.DRESS) && u.key(s, "KeyF", false)
+    assert u.take_commands() == [UiCommand.Wear { place: 1, slot: 9 }]
+    // Con una caja abierta la ficha no se ve: la F no viste a ciegas.
+    s.stash.container = .Some(box_of(amon.protocol.PieceKind.SMALL_BOX, amon.protocol.ItemId.STONE, 3, 10))
+    assert !page_of(mut u, s, 0.0).contains(InventoryText.DRESS) && !u.key(s, "KeyF", false) && u.take_commands().is_empty()
+    s.stash.container = .None
+    // Lo elegido se gastó: no queda la ficha de nada ni se tira otra cosa.
+    s.inventory[9] = amon.protocol.InventorySlot {}
+    assert page_of(mut u, s, 0.0).contains(InventoryText.NOTHING_PICKED)
+    tap(mut u, s, Act.ITEM, 1)
+    assert u.take_commands().is_empty()
+}
+
+test "los números de la ficha salen de las tablas del juego" {
+    assert facts_of(amon.protocol.ItemId.SHOTGUN)[0] == Fact { name: FactText.DAMAGE, value: "12 × 9" }
+    assert facts_of(amon.protocol.ItemId.SPEAR)[1] == Fact { name: FactText.REACH, value: "2,8 m" }
+    assert facts_of(amon.protocol.ItemId.BANDAGE)[0] == Fact { name: HudText.HP, value: "+20" }
+    assert facts_of(amon.protocol.ItemId.METAL_VEST).contains(Fact { name: BodyText.GUARD, value: "35 %" })
+    assert facts_of(amon.protocol.ItemId.NONE).is_empty()
+}
+
+test "todo objeto tiene clase, descripción y grabado; los números reservados, no" {
+    for item in 1u8..=255 {
+        let known = amon.protocol.ItemId.known(item)
+        assert (ItemText.about(item) != "") == known && (category_name(item) != "") == known && (engraving_path(item) != "") == known
+    }
+    assert engraving_path(amon.protocol.ItemId.RAW_MEAT) == "ui/engravings/raw_meat.webp"
+}
+
+test "los filtros de la mochila: cada objeto entra en uno solo, y lo demás se apaga sin irse" {
+    for item in 1u8..=255 {
+        if !amon.protocol.ItemId.known(item) { continue }
+        let times: u32 = 0
+        for filter in 1u32..BAG_FILTER_COUNT { if bag_shows(filter, item) { times += 1 } }
+        assert times == 1 && bag_shows(0, item)
+    }
+    let (u, s) = with_bag()
+    assert !page_of(mut u, s, 0.0).contains(" dim")
+    tap(mut u, s, Act.BAG_FILTER, 1)
+    // La madera, la campera y la chatarra; el arco queda prendido.
+    assert page_of(mut u, s, 0.0).count(" dim") == 3
+    tap(mut u, s, Act.BAG_FILTER, 99)
+    assert u.view.bag_filter == 1
+}
+
+test "el estado dice en palabras cómo está el cuerpo" {
+    assert ConditionText.heat(0) == "Cómodo" && ConditionText.heat(-20) == "Con frío" && ConditionText.heat(-50) == "Helado" && ConditionText.heat(20) == "Con calor" && ConditionText.heat(100) == "Insolado"
+    let (u, s) = with_bag()
+    s.thirst = 125
+    s.body = BodyView { heat: -100, wet: 30, bleed: 2 }
+    let page = page_of(mut u, s, 0.0)
+    assert page.contains("50 %") && page.contains("Helado") && page.contains("30 %") && page.contains(BodyText.BLEEDING)
+}
+
+test "los créditos se abren solo en la entrada, y Escape o el botón los cierran" {
+    let u = fresh()
+    let s = UiState.new()
+    tap(mut u, s, Act.CREDITS, 1)
+    let page = page_of(mut u, s, 0.0)
+    assert page.contains("Rajdhani") && page.contains("Poly Haven") && !page.contains("<form")
+    assert u.key(s, "Escape", false) && page_of(mut u, s, 0.0).contains("<form")
+    tap(mut u, s, Act.CREDITS, 1)
+    tap(mut u, s, Act.CREDITS, 0)
+    assert !u.view.credits_open
+}

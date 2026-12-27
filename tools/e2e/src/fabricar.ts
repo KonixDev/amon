@@ -102,7 +102,8 @@ await scenario('fabricar', [server], async () => {
   check('clic simple y derecho en la caja: ni aviso ni cambios', complaint === '' && JSON.stringify((await stateOf(page)).container?.slots) === before, complaint)
   await drag(page, box(0), own(12))
   await eventually('de la caja al inventario', () => stateOf(page), (s) => s.inventory[12]?.item === ItemId.Wood, 2000)
-  const [left, right] = await Promise.all([page.locator('.crafting').boundingBox(), page.locator('.inventory').boundingBox()])
+  // En Blood lo que se fabrica es otra página: el hueco es el que hay al lado de la mochila.
+  const [left, right] = await Promise.all([page.locator('.crafting, .equipment').first().boundingBox(), page.locator('.inventory').boundingBox()])
   if (!left || !right) throw new Error('no se ve el panel')
   await drag(page, own(CLOTH), { x: (left.x + left.width + right.x) / 2, y: right.y + 80 })
   await Bun.sleep(400)

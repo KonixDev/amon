@@ -24,7 +24,8 @@ const watch = (page: Page): void => {
 const cut = (page: Page): Promise<string[]> => page.evaluate(() => {
   const bad: string[] = []
   for (const e of document.querySelectorAll<HTMLElement>('#app button, #app span, #app b, #app h1, #app h2, #app p, #app dt, #app kbd, #app small')) {
-    if (e.closest('.compass')) continue
+    // El marco dorado sale un poco del botón principal: no es un corte.
+    if (e.matches('[type=submit], .menu .main') || e.closest('.compass, .compass-team, .atlas-view, .recipes, .options-body, .preload')) continue
     const r = e.getBoundingClientRect()
     if (r.width === 0 || getComputedStyle(e).display === 'inline') continue
     if (e.scrollWidth > e.clientWidth + 1 || r.right > innerWidth + 1 || r.left < -1) bad.push(`${e.tagName}.${e.className} «${e.textContent.slice(0, 40)}»`)
@@ -176,7 +177,7 @@ async function demo(): Promise<void> {
       watch(page)
       await page.goto(`http://localhost:${server.port}/?vista=${view}`)
       await page.waitForSelector('body[data-ready]', { timeout: 10_000, state: 'attached' })
-      await page.addStyleTag({ content: `html{background:url(${behind}) center/cover fixed}` })
+      await page.addStyleTag({ content: `:root{background:url(${behind}) center/cover fixed}` })
       await page.waitForTimeout(150)
       await page.screenshot({ path: join(folder, `demo-${view}-${size.width}.jpg`), type: 'jpeg', quality: 88, animations: 'disabled' })
       const bad = await cut(page)

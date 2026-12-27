@@ -1,0 +1,283 @@
+/// Las páginas que se abren jugando y la barra de arriba que lleva de una a otra. Todo lo que muestra sale de la partida.
+namespace amon.ui
+
+@derive(Copy, Eq)
+pub enum Page { Inventory, Crafting, Map, Team }
+pub const PAGES: [Page; 4] = [.Inventory, .Crafting, .Map, .Team]
+
+/// Qué página se está viendo, si alguna.
+pub fn page_open(s: UiState) -> Option<Page> {
+    if s.screen != .Game || s.death.is_some() { return .None }
+    match s.panel {
+        .Inventory => .Some(if s.crafting { Page.Crafting } else { Page.Inventory })
+        .Map => .Some(.Map)
+        .Team => .Some(.Team)
+        _ => .None
+    }
+}
+
+priv fn go_to(page: Page) -> UiCommand {
+    match page {
+        .Inventory => .Go { panel: .Inventory, crafting: false }
+        .Crafting => .Go { panel: .Inventory, crafting: true }
+        .Map => .Go { panel: .Map, crafting: false }
+        .Team => .Go { panel: .Team, crafting: false }
+    }
+}
+
+/// Lo que se puede tapar del mapa.
+pub struct MapLayer {}
+pub const MapLayer.SITES: u32 = 0
+pub const MapLayer.CARDS: u32 = 1
+pub const MapLayer.TEAM: u32 = 2
+pub const MapLayer.BEDS: u32 = 3
+pub const MapLayer.MARKS: u32 = 4
+pub const MapLayer.DEATH: u32 = 5
+pub const MAP_LAYERS: u32 = 6
+pub fn ViewState.shows(v: ViewState, layer: u32) -> bool { v.map_hidden >> layer & 1 == 0 }
+
+/// Los eventos de la barra, los filtros y la ficha del objeto.
+pub fn Ui.page_event(mut u: Ui, s: UiState, what: u32, which: u32) {
+    if what == Act.CREDITS {
+        if s.screen == .Entry { u.view.credits_open = which == 1 }
+        return
+    }
+    if page_open(s) is .None { return }
+    match what {
+        Act.PAGE => { if which < 4 { u.commands.push(go_to(PAGES[which])) } }
+        Act.BAG_FILTER => { if which < BAG_FILTER_COUNT { u.view.bag_filter = which } }
+        Act.MAP_LAYER => { if which < MAP_LAYERS { u.view.map_hidden ^= 1u32 << which } }
+        Act.ITEM => { u.use_looked(s, which) }
+        _ => {}
+    }
+}
+
+/// Lo que se hace con el objeto elegido, sin arrastrarlo.
+priv fn Ui.use_looked(mut u: Ui, s: UiState, which: u32) {
+    if s.panel != .Inventory { return }
+    let .Some(spot) = u.view.looked else { return }
+    let count = (slot_at(s, spot) ?? amon.protocol.InventorySlot {}).count
+    if count == 0 { return }
+    if which == 0 {
+        if spot.side == WORN_SIDE { u.commands.push(.Wear { place: spot.index, slot: amon.protocol.ANY_SLOT }) }
+        else if spot.side == amon.protocol.Side.OWN && plan_dress(s, spot.index) is .Some(command) { u.commands.push(command.clone()) }
+        return
+    }
+    if spot.side == amon.protocol.Side.OWN { u.commands.push(.Drop { slot: spot.index, count: if which == 2 { (count + 1) / 2 } else { count } }) }
+}
+
+/// Teclas de las páginas. La del equipo la maneja la interfaz porque el juego, con un panel abierto, no la ve.
+pub fn Ui.page_key(mut u: Ui, s: UiState, code: str, repeat: bool) -> bool {
+    if s.screen == .Entry && u.view.credits_open {
+        if code == "Escape" && !repeat { u.view.credits_open = false }
+        return true
+    }
+    if s.screen != .Game || s.death.is_some() || (s.panel != .Inventory && s.panel != .Map) { return false }
+    let keys = u.view.options.keys
+    if code == keys[Key.TEAM.to_u64()] {
+        if !repeat { u.commands.push(go_to(.Team)) }
+        return true
+    }
+    if s.panel != .Inventory || repeat || !is_page_key(u.view, code) { return false }
+    if s.crafting && (code == "KeyF" || code == "KeyR") {
+        u.workspace_event(s, Act.MAKE, if code == "KeyR" { 1 } else { 0 }, On.CLICK, "", 0.0, 0.0)
+        return true
+    }
+    // Con una caja abierta no está la ficha del objeto, así que la F no hace nada.
+    if !s.crafting && s.stash.container.is_none() && code == "KeyF" {
+        u.use_looked(s, 0)
+        return true
+    }
+    false
+}
+
+/// ¿La F y la R son de la página? Si la persona las usa para cerrar o cambiar de página, siguen siendo de eso.
+priv fn is_page_key(v: ViewState, code: str) -> bool {
+    for which in [Key.INVENTORY, Key.MAP, Key.TEAM] { if v.options.keys[which.to_u64()] == code { return false } }
+    true
+}
+/// Lo que dice un botón que también se aprieta con una tecla.
+priv fn with_key(v: ViewState, code: str, what: str) -> str { if is_page_key(v, code) { "[${OptionsText.code_name(code)}] $what" } else { what.clone() } }
+
+// ——— La barra de arriba ———
+
+priv fn draw_topbar(mut d: Dom, v: ViewState, s: UiState, page: Page) {
+    d.open_key("header", "topbar", 61)
+    d.zone()
+    d.open("nav", "")
+    for i in 0u32..4 {
+        open_button(mut d, "", i, act(Act.PAGE, i))
+        d.pressed(PAGES[i] == page)
+        d.text(PageText.name(PAGES[i]))
+        d.close()
+    }
+    d.close()
+    d.open("div", "facts")
+    let used: u32 = 0
+    for slot in s.inventory { if slot.item != amon.protocol.ItemId.NONE { used += 1 } }
+    let size = std.num.max(s.inventory.len().to_u32(), 1)
+    d.open("div", "fact bag")
+    glyph(mut d, Glyph.BAG)
+    d.open("p", "")
+    d.text("${PageText.BAG} ")
+    d.leaf("b", "", "$used / $size")
+    d.close()
+    draw_bar(mut d, used.to_f64() / size.to_f64())
+    d.close()
+    d.open("div", "fact")
+    d.attr("title", item_name(amon.protocol.ItemId.SCRAP))
+    item_icon(mut d, amon.protocol.ItemId.SCRAP)
+    d.leaf("b", "", "${amon.game.count_item(s.inventory, amon.protocol.ItemId.SCRAP)}")
+    d.close()
+    d.open("div", "fact who")
+    d.text("${PageText.WHO} ")
+    d.leaf("b", "", v.last_name)
+    d.close()
+    d.close()
+    d.close()
+}
+
+/// Barra llena hasta `part` (de 0 a 1).
+priv fn draw_bar(mut d: Dom, part: f64) {
+    d.open("div", "bar")
+    d.open("i", "")
+    d.style("transform", "scaleX(${number_text(part.max(0.0).min(1.0))})")
+    d.close()
+    d.close()
+}
+
+/// Tecla y qué hace, como en el resto de la pantalla: `[F] Fabricar`.
+priv fn draw_hint(mut d: Dom, key: str, what: str) {
+    d.open("span", "hint")
+    d.leaf("b", "", "[$key]")
+    d.text(" $what")
+    d.close()
+}
+
+// ——— La ficha de un objeto ———
+
+/// Un número de la ficha: qué es y cuánto.
+@derive(Eq)
+pub struct Fact { pub name: str, pub value: str }
+
+priv fn signed(v: f64) -> str { if v >= 0.0 { "+${whole(v)}" } else { whole(v) } }
+
+/// Los números de un objeto, de las mismas tablas que usa el servidor.
+pub fn facts_of(item: u8) -> Vec<Fact> {
+    let out: Vec<Fact> = []
+    if amon.game.weapon_of(item) is .Some(w) {
+        out.push(Fact { name: FactText.DAMAGE, value: if w.pellets > 1 { "${w.pellets} × ${whole(w.damage)}" } else { whole(w.damage) } })
+        if w.ranged {
+            out.push(Fact { name: FactText.MAGAZINE, value: "${w.magazine}" })
+            out.push(Fact { name: FactText.AMMO, value: item_name(w.ammo) })
+        } else {
+            out.push(Fact { name: FactText.REACH, value: "${std.text.fmt_f64_fixed(w.range, 1).replace(".", ",")} m" })
+        }
+    }
+    if amon.game.heal_of(item) is .Some(h) {
+        if h.hp > 0 { out.push(Fact { name: HudText.HP, value: signed(h.hp.to_f64()) }) }
+        out.push(Fact { name: FactText.USE, value: seconds_text(h.use_ms) })
+    }
+    if amon.game.food_of(item) is .Some(f) {
+        if f.hunger > 0.0 { out.push(Fact { name: HudText.HUNGER, value: signed(f.hunger) }) }
+        if f.thirst > 0.0 { out.push(Fact { name: HudText.THIRST, value: signed(f.thirst) }) }
+    }
+    if amon.game.garment_of(item) is .Some(g) {
+        if g.warmth > 0.0 { out.push(Fact { name: BodyText.WARMTH, value: signed(g.warmth) }) }
+        if g.shade > 0.0 { out.push(Fact { name: FactText.SHADE, value: signed(g.shade) }) }
+        if g.guard > 0.0 { out.push(Fact { name: BodyText.GUARD, value: "${whole(g.guard * 100.0)} %" }) }
+    }
+    let most = amon.game.item_def(item).max_stack
+    if most > 1 { out.push(Fact { name: FactText.STACK, value: "$most" }) }
+    out
+}
+
+priv fn draw_facts(mut d: Dom, facts: Vec<Fact>) {
+    d.open("div", "item-facts")
+    for f in facts {
+        d.open("span", "")
+        d.text("${f.name}: ")
+        d.leaf("b", "", f.value)
+        d.close()
+    }
+    d.close()
+}
+
+/// Lo elegido en el inventario: qué es, sus números y qué se puede hacer.
+priv fn draw_item_info(mut d: Dom, v: ViewState, s: UiState) {
+    d.open("section", "item-info")
+    d.leaf("h2", "", InventoryText.INFO)
+    let looked = v.looked ?? Spot { side: 0, index: 255 }
+    let slot = slot_at(s, looked) ?? amon.protocol.InventorySlot {}
+    if slot.item == amon.protocol.ItemId.NONE {
+        d.leaf("p", "quiet", InventoryText.NOTHING_PICKED)
+        d.close()
+        return
+    }
+    d.open_key("div", "item-top", 1)
+    engraving(mut d, slot.item)
+    d.open("div", "")
+    d.leaf("h3", "", item_name(slot.item))
+    d.leaf("small", "", if slot.count > 1 { "${category_name(slot.item)} · ${slot.count}" } else { category_name(slot.item) })
+    d.close()
+    d.close()
+    d.leaf("p", "", ItemText.about(slot.item))
+    draw_facts(mut d, facts_of(slot.item))
+    d.open("div", "item-do")
+    if looked.side == WORN_SIDE || (looked.side == amon.protocol.Side.OWN && amon.game.garment_of(slot.item).is_some()) {
+        open_button(mut d, "main", 1, act(Act.ITEM, 0))
+        d.text(with_key(v, "KeyF", if looked.side == WORN_SIDE { InventoryText.UNDRESS } else { InventoryText.DRESS }))
+        d.close()
+    }
+    if looked.side == amon.protocol.Side.OWN {
+        text_button(mut d, "", 2, act(Act.ITEM, 1), InventoryText.DROP)
+        if slot.count > 1 { text_button(mut d, "", 3, act(Act.ITEM, 2), InventoryText.DROP_HALF) }
+    }
+    d.close()
+    d.close()
+}
+
+// ——— Cómo está el cuerpo ———
+
+priv fn draw_condition_row(mut d: Dom, which: u32, class: str, name: str, value: str, part: f64) {
+    d.open("div", class)
+    glyph(mut d, which)
+    d.leaf("span", "", name)
+    d.leaf("b", "", value)
+    draw_bar(mut d, part)
+    d.close()
+}
+
+priv fn percent(value: u32, max: f64) -> str { "${whole(value.to_f64() / max * 100.0)} %" }
+
+/// Los mismos números que los medidores de abajo, y los que jugando solo aparecen cuando molestan.
+priv fn draw_condition(mut d: Dom, s: UiState) {
+    let b = s.body
+    d.open("section", "condition")
+    d.leaf("h2", "", ConditionText.TITLE)
+    draw_condition_row(mut d, Glyph.HP, if s.hp < 35 { "row bad" } else { "row" }, HudText.HP, percent(s.hp, 100.0), s.hp.to_f64() / 100.0)
+    draw_condition_row(mut d, Glyph.THIRST, if s.thirst <= LOW_NEED { "row bad" } else { "row" }, ConditionText.WATER, percent(s.thirst, 250.0), s.thirst.to_f64() / 250.0)
+    draw_condition_row(mut d, Glyph.HUNGER, if s.hunger <= LOW_NEED { "row bad" } else { "row" }, ConditionText.FOOD, percent(s.hunger, 250.0), s.hunger.to_f64() / 250.0)
+    let heat = std.num.min(std.num.max(b.heat, -100), 100)
+    draw_condition_row(mut d, Glyph.HEAT, if heat.abs() >= HARM_BODY { "row bad" } else { "row" }, ConditionText.HEAT, ConditionText.heat(heat), (heat.to_f64() + 100.0) / 200.0)
+    draw_condition_row(mut d, Glyph.WET, "row", ConditionText.WET, "${b.wet} %", b.wet.to_f64() / 100.0)
+    draw_condition_row(mut d, Glyph.RADIATION, if s.radiation.dose.to_f64() > amon.game.DOSE_SAFE { "row bad" } else { "row" }, RoomText.RADIATION, "${s.radiation.dose}", s.radiation.dose.to_f64() / amon.game.DOSE_MAX)
+    if b.bleed > 0 { d.leaf("p", "bad", "${BodyText.BLEEDING}: ${lower(BodyText.BLEEDING_HELP)}") }
+    d.close()
+}
+
+// ——— Filtros de la mochila ———
+
+pub const BAG_FILTER_COUNT: u32 = 6
+/// ¿Entra ese objeto en el filtro? 0 = todo.
+pub fn bag_shows(filter: u32, item: u8) -> bool {
+    if filter == 0 || item == amon.protocol.ItemId.NONE { return true }
+    let group: u32 = match amon.game.item_def(item).category {
+        .Weapon | .Tool | .Plan => 1
+        .Ammo => 2
+        .Medical => 3
+        .Food => 4
+        _ => 5
+    }
+    group == filter
+}

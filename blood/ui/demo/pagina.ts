@@ -41,7 +41,7 @@ async function start(): Promise<void> {
   else {
     const { instance } = await WebAssembly.instantiate(await (await fetch('demo.wasm')).arrayBuffer(), {})
     demo = new NewDemo(instance, root)
-    demo.show(state)
+    demo.show({ ...state, page: { width: innerWidth, height: innerHeight } })
   }
   // Preact dibuja y busca el servidor con pausa.
   await wait(400)

@@ -37,6 +37,10 @@ export interface DemoState {
   steps: Step[]
   /** Solo de Blood: ya se apretó Escape, así que la pausa muestra el menú y no la invitación. */
   menu?: boolean
+  /** Solo de Blood: la página de fabricar, y el equipo. La ventana la pone `pagina.ts`. */
+  crafting?: boolean
+  team?: { mates: { id: number; name: string; flags: number; x: number; y: number; z: number }[] }
+  page?: { width: number; height: number }
   /** Solo de Blood (etapa 3): el cuerpo, la ropa puesta y objetos que TypeScript no conoce. */
   body?: {
     heat?: number; wet?: number; bleed?: number; why?: number; harm?: number; water?: boolean
@@ -133,14 +137,23 @@ export const VIEWS: Readonly<Record<string, DemoState>> = {
   'storage-crate': demo({ ui: { panel: 'inventory' }, stash: { container: box(PieceKind.ScrapCrate, [[0, ItemId.Scrap, 25]]) } }),
   'storage-cupboard': demo({ ui: { panel: 'inventory' }, stash: cupboard, rest: { claim: own } }),
   'storage-confirm': demo({ ui: { panel: 'inventory' }, stash: cupboard, rest: { claim: { ...own, state: ClaimState.Foreign }, steps: [{ click: '.cupboard-actions button:last-child' }] } }),
-  'crafting': demo({ ui: { panel: 'inventory' }, stash: { workbench: 1, learned: [ItemId.CodeLock] }, rest: { steps: [{ click: '.amount button:last-child' }] } }),
-  'crafting-unknown': demo({ ui: { panel: 'inventory', inventory: bag([ItemId.Scrap, 12]) }, rest: { steps: [{ click: '.recipes li .unknown' }] } }),
-  'crafting-group': demo({ ui: { panel: 'inventory' }, rest: { steps: [{ click: '.crafting nav button:last-child' }, { click: '.recipes li:last-child button' }] } }),
-  'crafting-search': demo({ ui: { panel: 'inventory' }, rest: { steps: [{ type: '.crafting input', text: 'FLÉCHA' }, { click: '.recipes li button' }] } }),
-  'crafting-nothing': demo({ ui: { panel: 'inventory' }, rest: { steps: [{ click: '.recipes li button' }, { type: '.crafting input', text: 'zzz' }] } }),
+  'crafting': demo({ ui: { panel: 'inventory' }, stash: { workbench: 1, learned: [ItemId.CodeLock] }, rest: { crafting: true, steps: [{ click: '.amount button:last-child' }] } }),
+  'crafting-unknown': demo({ ui: { panel: 'inventory', inventory: bag([ItemId.Scrap, 12]) }, rest: { crafting: true, steps: [{ click: '.recipes li .unknown' }] } }),
+  'crafting-group': demo({ ui: { panel: 'inventory' }, rest: { crafting: true, steps: [{ click: '.crafting nav button:last-child' }, { click: '.recipes li:last-child button' }] } }),
+  'crafting-search': demo({ ui: { panel: 'inventory' }, rest: { crafting: true, steps: [{ type: '.crafting input', text: 'FLÉCHA' }, { click: '.recipes li button' }] } }),
+  'crafting-nothing': demo({ ui: { panel: 'inventory' }, rest: { crafting: true, steps: [{ click: '.recipes li button' }, { type: '.crafting input', text: 'zzz' }] } }),
   'hammer': demo({ ui: { panel: 'hammer', menuPiece: wall() }, rest: { claim: own } }),
   'hammer-foreign': demo({ ui: { panel: 'hammer', menuPiece: wall({ tier: Tier.Metal, hp: 400 }) }, rest: { claim: { ...own, state: ClaimState.Foreign } } }),
   'hammer-box': demo({ ui: { panel: 'hammer', menuPiece: wall({ piece: PieceKind.LargeBox, hp: 20 }) } }),
+  'workspace-craft': demo({
+    ui: { panel: 'inventory' }, rest: { crafting: true, steps: [{ click: '.recipes li:nth-child(3) button' }] },
+    stash: { workbench: 1, learned: [ItemId.CodeLock], queue: [{ item: ItemId.Arrow, count: 3, leftMs: 1000, totalMs: 3000 }, { item: ItemId.Bow, count: 1, leftMs: 15_000, totalMs: 15_000 }] },
+  }),
+  'inventory-info': demo({ ui: { panel: 'inventory', selected: 1 }, rest: { body: { heat: -30, wet: 40, worn: [Item.WoolHat, 0, 0, Item.Boots] } } }),
+  'team': demo({ ui: { panel: 'team' as UiState['panel'] }, rest: { team: { mates: [{ id: 1, name: 'Ana', flags: 1, x: 0, y: 0, z: 0 }, { id: 2, name: 'Beto', flags: 1, x: 120, y: 0, z: 40 }, { id: 3, name: 'Caro', flags: 0, x: 0, y: 0, z: 0 }] } } }),
+  'options': demo({ ui: { locked: false }, rest: { menu: true, steps: [{ click: '.menu button:nth-child(2)' }] } }),
+  'options-keys': demo({ ui: { locked: false }, rest: { menu: true, steps: [{ click: '.menu button:nth-child(2)' }, { click: '.options .tabs button:nth-child(2)' }] } }),
+  'credits': demo({ ui: { screen: 'entry' }, rest: { info, steps: [{ click: '.row-button:last-child' }] } }),
   'plan': demo({ ui: { panel: 'plan' } }),
   'lock': demo({ ui: { panel: 'lock', menuPiece: wall({ piece: PieceKind.SmallBox, state: PieceState.HasLock | PieceState.Locked }) } }),
   'lock-door': demo({ ui: { panel: 'lock', menuPiece: wall({ piece: PieceKind.Door, state: PieceState.HasLock }) } }),
@@ -155,7 +168,7 @@ export const VIEWS: Readonly<Record<string, DemoState>> = {
       { slot: 21, item: Item.Potato, count: 5 }, { slot: 22, item: Item.RoastPotato, count: 2 }, { slot: 23, item: Item.Pants, count: 1 }, { slot: 24, item: Item.MetalVest, count: 1 }, { slot: 25, item: Item.StrawHat, count: 1 },
     ] } },
   }),
-  'body-craft': demo({ ui: { panel: 'inventory', inventory: bag([ItemId.Cloth, 90], [ItemId.Wood, 200]) }, rest: { body: {}, steps: [{ click: '.crafting nav button:last-child' }, { click: '.recipes li:nth-child(4) button' }] } }),
+  'body-craft': demo({ ui: { panel: 'inventory', inventory: bag([ItemId.Cloth, 90], [ItemId.Wood, 200]) }, rest: { crafting: true, body: {}, steps: [{ click: '.crafting nav button:last-child' }, { click: '.recipes li:nth-child(4) button' }] } }),
   'body-death': demo({ ui: { death: { killer: '', item: ItemId.None, distance: 0, self: false }, hp: 0 }, rest: { body: { harm: 1 } } }),
   'death': demo({ ui: { death: { killer: '', item: ItemId.HomemadeBomb, distance: 0, self: true }, hp: 0 } }),
   'death-beds': demo({

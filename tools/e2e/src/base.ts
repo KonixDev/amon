@@ -271,7 +271,7 @@ await scenario('base', [server], async () => {
     await moveChecker({ x: recycler.pos.x + 1.5, y: recycler.pos.y + 0.3, z: recycler.pos.z })
     await checker.evaluate((id) => { (window as unknown as Amon).__amon.test.open(id) }, recycler.id)
     await eventually('abre reciclador real', () => stateOf(checker), (s) => s.container?.pieceId === recycler.id, 4000)
-    check('reciclador muestra entrada y salida', (await checker.locator('.container h3').allInnerTexts()).join(',').includes('Entrada'))
+    check('reciclador muestra entrada y salida', (await checker.locator('.container h3').allTextContents()).join(',').includes('Entrada'))
     await checker.keyboard.press('Tab')
   }
 })
