@@ -146,9 +146,10 @@ AMON_SERVIDOR=/tmp/amon-server AMON_CLIENT=blood/dist/client bun blood/caves/pru
 
 ```sh
 AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/cuerpo.ts /tmp/amon-cuerpo
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/cuerpo-biomas.ts /tmp/amon-biomas
 ```
 
-Tarda unos tres minutos: abre una partida de antes de la supervivencia, toma agua, llena la cantimplora, se viste, pasa frío y reinicia el servidor. La ropa y lo que va en la mano se miran con `bun blood/entities/demo/correr.ts <carpeta> --armas 60,65`.
+El primero tarda unos tres minutos: abre una partida de antes de la supervivencia, toma agua, llena la cantimplora, se viste, pasa frío y reinicia el servidor. El segundo, unos dos: de noche en la nieve, sin ropa y con las cuatro prendas, y al mediodía en el árido, con y sin sombrero, con las capturas de cada aviso. La ropa y lo que va en la mano se miran con `bun blood/entities/demo/correr.ts <carpeta> --armas 60,65`.
 
 ## Las personas
 

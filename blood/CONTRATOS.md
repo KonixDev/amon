@@ -165,6 +165,8 @@ Las reglas están en `game/survival.blood` (puras, con todos los números para a
 
 `ItemId` 60–71: lata, lata caliente, bayas, papa, papa asada, cantimplora, gorro de lana, sombrero de paja, campera, pechera de chapa, pantalón grueso y botas. **Toda tabla por `ItemId` mide `amon.game.ITEM_COUNT`** (los que vienen después van por `later_*`); los números reservados sin objeto son `vacant` y no los deja pasar `ItemId.known`.
 
+**Protocolo 7.** Sin mensajes nuevos: `ItemId` 75, carne asada, que un cliente de antes no conoce. Sale de la carne cruda (72) en la fogata y se come.
+
 **Guardado:** tabla `bodies` (JSON con las necesidades y `worn`), aparte como la de los equipos. Una partida de antes abre con todos como recién llegados.
 
 ## Antorcha y luces

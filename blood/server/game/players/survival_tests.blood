@@ -34,6 +34,68 @@ priv fn sv_water(h: Gt, fresh: bool) -> (f64, f64, f64) {
     assert false
     (0.0, 0.0, 0.0)
 }
+/// Un lugar a cielo abierto, seco y bajo, que es todo de ese bioma.
+priv fn sv_open_ground(mut h: Gt, c: u32, biome: u8) {
+    for iz in 0i32..96 {
+        for ix in 0i32..96 {
+            let x = ix.to_f64() * 20.0 - 950.0
+            let z = iz.to_f64() * 20.0 - 950.0
+            if amon.worldgen.biome_at(h.game.core.terrain.world, x, z)[biome] < 0.999 { continue }
+            let y = amon.worldgen.height_at(h.game.core.terrain.world, x, z)
+            if y < 6.0 || y > 35.0 { continue }
+            gt_place(mut h, c, x, z)
+            let i = gt_row(h, c)
+            let around = surroundings_of(mut h.game.core, i, 0.5)
+            if !around.roof && around.water == 0.0 && around.fire == 0.0 { return }
+        }
+    }
+    assert false
+}
+/// Parado ahí, como nuevo y con esa ropa, `seconds` desde esa hora (un día dura una hora). Devuelve a los cuántos segundos
+/// murió, o 0.
+priv fn sv_wait(mut h: Gt, c: u32, worn: [u8; 4], from: f64, seconds: u32) -> u32 {
+    let i = gt_row(h, c)
+    make_whole(mut h.game.core.players.rows[i])
+    h.game.core.players.rows[i].worn = worn
+    for s in 1u32..=seconds {
+        let at = from + s.to_f64() / 3600.0
+        step_survival(mut h.game.core, at - at.floor())
+        if h.game.core.players.rows[i].dead { return s }
+    }
+    0
+}
+/// Corta `count` arbustos que crecen en ese bioma, con golpes de verdad. Devuelve bayas, papas y tela.
+priv fn sv_cut_bushes(mut h: Gt, c: u32, biome: u8, count: u32) -> [u32; 3] {
+    let cut: u32 = 0
+    let got: [u32; 3] = [0; 3]
+    for sz in 1u32..31 {
+        for sx in 1u32..31 {
+            let props = amon.worldgen.generate_sector(h.game.core.terrain.world, sx, sz).props
+            for i in 0..props.kind.len() {
+                if props.kind[i] != amon.worldgen.PropKind.BUSH { continue }
+                let (x, z) = (props.x[i].to_f64(), props.z[i].to_f64())
+                if amon.worldgen.biome_at(h.game.core.terrain.world, x, z)[biome] < 0.999 { continue }
+                gt_empty(mut h, c)
+                gt_set_slot(mut h, c, 0, amon.protocol.ItemId.ROCK, 1, 0)
+                gt_place(mut h, c, x, z + 1.2)
+                gt_run(mut h, 1000.0)
+                for _ in 0u32..2 {
+                    gt_swing(mut h, c, 0.0, -0.5)
+                    gt_run(mut h, 1200.0)
+                }
+                // En una ladera o detrás de un tronco el golpe no llega: ese no cuenta.
+                if !h.game.core.terrain.depleted.contains((sz * 32 + sx) * 1024 + i.to_u32()) { continue }
+                got[0] += gt_has(h, c, amon.protocol.ItemId.BERRIES)
+                got[1] += gt_has(h, c, amon.protocol.ItemId.POTATO)
+                got[2] += gt_has(h, c, amon.protocol.ItemId.CLOTH)
+                cut += 1
+                if cut == count { return got }
+            }
+        }
+    }
+    assert false
+    got
+}
 
 test "comer: gasta de la casilla, tarda y con el estómago lleno no se puede" {
     let h = gt_new()
@@ -254,4 +316,45 @@ test "se va y vuelve: hambre, sed, herida y ropa son las mismas" {
     h.game.saved(true, mut h.out)
     let again = gt_hello(mut h, "Ana", 1)
     assert sv_body(h, again) == body && sv_seen(h, again, gt_id(h, again))[3] == amon.protocol.ItemId.BOOTS
+}
+
+test "en la nieve del mundo, de noche: sin ropa se muere de frío en 5 a 7 minutos y con las cuatro prendas se pasa la noche entera" {
+    let h = gt_new()
+    let c = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    sv_open_ground(mut h, c, amon.game.Biome.SNOW)
+    let dressed: [u8; 4] = [amon.protocol.ItemId.WOOL_HAT, amon.protocol.ItemId.COAT, amon.protocol.ItemId.PANTS, amon.protocol.ItemId.BOOTS]
+    assert sv_wait(mut h, c, dressed, 0.75, 1800) == 0 && gt_hp(h, c) == 100
+    let i = gt_row(h, c)
+    let died = sv_wait(mut h, c, [0; 4], 0.02, 1800)
+    assert died > 300 && died < 420
+    assert h.game.core.players.rows[i].harm == amon.game.Harm.COLD && h.game.core.players.rows[i].why == amon.game.Why.NIGHT | amon.game.Why.LAND
+}
+
+test "en el árido del mundo, al mediodía: la sed baja más del doble de rápido que en el llano, y el sombrero alivia" {
+    let h = gt_new()
+    let c = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let i = gt_row(h, c)
+    let spent: [f64; 3] = [0.0; 3]
+    assert sv_wait(mut h, c, [0; 4], 0.5, 600) == 0 && h.game.core.players.rows[i].why == 0
+    spent[0] = amon.game.MAX_NEED - sv_body(h, c).thirst
+    sv_open_ground(mut h, c, amon.game.Biome.ARID)
+    assert sv_wait(mut h, c, [amon.protocol.ItemId.STRAW_HAT, 0, 0, 0], 0.5, 600) == 0
+    spent[1] = amon.game.MAX_NEED - sv_body(h, c).thirst
+    let shaded = sv_body(h, c).heat
+    assert sv_wait(mut h, c, [0; 4], 0.5, 600) == 0
+    spent[2] = amon.game.MAX_NEED - sv_body(h, c).thirst
+    assert spent[2] > spent[0] * 2.0 && spent[1] < spent[2] * 0.7
+    assert sv_body(h, c).heat > amon.game.WARN_HEAT && shaded < amon.game.WARN_HEAT
+    assert h.game.core.players.rows[i].why == amon.game.Why.LAND
+}
+
+test "bayas del mundo: los arbustos del templado dan, los de la nieve solo tela" {
+    let h = gt_new()
+    let c = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    h.game.core.random.fixed = []
+    h.game.core.random.state = 77
+    let mild = sv_cut_bushes(mut h, c, amon.game.Biome.TEMPERATE, 12)
+    let snow = sv_cut_bushes(mut h, c, amon.game.Biome.SNOW, 12)
+    assert mild[0] >= 12 && mild[1] > 0
+    assert snow[0] == 0 && snow[1] == 0 && snow[2] == mild[2] && snow[2] > 0
 }
