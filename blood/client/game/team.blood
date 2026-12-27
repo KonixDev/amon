@@ -1,0 +1,224 @@
+/// El equipo del lado del juego: guarda lo que cuenta el servidor, lleva a cada compañero de un lugar al otro sin saltos, dice qué
+/// se ve en la pantalla y señala lugares. Cómo se muestra está en `ui/team.blood`.
+namespace amon.client
+
+/// Dos clics del medio más seguidos que esto son peligro.
+const DOUBLE_MS: f64 = 400.0
+/// Hasta dónde se puede señalar. El servidor acepta un poco más.
+const POINT_REACH: f64 = 750.0
+/// Hasta dónde hay árboles y piezas contra los que chocar.
+const SOLID_REACH: f64 = 200.0
+/// Altura de la cabeza parado, más aire para el nombre.
+const NAME_HEIGHT: f64 = 1.92
+/// Por segundo: qué tan rápido alcanza el dibujo a lo último que se sabe de alguien lejos.
+const CATCH_UP: f64 = 6.0
+/// Más lejos que esto no caminó: reapareció.
+const JUMP: f64 = 40.0
+
+pub fn Game.need_team(mut g: Game, now: f64) {
+    g.show_notice(amon.protocol.ActionCode.INVALID, amon.ui.TeamText.need_team(amon.ui.OptionsText.code_name(g.controls.keys[amon.ui.Key.TEAM.to_u64()])), now, 2500.0)
+}
+
+pub fn Game.team_changed(mut g: Game, leader: u32, mates: Vec<amon.protocol.TeamMate>, invites: Vec<amon.protocol.TeamInvite>, now: f64) {
+    let team: Vec<amon.ui.Mate> = []
+    for m in mates {
+        let row = amon.ui.Mate { id: m.id, name: m.name.clone() }
+        if g.ui.team.mates.find_index({ old => old.id == m.id }) is .Some(i) {
+            let old = g.ui.team.mates[i].clone()
+            row = amon.ui.Mate { name: m.name.clone(), ..old }
+        }
+        team.push(move row)
+    }
+    g.ui.team.leader = leader
+    g.ui.team.mates = move team
+    let news = false
+    let waiting: Vec<amon.ui.Invitation> = []
+    for i in invites {
+        if g.ui.team.invites.find_index({ old => old.from == i.from }).is_none() { news = true }
+        waiting.push(amon.ui.Invitation { from: i.from, name: i.name.clone(), until: now + i.left_ms.to_f64() })
+    }
+    g.ui.team.invites = move waiting
+    if news { g.sounds.play(Sound.PICKUP, .None, 1.4) }
+}
+
+/// Solo de quien está en la lista: lo demás no se guarda.
+pub fn Game.team_places(mut g: Game, places: Vec<amon.protocol.MatePlace>) {
+    for p in places {
+        let at = amon.protocol.Vec3 { x: p.x, y: p.y, z: p.z }
+        if !is_near_world(at) { continue }
+        let .Some(i) = g.ui.team.mates.find_index({ m => m.id == p.id }) else { continue }
+        let first = !g.ui.team.mates[i].known
+        g.ui.team.mates[i].flags = p.flags
+        g.ui.team.mates[i].known = true
+        if g.mate_goals.find_index({ m => m.id == p.id }) is .Some(k) { g.mate_goals[k] = p } else { g.mate_goals.push(p) }
+        if first {
+            g.ui.team.mates[i].at = at
+            g.ui.team.mates[i].yaw = p.yaw
+        }
+    }
+}
+
+pub fn Game.team_marks(mut g: Game, marks: Vec<amon.protocol.TeamMark>, now: f64) {
+    let list: Vec<amon.ui.SharedMark> = []
+    for m in marks {
+        let at = amon.protocol.Vec3 { x: m.x, y: m.y, z: m.z }
+        if !is_near_world(at) { continue }
+        let by = if g.ui.team.mates.find_index({ one => one.id == m.owner }) is .Some(i) { g.ui.team.mates[i].name.clone() } else { "" }
+        let news = g.ui.team.marks.find_index({ old => old.id == m.id }).is_none()
+        if news && m.kind == amon.protocol.MarkKind.LOOK { g.sounds.play(Sound.PICKUP, .None, 1.2) }
+        if news && m.kind == amon.protocol.MarkKind.DANGER { g.sounds.play(Sound.BEEP, .None, 3.0) }
+        list.push(amon.ui.SharedMark { id: m.id, kind: m.kind, by, at, until: if m.left_ms == 0 { 0.0 } else { now + m.left_ms.to_f64() } })
+    }
+    g.ui.team.marks = move list
+}
+
+/// Una vez por cuadro, con la cámara ya puesta.
+pub fn Game.follow_team(mut g: Game, dt: f64) {
+    g.ui.team.beacons.clear()
+    if !g.ui.team.active() {
+        g.mate_goals.clear()
+        return
+    }
+    let k = 1.0 - (-dt * CATCH_UP).exp()
+    for i in 0..g.ui.team.mates.len() {
+        let id = g.ui.team.mates[i].id
+        let old = g.ui.team.mates[i].at
+        // De cerca manda lo que se dibuja: el nombre va pegado al cuerpo.
+        if g.remotes.find_index({ r => r.id == id && r.seen }) is .Some(n) {
+            let p = g.remotes[n].pose
+            g.ui.team.mates[i].at = amon.protocol.Vec3 { x: p.x, y: p.y, z: p.z }
+            g.ui.team.mates[i].yaw = p.yaw
+            continue
+        }
+        let .Some(n) = g.mate_goals.find_index({ m => m.id == id }) else { continue }
+        let goal = g.mate_goals[n]
+        let far = (goal.x - old.x).hypot(goal.z - old.z) > JUMP
+        let t = if far { 1.0 } else { k }
+        g.ui.team.mates[i].at = amon.protocol.Vec3 { x: old.x + (goal.x - old.x) * t, y: old.y + (goal.y - old.y) * t, z: old.z + (goal.z - old.z) * t }
+        g.ui.team.mates[i].yaw = lerp_angle(g.ui.team.mates[i].yaw, goal.yaw, t)
+    }
+    if g.dead || g.scene.world.views.is_empty() { return }
+    let s = g.predictor.state
+    for i in 0..g.ui.team.mates.len() {
+        let m = g.ui.team.mates[i].clone()
+        if m.id == g.player_id || !m.known || m.flags & amon.protocol.MateFlag.ONLINE == 0 { continue }
+        let dead = m.flags & amon.protocol.MateFlag.DEAD != 0
+        g.light_beacon(m.id, 0, m.name, amon.protocol.Vec3 { x: m.at.x, y: m.at.y + (if dead { 0.6 } else { NAME_HEIGHT }), z: m.at.z }, dead)
+    }
+    for i in 0..g.ui.team.marks.len() {
+        let m = g.ui.team.marks[i].clone()
+        if m.kind != amon.protocol.MarkKind.PLACE { g.light_beacon(m.id, m.kind, m.by, m.at, false) }
+    }
+}
+
+/// Lo suma si cae adentro de la pantalla: de lo demás avisa la brújula.
+priv fn Game.light_beacon(mut g: Game, id: u32, kind: u8, name: str, at: amon.protocol.Vec3, dead: bool) {
+    let .Some((x, y)) = g.scene.world.views[0].project(at.x, at.y, at.z) else { return }
+    if x.abs() > 1.05 || y.abs() > 1.05 { return }
+    let s = g.predictor.state
+    let metres = (at.x - s.x).hypot(at.z - s.z)
+    g.ui.team.beacons.push(amon.ui.Beacon { id, kind, name: name.clone(), x, y, metres, dead })
+}
+
+/// Alguien vivo, cerca, a la vista y que no es del equipo, si se lo puede invitar.
+pub fn Game.looked_stranger(mut g: Game, eye: Aim) -> Option<u32> {
+    if !g.ui.team.may_invite() || g.remotes.is_empty() { return .None }
+    let ray = amon.sim.ray_from_view(eye.x, eye.y, eye.z, eye.yaw, eye.pitch, amon.ui.INVITE_REACH)
+    let hit = amon.sim.RayHit {}
+    let met = false
+    for r in g.remotes {
+        if !r.seen || r.pose.flags & amon.protocol.PlayerFlag.DEAD != 0 { continue }
+        let pose = amon.sim.PlayerPose { x: r.pose.x, y: r.pose.y, z: r.pose.z, crouching: r.pose.flags & amon.protocol.PlayerFlag.CROUCHING != 0 }
+        if amon.sim.raycast_player(pose, r.id, ray, mut hit) { met = true }
+    }
+    // Sin nadie en la mira no hace falta buscar paredes.
+    if !met { return .None }
+    let _ = amon.sim.raycast_world(mut g.scene.world, ray, mut hit, mut g.scratch)
+    if hit.kind != amon.sim.HitKind.PLAYER || g.ui.team.has(hit.id) { return .None }
+    .Some(hit.id)
+}
+
+/// Clic del medio: «mirá ahí». El segundo seguido, peligro.
+pub fn Game.point_out(mut g: Game, now: f64) {
+    if !g.running || g.dead || g.ui.panel != .None { return }
+    if !g.ui.team.active() {
+        g.need_team(now)
+        return
+    }
+    let twice = now - g.pointed_at < DOUBLE_MS
+    g.pointed_at = if twice { LONG_AGO } else { now }
+    let .Some(at) = g.pointed_place() else {
+        g.sounds.play(Sound.EMPTY, .None, 1.0)
+        return
+    }
+    let _ = g.conn.send(.TeamMark { kind: if twice { amon.protocol.MarkKind.DANGER } else { amon.protocol.MarkKind.LOOK }, id: 0, pos: at })
+}
+
+/// Lo primero que toca la mirada: algo construido, un árbol, alguien, el suelo o el agua.
+priv fn Game.pointed_place(mut g: Game) -> Option<amon.protocol.Vec3> {
+    let s = g.predictor.state
+    let ray = amon.sim.ray_from_view(s.x, s.y + amon.sim.eye_height(s.crouching), s.z, g.controls.yaw, g.controls.pitch, SOLID_REACH)
+    let hit = amon.sim.RayHit {}
+    let _ = amon.sim.raycast_world(mut g.scene.world, ray, mut hit, mut g.scratch)
+    for r in g.remotes { if r.seen { let _ = amon.sim.raycast_player(amon.sim.PlayerPose { x: r.pose.x, y: r.pose.y, z: r.pose.z, crouching: false }, r.id, ray, mut hit) } }
+    let solid = hit.kind != amon.sim.HitKind.NONE
+    if !g.scene.world.views.is_empty() {
+        let reach = if solid { hit.distance } else { POINT_REACH }
+        // El agua no frena nada, y más allá de lo cargado no hay contra qué chocar.
+        if g.scene.world.views[0].see_ground(amon.gfx.vec3(ray.ox, ray.oy, ray.oz), amon.gfx.vec3(ray.dx, ray.dy, ray.dz), 0.0, reach) is .Some(at) { return .Some(amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }) }
+    }
+    if solid { .Some(amon.protocol.Vec3 { x: hit.x, y: hit.y, z: hit.z }) } else { .None }
+}
+
+/// Para las pruebas: lo que se sabe del equipo.
+pub fn Game.team_json(g: Game, now: f64) -> str {
+    let t = g.ui.team
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_u32(mut w, "me", g.player_id)
+    put_u32(mut w, "leader", t.leader)
+    w.key("mates")
+    w.begin_array()
+    for m in t.mates {
+        w.begin_object()
+        put_u32(mut w, "id", m.id)
+        w.field_str("name", m.name)
+        put_u32(mut w, "flags", m.flags.to_u32())
+        w.field_bool("known", m.known)
+        put_vec3_at(mut w, m.at)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("invites")
+    w.begin_array()
+    for i in t.invites { w.str(i.name) }
+    w.end_array()
+    w.key("marks")
+    w.begin_array()
+    for m in t.marks {
+        w.begin_object()
+        put_u32(mut w, "id", m.id)
+        put_u32(mut w, "kind", m.kind.to_u32())
+        w.field_str("by", m.by)
+        put_vec3_at(mut w, m.at)
+        put_num(mut w, "leftMs", if m.until == 0.0 { 0.0 } else { m.until - now })
+        w.end_object()
+    }
+    w.end_array()
+    w.key("beacons")
+    w.begin_array()
+    for b in t.beacons {
+        w.begin_object()
+        put_u32(mut w, "id", b.id)
+        put_u32(mut w, "kind", b.kind.to_u32())
+        put_num(mut w, "x", b.x)
+        put_num(mut w, "y", b.y)
+        put_num(mut w, "metres", b.metres)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_bool("canInvite", g.ui.can_invite)
+    w.field_str("notice", if g.ui.notice is .Some(n) { n.text.clone() } else { "" })
+    w.end_object()
+    w.finish()
+}

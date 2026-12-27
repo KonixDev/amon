@@ -1,0 +1,183 @@
+/// Lo que se ve del equipo y lo que pide cada botón.
+namespace amon.ui
+
+priv fn mate(id: u32, name: str, flags: u8, x: f64, z: f64) -> Mate { Mate { id, name: name.clone(), flags, at: amon.protocol.Vec3 { x, y: 5.0, z }, known: true } }
+
+/// Ana (uno mismo, en 300, -700) manda; Beto al norte, Caro muerta al este y Dani desconectado al sur.
+priv fn with_team() -> (Ui, UiState) {
+    let (u, s) = with_map()
+    s.panel = .None
+    s.locked = true
+    s.team = TeamState {
+        me: 1, leader: 1
+        mates: [mate(1, "Ana", 1, 300.0, -700.0), mate(2, "Beto <b>", 1, 300.0, -900.0), mate(3, "Caro", 3, 350.0, -700.0), mate(4, "Dani", 0, 300.0, 0.0)]
+        marks: [SharedMark { id: 50, kind: amon.protocol.MarkKind.PLACE, by: "Beto", at: amon.protocol.Vec3 { x: 320.0, y: 0.0, z: -950.0 } }]
+    }
+    (move u, move s)
+}
+
+test "equipo en la brújula: cada uno en su rumbo, con nombre y sin pisarse" {
+    let (u, s) = with_team()
+    let page = page_of(mut u, s, 0.0)
+    // Mirando al norte: Beto al medio; Caro a 90° y Dani atrás no entran.
+    assert page.contains("Beto") && !page.contains("Caro") && !page.contains("Dani") && page.contains("sign place")
+    s.yaw = -std.f64.PI / 2.0
+    page = page_of(mut u, s, 0.0)
+    assert page.contains("mate dead") && page.contains("Caro") && !page.contains("Beto")
+    s.yaw = std.f64.PI
+    assert page_of(mut u, s, 0.0).contains("mate away")
+    // Dos en el mismo rumbo: un solo nombre.
+    s.yaw = 0.0
+    s.team.mates[3].at = amon.protocol.Vec3 { x: 303.0, y: 0.0, z: -900.0 }
+    page = page_of(mut u, s, 0.0)
+    assert page.count("Beto") == 1 && !page.contains("Dani") && page.count("mate away") == 1
+    // De quien no se sabe dónde está no se inventa nada.
+    s.team.mates[1].known = false
+    assert !page_of(mut u, s, 0.0).contains("Beto")
+}
+
+test "equipo en el mapa: nombre, muerto y desconectado; sin equipo, nadie" {
+    let (u, s) = with_team()
+    s.panel = .Map
+    s.locked = false
+    let page = page_of(mut u, s, 0.0)
+    assert page.count("atlas-mate") == 3 && page.contains("atlas-mate dead") && page.contains("atlas-mate away") && page.contains(TeamText.AWAY) && page.contains(TeamText.DEAD)
+    assert page.contains("atlas-sign place") && page.contains(WorldMapText.TEAM_HELP)
+    assert !page.contains("top=\"2.35em\"")
+    s.team.mates[2].at = s.team.mates[1].at
+    assert page_of(mut u, s, 0.0).count("top=\"2.35em\"") == 1
+    s.team = TeamState { me: 1 }
+    page = page_of(mut u, s, 0.0)
+    assert !page.contains("atlas-mate") && !page.contains("atlas-sign") && !page.contains(WorldMapText.TEAM_HELP)
+}
+
+test "en el mundo: el nombre del compañero, con metros solo si está lejos, y las señales" {
+    let (u, s) = with_team()
+    s.team.beacons = [
+        Beacon { id: 2, kind: 0, name: "Beto", x: 0.0, y: 0.5, metres: 8.0 }, Beacon { id: 3, kind: 0, name: "Caro", x: 0.5, y: 0.0, metres: 120.4, dead: true },
+        Beacon { id: 60, kind: amon.protocol.MarkKind.LOOK, name: "Beto", x: -0.5, y: 0.0, metres: 40.0 }, Beacon { id: 61, kind: amon.protocol.MarkKind.DANGER, name: "Caro", x: -0.5, y: 0.0, metres: 41.0 },
+    ]
+    let page = page_of(mut u, s, 0.0)
+    assert page.contains("translate(720px,225px)") && !page.contains("8 m") && page.contains("120 m") && page.contains("beacon mate dead")
+    assert page.contains("beacon look") && page.contains("40 m") && page.contains("beacon danger") && page.contains(TeamText.DANGER) && page.contains("Caro · 41 m")
+}
+
+test "marcas del equipo: Shift y clic derecho pone, encima saca; sin Shift es propia" {
+    let (u, s) = with_team()
+    s.panel = .Map
+    s.locked = false
+    u.update(s, 0.0)
+    let v = u.view.map
+    let shift: [u8; 2] = [2, 1]
+    let (px, py) = v.to_screen(100.0, 200.0)
+    u.event(s, act(Act.MAP, 0), On.GRAB.to_u32(), shift, px + v.left, py + v.top, 0.0)
+    let asked = u.take_commands()
+    assert asked.len() == 1 && asked[0] is .TeamPlace { x, z } && (x - 100.0).abs() <= 1.0 && (z - 200.0).abs() <= 1.0 && u.view.notes.marks.is_empty()
+    let (mx, my) = v.to_screen(320.0, -950.0)
+    u.event(s, act(Act.MAP, 0), On.GRAB.to_u32(), shift, mx + v.left, my + v.top, 0.0)
+    assert u.take_commands() == [UiCommand.TeamUnplace { id: 50 }]
+    // Afuera del mundo no se marca, y sin equipo el Shift no cambia nada.
+    u.event(s, act(Act.MAP, 0), On.GRAB.to_u32(), shift, 0.0, 0.0, 0.0)
+    assert u.take_commands().is_empty()
+    s.team = TeamState {}
+    u.event(s, act(Act.MAP, 0), On.GRAB.to_u32(), shift, px + v.left, py + v.top, 0.0)
+    assert u.take_commands() == [UiCommand.SaveNotes] && u.view.notes.marks.len() == 1
+}
+
+test "panel: invitar por nombre, contestar, sacar con pregunta y pasar el mando" {
+    let (u, s) = with_team()
+    s.locked = false
+    s.panel = .Team
+    let page = page_of(mut u, s, 0.0)
+    assert page.contains("4 de 8") && page.contains(TeamText.LEADER) && page.count(TeamText.KICK) == 3 && page.count(TeamText.PROMOTE) == 2 && page.contains("a 200 m · ")
+    write(mut u, s, Act.TEAM_NAME, "  Eva ", 0.0)
+    tap(mut u, s, Act.TEAM_INVITE, 0)
+    tap(mut u, s, Act.TEAM_INVITE, 0)
+    assert u.take_commands() == [UiCommand.TeamInvite { name: "Eva" }]
+    tap(mut u, s, Act.TEAM_KICK, 1)
+    assert u.take_commands().is_empty() && page_of(mut u, s, 0.0).count(TeamText.SURE) == 1
+    // Preguntar por otro no saca al primero.
+    tap(mut u, s, Act.TEAM_KICK, 2)
+    assert u.take_commands().is_empty()
+    tap(mut u, s, Act.TEAM_KICK, 2)
+    assert u.take_commands() == [UiCommand.TeamOrder { order: amon.protocol.TeamOrder.KICK, player_id: 3 }]
+    // Haber preguntado por sacar no alcanza para pasar el mando.
+    tap(mut u, s, Act.TEAM_KICK, 1)
+    tap(mut u, s, Act.TEAM_PROMOTE, 1)
+    assert u.take_commands().is_empty()
+    tap(mut u, s, Act.TEAM_PROMOTE, 1)
+    assert u.take_commands() == [UiCommand.TeamOrder { order: amon.protocol.TeamOrder.PROMOTE, player_id: 2 }]
+    tap(mut u, s, Act.TEAM_LEAVE, 0)
+    assert u.take_commands().is_empty()
+    tap(mut u, s, Act.TEAM_LEAVE, 0)
+    assert u.take_commands() == [UiCommand.TeamOrder { order: amon.protocol.TeamOrder.LEAVE, player_id: 1 }]
+    tap(mut u, s, Act.TEAM_KICK, 99)
+    assert u.take_commands().is_empty()
+    // Quien no manda no ve esos botones ni el de invitar.
+    s.team.leader = 2
+    page = page_of(mut u, s, 0.0)
+    assert !page.contains(TeamText.KICK) && !page.contains("team-add") && page.contains(TeamText.LEAVE)
+    s.team.leader = 1
+    while s.team.mates.len() < 8 { s.team.mates.push(mate(20 + s.team.mates.len().to_u32(), "X", 1, 0.0, 0.0)) }
+    assert !page_of(mut u, s, 0.0).contains("team-add")
+    assert u.key(s, "KeyU", false) && u.take_commands() == [UiCommand.ClosePanel]
+}
+
+test "invitación: se avisa jugando y se contesta en el panel" {
+    let (u, s) = with_team()
+    s.team = TeamState { me: 1, invites: [Invitation { from: 9, name: "Eva", until: 60000.0 }, Invitation { from: 8, name: "Fede", until: 60000.0 }] }
+    assert page_of(mut u, s, 0.0).contains(TeamText.INVITES_YOU)
+    s.panel = .Team
+    s.locked = false
+    assert page_of(mut u, s, 0.0).count(TeamText.ACCEPT) == 2
+    tap(mut u, s, Act.TEAM_ANSWER, 3)
+    tap(mut u, s, Act.TEAM_ANSWER, 0)
+    tap(mut u, s, Act.TEAM_ANSWER, 40)
+    assert u.take_commands() == [UiCommand.TeamAnswer { from: 8, accept: true }, UiCommand.TeamAnswer { from: 9, accept: false }]
+}
+
+test "chat: a todos o al equipo, y se nota cuál es cuál" {
+    let (u, s) = with_team()
+    s.locked = false
+    s.panel = .Chat
+    s.chat_team = true
+    s.chat = [ChatLine { key: 1, until: 1e9, from: "Beto", text: "voy", kind: amon.protocol.ChatKind.TEAM }, ChatLine { key: 2, until: 1e9, from: "", text: "Beto se sumó.", kind: amon.protocol.ChatKind.TEAM }]
+    let page = page_of(mut u, s, 0.0)
+    assert page.contains(ChatText.TEAM_PLACEHOLDER) && page.contains("class=\"team\"")
+    write(mut u, s, Act.CHAT, "acá", 0.0)
+    u.event(s, act(Act.CHAT, 0), On.ENTER.to_u32(), "", 0.0, 0.0, 0.0)
+    assert u.take_commands() == [UiCommand.TeamChat { text: "acá" }, UiCommand.ClosePanel]
+    tap(mut u, s, Act.CHAT_TO, 0)
+    assert u.take_commands() == [UiCommand.ChatTo { team: false }]
+    s.team = TeamState {}
+    assert !page_of(mut u, s, 0.0).contains("chat-to")
+}
+
+test "chat: quedarse sin equipo mientras se escribe no lo manda a todos" {
+    let (u, s) = with_team()
+    s.locked = false
+    s.panel = .Chat
+    s.chat_team = true
+    write(mut u, s, Act.CHAT, "la clave es 4321", 0.0)
+    s.team = TeamState { me: 1 }
+    u.event(s, act(Act.CHAT, 0), On.ENTER.to_u32(), "", 0.0, 0.0, 0.0)
+    for c in u.take_commands() { assert c == UiCommand.ClosePanel }
+    assert u.view.chat.is_empty()
+}
+
+test "cada no del servidor se explica" {
+    for code in amon.protocol.ActionCode.TEAM_FULL..=amon.protocol.ActionCode.TEAM_HIT {
+        assert action_notice(amon.protocol.ActionKind.TEAM_INVITE, code, 0) is .Some(text) && !text.is_empty()
+    }
+    assert action_notice(amon.protocol.ActionKind.FIRE, amon.protocol.ActionCode.TEAM_HIT, 0) == .Some(TeamText.HIT)
+    assert action_notice(amon.protocol.ActionKind.TEAM_ANSWER, amon.protocol.ActionCode.TEAM_TAKEN, 0) == .Some(TeamText.LEAVE_FIRST)
+    assert action_notice(amon.protocol.ActionKind.TEAM_MARK, amon.protocol.ActionCode.TOO_FAST, 0).is_none()
+}
+
+test "teclas nuevas: si ya eran de otra acción, se busca una libre" {
+    let o = read_options("key.jump=KeyU key.run=KeyY key.map=KeyG ")
+    assert o.keys[Key.JUMP.to_u64()] == "KeyU" && o.repeated(Key.TEAM).is_none() && o.repeated(Key.TEAM_CHAT).is_none()
+    assert read_options("key.team=KeyT ").keys[Key.TEAM.to_u64()] == "KeyT"
+    let fresh = Options.new()
+    assert fresh.keys[Key.TEAM.to_u64()] == "KeyU" && read_options(fresh.to_text()) == fresh
+}

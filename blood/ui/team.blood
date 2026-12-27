@@ -1,0 +1,337 @@
+/// El equipo: los nombres y señales que se ven en el mundo, en la brújula y en el mapa, la invitación que llega y el panel.
+/// Del que no es del equipo no se muestra nada.
+namespace amon.ui
+
+/// Mirando a alguien a esta distancia se lo puede invitar.
+pub const INVITE_REACH: f64 = 4.0
+/// Más juntos que esto en la brújula, el segundo nombre se calla y queda el punto.
+const NAME_GAP: f64 = 58.0
+/// A menos de esto no hace falta decir a cuánto está alguien del equipo.
+const CLOSE_METRES: f64 = 15.0
+
+/// Uno del equipo, uno mismo incluido. `flags`: `MateFlag`.
+@derive(Eq)
+pub struct Mate {
+    pub id: u32
+    pub name: str
+    pub flags: u8 = 0
+    pub at: amon.protocol.Vec3 = amon.protocol.Vec3 {}
+    pub yaw: f64 = 0.0
+    /// Ya se sabe dónde está.
+    pub known: bool = false
+}
+/// `until` en hora de `Host.now`.
+@derive(Eq)
+pub struct Invitation { pub from: u32, pub name: str, pub until: f64 }
+/// `kind`: `MarkKind`. `until` 0 = no vence.
+@derive(Eq)
+pub struct SharedMark { pub id: u32, pub kind: u8, pub by: str, pub at: amon.protocol.Vec3, pub until: f64 = 0.0 }
+/// Algo del equipo que cae adentro de la pantalla. `kind` 0 = una persona. `x`, `y`: de -1 a 1, hacia la derecha y hacia arriba.
+@derive(Eq)
+pub struct Beacon { pub id: u32, pub kind: u8, pub name: str, pub x: f64, pub y: f64, pub metres: f64, pub dead: bool = false }
+
+pub struct TeamState {
+    /// Uno mismo.
+    pub me: u32 = 0
+    pub leader: u32 = 0
+    /// Vacío = sin equipo. En el orden en que entraron.
+    pub mates: Vec<Mate> = []
+    pub invites: Vec<Invitation> = []
+    pub marks: Vec<SharedMark> = []
+    pub beacons: Vec<Beacon> = []
+}
+
+pub fn TeamState.active(t: TeamState) -> bool { !t.mates.is_empty() }
+pub fn TeamState.has(t: TeamState, id: u32) -> bool { t.mates.find_index({ m => m.id == id }).is_some() }
+/// ¿Puede sumar gente? Suelto también: el equipo nace cuando alguien acepta.
+pub fn TeamState.may_invite(t: TeamState) -> bool { t.mates.is_empty() || (t.leader == t.me && t.mates.len() < amon.protocol.MAX_TEAM) }
+
+priv fn is_dead(m: Mate) -> bool { m.flags & amon.protocol.MateFlag.DEAD != 0 }
+priv fn is_away(m: Mate) -> bool { m.flags & amon.protocol.MateFlag.ONLINE == 0 }
+/// Cómo se lo dibuja: muerto y desconectado se distinguen también sin el color.
+priv fn mate_class(m: Mate, base: str) -> str { if is_away(m) { "$base away" } else if is_dead(m) { "$base dead" } else { base.clone() } }
+priv fn mark_class(kind: u8, base: str) -> str {
+    match kind {
+        amon.protocol.MarkKind.DANGER => "$base danger"
+        amon.protocol.MarkKind.PLACE => "$base place"
+        _ => "$base look"
+    }
+}
+
+priv fn metres_between(a: amon.protocol.Vec3, b: amon.protocol.Vec3) -> f64 { (a.x - b.x).hypot(a.z - b.z) }
+
+// ——— Lo que hace la persona ———
+
+pub fn Ui.team_event(mut u: Ui, s: UiState, what: u32, which: u32, kind: u8, value: [u8]) {
+    let at = which.to_u64()
+    if what == Act.TEAM_ANSWER {
+        if s.team.invites.get_view((which >> 1).to_u64()) is .Some(i) { u.commands.push(.TeamAnswer { from: i.from, accept: which & 1 == 1 }) }
+        return
+    }
+    if what == Act.TEAM_NAME {
+        u.view.team_name = std.text.from_utf8_lossy(value)
+        return
+    }
+    if what == Act.TEAM_INVITE {
+        let name = u.view.team_name.trim()
+        if name.is_empty() { return }
+        u.view.team_name = ""
+        u.commands.push(.TeamInvite { name })
+        return
+    }
+    if what == Act.CHAT_TO {
+        if s.team.active() { u.commands.push(.ChatTo { team: which == 1 }) }
+        return
+    }
+    // Ninguna tiene vuelta sin que otro quiera: el primer clic pregunta y el segundo, sobre la misma persona, lo hace.
+    let who = if what == Act.TEAM_LEAVE { s.team.me } else if s.team.mates.get_view(at) is .Some(m) { m.id } else { return }
+    if u.view.team_asking != .Some((what, who)) {
+        u.view.team_asking = .Some((what, who))
+        return
+    }
+    u.view.team_asking = .None
+    let order = match what {
+        Act.TEAM_LEAVE => amon.protocol.TeamOrder.LEAVE
+        Act.TEAM_KICK => amon.protocol.TeamOrder.KICK
+        _ => amon.protocol.TeamOrder.PROMOTE
+    }
+    u.commands.push(.TeamOrder { order, player_id: who })
+}
+
+// ——— En el mundo ———
+
+/// Nombres sobre los compañeros y señales con su distancia. `zoomed` = apuntando: se corren del medio de la vista.
+priv fn draw_beacons(mut d: Dom, v: ViewState, s: UiState, zoomed: bool) {
+    if s.team.beacons.is_empty() { return }
+    d.open_key("div", if zoomed { "beacons zoomed" } else { "beacons" }, 13)
+    for b in s.team.beacons {
+        let person = b.kind == 0
+        d.open_key("div", if person { if b.dead { "beacon mate dead" } else { "beacon mate" } } else { mark_class(b.kind, "beacon") }, b.id)
+        // Con medio píxel alcanza: el árbol no cambia por un temblor que no se ve.
+        place(mut d, half_pixel((b.x + 1.0) * 0.5 * v.page_width), half_pixel((1.0 - b.y) * 0.5 * v.page_height))
+        d.leaf("i", "", "")
+        d.open("p", "")
+        d.leaf("b", "", if b.kind == amon.protocol.MarkKind.DANGER { TeamText.DANGER } else { b.name.clone() })
+        if !person || b.metres >= CLOSE_METRES { d.leaf("small", "", if b.kind == amon.protocol.MarkKind.DANGER { TeamText.danger_by(b.name, b.metres) } else { TeamText.metres(b.metres) }) }
+        d.close()
+        d.close()
+    }
+    d.close()
+}
+priv fn half_pixel(v: f64) -> f64 { (v * 2.0 + 0.5).floor() * 0.5 }
+
+/// Cartel de quien invita, mientras se juega.
+priv fn draw_invitation(mut d: Dom, v: ViewState, s: UiState) {
+    if s.team.invites.is_empty() || s.panel != .None { return }
+    d.open_key("p", "invited", 14)
+    d.attr("role", "status")
+    d.leaf("b", "", s.team.invites[0].name)
+    d.text(" ${TeamText.INVITES_YOU} ")
+    d.leaf("kbd", "", v.key(Key.TEAM))
+    d.close()
+}
+
+// ——— Brújula ———
+
+@derive(Copy)
+priv struct Bearing { turn: f64, index: u64, mark: bool }
+
+/// Grados desde el medio de la brújula, de -180 a 180.
+priv fn turn_to(s: UiState, x: f64, z: f64, heading: f64) -> f64 {
+    let bearing = std.f64.atan2(x - s.at.x, s.at.z - z) * (180.0 / std.f64.PI)
+    (bearing - heading + 900.0).rem_euclid(360.0) - 180.0
+}
+
+/// Abajo de la cinta: cada compañero en su rumbo con su nombre, y las marcas del equipo. Si se tapan, el nombre queda para el más
+/// cercano al medio.
+priv fn draw_compass_team(mut d: Dom, s: UiState, heading: f64) {
+    if !s.team.active() { return }
+    let seen: Vec<Bearing> = []
+    for i in 0..s.team.mates.len() {
+        let m = s.team.mates.get_view(i) ?? { continue }
+        if m.id != s.team.me && m.known { seen.push(Bearing { turn: turn_to(s, m.at.x, m.at.z, heading), index: i, mark: false }) }
+    }
+    for i in 0..s.team.marks.len() { seen.push(Bearing { turn: turn_to(s, s.team.marks[i].at.x, s.team.marks[i].at.z, heading), index: i, mark: true }) }
+    seen.retain { b => b.turn.abs() <= 60.0 }
+    seen.sort_by { a, b => if a.turn.abs() < b.turn.abs() { Ordering.Less } else if a.turn.abs() > b.turn.abs() { Ordering.Greater } else { Ordering.Equal } }
+    d.open_key("div", "compass-team", 15)
+    d.attr("aria-hidden", "true")
+    let named: Vec<f64> = []
+    for b in seen {
+        let x = b.turn * COMPASS_SCALE
+        if b.mark {
+            d.open_key("em", mark_class(s.team.marks[b.index].kind, "sign"), 1000 + b.index.to_u32())
+            d.style("transform", "translateX(${px(x)})")
+            d.leaf("i", "", "")
+            d.close()
+            continue
+        }
+        let m = s.team.mates.get_view(b.index) ?? { continue }
+        let free = true
+        for other in named { if (other - x).abs() < NAME_GAP { free = false } }
+        d.open_key("em", mate_class(m, "mate"), m.id)
+        d.style("transform", "translateX(${px(x)})")
+        d.leaf("i", "", "")
+        if free {
+            named.push(x)
+            d.leaf("b", "", m.name)
+        }
+        d.close()
+    }
+    d.close()
+}
+
+// ——— Mapa ———
+
+/// Va adentro de lo que se corre entero con el mapa: posiciones de mundo por escala.
+priv fn draw_map_team(mut d: Dom, v: MapView, s: UiState) {
+    for m in s.team.marks {
+        d.open_key("div", mark_class(m.kind, "atlas-sign"), m.id)
+        place(mut d, m.at.x * v.scale, m.at.z * v.scale)
+        d.leaf("i", "", "")
+        d.leaf("span", "", m.by)
+        d.close()
+    }
+    let named: Vec<MapPoint> = []
+    for m in s.team.mates {
+        if m.id == s.team.me || !m.known { continue }
+        // Los que están juntos apilan el nombre en vez de pisarlo.
+        let above: u32 = 0
+        for other in named { if ((other.x - m.at.x) * v.scale).abs() < NAME_GAP && ((other.z - m.at.z) * v.scale).abs() < 16.0 { above += 1 } }
+        named.push(MapPoint { x: m.at.x, z: m.at.z })
+        d.open_key("div", mate_class(m, "atlas-mate"), m.id)
+        place(mut d, m.at.x * v.scale, m.at.z * v.scale)
+        d.open("i", "")
+        if !is_away(m) && !is_dead(m) { d.style("transform", "rotate(${number_text(-m.yaw)}rad)") }
+        d.close()
+        d.open("span", "")
+        if above > 0 { d.style("top", "${number_text(1.15 + above.to_f64() * 1.2)}em") }
+        d.text(m.name)
+        if is_away(m) { d.leaf("small", "", TeamText.AWAY) } else if is_dead(m) { d.leaf("small", "", TeamText.DEAD) }
+        d.close()
+        d.close()
+    }
+}
+
+/// La marca del equipo a menos de `MARK_REACH` píxeles, si hay.
+priv fn shared_mark_near(v: MapView, s: UiState, px: f64, py: f64) -> Option<u32> {
+    let near: Option<u32> = .None
+    let best = MARK_REACH
+    for m in s.team.marks {
+        if m.kind != amon.protocol.MarkKind.PLACE { continue }
+        let (mx, my) = v.to_screen(m.at.x, m.at.z)
+        let d = (mx - px).hypot(my - py)
+        if d <= best {
+            best = d
+            near = .Some(m.id)
+        }
+    }
+    near
+}
+
+/// Shift y clic derecho en el mapa: pone o saca una marca que ve todo el equipo. El tope lo dice el servidor.
+pub fn Ui.toggle_shared(mut u: Ui, s: UiState, px: f64, py: f64) {
+    let v = u.view.map
+    if shared_mark_near(v, s, px, py) is .Some(id) {
+        u.commands.push(.TeamUnplace { id })
+        return
+    }
+    let (x, z) = v.to_world(px, py)
+    let half = s.map.size.to_f64() / 2.0
+    if x.abs() <= half && z.abs() <= half { u.commands.push(.TeamPlace { x: (x + 0.5).floor().min(half), z: (z + 0.5).floor().min(half) }) }
+}
+
+// ——— Panel ———
+
+priv fn draw_team_menu(mut d: Dom, v: ViewState, s: UiState) {
+    let t = s.team
+    open_menu(mut d, 70, "action-menu team-menu", TeamText.TITLE)
+    d.open("div", "hammer-head")
+    d.leaf("h2", "", TeamText.TITLE)
+    if t.active() { d.leaf("span", "tier-tag", TeamText.count(t.mates.len(), amon.protocol.MAX_TEAM)) }
+    d.close()
+    for i in 0..t.invites.len() {
+        d.open_key("div", "team-invite", t.invites[i].from)
+        d.open("p", "")
+        d.leaf("b", "", t.invites[i].name)
+        d.text(" ${TeamText.INVITES_YOU}.")
+        d.close()
+        let which = i.to_u32() << 1
+        text_button(mut d, "main", 1, act(Act.TEAM_ANSWER, which | 1), TeamText.ACCEPT)
+        text_button(mut d, "", 2, act(Act.TEAM_ANSWER, which), TeamText.DECLINE)
+        d.close()
+    }
+    if t.active() { draw_mates(mut d, v, s) } else { d.leaf("p", "menu-note", TeamText.NONE) }
+    if t.may_invite() {
+        d.open_key("form", "team-add", 1)
+        d.on(On.SUBMIT, act(Act.TEAM_INVITE, 0))
+        d.open("input", "")
+        d.value(v.team_name, 0)
+        d.attr("maxlength", "${amon.protocol.MAX_NAME}")
+        d.attr("placeholder", TeamText.NAME)
+        d.attr("aria-label", TeamText.NAME)
+        d.attr("autocomplete", "off")
+        d.attr("spellcheck", "false")
+        d.on(On.INPUT, act(Act.TEAM_NAME, 0))
+        d.close()
+        d.open("button", "")
+        d.attr("type", "submit")
+        d.text(TeamText.INVITE)
+        d.close()
+        d.close()
+        d.leaf("p", "menu-note", TeamText.look_help(v.key(Key.INTERACT)))
+    }
+    if t.active() {
+        d.leaf("p", "menu-note", TeamText.help(v.key(Key.TEAM_CHAT)))
+        let sure = v.team_asking == .Some((Act.TEAM_LEAVE, t.me))
+        text_button(mut d, if sure { "leave sure" } else { "leave" }, 9, act(Act.TEAM_LEAVE, 0), if sure { TeamText.LEAVE_SURE } else { TeamText.LEAVE })
+    }
+    close_menu(mut d, s)
+}
+
+/// Botón que pregunta antes de hacer.
+priv fn draw_asking(mut d: Dom, v: ViewState, key: u32, what: u32, at: u32, who: u32, text: str) {
+    let sure = v.team_asking == .Some((what, who))
+    text_button(mut d, if sure { "sure" } else { "" }, key, act(what, at), if sure { TeamText.SURE } else { text.clone() })
+}
+
+priv fn draw_mates(mut d: Dom, v: ViewState, s: UiState) {
+    let t = s.team
+    d.open("ul", "mates")
+    for i in 0..t.mates.len() {
+        let m = t.mates.get_view(i) ?? { continue }
+        let own = m.id == t.me
+        d.open_key("li", if own { "own" } else { mate_class(m, "mate") }, m.id)
+        d.leaf("i", "", "")
+        d.open("p", "")
+        d.leaf("b", "", m.name)
+        if m.id == t.leader { d.leaf("em", "", TeamText.LEADER) }
+        d.leaf("small", "", if own { TeamText.YOU } else if !m.known { "" } else if is_away(m) { TeamText.AWAY } else if is_dead(m) { TeamText.DEAD } else { TeamText.where_is(metres_between(m.at, s.at), if s.map.size > 0 { cell_name(s.map.size, m.at.x, m.at.z) } else { "" }) })
+        d.close()
+        if t.leader == t.me && !own {
+            // A un desconectado no se le pasa el mando: nadie quedaría para invitar ni sacar.
+            if !is_away(m) { draw_asking(mut d, v, 1, Act.TEAM_PROMOTE, i.to_u32(), m.id, TeamText.PROMOTE) }
+            draw_asking(mut d, v, 2, Act.TEAM_KICK, i.to_u32(), m.id, TeamText.KICK)
+        }
+        d.close()
+    }
+    d.close()
+}
+
+/// Por qué el servidor dijo que no a algo del equipo; vacío = no hay nada que decir.
+pub fn team_code_text(action: u8, code: u8) -> str {
+    match code {
+        amon.protocol.ActionCode.TEAM_FULL => TeamText.IS_FULL
+        amon.protocol.ActionCode.TEAM_MATE => TeamText.ALREADY
+        amon.protocol.ActionCode.TEAM_TAKEN => if action == amon.protocol.ActionKind.TEAM_ANSWER { TeamText.LEAVE_FIRST } else { TeamText.TAKEN }
+        amon.protocol.ActionCode.TEAM_LEADER_ONLY => TeamText.LEADER_ONLY
+        amon.protocol.ActionCode.TEAM_NO_INVITE => TeamText.NO_INVITE
+        amon.protocol.ActionCode.TEAM_DECLINED => TeamText.DECLINED
+        amon.protocol.ActionCode.TEAM_NOBODY => TeamText.NOBODY
+        amon.protocol.ActionCode.TEAM_HIT => TeamText.HIT
+        amon.protocol.ActionCode.TOO_FAST => if action == amon.protocol.ActionKind.TEAM_MARK { "" } else { TeamText.WAIT }
+        amon.protocol.ActionCode.NO_SPACE => TeamText.NO_MORE_MARKS
+        amon.protocol.ActionCode.QUEUE_FULL => TeamText.TOO_MANY
+        _ => code_text(code)
+    }
+}

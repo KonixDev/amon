@@ -55,7 +55,7 @@ pub fn Game.new(config: Config, move world: amon.worldgen.World, move saved: Sav
     let day_time = FIRST_DAY_TIME
     let banned: Set<str> = Set.new()
     let known: std.SecureMap<str, SavedPlayer> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes(key))
-    let Saved { world: at, players, pieces, bags, resources, bans: out_list } = move saved
+    let Saved { world: at, players, pieces, bags, resources, teams, bans: out_list } = move saved
     for identity in out_list { let _ = banned.insert(identity.clone()) }
     if at is .Some(w) {
         core.next_id = w.next_id
@@ -69,6 +69,7 @@ pub fn Game.new(config: Config, move world: amon.worldgen.World, move saved: Sav
         }
         for r in resources { restore_resource(mut core, r) }
         for p in move players { known.insert(p.identity.clone(), p.clone()) }
+        for t in move teams { restore_team(mut core, t.clone()) }
     } else {
         place_site_pieces(mut core)
     }
@@ -96,6 +97,7 @@ pub fn Game.disconnect(mut g: Game, conn: u32) {
     g.core.players.rows[i].buttons = 0
     g.core.players.rows[i].open = 0
     cancel_queue(mut g.core, id)
+    part_from_team(mut g.core, id)
     let .Some(player) = g.core.take_player(id) else { return }
     let text = Texts.left(player.name)
     g.core.leaving.push(move player)
@@ -122,6 +124,7 @@ pub fn Game.ban(mut g: Game, player: u32, reason: str) {
         let identity = g.core.players.rows[i].identity.clone()
         let _ = g.banned.insert(identity.clone())
         g.asked.bans.push(Ban { identity, name: g.core.players.rows[i].name.clone() })
+        leave_team(mut g.core, player)
         g.kick(player, reason)
     }
 }
@@ -231,6 +234,7 @@ priv fn Game.enter(mut g: Game, conn: u32, identity: str, wanted: str) {
     g.core.players.rows[i].stale |= Notice.INVENTORY | Notice.BLUEPRINTS | Notice.CRAFT_QUEUE | Notice.BEDS | Notice.CLAIM
     g.core.players.rows[i].conn = conn
     g.core.sessions.rows[s].player = id
+    return_to_team(mut g.core, id)
     let at = g.core.players.rows[i].state
     let _ = g.core.terrain.want(at.x, at.z)
     let params = g.core.terrain.world.params
@@ -387,9 +391,18 @@ priv fn Game.act(mut g: Game, player: u32, message: amon.protocol.ClientMessage,
     let invalid = amon.protocol.ActionCode.INVALID
     let .Some(i) = g.core.players.at(player) else { return invalid }
     if message is .Chat { text } { return g.chat(player, text) }
+    // El equipo no depende de estar vivo; marcar, sí.
+    match message {
+        .TeamInvite { player_id, name } => return team_invite(mut g.core, player, player_id, name)
+        .TeamAnswer { from, accept: yes } => return team_answer(mut g.core, player, from, yes)
+        .TeamOrder { order, player_id } => return team_order(mut g.core, player, order, player_id)
+        .TeamChat { text } => return team_chat(mut g.core, player, text)
+        _ => {}
+    }
     if message is .Respawn { return respawn(mut g.core, player) }
     if message is .RespawnAt { piece_id } { return respawn_at(mut g.core, player, piece_id) }
     if g.core.players.rows[i].dead { return amon.protocol.ActionCode.DEAD }
+    if message is .TeamMark { kind, id, pos } { return team_mark(mut g.core, player, kind, id, pos) }
     // Termina la recarga que venció y nota si cambió el arma, antes de decidir nada.
     settle_fire(mut g.core, player, at)
     match message {
@@ -504,6 +517,7 @@ priv fn Game.every_second(mut g: Game) {
     regrow(mut g.core)
     refill_crates(mut g.core)
     sync_all_claims(mut g.core)
+    expire_team_things(mut g.core)
     let i = g.core.bags.len()
     while i > 0 {
         i -= 1
@@ -545,6 +559,7 @@ priv fn Game.publish(mut g: Game, conn: u32, snapshot: bool, backlog: Vec<Backlo
         g.core.sessions.rows[s].scenery_due = false
         update_scenery(mut g.core, s, i)
     }
+    if (g.executed.to_u64() + player.to_u64()) % PLACES_EVERY == 0 { send_places(mut g.core, conn, player) }
     if !snapshot { return }
     update_entities(mut g.core, s, i)
     send_snapshot(mut g.core, s, i)
@@ -568,6 +583,8 @@ priv fn Game.send_notices(mut g: Game, conn: u32, player: u32, i: u64, stale: u8
         let m = claim_message(mut g.core, player)
         g.core.out.send(conn, m)
     }
+    if (stale & Notice.TEAM) != 0 { let m = team_message(g.core, player); g.core.out.send(conn, m) }
+    if (stale & Notice.MARKS) != 0 { let m = team_marks_message(g.core, player); g.core.out.send(conn, m) }
     if (stale & Notice.CONTAINER) != 0 && container_message(g.core, player) is .Some(m) { g.core.out.send(conn, m) }
 }
 
@@ -634,6 +651,7 @@ pub fn Game.changes(mut g: Game) -> Changes {
         world: SavedWorld { next_id: g.core.next_id, world_ms: g.core.world_ms, day_time: g.day_time },
         players, pieces, removed_pieces: g.core.dirty_pieces.removed.items(), bags, removed_bags,
         resources, removed_resources: g.core.dirty_resources.removed.items(),
+        teams: teams_to_save(mut g.core), removed_teams: g.core.dirty_teams.removed.items(),
     }
 }
 
@@ -650,6 +668,7 @@ pub fn Game.saved(mut g: Game, ok: bool, mut out: Outbox) {
         g.core.dirty_pieces.clear()
         g.core.dirty_bags.clear()
         g.core.dirty_resources.clear()
+        g.core.dirty_teams.clear()
     }
     g.clearing.clear()
     for player in std.mem.take(mut g.save_asked_by) {

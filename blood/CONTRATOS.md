@@ -74,6 +74,14 @@ worker.wasm:  amon_worker_init() -> u64 · amon_worker_message(h, data: [u8], bl
 - **`localStorage`:** `amon.map.<servidor>.<semilla>.<tamaño>` = `m x z,…,d x z` (marcas y última muerte, en metros). `amon.options` sin `key.map` es de antes del mapa: al leerlo, rotar deja la G.
 - Recargar y rotar pueden tener la misma tecla: rota con el plano o un colocable en la mano.
 
+## Equipo
+- **Protocolo 3.** Cliente → servidor: 25 `TeamInvite` (número de quien se mira, o 0 y el nombre), 26 `TeamAnswer`, 27 `TeamOrder` (salir, sacar, pasar el mando), 28 `TeamChat`, 29 `TeamMark`. Servidor → cliente: 98 `Team` (lista, líder e invitaciones), 99 `TeamPlaces` (dónde están los demás, 5 veces por segundo), 100 `TeamMarks`. Además `ChatKind.TEAM` = 3 y `ActionCode` 40 a 47; del 22 al 39 quedan para otras fases. Los números nuevos que el TypeScript congelado no conoce se anotan en `is_stage3` (`protocol/golden_tests.blood`).
+- **Quién recibe qué:** 98 a 100 y el chat 3 salen solo de `server/game/players/team.blood`, y solo a los del equipo. A quien no tiene equipo ni invitaciones no le llega ninguno; a quien sale, uno vacío para que borre lo que sabía.
+- **Reglas:** hasta 8, contando a los desconectados. Invita, saca y pasa el mando quien lidera; suelto, cualquiera, y el equipo nace cuando alguien acepta. Una invitación por par, 60 s; un «no» también dura 60 s. Si sale quien lidera, o si se desconecta y no vuelve en 5 minutos, sigue el que entró primero de los conectados. Con uno solo se deshace.
+- **Marcas:** 8 del mapa por equipo (`PLACE`, quedan) y un «mirá ahí» por persona (`LOOK` o `DANGER`, 10 s): el nuevo pisa al anterior.
+- **Partida:** tabla `teams` (`mates` y `marks` en JSON), creada al abrir y sin subir `user_version`: el `Store` de TypeScript, con el que se preparan las pruebas, no abre una versión más nueva que la suya.
+- Sobre la gente no se dibuja ningún nombre: el de los compañeros es de la interfaz (`UiState.team.beacons`, que arma `client/game/team.blood` con `WorldView.project`).
+
 ## Lo que queda en TypeScript, y por qué
 - `web/puente/`: WebGL2, WebSocket, mouse, audio, imágenes y DOM solo existen en JavaScript.
 - `desktop/` (Electron), `tools/assets/` (Blender) y `tools/e2e`, `tools/medir` (Playwright).

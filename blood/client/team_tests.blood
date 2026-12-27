@@ -1,0 +1,105 @@
+/// El equipo del lado del juego: qué se guarda de lo que llega y qué se manda.
+namespace amon.client
+
+priv fn team_of_two(mut g: Game) {
+    tell(mut g, .Team { leader: 7, mates: [amon.protocol.TeamMate { id: 7, name: "Ana" }, amon.protocol.TeamMate { id: 9, name: "Beto" }], invites: [] }, 100.0)
+}
+priv fn spot(id: u32, x: f64) -> amon.protocol.MatePlace { amon.protocol.MatePlace { id, flags: 1, x, y: 0.0, z: 0.0, yaw: 0.0 } }
+
+test "equipo: lugares solo de quien está en la lista, y se sigue sin saltos" {
+    let g = playing_game()
+    team_of_two(mut g)
+    tell(mut g, .TeamPlaces { places: [spot(9, 100.0), spot(33, 5.0)] }, 110.0)
+    assert g.ui.team.me == 7 && g.ui.team.mates.len() == 2 && g.ui.team.mates[1].known && g.ui.team.mates[1].at.x == 100.0 && !g.ui.team.mates[0].known
+    tell(mut g, .TeamPlaces { places: [spot(9, 102.0)] }, 120.0)
+    g.follow_team(0.016)
+    let x = g.ui.team.mates[1].at.x
+    assert x > 100.0 && x < 101.0
+    // Reapareció lejos: de una.
+    tell(mut g, .TeamPlaces { places: [spot(9, 900.0)] }, 130.0)
+    g.follow_team(0.016)
+    assert g.ui.team.mates[1].at.x == 900.0
+    // Cambia la lista: lo que se sabía de cada uno queda.
+    tell(mut g, .Team { leader: 9, mates: [amon.protocol.TeamMate { id: 9, name: "Beto" }, amon.protocol.TeamMate { id: 7, name: "Ana" }, amon.protocol.TeamMate { id: 10, name: "Caro" }], invites: [] }, 140.0)
+    assert g.ui.team.mates[0].at.x == 900.0 && !g.ui.team.mates[2].known && g.ui.team.leader == 9
+    // Afuera del equipo no queda rastro.
+    tell(mut g, .Team { leader: 0, mates: [], invites: [] }, 150.0)
+    g.follow_team(0.016)
+    assert !g.ui.team.active() && g.mate_goals.is_empty()
+}
+
+test "equipo: las señales y las invitaciones vencen solas, y reconectar empieza de cero" {
+    let g = playing_game()
+    team_of_two(mut g)
+    let mark = amon.protocol.TeamMark { id: 1, owner: 9, kind: amon.protocol.MarkKind.LOOK, x: 1.0, y: 2.0, z: 3.0, left_ms: 10000 }
+    tell(mut g, .TeamMarks { marks: [mark, amon.protocol.TeamMark { id: 2, kind: amon.protocol.MarkKind.PLACE, left_ms: 0, ..mark }] }, 1000.0)
+    assert g.ui.team.marks.len() == 2 && g.ui.team.marks[0].by == "Beto"
+    g.expire(10999.0)
+    assert g.ui.team.marks.len() == 2
+    g.expire(11001.0)
+    assert g.ui.team.marks.len() == 1 && g.ui.team.marks[0].kind == amon.protocol.MarkKind.PLACE
+    tell(mut g, .Team { leader: 0, mates: [], invites: [amon.protocol.TeamInvite { from: 3, name: "Eva", left_ms: 60000 }] }, 12000.0)
+    g.expire(71000.0)
+    assert g.ui.team.invites.len() == 1
+    g.expire(72001.0)
+    assert g.ui.team.invites.is_empty()
+    team_of_two(mut g)
+    tell(mut g, amon.protocol.decode_server(test_welcome(amon.config.PROTOCOL_VERSION)) ?? amon.protocol.ServerMessage.ContainerClosed, 73000.0)
+    assert !g.ui.team.active() && g.ui.team.marks.is_empty()
+}
+
+test "equipo: señalar, dos seguidos es peligro, y sin equipo se avisa" {
+    let g = playing_game()
+    g.controls.look(0.0, -0.5)
+    g.point_out(100.0)
+    assert sent_by(mut g).is_empty() && g.ui.notice.is_some()
+    team_of_two(mut g)
+    g.point_out(1000.0)
+    g.point_out(1200.0)
+    g.point_out(1300.0)
+    let kinds: Vec<u8> = []
+    for m in sent_by(mut g) {
+        if m is .TeamMark { kind, pos, .. } {
+            kinds.push(kind)
+            assert pos.y.abs() < 0.05 && pos.z < -2.0 && pos.z > -5.0
+        }
+    }
+    assert kinds == [amon.protocol.MarkKind.LOOK, amon.protocol.MarkKind.DANGER, amon.protocol.MarkKind.LOOK]
+    // Al cielo no hay nada que señalar.
+    g.controls.look(0.0, 1.0)
+    g.point_out(5000.0)
+    assert sent_by(mut g).is_empty()
+}
+
+test "equipo: la tecla de hablarle al equipo, y la E mirando a alguien" {
+    let g = playing_game()
+    g.act(.TeamChat, 100.0)
+    assert g.ui.panel == .None
+    team_of_two(mut g)
+    g.act(.TeamChat, 200.0)
+    assert g.ui.panel == .Chat && g.ui.chat_team
+    g.chat("hola", true)
+    assert sent_by(mut g) == [amon.protocol.ClientMessage.TeamChat { text: "hola" }]
+    g.close_panel(false)
+    g.act(.Chat, 300.0)
+    assert !g.ui.chat_team
+    g.close_panel(false)
+    // Alguien parado dos metros adelante, y el piso abajo.
+    g.remotes.push(Remote { id: 20, seen: true, pose: amon.entities.PlayerView { x: 0.0, y: 0.0, z: -2.0, yaw: 0.0, pitch: 0.0, flags: 1, item: 0 } })
+    let eye = Aim { x: 0.0, y: 1.6, z: 0.0, yaw: 0.0, pitch: -0.1 }
+    g.update_target(eye, 400.0)
+    assert g.ui.can_invite
+    g.interact(400.0)
+    assert sent_by(mut g) == [amon.protocol.ClientMessage.TeamInvite { player_id: 20, name: "" }]
+    // Del equipo, muerto, lejos, o sin mandar: no se ofrece.
+    tell(mut g, .Team { leader: 9, mates: [amon.protocol.TeamMate { id: 7, name: "Ana" }, amon.protocol.TeamMate { id: 9, name: "Beto" }], invites: [] }, 500.0)
+    g.update_target(eye, 500.0)
+    assert !g.ui.can_invite
+    tell(mut g, .Team { leader: 7, mates: [amon.protocol.TeamMate { id: 7, name: "Ana" }, amon.protocol.TeamMate { id: 20, name: "Beto" }], invites: [] }, 600.0)
+    g.update_target(eye, 600.0)
+    assert !g.ui.can_invite
+    tell(mut g, .Team { leader: 0, mates: [], invites: [] }, 700.0)
+    g.remotes[0].pose.z = -6.0
+    g.update_target(eye, 700.0)
+    assert !g.ui.can_invite
+}

@@ -103,6 +103,12 @@ pub struct Game {
     priv last_pitch: f64 = 0.0
     priv busy_until: f64 = 0.0
     priv keys: u32 = 0
+    /// Último clic del medio: el segundo seguido avisa peligro.
+    pointed_at: f64 = LONG_AGO
+    /// A quien se puede invitar con la E.
+    looked: Option<u32> = .None
+    /// Lo último que se supo de dónde está cada uno del equipo.
+    mate_goals: Vec<amon.protocol.MatePlace> = []
     priv random: amon.game.Random = amon.game.Random { state: 1 }
     // Memoria que se reutiliza en cada cuadro.
     priv beeps: Vec<amon.protocol.Vec3> = []
@@ -188,6 +194,8 @@ pub fn Game.welcome(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
     g.scene.clear_pieces()
     g.stash.reset(mut g.ui.stash)
     g.ui.claim = amon.ui.ClaimInfo {}
+    // El servidor vuelve a contar el equipo entero, o nada si no hay.
+    g.ui.team = amon.ui.TeamState { me: player_id }
     g.fuses.clear()
     g.lift = .None
     g.preview = .None
@@ -295,7 +303,19 @@ pub fn Game.act(mut g: Game, action: Action, now: f64) {
     let panel = g.ui.panel
     match action {
         .Inventory => { if panel == .Inventory { g.close_panel(true) } else if panel == .None || panel == .Map { g.open_panel(.Inventory, now) } }
-        .Chat => { g.open_panel(.Chat, now) }
+        .Chat => {
+            g.ui.chat_team = false
+            g.open_panel(.Chat, now)
+        }
+        .TeamChat => {
+            if !g.ui.team.active() {
+                g.need_team(now)
+                return
+            }
+            g.ui.chat_team = true
+            g.open_panel(.Chat, now)
+        }
+        .Team => { if panel == .None { g.open_panel(.Team, now) } }
         .Slot(slot) => { g.select(slot, now) }
         .Wheel(forward) => {
             if g.fire.item == amon.protocol.ItemId.BUILDING_PLAN { g.next_piece() }
@@ -400,7 +420,11 @@ pub fn Game.interact(mut g: Game, now: f64) {
         if tap.action() is .Some(action) { g.use_piece(target.id, action, "") } else { g.open_panel(.Inventory, now) }
         return
     }
-    if g.nearest_bag() is .Some(id) { let _ = g.conn.send(.Interact { entity_id: id }) }
+    if g.nearest_bag() is .Some(id) {
+        let _ = g.conn.send(.Interact { entity_id: id })
+        return
+    }
+    if g.ui.can_invite && g.looked is .Some(id) { let _ = g.conn.send(.TeamInvite { player_id: id, name: "" }) }
 }
 
 /// Abre la pantalla del código de una cerradura.
@@ -426,11 +450,11 @@ pub fn Game.find_workbench(mut g: Game, now: f64, force: bool) {
     g.ui.stash.workbench = nearby_workbench(mut g.scene.world, amon.protocol.Vec3 { x: s.x, y: s.y, z: s.z }, amon.sim.eye_height(s.crouching), mut g.scratch)
 }
 
-pub fn Game.chat(mut g: Game, text: str) {
+pub fn Game.chat(mut g: Game, text: str, team: bool) {
     let clean = text.trim()
     // El tope cuenta unidades UTF-16: se saca de a una letra.
     while amon.protocol.utf16_len(clean) > amon.protocol.MAX_CHAT { clean = clean[..clean.floor_char_boundary(clean.len() - 1)].clone() }
-    if !clean.is_empty() { let _ = g.conn.send(.Chat { text: clean }) }
+    if !clean.is_empty() { let _ = g.conn.send(if team { amon.protocol.ClientMessage.TeamChat { text: clean } } else { amon.protocol.ClientMessage.Chat { text: clean } }) }
 }
 
 pub fn Game.respawn(mut g: Game) {
@@ -693,6 +717,8 @@ pub fn Game.update_target(mut g: Game, eye: Aim, now: f64) {
     g.ui.target = target
     let taps = if target is .Some(t) { t.tap.is_some() } else { false }
     g.ui.can_take = !taps && g.nearest_bag().is_some()
+    g.looked = if taps || g.ui.can_take { .None } else { g.looked_stranger(eye) }
+    g.ui.can_invite = g.looked.is_some()
     let hammered: Option<amon.protocol.BuildPiece> = .None
     if g.fire.item == amon.protocol.ItemId.HAMMER && looked_piece(mut g.scene.world, eye, amon.game.BUILD_RANGE, mut g.scratch) is .Some(piece) {
         if amon.game.piece_def(piece.piece).group != .World { hammered = .Some(piece) }
@@ -802,6 +828,7 @@ pub fn Game.frame(mut g: Game, time: f64, now: f64) -> f64 {
         e.set_gait(g.body.phase, s.vx * yaw.cos() - s.vz * yaw.sin(), s.vy, g.calm)
         e.set_fuse_lights(g.lights)
     }
+    g.follow_team(dt)
     g.hear_falls()
     g.last_yaw = yaw
     g.last_pitch = pitch
@@ -833,7 +860,7 @@ pub fn Game.draw_remotes(mut g: Game, now: f64, dt: f64) {
                 g.sounds.play(Sound.STEP, .Some(amon.protocol.Vec3 { x: pose.x, y: pose.y, z: pose.z }), volume)
             }
         }
-        for e in mut g.entities { e.set_player(id, g.remotes[i].name, pose) }
+        for e in mut g.entities { e.set_player(id, pose) }
         if pose.flags & amon.protocol.PlayerFlag.DEAD != 0 {
             let patch = ground_patch(mut g.scene.world, pose.x, pose.z)
             for e in mut g.entities { e.set_slope(id, patch) }
@@ -847,6 +874,8 @@ pub fn Game.expire(mut g: Game, now: f64) {
     g.ui.feed.retain { e => e.until > now }
     g.ui.hurt.retain { e => e.until > now }
     if g.ui.hit is .Some(hit) && hit.until <= now { g.ui.hit = .None }
+    g.ui.team.invites.retain { i => i.until > now }
+    g.ui.team.marks.retain { m => m.until == 0.0 || m.until > now }
     let old = if g.ui.notice is .Some(notice) { notice.until <= now } else { false }
     if old { g.ui.notice = .None }
     if g.ui.busy is .Some(busy) && busy.item != amon.protocol.ItemId.NONE && now >= g.busy_until { g.ui.busy = .None }

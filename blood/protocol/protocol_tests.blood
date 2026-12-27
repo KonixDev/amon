@@ -33,6 +33,11 @@ priv fn client_samples() -> Vec<ClientMessage> {
         .Learn(ItemId.EXPLOSIVE_CHARGE),
         .DropItem { slot: 29, count: 65535 },
         .RespawnAt(8),
+        .TeamInvite { player_id: 0, name: "Ñandú 🐧" },
+        .TeamAnswer { from: 9, accept: true },
+        .TeamOrder { order: TeamOrder.PROMOTE, player_id: 4294967295 },
+        .TeamChat("acá, en el faro"),
+        .TeamMark { kind: MarkKind.DANGER, id: 3, pos: POS },
     ]
 }
 
@@ -90,6 +95,12 @@ priv fn server_samples() -> Vec<ServerMessage> {
         .Blueprints([ItemId.SMG, ItemId.CODE_LOCK]),
         .Claim { state: ClaimState.OWN, upkeep_sec: 86400 },
         .Beds([Bed { piece_id: i.to_u32(), pos: POS, ready_in_ms: 120000 } for i in 0..MAX_BEDS]),
+        .Team {
+            leader: 4, mates: [TeamMate { id: i.to_u32(), name: "Ñandú 🐧" } for i in 0..MAX_TEAM],
+            invites: [TeamInvite { from: 7, name: "Ana", left_ms: 60000 }],
+        },
+        .TeamPlaces([MatePlace { id: i.to_u32(), flags: MATE_FLAGS_MASK, x: -2048.0, y: 12.34, z: 4095.99, yaw: 0.0 } for i in 0..MAX_TEAM]),
+        .TeamMarks([TeamMark { id: 5, owner: 1, kind: MarkKind.PLACE, x: 1.5, y: 0.0, z: -8.25, left_ms: 0 } for _ in 0..MAX_TEAM_MARKS]),
     ]
 }
 
@@ -119,9 +130,10 @@ priv fn patched(data: [u8], at: u64, with: [u8]) -> Vec<u8> {
 test "los ids son los del contrato" {
     let clients = client_samples()
     let servers = server_samples()
-    assert clients.len() == 24 && servers.len() == 27
-    for i in 0..24u64 { assert clients[i].id() == i + 1 && client_bytes(clients[i])[0] == i + 1 }
-    for i in 0..27u64 { assert server_bytes(servers[i])[0] == i + 64 }
+    assert clients.len() == 29 && servers.len() == 30
+    for i in 0..29u64 { assert clients[i].id() == i + 1 && client_bytes(clients[i])[0] == i + 1 }
+    // Del 91 al 97 son de otras fases.
+    for i in 0..30u64 { assert server_bytes(servers[i])[0] == (if i < 27 { i + 64 } else { i + 71 }) }
 }
 
 test "ida y vuelta de cada mensaje de cliente" {
@@ -209,7 +221,7 @@ test "40.000 búferes al azar, truncados o alterados: nunca frena" {
         let data: Vec<u8> = []
         if i % 2 == 0 {
             for _ in 0..below(mut r, 80) { data.push(below(mut r, 256).to_u8()) }
-            if data.len() > 0 { data[0] = (if below(mut r, 2) == 1 { 1 + below(mut r, 24) } else { 64 + below(mut r, 27) }).to_u8() }
+            if data.len() > 0 { data[0] = (if below(mut r, 2) == 1 { 1 + below(mut r, 29) } else { 64 + below(mut r, 37) }).to_u8() }
         } else {
             data = samples[below(mut r, samples.len())].clone()
             if below(mut r, 3) == 0 { data.truncate(below(mut r, data.len())) }
@@ -334,6 +346,23 @@ test "etapa 2: topes y enumerados desconocidos" {
     assert decode_server([90, 9, 0]).is_none()
 }
 
+test "equipo: topes y enumerados desconocidos" {
+    for order in [0u8, 4] { assert decode_client([27, order, 1, 0, 0, 0]).is_none() }
+    assert decode_client([26, 1, 0, 0, 0, 2]).is_none()
+    let mark = client_bytes(client_samples()[28])
+    for kind in [0u8, 5] { assert decode_client(patched(mark, 1, [kind])).is_none() }
+    let bad = std.bytes.Bytes.new()
+    bad.push_u32_le(std.f32.NAN.to_bits())
+    assert decode_client(patched(mark, 6, bad)).is_none()
+    let marks = server_bytes(.TeamMarks([TeamMark { id: 5, owner: 1, kind: MarkKind.LOOK, x: 1.0, y: 0.0, z: 1.0, left_ms: 9 }]))
+    assert decode_server(marks).is_some() && decode_server(patched(marks, 11, [MarkKind.REMOVE])).is_none()
+    let places = server_bytes(.TeamPlaces([MatePlace { id: 5, flags: 1, x: 1.0, y: 0.0, z: 1.0, yaw: 0.0 }]))
+    assert decode_server(places).is_some() && decode_server(patched(places, 7, [4])).is_none()
+    for id in [99u8, 100] { assert reject_for_free([id, 8, 0]) && reject_for_free([id, 255, 255]) }
+    assert reject_for_free([98, 1, 0, 0, 0, 9, 0]) && reject_for_free([98, 1, 0, 0, 0, 0, 0, 9, 0])
+    assert refuses_server(.TeamPlaces(Vec.filled(MAX_TEAM + 1, MatePlace { id: 5, flags: 1, x: 1.0, y: 0.0, z: 1.0, yaw: 0.0 })))
+}
+
 test "cada acción contesta con el id de su mensaje" {
     let ids: Vec<u8> = []
     for m in client_samples() { if !(m is .Hello { .. } | .Input { .. } | .Ping { .. }) { ids.push(m.id()) } }
@@ -341,7 +370,8 @@ test "cada acción contesta con el id de su mensaje" {
         ActionKind.FIRE, ActionKind.SWING, ActionKind.RELOAD, ActionKind.SELECT_SLOT, ActionKind.MOVE_ITEM, ActionKind.BUILD,
         ActionKind.INTERACT, ActionKind.CHAT, ActionKind.RESPAWN, ActionKind.USE_ITEM, ActionKind.CRAFT, ActionKind.CANCEL_CRAFT,
         ActionKind.UPGRADE, ActionKind.REPAIR, ActionKind.DEMOLISH, ActionKind.USE, ActionKind.CLOSE_CONTAINER, ActionKind.TRANSFER,
-        ActionKind.LEARN, ActionKind.DROP_ITEM, ActionKind.RESPAWN_AT,
+        ActionKind.LEARN, ActionKind.DROP_ITEM, ActionKind.RESPAWN_AT, ActionKind.TEAM_INVITE, ActionKind.TEAM_ANSWER, ActionKind.TEAM_ORDER,
+        ActionKind.TEAM_CHAT, ActionKind.TEAM_MARK,
     ]
 }
 

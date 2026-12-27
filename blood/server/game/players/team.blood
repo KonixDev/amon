@@ -1,0 +1,408 @@
+/// Equipos: invitar, entrar, salir, sacar, pasar el mando, hablar y marcar. Se guardan en la partida; las invitaciones y los
+/// «mirá ahí», no. Dónde está cada uno se le manda solo a su equipo, y se decide acá cada vez: nada de lo que sale depende
+/// de lo que diga un cliente.
+namespace amon.server
+
+/// Cuánto espera una invitación, y cuánto dura el «no» de quien la rechazó.
+pub const INVITE_MS: f64 = 60000.0
+/// Cuánto se ve un «mirá ahí».
+pub const PING_MS: f64 = 10000.0
+/// Si quien manda se va del servidor y no vuelve en este rato, el mando pasa: si no, nadie podría invitar ni sacar.
+pub const HEADLESS_MS: f64 = 300000.0
+/// Metros a los que se puede invitar a quien se mira. El cliente ofrece menos: acá se perdona lo que caminó mientras tanto.
+priv const INVITE_RANGE: f64 = 10.0
+/// Metros hasta donde se puede señalar.
+priv const PING_RANGE: f64 = 800.0
+/// Cada cuántos pasos se le manda a cada uno dónde están los demás: 5 veces por segundo.
+pub const PLACES_EVERY: u64 = 6
+
+@derive(Eq)
+pub struct SavedMate { pub id: u32, pub name: str, pub x: f64 = 0.0, pub y: f64 = 0.0, pub z: f64 = 0.0, pub yaw: f64 = 0.0, pub dead: bool = false }
+/// Una marca del mapa que ven todos los del equipo.
+@derive(Copy, Eq)
+pub struct SavedMark { pub id: u32, pub owner: u32, pub x: f64, pub z: f64 }
+/// `mates` va en el orden en que entraron; lugar y vida valen para los desconectados.
+@derive(Eq)
+pub struct SavedTeam { pub id: u32, pub leader: u32, pub mates: Vec<SavedMate> = [], pub marks: Vec<SavedMark> = [] }
+
+@derive(Copy)
+pub struct TeamPing { pub id: u32, pub owner: u32, pub kind: u8, pub at: amon.protocol.Vec3, pub until: f64 }
+/// `headless_since`: desde cuándo hay gente conectada y quien manda no está.
+pub struct Team { pub saved: SavedTeam, pub pings: Vec<TeamPing> = [], pub headless_since: Option<f64> = .None }
+
+/// `declined`: dijo que no y todavía no se lo puede volver a invitar.
+@derive(Copy, Eq)
+pub struct Invite { pub from: u32, pub to: u32, pub until: f64, pub declined: bool = false }
+
+// ───────────────────────────── quién es quién ─────────────────────────────
+
+/// Lugar de su equipo en `g.teams`.
+priv fn team_at(g: Core, player: u32) -> Option<u64> {
+    let .Some(id) = g.team_of.get_cloned(player) else { return .None }
+    g.teams.at(id)
+}
+
+pub fn same_team(g: Core, a: u32, b: u32) -> bool {
+    if a == b { return false }
+    let .Some(team) = g.team_of.get_cloned(a) else { return false }
+    g.team_of.get_cloned(b) == .Some(team)
+}
+
+priv fn mate_at(team: SavedTeam, player: u32) -> Option<u64> { team.mates.find_index({ m => m.id == player }) }
+priv fn is_online(g: Core, player: u32) -> bool { if g.players.at(player) is .Some(i) { g.players.rows[i].conn != 0 } else { false } }
+priv fn name_of(g: Core, player: u32) -> str { if g.players.at(player) is .Some(i) { g.players.rows[i].name.clone() } else { "" } }
+
+/// Le avisa a cada uno que cambió algo del equipo.
+priv fn notify_team(mut g: Core, t: u64, bits: u8) { for k in 0..g.teams.rows[t].saved.mates.len() { let id = g.teams.rows[t].saved.mates[k].id; g.notify(id, bits) } }
+
+/// Aviso del sistema, solo a los del equipo.
+priv fn say_team(mut g: Core, t: u64, text: str) { send_team(mut g, t, "", text) }
+priv fn send_team(mut g: Core, t: u64, from: str, text: str) {
+    g.conns.clear()
+    for m in g.teams.rows[t].saved.mates { if g.players.at(m.id) is .Some(i) && g.players.rows[i].conn != 0 { g.conns.push(g.players.rows[i].conn) } }
+    g.out.send_many(g.conns, .ChatMsg { from: from.clone(), text: js_slice(text, amon.protocol.MAX_CHAT), kind: amon.protocol.ChatKind.TEAM })
+}
+priv fn tell(mut g: Core, player: u32, text: str) { g.send(player, .ChatMsg { from: "", text: js_slice(text, amon.protocol.MAX_CHAT), kind: amon.protocol.ChatKind.TEAM }) }
+
+// ───────────────────────────── invitar y contestar ─────────────────────────────
+
+/// Saca las que cumplan `gone` y les avisa a quienes las tenían a la vista. Los «no» siguen hasta que vencen: ni volver a entrar
+/// ni cambiar de equipo sirve para insistir antes.
+priv fn drop_invites(mut g: Core, gone: Invite -> bool) {
+    let i = g.invites.len()
+    while i > 0 {
+        i -= 1
+        let v = g.invites[i]
+        if v.declined || !gone(v) { continue }
+        let _ = g.invites.try_remove(i)
+        g.notify(v.to, Notice.TEAM)
+    }
+}
+
+/// `target` 0 = por nombre, a cualquiera que esté conectado.
+pub fn team_invite(mut g: Core, player: u32, target: u32, name: str) -> u8 {
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    let to = target
+    if to == 0 {
+        let wanted = clean_text(name).lower()
+        for p in g.players.rows { if p.conn != 0 && p.name.lower() == wanted { to = p.id } }
+    }
+    if to == 0 || !is_online(g, to) { return amon.protocol.ActionCode.TEAM_NOBODY }
+    if to == player { return amon.protocol.ActionCode.INVALID }
+    let .Some(k) = g.players.at(to) else { return amon.protocol.ActionCode.TEAM_NOBODY }
+    if target != 0 {
+        let a = g.players.rows[i].state
+        let b = g.players.rows[k].state
+        if !within(a.x, a.z, b.x, b.z, INVITE_RANGE) || (a.y - b.y).abs() > INVITE_RANGE { return amon.protocol.ActionCode.TOO_FAR }
+    }
+    if same_team(g, player, to) { return amon.protocol.ActionCode.TEAM_MATE }
+    if team_at(g, player) is .Some(t) {
+        if g.teams.rows[t].saved.leader != player { return amon.protocol.ActionCode.TEAM_LEADER_ONLY }
+        if g.teams.rows[t].saved.mates.len() >= amon.protocol.MAX_TEAM { return amon.protocol.ActionCode.TEAM_FULL }
+    }
+    if g.team_of.contains(to) { return amon.protocol.ActionCode.TEAM_TAKEN }
+    let now = g.time
+    if g.invites.find_index({ v => v.from == player && v.to == to && v.until > now }) is .Some(r) {
+        if g.invites[r].declined { return amon.protocol.ActionCode.TEAM_DECLINED }
+        // La misma de nuevo: sigue siendo una sola, con el reloj desde cero.
+        g.invites[r].until = now + INVITE_MS
+        g.notify(to, Notice.TEAM)
+        return amon.protocol.ActionCode.OK
+    }
+    let waiting: u64 = 0
+    for v in g.invites { if v.to == to && !v.declined && v.until > now { waiting += 1 } }
+    if waiting >= amon.protocol.MAX_INVITES { return amon.protocol.ActionCode.QUEUE_FULL }
+    g.invites.push(Invite { from: player, to, until: now + INVITE_MS })
+    g.notify(to, Notice.TEAM)
+    amon.protocol.ActionCode.OK
+}
+
+pub fn team_answer(mut g: Core, player: u32, from: u32, accept_it: bool) -> u8 {
+    let now = g.time
+    let .Some(at) = g.invites.find_index({ v => v.from == from && v.to == player && !v.declined && v.until > now }) else { return amon.protocol.ActionCode.TEAM_NO_INVITE }
+    if !accept_it {
+        g.invites[at].declined = true
+        g.invites[at].until = now + INVITE_MS
+        g.notify(player, Notice.TEAM)
+        tell(mut g, from, Texts.team_declined(name_of(g, player)))
+        return amon.protocol.ActionCode.OK
+    }
+    if g.team_of.contains(player) { return amon.protocol.ActionCode.TEAM_TAKEN }
+    if !is_online(g, from) { return amon.protocol.ActionCode.TEAM_NO_INVITE }
+    if team_at(g, from) is .Some(t) {
+        if g.teams.rows[t].saved.leader != from { return amon.protocol.ActionCode.TEAM_NO_INVITE }
+        if g.teams.rows[t].saved.mates.len() >= amon.protocol.MAX_TEAM { return amon.protocol.ActionCode.TEAM_FULL }
+        g.teams.rows[t].saved.mates.push(SavedMate { id: player, name: name_of(g, player) })
+        let id = g.teams.rows[t].saved.id
+        g.team_of.insert(player, id)
+    } else {
+        let id = g.new_id()
+        let mates: Vec<SavedMate> = [SavedMate { id: from, name: name_of(g, from) }, SavedMate { id: player, name: name_of(g, player) }]
+        g.teams.put(id, Team { saved: SavedTeam { id, leader: from, mates: move mates } })
+        g.team_of.insert(from, id)
+        g.team_of.insert(player, id)
+    }
+    // Ya tiene equipo: las demás que lo esperaban no sirven, y las que mandó él, tampoco. Quien invitó también dejó de estar suelto.
+    drop_invites(mut g, { v => v.to == player || v.from == player || v.to == from })
+    let .Some(t) = team_at(g, player) else { return amon.protocol.ActionCode.INVALID }
+    g.dirty_teams.change(g.teams.rows[t].saved.id)
+    remember_mates(mut g, t)
+    notify_team(mut g, t, Notice.TEAM)
+    g.notify(player, Notice.MARKS)
+    say_team(mut g, t, Texts.team_joined(name_of(g, player)))
+    amon.protocol.ActionCode.OK
+}
+
+// ───────────────────────────── salir, sacar, pasar el mando ─────────────────────────────
+
+/// Con uno solo no hay equipo.
+priv fn dissolve(mut g: Core, t: u64) {
+    let id = g.teams.rows[t].saved.id
+    let left: Vec<u32> = []
+    for m in g.teams.rows[t].saved.mates { left.push(m.id) }
+    say_team(mut g, t, Texts.TEAM_OVER)
+    for m in left {
+        let _ = g.team_of.remove(m)
+        g.notify(m, Notice.TEAM | Notice.MARKS)
+        drop_invites(mut g, { v => v.from == m })
+    }
+    let _ = g.teams.remove(id)
+    g.dirty_teams.remove(id)
+}
+
+/// Lo saca de su equipo, esté o no conectado. Si era quien mandaba, sigue el más viejo de los conectados.
+pub fn leave_team(mut g: Core, player: u32) {
+    let .Some(t) = team_at(g, player) else { return }
+    let .Some(k) = mate_at(g.teams.rows[t].saved, player) else { return }
+    let name = g.teams.rows[t].saved.mates[k].name.clone()
+    let _ = g.teams.rows[t].saved.mates.try_remove(k)
+    let _ = g.team_of.remove(player)
+    g.teams.rows[t].pings.retain { p => p.owner != player }
+    g.notify(player, Notice.TEAM | Notice.MARKS)
+    // Lo que había invitado era a este equipo.
+    drop_invites(mut g, { v => v.from == player })
+    g.dirty_teams.change(g.teams.rows[t].saved.id)
+    say_team(mut g, t, Texts.team_left(name))
+    if g.teams.rows[t].saved.mates.len() < 2 {
+        dissolve(mut g, t)
+        return
+    }
+    if g.teams.rows[t].saved.leader == player {
+        let next = heir_of(g, t) ?? g.teams.rows[t].saved.mates[0].id
+        lead(mut g, t, next)
+    }
+    notify_team(mut g, t, Notice.TEAM | Notice.MARKS)
+}
+
+/// El que entró primero de los conectados.
+priv fn heir_of(g: Core, t: u64) -> Option<u32> {
+    for m in g.teams.rows[t].saved.mates { if is_online(g, m.id) { return .Some(m.id) } }
+    .None
+}
+
+priv fn lead(mut g: Core, t: u64, player: u32) {
+    g.teams.rows[t].saved.leader = player
+    g.dirty_teams.change(g.teams.rows[t].saved.id)
+    if mate_at(g.teams.rows[t].saved, player) is .Some(k) {
+        let text = Texts.team_leader(g.teams.rows[t].saved.mates[k].name)
+        say_team(mut g, t, text)
+    }
+}
+
+pub fn team_order(mut g: Core, player: u32, order: u8, who: u32) -> u8 {
+    let .Some(t) = team_at(g, player) else { return amon.protocol.ActionCode.INVALID }
+    if order == amon.protocol.TeamOrder.LEAVE {
+        leave_team(mut g, player)
+        tell(mut g, player, Texts.TEAM_YOU_LEFT)
+        return amon.protocol.ActionCode.OK
+    }
+    if g.teams.rows[t].saved.leader != player { return amon.protocol.ActionCode.TEAM_LEADER_ONLY }
+    if who == player || mate_at(g.teams.rows[t].saved, who).is_none() { return amon.protocol.ActionCode.INVALID }
+    if order == amon.protocol.TeamOrder.KICK {
+        leave_team(mut g, who)
+        tell(mut g, who, Texts.TEAM_KICKED)
+        return amon.protocol.ActionCode.OK
+    }
+    if order != amon.protocol.TeamOrder.PROMOTE || !is_online(g, who) { return amon.protocol.ActionCode.INVALID }
+    lead(mut g, t, who)
+    drop_invites(mut g, { v => v.from == player })
+    notify_team(mut g, t, Notice.TEAM)
+    amon.protocol.ActionCode.OK
+}
+
+// ───────────────────────────── hablar y marcar ─────────────────────────────
+
+pub fn team_chat(mut g: Core, player: u32, raw: str) -> u8 {
+    let text = clean_text(raw)
+    let .Some(t) = team_at(g, player) else { return amon.protocol.ActionCode.INVALID }
+    if text == "" { return amon.protocol.ActionCode.INVALID }
+    let name = name_of(g, player)
+    send_team(mut g, t, name, text)
+    amon.protocol.ActionCode.OK
+}
+
+pub fn team_mark(mut g: Core, player: u32, kind: u8, id: u32, pos: amon.protocol.Vec3) -> u8 {
+    let .Some(t) = team_at(g, player) else { return amon.protocol.ActionCode.INVALID }
+    if kind == amon.protocol.MarkKind.REMOVE {
+        let .Some(k) = g.teams.rows[t].saved.marks.find_index({ m => m.id == id }) else { return amon.protocol.ActionCode.INVALID }
+        let _ = g.teams.rows[t].saved.marks.try_remove(k)
+        g.dirty_teams.change(g.teams.rows[t].saved.id)
+        notify_team(mut g, t, Notice.MARKS)
+        return amon.protocol.ActionCode.OK
+    }
+    let half = g.terrain.half
+    if !(pos.x.abs() <= half && pos.z.abs() <= half && pos.y.abs() <= 2000.0) { return amon.protocol.ActionCode.INVALID }
+    if kind == amon.protocol.MarkKind.PLACE {
+        if g.teams.rows[t].saved.marks.len() >= amon.protocol.MAX_TEAM_PLACES { return amon.protocol.ActionCode.NO_SPACE }
+        let mark = SavedMark { id: g.new_id(), owner: player, x: pos.x, z: pos.z }
+        g.teams.rows[t].saved.marks.push(mark)
+        g.dirty_teams.change(g.teams.rows[t].saved.id)
+        notify_team(mut g, t, Notice.MARKS)
+        return amon.protocol.ActionCode.OK
+    }
+    if kind != amon.protocol.MarkKind.LOOK && kind != amon.protocol.MarkKind.DANGER { return amon.protocol.ActionCode.INVALID }
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    let s = g.players.rows[i].state
+    if !within(s.x, s.z, pos.x, pos.z, PING_RANGE) { return amon.protocol.ActionCode.TOO_FAR }
+    // Una por persona: la nueva pisa a la anterior. Así el doble clic la convierte en peligro.
+    g.teams.rows[t].pings.retain { p => p.owner != player }
+    let ping = TeamPing { id: g.new_id(), owner: player, kind, at: pos, until: g.time + PING_MS }
+    g.teams.rows[t].pings.push(ping)
+    notify_team(mut g, t, Notice.MARKS)
+    amon.protocol.ActionCode.OK
+}
+
+// ───────────────────────────── entrar y salir de la partida ─────────────────────────────
+
+/// Al volver a la partida, antes de avisarle a nadie: puede haber entrado con otro nombre.
+pub fn return_to_team(mut g: Core, player: u32) {
+    let .Some(t) = team_at(g, player) else { return }
+    let name = name_of(g, player)
+    g.notify(player, Notice.TEAM | Notice.MARKS)
+    let .Some(k) = mate_at(g.teams.rows[t].saved, player) else { return }
+    if g.teams.rows[t].saved.mates[k].name == name { return }
+    g.teams.rows[t].saved.mates[k].name = name
+    g.dirty_teams.change(g.teams.rows[t].saved.id)
+    notify_team(mut g, t, Notice.TEAM)
+}
+
+/// Se corta la conexión: queda anotado dónde estaba. Va mientras el jugador sigue en el mundo.
+pub fn part_from_team(mut g: Core, player: u32) {
+    drop_invites(mut g, { v => v.from == player || v.to == player })
+    if team_at(g, player) is .Some(t) {
+        remember_mates(mut g, t)
+        g.dirty_teams.change(g.teams.rows[t].saved.id)
+    }
+}
+
+/// Copia al equipo dónde están los que están.
+priv fn remember_mates(mut g: Core, t: u64) {
+    for m in mut g.teams.rows[t].saved.mates {
+        let .Some(i) = g.players.at(m.id) else { continue }
+        let s = g.players.rows[i].state
+        m.x = s.x
+        m.y = s.y
+        m.z = s.z
+        m.yaw = g.players.rows[i].yaw
+        m.dead = g.players.rows[i].dead
+    }
+}
+
+/// Una vez por segundo.
+pub fn expire_team_things(mut g: Core) {
+    let now = g.time
+    drop_invites(mut g, { v => v.until <= now })
+    g.invites.retain { v => v.until > now }
+    for t in 0..g.teams.len() {
+        g.teams.rows[t].pings.retain { p => p.until > now }
+        let heir = if is_online(g, g.teams.rows[t].saved.leader) { Option<u32>.None } else { heir_of(g, t) }
+        let .Some(next) = heir else {
+            g.teams.rows[t].headless_since = .None
+            continue
+        }
+        let since = g.teams.rows[t].headless_since ?? now
+        g.teams.rows[t].headless_since = .Some(since)
+        if now - since < HEADLESS_MS { continue }
+        lead(mut g, t, next)
+        notify_team(mut g, t, Notice.TEAM)
+    }
+}
+
+// ───────────────────────────── lo que se manda ─────────────────────────────
+
+/// Lo que falta, para mandar. Nunca 0, que quiere decir «no vence».
+priv fn left_of(ms: f64, most: f64) -> u32 { std.f64.min(std.f64.max(ms.ceil(), 1.0), most).to_u32() }
+
+pub fn team_message(g: Core, player: u32) -> amon.protocol.ServerMessage {
+    let mates: Vec<amon.protocol.TeamMate> = []
+    let leader: u32 = 0
+    if team_at(g, player) is .Some(t) {
+        leader = g.teams.rows[t].saved.leader
+        for m in g.teams.rows[t].saved.mates { mates.push(amon.protocol.TeamMate { id: m.id, name: m.name.clone() }) }
+    }
+    let invites: Vec<amon.protocol.TeamInvite> = []
+    for v in g.invites {
+        if v.to != player || v.declined || v.until <= g.time || invites.len() >= amon.protocol.MAX_INVITES { continue }
+        invites.push(amon.protocol.TeamInvite { from: v.from, name: name_of(g, v.from), left_ms: left_of(v.until - g.time, INVITE_MS) })
+    }
+    .Team { leader, mates: move mates, invites: move invites }
+}
+
+pub fn team_marks_message(g: Core, player: u32) -> amon.protocol.ServerMessage {
+    let marks: Vec<amon.protocol.TeamMark> = []
+    if team_at(g, player) is .Some(t) {
+        for m in g.teams.rows[t].saved.marks { marks.push(amon.protocol.TeamMark { id: m.id, owner: m.owner, kind: amon.protocol.MarkKind.PLACE, x: m.x, y: 0.0, z: m.z, left_ms: 0 }) }
+        for p in g.teams.rows[t].pings {
+            if p.until <= g.time { continue }
+            marks.push(amon.protocol.TeamMark { id: p.id, owner: p.owner, kind: p.kind, x: p.at.x, y: p.at.y, z: p.at.z, left_ms: left_of(p.until - g.time, PING_MS) })
+        }
+    }
+    .TeamMarks { marks: move marks }
+}
+
+/// Dónde están los demás del equipo de `player`. A quien no tiene equipo no se le manda nada.
+pub fn send_places(mut g: Core, conn: u32, player: u32) {
+    let .Some(t) = team_at(g, player) else { return }
+    let places: Vec<amon.protocol.MatePlace> = []
+    for m in g.teams.rows[t].saved.mates {
+        if m.id == player { continue }
+        let place = amon.protocol.MatePlace { id: m.id, flags: if m.dead { amon.protocol.MateFlag.DEAD } else { 0 }, x: m.x, y: m.y, z: m.z, yaw: m.yaw }
+        if g.players.at(m.id) is .Some(i) && g.players.rows[i].conn != 0 {
+            let s = g.players.rows[i].state
+            let flags = amon.protocol.MateFlag.ONLINE | (if g.players.rows[i].dead { amon.protocol.MateFlag.DEAD } else { 0 })
+            place = amon.protocol.MatePlace { id: m.id, flags, x: s.x, y: s.y, z: s.z, yaw: g.players.rows[i].yaw }
+        }
+        places.push(place)
+    }
+    g.out.send(conn, .TeamPlaces { places })
+}
+
+// ───────────────────────────── guardado ─────────────────────────────
+
+/// Un equipo de la partida guardada. El archivo lo puede tocar cualquiera: lo que no cierra se arregla o se pierde.
+pub fn restore_team(mut g: Core, move saved: SavedTeam) {
+    let mates: Vec<SavedMate> = []
+    for m in saved.mates { if mates.len() < amon.protocol.MAX_TEAM && !g.team_of.contains(m.id) && mates.find_index({ o => o.id == m.id }).is_none() { mates.push(m.clone()) } }
+    if mates.len() < 2 || g.teams.at(saved.id).is_some() {
+        g.dirty_teams.remove(saved.id)
+        return
+    }
+    for m in mates { g.team_of.insert(m.id, saved.id) }
+    let leader = if mates.find_index({ m => m.id == saved.leader }).is_some() { saved.leader } else { mates[0].id }
+    let marks: Vec<SavedMark> = []
+    for m in saved.marks { if marks.len() < amon.protocol.MAX_TEAM_PLACES && m.x.abs() <= g.terrain.half && m.z.abs() <= g.terrain.half { marks.push(m) } }
+    g.teams.put(saved.id, Team { saved: SavedTeam { id: saved.id, leader, mates: move mates, marks: move marks } })
+}
+
+/// Los que cambiaron y los que tienen a alguien adentro, que se mueve.
+pub fn teams_to_save(mut g: Core) -> Vec<SavedTeam> {
+    let out: Vec<SavedTeam> = []
+    for t in 0..g.teams.len() {
+        remember_mates(mut g, t)
+        let id = g.teams.ids[t]
+        let busy = g.dirty_teams.changed.contains(id)
+        for m in g.teams.rows[t].saved.mates { if g.players.at(m.id).is_some() { busy = true } }
+        if busy { out.push(g.teams.rows[t].saved.clone()) }
+    }
+    out
+}

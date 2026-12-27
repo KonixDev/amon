@@ -19,13 +19,23 @@ blood/scripts/blood.sh test           # pruebas
 
 ## El mapa
 
-La G abre `ui/map.blood`. Los píxeles los pinta el Worker (`world/map_paint.blood`) con `generate_tile` y `forest_at`, y **el color del suelo sale de un solo lugar**, `map_color`: un material o un bioma nuevo se agrega ahí. `world/map_sheet.blood` decide qué trozos se piden: el mundo entero después de entrar, de a uno y detrás de todo lo demás; el detalle, al acercar. Nunca muestra a otros jugadores.
+La G abre `ui/map.blood`. Los píxeles los pinta el Worker (`world/map_paint.blood`) con `generate_tile` y `forest_at`, y **el color del suelo sale de un solo lugar**, `map_color`: un material o un bioma nuevo se agrega ahí. `world/map_sheet.blood` decide qué trozos se piden: el mundo entero después de entrar, de a uno y detrás de todo lo demás; el detalle, al acercar. De la gente muestra solo al equipo.
 
 ```sh
 AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/mapa.ts /tmp/amon-mapa 7:4096
 ```
 
 Lo recorre en Chrome (abrir caminando, acercar, marcar, morir, volver a entrar), mide y deja capturas.
+
+## El equipo
+
+Reglas en `server/game/players/team.blood`, lo que se ve en `ui/team.blood`. La U abre el panel, la Y habla solo con el equipo, el clic del medio señala (dos seguidos: peligro) y Shift + clic derecho en el mapa marca para todos. Contratos: `CONTRATOS.md`, «Equipo».
+
+```sh
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/equipo.ts /tmp/amon-equipo
+```
+
+Dos Chrome en equipo y uno afuera, del que se mira cada mensaje que le llega. Reinicia el servidor y deja capturas.
 
 ## Pruebas con navegador contra Blood
 

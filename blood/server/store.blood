@@ -13,6 +13,7 @@ pub struct Saved {
     pub pieces: Vec<SavedPiece> = []
     pub bags: Vec<SavedBag> = []
     pub resources: Vec<SavedResource> = []
+    pub teams: Vec<SavedTeam> = []
     /// Identidades expulsadas.
     pub bans: Vec<str> = []
 }
@@ -55,6 +56,10 @@ const MIGRATIONS: [str; 2] = [
     """,
 ]
 
+/// Los equipos (etapa 3) van aparte y sin subir `user_version`: nadie que no los conozca los necesita, y el `Store` de
+/// TypeScript, con el que las pruebas preparan partidas, no abre una versión más nueva que la suya.
+const TEAMS_TABLE: str = "CREATE TABLE IF NOT EXISTS teams (id INTEGER PRIMARY KEY, leader INTEGER NOT NULL, mates TEXT NOT NULL, marks TEXT NOT NULL)"
+
 // ───────────────────────────── abrir y cerrar ─────────────────────────────
 
 /// `dir` es la carpeta de la partida; si no existe, se crea.
@@ -65,6 +70,7 @@ pub fn Store.open(dir: str, seed: u32, size: u32) -> Store needs { std.sys.Fs, s
     errdefer bsqlite.Database.close(move db)
     try {
         migrate(mut db)?
+        let _ = db.exec(TEAMS_TABLE)?
         check_params(mut db, seed, size)?
     } catch {
         StartError { message, exit_code } => fail StartError { message, exit_code }
@@ -299,6 +305,75 @@ pub fn unpack_extra(text: str) -> PieceExtra fails { StoreError } {
     }
 }
 
+// ───────────────────────────── equipos ─────────────────────────────
+
+/// `[[id,"nombre",x,y,z,rumbo,muerto],…]`.
+pub fn pack_mates(mates: Vec<SavedMate>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for m in mates {
+        w.begin_array()
+        w.u64(m.id.to_u64())
+        w.str(m.name)
+        for v in [m.x, m.y, m.z, m.yaw] { w.f64(v) }
+        w.u64(if m.dead { 1 } else { 0 })
+        w.end_array()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// `[[id,quién,x,z],…]`.
+pub fn pack_marks(marks: Vec<SavedMark>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for m in marks {
+        w.begin_array()
+        w.u64(m.id.to_u64())
+        w.u64(m.owner.to_u64())
+        w.f64(m.x)
+        w.f64(m.z)
+        w.end_array()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// El número de una lista; fuera de rango o ausente, 0. Lo que sale tiene que poder viajar.
+priv fn number_at(row: std.json.Value, i: u64, limit: f64) -> f64 {
+    let .Some(v) = row.at_view(i) else { return 0.0 }
+    let n = v.as_f64() ?? 0.0
+    if n.abs() <= limit { n } else { 0.0 }
+}
+priv fn id_at(row: std.json.Value, i: u64) -> u32 { std.f64.max(number_at(row, i, 4294967295.0), 0.0).to_u32() }
+
+pub fn unpack_mates(text: str) -> Vec<SavedMate> fails { StoreError } {
+    let rows = try { std.json.Value.parse(text)? } catch { e => fail bad_json(e) }
+    let out: Vec<SavedMate> = []
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { break }
+        let id = id_at(row, 0)
+        if id == 0 { continue }
+        let name = if row.at_view(1) is .Some(v) { v.as_str() ?? "" } else { "" }
+        out.push(SavedMate {
+            id, name: js_slice(name, amon.protocol.MAX_NAME), x: number_at(row, 2, 9000.0), y: number_at(row, 3, 9000.0), z: number_at(row, 4, 9000.0),
+            yaw: number_at(row, 5, 1000000.0), dead: number_at(row, 6, 1.0) != 0.0,
+        })
+    }
+    out
+}
+
+pub fn unpack_marks(text: str) -> Vec<SavedMark> fails { StoreError } {
+    let rows = try { std.json.Value.parse(text)? } catch { e => fail bad_json(e) }
+    let out: Vec<SavedMark> = []
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { break }
+        let id = id_at(row, 0)
+        if id != 0 { out.push(SavedMark { id, owner: id_at(row, 1), x: number_at(row, 2, 9000.0), z: number_at(row, 3, 9000.0) }) }
+    }
+    out
+}
+
 // ───────────────────────────── leer ─────────────────────────────
 
 /// Todo lo guardado.
@@ -356,6 +431,13 @@ priv fn load_all(mut db: bsqlite.Database) -> Saved needs { std.sys.Fs } fails {
             resource_id: clamp_int(int_at(r, i, 0), 0xffffffff).to_u32(), kind, x: real_at(r, i, 2), z: real_at(r, i, 3),
             remaining: clamp_int(int_at(r, i, 4), 0xffffffff).to_u32(), respawn_at: real_at(r, i, 5),
         })
+    }
+    r = db.query("SELECT id, leader, mates, marks FROM teams")?
+    for i in 0..r.len() {
+        // Un equipo que no se entiende se pierde; la partida, no.
+        let mates = unpack_mates(text_at(r, i, 2)) ?? { continue }
+        let marks = unpack_marks(text_at(r, i, 3)) ?? []
+        out.teams.push(SavedTeam { id: clamp_int(int_at(r, i, 0), 0xffffffff).to_u32(), leader: clamp_int(int_at(r, i, 1), 0xffffffff).to_u32(), mates, marks })
     }
     r = db.query("SELECT identity FROM bans")?
     for i in 0..r.len() { out.bans.push(text_at(r, i, 0)) }
@@ -420,6 +502,12 @@ priv fn save_all(mut db: bsqlite.Database, c: Changes) needs { std.sys.Fs } fail
             .Int(r.resource_id.to_i64()), .Int(r.kind.to_i64()), .Real(r.x), .Real(r.z), .Int(r.remaining.to_i64()), .Real(r.respawn_at),
         ])?
     }
+    for t in c.teams {
+        let _ = db.exec_params("INSERT OR REPLACE INTO teams VALUES (?, ?, ?, ?)", [
+            .Int(t.id.to_i64()), .Int(t.leader.to_i64()), bsqlite.OwnedVal.text(pack_mates(t.mates)), bsqlite.OwnedVal.text(pack_marks(t.marks)),
+        ])?
+    }
+    for id in c.removed_teams { let _ = db.exec_params("DELETE FROM teams WHERE id = ?", [.Int(id.to_i64())])? }
     for id in c.removed_pieces { let _ = db.exec_params("DELETE FROM pieces WHERE id = ?", [.Int(id.to_i64())])? }
     for id in c.removed_bags { let _ = db.exec_params("DELETE FROM bags WHERE id = ?", [.Int(id.to_i64())])? }
     for id in c.removed_resources { let _ = db.exec_params("DELETE FROM resources WHERE id = ?", [.Int(id.to_i64())])? }

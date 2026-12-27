@@ -29,6 +29,7 @@ El de `client/src/game/state.ts`, campo por campo, más lo que las vistas le ped
 | `yaw` | hacia dónde se mira: gira la brújula |
 | `at` | dónde está parado; al morir la interfaz guarda ese lugar para medir a las bolsas |
 | `map` | tamaño del mundo, lugares y, con el mapa abierto, las láminas listas (`client/map.blood`) |
+| `team`, `chat_team`, `can_invite` | el equipo, si el chat abierto es solo para él y si se está mirando a alguien a quien invitar (`client/game/team.blood`) |
 
 `DeathInfo.own` es `self`. `inventory` tiene siempre 30 casillas. Las `key` de avisos, golpes y renglones no se repiten y van de 1 a 2²⁸. Los vencidos (`until`) los saca el cliente, salvo los del chat.
 
@@ -46,6 +47,8 @@ El de `client/src/game/state.ts`, campo por campo, más lo que las vistas le ped
 | `SendCode`, `AskCode`, `SetPiece`, `Respawn`, `RespawnAt` | como los métodos de `GameSession` con ese nombre |
 | `Use { piece_id, action }` | mensaje `Use` sin código (`Stash.use`) |
 | `SetOption { id, value }`, `BindKey { which, code }`, `ResetOptions { tab }` | cambia `u.view.options`, lo aplica (`client/options.blood`) y guarda `Options.to_text()` en `OPTIONS_KEY` |
+| `ChatTo { team }` | el chat abierto pasa a ser para todos o para el equipo |
+| `TeamChat`, `TeamInvite`, `TeamAnswer`, `TeamOrder`, `TeamPlace`, `TeamUnplace` | el mensaje de equipo que corresponde |
 | `SaveNotes` | guarda `u.view.notes.to_text()` en `MARKS_KEY` + servidor, semilla y tamaño |
 | `Move`, `Transfer`, `Drop`, `Craft`, `CancelCraft`, `Learn`, `Upgrade`, `Repair`, `Demolish`, `Chat` | el mensaje de ese nombre. Ya vienen revisados |
 
@@ -58,7 +61,7 @@ Para `__amon.test.transfer`: `plan_transfer(s, pedido)`. También sirven al clie
 `map.blood`. El tamaño de la ventana (`u.view.page_width` y `page_height`) lo escribe el cliente al cambiar. `Ui.map_window` dice qué se está mirando; el cliente pide con eso las láminas y las deja en `UiState.map`. Las marcas y la última muerte (`MapNotes`) son de la persona: están en `u.view.notes`.
 
 ## `amon_query`
-Lo que pide `web/puente/pruebas.ts`, con los argumentos como lista JSON. Contestan: `stats`, `net`, `marks`, `player`, `map` (qué se mira, cuánto está pintado y lo anotado), `state`, `props [radio]`. Órdenes, sin respuesta: `press [botones, ms]`, `click`, `release` y `look`, `select`, `reload`, `interact`, `piece`, `move`, `craft`, `cancelCraft`, `learn`, `open`, `toggle`, `upgrade`, `repair`, `demolish`, `authorize`, `lock`, `unlock`, `transfer`, `place`, `drop`, `chat`, `respawn`, con los argumentos de `docs/CONTRATOS.md` §8.
+Lo que pide `web/puente/pruebas.ts`, con los argumentos como lista JSON. Contestan: `stats`, `net`, `marks`, `player`, `map` (qué se mira, cuánto está pintado y lo anotado), `team` (compañeros, invitaciones, señales y lo que cae en pantalla), `state`, `props [radio]`. Órdenes, sin respuesta: `press [botones, ms]`, `click`, `release` y `look`, `select`, `reload`, `interact`, `piece`, `move`, `craft`, `cancelCraft`, `learn`, `open`, `toggle`, `upgrade`, `repair`, `demolish`, `authorize`, `lock`, `unlock`, `transfer`, `place`, `drop`, `chat`, `respawn`, con los argumentos de `docs/CONTRATOS.md` §8.
 
 ## Vistas nuevas
 Todo pasa por `Dom` (`dom.blood`). Lo que aparece y desaparece al lado de otro elemento de la misma etiqueta lleva `open_key`. Etiquetas y atributos salen de listas cerradas, repetidas en `web/puente/dom.ts`.

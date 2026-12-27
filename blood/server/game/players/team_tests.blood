@@ -1,0 +1,389 @@
+/// Equipos: quién entra, quién manda, qué se guarda y que nadie de afuera reciba dónde está nadie.
+namespace amon.server
+
+priv fn tt_invite(mut h: Gt, c: u32, name: str) -> u8 {
+    gt_clear(mut h, c)
+    gt_say(mut h, c, .TeamInvite { player_id: 0, name: name.clone() })
+    gt_ticks(mut h, 1)
+    tt_code(h, c)
+}
+priv fn tt_answer(mut h: Gt, c: u32, from: u32, yes: bool) -> u8 {
+    gt_clear(mut h, c)
+    let id = gt_id(h, from)
+    gt_say(mut h, c, .TeamAnswer { from: id, accept: yes })
+    gt_ticks(mut h, 1)
+    tt_code(h, c)
+}
+priv fn tt_order(mut h: Gt, c: u32, order: u8, who: u32) -> u8 {
+    gt_clear(mut h, c)
+    gt_say(mut h, c, .TeamOrder { order, player_id: who })
+    gt_ticks(mut h, 1)
+    tt_code(h, c)
+}
+priv fn tt_mark(mut h: Gt, c: u32, kind: u8, id: u32, x: f64, z: f64) -> u8 {
+    gt_clear(mut h, c)
+    gt_say(mut h, c, .TeamMark { kind, id, pos: amon.protocol.Vec3 { x, y: 5.0, z } })
+    gt_ticks(mut h, 1)
+    tt_code(h, c)
+}
+/// Lo último que se le contestó. 255 = nada.
+priv fn tt_code(h: Gt, c: u32) -> u8 {
+    let codes = gt_codes(h, c)
+    if codes.is_empty() { 255 } else { codes[codes.len() - 1] }
+}
+/// Los nombres del equipo como los vio por última vez, con `*` en quien manda. `?` = no llegó ninguno.
+priv fn tt_team(h: Gt, c: u32) -> str {
+    let out = "?"
+    for m in h.clients[c - 1].inbox {
+        if m is .Team { leader, mates, .. } {
+            let names: Vec<str> = []
+            for one in mates { names.push(if one.id == leader { "${one.name}*" } else { one.name.clone() }) }
+            out = std.text.join(names, " ")
+        }
+    }
+    out
+}
+priv fn tt_invites(h: Gt, c: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in h.clients[c - 1].inbox {
+        if m is .Team { invites, .. } {
+            out.clear()
+            for one in invites { out.push(one.name.clone()) }
+        }
+    }
+    out
+}
+priv fn tt_places(h: Gt, c: u32) -> Vec<amon.protocol.MatePlace> {
+    let out: Vec<amon.protocol.MatePlace> = []
+    for m in h.clients[c - 1].inbox { if m is .TeamPlaces { places } { out = places.clone() } }
+    out
+}
+priv fn tt_marks(h: Gt, c: u32) -> Vec<amon.protocol.TeamMark> {
+    let out: Vec<amon.protocol.TeamMark> = []
+    for m in h.clients[c - 1].inbox { if m is .TeamMarks { marks } { out = marks.clone() } }
+    out
+}
+/// Cuántos mensajes de equipo de cualquier clase recibió.
+priv fn tt_heard(h: Gt, c: u32) -> u64 {
+    gt_count(h, c, { m => m is .Team { .. } | .TeamPlaces { .. } | .TeamMarks { .. } | .ChatMsg { kind: 3, .. } })
+}
+priv fn tt_said(h: Gt, c: u32, text: str) -> u64 { gt_count(h, c, { m => m is .ChatMsg { text: got, kind: 3, .. } && got == text }) }
+
+/// Ana y Beto en un equipo; Caro, al lado, afuera.
+priv fn tt_three() -> Gt {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 3.0, 0.0)
+    let _ = gt_join(mut h, "Caro", 3, 0.0, 3.0)
+    assert tt_invite(mut h, a, "beto") == GT_OK
+    assert tt_answer(mut h, b, a, true) == GT_OK
+    gt_ticks(mut h, 1)
+    h
+}
+
+test "equipo: invitar por nombre, aceptar y quién manda" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 3.0, 0.0)
+    assert tt_invite(mut h, a, "Nadie") == amon.protocol.ActionCode.TEAM_NOBODY
+    assert tt_invite(mut h, a, "ana") == GT_INVALID
+    assert tt_answer(mut h, b, a, true) == amon.protocol.ActionCode.TEAM_NO_INVITE
+    assert tt_invite(mut h, a, "  BETO ") == GT_OK
+    gt_ticks(mut h, 1)
+    assert tt_invites(h, b) == ["Ana"] && tt_team(h, b) == ""
+    gt_clear(mut h, a)
+    assert tt_answer(mut h, b, a, true) == GT_OK
+    gt_ticks(mut h, 1)
+    assert tt_team(h, a) == "Ana* Beto" && tt_team(h, b) == "Ana* Beto" && tt_invites(h, b) == []
+    assert tt_said(h, a, "Beto se sumó al equipo.") == 1
+    assert tt_invite(mut h, b, "Ana") == amon.protocol.ActionCode.TEAM_MATE
+}
+
+test "equipo: mirando a alguien, solo de cerca" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 30.0, 0.0)
+    let id = gt_id(h, b)
+    gt_say(mut h, a, .TeamInvite { player_id: id, name: "" })
+    gt_ticks(mut h, 1)
+    assert tt_code(h, a) == amon.protocol.ActionCode.TOO_FAR
+    gt_place(mut h, b, h.flat.x + 4.0, h.flat.z)
+    gt_say(mut h, a, .TeamInvite { player_id: id, name: "" })
+    gt_say(mut h, a, .TeamInvite { player_id: 987654, name: "Beto" })
+    gt_ticks(mut h, 1)
+    let codes = gt_codes(h, a)
+    assert codes[codes.len() - 2] == GT_OK && codes[codes.len() - 1] == amon.protocol.ActionCode.TEAM_NOBODY
+}
+
+test "equipo: invitar dos veces es una sola invitación, y el no se respeta un minuto" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 3.0, 0.0)
+    assert tt_invite(mut h, a, "Beto") == GT_OK
+    gt_run(mut h, 40000.0)
+    assert tt_invite(mut h, a, "Beto") == GT_OK
+    assert h.game.core.invites.len() == 1 && tt_invites(h, b) == ["Ana"]
+    // El reloj arrancó de nuevo.
+    gt_run(mut h, 40000.0)
+    assert h.game.core.invites.len() == 1
+    assert tt_answer(mut h, b, a, false) == GT_OK
+    assert tt_said(h, a, "Beto dijo que no.") == 1 && tt_invites(h, b) == []
+    assert tt_invite(mut h, a, "Beto") == amon.protocol.ActionCode.TEAM_DECLINED
+    assert tt_answer(mut h, b, a, true) == amon.protocol.ActionCode.TEAM_NO_INVITE
+    gt_run(mut h, 61000.0)
+    assert tt_invite(mut h, a, "Beto") == GT_OK
+    // Sin contestar, vence.
+    gt_run(mut h, 61500.0)
+    assert h.game.core.invites.is_empty() && tt_answer(mut h, b, a, true) == amon.protocol.ActionCode.TEAM_NO_INVITE
+}
+
+test "equipo: se cruzan las invitaciones y aceptar una deja sin efecto las demás" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 3.0, 0.0)
+    let c = gt_join(mut h, "Caro", 3, 0.0, 3.0)
+    assert tt_invite(mut h, a, "Beto") == GT_OK && tt_invite(mut h, b, "Ana") == GT_OK
+    assert tt_invite(mut h, c, "Beto") == GT_OK && tt_invite(mut h, b, "Caro") == GT_OK
+    assert tt_answer(mut h, b, a, true) == GT_OK
+    assert h.game.core.invites.is_empty()
+    assert tt_answer(mut h, a, b, true) == amon.protocol.ActionCode.TEAM_NO_INVITE
+    assert tt_answer(mut h, c, b, true) == amon.protocol.ActionCode.TEAM_NO_INVITE
+    assert h.game.core.teams.len() == 1 && h.game.core.team_of.len() == 2
+    // Con equipo no se entra a otro, y quien no manda no invita.
+    assert tt_invite(mut h, c, "Ana") == amon.protocol.ActionCode.TEAM_TAKEN
+    assert tt_invite(mut h, b, "Caro") == amon.protocol.ActionCode.TEAM_LEADER_ONLY
+}
+
+test "equipo: lleno con ocho" {
+    let h = gt_new()
+    let names = ["Uno", "Dos", "Tres", "Cuatro", "Cinco", "Seis", "Siete", "Ocho", "Nueve"]
+    let all: Vec<u32> = []
+    for i in 0u64..9 { all.push(gt_join(mut h, names[i], 10 + i.to_u8(), i.to_f64() * 2.0, 0.0)) }
+    // Las últimas dos invitaciones salen con siete adentro: entra una sola.
+    for i in 1u64..9 {
+        assert tt_invite(mut h, all[0], names[i]) == GT_OK
+        gt_run(mut h, 1100.0)
+        if i < 7 { assert tt_answer(mut h, all[i], all[0], true) == GT_OK }
+    }
+    assert tt_answer(mut h, all[8], all[0], true) == GT_OK
+    assert tt_answer(mut h, all[7], all[0], true) == amon.protocol.ActionCode.TEAM_FULL
+    let ten = gt_join(mut h, "Diez", 30, 0.0, 4.0)
+    assert tt_invite(mut h, all[0], "Diez") == amon.protocol.ActionCode.TEAM_FULL
+    assert h.game.core.teams.rows[0].saved.mates.len() == 8
+    // Se hace lugar y la que esperaba sirve.
+    let gone = gt_id(h, all[3])
+    assert tt_order(mut h, all[0], amon.protocol.TeamOrder.KICK, gone) == GT_OK
+    assert tt_answer(mut h, all[7], all[0], true) == GT_OK
+    assert h.game.core.teams.rows[0].saved.mates.len() == 8 && tt_heard(h, ten) == 0
+}
+
+test "equipo: el líder se va, saca y pasa el mando" {
+    let h = tt_three()
+    gt_run(mut h, 1100.0)
+    assert tt_invite(mut h, 1, "Caro") == GT_OK && tt_answer(mut h, 3, 1, true) == GT_OK
+    let caro = gt_id(h, 3)
+    assert tt_order(mut h, 2, amon.protocol.TeamOrder.KICK, caro) == amon.protocol.ActionCode.TEAM_LEADER_ONLY
+    assert tt_order(mut h, 1, amon.protocol.TeamOrder.KICK, 99999) == GT_INVALID
+    assert tt_order(mut h, 1, amon.protocol.TeamOrder.PROMOTE, caro) == GT_OK
+    gt_ticks(mut h, 1)
+    assert tt_team(h, 1) == "Ana Beto Caro*"
+    gt_run(mut h, 1000.0)
+    // Se va quien manda: sigue el que entró primero de los conectados.
+    h.game.core.players.rows[gt_row(h, 1)].name = "Ana"
+    h.game.handle(.Closed(1), h.now, mut h.out)
+    gt_deliver(mut h)
+    gt_clear(mut h, 2)
+    assert tt_order(mut h, 3, amon.protocol.TeamOrder.LEAVE, 0) == GT_OK
+    gt_ticks(mut h, 1)
+    assert tt_team(h, 2) == "Ana Beto*" && tt_team(h, 3) == "" && tt_said(h, 3, "Saliste del equipo.") == 1
+    assert tt_said(h, 2, "Caro ya no está en el equipo.") == 1 && tt_said(h, 2, "Beto manda en el equipo.") == 1
+    // Saca al desconectado: queda uno solo y se deshace.
+    let ana = h.game.core.teams.rows[0].saved.mates[0].id
+    assert tt_order(mut h, 2, amon.protocol.TeamOrder.KICK, ana) == GT_OK
+    gt_ticks(mut h, 1)
+    assert tt_team(h, 2) == "" && h.game.core.teams.len() == 0 && h.game.core.team_of.len() == 0
+    assert h.game.core.dirty_teams.removed.len() == 1
+}
+
+test "equipo: dónde están los demás le llega solo a los del equipo" {
+    let h = tt_three()
+    for c in 1u32..=3 { gt_clear(mut h, c) }
+    gt_run(mut h, 1000.0)
+    assert gt_count(h, 1, { m => m is .TeamPlaces { .. } }) == 5 && gt_count(h, 2, { m => m is .TeamPlaces { .. } }) == 5
+    let seen = tt_places(h, 1)
+    let b = gt_state(h, 2)
+    assert seen.len() == 1 && seen[0].id == gt_id(h, 2) && (seen[0].x - b.x).abs() < 0.01 && seen[0].flags == amon.protocol.MateFlag.ONLINE
+    // Caro está al lado y no recibió nada: ni al entrar ella, ni al armarse el equipo, ni marcas, ni charla.
+    assert tt_heard(h, 3) == 0
+    gt_say(mut h, 1, .TeamChat("en el faro"))
+    let _ = tt_mark(mut h, 2, amon.protocol.MarkKind.LOOK, 0, b.x + 20.0, b.z)
+    let _ = tt_mark(mut h, 2, amon.protocol.MarkKind.PLACE, 0, 100.0, 100.0)
+    gt_run(mut h, 500.0)
+    assert gt_count(h, 1, { m => m is .ChatMsg { from: "Ana", text: "en el faro", kind: 3 } }) == 1 && tt_marks(h, 1).len() == 2
+    assert tt_heard(h, 3) == 0
+    // Pedir cosas del equipo ajeno tampoco le da nada.
+    gt_say(mut h, 3, .TeamChat("hola"))
+    let shared = h.game.core.teams.rows[0].saved.marks[0].id
+    assert tt_mark(mut h, 3, amon.protocol.MarkKind.REMOVE, shared, 0.0, 0.0) == GT_INVALID
+    assert tt_mark(mut h, 3, amon.protocol.MarkKind.LOOK, 0, b.x, b.z) == GT_INVALID
+    let ana = gt_id(h, 1)
+    assert tt_order(mut h, 3, amon.protocol.TeamOrder.KICK, ana) == GT_INVALID
+    assert tt_heard(h, 3) == 0 && tt_marks(h, 1).len() == 2 && tt_said(h, 1, "hola") == 0
+    // Al que sacan se le vacía todo una vez, y no le llega nada más.
+    let beto = gt_id(h, 2)
+    assert tt_order(mut h, 1, amon.protocol.TeamOrder.KICK, beto) == GT_OK
+    gt_ticks(mut h, 1)
+    assert tt_team(h, 2) == "" && tt_marks(h, 2).is_empty()
+    gt_clear(mut h, 2)
+    gt_run(mut h, 1000.0)
+    assert tt_heard(h, 2) == 0
+}
+
+test "equipo: muerto y desconectado se distinguen" {
+    let h = tt_three()
+    let row = gt_row(h, 2)
+    h.game.core.players.rows[row].dead = true
+    gt_clear(mut h, 1)
+    gt_run(mut h, 300.0)
+    assert tt_places(h, 1)[0].flags == amon.protocol.MateFlag.ONLINE | amon.protocol.MateFlag.DEAD
+    h.game.core.players.rows[row].dead = false
+    let at = gt_state(h, 2)
+    h.game.handle(.Closed(2), h.now, mut h.out)
+    gt_deliver(mut h)
+    gt_clear(mut h, 1)
+    gt_run(mut h, 300.0)
+    let left = tt_places(h, 1)
+    assert left.len() == 1 && left[0].flags == 0 && (left[0].x - at.x).abs() < 0.01 && (left[0].z - at.z).abs() < 0.01
+    // Vuelve con otro nombre: el equipo se entera.
+    let again = gt_hello(mut h, "Alberto", 2)
+    gt_run(mut h, 300.0)
+    assert tt_team(h, again) == "Ana* Alberto" && tt_team(h, 1) == "Ana* Alberto" && tt_places(h, 1)[0].flags == amon.protocol.MateFlag.ONLINE
+}
+
+test "equipo: marcas compartidas y mirá ahí" {
+    let h = tt_three()
+    let s = gt_state(h, 1)
+    for i in 0u32..8 {
+        assert tt_mark(mut h, 1, amon.protocol.MarkKind.PLACE, 0, i.to_f64() * 10.0, 0.0) == GT_OK
+        gt_run(mut h, 600.0)
+    }
+    assert tt_mark(mut h, 1, amon.protocol.MarkKind.PLACE, 0, 5.0, 5.0) == amon.protocol.ActionCode.NO_SPACE
+    // Cualquiera del equipo las saca.
+    let first = h.game.core.teams.rows[0].saved.marks[0].id
+    assert tt_mark(mut h, 2, amon.protocol.MarkKind.REMOVE, first, 0.0, 0.0) == GT_OK
+    assert tt_mark(mut h, 2, amon.protocol.MarkKind.REMOVE, first, 0.0, 0.0) == GT_INVALID
+    gt_run(mut h, 1500.0)
+    // El segundo clic pisa al primero.
+    assert tt_mark(mut h, 2, amon.protocol.MarkKind.LOOK, 0, s.x + 50.0, s.z) == GT_OK
+    assert tt_mark(mut h, 2, amon.protocol.MarkKind.DANGER, 0, s.x + 50.0, s.z) == GT_OK
+    gt_ticks(mut h, 1)
+    let marks = tt_marks(h, 1)
+    assert marks.len() == 8 && marks[7].kind == amon.protocol.MarkKind.DANGER && marks[7].owner == gt_id(h, 2) && marks[7].left_ms > 9000 && marks[7].left_ms <= 10000
+    assert tt_mark(mut h, 2, amon.protocol.MarkKind.LOOK, 0, s.x + 900.0, s.z) == amon.protocol.ActionCode.TOO_FAR
+    gt_run(mut h, 600.0)
+    assert tt_mark(mut h, 2, amon.protocol.MarkKind.PLACE, 0, 1500.0, 0.0) == GT_INVALID
+    gt_run(mut h, 11000.0)
+    assert h.game.core.teams.rows[0].pings.is_empty()
+    h.game.core.players.rows[gt_row(h, 2)].dead = true
+    assert tt_mark(mut h, 2, amon.protocol.MarkKind.LOOK, 0, s.x, s.z) == amon.protocol.ActionCode.DEAD
+}
+
+test "equipo: pegarle a un compañero avisa a quien le pegó, y a nadie más" {
+    let h = gt_duel(gt_config())
+    assert tt_invite(mut h, 1, "Beto") == GT_OK && tt_answer(mut h, 2, 1, true) == GT_OK
+    gt_clear(mut h, 1)
+    gt_clear(mut h, 2)
+    gt_shoot(mut h, 1, 2, 1.0)
+    gt_run(mut h, 300.0)
+    assert gt_hp(h, 2) < 100 && gt_count(h, 1, { m => m is .ActionResult { code: 47, .. } }) == 1 && gt_count(h, 2, { m => m is .ActionResult { code: 47, .. } }) == 0
+    assert tt_order(mut h, 2, amon.protocol.TeamOrder.LEAVE, 0) == GT_OK
+    gt_clear(mut h, 1)
+    gt_run(mut h, 600.0)
+    gt_shoot(mut h, 1, 2, 1.0)
+    gt_run(mut h, 300.0)
+    assert gt_count(h, 1, { m => m is .HitConfirm { .. } }) == 1 && gt_count(h, 1, { m => m is .ActionResult { code: 47, .. } }) == 0
+}
+
+test "equipo: quien manda se va y no vuelve" {
+    let h = tt_three()
+    let beto = gt_id(h, 2)
+    h.game.handle(.Closed(1), h.now, mut h.out)
+    gt_deliver(mut h)
+    gt_run(mut h, 200000.0)
+    assert h.game.core.teams.rows[0].saved.leader != beto
+    // Vuelve un rato: la cuenta empieza de nuevo.
+    let a = gt_hello(mut h, "Ana", 1)
+    gt_run(mut h, 1500.0)
+    assert tt_order(mut h, 2, amon.protocol.TeamOrder.PROMOTE, beto) == amon.protocol.ActionCode.TEAM_LEADER_ONLY
+    h.game.handle(.Closed(a), h.now, mut h.out)
+    gt_deliver(mut h)
+    gt_run(mut h, 200000.0)
+    assert h.game.core.teams.rows[0].saved.leader != beto
+    gt_run(mut h, 102000.0)
+    assert h.game.core.teams.rows[0].saved.leader == beto && tt_team(h, 2) == "Ana Beto*"
+    // A un desconectado no se le pasa el mando.
+    let ana = h.game.core.teams.rows[0].saved.mates[0].id
+    assert tt_order(mut h, 2, amon.protocol.TeamOrder.PROMOTE, ana) == GT_INVALID
+}
+
+test "equipo: volver a entrar no sirve para insistir, y la conexión nueva recibe todo" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 3.0, 0.0)
+    assert tt_invite(mut h, a, "Beto") == GT_OK && tt_answer(mut h, b, a, false) == GT_OK
+    let again = gt_hello(mut h, "Ana", 1)
+    gt_ticks(mut h, 1)
+    assert h.clients[a - 1].closed && tt_invite(mut h, again, "Beto") == amon.protocol.ActionCode.TEAM_DECLINED
+    gt_run(mut h, 61500.0)
+    assert h.game.core.invites.is_empty() && tt_invite(mut h, again, "Beto") == GT_OK && tt_answer(mut h, b, again, true) == GT_OK
+    // Beto entra desde otra ventana: la vieja se corta y la nueva sabe del equipo.
+    let other = gt_hello(mut h, "Beto", 2)
+    gt_run(mut h, 300.0)
+    assert h.clients[b - 1].closed && tt_team(h, other) == "Ana* Beto" && tt_places(h, other).len() == 1
+}
+
+test "equipo: queda en la partida guardada" {
+    let h = tt_three()
+    assert tt_mark(mut h, 1, amon.protocol.MarkKind.PLACE, 0, 64.0, -32.0) == GT_OK
+    h.game.handle(.Closed(2), h.now, mut h.out)
+    gt_deliver(mut h)
+    let c = h.game.changes()
+    assert c.teams.len() == 1 && c.removed_teams.is_empty()
+    let saved = Saved { world: .Some(c.world), players: c.players.clone(), teams: c.teams.clone() }
+    let again = gt_with(gt_config(), move saved)
+    let a = gt_hello(mut again, "Ana", 1)
+    gt_run(mut again, 300.0)
+    assert tt_team(again, a) == "Ana* Beto" && tt_marks(again, a).len() == 1 && tt_marks(again, a)[0].x == 64.0
+    let places = tt_places(again, a)
+    assert places.len() == 1 && places[0].flags == 0 && (places[0].x - h.flat.x - 3.0).abs() < 0.5
+    // Lo que se deshace deja de estar.
+    let b = gt_hello(mut again, "Beto", 2)
+    gt_run(mut again, 200.0)
+    again.game.saved(true, mut again.out)
+    assert tt_order(mut again, b, amon.protocol.TeamOrder.LEAVE, 0) == GT_OK
+    // El guardado falla: lo que se deshizo se vuelve a pedir.
+    let failed = again.game.changes()
+    again.game.saved(false, mut again.out)
+    let after = again.game.changes()
+    assert failed.removed_teams == after.removed_teams
+    assert after.teams.is_empty() && after.removed_teams == [c.teams[0].id]
+}
+
+priv fn tt_mate(id: u32) -> SavedMate { SavedMate { id, name: "X" } }
+
+test "equipo: una partida tocada a mano no rompe nada" {
+    let h = gt_with(gt_config(), Saved {
+        world: .Some(SavedWorld { next_id: 100, world_ms: 0.0, day_time: 0.5 })
+        teams: [
+            // Líder que no es del equipo, alguien repetido y una marca afuera del mundo.
+            SavedTeam { id: 50, leader: 9, mates: [tt_mate(1), tt_mate(1), tt_mate(2)], marks: [SavedMark { id: 60, owner: 1, x: 5000.0, z: 0.0 }] },
+            // El 2 ya está en el otro: queda uno solo.
+            SavedTeam { id: 51, leader: 2, mates: [tt_mate(2), tt_mate(3)] },
+            SavedTeam { id: 52, leader: 4, mates: [] },
+            SavedTeam { id: 53, leader: 20, mates: [tt_mate(n) for n in 20u32..40] },
+        ]
+    })
+    let g = h.game.core
+    assert g.teams.len() == 2 && g.teams.rows[0].saved.leader == 1 && g.teams.rows[0].saved.mates.len() == 2 && g.teams.rows[0].saved.marks.is_empty()
+    assert g.teams.rows[1].saved.mates.len() == 8 && g.team_of.len() == 10
+}
