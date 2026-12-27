@@ -1,6 +1,6 @@
 # Recursos gráficos
 
-`bun run --cwd tools/assets build` baja los originales, los procesa y escribe `assets/`. Con uno o más grupos rehace solo eso: `terrain`, `trees`, `rocks`, `weapons`, `props`, `arms`, `placeables`, `build`, `player`, `hands`, `icons`.
+`bun run --cwd tools/assets build` baja los originales, los procesa y escribe `assets/`. Con uno o más grupos rehace solo eso: `terrain`, `trees`, `rocks`, `weapons`, `props`, `arms`, `placeables`, `build`, `player`, `hands`, `animals`, `icons`.
 
 - **Blender 4.5** en `/Applications`, o su ruta en `BLENDER` (sirve el del .dmg sin instalar). Corre sin ventana, hasta tres a la vez.
 - Los originales quedan en una carpeta temporal (`AMON_ASSETS_CACHE` para elegirla), nunca en el repo.
@@ -15,6 +15,7 @@
 - `bun test` controla créditos, topes de triángulos, pesos y que `assets/manifest.json` coincida con el disco.
 - **Manos** (`hands`): la forma es la mano esculpida de Blender Studio (`hands_body.py`) y la piel, una foto de MakeHuman (`hands_skin.py`); la manga es tela simulada (`hands_sleeve.py`). `blender/hands.py` la viste, la pinta y le pone un clip quieto por agarre (`hands_grips.py`, `hands_rig.py`; el mango es el eje Y del origen). Hay cuatro versiones (`HAND_LOOKS` en `src/hands.ts`), cada una en su archivo: se eligen jugando, y `bun src/hands.ts vendas /tmp/vendas.glb` arma una suelta para mirarla. Qué agarre usa cada objeto y dónde va está en `blood/entities/hands.blood`; `blender/hands_view.py` lee esa tabla y los dibuja desde la cámara del juego.
 - **Piezas de construcción** (`build`): `blender/pieces.py` arma la geometría y `src/pieces-bake.ts` las texturas (`AMON_PIEZAS=texturas` o `=modelos` rehace solo una mitad). Para mirarlas con el Three.js del juego: `bun src/pieces-sheet.ts <carpeta> [nivel...]` (lámina y casita armada, de afuera y de adentro; `VISTAS=front,inside` y `LODS=0,1,2` eligen). `test/pieces.test.ts` controla medidas, huecos libres y que dos piezas vecinas no tengan caras encimadas.
+- **Animales** (`animals`): mallas de grab3d.com (CC0, hechas con IA y corregidas por su autor). `blender/animals.py` va en dos pasos: `malla` las envuelve en una piel cerrada, las reduce, hornea color y relieve y pinta cuánto pelo lleva cada vértice; `clips` arma los movimientos (`animals_clips.py`, con patas que se apoyan por IK en `animals_rig.py`; el paso y la carrera son los del original). El lobo gris y el oso polar vienen sin huesos: `animals_dress.py` los lleva al esqueleto del lobo blanco y del oso pardo con articulaciones marcadas a mano. `AMON_ANIMALES=wolf,bear` rehace solo esos y `AMON_ANIMALES_PASO=clips` no vuelve a hornear. Cada clip que camina imprime `PACE`, los m/s a los que no patina: van a mano a `ANIMAL_PACE`, en `blood/entities/animals.blood`.
 - Para mirar el resto: `blender/sheet.py` (cada modelo con LOD0 y su nivel más lejano) y `blender/poses.py` (clips del jugador), sobre los `.view.glb` de la carpeta temporal. Los objetos de la etapa 2, con Three.js: `bun src/review.ts salida.jpg 365 crossbow furnace@2…` (`@2` = LOD2); con `--icons` y 48, los íconos sobre el fondo de la barra.
 
 ## Lo que tiene que saber quien los dibuja
@@ -35,3 +36,4 @@
   - Los nodos `LOD1` y `LOD2` traen escala 0, para que quien dibuje la escena entera vea solo `LOD0`. Se usa su geometría, o se les pone escala 1.
   - Puerta: el origen es la bisagra. El nodo `lock` marca el lugar de la cerradura en la cara de afuera; adentro es el mismo punto con `z` cambiada de signo.
 - **Jugador**: `jump` termina en la pose del aire (dejarlo fijo en el último cuadro); `aim` es una pose; `death` va una sola vez; el resto se repite.
+- **Animales**: `COLOR_0` rojo = largo del pelo, de 0 a 1 (no es un tinte). Los clips se llaman igual en todos; `attack`, `hurt` y `death` van una vez y `death` queda tirado sobre el costado izquierdo. Solo gira cada hueso; `root` además se corre.

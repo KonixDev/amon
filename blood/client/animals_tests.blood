@@ -1,0 +1,87 @@
+/// Los animales del lado del cliente: entran, se mueven, suenan y salen sin mezclarse con los jugadores.
+namespace amon.client
+
+priv const WOLF_ID: u32 = 0x6000_0005
+
+priv fn wolf_at(time: u32, z: f64, flags: u8, act: u8) -> amon.protocol.ServerMessage {
+    .Snapshot { time, ack_seq: 0, me: amon.protocol.SelfState { pos: amon.protocol.Vec3 {}, vel: amon.protocol.Vec3 {}, flags: 1, hp: 80, hunger: 200, thirst: 200 }, players: [
+        amon.protocol.PlayerSnapshot { id: WOLF_ID, x: 0.0, y: 0.0, z, yaw: 0.0, pitch: 0.0, flags, item: act },
+    ] }
+}
+priv fn enter_wolf(mut g: Game) {
+    tell(mut g, .EntityEnter { id: WOLF_ID, kind: amon.protocol.EntityKind.ANIMAL, name: "", pos: amon.protocol.Vec3 { z: -9.0 }, vel: amon.protocol.Vec3 {}, item: amon.protocol.AnimalKind.WOLF }, 0.0)
+}
+
+test "animales: entra aparte de los jugadores, se mueve entre estados y sale" {
+    let g = playing_game()
+    enter_wolf(mut g)
+    assert g.beasts.len() == 1 && g.beasts[0].kind == amon.protocol.AnimalKind.WOLF && g.remotes.is_empty()
+    tell(mut g, wolf_at(5050, -9.0, 1, amon.protocol.AnimalAct.STALK), 50.0)
+    tell(mut g, wolf_at(5150, -8.0, 1, amon.protocol.AnimalAct.STALK), 150.0)
+    let _ = g.frame(200.0, 200.0)
+    assert g.beasts[0].seen && g.beasts[0].pose.z > -9.0 && g.beasts[0].pose.z < -8.0 && g.beasts[0].pose.item == amon.protocol.AnimalAct.STALK
+    let json = g.state_json(200.0)
+    assert json.contains("\"animals\":[{\"id\":1610612741,\"kind\":4,") && json.contains("\"players\":[]") && json.contains("\"dead\":false")
+    // Volver a entrar no lo duplica.
+    enter_wolf(mut g)
+    assert g.beasts.len() == 1
+    tell(mut g, .EntityLeave { id: WOLF_ID }, 210.0)
+    assert g.beasts.is_empty() && g.state_json(210.0).contains("\"animals\":[]")
+}
+
+test "animales: un tipo que no existe no entra, y un estado suelto de un animal desconocido no rompe nada" {
+    let g = playing_game()
+    g.beast_enter(WOLF_ID, 0)
+    g.beast_enter(WOLF_ID, 200)
+    assert g.beasts.is_empty()
+    for i in 0u32..700 { g.beast_enter(WOLF_ID + i, 1) }
+    assert g.beasts.len() == 512
+}
+
+test "animales: el aviso de juntar sale mirando al cuerpo y de cerca, no con uno vivo" {
+    let g = playing_game()
+    enter_wolf(mut g)
+    let dead = amon.protocol.PlayerFlag.DEAD | amon.protocol.PlayerFlag.GROUNDED
+    g.predictor.reset(0.0, 0.0, 0.0)
+    g.beasts[0].seen = true
+    g.beasts[0].pose = amon.entities.PlayerView { x: 0.0, y: 0.0, z: -2.0, yaw: 0.0, pitch: 0.0, flags: 1, item: 0 }
+    assert !g.body_near()
+    g.beasts[0].pose.flags = dead
+    assert g.body_near()
+    g.controls.look(std.f64.PI, 0.0)
+    assert !g.body_near()
+    g.controls.look(0.0, 0.0)
+    g.beasts[0].pose.z = -5.0
+    assert !g.body_near()
+}
+
+test "animales: el aullido se oye de lejos y el gruñido no; uno que mata sale con nombre" {
+    let g = playing_game()
+    let far = amon.protocol.Vec3 { z: -400.0 }
+    tell(mut g, .AnimalCall { id: WOLF_ID, call: amon.protocol.AnimalCall.GROWL, pos: far }, 10.0)
+    assert g.sounds.queue.is_empty()
+    tell(mut g, .AnimalCall { id: WOLF_ID, call: amon.protocol.AnimalCall.HOWL, pos: far }, 10.0)
+    assert g.sounds.queue.len() == 1 && g.sounds.queue[0].sound == Sound.HOWL && g.sounds.queue[0].volume > 0.05
+    tell(mut g, .Death { killer_id: 0, killer_name: "un lobo", item: 0, distance: 1.0 }, 20.0)
+    assert (if g.ui.death is .Some(d) { d.killer.clone() } else { "" }) == "un lobo"
+}
+
+test "voces: cada una suena, sin pasarse de volumen, sin corriente continua y terminando en silencio" {
+    let random = amon.game.Random { state: 9 }
+    for sound in Sound.HOWL..=Sound.BLEAT {
+        let v = render_sound(sound, mut random)
+        let top: f64 = 0.0
+        let sum: f64 = 0.0
+        let power: f64 = 0.0
+        for s in v {
+            let x = s.to_f64()
+            assert x.is_finite()
+            top = top.max(x.abs())
+            sum += x
+            power += x * x
+        }
+        assert top > 0.9 && top <= 1.0
+        assert (sum / v.len().to_f64()).abs() < 0.01 && power / v.len().to_f64() > 0.001
+        assert v[v.len() - 1].to_f64().abs() < 0.001
+    }
+}

@@ -1,4 +1,4 @@
-import { RENDERED_ICONS, iconModel, SHEET_A_NAMES, SHEET_B_NAMES } from './icons.ts'
+import { BLOOD_ICONS, RENDERED_ICONS, iconModel, SHEET_A_NAMES, SHEET_B_NAMES } from './icons.ts'
 import { itemSources } from './items.ts'
 import { MODELS } from './limits.ts'
 import { SITE_TEXTURES } from './site-textures.ts'
@@ -17,6 +17,16 @@ export interface Credit {
 const CC0 = 'CC0 1.0'
 const ph = (...ids: string[]): string => ids.map((id) => `https://polyhaven.com/a/${id}`).join(' · ')
 const acg = (...ids: string[]): string => ids.map((id) => `https://ambientcg.com/view?id=${id}`).join(' · ')
+/** Animal, página de origen (la segunda, por el esqueleto y los clips) y lo que se le cambió además de lo de todos. */
+const ANIMAL_SOURCES = [
+  ['stag', 'red-deer-stag', ''],
+  ['doe', 'red-deer-stag', 'sin astas, con el cuello más fino y más chica; '],
+  ['boar', 'wild-boar', ''],
+  ['wolf', 'wolf arctic-wolf', 'enderezado y llevado al esqueleto del lobo blanco; '],
+  ['white_wolf', 'arctic-wolf', ''],
+  ['bear', 'grizzly-bear', ''],
+  ['polar_bear', 'polar-bear grizzly-bear', 'enderezado y llevado al esqueleto del oso pardo; '],
+] as const
 const OWN = 'Generado por código en este repo (tools/assets)'
 
 /** Autores según la API de Poly Haven (25/12/2026). */
@@ -209,6 +219,13 @@ export const CREDITS: readonly Credit[] = [
     license: 'MIT (cuerpo) · CC0 1.0 (lo demás)',
     changes: 'Cuerpo llevado al esqueleto de los clips, ropa recoloreada con desgaste y barro; gorro, cuello, mochila y manta hechos por código; 10 clips elegidos y renombrados; tres niveles, WebP y Meshopt',
   },
+  ...ANIMAL_SOURCES.map(([name, page, changes]): Credit => ({
+    pattern: `models/animals/${name}.glb`,
+    origin: page.split(' ').map((slug) => `https://grab3d.com/models/animals/${slug}/`).join(' · '),
+    author: 'Grab3D (Alexander Popov)',
+    license: CC0,
+    changes: `Original hecho con IA (Meshy) y corregido en Blender por su autor. Acá: ${changes}reducido a tres niveles con color y relieve horneados, a escala real, largo del pelo pintado y ${name.endsWith('wolf') ? 13 : 11} clips (paso y carrera del original, los demás por código); WebP y Meshopt`,
+  })),
   {
     pattern: 'models/player/rocketbox-MIT.txt',
     origin: 'https://github.com/microsoft/Microsoft-Rocketbox/blob/master/LICENSE.md',
@@ -244,6 +261,9 @@ export const CREDITS: readonly Credit[] = [
   scanned('icons/cloth.webp', ['hessian_230'], `${DRAWN}. Tela doblada hecha por código con la textura de la bolsa`),
   scanned('icons/pistol.webp', ['service_pistol'], DRAWN),
   ...RENDERED_ICONS.filter((name) => !OLD_ICONS.includes(name)).map((name) => scanned(`icons/${name}.webp`, itemSources(iconModel(name)), DRAWN)),
+  ...BLOOD_ICONS.map((name): Credit => ({
+    pattern: `icons/${name}.webp`, origin: OWN, author: 'AMON', license: CC0, changes: 'Modelado, pintado y dibujado por código en Blender (tools/assets/blender/animal_icons.py), 128 px, WebP',
+  })),
   { pattern: 'manifest.json', origin: OWN, author: 'AMON', license: CC0, changes: 'Índice generado' },
   { pattern: 'CREDITOS.md', origin: OWN, author: 'AMON', license: CC0, changes: 'Tabla generada' },
 ]

@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { ItemId } from '@amon/shared/protocol'
 import sharp from 'sharp'
 import { CREDITS, creditsMarkdown, matches } from '../src/credits.ts'
-import { ICON_SIZE, MAX_ICONS_BYTES, RENDERED_ICONS, SHEET_NAMES } from '../src/icons.ts'
+import { BLOOD_ICONS, ICON_SIZE, MAX_ICONS_BYTES, RENDERED_ICONS, SHEET_NAMES } from '../src/icons.ts'
 import { gltfIO } from '../src/glb.ts'
 import { isLook, looksOf } from '../src/items.ts'
 import { MAX_FILE_BYTES, MAX_TOTAL_BYTES, MODELS } from '../src/limits.ts'
@@ -69,7 +69,7 @@ describe('terreno', () => {
 
 test('íconos: están todos, cuadrados, con fondo transparente y livianos', async () => {
   let bytes = 0
-  for (const name of [...SHEET_NAMES, ...RENDERED_ICONS]) {
+  for (const name of [...SHEET_NAMES, ...RENDERED_ICONS, ...BLOOD_ICONS]) {
     const path = join(ASSETS_DIR, 'icons', `${name}.webp`)
     expect(await imageSize(path)).toEqual({ width: ICON_SIZE, height: ICON_SIZE })
     const { data } = await sharp(path).ensureAlpha().raw().toBuffer({ resolveWithObject: true })
@@ -79,7 +79,7 @@ test('íconos: están todos, cuadrados, con fondo transparente y livianos', asyn
     bytes += statSync(path).size
   }
   expect(bytes).toBeLessThanOrEqual(MAX_ICONS_BYTES)
-  expect(files.filter((path) => path.startsWith('icons/')).length).toBe(SHEET_NAMES.length + RENDERED_ICONS.length)
+  expect(files.filter((path) => path.startsWith('icons/')).length).toBe(SHEET_NAMES.length + RENDERED_ICONS.length + BLOOD_ICONS.length)
 })
 
 test('cada objeto del juego tiene su ícono', () => {
@@ -87,7 +87,7 @@ test('cada objeto del juego tiene su ícono', () => {
   // Los de Blood no están en el `ItemId` de TypeScript, que quedó congelado en 47.
   const blood = ['green_card', 'blue_card', 'red_card', 'fuse', 'assault_rifle', 'iodine'].map((name) => `icons/${name}.webp`)
   const icons = Object.keys(ItemId).filter((name) => name !== 'None').map((name) =>
-    `icons/${special[name] ?? name.replace(/(?<=[a-z])(?=[A-Z\d])/g, '_').toLowerCase()}.webp`).concat(blood)
+    `icons/${special[name] ?? name.replace(/(?<=[a-z])(?=[A-Z\d])/g, '_').toLowerCase()}.webp`).concat(blood, BLOOD_ICONS.map((name) => `icons/${name}.webp`))
   expect(files.filter((path) => path.startsWith('icons/'))).toEqual(icons.sort())
 })
 

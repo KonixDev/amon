@@ -1,4 +1,5 @@
 import { join } from 'node:path'
+import { buildAnimals } from './animals.ts'
 import { creditsMarkdown } from './credits.ts'
 import { buildProps, buildWeapons } from './gear.ts'
 import { buildHands } from './hands.ts'
@@ -23,6 +24,7 @@ const GROUPS: Readonly<Record<string, () => Promise<void>>> = {
   build: buildPieces,
   player: buildPlayer,
   hands: buildHands,
+  animals: buildAnimals,
   icons: buildIcons,
 }
 

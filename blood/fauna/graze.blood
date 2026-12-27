@@ -1,0 +1,358 @@
+/// Ciervos, jabalíes y osos.
+namespace amon.fauna
+
+/// Segundos sin percibir a nadie después de los que se deja de huir, aunque no se haya podido ir lejos.
+priv const FORGET_AFTER: f64 = 14.0
+
+/// A menos de esto un ciervo que sabe de alguien sale corriendo; más lejos, mira.
+priv const FLIGHT: f64 = 48.0
+/// Un jabalí avisa a esta distancia y embiste si se le acercan más.
+priv const BOAR_WARN: f64 = 15.0
+priv const BOAR_CHARGE: f64 = 16.0
+priv const BEAR_WARN: f64 = 20.0
+priv const BEAR_CHASE: f64 = 17.0
+/// Cuánto se aleja de su lugar persiguiendo, y cuánto si lo hirieron.
+priv const BEAR_ZONE: f64 = 45.0
+priv const BEAR_ZONE_HURT: f64 = 62.0
+
+/// Lo que necesita quien piensa, además de `Fauna`.
+@derive(Copy)
+priv struct Moment { now: f64, dt: f64, night: f64, twilight: bool }
+
+/// Golpe que cae en un rato: se resuelve en `land_blow`.
+priv fn swing_at(mut a: Animal, now: f64) {
+    if now < a.next_blow { return }
+    a.act = amon.protocol.AnimalAct.ATTACK
+    a.lands_at = now + 0.26
+    a.next_blow = now + stats_of(a.kind).pause
+}
+
+/// Metros del pecho a un punto.
+priv fn chest_to(a: Animal, x: f64, z: f64) -> f64 {
+    let ahead = stats_of(a.kind).body.chest.forward
+    let (sin, cos) = a.yaw.sin_cos()
+    flat(a.x - sin * ahead, a.z - cos * ahead, x, z)
+}
+priv fn in_reach(a: Animal, x: f64, z: f64) -> bool { chest_to(a, x, z) < stats_of(a.kind).reach && off_nose(a, x, z) < 0.9 }
+
+/// Está arriba de algo, adentro o bajo un techo: no se lo puede alcanzar.
+priv fn out_of_reach<W: amon.sim.CollisionWorld>(p: Person, mut w: W, mut work: Work) -> bool {
+    let ground = w.ground(p.x, p.z) ?? p.y
+    if p.y > ground + 1.3 { return true }
+    if w.water(p.x, p.z) is .Some(level) && level - ground > DEEP { return true }
+    gather(mut work, mut w, p.x, p.z, 0.4)
+    for s in work.solids { if s.radius == 0.0 && gap_to(s, p.x, p.z).d < 0.15 { return true } }
+    false
+}
+
+/// Sabe dónde está: lo percibió recién.
+priv fn fresh(a: Animal, now: f64) -> bool { a.aware && now - a.last_at < 2.5 }
+
+/// Corre alejándose de `from`, en zigzag. `wild` = cuánto se abre en cada quiebre.
+priv fn run_from(mut a: Animal, mut dice: Dice, now: f64, from_x: f64, from_z: f64, herd_x: f64, herd_z: f64, wild: f64) {
+    if now >= a.side_until {
+        a.side = -a.side
+        a.side_until = now + dice.range(0.7, 1.35)
+    }
+    let away = heading(a.x - from_x, a.z - from_z)
+    // Un poco hacia los suyos, si quedan para ese lado.
+    let toward = heading(herd_x - a.x, herd_z - a.z)
+    let pull = wrap(toward - away)
+    let bend = if flat(a.x, a.z, herd_x, herd_z) > 14.0 && pull.abs() < 1.6 { pull * 0.3 } else { 0.0 }
+    let (sin, cos) = (away + a.side * wild + bend).sin_cos()
+    go(mut a, a.x - sin * 14.0, a.z - cos * 14.0, stats_of(a.kind).run)
+    a.path.clear()
+    a.act = amon.protocol.AnimalAct.NONE
+}
+
+/// Vuelve a un punto al azar cerca de su lugar, o se queda comiendo, mirando o echado.
+priv fn idle_about(mut a: Animal, mut dice: Dice, m: Moment, x: f64, z: f64, spread: f64, lazy: f64) {
+    if a.going && flat(a.x, a.z, a.goal_x, a.goal_z) < 1.0 { a.until = m.now }
+    if m.now < a.until { return }
+    let far = flat(a.x, a.z, x, z) > spread + 6.0
+    if far || dice.chance(0.4) {
+        let angle = dice.range(0.0, TAU)
+        let r = spread * dice.next().sqrt()
+        go(mut a, x + angle.cos() * r, z + angle.sin() * r, if far { stats_of(a.kind).trot } else { stats_of(a.kind).walk })
+        a.act = amon.protocol.AnimalAct.NONE
+        a.until = m.now + dice.range(4.0, 8.0)
+        return
+    }
+    stand(mut a)
+    if dice.chance(lazy) {
+        a.act = amon.protocol.AnimalAct.REST
+        a.until = m.now + dice.range(14.0, 28.0)
+    } else {
+        a.act = amon.protocol.AnimalAct.GRAZE
+        a.until = m.now + dice.range(5.0, 12.0)
+    }
+}
+
+/// Algo lo inquieta: se queda duro mirando para ahí.
+priv fn watch(mut a: Animal, now: f64) {
+    if a.mode != .Watch { become(mut a, .Watch, now, 3.0) }
+    stand_facing(mut a, a.last_x, a.last_z)
+    a.act = amon.protocol.AnimalAct.ALERT
+}
+
+priv fn call(mut a: Animal, now: f64, every: f64, sound: u8, mut out: Vec<Event>) {
+    if now < a.voice_at { return }
+    a.voice_at = now + every
+    out.push(.Call { animal: a.id, call: sound })
+}
+
+// ───────────────────────────── ciervos ─────────────────────────────
+
+/// `rank` = su orden entre los vivos del grupo.
+priv fn think_deer(mut a: Animal, mut h: Herd, mut dice: Dice, m: Moment, rank: u32, around: Surroundings, mut out: Vec<Event>) {
+    let now = m.now
+    let d = flat(a.x, a.z, a.last_x, a.last_z)
+    let scared = (a.aware && now - a.last_at < 3.0 && d < FLIGHT) || now - a.hurt_at < 1.0 || now - a.bang_at < 1.0
+    if scared {
+        if now - h.alarm_at > 3.0 {
+            h.alarm_from = now
+            out.push(.Call { animal: a.id, call: amon.protocol.AnimalCall.SNORT })
+        }
+        h.alarm_at = now
+        h.tx = a.last_x
+        h.tz = a.last_z
+    }
+    // El aviso de uno les llega a todos, no en el mismo instante.
+    let delay = 0.12 + ((a.id.wrapping_mul(2_654_435_761)) >> 24).to_f64() / 255.0 * 0.6
+    let warned = now - h.alarm_at < 4.0 && now - h.alarm_from >= delay && flat(a.x, a.z, h.x, h.z) < 60.0
+    if a.mode != .Flee && (scared || warned) {
+        become(mut a, .Flee, now, 5.0)
+        a.side = dice.sign()
+        a.side_until = now + dice.range(0.5, 1.2)
+    }
+    match a.mode {
+        .Flee => {
+            let own = now - a.last_at < 3.0
+            let x = if own { a.last_x } else { h.tx }
+            let z = if own { a.last_z } else { h.tz }
+            let near = flat(a.x, a.z, x, z)
+            if a.kind == amon.protocol.AnimalKind.STAG && a.room < 2.2 && a.focus != 0 && own && near < 3.0 {
+                // Acorralado, pelea.
+                stand_facing(mut a, x, z)
+                if in_reach(a, x, z) { swing_at(mut a, now) }
+                return
+            }
+            // Sin salida no hay cómo alejarse: si hace rato que nadie percibe nada, se terminó.
+            let forgotten = now - a.last_at > FORGET_AFTER && now - h.alarm_at > FORGET_AFTER
+            if now >= a.until && ((near > 90.0 && now - h.alarm_at > 3.0) || forgotten) {
+                become(mut a, .Watch, now, dice.range(4.0, 7.0))
+                stand_facing(mut a, x, z)
+                a.act = amon.protocol.AnimalAct.ALERT
+                h.home_x = h.x
+                h.home_z = h.z
+                return
+            }
+            run_from(mut a, mut dice, now, x, z, h.x, h.z, 0.62)
+        }
+        .Watch => {
+            if a.suspicion >= 0.35 {
+                stand_facing(mut a, a.last_x, a.last_z)
+                a.act = amon.protocol.AnimalAct.ALERT
+            } else if now >= a.until {
+                become(mut a, .Calm, now, 0.0)
+            }
+        }
+        _ => {
+            if a.suspicion >= 0.35 {
+                watch(mut a, now)
+                return
+            }
+            let look = h.alive > 0 && rank == h.sentry
+            if look && a.act != amon.protocol.AnimalAct.ALERT {
+                stand(mut a)
+                a.act = amon.protocol.AnimalAct.ALERT
+                a.face = .Some(wrap(a.yaw + dice.range(-1.4, 1.4)))
+                a.until = h.sentry_at
+            } else if !look && a.act == amon.protocol.AnimalAct.ALERT { a.until = now }
+            idle_about(mut a, mut dice, m, h.home_x, h.home_z, 3.0 + 2.0 * h.alive.to_f64(), if m.twilight { 0.0 } else { 0.18 })
+        }
+    }
+}
+
+// ───────────────────────────── jabalíes ─────────────────────────────
+
+priv fn think_boar<W: amon.sim.CollisionWorld>(mut a: Animal, mut h: Herd, mut dice: Dice, m: Moment, around: Surroundings, mut w: W, mut work: Work, mut out: Vec<Event>) {
+    let now = m.now
+    let st = stats_of(a.kind)
+    let d = flat(a.x, a.z, a.last_x, a.last_z)
+    let hurt = now - a.hurt_at < 1.0
+    let who = person_at(around.people, a.focus)
+    match a.mode {
+        .Threat => {
+            stand_facing(mut a, a.last_x, a.last_z)
+            a.act = amon.protocol.AnimalAct.THREAT
+            call(mut a, now, 1.1, amon.protocol.AnimalCall.GRUNT, mut out)
+            if hurt || (now >= a.until && d < BOAR_CHARGE && fresh(a, now)) {
+                let barred = if who is .Some(k) { out_of_reach(around.people[k], mut w, mut work) } else { true }
+                if !barred {
+                    charge(mut a, now, d)
+                    return
+                }
+            }
+            if now >= a.until + 1.0 { become(mut a, .Watch, now, 4.0) }
+        }
+        .Charge => {
+            a.act = amon.protocol.AnimalAct.NONE
+            if a.lands_at == 0.0 && who is .Some(k) && in_reach(a, around.people[k].x, around.people[k].z) {
+                swing_at(mut a, now)
+                if a.lands_at > 0.0 { a.lands_at = now }
+                a.next_blow = a.until
+            }
+            let stopped = now - a.since > 0.7 && a.speed < 2.0
+            let there = flat(a.x, a.z, a.goal_x, a.goal_z) < 1.2
+            if now >= a.until || stopped || there {
+                become(mut a, .Recover, now, dice.range(1.1, 1.8))
+            }
+        }
+        .Recover => {
+            a.act = amon.protocol.AnimalAct.NONE
+            stand_facing(mut a, a.last_x, a.last_z)
+            if now < a.until { return }
+            if a.charges >= 4 || a.hp < st.hp * 0.25 {
+                a.charges = 0
+                h.shy_until = now + 18.0
+                become(mut a, .Flee, now, 6.0)
+            } else if fresh(a, now) && d < 26.0 {
+                // Ya avisó: esta vez escarba un momento y va.
+                become(mut a, .Threat, now, 0.6)
+            } else { become(mut a, .Calm, now, 0.0) }
+        }
+        .Flee => {
+            if now >= a.until && (d > 30.0 || now - a.last_at > FORGET_AFTER) {
+                h.home_x = a.x
+                h.home_z = a.z
+                become(mut a, .Calm, now, 0.0)
+                return
+            }
+            run_from(mut a, mut dice, now, a.last_x, a.last_z, h.x, h.z, 0.25)
+        }
+        _ => {
+            if hurt && a.hp < st.hp * 0.25 {
+                become(mut a, .Flee, now, 6.0)
+                return
+            }
+            if hurt && who.is_some() && d < 45.0 {
+                become(mut a, .Threat, now, 0.35)
+                return
+            }
+            if fresh(a, now) && d < BOAR_WARN && now > h.shy_until && who.is_some() {
+                become(mut a, .Threat, now, dice.range(1.3, 1.9))
+                stand_facing(mut a, a.last_x, a.last_z)
+                a.act = amon.protocol.AnimalAct.THREAT
+                a.voice_at = 0.0
+                call(mut a, now, 1.1, amon.protocol.AnimalCall.GRUNT, mut out)
+                return
+            }
+            if a.suspicion >= 0.4 && now > h.shy_until {
+                watch(mut a, now)
+                // Un tiro cerca lo corre.
+                if now - a.bang_at < 1.0 && d > BOAR_WARN { become(mut a, .Flee, now, 5.0) }
+                return
+            }
+            if a.mode != .Calm { become(mut a, .Calm, now, 0.0) }
+            a.charges = 0
+            idle_about(mut a, mut dice, m, h.home_x, h.home_z, 7.0, 0.12)
+        }
+    }
+}
+
+/// En línea recta y pasando de largo.
+priv fn charge(mut a: Animal, now: f64, d: f64) {
+    let run = stats_of(a.kind).run
+    let far = d + 6.5
+    become(mut a, .Charge, now, far / run + 0.9)
+    let (sin, cos) = heading(a.last_x - a.x, a.last_z - a.z).sin_cos()
+    go(mut a, a.x - sin * far, a.z - cos * far, run)
+    a.straight = true
+    a.next_blow = 0.0
+    a.charges += 1
+    a.act = amon.protocol.AnimalAct.NONE
+}
+
+// ───────────────────────────── osos ─────────────────────────────
+
+priv fn think_bear<W: amon.sim.CollisionWorld>(mut a: Animal, mut h: Herd, mut dice: Dice, m: Moment, around: Surroundings, mut w: W, mut work: Work, mut out: Vec<Event>) {
+    let now = m.now
+    let st = stats_of(a.kind)
+    let d = flat(a.x, a.z, a.last_x, a.last_z)
+    let hurt = now - a.hurt_at < 1.0
+    let angry = now - a.hurt_at < 7.0
+    let who = person_at(around.people, a.focus)
+    let from_home = flat(a.x, a.z, h.home_x, h.home_z)
+    if a.hp < st.hp * 0.1 && a.mode != .Flee { become(mut a, .Flee, now, 12.0) }
+    match a.mode {
+        .Threat => {
+            stand_facing(mut a, a.last_x, a.last_z)
+            a.act = amon.protocol.AnimalAct.THREAT
+            if now < a.until && !(angry && now - a.since > 0.9) { return }
+            let barred = if who is .Some(k) { out_of_reach(around.people[k], mut w, mut work) } else { true }
+            if !barred && fresh(a, now) && (d < BEAR_CHASE || angry || now - a.bang_at < 4.0) {
+                become(mut a, .Chase, now, 11.0)
+            } else {
+                become(mut a, .Watch, now, dice.range(3.0, 5.0))
+            }
+        }
+        .Chase => {
+            a.act = if a.lands_at > 0.0 { amon.protocol.AnimalAct.ATTACK } else { amon.protocol.AnimalAct.NONE }
+            let zone = if angry { BEAR_ZONE_HURT } else { BEAR_ZONE }
+            if now >= a.until || from_home > zone || now - a.last_at > 3.0 || who.is_none() {
+                become(mut a, .Return, now, 25.0)
+                return
+            }
+            if a.jams >= 3 {
+                become(mut a, .Return, now, 25.0)
+                return
+            }
+            if who is .Some(k) && in_reach(a, around.people[k].x, around.people[k].z) { swing_at(mut a, now) }
+            if a.lands_at > 0.0 { stand_facing(mut a, a.last_x, a.last_z) } else { go(mut a, a.last_x, a.last_z, st.run) }
+        }
+        .Return => {
+            a.act = amon.protocol.AnimalAct.NONE
+            go(mut a, h.home_x, h.home_z, st.trot * 0.8)
+            if hurt || (fresh(a, now) && d < 6.0 && now - a.since > 3.0) {
+                if from_home < BEAR_ZONE_HURT { become(mut a, .Threat, now, 1.2) }
+            } else if from_home < 8.0 || now >= a.until {
+                if now >= a.until && from_home > 60.0 {
+                    h.home_x = a.x
+                    h.home_z = a.z
+                }
+                become(mut a, .Calm, now, 0.0)
+            }
+        }
+        .Flee => {
+            if now >= a.until {
+                become(mut a, .Return, now, 25.0)
+                return
+            }
+            run_from(mut a, mut dice, now, a.last_x, a.last_z, a.x, a.z, 0.15)
+        }
+        _ => {
+            let provoked = hurt || now - a.bang_at < 1.0
+            if who.is_some() && ((fresh(a, now) && d < BEAR_WARN && !(a.mode == .Watch && now < a.until)) || (provoked && d < 60.0)) {
+                become(mut a, .Threat, now, dice.range(1.9, 2.5))
+                stand_facing(mut a, a.last_x, a.last_z)
+                a.act = amon.protocol.AnimalAct.THREAT
+                a.voice_at = 0.0
+                call(mut a, now, 3.0, amon.protocol.AnimalCall.ROAR, mut out)
+                return
+            }
+            if a.mode == .Watch && now < a.until {
+                stand_facing(mut a, a.last_x, a.last_z)
+                a.act = amon.protocol.AnimalAct.ALERT
+                return
+            }
+            if a.suspicion >= 0.6 && d < 40.0 && now - a.last_at < 2.0 && a.mode != .Watch {
+                watch(mut a, now)
+                a.until = now + 0.7
+                return
+            }
+            if a.mode != .Calm { become(mut a, .Calm, now, 0.0) }
+            idle_about(mut a, mut dice, m, h.home_x, h.home_z, 18.0, 0.25)
+        }
+    }
+}

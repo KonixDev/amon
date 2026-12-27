@@ -1,0 +1,327 @@
+/// Los animales en el servidor: qué perciben, a quién se le muestran, qué daño hacen y qué deja su cuerpo.
+/// Cómo se comportan lo decide `amon.fauna`; acá no hay ninguna conducta.
+namespace amon.server
+
+/// Metros a los que se oye cada cosa, para `make_noise`.
+pub const NOISE_GUNSHOT: f64 = 150.0
+pub const NOISE_BOWSHOT: f64 = 15.0
+pub const NOISE_WORK: f64 = 35.0
+pub const NOISE_BUILD: f64 = 30.0
+pub const NOISE_BLAST: f64 = 250.0
+/// Ruidos que se guardan por paso: más que eso ya es un solo alboroto.
+priv const MAX_NOISES: u64 = 64
+/// Fuegos que se miran: los que tienen a alguien a menos de esto.
+priv const FLAME_RANGE: f64 = 200.0
+/// Fuegos que se tienen en cuenta: uno cada pocos metros alcanza, y una base llena de hornos no puede costar más.
+priv const MAX_FLAMES: u64 = 128
+priv const FLAME_APART: f64 = 3.0
+/// Cada cuántos pasos se vuelve a mirar qué fuegos hay.
+priv const FLAMES_EVERY: u32 = 15
+/// Lejos de lo construido y de los edificios de los sitios.
+priv const WILD_CLEAR: f64 = 25.0
+priv const SITE_CLEAR: f64 = 20.0
+/// Agua que ya no es un charco.
+priv const WET: f64 = 0.15
+/// Un cuerpo tirado se toca desde un poco más lejos que el arma, y mirando hacia ahí (menos de 45°).
+priv const BODY_REACH: f64 = 0.9
+priv const BODY_COS: f64 = 0.7
+/// Cuántos pone de una vez la orden de administrador.
+pub const MAX_CALLED: u64 = 60
+
+impl amon.fauna.Land for Terrain {
+    /// Todavía hay un solo bioma. Cuando el mundo tenga cuatro (fase B) se enchufa acá, y en ningún otro lado.
+    fn biome(_w: Terrain, _x: f64, _z: f64) -> u8 { 0 }
+    fn forest(w: Terrain, x: f64, z: f64) -> f64 { amon.worldgen.forest_at(w.world, x, z, w.ground_at(x, z) ?? amon.worldgen.height_at(w.world, x, z)) }
+    fn wild(w: Terrain, x: f64, z: f64) -> bool {
+        let edge = w.half - SITE_CLEAR
+        if x.abs() > edge || z.abs() > edge { return false }
+        let ground = w.ground_at(x, z) ?? amon.worldgen.height_at(w.world, x, z)
+        if amon.worldgen.water_level_at(w.world, x, z) is .Some(level) && level > ground + WET { return false }
+        for i in 0..w.sites.placed.len() {
+            let s: view amon.sites.Placed = w.sites.placed[i]
+            if within(s.x, s.z, x, z, s.radius + SITE_CLEAR) { return false }
+        }
+        let near: Vec<u32> = []
+        w.built_grid.near(x, z, WILD_CLEAR, mut near)
+        near.is_empty()
+    }
+}
+
+/// Un ruido de este paso, para quien tenga oídos. `by` 0 = nadie en particular.
+pub fn make_noise(mut g: Core, x: f64, z: f64, radius: f64, by: u32) {
+    if g.around.noises.len() < MAX_NOISES { g.around.noises.push(amon.fauna.Noise { x, z, radius, by }) }
+}
+
+/// El viento cambia despacio, igual para todos.
+priv fn blow(mut around: amon.fauna.Surroundings, world_ms: f64) {
+    let minutes = world_ms / 60000.0
+    around.wind_yaw = (minutes * 0.21 + (minutes * 0.13).sin() * 1.7).rem_euclid(std.f64.TAU)
+    around.wind = 0.45 + 0.35 * (minutes * 0.31).sin()
+}
+
+priv fn has_flame(flames: Vec<amon.fauna.Flame>, x: f64, z: f64) -> bool {
+    for f in flames { if within(f.x, f.z, x, z, FLAME_APART) { return true } }
+    false
+}
+
+priv fn look_around(mut g: Core, day_time: f64) {
+    g.around.people.clear()
+    for p in g.players.rows {
+        if p.dead { continue }
+        g.around.people.push(amon.fauna.Person {
+            id: p.id, x: p.state.x, y: p.state.y, z: p.state.z, vx: p.state.vx, vz: p.state.vz, crouching: p.state.crouching,
+            torch: p.fire.item == amon.protocol.ItemId.TORCH, yaw: .Some(p.yaw),
+        })
+    }
+    g.around.day_time = day_time
+    blow(mut g.around, g.world_ms)
+    g.flames_in = if g.flames_in == 0 { FLAMES_EVERY } else { g.flames_in - 1 }
+    if g.flames_in != 0 { return }
+    g.around.flames.clear()
+    for id in g.lit.items_view() {
+        if g.around.flames.len() >= MAX_FLAMES { break }
+        let .Some(i) = g.pieces.at(id) else { continue }
+        let p = g.pieces.rows[i].piece
+        if p.piece != amon.protocol.PieceKind.CAMPFIRE && p.piece != amon.protocol.PieceKind.FURNACE { continue }
+        if has_flame(g.around.flames, p.pos.x, p.pos.z) { continue }
+        for who in g.around.people {
+            if !within(who.x, who.z, p.pos.x, p.pos.z, FLAME_RANGE) { continue }
+            g.around.flames.push(amon.fauna.Flame { x: p.pos.x, y: p.pos.y, z: p.pos.z })
+            break
+        }
+    }
+}
+
+/// Una vez por paso, después de los jugadores y sus tiros. `second` = además aparecen y se van.
+pub fn step_animals(mut g: Core, day_time: f64, second: bool) {
+    g.animals_at = g.time
+    look_around(mut g, day_time)
+    let events = std.mem.take(mut g.happened)
+    events.clear()
+    g.fauna.step(g.around, TICK_SEC, mut g.terrain, mut g.scratch, mut events)
+    if second { g.fauna.populate(g.around, mut g.terrain, mut g.scratch, mut events) }
+    g.around.noises.clear()
+    settle_animals(mut g, mut events)
+    for i in 0..g.fauna.len() {
+        let a = g.fauna.view(i)
+        if a.vx != 0.0 || a.vz != 0.0 { g.entity_grid.place(a.id, a.x, a.z) }
+    }
+}
+
+/// Prueba `ray` contra los animales como se veían en `time`. Caminan al final del paso: mientras se atienden los tiros,
+/// todavía están donde quedaron en el anterior.
+pub fn raycast_animals(g: Core, ray: amon.sim.Ray, time: f64, mut hit: amon.sim.RayHit) {
+    let _ = g.fauna.raycast(ray, ((g.animals_at - time) / 1000.0).max(0.0), mut hit)
+}
+
+/// Resuelve lo que avisó el cerebro y devuelve la memoria.
+priv fn settle_animals(mut g: Core, mut events: Vec<amon.fauna.Event>) {
+    for k in 0..events.len() {
+        match events[k] {
+            .Appear { animal } => { if g.fauna.at(animal) is .Some(i) { let a = g.fauna.view(i); g.appear(animal, a.x, a.z) } }
+            .Vanish { animal } => {
+                g.hide(animal)
+                g.entity_grid.remove(animal)
+            }
+            .Call { animal, call } => { call_out(mut g, animal, call) }
+            .Strike { animal, target, damage } => { bite(mut g, animal, target, damage) }
+        }
+    }
+    events.clear()
+    g.happened = std.mem.take(mut events)
+}
+
+/// Metros hasta donde llega cada sonido.
+pub fn call_range(call: u8) -> f64 {
+    match call {
+        amon.protocol.AnimalCall.HOWL => 450.0
+        amon.protocol.AnimalCall.ROAR => 200.0
+        amon.protocol.AnimalCall.GROWL => 60.0
+        amon.protocol.AnimalCall.BITE => 60.0
+        _ => 80.0
+    }
+}
+
+priv fn call_out(mut g: Core, animal: u32, call: u8) {
+    let .Some(i) = g.fauna.at(animal) else { return }
+    let a = g.fauna.view(i)
+    let range = call_range(call)
+    g.conns.clear()
+    for p in g.players.rows { if p.conn != 0 && within(p.state.x, p.state.z, a.x, a.z, range) { g.conns.push(p.conn) } }
+    if !g.conns.is_empty() { g.out.send_many(g.conns, .AnimalCall { id: animal, call, pos: amon.protocol.Vec3 { x: a.x, y: a.y, z: a.z } }) }
+}
+
+priv fn bite(mut g: Core, animal: u32, target: u32, damage: f64) {
+    let .Some(i) = g.fauna.at(animal) else { return }
+    let a = g.fauna.view(i)
+    let .Some(v) = g.players.at(target) else { return }
+    if g.players.rows[v].dead { return }
+    let s = g.players.rows[v].state
+    impact(mut g, amon.protocol.ImpactKind.FLESH, s.x, s.y + 0.8, s.z)
+    hurt_direct(mut g, target, damage, Blame { name: Texts.animal(a.kind), item: amon.protocol.ItemId.NONE, distance: (a.x - s.x).hypot(a.z - s.z), from_x: a.x, from_z: a.z })
+}
+
+/// Un golpe o un tiro que dio en un animal. A los muertos solo se los junta.
+pub fn strike_animal(mut g: Core, attacker: u32, item: u8, hit: amon.sim.RayHit, distance: f64) -> u8 {
+    let ok = amon.protocol.ActionCode.OK
+    impact(mut g, amon.protocol.ImpactKind.FLESH, hit.x, hit.y, hit.z)
+    let .Some(i) = g.fauna.at(hit.id) else { return ok }
+    let ranged = amon.game.ranged_of(item).is_some()
+    if g.fauna.view(i).dead { return if ranged { ok } else { take_from_body(mut g, attacker, hit.id) } }
+    let from_x = hit.x
+    let from_z = hit.z
+    if g.players.at(attacker) is .Some(p) {
+        from_x = g.players.rows[p].state.x
+        from_z = g.players.rows[p].state.z
+    }
+    let events = std.mem.take(mut g.happened)
+    events.clear()
+    let wound = g.fauna.hurt(hit.id, amon.game.compute_damage(item, hit.zone, distance).to_f64(), attacker, from_x, from_z, mut events)
+    settle_animals(mut g, mut events)
+    let .Some(w) = wound else { return ok }
+    g.send(attacker, .HitConfirm { zone: hit.zone, damage: std.num.min(255, w.damage).to_u8(), killed: w.killed })
+    ok
+}
+
+/// El cuerpo tirado más cercano hacia donde mira, aunque el golpe pase por arriba. Sin nada en el medio.
+pub fn find_body(mut g: Core, player: u32, s: amon.sim.PlayerState, yaw: f64, range: f64) -> Option<amon.fauna.AnimalView> {
+    g.work.clear()
+    let reach = range + BODY_REACH
+    g.entity_grid.near(s.x, s.z, reach + 1.0, mut g.work)
+    let best: Option<amon.fauna.AnimalView> = .None
+    let nearest = reach
+    let (sin, cos) = yaw.sin_cos()
+    for id in g.work {
+        let .Some(i) = g.fauna.at(id) else { continue }
+        let a = g.fauna.view(i)
+        if !a.dead || (a.y - s.y).abs() > range { continue }
+        let dx = a.x - s.x
+        let dz = a.z - s.z
+        let distance = dx.hypot(dz)
+        if distance >= nearest || (distance > BODY_REACH && (-sin * dx - cos * dz) / distance < BODY_COS) { continue }
+        nearest = distance
+        best = .Some(a)
+    }
+    let .Some(a) = best else { return .None }
+    if is_clear(mut g, player, a.x, a.y + 0.4, a.z) { best } else { .None }
+}
+
+/// ¿Entra al menos uno? Se mira antes: lo que sale del cuerpo ya no vuelve.
+priv fn has_room(inventory: Vec<amon.protocol.InventorySlot>, item: u8) -> bool {
+    let most = amon.game.item_def(item).max_stack
+    for s in inventory { if s.count == 0 || (s.item == item && s.count.to_u32() < most) { return true } }
+    false
+}
+
+/// Un golpe al cuerpo. Lo que no entre queda en una bolsa a los pies.
+pub fn take_from_body(mut g: Core, player: u32, animal: u32) -> u8 {
+    let ok = amon.protocol.ActionCode.OK
+    let .Some(p) = g.players.at(player) else { return ok }
+    if g.fauna.next_haul(animal) is .Some(item) && !has_room(g.players.rows[p].inventory, item) { return amon.protocol.ActionCode.NO_SPACE }
+    let tool = g.players.rows[p].fire.item
+    let events = std.mem.take(mut g.happened)
+    events.clear()
+    let haul = g.fauna.harvest(animal, tool, mut events)
+    settle_animals(mut g, mut events)
+    if haul.count == 0 || !amon.protocol.ItemId.known(haul.item) || haul.item == amon.protocol.ItemId.NONE { return ok }
+    let amount = std.num.max(1, (haul.count.to_f64() * g.rules.gather_rate + 0.5).floor().to_u32())
+    let added = amon.game.add_item(mut g.players.rows[p].inventory, haul.item, amount, 0)
+    if added > 0 {
+        g.notify(player, Notice.INVENTORY)
+        g.send(player, .Gathered { item: haul.item, count: std.num.min(added, 65535).to_u16() })
+    }
+    let left = amount - added
+    let rest: Vec<amon.protocol.InventorySlot> = []
+    while left > 0 {
+        let n = std.num.min(left, amon.game.item_def(haul.item).max_stack)
+        rest.push(amon.protocol.InventorySlot { item: haul.item, count: n.to_u16() })
+        left -= n
+    }
+    drop_at_feet(mut g, player, rest)
+    ok
+}
+
+/// Los animales que ve esta sesión, al final de su `Snapshot`: si no entran todos, los más cercanos.
+pub fn list_animals(mut g: Core, s: u64, x: f64, z: f64, mut out: Vec<amon.protocol.PlayerSnapshot>) {
+    let seen = std.mem.take(mut g.herd)
+    seen.clear()
+    for id in g.sessions.rows[s].entities.items_view() {
+        if id < amon.fauna.FIRST_ID { continue }
+        let .Some(i) = g.fauna.at(id) else { continue }
+        let a = g.fauna.view(i)
+        seen.push(((a.x - x) * (a.x - x) + (a.z - z) * (a.z - z), i))
+    }
+    let room = amon.protocol.MAX_SNAPSHOT_PLAYERS - std.num.min(amon.protocol.MAX_SNAPSHOT_PLAYERS, out.len())
+    if seen.len() > room { seen.sort_by { a, b => if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal } } }
+    for k in 0..std.num.min(room, seen.len()) { out.push(animal_snapshot(g.fauna.view(seen[k].1))) }
+    g.herd = move seen
+}
+
+priv fn animal_snapshot(a: amon.fauna.AnimalView) -> amon.protocol.PlayerSnapshot {
+    let flags = if a.in_water { amon.protocol.PlayerFlag.IN_WATER } else { amon.protocol.PlayerFlag.GROUNDED }
+    if a.dead { flags = flags | amon.protocol.PlayerFlag.DEAD }
+    amon.protocol.PlayerSnapshot {
+        id: a.id, x: a.x, y: a.y, z: a.z, yaw: a.yaw, pitch: a.pitch.max(-std.f64.HALF_PI).min(std.f64.HALF_PI), flags,
+        item: if amon.protocol.AnimalAct.known(a.act) { a.act } else { amon.protocol.AnimalAct.NONE },
+    }
+}
+
+/// `ciervo`, `jabalí`… a número. Acepta sin tilde.
+pub fn animal_named(text: str) -> Option<u8> {
+    match text.lower() {
+        "ciervo" => .Some(amon.protocol.AnimalKind.STAG)
+        "cierva" => .Some(amon.protocol.AnimalKind.DOE)
+        "jabali" => .Some(amon.protocol.AnimalKind.BOAR)
+        "jabalí" => .Some(amon.protocol.AnimalKind.BOAR)
+        "lobo" => .Some(amon.protocol.AnimalKind.WOLF)
+        "oso" => .Some(amon.protocol.AnimalKind.BEAR)
+        "loboblanco" => .Some(amon.protocol.AnimalKind.WHITE_WOLF)
+        "osoblanco" => .Some(amon.protocol.AnimalKind.POLAR_BEAR)
+        _ => .None
+    }
+}
+
+/// Pone `count` de una misma manada cerca de alguien, en abanico delante suyo. Devuelve cuántos.
+pub fn call_animals(mut g: Core, player: u32, kind: u8, count: u64) -> u64 {
+    let .Some(i) = g.players.at(player) else { return 0 }
+    let s = g.players.rows[i].state
+    let yaw = g.players.rows[i].yaw
+    let herd: u32 = 0
+    let placed: u64 = 0
+    for n in 0..count {
+        // De a seis por fila, de 14 m en adelante.
+        let away = 14.0 + (n / 6).to_f64() * 5.0
+        let turn = yaw + ((n % 6).to_f64() - 2.5) * 0.28
+        let x = s.x - turn.sin() * away
+        let z = s.z - turn.cos() * away
+        let .Some(y) = g.terrain.ground_at(x, z) else { continue }
+        let id = g.fauna.add(kind, x, y, z, turn + std.f64.PI, herd)
+        if id == 0 { continue }
+        if herd == 0 { herd = id }
+        g.appear(id, x, z)
+        placed += 1
+    }
+    placed
+}
+
+/// Una explosión lastima a los animales igual que a las personas, salvo lo que tapa una pared.
+/// Se busca antes de romper nada y se aplica después, como con los jugadores.
+pub fn blast_animals(mut g: Core, pos: amon.protocol.Vec3, bomb: u8, radius: f64) -> Vec<(u32, u32)> {
+    let hits: Vec<(u32, u32)> = []
+    for i in 0..g.fauna.len() {
+        let a = g.fauna.view(i)
+        if a.dead { continue }
+        let distance = (a.x - pos.x).hypot(a.y + 0.5 - pos.y).hypot(a.z - pos.z)
+        if !(distance <= radius) || !blast_clear(mut g, pos.x, pos.y, pos.z, amon.protocol.Vec3 { x: a.x, y: a.y + 0.6, z: a.z }) { continue }
+        let damage = amon.game.explosion_player_damage(bomb, distance)
+        if damage > 0 { hits.push((a.id, damage)) }
+    }
+    hits
+}
+
+pub fn hurt_blasted(mut g: Core, hits: Vec<(u32, u32)>, pos: amon.protocol.Vec3, owner: u32) {
+    let events = std.mem.take(mut g.happened)
+    events.clear()
+    for (id, damage) in hits { let _ = g.fauna.hurt(id, damage.to_f64(), owner, pos.x, pos.z, mut events) }
+    settle_animals(mut g, mut events)
+}

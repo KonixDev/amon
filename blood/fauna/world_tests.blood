@@ -1,0 +1,316 @@
+/// El cuerpo contra el mundo, la población, la cosecha, los tiros y lo que cuesta.
+namespace amon.fauna
+
+/// Metros que se metió un animal en algo macizo (el cuerpo, no el hocico).
+priv fn ft_inside(mut s: Stage, i: u64) -> f64 {
+    let x = s.f.all[i].x
+    let z = s.f.all[i].z
+    let work = Work {}
+    gather(mut work, mut s.w, x, z, 2.0)
+    depth_at(work.solids, x, z, stats_of(s.f.all[i].kind).body.radius)
+}
+
+/// Casa de 6 × 6 con piso, techo y la puerta abierta hacia −z.
+priv fn ft_house(mut w: TestLand, x: f64, z: f64) {
+    w.wall(x - 3.0, z, 0.1, 3.0, 0.0)
+    w.wall(x + 3.0, z, 0.1, 3.0, 0.0)
+    w.wall(x, z + 3.0, 3.0, 0.1, 0.0)
+    w.wall(x - 1.8, z - 3.0, 1.2, 0.1, 0.0)
+    w.wall(x + 1.8, z - 3.0, 1.2, 0.1, 0.0)
+    w.put(amon.sim.Collider { kind: amon.sim.ColliderKind.BOX, x, y: 0.05, z, hx: 3.0, hy: 0.15, hz: 3.0, id: 3 })
+    w.put(amon.sim.Collider { kind: amon.sim.ColliderKind.BOX, x, y: 3.1, z, hx: 3.0, hy: 0.1, hz: 3.0, id: 4 })
+}
+priv fn ft_in_house(x: f64, z: f64, hx: f64, hz: f64) -> bool { (x - hx).abs() < 2.9 && (z - hz).abs() < 2.9 }
+
+test "cinco minutos en un laberinto y una casa abierta: no atraviesan ni entran" {
+    let w = ft_forest()
+    let dice = Dice { state: 5 }
+    // Cercos sueltos en todos los rumbos.
+    for _ in 0..60 {
+        let x = dice.range(-70.0, 70.0)
+        let z = dice.range(-70.0, 70.0)
+        if x.hypot(z) > 12.0 { let long = dice.range(1.5, 4.0); let yaw = dice.range(0.0, PI); w.wall(x, z, long, 0.1, yaw) }
+    }
+    ft_house(mut w, 0.0, 0.0)
+    let s = ft_stage(move w, 61)
+    s.person(0.0, 1.0, 0.0)
+    s.person(30.0, 30.0, 0.0)
+    let _ = s.pack(amon.protocol.AnimalKind.WOLF, 5, 0.0, 45.0)
+    let _ = s.pack(amon.protocol.AnimalKind.BOAR, 3, 45.0, 0.0)
+    let _ = s.pack(amon.protocol.AnimalKind.DOE, 4, -45.0, -30.0)
+    let _ = s.f.add(amon.protocol.AnimalKind.BEAR, -40.0, 0.0, 40.0, 0.0, 0)
+    // Al ponerlos, alguno puede caer encima de un cerco: se le da un rato para salir.
+    s.run(6.0)
+    let worst: f64 = 0.0
+    let leap: f64 = 0.0
+    let still: Vec<f64> = Vec.filled(s.f.all.len(), 0.0)
+    let longest: f64 = 0.0
+    for n in 0..9000 {
+        // Uno entra y sale de la casa; el otro da vueltas corriendo.
+        if n % 2400 < 1200 { s.walk_to(0, 0.0, 1.0, 3.2) } else { s.walk_to(0, 0.0, -14.0, 3.2) }
+        let turn = n.to_f64() * 0.004
+        s.walk_to(1, 45.0 * turn.cos(), 45.0 * turn.sin(), 5.5)
+        if s.f.all.len() != still.len() { break }
+        let before: Vec<Spot> = []
+        for a in s.f.all { before.push(Spot { x: a.x, z: a.z }) }
+        s.go()
+        for i in 0..s.f.all.len() {
+            let a: view Animal = s.f.all[i]
+            assert !ft_in_house(a.x, a.z, 0.0, 0.0)
+            leap = most(leap, flat(a.x, a.z, before[i].x, before[i].z))
+            if n % 3 == 0 { worst = most(worst, ft_inside(mut s, i)) }
+            // Trabado = quiere ir a algún lado y no se mueve.
+            if !s.f.all[i].asleep && s.f.all[i].going && s.f.all[i].pace > 1.0 && s.f.all[i].speed < 0.15 { still[i] += FT_DT } else { still[i] = 0.0 }
+            longest = most(longest, still[i])
+            if still[i] > 3.0 && still[i] < 3.034 { dbg("trabado ${s.f.all[i].kind} en ${s.f.all[i].x} ${s.f.all[i].z} va a ${s.f.all[i].goal_x} ${s.f.all[i].goal_z} pace ${s.f.all[i].pace} want ${s.f.all[i].want_speed} room ${s.f.all[i].room} jams ${s.f.all[i].jams} path ${s.f.all[i].path.len()} chase ${s.f.all[i].mode == .Chase} calm ${s.f.all[i].mode == .Calm} flee ${s.f.all[i].mode == .Flee} ring ${s.f.all[i].mode == .Ring}") }
+        }
+    }
+    dbg("lo más hundido $worst m · el paso más largo $leap m · trabado como mucho $longest s · mordidas ${s.strikes}")
+    assert worst < 0.12 && leap < 0.5 && longest < 6.0
+}
+
+test "encierra un rincón: encuentra el camino por atrás" {
+    let w = ft_land()
+    // Una U abierta para el otro lado.
+    w.wall(0.0, 10.0, 8.0, 0.15, 0.0)
+    w.wall(-8.0, 4.0, 0.15, 6.0, 0.0)
+    w.wall(8.0, 4.0, 0.15, 6.0, 0.0)
+    let s = ft_stage(move w, 3)
+    s.person(0.0, 60.0, 0.0)
+    let _ = s.f.add(amon.protocol.AnimalKind.BEAR, 0.0, 0.0, 6.0, PI, 0)
+    let took: f64 = 99.0
+    let work = Work { searches: 0 }
+    for n in 0..900 {
+        // Solo el cuerpo y el rumbo, sin su cabeza: va a un punto del otro lado.
+        go(mut s.f.all[0], 0.0, 18.0, 4.0)
+        s.f.clock += FT_DT
+        work.searches = 1
+        if n % 3 == 0 { steer(mut s.f.all[0], FT_DT, s.f.clock, [], mut s.w, mut work) }
+        move_body(mut s.f.all[0], FT_DT, [], mut s.w, mut work, n)
+        if flat(s.f.all[0].x, s.f.all[0].z, 0.0, 18.0) < 1.5 { took = n.to_f64() / 30.0; break }
+    }
+    dbg("sale de la U en $took s")
+    assert took < 25.0
+}
+
+priv fn ft_cliff(x: f64, _z: f64) -> f64 { if x > 20.0 { limit((x - 20.0) * 6.0, 0.0, 12.0) } else if x < -20.0 { limit((x + 20.0) * 0.4, -8.0, 0.0) } else { 0.0 } }
+priv fn ft_lake(x: f64, z: f64) -> f64 { if x < -20.0 { -1.0 } else if z > 30.0 && z < 34.0 { 0.5 } else { -1000.0 } }
+test "ni barrancos ni agua honda, y un arroyo sí" {
+    let w = ft_land()
+    w.ground_fn = ft_cliff
+    w.water_fn = ft_lake
+    let s = ft_stage(move w, 77)
+    let _ = s.f.add(amon.protocol.AnimalKind.WOLF, 0.0, 0.0, 0.0, 0.0, 0)
+    let work = Work {}
+    for (x, z) in [(60.0f64, 0.0f64), (-80.0, 0.0), (0.0, 60.0)] {
+        for n in 0..500 {
+            go(mut s.f.all[0], x, z, 6.0)
+            s.f.clock += FT_DT
+            work.searches = 1
+            if n % 3 == 0 { steer(mut s.f.all[0], FT_DT, s.f.clock, [], mut s.w, mut work) }
+            move_body(mut s.f.all[0], FT_DT, [], mut s.w, mut work, n)
+            assert s.f.all[0].x < 20.6 && !s.f.all[0].in_water
+        }
+    }
+    dbg("terminó en ${s.f.all[0].x} ${s.f.all[0].z}")
+    assert s.f.all[0].z > 36.0
+}
+
+test "aparecen fuera de la vista, con tope, y una zona vaciada tarda" {
+    let s = ft_stage(ft_forest(), 101)
+    s.w.forest = 0.5
+    s.w.side = 4096.0
+    s.around.day_time = 0.75
+    s.w.base = [150.0, 0.0, 60.0]
+    s.person(0.0, 0.0, 0.0)
+    let kinds: [u32; 8] = [0; 8]
+    let nearest = 1000.0
+    let zones: Set<u32> = Set.new()
+    for _ in 0..600 {
+        s.f.clock += 1.0
+        s.out.clear()
+        s.f.populate(s.around, mut s.w, mut s.k, mut s.out)
+        for e in s.out {
+            if e is .Appear { animal } && s.f.at(animal) is .Some(i) {
+                let a: view Animal = s.f.all[i]
+                kinds[a.kind] += 1
+                nearest = least(nearest, a.x.hypot(a.z))
+                // Con la mirada hacia −z, ninguno aparece adelante a la vista; ni cerca de la base.
+                let front = wrap(heading(a.x, a.z)).abs() <= 1.35
+                assert !(front && sees_point(mut s.w, mut s.k, 0.0, 1.65, 0.0, a.x, 1.3, a.z))
+                assert flat(a.x, a.z, 150.0, 0.0) > 60.0
+                let _ = zones.insert(zone_key(a.x, a.z))
+            }
+        }
+    }
+    let settled = s.f.all.len()
+    dbg("$settled animales en ${zones.len()} zonas, el más cerca a ${nearest.floor()} m: ${kinds[1]} machos, ${kinds[2]} ciervas, ${kinds[3]} jabalíes, ${kinds[4]} lobos, ${kinds[5]} osos")
+    assert nearest >= NEAR && settled >= 6 && settled <= (FIRST_CAP + EACH_CAP).to_u64()
+
+    // Mata todo lo de una zona: nada vuelve antes de los diez minutos.
+    let key = s.f.herds[0].zone
+    let when = s.f.clock
+    for i in 0..s.f.all.len() {
+        let id = s.f.all[i].id
+        if herd_index(s.f, s.f.all[i].herd) is .Some(n) && s.f.herds[n].zone == key { let _ = s.f.hurt(id, 1000.0, 1, 0.0, 0.0, mut s.out) }
+    }
+    let back: f64 = 0.0
+    let bodies_until: f64 = 0.0
+    for _ in 0..3000 {
+        s.f.clock += 1.0
+        s.out.clear()
+        s.f.populate(s.around, mut s.w, mut s.k, mut s.out)
+        for a in s.f.all { if a.dead && !a.gone { bodies_until = s.f.clock - when } }
+        for h in s.f.herds { if back == 0.0 && h.zone == key && h.alive > 0 { back = s.f.clock - when } }
+        if back > 0.0 { break }
+    }
+    dbg("la zona vuelve a los $back s; los cuerpos duran $bodies_until s")
+    assert back >= 600.0 && bodies_until >= 295.0 && bodies_until <= 301.0
+
+    // Se va lejos: no queda ninguno.
+    s.around.people[0].x = 1500.0
+    s.f.clock += 1.0
+    s.out.clear()
+    s.f.populate(s.around, mut s.w, mut s.k, mut s.out)
+    s.f.step(s.around, FT_DT, mut s.w, mut s.k, mut s.out)
+    for a in s.f.all { assert a.x > 1000.0 }
+    // Y con la nieve, los blancos.
+    s.w.biome = 3
+    s.f = Fauna.new(9)
+    for _ in 0..400 { s.f.clock += 1.0; s.f.populate(s.around, mut s.w, mut s.k, mut s.out) }
+    assert s.f.len() > 0
+    for a in s.f.all { assert a.kind == amon.protocol.AnimalKind.WHITE_WOLF || a.kind == amon.protocol.AnimalKind.POLAR_BEAR }
+}
+
+test "un cuerpo da lo suyo una sola vez" {
+    let kinds = [amon.protocol.AnimalKind.STAG, amon.protocol.AnimalKind.BOAR, amon.protocol.AnimalKind.WOLF, amon.protocol.AnimalKind.BEAR]
+    let tools = [amon.protocol.ItemId.MACHETE, amon.protocol.ItemId.METAL_HATCHET, amon.protocol.ItemId.STONE_HATCHET, amon.protocol.ItemId.ROCK]
+    for kind in kinds {
+        for tool in tools {
+            let f = Fauna.new(1)
+            let out: Vec<Event> = []
+            let id = f.add(kind, 0.0, 0.0, 0.0, 0.0, 0)
+            assert f.harvest(id, tool, mut out).count == 0
+            let _ = f.hurt(id, 1000.0, 1, 0.0, 0.0, mut out)
+            assert f.harvest(id, amon.protocol.ItemId.TORCH, mut out).count == 0
+            let got: [u32; 4] = [0; 4]
+            let blows: u32 = 0
+            while f.at(id).is_some() && blows < 60 {
+                let h = f.harvest(id, tool, mut out)
+                blows += 1
+                for k in 0u64..4 { if h.count > 0 && LOOT_ITEMS[k] == h.item { got[k] += h.count } }
+            }
+            assert f.harvest(id, tool, mut out) == Haul {}
+            let gone: u32 = 0
+            for e in out { if e is .Vanish { .. } { gone += 1 } }
+            assert gone == 1
+            let full = loot_of(kind)
+            dbg("animal $kind con $tool: $blows golpes, carne ${got[0]} cuero ${got[1]} grasa ${got[2]} tela ${got[3]}")
+            for k in 0u64..4 { if tool == amon.protocol.ItemId.ROCK { assert got[k] <= full[k].to_u32() } else { assert got[k] == full[k].to_u32() } }
+            if tool != amon.protocol.ItemId.ROCK { assert blows >= 6 && blows <= 18 }
+        }
+    }
+}
+
+test "el tiro pega donde estaba hace 200 ms, y en la cabeza" {
+    let s = ft_stage(ft_land(), 4)
+    s.person(0.0, 0.0, 0.0)
+    let id = s.f.add(amon.protocol.AnimalKind.WOLF, 0.0, 0.0, 20.0, 0.0, 0)
+    s.go()
+    s.f.all[0].x = 0.0
+    for n in 0..12 {
+        s.f.clock += FT_DT
+        s.f.all[0].x = n.to_f64() * 0.3
+        s.f.all[0].z = 20.0
+        s.f.all[0].yaw = PI / 2.0
+        let at = s.f.all[0].past_next % PAST
+        s.f.all[0].past[at] = Pose { at: s.f.clock, x: s.f.all[0].x, y: 0.0, z: 20.0, yaw: PI / 2.0 }
+        s.f.all[0].past_next = at + 1
+    }
+    // Ahora está en 3,3; hace 200 ms, en 1,5.
+    let now = amon.sim.RayHit {}
+    assert s.f.raycast(amon.sim.ray_between(3.3, 0.66, 0.0, 3.3, 0.66, 40.0), 0.0, mut now)
+    assert now.kind == amon.sim.HitKind.ANIMAL && now.id == id && now.zone == amon.protocol.HitZone.TORSO && now.distance > 19.0 && now.distance < 20.0
+    let then = amon.sim.RayHit {}
+    assert !s.f.raycast(amon.sim.ray_between(3.3, 0.66, 0.0, 3.3, 0.66, 40.0), 0.2, mut then)
+    assert s.f.raycast(amon.sim.ray_between(1.5, 0.66, 0.0, 1.5, 0.66, 40.0), 0.2, mut then)
+    // Mira hacia −x: la cabeza está 0,74 m para ese lado.
+    let head = amon.sim.RayHit {}
+    assert s.f.raycast(amon.sim.ray_between(3.3 - 0.8, 0.95, 0.0, 3.3 - 0.8, 0.95, 40.0), 0.0, mut head)
+    assert head.zone == amon.protocol.HitZone.HEAD
+    // Algo más cerca gana.
+    let near = amon.sim.RayHit { kind: 3, distance: 5.0 }
+    assert !s.f.raycast(amon.sim.ray_between(3.3, 0.66, 0.0, 3.3, 0.66, 40.0), 0.0, mut near) && near.kind == 3
+}
+
+test "misma semilla, mismos animales" {
+    let ends: Vec<f64> = []
+    for _ in 0..2 {
+        let s = ft_stage(ft_forest(), 1234)
+        s.person(0.0, 0.0, 0.0)
+        let _ = s.pack(amon.protocol.AnimalKind.WOLF, 5, 0.0, 40.0)
+        let _ = s.pack(amon.protocol.AnimalKind.DOE, 4, 30.0, 0.0)
+        s.run(20.0)
+        let sum: f64 = 0.0
+        for a in s.f.all { sum += a.x * 3.0 + a.z }
+        ends.push(sum)
+    }
+    assert ends[0] == ends[1]
+}
+
+test "nada raro lo rompe" {
+    let s = ft_stage(ft_land(), 4)
+    s.person(std.f64.NAN, 0.0, 0.0)
+    s.person(0.0, 0.0, std.f64.INFINITY)
+    s.around.wind = std.f64.NAN
+    s.around.noises.push(Noise { x: std.f64.NAN, z: 0.0, radius: std.f64.INFINITY })
+    s.around.flames.push(Flame { x: std.f64.NAN, y: 0.0, z: 0.0 })
+    let out: Vec<Event> = []
+    assert s.f.add(99, 0.0, 0.0, 0.0, 0.0, 0) == 0 && s.f.add(4, std.f64.NAN, 0.0, 0.0, 0.0, 0) == 0
+    let id = s.f.add(4, 5.0, 0.0, 5.0, 0.0, 12345)
+    assert s.f.hurt(id, std.f64.NAN, 0, 0.0, 0.0, mut out).is_none() && s.f.hurt(777, 5.0, 0, 0.0, 0.0, mut out).is_none()
+    assert s.f.hurt(id, 5.0, 0, std.f64.NAN, 0.0, mut out).is_some()
+    s.run(5.0)
+    for a in s.f.all { assert a.x.is_finite() && a.z.is_finite() && a.y.is_finite() }
+}
+
+test "sesenta despiertos con veinte personas cuestan poco" {
+    let w = ft_land()
+    let dice = Dice { state: 17 }
+    for _ in 0..1500 { let x = dice.range(-300.0, 300.0); let z = dice.range(-300.0, 300.0); w.tree(x, z) }
+    for _ in 0..12 { let x = dice.range(-250.0, 250.0); let z = dice.range(-250.0, 250.0); ft_house(mut w, x, z) }
+    w.forest = 0.4
+    let s = ft_stage(move w, 71)
+    s.around.wind = 0.4
+    for i in 0..20 { let x = dice.range(-150.0, 150.0); let z = dice.range(-150.0, 150.0); s.person(x, z, i.to_f64()) }
+    for i in 0..8u64 {
+        let x = dice.range(-170.0, 170.0)
+        let z = dice.range(-170.0, 170.0)
+        let kind = if i % 2 == 0 { amon.protocol.AnimalKind.WOLF } else if i % 4 == 1 { amon.protocol.AnimalKind.DOE } else { amon.protocol.AnimalKind.BOAR }
+        let _ = s.pack(kind, if i % 2 == 0 { 6 } else { 8 }, x, z)
+    }
+    for _ in 0..4 { let x = dice.range(-150.0, 150.0); let z = dice.range(-150.0, 150.0); let _ = s.f.add(amon.protocol.AnimalKind.BEAR, x, 0.0, z, 0.0, 0) }
+    assert s.f.len() == 60
+    let times: Vec<f64> = []
+    for n in 0..1200 {
+        for i in 0u64..20 {
+            let turn = n.to_f64() * 0.01 + i.to_f64()
+            s.around.people[i].vx = turn.cos() * 3.2
+            s.around.people[i].vz = turn.sin() * 3.2
+            s.around.people[i].x += s.around.people[i].vx * FT_DT
+            s.around.people[i].z += s.around.people[i].vz * FT_DT
+        }
+        if n % 40 == 0 { s.around.noises.push(Noise { x: s.around.people[n % 20].x, z: s.around.people[n % 20].z, radius: 150.0, by: 1 }) }
+        s.out.clear()
+        let start = std.perf.now_ns()
+        s.f.step(s.around, FT_DT, mut s.w, mut s.k, mut s.out)
+        times.push((std.perf.now_ns() - start).to_f64() / 1e6)
+        s.around.noises.clear()
+    }
+    let awake: u32 = 0
+    for a in s.f.all { if !a.asleep && !a.dead { awake += 1 } }
+    times.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    dbg("$awake despiertos: mitad ${times[600]} ms, p95 ${times[1140]} ms, p99 ${times[1188]} ms, peor ${times[1199]} ms")
+    // La mediana: con la máquina ocupada el p95 mide a los demás.
+    assert awake > 45 && times[600] < 2.0
+}

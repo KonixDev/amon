@@ -1,0 +1,200 @@
+/// Camino corto alrededor de lo que tapa el paso: A* en una grilla de 1 m centrada en el animal.
+namespace amon.fauna
+
+priv const SIDE: u64 = 48
+priv const CELLS: u64 = 2304
+/// Los ocho vecinos: primero los derechos.
+priv const STEP_X: [i64; 8] = [1, -1, 0, 0, 1, 1, -1, -1]
+priv const STEP_Z: [i64; 8] = [0, 0, 1, -1, 1, -1, 1, -1]
+priv const NO_CELL: u16 = 65535
+/// Pendiente que un animal sube o baja: más que eso es un barranco.
+pub const MAX_CLIMB: f64 = 1.0
+/// Agua más honda que esto no se cruza.
+pub const DEEP: f64 = 1.05
+
+@derive(Copy)
+pub struct Spot { pub x: f64, pub z: f64 }
+
+@derive(Copy)
+priv struct Open { rank: f64, cell: u16 }
+
+pub struct Nav {
+    /// 0 = sin mirar, 1 = libre, 2 = tapada.
+    priv state: Vec<u8> = []
+    priv height: Vec<f64> = []
+    priv cost: Vec<f64> = []
+    priv from: Vec<u16> = []
+    priv heap: Vec<Open> = []
+    priv line: Vec<u16> = []
+}
+
+priv fn heap_push(mut heap: Vec<Open>, item: Open) {
+    heap.push(item)
+    let i = heap.len() - 1
+    while i > 0 {
+        let up = (i - 1) / 2
+        if heap[up].rank <= heap[i].rank { return }
+        heap.swap(up, i)
+        i = up
+    }
+}
+priv fn heap_pop(mut heap: Vec<Open>) -> Option<Open> {
+    if heap.is_empty() { return .None }
+    let top = heap[0]
+    let last = heap.len() - 1
+    heap.swap(0, last)
+    heap.truncate(last)
+    let i: u64 = 0
+    loop {
+        let a = i * 2 + 1
+        if a >= last { break }
+        let k = if a + 1 < last && heap[a + 1].rank < heap[a].rank { a + 1 } else { a }
+        if heap[i].rank <= heap[k].rank { break }
+        heap.swap(i, k)
+        i = k
+    }
+    .Some(top)
+}
+
+/// Deja en `path` las esquinas del camino, de la última a la primera (se consume del final). Si no se llega, termina en lo
+/// más cerca que se pudo. Devuelve si llega.
+priv fn find_path<W: amon.sim.CollisionWorld>(mut work: Work, mut w: W, x: f64, z: f64, goal_x: f64, goal_z: f64, radius: f64, mut path: Vec<Spot>) -> bool {
+    path.clear()
+    let half = SIDE.to_f64() / 2.0
+    let left = x.floor() - half
+    let top = z.floor() - half
+    // Una meta de afuera de la grilla se acerca por la recta.
+    let away = flat(x, z, goal_x, goal_z)
+    let share = if away > half - 2.0 { (half - 2.0) / away } else { 1.0 }
+    let gx = x + (goal_x - x) * share
+    let gz = z + (goal_z - z) * share
+    gather(mut work, mut w, x, z, half * 1.45)
+    if work.nav.state.len() != CELLS {
+        work.nav.state = Vec.filled(CELLS, 0)
+        work.nav.height = Vec.filled(CELLS, 0.0)
+        work.nav.cost = Vec.filled(CELLS, 0.0)
+        work.nav.from = Vec.filled(CELLS, 0)
+    }
+    for i in 0..CELLS {
+        work.nav.state[i] = 0
+        work.nav.cost[i] = std.f64.INFINITY
+        work.nav.from[i] = NO_CELL
+    }
+    for s in work.solids { block_cells(mut work.nav.state, s, left, top, radius) }
+    work.nav.heap.clear()
+    let start = cell_at(x - left, z - top)
+    let goal = cell_at(gx - left, gz - top)
+    work.nav.state[start] = 1
+    work.nav.height[start] = w.ground(x, z) ?? 0.0
+    work.nav.cost[start] = 0.0
+    heap_push(mut work.nav.heap, Open { rank: guess(start, goal), cell: start.to_u16() })
+    let nearest = start
+    let nearest_left = guess(start, goal)
+    let reached = false
+    for _ in 0..CELLS * 4 {
+        let .Some(top_cell) = heap_pop(mut work.nav.heap) else { break }
+        let here = top_cell.cell.to_u64()
+        let spent = work.nav.cost[here]
+        if top_cell.rank > spent + guess(here, goal) + 1e-6 { continue }
+        if here == goal {
+            nearest = here
+            reached = share == 1.0
+            break
+        }
+        let left_over = guess(here, goal)
+        if left_over < nearest_left {
+            nearest_left = left_over
+            nearest = here
+        }
+        let cx = here % SIDE
+        let cz = here / SIDE
+        for turn in 0u64..8 {
+            let ox = STEP_X[turn]
+            let oz = STEP_Z[turn]
+            let nx = cx.to_i64() + ox
+            let nz = cz.to_i64() + oz
+            if nx < 0 || nz < 0 || nx >= SIDE.to_i64() || nz >= SIDE.to_i64() { continue }
+            let next = nz.to_u64() * SIDE + nx.to_u64()
+            if work.nav.state[next] == 2 { continue }
+            if turn >= 4 && (work.nav.state[cz * SIDE + nx.to_u64()] == 2 || work.nav.state[nz.to_u64() * SIDE + cx] == 2) { continue }
+            let px = left + nx.to_f64() + 0.5
+            let pz = top + nz.to_f64() + 0.5
+            if work.nav.state[next] == 0 {
+                let known = w.ground(px, pz)
+                let ground = known ?? 0.0
+                let wet = if w.water(px, pz) is .Some(level) { level - ground > DEEP } else { false }
+                work.nav.state[next] = if known.is_none() || wet { 2 } else { 1 }
+                work.nav.height[next] = ground
+                if work.nav.state[next] == 2 { continue }
+            }
+            let run = if turn >= 4 { 1.414 } else { 1.0 }
+            let rise = (work.nav.height[next] - work.nav.height[here]).abs()
+            if rise > run * MAX_CLIMB { continue }
+            let total = spent + run + rise * 0.8
+            if total >= work.nav.cost[next] { continue }
+            work.nav.cost[next] = total
+            work.nav.from[next] = here.to_u16()
+            heap_push(mut work.nav.heap, Open { rank: total + guess(next, goal), cell: next.to_u16() })
+        }
+    }
+    // De la meta al comienzo, y de ahí solo las esquinas.
+    work.nav.line.clear()
+    let at = nearest
+    for _ in 0..CELLS {
+        work.nav.line.push(at.to_u16())
+        if at == start || work.nav.from[at] == NO_CELL { break }
+        at = work.nav.from[at].to_u64()
+    }
+    let i: u64 = 0
+    while i + 1 < work.nav.line.len() {
+        let c = work.nav.line[i].to_u64()
+        path.push(Spot { x: left + (c % SIDE).to_f64() + 0.5, z: top + (c / SIDE).to_f64() + 0.5 })
+        // Hasta dónde se va derecho desde acá.
+        let next = i + 1
+        while next + 1 < work.nav.line.len() && straight(work.nav.state, c, work.nav.line[next + 1].to_u64()) { next += 1 }
+        i = next
+    }
+    if reached && !path.is_empty() { path[0] = Spot { x: goal_x, z: goal_z } }
+    reached
+}
+
+priv fn cell_at(x: f64, z: f64) -> u64 {
+    let last = (SIDE - 1).to_f64()
+    limit(z.floor(), 0.0, last).to_u64() * SIDE + limit(x.floor(), 0.0, last).to_u64()
+}
+priv fn guess(a: u64, b: u64) -> f64 {
+    let dx = ((a % SIDE).to_f64() - (b % SIDE).to_f64()).abs()
+    let dz = ((a / SIDE).to_f64() - (b / SIDE).to_f64()).abs()
+    most(dx, dz) + 0.414 * least(dx, dz)
+}
+
+priv fn block_cells(mut state: Vec<u8>, s: Solid, left: f64, top: f64, radius: f64) {
+    let far = s.reach + radius
+    let last = (SIDE - 1).to_f64()
+    let x0 = (s.x - far - left).floor()
+    let x1 = (s.x + far - left).floor()
+    let z0 = (s.z - far - top).floor()
+    let z1 = (s.z + far - top).floor()
+    if x1 < 0.0 || z1 < 0.0 || x0 > last || z0 > last { return }
+    for cz in most(z0, 0.0).to_u64()..=least(z1, last).to_u64() {
+        for cx in most(x0, 0.0).to_u64()..=least(x1, last).to_u64() {
+            if state[cz * SIDE + cx] == 2 { continue }
+            if gap_to(s, left + cx.to_f64() + 0.5, top + cz.to_f64() + 0.5).d < radius { state[cz * SIDE + cx] = 2 }
+        }
+    }
+}
+
+/// ¿Todas las celdas de la recta están miradas y libres?
+priv fn straight(state: Vec<u8>, a: u64, b: u64) -> bool {
+    let ax = (a % SIDE).to_f64()
+    let az = (a / SIDE).to_f64()
+    let dx = (b % SIDE).to_f64() - ax
+    let dz = (b / SIDE).to_f64() - az
+    let steps = (most(dx.abs(), dz.abs()) * 3.0).ceil()
+    if steps < 1.0 { return true }
+    for i in 0..=steps.to_u64() {
+        let t = i.to_f64() / steps
+        if state[cell_at(ax + dx * t + 0.5, az + dz * t + 0.5)] != 1 { return false }
+    }
+    true
+}

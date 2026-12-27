@@ -1,0 +1,83 @@
+/// Los modelos de animales y las cuentas que no necesitan GPU. Con la copia aislada hace falta `AMON_ASSETS`.
+namespace amon.entities
+
+test "cada animal tiene sus clips, sus tres niveles y entra en la tabla de huesos" {
+    provide { std.sys.Host } {
+        for kind in 1u8..=7 {
+            let path = animal_path(kind) ?? ""
+            let b = Breed { loaded: amon.gfx.Loaded { model: asset_model(path)? } }
+            b.prepare()
+            assert b.levels.len() == 3
+            assert b.loaded.model.skins.len() == 1 && b.loaded.model.skins[0].joints.len() <= 64
+            for i in 0u64..13 {
+                let wolf = kind == amon.protocol.AnimalKind.WOLF || kind == amon.protocol.AnimalKind.WHITE_WOLF
+                assert (b.clips[i] >= 0) == (wolf || (i != A_HOWL && i != A_STALK))
+            }
+            assert b.upper[0] >= 0 && b.upper[1] >= 0
+            // El último cuadro de la caída queda en el piso: ni hundido ni en el aire.
+            let f = amon.gfx.Figure.new(b.loaded.model)
+            let _ = f.add(amon.gfx.Action { clip: b.clips[A_DEATH].to_u64(), playing: true, once: true, clamp: true, time: 60.0 })
+            f.update(b.loaded.model, 0.01)
+            f.solve(b.loaded.model)
+            let .Some(chest) = b.loaded.model.node("chest") else {
+                assert false
+                return
+            }
+            assert f.world[chest].position().y < 0.65 && f.world[chest].position().y > 0.03
+        }
+    }
+    assert animal_path(0).is_none() && animal_path(8).is_none()
+}
+
+test "la velocidad elige el ciclo, y el ritmo no lo deja patinar" {
+    for kind in 0u64..7 {
+        let pace = ANIMAL_PACE[kind]
+        assert gait_of(kind, 0.0, 0) == (A_IDLE, 1.0)
+        let last: u64 = A_WALK
+        for (speed, want) in [(pace[0], A_WALK), (pace[1], A_TROT), (pace[2], A_RUN)] {
+            let (slot, rate) = gait_of(kind, speed, 0)
+            assert slot == want && (rate - 1.0).abs() < 1e-9 && slot >= last
+            last = slot
+        }
+    }
+    let wolf: u64 = 3
+    assert gait_of(wolf, 0.0, amon.protocol.AnimalAct.GRAZE).0 == A_GRAZE
+    assert gait_of(wolf, 0.0, amon.protocol.AnimalAct.THREAT).0 == A_THREAT
+    assert gait_of(wolf, 1.0, amon.protocol.AnimalAct.STALK).0 == A_STALK
+    // Moviéndose no se queda pastando.
+    assert gait_of(wolf, 5.0, amon.protocol.AnimalAct.GRAZE).0 == A_RUN
+}
+
+test "el pelo se va con la distancia y en baja no se dibuja" {
+    assert fur_layers(0, 1.0) == 0
+    let last: u32 = 99
+    for metres in [1.0f64, 5.0, 9.0, 11.9] {
+        let n = fur_layers(1, metres)
+        assert n <= last && n >= FUR_LEAST.to_u32()
+        last = n
+    }
+    assert fur_layers(1, 12.0) == 0 && fur_layers(3, 12.0) > 0 && fur_layers(4, 1.0) == fur_layers(3, 1.0)
+}
+
+test "entra, se mueve y sale; con tope y sin tipos raros" {
+    let w = Wildlife.new()
+    let v = PlayerView { x: 1.0, y: 2.0, z: 3.0, yaw: 0.0, pitch: 0.0, flags: 1, item: 0 }
+    w.enter(7, 0)
+    w.enter(8, 200)
+    w.set(7, v)
+    assert w.beasts.is_empty()
+    w.enter(9, amon.protocol.AnimalKind.BEAR)
+    assert w.beasts.is_empty()
+    w.set(9, v)
+    w.set(9, PlayerView { x: 5.0, ..v })
+    assert w.beasts.len() == 1 && w.beasts[0].view.x == 5.0
+    w.struck(5.0, 2.5, 3.0)
+    assert w.beasts[0].hurt
+    w.remove(9)
+    assert w.beasts.is_empty()
+    for i in 0u32..400 { w.enter(i + 100, amon.protocol.AnimalKind.WOLF) }
+    for i in 0u32..400 { w.set(i + 100, v) }
+    assert w.beasts.len() == MAX_ANIMALS
+    w.clear()
+    assert w.beasts.is_empty()
+}

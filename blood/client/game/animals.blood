@@ -1,0 +1,149 @@
+/// Los animales del lado del que juega: dónde están, cómo suenan y el aviso para juntar un cuerpo. Van aparte de los
+/// jugadores: no tienen nombre, no salen en el mapa ni estorban al construir. Qué hacen lo decide el servidor.
+namespace amon.client
+
+const MAX_BEASTS: u64 = 512
+/// Un cuerpo tirado se ofrece desde acá, mirando hacia él (menos de 45°).
+const BODY_RANGE: f64 = 3.0
+const BODY_FACING: f64 = 0.7
+/// Con el cuerpo a los pies no importa para dónde se mire.
+const BODY_TOUCH: f64 = 0.9
+
+pub struct Beast {
+    pub id: u32
+    /// `amon.protocol.AnimalKind`.
+    pub kind: u8
+    pub buffer: PoseBuffer = PoseBuffer {}
+    /// `item` es `amon.protocol.AnimalAct`.
+    pub pose: amon.entities.PlayerView = amon.entities.PlayerView { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, flags: 0, item: 0 }
+    pub seen: bool = false
+    walked: f64 = 0.0
+}
+
+// Lo que se le pide al dibujo. Todo lo demás de este archivo no lo toca.
+priv fn draw_enter(mut list: Vec<amon.entities.Entities>, id: u32, kind: u8) {
+    for e in mut list { e.animal_enter(id, kind) }
+}
+priv fn draw_pose(mut list: Vec<amon.entities.Entities>, id: u32, pose: amon.entities.PlayerView) {
+    for e in mut list { e.set_animal(id, pose) }
+}
+priv fn draw_leave(mut list: Vec<amon.entities.Entities>, id: u32) {
+    for e in mut list { e.remove_animal(id) }
+}
+
+pub fn Beast.is_dead(b: Beast) -> bool { b.pose.flags & amon.protocol.PlayerFlag.DEAD != 0 }
+
+pub fn Game.beast_at(g: Game, id: u32) -> Option<u64> { g.beasts.find_index({ b => b.id == id }) }
+
+pub fn Game.beast_enter(mut g: Game, id: u32, kind: u8) {
+    if !amon.protocol.AnimalKind.known(kind) { return }
+    g.beast_leave(id)
+    if g.beasts.len() >= MAX_BEASTS { return }
+    g.beasts.push(Beast { id, kind })
+    draw_enter(mut g.entities, id, kind)
+}
+
+pub fn Game.beast_leave(mut g: Game, id: u32) {
+    let .Some(i) = g.beast_at(id) else { return }
+    let _ = g.beasts.try_remove(i)
+    draw_leave(mut g.entities, id)
+}
+
+/// Un mundo recién levantado no sabe de los que ya estaban.
+pub fn Game.beasts_again(mut g: Game) { for i in 0..g.beasts.len() { draw_enter(mut g.entities, g.beasts[i].id, g.beasts[i].kind) } }
+
+/// Metros por pisada y volumen de un paso. Volumen 0 = no se lo oye venir.
+priv fn tread(kind: u8) -> (f64, f64) {
+    match kind {
+        amon.protocol.AnimalKind.BEAR => (1.1, 2.6)
+        amon.protocol.AnimalKind.POLAR_BEAR => (1.1, 2.6)
+        amon.protocol.AnimalKind.BOAR => (0.8, 1.7)
+        amon.protocol.AnimalKind.WOLF => (1.2, 0.55)
+        amon.protocol.AnimalKind.WHITE_WOLF => (1.2, 0.55)
+        _ => (1.3, 1.2)
+    }
+}
+
+pub fn Game.draw_beasts(mut g: Game, now: f64) {
+    let time = g.conn.clock.now(now) - amon.config.INTERP_DELAY_MS
+    for i in 0..g.beasts.len() {
+        let old = g.beasts[i].pose
+        let id = g.beasts[i].id
+        let was_seen = g.beasts[i].seen
+        let found = if time - g.beasts[i].buffer.newest() > STALE_MS { Option<amon.entities.PlayerView>.None } else { g.beasts[i].buffer.sample(time) }
+        let .Some(pose) = found else {
+            // Sin noticias se esconde, pero sigue en la lista: el tipo solo llega al entrar.
+            if was_seen {
+                draw_leave(mut g.entities, id)
+                draw_enter(mut g.entities, id, g.beasts[i].kind)
+            }
+            g.beasts[i].seen = false
+            continue
+        }
+        g.beasts[i].pose = pose
+        g.beasts[i].seen = true
+        draw_pose(mut g.entities, id, pose)
+        if !was_seen || pose.flags & amon.protocol.PlayerFlag.GROUNDED == 0 { continue }
+        let moved = (pose.x - old.x).hypot(pose.z - old.z)
+        if moved < 1.0 { g.beasts[i].walked += moved }
+        let (stride, loud) = tread(g.beasts[i].kind)
+        if g.beasts[i].walked < stride { continue }
+        g.beasts[i].walked = 0.0
+        // Agazapado no hace ruido.
+        let volume = if pose.item == amon.protocol.AnimalAct.STALK { loud * 0.25 } else { loud }
+        g.sounds.play(Sound.STEP, .Some(amon.protocol.Vec3 { x: pose.x, y: pose.y, z: pose.z }), volume)
+    }
+}
+
+/// ¿Hay un cuerpo a mano hacia donde mira?
+pub fn Game.body_near(g: Game) -> bool {
+    let s = g.predictor.state
+    let (sin, cos) = g.controls.yaw.sin_cos()
+    for b in g.beasts {
+        if !b.seen || !b.is_dead() || (b.pose.y - s.y).abs() > BODY_RANGE { continue }
+        let dx = b.pose.x - s.x
+        let dz = b.pose.z - s.z
+        let distance = dx.hypot(dz)
+        if distance > BODY_RANGE { continue }
+        if distance <= BODY_TOUCH || -sin * dx - cos * dz >= distance * BODY_FACING { return true }
+    }
+    false
+}
+
+priv fn voice_of(call: u8) -> Option<u8> {
+    match call {
+        amon.protocol.AnimalCall.HOWL => .Some(Sound.HOWL)
+        amon.protocol.AnimalCall.GROWL => .Some(Sound.GROWL)
+        amon.protocol.AnimalCall.BITE => .Some(Sound.BITE)
+        amon.protocol.AnimalCall.YELP => .Some(Sound.YELP)
+        amon.protocol.AnimalCall.GRUNT => .Some(Sound.GRUNT)
+        amon.protocol.AnimalCall.SQUEAL => .Some(Sound.SQUEAL)
+        amon.protocol.AnimalCall.ROAR => .Some(Sound.ROAR)
+        amon.protocol.AnimalCall.SNORT => .Some(Sound.SNORT)
+        amon.protocol.AnimalCall.BLEAT => .Some(Sound.BLEAT)
+        _ => .None
+    }
+}
+
+/// Se lo oye aunque no se lo vea: `pos` viene del servidor.
+pub fn Game.hear_beast(mut g: Game, call: u8, pos: amon.protocol.Vec3) {
+    if !is_near_world(pos) { return }
+    if voice_of(call) is .Some(sound) { g.sounds.play(sound, .Some(amon.protocol.Vec3 { x: pos.x, y: pos.y + 0.9, z: pos.z }), 1.0) }
+}
+
+/// Para las pruebas de navegador: `[{ id, kind, x, y, z, yaw, act, dead }]`.
+pub fn put_beasts(mut w: std.json.Writer, g: Game) {
+    w.key("animals")
+    w.begin_array()
+    for b in g.beasts {
+        if !b.seen { continue }
+        w.begin_object()
+        w.field_u64("id", b.id.to_u64())
+        w.field_u64("kind", b.kind.to_u64())
+        for (name, v) in [("x", b.pose.x), ("y", b.pose.y), ("z", b.pose.z), ("yaw", b.pose.yaw)] { if v.is_finite() { w.field_f64(name, v) } else { w.field_null(name) } }
+        w.field_u64("act", b.pose.item.to_u64())
+        w.field_bool("dead", b.is_dead())
+        w.end_object()
+    }
+    w.end_array()
+}

@@ -1,0 +1,127 @@
+/// Vista, oído y olfato. Nada se sabe a través de una pared: un ruido o un olor dicen dónde fue, no dónde está.
+namespace amon.fauna
+
+/// Alcance de los pasos: agachado casi nada.
+priv const STEP_RUN: f64 = 32.0
+priv const STEP_WALK: f64 = 15.0
+priv const STEP_CROUCH: f64 = 4.0
+/// Sin el viento a favor, el olor llega hasta acá.
+priv const SMELL_NEAR: f64 = 4.0
+/// Un ruido que llega más lejos que esto es un disparo o una explosión.
+pub const BANG: f64 = 60.0
+/// Los lobos no pasan de esto hacia un fuego o una antorcha.
+pub const FIRE_FEAR: f64 = 9.0
+pub const TORCH_FEAR: f64 = 7.0
+
+/// Cuánto llega el olor de alguien parado en `px, pz` a un animal en `x, z`.
+priv fn smell_reach(s: Senses, wind_yaw: f64, wind: f64, px: f64, pz: f64, x: f64, z: f64) -> f64 {
+    let d = flat(px, pz, x, z)
+    if d < 1e-6 { return s.smell }
+    let (sin, cos) = wind_yaw.sin_cos()
+    let along = ((x - px) * -sin + (z - pz) * -cos) / d
+    if along <= 0.3 { return SMELL_NEAR }
+    most(SMELL_NEAR, s.smell * limit(wind * 2.0, 0.0, 1.0) * limit((along - 0.3) / 0.5, 0.0, 1.0))
+}
+
+priv fn step_reach(p: Person) -> f64 {
+    let v = (p.vx * p.vx + p.vz * p.vz).sqrt()
+    if v < 0.3 { 0.0 } else if p.crouching { STEP_CROUCH } else if v > 4.2 { STEP_RUN } else { STEP_WALK }
+}
+
+/// Lo que percibe en `dt` segundos. `forest` = cuánto bosque lo tapa.
+priv fn sense<W: amon.sim.CollisionWorld>(mut a: Animal, dt: f64, now: f64, night: f64, forest: f64, around: Surroundings, mut w: W, mut work: Work, mut k: amon.sim.Scratch) {
+    let s = senses_of(a.kind)
+    let best: f64 = 0.0
+    let who: u64 = 0
+    let seen: f64 = 0.0
+    let seen_who: u64 = 0
+    for i in 0..around.people.len() {
+        let p = around.people[i]
+        let d = flat(a.x, a.z, p.x, p.z)
+        if d > 130.0 { continue }
+        let gain: f64 = 0.0
+        let smell = smell_reach(s, around.wind_yaw, around.wind, p.x, p.z, a.x, a.z)
+        if d < smell { gain += 0.12 + 0.6 * (1.0 - d / smell) }
+        let steps = step_reach(p) * s.hearing * (1.0 - 0.35 * limit(around.wind, 0.0, 1.0))
+        if d < steps { gain += 0.25 + 1.6 * (1.0 - d / steps) }
+        if gain > best {
+            best = gain
+            who = i
+        }
+        if off_nose(a, p.x, p.z) > s.cone && d > 1.5 { continue }
+        let still = p.vx * p.vx + p.vz * p.vz < 0.1
+        let range = s.sight * (1.0 - (1.0 - s.dark) * night) * (if p.crouching { 0.55 } else { 1.0 }) * (if still { 0.7 } else { 1.0 }) * (1.0 - 0.4 * forest)
+        // Con una antorcha en la mano se lo ve de lejos, sobre todo de noche.
+        if p.torch { range = most(range, s.sight * (0.6 + 0.5 * night)) }
+        if d >= range { continue }
+        let sight = 0.35 + 2.6 * (1.0 - d / range)
+        if sight > seen {
+            seen = sight
+            seen_who = i
+        }
+    }
+    a.sees = false
+    if seen > 0.0 && work.rays > 0 {
+        work.rays -= 1
+        let p = around.people[seen_who]
+        let b = stats_of(a.kind).body
+        let (sin, cos) = a.yaw.sin_cos()
+        let up = if p.crouching { 0.9 } else { 1.45 }
+        // De los ojos al pecho y, si algo lo tapa, a la cabeza: medio cuerpo atrás de un tronco también se ve a veces.
+        let ex = a.x - sin * b.head.forward * 0.6
+        let ez = a.z - cos * b.head.forward * 0.6
+        let clear = sees_point(mut w, mut k, ex, a.y + b.head.up, ez, p.x, p.y + up, p.z)
+        if clear {
+            a.sees = true
+            if seen + best > best {
+                best = seen + (if who == seen_who { best } else { 0.0 })
+                who = seen_who
+            }
+        }
+    } else if seen > 0.0 && a.focus != 0 && best == 0.0 {
+        // No hubo rayo para él en este turno: no olvida ni aprende.
+        return
+    }
+    if best > 0.0 {
+        let p = around.people[who]
+        a.suspicion = least(a.suspicion + best * dt, 1.6)
+        a.focus = p.id
+        a.last_x = p.x
+        a.last_z = p.z
+        a.last_at = now
+    } else {
+        a.suspicion = most(a.suspicion - 0.11 * dt, 0.0)
+    }
+    if a.suspicion >= 1.0 { a.aware = true } else if a.suspicion < 0.25 {
+        a.aware = false
+        if a.suspicion == 0.0 { a.focus = 0 }
+    }
+}
+
+priv fn sees_point<W: amon.sim.CollisionWorld>(mut w: W, mut k: amon.sim.Scratch, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) -> bool {
+    let hit = amon.sim.RayHit {}
+    !amon.sim.raycast_world(mut w, amon.sim.ray_between(x0, y0, z0, x1, y1, z1), mut hit, mut k)
+}
+
+/// Los ruidos de este paso: duran un instante, así que se oyen siempre, piense o no en este turno.
+priv fn hear(mut a: Animal, now: f64, around: Surroundings) {
+    if around.noises.is_empty() { return }
+    let s = senses_of(a.kind)
+    let hush = 1.0 - 0.35 * limit(around.wind, 0.0, 1.0)
+    for n in around.noises {
+        // Para un estampido no hace falta buen oído.
+        let reach = if n.radius >= BANG { n.radius } else { n.radius * s.hearing * hush }
+        let d = flat(a.x, a.z, n.x, n.z)
+        if !(d < reach) { continue }
+        a.suspicion = least(a.suspicion + 0.25 + 0.9 * (1.0 - d / reach), 1.6)
+        if a.suspicion >= 1.0 { a.aware = true }
+        // El que ve a alguien no lo pierde por un ruido de otro lado.
+        if !a.sees || n.by == a.focus {
+            a.last_x = n.x
+            a.last_z = n.z
+            a.last_at = now
+            a.focus = n.by
+        }
+        if n.radius >= BANG && d < n.radius * 0.6 { a.bang_at = now }
+    }
+}

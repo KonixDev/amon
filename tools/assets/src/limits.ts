@@ -1,10 +1,11 @@
 import { PIECES as SHARED_PIECES } from '@amon/shared/game'
 import { PieceKind } from '@amon/shared/protocol'
+import { ANIMALS, animalClips } from './animals.ts'
 import { HAND_LOOKS, HAND_POSES } from './hands.ts'
 import { PIECES } from './pieces.ts'
 
 export const MAX_FILE_BYTES = 9 * 1024 * 1024
-export const MAX_TOTAL_BYTES = 168 * 1024 * 1024
+export const MAX_TOTAL_BYTES = 176 * 1024 * 1024
 
 export interface ModelSpec {
   /** Tope de triángulos por malla: LOD0, LOD1, LOD2. */
@@ -115,6 +116,7 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
     limits: [25000, 6000, 2000],
     clips: ['idle', 'walk', 'run', 'crouch_idle', 'crouch_walk', 'jump', 'aim', 'death', 'swing', 'hurt'],
   },
+  ...Object.fromEntries(ANIMALS.map((name) => [`models/animals/${name}.glb`, { limits: [15000, 4800, 1300], maxMaterials: 1, clips: animalClips(name) }])),
   // Una mano con su antebrazo: la otra es la misma, espejada. Entre las dos, 28 mil: es lo que más cerca se mira.
   ...Object.fromEntries(Object.values(HAND_LOOKS).map((path) => [path, { limits: [14000], maxMaterials: 1, clips: HAND_POSES }])),
 }

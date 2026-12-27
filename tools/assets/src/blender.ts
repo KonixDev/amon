@@ -43,7 +43,7 @@ async function execute(script: string, args: readonly string[]): Promise<void> {
     child.exited,
   ])
   if (code !== 0) throw new Error(`Blender falló en ${script} ${args.slice(2).join(' ')}\n${out.slice(-1500)}\n${err.slice(-3000)}`)
-  for (const line of out.split('\n')) if (line.startsWith('TRIS')) console.log(line)
+  for (const line of out.split('\n')) if (/^(TRIS|PACE)/.test(line)) console.log(line)
 }
 
 export const SOURCE_DIR = join(CACHE_DIR, 'polyhaven')

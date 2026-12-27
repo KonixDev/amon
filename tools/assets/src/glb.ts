@@ -2,7 +2,7 @@ import { existsSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { type Accessor, type Document, NodeIO, type Primitive } from '@gltf-transform/core'
 import { ALL_EXTENSIONS, EXTMeshoptCompression, EXTTextureWebP } from '@gltf-transform/extensions'
-import { dedup, getBounds, prune, quantize, reorder, weld } from '@gltf-transform/functions'
+import { dedup, getBounds, prune, quantize, reorder, resample, weld } from '@gltf-transform/functions'
 import { MeshoptDecoder, MeshoptEncoder } from 'meshoptimizer'
 import sharp from 'sharp'
 import { ensureDir } from './paths.ts'
@@ -45,6 +45,12 @@ export interface PackOptions {
    * ve, comprime mucho mejor y junta los vértices que diferían en la última cifra.
    */
   steps?: Readonly<{ position: number; uv: number; normal: number }>
+  /** Saca las claves que se adivinan con las de al lado: en un clip largo son casi todas. */
+  resample?: boolean
+  /** Lado y calidad por mapa, cuando no alcanza con `textureSize`. */
+  maps?: Readonly<Partial<Record<MapKind, { size: number; quality: number }>>>
+  /** Los huesos solo giran, salvo este, que además se corre: los demás canales no dicen nada y pesan. */
+  mover?: string
 }
 
 function findMap(dir: string, material: string, kind: MapKind): string | undefined {
@@ -72,9 +78,10 @@ async function attachTextures(doc: Document, dir: string, options: PackOptions):
       const path = findMap(dir, name, kind)
       if (!path) continue
       const patches = kind === 'color' ? options.patches?.[name] : undefined
-      const image = sharp(patches ? await coverPatches(path, patches) : path).resize(size, size, { fit: 'inside', withoutEnlargement: true })
+      const own = options.maps?.[kind]
+      const image = sharp(patches ? await coverPatches(path, patches) : path).resize(own?.size ?? size, own?.size ?? size, { fit: 'inside', withoutEnlargement: true })
       const data = await (kind === 'color' && cutout ? image : image.removeAlpha())
-        .webp({ quality: kind === 'normal' ? 88 : 82, alphaQuality: 90, effort: 5, smartSubsample: true })
+        .webp({ quality: own?.quality ?? (kind === 'normal' ? 88 : 82), alphaQuality: 90, effort: 5, smartSubsample: true })
         .toBuffer()
       const texture = doc.createTexture(`${name}_${kind}`).setMimeType('image/webp').setImage(new Uint8Array(data))
       if (kind === 'color') material.setBaseColorTexture(texture).setBaseColorFactor([1, 1, 1, 1])
@@ -89,6 +96,17 @@ async function attachTextures(doc: Document, dir: string, options: PackOptions):
     if (cutout) material.setAlphaMode('MASK').setAlphaCutoff(0.4).setDoubleSided(true)
     else material.setAlphaMode('OPAQUE').setDoubleSided(false)
     if (blended) material.setAlphaMode('BLEND')
+  }
+}
+
+function keepTurns(doc: Document, mover: string): void {
+  for (const clip of doc.getRoot().listAnimations()) {
+    for (const channel of clip.listChannels()) {
+      const path = channel.getTargetPath()
+      if (path === 'rotation' || (path === 'translation' && channel.getTargetNode()?.getName() === mover)) continue
+      channel.getSampler()?.dispose()
+      channel.dispose()
+    }
   }
 }
 
@@ -110,7 +128,14 @@ export async function packModel(raw: string, target: string, options: PackOption
   const io = await gltfIO()
   const doc = await io.read(raw)
   await attachTextures(doc, dirname(raw), options)
+  // Si el material no nombra el color de vértice, Blender pone uno blanco adelante y el de verdad queda segundo.
+  for (const primitive of doc.getRoot().listMeshes().flatMap((mesh) => mesh.listPrimitives())) {
+    const painted = primitive.getAttribute('COLOR_1')
+    if (painted) primitive.setAttribute('COLOR_0', painted).setAttribute('COLOR_1', null)
+  }
   if (options.steps) roundAttributes(doc, options.steps)
+  if (options.mover !== undefined) keepTurns(doc, options.mover)
+  if (options.resample) await doc.transform(resample({ tolerance: 2e-3 }))
   await doc.transform(dedup({ keepUniqueNames: options.keepNames ?? false }), prune({ keepAttributes: true, keepLeaves: true }), weld())
   await io.write(raw.replace(/\.glb$/, '.view.glb'), doc)
   if (options.hideFar) for (const node of doc.getRoot().listNodes()) if (/^LOD[12]$/.test(node.getName())) node.setScale([0, 0, 0])

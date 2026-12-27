@@ -40,8 +40,13 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
             g.update_self(me, ack_seq, now)
             for p in players {
                 if p.id == g.player_id || !is_near_world(amon.protocol.Vec3 { x: p.x, y: p.y, z: p.z }) { continue }
+                let pose = amon.entities.PlayerView { x: p.x, y: p.y, z: p.z, yaw: p.yaw, pitch: p.pitch, flags: p.flags, item: p.item }
+                if g.beast_at(p.id) is .Some(k) {
+                    g.beasts[k].buffer.push(at, pose)
+                    continue
+                }
                 let .Some(i) = g.remote_at(p.id) else { continue }
-                g.remotes[i].buffer.push(at, amon.entities.PlayerView { x: p.x, y: p.y, z: p.z, yaw: p.yaw, pitch: p.pitch, flags: p.flags, item: p.item })
+                g.remotes[i].buffer.push(at, pose)
             }
         }
         .EntityEnter { id, kind, name, pos, vel, item } => {
@@ -49,6 +54,9 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
                 if id == g.player_id { return }
                 g.forget(id)
                 if g.remote_at(id) is .Some(i) { g.remotes[i].name = name.clone() }
+            } else if kind == amon.protocol.EntityKind.ANIMAL {
+                if id == g.player_id { return }
+                g.beast_enter(id, item)
             } else if kind == amon.protocol.EntityKind.BAG {
                 if !is_near_world(pos) || g.bags.len() >= MAX_BAGS { return }
                 g.bags.retain { bag => bag.id != id }
@@ -64,6 +72,7 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
         }
         .EntityLeave { id } => {
             g.forget(id)
+            g.beast_leave(id)
             let before = g.bags.len()
             g.bags.retain { bag => bag.id != id }
             if g.bags.len() < before { for e in mut g.entities { e.remove_bag(id) } }
@@ -146,7 +155,7 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
         .Death { killer_id, killer_name, item, distance } => {
             g.last_death = .Some(LastDeath { killer_id, killer_name: killer_name.clone(), item, distance })
             let own = killer_id != 0 && killer_id == g.player_id
-            g.die(amon.ui.DeathInfo { killer: if killer_id == 0 || own { "" } else { killer_name.clone() }, item, distance, own })
+            g.die(amon.ui.DeathInfo { killer: if (killer_id == 0 && item != amon.protocol.ItemId.NONE) || own { "" } else { killer_name.clone() }, item, distance, own })
         }
         .KillFeed { killer, victim, item } => {
             let key = next_key(mut g)
@@ -194,6 +203,7 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
         .Team { leader, mates, invites } => { g.team_changed(leader, mates, invites, now) }
         .TeamPlaces { places } => { g.team_places(places) }
         .TeamMarks { marks } => { g.team_marks(marks, now) }
+        .AnimalCall { call, pos, .. } => { g.hear_beast(call, pos) }
         _ => {}
     }
 }
@@ -276,6 +286,7 @@ priv fn Game.die(mut g: Game, move death: amon.ui.DeathInfo) {
     g.ui.menu_piece = .None
     g.ui.can_take = false
     g.ui.can_invite = false
+    g.ui.body_near = false
 }
 
 priv fn Game.action_result(mut g: Game, action: u8, code: u8, now: f64) {

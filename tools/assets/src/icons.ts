@@ -2,6 +2,7 @@
 import { basename, join } from 'node:path'
 import { chromium } from 'playwright'
 import sharp from 'sharp'
+import { rawDir, runBlender } from './blender.ts'
 import { buildIconModels, iconModelPath } from './items.ts'
 import { ASSETS_DIR, TOOL_DIR, ensureDir } from './paths.ts'
 
@@ -36,6 +37,9 @@ const ICON_MODEL: Readonly<Record<string, string>> = {
   rifle: 'bolt_rifle', green_card: 'pickup_green', blue_card: 'pickup_blue', red_card: 'pickup_red', fuse: 'pickup_fuse',
 }
 export const iconModel = (name: string): string => ICON_MODEL[name] ?? name
+
+/** Los que existen solo en Blood (etapa 3): los dibuja Blender (`blender/animal_icons.py`). */
+export const BLOOD_ICONS = ['raw_meat', 'leather', 'animal_fat'] as const
 
 const CELL = { width: 400, height: 300, margin: 6 }
 
@@ -175,7 +179,17 @@ async function fromModels(): Promise<void> {
   await drawIcons(RENDERED_ICONS)
 }
 
+export async function buildBloodIcons(): Promise<void> {
+  ensureDir(join(ASSETS_DIR, 'icons'))
+  const raw = ensureDir(rawDir('icons'))
+  await runBlender('animal_icons.py', ['-', raw])
+  await Promise.all(BLOOD_ICONS.map(async (name) => {
+    const { data, info } = await sharp(join(raw, `${name}.png`)).ensureAlpha().raw().toBuffer({ resolveWithObject: true })
+    await save(name, data, info.width, info.height)
+  }))
+}
+
 export async function buildIcons(): Promise<void> {
   ensureDir(join(ASSETS_DIR, 'icons'))
-  await Promise.all([fromSheet('sheet.webp', SHEET_ICONS), fromSheet('sheet_b.webp', SHEET_B_ICONS, true), fromModels()])
+  await Promise.all([fromSheet('sheet.webp', SHEET_ICONS), fromSheet('sheet_b.webp', SHEET_B_ICONS, true), fromModels(), buildBloodIcons()])
 }

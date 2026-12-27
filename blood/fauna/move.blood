@@ -1,0 +1,353 @@
+/// El cuerpo: girar, avanzar, no atravesar nada, no subirse a nada y no tirarse por un barranco.
+namespace amon.fauna
+
+/// Tramo más largo de un avance: menos que el espesor de una pared más el radio de la cabeza.
+priv const STRIDE: f64 = 0.12
+/// Se tolera este roce; más hondo que antes, el paso no vale.
+priv const TOUCH: f64 = 0.02
+/// Cuánto se puede acomodar por segundo alguien que quedó adentro de algo.
+priv const SQUEEZE: f64 = 3.0
+
+/// El hocico: un círculo adelante del centro, para que la cabeza no entre en las paredes.
+priv fn nose_of(b: Body) -> (f64, f64) { (b.head.forward * 0.72, b.radius * 0.62) }
+
+priv fn sunk(solids: Vec<Solid>, b: Body, x: f64, z: f64, yaw: f64) -> f64 {
+    let (ahead, small) = nose_of(b)
+    let (sin, cos) = yaw.sin_cos()
+    most(depth_at(solids, x, z, b.radius), depth_at(solids, x - sin * ahead, z - cos * ahead, small))
+}
+
+priv fn move_body<W: amon.sim.CollisionWorld>(mut a: Animal, dt: f64, people: Vec<Person>, mut w: W, mut work: Work, tick: u64) {
+    let st = stats_of(a.kind)
+    let b = st.body
+    // Sector sin cargar: espera.
+    let .Some(start) = w.ground(a.x, a.z) else {
+        a.speed = 0.0
+        a.vx = 0.0
+        a.vy = 0.0
+        a.vz = 0.0
+        return
+    }
+    let wanted = if a.going { a.want_yaw } else { a.face ?? a.yaw }
+    let off = wrap(wanted - a.yaw)
+    // Embistiendo casi no dobla; corriendo dobla menos que al paso.
+    let rate = if a.straight { 0.55 } else { st.turn * (1.0 - 0.35 * limit(a.speed / st.run, 0.0, 1.0)) }
+    let yaw = wrap(a.yaw + limit(off, -rate * dt, rate * dt))
+    // Para dar la vuelta frena; un quiebre a la carrera, casi nada.
+    let hold = if a.speed > st.run * 0.4 { limit(1.45 - off.abs() * 0.5, 0.3, 1.0) } else { limit(1.25 - off.abs() * 0.75, 0.12, 1.0) }
+    let aim = if a.going { a.want_speed * hold } else { 0.0 }
+    let change = (if aim > a.speed { 7.5 } else { 11.0 }) * dt
+    a.speed += limit(aim - a.speed, -change, change)
+    if !(a.speed > 0.01) { a.speed = 0.0 }
+    let still = a.speed == 0.0 && off.abs() < 0.01
+    // Quieto igual se mira cada tanto: pueden construirle encima.
+    if still && (tick + a.id.to_u64()) % 12 != 0 && !crowded(a, b, people, work) {
+        a.vx = 0.0
+        a.vy = 0.0
+        a.vz = 0.0
+        settle(mut a, start, mut w, b, dt)
+        return
+    }
+    let distance = a.speed * dt
+    let (ahead, _) = nose_of(b)
+    gather(mut work, mut w, a.x, a.z, ahead + b.radius + distance + 0.3)
+    let from_x = a.x
+    let from_z = a.z
+    if sunk(work.solids, b, a.x, a.z, yaw) <= most(TOUCH, sunk(work.solids, b, a.x, a.z, a.yaw)) { a.yaw = yaw }
+    let wet = if w.water(a.x, a.z) is .Some(level) { level - start } else { 0.0 }
+    let slow = if wet > DEEP { 0.35 } else if wet > 0.3 { 1.0 - 0.4 * limit((wet - 0.3) / 0.7, 0.0, 1.0) } else { 1.0 }
+    let parts = std.num.max(1, (distance / STRIDE).ceil().to_u64())
+    let step = distance * slow / parts.to_f64()
+    let ground = start
+    let edge = w.size() * 0.5 - b.radius - 1.0
+    for part in 0..parts {
+        let x0 = a.x
+        let z0 = a.z
+        let before = sunk(work.solids, b, x0, z0, a.yaw)
+        let (sin, cos) = a.yaw.sin_cos()
+        let x = x0 - sin * step
+        let z = z0 - cos * step
+        if part == 0 { push_apart(a, b, people, work, dt, mut x, mut z) }
+        push_out(work.solids, b, a.yaw, before, dt / parts.to_f64(), mut x, mut z)
+        x = limit(x, -edge, edge)
+        z = limit(z, -edge, edge)
+        if sunk(work.solids, b, x, z, a.yaw) > most(TOUCH, before) { break }
+        let moved = flat(x0, z0, x, z)
+        if moved < 1e-6 { continue }
+        let .Some(next) = w.ground(x, z) else { break }
+        let rise = (next - ground).abs()
+        if rise > MAX_CLIMB * moved + 0.0001 || (rise > moved * 0.3 && steep(mut w, x, z, next)) {
+            // Barranco: prueba de costado, siguiendo la ladera sin subirla.
+            let (gx, gz) = tilt(mut w, x0, z0, ground)
+            let len = (gx * gx + gz * gz).sqrt()
+            if len < 1e-6 { break }
+            let way = if (x - x0) * -gz + (z - z0) * gx >= 0.0 { 1.0 } else { -1.0 }
+            x = x0 - gz / len * way * moved * 0.7
+            z = z0 + gx / len * way * moved * 0.7
+            let .Some(level) = w.ground(x, z) else { break }
+            if level - ground > 0.1 * moved || ground - level > MAX_CLIMB * moved || sunk(work.solids, b, x, z, a.yaw) > most(TOUCH, before) { break }
+            next = level
+        }
+        // Al agua honda no se entra; el que ya está, sale para donde sea menos honda.
+        if w.water(x, z) is .Some(level) && level - next > DEEP && level - next > wet { break }
+        a.x = x
+        a.z = z
+        ground = next
+    }
+    a.vx = (a.x - from_x) / dt
+    a.vz = (a.z - from_z) / dt
+    let real = flat(from_x, from_z, a.x, a.z) / dt
+    if real < a.speed * 0.5 { a.speed = most(real, a.speed - 20.0 * dt) }
+    settle(mut a, ground, mut w, b, dt)
+}
+
+/// Cuánto sube el suelo por metro en x y en z.
+priv fn tilt<W: amon.sim.CollisionWorld>(mut w: W, x: f64, z: f64, here: f64) -> (f64, f64) {
+    ((w.ground(x + 0.5, z) ?? here) - (w.ground(x - 0.5, z) ?? here), (w.ground(x, z + 0.5) ?? here) - (w.ground(x, z - 0.5) ?? here))
+}
+/// Una pared de tierra: ni en diagonal.
+priv fn steep<W: amon.sim.CollisionWorld>(mut w: W, x: f64, z: f64, here: f64) -> bool {
+    let (gx, gz) = tilt(mut w, x, z, here)
+    gx * gx + gz * gz > MAX_CLIMB * MAX_CLIMB * 1.7
+}
+
+/// Alto e inclinación.
+priv fn settle<W: amon.sim.CollisionWorld>(mut a: Animal, ground: f64, mut w: W, b: Body, dt: f64) {
+    let y = ground
+    a.in_water = false
+    if w.water(a.x, a.z) is .Some(level) && level - ground > DEEP {
+        // Nada con el lomo afuera.
+        y = level - b.chest.up
+        if y < ground { y = ground }
+        a.in_water = true
+    }
+    a.vy = limit((y - a.y) / dt, -20.0, 20.0)
+    a.y = y
+    let (sin, cos) = a.yaw.sin_cos()
+    let front = w.ground(a.x - sin * b.chest.forward, a.z - cos * b.chest.forward) ?? ground
+    let back = w.ground(a.x - sin * b.rump.forward, a.z - cos * b.rump.forward) ?? ground
+    let slope = if a.in_water { 0.0 } else { limit(((front - back) / (b.chest.forward - b.rump.forward)).atan(), -0.7, 0.7) }
+    a.pitch += (slope - a.pitch) * limit(dt * 10.0, 0.0, 1.0)
+}
+
+priv fn push_out(solids: Vec<Solid>, b: Body, yaw: f64, before: f64, dt: f64, mut x: f64, mut z: f64) {
+    if solids.is_empty() { return }
+    let (ahead, small) = nose_of(b)
+    let (sin, cos) = yaw.sin_cos()
+    // El que quedó adentro de algo sale de a poco, no de un salto.
+    let left = if before > 0.1 { SQUEEZE * dt } else { 0.35 }
+    for _ in 0..4 {
+        let deep: f64 = 0.0
+        let nx: f64 = 0.0
+        let nz: f64 = 0.0
+        for s in solids {
+            let g = gap_to(s, x, z)
+            if b.radius - g.d > deep {
+                deep = b.radius - g.d
+                nx = g.nx
+                nz = g.nz
+            }
+            let h = gap_to(s, x - sin * ahead, z - cos * ahead)
+            if small - h.d > deep {
+                deep = small - h.d
+                nx = h.nx
+                nz = h.nz
+            }
+        }
+        if deep < 1e-5 || left <= 0.0 { return }
+        let by = least(deep, left)
+        left -= by
+        x += nx * by
+        z += nz * by
+    }
+}
+
+/// Entre ellos y con la gente: se corren, no se pisan.
+priv fn push_apart(a: Animal, b: Body, people: Vec<Person>, work: Work, dt: f64, mut x: f64, mut z: f64) {
+    let most_by = 2.6 * dt
+    for c in work.crowd {
+        if c.id == a.id { continue }
+        let dx = x - c.x
+        let dz = z - c.z
+        let reach = (b.radius + c.radius) * 1.25
+        let d2 = dx * dx + dz * dz
+        if d2 >= reach * reach { continue }
+        let d = d2.sqrt()
+        let by = least((reach - d) * 0.6, most_by)
+        // Dos en el mismo punto: cada uno para su lado.
+        let (nx, nz): (f64, f64) = if d > 1e-4 { (dx / d, dz / d) } else if a.id > c.id { (1.0, 0.0) } else { (-1.0, 0.0) }
+        x += nx * by
+        z += nz * by
+    }
+    for p in people {
+        let dx = x - p.x
+        let dz = z - p.z
+        let reach = b.radius + amon.sim.PLAYER_RADIUS + 0.15
+        let d2 = dx * dx + dz * dz
+        if d2 >= reach * reach || d2 < 1e-8 { continue }
+        let d = d2.sqrt()
+        let by = least(reach - d, most_by)
+        x += dx / d * by
+        z += dz / d * by
+    }
+}
+priv fn crowded(a: Animal, b: Body, people: Vec<Person>, work: Work) -> bool {
+    for c in work.crowd {
+        let reach = (b.radius + c.radius) * 1.25
+        if c.id != a.id && (a.x - c.x) * (a.x - c.x) + (a.z - c.z) * (a.z - c.z) < reach * reach { return true }
+    }
+    for p in people { if (a.x - p.x) * (a.x - p.x) + (a.z - p.z) * (a.z - p.z) < 1.2 { return true } }
+    false
+}
+
+// ───────────────────────────── elegir el rumbo ─────────────────────────────
+
+priv const FAN: u64 = 16
+
+/// De 16 rumbos, el que más acerca a la meta entre los que están libres. Deja `want_yaw` y `want_speed`.
+priv fn steer<W: amon.sim.CollisionWorld>(mut a: Animal, dt: f64, now: f64, flames: Vec<Flame>, mut w: W, mut work: Work) {
+    if !a.going { return }
+    let st = stats_of(a.kind)
+    let b = st.body
+    if a.straight {
+        a.want_yaw = heading(a.goal_x - a.x, a.goal_z - a.z)
+        a.want_speed = a.pace
+        return
+    }
+    unjam(mut a, now, mut w, mut work)
+    let tx = a.goal_x
+    let tz = a.goal_z
+    while !a.path.is_empty() {
+        let last = a.path.len() - 1
+        if now > a.path_until { a.path.clear(); break }
+        if flat(a.x, a.z, a.path[last].x, a.path[last].z) > 0.9 {
+            tx = a.path[last].x
+            tz = a.path[last].z
+            break
+        }
+        a.path.truncate(last)
+    }
+    let away = flat(a.x, a.z, tx, tz)
+    if away < 0.35 {
+        a.want_speed = 0.0
+        a.want_yaw = a.yaw
+        return
+    }
+    let to_goal = heading(tx - a.x, tz - a.z)
+    let look = limit(a.pace * 0.75 + 1.4, 2.2, 7.5)
+    gather(mut work, mut w, a.x, a.z, look + b.radius + 0.2)
+    let here = w.ground(a.x, a.z) ?? a.y
+    let best = -1000.0
+    let best_yaw = to_goal
+    let best_room: f64 = 0.0
+    let widest: f64 = 0.0
+    // Cerca de la meta no hace falta ver más allá.
+    let need = least(look, away)
+    let start_deep = depth_at(work.solids, a.x, a.z, b.radius + 0.06)
+    // De los fuegos, solo los que puede llegar a tocar: se elige una vez y no por cada rumbo.
+    work.hot.clear()
+    if family_of(a.kind) == .Wolf { for f in flames { if flat(f.x, f.z, a.x, a.z) < FIRE_FEAR + 3.0 { work.hot.push(f) } } }
+    for k in 0..FAN {
+        let turn = k.to_f64() * TAU / FAN.to_f64()
+        let yaw = to_goal + turn
+        let (sin, cos) = yaw.sin_cos()
+        let room = clear_way(work.solids, a.x, a.z, -sin, -cos, need, b.radius + 0.06, start_deep)
+        room = walkable(mut w, a.x, a.z, -sin, -cos, here, room, a.in_water)
+        if room > widest { widest = room }
+        let score = turn.cos() + 0.3 * wrap(yaw - a.yaw).cos()
+        let open = room / need
+        if open < 0.999 { score -= (1.0 - open) * 2.2 }
+        if room < 0.55 { score -= 4.0 }
+        for f in work.hot {
+            let d = flat(f.x, f.z, a.x - sin * least(need, 3.0), a.z - cos * least(need, 3.0))
+            if d < FIRE_FEAR && d < flat(f.x, f.z, a.x, a.z) + 0.2 { score -= 3.0 }
+        }
+        if score > best {
+            best = score
+            best_yaw = yaw
+            best_room = room
+        }
+    }
+    a.room = widest
+    a.want_yaw = wrap(best_yaw)
+    let pace = a.pace
+    // Llega frenando, y con poco lugar adelante no va a toda carrera.
+    pace = least(pace, 0.7 + best_room * 2.4)
+    if a.path.is_empty() && away < pace * 0.5 { pace = most(0.6, away * 2.0) }
+    a.want_speed = least(pace, a.pace)
+}
+
+/// Metros libres en una dirección, hasta `reach`.
+priv fn clear_way(solids: Vec<Solid>, x: f64, z: f64, dx: f64, dz: f64, reach: f64, radius: f64, start_deep: f64) -> f64 {
+    let clear = reach
+    for s in solids {
+        // Lo que queda atrás o lejos de la línea no molesta.
+        let ox = s.x - x
+        let oz = s.z - z
+        let along = ox * dx + oz * dz
+        if along < -s.reach - radius || along > clear + s.reach + radius { continue }
+        let across = (ox * dz - oz * dx).abs()
+        if across > s.reach + radius { continue }
+        // Avanza de a la distancia que falta para tocarlo: nunca se lo saltea.
+        let t: f64 = 0.0
+        for _ in 0..14 {
+            let g = gap_to(s, x + dx * t, z + dz * t)
+            let free = g.d - radius
+            if free < 0.02 {
+                // Pegado a algo, alejarse o ir por el costado está bien.
+                if t < 0.05 && g.nx * dx + g.nz * dz > -0.15 && start_deep > 0.0 {
+                    t += 0.25
+                    continue
+                }
+                if t < clear { clear = t }
+                break
+            }
+            t += most(free, 0.05)
+            if t >= clear { break }
+        }
+    }
+    clear
+}
+
+/// Lo que deja caminar el terreno: ni barrancos ni agua honda.
+priv fn walkable<W: amon.sim.CollisionWorld>(mut w: W, x: f64, z: f64, dx: f64, dz: f64, here: f64, room: f64, swimming: bool) -> f64 {
+    let at: f64 = 0.0
+    let level = here
+    for _ in 0..3 {
+        let next = at + least(1.2, room / 3.0 + 0.01)
+        if next > room + 0.02 { break }
+        let .Some(g) = w.ground(x + dx * next, z + dz * next) else { return at }
+        if (g - level).abs() > MAX_CLIMB * 0.92 * (next - at) { return at }
+        if !swimming && w.water(x + dx * next, z + dz * next) is .Some(s) && s - g > DEEP { return at }
+        at = next
+        level = g
+    }
+    room
+}
+
+/// Cada segundo y medio mira si avanzó. Trabado, busca un camino.
+priv fn unjam<W: amon.sim.CollisionWorld>(mut a: Animal, now: f64, mut w: W, mut work: Work) {
+    if now < a.check_at { return }
+    let moved = flat(a.x, a.z, a.check_x, a.check_z)
+    let late = now - a.check_at > 1.0
+    let expected = least(a.pace, 4.0) * 1.2
+    a.check_x = a.x
+    a.check_z = a.z
+    a.check_at = now + 1.2
+    if late || flat(a.x, a.z, a.goal_x, a.goal_z) < 1.5 {
+        a.jams = 0
+        return
+    }
+    if moved > expected * 0.3 {
+        if a.jams > 0 { a.jams -= 1 }
+        return
+    }
+    if a.jams < 20 { a.jams += 1 }
+    if work.searches == 0 {
+        a.check_at = now + 0.1
+        return
+    }
+    work.searches -= 1
+    let _ = find_path(mut work, mut w, a.x, a.z, a.goal_x, a.goal_z, stats_of(a.kind).body.radius + 0.12, mut a.path)
+    a.path_until = now + 9.0
+}

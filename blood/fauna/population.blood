@@ -1,0 +1,173 @@
+/// Quién vive dónde: aparecen lejos y sin que nadie los vea, y una zona vaciada tarda en volver a llenarse.
+namespace amon.fauna
+
+pub const ZONE: f64 = 256.0
+/// Tope con un jugador y lo que suma cada uno; nunca más de `MOST`.
+priv const FIRST_CAP: u32 = 14
+priv const EACH_CAP: u32 = 5
+pub const MOST: u32 = 64
+priv const NEAR: f64 = 110.0
+priv const FAR: f64 = 220.0
+pub const LOST: f64 = 320.0
+/// Segundos sin nada en una zona donde mataron a todo un grupo.
+priv const REST: [f64; 2] = [600.0, 900.0]
+priv const TRIES: u64 = 3
+
+@derive(Copy)
+priv struct Zone { key: u32, until: f64 }
+
+priv fn zone_key(x: f64, z: f64) -> u32 {
+    let cx = limit((x / ZONE).floor() + 512.0, 0.0, 1023.0).to_u32()
+    let cz = limit((z / ZONE).floor() + 512.0, 0.0, 1023.0).to_u32()
+    cz * 1024 + cx
+}
+priv fn rest_zone(mut f: Fauna, key: u32) {
+    let until = f.clock + f.dice.range(REST[0], REST[1])
+    for z in mut f.zones {
+        if z.key == key {
+            z.until = until
+            return
+        }
+    }
+    f.zones.push(Zone { key, until })
+}
+/// Cuántos grupos le tocan a una zona: siempre los mismos para el mismo lugar. El árido es ralo.
+priv fn room_of(key: u32, biome: u8) -> u32 {
+    let roll = (key.wrapping_mul(2_654_435_761) >> 16) % 100
+    if biome == 1 { if roll < 35 { 1 } else { 0 } } else if roll < 45 { 2 } else { 1 }
+}
+
+/// Una vez por segundo: aparecen fuera de la vista, se van los que quedaron lejos y vencen los cuerpos.
+pub fn Fauna.populate<W: amon.sim.CollisionWorld + Land>(mut f: Fauna, around: Surroundings, mut w: W, mut k: amon.sim.Scratch, mut out: Vec<Event>) {
+    if !sane(around) {
+        let clean = cleaned(around)
+        f.populate(clean, mut w, mut k, mut out)
+        return
+    }
+    if f.sweep { sweep_gone(mut f) }
+    let clock = f.clock
+    f.zones.retain { z => z.until > clock }
+    let alive: u32 = 0
+    for i in 0..f.all.len() {
+        let away = nearest_person(around.people, f.all[i].x, f.all[i].z)
+        if away > LOST || (f.all[i].dead && clock - f.all[i].dead_at > BODY_LIFE) {
+            vanish(mut f, i, mut out)
+            continue
+        }
+        if !f.all[i].dead { alive += 1 }
+    }
+    let people = around.people.len()
+    if people == 0 { return }
+    let cap = std.num.min(f.most, FIRST_CAP + EACH_CAP * std.num.min(people, 20).to_u32())
+    for _ in 0..std.num.min(TRIES, people) {
+        if alive + 1 > cap { return }
+        f.turn = (f.turn + 1) % people
+        let p = around.people[f.turn]
+        let angle = f.dice.range(0.0, TAU)
+        let r = f.dice.range(NEAR + 10.0, FAR)
+        let x = p.x + angle.cos() * r
+        let z = p.z + angle.sin() * r
+        alive += settle_group(mut f, x, z, cap - alive, around, mut w, mut k, mut out)
+    }
+}
+
+/// Prueba poner un grupo ahí. Devuelve cuántos puso.
+priv fn settle_group<W: amon.sim.CollisionWorld + Land>(mut f: Fauna, x: f64, z: f64, most_of: u32, around: Surroundings, mut w: W, mut k: amon.sim.Scratch, mut out: Vec<Event>) -> u32 {
+    let key = zone_key(x, z)
+    for rest in f.zones { if rest.key == key { return 0 } }
+    let .Some(y) = good_ground(mut w, x, z) else { return 0 }
+    let biome = w.biome(x, z)
+    let here: u32 = 0
+    for h in f.herds { if h.zone == key && h.alive > 0 { here += 1 } }
+    if here >= room_of(key, biome) { return 0 }
+    let kind = choose(mut f.dice, biome, limit(w.forest(x, z), 0.0, 1.0), around.day_time, near_water(mut w, x, z))
+    if kind == 0 { return 0 }
+    if !hidden(around.people, x, y, z, mut w, mut k) { return 0 }
+    let count: u32 = match family_of(kind) {
+        .Deer => f.dice.whole(3, 6)
+        .Boar => f.dice.whole(1, 4)
+        .Bear => 1
+        .Wolf => f.dice.whole(3, 6)
+    }
+    if count > most_of { return 0 }
+    let first: u32 = 0
+    let placed: u32 = 0
+    let stag = f.dice.chance(0.6)
+    for n in 0..count * 3 {
+        if placed == count { break }
+        let angle = f.dice.range(0.0, TAU)
+        let r = if n == 0 { 0.0 } else { f.dice.range(2.0, 8.0) }
+        let px = x + angle.cos() * r
+        let pz = z + angle.sin() * r
+        let .Some(py) = good_ground(mut w, px, pz) else { continue }
+        let taken = false
+        for a in f.all { if flat(a.x, a.z, px, pz) < 1.8 { taken = true; break } }
+        if taken || nearest_person(around.people, px, pz) < NEAR || !hidden(around.people, px, py, pz, mut w, mut k) { continue }
+        let own = if kind == amon.protocol.AnimalKind.DOE && placed == 0 && stag { amon.protocol.AnimalKind.STAG } else { kind }
+        let id = f.add(own, px, py, pz, f.dice.range(-PI, PI), first)
+        if id == 0 { continue }
+        if first == 0 { first = id }
+        placed += 1
+        out.push(.Appear { animal: id })
+    }
+    placed
+}
+
+/// Suelo firme, casi llano, seco, libre y lejos de lo construido.
+priv fn good_ground<W: amon.sim.CollisionWorld + Land>(mut w: W, x: f64, z: f64) -> Option<f64> {
+    if x.abs() > w.size() * 0.5 - 12.0 || z.abs() > w.size() * 0.5 - 12.0 || !w.wild(x, z) { return .None }
+    let .Some(y) = w.ground(x, z) else { return .None }
+    if w.water(x, z) is .Some(level) && level > y - 0.1 { return .None }
+    for i in 0..4 {
+        let (dz, dx): (f64, f64) = (i.to_f64() * TAU / 4.0).sin_cos()
+        let .Some(g) = w.ground(x + dx * 1.5, z + dz * 1.5) else { return .None }
+        if (g - y).abs() > 0.85 { return .None }
+    }
+    let work = Work {}
+    gather(mut work, mut w, x, z, 1.6)
+    if depth_at(work.solids, x, z, 1.4) > 0.0 { return .None }
+    .Some(y)
+}
+
+priv fn near_water<W: amon.sim.CollisionWorld>(mut w: W, x: f64, z: f64) -> bool {
+    for i in 0..8 {
+        let angle = i.to_f64() * TAU / 8.0
+        let px = x + angle.cos() * 24.0
+        let pz = z + angle.sin() * 24.0
+        if w.water(px, pz) is .Some(level) && level > (w.ground(px, pz) ?? level) { return true }
+    }
+    false
+}
+
+/// ¿Ninguno lo puede ver aparecer? Detrás de la mirada de cada uno, o tapado por el terreno.
+priv fn hidden<W: amon.sim.CollisionWorld>(people: Vec<Person>, x: f64, y: f64, z: f64, mut w: W, mut k: amon.sim.Scratch) -> bool {
+    for p in people {
+        let d = flat(p.x, p.z, x, z)
+        if d > 420.0 { continue }
+        if d < NEAR { return false }
+        if p.yaw is .Some(yaw) && wrap(heading(x - p.x, z - p.z) - yaw).abs() > 1.35 { continue }
+        if sees_point(mut w, mut k, p.x, p.y + 1.65, p.z, x, y + 1.3, z) { return false }
+    }
+    true
+}
+
+/// Qué animal toca según el lugar y la hora; 0 = ninguno.
+priv fn choose(mut dice: Dice, biome: u8, forest: f64, day_time: f64, water: bool) -> u8 {
+    let night = night_of(day_time)
+    let wet = if water { 1.7 } else { 1.0 }
+    let deer = (if twilight(day_time) { 2.2 } else { 1.0 }) * wet * (1.0 - 0.6 * night)
+    let wolf = 0.3 + 1.7 * night
+    let (d, b, v, o): (f64, f64, f64, f64) = match biome {
+        0 => (2.4 * deer, 0.5 + 2.0 * forest, wolf * (0.25 + 0.9 * forest), 0.15 + 0.8 * forest)
+        1 => (0.4 * deer, 1.3, 0.25 * wolf, 0.0)
+        2 => (1.8 * deer, 0.4 * forest, 1.3 * wolf, 0.6 + 0.3 * wet)
+        3 => (0.0, 0.0, 1.5 * wolf, 0.9)
+        _ => (1.0 * deer, 0.5, 0.5 * wolf, 0.2)
+    }
+    let roll = dice.next() * (d + b + v + o)
+    if roll < d { return amon.protocol.AnimalKind.DOE }
+    if roll < d + b { return amon.protocol.AnimalKind.BOAR }
+    if roll < d + b + v { return if biome == 3 { amon.protocol.AnimalKind.WHITE_WOLF } else { amon.protocol.AnimalKind.WOLF } }
+    if o <= 0.0 { return 0 }
+    if biome == 3 { amon.protocol.AnimalKind.POLAR_BEAR } else { amon.protocol.AnimalKind.BEAR }
+}

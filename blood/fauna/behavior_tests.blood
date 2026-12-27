@@ -1,0 +1,408 @@
+/// Un escenario por conducta. Los números que se miden salen con `--show-output`.
+namespace amon.fauna
+
+test "los ciervos pastan juntos y siempre hay uno con la cabeza alta" {
+    let s = ft_stage(ft_land(), 7)
+    s.around.day_time = 0.5
+    s.person(150.0, 0.0, 0.0)
+    let _ = s.pack(amon.protocol.AnimalKind.DOE, 4, 0.0, 0.0)
+    let grazing: u32 = 0
+    let watched: u32 = 0
+    let raised: [u32; 4] = [0; 4]
+    let widest: f64 = 0.0
+    let walked: f64 = 0.0
+    for _ in 0..2700 {
+        s.go()
+        let up = false
+        for i in 0..4 {
+            let act = s.f.all[i].act
+            if act == amon.protocol.AnimalAct.GRAZE { grazing += 1 }
+            if act == amon.protocol.AnimalAct.ALERT { raised[i] += 1; up = true }
+            assert s.f.all[i].speed < 4.0
+            walked += s.f.all[i].speed * FT_DT
+            for j in 0..i { widest = most(widest, flat(s.f.all[i].x, s.f.all[i].z, s.f.all[j].x, s.f.all[j].z)) }
+        }
+        if up { watched += 1 }
+    }
+    dbg("pastan ${grazing / 108}% · alguno mira ${watched / 27}% · separados hasta ${widest.floor()} m · caminaron ${(walked / 4.0).floor()} m cada uno")
+    assert grazing > 2700 && watched > 1800 && widest < 36.0 && walked > 20.0
+    for n in raised { assert n > 60 }
+}
+
+test "los ciervos avisan, huyen en zigzag y se vuelven a juntar" {
+    let s = ft_stage(ft_land(), 11)
+    s.around.day_time = 0.5
+    s.person(0.0, 100.0, 0.0)
+    let _ = s.pack(amon.protocol.AnimalKind.DOE, 5, 0.0, 0.0)
+    s.run(3.0)
+    let turns: u32 = 0
+    let side: f64 = 0.0
+    let nearest = 1000.0
+    for _ in 0..450 {
+        s.walk_to(0, s.f.herds[0].x, s.f.herds[0].z, 5.8)
+        s.go()
+        // Hacia qué lado de la huida se abre.
+        let a = s.f.all[0].yaw
+        let off = wrap(a - heading(s.f.all[0].x - s.around.people[0].x, s.f.all[0].z - s.around.people[0].z))
+        if s.f.all[0].speed > 7.0 && off.abs() > 0.25 {
+            let now = if off > 0.0 { 1.0 } else { -1.0 }
+            if now != side { turns += 1 }
+            side = now
+        }
+        for b in s.f.all { nearest = least(nearest, flat(b.x, b.z, s.around.people[0].x, s.around.people[0].z)) }
+    }
+    s.around.people[0].vx = 0.0
+    s.around.people[0].vz = 0.0
+    let far = flat(s.f.herds[0].x, s.f.herds[0].z, s.around.people[0].x, s.around.people[0].z)
+    s.run(25.0)
+    let spread: f64 = 0.0
+    for b in s.f.all { spread = most(spread, flat(b.x, b.z, s.f.herds[0].x, s.f.herds[0].z)) }
+    dbg("quiebres $turns · lo más cerca ${nearest.floor()} m · a los 15 s ${far.floor()} m · después separados ${spread.floor()} m · avisos ${s.calls[8]}")
+    assert turns >= 5 && nearest > 18.0 && far > 60.0 && spread < 45.0 && s.calls[8] > 0
+}
+
+/// Sin verlo ni oírlo, solo por el viento.
+priv fn ft_smelled(wind_yaw: f64) -> bool {
+    let w = ft_land()
+    w.wall(0.0, 20.0, 40.0, 0.2, 0.0)
+    let s = ft_stage(move w, 5)
+    s.around.wind = 0.6
+    s.around.wind_yaw = wind_yaw
+    s.person(0.0, 40.0, 0.0)
+    let _ = s.pack(amon.protocol.AnimalKind.DOE, 3, 0.0, 0.0)
+    for _ in 0..900 {
+        s.go()
+        for a in s.f.all { if a.aware { return true } }
+    }
+    false
+}
+test "huelen a favor del viento y en contra no" {
+    // Con yaw 0 el viento sopla hacia −z: de la persona a ellos.
+    assert ft_smelled(0.0)
+    assert !ft_smelled(PI)
+}
+
+priv fn ft_noticed(walled: bool, crouching: bool) -> f64 {
+    let w = ft_land()
+    if walled { w.wall(0.0, -8.0, 12.0, 0.1, 0.0) }
+    let s = ft_stage(move w, 3)
+    s.around.day_time = 0.5
+    s.person(0.0, -25.0, 0.0)
+    s.around.people[0].crouching = crouching
+    let _ = s.f.add(amon.protocol.AnimalKind.WOLF, 0.0, 0.0, 0.0, 0.0, 0)
+    for n in 0..300 {
+        s.go()
+        s.f.all[0].yaw = 0.0
+        if s.f.all[0].aware { return n.to_f64() / 30.0 }
+    }
+    99.0
+}
+test "no ven a través de una pared, y agachado cuesta más" {
+    let open = ft_noticed(false, false)
+    let low = ft_noticed(false, true)
+    dbg("lo nota a los $open s parado, $low s agachado")
+    assert open < 3.0 && low > open && low < 10.0
+    assert ft_noticed(true, false) == 99.0
+}
+
+test "un disparo se oye y mirás para donde sonó, no donde está" {
+    let w = ft_land()
+    w.wall(0.0, -30.0, 40.0, 0.2, 0.0)
+    let s = ft_stage(move w, 9)
+    s.person(0.0, -60.0, 0.0)
+    let _ = s.f.add(amon.protocol.AnimalKind.WOLF, 0.0, 0.0, 0.0, 0.0, 0)
+    s.run(1.0)
+    assert !s.f.all[0].aware
+    s.around.noises.push(Noise { x: 0.0, z: -60.0, radius: 180.0, by: 1 })
+    s.go()
+    assert s.f.all[0].last_z == -60.0 && s.f.all[0].suspicion > 0.7
+    // Se corre en silencio: el lobo sigue creyendo en el lugar viejo.
+    s.around.people[0].x = 90.0
+    s.run(1.5)
+    assert s.f.all[0].last_x == 0.0
+}
+
+test "el jabalí avisa antes de embestir y pasa de largo" {
+    let s = ft_stage(ft_land(), 21)
+    s.around.day_time = 0.5
+    s.person(0.0, 30.0, 0.0)
+    let _ = s.f.add(amon.protocol.AnimalKind.BOAR, 0.0, 0.0, 0.0, PI, 0)
+    let warned: f64 = -1.0
+    let charged: f64 = -1.0
+    let past: f64 = 0.0
+    let charges: u32 = 0
+    let before: Mode = .Calm
+    for n in 0..900 {
+        if s.around.people[0].z > 9.0 { s.walk_to(0, 0.0, 8.0, 2.0) } else { s.walk_to(0, 0.0, 9.0, 0.0) }
+        s.go()
+        let t = n.to_f64() / 30.0
+        let mode = s.f.all[0].mode
+        if warned < 0.0 && s.f.all[0].act == amon.protocol.AnimalAct.THREAT { warned = t }
+        if mode == .Charge && before != .Charge {
+            charges += 1
+            if charged < 0.0 { charged = t }
+        }
+        if mode == .Charge && charges == 1 { past = most(past, s.f.all[0].z - s.around.people[0].z) }
+        before = mode
+    }
+    dbg("avisa a los $warned s, embiste a los $charged s, pasa ${past} m, $charges embestidas, ${s.strikes} golpes, ${s.hurt} de daño")
+    assert warned >= 0.0 && charged - warned >= 1.2 && past > 3.0 && charges >= 2 && s.strikes >= 1 && s.calls[5] > 0
+}
+
+test "si te vas cuando avisa, el jabalí te deja" {
+    let s = ft_stage(ft_land(), 22)
+    s.around.day_time = 0.5
+    s.person(0.0, 24.0, 0.0)
+    let _ = s.f.add(amon.protocol.AnimalKind.BOAR, 0.0, 0.0, 0.0, PI, 0)
+    let warned = false
+    for _ in 0..900 {
+        if s.f.all[0].mode == .Threat { warned = true }
+        if warned { s.walk_to(0, 0.0, 80.0, 3.2) } else { s.walk_to(0, 0.0, 5.0, 2.0) }
+        s.go()
+        assert s.f.all[0].mode != .Charge
+    }
+    assert warned
+}
+
+test "el oso ruge, persigue corto y vuelve a su lugar" {
+    let s = ft_stage(ft_land(), 31)
+    s.around.day_time = 0.5
+    s.person(0.0, 13.0, 0.0)
+    let _ = s.f.add(amon.protocol.AnimalKind.BEAR, 0.0, 0.0, 0.0, PI, 0)
+    let roared: f64 = -1.0
+    let chased: f64 = -1.0
+    let farthest: f64 = 0.0
+    let back: f64 = -1.0
+    for n in 0..2400 {
+        let t = n.to_f64() / 30.0
+        if chased >= 0.0 { s.walk_to(0, 0.0, 220.0, 5.8) }
+        s.go()
+        if roared < 0.0 && s.f.all[0].act == amon.protocol.AnimalAct.THREAT { roared = t }
+        if chased < 0.0 && s.f.all[0].mode == .Chase { chased = t }
+        let d = flat(0.0, 0.0, s.f.all[0].x, s.f.all[0].z)
+        farthest = most(farthest, d)
+        if chased >= 0.0 && back < 0.0 && t > chased + 6.0 && d < 10.0 { back = t }
+    }
+    dbg("ruge $roared s, persigue $chased s, llega a $farthest m, vuelve a los $back s, golpes ${s.strikes}")
+    assert roared >= 0.0 && chased - roared > 1.5 && farthest > 15.0 && farthest < 50.0 && back > 0.0 && s.calls[7] > 0
+}
+test "quieto al lado de un oso, te pega fuerte" {
+    let s = ft_stage(ft_land(), 32)
+    s.person(0.0, 10.0, 0.0)
+    let _ = s.f.add(amon.protocol.AnimalKind.BEAR, 0.0, 0.0, 0.0, PI, 0)
+    s.run(9.0)
+    dbg("${s.hurt} de daño en 9 s")
+    assert s.hurt >= 76.0 && s.hurt <= 160.0
+}
+
+priv fn ft_forest() -> TestLand {
+    let w = ft_land()
+    let dice = Dice { state: 99 }
+    for _ in 0..260 {
+        let x = dice.range(-90.0, 90.0)
+        let z = dice.range(-90.0, 90.0)
+        if x.hypot(z) > 5.0 { w.tree(x, z) }
+    }
+    w.forest = 0.6
+    w
+}
+
+test "la manada te sigue sin dejarse ver, te rodea pareja y muerde de a dos como mucho" {
+    let s = ft_stage(ft_forest(), 41)
+    s.person(0.0, 0.0, 0.0)
+    // Un poco de viento les lleva el olor.
+    s.around.wind = 0.5
+    s.around.wind_yaw = PI
+    let _ = s.pack(amon.protocol.AnimalKind.WOLF, 5, 0.0, 60.0)
+    let seen: u32 = 0
+    let tailing: u32 = 0
+    let near: f64 = 0.0
+    let ring: u32 = 0
+    let gaps: f64 = 0.0
+    let widest_sum: f64 = 0.0
+    let biting: u32 = 0
+    let started: f64 = -1.0
+    let tracked: f64 = -1.0
+    for n in 0..2700 {
+        let t = n.to_f64() / 30.0
+        // Camina despacio, mirando adelante.
+        if s.f.herds[0].plan != .Surround { s.walk_to(0, 0.0, -400.0, 1.2) } else {
+            s.around.people[0].vz = 0.0
+            s.around.people[0].vx = 0.0
+        }
+        s.go()
+        let p = s.around.people[0]
+        if s.f.herds[0].plan == .Track {
+            // Los primeros segundos aúllan y se acercan.
+            if tracked < 0.0 { tracked = t }
+            if t - tracked < 7.0 { continue }
+            for a in s.f.all {
+                tailing += 1
+                near += flat(a.x, a.z, p.x, p.z)
+                if wrap(heading(a.x - p.x, a.z - p.z) - (p.yaw ?? 0.0)).abs() < 0.8 && sees_point(mut s.w, mut s.k, p.x, 1.6, p.z, a.x, 0.7, a.z) { seen += 1 }
+            }
+        }
+        if s.f.herds[0].plan == .Surround {
+            if started < 0.0 { started = t }
+            let now: u32 = 0
+            for a in s.f.all { if a.mode == .Assault { now += 1 } }
+            biting = std.num.max(biting, now)
+            if t - started > 5.0 && n % 10 == 0 {
+                // El hueco más grande entre dos vecinos del círculo.
+                let widest: f64 = 0.0
+                for a in s.f.all {
+                    let at = std.f64.atan2(a.z - p.z, a.x - p.x)
+                    let next = TAU
+                    for b in s.f.all {
+                        if b.id == a.id { continue }
+                        let turn = wrap(std.f64.atan2(b.z - p.z, b.x - p.x) - at)
+                        if turn < 0.0 { turn += TAU }
+                        next = least(next, turn)
+                    }
+                    widest = most(widest, next)
+                }
+                widest_sum += widest
+                gaps += 1.0
+                ring += 1
+            }
+        }
+    }
+    assert tailing > 0 && ring > 0
+    let shown = seen.to_f64() / tailing.to_f64()
+    dbg("te siguen a ${(near / tailing.to_f64()).floor()} m, a la vista ${(shown * 100.0).floor()}% · hueco mayor ${(widest_sum / gaps * 57.3).floor()}° de 72 · a la vez $biting · ${s.strikes} mordidas, aullidos ${s.calls[1]}, rodean a los $started s")
+    assert shown < 0.2 && near / tailing.to_f64() > 20.0 && near / tailing.to_f64() < 55.0
+    assert widest_sum / gaps < 2.3 && biting >= 1 && biting <= MAX_BITING && s.strikes > 3 && s.calls[1] > 0
+}
+
+/// 60 s de noche parado frente a cinco lobos que ya lo vieron.
+priv fn ft_night(torch: bool, fire: bool, seed: u32) -> Stage {
+    let s = ft_stage(ft_land(), seed)
+    s.person(0.0, 0.0, 0.0)
+    s.around.people[0].torch = torch
+    if fire { s.around.flames.push(Flame { x: 1.5, y: 0.0, z: 0.0 }) }
+    let first = s.pack(amon.protocol.AnimalKind.WOLF, 5, 0.0, 28.0)
+    if s.f.at(first) is .Some(i) { alert_to(mut s.f.all[i], s.f.clock, 1, 0.0, 0.0) }
+    // Lo siguen un rato antes: se cuenta desde que lo rodean.
+    for _ in 0..1200 {
+        if s.f.herds[0].plan == .Surround { break }
+        s.go()
+    }
+    assert s.f.herds[0].plan == .Surround
+    s.hurt = 0.0
+    s.strikes = 0
+    s
+}
+test "con antorcha una manada no te toca; sin ella te mata" {
+    let worst: f64 = 0.0
+    let least_dark = 1000.0
+    for seed in 1u32..=4 {
+        let lit = ft_night(true, false, seed)
+        let nearest = 100.0
+        for _ in 0..1800 {
+            lit.go()
+            for a in lit.f.all { nearest = least(nearest, flat(a.x, a.z, 0.0, 0.0)) }
+        }
+        let dark = ft_night(false, false, seed)
+        dark.run(60.0)
+        dbg("semilla $seed: con antorcha ${lit.hurt} de daño (lo más cerca $nearest m), sin ella ${dark.hurt} en 60 s")
+        worst = most(worst, lit.hurt)
+        least_dark = least(least_dark, dark.hurt)
+        assert nearest > 4.5
+    }
+    assert worst <= 15.0 && least_dark >= 100.0
+}
+test "al lado de una fogata no se acercan" {
+    let s = ft_night(false, true, 6)
+    let nearest = 100.0
+    for _ in 0..1500 {
+        s.go()
+        for a in s.f.all { nearest = least(nearest, flat(a.x, a.z, 1.5, 0.0)) }
+    }
+    dbg("con fogata: ${s.hurt} de daño, lo más cerca del fuego $nearest m")
+    assert s.hurt == 0.0 && nearest > 6.0
+}
+
+test "con la mitad de la manada muerta, se van" {
+    let s = ft_night(false, false, 8)
+    s.run(6.0)
+    let out: Vec<Event> = []
+    let killed: u32 = 0
+    while killed < 3 {
+        for i in 0..s.f.all.len() {
+            if s.f.all[i].dead { continue }
+            let id = s.f.all[i].id
+            let w = s.f.hurt(id, 500.0, 1, 0.0, 0.0, mut out)
+            assert w == .Some(Wound { damage: 150, killed: true })
+            assert s.f.hurt(id, 10.0, 1, 0.0, 0.0, mut out).is_none()
+            killed += 1
+            break
+        }
+        s.run(0.5)
+    }
+    s.run(1.0)
+    assert s.f.herds[0].plan == .Leave
+    s.hurt = 0.0
+    s.run(20.0)
+    let nearest = 1000.0
+    for a in s.f.all { if !a.dead { nearest = least(nearest, flat(a.x, a.z, 0.0, 0.0)) } }
+    dbg("los que quedan, a ${nearest.floor()} m")
+    assert nearest > 60.0 && s.hurt == 0.0
+}
+
+test "no se apilan" {
+    let s = ft_stage(ft_land(), 51)
+    s.person(0.0, 0.0, 0.0)
+    let _ = s.pack(amon.protocol.AnimalKind.WOLF, 6, 0.0, 24.0)
+    let _ = s.pack(amon.protocol.AnimalKind.BOAR, 4, 12.0, 0.0)
+    let tight: u32 = 0
+    let worst = 10.0
+    let frames: u32 = 0
+    for n in 0..1800 {
+        s.go()
+        if n < 60 { continue }
+        for i in 0..s.f.all.len() {
+            for j in 0..i {
+                let d = flat(s.f.all[i].x, s.f.all[i].z, s.f.all[j].x, s.f.all[j].z)
+                worst = least(worst, d)
+                frames += 1
+                if d < 0.45 { tight += 1 }
+            }
+        }
+    }
+    dbg("lo más juntos $worst m; pegados $tight de $frames")
+    assert tight * 200 < frames && worst > 0.15
+}
+
+test "un ciervo sin salida deja de huir cuando hace rato que no hay nadie" {
+    // Un cabo de 40 × 30 m con agua honda alrededor.
+    let w = ft_land()
+    w.ground_fn = { x, z => if x.abs() < 20.0 && z.abs() < 15.0 { 0.0 } else { -6.0 } }
+    w.water_fn = { x, z => if x.abs() < 20.0 && z.abs() < 15.0 { -1000.0 } else { -0.2 } }
+    let s = ft_stage(move w, 5)
+    s.around.day_time = 0.5
+    s.person(0.0, 0.0, 14.0)
+    let _ = s.f.add(amon.protocol.AnimalKind.DOE, 0.0, 0.0, 0.0, 0.0, 0)
+    s.run(6.0)
+    assert s.f.all[0].mode == .Flee
+    // Sigue cerca, para que el ciervo no se duerma, pero ya no lo puede percibir.
+    s.around.people[0].x = 0.0
+    s.around.people[0].z = 150.0
+    s.run(40.0)
+    assert s.f.all[0].mode != .Flee && !s.f.all[0].asleep
+}
+
+test "lejos de todos duermen quietos, y un ruido cerca los despierta recién con alguien a mano" {
+    let s = ft_stage(ft_land(), 6)
+    s.person(0.0, 0.0, 0.0)
+    let _ = s.pack(amon.protocol.AnimalKind.DOE, 4, 0.0, amon.config.RADIUS_SIM + 80.0)
+    let _ = s.pack(amon.protocol.AnimalKind.DOE, 4, 0.0, 90.0)
+    s.run(4.0)
+    let far = s.f.all[0].z
+    s.run(20.0)
+    for i in 0u64..4 { assert s.f.all[i].asleep && s.f.all[i].speed == 0.0 }
+    assert s.f.all[0].z == far
+    for i in 4u64..8 { assert !s.f.all[i].asleep }
+    s.around.people[0].z = 120.0
+    s.run(2.0)
+    assert !s.f.all[0].asleep
+}

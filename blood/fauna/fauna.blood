@@ -1,0 +1,516 @@
+/// Todos los animales, vivos y muertos: la firma pública del paquete. El cuerpo de cada cosa está en su archivo.
+/// No se guardan en la partida: la población vuelve a salir sola.
+namespace amon.fauna
+
+/// De acá para arriba, los números de animal: no chocan con lo guardado ni con los proyectiles.
+pub const FIRST_ID: u32 = 0x6000_0000
+priv const LAST_ID: u32 = 0x7fff_ffff
+/// Más allá de esto de todos, duermen.
+pub const WAKE: f64 = 190.0
+/// Cada cuántos pasos piensa cada uno: seis veces por segundo.
+priv const THINK_EVERY: u64 = 5
+/// Rayos de vista y caminos que se gastan por paso, entre todos.
+priv const RAYS: u32 = 14
+priv const SEARCHES: u32 = 1
+pub const BODY_LIFE: f64 = 300.0
+
+pub struct Fauna {
+    pub all: Vec<Animal> = []
+    pub herds: Vec<Herd> = []
+    pub clock: f64 = 0.0
+    /// Cuántos vivos, como mucho, salen solos. 0 = ninguno.
+    pub most: u32 = MOST
+    priv tick: u64 = 0
+    priv next_id: u32 = FIRST_ID
+    priv next_herd: u32 = 1
+    priv index: Map<u32, u32>
+    priv dice: Dice
+    priv zones: Vec<Zone> = []
+    /// A quién le toca que le busquen lugar cerca.
+    priv turn: u64 = 0
+    priv sweep: bool = false
+    priv work: Work = Work {}
+}
+
+/// Qué pasó al herir a uno.
+@derive(Copy, Eq)
+pub struct Wound { pub damage: u32, pub killed: bool }
+
+/// Lo que salió de un golpe al cuerpo. `count` 0 = no era herramienta para eso.
+@derive(Copy, Eq)
+pub struct Haul { pub item: u8 = 0, pub count: u32 = 0 }
+
+pub fn Fauna.new(seed: u32) -> Fauna { Fauna { index: Map.new(), dice: Dice { state: seed ^ 0x5bd1_e995 } } }
+pub fn Fauna.len(f: Fauna) -> u64 { f.all.len() }
+/// Lugar de un animal; vale hasta el próximo `step` o `populate`.
+pub fn Fauna.at(f: Fauna, id: u32) -> Option<u64> {
+    let .Some(i) = f.index.get_cloned(id) else { return .None }
+    .Some(i.to_u64())
+}
+pub fn Fauna.view(f: Fauna, i: u64) -> AnimalView {
+    let a: view Animal = f.all[i]
+    AnimalView {
+        id: a.id, kind: a.kind, x: a.x, y: a.y, z: a.z, vx: a.vx, vy: a.vy, vz: a.vz, yaw: a.yaw, pitch: a.pitch, act: a.act, dead: a.dead, in_water: a.in_water,
+    }
+}
+
+/// Un paso de la simulación (`dt` en segundos). Los que están lejos de todos duermen y no cuestan.
+pub fn Fauna.step<W: amon.sim.CollisionWorld + Land>(mut f: Fauna, around: Surroundings, dt: f64, mut w: W, mut k: amon.sim.Scratch, mut out: Vec<Event>) {
+    if !(dt > 0.0 && dt < 1.0) { return }
+    if !sane(around) {
+        let clean = cleaned(around)
+        f.step(clean, dt, mut w, mut k, mut out)
+        return
+    }
+    if f.sweep { sweep_gone(mut f) }
+    f.clock += dt
+    f.tick += 1
+    if f.all.is_empty() { return }
+    let work = std.mem.replace(mut f.work, Work {})
+    work.rays = RAYS
+    work.searches = SEARCHES
+    work.crowd.clear()
+    for a in mut f.all {
+        if a.dead { continue }
+        if (f.tick + a.id.to_u64()) % 15 == 0 || (a.asleep && !around.noises.is_empty()) {
+            a.asleep = nearest_person(around.people, a.x, a.z) > WAKE
+            if a.asleep {
+                a.speed = 0.0
+                a.vx = 0.0
+                a.vy = 0.0
+                a.vz = 0.0
+            }
+        }
+        if a.asleep { continue }
+        hear(mut a, f.clock, around)
+        work.crowd.push(Crowd { id: a.id, x: a.x, z: a.z, radius: stats_of(a.kind).body.radius })
+    }
+    let night = night_of(around.day_time)
+    let m = Moment { now: f.clock, dt: dt * THINK_EVERY.to_f64(), night, twilight: twilight(around.day_time) }
+    for n in 0..f.herds.len() {
+        if (f.tick + n) % THINK_EVERY != 0 { continue }
+        let awake = count_herd(mut f, n)
+        if !awake { continue }
+        let h = f.herds[n]
+        if h.family == .Wolf { plan_pack(mut f, n, m, around, mut w, mut work, mut out) } else { drift(mut f, n) }
+    }
+    for i in 0..f.all.len() {
+        if f.all[i].dead || f.all[i].asleep { continue }
+        let beat = (f.tick + f.all[i].id.to_u64()) % THINK_EVERY
+        if beat == 0 { think(mut f, i, m, around, mut w, mut work, mut k, mut out) }
+        // El que corre mira por dónde va más seguido.
+        if f.all[i].dead { continue }
+        if beat == 0 || (beat == 2 && f.all[i].speed > 4.5) { steer(mut f.all[i], dt, f.clock, around.flames, mut w, mut work) }
+        move_body(mut f.all[i], dt, around.people, mut w, mut work, f.tick)
+        if f.all[i].lands_at > 0.0 && f.clock >= f.all[i].lands_at { land_blow(mut f.all[i], around.people, mut w, mut k, mut out) }
+        let at = f.all[i].past_next % PAST
+        f.all[i].past[at] = Pose { at: f.clock, x: f.all[i].x, y: f.all[i].y, z: f.all[i].z, yaw: f.all[i].yaw }
+        f.all[i].past_next = at + 1
+    }
+    f.work = move work
+}
+
+priv fn sane(around: Surroundings) -> bool {
+    if !around.wind.is_finite() || !around.wind_yaw.is_finite() || !around.day_time.is_finite() { return false }
+    for p in around.people { if !person_ok(p) { return false } }
+    for f in around.flames { if !f.x.is_finite() || !f.z.is_finite() { return false } }
+    for n in around.noises { if !n.x.is_finite() || !n.z.is_finite() || !n.radius.is_finite() { return false } }
+    true
+}
+priv fn person_ok(p: Person) -> bool {
+    p.x.is_finite() && p.y.is_finite() && p.z.is_finite() && p.vx.is_finite() && p.vz.is_finite() && (p.yaw ?? 0.0).is_finite()
+}
+/// Sin lo que no sea un número: no debería pasar nunca, y si pasa no rompe a nadie.
+priv fn cleaned(around: Surroundings) -> Surroundings {
+    let c = Surroundings {
+        day_time: if around.day_time.is_finite() { around.day_time } else { 0.5 }
+        wind: if around.wind.is_finite() { around.wind } else { 0.0 }
+        wind_yaw: if around.wind_yaw.is_finite() { around.wind_yaw } else { 0.0 }
+    }
+    for p in around.people { if person_ok(p) { c.people.push(p) } }
+    for f in around.flames { if f.x.is_finite() && f.z.is_finite() { c.flames.push(f) } }
+    for n in around.noises { if n.x.is_finite() && n.z.is_finite() && n.radius.is_finite() { c.noises.push(n) } }
+    c
+}
+
+priv fn nearest_person(people: Vec<Person>, x: f64, z: f64) -> f64 {
+    let best = std.f64.INFINITY
+    for p in people {
+        let d = (p.x - x) * (p.x - x) + (p.z - z) * (p.z - z)
+        if d < best { best = d }
+    }
+    best.sqrt()
+}
+
+/// Centro y vivos del grupo, y a quién le toca mirar. Devuelve si hay alguno despierto.
+priv fn count_herd(mut f: Fauna, n: u64) -> bool {
+    let id = f.herds[n].id
+    let x: f64 = 0.0
+    let z: f64 = 0.0
+    let alive: u32 = 0
+    let awake = false
+    let first: u32 = 0
+    let leads = false
+    for a in f.all {
+        if a.herd != id || a.dead { continue }
+        x += a.x
+        z += a.z
+        alive += 1
+        if !a.asleep { awake = true }
+        if first == 0 { first = a.id }
+        if a.id == f.herds[n].leader { leads = true }
+    }
+    f.herds[n].alive = alive
+    if alive == 0 { return false }
+    f.herds[n].x = x / alive.to_f64()
+    f.herds[n].z = z / alive.to_f64()
+    if !leads { f.herds[n].leader = first }
+    if f.clock >= f.herds[n].sentry_at {
+        f.herds[n].sentry = (f.herds[n].sentry + 1) % alive
+        f.herds[n].sentry_at = f.clock + f.dice.range(3.0, 6.0)
+    }
+    if f.herds[n].sentry >= alive { f.herds[n].sentry = 0 }
+    awake
+}
+
+/// Comiendo, el grupo se va corriendo de a poco. El oso no: tiene su lugar.
+priv fn drift(mut f: Fauna, n: u64) {
+    if f.herds[n].family == .Bear || f.clock < f.herds[n].move_at { return }
+    if f.herds[n].move_at > 0.0 {
+        let angle = f.dice.range(0.0, TAU)
+        let r = f.dice.range(8.0, 20.0)
+        f.herds[n].home_x += angle.cos() * r
+        f.herds[n].home_z += angle.sin() * r
+    }
+    f.herds[n].move_at = f.clock + f.dice.range(35.0, 80.0)
+}
+
+priv fn herd_index(f: Fauna, id: u32) -> Option<u64> {
+    for n in 0..f.herds.len() { if f.herds[n].id == id { return .Some(n) } }
+    .None
+}
+
+priv fn think<W: amon.sim.CollisionWorld + Land>(mut f: Fauna, i: u64, m: Moment, around: Surroundings, mut w: W, mut work: Work, mut k: amon.sim.Scratch, mut out: Vec<Event>) {
+    let forest = limit(w.forest(f.all[i].x, f.all[i].z), 0.0, 1.0)
+    sense(mut f.all[i], m.dt, m.now, m.night, forest, around, mut w, mut work, mut k)
+    let .Some(n) = herd_index(f, f.all[i].herd) else { return }
+    // La mordida que está cayendo no se interrumpe.
+    if f.all[i].act == amon.protocol.AnimalAct.ATTACK && f.all[i].lands_at > 0.0 && f.all[i].mode != .Charge { return }
+    match f.herds[n].family {
+        .Deer => {
+            let rank: u32 = 0
+            for j in 0..i { if f.all[j].herd == f.herds[n].id && !f.all[j].dead { rank += 1 } }
+            think_deer(mut f.all[i], mut f.herds[n], mut f.dice, m, rank, around, mut out)
+        }
+        .Boar => think_boar(mut f.all[i], mut f.herds[n], mut f.dice, m, around, mut w, mut work, mut out)
+        .Bear => think_bear(mut f.all[i], mut f.herds[n], mut f.dice, m, around, mut w, mut work, mut out)
+        .Wolf => {
+            if f.herds[n].plan == .Roam && f.herds[n].prey != 0 && m.now < f.herds[n].prey_until && f.all[i].mode == .Calm && !f.all[i].aware {
+                if f.at(f.herds[n].prey) is .Some(j) && !f.all[j].dead {
+                    hunt(mut f, i, j, n, m.now, mut out)
+                    return
+                }
+            }
+            let h = f.herds[n]
+            think_wolf(mut f.all[i], h, mut f.dice, m, around, mut w, mut work, mut k, mut out)
+        }
+    }
+}
+
+/// El golpe que venía: llega si sigue al alcance y no hay nada en el medio.
+priv fn land_blow<W: amon.sim.CollisionWorld>(mut a: Animal, people: Vec<Person>, mut w: W, mut k: amon.sim.Scratch, mut out: Vec<Event>) {
+    a.lands_at = 0.0
+    let .Some(i) = person_at(people, a.focus) else { return }
+    let p = people[i]
+    let st = stats_of(a.kind)
+    if chest_to(a, p.x, p.z) > st.reach + 0.45 || off_nose(a, p.x, p.z) > 1.2 || (p.y - a.y).abs() > 1.4 { return }
+    let (sin, cos) = a.yaw.sin_cos()
+    let ahead = st.body.chest.forward
+    if !sees_point(mut w, mut k, a.x - sin * ahead, a.y + st.body.chest.up, a.z - cos * ahead, p.x, p.y + 0.8, p.z) { return }
+    out.push(.Strike { animal: a.id, target: p.id, damage: st.damage })
+}
+
+// ───────────────────────────── altas y bajas ─────────────────────────────
+
+/// Pone uno (administrador y pruebas). `herd` 0 = manada nueva; si no, el número de otro animal de la suya.
+pub fn Fauna.add(mut f: Fauna, kind: u8, x: f64, y: f64, z: f64, yaw: f64, herd: u32) -> u32 {
+    if !amon.protocol.AnimalKind.known(kind) || !x.is_finite() || !y.is_finite() || !z.is_finite() || !yaw.is_finite() { return 0 }
+    let group: u32 = 0
+    if herd != 0 && f.at(herd) is .Some(i) && family_of(f.all[i].kind) == family_of(kind) { group = f.all[i].herd }
+    let id = f.next_id
+    while f.index.contains(id) { id = if id >= LAST_ID { FIRST_ID } else { id + 1 } }
+    f.next_id = if id >= LAST_ID { FIRST_ID } else { id + 1 }
+    if herd_index(f, group) is .Some(n) {
+        f.herds[n].born += 1
+        f.herds[n].alive += 1
+    } else {
+        group = f.next_herd
+        f.next_herd = f.next_herd.wrapping_add(1)
+        if f.next_herd == 0 { f.next_herd = 1 }
+        f.herds.push(Herd { id: group, family: family_of(kind), home_x: x, home_z: z, x, z, born: 1, alive: 1, leader: id, zone: zone_key(x, z), howl_at: 0.0 })
+    }
+    f.index.insert(id, f.all.len().to_u32())
+    f.all.push(Animal { id, kind, herd: group, x, y, z, yaw: wrap(yaw), hp: stats_of(kind).hp, check_x: x, check_z: z })
+    id
+}
+
+/// Muere: queda el cuerpo.
+priv fn fall(mut f: Fauna, i: u64) {
+    f.all[i].dead = true
+    f.all[i].hp = 0.0
+    f.all[i].dead_at = f.clock
+    f.all[i].loot = loot_of(f.all[i].kind)
+    f.all[i].act = amon.protocol.AnimalAct.NONE
+    f.all[i].speed = 0.0
+    f.all[i].vx = 0.0
+    f.all[i].vy = 0.0
+    f.all[i].vz = 0.0
+    f.all[i].going = false
+    f.all[i].lands_at = 0.0
+    let .Some(n) = herd_index(f, f.all[i].herd) else { return }
+    f.herds[n].fallen += 1
+    if f.herds[n].alive > 0 { f.herds[n].alive -= 1 }
+    if f.herds[n].leader == f.all[i].id { f.herds[n].leader_dead = true }
+    if f.herds[n].alive == 0 { rest_zone(mut f, f.herds[n].zone) }
+}
+
+/// Saca las filas que se fueron; los lugares cambian.
+priv fn sweep_gone(mut f: Fauna) {
+    f.sweep = false
+    let i: u64 = 0
+    while i < f.all.len() {
+        if !f.all[i].gone {
+            i += 1
+            continue
+        }
+        let _ = f.index.remove(f.all[i].id)
+        let last = f.all.len() - 1
+        if i != last {
+            f.all.swap(i, last)
+            f.index.insert(f.all[i].id, i.to_u32())
+        }
+        f.all.truncate(last)
+    }
+    let n: u64 = 0
+    while n < f.herds.len() {
+        let id = f.herds[n].id
+        let used = false
+        for a in f.all { if a.herd == id { used = true; break } }
+        if used {
+            n += 1
+            continue
+        }
+        let last = f.herds.len() - 1
+        f.herds.swap(n, last)
+        f.herds.truncate(last)
+    }
+}
+
+priv fn vanish(mut f: Fauna, i: u64, mut out: Vec<Event>) {
+    if f.all[i].gone { return }
+    f.all[i].gone = true
+    f.all[i].dead = true
+    f.all[i].speed = 0.0
+    f.all[i].vx = 0.0
+    f.all[i].vy = 0.0
+    f.all[i].vz = 0.0
+    f.sweep = true
+    let id = f.all[i].id
+    let _ = f.index.remove(id)
+    out.push(.Vanish { animal: id })
+}
+
+/// Le pega a uno vivo. `from_x`, `from_z` = de dónde vino.
+pub fn Fauna.hurt(mut f: Fauna, id: u32, damage: f64, by: u32, from_x: f64, from_z: f64, mut out: Vec<Event>) -> Option<Wound> {
+    let .Some(i) = f.at(id) else { return .None }
+    if f.all[i].dead || !(damage > 0.0) { return .None }
+    let real = least(damage, 10000.0)
+    let given = most(1.0, (least(real, f.all[i].hp) + 0.5).floor()).to_u32()
+    f.all[i].hp -= real
+    f.all[i].asleep = false
+    let now = f.clock
+    if !(f.all[i].hp > 0.0) {
+        fall(mut f, i)
+        // Los suyos lo sienten.
+        let herd = f.all[i].herd
+        let x = f.all[i].x
+        let z = f.all[i].z
+        for a in mut f.all {
+            if a.herd != herd || a.dead || flat(a.x, a.z, x, z) > 40.0 { continue }
+            alert_to(mut a, now, by, from_x, from_z)
+        }
+        return .Some(Wound { damage: given, killed: true })
+    }
+    alert_to(mut f.all[i], now, by, from_x, from_z)
+    f.all[i].hurt_at = now
+    f.all[i].hurt_by = by
+    let family = family_of(f.all[i].kind)
+    if now >= f.all[i].voice_at || family == .Wolf {
+        f.all[i].voice_at = now + 0.8
+        let sound = match family {
+            .Deer => amon.protocol.AnimalCall.BLEAT
+            .Boar => amon.protocol.AnimalCall.SQUEAL
+            .Bear => amon.protocol.AnimalCall.ROAR
+            .Wolf => amon.protocol.AnimalCall.YELP
+        }
+        out.push(.Call { animal: id, call: sound })
+    }
+    // Mordiendo o rodeando, el golpe lo saca.
+    if family == .Wolf && (f.all[i].mode == .Assault || f.all[i].mode == .Ring) {
+        withdraw(mut f.all[i], mut f.dice, now, from_x, from_z, 1.6)
+        f.all[i].rest_until = now + f.dice.range(3.5, 6.0)
+    }
+    .Some(Wound { damage: given, killed: false })
+}
+
+priv fn alert_to(mut a: Animal, now: f64, by: u32, x: f64, z: f64) {
+    a.suspicion = 1.6
+    a.aware = true
+    a.focus = by
+    if x.is_finite() && z.is_finite() {
+        a.last_x = x
+        a.last_z = z
+        a.last_at = now
+    }
+}
+
+// ───────────────────────────── tiros ─────────────────────────────
+
+/// Dónde estaba hace `back` segundos.
+priv fn pose_at(a: Animal, clock: f64, back: f64) -> Pose {
+    let now = Pose { at: clock, x: a.x, y: a.y, z: a.z, yaw: a.yaw }
+    if a.dead || !(back > 0.0) { return now }
+    let time = clock - least(back, 0.25)
+    let before = Pose {}
+    let after = now
+    for p in a.past {
+        if p.at < 0.0 { continue }
+        if p.at <= time && p.at > before.at { before = p }
+        if p.at >= time && p.at <= after.at { after = p }
+    }
+    if before.at < 0.0 { return after }
+    if after.at - before.at < 1e-6 { return before }
+    let t = (time - before.at) / (after.at - before.at)
+    Pose { at: time, x: before.x + (after.x - before.x) * t, y: before.y + (after.y - before.y) * t, z: before.z + (after.z - before.z) * t, yaw: before.yaw + wrap(after.yaw - before.yaw) * t }
+}
+
+/// Prueba `ray` contra los animales como estaban hace `back` segundos (0 a 0,2). Pisa `hit` solo con algo más cerca:
+/// `kind` = `amon.sim.HitKind.ANIMAL` y `zone` = `HitZone.HEAD` o `TORSO`. Los muertos también frenan.
+pub fn Fauna.raycast(f: Fauna, ray: amon.sim.Ray, back: f64, mut hit: amon.sim.RayHit) -> bool {
+    let mid_x = ray.ox + ray.dx * ray.max * 0.5
+    let mid_z = ray.oz + ray.dz * ray.max * 0.5
+    let reach = ray.max * 0.5 + 6.0
+    let any = false
+    for a in f.all {
+        if a.gone || (a.x - mid_x) * (a.x - mid_x) + (a.z - mid_z) * (a.z - mid_z) > reach * reach { continue }
+        let p = pose_at(a, f.clock, back)
+        let b = stats_of(a.kind).body
+        let (sin, cos) = p.yaw.sin_cos()
+        // Del pecho a las ancas, con uno en el medio; y del pecho a la cabeza, el cuello.
+        let middle = Ball { forward: (b.chest.forward + b.rump.forward) * 0.5, up: (b.chest.up + b.rump.up) * 0.5, radius: least(b.chest.radius, b.rump.radius) }
+        let neck = Ball { forward: (b.chest.forward + b.head.forward) * 0.5, up: (b.chest.up + b.head.up) * 0.5, radius: b.head.radius }
+        for part in 0u64..5 {
+            let ball = if part == 0 { b.chest } else if part == 1 { b.rump } else if part == 2 { middle } else if part == 3 { neck } else { b.head }
+            // Echado en el piso, todo queda abajo.
+            let up = if a.dead { ball.radius * 0.8 } else { ball.up }
+            let x = p.x - sin * ball.forward
+            let z = p.z - cos * ball.forward
+            let t = ray_ball(ray, x, p.y + up, z, ball.radius)
+            if t < 0.0 || t >= hit.distance { continue }
+            hit.kind = amon.sim.HitKind.ANIMAL
+            hit.id = a.id
+            hit.zone = if part == 4 && !a.dead { amon.protocol.HitZone.HEAD } else { amon.protocol.HitZone.TORSO }
+            hit.distance = t
+            hit.x = ray.ox + ray.dx * t
+            hit.y = ray.oy + ray.dy * t
+            hit.z = ray.oz + ray.dz * t
+            hit.nx = (hit.x - x) / ball.radius
+            hit.ny = (hit.y - p.y - up) / ball.radius
+            hit.nz = (hit.z - z) / ball.radius
+            any = true
+        }
+    }
+    any
+}
+
+/// Metros hasta la esfera; negativo = no la toca.
+priv fn ray_ball(ray: amon.sim.Ray, x: f64, y: f64, z: f64, radius: f64) -> f64 {
+    let px = ray.ox - x
+    let py = ray.oy - y
+    let pz = ray.oz - z
+    let b = px * ray.dx + py * ray.dy + pz * ray.dz
+    let c = px * px + py * py + pz * pz - radius * radius
+    if c <= 0.0 { return 0.0 }
+    let disc = b * b - c
+    if b > 0.0 || disc < 0.0 { return -1.0 }
+    let t = -b - disc.sqrt()
+    if t > ray.max { -1.0 } else { t }
+}
+
+// ───────────────────────────── el cuerpo ─────────────────────────────
+
+/// Un golpe de `tool` a un cuerpo: hacha o machete sacan carne, cuero, grasa y tela; otra cosa, casi nada.
+pub fn Fauna.harvest(mut f: Fauna, id: u32, tool: u8, mut out: Vec<Event>) -> Haul {
+    let .Some(i) = f.at(id) else { return Haul {} }
+    if !f.all[i].dead || f.all[i].gone { return Haul {} }
+    let blows = blows_of(tool)
+    if blows == 0 { return Haul {} }
+    // El cuerpo aguanta lo mismo; la buena herramienta lo termina antes y las malas lo arruinan en el camino.
+    let full = loot_of(f.all[i].kind)
+    let total: u32 = 0
+    for n in full { total += n.to_u32() }
+    let left_all: u32 = 0
+    for n in f.all[i].loot { left_all += n.to_u32() }
+    // Lo que tendría que haber salido con este golpe, menos lo que ya salió.
+    let due = std.num.min(total, (total * std.num.min(f.all[i].blows + 1, 200) + blows - 1) / blows)
+    let share = std.num.max(1, due.saturating_sub(total.saturating_sub(left_all)))
+    let .Some(pick) = next_part(f.all[i]) else {
+        vanish(mut f, i, mut out)
+        return Haul {}
+    }
+    let had = f.all[i].loot[pick].to_u32()
+    let took = std.num.min(had, share)
+    f.all[i].loot[pick] = (had - took).to_u8()
+    f.all[i].blows = f.all[i].blows.wrapping_add(1)
+    // Con una piedra se rompe más de lo que se junta.
+    let kept = if blows <= 14 { took } else if f.all[i].blows % 3 == 0 { 1 } else { 0 }
+    if f.all[i].loot[0] == 0 && f.all[i].loot[1] == 0 && f.all[i].loot[2] == 0 && f.all[i].loot[3] == 0 { vanish(mut f, i, mut out) }
+    Haul { item: LOOT_ITEMS[pick], count: kept }
+}
+
+/// De lo que más falta sacar, en proporción: sale mezclado. `None` = ya no queda nada.
+priv fn next_part(a: Animal) -> Option<u64> {
+    let full = loot_of(a.kind)
+    let pick: Option<u64> = .None
+    let best = 0.0
+    for k in 0u64..4 {
+        if full[k] == 0 || a.loot[k] == 0 { continue }
+        let left = a.loot[k].to_f64() / full[k].to_f64()
+        if left > best {
+            best = left
+            pick = .Some(k)
+        }
+    }
+    pick
+}
+/// Qué objeto sale con el próximo golpe a un cuerpo.
+pub fn Fauna.next_haul(f: Fauna, id: u32) -> Option<u8> {
+    let .Some(i) = f.at(id) else { return .None }
+    if !f.all[i].dead || f.all[i].gone { return .None }
+    let .Some(k) = next_part(f.all[i]) else { return .None }
+    .Some(LOOT_ITEMS[k])
+}
+
+/// Golpes que lleva terminar un cuerpo; 0 = no sirve para eso.
+priv fn blows_of(tool: u8) -> u32 {
+    match tool {
+        amon.protocol.ItemId.MACHETE => 8
+        amon.protocol.ItemId.METAL_HATCHET => 9
+        amon.protocol.ItemId.STONE_HATCHET => 12
+        amon.protocol.ItemId.ROCK => 20
+        amon.protocol.ItemId.STONE_PICKAXE => 20
+        amon.protocol.ItemId.METAL_PICKAXE => 20
+        amon.protocol.ItemId.SPEAR => 20
+        _ => 0
+    }
+}

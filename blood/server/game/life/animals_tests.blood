@@ -1,0 +1,369 @@
+/// Animales en el servidor. Las que dicen [cerebro] necesitan el de verdad (`amon.fauna`): ponen uno y lo hacen andar.
+namespace amon.server
+
+priv const AXE_SLOT: u8 = 0
+
+/// Ana sola en el llano, sin nada en la mochila salvo `item` en la mano.
+priv fn an_alone(item: u8, extra: u16) -> Gt {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    gt_empty(mut h, a)
+    gt_set_slot(mut h, a, AXE_SLOT, item, 1, extra)
+    gt_run(mut h, 1000.0)
+    // La población se deja afuera: acá se prueba con los que uno pone.
+    for i in 0..h.game.core.fauna.len() { let old = h.game.core.fauna.view(i).id; h.game.core.hide(old); h.game.core.entity_grid.remove(old) }
+    gt_deliver_core(mut h)
+    h.game.core.fauna = amon.fauna.Fauna.new(1)
+    gt_clear(mut h, a)
+    h
+}
+/// Pone uno a `away` metros hacia -z y se lo muestra.
+priv fn an_put(mut h: Gt, kind: u8, away: f64) -> u32 {
+    let x = h.flat.x
+    let z = h.flat.z - away
+    let y = h.game.core.terrain.ground_at(x, z) ?? 0.0
+    let id = h.game.core.fauna.add(kind, x, y, z, 0.0, 0)
+    assert id >= amon.fauna.FIRST_ID
+    h.game.core.appear(id, x, z)
+    gt_deliver_core(mut h)
+    id
+}
+priv fn an_view(h: Gt, id: u32) -> amon.fauna.AnimalView {
+    let i = h.game.core.fauna.at(id) ?? { assert false; 0 }
+    h.game.core.fauna.view(i)
+}
+/// Lo mata sin pasar por un arma.
+priv fn an_kill(mut h: Gt, id: u32) {
+    let events: Vec<amon.fauna.Event> = []
+    let wound = h.game.core.fauna.hurt(id, 5000.0, 0, h.flat.x, h.flat.z, mut events)
+    assert wound is .Some(w) && w.killed
+    settle_animals(mut h.game.core, mut events)
+    gt_deliver_core(mut h)
+}
+
+test "animales: aparece, se lo ve entrar con su tipo y viaja en el Snapshot [cerebro]" {
+    let h = an_alone(amon.protocol.ItemId.ROCK, 0)
+    let id = an_put(mut h, amon.protocol.AnimalKind.BOAR, 20.0)
+    assert gt_count(h, 1, { m => m is .EntityEnter { kind: 5, name, item: 3, .. } && name == "" }) == 1
+    gt_run(mut h, 200.0)
+    assert gt_seen(h, 1).contains(id)
+    let act: u8 = 255
+    for m in h.clients[0].inbox { if m is .Snapshot { players, .. } { for p in players { if p.id == id { act = p.item } } } }
+    assert amon.protocol.AnimalAct.known(act)
+}
+
+test "animales: un tiro lo hiere con el aviso de siempre, aunque el servidor sea sin pelea entre jugadores [cerebro]" {
+    let h = an_alone(amon.protocol.ItemId.BOLT_RIFLE, 5)
+    h.game.core.rules = Rules { pvp: false, ..h.game.core.rules }
+    let id = an_put(mut h, amon.protocol.AnimalKind.BEAR, 12.0)
+    let a = an_view(h, id)
+    let from = gt_eyes(h, 1)
+    let time = wire_time(h.game.core.time)
+    gt_fire(mut h, 1, amon.protocol.Vec3 { x: a.x, y: a.y + 0.8, z: a.z }, from, time)
+    gt_run(mut h, 300.0)
+    assert gt_count(h, 1, { m => m is .HitConfirm { killed: false, damage, .. } && damage > 40 }) == 1
+    assert gt_count(h, 1, { m => m is .ImpactFx { kind: 5, .. } }) >= 1
+}
+
+test "animales: matarlo deja el cuerpo, y con el hacha se junta hasta que no queda nada [cerebro]" {
+    let h = an_alone(amon.protocol.ItemId.STONE_HATCHET, 0)
+    let id = an_put(mut h, amon.protocol.AnimalKind.STAG, 1.6)
+    an_kill(mut h, id)
+    gt_run(mut h, 200.0)
+    assert an_view(h, id).dead
+    for _ in 0u32..60 {
+        if h.game.core.fauna.at(id).is_none() { break }
+        gt_swing(mut h, 1, 0.0, -0.9)
+        gt_run(mut h, 900.0)
+    }
+    assert h.game.core.fauna.at(id).is_none()
+    assert gt_count(h, 1, { m => m is .EntityLeave { id: gone } && gone >= 0x6000_0000 }) == 1
+    assert gt_has(h, 1, amon.protocol.ItemId.RAW_MEAT) > 0 && gt_has(h, 1, amon.protocol.ItemId.LEATHER) > 0
+    assert gt_count(h, 1, { m => m is .Gathered { item: 72, count } && count > 0 }) > 0
+}
+
+test "animales: con la mochila llena no se junta, y el cuerpo queda entero [cerebro]" {
+    let h = an_alone(amon.protocol.ItemId.STONE_HATCHET, 0)
+    for slot in 1u8..30 { gt_set_slot(mut h, 1, slot, amon.protocol.ItemId.STONE, 1000, 0) }
+    let id = an_put(mut h, amon.protocol.AnimalKind.WOLF, 1.4)
+    an_kill(mut h, id)
+    gt_run(mut h, 200.0)
+    gt_clear(mut h, 1)
+    for _ in 0u32..10 { gt_swing(mut h, 1, 0.0, -0.9); gt_run(mut h, 900.0) }
+    for code in gt_codes(h, 1) { assert code == amon.protocol.ActionCode.NO_SPACE }
+    assert h.game.core.fauna.at(id).is_some() && h.game.core.bags.len() == 0
+    assert gt_count(h, 1, { m => m is .Gathered { .. } }) == 0
+}
+
+test "animales: con multiplicador, lo que no entra queda en una bolsa y no se pierde [cerebro]" {
+    let h = an_alone(amon.protocol.ItemId.STONE_HATCHET, 0)
+    h.game.core.rules = Rules { gather_rate: 100.0, ..h.game.core.rules }
+    // Una sola casilla libre: lo que da un golpe no entra entero.
+    for slot in 2u8..30 { gt_set_slot(mut h, 1, slot, amon.protocol.ItemId.STONE, 1000, 0) }
+    let id = an_put(mut h, amon.protocol.AnimalKind.BEAR, 1.6)
+    an_kill(mut h, id)
+    gt_run(mut h, 200.0)
+    gt_swing(mut h, 1, 0.0, -0.9)
+    gt_run(mut h, 200.0)
+    let held: u32 = 0
+    let left: u32 = 0
+    for item in [amon.protocol.ItemId.RAW_MEAT, amon.protocol.ItemId.LEATHER, amon.protocol.ItemId.ANIMAL_FAT, amon.protocol.ItemId.CLOTH] {
+        held += gt_has(h, 1, item)
+        for b in h.game.core.bags.rows { left += amon.game.count_item(b.bag.inventory, item) }
+    }
+    assert held > 0 && (held + left) % 100 == 0
+}
+
+test "animales: un mordisco lastima, corta la venda, y si mata lo nombra en la pantalla y en el registro [cerebro]" {
+    let h = an_alone(amon.protocol.ItemId.BANDAGE, 0)
+    let id = an_put(mut h, amon.protocol.AnimalKind.WOLF, 3.0)
+    let i = gt_row(h, 1)
+    h.game.core.players.rows[i].hp = 60
+    gt_say(mut h, 1, .UseItem { slot: 0 })
+    gt_ticks(mut h, 1)
+    assert h.game.core.players.rows[i].heal_at.is_some()
+    let me = gt_id(h, 1)
+    let events: Vec<amon.fauna.Event> = [.Strike { animal: id, target: me, damage: 20.0 }]
+    settle_animals(mut h.game.core, mut events)
+    gt_deliver_core(mut h)
+    assert gt_hp(h, 1) == 40 && h.game.core.players.rows[i].heal_at.is_none()
+    assert gt_count(h, 1, { m => m is .Hurt { damage: 20, .. } }) == 1
+    // El segundo lo mata; un tercero, al muerto, no hace nada.
+    events = [.Strike { animal: id, target: me, damage: 90.0 }, .Strike { animal: id, target: me, damage: 90.0 }]
+    settle_animals(mut h.game.core, mut events)
+    gt_deliver_core(mut h)
+    assert h.game.core.players.rows[i].dead
+    assert gt_count(h, 1, { m => m is .Death { killer_id: 0, killer_name, item: 0, .. } && killer_name == "un lobo" }) == 1
+    assert gt_count(h, 1, { m => m is .KillFeed { killer, victim, item: 0 } && killer == "un lobo" && victim == "Ana" }) == 1
+    assert h.game.core.bags.len() == 1
+}
+
+test "animales: el aullido llega lejos y un gruñido, no [cerebro]" {
+    let h = an_alone(amon.protocol.ItemId.ROCK, 0)
+    let id = an_put(mut h, amon.protocol.AnimalKind.WOLF, 20.0)
+    let far = gt_join(mut h, "Beto", 2, 300.0, 0.0)
+    gt_clear(mut h, 1)
+    let events: Vec<amon.fauna.Event> = [.Call { animal: id, call: amon.protocol.AnimalCall.HOWL }, .Call { animal: id, call: amon.protocol.AnimalCall.GROWL }]
+    settle_animals(mut h.game.core, mut events)
+    gt_deliver_core(mut h)
+    assert gt_count(h, 1, { m => m is .AnimalCall { call: 1, .. } }) == 1 && gt_count(h, 1, { m => m is .AnimalCall { call: 2, .. } }) == 1
+    assert gt_count(h, far, { m => m is .AnimalCall { call: 1, .. } }) == 1 && gt_count(h, far, { m => m is .AnimalCall { call: 2, .. } }) == 0
+}
+
+test "animales: si no entran todos en el Snapshot van los más cercanos [cerebro]" {
+    let h = an_alone(amon.protocol.ItemId.ROCK, 0)
+    let near: u32 = 0
+    let last: u32 = 0
+    for n in 0u32..300 {
+        // En una espiral: el primero, a 10 m; el último, a más de 100.
+        let away = 10.0 + n.to_f64() * 0.35
+        let (sin, cos) = (n.to_f64() * 0.7).sin_cos()
+        let x = h.flat.x + sin * away
+        let z = h.flat.z + cos * away
+        let id = h.game.core.fauna.add(amon.protocol.AnimalKind.DOE, x, h.game.core.terrain.ground_at(x, z) ?? 0.0, z, 0.0, 0)
+        h.game.core.appear(id, x, z)
+        if n == 0 { near = id }
+        last = id
+    }
+    let out: Vec<amon.protocol.PlayerSnapshot> = []
+    let s = h.game.core.sessions.at(1) ?? 99
+    list_animals(mut h.game.core, s, h.flat.x, h.flat.z, mut out)
+    assert out.len() == amon.protocol.MAX_SNAPSHOT_PLAYERS
+    let ids: Vec<u32> = []
+    for p in out { ids.push(p.id) }
+    assert ids.contains(near) && !ids.contains(last)
+    // Con jugadores ya anotados, se achica el lugar para los animales, no al revés.
+    let crowded = out.slice(0, 240)
+    list_animals(mut h.game.core, s, h.flat.x, h.flat.z, mut crowded)
+    assert crowded.len() == amon.protocol.MAX_SNAPSHOT_PLAYERS
+}
+
+test "animales: la orden de administrador pone los que se piden cerca del que la da [cerebro]" {
+    let h = an_alone(amon.protocol.ItemId.ROCK, 0)
+    assert h.game.command("animal lobo 5", mut h.out) == "Aparecieron 5 × lobo."
+    gt_deliver(mut h)
+    assert h.game.core.fauna.len() == 5
+    for i in 0u64..5 {
+        let a = h.game.core.fauna.view(i)
+        assert a.kind == amon.protocol.AnimalKind.WOLF && (a.x - h.flat.x).hypot(a.z - h.flat.z) < 25.0
+    }
+    gt_run(mut h, 200.0)
+    assert gt_count(h, 1, { m => m is .EntityEnter { kind: 5, .. } }) == 5
+}
+
+test "animales: la orden mal escrita explica cómo se usa, y sin nadie conectado no pone nada" {
+    let h = gt_new()
+    assert h.game.command("animal", mut h.out).starts_with("Se usa así: animal")
+    assert h.game.command("animal perro", mut h.out).starts_with("Se usa así: animal")
+    assert h.game.command("animal lobo 0", mut h.out).starts_with("Se usa así: animal")
+    assert h.game.command("animal lobo 61", mut h.out).starts_with("Se usa así: animal")
+    assert h.game.command("animal lobo 3", mut h.out) == Texts.NOBODY
+    assert h.game.command("animal JABALÍ", mut h.out) == Texts.NOBODY || h.game.command("animal jabali", mut h.out) == Texts.NOBODY
+    assert h.game.core.fauna.len() == 0
+}
+
+/// Radio del ruido más fuerte que hay para oír en este paso, 0 si ninguno.
+priv fn an_loudest(h: Gt) -> f64 {
+    let most = 0.0
+    for n in h.game.core.around.noises { if n.radius > most { most = n.radius } }
+    most
+}
+
+test "animales: un tiro, talar, construir y una bomba hacen ruido, y al paso siguiente ya no está" {
+    let h = an_alone(amon.protocol.ItemId.BOLT_RIFLE, 5)
+    let now = h.game.core.time
+    let from = gt_eyes(h, 1)
+    let up = amon.protocol.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    assert fire(mut h.game.core, gt_id(h, 1), 1, from, up, wire_time(now), now) == amon.protocol.ActionCode.OK
+    assert an_loudest(h) == NOISE_GUNSHOT
+    gt_ticks(mut h, 1)
+    assert an_loudest(h) == 0.0
+
+    gt_set_slot(mut h, 1, AXE_SLOT, amon.protocol.ItemId.STONE_HATCHET, 1, 0)
+    gt_run(mut h, 1500.0)
+    let _ = gt_wall(mut h, h.flat.x, h.flat.y + 1.5, h.flat.z - 1.2, 200)
+    let at = h.game.core.time
+    assert swing(mut h.game.core, gt_id(h, 1), 0.0, 0.0, wire_time(at), at) == amon.protocol.ActionCode.OK
+    assert an_loudest(h) == NOISE_WORK
+    gt_ticks(mut h, 1)
+
+    let bomb = gt_piece(mut h, amon.protocol.PieceKind.HOMEMADE_BOMB, h.flat.x + 30.0, h.flat.y, h.flat.z, 1)
+    detonate(mut h.game.core, [bomb])
+    assert an_loudest(h) == NOISE_BLAST
+    for _ in 0u32..500 { make_noise(mut h.game.core, 1.0, 2.0, 1.0, 7) }
+    assert h.game.core.around.noises.len() <= 64
+}
+
+test "animales: el tiro da en lo que se veía, no un paso antes [cerebro]" {
+    let h = an_alone(amon.protocol.ItemId.ROCK, 0)
+    let id = an_put(mut h, amon.protocol.AnimalKind.DOE, 30.0)
+    // Asustada, corre: hace falta que se mueva para notar el corrimiento.
+    let seen: Vec<(f64, amon.fauna.AnimalView)> = []
+    make_noise(mut h.game.core, h.flat.x, h.flat.z, NOISE_GUNSHOT, gt_id(h, 1))
+    for _ in 0u32..240 {
+        gt_ticks(mut h, 1)
+        let v = an_view(h, id)
+        if v.vx.hypot(v.vz) > 6.0 { seen.push((h.game.core.time, v)) }
+        if seen.len() == 8 { break }
+    }
+    assert seen.len() == 8
+    // Como dentro del paso siguiente: el reloj ya avanzó y ellos todavía no.
+    h.game.core.time += TICK_MS
+    for (time, v) in seen {
+        if h.game.core.time - time > amon.config.REWIND_MAX_MS { continue }
+        let b = amon.fauna.stats_of(v.kind).body.head
+        let x = v.x - v.yaw.sin() * b.forward
+        let z = v.z - v.yaw.cos() * b.forward
+        let hit = amon.sim.RayHit {}
+        raycast_animals(h.game.core, amon.sim.ray_between(x, v.y + 30.0, z, x, v.y, z), time, mut hit)
+        assert hit.kind == amon.sim.HitKind.ANIMAL && hit.zone == amon.protocol.HitZone.HEAD
+        // Derecho desde arriba al centro: entra justo un radio antes.
+        assert (hit.y - (v.y + b.up + b.radius)).abs() < 0.06
+    }
+}
+
+test "animales: al que se va corriendo no lo deja anotado en ningún lado [cerebro]" {
+    let h = an_alone(amon.protocol.ItemId.ROCK, 0)
+    let id = an_put(mut h, amon.protocol.AnimalKind.DOE, 20.0)
+    make_noise(mut h.game.core, h.flat.x, h.flat.z, NOISE_GUNSHOT, gt_id(h, 1))
+    for _ in 0u32..240 {
+        gt_ticks(mut h, 1)
+        let v = an_view(h, id)
+        if v.vx.hypot(v.vz) > 4.0 { break }
+    }
+    let v = an_view(h, id)
+    assert v.vx.hypot(v.vz) > 4.0
+    // Se desconecta el único que estaba.
+    h.game.handle(.Closed(1), h.now, mut h.out)
+    h.out.clear()
+    // En el mismo paso en que se van, todavía corriendo.
+    step_animals(mut h.game.core, 0.5, true)
+    assert h.game.core.fauna.at(id).is_none()
+    let left: Vec<u32> = []
+    h.game.core.entity_grid.near(v.x, v.z, 400.0, mut left)
+    assert !left.contains(id)
+}
+
+test "animales: la pared que cae con la bomba cubre igual al animal de atrás [cerebro]" {
+    let h = an_alone(amon.protocol.ItemId.ROCK, 0)
+    let id = an_put(mut h, amon.protocol.AnimalKind.BEAR, 12.0)
+    let v = an_view(h, id)
+    let before = h.game.core.fauna.all[0].hp
+    for dx in [-3.0f64, 0.0, 3.0] { let _ = gt_wall(mut h, v.x + dx, v.y + 1.5, v.z + 2.0, 1) }
+    let bomb = gt_piece(mut h, amon.protocol.PieceKind.HOMEMADE_BOMB, v.x, v.y, v.z + 2.8, 1)
+    detonate(mut h.game.core, [bomb])
+    assert h.game.core.fauna.all[0].hp == before
+}
+
+test "animales: una base llena de hornos no llena la lista de fuegos" {
+    let h = an_alone(amon.protocol.ItemId.ROCK, 0)
+    for n in 0u64..400 {
+        let id = gt_piece(mut h, amon.protocol.PieceKind.FURNACE, h.flat.x + (n % 20).to_f64() * 5.0, h.flat.y, h.flat.z + (n / 20).to_f64() * 5.0, 200)
+        let _ = h.game.core.lit.insert(id)
+    }
+    for _ in 0u32..=FLAMES_EVERY { look_around(mut h.game.core, 0.0) }
+    assert h.game.core.around.flames.len() == 128
+}
+
+test "animales: lo silvestre es lejos del agua, de los edificios y de lo que alguien construyó" {
+    let h = gt_new()
+    let _ = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let x = h.flat.x
+    let z = h.flat.z
+    assert amon.fauna.Land.wild(h.game.core.terrain, x, z)
+    let _ = gt_piece(mut h, amon.protocol.PieceKind.FOUNDATION, x + 5.0, h.flat.y, z, 200)
+    assert !amon.fauna.Land.wild(h.game.core.terrain, x, z) && amon.fauna.Land.wild(h.game.core.terrain, x + 40.0, z)
+    for s in amon.worldgen.sites_of(h.game.core.terrain.world) { assert !amon.fauna.Land.wild(h.game.core.terrain, s.x, s.z) }
+    // En el borde del mundo es mar.
+    assert !amon.fauna.Land.wild(h.game.core.terrain, 1000.0, 1000.0) && !amon.fauna.Land.wild(h.game.core.terrain, 5000.0, 0.0)
+    let forest = amon.fauna.Land.forest(h.game.core.terrain, x, z)
+    assert forest >= 0.0 && forest <= 1.0
+}
+
+test "animales: los lobos ven la antorcha en la mano y la fogata prendida, no la apagada" {
+    let h = an_alone(amon.protocol.ItemId.TORCH, 0)
+    let fire = gt_piece(mut h, amon.protocol.PieceKind.CAMPFIRE, h.flat.x + 3.0, h.flat.y, h.flat.z, 100)
+    gt_run(mut h, 1100.0)
+    assert h.game.core.around.people.len() == 1 && h.game.core.around.people[0].torch
+    assert h.game.core.around.flames.is_empty()
+    let i = h.game.core.pieces.at(fire) ?? 99
+    let wood = amon.game.create_inventory(6)
+    wood[0] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.WOOD, count: 200 }
+    h.game.core.pieces.rows[i].items = .Some(wood)
+    set_piece_on(mut h.game.core, fire, true)
+    gt_run(mut h, 1100.0)
+    assert h.game.core.around.flames.len() == 1
+}
+
+test "animales: una explosión lastima al que está cerca y no al que está lejos [cerebro]" {
+    let h = an_alone(amon.protocol.ItemId.ROCK, 0)
+    let near = an_put(mut h, amon.protocol.AnimalKind.DOE, 6.0)
+    let far = an_put(mut h, amon.protocol.AnimalKind.DOE, 25.0)
+    let a = an_view(h, near)
+    let pos = amon.protocol.Vec3 { x: a.x + 1.2, y: a.y + 0.5, z: a.z }
+    let hits = blast_animals(mut h.game.core, pos, amon.protocol.PieceKind.EXPLOSIVE_CHARGE, 4.0)
+    hurt_blasted(mut h.game.core, hits, pos, 0)
+    assert an_view(h, near).dead && !an_view(h, far).dead
+}
+
+test "animales: con veinte despiertos, un paso casi nunca pide memoria [cerebro]" {
+    let h = an_alone(amon.protocol.ItemId.ROCK, 0)
+    h.game.core.fauna.most = 0
+    for kind in [amon.protocol.AnimalKind.DOE, amon.protocol.AnimalKind.BOAR, amon.protocol.AnimalKind.WOLF, amon.protocol.AnimalKind.BEAR] {
+        let _ = call_animals(mut h.game.core, gt_id(h, 1), kind, 5)
+    }
+    // Sola contra veinte: que aguante lo que dura la medición.
+    h.game.core.players.rows[gt_row(h, 1)].hp = 1_000_000
+    gt_run(mut h, 8000.0)
+    let backlog: Vec<Backlog> = []
+    let total: u64 = 0
+    for _ in 0u32..120 {
+        h.now += TICK_MS
+        let before = std.perf.heap_allocs()
+        h.game.step(h.now, backlog, mut h.out)
+        total += std.perf.heap_allocs() - before
+        gt_deliver(mut h)
+    }
+    dbg("pedidos de memoria en 120 pasos con ${h.game.core.fauna.len()} animales: $total")
+    assert h.game.core.fauna.len() == 20 && total <= 20
+}

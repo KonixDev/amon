@@ -45,6 +45,15 @@ AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/equipo.ts /tmp/amon-equipo
 
 Dos Chrome en equipo y uno afuera, del que se mira cada mensaje que le llega. Reinicia el servidor y deja capturas.
 
+## Animales
+
+`fauna` decide y `server/game/life` aplica. Cinco escenas en Chrome, de menos de un minuto cada una y de a dos o tres a la vez (`con` y `sin` antorcha de noche contra cinco lobos; `ciervo`, `jabali` y `oso` de día), y lo que cuestan 60 despiertos con 20 jugadores simulados:
+
+```sh
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/animales.ts /tmp/amon-animales con
+bun blood/bots/pruebas/animales.ts --servidor /tmp/amon-server --bots /tmp/amon-bots      # --sin: lo mismo sin animales
+```
+
 ## Pruebas con navegador contra Blood
 
 `bun run e2e` corre contra el servidor TypeScript y saltea la tanda `sitio`, que necesita los edificios. Contra Blood (las rutas, absolutas):

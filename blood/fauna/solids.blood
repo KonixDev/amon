@@ -1,0 +1,121 @@
+/// Lo que frena a un animal, visto desde arriba. Una casa es maciza entera: ni el piso, ni lo que tiene techo, aunque
+/// la puerta esté abierta.
+namespace amon.fauna
+
+/// Algo construido cuenta si toca esta franja alrededor del suelo: un piso a ras o un techo bajo.
+priv const FLOOR_BELOW: f64 = 0.4
+priv const ROOF_ABOVE: f64 = 4.5
+/// Una piedra más baja que esto se pisa.
+priv const PEBBLE: f64 = 0.2
+
+/// Cilindro (`radius` > 0), caja (`inner` 0) o prisma, listo para medir distancias.
+@derive(Copy)
+priv struct Solid { x: f64, z: f64, reach: f64, radius: f64 = 0.0, inner: f64 = 0.0, hx: f64 = 0.0, hz: f64 = 0.0, cos: f64 = 1.0, sin: f64 = 0.0 }
+
+/// Distancia al borde (negativa adentro) y hacia dónde se sale.
+@derive(Copy)
+priv struct Gap { d: f64, nx: f64 = 1.0, nz: f64 = 0.0 }
+
+/// Memoria de trabajo de un paso: se reutiliza siempre.
+pub struct Work {
+    pub near: Vec<amon.sim.Collider> = []
+    priv solids: Vec<Solid> = []
+    priv crowd: Vec<Crowd> = []
+    priv hot: Vec<Flame> = []
+    priv nav: Nav = Nav {}
+    /// Rayos y caminos que quedan para este paso.
+    priv rays: u32 = 0
+    priv searches: u32 = 0
+}
+@derive(Copy)
+priv struct Crowd { id: u32, x: f64, z: f64, radius: f64 }
+
+/// Deja en `work.solids` lo que está a `reach` o menos de un punto.
+priv fn gather<W: amon.sim.CollisionWorld>(mut work: Work, mut w: W, x: f64, z: f64, reach: f64) {
+    work.near.clear()
+    work.solids.clear()
+    w.colliders(x - reach, z - reach, x + reach, z + reach, mut work.near)
+    for c in work.near {
+        if c.passable { continue }
+        let extent = if c.kind == amon.sim.ColliderKind.CYLINDER { c.radius } else if c.kind == amon.sim.ColliderKind.PRISM { c.inner * 2.0 } else { (c.hx * c.hx + c.hz * c.hz).sqrt() }
+        let dx = c.x - x
+        let dz = c.z - z
+        if dx * dx + dz * dz > (reach + extent) * (reach + extent) { continue }
+        if c.kind == amon.sim.ColliderKind.CYLINDER {
+            let ground = w.ground(c.x, c.z) ?? c.y
+            if c.y + c.height > ground + PEBBLE { work.solids.push(Solid { x: c.x, z: c.z, reach: extent, radius: c.radius }) }
+            continue
+        }
+        // Se compara con el suelo debajo de la caja más cercano al animal: un piso largo en una ladera empieza a ras.
+        let ground = w.ground(c.x, c.z) ?? c.y
+        let here = w.ground(x, z) ?? ground
+        let low = least(ground, here)
+        let high = most(ground, here)
+        if c.y + c.hy < low - FLOOR_BELOW || c.y - c.hy > high + ROOF_ABOVE { continue }
+        let (sin, cos) = c.yaw.sin_cos()
+        if c.kind == amon.sim.ColliderKind.PRISM {
+            work.solids.push(Solid { x: c.x, z: c.z, reach: extent, inner: c.inner, cos, sin })
+        } else {
+            work.solids.push(Solid { x: c.x, z: c.z, reach: extent, hx: c.hx, hz: c.hz, cos, sin })
+        }
+    }
+}
+
+priv fn gap_to(s: Solid, x: f64, z: f64) -> Gap {
+    let dx = x - s.x
+    let dz = z - s.z
+    if s.radius > 0.0 {
+        let d = (dx * dx + dz * dz).sqrt()
+        return if d > 1e-9 { Gap { d: d - s.radius, nx: dx / d, nz: dz / d } } else { Gap { d: -s.radius } }
+    }
+    let lx = dx * s.cos - dz * s.sin
+    let lz = dx * s.sin + dz * s.cos
+    let local = if s.inner > 0.0 { prism_gap(lx, lz, s.inner) } else { box_gap(lx, lz, s.hx, s.hz) }
+    Gap { d: local.d, nx: local.nx * s.cos + local.nz * s.sin, nz: local.nz * s.cos - local.nx * s.sin }
+}
+
+priv fn box_gap(lx: f64, lz: f64, hx: f64, hz: f64) -> Gap {
+    let ex = lx - limit(lx, -hx, hx)
+    let ez = lz - limit(lz, -hz, hz)
+    if ex != 0.0 || ez != 0.0 {
+        let d = (ex * ex + ez * ez).sqrt()
+        return Gap { d, nx: ex / d, nz: ez / d }
+    }
+    let ix = hx - lx.abs()
+    let iz = hz - lz.abs()
+    if ix < iz { Gap { d: -ix, nx: if lx < 0.0 { -1.0 } else { 1.0 }, nz: 0.0 } } else { Gap { d: -iz, nx: 0.0, nz: if lz < 0.0 { -1.0 } else { 1.0 } } }
+}
+
+priv fn prism_gap(lx: f64, lz: f64, inner: f64) -> Gap {
+    let half = inner * amon.sim.SQRT3
+    let inside = Gap { d: std.f64.NEG_INFINITY }
+    let outside = Gap { d: std.f64.INFINITY }
+    for i in 0..3 {
+        let ax = amon.sim.PRISM_NX[i]
+        let az = amon.sim.PRISM_NZ[i]
+        let out = lx * ax + lz * az - inner
+        if out <= 0.0 {
+            if out > inside.d { inside = Gap { d: out, nx: ax, nz: az } }
+            continue
+        }
+        let along = lz * ax - lx * az
+        let over = along - limit(along, -half, half)
+        let d = (out * out + over * over).sqrt()
+        if d < outside.d { outside = Gap { d, nx: (ax * out - az * over) / d, nz: (az * out + ax * over) / d } }
+    }
+    if outside.d < std.f64.INFINITY { outside } else { inside }
+}
+
+/// Lo más hundido que está un círculo en lo que haya; 0 = libre.
+priv fn depth_at(solids: Vec<Solid>, x: f64, z: f64, radius: f64) -> f64 {
+    let worst: f64 = 0.0
+    for s in solids {
+        let dx = x - s.x
+        let dz = z - s.z
+        let far = s.reach + radius
+        if dx * dx + dz * dz > far * far { continue }
+        let deep = radius - gap_to(s, x, z).d
+        if deep > worst { worst = deep }
+    }
+    worst
+}
