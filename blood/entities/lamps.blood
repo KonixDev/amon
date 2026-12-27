@@ -24,29 +24,79 @@ pub fn lamp_of(piece: u8) -> Option<LampLook> {
     }
 }
 
+/// Lo que alumbra una pieza en ese estado. Las máquinas, solo prendidas; la luz de una sala cerrada, siempre: verde con la
+/// puerta abierta, roja si no o si está por cerrarse. El color va también en el halo (`signal_of`).
+pub fn light_of(piece: u8, state: u8) -> Option<LampLook> {
+    if piece == amon.protocol.PieceKind.BEACON {
+        return .Some(LampLook { y: -0.35, z: -0.8, color: if signals_open(state) { SIGNAL_GREEN } else { SIGNAL_RED }, power: 3.2, reach: 9.0, flame: 0.0 })
+    }
+    if (state & amon.protocol.PieceState.ON) == 0 { return .None }
+    lamp_of(piece)
+}
+
+pub const SIGNAL_GREEN: u32 = 0x3dff6e
+pub const SIGNAL_RED: u32 = 0xff2f1c
+/// Con la alarma manda el rojo aunque la puerta esté abierta.
+pub fn signals_open(state: u8) -> bool { (state & amon.protocol.PieceState.ON) != 0 && (state & amon.protocol.PieceState.LOCKED) == 0 }
+
+/// El brillo que se ve de lejos sobre una lucecita: es un dibujo de cara a la cámara, no una luz.
+@derive(Copy, Eq)
+pub struct SignalLook { pub color: u32, pub x: f64, pub y: f64, pub size: f64, pub strength: f64, pub range: f64 }
+
+pub fn signal_of(piece: u8, state: u8) -> Option<SignalLook> {
+    // Cada aparato tiene dos focos, uno al lado del otro: a la izquierda de su frente el rojo y a la derecha el verde.
+    let green = if piece == amon.protocol.PieceKind.BEACON { signals_open(state) } else { piece == amon.protocol.PieceKind.EXIT_BUTTON || (state & amon.protocol.PieceState.ON) != 0 }
+    let color = if green { SIGNAL_GREEN } else { SIGNAL_RED }
+    let side: f64 = if green { -1.0 } else { 1.0 }
+    match piece {
+        amon.protocol.PieceKind.BEACON => .Some(SignalLook { color, x: side * 0.06, y: 0.105, size: 0.9, strength: 0.85, range: 190.0 })
+        amon.protocol.PieceKind.CARD_READER => .Some(SignalLook { color, x: side * 0.047, y: 0.232, size: 0.24, strength: 0.6, range: 45.0 })
+        amon.protocol.PieceKind.FUSE_BOX | amon.protocol.PieceKind.TIMED_SWITCH => .Some(SignalLook { color, x: side * 0.06, y: if piece == amon.protocol.PieceKind.FUSE_BOX { 0.545 } else { 0.348 }, size: 0.2, strength: 0.5, range: 35.0 })
+        amon.protocol.PieceKind.EXIT_BUTTON => .Some(SignalLook { color, x: 0.0, y: 0.13, size: 0.2, strength: 0.5, range: 25.0 })
+        _ => .None
+    }
+}
+
+/// Cuánto brilla la alarma en este momento, de 0,1 a 1: dos destellos por segundo.
+pub fn alarm_beat(time: f64) -> f64 { let s = (time * std.f64.TAU).sin(); 0.1 + 0.9 * s * s }
+
+/// Tamaño y fuerza del halo a esa distancia: al lado es chico y deja ver el foco, crece para no bajar de unos pocos píxeles
+/// y se apaga llegando a `range`.
+pub fn signal_size(look: SignalLook, distance: f64) -> (f64, f64) {
+    let fade = ((look.range - distance) / (look.range * 0.2)).min(1.0).max(0.0)
+    let near = (distance / 14.0).min(1.0)
+    ((look.size * (0.55 + 0.45 * near)).max(distance * 0.018 * (look.size / 0.9).max(0.5)), look.strength * fade * (0.4 + 0.6 * near))
+}
+
 pub fn lamp_slots(quality: u8) -> u64 { match quality { 0 => 2, 1 => 3, _ => 4 } }
 const LAMP_RANGE: f64 = 45.0
 const LAMP_FADE: f64 = 0.12
 
 @derive(Copy)
-pub struct LitPiece { pub id: u32, pub piece: u8, pub x: f64, pub y: f64, pub z: f64, pub yaw: f64 }
+pub struct LitPiece { pub id: u32, pub piece: u8, pub x: f64, pub y: f64, pub z: f64, pub yaw: f64, pub state: u8 = amon.protocol.PieceState.ON }
+
+/// Las luces de las salas entran solo de cerca y nunca ocupan más de un lugar: las demás son de fogatas y faroles.
+const SIGNAL_LAMP_RANGE: f64 = 16.0
 
 /// Los lugares en `lit` de las más cercanas, sin pasar de `count`.
 pub fn nearest_lit(lit: Vec<LitPiece>, x: f64, y: f64, z: f64, count: u64, mut out: Vec<u64>) {
     out.clear()
     let eye = amon.gfx.vec3(x, y, z)
+    let signals: u64 = 0
     while out.len() < count {
         let best: Option<u64> = .None
         let nearest = LAMP_RANGE
         for i in 0..lit.len() {
-            if lamp_of(lit[i].piece).is_none() || out.contains(i) { continue }
+            if light_of(lit[i].piece, lit[i].state).is_none() || out.contains(i) { continue }
             let d = eye.distance(amon.gfx.vec3(lit[i].x, lit[i].y, lit[i].z))
+            if lit[i].piece == amon.protocol.PieceKind.BEACON && (signals > 0 || d > SIGNAL_LAMP_RANGE) { continue }
             if d < nearest {
                 nearest = d
                 best = .Some(i)
             }
         }
         let .Some(i) = best else { return }
+        if lit[i].piece == amon.protocol.PieceKind.BEACON { signals += 1 }
         out.push(i)
     }
 }
@@ -77,6 +127,8 @@ pub fn Lamps.step(mut l: Lamps, dt: f64, lit: Vec<LitPiece>, eye: amon.gfx.Vec3)
     nearest_lit(lit, eye.x, eye.y, eye.z, l.slots.len(), mut l.wanted)
     for k in 0..l.slots.len() {
         let stays = if l.slots[k].at is .Some(p) { lamp_wanted(l, lit, p.id) } else { false }
+        // Cambió de color sin moverse: se toma lo nuevo en el momento.
+        if stays && l.slots[k].at is .Some(p) { for i in l.wanted { if lit[i].id == p.id { l.slots[k].at = .Some(lit[i]) } } }
         if !stays && l.slots[k].level < 0.02 {
             l.slots[k].at = .None
             for w in 0..l.wanted.len() {
@@ -94,9 +146,10 @@ pub fn Lamps.step(mut l: Lamps, dt: f64, lit: Vec<LitPiece>, eye: amon.gfx.Vec3)
 pub fn Lamps.draw(l: Lamps, mut r: amon.gfx.Renderer, fx: EffectLook) needs { amon.web.Gl } {
     for s in l.slots {
         let .Some(at) = s.at else { continue }
-        let .Some(look) = lamp_of(at.piece) else { continue }
+        let .Some(look) = light_of(at.piece, at.state) else { continue }
         let phase = at.id.to_f64()
         let beat = 1.0 + (if look.flame > 0.3 { 0.13 } else { 0.03 }) * ((l.time * 11.0 + phase).sin() + (l.time * 17.3 + phase * 2.1).sin())
+        if (at.state & amon.protocol.PieceState.LOCKED) != 0 { beat = alarm_beat(l.time) }
         let color = amon.gfx.color(look.color)
         r.point_light(amon.gfx.PointLight {
             position: amon.gfx.vec3(at.x + look.z * at.yaw.sin(), at.y + look.y, at.z + look.z * at.yaw.cos())

@@ -16,6 +16,13 @@
 - Mensajes de servidor de más de 1 MB: el archivo pasaría su tope.
 - El único `x` donde `Math.round(x)` y `(x + 0.5).floor()` no coinciden (0,49999999999999994): CONTRATOS.md fija la segunda forma.
 
+## Donde Blood se aparta a propósito
+El TypeScript quedó congelado en la etapa 2. Los archivos de `casos/` no cambian: siguen diciendo qué hace él. Lo que acá es distinto se cuenta justo y tiene prueba propia:
+- **Protocolo 4** (`config_tests`): TypeScript sigue en el 2.
+- **Objetos 48 a 53, piezas 66 a 74 y acciones 11 a 14** (tarjetas y botín militar): 20 casos de `protocol` decían que esos números se rechazan (4 de `encode_client`, 11 de `encode_server`, 2 y 3 de las lecturas). Se reconocen por el número (`is_new_client`, `is_new_server`) y se exige que sean esos y ninguno más. Lo que valen, con los mensajes 93 y 94, en `protocol/departures_tests.blood`.
+- **`fill_scrap_crate`**: después de lo de siempre puede salir un fusible. Los casos se corren contra esa primera parte (`scrap_and_bonus`), y la caja entera, en `game/loot_tests.blood`.
+- **`validate_placement`**: cerca de una sala cerrada contesta `NOT_AUTHORIZED`. Ningún caso tiene una sala: se prueba en `game/cards_tests.blood`.
+
 ## Con qué precisión
 - Sin seno, coseno, tangente ni `hypot` de por medio: f64 exacto. Es todo `worldgen` y `protocol`, los proyectiles y las cuentas de `game`.
 - Con ellos (pasos del jugador, rayos contra el mundo, formas, encastres, dispersión): igual después de redondear a f32, y 0 si da menos de 1e-9. La biblioteca de Blood y la de JavaScript difieren en 1 o 2 ulp: 83 de 545 senos probados.

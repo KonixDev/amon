@@ -15,7 +15,18 @@ pub fn glow_of(name: str) -> Option<u32> {
         _ => .None
     }
 }
+/// Al revés: rojo brillante mientras NO está prendido.
+priv fn idle_glow_of(name: str) -> Option<u32> { if name == "stop" { .Some(0xff1206) } else { .None } }
+/// `on_…` y `off_…` en el nombre de un material liso: esa malla existe solo prendida o solo apagada (una palanca, un fusible).
+priv fn shown_when(name: str) -> When { if name.starts_with("on_") { .On } else if name.starts_with("off_") { .Off } else { .Always } }
+
+/// Los focos de señal van sin quemar: con el brillo entero, el tono de la escena vuelve blanco el verde y amarillo el rojo.
+const SIGNAL_LEVEL: f64 = 0.42
+priv fn glow_tint(name: str, hex: u32) -> amon.gfx.Vec3 { amon.gfx.color(hex).scale(if name == "go" || name == "stop" { SIGNAL_LEVEL } else { 1.0 }) }
+
 const DOOR_SECONDS: f64 = 0.28
+/// La de acero pesa.
+const STEEL_SECONDS: f64 = 0.75
 /// Metros que se mueve el ojo antes de volver a elegir el detalle de todo.
 const REPLAN: f64 = 0.6
 /// Cambios de detalle por cuadro: al correr entre casas no se juntan todos en uno.
@@ -67,6 +78,8 @@ pub struct Field {
     moving: Vec<u64> = []
     trash: Vec<Copies> = []
     pub lamps: Lamps
+    /// Lucecitas de las salas cerradas (`signal_of`).
+    pub signals: Vec<LitPiece> = []
     seen: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 1.0e9, y: 0.0, z: 0.0 }
     /// Cuántas faltan mirar desde que se movió el ojo, y por dónde va.
     left: u64 = 0
@@ -77,7 +90,9 @@ pub fn Field.new(quality: u8) -> Field { Field { quality, lamps: Lamps.new(quali
 
 priv fn is_on(state: u8) -> bool { (state & amon.protocol.PieceState.ON) != 0 }
 priv fn has_lock(state: u8) -> bool { (state & amon.protocol.PieceState.HAS_LOCK) != 0 }
-pub fn wants_open(piece: u8, state: u8) -> f64 { if piece == amon.protocol.PieceKind.DOOR && (state & amon.protocol.PieceState.OPEN) != 0 { 1.0 } else { 0.0 } }
+/// Algo suelto que ya se llevaron: no está.
+priv fn is_gone(piece: u8, state: u8) -> bool { piece == amon.protocol.PieceKind.PICKUP && (state & amon.protocol.PieceState.OPEN) != 0 }
+pub fn wants_open(piece: u8, state: u8) -> f64 { if amon.game.is_hinged(piece) && (state & amon.protocol.PieceState.OPEN) != 0 { 1.0 } else { 0.0 } }
 
 @derive(Copy)
 pub struct LockPlace { pub x: f64, pub y: f64, pub z: f64, pub back: bool }
@@ -104,6 +119,9 @@ pub fn standing_matrix(at: Standing, open: f64) -> amon.gfx.Mat4 {
     // El dorso de un explosivo es +z y `pos` está en la cara tocada: el cuerpo va del lado de afuera.
     if amon.game.explosive_def(at.piece).is_some() { m.mul(shift(0.0, 0.0, -amon.game.piece_def(at.piece).hz)) } else { m }
 }
+
+/// Qué mallas se ven: con la alarma, la luz de la puerta muestra la roja aunque esté abierta.
+priv fn shows_on(at: Standing) -> bool { if at.piece == amon.protocol.PieceKind.BEACON { signals_open(at.state) } else { is_on(at.state) } }
 
 pub fn Field.size(f: Field) -> u32 { f.index.len().to_u32() }
 
@@ -138,9 +156,11 @@ priv fn drop_locks(mut f: Field, slot: u64) {
     while (try f.pieces[slot].locks.pop()).ok() is .Some(c) { f.trash.push(c) }
 }
 
-priv fn set_lit(mut f: Field, at: Standing) {
-    let lamp = LitPiece { id: at.id, piece: at.piece, x: at.x, y: at.y, z: at.z, yaw: at.yaw }
-    let on = is_on(at.state) && lamp_of(at.piece).is_some()
+priv fn set_lit(mut f: Field, at: Standing, here: bool) {
+    let lamp = LitPiece { id: at.id, piece: at.piece, x: at.x, y: at.y, z: at.z, yaw: at.yaw, state: at.state }
+    let on = here && light_of(at.piece, at.state).is_some()
+    f.signals.retain { s => s.id != at.id }
+    if here && signal_of(at.piece, at.state).is_some() { f.signals.push(lamp) }
     for i in 0..f.lit.len() {
         if f.lit[i].id != at.id { continue }
         if on { f.lit[i] = lamp } else {
@@ -153,6 +173,10 @@ priv fn set_lit(mut f: Field, at: Standing) {
 }
 
 pub fn Field.set(mut f: Field, next: Standing) {
+    if is_gone(next.piece, next.state) {
+        f.remove(next.id)
+        return
+    }
     let kind = kind_of(mut f, next.piece, next.tier)
     let goal = wants_open(next.piece, next.state)
     let slot: u64 = 0
@@ -179,7 +203,7 @@ pub fn Field.set(mut f: Field, next: Standing) {
         wait(mut f, slot)
     }
     touch(mut f, slot)
-    set_lit(mut f, next)
+    set_lit(mut f, next, true)
     if f.pieces[slot].open != goal && !f.pieces[slot].moving {
         f.pieces[slot].moving = true
         f.moving.push(slot)
@@ -191,7 +215,7 @@ pub fn Field.remove(mut f: Field, id: u32) {
     drop_copies(mut f, slot)
     f.pieces[slot].alive = false
     f.free.push(slot)
-    set_lit(mut f, Standing { state: 0, ..f.pieces[slot].at })
+    set_lit(mut f, f.pieces[slot].at, false)
 }
 
 pub fn Field.clear(mut f: Field) {
@@ -272,10 +296,17 @@ priv fn figure_from(mut f: Field, mut r: amon.gfx.Renderer, one: amon.gfx.Loaded
                 add_bundle(mut list, key, .Always, look, lod, g)
                 continue
             }
+            let when = shown_when(look.name)
             g.tint(look.color)
-            if glow is .Some(hex) {
+            if when != .Always {
+                add_bundle(mut list, "flat", when, flat_look(), lod, g)
+            } else if idle_glow_of(look.name) is .Some(hex) {
+                add_bundle(mut list, "flat", .On, flat_look(), lod, g)
+                g.tint(glow_tint(look.name, hex))
+                add_bundle(mut list, "bright", .Off, bright_look(), lod, g)
+            } else if glow is .Some(hex) {
                 add_bundle(mut list, "flat", .Off, flat_look(), lod, g)
-                g.tint(amon.gfx.color(hex))
+                g.tint(glow_tint(look.name, hex))
                 add_bundle(mut list, "bright", .On, bright_look(), lod, g)
             } else { add_bundle(mut list, "flat", .Always, flat_look(), lod, g) }
         }
@@ -353,7 +384,7 @@ priv fn refresh(mut f: Field, mut r: amon.gfx.Renderer, slot: u64, force: bool) 
     let lod = choose_lod(distance, (def.hx * def.hx + def.hy * def.hy + def.hz * def.hz).sqrt(), f.quality, f.pieces[slot].lod)
     let changed = force || lod != f.pieces[slot].lod
     f.pieces[slot].lod = lod
-    if changed && f.pieces[slot].body is .Some(body) { show_copies(f, mut r, body, lod, is_on(at.state)) }
+    if changed && f.pieces[slot].body is .Some(body) { show_copies(f, mut r, body, lod, shows_on(at)) }
     if f.pieces[slot].locks.len() > 0 {
         let lock_lod = std.num.max(choose_lod(distance, 0.15, f.quality, -1), 1)
         for i in 0..f.pieces[slot].locks.len() { show_copies(f, mut r, f.pieces[slot].locks[i], lock_lod, (at.state & amon.protocol.PieceState.LOCKED) != 0) }
@@ -403,7 +434,7 @@ priv fn turn_doors(mut f: Field, mut r: amon.gfx.Renderer, dt: f64) {
     for k in 0..f.moving.len() {
         let slot = f.moving[k]
         let goal = wants_open(f.pieces[slot].at.piece, f.pieces[slot].at.state)
-        let step = dt / DOOR_SECONDS
+        let step = dt / (if f.pieces[slot].at.piece == amon.protocol.PieceKind.SECURITY_DOOR { STEEL_SECONDS } else { DOOR_SECONDS })
         let open = f.pieces[slot].open
         f.pieces[slot].open = if goal > open { (open + step).min(goal) } else { (open - step).max(goal) }
         if f.pieces[slot].alive { place(f, mut r, slot) }
@@ -458,6 +489,19 @@ pub fn Field.draw(f: Field, mut r: amon.gfx.Renderer, look: EffectLook) needs { 
         r.push(if b.shadow { amon.gfx.Draw { batch: b.batch, material: b.material, visible: false, cast: amon.gfx.CAST_ALL } } else { amon.gfx.Draw { batch: b.batch, material: b.material } })
     }
     f.lamps.draw(mut r, look)
+    let eye = r.camera.position
+    for s in f.signals {
+        let .Some(signal) = signal_of(s.piece, s.state) else { continue }
+        // Adelante del aparato y un poco hacia el ojo: si no, la pared del dorso se come medio halo.
+        let front = amon.game.piece_def(s.piece).hz + 0.03
+        let at = amon.gfx.vec3(s.x - s.yaw.sin() * front + s.yaw.cos() * signal.x, s.y + signal.y, s.z - s.yaw.cos() * front - s.yaw.sin() * signal.x)
+        let distance = eye.distance(at)
+        let (size, strength) = signal_size(signal, distance)
+        if strength <= 0.0 { continue }
+        if (s.state & amon.protocol.PieceState.LOCKED) != 0 { strength *= alarm_beat(f.lamps.time) }
+        if distance > 1.0 { at = at.add_scaled(eye.sub(at).normalize(), (size * 0.45).min(0.5)) }
+        look.sprite(mut r, look.glow, at, size, size, amon.gfx.color(signal.color), strength)
+    }
 }
 
 /// Compila en la carga los programas de los lotes, así el primer modelo que llega no traba el cuadro.

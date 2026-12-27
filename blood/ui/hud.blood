@@ -12,7 +12,8 @@ priv fn draw_hud(mut d: Dom, v: ViewState, s: UiState, now: f64) {
     let ranged = amon.game.ranged_of(held.item)
     let zoomed = s.aiming && ranged.is_some()
     let full = s.panel == .Inventory
-    d.open_key("div", "hud", 1)
+    let hot = playing && (s.radiation.rate > 0.0 || s.radiation.dose > 0)
+    d.open_key("div", if hot { "hud hot" } else { "hud" }, 1)
     if playing {
         // Abajo de todo lo demás.
         draw_beacons(mut d, v, s, zoomed)
@@ -53,6 +54,7 @@ priv fn draw_hud(mut d: Dom, v: ViewState, s: UiState, now: f64) {
     if playing {
         if s.panel == .None || s.panel == .Chat { draw_center(mut d, v, s) }
         draw_claim(mut d, s.claim, now)
+        if s.panel != .Map { draw_clocks(mut d, s, now) }
         d.open_key("div", "gathered", 9)
         for g in s.gathered {
             d.open_key("p", "", g.key)
@@ -66,6 +68,8 @@ priv fn draw_hud(mut d: Dom, v: ViewState, s: UiState, now: f64) {
             draw_belt(mut d, s)
             draw_vitals(mut d, s, held, ranged)
         }
+        // Con el inventario abierto va arriba de todo: lo dibuja `draw_workspace`.
+        if hot && !full { draw_radiation(mut d, s.radiation) }
     }
     d.close()
 }
@@ -77,7 +81,8 @@ priv fn draw_belt(mut d: Dom, s: UiState) {
         d.open("div", if i == s.selected { "slot selected" } else { "slot" })
         d.leaf("em", "", "${i + 1}")
         item_icon(mut d, slot.item)
-        if slot.count > 1 { d.leaf("b", "", "${slot.count}") }
+        if amon.game.card_uses(slot.item) > 0 { d.leaf("b", "uses", RoomText.uses(amon.game.uses_left(slot))) }
+        else if slot.count > 1 { d.leaf("b", "", "${slot.count}") }
         d.close()
     }
     d.close()
@@ -107,6 +112,47 @@ priv fn draw_vital(mut d: Dom, name: str, value: u32, max: f64, class: str) {
     d.close()
     d.close()
     d.leaf("b", "", "$value")
+    d.close()
+}
+
+/// Cuánto le queda a la corriente, a un interruptor o al lector: el número grande se lee corriendo.
+priv fn draw_clocks(mut d: Dom, s: UiState, now: f64) {
+    if s.clocks.is_empty() { return }
+    d.open_key("div", "clocks", 13)
+    for i in 0..std.num.min(s.clocks.len(), MAX_CLOCKS) {
+        let c = s.clocks[i]
+        let left = (c.until - now).max(0.0)
+        d.open_key("div", if left < 10_000.0 { "clock hurry" } else { "clock" }, c.piece_id)
+        d.leaf("span", "", RoomText.clock(c.piece))
+        d.leaf("b", "", RoomText.left(left))
+        d.open("div", "")
+        d.open("i", "")
+        // De a décimas: la barra no cambia el árbol en cada cuadro.
+        d.style("transform", "scaleX(${number_text(((left / 250.0).ceil() * 250.0 / c.total_ms.max(1.0)).min(1.0))})")
+        d.close()
+        d.close()
+        d.close()
+    }
+    d.close()
+}
+
+/// El medidor: cuánta lleva encima, con la marca desde donde hace daño, y si donde está parado suma o baja.
+priv fn draw_radiation(mut d: Dom, r: RadiationInfo) {
+    let harm = r.dose.to_f64() > amon.game.DOSE_SAFE
+    d.open_key("div", if harm { "radiation harm" } else { "radiation" }, 14)
+    d.attr("role", "status")
+    d.leaf("u", "trefoil", "")
+    d.leaf("span", "", RoomText.RADIATION)
+    d.leaf("b", "", "${r.dose}")
+    d.open("div", "")
+    d.open("i", "")
+    d.style("transform", "scaleX(${number_text((r.dose.to_f64() / amon.game.DOSE_MAX).min(1.0))})")
+    d.close()
+    d.open("em", "")
+    d.style("left", "${number_text(amon.game.DOSE_SAFE / amon.game.DOSE_MAX * 100.0)}%")
+    d.close()
+    d.close()
+    d.leaf("small", "", if harm { RoomText.HARM } else if r.shielded { RoomText.SHIELDED } else if r.rate > 0.0 { RoomText.rate(r.rate) } else { RoomText.FALLING })
     d.close()
 }
 
@@ -144,7 +190,13 @@ priv fn draw_center(mut d: Dom, v: ViewState, s: UiState) {
         d.close()
         d.close()
     }
-    if s.target is .Some(target) && target.tap is .Some(tap) { draw_use(mut d, v, 1, HudText.verb(tap), .None, false) }
+    if s.target is .Some(target) {
+        if target.missing is .Some(what) {
+            d.open_key("p", if what == .Running { "use ready" } else { "use lacks" }, 5)
+            d.text(RoomText.missing(what, target.level))
+            d.close()
+        } else if target.tap is .Some(tap) { draw_use(mut d, v, 1, RoomText.verb(tap, target.level), .None, false) }
+    }
     if s.can_take { draw_use(mut d, v, 2, HudText.TAKE, .None, false) }
     if s.can_invite { draw_use(mut d, v, 5, TeamText.INVITE_LOOKED, .None, false) }
     if s.target is .Some(target) {
@@ -173,7 +225,7 @@ priv fn draw_build(mut d: Dom, v: ViewState, s: UiState, build: BuildHint) {
     d.open_key("div", if ok { "build ok" } else { "build bad" }, 2)
     d.leaf("strong", "", piece_name(build.piece))
     if !object { d.text(" ${HudText.cost(costs[0].count, item_name(costs[0].item), amon.game.count_item(s.inventory, costs[0].item))}") }
-    if s.notice.is_none() { d.leaf("p", "", if !ok { code_text(build.code) } else if object { HudText.PLACE } else { HudText.BUILD }) }
+    if s.notice.is_none() { d.leaf("p", "", if build.near_room { RoomText.TOO_CLOSE } else if !ok { code_text(build.code) } else if object { HudText.PLACE } else { HudText.BUILD }) }
     d.leaf("small", "", if object { HudText.place_keys(v.key(Key.ROTATE)) } else { HudText.build_keys(v.key(Key.PIECE), v.key(Key.ROTATE)) })
     d.close()
 }

@@ -27,6 +27,14 @@ AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/mapa.ts /tmp/amon-mapa 7:4096
 
 Lo recorre en Chrome (abrir caminando, acercar, marcar, morir, volver a entrar), mide y deja capturas.
 
+## Las tarjetas
+
+```sh
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/tarjetas.ts /tmp/amon-tarjetas cadena      # también: tren, reinicio
+```
+
+Dos Chrome en una partida real: verde → azul → roja → caja élite, las trampas, el servidor apagado a mitad del puzzle y, con el reloj adelantado, el cierre de una sala. De a una tanda por vez: la placa es una sola.
+
 ## El equipo
 
 Reglas en `server/game/players/team.blood`, lo que se ve en `ui/team.blood`. La U abre el panel, la Y habla solo con el equipo, el clic del medio señala (dos seguidos: peligro) y Shift + clic derecho en el mapa marca para todos. Contratos: `CONTRATOS.md`, «Equipo».

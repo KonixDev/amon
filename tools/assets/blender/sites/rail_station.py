@@ -16,6 +16,8 @@ import numpy as np
 from mathutils import Matrix, Vector, noise
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common_site import FIXTURES_ARE, ROOMS_ARE  # noqa: E402
+from parts_secure import (BLUE, GREEN, MILITARY, PICKUP, SCRAP, STEEL_DARK, SWITCH, door_fixtures, frame_parts)  # noqa: E402
 from parts_rail_station import (PITCH, RAIL_TOP, Builder, locomotive, pebble, rail, rot, shade, sleeper, subtract, wagon)  # noqa: E402
 
 SOURCES, OUT, BLOOD = sys.argv[sys.argv.index("--") + 1:][:3]
@@ -32,7 +34,8 @@ AX0, AX1, AY = 7.3, 12.9, YN + 2.7  # anexo
 DOOR = (-0.25, 1.15)              # puerta principal (y)
 BACK = (-4.6, -3.3)               # puerta del fondo (y)
 SIDING = 5.4                      # segunda vía, detrás del andén
-BOXES, LAMPS, SPOTS = [], [], []
+BOXES, LAMPS, SPOTS, FIXTURES, ROOMS = [], [], [], [], []
+SWITCH_SEC = 10.0                 # lo que dura el interruptor del vagón: uno solo llega corriendo, con apuro (lo mide sites_tests.blood)
 
 
 def solid(x0, x1, y0, y1, z0, z1, yaw=0.0):
@@ -173,7 +176,8 @@ H_FRONT = [(YN - DOOR[1], 0, YN - DOOR[0], FLOOR + 2.3), (YN - 4.35, FLOOR + 0.8
 H_BACK = [(BACK[0] - YS, 0, BACK[1] - YS, FLOOR + 2.3), (1.6 - YS, FLOOR + 1.0, 2.7 - YS, FLOOR + 2.2)]
 H_SOUTH = [(2.4, FLOOR + 0.9, 3.6, FLOOR + 2.2)]
 VENT = (XB - XR - 0.36, EAVE + 0.55, XB - XR + 0.36, EAVE + 1.35)
-A_DOOR, A_SLAT, A_WIN = (AX1 - 9.3, 0, AX1 - 8.2, 2.32), (AX1 - 10.62, 0, AX1 - 10.0, 2.45), (AX1 - 12.3, 1.0, AX1 - 11.25, 1.85)
+A_FLOOR, A_MID = 0.12, 8.75        # piso del depósito y medio de su puerta
+A_DOOR, A_SLAT, A_WIN = (AX1 - A_MID - 0.6, 0, AX1 - A_MID + 0.6, A_FLOOR + 2.2), (AX1 - 10.62, 0, AX1 - 10.0, 2.45), (AX1 - 12.3, 1.0, AX1 - 11.25, 1.85)
 WALL_F = ((XF, YN, 0), (0, -1, 0), YN - YS)
 WALL_B = ((XB, YS, 0), (0, 1, 0), YN - YS)
 WALL_N = ((XB, YN, 0), (-1, 0, 0), XB - XF)
@@ -271,7 +275,11 @@ def annex(b):
     for z, a in ((0.45, 0.05), (1.05, -0.12), (1.3, 0.1)):
         b.box((10.31, AY + 0.03, z), (0.78, 0.025, 0.14), "planks_weathered", rot(y=a), shade(rng, 0.7, 0.95), 0.006, 0.006)
     b.box((10.12, AY - 0.02, 0.75), (0.13, 0.025, 1.3), "planks_weathered", rot(y=0.06), shade(rng, 0.7, 0.9), 0.006, 0.006)
-    door_leaf(b, (8.24, AY - 0.1, 0.13), -1.42, 1.05, 2.1)
+    # La hoja de tablas que ya no va gasta su azar igual: lo que sigue queda donde estaba.
+    old = Builder(b.lod, "old")
+    old.rng = rng
+    door_leaf(old, (8.24, AY - 0.1, 0.13), -1.42, 1.05, 2.1)
+    secure(b)
     # piso y zócalo
     for i in range(4):
         for j in range(3 if True else 1):
@@ -288,6 +296,52 @@ def annex(b):
     rust_roof(b, (AX1 + 0.4, YN - 0.02, annex_z(AX1 + 0.4) + 0.06), (0, 1, 0), d, AY - YN + 0.42, [0, 2.1, 4.15, 6.15], 41, {(1, 1)}, {(0, 2): 0.05, (1, 2): -0.04})
     b.beam((AX0 - 0.3, AY + 0.4, annex_z(AX0 - 0.3) - 0.02), (AX1 + 0.42, AY + 0.4, annex_z(AX1 + 0.42) - 0.02), 0.035, 0.2, "planks_weathered", (0.76, 0.72, 0.66), 0.01, jit=0.008)
     b.beam((AX0 - 0.3, YN + 0.05, annex_z(AX0 - 0.3) + 0.07), (AX0 - 0.3, AY + 0.42, annex_z(AX0 - 0.3) + 0.07), 0.16, 0.04, "metal_rust", (0.7, 0.58, 0.52), 0.006)
+
+
+def secure(b):
+    """El depósito cerrado: marco de acero, chapa detrás del portón roto, reja en la ventana y la mesa de la tarjeta."""
+    keep, b.rng = b.rng, random.Random(83)
+    at = lambda p: (A_MID + p[0], AY - p[2], A_FLOOR + p[1])
+    for c, (w, h, d), mat, tint in frame_parts(GREEN, 0.04, 0.14):
+        if b.hi or max(w, h, d) > 1.0:
+            b.box(at(c), (w, d, h), mat, None, tint, 0.004)
+    x0, x1 = AX1 - A_SLAT[2], AX1 - A_SLAT[0]
+    b.box(((x0 + x1) / 2, AY - 0.12, 1.24), (x1 - x0 + 0.24, 0.02, 2.4), "metal_painted", None, STEEL_DARK, 0.004)
+    for z in (0.3, 1.24, 2.2) if b.hi else ():
+        b.box(((x0 + x1) / 2, AY - 0.10, z), (x1 - x0 + 0.24, 0.03, 0.07), "metal_rust", None, (0.6, 0.55, 0.5), 0.004)
+    x0, x1 = AX1 - A_WIN[2], AX1 - A_WIN[0]
+    n = 9 if b.hi else 4
+    for k in range(n + 1):
+        x = x0 + (x1 - x0) * k / n
+        b.tube([(x, AY + 0.07, A_WIN[1] - 0.06), (x, AY + 0.07, A_WIN[3] + 0.06)], 0.011, "metal_rust", 6, (0.62, 0.56, 0.52))
+    for z in (A_WIN[1] - 0.02, (A_WIN[1] + A_WIN[3]) / 2, A_WIN[3] + 0.02):
+        b.box(((x0 + x1) / 2, AY + 0.075, z), (x1 - x0 + 0.1, 0.012, 0.04), "metal_rust", None, (0.62, 0.56, 0.52), 0.002)
+    # el rincón que sigue detrás del edificio queda tapiado con tablas: nadie se esconde ahí
+    n = 7 if b.hi else 1
+    for k in range(n):
+        x, w = XB + 0.05 + (k + 0.5) * (AX1 - XB - 0.1) / n, (AX1 - XB - 0.1) / n
+        b.box((x, YN + 0.03, (A_FLOOR + annex_z(x)) / 2 - 0.05), (w - 0.006, 0.03, annex_z(x) - A_FLOOR - 0.12), "planks_weathered", None, shade(b.rng, 0.55, 0.85), 0.005, 0.003)
+    for z in (0.6, 1.7):
+        b.box(((XB + AX1) / 2, YN + 0.06, z), (AX1 - XB - 0.06, 0.03, 0.12), "timber_dark", None, (0.62, 0.58, 0.54), 0.006)
+    # el costado al que le falta una chapa y el agujero del techo, entablados por adentro
+    n = 9 if b.hi else 1
+    for k in range(n):
+        w = (AY - YN - 0.12) / n
+        b.box((AX1 - 0.125, YN + 0.08 + (k + 0.5) * w, 1.2), (0.03, w - 0.006, 2.1), "planks_weathered", None, shade(b.rng, 0.5, 0.82), 0.005, 0.003)
+    for k in range(8 if b.hi else 0):
+        y = YN + 0.35 + k * 0.3
+        b.beam((8.6, y, annex_z(8.6) - 0.13), (12.2, y, annex_z(12.2) - 0.13), 0.29, 0.025, "planks_weathered", shade(b.rng, 0.5, 0.8), 0.005, jit=0.003)
+    # mesa de chapa
+    x, y, w, d, top = *TABLE, 1.0, 0.55, A_FLOOR + 0.8
+    b.box((x, y, top - 0.02), (w, d, 0.04), "metal_painted", None, (0.46, 0.49, 0.5), 0.004)
+    b.box((x, y, top - 0.07), (w - 0.06, d - 0.06, 0.06), "metal_painted", None, STEEL_DARK, 0.0)
+    for sx in (-1, 1) if b.hi else ():
+        for sy in (-1, 1):
+            b.box((x + sx * (w / 2 - 0.04), y + sy * (d / 2 - 0.04), (A_FLOOR + top) / 2 - 0.02), (0.04, 0.04, 0.76), "metal_rust", None, (0.6, 0.55, 0.5), 0.0)
+    # chapa del interruptor, en el vagón
+    fl = RAIL_TOP + 1.16
+    b.box((SIDING + 1.18, WAGON_OPEN, fl + 1.22), (0.04, 0.6, 0.85), "metal_painted", None, STEEL_DARK, 0.004)
+    b.rng = keep
 
 
 def rust_roof(b, o, u, v, width, tiers, seed, lost=(), turned=None):
@@ -1068,7 +1122,16 @@ def colliders():
     wall(*WALL_B, FLOOR, EAVE, H_BACK)
     wall(*WALL_N, 0, EAVE, [])
     wall(*WALL_S, 0, EAVE, H_SOUTH)
-    wall(*WALL_A, 0, 2.6, [A_DOOR, A_WIN])
+    # la ventana tiene reja: choca entera
+    wall(*WALL_A, 0, 2.6, [A_DOOR])
+    solid(XB, AX1, YN - 0.06, YN + 0.075, 0, 2.6)
+    # la pared del frente sigue hasta el techo, que baja
+    for k in range(5):
+        x0, x1 = max(AX0 - 0.04, AX0 - 0.3 + k * 1.26), min(AX1, AX0 - 0.3 + (k + 1) * 1.26)
+        high = annex_z(AX0 - 0.3 + (k + 0.5) * 1.26) - 0.05
+        if high > 2.6:
+            solid(x0, x1, AY - 0.14, AY + 0.04, 2.6, high)
+    solid(TABLE[0] - 0.5, TABLE[0] + 0.5, TABLE[1] - 0.275, TABLE[1] + 0.275, A_FLOOR, A_FLOOR + 0.8)
     wall((AX0, AY, 0), (0, -1, 0), AY - YN, 0, 3.4, [])
     wall((AX1, YN - 1.2, 0), (0, 1, 0), AY - YN + 1.2, 0, 2.3, [])
     wall((XB, YN - 1.2, 0), (1, 0, 0), AX1 - XB, 0, 2.5, [])
@@ -1084,7 +1147,8 @@ def colliders():
         solid(x0, x1, YS - 0.45, YN + 0.5, roof_z((x0 + x1) / 2) - 0.12, roof_z((x0 + x1) / 2) + 0.07)
     for k in range(5):
         x0, x1 = AX0 - 0.3 + k * 1.26, AX0 - 0.3 + (k + 1) * 1.26
-        solid(x0, x1, YN, AY + 0.4, annex_z((x0 + x1) / 2) - 0.1, annex_z((x0 + x1) / 2) + 0.1)
+        # más gruesa que el salto entre escalones: no queda luz por donde mirar
+        solid(x0, x1, YN, AY + 0.4, annex_z((x0 + x1) / 2) - 0.19, annex_z((x0 + x1) / 2) + 0.1)
     solid(XR + 0.14, XR + 0.96, -3.33, -2.67, RIDGE - 1, RIDGE + 0.85)
     # locomotora: plataforma, capós, cabina y topes
     y, zr = LOCO_Y, RAIL_TOP
@@ -1118,6 +1182,19 @@ def colliders():
 
 
 LOCO_Y, WAGONS, WAGON_OPEN = -11.4, (-20.8, -29.0), -17.2
+TABLE = (10.95, 8.38)             # la mesa del depósito
+
+
+def secured():
+    """Lo que pone el servidor (`parts_secure.py`), de los ejes de acá a los del juego."""
+    add = lambda piece, level, p, yaw=0.0, seconds=0.0: FIXTURES.append((piece, level, *p, (yaw + math.pi) % (2 * math.pi) - math.pi, seconds))
+    door_fixtures(lambda piece, level, p, yaw, seconds: add(piece, level, (A_MID + p[0], A_FLOOR + p[1], -AY + p[2]), yaw, seconds), GREEN, 0.04, 0.14, SWITCH_SEC)
+    add(SCRAP, 1, (8.0, A_FLOOR, -YN - 0.46))
+    add(SCRAP, 1, (9.12, A_FLOOR, -YN - 0.46))
+    add(MILITARY, 1, (10.28, A_FLOOR, -YN - 0.46))
+    add(PICKUP, BLUE, (TABLE[0] - 0.1, A_FLOOR + 0.8, -TABLE[1] + 0.02), 0.4)
+    add(SWITCH, GREEN, (SIDING + 1.16 - 0.08, RAIL_TOP + 1.16 + 1.0, -WAGON_OPEN), math.pi / 2, SWITCH_SEC)
+    ROOMS.append(((AX0 + AX1) / 2, A_FLOOR + 1.6, -(YN + AY - 0.1) / 2, (AX1 - AX0) / 2, 1.6, (AY - YN - 0.1) / 2, 0.0, 0.0))
 
 
 def check_walk():
@@ -1142,7 +1219,7 @@ def check_walk():
         "rampa, andén y sala": [(2.7, 14), (2.7, 8), (3.9, 6), (3.9, 0.45), (6.4, 0.45), (8.6, 0.9)],
         "escalones": [(4.6, 11.5), (4.6, 7.5)],
         "boletería y puerta del fondo": [(8.6, 0.9), (10.15, -1.3), (10.15, -3.95), (13.2, -3.95)],
-        "depósito": [(8.75, 11.5), (8.75, 7.8)],
+        "depósito": [(8.75, 11.5), (8.75, 7.4)],
         "andén al contrafrente y vagón": [(3.9, 0.45), (3.6, -3), (3.4, -9.5), (3.4, -12.0), (1.95, -12.6), (1.95, -17.15), (5.2, -17.15), (5.4, -18.5)],
     }
     z_end = {}
@@ -1159,7 +1236,7 @@ def check_walk():
         z_end[name] = round(z, 2)
     # cada pared tapa: rayos de afuera hacia adentro que no crucen por una abertura
     holes = 0
-    for (o, u, w), openings, z0 in ((WALL_F, H_FRONT, FLOOR), (WALL_B, H_BACK, FLOOR), (WALL_N, [], 0.2), (WALL_S, H_SOUTH, 0.2), (WALL_A, [A_DOOR, A_WIN], 0.2)):
+    for (o, u, w), openings, z0 in ((WALL_F, H_FRONT, FLOOR), (WALL_B, H_BACK, FLOOR), (WALL_N, [], 0.2), (WALL_S, H_SOUTH, 0.2), (WALL_A, [A_DOOR], 0.2)):
         for i in range(1, 40):
             for z in (z0 + 0.3, z0 + 1.0, z0 + 1.7, z0 + 2.2):
                 a = w * i / 40
@@ -1293,6 +1370,10 @@ def write_blood():
         f"pub const RAIL_STATION_LAMPS: [[f64; 5]; {len(LAMPS)}] = [", *map(row, LAMPS), "]", "",
         "/// Lugar x, y, z del piso y giro, para cajas de botín.",
         f"pub const RAIL_STATION_SPOTS: [[f64; 4]; {len(SPOTS)}] = [", *map(row, SPOTS), "]", "",
+        "/// " + FIXTURES_ARE,
+        f"pub const RAIL_STATION_FIXTURES: [[f64; 7]; {len(FIXTURES)}] = [", *map(row, FIXTURES), "]", "",
+        "/// " + ROOMS_ARE,
+        f"pub const RAIL_STATION_ROOMS: [[f64; 8]; {len(ROOMS)}] = [", *map(row, ROOMS), "]", "",
     ]
     os.makedirs(os.path.dirname(BLOOD), exist_ok=True)
     with open(BLOOD, "w", encoding="utf-8", newline="\n") as out:
@@ -1310,8 +1391,8 @@ def main():
     colliders()
     LAMPS.extend([(LX, LZ + 0.12, -LY, 11.0, float(0xFFB060)), (XR, LZ + 0.12, -1.2, 6.0, float(0xFFA850))])
     SPOTS.extend([(x, z, -y, a) for x, y, z, a in (
-        (10.55, 5.4, FLOOR, 0.0), (6.1, -4.9, FLOOR, 1.57), (9.3, -5.4, FLOOR, 0.0), (10.5, YN + 1.0, 0.12, 0.0),
-        (4.7, -8.9, FLOOR, 1.57), (SIDING + 0.6, WAGON_OPEN - 1.2, RAIL_TOP + 1.16, 1.57), (SIDING + 0.5, WAGON_OPEN + 1.6, RAIL_TOP + 1.16, 0.3), (13.9, -3.2, 0.0, 0.8))])
+        (10.55, 5.4, FLOOR, 0.0), (6.1, -4.9, FLOOR, 1.57), (9.3, -5.4, FLOOR, 0.0), (4.7, -8.9, FLOOR, 1.57), (SIDING + 0.6, WAGON_OPEN - 1.2, RAIL_TOP + 1.16, 1.57), (SIDING + 0.5, WAGON_OPEN + 1.6, RAIL_TOP + 1.16, 0.3), (13.9, -3.2, 0.0, 0.8))])
+    secured()
     check_walk()
     write_blood()
     if "--solo-choque" in sys.argv:

@@ -62,6 +62,7 @@ pub fn Game.new(config: Config, move world: amon.worldgen.World, move saved: Sav
         core.world_ms = w.world_ms
         day_time = w.day_time
         for p in move pieces { core.add_piece(move p) }
+        place_secure_pieces(mut core)
         place_site_pieces(mut core)
         for bag in move bags {
             core.entity_grid.place(bag.id, bag.x, bag.z)
@@ -71,6 +72,7 @@ pub fn Game.new(config: Config, move world: amon.worldgen.World, move saved: Sav
         for p in move players { known.insert(p.identity.clone(), p.clone()) }
         for t in move teams { restore_team(mut core, t.clone()) }
     } else {
+        place_secure_pieces(mut core)
         place_site_pieces(mut core)
     }
     Game { config: config.clone(), core: move core, start_ms: now_ms, day_time, banned: move banned, known: move known }
@@ -218,7 +220,11 @@ priv fn Game.enter(mut g: Game, conn: u32, identity: str, wanted: str) {
     let taken: Vec<str> = []
     for p in g.core.players.rows { taken.push(p.name.lower()) }
     let name = unique_name(wanted, taken)
+    // Una caída corta de la conexión no mueve a nadie; el que vuelve más tarde no aparece adentro de una sala cerrada.
+    let away = true
+    for p in g.core.leaving { if p.identity == identity { away = false } }
     let player = g.recall_player(identity, name)
+    if away { step_outside(g.core, mut player) }
     let id = player.id
     let dead = player.dead
     player.name = name.clone()
@@ -231,6 +237,7 @@ priv fn Game.enter(mut g: Game, conn: u32, identity: str, wanted: str) {
     g.core.players.rows[i].heal_at = .None
     g.core.players.rows[i].claim_state = 255
     g.core.players.rows[i].history.clear()
+    g.core.players.rows[i].geiger = Geiger {}
     g.core.players.rows[i].stale |= Notice.INVENTORY | Notice.BLUEPRINTS | Notice.CRAFT_QUEUE | Notice.BEDS | Notice.CLAIM
     g.core.players.rows[i].conn = conn
     g.core.sessions.rows[s].player = id
@@ -263,6 +270,7 @@ priv fn Game.recall_player(mut g: Game, identity: str, name: str) -> Player {
         player.hp = saved.hp
         player.dead = saved.dead
         player.learned = saved.blueprints.clone()
+        player.dose = saved.dose
         return player
     }
     let id = g.core.new_id()
@@ -315,6 +323,7 @@ priv fn Game.tick(mut g: Game, time: f64, backlog: Vec<Backlog>) {
         i += 1
     }
     step_machines(mut g.core)
+    step_circuits(mut g.core)
     step_explosives(mut g.core)
     step_upkeep(mut g.core)
     step_projectiles(mut g.core)
@@ -516,6 +525,8 @@ priv fn Game.step_body(mut g: Game, player: u32, elapsed: f64) {
 priv fn Game.every_second(mut g: Game) {
     regrow(mut g.core)
     refill_crates(mut g.core)
+    renew_rooms(mut g.core)
+    step_radiation(mut g.core)
     sync_all_claims(mut g.core)
     expire_team_things(mut g.core)
     let i = g.core.bags.len()
@@ -611,7 +622,7 @@ priv fn saved_of(p: Player) -> (SavedPlayer, Vec<amon.game.Cost>) {
     }
     let saved = SavedPlayer {
         id: p.id, identity: p.identity.clone(), name: p.name.clone(), x: p.state.x, y: p.state.y, z: p.state.z, yaw: p.yaw, hp: p.hp, dead: p.dead,
-        selected: p.fire.slot, inventory: move inventory, blueprints: p.learned.clone(),
+        selected: p.fire.slot, inventory: move inventory, blueprints: p.learned.clone(), dose: p.dose,
     }
     (move saved, move rest)
 }

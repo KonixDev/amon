@@ -15,11 +15,15 @@ import numpy as np
 from mathutils import Matrix, Vector, noise
 from mathutils.bvhtree import BVHTree
 from common_site import BOTH, FAR, NEAR, UV, Site, lerp
+from parts_secure import ELITE, FUSE_BOX, FUSE_SEC, MILITARY, RED, SWITCH, conduit, doorway, plate
 
 OUT, DATA = sys.argv[sys.argv.index("--") + 1:][:2]
 CACHE = os.path.join(OUT, "..", "..")
 # Los baja `src/sites.ts` antes de correr este script.
 ROCK_SCAN = os.path.join(CACHE, "polyhaven", "rock_moss_set_01", "2k")
+# Los dos interruptores: lo que dura cada uno alcanza para ir corriendo del primero al segundo; el lector, para volver al
+# bunker (lo mide sites_tests.blood).
+SWITCH_SEC, READER_SEC = 15.0, 60.0
 GROUND, TUFT, FENCE, ROCK = "radar_ground", "radar_tuft", "radar_fence", "radar_rock"
 OWN = {GROUND: 0.95, TUFT: 0.85, FENCE: 0.6, ROCK: 0.9}
 THIN = {TUFT, FENCE, "glass_dirty", "lamp_glow"}
@@ -423,7 +427,10 @@ s.chunk("c01")
 CM = dict(mat="plaster_damp", step=0.6, plugs=False)
 s.wall((2.15, 0.4), (2.15, 8.7), FLOOR, CEIL, 0.2, holes=[(4.0, FLOOR, 5.0, 2.15)], **CM)
 s.wall((-0.05, 0.4), (-0.05, 8.7), FLOOR, CEIL, 0.2, holes=[(2.6, FLOOR, 3.6, 2.15)], **CM)
-s.wall((-5.3, 8.8), (5.3, 8.8), FLOOR, CEIL, 0.2, holes=[(5.75, FLOOR, 7.05, 2.2)], **CM)
+with s.aside(71):
+    s.wall((-5.3, 8.8), (5.3, 8.8), FLOOR, CEIL, 0.2, holes=[(5.8, FLOOR, 7.0, FLOOR + 2.2)], **CM)
+with s.discard():
+    s.wall((-5.3, 8.8), (5.3, 8.8), FLOOR, CEIL, 0.2, holes=[(5.75, FLOOR, 7.05, 2.2)], **CM)
 s.wall((-5.3, 1.8), (-0.1, 1.8), FLOOR, CEIL, 0.3, **CM)
 s.wall((2.2, 1.8), (5.3, 1.8), FLOOR, CEIL, 0.3, **CM)
 s.wall((-5.35, 1.7), (-5.35, 16), FLOOR, CEIL, 0.3, **CM)
@@ -571,8 +578,20 @@ for x, z in ((-4.7, 2.6), (-4.65, 3.25), (-4.0, 2.6)):
     s.drum(x, z, FLOOR, mat="metal_rust", tint=s.tint(0.2, 0.8))
 s.spot((-2.2, FLOOR, 2.75), 0.0)
 s.spot((3.0, FLOOR, 2.9), 0.0)
-s.spot((2.6, FLOOR, 14.9), 0.0)
-s.spot((-3.6, FLOOR, 9.7), 0.0)
+# Sala de control: la puerta roja, lo mejor del juego y el tablero, que esta en el cuarto del generador.
+with s.aside(72):
+    s.push(1.1, FLOOR, 8.8)
+    doorway(s, RED, 0.1, 0.1, READER_SEC, reader_x=-0.88, wide=0.1)
+    s.pop()
+    s.fixture(ELITE, 1, (2.75, FLOOR, 15.4), 0.0)
+    s.fixture(ELITE, 1, (-3.5, FLOOR, 9.26), math.pi)
+    s.fixture(MILITARY, 1, (4.15, FLOOR, 15.42), 0.0)
+    s.fixture(MILITARY, 1, (3.3, FLOOR, 9.24), math.pi)
+    plate(s, -0.19, FLOOR + 0.8, 5.6, 0.95, 1.1, math.pi / 2)
+    s.fixture(FUSE_BOX, RED, (-0.19 - 0.09, FLOOR + 0.95, 5.6), math.pi / 2, FUSE_SEC)
+    conduit(s, [(-0.17, 2.0, 5.6), (-0.17, 2.5, 5.6), (-0.17, 2.5, 7.4)])
+    s.room((0, FLOOR + 1.26, 12.35), (10.5, 2.52, 6.9), 0.8)
+    s.room((0, 1.36, 4.5), (10.5, 2.52, 8.6), 0.25)
 # Afuera: tambores, tablones y tarimas junto a la boca.
 s.chunk("c00")
 s.drum(-2.6, -0.75, 0.06, mat="metal_rust", tint=(0.85, 0.72, 0.62))
@@ -796,6 +815,10 @@ for z in (0.8, 2.2):
     s.box((-3.6, 0.5, z), (0.9, 0.75, 0.06), "timber_dark", lods=NEAR)
 s.solid((-3.6, 0.5, 1.5), (0.95, 0.8, 1.6))
 s.spot((-3.4, Y0, -1.5), 0.0)
+with s.aside(73):
+    plate(s, -1.6, Y0 + 0.85, 2.31, 0.6, 0.85)
+    s.fixture(SWITCH, RED, (-1.6, Y0 + 1.05, 2.31 - 0.08), 0.0, SWITCH_SEC)
+    conduit(s, [(-1.6, Y0 + 1.7, 2.33), (-1.6, 3.1, 2.33)])
 # Anexo bajo, a la derecha de la lamina, y escalera a la azotea.
 s.push(-7.2, 0, 0.6)
 s.wall((-2.3, -1.7), (2.55, -1.7), -0.3, 2.0, 0.28, holes=[(2.6, 0.9, 3.6, 1.5)], step=0.4, base=0.9)
@@ -854,6 +877,10 @@ s.block((0, 2.66, 0), (5.0, 0.32, 4.2), "concrete_mossy", None, 0.4, 0.08, solid
 s.tube((1.6, 2.8, 1.2), (1.6, 6.0, 1.2), 0.035, sides=6, mat="metal_rust")
 s.box((1.6, 5.6, 1.2), (0.9, 0.04, 0.04), "metal_rust", lods=BOTH)
 s.spot((-0.9, 0.1, 0.6), 0.0)
+with s.aside(74):
+    plate(s, 1.15, 0.95, 1.385, 0.6, 0.85)
+    s.fixture(SWITCH, RED, (1.15, 1.15, 1.385 - 0.08), 0.0, SWITCH_SEC)
+    conduit(s, [(1.15, 1.8, 1.4), (1.15, 2.45, 1.4)])
 s.pop()
 
 # --- Cerco ------------------------------------------------------------------------------------------------------------

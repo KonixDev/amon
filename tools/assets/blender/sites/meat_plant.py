@@ -13,9 +13,12 @@ import bpy
 from mathutils import Vector, noise
 from mathutils.bvhtree import BVHTree
 from common_site import BOTH, FAR, NEAR, UV, Site
+from parts_secure import BLUE, FUSE_BOX, FUSE_SEC, MILITARY, PICKUP, RED, SWITCH, conduit, doorway, plate, table
 
 OUT, DATA = sys.argv[sys.argv.index("--") + 1:][:2]
 UP = Vector((0, 1, 0))
+# Lo que dura el interruptor: uno solo llega corriendo a la puerta, con apuro (lo mide sites_tests.blood).
+SWITCH_SEC = 12.0
 IRON, BRICK = "metal_rust", "brick_red"
 FLOOR = 0.15
 TURN = math.radians(40)
@@ -428,16 +431,31 @@ for z in (0.6, -2.6, -6.4):  # mesadas de chapa contra la izquierda
             s.tube((-1.7 + sx, 0.15, z + sz), (-1.7 + sx, 1.0, z + sz), 0.025, sides=6, mat=IRON, caps=False)
     s.box((-2.18, 1.15, z), (0.03, 0.24, 2.3), "metal_painted", (0.6, 0.63, 0.66), NEAR)
     s.solid((-1.7, 0.6, z), (1.0, 0.95, 2.3))
-# Camara fria debajo del entrepiso: tabiques revocados y puerta gruesa entornada.
+# Camara fria debajo del entrepiso: tabiques revocados y, donde estaba la puerta gruesa, la de seguridad.
 CX, CZ = 2.4, -13.9
 for c, w in (((X0 + 0.65, 2.15, CZ), (0.9, 4.0, 0.3)), ((0.5 + 1.0, 2.15, CZ), (1.8, 4.0, 0.3)), ((-0.65, 3.5, CZ), (2.5, 1.3, 0.3)), ((CX, 2.15, -16.8), (0.3, 4.0, 6.0))):
     s.box(c, w, "plaster_damp", (0.86, 0.88, 0.88), BOTH, solid=True)
-s.push(0.55, 0.17, CZ + 0.2, 1.25)
-s.box((-0.62, 1.3, 0.1), (1.3, 2.55, 0.2), "metal_painted", (0.8, 0.83, 0.82), BOTH, step=0.5, solid=True)
-for y in (0.4, 1.3, 2.2):
-    s.box((-0.62, y, 0.215), (1.3, 0.09, 0.03), IRON, lods=NEAR)
-s.beam((-1.12, 1.0, 0.27), (-1.12, 1.6, 0.27), 0.05, 0.06, IRON, lods=NEAR)
-s.pop()
+with s.discard():
+    for k in range(5):
+        s.box((0, 0, 0), (1, 1, 1), IRON, None if k else (1, 1, 1), NEAR)
+with s.aside(61):
+    DX = -1.3  # la columna de z -13,5 queda al costado del paso
+    for x0, x1, lo, hi in ((DX + 0.6, 0.6, FLOOR, 2.85), (DX - 0.6, DX + 0.6, FLOOR + 2.2, 2.85)):
+        s.box(((x0 + x1) / 2, (lo + hi) / 2, CZ), (x1 - x0, hi - lo, 0.3), "plaster_damp", (0.80, 0.83, 0.83), BOTH, step=0.5, solid=True)
+    # Hasta el entrepiso, y la rendija contra el porton de atras.
+    s.box(((X0 + 0.2 + CX) / 2, 4.32, CZ), (CX - X0 - 0.2, 0.36, 0.3), "plaster_damp", (0.78, 0.8, 0.8), BOTH, solid=True)
+    s.box((CX, 4.32, -16.8), (0.3, 0.36, 6.0), "plaster_damp", (0.78, 0.8, 0.8), BOTH, solid=True)
+    block((2.2, 1.5, -20.0), (0.46, 3.0, 0.42), solid=True)
+    s.push(DX, FLOOR, CZ, math.pi)
+    doorway(s, BLUE, 0.15, 0.15, SWITCH_SEC)
+    s.pop()
+    s.fixture(MILITARY, 1, (-2.46, FLOOR, -16.6), -math.pi / 2)
+    s.fixture(MILITARY, 1, (-1.55, FLOOR, -19.46), math.pi)
+    s.fixture(MILITARY, 1, (1.15, FLOOR, -19.46), math.pi)
+    high = table(s, 1.9, FLOOR, -16.6, 1.1, 0.62, 0.8, math.pi / 2)
+    s.fixture(PICKUP, RED, (1.85, high, -16.5), 1.9)
+    s.lantern(0.6, 2.75, -16.8, reach=9.0)
+    s.room((-0.275, 2.3, -16.925), (5.05, 4.3, 5.75))
 for x in (-1.9, -0.4, 1.1):
     s.beam((x, 3.6, -14.3), (x, 3.6, -19.6), 0.05, 0.1, IRON)
     for z in (-15.2, -16.4, -17.8):
@@ -801,6 +819,17 @@ for x, z, a in ((-20.6, -4.0, 0.1), (-20.5, -5.3, -0.15), (-13.6, 1.8, 0.05)):
     crate(x, z, 0.12, 1.1, 0.9, 0.9, a)
 pallet(-14.2, -4.0, 0.12, 0.2, 5)
 
+# Tablero de la camara fria, en este galpon; el interruptor, en el abierto de la otra punta.
+with s.aside(62):
+    s.chunk("c14")
+    plate(s, -12.62, 0.95, -1.6, 0.95, 1.1, math.pi / 2)
+    s.fixture(FUSE_BOX, BLUE, (-12.62 - 0.09, 1.1, -1.6), math.pi / 2, FUSE_SEC)
+    conduit(s, [(-12.6, 2.05, -1.6), (-12.6, 4.9, -1.6)])
+    s.chunk("c09")
+    plate(s, 21.2, 0.85, 13.16, 0.7, 0.95, math.pi)
+    s.fixture(SWITCH, BLUE, (21.2, 1.05, 13.16 + 0.08), math.pi, SWITCH_SEC)
+    conduit(s, [(21.2, 1.8, 13.12), (21.2, 3.0, 13.12)])
+
 # --- Playa de carga: plataforma de hormigon, muelle corto, tinglado y playon --------------------------------------------------
 s.chunk("c15")
 PX0, PX1, PZ0, PZ1, PH = -13.0, -2.6, 13.6, 21.0, 0.9
@@ -968,7 +997,7 @@ def weather(rays=12, far=7.0, dark=0.36):
 
 
 # --- Botin y recorrido ----------------------------------------------------------------------------------------------------------
-for at, a in (((-2.0, FLOOR, -9.3), 0.0), ((-1.6, FLOOR, -18.6), 0.0), ((2.9, MEZZ, -18.9), 0.0), ((6.0, MEZZ, -14.0), 0.4), ((-0.9, 0.14, 10.4), 0.2), ((21.9, 0.04, 15.8), 1.57), ((-18.6, 0.12, -9.6), 0.1), ((-8.0, PH, 27.3), 0.0)):
+for at, a in (((-2.0, FLOOR, -9.3), 0.0), ((2.9, MEZZ, -18.9), 0.0), ((6.0, MEZZ, -14.0), 0.4), ((-0.9, 0.14, 10.4), 0.2), ((21.9, 0.04, 15.8), 1.57), ((-18.6, 0.12, -9.6), 0.1), ((-8.0, PH, 27.3), 0.0)):
     s.spot(at, a)
 
 
@@ -998,7 +1027,7 @@ def walk(name, path, y=0.0, radius=0.35, high=1.8, step=0.32):
 walk("galpon", [(28, 30), (21.5, 22.5), (18.3, 21.5), (18.2, 11.0), (12.0, 10.5)])
 walk("porton y nave", [(28, 30), (9.2, 26.5), (9.2, 14.0), (1.9, 13.6), (1.9, 4.0), (3.5, 2.0), (3.5, -12.5)])
 walk("entrepiso", [(1.9, 13.6), (1.9, 4.0), (3.6, 1.0), (4.8, -1.2), (7.9, -2.2), (7.9, -4.5), (7.9, -12.2), (2.4, -13.4), (2.4, -16.5)])
-walk("camara fria", [(1.9, 4.0), (1.9, -11.5), (-1.0, -12.0), (-1.0, -18.0)])
+walk("camara fria", [(1.9, 4.0), (1.9, -11.5), (-1.3, -12.4), (-1.3, -17.0)])
 walk("galpon del fondo", [(-17.3, 9.0), (-17.3, -14.0)])
 walk("plataforma y muelle", [(-7.5, 10.5), (-7.5, 27.5)])
 

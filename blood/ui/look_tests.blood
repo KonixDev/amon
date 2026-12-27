@@ -1,6 +1,6 @@
 namespace amon.ui
 
-priv fn tap_of(piece: u8, state: u8, held: u8) -> Option<Target> { target_of(piece_of(piece, amon.protocol.Tier.WOOD, 100, state), held) }
+priv fn tap_of(piece: u8, state: u8, held: u8) -> Option<Target> { target_of(piece_of(piece, amon.protocol.Tier.WOOD, 100, state), held, [], true) }
 
 test "qué ofrece cada pieza con la E" {
     let rock = amon.protocol.ItemId.ROCK
@@ -19,7 +19,7 @@ test "qué ofrece cada pieza con la E" {
     let bed = tap_of(amon.protocol.PieceKind.SLEEPING_BAG, 0, rock) ?? Target { id: 0, piece: 0 }
     assert bed.tap.is_none() && bed.pick_up
     assert tap_of(amon.protocol.PieceKind.WALL, 0, rock).is_none() && tap_of(amon.protocol.PieceKind.HOMEMADE_BOMB, 0, rock).is_none()
-    for piece in 1u8..=65 {
+    for piece in 1u8..=74 {
         if !amon.protocol.PieceKind.known(piece) || amon.game.container_slots(piece) == 0 { continue }
         let box = tap_of(piece, 0, rock) ?? Target { id: 0, piece: 0 }
         assert box.tap == .Some(.Open)
@@ -33,4 +33,58 @@ test "con la cerradura en la mano, una pieza que ya tiene cerradura ofrece abrir
     let with_lock = tap_of(amon.protocol.PieceKind.DOOR, amon.protocol.PieceState.HAS_LOCK, amon.protocol.ItemId.CODE_LOCK) ?? Target { id: 0, piece: 0 }
     assert bare.tap == .Some(.AddLock) && !bare.lock_menu
     assert with_lock.tap == .Some(.OpenDoor) && with_lock.lock_menu
+}
+
+priv fn room_of(piece: u8, level: u8, state: u8, items: Vec<(u8, u32)>, powered: bool) -> Option<Target> {
+    target_of(piece_of(piece, level, 100, state), amon.protocol.ItemId.ROCK, bag_of(items), powered)
+}
+
+test "salas: la E dice qué hace y, si falta algo, qué falta" {
+    let on = amon.protocol.PieceState.ON
+    let open = amon.protocol.PieceState.OPEN
+    let reader = amon.protocol.PieceKind.CARD_READER
+    let blue = amon.game.CardLevel.BLUE
+    let card = (amon.protocol.ItemId.BLUE_CARD, 1u32)
+    let fuse = (amon.protocol.ItemId.FUSE, 1u32)
+    // Sin corriente importa más eso que la tarjeta; una tarjeta de otro color no sirve.
+    assert room_of(reader, blue, 0, [card], true) is .Some(t) && t.missing == .Some(.Power) && t.level == blue && t.tap == .Some(.SwipeCard)
+    assert room_of(reader, blue, on, [(amon.protocol.ItemId.GREEN_CARD, 1)], true) is .Some(t) && t.missing == .Some(.Card)
+    assert room_of(reader, blue, on, [card], true) is .Some(t) && t.missing.is_none() && t.tap == .Some(.SwipeCard)
+    assert RoomText.verb(.SwipeCard, blue) == "Pasar la tarjeta azul" && RoomText.missing(.Card, amon.game.CardLevel.RED) == "Te falta la tarjeta roja"
+    let box = amon.protocol.PieceKind.FUSE_BOX
+    assert room_of(box, 1, 0, [], true) is .Some(t) && t.missing == .Some(.Fuse) && t.tap == .Some(.InsertFuse)
+    assert room_of(box, 1, 0, [fuse], true) is .Some(t) && t.missing.is_none()
+    assert room_of(box, 1, on, [fuse], true) is .Some(t) && t.missing == .Some(.Running) && t.tap.is_none()
+    let lever = amon.protocol.PieceKind.TIMED_SWITCH
+    assert room_of(lever, 1, 0, [], false) is .Some(t) && t.missing == .Some(.Power)
+    // Prendido se puede volver a accionar.
+    assert room_of(lever, 1, on, [], true) is .Some(t) && t.missing.is_none() && t.tap == .Some(.PullSwitch)
+    assert room_of(amon.protocol.PieceKind.EXIT_BUTTON, 1, on, [], true) is .Some(t) && t.tap == .Some(.ExitRoom) && t.missing.is_none()
+    let loose = amon.protocol.PieceKind.PICKUP
+    assert room_of(loose, amon.game.CardLevel.FUSE, 0, [], true) is .Some(t) && t.tap == .Some(.TakeLoose) && !t.pick_up && RoomText.verb(.TakeLoose, t.level) == "Agarrar el fusible"
+    assert room_of(loose, 1, open, [], true).is_none()
+    let door = amon.protocol.PieceKind.SECURITY_DOOR
+    assert room_of(door, 3, 0, [], true) is .Some(t) && t.missing == .Some(.Closed) && t.tap.is_none()
+    assert room_of(door, 3, open | on, [], true).is_none() && room_of(amon.protocol.PieceKind.BEACON, 1, 0, [], true).is_none()
+    for (label, action) in [(UseLabel.SwipeCard, 11u8), (.InsertFuse, 12), (.PullSwitch, 13), (.ExitRoom, 14), (.TakeLoose, 9)] { assert label.action() == .Some(action) }
+}
+
+test "salas: cada rechazo del servidor dice lo suyo" {
+    let use_ = amon.protocol.ActionKind.USE
+    let locked = amon.protocol.ActionCode.LOCKED
+    let without = amon.protocol.ActionCode.NO_RESOURCES
+    let invalid = amon.protocol.ActionCode.INVALID
+    let seen: Set<str> = Set.new()
+    for (action, code) in [
+        (amon.protocol.UseAction.SWIPE_CARD, locked), (amon.protocol.UseAction.SWIPE_CARD, without), (amon.protocol.UseAction.SWIPE_CARD, invalid),
+        (amon.protocol.UseAction.INSERT_FUSE, without), (amon.protocol.UseAction.INSERT_FUSE, invalid), (amon.protocol.UseAction.PULL_SWITCH, locked),
+        (amon.protocol.UseAction.EXIT_ROOM, amon.protocol.ActionCode.NOT_AUTHORIZED),
+    ] {
+        let .Some(text) = action_notice(use_, code, action) else { assert false }
+        assert text != code_text(code) && seen.insert(text)
+    }
+    // Lo que no es de una sala sigue igual.
+    assert action_notice(use_, amon.protocol.ActionCode.TOO_FAR, amon.protocol.UseAction.SWIPE_CARD) == .Some(code_text(amon.protocol.ActionCode.TOO_FAR))
+    assert action_notice(use_, locked, amon.protocol.UseAction.OPEN) == .Some(code_text(locked))
+    assert action_notice(use_, amon.protocol.ActionCode.NO_SPACE, amon.protocol.UseAction.PICK_UP) == .Some(code_text(amon.protocol.ActionCode.NO_SPACE))
 }

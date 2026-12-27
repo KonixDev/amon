@@ -10,6 +10,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mathutils import Vector, noise
 from common_site import BOTH, FAR, NEAR, UV, Site
+from parts_secure import GREEN, LOOSE_FUSE, PICKUP
 from parts_rock import buoy, coil, fbm, lathe, peeled, quad, stone, surf
 
 OUT, DATA = sys.argv[sys.argv.index("--") + 1:][:2]
@@ -669,6 +670,14 @@ for sx in (-1, 1):
     s.tube((sx * 1.25, 5.6, 0), (0, 7.3, 0), 0.008, sides=4, mat="metal_rust", caps=False, lods=NEAR)
     s.tube((sx * 2.4, 0, 1.2), (0, 5.4, 0), 0.008, sides=4, mat="metal_rust", caps=False, lods=NEAR)
 s.solid((0, 3.5, 0), (0.2, 7.6, 0.2))
+s.pop()
+
+# La tarjeta verde, sobre los papeles de la mesa; un fusible, en un tambor del galpon de combustible.
+s.push(X0 + 3.6, HF, Z1 - 1.5, 0.12)
+s.fixture(PICKUP, GREEN, (0.16, 0.795, 0.17), 0.5)
+s.pop()
+s.push(13.2, 0, -3.6, 0.62)
+s.fixture(PICKUP, LOOSE_FUSE, (-0.65, 0.995, 1.0), 0.6)
 s.pop()
 
 s.spot((X0 + 1.0, HF + 0.02, Z0 + 0.85), 0.0)

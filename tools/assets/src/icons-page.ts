@@ -109,7 +109,7 @@ const tool = (roll = -0.72, exposure = 1): View => ({ turn: -1.2, roll, height: 
 /** Los colocables muestran el frente (-Z) y un costado. */
 const prop = (exposure = 1, height = 0.5, turn = Math.PI - 0.6): View => ({ turn, height, exposure, shine: 0.7 })
 const WEAPONS: Record<string, View> = {
-  pistol: gun(0.3, 1.3), pipe_pistol: gun(0.35), shotgun: gun(0.62, 1.6), smg: gun(0.45, 1.9), bolt_rifle: gun(0.68),
+  pistol: gun(0.3, 1.3), pipe_pistol: gun(0.35), shotgun: gun(0.62, 1.6), smg: gun(0.45, 1.9), assault_rifle: gun(0.55, 1.2), iodine: prop(0.7, 0.35, Math.PI - 0.25), bolt_rifle: gun(0.68),
   crossbow: { turn: -0.75, roll: 0.35, height: 0.75, exposure: 1, shine: 0.8 }, spear: { ...gun(0.76), turn: -1.35, squash: 0.42 },
   hammer: tool(), stone_pickaxe: tool(), metal_hatchet: tool(-0.72, 1.3), metal_pickaxe: tool(-0.72), torch: tool(-0.6, 1.5), machete: tool(-0.8, 1.7),
 }
@@ -117,6 +117,11 @@ const PROPS: Record<string, View> = {
   small_box: prop(), large_box: prop(1), scrap_crate: prop(1, 0.7), sleeping_bag: prop(1, 0.95, Math.PI - 0.95), tool_cupboard: prop(1, 0.25), campfire: prop(1, 0.6),
   furnace: prop(1, 0.4), workbench_1: prop(1, 0.45), workbench_2: prop(1.35, 0.45), workbench_3: prop(1.35, 0.4), recycler: prop(1, 0.45),
   lantern: prop(1, 0.25), homemade_bomb: prop(1.25, 0.4), explosive_charge: prop(1, 0.3), code_lock: prop(1.25, 0.25),
+  military_crate: prop(1.1, 0.5), elite_crate: prop(1.3, 0.5), fuse_box: prop(1.2, 0.2), timed_switch: prop(1.1, 0.2), exit_button: prop(1.1, 0.2), beacon: prop(1.2, 0.2),
+  ...Object.fromEntries(['green', 'blue', 'red'].flatMap((color) => [
+    [`card_reader_${color}`, prop(1.2, 0.2)], [`security_door_${color}`, prop(1.2, 0.1)], [`pickup_${color}`, { ...prop(0.62, 1.7, Math.PI + 0.45), roll: 0.18 }],
+  ])),
+  pickup_fuse: { ...prop(0.75, 0.7, 0.5), roll: 0.5 },
 }
 /** Lo que no tiene modelo en el juego: `items.ts` lo deja en la carpeta temporal. */
 const LOOSE: Record<string, View> = {
@@ -124,15 +129,34 @@ const LOOSE: Record<string, View> = {
   medkit: { turn: Math.PI + 0.5, height: 0.95, exposure: 1.2, shine: 0.6 }, metal: { ...prop(1.1, 0.6), shine: 1.3 }, sulfur_powder: prop(1, 0.45), charcoal: prop(1.6, 0.55), gunpowder: prop(1.2, 0.75),
 }
 
-/** `nombre@2` muestra ese nivel de detalle: lo usa `review.ts`. */
-async function subject(asked: string): Promise<Subject> {
+/** Los que se guardan con otro nombre que el del modelo. */
+const ALIAS: Readonly<Record<string, string>> = {
+  rifle: 'bolt_rifle', green_card: 'pickup_green', blue_card: 'pickup_blue', red_card: 'pickup_red', fuse: 'pickup_fuse',
+}
+
+/** Lo que cambia con el estado, como lo hace el juego: `stop` alumbra apagado, `go` prendido, y `on_…` y `off_…` están solo en el suyo. */
+function setState(root: Object3D, on: boolean): void {
+  root.traverse((o) => {
+    if (!(o instanceof Mesh) || !(o.material instanceof MeshStandardMaterial)) return
+    const { name } = o.material
+    if (name.startsWith(on ? 'off_' : 'on_')) o.visible = false
+    if (name === (on ? 'go' : 'stop')) o.material = new MeshStandardMaterial({ emissive: on ? 0x4dff7a : 0xff3a24, emissiveIntensity: 1.1, color: 0x000000 })
+  })
+}
+
+/** `nombre@2` muestra ese nivel de detalle y `nombre+on`, lo prendido: los usa `review.ts`. */
+async function subject(whole: string): Promise<Subject> {
+  const [asked = '', state] = whole.split('+')
   const [name = '', level] = asked.split('@')
-  if (name === 'rifle') return subject('bolt_rifle')
+  const alias = ALIAS[name]
+  if (alias) return subject(alias)
   const known = SUBJECTS[name]
   if (known) return known
   const [folder, view] = name in WEAPONS ? ['models/weapons', WEAPONS[name]] : name in PROPS ? ['models/props', PROPS[name]] : ['icon-models', LOOSE[name]]
   if (!view) throw new Error(`Ícono desconocido: ${asked}`)
-  return { object: await near(folder === 'icon-models' ? `icon-models/icon_${name}` : `${folder}/${name}.glb`, level), ...view }
+  const object = await near(folder === 'icon-models' ? `icon-models/icon_${name}` : `${folder}/${name}.glb`, level)
+  setState(object, state === 'on')
+  return { object, ...view }
 }
 
 const room = new PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture

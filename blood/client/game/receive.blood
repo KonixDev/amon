@@ -75,19 +75,22 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
             for p in pieces {
                 if !is_near_world(p.pos) { continue }
                 g.scene.add_piece(p)
+                g.rooms.watch(p)
                 for e in mut g.entities { e.set_piece(p) }
                 for v in mut g.scene.world.views { clear_grass(mut v, p) }
                 let away = ((p.pos.x - s.x) * (p.pos.x - s.x) + (p.pos.z - s.z) * (p.pos.z - s.z)).sqrt()
                 let fresh = alone && away < amon.config.RADIUS_BUILDINGS - FRESH_EDGE_MARGIN
                 g.fuses.add(p.id, p.piece, p.pos, p.yaw, now, fresh)
                 // De a una y dentro del radio es alguien construyendo; en lote o en el borde, algo que ya estaba.
-                if fresh { g.sounds.play(Sound.BUILD, .Some(p.pos), 1.0) }
+                if fresh && amon.game.piece_def(p.piece).group != .World { g.sounds.play(Sound.BUILD, .Some(p.pos), 1.0) }
             }
         }
         .BuildUpdate { id, hp, tier, state } => {
             let .Some(old) = g.scene.world.find_piece(id) else { return }
             let updated = amon.protocol.BuildPiece { hp, tier, state, ..old }
             g.scene.add_piece(updated)
+            g.rooms.watch(updated)
+            if change_sound(old, updated) is .Some(sound) { g.sounds.play(sound, .Some(old.pos), 1.0) }
             for e in mut g.entities { e.set_piece(updated) }
             if g.ui.hammer_target is .Some(p) && p.id == id { g.ui.hammer_target = .Some(updated) }
             if g.ui.menu_piece is .Some(p) && p.id == id { g.ui.menu_piece = .Some(updated) }
@@ -97,6 +100,7 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
             for e in mut g.entities { e.remove_piece(id) }
             for v in mut g.scene.world.views { v.remove_floor(id) }
             g.fuses.remove(id)
+            g.rooms.forget(id)
             if g.ui.hammer_target is .Some(p) && p.id == id { g.ui.hammer_target = .None }
             if g.ui.menu_piece is .Some(p) && p.id == id && (g.ui.panel == .Hammer || g.ui.panel == .Lock) { g.close_panel(false) }
         }
@@ -185,6 +189,8 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
             g.ui.stash.beds = beds.clone()
             g.ui.stash.beds_at = now
         }
+        .Radiation { rate, dose, shielded } => { g.ui.radiation = amon.ui.RadiationInfo { rate: rate.to_f64() / 10.0, dose: dose.to_u32(), shielded } }
+        .PieceTimer { piece_id, left_ms, total_ms } => { g.rooms.timer(piece_id, left_ms.to_f64(), total_ms.to_f64(), now) }
         .Team { leader, mates, invites } => { g.team_changed(leader, mates, invites, now) }
         .TeamPlaces { places } => { g.team_places(places) }
         .TeamMarks { marks } => { g.team_marks(marks, now) }
@@ -262,6 +268,7 @@ priv fn Game.die(mut g: Game, move death: amon.ui.DeathInfo) {
     g.close_panel(false)
     g.lock = .Some(false)
     g.ui.death = .Some(move death)
+    g.ui.radiation = amon.ui.RadiationInfo {}
     g.ui.busy = .None
     g.ui.build = .None
     g.ui.target = .None
@@ -277,6 +284,7 @@ priv fn Game.action_result(mut g: Game, action: u8, code: u8, now: f64) {
     let use_action: u8 = 0
     if done is .Some(used) {
         use_action = used.action
+        if answer_sound(use_action, ok) is .Some(sound) { g.sounds.play(sound, .None, 1.0) }
         if ok && used.action == amon.protocol.UseAction.ADD_LOCK { g.ask_code(used.piece_id, true, now) }
         if code == amon.protocol.ActionCode.LOCKED && used.action >= amon.protocol.UseAction.TOGGLE && used.action <= amon.protocol.UseAction.CLEAR_AUTHORIZED {
             g.ask_code(used.piece_id, false, now)
@@ -289,6 +297,10 @@ priv fn Game.action_result(mut g: Game, action: u8, code: u8, now: f64) {
         return
     }
     if action == amon.protocol.ActionKind.USE_ITEM { g.ui.busy = .None }
+    if action == amon.protocol.ActionKind.BUILD && code == amon.protocol.ActionCode.NOT_AUTHORIZED && g.blocked_by_room() {
+        g.show_notice(code, amon.ui.RoomText.TOO_CLOSE.clone(), now, 2500.0)
+        return
+    }
     if amon.ui.action_notice(action, code, use_action) is .Some(text) { g.show_notice(code, text.clone(), now, 2500.0) }
 }
 

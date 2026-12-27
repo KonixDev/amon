@@ -9,6 +9,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mathutils import Vector
 from common_site import BOTH, FAR, NEAR, Site
+from parts_secure import GREEN, LOOSE_FUSE, PICKUP, planter_box
 
 OUT, DATA = sys.argv[sys.argv.index("--") + 1:][:2]
 s = Site("fuel_stop", seed=11)
@@ -279,6 +280,13 @@ for k in range(8):
     if k:
         for y in (0.4, 0.8, 1.15):
             s.tube((x - 1.75, y, z + 0.25), (x, y - R.uniform(0, 0.05), z), 0.005, sides=4, mat="metal_rust", caps=False, lods=NEAR)
+
+# La tarjeta verde, sobre el banco de trabajo; un fusible, en un cajon del otro lado.
+s.fixture(PICKUP, GREEN, (-4.0, FLOOR + 0.92, 15.22), 0.35)
+with s.aside(41):
+    s.chunk("c05")
+    planter_box(s, -0.9, FLOOR, 15.45, (0.7, 0.6, 0.55), 0.12)
+s.fixture(PICKUP, LOOSE_FUSE, (-0.9, FLOOR + 0.6, 15.42), 0.8)
 
 s.spot((-6.6, FLOOR, 11.6), math.pi / 2)
 s.spot((1.9, FLOOR, 15.1), 0.0)

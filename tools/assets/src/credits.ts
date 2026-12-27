@@ -1,4 +1,4 @@
-import { RENDERED_ICONS, SHEET_A_NAMES, SHEET_B_NAMES } from './icons.ts'
+import { RENDERED_ICONS, iconModel, SHEET_A_NAMES, SHEET_B_NAMES } from './icons.ts'
 import { itemSources } from './items.ts'
 import { MODELS } from './limits.ts'
 import { SITE_TEXTURES } from './site-textures.ts'
@@ -130,6 +130,8 @@ function scanned(pattern: string, ids: readonly string[], changes: string): Cred
     if (!names) throw new Error(`Falta el autor de ${id}`)
     return names.split(', ')
   }))
+  // Sin texturas ni escaneos ajenos: es nuestro.
+  if (ids.length === 0) return { pattern, origin: OWN, author: 'AMON', license: CC0, changes }
   return { pattern, origin: ph(...ids), author: [...authors].join(', '), license: CC0, changes }
 }
 
@@ -241,7 +243,7 @@ export const CREDITS: readonly Credit[] = [
   scanned('icons/sulfur.webp', ['namaqualand_boulder_02'], DRAWN),
   scanned('icons/cloth.webp', ['hessian_230'], `${DRAWN}. Tela doblada hecha por código con la textura de la bolsa`),
   scanned('icons/pistol.webp', ['service_pistol'], DRAWN),
-  ...RENDERED_ICONS.filter((name) => !OLD_ICONS.includes(name)).map((name) => scanned(`icons/${name}.webp`, itemSources(name === 'rifle' ? 'bolt_rifle' : name), DRAWN)),
+  ...RENDERED_ICONS.filter((name) => !OLD_ICONS.includes(name)).map((name) => scanned(`icons/${name}.webp`, itemSources(iconModel(name)), DRAWN)),
   { pattern: 'manifest.json', origin: OWN, author: 'AMON', license: CC0, changes: 'Índice generado' },
   { pattern: 'CREDITOS.md', origin: OWN, author: 'AMON', license: CC0, changes: 'Tabla generada' },
 ]

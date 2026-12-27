@@ -3,7 +3,6 @@
  * Nada de atajos: talar suma madera de verdad y nadie muere por un comando. Lo único que se acomoda desde
  * afuera, con el servidor apagado, es dónde está parado cada uno.
  */
-import { PIECES } from '@amon/shared/game'
 import { Button, ItemId, PieceKind } from '@amon/shared/protocol'
 import { createWorld, heightAt } from '@amon/shared/worldgen'
 import { TEXTOS } from '../../../client/src/textos.ts'
@@ -29,8 +28,8 @@ const clearing = (forward: number, side = 0) => {
   const z = place.z + away.z * forward + away.x * side
   return { x, y: ground(x, z), z }
 }
-/** Lo construido, sin las cajas y recicladores que el servidor pone en los sitios. */
-const builtIn = (s: State): State['pieces'] => s.pieces.filter((p) => PIECES[p.piece].group !== 'world')
+/** Lo construido, sin lo que el servidor pone en los sitios: del reciclador en adelante, también lo que este TypeScript no conoce. */
+const builtIn = (s: State): State['pieces'] => s.pieces.filter((p) => p.piece < PieceKind.Recycler)
 const outward = Math.atan2(-away.x, -away.z)
 
 await scenario('juego', [server], async () => {

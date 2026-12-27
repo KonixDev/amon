@@ -150,17 +150,17 @@ test "un servidor hostil no frena la partida" {
     let r = amon.game.Random { state: 4242 }
     give(mut g, [amon.protocol.ItemId.BUILDING_PLAN, amon.protocol.ItemId.HAMMER, amon.protocol.ItemId.SMG, amon.protocol.ItemId.SMALL_BOX])
     let now: f64 = 3000.0
-    let kinds: [u8; 25] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 64, 65]
+    let kinds: [u8; 34] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74]
     for turn in 0u32..1500 {
         let id = (r.next() * 6.0).to_u32()
         let any = (r.next() * 4294967295.0).to_u32()
         let byte = any.to_u8()
-        let kind = kinds[(r.next() * 25.0).to_u64()]
-        let m: amon.protocol.ServerMessage = match turn % 15 {
+        let kind = kinds[(r.next() * 34.0).to_u64()]
+        let m: amon.protocol.ServerMessage = match turn % 17 {
             0 => .Snapshot { time: any, ack_seq: any, me: amon.protocol.SelfState { pos: odd_vec3(mut r), vel: odd_vec3(mut r), flags: byte & 63, hp: byte, hunger: byte, thirst: byte }, players: [
                 amon.protocol.PlayerSnapshot { id, x: r.next() * 4e7 - 2e7, y: r.next() * 100.0, z: 0.0, yaw: 1.0, pitch: 0.5, flags: byte & 63, item: 4 },
             ] }
-            1 => .EntityEnter { id, kind: 1 + (any % 3).to_u8(), name: "x", pos: odd_vec3(mut r), vel: odd_vec3(mut r), item: byte % 48 }
+            1 => .EntityEnter { id, kind: 1 + (any % 3).to_u8(), name: "x", pos: odd_vec3(mut r), vel: odd_vec3(mut r), item: byte % 54 }
             2 => .EntityLeave { id }
             3 => .BuildAdd { pieces: [amon.protocol.BuildPiece { id, piece: kind, tier: 1 + byte % 4, pos: odd_vec3(mut r), yaw: odd_f32(mut r), hp: any.to_u16(), owner: any, state: byte & 15 }] }
             4 => .BuildUpdate { id, hp: any.to_u16(), tier: 1 + byte % 4, state: byte & 15 }
@@ -169,10 +169,12 @@ test "un servidor hostil no frena la partida" {
             7 => .ImpactFx { kind: 1 + byte % 6, pos: odd_vec3(mut r) }
             8 => .Hurt { damage: byte, from_yaw: 1.0 }
             9 => .ActionResult { action: 19 + byte % 6, code: byte % 22 }
-            10 => .Gathered { item: byte % 48, count: 65535 }
+            10 => .Gathered { item: byte % 54, count: 65535 }
             11 => .CraftQueue { jobs: [amon.protocol.CraftJobView { item: 2, count: 255, left_ms: any, total_ms: any }] }
             12 => .Claim { state: byte % 3, upkeep_sec: any }
-            13 => .ShotFx { shooter_id: id, item: byte % 48, origin: odd_vec3(mut r), dir: amon.protocol.Vec3 { x: 1.0 } }
+            13 => .ShotFx { shooter_id: id, item: byte % 54, origin: odd_vec3(mut r), dir: amon.protocol.Vec3 { x: 1.0 } }
+            14 => .Radiation { rate: byte, dose: byte % 101, shielded: byte % 2 == 0 }
+            15 => .PieceTimer { piece_id: any, left_ms: any / 2, total_ms: any }
             _ => .Pong { client_time: odd_f32(mut r), time: any }
         }
         let bytes = std.bytes.Bytes.new()
@@ -227,4 +229,145 @@ test "partida: la tecla de rotar gira solo con el plano o un colocable en la man
     g.select(2, 2500.0)
     g.act(.Rotate, 2600.0)
     assert g.turn == TURN_STEP * 2.0
+}
+
+// ───────────────────────────── salas cerradas ─────────────────────────────
+
+priv fn room_piece(id: u32, piece: u8, level: u8, z: f64, state: u8) -> amon.protocol.BuildPiece {
+    amon.protocol.BuildPiece { id, piece, tier: level, pos: amon.protocol.Vec3 { x: 0.0, y: 1.45, z }, yaw: 0.0, hp: 1000, owner: 0, state }
+}
+/// Los que sonaron desde la última vez.
+priv fn heard(mut g: Game) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in g.sounds.queue { out.push(p.sound) }
+    g.sounds.queue.clear()
+    out
+}
+
+test "salas: mirar el lector dice qué falta y pasar la tarjeta manda la acción" {
+    let g = playing_game()
+    give(mut g, [amon.protocol.ItemId.ROCK, amon.protocol.ItemId.BLUE_CARD])
+    // Enfrente de los ojos, con el frente hacia el jugador.
+    tell(mut g, .BuildAdd { pieces: [amon.protocol.BuildPiece { yaw: std.f64.PI, pos: amon.protocol.Vec3 { x: 1.0, y: 1.45, z: 1.5 }, ..room_piece(5, amon.protocol.PieceKind.CARD_READER, 2, 0.0, 0) }] }, 2010.0)
+    frames(mut g, 2016.0, 2300.0)
+    assert g.ui.target is .Some(t) && t.id == 5 && t.missing == .Some(.Power)
+    let _ = heard(mut g)
+    tell(mut g, .BuildUpdate { id: 5, hp: 1000, tier: 2, state: amon.protocol.PieceState.ON }, 2310.0)
+    assert heard(mut g) == [Sound.BEEP]
+    frames(mut g, 2316.0, 2500.0)
+    assert g.ui.target is .Some(t) && t.missing.is_none() && t.level == 2
+    let _ = sent_by(mut g)
+    g.press_use(2510.0)
+    assert sent_by(mut g) == [amon.protocol.ClientMessage.Use { piece_id: 5, action: amon.protocol.UseAction.SWIPE_CARD, code: "" }]
+    let _ = heard(mut g)
+    tell(mut g, .ActionResult { action: amon.protocol.ActionKind.USE, code: amon.protocol.ActionCode.OK }, 2520.0)
+    assert heard(mut g) == [Sound.READER_OK]
+    // Y la que no: suena distinto y dice por qué.
+    g.press_use(2530.0)
+    tell(mut g, .ActionResult { action: amon.protocol.ActionKind.USE, code: amon.protocol.ActionCode.LOCKED }, 2540.0)
+    assert heard(mut g) == [Sound.READER_NO]
+    assert g.ui.notice is .Some(n) && amon.ui.RoomText.refused(amon.protocol.UseAction.SWIPE_CARD, amon.protocol.ActionCode.LOCKED) == .Some(n.text)
+    assert g.state_json(2540.0).contains("\"tap\":\"swipeCard\"")
+}
+
+test "salas: el interruptor sabe si hay corriente por el tablero del mismo lugar" {
+    let g = playing_game()
+    let lever = room_piece(7, amon.protocol.PieceKind.TIMED_SWITCH, 1, -1.5, 0)
+    tell(mut g, .BuildAdd { pieces: [lever] }, 2000.0)
+    // En la estación de tren no hay tablero: siempre anda.
+    assert has_power(g.scene.world, lever.pos)
+    tell(mut g, .BuildAdd { pieces: [room_piece(8, amon.protocol.PieceKind.FUSE_BOX, 1, -40.0, 0), room_piece(9, amon.protocol.PieceKind.FUSE_BOX, 1, 200.0, amon.protocol.PieceState.ON)] }, 2010.0)
+    assert !has_power(g.scene.world, lever.pos)
+    let _ = heard(mut g)
+    tell(mut g, .BuildUpdate { id: 8, hp: 1000, tier: 1, state: amon.protocol.PieceState.ON }, 2020.0)
+    assert has_power(g.scene.world, lever.pos) && heard(mut g) == [Sound.FUSE]
+}
+
+test "salas: los relojes se ordenan por apuro, de a tres, y un servidor hostil no junta más" {
+    let g = playing_game()
+    let pieces: Vec<amon.protocol.BuildPiece> = []
+    for i in 0u32..5 { pieces.push(room_piece(20 + i, amon.protocol.PieceKind.TIMED_SWITCH, 1, -10.0 - i.to_f64(), 0)) }
+    pieces.push(room_piece(30, amon.protocol.PieceKind.FUSE_BOX, 1, -300.0, 0))
+    tell(mut g, .BuildAdd { pieces }, 2000.0)
+    // El reloj puede llegar antes que la pieza, y repetirse.
+    for i in 0u32..5 { tell(mut g, .PieceTimer { piece_id: 20 + i, left_ms: 50_000 - i * 5_000, total_ms: 60_000 }, 2000.0) }
+    tell(mut g, .PieceTimer { piece_id: 30, left_ms: 1_000, total_ms: 60_000 }, 2000.0)
+    tell(mut g, .PieceTimer { piece_id: 20, left_ms: 55_000, total_ms: 60_000 }, 2000.0)
+    frames(mut g, 2016.0, 2064.0)
+    assert g.ui.clocks.len() == 3 && g.ui.clocks[0].piece_id == 24 && g.ui.clocks[2].piece_id == 22 && g.ui.clocks[0].piece == amon.protocol.PieceKind.TIMED_SWITCH
+    // Apagado antes de tiempo se va; vencido, también.
+    tell(mut g, .PieceTimer { piece_id: 24, left_ms: 0, total_ms: 60_000 }, 2070.0)
+    frames(mut g, 2080.0, 2100.0)
+    assert g.ui.clocks[0].piece_id == 23
+    tell(mut g, .BuildRemove { id: 23 }, 2110.0)
+    frames(mut g, 2112.0, 2140.0)
+    assert g.ui.clocks[0].piece_id == 22
+    for i in 0u32..500 { tell(mut g, .PieceTimer { piece_id: 1000 + i, left_ms: 4_000_000_000, total_ms: 4_000_000_000 }, 2150.0) }
+    for i in 0u32..500 { tell(mut g, .PieceTimer { piece_id: 1000 + i, left_ms: 50_000, total_ms: 60_000 }, 2150.0) }
+    assert g.rooms.circuits.len() == 64
+    frames(mut g, 60_000.0, 60_040.0)
+    assert g.ui.clocks.is_empty()
+}
+
+test "salas: puerta de acero, sirena mientras dura la alarma y contador según la radiación" {
+    let g = playing_game()
+    let open = amon.protocol.PieceState.OPEN | amon.protocol.PieceState.ON
+    tell(mut g, .BuildAdd { pieces: [room_piece(3, amon.protocol.PieceKind.SECURITY_DOOR, 3, -8.0, 0), room_piece(4, amon.protocol.PieceKind.BEACON, 3, -8.0, 0)] }, 3000.0)
+    let _ = heard(mut g)
+    tell(mut g, .BuildUpdate { id: 3, hp: 1000, tier: 3, state: open }, 3010.0)
+    assert heard(mut g) == [Sound.STEEL_OPEN]
+    tell(mut g, .BuildUpdate { id: 3, hp: 1000, tier: 3, state: 0 }, 3020.0)
+    assert heard(mut g) == [Sound.STEEL_CLOSE]
+    frames(mut g, 3030.0, 3100.0)
+    assert !heard(mut g).contains(Sound.SIREN)
+    tell(mut g, .BuildUpdate { id: 4, hp: 1000, tier: 3, state: amon.protocol.PieceState.LOCKED }, 3110.0)
+    let sirens: u32 = 0
+    let clicks: u32 = 0
+    let now: f64 = 3120.0
+    while now < 9120.0 {
+        frames(mut g, now, now + 16.0)
+        for sound in heard(mut g) { if sound == Sound.SIREN { sirens += 1 } else if sound == Sound.GEIGER { clicks += 1 } }
+        now += 16.0
+    }
+    assert sirens >= 3 && sirens <= 4 && clicks == 0
+    tell(mut g, .BuildUpdate { id: 4, hp: 1000, tier: 3, state: 0 }, 9130.0)
+    let counted: [u32; 2] = [0, 0]
+    for k in 0u64..2 {
+        tell(mut g, .Radiation { rate: if k == 0 { 3 } else { 40 }, dose: 20, shielded: false }, now)
+        for _ in 0..375 {
+            frames(mut g, now, now + 16.0)
+            for sound in heard(mut g) { if sound == Sound.GEIGER { counted[k] += 1 } else { assert sound != Sound.SIREN } }
+            now += 16.0
+        }
+    }
+    // Seis segundos de cada una.
+    assert counted[0] > 5 && counted[1] > counted[0] * 3 && counted[1] < 200
+    assert g.ui.radiation.rate == 4.0 && g.ui.radiation.dose == 20
+    // Morir y volver a entrar la limpian.
+    tell(mut g, .Death { killer_id: 0, killer_name: "", item: amon.protocol.ItemId.IODINE, distance: 0.0 }, now)
+    assert g.ui.radiation == amon.ui.RadiationInfo {}
+}
+
+test "cada sonido de una sala tiene sus muestras" {
+    let random = amon.game.Random { state: 5 }
+    for sound in 0..SOUND_COUNT.to_u8() {
+        let samples = render_sound(sound, mut random)
+        let loudest: f64 = 0.0
+        for v in samples { loudest = loudest.max(v.to_f64().abs()) }
+        assert loudest > 0.05 && loudest < 8.0
+    }
+    assert change_sound(room_piece(1, amon.protocol.PieceKind.PICKUP, 1, 0.0, 0), room_piece(1, amon.protocol.PieceKind.PICKUP, 1, 0.0, amon.protocol.PieceState.OPEN)).is_none()
+    assert answer_sound(amon.protocol.UseAction.OPEN, false).is_none()
+}
+
+test "pegado a una sala no se construye, y el motivo no es que sea de otro" {
+    let g = playing_game()
+    tell(mut g, .BuildAdd { pieces: [room_piece(3, amon.protocol.PieceKind.CARD_READER, 1, -8.0, 0)] }, 3000.0)
+    assert is_near_room(g.scene.world, 0.0, -5.0) && !is_near_room(g.scene.world, 0.0, 12.0)
+    // Una caja del mundo sola no frena nada.
+    tell(mut g, .BuildAdd { pieces: [room_piece(9, amon.protocol.PieceKind.SCRAP_CRATE, 1, 40.0, 0)] }, 3000.0)
+    assert !is_near_room(g.scene.world, 0.0, 39.0)
+    g.ui.build = .Some(amon.ui.BuildHint { piece: 1, code: amon.protocol.ActionCode.NOT_AUTHORIZED, near_room: true })
+    tell(mut g, .ActionResult { action: amon.protocol.ActionKind.BUILD, code: amon.protocol.ActionCode.NOT_AUTHORIZED }, 3010.0)
+    assert g.ui.notice is .Some(n) && n.text == amon.ui.RoomText.TOO_CLOSE
 }

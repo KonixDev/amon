@@ -66,7 +66,7 @@ test "la entrada busca el servidor con pausa, una vez, y no espera para siempre"
     assert u.view.look == .Looking
     u.update(s, 700.0)
     assert u.take_commands() == [UiCommand.FetchInfo { seq: 2, url: "http://mundo.com:28900/info" }]
-    u.info_arrived(2, true, "{\"name\":\"Casa\",\"players\":2,\"maxPlayers\":50,\"password\":true,\"protocol\":${amon.config.PROTOCOL_VERSION},\"worldgen\":1}")
+    u.info_arrived(2, true, "{\"name\":\"Casa\",\"players\":2,\"maxPlayers\":50,\"password\":true,\"protocol\":${amon.config.PROTOCOL_VERSION},\"worldgen\":${amon.config.WORLDGEN_VERSION}}")
     let page = page_of(mut u, s, 700.0)
     assert page.contains("Casa · 2 de 50 jugando") && page.contains("name=\"password\"")
     write(mut u, s, Act.SERVER, "otro", 800.0)
@@ -402,3 +402,63 @@ test "un cuadro quieto no cambia el árbol" {
     s.stash.container = .Some(box_of(amon.protocol.PieceKind.FURNACE, amon.protocol.ItemId.WOOD, 0, 50))
     assert u.draw(s, 0.0) && !u.draw(s, 16.0) && !u.draw(s, 33.0)
 }
+
+test "radiación: el medidor aparece solo si hay, y avisa cuando hace daño" {
+    let s = playing()
+    let u = fresh()
+    assert !page_of(mut u, s, 0.0).contains(RoomText.RADIATION)
+    s.radiation = RadiationInfo { rate: 2.5, dose: 12 }
+    let mild = page_of(mut u, s, 0.0)
+    assert mild.contains(RoomText.RADIATION) && mild.contains("+2,5 por segundo") && !mild.contains(RoomText.HARM)
+    s.radiation = RadiationInfo { rate: 0.0, dose: 12 }
+    assert page_of(mut u, s, 0.0).contains(RoomText.FALLING)
+    s.radiation = RadiationInfo { rate: 1.0, dose: 12, shielded: true }
+    assert page_of(mut u, s, 0.0).contains(RoomText.SHIELDED)
+    // En el umbral justo todavía no; pasado, sí. También saqueando, con el inventario abierto.
+    s.radiation = RadiationInfo { rate: 1.0, dose: 40 }
+    assert !page_of(mut u, s, 0.0).contains(RoomText.HARM)
+    s.radiation = RadiationInfo { rate: 1.0, dose: 41 }
+    s.panel = .Inventory
+    let bad = page_of(mut u, s, 0.0)
+    assert bad.contains(RoomText.HARM) && bad.contains("radiation harm")
+}
+
+test "relojes: segundos grandes, el que apura en rojo y tres como mucho" {
+    let s = playing()
+    let u = fresh()
+    for i in 0u32..5 { s.clocks.push(Clock { piece_id: 10 + i, piece: amon.protocol.PieceKind.TIMED_SWITCH, until: 8200.0 + i.to_f64() * 60_000.0, total_ms: 200_000.0 }) }
+    let page = page_of(mut u, s, 0.0)
+    assert page.count(RoomText.clock(amon.protocol.PieceKind.TIMED_SWITCH)) == 3 && page.contains("clock hurry") && page.contains("1:09") && page.contains("2:09")
+    assert RoomText.left(8200.0) == "9" && RoomText.left(59_100.0) == "1:00" && RoomText.left(125_000.0) == "2:05" && RoomText.left(-5.0) == "0"
+    s.clocks.clear()
+    assert !page_of(mut u, s, 0.0).contains("clocks")
+}
+
+test "las tarjetas muestran los usos que les quedan, en la barra y en el inventario" {
+    let s = playing()
+    s.inventory[0] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.GREEN_CARD, count: 1, extra: 3 }
+    s.inventory[1] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.RED_CARD, count: 1, extra: 1 }
+    let u = fresh()
+    let belt = page_of(mut u, s, 0.0)
+    assert belt.contains("3 usos") && belt.contains("1 uso")
+    // Una sin marcar está nueva.
+    s.inventory[8] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.BLUE_CARD, count: 1 }
+    s.panel = .Inventory
+    let page = page_of(mut u, s, 0.0)
+    assert page.contains("4 usos") && page.contains("Tarjeta verde · 3 usos")
+}
+
+test "salas en el centro del HUD: lo que falta, sin la tecla; lo que se puede, con ella" {
+    let s = playing()
+    let u = fresh()
+    s.target = .Some(Target { id: 1, piece: amon.protocol.PieceKind.CARD_READER, tap: .Some(.SwipeCard), level: 2, missing: .Some(.Card) })
+    let page = page_of(mut u, s, 0.0)
+    assert page.contains("Te falta la tarjeta azul") && !page.contains("Pasar la tarjeta")
+    s.target = .Some(Target { id: 1, piece: amon.protocol.PieceKind.CARD_READER, tap: .Some(.SwipeCard), level: 2 })
+    assert page_of(mut u, s, 0.0).contains("Pasar la tarjeta azul")
+    s.build = .Some(BuildHint { piece: amon.protocol.PieceKind.WALL, code: amon.protocol.ActionCode.NOT_AUTHORIZED, near_room: true })
+    let near = page_of(mut u, s, 0.0)
+    assert near.contains(RoomText.TOO_CLOSE) && !near.contains(code_text(amon.protocol.ActionCode.NOT_AUTHORIZED))
+}
+
+test "muerte por radiación" { assert death_message(DeathInfo { item: amon.protocol.ItemId.IODINE }) == .Some(DeathText.BY_RADIATION) }

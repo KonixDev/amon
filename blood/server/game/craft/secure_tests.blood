@@ -1,0 +1,968 @@
+/// Las salas cerradas sobre el llano de las pruebas, con circuitos armados a mano: los edificios de verdad ponen los mismos
+/// renglones por la misma función.
+namespace amon.server
+
+const SC_LOCKED: u8 = amon.protocol.ActionCode.LOCKED
+const SC_POOR: u8 = amon.protocol.ActionCode.NO_RESOURCES
+const SC_NO: u8 = amon.protocol.ActionCode.NOT_AUTHORIZED
+const SC_FAR: u8 = amon.protocol.ActionCode.TOO_FAR
+const SC_ON: u8 = amon.protocol.PieceState.ON
+const SC_OPEN: u8 = amon.protocol.PieceState.OPEN
+const SC_ALARM: u8 = amon.protocol.PieceState.LOCKED
+const SC_SWIPE: u8 = amon.protocol.UseAction.SWIPE_CARD
+const SC_FUSE: u8 = amon.protocol.UseAction.INSERT_FUSE
+const SC_PULL: u8 = amon.protocol.UseAction.PULL_SWITCH
+const SC_EXIT: u8 = amon.protocol.UseAction.EXIT_ROOM
+const SC_GREEN: u8 = amon.protocol.ItemId.GREEN_CARD
+const SC_BLUE: u8 = amon.protocol.ItemId.BLUE_CARD
+const SC_RED: u8 = amon.protocol.ItemId.RED_CARD
+const SC_ONE_FUSE: u8 = amon.protocol.ItemId.FUSE
+
+/// Cómo es una sala: color, si lleva tablero, segundos de cada interruptor, los del lector y lo que guarda.
+priv struct Plan { level: u8, fuse: bool = false, switches: Vec<f64> = [], reader: f64 = 60.0, crates: Vec<u8> = [], prize: u8 = 0, radiation: f64 = 0.0 }
+
+priv fn sc_green() -> Plan { Plan { level: 1, fuse: true, reader: 200.0, crates: [amon.protocol.PieceKind.SCRAP_CRATE, amon.protocol.PieceKind.MILITARY_CRATE], prize: 2 } }
+priv fn sc_blue() -> Plan { Plan { level: 2, fuse: true, switches: [25.0], reader: 25.0, crates: [amon.protocol.PieceKind.MILITARY_CRATE], prize: 3 } }
+priv fn sc_red() -> Plan { Plan { level: 3, fuse: true, switches: [20.0, 20.0], reader: 60.0, crates: [amon.protocol.PieceKind.ELITE_CRATE], radiation: 0.8 } }
+
+/// La puerta en `dx`, `dz` del llano, con la sala hacia +z.
+priv fn sc_table(g: Core, dx: f64, dz: f64, plan: Plan) -> (Vec<amon.sites.Fixture>, Vec<amon.sites.Room>) {
+    let at = test_flat(g.terrain.world)
+    let (x, z) = (at.x + dx, at.z + dz)
+    let turned = std.f64.PI
+    let out: Vec<amon.sites.Fixture> = [
+        amon.sites.Fixture { piece: amon.protocol.PieceKind.SECURITY_DOOR, level: plan.level, x: x - 0.6, y: at.y, z, yaw: 0.0, seconds: 15.0 },
+        amon.sites.Fixture { piece: amon.protocol.PieceKind.CARD_READER, level: plan.level, x: x + 1.0, y: at.y + 1.05, z: z - 0.1, yaw: 0.0, seconds: plan.reader },
+        amon.sites.Fixture { piece: amon.protocol.PieceKind.EXIT_BUTTON, level: 1, x: x + 1.0, y: at.y + 1.05, z: z + 0.2, yaw: turned, seconds: 0.0 },
+        amon.sites.Fixture { piece: amon.protocol.PieceKind.BEACON, level: plan.level, x, y: at.y + 2.3, z: z - 0.1, yaw: 0.0, seconds: 0.0 },
+    ]
+    if plan.fuse { out.push(amon.sites.Fixture { piece: amon.protocol.PieceKind.FUSE_BOX, level: 1, x: x + 3.5, y: at.y + 0.9, z: z - 2.0, yaw: 0.0, seconds: 200.0 }) }
+    for k in 0..plan.switches.len() {
+        out.push(amon.sites.Fixture { piece: amon.protocol.PieceKind.TIMED_SWITCH, level: 1, x: x - 3.5 - k.to_f64() * 1.5, y: at.y + 1.0, z: z - 2.0, yaw: 0.0, seconds: plan.switches[k] })
+    }
+    for k in 0..plan.crates.len() { out.push(amon.sites.Fixture { piece: plan.crates[k], level: 1, x: x - 1.2 + k.to_f64() * 1.4, y: at.y, z: z + 4.0, yaw: 0.0, seconds: 0.0 }) }
+    if plan.prize != 0 { out.push(amon.sites.Fixture { piece: amon.protocol.PieceKind.PICKUP, level: plan.prize, x: x + 1.8, y: at.y + 0.7, z: z + 3.6, yaw: 0.0, seconds: 0.0 }) }
+    (out, [amon.sites.Room { x, y: at.y + 1.3, z: z + 2.55, hx: 2.6, hy: 1.4, hz: 2.45, yaw: 0.0, radiation: plan.radiation }])
+}
+
+/// La instala y devuelve su lugar en `circuits`.
+priv fn sc_room(mut g: Core, site: u64, dx: f64, dz: f64, plan: Plan) -> u64 {
+    ct_load(mut g, test_flat(g.terrain.world).x + dx, test_flat(g.terrain.world).z + dz)
+    let (fixtures, rooms) = sc_table(g, dx, dz, plan)
+    let none: Map<u32, u32> = Map.new()
+    let at = test_flat(g.terrain.world)
+    install_circuit(mut g, site, amon.worldgen.SiteKind.QUARRY, at.x + dx, at.z + dz, fixtures, rooms, mut none)
+    g.circuits.len() - 1
+}
+/// Una mesa con una tarjeta verde y otra con un fusible, sin puerta.
+priv fn sc_desk(mut g: Core, site: u64, dx: f64, dz: f64) -> u64 {
+    let at = test_flat(g.terrain.world)
+    let fixtures: Vec<amon.sites.Fixture> = [
+        amon.sites.Fixture { piece: amon.protocol.PieceKind.PICKUP, level: 1, x: at.x + dx, y: at.y + 0.8, z: at.z + dz, yaw: 0.0, seconds: 0.0 },
+        amon.sites.Fixture { piece: amon.protocol.PieceKind.PICKUP, level: 4, x: at.x + dx + 1.0, y: at.y + 0.8, z: at.z + dz, yaw: 0.0, seconds: 0.0 },
+    ]
+    let none: Map<u32, u32> = Map.new()
+    install_circuit(mut g, site, amon.worldgen.SiteKind.LIGHTHOUSE, at.x + dx, at.z + dz, fixtures, [], mut none)
+    g.circuits.len() - 1
+}
+
+/// Parado a `away` metros por delante de la pieza.
+priv fn sc_front(mut g: Core, player: u32, piece: u32, away: f64) {
+    let at = test_flat(g.terrain.world)
+    let j = g.pieces.at(piece) ?? { assert false; 0 }
+    let p = g.pieces.rows[j].piece
+    ct_place(mut g, player, p.pos.x - p.yaw.sin() * away - at.x, p.pos.z - p.yaw.cos() * away - at.z)
+}
+priv fn sc_use(mut g: Core, player: u32, piece: u32, action: u8) -> u8 {
+    sc_front(mut g, player, piece, 1.2)
+    ct_use(mut g, player, piece, action)
+}
+/// Con las manos vacías y esto encima.
+priv fn sc_carry(mut g: Core, player: u32, items: Vec<u8>) {
+    let v = amon.game.create_inventory(30)
+    for item in items { assert amon.game.add_item(mut v, item, 1, amon.game.card_uses(item)) == 1 }
+    ct_set_inventory(mut g, player, v)
+}
+/// El reloj del mundo salta y corre un segundo largo.
+priv fn sc_later(mut g: Core, ms: f64) {
+    g.world_ms += ms
+    ct_run(mut g, 1100.0)
+}
+priv fn sc_lit(g: Core, piece: u32) -> bool { (ct_state(g, piece) & SC_ON) != 0 }
+priv fn sc_shut(g: Core, at: u64) -> bool { (ct_state(g, g.circuits[at].door) & SC_OPEN) == 0 }
+/// Lo saca del camino, lejos de toda sala.
+priv fn sc_away(mut g: Core, player: u32) { ct_place(mut g, player, 0.0, -24.0) }
+priv fn sc_inside(mut g: Core, player: u32, at: u64) {
+    let flat = test_flat(g.terrain.world)
+    let r = g.circuits[at].rooms[0]
+    ct_place(mut g, player, r.x - flat.x, r.z - flat.z)
+}
+priv fn sc_hp(g: Core, player: u32) -> u32 { ct_player(g, player).hp }
+
+// ───────────────────────────── la cadena ─────────────────────────────
+
+test "salas: de la tarjeta verde a la caja élite, entre dos" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let b = ct_join(mut g, "Beto", 1.0, 0.0)
+    let desk = sc_desk(mut g, 0, 0.0, 18.0)
+    let green = sc_room(mut g, 1, -13.0, -8.0, sc_green())
+    let blue = sc_room(mut g, 2, 13.0, -8.0, sc_blue())
+    let red = sc_room(mut g, 3, 0.0, 4.0, sc_red())
+    sc_carry(mut g, a, [])
+    sc_carry(mut g, b, [SC_ONE_FUSE, SC_ONE_FUSE])
+
+    // La tarjeta y el fusible, de la mesa.
+    assert sc_use(mut g, a, g.circuits[desk].pickups[0], CT_PICK_UP) == CT_OK
+    assert sc_use(mut g, a, g.circuits[desk].pickups[1], CT_PICK_UP) == CT_OK
+    assert ct_has(g, a, SC_GREEN) == 1 && ct_has(g, a, SC_ONE_FUSE) == 1 && ct_player(g, a).inventory[0].extra == 4
+
+    // Verde: sin corriente el lector no lee; con el fusible, sí.
+    let c = g.circuits[green].clone()
+    assert sc_use(mut g, a, c.reader, SC_SWIPE) == SC_LOCKED && ct_has(g, a, SC_GREEN) == 1
+    assert sc_use(mut g, a, c.fuse_box, SC_FUSE) == CT_OK && ct_has(g, a, SC_ONE_FUSE) == 0
+    assert sc_lit(g, c.fuse_box) && sc_lit(g, c.reader) && !sc_lit(g, c.beacon)
+    assert sc_use(mut g, a, c.reader, SC_SWIPE) == CT_OK
+    assert !sc_shut(g, green) && sc_lit(g, c.beacon) && ct_player(g, a).inventory[0].extra == 3
+    assert sc_use(mut g, a, c.pickups[0], CT_PICK_UP) == CT_OK && ct_has(g, a, SC_BLUE) == 1
+    assert sc_use(mut g, a, c.crates[1], CT_OPEN) == CT_OK
+    assert ct_in(g, c.crates[1], amon.protocol.ItemId.SCRAP) >= 40
+
+    // Azul: Beto da corriente y acciona; Ana pasa la tarjeta antes de que venza.
+    let d = g.circuits[blue].clone()
+    assert sc_use(mut g, b, d.switches[0].id, SC_PULL) == SC_LOCKED
+    assert sc_use(mut g, b, d.fuse_box, SC_FUSE) == CT_OK && !sc_lit(g, d.reader)
+    assert sc_use(mut g, a, d.reader, SC_SWIPE) == SC_LOCKED
+    assert sc_use(mut g, b, d.switches[0].id, SC_PULL) == CT_OK && sc_lit(g, d.reader)
+    ct_run(mut g, 20000.0)
+    assert sc_use(mut g, a, d.reader, SC_SWIPE) == CT_OK
+    assert sc_use(mut g, a, d.pickups[0], CT_PICK_UP) == CT_OK && ct_has(g, a, SC_RED) == 1
+
+    // Roja: un interruptor cada uno.
+    let e = g.circuits[red].clone()
+    assert sc_use(mut g, b, e.fuse_box, SC_FUSE) == CT_OK
+    assert sc_use(mut g, a, e.switches[0].id, SC_PULL) == CT_OK && !sc_lit(g, e.reader)
+    assert sc_use(mut g, b, e.switches[1].id, SC_PULL) == CT_OK && sc_lit(g, e.reader)
+    assert sc_use(mut g, a, e.reader, SC_SWIPE) == CT_OK && !sc_shut(g, red)
+    assert sc_use(mut g, a, e.crates[0], CT_OPEN) == CT_OK
+    let long: u32 = 0
+    for item in [amon.protocol.ItemId.ASSAULT_RIFLE, amon.protocol.ItemId.BOLT_RIFLE, amon.protocol.ItemId.SMG] { long += ct_in(g, e.crates[0], item) }
+    assert long == 1
+    // Se lo lleva entero, y lo que salió de la caja es lo que tiene.
+    for slot in 0u8..10 { let _ = ct_move(mut g, a, CT_BOX, slot, CT_OWN, amon.protocol.ANY_SLOT, ct_items(g, e.crates[0])[slot].count.to_u32()) }
+    assert amon.game.is_empty(ct_items(g, e.crates[0]))
+    let mine: u32 = 0
+    for item in [amon.protocol.ItemId.ASSAULT_RIFLE, amon.protocol.ItemId.BOLT_RIFLE, amon.protocol.ItemId.SMG] { mine += ct_has(g, a, item) }
+    assert mine == 1
+}
+
+// ───────────────────────────── trampas ─────────────────────────────
+
+test "lector: de lejos, tras una pared, sin tarjeta, con la de otro color y sin corriente no abre ni gasta" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let at = sc_room(mut g, 1, 0.0, 6.0, sc_blue())
+    let c = g.circuits[at].clone()
+    sc_carry(mut g, a, [SC_BLUE, SC_ONE_FUSE])
+    let whole = ct_player(g, a).inventory
+    assert sc_use(mut g, a, c.reader, SC_SWIPE) == SC_LOCKED
+    assert sc_use(mut g, a, c.fuse_box, SC_FUSE) == CT_OK && sc_use(mut g, a, c.switches[0].id, SC_PULL) == CT_OK
+    sc_front(mut g, a, c.reader, 3.6)
+    assert ct_use(mut g, a, c.reader, SC_SWIPE) == SC_FAR
+    ct_place(mut g, a, 20.0, -10.0)
+    assert ct_use(mut g, a, c.reader, SC_SWIPE) == SC_FAR
+    // Una pared entre los dos.
+    let wall = ct_add(mut g, amon.protocol.PieceKind.WALL, 1.0, 0.0, 5.0, a, 0, [])
+    sc_front(mut g, a, c.reader, 1.8)
+    assert ct_use(mut g, a, c.reader, SC_SWIPE) == amon.protocol.ActionCode.OBSTRUCTED
+    g.remove_piece(wall)
+    assert ct_has(g, a, SC_BLUE) == 1 && ct_player(g, a).inventory[0].extra == whole[0].extra && sc_shut(g, at)
+    for wrong in [SC_GREEN, SC_RED, SC_ONE_FUSE, amon.protocol.ItemId.ROCK] {
+        sc_carry(mut g, a, [wrong])
+        let before = ct_player(g, a).inventory
+        assert sc_use(mut g, a, c.reader, SC_SWIPE) == SC_POOR && ct_player(g, a).inventory == before && sc_shut(g, at)
+    }
+    // Acciones cruzadas: cada pieza entiende la suya.
+    for (piece, action) in [(c.reader, SC_FUSE), (c.fuse_box, SC_SWIPE), (c.door, SC_SWIPE), (c.door, CT_TOGGLE), (c.beacon, SC_EXIT), (c.reader, CT_PICK_UP), (c.crates[0], CT_PICK_UP), (c.exit, SC_PULL)] {
+        assert sc_use(mut g, a, piece, action) == CT_INVALID
+    }
+    assert ct_use(mut g, a, 987654, SC_SWIPE) == CT_INVALID && ct_use(mut g, 987654, c.reader, SC_SWIPE) == CT_INVALID
+}
+
+test "fusible: uno solo por vez, aunque lo pongan dos veces o entre dos" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let b = ct_join(mut g, "Beto", 0.0, 0.0)
+    let at = sc_room(mut g, 1, 0.0, 6.0, sc_green())
+    let box = g.circuits[at].fuse_box
+    sc_carry(mut g, a, [SC_ONE_FUSE, SC_ONE_FUSE, SC_ONE_FUSE])
+    sc_carry(mut g, b, [SC_ONE_FUSE])
+    sc_front(mut g, a, box, 1.2)
+    sc_front(mut g, b, box, 1.4)
+    assert ct_use(mut g, a, box, SC_FUSE) == CT_OK
+    assert ct_use(mut g, a, box, SC_FUSE) == CT_INVALID && ct_use(mut g, b, box, SC_FUSE) == CT_INVALID
+    assert ct_has(g, a, SC_ONE_FUSE) == 2 && ct_has(g, b, SC_ONE_FUSE) == 1
+    // Se gasta en 200 s y corta todo; el que sigue es otro.
+    ct_run(mut g, 199000.0)
+    assert sc_lit(g, box) && sc_lit(g, g.circuits[at].reader)
+    ct_run(mut g, 1500.0)
+    assert !sc_lit(g, box) && !sc_lit(g, g.circuits[at].reader)
+    assert ct_use(mut g, b, box, SC_FUSE) == CT_OK && ct_has(g, b, SC_ONE_FUSE) == 0
+    sc_carry(mut g, a, [])
+    sc_later(mut g, 200000.0)
+    assert sc_use(mut g, a, box, SC_FUSE) == SC_POOR
+}
+
+test "usos: la verde abre cuatro veces y se va, la roja dos; la puerta abierta no gasta" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    for (plan, card, uses) in [(sc_green(), SC_GREEN, 4u32), (sc_red(), SC_RED, 2)] {
+        let at = sc_room(mut g, uses.to_u64(), 0.0, 6.0, Plan { fuse: false, switches: [], ..plan })
+        let c = g.circuits[at].clone()
+        sc_carry(mut g, a, [card])
+        ct_run(mut g, 100.0)
+        // Sin tablero ni interruptores, el lector está siempre listo.
+        for n in 0..uses {
+            assert sc_use(mut g, a, c.reader, SC_SWIPE) == CT_OK
+            assert ct_has(g, a, card) == (if n + 1 < uses { 1 } else { 0 })
+            assert sc_use(mut g, a, c.reader, SC_SWIPE) == CT_INVALID
+            sc_away(mut g, a)
+            ct_run(mut g, 15100.0)
+            assert sc_shut(g, at) && !sc_lit(g, c.beacon) && sc_lit(g, c.reader)
+        }
+        assert sc_use(mut g, a, c.reader, SC_SWIPE) == SC_POOR
+        for id in [c.reader, c.door, c.exit, c.beacon, c.crates[0]] { scrap_piece(mut g, id) }
+        g.circuits.clear()
+        g.circuit_of.clear()
+    }
+}
+
+test "interruptores del radar: uno no alcanza, los dos sí, y solo a tiempo" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let at = sc_room(mut g, 1, 0.0, 6.0, sc_red())
+    let c = g.circuits[at].clone()
+    sc_carry(mut g, a, [SC_ONE_FUSE, SC_ONE_FUSE, SC_RED])
+    assert sc_use(mut g, a, c.switches[0].id, SC_PULL) == SC_LOCKED && sc_use(mut g, a, c.fuse_box, SC_FUSE) == CT_OK
+    assert sc_use(mut g, a, c.switches[0].id, SC_PULL) == CT_OK
+    ct_run(mut g, 20100.0)
+    // Llegó tarde: el primero ya se apagó.
+    assert !sc_lit(g, c.switches[0].id) && sc_use(mut g, a, c.switches[1].id, SC_PULL) == CT_OK && !sc_lit(g, c.reader)
+    ct_run(mut g, 15000.0)
+    assert sc_use(mut g, a, c.switches[0].id, SC_PULL) == CT_OK && sc_lit(g, c.reader)
+    // Una vez listo, el lector no depende de que sigan bajos.
+    ct_run(mut g, 25000.0)
+    assert !sc_lit(g, c.switches[0].id) && !sc_lit(g, c.switches[1].id) && sc_lit(g, c.reader)
+    ct_run(mut g, 35200.0)
+    assert !sc_lit(g, c.reader) && sc_use(mut g, a, c.reader, SC_SWIPE) == SC_LOCKED && ct_has(g, a, SC_RED) == 1
+    // Accionarlo de nuevo empieza la cuenta otra vez.
+    assert sc_use(mut g, a, c.switches[0].id, SC_PULL) == CT_OK
+    ct_run(mut g, 15000.0)
+    assert sc_use(mut g, a, c.switches[0].id, SC_PULL) == CT_OK
+    ct_run(mut g, 15000.0)
+    assert sc_lit(g, c.switches[0].id)
+}
+
+test "corte de corriente: el lector y los interruptores se apagan con el fusible aunque les quedara tiempo" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let at = sc_room(mut g, 1, 0.0, 6.0, sc_red())
+    let c = g.circuits[at].clone()
+    sc_carry(mut g, a, [SC_ONE_FUSE, SC_RED])
+    assert sc_use(mut g, a, c.fuse_box, SC_FUSE) == CT_OK
+    ct_run(mut g, 190000.0)
+    assert sc_use(mut g, a, c.switches[0].id, SC_PULL) == CT_OK && sc_use(mut g, a, c.switches[1].id, SC_PULL) == CT_OK && sc_lit(g, c.reader)
+    ct_run(mut g, 11000.0)
+    for id in [c.fuse_box, c.reader, c.switches[0].id, c.switches[1].id] { assert ct_state(g, id) == 0 }
+}
+
+test "cuenta: se manda al prender, al apagar con 0 y a quien recién ve la pieza" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let at = sc_room(mut g, 1, 0.0, 6.0, sc_green())
+    let c = g.circuits[at].clone()
+    let session = Session.new(a + 100, 0.0)
+    session.player = a
+    for id in [c.fuse_box, c.reader] { let _ = session.pieces.insert(id) }
+    g.sessions.put(a + 100, move session)
+    sc_carry(mut g, a, [SC_ONE_FUSE])
+    let _ = ct_inbox(mut g, a)
+    assert sc_use(mut g, a, c.fuse_box, SC_FUSE) == CT_OK
+    let timers: Vec<(u32, u32, u32)> = []
+    for m in ct_inbox(mut g, a) { if m is .PieceTimer { piece_id, left_ms, total_ms } { timers.push((piece_id, left_ms, total_ms)) } }
+    assert timers == [(c.fuse_box, 200000, 200000), (c.reader, 200000, 200000)]
+    ct_run(mut g, 60000.0)
+    assert running_timer(g, c.fuse_box) is .Some(.PieceTimer { left_ms, total_ms, .. }) && left_ms <= 140000 && left_ms > 139900 && total_ms == 200000
+    assert running_timer(g, c.door).is_none() && running_timer(g, 4242).is_none()
+    // Entra en el radio: la pieza y, después, su cuenta.
+    let i = g.players.at(a) ?? 0
+    if g.sessions.at(a + 100) is .Some(s) {
+        g.sessions.rows[s].pieces.clear()
+        let _ = ct_inbox(mut g, a)
+        update_scenery(mut g, s, i)
+    }
+    let seen: Vec<u32> = []
+    for m in ct_inbox(mut g, a) {
+        if m is .BuildAdd { pieces } { for p in pieces { seen.push(p.id) } }
+        if m is .PieceTimer { piece_id, .. } { assert seen.contains(piece_id); seen.push(1_000_000 + piece_id) }
+    }
+    assert seen.contains(1_000_000 + c.fuse_box) && seen.contains(1_000_000 + c.reader)
+    ct_run(mut g, 141000.0)
+    let ended: Vec<u32> = []
+    for m in ct_inbox(mut g, a) { if m is .PieceTimer { piece_id, left_ms, .. } { assert left_ms == 0; ended.push(piece_id) } }
+    ended.sort()
+    let both = [c.fuse_box, c.reader]
+    both.sort()
+    assert ended == both
+}
+
+// ───────────────────────────── nadie queda encerrado ─────────────────────────────
+
+test "puerta: no se cierra con alguien en el hueco, y sí apenas sale" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let at = sc_room(mut g, 1, 0.0, 6.0, Plan { fuse: false, ..sc_green() })
+    let c = g.circuits[at].clone()
+    sc_carry(mut g, a, [SC_GREEN])
+    ct_run(mut g, 100.0)
+    assert sc_use(mut g, a, c.reader, SC_SWIPE) == CT_OK
+    for dx in [0.0f64, -0.5, 0.5] {
+        ct_place(mut g, a, dx, 6.0)
+        ct_run(mut g, 20000.0)
+        assert !sc_shut(g, at)
+    }
+    ct_place(mut g, a, 0.0, 5.2)
+    ct_run(mut g, 100.0)
+    assert sc_shut(g, at)
+}
+
+test "botón: desde adentro abre siempre —sin corriente, sin tarjeta, en alarma—, y desde afuera nunca" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let at = sc_room(mut g, 1, 0.0, 6.0, sc_blue())
+    let c = g.circuits[at].clone()
+    sc_carry(mut g, a, [])
+    // Afuera, a mano y a la vista.
+    ct_place(mut g, a, 2.0, 5.0)
+    assert ct_use(mut g, a, c.exit, SC_EXIT) == SC_NO && sc_shut(g, at)
+    sc_inside(mut g, a, at)
+    for _ in 0u64..3 {
+        assert sc_use(mut g, a, c.exit, SC_EXIT) == CT_OK && !sc_shut(g, at) && sc_lit(g, c.beacon)
+        sc_inside(mut g, a, at)
+        ct_run(mut g, 15100.0)
+        assert sc_shut(g, at)
+    }
+    // En alarma también.
+    let door = g.pieces.at(c.door) ?? 0
+    g.pieces.rows[door].extra.loot_at = .Some(g.world_ms - amon.game.ROOM_CYCLE_MS + 100000.0)
+    ct_run(mut g, 1100.0)
+    assert (ct_state(g, c.beacon) & SC_ALARM) != 0
+    assert sc_use(mut g, a, c.exit, SC_EXIT) == CT_OK && !sc_shut(g, at)
+}
+
+// ───────────────────────────── el ciclo ─────────────────────────────
+
+priv fn sc_warnings(mut g: Core, player: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in ct_inbox(mut g, player) { if m is .ChatMsg { text, kind, .. } { assert kind == amon.protocol.ChatKind.SYSTEM; out.push(text.clone()) } }
+    out
+}
+
+test "ciclo: a los 25 minutos del primer saqueo avisa y a los 30, sin nadie, cierra y repone todo" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let at = sc_room(mut g, 1, 0.0, 6.0, sc_green())
+    let c = g.circuits[at].clone()
+    sc_carry(mut g, a, [SC_GREEN, SC_ONE_FUSE])
+    // Abrirla sin llevarse nada no la gasta: no hay reloj.
+    assert sc_use(mut g, a, c.fuse_box, SC_FUSE) == CT_OK && sc_use(mut g, a, c.reader, SC_SWIPE) == CT_OK
+    sc_away(mut g, a)
+    sc_later(mut g, 3600000.0)
+    assert looted_for(g, at).is_none() && sc_shut(g, at)
+
+    sc_carry(mut g, a, [])
+    sc_inside(mut g, a, at)
+    assert sc_use(mut g, a, c.crates[0], CT_OPEN) == CT_OK
+    // Acomodar lo propio con la caja abierta no es un saqueo; sacar algo, sí.
+    sc_carry(mut g, a, [amon.protocol.ItemId.ROCK])
+    assert ct_move(mut g, a, CT_OWN, 0, CT_OWN, 3, 1) == CT_OK && looted_for(g, at).is_none()
+    for slot in 0u8..6 {
+        let n = ct_items(g, c.crates[0])[slot].count.to_u32()
+        if n > 0 { assert ct_move(mut g, a, CT_BOX, slot, CT_OWN, amon.protocol.ANY_SLOT, n) == CT_OK }
+    }
+    assert looted_for(g, at).is_some() && amon.game.is_empty(ct_items(g, c.crates[0]))
+    ct_run(mut g, 60000.0)
+    assert sc_use(mut g, a, c.pickups[0], CT_PICK_UP) == CT_OK && ct_state(g, c.pickups[0]) == SC_OPEN
+    assert sc_use(mut g, a, c.pickups[0], CT_PICK_UP) == CT_INVALID && ct_has(g, a, SC_BLUE) == 1
+    sc_away(mut g, a)
+    let _ = ct_inbox(mut g, a)
+
+    // La caja vacía no vuelve a los diez minutos, como la de afuera.
+    sc_later(mut g, 1320000.0)
+    assert amon.game.is_empty(ct_items(g, c.crates[0])) && ct_state(g, c.beacon) == 0 && sc_warnings(mut g, a) == []
+    sc_later(mut g, 120000.0)
+    assert ct_state(g, c.beacon) == SC_ALARM
+    assert sc_warnings(mut g, a) == ["Sube la radiación en la cantera: la sala se cierra en 5 minutos."]
+    sc_later(mut g, 240000.0)
+    assert sc_warnings(mut g, a) == [] && ct_state(g, c.pickups[0]) == SC_OPEN
+    sc_later(mut g, 60000.0)
+    assert ct_state(g, c.beacon) == 0 && looted_for(g, at).is_none() && ct_state(g, c.pickups[0]) == 0
+    assert ct_in(g, c.crates[0], amon.protocol.ItemId.SCRAP) >= 25
+    // Y otra vez entera: el próximo saqueo empieza otro reloj.
+    sc_later(mut g, 3600000.0)
+    assert ct_state(g, c.beacon) == 0 && sc_shut(g, at)
+}
+
+test "ciclo: con alguien adentro no cierra; la radiación lo echa o lo mata, y recién ahí repone" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let b = ct_join(mut g, "Beto", 0.0, -20.0)
+    let at = sc_room(mut g, 1, 0.0, 6.0, sc_green())
+    let c = g.circuits[at].clone()
+    sc_carry(mut g, a, [])
+    sc_inside(mut g, a, at)
+    assert sc_use(mut g, a, c.pickups[0], CT_PICK_UP) == CT_OK
+    sc_away(mut g, a)
+    sc_later(mut g, 1500000.0)
+    sc_inside(mut g, a, at)
+    let _ = ct_inbox(mut g, a)
+    ct_run(mut g, 30000.0)
+    let dose = ct_player(g, a).dose
+    assert dose > 10.0 && dose < 40.0 && ct_player(g, b).dose == 0.0
+    let shown: Vec<u8> = []
+    for m in ct_inbox(mut g, a) { if m is .Radiation { rate, dose: now, .. } { assert rate >= 5; shown.push(now) } }
+    assert shown.len() > 15 && shown[shown.len() - 1] > shown[0]
+    // Pasada la hora sigue abierta la espera, y no queda nadie vivo para esperar.
+    g.world_ms += 300000.0
+    ct_run(mut g, 5000.0)
+    assert ct_state(g, c.pickups[0]) == SC_OPEN && looted_for(g, at).is_some()
+    ct_run(mut g, 60000.0)
+    assert ct_player(g, a).dead && looted_for(g, at).is_none() && ct_state(g, c.pickups[0]) == 0
+    let died = false
+    for m in ct_inbox(mut g, a) { if m is .Death { item, killer_id, .. } { died = item == amon.protocol.ItemId.IODINE && killer_id == 0 } }
+    assert died
+    // Lo que llevaba quedó en su bolsa, una sola vez.
+    let cards: u32 = 0
+    for bag in g.bags.rows { cards += amon.game.count_item(bag.bag.inventory, SC_BLUE) }
+    assert cards == 1 && ct_has(g, a, SC_BLUE) == 0
+    revive_at(mut g, a, 100.0, 50.0, -646.0, 0.0)
+    assert ct_player(g, a).dose == 0.0
+}
+
+test "lo suelto del faro vuelve a los 30 minutos, si no hay nadie al lado" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let at = sc_desk(mut g, 1, 0.0, 6.0)
+    let card = g.circuits[at].pickups[0]
+    sc_carry(mut g, a, [])
+    assert sc_use(mut g, a, card, CT_PICK_UP) == CT_OK && sc_use(mut g, a, card, CT_PICK_UP) == CT_INVALID
+    sc_later(mut g, 1799000.0)
+    assert ct_state(g, card) == SC_OPEN
+    sc_later(mut g, 1000.0)
+    assert ct_state(g, card) == SC_OPEN
+    sc_away(mut g, a)
+    ct_run(mut g, 1100.0)
+    assert ct_state(g, card) == 0 && sc_use(mut g, a, card, CT_PICK_UP) == CT_OK && ct_has(g, a, SC_GREEN) == 2
+    // Con las manos llenas queda donde estaba.
+    let fuse = g.circuits[at].pickups[1]
+    ct_set_inventory(mut g, a, ct_full())
+    assert sc_use(mut g, a, fuse, CT_PICK_UP) == amon.protocol.ActionCode.NO_SPACE && ct_state(g, fuse) == 0
+}
+
+// ───────────────────────────── radiación ─────────────────────────────
+
+test "radiación: el radar la tiene siempre, el yodo la baja y protege, y afuera se va" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let at = sc_room(mut g, 1, 0.0, 6.0, sc_red())
+    sc_carry(mut g, a, [amon.protocol.ItemId.IODINE, amon.protocol.ItemId.IODINE, amon.protocol.ItemId.BANDAGE])
+    assert use_item(mut g, a, 0) == CT_INVALID
+    sc_inside(mut g, a, at)
+    ct_run(mut g, 50000.0)
+    assert (ct_player(g, a).dose - 40.0).abs() < 1.0 && sc_hp(g, a) == 100
+    ct_run(mut g, 40000.0)
+    let hurt = sc_hp(g, a)
+    assert hurt < 95 && hurt > 30
+    // La venda se termina de poner aunque queme: la radiación no corta la curación.
+    assert use_item(mut g, a, 1) == CT_OK
+    for _ in 0u64..70 {
+        ct_run(mut g, 34.0)
+        finish_healing(mut g, a)
+    }
+    assert ct_has(g, a, amon.protocol.ItemId.BANDAGE) == 0
+    // Ni un `Hurt`: lo cuenta el medidor.
+    for m in ct_inbox(mut g, a) { assert !(m is .Hurt { .. }) }
+    let before = ct_player(g, a).dose
+    assert use_item(mut g, a, 0) == CT_OK
+    for _ in 0u64..50 {
+        ct_run(mut g, 34.0)
+        finish_healing(mut g, a)
+    }
+    assert ct_player(g, a).dose < before - 55.0 && ct_has(g, a, amon.protocol.ItemId.IODINE) == 1
+    let calm = ct_player(g, a).dose
+    ct_run(mut g, 10000.0)
+    assert (ct_player(g, a).dose - calm - 4.0).abs() < 0.5
+    let shielded = false
+    for m in ct_inbox(mut g, a) { if m is .Radiation { shielded: now, .. } { shielded = now } }
+    assert shielded
+    sc_away(mut g, a)
+    ct_run(mut g, 200000.0)
+    assert ct_player(g, a).dose == 0.0
+    // Llegó a cero, lo dijo una vez y se calló.
+    let last: Vec<(u8, u8)> = []
+    for m in ct_inbox(mut g, a) { if m is .Radiation { rate, dose, .. } { last.push((rate, dose)) } }
+    assert last[last.len() - 1] == (0, 0)
+    ct_run(mut g, 5000.0)
+    for m in ct_inbox(mut g, a) { assert !(m is .Radiation { .. }) }
+}
+
+// ───────────────────────────── construir, romper y poner ─────────────────────────────
+
+test "nadie tapia una sala, ni adentro ni afuera, y nada de ella se rompe" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let at = sc_room(mut g, 1, 0.0, 6.0, sc_green())
+    let c = g.circuits[at].clone()
+    let flat = test_flat(g.terrain.world)
+    let i = g.players.at(a) ?? 0
+    sc_carry(mut g, a, [amon.protocol.ItemId.SMALL_BOX, amon.protocol.ItemId.SLEEPING_BAG])
+    g.players.rows[i].fire = amon.game.FireState { slot: 0, item: amon.protocol.ItemId.SMALL_BOX, ready_at: 0.0 }
+    ct_place(mut g, a, 0.0, 1.0)
+    let ask = amon.game.PlacementRequest { piece: amon.protocol.PieceKind.SMALL_BOX, target_id: 0, socket: amon.protocol.FREE_SOCKET, pos: amon.protocol.Vec3 { x: flat.x, y: flat.y, z: flat.z + 4.0 }, yaw: 0.0 }
+    assert build(mut g, a, ask) == SC_NO
+    // Adentro de la sala, aunque quede lejos de todo tablero.
+    let deep = amon.sites.Room { hy: 5.0, hz: 9.0, z: flat.z + 14.0, ..g.circuits[at].rooms[0] }
+    g.circuits[at].rooms = [deep]
+    ct_place(mut g, a, 0.0, 17.0)
+    assert build(mut g, a, amon.game.PlacementRequest { pos: amon.protocol.Vec3 { x: flat.x, y: flat.y, z: flat.z + 18.5 }, ..ask }) == SC_NO
+    assert ct_has(g, a, amon.protocol.ItemId.SMALL_BOX) == 1
+    for id in g.circuit_of.keys() { assert ct_piece_hp(g, id) == 1000 }
+    // Una carga al lado de la puerta: ni un rasguño.
+    let bomb = ct_add(mut g, amon.protocol.PieceKind.EXPLOSIVE_CHARGE, 0.0, 0.5, 5.7, a, 0, [])
+    detonate(mut g, [bomb])
+    for id in g.circuit_of.keys() { assert ct_piece_hp(g, id) == 1000 }
+    assert g.pieces.at(c.door).is_some() && sc_shut(g, at)
+}
+priv fn ct_piece_hp(g: Core, id: u32) -> u16 { if g.pieces.at(id) is .Some(j) { g.pieces.rows[j].piece.hp } else { 0 } }
+
+test "poner de nuevo la misma tabla no toca nada; otra tabla muda, cambia y saca lo justo" {
+    let g = ct_core()
+    let at = sc_room(mut g, 1, 0.0, 6.0, sc_green())
+    let c = g.circuits[at].clone()
+    let (fixtures, rooms) = sc_table(g, 0.0, 6.0, sc_green())
+    let count = g.pieces.len()
+    if g.pieces.at(c.crates[0]) is .Some(j) { g.pieces.rows[j].items = .Some(amon.game.create_inventory(6)) }
+    let again = known_spots(mut g)
+    assert again.len() == fixtures.len()
+    g.circuits.clear()
+    g.circuit_of.clear()
+    install_circuit(mut g, 1, 4, c.x, c.z, fixtures, rooms, mut again)
+    assert g.pieces.len() == count && again.is_empty() && g.circuits[0].door == c.door && g.circuits[0].crates == c.crates
+    assert amon.game.is_empty(ct_items(g, c.crates[0]))
+    // La puerta se corrió, el lector ahora es rojo, y se perdió la caja militar.
+    fixtures[0].x += 2.0
+    fixtures[1].level = 3
+    scrap_piece(mut g, c.crates[1])
+    let known = known_spots(mut g)
+    g.circuits.clear()
+    g.circuit_of.clear()
+    install_circuit(mut g, 1, 4, c.x, c.z, fixtures, rooms, mut known)
+    let d = g.circuits[0].clone()
+    assert d.door == c.door && d.reader != c.reader && g.pieces.at(c.reader).is_none() && d.crates[0] == c.crates[0] && d.crates[1] != c.crates[1]
+    assert g.pieces.at(d.door) is .Some(k) && (g.pieces.rows[k].piece.pos.x - fixtures[0].x).abs() < 0.01
+    assert !amon.game.is_empty(ct_items(g, d.crates[1])) && g.pieces.len() == count && known.is_empty()
+}
+
+// ───────────────────────────── guardar y volver ─────────────────────────────
+
+/// Lo que haría cerrar y abrir el servidor: cada pieza pasa por su JSON y el circuito se arma con la misma tabla.
+priv fn sc_reopen(mut g: Core, fixtures: Vec<amon.sites.Fixture>, rooms: Vec<amon.sites.Room>) -> Core {
+    let next = ct_core()
+    next.world_ms = g.world_ms
+    next.next_id = g.next_id
+    for p in g.pieces.rows {
+        let extra = unpack_extra(pack_extra(p.extra)) catch { StoreError { .. } => { assert false; PieceExtra {} } }
+        assert extra == p.extra
+        next.add_piece(SavedPiece { extra, ..p.clone() })
+    }
+    let known = known_spots(mut next)
+    install_circuit(mut next, 1, g.circuits[0].kind, g.circuits[0].x, g.circuits[0].z, fixtures, rooms, mut known)
+    assert known.is_empty()
+    next
+}
+
+test "apagar y prender a mitad del puzzle sigue exactamente donde estaba" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let plan = Plan { crates: [amon.protocol.PieceKind.ELITE_CRATE, amon.protocol.PieceKind.MILITARY_CRATE], prize: 2, ..sc_red() }
+    let at = sc_room(mut g, 1, 0.0, 6.0, plan)
+    let (fixtures, rooms) = sc_table(g, 0.0, 6.0, plan)
+    let c = g.circuits[at].clone()
+    sc_carry(mut g, a, [SC_ONE_FUSE, SC_RED])
+    assert sc_use(mut g, a, c.fuse_box, SC_FUSE) == CT_OK
+    ct_run(mut g, 50000.0)
+    assert sc_use(mut g, a, c.switches[0].id, SC_PULL) == CT_OK
+    ct_run(mut g, 5000.0)
+
+    let h = sc_reopen(mut g, fixtures, rooms)
+    assert h.pieces.len() == g.pieces.len()
+    for p in g.pieces.rows { assert h.pieces.at(p.piece.id) is .Some(j) && h.pieces.rows[j] == p }
+    let b = ct_join(mut h, "Beto", 0.0, 0.0)
+    ct_set_inventory(mut h, b, ct_player(g, a).inventory)
+    // Le quedan 15 s al primero y 145 al fusible: alcanza justo.
+    ct_run(mut h, 14000.0)
+    assert sc_lit(h, c.switches[0].id) && sc_use(mut h, b, c.switches[1].id, SC_PULL) == CT_OK && sc_lit(h, c.reader)
+    ct_run(mut h, 1200.0)
+    assert !sc_lit(h, c.switches[0].id)
+    assert sc_use(mut h, b, c.reader, SC_SWIPE) == CT_OK && sc_use(mut h, b, c.pickups[0], CT_PICK_UP) == CT_OK
+
+    // Con la puerta abierta, la tarjeta sacada y el reloj del cierre andando.
+    let left = until_of(h, c.door) - h.world_ms
+    let i = sc_reopen(mut h, fixtures, rooms)
+    assert !sc_shut(i, at) && until_of(i, c.door) - i.world_ms == left && ct_state(i, c.pickups[0]) == SC_OPEN && looted_for(i, at) == looted_for(h, at)
+    let d = ct_join(mut i, "Caro", 0.0, 0.0)
+    sc_carry(mut i, d, [])
+    // La puerta se cierra sola a su hora, y el que quedó adentro sale.
+    sc_inside(mut i, d, at)
+    ct_run(mut i, 15200.0)
+    assert sc_shut(i, at) && sc_use(mut i, d, c.exit, SC_EXIT) == CT_OK && !sc_shut(i, at)
+    ct_run(mut i, 130000.0)
+    for id in [c.fuse_box, c.reader, c.switches[0].id, c.switches[1].id] { assert ct_state(i, id) == 0 }
+    sc_away(mut i, d)
+    sc_later(mut i, 1500000.0)
+    assert (ct_state(i, c.beacon) & SC_ALARM) != 0
+    // Reiniciado en alarma, no avisa de nuevo y cierra a su hora.
+    let j = sc_reopen(mut i, fixtures, rooms)
+    let e = ct_join(mut j, "Dani", 0.0, 0.0)
+    sc_later(mut j, 60000.0)
+    assert sc_warnings(mut j, e) == []
+    sc_later(mut j, 300000.0)
+    assert ct_state(j, c.beacon) == 0 && ct_state(j, c.pickups[0]) == 0 && looted_for(j, at).is_none()
+}
+
+/// En el servidor entero: la instala y pone a los dos adentro o afuera.
+priv fn sc_game() -> (Gt, u64) {
+    let h = gt_new()
+    let at = sc_room(mut h.game.core, 90, 0.0, 6.0, sc_green())
+    (h, at)
+}
+priv fn sc_gt_at(mut h: Gt, c: u32, dx: f64, dz: f64) {
+    let (x, z) = (h.flat.x + dx, h.flat.z + dz)
+    gt_place(mut h, c, x, z)
+}
+
+test "volver adentro de una sala cerrada: al toque sigue ahí; más tarde, aparece afuera frente a la puerta" {
+    let (h, at) = sc_game()
+    let door = h.game.core.circuits[at].door
+    let a = gt_join(mut h, "Ana", 1, 0.0, 9.0)
+    let id = gt_id(h, a)
+    let i = gt_row(h, a)
+    h.game.core.players.rows[i].dose = 30.0
+    h.game.handle(.Closed(a), h.now, mut h.out)
+    let b = gt_hello(mut h, "Ana", 1)
+    assert gt_id(h, b) == id && (gt_state(h, b).z - h.flat.z - 9.0).abs() < 0.1 && h.game.core.players.rows[gt_row(h, b)].dose == 30.0
+    gt_run(mut h, 200.0)
+    h.game.handle(.Closed(b), h.now, mut h.out)
+    let _ = h.game.changes()
+    h.game.saved(true, mut h.out)
+    let c = gt_hello(mut h, "Ana", 1)
+    let s = gt_state(h, c)
+    assert gt_id(h, c) == id && (s.x - h.flat.x).abs() < 0.05 && (s.z - (h.flat.z + 6.0 - OUTSIDE_STEP)).abs() < 0.05
+    // La dosis no se lava saliendo.
+    assert (h.game.core.players.rows[gt_row(h, c)].dose - 30.0).abs() < 1.0
+    // Mira a la puerta: adelante es (−seno, −coseno).
+    let yaw = h.game.core.players.rows[gt_row(h, c)].yaw
+    assert -yaw.cos() > 0.99
+    gt_run(mut h, 1000.0)
+    assert !h.game.core.circuits[at].rooms[0].holds(gt_state(h, c).x, gt_state(h, c).y, gt_state(h, c).z, 0.0)
+    // Con la puerta abierta no hay por qué moverlo.
+    sc_gt_at(mut h, c, 0.0, 9.0)
+    let ms = h.game.core.world_ms
+    set_fixture(mut h.game.core, door, SC_OPEN | SC_ON, .Some(ms + 600000.0))
+    h.game.core.circuits[at].awake = true
+    h.game.handle(.Closed(c), h.now, mut h.out)
+    let _ = h.game.changes()
+    h.game.saved(true, mut h.out)
+    let d = gt_hello(mut h, "Ana", 1)
+    assert (gt_state(h, d).z - h.flat.z - 9.0).abs() < 0.1
+}
+
+test "en el mismo paso: dos pedidos y dos jugadores gastan un fusible y se llevan una tarjeta" {
+    let (h, at) = sc_game()
+    let c = h.game.core.circuits[at].clone()
+    let a = gt_join(mut h, "Ana", 1, 3.5, 3.0)
+    let b = gt_join(mut h, "Beto", 2, 3.9, 3.0)
+    for who in [a, b] {
+        gt_empty(mut h, who)
+        gt_set_slot(mut h, who, 0, SC_ONE_FUSE, 2, 0)
+    }
+    for who in [a, a, b, b] { gt_say(mut h, who, .Use { piece_id: c.fuse_box, action: SC_FUSE, code: "" }) }
+    gt_run(mut h, 200.0)
+    assert gt_has(h, a, SC_ONE_FUSE) + gt_has(h, b, SC_ONE_FUSE) == 3
+    let codes = gt_codes(h, a)
+    codes.append_copy(gt_codes(h, b))
+    assert codes == [CT_OK, CT_INVALID, CT_INVALID, CT_INVALID]
+    sc_gt_at(mut h, a, 1.6, 8.6)
+    sc_gt_at(mut h, b, 2.0, 8.6)
+    gt_clear(mut h, a)
+    gt_clear(mut h, b)
+    for who in [b, a, b, a] { gt_say(mut h, who, .Use { piece_id: c.pickups[0], action: CT_PICK_UP, code: "" }) }
+    gt_run(mut h, 200.0)
+    assert gt_has(h, a, SC_BLUE) + gt_has(h, b, SC_BLUE) == 1
+    assert gt_count(h, a, { m => m is .Gathered { item, .. } && item == SC_BLUE }) + gt_count(h, b, { m => m is .Gathered { item, .. } && item == SC_BLUE }) == 1
+    // Al que está por ahí le llegó el cambio de estado, no una pieza que desaparece.
+    assert gt_count(h, a, { m => m is .BuildUpdate { id, state, .. } && id == c.pickups[0] && state == SC_OPEN }) == 1
+}
+
+// ───────────────────────────── los sitios de verdad ─────────────────────────────
+
+/// Lo mismo sobre las tablas de los edificios: lo que haya en ellas.
+test "sitios: cada renglón de la tabla tiene su pieza, y abrir la partida de nuevo no cambia ninguna" {
+    let h = gt_new()
+    let wanted: u64 = 0
+    let fixtures: Vec<amon.sites.Fixture> = []
+    for p in h.game.core.terrain.sites.placed {
+        fixtures.clear()
+        p.fixtures(mut fixtures)
+        assert fixtures.len() <= SECURE_PER_SITE.to_u64()
+        for f in fixtures {
+            wanted += 1
+            assert amon.protocol.PieceKind.known(f.piece) && amon.protocol.Tier.known(f.level)
+        }
+    }
+    assert h.game.core.circuit_of.len() == wanted
+    // A mitad de todo: cada lugar con la corriente puesta, la puerta abierta y algo sacado.
+    for at in 0..h.game.core.circuits.len() {
+        let c = h.game.core.circuits[at].clone()
+        if c.fuse_box != 0 { light_up(mut h.game.core, c.fuse_box, c.fuse_ms, std.f64.INFINITY) }
+        if c.door == 0 { continue }
+        open_door(mut h.game.core, at)
+        for id in c.pickups { assert note_loot(mut h.game.core, id) }
+    }
+    let changes = h.game.changes()
+    assert changes.pieces.len() >= wanted
+    let before = h.game.core.pieces.rows.clone()
+    let again = gt_with(gt_config(), Saved { world: .Some(changes.world), players: changes.players.clone(), pieces: changes.pieces.clone() })
+    assert again.game.core.pieces.len() == before.len()
+    for p in before { assert again.game.core.pieces.at(p.piece.id) is .Some(i) && again.game.core.pieces.rows[i] == p }
+}
+
+test "partida vieja: se le suma lo de las salas y no se toca lo de los jugadores" {
+    let h = gt_new()
+    let _ = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let box = gt_piece(mut h, amon.protocol.PieceKind.SMALL_BOX, h.flat.x + 3.0, h.flat.y, h.flat.z, 150)
+    let changes = h.game.changes()
+    // Como la guardaba la versión anterior: sin nada de esto.
+    let old: Vec<SavedPiece> = []
+    for p in changes.pieces { if (p.extra.spot ?? 0) < SECURE_SPOTS { old.push(p.clone()) } }
+    // Y una de una sala que ya no existe.
+    old.push(SavedPiece { piece: amon.protocol.BuildPiece { id: 60000, piece: amon.protocol.PieceKind.CARD_READER, tier: 1, pos: amon.protocol.Vec3 { x: h.flat.x, y: h.flat.y, z: h.flat.z }, yaw: 0.0, hp: 1000, owner: 0 }, placed_at: 0.0, items: .None, extra: PieceExtra { spot: .Some(SECURE_SPOTS + 31 * SECURE_PER_SITE + 31) } })
+    let again = gt_with(gt_config(), Saved { world: .Some(SavedWorld { next_id: 70000, ..changes.world }), players: changes.players.clone(), pieces: old.clone() })
+    assert again.game.core.pieces.at(60000).is_none() && again.game.core.pieces.at(box).is_some()
+    assert again.game.core.pieces.len() == old.len() - 1 + again.game.core.circuit_of.len()
+    for p in old { if p.piece.id != 60000 && p.piece.piece != amon.protocol.PieceKind.RECYCLER { assert again.game.core.pieces.at(p.piece.id) is .Some(i) && again.game.core.pieces.rows[i].piece == p.piece && again.game.core.pieces.rows[i].items == p.items } }
+}
+
+/// Parado frente a la pieza (o corrido `turn` a su alrededor), sobre el piso que haya.
+priv fn sc_stand(mut g: Core, player: u32, piece: u32, away: f64, turn: f64) {
+    let j = g.pieces.at(piece) ?? { assert false; 0 }
+    let p = g.pieces.rows[j].piece
+    let (x, z) = (p.pos.x - (p.yaw + turn).sin() * away, p.pos.z - (p.yaw + turn).cos() * away)
+    ct_load(mut g, x, z)
+    let y = floor_below(mut g, amon.protocol.Vec3 { x, y: p.pos.y, z })
+    if g.players.at(player) is .Some(i) { g.players.rows[i].state = amon.sim.PlayerState { x, y, z, grounded: true } }
+    g.entity_grid.place(player, x, z)
+}
+/// Usa la pieza desde donde se llegue: de frente a distintas distancias; lo suelto, desde cualquier lado de la mesa.
+priv fn sc_real(mut g: Core, player: u32, piece: u32, action: u8) -> u8 {
+    let last: u8 = 255
+    let sides: u64 = if action == CT_PICK_UP { 8 } else { 1 }
+    for side in 0..sides {
+        for away in [0.8f64, 1.1, 1.5, 2.0] {
+            sc_stand(mut g, player, piece, away, side.to_f64() * std.f64.PI / 4.0)
+            last = ct_use(mut g, player, piece, action)
+            if last != SC_FAR && last != amon.protocol.ActionCode.OBSTRUCTED { return last }
+        }
+    }
+    last
+}
+
+test "sitios de verdad: cada puzzle se resuelve en su edificio, y del otro lado de la pared no" {
+    let g = ct_core()
+    place_secure_pieces(mut g)
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let found: Vec<u8> = []
+    let doors: u64 = 0
+    for at in 0..g.circuits.len() {
+        let c = g.circuits[at].clone()
+        for id in c.pickups {
+            if c.door != 0 { continue }
+            sc_carry(mut g, a, [])
+            assert sc_real(mut g, a, id, CT_PICK_UP).to_u32() + c.kind.to_u32() * 1000 == CT_OK.to_u32() + c.kind.to_u32() * 1000
+            for s in ct_player(g, a).inventory { if s.item != 0 { found.push(s.item) } }
+        }
+        if c.door == 0 { continue }
+        doors += 1
+        let level = if g.pieces.at(c.reader) is .Some(r) { g.pieces.rows[r].piece.tier } else { 0 }
+        sc_carry(mut g, a, [amon.game.card_of(level), SC_ONE_FUSE])
+        assert c.exit != 0 && c.beacon != 0 && !c.crates.is_empty() && c.reader_ms > 0.0 && c.door_ms > 0.0
+        assert c.fuse_box != 0 || !c.switches.is_empty()
+        assert sc_real(mut g, a, c.reader, SC_SWIPE).to_u32() + c.kind.to_u32() * 1000 == SC_LOCKED.to_u32() + c.kind.to_u32() * 1000
+        let outside = ct_player(g, a).state
+        assert !c.rooms[0].holds(outside.x, outside.y, outside.z, 0.0)
+        // Desde el lector no se alcanza nada de lo de adentro.
+        assert ct_use(mut g, a, c.exit, SC_EXIT) != CT_OK
+        for id in c.crates { assert ct_use(mut g, a, id, CT_OPEN) != CT_OK }
+        for id in c.pickups { assert ct_use(mut g, a, id, CT_PICK_UP) != CT_OK }
+        if c.fuse_box != 0 { assert sc_real(mut g, a, c.fuse_box, SC_FUSE).to_u32() + c.kind.to_u32() * 1000 == CT_OK.to_u32() + c.kind.to_u32() * 1000 }
+        for s in c.switches { assert sc_real(mut g, a, s.id, SC_PULL).to_u32() + c.kind.to_u32() * 1000 == CT_OK.to_u32() + c.kind.to_u32() * 1000 }
+        assert sc_real(mut g, a, c.reader, SC_SWIPE).to_u32() + c.kind.to_u32() * 1000 == CT_OK.to_u32() + c.kind.to_u32() * 1000 && !sc_shut(g, at)
+        sc_carry(mut g, a, [])
+        for id in c.crates {
+            assert sc_real(mut g, a, id, CT_OPEN).to_u32() + c.kind.to_u32() * 1000 == CT_OK.to_u32() + c.kind.to_u32() * 1000
+            let s = ct_player(g, a).state
+            assert c.rooms[0].holds(s.x, s.y, s.z, 0.0)
+            assert ct_move(mut g, a, CT_BOX, 0, CT_OWN, amon.protocol.ANY_SLOT, 1) == CT_OK
+        }
+        for id in c.pickups { assert sc_real(mut g, a, id, CT_PICK_UP).to_u32() + c.kind.to_u32() * 1000 == CT_OK.to_u32() + c.kind.to_u32() * 1000 }
+        for s in ct_player(g, a).inventory { if s.item != 0 { found.push(s.item) } }
+        // Se cierra con ella adentro, y sale.
+        assert looted_for(g, at).is_some()
+        ct_run(mut g, c.door_ms + 200.0)
+        assert (c.kind, sc_shut(g, at)) == (c.kind, true)
+        assert sc_real(mut g, a, c.exit, SC_EXIT).to_u32() + c.kind.to_u32() * 1000 == CT_OK.to_u32() + c.kind.to_u32() * 1000 && !sc_shut(g, at)
+        // Volver a la partida adentro la deja afuera, sobre un piso y con lugar para el cuerpo.
+        let back = ct_player(g, a)
+        close_door(mut g, at)
+        step_outside(g, mut back)
+        assert !c.rooms[0].holds(back.state.x, back.state.y, back.state.z, 0.0)
+        let y = floor_below(mut g, amon.protocol.Vec3 { x: back.state.x, y: back.state.y, z: back.state.z })
+        assert (c.kind, (back.state.y - y).abs() < 0.4) == (c.kind, true)
+        assert (c.kind, has_body_space(mut g, amon.protocol.Vec3 { x: back.state.x, y, z: back.state.z }, 0)) == (c.kind, true)
+    }
+    // La cadena cierra: afuera hay verde y fusible, y las salas dan azul y roja.
+    for item in [SC_GREEN, SC_ONE_FUSE, SC_BLUE, SC_RED] { assert found.contains(item) }
+    assert doors == 4
+}
+
+test "saqueo a través de la puerta: la caja abierta se cierra con ella, y al reponer no se ve ni se saca nada" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let at = sc_room(mut g, 0, 0.0, 6.0, sc_green())
+    let crate = g.circuits[at].crates[0]
+    open_door(mut g, at)
+    // Afuera, en línea con el hueco y a mano de la caja.
+    let door = g.pieces.rows[g.pieces.at(g.circuits[at].door) ?? 0].piece
+    let c = g.pieces.rows[g.pieces.at(crate) ?? 0].piece
+    let spot = in_front(door)
+    // La caja, derecho adentro: a 2,5 m de quien está afuera, como en el depósito del tren.
+    let (sin, cos) = door.yaw.sin_cos()
+    move_piece(mut g, crate, amon.game.Transform { x: spot.x + sin * 2.5, y: c.pos.y, z: spot.z + cos * 2.5, yaw: c.yaw })
+    let flat = test_flat(g.terrain.world)
+    ct_place(mut g, a, spot.x - flat.x, spot.z - flat.z)
+    assert use_piece(mut g, a, crate, amon.protocol.UseAction.OPEN, "") == amon.protocol.ActionCode.OK
+    assert ct_player(g, a).open == crate
+    close_door(mut g, at)
+    let take = amon.game.TransferRequest { from_side: amon.protocol.Side.CONTAINER, from: 0, to_side: amon.protocol.Side.OWN, to: amon.protocol.ANY_SLOT, count: 1 }
+    assert transfer_item(mut g, a, take) != amon.protocol.ActionCode.OK
+    close_if_far(mut g, a)
+    assert ct_player(g, a).open == 0
+    // Aunque el cierre y la reposición caigan en el mismo segundo.
+    open_door(mut g, at)
+    assert use_piece(mut g, a, crate, amon.protocol.UseAction.OPEN, "") == amon.protocol.ActionCode.OK
+    reset_room(mut g, at)
+    assert ct_player(g, a).open == 0 && container_message(g, a).is_none()
+}
+
+test "acampar el reinicio: cortar un segundo o pararse en el umbral no sirve" {
+    let (h, at) = sc_game()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 9.0)
+    let door = h.game.core.circuits[at].door
+    let d = h.game.core.pieces.at(door) ?? { assert false; 0 }
+    h.game.core.pieces.rows[d].extra.loot_at = .Some(h.game.core.world_ms - amon.game.ROOM_CYCLE_MS - 1000.0)
+    h.game.handle(.Closed(a), h.now, mut h.out)
+    renew_rooms(mut h.game.core)
+    assert h.game.core.pieces.rows[d].extra.loot_at.is_some()
+    // Guardado y olvidado, se repone; al volver aparece afuera.
+    let _ = h.game.changes()
+    h.game.saved(true, mut h.out)
+    renew_rooms(mut h.game.core)
+    assert h.game.core.pieces.rows[d].extra.loot_at.is_none()
+    let b = gt_hello(mut h, "Ana", 1)
+    let s = gt_state(h, b)
+    assert !h.game.core.circuits[at].rooms[0].holds(s.x, s.y, s.z, 0.0)
+    // En todo lugar desde donde se frena el cierre, la radiación del cierre también llega.
+    h.game.core.pieces.rows[d].extra.loot_at = .Some(h.game.core.world_ms - amon.game.ROOM_CYCLE_MS - 1000.0)
+    let i = gt_row(h, b)
+    let stopped: u32 = 0
+    for k in 0u32..60 {
+        h.game.core.players.rows[i].state.z = s.z - 1.0 + k.to_f64() * 0.05
+        let blocks = someone_inside(h.game.core, at)
+        if blocks { stopped += 1 }
+        assert blocks == (radiation_at(h.game.core, h.game.core.players.rows[i].state) >= 12.0)
+    }
+    assert stopped > 0 && stopped < 60
+}
+
+test "partida vieja con algo construido donde ahora va la sala: se desarma con lo que sostenía y todo queda en una bolsa afuera" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let flat = test_flat(g.terrain.world)
+    let at = sc_room(mut g, 0, 0.0, 6.0, sc_green())
+    let r = g.circuits[at].rooms[0]
+    let (dx, dz) = (r.x - flat.x, r.z - flat.z)
+    let far = ct_add(mut g, amon.protocol.PieceKind.SMALL_BOX, 14.0, 0.0, -12.0, a, 0, [])
+    // Un cimiento adentro, otro pegado que solo se sostiene solo, y sobre el de adentro una pared y un piso.
+    let base = ct_add(mut g, amon.protocol.PieceKind.FOUNDATION, dx, 0.0, dz, a, 0, [])
+    let wall = ct_add(mut g, amon.protocol.PieceKind.WALL, dx, amon.game.FLOOR_HEIGHT, dz - 1.5, a, 0, [])
+    let floor = ct_add(mut g, amon.protocol.PieceKind.FLOOR, dx, amon.game.FLOOR_HEIGHT + amon.game.WALL_HEIGHT, dz, a, 0, [])
+    // Un cofre con cerradura y más de lo que entra en las 30 casillas de un jugador.
+    let chest = ct_add(mut g, amon.protocol.PieceKind.LARGE_BOX, dx, amon.game.FLOOR_HEIGHT, dz, a, amon.protocol.PieceState.HAS_LOCK, [])
+    if g.pieces.at(chest) is .Some(i) { g.pieces.rows[i].items = .Some(Vec.filled(30, amon.protocol.InventorySlot { item: amon.protocol.ItemId.PISTOL_9MM, count: 1, extra: 7 })) }
+    let price: u32 = 0
+    for id in [base, wall, floor] {
+        let p = g.pieces.rows[g.pieces.at(id) ?? { assert false; 0 }].piece
+        price += (amon.game.piece_price(p.piece, p.tier) ?? amon.game.Cost {}).count
+    }
+    let before = g.pieces.len()
+    clear_ground(mut g, at)
+    assert g.pieces.len() == before - 4 && g.pieces.at(far).is_some()
+    assert g.bags.len() == 1
+    let bag = g.bags.rows[0].bag.clone()
+    assert amon.game.count_item(bag.inventory, amon.protocol.ItemId.PISTOL_9MM) == 30 && amon.game.count_item(bag.inventory, amon.protocol.ItemId.LARGE_BOX) == 1
+    assert amon.game.count_item(bag.inventory, amon.protocol.ItemId.CODE_LOCK) == 1 && amon.game.count_item(bag.inventory, amon.protocol.ItemId.WOOD) == price && price > 0
+    for s in bag.inventory { if s.item == amon.protocol.ItemId.PISTOL_9MM { assert s.extra == 7 } }
+    assert !r.holds(bag.x, bag.y, bag.z, 0.0) && bag.expires_at > g.world_ms + 86400000.0
+}
+
+test "lo que se pudo construir al lado de una sala sigue ahí al abrir la partida otra vez" {
+    let g = ct_sites()
+    place_secure_pieces(mut g)
+    let kept: Vec<u32> = []
+    for at in 0..g.circuits.len() {
+        if g.circuits[at].door == 0 { continue }
+        let r = g.circuits[at].rooms[0]
+        // Apenas afuera del límite de `build`, en las cuatro esquinas.
+        for (sx, sz) in [(-1.0f64, -1.0f64), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+            let (sin, cos) = r.yaw.sin_cos()
+            let (lx, lz) = (sx * (r.hx + 0.6), sz * (r.hz + 0.6))
+            let id = g.new_id()
+            let pos = amon.protocol.Vec3 { x: r.x + lx * cos + lz * sin, y: r.y - r.hy, z: r.z + lz * cos - lx * sin }
+            g.add_piece(SavedPiece { piece: amon.protocol.BuildPiece { id, piece: amon.protocol.PieceKind.TOOL_CUPBOARD, tier: 1, pos, yaw: 0.0, hp: 200, owner: 9 }, placed_at: 0.0, items: .Some(amon.game.create_inventory(24)), extra: PieceExtra {} })
+            kept.push(id)
+        }
+    }
+    assert kept.len() == 16
+    place_secure_pieces(mut g)
+    for id in kept { assert g.pieces.at(id).is_some() }
+    // Y la misma partida, si las salas fueran nuevas, las desarma: es la primera vez.
+    let doors: Vec<u32> = []
+    for c in g.circuits { if c.door != 0 { doors.push(c.door) } }
+    for id in doors { scrap_piece(mut g, id) }
+    place_secure_pieces(mut g)
+    let left: u32 = 0
+    for id in kept { if g.pieces.at(id).is_some() { left += 1 } }
+    assert left == 0 && g.bags.len() == 4
+    place_secure_pieces(mut g)
+    assert g.bags.len() == 4
+}

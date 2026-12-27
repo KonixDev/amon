@@ -4,7 +4,7 @@ import { HAND_LOOKS, HAND_POSES } from './hands.ts'
 import { PIECES } from './pieces.ts'
 
 export const MAX_FILE_BYTES = 9 * 1024 * 1024
-export const MAX_TOTAL_BYTES = 160 * 1024 * 1024
+export const MAX_TOTAL_BYTES = 168 * 1024 * 1024
 
 export interface ModelSpec {
   /** Tope de triángulos por malla: LOD0, LOD1, LOD2. */
@@ -13,7 +13,7 @@ export interface ModelSpec {
   impostor?: boolean
   clips?: readonly string[]
   /** Con qué script de Blender se arma (los de la etapa 2; ver `items.ts`). */
-  script?: 'arms.py' | 'placeables.py'
+  script?: 'arms.py' | 'placeables.py' | 'security.py'
   collider?: Collider
 }
 
@@ -37,6 +37,12 @@ const PLACED: readonly number[] = [3000, 1000, 300]
 function placed(piece: PieceKind): ModelSpec {
   const { hx, hy, hz, centerX, centerY, centerZ } = SHARED_PIECES[piece]
   return { limits: PLACED, script: 'placeables.py', collider: { hx, hy, hz, center: { x: centerX, y: centerY, z: centerZ } } }
+}
+
+/** Lo de las salas cerradas existe solo en Blood: la caja (ancho, alto, fondo) es la de `blood/game/pieces.blood`. */
+export const CARD_COLORS = ['green', 'blue', 'red'] as const
+function secured(width: number, height: number, depth: number, x = 0): ModelSpec {
+  return { limits: PLACED, script: 'security.py', collider: { hx: width / 2, hy: height / 2, hz: depth / 2, center: { x, y: height / 2, z: 0 } } }
 }
 
 /** Todo lo que tiene que existir. El test y el manifiesto salen de acá. */
@@ -89,6 +95,21 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   'models/props/code_lock.glb': { limits: PLACED, script: 'placeables.py' },
   'models/props/recycler.glb': placed(PieceKind.Recycler),
   'models/props/scrap_crate.glb': placed(PieceKind.ScrapCrate),
+  'models/weapons/assault_rifle.glb': arm,
+  'models/weapons/iodine.glb': { limits: [3000, 1000, 300], script: 'arms.py' },
+  'models/props/military_crate.glb': secured(1.1, 0.6, 0.6),
+  'models/props/elite_crate.glb': secured(1.1, 0.7, 0.65),
+  ...Object.fromEntries(CARD_COLORS.flatMap((color) => [
+    [`models/props/card_reader_${color}.glb`, secured(0.22, 0.34, 0.1)],
+    // El origen es la bisagra.
+    [`models/props/security_door_${color}.glb`, secured(1.2, 2.2, 0.1, 0.6)],
+    [`models/props/pickup_${color}.glb`, secured(0.32, 0.12, 0.28)],
+  ])),
+  'models/props/pickup_fuse.glb': secured(0.32, 0.12, 0.28),
+  'models/props/fuse_box.glb': secured(0.5, 0.7, 0.18),
+  'models/props/timed_switch.glb': secured(0.28, 0.42, 0.16),
+  'models/props/exit_button.glb': secured(0.2, 0.26, 0.08),
+  'models/props/beacon.glb': secured(0.26, 0.22, 0.2),
   ...Object.fromEntries(PIECES.map((name) => [`models/build/${name}.glb`, piece])),
   'models/player/player.glb': {
     limits: [25000, 6000, 2000],

@@ -12,10 +12,13 @@ from mathutils import Vector, noise
 from common_site import BOTH, FAR, NEAR, UV, Site
 from parts_loader import loader
 from parts_rock import coil, fbm, lathe, stone, surf
+from parts_secure import FUSE_BOX, FUSE_SEC, GREEN, conduit, magazine, plate
 
 OUT, DATA = sys.argv[sys.argv.index("--") + 1:][:2]
 s = Site("quarry", seed=31)
 R = s.rng
+# Polvorin: al pie del frente de piedra, mirando al patio.
+MAGAZINE = (-28.6, 0, -6.0, -math.pi / 2)
 YELLOW, GREY = (0.80, 0.56, 0.16), (0.62, 0.66, 0.66)
 
 
@@ -421,6 +424,21 @@ for i in range(26):
     stone(s, (p.x, big * 0.24, p.z), (big * 1.3, big * 0.75, big), cuts=2 if big > 0.8 else 1, rough=0.14, yaw=R.uniform(0, 3), lods=BOTH if big > 0.8 else NEAR)
     if big > 0.6:
         s.solid((p.x, big * 0.2, p.z), (big * 1.1, big * 0.75, big * 0.85))
+
+# --- Sala cerrada: el polvorin, y el tablero que le da corriente, en la trituradora ------------------------------------------------------------
+with s.aside(52):
+    s.chunk("c17")
+    s.push(*MAGAZINE)
+    magazine(s)
+    s.pop()
+    s.chunk("c08")
+    s.push(4.0, 0, 15.0, 0.18)
+    for y in (1.0, 1.75):
+        s.beam((-1.98, y, -1.7), (-1.98, y, 1.7), 0.05, 0.08, "metal_rust")
+    plate(s, -2.05, 0.8, 0.0, 0.95, 1.1, math.pi / 2, solid=True)
+    conduit(s, [(-2.03, 1.9, 0.0), (-2.03, 4.05, 0.0)])
+    s.fixture(FUSE_BOX, GREEN, (-2.05 - 0.09, 0.95, 0.0), math.pi / 2, FUSE_SEC)
+    s.pop()
 
 s.spot((-17.53, OF, -13.82), -0.32)
 s.spot((-15.4, 0.0, 7.6), 0.4)

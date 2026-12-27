@@ -1,0 +1,90 @@
+/// Tarjetas, fusible y radiación: los números de las salas cerradas. La sala de cada lugar sale de `amon.sites`.
+namespace amon.game
+
+/// El color de una tarjeta, un lector, una puerta o algo suelto. Viaja en `BuildPiece.tier`.
+pub struct CardLevel {}
+pub const CardLevel.GREEN: u8 = 1
+pub const CardLevel.BLUE: u8 = 2
+pub const CardLevel.RED: u8 = 3
+/// Solo en `PieceKind.PICKUP`: no es una tarjeta, es un fusible.
+pub const CardLevel.FUSE: u8 = 4
+
+pub fn card_of(level: u8) -> u8 {
+    match level {
+        CardLevel.GREEN => amon.protocol.ItemId.GREEN_CARD
+        CardLevel.BLUE => amon.protocol.ItemId.BLUE_CARD
+        CardLevel.RED => amon.protocol.ItemId.RED_CARD
+        CardLevel.FUSE => amon.protocol.ItemId.FUSE
+        _ => amon.protocol.ItemId.NONE
+    }
+}
+
+/// Cuántas puertas abre una tarjeta nueva; 0 = no es una tarjeta.
+pub fn card_uses(item: u8) -> u16 {
+    match item {
+        amon.protocol.ItemId.GREEN_CARD | amon.protocol.ItemId.BLUE_CARD => 4
+        amon.protocol.ItemId.RED_CARD => 2
+        _ => 0
+    }
+}
+
+/// Lo que le queda a esa casilla. Una tarjeta sin marcar (`extra` 0) está nueva.
+pub fn uses_left(slot: amon.protocol.InventorySlot) -> u16 {
+    let full = card_uses(slot.item)
+    if slot.extra == 0 || slot.extra > full { full } else { slot.extra }
+}
+
+/// Gasta un uso de la tarjeta de ese color que menos tenga; en cero, la tarjeta se va. `false` = no hay ninguna.
+pub fn spend_card(mut inv: Vec<amon.protocol.InventorySlot>, level: u8) -> bool {
+    let item = card_of(level)
+    if card_uses(item) == 0 { return false }
+    let best: Option<u64> = .None
+    for i in 0..inv.len() {
+        if inv[i].item != item || inv[i].count == 0 { continue }
+        if best is .Some(b) && uses_left(inv[b]) <= uses_left(inv[i]) { continue }
+        best = .Some(i)
+    }
+    let .Some(at) = best else { return false }
+    let left = uses_left(inv[at]) - 1
+    inv[at] = if left == 0 { amon.protocol.InventorySlot {} } else { amon.protocol.InventorySlot { extra: left, ..inv[at] } }
+    true
+}
+
+/// Desde el primer saqueo hasta que la sala se cierra y se llena de nuevo.
+pub const ROOM_CYCLE_MS: f64 = 1800000.0
+/// Cuánto antes avisa y empieza a subir la radiación adentro.
+pub const ROOM_WARNING_MS: f64 = 300000.0
+/// Cuánto tarda en volver algo suelto (tarjeta verde, fusible), si no hay nadie cerca.
+pub const PICKUP_REFILL_MS: f64 = 1800000.0
+pub const PICKUP_CLEAR_RANGE: f64 = 20.0
+/// A menos de esto de una puerta, un lector o un tablero no se construye: nadie puede tapiar una sala.
+pub const ROOM_KEEP_CLEAR: f64 = 5.0
+
+/// Lo que se guarda de las salas y no deja construir pegado.
+pub fn keeps_clear(piece: u8) -> bool { piece >= amon.protocol.PieceKind.CARD_READER && piece <= amon.protocol.PieceKind.BEACON }
+
+pub const DOSE_MAX: f64 = 100.0
+/// Con más que esto hace daño.
+pub const DOSE_SAFE: f64 = 40.0
+/// Lo que baja por segundo afuera.
+pub const DOSE_DECAY: f64 = 0.6
+/// Lo que saca un frasco de yodo, y por cuánto tiempo después frena la mitad.
+pub const IODINE_CLEARS: f64 = 60.0
+pub const IODINE_LASTS_MS: f64 = 120000.0
+
+/// La dosis un segundo después, con `rate` de radiación por segundo.
+pub fn dose_after(dose: f64, rate: f64, shielded: bool) -> f64 {
+    if rate <= 0.0 { return (dose - DOSE_DECAY).max(0.0) }
+    (dose + rate * (if shielded { 0.5 } else { 1.0 })).min(DOSE_MAX)
+}
+
+/// Vida que saca por segundo esa dosis: 0 hasta `DOSE_SAFE` y 6 con la dosis llena.
+pub fn dose_damage(dose: f64) -> f64 { ((dose - DOSE_SAFE) / (DOSE_MAX - DOSE_SAFE) * 6.0).max(0.0) }
+
+/// Lo que se suma adentro de la sala entre el aviso y el cierre; `since` = ms desde el primer saqueo. Pasada la hora de
+/// cerrar no hay protección que alcance: nadie espera adentro a que se llene.
+pub fn closing_rate(since: f64) -> f64 {
+    if since >= ROOM_CYCLE_MS { return 12.0 }
+    let late = since - (ROOM_CYCLE_MS - ROOM_WARNING_MS)
+    if late < 0.0 { 0.0 } else { 0.5 + 3.5 * late / ROOM_WARNING_MS }
+}

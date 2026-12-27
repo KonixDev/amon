@@ -32,13 +32,49 @@ pub struct Placed {
 @derive(Copy)
 priv struct Solid { shape: amon.sim.Collider, x0: f64, z0: f64, x1: f64, z1: f64, bin_x: i64 = 0, bin_z: i64 = 0 }
 
-/// Un farol, en el mundo. `site` = lugar en `placed`.
+/// Un farol, en el mundo. `site` = lugar en `placed`; `indoors` = está adentro de una sala sin ventanas: queda prendido de día.
 @derive(Copy)
-pub struct Lamp { pub site: u64, pub x: f64, pub y: f64, pub z: f64, pub reach: f64, pub color: u32 }
+pub struct Lamp { pub site: u64, pub indoors: bool, pub x: f64, pub y: f64, pub z: f64, pub reach: f64, pub color: u32 }
 
 /// Un lugar para una caja de botín.
 @derive(Copy)
 pub struct Spot { pub x: f64, pub y: f64, pub z: f64, pub yaw: f64 }
+
+/// Algo de una sala cerrada, que el servidor pone como pieza: lector, puerta, tablero, interruptor, botón, luz, caja o tarjeta.
+@derive(Copy, Eq)
+pub struct Fixture {
+    /// `PieceKind`.
+    pub piece: u8
+    /// `tier` de la pieza: el color (1 verde, 2 azul, 3 roja) o, en algo suelto, 4 = fusible.
+    pub level: u8
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f64
+    /// Cuánto dura prendido o abierto; 0 = no aplica.
+    pub seconds: f64
+}
+
+/// Una caja del mundo, girada sobre Y. La primera de un sitio con puerta es la sala que se cierra.
+@derive(Copy, Eq)
+pub struct Room {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub hx: f64
+    pub hy: f64
+    pub hz: f64
+    pub yaw: f64
+    /// Radiación por segundo que hay siempre.
+    pub radiation: f64
+}
+
+/// ¿El punto (los pies de alguien) está adentro? `margin` la agranda para los costados.
+pub fn Room.holds(r: Room, x: f64, y: f64, z: f64, margin: f64) -> bool {
+    let (dx, dz) = (x - r.x, z - r.z)
+    let (sin, cos) = r.yaw.sin_cos()
+    (dx * cos - dz * sin).abs() <= r.hx + margin && (dx * sin + dz * cos).abs() <= r.hz + margin && (y - r.y).abs() <= r.hy + 0.3
+}
 
 pub struct SiteMap {
     pub placed: Vec<Placed> = []
@@ -91,6 +127,29 @@ priv fn spots_of(kind: u8, mut out: Vec<[f64; 4]>) {
         amon.worldgen.SiteKind.MEAT_PLANT => { for b in MEAT_PLANT_SPOTS { out.push(b) } }
         amon.worldgen.SiteKind.QUARRY => { for b in QUARRY_SPOTS { out.push(b) } }
         amon.worldgen.SiteKind.RADAR_BASE => { for b in RADAR_BASE_SPOTS { out.push(b) } }
+        _ => {}
+    }
+}
+
+priv fn fixtures_of(kind: u8, mut out: Vec<[f64; 7]>) {
+    match kind {
+        amon.worldgen.SiteKind.LIGHTHOUSE => { for b in LIGHTHOUSE_FIXTURES { out.push(b) } }
+        amon.worldgen.SiteKind.FUEL_STOP => { for b in FUEL_STOP_FIXTURES { out.push(b) } }
+        amon.worldgen.SiteKind.RAIL_STATION => { for b in RAIL_STATION_FIXTURES { out.push(b) } }
+        amon.worldgen.SiteKind.MEAT_PLANT => { for b in MEAT_PLANT_FIXTURES { out.push(b) } }
+        amon.worldgen.SiteKind.QUARRY => { for b in QUARRY_FIXTURES { out.push(b) } }
+        amon.worldgen.SiteKind.RADAR_BASE => { for b in RADAR_BASE_FIXTURES { out.push(b) } }
+        _ => {}
+    }
+}
+priv fn rooms_of(kind: u8, mut out: Vec<[f64; 8]>) {
+    match kind {
+        amon.worldgen.SiteKind.LIGHTHOUSE => { for b in LIGHTHOUSE_ROOMS { out.push(b) } }
+        amon.worldgen.SiteKind.FUEL_STOP => { for b in FUEL_STOP_ROOMS { out.push(b) } }
+        amon.worldgen.SiteKind.RAIL_STATION => { for b in RAIL_STATION_ROOMS { out.push(b) } }
+        amon.worldgen.SiteKind.MEAT_PLANT => { for b in MEAT_PLANT_ROOMS { out.push(b) } }
+        amon.worldgen.SiteKind.QUARRY => { for b in QUARRY_ROOMS { out.push(b) } }
+        amon.worldgen.SiteKind.RADAR_BASE => { for b in RADAR_BASE_ROOMS { out.push(b) } }
         _ => {}
     }
 }
@@ -154,8 +213,29 @@ pub fn Placed.spots(p: Placed, mut out: Vec<Spot>) {
     spots_of(p.kind, mut rows)
     for s in rows {
         let (x, z) = p.point(s[0], s[2])
-        let yaw = p.yaw + s[3]
-        out.push(Spot { x, y: p.y + s[1], z, yaw: if yaw > TAU / 2.0 { yaw - TAU } else if yaw < -TAU / 2.0 { yaw + TAU } else { yaw } })
+        out.push(Spot { x, y: p.y + s[1], z, yaw: turned(p.yaw + s[3]) })
+    }
+}
+
+priv fn turned(yaw: f64) -> f64 { if yaw > TAU / 2.0 { yaw - TAU } else if yaw < -TAU / 2.0 { yaw + TAU } else { yaw } }
+
+/// Lo que va en la sala de un edificio, en el mundo y en el orden de su tabla: el lugar en la lista es su número.
+pub fn Placed.fixtures(p: Placed, mut out: Vec<Fixture>) {
+    let rows: Vec<[f64; 7]> = []
+    fixtures_of(p.kind, mut rows)
+    for f in rows {
+        let (x, z) = p.point(f[2], f[4])
+        out.push(Fixture { piece: f[0].to_u8(), level: f[1].to_u8(), x, y: p.y + f[3], z, yaw: turned(p.yaw + f[5]), seconds: f[6] })
+    }
+}
+
+/// Las salas de un edificio, en el mundo.
+pub fn Placed.rooms(p: Placed, mut out: Vec<Room>) {
+    let rows: Vec<[f64; 8]> = []
+    rooms_of(p.kind, mut rows)
+    for r in rows {
+        let (x, z) = p.point(r[0], r[2])
+        out.push(Room { x, y: p.y + r[1], z, hx: r[3], hy: r[4], hz: r[5], yaw: p.yaw + r[6], radiation: r[7] })
     }
 }
 
@@ -178,9 +258,13 @@ pub fn SiteMap.add(mut m: SiteMap, s: amon.worldgen.Site, heading: u64) {
         kind: s.kind, x: s.x, y: s.y, z: s.z, radius: s.radius, yaw: if yaw < -TAU * 0.5 { yaw + TAU } else { yaw }
         sin: -HEAD_X[heading], cos: -HEAD_Z[heading], first_box: m.solids.len(), boxes: rows.len(), first_bin: m.start.len()
     }
+    let rooms: Vec<Room> = []
+    p.rooms(mut rooms)
     for l in lights {
         let (x, z) = p.point(l[0], l[2])
-        m.lamps.push(Lamp { site: m.placed.len(), x, y: p.y + l[1], z, reach: l[3], color: l[4].to_u32() })
+        let indoors = false
+        for r in rooms { if r.holds(x, p.y + l[1], z, 0.0) { indoors = true } }
+        m.lamps.push(Lamp { site: m.placed.len(), indoors, x, y: p.y + l[1], z, reach: l[3], color: l[4].to_u32() })
     }
     for b in rows {
         let (x, z) = p.point(b[0], b[2])

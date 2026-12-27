@@ -1,0 +1,592 @@
+/// Las salas cerradas de los sitios: tablero, interruptores, lector, puerta, luz, botón, cajas y tarjetas de cada lugar.
+/// Todo lo de un sitio es un circuito. Qué hay y dónde sale de `amon.sites`; en qué estado está, de las piezas y su
+/// `extra` (`until`, `loot_at`, `refill_at`), que se guardan: al reiniciar sigue donde estaba.
+namespace amon.server
+
+/// Las piezas de las salas numeran su lugar desde acá, para no pisar a las cajas de afuera (`SITE_SPOTS` por sitio).
+const SECURE_SPOTS: u32 = 1_000_000
+/// Lugares por sitio: su número es el renglón de la tabla.
+const SECURE_PER_SITE: u32 = 32
+/// Hasta dónde llega el aviso del cierre.
+const WARNING_RANGE: f64 = 150.0
+/// Más lejos que esto del centro no hay ninguna sala del sitio.
+const SITE_REACH: f64 = 120.0
+/// Nada suelto (reciclador) queda más cerca que esto de una puerta o un tablero.
+const ROOM_ELBOW: f64 = 2.5
+/// Dónde aparece quien vuelve adentro de una sala cerrada: metros delante de la puerta.
+const OUTSIDE_STEP: f64 = 1.2
+/// Ninguna sala mide más que esto desde su puerta.
+const ROOM_ACROSS: f64 = 14.0
+/// Lo que se desarmó de una partida vieja espera una semana.
+const CLEARED_BAG_MS: f64 = 604800000.0
+
+/// Un interruptor y cuánto dura prendido.
+@derive(Copy)
+pub struct SwitchRef { pub id: u32, pub ms: f64 }
+
+/// Lo de un sitio, por número de pieza; 0 = no tiene.
+pub struct Circuit {
+    /// `SiteKind`.
+    pub kind: u8
+    pub x: f64
+    pub z: f64
+    pub reader: u32 = 0
+    pub reader_ms: f64 = 0.0
+    pub door: u32 = 0
+    pub door_ms: f64 = 0.0
+    pub beacon: u32 = 0
+    pub fuse_box: u32 = 0
+    pub fuse_ms: f64 = 0.0
+    pub exit: u32 = 0
+    pub switches: Vec<SwitchRef> = []
+    pub crates: Vec<u32> = []
+    pub pickups: Vec<u32> = []
+    /// Con puerta, la primera es la sala.
+    pub rooms: Vec<amon.sites.Room> = []
+    /// Hay algo prendido o abierto que puede vencer.
+    pub awake: bool = true
+}
+
+// ───────────────────────────── ponerlas ─────────────────────────────
+
+priv fn is_room_crate(piece: u8) -> bool {
+    piece == amon.protocol.PieceKind.SCRAP_CRATE || piece == amon.protocol.PieceKind.MILITARY_CRATE || piece == amon.protocol.PieceKind.ELITE_CRATE
+}
+
+/// Deja cada sitio como dice su tabla: pone lo que falta, muda lo corrido y saca lo que ya no va. Lo que ya estaba sigue
+/// en el estado en que se guardó.
+pub fn place_secure_pieces(mut g: Core) {
+    let homes = g.terrain.sites.placed.clone()
+    let known = known_spots(mut g)
+    let fixtures: Vec<amon.sites.Fixture> = []
+    let rooms: Vec<amon.sites.Room> = []
+    g.circuits.clear()
+    g.circuit_of.clear()
+    for n in 0..homes.len() {
+        fixtures.clear()
+        rooms.clear()
+        homes[n].fixtures(mut fixtures)
+        homes[n].rooms(mut rooms)
+        let fresh = false
+        for k in 0..fixtures.len() {
+            if fixtures[k].piece == amon.protocol.PieceKind.SECURITY_DOOR && !known.contains(SECURE_SPOTS + n.to_u32() * SECURE_PER_SITE + k.to_u32()) { fresh = true }
+        }
+        let at = g.circuits.len()
+        install_circuit(mut g, n, homes[n].kind, homes[n].x, homes[n].z, fixtures, rooms, mut known)
+        if fresh && at < g.circuits.len() && !g.circuits[at].rooms.is_empty() { clear_ground(mut g, at) }
+    }
+    // Lo que quedó sin dueño: un sitio o un renglón que ya no existe.
+    for id in known.values() { scrap_piece(mut g, id) }
+}
+
+/// En una partida de antes puede haber algo construido donde ahora aparece la sala: taparía el botón o sería una entrada
+/// sin tarjeta. Se desarma con todo lo que se sostenía en eso, y lo que costó, con lo que tenía adentro, queda en una bolsa
+/// frente a la puerta. Pasa una sola vez, cuando la sala es nueva: después, lo que se pudo construir al lado se queda.
+priv fn clear_ground(mut g: Core, at: u64) {
+    let .Some(d) = g.pieces.at(g.circuits[at].door) else { return }
+    let door = g.pieces.rows[d].piece
+    let room = g.circuits[at].rooms[0]
+    let old: Vec<u32> = []
+    for row in g.pieces.rows {
+        let p = row.piece
+        if amon.game.piece_def(p.piece).group == .World || !within(p.pos.x, p.pos.z, door.pos.x, door.pos.z, ROOM_ACROSS) { continue }
+        if room.holds(p.pos.x, p.pos.y, p.pos.z, amon.game.PIECE_SIZE / 2.0) || within(p.pos.x, p.pos.z, door.pos.x, door.pos.z, amon.game.PIECE_SIZE) { old.push(p.id) }
+    }
+    if old.is_empty() { return }
+    let fallen = g.structures.remove(old)
+    let _ = g.structures.remove(fallen)
+    for id in fallen { if !old.contains(id) { old.push(id) } }
+    for bomb in g.explosives.items() {
+        if g.pieces.at(bomb) is .Some(i) && !old.contains(bomb) && old.contains(g.pieces.rows[i].extra.attached_to ?? 0) { old.push(bomb) }
+    }
+    let costs: Vec<amon.game.Cost> = []
+    let kept: Vec<amon.protocol.InventorySlot> = []
+    for id in old {
+        let .Some(row) = g.drop_piece(id) else { continue }
+        if amon.game.piece_price(row.piece.piece, row.piece.tier) is .Some(cost) { costs.push(cost) }
+        if (row.piece.state & amon.protocol.PieceState.HAS_LOCK) != 0 { costs.push(amon.game.Cost { item: amon.protocol.ItemId.CODE_LOCK, count: 1 }) }
+        if row.items is .Some(items) { for s in items { if s.count > 0 { kept.push(s) } } }
+    }
+    g.log.push(Texts.room_cleared(old.len().to_u32()))
+    let inventory = amon.game.create_inventory(amon.protocol.INVENTORY_SLOTS)
+    pack(mut inventory, stacks_of(costs))
+    pack(mut inventory, kept)
+    let spot = in_front(door)
+    let bag = SavedBag { id: 0, name: "", x: spot.x, y: door.pos.y, z: spot.z, expires_at: g.world_ms + CLEARED_BAG_MS, inventory }
+    let _ = g.add_bag(Bag { bag })
+}
+
+/// Afuera, frente al medio de la puerta.
+priv fn in_front(door: amon.protocol.BuildPiece) -> amon.protocol.Vec3 {
+    let (sin, cos) = door.yaw.sin_cos()
+    let (along, inward) = (amon.game.SECURITY_DOOR_WIDTH / 2.0, -OUTSIDE_STEP)
+    amon.protocol.Vec3 { x: door.pos.x + along * cos + inward * sin, y: door.pos.y + 0.05, z: door.pos.z + inward * cos - along * sin }
+}
+
+/// Lugar → pieza, de lo que ya estaba. Dos en el mismo lugar no pueden ser: queda una.
+priv fn known_spots(mut g: Core) -> Map<u32, u32> {
+    let known: Map<u32, u32> = Map.new()
+    let twice: Vec<u32> = []
+    for p in g.pieces.rows {
+        let .Some(spot) = p.extra.spot else { continue }
+        if spot < SECURE_SPOTS { continue }
+        if known.contains(spot) { twice.push(p.piece.id) } else { known.insert(spot, p.piece.id) }
+    }
+    for id in twice { scrap_piece(mut g, id) }
+    known
+}
+
+/// Se va del mundo sin dejar bolsa.
+priv fn scrap_piece(mut g: Core, id: u32) {
+    let _ = g.drop_piece(id)
+    let _ = g.structures.remove([id])
+}
+
+/// Un sitio. La usan igual la carga del mundo y las pruebas, con otras tablas.
+pub fn install_circuit(mut g: Core, site: u64, kind: u8, x: f64, z: f64, fixtures: Vec<amon.sites.Fixture>, rooms: Vec<amon.sites.Room>, mut known: Map<u32, u32>) {
+    if fixtures.is_empty() && rooms.is_empty() { return }
+    let c = Circuit { kind, x, z, rooms: rooms.clone() }
+    let at = g.circuits.len()
+    for k in 0..std.num.min(fixtures.len(), SECURE_PER_SITE.to_u64()) {
+        let f = fixtures[k]
+        if !amon.protocol.PieceKind.known(f.piece) || !amon.protocol.Tier.known(f.level) { continue }
+        let id = settle_fixture(mut g, SECURE_SPOTS + site.to_u32() * SECURE_PER_SITE + k.to_u32(), f, mut known)
+        let ms = f.seconds * 1000.0
+        g.circuit_of.insert(id, at)
+        match f.piece {
+            amon.protocol.PieceKind.CARD_READER => {
+                c.reader = id
+                c.reader_ms = ms
+            }
+            amon.protocol.PieceKind.SECURITY_DOOR => {
+                c.door = id
+                c.door_ms = ms
+            }
+            amon.protocol.PieceKind.BEACON => c.beacon = id
+            amon.protocol.PieceKind.FUSE_BOX => {
+                c.fuse_box = id
+                c.fuse_ms = ms
+            }
+            amon.protocol.PieceKind.EXIT_BUTTON => c.exit = id
+            amon.protocol.PieceKind.TIMED_SWITCH => c.switches.push(SwitchRef { id, ms })
+            amon.protocol.PieceKind.PICKUP => c.pickups.push(id)
+            _ => if is_room_crate(f.piece) { c.crates.push(id) }
+        }
+    }
+    g.circuits.push(move c)
+}
+
+/// La pieza de un renglón: la que estaba, si es la misma, o una nueva.
+priv fn settle_fixture(mut g: Core, spot: u32, f: amon.sites.Fixture, mut known: Map<u32, u32>) -> u32 {
+    let to = amon.game.Transform { x: f.x.to_f32().to_f64(), y: f.y.to_f32().to_f64(), z: f.z.to_f32().to_f64(), yaw: f.yaw.to_f32().to_f64() }
+    if known.remove(spot) is .Some(id) {
+        if g.pieces.at(id) is .Some(i) {
+            let p = g.pieces.rows[i].piece
+            if p.piece == f.piece && p.tier == f.level {
+                let moved = (p.pos.x - to.x).abs() + (p.pos.y - to.y).abs() + (p.pos.z - to.z).abs() + (p.yaw - to.yaw).abs()
+                if !(moved < 0.01) { move_piece(mut g, id, to) }
+                return id
+            }
+            scrap_piece(mut g, id)
+        }
+    }
+    let id = g.new_id()
+    let slots = amon.game.container_slots(f.piece)
+    let items: Option<Vec<amon.protocol.InventorySlot>> = if is_room_crate(f.piece) { .Some(amon.game.fill_room_crate(f.piece, mut g.random)) }
+        else if slots > 0 { .Some(amon.game.create_inventory(slots)) } else { .None }
+    let piece = amon.protocol.BuildPiece {
+        id, piece: f.piece, tier: f.level, pos: amon.protocol.Vec3 { x: to.x, y: to.y, z: to.z }, yaw: to.yaw,
+        hp: amon.game.piece_max_hp(f.piece, f.level).to_u16(), owner: 0,
+        state: if f.piece == amon.protocol.PieceKind.EXIT_BUTTON { amon.protocol.PieceState.ON } else { 0 },
+    }
+    g.add_piece(SavedPiece { piece, placed_at: g.world_ms, items, extra: PieceExtra { spot: .Some(spot) } })
+    g.dirty_pieces.change(id)
+    id
+}
+
+/// ¿Hay algo de una sala tan cerca que otra cosa ahí estorbaría?
+pub fn crowds_room(g: Core, x: f64, z: f64) -> bool {
+    let near: Vec<u32> = []
+    g.piece_grid.near(x, z, ROOM_ELBOW, mut near)
+    for id in near { if g.pieces.at(id) is .Some(i) && amon.game.keeps_clear(g.pieces.rows[i].piece.piece) { return true } }
+    false
+}
+
+// ───────────────────────────── prender y apagar ─────────────────────────────
+
+priv fn state_of(g: Core, id: u32) -> u8 { if g.pieces.at(id) is .Some(i) { g.pieces.rows[i].piece.state } else { 0 } }
+priv fn is_lit(g: Core, id: u32) -> bool { (state_of(g, id) & amon.protocol.PieceState.ON) != 0 }
+priv fn until_of(g: Core, id: u32) -> f64 { if g.pieces.at(id) is .Some(i) { g.pieces.rows[i].extra.until ?? 0.0 } else { 0.0 } }
+
+/// Cambia el estado y la hora hasta la que dura; avisa y marca para guardar.
+priv fn set_fixture(mut g: Core, id: u32, state: u8, until: Option<f64>) {
+    let .Some(i) = g.pieces.at(id) else { return }
+    if g.pieces.rows[i].piece.state == state && g.pieces.rows[i].extra.until == until { return }
+    let changed = g.pieces.rows[i].piece.state != state
+    g.pieces.rows[i].piece.state = state
+    g.pieces.rows[i].extra.until = until
+    if changed { g.update_piece(id) } else { g.dirty_pieces.change(id) }
+}
+
+/// Prende por `ms` (o hasta `limit`, si llega antes) y manda la cuenta.
+priv fn light_up(mut g: Core, id: u32, ms: f64, limit: f64) {
+    let until = std.f64.min(g.world_ms + ms, limit)
+    set_fixture(mut g, id, amon.protocol.PieceState.ON, .Some(until))
+    g.tell_piece(id, timer_message(id, until - g.world_ms, ms))
+}
+
+priv fn put_out(mut g: Core, id: u32) {
+    if id == 0 || state_of(g, id) == 0 { return }
+    set_fixture(mut g, id, 0, .None)
+    g.tell_piece(id, timer_message(id, 0.0, 0.0))
+}
+
+priv fn timer_message(id: u32, left: f64, total: f64) -> amon.protocol.ServerMessage {
+    let whole = std.f64.max(total, 0.0).ceil().to_u32()
+    .PieceTimer { piece_id: id, left_ms: std.num.min(std.f64.max(left, 0.0).ceil().to_u32(), whole), total_ms: whole }
+}
+
+/// La cuenta de un tablero, un interruptor o un lector prendido, para quien recién lo ve.
+pub fn running_timer(g: Core, id: u32) -> Option<amon.protocol.ServerMessage> {
+    let .Some(at) = g.circuit_of.lookup(id) else { return .None }
+    if !is_lit(g, id) { return .None }
+    let c: view Circuit = g.circuits[at]
+    let total: f64 = 0.0
+    if id == c.fuse_box { total = c.fuse_ms } else if id == c.reader { total = c.reader_ms }
+    for s in c.switches { if s.id == id { total = s.ms } }
+    let left = until_of(g, id) - g.world_ms
+    if total <= 0.0 || left <= 0.0 { .None } else { .Some(timer_message(id, left, total)) }
+}
+
+/// Con todo lo del sitio prendido a la vez, el lector queda listo; dura lo suyo o lo que quede de corriente.
+priv fn arm_reader(mut g: Core, at: u64) {
+    let c: view Circuit = g.circuits[at]
+    let (reader, ms, box) = (c.reader, c.reader_ms, c.fuse_box)
+    if reader == 0 || (box != 0 && !is_lit(g, box)) { return }
+    for s in c.switches { if !is_lit(g, s.id) { return } }
+    light_up(mut g, reader, ms, if box != 0 { until_of(g, box) } else { std.f64.INFINITY })
+}
+
+/// Lo que vence: corriente, interruptores, lector y puerta. Una vez por paso.
+pub fn step_circuits(mut g: Core) {
+    for at in 0..g.circuits.len() { if g.circuits[at].awake { step_circuit(mut g, at) } }
+}
+
+priv fn step_circuit(mut g: Core, at: u64) {
+    let now = g.world_ms
+    let (reader, door, box) = (g.circuits[at].reader, g.circuits[at].door, g.circuits[at].fuse_box)
+    let switches = g.circuits[at].switches.clone()
+    if box != 0 && is_lit(g, box) && now >= until_of(g, box) {
+        put_out(mut g, box)
+        // Sin corriente se apaga todo lo que colgaba de ella.
+        for s in switches { put_out(mut g, s.id) }
+        put_out(mut g, reader)
+    }
+    let awake = box != 0 && is_lit(g, box)
+    for s in switches { if is_lit(g, s.id) { if now >= until_of(g, s.id) { put_out(mut g, s.id) } else { awake = true } } }
+    // Un sitio sin tablero ni interruptores tiene el lector siempre listo.
+    let free = box == 0 && switches.is_empty()
+    if free {
+        set_fixture(mut g, reader, amon.protocol.PieceState.ON, .None)
+    } else if is_lit(g, reader) {
+        if now >= until_of(g, reader) { put_out(mut g, reader) } else { awake = true }
+    }
+    if door != 0 && (state_of(g, door) & amon.protocol.PieceState.OPEN) != 0 {
+        if now >= until_of(g, door) && !doorway_taken(g, door) { close_door(mut g, at) } else { awake = true }
+    }
+    g.circuits[at].awake = awake
+}
+
+priv fn open_door(mut g: Core, at: u64) {
+    let (door, beacon) = (g.circuits[at].door, g.circuits[at].beacon)
+    set_fixture(mut g, door, amon.protocol.PieceState.OPEN | amon.protocol.PieceState.ON, .Some(g.world_ms + g.circuits[at].door_ms))
+    set_fixture(mut g, beacon, state_of(g, beacon) | amon.protocol.PieceState.ON, .None)
+    g.circuits[at].awake = true
+}
+
+priv fn close_door(mut g: Core, at: u64) {
+    let (door, beacon) = (g.circuits[at].door, g.circuits[at].beacon)
+    set_fixture(mut g, door, 0, .None)
+    set_fixture(mut g, beacon, state_of(g, beacon) & amon.protocol.PieceState.LOCKED, .None)
+}
+
+/// Lugar visto desde la puerta: a lo largo de la hoja, desde la bisagra, y hacia adentro.
+priv fn from_door(p: amon.protocol.BuildPiece, x: f64, z: f64) -> (f64, f64) {
+    let (sin, cos) = p.yaw.sin_cos()
+    let (dx, dz) = (x - p.pos.x, z - p.pos.z)
+    (dx * cos - dz * sin, dx * sin + dz * cos)
+}
+
+priv fn in_doorway(p: amon.protocol.BuildPiece, s: amon.sim.PlayerState) -> bool {
+    let room = amon.sim.PLAYER_RADIUS + 0.15
+    let (along, inward) = from_door(p, s.x, s.z)
+    along > -room && along < amon.game.SECURITY_DOOR_WIDTH + room && inward.abs() < room && s.y < p.pos.y + amon.game.DOOR_HEIGHT && s.y > p.pos.y - amon.sim.PLAYER_HEIGHT
+}
+
+priv fn doorway_taken(g: Core, door: u32) -> bool {
+    let .Some(i) = g.pieces.at(door) else { return false }
+    let p = g.pieces.rows[i].piece
+    for q in g.players.rows { if !q.dead && in_doorway(p, q.state) { return true } }
+    false
+}
+
+// ───────────────────────────── usarlas ─────────────────────────────
+
+/// Pasar la tarjeta, poner el fusible, accionar o salir. Alcance y vista ya los miró `use_piece`.
+pub fn use_fixture(mut g: Core, player: u32, piece: u32, action: u8) -> u8 {
+    let .Some(at) = g.circuit_of.lookup(piece) else { return amon.protocol.ActionCode.INVALID }
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    match action {
+        amon.protocol.UseAction.SWIPE_CARD => swipe_card(mut g, i, at)
+        amon.protocol.UseAction.INSERT_FUSE => insert_fuse(mut g, i, at)
+        amon.protocol.UseAction.PULL_SWITCH => pull_switch(mut g, piece, at)
+        amon.protocol.UseAction.EXIT_ROOM => {
+            let s = g.players.rows[i].state
+            let c: view Circuit = g.circuits[at]
+            if c.door == 0 || c.rooms.is_empty() { return amon.protocol.ActionCode.INVALID }
+            if !c.rooms[0].holds(s.x, s.y, s.z, 0.1) { return amon.protocol.ActionCode.NOT_AUTHORIZED }
+            open_door(mut g, at)
+            amon.protocol.ActionCode.OK
+        }
+        _ => amon.protocol.ActionCode.INVALID
+    }
+}
+
+priv fn swipe_card(mut g: Core, i: u64, at: u64) -> u8 {
+    let (reader, door) = (g.circuits[at].reader, g.circuits[at].door)
+    let .Some(r) = g.pieces.at(reader) else { return amon.protocol.ActionCode.INVALID }
+    if g.pieces.at(door).is_none() || (state_of(g, door) & amon.protocol.PieceState.OPEN) != 0 { return amon.protocol.ActionCode.INVALID }
+    if !is_lit(g, reader) { return amon.protocol.ActionCode.LOCKED }
+    if !amon.game.spend_card(mut g.players.rows[i].inventory, g.pieces.rows[r].piece.tier) { return amon.protocol.ActionCode.NO_RESOURCES }
+    let player = g.players.ids[i]
+    g.notify(player, Notice.INVENTORY)
+    open_door(mut g, at)
+    amon.protocol.ActionCode.OK
+}
+
+priv fn insert_fuse(mut g: Core, i: u64, at: u64) -> u8 {
+    let box = g.circuits[at].fuse_box
+    if box == 0 || is_lit(g, box) { return amon.protocol.ActionCode.INVALID }
+    if !amon.game.take_item(mut g.players.rows[i].inventory, amon.protocol.ItemId.FUSE, 1) { return amon.protocol.ActionCode.NO_RESOURCES }
+    let player = g.players.ids[i]
+    g.notify(player, Notice.INVENTORY)
+    light_up(mut g, box, g.circuits[at].fuse_ms, std.f64.INFINITY)
+    g.circuits[at].awake = true
+    arm_reader(mut g, at)
+    amon.protocol.ActionCode.OK
+}
+
+priv fn pull_switch(mut g: Core, piece: u32, at: u64) -> u8 {
+    let box = g.circuits[at].fuse_box
+    if box != 0 && !is_lit(g, box) { return amon.protocol.ActionCode.LOCKED }
+    let ms: f64 = 0.0
+    for s in g.circuits[at].switches { if s.id == piece { ms = s.ms } }
+    if ms <= 0.0 { return amon.protocol.ActionCode.INVALID }
+    light_up(mut g, piece, ms, if box != 0 { until_of(g, box) } else { std.f64.INFINITY })
+    g.circuits[at].awake = true
+    arm_reader(mut g, at)
+    amon.protocol.ActionCode.OK
+}
+
+/// Se lleva la tarjeta o el fusible que está a la vista.
+pub fn take_pickup(mut g: Core, player: u32, piece: u32) -> u8 {
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    let .Some(j) = g.pieces.at(piece) else { return amon.protocol.ActionCode.INVALID }
+    let p = g.pieces.rows[j].piece
+    let item = amon.game.card_of(p.tier)
+    if p.piece != amon.protocol.PieceKind.PICKUP || item == amon.protocol.ItemId.NONE || is_gone(p) { return amon.protocol.ActionCode.INVALID }
+    if amon.game.add_item(mut g.players.rows[i].inventory, item, 1, amon.game.card_uses(item)) == 0 { return amon.protocol.ActionCode.NO_SPACE }
+    g.notify(player, Notice.INVENTORY)
+    g.send(player, .Gathered { item, count: 1 })
+    if !note_loot(mut g, piece) { g.pieces.rows[j].extra.refill_at = .Some(g.world_ms + amon.game.PICKUP_REFILL_MS) }
+    set_fixture(mut g, piece, amon.protocol.PieceState.OPEN, .None)
+    amon.protocol.ActionCode.OK
+}
+
+pub fn is_gone(p: amon.protocol.BuildPiece) -> bool { p.piece == amon.protocol.PieceKind.PICKUP && (p.state & amon.protocol.PieceState.OPEN) != 0 }
+
+/// Salió algo de esa caja o ese lugar. Devuelve si es de una sala con puerta, que se repone entera y no de a una cosa;
+/// desde la primera vez corre su reloj.
+pub fn note_loot(mut g: Core, piece: u32) -> bool {
+    let .Some(at) = g.circuit_of.lookup(piece) else { return false }
+    let door = g.circuits[at].door
+    let .Some(i) = g.pieces.at(door) else { return false }
+    if g.pieces.rows[i].extra.loot_at.is_none() {
+        g.pieces.rows[i].extra.loot_at = .Some(g.world_ms)
+        g.dirty_pieces.change(door)
+    }
+    true
+}
+
+// ───────────────────────────── reponer ─────────────────────────────
+
+/// Adentro de la sala o en el hueco de su puerta: el que frena el cierre es el mismo al que le da la radiación.
+priv fn is_in_room(g: Core, at: u64, s: amon.sim.PlayerState) -> bool {
+    if g.circuits[at].door == 0 || g.circuits[at].rooms.is_empty() { return false }
+    if g.circuits[at].rooms[0].holds(s.x, s.y, s.z, amon.sim.PLAYER_RADIUS) { return true }
+    if g.pieces.at(g.circuits[at].door) is .Some(i) { in_doorway(g.pieces.rows[i].piece, s) } else { false }
+}
+
+/// Cuenta también a quien se acaba de desconectar: cortar un segundo no puede valer para esperar adentro la caja nueva.
+priv fn someone_inside(g: Core, at: u64) -> bool {
+    for p in g.players.rows { if !p.dead && is_in_room(g, at, p.state) { return true } }
+    for p in g.leaving { if !p.dead && is_in_room(g, at, p.state) { return true } }
+    false
+}
+
+/// ms desde el primer saqueo; `.None` si nadie sacó nada.
+priv fn looted_for(g: Core, at: u64) -> Option<f64> {
+    let .Some(i) = g.pieces.at(g.circuits[at].door) else { return .None }
+    let .Some(from) = g.pieces.rows[i].extra.loot_at else { return .None }
+    .Some(std.f64.max(g.world_ms - from, 0.0))
+}
+
+/// Una vez por segundo: avisos, cierres y lo suelto que vuelve.
+pub fn renew_rooms(mut g: Core) {
+    for at in 0..g.circuits.len() {
+        if g.circuits[at].door == 0 {
+            renew_pickups(mut g, at)
+            continue
+        }
+        let .Some(since) = looted_for(g, at) else { continue }
+        if since < amon.game.ROOM_CYCLE_MS - amon.game.ROOM_WARNING_MS { continue }
+        let beacon = g.circuits[at].beacon
+        if since >= amon.game.ROOM_CYCLE_MS && !someone_inside(g, at) {
+            reset_room(mut g, at)
+            continue
+        }
+        if (state_of(g, beacon) & amon.protocol.PieceState.LOCKED) != 0 { continue }
+        set_fixture(mut g, beacon, state_of(g, beacon) | amon.protocol.PieceState.LOCKED, .None)
+        warn_closing(mut g, at, amon.game.ROOM_CYCLE_MS - since)
+    }
+}
+
+priv fn warn_closing(mut g: Core, at: u64, left: f64) {
+    let (x, z) = (g.circuits[at].x, g.circuits[at].z)
+    let text = Texts.room_closing(g.circuits[at].kind, std.f64.max(left / 60000.0, 0.0).ceil().to_u32())
+    g.conns.clear()
+    for p in g.players.rows { if p.conn != 0 && within(p.state.x, p.state.z, x, z, WARNING_RANGE) { g.conns.push(p.conn) } }
+    g.out.send_many(g.conns, .ChatMsg { from: "", text, kind: amon.protocol.ChatKind.SYSTEM })
+}
+
+/// Cierra, corta la corriente y llena todo de nuevo.
+priv fn reset_room(mut g: Core, at: u64) {
+    close_door(mut g, at)
+    let c = g.circuits[at].clone()
+    set_fixture(mut g, c.beacon, 0, .None)
+    put_out(mut g, c.fuse_box)
+    put_out(mut g, c.reader)
+    for s in c.switches { put_out(mut g, s.id) }
+    for id in c.crates {
+        // Nadie mira lo nuevo con la caja que abrió antes.
+        for k in 0..g.players.len() { if g.players.rows[k].open == id { let player = g.players.ids[k]; g.close_container(player) } }
+        let .Some(i) = g.pieces.at(id) else { continue }
+        let fresh = amon.game.fill_room_crate(g.pieces.rows[i].piece.piece, mut g.random)
+        g.pieces.rows[i].items = .Some(move fresh)
+        g.pieces.rows[i].extra.refill_at = .None
+        g.items_changed(id)
+    }
+    for id in c.pickups { set_fixture(mut g, id, 0, .None) }
+    if g.pieces.at(c.door) is .Some(i) {
+        g.pieces.rows[i].extra.loot_at = .None
+        g.dirty_pieces.change(c.door)
+    }
+    g.circuits[at].awake = true
+}
+
+/// Lo suelto de un sitio sin puerta vuelve de a uno, cuando no hay nadie al lado.
+priv fn renew_pickups(mut g: Core, at: u64) {
+    for k in 0..g.circuits[at].pickups.len() {
+        let id = g.circuits[at].pickups[k]
+        let .Some(i) = g.pieces.at(id) else { continue }
+        if !is_gone(g.pieces.rows[i].piece) { continue }
+        let due = g.pieces.rows[i].extra.refill_at ?? 0.0
+        let pos = g.pieces.rows[i].piece.pos
+        if g.world_ms < due { continue }
+        let watched = false
+        for p in g.players.rows { if within(p.state.x, p.state.z, pos.x, pos.z, amon.game.PICKUP_CLEAR_RANGE) { watched = true } }
+        if watched { continue }
+        g.pieces.rows[i].extra.refill_at = .None
+        set_fixture(mut g, id, 0, .None)
+    }
+}
+
+// ───────────────────────────── estar adentro ─────────────────────────────
+
+/// Lo de una sala se saca mirándolo: con la puerta cerrada de por medio, la caja que quedó abierta no sirve.
+pub fn is_out_of_sight(mut g: Core, player: u32, piece: u32) -> bool {
+    let .Some(at) = g.circuit_of.lookup(piece) else { return false }
+    g.circuits[at].door != 0 && reach(mut g, player, piece, CLOSE_RANGE) != amon.protocol.ActionCode.OK
+}
+
+/// ¿Cae en alguna sala con puerta?
+pub fn in_locked_room(g: Core, x: f64, y: f64, z: f64) -> bool {
+    for c in g.circuits { if c.door != 0 && !c.rooms.is_empty() && within(x, z, c.x, c.z, SITE_REACH) && c.rooms[0].holds(x, y, z, 0.3) { return true } }
+    false
+}
+
+/// Quien vuelve a la partida adentro de una sala que está cerrada aparece del lado de afuera de la puerta, mirándola: ni
+/// encerrado ni con las cajas nuevas a mano.
+pub fn step_outside(g: Core, mut p: Player) {
+    for c in g.circuits {
+        if c.door == 0 || c.rooms.is_empty() || !within(p.state.x, p.state.z, c.x, c.z, SITE_REACH) { continue }
+        let .Some(i) = g.pieces.at(c.door) else { continue }
+        let door = g.pieces.rows[i].piece
+        if (door.state & amon.protocol.PieceState.OPEN) != 0 { continue }
+        if !c.rooms[0].holds(p.state.x, p.state.y, p.state.z, 0.0) && !in_doorway(door, p.state) { continue }
+        let spot = in_front(door)
+        p.state = amon.sim.PlayerState { x: spot.x, y: spot.y, z: spot.z }
+        p.yaw = if door.yaw > 0.0 { door.yaw - std.f64.PI } else { door.yaw + std.f64.PI }
+        return
+    }
+}
+
+/// Radiación por segundo en ese lugar.
+priv fn radiation_at(g: Core, s: amon.sim.PlayerState) -> f64 {
+    let rate: f64 = 0.0
+    for at in 0..g.circuits.len() {
+        let c: view Circuit = g.circuits[at]
+        if !within(s.x, s.z, c.x, c.z, SITE_REACH) { continue }
+        for k in 0..c.rooms.len() {
+            if c.rooms[k].holds(s.x, s.y, s.z, 0.0) { rate += c.rooms[k].radiation }
+        }
+        if looted_for(g, at) is .Some(since) && is_in_room(g, at, s) { rate += amon.game.closing_rate(since) }
+    }
+    rate
+}
+
+/// Una vez por segundo, a cada uno: lo que junta, lo que le saca de vida y el medidor, si cambió.
+pub fn step_radiation(mut g: Core) {
+    let n: u64 = 0
+    while n < g.players.len() {
+        let i = n
+        n += 1
+        if g.players.rows[i].dead { continue }
+        let rate = radiation_at(g, g.players.rows[i].state)
+        let shielded = g.world_ms < g.players.rows[i].iodine_until
+        let dose = amon.game.dose_after(g.players.rows[i].dose, rate, shielded)
+        g.players.rows[i].dose = dose
+        let burn = g.players.rows[i].burn + amon.game.dose_damage(dose)
+        let whole = burn.floor()
+        g.players.rows[i].burn = if dose > amon.game.DOSE_SAFE { burn - whole } else { 0.0 }
+        let player = g.players.ids[i]
+        let seen = Geiger { rate: std.f64.min(rate * 10.0, 255.0).ceil().to_u8(), dose: dose.ceil().to_u8(), shielded }
+        if seen != g.players.rows[i].geiger {
+            g.players.rows[i].geiger = seen
+            g.send(player, .Radiation { rate: seen.rate, dose: seen.dose, shielded })
+        }
+        let damage = whole.to_u32()
+        if damage == 0 { continue }
+        // No corta la curación ni sacude la cámara cada segundo: eso lo cuenta el medidor. La última sí es una muerte.
+        if damage < g.players.rows[i].hp { g.players.rows[i].hp -= damage } else {
+            let s = g.players.rows[i].state
+            hurt_direct(mut g, player, damage.to_f64(), Blame { item: amon.protocol.ItemId.IODINE, from_x: s.x, from_z: s.z })
+        }
+    }
+}
+
+/// El yodo hizo efecto.
+pub fn take_iodine(mut g: Core, i: u64) {
+    g.players.rows[i].dose = (g.players.rows[i].dose - amon.game.IODINE_CLEARS).max(0.0)
+    g.players.rows[i].iodine_until = g.world_ms + amon.game.IODINE_LASTS_MS
+}

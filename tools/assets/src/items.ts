@@ -1,10 +1,10 @@
-/** Etapa 2: armas, herramientas y colocables. La geometría sale de `blender/arms.py` y `blender/placeables.py`. */
+/** Armas, herramientas, colocables y lo de las salas cerradas. La geometría sale de `blender/arms.py`, `placeables.py` y `security.py`. */
 import { join } from 'node:path'
 import { rawDir, runBlender, SOURCE_DIR } from './blender.ts'
 import { type Look, prepareMaterials } from './gear.ts'
 import { packModel } from './glb.ts'
 import type { Patch } from './glb.ts'
-import { MODELS } from './limits.ts'
+import { CARD_COLORS, MODELS, type ModelSpec } from './limits.ts'
 import { ASSETS_DIR, ensureDir } from './paths.ts'
 import { modelGltf } from './polyhaven.ts'
 
@@ -34,6 +34,12 @@ const MATERIALS: Readonly<Record<string, Look>> = {
   red: { source: 'green_metal_rust', saturation: 2.2, brightness: 0.95, hue: -112 },
   olive: { source: 'green_metal_rust', saturation: 0.55, brightness: 0.9, hue: -30, metal: 0.15 },
   yellow: { source: 'rusty_metal_03', saturation: 0.75, brightness: 0.72, metal: 0.15 },
+  /** Pintura de lectores, puertas y tarjetas. */
+  paint_green: { source: 'green_metal_rust', saturation: 1.9, brightness: 0.95, hue: 18 },
+  paint_blue: { source: 'green_metal_rust', saturation: 1.9, brightness: 0.78, hue: 128 },
+  paint_red: { source: 'rusty_metal_03', saturation: 1.0, brightness: 0.58, hue: -34 },
+  /** Chapa pintada de gris claro. */
+  panel: { source: 'green_metal_rust', saturation: 0.12, brightness: 1.35 },
   blanket: { source: 'rough_linen', saturation: 0.6, brightness: 0.36, hue: -125 },
   lining: { source: 'rough_linen', saturation: 0.5, brightness: 0.42, hue: -195 },
 }
@@ -71,6 +77,20 @@ const RECIPES: Readonly<Record<string, Recipe>> = {
   code_lock: { scans: [], looks: ['gunmetal', 'rust', 'worn'] },
   recycler: { scans: [], looks: ['burnt', 'gunmetal', 'olive', 'rust', 'worn', 'yellow'] },
   scrap_crate: { scans: ['old_military_crate'], looks: ['olive', 'rust', 'worn'] },
+  military_crate: { scans: [], looks: ['gunmetal', 'olive', 'worn'] },
+  elite_crate: { scans: [], looks: ['brass', 'gunmetal', 'paint_red', 'worn'] },
+  ...Object.fromEntries(CARD_COLORS.flatMap((color) => [
+    [`card_reader_${color}`, { scans: [], looks: ['gunmetal', `paint_${color}`, 'worn'] }],
+    [`security_door_${color}`, { scans: [], looks: ['gunmetal', `paint_${color}`, 'worn'] }],
+    [`pickup_${color}`, { scans: [], looks: [] }],
+  ])),
+  pickup_fuse: { scans: [], looks: ['brass', 'copper'] },
+  fuse_box: { scans: [], looks: ['brass', 'copper', 'gunmetal', 'olive', 'panel', 'worn'] },
+  timed_switch: { scans: [], looks: ['gunmetal', 'worn', 'yellow'] },
+  exit_button: { scans: [], looks: ['gunmetal', 'worn'] },
+  beacon: { scans: [], looks: ['gunmetal', 'worn'] },
+  assault_rifle: { scans: [], looks: ['burnt', 'gunmetal', 'stock', 'worn'] },
+  iodine: { scans: [], looks: [] },
   icon_metal: { scans: [], looks: ['ingot'] },
   icon_sulfur_powder: { scans: [], looks: ['sulfur'] },
   icon_charcoal: { scans: [], looks: ['coal'] },
@@ -122,7 +142,7 @@ async function buildItems(script: string, jobs: readonly Job[]): Promise<void> {
   await Promise.all(jobs.map(({ name, limits }) => runBlender(script, [SOURCE_DIR, raw, name, limits.join(',')])))
   packing = packing.then(async () => {
     for (const { name, target } of jobs) {
-      await packModel(join(raw, `${name}.glb`), target, { textureSize: textureSize(name), hideFar: true, patches: PATCHES })
+      await packModel(join(raw, `${name}.glb`), target, { textureSize: textureSize(name), hideFar: true, patches: PATCHES, keepNames: script === 'security.py' })
     }
   })
   await packing
@@ -140,12 +160,14 @@ export function itemSources(name: string): string[] {
 }
 
 /** Todo lo de `MODELS` marcado con el script pedido. */
-const buildAll = (script: 'arms.py' | 'placeables.py'): Promise<void> =>
-  buildItems(script, Object.entries(MODELS).filter(([, spec]) => spec.script === script).map(([path, spec]) =>
+/** `AMON_ASSETS_SOLO=a,b` rehace solo esos. */
+const ONLY = process.env['AMON_ASSETS_SOLO']?.split(',')
+const buildAll = (script: NonNullable<ModelSpec['script']>): Promise<void> =>
+  buildItems(script, Object.entries(MODELS).filter(([path, spec]) => spec.script === script && (!ONLY || ONLY.includes(path.replace(/^.*\/|\.glb$/g, '')))).map(([path, spec]) =>
     ({ name: path.replace(/^.*\/|\.glb$/g, ''), limits: spec.limits, target: join(ASSETS_DIR, path) })))
 
 export const buildArms = (): Promise<void> => buildAll('arms.py')
-export const buildPlaceables = (): Promise<void> => buildAll('placeables.py')
+export const buildPlaceables = async (): Promise<void> => { await buildAll('placeables.py'); await buildAll('security.py') }
 export const iconModelPath = (name: string): string => join(rawDir('items'), `${name}.packed.glb`)
 export const buildIconModels = (): Promise<void> =>
   buildItems('arms.py', ICON_MODELS.map((name) => ({ name, limits: [60000], target: iconModelPath(name) })))

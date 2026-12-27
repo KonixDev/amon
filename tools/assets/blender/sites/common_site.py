@@ -12,6 +12,7 @@ Las texturas las pone el juego por el nombre del material, 1 unidad de UV = 2 m;
 import math
 import os
 import random
+from contextlib import contextmanager
 
 import bpy
 import numpy as np
@@ -25,6 +26,8 @@ WAVE_DEEP = 0.011
 BOTH = (0, 1)
 NEAR = (0,)
 FAR = (1,)
+FIXTURES_ARE = "Lo que va en la sala cerrada: pieza (`PieceKind`), color, x, y, z, giro y segundos que dura prendido o abierto."
+ROOMS_ARE = "Salas: centro x, y, z; medio ancho, medio alto, medio fondo; giro y radiación por segundo. La primera es la que se cierra."
 
 
 def lerp(a, b, t):
@@ -46,6 +49,7 @@ class Site:
         self.M = Matrix.Identity(4)
         self.stack = []
         self.boxes, self.lamps, self.spots = [], [], []
+        self.fixtures, self.rooms = [], []
         self.chunk("c00")
 
     # --- marco local -------------------------------------------------------------------------------------------
@@ -78,6 +82,35 @@ class Site:
         """Donde va una caja de botin (1,1 x 0,8 m): sobre un piso o el suelo, sin nada encima."""
         p = self.M @ Vector(at)
         self.spots.append([p.x, p.y, p.z, self.yaw() + yaw])
+
+    def fixture(self, piece, level, at, yaw=0.0, seconds=0.0):
+        """Una pieza de la sala cerrada, que pone el servidor: `piece` = PieceKind, `level` = color (1 verde, 2 azul, 3 roja; 4 = fusible
+        suelto) y `at` = el medio de su base. El orden en que se llaman es su numero en la partida: se agrega al final."""
+        p = self.M @ Vector(at)
+        a = self.yaw() + yaw
+        self.fixtures.append([piece, level, p.x, p.y, p.z, (a + math.pi) % (2 * math.pi) - math.pi, seconds])
+
+    def room(self, center, size, radiation=0.0):
+        """Una sala: centro y tamano en el marco local. La primera de un sitio con puerta es la que se cierra."""
+        p = self.M @ Vector(center)
+        self.rooms.append([p.x, p.y, p.z, size[0] / 2, size[1] / 2, size[2] / 2, self.yaw(), radiation])
+
+    @contextmanager
+    def aside(self, seed):
+        """Lo de adentro usa su propio azar: sumarlo o cambiarlo no mueve nada de lo que viene despues."""
+        before = self.rng.getstate()
+        self.rng.seed(seed)
+        yield
+        self.rng.setstate(before)
+
+    @contextmanager
+    def discard(self):
+        """Arma algo que ya no va: solo gasta el azar que gastaba, asi lo que viene despues no se mueve."""
+        chunk, boxes, mats = self.current, len(self.boxes), len(self.mats)
+        self.current = (Buffer(), Buffer())
+        yield
+        self.current = chunk
+        del self.boxes[boxes:], self.mats[mats:]
 
     # --- geometria -------------------------------------------------------------------------------------------------
     def mat(self, name):
@@ -489,7 +522,9 @@ class Site:
                 "namespace amon.sites\n\n"
                 + table("BOXES", 7, self.boxes, "x, y, z del centro, medio ancho, medio alto, medio fondo y giro.")
                 + table("LAMPS", 5, self.lamps, "x, y, z, alcance y color 0xRRGGBB.", 4)
-                + table("SPOTS", 4, self.spots, "x, y, z y giro de cada caja de botín."))
+                + table("SPOTS", 4, self.spots, "x, y, z y giro de cada caja de botín.")
+                + "\n" + table("FIXTURES", 7, self.fixtures, FIXTURES_ARE)
+                + "\n" + table("ROOMS", 8, self.rooms, ROOMS_ARE))
         with open(os.path.join(blood_dir, f"{self.name}.blood"), "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
         print(f"TRIS {self.name} cajas {len(self.boxes)} faroles {len(self.lamps)} botin {len(self.spots)}")

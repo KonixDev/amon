@@ -1,6 +1,6 @@
 /**
  * Compila la escena, la sirve en un puerto libre y saca capturas en Chrome: una general y, con `--armas`, una por
- * objeto en la mano (en la cadera y apuntando). Desde la raíz del repo:
+ * objeto en la mano (en la cadera y apuntando; `--desde=48` saltea los anteriores). Desde la raíz del repo:
  *   bun blood/entities/demo/correr.ts [carpeta] [--armas]     en /tmp/amon-c1172/entidades
  *   bun blood/entities/demo/correr.ts --servir                la deja abierta para mirarla a mano
  * La página es la de la demo de `gfx`.
@@ -73,8 +73,12 @@ if (!process.argv.includes('--servir')) {
   console.log(JSON.stringify(await page.evaluate(() => (window as unknown as Shown).gfx)))
   mkdirSync(output, { recursive: true })
   await page.screenshot({ path: join(output, 'escena.png') })
+  await page.evaluate(() => { (window as unknown as Shown).pin?.(254, 0) })
+  await page.waitForTimeout(700)
+  await page.screenshot({ path: join(output, 'sala.png') })
   if (process.argv.includes('--armas')) {
-    for (let item = 1; item <= 47; item++) {
+    const from = Number(process.argv.find((a) => a.startsWith('--desde='))?.slice(8) ?? 1)
+    for (let item = from; item <= 53; item++) {
       // Lo que no tiene modelo propio se ve igual: alcanza con uno.
       if ((item >= 10 && item <= 13) || item === 6 || item === 7 || item === 26 || item === 27 || (item >= 30 && item <= 34)) continue
       for (const aim of [0, 1]) {

@@ -5,7 +5,7 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeou
 
 /** Órdenes que pasan tal cual: el nombre y sus argumentos. */
 const COMMANDS = [
-  'look', 'select', 'reload', 'interact', 'piece', 'move', 'craft', 'cancelCraft', 'learn', 'open', 'toggle', 'upgrade', 'repair',
+  'look', 'select', 'reload', 'interact', 'piece', 'move', 'craft', 'cancelCraft', 'learn', 'open', 'useAction', 'toggle', 'upgrade', 'repair',
   'demolish', 'authorize', 'lock', 'unlock', 'transfer', 'place', 'drop', 'chat', 'respawn',
 ] as const
 

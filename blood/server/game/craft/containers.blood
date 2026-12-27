@@ -31,7 +31,11 @@ priv fn supports_action(p: SavedPiece, action: u8) -> bool {
         amon.protocol.UseAction.ENTER_CODE => takes_lock(kind)
         amon.protocol.UseAction.LOCK => takes_lock(kind)
         amon.protocol.UseAction.UNLOCK => takes_lock(kind)
-        amon.protocol.UseAction.PICK_UP => can_pick_up(kind)
+        amon.protocol.UseAction.PICK_UP => can_pick_up(kind) || (kind == amon.protocol.PieceKind.PICKUP && !is_gone(p.piece))
+        amon.protocol.UseAction.SWIPE_CARD => kind == amon.protocol.PieceKind.CARD_READER
+        amon.protocol.UseAction.INSERT_FUSE => kind == amon.protocol.PieceKind.FUSE_BOX
+        amon.protocol.UseAction.PULL_SWITCH => kind == amon.protocol.PieceKind.TIMED_SWITCH
+        amon.protocol.UseAction.EXIT_ROOM => kind == amon.protocol.PieceKind.EXIT_BUTTON
         _ => false
     }
 }
@@ -53,7 +57,7 @@ pub fn use_piece(mut g: Core, player: u32, piece: u32, action: u8, code: str) ->
         amon.protocol.UseAction.LOCK => lock_piece(mut g, player, piece)
         amon.protocol.UseAction.UNLOCK => unlock_piece(mut g, player, piece)
         amon.protocol.UseAction.PICK_UP => pick_up(mut g, player, piece)
-        _ => amon.protocol.ActionCode.INVALID
+        _ => use_fixture(mut g, player, piece, action)
     }
 }
 
@@ -114,6 +118,7 @@ priv fn open_piece(mut g: Core, player: u32, piece: u32) -> u8 {
 priv fn pick_up(mut g: Core, player: u32, piece: u32) -> u8 {
     let .Some(j) = g.pieces.at(piece) else { return amon.protocol.ActionCode.INVALID }
     let p = g.pieces.rows[j].piece
+    if p.piece == amon.protocol.PieceKind.PICKUP { return take_pickup(mut g, player, piece) }
     if !can_pick_up(p.piece) { return amon.protocol.ActionCode.INVALID }
     let .Some(cost) = amon.game.piece_price(p.piece, amon.game.build_tier_of(p.piece)) else { return amon.protocol.ActionCode.INVALID }
     if is_locked_for(g.pieces.rows[j], player) { return amon.protocol.ActionCode.LOCKED }
@@ -138,14 +143,16 @@ pub fn transfer_item(mut g: Core, player: u32, req: amon.game.TransferRequest) -
     let .Some(j) = g.pieces.at(piece) else { return amon.protocol.ActionCode.INVALID }
     if g.pieces.rows[j].items.is_none() { return amon.protocol.ActionCode.INVALID }
     // Se pudo haber alejado en este mismo paso.
-    if !(distance_to(g, player, piece) <= CLOSE_RANGE) { return amon.protocol.ActionCode.TOO_FAR }
+    if !(distance_to(g, player, piece) <= CLOSE_RANGE) || is_out_of_sight(mut g, player, piece) { return amon.protocol.ActionCode.TOO_FAR }
     let kind = g.pieces.rows[j].piece.piece
     let items = std.mem.replace(mut g.pieces.rows[j].items, .None) ?? []
     let moved = amon.game.apply_transfer(mut g.players.rows[i].inventory, mut items, kind, req)
     let emptied = amon.game.is_empty(items)
     g.pieces.rows[j].items = .Some(move items)
     if !moved { return amon.protocol.ActionCode.INVALID }
-    if kind == amon.protocol.PieceKind.SCRAP_CRATE && emptied { g.pieces.rows[j].extra.refill_at = .Some(g.world_ms + amon.game.SCRAP_CRATE_REFILL_MS) }
+    // Lo de una sala se repone todo junto; la caja suelta, a los minutos de vaciarla.
+    let in_room = req.from_side == amon.protocol.Side.CONTAINER && note_loot(mut g, piece)
+    if kind == amon.protocol.PieceKind.SCRAP_CRATE && emptied && !in_room { g.pieces.rows[j].extra.refill_at = .Some(g.world_ms + amon.game.SCRAP_CRATE_REFILL_MS) }
     let own = amon.protocol.Side.OWN
     let container = amon.protocol.Side.CONTAINER
     if req.from_side == own || req.to_side == own { g.notify(player, Notice.INVENTORY) }
@@ -161,7 +168,7 @@ pub fn close_if_far(mut g: Core, player: u32) {
     let .Some(i) = g.players.at(player) else { return }
     let piece = g.players.rows[i].open
     if piece == 0 { return }
-    if g.pieces.at(piece).is_none() || !(distance_to(g, player, piece) <= CLOSE_RANGE) { g.close_container(player) }
+    if g.pieces.at(piece).is_none() || !(distance_to(g, player, piece) <= CLOSE_RANGE) || is_out_of_sight(mut g, player, piece) { g.close_container(player) }
 }
 
 pub fn container_message(g: Core, player: u32) -> Option<amon.protocol.ServerMessage> {

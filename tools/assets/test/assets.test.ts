@@ -5,6 +5,7 @@ import { ItemId } from '@amon/shared/protocol'
 import sharp from 'sharp'
 import { CREDITS, creditsMarkdown, matches } from '../src/credits.ts'
 import { ICON_SIZE, MAX_ICONS_BYTES, RENDERED_ICONS, SHEET_NAMES } from '../src/icons.ts'
+import { gltfIO } from '../src/glb.ts'
 import { isLook, looksOf } from '../src/items.ts'
 import { MAX_FILE_BYTES, MAX_TOTAL_BYTES, MODELS } from '../src/limits.ts'
 import { MANIFEST_PATH, type Manifest, buildManifest, imageSize, listAssets } from '../src/manifest.ts'
@@ -13,6 +14,15 @@ import { TERRAIN, TERRAIN_SIZE } from '../src/terrain.ts'
 
 const manifest = (await Bun.file(MANIFEST_PATH).json()) as Manifest
 const files = listAssets()
+
+/** Materiales de cada nivel de detalle: `ruta#LOD1`. */
+const lodMaterials = new Map<string, string[]>()
+for (const [path, spec] of Object.entries(MODELS)) {
+  if (spec.script !== 'security.py') continue
+  for (const node of (await (await gltfIO()).read(join(ASSETS_DIR, path))).getRoot().listNodes()) {
+    lodMaterials.set(`${path}#${node.getName()}`, (node.getMesh()?.listPrimitives() ?? []).map((p) => p.getMaterial()?.getName() ?? ''))
+  }
+}
 
 describe('créditos', () => {
   test('cada archivo tiene su fila completa', () => {
@@ -74,12 +84,14 @@ test('íconos: están todos, cuadrados, con fondo transparente y livianos', asyn
 
 test('cada objeto del juego tiene su ícono', () => {
   const special: Readonly<Record<string, string>> = { Ammo9mm: 'ammo', Pistol9mm: 'pistol', StonePickaxe: 'pickaxe', BoltRifle: 'rifle' }
+  // Los de Blood no están en el `ItemId` de TypeScript, que quedó congelado en 47.
+  const blood = ['green_card', 'blue_card', 'red_card', 'fuse', 'assault_rifle', 'iodine'].map((name) => `icons/${name}.webp`)
   const icons = Object.keys(ItemId).filter((name) => name !== 'None').map((name) =>
-    `icons/${special[name] ?? name.replace(/(?<=[a-z])(?=[A-Z\d])/g, '_').toLowerCase()}.webp`)
+    `icons/${special[name] ?? name.replace(/(?<=[a-z])(?=[A-Z\d])/g, '_').toLowerCase()}.webp`).concat(blood)
   expect(files.filter((path) => path.startsWith('icons/'))).toEqual(icons.sort())
 })
 
-describe('etapa 2', () => {
+describe('objetos armados por código', () => {
   const items = Object.entries(MODELS).filter(([, spec]) => spec.script)
 
   test('los materiales de cada receta son los del archivo', () => {
@@ -90,7 +102,7 @@ describe('etapa 2', () => {
   })
 
   test('el dibujo de cada colocable entra en su caja de choque', () => {
-    const colliders = items.flatMap(([path, spec]) => (spec.collider ? [{ path, ...spec.collider }] : []))
+    const colliders = items.flatMap(([path, spec]) => (spec.collider && spec.script === 'placeables.py' ? [{ path, ...spec.collider }] : []))
     expect(colliders.length).toBe(14)
     for (const { path, hx, hy, hz, center } of colliders) {
       const box = manifest.models[path]?.box
@@ -104,8 +116,34 @@ describe('etapa 2', () => {
     }
   })
 
-  test('lo nuevo pesa menos de 20 MB', () => {
-    expect(items.reduce((sum, [path]) => sum + (manifest.models[path]?.bytes ?? 0), 0)).toBeLessThan(20 * 1024 * 1024)
+  test('lo de las salas no se sale de la caja que conoce el servidor', () => {
+    const secured = items.flatMap(([path, spec]) => (spec.collider && spec.script === 'security.py' ? [{ path, ...spec.collider }] : []))
+    expect(secured.length).toBe(16)
+    for (const { path, hx, hy, hz, center } of secured) {
+      const box = manifest.models[path]?.box
+      if (!box) throw new Error(`Falta ${path}`)
+      const [x0 = 0, y0 = 0, z0 = 0] = box.min, [x1 = 0, y1 = 0, z1 = 0] = box.max
+      expect([path, y0 > -0.001 && y0 < 0.011]).toEqual([path, true])
+      // En metros: la bisagra y los tornillos de la puerta asoman uno.
+      const out = Math.max(center.x - hx - x0, x1 - center.x - hx, z1 - hz, -hz - z0, y1 - 2 * hy)
+      expect([path, out < 0.012]).toEqual([path, true])
+    }
+  })
+
+  test('las luces y lo que cambia de estado siguen en todos los niveles', () => {
+    for (const [path, spec] of items) {
+      if (spec.script !== 'security.py') continue
+      const kind = /card_reader|fuse_box|timed_switch|beacon/.test(path) ? ['go', 'stop'] : path.includes('exit_button') ? ['go'] : []
+      const moving = path.includes('fuse_box') ? ['on_cap', 'on_ceramic'] : path.includes('timed_switch') ? ['off_bar', 'off_knob', 'on_bar', 'on_knob'] : []
+      for (const lod of manifest.models[path]?.lods ?? []) {
+        const names = lodMaterials.get(`${path}#${lod.name}`) ?? []
+        expect([path, lod.name, ...[...kind, ...moving].filter((name) => !names.includes(name))]).toEqual([path, lod.name])
+      }
+    }
+  })
+
+  test('lo armado por código pesa menos de 25 MB', () => {
+    expect(items.reduce((sum, [path]) => sum + (manifest.models[path]?.bytes ?? 0), 0)).toBeLessThan(25 * 1024 * 1024)
   })
 })
 

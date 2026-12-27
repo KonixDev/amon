@@ -164,3 +164,311 @@ test "cantera: la esquina del balde choca y al costado de las ruedas hay aire" {
         assert !inside(boxes, beside.0, 0.6, beside.1)
     }
 }
+
+// ───────────────────────────── salas cerradas ─────────────────────────────
+
+/// Una sala: su edificio, lo que pone el servidor y la primera de sus cajas del mundo. Todo en los metros del sitio.
+priv struct Secure { boxes: Vec<amon.sim.Collider>, fixtures: Vec<[f64; 7]>, room: Room }
+
+priv const DOOR: f64 = 69.0
+priv const SEE: f64 = 2.5
+
+priv fn secure(kind: u8) -> Secure {
+    let rows: Vec<[f64; 7]> = []
+    boxes_of(kind, mut rows)
+    let boxes: Vec<amon.sim.Collider> = []
+    for b in rows { boxes.push(amon.sim.test_box(b[0], b[1], b[2], b[3], b[4], b[5], b[6], amon.sim.FIXED_ID)) }
+    let fixtures: Vec<[f64; 7]> = []
+    fixtures_of(kind, mut fixtures)
+    let rooms: Vec<[f64; 8]> = []
+    rooms_of(kind, mut rooms)
+    let r = rooms[0]
+    Secure { boxes, fixtures, room: Room { x: r[0], y: r[1], z: r[2], hx: r[3], hy: r[4], hz: r[5], yaw: r[6], radiation: r[7] } }
+}
+
+priv fn row_of(s: Secure, piece: f64) -> [f64; 7] {
+    for f in s.fixtures { if f[0] == piece { return f } }
+    assert false
+    s.fixtures[0]
+}
+
+/// Medio ancho, medio alto y medio fondo de cada pieza: los de `amon.game.piece_def`.
+priv fn half_of(piece: f64) -> (f64, f64, f64) {
+    match piece.to_u8() {
+        65 => (0.5, 0.3, 0.3)
+        66 => (0.55, 0.3, 0.3)
+        67 => (0.55, 0.35, 0.325)
+        68 => (0.11, 0.17, 0.05)
+        70 => (0.25, 0.35, 0.09)
+        71 => (0.14, 0.21, 0.08)
+        72 => (0.1, 0.13, 0.04)
+        73 => (0.16, 0.06, 0.14)
+        _ => (0.13, 0.11, 0.1)
+    }
+}
+priv fn is_crate(f: [f64; 7]) -> bool { f[0] >= 65.0 && f[0] <= 67.0 }
+priv fn shape_of(f: [f64; 7]) -> amon.sim.Collider {
+    let (hx, hy, hz) = half_of(f[0])
+    amon.sim.test_box(f[2], f[3] + hy, f[4], hx, hy, hz, f[5], 7)
+}
+
+/// La hoja, que mide 1,2 × 2,2 y sale hacia +x de su bisagra; abierta gira hacia adentro.
+priv fn leaf_of(f: [f64; 7], open: bool) -> amon.sim.Collider {
+    let yaw = if open { f[5] - TAU / 4.0 } else { f[5] }
+    let (sin, cos) = yaw.sin_cos()
+    amon.sim.test_box(f[2] + 0.6 * cos, f[3] + 1.1, f[4] - 0.6 * sin, 0.6, 1.1, 0.05, yaw, 8)
+}
+/// Parado frente a la puerta, a `out` metros del medio del vano hacia afuera (negativo = adentro).
+priv fn before_door(s: Secure, out: f64) -> (f64, f64) {
+    let f = row_of(s, DOOR)
+    let (sin, cos) = f[5].sin_cos()
+    (f[2] + 0.6 * cos - sin * out, f[4] - 0.6 * sin - cos * out)
+}
+
+/// El edificio con las cajas puestas y la puerta cerrada, o sin ella.
+priv fn world_of(s: Secure, shut: bool, crates: bool) -> amon.sim.TestWorld {
+    let list = s.boxes.clone()
+    for f in s.fixtures {
+        if f[0] == DOOR && shut { list.push(leaf_of(f, false)) }
+        if crates && is_crate(f) { list.push(shape_of(f)) }
+    }
+    amon.sim.test_world(amon.sim.test_flat, 0.0, move list)
+}
+
+priv fn overlap(list: Vec<amon.sim.Collider>, x: f64, z: f64, low: f64, high: f64) -> bool {
+    for c in list {
+        if c.y - c.hy > high || c.y + c.hy < low { continue }
+        let (dx, dz) = (x - c.x, z - c.z)
+        let (sin, cos) = c.yaw.sin_cos()
+        let u = ((dx * cos - dz * sin).abs() - c.hx).max(0.0)
+        let v = ((dx * sin + dz * cos).abs() - c.hz).max(0.0)
+        if u.hypot(v) < amon.sim.PLAYER_RADIUS { return true }
+    }
+    false
+}
+
+/// Los lugares adentro de la sala donde entra parado un jugador que llega caminando desde la puerta, cada 25 cm.
+priv fn standing_in(s: Secure) -> Vec<(f64, f64)> {
+    let w = world_of(s, true, true)
+    let floor = row_of(s, DOOR)[3]
+    let (x0, z0) = before_door(s, -0.75)
+    let found: Vec<(f64, f64)> = [(x0, z0)]
+    let next: u64 = 0
+    while next < found.len() {
+        let (x, z) = found[next]
+        next += 1
+        for d in [(0.25f64, 0.0f64), (-0.25, 0.0), (0.0, 0.25), (0.0, -0.25)] {
+            let (nx, nz) = (x + d.0, z + d.1)
+            let known = false
+            for f in found { if (f.0 - nx).abs() < 0.05 && (f.1 - nz).abs() < 0.05 { known = true } }
+            if known || overlap(w.list, nx, nz, floor + 0.35, floor + 1.75) { continue }
+            // Con la puerta cerrada no hay por dónde salir de la sala.
+            assert s.room.holds(nx, floor, nz, 0.05)
+            found.push((nx, nz))
+        }
+    }
+    found
+}
+
+/// ¿Se lo ve desde ahí, a no más de `reach`?
+priv fn sees(mut w: amon.sim.TestWorld, mut k: amon.sim.Scratch, x: f64, y: f64, z: f64, c: amon.sim.Collider, reach: f64) -> bool {
+    let feet = y - 1.6
+    let level = (c.y - feet).max(0.0).min(1.6) + feet
+    if (c.x - x).hypot(c.z - z).hypot(c.y - level) > reach { return false }
+    for top in [0.0f64, c.hy] {
+        let hit = amon.sim.RayHit {}
+        let _ = amon.sim.raycast_world(mut w, amon.sim.ray_between(x, y, z, c.x, c.y + top, c.z), mut hit, mut k)
+        if hit.kind != amon.sim.HitKind.BOX || hit.id == c.id { return true }
+    }
+    false
+}
+
+/// Todo lo que se le pide a una sala. `least` = cuántas cajas y cosas sueltas tiene.
+priv fn check_room(kind: u8, crates: u64, loose: u64) {
+    let s = secure(kind)
+    let k = amon.sim.Scratch {}
+    let floor = row_of(s, DOOR)[3]
+    // Se entra con la puerta abierta y no con la puerta cerrada, ni para un lado ni para el otro.
+    let (ox, oz) = before_door(s, 1.4)
+    let (ix, iz) = before_door(s, -1.0)
+    for shut in [false, true] {
+        let w = world_of(s, shut, true)
+        for inward in [true, false] {
+            let (x0, z0) = if inward { (ox, oz) } else { (ix, iz) }
+            let (x1, z1) = if inward { (ix, iz) } else { (ox, oz) }
+            let p = amon.sim.test_standing_at(mut w, mut k, x0, floor + 0.05, z0)
+            assert walk_to(mut w, mut k, mut p, x1, z1, 0.25, 120) != shut
+            if !shut { assert (p.y - floor).abs() < 0.3 }
+        }
+    }
+    // Lo de la sala está adentro, sobre algo, y sin pisar el edificio; la hoja abierta tampoco lo toca.
+    let boxes: u64 = 0
+    let things: u64 = 0
+    let leaf = leaf_of(row_of(s, DOOR), true)
+    for f in s.fixtures {
+        if !is_crate(f) && f[0] != 73.0 { continue }
+        if is_crate(f) { boxes += 1 } else { things += 1 }
+        assert s.room.holds(f[2], floor, f[4], -0.1)
+        let c = shape_of(f)
+        let (sin, cos) = c.yaw.sin_cos()
+        for u in [-0.96f64, -0.5, 0.0, 0.5, 0.96] {
+            for v in [-0.96f64, 0.0, 0.96] {
+                let (lx, lz) = (u * c.hx, v * c.hz)
+                let (x, z) = (c.x + lx * cos + lz * sin, c.z + lz * cos - lx * sin)
+                for h in [0.04f64, 1.0, 1.96] { assert !inside(s.boxes, x, f[3] + c.hy * h, z) }
+                assert !inside([leaf], x, f[3] + c.hy, z)
+                assert inside(s.boxes, x, f[3] - 0.03, z)
+            }
+        }
+        for other in s.fixtures { if is_crate(other) && other != f { assert !inside([shape_of(other)], c.x, c.y, c.z) } }
+    }
+    assert boxes == crates && things == loose
+    // Desde algún lugar de adentro se llega a cada cosa, y al botón de salida.
+    let places = standing_in(s)
+    assert places.len() > 40
+    let inner = world_of(s, true, true)
+    let button = shape_of(row_of(s, 72.0))
+    for f in s.fixtures {
+        if !is_crate(f) && f[0] != 73.0 && f[0] != 72.0 { continue }
+        let c = shape_of(f)
+        let reached = false
+        inner.list.push(c)
+        for p in places { if !reached && sees(mut inner, mut k, p.0, floor + 1.6, p.1, c, if f[0] == 72.0 { 1.5 } else { SEE }) { reached = true } }
+        let _ = inner.list.pop() catch { _ => c }
+        assert reached
+    }
+    // El botón no se alcanza desde afuera.
+    let out = world_of(s, true, false)
+    assert !sees(mut out, mut k, ox, floor + 1.6, oz, button, 3.0)
+    // Cerrada de verdad: ninguna línea que sale de adentro pasa más allá de la pared. Vale para la mirada, la mano y las balas.
+    let near: Vec<amon.sim.Collider> = []
+    for c in out.list { if (c.x - s.room.x).hypot(c.z - s.room.z) < s.room.hx + s.room.hz + 1.0 + c.hx.hypot(c.hz) { near.push(c) } }
+    let tight = amon.sim.test_world(amon.sim.test_flat, 0.0, move near)
+    let tried: u64 = 0
+    for n in 0..places.len() {
+        if n % (places.len() / 8 + 1) != 0 { continue }
+        for high in [0.5f64, 1.6] {
+            for i in 0u64..90 {
+                for j in 0u64..13 {
+                    let (sa, ca) = (i.to_f64() * TAU / 90.0 + 0.013).sin_cos()
+                    let (se, ce) = ((j.to_f64() - 6.0) * 0.2).sin_cos()
+                    let (x, y, z) = (places[n].0, floor + high, places[n].1)
+                    let hit = amon.sim.RayHit {}
+                    let any = amon.sim.raycast_world(mut tight, amon.sim.ray_between(x, y, z, x + sa * ce * 14.0, y + se * 14.0, z + ca * ce * 14.0), mut hit, mut k)
+                    assert any
+                    assert s.room.holds(hit.x, s.room.y, hit.z, 0.32) && hit.y > floor - 0.05 && hit.y < s.room.y + s.room.hy + 0.35
+                    tried += 1
+                }
+            }
+        }
+    }
+    assert tried > 6000
+}
+
+test "cantera: el polvorín se abre, se recorre y no tiene por dónde salir ni mirar" { check_room(amon.worldgen.SiteKind.QUARRY, 3, 1) }
+test "estación: el depósito se abre, se recorre y no tiene por dónde salir ni mirar" { check_room(amon.worldgen.SiteKind.RAIL_STATION, 3, 1) }
+test "frigorífico: la cámara se abre, se recorre y no tiene por dónde salir ni mirar" { check_room(amon.worldgen.SiteKind.MEAT_PLANT, 3, 1) }
+test "radar: la sala de control se abre, se recorre y no tiene por dónde salir ni mirar" { check_room(amon.worldgen.SiteKind.RADAR_BASE, 4, 0) }
+
+test "salas: las cajas de afuera quedan afuera, y alcanzan" {
+    for kind in 0u8..6 {
+        let rows: Vec<[f64; 4]> = []
+        spots_of(kind, mut rows)
+        assert rows.len() >= 3
+        let rooms: Vec<[f64; 8]> = []
+        rooms_of(kind, mut rooms)
+        if rooms.is_empty() { continue }
+        let s = secure(kind)
+        for r in rows { assert !s.room.holds(r[0], r[1], r[2], 0.6) }
+    }
+}
+
+/// Un punto escrito en el marco de una parte del edificio: el mismo giro que `Site.push`.
+@derive(Copy)
+priv struct Part { x: f64, z: f64, yaw: f64 }
+priv fn Part.at(p: Part, x: f64, z: f64) -> (f64, f64) {
+    let (sin, cos) = p.yaw.sin_cos()
+    (p.x + x * cos + z * sin, p.z + z * cos - x * sin)
+}
+
+/// Corre por los puntos y devuelve los segundos; falla si se traba. Termina a donde se alcanza lo que hay en `at`.
+priv fn run_to(mut w: amon.sim.TestWorld, mut p: amon.sim.PlayerState, path: Vec<(f64, f64)>, at: [f64; 7]) -> f64 {
+    let k = amon.sim.Scratch {}
+    let steps: u64 = 0
+    for n in 0..path.len() {
+        let (x, z) = path[n]
+        let limit = steps + 900
+        while (x - p.x).hypot(z - p.z) > 0.4 {
+            assert steps < limit
+            amon.sim.test_walk(mut w, mut k, mut p, amon.protocol.Button.FORWARD | amon.protocol.Button.RUN, (p.x - x).atan2(p.z - z), 1)
+            steps += 1
+        }
+    }
+    let c = shape_of(at)
+    w.list.push(c)
+    assert sees(mut w, mut k, p.x, p.y + 1.6, p.z, c, SEE)
+    let _ = w.list.pop() catch { _ => c }
+    steps.to_f64() / 30.0
+}
+
+/// Llega solo corriendo, y con apuro: entre un quinto y dos tercios de más.
+priv fn is_tight(seconds: f64, given: f64) -> bool { given >= seconds * 1.2 && given <= seconds * 1.67 }
+
+test "estación: del interruptor del vagón al lector se llega corriendo, con apuro" {
+    let s = secure(amon.worldgen.SiteKind.RAIL_STATION)
+    let w = world_of(s, true, false)
+    let k = amon.sim.Scratch {}
+    let lever = row_of(s, 71.0)
+    let p = amon.sim.test_standing(mut w, mut k, 1.95, 14.0)
+    let _ = run_to(mut w, mut p, [(1.95, 17.15), (5.4, 17.2)], lever)
+    assert p.y > 1.2
+    let time = run_to(mut w, mut p, [(3.6, 16.9), (2.5, 13.5), (3.4, 11.6), (4.0, -3.2), (4.0, -5.0), (5.4, -8.4), (6.0, -9.6), (9.4, -10.0)], row_of(s, 68.0))
+    assert is_tight(time, lever[6]) && row_of(s, 68.0)[6] == lever[6]
+}
+
+test "frigorífico: del interruptor del galpón al lector se llega corriendo, con apuro, y el fusible alcanza de sobra" {
+    let s = secure(amon.worldgen.SiteKind.MEAT_PLANT)
+    let w = world_of(s, true, false)
+    let k = amon.sim.Scratch {}
+    let turn = TAU * 0.5 - 40.0 * TAU / 360.0
+    let m = Part { x: 0.0, z: 0.0, yaw: turn }
+    let lever = row_of(s, 71.0)
+    let start = m.at(-17.3, 9.0)
+    let p = amon.sim.test_standing(mut w, mut k, start.0, start.1)
+    let _ = run_to(mut w, mut p, [m.at(-17.3, 2.0), m.at(-17.0, -1.6), m.at(-13.9, -1.6)], row_of(s, 70.0))
+    let there = run_to(mut w, mut p, [(14.7, 7.5), (15.2, 6.7), (10.0, -7.5), (2.0, -14.7), (-0.3, -14.7), (-5.0, -20.5), m.at(21.2, 14.6)], lever)
+    let time = run_to(mut w, mut p, [(-4.0, -18.5), (0.0, -14.5), (1.7, -14.5), (4.5, -12.5), (5.4, -11.2), (-4.2, 5.0), (-4.8, 7.0), m.at(-1.6, -12.7)], row_of(s, 68.0))
+    assert is_tight(time, lever[6]) && row_of(s, 68.0)[6] == lever[6]
+    assert there + time < 100.0
+}
+
+test "cantera: del tablero de la trituradora al polvorín alcanza un fusible" {
+    let s = secure(amon.worldgen.SiteKind.QUARRY)
+    let w = world_of(s, true, false)
+    let k = amon.sim.Scratch {}
+    let p = amon.sim.test_standing(mut w, mut k, 0.0, -30.0)
+    let _ = run_to(mut w, mut p, [(-3.0, -8.0), (-7.7, 6.7), (0.5, 15.4)], row_of(s, 70.0))
+    let time = run_to(mut w, mut p, [(-7.7, 6.7), (-24.6, -5.2)], row_of(s, 68.0))
+    assert time > 5.0 && time < 60.0
+}
+
+test "radar: uno solo llega de un interruptor al otro y vuelve al búnker, con apuro" {
+    let s = secure(amon.worldgen.SiteKind.RADAR_BASE)
+    let w = world_of(s, true, false)
+    let k = amon.sim.Scratch {}
+    let bunker = Part { x: -4.5, z: -29.0, yaw: 18.0 * TAU / 360.0 }
+    let hut = Part { x: 19.5, z: 13.0, yaw: 0.16 }
+    let guard = Part { x: -20.0, z: 1.0, yaw: -0.2 }
+    let levers: Vec<[f64; 7]> = []
+    for f in s.fixtures { if f[0] == 71.0 { levers.push(f) } }
+    let start = bunker.at(1.05, -5.0)
+    let p = amon.sim.test_standing(mut w, mut k, start.0, start.1)
+    // El tablero está en el cuarto del generador: se entra por el pasillo.
+    let _ = run_to(mut w, mut p, [bunker.at(1.05, 0.5), bunker.at(1.05, 3.4), bunker.at(-1.2, 3.4), bunker.at(-1.3, 5.0)], row_of(s, 70.0))
+    let first = run_to(mut w, mut p, [bunker.at(-1.2, 3.4), bunker.at(1.05, 3.4), bunker.at(1.05, 0.5), bunker.at(1.05, -5.0), (-11.6, -34.0), (-11.8, -15.0), (-17.2, -0.4), guard.at(2.8, 2.6), guard.at(0.0, 3.2), guard.at(0.0, 1.5), guard.at(0.2, 0.4)], levers[1])
+    let across = run_to(mut w, mut p, [guard.at(0.0, 1.5), guard.at(-0.4, 4.2), (12.0, 6.8), (13.4, 8.2), hut.at(-0.3, -4.3), hut.at(-0.25, -2.0), hut.at(0.1, -0.8), hut.at(-1.2, 1.2)], levers[0])
+    let back = run_to(mut w, mut p, [hut.at(0.1, -0.8), hut.at(-0.25, -2.0), hut.at(-0.3, -4.3), (10.3, 0.5), (8.7, -1.1), (-2.0, -12.8), (-11.2, -33.2), bunker.at(1.05, -5.0), bunker.at(1.05, 0.5), bunker.at(1.0, 7.2)], row_of(s, 68.0))
+    assert is_tight(across, levers[0][6]) && levers[0][6] == levers[1][6]
+    assert row_of(s, 68.0)[6] >= back * 1.3
+    assert first + across + back < 150.0
+}

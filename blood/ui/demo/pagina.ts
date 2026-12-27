@@ -2,6 +2,7 @@
 import { NOW, VIEWS } from './estados.ts'
 import type { Step } from './estados.ts'
 import { NewDemo } from './nueva.ts'
+import { ROOM_VIEWS } from './salas-estados.ts'
 import { showOld } from './vieja.ts'
 
 const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms) })
@@ -20,7 +21,7 @@ async function start(): Promise<void> {
   const root = document.getElementById('app')
   if (!root) throw new Error('falta #app')
   const query = new URLSearchParams(location.search)
-  const state = VIEWS[query.get('vista') ?? '']
+  const state = VIEWS[query.get('vista') ?? ''] ?? ROOM_VIEWS[query.get('vista') ?? '']
   if (!state) {
     root.append(...Object.keys(VIEWS).map((name) => {
       const line = document.createElement('p')

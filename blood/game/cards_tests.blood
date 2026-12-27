@@ -1,0 +1,99 @@
+/// Tarjetas, radiación y no construir pegado a una sala.
+namespace amon.game
+
+priv fn wallet(cards: Vec<(u8, u16)>) -> Vec<amon.protocol.InventorySlot> {
+    let v = create_inventory(6)
+    for i in 0..cards.len() { v[i] = amon.protocol.InventorySlot { item: cards[i].0, count: 1, extra: cards[i].1 } }
+    v
+}
+
+test "tarjetas: verde y azul abren 4 puertas, la roja 2, y después no hay tarjeta" {
+    for (level, uses) in [(CardLevel.GREEN, 4u32), (CardLevel.BLUE, 4), (CardLevel.RED, 2)] {
+        let v = wallet([(card_of(level), 0)])
+        for n in 0..uses {
+            assert uses_left(v[0]).to_u32() == uses - n
+            assert spend_card(mut v, level)
+        }
+        assert is_empty(v) && !spend_card(mut v, level)
+    }
+}
+
+test "tarjetas: solo sirve la del color, y se gasta primero la que menos tiene" {
+    let v = wallet([(amon.protocol.ItemId.GREEN_CARD, 4), (amon.protocol.ItemId.BLUE_CARD, 0), (amon.protocol.ItemId.GREEN_CARD, 1)])
+    let before = v.clone()
+    for level in [CardLevel.RED, CardLevel.FUSE, 0, 9, 255] { assert !spend_card(mut v, level) && v == before }
+    assert spend_card(mut v, CardLevel.GREEN) && v[2].item == 0 && v[0].extra == 4
+    // Un número de usos imposible no regala puertas.
+    v[0].extra = 60000
+    assert uses_left(v[0]) == 4 && spend_card(mut v, CardLevel.GREEN) && v[0].extra == 3
+}
+
+test "tarjetas: de a una por casilla, y con sus usos al mudarla" {
+    let v = create_inventory(4)
+    assert add_item(mut v, amon.protocol.ItemId.RED_CARD, 2, 1) == 2 && v[1].extra == 1
+    let box = create_inventory(4)
+    assert transfer(mut v, mut box, 0, 0, 1) && box[0].extra == 1
+}
+
+test "radiación: sube con lo que hay, frena a la mitad con yodo, hace daño recién pasada la dosis segura y baja afuera" {
+    let dose: f64 = 0.0
+    let seconds: u32 = 0
+    while dose_damage(dose) == 0.0 { dose = dose_after(dose, 0.8, false); seconds += 1 }
+    assert seconds == 51
+    assert dose_after(10.0, 2.0, true) == 11.0 && dose_after(99.0, 12.0, false) == DOSE_MAX && dose_after(0.3, 0.0, false) == 0.0
+    assert dose_damage(DOSE_SAFE) == 0.0 && dose_damage(DOSE_MAX) == 6.0
+}
+
+test "cierre: nada hasta el aviso, sube cinco minutos, y después no hay quién aguante" {
+    let warning = ROOM_CYCLE_MS - ROOM_WARNING_MS
+    assert closing_rate(0.0) == 0.0 && closing_rate(warning - 1.0) == 0.0 && closing_rate(warning) == 0.5 && closing_rate(ROOM_CYCLE_MS - 1.0) > 3.9
+    // Con yodo y la vida llena, pasada la hora, se muere en menos de un minuto.
+    let dose: f64 = 0.0
+    let hp: f64 = 100.0
+    let seconds: u32 = 0
+    while hp > 0.0 {
+        dose = dose_after(dose, closing_rate(ROOM_CYCLE_MS), true)
+        hp -= dose_damage(dose)
+        seconds += 1
+    }
+    assert seconds < 60
+}
+
+test "no se construye pegado a una sala, y sí apenas más lejos" {
+    let s = big_yard()
+    for piece in [amon.protocol.PieceKind.CARD_READER, amon.protocol.PieceKind.SECURITY_DOOR, amon.protocol.PieceKind.FUSE_BOX, amon.protocol.PieceKind.PICKUP] {
+        s.w.pieces = [PlacedPiece { id: 900, piece, pos: amon.protocol.Vec3 { y: 1.0 }, yaw: 0.0 }]
+        assert check(mut s, Ask { piece: amon.protocol.PieceKind.FOUNDATION, x: 4.0 }).code == amon.protocol.ActionCode.NOT_AUTHORIZED
+        assert check(mut s, Ask { piece: amon.protocol.PieceKind.FOUNDATION, x: 4.5, z: 4.5 }).code == amon.protocol.ActionCode.OK
+    }
+    // Una caja de chatarra o un reciclador, como siempre: no reservan lugar.
+    s.w.pieces = [PlacedPiece { id: 900, piece: amon.protocol.PieceKind.SCRAP_CRATE, pos: amon.protocol.Vec3 {}, yaw: 0.0 }]
+    assert check(mut s, Ask { piece: amon.protocol.PieceKind.FOUNDATION, x: 4.0 }).code == amon.protocol.ActionCode.OK
+}
+
+test "piezas de sala: del mundo, con vida en cualquier color, y no se rompen ni se pagan" {
+    for piece in 66u8..=74 {
+        assert piece_def(piece).group == .World && piece_price(piece, 1).is_none() && !can_upgrade(piece, 1, 4)
+        for level in 1u8..=4 { assert piece_max_hp(piece, level) == 1000 }
+        for bomb in [amon.protocol.PieceKind.HOMEMADE_BOMB, amon.protocol.PieceKind.EXPLOSIVE_CHARGE] { assert explosion_piece_damage(bomb, piece, 0.0, true) == 0 }
+    }
+    // Lo de siempre, igual: una caja de chatarra existe en un solo nivel.
+    assert piece_max_hp(amon.protocol.PieceKind.SCRAP_CRATE, 1) == 1000 && piece_max_hp(amon.protocol.PieceKind.SCRAP_CRATE, 2) == 0
+}
+
+priv fn shape(piece: u8, state: u8) -> Vec<amon.sim.Collider> {
+    let out: Vec<amon.sim.Collider> = []
+    piece_colliders(PlacedPiece { id: 5, piece, pos: amon.protocol.Vec3 {}, yaw: 0.0, state }, mut out)
+    out
+}
+test "puerta de seguridad: cerrada frena, abierta gira hacia adentro y no frena; lo de pared y lo suelto no frenan" {
+    let closed = shape(amon.protocol.PieceKind.SECURITY_DOOR, 0)
+    assert closed.len() == 1 && !closed[0].passable && (closed[0].x - 0.6).abs() < 1e-9 && closed[0].z.abs() < 1e-9 && closed[0].hx == 0.6
+    let open = shape(amon.protocol.PieceKind.SECURITY_DOOR, amon.protocol.PieceState.OPEN)
+    assert open.len() == 1 && open[0].passable && open[0].x.abs() < 1e-9 && (open[0].z - 0.6).abs() < 1e-9
+    for piece in [amon.protocol.PieceKind.CARD_READER, amon.protocol.PieceKind.FUSE_BOX, amon.protocol.PieceKind.TIMED_SWITCH, amon.protocol.PieceKind.EXIT_BUTTON, amon.protocol.PieceKind.BEACON, amon.protocol.PieceKind.PICKUP] {
+        assert shape(piece, 0).len() == 1 && shape(piece, 0)[0].passable
+    }
+    assert shape(amon.protocol.PieceKind.PICKUP, amon.protocol.PieceState.OPEN).is_empty()
+    for piece in [amon.protocol.PieceKind.MILITARY_CRATE, amon.protocol.PieceKind.ELITE_CRATE] { assert !shape(piece, 0)[0].passable && open_slots(piece) == 0 && container_slots(piece) >= 8 }
+}

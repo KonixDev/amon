@@ -74,8 +74,21 @@ worker.wasm:  amon_worker_init() -> u64 · amon_worker_message(h, data: [u8], bl
 - **`localStorage`:** `amon.map.<servidor>.<semilla>.<tamaño>` = `m x z,…,d x z` (marcas y última muerte, en metros). `amon.options` sin `key.map` es de antes del mapa: al leerlo, rotar deja la G.
 - Recargar y rotar pueden tener la misma tecla: rota con el plano o un colocable en la mano.
 
+**Protocolo 4** (`amon.config`): sube con cada fase de la etapa 3 que cambia mensajes. El TypeScript se quedó en el 2.
+
+## Salas y tarjetas
+Todo esto existe solo en Blood; los números son de `protocol/enums.blood`.
+- **Objetos:** 48 verde, 49 azul, 50 roja (`extra` = usos que le quedan; 0 = nueva), 51 fusible, 52 fusil de asalto, 53 yodo.
+- **Piezas del mundo:** 66 caja militar, 67 élite, 68 lector, 69 puerta (bisagra en `pos`, abre hacia +z), 70 tablero, 71 interruptor, 72 botón de salida, 73 algo suelto, 74 luz de la puerta. `tier` = color: 1 verde, 2 azul, 3 roja (4 = fusible, solo en 73). `state`: `ON` = con corriente o abierta; `OPEN` = abierta, o ya se lo llevaron; `LOCKED` en la luz = alarma.
+- **`UseAction`:** 11 pasar la tarjeta, 12 poner el fusible, 13 accionar, 14 salir; lo suelto se agarra con 9. Rechazos: `LOCKED` sin corriente, `NO_RESOURCES` sin tarjeta o fusible, `INVALID` ya abierta, puesto o llevado, `NOT_AUTHORIZED` el botón desde afuera y construir a menos de 5 m de estas piezas.
+- **Mensajes:** 93 `Radiation { rate: u8 décimas por segundo, dose: u8 0–100, shielded: bool }`, cuando cambia; 94 `PieceTimer { piece_id: u32, left_ms: u32, total_ms: u32 }`, al prenderse, al apagarse (0) y al entrar en el radio.
+- **Datos:** cada `sites/<sitio>.blood` trae `_FIXTURES` (pieza, color, x, y, z, giro, segundos) y `_ROOMS` (caja, giro, radiación por segundo; la primera es la que se cierra). Los escribe Blender. El número de renglón es el de la pieza guardada (`extra.spot` = 1 000 000 + sitio × 32 + renglón): se agrega al final.
+- **Guardado** en `extra` de la pieza: `until` (hasta qué hora del mundo está prendida o abierta), `lootAt` (en la puerta: primer saqueo) y `refillAt`.
+- **Botín:** todas las tablas, en `game/loot.blood`; los números de tarjetas, ciclo y radiación, en `game/cards.blood`.
+- **Luces de un modelo:** el material `go` brilla con `ON` y `stop`, sin; una malla con material `on_…` u `off_…` existe solo en ese estado.
+
 ## Equipo
-- **Protocolo 3.** Cliente → servidor: 25 `TeamInvite` (número de quien se mira, o 0 y el nombre), 26 `TeamAnswer`, 27 `TeamOrder` (salir, sacar, pasar el mando), 28 `TeamChat`, 29 `TeamMark`. Servidor → cliente: 98 `Team` (lista, líder e invitaciones), 99 `TeamPlaces` (dónde están los demás, 5 veces por segundo), 100 `TeamMarks`. Además `ChatKind.TEAM` = 3 y `ActionCode` 40 a 47; del 22 al 39 quedan para otras fases. Los números nuevos que el TypeScript congelado no conoce se anotan en `is_stage3` (`protocol/golden_tests.blood`).
+- Cliente → servidor: 25 `TeamInvite` (número de quien se mira, o 0 y el nombre), 26 `TeamAnswer`, 27 `TeamOrder` (salir, sacar, pasar el mando), 28 `TeamChat`, 29 `TeamMark`. Servidor → cliente: 98 `Team` (lista, líder e invitaciones), 99 `TeamPlaces` (dónde están los demás, 5 veces por segundo), 100 `TeamMarks`. Además `ChatKind.TEAM` = 3 y `ActionCode` 40 a 47; del 22 al 39 quedan para otras fases. Los números nuevos que el TypeScript congelado no conoce se anotan en `is_stage3` (`protocol/golden_tests.blood`).
 - **Quién recibe qué:** 98 a 100 y el chat 3 salen solo de `server/game/players/team.blood`, y solo a los del equipo. A quien no tiene equipo ni invitaciones no le llega ninguno; a quien sale, uno vacío para que borre lo que sabía.
 - **Reglas:** hasta 8, contando a los desconectados. Invita, saca y pasa el mando quien lidera; suelto, cualquiera, y el equipo nace cuando alguien acepta. Una invitación por par, 60 s; un «no» también dura 60 s. Si sale quien lidera, o si se desconecta y no vuelve en 5 minutos, sigue el que entró primero de los conectados. Con uno solo se deshace.
 - **Marcas:** 8 del mapa por equipo (`PLACE`, quedan) y un «mirá ahí» por persona (`LOOK` o `DANGER`, 10 s): el nuevo pisa al anterior.

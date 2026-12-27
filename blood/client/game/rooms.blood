@@ -1,0 +1,132 @@
+/// Las salas cerradas vistas desde acá: relojes de la corriente, radiación, qué suena y qué se avisa. Todo lo que decide es
+/// del servidor; esto solo muestra lo que llegó.
+namespace amon.client
+
+/// Relojes que se guardan: de sobra para lo que entra en el radio, y un servidor hostil no junta más.
+const MAX_CIRCUITS: u64 = 64
+/// Un reloj más largo que esto no es de un tablero.
+const MAX_CIRCUIT_MS: f64 = 3_600_000.0
+/// Metros hasta donde se muestran los relojes: de una punta a la otra de un lugar.
+const CLOCK_RANGE: f64 = 120.0
+/// El tablero que manda en un interruptor está en el mismo lugar.
+const SAME_SITE: f64 = 75.0
+const SIREN_MS: f64 = 1900.0
+const SIREN_RANGE: f64 = 150.0
+/// Más clics por segundo que estos ya es un zumbido.
+const MAX_CLICKS: f64 = 22.0
+
+pub struct Rooms {
+    pub circuits: Vec<amon.ui.Clock> = []
+    /// Luces de puerta con la alarma puesta.
+    alarms: Vec<(u32, amon.protocol.Vec3)> = []
+    siren_at: f64 = 0.0
+    click_at: f64 = 0.0
+}
+
+/// Llegó `PieceTimer`. De una pieza que no se conoce también se guarda: puede venir antes que ella.
+pub fn Rooms.timer(mut r: Rooms, piece_id: u32, left_ms: f64, total_ms: f64, now: f64) {
+    r.circuits.retain { c => c.piece_id != piece_id && c.until > now }
+    if !(left_ms > 0.0) || total_ms > MAX_CIRCUIT_MS || r.circuits.len() >= MAX_CIRCUITS { return }
+    r.circuits.push(amon.ui.Clock { piece_id, piece: 0, until: now + left_ms, total_ms })
+}
+
+/// La alarma de una luz de puerta, por su estado.
+pub fn Rooms.watch(mut r: Rooms, p: amon.protocol.BuildPiece) {
+    if p.piece != amon.protocol.PieceKind.BEACON { return }
+    r.alarms.retain { a => a.0 != p.id }
+    if (p.state & amon.protocol.PieceState.LOCKED) != 0 && r.alarms.len() < MAX_CIRCUITS { r.alarms.push((p.id, p.pos)) }
+}
+
+pub fn Rooms.forget(mut r: Rooms, id: u32) {
+    r.circuits.retain { c => c.piece_id != id }
+    r.alarms.retain { a => a.0 != id }
+}
+
+priv fn flat_away(a: amon.protocol.Vec3, x: f64, z: f64) -> f64 { (a.x - x).hypot(a.z - z) }
+
+/// Los relojes que se muestran: de lo que se ve y está cerca, el que vence antes primero.
+pub fn Rooms.show(mut r: Rooms, w: ClientWorld, x: f64, z: f64, now: f64, mut out: Vec<amon.ui.Clock>) {
+    out.clear()
+    r.circuits.retain { c => c.until > now }
+    for c in r.circuits {
+        let .Some(p) = w.find_piece(c.piece_id) else { continue }
+        if flat_away(p.pos, x, z) > CLOCK_RANGE { continue }
+        out.push(amon.ui.Clock { piece: p.piece, level: p.tier, ..c })
+    }
+    out.sort_by { a, b => if a.until < b.until { Ordering.Less } else if a.until > b.until { Ordering.Greater } else { a.piece_id.cmp(b.piece_id) } }
+    out.truncate(amon.ui.MAX_CLOCKS)
+}
+
+/// ¿Hay corriente para lo que está ahí? Sin tablero cerca, siempre.
+pub fn has_power(w: ClientWorld, at: amon.protocol.Vec3) -> bool {
+    let near: Vec<amon.game.PlacedPiece> = []
+    amon.game.BuildWorld.pieces_near(w, at.x, at.z, SAME_SITE, mut near)
+    let best = SAME_SITE
+    let on = true
+    for p in near {
+        if p.piece != amon.protocol.PieceKind.FUSE_BOX { continue }
+        let away = flat_away(p.pos, at.x, at.z)
+        if away >= best { continue }
+        best = away
+        on = (p.state & amon.protocol.PieceState.ON) != 0
+    }
+    on
+}
+
+/// ¿Ahí no se construye por estar pegado a una sala? Misma medida que la regla del juego.
+pub fn is_near_room(w: ClientWorld, x: f64, z: f64) -> bool {
+    let near: Vec<amon.game.PlacedPiece> = []
+    let reach = amon.game.ROOM_KEEP_CLEAR + amon.game.PIECE_REACH
+    amon.game.BuildWorld.pieces_near(w, x, z, reach, mut near)
+    for p in near { if amon.game.keeps_clear(p.piece) && flat_away(p.pos, x, z) <= reach { return true } }
+    false
+}
+
+/// Lo que suena cuando cambia una pieza de una sala.
+pub fn change_sound(before: amon.protocol.BuildPiece, after: amon.protocol.BuildPiece) -> Option<u8> {
+    let turned = before.state ^ after.state
+    let on = (after.state & amon.protocol.PieceState.ON) != 0
+    match after.piece {
+        amon.protocol.PieceKind.SECURITY_DOOR => {
+            if (turned & amon.protocol.PieceState.OPEN) == 0 { return .None }
+            .Some(if (after.state & amon.protocol.PieceState.OPEN) != 0 { Sound.STEEL_OPEN } else { Sound.STEEL_CLOSE })
+        }
+        amon.protocol.PieceKind.FUSE_BOX => if (turned & amon.protocol.PieceState.ON) == 0 { .None } else { .Some(if on { Sound.FUSE } else { Sound.LEVER }) }
+        amon.protocol.PieceKind.TIMED_SWITCH => if (turned & amon.protocol.PieceState.ON) == 0 { .None } else { .Some(Sound.LEVER) }
+        amon.protocol.PieceKind.CARD_READER => if (turned & amon.protocol.PieceState.ON) == 0 { .None } else { .Some(if on { Sound.BEEP } else { Sound.READER_NO }) }
+        _ => .None
+    }
+}
+
+/// Lo que suena con la respuesta a una acción de una sala; nada = no era una.
+pub fn answer_sound(use_action: u8, ok: bool) -> Option<u8> {
+    if use_action < amon.protocol.UseAction.SWIPE_CARD || use_action > amon.protocol.UseAction.EXIT_ROOM { return .None }
+    if !ok { return .Some(Sound.READER_NO) }
+    if use_action == amon.protocol.UseAction.SWIPE_CARD || use_action == amon.protocol.UseAction.EXIT_ROOM { .Some(Sound.READER_OK) } else { .None }
+}
+
+/// Sirena de la alarma más cercana y clics del contador. Una vez por cuadro.
+pub fn Rooms.hear(mut r: Rooms, mut s: Sounds, mut dice: amon.game.Random, rate: f64, at: amon.protocol.Vec3, now: f64) {
+    if !r.alarms.is_empty() && now >= r.siren_at {
+        let best: Option<amon.protocol.Vec3> = .None
+        let nearest = SIREN_RANGE
+        for a in r.alarms {
+            let away = flat_away(a.1, at.x, at.z)
+            if away < nearest {
+                nearest = away
+                best = .Some(a.1)
+            }
+        }
+        if best.is_some() { s.play(Sound.SIREN, best, 1.0) }
+        r.siren_at = now + SIREN_MS
+    }
+    if rate <= 0.0 {
+        r.click_at = 0.0
+        return
+    }
+    if now < r.click_at { return }
+    if r.click_at > 0.0 { s.play(Sound.GEIGER, .None, 0.7 + dice.next() * 0.5) }
+    // Al azar, como un contador de verdad: el promedio sube con la radiación.
+    let clicks = std.f64.min(2.0 + rate * 5.0, MAX_CLICKS)
+    r.click_at = now + std.f64.max(-std.f64.ln(1.0 - dice.next() * 0.98) / clicks, 0.02) * 1000.0
+}

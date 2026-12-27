@@ -28,7 +28,14 @@ export const RENDERED_ICONS = [
   'hammer', 'metal_hatchet', 'metal_pickaxe', 'torch', 'spear', 'machete', 'crossbow', 'pipe_pistol', 'shotgun', 'smg', 'rifle',
   'small_box', 'large_box', 'sleeping_bag', 'tool_cupboard', 'code_lock', 'campfire', 'furnace',
   'workbench_1', 'workbench_2', 'workbench_3', 'lantern', 'homemade_bomb', 'explosive_charge',
+  'green_card', 'blue_card', 'red_card', 'fuse', 'assault_rifle', 'iodine',
 ] as const
+
+/** Los íconos que se llaman distinto que su modelo. */
+const ICON_MODEL: Readonly<Record<string, string>> = {
+  rifle: 'bolt_rifle', green_card: 'pickup_green', blue_card: 'pickup_blue', red_card: 'pickup_red', fuse: 'pickup_fuse',
+}
+export const iconModel = (name: string): string => ICON_MODEL[name] ?? name
 
 const CELL = { width: 400, height: 300, margin: 6 }
 
@@ -156,12 +163,16 @@ export async function drawWithPage(names: readonly string[], each: (name: string
   }
 }
 
-async function fromModels(): Promise<void> {
-  await buildIconModels()
-  await drawWithPage(RENDERED_ICONS, async (name, png) => {
+/** Dibuja solo esos, con los modelos que ya están en `assets/`. */
+export const drawIcons = (names: readonly (typeof RENDERED_ICONS)[number][]): Promise<void> =>
+  drawWithPage(names, async (name, png) => {
     const { data, info } = await sharp(png).ensureAlpha().raw().toBuffer({ resolveWithObject: true })
     await save(name, data, info.width, info.height)
   })
+
+async function fromModels(): Promise<void> {
+  await buildIconModels()
+  await drawIcons(RENDERED_ICONS)
 }
 
 export async function buildIcons(): Promise<void> {

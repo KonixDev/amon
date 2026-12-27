@@ -4,7 +4,11 @@ namespace amon.ui
 
 /// Lo que dice el botón.
 @derive(Copy, Eq)
-pub enum UseLabel { Open, OpenDoor, CloseDoor, TurnOn, TurnOff, Craft, AddLock }
+pub enum UseLabel { Open, OpenDoor, CloseDoor, TurnOn, TurnOff, Craft, AddLock, SwipeCard, InsertFuse, PullSwitch, ExitRoom, TakeLoose }
+
+/// Lo que falta para que la E sirva: se dice antes de apretar. Igual se puede probar, y contesta el servidor.
+@derive(Copy, Eq)
+pub enum Missing { Power, Card, Fuse, Closed, Running }
 
 @derive(Copy, Eq)
 pub struct Target {
@@ -16,6 +20,9 @@ pub struct Target {
     pub pick_up: bool = false
     /// Tiene cerradura: manteniendo la E abre sus opciones.
     pub lock_menu: bool = false
+    /// Color de lo de una sala cerrada (`amon.game.CardLevel`); 0 en lo demás.
+    pub level: u8 = 0
+    pub missing: Option<Missing> = .None
 }
 /// Cuánto hay que mantener la E para levantar.
 pub const PICK_UP_MS: f64 = 700.0
@@ -28,6 +35,11 @@ pub fn UseLabel.action(label: UseLabel) -> Option<u8> {
         .Open => .Some(amon.protocol.UseAction.OPEN)
         .AddLock => .Some(amon.protocol.UseAction.ADD_LOCK)
         .Craft => .None
+        .SwipeCard => .Some(amon.protocol.UseAction.SWIPE_CARD)
+        .InsertFuse => .Some(amon.protocol.UseAction.INSERT_FUSE)
+        .PullSwitch => .Some(amon.protocol.UseAction.PULL_SWITCH)
+        .ExitRoom => .Some(amon.protocol.UseAction.EXIT_ROOM)
+        .TakeLoose => .Some(amon.protocol.UseAction.PICK_UP)
         _ => .Some(amon.protocol.UseAction.TOGGLE)
     }
 }
@@ -40,7 +52,7 @@ priv fn is_container(piece: u8) -> bool {
         amon.protocol.PieceKind.CAMPFIRE => true
         amon.protocol.PieceKind.FURNACE => true
         amon.protocol.PieceKind.RECYCLER => true
-        amon.protocol.PieceKind.SCRAP_CRATE => true
+        amon.protocol.PieceKind.SCRAP_CRATE | amon.protocol.PieceKind.MILITARY_CRATE | amon.protocol.PieceKind.ELITE_CRATE => true
         _ => false
     }
 }
@@ -67,8 +79,43 @@ priv fn label_of(piece: u8, state: u8, held: u8) -> Option<UseLabel> {
     if amon.game.workbench_level_of(piece) > 0 { .Some(.Craft) } else { .None }
 }
 
-/// `held` = lo que se tiene en la mano.
-pub fn target_of(piece: amon.protocol.BuildPiece, held: u8) -> Option<Target> {
+/// Lo de una sala cerrada: qué hace la E y qué falta. `powered` = hay corriente en ese lugar.
+priv fn room_target(piece: amon.protocol.BuildPiece, inventory: Vec<amon.protocol.InventorySlot>, powered: bool) -> Option<Target> {
+    let t = Target { id: piece.id, piece: piece.piece, level: piece.tier }
+    let on = piece.state & amon.protocol.PieceState.ON != 0
+    let open = piece.state & amon.protocol.PieceState.OPEN != 0
+    match piece.piece {
+        amon.protocol.PieceKind.CARD_READER => {
+            t.tap = .Some(.SwipeCard)
+            if !on { t.missing = .Some(.Power) } else if amon.game.count_item(inventory, amon.game.card_of(piece.tier)) == 0 { t.missing = .Some(.Card) }
+        }
+        amon.protocol.PieceKind.FUSE_BOX => {
+            if on { t.missing = .Some(.Running) } else {
+                t.tap = .Some(.InsertFuse)
+                if amon.game.count_item(inventory, amon.protocol.ItemId.FUSE) == 0 { t.missing = .Some(.Fuse) }
+            }
+        }
+        amon.protocol.PieceKind.TIMED_SWITCH => {
+            t.tap = .Some(.PullSwitch)
+            if !powered { t.missing = .Some(.Power) }
+        }
+        amon.protocol.PieceKind.EXIT_BUTTON => { t.tap = .Some(.ExitRoom) }
+        amon.protocol.PieceKind.PICKUP => {
+            if open { return .None }
+            t.tap = .Some(.TakeLoose)
+        }
+        amon.protocol.PieceKind.SECURITY_DOOR => {
+            if open { return .None }
+            t.missing = .Some(.Closed)
+        }
+        _ => { return .None }
+    }
+    .Some(t)
+}
+
+/// `held` = lo que se tiene en la mano; `powered` = `false` si el tablero de ese lugar está sin fusible.
+pub fn target_of(piece: amon.protocol.BuildPiece, held: u8, inventory: Vec<amon.protocol.InventorySlot>, powered: bool) -> Option<Target> {
+    if amon.game.keeps_clear(piece.piece) { return room_target(piece, inventory, powered) }
     let tap = label_of(piece.piece, piece.state, held)
     let lock_menu = is_lockable(piece.piece) && piece.state & amon.protocol.PieceState.HAS_LOCK != 0
     let pick_up = !lock_menu && amon.game.piece_def(piece.piece).group == amon.game.PieceGroup.Placeable

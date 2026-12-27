@@ -1,0 +1,90 @@
+/// En qué se aparta Blood a propósito del códec de TypeScript, que quedó congelado en la etapa 2: objetos, piezas, acciones
+/// y mensajes de las tarjetas. TypeScript rechaza todo lo que lleve uno de estos números; los casos que lo dicen se cuentan
+/// aparte (y se cuentan justo), y lo que vale acá está en las pruebas de este archivo. Lo demás sigue igual, byte a byte.
+namespace amon.protocol
+
+priv const FROZEN_ITEM: u8 = 47
+priv const FROZEN_PIECE: u8 = 65
+priv const FROZEN_ACTION: u8 = 10
+
+priv fn new_item(item: u8) -> bool { item > FROZEN_ITEM && ItemId.known(item) }
+priv fn new_piece(piece: u8) -> bool { piece > FROZEN_PIECE && PieceKind.known(piece) }
+
+/// ¿Lleva algún número que solo existe en Blood?
+priv fn is_new_client(m: ClientMessage) -> bool {
+    match m {
+        .Build { piece, .. } => new_piece(piece)
+        .Craft { item, .. } => new_item(item)
+        .Learn { item } => new_item(item)
+        .Use { action, .. } => action > FROZEN_ACTION && UseAction.known(action)
+        _ => false
+    }
+}
+priv fn is_new_server(m: ServerMessage) -> bool {
+    match m {
+        .Radiation { .. } | .PieceTimer { .. } => true
+        .Snapshot { players, .. } => players.any({ p => new_item(p.item) })
+        .EntityEnter { item, .. } | .ShotFx { item, .. } | .Death { item, .. } | .KillFeed { item, .. } | .Gathered { item, .. } => new_item(item)
+        .BuildAdd { pieces } => pieces.any({ p => new_piece(p.piece) })
+        .Inventory { slots, .. } => slots.any({ s => new_item(s.item) })
+        .Container { piece, slots, .. } => new_piece(piece) || slots.any({ s => new_item(s.item) })
+        .CraftQueue { jobs } => jobs.any({ j => new_item(j.item) })
+        .Blueprints { items } => items.any({ i => new_item(i) })
+        _ => false
+    }
+}
+
+test "tarjetas: los números nuevos van después de los de TypeScript y sin huecos propios" {
+    for v in 48u8..=53 { assert ItemId.known(v) }
+    for v in 66u8..=74 { assert PieceKind.known(v) }
+    for v in 11u8..=14 { assert UseAction.known(v) }
+    assert !ItemId.known(54) && !PieceKind.known(75) && !PieceKind.known(63) && !UseAction.known(15) && !UseAction.known(0)
+}
+
+test "tarjetas: usar un lector, un tablero, un interruptor o el botón va y vuelve" {
+    for action in 11u8..=14 {
+        let m: ClientMessage = .Use { piece_id: 4_000_000_000, action, code: "" }
+        let data = client_bytes(m)
+        assert data.len() == 8 && decode_client(data) == .Some(m)
+        for cut in 0..data.len() { assert decode_client(data.view_of()[0..cut]).is_none() }
+        assert decode_client(patched(data, 5, [15])).is_none()
+    }
+}
+
+test "radiación: ida y vuelta, truncada, de más y fuera de rango" {
+    for (rate, dose, shielded) in [(0u8, 0u8, false), (5, 40, true), (255, 100, false)] {
+        let m: ServerMessage = .Radiation { rate, dose, shielded }
+        let data = server_bytes(m)
+        assert data == [93, rate, dose, if shielded { 1 } else { 0 }] && decode_server(data) == .Some(m)
+    }
+    for bad in [[93u8, 5, 101, 0], [93, 5, 255, 0], [93, 5, 40, 2]] { assert decode_server(bad).is_none() }
+    let whole: Vec<u8> = [93, 5, 40, 1]
+    for cut in 0u64..4 { assert decode_server(whole.view_of()[0..cut]).is_none() }
+    assert decode_server([93, 5, 40, 1, 0]).is_none()
+    assert refuses_server(.Radiation { rate: 0, dose: 101, shielded: false })
+}
+
+test "cuenta de una pieza: ida y vuelta, truncada, de más y con más tiempo del que dura" {
+    for (left_ms, total_ms) in [(0u32, 0u32), (0, 200000), (199999, 200000), (4294967295, 4294967295)] {
+        let m: ServerMessage = .PieceTimer { piece_id: 77, left_ms, total_ms }
+        let data = server_bytes(m)
+        assert data.len() == 13 && decode_server(data) == .Some(m)
+        for cut in 0..data.len() { assert decode_server(data.view_of()[0..cut]).is_none() }
+        data.push(0)
+        assert decode_server(data).is_none()
+    }
+    assert refuses_server(.PieceTimer { piece_id: 1, left_ms: 2, total_ms: 1 })
+    assert decode_server([94, 1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0]).is_none()
+}
+
+test "tarjetas: piezas, cajas e inventario con lo nuevo van y vuelven" {
+    let pieces: Vec<BuildPiece> = []
+    for piece in 66u8..=74 { pieces.push(BuildPiece { piece, tier: piece % 4 + 1, state: PieceState.OPEN | PieceState.ON | PieceState.LOCKED, ..PIECE }) }
+    let added = server_bytes(.BuildAdd { pieces })
+    assert decode_server(added) is .Some(back) && server_bytes(back) == added
+    let slots: Vec<InventorySlot> = [InventorySlot { item, count: 1, extra: 4 } for item in 48u8..=53]
+    let crate: ServerMessage = .Container { piece_id: 9, piece: PieceKind.ELITE_CRATE, on: false, slots }
+    assert decode_server(server_bytes(crate)) == .Some(crate)
+    let found: ServerMessage = .Gathered { item: ItemId.RED_CARD, count: 1 }
+    assert decode_server(server_bytes(found)) == .Some(found)
+}

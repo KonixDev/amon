@@ -28,6 +28,7 @@ El de `client/src/game/state.ts`, campo por campo, más lo que las vistas le ped
 | `piece` | pieza elegida en el plano |
 | `yaw` | hacia dónde se mira: gira la brújula |
 | `at` | dónde está parado; al morir la interfaz guarda ese lugar para medir a las bolsas |
+| `radiation`, `clocks` | último `Radiation`, y los `PieceTimer` de las salas cerradas que están cerca (`client/game/rooms.blood`) |
 | `map` | tamaño del mundo, lugares y, con el mapa abierto, las láminas listas (`client/map.blood`) |
 | `team`, `chat_team`, `can_invite` | el equipo, si el chat abierto es solo para él y si se está mirando a alguien a quien invitar (`client/game/team.blood`) |
 
