@@ -217,6 +217,35 @@ pub fn render_sound(sound: u8, mut random: amon.game.Random) -> Vec<f32> {
     out
 }
 
+/// Lo que dicen los guardias: un archivo con las tomas de cada voz, en este orden (`tools/assets/voices/guards.py`).
+const VOICE_FILE: str = "audio/guards.mp3"
+const VOICE_STEP: f64 = 2.2
+/// Cuántas frases tiene cada `GuardCall`, desde 1.
+const VOICE_LINES: [u8; 11] = [3, 2, 2, 2, 2, 2, 2, 2, 2, 4, 2]
+const VOICE_TAKES: u8 = 25
+pub const VOICE_CASTS: u8 = 2
+pub const VOICE_COUNT: u8 = 50
+/// Las voces van después de los sonidos hechos por código.
+pub const Sound.VOICE: u8 = 42
+/// Ninguna frase dura más que esto.
+pub const VOICE_MS: f64 = 1900.0
+/// Metros hasta donde se escucha, y hasta donde llega entera.
+pub const VOICE_REACH: f64 = 60.0
+const VOICE_NEAR: f64 = 7.0
+const VOICE_GAIN: f64 = 0.95
+
+/// El sonido de una orden dicha por un guardia: cada uno tiene su voz, y `turn` elige la frase. Nada si la orden no existe.
+pub fn voice_sound(call: u8, id: u32, turn: u32) -> Option<u8> {
+    if !amon.protocol.GuardCall.known(call) { return .None }
+    let first: u8 = 0
+    for k in 1..call { first += VOICE_LINES[k - 1] }
+    let line = (turn % VOICE_LINES[call - 1].to_u32()).to_u8()
+    .Some(Sound.VOICE + (id % VOICE_CASTS.to_u32()).to_u8() * VOICE_TAKES + first + line)
+}
+
+/// Qué tan grave o aguda habla cada uno: cinco tonos para cada voz.
+pub fn voice_pitch(id: u32) -> f64 { 0.90 + (id / VOICE_CASTS.to_u32() * 2 % 5).to_f64() * 0.045 }
+
 /// Un sonido por salir. `at` respecto de la cabeza, en sus ejes (-z = adelante).
 @derive(Copy, Eq)
 pub struct SoundPlay { pub sound: u8, pub volume: f64, pub rate: f64, pub at: amon.protocol.Vec3 }
@@ -248,36 +277,45 @@ pub fn Sounds.listen(mut s: Sounds, x: f64, y: f64, z: f64, yaw: f64) {
     s.yaw = yaw
 }
 
+pub fn Sounds.within_earshot(s: Sounds, at: amon.protocol.Vec3, reach: f64) -> bool { (at.x - s.ear.x).hypot(at.y - s.ear.y).hypot(at.z - s.ear.z) <= reach }
+
 /// Sin lugar = en la cabeza de uno.
 pub fn Sounds.play(mut s: Sounds, sound: u8, at: Option<amon.protocol.Vec3>, volume: f64) {
+    let r = sound_recipe(sound)
+    s.send(sound, r.gain * volume, r.near, r.reach, 0.92 + s.random.next() * 0.16, at)
+}
+
+/// Una frase de un guardia, en su lugar.
+pub fn Sounds.speak(mut s: Sounds, sound: u8, id: u32, at: amon.protocol.Vec3) { s.send(sound, VOICE_GAIN, VOICE_NEAR, VOICE_REACH, voice_pitch(id), .Some(at)) }
+
+priv fn Sounds.send(mut s: Sounds, sound: u8, loud: f64, near: f64, reach: f64, rate: f64, at: Option<amon.protocol.Vec3>) {
     // Nadie escucha treinta y tantas cosas juntas: el puente tampoco las pasa.
     if s.queue.len() >= 32 { return }
-    let r = sound_recipe(sound)
     let side = amon.protocol.Vec3 {}
-    let loud = r.gain * volume
+    let volume = loud
     if at is .Some(p) {
         let dx = p.x - s.ear.x
         let dy = p.y - s.ear.y
         let dz = p.z - s.ear.z
         let distance = (dx * dx + dy * dy + dz * dz).sqrt()
-        if !(distance <= r.reach) { return }
+        if !(distance <= reach) { return }
         if distance > 0.5 {
-            loud *= r.near / (r.near + 1.1 * (std.f64.max(distance, r.near) - r.near))
+            volume *= near / (near + 1.1 * (std.f64.max(distance, near) - near))
             let (sin, cos) = s.yaw.sin_cos()
             side = amon.protocol.Vec3 { x: dx * cos - dz * sin, y: dy, z: dx * sin + dz * cos }
         }
     }
-    let play = SoundPlay { sound, volume: loud, rate: 0.92 + s.random.next() * 0.16, at: side }
+    let play = SoundPlay { sound, volume, rate, at: side }
     s.queue.push(play)
     if s.echo < 0.05 { return }
     for (wait, volume, rate) in ECHOES {
         if s.later.len() >= 48 { return }
         // El rebote viene de todos lados: pierde el rumbo.
-        s.later.push((wait * (0.8 + s.echo * 0.5), SoundPlay { sound, volume: loud * volume * s.echo, rate: play.rate * rate, at: amon.protocol.Vec3 { x: side.x * -0.4, y: side.y * 0.5, z: side.z * -0.4 } }))
+        s.later.push((wait * (0.8 + s.echo * 0.5), SoundPlay { sound, volume: play.volume * volume * s.echo, rate: play.rate * rate, at: amon.protocol.Vec3 { x: side.x * -0.4, y: side.y * 0.5, z: side.z * -0.4 } }))
     }
 }
 
-/// Arma los búferes; `ids` queda con el número de cada uno en el puente.
+/// Arma los búferes y pide las voces; `ids` queda con el número de cada uno en el puente.
 pub fn prepare_sounds(mut ids: Vec<u32>) needs { amon.web.Host } {
     if !ids.is_empty() { return }
     let random = amon.game.Random { state: 12_345 }
@@ -285,6 +323,8 @@ pub fn prepare_sounds(mut ids: Vec<u32>) needs { amon.web.Host } {
         let samples = render_sound(sound, mut random)
         ids.push(amon.web.Host.sound_new(samples, samples.len().to_u32(), SOUND_RATE))
     }
+    let first = amon.web.Host.sound_load(VOICE_FILE, VOICE_COUNT.to_u32(), VOICE_STEP)
+    for k in 0..VOICE_COUNT { ids.push(first + k.to_u32()) }
 }
 
 pub fn play_sounds(mut s: Sounds, ids: Vec<u32>) needs { amon.web.Host } {

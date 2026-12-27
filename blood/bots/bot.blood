@@ -14,6 +14,10 @@ priv const SAME_PLACE: f64 = 1e-4
 priv const MARGIN_MS: f64 = 60.0
 priv const RESPAWN_AFTER_MS: f64 = 1500.0
 priv const HEAL_BELOW: u8 = 60
+/// Cómo empieza la respuesta de `/guards`.
+priv const GUARDS_LINE: str = "Guardias: "
+priv const ORDER_EVERY_MS: f64 = 1100.0
+priv const COUNT_GUARDS_MS: f64 = 3000.0
 
 @derive(Copy, Eq)
 pub enum Phase {
@@ -27,7 +31,7 @@ pub enum Phase {
 }
 
 /// Lo que se hace después de moverse, desde la posición nueva.
-@derive(Copy)
+@derive(Copy, Eq)
 pub enum Act {
     None
     /// Golpe hacia un punto.
@@ -36,6 +40,9 @@ pub enum Act {
     Shoot { at: amon.protocol.Vec3, reloads: bool }
     Build { request: amon.game.PlacementRequest }
     Interact { id: u32 }
+    Reload
+    /// Se aplica ese objeto.
+    Heal { item: u8 }
 }
 
 /// Lo que decide un comportamiento para un paso.
@@ -56,6 +63,18 @@ pub struct Bot {
     pub metrics: Metrics = Metrics {}
     pub players: Vec<amon.protocol.PlayerSnapshot> = []
     pub bags: Vec<Bag> = []
+    /// Los guardias que ve: viajan entre los jugadores.
+    pub guards: Vec<u32> = []
+    /// Órdenes de administrador por mandar, de a una por segundo.
+    pub orders: Vec<str> = []
+    /// Cuántos guardias dijo el servidor que hay en pie, y lo más que hubo.
+    pub guards_left: Option<u64> = .None
+    pub guards_most: u64 = 0
+    /// Asaltando: desde cuándo pelea, a quién le tira y si está ocupado.
+    pub raid_from: Option<f64> = .None
+    pub raid_site: str = ""
+    pub target: u32 = 0
+    pub busy: bool = false
     pub state: amon.sim.PlayerState = amon.sim.PlayerState { x: 0.0, y: 0.0, z: 0.0 }
     pub id: u32 = 0
     pub hp: u8 = 100
@@ -87,6 +106,8 @@ pub struct Bot {
     priv next_respawn: f64 = 0.0
     priv next_heal: f64 = 0.0
     priv next_select: f64 = 0.0
+    priv next_order: f64 = 0.0
+    priv next_count: f64 = 0.0
     priv rng: u32
     priv mask: u32
 }
@@ -177,13 +198,23 @@ pub fn Bot.receive(mut b: Bot, mut w: Field, mut k: amon.sim.Scratch, data: [u8]
             if b.entered_at.is_some() { reconcile(mut b, mut w, mut k, me, ack_seq, now) }
         }
         .EntityEnter { id, kind, pos, .. } => {
+            if kind == amon.protocol.EntityKind.GUARD && !b.guards.contains(id) { b.guards.push(id) }
             if kind != amon.protocol.EntityKind.BAG { return false }
             b.metrics.bags_seen += 1
             let at = Point { x: pos.x, z: pos.z }
             for i in 0..b.bags.len() { if b.bags[i].id == id { b.bags[i].at = at; return false } }
             b.bags.push(Bag { id, at })
         }
-        .EntityLeave { id } => b.bags.retain { bag => bag.id != id }
+        .EntityLeave { id } => {
+            b.bags.retain { bag => bag.id != id }
+            b.guards.retain { guard => guard != id }
+        }
+        .ChatMsg { text, kind, .. } => if kind == amon.protocol.ChatKind.SYSTEM && text.starts_with(GUARDS_LINE) {
+            let rest = text[GUARDS_LINE.len()..].clone()
+            let n = std.num.parse_u64(rest[0..rest.find(" ") ?? 0].clone()) ?? 0
+            b.guards_left = .Some(n)
+            if n > b.guards_most { b.guards_most = n }
+        }
         .BuildAdd { pieces } => { for p in pieces { w.add_piece(p) } }
         .BuildRemove { id } => w.remove_piece(id)
         .ResourceState { resources } => { for r in resources { w.set_resource(r.resource_id, r.hp) } }
@@ -268,6 +299,7 @@ priv fn step(mut b: Bot, mut brain: Brain, mut w: Field, mut k: amon.sim.Scratch
         b.next_ping = now + PING_EVERY_MS
         send(mut b, .Ping(now))
     }
+    if is_raid(b.mode) { give_orders(mut b, w, now) }
     let playing = b.predicting && !b.dead
     let intent = if playing { think(mut brain, mut b, mut w, mut k, mates, now) } else { Intent {} }
     let input = amon.sim.PlayerInput { buttons: intent.buttons, yaw: intent.yaw.to_f32().to_f64(), pitch: intent.pitch.to_f32().to_f64() }
@@ -284,11 +316,29 @@ priv fn step(mut b: Bot, mut brain: Brain, mut w: Field, mut k: amon.sim.Scratch
             .Shoot { at, reloads } => if b.held().extra > 0 { fire_at(mut b, at, now) } else if reloads { reload(mut b, now) }
             .Build(r) => send(mut b, .Build { piece: r.piece, target_id: r.target_id, socket: r.socket, pos: r.pos, yaw: r.yaw })
             .Interact(id) => send(mut b, .Interact(id))
+            .Reload => reload(mut b, now)
+            .Heal(item) => if slot_with(b, item, amon.protocol.INVENTORY_SLOTS.to_u8()) is .Some(slot) { send(mut b, .UseItem(slot)) }
         }
-        heal(mut b, now)
-    } else if b.dead && now >= b.next_respawn {
+        // El que asalta elige cuándo curarse.
+        if !is_raid(b.mode) { heal(mut b, now) }
+    } else if b.dead && !is_raid(b.mode) && now >= b.next_respawn {
         b.next_respawn = now + 1000.0
         send(mut b, .Respawn)
+    }
+}
+
+/// Lo que pide por el chat; el primero pregunta además cuántos guardias quedan, también muerto.
+priv fn give_orders(mut b: Bot, w: Field, now: f64) {
+    if now < b.next_order { return }
+    if !b.orders.is_empty() {
+        b.next_order = now + ORDER_EVERY_MS
+        let text = b.orders[0].clone()
+        b.orders.drop_front(1)
+        send(mut b, .Chat { text })
+    } else if w.me == 0 && b.raid_from.is_some() && now >= b.next_count {
+        b.next_count = now + COUNT_GUARDS_MS
+        b.next_order = now + ORDER_EVERY_MS
+        send(mut b, .Chat { text: "/guards ${b.raid_site}" })
     }
 }
 

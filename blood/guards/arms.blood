@@ -1,0 +1,136 @@
+/// El arma: ráfagas, recarga y una puntería de persona.
+namespace amon.guards
+
+/// Error de puntería en radianes: al levantar el arma, y el que queda después de afirmarse.
+priv const FIRST_ERROR: f64 = 0.062
+priv const STEADY_BEST: f64 = 0.0085
+priv const STEADY_WORST: f64 = 0.02
+/// Segundos en que el error baja a un tercio.
+priv const SETTLE: f64 = 1.15
+/// Radianes que puede faltarle a la mirada para apretar el gatillo.
+priv const ON_TARGET: f64 = 0.10
+/// Metros que tienen que quedar libres alrededor de un compañero en la línea de tiro.
+priv const MATE_ROOM: f64 = 0.75
+
+/// Cómo usa cada arma: hasta dónde tira, a qué distancia le conviene pelear, tiros por ráfaga y pausas en ms.
+@derive(Copy)
+pub struct Drill { pub reach: f64, pub ideal: f64, pub burst: u32, pub gap: f64, pub pause: f64 }
+
+pub fn drill_of(weapon: u8) -> Drill {
+    match weapon {
+        amon.protocol.ItemId.SMG => Drill { reach: 58.0, ideal: 20.0, burst: 4, gap: 112.0, pause: 620.0 }
+        amon.protocol.ItemId.SHOTGUN => Drill { reach: 24.0, ideal: 9.0, burst: 1, gap: 900.0, pause: 500.0 }
+        amon.protocol.ItemId.BOLT_RIFLE => Drill { reach: 165.0, ideal: 50.0, burst: 1, gap: 1650.0, pause: 500.0 }
+        _ => Drill { reach: 45.0, ideal: 17.0, burst: 2, gap: 300.0, pause: 700.0 }
+    }
+}
+
+/// De 0 a 1 en campana, con signo: la suma de tres tiradas.
+priv fn wobble(mut r: amon.game.Random) -> f64 { (r.next() + r.next() + r.next() - 1.5) * 1.35 }
+
+/// Radianes de error ahora: baja con el tiempo de verlo; sube con la distancia, con lo que se mueven los dos y con los golpes.
+pub fn aim_error(g: Guard, c: Contact, now: f64) -> f64 {
+    let seen = if c.visible { ((now - c.since) / 1000.0).max(0.0) } else { 0.0 }
+    let steady = STEADY_WORST + (STEADY_BEST - STEADY_WORST) * g.skill
+    let error = steady + FIRST_ERROR * (1.15 - 0.3 * g.skill) * (-seen / SETTLE).exp()
+    let away = (c.x - g.state.x).hypot(c.z - g.state.z)
+    error *= 1.0 + away / 90.0
+    // Lo que cuenta es cuánto cruza la mira, no cuánto corre.
+    let across = if away > 0.5 { ((c.x - g.state.x) * c.vz - (c.z - g.state.z) * c.vx).abs() / away } else { 0.0 }
+    error *= 1.0 + across * 0.22
+    if g.state.vx.hypot(g.state.vz) > 0.8 { error *= 1.7 }
+    let since_hurt = (now - g.hurt_at) / 1000.0
+    if since_hurt < 1.6 { error += 0.05 * (1.0 - since_hurt / 1.6) }
+    if now - g.rattled_at < 900.0 { error *= 1.35 }
+    if g.state.crouching { error *= 0.85 }
+    // Con mira se tira despacio y mejor.
+    if g.weapon == amon.protocol.ItemId.BOLT_RIFLE { error *= 0.5 }
+    error
+}
+
+priv fn start_reload(mut p: Post, i: u64, now: f64, mut out: Vec<Order>) {
+    let .Some(def) = amon.game.ranged_of(p.guards[i].weapon) else { return }
+    if p.guards[i].reload_until > now || p.guards[i].loaded >= def.magazine { return }
+    p.guards[i].reload_until = now + def.reload_ms * (1.25 - 0.25 * p.guards[i].skill)
+    p.guards[i].burst = 0
+    if someone_near(p, i, VOICE) { speak(mut p, i, amon.protocol.GuardCall.RELOAD, now, mut out) }
+}
+
+/// Termina la recarga que venció.
+priv fn tend_weapon(mut g: Guard, now: f64) {
+    if g.reload_until > 0.0 && now >= g.reload_until {
+        g.reload_until = 0.0
+        if amon.game.ranged_of(g.weapon) is .Some(def) { g.loaded = def.magazine }
+    }
+    g.reloading = g.reload_until > now
+}
+
+/// ¿Hay un compañero en la línea, o tan cerca que no se tiraría?
+priv fn mate_in_line(p: Post, i: u64, x: f64, y: f64, z: f64) -> bool {
+    let e = p.guards[i].eye()
+    let dx = x - e.x
+    let dy = y - e.y
+    let dz = z - e.z
+    let long = dx.hypot(dy).hypot(dz).max(0.1)
+    for m in 0..p.guards.len() {
+        if m == i || !p.guards[m].alive() { continue }
+        let s = p.guards[m].state
+        let ox = s.x - e.x
+        let oy = s.y + 0.95 - e.y
+        let oz = s.z - e.z
+        let along = (ox * dx + oy * dy + oz * dz) / long
+        // El que está pasando el blanco también cuenta: las balas siguen.
+        if along < 0.2 || along > long + 8.0 { continue }
+        let side = (ox - dx * along / long).hypot(oz - dz * along / long)
+        let over = (oy - dy * along / long).abs()
+        if side < MATE_ROOM + along * 0.02 && over < 1.35 { return true }
+    }
+    false
+}
+
+/// Tira hacia el contacto si está encarado, tiene balas y no hay un compañero en el medio. `press` = tira a donde lo vio
+/// por última vez para que no asome. Devuelve si no pudo por un compañero.
+priv fn shoot_at<W: amon.sim.CollisionWorld>(mut p: Post, i: u64, mut w: W, mut k: amon.sim.Scratch, c: Contact, now: f64, press: bool, mut out: Vec<Order>) -> bool {
+    let drill = drill_of(p.guards[i].weapon)
+    let .Some(def) = amon.game.ranged_of(p.guards[i].weapon) else { return false }
+    let e = p.guards[i].eye()
+    let away = (c.x - e.x).hypot(c.z - e.z)
+    let flight = away / def.speed
+    let lead = flight * (0.4 + 0.6 * p.guards[i].skill)
+    let x = c.x + c.vx * lead
+    let z = c.z + c.vz * lead
+    let y = c.y + (if c.crouching { 0.62 } else { 1.08 }) + 0.5 * def.projectile.gravity * flight * flight
+    look_at(mut p.guards[i], x, y, z)
+    p.guards[i].aiming = true
+    if p.guards[i].reload_until > now || p.guards[i].heal_until > now || now < p.guards[i].ready_at || away > drill.reach * 1.15 { return false }
+    if p.guards[i].loaded == 0 {
+        start_reload(mut p, i, now, mut out)
+        return false
+    }
+    if turn_between(p.guards[i].yaw, p.guards[i].look_yaw).abs() > ON_TARGET || (p.guards[i].pitch - p.guards[i].look_pitch).abs() > ON_TARGET { return false }
+    let error = aim_error(p.guards[i], c, now)
+    if p.guards[i].burst == 0 {
+        if mate_in_line(p, i, x, y, z) { return true }
+        // Antes de gastar una ráfaga: ¿llega, o le pega a la pared de adelante?
+        let hit = amon.sim.RayHit {}
+        let ray = amon.sim.ray_between(e.x, e.y, e.z, x, y, z)
+        if amon.sim.raycast_world(mut w, ray, mut hit, mut k) && hit.distance < ray.max - (if press { 3.5 } else { 0.7 }) { return false }
+        let more = if press { 2 } else if away < 12.0 { 2 } else { 0 }
+        p.guards[i].burst = drill.burst + (if drill.burst > 1 { (p.random.next() * 3.0).floor().to_u32() + more } else { 0 })
+        p.guards[i].bias_yaw = wobble(mut p.random) * error * 0.8
+        p.guards[i].bias_pitch = wobble(mut p.random) * error * 0.6
+    } else if mate_in_line(p, i, x, y, z) {
+        p.guards[i].burst = 0
+        p.guards[i].ready_at = now + 250.0
+        return true
+    }
+    p.guards[i].loaded -= 1
+    p.guards[i].burst -= 1
+    p.guards[i].ready_at = now + (if p.guards[i].burst > 0 { drill.gap * (0.95 + 0.3 * p.random.next()) } else { drill.gap + drill.pause * (0.6 + 0.8 * p.random.next()) })
+    let yaw = yaw_toward(e.x, e.z, x, z) + p.guards[i].bias_yaw + wobble(mut p.random) * error * 0.6
+    let pitch = std.f64.atan2(y - e.y, away.max(0.3)) + p.guards[i].bias_pitch + wobble(mut p.random) * error * 0.5
+    let (up, flat) = pitch.sin_cos()
+    let (sin, cos) = yaw.sin_cos()
+    out.push(.Shoot { guard: i, item: p.guards[i].weapon, origin: e, dir: amon.protocol.Vec3 { x: -sin * flat, y: up, z: -cos * flat } })
+    false
+}

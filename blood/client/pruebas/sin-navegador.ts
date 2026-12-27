@@ -98,6 +98,10 @@ class Player {
         socket?.close()
       },
       web_sound_new: (_pointer: number, count: number) => (count > 0 ? ++this.sounds : 0),
+      web_sound_load: (_pointer: number, _size: number, count: number) => {
+        this.sounds += count
+        return this.sounds - count + 1
+      },
       web_sound_volume: () => {},
       web_gpu_name: () => 0,
       web_dom_apply: () => { this.drawn++ },

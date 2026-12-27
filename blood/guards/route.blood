@@ -1,0 +1,130 @@
+/// Caminos sobre el mapa de pasos: A* que se corta y sigue en el próximo paso del servidor. Uno por puesto, de a un pedido.
+namespace amon.guards
+
+/// Lo que se le suma a un metro pegado a una pared.
+priv const TIGHT_COST: f64 = 0.35
+/// Un poco apurado: mira muchos menos nodos y el camino casi no cambia.
+priv const HASTE: f64 = 1.15
+
+/// Un lugar que conviene no pisar: cerca del que tira, o donde ya hay alguien.
+@derive(Copy)
+pub struct Shy { pub x: f64, pub z: f64, pub radius: f64, pub weight: f64 }
+
+@derive(Copy)
+priv struct Open { rank: f32, node: u32 }
+
+pub struct Router {
+    /// Costo hasta cada nodo, y de cuál se vino; valen si `mark` es el de este pedido.
+    cost: Vec<f32> = []
+    back: Vec<u32> = []
+    mark: Vec<u32> = []
+    turn: u32 = 0
+    heap: Vec<Open> = []
+    /// 0 = libre; si no, para quién es (lugar en la dotación, más 1).
+    pub owner: u64 = 0
+    pub goal: u32 = NO_NODE
+    pub shy: Vec<Shy> = []
+}
+
+pub enum Search { Working, Lost, Found }
+
+pub fn Router.reset(mut r: Router, nodes: u64) {
+    r.cost = Vec.filled(nodes, 0.0)
+    r.back = Vec.filled(nodes, NO_NODE)
+    r.mark = Vec.filled(nodes, 0)
+    r.turn = 0
+    r.owner = 0
+}
+
+priv fn swap(mut heap: Vec<Open>, a: u64, b: u64) {
+    let x = heap[a]
+    heap[a] = heap[b]
+    heap[b] = x
+}
+priv fn push_open(mut heap: Vec<Open>, one: Open) {
+    heap.push(one)
+    let i = heap.len() - 1
+    while i > 0 {
+        let up = (i - 1) / 2
+        if heap[up].rank <= heap[i].rank { return }
+        swap(mut heap, up, i)
+        i = up
+    }
+}
+priv fn pop_open(mut heap: Vec<Open>) -> Option<Open> {
+    if heap.is_empty() { return .None }
+    let top = heap[0]
+    let last = heap.len() - 1
+    heap[0] = heap[last]
+    heap.truncate(last)
+    let i: u64 = 0
+    loop {
+        let least = i
+        for child in [i * 2 + 1, i * 2 + 2] { if child < last && heap[child].rank < heap[least].rank { least = child } }
+        if least == i { break }
+        swap(mut heap, least, i)
+        i = least
+    }
+    .Some(top)
+}
+
+priv fn guess(m: StepMap, a: u32, b: u32) -> f64 {
+    let dx = (m.xs[a] - m.xs[b]).to_f64()
+    let dy = (m.ys[a] - m.ys[b]).to_f64()
+    let dz = (m.zs[a] - m.zs[b]).to_f64()
+    (dx * dx + dy * dy + dz * dz).sqrt() * HASTE
+}
+
+/// Empieza a buscar. `shy` se carga antes.
+pub fn Router.begin(mut r: Router, m: StepMap, owner: u64, from: u32, goal: u32) {
+    r.owner = owner + 1
+    r.goal = goal
+    r.turn = r.turn.wrapping_add(1)
+    r.heap.clear()
+    r.mark[from] = r.turn
+    r.cost[from] = 0.0
+    r.back[from] = NO_NODE
+    push_open(mut r.heap, Open { rank: guess(m, from, goal).to_f32(), node: from })
+}
+
+/// Mira hasta `work` nodos (lo que sobra queda en `work`). Al terminar deja el camino en `path`, del último nodo al primero.
+pub fn Router.run(mut r: Router, m: StepMap, mut work: u64, mut path: Vec<u32>) -> Search {
+    while work > 0 {
+        work -= 1
+        let .Some(top) = pop_open(mut r.heap) else {
+            r.owner = 0
+            return .Lost
+        }
+        let n = top.node
+        if n == r.goal {
+            path.clear()
+            let at = n
+            while at != NO_NODE {
+                path.push(at)
+                at = r.back[at]
+            }
+            r.owner = 0
+            return .Found
+        }
+        let so_far = r.cost[n].to_f64()
+        // Quedó viejo: ya se llegó por un camino mejor.
+        if top.rank.to_f64() > so_far + guess(m, n, r.goal) + 0.01 { continue }
+        for d in 0u64..8 {
+            let .Some(o) = m.next(n, d) else { continue }
+            let long = (m.xs[o] - m.xs[n]).to_f64().hypot((m.zs[o] - m.zs[n]).to_f64())
+            let price = long + (m.ys[o] - m.ys[n]).to_f64().abs() * 0.5
+            if (m.flags[o] & NodeFlag.TIGHT) != 0 { price += long * TIGHT_COST }
+            for s in r.shy {
+                let away = (m.xs[o].to_f64() - s.x).hypot(m.zs[o].to_f64() - s.z)
+                if away < s.radius { price += long * s.weight * (1.0 - away / s.radius) }
+            }
+            let total = so_far + price
+            if r.mark[o] == r.turn && total >= r.cost[o].to_f64() - 1e-4 { continue }
+            r.mark[o] = r.turn
+            r.cost[o] = total.to_f32()
+            r.back[o] = n
+            push_open(mut r.heap, Open { rank: (total + guess(m, o, r.goal)).to_f32(), node: o })
+        }
+    }
+    .Working
+}

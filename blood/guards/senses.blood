@@ -1,0 +1,273 @@
+/// Lo que un guardia ve y oye. Es lo único del paquete que mira dónde está alguien de verdad.
+namespace amon.guards
+
+/// Metros a los que un soldado distingue a alguien parado de frente, de día.
+priv const SIGHT: f64 = 72.0
+priv const LOOKOUT_SIGHT: f64 = 100.0
+/// Medio cono en el que mira, y el del rabillo del ojo.
+priv const CONE: f64 = 1.0
+priv const EDGE: f64 = 1.75
+/// De noche cerrada y sin luz, qué parte de la distancia queda.
+priv const NIGHT: f64 = 0.3
+/// Con cuánta rapidez se da cuenta, de 0 a 1 por segundo, con alguien entero y cerca.
+priv const NOTICE_RATE: f64 = 6.5
+priv const FORGET_RATE: f64 = 0.35
+/// Reacción humana, en ms.
+priv const REACT_MIN: f64 = 250.0
+priv const REACT_MAX: f64 = 700.0
+/// Metros hasta donde se hablan.
+pub const VOICE: f64 = 28.0
+priv const MAX_CONTACTS: u64 = 6
+/// Un ruido a menos de esto de alguien que ya conoce es de ese.
+priv const SAME_NOISE: f64 = 7.0
+/// Lo que vio hace menos de esto vale más que un ruido.
+priv const FRESH_MS: f64 = 3500.0
+
+/// Alcance de cada ruido, en metros.
+pub fn noise_reach(kind: u8) -> f64 {
+    match kind {
+        NoiseKind.SHOT => 170.0
+        NoiseKind.BOW => 26.0
+        NoiseKind.EXPLOSION => 260.0
+        NoiseKind.RUN => 19.0
+        NoiseKind.WALK => 8.0
+        NoiseKind.SNEAK => 1.5
+        NoiseKind.LAND => 12.0
+        NoiseKind.CHOP => 45.0
+        NoiseKind.DOOR => 18.0
+        NoiseKind.RELOAD => 9.0
+        NoiseKind.IMPACT => 14.0
+        _ => 0.0
+    }
+}
+priv fn is_loud(kind: u8) -> bool { kind == NoiseKind.SHOT || kind == NoiseKind.EXPLOSION }
+
+pub fn Guard.eye(g: Guard) -> amon.protocol.Vec3 { amon.protocol.Vec3 { x: g.state.x, y: g.state.y + amon.sim.eye_height(g.state.crouching), z: g.state.z } }
+
+/// ¿Hay línea despejada entre dos puntos?
+pub fn is_open<W: amon.sim.CollisionWorld>(mut w: W, mut k: amon.sim.Scratch, a: amon.protocol.Vec3, b: amon.protocol.Vec3) -> bool {
+    let hit = amon.sim.RayHit {}
+    !amon.sim.raycast_world(mut w, amon.sim.ray_between(a.x, a.y, a.z, b.x, b.y, b.z), mut hit, mut k)
+}
+
+/// Diferencia entre dos rumbos, de −π a π.
+pub fn turn_between(from: f64, to: f64) -> f64 {
+    let d = (to - from) % std.f64.TAU
+    if d > std.f64.PI { d - std.f64.TAU } else if d < -std.f64.PI { d + std.f64.TAU } else { d }
+}
+/// Rumbo de un punto a otro: 0 mira a −z.
+pub fn yaw_toward(x0: f64, z0: f64, x: f64, z: f64) -> f64 { std.f64.atan2(x0 - x, z0 - z) }
+
+/// Qué parte de su vista le queda para alguien en ese lugar, según la luz.
+priv fn light_at(p: Post, b: Body, dark: f64) -> f64 {
+    let left = 1.0 - dark * (1.0 - NIGHT)
+    if dark < 0.05 { return left }
+    if b.lit { return left.max(0.9) }
+    for l in p.lamps {
+        let away = (l.x - b.x).hypot(l.z - b.z)
+        if away < l.reach { left = left.max(0.85 - 0.5 * away / l.reach) }
+    }
+    left
+}
+
+/// Cuánto lo ve ahora (0 = nada, 1 = entero y cerca) y a cuántos radianes de donde mira.
+@derive(Copy)
+pub struct Glimpse { pub strength: f64 = 0.0, pub aside: f64 = 0.0, pub distance: f64 = 0.0 }
+
+pub fn glimpse<W: amon.sim.CollisionWorld>(p: Post, i: u64, mut w: W, mut k: amon.sim.Scratch, b: Body, dark: f64) -> Glimpse {
+    let g: view Guard = p.guards[i]
+    let eye = g.eye()
+    let dx = b.x - eye.x
+    let dz = b.z - eye.z
+    let flat = dx.hypot(dz)
+    let distance = flat.hypot(b.y + 1.0 - eye.y)
+    let range = (if g.rank == amon.protocol.GuardRank.LOOKOUT { LOOKOUT_SIGHT } else { SIGHT }) * (0.75 + 0.3 * g.skill)
+    if g.mood >= Mood.ALERT { range *= 1.25 }
+    if distance > range * 1.2 { return Glimpse {} }
+    let aside = if flat < 0.3 { 0.0 } else { turn_between(g.yaw, yaw_toward(eye.x, eye.z, b.x, b.z)).abs() }
+    if aside > EDGE { return Glimpse {} }
+    let edge = if aside <= CONE { 1.0 } else { 0.35 }
+    range *= light_at(p, b, dark) * (if b.crouching { 0.65 } else if b.running { 1.15 } else { 1.0 }) * (1.0 - 0.6 * b.leaves)
+    if aside > CONE { range *= 0.5 }
+    if distance > range { return Glimpse {} }
+    let head = is_open(mut w, mut k, eye, amon.protocol.Vec3 { x: b.x, y: b.y + (if b.crouching { 1.08 } else { 1.65 }), z: b.z })
+    let chest = is_open(mut w, mut k, eye, amon.protocol.Vec3 { x: b.x, y: b.y + (if b.crouching { 0.6 } else { 1.1 }), z: b.z })
+    let shown = (if head { 0.45 } else { 0.0 }) + (if chest { 0.55 } else { 0.0 })
+    Glimpse { strength: shown * edge * (1.25 - distance / range).max(0.15).min(1.0), aside, distance }
+}
+
+priv fn find_contact(g: Guard, id: u32) -> Option<u64> {
+    for c in 0..g.contacts.len() { if g.contacts[c].id == id { return .Some(c) } }
+    .None
+}
+
+/// Agrega uno; con la memoria llena, pisa el más viejo.
+priv fn remember(mut g: Guard, c: Contact) -> u64 {
+    if g.contacts.len() < MAX_CONTACTS {
+        g.contacts.push(c)
+        return g.contacts.len() - 1
+    }
+    let oldest: u64 = 0
+    for n in 1u64..MAX_CONTACTS { if g.contacts[n].at < g.contacts[oldest].at { oldest = n } }
+    g.contacts[oldest] = c
+    oldest
+}
+
+/// Mira a todos. Se llama unas veces por segundo.
+priv fn look_around<W: amon.sim.CollisionWorld>(mut p: Post, i: u64, mut w: W, mut k: amon.sim.Scratch, now: f64, bodies: Vec<Body>, dark: f64) {
+    let dt = ((now - p.guards[i].sensed_at) / 1000.0).max(0.0).min(0.3)
+    p.guards[i].sensed_at = now
+    for c in mut p.guards[i].contacts { c.visible = false }
+    for b in bodies {
+        let seen = glimpse(p, i, mut w, mut k, b, dark)
+        if seen.strength <= 0.0 { continue }
+        let c = match find_contact(p.guards[i], b.id) {
+            .Some(at) => at
+            .None => remember(mut p.guards[i], Contact { id: b.id, x: b.x, y: b.y, z: b.z, at: now })
+        }
+        let one = p.guards[i].contacts[c]
+        if now - one.seen_at > 700.0 { one.since = now }
+        one.visible = true
+        one.seen_at = now
+        one.at = now
+        one.x = b.x
+        one.y = b.y
+        one.z = b.z
+        one.vx = b.vx
+        one.vz = b.vz
+        one.crouching = b.crouching
+        one.blur = 0.0
+        if !one.known {
+            one.aware = (one.aware + (seen.strength * NOTICE_RATE + FORGET_RATE) * dt).min(1.3)
+            if one.aware >= 1.0 {
+                one.known = true
+                one.since = now
+                let slow = 330.0 * (seen.aside / EDGE) + 90.0 * (seen.distance / SIGHT) + 110.0 * p.random.next()
+                if p.guards[i].mood >= Mood.ALERT { slow *= 0.6 }
+                one.react_at = now + (REACT_MIN + slow * (1.3 - 0.3 * p.guards[i].skill)).min(REACT_MAX)
+            }
+        }
+        p.guards[i].contacts[c] = one
+        // Ya sabe de quién era el ruido.
+        if one.known { p.guards[i].contacts.retain { o => o.id != 0 || (o.x - b.x).hypot(o.z - b.z) > 14.0 + o.blur } }
+    }
+    for c in mut p.guards[i].contacts { if !c.visible && !c.known { c.aware = (c.aware - FORGET_RATE * dt).max(0.0) } }
+    p.guards[i].contacts.retain { c => now - c.at < 60000.0 && (c.known || c.id == 0 || c.aware > 0.02) }
+}
+
+/// Un ruido, si le llega. Sabe más o menos de dónde vino, nunca quién fue.
+priv fn listen<W: amon.sim.CollisionWorld>(mut p: Post, i: u64, mut w: W, mut k: amon.sim.Scratch, now: f64, n: Noise) {
+    if n.source != 0 && n.source == p.guards[i].id { return }
+    let eye = p.guards[i].eye()
+    let away = (n.x - eye.x).hypot(n.z - eye.z).hypot(n.y + 1.0 - eye.y)
+    let reach = noise_reach(n.kind)
+    if away > reach { return }
+    let mate = false
+    for g in p.guards { if n.source != 0 && g.id == n.source { mate = true } }
+    let loud = is_loud(n.kind)
+    // Los pasos y las cosas de los compañeros no asustan a nadie; sus tiros, sí.
+    if mate && !loud { return }
+    let walls = !loud && n.kind != NoiseKind.IMPACT && away > 1.5 && !is_open(mut w, mut k, eye, amon.protocol.Vec3 { x: n.x, y: n.y + 0.8, z: n.z })
+    if walls && away > reach * 0.55 { return }
+    if n.kind == NoiseKind.IMPACT {
+        p.guards[i].rattled_at = now
+        return
+    }
+    let blur = away * (if loud { 0.09 } else { 0.06 }) + (if walls { 2.0 } else { 0.4 })
+    let angle = p.random.next() * std.f64.TAU
+    let off = blur * p.random.next()
+    let x = n.x + angle.cos() * off
+    let z = n.z + angle.sin() * off
+    if mate {
+        // Un compañero está tirando: algo pasa cerca de él.
+        for c in mut p.guards[i].contacts {
+            if !c.aid { continue }
+            c.x = x
+            c.y = n.y
+            c.z = z
+            c.at = now
+            return
+        }
+        let _ = remember(mut p.guards[i], Contact { x, y: n.y, z, blur, at: now, react_at: now + 450.0, aid: true })
+        return
+    }
+    let delay = REACT_MIN + 300.0 * p.random.next()
+    for c in 0..p.guards[i].contacts.len() {
+        let one = p.guards[i].contacts[c]
+        if one.aid { continue }
+        if (one.x - x).hypot(one.z - z) > SAME_NOISE + one.blur + blur { continue }
+        if one.visible { return }
+        if one.blur < blur && now - one.at < FRESH_MS {
+            p.guards[i].contacts[c].at = now
+            return
+        }
+        one.x = x
+        one.y = n.y
+        one.z = z
+        one.vx = 0.0
+        one.vz = 0.0
+        one.blur = blur
+        one.at = now
+        one.loud = one.loud || loud
+        p.guards[i].contacts[c] = one
+        return
+    }
+    let _ = remember(mut p.guards[i], Contact { x, y: n.y, z, blur, at: now, react_at: now + delay, loud })
+}
+
+/// Le cuenta a los que lo escuchan lo que sabe de sus enemigos. Tardan en enterarse lo que tarda en decirlo.
+priv fn tell_mates(mut p: Post, i: u64, now: f64) {
+    if now < p.guards[i].tell_at { return }
+    let told = false
+    let from = p.guards[i].state
+    for c in 0..p.guards[i].contacts.len() {
+        let one = p.guards[i].contacts[c]
+        if !one.known || now < one.react_at || now - one.seen_at > 1500.0 { continue }
+        for m in 0..p.guards.len() {
+            if m == i || !p.guards[m].alive() || !can_talk(p.guards[m].state, from) { continue }
+            p.words.push(Word { to: m, at: now + 400.0 + 400.0 * p.random.next(), contact: one })
+            told = true
+        }
+    }
+    if told { p.guards[i].tell_at = now + 1500.0 }
+}
+priv fn can_talk(a: amon.sim.PlayerState, b: amon.sim.PlayerState) -> bool { (a.x - b.x).hypot(a.z - b.z).hypot(a.y - b.y) <= VOICE }
+
+/// Llega lo que le dijeron.
+priv fn hear_words(mut p: Post, now: f64) {
+    for n in 0..p.words.len() {
+        let word = p.words[n]
+        if now < word.at || !p.guards[word.to].alive() { continue }
+        let one = Contact { visible: false, seen_at: -1.0e9, since: 0.0, blur: word.contact.blur + 1.5, react_at: now, loud: true, ..word.contact }
+        // De quién no se sabe: solo que hay alguien tirando.
+        if one.id == 0 {
+            learn(mut p.guards[word.to], one)
+            continue
+        }
+        match find_contact(p.guards[word.to], one.id) {
+            .Some(c) => {
+                let own = p.guards[word.to].contacts[c]
+                if own.at < one.at { p.guards[word.to].contacts[c] = Contact { seen_at: own.seen_at, ..one } }
+            }
+            .None => { let _ = remember(mut p.guards[word.to], one) }
+        }
+        p.guards[word.to].contacts.retain { o => o.id != 0 || (o.x - one.x).hypot(o.z - one.z) > 14.0 + o.blur }
+    }
+    p.words.retain { word => now < word.at }
+}
+
+/// De quién se ocupa: el que ve más cerca, o el último del que tuvo noticias.
+pub fn Guard.threat(g: Guard, now: f64) -> Option<Contact> {
+    let best: Option<Contact> = .None
+    let least = std.f64.INFINITY
+    for c in g.contacts {
+        if c.aid || (!c.known && !c.loud) || now < c.react_at { continue }
+        let away = (c.x - g.state.x).hypot(c.z - g.state.z)
+        let rank = if c.visible { away } else { 1000.0 + (now - c.at) / 100.0 + away * 0.2 + (if c.known { 0.0 } else { 60.0 }) }
+        if rank < least {
+            least = rank
+            best = .Some(c)
+        }
+    }
+    best
+}

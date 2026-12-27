@@ -127,6 +127,8 @@ pub fn run_command(mut game: Game, raw: str, by: u32) -> str {
         if verb == "ban" { game.ban(id, reason) } else { game.kick(id, reason) }
         return if verb == "ban" { Texts.banned_by(name) } else { Texts.kicked_by(name) }
     }
+    if verb == "guards" { return guards_report(game.core, first.lower()) }
+    if verb == "tp" { return teleport_order(mut game, words) }
     if verb == "give" {
         let count = if words.len() > 3 { std.num.parse_u64(words[3]) ?? 0 } else { 1 }
         let item: Option<u8> = if words.len() > 2 { find_item(words[2]) } else { .None }
@@ -148,6 +150,66 @@ pub fn run_command(mut game: Game, raw: str, by: u32) -> str {
         return Texts.animals_called(call_animals(mut game.core, near, kind, count), first)
     }
     Texts.UNKNOWN_COMMAND
+}
+
+/// `tp Ana 120 -340` o `tp Ana radar_base 120`: del sitio más cercano de esos, por el frente y a esos metros del centro.
+priv fn teleport_order(mut game: Game, words: Vec<str>) -> str {
+    let sites: Vec<str> = []
+    for kind in 0u8..amon.sites.KINDS.to_u8() { sites.push(amon.sites.file_of(kind)) }
+    let usage = Texts.usage(Texts.tp_usage(std.text.join(sites, " ")))
+    if words.len() < 3 { return usage }
+    let .Some(id) = find_player(game.core, words[1]) else { return Texts.no_player(words[1]) }
+    let .Some(i) = game.core.players.at(id) else { return Texts.no_player(words[1]) }
+    let s = game.core.players.rows[i].state
+    let name = game.core.players.rows[i].name.clone()
+    let first = js_parse_number(words[2])
+    let second: Option<f64> = if words.len() > 3 { js_parse_number(words[3]) } else { .None }
+    let wanted = words[2].lower()
+    if first is .Some(x) && second is .Some(z) {
+        return if teleport(mut game.core, id, x, z) { Texts.moved(name, x.round().to_i64(), z.round().to_i64()) } else { Texts.cannot_move(name) }
+    }
+    if words.len() > 3 && second.is_none() { return usage }
+    let nearest: Option<amon.sites.Placed> = .None
+    for p in game.core.terrain.sites.placed {
+        if amon.sites.file_of(p.kind) != wanted { continue }
+        if nearest is .Some(old) && (old.x - s.x).hypot(old.z - s.z) <= (p.x - s.x).hypot(p.z - s.z) { continue }
+        nearest = .Some(p)
+    }
+    let .Some(place) = nearest else { return usage }
+    let away = second ?? (place.radius + 10.0)
+    if !(away >= 0.0 && away <= 2000.0) { return usage }
+    // Si por el frente cae en el agua, se busca alrededor.
+    for k in 0u64..16 {
+        let turn = (if k % 2 == 0 { 1.0 } else { -1.0 }) * ((k + 1) / 2).to_f64() * std.f64.PI / 8.0
+        let (sin, cos) = turn.sin_cos()
+        let (x, z) = place.point(sin * away, -cos * away)
+        if teleport(mut game.core, id, x, z) { return Texts.moved(name, x.round().to_i64(), z.round().to_i64()) }
+    }
+    Texts.cannot_move(name)
+}
+
+/// Lo para ahí, sobre el suelo. `false` = está muerto o el lugar no sirve, y no se movió.
+priv fn teleport(mut g: Core, player: u32, x: f64, z: f64) -> bool {
+    let limit = g.terrain.half - amon.sim.PLAYER_RADIUS
+    if !(x.abs() < limit && z.abs() < limit) { return false }
+    let .Some(i) = g.players.at(player) else { return false }
+    if g.players.rows[i].dead { return false }
+    if amon.worldgen.water_level_at(g.terrain.world, x, z) is .Some(level) && level > amon.worldgen.height_at(g.terrain.world, x, z) { return false }
+    g.terrain.want_point(x, z)
+    while !g.terrain.is_loaded(x, z) { g.terrain.pump(20.0) }
+    let y = g.terrain.ground_at(x, z) ?? 0.0
+    g.close_container(player)
+    guards_forget(mut g, player)
+    // Los demás lo ven irse y aparecer: no hay un recorrido entre los dos lugares.
+    g.hide(player)
+    g.players.rows[i].state = amon.sim.PlayerState { x: x.to_f32().to_f64(), y: y.to_f32().to_f64(), z: z.to_f32().to_f64(), grounded: true }
+    g.players.rows[i].history.clear()
+    g.players.rows[i].heal_at = .None
+    g.players.rows[i].falling = 0.0
+    g.entity_grid.place(player, x, z)
+    let _ = g.terrain.want(x, z)
+    sync_claim(mut g, player)
+    true
 }
 
 priv fn give_usage() -> str {

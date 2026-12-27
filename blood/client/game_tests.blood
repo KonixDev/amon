@@ -156,11 +156,11 @@ test "un servidor hostil no frena la partida" {
         let any = (r.next() * 4294967295.0).to_u32()
         let byte = any.to_u8()
         let kind = kinds[(r.next() * 34.0).to_u64()]
-        let m: amon.protocol.ServerMessage = match turn % 17 {
-            0 => .Snapshot { time: any, ack_seq: any, me: amon.protocol.SelfState { pos: odd_vec3(mut r), vel: odd_vec3(mut r), flags: byte & 63, hp: byte, hunger: byte, thirst: byte }, players: [
-                amon.protocol.PlayerSnapshot { id, x: r.next() * 4e7 - 2e7, y: r.next() * 100.0, z: 0.0, yaw: 1.0, pitch: 0.5, flags: byte & 63, item: 4 },
+        let m: amon.protocol.ServerMessage = match turn % 19 {
+            0 => .Snapshot { time: any, ack_seq: any, me: amon.protocol.SelfState { pos: odd_vec3(mut r), vel: odd_vec3(mut r), flags: byte & 127, hp: byte, hunger: byte, thirst: byte }, players: [
+                amon.protocol.PlayerSnapshot { id, x: r.next() * 4e7 - 2e7, y: r.next() * 100.0, z: 0.0, yaw: 1.0, pitch: 0.5, flags: byte & 127, item: 4 },
             ] }
-            1 => .EntityEnter { id, kind: 1 + (any % 3).to_u8(), name: "x", pos: odd_vec3(mut r), vel: odd_vec3(mut r), item: byte % 54 }
+            1 => .EntityEnter { id, kind: 1 + (any % 4).to_u8(), name: "x", pos: odd_vec3(mut r), vel: odd_vec3(mut r), item: byte % 54 }
             2 => .EntityLeave { id }
             3 => .BuildAdd { pieces: [amon.protocol.BuildPiece { id, piece: kind, tier: 1 + byte % 4, pos: odd_vec3(mut r), yaw: odd_f32(mut r), hp: any.to_u16(), owner: any, state: byte & 15 }] }
             4 => .BuildUpdate { id, hp: any.to_u16(), tier: 1 + byte % 4, state: byte & 15 }
@@ -175,6 +175,8 @@ test "un servidor hostil no frena la partida" {
             13 => .ShotFx { shooter_id: id, item: byte % 54, origin: odd_vec3(mut r), dir: amon.protocol.Vec3 { x: 1.0 } }
             14 => .Radiation { rate: byte, dose: byte % 101, shielded: byte % 2 == 0 }
             15 => .PieceTimer { piece_id: any, left_ms: any / 2, total_ms: any }
+            16 => .GuardLook { id, rank: 1 + byte % 3 }
+            17 => .GuardSpeak { id, call: 1 + byte % 11, pos: odd_vec3(mut r) }
             _ => .Pong { client_time: odd_f32(mut r), time: any }
         }
         let bytes = std.bytes.Bytes.new()
@@ -370,4 +372,104 @@ test "pegado a una sala no se construye, y el motivo no es que sea de otro" {
     g.ui.build = .Some(amon.ui.BuildHint { piece: 1, code: amon.protocol.ActionCode.NOT_AUTHORIZED, near_room: true })
     tell(mut g, .ActionResult { action: amon.protocol.ActionKind.BUILD, code: amon.protocol.ActionCode.NOT_AUTHORIZED }, 3010.0)
     assert g.ui.notice is .Some(n) && n.text == amon.ui.RoomText.TOO_CLOSE
+}
+
+priv const POST: amon.protocol.Vec3 = amon.protocol.Vec3 { x: 5.0, y: 1.0, z: -5.0 }
+priv fn enter_guard(mut g: Game, id: u32, now: f64) { tell(mut g, .EntityEnter { id, kind: amon.protocol.EntityKind.GUARD, name: "Soldado", pos: POST, vel: amon.protocol.Vec3 {}, item: amon.protocol.ItemId.SMG }, now) }
+/// Las voces pedidas desde la última vez.
+priv fn voices(mut g: Game) -> Vec<SoundPlay> {
+    let out: Vec<SoundPlay> = []
+    for p in g.sounds.queue { if p.sound >= Sound.VOICE { out.push(p) } }
+    g.sounds.queue.clear()
+    out
+}
+
+test "guardia: entra con su rango, no es un proyectil ni un jugador, y se va" {
+    let g = playing_game()
+    enter_guard(mut g, 50, 100.0)
+    assert g.remotes.len() == 1 && g.projectiles.count() == 0 && g.bags.is_empty()
+    assert g.remotes[0].rank == amon.protocol.GuardRank.SOLDIER && g.remotes[0].name == "Soldado"
+    tell(mut g, .GuardLook { id: 50, rank: amon.protocol.GuardRank.HEAVY }, 110.0)
+    assert g.remotes[0].rank == amon.protocol.GuardRank.HEAVY
+    // Un rango inventado, uno que no está y un jugador al que quieren disfrazar.
+    g.receive(.GuardLook { id: 50, rank: 9 }, 120.0)
+    g.receive(.GuardLook { id: 51, rank: 1 }, 120.0)
+    tell(mut g, .EntityEnter { id: 52, kind: amon.protocol.EntityKind.PLAYER, name: "Beto", pos: POST, vel: amon.protocol.Vec3 {}, item: 0 }, 130.0)
+    tell(mut g, .GuardLook { id: 52, rank: 1 }, 140.0)
+    assert g.remotes.len() == 2 && g.remotes[0].rank == amon.protocol.GuardRank.HEAVY && g.remotes[1].rank == 0
+    // El que vuelve con el mismo número como jugador ya no es guardia.
+    tell(mut g, .EntityEnter { id: 50, kind: amon.protocol.EntityKind.PLAYER, name: "Ceci", pos: POST, vel: amon.protocol.Vec3 {}, item: 0 }, 150.0)
+    assert g.remotes[1].rank == 0
+    enter_guard(mut g, 50, 160.0)
+    tell(mut g, .EntityLeave { id: 50 }, 170.0)
+    assert g.remotes.len() == 1 && g.remotes[0].id == 52
+    // Un proyectil sigue siendo un proyectil, y otra cosa no es nada.
+    g.receive(.EntityEnter { id: 60, kind: 77, name: "", pos: POST, vel: amon.protocol.Vec3 {}, item: 4 }, 180.0)
+    assert g.projectiles.count() == 0 && g.remotes.len() == 1
+}
+
+test "guardia: habla de a una frase, desde su lugar, y lo urgente espera su turno" {
+    let g = playing_game()
+    enter_guard(mut g, 50, 0.0)
+    let players: Vec<amon.protocol.PlayerSnapshot> = [amon.protocol.PlayerSnapshot { id: 50, x: 5.0, y: 0.0, z: -5.0, yaw: 0.0, pitch: 0.0, flags: 1, item: amon.protocol.ItemId.SMG }]
+    let say = amon.protocol.GuardCall.CONTACT
+    // Ni uno que no está, ni un jugador, ni desde fuera del mundo.
+    tell(mut g, .GuardSpeak { id: 51, call: say, pos: POST }, 10.0)
+    g.receive(.GuardSpeak { id: 50, call: 99, pos: POST }, 10.0)
+    g.receive(.GuardSpeak { id: 50, call: say, pos: amon.protocol.Vec3 { x: 1e9, y: 0.0, z: 0.0 } }, 10.0)
+    assert voices(mut g).is_empty()
+    for _ in 0..20 { tell(mut g, .GuardSpeak { id: 50, call: say, pos: POST }, 20.0) }
+    let first = voices(mut g)
+    assert first.len() == 1 && first[0].volume > 0.0 && first[0].at.x > 4.0
+    // La charla que llega hablando se pierde; lo demás sale cuando termina.
+    tell(mut g, .GuardSpeak { id: 50, call: amon.protocol.GuardCall.HURT, pos: POST }, 30.0)
+    tell(mut g, .GuardSpeak { id: 50, call: amon.protocol.GuardCall.CHAT, pos: POST }, 40.0)
+    assert g.remotes[0].waiting_call == amon.protocol.GuardCall.HURT
+    let now: f64 = 48.0
+    let said: Vec<f64> = []
+    while now < 4000.0 {
+        if (now / 16.0).to_u32() % 4 == 0 {
+            tell(mut g, .Snapshot { time: 5000 + now.to_u32(), ack_seq: 0, me: amon.protocol.SelfState { pos: amon.protocol.Vec3 {}, vel: amon.protocol.Vec3 {}, flags: 1, hp: 80, hunger: 200, thirst: 200 }, players: players.clone() }, now)
+        }
+        let _ = g.frame(now, now)
+        for _ in voices(mut g) { said.push(now) }
+        now += 16.0
+    }
+    assert said.len() == 1 && said[0] >= 20.0 + VOICE_MS
+}
+
+test "guardia: de lejos no se escucha y no hablan todos juntos" {
+    let g = playing_game()
+    for id in 50u32..70 {
+        enter_guard(mut g, id, 0.0)
+        tell(mut g, .GuardSpeak { id, call: amon.protocol.GuardCall.COVER, pos: POST }, 10.0)
+    }
+    let near = voices(mut g)
+    assert near.len() == MAX_TALKING
+    // Al lado no suenan iguales: otra voz, otro tono, o las dos cosas.
+    for i in 1..near.len() { assert near[i].sound != near[i - 1].sound || near[i].rate != near[i - 1].rate }
+    let far = playing_game()
+    enter_guard(mut far, 50, 0.0)
+    tell(mut far, .GuardSpeak { id: 50, call: amon.protocol.GuardCall.COVER, pos: amon.protocol.Vec3 { x: VOICE_REACH + 1.0, y: 1.0, z: 0.0 } }, 10.0)
+    assert voices(mut far).is_empty()
+}
+
+test "voces: cada orden tiene las suyas, ninguna se pisa con otra y entran todas en el archivo" {
+    assert Sound.VOICE.to_u64() == SOUND_COUNT && VOICE_COUNT == VOICE_CASTS * VOICE_TAKES
+    let owner: Vec<u8> = Vec.filled(256, 0)
+    for id in 0u32..VOICE_CASTS.to_u32() {
+        for call in 1u8..12 {
+            let lines: Set<u8> = Set.new()
+            for turn in 0u32..12 {
+                let .Some(s) = voice_sound(call, id, turn) else { assert false }
+                assert s >= Sound.VOICE && s < Sound.VOICE + VOICE_COUNT && (owner[s] == 0 || owner[s] == call)
+                owner[s] = call
+                let _ = lines.insert(s)
+            }
+            assert lines.len() >= 2 && lines.len() <= 4
+        }
+    }
+    for s in Sound.VOICE..Sound.VOICE + VOICE_COUNT { assert owner[s] != 0 }
+    assert voice_sound(0, 1, 0).is_none() && voice_sound(12, 1, 0).is_none() && voice_sound(255, 4294967295, 4294967295).is_none()
+    for id in [0u32, 1, 7, 2130706432, 4294967295] { assert voice_pitch(id) >= 0.9 && voice_pitch(id) <= 1.1 }
 }

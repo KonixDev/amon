@@ -1,0 +1,459 @@
+/// Qué hace cada guardia según lo que cree: sospecha, va a mirar, pelea desde una cobertura, busca y vuelve a lo suyo.
+namespace amon.guards
+
+priv const THINK_MS: f64 = 100.0
+/// Sin noticias del enemigo por este rato, sale a buscarlo; y cuánto busca.
+priv const LOST_MS: f64 = 6500.0
+priv const SEARCH_MS: f64 = 30000.0
+/// Con esta parte de la vida se cura; con ésta, se va.
+priv const HEAL_BELOW: f64 = 0.55
+priv const FLEE_BELOW: f64 = 0.3
+priv const HEAL_MS: f64 = 3600.0
+priv const HEAL_HP: u32 = 50
+/// Se siente cubierto si nadie le pega por este rato.
+priv const SAFE_MS: f64 = 1200.0
+
+priv fn set_mood(mut g: Guard, mood: u8, now: f64) {
+    if g.mood == mood { return }
+    g.mood = mood
+    g.mood_at = now
+    g.search_left = 0
+    // La pausa era de lo que estaba haciendo antes.
+    g.pause_until = 0.0
+    if mood < Mood.ALERT || mood == Mood.SEARCH || mood == Mood.RETURN {
+        g.phase = .Free
+        g.spot = .None
+        g.crouch = false
+        // Curarse a medias no cura.
+        g.heal_until = 0.0
+    }
+}
+
+priv fn think<W: amon.sim.CollisionWorld>(mut p: Post, i: u64, mut w: W, mut k: amon.sim.Scratch, now: f64, mut out: Vec<Order>) {
+    if now < p.guards[i].stunned_until { return }
+    let threat = p.guards[i].threat(now)
+    if threat is .Some(c) && (c.visible || now - c.at < LOST_MS) {
+        let mood = if c.known { Mood.COMBAT } else { Mood.ALERT }
+        // Ya peleando no afloja porque la última noticia sea un ruido.
+        if mood == Mood.COMBAT || p.guards[i].mood != Mood.COMBAT {
+            if p.guards[i].mood < Mood.ALERT || p.guards[i].mood > Mood.COMBAT || (mood == Mood.COMBAT && p.guards[i].mood == Mood.ALERT) {
+                p.guards[i].aiming = true
+                if p.guards[i].chat_with.is_some() { p.guards[i].chat_with = .None }
+                if c.known && c.visible { speak(mut p, i, amon.protocol.GuardCall.CONTACT, now, mut out) }
+                // Lo que estaba haciendo se corta.
+                if p.guards[i].mood < Mood.ALERT || p.guards[i].mood > Mood.COMBAT { halt(mut p.guards[i]) }
+            }
+            set_mood(mut p.guards[i], mood, now)
+        }
+        fight(mut p, i, mut w, mut k, c, now, mut out)
+        return
+    }
+    for c in p.guards[i].contacts {
+        // Se está dando cuenta: se queda mirando.
+        if c.known && now < c.react_at {
+            if p.guards[i].travel != .Still { halt(mut p.guards[i]) }
+            look_at(mut p.guards[i], c.x, c.y + 1.2, c.z)
+            return
+        }
+    }
+    if help_mate(mut p, i, now) { return }
+    if p.guards[i].mood == Mood.COMBAT || p.guards[i].mood == Mood.ALERT {
+        speak(mut p, i, amon.protocol.GuardCall.LOST, now, mut out)
+        set_mood(mut p.guards[i], Mood.SEARCH, now)
+        halt(mut p.guards[i])
+    }
+    if p.guards[i].mood == Mood.SEARCH {
+        search(mut p, i, mut w, mut k, now, mut out)
+        return
+    }
+    if suspect(p.guards[i], now) is .Some(c) {
+        if p.guards[i].mood != Mood.SUSPICIOUS {
+            halt(mut p.guards[i])
+            set_mood(mut p.guards[i], Mood.SUSPICIOUS, now)
+            p.guards[i].chat_with = .None
+            p.guards[i].pause_until = now + 900.0 + 700.0 * p.random.next()
+            speak(mut p, i, amon.protocol.GuardCall.HEARD, now, mut out)
+        }
+        investigate(mut p, i, c, now, mut out)
+        return
+    }
+    if p.guards[i].mood == Mood.SUSPICIOUS { set_mood(mut p.guards[i], Mood.RETURN, now) }
+    p.guards[i].aiming = false
+    routine(mut p, i, now, mut out)
+}
+
+/// Oye tirar a un compañero y no sabe a quién: corre hasta donde se puedan hablar. Los vigías cuidan su puesto.
+priv fn help_mate(mut p: Post, i: u64, now: f64) -> bool {
+    let call: Option<Contact> = .None
+    for c in p.guards[i].contacts { if c.aid && now >= c.react_at && now - c.at < 9000.0 { call = .Some(c) } }
+    let .Some(c) = call else { return false }
+    let g = p.guards[i].state
+    p.guards[i].aiming = true
+    p.guards[i].chat_with = .None
+    if p.guards[i].mood < Mood.ALERT || p.guards[i].mood > Mood.COMBAT { halt(mut p.guards[i]) }
+    set_mood(mut p.guards[i], Mood.ALERT, now)
+    p.guards[i].crouch = false
+    if (c.x - g.x).hypot(c.z - g.z).hypot(c.y - g.y) < VOICE * 0.7 || p.guards[i].weapon == amon.protocol.ItemId.BOLT_RIFLE {
+        if p.guards[i].travel == .Going { halt(mut p.guards[i]) }
+        look_at(mut p.guards[i], c.x, c.y + 1.2, c.z)
+        return true
+    }
+    if p.guards[i].travel == .Still || p.guards[i].travel == .Failed {
+        let start = (p.random.next() * 8.0).floor().to_u64()
+        for n in 0u64..8 {
+            let (sin, cos) = ((start + n).to_f64() * std.f64.TAU / 8.0).sin_cos()
+            let .Some(node) = p.map.nearest(c.x + cos * 7.0, c.y, c.z + sin * 7.0, 3) else { continue }
+            if !is_free(p, i, node, 3.0) { continue }
+            go(mut p.guards[i], node, .Run)
+            break
+        }
+    }
+    look_along(mut p, i, now, 0.3)
+    true
+}
+
+/// Algo que todavía no es un enemigo: un ruido reciente o alguien que apenas vio.
+priv fn suspect(g: Guard, now: f64) -> Option<Contact> {
+    let best: Option<Contact> = .None
+    for c in g.contacts {
+        if c.known || c.aid || now < c.react_at || now - c.at > 16000.0 || (c.id != 0 && c.aware < 0.3 && !c.loud) { continue }
+        if best is .Some(b) && b.at >= c.at { continue }
+        best = .Some(c)
+    }
+    best
+}
+
+priv fn investigate(mut p: Post, i: u64, c: Contact, now: f64, mut out: Vec<Order>) {
+    p.guards[i].aiming = true
+    p.guards[i].crouch = false
+    if now < p.guards[i].pause_until {
+        look_at(mut p.guards[i], c.x, c.y + 1.2, c.z)
+        return
+    }
+    let s = p.guards[i].state
+    let away = (c.x - s.x).hypot(c.z - s.z)
+    // Van a mirar dos como mucho; los demás se quedan apuntando para ese lado.
+    let ahead: u64 = 0
+    for m in 0..p.guards.len() {
+        if m == i || !p.guards[m].alive() || p.guards[m].mood != Mood.SUSPICIOUS { continue }
+        let t = p.guards[m].state
+        if (c.x - t.x).hypot(c.z - t.z) < away { ahead += 1 }
+    }
+    if ahead >= 2 {
+        look_at(mut p.guards[i], c.x, c.y + 1.2, c.z)
+        return
+    }
+    let .Some(n) = p.map.nearest(c.x, c.y, c.z, 6) else {
+        // Fue afuera de la zona: mira desde acá.
+        look_at(mut p.guards[i], c.x, c.y + 1.2, c.z)
+        return
+    }
+    let near = away < (if p.guards[i].search_left == 0 { 1.6 } else { 4.0 })
+    // Mirando un lugar, lo oye en otro: va para allá.
+    if p.guards[i].search_left != 0 && !near && p.guards[i].travel != .Failed { p.guards[i].search_left = 0 }
+    if p.guards[i].travel == .Failed || (p.guards[i].travel == .Still && (near || arrived(p.guards[i], n))) {
+        if p.guards[i].search_left == 0 {
+            p.guards[i].search_left = 1
+            p.guards[i].pause_until = now + 200.0
+            p.guards[i].mood_at = now
+        }
+        let center = p.guards[i].yaw
+        gaze(mut p.guards[i], mut p.random, now, center, 1.9)
+        if now - p.guards[i].mood_at > 4200.0 {
+            forget_noise(mut p.guards[i], c)
+            speak(mut p, i, amon.protocol.GuardCall.CLEAR, now, mut out)
+        }
+        return
+    }
+    if p.guards[i].search_left == 0 {
+        go(mut p.guards[i], n, .Walk)
+        if away > 6.0 && p.guards[i].path.len() > 6 { look_along(mut p, i, now, 0.5) } else { look_at(mut p.guards[i], c.x, c.y + 1.2, c.z) }
+    }
+}
+priv fn forget_noise(mut g: Guard, c: Contact) { g.contacts.retain { o => o.known || (o.x - c.x).hypot(o.z - c.z) > 9.0 } }
+
+/// Mira hacia donde va, con un vaivén.
+priv fn look_along(mut p: Post, i: u64, now: f64, wide: f64) {
+    let g: view Guard = p.guards[i]
+    if g.path.is_empty() { return }
+    let far = if g.path.len() > 6 { g.path.len() - 6 } else { 0 }
+    let to = p.map.point(g.path[far])
+    let center = if (to.x - g.state.x).hypot(to.z - g.state.z) > 0.4 { yaw_toward(g.state.x, g.state.z, to.x, to.z) } else { g.yaw }
+    let rise = std.f64.atan2(to.y - g.state.y, (to.x - g.state.x).hypot(to.z - g.state.z).max(1.0)) * 0.6
+    gaze(mut p.guards[i], mut p.random, now, center, wide)
+    p.guards[i].look_pitch = rise
+}
+
+// ───────────────────────────── pelear ─────────────────────────────
+
+priv fn health(g: Guard) -> f64 { g.hp.to_f64() / max_hp(g.rank).to_f64() }
+
+priv fn fight<W: amon.sim.CollisionWorld>(mut p: Post, i: u64, mut w: W, mut k: amon.sim.Scratch, c: Contact, now: f64, mut out: Vec<Order>) {
+    p.guards[i].aiming = true
+    let drill = drill_of(p.guards[i].weapon)
+    let s = p.guards[i].state
+    let away = (c.x - s.x).hypot(c.z - s.z)
+    // Un tirador lejano: no se lo puede contestar ni ir a buscar sin salir de la zona.
+    let beyond = (c.x - p.place.x).hypot(c.z - p.place.z) - p.map.reach
+    let far = away > drill.reach * 1.1 && (beyond > 0.0 || away > drill.reach * 1.1 + 45.0)
+    let hit_here = now - p.guards[i].hurt_at < 400.0
+
+    // Con poca vida, se va lejos a curarse; una sola vez.
+    if !p.guards[i].fled && health(p.guards[i]) < FLEE_BELOW {
+        p.guards[i].fled = true
+        p.guards[i].heal_until = 0.0
+        p.guards[i].wary = 22.0
+        p.guards[i].spoke_at = -1.0e9
+        speak(mut p, i, amon.protocol.GuardCall.RETREAT, now, mut out)
+        if choose_spot(mut p, i, mut w, mut k, c, .Flee, now) { return }
+    }
+    match p.guards[i].phase {
+        .Free => {
+            // A tiro y sin que le peguen, primero tira; la cobertura, después.
+            if now < p.guards[i].phase_until && !hit_here { return }
+            if c.visible && away < drill.reach * 0.75 && p.guards[i].loaded > 3 && now - p.guards[i].hurt_at > 1500.0 && now - p.guards[i].phase_at > 5000.0 {
+                p.guards[i].phase_at = now
+                p.guards[i].phase_until = now + 1300.0 + 900.0 * p.random.next()
+                p.guards[i].crouch = away > 14.0 && p.random.next() < 0.5
+                if p.guards[i].travel != .Still { halt(mut p.guards[i]) }
+                return
+            }
+            find_cover(mut p, i, mut w, mut k, c, far, now, mut out)
+        }
+        .Moving => {
+            let .Some(spot) = p.guards[i].spot else { p.guards[i].phase = .Free; return }
+            // El enemigo se corrió y ya no lo tapa: busca otra.
+            let q = p.map.point(spot.hide)
+            if (q.x - c.x).hypot(q.z - c.z) < 3.0 { p.guards[i].phase = .Free; p.guards[i].spot = .None; return }
+            p.guards[i].crouch = false
+            go(mut p.guards[i], spot.hide, .Run)
+            if p.guards[i].travel == .Failed {
+                p.guards[i].phase = .Free
+                p.guards[i].phase_until = now + 400.0
+                return
+            }
+            if !arrived(p.guards[i], spot.hide) { return }
+            p.guards[i].wary = 0.0
+            p.guards[i].phase = .Hiding
+            p.guards[i].phase_at = now
+            // Llega y, si no está apurado, se asoma enseguida.
+            p.guards[i].phase_until = now + (if far && p.guards[i].weapon != amon.protocol.ItemId.BOLT_RIFLE { 5000.0 + 4000.0 * p.random.next() } else { 250.0 + 350.0 * p.random.next() })
+        }
+        .Hiding => hide(mut p, i, mut w, mut k, c, far, now, mut out)
+        .Peeking => {
+            let .Some(spot) = p.guards[i].spot else { p.guards[i].phase = .Free; return }
+            if c.visible { p.guards[i].empty_peeks = 0 }
+            let dry = p.guards[i].loaded == 0 || p.guards[i].reload_until > now
+            let blind = !c.visible && now - c.seen_at > 1400.0
+            if (hit_here && p.random.next() < 0.75) || dry || now > p.guards[i].phase_until || (blind && now > p.guards[i].phase_until - 900.0) {
+                if blind && !hit_here && !dry { p.guards[i].empty_peeks += 1 }
+                p.guards[i].peeks += 1
+                p.guards[i].phase = .Hiding
+                p.guards[i].phase_at = now
+                p.guards[i].phase_until = now + (700.0 + 1300.0 * p.random.next()) * (1.25 - 0.4 * p.guards[i].skill)
+                p.guards[i].crouch = true
+                go(mut p.guards[i], spot.hide, .Walk)
+                return
+            }
+            p.guards[i].crouch = false
+            if spot.peek != spot.hide { go(mut p.guards[i], spot.peek, .Walk) }
+        }
+    }
+}
+
+/// Sale a buscar una cobertura según su papel.
+priv fn find_cover<W: amon.sim.CollisionWorld>(mut p: Post, i: u64, mut w: W, mut k: amon.sim.Scratch, c: Contact, far: bool, now: f64, mut out: Vec<Order>) {
+    let why: Aim = if p.guards[i].fled { .Flee } else if p.guards[i].role == .Flank && !far { .Flank } else if far { .Hide } else { .Fight }
+    p.guards[i].wary = if why == .Flank { 14.0 } else if why == .Flee { 22.0 } else { 0.0 }
+    if choose_spot(mut p, i, mut w, mut k, c, why, now) {
+        if far { speak(mut p, i, amon.protocol.GuardCall.COVER, now, mut out) }
+        return
+    }
+    if why == .Flank && choose_spot(mut p, i, mut w, mut k, c, .Fight, now) { return }
+    // No hay dónde: agachado y tirando, y cada tanto cambia de lugar.
+    p.guards[i].spot = .None
+    p.guards[i].crouch = p.guards[i].travel != .Going && p.random.next() < 0.6
+    p.guards[i].phase_until = now + 900.0 + 900.0 * p.random.next()
+    if p.guards[i].travel != .Going { dodge(mut p, i, c) }
+}
+
+/// Atrás de la cobertura: recarga, se cura, espera su turno, y decide si se asoma o se muda.
+priv fn hide<W: amon.sim.CollisionWorld>(mut p: Post, i: u64, mut w: W, mut k: amon.sim.Scratch, c: Contact, far: bool, now: f64, mut out: Vec<Order>) {
+    let .Some(spot) = p.guards[i].spot else { p.guards[i].phase = .Free; return }
+    p.guards[i].crouch = true
+    if !arrived(p.guards[i], spot.hide) {
+        go(mut p.guards[i], spot.hide, .Walk)
+        if p.guards[i].travel == .Failed { p.guards[i].phase = .Free }
+        return
+    }
+    // Lo encontraron igual, o la cobertura ya no tapa: afuera.
+    let q = p.map.point(spot.hide)
+    let bad = c.visible && !is_hidden(mut w, mut k, q, eyes_of(c))
+    if bad || p.guards[i].hurt_at > p.guards[i].phase_at + 350.0 {
+        // De paso, si ya está recargado, contesta.
+        if bad && p.guards[i].loaded > 0 && (c.x - q.x).hypot(c.z - q.z) < 9.0 {
+            p.guards[i].phase = .Peeking
+            p.guards[i].phase_until = now + 1500.0
+            return
+        }
+        move_on(mut p, i, mut w, mut k, c, far, now, mut out)
+        return
+    }
+    if p.guards[i].heal_until > now || p.guards[i].reload_until > now { return }
+    let .Some(def) = amon.game.ranged_of(p.guards[i].weapon) else { return }
+    if p.guards[i].loaded * 5 < def.magazine * 3 {
+        start_reload(mut p, i, now, mut out)
+        return
+    }
+    if health(p.guards[i]) < HEAL_BELOW && p.guards[i].heals > 0 && now - p.guards[i].hurt_at > SAFE_MS {
+        // Para bajar el arma, mejor asegurarse.
+        if !is_hidden(mut w, mut k, q, eyes_of(c)) {
+            move_on(mut p, i, mut w, mut k, c, far, now, mut out)
+            return
+        }
+        p.guards[i].heal_until = now + HEAL_MS
+        return
+    }
+    if now < p.guards[i].phase_until { return }
+    // Herido y sin curas espera ahí: que vengan.
+    if p.guards[i].fled && !c.visible && (c.x - q.x).hypot(c.z - q.z) > 14.0 {
+        p.guards[i].phase_until = now + 1500.0
+        if now - p.guards[i].rattled_at < 1500.0 { move_on(mut p, i, mut w, mut k, c, far, now, mut out) }
+        return
+    }
+    // Ya asomó varias veces por el mismo lado, o de lejos no puede contestar: otro ángulo.
+    let stay = if p.guards[i].role == .Fix { 4 } else { 2 }
+    if spot.blind || (far && p.guards[i].weapon != amon.protocol.ItemId.BOLT_RIFLE) || p.guards[i].peeks > stay || p.guards[i].empty_peeks >= 2 {
+        move_on(mut p, i, mut w, mut k, c, far, now, mut out)
+        return
+    }
+    p.guards[i].phase = .Peeking
+    p.guards[i].phase_until = now + 1700.0 + 1500.0 * p.random.next()
+}
+
+priv fn move_on<W: amon.sim.CollisionWorld>(mut p: Post, i: u64, mut w: W, mut k: amon.sim.Scratch, c: Contact, far: bool, now: f64, mut out: Vec<Order>) {
+    if p.guards[i].empty_peeks >= 2 && !far && !p.guards[i].fled && now - c.at > 3000.0 {
+        // No está donde lo vio: a buscarlo.
+        set_mood(mut p.guards[i], Mood.SEARCH, now)
+        for one in mut p.guards[i].contacts { if one.id == c.id { one.at = one.at.min(now - LOST_MS) } }
+        halt(mut p.guards[i])
+        return
+    }
+    find_cover(mut p, i, mut w, mut k, c, far, now, mut out)
+    if p.guards[i].phase != .Moving { p.guards[i].phase = .Free }
+}
+
+/// La cura hace efecto recién al terminar.
+priv fn finish_cure(mut g: Guard, now: f64) {
+    if g.heal_until == 0.0 || now < g.heal_until { return }
+    g.heal_until = 0.0
+    g.heals -= 1
+    g.hp = std.num.min(max_hp(g.rank), g.hp + HEAL_HP)
+}
+
+/// Malherido y sin enemigo a la vista: antes de salir a buscarlo se cura donde está. `true` = está en eso.
+priv fn patch_up(mut g: Guard, now: f64) -> bool {
+    finish_cure(mut g, now)
+    if g.heal_until > now { return true }
+    if health(g) >= HEAL_BELOW || g.heals == 0 { return false }
+    halt(mut g)
+    g.crouch = true
+    g.aiming = false
+    g.heal_until = now + HEAL_MS
+    true
+}
+
+/// El gatillo, en cada paso: tira si lo ve; el que fija, también a donde lo vio recién.
+priv fn use_weapon<W: amon.sim.CollisionWorld>(mut p: Post, i: u64, mut w: W, mut k: amon.sim.Scratch, now: f64, mut out: Vec<Order>) {
+    if p.guards[i].heal_until > now {
+        // Curarse es quieto y escondido: si se tiene que mover, lo deja.
+        if p.guards[i].phase == .Hiding {
+            p.guards[i].aiming = false
+            return
+        }
+        p.guards[i].heal_until = 0.0
+    }
+    finish_cure(mut p.guards[i], now)
+    let .Some(c) = p.guards[i].threat(now) else { return }
+    if now < p.guards[i].stunned_until { look_at(mut p.guards[i], c.x, c.y + 1.2, c.z); return }
+    if !c.known || (!c.visible && now - c.at > 4000.0) {
+        if p.guards[i].travel == .Going && now - c.at > 1500.0 { look_along(mut p, i, now, 0.4) } else { look_at(mut p.guards[i], c.x, c.y + 1.2, c.z) }
+        return
+    }
+    let away = (c.x - p.guards[i].state.x).hypot(c.z - p.guards[i].state.z)
+    let running = p.guards[i].travel == .Going && p.guards[i].pace == .Run
+    // Corriendo no tira: con el enemigo a la vista y cerca, va caminando y tirando.
+    if running {
+        if c.visible && away < 24.0 && now - p.guards[i].hurt_at > 900.0 && p.guards[i].loaded > 0 && !p.guards[i].fled { p.guards[i].pace = .Walk } else {
+            if away < 30.0 { look_at(mut p.guards[i], c.x, c.y + 1.2, c.z) } else { look_along(mut p, i, now, 0.3) }
+            return
+        }
+    }
+    let press = !c.visible && p.guards[i].role == .Fix && p.guards[i].phase == .Peeking && now - c.seen_at < 3500.0 && c.blur < 3.0 && drill_of(p.guards[i].weapon).burst > 2
+    if !c.visible && !press { look_at(mut p.guards[i], c.x, c.y + 1.2, c.z); return }
+    if shoot_at(mut p, i, mut w, mut k, c, now, press, mut out) && p.guards[i].travel == .Still && p.guards[i].phase != .Hiding {
+        // Un compañero en el medio: se corre.
+        dodge(mut p, i, c)
+    }
+}
+
+// ───────────────────────────── buscar y volver ─────────────────────────────
+
+/// Va a donde lo perdió y revisa los rincones de alrededor, cada uno el suyo.
+priv fn search<W: amon.sim.CollisionWorld>(mut p: Post, i: u64, mut _w: W, mut _k: amon.sim.Scratch, now: f64, mut out: Vec<Order>) {
+    if patch_up(mut p.guards[i], now) { return }
+    p.guards[i].aiming = true
+    p.guards[i].crouch = false
+    let last: Option<Contact> = .None
+    for c in p.guards[i].contacts { if (c.known || c.loud) && (last is .None || (last is .Some(l) && c.at > l.at)) { last = .Some(c) } }
+    let tired = now - p.guards[i].mood_at > SEARCH_MS
+    if tired || last.is_none() {
+        for m in 0..p.guards.len() { if m != i && p.guards[m].mood == Mood.SEARCH { p.guards[m].spoke_at = now } }
+        speak(mut p, i, amon.protocol.GuardCall.CLEAR, now, mut out)
+        p.guards[i].contacts.clear()
+        p.guards[i].fled = false
+        p.guards[i].aiming = false
+        set_mood(mut p.guards[i], Mood.RETURN, now)
+        halt(mut p.guards[i])
+        return
+    }
+    if p.guards[i].travel == .Going || p.guards[i].travel == .Waiting {
+        look_along(mut p, i, now, 0.7)
+        return
+    }
+    if p.guards[i].goal != NO_NODE && p.guards[i].travel == .Still {
+        // Llegó: mira alrededor un momento.
+        halt(mut p.guards[i])
+        p.guards[i].pause_until = now + 1300.0 + 1400.0 * p.random.next()
+    }
+    if now < p.guards[i].pause_until {
+        let center = p.guards[i].yaw
+        gaze(mut p.guards[i], mut p.random, now, center, 1.7)
+        return
+    }
+    let .Some(c) = last else { return }
+    p.guards[i].search_left += 1
+    // Recarga con calma antes de seguir.
+    if p.guards[i].search_left == 1 { start_reload(mut p, i, now, mut out) }
+    if p.guards[i].search_left == 1 && !p.guards[i].fled {
+        if p.map.nearest(c.x + c.vx, c.y, c.z + c.vz, 8) is .Some(n) && is_free(p, i, n, 2.0) {
+            go(mut p.guards[i], n, .Walk)
+            return
+        }
+    }
+    let s = p.guards[i].state
+    let best: Option<u32> = .None
+    let least = std.f64.INFINITY
+    for _ in 0u32..14 {
+        if p.covers.list.is_empty() { break }
+        let one = p.covers.list[(p.random.next() * p.covers.list.len().to_f64()).floor().to_u64()]
+        let q = p.map.point(one.node)
+        let from_him = (q.x - c.x).hypot(q.z - c.z) + (q.y - c.y).abs() * 2.0
+        let from_me = (q.x - s.x).hypot(q.z - s.z) + (q.y - s.y).abs() * 2.0
+        let cost = from_him + from_me * 0.5 + (if from_me < 4.0 { 15.0 } else { 0.0 })
+        if cost >= least || !is_free(p, i, one.node, 4.0) { continue }
+        least = cost
+        best = .Some(one.node)
+    }
+    if best is .Some(n) { go(mut p.guards[i], n, .Walk) } else { p.guards[i].pause_until = now + 1500.0 }
+}

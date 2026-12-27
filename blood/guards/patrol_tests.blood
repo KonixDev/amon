@@ -1,0 +1,82 @@
+/// Diez minutos de ronda en cada edificio, con la física de los jugadores: sin trabarse, sin atravesar nada, sin caerse y
+/// sin quedar uno encima de otro.
+namespace amon.guards
+
+/// ¿El centro del cuerpo quedó adentro de algo macizo?
+priv fn inside_wall(mut w: Yard, mut found: Vec<amon.sim.Collider>, s: amon.sim.PlayerState) -> bool {
+    found.clear()
+    w.colliders(s.x - 0.1, s.z - 0.1, s.x + 0.1, s.z + 0.1, mut found)
+    for c in found {
+        if c.y + c.hy < s.y + 0.55 || c.y - c.hy > s.y + 1.7 { continue }
+        let (sin, cos) = c.yaw.sin_cos()
+        let dx = s.x - c.x
+        let dz = s.z - c.z
+        if (dx * cos - dz * sin).abs() < c.hx && (dx * sin + dz * cos).abs() < c.hz { return true }
+    }
+    false
+}
+
+priv fn patrol(kind: u8, heading: u64, seed: u32, minutes: u64, floors: f64) {
+    let crew: Vec<(u8, u8)> = if kind < 2 { [(amon.protocol.GuardRank.LOOKOUT, amon.protocol.ItemId.PISTOL_9MM)] } else { [] }
+    let a = arena_with(kind, heading, seed, [], crew)
+    populate(mut a)
+    let many = a.post.guards.len()
+    let stuck: Vec<u64> = Vec.filled(many, 0)
+    let last: Vec<amon.sim.PlayerState> = []
+    for g in a.post.guards { last.push(g.state) }
+    let walked: Vec<f64> = Vec.filled(many, 0.0)
+    let close: u64 = 0
+    let worst_close: u64 = 0
+    let failed: u64 = 0
+    // Altura de la última pisada de cada uno.
+    let floor: Vec<f64> = []
+    for g in a.post.guards { floor.push(g.state.y) }
+    let highest = std.f64.NEG_INFINITY
+    let visited: Set<u32> = Set.new()
+    let found: Vec<amon.sim.Collider> = []
+    for n in 0..minutes * 60 * 30 {
+        tick(mut a)
+        let crowded = false
+        for i in 0..many {
+            let s = a.post.guards[i].state
+            let travel = a.post.guards[i].travel
+            assert a.post.guards[i].mood == Mood.ROUTINE
+            // Bajando una escalera puede saltearse un escalón; más que eso es caerse de un borde.
+            if s.grounded { floor[i] = s.y }
+            assert floor[i] - s.y < amon.sim.STEP_HEIGHT && (s.y - last[i].y).abs() < 0.5
+            let moved = (s.x - last[i].x).hypot(s.z - last[i].z)
+            walked[i] += moved
+            stuck[i] = if travel == .Going && moved < 0.01 { stuck[i] + 1 } else { 0 }
+            // Dos segundos queriendo avanzar sin moverse es estar trabado.
+            assert stuck[i] < 60
+            if travel == .Failed { failed += 1 }
+            highest = highest.max(s.y - SITE_Y)
+            last[i] = s
+            for node in a.post.guards[i].beat {
+                let q = a.post.map.point(node)
+                if (q.x - s.x).hypot(q.z - s.z) < 0.6 && (q.y - s.y).abs() < 0.6 { let _ = visited.insert(node) }
+            }
+            for m in i + 1..many {
+                let t = a.post.guards[m].state
+                if (t.x - s.x).hypot(t.z - s.z) < 0.5 && (t.y - s.y).abs() < 1.5 { crowded = true }
+            }
+        }
+        close = if crowded { close + 1 } else { 0 }
+        worst_close = std.num.max(worst_close, close)
+        if n % 11 == 0 { for i in 0..many { let s = a.post.guards[i].state; assert !inside_wall(mut a.yard, mut found, s) } }
+    }
+    assert worst_close < 45 && failed < 90 && visited.len() >= many * 2
+    assert highest > floors
+    for i in 0..many { if a.post.guards[i].beat.len() > 2 { assert walked[i] > minutes.to_f64() * 15.0 } }
+}
+
+test "ronda de diez minutos: faro y estación de servicio" {
+    patrol(0, 5, 3, 10, 15.0)
+    patrol(1, 40, 3, 10, 0.1)
+}
+test "ronda de diez minutos: estación de tren" { patrol(2, 24, 5, 10, 0.6) }
+test "ronda de diez minutos: frigorífico" { patrol(3, 20, 6, 10, 4.0) }
+test "ronda de diez minutos: cantera" { patrol(4, 26, 7, 10, 0.1) }
+// El radar es el más grande: los diez minutos van en dos mitades, con otra semilla y otro rumbo.
+test "ronda de cinco minutos: base de radar" { patrol(5, 17, 8, 5, 4.0) }
+test "ronda de otros cinco minutos: base de radar" { patrol(5, 34, 9, 5, 4.0) }

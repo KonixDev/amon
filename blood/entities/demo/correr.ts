@@ -1,7 +1,9 @@
 /**
  * Compila la escena, la sirve en un puerto libre y saca capturas en Chrome: una general y, con `--armas`, una por
- * objeto en la mano (en la cadera y apuntando; `--desde=48` saltea los anteriores). Desde la raíz del repo:
- *   bun blood/entities/demo/correr.ts [carpeta] [--armas]     en /tmp/amon-c1172/entidades
+ * objeto en la mano (en la cadera y apuntando; `--desde=48` saltea los anteriores). Con `--guardias`, los tres rangos de
+ * cerca, a 30 y a 60 m, cada arma en las posturas difíciles, y cuánto cuestan doce guardias contra doce jugadores.
+ * Desde la raíz del repo:
+ *   bun blood/entities/demo/correr.ts [carpeta] [--armas] [--guardias]     en /tmp/amon-c1172/entidades
  *   bun blood/entities/demo/correr.ts [carpeta] --armas 60,65            solo esos `ItemId`
  *   bun blood/entities/demo/correr.ts --servir                la deja abierta para mirarla a mano
  * La página es la de la demo de `gfx`.
@@ -30,7 +32,7 @@ const server = Bun.serve({
 })
 console.log(`escena en ${server.url}`)
 
-interface Shown { gfx?: { failed?: string; ready?: boolean; frames?: number }; pin?: (item: number, aim: number) => void }
+interface Shown { gfx?: { failed?: string; ready?: boolean; frames?: number }; pin?: (item: number, aim: number) => void; look?: (which: number) => void }
 
 if (!process.argv.includes('--servir')) {
   const { chromium } = await import('playwright')
@@ -54,9 +56,10 @@ if (!process.argv.includes('--servir')) {
         const { exports } = await real(module, imports)
         const init = exports['demo_init'] as (...a: number[]) => bigint
         const pin = exports['demo_pin'] as (h: bigint, item: number, aim: number) => void
+        const look = exports['demo_look'] as (h: bigint, which: number) => void
         return { exports: { ...exports, demo_init: (...a: number[]) => {
           const h = init(...a)
-          Object.assign(window, { pin: (item: number, aim: number) => { pin(h, item, aim) } })
+          Object.assign(window, { pin: (item: number, aim: number) => { pin(h, item, aim) }, look: (which: number) => { look(h, which) } })
           return h
         } } }
       },
@@ -89,6 +92,19 @@ if (!process.argv.includes('--servir')) {
         await page.waitForTimeout(700)
         await page.screenshot({ path: join(output, `mano-${String(item).padStart(2, '0')}${aim ? '-apuntando' : ''}.png`) })
       }
+    }
+  }
+  if (process.argv.includes('--guardias')) {
+    const views = ['vigia', 'soldado', 'pesado', 'a-30-m', 'a-60-m', 'armas', 'armas-de-costado', 'doce-jugadores', 'doce-guardias']
+    for (const [i, name] of views.entries()) {
+      await page.evaluate((which) => { (window as unknown as Shown).look?.(which) }, i + 1)
+      await page.waitForTimeout(i < 3 ? 6000 : 3500)
+      // Tres momentos: la mano que recarga y las piernas que corren no paran quietas.
+      for (const moment of [1, 2, 3]) {
+        await page.screenshot({ path: join(output, `guardias-${name}-${moment}.png`) })
+        await page.waitForTimeout(350)
+      }
+      console.log(name, JSON.stringify(await page.evaluate(() => (window as unknown as Shown).gfx)))
     }
   }
   console.log(`capturas en ${output} · ${problems} problemas`)

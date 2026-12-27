@@ -34,6 +34,8 @@ pub fn image(h: u64, id: u32, image: u32, width: u32, height: u32) { amon.entiti
 pub fn stat(h: u64, what: u32) -> u32 needs { amon.web.Gl } { amon.entities.demo.stat(h, what) }
 @export("demo_pin")
 pub fn pin(h: u64, item: u32, aim: u32) { amon.entities.demo.pin(h, item, aim) }
+@export("demo_look")
+pub fn look(h: u64, which: u32) { amon.entities.demo.look(h, which) }
 `
 
 /** Devuelve la carpeta con `demo.wasm`. */

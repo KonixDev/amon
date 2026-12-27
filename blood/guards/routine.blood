@@ -1,0 +1,216 @@
+/// La rutina: rondas por todos los pisos, paradas para mirar, puestos altos de los vigías y charlas de a dos.
+namespace amon.guards
+
+/// De cuántos nodos al azar salen los lugares de ronda.
+priv const SAMPLES: u64 = 420
+/// Un piso de diferencia aleja tanto como estos metros: así la ronda sube.
+priv const FLOOR_WEIGHT: f64 = 4.0
+priv const CHAT_EVERY: f64 = 55000.0
+priv const CHAT_REACH: f64 = 30.0
+
+priv fn spread(a: amon.protocol.Vec3, b: amon.protocol.Vec3) -> f64 { (a.x - b.x).hypot(a.z - b.z) + (a.y - b.y).abs() * FLOOR_WEIGHT }
+
+/// Reparte los lugares de ronda: empieza por los del botín y sigue siempre por el más lejano a los que ya están.
+priv fn pick_places(mut p: Post) {
+    let wanted = std.num.min(24, 6 + p.guards.len() * 3)
+    let bait: Vec<amon.sites.Spot> = []
+    p.place.spots(mut bait)
+    let chosen: Vec<amon.protocol.Vec3> = []
+    for b in bait {
+        if p.map.nearest(b.x, b.y, b.z, 3) is .Some(n) {
+            let q = p.map.point(n)
+            let near = false
+            for o in chosen { if spread(o, q) < 7.0 { near = true } }
+            if near || p.places.len() >= wanted / 2 { continue }
+            p.places.push(n)
+            chosen.push(q)
+        }
+    }
+    let pool: Vec<u32> = []
+    let count = p.map.count().to_f64()
+    for _ in 0..SAMPLES * 6 {
+        if pool.len() >= SAMPLES { break }
+        let n = (p.random.next() * count).floor().to_u32()
+        if !p.map.reached(n) || (p.map.flags[n] & NodeFlag.TIGHT) != 0 { continue }
+        let q = p.map.point(n)
+        let out = (q.x - p.place.x).hypot(q.z - p.place.z)
+        // El descampado de alrededor no hace falta caminarlo entero.
+        if out > p.place.radius * 0.9 || (out > p.place.radius * 0.6 && p.random.next() < 0.6) { continue }
+        pool.push(n)
+    }
+    let gap: Vec<f64> = []
+    for n in pool {
+        let q = p.map.point(n)
+        let least: f64 = 1.0e9
+        for o in chosen { least = least.min(spread(o, q)) }
+        gap.push(least)
+    }
+    while p.places.len() < wanted && !pool.is_empty() {
+        let best: u64 = 0
+        for n in 1u64..pool.len() { if gap[n] > gap[best] { best = n } }
+        if gap[best] < 6.0 { break }
+        p.places.push(pool[best])
+        let q = p.map.point(pool[best])
+        for n in 0..pool.len() { gap[n] = gap[n].min(spread(p.map.point(pool[n]), q)) }
+    }
+}
+
+/// Metros que se ven desde ahí, en promedio.
+priv fn view_from<W: amon.sim.CollisionWorld>(m: StepMap, mut w: W, mut k: amon.sim.Scratch, node: u32) -> f64 {
+    let q = m.point(node)
+    let total = 0.0
+    for d in 0u64..12 {
+        let (sin, cos) = (d.to_f64() * std.f64.TAU / 12.0).sin_cos()
+        let hit = amon.sim.RayHit {}
+        let ray = amon.sim.Ray { ox: q.x, oy: q.y + amon.sim.EYE_HEIGHT, oz: q.z, dx: cos, dy: 0.0, dz: sin, max: 70.0 }
+        total += if amon.sim.raycast_world(mut w, ray, mut hit, mut k) { hit.distance } else { 70.0 }
+    }
+    total / 12.0 + (q.y - m.place.y) * 4.0
+}
+
+/// La ronda de cada uno. Los vigías se quedan con los dos lugares de mejor vista; los que caminan se reparten todos los
+/// demás, cada lugar para el que lo tiene más a mano.
+priv fn share_beats<W: amon.sim.CollisionWorld>(mut p: Post, mut w: W, mut k: amon.sim.Scratch) {
+    if p.places.is_empty() || p.guards.is_empty() { return }
+    let views: Vec<f64> = []
+    for n in p.places { views.push(view_from(p.map, mut w, mut k, n)) }
+    let walkers: Vec<u64> = []
+    for i in 0..p.guards.len() {
+        p.guards[i].beat.clear()
+        if p.guards[i].rank != amon.protocol.GuardRank.LOOKOUT || p.guards.len() == 1 { walkers.push(i); continue }
+        for _ in 0u64..2 {
+            let best: Option<u64> = .None
+            for n in 0..p.places.len() {
+                let taken = false
+                for g in p.guards { if g.beat.contains(p.places[n]) { taken = true } }
+                if !taken && (best is .None || (best is .Some(b) && views[n] > views[b])) { best = .Some(n) }
+            }
+            if best is .Some(b) { p.guards[i].beat.push(p.places[b]) }
+        }
+    }
+    for i in walkers { p.guards[i].beat.clear() }
+    // Cada uno arranca de un lugar apartado de los otros; después, cada lugar va al que más cerca le queda y menos tiene.
+    for n in 0..p.places.len() {
+        let q = p.map.point(p.places[n])
+        let best = walkers[0]
+        let least = std.f64.INFINITY
+        for i in walkers {
+            let cost = p.guards[i].beat.len().to_f64() * 14.0
+            if p.guards[i].beat.is_empty() { cost = -1.0 }
+            else {
+                let near = std.f64.INFINITY
+                for b in p.guards[i].beat { near = near.min(spread(p.map.point(b), q)) }
+                cost += near
+            }
+            if cost < least { least = cost; best = i }
+        }
+        p.guards[best].beat.push(p.places[n])
+    }
+    for i in walkers { order_beat(p.map, mut p.guards[i].beat) }
+}
+
+/// Siempre al más cercano de los que faltan.
+priv fn order_beat(m: StepMap, mut beat: Vec<u32>) {
+    for i in 1u64..beat.len() {
+        let best = i
+        for n in i..beat.len() { if spread(m.point(beat[n]), m.point(beat[i - 1])) < spread(m.point(beat[best]), m.point(beat[i - 1])) { best = n } }
+        beat.swap(i, best)
+    }
+}
+
+priv fn routine(mut p: Post, i: u64, now: f64, mut out: Vec<Order>) {
+    if p.guards[i].beat.is_empty() { return }
+    p.guards[i].crouch = false
+    if p.guards[i].mood != Mood.RETURN && p.guards[i].mood != Mood.ROUTINE { set_mood(mut p.guards[i], Mood.RETURN, now) }
+    if p.guards[i].chat_with is .Some(m) {
+        chat(mut p, i, m, now, mut out)
+        return
+    }
+    let node = p.guards[i].beat[p.guards[i].beat_at % p.guards[i].beat.len()]
+    if p.guards[i].travel == .Going || p.guards[i].travel == .Waiting {
+        look_along(mut p, i, now, 0.45)
+        return
+    }
+    if p.guards[i].travel == .Failed {
+        // Ese lugar no se pudo: sigue con el próximo.
+        p.guards[i].beat_at += 1
+        halt(mut p.guards[i])
+        p.guards[i].pause_until = now + 800.0
+        return
+    }
+    if arrived(p.guards[i], node) {
+        halt(mut p.guards[i])
+        set_mood(mut p.guards[i], Mood.ROUTINE, now)
+        p.guards[i].beat_at += 1
+        let long = if p.guards[i].rank == amon.protocol.GuardRank.LOOKOUT { 22000.0 } else { 5000.0 }
+        p.guards[i].pause_until = now + long * (0.5 + p.random.next())
+        let start = p.guards[i].loaded
+        if amon.game.ranged_of(p.guards[i].weapon) is .Some(def) && start < def.magazine { start_reload(mut p, i, now, mut out) }
+        return
+    }
+    if now < p.guards[i].pause_until {
+        let center = p.guards[i].yaw
+        gaze(mut p.guards[i], mut p.random, now, center, 1.5)
+        return
+    }
+    if invite(mut p, i, now) { return }
+    go(mut p.guards[i], node, if p.guards[i].mood == Mood.RETURN { .Walk } else { .Stroll })
+}
+
+/// Cada tanto, uno que terminó su parada se acerca a charlar con el que tenga más a mano.
+priv fn invite(mut p: Post, i: u64, now: f64) -> bool {
+    if now < p.chat_next || p.guards[i].mood != Mood.ROUTINE { return false }
+    let s = p.guards[i].state
+    let best: Option<u64> = .None
+    let least = CHAT_REACH
+    for m in 0..p.guards.len() {
+        if m == i || !p.guards[m].alive() || p.guards[m].mood != Mood.ROUTINE || p.guards[m].travel != .Still || p.guards[m].chat_with.is_some() { continue }
+        let away = (p.guards[m].state.x - s.x).hypot(p.guards[m].state.z - s.z) + (p.guards[m].state.y - s.y).abs() * 3.0
+        if away < least { least = away; best = .Some(m) }
+    }
+    let .Some(m) = best else { return false }
+    let t = p.guards[m].state
+    let .Some(there) = p.map.nearest(t.x, t.y, t.z, 1) else { return false }
+    // A un paso y medio del otro.
+    for n in 0u64..8 {
+        let .Some(one) = p.map.next(there, n) else { continue }
+        let .Some(two) = p.map.next(one, n) else { continue }
+        let at = p.map.next(two, n) ?? two
+        if !is_free(p, i, at, 0.9) { continue }
+        p.chat_next = now + CHAT_EVERY * (0.7 + 0.6 * p.random.next())
+        p.guards[i].chat_with = .Some(m)
+        p.guards[i].chat_at = 0.0
+        p.guards[m].chat_with = .Some(i)
+        p.guards[m].chat_at = 0.0
+        p.guards[m].pause_until = now + 40000.0
+        go(mut p.guards[i], at, .Stroll)
+        return true
+    }
+    false
+}
+
+priv fn chat(mut p: Post, i: u64, m: u64, now: f64, mut out: Vec<Order>) {
+    let other = p.guards[m].alive() && p.guards[m].mood == Mood.ROUTINE && p.guards[m].chat_with == .Some(i)
+    if !other || p.guards[i].travel == .Failed || (p.guards[i].chat_at > 0.0 && now > p.guards[i].chat_at) {
+        p.guards[i].chat_with = .None
+        p.guards[i].pause_until = now + 1000.0
+        halt(mut p.guards[i])
+        return
+    }
+    let t = p.guards[m].state
+    let s = p.guards[i].state
+    if p.guards[i].travel == .Going || p.guards[i].travel == .Waiting { look_along(mut p, i, now, 0.3); return }
+    if (t.x - s.x).hypot(t.z - s.z) > 3.0 {
+        let center = p.guards[i].yaw
+        gaze(mut p.guards[i], mut p.random, now, center, 1.2)
+        return
+    }
+    look_at(mut p.guards[i], t.x, t.y + 1.6, t.z)
+    if p.guards[i].chat_at == 0.0 {
+        // Empieza cuando están los dos: terminan juntos.
+        let until = now + 9000.0 + 9000.0 * p.random.next()
+        p.guards[i].chat_at = until
+        p.guards[m].chat_at = until
+    }
+    if now - p.guards[i].spoke_at > 5200.0 && now - p.guards[m].spoke_at > 2600.0 { speak(mut p, i, amon.protocol.GuardCall.CHAT, now, mut out) }
+}

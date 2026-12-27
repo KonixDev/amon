@@ -75,6 +75,7 @@ pub fn Game.new(config: Config, move world: amon.worldgen.World, move saved: Sav
         place_secure_pieces(mut core)
         place_site_pieces(mut core)
     }
+    if config.guards { make_wards(mut core) }
     Game { config: config.clone(), core: move core, start_ms: now_ms, day_time, banned: move banned, known: move known }
 }
 
@@ -100,6 +101,7 @@ pub fn Game.disconnect(mut g: Game, conn: u32) {
     g.core.players.rows[i].open = 0
     cancel_queue(mut g.core, id)
     part_from_team(mut g.core, id)
+    guards_forget(mut g.core, id)
     let .Some(player) = g.core.take_player(id) else { return }
     let text = Texts.left(player.name)
     g.core.leaving.push(move player)
@@ -329,6 +331,7 @@ priv fn Game.tick(mut g: Game, time: f64, backlog: Vec<Backlog>) {
     step_circuits(mut g.core)
     step_explosives(mut g.core)
     step_upkeep(mut g.core)
+    step_guards(mut g.core, elapsed, g.day_time, g.executed)
     step_projectiles(mut g.core)
     step_animals(mut g.core, g.day_time, second)
     let round = g.core.terrain.round
@@ -424,7 +427,12 @@ priv fn Game.act(mut g: Game, player: u32, message: amon.protocol.ClientMessage,
             g.core.players.rows[i].heal_at = .None
             swing(mut g.core, player, yaw, pitch, time, at)
         }
-        .Reload => amon.game.start_reload(mut g.core.players.rows[i].fire, mut g.core.players.rows[i].inventory, at)
+        .Reload => {
+            let code = amon.game.start_reload(mut g.core.players.rows[i].fire, mut g.core.players.rows[i].inventory, at)
+            let s = g.core.players.rows[i].state
+            if code == ok { g.core.noise(amon.guards.NoiseKind.RELOAD, s.x, s.y, s.z, player) }
+            code
+        }
         .SelectSlot { slot } => {
             if slot >= amon.game.BELT_SLOTS { return invalid }
             let next = g.core.players.rows[i].fire
@@ -524,6 +532,7 @@ priv fn Game.step_body(mut g: Game, player: u32, elapsed: f64) {
         close_if_far(mut g.core, player)
     }
     let .Some(k) = g.core.players.at(player) else { return }
+    if !g.core.players.rows[k].dead { step_noise(mut g.core, k) }
     g.core.players.rows[k].remember(now)
     g.core.entity_grid.place(player, g.core.players.rows[k].state.x, g.core.players.rows[k].state.z)
 }
@@ -534,6 +543,7 @@ priv fn Game.every_second(mut g: Game) {
     refill_crates(mut g.core)
     renew_rooms(mut g.core)
     step_radiation(mut g.core)
+    tend_guards(mut g.core)
     sync_all_claims(mut g.core)
     expire_team_things(mut g.core)
     let i = g.core.bags.len()

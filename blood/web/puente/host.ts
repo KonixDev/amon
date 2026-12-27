@@ -257,6 +257,8 @@ export function pageHost(module: () => Module, blobs: Blobs, { canvas, dom, audi
       const samples = module().copy(pointer, (count >>> 0) * 4)
       return audio.add(new Float32Array(samples.buffer), rate >>> 0)
     },
+    web_sound_load: (pointer: number, size: number, count: number, step: number) =>
+      audio.load(download(module().text(pointer, size)), count >>> 0, step),
     web_sound_play: (sound: number, volume: number, rate: number, x: number, y: number, z: number) => { audio.play(sound, volume, rate, x, y, z) },
 
     web_sound_volume: (effects: number, ambience: number) => { audio.setVolume(effects, ambience) },

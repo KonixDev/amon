@@ -3,6 +3,7 @@ import { buildAnimals } from './animals.ts'
 import { buildClothes } from './clothes.ts'
 import { creditsMarkdown } from './credits.ts'
 import { buildProps, buildWeapons } from './gear.ts'
+import { buildGuards } from './guards.ts'
 import { buildHands } from './hands.ts'
 import { buildIcons } from './icons.ts'
 import { buildArms, buildFood, buildPlaceables } from './items.ts'
@@ -13,6 +14,7 @@ import { buildPlayer } from './player.ts'
 import { buildRocks } from './rocks.ts'
 import { buildTerrain } from './terrain.ts'
 import { buildTrees } from './trees.ts'
+import { buildVoices } from './voices.ts'
 
 const GROUPS: Readonly<Record<string, () => Promise<void>>> = {
   terrain: buildTerrain,
@@ -26,8 +28,10 @@ const GROUPS: Readonly<Record<string, () => Promise<void>>> = {
   build: buildPieces,
   player: buildPlayer,
   clothes: buildClothes,
+  guards: buildGuards,
   hands: buildHands,
   animals: buildAnimals,
+  voices: buildVoices,
   icons: buildIcons,
 }
 

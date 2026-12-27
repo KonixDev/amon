@@ -1,0 +1,495 @@
+/// Asaltar un sitio con guardias. `radar-solo` entra de frente: camina hasta verlos y les tira. `radar-grupo` va en equipo:
+/// avanza por tramos sin separarse, y al ver a uno cada cual busca atrás de qué ponerse, asoma, tira y se cura agachado.
+namespace amon.bots
+
+pub struct RaidOptions {
+    /// Nombre del sitio, como en `/tp`.
+    pub site: str = "radar_base"
+    /// `smg`, `rifle` o `mixto` (de a tres, uno con rifle).
+    pub weapon: str = "mixto"
+    /// Segundos que se le dan al puesto para armarse, antes de acercarse.
+    pub wait: f64 = 20.0
+}
+
+priv const FAR_AWAY: u32 = 330
+priv const NEAR: u32 = 120
+/// Más lejos no vale la pena tirar, por arma.
+priv const SMG_REACH: f64 = 58.0
+priv const RIFLE_REACH: f64 = 140.0
+priv const REACTION_MS: f64 = 300.0
+/// Error de puntería al empezar a apuntar y el que queda, en radianes.
+priv const AIM_FIRST: f64 = 0.035
+priv const AIM_STEADY: f64 = 0.007
+priv const AIM_SETTLE_MS: f64 = 550.0
+/// En equipo: cuánto se separan, cuánto avanzan de una y cuánto esperan sin ver a nadie.
+priv const SPREAD: f64 = 9.0
+priv const LEG: u64 = 18
+priv const QUIET_MS: f64 = 2500.0
+/// Lo que el primero espera a un compañero antes de seguir sin él.
+priv const PATIENCE_MS: f64 = 12000.0
+/// Desde más lejos que esto no se gana nada tirando: se avanza de a uno, de cubierta en cubierta, mientras los demás tiran.
+priv const CLOSE_IN: f64 = 38.0
+priv const TURN_MS: f64 = 4500.0
+priv const COVER_REACH: f64 = 11.0
+priv const COVER_TRIES: u64 = 36
+
+pub fn is_raid(m: Mode) -> bool { m == .RaidSolo || m == .RaidGroup }
+
+@derive(Copy, Eq)
+priv enum Stage { Gear, Waiting, Fight }
+
+/// Atrás de qué se pone: donde se esconde, donde asoma y si alcanza con pararse.
+@derive(Copy)
+priv struct Hideout { hide: amon.protocol.Vec3, peek: amon.protocol.Vec3, stand: bool, from: amon.protocol.Vec3 }
+
+pub struct Raider {
+    options: RaidOptions = RaidOptions {}
+    stage: Stage = .Gear
+    weapon: u8 = amon.protocol.ItemId.SMG
+    said: bool = false
+    until: f64 = 0.0
+    route: Vec<amon.protocol.Vec3> = []
+    step: u64 = 0
+    route_at: f64 = 0.0
+    check_at: f64 = 0.0
+    from: Point = Point {}
+    /// A quién le tira, desde cuándo lo ve y cuándo lo vio por última vez.
+    target: u32 = 0
+    seen_from: f64 = 0.0
+    seen_at: f64 = -1.0e9
+    threat: Option<amon.protocol.Vec3> = .None
+    look_at: f64 = 0.0
+    side: f64 = 1.0
+    side_until: f64 = 0.0
+    hideout: Option<Hideout> = .None
+    hideout_at: f64 = 0.0
+    /// Su último salto hacia adelante.
+    leap_at: f64 = 0.0
+    /// Desde cuándo espera a los que faltan llegar.
+    waits_from: f64 = 0.0
+    /// Asomado hasta `peek_until`; después, escondido hasta `hide_until`.
+    peek_until: f64 = 0.0
+    hide_until: f64 = 0.0
+    healing_until: f64 = 0.0
+    reloading_until: f64 = 0.0
+}
+
+/// Empezó la pelea.
+pub fn Raider.fighting(r: Raider) -> bool { r.stage == .Fight }
+
+priv fn guard_seen(b: Bot, id: u32) -> Option<amon.protocol.PlayerSnapshot> {
+    for p in b.players { if p.id == id && (p.flags & amon.protocol.PlayerFlag.DEAD) == 0 { return .Some(p) } }
+    .None
+}
+priv fn chest(p: amon.protocol.PlayerSnapshot) -> amon.protocol.Vec3 {
+    amon.protocol.Vec3 { x: p.x, y: p.y + (if (p.flags & amon.protocol.PlayerFlag.CROUCHING) != 0 { 0.75 } else { 1.15 }), z: p.z }
+}
+priv fn apart(a: amon.protocol.Vec3, b: amon.protocol.Vec3) -> f64 { (a.x - b.x).hypot(a.y - b.y).hypot(a.z - b.z) }
+priv fn clear_line(mut w: Field, mut k: amon.sim.Scratch, a: amon.protocol.Vec3, b: amon.protocol.Vec3) -> bool {
+    let hit = amon.sim.RayHit {}
+    !amon.sim.raycast_world(mut w, amon.sim.ray_between(a.x, a.y, a.z, b.x, b.y, b.z), mut hit, mut k)
+}
+
+/// El pecho o la cabeza, lo que se le vea.
+priv fn visible_part(b: Bot, mut w: Field, mut k: amon.sim.Scratch, p: amon.protocol.PlayerSnapshot) -> Option<amon.protocol.Vec3> {
+    let body = chest(p)
+    if clear_line(mut w, mut k, b.eyes(), body) { return .Some(body) }
+    let head = amon.protocol.Vec3 { y: body.y + 0.45, ..body }
+    if clear_line(mut w, mut k, b.eyes(), head) { .Some(head) } else { .None }
+}
+
+/// A quién tirarle: el que ya está peleando el equipo si se lo ve; si no, el más cercano a la vista.
+priv fn pick_target(mut r: Raider, b: Bot, mut w: Field, mut k: amon.sim.Scratch, mates: Vec<Mate>, now: f64) -> Option<amon.protocol.Vec3> {
+    let reach = if r.weapon == amon.protocol.ItemId.BOLT_RIFLE { RIFLE_REACH } else { SMG_REACH }
+    // De a varios por paso, el que ya tiene se mira siempre; los demás, unas veces por segundo.
+    if guard_seen(b, r.target) is .Some(p) && apart(chest(p), b.eyes()) < reach && visible_part(b, mut w, mut k, p) is .Some(at) {
+        if now - r.seen_at > 700.0 { r.seen_from = now }
+        r.seen_at = now
+        r.threat = .Some(at)
+        return .Some(at)
+    }
+    if now < r.look_at { return .None }
+    r.look_at = now + 120.0
+    let best: Option<amon.protocol.Vec3> = .None
+    let who: u32 = 0
+    let least = std.f64.INFINITY
+    for id in b.guards {
+        let .Some(p) = guard_seen(b, id) else { continue }
+        let far = apart(chest(p), b.eyes())
+        if b.mode == .RaidGroup { for m in mates { if m.target == id && m.playing { far *= 0.5 } } }
+        if far >= least || apart(chest(p), b.eyes()) > reach { continue }
+        let .Some(at) = visible_part(b, mut w, mut k, p) else { continue }
+        least = far
+        best = .Some(at)
+        who = id
+    }
+    if best is .Some(at) {
+        r.target = who
+        r.seen_from = now
+        r.seen_at = now
+        r.threat = .Some(at)
+    }
+    best
+}
+
+/// El guardia en pie más cercano, se lo vea o no: hacia ahí se avanza. Sin ninguno, el centro del sitio.
+priv fn objective(b: Bot, site: amon.sites.Placed) -> amon.protocol.Vec3 {
+    let best = amon.protocol.Vec3 { x: site.x, y: site.y, z: site.z }
+    let least = std.f64.INFINITY
+    for id in b.guards {
+        let .Some(p) = guard_seen(b, id) else { continue }
+        let far = flat(spot_of_player(p), b.at()) + (p.y - b.state.y).abs() * 3.0
+        if far >= least { continue }
+        least = far
+        best = amon.protocol.Vec3 { x: p.x, y: p.y, z: p.z }
+    }
+    best
+}
+
+priv fn site_named(w: Field, name: str) -> Option<amon.sites.Placed> {
+    for p in w.sites.placed { if amon.sites.file_of(p.kind) == name { return .Some(p) } }
+    .None
+}
+
+/// Arma la red de caminos del sitio. Antes de conectar: tarda unos segundos.
+pub fn prepare_raid(mut w: Field, mut k: amon.sim.Scratch, site: str) -> bool {
+    let .Some(p) = site_named(w, site) else { return false }
+    let (x, z) = p.point(0.0, -p.radius - 10.0)
+    let found = Paths.build(mut w, mut k, Point { x, z }, Point { x: p.x, z: p.z }, NEAR.to_f64() + 25.0)
+    w.paths = found
+    w.paths.len() > 1000
+}
+
+/// Va por la red hasta `to`. `.None` = ya llegó.
+priv fn travel(mut r: Raider, b: Bot, mut w: Field, now: f64, to: amon.protocol.Vec3, run: bool, limit: u64) -> Option<Intent> {
+    if r.route.is_empty() || now >= r.route_at {
+        r.route_at = now + 2500.0
+        r.route = []
+        r.step = 0
+        if w.paths.nearest(b.state.x, b.state.y, b.state.z) is .Some(from) && w.paths.nearest(to.x, to.y, to.z) is .Some(goal) { r.route = w.paths.route(from, goal) }
+        if limit > 0 { r.route.truncate(limit) }
+    }
+    while r.step < r.route.len() && flat(Point { x: r.route[r.step].x, z: r.route[r.step].z }, b.at()) < 0.4 { r.step += 1 }
+    if r.step >= r.route.len() {
+        r.route = []
+        return .None
+    }
+    if now >= r.check_at {
+        if r.check_at > 0.0 && now < r.check_at + 900.0 && flat(r.from, b.at()) < 0.3 { r.side_until = now + 400.0; r.side = -r.side }
+        r.check_at = now + 800.0
+        r.from = b.at()
+    }
+    let next = Point { x: r.route[r.step].x, z: r.route[r.step].z }
+    let yaw = yaw_to(b.at(), next)
+    // Trabado: un salto al costado.
+    if now < r.side_until && r.check_at > 0.0 && flat(r.from, b.at()) < 0.3 { return .Some(Intent { buttons: amon.protocol.Button.FORWARD | amon.protocol.Button.JUMP, yaw: yaw + r.side }) }
+    .Some(Intent { buttons: if run { amon.protocol.Button.FORWARD | amon.protocol.Button.RUN } else { amon.protocol.Button.FORWARD }, yaw })
+}
+
+priv fn cure_of(b: Bot) -> Option<u8> {
+    for item in [amon.protocol.ItemId.SYRINGE, amon.protocol.ItemId.MEDKIT, amon.protocol.ItemId.BANDAGE] { if b.count(item) > 0 { return .Some(item) } }
+    .None
+}
+/// Se cura si hace falta y puede. `true` = está en eso.
+priv fn treat(mut r: Raider, b: Bot, now: f64, below: u8, mut act: Act) -> bool {
+    if now < r.healing_until { return true }
+    if b.hp >= below { return false }
+    let .Some(item) = cure_of(b) else { return false }
+    let ms = if amon.game.heal_of(item) is .Some(h) { h.use_ms } else { 0.0 }
+    r.healing_until = now + ms + 250.0
+    act = .Heal(item)
+    true
+}
+priv fn ammo_of(weapon: u8) -> u8 { if weapon == amon.protocol.ItemId.BOLT_RIFLE { amon.protocol.ItemId.AMMO_762 } else { amon.protocol.ItemId.AMMO_9MM } }
+
+/// Recarga si está vacía, o si le queda menos de `least` y nadie molesta. `true` = está en eso.
+priv fn feed(mut r: Raider, b: Bot, now: f64, least: u16, mut act: Act) -> bool {
+    if now < r.reloading_until { return true }
+    let held = b.held()
+    if held.item != r.weapon || held.extra >= least || b.count(ammo_of(r.weapon)) == 0 { return false }
+    r.reloading_until = now + (if amon.game.ranged_of(r.weapon) is .Some(def) { def.reload_ms } else { 0.0 }) + 150.0
+    act = .Reload
+    true
+}
+
+/// Apunta como una persona: tarda en reaccionar y el error baja mientras lo sigue.
+priv fn aim(mut r: Raider, mut b: Bot, now: f64, at: amon.protocol.Vec3, ready: bool) -> Intent {
+    let eyes = b.eyes()
+    let far = apart(eyes, at)
+    let watched = now - r.seen_from
+    let error = AIM_STEADY + (AIM_FIRST - AIM_STEADY) * (-watched / AIM_SETTLE_MS).exp()
+    let wide = (b.random() + b.random() - 1.0) * error * 1.6 * far
+    let high = (b.random() + b.random() - 1.0) * error * 1.6 * far
+    let yaw = yaw_to(b.at(), Point { x: at.x, z: at.z })
+    let (sin, cos) = yaw.sin_cos()
+    let aimed = amon.protocol.Vec3 { x: at.x + cos * wide, y: at.y + high, z: at.z - sin * wide }
+    let act: Act = if ready && watched > REACTION_MS { .Shoot { at: aimed, reloads: false } } else { .None }
+    Intent { buttons: amon.protocol.Button.AIM, yaw, pitch: std.f64.atan2(at.y - eyes.y, far.max(0.1)), act }
+}
+
+/// Un lugar cercano a `around` que tape de `eye` estando agachado, y desde el que se pueda asomar.
+priv fn find_hideout(mut b: Bot, mut w: Field, mut k: amon.sim.Scratch, eye: amon.protocol.Vec3, mates: Vec<Mate>, around: amon.protocol.Vec3) -> Option<Hideout> {
+    let best: Option<Hideout> = .None
+    let least = std.f64.INFINITY
+    for _ in 0..COVER_TRIES {
+        let (sin, cos) = (b.random() * std.f64.TAU).sin_cos()
+        let far = COVER_REACH * b.random().sqrt()
+        let .Some(n) = w.paths.nearest(around.x + cos * far, around.y, around.z + sin * far) else { continue }
+        let one = w.paths.nodes[n]
+        let at = amon.protocol.Vec3 { x: one.x, y: one.y, z: one.z }
+        let cost = flat(Point { x: at.x, z: at.z }, Point { x: around.x, z: around.z })
+        if (at.y - around.y).abs() > 1.5 || cost >= least { continue }
+        let taken = false
+        for i in 0..mates.len() { if i != w.me && mates[i].playing && flat(mates[i].at, Point { x: at.x, z: at.z }) < 1.4 { taken = true } }
+        if taken || clear_line(mut w, mut k, eye, amon.protocol.Vec3 { y: at.y + 0.95, ..at }) || clear_line(mut w, mut k, eye, amon.protocol.Vec3 { y: at.y + 0.5, ..at }) { continue }
+        if clear_line(mut w, mut k, eye, amon.protocol.Vec3 { y: at.y + 1.62, ..at }) {
+            least = cost
+            best = .Some(Hideout { hide: at, peek: at, stand: true, from: eye })
+            continue
+        }
+        // Tapa entero: se asoma por el costado.
+        for d in 0u64..8 {
+            let m = one.links[d]
+            if m == NOWHERE || w.paths.nodes[m].links[d] == NOWHERE { continue }
+            let out = w.paths.nodes[w.paths.nodes[m].links[d]]
+            let peek = amon.protocol.Vec3 { x: out.x, y: out.y, z: out.z }
+            if !clear_line(mut w, mut k, eye, amon.protocol.Vec3 { y: peek.y + 1.62, ..peek }) { continue }
+            least = cost
+            best = .Some(Hideout { hide: at, peek, stand: false, from: eye })
+            break
+        }
+    }
+    best
+}
+
+/// Le toca saltar a uno por vez, de los que siguen en pie.
+priv fn my_turn(w: Field, mates: Vec<Mate>, now: f64) -> bool {
+    let standing: u64 = 0
+    let mine: u64 = 0
+    for i in 0..mates.len() {
+        if !mates[i].playing { continue }
+        if i == w.me { mine = standing }
+        standing += 1
+    }
+    standing > 0 && (now / TURN_MS).floor().to_u64() % standing == mine
+}
+
+/// La próxima cubierta, unos 10 m más cerca. Sin ninguna, igual avanza.
+priv fn leap(mut b: Bot, mut w: Field, mut k: amon.sim.Scratch, eye: amon.protocol.Vec3, mates: Vec<Mate>) -> Option<Hideout> {
+    let .Some(from) = w.paths.nearest(b.state.x, b.state.y, b.state.z) else { return .None }
+    let .Some(goal) = w.paths.nearest(eye.x, eye.y - 1.2, eye.z) else { return .None }
+    let way = w.paths.route(from, goal)
+    if way.len() < 8 { return .None }
+    let at = way[std.num.min(way.len() - 1, 22)]
+    let found = find_hideout(mut b, mut w, mut k, amon.protocol.Vec3 { y: eye.y + 0.4, ..eye }, mates, at)
+    if found.is_some() { return found }
+    .Some(Hideout { hide: at, peek: at, stand: true, from: eye })
+}
+
+/// Camina derecho a un punto que está a un par de pasos, sin dejar de mirar a `yaw`.
+priv fn shuffle(b: Bot, to: amon.protocol.Vec3, yaw: f64) -> u16 {
+    let dx = to.x - b.state.x
+    let dz = to.z - b.state.z
+    if dx.hypot(dz) < 0.2 { return 0 }
+    let (sin, cos) = yaw.sin_cos()
+    let ahead = -sin * dx - cos * dz
+    let across = cos * dx - sin * dz
+    let out: u16 = 0
+    if ahead > 0.12 { out |= amon.protocol.Button.FORWARD } else if ahead < -0.12 { out |= amon.protocol.Button.BACK }
+    if across > 0.12 { out |= amon.protocol.Button.RIGHT } else if across < -0.12 { out |= amon.protocol.Button.LEFT }
+    out
+}
+
+/// Pide el equipo, espera lejos a que el puesto se arme y se acerca.
+priv fn get_ready(mut r: Raider, mut b: Bot, mut w: Field, now: f64) -> Intent {
+    if !r.said {
+        r.said = true
+        let rifle = r.options.weapon == "rifle" || (r.options.weapon == "mixto" && b.mode == .RaidGroup && w.me % 3 == 2)
+        r.weapon = if rifle { amon.protocol.ItemId.BOLT_RIFLE } else { amon.protocol.ItemId.SMG }
+        let me = "#${b.id}"
+        b.orders.push("/tp $me ${r.options.site} $FAR_AWAY")
+        b.orders.push(if rifle { "/give $me BoltRifle" } else { "/give $me Smg" })
+        // El cargador y cien de repuesto (cuarenta con el rifle): estos bots no revisan las bolsas de los caídos.
+        b.orders.push(if rifle { "/give $me Ammo762 45" } else { "/give $me Ammo9mm 124" })
+        b.orders.push("/give $me Syringe 3")
+        b.orders.push("/give $me Bandage 3")
+        r.until = now + r.options.wait * 1000.0
+    }
+    let act: Act = .None
+    let ready = b.equip(r.weapon, now)
+    if ready && feed(mut r, b, now, if r.weapon == amon.protocol.ItemId.BOLT_RIFLE { 5 } else { 24 }, mut act) { return Intent { act } }
+    if now < r.until || !b.orders.is_empty() { return Intent {} }
+    if r.stage == .Gear {
+        r.stage = .Waiting
+        b.orders.push("/tp #${b.id} ${r.options.site} $NEAR")
+        r.until = now + 2500.0
+        return Intent {}
+    }
+    r.stage = .Fight
+    b.raid_from = .Some(now)
+    b.raid_site = r.options.site.clone()
+    Intent {}
+}
+
+priv fn raid(mut r: Raider, mut b: Bot, mut w: Field, mut k: amon.sim.Scratch, mates: Vec<Mate>, now: f64) -> Intent {
+    if r.stage != .Fight { return get_ready(mut r, mut b, mut w, now) }
+    let ready = b.equip(r.weapon, now)
+    let seen = pick_target(mut r, b, mut w, mut k, mates, now)
+    b.target = if seen.is_some() { r.target } else { 0 }
+    b.busy = now < r.healing_until || now < r.reloading_until || (b.hp < 60 && cure_of(b).is_some()) || (now - r.seen_at < QUIET_MS && (r.threat is .Some(t) && apart(t, b.eyes()) < CLOSE_IN * 1.3))
+    if b.mode == .RaidSolo { solo(mut r, mut b, mut w, now, seen, ready) } else { team(mut r, mut b, mut w, mut k, mates, now, seen, ready) }
+}
+
+/// De frente: si ve a alguien se planta, se mueve de lado a lado y tira; si no, sigue caminando.
+priv fn solo(mut r: Raider, mut b: Bot, mut w: Field, now: f64, seen: Option<amon.protocol.Vec3>, ready: bool) -> Intent {
+    let act: Act = .None
+    if now >= r.side_until {
+        r.side_until = now + 500.0 + b.random() * 700.0
+        r.side = -r.side
+    }
+    let strafe = if r.side > 0.0 { amon.protocol.Button.RIGHT } else { amon.protocol.Button.LEFT }
+    if seen is .Some(at) {
+        let i = aim(mut r, mut b, now, at, ready && now >= r.healing_until)
+        i.buttons |= strafe
+        if feed(mut r, b, now, 1, mut act) { i.act = act }
+        return i
+    }
+    if treat(mut r, b, now, 65, mut act) || feed(mut r, b, now, 12, mut act) { return Intent { act, yaw: if r.threat is .Some(t) { yaw_to(b.at(), Point { x: t.x, z: t.z }) } else { 0.0 } } }
+    let .Some(site) = site_named(w, r.options.site) else { return Intent {} }
+    let to = objective(b, site)
+    travel(mut r, b, mut w, now, to, now - r.seen_at > 4000.0, 0) ?? Intent { yaw: (now / 700.0).sin() * 3.0 }
+}
+
+/// El de número más bajo de los que siguen en pie: marca el paso.
+priv fn leader_of(mates: Vec<Mate>) -> u64 {
+    for i in 0..mates.len() { if mates[i].playing { return i } }
+    0
+}
+
+priv fn team(mut r: Raider, mut b: Bot, mut w: Field, mut k: amon.sim.Scratch, mates: Vec<Mate>, now: f64, seen: Option<amon.protocol.Vec3>, ready: bool) -> Intent {
+    let act: Act = .None
+    let hot = now - r.seen_at < QUIET_MS
+    let eye = r.threat ?? amon.protocol.Vec3 {}
+    let yaw = yaw_to(b.at(), Point { x: eye.x, z: eye.z })
+    if hot || now < r.healing_until || b.hp < 60 && cure_of(b).is_some() {
+        // Un lugar que ya no tapa (rodearon) o que nunca se encontró se busca de nuevo.
+        let stale = if r.hideout is .Some(h) { apart(h.from, eye) > 9.0 } else { true }
+        if r.threat.is_some() && stale && now >= r.hideout_at {
+            r.hideout_at = now + 1200.0
+            r.hideout = find_hideout(mut b, mut w, mut k, amon.protocol.Vec3 { y: eye.y + 0.4, ..eye }, mates, b.feet())
+            r.route = []
+            r.hide_until = 0.0
+            r.peek_until = 0.0
+        } else if apart(eye, b.eyes()) > CLOSE_IN && b.hp >= 60 && now - r.leap_at > TURN_MS && my_turn(w, mates, now) {
+            r.leap_at = now
+            if leap(mut b, mut w, mut k, eye, mates) is .Some(h) {
+                r.hideout = .Some(h)
+                r.route = []
+                r.hide_until = 0.0
+                r.peek_until = 0.0
+            }
+        }
+        let .Some(h) = r.hideout else {
+            // A campo abierto: agachado y tirando.
+            if seen is .Some(at) && !feed(mut r, b, now, 1, mut act) {
+                let i = aim(mut r, mut b, now, at, ready && now >= r.healing_until)
+                i.buttons |= amon.protocol.Button.CROUCH
+                return i
+            }
+            if act == .None { let _ = treat(mut r, b, now, 60, mut act) }
+            return Intent { buttons: amon.protocol.Button.CROUCH, yaw, act }
+        }
+        let away = flat(Point { x: h.hide.x, z: h.hide.z }, b.at())
+        if away > 1.6 {
+            if travel(mut r, b, mut w, now, h.hide, true, 0) is .Some(i) { return i }
+            r.hideout = .None
+            return Intent { buttons: amon.protocol.Button.CROUCH, yaw }
+        }
+        let magazine: u16 = if r.weapon == amon.protocol.ItemId.BOLT_RIFLE { 2 } else { 9 }
+        let hurt = b.hp < 60 && cure_of(b).is_some()
+        if now < r.healing_until || now < r.reloading_until || hurt || b.held().extra < magazine && b.count(ammo_of(r.weapon)) > 0 || now < r.hide_until {
+            // Recién escondido se cura o recarga: antes de eso, llegar.
+            if away < 0.45 {
+                if !treat(mut r, b, now, 60, mut act) { let _ = feed(mut r, b, now, 14, mut act) }
+                if r.hide_until < now { r.hide_until = now + 300.0 }
+            }
+            r.peek_until = 0.0
+            return Intent { buttons: amon.protocol.Button.CROUCH | shuffle(b, h.hide, yaw), yaw, act }
+        }
+        if r.peek_until == 0.0 { r.peek_until = now + 1500.0 + b.random() * 900.0 }
+        if now >= r.peek_until {
+            r.peek_until = 0.0
+            r.hide_until = now + 600.0 + b.random() * 900.0
+        }
+        let i = if seen is .Some(at) { aim(mut r, mut b, now, at, ready) } else { Intent { buttons: amon.protocol.Button.AIM, yaw, pitch: std.f64.atan2(eye.y - b.eyes().y, apart(eye, b.eyes()).max(0.1)) } }
+        i.buttons |= shuffle(b, h.peek, i.yaw)
+        return i
+    }
+    r.hideout = .None
+    if treat(mut r, b, now, 85, mut act) || feed(mut r, b, now, if r.weapon == amon.protocol.ItemId.BOLT_RIFLE { 4 } else { 18 }, mut act) { return Intent { buttons: amon.protocol.Button.CROUCH, yaw, act } }
+    let .Some(site) = site_named(w, r.options.site) else { return Intent {} }
+    let first = leader_of(mates)
+    if w.me != first {
+        // Atrás del que va adelante, cada uno a su lado. Uno peleando lejos también llama.
+        let lead = mates[first]
+        let spin = w.me.to_f64() * 2.4
+        let to = amon.protocol.Vec3 { x: lead.at.x + spin.cos() * 2.6, y: lead.y, z: lead.at.z + spin.sin() * 2.6 }
+        if flat(lead.at, b.at()) < 3.6 { return Intent { buttons: amon.protocol.Button.CROUCH, yaw: spin + (now / 900.0).sin() } }
+        return travel(mut r, b, mut w, now, to, flat(lead.at, b.at()) > 6.0, 0) ?? Intent { yaw: spin }
+    }
+    // El primero avanza de a tramos, con todos juntos y nadie ocupado.
+    if r.route.is_empty() {
+        let missing = false
+        for i in 0..mates.len() { if i != w.me && mates[i].playing && (mates[i].busy || flat(mates[i].at, b.at()) > SPREAD) { missing = true } }
+        if !missing || r.waits_from == 0.0 { r.waits_from = now }
+        if missing && now - r.waits_from < PATIENCE_MS { return Intent { buttons: amon.protocol.Button.CROUCH, yaw: (now / 800.0).sin() * 2.0 } }
+        r.waits_from = 0.0
+        r.route_at = 0.0
+    }
+    let to = objective(b, site)
+    let i = travel(mut r, b, mut w, now, to, false, LEG)
+    // Terminado el tramo no se arma otro hasta volver a mirar al equipo.
+    if i.is_none() || now + 40.0 >= r.route_at { r.route = [] }
+    i ?? Intent { buttons: amon.protocol.Button.CROUCH, yaw: (now / 800.0).sin() * 2.0 }
+}
+
+// ───────────────────────────── el resultado ─────────────────────────────
+
+/// Cómo terminó. `winner`: `equipo`, `guardias` o `nadie` (se acabó el tiempo). `ammo` = balas que les quedan a los que siguen en pie.
+pub struct RaidReport { pub site: str, pub players: u64, pub guards: u64, pub left: u64, pub killed: u64, pub deaths: u64, pub seconds: f64, pub winner: str, pub ammo: u64 = 0 }
+
+/// ¿Se terminó? Todo el equipo cayó, o no queda un guardia en pie desde hace unos segundos.
+pub fn raid_over(bots: Vec<Bot>, now: f64) -> bool {
+    let started = false
+    let alive = false
+    let clean = false
+    for b in bots {
+        if !is_raid(b.mode) { return false }
+        if b.raid_from is .Some(at) && now > at + 5000.0 { started = true }
+        if !b.dead { alive = true }
+        if b.guards_left == .Some(0) && (b.guards_most > 0) { clean = true }
+    }
+    started && (!alive || clean)
+}
+
+pub fn raid_report(bots: Vec<Bot>, site: str, now: f64) -> Option<RaidReport> {
+    if bots.is_empty() || !is_raid(bots[0].mode) { return .None }
+    let out = RaidReport { site: site.clone(), players: bots.len(), guards: 0, left: 0, killed: 0, deaths: 0, seconds: 0.0, winner: "nadie" }
+    let alive = false
+    for b in bots {
+        if b.guards_most > out.guards { out.guards = b.guards_most }
+        if b.guards_left is .Some(n) { out.left = n }
+        out.killed += b.metrics.kills
+        out.deaths += b.metrics.deaths
+        if !b.dead {
+            alive = true
+            for s in b.inventory {
+                if s.item == amon.protocol.ItemId.AMMO_9MM || s.item == amon.protocol.ItemId.AMMO_762 { out.ammo += s.count.to_u64() }
+                else if amon.game.is_firearm(s.item) { out.ammo += s.extra.to_u64() }
+            }
+        }
+        if b.raid_from is .Some(at) { out.seconds = std.f64.max(out.seconds, round_to((now - at) / 1000.0, 1)) }
+    }
+    if !alive { out.winner = "guardias" } else if out.guards > 0 && out.left == 0 { out.winner = "equipo" }
+    .Some(move out)
+}

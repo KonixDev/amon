@@ -1,0 +1,195 @@
+/// Por dónde se camina alrededor de un sitio, con pisos y escaleras: una red de puntos cada medio metro que se arma antes
+/// de conectar, probando cada paso con la misma física del juego. La comparten todos los bots del proceso.
+namespace amon.bots
+
+priv const CELL: f64 = 0.5
+/// Dos pisos nunca están más cerca que esto.
+priv const LEVEL: f64 = 0.8
+priv const STEP_X: [f64; 8] = [1.0, 1.0, 0.0, -1.0, -1.0, -1.0, 0.0, 1.0]
+priv const STEP_Z: [f64; 8] = [0.0, 1.0, 1.0, 1.0, 0.0, -1.0, -1.0, -1.0]
+priv const NOWHERE: u32 = 0xffff_ffff
+
+@derive(Copy)
+priv struct PathNode { x: f64, y: f64, z: f64, links: [u32; 8] }
+
+pub struct Paths {
+    nodes: Vec<PathNode> = []
+    /// Por cuadro y altura de a `LEVEL` m.
+    index: Map<u64, u32> = Map.new()
+    /// De la última búsqueda.
+    cost: Vec<f32> = []
+    from: Vec<u32> = []
+    stamp: Vec<u32> = []
+    round: u32 = 0
+    heap: Vec<(f64, u32)> = []
+}
+
+priv fn cell_key(x: f64, z: f64, y: f64) -> u64 {
+    let cx = ((x / CELL).round() + 100000.0).to_u64()
+    let cz = ((z / CELL).round() + 100000.0).to_u64()
+    let cy = ((y / LEVEL).round() + 1000.0).to_u64();
+    (cx << 40) | (cz << 16) | cy
+}
+
+/// El punto que ya hay en ese cuadro y a esa altura.
+priv fn node_at(p: Paths, x: f64, y: f64, z: f64) -> Option<u32> {
+    for dy in [0.0f64, LEVEL, -LEVEL] {
+        // En un mismo casillero entran menos de `LEVEL` metros: lo que hay ahí siempre se reconoce, y la red no crece sin fin.
+        if p.index.get_cloned(cell_key(x, z, y + dy)) is .Some(i) && (p.nodes[i].y - y).abs() <= LEVEL { return .Some(i) }
+    }
+    .None
+}
+
+/// Camina de un punto a otro que está a un cuadro. Dónde termina, si llega sin caerse.
+priv fn try_step(mut w: Field, mut k: amon.sim.Scratch, from: PathNode, x: f64, z: f64) -> Option<amon.sim.PlayerState> {
+    let dx = x - from.x
+    let dz = z - from.z
+    let far = (dx * dx + dz * dz).sqrt().max(1e-6)
+    let s = amon.sim.PlayerState { x: from.x, y: from.y, z: from.z, vx: dx / far * 3.2, vz: dz / far * 3.2, grounded: true }
+    let input = amon.sim.PlayerInput { buttons: amon.protocol.Button.FORWARD, yaw: (-dx).atan2(-dz), pitch: 0.0 }
+    let steps = (far / 3.2 * 30.0).ceil().to_u64() + 2
+    for _ in 0..steps {
+        amon.sim.step_player(mut s, input, 1.0 / 30.0, mut w, mut k)
+        if !s.grounded { return .None }
+        if (x - s.x).hypot(z - s.z) < 0.12 { return .Some(s) }
+    }
+    if (x - s.x).hypot(z - s.z) < 0.2 { .Some(s) } else { .None }
+}
+
+/// Todo lo que se alcanza a pie desde `start` a no más de `reach` del centro.
+pub fn Paths.build(mut w: Field, mut k: amon.sim.Scratch, start: Point, center: Point, reach: f64) -> Paths {
+    let p = Paths {}
+    let x0 = (start.x / CELL).round() * CELL
+    let z0 = (start.z / CELL).round() * CELL
+    let none: [u32; 8] = [NOWHERE; 8]
+    p.nodes.push(PathNode { x: x0, y: w.ground(x0, z0) ?? 0.0, z: z0, links: none })
+    p.index.insert(cell_key(x0, z0, p.nodes[0].y), 0)
+    let near: Vec<amon.sim.Collider> = []
+    let at: u64 = 0
+    while at < p.nodes.len() {
+        let here = p.nodes[at]
+        near.clear()
+        w.colliders(here.x - 1.1, here.z - 1.1, here.x + 1.1, here.z + 1.1, mut near)
+        let open = true
+        for c in near { if (c.x - here.x).hypot(c.z - here.z) < c.radius + c.hx.hypot(c.hz) + 1.2 { open = false } }
+        for d in 0u64..8 {
+            let x = ((here.x / CELL).round() + STEP_X[d]) * CELL
+            let z = ((here.z / CELL).round() + STEP_Z[d]) * CELL
+            if flat(Point { x, z }, center) > reach { continue }
+            let there = PathNode { x, y: 0.0, z, links: none }
+            if open {
+                let .Some(y) = w.ground(x, z) else { continue }
+                if (y - here.y).abs() > 0.5 || w.depth(Point { x, z }) > 0.8 { continue }
+                there.y = y
+            } else {
+                let .Some(s) = try_step(mut w, mut k, here, x, z) else { continue }
+                there.x = s.x
+                there.y = s.y
+                there.z = s.z
+            }
+            let known = node_at(p, x, there.y, z)
+            let i = known ?? p.nodes.len().to_u32()
+            if known.is_none() {
+                p.index.insert(cell_key(x, z, there.y), i)
+                p.nodes.push(there)
+            }
+            p.nodes[at].links[d] = i
+        }
+        at += 1
+    }
+    p.cost = Vec.filled(p.nodes.len(), 0.0f32)
+    p.from = Vec.filled(p.nodes.len(), 0u32)
+    p.stamp = Vec.filled(p.nodes.len(), 0u32)
+    p
+}
+
+pub fn Paths.len(p: Paths) -> u64 { p.nodes.len() }
+
+/// El punto más cercano, buscando hasta 2,5 m alrededor.
+pub fn Paths.nearest(p: Paths, x: f64, y: f64, z: f64) -> Option<u32> {
+    let best: Option<u32> = .None
+    let least = std.f64.INFINITY
+    for ring in 0i64..=5 {
+        if best.is_some() { break }
+        for i in -ring..=ring {
+            for j in -ring..=ring {
+                if i.abs() != ring && j.abs() != ring { continue }
+                let .Some(n) = node_at(p, x + i.to_f64() * CELL, y, z + j.to_f64() * CELL) else { continue }
+                let one = p.nodes[n]
+                let far = (one.x - x).hypot(one.z - z) + (one.y - y).abs() * 2.0
+                if far >= least { continue }
+                least = far
+                best = .Some(n)
+            }
+        }
+    }
+    best
+}
+
+priv fn heap_push(mut h: Vec<(f64, u32)>, f: f64, n: u32) {
+    h.push((f, n))
+    let i = h.len() - 1
+    while i > 0 {
+        let up = (i - 1) / 2
+        if h[up].0 <= h[i].0 { break }
+        h.swap(up, i)
+        i = up
+    }
+}
+priv fn heap_pop(mut h: Vec<(f64, u32)>) -> Option<(f64, u32)> {
+    if h.is_empty() { return .None }
+    let top = h[0]
+    let last = h.len() - 1
+    h.swap(0, last)
+    h.truncate(last)
+    let i: u64 = 0
+    loop {
+        let least = i
+        for c in [i * 2 + 1, i * 2 + 2] { if c < last && h[c].0 < h[least].0 { least = c } }
+        if least == i { break }
+        h.swap(i, least)
+        i = least
+    }
+    .Some(top)
+}
+
+/// El camino de un punto a otro, sin el primero. Vacío si no hay.
+pub fn Paths.route(mut p: Paths, from: u32, to: u32) -> Vec<amon.protocol.Vec3> {
+    let out: Vec<amon.protocol.Vec3> = []
+    p.round += 1
+    p.heap.clear()
+    let goal = p.nodes[to]
+    p.stamp[from] = p.round
+    p.cost[from] = 0.0
+    p.from[from] = from
+    heap_push(mut p.heap, 0.0, from)
+    let found = false
+    while heap_pop(mut p.heap) is .Some(top) {
+        let n = top.1
+        if n == to { found = true; break }
+        let here = p.nodes[n]
+        let so_far = p.cost[n].to_f64()
+        for d in 0u64..8 {
+            let m = here.links[d]
+            if m == NOWHERE { continue }
+            let there = p.nodes[m]
+            // Contra una pared cuesta más: se camina por el medio.
+            let walls: f64 = 0.0
+            for e in 0u64..8 { if there.links[e] == NOWHERE { walls += 0.06 } }
+            let cost = so_far + (there.x - here.x).hypot(there.z - here.z) + (there.y - here.y).abs() + walls
+            if p.stamp[m] == p.round && p.cost[m].to_f64() <= cost + 1e-4 { continue }
+            p.stamp[m] = p.round
+            p.cost[m] = cost.to_f32()
+            p.from[m] = n
+            heap_push(mut p.heap, cost + (goal.x - there.x).hypot(goal.z - there.z).hypot(goal.y - there.y) * 1.1, m)
+        }
+    }
+    if !found { return out }
+    let n = to
+    while n != from {
+        out.push(amon.protocol.Vec3 { x: p.nodes[n].x, y: p.nodes[n].y, z: p.nodes[n].z })
+        n = p.from[n]
+    }
+    out.reverse()
+    out
+}

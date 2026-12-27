@@ -1,0 +1,328 @@
+/// Una prueba por conducta. Las distancias son respecto del centro del puesto; los guardias arrancan mirando a −z.
+namespace amon.guards
+
+/// Bloques bajos y altos repartidos por el descampado.
+priv fn rubble() -> Vec<amon.sim.Collider> {
+    let out: Vec<amon.sim.Collider> = []
+    let dice = amon.sim.TestRandom { state: 21 }
+    for gx in -4i64..=4 {
+        for gz in -4i64..=4 {
+            if gx == 0 && gz == 0 { continue }
+            let high = if (gx + gz).abs() % 2 == 0 { 1.25 } else { 2.6 }
+            out.push(wall(gx.to_f64() * 9.0 + dice.range(-1.5, 1.5), gz.to_f64() * 9.0 + dice.range(-1.5, 1.5), dice.range(0.7, 1.6), high, dice.range(0.5, 1.4)))
+        }
+    }
+    out
+}
+priv fn away_from(a: Arena, i: u64, who: u64) -> f64 { (a.post.guards[i].state.x - a.actors[who].body.x).hypot(a.post.guards[i].state.z - a.actors[who].body.z) }
+priv fn hidden_from(mut a: Arena, i: u64, who: u64) -> bool {
+    let s = a.post.guards[i].state
+    let b = a.actors[who].body
+    let eyes = amon.protocol.Vec3 { x: b.x, y: b.y + 1.6, z: b.z }
+    let top = if s.crouching { 1.02 } else { 1.6 }
+    !is_open(mut a.yard, mut a.k, eyes, amon.protocol.Vec3 { x: s.x, y: s.y + top, z: s.z }) && !is_open(mut a.yard, mut a.k, eyes, amon.protocol.Vec3 { x: s.x, y: s.y + 0.5, z: s.z })
+}
+
+test "no ve a través de una pared, y si el otro se corre atrás no lo sabe" {
+    let a = field([wall(0.0, -10.0, 5.0, 3.0, 0.2)], [SOLDIER], [(0.0, 0.0)])
+    a.actors.push(body(1, 0.0, -16.0))
+    run(mut a, 6000.0)
+    assert a.post.guards[0].contacts.is_empty() && a.post.guards[0].mood == Mood.ROUTINE
+    // Asoma por un costado hasta que lo descubren.
+    a.actors[0].body.x = SITE_X + 11.0
+    a.actors[0].hp = 100000.0
+    run(mut a, 900.0)
+    assert a.post.guards[0].contacts[0].known
+    // Se esconde sin ruido y se corre al otro lado.
+    let seen_x: f64 = 0.0
+    for n in 0u64..60 {
+        a.actors[0].body.x = SITE_X + 11.0 - n.to_f64() * 0.2
+        tick(mut a)
+        let c = a.post.guards[0].contacts[0]
+        if c.visible { seen_x = c.x } else { assert (c.x - seen_x).abs() < 0.8 }
+    }
+    let c = a.post.guards[0].contacts[0]
+    assert !c.visible && c.x > a.actors[0].body.x + 2.5
+}
+
+/// Metros hasta donde llega a darse cuenta de alguien quieto en dos segundos y medio.
+priv fn notice_range(dark: f64, change: fn(Body) -> Body) -> f64 {
+    let best: f64 = 0.0
+    let a = field([], [SOLDIER], [(0.0, 0.0)])
+    a.dark = dark
+    for n in 1u64..16 {
+        let away = n.to_f64() * 6.0
+        a.post.put(0, 1000, amon.protocol.Vec3 { x: SITE_X, y: SITE_Y, z: SITE_Z }, a.now)
+        a.post.guards[0].yaw = 0.0
+        a.post.guards[0].look_yaw = 0.0
+        a.actors = [body(1, 0.0, -away)]
+        a.actors[0].body = change(a.actors[0].body)
+        let known = false
+        for _ in 0u64..75 {
+            tick(mut a)
+            for c in a.post.guards[0].contacts { if c.known { known = true } }
+            if known { break }
+        }
+        if known { best = away }
+    }
+    best
+}
+test "ve menos de noche, agachado y entre árboles; con antorcha lo ve igual" {
+    let day = notice_range(0.0, { b => b })
+    let low = notice_range(0.0, { b => Body { crouching: true, ..b } })
+    let trees = notice_range(0.0, { b => Body { leaves: 0.9, ..b } })
+    let night = notice_range(1.0, { b => b })
+    let torch = notice_range(1.0, { b => Body { lit: true, ..b } })
+    assert day >= 60.0 && low < day * 0.75 && trees < day * 0.6 && night < day * 0.45 && torch > day * 0.75
+    // Por la espalda, nada.
+    let a = field([], [SOLDIER], [(0.0, 0.0)])
+    a.actors.push(body(1, 0.0, 6.0))
+    run(mut a, 4000.0)
+    assert a.post.guards[0].contacts.is_empty()
+}
+
+test "reacciona en 0,25 a 0,7 s, más lento si lo sorprenden de costado" {
+    let means: Vec<f64> = []
+    for (x, z) in [(0.0f64, -14.0f64), (13.8, -1.5)] {
+        let sum: f64 = 0.0
+        let shot_sum: f64 = 0.0
+        for seed in 1u32..13 {
+            let a = field([], [SOLDIER], [(0.0, 0.0)])
+            a.post.random.state = seed * 7919
+            a.actors.push(body(1, x, z))
+            let appeared = a.now
+            while a.post.guards[0].contacts.is_empty() || !a.post.guards[0].contacts[0].known { tick(mut a) }
+            let wait = a.post.guards[0].contacts[0].react_at - a.now
+            assert wait >= 249.0 && wait <= 701.0
+            while a.now < a.post.guards[0].contacts[0].react_at - STEP { tick(mut a); assert a.post.guards[0].mood < Mood.ALERT }
+            sum += a.now - appeared
+            while a.fired.is_empty() && a.now < appeared + 4000.0 { tick(mut a) }
+            shot_sum += a.fired[0].at - appeared
+        }
+        means.push(sum / 12.0)
+        // El primer tiro nunca es instantáneo ni eterno.
+        assert shot_sum / 12.0 > 450.0 && shot_sum / 12.0 < 1900.0
+    }
+    assert means[1] > means[0] * 1.35
+}
+
+test "va a mirar un ruido, no encuentra nada y vuelve a lo suyo" {
+    let a = field([wall(6.0, -12.0, 4.0, 3.0, 0.2)], [SOLDIER], [(0.0, 0.0)])
+    a.post.guards[0].beat = [a.post.map.nearest(SITE_X, SITE_Y, SITE_Z, 2) ?? 0]
+    a.noises.push(Noise { kind: NoiseKind.CHOP, x: SITE_X + 8.0, y: SITE_Y, z: SITE_Z - 16.0, source: 5 })
+    let nearest: f64 = 99.0
+    let looked = false
+    for _ in 0u64..30 * 45 {
+        tick(mut a)
+        let g: view Guard = a.post.guards[0]
+        nearest = nearest.min((g.state.x - SITE_X - 8.0).hypot(g.state.z - SITE_Z + 16.0))
+        if g.mood == Mood.SUSPICIOUS { looked = true }
+        assert g.mood != Mood.COMBAT
+    }
+    assert looked && nearest < 4.0 && a.post.guards[0].mood == Mood.ROUTINE
+    assert (a.post.guards[0].state.x - SITE_X).hypot(a.post.guards[0].state.z - SITE_Z) < 1.0
+    assert called(a, amon.protocol.GuardCall.HEARD) == 1 && called(a, amon.protocol.GuardCall.CLEAR) == 1
+}
+
+test "si mientras mira lo oye en otro lado, va para allá" {
+    let a = field([], [SOLDIER], [(0.0, 0.0)])
+    let least = std.f64.INFINITY
+    for n in 0u64..30 * 24 {
+        // Primero adelante; cuando ya está ahí mirando, a la derecha y lejos.
+        if n % 12 == 0 && n < 30 * 14 { a.noises.push(Noise { kind: NoiseKind.RUN, x: SITE_X + (if n < 30 * 7 { 0.0 } else { 14.0 }), y: SITE_Y, z: SITE_Z - 11.0, source: 9 }) }
+        tick(mut a)
+        let s = a.post.guards[0].state
+        if n > 30 * 7 { least = least.min((s.x - SITE_X - 14.0).hypot(s.z - SITE_Z + 11.0)) }
+    }
+    assert least < 4.0
+}
+
+test "si cae uno, los que están cerca se ponen en guardia, y los que están lejos no se enteran" {
+    let a = field([], [SOLDIER, SOLDIER, SOLDIER], [(0.0, 0.0), (9.0, 2.0), (-62.0, 6.0)])
+    // Le tiran de atrás y de lejos: nadie lo ve.
+    assert a.post.wound(0, 500, amon.protocol.Vec3 { x: SITE_X, y: SITE_Y, z: SITE_Z + 95.0 }, 1, a.now)
+    run(mut a, 1200.0)
+    assert a.post.guards[1].mood >= Mood.ALERT && a.post.guards[1].mood <= Mood.COMBAT && called(a, amon.protocol.GuardCall.DOWN) == 1
+    let .Some(c) = a.post.guards[1].threat(a.now) else { assert false; return }
+    assert c.z > SITE_Z + 60.0 && !c.known && (c.y - SITE_Y).abs() < 0.01
+    assert a.post.guards[2].mood == Mood.ROUTINE
+}
+
+test "a una ráfaga por la espalda contesta: no se queda aturdido hasta morir" {
+    let a = field([], [(amon.protocol.GuardRank.HEAVY, amon.protocol.ItemId.SHOTGUN)], [(0.0, 0.0)])
+    a.actors.push(body(1, 1.0, 15.0))
+    a.bite = 0.0
+    let answered: Option<f64> = .None
+    let from = a.now
+    for n in 0u64..45 {
+        // Una bala de subfusil cada 110 ms, de a 8 de daño para que aguante.
+        if n % 3 == 0 { let _ = a.post.wound(0, 8, amon.protocol.Vec3 { x: SITE_X + 1.0, y: SITE_Y, z: SITE_Z + 15.0 }, 1, a.now) }
+        tick(mut a)
+        if answered.is_none() && a.post.guards[0].mood >= Mood.ALERT && a.post.guards[0].mood <= Mood.COMBAT { answered = .Some(a.now - from) }
+    }
+    assert answered is .Some(ms) && ms < 900.0
+}
+
+test "oye según el ruido: un tiro de lejos, una corrida de cerca, agachado casi nada" {
+    for (kind, away, hears) in [(NoiseKind.SHOT, 150.0f64, true), (NoiseKind.RUN, 16.0, true), (NoiseKind.RUN, 30.0, false), (NoiseKind.SNEAK, 3.0, false), (NoiseKind.WALK, 6.0, true)] {
+        let a = field([], [SOLDIER], [(0.0, 0.0)])
+        a.noises.push(Noise { kind, x: SITE_X, y: SITE_Y, z: SITE_Z + away, source: 5 })
+        run(mut a, 300.0)
+        assert a.post.guards[0].contacts.is_empty() != hears
+    }
+}
+
+test "se avisan solo a distancia de hablarse, y tarda" {
+    let a = field([wall(12.0, -3.0, 3.0, 3.0, 0.2), wall(42.0, -3.0, 3.0, 3.0, 0.2)], [SOLDIER, SOLDIER, SOLDIER], [(0.0, 0.0), (12.0, 0.0), (42.0, 0.0)])
+    // Nadie tira: se prueba la voz, no los tiros.
+    for g in mut a.post.guards { g.loaded = 0; g.reload_until = 1.0e9 }
+    a.post.guards[1].yaw = 3.1
+    a.post.guards[1].look_yaw = 3.1
+    a.post.guards[2].yaw = 3.1
+    a.post.guards[2].look_yaw = 3.1
+    a.actors.push(body(7, 0.0, -20.0))
+    while a.post.guards[0].mood != Mood.COMBAT { tick(mut a) }
+    assert find_contact(a.post.guards[1], 7).is_none()
+    run(mut a, 1000.0)
+    assert find_contact(a.post.guards[1], 7).is_some() && a.post.guards[1].mood == Mood.COMBAT
+    assert find_contact(a.post.guards[2], 7).is_none() && a.post.guards[2].mood == Mood.ROUTINE
+    assert called(a, amon.protocol.GuardCall.CONTACT) >= 1
+}
+
+test "uno fija y otro rodea: quedan a más de 50 grados vistos desde el enemigo" {
+    let good: u64 = 0
+    for seed in 1u32..7 {
+        let a = field(rubble(), [SOLDIER, SOLDIER, SOLDIER, SOLDIER], [(-4.0, 22.0), (3.0, 23.0), (-7.0, 21.0), (6.0, 24.0)])
+        a.post.random.state = seed * 104729
+        a.bite = 0.0
+        a.actors.push(body(1, 0.0, -4.0))
+        let widest: f64 = 0.0
+        for _ in 0u64..30 * 25 {
+            tick(mut a)
+            for i in 0u64..4 {
+                for m in 0u64..4 {
+                    if a.post.guards[i].role != .Fix || a.post.guards[m].role != .Flank || a.post.guards[m].phase == .Moving { continue }
+                    let b = a.actors[0].body
+                    let one = std.f64.atan2(a.post.guards[i].state.z - b.z, a.post.guards[i].state.x - b.x)
+                    let two = std.f64.atan2(a.post.guards[m].state.z - b.z, a.post.guards[m].state.x - b.x)
+                    widest = widest.max(turn_between(one, two).abs())
+                }
+            }
+        }
+        if widest > 0.87 { good += 1 }
+        assert called(a, amon.protocol.GuardCall.FLANK) > 0
+    }
+    assert good >= 5
+}
+
+test "con un tirador lejano se cubren todos, y cambian de lugar en vez de quedarse" {
+    let a = field(rubble(), [SOLDIER, SOLDIER, SOLDIER, SOLDIER], [(0.0, 0.0), (5.0, 3.0), (-14.0, 5.0), (14.0, 6.0)])
+    a.actors.push(Actor { body: Body { id: 1, x: SITE_X, y: SITE_Y + 1.0, z: SITE_Z - 148.0 } })
+    let shot = amon.protocol.Vec3 { x: SITE_X, y: SITE_Y + 2.6, z: SITE_Z - 148.0 }
+    let _ = a.post.wound(0, 40, shot, 1, a.now)
+    let exposed: Vec<u64> = Vec.filled(4, 0)
+    let still: Vec<u64> = Vec.filled(4, 0)
+    let moved: Vec<f64> = Vec.filled(4, 0.0)
+    let first: Vec<amon.sim.PlayerState> = []
+    for n in 0u64..30 * 50 {
+        if n % 60 == 0 { a.noises.push(Noise { kind: NoiseKind.SHOT, x: shot.x, y: SITE_Y, z: shot.z, source: 1 }) }
+        tick(mut a)
+        if n < 30 * 8 { continue }
+        for i in 0u64..4 {
+            let s = a.post.guards[i].state
+            if n == 30 * 8 { first.push(s) }
+            moved[i] = moved[i].max((s.x - first[i].x).hypot(s.z - first[i].z))
+            if hidden_from(mut a, i, 0) { continue }
+            exposed[i] += 1
+            if a.post.guards[i].travel != .Going { still[i] += 1 }
+        }
+    }
+    for i in 0u64..4 {
+        // De 42 s, al descubierto solo mientras se muda.
+        assert exposed[i] < 30 * 14 && still[i] < 30 * 3
+        assert moved[i] > 4.0
+    }
+    assert called(a, amon.protocol.GuardCall.COVER) >= 2
+}
+
+test "no se tiran entre ellos, y recargan y se curan a cubierto" {
+    let mates: u64 = 0
+    let shots: u64 = 0
+    let busy: u64 = 0
+    let safe: u64 = 0
+    let healed: u64 = 0
+    let healed_safe: u64 = 0
+    for seed in 1u32..5 {
+        let a = field(rubble(), [SOLDIER, SOLDIER, SOLDIER, SOLDIER, SOLDIER], [(-6.0, 18.0), (0.0, 19.0), (5.0, 18.0), (-2.0, 24.0), (3.0, 25.0)])
+        a.post.random.state = seed * 15485863
+        a.bite = 0.0
+        a.actors.push(body(1, 0.0, -4.0))
+        for i in 0u64..5 { a.post.guards[i].hp = 70 }
+        for n in 0u64..30 * 40 {
+            // Los tiros de vuelta: de vez en cuando le pegan al que asoma.
+            if n % 70 == 69 && !hidden_from(mut a, n % 5, 0) {
+                let b = a.actors[0].body
+                let _ = a.post.wound(n % 5, 8, amon.protocol.Vec3 { x: b.x, y: b.y, z: b.z }, 1, a.now)
+            }
+            tick(mut a)
+            for i in 0u64..5 {
+                if !a.post.guards[i].alive() { continue }
+                let healing = a.post.guards[i].item == amon.protocol.ItemId.SYRINGE
+                if !a.post.guards[i].reloading && !healing { continue }
+                let hidden = hidden_from(mut a, i, 0)
+                if healing {
+                    healed += 1
+                    if hidden { healed_safe += 1 }
+                } else {
+                    busy += 1
+                    if hidden { safe += 1 }
+                }
+            }
+        }
+        for f in a.fired { shots += 1; if f.mate { mates += 1 } }
+        assert called(a, amon.protocol.GuardCall.RELOAD) > 0
+    }
+    assert shots > 200 && mates * 100 <= shots
+    assert healed > 100 && healed_safe * 100 > healed * 90 && safe * 100 > busy * 70
+}
+
+test "con poca vida se retira y se esconde" {
+    let good: u64 = 0
+    for seed in 1u32..7 {
+        let a = field(rubble(), [SOLDIER], [(4.5, 13.5)])
+        a.post.random.state = seed * 32452843
+        a.bite = 0.0
+        a.actors.push(body(1, 4.5, -4.5))
+        run(mut a, 1200.0)
+        assert a.post.guards[0].mood == Mood.COMBAT
+        let _ = a.post.wound(0, 115, amon.protocol.Vec3 { x: SITE_X + 4.5, y: SITE_Y, z: SITE_Z - 4.5 }, 1, a.now)
+        let before = away_from(a, 0, 0)
+        run(mut a, 9000.0)
+        assert called(a, amon.protocol.GuardCall.RETREAT) == 1
+        if away_from(a, 0, 0) > before + 4.0 && hidden_from(mut a, 0, 0) { good += 1 }
+        run(mut a, 14000.0)
+        assert a.post.guards[0].hp > 35
+    }
+    assert good >= 5
+}
+
+test "no persigue más allá de su zona, busca y vuelve" {
+    let a = arena(2, 3)
+    a.bite = 0.0
+    let s = a.post.guards[1].state
+    a.actors.push(Actor { body: Body { id: 1, x: s.x + 9.0, y: s.y, z: s.z } })
+    let b = a.actors[0].body
+    for g in mut a.post.guards { g.look_yaw = yaw_toward(g.state.x, g.state.z, b.x, b.z) ; g.yaw = g.look_yaw }
+    let fought = false
+    for n in 0u64..30 * 110 {
+        // Se va corriendo por afuera.
+        if n > 60 { a.actors[0].body.x += 5.8 / 30.0; a.actors[0].body.running = true }
+        tick(mut a)
+        for g in a.post.guards {
+            if g.mood == Mood.COMBAT { fought = true }
+            assert (g.state.x - SITE_X).hypot(g.state.z - SITE_Z) < a.post.map.reach + 1.0
+        }
+    }
+    assert fought
+    for g in a.post.guards { assert g.mood == Mood.ROUTINE || g.mood == Mood.RETURN }
+}

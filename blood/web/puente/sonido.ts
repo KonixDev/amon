@@ -3,6 +3,19 @@ const MASTER = 0.7
 const MAX_VOICES = 32
 const SPEED_OF_SOUND = 343
 
+/** A cuántas muestras por segundo se guarda lo que viene en archivos. */
+const FILE_RATE = 22_050
+const QUIET = 0.004
+
+/** Sin el silencio de las puntas. */
+export function trim(samples: Float32Array<ArrayBuffer>): Float32Array<ArrayBuffer> {
+  let start = 0
+  let end = samples.length
+  while (start < end && Math.abs(samples[start]!) < QUIET) start++
+  while (end > start && Math.abs(samples[end - 1]!) < QUIET) end--
+  return samples.slice(start, end)
+}
+
 /** Volumen del viento con el ambiente al máximo. */
 const WIND = 0.22
 const WIND_SECONDS = 8
@@ -51,7 +64,8 @@ function blow(context: AudioContext, out: AudioNode): GainNode {
 }
 
 export class Audio {
-  private readonly sounds: AudioBuffer[] = []
+  /** `null` = todavía no llegó, o no llegó nunca: silencio. */
+  private readonly sounds: Array<AudioBuffer | null> = []
   private context: AudioContext | null = null
   private out: AudioNode | null = null
   private wind: GainNode | null = null
@@ -101,6 +115,27 @@ export class Audio {
     } catch {
       return 0
     }
+  }
+
+  /** Guarda lugar para `count` tomas y las llena cuando termina la bajada. Devuelve el número de la primera. */
+  load(file: Promise<ArrayBuffer>, count: number, step: number): number {
+    const first = this.sounds.length
+    for (let i = 0; i < count; i++) this.sounds.push(null)
+    void file
+      // Decodificar no necesita un clic, y así las tomas quedan a la frecuencia del archivo, no a la del parlante.
+      .then((data) => new OfflineAudioContext(1, 1, FILE_RATE).decodeAudioData(data))
+      .then((sheet) => {
+        const samples = sheet.getChannelData(0)
+        for (let i = 0; i < count; i++) {
+          const take = trim(samples.subarray(Math.floor(i * step * FILE_RATE), Math.floor((i + 1) * step * FILE_RATE)))
+          if (take.length === 0) continue
+          const buffer = new AudioBuffer({ length: take.length, sampleRate: FILE_RATE, numberOfChannels: 1 })
+          buffer.copyToChannel(take, 0)
+          this.sounds[first + i] = buffer
+        }
+      })
+      .catch(() => { console.info('sin voces: no se pudo cargar el audio') })
+    return first + 1
   }
 
   play(sound: number, volume: number, rate: number, x: number, y: number, z: number): void {

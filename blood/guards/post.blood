@@ -1,0 +1,236 @@
+/// El puesto: la dotación de un sitio, su mapa y el paso de todos.
+namespace amon.guards
+
+/// Cada cuánto mira alguien tranquilo, y alguien alerta.
+priv const SENSE_CALM: f64 = 200.0
+priv const SENSE_TENSE: f64 = 100.0
+/// A cuántos metros avisa el que ve caer a un compañero.
+priv const DOWN_REACH: f64 = 26.0
+/// Sin que le peguen por este rato, otro golpe lo vuelve a sorprender.
+priv const STUN_AGAIN: f64 = 2500.0
+
+pub fn max_hp(rank: u8) -> u32 { if rank == amon.protocol.GuardRank.HEAVY { 300 } else if rank == amon.protocol.GuardRank.SOLDIER { 150 } else { 100 } }
+
+/// Dificultad del sitio, de 0 a 1.
+pub fn skill_of(kind: u8) -> f64 {
+    match kind {
+        amon.worldgen.SiteKind.LIGHTHOUSE | amon.worldgen.SiteKind.FUEL_STOP => 0.15
+        amon.worldgen.SiteKind.RAIL_STATION => 0.4
+        amon.worldgen.SiteKind.QUARRY => 0.5
+        amon.worldgen.SiteKind.MEAT_PLANT => 0.7
+        _ => 1.0
+    }
+}
+
+/// La dotación: rango y arma de cada uno. El faro y la estación tienen uno o ninguno, según la semilla.
+priv fn roster_of(kind: u8, seed: u32) -> Vec<(u8, u8)> {
+    let look = amon.protocol.GuardRank.LOOKOUT
+    let soldier = (amon.protocol.GuardRank.SOLDIER, amon.protocol.ItemId.SMG)
+    let heavy = (amon.protocol.GuardRank.HEAVY, amon.protocol.ItemId.SHOTGUN)
+    let pistol = (look, amon.protocol.ItemId.PISTOL_9MM)
+    let rifle = (look, amon.protocol.ItemId.BOLT_RIFLE)
+    match kind {
+        amon.worldgen.SiteKind.LIGHTHOUSE | amon.worldgen.SiteKind.FUEL_STOP => if seed % 2 == 0 { [] } else { [pistol] }
+        amon.worldgen.SiteKind.RAIL_STATION => [pistol, soldier, soldier]
+        amon.worldgen.SiteKind.QUARRY => [rifle, soldier, soldier, soldier]
+        amon.worldgen.SiteKind.MEAT_PLANT => [rifle, soldier, soldier, soldier, heavy]
+        amon.worldgen.SiteKind.RADAR_BASE => [rifle, soldier, soldier, soldier, heavy, heavy]
+        // Las cuevas y lo que venga después no los cuida nadie.
+        _ => []
+    }
+}
+
+priv fn mix(seed: u32) -> u32 {
+    let h = seed.wrapping_mul(0x9e3779b1)
+    h ^= h >> 15
+    h = h.wrapping_mul(0x85ebca6b)
+    h ^ (h >> 13)
+}
+
+pub fn Post.new(place: amon.sites.Placed, site: u64, seed: u32) -> Post {
+    let own = mix(seed ^ (site.to_u32() + 1).wrapping_mul(0x1f123bb5))
+    let guards: Vec<Guard> = []
+    for (rank, weapon) in roster_of(place.kind, own >> 7) { guards.push(Guard { rank, weapon, item: weapon, skill: skill_of(place.kind) }) }
+    let p = Post { place, site, guards, map: StepMap.new(place), random: amon.game.Random { state: own | 1 } }
+    add_lamps(mut p)
+    p
+}
+
+priv fn add_lamps(mut p: Post) {
+    let rows: Vec<[f64; 5]> = []
+    match p.place.kind {
+        amon.worldgen.SiteKind.LIGHTHOUSE => { for l in amon.sites.LIGHTHOUSE_LAMPS { rows.push(l) } }
+        amon.worldgen.SiteKind.FUEL_STOP => { for l in amon.sites.FUEL_STOP_LAMPS { rows.push(l) } }
+        amon.worldgen.SiteKind.RAIL_STATION => { for l in amon.sites.RAIL_STATION_LAMPS { rows.push(l) } }
+        amon.worldgen.SiteKind.MEAT_PLANT => { for l in amon.sites.MEAT_PLANT_LAMPS { rows.push(l) } }
+        amon.worldgen.SiteKind.QUARRY => { for l in amon.sites.QUARRY_LAMPS { rows.push(l) } }
+        amon.worldgen.SiteKind.RADAR_BASE => { for l in amon.sites.RADAR_BASE_LAMPS { rows.push(l) } }
+        _ => {}
+    }
+    for l in rows {
+        let (x, z) = p.place.point(l[0], l[2])
+        p.lamps.push(amon.sites.Lamp { site: p.site, indoors: false, x, y: p.place.y + l[1], z, reach: l[3], color: 0 })
+    }
+}
+
+/// Arma el mapa, las coberturas y las rondas de a poco. Con `work` = 1000 tarda menos de medio milisegundo por llamada.
+pub fn Post.prepare<W: amon.sim.CollisionWorld>(mut p: Post, mut w: W, mut k: amon.sim.Scratch, work: u64) -> bool {
+    if p.ready { return true }
+    if p.guards.is_empty() {
+        p.ready = true
+        return true
+    }
+    if !p.map.is_ready() {
+        p.map.build(mut w, work)
+        return false
+    }
+    if !p.covers.ready {
+        let _ = p.covers.build(p.map, mut w, work)
+        return false
+    }
+    pick_places(mut p)
+    share_beats(mut p, mut w, mut k)
+    p.router.reset(p.map.count())
+    p.ready = true
+    true
+}
+
+/// Un lugar donde puede aparecer el guardia `slot`: de su ronda, sin nadie cerca. Que nadie lo vea lo mira el servidor.
+pub fn Post.spawn_spot<W: amon.sim.CollisionWorld>(mut p: Post, slot: u64, mut _w: W, mut _k: amon.sim.Scratch) -> Option<amon.protocol.Vec3> {
+    if !p.ready || slot >= p.guards.len() || p.guards[slot].beat.is_empty() { return .None }
+    for n in 0u64..8 {
+        let node = if n == 0 || p.places.is_empty() { p.guards[slot].beat[(p.random.next() * p.guards[slot].beat.len().to_f64()).floor().to_u64()] } else {
+            p.places[(p.random.next() * p.places.len().to_f64()).floor().to_u64()]
+        }
+        if is_free(p, slot, node, 1.5) { return .Some(p.map.point(node)) }
+    }
+    .None
+}
+
+pub fn Post.put(mut p: Post, slot: u64, id: u32, at: amon.protocol.Vec3, now: f64) {
+    let old: view Guard = p.guards[slot]
+    let rank = old.rank
+    let weapon = old.weapon
+    let skill = old.skill
+    let beat = old.beat.clone()
+    let yaw = p.random.next() * std.f64.TAU - std.f64.PI
+    let def = amon.game.ranged_of(weapon)
+    p.guards[slot] = Guard {
+        id, rank, weapon, item: weapon, skill, beat, yaw, look_yaw: yaw, hp: max_hp(rank)
+        state: amon.sim.PlayerState { x: at.x, y: at.y, z: at.z, grounded: true }
+        loaded: if def is .Some(d) { d.magazine } else { 0 }, heals: if rank == amon.protocol.GuardRank.HEAVY { 2 } else { 1 }
+        beat_at: slot, sensed_at: now, pause_until: now + 3000.0 * p.random.next()
+    }
+}
+
+/// `dark` = 0 de día, 1 de noche cerrada. Las órdenes se agregan a `out`.
+pub fn Post.step<W: amon.sim.CollisionWorld>(mut p: Post, mut w: W, mut k: amon.sim.Scratch, now: f64, dt: f64, bodies: Vec<Body>, noises: Vec<Noise>, dark: f64, mut out: Vec<Order>) {
+    if !p.ready { return }
+    if !p.words.is_empty() { hear_words(mut p, now) }
+    for n in noises { for i in 0..p.guards.len() { if p.guards[i].alive() { listen(mut p, i, mut w, mut k, now, n) } } }
+    for i in 0..p.guards.len() {
+        if !p.guards[i].alive() { continue }
+        let every = if p.guards[i].mood == Mood.ROUTINE { SENSE_CALM } else { SENSE_TENSE }
+        if now - p.guards[i].sensed_at >= every - 1.0 {
+            look_around(mut p, i, mut w, mut k, now, bodies, dark)
+            tell_mates(mut p, i, now)
+        }
+    }
+    share_roles(mut p, now, mut out)
+    if p.fallen is .Some(m) {
+        p.fallen = .None
+        if p.guards[m].alive() {
+            p.guards[m].spoke_at = -1.0e9
+            speak(mut p, m, amon.protocol.GuardCall.DOWN, now, mut out)
+        }
+    }
+    for i in 0..p.guards.len() {
+        if !p.guards[i].alive() { continue }
+        tend_weapon(mut p.guards[i], now)
+        if p.guards[i].stung {
+            p.guards[i].stung = false
+            speak(mut p, i, amon.protocol.GuardCall.HURT, now, mut out)
+        }
+        if now >= p.guards[i].think_at {
+            // Cada uno en su turno: no piensan todos en el mismo paso.
+            p.guards[i].think_at = now + THINK_MS * (0.8 + 0.4 * p.random.next())
+            think(mut p, i, mut w, mut k, now, mut out)
+            step_aside(mut p, i)
+        }
+        if p.guards[i].mood == Mood.COMBAT || p.guards[i].mood == Mood.ALERT { use_weapon(mut p, i, mut w, mut k, now, mut out) }
+        turn_head(mut p.guards[i], dt)
+        move_body(mut p, i, mut w, mut k, now, dt)
+        p.guards[i].item = if p.guards[i].heal_until > now { amon.protocol.ItemId.SYRINGE } else { p.guards[i].weapon }
+    }
+    run_router(mut p, now)
+}
+
+/// `from` = los pies de quien le tiró; `by` = quién, 0 = nadie. Sabe más o menos de dónde le tiraron, no quién.
+pub fn Post.wound(mut p: Post, i: u64, damage: u32, from: amon.protocol.Vec3, _by: u32, now: f64) -> bool {
+    if i >= p.guards.len() || !p.guards[i].alive() { return false }
+    let left = p.guards[i].hp
+    p.guards[i].hp = if damage >= left { 0 } else { left - damage }
+    let s = p.guards[i].state
+    let away = (from.x - s.x).hypot(from.z - s.z)
+    let blur = 0.8 + away * 0.1
+    let angle = p.random.next() * std.f64.TAU
+    let off = blur * p.random.next()
+    let hint = Contact { x: from.x + angle.cos() * off, y: from.y, z: from.z + angle.sin() * off, blur, at: now, react_at: now, loud: true }
+    if p.guards[i].hp == 0 {
+        lose_guard(mut p, i, hint, now)
+        return true
+    }
+    // A una ráfaga reacciona desde el primer tiro: no se queda aturdido hasta el último.
+    let fresh = now - p.guards[i].hurt_at > STUN_AGAIN
+    p.guards[i].hurt_at = now
+    p.guards[i].rattled_at = now
+    p.guards[i].stung = p.random.next() < 0.5
+    p.guards[i].heal_until = 0.0
+    if fresh && (p.guards[i].mood < Mood.ALERT || p.guards[i].mood > Mood.COMBAT) {
+        // Lo sorprendieron: un momento agachado, sin entender.
+        p.guards[i].stunned_until = now + REACT_MIN + 350.0 * p.random.next()
+        p.guards[i].crouch = true
+        halt(mut p.guards[i])
+    }
+    learn(mut p.guards[i], hint)
+    false
+}
+
+/// Murió o se fue: los que lo estaban viendo dejan de buscarlo; los demás no se enteran.
+pub fn Post.forget(mut p: Post, id: u32, now: f64) {
+    for g in mut p.guards {
+        if !g.alive() { continue }
+        g.contacts.retain { c => c.id != id || now - c.seen_at > 1500.0 }
+    }
+}
+
+/// Suma lo que dedujo, salvo que ya lo tenga más claro.
+priv fn learn(mut g: Guard, hint: Contact) {
+    for c in 0..g.contacts.len() {
+        let one = g.contacts[c]
+        if one.aid { continue }
+        if (one.x - hint.x).hypot(one.z - hint.z) > 9.0 + one.blur + hint.blur { continue }
+        if one.visible { return }
+        // Lo vio recién y con más precisión: no lo borra una idea vaga.
+        if one.blur < hint.blur && hint.at - one.at < FRESH_MS { g.contacts[c].at = hint.at } else {
+            g.contacts[c] = Contact { x: hint.x, y: hint.y, z: hint.z, blur: hint.blur, at: hint.at, loud: true, vx: 0.0, vz: 0.0, ..one }
+        }
+        return
+    }
+    let _ = remember(mut g, hint)
+}
+
+/// Cayó uno: los que están cerca se enteran de que hay alguien tirando, y más o menos de dónde.
+priv fn lose_guard(mut p: Post, i: u64, hint: Contact, now: f64) {
+    let s = p.guards[i].state
+    p.guards[i].reloading = false
+    p.guards[i].aiming = false
+    p.words.retain { word => word.to != i }
+    let first: Option<u64> = .None
+    for m in 0..p.guards.len() {
+        if m == i || !p.guards[m].alive() || (p.guards[m].state.x - s.x).hypot(p.guards[m].state.z - s.z) > DOWN_REACH { continue }
+        if first.is_none() { first = .Some(m) }
+        p.words.push(Word { to: m, at: now + 350.0 + 350.0 * p.random.next(), contact: Contact { blur: hint.blur + 3.0, ..hint } })
+    }
+    p.fallen = first
+}

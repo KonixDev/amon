@@ -1,0 +1,389 @@
+/// Los guardias de los sitios, del lado del servidor: cuándo se arma cada puesto, cuándo despierta, qué se le cuenta al
+/// cerebro (`amon.guards`) y qué pasa con lo que decide. Viven solo en memoria: la partida no los guarda.
+namespace amon.server
+
+/// Los números de los guardias: lejos de lo que se guarda, que crece desde 1, y de los proyectiles, que usan la mitad de arriba.
+pub const FIRST_GUARD: u32 = 0x7f00_0000
+/// Metros al sitio desde los que se arma su puesto: bastante antes de que se lo pueda ver.
+const PREPARE_FROM: f64 = 450.0
+/// Lo que puede gastar un paso armando mapas, y de a cuánto se mira el reloj.
+const PREPARE_BUDGET_NS: u64 = 1_500_000
+const PREPARE_WORK: u64 = 400
+/// Metros alrededor del radio del sitio que hacen falta cargados.
+const WARD_MARGIN: f64 = 30.0
+/// Cada cuántos pasos se mira quién anda cerca y se retienen los sectores: menos de los que tarda `Terrain` en soltarlos.
+const WARD_EVERY: u32 = 8
+/// Metros a un guardia desde los que un jugador lo despierta, y lo que sigue despierto si lo molestaron.
+const AWAKE_RANGE: f64 = amon.config.RADIUS_SIM
+const STIRRED_MS: f64 = 30000.0
+/// Metros desde los que un tiro o una explosión despiertan a un puesto.
+const LOUD_RANGE: f64 = 250.0
+/// Nadie aparece a menos de esto de un jugador, ni donde un jugador lo pueda ver.
+pub const SPAWN_CLEAR: f64 = 45.0
+const SPAWN_SEEN: f64 = 300.0
+const SPAWN_RETRY_MS: f64 = 3000.0
+const LYING_MS: f64 = 20000.0
+const RETURN_MIN_MS: f64 = 360000.0
+const RETURN_MAX_MS: f64 = 540000.0
+/// Un ruido por tramo de marcha, y la velocidad de caída (m/s) desde la que se oye el golpe.
+const STEP_NOISE_MS: f64 = 400.0
+const LOUD_FALL: f64 = -5.0
+const LEAVES_EVERY_MS: f64 = 500.0
+/// Más ruidos que estos en un paso no se distinguen.
+const MOST_HEARD: u64 = 256
+/// La cabeza de un guardia duele el doble; la de un jugador, contra una bala de guardia, solo esto.
+const GUARD_HEAD: f64 = 1.4
+
+pub fn is_guard(id: u32) -> bool { id >= FIRST_GUARD && id < 0x8000_0000 }
+
+/// El guardia de una fila de `g.guards`.
+pub fn Core.guard_at(g: Core, i: u64) -> view amon.guards.Guard {
+    let w = g.guards.rows[i].ward
+    let slot = g.guards.rows[i].slot
+    g.wards[w].post.guards[slot]
+}
+
+/// Un puesto por sitio, todavía sin nadie.
+pub fn make_wards(mut g: Core) {
+    let seed = g.terrain.world.params.seed
+    for i in 0..g.terrain.sites.placed.len() {
+        let post = amon.guards.Post.new(g.terrain.sites.placed[i], i, seed ^ (i.to_u32() + 1).wrapping_mul(0x9e3779b1))
+        let slots = post.guards.len()
+        g.wards.push(Ward { post: move post, return_at: Vec.filled(slots, 0.0) })
+    }
+}
+
+/// Algo que se puede oír.
+pub fn Core.noise(mut g: Core, kind: u8, x: f64, y: f64, z: f64, source: u32) {
+    if g.wards.is_empty() || g.noises.len() >= MOST_HEARD { return }
+    g.noises.push(amon.guards.Noise { kind, x, y, z, source })
+}
+
+/// Los pasos y las caídas de un jugador: se llama una vez por paso, después de moverlo.
+pub fn step_noise(mut g: Core, i: u64) {
+    if g.wards.is_empty() { return }
+    let s = g.players.rows[i].state
+    let id = g.players.ids[i]
+    if !s.grounded {
+        g.players.rows[i].falling = if s.in_water { 0.0 } else { std.f64.min(g.players.rows[i].falling, s.vy) }
+        return
+    }
+    let falling = g.players.rows[i].falling
+    g.players.rows[i].falling = 0.0
+    if falling < LOUD_FALL { g.noise(amon.guards.NoiseKind.LAND, s.x, s.y, s.z, id) }
+    if s.vx * s.vx + s.vz * s.vz < 0.25 || g.time < g.players.rows[i].noise_at { return }
+    g.players.rows[i].noise_at = g.time + STEP_NOISE_MS
+    g.noise(if s.running { amon.guards.NoiseKind.RUN } else if s.crouching { amon.guards.NoiseKind.SNEAK } else { amon.guards.NoiseKind.WALK }, s.x, s.y, s.z, id)
+}
+
+/// 0 de día y 1 de noche cerrada, con la misma cuenta que `daylight_at` y `sun_direction` del cielo (`nature/sky.blood`).
+pub fn darkness(day_time: f64) -> f64 {
+    let h = (day_time - 0.5) * std.f64.PI * 2.0
+    let latitude: f64 = 0.74
+    let up = h.cos() * latitude.sin() + 0.07
+    let side = h.cos() * latitude.cos()
+    let sun = up / (h.sin() * h.sin() + up * up + side * side).sqrt()
+    let t = ((sun + 0.1) / 0.22).max(0.0).min(1.0)
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
+/// Cuánto tapan los arbustos y los troncos de alrededor.
+priv fn leaves_at(mut g: Core, s: amon.sim.PlayerState) -> f64 {
+    let bushes: Vec<PropRef> = []
+    g.terrain.bushes(s.x, s.z, 1.8, mut bushes)
+    let cover: f64 = 0.0
+    for b in bushes { cover += if (b.x - s.x).hypot(b.z - s.z) < 1.0 { 0.6 } else { 0.35 } }
+    g.scratch.near.clear()
+    g.terrain.colliders(s.x - 4.0, s.z - 4.0, s.x + 4.0, s.z + 4.0, mut g.scratch.near)
+    for c in g.scratch.near { if c.kind == amon.sim.ColliderKind.CYLINDER && c.height > 5.0 && within(c.x, c.z, s.x, s.z, 4.0) { cover += 0.14 } }
+    std.f64.min(cover, 1.0)
+}
+
+/// Los jugadores vivos que un puesto podría ver u oír.
+priv fn gather_bodies(mut g: Core, w: u64) {
+    let bodies = std.mem.take(mut g.bodies)
+    bodies.clear()
+    let place = g.wards[w].post.place
+    for i in 0..g.players.len() {
+        if g.players.rows[i].dead || g.players.rows[i].conn == 0 { continue }
+        let s = g.players.rows[i].state
+        if !within(s.x, s.z, place.x, place.z, place.radius + LOUD_RANGE) { continue }
+        if g.time >= g.players.rows[i].leaves_at {
+            g.players.rows[i].leaves_at = g.time + LEAVES_EVERY_MS
+            let leaves = leaves_at(mut g, s)
+            g.players.rows[i].leaves = leaves
+        }
+        bodies.push(amon.guards.Body {
+            id: g.players.ids[i], x: s.x, y: s.y, z: s.z, vx: s.vx, vz: s.vz, crouching: s.crouching, running: s.running,
+            lit: g.players.rows[i].fire.item == amon.protocol.ItemId.TORCH || g.time - g.players.rows[i].shot_at < 1000.0,
+            leaves: g.players.rows[i].leaves,
+        })
+    }
+    g.bodies = move bodies
+}
+
+/// ¿Hay un jugador cerca del sitio, y cerca de alguno de sus guardias en pie?
+priv fn survey(mut g: Core, w: u64) {
+    let place = g.wards[w].post.place
+    let wanted = false
+    let near = false
+    for i in 0..g.players.len() {
+        let s = g.players.rows[i].state
+        if !within(s.x, s.z, place.x, place.z, PREPARE_FROM) { continue }
+        wanted = true
+        if g.players.rows[i].dead || near { continue }
+        for guard in g.wards[w].post.guards { if guard.id != 0 && guard.hp > 0 && within(guard.state.x, guard.state.z, s.x, s.z, AWAKE_RANGE) { near = true } }
+    }
+    g.wards[w].wanted = wanted
+    g.wards[w].near = near
+    let holds = wanted || g.time < g.wards[w].stirred_until
+    g.wards[w].held = holds && g.terrain.want_area(place.x, place.z, place.radius + WARD_MARGIN)
+}
+
+pub fn Ward.awake(w: Ward, time: f64) -> bool { w.near || time < w.stirred_until }
+
+/// Murió, se fue o lo movieron: los guardias que lo tenían a la vista dejan de buscarlo ahí.
+pub fn guards_forget(mut g: Core, player: u32) { for w in mut g.wards { if w.post.ready { w.post.forget(player, g.time) } } }
+
+/// Un paso de todos los puestos. `round` = pasos ejecutados.
+pub fn step_guards(mut g: Core, elapsed_ms: f64, day_time: f64, round: u32) {
+    if g.wards.is_empty() { return }
+    // Lo que hagan los guardias en este paso se oye en el próximo.
+    let heard = std.mem.take(mut g.noises)
+    for n in heard {
+        // Sus propios tiros no los mantienen despiertos.
+        if is_guard(n.source) { continue }
+        if n.kind != amon.guards.NoiseKind.SHOT && n.kind != amon.guards.NoiseKind.EXPLOSION { continue }
+        for k in 0..g.wards.len() {
+            let place = g.wards[k].post.place
+            if within(n.x, n.z, place.x, place.z, place.radius + LOUD_RANGE) { g.wards[k].stirred_until = g.time + STIRRED_MS }
+        }
+    }
+    let dark = darkness(day_time)
+    let prepared = false
+    for w in 0..g.wards.len() {
+        if g.wards[w].post.guards.is_empty() { continue }
+        if (round + w.to_u32()) % WARD_EVERY == 0 { survey(mut g, w) }
+        if !g.wards[w].held { continue }
+        if !g.wards[w].post.ready {
+            // De a un puesto por paso.
+            if !prepared && g.wards[w].wanted {
+                prepare_ward(mut g, w)
+                prepared = true
+            }
+            continue
+        }
+        if g.wards[w].awake(g.time) { step_ward(mut g, w, elapsed_ms, heard, dark) }
+    }
+    if g.noises.is_empty() {
+        heard.clear()
+        g.noises = move heard
+    }
+}
+
+priv fn prepare_ward(mut g: Core, w: u64) {
+    let start = std.perf.now_ns()
+    loop {
+        if g.wards[w].post.prepare(mut g.terrain, mut g.scratch, PREPARE_WORK) { return }
+        let now = std.perf.now_ns()
+        if now < start || now - start > PREPARE_BUDGET_NS { return }
+    }
+}
+
+priv fn step_ward(mut g: Core, w: u64, elapsed_ms: f64, heard: Vec<amon.guards.Noise>, dark: f64) {
+    gather_bodies(mut g, w)
+    g.orders.clear()
+    g.wards[w].post.step(mut g.terrain, mut g.scratch, g.time, elapsed_ms / 1000.0, g.bodies, heard, dark, mut g.orders)
+    for slot in 0..g.wards[w].post.guards.len() {
+        let id = g.wards[w].post.guards[slot].id
+        let .Some(k) = g.guards.at(id) else { continue }
+        let s = g.wards[w].post.guards[slot].state
+        remember_pose(mut g.guards.rows[k].history, Pose { time: g.time, x: s.x, y: s.y, z: s.z, crouching: s.crouching })
+        g.entity_grid.place(id, s.x, s.z)
+    }
+    let orders = std.mem.take(mut g.orders)
+    for order in orders {
+        match order {
+            .Shoot { guard, item, origin, dir } => guard_fire(mut g, w, guard, item, origin, dir)
+            .Speak { guard, call } => {
+                if guard >= g.wards[w].post.guards.len() { continue }
+                let id = g.wards[w].post.guards[guard].id
+                let s = g.wards[w].post.guards[guard].state
+                if id != 0 { g.broadcast_near(s.x, s.z, .GuardSpeak { id, call, pos: amon.protocol.Vec3 { x: s.x, y: s.y + amon.sim.eye_height(s.crouching), z: s.z } }) }
+            }
+        }
+    }
+    orders.clear()
+    g.orders = move orders
+}
+
+/// El tiro de un guardia vuela igual que el de cualquiera.
+priv fn guard_fire(mut g: Core, w: u64, slot: u64, item: u8, origin: amon.protocol.Vec3, dir: amon.protocol.Vec3) {
+    if slot >= g.wards[w].post.guards.len() { return }
+    let id = g.wards[w].post.guards[slot].id
+    let .Some(def) = amon.game.ranged_of(item) else { return }
+    if id == 0 { return }
+    let loud = amon.game.is_firearm(item)
+    g.noise(if loud { amon.guards.NoiseKind.SHOT } else { amon.guards.NoiseKind.BOW }, origin.x, g.wards[w].post.guards[slot].state.y, origin.z, id)
+    make_noise(mut g, origin.x, g.wards[w].post.guards[slot].state.y, origin.z, if loud { NOISE_GUNSHOT } else { NOISE_BOWSHOT }, id)
+    g.broadcast_near(origin.x, origin.z, .ShotFx { shooter_id: id, item, origin, dir })
+    let spread = if g.wards[w].post.guards[slot].aiming { def.spread_aim } else { def.spread_hip }
+    let seed = (g.random.next() * 4294967295.0).floor().to_u32()
+    for pellet in 0..def.pellets {
+        let aimed = amon.game.apply_spread(dir, spread, seed, pellet)
+        g.add_projectile(Projectile {
+            id: g.new_projectile_id(), shooter: id, item, origin,
+            flight: amon.sim.create_projectile(origin.x, origin.y, origin.z, aimed.x * def.speed, aimed.y * def.speed, aimed.z * def.speed),
+        })
+    }
+    trim_projectiles(mut g, id)
+}
+
+/// Cuánto lastima la bala de un guardia: menos que la de un jugador, y más cuanto mejor cuidado está el lugar.
+priv fn guard_damage(g: Core, attacker: u32, item: u8, zone: u8, distance: f64) -> f64 {
+    let .Some(k) = g.guards.at(attacker) else { return 0.0 }
+    let share = match g.wards[g.guards.rows[k].ward].post.place.kind {
+        amon.worldgen.SiteKind.LIGHTHOUSE => 0.5
+        amon.worldgen.SiteKind.FUEL_STOP => 0.5
+        amon.worldgen.SiteKind.RAIL_STATION => 0.6
+        amon.worldgen.SiteKind.QUARRY => 0.6
+        amon.worldgen.SiteKind.MEAT_PLANT => 0.7
+        _ => 0.8
+    }
+    let head = zone == amon.protocol.HitZone.HEAD
+    let base = amon.game.compute_damage(item, if head { amon.protocol.HitZone.TORSO } else { zone }, distance).to_f64()
+    std.f64.max(1.0, base * share * (if head { GUARD_HEAD } else { 1.0 }))
+}
+
+/// Una herida. `zone` 0 = no hay a quién confirmarle el golpe.
+pub fn hurt_guard(mut g: Core, id: u32, damage: u32, zone: u8, blame: Blame) {
+    let .Some(k) = g.guards.at(id) else { return }
+    if damage == 0 || g.guard_at(k).hp == 0 { return }
+    let w = g.guards.rows[k].ward
+    let slot = g.guards.rows[k].slot
+    g.wards[w].stirred_until = g.time + STIRRED_MS
+    let from = amon.protocol.Vec3 { x: blame.from_x, y: blame.from_y, z: blame.from_z }
+    let killed = g.wards[w].post.wound(slot, damage, from, blame.killer, g.time)
+    if zone != 0 { g.send(blame.killer, .HitConfirm { zone, damage: std.num.min(damage, 255).to_u8(), killed }) }
+    if killed { fell_guard(mut g, id, blame) }
+}
+
+/// Queda tirado un rato, deja su bolsa y se anota cuándo vuelve.
+priv fn fell_guard(mut g: Core, id: u32, blame: Blame) {
+    let .Some(k) = g.guards.at(id) else { return }
+    let rank = g.guard_at(k).rank
+    let weapon = g.guard_at(k).weapon
+    let s = g.guard_at(k).state
+    let name = Texts.guard_name(rank)
+    let w = g.guards.rows[k].ward
+    let slot = g.guards.rows[k].slot
+    g.guards.rows[k].gone_at = .Some(g.time + LYING_MS)
+    g.wards[w].return_at[slot] = g.time + RETURN_MIN_MS + g.random.next() * (RETURN_MAX_MS - RETURN_MIN_MS)
+    g.broadcast(.KillFeed { killer: blame.name.clone(), victim: name.clone(), item: blame.item })
+    let loot = guard_loot(mut g.random, rank, weapon)
+    leave_bag(mut g, amon.protocol.Vec3 { x: s.x, y: s.y, z: s.z }, name, loot, 0)
+}
+
+priv fn some(mut r: amon.game.Random, least: u32, most: u32) -> u32 { least + (r.next() * (most - least + 1).to_f64()).floor().to_u32() }
+
+/// Lo que llevaba encima: siempre balas y chatarra, a veces con qué curarse y pocas veces el arma.
+pub fn guard_loot(mut r: amon.game.Random, rank: u8, weapon: u8) -> Vec<amon.protocol.InventorySlot> {
+    let out = amon.game.create_inventory(6)
+    let heavy = rank == amon.protocol.GuardRank.HEAVY
+    let soldier = rank == amon.protocol.GuardRank.SOLDIER
+    if amon.game.ranged_of(weapon) is .Some(def) {
+        let (least, most): (u32, u32) = if def.ammo == amon.protocol.ItemId.AMMO_9MM { if soldier || heavy { (12, 24) } else { (8, 14) } }
+            else if def.ammo == amon.protocol.ItemId.SHELL { (5, 10) } else { (4, 8) }
+        let _ = amon.game.add_item(mut out, def.ammo, some(mut r, least, most), 0)
+        if r.next() < (if heavy { 0.25 } else if soldier { 0.12 } else { 0.10 }) { let _ = amon.game.add_item(mut out, weapon, 1, some(mut r, 0, def.magazine / 2).to_u16()) }
+    }
+    let _ = amon.game.add_item(mut out, amon.protocol.ItemId.SCRAP, if heavy { some(mut r, 15, 25) } else if soldier { some(mut r, 6, 12) } else { some(mut r, 3, 7) }, 0)
+    let cure = r.next()
+    if heavy {
+        if cure < 0.4 { let _ = amon.game.add_item(mut out, amon.protocol.ItemId.MEDKIT, 1, 0) } else { let _ = amon.game.add_item(mut out, amon.protocol.ItemId.SYRINGE, 1, 0) }
+    } else if soldier && cure < 0.35 {
+        let _ = amon.game.add_item(mut out, amon.protocol.ItemId.SYRINGE, 1, 0)
+    } else if cure < 0.7 {
+        let _ = amon.game.add_item(mut out, amon.protocol.ItemId.BANDAGE, some(mut r, 1, 2), 0)
+    }
+    out
+}
+
+/// Una vez por segundo: se levantan los caídos y vuelven los que ya pueden.
+pub fn tend_guards(mut g: Core) {
+    let k = g.guards.len()
+    while k > 0 {
+        k -= 1
+        let .Some(until) = g.guards.rows[k].gone_at else { continue }
+        if g.time < until { continue }
+        let id = g.guards.ids[k]
+        let w = g.guards.rows[k].ward
+        let slot = g.guards.rows[k].slot
+        g.hide(id)
+        g.entity_grid.remove(id)
+        let _ = g.guards.remove(id)
+        g.wards[w].post.guards[slot].id = 0
+    }
+    for w in 0..g.wards.len() {
+        if !g.wards[w].post.ready || !g.wards[w].wanted || !g.wards[w].held { continue }
+        for slot in 0..g.wards[w].post.guards.len() {
+            if g.wards[w].post.guards[slot].id != 0 || g.time < g.wards[w].return_at[slot] { continue }
+            g.wards[w].return_at[slot] = g.time + SPAWN_RETRY_MS
+            let .Some(at) = g.wards[w].post.spawn_spot(slot, mut g.terrain, mut g.scratch) else { continue }
+            if !is_hidden(mut g, at) { continue }
+            put_guard(mut g, w, slot, at)
+        }
+    }
+}
+
+/// Nadie cerca, y nadie con el lugar a la vista.
+pub fn is_hidden(mut g: Core, at: amon.protocol.Vec3) -> bool {
+    for i in 0..g.players.len() {
+        let s = g.players.rows[i].state
+        if within(s.x, s.z, at.x, at.z, SPAWN_CLEAR) { return false }
+        if g.players.rows[i].dead || !within(s.x, s.z, at.x, at.z, SPAWN_SEEN) { continue }
+        for height in [0.5f64, 1.6] {
+            let block = amon.sim.RayHit {}
+            let line = amon.sim.ray_between(s.x, s.y + amon.sim.eye_height(s.crouching), s.z, at.x, at.y + height, at.z)
+            if !amon.sim.raycast_world(mut g.terrain, line, mut block, mut g.scratch) { return false }
+        }
+    }
+    true
+}
+
+pub fn put_guard(mut g: Core, w: u64, slot: u64, at: amon.protocol.Vec3) {
+    let id = FIRST_GUARD | g.next_guard
+    g.next_guard = (g.next_guard + 1) & 0x00ff_ffff
+    // Dio la vuelta y ese número sigue en pie: el que viene.
+    if g.guards.at(id).is_some() { return }
+    g.wards[w].post.put(slot, id, at, g.time)
+    g.guards.put(id, GuardBody { ward: w, slot })
+    g.appear(id, at.x, at.z)
+}
+
+pub fn guard_snapshot(id: u32, one: amon.guards.Guard) -> amon.protocol.PlayerSnapshot {
+    let flags = amon.sim.player_flags(one.state, one.aiming, one.hp == 0)
+    if one.reloading && one.hp > 0 { flags |= amon.protocol.PlayerFlag.RELOADING }
+    let pitch = std.f64.max(-std.f64.HALF_PI, std.f64.min(std.f64.HALF_PI, one.pitch))
+    amon.protocol.PlayerSnapshot { id, x: one.state.x, y: one.state.y, z: one.state.z, yaw: one.yaw, pitch, flags, item: one.item }
+}
+
+/// Para la consola. `site` = nombre de un tipo de sitio, o vacío para todos.
+pub fn guards_report(g: Core, site: str) -> str {
+    if g.wards.is_empty() { return Texts.NO_GUARDS }
+    let alive: u64 = 0
+    let awake: u64 = 0
+    let ready: u64 = 0
+    let posts: u64 = 0
+    for w in g.wards {
+        if site != "" && amon.sites.file_of(w.post.place.kind) != site { continue }
+        posts += 1
+        if w.post.ready { ready += 1 }
+        for one in w.post.guards {
+            if one.id == 0 || one.hp == 0 { continue }
+            alive += 1
+            if w.awake(g.time) { awake += 1 }
+        }
+    }
+    Texts.guards_now(alive, awake, ready, posts)
+}

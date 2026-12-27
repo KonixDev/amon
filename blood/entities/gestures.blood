@@ -1,0 +1,127 @@
+/// Lo que hacen los brazos por código, sobre el esqueleto ya resuelto: enderezarse para apuntar, sostener con las dos
+/// manos, cambiar el cargador y curarse. Los lugares van en los ejes del cuerpo: +x derecha, −z adelante.
+namespace amon.entities
+
+/// Segundos de una vuelta: del arma al cinturón y de vuelta; y de una pasada de venda.
+const MAGAZINE_TIME: f64 = 1.5
+const WRAP_TIME: f64 = 1.1
+
+/// Gira un hueso (y lo que cuelga de él) lo que dice `turn`, en los ejes del cuerpo.
+priv fn turn_bone(mut f: amon.gfx.Figure, rig: Rig, node: u64, turn: amon.gfx.Quat) {
+    let above = amon.gfx.Quat {}
+    if rig.loaded.model.nodes[node].parent is .Some(up) { above = f.world[up].decompose().rotation }
+    f.local[node].rotation = above.invert().mul(turn).mul(above).mul(f.local[node].rotation).normalize()
+    f.solve(rig.loaded.model)
+}
+
+/// Con un arma levantada el pecho mira derecho adonde apunta, estén como estén la cintura y las piernas: agachado o de
+/// costado el caño no termina en el piso. Lo reparten la cintura y el pecho.
+priv fn steady(mut f: amon.gfx.Figure, rig: Rig, pitch: f64, share: f64) {
+    if share <= 0.0 { return }
+    let .Some(chest) = rig.spine else { return }
+    let .Some(waist) = rig.waist else { return }
+    let goal = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(1.0, 0.0, 0.0), pitch).mul(rig.chest)
+    let still = amon.gfx.Quat {}
+    turn_bone(mut f, rig, waist, still.slerp(goal.mul(f.world[chest].decompose().rotation.invert()), share * 0.6))
+    turn_bone(mut f, rig, chest, still.slerp(goal.mul(f.world[chest].decompose().rotation.invert()), share))
+}
+
+/// Gira un hueso para que lo que apuntaba a `from` apunte a `to`, en los ejes del cuerpo.
+priv fn aim_bone(mut f: amon.gfx.Figure, rig: Rig, node: u64, from: amon.gfx.Vec3, to: amon.gfx.Vec3, share: f64) {
+    if rig.loaded.model.nodes[node].parent.is_none() { return }
+    turn_bone(mut f, rig, node, amon.gfx.Quat {}.slerp(amon.gfx.Quat.from_unit_vectors(from.normalize(), to.normalize()), share))
+}
+
+/// Lleva una muñeca a `target` doblando el codo hacia `side`. `firm` = la mano no cambia de giro; si no, sigue al antebrazo.
+priv fn bend_arm(mut f: amon.gfx.Figure, rig: Rig, arm: Vec<u64>, target: amon.gfx.Vec3, side: amon.gfx.Vec3, share: f64, firm: bool) {
+    let held = f.world[arm[2]].decompose().rotation
+    let shoulder = f.world[arm[0]].position()
+    let elbow = f.world[arm[1]].position()
+    let upper = elbow.distance(shoulder)
+    let lower = f.world[arm[2]].position().distance(elbow)
+    let way = target.sub(shoulder)
+    let far = way.length().max(0.05).min((upper + lower) * 0.985)
+    let along = way.normalize()
+    let out = side.add_scaled(along, -side.dot(along)).normalize()
+    let x = (upper * upper - lower * lower + far * far) / (2.0 * far)
+    let bend = shoulder.add_scaled(along, x).add_scaled(out, (upper * upper - x * x).max(0.0).sqrt())
+    aim_bone(mut f, rig, arm[0], elbow.sub(shoulder), bend.sub(shoulder), share)
+    let joint = f.world[arm[1]].position()
+    aim_bone(mut f, rig, arm[1], f.world[arm[2]].position().sub(joint), shoulder.add_scaled(along, far).sub(joint), share)
+    if !firm { return }
+    f.local[arm[2]].rotation = f.world[arm[1]].decompose().rotation.invert().mul(held).normalize()
+    f.solve(rig.loaded.model)
+}
+
+/// Cuánto le ganan los brazos de apuntar a los de caminar, de 0 a 1.
+priv fn raised(f: amon.gfx.Figure) -> f64 { ((f.actions[AIM].weight - 1.0) / 4.0).max(0.0).min(1.0) }
+
+/// Las armas largas van al hombro y con las dos manos: la derecha se acerca y la izquierda alcanza el guardamanos.
+/// `spot` = dónde, desde la empuñadura.
+priv fn reach(mut f: amon.gfx.Figure, rig: Rig, spot: amon.gfx.Vec3) {
+    if rig.left.len() != 3 || rig.right.len() != 3 { return }
+    let share = raised(f)
+    if share == 0.0 { return }
+    let close = f.world[rig.right[0]].position().lerp(f.world[rig.right[2]].position(), 0.50)
+    bend_arm(mut f, rig, rig.right, close, amon.gfx.vec3(0.55, -1.0, 0.0), share, true)
+    let target = f.world[rig.right[2]].mul(rig.grip).point(spot)
+    // El centro de la palma está a unos centímetros de la muñeca, y va por abajo.
+    target = target.add_scaled(f.world[rig.left[0]].position().sub(target).normalize(), 0.075).add_scaled(amon.gfx.vec3(0.0, -1.0, 0.0), 0.035)
+    bend_arm(mut f, rig, rig.left, target, amon.gfx.vec3(-0.35, -1.0, 0.0), share, true)
+}
+
+/// Por dónde se carga cada arma, desde la empuñadura.
+pub fn magazine_of(item: u8) -> amon.gfx.Vec3 {
+    match item {
+        amon.protocol.ItemId.SMG => amon.gfx.vec3(0.0, -0.10, -0.13)
+        amon.protocol.ItemId.SHOTGUN => amon.gfx.vec3(0.0, -0.05, -0.14)
+        amon.protocol.ItemId.BOLT_RIFLE => amon.gfx.vec3(0.0, 0.05, -0.10)
+        amon.protocol.ItemId.BOW | amon.protocol.ItemId.CROSSBOW => amon.gfx.vec3(0.0, 0.05, -0.16)
+        _ => amon.gfx.vec3(0.0, -0.11, 0.0)
+    }
+}
+
+/// Dónde anda la mano en la vuelta: 0 = en el arma, 1 = en el cinturón. Se queda un momento en cada punta.
+pub fn magazine_way(phase: f64) -> f64 {
+    let t = phase.fract()
+    let k = if t < 0.18 { 0.0 } else if t < 0.45 { (t - 0.18) / 0.27 } else if t < 0.60 { 1.0 } else if t < 0.88 { (0.88 - t) / 0.28 } else { 0.0 }
+    k * k * (3.0 - 2.0 * k)
+}
+
+/// El arma baja un poco y la mano izquierda va del cargador al cinturón y vuelve. `share` = cuánto, de 0 a 1.
+priv fn change_magazine(mut f: amon.gfx.Figure, rig: Rig, item: u8, phase: f64, share: f64) {
+    if rig.left.len() != 3 || rig.right.len() != 3 { return }
+    let .Some(hips) = rig.hips else { return }
+    let way = magazine_way(phase)
+    // Al calzar el cargador el arma acusa el empujón.
+    let push = (1.0 - ((phase.fract() - 0.92).abs() / 0.06).min(1.0)) * 0.02
+    let hand = f.world[rig.right[2]].position()
+    let low = hand.lerp(f.world[rig.right[0]].position(), 0.12).add(amon.gfx.vec3(-0.03, -0.11 + push, 0.0))
+    bend_arm(mut f, rig, rig.right, low, amon.gfx.vec3(0.7, -1.0, 0.0), share, true)
+    // El caño queda cruzado hacia arriba y a la izquierda, con la ventana del cargador a la vista.
+    let tilt = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(1.0, 0.0, 0.0), 0.30).mul(amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 1.0, 0.0), 0.22))
+    turn_bone(mut f, rig, rig.right[2], amon.gfx.Quat {}.slerp(tilt, share))
+    let at = f.world[rig.right[2]].mul(rig.grip).point(magazine_of(item))
+    at = at.add_scaled(f.world[rig.left[0]].position().sub(at).normalize(), 0.07)
+    let pouch = f.world[hips].position().add(amon.gfx.vec3(-0.20, 0.13, -0.13))
+    // Va y viene por afuera, no a través del chaleco.
+    let target = at.lerp(pouch, way).add_scaled(amon.gfx.vec3(-0.5, 0.0, -1.0), 0.10 * way * (1.0 - way) * 4.0)
+    bend_arm(mut f, rig, rig.left, target, amon.gfx.vec3(-1.0, -0.6, 0.2), share, false)
+}
+
+/// Curarse: el antebrazo izquierdo adelante del pecho y la derecha trabajando sobre él. La venda da vueltas; la jeringa
+/// entra de a poco.
+priv fn treat(mut f: amon.gfx.Figure, rig: Rig, item: u8, phase: f64, share: f64) {
+    if rig.left.len() != 3 || rig.right.len() != 3 { return }
+    let .Some(chest) = rig.spine else { return }
+    let middle = f.world[chest].position()
+    bend_arm(mut f, rig, rig.left, middle.add(amon.gfx.vec3(0.03, -0.13, -0.30)), amon.gfx.vec3(-1.0, -0.7, 0.0), share, false)
+    let spot = f.world[rig.left[1]].position().lerp(f.world[rig.left[2]].position(), 0.45)
+    let around = phase * std.f64.TAU
+    let off = if item == amon.protocol.ItemId.BANDAGE {
+        amon.gfx.vec3(0.10, 0.05 + 0.05 * around.cos(), -0.02 + 0.06 * around.sin())
+    } else { amon.gfx.vec3(0.12 + 0.02 * around.cos(), 0.09 + 0.015 * around.cos(), 0.0) }
+    bend_arm(mut f, rig, rig.right, spot.add(off), amon.gfx.vec3(1.0, -0.7, 0.1), share, false)
+}
+/// Lo que se usa para curarse, y se ve hacerlo.
+pub fn treats_with(item: u8) -> bool { amon.game.heal_of(item).is_some() }

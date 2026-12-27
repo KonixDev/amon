@@ -21,6 +21,8 @@ pub struct RunOptions {
     pub seed: u32 = 1
     /// Proceso del servidor, para medirlo.
     pub pid: Option<u32> = .None
+    /// Para los modos que asaltan un sitio.
+    pub raid: RaidOptions = RaidOptions {}
 }
 
 pub struct RunError { pub message: str }
@@ -270,7 +272,7 @@ priv fn on_data(mut c: Crew, i: u64, now: f64) needs { std.sys.Net, std.sys.Poll
     }
     rx.consume(at)
     c.links[i].rx = rx
-    c.mates[i] = Mate { at: c.bots[i].at(), playing: c.bots[i].online() && !c.bots[i].dead }
+    c.mates[i] = mate_of(c.bots[i])
     flush(mut c, i)
 }
 
@@ -311,7 +313,7 @@ priv fn turn(mut c: Crew, until: f64) needs { std.sys.Net, std.sys.Poll, std.sys
         if c.bots[i].next_step <= now {
             c.world.look_as(i)
             c.bots[i].run(mut c.brains[i], mut c.world, mut c.k, c.mates, now)
-            c.mates[i] = Mate { at: c.bots[i].at(), playing: !c.bots[i].dead }
+            c.mates[i] = mate_of(c.bots[i])
             flush(mut c, i)
         }
         if c.bots[i].next_step < wake { wake = c.bots[i].next_step }
@@ -388,6 +390,9 @@ priv fn play(mut c: Crew, o: RunOptions, until: Vec<Bot> -> bool) -> Report need
     let count = o.modes.len()
     // El mundo se calcula antes de conectar: con los bots adentro frenaría a todos.
     if read_info(o.url) is .Some(info) && info.seed is .Some(seed) && info.size is .Some(size) { c.world.prepare(seed.to_u32(), size.to_u32()) }
+    let raids = false
+    for m in o.modes { if is_raid(m) { raids = true } }
+    if raids && !prepare_raid(mut c.world, mut c.k, o.raid.site) { fail RunError { message: "No encuentro cómo entrar a «${o.raid.site}»" } }
     if o.pid is .Some(pid) {
         let watch = ProcessWatch.new(pid, WATCH_EVERY_MS)
         watch.asked(now_ms())
@@ -397,7 +402,9 @@ priv fn play(mut c: Crew, o: RunOptions, until: Vec<Bot> -> bool) -> Report need
     for i in 0..count {
         let token = if i < o.tokens.len() { o.tokens[i].clone() } else { std.sys.Random.bytes(32) ?? { fail RunError { message: "El sistema no da números al azar" } } }
         c.bots.push(Bot.new("Bot ${i + 1}", o.modes[i], token, o.password, o.seed.wrapping_mul(7919).wrapping_add(i.to_u32())))
-        c.brains.push(Brain.new())
+        let brain = Brain.new()
+        brain.raider = Raider { options: RaidOptions { site: o.raid.site.clone(), weapon: o.raid.weapon.clone(), wait: o.raid.wait } }
+        c.brains.push(move brain)
         c.links.push(Link {})
     }
     for i in 0..count {
@@ -411,14 +418,15 @@ priv fn play(mut c: Crew, o: RunOptions, until: Vec<Bot> -> bool) -> Report need
         let now = now_ms()
         if now >= end { break }
         if now >= next_look {
-            if until(c.bots) { break }
+            if until(c.bots) || raid_over(c.bots, now) { break }
             next_look = now + UNTIL_EVERY_MS
         }
         turn(mut c, if next_look < end { next_look } else { end })?
     }
     let now = now_ms()
+    let raid = raid_report(c.bots, o.raid.site, now)
     let bots = [report_of(b, now) for b in c.bots]
     let process = end_watch(mut c)
     let server = read_info(o.url)
-    Report { url: o.url.clone(), seconds: round_to((now - end) / 1000.0 + o.seconds, 1), total: total_of(c.bots, bots), bots, server, process }
+    Report { url: o.url.clone(), seconds: round_to((now - end) / 1000.0 + o.seconds, 1), total: total_of(c.bots, bots), bots, server, process, raid: move raid }
 }

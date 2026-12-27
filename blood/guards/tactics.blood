@@ -1,0 +1,138 @@
+/// Elegir dónde pelear: puntúa las coberturas del sitio contra el lugar donde cree que está el enemigo y comprueba con
+/// rayos que de verdad tapan y que desde ahí se puede asomar.
+namespace amon.guards
+
+/// Para qué quiere el lugar.
+@derive(Copy, Eq)
+pub enum Aim { Fight, Flank, Hide, Flee }
+
+/// Cuántas de las mejores se comprueban con rayos.
+priv const TRIED: u64 = 6
+priv const CLOSEST: f64 = 5.0
+/// Lugar entre coberturas tomadas.
+priv const SPOT_ROOM: f64 = 1.7
+
+@derive(Copy)
+priv struct Pick { node: u32, tall: bool, cost: f64 }
+
+priv fn chest_of(c: Contact) -> amon.protocol.Vec3 { amon.protocol.Vec3 { x: c.x, y: c.y + (if c.crouching { 0.7 } else { 1.15 }), z: c.z } }
+priv fn eyes_of(c: Contact) -> amon.protocol.Vec3 { amon.protocol.Vec3 { x: c.x, y: c.y + (if c.crouching { 1.05 } else { 1.6 }), z: c.z } }
+
+/// ¿Agachado en ese nodo no lo ve quien mira desde `eyes`?
+pub fn is_hidden<W: amon.sim.CollisionWorld>(mut w: W, mut k: amon.sim.Scratch, at: amon.protocol.Vec3, eyes: amon.protocol.Vec3) -> bool {
+    !is_open(mut w, mut k, eyes, amon.protocol.Vec3 { y: at.y + 1.02, ..at }) && !is_open(mut w, mut k, eyes, amon.protocol.Vec3 { y: at.y + 0.5, ..at })
+}
+
+/// Desde dónde asomarse: parándose ahí mismo o a uno o dos pasos.
+priv fn find_peek<W: amon.sim.CollisionWorld>(m: StepMap, mut w: W, mut k: amon.sim.Scratch, node: u32, tall: bool, target: amon.protocol.Vec3) -> Option<u32> {
+    let here = m.point(node)
+    if !tall && is_open(mut w, mut k, amon.protocol.Vec3 { y: here.y + amon.sim.EYE_HEIGHT, ..here }, target) { return .Some(node) }
+    let first: [u32; 8] = [NO_NODE; 8]
+    for d in 0u64..8 {
+        let .Some(n) = m.next(node, d) else { continue }
+        first[d] = n
+        let q = m.point(n)
+        if is_open(mut w, mut k, amon.protocol.Vec3 { y: q.y + amon.sim.EYE_HEIGHT, ..q }, target) { return .Some(n) }
+    }
+    for d in 0u64..8 {
+        if first[d] == NO_NODE { continue }
+        let .Some(n) = m.next(first[d], d) else { continue }
+        let q = m.point(n)
+        if is_open(mut w, mut k, amon.protocol.Vec3 { y: q.y + amon.sim.EYE_HEIGHT, ..q }, target) { return .Some(n) }
+    }
+    .None
+}
+
+/// Elige y se queda con una cobertura contra `c`. `false` = no hay ninguna que sirva.
+priv fn choose_spot<W: amon.sim.CollisionWorld>(mut p: Post, i: u64, mut w: W, mut k: amon.sim.Scratch, c: Contact, why: Aim, now: f64) -> bool {
+    let s = p.guards[i].state
+    let drill = drill_of(p.guards[i].weapon)
+    let mine = (c.x - s.x).hypot(c.z - s.z)
+    let range = match why { .Fight => if mine > drill.reach { 45.0 } else { 26.0 }, .Flank => 50.0, .Hide => 34.0, .Flee => 50.0 }
+    let fixer: Option<f64> = if why == .Flank { fixer_bearing(p, i, c, now) } else { .None }
+    let old = p.guards[i].spot
+    let picks: Vec<Pick> = []
+    for one in p.covers.list {
+        let q = p.map.point(one.node)
+        let near = (q.x - s.x).hypot(q.z - s.z) + (q.y - s.y).abs() * 2.5
+        if near > range { continue }
+        let away = (q.x - c.x).hypot(q.z - c.z)
+        if away < CLOSEST + c.blur * 0.3 { continue }
+        let b = bearing_of(c.x - q.x, c.z - q.z)
+        if !one.hides(b) { continue }
+        if old is .Some(o) { let t = p.map.point(o.hide); if (t.x - q.x).hypot(t.z - q.z) < 3.5 { continue } }
+        // Cuanto más ancha la tapa, mejor: el enemigo también se mueve.
+        let cost = near - (if one.hides((b + 1) % BEARINGS) { 2.0 } else { 0.0 }) - (if one.hides((b + BEARINGS - 1) % BEARINGS) { 2.0 } else { 0.0 })
+        match why {
+            .Fight | .Flank => {
+                cost += if away > drill.ideal { ((away - drill.ideal) * 0.55).min(30.0) } else { (drill.ideal - away) * 0.5 }
+                // Desde ahí no llega: vale la pena correr para acercarse.
+                if away > drill.reach * 0.85 { cost += 12.0 + (away - drill.reach * 0.85) * 2.2 }
+            }
+            .Hide => cost += (away - mine).max(0.0) * 0.1
+            .Flee => cost -= (away - mine) * 1.6
+        }
+        if why == .Flee && away < mine + 3.0 { cost += 20.0 }
+        if fixer is .Some(f) {
+            let turn = turn_between(f, std.f64.atan2(q.z - c.z, q.x - c.x)) * p.guards[i].side
+            // Lo mejor, a un cuarto de vuelta del que fija y por su lado.
+            cost = cost * 0.4 + (turn - std.f64.HALF_PI).abs() * 22.0 + (if turn.abs() < 0.9 { 40.0 } else { 0.0 })
+        } else if why == .Fight && away < mine - 8.0 { cost += 4.0 }
+        for m in 0..p.guards.len() {
+            if m == i || !p.guards[m].alive() { continue }
+            let t = p.guards[m].state
+            let apart = (t.x - q.x).hypot(t.z - q.z)
+            if apart < 5.0 { cost += (5.0 - apart) * 1.6 }
+        }
+        if picks.len() == TRIED && cost >= picks[TRIED - 1].cost { continue }
+        if !is_free(p, i, one.node, SPOT_ROOM) { continue }
+        if picks.len() == TRIED { picks.truncate(TRIED - 1) }
+        let at: u64 = picks.len()
+        picks.push(Pick { node: one.node, tall: one.tall(b), cost })
+        while at > 0 && picks[at - 1].cost > picks[at].cost {
+            picks.swap(at - 1, at)
+            at -= 1
+        }
+    }
+    let eyes = eyes_of(c)
+    let target = chest_of(c)
+    let spare: Option<Spot> = .None
+    for pick in picks {
+        let q = p.map.point(pick.node)
+        if !is_hidden(mut w, mut k, q, eyes) { continue }
+        // Con dudas de dónde está, asomarse también es por las dudas.
+        let peek = find_peek(p.map, mut w, mut k, pick.node, pick.tall, target)
+        if peek is .Some(n) {
+            take_spot(mut p, i, Spot { hide: pick.node, peek: n })
+            return true
+        }
+        if spare.is_none() { spare = .Some(Spot { hide: pick.node, peek: pick.node, blind: true }) }
+    }
+    if spare is .Some(one) && (why != .Fight || c.blur > 4.0) {
+        take_spot(mut p, i, one)
+        return true
+    }
+    false
+}
+
+priv fn take_spot(mut p: Post, i: u64, one: Spot) {
+    p.guards[i].spot = .Some(one)
+    p.guards[i].phase = .Moving
+    p.guards[i].peeks = 0
+    p.guards[i].empty_peeks = 0
+}
+
+/// Sin cobertura a mano: un lugar libre a unos metros, de costado al enemigo, para no ser un blanco quieto.
+priv fn dodge(mut p: Post, i: u64, c: Contact) {
+    let s = p.guards[i].state
+    let toward = std.f64.atan2(c.z - s.z, c.x - s.x)
+    for _ in 0u32..8 {
+        let side = if p.random.next() < 0.5 { 1.0 } else { -1.0 }
+        let angle = toward + side * (1.1 + 0.9 * p.random.next())
+        let long = 3.5 + 4.0 * p.random.next()
+        let .Some(n) = p.map.nearest(s.x + angle.cos() * long, s.y, s.z + angle.sin() * long, 1) else { continue }
+        if !is_free(p, i, n, 1.5) { continue }
+        go(mut p.guards[i], n, .Run)
+        return
+    }
+}

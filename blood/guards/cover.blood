@@ -1,0 +1,107 @@
+/// Dónde cubrirse: nodos con algo macizo al lado. Sale de las cajas del sitio, junto con el mapa de pasos.
+namespace amon.guards
+
+/// Rumbos en que se mira si algo tapa: cada 22,5°, desde +x hacia +z.
+pub const BEARINGS: u64 = 16
+/// Hasta dónde se considera que algo está «al lado».
+priv const BESIDE: f64 = 1.15
+/// Alturas que tienen que quedar tapadas para esconderse agachado, y la del que se asoma parado.
+priv const LOW: [f64; 3] = [0.35, 0.75, 1.12]
+priv const HIGH: f64 = 1.62
+
+/// `low` = rumbos en los que tapa agachado; `high` = en los que también tapa parado: ahí hay que asomarse por el costado.
+@derive(Copy)
+pub struct Cover { pub node: u32, pub low: u16, pub high: u16 }
+
+pub fn bearing_of(dx: f64, dz: f64) -> u64 {
+    let turn = std.f64.atan2(dz, dx) / std.f64.TAU * BEARINGS.to_f64()
+    ((turn + 0.5).floor().to_i64() + BEARINGS.to_i64() * 2).to_u64() % BEARINGS
+}
+pub fn Cover.hides(c: Cover, bearing: u64) -> bool { (c.low >> bearing.to_u16()) & 1 == 1 }
+pub fn Cover.tall(c: Cover, bearing: u64) -> bool { (c.high >> bearing.to_u16()) & 1 == 1 }
+
+/// ¿Un rayo horizontal corto, a la altura `h`, choca con la caja?
+priv fn stops(b: Block, x: f64, z: f64, cos: f64, sin: f64, h: f64) -> bool {
+    if h < b.bottom || h > b.top { return false }
+    let dx = x - b.x
+    let dz = z - b.z
+    if b.radius >= 0.0 {
+        let along = (-(dx * cos + dz * sin)).max(0.0).min(BESIDE)
+        return (dx + cos * along).hypot(dz + sin * along) < b.radius
+    }
+    let near: f64 = 0.0
+    let far = BESIDE
+    for (p, d, half) in [(dx * b.cos - dz * b.sin, cos * b.cos - sin * b.sin, b.hx), (dx * b.sin + dz * b.cos, cos * b.sin + sin * b.cos, b.hz)] {
+        if d.abs() < 1e-9 {
+            if p.abs() > half { return false }
+            continue
+        }
+        let one = (-half - p) / d
+        let two = (half - p) / d
+        near = near.max(one.min(two))
+        far = far.min(one.max(two))
+    }
+    near <= far
+}
+
+/// Mira un nodo; `.None` si no hay nada que tape.
+priv fn cover_at(p: amon.protocol.Vec3, node: u32, blocks: Vec<Block>) -> Option<Cover> {
+    let low: u16 = 0
+    let high: u16 = 0
+    for b in 0..BEARINGS {
+        let (sin, cos) = (b.to_f64() * std.f64.TAU / BEARINGS.to_f64()).sin_cos()
+        let hidden = true
+        for h in LOW {
+            let shut = false
+            for one in blocks { if stops(one, p.x, p.z, cos, sin, p.y + h) { shut = true; break } }
+            if !shut { hidden = false; break }
+        }
+        if !hidden { continue }
+        low |= 1u16 << b.to_u16()
+        for one in blocks { if stops(one, p.x, p.z, cos, sin, p.y + HIGH) { high |= 1u16 << b.to_u16(); break } }
+    }
+    if low == 0 { .None } else { .Some(Cover { node, low, high }) }
+}
+
+/// Los lugares de cobertura del sitio, uno por metro cuadrado como mucho.
+pub struct Covers {
+    pub list: Vec<Cover> = []
+    cursor: u32 = 0
+    /// Metros cuadrados que ya tienen el suyo: el piso va en la clave.
+    taken: Set<u64> = Set.new()
+    raw: Vec<amon.sim.Collider> = []
+    blocks: Vec<Block> = []
+    pub ready: bool = false
+}
+
+/// Avanza gastando hasta `work` y devuelve cuánto le sobró.
+pub fn Covers.build<W: amon.sim.CollisionWorld>(mut c: Covers, m: StepMap, mut w: W, work: u64) -> u64 {
+    let left = work
+    while left > 0 {
+        if c.cursor.to_u64() >= m.count() {
+            c.taken = Set.new()
+            c.raw = []
+            c.blocks = []
+            c.ready = true
+            return left
+        }
+        let n = c.cursor
+        c.cursor += 1
+        left -= 1
+        if !m.reached(n) || (m.flags[n] & NodeFlag.TIGHT) == 0 { continue }
+        let p = m.point(n)
+        // El borde de la zona no tapa nada.
+        if (p.x - m.place.x).hypot(p.z - m.place.z) > m.reach - 1.5 { continue }
+        let key = ((p.x - m.place.x + 512.0).floor().to_u64() << 32) | ((p.z - m.place.z + 512.0).floor().to_u64() << 16) | ((p.y - m.place.y + 64.0) / 1.5).floor().to_u64()
+        if c.taken.contains(key) { continue }
+        c.raw.clear()
+        w.colliders(p.x - BESIDE, p.z - BESIDE, p.x + BESIDE, p.z + BESIDE, mut c.raw)
+        blocks_of(c.raw, mut c.blocks)
+        left -= std.num.min(left, 8 + c.blocks.len() * 3)
+        if cover_at(p, n, c.blocks) is .Some(one) {
+            let _ = c.taken.insert(key)
+            c.list.push(one)
+        }
+    }
+    0
+}

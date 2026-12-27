@@ -20,6 +20,7 @@
 | `entities` | `amon.entities` | jugadores, piezas, bolsas, proyectiles, arma en mano, efectos | `client/src/render/entities/` |
 | `world` | `amon.world` | terreno, agua, Workers; junta todo lo dibujado | el resto de `client/src/render/world/`, `client/src/workers/` |
 | `client` | `amon.client` | `client.wasm`: juego, red, sonido y las funciones que exporta | `client/src/game`, `client/src/net` |
+| `guards` | `amon.guards` | guardias de los sitios: mapa de pasos, sentidos, memoria, escuadra, coberturas y puntería; sin red ni dibujo | – |
 | `fauna` | `amon.fauna` | animales: sentidos, conducta, manadas, población y lo que deja un cuerpo; sin red ni dibujo | – |
 | `worker` | `amon.worker` | `worker.wasm`: una instancia por Worker, sobre `amon.world` | – |
 | `bots` | `amon.bots` | jugadores simulados | `tools/bots/` |
@@ -103,6 +104,15 @@ Todo esto existe solo en Blood; los números son de `protocol/enums.blood`.
 - **Marcas:** 8 del mapa por equipo (`PLACE`, quedan) y un «mirá ahí» por persona (`LOOK` o `DANGER`, 10 s): el nuevo pisa al anterior.
 - **Partida:** tabla `teams` (`mates` y `marks` en JSON), creada al abrir y sin subir `user_version`: el `Store` de TypeScript, con el que se preparan las pruebas, no abre una versión más nueva que la suya.
 - Sobre la gente no se dibuja ningún nombre: el de los compañeros es de la interfaz (`UiState.team.beacons`, que arma `client/game/team.blood` con `WorldView.project`).
+
+## Guardias
+- **Protocolo 8.** `EntityKind.GUARD` = 4: viaja en la lista de `Snapshot` como un jugador. Servidor → cliente: 91 `GuardLook` (número u32, `GuardRank` u8), justo después de su `EntityEnter`; 92 `GuardSpeak` (número u32, `GuardCall` u8 de 1 a 11, lugar). `PlayerFlag.RELOADING` = 64, también en jugadores. En un rayo un guardia es `HitKind.PLAYER`: qué es lo dice el número.
+- **Números:** desde `0x7f00_0000` (`FIRST_GUARD`), y nunca se guardan en la partida; su bolsa, sí.
+- **Quién decide:** la conducta es toda de `amon.guards`. El servidor (`server/game/guards/`) arma cada puesto con alguien a 450 m, lo despierta a 160 m de un guardia o con un tiro cerca, le cuenta `Body` y `Noise`, y resuelve sus `Order`. Solo `senses.blood` mira dónde está alguien de verdad; lo demás decide con `Contact`, lo que recuerda. Todo lugar que va o viene son los pies; la altura de los ojos la suma quien la usa.
+- **Ruidos:** lo que se oye pasa por `Core.noise` (guardias) y `make_noise` (animales). Lo que hacen los guardias en un paso lo oyen en el siguiente.
+- **Dotación:** `roster_of` en `guards/post.blood`: faro y estación de servicio, uno o ninguno; tren 3, cantera 4, frigorífico 5, radar 6. Vuelven a los 6 a 9 minutos, lejos y fuera de la vista de todos.
+- **Voces:** `assets/audio/guards.mp3`, una frase cada `VOICE_STEP`; se numeran después de los sonidos hechos por código (`Sound.VOICE` = `SOUND_COUNT`).
+- **Para probar:** `/tp <jugador> <sitio> [metros]` y `/guards [sitio]`; `guards: false` en la configuración los apaga. Peleas medidas: `bun blood/bots/pruebas/asalto.ts`.
 
 ## Animales
 - **Protocolo 5.** `EntityKind.ANIMAL` = 5: viaja en la lista de `Snapshot` como un jugador, con `item` = `AnimalAct` (0 a 7) y `pitch` = pendiente (positivo, la cabeza más arriba); el tipo (`AnimalKind`, 1 a 7) va en el `item` de su `EntityEnter`, sin nombre. Los 250 lugares de la lista son primero de los jugadores y después de los animales más cercanos. Servidor → cliente: 103 `AnimalCall` (número u32, `AnimalCall` u8, lugar): el aullido llega a 450 m, el rugido a 200 y lo demás a 60 u 80. `HitKind.ANIMAL` = 6 (5 queda para los guardias).

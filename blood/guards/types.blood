@@ -1,0 +1,234 @@
+/// Los guardias que cuidan los sitios: qué ven, qué oyen, qué recuerdan y qué deciden. Sin red ni dibujo: el servidor les
+/// cuenta quién anda cerca y qué ruidos hubo, y ellos contestan con órdenes (`Order`).
+///
+///     Post.new(place, site, seed) -> Post                 un puesto por sitio; todavía sin guardias en el mundo
+///     Post.prepare(mut p, mut w, mut k, work) -> bool     arma el mapa de pasos de a poco; `true` = listo
+///     Post.spawn_spot(mut p, slot, mut w, mut k)          dónde puede aparecer el guardia de ese lugar de la dotación
+///     Post.put(mut p, slot, id, at, now)                  lo pone en el mundo, vivo
+///     Post.step(mut p, mut w, mut k, now, dt, …)          un paso del servidor
+///     Post.wound(mut p, i, damage, from, by, now) -> bool lo lastimaron; `true` = murió
+///     Post.forget(mut p, id, now)                         ese enemigo murió o se fue
+///
+/// Las horas son ms del servidor. Un guardia nunca lee la posición de alguien a quien no ve: las decisiones salen de lo que
+/// recuerda (`Contact`), y `bodies` solo lo miran los sentidos.
+namespace amon.guards
+
+/// Alguien a quien un guardia puede ver u oír. Solo los vivos.
+@derive(Copy, Eq)
+pub struct Body {
+    pub id: u32
+    /// Pies.
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub vx: f64 = 0.0
+    pub vz: f64 = 0.0
+    pub crouching: bool = false
+    pub running: bool = false
+    /// Lleva antorcha encendida o disparó hace menos de un segundo: de noche se lo ve igual.
+    pub lit: bool = false
+    /// Cuánto lo tapan árboles y arbustos, de 0 a 1.
+    pub leaves: f64 = 0.0
+}
+
+/// Lo que se puede oír. El alcance de cada uno está en `noise_reach`.
+pub struct NoiseKind {}
+pub const NoiseKind.SHOT: u8 = 1
+/// Arco y ballesta.
+pub const NoiseKind.BOW: u8 = 2
+pub const NoiseKind.EXPLOSION: u8 = 3
+pub const NoiseKind.RUN: u8 = 4
+pub const NoiseKind.WALK: u8 = 5
+pub const NoiseKind.SNEAK: u8 = 6
+/// Caer de un salto.
+pub const NoiseKind.LAND: u8 = 7
+/// Talar, picar, golpear una pieza.
+pub const NoiseKind.CHOP: u8 = 8
+pub const NoiseKind.DOOR: u8 = 9
+pub const NoiseKind.RELOAD: u8 = 10
+/// Una bala que pega cerca.
+pub const NoiseKind.IMPACT: u8 = 11
+
+/// `source` = quién lo hizo (jugador o guardia); 0 = nadie. Solo sirve para no asustarse de los propios.
+@derive(Copy, Eq)
+pub struct Noise { pub kind: u8, pub x: f64, pub y: f64, pub z: f64, pub source: u32 = 0 }
+
+/// Lo que un guardia hizo en este paso y el servidor tiene que resolver. `guard` = lugar en `Post.guards`.
+@derive(Copy, Eq)
+pub enum Order {
+    /// Una bala (o un cartucho): `dir` ya trae el error de puntería; la dispersión del arma la suma el servidor.
+    Shoot { guard: u64, item: u8, origin: amon.protocol.Vec3, dir: amon.protocol.Vec3 }
+    /// `GuardCall`.
+    Speak { guard: u64, call: u8 }
+}
+
+/// Qué está haciendo, a grandes rasgos. Cada cambio se ve (se para, mira, levanta el arma) y se oye.
+pub struct Mood {}
+pub const Mood.ROUTINE: u8 = 0
+pub const Mood.SUSPICIOUS: u8 = 1
+pub const Mood.ALERT: u8 = 2
+pub const Mood.COMBAT: u8 = 3
+pub const Mood.SEARCH: u8 = 4
+pub const Mood.RETURN: u8 = 5
+
+/// Lo que un guardia cree saber de alguien. Es lo único que miran sus decisiones.
+@derive(Copy)
+pub struct Contact {
+    /// 0 = un ruido: no sabe de quién.
+    pub id: u32 = 0
+    /// Pies, donde lo vio u oyó por última vez, y hacia dónde iba.
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub vx: f64 = 0.0
+    pub vz: f64 = 0.0
+    pub crouching: bool = false
+    /// Metros de duda alrededor de ese punto.
+    pub blur: f64 = 0.0
+    /// Última noticia, y última vez que lo vio él mismo.
+    pub at: f64
+    pub seen_at: f64 = -1.0e9
+    /// Desde cuándo lo ve sin cortes: la puntería mejora con esto.
+    pub since: f64 = 0.0
+    /// De 0 a 1: cuánto se dio cuenta de que ahí hay alguien.
+    pub aware: f64 = 0.0
+    pub visible: bool = false
+    /// Sabe que es un enemigo.
+    pub known: bool = false
+    /// Hasta entonces no reacciona.
+    pub react_at: f64 = 0.0
+    /// Un tiro o una explosión: hay que cubrirse, no ir a mirar.
+    pub loud: bool = false
+    /// Son los tiros de un compañero: ahí hace falta una mano.
+    pub aid: bool = false
+}
+
+/// Un lugar donde cubrirse. `peek` = desde dónde asoma: el mismo nodo (parándose) o uno al costado.
+@derive(Copy)
+pub struct Spot { pub hide: u32, pub peek: u32, pub blind: bool = false }
+
+/// Cómo anda.
+@derive(Copy, Eq)
+pub enum Pace { Stroll, Walk, Run }
+
+@derive(Copy, Eq)
+pub enum Travel { Still, Waiting, Going, Failed }
+
+/// Qué hace en una pelea.
+@derive(Copy, Eq)
+pub enum Phase { Free, Moving, Hiding, Peeking }
+
+@derive(Copy, Eq)
+pub enum Role { Solo, Fix, Flank }
+
+/// Un lugar de la dotación: vive aunque el guardia esté muerto. `id` 0 = no está en el mundo.
+pub struct Guard {
+    pub id: u32 = 0
+    /// `GuardRank`.
+    pub rank: u8
+    pub state: amon.sim.PlayerState = amon.sim.PlayerState { x: 0.0, y: 0.0, z: 0.0 }
+    /// Hacia dónde mira, que no es siempre hacia donde camina.
+    pub yaw: f64 = 0.0
+    pub pitch: f64 = 0.0
+    pub hp: u32 = 0
+    /// Lo que lleva en la mano ahora: el arma, o la jeringa mientras se cura.
+    pub item: u8 = 0
+    /// Su arma.
+    pub weapon: u8 = 0
+    pub aiming: bool = false
+    pub reloading: bool = false
+    /// `Mood`.
+    pub mood: u8 = 0
+    /// De 0 (torpe) a 1: ojos, reacción, pulso y curas.
+    pub skill: f64 = 0.5
+
+    pub contacts: Vec<Contact> = []
+    sensed_at: f64 = 0.0
+    think_at: f64 = 0.0
+    mood_at: f64 = 0.0
+    /// Sacudido por un golpe o un tiro cercano: hasta entonces solo se agacha.
+    stunned_until: f64 = 0.0
+    hurt_at: f64 = -1.0e9
+    rattled_at: f64 = -1.0e9
+    /// Recién le pegaron: se queja en el próximo paso.
+    stung: bool = false
+    tell_at: f64 = 0.0
+    spoke_at: f64 = -1.0e9
+
+    // Andar.
+    pub travel: Travel = .Still
+    goal: u32 = NO_NODE
+    /// Del último nodo al primero; se gasta desde el final.
+    path: Vec<u32> = []
+    pace: Pace = .Stroll
+    crouch: bool = false
+    /// Metros que se aleja de quien lo apunta al elegir el camino; 0 = va derecho.
+    wary: f64 = 0.0
+    check_at: f64 = 0.0
+    check_x: f64 = 0.0
+    check_z: f64 = 0.0
+    pub snags: u32 = 0
+
+    // Mirar.
+    look_yaw: f64 = 0.0
+    look_pitch: f64 = 0.0
+    sweep_at: f64 = 0.0
+    sweep: f64 = 0.0
+
+    // Pelear.
+    pub phase: Phase = .Free
+    pub role: Role = .Solo
+    role_until: f64 = 0.0
+    side: f64 = 1.0
+    pub spot: Option<Spot> = .None
+    phase_until: f64 = 0.0
+    phase_at: f64 = 0.0
+    peeks: u32 = 0
+    empty_peeks: u32 = 0
+    fled: bool = false
+
+    // Arma y vida.
+    pub loaded: u32 = 0
+    ready_at: f64 = 0.0
+    reload_until: f64 = 0.0
+    burst: u32 = 0
+    bias_yaw: f64 = 0.0
+    bias_pitch: f64 = 0.0
+    heals: u32 = 0
+    heal_until: f64 = 0.0
+
+    // Rutina.
+    beat: Vec<u32> = []
+    beat_at: u64 = 0
+    pause_until: f64 = 0.0
+    chat_with: Option<u64> = .None
+    chat_at: f64 = 0.0
+    search_left: u32 = 0
+}
+
+pub fn Guard.alive(g: Guard) -> bool { g.id != 0 && g.hp > 0 }
+
+/// Algo dicho a un compañero que todavía no terminó de escuchar.
+@derive(Copy)
+priv struct Word { to: u64, at: f64, contact: Contact }
+
+/// Los guardias de un sitio.
+pub struct Post {
+    pub place: amon.sites.Placed
+    /// Lugar en `SiteMap.placed`.
+    pub site: u64
+    pub guards: Vec<Guard> = []
+    pub ready: bool = false
+    pub map: StepMap
+    pub covers: Covers = Covers {}
+    /// Lugares por los que pasa la ronda.
+    pub places: Vec<u32> = []
+    lamps: Vec<amon.sites.Lamp> = []
+    router: Router = Router {}
+    random: amon.game.Random
+    words: Vec<Word> = []
+    roles_at: f64 = 0.0
+    chat_next: f64 = 0.0
+    /// Quién tiene que avisar que cayó un compañero.
+    fallen: Option<u64> = .None
+}

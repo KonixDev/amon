@@ -1,0 +1,83 @@
+/// Peleas enteras en el sitio más duro, y cuánto cuestan.
+namespace amon.guards
+
+test "el que entra solo y de frente al radar pierde casi siempre, y no de un tiro" {
+    let a = arena_with(5, 5, 1, [], [])
+    let (x, z) = a.yard.sites.placed[0].point(0.0, -80.0)
+    let bait: Vec<amon.sites.Spot> = []
+    a.yard.sites.placed[0].spots(mut bait)
+    let deaths: u64 = 0
+    let mates: u64 = 0
+    let shots: u64 = 0
+    for seed in 1u32..7 {
+        a.post.random.state = seed * 48611
+        a.post.words.clear()
+        a.fired.clear()
+        a.now += 100000.0
+        populate(mut a)
+        let r = walk_between(a, (x, z), amon.protocol.Vec3 { x: bait[5].x, y: bait[5].y, z: bait[5].z })
+        a.actors = [Actor { body: Body { id: 1, x, y: SITE_Y, z } }]
+        let ready: f64 = 0.0
+        for n in 0u64..30 * 60 {
+            if a.actors[0].hp <= 0.0 { break }
+            // Corre, y con alguien a la vista para a tirar la mitad del tiempo.
+            if !return_fire(mut a, 0, amon.protocol.ItemId.SMG, mut ready, 0.3) || n % 90 < 45 { advance(mut a, 0, mut r, 5.8) } else {
+                a.actors[0].body.vx = 0.0
+                a.actors[0].body.vz = 0.0
+                a.actors[0].body.running = false
+            }
+            tick(mut a)
+        }
+        if a.actors[0].hp <= 0.0 {
+            deaths += 1
+            // Del primer tiro que le tiran al final pasa un rato: se puede reaccionar.
+            assert a.now - a.fired[0].at > 1200.0
+        }
+        for f in a.fired { shots += 1; if f.mate { mates += 1 } }
+    }
+    assert deaths >= 5 && mates * 50 <= shots
+}
+
+/// Un paso, en ns: solo el cerebro, sin las balas de la prueba.
+priv fn timed_step(mut a: Arena, shot: bool) -> u64 {
+    a.now += STEP
+    let bodies: Vec<Body> = []
+    for one in a.actors { bodies.push(one.body) }
+    let heard: Vec<Noise> = if shot { [Noise { kind: NoiseKind.SHOT, x: a.actors[0].body.x, y: SITE_Y, z: a.actors[0].body.z, source: 1 }] } else { [] }
+    a.orders.clear()
+    let from = std.perf.now_ns()
+    a.post.step(mut a.yard, mut a.k, a.now, STEP / 1000.0, bodies, heard, 0.0, mut a.orders)
+    std.perf.now_ns() - from
+}
+
+test "sesenta guardias peleando a la vez entran de sobra en un paso" {
+    provide { std.sys.Host } {
+        let crew: Vec<(u8, u8)> = Vec.filled(15, SOLDIER)
+        let arenas: Vec<Arena> = []
+        for k in 0u32..4 {
+            let a = arena_with(3, 5, 11 + k, [], crew)
+            populate(mut a)
+            a.bite = 0.0
+            for n in 0u64..5 {
+                let (sin, cos) = (n.to_f64() * 1.2566).sin_cos()
+                let at = a.post.map.nearest(SITE_X + cos * 34.0, SITE_Y, SITE_Z + sin * 34.0, 8) ?? 0
+                let q = a.post.map.point(at)
+                a.actors.push(Actor { body: Body { id: n.to_u32() + 1, x: q.x, y: q.y, z: q.z } })
+            }
+            arenas.push(move a)
+        }
+        let times: Vec<u64> = []
+        let fighting: u64 = 0
+        for n in 0u64..30 * 20 {
+            let spent: u64 = 0
+            for k in 0u64..4 { spent += timed_step(mut arenas[k], n % 9 == 0) }
+            times.push(spent)
+            if n == 300 { for a in arenas { for g in a.post.guards { if g.mood == Mood.COMBAT { fighting += 1 } } } }
+        }
+        times.sort_unstable_by { a, b => a.cmp(b) }
+        let p95 = times[times.len() * 95 / 100].to_f64() / 1e6
+        std.sys.Stdio.eprintln("60 guardias ($fighting peleando): mediana ${times[times.len() / 2].to_f64() / 1e6} ms, p95 $p95 ms, peor ${times[times.len() - 1].to_f64() / 1e6} ms")
+        // En esta máquina, compilado para salir, el p95 es de 1,2 ms; acá va sin optimizar y con otras pruebas a la vez.
+        assert fighting >= 40 && times[times.len() / 2] < 30_000_000
+    }
+}

@@ -137,6 +137,7 @@ const AUTHORS: Readonly<Record<string, string>> = {
   hand_truck: 'Mutanzom3D',
 }
 
+const VOICE_CARDS = 'https://huggingface.co/rhasspy/piper-voices/blob/main/es/es_ES'
 const QUATERNIUS = 'https://quaternius.com/packs/universalanimationlibrary.html'
 
 function scanned(pattern: string, ids: readonly string[], changes: string): Credit {
@@ -236,6 +237,20 @@ export const CREDITS: readonly Credit[] = [
     changes: `Original hecho con IA (Meshy) y corregido en Blender por su autor. Acá: ${changes}reducido a tres niveles con color y relieve horneados, a escala real, largo del pelo pintado y ${name.endsWith('wolf') ? 13 : 11} clips (paso y carrera del original, los demás por código); WebP y Meshopt`,
   })),
   scanned('models/player/clothes.glb', [...new Set(Object.values(CLOTHES).map((look) => look.source))], 'Prendas hechas por código sobre el cuerpo del jugador (tools/assets/blender/clothes.py); telas y chapa recoloreadas; dos niveles, WebP y Meshopt'),
+  {
+    pattern: 'models/player/guard_*.glb',
+    origin: `https://github.com/microsoft/Microsoft-Rocketbox (Gardener_Male_01, medidas del cuerpo) · ${QUATERNIUS} · ${ph('knitted_fleece', 'hessian_230')}`,
+    author: 'AMON (diseño y geometría); Microsoft Rocketbox, Copyright (c) 2020 Microsoft (cuerpo sobre el que se midió); Quaternius (esqueleto); colormass, Rico Cilliers (telas)',
+    license: 'MIT (cuerpo) · CC0 1.0 (lo demás)',
+    changes: 'Uniforme de guardia propio, un archivo por rango, hecho por código (tools/assets/blender/guards.py): chaleco, casco, cara cubierta y protecciones; una textura horneada; tres niveles, WebP y Meshopt',
+  },
+  {
+    pattern: 'audio/guards.mp3',
+    origin: `Piper 1.9.2 (https://github.com/OHF-Voice/piper1-gpl) con las voces es_ES-davefx-medium (${VOICE_CARDS}/davefx/medium/MODEL_CARD) y es_ES-carlfm-medium (${VOICE_CARDS}/carlfm/medium/MODEL_CARD)`,
+    author: 'AMON (textos y proceso); voces entrenadas por Rhasspy / Open Home Foundation con https://github.com/OHF-Voice/voice-datasets (davefx, CC0) y https://github.com/carlfm01/my-speech-datasets (LibriVox, dominio público), sobre el modelo rdh (https://github.com/r-dh/dutch-vl-tts, CC0, entrenado desde cero)',
+    license: 'CC0 1.0',
+    changes: '50 frases propias sintetizadas, con pronunciación rioplatense, filtradas como radio o tela, con chasquido de radio; MP3 mono (tools/assets/voices/guards.py)',
+  },
   {
     pattern: 'models/player/rocketbox-MIT.txt',
     origin: 'https://github.com/microsoft/Microsoft-Rocketbox/blob/master/LICENSE.md',

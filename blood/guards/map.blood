@@ -1,0 +1,434 @@
+/// Por dónde se puede caminar en un sitio: una celda cada medio metro, con un nodo por cada piso donde entra un cuerpo
+/// parado, unidos solo si `step_player` pasaría caminando de uno a otro en los dos sentidos. Se arma de a poco.
+namespace amon.guards
+
+pub const CELL: f64 = 0.5
+priv const TILE: i64 = 8
+priv const TILE_COLUMNS: u64 = 64
+/// Metros más allá del radio del sitio hasta donde llegan los guardias.
+pub const ZONE_MARGIN: f64 = 20.0
+pub const NO_NODE: u32 = 0xffff_ffff
+/// Aire de más contra las paredes: el camino no va rozando.
+priv const STAND_RADIUS: f64 = amon.sim.PLAYER_RADIUS + 0.03
+priv const FOOT_RADIUS: f64 = 0.16
+priv const TOUCH: f64 = 0.01
+priv const HEADROOM: f64 = amon.sim.PLAYER_HEIGHT + 0.03
+/// Más agua que esto no se cruza.
+priv const MAX_WADE: f64 = 0.7
+/// Tramos en que se prueba cada paso entre dos nodos.
+priv const STRIDE: f64 = 0.13
+/// Cuánto se corre el punto de una celda si en el centro no entra.
+priv const NUDGE: f64 = 0.16
+/// Cuánto se puede desviar alguien bajando un escalón.
+priv const SLIP: f64 = 0.12
+priv const NUDGES: [(f64, f64); 9] = [
+    (0.0, 0.0), (NUDGE, 0.0), (-NUDGE, 0.0), (0.0, NUDGE), (0.0, -NUDGE), (NUDGE, NUDGE), (-NUDGE, NUDGE), (NUDGE, -NUDGE), (-NUDGE, -NUDGE),
+]
+priv const MAX_LAYERS: u64 = 14
+/// Vecinos, en contrarreloj desde +x. El contrario de `d` es `(d + 4) % 8`.
+pub const STEP_X: [i64; 8] = [1, 1, 0, -1, -1, -1, 0, 1]
+pub const STEP_Z: [i64; 8] = [0, 1, 1, 1, 0, -1, -1, -1]
+
+/// Bits de `StepMap.flags`.
+pub struct NodeFlag {}
+/// Se llega caminando desde afuera.
+pub const NodeFlag.REACHED: u8 = 1
+/// Le falta algún vecino: hay algo al lado.
+pub const NodeFlag.TIGHT: u8 = 2
+
+/// Lo macizo de la zona, listo para probar.
+@derive(Copy)
+priv struct Block { x: f64, z: f64, cos: f64, sin: f64, hx: f64, hz: f64, radius: f64, bottom: f64, top: f64 }
+
+pub struct StepMap {
+    pub place: amon.sites.Placed
+    /// Metros del centro hasta donde hay nodos.
+    pub reach: f64
+    /// Celdas por lado, múltiplo de 8, y cuadros de 8 × 8.
+    pub side: i64
+    tiles: i64
+    /// Los nodos de la columna c son `start[c] .. start[c + 1]`, de abajo hacia arriba.
+    start: Vec<u32> = []
+    pub xs: Vec<f32> = []
+    pub ys: Vec<f32> = []
+    pub zs: Vec<f32> = []
+    /// Cuatro bits por vecino: 0 = no se pasa; si no, qué piso de esa columna, más 1.
+    links: Vec<u32> = []
+    pub flags: Vec<u8> = []
+    column: Vec<u32> = []
+    /// 0 nodos · 1 uniones · 2 alcance · 3 listo.
+    stage: u8 = 0
+    cursor: u64 = 0
+    /// Lo macizo del cuadro, y de eso lo que está al alcance de una columna.
+    blocks: Vec<Block> = []
+    close: Vec<Block> = []
+    /// Y de eso, lo que importa parado a cierta altura.
+    level: Vec<Block> = []
+    raw: Vec<amon.sim.Collider> = []
+    tops: Vec<f64> = []
+    queue: Vec<u32> = []
+    /// Tandas de nodos unidos: la de cada uno, cuántas van, cuántos nodos tiene la de ahora y cuál es la más grande.
+    group: Vec<u16> = []
+    groups: u16 = 0
+    size: u64 = 0
+    best_group: u16 = 0
+    best_size: u64 = 0
+}
+
+pub fn StepMap.new(place: amon.sites.Placed) -> StepMap {
+    let reach = place.radius + ZONE_MARGIN
+    let tiles = (reach * 2.0 / (CELL * TILE.to_f64())).ceil().to_i64()
+    StepMap { place, reach, tiles, side: tiles * TILE }
+}
+
+pub fn StepMap.is_ready(m: StepMap) -> bool { m.stage == 3 }
+pub fn StepMap.count(m: StepMap) -> u64 { m.ys.len() }
+
+/// Los cuadros van enteros, uno detrás de otro: así cada uno pide sus cajas una sola vez.
+priv fn StepMap.column_at(m: StepMap, i: i64, j: i64) -> Option<u64> {
+    if i < 0 || j < 0 || i >= m.side || j >= m.side { return .None }
+    .Some((((j / TILE) * m.tiles + i / TILE) * 64 + (j % TILE) * TILE + i % TILE).to_u64())
+}
+pub fn StepMap.cell_of(m: StepMap, column: u64) -> (i64, i64) {
+    let c = column.to_i64()
+    let tile = c / 64
+    let inner = c % 64
+    ((tile % m.tiles) * TILE + inner % TILE, (tile / m.tiles) * TILE + inner / TILE)
+}
+/// Centro de una celda, en los ejes del edificio.
+priv fn StepMap.local(m: StepMap, i: i64) -> f64 { (i.to_f64() + 0.5) * CELL - m.side.to_f64() * CELL * 0.5 }
+
+/// Celda de un punto del mundo.
+pub fn StepMap.cell_at(m: StepMap, x: f64, z: f64) -> (i64, i64) {
+    let dx = x - m.place.x
+    let dz = z - m.place.z
+    let half = m.side.to_f64() * CELL * 0.5
+    let lx = dx * m.place.cos - dz * m.place.sin
+    let lz = dx * m.place.sin + dz * m.place.cos
+    (((lx + half) / CELL).floor().to_i64(), ((lz + half) / CELL).floor().to_i64())
+}
+
+pub fn StepMap.point(m: StepMap, node: u32) -> amon.protocol.Vec3 {
+    amon.protocol.Vec3 { x: m.xs[node].to_f64(), y: m.ys[node].to_f64(), z: m.zs[node].to_f64() }
+}
+pub fn StepMap.reached(m: StepMap, node: u32) -> bool { (m.flags[node] & NodeFlag.REACHED) != 0 }
+
+/// El vecino hacia `direction` (0–7).
+pub fn StepMap.next(m: StepMap, node: u32, direction: u64) -> Option<u32> {
+    let layer = (m.links[node] >> (direction * 4).to_u32()) & 15
+    if layer == 0 { return .None }
+    let (i, j) = m.cell_of(m.column[node].to_u64())
+    let .Some(c) = m.column_at(i + STEP_X[direction], j + STEP_Z[direction]) else { return .None }
+    .Some(m.start[c] + layer - 1)
+}
+
+/// El nodo alcanzable más cercano a unos pies, a no más de `rings` celdas y con el piso parecido.
+pub fn StepMap.nearest(m: StepMap, x: f64, y: f64, z: f64, rings: i64) -> Option<u32> {
+    let (ci, cj) = m.cell_at(x, z)
+    let best: Option<u32> = .None
+    let least = std.f64.INFINITY
+    for ring in 0i64..=rings {
+        for j in cj - ring..=cj + ring {
+            for i in ci - ring..=ci + ring {
+                if ring > 0 && (i - ci).abs() != ring && (j - cj).abs() != ring { continue }
+                let .Some(c) = m.column_at(i, j) else { continue }
+                for n in m.start[c]..m.start[c + 1] {
+                    if !m.reached(n) { continue }
+                    let dy = (m.ys[n].to_f64() - y).abs()
+                    if dy > 1.2 + rings.to_f64() * 0.5 { continue }
+                    let away = (m.xs[n].to_f64() - x).hypot(m.zs[n].to_f64() - z) + dy * 3.0
+                    if away < least {
+                        least = away
+                        best = .Some(n)
+                    }
+                }
+            }
+        }
+        if best.is_some() && ring > 0 { return best }
+    }
+    best
+}
+
+// ───────────────────────────── cuerpos y cajas ─────────────────────────────
+
+/// ¿Un círculo de `radius` toca la caja, visto desde arriba?
+priv fn touches(b: Block, x: f64, z: f64, radius: f64) -> bool {
+    let dx = x - b.x
+    let dz = z - b.z
+    let r = radius - TOUCH
+    if b.radius >= 0.0 { return dx * dx + dz * dz < (b.radius + r) * (b.radius + r) }
+    let ex = ((dx * b.cos - dz * b.sin).abs() - b.hx).max(0.0)
+    let ez = ((dx * b.sin + dz * b.cos).abs() - b.hz).max(0.0)
+    ex * ex + ez * ez < r * r
+}
+
+priv fn gather_blocks<W: amon.sim.CollisionWorld>(mut m: StepMap, mut w: W, tile: u64, margin: f64) {
+    let size = CELL * TILE.to_f64()
+    let t = tile.to_i64()
+    let half = m.side.to_f64() * CELL * 0.5
+    let lx = ((t % m.tiles).to_f64() + 0.5) * size - half
+    let lz = ((t / m.tiles).to_f64() + 0.5) * size - half
+    let (x, z) = m.place.point(lx, lz)
+    let around = size * 0.5 * (m.place.cos.abs() + m.place.sin.abs()) + margin
+    m.raw.clear()
+    w.colliders(x - around, z - around, x + around, z + around, mut m.raw)
+    blocks_of(m.raw, mut m.blocks)
+}
+
+priv fn blocks_of(raw: Vec<amon.sim.Collider>, mut out: Vec<Block>) {
+    out.clear()
+    for c in raw {
+        if c.passable { continue }
+        // Un prisma cuenta como el círculo que lo envuelve.
+        if c.kind == amon.sim.ColliderKind.BOX {
+            let (sin, cos) = c.yaw.sin_cos()
+            out.push(Block { x: c.x, z: c.z, cos, sin, hx: c.hx, hz: c.hz, radius: -1.0, bottom: c.y - c.hy, top: c.y + c.hy })
+        } else if c.kind == amon.sim.ColliderKind.CYLINDER {
+            out.push(Block { x: c.x, z: c.z, cos: 1.0, sin: 0.0, hx: 0.0, hz: 0.0, radius: c.radius, bottom: c.y, top: c.y + c.height })
+        } else {
+            out.push(Block { x: c.x, z: c.z, cos: 1.0, sin: 0.0, hx: 0.0, hz: 0.0, radius: c.inner * 2.0, bottom: c.y - c.hy, top: c.y + c.hy })
+        }
+    }
+}
+
+/// Deja en `m.close` lo que se puede tocar desde una columna o yendo a sus vecinas.
+priv fn narrow(mut m: StepMap, lx: f64, lz: f64) {
+    m.close.clear()
+    if m.blocks.is_empty() { return }
+    let (x, z) = m.place.point(lx, lz)
+    for b in m.blocks { if touches(b, x, z, 1.4) { m.close.push(b) } }
+}
+
+/// ¿Hay algo macizo entre las rodillas y la cabeza de alguien parado en `y`?
+priv fn is_blocked(blocks: Vec<Block>, x: f64, z: f64, y: f64) -> bool {
+    let low = y + amon.sim.STEP_HEIGHT + TOUCH
+    let high = y + HEADROOM - TOUCH
+    for b in blocks { if b.bottom < high && b.top > low && touches(b, x, z, STAND_RADIUS) { return true } }
+    false
+}
+
+/// Dónde apoyaría alguien con las rodillas en `limit`.
+priv fn support_of(blocks: Vec<Block>, x: f64, z: f64, ground: f64, limit: f64) -> f64 {
+    let best = ground
+    for b in blocks { if b.top > best && b.top <= limit && touches(b, x, z, amon.sim.PLAYER_RADIUS) { best = b.top } }
+    best
+}
+
+/// ¿Pisa con el medio del pie? Con solo el borde, un paso al costado lo tira abajo.
+priv fn is_firm(blocks: Vec<Block>, x: f64, z: f64, ground: f64, y: f64) -> bool {
+    let least = y - amon.sim.STEP_HEIGHT + 0.03
+    if ground >= least { return true }
+    for b in blocks { if b.top >= least && b.top <= y + 0.001 && touches(b, x, z, FOOT_RADIUS) { return true } }
+    false
+}
+
+priv fn is_steep<W: amon.sim.CollisionWorld>(mut w: W, x: f64, z: f64, here: f64) -> bool {
+    let e = amon.sim.PLAYER_RADIUS
+    let gx = ((w.ground(x + e, z) ?? here) - (w.ground(x - e, z) ?? here)) / (2.0 * e)
+    let gz = ((w.ground(x, z + e) ?? here) - (w.ground(x, z - e) ?? here)) / (2.0 * e)
+    gx.hypot(gz) > amon.sim.MAX_SLOPE * 0.8
+}
+
+// ───────────────────────────── armado ─────────────────────────────
+
+/// Avanza el armado gastando hasta `work` (una columna despejada vale 1; una entre paredes, bastante más).
+pub fn StepMap.build<W: amon.sim.CollisionWorld>(mut m: StepMap, mut w: W, work: u64) {
+    let left = work.to_i64()
+    let all = (m.tiles * m.tiles).to_u64()
+    while left > 0 && m.stage < 3 {
+        if m.stage == 0 {
+            left -= m.add_nodes(mut w, m.cursor)
+            m.cursor += 1
+            if m.cursor < all { continue }
+            m.start.push(m.ys.len().to_u32())
+            m.links = Vec.filled(m.ys.len(), 0)
+            m.flags = Vec.filled(m.ys.len(), 0)
+            m.group = Vec.filled(m.ys.len(), 0)
+            m.stage = 1
+            m.cursor = 0
+        } else if m.stage == 1 {
+            left -= m.add_links(mut w, m.cursor)
+            m.cursor += 1
+            if m.cursor < all { continue }
+            m.stage = 2
+            m.cursor = 0
+        } else {
+            left -= m.flood()
+        }
+    }
+}
+
+priv fn StepMap.add_nodes<W: amon.sim.CollisionWorld>(mut m: StepMap, mut w: W, tile: u64) -> i64 {
+    let spent: i64 = 8
+    let first = tile * TILE_COLUMNS
+    // Un cuadro que cae entero afuera del círculo no tiene nada.
+    let (ci, cj) = m.cell_of(first)
+    let far = m.local(ci + 4).hypot(m.local(cj + 4)) > m.reach + 3.5
+    if !far { gather_blocks(mut m, mut w, tile, 0.8) }
+    for inner in 0..TILE_COLUMNS {
+        m.start.push(m.ys.len().to_u32())
+        if far { continue }
+        let (i, j) = m.cell_of(first + inner)
+        let lx = m.local(i)
+        let lz = m.local(j)
+        if lx.hypot(lz) > m.reach { continue }
+        narrow(mut m, lx, lz)
+        spent += 1 + (m.blocks.len() / 16 + m.close.len() / 2).to_i64()
+        m.add_column(mut w, first + inner, lx, lz)
+    }
+    spent
+}
+
+priv fn StepMap.add_column<W: amon.sim.CollisionWorld>(mut m: StepMap, mut w: W, column: u64, lx: f64, lz: f64) {
+    let from = m.ys.len()
+    for n in 0u64..9 {
+        let nudge = NUDGES[n]
+        let (x, z) = m.place.point(lx + nudge.0, lz + nudge.1)
+        let .Some(ground) = w.ground(x, z) else { return }
+        let refused = false
+        m.tops.clear()
+        m.tops.push(ground)
+        for b in m.close { if b.top > ground && touches(b, x, z, amon.sim.PLAYER_RADIUS) { m.tops.push(b.top) } }
+        m.tops.sort_unstable_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+        for t in 0..m.tops.len() {
+            let y = m.tops[t]
+            // Con otra cara a un escalón de distancia, los pies suben a esa.
+            if t + 1 < m.tops.len() && m.tops[t + 1] <= y + amon.sim.STEP_HEIGHT { continue }
+            if is_blocked(m.close, x, z, y) || !is_firm(m.close, x, z, ground, y) || (y == ground && is_steep(mut w, x, z, ground)) {
+                refused = true
+                continue
+            }
+            if w.water(x, z) is .Some(level) && level - y > MAX_WADE { continue }
+            let known = false
+            for k in from..m.ys.len() { if (m.ys[k].to_f64() - y).abs() < 0.3 { known = true } }
+            if known || m.ys.len() - from >= MAX_LAYERS { continue }
+            m.xs.push(x.to_f32())
+            m.ys.push(y.to_f32())
+            m.zs.push(z.to_f32())
+            m.column.push(column.to_u32())
+        }
+        // Corrido solo se prueba si en el centro algo no entró.
+        if n == 0 && !refused { return }
+    }
+}
+
+/// ¿Se llega caminando derecho de un punto a otro, sin caerse, sin chocar y terminando a esa altura?
+priv fn can_walk<W: amon.sim.CollisionWorld>(blocks: Vec<Block>, mut w: W, a: amon.protocol.Vec3, b: amon.protocol.Vec3) -> bool {
+    let dx = b.x - a.x
+    let dz = b.z - a.z
+    let long = dx.hypot(dz)
+    let parts = (long / STRIDE).ceil().max(1.0)
+    let y = a.y
+    for i in 1u64..=parts.to_u64() {
+        let t = i.to_f64() / parts
+        let x = a.x + dx * t
+        let z = a.z + dz * t
+        let .Some(ground) = w.ground(x, z) else { return false }
+        if is_blocked(blocks, x, z, y) { return false }
+        let up = support_of(blocks, x, z, ground, y + amon.sim.STEP_HEIGHT)
+        if up < y - amon.sim.STEP_HEIGHT + 0.02 || is_blocked(blocks, x, z, up) || !is_firm(blocks, x, z, ground, up) { return false }
+        if up == ground && ground - y > long / parts * amon.sim.MAX_SLOPE * 0.8 + 0.12 { return false }
+        y = up
+    }
+    (y - b.y).abs() < 0.08
+}
+
+/// Bajando corrido unos centímetros hacia un costado, ¿sigue habiendo escalón en cada tramo?
+priv fn holds<W: amon.sim.CollisionWorld>(blocks: Vec<Block>, mut w: W, high: amon.protocol.Vec3, low: amon.protocol.Vec3, side: f64) -> bool {
+    let dx = low.x - high.x
+    let dz = low.z - high.z
+    let long = dx.hypot(dz).max(0.01)
+    let y = high.y
+    for i in 1u64..=6 {
+        let t = i.to_f64() / 6.0
+        let x = high.x + dx * t - dz / long * side
+        let z = high.z + dz * t + dx / long * side
+        let up = support_of(blocks, x, z, w.ground(x, z) ?? y, y + amon.sim.STEP_HEIGHT)
+        if up < y - amon.sim.STEP_HEIGHT + 0.02 { return false }
+        y = up
+    }
+    true
+}
+
+priv fn StepMap.add_links<W: amon.sim.CollisionWorld>(mut m: StepMap, mut w: W, tile: u64) -> i64 {
+    let first = tile * TILE_COLUMNS
+    if m.start[first] == m.start[first + TILE_COLUMNS] { return 1 }
+    gather_blocks(mut m, mut w, tile, 1.4)
+    let spent: i64 = 0
+    for c in first..first + TILE_COLUMNS {
+        let (i, j) = m.cell_of(c)
+        if m.start[c] == m.start[c + 1] { continue }
+        narrow(mut m, m.local(i), m.local(j))
+        for a in m.start[c]..m.start[c + 1] {
+            let from = m.point(a)
+            m.level.clear()
+            for b in m.close { if b.top > from.y - 1.45 && b.bottom < from.y + 2.9 { m.level.push(b) } }
+            for d in 0u64..4 {
+                let .Some(other) = m.column_at(i + STEP_X[d], j + STEP_Z[d]) else { continue }
+                for b in m.start[other]..m.start[other + 1] {
+                    let to = m.point(b)
+                    let rise = (to.y - from.y).abs()
+                    // Un vecino por rumbo: si ese piso ya está unido con otro de acá, no se pisa.
+                    if rise > 1.0 || ((m.links[b] >> ((d + 4) * 4).to_u32()) & 15) != 0 { continue }
+                    spent += 1
+                    if !m.level.is_empty() || rise >= 0.45 {
+                        spent += 1 + m.level.len().to_i64()
+                        if !can_walk(m.level, mut w, from, to) { continue }
+                        // Llano, ida y vuelta son lo mismo.
+                        if rise > 0.02 && !can_walk(m.level, mut w, to, from) { continue }
+                        if rise > 0.02 {
+                            let (high, low) = if from.y > to.y { (from, to) } else { (to, from) }
+                            if !holds(m.level, mut w, high, low, SLIP) || !holds(m.level, mut w, high, low, -SLIP) { continue }
+                        }
+                    }
+                    m.links[a] |= (b - m.start[other] + 1) << (d * 4).to_u32()
+                    m.links[b] |= (a - m.start[c] + 1) << ((d + 4) * 4).to_u32()
+                    break
+                }
+            }
+        }
+    }
+    spent
+}
+
+/// De a un tramo: tandas de nodos unidos. La más grande es la que se camina.
+priv fn StepMap.flood(mut m: StepMap) -> i64 {
+    let spent: i64 = 0
+    while spent < 600 {
+        if (try m.queue.pop()).ok() is .Some(n) {
+            spent += 1
+            m.size += 1
+            for d in 0u64..8 {
+                if m.next(n, d) is .Some(o) && m.group[o] == 0 {
+                    m.group[o] = m.groups
+                    m.queue.push(o)
+                }
+            }
+            continue
+        }
+        if m.size > m.best_size {
+            m.best_size = m.size
+            m.best_group = m.groups
+        }
+        m.size = 0
+        while m.cursor < m.group.len() && m.group[m.cursor] != 0 { m.cursor += 1 }
+        if m.cursor >= m.group.len() || m.groups == 65535 {
+            for i in 0..m.group.len() {
+                if m.group[i] != m.best_group { continue }
+                m.flags[i] = NodeFlag.REACHED
+                for d in 0u64..8 { if ((m.links[i] >> (d * 4).to_u32()) & 15) == 0 { m.flags[i] = NodeFlag.REACHED | NodeFlag.TIGHT } }
+            }
+            m.group = []
+            m.blocks = []
+            m.close = []
+            m.level = []
+            m.raw = []
+            m.stage = 3
+            return 4000
+        }
+        m.groups += 1
+        m.group[m.cursor] = m.groups
+        m.queue.push(m.cursor.to_u32())
+    }
+    spent
+}

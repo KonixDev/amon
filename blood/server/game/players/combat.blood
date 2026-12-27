@@ -16,7 +16,7 @@ priv const MAX_PROJECTILES: u64 = 48
 
 /// Quién y con qué hizo un daño directo (cerradura, explosión). `killer` 0 = nadie.
 @derive(Eq)
-pub struct Blame { pub killer: u32 = 0, pub name: str = "", pub item: u8, pub distance: f64 = 0.0, pub from_x: f64, pub from_z: f64 }
+pub struct Blame { pub killer: u32 = 0, pub name: str = "", pub item: u8, pub distance: f64 = 0.0, pub from_x: f64, pub from_z: f64, pub from_y: f64 = 0.0 }
 
 /// Cuánto hay que rebobinar para ver lo que veía el jugador: nunca más de `REWIND_MAX_MS` ni hacia adelante.
 priv fn lag_of(g: Core, seen_at: u32) -> f64 {
@@ -41,6 +41,21 @@ priv fn raycast_players(g: Core, ray: amon.sim.Ray, except: u32, time: f64, mut 
     }
 }
 
+/// Lo mismo contra los guardias en pie.
+priv fn raycast_guards(g: Core, ray: amon.sim.Ray, time: f64, mut hit: amon.sim.RayHit) {
+    let mid_x = ray.ox + ray.dx * ray.max * 0.5
+    let mid_z = ray.oz + ray.dz * ray.max * 0.5
+    let reach = ray.max * 0.5 + 4.0
+    for i in 0..g.guards.len() {
+        let hp = g.guard_at(i).hp
+        let s = g.guard_at(i).state
+        if hp == 0 || !within(s.x, s.z, mid_x, mid_z, reach) { continue }
+        let now = amon.sim.PlayerPose { x: s.x, y: s.y, z: s.z, crouching: s.crouching }
+        let pose = if time < g.time { pose_in(g.guards.rows[i].history, time) ?? now } else { now }
+        let _ = amon.sim.raycast_player(pose, g.guards.ids[i], ray, mut hit)
+    }
+}
+
 pub fn swing(mut g: Core, player: u32, yaw: f64, pitch: f64, time: u32, at: f64) -> u8 {
     let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
     let code = amon.game.try_swing(mut g.players.rows[i].fire, mut g.players.rows[i].inventory, at, CADENCE_TOLERANCE_MS)
@@ -55,6 +70,8 @@ pub fn swing(mut g: Core, player: u32, yaw: f64, pitch: f64, time: u32, at: f64)
     let seen_at = g.time - lag_of(g, time)
     raycast_players(g, ray, player, seen_at, mut hit)
     raycast_animals(g, ray, seen_at, mut hit)
+    raycast_guards(g, ray, seen_at, mut hit)
+    if hit.kind != amon.sim.HitKind.NONE && hit.kind != amon.sim.HitKind.PLAYER { g.noise(amon.guards.NoiseKind.CHOP, hit.x, s.y, hit.z, player) }
     if hit.kind == amon.sim.HitKind.NONE || hit.kind == amon.sim.HitKind.TERRAIN {
         if find_body(mut g, player, s, yaw, def.range) is .Some(body) {
             impact(mut g, amon.protocol.ImpactKind.FLESH, body.x, body.y + 0.3, body.z)
@@ -101,6 +118,7 @@ pub fn is_clear(mut g: Core, player: u32, x: f64, y: f64, z: f64) -> bool {
 /// Resuelve a quién o a qué le pegó `item`.
 priv fn strike(mut g: Core, attacker: u32, item: u8, hit: amon.sim.RayHit, distance: f64) -> u8 {
     let ok = amon.protocol.ActionCode.OK
+    if hit.kind != amon.sim.HitKind.PLAYER && amon.game.ranged_of(item).is_some() { g.noise(amon.guards.NoiseKind.IMPACT, hit.x, hit.y, hit.z, attacker) }
     match hit.kind {
         amon.sim.HitKind.TERRAIN => impact(mut g, amon.protocol.ImpactKind.DIRT, hit.x, hit.y, hit.z)
         amon.sim.HitKind.CYLINDER => {
@@ -116,7 +134,8 @@ priv fn strike(mut g: Core, attacker: u32, item: u8, hit: amon.sim.RayHit, dista
             make_noise(mut g, hit.x, hit.y, hit.z, NOISE_WORK, attacker)
             let .Some(i) = g.pieces.at(hit.id) else { return ok }
             let p = g.pieces.rows[i].piece
-            if amon.game.piece_def(p.piece).group == .World { return ok }
+            // Un guardia no es quien para voltearle la casa a nadie.
+            if amon.game.piece_def(p.piece).group == .World || is_guard(attacker) { return ok }
             let damage = amon.game.compute_piece_damage(item, p.tier, g.random.next())
             if damage == 0 { return ok }
             let hp = p.hp.to_u32()
@@ -126,7 +145,14 @@ priv fn strike(mut g: Core, attacker: u32, item: u8, hit: amon.sim.RayHit, dista
         }
         amon.sim.HitKind.PLAYER => {
             impact(mut g, amon.protocol.ImpactKind.FLESH, hit.x, hit.y, hit.z)
-            if g.rules.pvp { hurt(mut g, hit.id, attacker, item, hit.zone, distance) }
+            if is_guard(hit.id) {
+                let blame = blame_of(g, attacker, item, distance)
+                // Sin rastro del que tiró no hay para dónde mirar: busca por donde le pegaron.
+                if blame.name == "" { blame = Blame { from_x: hit.x, from_y: hit.y - 1.0, from_z: hit.z, ..blame } }
+                hurt_guard(mut g, hit.id, amon.game.compute_damage(item, hit.zone, distance), hit.zone, blame)
+                return ok
+            }
+            if g.rules.pvp || is_guard(attacker) { hurt(mut g, hit.id, attacker, item, hit.zone, distance) }
         }
         amon.sim.HitKind.ANIMAL => { return strike_animal(mut g, attacker, item, hit, distance) }
         _ => {}
@@ -141,27 +167,44 @@ priv fn impact(mut g: Core, kind: u8, x: f64, y: f64, z: f64) {
 /// El tirador puede haberse ido mientras volaba el tiro: su nombre está entre los que faltan guardar.
 priv fn hurt(mut g: Core, victim: u32, attacker: u32, item: u8, zone: u8, distance: f64) {
     let .Some(v) = g.players.at(victim) else { return }
-    let blame = Blame { killer: attacker, item, distance, from_x: g.players.rows[v].state.x, from_z: g.players.rows[v].state.z }
-    if g.players.at(attacker) is .Some(a) {
+    let damage = if is_guard(attacker) { guard_damage(g, attacker, item, zone, distance) } else { amon.game.compute_damage(item, zone, distance).to_f64() }
+    let blame = blame_of(g, attacker, item, distance)
+    if blame.name == "" {
+        blame.from_x = g.players.rows[v].state.x
+        blame.from_z = g.players.rows[v].state.z
+    }
+    let before = g.players.rows[v].hp
+    let wound = blame.clone()
+    hurt_zone(mut g, victim, damage * amon.game.guard_factor(g.players.rows[v].worn, zone), blame, zone)
+    let .Some(k) = g.players.at(victim) else { return }
+    if g.players.rows[k].dead { return }
+    // El último que la abrió, aunque ya sangrara todo lo que se puede.
+    if amon.game.wound(mut g.players.rows[k].body, item, before - g.players.rows[k].hp) { g.players.rows[k].wounded_by = .Some(wound) }
+}
+
+/// Quién fue y desde dónde. Sin rastro de él, desde ningún lado.
+priv fn blame_of(g: Core, attacker: u32, item: u8, distance: f64) -> Blame {
+    let blame = Blame { killer: attacker, item, distance, from_x: 0.0, from_z: 0.0 }
+    if g.guards.at(attacker) is .Some(k) {
+        blame.name = Texts.guard_name(g.guard_at(k).rank)
+        blame.from_x = g.guard_at(k).state.x
+        blame.from_z = g.guard_at(k).state.z
+        blame.from_y = g.guard_at(k).state.y
+    } else if g.players.at(attacker) is .Some(a) {
         blame.name = g.players.rows[a].name.clone()
         blame.from_x = g.players.rows[a].state.x
         blame.from_z = g.players.rows[a].state.z
+        blame.from_y = g.players.rows[a].state.y
     } else {
         for p in g.leaving {
             if p.id != attacker { continue }
             blame.name = p.name.clone()
             blame.from_x = p.state.x
             blame.from_z = p.state.z
+            blame.from_y = p.state.y
         }
     }
-    let raw = amon.game.compute_damage(item, zone, distance).to_f64() * amon.game.guard_factor(g.players.rows[v].worn, zone)
-    let before = g.players.rows[v].hp
-    let wound = blame.clone()
-    hurt_zone(mut g, victim, raw, blame, zone)
-    let .Some(k) = g.players.at(victim) else { return }
-    if g.players.rows[k].dead { return }
-    // El último que la abrió, aunque ya sangrara todo lo que se puede.
-    if amon.game.wound(mut g.players.rows[k].body, item, before - g.players.rows[k].hp) { g.players.rows[k].wounded_by = .Some(wound) }
+    blame
 }
 
 /// Daño directo (cerradura, explosivos).
@@ -217,6 +260,7 @@ priv fn die(mut g: Core, player: u32, name: str) {
     g.players.rows[i].state.vz = 0.0
     g.players.rows[i].state.running = false
     g.close_container(player)
+    guards_forget(mut g, player)
     let s = g.players.rows[i].state
     let left = std.mem.replace(mut g.players.rows[i].inventory, amon.game.create_inventory(amon.protocol.INVENTORY_SLOTS))
     pack(mut left, worn_stacks(g.players.rows[i].worn))
@@ -251,6 +295,9 @@ pub fn fire(mut g: Core, player: u32, shot_id: u32, origin: amon.protocol.Vec3, 
     g.notify(player, Notice.INVENTORY)
     let .Some(def) = amon.game.ranged_of(g.players.rows[i].fire.item) else { return code }
     g.players.rows[i].heal_at = .None
+    let loud = amon.game.is_firearm(def.item)
+    if loud { g.players.rows[i].shot_at = g.time }
+    g.noise(if loud { amon.guards.NoiseKind.SHOT } else { amon.guards.NoiseKind.BOW }, origin.x, s.y, origin.z, player)
     g.broadcast_near(origin.x, origin.z, .ShotFx { shooter_id: player, item: def.item, origin, dir })
     make_noise(mut g, origin.x, origin.y, origin.z, if amon.game.is_firearm(def.item) { NOISE_GUNSHOT } else { NOISE_BOWSHOT }, player)
 
@@ -281,7 +328,7 @@ priv fn catch_up(mut g: Core, mut p: Projectile, def: amon.game.WeaponDef, steps
     false
 }
 
-priv fn trim_projectiles(mut g: Core, shooter: u32) {
+pub fn trim_projectiles(mut g: Core, shooter: u32) {
     loop {
         let own: u64 = 0
         let oldest: u32 = 0xffff_ffff
@@ -326,6 +373,8 @@ priv fn advance(mut g: Core, mut p: Projectile, def: amon.game.WeaponDef, time: 
     let _ = amon.sim.sweep_projectile(mut p.flight, def.projectile, TICK_SEC, mut g.terrain, mut ray, mut hit, mut g.scratch)
     raycast_players(g, ray, p.shooter, time, mut hit)
     raycast_animals(g, ray, time, mut hit)
+    // Entre guardias las balas siguen de largo.
+    if !is_guard(p.shooter) { raycast_guards(g, ray, time, mut hit) }
     if hit.kind != amon.sim.HitKind.NONE {
         let distance = (hit.x - p.origin.x).hypot(hit.y - p.origin.y).hypot(hit.z - p.origin.z)
         let _ = strike(mut g, p.shooter, def.item, hit, distance)

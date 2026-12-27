@@ -1,0 +1,224 @@
+/// Un sitio de verdad sobre piso llano, con cajas de más: lo que usan las pruebas del paquete.
+namespace amon.guards
+
+priv struct Yard { sites: amon.sites.SiteMap = amon.sites.SiteMap {}, extra: Vec<amon.sim.Collider> = [] }
+
+impl amon.sim.CollisionWorld for Yard {
+    fn size(w: Yard) -> f64 { 4096.0 }
+    fn ground(mut w: Yard, _x: f64, _z: f64) -> Option<f64> { .Some(10.0) }
+    fn water(mut w: Yard, _x: f64, _z: f64) -> Option<f64> { .None }
+    fn colliders(mut w: Yard, min_x: f64, min_z: f64, max_x: f64, max_z: f64, mut out: Vec<amon.sim.Collider>) {
+        w.sites.colliders(min_x, min_z, max_x, max_z, mut out)
+        for c in w.extra {
+            let r = if c.kind == amon.sim.ColliderKind.CYLINDER { c.radius } else { c.hx.hypot(c.hz) }
+            if c.x + r >= min_x && c.x - r <= max_x && c.z + r >= min_z && c.z - r <= max_z { out.push(c) }
+        }
+    }
+}
+
+priv const RADII: [f64; 6] = [22.0, 26.0, 42.0, 55.0, 58.0, 65.0]
+priv const SITE_X: f64 = 100.0
+priv const SITE_Y: f64 = 10.0
+priv const SITE_Z: f64 = -40.0
+priv const STEP: f64 = 1000.0 / 30.0
+
+priv fn yard(kind: u8, heading: u64) -> Yard {
+    let w = Yard {}
+    w.sites.add(amon.worldgen.Site { kind, x: SITE_X, y: SITE_Y, z: SITE_Z, radius: RADII[kind] }, heading)
+    w
+}
+
+/// Alguien de mentira: se mueve si la prueba lo mueve, y cuenta lo que le pegaron.
+priv struct Actor { body: Body, hp: f64 = 100.0, hits: u32 = 0, spent: u32 = 0 }
+priv struct Fired { at: f64, guard: u64, mate: bool, hit: bool }
+
+/// Un puesto andando: el tiempo avanza cuando la prueba lo dice, y las balas llegan en el momento.
+priv struct Arena {
+    yard: Yard
+    post: Post
+    k: amon.sim.Scratch = amon.sim.Scratch {}
+    now: f64 = 1000.0
+    dark: f64 = 0.0
+    actors: Vec<Actor> = []
+    noises: Vec<Noise> = []
+    orders: Vec<Order> = []
+    fired: Vec<Fired> = []
+    calls: Vec<(f64, u64, u8)> = []
+    /// Cuánto lastima una bala de guardia, como en el servidor.
+    bite: f64 = 0.6
+}
+
+/// `extra` = cajas de más; `ranks` vacío = la dotación del sitio.
+priv fn arena_with(kind: u8, heading: u64, seed: u32, move extra: Vec<amon.sim.Collider>, crew: Vec<(u8, u8)>) -> Arena {
+    let w = yard(kind, heading)
+    w.extra = extra
+    let post = Post.new(w.sites.placed[0], 0, seed)
+    if !crew.is_empty() {
+        post.guards.clear()
+        for (rank, weapon) in crew { post.guards.push(Guard { rank, weapon, item: weapon, skill: skill_of(kind) }) }
+    }
+    let k = amon.sim.Scratch {}
+    while !post.prepare(mut w, mut k, 5000) {}
+    Arena { yard: move w, post: move post }
+}
+/// Todos en su lugar.
+priv fn populate(mut a: Arena) {
+    for i in 0..a.post.guards.len() {
+        let at = a.post.spawn_spot(i, mut a.yard, mut a.k)
+        assert at.is_some()
+        if at is .Some(q) { a.post.put(i, 1000 + i.to_u32(), q, a.now) }
+    }
+}
+priv fn arena(kind: u8, seed: u32) -> Arena {
+    let a = arena_with(kind, 5, seed, [], [])
+    populate(mut a)
+    a
+}
+
+priv const SOLDIER: (u8, u8) = (amon.protocol.GuardRank.SOLDIER, amon.protocol.ItemId.SMG)
+/// Un descampado: el sitio queda a 300 m y no molesta. Guardias en los lugares que se piden, quietos y mirando a −z.
+priv fn field(move extra: Vec<amon.sim.Collider>, crew: Vec<(u8, u8)>, at: Vec<(f64, f64)>) -> Arena {
+    let w = Yard {}
+    w.sites.add(amon.worldgen.Site { kind: 9, x: SITE_X, y: SITE_Y, z: SITE_Z, radius: 24.0 }, 5)
+    w.extra = extra
+    let post = Post.new(w.sites.placed[0], 0, 4)
+    post.guards.clear()
+    for (rank, weapon) in crew { post.guards.push(Guard { rank, weapon, item: weapon, skill: 0.8 }) }
+    let k = amon.sim.Scratch {}
+    while !post.prepare(mut w, mut k, 5000) {}
+    let a = Arena { yard: move w, post: move post }
+    for i in 0..at.len() {
+        a.post.put(i, 1000 + i.to_u32(), amon.protocol.Vec3 { x: SITE_X + at[i].0, y: SITE_Y, z: SITE_Z + at[i].1 }, a.now)
+        a.post.guards[i].yaw = 0.0
+        a.post.guards[i].look_yaw = 0.0
+        a.post.guards[i].beat = []
+    }
+    a
+}
+/// Una caja sobre el piso, con el centro en `x, z` respecto del sitio.
+priv fn wall(x: f64, z: f64, hx: f64, high: f64, hz: f64) -> amon.sim.Collider { amon.sim.test_box(SITE_X + x, SITE_Y + high * 0.5, SITE_Z + z, hx, high * 0.5, hz, 0.0, 1) }
+priv fn body(id: u32, x: f64, z: f64) -> Actor { Actor { body: Body { id, x: SITE_X + x, y: SITE_Y, z: SITE_Z + z } } }
+
+priv fn tick(mut a: Arena) {
+    a.now += STEP
+    let bodies: Vec<Body> = []
+    for one in a.actors { if one.hp > 0.0 { bodies.push(one.body) } }
+    a.orders.clear()
+    let heard = std.mem.take(mut a.noises)
+    a.post.step(mut a.yard, mut a.k, a.now, STEP / 1000.0, bodies, heard, a.dark, mut a.orders)
+    for n in 0..a.orders.len() {
+        match a.orders[n] {
+            .Speak { guard, call } => a.calls.push((a.now, guard, call))
+            .Shoot { guard, item, origin, dir } => shot_by_guard(mut a, guard, item, origin, dir)
+        }
+    }
+}
+priv fn run(mut a: Arena, ms: f64) { for _ in 0..(ms / STEP).ceil().to_u64() { tick(mut a) } }
+
+/// La bala, en el momento, contra el mundo, los demás guardias y los de mentira.
+priv fn shot_by_guard(mut a: Arena, guard: u64, item: u8, origin: amon.protocol.Vec3, dir: amon.protocol.Vec3) {
+    let .Some(def) = amon.game.ranged_of(item) else { return }
+    let source = a.post.guards[guard].id
+    a.noises.push(Noise { kind: NoiseKind.SHOT, x: origin.x, y: origin.y - 1.5, z: origin.z, source })
+    let mate = false
+    let any = false
+    for pellet in 0..def.pellets {
+        let to = amon.game.apply_spread(dir, def.spread_aim, (a.now * 7.0).to_u32(), pellet)
+        let hit = amon.sim.RayHit {}
+        let ray = amon.sim.Ray { ox: origin.x, oy: origin.y, oz: origin.z, dx: to.x, dy: to.y, dz: to.z, max: 200.0 }
+        let _ = amon.sim.raycast_world(mut a.yard, ray, mut hit, mut a.k)
+        for m in 0..a.post.guards.len() {
+            if m == guard || !a.post.guards[m].alive() { continue }
+            let s = a.post.guards[m].state
+            let _ = amon.sim.raycast_player(amon.sim.PlayerPose { x: s.x, y: s.y, z: s.z, crouching: s.crouching }, a.post.guards[m].id, ray, mut hit)
+        }
+        for one in a.actors {
+            if one.hp <= 0.0 { continue }
+            let b = one.body
+            let _ = amon.sim.raycast_player(amon.sim.PlayerPose { x: b.x, y: b.y, z: b.z, crouching: b.crouching }, b.id, ray, mut hit)
+        }
+        if hit.kind != amon.sim.HitKind.PLAYER { continue }
+        if hit.id >= 1000 { mate = true; continue }
+        any = true
+        for one in mut a.actors {
+            if one.body.id != hit.id { continue }
+            one.hits += 1
+            one.hp -= amon.game.compute_damage(item, hit.zone, hit.distance).to_f64() * a.bite
+        }
+    }
+    a.fired.push(Fired { at: a.now, guard, mate, hit: any })
+}
+
+priv fn called(a: Arena, call: u8) -> u64 { a.calls.filter({ c => c.2 == call }).len() }
+
+/// Un jugador de mentira que camina por el mapa hacia un lugar, a la vista de todos.
+priv struct Walk { path: Vec<u32> = [], at: u64 = 0 }
+priv fn walk_between(a: Arena, from: (f64, f64), to: amon.protocol.Vec3) -> Walk {
+    let r = Router {}
+    r.reset(a.post.map.count())
+    let start = a.post.map.nearest(from.0, SITE_Y, from.1, 8) ?? 0
+    let goal = a.post.map.nearest(to.x, to.y, to.z, 8) ?? 0
+    let path: Vec<u32> = []
+    let work: u64 = 1000000
+    r.begin(a.post.map, 0, start, goal)
+    let _ = r.run(a.post.map, mut work, mut path)
+    path.reverse()
+    Walk { path }
+}
+priv fn advance(mut a: Arena, who: u64, mut r: Walk, speed: f64) {
+    let left = speed / 30.0
+    a.actors[who].body.running = speed > 4.0
+    a.actors[who].body.vx = 0.0
+    a.actors[who].body.vz = 0.0
+    while left > 0.0 && r.at < r.path.len() {
+        let q = a.post.map.point(r.path[r.at])
+        let dx = q.x - a.actors[who].body.x
+        let dz = q.z - a.actors[who].body.z
+        let long = dx.hypot(dz)
+        if long <= left {
+            a.actors[who].body.x = q.x
+            a.actors[who].body.y = q.y
+            a.actors[who].body.z = q.z
+            r.at += 1
+            left -= long
+            continue
+        }
+        a.actors[who].body.x += dx / long * left
+        a.actors[who].body.z += dz / long * left
+        a.actors[who].body.vx = dx / long * speed
+        a.actors[who].body.vz = dz / long * speed
+        left = 0.0
+    }
+    if r.at < r.path.len() && ((a.now / STEP).floor().to_u64() + who) % 12 == 0 {
+        let b = a.actors[who].body
+        a.noises.push(Noise { kind: if speed > 4.0 { NoiseKind.RUN } else { NoiseKind.WALK }, x: b.x, y: b.y, z: b.z, source: b.id })
+    }
+}
+/// Le tira al guardia más cercano que tiene a la vista, con puntería de persona. Devuelve si tenía a quién.
+priv fn return_fire(mut a: Arena, who: u64, weapon: u8, mut ready: f64, skill: f64) -> bool {
+    let b = a.actors[who].body
+    let eye = amon.protocol.Vec3 { x: b.x, y: b.y + 1.6, z: b.z }
+    let best: Option<u64> = .None
+    let least: f64 = 90.0
+    for i in 0..a.post.guards.len() {
+        if !a.post.guards[i].alive() { continue }
+        let s = a.post.guards[i].state
+        let away = (s.x - b.x).hypot(s.z - b.z)
+        if away >= least { continue }
+        if !is_open(mut a.yard, mut a.k, eye, amon.protocol.Vec3 { x: s.x, y: s.y + (if s.crouching { 1.0 } else { 1.5 }), z: s.z }) { continue }
+        least = away
+        best = .Some(i)
+    }
+    let .Some(i) = best else { return false }
+    if a.now < ready { return true }
+    let .Some(def) = amon.game.ranged_of(weapon) else { return true }
+    // Un cargador, y a recargar.
+    a.actors[who].spent += 1
+    ready = a.now + def.interval_ms * 2.4 + (if a.actors[who].spent % def.magazine == 0 { def.reload_ms } else { 0.0 })
+    a.noises.push(Noise { kind: NoiseKind.SHOT, x: b.x, y: b.y, z: b.z, source: b.id })
+    // La probabilidad de pegar baja con la distancia.
+    if a.post.random.next() < skill * (1.0 - least / 110.0) {
+        let _ = a.post.wound(i, amon.game.compute_damage(weapon, amon.protocol.HitZone.TORSO, least), eye, b.id, a.now)
+    }
+    true
+}

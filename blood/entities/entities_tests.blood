@@ -784,3 +784,113 @@ test "en la mano cada tarjeta es de su color, aunque el material se llame igual"
     // Lo que tiene textura sigue compartido.
     assert look_key("models/props/a.glb", amon.gfx.Material { name: "plastic", map: 4 }) == look_key("models/props/b.glb", amon.gfx.Material { name: "plastic", map: 4, color: red.color })
 }
+
+priv const RANKS: [u8; 3] = [amon.protocol.GuardRank.LOOKOUT, amon.protocol.GuardRank.SOLDIER, amon.protocol.GuardRank.HEAVY]
+
+test "guardia: cada rango tiene su ropa, distinta a la de cualquier jugador, y un rango que no existe no cambia nada" {
+    for id in 0u32..9 { assert outfit_of(id, 0) < LOOKS }
+    let e = Entities.new(1)
+    let v = PlayerView { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, flags: 1, item: amon.protocol.ItemId.SMG }
+    e.set_player(9, v)
+    e.set_guard(9, 200)
+    e.set_guard(4, amon.protocol.GuardRank.HEAVY)
+    assert e.players[0].rank == 0
+    for k in 0..3 {
+        e.set_guard(9, RANKS[k])
+        assert e.players[0].rank == RANKS[k] && outfit_of(9, RANKS[k]) == LOOKS + k
+        // Sin mochila siempre; el gorro solo mientras no llegó su ropa.
+        assert guard_hides("canvas", RANKS[k], false) && !guard_hides("knit", RANKS[k], false) && guard_hides("knit", RANKS[k], true)
+        assert !guard_hides("body", RANKS[k], true) && guard_hides("head", RANKS[k], true) == (RANKS[k] == amon.protocol.GuardRank.HEAVY)
+    }
+    e.set_guard(9, 0)
+    assert e.players[0].rank == 0
+    e.remove_player(9)
+    e.set_guard(9, amon.protocol.GuardRank.SOLDIER)
+    assert e.counts().players == 0
+}
+
+test "guardia: su ropa usa los huesos del cuerpo, con tres niveles y un solo material" {
+    provide { std.sys.Host } {
+        let body = asset_model("models/player/player.glb")?
+        for path in GUARD_MODELS {
+            let m = asset_model(path)?
+            assert same_bones(body, m) && m.materials.len() == 1
+            let parts: Vec<amon.gfx.Part> = []
+            let levels: Vec<u64> = []
+            level_parts(m, mut parts, mut levels)
+            assert parts.len() == 3 && levels == [0, 1, 2, 3]
+            // Nada flota lejos del cuerpo ni atraviesa el piso.
+            let box = m.bounds(m.meshes[parts[0].mesh].primitives[0]).0
+            assert box.min.y > 0.1 && box.max.y < 1.90 && box.max.z - box.min.z < 0.75
+        }
+        assert !same_bones(body, asset_model("models/player/hands.glb")?)
+    }
+}
+
+priv fn soldier(rig: Rig, item: u8, flags: u8) -> Player {
+    let dice = Dice {}
+    let p = Player.new(1, PlayerView { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, flags: 1 | flags, item })
+    p.figure = rig.figure(mut dice)
+    for _ in 0..90 { p.step(rig, 1.0 / 60.0) }
+    p
+}
+
+test "recargar se ve: el arma baja, la mano izquierda va al cinturón y vuelve, y al terminar no queda nada" {
+    provide { std.sys.Host } {
+        let rig = Rig { loaded: amon.gfx.Loaded { model: asset_model("models/player/player.glb")? } }
+        rig.prepare()
+        let waist = rig.hips ?? 0
+        for item in [amon.protocol.ItemId.SMG, amon.protocol.ItemId.SHOTGUN, amon.protocol.ItemId.BOLT_RIFLE, amon.protocol.ItemId.PISTOL_9MM] {
+            for low in [0u8, amon.protocol.PlayerFlag.CROUCHING] {
+                let p = soldier(rig, item, low)
+                let held = p.figure.world[rig.right[2]].position()
+                p.view.flags = 1 | low | amon.protocol.PlayerFlag.RELOADING
+                let near: f64 = 9.0
+                let far: f64 = 0.0
+                for i in 0u32..240 {
+                    let before = p.figure.world[rig.left[2]].position()
+                    p.step(rig, 1.0 / 60.0)
+                    let hand = p.figure.world[rig.left[2]].position()
+                    // De un cuadro al otro no salta.
+                    assert hand.distance(before) < 0.09
+                    if i < 40 { continue }
+                    let away = hand.distance(p.figure.world[waist].position())
+                    near = near.min(away)
+                    far = far.max(away)
+                }
+                assert p.figure.world[rig.right[2]].position().y < held.y - 0.04
+                assert far - near > 0.10
+                p.view.flags = 1 | low
+                for _ in 0..90 { p.step(rig, 1.0 / 60.0) }
+                assert p.reloading < 0.02 && p.figure.world[rig.right[2]].position().distance(held) < 0.05
+            }
+        }
+        // Con las manos vacías la marca no dice nada.
+        assert soldier(rig, 0, amon.protocol.PlayerFlag.RELOADING).reloading == 0.0
+    }
+}
+
+test "el caño mira al frente también agachado y de costado, y para curarse se usan las dos manos" {
+    provide { std.sys.Host } {
+        let rig = Rig { loaded: amon.gfx.Loaded { model: asset_model("models/player/player.glb")? } }
+        rig.prepare()
+        for item in [amon.protocol.ItemId.SMG, amon.protocol.ItemId.SHOTGUN, amon.protocol.ItemId.BOLT_RIFLE, amon.protocol.ItemId.PISTOL_9MM] {
+            for flags in [amon.protocol.PlayerFlag.AIMING, amon.protocol.PlayerFlag.AIMING | amon.protocol.PlayerFlag.CROUCHING] {
+                let p = soldier(rig, item, flags)
+                for _ in 0..60 {
+                    p.view.x += 1.2 / 60.0
+                    p.step(rig, 1.0 / 60.0)
+                }
+                let ahead = p.figure.world[rig.right[2]].mul(rig.grip).direction(amon.gfx.vec3(0.0, 0.0, -1.0))
+                assert ahead.z < -0.97
+            }
+        }
+        for item in [amon.protocol.ItemId.BANDAGE, amon.protocol.ItemId.SYRINGE] {
+            let p = soldier(rig, item, 0)
+            assert p.treating > 0.9
+            let left = p.figure.world[rig.left[2]].position()
+            let right = p.figure.world[rig.right[2]].position()
+            assert left.z < -0.2 && right.distance(left) < 0.32
+        }
+    }
+}

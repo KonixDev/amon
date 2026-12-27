@@ -56,11 +56,11 @@ export class TestServer {
 
   constructor(readonly seed: number, readonly size: WorldSize) {}
 
-  /** `env` y `dir` alcanzan para otra partida en el mismo puerto. */
+  /** `env` y `dir` alcanzan para otra partida en el mismo puerto. Sin guardias, salvo que la prueba los pida: recorriendo un sitio matarían a los jugadores. */
   async start({ env = {}, seed = this.seed, dir = this.dir }: { env?: Record<string, string>; seed?: number; dir?: string } = {}): Promise<void> {
     const child = Bun.spawn(
       [...SERVER, '--port', String(this.port), '--seed', String(seed), '--size', String(this.size), '--data', dir],
-      { env: { ...process.env, AMON_NO_CLIENT: '1', AMON_KIT: 'prueba', ...env }, stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' },
+      { env: { ...process.env, AMON_NO_CLIENT: '1', AMON_KIT: 'prueba', AMON_GUARDS: 'false', ...env }, stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' },
     )
     this.child = child
     void (async () => { for await (const chunk of child.stdout) if (process.env['AMON_VER']) process.stdout.write(chunk) })()

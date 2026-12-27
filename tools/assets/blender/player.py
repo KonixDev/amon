@@ -331,6 +331,8 @@ def drop(obj, kill):
 
 
 drop(body, lambda f: slots[f.index] < 0)
+# Entero y sin gorro: sobre este se arma la ropa de los guardias (`guards.py`).
+bpy.ops.wm.save_as_mainfile(filepath=os.path.join(OUT, "body.blend"), copy=True)
 bpy.context.view_layer.update()
 FRONT = -1
 skull = duplicate(body, "skull")

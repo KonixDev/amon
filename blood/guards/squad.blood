@@ -1,0 +1,102 @@
+/// Lo que hacen juntos: hablarse, repartirse quién fija y quién rodea, y no quedarse con la misma cobertura.
+namespace amon.guards
+
+priv const ROLE_MS: f64 = 7000.0
+/// Entre un aviso y otro de la misma persona.
+priv const BREATH_MS: f64 = 1600.0
+
+priv fn someone_near(p: Post, i: u64, reach: f64) -> bool {
+    let s = p.guards[i].state
+    for m in 0..p.guards.len() { if m != i && p.guards[m].alive() && (p.guards[m].state.x - s.x).hypot(p.guards[m].state.z - s.z) <= reach { return true } }
+    false
+}
+
+priv fn speak(mut p: Post, i: u64, call: u8, now: f64, mut out: Vec<Order>) {
+    if now - p.guards[i].spoke_at < BREATH_MS { return }
+    p.guards[i].spoke_at = now
+    out.push(.Speak { guard: i, call })
+}
+
+/// Los que pelean contra lo mismo se reparten: el que lo ve mejor fija, los pesados también, y el resto rodea, uno por lado.
+priv fn share_roles(mut p: Post, now: f64, mut out: Vec<Order>) {
+    if now < p.roles_at { return }
+    p.roles_at = now + 500.0
+    for i in 0..p.guards.len() { if p.guards[i].mood != Mood.COMBAT || !p.guards[i].alive() { p.guards[i].role = .Solo } }
+    let done: Vec<bool> = Vec.filled(p.guards.len(), false)
+    for i in 0..p.guards.len() {
+        if done[i] || !in_fight(p.guards[i]) { continue }
+        let .Some(c) = p.guards[i].threat(now) else { continue }
+        // El grupo: los que creen que el enemigo está más o menos ahí y se escuchan.
+        let team: Vec<u64> = [i]
+        done[i] = true
+        for m in i + 1..p.guards.len() {
+            if done[m] || !in_fight(p.guards[m]) { continue }
+            let .Some(o) = p.guards[m].threat(now) else { continue }
+            if (o.x - c.x).hypot(o.z - c.z) > 16.0 { continue }
+            let near = false
+            for t in team { if can_talk(p.guards[t].state, p.guards[m].state) { near = true } }
+            if !near { continue }
+            team.push(m)
+            done[m] = true
+        }
+        if team.len() == 1 {
+            p.guards[i].role = .Solo
+            continue
+        }
+        let fixed: u64 = 0
+        let sides: f64 = 0.0
+        for t in team {
+            if now < p.guards[t].role_until && p.guards[t].role != .Solo {
+                if p.guards[t].role == .Fix { fixed += 1 } else { sides += p.guards[t].side }
+            } else { p.guards[t].role = .Solo }
+        }
+        let wanted = (team.len() + 1) / 2
+        // Primero los que mejor lo tienen.
+        while fixed < wanted {
+            let best: Option<u64> = .None
+            let least = std.f64.INFINITY
+            for t in team {
+                // El que se está curando termina primero.
+            if p.guards[t].role != .Solo || p.guards[t].heal_until > now { continue }
+                let g: view Guard = p.guards[t]
+                let sees = if g.threat(now) is .Some(o) && o.visible { 0.0 } else { 40.0 }
+                let rank = (c.x - g.state.x).hypot(c.z - g.state.z) + sees - (if g.rank == amon.protocol.GuardRank.HEAVY { 25.0 } else { 0.0 }) - (if g.weapon == amon.protocol.ItemId.BOLT_RIFLE { 80.0 } else { 0.0 })
+                if rank < least { least = rank; best = .Some(t) }
+            }
+            let .Some(b) = best else { break }
+            p.guards[b].role = .Fix
+            p.guards[b].role_until = now + ROLE_MS
+            fixed += 1
+        }
+        for t in team {
+            if p.guards[t].role != .Solo { continue }
+            p.guards[t].role = .Flank
+            p.guards[t].role_until = now + ROLE_MS
+            p.guards[t].side = if sides > 0.0 { -1.0 } else { 1.0 }
+            sides += p.guards[t].side
+            // Deja la cobertura que tenía: ahora le toca rodear.
+            p.guards[t].spot = .None
+            p.guards[t].phase = .Free
+            speak(mut p, t, amon.protocol.GuardCall.FLANK, now, mut out)
+        }
+    }
+}
+priv fn in_fight(g: Guard) -> bool { g.alive() && g.mood == Mood.COMBAT && !g.fled }
+
+/// Hacia dónde está el que fija, visto desde el enemigo; `.None` = nadie fija.
+priv fn fixer_bearing(p: Post, i: u64, c: Contact, now: f64) -> Option<f64> {
+    let best: Option<f64> = .None
+    let least = std.f64.INFINITY
+    for m in 0..p.guards.len() {
+        if m == i || !in_fight(p.guards[m]) || p.guards[m].role != .Fix { continue }
+        let .Some(o) = p.guards[m].threat(now) else { continue }
+        if (o.x - c.x).hypot(o.z - c.z) > 16.0 { continue }
+        let s = p.guards[m].state
+        let away = (s.x - c.x).hypot(s.z - c.z)
+        if away < least {
+            least = away
+            best = .Some(std.f64.atan2(s.z - c.z, s.x - c.x))
+        }
+    }
+    best
+}

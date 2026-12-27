@@ -12,11 +12,21 @@ const CLOTHES = {
   canvas: { source: 'hessian_230', saturation: 0.55, brightness: 0.62 },
 } as const
 
+let raw: Promise<string> | undefined
+
+/** Arma el cuerpo crudo (una vez por corrida) y devuelve su carpeta: `player.glb`, `body.blend` y los mapas. */
+export function rawPlayer(): Promise<string> {
+  raw ??= (async () => {
+    const dir = ensureDir(rawDir('player'))
+    const [clips, person] = await Promise.all([animationLibrary(), rocketbox('Professions', 'Gardener_Male_01', 'm106'), prepareMaterials(CLOTHES, dir)])
+    await runBlender('player.py', [clips, dir, person])
+    return dir
+  })()
+  return raw
+}
+
 export async function buildPlayer(): Promise<void> {
-  const raw = ensureDir(rawDir('player'))
-  const [clips, person] = await Promise.all([animationLibrary(), rocketbox('Professions', 'Gardener_Male_01', 'm106'), prepareMaterials(CLOTHES, raw)])
-  await runBlender('player.py', [clips, raw, person])
-  await packModel(join(raw, 'player.glb'), join(ASSETS_DIR, 'models/player/player.glb'), {
+  await packModel(join(await rawPlayer(), 'player.glb'), join(ASSETS_DIR, 'models/player/player.glb'), {
     textureSize: { body: 2048, leather: 2048, head: 1024, knit: 512, canvas: 512 },
     dyed: ['body', 'leather'],
   })

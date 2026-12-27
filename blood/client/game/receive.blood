@@ -7,6 +7,8 @@ const MAX_REMOTES: u64 = 512
 const FELL_RANGE: f64 = 90.0
 const MAX_BAGS: u64 = 4096
 const MAX_RESOURCES: u64 = 200_000
+/// Más guardias hablando a la vez es un barullo.
+const MAX_TALKING: u64 = 5
 
 /// Se queda con los últimos `keep`.
 priv fn keep_last<T>(mut list: Vec<T>, keep: u64) { if list.len() > keep { list.drop_front(list.len() - keep) } }
@@ -50,10 +52,14 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
             }
         }
         .EntityEnter { id, kind, name, pos, vel, item } => {
-            if kind == amon.protocol.EntityKind.PLAYER {
+            if kind == amon.protocol.EntityKind.PLAYER || kind == amon.protocol.EntityKind.GUARD {
                 if id == g.player_id { return }
                 g.forget(id)
-                if g.remote_at(id) is .Some(i) { g.remotes[i].name = name.clone() }
+                if g.remote_at(id) is .Some(i) {
+                    g.remotes[i].name = name.clone()
+                    // Qué guardia es lo dice enseguida `GuardLook`.
+                    if kind == amon.protocol.EntityKind.GUARD { g.remotes[i].rank = amon.protocol.GuardRank.SOLDIER }
+                }
             } else if kind == amon.protocol.EntityKind.ANIMAL {
                 if id == g.player_id { return }
                 g.beast_enter(id, item)
@@ -66,9 +72,23 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
                 // Las que ya estaban al llegar no caen de nuevo.
                 let fresh = g.running && now >= g.scenery_until && (pos.x - s.x).hypot(pos.z - s.z) < 40.0
                 for e in mut g.entities { e.lay_bag(id, pos.x, pos.y, pos.z, patch, fresh) }
-            } else {
+            } else if kind == amon.protocol.EntityKind.PROJECTILE {
                 g.projectiles.enter(id, item, pos, vel, now)
             }
+        }
+        .GuardLook { id, rank } => {
+            let .Some(i) = g.remotes.find_index({ r => r.id == id }) else { return }
+            if g.remotes[i].rank != 0 && amon.protocol.GuardRank.known(rank) { g.remotes[i].rank = rank }
+        }
+        .GuardSpeak { id, call, pos } => {
+            let .Some(i) = g.remotes.find_index({ r => r.id == id }) else { return }
+            if g.remotes[i].rank == 0 || !amon.protocol.GuardCall.known(call) || !is_near_world(pos) { return }
+            // Todavía está hablando: lo último que tenga para decir va después, salvo la charla.
+            if now < g.remotes[i].talking_until {
+                if call != amon.protocol.GuardCall.CHAT { g.remotes[i].waiting_call = call }
+                return
+            }
+            g.speak(i, call, pos, now)
         }
         .EntityLeave { id } => {
             g.forget(id)
@@ -214,6 +234,20 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
         .AnimalCall { call, pos, .. } => { g.hear_beast(call, pos) }
         _ => {}
     }
+}
+
+/// El guardia `i` dice lo suyo desde `at`.
+pub fn Game.speak(mut g: Game, i: u64, call: u8, at: amon.protocol.Vec3, now: f64) {
+    g.remotes[i].waiting_call = 0
+    // El que no se llega a oír no le saca el lugar a nadie.
+    if !g.sounds.within_earshot(at, VOICE_REACH) { return }
+    let talking: u64 = 0
+    for r in g.remotes { if now < r.talking_until { talking += 1 } }
+    if talking >= MAX_TALKING { return }
+    let id = g.remotes[i].id
+    let .Some(sound) = voice_sound(call, id, (g.random.next() * 60.0).to_u32()) else { return }
+    g.remotes[i].talking_until = now + VOICE_MS
+    g.sounds.speak(sound, id, at)
 }
 
 /// Un recurso se agotó: si está cerca, cae para el lado contrario de quien estaba al lado.

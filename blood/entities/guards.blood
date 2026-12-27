@@ -1,0 +1,101 @@
+/// La ropa de los guardias. El cuerpo es el de todos (`Rig`), sin gorro ni mochila y con el uniforme teñido; encima va un
+/// modelo por rango con los mismos huesos, que se mandan una sola vez. Se pide cuando aparece el primero.
+namespace amon.entities
+
+/// En el orden de `GuardRank`, desde 1. Los arma `tools/assets/blender/guards.py`.
+pub const GUARD_MODELS: [str; 3] = ["models/player/guard_lookout.glb", "models/player/guard_soldier.glb", "models/player/guard_heavy.glb"]
+/// Tono del uniforme: campera, pantalón y, mientras no llega el modelo, gorro y cuello.
+const GUARD_COATS: [amon.gfx.Vec3; 3] = [amon.gfx.Vec3 { x: 0.52, y: 0.62, z: 0.78 }, amon.gfx.Vec3 { x: 0.235, y: 0.31, z: 0.60 }, amon.gfx.Vec3 { x: 0.12, y: 0.13, z: 0.22 }]
+const GUARD_LEGS: [amon.gfx.Vec3; 3] = [amon.gfx.Vec3 { x: 0.62, y: 0.72, z: 0.72 }, amon.gfx.Vec3 { x: 0.35, y: 0.45, z: 0.62 }, amon.gfx.Vec3 { x: 0.23, y: 0.26, z: 0.34 }]
+const GUARD_WOOLS: [amon.gfx.Vec3; 3] = [amon.gfx.Vec3 { x: 0.42, y: 0.40, z: 0.26 }, amon.gfx.Vec3 { x: 0.10, y: 0.11, z: 0.13 }, amon.gfx.Vec3 { x: 0.16, y: 0.17, z: 0.19 }]
+
+pub fn rank_or_none(rank: u8) -> u8 { if amon.protocol.GuardRank.known(rank) { rank } else { 0 } }
+
+/// Lugar de su ropa en `Rig.materials`: primero las de los jugadores, por número, y después una por rango.
+pub fn outfit_of(id: u32, rank: u8) -> u64 { if rank == 0 { id.to_u64() % LOOKS } else { LOOKS + rank.to_u64() - 1 } }
+
+/// Del cuerpo, lo que no se pone: la mochila nunca; con su ropa puesta, tampoco el gorro, ni la cara si el casco es cerrado.
+pub fn guard_hides(material: str, rank: u8, dressed: bool) -> bool {
+    if material == "canvas" { return true }
+    dressed && (material == "knit" || (material == "head" && rank == amon.protocol.GuardRank.HEAVY))
+}
+
+/// La ropa de un rango. Sin partes = no llegó (todavía): alcanza con el uniforme teñido.
+pub struct GuardGear {
+    entry: Option<u64> = .None
+    tried: bool = false
+    loaded: amon.gfx.Loaded = amon.gfx.Loaded {}
+    parts: Vec<amon.gfx.Part> = []
+    levels: Vec<u64> = []
+    materials: Vec<u32> = []
+}
+
+/// ¿Los huesos de `gear` son los del cuerpo, en el mismo orden y en el mismo lugar? Si no, no se puede compartir el esqueleto.
+pub fn same_bones(body: amon.gfx.Model, gear: amon.gfx.Model) -> bool {
+    if body.skins.len() == 0 || gear.skins.len() != 1 || body.skins[0].joints.len() != gear.skins[0].joints.len() { return false }
+    for i in 0..body.skins[0].joints.len() {
+        if body.nodes[body.skins[0].joints[i]].name != gear.nodes[gear.skins[0].joints[i]].name { return false }
+        for k in 0..16 { if !((body.skins[0].inverse[i].m[k] - gear.skins[0].inverse[i].m[k]).abs() < 0.001) { return false } }
+    }
+    true
+}
+
+/// Las partes de cada nivel de detalle y dónde empieza cada uno, con el final al final.
+pub fn level_parts(m: amon.gfx.Model, mut parts: Vec<amon.gfx.Part>, mut levels: Vec<u64>) {
+    for lod in 0u64..3 {
+        let start = parts.len()
+        for node in 0..m.nodes.len() {
+            let .Some(mesh) = m.nodes[node].mesh else { continue }
+            let name = m.nodes[node].name.clone()
+            // Un cuerpo sin niveles es uno solo, de cerca y de lejos.
+            if name != "LOD$lod" && (lod > 0 || name.starts_with("LOD")) { continue }
+            for primitive in 0..m.meshes[mesh].primitives.len() { parts.push(amon.gfx.Part { node, mesh, primitive }) }
+        }
+        if parts.len() > start { levels.push(start) }
+    }
+    levels.push(parts.len())
+}
+
+/// Pone lo que llegó, si sirve para este cuerpo.
+priv fn GuardGear.make(mut g: GuardGear, mut r: amon.gfx.Renderer, body: amon.gfx.Model, move loaded: amon.gfx.Loaded) needs { amon.web.Gl } {
+    if loaded.meshes.len() == 0 || !same_bones(body, loaded.model) { return }
+    g.loaded = loaded
+    for m in g.loaded.materials { g.materials.push(r.material(weathered(m, .Clothes))) }
+    if g.materials.len() == 0 { g.materials.push(r.material(standard_look("equipo", 0x24282a, 0.9, 0.0))) }
+    level_parts(g.loaded.model, mut g.parts, mut g.levels)
+}
+
+/// Con el primer guardia pide la ropa de los tres rangos (donde hay uno hay más) y arma la de `rank` cuando llega.
+pub fn Entities.outfit(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, rank: u8) needs { amon.web.Gl } {
+    if rank == 0 || e.rig.parts.len() == 0 { return }
+    let k = rank.to_u64() - 1
+    if e.gear[k].tried { return }
+    if e.gear[k].entry.is_none() { for i in 0..GUARD_MODELS.len() { e.gear[i].entry = .Some(e.library.want(mut a, GUARD_MODELS[i], amon.gfx.ModelOptions { keep: true })) } }
+    let .Some(i) = e.gear[k].entry else { return }
+    let arrival = e.library.arrival(mut a, i)
+    if arrival == .Loading { return }
+    e.gear[k].tried = true
+    if arrival == .Here {
+        let file = e.library.take(i)
+        e.gear[k].make(mut r, e.rig.loaded.model, file)
+    }
+}
+
+/// Encima del cuerpo, con sus huesos ya mandados (`bones`).
+pub fn GuardGear.draw(g: GuardGear, mut r: amon.gfx.Renderer, wanted: u64, matrix: amon.gfx.Mat4, bones: i32, seen: bool) needs { amon.web.Gl } {
+    if g.parts.len() == 0 || bones < 0 { return }
+    let last = g.levels.len() - 2
+    let level = if wanted < last { wanted } else { last }
+    for k in g.levels[level]..g.levels[level + 1] {
+        let part = g.parts[k]
+        let m = g.loaded.model.meshes[part.mesh].primitives[part.primitive].material ?? 0
+        r.push(amon.gfx.Draw { mesh: g.loaded.meshes[part.mesh][part.primitive], material: g.materials[if m < g.materials.len() { m } else { 0 }], matrix, bones, visible: seen, cast: amon.gfx.CAST_ALL, cull: false })
+    }
+}
+
+/// Qué guardia es (`GuardRank`); 0 = jugador común. Un rango que no existe no cambia nada.
+pub fn Entities.set_guard(mut e: Entities, id: u32, rank: u8) {
+    let .Some(i) = player_at(e, id) else { return }
+    if rank != rank_or_none(rank) || e.players[i].rank == rank { return }
+    e.players[i].rank = rank
+}

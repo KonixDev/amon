@@ -8,7 +8,7 @@ priv const HISTORY: u64 = 9
 pub fn Core.new(move world: amon.worldgen.World, rules: Rules, seed: u32) -> Core {
     Core {
         terrain: Terrain.new(move world, rules.max_players), rules, random: amon.game.Random { state: if seed == 0 { 1 } else { seed } },
-        out: Outbox.new(), sessions: Table.new(), players: Table.new(), leaving: [], bags: Table.new(), projectiles: Table.new(),
+        out: Outbox.new(), sessions: Table.new(), players: Table.new(), leaving: [], bags: Table.new(), projectiles: Table.new(), guards: Table.new(),
         entity_grid: Grid.new(128.0), pieces: Table.new(), piece_grid: Grid.new(64.0), cupboards: Set.new(), cupboard_grid: Grid.new(64.0),
         upkeep_cache: Map.new(), lock_attempts: [], explosives: Set.new(), dropped_bags: Map.new(), lit: Set.new(), crates: Set.new(), circuit_of: Map.new(),
         structures: amon.game.Structures.new(), resources: Table.new(), resource_grid: Grid.new(64.0),
@@ -139,6 +139,10 @@ pub fn Core.position_of(g: Core, id: u32) -> Option<amon.protocol.Vec3> {
         let s = g.players.rows[i].state
         return .Some(amon.protocol.Vec3 { x: s.x, y: s.y, z: s.z })
     }
+    if g.guards.at(id) is .Some(i) {
+        let s = g.guard_at(i).state
+        return .Some(amon.protocol.Vec3 { x: s.x, y: s.y, z: s.z })
+    }
     if g.bags.at(id) is .Some(i) { return .Some(amon.protocol.Vec3 { x: g.bags.rows[i].bag.x, y: g.bags.rows[i].bag.y, z: g.bags.rows[i].bag.z }) }
     if g.projectiles.at(id) is .Some(i) {
         let f = g.projectiles.rows[i].flight
@@ -160,12 +164,20 @@ pub fn Core.show(mut g: Core, conn: u32, id: u32) {
     let name = ""
     let vel = amon.protocol.Vec3 {}
     let item: u8 = 0
+    let rank: u8 = 0
     if g.players.at(id) is .Some(i) {
         kind = amon.protocol.EntityKind.PLAYER
         name = g.players.rows[i].name.clone()
         let state = g.players.rows[i].state
         vel = amon.protocol.Vec3 { x: state.vx, y: state.vy, z: state.vz }
         item = g.players.rows[i].fire.item
+    } else if g.guards.at(id) is .Some(i) {
+        kind = amon.protocol.EntityKind.GUARD
+        rank = g.guard_at(i).rank
+        name = Texts.guard_name(rank)
+        let state = g.guard_at(i).state
+        vel = amon.protocol.Vec3 { x: state.vx, y: state.vy, z: state.vz }
+        item = g.guard_at(i).item
     } else if g.projectiles.at(id) is .Some(i) {
         kind = amon.protocol.EntityKind.PROJECTILE
         let f = g.projectiles.rows[i].flight
@@ -181,6 +193,7 @@ pub fn Core.show(mut g: Core, conn: u32, id: u32) {
     }
     g.out.send(conn, .EntityEnter { id, kind, name, pos, vel, item })
     if g.players.at(id) is .Some(i) && g.players.rows[i].worn != [0u8; 4] { g.out.send(conn, .Worn { id, items: g.players.rows[i].worn }) }
+    if rank != 0 { g.out.send(conn, .GuardLook { id, rank }) }
 }
 
 /// Se la saca a todos los que la veían.
@@ -215,32 +228,37 @@ pub fn create_player(id: u32, identity: str, name: str, at: amon.worldgen.Spawn,
 
 /// Anota dónde está ahora.
 pub fn Player.remember(mut p: Player, time: f64) {
-    let pose = Pose { time, x: p.state.x, y: p.state.y, z: p.state.z, crouching: p.state.crouching }
-    if p.history.len() >= HISTORY {
-        for i in 1u64..p.history.len() { p.history[i - 1] = p.history[i] }
-        let last = p.history.len() - 1
-        p.history[last] = pose
+    remember_pose(mut p.history, Pose { time, x: p.state.x, y: p.state.y, z: p.state.z, crouching: p.state.crouching })
+}
+
+pub fn remember_pose(mut history: Vec<Pose>, pose: Pose) {
+    if history.len() >= HISTORY {
+        for i in 1u64..history.len() { history[i - 1] = history[i] }
+        let last = history.len() - 1
+        history[last] = pose
     } else {
-        p.history.push(pose)
+        history.push(pose)
     }
 }
 
 /// Pose en `time`, interpolada; antes de lo que se recuerda, la más vieja. `.None` si no hay nada.
-pub fn Player.pose_at(p: Player, time: f64) -> Option<amon.sim.PlayerPose> {
-    if p.history.is_empty() { return .None }
-    let i = p.history.len()
+pub fn Player.pose_at(p: Player, time: f64) -> Option<amon.sim.PlayerPose> { pose_in(p.history, time) }
+
+pub fn pose_in(history: Vec<Pose>, time: f64) -> Option<amon.sim.PlayerPose> {
+    if history.is_empty() { return .None }
+    let i = history.len()
     while i > 0 {
         i -= 1
-        let a = p.history[i]
+        let a = history[i]
         if a.time > time { continue }
-        if i + 1 >= p.history.len() { return .Some(amon.sim.PlayerPose { x: a.x, y: a.y, z: a.z, crouching: a.crouching }) }
-        let b = p.history[i + 1]
+        if i + 1 >= history.len() { return .Some(amon.sim.PlayerPose { x: a.x, y: a.y, z: a.z, crouching: a.crouching }) }
+        let b = history[i + 1]
         let k = (time - a.time) / (b.time - a.time)
         return .Some(amon.sim.PlayerPose {
             x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, z: a.z + (b.z - a.z) * k,
             crouching: if k < 0.5 { a.crouching } else { b.crouching },
         })
     }
-    let a = p.history[0]
+    let a = history[0]
     .Some(amon.sim.PlayerPose { x: a.x, y: a.y, z: a.z, crouching: a.crouching })
 }
