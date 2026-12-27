@@ -81,6 +81,9 @@ async function game(): Promise<void> {
       await page.waitForSelector('.pause', { timeout: 60_000 })
       await page.waitForTimeout(1500)
       await shot(page, name('listo'))
+      check('al entrar no hay teclas ni menú, y el HUD se ve', await page.locator('.pause dl, .pause nav').count() === 0 && await page.locator('.hud').evaluate((e) => getComputedStyle(e).opacity) === '1')
+      const outside = await cut(page)
+      check(`nada cortado al entrar a ${size.width}`, outside.length === 0, outside)
       await page.mouse.click(size.width * 0.7, size.height * 0.5)
       const locked = await page.waitForFunction(() => document.pointerLockElement !== null, undefined, { timeout: 5000 }).then(() => true, () => false)
       check('un clic en el mundo entra a jugar', locked)
@@ -122,7 +125,9 @@ async function game(): Promise<void> {
       await page.goto(`${url}?calidad=low`)
       await page.waitForSelector('.entry')
       await page.locator('button[type=submit]').click()
-      await page.waitForSelector('.pause', { timeout: 60_000 })
+      await page.waitForSelector('.pause.ready', { timeout: 60_000 })
+      await page.keyboard.press('Escape')
+      check('Esc sin haber jugado abre el menú', await page.locator('.pause nav').isVisible())
       await page.locator('.pause button', { hasText: 'Opciones' }).click()
       await page.waitForTimeout(1500)
       await shot(page, name('arranca-baja'))
@@ -166,7 +171,7 @@ async function demo(): Promise<void> {
   const behind = `data:image/png;base64,${readFileSync(process.env['AMON_FONDO'] ?? join(folder, 'fondo.png')).toString('base64')}`
   const browser = await chromium.launch({ channel: 'chrome', headless: true, args })
   try {
-    for (const size of SIZES) for (const view of ['hud', 'hud-aim', 'hud-build', 'hud-hammer', 'chat', 'workspace', 'storage-furnace', 'storage-cupboard', 'crafting', 'hammer', 'plan', 'code', 'death', 'death-beds', 'pause-desktop', 'host', 'entry-password']) {
+    for (const size of SIZES) for (const view of ['hud', 'hud-aim', 'hud-build', 'hud-hammer', 'chat', 'workspace', 'storage-furnace', 'storage-cupboard', 'crafting', 'hammer', 'plan', 'code', 'death', 'death-beds', 'ready-desktop', 'pause-desktop', 'host', 'entry-password']) {
       const page = await browser.newPage({ viewport: size, reducedMotion: 'reduce' })
       watch(page)
       await page.goto(`http://localhost:${server.port}/?vista=${view}`)

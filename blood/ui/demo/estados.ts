@@ -35,6 +35,8 @@ export interface DemoState {
   /** Direcciones de la partida propia, en la pausa. */
   shared: string[] | null
   steps: Step[]
+  /** Solo de Blood: ya se apretó Escape, así que la pausa muestra el menú y no la invitación. */
+  menu?: boolean
   /** Solo de Blood (etapa 3): el cuerpo, la ropa puesta y objetos que TypeScript no conoce. */
   body?: {
     heat?: number; wet?: number; bleed?: number; why?: number; harm?: number; water?: boolean
@@ -84,8 +86,10 @@ export const VIEWS: Readonly<Record<string, DemoState>> = {
   'host-saved': demo({ ui: { screen: 'entry' }, rest: { desktop: { ...owner, saved: true, addresses: [] }, steps: [{ click: '.tabs button:last-child' }] } }),
   'loading': demo({ ui: { screen: 'loading', step: 'terrain', fraction: 0.62 } }),
   'loading-retry': demo({ ui: { screen: 'loading', step: 'connect', retry: 3 } }),
-  'pause': demo({ ui: { locked: false } }),
-  'pause-desktop': demo({ ui: { locked: false }, rest: { desktop: owner, shared: ['192.168.0.10:28900'] } }),
+  'ready': demo({ ui: { locked: false } }),
+  'ready-desktop': demo({ ui: { locked: false }, rest: { desktop: owner, shared: ['192.168.0.10:28900'] } }),
+  'pause': demo({ ui: { locked: false }, rest: { menu: true } }),
+  'pause-desktop': demo({ ui: { locked: false }, rest: { menu: true, desktop: owner, shared: ['192.168.0.10:28900'] } }),
   'hud': demo({
     ui: {
       hp: 28, hunger: 180, thirst: 66, selected: 1, retry: 2, canTake: true, busy: { key: 4, ms: 1800, item: ItemId.None },

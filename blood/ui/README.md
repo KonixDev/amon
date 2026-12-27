@@ -14,7 +14,7 @@ if u.draw(s, now) { amon.web.Host.dom_apply(u.tree()) }                        /
 ```
 - `Boot`: `name` y `host` salen de `localStorage` (`NAME_KEY`, `HOST_KEY`); `desktop` y `secure`, de `Host.page_flags()`.
 - **No esperar al próximo cuadro después de una tecla o un evento.** Quien aprieta T y escribe rápido pierde las primeras letras si el campo todavía no está. Dibujar de más no cuesta: sin cambios no se cruza a JavaScript, y arma el HUD en 8 µs y el inventario en 30.
-- `amon_key`: primero `if u.key(s, code, repeat) { … }`. Si devuelve `true` (la Q con el plano o el martillo abierto, y la H, que cambia de manos) el juego no la ve. El resto, Escape incluido, es del cliente.
+- `amon_key`: primero `if u.key(s, code, repeat) { … }`. Si devuelve `true` (la Q con el plano o el martillo abierto, y la H, que cambia de manos) el juego no la ve. El resto es del cliente, Escape incluido; con la invitación de recién entrado (`is_waiting`), la pausa u Opciones a la vista, todas son de la interfaz.
 - `amon_ui_event(handler, kind, value, x, y)`: tal cual a `u.event(s, handler, kind, value, x, y, now)`.
 - `now` es siempre `Host.now()` o el de `amon_frame`: los `until`, `at`, `queue_at` y `beds_at` van en esa hora.
 
