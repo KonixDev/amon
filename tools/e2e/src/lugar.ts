@@ -44,8 +44,8 @@ export function findPlace(world: World): Place {
             high = Math.max(high, y)
           }
         }
-        // El piso de un sitio es el más llano de todos, y está lleno de cosas.
-        if (sites.some((s) => Math.hypot(s.x - x, s.z - z) < s.radius + 20)) continue
+        // El piso de un sitio es el más llano de todos, y está lleno de cosas; y en los que tienen tarjetas no se construye hasta 10 m del borde.
+        if (sites.some((s) => Math.hypot(s.x - x, s.z - z) < s.radius + 30)) continue
         if (low < 3 || waterLevelAt(world, x, z) !== null) continue
         let near = 0
         for (let j = 0; j < props.count; j++) {

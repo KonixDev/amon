@@ -10,7 +10,7 @@ import type { Page } from 'playwright'
 
 process.env['AMON_CLIENT'] ??= resolve(import.meta.dir, '../../dist/client')
 if (!process.env['AMON_SERVIDOR']) throw new Error('falta AMON_SERVIDOR: el binario del servidor Blood')
-const { createWorld, heightAt } = await import('../../mundo/index.ts')
+const { createWorld, heightAt, sitesOf } = await import('../../mundo/index.ts')
 const { TestServer, check, eventually, look, openChrome, scenario, select, use } = await import('../../../tools/e2e/src/lib.ts')
 
 const folder = resolve(process.argv[2] ?? '/tmp/amon-paginas')
@@ -48,8 +48,9 @@ async function whole(page: Page, name: string): Promise<void> {
 const server = new TestServer(SEED, SIZE)
 await scenario('páginas', [server], async () => {
   const world = createWorld({ seed: SEED, size: SIZE })
-  // Un llano: ahí se puede apoyar la caja.
-  const flat = (x: number, z: number): boolean => heightAt(world, x, z) > 4 && [[4, 0], [-4, 0], [0, 4], [0, -4]].every(([dx, dz]) => Math.abs(heightAt(world, x + dx!, z + dz!) - heightAt(world, x, z)) < 0.25)
+  // Un llano lejos de los lugares: ahí se puede apoyar la caja.
+  const places = sitesOf(world)
+  const flat = (x: number, z: number): boolean => places.every((s) => Math.hypot(s.x - x, s.z - z) > s.radius + 20) && heightAt(world, x, z) > 4 && [[4, 0], [-4, 0], [0, 4], [0, -4]].every(([dx, dz]) => Math.abs(heightAt(world, x + dx!, z + dz!) - heightAt(world, x, z)) < 0.25)
   let spot = { x: 0, z: 0 }
   for (let r = 0; r < 900 && !flat(spot.x, spot.z); r += 3) spot = { x: Math.cos(r) * r, z: Math.sin(r) * r }
   const inventory = Array.from({ length: 30 }, () => ({ item: 0, count: 0, extra: 0 }))

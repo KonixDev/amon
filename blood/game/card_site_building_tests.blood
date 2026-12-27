@@ -1,0 +1,86 @@
+/// Construir en un lugar con tarjetas y en su borde: qué se puede y qué no.
+namespace amon.game
+
+/// Suelo parejo; el lugar con tarjetas es todo lo que está a menos de 40 m del centro.
+priv struct CardYard { pieces: Vec<PlacedPiece> = [], solid: Vec<amon.sim.Collider> = [] }
+impl amon.sim.CollisionWorld for CardYard {
+    fn size(w: Self) -> f64 { 2048.0 }
+    fn ground(mut w: Self, x: f64, z: f64) -> Option<f64> { .Some(20.0) }
+    fn water(mut w: Self, x: f64, z: f64) -> Option<f64> { .None }
+    fn colliders(mut w: Self, min_x: f64, min_z: f64, max_x: f64, max_z: f64, mut out: Vec<amon.sim.Collider>) { for c in w.solid { out.push(c) } }
+}
+impl BuildWorld for CardYard {
+    fn piece(w: Self, id: u32) -> Option<PlacedPiece> { w.pieces.find { p => p.id == id } }
+    fn pieces_near(w: Self, x: f64, z: f64, reach: f64, mut out: Vec<PlacedPiece>) { for p in w.pieces { out.push(p) } }
+    fn card_site_distance(w: Self, x: f64, z: f64) -> f64 { (x.hypot(z) - 40.0).max(0.0) }
+}
+
+const CARD_EDGE: f64 = 40.0 + CARD_SITE_KEEP_CLEAR
+
+priv fn card_try(mut w: CardYard, piece: u8, target_id: u32, socket: u8, x: f64, y: f64) -> u8 {
+    let k = amon.sim.Scratch {}
+    let inv = create_inventory(24)
+    for item in [amon.protocol.ItemId.CAMPFIRE, amon.protocol.ItemId.LANTERN, amon.protocol.ItemId.SLEEPING_BAG, amon.protocol.ItemId.SMALL_BOX, amon.protocol.ItemId.TOOL_CUPBOARD, amon.protocol.ItemId.EXPLOSIVE_CHARGE] { let _ = add_item(mut inv, item, 1, 0) }
+    let _ = add_item(mut inv, amon.protocol.ItemId.WOOD, 500, 0)
+    let request = PlacementRequest { piece, target_id, socket, pos: amon.protocol.Vec3 { x, y, z: 0.0 }, yaw: 0.0 }
+    validate_placement(request, amon.protocol.Vec3 { x: x + 2.5, y: 20.0, z: 0.0 }, inv, mut w, Structures.new(), [], mut k).code
+}
+
+test "en un lugar con tarjetas no se construye, ni pegado a su borde; más lejos, sí" {
+    let w = CardYard {}
+    for x in [0.0f64, 20.0, 39.0, 41.0, CARD_EDGE - 0.5] {
+        assert card_try(mut w, amon.protocol.PieceKind.FOUNDATION, 0, 0, x, 20.0) == amon.protocol.ActionCode.NOT_AUTHORIZED
+        for piece in [amon.protocol.PieceKind.TOOL_CUPBOARD, amon.protocol.PieceKind.SMALL_BOX] {
+            assert card_try(mut w, piece, 0, amon.protocol.FREE_SOCKET, x, 20.0) == amon.protocol.ActionCode.NOT_AUTHORIZED
+        }
+    }
+    assert card_try(mut w, amon.protocol.PieceKind.FOUNDATION, 0, 0, CARD_EDGE + 0.5, 20.0) == amon.protocol.ActionCode.OK
+    assert card_try(mut w, amon.protocol.PieceKind.TOOL_CUPBOARD, 0, amon.protocol.FREE_SOCKET, CARD_EDGE + 0.5, 20.0) == amon.protocol.ActionCode.OK
+}
+
+test "un cimiento del borde no se estira hacia adentro" {
+    let w = CardYard { pieces: [PlacedPiece { id: 7, piece: amon.protocol.PieceKind.FOUNDATION, pos: amon.protocol.Vec3 { x: CARD_EDGE + 1.0, y: 20.0, z: 0.0 }, yaw: 0.0 }] }
+    let codes: Vec<(bool, u8)> = []
+    for socket in 0..4u8 {
+        let .Some(at) = socket_transform(amon.protocol.PieceKind.FOUNDATION, w.pieces[0], socket) else { assert false; return }
+        // De costado y para afuera no lo frena el lugar; para adentro, sí.
+        let code = card_try(mut w, amon.protocol.PieceKind.FOUNDATION, 7, socket, at.x, at.y)
+        codes.push((at.x.hypot(at.z) < CARD_EDGE, code))
+    }
+    assert codes.len() == 4
+    let inward: u64 = 0
+    for (inside, code) in codes {
+        assert inside == (code == amon.protocol.ActionCode.NOT_AUTHORIZED)
+        if inside { inward += 1 }
+    }
+    assert inward == 1
+}
+
+test "en un lugar con tarjetas se acampa: fogón, farol y bolsa en el suelo, lejos de la sala y sin apilar" {
+    let reader = PlacedPiece { id: 3, piece: amon.protocol.PieceKind.CARD_READER, pos: amon.protocol.Vec3 { x: 0.0, y: 21.0, z: 0.0 }, yaw: 0.0 }
+    let w = CardYard { pieces: [reader] }
+    for piece in [amon.protocol.PieceKind.CAMPFIRE, amon.protocol.PieceKind.LANTERN, amon.protocol.PieceKind.SLEEPING_BAG] {
+        assert card_try(mut w, piece, 0, amon.protocol.FREE_SOCKET, 20.0, 20.0) == amon.protocol.ActionCode.OK
+        assert card_try(mut w, piece, 0, amon.protocol.FREE_SOCKET, 4.0, 20.0) == amon.protocol.ActionCode.NOT_AUTHORIZED
+    }
+    let below = PlacedPiece { id: 7, piece: amon.protocol.PieceKind.CAMPFIRE, pos: amon.protocol.Vec3 { x: 20.0, y: 20.0, z: 0.0 }, yaw: 0.0 }
+    w.pieces.push(below)
+    piece_colliders(below, mut w.solid)
+    let top = 20.0 + piece_def(amon.protocol.PieceKind.CAMPFIRE).hy * 2.0
+    assert card_try(mut w, amon.protocol.PieceKind.CAMPFIRE, 7, amon.protocol.FREE_SOCKET, 20.0, top) == amon.protocol.ActionCode.NOT_AUTHORIZED
+}
+
+test "los explosivos van igual: lo que ya estaba construido en el lugar se puede romper" {
+    let wall = PlacedPiece { id: 7, piece: amon.protocol.PieceKind.WALL, pos: amon.protocol.Vec3 { x: 20.0, y: 20.0, z: 0.0 }, yaw: std.f64.PI / 2.0 }
+    let w = CardYard { pieces: [wall] }
+    piece_colliders(wall, mut w.solid)
+    let half = piece_def(amon.protocol.PieceKind.WALL).hz
+    assert card_try(mut w, amon.protocol.PieceKind.EXPLOSIVE_CHARGE, 7, amon.protocol.FREE_SOCKET, 20.0 + half, 21.0) == amon.protocol.ActionCode.OK
+}
+
+test "un edificio del mundo frena un cimiento que lo atraviesa, en un lugar sin tarjetas" {
+    let house = amon.sim.Collider { kind: amon.sim.ColliderKind.BOX, x: 200.0, y: 21.0, z: 0.0, yaw: 0.0, hx: 2.0, hy: 1.5, hz: 0.1, id: amon.sim.FIXED_ID }
+    let w = CardYard { solid: [house] }
+    assert card_try(mut w, amon.protocol.PieceKind.FOUNDATION, 0, 0, 200.0, 20.0) == amon.protocol.ActionCode.OBSTRUCTED
+    assert card_try(mut w, amon.protocol.PieceKind.FOUNDATION, 0, 0, 206.0, 20.0) == amon.protocol.ActionCode.OK
+}

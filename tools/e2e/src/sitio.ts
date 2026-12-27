@@ -1,6 +1,6 @@
 /**
  * La estación de tren y las pendientes: entrar por la escalera, abrir una caja adentro y salir sin trabarse ni saltar;
- * un cimiento entra al lado del edificio y no adentro; correr cuesta arriba y abajo no pide correcciones. Con
+ * un cimiento no entra ni adentro ni al lado, y sí lejos del borde del lugar; correr cuesta arriba y abajo no pide correcciones. Con
  * `AMON_PARTIDA=<carpeta>` (una copia) y `AMON_PARTIDA_SEMILLA`, además abre, cierra y reabre una partida vieja de 4096 m.
  */
 import { Database } from 'bun:sqlite'
@@ -67,6 +67,27 @@ const walk = (page: Page, to: { x: number; z: number }, ms = 9000) => page.evalu
   }
 }, [to.x, to.z, ms])
 
+/** El claro más llano y seco justo afuera de lo que se reserva la estación (10 m desde el borde). */
+function clearing(): { x: number; y: number; z: number } {
+  let best = { x: 0, y: 0, z: 0, drop: Infinity }
+  for (let k = 0; k < 64; k++) {
+    const away = station.radius + 10 + 7
+    const [x, z] = [station.x + Math.sin(k * Math.PI / 32) * away, station.z + Math.cos(k * Math.PI / 32) * away]
+    let [low, high, dry] = [Infinity, -Infinity, true]
+    for (let dx = -5; dx <= 5; dx += 2.5) {
+      for (let dz = -5; dz <= 5; dz += 2.5) {
+        const h = heightAt(world, x + dx, z + dz)
+        low = Math.min(low, h)
+        high = Math.max(high, h)
+        if (waterLevelAt(world, x + dx, z + dz) !== null) dry = false
+      }
+    }
+    if (dry && high - low < best.drop) best = { x, y: heightAt(world, x, z) + 0.3, z, drop: high - low }
+  }
+  if (best.drop === Infinity) throw new Error('la estación no tiene un claro seco alrededor')
+  return best
+}
+
 /** Una ladera seca y larga, de las más empinadas que se caminan. */
 function slope(): { x: number; z: number; yaw: number; grade: number } {
   let best = { x: 0, z: 0, yaw: 0, grade: 0 }
@@ -128,22 +149,37 @@ await scenario('sitio', [server, old], async () => {
     await Bun.sleep(200)
     codes.push((await stateOf(ana)).build?.code ?? -1)
   }
-  check('adentro del edificio no entra un cimiento', codes.every((code) => code !== ActionCode.Ok), codes)
+  check('adentro de la estación no entra un cimiento', codes.every((code) => code !== ActionCode.Ok), codes)
   for (const [x, z] of [...inside.slice(0, -1).reverse(), [2.7, -15] as [number, number]]) {
     const got = await walk(ana, spot(x, z))
     check(`sale de la estación: llega a ${x}, ${z}`, got.distance < 0.35 && got.stuck < 4, got)
   }
   check('entrar y salir no pide correcciones', (await netOf(ana)).corrections === 0, (await netOf(ana)).corrections)
 
-  // Las reglas no prohíben construir en un sitio: frena lo que choca. Afuera, al lado del edificio, hay lugar.
-  await select(ana, 0)
-  let free = false
-  for (let k = 0; k < 16 && !free; k++) {
-    await look(ana, k * Math.PI / 8, -0.6)
-    await Bun.sleep(200)
-    free = (await stateOf(ana)).build?.code === ActionCode.Ok
+  // Un lugar con tarjetas es de todos: no se construye en él ni a menos de 10 m de su borde.
+  const around = async (): Promise<number[]> => {
+    await select(ana, 0)
+    const seen: number[] = []
+    for (let k = 0; k < 16; k++) {
+      await look(ana, k * Math.PI / 8, -0.6)
+      await Bun.sleep(200)
+      seen.push((await stateOf(ana)).build?.code ?? -1)
+    }
+    return seen
   }
-  check('al lado de la estación se construye', free, (await stateOf(ana)).build)
+  const beside = await around()
+  check('al lado de la estación no se construye', beside.includes(ActionCode.NotAuthorized) && !beside.includes(ActionCode.Ok), beside)
+  await look(ana, beside.indexOf(ActionCode.NotAuthorized) * Math.PI / 8, -0.6)
+  await eventually('y dice por qué', () => ana.evaluate(() => document.body.innerText), (text) => text.includes('Este lugar es de todos: acá no se construye'), 3000)
+  await shot(ana, 'sitio-3-de-todos')
+  await server.stop('SIGTERM')
+  server.moveSaved(1, clearing())
+  await server.start()
+  await enter()
+  await Bun.sleep(800)
+  const outside = await around()
+  check('lejos del borde del lugar se construye', outside.includes(ActionCode.Ok), outside)
+  await shot(ana, 'sitio-4-afuera')
 
   // Pendiente: subir y bajar corriendo, con saltos.
   const hill = slope()
