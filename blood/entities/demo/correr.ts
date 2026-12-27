@@ -80,7 +80,7 @@ if (!process.argv.includes('--servir')) {
   if (process.argv.includes('--armas')) {
     const from = Number(process.argv.find((a) => a.startsWith('--desde='))?.slice(8) ?? 1)
     const wanted = process.argv[process.argv.indexOf('--armas') + 1]?.split(',').map(Number).filter(Boolean) ?? []
-    for (let item = from; item <= 71; item++) {
+    for (let item = from; item <= 75; item++) {
       if (wanted.length > 0 ? !wanted.includes(item) : item > 53 && item < 60) continue
       // Lo que no tiene modelo propio se ve igual: alcanza con uno.
       if ((item >= 10 && item <= 13) || item === 6 || item === 7 || item === 26 || item === 27 || (item >= 30 && item <= 34)) continue

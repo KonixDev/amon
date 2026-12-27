@@ -409,6 +409,33 @@ def roast_potato():
     tube([rot("X", 18) @ p for p in split], [0.002, 0.0055, 0.0075, 0.0086, 0.0088, 0.0084, 0.0074, 0.0052, 0.002], "pulp", 8)
 
 
+def cut(lean, rim):
+    """Bife con su borde de grasa y el hueso, parado en la mano como quien lo ofrece."""
+    flat("bone", (0.62, 0.50, 0.36), 0.7)
+    N, turn = 40, rot("X", 8)
+    line = lambda a, k: Vector((math.cos(a) * 0.060 * k * (1 + 0.14 * math.cos(a - 0.5) + 0.13 * math.cos(2 * a + 0.9)), math.sin(a) * 0.043 * k * (1 + 0.14 * math.cos(a - 0.5) + 0.13 * math.cos(2 * a + 0.9)), 0))
+    for mat, rows in ((rim, ((0.0, -0.011), (0.88, -0.011), (0.98, -0.008), (1.0, 0.0), (0.98, 0.007), (0.88, 0.0095))), (lean, ((0.93, 0.007), (0.92, 0.0115), (0.80, 0.0135), (0.45, 0.0140), (0.0, 0.0140)))):
+        b = kit.Builder()
+        rings = [[b.vert(turn @ (line(2 * math.pi * i / N, k) + Vector((0, 0, z + 0.0016 * math.sin(4 * math.pi * i / N + k)))), (line(2 * math.pi * i / N, k).x * 9, line(2 * math.pi * i / N, k).y * 9 + z * 9), line(2 * math.pi * i / N, 1) * (1 if 0.85 < k else 0.2) + Vector((0, 0, 0.05 if z > 0 else -0.05))) for i in range(N + 1)] for k, z in rows]
+        b.grid(rings, 0)
+        b.face_outwards(0)
+        kit.from_builder(b, [mat], 50)
+    at = turn @ (line(2.75, 0.55) + Vector((0, 0, 0.0135)))
+    tube([at + Vector((math.cos(i / 14 * 2 * math.pi) * 0.0085, math.sin(i / 14 * 2 * math.pi) * 0.0070, 0)) for i in range(15)], 0.0030, "bone", 7, cap=False)
+
+
+def raw_meat():
+    cut("flesh", "tallow")
+
+
+def roast_meat():
+    cut("roast", "crust")
+    flat("grill", (0.012, 0.008, 0.006), 0.8)
+    for k in range(4):
+        x = -0.034 + k * 0.021
+        box((0.0042, 0.050 - abs(x) * 0.35, 0.0022), rot("X", 8) @ Vector((x, 0, 0.0143)), "grill", rot("X", 8) @ rot("Z", 18), 0.0008, 6)
+
+
 def berries():
     """Un puñado sobre una hoja."""
     flat("berry", (0.10, 0.012, 0.055), 0.28)

@@ -42,7 +42,7 @@ const ICON_MODEL: Readonly<Record<string, string>> = {
 export const iconModel = (name: string): string => ICON_MODEL[name] ?? name
 
 /** Los que existen solo en Blood (etapa 3): los dibuja Blender (`blender/animal_icons.py`). */
-export const BLOOD_ICONS = ['raw_meat', 'leather', 'animal_fat'] as const
+export const BLOOD_ICONS = ['raw_meat', 'roast_meat', 'leather', 'animal_fat'] as const
 
 const CELL = { width: 400, height: 300, margin: 6 }
 

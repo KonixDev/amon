@@ -81,14 +81,14 @@ def smooth(obj, levels=2):
     return obj
 
 
-def steak():
+def steak(cooked=False):
     def outline(a, k=1.0):
         # Bife ancho de un lado, con cintura y cola.
         r = 1.0 + 0.16 * math.cos(a - 0.5) + 0.15 * math.cos(2 * a + 0.9) + 0.07 * math.sin(3 * a) + 0.025 * math.sin(7 * a)
         return Vector((math.cos(a) * r * 1.18 * k, math.sin(a) * r * 0.80 * k, 0))
 
     def flesh(tree, place):
-        deep = ramp(tree, clouds(tree, place, 3.2, 5), (0.3, (0.27, 0.012, 0.014)), (0.7, (0.50, 0.035, 0.035)))
+        deep = ramp(tree, clouds(tree, place, 3.2, 5), *(((0.3, (0.060, 0.022, 0.010)), (0.7, (0.20, 0.075, 0.028))) if cooked else ((0.3, (0.27, 0.012, 0.014)), (0.7, (0.50, 0.035, 0.035)))))
         grain = ramp(tree, clouds(tree, place, 9, 6, (1.0, 5.0, 1.0)), (0.35, (0.70, 0.62, 0.62)), (0.65, (1.0, 1.0, 1.0)))
         mixed = tree.nodes.new("ShaderNodeMix")
         mixed.data_type, mixed.blend_type = "RGBA", "MULTIPLY"
@@ -96,10 +96,10 @@ def steak():
         link(tree, deep, mixed.inputs[6])
         link(tree, grain, mixed.inputs[7])
         veins = ramp(tree, clouds(tree, place, 3.6, 3, (1.0, 2.2, 1.0), 1.6), (0.475, (0, 0, 0)), (0.50, (0.8, 0.8, 0.8)), (0.525, (0, 0, 0)))
-        return blend(tree, veins, mixed.outputs[2], (0.80, 0.58, 0.50))
+        return blend(tree, veins, mixed.outputs[2], (0.34, 0.17, 0.07) if cooked else (0.80, 0.58, 0.50))
 
     meat = look("carne", flesh, 0.30, 0.35, 16, 0.10, 0.5)
-    fat = look("borde", lambda t, p: ramp(t, clouds(t, p, 7), (0.3, (0.80, 0.62, 0.47)), (0.7, (0.92, 0.82, 0.68))), 0.42, 0.3, 14, 0.12, 0.45)
+    fat = look("borde", lambda t, p: ramp(t, clouds(t, p, 7), *(((0.3, (0.24, 0.10, 0.035)), (0.7, (0.55, 0.30, 0.11))) if cooked else ((0.3, (0.80, 0.62, 0.47)), (0.7, (0.92, 0.82, 0.68))))), 0.42, 0.3, 14, 0.12, 0.45)
     bone = look("hueso", lambda t, p: ramp(t, clouds(t, p, 22), (0.35, (0.60, 0.45, 0.34)), (0.65, (0.88, 0.80, 0.68))), 0.6, 0.5, 40)
     N, high = 96, 0.17
 
@@ -128,6 +128,14 @@ def steak():
 
     slab("grasa", fat, 1.0, [(0.90, -high), (0.98, -high * 0.8), (1.0, 0), (0.99, high * 0.62), (0.95, high * 0.92), (0.90, high)])
     slab("carne", meat, 0.90, [(0.5, high * 0.9), (0.99, high * 0.95), (1.0, high * 1.10), (0.96, high * 1.22), (0.8, high * 1.27), (0.4, high * 1.28)])
+    if cooked:
+        # Marcas de la parrilla.
+        coal = look("marca", lambda t, p: ramp(t, clouds(t, p, 12), (0.3, (0.010, 0.006, 0.004)), (0.7, (0.030, 0.014, 0.008))), 0.7, 0.3, 30)
+        for k in range(5):
+            x = -0.66 + k * 0.33
+            half = 0.80 * 0.72 * math.sqrt(max(0.05, 1 - (x / 1.2) ** 2))
+            bpy.ops.mesh.primitive_cube_add(location=(x, 0, high * 1.27), scale=(0.040, half, 0.030), rotation=(0, 0, 0.35))
+            bpy.context.object.data.materials.append(coal)
     at = outline(2.75, 0.60)
     for mat, major, z in ((bone, 0.165, high * 1.30),):
         bpy.ops.mesh.primitive_torus_add(location=(at.x, at.y, z), major_radius=major, minor_radius=0.055, major_segments=40)
@@ -228,7 +236,7 @@ def tallow():
         lump.data.materials.append(mat)
 
 
-VIEWS = {"raw_meat": (steak, 1.5, 28), "leather": (hide, 0.55, 32), "animal_fat": (tallow, 0.55, 0)}
+VIEWS = {"raw_meat": (steak, 1.5, 28), "roast_meat": (lambda: steak(True), 1.5, 28), "leather": (hide, 0.55, 32), "animal_fat": (tallow, 0.55, 0)}
 for name, (make, height, turn) in VIEWS.items():
     reset()
     make()

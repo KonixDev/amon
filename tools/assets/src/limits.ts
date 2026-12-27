@@ -86,6 +86,8 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   'models/weapons/can.glb': food,
   'models/weapons/hot_can.glb': food,
   'models/weapons/berries.glb': food,
+  'models/weapons/raw_meat.glb': food,
+  'models/weapons/roast_meat.glb': food,
   'models/weapons/potato.glb': food,
   'models/weapons/roast_potato.glb': food,
   'models/weapons/canteen.glb': food,

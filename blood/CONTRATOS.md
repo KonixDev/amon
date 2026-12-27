@@ -98,7 +98,7 @@ Todo esto existe solo en Blood; los números son de `protocol/enums.blood`.
 
 ## Animales
 - **Protocolo 5.** `EntityKind.ANIMAL` = 5: viaja en la lista de `Snapshot` como un jugador, con `item` = `AnimalAct` (0 a 7) y `pitch` = pendiente (positivo, la cabeza más arriba); el tipo (`AnimalKind`, 1 a 7) va en el `item` de su `EntityEnter`, sin nombre. Los 250 lugares de la lista son primero de los jugadores y después de los animales más cercanos. Servidor → cliente: 103 `AnimalCall` (número u32, `AnimalCall` u8, lugar): el aullido llega a 450 m, el rugido a 200 y lo demás a 60 u 80. `HitKind.ANIMAL` = 6 (5 queda para los guardias).
-- **Objetos:** 72 `RAW_MEAT`, 73 `LEATHER`, 74 `ANIMAL_FAT`. Se juntan golpeando el cuerpo con hacha o machete; dura 5 minutos.
+- **Objetos:** 72 `RAW_MEAT`, 73 `LEATHER`, 74 `ANIMAL_FAT`, 75 `ROAST_MEAT` (la 72 en la fogata). Se juntan golpeando el cuerpo con hacha o machete; dura 5 minutos.
 - **Números:** los de los animales arrancan en `0x6000_0000` (`fauna.FIRST_ID`). No se guardan en la partida: la población sale sola, por zonas de 256 m.
 - **Quién decide:** la conducta es toda de `amon.fauna`, que recibe `Surroundings` (personas vivas, ruidos, fuegos, hora y viento) y contesta con `Event`. `server/game/life/animals.blood` resuelve daño, sonidos y avisos. Todo lo que hace ruido llama a `make_noise`; el bioma entra solo por `Land.biome`.
 - **Frente** −Z; velocidades naturales de cada ciclo en `entities/animals.blood`. Para probar: `animal <tipo> [cantidad] [jugador]` en la consola o el chat de administrador, y `blood/ui/demo/animales.ts`.
