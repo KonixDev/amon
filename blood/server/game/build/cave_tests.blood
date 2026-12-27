@@ -2,9 +2,9 @@
 namespace amon.server
 
 /// El laboratorio con una cueva tallada en una ladera, y un jugador en el fondo.
-priv struct Pit { l: Lab, c: amon.caves.Cave, x: f64, y: f64, z: f64, top: f64 }
+priv struct CaveLab { l: Lab, c: amon.caves.Cave, x: f64, y: f64, z: f64, top: f64 }
 
-priv fn pit() -> Pit {
+priv fn pit() -> CaveLab {
     let l = lab_new(true, false)
     let sites = amon.caves.trial_sites(l.g.terrain.world, amon.caves.LARGE, 1)
     assert sites.len() == 1
@@ -19,7 +19,7 @@ priv fn pit() -> Pit {
     let y = if l.g.terrain.caves.at(deep.x, deep.z) is .Some(gap) { gap.floor } else { 0.0 }
     assert y < top - 5.0
     pit_move(mut l, deep.x, y, deep.z)
-    Pit { l, c, x: deep.x, y, z: deep.z, top }
+    CaveLab { l, c, x: deep.x, y, z: deep.z, top }
 }
 
 priv fn pit_move(mut l: Lab, x: f64, y: f64, z: f64) {
@@ -158,4 +158,243 @@ test "cuevas: adentro no llueve, y del lago se toma" {
         }
     }
     assert shores > 5
+}
+
+/// `seconds` de animales, sin nada más del servidor. Devuelve qué está mal con algún lobo de la cueva: vacío si nada.
+priv fn pit_nights(mut p: CaveLab, seconds: u64) -> str {
+    for n in 0..seconds * 30 {
+        p.l.g.time += TICK_SEC * 1000.0
+        p.l.g.world_ms += TICK_SEC * 1000.0
+        step_animals(mut p.l.g, 0.0, n % 30 == 0)
+        for i in 0..p.l.g.fauna.len() {
+            let a = p.l.g.fauna.view(i)
+            if !a.den { continue }
+            if amon.sim.cave_depth(mut p.l.g.terrain, a.x, a.y + 0.7, a.z) != 2 { return "lobo afuera de la roca, a los ${n / 30} s" }
+            let floor = amon.sim.floor_at(mut p.l.g.terrain, a.x, a.y + 0.5, a.z) ?? a.y
+            if !a.in_water && (floor - a.y).abs() > 0.4 { return "lobo a ${a.y - floor} m del piso, a los ${n / 30} s" }
+        }
+    }
+    ""
+}
+priv fn pit_wolves(p: CaveLab) -> u64 {
+    let count: u64 = 0
+    for i in 0..p.l.g.fauna.len() { if p.l.g.fauna.view(i).den && !p.l.g.fauna.view(i).dead { count += 1 } }
+    count
+}
+/// Alguno está despierto a algo.
+priv fn pit_alert(p: CaveLab) -> bool {
+    for i in 0..p.l.g.fauna.len() { if p.l.g.fauna.view(i).den && p.l.g.fauna.view(i).aware { return true } }
+    false
+}
+priv fn pit_kill(mut p: CaveLab, count: u64) {
+    let events: Vec<amon.fauna.Event> = []
+    let ids: Vec<u32> = []
+    for i in 0..p.l.g.fauna.len() { if p.l.g.fauna.view(i).den && !p.l.g.fauna.view(i).dead && ids.len() < count { ids.push(p.l.g.fauna.view(i).id) } }
+    for id in ids { let _ = p.l.g.fauna.hurt(id, 5000.0, 0, p.x, p.z, mut events) }
+}
+priv fn pit_top(mut p: CaveLab, x: f64, z: f64) { pit_move(mut p.l, x, lab_ground(mut p.l, x, z), z) }
+
+test "cuevas: en el fondo de la grande vive una manada, y no siente lo que pasa en la loma de arriba" {
+    let p = pit()
+    p.l.g.fauna.most = 0
+    pit_top(mut p, p.x + 100.0, p.z)
+    assert pit_nights(mut p, 3) == ""
+    let wolves = pit_wolves(p)
+    assert wolves >= 3
+    // Justo encima, un minuto, a los tiros.
+    pit_top(mut p, p.x, p.z)
+    for _ in 0..60 {
+        make_noise(mut p.l.g, p.x, p.top, p.z, NOISE_GUNSHOT, 1)
+        assert pit_nights(mut p, 1) == ""
+        assert !pit_alert(p)
+    }
+    assert pit_wolves(p) == wolves && lab_player(p.l, 1).hp == 100
+    // Un tiro adentro sí lo oyen.
+    make_noise(mut p.l.g, p.x, p.y, p.z, NOISE_GUNSHOT, 0)
+    assert pit_nights(mut p, 1) == ""
+    assert pit_alert(p)
+}
+
+test "cuevas: el que entra al fondo sin antorcha pelea con la manada; lo que se mata tarda en volver" {
+    let p = pit()
+    p.l.g.fauna.most = 0
+    pit_top(mut p, p.x + 100.0, p.z)
+    let _ = pit_nights(mut p, 2)
+    let wolves = pit_wolves(p)
+    pit_move(mut p.l, p.x, p.y, p.z)
+    for _ in 0..40 { if lab_player(p.l, 1).hp == 100 { assert pit_nights(mut p, 1) == "" } }
+    assert lab_player(p.l, 1).hp < 100
+    // Mata a dos, muere y no queda nadie: ni se van ni vuelven enteros.
+    pit_kill(mut p, 2)
+    let i = p.l.g.players.at(1) ?? { assert false; 0 }
+    p.l.g.players.rows[i].dead = true
+    assert pit_nights(mut p, 60) == ""
+    assert pit_wolves(p) == wolves - 2
+    // A los veinte minutos se completa, pero no con alguien adentro.
+    p.l.g.players.rows[i].dead = false
+    p.l.g.players.rows[i].fire.item = amon.protocol.ItemId.TORCH
+    p.l.g.world_ms += PACK_REST_MS
+    assert pit_nights(mut p, 3) == ""
+    assert pit_wolves(p) == wolves - 2
+    pit_top(mut p, p.x + 100.0, p.z)
+    assert pit_nights(mut p, 3) == ""
+    assert pit_wolves(p) == wolves
+    // Los repuestos no heredan el miedo: muerden igual.
+    p.l.g.players.rows[i].fire.item = amon.protocol.ItemId.NONE
+    lab_set_life(mut p.l, 1, 100, false)
+    pit_move(mut p.l, p.x, p.y, p.z)
+    for _ in 0..40 { if lab_player(p.l, 1).hp == 100 { assert pit_nights(mut p, 1) == "" } }
+    assert lab_player(p.l, 1).hp < 100
+    lab_set_life(mut p.l, 1, 100, false)
+    pit_top(mut p, p.x + 100.0, p.z)
+    // Todos.
+    pit_kill(mut p, 9)
+    assert pit_nights(mut p, 30) == ""
+    assert pit_wolves(p) == 0
+    p.l.g.world_ms += PACK_REST_MS
+    assert pit_nights(mut p, 3) == ""
+    assert pit_wolves(p) == wolves
+}
+
+test "cuevas: la manada ataca también de día, y no sale atrás del que se va caminando por la boca" {
+    let p = pit()
+    p.l.g.fauna.most = 0
+    pit_top(mut p, p.x + 100.0, p.z)
+    assert pit_nights(mut p, 2) == ""
+    let wolves = pit_wolves(p)
+    pit_move(mut p.l, p.x, p.y, p.z)
+    let waited: u64 = 0
+    while waited < 60 && lab_player(p.l, 1).hp == 100 {
+        for n in 0u64..30 {
+            p.l.g.time += TICK_SEC * 1000.0
+            step_animals(mut p.l.g, 0.5, n == 0)
+        }
+        waited += 1
+    }
+    assert waited < 30
+    // Cada galería hasta cada boca, despacio, para que lo sigan; y un minuto parado en la boca.
+    for t in p.c.trails {
+        if t.from != amon.caves.OUTSIDE { continue }
+        let k = t.points.len() / 2
+        while k > 0 {
+            k -= 1
+            let x = t.points[k * 2]
+            let z = t.points[k * 2 + 1]
+            lab_set_life(mut p.l, 1, 100, false)
+            let y = if p.l.g.terrain.caves.at(x, z) is .Some(gap) { gap.floor } else { lab_ground(mut p.l, x, z) }
+            pit_move(mut p.l, x, y, z)
+            assert pit_nights(mut p, 1) == ""
+        }
+        lab_set_life(mut p.l, 1, 100, false)
+        assert pit_nights(mut p, 60) == ""
+    }
+    assert pit_wolves(p) == wolves
+}
+
+test "cuevas: la manada de abajo no le saca lugar a los animales de arriba" {
+    let p = pit()
+    pit_top(mut p, p.x + 100.0, p.z)
+    let above: u64 = 0
+    for _ in 0..40 {
+        assert pit_nights(mut p, 3) == ""
+        above = p.l.g.fauna.len() - pit_wolves(p)
+        if above >= 15 { break }
+    }
+    assert above >= 15 && pit_wolves(p) >= 3
+}
+
+test "cuevas: con la antorcha en la mano la manada ronda sin morder ni quedarse trabada; al guardarla, muerde" {
+    let p = pit()
+    p.l.g.fauna.most = 0
+    pit_top(mut p, p.x + 100.0, p.z)
+    assert pit_nights(mut p, 3) == ""
+    let i = p.l.g.players.at(1) ?? { assert false; 0 }
+    p.l.g.players.rows[i].fire.item = amon.protocol.ItemId.TORCH
+    for spot in 0u64..5 {
+        let (sin, cos) = spot.to_f64().sin_cos()
+        let (x, z) = (p.x + sin * 4.0, p.z + cos * 4.0)
+        pit_move(mut p.l, x, if p.l.g.terrain.caves.at(x, z) is .Some(gap) { gap.floor } else { p.y }, z)
+        // Metros que hace cada uno en cuarenta segundos.
+        let made: [f64; 8] = [0.0; 8]
+        let count = p.l.g.fauna.len()
+        for _ in 0..40 {
+            let from: Vec<(f64, f64)> = []
+            for k in 0..count { from.push((p.l.g.fauna.view(k).x, p.l.g.fauna.view(k).z)) }
+            assert pit_nights(mut p, 1) == ""
+            for k in 0..count { made[k] += (p.l.g.fauna.view(k).x - from[k].0).hypot(p.l.g.fauna.view(k).z - from[k].1) }
+        }
+        for k in 0..count { assert made[k] > 8.0 }
+    }
+    assert lab_player(p.l, 1).hp == 100
+    p.l.g.players.rows[i].fire.item = amon.protocol.ItemId.NONE
+    for _ in 0..30 { if lab_player(p.l, 1).hp == 100 { assert pit_nights(mut p, 1) == "" } }
+    assert lab_player(p.l, 1).hp < 100
+}
+
+test "cuevas: de dos, la manada elige al que guardó la antorcha" {
+    let p = pit()
+    p.l.g.fauna.most = 0
+    lab_join(mut p.l, 2, "Beto", 0.0, 0.0)
+    let beto = p.l.g.players.at(2) ?? { assert false; 0 }
+    p.l.g.players.rows[beto].state = amon.sim.PlayerState { x: p.x + 100.0, y: lab_ground(mut p.l, p.x + 100.0, p.z), z: p.z, grounded: true }
+    pit_top(mut p, p.x + 100.0, p.z)
+    assert pit_nights(mut p, 3) == ""
+    let ana = p.l.g.players.at(1) ?? { assert false; 0 }
+    for i in [ana, beto] { p.l.g.players.rows[i].fire.item = amon.protocol.ItemId.TORCH }
+    pit_move(mut p.l, p.x, p.y, p.z)
+    p.l.g.players.rows[beto].state = amon.sim.PlayerState { x: p.x + 1.0, y: p.y, z: p.z + 1.0, grounded: true }
+    assert pit_nights(mut p, 30) == ""
+    assert lab_player(p.l, 1).hp == 100 && lab_player(p.l, 2).hp == 100
+    // Los dos se separan un poco: el de la antorcha ya no cuida al otro.
+    p.l.g.players.rows[beto].state = amon.sim.PlayerState { x: p.x + 5.0, y: p.y, z: p.z, grounded: true }
+    p.l.g.players.rows[ana].fire.item = amon.protocol.ItemId.NONE
+    for _ in 0..30 { if lab_player(p.l, 1).hp == 100 { assert pit_nights(mut p, 1) == "" } }
+    assert lab_player(p.l, 1).hp < 100 && lab_player(p.l, 2).hp == 100
+}
+
+test "cuevas: una fogata en la loma no cuida al que está abajo, y una de adentro sí" {
+    for inside in [false, true] {
+        let p = pit()
+        p.l.g.fauna.most = 0
+        pit_top(mut p, p.x + 100.0, p.z)
+        assert pit_nights(mut p, 3) == ""
+        let id = p.l.g.new_id()
+        let y = if inside { p.y } else { p.top }
+        let fire = amon.protocol.BuildPiece { id, piece: amon.protocol.PieceKind.CAMPFIRE, tier: 0, pos: amon.protocol.Vec3 { x: p.x + 1.5, y, z: p.z }, yaw: 0.0, hp: 100, owner: 0 }
+        p.l.g.add_piece(SavedPiece { piece: fire, placed_at: p.l.g.world_ms, items: .None, extra: PieceExtra {} })
+        let _ = p.l.g.lit.insert(id)
+        pit_move(mut p.l, p.x, p.y, p.z)
+        for _ in 0..40 { if lab_player(p.l, 1).hp == 100 { assert pit_nights(mut p, 1) == "" } }
+        assert (lab_player(p.l, 1).hp == 100) == inside
+    }
+}
+
+test "cuevas: una partida con otro plano muda sus cajas y saca las que sobran" {
+    let p = pit()
+    place_site_pieces(mut p.l.g)
+    let count: u64 = 0
+    let moved: u32 = 0
+    for row in p.l.g.pieces.rows.clone() {
+        if !is_cave_spot(row.extra.spot) { continue }
+        count += 1
+        if moved != 0 { continue }
+        moved = row.piece.id
+        let old = row.clone()
+        old.piece.pos.x += 7.0
+        let _ = p.l.g.drop_piece(moved)
+        p.l.g.add_piece(move old)
+    }
+    let id = p.l.g.new_id()
+    let odd = amon.protocol.BuildPiece { id, piece: amon.protocol.PieceKind.SCRAP_CRATE, tier: 0, pos: amon.protocol.Vec3 { x: p.x, y: p.y, z: p.z }, yaw: 0.0, hp: 100, owner: 0 }
+    p.l.g.add_piece(SavedPiece { piece: odd, placed_at: 0.0, items: .Some([]), extra: PieceExtra { spot: .Some(CAVE_SPOTS + 15) } })
+    place_site_pieces(mut p.l.g)
+    let after: u64 = 0
+    for row in p.l.g.pieces.rows {
+        if !is_cave_spot(row.extra.spot) { continue }
+        after += 1
+        let at = row.piece.pos
+        assert p.l.g.terrain.is_buried(at.x, at.y, at.z)
+        if p.l.g.terrain.caves.at(at.x, at.z) is .Some(gap) { assert (gap.floor - at.y).abs() < 0.01 }
+    }
+    assert after == count && p.l.g.pieces.at(moved).is_some() && p.l.g.pieces.at(id).is_none()
 }

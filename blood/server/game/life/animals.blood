@@ -47,8 +47,13 @@ impl amon.fauna.Land for Terrain {
 }
 
 /// Un ruido de este paso, para quien tenga oídos. `by` 0 = nadie en particular.
-pub fn make_noise(mut g: Core, x: f64, z: f64, radius: f64, by: u32) {
-    if g.around.noises.len() < MAX_NOISES { g.around.noises.push(amon.fauna.Noise { x, z, radius, by }) }
+pub fn make_noise(mut g: Core, x: f64, y: f64, z: f64, radius: f64, by: u32) {
+    if g.around.noises.len() >= MAX_NOISES { return }
+    // El de quien lo hace, si está ahí: el punto de un golpe puede caer adentro de la roca.
+    let at = (x, y, z)
+    if g.players.at(by) is .Some(i) && within(g.players.rows[i].state.x, g.players.rows[i].state.z, x, z, 6.0) { at = (g.players.rows[i].state.x, g.players.rows[i].state.y, g.players.rows[i].state.z) }
+    let depth = amon.sim.cave_depth(mut g.terrain, at.0, at.1 + 0.3, at.2)
+    g.around.noises.push(amon.fauna.Noise { x, z, radius, by, depth })
 }
 
 /// El viento cambia despacio, igual para todos.
@@ -58,18 +63,20 @@ priv fn blow(mut around: amon.fauna.Surroundings, world_ms: f64) {
     around.wind = 0.45 + 0.35 * (minutes * 0.31).sin()
 }
 
-priv fn has_flame(flames: Vec<amon.fauna.Flame>, x: f64, z: f64) -> bool {
-    for f in flames { if within(f.x, f.z, x, z, FLAME_APART) { return true } }
+priv fn has_flame(flames: Vec<amon.fauna.Flame>, x: f64, z: f64, depth: u8) -> bool {
+    for f in flames { if f.depth == depth && within(f.x, f.z, x, z, FLAME_APART) { return true } }
     false
 }
 
 priv fn look_around(mut g: Core, day_time: f64) {
     g.around.people.clear()
-    for p in g.players.rows {
+    for i in 0..g.players.rows.len() {
+        let p: view Player = g.players.rows[i]
         if p.dead { continue }
+        let depth = amon.sim.cave_depth(mut g.terrain, p.state.x, p.state.y + 0.3, p.state.z)
         g.around.people.push(amon.fauna.Person {
             id: p.id, x: p.state.x, y: p.state.y, z: p.state.z, vx: p.state.vx, vz: p.state.vz, crouching: p.state.crouching,
-            torch: p.fire.item == amon.protocol.ItemId.TORCH, yaw: .Some(p.yaw),
+            torch: p.fire.item == amon.protocol.ItemId.TORCH, yaw: .Some(p.yaw), depth,
         })
     }
     g.around.day_time = day_time
@@ -82,10 +89,11 @@ priv fn look_around(mut g: Core, day_time: f64) {
         let .Some(i) = g.pieces.at(id) else { continue }
         let p = g.pieces.rows[i].piece
         if p.piece != amon.protocol.PieceKind.CAMPFIRE && p.piece != amon.protocol.PieceKind.FURNACE { continue }
-        if has_flame(g.around.flames, p.pos.x, p.pos.z) { continue }
+        let depth = amon.sim.cave_depth(mut g.terrain, p.pos.x, p.pos.y + 0.3, p.pos.z)
+        if has_flame(g.around.flames, p.pos.x, p.pos.z, depth) { continue }
         for who in g.around.people {
             if !within(who.x, who.z, p.pos.x, p.pos.z, FLAME_RANGE) { continue }
-            g.around.flames.push(amon.fauna.Flame { x: p.pos.x, y: p.pos.y, z: p.pos.z })
+            g.around.flames.push(amon.fauna.Flame { x: p.pos.x, y: p.pos.y, z: p.pos.z, depth })
             break
         }
     }
@@ -101,6 +109,7 @@ pub fn step_animals(mut g: Core, day_time: f64, second: bool) {
     if second { g.fauna.populate(g.around, mut g.terrain, mut g.scratch, mut events) }
     g.around.noises.clear()
     settle_animals(mut g, mut events)
+    if second { keep_packs(mut g) }
     for i in 0..g.fauna.len() {
         let a = g.fauna.view(i)
         if a.vx != 0.0 || a.vz != 0.0 { g.entity_grid.place(a.id, a.x, a.z) }

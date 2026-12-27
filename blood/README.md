@@ -80,6 +80,12 @@ bun blood/scripts/cuevas.ts /tmp/amon-cuevas --semilla 7 --cuantas 2
 
 `caves/walk_tests.blood` las recorre enteras con la física del juego: de afuera a cada sala, de vuelta, por las dos bocas y minutos a los golpes, en cinco semillas.
 
+Dos navegadores contra un servidor Blood: la recorren entera (cuatro minutos) o, con `manada`, van derecho a los lobos (uno):
+
+```sh
+AMON_SERVIDOR=/tmp/amon-server AMON_CLIENT=blood/dist/client bun blood/caves/pruebas/dos.ts /tmp/amon-dos 7 manada
+```
+
 ## La supervivencia en Chrome
 
 ```sh

@@ -118,7 +118,10 @@ Todo esto existe solo en Blood; los números son de `protocol/enums.blood`.
 - **Vetas y piedras:** se agregan al final de los objetos de su sector (`CaveMap.edit_sector`), que también entierra lo que flotaría sobre la boca: nadie se saca, así no se corre ningún número. Todo el que genere un sector pasa por ahí.
 - **Construir:** nada a menos de 16 m de una boca (5 m para lo que se apoya), ni en la franja de 26 m que llega a ella, más angosta (`CaveMap.mouth_distance`). Adentro, solo fogón, farol y bolsa de dormir, sobre el piso y sin apilar. Ni desde adentro se construye arriba ni al revés.
 - **Cuerpo:** con roca arriba abriga como un techo y no moja la lluvia; el agua de la cueva se toma (`water_at`).
-- **Cajas:** lugares `0x10000 + sitio · 16 + n`.
+- **Número:** el de una cueva es su puesto en `amon.caves.sites_of(w)` (los reservados 7 y 6, sin contar otros). Es parte de la semilla de su plano.
+- **Cajas:** lugares `0x10000 + número · 16 + n`. Si el plano cambia de una versión a otra, las cajas guardadas se mudan.
+- **Manada:** hasta cinco lobos en el fondo de cada grande (`server/game/life/packs.blood`). Están siempre, no cuentan entre lo silvestre, no pisan afuera de la roca (`Herd.lair`, `Animal.den`) y las bajas vuelven 20 minutos después de la última, con nadie adentro. Con antorcha rondan; al que la guarda, lo muerden.
+- **Animales:** olfato, oído y miedo al fuego no cruzan la roca: `Person.depth` y `Noise.depth` son `amon.sim.cave_depth`.
 - **Luz:** `CAVE_LOOKUP` en `gfx/shader.blood`. Todo material con luz pregunta cuánta luz del día llega a cada punto; una luz puntual no cruza la roca. La antorcha propia entra primero en la lista de luces, que tiene tope.
 
 ## Supervivencia

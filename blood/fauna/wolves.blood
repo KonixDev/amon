@@ -4,6 +4,8 @@ namespace amon.fauna
 /// A cuánto lo siguen, de noche y de día, y a cuánto lo rodean.
 priv const TAIL_NIGHT: f64 = 29.0
 priv const TAIL_DAY: f64 = 37.0
+/// En una cueva no hay lugar para seguirlo de lejos.
+priv const TAIL_LAIR: f64 = 11.0
 priv const RING: f64 = 8.5
 priv const RING_TORCH: f64 = 10.5
 priv const RING_OPEN: f64 = 15.0
@@ -27,7 +29,7 @@ priv fn gaze_of(p: Person) -> Option<f64> {
 /// Fuego que cuida a alguien: su antorcha o uno prendido al lado.
 priv fn guarded(p: Person, flames: Vec<Flame>) -> bool {
     if p.torch { return true }
-    for f in flames { if flat(f.x, f.z, p.x, p.z) < FIRE_FEAR { return true } }
+    for f in flames { if !apart(f.depth, p.depth) && flat(f.x, f.z, p.x, p.z) < FIRE_FEAR { return true } }
     false
 }
 
@@ -69,17 +71,18 @@ priv fn plan_pack<W: amon.sim.CollisionWorld>(mut f: Fauna, n: u64, m: Moment, a
             return
         }
     }
-    let night = m.night > 0.5
+    let lair = f.herds[n].lair
+    let night = m.night > 0.5 || lair
     match plan {
         .Roam => {
-            if spotter is .Some(i) && (now > f.herds[n].shy_until || nearest < 12.0) && person_at(around.people, f.all[i].focus).is_some() {
+            if spotter is .Some(i) && (now > f.herds[n].shy_until || nearest < 12.0) && person_at(around.people, f.all[i].focus) is .Some(k) && (!lair || around.people[k].depth == 2) {
                 f.herds[n].target = f.all[i].focus
                 f.herds[n].tx = f.all[i].last_x
                 f.herds[n].tz = f.all[i].last_z
                 f.herds[n].known_at = now
                 f.herds[n].prey = 0
                 f.herds[n].spin = f.dice.sign()
-                set_plan(mut f.herds[n], .Track, now, if night { f.dice.range(9.0, 17.0) } else { f.dice.range(20.0, 36.0) })
+                set_plan(mut f.herds[n], .Track, now, if lair { f.dice.range(2.0, 5.0) } else if night { f.dice.range(9.0, 17.0) } else { f.dice.range(20.0, 36.0) })
                 // Encontraron un rastro: aúllan y se juntan, salvo que ya lo tengan encima.
                 if nearest > 30.0 { start_howl(mut f, id, now, i) }
                 return
@@ -88,7 +91,7 @@ priv fn plan_pack<W: amon.sim.CollisionWorld>(mut f: Fauna, n: u64, m: Moment, a
         }
         .Track => {
             let .Some(k) = person_at(around.people, f.herds[n].target) else { lose(mut f, n, now, 25.0); return }
-            if now - f.herds[n].known_at > 14.0 { lose(mut f, n, now, 6.0); return }
+            if now - f.herds[n].known_at > 14.0 || (lair && around.people[k].depth != 2) { lose(mut f, n, now, 6.0); return }
             if struck { set_plan(mut f.herds[n], .Surround, now, 110.0); return }
             if now < f.herds[n].until { return }
             // Todavía no lo alcanzaron: primero se le acercan.
@@ -102,36 +105,67 @@ priv fn plan_pack<W: amon.sim.CollisionWorld>(mut f: Fauna, n: u64, m: Moment, a
         }
         .Surround => {
             let .Some(k) = person_at(around.people, f.herds[n].target) else { lose(mut f, n, now, 30.0); return }
-            if now - f.herds[n].known_at > 10.0 { lose(mut f, n, now, 5.0); return }
-            if now >= f.herds[n].until { leave(mut f, n, now, 16.0, 60.0); return }
+            if now - f.herds[n].known_at > 10.0 || (lair && around.people[k].depth != 2) { lose(mut f, n, now, 5.0); return }
+            // De su guarida no se van: rodean hasta que se apague la antorcha.
+            if now >= f.herds[n].until && !lair { leave(mut f, n, now, 16.0, 60.0); return }
             let p = around.people[k]
             if banged {
                 f.herds[n].open_until = now + f.dice.range(2.5, 4.0)
                 f.herds[n].attack_at = most(f.herds[n].attack_at, f.herds[n].open_until)
             }
             let fire = guarded(p, around.flames)
+            // Les tiran desde una cornisa a la que no suben: se cubren.
+            if lair && struck && is_above(f, n, p) { leave(mut f, n, now, 8.0, 2.0); return }
+            if lair && fire && in_the_dark(f, n, around) is .Some(j) {
+                f.herds[n].target = around.people[j].id
+                f.herds[n].tx = around.people[j].x
+                f.herds[n].tz = around.people[j].z
+                f.herds[n].known_at = now
+                f.herds[n].barred_at = 0.0
+                f.herds[n].attack_at = now + f.dice.range(2.0, 4.0)
+                return
+            }
             let barred = fire || out_of_reach(p, mut w, mut work)
             if !barred { f.herds[n].barred_at = 0.0 } else if f.herds[n].barred_at == 0.0 { f.herds[n].barred_at = now }
-            if barred && now - f.herds[n].barred_at > PATIENCE { leave(mut f, n, now, 16.0, 75.0); return }
+            if barred && !lair && now - f.herds[n].barred_at > PATIENCE { leave(mut f, n, now, 16.0, 75.0); return }
             deal_slots(mut f, n, now)
             send_one(mut f, n, now, p, barred, fire, mut out)
         }
         .Leave => {
             if now < f.herds[n].until { return }
-            f.herds[n].home_x = f.herds[n].x
-            f.herds[n].home_z = f.herds[n].z
+            move_home(mut f.herds[n])
             f.herds[n].target = 0
             set_plan(mut f.herds[n], .Roam, now, 0.0)
         }
     }
 }
 
+priv fn is_above(f: Fauna, n: u64, p: Person) -> bool {
+    for a in f.all { if a.herd == f.herds[n].id && !a.dead && p.y - a.y < 2.0 { return false } }
+    true
+}
+
+/// En la guarida, otro que esté cerca de alguno y sin fuego.
+priv fn in_the_dark(f: Fauna, n: u64, around: Surroundings) -> Option<u64> {
+    for j in 0..around.people.len() {
+        let p = around.people[j]
+        if p.depth != 2 || guarded(p, around.flames) { continue }
+        for a in f.all { if a.herd == f.herds[n].id && !a.dead && flat(a.x, a.z, p.x, p.z) < 12.0 && (a.y - p.y).abs() < 2.0 { return .Some(j) } }
+    }
+    .None
+}
+
 priv fn lose(mut f: Fauna, n: u64, now: f64, shy: f64) {
     f.herds[n].target = 0
     f.herds[n].shy_until = most(f.herds[n].shy_until, now + shy)
-    f.herds[n].home_x = f.herds[n].x
-    f.herds[n].home_z = f.herds[n].z
+    move_home(mut f.herds[n])
     set_plan(mut f.herds[n], .Roam, now, 0.0)
+}
+/// Se quedan donde terminaron, salvo los que tienen guarida.
+priv fn move_home(mut h: Herd) {
+    if h.lair { return }
+    h.home_x = h.x
+    h.home_z = h.z
 }
 priv fn leave(mut f: Fauna, n: u64, now: f64, seconds: f64, shy: f64) {
     set_plan(mut f.herds[n], .Leave, now, seconds)
@@ -141,7 +175,7 @@ priv fn leave(mut f: Fauna, n: u64, now: f64, seconds: f64, shy: f64) {
 /// Andan por su zona, aúllan de noche y a veces corren a un ciervo.
 priv fn roam(mut f: Fauna, n: u64, m: Moment) {
     let now = m.now
-    if now > f.herds[n].move_at {
+    if now > f.herds[n].move_at && !f.herds[n].lair {
         f.herds[n].move_at = now + f.dice.range(25.0, 50.0)
         let angle = f.dice.range(0.0, TAU)
         let r = f.dice.range(15.0, 45.0)
@@ -248,7 +282,7 @@ priv fn send_one(mut f: Fauna, n: u64, now: f64, p: Person, barred: bool, fire: 
 
 /// Un lugar para seguirlo: detrás de su mirada y, si hay, con algo que lo tape.
 priv fn hide<W: amon.sim.CollisionWorld>(mut a: Animal, h: Herd, mut dice: Dice, p: Person, m: Moment, mut w: W, mut work: Work, mut k: amon.sim.Scratch) {
-    let tail = if m.night > 0.5 { TAIL_NIGHT } else { TAIL_DAY }
+    let tail = if h.lair { TAIL_LAIR } else if m.night > 0.5 { TAIL_NIGHT } else { TAIL_DAY }
     let now_at = std.f64.atan2(a.z - h.tz, a.x - h.tx)
     let gaze = gaze_of(p)
     let best = -1000.0
@@ -260,11 +294,11 @@ priv fn hide<W: amon.sim.CollisionWorld>(mut a: Animal, h: Herd, mut dice: Dice,
             let (sin, cos) = yaw.sin_cos()
             angle = std.f64.atan2(cos, sin) + dice.range(-1.25, 1.25)
         }
-        let r = tail + dice.range(-4.0, 9.0)
+        let r = tail + (if h.lair { dice.range(-3.0, 3.0) } else { dice.range(-4.0, 9.0) })
         let px = h.tx + angle.cos() * r
         let pz = h.tz + angle.sin() * r
-        let .Some(ground) = w.ground(px, pz) else { continue }
-        if w.water(px, pz) is .Some(level) && level - ground > 0.4 { continue }
+        let .Some(ground) = tread(mut w, px, a.y, pz, a.den) else { continue }
+        if wet_at(mut w, px, a.y, pz) is .Some(level) && level - ground > 0.4 { continue }
         let score = -0.55 * wrap(angle - now_at).abs() - 0.02 * flat(a.x, a.z, px, pz)
         if work.rays > 4 {
             work.rays -= 1
@@ -324,11 +358,12 @@ priv fn think_wolf<W: amon.sim.CollisionWorld>(mut a: Animal, h: Herd, mut dice:
     let d = flat(a.x, a.z, h.tx, h.tz)
     // A la llama no se le acerca nadie, esté haciendo lo que esté haciendo.
     for f in around.flames {
-        if flat(f.x, f.z, a.x, a.z) < FIRE_FEAR * 0.85 && a.mode != .Withdraw { withdraw(mut a, mut dice, now, f.x, f.z, 1.6) }
+        if !apart(f.depth, p.depth) && flat(f.x, f.z, a.x, a.z) < FIRE_FEAR * 0.85 && a.mode != .Withdraw { withdraw(mut a, mut dice, now, f.x, f.z, 1.6) }
     }
     if p.torch && flat(a.x, a.z, p.x, p.z) < TORCH_FEAR + (if a.speed > 4.0 { 2.6 } else { 0.6 }) && a.mode != .Withdraw && (a.sees || a.feint) {
         call(mut a, now, 2.5, amon.protocol.AnimalCall.GROWL, mut out)
         withdraw(mut a, mut dice, now, p.x, p.z, 1.8)
+        if a.den { prowl(mut a, mut dice, p, TORCH_FEAR + 1.5, st.run * 0.7, mut w) }
     }
     if a.mode == .Withdraw {
         a.act = amon.protocol.AnimalAct.NONE
@@ -358,6 +393,24 @@ priv fn think_wolf<W: amon.sim.CollisionWorld>(mut a: Animal, h: Herd, mut dice:
     // El círculo.
     if a.mode != .Ring { become(mut a, .Ring, now, 0.0) }
     let fire = guarded(p, around.flames)
+    if a.den {
+        // En una sala no entra un círculo: van y vienen por donde se puede.
+        if a.going && flat(a.x, a.z, a.goal_x, a.goal_z) < 1.0 {
+            stand(mut a)
+            a.until = now + dice.range(0.4, 1.8)
+        }
+        if !a.going {
+            stand_facing(mut a, h.tx, h.tz)
+            a.act = amon.protocol.AnimalAct.THREAT
+        }
+        if now >= a.until {
+            a.act = amon.protocol.AnimalAct.NONE
+            prowl(mut a, mut dice, p, if fire { TORCH_FEAR + 1.5 } else { 4.0 }, st.trot, mut w)
+            a.until = now + dice.range(2.0, 4.0)
+        }
+        if dice.chance(0.02) { call(mut a, now, 4.0, amon.protocol.AnimalCall.GROWL, mut out) }
+        return
+    }
     let radius = if now < h.open_until { RING_OPEN } else if fire && !p.torch { FIRE_FEAR + 3.5 } else if fire || h.barred_at > 0.0 { RING_TORCH } else { RING }
     let at = std.f64.atan2(a.z - h.tz, a.x - h.tx)
     let off = wrap(a.slot - at)
@@ -388,13 +441,45 @@ priv fn assault(mut a: Animal, mut dice: Dice, now: f64, p: Person, mut out: Vec
     }
     let known = if a.sees { (p.x, p.z) } else { (a.last_x, a.last_z) }
     a.act = amon.protocol.AnimalAct.NONE
-    if !a.feint && in_reach(a, p.x, p.z) {
+    if !a.feint && can_bite(a, p) {
         stand_facing(mut a, p.x, p.z)
         swing_at(mut a, now)
         if a.lands_at > 0.0 { out.push(.Call { animal: a.id, call: amon.protocol.AnimalCall.BITE }) }
         return
     }
     go(mut a, known.0, known.1, stats_of(a.kind).run)
+}
+
+/// Unos metros para algún lado al que se llega derecho; si puede, a `near` o más de esa persona, y sin perderla.
+priv fn prowl<W: amon.sim.CollisionWorld>(mut a: Animal, mut dice: Dice, p: Person, near: f64, pace: f64, mut w: W) {
+    let best = -1000.0
+    let x = a.x
+    let z = a.z
+    for _ in 0..12 {
+        let (sin, cos) = dice.range(0.0, TAU).sin_cos()
+        let far = dice.range(2.5, 9.0)
+        let free: f64 = 0.0
+        let level = a.y
+        while free < far {
+            let .Some(g) = tread(mut w, a.x + cos * (free + 0.7), level, a.z + sin * (free + 0.7), a.den) else { break }
+            if (g - level).abs() > MAX_CLIMB * 0.7 { break }
+            level = g
+            free += 0.7
+        }
+        // Que entre el cuerpo.
+        free -= 0.8
+        if free < 1.2 { continue }
+        let px = a.x + cos * free
+        let pz = a.z + sin * free
+        let d = flat(p.x, p.z, px, pz)
+        let score = dice.range(0.0, 1.0) - most(near - d, 0.0) * 0.6 - most(d - near - 6.0, 0.0) * 0.3
+        if score > best {
+            best = score
+            x = px
+            z = pz
+        }
+    }
+    if best > -1000.0 { go(mut a, x, z, pace) } else { stand(mut a) }
 }
 
 priv fn withdraw(mut a: Animal, mut dice: Dice, now: f64, x: f64, z: f64, seconds: f64) {

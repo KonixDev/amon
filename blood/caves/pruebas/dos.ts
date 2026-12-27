@@ -1,8 +1,9 @@
 /**
  * Dos navegadores recorren una cueva grande contra un servidor Blood: entran juntos, pasan por cada sala con antorcha, se ven,
- * pican una veta, abren una caja, prueban tapar la boca y salen por la otra. Deja capturas.
+ * pican una veta, abren una caja, prueban tapar la boca y salen por la otra. Deja capturas. Con `manada` van derecho al
+ * fondo, apagan las antorchas y esperan a los lobos: menos de un minuto.
  *
- *   AMON_SERVIDOR=<binario> AMON_CLIENT=<dist/client> bun blood/caves/pruebas/dos.ts <carpeta> [semilla]
+ *   AMON_SERVIDOR=<binario> AMON_CLIENT=<dist/client> bun blood/caves/pruebas/dos.ts <carpeta> [semilla] [manada]
  */
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -17,6 +18,7 @@ const { openFly, withClient } = await import('../../../tools/medir/src/correr.ts
 
 const folder = resolve(process.argv[2] ?? '/tmp/amon-cuevas-dos')
 const seed = Number(process.argv[3] ?? 7)
+const pack = process.argv[4] === 'manada'
 mkdirSync(folder, { recursive: true })
 
 interface Point { x: number; y: number; z: number }
@@ -24,6 +26,7 @@ interface Mouth extends Point { inX: number; inZ: number }
 interface Room extends Point { radius: number; role: number }
 interface Trail { from: number; to: number; drop: boolean; points: number[] }
 interface Den { kind: number; x: number; z: number; ready: boolean; mouths: Mouth[]; rooms: Room[]; trails: Trail[] }
+interface Beast extends Point { id: number; kind: number; dead: boolean }
 interface Prop extends Point { resourceId: number; kind: number }
 interface Handle {
   caves(): Den[]
@@ -118,6 +121,36 @@ await scenario('cuevas', [server], async () => {
   }
   await picture(beto, '0-afuera')
 
+  const entry = den.trails.find((t) => t.from === OUTSIDE)!
+  if (pack) {
+    const deep = den.rooms.findIndex((r) => r.role === DEEP)
+    const room = den.rooms[deep]!
+    const wolves = async (page: Page): Promise<Beast[]> => ((await stateOf(page)) as unknown as { animals: Beast[] }).animals.filter((b) => !b.dead && b.kind === 4 && Math.hypot(b.x - mouth.x, b.z - mouth.z) < 120)
+    const path = [...entry.points, ...way(entry.to, deep)]
+    await Promise.all([follow(ana, path), beto.waitForTimeout(1200).then(() => follow(beto, path.slice(0, -8)))])
+    const all = await wolves(beto)
+    console.log(all.map((b) => ({ y: b.y, away: Math.hypot(b.x - room.x, b.z - room.z) })), room)
+    check('en el fondo hay una manada', all.length >= 3, all)
+    // Ana guarda la antorcha: sin fuego, atacan. Beto alumbra de lejos.
+    await select(ana, 1)
+    let hurt = false
+    for (let i = 0; i < 40 && !hurt; i++) {
+      const p = await ask(beto, (h) => h.player())
+      const near = (await wolves(beto)).sort((a, b) => Math.hypot(a.x - p.x, a.z - p.z) - Math.hypot(b.x - p.x, b.z - p.z))[0]
+      if (near) await lookAt(beto, near.x, near.y + 0.6, near.z)
+      if (near && i % 5 === 0) await picture(beto, `5-manada-${i}`)
+      hurt = (await stateOf(ana)).hp < 100
+      await beto.waitForTimeout(700)
+    }
+    check('sin antorcha, atacan', hurt)
+    // El mapa las nombra.
+    await beto.keyboard.press('KeyG')
+    await beto.waitForTimeout(2500)
+    check('el mapa las nombra', (await beto.evaluate(() => document.body.innerText)).toLowerCase().includes('cueva'))
+    await picture(beto, '6-mapa')
+    return
+  }
+
   // Tapar la boca, no.
   const wood = countOf(await stateOf(ana), ItemId.Wood)
   await select(ana, 2)
@@ -131,7 +164,6 @@ await scenario('cuevas', [server], async () => {
   check('la boca no se puede tapar, y lo dice', countOf(await stateOf(ana), ItemId.Wood) === wood && said.includes('en el medio'), said.slice(0, 300))
   await select(ana, 0)
 
-  const entry = den.trails.find((t) => t.from === OUTSIDE)!
   for (const [page, name] of [[beto, 'Beto'], [ana, 'Ana']] as const) check(`${name} entra hasta la primera sala`, await follow(page, entry.points) < 2.5)
   let here = entry.to
   const near = async (room: Room, page: Page, name: string): Promise<void> => {
