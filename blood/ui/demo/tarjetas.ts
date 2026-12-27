@@ -95,11 +95,12 @@ async function between(change: () => void, names = people): Promise<void> {
   await enter(names)
 }
 
-/** Mira la pieza, espera a que la E la ofrezca y la usa como un jugador. */
+/** Mira la pieza, espera a que la E la ofrezca y la usa como un jugador. Una caja (`force`) se abre sola cuando cede. */
 async function useIt(page: Page, r: Row, tap: string, what: string): Promise<Seen> {
   await lookAt(page, r.x, r.y + (r.piece === Piece.pickup ? 0.05 : r.piece >= Piece.scrap && r.piece <= Piece.elite ? 0.4 : 0.15), r.z)
   const s = await eventually(`${what}: la E la ofrece`, () => seen(page), (v) => v.target?.id === r.id && v.target.tap === tap, 4000, (v) => v.target)
-  await call(page, 'interact')
+  if (tap === 'force') await call(page, 'useAction', r.id, 15)
+  else await call(page, 'interact')
   return s
 }
 const until = (page: Page, r: Row, bits: number, on: boolean, what: string, ms = 4000): Promise<Seen> =>
@@ -183,7 +184,7 @@ async function chain(): Promise<void> {
   await eventually('tiene la azul con 4 usos', () => seen(beto), (s) => usesOf(s, Item.blue) === 4)
   await goTo(beto, inside, 0.5)
   await until(beto, door, OPEN, false, 'la puerta se cierra sola con Beto adentro', 20_000)
-  await useIt(beto, find(Site.quarry, Piece.military), 'open', 'caja militar')
+  await useIt(beto, find(Site.quarry, Piece.military), 'force', 'caja militar')
   const loot = await eventually('la caja militar trae botín', () => seen(beto), (s) => (s.container?.slots.filter((c) => c.count > 0).length ?? 0) >= 4, 4000, (s) => s.container?.slots.filter((c) => c.count > 0))
   await Bun.sleep(300)
   await shot(beto, '9-caja-militar')
@@ -260,7 +261,7 @@ async function chain(): Promise<void> {
   await Bun.sleep(500)
   await shot(beto, '19-radar-adentro')
   await goTo(beto, before(elite, 1.3), 0.5)
-  await useIt(beto, elite, 'open', 'caja élite')
+  await useIt(beto, elite, 'force', 'caja élite')
   const best = await eventually('la caja élite trae un arma larga', () => seen(beto), (s) => s.container?.slots.some((c) => [24, 25, Item.rifle].includes(c.item)) ?? false, 4000, (s) => s.container?.slots.filter((c) => c.count > 0))
   await Bun.sleep(300)
   await shot(beto, '20-caja-elite')
@@ -350,7 +351,7 @@ async function reset(): Promise<void> {
   await server.start()
   await enter()
   const [ana, beto] = [pages['Ana']!, pages['Beto']!]
-  await useIt(beto, military, 'open', 'caja militar')
+  await useIt(beto, military, 'force', 'caja militar')
   const full = await eventually('hay botín', () => seen(beto), (s) => (s.container?.slots.filter((c) => c.count > 0).length ?? 0) >= 4)
   await call(beto, 'transfer', 1, 0, 0, 255, full.container!.slots[0]!.count)
   await eventually('saca la chatarra: desde acá corre el reloj', () => seen(beto), (s) => count(s, Item.scrap) >= 40)
@@ -395,7 +396,7 @@ async function reset(): Promise<void> {
   await server.stop('SIGTERM')
   const after = db((d) => d.query('SELECT items, state, extra FROM pieces WHERE id = ?').get(military.id) as Row)
   const shut = db((d) => d.query('SELECT state, extra FROM pieces WHERE id = ?').get(door.id) as Row)
-  check('la caja militar está llena de nuevo', JSON.parse(after.items).length >= 4, after.items)
+  check('la caja militar está llena de nuevo, y sellada', JSON.parse(after.items).length >= 4 && after.state === 0, after)
   check('puerta cerrada y reloj en cero', shut.state === 0 && !('lootAt' in JSON.parse(shut.extra)), shut)
 }
 

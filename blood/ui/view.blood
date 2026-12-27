@@ -75,6 +75,8 @@ pub const Act.ITEM: u32 = 51
 pub const Act.MAP_LAYER: u32 = 52
 /// 1 = abrir, 0 = cerrar.
 pub const Act.CREDITS: u32 = 53
+/// Todo lo del contenedor abierto.
+pub const Act.TAKE_ALL: u32 = 54
 
 pub fn act(what: u32, which: u32) -> u32 { what << 16 | which }
 
@@ -134,6 +136,7 @@ pub struct ViewState {
     /// La casilla de la que se muestra la ficha.
     pub looked: Option<Spot> = .None
     pub bag_filter: u32 = 0
+    pub pulses: Pulses = Pulses {}
     /// Armario sobre el que se pregunta si borrar a los demás.
     pub confirming: Option<u32> = .None
     // Código, martillo y chat
@@ -264,6 +267,7 @@ priv fn Ui.sync(mut u: Ui, s: UiState, now: f64) {
         u.view.chat = ""
         u.commands.push(.ClosePanel)
     }
+    u.view.pulses.look(s, now)
     u.note_death(s)
     if s.death.is_none() { u.view.died_at = .None } else if u.view.died_at.is_none() { u.view.died_at = .Some(s.at) }
 }
@@ -337,7 +341,7 @@ priv fn port_number(text: str) -> u32 {
 
 /// `true` = la tecla era de la interfaz y el juego no la tiene que ver. `code` = `KeyboardEvent.code`.
 pub fn Ui.key(mut u: Ui, s: UiState, code: str, repeat: bool) -> bool {
-    if u.menu_key(s, code, repeat) || u.hands_key(s, code, repeat) || u.page_key(s, code, repeat) { return true }
+    if u.menu_key(s, code, repeat) || u.hands_key(s, code, repeat) || u.box_key(s, code, repeat) || u.page_key(s, code, repeat) { return true }
     if s.panel == .Team && code == u.view.options.keys[Key.TEAM.to_u64()] {
         if !repeat { u.commands.push(.ClosePanel) }
         return true
@@ -363,12 +367,13 @@ pub fn Ui.event(mut u: Ui, s: UiState, handler: u32, kind: u32, value: [u8], x: 
     u.sync(s, now)
     let what = handler >> 16
     let which = handler & 0xFFFF
-    if what >= Act.PAGE { u.page_event(s, what, which) }
+    if what == Act.TAKE_ALL { u.take_all(s) }
+    else if what >= Act.PAGE { u.page_event(s, what, which) }
     else if what >= Act.TEAM_NAME { u.team_event(s, what, which, kind.to_u8(), value) }
     else if what >= Act.MAP { u.map_event(s, what, kind.to_u8(), value, x, y, now) }
     else if what >= Act.OPTIONS { u.option_event(s, what, which, kind.to_u8(), std.text.from_utf8_lossy(value)) }
     else if what <= Act.HOST { u.entry_event(s, what, which, std.text.from_utf8_lossy(value), now) }
-    else if what >= Act.SEARCH && what <= Act.CONFIRM { u.workspace_event(s, what, which, kind.to_u8(), value, x, y) }
+    else if what >= Act.SEARCH && what <= Act.CONFIRM { u.workspace_event(s, what, which, kind.to_u8(), value, x, y, now) }
     else { u.menu_event(s, what, which, kind.to_u8(), value, now) }
 }
 
@@ -522,7 +527,7 @@ pub fn slot_at(s: UiState, spot: Spot) -> Option<amon.protocol.InventorySlot> {
     .None
 }
 
-pub fn Ui.workspace_event(mut u: Ui, s: UiState, what: u32, which: u32, kind: u8, value: [u8], x: f64, y: f64) {
+pub fn Ui.workspace_event(mut u: Ui, s: UiState, what: u32, which: u32, kind: u8, value: [u8], x: f64, y: f64, now: f64) {
     match what {
         Act.SEARCH => { u.view.search = std.text.from_utf8_lossy(value) }
         Act.GROUP => {
@@ -556,44 +561,57 @@ pub fn Ui.workspace_event(mut u: Ui, s: UiState, what: u32, which: u32, kind: u8
             u.view.confirming = .None
             if which == 1 && s.stash.container is .Some(open) { u.view.confirming = .Some(open.piece_id) }
         }
-        Act.SLOT => { if spot_of(which) is .Some(spot) { u.slot_event(s, spot, kind, value, x, y) } }
+        Act.SLOT => { if spot_of(which) is .Some(spot) { u.slot_event(s, spot, kind, value, x, y, now) } }
         _ => {}
     }
 }
 
-priv fn Ui.transfer(mut u: Ui, s: UiState, from: Spot, to: Spot, count: u32) {
-    if from.side == WORN_SIDE || to.side == WORN_SIDE {
-        if plan_wear(s, from, to) is .Some(command) { u.commands.push(command.clone()) }
-        return
-    }
+/// `true` = lo pidió. Si no se puede, el servidor lo rechazaría: no se manda.
+priv fn Ui.transfer(mut u: Ui, s: UiState, from: Spot, to: Spot, count: u32) -> bool {
     let wanted = amon.game.TransferRequest { from_side: from.side, from: from.index, to_side: to.side, to: to.index, count }
-    if plan_transfer(s, wanted) is .Some(command) { u.commands.push(command.clone()) }
+    let planned = if from.side == WORN_SIDE || to.side == WORN_SIDE { plan_wear(s, from, to) } else { plan_transfer(s, wanted) }
+    let .Some(command) = planned else { return false }
+    u.commands.push(command.clone())
+    true
+}
+
+priv fn Ui.feel(mut u: Ui, what: u8) { u.commands.push(.Feel { what }) }
+/// Ahí no va: sacude esa casilla.
+priv fn Ui.refuse(mut u: Ui, spot: Spot, now: f64) {
+    u.view.pulses.start(spot, .Deny, DENY_MS, now)
+    u.feel(Feel.DENY)
 }
 
 /// Se arrastra con eventos de puntero: el arrastre nativo de HTML no deja ver bien qué se lleva.
-priv fn Ui.slot_event(mut u: Ui, s: UiState, spot: Spot, kind: u8, value: [u8], x: f64, y: f64) {
+priv fn Ui.slot_event(mut u: Ui, s: UiState, spot: Spot, kind: u8, value: [u8], x: f64, y: f64, now: f64) {
     if kind == On.GRAB {
         let slot = slot_at(s, spot) ?? amon.protocol.InventorySlot {}
         if value.len() < 2 || (value[0] != 0 && value[0] != 2) || slot.item == amon.protocol.ItemId.NONE { return }
         let count = slot.count.to_u32()
         u.view.looked = .Some(spot)
+        u.view.pulses.touch(spot)
         // Shift y clic: la ropa puesta se saca, y sin nada abierto la que está guardada se pone.
         if value[1] != 0 && spot.side == WORN_SIDE {
             u.commands.push(.Wear { place: spot.index, slot: amon.protocol.ANY_SLOT })
+            u.feel(Feel.DROP)
             return
         }
         if value[1] != 0 && s.stash.container.is_none() && plan_dress(s, spot.index) is .Some(command) {
             u.commands.push(command.clone())
+            if command is .Wear { place, .. } { u.view.pulses.swap(spot, s.worn[place], now) }
+            u.feel(Feel.DROP)
             return
         }
         // Fabricando, la caja sigue abierta pero no se ve: nada se manda ahí.
         if value[1] != 0 && s.stash.container.is_some() && s.crafting { return }
         if value[1] != 0 && s.stash.container.is_some() {
-            u.transfer(s, spot, Spot { side: 1 - spot.side, index: amon.protocol.ANY_SLOT }, count)
+            if u.transfer(s, spot, Spot { side: 1 - spot.side, index: amon.protocol.ANY_SLOT }, count) { u.feel(Feel.DROP) } else { u.refuse(spot, now) }
             return
         }
-        u.view.drag = .Some(Drag { spot, count: if value[0] == 2 { (count + 1) / 2 } else { count }, x, y })
+        let half = value[0] == 2 && count > 1
+        u.view.drag = .Some(Drag { spot, count: if half { (count + 1) / 2 } else { count }, x, y })
         u.view.over = .None
+        u.feel(if half { Feel.SPLIT } else { Feel.GRAB })
         return
     }
     let .Some(drag) = u.view.drag else { return }
@@ -608,8 +626,24 @@ priv fn Ui.slot_event(mut u: Ui, s: UiState, spot: Spot, kind: u8, value: [u8], 
     if kind != On.RELEASE { return }
     let source = slot_at(s, drag.spot) ?? amon.protocol.InventorySlot {}
     let count = std.num.min(drag.count, source.count.to_u32())
-    if below is .Some(to) { u.transfer(s, drag.spot, to, count) }
-    else if drag.spot.side == amon.protocol.Side.OWN && count > 0 && value.len() > 4 && value[4] != 0 {
-        u.commands.push(.Drop { slot: drag.spot.index, count: count.to_u16() })
+    // Se gastó mientras lo llevaba, o lo dejó donde estaba.
+    if count == 0 || below == .Some(drag.spot) { return }
+    if below is .Some(to) {
+        let there = (slot_at(s, to) ?? amon.protocol.InventorySlot {}).item
+        if !u.transfer(s, drag.spot, to, count) {
+            u.refuse(to, now)
+            return
+        }
+        u.view.pulses.land(drag.spot, to, if there == source.item { amon.protocol.ItemId.NONE } else { there }, now)
+        u.feel(Feel.DROP)
+        return
     }
+    if value.len() <= 4 || value[4] == 0 { return }
+    // Solo se tira lo propio.
+    if drag.spot.side != amon.protocol.Side.OWN {
+        u.refuse(drag.spot, now)
+        return
+    }
+    u.commands.push(.Drop { slot: drag.spot.index, count: count.to_u16() })
+    u.feel(Feel.DROP)
 }

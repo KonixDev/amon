@@ -3,9 +3,14 @@
 namespace amon.server
 
 /// Lugares que se prueban antes de darse por vencido (algo tapa, o no llega el brazo).
-priv const TRIES: u32 = 6
+priv const TRIES: u32 = 12
 /// Metros que sobran entre la marca y el largo del brazo: alcanzarla no pide pararse en el lugar justo.
 priv const ARM_SLACK: f64 = 0.12
+/// Nada de marcas más abajo que esto desde la raíz de un árbol.
+priv const TRUNK_FOOT: f64 = 0.25
+/// Con escala 1: cuánto se corre de costado en un tronco, y hasta qué altura tiene un solo tronco el espinillo.
+priv const TRUNK_SIDE: f64 = 0.05
+priv const FORK: f64 = 0.9
 
 /// ¿Ese golpe dio en la marca que tiene puesta `player`?
 pub fn hits_spot(g: Core, player: u32, resource_id: u32, hit: amon.sim.RayHit, reach: f64) -> bool {
@@ -38,8 +43,13 @@ pub fn move_spot(mut g: Core, player: u32, prop: PropRef, hit: amon.sim.RayHit, 
     if old is .Some(s) && s.resource_id == prop.resource_id && g.time <= s.until {
         // Errarle no la mueve, pero corta la racha.
         if !landed { next = .Some(SweetSpot { streak: 0, ..s }) }
-        else if find_spot(mut g, player, prop, amon.protocol.Vec3 { x: s.x, y: s.y, z: s.z }, range) is .Some(at) { next = .Some(SweetSpot { resource_id: prop.resource_id, x: at.x, y: at.y, z: at.z, until: 0.0, streak: if s.streak < 250 { s.streak + 1 } else { s.streak } }) }
-    } else if find_spot(mut g, player, prop, amon.protocol.Vec3 { x: hit.x, y: hit.y, z: hit.z }, range) is .Some(at) {
+        else {
+            // Acertarle siempre deja otra: si no hay a dónde correrla, se queda ahí, que ya se vio que el brazo llega.
+            let old_at = amon.protocol.Vec3 { x: s.x, y: s.y, z: s.z }
+            let at = find_spot(mut g, player, prop, old_at, range) ?? old_at
+            next = .Some(SweetSpot { resource_id: prop.resource_id, x: at.x, y: at.y, z: at.z, until: 0.0, streak: if s.streak < 250 { s.streak + 1 } else { s.streak } })
+        }
+    } else if first_spot(mut g, player, prop, amon.protocol.Vec3 { x: hit.x, y: hit.y, z: hit.z }, range) is .Some(at) {
         next = .Some(SweetSpot { resource_id: prop.resource_id, x: at.x, y: at.y, z: at.z, until: 0.0, streak: 0 })
     }
     let .Some(spot) = next else {
@@ -51,63 +61,161 @@ pub fn move_spot(mut g: Core, player: u32, prop: PropRef, hit: amon.sim.RayHit, 
     g.send(player, .SweetSpot { resource_id: spot.resource_id, pos: amon.protocol.Vec3 { x: spot.x, y: spot.y, z: spot.z }, streak: spot.streak, left_ms: amon.game.SPOT_MS.to_u16() })
 }
 
-/// Un lugar de la superficie que `player` alcanza y ve desde donde está parado, lejos de `old`.
+/// Un lugar de la superficie que `player` alcanza y ve entero desde donde está parado, lejos de `old`.
 priv fn find_spot(mut g: Core, player: u32, prop: PropRef, old: amon.protocol.Vec3, range: f64) -> Option<amon.protocol.Vec3> {
+    spot_beyond(mut g, player, prop, old, range, amon.game.spot_reach(prop.kind) + 0.01)
+}
+
+/// La primera: mejor lejos de donde pegó, pero si no se puede, igual la hay.
+priv fn first_spot(mut g: Core, player: u32, prop: PropRef, hit: amon.protocol.Vec3, range: f64) -> Option<amon.protocol.Vec3> {
+    if find_spot(mut g, player, prop, hit, range) is .Some(at) { return .Some(at) }
+    spot_beyond(mut g, player, prop, hit, range, 0.0)
+}
+
+/// `least` = metros que tiene que haber, por lo menos, entre la marca y `old`.
+priv fn spot_beyond(mut g: Core, player: u32, prop: PropRef, old: amon.protocol.Vec3, range: f64, least: f64) -> Option<amon.protocol.Vec3> {
     let .Some(i) = g.players.at(player) else { return .None }
     let .Some(shape) = amon.sim.prop_collider(prop.kind, prop.scale) else { return .None }
+    // Una piedra chica es más chica que el aro: no hay a dónde correrlo.
+    if prop.kind == amon.worldgen.PropKind.ROCK_SMALL { return .None }
     let s = g.players.rows[i].state
-    let eye_y = s.y + amon.sim.eye_height(s.crouching)
-    let away = (s.x - prop.x).hypot(s.z - prop.z)
-    let facing = (s.x - prop.x).atan2(s.z - prop.z)
-    let old_turn = turn_between(facing, (old.x - prop.x).atan2(old.z - prop.z))
+    let eye = amon.protocol.Vec3 { x: s.x, y: s.y + amon.sim.eye_height(s.crouching), z: s.z }
     let apart = amon.game.spot_reach(prop.kind) * 1.35
-    // De costado se ve hasta la tangente; la marca queda bien adentro de eso. La piedra no es redonda como su choque: cerca del
-    // borde o del piso la marca quedaría en el aire.
     let ore = amon.game.resource_def(prop.kind).substance == .Ore
-    let seen = if away > shape.radius { (shape.radius / away).acos() * 0.48 } else { 0.0 }
-    let wide = if ore { std.f64.min(seen, 0.40) } else { seen }
-    let top = prop.y + shape.height
-    // En un árbol, a la altura del pecho: ni agacharse a buscarla ni mirar para arriba.
-    // En un peñasco la mitad queda por encima de los ojos.
-    let base = if ore { prop.y + shape.height * 0.5 } else { prop.y + 0.18 }
-    // Lo mismo con una roca de ladera mirada desde abajo.
-    if ore { base = std.f64.min(base, std.f64.max(prop.y + (if shape.dip > 0.0 { 0.2 - shape.dip } else { 0.15 }), eye_y - 0.5)) }
-    let low = std.f64.max(base, eye_y - (if ore { 1.2 } else { 0.68 }))
-    let high = std.f64.min(top - std.f64.min(0.12, shape.height * 0.3), eye_y + 0.18)
-    for k in 0..TRIES {
-        let at = if away <= shape.radius + 0.05 || low > high {
-            // Parado encima, o una piedra bajita: va en la cara de arriba, cerca de los pies.
-            let turn = g.random.next() * std.f64.TAU
-            let out = std.f64.min(shape.radius * 0.6, 0.35 + g.random.next() * 0.35)
-            let (sin, cos) = turn.sin_cos()
-            // En una laja ancha, del lado de acá: en el medio no se llega con el brazo.
-            let near = std.f64.min(away - 1.2, shape.radius - 0.4)
-            let mid = std.f64.min(1.0, std.f64.max(shape.radius * 0.55, near) / std.f64.max(away, 0.01))
-            amon.protocol.Vec3 { x: prop.x + (s.x - prop.x) * mid + sin * out * 0.6, y: top, z: prop.z + (s.z - prop.z) * mid + cos * out * 0.6 }
-        } else {
-            // Se alterna de lado y de altura con la anterior: siempre hay que mover la mira.
-            let side = (if old_turn > 0.0 { -1.0 } else { 1.0 }) * (if k % 3 == 2 { -1.0 } else { 1.0 })
-            let turn = facing + side * wide * (0.25 + g.random.next() * 0.75)
-            let (sin, cos) = turn.sin_cos()
-            let mid = (low + high) / 2.0
-            let y = (if (old.y > mid) == (k < 4) { low } else { mid }) + (high - low) / 2.0 * g.random.next()
-            amon.protocol.Vec3 { x: prop.x + sin * shape.radius, y, z: prop.z + cos * shape.radius }
+    let zone = if ore { zone_on_rock(g, prop) } else { zone_on_trunk(g, prop, shape, eye, range) }
+    if zone.low > zone.high { return .None }
+    let best: Option<amon.protocol.Vec3> = .None
+    let farthest = least
+    // De cerca, una piedra grande deja un palmo a cada lado: ahí el sorteo puede no alcanzar y las esquinas justas sí.
+    for k in 0..(if ore { TRIES + 4 } else { TRIES }) {
+        if k >= TRIES && best.is_some() { break }
+        let at = if ore { aim_at_rock(mut g, prop, zone, eye, old, k) } else { aim_at_trunk(mut g, prop, shape, zone, eye, old, apart) }
+        let .Some(hit) = first_touch(mut g, eye, at, prop.resource_id, range) else { continue }
+        let gap = (hit.x - old.x).hypot(hit.y - old.y).hypot(hit.z - old.z)
+        if gap >= apart { return .Some(hit) }
+        if gap > farthest {
+            farthest = gap
+            best = .Some(hit)
         }
-        if (at.x - old.x).hypot(at.y - old.y).hypot(at.z - old.z) < apart { continue }
-        if can_strike(mut g, s, eye_y, prop.resource_id, at, range) { return .Some(at) }
     }
-    .None
+    // Un tronco bajito o visto de muy cerca no da para más: el lugar más lejano.
+    best
 }
 
-/// El mismo rayo que va a mandar el golpe, apuntado a la marca: tiene que dar en ella y no en otra cosa.
-priv fn can_strike(mut g: Core, s: amon.sim.PlayerState, eye_y: f64, resource_id: u32, at: amon.protocol.Vec3, range: f64) -> bool {
-    let ray = amon.sim.ray_between(s.x, eye_y, s.z, at.x, at.y, at.z)
-    if ray.max > range - ARM_SLACK || ray.max < 0.05 { return false }
-    let far = amon.sim.Ray { max: range, ..ray }
+/// Dónde puede ir el centro de la marca para que el aro entre completo en lo que se ve: alturas y medio ancho.
+@derive(Copy)
+priv struct SpotZone { low: f64, high: f64, half: f64 }
+
+/// En un árbol, a la altura del pecho: ni agacharse a buscarla ni mirar para arriba. De costado casi no se corre: el tronco
+/// más fino que se puede ver ahí (un abedul) tiene 15 cm de radio, contra los 22 del choque.
+priv fn zone_on_trunk(g: Core, prop: PropRef, shape: amon.sim.PropShape, eye: amon.protocol.Vec3, range: f64) -> SpotZone {
+    let away = std.f64.max((eye.x - prop.x).hypot(eye.z - prop.z) - shape.radius, 0.0)
+    let arm = range - ARM_SLACK - 0.02
+    let drop = std.f64.max(arm * arm - away * away, 0.0).sqrt()
+    let low = std.f64.max(prop.y + TRUNK_FOOT, eye.y - std.f64.min(0.62, drop))
+    let high = std.f64.min(prop.y + shape.height, eye.y + std.f64.min(0.03, drop))
+    // El espinillo del árido se abre en ramas al metro, y qué árbol se dibuja lo sabe solo el cliente.
+    if prop.kind <= amon.worldgen.PropKind.PINE_C && biomes_at(g, prop.x, prop.z)[amon.worldgen.Biome.ARID] > 0.0 {
+        high = std.f64.min(high, prop.y + prop.scale * FORK - 0.12)
+        low = std.f64.max(prop.y + TRUNK_FOOT, std.f64.min(low, high - 0.6))
+        if low < eye.y - drop { low = eye.y - drop }
+    }
+    SpotZone { low, high, half: prop.scale * TRUNK_SIDE }
+}
+
+/// La piedra no es su cilindro de choque: es más angosta, irregular y se achica al gastarla (`WORN` de `nature/struck.blood`). La
+/// zona es la que queda adentro de su silueta mirada desde cualquier lado y con una etapa más de desgaste.
+priv fn zone_on_rock(g: Core, prop: PropRef) -> SpotZone {
+    let left = if g.resources.at(prop.resource_id) is .Some(r) { part_left(g.resources.rows[r].remaining, prop.kind) } else { 1.0 }
+    let (wide, tall): (f64, f64) = if left > 0.75 { (0.95, 0.92) } else if left > 0.5 { (0.90, 0.83) } else { (0.85, 0.73) }
+    let z = rock_zone(prop.kind)
+    SpotZone { low: z.low * tall * prop.scale, high: z.high * tall * prop.scale, half: z.half * wide * prop.scale }
+}
+priv fn part_left(remaining: u32, kind: u8) -> f64 { remaining.to_f64() / std.num.max(amon.game.resource_def(kind).total, 1).to_f64() }
+
+/// Con escala 1, en el plano que pasa por el medio de la piedra. Medido en las mallas de `assets/models/rocks` y `wild`
+/// (`nature/mark_tests.blood`).
+priv fn rock_zone(kind: u8) -> SpotZone {
+    match kind {
+        amon.worldgen.PropKind.ROCK_LARGE => SpotZone { low: 0.68, high: 1.25, half: 0.66 }
+        amon.worldgen.PropKind.STONE_NODE => SpotZone { low: 0.24, high: 0.56, half: 0.43 }
+        amon.worldgen.PropKind.METAL_NODE => SpotZone { low: 0.27, high: 0.84, half: 0.48 }
+        amon.worldgen.PropKind.SULFUR_NODE => SpotZone { low: 0.25, high: 0.72, half: 0.56 }
+        // Lo que se ve de estas, de cerca, es una pared: apuntar a su medio, tan lejos, corre la marca un par de palmos.
+        amon.worldgen.PropKind.BOULDER => SpotZone { low: 0.50, high: 1.80, half: 1.10 }
+        amon.worldgen.PropKind.CRAG => SpotZone { low: 0.80, high: 2.60, half: 0.70 }
+        // Baja y ancha: la mira que va por debajo de su medio la toca arriba, del lado de acá.
+        amon.worldgen.PropKind.SLAB => SpotZone { low: -1.40, high: -0.40, half: 1.30 }
+        _ => SpotZone { low: 0.22, high: 0.58, half: 0.38 }
+    }
+}
+
+/// Metros de altura entre los que cae, desde lo mínimo que la separa de la anterior.
+const HOP: f64 = 0.26
+/// Se alterna de altura con la anterior, y un poco de lado: siempre hay que mover la mira.
+priv fn aim_at_trunk(mut g: Core, prop: PropRef, shape: amon.sim.PropShape, zone: SpotZone, eye: amon.protocol.Vec3, old: amon.protocol.Vec3, apart: f64) -> amon.protocol.Vec3 {
+    let under = std.f64.min(old.y - apart, zone.high) - zone.low
+    let over = zone.high - std.f64.max(old.y + apart, zone.low)
+    // Ni tan cerca que no haya que mover la mira, ni tan lejos que se vaya de la vista.
+    let y = if under > 0.0 && (under >= over || over <= 0.0) { zone.low + under - std.f64.min(under, HOP) * g.random.next() }
+        else if over > 0.0 { zone.high - over + std.f64.min(over, HOP) * g.random.next() }
+        else if old.y - zone.low > zone.high - old.y { zone.low } else { zone.high }
+    let away = std.f64.max((eye.x - prop.x).hypot(eye.z - prop.z), 0.01)
+    let (fx, fz) = ((eye.x - prop.x) / away, (eye.z - prop.z) / away)
+    let side = side_of(prop, eye, old) * zone.half * (0.3 + g.random.next() * 0.7)
+    let out = std.f64.max(shape.radius * shape.radius - side * side, 0.0).sqrt()
+    amon.protocol.Vec3 { x: prop.x + fx * out + fz * side, y, z: prop.z + fz * out - fx * side }
+}
+
+/// Un punto de adentro de la piedra: lo que se marca es donde la mira hacia él toca el choque.
+priv fn aim_at_rock(mut g: Core, prop: PropRef, zone: SpotZone, eye: amon.protocol.Vec3, old: amon.protocol.Vec3, turn: u32) -> amon.protocol.Vec3 {
+    let (up_x, up_z) = lean_at(g, prop)
+    let up_y = 1.0 / (1.0 + up_x * up_x + up_z * up_z).sqrt()
+    let away = (eye.x - prop.x).hypot(eye.z - prop.z)
+    // Alterna de lado y de altura; si por ahí no se puede, prueba las otras tres esquinas, después más al medio y al final
+    // las cuatro esquinas justas.
+    let corner = turn >= TRIES
+    let side = side_of(prop, eye, old) * (if turn % 4 >= 2 { -1.0 } else { 1.0 }) * zone.half * (if corner { 1.0 } else { (0.55 + g.random.next() * 0.45) * (if turn < 4 { 1.0 } else { 0.5 }) })
+    // A qué altura del medio de la piedra apuntaba la anterior.
+    let across = eye.y + (old.y - eye.y) * away / std.f64.max((old.x - eye.x).hypot(old.z - eye.z), 0.01)
+    let middle = (zone.low + zone.high) / 2.0
+    let below = (across > prop.y + middle) == (turn % 2 == 0)
+    let height = if corner { if below { zone.low } else { zone.high } } else { (if below { zone.low } else { middle }) + (zone.high - zone.low) / 2.0 * g.random.next() }
+    let (fx, fz): (f64, f64) = if away > 0.05 { ((eye.x - prop.x) / away, (eye.z - prop.z) / away) } else { (0.0, 1.0) }
+    // Parado encima no hay adelante ni atrás: se corre también en profundidad.
+    let deep = if away < zone.half { zone.half * (g.random.next() - 0.5) } else { 0.0 }
+    let along = height * up_y
+    amon.protocol.Vec3 {
+        x: prop.x + up_x * along + fz * side + fx * deep, y: prop.y + along, z: prop.z + up_z * along - fx * side + fz * deep,
+    }
+}
+
+/// De qué lado va la próxima: el contrario al de `old`, visto desde los ojos.
+priv fn side_of(prop: PropRef, eye: amon.protocol.Vec3, old: amon.protocol.Vec3) -> f64 {
+    if (old.x - prop.x) * (eye.z - prop.z) - (old.z - prop.z) * (eye.x - prop.x) > 0.0 { -1.0 } else { 1.0 }
+}
+
+/// Hacia dónde se acuesta una piedra en una ladera, por metro de alto: como `prop_matrices` del cliente.
+priv fn lean_at(g: Core, prop: PropRef) -> (f64, f64) {
+    let (part, span): (f64, f64) = match prop.kind {
+        amon.worldgen.PropKind.BOULDER => (0.5, 1.8)
+        amon.worldgen.PropKind.SLAB => (1.0, 2.4)
+        amon.worldgen.PropKind.CRAG => return (0.0, 0.0)
+        _ => (1.0, 0.7)
+    }
+    let west = g.terrain.ground_at(prop.x - span, prop.z)
+    let east = g.terrain.ground_at(prop.x + span, prop.z)
+    let north = g.terrain.ground_at(prop.x, prop.z - span)
+    let south = g.terrain.ground_at(prop.x, prop.z + span)
+    let k = part / span / 2.0
+    if west is .Some(w) && east is .Some(e) && north is .Some(n) && south is .Some(o) { ((w - e) * k, (n - o) * k) } else { (0.0, 0.0) }
+}
+
+/// El mismo rayo que va a mandar el golpe: dónde toca a ese recurso, si es lo primero que encuentra y llega el brazo.
+priv fn first_touch(mut g: Core, eye: amon.protocol.Vec3, at: amon.protocol.Vec3, resource_id: u32, range: f64) -> Option<amon.protocol.Vec3> {
+    let ray = amon.sim.Ray { max: range, ..amon.sim.ray_between(eye.x, eye.y, eye.z, at.x, at.y, at.z) }
     let hit = amon.sim.RayHit {}
-    let _ = amon.sim.raycast_world(mut g.terrain, far, mut hit, mut g.scratch)
-    hit.kind == amon.sim.HitKind.CYLINDER && hit.id == resource_id && (hit.distance - ray.max).abs() < 0.06
+    let _ = amon.sim.raycast_world(mut g.terrain, ray, mut hit, mut g.scratch)
+    if hit.kind != amon.sim.HitKind.CYLINDER || hit.id != resource_id || hit.distance > range - ARM_SLACK || hit.distance < 0.05 { return .None }
+    .Some(amon.protocol.Vec3 { x: hit.x, y: hit.y, z: hit.z })
 }
-
-/// De `from` a `to` por el camino corto, entre −π y π.
-priv fn turn_between(from: f64, to: f64) -> f64 { (to - from + std.f64.PI).rem_euclid(std.f64.TAU) - std.f64.PI }

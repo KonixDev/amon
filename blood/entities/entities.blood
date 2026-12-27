@@ -19,7 +19,13 @@ priv struct Bag {
     /// Metros que le faltan para llegar al suelo, y a qué velocidad cae.
     drop: f64 = 0.0
     pace: f64 = 0.0
+    /// Segundos en que, si se va del mundo, se va con la mano propia; y cuánto hace que se la está llevando (negativo = no).
+    mine: f64 = 0.0
+    going: f64 = -1.0
 }
+/// Lo que tarda una bolsa en ir del suelo al cuerpo, y cuándo la mano ya cerró y tira.
+const BAG_LIFT: f64 = 0.34
+const BAG_GRAB: f64 = 0.12
 @derive(Copy)
 priv struct Shot { id: u32, item: u8, matrix: amon.gfx.Mat4 }
 /// Lo que se lleva en la mano: de cerca (0) y el de los demás (1).
@@ -279,6 +285,18 @@ pub fn Entities.frame(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx
     for i in 0..e.bags.len() {
         let b = e.bags[i]
         let matrix = b.matrix
+        if b.mine > 0.0 { e.bags[i].mine = b.mine - dt }
+        if b.going >= 0.0 {
+            e.bags[i].going = b.going + dt
+            let t = ((b.going - BAG_GRAB) / (BAG_LIFT - BAG_GRAB)).max(0.0).min(1.0)
+            // Hacia donde cierra la mano izquierda, abajo y cerca.
+            let to = r.camera.position.add(amon.gfx.vec3(-0.22, -0.62, -0.42).rotate(r.camera.rotation))
+            let from = amon.gfx.vec3(b.matrix.m[12], b.matrix.m[13], b.matrix.m[14])
+            let k = t * t * (3.0 - 2.0 * t)
+            let size = 1.0 - 0.45 * k
+            let at = from.lerp(to, k)
+            matrix = shift(at.x, at.y, at.z).mul(amon.gfx.Mat4.compose(amon.gfx.Vec3 {}, amon.gfx.Quat {}, amon.gfx.vec3(size, size, size))).mul(shift(-from.x, -from.y, -from.z)).mul(b.matrix)
+        }
         if b.drop > 0.0 || b.pace != 0.0 {
             b.pace -= 9.81 * dt
             b.drop += b.pace * dt
@@ -293,6 +311,7 @@ pub fn Entities.frame(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx
         }
         for p in e.bag { r.push(amon.gfx.Draw { mesh: p.mesh, material: p.material, matrix: matrix.mul(p.place), cast: amon.gfx.CAST_ALL }) }
     }
+    e.bags.retain { b => b.going < BAG_LIFT }
     for s in e.shots {
         if amon.game.is_firearm(s.item) {
             r.push(amon.gfx.Draw { mesh: e.streak[0], material: e.streak[1], matrix: s.matrix, receive: false })
@@ -308,6 +327,8 @@ pub fn Entities.frame(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx
         r.push(amon.gfx.Draw { mesh: mesh.line, material: e.ghost_looks[k + 1], matrix })
     }
     e.field.frame(mut r, mut a, mut e.library, dt)
+    for s in e.field.scuffs { e.debris.scuff(s) }
+    e.field.scuffs.clear()
     e.field.draw(mut r, e.look)
     let item = held_index(e.view.item)
     let _ = item_ready(mut e, mut r, mut a, item, 0)
@@ -375,6 +396,7 @@ pub fn Entities.set_bag(mut e: Entities, id: u32, x: f64, y: f64, z: f64) {
     for i in 0..e.bags.len() {
         if e.bags[i].id == id {
             e.bags[i].matrix = matrix
+            e.bags[i].going = -1.0
             return
         }
     }
@@ -400,7 +422,12 @@ pub fn Entities.set_slope(mut e: Entities, id: u32, patch: Patch) {
     let .Some(i) = player_at(e, id) else { return }
     e.players[i].lying = lying_on(patch, e.players[i].view.y)
 }
-pub fn Entities.remove_bag(mut e: Entities, id: u32) { e.bags.retain({ b => b.id != id }) }
+/// La persona la está agarrando: cuando el servidor la saque, sube con la mano en vez de desaparecer.
+pub fn Entities.lift_bag(mut e: Entities, id: u32) { for b in mut e.bags { if b.id == id { b.mine = 1.0 } } }
+pub fn Entities.remove_bag(mut e: Entities, id: u32) {
+    for b in mut e.bags { if b.id == id && b.mine > 0.0 && b.going < 0.0 { b.going = 0.0 } }
+    e.bags.retain { b => b.id != id || b.going >= 0.0 }
+}
 
 /// Otra vez con el mismo número la actualiza.
 pub fn Entities.set_piece(mut e: Entities, p: amon.protocol.BuildPiece) {
@@ -432,7 +459,13 @@ pub fn Entities.set_projectile(mut e: Entities, id: u32, item: u8, x: f64, y: f6
 pub fn Entities.remove_projectile(mut e: Entities, id: u32) { e.shots.retain({ s => s.id != id }) }
 
 /// Vista previa de construcción; `None` la esconde.
-pub fn Entities.set_ghost(mut e: Entities, ghost: Option<Ghost>) { e.ghost = ghost }
+pub fn Entities.set_ghost(mut e: Entities, ghost: Option<Ghost>) {
+    if ghost is .Some(g) {
+        let same = if e.ghost is .Some(old) { old.piece == g.piece } else { false }
+        if !same { e.field.expect(g.piece, amon.game.build_tier_of(g.piece)) }
+    }
+    e.ghost = ghost
+}
 /// De qué casilla es lo que se tiene: dos armas iguales son dos armas. Va antes que `set_held`.
 pub fn Entities.set_slot(mut e: Entities, slot: u8) { e.view.set_slot(slot) }
 /// Arma en la mano propia.
@@ -497,6 +530,18 @@ pub fn Entities.impact(mut e: Entities, kind: u8, x: f64, y: f64, z: f64) {
 }
 /// Luces que titilan sobre los explosivos puestos (cupo fijo).
 pub fn Entities.set_fuse_lights(mut e: Entities, lights: Vec<FuseLight>) { e.effects.set_fuses(lights) }
+
+/// Una pieza que se acaba de poner cae a su lugar con su polvo; `raised` = la que ya estaba cambió de nivel.
+pub fn Entities.settle_piece(mut e: Entities, id: u32, raised: bool) { e.field.settle(id, raised) }
+/// Tapas y puertas que golpearon su tope desde la última vez.
+pub fn Entities.take_knocks(mut e: Entities, mut out: Vec<Knock>) {
+    out.clear()
+    for k in e.field.knocks { out.push(k) }
+    e.field.knocks.clear()
+}
+/// Un gesto de la mano libre. `Force` sigue hasta `end_gesture`.
+pub fn Entities.gesture(mut e: Entities, which: Gesture) { e.view.gesture(which) }
+pub fn Entities.end_gesture(mut e: Entities) { e.view.end_gesture() }
 
 /// Al reconectar: se borra todo y el servidor lo manda de nuevo.
 pub fn Entities.clear(mut e: Entities) {

@@ -1,0 +1,405 @@
+/// Tapas y puertas con peso, y piezas que asientan: tiempos, topes, rebotes y avisos.
+/// Con la copia aislada hace falta `AMON_ASSETS`.
+namespace amon.entities
+
+const TICK: f64 = 1.0 / 60.0
+
+/// Lo que tiene hoja, con su nivel.
+priv fn leaves() -> Vec<(u8, u8)> {
+    [
+        (amon.protocol.PieceKind.DOOR, amon.protocol.Tier.WOOD), (amon.protocol.PieceKind.DOOR, amon.protocol.Tier.METAL), (amon.protocol.PieceKind.SECURITY_DOOR, 1)
+        (amon.protocol.PieceKind.SMALL_BOX, amon.protocol.Tier.WOOD), (amon.protocol.PieceKind.LARGE_BOX, amon.protocol.Tier.WOOD)
+        (amon.protocol.PieceKind.SCRAP_CRATE, amon.protocol.Tier.WOOD), (amon.protocol.PieceKind.MILITARY_CRATE, amon.protocol.Tier.WOOD), (amon.protocol.PieceKind.ELITE_CRATE, amon.protocol.Tier.WOOD)
+    ]
+}
+
+/// Un viaje entero: cuándo tocó el tope, cuándo quedó quieta, cuánto se despegó después y los golpes, en orden.
+priv struct Trip { touch: f64 = -1.0, over: f64 = 0.0, back: f64 = 0.0, powers: Vec<f64> = [] }
+priv fn travel(mut l: Leaf, h: Hinge, goal: f64, dt: f64) -> Trip {
+    let out = Trip {}
+    while !l.is_still(goal) && out.over < 5.0 {
+        let strike = l.step(h, goal, dt)
+        out.over += dt
+        assert l.at >= 0.0 && l.at <= 1.0
+        if strike is .Some(k) {
+            assert k.closing == (goal == 0.0) && k.power >= FAINT && k.power <= 1.0
+            if out.touch < 0.0 { out.touch = out.over }
+            out.powers.push(k.power)
+        }
+        if out.touch >= 0.0 { out.back = out.back.max((goal - l.at).abs()) }
+    }
+    out
+}
+
+test "cada hoja llega cuando tiene que llegar, golpea fuerte una vez y queda justo en su tope" {
+    for (piece, tier) in leaves() {
+        let h = hinge_of(piece, tier)
+        for goal in [1.0f64, 0.0] {
+            let l = Leaf.resting(1.0 - goal)
+            let trip = travel(mut l, h, goal, 0.001)
+            let s = if goal == 1.0 { h.open } else { h.close }
+            assert l.at == goal && l.is_still(goal)
+            assert (trip.touch - s.seconds).abs() < 0.012
+            // El primero manda, y cada rebote es más flojo que el anterior.
+            assert trip.powers.len() >= 1 && trip.powers[0] > 0.97
+            for i in 1..trip.powers.len() { assert trip.powers[i] < trip.powers[i - 1] * 0.5 }
+            // No se despega más que lo que da el rebote.
+            assert trip.back <= s.bounce * s.bounce + 0.01
+        }
+    }
+}
+
+test "la tapa llega arriba cuando entra el panel, y las de hierro pesan más" {
+    for (piece, tier) in leaves() { if amon.game.has_lid(piece) { assert (hinge_of(piece, tier).open.seconds * 1000.0 - amon.game.lid_ms(piece)).abs() < 1e-9 } }
+    let wood = hinge_of(amon.protocol.PieceKind.SMALL_BOX, 1)
+    let scrap = hinge_of(amon.protocol.PieceKind.SCRAP_CRATE, 1)
+    for piece in [amon.protocol.PieceKind.MILITARY_CRATE, amon.protocol.PieceKind.ELITE_CRATE] {
+        let iron = hinge_of(piece, 1)
+        assert iron.close.seconds > wood.close.seconds && iron.close.bounce < wood.close.bounce && iron.open.bounce < wood.open.bounce
+    }
+    // La chatarra suena varias veces; el hierro más pesado, una.
+    let a = Leaf.resting(1.0)
+    let b = Leaf.resting(1.0)
+    assert travel(mut a, scrap, 0.0, 0.004).powers.len() >= 3
+    assert travel(mut b, hinge_of(amon.protocol.PieceKind.ELITE_CRATE, 1), 0.0, 0.004).powers.len() == 1
+}
+
+test "al cerrar cae cada vez más rápido" {
+    let h = hinge_of(amon.protocol.PieceKind.LARGE_BOX, 1)
+    let l = Leaf.resting(1.0)
+    let before = l.at
+    let last: f64 = 0.0
+    for _ in 0..28 {
+        assert l.step(h, 0.0, 0.01).is_none()
+        assert before - l.at > last
+        last = before - l.at
+        before = l.at
+    }
+}
+
+test "la puerta no queda lejos de donde choca: madera 0,38 s, chapa apenas más, y la de acero no rebota" {
+    for goal in [1.0f64, 0.0] {
+        let wood = Leaf.resting(1.0 - goal)
+        let metal = Leaf.resting(1.0 - goal)
+        let steel = Leaf.resting(1.0 - goal)
+        let a = travel(mut wood, hinge_of(amon.protocol.PieceKind.DOOR, amon.protocol.Tier.WOOD), goal, 0.002)
+        let b = travel(mut metal, hinge_of(amon.protocol.PieceKind.DOOR, amon.protocol.Tier.METAL), goal, 0.002)
+        let c = travel(mut steel, hinge_of(amon.protocol.PieceKind.SECURITY_DOOR, 1), goal, 0.002)
+        assert a.over <= 0.38 && b.over > a.over && b.over <= 0.40
+        // Se nota que rebota, y no pasa de unos grados.
+        assert a.back * 90.0 > 1.5 && a.back * 90.0 < 5.0 && b.back < a.back
+        assert c.over > 0.6 && c.over < 0.85 && c.back == 0.0 && c.powers.len() == 1
+    }
+}
+
+test "con cuadros de 4 a 250 ms tarda lo mismo y termina igual" {
+    for (piece, tier) in leaves() {
+        let h = hinge_of(piece, tier)
+        for goal in [1.0f64, 0.0] {
+            let fine = Leaf.resting(1.0 - goal)
+            let right = travel(mut fine, h, goal, 0.002)
+            for dt in [0.004f64, 0.007, TICK, 0.05, 0.1, 0.25] {
+                let l = Leaf.resting(1.0 - goal)
+                let trip = travel(mut l, h, goal, dt)
+                assert l.at == goal && (trip.over - right.over).abs() <= dt + 0.01
+                assert trip.powers.len() >= 1 && trip.powers[0] > 0.95
+            }
+        }
+    }
+    // Lo que no es un tiempo no la mueve ni la rompe.
+    let l = Leaf.resting(0.0)
+    let h = hinge_of(amon.protocol.PieceKind.DOOR, 1)
+    assert l.step(h, 1.0, 0.0).is_none() && l.at == 0.0
+    assert l.step(h, 1.0, -1.0).is_none() && l.at == 0.0
+    let _ = l.step(h, 1.0, 1000.0)
+    assert l.at == 1.0
+}
+
+test "si cambian de idea sigue desde donde está, sin saltar, y vuelve a tiempo" {
+    for (piece, tier) in leaves() {
+        let h = hinge_of(piece, tier)
+        for goal in [1.0f64, 0.0] {
+            for part in [0.2f64, 0.5, 0.8, 0.95] {
+                let l = Leaf.resting(1.0 - goal)
+                let s = if goal == 1.0 { h.open } else { h.close }
+                let t: f64 = 0.0
+                while t < s.seconds * part {
+                    let _ = l.step(h, goal, 0.004)
+                    t += 0.004
+                }
+                let from = l.at
+                let _ = l.step(h, 1.0 - goal, 0.004)
+                assert (l.at - from).abs() < 0.05
+                let spent: f64 = 0.004
+                while !l.is_still(1.0 - goal) && spent < 5.0 {
+                    let _ = l.step(h, 1.0 - goal, 0.004)
+                    spent += 0.004
+                }
+                assert l.at == 1.0 - goal
+                if piece == amon.protocol.PieceKind.DOOR { assert spent < 0.45 }
+            }
+        }
+    }
+    // Abrir y cerrar sin que pase un cuadro no la mueve.
+    let f = Field.new(1)
+    f.set(door_at(1, 0))
+    f.set(door_at(1, amon.protocol.PieceState.OPEN))
+    f.set(door_at(1, 0))
+    run_field(mut f, 0.1, TICK)
+    assert f.open_of(1) == 0.0 && f.knocks.is_empty() && f.moving.is_empty()
+}
+
+// ——— En el campo de piezas ———
+
+priv fn door_at(id: u32, state: u8) -> Standing { Standing { id, piece: amon.protocol.PieceKind.DOOR, tier: amon.protocol.Tier.WOOD, x: 3.0, y: 2.0, z: -5.0, yaw: 0.7, state } }
+priv fn box_at(id: u32, state: u8) -> Standing { Standing { piece: amon.protocol.PieceKind.SMALL_BOX, ..door_at(id, state) } }
+/// Sin dibujar: solo lo que se mueve. Los lotes necesitan placa de video: esos casos corren con `demo/simulado.ts`.
+priv fn run_field(mut f: Field, seconds: f64, dt: f64) {
+    let t: f64 = 0.0
+    while t < seconds {
+        advance(mut f, dt)
+        drop_still(mut f)
+        t += dt
+    }
+}
+
+const PIN: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.0, y: 0.36, z: 0.24 }
+/// Una caja con su modelo ya puesto, al lado del ojo.
+priv fn boxed(lid: bool) -> Field {
+    let f = Field.new(1)
+    f.seen = amon.gfx.vec3(3.0, 3.0, -4.0)
+    f.figures.push(PieceFigure { layers: [], lock: .None, lid: if lid { .Some(1) } else { .None }, hinge: PIN })
+    f.figures.push(PieceFigure { layers: [], lock: .None })
+    f.set(box_at(1, 0))
+    f.pieces[0].body = .Some(Copies { figure: 0, ids: [] })
+    if lid { f.pieces[0].lid = .Some(Copies { figure: 1, ids: [] }) }
+    f
+}
+priv fn same(a: amon.gfx.Mat4, b: amon.gfx.Mat4) -> bool {
+    for i in 0u64..16 { if a.m[i] != b.m[i] { return false } }
+    true
+}
+
+test "un aviso fuerte por cada cierre, a la altura del picaporte, y nunca más de 32 en espera" {
+    let f = Field.new(1)
+    f.set(door_at(1, 0))
+    f.set(door_at(1, amon.protocol.PieceState.OPEN))
+    run_field(mut f, 1.0, TICK)
+    let strong: u32 = 0
+    for k in f.knocks { if k.power > 0.5 { strong += 1; assert !k.closing } }
+    assert strong == 1 && f.open_of(1) == 1.0 && f.moving.is_empty()
+    f.knocks.clear()
+    f.set(door_at(1, 0))
+    run_field(mut f, 1.0, TICK)
+    strong = 0
+    for k in f.knocks {
+        assert k.closing && k.id == 1 && k.piece == amon.protocol.PieceKind.DOOR && (k.at.y - 3.02).abs() < 1e-9
+        if k.power > 0.5 { strong += 1 }
+    }
+    assert strong == 1 && f.open_of(1) == 0.0
+    for i in 0u32..60 {
+        f.set(door_at(100 + i, 0))
+        f.set(door_at(100 + i, amon.protocol.PieceState.OPEN))
+    }
+    run_field(mut f, 1.0, TICK)
+    assert f.knocks.len() == MAX_KNOCKS
+    f.clear()
+    assert f.knocks.is_empty()
+}
+
+test "la que ya estaba abierta aparece abierta, sin moverse ni avisar, y mejorarla no la cierra" {
+    let f = Field.new(1)
+    f.set(door_at(1, amon.protocol.PieceState.OPEN))
+    f.set(box_at(2, amon.protocol.PieceState.OPEN))
+    assert f.open_of(1) == 1.0 && f.open_of(2) == 1.0 && f.moving.is_empty()
+    f.set(Standing { tier: amon.protocol.Tier.METAL, ..door_at(1, amon.protocol.PieceState.OPEN) })
+    assert f.open_of(1) == 1.0 && f.moving.is_empty()
+    run_field(mut f, 0.5, TICK)
+    assert f.knocks.is_empty()
+    // El lugar de una que se fue moviéndose no le deja nada a la que viene.
+    f.set(door_at(1, 0))
+    run_field(mut f, 0.05, TICK)
+    f.settle(1, false)
+    f.remove(1)
+    f.set(box_at(3, 0))
+    assert f.open_of(3) == 0.0 && f.pieces[f.index.lookup(3) ?? 0].settling.is_none()
+    run_field(mut f, 0.5, TICK)
+    assert f.open_of(3) == 0.0 && f.knocks.is_empty() && f.moving.is_empty()
+}
+
+test "la que mejora de nivel sigue a la vista con lo que tenía hasta que esté el modelo nuevo" {
+    let f = Field.new(1)
+    let wall = Standing { piece: amon.protocol.PieceKind.WALL, tier: amon.protocol.Tier.WOOD, ..door_at(1, 0) }
+    f.set(wall)
+    f.pieces[0].body = .Some(Copies { figure: 7, ids: [] })
+    f.pieces[0].waiting = false
+    f.waiting.clear()
+    f.set(Standing { tier: amon.protocol.Tier.STONE, ..wall })
+    assert f.pieces[0].body is .Some(kept) && kept.figure == 7
+    assert f.trash.is_empty() && f.waiting == [0u64] && f.pieces[0].kind == kind_of(mut f, amon.protocol.PieceKind.WALL, amon.protocol.Tier.STONE)
+    // Otra pieza en ese lugar no hereda el dibujo.
+    f.set(Standing { piece: amon.protocol.PieceKind.FLOOR, ..wall })
+    assert f.pieces[0].body.is_none() && f.trash.len() == 1
+}
+
+test "la tapa gira sobre su bisagra: el frente sube, el cajón no se mueve" {
+    let pin = amon.gfx.vec3(0.0, 0.4, 0.25)
+    for piece in [amon.protocol.PieceKind.SMALL_BOX, amon.protocol.PieceKind.ELITE_CRATE] {
+        assert same(lid_turn(piece, pin, 0.0), amon.gfx.Mat4.identity())
+        let front = amon.gfx.vec3(0.3, 0.4, -0.25)
+        assert lid_turn(piece, pin, 0.1).point(front).y > 0.42
+        let up = lid_turn(piece, pin, 1.0).point(front)
+        assert (up.y - 0.4 - 0.5 * (lid_degrees(piece) * std.f64.PI / 180.0).sin()).abs() < 1e-9 && up.z > 0.25 && (up.x - 0.3).abs() < 1e-9
+        assert lid_turn(piece, pin, 0.6).point(pin).distance(pin) < 1e-12
+    }
+    let shut = box_at(1, 0)
+    assert same(standing_matrix(shut, 0.0), standing_matrix(shut, 1.0))
+}
+
+test "el objeto entero lleva la tapa cerrada, y el que no tiene es el de siempre" {
+    provide { std.sys.Host } {
+        for name in ["small_box", "large_box", "scrap_crate", "military_crate", "elite_crate"] {
+            // Tenga o no tapa el archivo de hoy: sin ella, y con una de mentira.
+            let m = asset_model("models/props/$name.glb")?
+            for i in 0..m.nodes.len() { if m.nodes[i].name.starts_with("LID") || m.nodes[i].name == "hinge" { m.nodes[i].name = "nada" } }
+            for lod in 0u64..3 { assert lid_parts(m, lod).is_empty() && lod_parts(m, lod).len() == body_parts(m, lod).len() }
+            for k in 0u64..2 {
+                let mesh = m.nodes[m.node("LOD$k") ?? 0].mesh
+                m.order.push(m.nodes.len())
+                m.nodes.push(amon.gfx.Node { name: "LID$k", mesh })
+            }
+            // El nivel que falta usa el anterior.
+            for lod in 0u64..3 { assert lid_parts(m, lod).len() > 0 && lod_parts(m, lod).len() == body_parts(m, lod).len() + lid_parts(m, lod).len() }
+            assert lid_parts(m, 2)[0].node == lid_parts(m, 1)[0].node
+            // Sin bisagra, gira por atrás y abajo; con ella, por donde diga.
+            let loose = hinge_point(m)
+            assert loose.x == 0.0 && loose.z > 0.1 && loose.y < 0.2
+            m.nodes.push(amon.gfx.Node { name: "hinge", rest: amon.gfx.Transform { position: PIN } })
+            assert hinge_point(m) == PIN
+        }
+    }
+}
+
+test "abrir la caja mueve solo la tapa, y al cerrar golpea y larga polvillo en la junta" {
+    let f = boxed(true)
+    let home = standing_matrix(box_at(1, 0), 0.0)
+    assert same(body_matrix(f, 0), home) && same(lid_matrix(f, 0, 0), home)
+    f.set(box_at(1, amon.protocol.PieceState.OPEN))
+    run_field(mut f, 0.1, TICK)
+    assert f.open_of(1) > 0.0 && f.open_of(1) < 0.5 && same(body_matrix(f, 0), home)
+    run_field(mut f, 0.7, TICK)
+    let front = amon.gfx.vec3(0.0, PIN.y, -0.24)
+    assert f.open_of(1) == 1.0 && same(body_matrix(f, 0), home) && lid_matrix(f, 0, 0).point(front).y > home.point(front).y + 0.4
+    // El aviso sale a la altura de la junta.
+    assert f.knocks.len() >= 1 && !f.knocks[0].closing && f.knocks[0].at.distance(amon.gfx.vec3(3.0, 2.0 + PIN.y, -5.0)) < 1e-9 && f.scuffs.is_empty()
+    f.knocks.clear()
+    f.set(box_at(1, 0))
+    run_field(mut f, 0.8, TICK)
+    assert f.knocks.len() >= 1 && f.knocks[0].closing && f.scuffs.len() == 3 && same(lid_matrix(f, 0, 0), home)
+    for s in f.scuffs { assert s.bits == 0.0 && (s.from.y - 2.0 - PIN.y).abs() < 1e-9 }
+}
+
+test "sin tapa en el modelo la caja queda quieta, avisa igual y no larga polvo" {
+    let f = boxed(false)
+    let home = standing_matrix(box_at(1, 0), 0.0)
+    for state in [amon.protocol.PieceState.OPEN, 0u8] {
+        f.set(box_at(1, state))
+        for _ in 0..60 {
+            run_field(mut f, TICK, TICK)
+            assert same(body_matrix(f, 0), home)
+        }
+        assert f.moving.is_empty()
+    }
+    assert f.knocks.len() >= 2 && f.scuffs.is_empty()
+}
+
+test "asentar: cae acelerando, tiembla unos milímetros y termina en su lugar exacto" {
+    for piece in ALL_PIECES {
+        let home = standing_matrix(Standing { piece, ..door_at(1, 0) }, 0.0)
+        let top = drop_of(piece)
+        assert top >= 0.03 && top <= 0.08 && fall_seconds(piece) < SETTLE_SECONDS
+        assert (Settling {}.lift(piece) - top).abs() < 1e-12
+        let last = top
+        let pace: f64 = 0.0
+        for i in 1u32..=220 {
+            let s = Settling { time: i.to_f64() / 1000.0 }
+            let lift = s.lift(piece)
+            if s.time < fall_seconds(piece) {
+                assert lift < last && last - lift > pace - 1e-9
+                pace = last - lift
+            } else { assert lift.abs() <= 0.004 }
+            assert s.place(piece, home).position().distance(home.position()) <= top + 1e-9
+            last = lift
+        }
+        for raised in [false, true] {
+            assert same(Settling { time: SETTLE_SECONDS, raised }.place(piece, home), home)
+            assert same(Settling { time: 9.0, raised }.place(piece, home), home)
+        }
+        // La que cambia de nivel no se corre: late alrededor de su medio.
+        let half = Settling { time: SETTLE_SECONDS / 2.0, raised: true }.place(piece, home)
+        assert half.max_scale() > 1.005 && half.max_scale() <= 1.015
+        let d = amon.game.piece_def(piece)
+        let middle = amon.gfx.vec3(d.center_x, if d.on_terrain { 0.0 } else { d.center_y }, d.center_z)
+        assert half.point(middle).distance(home.point(middle)) < 1e-9
+    }
+    // Lo chico cae de menos alto que lo grande.
+    assert drop_of(amon.protocol.PieceKind.LANTERN) < drop_of(amon.protocol.PieceKind.LARGE_BOX) && drop_of(amon.protocol.PieceKind.LARGE_BOX) < drop_of(amon.protocol.PieceKind.WALL)
+}
+
+test "asentar en el campo: polvo al tocar, y la pieza queda donde va con cualquier cuadro" {
+    let home = standing_matrix(box_at(1, 0), 0.0)
+    for dt in [0.004f64, TICK, 0.1, 0.25] {
+        let f = boxed(true)
+        f.settle(1, false)
+        assert body_matrix(f, 0).position().y > home.position().y + 0.03
+        let dusty: f64 = -1.0
+        let t: f64 = 0.0
+        while t < 0.5 {
+            run_field(mut f, dt, dt)
+            t += dt
+            if f.scuffs.len() > 0 && dusty < 0.0 { dusty = t }
+        }
+        assert dusty > 0.0 && dusty <= fall_seconds(amon.protocol.PieceKind.SMALL_BOX) + dt + 1e-9 && f.scuffs.len() == 4
+        assert same(body_matrix(f, 0), home) && same(lid_matrix(f, 0, 0), home) && f.moving.is_empty() && f.pieces[0].settling.is_none()
+        for one in f.scuffs { assert one.floor == 2.0 && one.from.y == 2.0 && one.kind == amon.protocol.ImpactKind.WOOD }
+    }
+}
+
+test "asentar antes de que esté el modelo no deja nada pendiente, y mejorar larga el material nuevo en el momento" {
+    let f = Field.new(1)
+    f.settle(77, false)
+    assert f.moving.is_empty()
+    f.set(box_at(1, 0))
+    f.settle(1, false)
+    run_field(mut f, TICK, TICK)
+    assert f.pieces[0].settling.is_none() && f.moving.is_empty() && f.scuffs.is_empty()
+    f.seen = amon.gfx.vec3(3.0, 3.0, -4.0)
+    let wall = Standing { piece: amon.protocol.PieceKind.WALL, tier: amon.protocol.Tier.STONE, ..door_at(2, 0) }
+    f.set(wall)
+    f.settle(2, true)
+    assert f.scuffs.len() == 8
+    for s in f.scuffs { assert s.kind == amon.protocol.ImpactKind.STONE }
+    // Muchas a la vez no pasan del cupo, y de lejos no se gasta en polvo.
+    for _ in 0..10 { f.settle(2, true) }
+    assert f.scuffs.len() == MAX_SCUFFS
+    f.scuffs.clear()
+    f.seen = amon.gfx.vec3(300.0, 3.0, -4.0)
+    f.settle(2, true)
+    assert f.scuffs.is_empty()
+}
+
+test "el borde suelta unas pocas cosas, no una nube" {
+    let d = Debris.new()
+    d.patch = Patch { x: 1.0, z: 2.0, y: 3.0 }
+    let edge = Scuff { kind: amon.protocol.ImpactKind.WOOD, from: amon.gfx.Vec3 {}, to: amon.gfx.vec3(3.0, 0.0, 0.0), out: amon.gfx.vec3(0.0, 0.0, -1.0), floor: 0.0, bits: 1.7, dust: 0.2 }
+    for _ in 0..2 { d.scuff(edge) }
+    let puffs: u32 = 0
+    for p in d.dust { if p.left > 0.0 { puffs += 1 } }
+    assert d.count() >= 8 && d.count() <= 13 && puffs >= 2 && puffs <= 6
+    // El suelo del próximo golpe sigue siendo el suyo.
+    assert d.patch.y == 3.0
+    // Solo polvo: ni una astilla.
+    let soft = Debris.new()
+    for _ in 0..20 { soft.scuff(Scuff { kind: 0, ..edge }) }
+    assert soft.count() == 0 && soft.alive
+}

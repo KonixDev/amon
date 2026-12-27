@@ -3,7 +3,8 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } fr
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const blood = new URL('../../', import.meta.url).pathname
+/** `AMON_COPIA` = otra copia de `blood/` (la de `AISLADO`), para no arrastrar lo que otro tiene a medio hacer. */
+const blood = process.env['AMON_COPIA'] ?? new URL('../../', import.meta.url).pathname
 export const assets = new URL('../../../assets/', import.meta.url).pathname
 
 const MANIFEST = `Package {
@@ -42,6 +43,12 @@ pub fn replay(h: u64, item: u32, ms: f64, kind: u32, aim: u32) { amon.entities.d
 pub fn pose(h: u64, item: u32, ax: f64, ay: f64, az: f64, ux: f64, uy: f64, uz: f64, ex: f64, ey: f64, ez: f64, reach: f64) {
     amon.entities.demo.pose(h, item, [ax, ay, az], [ux, uy, uz], [ex, ey, ez], reach)
 }
+@export("demo_gesture")
+pub fn gesture(h: u64, item: u32, which: u32, ms: f64, end: f64, aim: u32, calm: u32, fov: f64) { amon.entities.demo.gesture(h, item, which, ms, end, aim, calm, fov) }
+@export("demo_hand")
+pub fn hand(h: u64, which: u32, slot: u32, pose: i32, ax: f64, ay: f64, az: f64, fx: f64, fy: f64, fz: f64, px: f64, py: f64, pz: f64, wx: f64, wy: f64, wz: f64) {
+    amon.entities.demo.hand(h, which, slot, pose, [ax, ay, az], [fx, fy, fz], [px, py, pz], [wx, wy, wz])
+}
 @export("demo_freeze")
 pub fn freeze(h: u64, item: u32, ms: f64, end: u32) { amon.entities.demo.freeze(h, item, ms, end) }
 `
@@ -49,6 +56,8 @@ pub fn freeze(h: u64, item: u32, ms: f64, end: u32) { amon.entities.demo.freeze(
 /** Devuelve la carpeta con `demo.wasm`. */
 export function build(): string {
   const folder = join(tmpdir(), `amon-entities-demo-${Bun.hash(blood).toString(36)}`)
+  // Para sacar otra tanda, o probar otras poses, sin compilar de nuevo.
+  if (process.argv.includes('--sin-armar') && existsSync(join(folder, 'demo.wasm'))) return folder
   const copy = join(folder, 'blood')
   const members = ['config', 'worldgen', 'protocol', 'sim', 'game', 'golden', 'web', 'gfx', 'entities']
   for (const name of [...members, 'scripts', 'demo']) {

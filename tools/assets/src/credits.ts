@@ -198,7 +198,7 @@ const OFL = 'SIL OFL 1.1'
 const FLOW = 'Imagen propia hecha con Google Flow'
 
 export const CREDITS: readonly Credit[] = [
-  { pattern: 'sounds/golpes.bin', origin: 'https://kenney.nl/assets/impact-sounds', author: 'Kenney', license: CC0, changes: 'Cada toma mezcla dos grabaciones de «Impact Sounds» con ruido y tonos hechos por código en este repo (blood/scripts/sonidos.ts); mono, 32 kHz, 16 bits, todas en un archivo' },
+  { pattern: 'sounds/golpes.bin', origin: 'https://kenney.nl/assets/impact-sounds', author: 'Kenney', license: CC0, changes: 'Cada toma mezcla grabaciones de «Impact Sounds» y de «RPG Audio» (https://kenney.nl/assets/rpg-audio, también CC0) con ruido y tonos hechos por código en este repo (blood/scripts/sonidos.ts); mono, 32 kHz, 16 bits, todas en un archivo' },
   { pattern: 'fonts/rajdhani-*.woff2', origin: 'https://github.com/itfoundry/rajdhani', author: 'Indian Type Foundry', license: OFL, changes: 'Subconjunto latino de Google Fonts, un archivo por grosor, sin cambios' },
   { pattern: 'fonts/rajdhani-OFL.txt', origin: 'https://github.com/google/fonts/tree/main/ofl/rajdhani', author: 'Indian Type Foundry', license: OFL, changes: 'Texto de la licencia' },
   { pattern: 'fonts/big-shoulders-stencil.woff2', origin: 'https://github.com/xotypeco/big_shoulders', author: 'The Big Shoulders Project Authors (XO Type Co)', license: OFL, changes: 'Subconjunto latino variable de Google Fonts, sin cambios' },

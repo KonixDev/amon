@@ -1,0 +1,314 @@
+/// Lo que responde: qué casilla late, el anillo, la caja que se vacía de una vez y lo que se siente al mover.
+namespace amon.ui
+
+priv fn crate_of(piece: u8) -> OpenContainer {
+    let open = box_of(piece, amon.protocol.ItemId.SCRAP, 0, 25)
+    open.slots[1] = slot_of(amon.protocol.ItemId.FUSE, 1)
+    open.slots[2] = slot_of(amon.protocol.ItemId.RED_CARD, 1)
+    open
+}
+priv fn military() -> OpenContainer { crate_of(amon.protocol.PieceKind.MILITARY_CRATE) }
+/// Jugando desde hace rato, con algo encima y con la caja abierta si la hay.
+priv fn settled(mut u: Ui, s: UiState) { for now in [0.0f64, 16.0, 5000.0] { let _ = u.draw(s, now) } }
+priv fn looting(piece: u8) -> UiState {
+    let s = playing()
+    s.panel = .Inventory
+    s.inventory[8] = slot_of(amon.protocol.ItemId.WOOD, 25)
+    s.stash.container = .Some(crate_of(piece))
+    s
+}
+priv fn put_inside(mut s: UiState, index: u64, slot: amon.protocol.InventorySlot) {
+    let .Some(open) = s.stash.container else { return }
+    let slots = open.slots.clone()
+    slots[index] = slot
+    s.stash.container = .Some(OpenContainer { piece_id: open.piece_id, piece: open.piece, on: open.on, slots })
+}
+/// Las casillas que laten porque sumaron, en orden de aparición.
+priv fn gains(u: Ui) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for e in u.view.pulses.live { if e.kind == .Gain { out.push(e.spot.number()) } }
+    out
+}
+/// La clase de una casilla propia o de la caja.
+priv fn class_at(page: str, attr: str, index: u32) -> str {
+    let end = page.find("\" $attr=\"$index\"") ?? 0
+    let from: str = page[..end].clone()
+    let parts = from.split("class=\"")
+    // Agarrarla también la elige para la ficha: eso se prueba en `pages_tests.blood`.
+    parts[parts.len() - 1].replace(" looked", "")
+}
+
+test "tomar todo: con la tecla, con el botón y mientras sube la tapa" {
+    for piece in [amon.protocol.PieceKind.MILITARY_CRATE, amon.protocol.PieceKind.LARGE_BOX] {
+        let u = fresh()
+        let s = looting(piece)
+        let page = page_of(mut u, s, 0.0)
+        assert page.contains("main take-all") && page.contains("<span>${ContainerText.TAKE_ALL}</span><kbd>F</kbd>") && !page.contains("disabled=\"\"><span>${ContainerText.TAKE_ALL}")
+        assert u.key(s, "KeyF", false)
+        tap(mut u, s, Act.TAKE_ALL, 0)
+        assert u.take_commands() == [UiCommand.TakeAll, UiCommand.TakeAll]
+        // Mantenerla no lo pide de nuevo, y el juego tampoco la ve.
+        assert u.key(s, "KeyF", true) && u.take_commands().is_empty()
+        s.panel = .None
+        assert !u.key(s, "KeyF", false)
+        s.stash.lifting_lid = true
+        assert u.key(s, "KeyF", false) && u.take_commands() == [UiCommand.TakeAll]
+    }
+}
+
+test "tomar todo: de una caja vacía no pide nada, y del horno, del suelo o muerto ni aparece" {
+    let u = fresh()
+    let s = looting(amon.protocol.PieceKind.MILITARY_CRATE)
+    s.stash.container = .Some(box_of(amon.protocol.PieceKind.MILITARY_CRATE, 0, 0, 0))
+    assert page_of(mut u, s, 0.0).contains("disabled=\"\"><span>${ContainerText.TAKE_ALL}")
+    assert u.key(s, "KeyF", false)
+    tap(mut u, s, Act.TAKE_ALL, 0)
+    assert u.take_commands().is_empty()
+    for piece in [amon.protocol.PieceKind.FURNACE, amon.protocol.PieceKind.TOOL_CUPBOARD, amon.protocol.PieceKind.RECYCLER] {
+        s.stash.container = .Some(box_of(piece, amon.protocol.ItemId.WOOD, 0, 5))
+        assert !page_of(mut u, s, 0.0).contains("take-all") && !u.key(s, "KeyF", false)
+        tap(mut u, s, Act.TAKE_ALL, 0)
+    }
+    s.stash.container = .None
+    // Sin caja la F es de la ficha: viste lo elegido, y sin nada elegido no hace nada.
+    assert u.key(s, "KeyF", false) && u.take_commands().is_empty()
+    let dead = looting(amon.protocol.PieceKind.SMALL_BOX)
+    dead.death = .Some(DeathInfo {})
+    assert !u.key(dead, "KeyF", false) && u.take_commands().is_empty()
+}
+
+test "la tecla de tomar todo se elige, y si es de otra acción manda la otra" {
+    let u = fresh()
+    let s = looting(amon.protocol.PieceKind.SMALL_BOX)
+    u.view.options.bind(Key.TAKE_ALL, "KeyZ")
+    assert page_of(mut u, s, 0.0).contains("<kbd>Z</kbd>")
+    assert !u.key(s, "KeyF", false) && u.key(s, "KeyZ", false) && u.take_commands() == [UiCommand.TakeAll]
+    u.view.options.bind(Key.CHAT, "KeyZ")
+    assert !u.key(s, "KeyZ", false) && u.take_commands().is_empty()
+    // La misma que usar: cierra.
+    u.view.options.bind(Key.TAKE_ALL, "KeyE")
+    assert u.key(s, "KeyE", false) && u.take_commands() == [UiCommand.ClosePanel]
+}
+
+test "la E cierra lo que se abrió con ella, y nada más" {
+    let u = fresh()
+    let s = looting(amon.protocol.PieceKind.FURNACE)
+    // Quien forzó la caja todavía la tiene apretada: las repetidas no cierran.
+    assert u.key(s, "KeyE", true) && u.take_commands().is_empty()
+    assert u.key(s, "KeyE", false) && u.take_commands() == [UiCommand.ClosePanel]
+    // El inventario solo, o la caja que todavía no entró.
+    s.stash.container = .None
+    assert !u.key(s, "KeyE", false)
+    let rising = looting(amon.protocol.PieceKind.SMALL_BOX)
+    rising.panel = .None
+    rising.stash.lifting_lid = true
+    assert !u.key(rising, "KeyE", false)
+    for panel in [Panel.Hammer, .Lock, .Map, .Plan] {
+        rising.panel = panel
+        assert !u.key(rising, "KeyE", false)
+    }
+    assert u.take_commands().is_empty()
+}
+
+test "late lo que sumó: juntar, apilar y lo que entra a la caja; no lo que baja ni las balas del cargador" {
+    let u = fresh()
+    let s = looting(amon.protocol.PieceKind.SMALL_BOX)
+    s.inventory[1] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.PISTOL_9MM, count: 1, extra: 3 }
+    s.inventory[9] = slot_of(amon.protocol.ItemId.AMMO_9MM, 38)
+    settled(mut u, s)
+    assert gains(u).is_empty()
+    s.inventory[8].count = 60
+    s.inventory[12] = slot_of(amon.protocol.ItemId.CLOTH, 4)
+    s.inventory[9].count = 29
+    s.inventory[1].extra = 12
+    put_inside(mut s, 5, slot_of(amon.protocol.ItemId.STONE, 10))
+    put_inside(mut s, 0, slot_of(amon.protocol.ItemId.SCRAP, 5))
+    let page = page_of(mut u, s, 5100.0)
+    assert gains(u) == [own(8).number(), own(12).number(), there(5).number()]
+    assert class_at(page, "data-slot", 8) == "slot got even" && class_at(page, "data-box", 5) == "slot got even"
+    assert class_at(page, "data-slot", 9) == "slot" && class_at(page, "data-slot", 1) == "slot" && class_at(page, "data-box", 0) == "slot"
+    // Otra vez, antes de que termine: con el otro nombre arranca de nuevo.
+    s.inventory[8].count = 61
+    assert class_at(page_of(mut u, s, 5150.0), "data-slot", 8) == "slot got odd"
+    // Mientras late el árbol no cambia; al terminar cambia una vez.
+    assert !u.draw(s, 5166.0) && !u.draw(s, 5200.0) && u.draw(s, 5600.0) && !u.draw(s, 5616.0)
+    assert u.view.pulses.live.is_empty()
+}
+
+test "la barra rápida late sin abrir nada; al entrar, al reconectar y al volver de la muerte no" {
+    let u = fresh()
+    let s = UiState.new()
+    s.screen = .Loading
+    let _ = u.draw(s, 0.0)
+    s.inventory[0] = slot_of(amon.protocol.ItemId.ROCK, 1)
+    let _ = u.draw(s, 10_000.0)
+    s.screen = .Game
+    s.locked = true
+    s.worn[1] = amon.protocol.ItemId.COAT
+    s.inventory[1] = slot_of(amon.protocol.ItemId.TORCH, 1)
+    let _ = u.draw(s, 10_100.0)
+    assert u.view.pulses.live.is_empty()
+    s.inventory[4] = slot_of(amon.protocol.ItemId.BANDAGE, 2)
+    assert page_of(mut u, s, 11_000.0).count("slot got even") == 1
+    s.retry = 1
+    let _ = u.draw(s, 12_000.0)
+    s.retry = 0
+    s.inventory[5] = slot_of(amon.protocol.ItemId.WOOD, 9)
+    let _ = u.draw(s, 12_016.0)
+    s.death = .Some(DeathInfo {})
+    s.inventory = amon.game.create_inventory(amon.protocol.INVENTORY_SLOTS)
+    let _ = u.draw(s, 13_000.0)
+    s.death = .None
+    let _ = u.draw(s, 14_000.0)
+    s.inventory[0] = slot_of(amon.protocol.ItemId.ROCK, 1)
+    let _ = u.draw(s, 14_050.0)
+    assert u.view.pulses.live.is_empty()
+}
+
+test "abrir otra caja no late; ponerse algo, sí" {
+    let u = fresh()
+    let s = looting(amon.protocol.PieceKind.SMALL_BOX)
+    settled(mut u, s)
+    s.stash.container = .Some(OpenContainer { piece_id: 99, ..military() })
+    let _ = u.draw(s, 5100.0)
+    s.stash.container = .None
+    let _ = u.draw(s, 5200.0)
+    s.stash.container = .Some(military())
+    let _ = u.draw(s, 5300.0)
+    assert u.view.pulses.live.is_empty()
+    s.worn[1] = amon.protocol.ItemId.COAT
+    let _ = u.draw(s, 5400.0)
+    assert gains(u) == [Spot { side: WORN_SIDE, index: 1 }.number()]
+}
+
+test "mover adentro de lo propio: acusa el destino, una vez, y no la casilla de donde salió" {
+    let u = fresh()
+    let s = playing()
+    s.panel = .Inventory
+    s.inventory[8] = slot_of(amon.protocol.ItemId.WOOD, 25)
+    s.inventory[9] = slot_of(amon.protocol.ItemId.STONE, 7)
+    settled(mut u, s)
+    press(mut u, s, own(8), 0, 0)
+    u.event(s, act(Act.SLOT, 8), On.RELEASE.to_u32(), [9, 0, 0, 0, 0], 0.0, 0.0, 6000.0)
+    assert u.take_commands() == [UiCommand.Feel { what: Feel.GRAB }, UiCommand.Move { from: 8, to: 9, count: 25 }, UiCommand.Feel { what: Feel.DROP }]
+    assert class_at(page_of(mut u, s, 6000.0), "data-slot", 9) == "slot land even"
+    // Contesta el servidor: se cruzaron.
+    s.inventory[8] = slot_of(amon.protocol.ItemId.STONE, 7)
+    s.inventory[9] = slot_of(amon.protocol.ItemId.WOOD, 25)
+    let page = page_of(mut u, s, 6050.0)
+    assert class_at(page, "data-slot", 9) == "slot land even" && class_at(page, "data-slot", 8) == "slot"
+    // Con más demora, late cuando llega: si no, aparecería sin que nada lo diga.
+    press(mut u, s, own(9), 0, 0)
+    u.event(s, act(Act.SLOT, 9), On.RELEASE.to_u32(), [20, 0, 0, 0, 0], 0.0, 0.0, 7000.0)
+    let _ = u.draw(s, 7000.0)
+    s.inventory[9] = amon.protocol.InventorySlot {}
+    s.inventory[20] = slot_of(amon.protocol.ItemId.WOOD, 25)
+    let _ = u.draw(s, 7400.0)
+    assert gains(u) == [own(20).number()]
+}
+
+test "donde no va se sacude y avisa; dejarlo donde estaba no hace nada" {
+    let u = fresh()
+    let s = looting(amon.protocol.PieceKind.MILITARY_CRATE)
+    settled(mut u, s)
+    press(mut u, s, own(8), 0, 0)
+    drag_to(mut u, s, own(8), On.RELEASE, .Some(there(6)), 0)
+    assert u.take_commands() == [UiCommand.Feel { what: Feel.GRAB }, UiCommand.Feel { what: Feel.DENY }]
+    assert class_at(page_of(mut u, s, 0.0), "data-box", 6) == "slot shake even"
+    // Al otro lado con Shift, tampoco: se sacude la que se tocó. Y de la caja no se tira.
+    press(mut u, s, own(8), 0, 1)
+    press(mut u, s, there(1), 0, 0)
+    drag_to(mut u, s, there(1), On.RELEASE, .None, 1)
+    assert u.take_commands() == [UiCommand.Feel { what: Feel.DENY }, UiCommand.Feel { what: Feel.GRAB }, UiCommand.Feel { what: Feel.DENY }]
+    let page = page_of(mut u, s, 0.0)
+    assert class_at(page, "data-slot", 8) == "slot shake even" && class_at(page, "data-box", 1) == "slot shake even"
+    press(mut u, s, own(8), 0, 0)
+    drag_to(mut u, s, own(8), On.RELEASE, .Some(own(8)), 0)
+    assert u.take_commands() == [UiCommand.Feel { what: Feel.GRAB }]
+}
+
+test "partir: se ve lo que queda y lo que se lleva, también de a uno" {
+    let u = fresh()
+    let s = looting(amon.protocol.PieceKind.SMALL_BOX)
+    s.inventory[8].count = 25
+    s.inventory[10] = slot_of(amon.protocol.ItemId.MEDKIT, 2)
+    settled(mut u, s)
+    press(mut u, s, own(8), 2, 0)
+    let page = page_of(mut u, s, 5000.0)
+    assert class_at(page, "data-slot", 8) == "slot split" && page.contains("<b>12</b>") && page.contains("<b>13</b>")
+    drag_to(mut u, s, own(8), On.CANCEL, .None, 0)
+    press(mut u, s, own(10), 2, 0)
+    let pair = page_of(mut u, s, 5000.0)
+    assert class_at(pair, "data-slot", 10) == "slot split" && pair.count("medkit.webp\" alt=\"\" draggable=\"false\"></img><b>1</b>") == 2
+    drag_to(mut u, s, own(10), On.CANCEL, .None, 0)
+    // De uno solo no hay mitad.
+    press(mut u, s, there(1), 2, 0)
+    assert class_at(page_of(mut u, s, 5000.0), "data-box", 1) == "slot taken"
+    assert u.take_commands() == [UiCommand.Feel { what: Feel.SPLIT }, UiCommand.Feel { what: Feel.SPLIT }, UiCommand.Feel { what: Feel.GRAB }]
+}
+
+test "lo de la caja aparece de a uno, según lo que vale; lo tocado no vuelve a aparecer" {
+    let u = fresh()
+    let s = looting(amon.protocol.PieceKind.MILITARY_CRATE)
+    s.stash.reveal = [0.0, 60.0, 120.0, -1.0, 180.0]
+    s.stash.reveal_at = 9000.0
+    let _ = u.draw(s, 8000.0)
+    let page = page_of(mut u, s, 9000.0)
+    assert class_at(page, "data-box", 0) == "slot reveal" && class_at(page, "data-box", 1) == "slot reveal good" && class_at(page, "data-box", 2) == "slot reveal prize"
+    assert page.contains("--v=\"60ms\"") && page.contains("--v=\"120ms\"")
+    // Las vacías y las que ya están no llevan nada.
+    assert page.count(" reveal") == 3
+    assert !u.draw(s, 9016.0)
+    // Se agarra antes de que aparezca, y si vuelve a su lugar ya está.
+    press(mut u, s, there(2), 0, 0)
+    assert u.view.drag.is_some()
+    drag_to(mut u, s, there(2), On.RELEASE, .Some(there(2)), 0)
+    assert class_at(page_of(mut u, s, 9050.0), "data-box", 2) == "slot"
+    let card = slot_of(amon.protocol.ItemId.RED_CARD, 1)
+    put_inside(mut s, 1, amon.protocol.InventorySlot {})
+    let _ = u.draw(s, 9060.0)
+    put_inside(mut s, 1, card)
+    assert !class_at(page_of(mut u, s, 9070.0), "data-box", 1).contains("reveal")
+    // Al vaciarse la lista solo se van las clases.
+    let _ = u.draw(s, 9900.0)
+    s.stash.reveal = []
+    let after = page_of(mut u, s, 9916.0)
+    assert !after.contains("reveal") && !after.contains("got") && after.contains("red_card")
+    // Otra caja, o la misma abierta de nuevo, aparece entera.
+    s.stash.container = .None
+    let _ = u.draw(s, 9950.0)
+    s.stash.container = .Some(military())
+    s.stash.reveal = [0.0, 60.0, 120.0]
+    assert page_of(mut u, s, 9960.0).count(" reveal") == 3
+}
+
+test "forzar: el cartel, el anillo que se llena y cómo termina" {
+    let u = fresh()
+    let s = playing()
+    let crate = piece_of(amon.protocol.PieceKind.MILITARY_CRATE, 0, 100, 0)
+    s.target = target_of(crate, 0, s.inventory, true)
+    let page = page_of(mut u, s, 0.0)
+    assert page.contains("<kbd>E</kbd> mantené para forzar") && !page.contains("class=\"force")
+    s.forcing = .Some(ForceRing { key: 3, ms: 1200.0 })
+    assert page_of(mut u, s, 100.0).contains("class=\"force\" --v=\"1200ms\"")
+    assert !u.draw(s, 700.0)
+    // Soltó: se apaga y se va.
+    s.forcing = .None
+    assert page_of(mut u, s, 716.0).contains("force cut")
+    assert !page_of(mut u, s, 900.0).contains("class=\"force")
+    s.forcing = .Some(ForceRing { key: 4, ms: 1200.0 })
+    let _ = u.draw(s, 1000.0)
+    s.forcing = .None
+    assert page_of(mut u, s, 2180.0).contains("force done")
+    // Otra enseguida arranca de cero.
+    s.forcing = .Some(ForceRing { key: 5, ms: 600.0 })
+    let next = page_of(mut u, s, 2200.0)
+    assert next.contains("class=\"force\" --v=\"600ms\"") && next.count("class=\"force") == 1
+    s.forcing = .None
+    s.panel = .Inventory
+    assert !page_of(mut u, s, 2300.0).contains("class=\"force")
+    // Forzada, abre al toque.
+    s.panel = .None
+    s.target = target_of(amon.protocol.BuildPiece { state: amon.protocol.PieceState.FORCED, ..crate }, 0, s.inventory, true)
+    assert page_of(mut u, s, 3000.0).contains("<kbd>E</kbd> Abrir")
+}

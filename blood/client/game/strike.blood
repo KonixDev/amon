@@ -135,14 +135,27 @@ priv fn whoosh_of(item: u8) -> (f64, f64) {
 }
 
 /// Hacia dónde mira el golpe para el servidor: a lo mismo que se ve, pero sobre su cilindro.
-priv fn Game.solid_aim(g: Game, hit: Option<Struck>) -> (f64, f64) {
+fn Game.solid_aim(g: Game, hit: Option<Struck>) -> (f64, f64) {
     let raw = (g.controls.yaw, g.controls.pitch)
     let .Some(s) = hit else { return raw }
     let .Some(at) = s.solid else { return raw }
     let p = g.predictor.state
     let dx = at.x - p.x
     let dz = at.z - p.z
+    // Corregida, la mira puede cruzarse con alguien pegado a la cruz: ese golpe no era para él.
+    if g.someone_before(p, at) { return raw }
     (std.f64.atan2(-dx, -dz), std.f64.atan2(at.y - p.y - amon.sim.eye_height(p.crouching), dx.hypot(dz)))
+}
+
+/// ¿Hay alguien vivo entre los ojos y `at`?
+priv fn Game.someone_before(g: Game, p: amon.sim.PlayerState, at: amon.protocol.Vec3) -> bool {
+    let line = amon.sim.ray_between(p.x, p.y + amon.sim.eye_height(p.crouching), p.z, at.x, at.y, at.z)
+    let hit = amon.sim.RayHit { distance: line.max }
+    for r in g.remotes {
+        if !r.seen || r.pose.flags & amon.protocol.PlayerFlag.DEAD != 0 { continue }
+        if amon.sim.raycast_player(amon.sim.PlayerPose { x: r.pose.x, y: r.pose.y, z: r.pose.z, crouching: r.pose.flags & amon.protocol.PlayerFlag.CROUCHING != 0 }, r.id, line, mut hit) { return true }
+    }
+    g.beast_struck(line, line.max).is_some()
 }
 
 /// Muestra todo lo que da un golpe: mano, cámara, ruido y lo que salta.
@@ -417,18 +430,26 @@ pub fn Game.spot_changed(mut g: Game, resource_id: u32, pos: amon.protocol.Vec3,
     g.strikes.spot = if left_ms <= 0.0 || !is_near_world(pos) { .None } else { .Some(SpotSeen { resource_id, pos, streak, until: now + left_ms }) }
 }
 
-/// La marca, sobre el tronco que se ve.
-pub fn Game.spot_shown(g: Game, s: SpotSeen) -> amon.gfx.Vec3 {
-    let shift = g.trunk_shift(s.resource_id, s.pos)
-    amon.gfx.vec3(s.pos.x + shift.x, s.pos.y, s.pos.z + shift.z)
+/// La marca, apoyada en el tronco o la piedra que se ven, sobre la línea que va del ojo a donde la cuenta el servidor.
+priv fn Game.spot_mark(g: Game, s: SpotSeen) -> amon.entities.SpotMark {
+    let at = amon.gfx.vec3(s.pos.x, s.pos.y, s.pos.z)
+    let plain = amon.entities.SpotMark { at, streak: s.streak }
+    if g.scene.world.views.is_empty() { return plain }
+    let p = g.predictor.state
+    let eye = amon.gfx.vec3(p.x, p.y + amon.sim.eye_height(p.crouching), p.z)
+    let .Some(f) = g.scene.world.views[0].face_of(s.resource_id, eye, at, amon.entities.SPOT_RING) else { return plain }
+    // De costado se apaga: del otro lado del tronco no hay nada que marcar.
+    amon.entities.SpotMark { at: f.at, streak: s.streak, fade: (f.facing / 0.15).min(1.0), normal: f.normal, up: f.up, bend: f.bend, size: f.size }
 }
+pub fn Game.spot_shown(g: Game, s: SpotSeen) -> amon.gfx.Vec3 { g.spot_mark(s).at }
 
 /// Lo que hay que dibujar de la marca en este cuadro.
 pub fn Game.show_spot(mut g: Game, now: f64) {
     let shown: Option<amon.entities.SpotMark> = .None
     if g.strikes.spot is .Some(s) && now >= s.hidden_until && !g.dead {
         let left = s.until - now
-        shown = .Some(amon.entities.SpotMark { at: g.spot_shown(s), streak: s.streak, fade: (left / 1200.0).min(1.0).max(0.0) })
+        let mark = g.spot_mark(s)
+        shown = .Some(amon.entities.SpotMark { fade: mark.fade * (left / 1200.0).min(1.0).max(0.0), ..mark })
     }
     for e in mut g.entities { e.set_spot(shown) }
 }

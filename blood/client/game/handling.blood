@@ -1,0 +1,236 @@
+/// Las manos sobre el mundo: forzar una caja, esperar a que suba la tapa, mostrar lo que hay de a uno, y a qué suena cada
+/// tapa, puerta y pieza. Lo que decide es del servidor; esto lo acompaña.
+namespace amon.client
+
+/// Todo el botín aparece en menos de medio segundo: el último arranca como mucho a los `REVEAL_SPAN_MS`, y su brillo dura lo demás.
+const REVEAL_SPAN_MS: f64 = 200.0
+/// Entre uno y otro, si son pocos.
+const REVEAL_STEP_MS: f64 = 55.0
+const REVEAL_TAIL_MS: f64 = 300.0
+/// Cuánto después de arrancar se ve cada uno: el ruido va con eso.
+const REVEAL_POP_MS: f64 = 45.0
+/// Una tapa que ya está así de arriba no se espera.
+const LID_UP: f64 = 0.85
+/// Un corte propio que en este rato no se confirmó es porque la caja ya no se estaba forzando.
+const LET_GO_MS: f64 = 1500.0
+
+/// La caja que se está forzando, desde cuándo y cuántos tirones ya sonaron.
+@derive(Copy)
+priv struct Prying { piece: u32, kind: u8, since: f64, pulls: u32 = 0 }
+/// Lo que falta que aparezca y suene; `worth`: `amon.game.worth_of`.
+@derive(Copy)
+priv struct LootTick { at: f64, worth: u8 }
+
+pub struct Handling {
+    prying: Option<Prying> = .None
+    /// Cortes que pidió uno y el servidor todavía no confirmó, y hasta cuándo se esperan.
+    let_go: u32 = 0
+    let_go_until: f64 = 0.0
+    /// Cuándo entra el panel de la caja cuya tapa está subiendo.
+    panel_at: Option<f64> = .None
+    ticks: Vec<LootTick> = []
+    reveal_until: f64 = 0.0
+    knocks: Vec<amon.entities.Knock> = []
+}
+
+pub fn Game.gesture(mut g: Game, which: amon.entities.Gesture) { for e in mut g.entities { e.gesture(which) } }
+
+// ——— Forzar ———
+
+/// La E sobre una caja sellada: el anillo arranca ya; el tiempo que vale es el del servidor.
+pub fn Game.pry(mut g: Game, target: amon.ui.Target, now: f64) {
+    if g.handling.prying.is_some() { return }
+    if !g.conn.online() { return }
+    g.use_piece(target.id, amon.protocol.UseAction.FORCE, "")
+    g.cancel_blow()
+    g.handling.prying = .Some(Prying { piece: target.id, kind: target.piece, since: now })
+    let key = next_key(mut g)
+    g.ui.forcing = .Some(amon.ui.ForceRing { key, ms: target.force_ms })
+    g.gesture(.Force)
+}
+
+/// `tell` = la soltó la persona; si no, ya lo sabe el servidor.
+pub fn Game.stop_prying(mut g: Game, tell: bool, now: f64) {
+    let .Some(p) = g.handling.prying else { return }
+    g.handling.prying = .None
+    g.ui.forcing = .None
+    for e in mut g.entities { e.end_gesture() }
+    // Lo pedido sigue en pie: si justo cedió, la caja llega igual y se muestra.
+    if !tell || !g.conn.send(.Use { piece_id: p.piece, action: amon.protocol.UseAction.LET_GO, code: "" }) { return }
+    g.stash.used(p.piece, amon.protocol.UseAction.LET_GO)
+    g.handling.let_go = if now < g.handling.let_go_until { g.handling.let_go + 1 } else { 1 }
+    g.handling.let_go_until = now + LET_GO_MS
+}
+
+/// `Forcing` con 0: se cortó, o ya está. El que contesta a un corte propio no apaga el intento que vino después.
+pub fn Game.forcing_changed(mut g: Game, piece_id: u32, left_ms: f64, now: f64) {
+    if left_ms > 0.0 { return }
+    if g.handling.let_go > 0 && now < g.handling.let_go_until {
+        g.handling.let_go -= 1
+        return
+    }
+    if g.handling.prying is .Some(p) && p.piece == piece_id { g.stop_prying(false, now) }
+}
+
+/// Una vez por paso: se suelta sola si dejó de mirarla o de apretar.
+pub fn Game.hold_prying(mut g: Game, now: f64) {
+    let .Some(p) = g.handling.prying else { return }
+    let same = if g.ui.target is .Some(t) { t.id == p.piece } else { false }
+    if !g.controls.interacting || !same { g.stop_prying(true, now) }
+}
+
+/// ¿De hierro? Suena y pesa distinto.
+priv fn is_iron(piece: u8) -> bool { piece == amon.protocol.PieceKind.MILITARY_CRATE || piece == amon.protocol.PieceKind.ELITE_CRATE }
+
+/// Cada tirón: ruido y un sacudón mínimo, más fuertes cuanto más cerca de ceder.
+priv fn Game.hear_prying(mut g: Game, now: f64) {
+    let .Some(p) = g.handling.prying else { return }
+    let pulls = p.pulls
+    for e in g.entities { pulls = e.view.pulls() }
+    if pulls <= p.pulls { return }
+    g.handling.prying = .Some(Prying { pulls, ..p })
+    let effort = std.f64.min((now - p.since) / std.f64.max(amon.game.force_ms(p.kind), 1.0), 1.0)
+    let at: Option<amon.protocol.Vec3> = if g.scene.world.find_piece(p.piece) is .Some(piece) { .Some(piece.pos) } else { .None }
+    g.sounds.play_at(if is_iron(p.kind) { Sound.PRY_IRON } else { Sound.PRY }, at, 0.65 + effort * 0.45, 0.94 + effort * 0.14)
+    g.body.jolt(0.035 + effort * 0.05, 0.3)
+}
+
+// ——— La tapa y el panel ———
+
+/// Llegó lo que hay adentro. El panel espera a que la tapa esté arriba; mientras, ya se puede tomar todo.
+pub fn Game.box_opened(mut g: Game, piece_id: u32, piece: u8, now: f64) {
+    let up: f64 = 1.0
+    for e in g.entities { up = e.field.open_of(piece_id) }
+    let wait = if up >= LID_UP { 0.0 } else { amon.game.lid_ms(piece) * (1.0 - up) }
+    if wait <= 0.0 || g.ui.panel != .None {
+        g.show_box(now)
+        return
+    }
+    g.ui.stash.lifting_lid = true
+    g.handling.panel_at = .Some(now + wait)
+}
+
+/// Entra el panel y, si es una caja del mundo, lo de adentro aparece de a uno.
+priv fn Game.show_box(mut g: Game, now: f64) {
+    g.handling.panel_at = .None
+    g.ui.stash.lifting_lid = false
+    g.handling.ticks.clear()
+    let delays: Vec<f64> = []
+    if g.ui.stash.container is .Some(open) && amon.game.force_ms(open.piece) > 0.0 {
+        let count: u32 = 0
+        for s in open.slots { if s.item != amon.protocol.ItemId.NONE { count += 1 } }
+        let step = if count > 1 { std.f64.min(REVEAL_STEP_MS, REVEAL_SPAN_MS / (count - 1).to_f64()) } else { 0.0 }
+        let k: f64 = 0.0
+        for s in open.slots {
+            if s.item == amon.protocol.ItemId.NONE {
+                delays.push(-1.0)
+                continue
+            }
+            delays.push(k * step)
+            g.handling.ticks.push(LootTick { at: now + k * step + REVEAL_POP_MS, worth: amon.game.worth_of(s.item) })
+            k += 1.0
+        }
+        if count == 0 { delays.clear() }
+    }
+    g.handling.reveal_until = now + REVEAL_SPAN_MS + REVEAL_TAIL_MS
+    g.ui.stash.reveal = move delays
+    g.ui.stash.reveal_at = now
+    if g.ui.panel == .None && !g.dead { g.open_panel(.Inventory, now) }
+    // Mientras llegaba se abrió el chat, o se murió: no hay dónde mostrarlo.
+    else if g.ui.panel != .Inventory { g.close_stash() }
+}
+
+/// Se cerró, se murió o volvió a entrar: nada queda por aparecer.
+pub fn Game.forget_box(mut g: Game) {
+    g.handling.panel_at = .None
+    g.handling.ticks.clear()
+    g.ui.stash.lifting_lid = false
+    g.ui.stash.reveal.clear()
+}
+
+/// Un cuadro: el panel que espera, los ruidos del botín y los golpes de tapas y puertas.
+pub fn Game.step_handling(mut g: Game, now: f64) {
+    g.hear_prying(now)
+    if g.handling.panel_at is .Some(at) && now >= at {
+        if g.ui.stash.container.is_some() { g.show_box(now) } else { g.forget_box() }
+    }
+    while !g.handling.ticks.is_empty() && now >= g.handling.ticks[0].at {
+        let tick = g.handling.ticks[0]
+        let _ = g.handling.ticks.try_remove(0)
+        g.sounds.play(match tick.worth { 0 => Sound.LOOT, 1 => Sound.LOOT_GOOD, _ => Sound.LOOT_RARE }, .None, 1.0)
+    }
+    if !g.ui.stash.reveal.is_empty() && now >= g.handling.reveal_until { g.ui.stash.reveal.clear() }
+    g.handling.knocks.clear()
+    for e in mut g.entities { e.take_knocks(mut g.handling.knocks) }
+    for k in g.handling.knocks {
+        let (sound, rate) = knock_sound(k.piece, k.tier, k.closing)
+        if sound == Sound.EMPTY { continue }
+        // Contra el tope de la bisagra es apenas un toque.
+        g.sounds.play_at(sound, .Some(amon.protocol.Vec3 { x: k.at.x, y: k.at.y, z: k.at.z }), k.power * (if k.closing { 1.0 } else { 0.3 }), rate * (if k.closing { 1.0 } else { 1.25 }))
+    }
+}
+
+// ——— A qué suena cada cosa ———
+
+/// Cuánto más grave o aguda es la misma toma: lo grande y lo pesado, más grave.
+priv fn lid_pitch(piece: u8) -> f64 {
+    match piece {
+        amon.protocol.PieceKind.SMALL_BOX => 1.08
+        amon.protocol.PieceKind.LARGE_BOX => 0.88
+        amon.protocol.PieceKind.ELITE_CRATE => 0.84
+        _ => 1.0
+    }
+}
+/// Empieza a moverse. `.None` = esa pieza no tiene bisagra que se escuche acá: la de acero suena en `rooms.blood`.
+pub fn hinge_sound(piece: u8, tier: u8) -> Option<(u8, f64)> {
+    if piece == amon.protocol.PieceKind.DOOR { return .Some((if tier == amon.protocol.Tier.METAL { Sound.DOOR_IRON_OPEN } else { Sound.DOOR_OPEN }, 1.0)) }
+    if !amon.game.has_lid(piece) { return .None }
+    .Some((if is_iron(piece) { Sound.LID_IRON_OPEN } else if piece == amon.protocol.PieceKind.SCRAP_CRATE { Sound.LID_SCRAP_OPEN } else { Sound.LID_WOOD_OPEN }, lid_pitch(piece)))
+}
+/// Pega contra su tope. `Sound.EMPTY` = nada.
+priv fn knock_sound(piece: u8, tier: u8, closing: bool) -> (u8, f64) {
+    if piece == amon.protocol.PieceKind.DOOR { return (if tier == amon.protocol.Tier.METAL { Sound.DOOR_IRON_CLOSE } else { Sound.DOOR_CLOSE }, 1.0) }
+    if !amon.game.has_lid(piece) { return (Sound.EMPTY, 1.0) }
+    (if is_iron(piece) { Sound.LID_IRON_CLOSE } else if piece == amon.protocol.PieceKind.SCRAP_CRATE { Sound.LID_SCRAP_CLOSE } else { Sound.LID_WOOD_CLOSE }, lid_pitch(piece))
+}
+/// Una pieza que asienta, según de qué es.
+pub fn set_sound(piece: u8, tier: u8) -> u8 {
+    match amon.game.impact_of_piece(piece, tier) {
+        amon.protocol.ImpactKind.STONE => Sound.SET_STONE
+        amon.protocol.ImpactKind.METAL => Sound.SET_METAL
+        _ => Sound.SET_WOOD
+    }
+}
+
+/// Cambió el estado de una tapa o de una puerta: la bisagra suena al arrancar; el golpe, cuando llega (`Knock`).
+pub fn Game.hear_hinge(mut g: Game, old: amon.protocol.BuildPiece, next: amon.protocol.BuildPiece) {
+    if ((old.state ^ next.state) & amon.protocol.PieceState.OPEN) == 0 { return }
+    let .Some((sound, rate)) = hinge_sound(next.piece, next.tier) else { return }
+    let opening = (next.state & amon.protocol.PieceState.OPEN) != 0
+    g.sounds.play_at(sound, .Some(old.pos), if opening { 1.0 } else { 0.3 }, if opening { rate } else { rate * 1.2 })
+}
+
+/// Alguien la acaba de poner, o la subió de nivel (`raised`): cae a su lugar con su ruido.
+pub fn Game.piece_placed(mut g: Game, p: amon.protocol.BuildPiece, raised: bool) {
+    for e in mut g.entities { e.settle_piece(p.id, raised) }
+    let wait = if raised { 0.0 } else { amon.entities.fall_seconds(p.piece) }
+    let big = amon.game.piece_def(p.piece).group == amon.game.PieceGroup.Structure
+    g.sounds.play_later(set_sound(p.piece, p.tier), .Some(p.pos), if big { 1.0 } else { 0.75 }, if big { 0.94 } else { 1.12 }, wait)
+}
+
+/// Lo que se siente en el inventario.
+pub fn Game.feel(mut g: Game, what: u8) {
+    match what {
+        amon.ui.Feel.GRAB => g.sounds.play(Sound.GRAB, .None, 1.0)
+        amon.ui.Feel.DROP => g.sounds.play(Sound.DROP, .None, 1.0)
+        amon.ui.Feel.SPLIT => g.sounds.play(Sound.SPLIT, .None, 1.0)
+        _ => g.sounds.play(Sound.EMPTY, .None, 0.6)
+    }
+}
+
+/// Qué hace la mano al usar una pieza.
+pub fn gesture_of(piece: u8, tap: amon.ui.UseLabel) -> amon.entities.Gesture {
+    if tap == .TakeLoose { return .Lift }
+    if piece == amon.protocol.PieceKind.DOOR && tap != .AddLock { return .Push }
+    .Touch
+}

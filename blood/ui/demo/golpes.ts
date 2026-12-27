@@ -2,6 +2,7 @@
  * Los golpes en Chrome de verdad, contra un servidor Blood. Dos órdenes, de alrededor de un minuto cada una:
  *   tiras [objeto…]    el golpe de cada herramienta contra un árbol, una piedra y un mineral, cuadro por cuadro
  *   video [arbol|piedra|mineral]    juntarlo entero, siguiendo la marca si la hay, a 30 cuadros por segundo
+ *   marcas [vuelta]    seis golpes seguidos a un árbol, una piedra y un mineral, siguiendo la marca: dónde queda cada una
  *   medir              dos jugadores y 100 ms de ida y vuelta: cuánto pasa del contacto al ruido, y el punto marcado
  *
  *   AMON_SERVIDOR=<binario> bun blood/ui/demo/golpes.ts <carpeta> <tiras|video|medir> [hacha pico …]
@@ -9,17 +10,17 @@
  * Con `AMON_CLIENT` de una versión vieja saca las mismas tiras de antes: el reloj lo maneja la página, no el juego.
  */
 import { mkdirSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { connect, createServer } from 'node:net'
-import type { AddressInfo } from 'node:net'
 import { join, resolve } from 'node:path'
 import type { Page } from 'playwright'
 import type { Spot } from '../../../tools/e2e/src/lib.ts'
+import type { Clock, Heard } from './reloj.ts'
 
 process.env['AMON_CLIENT'] ??= resolve(import.meta.dir, '../../dist/client')
 if (!process.env['AMON_SERVIDOR']) throw new Error('falta AMON_SERVIDOR: el binario del servidor Blood')
 const { createInventory } = await import('../../../shared/src/game/index.ts')
 const { ItemId } = await import('../../../shared/src/protocol/index.ts')
-const { TestServer, check, closeAll, countOf, eventually, lookAt, openChrome, scenario, select, stateOf, submitEntry, use, waitForGame } = await import('../../../tools/e2e/src/lib.ts')
+const { TestServer, check, closeAll, countOf, eventually, lookAt, scenario, select, stateOf, use } = await import('../../../tools/e2e/src/lib.ts')
+const { enter: enterAt, slowWire } = await import('./reloj.ts')
 
 const folder = resolve(process.argv[2] ?? '/tmp/amon-golpes')
 const mode = process.argv[3] ?? 'tiras'
@@ -29,8 +30,6 @@ mkdirSync(folder, { recursive: true })
 interface Prop { resourceId: number; kind: number; x: number; y: number; z: number; scale: number }
 type Hooks = { __amon: { props?: (reach: number) => Prop[]; test: { props?: (reach: number) => Prop[]; strikes?: () => Strikes | null } }; __clock: Clock; __heard: Heard[]; __sent: number[] }
 interface Strikes { shown: number; shownAt: number; kind: number | null; spot: { resourceId: number; x: number; y: number; z: number; streak: number } | null }
-interface Clock { freeze: () => void; step: (ms: number) => void; run: () => void }
-interface Heard { at: number; length: number }
 
 const server = new TestServer(7, 2048)
 const near = (page: Page, reach: number): Promise<Prop[]> => page.evaluate((r) => {
@@ -46,47 +45,7 @@ const kit = (): ReturnType<typeof createInventory> => {
   return bag
 }
 
-/** La página cuenta el tiempo: se la puede parar y adelantar de a un cuadro. De paso anota cada ruido y cada golpe mandado. */
-async function hook(page: Page): Promise<void> {
-  await page.addInitScript(() => {
-    const real = performance.now.bind(performance)
-    const nextFrame = window.requestAnimationFrame.bind(window)
-    let offset = 0, stopped: number | null = null
-    let waiting: FrameRequestCallback[] = []
-    const now = (): number => stopped ?? real() + offset
-    performance.now = now
-    window.requestAnimationFrame = (call) => {
-      if (stopped !== null) { waiting.push(call); return 0 }
-      return nextFrame(() => { if (stopped !== null) waiting.push(call); else call(now()) })
-    }
-    const flush = (): void => { const list = waiting; waiting = []; for (const call of list) call(now()) }
-    const heard: Heard[] = [], sent: number[] = []
-    Object.assign(window, { __heard: heard, __sent: sent, __clock: {
-      freeze: () => { stopped = now() },
-      step: (ms: number) => { stopped = now() + ms; flush() },
-      run: () => { offset = now() - real(); stopped = null; const list = waiting; waiting = []; for (const call of list) window.requestAnimationFrame(call) },
-    } })
-    const start = AudioBufferSourceNode.prototype.start
-    AudioBufferSourceNode.prototype.start = function (...args) { heard.push({ at: now(), length: this.buffer?.length ?? 0 }); start.apply(this, args) }
-    const send = WebSocket.prototype.send
-    WebSocket.prototype.send = function (data) {
-      const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array()
-      if (bytes[0] === 4) sent.push(now())
-      send.call(this, data)
-    }
-  })
-}
-
-async function enter(name: string, token: number, port = server.port): Promise<Page> {
-  const page = await openChrome(name, `localhost:${port}`, token, { width: 1280, height: 720 })
-  await hook(page)
-  await page.goto(`http://localhost:${port}/?prueba=1&calidad=media`)
-  await submitEntry(page, name)
-  await waitForGame(page, name, 60_000)
-  // Un clic de verdad: sin eso el navegador no deja sonar nada.
-  await page.mouse.click(640, 200)
-  return page
-}
+const enter = (name: string, token: number, port = server.port): Promise<Page> => enterAt(name, token, port)
 
 /** Un ejemplar suelto de cada cosa. Se busca una vez por versión del servidor. */
 async function targets(): Promise<Record<string, Prop>> {
@@ -137,6 +96,7 @@ async function strips(found: Record<string, Prop>): Promise<void> {
       // El segundo golpe: con la marca ya puesta.
       await use(page)
       await page.waitForTimeout(1300)
+      console.log(`  marca de ${name}:`, JSON.stringify((await strikesOf(page))?.spot ?? null))
       await page.evaluate(() => { (window as unknown as Hooks).__clock.freeze() })
       await use(page)
       let at = 0
@@ -154,6 +114,37 @@ async function strips(found: Record<string, Prop>): Promise<void> {
     }
     await closeAll()
   }
+}
+
+/** Dónde cae la marca: la mira queda en la anterior y la nueva tiene que verse entera, apoyada en lo que se golpea. */
+async function marks(found: Record<string, Prop>): Promise<void> {
+  const places = ['arbol', 'piedra', 'mineral'].filter((k) => found[k])
+  // En radianes: desde qué lado se le pega a cada uno.
+  const turn = Number(only[0] ?? 0)
+  server.seedPlayers(places.map((k, i) => ({ name: k, at: beside(found[k]!, turn + i * 2.1), inventory: kit() })))
+  await server.start()
+  server.command('time 11')
+  for (const [i, place] of places.entries()) {
+    const page = await enter(place, i + 1)
+    await page.waitForTimeout(1200)
+    await select(page, place === 'arbol' ? 1 : 2)
+    await lookAt(page, ...chest(found[place]!))
+    for (let k = 0; k < 6; k++) {
+      await page.waitForTimeout(500)
+      await use(page)
+      await page.waitForTimeout(1000)
+      const spot = (await strikesOf(page))?.spot ?? null
+      const { x, y, z } = await stateOf(page)
+      const far = spot ? { alto: Math.round((spot.y - y - 1.65) * 100) / 100, metros: Math.round(Math.hypot(spot.x - x, spot.y - y - 1.65, spot.z - z) * 100) / 100, racha: spot.streak } : null
+      const standing = (await near(page, 20)).some((q) => q.resourceId === found[place]!.resourceId)
+      check(`${place} ${k}: hay marca mientras quede`, spot !== null || !standing, far)
+      await page.screenshot({ path: join(folder, `marca-${place}-${k}.jpg`), type: 'jpeg', quality: 85 })
+      if (!spot) break
+      await lookAt(page, spot.x, spot.y, spot.z)
+    }
+    await closeAll()
+  }
+  Bun.spawnSync(['bash', '-c', `cd '${folder}' && ffmpeg -v error -y -pattern_type glob -i 'marca-*.jpg' -vf 'crop=720:600,scale=400:-1,tile=6x3:padding=3' -frames:v 1 marcas.jpg && rm marca-*-?.jpg`])
 }
 
 /** Junta uno entero con el reloj parado y arma el video: cada cuadro es de 33 ms aunque la máquina tarde más. */
@@ -192,22 +183,6 @@ async function film(found: Record<string, Prop>): Promise<void> {
   check(`video de ${place}`, existsSync(join(folder, `${place}.mp4`)))
 }
 
-/** Un cable que tarda: `ms` de ida y `ms` de vuelta entre el navegador y el servidor. */
-async function slowWire(ms: number): Promise<number> {
-  const wire = createServer((client) => {
-    const up = connect(server.port, '127.0.0.1')
-    for (const [from, to] of [[client, up], [up, client]] as const) {
-      from.setNoDelay(true)
-      from.on('data', (chunk) => { setTimeout(() => { if (!to.destroyed) to.write(chunk) }, ms) })
-      from.on('close', () => { setTimeout(() => to.destroy(), ms) })
-      from.on('error', () => { to.destroy() })
-    }
-  })
-  await new Promise<void>((done) => { wire.listen(0, '127.0.0.1', done) })
-  wire.unref()
-  return (wire.address() as AddressInfo).port
-}
-
 const strikesOf = (page: Page): Promise<Strikes | null> => page.evaluate(() => (window as unknown as Hooks).__amon.test.strikes?.() ?? null)
 /** ms entre cada golpe mandado y el primer ruido de más de 0,3 s que le sigue (los del choque duran eso o más). */
 const delays = (page: Page): Promise<number[]> => page.evaluate(() => {
@@ -220,7 +195,7 @@ async function measure(found: Record<string, Prop>): Promise<void> {
   server.seedPlayers([{ name: 'Ana', at: beside(tree), inventory: kit() }, { name: 'Beto', at: beside(tree, 2.2), inventory: kit() }])
   await server.start()
   server.command('time 11')
-  const ana = await enter('Ana', 1, await slowWire(50))
+  const ana = await enter('Ana', 1, await slowWire(server.port, 50))
   const beto = await enter('Beto', 2)
   await ana.waitForTimeout(1500)
   for (const page of [ana, beto]) await select(page, 1)
@@ -264,5 +239,6 @@ await scenario(`golpes ${mode}`, [server], async () => {
   check('hay de todo cerca', found['arbol'] !== undefined && found['piedra'] !== undefined, Object.fromEntries(Object.entries(found).map(([k, p]) => [k, p.kind])))
   if (mode === 'medir') await measure(found)
   else if (mode === 'video') await film(found)
+  else if (mode === 'marcas') await marks(found)
   else await strips(found)
 })

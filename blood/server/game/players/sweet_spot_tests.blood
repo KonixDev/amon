@@ -121,6 +121,23 @@ test "apurarse no sirve: la cadencia es la de siempre, también sobre la marca" 
     assert gt_has(h, a, amon.protocol.ItemId.WOOD) - before == 30
 }
 
+/// A `away` metros, del lado de abajo: las rocas de ladera van enterradas del de arriba.
+priv fn sp_below(mut h: Gt, prop: PropRef, away: f64) -> (f64, f64) {
+    let px = prop.x
+    let pz = prop.z + away
+    let low: f64 = 1.0e9
+    for k in 0..8 {
+        let (sin, cos) = (k.to_f64() * std.f64.PI / 4.0).sin_cos()
+        let y = h.game.core.terrain.ground(prop.x + sin * away, prop.z + cos * away) ?? 1.0e9
+        if y < low - 0.01 {
+            low = y
+            px = prop.x + sin * away
+            pz = prop.z + cos * away
+        }
+    }
+    (px, pz)
+}
+
 test "en cada árbol y cada piedra se la alcanza siempre, y del recurso sale lo mismo que sin ella" {
     let h = gt_new()
     let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
@@ -134,20 +151,7 @@ test "en cada árbol y cada piedra se la alcanza siempre, y del recurso sale lo 
         let wood = amon.game.resource_def(kind).substance == .Wood
         gt_empty(mut h, a)
         gt_set_slot(mut h, a, 0, if wood { amon.protocol.ItemId.STONE_HATCHET } else { amon.protocol.ItemId.STONE_PICKAXE }, 1, 0)
-        // Del lado de abajo: las rocas de ladera van enterradas del de arriba.
-        let away = shape.radius + 0.75
-        let px = prop.x
-        let pz = prop.z + away
-        let low: f64 = 1.0e9
-        for k in 0..8 {
-            let (sin, cos) = (k.to_f64() * std.f64.PI / 4.0).sin_cos()
-            let y = h.game.core.terrain.ground(prop.x + sin * away, prop.z + cos * away) ?? 1.0e9
-            if y < low - 0.01 {
-                low = y
-                px = prop.x + sin * away
-                pz = prop.z + cos * away
-            }
-        }
+        let (px, pz) = sp_below(mut h, prop, shape.radius + 0.75)
         gt_place(mut h, a, px, pz)
         gt_select(mut h, a, 0)
         gt_run(mut h, 1200.0)
@@ -172,4 +176,148 @@ test "en cada árbol y cada piedra se la alcanza siempre, y del recurso sale lo 
         assert landed + 2 == blows
         assert sp_last(h, a) is .Some(end) && end.left_ms == 0
     }
+}
+
+/// Lo que hay cerca del llano sin nada a menos de 4 m.
+priv fn sp_loners(h: Gt) -> Vec<PropRef> {
+    let out: Vec<PropRef> = []
+    let (cx, cz) = (((h.flat.x + 1024.0) / 64.0).to_u32(), ((h.flat.z + 1024.0) / 64.0).to_u32())
+    for sz in cz - 3..cz + 4 { for sx in cx - 3..cx + 4 {
+        let props = amon.worldgen.generate_sector(h.game.core.terrain.world, sx, sz).props
+        for i in 0..props.kind.len() {
+            let alone = true
+            for j in 0..props.kind.len() { if j != i && (props.x[i] - props.x[j]).to_f64().hypot((props.z[i] - props.z[j]).to_f64()) < 4.0 { alone = false } }
+            if alone { out.push(PropRef { resource_id: (sz * 32 + sx) * 1024 + i.to_u32(), kind: props.kind[i], x: props.x[i].to_f64(), y: props.y[i].to_f64(), z: props.z[i].to_f64(), scale: props.scale[i].to_f64() }) }
+        }
+    } }
+    out
+}
+/// El más chico y el más grande de ese tipo.
+priv fn sp_sizes(all: Vec<PropRef>, kind: u8) -> Vec<PropRef> {
+    let out: Vec<PropRef> = []
+    for p in all {
+        if p.kind != kind { continue }
+        if out.is_empty() { out = [p, p] }
+        if p.scale < out[0].scale { out[0] = p }
+        if p.scale > out[1].scale { out[1] = p }
+    }
+    assert out.len() == 2
+    out
+}
+
+test "de cualquier tamaño y desde cualquier lado: entra en lo que se ve, el brazo llega y siempre hay que mover la mira" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    h.game.core.random.fixed.clear()
+    h.game.core.random.used = 0
+    let id = gt_id(h, a)
+    let all = sp_loners(h)
+    let made: u32 = 0
+    let none: u32 = 0
+    for kind in 0u8..10 {
+        if kind == amon.worldgen.PropKind.ROCK_SMALL { continue }
+        let wood = amon.game.resource_def(kind).substance == .Wood
+        for prop in sp_sizes(all, kind) {
+            ct_load(mut h.game.core, prop.x, prop.z)
+            let .Some(shape) = amon.sim.prop_collider(kind, prop.scale) else { assert false }
+            let dry = kind != amon.worldgen.PropKind.DEAD_TREE && biomes_at(h.game.core, prop.x, prop.z)[amon.worldgen.Biome.ARID] > 0.0
+            for away in [0.4f64, 0.8, 1.2] { for turn in 0u64..6 {
+                let (sin, cos) = (turn.to_f64() * std.f64.TAU / 6.0).sin_cos()
+                let i = gt_row(h, a)
+                let out = shape.radius + away
+                // Sin la ladera: acá importa la piedra, no cuánto más abajo se para uno.
+                h.game.core.players.rows[i].state = amon.sim.PlayerState { x: prop.x + sin * out, y: prop.y, z: prop.z + cos * out, grounded: true }
+                let eye = amon.protocol.Vec3 { x: prop.x + sin * out, y: prop.y + amon.sim.EYE_HEIGHT, z: prop.z + cos * out }
+                let old = amon.protocol.Vec3 { x: prop.x + sin * shape.radius, y: prop.y + 1.0, z: prop.z + cos * shape.radius }
+                for _ in 0u32..8 {
+                    let .Some(at) = find_spot(mut h.game.core, id, prop, old, amon.game.MELEE_RANGE) else { none += 1; continue }
+                    made += 1
+                    assert sp_gap(at, old) > amon.game.spot_reach(kind) + 0.005 && sp_gap(at, eye) <= amon.game.MELEE_RANGE - 0.1
+                    if wood {
+                        assert ((at.x - prop.x) * cos - (at.z - prop.z) * sin).abs() <= 0.051 * prop.scale && at.y >= prop.y + 0.2 && at.y <= eye.y + 0.19
+                        if dry { assert at.y <= prop.y + 0.9 * prop.scale - 0.11 }
+                    } else {
+                        // De costado, a cuánto del medio pasa la mira.
+                        let far = (at.x - eye.x).hypot(at.z - eye.z)
+                        let beside = (((eye.x - prop.x) * (at.z - eye.z) - (eye.z - prop.z) * (at.x - eye.x)) / far).abs()
+                        let zone = rock_zone(kind)
+                        // Más lo que la acuesta la ladera.
+                        let (up_x, up_z) = lean_at(h.game.core, prop)
+                        let tilt = up_x.hypot(up_z)
+                        assert beside <= (zone.half + tilt * zone.high) * prop.scale
+                        // En el plano del medio, siempre sobre la piedra: ni al pasto ni al cielo.
+                        let y = eye.y + (at.y - eye.y) / far * out - prop.y
+                        assert tilt > 0.35 || (y > zone.low * 0.4 * prop.scale && y < zone.high * 1.4 * prop.scale)
+                    }
+                    old = at
+                }
+            } }
+        }
+    }
+    // Donde no hay es porque otra cosa tapa, o en un tronco del árido más chico que el salto.
+    assert made > 1500 && none * 12 < made
+}
+
+/// Una piedra grande de cerca es toda pared: lo que se puede marcar entra en un palmo a cada lado de la mira. Con la marca
+/// anterior en el medio, ningún lugar sorteado se le apartaba y el golpe acertado se quedaba sin la próxima.
+test "un golpe acertado siempre deja otra marca, también pegado a una piedra grande" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    h.game.core.random.fixed.clear()
+    h.game.core.random.used = 0
+    let id = gt_id(h, a)
+    let stayed: u32 = 0
+    for kind in [amon.worldgen.PropKind.ROCK_LARGE, amon.worldgen.PropKind.METAL_NODE, amon.worldgen.PropKind.PINE_A, amon.worldgen.PropKind.BOULDER, amon.worldgen.PropKind.SLAB] {
+        let found = gt_prop(h, kind)
+        let .Some(prop) = h.game.core.terrain.prop(found.resource_id) else { assert false }
+        let .Some(shape) = amon.sim.prop_collider(kind, prop.scale) else { assert false }
+        gt_empty(mut h, a)
+        gt_set_slot(mut h, a, 0, if kind == amon.worldgen.PropKind.PINE_A { amon.protocol.ItemId.STONE_HATCHET } else { amon.protocol.ItemId.STONE_PICKAXE }, 1, 0)
+        let (px, pz) = sp_below(mut h, prop, shape.radius + 0.75)
+        gt_place(mut h, a, px, pz)
+        gt_select(mut h, a, 0)
+        gt_run(mut h, 1200.0)
+        let i = gt_row(h, a)
+        let part_way = shape.radius / (shape.radius + 0.75)
+        let hit = amon.sim.RayHit { x: prop.x + (px - prop.x) * part_way, y: prop.y + std.f64.min(shape.height * 0.6, 1.2), z: prop.z + (pz - prop.z) * part_way }
+        for seed in 1u32..150 {
+            h.game.core.random.state = seed * 7919
+            // Entera, a la mitad y casi agotada: cuanto más gastada, menos lugar.
+            let part = [1.0f64, 0.6, 0.2][(seed % 3).to_u64()]
+            restore_resource(mut h.game.core, SavedResource { resource_id: prop.resource_id, kind, x: prop.x, z: prop.z, remaining: (amon.game.resource_def(kind).total.to_f64() * part).ceil().to_u32(), respawn_at: 0.0 })
+            h.game.core.players.rows[i].spot = .None
+            move_spot(mut h.game.core, id, prop, hit, amon.game.MELEE_RANGE, false)
+            for n in 0u32..8 {
+                let .Some(old) = h.game.core.players.rows[i].spot else { assert false }
+                assert old.streak.to_u32() == n
+                move_spot(mut h.game.core, id, prop, amon.sim.RayHit { x: old.x, y: old.y, z: old.z }, amon.game.MELEE_RANGE, true)
+                let .Some(next) = h.game.core.players.rows[i].spot else { assert false }
+                if next.x == old.x && next.y == old.y && next.z == old.z { stayed += 1 }
+            }
+        }
+    }
+    // Que se quede en el lugar es lo último: casi siempre se corre.
+    assert stayed * 50 < 5 * 149 * 8
+}
+
+test "una piedra chica no lleva marca: el aro es más grande que ella" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    // En suelo llano: en una ladera parada se resbala antes de pegarle.
+    let flat: Option<PropRef> = .None
+    for p in sp_loners(h) {
+        if flat.is_some() || p.kind != amon.worldgen.PropKind.ROCK_SMALL { continue }
+        ct_load(mut h.game.core, p.x, p.z)
+        let (up_x, up_z) = lean_at(h.game.core, p)
+        if up_x.hypot(up_z) < 0.25 { flat = .Some(p) }
+    }
+    let .Some(small) = flat else { assert false }
+    gt_set_slot(mut h, a, 0, amon.protocol.ItemId.STONE_HATCHET, 1, 0)
+    let (px, pz) = sp_below(mut h, small, 1.0)
+    gt_place(mut h, a, px, pz)
+    gt_select(mut h, a, 0)
+    gt_run(mut h, 1000.0)
+    gt_clear(mut h, a)
+    sp_swing_at(mut h, a, amon.protocol.Vec3 { x: small.x, y: small.y + 0.1, z: small.z })
+    assert sp_gained(h, a) == 4 && sp_last(h, a).is_none()
 }

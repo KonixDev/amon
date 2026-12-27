@@ -42,6 +42,13 @@ export class NewDemo {
     this.draw(NOW)
   }
 
+  /** Cambia una casilla, como si llegara del servidor (`amon_demo_put`). */
+  put(side: number, slot: number, item: number, count: number, now = NOW): void {
+    if (this.handle === null) return
+    this.call('amon_demo_put', this.handle, side, slot, item, count)
+    this.draw(now)
+  }
+
   /** Aplica el árbol si cambió. */
   draw(now: number): boolean {
     if (this.handle === null || this.call('amon_demo_draw', this.handle, now) === 0) return false

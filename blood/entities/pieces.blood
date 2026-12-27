@@ -24,9 +24,6 @@ priv fn shown_when(name: str) -> When { if name.starts_with("on_") { .On } else 
 const SIGNAL_LEVEL: f64 = 0.42
 priv fn glow_tint(name: str, hex: u32) -> amon.gfx.Vec3 { amon.gfx.color(hex).scale(if name == "go" || name == "stop" { SIGNAL_LEVEL } else { 1.0 }) }
 
-const DOOR_SECONDS: f64 = 0.28
-/// La de acero pesa.
-const STEEL_SECONDS: f64 = 0.75
 /// Lo más que ocupa una pieza alrededor de su origen: las sombras de las luces que la alcanzan se rehacen con ella.
 const WHOLE_PIECE: f64 = 4.3
 /// Metros que se mueve el ojo antes de volver a elegir el detalle de todo.
@@ -39,7 +36,8 @@ priv enum When { Always, Off, On }
 /// `ids` = la forma en el lote por nivel de detalle; −1 = no tiene.
 @derive(Copy)
 priv struct Layer { batch: u32, when: When, ids: [i32; 3] }
-priv struct PieceFigure { layers: Vec<Layer>, lock: Option<amon.gfx.Vec3> }
+/// La tapa de una caja es otra figura, en los mismos lotes: `lid` es su lugar en `Field.figures` y `hinge`, por dónde gira.
+priv struct PieceFigure { layers: Vec<Layer>, lock: Option<amon.gfx.Vec3>, lid: Option<u64> = .None, hinge: amon.gfx.Vec3 = amon.gfx.Vec3 {} }
 priv struct Copies { figure: u64, ids: Vec<u32> }
 
 @derive(Copy, Eq)
@@ -51,10 +49,13 @@ priv struct Placed {
     /// Lugar en `Field.kinds`.
     kind: u64
     body: Option<Copies> = .None
+    lid: Option<Copies> = .None
     locks: Vec<Copies> = []
     lod: i32 = HIDDEN
-    /// Giro de la hoja, de 0 (cerrada) a 1.
-    open: f64 = 0.0
+    /// La hoja de una puerta o la tapa de una caja.
+    leaf: Leaf = Leaf {}
+    /// Recién puesta o recién mejorada: todavía se acomoda.
+    settling: Option<Settling> = .None
     /// En qué listas está anotada. Sobreviven a que el lugar cambie de dueño.
     waiting: bool = false
     touched: bool = false
@@ -84,19 +85,28 @@ pub struct Field {
     pub lamps: Lamps
     /// Lucecitas de las salas cerradas (`signal_of`).
     pub signals: Vec<LitPiece> = []
+    /// Lo que golpeó su tope y todavía no se escuchó.
+    pub knocks: Vec<Knock> = []
+    /// El modelo de la vista previa, en `kinds`.
+    expected: Option<u64> = .None
+    /// Bordes que en este cuadro sueltan polvo o pedacitos.
+    pub scuffs: Vec<Scuff> = []
     seen: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 1.0e9, y: 0.0, z: 0.0 }
     /// Cuántas faltan mirar desde que se movió el ojo, y por dónde va.
     left: u64 = 0
     cursor: u64 = 0
 }
 
-pub fn Field.new(quality: u8) -> Field { Field { quality, lamps: Lamps.new(quality), kinds: [Kind { path: LOCK_MODEL.clone(), piece: 0, tier: 0 }] } }
+pub fn Field.new(quality: u8) -> Field {
+    Field { quality, lamps: Lamps.new(quality), kinds: [Kind { path: LOCK_MODEL.clone(), piece: 0, tier: 0 }], knocks: Vec.with_capacity(MAX_KNOCKS), scuffs: Vec.with_capacity(MAX_SCUFFS) }
+}
 
 priv fn is_on(state: u8) -> bool { (state & amon.protocol.PieceState.ON) != 0 }
 priv fn has_lock(state: u8) -> bool { (state & amon.protocol.PieceState.HAS_LOCK) != 0 }
 /// Algo suelto que ya se llevaron: no está.
 priv fn is_gone(piece: u8, state: u8) -> bool { piece == amon.protocol.PieceKind.PICKUP && (state & amon.protocol.PieceState.OPEN) != 0 }
-pub fn wants_open(piece: u8, state: u8) -> f64 { if amon.game.is_hinged(piece) && (state & amon.protocol.PieceState.OPEN) != 0 { 1.0 } else { 0.0 } }
+/// Hasta dónde tiene que ir la puerta o la tapa.
+pub fn wants_open(piece: u8, state: u8) -> f64 { if (amon.game.is_hinged(piece) || amon.game.has_lid(piece)) && (state & amon.protocol.PieceState.OPEN) != 0 { 1.0 } else { 0.0 } }
 
 @derive(Copy)
 pub struct LockPlace { pub x: f64, pub y: f64, pub z: f64, pub back: bool }
@@ -116,10 +126,10 @@ pub fn lock_place(piece: u8, node: Option<amon.gfx.Vec3>, i: u64) -> Option<Lock
     .Some(LockPlace { x: 0.0, y: if piece == amon.protocol.PieceKind.TOOL_CUPBOARD { def.hy * 0.62 } else { def.hy * 1.2 }, z: -def.hz, back: false })
 }
 
-/// Lugar de una pieza con la hoja abierta `open`, de 0 a 1.
+/// Lugar de una pieza con la hoja abierta `open`, de 0 a 1. A una caja no le cambia nada: se mueve solo su tapa.
 pub fn standing_matrix(at: Standing, open: f64) -> amon.gfx.Mat4 {
-    let eased = open * open * (3.0 - 2.0 * open)
-    let m = amon.gfx.Mat4.at(amon.gfx.vec3(at.x, at.y, at.z), at.yaw - eased * std.f64.PI / 2.0)
+    let turn = if amon.game.is_hinged(at.piece) { open * std.f64.PI / 2.0 } else { 0.0 }
+    let m = amon.gfx.Mat4.at(amon.gfx.vec3(at.x, at.y, at.z), at.yaw - turn)
     // El dorso de un explosivo es +z y `pos` está en la cara tocada: el cuerpo va del lado de afuera.
     if amon.game.explosive_def(at.piece).is_some() { m.mul(shift(0.0, 0.0, -amon.game.piece_def(at.piece).hz)) } else { m }
 }
@@ -151,6 +161,11 @@ priv fn touch(mut f: Field, slot: u64) {
 priv fn drop_copies(mut f: Field, slot: u64) {
     let body: Option<Copies> = std.mem.replace(mut f.pieces[slot].body, .None)
     match move body {
+        .Some(c) => f.trash.push(c)
+        .None => {}
+    }
+    let lid: Option<Copies> = std.mem.replace(mut f.pieces[slot].lid, .None)
+    match move lid {
         .Some(c) => f.trash.push(c)
         .None => {}
     }
@@ -188,18 +203,20 @@ pub fn Field.set(mut f: Field, next: Standing) {
         slot = s
         let before = f.pieces[s].at
         if f.pieces[s].kind != kind || before.piece != next.piece {
-            // Lo que cambia de nivel conserva cómo estaba la hoja.
-            drop_copies(mut f, s)
+            // Lo que cambia de nivel conserva cómo estaba la hoja, y sigue a la vista hasta que esté el modelo nuevo.
+            if before.piece != next.piece { drop_copies(mut f, s) }
             f.pieces[s].kind = kind
+            if before.piece != next.piece { f.pieces[s].leaf = Leaf.resting(goal) }
             wait(mut f, s)
         } else if has_lock(before.state) != has_lock(next.state) { wait(mut f, s) }
         f.pieces[s].at = next
     } else {
         slot = f.free.pop() ?? f.pieces.len()
-        if slot == f.pieces.len() { f.pieces.push(Placed { at: next, kind, open: goal }) } else {
+        if slot == f.pieces.len() { f.pieces.push(Placed { at: next, kind, leaf: Leaf.resting(goal) }) } else {
             f.pieces[slot].at = next
             f.pieces[slot].kind = kind
-            f.pieces[slot].open = goal
+            f.pieces[slot].leaf = Leaf.resting(goal)
+            f.pieces[slot].settling = .None
             f.pieces[slot].lod = HIDDEN
             f.pieces[slot].alive = true
         }
@@ -208,10 +225,108 @@ pub fn Field.set(mut f: Field, next: Standing) {
     }
     touch(mut f, slot)
     set_lit(mut f, next, true)
-    if f.pieces[slot].open != goal && !f.pieces[slot].moving {
-        f.pieces[slot].moving = true
-        f.moving.push(slot)
+    if !f.pieces[slot].leaf.is_still(goal) { stir(mut f, slot) }
+}
+
+/// Se está por poner una de estas: su modelo se pide ya, así la primera no aparece tarde.
+pub fn Field.expect(mut f: Field, piece: u8, tier: u8) { f.expected = .Some(kind_of(mut f, piece, tier)) }
+
+/// Anota que hay que moverla en cada cuadro.
+priv fn stir(mut f: Field, slot: u64) {
+    if f.pieces[slot].moving { return }
+    f.pieces[slot].moving = true
+    f.moving.push(slot)
+}
+
+/// Ver `Entities.settle_piece`. Va después de `set`: si su modelo no llega en el próximo cuadro, aparece ya en su lugar.
+pub fn Field.settle(mut f: Field, id: u32, raised: bool) {
+    let .Some(slot) = f.index.lookup(id) else { return }
+    f.pieces[slot].settling = .Some(Settling { raised })
+    stir(mut f, slot)
+    // El material nuevo salta en el momento: la pieza ya estaba ahí.
+    if raised { shake_edges(mut f, slot, true) }
+}
+
+/// De más lejos el polvo no se ve.
+const SCUFF_REACH: f64 = 30.0
+const MAX_SCUFFS: u64 = 32
+
+/// Un borde, en las coordenadas de la pieza.
+priv fn scuff(mut f: Field, home: amon.gfx.Mat4, s: Scuff) {
+    if f.scuffs.len() >= MAX_SCUFFS { return }
+    f.scuffs.push(Scuff { from: home.point(s.from), to: home.point(s.to), out: home.direction(s.out), ..s })
+}
+
+/// De qué son las astillas de una pieza; 0 = ni astillas ni esquirlas, solo polvo.
+priv fn crumbs_of(at: Standing) -> u8 {
+    if at.piece == amon.protocol.PieceKind.SLEEPING_BAG || at.piece == amon.protocol.PieceKind.LANTERN || amon.game.explosive_def(at.piece).is_some() { return 0 }
+    amon.game.impact_of_piece(at.piece, at.tier)
+}
+
+/// Polvo y pedacitos alrededor de la base; con `raised`, también del borde de arriba.
+priv fn shake_edges(mut f: Field, slot: u64, raised: bool) {
+    let at = f.pieces[slot].at
+    if f.seen.distance(amon.gfx.vec3(at.x, at.y, at.z)) > SCUFF_REACH { return }
+    let d = amon.game.piece_def(at.piece)
+    let home = standing_matrix(at, f.pieces[slot].leaf.at)
+    // Los pilotes del cimiento están enterrados: su base a la vista es el marco. Debajo de un piso o de un techo hay un cuarto.
+    let low = if d.on_terrain { 0.0 } else { d.center_y - d.hy }
+    let floor = at.y + low
+    if at.piece == amon.protocol.PieceKind.FLOOR || at.piece == amon.protocol.PieceKind.FLOOR_TRI || at.piece == amon.protocol.PieceKind.ROOF { floor -= amon.game.WALL_HEIGHT }
+    if amon.game.explosive_def(at.piece).is_some() { floor -= amon.game.WALL_HEIGHT }
+    let one = Scuff { kind: crumbs_of(at), from: amon.gfx.Vec3 {}, to: amon.gfx.Vec3 {}, out: amon.gfx.Vec3 {}, floor, bits: if raised { 1.2 } else { 1.7 }, dust: if raised { 0.12 } else { 0.10 + 0.10 * heft(at.piece) } }
+    let left = d.center_x - d.hx
+    let right = d.center_x + d.hx
+    let front = d.center_z - d.hz
+    let back = d.center_z + d.hz
+    for y in [low, d.center_y + d.hy] {
+        if y > low && !raised { continue }
+        scuff(mut f, home, Scuff { from: amon.gfx.vec3(left, y, front), to: amon.gfx.vec3(right, y, front), out: amon.gfx.vec3(0.0, 0.0, -1.0), ..one })
+        if at.piece == amon.protocol.PieceKind.FOUNDATION_TRI || at.piece == amon.protocol.PieceKind.FLOOR_TRI {
+            let tip = amon.gfx.vec3(0.0, y, back)
+            scuff(mut f, home, Scuff { from: amon.gfx.vec3(left, y, front), to: tip, out: amon.gfx.vec3(-0.866, 0.0, 0.5), ..one })
+            scuff(mut f, home, Scuff { from: amon.gfx.vec3(right, y, front), to: tip, out: amon.gfx.vec3(0.866, 0.0, 0.5), ..one })
+            continue
+        }
+        scuff(mut f, home, Scuff { from: amon.gfx.vec3(left, y, back), to: amon.gfx.vec3(right, y, back), out: amon.gfx.vec3(0.0, 0.0, 1.0), ..one })
+        scuff(mut f, home, Scuff { from: amon.gfx.vec3(left, y, front), to: amon.gfx.vec3(left, y, back), out: amon.gfx.vec3(-1.0, 0.0, 0.0), ..one })
+        scuff(mut f, home, Scuff { from: amon.gfx.vec3(right, y, front), to: amon.gfx.vec3(right, y, back), out: amon.gfx.vec3(1.0, 0.0, 0.0), ..one })
     }
+}
+
+/// Alto del picaporte.
+const HANDLE: f64 = 1.02
+
+/// La figura de una pieza que tiene tapa y ya se dibuja.
+priv fn lid_figure(f: Field, slot: u64) -> Option<u64> {
+    if f.pieces[slot].lid.is_none() { return .None }
+    if f.pieces[slot].body is .Some(c) { .Some(c.figure) } else { .None }
+}
+
+/// La hoja llegó a un tope: el aviso para quien pone los sonidos y, si se cerró con ganas, el polvillo de la junta.
+priv fn knock(mut f: Field, slot: u64, k: Strike) {
+    let at = f.pieces[slot].at
+    let d = amon.game.piece_def(at.piece)
+    let home = standing_matrix(at, f.pieces[slot].leaf.at)
+    let door = amon.game.is_hinged(at.piece)
+    let seam = d.hy * 1.5
+    if lid_figure(f, slot) is .Some(n) { seam = f.figures[n].hinge.y }
+    if f.knocks.len() < MAX_KNOCKS {
+        let spot = home.point(if door { amon.gfx.vec3(d.hx * 1.8, HANDLE, 0.0) } else { amon.gfx.vec3(0.0, seam, 0.0) })
+        f.knocks.push(Knock { id: at.id, piece: at.piece, tier: at.tier, at: spot, closing: k.closing, power: k.power })
+    }
+    if !k.closing || k.power < 0.5 || f.seen.distance(amon.gfx.vec3(at.x, at.y, at.z)) > SCUFF_REACH { return }
+    let one = Scuff { kind: amon.game.impact_of_piece(at.piece, at.tier), from: amon.gfx.Vec3 {}, to: amon.gfx.Vec3 {}, out: amon.gfx.Vec3 {}, floor: at.y, bits: 0.0, dust: 0.13 * k.power }
+    if door {
+        // Por el canto del picaporte, para los dos lados.
+        let edge = d.hx * 2.0
+        for side in [-1.0f64, 1.0] { scuff(mut f, home, Scuff { from: amon.gfx.vec3(edge, 0.3, side * d.hz), to: amon.gfx.vec3(edge, 1.9, side * d.hz), out: amon.gfx.vec3(0.0, 0.0, side * 0.6), ..one }) }
+        return
+    }
+    // La caja maciza no se mueve: tampoco larga polvo.
+    if f.pieces[slot].lid.is_none() { return }
+    scuff(mut f, home, Scuff { from: amon.gfx.vec3(-d.hx, seam, -d.hz), to: amon.gfx.vec3(d.hx, seam, -d.hz), out: amon.gfx.vec3(0.0, 0.0, -1.0), ..one })
+    for side in [-1.0f64, 1.0] { scuff(mut f, home, Scuff { from: amon.gfx.vec3(side * d.hx, seam, -d.hz), to: amon.gfx.vec3(side * d.hx, seam, d.hz), out: amon.gfx.vec3(side, 0.0, 0.0), ..one }) }
 }
 
 pub fn Field.remove(mut f: Field, id: u32) {
@@ -225,6 +340,8 @@ pub fn Field.remove(mut f: Field, id: u32) {
 
 pub fn Field.clear(mut f: Field) {
     for slot in 0..f.pieces.len() { if f.pieces[slot].alive { f.remove(f.pieces[slot].at.id) } }
+    f.knocks.clear()
+    f.scuffs.clear()
 }
 
 /// Cuántas piezas hay con cada detalle: para medir y para las pruebas.
@@ -239,8 +356,8 @@ pub fn Field.copies(f: Field, r: amon.gfx.Renderer) -> u32 {
     for b in f.batches { n += r.batch_count(b.batch) }
     n
 }
-/// Giro de la hoja de una pieza, de 0 a 1.
-pub fn Field.open_of(f: Field, id: u32) -> f64 { if f.index.lookup(id) is .Some(s) { f.pieces[s].open } else { 0.0 } }
+/// Cuánto está abierta la puerta o la tapa de una pieza, de 0 a 1.
+pub fn Field.open_of(f: Field, id: u32) -> f64 { if f.index.lookup(id) is .Some(s) { f.pieces[s].leaf.at } else { 0.0 } }
 
 priv fn batch_for(mut f: Field, mut r: amon.gfx.Renderer, key: str, look: amon.gfx.Material) -> u32 {
     for b in f.batches { if b.key == key { return b.batch } }
@@ -290,10 +407,31 @@ priv fn figure_of(mut f: Field, mut r: amon.gfx.Renderer, list: Vec<Bundle>, who
 }
 
 priv fn figure_from(mut f: Field, mut r: amon.gfx.Renderer, one: amon.gfx.Loaded, path: str) -> u64 {
+    let figure = figure_part(mut f, mut r, one, path, false)
+    if lid_parts(one.model, 0).len() == 0 { return figure }
+    let lid = figure_part(mut f, mut r, one, path, true)
+    f.figures[figure].lid = .Some(lid)
+    f.figures[figure].hinge = hinge_point(one.model)
+    figure
+}
+
+/// Por dónde gira la tapa: su nodo `hinge` o, si falta, el borde de atrás y de abajo.
+priv fn hinge_point(m: amon.gfx.Model) -> amon.gfx.Vec3 {
+    if m.node("hinge") is .Some(n) { return m.nodes[n].rest.position }
+    let box = amon.gfx.Box3 {}
+    for part in lid_parts(m, 0) {
+        let b = m.bounds(m.meshes[part.mesh].primitives[part.primitive]).0
+        box = box.expand(b.min).expand(b.max)
+    }
+    amon.gfx.vec3(0.0, box.min.y, box.max.z)
+}
+
+/// El cuerpo del modelo, o su tapa.
+priv fn figure_part(mut f: Field, mut r: amon.gfx.Renderer, one: amon.gfx.Loaded, path: str, lid: bool) -> u64 {
     let list: Vec<Bundle> = []
     let whole: Vec<amon.gfx.Geometry> = [amon.gfx.Geometry {}, amon.gfx.Geometry {}]
     for lod in 0..3 {
-        for part in lod_parts(one.model, lod) {
+        for part in if lid { lid_parts(one.model, lod) } else { body_parts(one.model, lod) } {
             let p = one.model.meshes[part.mesh].primitives[part.primitive].clone()
             let look = look_of(one, p)
             let g = one.model.geometry(p)
@@ -373,12 +511,20 @@ priv fn show_copies(f: Field, mut r: amon.gfx.Renderer, c: Copies, lod: i32, on:
     }
 }
 
+/// Dónde va el cuerpo de una pieza en este cuadro, y su tapa.
+priv fn body_matrix(f: Field, slot: u64) -> amon.gfx.Mat4 {
+    let home = standing_matrix(f.pieces[slot].at, f.pieces[slot].leaf.at)
+    if f.pieces[slot].settling is .Some(s) { s.place(f.pieces[slot].at.piece, home) } else { home }
+}
+priv fn lid_matrix(f: Field, slot: u64, figure: u64) -> amon.gfx.Mat4 { body_matrix(f, slot).mul(lid_turn(f.pieces[slot].at.piece, f.figures[figure].hinge, f.pieces[slot].leaf.at)) }
+
 priv fn place(f: Field, mut r: amon.gfx.Renderer, slot: u64) {
     let .Some(body) = f.pieces[slot].body else { return }
     let at = f.pieces[slot].at
     r.stir_shades(amon.gfx.vec3(at.x, at.y, at.z), WHOLE_PIECE)
-    let m = standing_matrix(at, f.pieces[slot].open)
+    let m = body_matrix(f, slot)
     move_copies(f, mut r, body, m)
+    if f.pieces[slot].lid is .Some(lid) { move_copies(f, mut r, lid, lid_matrix(f, slot, body.figure)) }
     for i in 0..f.pieces[slot].locks.len() {
         let .Some(spot) = lock_place(at.piece, f.figures[body.figure].lock, i) else { continue }
         move_copies(f, mut r, f.pieces[slot].locks[i], m.mul(amon.gfx.Mat4.at(amon.gfx.vec3(spot.x, spot.y, spot.z), if spot.back { std.f64.PI } else { 0.0 })))
@@ -397,6 +543,7 @@ priv fn refresh(mut f: Field, mut r: amon.gfx.Renderer, slot: u64, force: bool) 
     if (lod >= HIDDEN) != (f.pieces[slot].lod >= HIDDEN) { r.stir_shades(amon.gfx.vec3(at.x, at.y, at.z), WHOLE_PIECE) }
     f.pieces[slot].lod = lod
     if changed && f.pieces[slot].body is .Some(body) { show_copies(f, mut r, body, lod, shows_on(at)) }
+    if changed && f.pieces[slot].lid is .Some(lid) { show_copies(f, mut r, lid, lod, shows_on(at)) }
     if f.pieces[slot].locks.len() > 0 {
         let lock_lod = std.num.max(choose_lod(distance, 0.15, f.quality, -1), 1)
         for i in 0..f.pieces[slot].locks.len() { show_copies(f, mut r, f.pieces[slot].locks[i], lock_lod, (at.state & amon.protocol.PieceState.LOCKED) != 0) }
@@ -419,8 +566,12 @@ priv fn build_waiting(mut f: Field, mut r: amon.gfx.Renderer, mut a: amon.gfx.As
         let kind = f.pieces[slot].kind
         let figure = figure_ready(mut f, mut r, mut a, mut l, kind, mut made)
         if figure.is_none() { ready = false }
-        let start = standing_matrix(at, f.pieces[slot].open)
-        if f.pieces[slot].body.is_none() && figure is .Some(n) { f.pieces[slot].body = .Some(copy_of(f, mut r, n, start)) }
+        let start = standing_matrix(at, f.pieces[slot].leaf.at)
+        if figure is .Some(n) && f.pieces[slot].body is .Some(old) && old.figure != n { drop_copies(mut f, slot) }
+        if f.pieces[slot].body.is_none() && figure is .Some(n) {
+            f.pieces[slot].body = .Some(copy_of(f, mut r, n, start))
+            if f.figures[n].lid is .Some(lid) { f.pieces[slot].lid = .Some(copy_of(f, mut r, lid, start)) }
+        }
         if !has_lock(at.state) { drop_locks(mut f, slot) } else {
             let lock = figure_ready(mut f, mut r, mut a, mut l, 0, mut made)
             if lock.is_none() { ready = false }
@@ -439,21 +590,43 @@ priv fn build_waiting(mut f: Field, mut r: amon.gfx.Renderer, mut a: amon.gfx.As
         let _ = refresh(mut f, mut r, slot, true)
     }
     f.waiting.truncate(kept)
+    if f.expected is .Some(kind) && figure_ready(mut f, mut r, mut a, mut l, kind, mut made).is_some() { f.expected = .None }
 }
 
-priv fn turn_doors(mut f: Field, mut r: amon.gfx.Renderer, dt: f64) {
+/// Un cuadro de una hoja y de lo que se asienta. Contesta si sigue.
+priv fn move_on(mut f: Field, slot: u64, dt: f64) -> bool {
+    let at = f.pieces[slot].at
+    let goal = wants_open(at.piece, at.state)
+    let leaf = f.pieces[slot].leaf
+    let strike = leaf.step(hinge_of(at.piece, at.tier), goal, dt)
+    f.pieces[slot].leaf = leaf
+    if strike is .Some(k) { knock(mut f, slot, k) }
+    if f.pieces[slot].settling is .Some(was) {
+        let before = was.time
+        let s = Settling { time: before + dt.max(0.0), ..was }
+        // Sin modelo todavía: cuando llegue, ya va a estar en su lugar.
+        f.pieces[slot].settling = if s.is_over() || f.pieces[slot].body.is_none() { .None } else { .Some(s) }
+        let touch = fall_seconds(at.piece)
+        if !s.raised && f.pieces[slot].body.is_some() && before < touch && s.time >= touch { shake_edges(mut f, slot, false) }
+    }
+    !leaf.is_still(goal) || f.pieces[slot].settling.is_some()
+}
+
+/// Todo lo que se mueve, un cuadro.
+priv fn advance(mut f: Field, dt: f64) {
+    for k in 0..f.moving.len() {
+        let slot = f.moving[k]
+        f.pieces[slot].moving = f.pieces[slot].alive && move_on(mut f, slot, dt)
+    }
+}
+/// Saca de la lista lo que ya se quedó quieto.
+priv fn drop_still(mut f: Field) {
     let kept: u64 = 0
     for k in 0..f.moving.len() {
         let slot = f.moving[k]
-        let goal = wants_open(f.pieces[slot].at.piece, f.pieces[slot].at.state)
-        let step = dt / (if f.pieces[slot].at.piece == amon.protocol.PieceKind.SECURITY_DOOR { STEEL_SECONDS } else { DOOR_SECONDS })
-        let open = f.pieces[slot].open
-        f.pieces[slot].open = if goal > open { (open + step).min(goal) } else { (open - step).max(goal) }
-        if f.pieces[slot].alive { place(f, mut r, slot) }
-        if f.pieces[slot].open == goal || !f.pieces[slot].alive { f.pieces[slot].moving = false } else {
-            f.moving[kept] = slot
-            kept += 1
-        }
+        if !f.pieces[slot].moving { continue }
+        f.moving[kept] = slot
+        kept += 1
     }
     f.moving.truncate(kept)
 }
@@ -493,7 +666,10 @@ pub fn Field.frame(mut f: Field, mut r: amon.gfx.Renderer, mut a: amon.gfx.Asset
     // Las cerraduras que se sacaron recién ya no salen en este cuadro.
     for i in 0..f.trash.len() { erase(f, mut r, f.trash[i]) }
     f.trash.clear()
-    turn_doors(mut f, mut r, dt)
+    advance(mut f, dt)
+    // Las que terminaron en este cuadro también: quedan en su lugar exacto.
+    for k in 0..f.moving.len() { if f.pieces[f.moving[k]].alive { place(f, mut r, f.moving[k]) } }
+    drop_still(mut f)
     f.lamps.fit(r.settings.shadows)
     f.lamps.step(dt, f.lit, eye)
 }

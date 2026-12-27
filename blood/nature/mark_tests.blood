@@ -1,0 +1,293 @@
+/// El punto marcado sobre lo que se dibuja: el aro entero cae dentro de la silueta de la malla, y apuntarle a su medio le da a la
+/// marca del servidor (`server/game/players/sweet_spot.blood`).
+namespace amon.nature
+
+const MK_RING: f64 = 0.115
+/// `spot_reach` en madera.
+const MK_REACH: f64 = 0.15
+const MK_EYE: f64 = 1.65
+
+priv struct MkMesh { corners: Vec<amon.gfx.Vec3> }
+priv struct MkSum { count: u32 = 0, out: u32 = 0, worst: f64 = 0.0, missed: u32 = 0 }
+
+/// Los triángulos opacos del nivel de cerca.
+priv fn mk_mesh(look: u8) -> MkMesh needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, amon.gfx.BadModel } {
+    let root = std.sys.Env.var("AMON_ASSETS") ?? "../assets"
+    let model = amon.gfx.read_glb(std.sys.Fs.read("$root/${MODEL_PATHS[look]}")?)?
+    let out = MkMesh { corners: [] }
+    let .Some(node) = model.node("LOD0") else { assert false; return out }
+    for part in model.parts(node) {
+        let one = model.meshes[part.mesh].primitives[part.primitive].clone()
+        if one.material is .Some(m) && model.materials[m].alpha_test > 0.0 { continue }
+        let g = model.geometry(one)
+        for i in g.index { out.corners.push(amon.gfx.vec3(g.position[i * 3].to_f64(), g.position[i * 3 + 1].to_f64(), g.position[i * 3 + 2].to_f64())) }
+    }
+    out
+}
+
+/// A qué parte del camino de `eye` a `to` está el triángulo; negativo = no lo cruza.
+priv fn mk_cross(eye: amon.gfx.Vec3, way: amon.gfx.Vec3, a: amon.gfx.Vec3, b: amon.gfx.Vec3, c: amon.gfx.Vec3) -> f64 {
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let h = way.cross(e2)
+    let det = e1.dot(h)
+    if det.abs() < 1e-12 { return -1.0 }
+    let s = eye.sub(a)
+    let u = s.dot(h) / det
+    if u < 0.0 || u > 1.0 { return -1.0 }
+    let q = s.cross(e1)
+    let w = way.dot(q) / det
+    if w < 0.0 || u + w > 1.0 { return -1.0 }
+    e2.dot(q) / det
+}
+
+/// Los puntos del aro, sobre la curva.
+priv fn mk_ring(f: Face) -> Vec<amon.gfx.Vec3> {
+    let out: Vec<amon.gfx.Vec3> = []
+    let x = f.up.cross(f.normal).normalize()
+    for k in 0u64..12 {
+        let (sin, cos) = (k.to_f64() * std.f64.TAU / 12.0).sin_cos()
+        let p = f.at.add_scaled(f.up, sin * f.size)
+        if f.bend <= 0.0 { out.push(p.add_scaled(x, cos * f.size)) } else {
+            let (s, c) = (cos * f.size / f.bend).sin_cos()
+            out.push(p.add_scaled(x, s * f.bend).add_scaled(f.normal, (c - 1.0) * f.bend))
+        }
+    }
+    out
+}
+
+/// ¿Cuántos puntos del aro se ven sobre la malla (en su lugar, con `m`), y no contra el fondo ni el piso?
+priv fn mk_inside(mesh: MkMesh, m: amon.gfx.Mat4, eye: amon.gfx.Vec3, f: Face, floor: f64) -> u32 {
+    let back = m.inverse()
+    let from = back.point(eye)
+    let middle = back.point(f.at).sub(from)
+    let far = middle.length()
+    let wide = f.size * 1.3 * back.max_scale() / far
+    let ways: Vec<amon.gfx.Vec3> = []
+    for p in mk_ring(f) { ways.push(back.point(p).sub(from)) }
+    let first: Vec<f64> = Vec.filled(ways.len(), 1e9)
+    let line = middle.normalize()
+    let i: u64 = 0
+    while i + 2 < mesh.corners.len() {
+        let (a, b, c) = (mesh.corners[i], mesh.corners[i + 1], mesh.corners[i + 2])
+        i += 3
+        let to = a.sub(from)
+        let along = to.dot(line)
+        if along <= 0.0 { continue }
+        let reach = along * wide + a.distance(b).max(a.distance(c))
+        if to.sub(line.scale(along)).length() > reach { continue }
+        for k in 0..ways.len() {
+            let t = mk_cross(from, ways[k], a, b, c)
+            if t > 0.0 && t < first[k] { first[k] = t }
+        }
+    }
+    let seen: u32 = 0
+    for k in 0..ways.len() { if first[k] < 1e8 && m.point(from.add_scaled(ways[k], first[k])).y > floor { seen += 1 } }
+    seen
+}
+
+/// A cuánto de `pos` cuenta el servidor un golpe apuntado a `at`. Lo que hace `trunk_struck` del cliente: el rayo contra el cilindro
+/// corrido hasta el tronco que se ve, y de ahí al de verdad.
+priv fn mk_miss(look: u8, scale: f64, row: [f64; 11], solid: f64, eye: amon.gfx.Vec3, at: amon.gfx.Vec3, pos: amon.gfx.Vec3) -> f64 {
+    let way = at.sub(eye).normalize()
+    let a = way.x * way.x + way.z * way.z
+    let height = eye.y + way.y * eye.x.hypot(eye.z)
+    let shift = amon.gfx.Vec3 {}
+    let t: f64 = 0.0
+    for _ in 0..3 {
+        shift = trunk_off(look, scale, row, height)
+        let (px, pz) = (eye.x - shift.x, eye.z - shift.z)
+        let b = px * way.x + pz * way.z
+        let disc = b * b - a * (px * px + pz * pz - solid * solid)
+        if disc < 0.0 { return 9.0 }
+        t = (-b - disc.sqrt()) / a
+        height = eye.y + way.y * t
+    }
+    eye.add_scaled(way, t).sub(shift).distance(pos)
+}
+
+/// Radio del choque de cada árbol del servidor, con escala 1 (`sim/props.blood`).
+const MK_TRUNKS: [f64; 4] = [0.24, 0.22, 0.28, 0.24]
+
+/// Los árboles del servidor que se pueden ver como `look`.
+priv fn mk_kinds(look: u8) -> Vec<u8> { if look <= amon.worldgen.PropKind.DEAD_TREE { [look] } else { [0, 1, 2] } }
+
+test "en cada tronco, de cualquier tamaño y lado, el aro entero cae sobre la madera y apuntarle a su medio acierta" {
+    provide { std.sys.Host } {
+        for look in [amon.worldgen.PropKind.PINE_A, amon.worldgen.PropKind.PINE_B, amon.worldgen.PropKind.PINE_C, amon.worldgen.PropKind.DEAD_TREE, BIRCH, BROADLEAF, ACACIA, CACTUS] {
+            let whole = mk_mesh(look)?
+            let mesh = MkMesh { corners: [] }
+            // Solo el tronco, y hasta donde llega la marca en el árbol más chico.
+            let i: u64 = 0
+            while i + 2 < whole.corners.len() {
+                let near = false
+                for k in 0u64..3 {
+                    let p = whole.corners[i + k]
+                    let t = trunk_of(look, p.y)
+                    if p.y > -0.3 && p.y < 3.6 && (p.x - t.x).hypot(p.z - t.z) < t.radius * 1.5 { near = true }
+                }
+                if near { for k in 0u64..3 { mesh.corners.push(whole.corners[i + k]) } }
+                i += 3
+            }
+            // En el árido la marca va por debajo del metro: pegado al tronco se la mira casi desde arriba.
+            let low_down = look == ACACIA || look == CACTUS
+            let gaps: [f64; 3] = if low_down { [0.75, 1.0, 1.35] } else { [0.4, 0.75, 1.2] }
+            let sum = MkSum {}
+            for kind in mk_kinds(look) { for scale in [0.6f64, 0.8, 1.0, 1.28] { for gap in gaps { for turn in 0u64..8 {
+                let yaw = turn.to_f64() * std.f64.TAU / 8.0 + 0.2
+                let m = amon.gfx.Mat4.compose(amon.gfx.vec3(0.0, 0.0, 0.0), amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 1.0, 0.0), yaw), amon.gfx.vec3(scale, scale, scale))
+                let row: [f64; 11] = [0.0; 11]
+                for k in 0u64..11 { row[k] = m.m[k] }
+                let solid = MK_TRUNKS[kind] * scale
+                let eye = amon.gfx.vec3(0.0, MK_EYE, solid + gap)
+                let (low, high) = if low_down { ((scale * 0.9 - 0.12 - 0.6).max(0.25), scale * 0.9 - 0.12) } else { (MK_EYE - 0.68, MK_EYE + 0.18) }
+                // El abedul torcido hacia quien está pegado al choque le queda a un palmo de los ojos: de tan cerca no hay cómo.
+                for step in 0u64..3 { for side in [-1.0f64, 0.0, 1.0] {
+                    let beside = side * 0.05 * scale
+                    let pos = amon.gfx.vec3(beside, low + (high - low) * step.to_f64() / 2.0, (solid * solid - beside * beside).sqrt())
+                    let shift = trunk_off(look, scale, row, pos.y)
+                    let above = trunk_off(look, scale, row, pos.y + MK_RING)
+                    let below = trunk_off(look, scale, row, pos.y - MK_RING)
+                    let lean = amon.gfx.vec3((above.x - below.x) / MK_RING / 2.0, 1.0, (above.z - below.z) / MK_RING / 2.0)
+                    if (eye.x - shift.x).hypot(eye.z - shift.z) < trunk_of(look, pos.y / scale).radius * scale + 0.30 { continue }
+                    let f = on_trunk(amon.gfx.vec3(shift.x, pos.y, shift.z), lean, trunk_of(look, pos.y / scale).radius * scale, solid, eye, pos.add(shift), MK_RING)
+                    sum.count += 1
+                    if mk_inside(mesh, m, eye, f, -9.0) < 12 { sum.out += 1 }
+                    let miss = mk_miss(look, scale, row, solid, eye, f.at, pos)
+                    if miss > MK_REACH - 0.03 { sum.missed += 1 } else { sum.worst = sum.worst.max(miss) }
+                } }
+            } } } }
+            std.sys.Stdio.eprintln("${MODEL_PATHS[look]}: ${sum.count} lugares, ${sum.out} con algo afuera, ${sum.missed} sin acertar; el resto, a ${sum.worst} m de la marca")
+            // Con el espinillo, tan torcido, `trunk_struck` no siempre termina de afinar a qué altura lo cruza la mira.
+            assert sum.out == 0 && sum.missed * 50 <= (if look == ACACIA { sum.count } else { 0 })
+        }
+    }
+}
+
+/// Las zonas de `rock_zone` del servidor: tipo, nombre, choque (radio y alto), alturas y medio ancho.
+priv struct MkRock { kind: u8, name: str, radius: f64, height: f64, low: f64, high: f64, half: f64, scales: [f64; 2] }
+priv fn mk_rocks() -> Vec<MkRock> {
+    [
+        MkRock { kind: amon.worldgen.PropKind.ROCK_MEDIUM, name: "_", radius: 1.05, height: 1.0, low: 0.22, high: 0.58, half: 0.38, scales: [0.96, 1.45] },
+        MkRock { kind: amon.worldgen.PropKind.ROCK_LARGE, name: "amon.worldgen.PropKind.ROCK_LARGE", radius: 1.75, height: 2.5, low: 0.68, high: 1.25, half: 0.66, scales: [0.70, 0.96] },
+        MkRock { kind: amon.worldgen.PropKind.STONE_NODE, name: "amon.worldgen.PropKind.STONE_NODE", radius: 0.9, height: 1.1, low: 0.24, high: 0.56, half: 0.43, scales: [0.85, 1.25] },
+        MkRock { kind: amon.worldgen.PropKind.METAL_NODE, name: "amon.worldgen.PropKind.METAL_NODE", radius: 1.15, height: 1.15, low: 0.27, high: 0.84, half: 0.48, scales: [0.85, 1.25] },
+        MkRock { kind: amon.worldgen.PropKind.SULFUR_NODE, name: "amon.worldgen.PropKind.SULFUR_NODE", radius: 1.1, height: 1.0, low: 0.25, high: 0.72, half: 0.56, scales: [0.85, 1.25] },
+        MkRock { kind: amon.worldgen.PropKind.BOULDER, name: "amon.worldgen.PropKind.BOULDER", radius: 3.0, height: 4.2, low: 0.50, high: 1.80, half: 1.10, scales: [0.55, 1.25] },
+        MkRock { kind: amon.worldgen.PropKind.CRAG, name: "amon.worldgen.PropKind.CRAG", radius: 2.6, height: 8.0, low: 0.80, high: 2.60, half: 0.70, scales: [0.55, 1.25] },
+        MkRock { kind: amon.worldgen.PropKind.SLAB, name: "amon.worldgen.PropKind.SLAB", radius: 3.4, height: 1.0, low: -1.40, high: -0.40, half: 1.30, scales: [0.55, 1.25] },
+    ]
+}
+
+/// Dónde toca el choque la mira hacia `to`: de costado o por la cara de arriba.
+priv fn mk_solid(eye: amon.gfx.Vec3, to: amon.gfx.Vec3, radius: f64, height: f64) -> amon.gfx.Vec3 {
+    let w = to.sub(eye)
+    let a = w.x * w.x + w.z * w.z
+    let b = eye.x * w.x + eye.z * w.z
+    let side = (-b - (b * b - a * (eye.x * eye.x + eye.z * eye.z - radius * radius)).max(0.0).sqrt()) / a
+    let top = if eye.y > height { (height - eye.y) / w.y } else { 0.0 }
+    eye.lerp(to, side.max(top))
+}
+
+/// El aro en una piedra de cada tamaño y etapa, desde ocho lados y tres distancias.
+priv fn mk_around(rock: MkRock, mesh: MkMesh) -> MkSum {
+    let sum = MkSum {}
+    for scale in rock.scales { for stage in 0u64..4 { for late in 0u64..2 { for gap in [0.4f64, 0.75, 1.2] { for turn in 0u64..8 {
+        // El servidor cuenta con una etapa más de la que hay; así, si se gasta con la marca puesta, sigue adentro.
+        if stage + late > 3 { continue }
+        let next = std.num.min(stage + 1, 3)
+        let drawn = stage + late
+        let yaw = turn.to_f64() * std.f64.TAU / 8.0 + 0.1
+        let size = amon.gfx.vec3(scale * WORN[drawn][0], scale * WORN[drawn][1], scale * WORN[drawn][0])
+        let m = amon.gfx.Mat4.compose(amon.gfx.vec3(0.0, -0.05 * scale, 0.0), amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 1.0, 0.0), yaw), size)
+        let eye = amon.gfx.vec3(0.0, MK_EYE, rock.radius * scale + gap)
+        for corner in 0u64..5 {
+            let tall = WORN[next][1] * scale
+            let up = if corner == 4 { (rock.low + rock.high) / 2.0 } else if corner < 2 { rock.low } else { rock.high }
+            let to = amon.gfx.vec3(if corner == 4 { 0.0 } else { rock.half * WORN[next][0] * scale * (if corner % 2 == 0 { -1.0 } else { 1.0 }) }, up * tall, 0.0)
+            let pos = mk_solid(eye, to, rock.radius * scale, rock.height * scale)
+            let f = on_boulder(boulder_of(rock.kind), m, eye, pos, MK_RING)
+            sum.count += 1
+            if mk_inside(mesh, m, eye, f, -0.02) < 12 { sum.out += 1 }
+            // Siempre sobre la misma línea: lo que se ve bajo la mira es lo que se marca.
+            assert f.at.sub(eye).normalize().distance(pos.sub(eye).normalize()) < 1e-6 && f.normal.dot(eye.sub(f.at).normalize()) > MOST_TURNED - 1e-6
+            sum.worst = sum.worst.max(f.at.distance(eye))
+        }
+    } } } } }
+    sum
+}
+// De a una piedra: todas juntas, con la máquina ocupada, no entran en lo que dura una prueba.
+test "piedra mediana, entera o gastada: el aro cae sobre ella desde cualquier lado" {
+    provide { std.sys.Host } {
+        let rock = mk_rocks()[0]
+        assert std.sys.Fs.read_text("server/game/players/sweet_spot.blood")?.contains("${rock.name} => SpotZone { low: ${mk_two(rock.low)}, high: ${mk_two(rock.high)}, half: ${mk_two(rock.half)} }")
+        let sum = mk_around(rock, mk_mesh(rock.kind)?)
+        assert sum.count > 1000 && sum.out == 0
+    }
+}
+test "piedra grande, entera o gastada: el aro cae sobre ella desde cualquier lado" {
+    provide { std.sys.Host } {
+        let rock = mk_rocks()[1]
+        assert std.sys.Fs.read_text("server/game/players/sweet_spot.blood")?.contains("${rock.name} => SpotZone { low: ${mk_two(rock.low)}, high: ${mk_two(rock.high)}, half: ${mk_two(rock.half)} }")
+        let sum = mk_around(rock, mk_mesh(rock.kind)?)
+        assert sum.count > 1000 && sum.out == 0
+    }
+}
+test "piedra de cantera, entera o gastada: el aro cae sobre ella desde cualquier lado" {
+    provide { std.sys.Host } {
+        let rock = mk_rocks()[2]
+        assert std.sys.Fs.read_text("server/game/players/sweet_spot.blood")?.contains("${rock.name} => SpotZone { low: ${mk_two(rock.low)}, high: ${mk_two(rock.high)}, half: ${mk_two(rock.half)} }")
+        let sum = mk_around(rock, mk_mesh(rock.kind)?)
+        assert sum.count > 1000 && sum.out == 0
+    }
+}
+test "piedra de metal, entera o gastada: el aro cae sobre ella desde cualquier lado" {
+    provide { std.sys.Host } {
+        let rock = mk_rocks()[3]
+        assert std.sys.Fs.read_text("server/game/players/sweet_spot.blood")?.contains("${rock.name} => SpotZone { low: ${mk_two(rock.low)}, high: ${mk_two(rock.high)}, half: ${mk_two(rock.half)} }")
+        let sum = mk_around(rock, mk_mesh(rock.kind)?)
+        assert sum.count > 1000 && sum.out == 0
+    }
+}
+test "piedra de azufre, entera o gastada: el aro cae sobre ella desde cualquier lado" {
+    provide { std.sys.Host } {
+        let rock = mk_rocks()[4]
+        assert std.sys.Fs.read_text("server/game/players/sweet_spot.blood")?.contains("${rock.name} => SpotZone { low: ${mk_two(rock.low)}, high: ${mk_two(rock.high)}, half: ${mk_two(rock.half)} }")
+        let sum = mk_around(rock, mk_mesh(rock.kind)?)
+        assert sum.count > 1000 && sum.out == 0
+    }
+}
+test "peñasco, entero o gastado: el aro cae sobre la roca desde cualquier lado" {
+    provide { std.sys.Host } {
+        let rock = mk_rocks()[5]
+        assert std.sys.Fs.read_text("server/game/players/sweet_spot.blood")?.contains("${rock.name} => SpotZone { low: ${mk_two(rock.low)}, high: ${mk_two(rock.high)}, half: ${mk_two(rock.half)} }")
+        let sum = mk_around(rock, mk_mesh(rock.kind)?)
+        std.sys.Stdio.eprintln("${rock.name}: ${sum.count} lugares, ${sum.out} afuera, el más lejano a ${sum.worst} m")
+        assert sum.count > 1000 && sum.out == 0
+    }
+}
+test "risco, entero o gastado: el aro cae sobre la roca desde cualquier lado" {
+    provide { std.sys.Host } {
+        let rock = mk_rocks()[6]
+        assert std.sys.Fs.read_text("server/game/players/sweet_spot.blood")?.contains("${rock.name} => SpotZone { low: ${mk_two(rock.low)}, high: ${mk_two(rock.high)}, half: ${mk_two(rock.half)} }")
+        let sum = mk_around(rock, mk_mesh(rock.kind)?)
+        std.sys.Stdio.eprintln("${rock.name}: ${sum.count} lugares, ${sum.out} afuera, el más lejano a ${sum.worst} m")
+        assert sum.count > 1000 && sum.out == 0
+    }
+}
+test "laja, entera o gastada: el aro cae sobre la roca desde cualquier lado" {
+    provide { std.sys.Host } {
+        let rock = mk_rocks()[7]
+        assert std.sys.Fs.read_text("server/game/players/sweet_spot.blood")?.contains("${rock.name} => SpotZone { low: ${mk_two(rock.low)}, high: ${mk_two(rock.high)}, half: ${mk_two(rock.half)} }")
+        let sum = mk_around(rock, mk_mesh(rock.kind)?)
+        std.sys.Stdio.eprintln("${rock.name}: ${sum.count} lugares, ${sum.out} afuera, el más lejano a ${sum.worst} m")
+        assert sum.count > 1000 && sum.out == 0
+    }
+}
+/// Con dos decimales, como está escrito en el servidor.
+priv fn mk_two(n: f64) -> str {
+    if n < 0.0 { return "-${mk_two(-n)}" }
+    let cents = (n * 100.0 + 0.5).floor().to_u64()
+    let rest = cents % 100
+    if rest < 10 { "${cents / 100}.0$rest" } else { "${cents / 100}.$rest" }
+}

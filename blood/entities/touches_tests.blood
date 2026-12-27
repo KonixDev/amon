@@ -1,0 +1,241 @@
+/// La mano libre: llega cuando tiene que llegar, siempre se va, nunca hay dos izquierdas y la manga no se ve cortada.
+namespace amon.entities
+
+const GESTURES: [Gesture; 5] = [.Touch, .Push, .Lift, .Force, .Place]
+const HELD: [u8; 5] = [amon.protocol.ItemId.NONE, amon.protocol.ItemId.STONE_HATCHET, amon.protocol.ItemId.PISTOL_9MM, amon.protocol.ItemId.BOLT_RIFLE, amon.protocol.ItemId.BOW]
+
+/// Lo más lejos que está de la pose, en metros; sin mano, muy lejos.
+priv fn away_from(v: View, key: HandKey) -> f64 { if v.hand() is .Some(h) { h.at.at.distance(key.at.at) } else { 9.0 } }
+
+test "cada gesto toca a su hora y termina solo, con cualquier cosa en la mano y también vacía" {
+    for item in HELD {
+        for which in [Gesture.Touch, Gesture.Push, Gesture.Lift, Gesture.Place] {
+            let v = drawn(item)
+            let b = beats_of(which)
+            v.gesture(which)
+            assert v.hand().is_some() && v.touch.busy()
+            run_view(mut v, b.contact)
+            // El vaivén del paso la corre un pelo.
+            assert away_from(v, keys_of(which)[0]) < 0.006
+            run_view(mut v, b.total - b.contact - 0.02)
+            assert v.hand().is_some()
+            run_view(mut v, 0.03)
+            assert v.hand().is_none() && !v.touch.busy()
+        }
+    }
+    assert beats_of(.Touch).contact == 0.11 && beats_of(.Touch).total == 0.36 && beats_of(.Push).contact == 0.09 && beats_of(.Push).total == 0.42
+    assert beats_of(.Lift).total == 0.5 && beats_of(.Place).total == 0.3
+}
+
+test "forzar sigue hasta que se suelta: ahí salta para arriba y se va; sin nadie que avise, también termina" {
+    let v = drawn(amon.protocol.ItemId.STONE_HATCHET)
+    v.gesture(.Force)
+    run_view(mut v, 1.0)
+    let before = (v.hand() ?? { assert false }).at.at
+    v.end_gesture()
+    run_view(mut v, 0.09)
+    let flung = (v.hand() ?? { assert false }).at.at
+    assert flung.y > before.y + 0.05
+    // Avisar dos veces no la hace saltar de nuevo.
+    v.end_gesture()
+    run_view(mut v, 0.35)
+    assert v.hand().is_none()
+    v.gesture(.Force)
+    run_view(mut v, 9.0)
+    assert !v.touch.busy()
+    // Soltada antes de llegar a la tapa, se vuelve.
+    v.gesture(.Force)
+    run_view(mut v, 0.05)
+    v.end_gesture()
+    run_view(mut v, 0.1)
+    assert v.hand().is_none() && v.pulls() == 0
+    // A los demás no les cambia nada.
+    v.gesture(.Touch)
+    v.end_gesture()
+    run_view(mut v, 0.11)
+    assert v.touch.working()
+}
+
+test "los tirones se cuentan igual con cuadros cortos y largos, y se notan" {
+    let dice = Dice {}
+    for dt in [1.0f64 / 240.0, 1.0 / 60.0, 0.1, 0.5] {
+        let v = drawn(amon.protocol.ItemId.NONE)
+        v.gesture(.Force)
+        assert v.pulls() == 0
+        let clock: f64 = 0.0
+        while clock < 2.0 - 1e-9 {
+            v.step(dt, mut dice)
+            clock += dt
+        }
+        // El primero a los 0,13 s y uno más cada 0,22.
+        assert v.pulls() == 9
+        v.end_gesture()
+        for _ in 0..4 { v.step(dt, mut dice) }
+        assert v.pulls() == 9 && !v.touch.working()
+    }
+    let v = drawn(amon.protocol.ItemId.NONE)
+    v.gesture(.Force)
+    run_view(mut v, 0.13)
+    let slack = (v.hand() ?? { assert false }).at.at
+    run_view(mut v, 0.08)
+    let tight = (v.hand() ?? { assert false }).at.at
+    assert v.pulls() == 1 && tight.y > slack.y + 0.04
+}
+
+test "un golpe, un tiro o una recarga cortan el gesto, y lo que pidió el jugador sale igual que sin él" {
+    for which in GESTURES {
+        let dice = Dice {}
+        let v = drawn(amon.protocol.ItemId.STONE_HATCHET)
+        v.gesture(which)
+        run_view(mut v, 0.13)
+        v.begin_swing(0.29, 0.8)
+        assert v.swing.busy() && !v.touch.working()
+        run_view(mut v, 0.1)
+        assert v.hand().is_none()
+        // El contacto cae en el mismo lugar que sin gesto.
+        run_view(mut v, 0.19)
+        let clean = drawn(amon.protocol.ItemId.STONE_HATCHET)
+        run_view(mut clean, 0.13)
+        clean.begin_swing(0.29, 0.8)
+        run_view(mut clean, 0.29)
+        assert gap(v.pivot, clean.pivot) < 0.004
+
+        let gun = drawn(amon.protocol.ItemId.BOLT_RIFLE)
+        gun.gesture(which)
+        run_view(mut gun, 0.13)
+        gun.shoot(mut dice)
+        assert gun.kick == 1.0 && !gun.touch.working()
+        run_view(mut gun, 0.1)
+        assert gun.hand().is_none()
+        gun.gesture(which)
+        gun.reload(1.0)
+        run_view(mut gun, 0.1)
+        assert gun.hand().is_none() && gun.working()
+    }
+}
+
+test "cambiar de objeto no espera al gesto, y el gesto no se pierde aunque la mano quede vacía" {
+    let v = drawn(amon.protocol.ItemId.CAMPFIRE)
+    v.gesture(.Place)
+    run_view(mut v, 0.08)
+    v.set_held(amon.protocol.ItemId.NONE, true)
+    assert v.item == amon.protocol.ItemId.NONE && !v.shown() && v.hand().is_some()
+    run_view(mut v, 0.24)
+    assert v.hand().is_none()
+    // Al arco se pasa sin mano libre a medio camino: la que quedaba libre ahora lo sostiene.
+    v.gesture(.Force)
+    run_view(mut v, 0.3)
+    v.set_held(amon.protocol.ItemId.BOW, true)
+    assert v.hand().is_none()
+    // Con la cuerda tensa la derecha está ocupada.
+    for _ in 0..30 {
+        v.set_motion(0.0, true, true, 0.0, 0.0)
+        run_view(mut v, FRAME)
+    }
+    v.gesture(.Touch)
+    run_view(mut v, 0.12)
+    assert v.hand().is_none()
+}
+
+test "la mano sale de donde sostenía el arma y vuelve ahí, sin saltos; otro gesto arranca desde donde está" {
+    for item in HELD {
+        for which in GESTURES {
+            let v = drawn(item)
+            v.gesture(which)
+            let last = (v.hand() ?? { assert false }).at.at
+            assert last.distance(v.hand_home().at) < 1e-9
+            for i in 0..90 {
+                if i == 9 { v.gesture(.Touch) }
+                if i == 14 { v.gesture(.Force) }
+                if i == 50 { v.end_gesture() }
+                let now = if v.hand() is .Some(h) { h.at.at } else { v.hand_home().at }
+                // Al arrancar otro gesto, el mismo lugar.
+                if i == 9 || i == 14 || i == 50 { assert now.distance(last) < 1e-9 }
+                run_view(mut v, FRAME)
+                let next = if v.hand() is .Some(h) { h.at.at } else { v.hand_home().at }
+                // Rápido, pero como una mano: menos de 8 m/s.
+                assert next.distance(now) < 0.135
+                last = next
+            }
+        }
+    }
+}
+
+test "con menos movimiento se mueve la mitad, y apuntando no corre la mira" {
+    let reached: Vec<f64> = []
+    let jerks: Vec<f64> = []
+    for calm in [false, true] {
+        let v = drawn(amon.protocol.ItemId.NONE)
+        v.set_gait(-1.0, 0.0, 0.0, calm)
+        v.gesture(.Force)
+        run_view(mut v, 0.13)
+        let slack = (v.hand() ?? { assert false }).at.at.y
+        reached.push(slack + 0.38)
+        run_view(mut v, 0.08)
+        jerks.push((v.hand() ?? { assert false }).at.at.y - slack)
+    }
+    assert (reached[1] / reached[0] - 0.5).abs() < 0.03
+    assert jerks[1] < jerks[0] * 0.6 && jerks[1] > 0.01
+    let still = drawn(amon.protocol.ItemId.PISTOL_9MM)
+    let busy = drawn(amon.protocol.ItemId.PISTOL_9MM)
+    for i in 0..60 {
+        still.set_motion(0.0, true, true, 0.0, 0.0)
+        busy.set_motion(0.0, true, true, 0.0, 0.0)
+        if i == 40 { busy.gesture(.Push) }
+        run_view(mut still, FRAME)
+        run_view(mut busy, FRAME)
+        if i > 40 { assert gap(still.pivot, busy.pivot) < 1e-4 }
+        // La mano que empuja no se cruza por delante del caño.
+        if i == 54 { assert (busy.hand() ?? { assert false }).at.at.x < -0.12 }
+    }
+}
+
+test "las cuatro manos: arranca justo sobre la de apoyo, y la manga sale por el borde de abajo sin cortarse" {
+    provide { std.sys.Host } {
+        for file in HANDS_MODELS {
+            let h = HandModel.read(asset_model(file)?)
+            assert h.ready
+            // El medio de la palma, según la tabla y según el archivo.
+            for item in 0u8..54 {
+                let .Some(g) = support_of(item) else { continue }
+                let held = g.place().mul(h.clips[g.pose][h.hand])
+                let free = g.free()
+                let hand = amon.gfx.Mat4.compose(free.at, free.turn, amon.gfx.vec3(-1.0, 1.0, 1.0))
+                for p in [amon.gfx.Vec3 {}, amon.gfx.vec3(0.05, 0.03, -0.10), amon.gfx.vec3(-0.02, -0.04, 0.02)] { assert held.point(p.add(PALM_AT)).distance(hand.point(p)) < 0.0006 }
+            }
+            for item in [amon.protocol.ItemId.NONE, amon.protocol.ItemId.PISTOL_9MM, amon.protocol.ItemId.BOLT_RIFLE] {
+                for which in GESTURES { sleeve_leaves(h, item, which) }
+            }
+        }
+    }
+}
+
+/// Todo lo que queda más cerca que el plano de recorte, y el borde de la manga, tiene que estar por debajo del cuadro. El alto no
+/// depende de la proporción de la pantalla ni del campo de visión del mundo (`lens`): vale para cualquiera.
+priv fn sleeve_leaves(h: HandModel, item: u8, which: Gesture) {
+    let shapes: Vec<ArmShape> = []
+    for shape in 0..SHAPES { shapes.push(h.free(idle_hand(item, false), shape_key(shape))) }
+    let half = (LENS * std.f64.PI / 360.0).tan()
+    let near = amon.gfx.Camera {}.near
+    let v = drawn(item)
+    v.gesture(which)
+    for i in 0..60 {
+        if i == 36 { v.end_gesture() }
+        if v.hand() is .Some(seen) {
+            // Pegada al arma es la mano de apoyo de siempre.
+            if seen.open > 0.25 || item == amon.protocol.ItemId.NONE {
+                let place = amon.gfx.Mat4.compose(seen.at.at, seen.at.turn, amon.gfx.vec3(-1.0, 1.0, 1.0))
+                let a = shapes[seen.shape].shape.position.view_of()
+                let b = shapes[seen.shape].dropped.position.view_of()
+                for n in 0..h.position.len() / 3 {
+                    let end = h.position[n * 3 + 2] > 0.372
+                    if !end && n % 5 != 0 { continue }
+                    let p = amon.gfx.vec3(a[n * 3].to_f64(), a[n * 3 + 1].to_f64(), a[n * 3 + 2].to_f64()).lerp(amon.gfx.vec3(b[n * 3].to_f64(), b[n * 3 + 1].to_f64(), b[n * 3 + 2].to_f64()), seen.open)
+                    let q = place.point(p)
+                    if end || -q.z < near { assert q.y < -half * (-q.z).max(near) }
+                }
+            }
+        }
+        run_view(mut v, FRAME * 0.75)
+    }
+}

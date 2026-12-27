@@ -14,7 +14,7 @@ if u.draw(s, now) { amon.web.Host.dom_apply(u.tree()) }                        /
 ```
 - `Boot`: `name` y `host` salen de `localStorage` (`NAME_KEY`, `HOST_KEY`); `desktop` y `secure`, de `Host.page_flags()`.
 - **No esperar al próximo cuadro después de una tecla o un evento.** Quien aprieta T y escribe rápido pierde las primeras letras si el campo todavía no está. Dibujar de más no cuesta: sin cambios no se cruza a JavaScript, y arma el HUD en 8 µs y el inventario en 30.
-- `amon_key`: primero `if u.key(s, code, repeat) { … }`. Si devuelve `true` (la Q con el plano o el martillo abierto, y la H, que cambia de manos) el juego no la ve. El resto es del cliente, Escape incluido; con la invitación de recién entrado (`is_waiting`), la pausa u Opciones a la vista, todas son de la interfaz.
+- `amon_key`: primero `if u.key(s, code, repeat) { … }`. Si devuelve `true` (la Q con el plano o el martillo abierto, la H, que cambia de manos, y con una caja abierta la F, que toma todo, y la E, que la cierra) el juego no la ve. El resto es del cliente, Escape incluido; con la invitación de recién entrado (`is_waiting`), la pausa u Opciones a la vista, todas son de la interfaz.
 - `amon_ui_event(handler, kind, value, x, y)`: tal cual a `u.event(s, handler, kind, value, x, y, now)`.
 - `now` es siempre `Host.now()` o el de `amon_frame`: los `until`, `at`, `queue_at` y `beds_at` van en esa hora.
 
@@ -29,6 +29,8 @@ El de `client/src/game/state.ts`, campo por campo, más lo que las vistas le ped
 | `yaw` | hacia dónde se mira: gira la brújula |
 | `at` | dónde está parado; al morir la interfaz guarda ese lugar para medir a las bolsas |
 | `radiation`, `clocks` | último `Radiation`, y los `PieceTimer` de las salas cerradas que están cerca (`client/game/rooms.blood`) |
+| `forcing` | la E apretada sobre una caja del mundo (`target.tap` = `.Force`): `key` nueva por intento y cuánto lleva. El latido del final y el corte los pone la interfaz cuando pasa a `.None` |
+| `stash.lifting_lid`, `reveal`, `reveal_at` | la tapa sube y el panel no entró; a los cuántos ms aparece cada casilla. El dibujo dura hasta 300 ms más que el último `reveal` |
 | `map` | tamaño del mundo, lugares y, con el mapa abierto, las láminas listas (`client/map.blood`) |
 | `team`, `chat_team`, `can_invite` | el equipo, si el chat abierto es solo para él y si se está mirando a alguien a quien invitar (`client/game/team.blood`) |
 
@@ -52,12 +54,17 @@ El de `client/src/game/state.ts`, campo por campo, más lo que las vistas le ped
 | `ChatTo { team }` | el chat abierto pasa a ser para todos o para el equipo |
 | `TeamChat`, `TeamInvite`, `TeamAnswer`, `TeamOrder`, `TeamPlace`, `TeamUnplace` | el mensaje de equipo que corresponde |
 | `SaveNotes` | guarda `u.view.notes.to_text()` en `MARKS_KEY` + servidor, semilla y tamaño |
+| `TakeAll` | el mensaje de ese nombre; no sale con la caja vacía |
+| `Feel { what }` | solo el ruido: agarró, soltó, partió o ahí no va |
 | `Move`, `Transfer`, `Drop`, `Craft`, `CancelCraft`, `Learn`, `Upgrade`, `Repair`, `Demolish`, `Chat` | el mensaje de ese nombre. Ya vienen revisados |
 
 Para `__amon.test.transfer`: `plan_transfer(s, pedido)`. También sirven al cliente `target_of`, `UseLabel.action`, `PICK_UP_MS`, `LOCK_MENU_MS`, `action_notice`, `busy_after_hurt`, `upkeep_remaining_sec` y `PLAN_PIECES`.
 
 ## Opciones
 `options.blood`: un número por ajuste (`Opt`) y un `KeyboardEvent.code` por acción (`Key`), siempre dentro de su rango. Son de la persona y no de la partida: están en `u.view.options`, no en `UiState`. Se abre desde la entrada y desde la pausa (`is_paused`); mientras se ve, `Ui.key` se queda con todas las teclas. Un ajuste nuevo: `Opt`, `OPTION_NAMES`, `range_of`, su texto en `OPTION_LABELS` y dónde se dibuja en `draw_options`; si es gráfico, también `settings_from` y `put_settings` del cliente.
+
+## Lo que responde
+`pulses.blood`. En cada `sync` se compara el inventario, la ropa y la caja con lo de la vez anterior: la casilla que sumó lleva una clase por 0,3 s (`got`), la que recibe `land` y la que rechaza `shake`, con `even` y `odd` alternados para que el mismo movimiento arranque de nuevo. No late lo que llega al entrar, al reconectar o al reaparecer, lo que baja, ni lo que vuelve a la casilla de origen en un intercambio. El movimiento es de `style.css`: el árbol cambia una vez al empezar y otra al terminar.
 
 ## Mapa
 `map.blood`. El tamaño de la ventana (`u.view.page_width` y `page_height`) lo escribe el cliente al cambiar. `Ui.map_window` dice qué se está mirando; el cliente pide con eso las láminas y las deja en `UiState.map`. Las marcas y la última muerte (`MapNotes`) son de la persona: están en `u.view.notes`.
@@ -82,5 +89,6 @@ Todo pasa por `Dom` (`dom.blood`). Lo que aparece y desaparece al lado de otro e
 bun blood/ui/demo/armar.ts --servir     # cada vista con un estado inventado: /?vista=hud, y con &actual=1 la de Preact
 bun blood/ui/demo/estructura.ts         # las compara con las de Preact elemento por elemento: hoy casi todas son otras
 bun blood/ui/demo/pantallas.ts <carpeta>  # las de verdad, con servidor y Chrome: menú, opciones en vivo, carga, HUD, pausa y muerte
+bun blood/ui/demo/cajas.ts <carpeta>      # forzar, botín que aparece e inventario que responde, cada uno detenido en su instante
 bun blood/ui/demo/capturas.ts           # y con capturas a 1440 y 390 px, en /tmp/amon-c1172/ui/
 ```

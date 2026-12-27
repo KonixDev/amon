@@ -22,12 +22,17 @@ renderer.shadowMap.enabled = true
 renderer.shadowMap.type = PCFShadowMap
 
 const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder)
-const near = async (path: string, level = '0'): Promise<Object3D> => {
+const near = async (path: string, level = '0', lid = 0): Promise<Object3D> => {
   const { scene } = await loader.loadAsync(path)
+  const hinge = scene.getObjectByName('hinge')
   scene.traverse((o) => {
-    if (!/^LOD\d/.test(o.name)) return
-    o.visible = o.name.startsWith(`LOD${level}`)
+    if (!/^(LOD|LID)\d/.test(o.name)) return
+    o.visible = o.name.slice(3).startsWith(level)
     o.scale.setScalar(1)
+    if (!/^LID\d$/.test(o.name) || !hinge) return
+    // La tapa gira alrededor del eje de la bisagra, no del origen.
+    o.rotation.x = lid * Math.PI / 180
+    o.position.copy(hinge.position).sub(hinge.position.clone().applyEuler(o.rotation))
   })
   return scene
 }
@@ -148,8 +153,16 @@ function setState(root: Object3D, on: boolean): void {
   })
 }
 
-/** `nombre@2` muestra ese nivel de detalle y `nombre+on`, lo prendido: los usa `review.ts`. */
-async function subject(whole: string): Promise<Subject> {
+/**
+ * Lo que entiende `review.ts`: `nombre@2` muestra ese nivel de detalle; `nombre+on`, lo prendido; `nombre~90`, la tapa abierta
+ * a esos grados, y `nombre:arriba` o `:lado`, `:atras`, `:adentro`, desde otro lugar. En ese orden: `small_box@1+on~90:lado`.
+ */
+const ANGLES: Readonly<Record<string, Partial<View>>> = {
+  arriba: { height: 1.1, turn: Math.PI - 0.35 }, lado: { height: 0.12, turn: Math.PI / 2 }, atras: { height: 0.5, turn: 0.6 }, adentro: { height: 2.6, turn: Math.PI - 0.15 },
+}
+async function subject(all: string): Promise<Subject> {
+  const [open = '', from] = all.split(':')
+  const [whole = '', lid] = open.split('~')
   const [asked = '', state] = whole.split('+')
   const [name = '', level] = asked.split('@')
   const alias = ALIAS[name]
@@ -158,9 +171,9 @@ async function subject(whole: string): Promise<Subject> {
   if (known) return known
   const [folder, view] = name in WEAPONS ? ['models/weapons', WEAPONS[name]] : name in PROPS ? ['models/props', PROPS[name]] : ['icon-models', LOOSE[name]]
   if (!view) throw new Error(`Ícono desconocido: ${asked}`)
-  const object = await near(folder === 'icon-models' ? `icon-models/icon_${name}` : `${folder}/${name}.glb`, level)
+  const object = await near(folder === 'icon-models' ? `icon-models/icon_${name}` : `${folder}/${name}.glb`, level, Number(lid ?? 0))
   setState(object, state === 'on')
-  return { object, ...view }
+  return { object, ...view, ...(from === undefined ? {} : ANGLES[from]) }
 }
 
 const room = new PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture

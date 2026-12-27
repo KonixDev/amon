@@ -178,13 +178,24 @@ Las reglas están en `game/survival.blood` (puras, con todos los números para a
 - **Qué suena y qué salta** según lo golpeado: `amon.game.impact_of_resource` e `impact_of_piece`, en los dos lados.
 - **Punto marcado.** Servidor → cliente, 109 `SweetSpot { resource_id: u32, pos: Vec3, streak: u8, left_ms: u16 }`, solo a quien golpea: después de cada golpe que junta algo de un árbol, piedra o mineral (no arbustos). `left_ms` 0 = ya no está. Acertarle (el rayo del golpe a menos de `spot_reach` de `pos`) rinde `SPOT_YIELD` = 1,5 veces por golpe y la corre; el total del recurso es el mismo. Errarle la deja y pone `streak` en 0. Vence a los 10 s sin golpes. El lugar se elige probando el rayo: siempre se alcanza desde donde está parado. No se guarda.
 - **Lo que se ve de un recurso empezado** (corte en el tronco, piedra gastada en cuatro etapas) sale de `ResourceState.hp`, es solo dibujo y vive en `nature/struck.blood`. El choque no cambia.
-- **Tomas de sonido:** `assets/sounds/golpes.bin`, formato en `blood/scripts/sonidos.ts`. Números de `Sound` 44 a 46. Los del 47 al 51, del arma en las manos (cargador, cerrojo y cartucho), son por código y no están ahí.
+- **Tomas de sonido:** `assets/sounds/golpes.bin`, formato en `blood/scripts/sonidos.ts`. Números de `Sound` 44 a 46, y del 47 al 68 los de tapas, puertas, palanca, botín, piezas e inventario. El archivo guarda el número de cada toma: si se corren, se corren en los dos lados. Los del 69 al 73, del arma en las manos (cargador, cerrojo y cartucho), son por código y no están ahí.
 
 **Protocolo 10.**
 
 ## Armas en las manos
 - **Todo es dibujo del que las tiene.** Las piezas que se mueven, los pasos de la recarga, el retroceso y el tiempo de apuntado (`entities/gun_parts.blood`, `entities/gunplay.blood`, `client/game/recoil.blood`) no viajan por la red. Mandan `reload_ms`, `interval_ms` y `spread_*` de `game/weapons.blood`, iguales en los dos lados: la recarga dibujada dura `reload_ms` y el cerrojo, menos que `interval_ms`.
 - **La precisión de mira vale desde que se aprieta el botón**, no desde que el arma llega al ojo.
+
+## Cajas, tapas y manos
+- **Tapa.** `PieceState.OPEN` en lo que tiene tapa (`amon.game.has_lid`: cofres y cajas del mundo) = alguien lo está usando; el mismo bit que ya usaban puertas y cosas sueltas, que no tienen tapa. Lo pone `settle_lid` con el primero y lo saca con el último: al cerrar, alejarse, desconectarse, morir o abrir otra. Guardado con la tapa abierta, entra cerrado (`shut_lid`). **Toda escritura de `Player.open` pasa por `open_piece`, `close_container` o `hands_off`.**
+- **Forzar.** Las cajas del mundo nacen selladas: sin `PieceState.FORCED` = 16, `OPEN` se rechaza con `TOO_FAST`. `UseAction.FORCE` = 15 arranca la cuenta (`amon.game.force_ms`: 600, 1200 y 2000 ms) y `LET_GO` = 16 la corta; también la cortan alejarse, perderla de vista, un golpe, morir y usar las manos. Al cumplirse, el servidor la abre solo y queda forzada, guardada y para todos, hasta que se repone (`reseal`). Servidor → cliente, 111 `Forcing { piece_id: u32, left_ms: u16, total_ms: u16 }`, solo a quien fuerza; 0 = se cortó o ya está. El 110 es de otra fase.
+- **Tomar todo.** Cliente → servidor, 39 `TakeAll`: de lo que se tiene abierto, si `can_take_all`. `NO_SPACE` = algo quedó. Para la reposición cuenta igual que `Transfer`.
+- **El panel espera a la tapa** (`amon.game.lid_ms`), pero lo de adentro ya se conoce y se puede tomar (`StashState.lifting_lid`). En las cajas del mundo cada cosa aparece a los `reveal[i]` ms: es solo dibujo, la casilla funciona desde el primer cuadro.
+- **Bisagras** (`entities/hinges.blood`): la hoja acelera, golpea y rebota; el golpe deja un `Knock` y el ruido sale ahí, no con el mensaje. El choque de una puerta sigue siendo el del servidor, en el acto.
+- **Modelos con tapa:** nodos `LOD0..2` (el cajón) y `LID0..2` (la tapa, en su lugar de cerrada) y `hinge`, el eje. Quien dibuje la caja entera suma los dos.
+- **Gestos** (`entities/touches.blood`): la mano libre toca, empuja, levanta, fuerza y asienta. Un golpe, un tiro o una recarga los cortan en el acto.
+
+**Protocolo 12.**
 
 ## Lo que queda en TypeScript, y por qué
 - `web/puente/`: WebGL2, WebSocket, mouse, audio, imágenes y DOM solo existen en JavaScript.

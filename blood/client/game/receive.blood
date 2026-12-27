@@ -111,7 +111,7 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
                 let fresh = alone && away < amon.config.RADIUS_BUILDINGS - FRESH_EDGE_MARGIN
                 g.fuses.add(p.id, p.piece, p.pos, p.yaw, now, fresh)
                 // De a una y dentro del radio es alguien construyendo; en lote o en el borde, algo que ya estaba.
-                if fresh && amon.game.piece_def(p.piece).group != .World { g.sounds.play(Sound.BUILD, .Some(p.pos), 1.0) }
+                if fresh && amon.game.piece_def(p.piece).group != .World { g.piece_placed(p, false) }
             }
         }
         .BuildUpdate { id, hp, tier, state } => {
@@ -121,6 +121,8 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
             g.rooms.watch(updated)
             if change_sound(old, updated) is .Some(sound) { g.sounds.play(sound, .Some(old.pos), 1.0) }
             for e in mut g.entities { e.set_piece(updated) }
+            g.hear_hinge(old, updated)
+            if old.tier != tier { g.piece_placed(updated, true) }
             if g.ui.hammer_target is .Some(p) && p.id == id { g.ui.hammer_target = .Some(updated) }
             if g.ui.menu_piece is .Some(p) && p.id == id { g.ui.menu_piece = .Some(updated) }
         }
@@ -138,6 +140,8 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
             let fresh = g.running && resources.len() <= 4 && now >= g.scenery_until
             for r in resources {
                 if fresh && r.hp == 0 { g.fell(r.resource_id) }
+                // Lo terminó otro: la marca no queda en el aire.
+                if r.hp == 0 && g.strikes.spot is .Some(s) && s.resource_id == r.resource_id { g.strikes.spot = .None }
                 if r.hp == 255 { let _ = g.resources.remove(r.resource_id) }
                 else if g.resources.len() < MAX_RESOURCES { g.resources.insert(r.resource_id, r.hp) }
                 for v in mut g.scene.world.views { v.set_resource(r.resource_id, r.hp) }
@@ -179,7 +183,7 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
             g.last_death = .Some(LastDeath { killer_id, killer_name: killer_name.clone(), item, distance })
             let own = killer_id != 0 && killer_id == g.player_id
             let harm = if killer_id == 0 && killer_name.is_empty() && item == amon.protocol.ItemId.NONE { g.ui.body.harm } else { amon.game.Harm.NONE }
-            g.die(amon.ui.DeathInfo { killer: if (killer_id == 0 && item != amon.protocol.ItemId.NONE) || own { "" } else { killer_name.clone() }, item, distance, own, harm })
+            g.die(amon.ui.DeathInfo { killer: if (killer_id == 0 && item != amon.protocol.ItemId.NONE) || own { "" } else { killer_name.clone() }, item, distance, own, harm }, now)
         }
         .Body { heat, wet, bleed, why, harm } => {
             g.ui.body = amon.ui.BodyView { heat: heat.to_i32() - 100, wet: wet.to_u32(), bleed: bleed.to_u32(), why, harm }
@@ -219,11 +223,13 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
         .Claim { state, upkeep_sec } => { g.ui.claim = amon.ui.ClaimInfo { state, upkeep_sec, at: now } }
         .Container { piece_id, piece, on, slots } => {
             if !g.stash.container(mut g.ui.stash, amon.ui.OpenContainer { piece_id, piece, on, slots: slots.clone() }) { return }
-            if g.ui.panel == .None && !g.dead { g.open_panel(.Inventory, now) }
-            // Mientras llegaba se abrió el chat, o se murió: no hay dónde mostrarlo.
-            else if g.ui.panel != .Inventory { g.close_stash() }
+            g.box_opened(piece_id, piece, now)
         }
-        .ContainerClosed => { g.stash.container_closed(mut g.ui.stash) }
+        .ContainerClosed => {
+            g.stash.container_closed(mut g.ui.stash)
+            if g.ui.stash.container.is_none() { g.forget_box() }
+        }
+        .Forcing { piece_id, left_ms, .. } => { g.forcing_changed(piece_id, left_ms.to_f64(), now) }
         .CraftQueue { jobs } => {
             g.ui.stash.queue = jobs.clone()
             g.ui.stash.queue_at = now
@@ -317,7 +323,7 @@ priv fn Game.update_self(mut g: Game, me: amon.protocol.SelfState, ack: u32, now
     g.hear_torch(me.flags & amon.protocol.PlayerFlag.TORCH_LIT != 0)
     if me.flags & amon.protocol.PlayerFlag.DEAD != 0 {
         g.saw_dead = true
-        if !g.dead { g.die(amon.ui.DeathInfo {}) }
+        if !g.dead { g.die(amon.ui.DeathInfo {}, now) }
     } else if g.dead && g.saw_dead {
         g.dead = false
         g.saw_dead = false
@@ -331,9 +337,10 @@ priv fn Game.update_self(mut g: Game, me: amon.protocol.SelfState, ack: u32, now
     if g.dead || !g.running { g.predictor.follow(me, ack) } else { g.predictor.reconcile(me, ack, mut g.scene.world, mut g.scratch) }
 }
 
-priv fn Game.die(mut g: Game, move death: amon.ui.DeathInfo) {
+priv fn Game.die(mut g: Game, move death: amon.ui.DeathInfo, now: f64) {
     g.dead = true
     g.cancel_blow()
+    g.stop_prying(false, now)
     g.strikes.spot = .None
     g.controls.release()
     g.close_panel(false)
@@ -366,7 +373,7 @@ priv fn Game.action_result(mut g: Game, action: u8, code: u8, now: f64) {
     if ok {
         if action == amon.protocol.ActionKind.DRINK { g.sounds.play(Sound.SPLASH, .None, 0.5) }
         if action == amon.protocol.ActionKind.WEAR { g.sounds.play(Sound.PICKUP, .None, 0.8) }
-        if action == amon.protocol.ActionKind.UPGRADE { g.sounds.play(Sound.BUILD, .None, 1.0) }
+        if action == amon.protocol.ActionKind.TAKE_ALL { g.sounds.play(Sound.BAG, .None, 0.9) }
         if action == amon.protocol.ActionKind.TEAM_INVITE { g.show_notice(code, amon.ui.TeamText.INVITED.clone(), now, 2500.0) }
         return
     }

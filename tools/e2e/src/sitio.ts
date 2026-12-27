@@ -10,7 +10,7 @@ import type { Page } from 'playwright'
 import { createInventory } from '@amon/shared/game'
 import { ActionCode, Button, ItemId, PieceKind } from '@amon/shared/protocol'
 import { createWorld, heightAt, sitesOf, waterLevelAt } from '../../mundo.ts'
-import { TestServer, check, eventually, look, netOf, openChrome, press, scenario, select, shot, stateOf, submitEntry, waitForGame } from './lib.ts'
+import { TestServer, check, eventually, look, netOf, openChrome, openCrate, press, scenario, select, shot, stateOf, submitEntry, waitForGame } from './lib.ts'
 import type { Amon } from './lib.ts'
 
 /** La primera semilla desde la 7 en la que un camino llega a la estación: en algunas queda sola en una isla. */
@@ -115,8 +115,10 @@ await scenario('sitio', [server, old], async () => {
   await shot(ana, 'sitio-1-adentro')
   const crate = there.pieces.filter((p) => p.piece === PieceKind.ScrapCrate)
     .sort((a, b) => Math.hypot(a.pos.x - there.x, a.pos.z - there.z) - Math.hypot(b.pos.x - there.x, b.pos.z - there.z))[0]!
-  await ana.evaluate((id) => { (window as unknown as Amon).__amon.test.open(id) }, crate.id)
+  await openCrate(ana, crate.id)
   await eventually('la caja de adentro se abre', () => stateOf(ana), (s) => s.container?.pieceId === crate.id, 4000)
+  // El panel espera a que suba la tapa: un Tab antes lo abriría en vez de cerrarlo.
+  await ana.waitForSelector('.container', { timeout: 4000 })
   await ana.keyboard.press('Tab')
   await Bun.sleep(400)
   await select(ana, 0)

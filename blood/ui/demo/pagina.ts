@@ -1,4 +1,5 @@
 /** `?vista=hud` muestra esa vista hecha en Blood; con `&actual=1`, la del cliente de TypeScript. Sin nada, la lista. */
+import { BOX_VIEWS } from './cajas-estados.ts'
 import { NOW, VIEWS } from './estados.ts'
 import type { Step } from './estados.ts'
 import { NewDemo } from './nueva.ts'
@@ -21,7 +22,7 @@ async function start(): Promise<void> {
   const root = document.getElementById('app')
   if (!root) throw new Error('falta #app')
   const query = new URLSearchParams(location.search)
-  const state = VIEWS[query.get('vista') ?? ''] ?? ROOM_VIEWS[query.get('vista') ?? '']
+  const state = VIEWS[query.get('vista') ?? ''] ?? ROOM_VIEWS[query.get('vista') ?? ''] ?? BOX_VIEWS[query.get('vista') ?? '']
   if (!state) {
     root.append(...Object.keys(VIEWS).map((name) => {
       const line = document.createElement('p')
@@ -42,6 +43,9 @@ async function start(): Promise<void> {
     const { instance } = await WebAssembly.instantiate(await (await fetch('demo.wasm')).arrayBuffer(), {})
     demo = new NewDemo(instance, root)
     demo.show({ ...state, page: { width: innerWidth, height: innerHeight } })
+    demo.show(state)
+    // Para las capturas: cambiar una casilla sin servidor.
+    Object.assign(window, { demo })
   }
   // Preact dibuja y busca el servidor con pausa.
   await wait(400)

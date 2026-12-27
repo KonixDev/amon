@@ -1,0 +1,182 @@
+/// Cajas, tapas y botín del lado del que juega: qué se manda, cuándo entra el panel y qué suena.
+namespace amon.client
+
+/// Ana frente a una pieza a 1,3 m, mirándola.
+priv fn facing_piece(piece: u8, state: u8) -> Game {
+    let g = playing_game()
+    g.predictor.reset(0.0, 0.0, 0.0)
+    g.last = 3000.0
+    tell(mut g, .BuildAdd { pieces: [amon.protocol.BuildPiece { id: 40, piece, tier: amon.game.build_tier_of(piece), pos: amon.protocol.Vec3 { z: -1.3 }, yaw: std.f64.PI, hp: 100, owner: 0, state }] }, 3000.0)
+    g.controls.look(0.0, -0.9)
+    frames(mut g, 3000.0, 3200.0)
+    let _ = sent_by(mut g)
+    g.sounds.queue.clear()
+    g
+}
+priv fn hold_e(mut g: Game, now: f64) { if g.controls.key_down("KeyE", false) is .Some(action) { g.act(action, now) } }
+priv fn drop_e(mut g: Game, now: f64) { if g.controls.key_up("KeyE") is .Some(action) { g.act(action, now) } }
+priv fn uses_of(sent: Vec<amon.protocol.ClientMessage>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for m in sent { if m is .Use { action, .. } { out.push(action) } }
+    out
+}
+priv fn loot(piece: u8, items: Vec<u8>) -> amon.protocol.ServerMessage {
+    let slots = amon.game.create_inventory(amon.game.container_slots(piece))
+    for i in 0..items.len() { slots[i * 2 % slots.len()] = amon.protocol.InventorySlot { item: items[i], count: 1 } }
+    .Container { piece_id: 40, piece, on: false, slots }
+}
+const HT_CRATE: u8 = amon.protocol.PieceKind.MILITARY_CRATE
+const HT_FORCE: u8 = amon.protocol.UseAction.FORCE
+const HT_LET_GO: u8 = amon.protocol.UseAction.LET_GO
+
+test "una caja sellada se fuerza manteniendo la E: anillo de lo que tarda, y soltarla avisa" {
+    let g = facing_piece(HT_CRATE, 0)
+    assert g.ui.target is .Some(t) && t.tap == .Some(.Force) && t.force_ms == 1200.0
+    hold_e(mut g, 3200.0)
+    assert uses_of(sent_by(mut g)) == [HT_FORCE] && g.ui.forcing is .Some(ring) && ring.ms == 1200.0
+    frames(mut g, 3200.0, 3800.0)
+    assert g.ui.forcing.is_some() && uses_of(sent_by(mut g)).is_empty()
+    drop_e(mut g, 3800.0)
+    assert g.ui.forcing.is_none() && uses_of(sent_by(mut g)) == [HT_LET_GO] && g.ui.panel == .None
+}
+
+test "dejar de mirarla, abrir otra cosa o morir la suelta; si la corta el servidor no se le avisa" {
+    for way in 0u32..4 {
+        let g = facing_piece(HT_CRATE, 0)
+        hold_e(mut g, 3200.0)
+        let _ = sent_by(mut g)
+        match way {
+            0 => g.controls.look(2.0, 0.0)
+            1 => g.act(.Map, 3300.0)
+            2 => tell(mut g, .Forcing { piece_id: 40, left_ms: 0, total_ms: 1200 }, 3300.0)
+            _ => tell(mut g, .Death { killer_id: 0, killer_name: "", item: 0, distance: 0.0 }, 3300.0)
+        }
+        frames(mut g, 3300.0, 3400.0)
+        assert g.ui.forcing.is_none()
+        assert uses_of(sent_by(mut g)) == (if way < 2 { [HT_LET_GO] } else { [] })
+    }
+}
+
+test "soltar y volver a apretar: el corte del intento anterior no apaga el anillo nuevo" {
+    let g = facing_piece(HT_CRATE, 0)
+    hold_e(mut g, 3200.0)
+    drop_e(mut g, 3240.0)
+    hold_e(mut g, 3270.0)
+    let _ = sent_by(mut g)
+    // Lo que contesta el servidor, con 100 ms de ida y vuelta: arranque y corte del primero, arranque del segundo.
+    for left in [1200u16, 0, 1200] { tell(mut g, .Forcing { piece_id: 40, left_ms: left, total_ms: 1200 }, 3340.0) }
+    frames(mut g, 3340.0, 3600.0)
+    assert g.ui.forcing.is_some()
+    drop_e(mut g, 3600.0)
+    assert g.ui.forcing.is_none() && uses_of(sent_by(mut g)) == [HT_LET_GO]
+    // Y el que sí corta el servidor se apaga, haya soltado antes o no.
+    tell(mut g, .Forcing { piece_id: 40, left_ms: 0, total_ms: 1200 }, 3700.0)
+    hold_e(mut g, 3800.0)
+    tell(mut g, .Forcing { piece_id: 40, left_ms: 1200, total_ms: 1200 }, 3900.0)
+    tell(mut g, .Forcing { piece_id: 40, left_ms: 0, total_ms: 1200 }, 4000.0)
+    assert g.ui.forcing.is_none()
+}
+
+test "la que ya forzaron y el cofre propio abren al toque" {
+    for (piece, state) in [(HT_CRATE, amon.protocol.PieceState.FORCED), (amon.protocol.PieceKind.LARGE_BOX, 0)] {
+        let g = facing_piece(piece, state)
+        assert g.ui.target is .Some(t) && t.tap == .Some(.Open)
+        hold_e(mut g, 3200.0)
+        drop_e(mut g, 3230.0)
+        assert uses_of(sent_by(mut g)) == [amon.protocol.UseAction.OPEN] && g.ui.forcing.is_none()
+    }
+}
+
+test "el panel entra con la tapa arriba y todo aparece en menos de medio segundo, con su ruido" {
+    let g = facing_piece(HT_CRATE, 0)
+    g.entities.push(amon.entities.Entities.new(1))
+    hold_e(mut g, 3200.0)
+    frames(mut g, 3200.0, 4400.0)
+    tell(mut g, .Forcing { piece_id: 40, left_ms: 0, total_ms: 1200 }, 4400.0)
+    tell(mut g, loot(HT_CRATE, [amon.protocol.ItemId.SCRAP, amon.protocol.ItemId.SCRAP, amon.protocol.ItemId.MEDKIT, amon.protocol.ItemId.RED_CARD]), 4400.0)
+    assert g.ui.panel == .None && g.ui.stash.lifting_lid && g.ui.stash.container.is_some()
+    g.sounds.queue.clear()
+    frames(mut g, 4400.0, 4400.0 + amon.game.lid_ms(HT_CRATE) - 20.0)
+    assert g.ui.panel == .None
+    frames(mut g, 4400.0 + amon.game.lid_ms(HT_CRATE), 4400.0 + amon.game.lid_ms(HT_CRATE) + 17.0)
+    assert g.ui.panel == .Inventory && !g.ui.stash.lifting_lid
+    let shown: u32 = 0
+    for ms in g.ui.stash.reveal {
+        if ms >= 0.0 { shown += 1 }
+        assert ms <= 200.0
+    }
+    assert shown == 4
+    let now = 4400.0 + amon.game.lid_ms(HT_CRATE)
+    frames(mut g, now, now + 520.0)
+    assert noises(g, Sound.LOOT) == 2 && noises(g, Sound.LOOT_GOOD) == 1 && noises(g, Sound.LOOT_RARE) == 1
+    assert g.ui.stash.reveal.is_empty() && g.ui.panel == .Inventory
+}
+
+test "con la tapa subiendo se puede tomar todo, y otra E se arrepiente" {
+    let g = facing_piece(HT_CRATE, amon.protocol.PieceState.FORCED)
+    g.entities.push(amon.entities.Entities.new(1))
+    hold_e(mut g, 3200.0)
+    drop_e(mut g, 3210.0)
+    tell(mut g, loot(HT_CRATE, [amon.protocol.ItemId.SCRAP]), 3220.0)
+    let _ = sent_by(mut g)
+    assert g.item_command(.TakeAll) && sent_by(mut g) == [amon.protocol.ClientMessage.TakeAll]
+    hold_e(mut g, 3260.0)
+    assert sent_by(mut g).contains(.CloseContainer) && !g.ui.stash.lifting_lid && g.ui.stash.container.is_none()
+    frames(mut g, 3260.0, 4000.0)
+    assert g.ui.panel == .None
+}
+
+test "soltar justo cuando cede no deja la caja abierta del otro lado" {
+    let g = facing_piece(HT_CRATE, 0)
+    hold_e(mut g, 3200.0)
+    frames(mut g, 3200.0, 4390.0)
+    drop_e(mut g, 4390.0)
+    // El servidor ya la había abierto.
+    tell(mut g, loot(HT_CRATE, [amon.protocol.ItemId.SCRAP]), 4400.0)
+    assert g.ui.panel == .Inventory && g.ui.stash.container.is_some()
+}
+
+test "un cofre propio muestra todo junto: solo el botín se hace esperar" {
+    let g = facing_piece(amon.protocol.PieceKind.SMALL_BOX, 0)
+    g.use_piece(40, amon.protocol.UseAction.OPEN, "")
+    tell(mut g, loot(amon.protocol.PieceKind.SMALL_BOX, [amon.protocol.ItemId.WOOD, amon.protocol.ItemId.STONE]), 3300.0)
+    assert g.ui.panel == .Inventory && g.ui.stash.reveal.is_empty()
+    frames(mut g, 3300.0, 3800.0)
+    assert noises(g, Sound.LOOT) == 0
+}
+
+test "tapas y puertas suenan al arrancar según de qué son, y una pieza puesta asienta con lo suyo" {
+    for (piece, sound) in [(HT_CRATE, Sound.LID_IRON_OPEN), (amon.protocol.PieceKind.SCRAP_CRATE, Sound.LID_SCRAP_OPEN), (amon.protocol.PieceKind.SMALL_BOX, Sound.LID_WOOD_OPEN), (amon.protocol.PieceKind.DOOR, Sound.DOOR_OPEN)] {
+        let g = facing_piece(piece, 0)
+        let tier = amon.game.build_tier_of(piece)
+        tell(mut g, .BuildUpdate { id: 40, hp: 100, tier, state: amon.protocol.PieceState.OPEN }, 3300.0)
+        assert noises(g, sound) == 1
+        tell(mut g, .BuildUpdate { id: 40, hp: 90, tier, state: amon.protocol.PieceState.OPEN }, 3310.0)
+        assert noises(g, sound) == 1
+    }
+    assert set_sound(amon.protocol.PieceKind.WALL, amon.protocol.Tier.TWIG) == Sound.SET_WOOD && set_sound(amon.protocol.PieceKind.WALL, amon.protocol.Tier.STONE) == Sound.SET_STONE
+    assert set_sound(amon.protocol.PieceKind.WALL, amon.protocol.Tier.METAL) == Sound.SET_METAL
+    let g = facing_piece(amon.protocol.PieceKind.WALL, 0)
+    tell(mut g, .BuildUpdate { id: 40, hp: 100, tier: amon.protocol.Tier.STONE, state: 0 }, 3300.0)
+    assert noises(g, Sound.SET_STONE) == 1 && noises(g, Sound.DOOR_OPEN) == 0
+}
+
+test "el golpe corregido hacia el cilindro del tronco no le pega a quien está pegado a la cruz" {
+    let g = facing_tree([amon.protocol.ItemId.STONE_HATCHET])
+    let struck = Struck { kind: amon.protocol.ImpactKind.WOOD, at: amon.protocol.Vec3 { y: 1.5, z: -1.0 }, solid: .Some(amon.protocol.Vec3 { x: 0.3, y: 1.5, z: -1.0 }) }
+    let (yaw, _) = g.solid_aim(.Some(struck))
+    assert yaw != g.controls.yaw
+    g.remotes.push(Remote { id: 9, seen: true, pose: amon.entities.PlayerView { x: 0.34, y: 0.0, z: -0.8, yaw: 0.0, pitch: 0.0, flags: 1, item: 0 } })
+    let (same, _) = g.solid_aim(.Some(struck))
+    assert same == g.controls.yaw
+}
+
+test "si otro termina el recurso, la marca no queda en el aire" {
+    let g = facing_tree([amon.protocol.ItemId.STONE_HATCHET])
+    tell(mut g, .SweetSpot { resource_id: 77, pos: amon.protocol.Vec3 { y: 1.4, z: -1.0 }, streak: 0, left_ms: 10000 }, 3400.0)
+    assert g.strikes.spot.is_some()
+    tell(mut g, .ResourceState { resources: [amon.protocol.ResourceHp { resource_id: 78, hp: 0 }] }, 3420.0)
+    assert g.strikes.spot.is_some()
+    tell(mut g, .ResourceState { resources: [amon.protocol.ResourceHp { resource_id: 77, hp: 0 }] }, 3440.0)
+    assert g.strikes.spot.is_none()
+}

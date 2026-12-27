@@ -12,8 +12,10 @@ export const MAX_FILE_BYTES = 9 * 1024 * 1024
 export const MAX_TOTAL_BYTES = 235 * 1024 * 1024
 
 export interface ModelSpec {
-  /** Tope de triángulos por malla: LOD0, LOD1, LOD2. */
+  /** Tope de triángulos por malla: LOD0, LOD1, LOD2. Con tapa, por nivel: cajón y tapa juntos. */
   limits: readonly number[]
+  /** Se abre: la tapa va aparte en `LID0..2` y el nodo vacío `hinge` marca el eje. */
+  lid?: boolean
   maxMaterials?: number
   impostor?: boolean
   clips?: readonly string[]
@@ -43,6 +45,8 @@ const arm: ModelSpec = { limits: [25000, 5000, 1000], script: 'arms.py' }
 const food: ModelSpec = { limits: [9000, 2200, 500], script: 'arms.py' }
 
 const PLACED: readonly number[] = [3000, 1000, 300]
+/** Cajas con tapa: por dentro también se miran. */
+const LIDDED = { limits: [4200, 1500, 450], lid: true } as const
 /** Colocable con la caja de choque que usa el servidor (`@amon/shared/game`): el modelo se arma a esa medida. */
 function placed(piece: PieceKind): ModelSpec {
   const { hx, hy, hz, centerX, centerY, centerZ } = SHARED_PIECES[piece]
@@ -108,8 +112,8 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   'models/weapons/pants.glb': { limits: [7000, 1000, 260] },
   'models/weapons/boots.glb': { limits: [7000, 1000, 260] },
   'models/props/loot_bag.glb': { limits: [3000] },
-  'models/props/small_box.glb': placed(PieceKind.SmallBox),
-  'models/props/large_box.glb': placed(PieceKind.LargeBox),
+  'models/props/small_box.glb': { ...placed(PieceKind.SmallBox), ...LIDDED },
+  'models/props/large_box.glb': { ...placed(PieceKind.LargeBox), ...LIDDED },
   'models/props/sleeping_bag.glb': placed(PieceKind.SleepingBag),
   'models/props/tool_cupboard.glb': placed(PieceKind.ToolCupboard),
   'models/props/campfire.glb': placed(PieceKind.Campfire),
@@ -122,11 +126,11 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   'models/props/explosive_charge.glb': placed(PieceKind.ExplosiveCharge),
   'models/props/code_lock.glb': { limits: PLACED, script: 'placeables.py' },
   'models/props/recycler.glb': placed(PieceKind.Recycler),
-  'models/props/scrap_crate.glb': placed(PieceKind.ScrapCrate),
+  'models/props/scrap_crate.glb': { ...placed(PieceKind.ScrapCrate), ...LIDDED },
   'models/weapons/assault_rifle.glb': arm,
   'models/weapons/iodine.glb': { limits: [3000, 1000, 300], script: 'arms.py' },
-  'models/props/military_crate.glb': secured(1.1, 0.6, 0.6),
-  'models/props/elite_crate.glb': secured(1.1, 0.7, 0.65),
+  'models/props/military_crate.glb': { ...secured(1.1, 0.6, 0.6), ...LIDDED },
+  'models/props/elite_crate.glb': { ...secured(1.1, 0.7, 0.65), ...LIDDED },
   ...Object.fromEntries(CARD_COLORS.flatMap((color) => [
     [`models/props/card_reader_${color}.glb`, secured(0.22, 0.34, 0.1)],
     // El origen es la bisagra.

@@ -1,22 +1,34 @@
-/// El punto marcado del recurso que se está golpeando: un aro que late sobre el tronco o la piedra. Se dibuja un poco hacia
-/// el ojo, sobre la misma línea: queda siempre donde hay que apuntar y no lo tapa una saliente de la piedra.
+/// El punto marcado del recurso que se está golpeando: un aro que late, dibujado sobre la corteza o la piedra como con tiza. Se dobla
+/// con el tronco y se inclina con la piedra. Se dibuja por delante del mundo: no lo tapa una saliente.
 namespace amon.entities
 
-/// `fade` baja a 0 al vencerse; `streak` = aciertos seguidos.
+/// `fade` baja a 0 al vencerse; `streak` = aciertos seguidos. `normal` sale de la superficie y `up` va a lo largo del tronco; `bend` =
+/// radio de la curva alrededor de `up`, 0 = plana. Sin `normal`, mira al ojo.
 @derive(Copy, Eq)
-pub struct SpotMark { pub at: amon.gfx.Vec3, pub streak: u8 = 0, pub fade: f64 = 1.0 }
+pub struct SpotMark {
+    pub at: amon.gfx.Vec3
+    pub streak: u8 = 0
+    pub fade: f64 = 1.0
+    pub normal: amon.gfx.Vec3 = amon.gfx.Vec3 {}
+    pub up: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub bend: f64 = 0.0
+    /// Radio del aro; más chico solo en un tronco más fino que él.
+    pub size: f64 = SPOT_RING
+}
 
 /// Radio del aro en metros: un poco menos que lo que cuenta como acierto.
-const RING: f64 = 0.115
-/// Hasta cuántos metros se corre hacia el ojo.
-const TOWARD: f64 = 0.30
+pub const SPOT_RING: f64 = 0.115
+/// Metros que se despega de la superficie.
+const LIFT: f64 = 0.012
 /// Se dibuja por delante de las ramas y del pasto que haya en el medio: por eso, más lejos que el brazo, se apaga.
-const NEAR: [f64; 2] = [3.0, 4.2]
+const NEAR: [f64; 2] = [3.4, 4.6]
 const BURSTS: u64 = 3
 const BURST_SECONDS: f64 = 0.28
+/// Medio ancho en radianes de cada malla: plana, y cada vez más abrazada al tronco.
+const ARCS: [f64; 7] = [0.0, 0.25, 0.45, 0.65, 0.85, 1.05, 1.25]
 
 @derive(Copy)
-priv struct Burst { at: amon.gfx.Vec3 = amon.gfx.Vec3 {}, left: f64 = 0.0 }
+priv struct Burst { on: SpotMark = SpotMark { at: amon.gfx.Vec3 {} }, left: f64 = 0.0 }
 
 pub struct SpotLight {
     mark: Option<SpotMark> = .None
@@ -25,6 +37,8 @@ pub struct SpotLight {
     bursts: [Burst; 3] = [Burst {}; 3]
     next: u64 = 0
     look: u32 = 0
+    halo: u32 = 0
+    patches: Vec<u32> = []
 }
 
 const RING_PIXELS: u64 = 128
@@ -49,7 +63,7 @@ priv fn ring_mark_pixels() -> Vec<u8> {
             let line = (1.0 - ((d - wave).abs() - thick).max(0.0) / 0.035).max(0.0) * open * grain
             let dot = (1.0 - (d - 0.13 - 0.006 * (a * 5.0).sin()).max(0.0) / 0.035).min(1.0).max(0.0) * grain
             let bright = line.max(dot)
-            let shade = ((1.0 - ((d - wave).abs() - thick).max(0.0) / 0.15).max(0.0) * (0.35 + 0.65 * open)).max((1.0 - (d - 0.13).max(0.0) / 0.15).min(1.0).max(0.0)) * 0.80
+            let shade = ((1.0 - ((d - wave).abs() - thick).max(0.0) / 0.15).max(0.0) * (0.35 + 0.65 * open)).max((1.0 - (d - 0.13).max(0.0) / 0.15).min(1.0).max(0.0)) * 0.94
             let alpha = bright.max(shade)
             let k = if alpha > 0.0 { bright / alpha } else { 0.0 }
             for c in [255.0f64, 226.0, 168.0] { out.push((c * k + 18.0 * (1.0 - k)).min(255.0).to_u8()) }
@@ -65,63 +79,102 @@ pub fn SpotLight.make(mut s: SpotLight, mut r: amon.gfx.Renderer, look: EffectLo
     let texture = r.texture(amon.gfx.TextureSpec { width: side, height: side, format: .Srgb8, mipmaps: true })
     r.write_pixels(texture, 0, ring_mark_pixels())
     r.mipmaps(texture)
-    s.look = r.material(amon.gfx.Material { name: "marca", kind: .Sprite, map: texture, blending: .Alpha, depth_write: false, tone_mapped: false })
-    r.prepare(amon.gfx.Draw { mesh: look.quad, material: s.look })
+    s.look = r.material(amon.gfx.Material { name: "marca", kind: .Basic, map: texture, blending: .Alpha, side: .Double, depth_write: false, tone_mapped: false })
+    s.halo = r.material(amon.gfx.Material { name: "halo de la marca", kind: .Basic, map: look.texture, blending: .Additive, side: .Double, depth_write: false, tone_mapped: false })
+    for arc in ARCS { s.patches.push(r.geometry(patch_shape(arc), amon.gfx.TRIANGLES)) }
+    for material in [s.look, s.halo] { r.prepare(amon.gfx.Draw { mesh: s.patches[0], material }) }
+}
+
+/// Un cuadrado de medio lado 1 enrollado alrededor de su vertical: `arc` = medio ancho en radianes. El medio queda en el origen y
+/// mira a +z; el largo sobre la curva no cambia, así el aro no se estira.
+priv fn patch_shape(arc: f64) -> amon.gfx.Geometry {
+    let g = amon.gfx.Geometry {}
+    let across: u64 = 16
+    for row in 0u64..2 {
+        for k in 0..across + 1 {
+            let u = k.to_f64() / across.to_f64()
+            let along = u * 2.0 - 1.0
+            let (sin, cos) = (along * arc).sin_cos()
+            let (x, z): (f64, f64) = if arc < 0.01 { (along, 0.0) } else { (sin / arc, (cos - 1.0) / arc) }
+            for n in [x, if row == 0 { 1.0 } else { -1.0 }, z] { g.position.push(n.to_f32()) }
+            for n in [sin, 0.0, cos] { g.normal.push(n.to_f32()) }
+            g.uv.push(u.to_f32())
+            g.uv.push(row.to_f64().to_f32())
+        }
+    }
+    let one = (across + 1).to_u32()
+    for k in 0..across.to_u32() { for n in [k, k + one, k + 1, k + 1, k + one, k + one + 1] { g.index.push(n) } }
+    g
+}
+
+/// Qué malla va para medio lado `half` sobre una curva de radio `bend`, y el medio lado que entra sin dar la vuelta.
+priv fn patch_for(half: f64, bend: f64) -> (u64, f64) {
+    if bend <= 0.0 { return (0, half) }
+    let most = ARCS[ARCS.len() - 1]
+    let fit = half.min(most * bend)
+    let arc = fit / bend
+    let best: u64 = 0
+    for k in 0..ARCS.len() { if (ARCS[k] - arc).abs() < (ARCS[best] - arc).abs() { best = k } }
+    (best, fit)
+}
+
+/// La matriz de un pedazo apoyado en la superficie; sin normal, de cara al ojo.
+priv fn patch_matrix(m: SpotMark, eye: amon.gfx.Vec3, half: f64) -> amon.gfx.Mat4 {
+    let n = if m.normal.length() > 0.5 { m.normal.normalize() } else { eye.sub(m.at).normalize() }
+    let side = m.up.cross(n)
+    let x = if side.length() < 1e-4 { amon.gfx.vec3(1.0, 0.0, 0.0) } else { side.normalize() }
+    let y = n.cross(x)
+    let at = m.at.add_scaled(n, LIFT)
+    amon.gfx.Mat4 { m: [x.x * half, x.y * half, x.z * half, 0.0, y.x * half, y.y * half, y.z * half, 0.0, n.x * half, n.y * half, n.z * half, 0.0, at.x, at.y, at.z, 1.0] }
 }
 
 pub fn SpotLight.set(mut s: SpotLight, mark: Option<SpotMark>) {
-    let same = if s.mark is .Some(a) && mark is .Some(b) { a.at == b.at } else { false }
+    // Se corre un poco con quien camina: es otra recién cuando salta.
+    let same = if s.mark is .Some(a) && mark is .Some(b) { a.at.distance(b.at) < 0.08 } else { false }
     if !same { s.age = 0.0 }
     s.mark = mark
 }
-/// La acertaron: un destello donde estaba.
+/// La acertaron: un destello donde estaba, apoyado igual que ella.
 pub fn SpotLight.hit(mut s: SpotLight, at: amon.gfx.Vec3) {
-    s.bursts[s.next] = Burst { at, left: BURST_SECONDS }
+    let on = if s.mark is .Some(m) && m.at.distance(at) < 0.5 { SpotMark { at, ..m } } else { SpotMark { at } }
+    s.bursts[s.next] = Burst { on, left: BURST_SECONDS }
     s.next = (s.next + 1) % BURSTS
 }
 
-/// Sobre la línea del ojo, `by` metros más cerca, y cuánto hay que achicarla para que se vea del mismo tamaño.
-pub fn toward_eye(eye: amon.gfx.Vec3, at: amon.gfx.Vec3, by: f64) -> (amon.gfx.Vec3, f64) {
-    let far = at.distance(eye)
-    if far < 0.05 { return (at, 1.0) }
-    let k = (1.0 - by / far).max(0.45)
-    (eye.lerp(at, k), k)
-}
-
-/// Un cuadro de cara a la cámara que no tapa el mundo; la mano, sí: va después y más cerca.
-priv fn over(mut r: amon.gfx.Renderer, look: EffectLook, material: u32, at: amon.gfx.Vec3, size: f64, color: amon.gfx.Vec3, opacity: f64) needs { amon.web.Gl } {
+/// Un pedazo de medio lado `half` que no lo tapa el mundo; la mano, sí: va más cerca.
+priv fn over(s: SpotLight, mut r: amon.gfx.Renderer, material: u32, on: SpotMark, half: f64, color: amon.gfx.Vec3, opacity: f64) needs { amon.web.Gl } {
     if opacity <= 0.0 { return }
+    let (shape, fit) = patch_for(half, on.bend)
     r.push(amon.gfx.Draw {
-        mesh: look.quad, material, matrix: amon.gfx.Mat4.compose(at, amon.gfx.Quat {}, amon.gfx.vec3(size, size, 1.0)), cull: false, receive: false, front: true, order: 40
+        mesh: s.patches[shape], material, matrix: patch_matrix(on, r.camera.position, fit), cull: false, receive: false, front: true, order: 40
         color: [color.x.to_f32(), color.y.to_f32(), color.z.to_f32(), opacity.to_f32()]
     })
 }
 
 pub fn SpotLight.frame(mut s: SpotLight, mut r: amon.gfx.Renderer, look: EffectLook, dt: f64) needs { amon.web.Gl } {
     s.age += dt
+    if s.look == 0 { return }
     let eye = r.camera.position
     if s.mark is .Some(m) {
-        // Entra cerrándose sobre el punto y después late.
+        // Entra cerrándose sobre el punto y después late, siempre hacia adentro: el aro entero sigue sobre el tronco.
         let enter = (s.age / 0.22).min(1.0)
-        let open = 1.0 + (1.0 - enter) * (1.0 - enter) * 1.3
-        let beat = 1.0 + 0.07 * (r.time * 5.2).sin()
-        let size = RING * 2.0 * open * beat
-        let (at, k) = toward_eye(eye, m.at, TOWARD)
+        let open = 1.0 + (1.0 - enter) * (1.0 - enter) * 0.9
+        let beat = 0.95 + 0.05 * (r.time * 5.2).sin()
+        let half = m.size * open * beat
         let shown = enter * m.fade * ((NEAR[1] - m.at.distance(eye)) / (NEAR[1] - NEAR[0])).min(1.0).max(0.0)
         // Con la racha calienta: de ámbar claro a naranja.
         let warm = (m.streak.to_f64() / 6.0).min(1.0)
         let tint = amon.gfx.vec3(1.0, 1.0 - 0.38 * warm, 1.0 - 0.62 * warm)
-        over(mut r, look, look.glow, at, size * 1.35 * k, amon.gfx.color(0xffb35a), 0.07 * shown)
-        over(mut r, look, s.look, at, size * k, tint, shown)
+        over(s, mut r, s.halo, m, half, amon.gfx.color(0xffb35a), 0.07 * shown)
+        over(s, mut r, s.look, m, half, tint, shown)
     }
     for i in 0..BURSTS {
         let b = s.bursts[i]
         if b.left <= 0.0 { continue }
         let p = 1.0 - b.left / BURST_SECONDS
-        let (at, k) = toward_eye(eye, b.at, TOWARD)
-        let size = (0.17 + 0.26 * (1.0 - (1.0 - p) * (1.0 - p))) * k
-        over(mut r, look, s.look, at, size, amon.gfx.vec3(1.0, 0.86, 0.6), (1.0 - p) * 0.85)
-        over(mut r, look, look.glow, at, size * 0.8, amon.gfx.color(0xffc878), (1.0 - p) * (1.0 - p) * 0.30)
+        let half = b.on.size * (0.75 + 1.1 * (1.0 - (1.0 - p) * (1.0 - p)))
+        over(s, mut r, s.look, b.on, half, amon.gfx.vec3(1.0, 0.86, 0.6), (1.0 - p) * 0.85)
+        over(s, mut r, s.halo, b.on, half * 0.8, amon.gfx.color(0xffc878), (1.0 - p) * (1.0 - p) * 0.30)
         s.bursts[i].left -= dt
     }
 }

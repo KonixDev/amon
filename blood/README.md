@@ -141,7 +141,22 @@ bun blood/entities/demo/correr.ts /tmp/amon-golpes --golpes 2,15                
 
 `tiras` saca el golpe de cada herramienta cuadro por cuadro con el reloj de la página parado; con el `AMON_CLIENT` y el servidor de otra versión, las de antes. `medir` pone dos jugadores y 100 ms de ida y vuelta: del contacto al ruido, la marca y lo que rinde. Las poses están en `entities/swings.blood`, escritas como se las ve.
 
-Los ruidos de golpes y pasos los mezcla `bun blood/scripts/sonidos.ts <Audio de Impact Sounds de Kenney> --escuchar <carpeta>`.
+`marcas [vuelta]` sigue el punto marcado en un árbol, una piedra y un mineral, y arma una lámina con dónde cayó cada uno.
+
+Todos los ruidos grabados los mezcla `bun blood/scripts/sonidos.ts <Audio de Impact Sounds> <Audio de RPG Audio> --escuchar <carpeta>` (los dos paquetes, de Kenney).
+
+## Cajas, puertas y bolsas
+
+```sh
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/tocar.ts /tmp/amon-tocar tiras militar puerta      # sin nombres, todas
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/tocar.ts /tmp/amon-tocar video elite
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/tocar.ts /tmp/amon-tocar medir
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/tocar.ts /tmp/amon-tocar fps
+bun blood/ui/demo/cajas.ts /tmp/amon-cajas                     # la interfaz sola, con botín a mitad de aparecer
+bun blood/entities/demo/correr.ts /tmp/amon-gestos --gestos 0,2,5,25
+```
+
+`medir` pone dos jugadores y 100 ms de ida y vuelta: quién ve la tapa y hasta cuándo, forzar y sus trampas, cuánto espera el panel, tomar todo y el reinicio. `fps`, los cuadros por segundo quieto y talando.
 
 ## Las armas
 

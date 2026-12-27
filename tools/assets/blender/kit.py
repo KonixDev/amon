@@ -373,20 +373,20 @@ def reduce(source, limit, name):
     return shade(best, 50)
 
 
-def levels(obj, limits):
-    """LOD0 y sus reducciones."""
+def levels(obj, limits, name="LOD"):
+    """`name`0 y sus reducciones."""
     if triangles(obj) > limits[0]:
         shade(decimate(weld(obj), limits[0]), 45)
-    obj.name = obj.data.name = "LOD0"
+    obj.name = obj.data.name = f"{name}0"
     count = triangles(obj)
     for i, limit in enumerate(limits[1:], 1):
         # Siempre baja de verdad: dos niveles iguales se fundirian en uno al empaquetar.
         count = min(limit, int(count * 0.45))
-        reduce(obj, count, f"LOD{i}")
+        reduce(obj, count, f"{name}{i}")
 
 
-def far(build, limit):
-    """LOD2 armado aparte, cuando reducir el original lo rompe."""
+def gather(build):
+    """Une en un objeto todo lo que arma `build`."""
     before = set(bpy.data.objects)
     build()
     parts = [o for o in bpy.data.objects if o not in before]
@@ -396,7 +396,75 @@ def far(build, limit):
     bpy.context.view_layer.objects.active = parts[0]
     if len(parts) > 1:
         bpy.ops.object.join()
-    obj = bpy.context.view_layer.objects.active
+    return bpy.context.view_layer.objects.active
+
+
+def far(build, limit, name="LOD2"):
+    """El nivel mas lejano armado aparte, cuando reducir el original lo rompe."""
+    obj = gather(build)
     if triangles(obj) > limit:
         shade(decimate(weld(obj), limit), 45)
-    obj.name = obj.data.name = "LOD2"
+    obj.name = obj.data.name = name
+
+
+# --- Con tapa ----------------------------------------------------------------------------------------------------------
+def fit_all(objs, size, turn=None):
+    """`fit` de varias partes como si fueran una."""
+    if turn:
+        for o in objs:
+            place(o, turn=turn)
+    ends = [bounds(o) for o in objs]
+    lo = Vector([min(e[0][i] for e in ends) for i in range(3)])
+    hi = Vector([max(e[1][i] for e in ends) for i in range(3)])
+    k = [size[i] / (hi[i] - lo[i]) for i in range(3)]
+    mid = (lo + hi) / 2
+    move = (-mid.x * k[0], -mid.y * k[1], -lo.z * k[2])
+    for o in objs:
+        place(o, move, None, k)
+    return lambda p: Vector([p[i] * k[i] + move[i] for i in range(3)])
+
+
+def rings(loops, mat, first=False, last=False, uv=1.3):
+    """Rectangulos (ancho, fondo, altura, ochava) unidos en orden. De abajo hacia arriba por afuera y de arriba hacia abajo por
+    adentro, las caras miran para donde tienen que mirar. `first` y `last` cierran las puntas."""
+    bm = bmesh.new()
+    rows = []
+    for w, d, z, *cut in loops:
+        x, y, c = w / 2, d / 2, cut[0] if cut else 0
+        pts = [(x, -y + c), (x, y - c), (x - c, y), (-x + c, y), (-x, y - c), (-x, -y + c), (-x + c, -y), (x - c, -y)] if c else [(x, -y), (x, y), (-x, y), (-x, -y)]
+        rows.append([bm.verts.new((*p, z)) for p in pts])
+    n = len(rows[0])
+    for p, q in zip(rows, rows[1:]):
+        for k in range(n):
+            bm.faces.new((p[k], p[(k + 1) % n], q[(k + 1) % n], q[k]))
+    if first:
+        bm.faces.new(rows[0][::-1])
+    if last:
+        bm.faces.new(rows[-1])
+    return finish(bm, mat, (0, 0, 0), None, uv)
+
+
+def painted_as(obj, scanned):
+    """`obj` liso, del color que tiene el medio de la cara mas grande de un escaneo."""
+    mesh = scanned.data
+    face = max((p for p in mesh.polygons if abs(p.normal.z) < 0.5), key=lambda p: p.area)
+    uvs = [mesh.uv_layers.active.data[i].uv for i in face.loop_indices]
+    mid = sum(uvs[1:], uvs[0].copy()) / len(uvs)
+    for loop in obj.data.uv_layers.active.data:
+        loop.uv = mid
+    obj.data.uv_layers.active.name = mesh.uv_layers.active.name
+    obj.data.materials[0] = mesh.materials[face.material_index]
+    return obj
+
+
+def lidded(body, lid, axis, limits, share, far_body=None, far_lid=None):
+    """Cajon y tapa por separado: `LOD0..2`, `LID0..2` y el vacio `hinge` en el eje. `share` = triangulos de la tapa por nivel; el
+    resto del tope es del cajon."""
+    for obj, name, tops, own in ((body, "LOD", [a - b for a, b in zip(limits, share)], far_body), (lid, "LID", list(share), far_lid)):
+        levels(obj, tops[:2] if own else tops, name)
+        if own:
+            far(own, tops[2], f"{name}2")
+    hinge = bpy.data.objects.new("hinge", None)
+    hinge.location = (0, axis[1], axis[2])
+    bpy.context.scene.collection.objects.link(hinge)
+    print("TRIS", {o.name: triangles(o) for o in bpy.data.objects if o.type == "MESH"}, [round(c, 4) for c in hinge.location])

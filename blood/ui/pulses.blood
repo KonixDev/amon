@@ -1,0 +1,203 @@
+/// Lo que se nota: la casilla que sumó, la que recibe, la que rechaza y el anillo de forzar una caja. Todo es una clase que
+/// se pone y se saca una vez; el movimiento lo hace la página, así el árbol no cambia en cada cuadro.
+namespace amon.ui
+
+/// Lo que duran en `style.css`, y un poco más: sacar la clase no puede cortar el último cuadro.
+const GAIN_MS: f64 = 300.0
+const LAND_MS: f64 = 180.0
+const DENY_MS: f64 = 260.0
+const RING_DONE_MS: f64 = 260.0
+const RING_CUT_MS: f64 = 110.0
+/// Al entrar, al reconectar y al volver de la muerte llega todo junto: nada de eso se acaba de juntar.
+const CALM_MS: f64 = 500.0
+/// Cuánto puede tardar el servidor en contestar un movimiento.
+const ANSWER_MS: f64 = 1000.0
+/// El anillo se da por lleno si le faltaba menos que esto: el cuadro nunca cae justo.
+const RING_SLACK_MS: f64 = 50.0
+
+/// `Gain` = sumó; `Land` = acaban de soltar algo ahí; `Deny` = ahí no va.
+@derive(Copy, Eq)
+pub enum PulseKind { Gain, Land, Deny }
+
+/// `odd` cambia con cada latido de la misma casilla: con otro nombre, la animación arranca de nuevo.
+@derive(Copy, Eq)
+pub struct Pulse { pub spot: Spot, pub kind: PulseKind, pub odd: bool, pub until: f64 }
+
+/// Lo que vuelve a la casilla de origen al intercambiar: eso no es algo que entró.
+@derive(Copy, Eq)
+priv struct Swapped { spot: Spot, item: u8, until: f64 }
+
+@derive(Copy, Eq)
+pub enum RingEnd { Filling, Done, Cut }
+/// El anillo dura un poco más que `UiState.forcing`: el latido de haber terminado, o apagarse si se cortó.
+@derive(Copy, Eq)
+pub struct Ring { pub force: ForceRing, pub since: f64, pub end: RingEnd = .Filling, pub until: f64 = 0.0 }
+
+pub struct Pulses {
+    pub live: Vec<Pulse> = []
+    pub ring: Option<Ring> = .None
+    /// Lo que había la última vez que se miró.
+    priv own: Vec<amon.protocol.InventorySlot> = []
+    priv worn: [u8; 4] = [0; 4]
+    priv box_id: Option<u32> = .None
+    priv inside: Vec<amon.protocol.InventorySlot> = []
+    /// Afuera de la partida la última vez que se miró.
+    priv away: bool = true
+    priv calm_until: f64 = 0.0
+    priv swapped: Option<Swapped> = .None
+    /// Un bit por casilla de la caja que ya se tocó: lo que vuelva ahí no aparece de nuevo.
+    priv touched: u64 = 0
+}
+
+priv fn bit(index: u64) -> u64 { if index < 64 { 1u64 << index } else { 0 } }
+
+/// ¿Hay más que antes? Las balas del cargador y los usos de una tarjeta (`extra`) no son algo que entró.
+priv fn grew(before: amon.protocol.InventorySlot, after: amon.protocol.InventorySlot) -> bool {
+    after.item != amon.protocol.ItemId.NONE && (after.item != before.item || after.count > before.count)
+}
+
+pub fn Pulses.start(mut p: Pulses, spot: Spot, kind: PulseKind, ms: f64, now: f64) {
+    let next = Pulse { spot, kind, odd: false, until: now + ms }
+    for i in 0..p.live.len() {
+        if p.live[i].spot != spot { continue }
+        next.odd = !p.live[i].odd
+        p.live[i] = next
+        return
+    }
+    p.live.push(next)
+}
+
+pub fn Pulses.gain(mut p: Pulses, spot: Spot, item: u8, now: f64) {
+    if p.swapped is .Some(back) && back.spot == spot && back.item == item && now < back.until { return }
+    // Ya acusó el golpe al soltar: dos latidos seguidos parecen un error.
+    for e in p.live { if e.spot == spot && e.kind == .Land { return } }
+    p.start(spot, .Gain, GAIN_MS, now)
+}
+
+/// Compara con lo de la vez anterior. Solo copia lo que cambió.
+pub fn Pulses.look(mut p: Pulses, s: UiState, now: f64) {
+    if !p.live.is_empty() { p.live.retain { e => now < e.until } }
+    p.look_ring(s.forcing, now)
+    let away = s.screen != .Game || s.retry > 0 || s.death.is_some() || p.own.is_empty()
+    // Corre desde que volvió, aunque mientras tanto no se haya dibujado nada.
+    if away || p.away { p.calm_until = now + CALM_MS }
+    p.away = away
+    let calm = now < p.calm_until
+    if p.own != s.inventory {
+        if !calm {
+            for i in 0..std.num.min(p.own.len(), s.inventory.len()) {
+                if grew(p.own[i], s.inventory[i]) { p.gain(Spot { side: amon.protocol.Side.OWN, index: i.to_u8() }, s.inventory[i].item, now) }
+            }
+        }
+        p.own = s.inventory.clone()
+    }
+    if p.worn != s.worn {
+        for i in 0u8..4 {
+            if !calm && s.worn[i] != p.worn[i] && s.worn[i] != amon.protocol.ItemId.NONE { p.gain(Spot { side: WORN_SIDE, index: i }, s.worn[i], now) }
+        }
+        p.worn = s.worn
+    }
+    if s.stash.container is .Some(open) {
+        if p.box_id != .Some(open.piece_id) {
+            p.box_id = .Some(open.piece_id)
+            p.inside = open.slots.clone()
+            p.touched = 0
+        } else if p.inside != open.slots {
+            for i in 0..std.num.min(p.inside.len(), open.slots.len()) {
+                if p.inside[i] == open.slots[i] { continue }
+                p.touched |= bit(i)
+                if !calm && grew(p.inside[i], open.slots[i]) { p.gain(Spot { side: amon.protocol.Side.CONTAINER, index: i.to_u8() }, open.slots[i].item, now) }
+            }
+            p.inside = open.slots.clone()
+        }
+        // El panel todavía no entró: nadie vio nada.
+        if s.stash.lifting_lid { p.touched = 0 }
+    } else if p.box_id.is_some() {
+        p.box_id = .None
+        p.inside.clear()
+    }
+}
+
+pub fn Pulses.look_ring(mut p: Pulses, forcing: Option<ForceRing>, now: f64) {
+    if forcing is .Some(force) {
+        let same = if p.ring is .Some(r) { r.force.key == force.key && r.end == .Filling } else { false }
+        if !same { p.ring = .Some(Ring { force, since: now }) }
+        return
+    }
+    let .Some(ring) = p.ring else { return }
+    if ring.end == .Filling {
+        let done = now - ring.since >= ring.force.ms - RING_SLACK_MS
+        p.ring = .Some(Ring { end: if done { RingEnd.Done } else { RingEnd.Cut }, until: now + (if done { RING_DONE_MS } else { RING_CUT_MS }), ..ring })
+    } else if now >= ring.until { p.ring = .None }
+}
+
+/// Lo que se agarra de una caja deja de aparecer: vuelva o no a su lugar.
+pub fn Pulses.touch(mut p: Pulses, spot: Spot) { if spot.side == amon.protocol.Side.CONTAINER { p.touched |= bit(spot.index.to_u64()) } }
+
+/// Lo que se suelta en `to`, donde había `there`.
+pub fn Pulses.land(mut p: Pulses, from: Spot, to: Spot, there: u8, now: f64) {
+    p.start(to, .Land, LAND_MS, now)
+    p.swap(from, there, now)
+}
+/// Lo que había en el otro lado viene a `from`.
+pub fn Pulses.swap(mut p: Pulses, from: Spot, there: u8, now: f64) {
+    p.swapped = if there == amon.protocol.ItemId.NONE { .None } else { .Some(Swapped { spot: from, item: there, until: now + ANSWER_MS }) }
+}
+
+/// Lo que se le agrega a la clase de una casilla.
+pub fn Pulses.class_of(p: Pulses, spot: Spot) -> str {
+    for e in p.live {
+        if e.spot != spot { continue }
+        return match e.kind {
+            .Gain => if e.odd { " got odd" } else { " got even" }
+            .Land => if e.odd { " land odd" } else { " land even" }
+            .Deny => if e.odd { " shake odd" } else { " shake even" }
+        }
+    }
+    ""
+}
+
+/// A los cuántos milisegundos aparece lo de esa casilla de la caja; nada = ya está.
+priv fn reveal_ms(v: ViewState, s: UiState, spot: Spot) -> Option<f64> {
+    if spot.side != amon.protocol.Side.CONTAINER || v.pulses.touched & bit(spot.index.to_u64()) != 0 { return .None }
+    let .Some(ms) = s.stash.reveal.get_cloned(spot.index.to_u64()) else { return .None }
+    // Tampoco si no es un número.
+    if ms >= 0.0 { .Some(ms) } else { .None }
+}
+
+// ——— La caja abierta ———
+
+/// ¿Hay una caja que se vacía de una vez? También mientras sube la tapa.
+priv fn takes_all(s: UiState) -> bool {
+    if s.screen != .Game || s.death.is_some() || (s.panel != .Inventory && !s.stash.lifting_lid) { return false }
+    if s.stash.container is .Some(open) { amon.game.can_take_all(open.piece) } else { false }
+}
+
+priv fn is_box_empty(open: OpenContainer) -> bool {
+    for slot in open.slots { if slot.item != amon.protocol.ItemId.NONE { return false } }
+    true
+}
+
+pub fn Ui.take_all(mut u: Ui, s: UiState) {
+    if takes_all(s) && s.stash.container is .Some(open) && !is_box_empty(open) { u.commands.push(.TakeAll) }
+}
+
+/// ¿Es la tecla de esa acción? Si dos comparten una, manda la primera de la lista.
+pub fn ViewState.is_key(v: ViewState, which: u8, code: str) -> bool {
+    for i in 0u8..=which { if v.options.keys[i.to_u64()] == code { return i == which } }
+    false
+}
+
+/// Con una caja abierta: tomar todo, y la misma tecla que la abrió la cierra. Repetida no hace nada, pero tampoco es del
+/// juego: quien forzó la caja todavía la tiene apretada.
+pub fn Ui.box_key(mut u: Ui, s: UiState, code: str, repeat: bool) -> bool {
+    // Fabricando, la caja sigue abierta pero no se ve: esas teclas son de la otra página.
+    if s.crafting { return false }
+    if takes_all(s) && u.view.is_key(Key.TAKE_ALL, code) {
+        if !repeat { u.take_all(s) }
+        return true
+    }
+    if s.panel != .Inventory || s.stash.container.is_none() || !u.view.is_key(Key.INTERACT, code) { return false }
+    if !repeat { u.commands.push(.ClosePanel) }
+    true
+}

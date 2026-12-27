@@ -1,0 +1,595 @@
+/// Tapas que ven todos y cajas del mundo que hay que forzar, con sus trampas.
+namespace amon.server
+
+const LT_FORCE: u8 = amon.protocol.UseAction.FORCE
+const LT_LET_GO: u8 = amon.protocol.UseAction.LET_GO
+const LT_SOON: u8 = amon.protocol.ActionCode.TOO_FAST
+const LT_LID: u8 = amon.protocol.PieceState.OPEN
+const LT_FORCED: u8 = amon.protocol.PieceState.FORCED
+const LT_SCRAP_CRATE: u8 = amon.protocol.PieceKind.SCRAP_CRATE
+const LT_BOX: u8 = amon.protocol.PieceKind.SMALL_BOX
+const LT_SCRAP: u8 = amon.protocol.ItemId.SCRAP
+
+priv fn lt_up(g: Core, piece: u32) -> bool { (ct_state(g, piece) & LT_LID) != 0 }
+priv fn lt_forced(g: Core, piece: u32) -> bool { (ct_state(g, piece) & LT_FORCED) != 0 }
+priv fn lt_open(g: Core, player: u32) -> u32 { ct_player(g, player).open }
+priv fn lt_busy(g: Core, player: u32) -> bool { ct_player(g, player).forcing.is_some() }
+priv fn lt_refill(g: Core, piece: u32) -> Option<f64> { if g.pieces.at(piece) is .Some(j) { g.pieces.rows[j].extra.refill_at } else { .None } }
+priv fn lt_dice(mut r: amon.game.Random, n: u64) -> u64 { (r.next() * n.to_f64()).to_u64() % n }
+/// El reloj corre justo eso y después da un paso a quien fuerza.
+priv fn lt_wait(mut g: Core, ms: f64) {
+    g.time += ms
+    for i in 0..g.players.len() { let id = g.players.ids[i]; step_forcing(mut g, id) }
+}
+/// (faltan, total) de cada `Forcing` que recibió sobre esa caja.
+priv fn lt_counts(mut g: Core, player: u32, crate: u32) -> Vec<(u16, u16)> {
+    let out: Vec<(u16, u16)> = []
+    for m in ct_inbox(mut g, player) { if m is .Forcing { piece_id, left_ms, total_ms } { if piece_id == crate { out.push((left_ms, total_ms)) } } }
+    out
+}
+
+// ───────────────────────────── por la red ─────────────────────────────
+
+priv fn lt_say(mut h: Gt, c: u32, piece: u32, action: u8) {
+    gt_say(mut h, c, .Use { piece_id: piece, action, code: "" })
+    gt_ticks(mut h, 1)
+}
+/// La pieza a `dx`, `dz` del llano, con esto adentro.
+priv fn lt_put(mut h: Gt, kind: u8, dx: f64, dz: f64, items: Vec<amon.game.Cost>) -> u32 {
+    let id = ct_spawn(mut h.game.core, kind, dx, dz, items)
+    gt_deliver_core(mut h)
+    id
+}
+/// Estados de la pieza que le fueron llegando.
+priv fn lt_seen(h: Gt, c: u32, piece: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for m in h.clients[c - 1].inbox { if m is .BuildUpdate { id, state, .. } { if id == piece { out.push(state) } } }
+    out
+}
+priv fn lt_ticks_left(h: Gt, c: u32) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for m in h.clients[c - 1].inbox { if m is .Forcing { left_ms, .. } { out.push(left_ms) } }
+    out
+}
+priv fn lt_opened(h: Gt, c: u32) -> u64 { gt_count(h, c, { m => m is .Container { .. } }) }
+
+/// Ana frente a un cofre y a una caja de chatarra, Beto al lado y Caro mirando de lejos.
+priv struct LtYard { h: Gt, a: u32, b: u32, c: u32, box: u32, crate: u32 }
+priv fn lt_yard() -> LtYard {
+    let h = gt_new()
+    let box = lt_put(mut h, LT_BOX, -0.7, -1.5, [ct_cost(LT_SCRAP, 5)])
+    let crate = lt_put(mut h, LT_SCRAP_CRATE, 0.9, -1.5, [ct_cost(LT_SCRAP, 30)])
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 0.6, 0.2)
+    let c = gt_join(mut h, "Caro", 3, 0.0, 12.0)
+    gt_run(mut h, 600.0)
+    for who in [a, b, c] { gt_clear(mut h, who) }
+    LtYard { h: move h, a, b, c, box, crate }
+}
+
+test "tapa: sube con el primero, baja con el último y la ven todos" {
+    let y = lt_yard()
+    lt_say(mut y.h, y.a, y.box, CT_OPEN)
+    assert lt_up(y.h.game.core, y.box)
+    lt_say(mut y.h, y.b, y.box, CT_OPEN)
+    // Pedirla dos veces no la mueve.
+    lt_say(mut y.h, y.a, y.box, CT_OPEN)
+    gt_say(mut y.h, y.a, .CloseContainer)
+    gt_ticks(mut y.h, 1)
+    assert lt_up(y.h.game.core, y.box)
+    gt_say(mut y.h, y.b, .CloseContainer)
+    gt_ticks(mut y.h, 1)
+    assert !lt_up(y.h.game.core, y.box)
+    for who in [y.a, y.b, y.c] { assert lt_seen(y.h, who, y.box) == [LT_LID, 0] }
+    // El que llega con la tapa levantada la ve levantada.
+    lt_say(mut y.h, y.a, y.box, CT_OPEN)
+    let d = gt_join_loud(mut y.h, "Dani", 4, 0.0, 10.0)
+    gt_run(mut y.h, 600.0)
+    let up = false
+    for m in y.h.clients[d - 1].inbox { if m is .BuildAdd { pieces } { for p in pieces { if p.id == y.box { up = p.state == LT_LID } } } }
+    assert up
+}
+
+test "tapa: baja al alejarse, desconectarse, morir, que lo echen y abrir otra" {
+    for way in 0u32..6 {
+        let y = lt_yard()
+        let id = gt_id(y.h, y.a)
+        lt_say(mut y.h, y.a, y.box, CT_OPEN)
+        assert lt_up(y.h.game.core, y.box)
+        gt_clear(mut y.h, y.c)
+        let closed: u64 = 1
+        match way {
+            0 => {
+                let (x, z) = (y.h.flat.x, y.h.flat.z)
+                gt_place(mut y.h, y.a, x - 0.7, z + 3.0)
+            }
+            1 => {
+                y.h.game.handle(.Closed(y.a), y.h.now, mut y.h.out)
+                closed = 0
+            }
+            2 => {
+                hurt_direct(mut y.h.game.core, id, 200.0, Blame { item: 0, from_x: 0.0, from_z: 0.0 })
+                gt_deliver_core(mut y.h)
+            }
+            3 => {
+                let _ = y.h.game.command("kick #$id por molestar", mut y.h.out)
+                closed = 0
+            }
+            4 => {
+                let other = lt_put(mut y.h, LT_BOX, 0.0, 1.5, [])
+                lt_say(mut y.h, y.a, other, CT_OPEN)
+                assert lt_up(y.h.game.core, other)
+                closed = 0
+            }
+            // La misma persona entra desde otra ventana.
+            _ => {
+                let _ = gt_hello(mut y.h, "Ana", 1)
+                closed = 0
+            }
+        }
+        gt_ticks(mut y.h, 2)
+        assert (way, lt_up(y.h.game.core, y.box)) == (way, false)
+        assert (way, lt_seen(y.h, y.c, y.box)) == (way, [0])
+        assert (way, gt_count(y.h, y.a, { m => m is .ContainerClosed })) == (way, closed)
+        for p in y.h.game.core.leaving { assert p.open == 0 && p.forcing.is_none() }
+    }
+}
+
+test "tapa: en el borde de los 3,5 m sigue abierta, y pasado se cierra" {
+    let g = ct_core()
+    let box = ct_spawn(mut g, LT_BOX, 0.0, 0.0, [])
+    let a = ct_join(mut g, "Ana", 0.0, 2.0)
+    assert ct_use(mut g, a, box, CT_OPEN) == CT_OK
+    let far: f64 = 2.0
+    while lt_open(g, a) == box && far < 8.0 {
+        assert lt_up(g, box)
+        far += 0.05
+        ct_place(mut g, a, 0.0, far)
+        assert (distance_to(g, a, box) <= 3.5) == { close_if_far(mut g, a); lt_open(g, a) == box }
+    }
+    assert !lt_up(g, box) && distance_to(g, a, box) > 3.5 && distance_to(g, a, box) < 3.6
+}
+
+test "tapa: romper o levantar el cofre se lo cierra a todos y no queda nada" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let b = ct_join(mut g, "Beto", 0.5, 0.0)
+    let box = ct_add(mut g, LT_BOX, 0.0, 0.0, -1.5, a, 0, [ct_cost(LT_SCRAP, 5)])
+    for who in [a, b] { assert ct_use(mut g, who, box, CT_OPEN) == CT_OK }
+    g.remove_piece(box)
+    assert lt_open(g, a) == 0 && lt_open(g, b) == 0 && g.pieces.at(box).is_none() && g.bags.len() == 1
+    assert !g.dirty_pieces.changed.contains(box)
+    let other = ct_add(mut g, LT_BOX, 0.0, 0.0, -1.5, a, 0, [])
+    for who in [a, b] { assert ct_use(mut g, who, other, CT_OPEN) == CT_OK }
+    assert ct_use(mut g, a, other, CT_PICK_UP) == CT_OK && lt_open(g, b) == 0 && g.pieces.at(other).is_none()
+}
+
+test "tapa: la cerradura y lo demás del estado no se mezclan con ella" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let kept = amon.protocol.PieceState.HAS_LOCK
+    let box = ct_add(mut g, LT_BOX, 0.0, 0.0, -1.5, a, kept, [])
+    assert ct_use(mut g, a, box, CT_OPEN) == CT_OK && ct_state(g, box) == kept | LT_LID
+    g.close_container(a)
+    assert ct_state(g, box) == kept
+    // Un horno, un armario y un reciclador no tienen tapa.
+    for kind in [amon.protocol.PieceKind.FURNACE, amon.protocol.PieceKind.TOOL_CUPBOARD, amon.protocol.PieceKind.RECYCLER] {
+        let id = ct_add(mut g, kind, 1.0, 0.0, -1.5, a, 0, [])
+        assert ct_use(mut g, a, id, CT_OPEN) == CT_OK && lt_open(g, a) == id && ct_state(g, id) == 0
+        g.remove_piece(id)
+    }
+}
+
+// ───────────────────────────── forzar ─────────────────────────────
+
+test "forzar: cada caja a su tiempo, ni un milisegundo antes, y se abre sola" {
+    for (kind, ms) in [(LT_SCRAP_CRATE, 600.0f64), (amon.protocol.PieceKind.MILITARY_CRATE, 1200.0), (amon.protocol.PieceKind.ELITE_CRATE, 2000.0)] {
+        let g = ct_core()
+        let a = ct_join(mut g, "Ana", 0.0, 0.0)
+        let crate = ct_spawn(mut g, kind, 0.0, -1.5, [ct_cost(LT_SCRAP, 30)])
+        // Sellada no hay con qué abrirla de una, ni con qué mirar o sacar.
+        assert ct_use(mut g, a, crate, CT_OPEN) == LT_SOON && lt_open(g, a) == 0 && container_message(g, a).is_none()
+        assert ct_move(mut g, a, CT_BOX, 0, CT_OWN, amon.protocol.ANY_SLOT, 1) == CT_INVALID && take_everything(mut g, a) == CT_INVALID
+        let _ = ct_inbox(mut g, a)
+        assert ct_use(mut g, a, crate, LT_FORCE) == CT_OK
+        assert lt_counts(mut g, a, crate) == [(ms.to_u16(), ms.to_u16())]
+        lt_wait(mut g, ms - 1.0)
+        assert ct_use(mut g, a, crate, CT_OPEN) == LT_SOON && lt_busy(g, a) && lt_open(g, a) == 0 && ct_state(g, crate) == 0
+        assert lt_counts(mut g, a, crate) == []
+        lt_wait(mut g, 1.0)
+        assert !lt_busy(g, a) && lt_open(g, a) == crate && ct_state(g, crate) == LT_LID | LT_FORCED
+        assert container_message(g, a).is_some() && ct_told(mut g, a, Notice.CONTAINER)
+        assert lt_counts(mut g, a, crate) == [(0, ms.to_u16())]
+        // Forzada, cualquiera la abre al toque: con OPEN y también con FORCE, sin cuenta.
+        let b = ct_join(mut g, "Beto", 0.5, 0.0)
+        assert ct_use(mut g, b, crate, CT_OPEN) == CT_OK && lt_open(g, b) == crate
+        g.close_container(b)
+        assert ct_use(mut g, b, crate, LT_FORCE) == CT_OK && lt_open(g, b) == crate && !lt_busy(g, b)
+        assert lt_counts(mut g, b, crate) == []
+        for who in [a, b] { g.close_container(who) }
+        assert ct_state(g, crate) == LT_FORCED
+    }
+}
+
+test "forzar por la red: la cuenta, el Container y lo que ven los demás llegan una vez" {
+    let y = lt_yard()
+    lt_say(mut y.h, y.a, y.crate, LT_FORCE)
+    assert lt_ticks_left(y.h, y.a) == [600] && gt_codes(y.h, y.a) == [CT_OK]
+    // La espera corre en pasos de 33 ms: no antes de 600 y a lo sumo un paso después.
+    gt_ticks(mut y.h, 17)
+    assert lt_opened(y.h, y.a) == 0 && lt_seen(y.h, y.c, y.crate) == []
+    gt_ticks(mut y.h, 2)
+    assert lt_opened(y.h, y.a) == 1 && lt_ticks_left(y.h, y.a) == [600, 0]
+    gt_ticks(mut y.h, 10)
+    assert lt_opened(y.h, y.a) == 1 && lt_seen(y.h, y.c, y.crate) == [LT_LID | LT_FORCED]
+    // La cuenta es de quien fuerza: los demás no se enteran.
+    assert lt_ticks_left(y.h, y.b) == [] && lt_ticks_left(y.h, y.c) == []
+}
+
+test "volver a pedirla no regala ni saca tiempo" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let crate = ct_spawn(mut g, amon.protocol.PieceKind.MILITARY_CRATE, 0.0, -1.5, [ct_cost(LT_SCRAP, 30)])
+    let _ = ct_inbox(mut g, a)
+    for _ in 0u32..11 {
+        assert ct_use(mut g, a, crate, LT_FORCE) == CT_OK
+        lt_wait(mut g, 100.0)
+        assert lt_open(g, a) == 0
+    }
+    assert ct_use(mut g, a, crate, LT_FORCE) == CT_OK
+    assert lt_counts(mut g, a, crate) == [(1200, 1200)]
+    lt_wait(mut g, 100.0)
+    assert lt_open(g, a) == crate
+    // Soltar y volver a agarrarla sí empieza de cero.
+    let other = ct_spawn(mut g, LT_SCRAP_CRATE, 1.0, -1.2, [])
+    assert ct_use(mut g, a, other, LT_FORCE) == CT_OK && lt_open(g, a) == 0 && !lt_up(g, crate)
+    lt_wait(mut g, 500.0)
+    assert ct_use(mut g, a, other, LT_LET_GO) == CT_OK && !lt_busy(g, a)
+    lt_wait(mut g, 200.0)
+    assert lt_open(g, a) == 0 && !lt_forced(g, other)
+    assert ct_use(mut g, a, other, LT_FORCE) == CT_OK
+    lt_wait(mut g, 500.0)
+    assert lt_open(g, a) == 0
+    lt_wait(mut g, 100.0)
+    assert lt_open(g, a) == other
+}
+
+test "de a una caja: empezar o abrir otra suelta la primera, y soltar tarde la primera no corta la segunda" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let first = ct_spawn(mut g, LT_SCRAP_CRATE, -0.8, -1.5, [])
+    let second = ct_spawn(mut g, LT_SCRAP_CRATE, 0.8, -1.5, [])
+    let box = ct_spawn(mut g, LT_BOX, 0.0, 1.5, [])
+    let _ = ct_inbox(mut g, a)
+    assert ct_use(mut g, a, first, LT_FORCE) == CT_OK
+    lt_wait(mut g, 400.0)
+    assert ct_use(mut g, a, second, LT_FORCE) == CT_OK
+    assert lt_counts(mut g, a, first) == [(600, 600), (0, 600)]
+    assert ct_use(mut g, a, first, LT_LET_GO) == CT_OK && lt_busy(g, a)
+    // El tiempo de una no le sirve a la otra.
+    lt_wait(mut g, 599.0)
+    assert lt_open(g, a) == 0 && !lt_forced(g, first) && !lt_forced(g, second)
+    assert ct_use(mut g, a, box, CT_OPEN) == CT_OK && !lt_busy(g, a)
+    lt_wait(mut g, 5000.0)
+    assert lt_open(g, a) == box && !lt_forced(g, first) && !lt_forced(g, second)
+}
+
+/// Cada manera de cortarla (hasta la 11) o de no cortarla.
+priv fn lt_ways(from: u32, to: u32) {
+    for way in from..to {
+        let y = lt_yard()
+        let id = gt_id(y.h, y.a)
+        gt_set_slot(mut y.h, y.a, 5, amon.protocol.ItemId.CANTEEN, 1, 3)
+        lt_say(mut y.h, y.a, y.crate, LT_FORCE)
+        assert lt_busy(y.h.game.core, id)
+        gt_ticks(mut y.h, 5)
+        let cuts = way < 12
+        match way {
+            0 => gt_say(mut y.h, y.a, .Use { piece_id: y.crate, action: LT_LET_GO, code: "" })
+            1 => {
+                let (x, z) = (y.h.flat.x, y.h.flat.z)
+                gt_place(mut y.h, y.a, x + 0.9, z + 3.0)
+            }
+            // Daño de alguien, por chico que sea.
+            2 => hurt_direct(mut y.h.game.core, id, 1.0, Blame { item: 0, from_x: 0.0, from_z: 0.0 })
+            3 => hurt_direct(mut y.h.game.core, id, 200.0, Blame { item: 0, from_x: 0.0, from_z: 0.0 })
+            4 => gt_swing(mut y.h, y.a, 2.0, 0.0)
+            5 => gt_fire_up(mut y.h, y.a)
+            6 => gt_say(mut y.h, y.a, .Reload)
+            7 => gt_say(mut y.h, y.a, .UseItem { slot: 0 })
+            8 => gt_say(mut y.h, y.a, .Build { piece: amon.protocol.PieceKind.FOUNDATION, target_id: 0, socket: 0, pos: amon.protocol.Vec3 {}, yaw: 0.0 })
+            9 => gt_say(mut y.h, y.a, .Drink { slot: 5 })
+            10 => gt_say(mut y.h, y.a, .Repair { piece_id: y.box })
+            11 => { let _ = y.h.game.command("kick #$id", mut y.h.out) }
+            12 => gt_input(mut y.h, y.a, 0, 1.0, 0.3)
+            13 => gt_say(mut y.h, y.a, .MoveItem { from: 0, to: 20, count: 1 })
+            14 => gt_say(mut y.h, y.a, .Chat { text: "ya casi" })
+            _ => gt_say(mut y.h, y.b, .Swing { yaw: 3.0, pitch: 0.0, time: 0 })
+        }
+        gt_deliver_core(mut y.h)
+        gt_ticks(mut y.h, 1)
+        if way == 11 {
+            for p in y.h.game.core.leaving { assert p.forcing.is_none() }
+        } else {
+            assert (way, lt_busy(y.h.game.core, id)) == (way, !cuts)
+            assert (way, lt_ticks_left(y.h, y.a)) == (way, if cuts { [600, 0] } else { [600] })
+        }
+        gt_ticks(mut y.h, 40)
+        assert (way, lt_forced(y.h.game.core, y.crate)) == (way, !cuts)
+        assert (way, lt_opened(y.h, y.a)) == (way, if cuts { 0 } else { 1 })
+    }
+}
+
+// Cada manera arma su mundo: de a pocas, para que ninguna prueba sea larga.
+test "forzar se corta al soltar, alejarse, recibir daño y morir" { lt_ways(0, 4) }
+test "forzar se corta al golpear, tirar, recargar y usar algo" { lt_ways(4, 8) }
+test "forzar se corta al construir, tomar agua, reparar y si lo echan" { lt_ways(8, 12) }
+test "mirar, acomodar el inventario, hablar y el golpe de otro no cortan" { lt_ways(12, 16) }
+
+test "forzar: un tiro de verdad lo corta, y sin pvp no hay daño que lo corte" {
+    for pvp in [true, false] {
+        let h = gt_duel(Config { pvp, ..gt_config() })
+        let crate = lt_put(mut h, LT_SCRAP_CRATE, 1.4, -8.0, [])
+        gt_run(mut h, 300.0)
+        gt_clear(mut h, 2)
+        lt_say(mut h, 2, crate, LT_FORCE)
+        assert lt_ticks_left(h, 2) == [600]
+        gt_shoot(mut h, 1, 2, 1.0)
+        gt_run(mut h, 300.0)
+        assert (gt_hp(h, 2) < 100) == pvp && lt_ticks_left(h, 2) == (if pvp { [600, 0] } else { [600] })
+        gt_run(mut h, 600.0)
+        assert lt_forced(h.game.core, crate) == !pvp
+    }
+}
+
+test "forzar entre dos: cuando la primera termina, a la segunda se le abre en el acto" {
+    // Las dos posiciones en la lista: la que termina primero puede estar antes o después.
+    for early in [0u64, 1] {
+        let g = ct_core()
+        let who = [ct_join(mut g, "Ana", 0.0, 0.0), ct_join(mut g, "Beto", 0.6, 0.0)]
+        let (first, second) = (who[early], who[1 - early])
+        let crate = ct_spawn(mut g, amon.protocol.PieceKind.ELITE_CRATE, 0.0, -1.5, [ct_cost(LT_SCRAP, 30)])
+        assert ct_use(mut g, first, crate, LT_FORCE) == CT_OK
+        ct_run(mut g, 1500.0)
+        assert ct_use(mut g, second, crate, LT_FORCE) == CT_OK
+        ct_run(mut g, 400.0)
+        assert lt_open(g, first) == 0 && lt_open(g, second) == 0
+        ct_run(mut g, 200.0)
+        assert lt_open(g, first) == crate && lt_open(g, second) == crate && !lt_busy(g, first) && !lt_busy(g, second)
+        assert lt_counts(mut g, second, crate) == [(2000, 2000), (0, 2000)]
+        g.close_container(first)
+        assert lt_up(g, crate)
+        g.close_container(second)
+        assert ct_state(g, crate) == LT_FORCED
+    }
+}
+
+test "se corta si la caja deja de estar o de verse" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let crate = ct_spawn(mut g, LT_SCRAP_CRATE, 0.0, -2.0, [])
+    assert ct_use(mut g, a, crate, LT_FORCE) == CT_OK
+    ct_run(mut g, 200.0)
+    let _ = ct_inbox(mut g, a)
+    let wall = ct_add(mut g, amon.protocol.PieceKind.WALL, 0.0, 0.0, -1.0, a, 0, [])
+    ct_run(mut g, 1000.0)
+    assert !lt_busy(g, a) && lt_open(g, a) == 0 && !lt_forced(g, crate) && lt_counts(mut g, a, crate) == [(0, 600)]
+    g.remove_piece(wall)
+    assert ct_use(mut g, a, crate, LT_FORCE) == CT_OK
+    let _ = ct_inbox(mut g, a)
+    g.remove_piece(crate)
+    ct_run(mut g, 1000.0)
+    assert !lt_busy(g, a) && lt_open(g, a) == 0 && lt_counts(mut g, a, crate) == [(0, 600)]
+}
+
+test "trampas: de lejos, tras una pared, sobre lo que no se fuerza, muerto o con números cualquiera" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let crate = ct_spawn(mut g, LT_SCRAP_CRATE, 0.0, -2.0, [ct_cost(LT_SCRAP, 30)])
+    ct_place(mut g, a, 0.0, 8.0)
+    assert ct_use(mut g, a, crate, LT_FORCE) == amon.protocol.ActionCode.TOO_FAR
+    ct_place(mut g, a, 0.0, 0.0)
+    let wall = ct_add(mut g, amon.protocol.PieceKind.WALL, 0.0, 0.0, -1.0, a, 0, [])
+    assert ct_use(mut g, a, crate, LT_FORCE) == amon.protocol.ActionCode.OBSTRUCTED && !lt_busy(g, a)
+    g.remove_piece(wall)
+    // Lo propio y las máquinas no se fuerzan.
+    for kind in [LT_BOX, amon.protocol.PieceKind.LARGE_BOX, amon.protocol.PieceKind.TOOL_CUPBOARD, amon.protocol.PieceKind.DOOR, amon.protocol.PieceKind.RECYCLER] {
+        let id = ct_add(mut g, kind, 0.0, 0.0, 1.5, a, 0, [])
+        for action in [LT_FORCE, LT_LET_GO] { assert ct_use(mut g, a, id, action) == CT_INVALID }
+        assert !lt_busy(g, a) && ct_state(g, id) == 0
+        g.remove_piece(id)
+    }
+    for id in [0u32, 987654, std.u32.MAX] { for action in [LT_FORCE, LT_LET_GO] { assert ct_use(mut g, a, id, action) == CT_INVALID } }
+    assert ct_use(mut g, 987654, crate, LT_FORCE) == CT_INVALID && take_everything(mut g, 987654) == CT_INVALID
+    // Empezarla cerca y terminarla lejos.
+    assert ct_use(mut g, a, crate, LT_FORCE) == CT_OK
+    lt_wait(mut g, 590.0)
+    ct_place(mut g, a, 0.0, 8.0)
+    lt_wait(mut g, 600.0)
+    assert lt_open(g, a) == 0 && !lt_forced(g, crate) && ct_in(g, crate, LT_SCRAP) == 30
+    // Muerto.
+    let y = lt_yard()
+    let id = gt_id(y.h, y.a)
+    hurt_direct(mut y.h.game.core, id, 200.0, Blame { item: 0, from_x: 0.0, from_z: 0.0 })
+    gt_deliver_core(mut y.h)
+    gt_clear(mut y.h, y.a)
+    lt_say(mut y.h, y.a, y.crate, LT_FORCE)
+    gt_say(mut y.h, y.a, .TakeAll)
+    gt_ticks(mut y.h, 1)
+    assert gt_codes(y.h, y.a) == [amon.protocol.ActionCode.DEAD, amon.protocol.ActionCode.DEAD] && !lt_busy(y.h.game.core, id)
+}
+
+// ───────────────────────────── reponer y reiniciar ─────────────────────────────
+
+test "forzada queda hasta que se repone: la suelta con su botín, la de una sala con la sala" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let crate = ct_spawn(mut g, LT_SCRAP_CRATE, 0.0, -1.5, [ct_cost(LT_SCRAP, 30)])
+    assert ct_force(mut g, a, crate) == CT_OK
+    // Sin vaciarla no hay reposición, y sigue forzada.
+    ct_place(mut g, a, 0.0, 25.0)
+    ct_run(mut g, 100.0)
+    sc_later(mut g, amon.game.SCRAP_CRATE_REFILL_MS * 2.0)
+    assert ct_state(g, crate) == LT_FORCED
+    ct_place(mut g, a, 0.0, 0.0)
+    assert ct_use(mut g, a, crate, CT_OPEN) == CT_OK && take_everything(mut g, a) == CT_OK
+    ct_place(mut g, a, 0.0, 25.0)
+    sc_later(mut g, amon.game.SCRAP_CRATE_REFILL_MS - 5000.0)
+    assert ct_state(g, crate) == LT_FORCED && ct_in(g, crate, LT_SCRAP) == 0
+    sc_later(mut g, 5000.0)
+    assert ct_state(g, crate) == 0 && ct_in(g, crate, LT_SCRAP) > 0
+    ct_place(mut g, a, 0.0, 0.0)
+    assert ct_use(mut g, a, crate, CT_OPEN) == LT_SOON
+
+    let at = sc_room(mut g, 1, 0.0, 6.0, sc_red())
+    let elite = g.circuits[at].crates[0]
+    sc_inside(mut g, a, at)
+    assert sc_force(mut g, a, elite) == CT_OK && lt_forced(g, elite)
+    reset_room(mut g, at)
+    assert ct_state(g, elite) == 0 && lt_open(g, a) == 0
+    assert sc_use(mut g, a, elite, CT_OPEN) == LT_SOON
+    // Forzando justo cuando se repone: la cuenta sigue y abre la nueva, sellada para los demás hasta entonces.
+    assert ct_use(mut g, a, elite, LT_FORCE) == CT_OK
+    ct_run(mut g, 1000.0)
+    reset_room(mut g, at)
+    assert lt_busy(g, a) && !lt_forced(g, elite)
+    ct_run(mut g, 1100.0)
+    assert lt_open(g, a) == elite
+}
+
+test "reinicio: lo guardado con la tapa abierta entra cerrado, y lo forzado sigue forzado" {
+    let y = lt_yard()
+    lt_say(mut y.h, y.b, y.box, CT_OPEN)
+    lt_say(mut y.h, y.a, y.crate, LT_FORCE)
+    gt_run(mut y.h, 700.0)
+    assert ct_state(y.h.game.core, y.crate) == LT_LID | LT_FORCED && ct_state(y.h.game.core, y.box) == LT_LID
+    // Un corte de luz: se guardó con los dos adentro.
+    let c = y.h.game.changes()
+    let up: u32 = 0
+    for p in c.pieces { if (p.piece.state & LT_LID) != 0 { up += 1 } }
+    assert up == 2
+    let h = gt_with(gt_config(), Saved { world: .Some(c.world), players: c.players.clone(), pieces: c.pieces.clone() })
+    assert ct_state(h.game.core, y.crate) == LT_FORCED && ct_state(h.game.core, y.box) == 0
+    // Y así vuelve a guardarse, aunque nadie las toque.
+    for id in [y.crate, y.box] { assert h.game.core.dirty_pieces.changed.contains(id) }
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    lt_say(mut h, a, y.crate, CT_OPEN)
+    assert gt_codes(h, a) == [CT_OK] && ct_state(h.game.core, y.crate) == LT_LID | LT_FORCED
+    // Apagado como corresponde: se guarda ya cerrada. La puerta abierta queda abierta.
+    let door = lt_put(mut h, amon.protocol.PieceKind.DOOR, 3.0, 3.0, [])
+    let j = h.game.core.pieces.at(door) ?? { assert false; 0 }
+    h.game.core.pieces.rows[j].piece.state = LT_LID
+    h.game.core.dirty_pieces.change(door)
+    h.game.shutdown(mut h.out)
+    let d = h.game.changes()
+    for p in d.pieces { assert (p.piece.id, (p.piece.state & LT_LID) != 0) == (p.piece.id, p.piece.id == door) }
+    let i = gt_with(gt_config(), Saved { world: .Some(d.world), players: d.players.clone(), pieces: d.pieces.clone() })
+    assert ct_state(i.game.core, door) == LT_LID && ct_state(i.game.core, y.crate) == LT_FORCED
+}
+
+// ───────────────────────────── tomar todo ─────────────────────────────
+
+test "tomar todo: saca lo que entra, avisa lo que quedó y sin nada abierto no hace nada" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let b = ct_join(mut g, "Beto", 0.5, 0.0)
+    sc_carry(mut g, a, [])
+    assert take_everything(mut g, a) == CT_INVALID
+    let box = ct_spawn(mut g, LT_BOX, 0.0, -1.5, [ct_cost(LT_SCRAP, 40), ct_cost(amon.protocol.ItemId.CLOTH, 7)])
+    for who in [a, b] { assert ct_use(mut g, who, box, CT_OPEN) == CT_OK }
+    for who in [a, b] { let _ = ct_told(mut g, who, Notice.INVENTORY | Notice.CONTAINER) }
+    assert take_everything(mut g, a) == CT_OK && amon.game.is_empty(ct_items(g, box))
+    assert ct_has(g, a, LT_SCRAP) == 40 && ct_has(g, a, amon.protocol.ItemId.CLOTH) == 7
+    // El que tiene la misma caja abierta ve que se vació.
+    assert ct_told(mut g, a, Notice.INVENTORY) && ct_told(mut g, b, Notice.CONTAINER) && !ct_told(mut g, b, Notice.INVENTORY)
+    assert take_everything(mut g, a) == CT_OK && take_everything(mut g, b) == CT_OK
+    // Sin lugar no se pierde nada.
+    let full = ct_spawn(mut g, LT_BOX, 0.0, 1.5, [ct_cost(LT_SCRAP, 40)])
+    ct_set_inventory(mut g, a, ct_full())
+    assert ct_use(mut g, a, full, CT_OPEN) == CT_OK && take_everything(mut g, a) == amon.protocol.ActionCode.NO_SPACE && ct_in(g, full, LT_SCRAP) == 40
+    // Lo que no tiene tapa no se vacía de una: el armario es de quien construye.
+    let cupboard = ct_add(mut g, amon.protocol.PieceKind.TOOL_CUPBOARD, 1.5, 0.0, 0.0, a, 0, [ct_cost(amon.protocol.ItemId.WOOD, 100)])
+    assert ct_use(mut g, a, cupboard, CT_OPEN) == CT_OK && take_everything(mut g, a) == CT_INVALID && ct_in(g, cupboard, amon.protocol.ItemId.WOOD) == 100
+    // Se alejó en este mismo paso.
+    assert ct_use(mut g, a, full, CT_OPEN) == CT_OK
+    sc_carry(mut g, a, [])
+    ct_place(mut g, a, 0.0, 10.0)
+    assert take_everything(mut g, a) == amon.protocol.ActionCode.TOO_FAR && ct_in(g, full, LT_SCRAP) == 40
+}
+
+test "tomar todo cuenta como sacar de a uno: arranca el reloj de la sala y la reposición de la suelta" {
+    let g = ct_core()
+    let a = ct_join(mut g, "Ana", 0.0, 0.0)
+    let at = sc_room(mut g, 1, 0.0, 6.0, sc_green())
+    let loose = ct_spawn(mut g, LT_SCRAP_CRATE, 0.0, -10.0, [ct_cost(LT_SCRAP, 40)])
+    let room = g.circuits[at].crates[0]
+    sc_inside(mut g, a, at)
+    // Con las manos llenas no se llevó nada: no hay saqueo.
+    ct_set_inventory(mut g, a, ct_full())
+    assert sc_force(mut g, a, room) == CT_OK && take_everything(mut g, a) == amon.protocol.ActionCode.NO_SPACE
+    assert looted_for(g, at).is_none()
+    sc_carry(mut g, a, [])
+    assert take_everything(mut g, a) == CT_OK
+    assert looted_for(g, at) == .Some(0.0) && lt_refill(g, room).is_none() && amon.game.is_empty(ct_items(g, room))
+    // La suelta: recién cuando queda vacía.
+    let packed = ct_full()
+    packed[0] = amon.protocol.InventorySlot { item: LT_SCRAP, count: (amon.game.item_def(LT_SCRAP).max_stack - 5).to_u16() }
+    ct_set_inventory(mut g, a, packed)
+    assert sc_force(mut g, a, loose) == CT_OK && take_everything(mut g, a) == amon.protocol.ActionCode.NO_SPACE
+    assert ct_in(g, loose, LT_SCRAP) == 35 && lt_refill(g, loose).is_none()
+    sc_carry(mut g, a, [])
+    assert take_everything(mut g, a) == CT_OK
+    assert lt_refill(g, loose) == .Some(g.world_ms + amon.game.SCRAP_CRATE_REFILL_MS)
+}
+
+test "tomar todo por la red: dos a la vez no duplican, y pedirlo sin parar se frena" {
+    let y = lt_yard()
+    for who in [y.a, y.b] { gt_empty(mut y.h, who) }
+    for who in [y.a, y.b] { lt_say(mut y.h, who, y.box, CT_OPEN) }
+    gt_say(mut y.h, y.a, .TakeAll)
+    gt_say(mut y.h, y.b, .TakeAll)
+    gt_ticks(mut y.h, 1)
+    assert gt_has(y.h, y.a, LT_SCRAP) + gt_has(y.h, y.b, LT_SCRAP) == 5
+    gt_clear(mut y.h, y.a)
+    for _ in 0u32..10 { gt_say(mut y.h, y.a, .TakeAll) }
+    gt_ticks(mut y.h, 1)
+    let codes = gt_codes(y.h, y.a)
+    assert codes.len() == 10 && codes[9] == LT_SOON
+}
+
+test "miles de pedidos al azar entre tres: la tapa está abierta si y solo si alguien la tiene abierta" {
+    let g = ct_core()
+    let who = [ct_join(mut g, "Ana", 0.0, 0.0), ct_join(mut g, "Beto", 0.6, 0.0), ct_join(mut g, "Caro", -0.6, 0.0)]
+    let pieces: Vec<u32> = []
+    for k in 0u64..5 {
+        let kind = [LT_BOX, LT_SCRAP_CRATE, amon.protocol.PieceKind.MILITARY_CRATE, amon.protocol.PieceKind.LARGE_BOX, LT_SCRAP_CRATE][k]
+        let angle = k.to_f64() * 1.25
+        pieces.push(ct_spawn(mut g, kind, angle.cos() * 2.2, angle.sin() * 2.2, [ct_cost(LT_SCRAP, 20)]))
+    }
+    let r = amon.game.Random { state: 4321 }
+    let opened: u32 = 0
+    let total = ct_totals(g)
+    for step in 0u32..6000 {
+        let p = who[lt_dice(mut r, 3)]
+        let id = pieces[lt_dice(mut r, 5)]
+        match lt_dice(mut r, 8) {
+            0 | 1 => { let _ = ct_use(mut g, p, id, CT_OPEN) }
+            2 | 3 => { let _ = ct_use(mut g, p, id, LT_FORCE) }
+            4 => { let _ = ct_use(mut g, p, id, LT_LET_GO) }
+            5 => g.close_container(p)
+            6 => { let _ = take_everything(mut g, p) }
+            _ => ct_place(mut g, p, lt_dice(mut r, 5).to_f64() - 2.0, lt_dice(mut r, 5).to_f64() - 2.0)
+        }
+        if step % 3 == 0 { ct_run(mut g, 100.0) }
+        for q in pieces {
+            let used = false
+            for k in g.players.rows { if k.open == q { used = true } }
+            assert lt_up(g, q) == used
+            let kind = g.pieces.rows[g.pieces.at(q) ?? 0].piece.piece
+            assert !used || !amon.game.is_sealed(kind, ct_state(g, q))
+            if used { opened += 1 }
+        }
+        g.out.clear()
+    }
+    assert opened > 500 && ct_totals(g) == total
+}

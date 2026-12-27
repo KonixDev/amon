@@ -8,7 +8,7 @@ import { createInventory } from '@amon/shared/game'
 import { ActionCode, Button, ClaimState, ItemId, PieceKind, PieceState, Tier } from '@amon/shared/protocol'
 import { createWorld, heightAt, sitesOf } from '../../mundo.ts'
 import {
-  TestServer, check, countOf, eventually, look, lookAt, openChrome, press, scenario, select, shot, stateOf, submitEntry, use, waitForGame, walkTo,
+  TestServer, check, countOf, eventually, look, lookAt, openChrome, openCrate, press, scenario, select, shot, stateOf, submitEntry, use, waitForGame, walkTo,
 } from './lib.ts'
 import type { Amon } from './lib.ts'
 import { findPlace } from './lugar.ts'
@@ -253,7 +253,7 @@ await scenario('base', [server], async () => {
     for (let side = 0; side < 4; side++) {
       const turn = crate.yaw + side * Math.PI / 2
       await moveChecker({ x: crate.pos.x - Math.sin(turn) * 1.3, y: crate.pos.y + 0.3, z: crate.pos.z - Math.cos(turn) * 1.3 })
-      await checker.evaluate((id) => { (window as unknown as Amon).__amon.test.open(id) }, crate.id)
+      await openCrate(checker, crate.id)
       const opened = async (): Promise<boolean> => (await stateOf(checker)).container?.pieceId === crate.id
       for (let wait = 0; wait < 15 && !await opened(); wait++) await Bun.sleep(100)
       if (await opened()) break

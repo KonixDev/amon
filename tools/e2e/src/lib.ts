@@ -210,6 +210,12 @@ export const press = (page: Page, buttons: number, ms: number): Promise<void> =>
   page.evaluate(([b, t]) => (window as unknown as Amon).__amon.test.press(b!, t!), [buttons, ms])
 export const look = (page: Page, yaw: number, pitch: number): Promise<void> =>
   page.evaluate(([y, p]) => { (window as unknown as Amon).__amon.test.look(y!, p!) }, [yaw, pitch])
+/** Abre una caja del mundo: en Blood hay que forzarla (`UseAction` 15) y se abre sola al cumplirse; en TypeScript, al toque. */
+export const openCrate = (page: Page, id: number): Promise<void> => page.evaluate((crate) => {
+  const test = (window as unknown as Amon).__amon.test as AmonTest & { useAction?: (id: number, action: number) => void }
+  if (test.useAction) test.useAction(crate, 15)
+  else test.open(crate)
+}, id)
 /** Mira a un punto desde los ojos. */
 export const lookAt = (page: Page, x: number, y: number, z: number): Promise<void> => page.evaluate(([tx, ty, tz]) => {
   const { __amon: amon } = window as unknown as Amon

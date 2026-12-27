@@ -116,7 +116,7 @@ describe('objetos armados por código', () => {
       const [x0 = 0, y0 = 0, z0 = 0] = box.min, [x1 = 0, y1 = 0, z1 = 0] = box.max
       // Apoyado en el piso, con el origen en el centro de la base.
       expect([path, Math.abs(y0) < 0.01, center.y === hy, center.x, center.z]).toEqual([path, true, true, 0, 0])
-      // A los costados puede asomar un herraje; arriba, las herramientas de la mesa o una tapa abierta.
+      // A los costados puede asomar un herraje; arriba, las herramientas de la mesa.
       expect([path, Math.max(-x0 - hx, x1 - hx, -z0 - hz, z1 - hz) < 0.12]).toEqual([path, true])
       expect([path, y1 - 2 * hy > -0.1, y1 - 2 * hy < 0.55]).toEqual([path, true, true])
     }
@@ -151,6 +151,51 @@ describe('objetos armados por código', () => {
   test('lo armado por código pesa menos de 25 MB', () => {
     expect(items.reduce((sum, [path]) => sum + (manifest.models[path]?.bytes ?? 0), 0)).toBeLessThan(25 * 1024 * 1024)
   })
+})
+
+describe('cajas con tapa', () => {
+  type Point = readonly [number, number, number]
+  /** Altura a la que un rayo que baja en (x, z) toca la malla, o nada. */
+  const under = (triangles: readonly (readonly [Point, Point, Point])[], x: number, z: number): number => {
+    let top = -Infinity
+    for (const [a, b, c] of triangles) {
+      const area = (b[0] - a[0]) * (c[2] - a[2]) - (c[0] - a[0]) * (b[2] - a[2])
+      if (Math.abs(area) < 1e-12) continue
+      const u = ((b[0] - x) * (c[2] - z) - (c[0] - x) * (b[2] - z)) / area, v = ((c[0] - x) * (a[2] - z) - (a[0] - x) * (c[2] - z)) / area
+      if (u >= 0 && v >= 0 && u + v <= 1) top = Math.max(top, a[1] * u + b[1] * v + c[1] * (1 - u - v))
+    }
+    return top
+  }
+  for (const [path, { collider }] of Object.entries(MODELS).filter(([, spec]) => spec.lid)) {
+    test(path, async () => {
+      if (!collider) throw new Error(`${path} sin caja de choque`)
+      const nodes = (await (await gltfIO()).read(join(ASSETS_DIR, path))).getRoot().listNodes()
+      const node = (name: string): (typeof nodes)[number] => nodes.find((one) => one.getName() === name) ?? (() => { throw new Error(`${path} sin ${name}`) })()
+      const mesh = (name: string): [Point, Point, Point][] => (node(name).getMesh()?.listPrimitives() ?? []).flatMap((primitive) => {
+        const index = [...(primitive.getIndices()?.getArray() ?? [])], position = primitive.getAttribute('POSITION')
+        const at = (i: number): Point => { const [x = 0, y = 0, z = 0] = position?.getElement(index[i] ?? 0, []) ?? []; return [x, y, z] }
+        return Array.from({ length: index.length / 3 }, (_, i): [Point, Point, Point] => [at(i * 3), at(i * 3 + 1), at(i * 3 + 2)])
+      })
+      const [hx = 0, hy = 0, hz = 0] = node('hinge').getTranslation()
+      expect(node('hinge').getMesh()).toBeNull()
+      // Atrás, contra el dorso, y más arriba que el candado de código, que va en el cajón y mide 18,5 cm.
+      expect([hx, hz > collider.hz * 0.85, hz <= collider.hz]).toEqual([0, true, true])
+      if (/small_box|large_box/.test(path)) expect(hy).toBeGreaterThan(collider.hy * 1.2 + 0.0925)
+      for (const level of [0, 1, 2]) {
+        const body = mesh(`LOD${level}`), lid = mesh(`LID${level}`)
+        for (const name of [`LOD${level}`, `LID${level}`]) {
+          expect([node(name).getTranslation(), node(name).getRotation(), node(name).getScale()]).toEqual([[0, 0, 0], [0, 0, 0, 1], level > 0 ? [0, 0, 0] : [1, 1, 1]])
+        }
+        // Sin tapa se ve el fondo; con tapa, no.
+        for (const [x, z] of [[0.03, 0.05], [collider.hx * 0.6, 0.02], [-collider.hx * 0.6, -0.02]] as const) {
+          expect([level, under(body, x, z) < hy * 0.55, under(lid, x, z) > hy]).toEqual([level, true, true])
+        }
+        // La junta: el cajón no pasa de la bisagra más que un herraje, y la tapa no baja más que un gancho.
+        const heights = (triangles: [Point, Point, Point][]): number[] => triangles.flatMap((triangle) => triangle.map(([, y]) => y))
+        expect([level, Math.max(...heights(body)) < hy + 0.035, Math.min(...heights(lid)) > hy - 0.1]).toEqual([level, true, true])
+      }
+    })
+  }
 })
 
 test('ropa: cada prenda con sus dos niveles, sobre el esqueleto del jugador', async () => {
@@ -225,10 +270,11 @@ describe('modelos', () => {
     test(path, () => {
       const model = manifest.models[path]
       if (!model) throw new Error(`Falta ${path}`)
-      expect(model.lods.map((lod) => lod.name)).toEqual(spec.limits.map((_, level) => `LOD${level}`))
-      model.lods.forEach((lod, level) => {
-        expect(lod.triangles).toBeGreaterThan(0)
-        expect(lod.triangles).toBeLessThanOrEqual(spec.limits[level] ?? 0)
+      expect(model.lods.map((lod) => lod.name)).toEqual((spec.lid ? ['LID', 'LOD'] : ['LOD']).flatMap((part) => spec.limits.map((_, level) => `${part}${level}`)))
+      for (const lod of model.lods) expect(lod.triangles).toBeGreaterThan(0)
+      spec.limits.forEach((limit, level) => {
+        const parts = model.lods.filter((lod) => lod.name.endsWith(String(level)))
+        expect(parts.reduce((sum, lod) => sum + lod.triangles, 0)).toBeLessThanOrEqual(limit)
       })
       if (spec.maxMaterials) expect(model.materials.length).toBeLessThanOrEqual(spec.maxMaterials)
       if (spec.clips) expect([...model.clips].sort()).toEqual([...spec.clips].sort())

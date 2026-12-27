@@ -1,0 +1,204 @@
+/// Tapas y puertas con peso: la hoja acelera, golpea contra su tope y rebota. Y las piezas recién puestas, que caen a su
+/// lugar y asientan. Acá está la cuenta; quién la usa, en `pieces.blood`.
+namespace amon.entities
+
+/// Una hoja o una tapa que llegó a su tope en este cuadro. `closing` = contra el marco o el cajón; si no, abierta del todo.
+/// `power` = con qué fuerza, de 0 a 1: el primer golpe manda y los rebotes son más flojos.
+@derive(Copy)
+pub struct Knock { pub id: u32, pub piece: u8, pub tier: u8, pub at: amon.gfx.Vec3, pub closing: bool, pub power: f64 }
+/// Los que esperan a que alguien los escuche; los demás se pierden.
+pub const MAX_KNOCKS: u64 = 32
+
+// ——— La hoja ———
+
+@derive(Copy, Eq)
+priv enum Drive {
+    /// La empujan parejo hasta el tope: arranca despacio y llega lanzada.
+    Push
+    /// Cae por su peso: parada casi no tira, acostada tira del todo.
+    Fall
+    /// Un motor: toma velocidad, frena antes del tope y apoya.
+    Motor
+}
+
+/// El camino hacia un tope. `seconds` = lo que tarda desde el otro; `bounce` = qué parte de la velocidad devuelve el golpe;
+/// `snap` = cuántas veces más rápido vuelve de los rebotes: con mucho, traquetea.
+@derive(Copy)
+pub struct Stroke { drive: Drive, seconds: f64, bounce: f64, snap: f64 = 1.0 }
+@derive(Copy)
+pub struct Hinge { pub open: Stroke, pub close: Stroke }
+
+/// Segundos de la hoja que se construye y de la de las salas.
+const WOOD_DOOR: f64 = 0.25
+const METAL_DOOR: f64 = 0.29
+const STEEL_DOOR: f64 = 0.75
+
+/// El peso de cada puerta y de cada tapa. Las tapas abren en lo que espera el panel (`amon.game.lid_ms`).
+pub fn hinge_of(piece: u8, tier: u8) -> Hinge {
+    let up = amon.game.lid_ms(piece) / 1000.0
+    match piece {
+        amon.protocol.PieceKind.SECURITY_DOOR => Hinge { open: Stroke { drive: .Motor, seconds: STEEL_DOOR, bounce: 0.0 }, close: Stroke { drive: .Motor, seconds: STEEL_DOOR, bounce: 0.0 } }
+        amon.protocol.PieceKind.SMALL_BOX => Hinge { open: Stroke { drive: .Push, seconds: up, bounce: 0.26 }, close: Stroke { drive: .Fall, seconds: 0.26, bounce: 0.26 } }
+        amon.protocol.PieceKind.LARGE_BOX => Hinge { open: Stroke { drive: .Push, seconds: up, bounce: 0.22 }, close: Stroke { drive: .Fall, seconds: 0.31, bounce: 0.20 } }
+        // Chapa floja: varios golpecitos seguidos.
+        amon.protocol.PieceKind.SCRAP_CRATE => Hinge { open: Stroke { drive: .Push, seconds: up, bounce: 0.42, snap: 2.5 }, close: Stroke { drive: .Fall, seconds: 0.27, bounce: 0.42, snap: 2.5 } }
+        amon.protocol.PieceKind.MILITARY_CRATE => Hinge { open: Stroke { drive: .Push, seconds: up, bounce: 0.14 }, close: Stroke { drive: .Fall, seconds: 0.37, bounce: 0.12 } }
+        amon.protocol.PieceKind.ELITE_CRATE => Hinge { open: Stroke { drive: .Push, seconds: up, bounce: 0.10 }, close: Stroke { drive: .Fall, seconds: 0.46, bounce: 0.08 } }
+        _ => if tier == amon.protocol.Tier.METAL {
+            Hinge { open: Stroke { drive: .Push, seconds: METAL_DOOR, bounce: 0.12 }, close: Stroke { drive: .Push, seconds: METAL_DOOR, bounce: 0.15 } }
+        } else {
+            Hinge { open: Stroke { drive: .Push, seconds: WOOD_DOOR, bounce: 0.18 }, close: Stroke { drive: .Push, seconds: WOOD_DOOR, bounce: 0.20 } }
+        }
+    }
+}
+
+/// Grados que abre cada tapa.
+fn lid_degrees(piece: u8) -> f64 {
+    match piece {
+        amon.protocol.PieceKind.SMALL_BOX => 92.0
+        amon.protocol.PieceKind.LARGE_BOX => 92.0
+        amon.protocol.PieceKind.SCRAP_CRATE => 92.0
+        amon.protocol.PieceKind.MILITARY_CRATE => 92.0
+        amon.protocol.PieceKind.ELITE_CRATE => 92.0
+        _ => 0.0
+    }
+}
+
+/// Lo que se le suma al lugar del cajón para tener el de su tapa: gira sobre la bisagra y el frente (-z) sube.
+pub fn lid_turn(piece: u8, hinge: amon.gfx.Vec3, open: f64) -> amon.gfx.Mat4 {
+    if open == 0.0 { return amon.gfx.Mat4.identity() }
+    let turn = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(1.0, 0.0, 0.0), open * lid_degrees(piece) * std.f64.PI / 180.0)
+    amon.gfx.Mat4.compose(hinge, turn, ONE).mul(shift(-hinge.x, -hinge.y, -hinge.z))
+}
+
+/// Dónde está la hoja, de 0 (cerrada) a 1, y a cuánto va por segundo.
+@derive(Copy)
+pub struct Leaf {
+    pub at: f64 = 0.0
+    speed: f64 = 0.0
+    /// Hacia dónde iba la última vez, y si ya golpeó ahí: lo que sigue son rebotes.
+    shut: bool = true
+    struck: bool = false
+}
+/// Un golpe contra un tope, como en `Knock`.
+@derive(Copy)
+pub struct Strike { pub closing: bool, pub power: f64 }
+
+/// Quieta en un tope.
+pub fn Leaf.resting(goal: f64) -> Leaf { Leaf { at: goal, shut: goal < 0.5 } }
+pub fn Leaf.is_still(l: Leaf, goal: f64) -> bool { l.at == goal && l.speed == 0.0 }
+
+/// Un rebote más flojo que esto no se escucha.
+const FAINT: f64 = 0.12
+/// Y uno más flojo que esto ya no despega.
+const DEAD: f64 = 0.05
+/// Cambiar de idea a mitad de camino: el que la da vuelta hace más fuerza que el que la lleva. Si no, tardaría el doble en
+/// llegar a donde el servidor ya la hizo chocar.
+const TURN_BACK: f64 = 3.0
+/// Paso de la cuenta y lo máximo que se avanza en un cuadro, en segundos.
+const LEAF_STEP: f64 = 0.002
+const LEAF_SPAN: f64 = 0.5
+
+/// Con un camino de largo 1 y tiempo 1: cuánto acelera cada uno y a cuánto llega. `Push` es x = t². `Fall` arranca con
+/// `1 - LEAN` del tirón y termina con todo. `Motor` acelera y frena igual, y apoya a media velocidad.
+const LEAN: f64 = 0.75
+priv fn pull_of(d: Drive) -> f64 { match d { .Push => 2.0, .Fall => 5.676, .Motor => 3.081 } }
+priv fn landing_of(d: Drive) -> f64 { match d { .Push => 2.0, .Fall => 2.664, .Motor => 0.5 } }
+
+/// Velocidad del golpe después de un camino entero.
+priv fn Stroke.landing(s: Stroke) -> f64 { landing_of(s.drive) / s.seconds }
+/// Con cuánto tira hacia el tope a `gap` de distancia.
+priv fn Stroke.pull(s: Stroke, gap: f64) -> f64 { pull_of(s.drive) / (s.seconds * s.seconds) * (if s.drive == .Fall { 1.0 - LEAN * gap } else { 1.0 }) }
+
+/// Un cuadro. Contesta el golpe más fuerte, si hubo. Termina justo en `goal` (0 o 1).
+pub fn Leaf.step(mut l: Leaf, h: Hinge, goal: f64, dt: f64) -> Option<Strike> {
+    let shut = goal < 0.5
+    if l.shut != shut {
+        l.shut = shut
+        l.struck = false
+    }
+    let loudest: Option<Strike> = .None
+    if l.is_still(goal) || !(dt > 0.0) { return loudest }
+    let span = dt.min(LEAF_SPAN)
+    let steps = (span / LEAF_STEP).ceil().to_u32()
+    let t = span / steps.to_f64()
+    let s = if shut { h.close } else { h.open }
+    let way: f64 = if shut { -1.0 } else { 1.0 }
+    for _ in 0..steps {
+        let gap = (goal - l.at).abs()
+        let going = l.speed * way
+        let pull = s.pull(gap) * (if l.struck { s.snap } else if going < 0.0 { TURN_BACK } else { 1.0 })
+        let next = going + pull * t
+        if s.drive == .Motor { next = next.min((s.landing() * s.landing() + 2.0 * pull * gap).sqrt()) }
+        l.at += way * (going + next) * 0.5 * t
+        l.speed = way * next
+        let closing = l.at <= 0.0 && l.speed < 0.0
+        if closing || (l.at >= 1.0 && l.speed > 0.0) {
+            let stop = if closing { h.close } else { h.open }
+            let power = (l.speed.abs() / stop.landing()).min(1.0)
+            let before: f64 = if loudest is .Some(k) { k.power } else { 0.0 }
+            if power >= FAINT && power > before { loudest = .Some(Strike { closing, power }) }
+            l.at = if closing { 0.0 } else { 1.0 }
+            l.speed = -l.speed * stop.bounce
+            if closing == shut {
+                l.struck = true
+                if power * stop.bounce < DEAD {
+                    l.speed = 0.0
+                    return loudest
+                }
+            }
+        }
+        l.at = l.at.max(0.0).min(1.0)
+    }
+    loudest
+}
+
+// ——— Asentar ———
+
+/// Una pieza recién puesta: cae, toca y tiembla. `raised` = cambió de nivel, y solo late.
+@derive(Copy)
+pub struct Settling { pub time: f64 = 0.0, pub raised: bool = false }
+
+const SETTLE_SECONDS: f64 = 0.22
+/// Cuánto se agranda, como mucho, la que cambia de nivel.
+const PULSE: f64 = 0.014
+
+/// De 0 (un farol) a 1 (una pared): lo que pesa a la vista.
+priv fn heft(piece: u8) -> f64 {
+    let d = amon.game.piece_def(piece)
+    ((d.hx * d.hx + d.hy * d.hy + d.hz * d.hz).sqrt() / 1.6).min(1.0)
+}
+/// Metros que cae. La puerta entra en su marco: con más, atravesaría el dintel.
+pub fn drop_of(piece: u8) -> f64 { if amon.game.is_hinged(piece) { 0.03 } else { 0.03 + 0.05 * heft(piece) } }
+/// Segundos hasta que toca.
+pub fn fall_seconds(piece: u8) -> f64 { 0.10 + 0.04 * heft(piece) }
+
+pub fn Settling.is_over(s: Settling) -> bool { s.time >= SETTLE_SECONDS }
+
+/// Metros por encima de su lugar.
+pub fn Settling.lift(s: Settling, piece: u8) -> f64 {
+    if s.raised || s.is_over() { return 0.0 }
+    let fall = fall_seconds(piece)
+    if s.time < fall {
+        let u = s.time / fall
+        return drop_of(piece) * (1.0 - u * u)
+    }
+    // Se hunde apenas y vuelve, dos veces.
+    let u = (s.time - fall) / (SETTLE_SECONDS - fall)
+    -(0.002 + 0.002 * heft(piece)) * (1.0 - u) * (1.0 - u) * (u * std.f64.TAU * 2.0).sin()
+}
+
+/// El lugar de la pieza en este momento, desde el que le toca. Terminado, es ese mismo.
+pub fn Settling.place(s: Settling, piece: u8, home: amon.gfx.Mat4) -> amon.gfx.Mat4 {
+    if s.is_over() { return home }
+    if s.raised {
+        let d = amon.game.piece_def(piece)
+        let k = 1.0 + PULSE * (s.time / SETTLE_SECONDS * std.f64.PI).sin()
+        // Desde el medio: los bordes se corren lo mismo para todos lados.
+        let y = if d.on_terrain { 0.0 } else { d.center_y }
+        return home.mul(amon.gfx.Mat4.compose(amon.gfx.vec3(d.center_x, y, d.center_z), amon.gfx.Quat {}, amon.gfx.vec3(k, k, k))).mul(shift(-d.center_x, -y, -d.center_z))
+    }
+    let lift = s.lift(piece)
+    // Lo que se pega a una pared llega desde afuera, no desde arriba.
+    if amon.game.explosive_def(piece).is_some() { home.mul(shift(0.0, 0.0, -lift)) } else { shift(0.0, lift, 0.0).mul(home) }
+}

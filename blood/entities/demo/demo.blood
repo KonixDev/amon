@@ -25,6 +25,13 @@ pub struct State {
     /// Un arma quieta en medio de una acción: segundos desde que empezó (negativo = nada) y cuál (ver `replay`).
     acting: f64 = -1.0
     acting_kind: u32 = 0
+    /// Gesto congelado (negativo = ninguno): cuál, a los cuántos segundos, cuándo se suelta y si va con menos movimiento.
+    gesture_at: f64 = -1.0
+    gesture: amon.entities.Gesture = .Touch
+    gesture_end: f64 = 99.0
+    gesture_calm: bool = false
+    /// Campo de visión pedido para mirar un gesto.
+    gesture_fov: f64 = 70.0
     post: u32 = 0
     post_look: u32 = 0
     turn: u32 = 0
@@ -220,6 +227,12 @@ pub fn frame(h: u64, now: f64) needs { amon.web.Gl, amon.web.Host } {
     let aim = if s.pinned != 255 { s.pinned_aim } else { beat % 20 >= 10 }
     if s.pinned != 255 { item = if s.pinned == 254 { 0 } else { s.pinned } }
     let fov = if aim { 52.0 } else { 70.0 }
+    if s.gesture_at >= 0.0 {
+        // De frente a lo que se toca: la caja abajo, la puerta adelante.
+        eye = amon.gfx.vec3(0.0, 1.65, 0.0)
+        turn = amon.gfx.Quat.from_euler_yxz(if s.gesture == .Push { -0.08 } else { -0.62 }, 0.0, 0.0)
+        if !aim { fov = s.gesture_fov }
+    }
     if s.look != 0 {
         eye = PARADE_EYE
         fov = parade_lens(s.look)
@@ -257,6 +270,10 @@ pub fn frame(h: u64, now: f64) needs { amon.web.Gl, amon.web.Host } {
     }
     if s.acting >= 0.0 && amon.game.ranged_of(item) is .Some(def) {
         replay_gun(mut s, item, def, aim)
+        dt = 0.0
+    }
+    if s.gesture_at >= 0.0 {
+        act_gesture(mut s, aim)
         dt = 0.0
     }
     s.e.frame(mut s.r, mut s.a, dt)
@@ -323,6 +340,65 @@ pub fn replay(h: u64, item: u32, ms: f64, kind: u32, aim: u32) {
     s.pinned_aim = aim != 0
     s.acting = ms / 1000.0
     s.acting_kind = kind
+    std.hot.box_put(h, move s)
+}
+
+/// Repite el gesto desde el principio hasta el momento pedido: así el cuadro sale igual siempre.
+priv fn act_gesture(mut s: State, aim: bool) {
+    s.e.view.touch = amon.entities.Touch {}
+    s.e.view.nudge = amon.entities.Nudge {}
+    s.e.view.draw = 1.0
+    s.e.view.walk = 0.0
+    s.e.view.aim = if aim { 1.0 } else { 0.0 }
+    s.e.view.set_motion(0.0, true, aim, 0.0, 0.0)
+    s.e.view.set_gait(-1.0, 0.0, 0.0, s.gesture_calm)
+    s.e.view.gesture(s.gesture)
+    let clock: f64 = 0.0
+    let ended = false
+    while clock < s.gesture_at - 1e-9 {
+        let dt = (s.gesture_at - clock).min(1.0 / 240.0)
+        s.e.view.step(dt, mut s.e.dice)
+        clock += dt
+        if !ended && clock >= s.gesture_end {
+            s.e.view.end_gesture()
+            ended = true
+        }
+    }
+}
+priv fn gesture_named(which: u32) -> amon.entities.Gesture {
+    match which {
+        1 => .Push
+        2 => .Lift
+        3 => .Force
+        4 => .Place
+        _ => .Touch
+    }
+}
+/// Deja un gesto quieto a los `ms`, con `item` en la mano (0 = vacía). `end` = cuándo se suelta la tapa. Negativo = lo suelta.
+pub fn gesture(h: u64, item: u32, which: u32, ms: f64, end: f64, aim: u32, calm: u32, fov: f64) {
+    let s = std.hot.box_take<State>(h)
+    s.pinned = item.to_u8()
+    s.pinned_aim = aim != 0
+    s.frozen = -1.0
+    s.gesture = gesture_named(which)
+    s.gesture_at = ms / 1000.0
+    s.gesture_end = end / 1000.0
+    s.gesture_calm = calm != 0
+    s.gesture_fov = fov
+    // Lo que se toca: una caja en el piso o una puerta.
+    if which == 1 { s.e.remove_piece(250) } else { piece(mut s.e, 250, amon.protocol.PieceKind.SCRAP_CRATE, amon.protocol.Tier.WOOD, 0.0, 0.0, -1.15, std.f64.PI, 0) }
+    if which == 1 { piece(mut s.e, 251, amon.protocol.PieceKind.DOOR, amon.protocol.Tier.WOOD, -0.5, 0.0, -1.3, 0.0, 0) } else { s.e.remove_piece(251) }
+    std.hot.box_put(h, move s)
+}
+/// Prueba una pose de un gesto: `slot` = cuál de sus tres momentos (ver `amon.entities.keys_of`). `pose` negativa = vuelve a las suyas.
+pub fn hand(h: u64, which: u32, slot: u32, pose: i32, at: [f64; 3], fingers: [f64; 3], palm: [f64; 3], way: [f64; 3]) {
+    let s = std.hot.box_take<State>(h)
+    if pose < 0 { s.e.view.tried_keys = .None } else {
+        let keys = s.e.view.tried_keys ?? amon.entities.keys_of(gesture_named(which))
+        keys[slot] = amon.entities.hand_key(pose.to_u64(), at, fingers, palm, way)
+        s.e.view.tried_keys = .Some(keys)
+    }
+    s.e.hands.forget_free()
     std.hot.box_put(h, move s)
 }
 

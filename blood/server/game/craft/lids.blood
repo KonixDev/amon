@@ -1,0 +1,112 @@
+/// Tapas y cajas que se fuerzan. La tapa está abierta (`PieceState.OPEN`, la ven todos) mientras al menos uno tenga la caja
+/// abierta; forzarla lleva `amon.game.force_ms` con la E apretada, que se cuentan acá, y queda forzada hasta que se repone.
+namespace amon.server
+
+/// Una caja que se está forzando; `until` y `total` en ms de `Core.time`.
+@derive(Copy, Eq)
+pub struct Forced { pub piece: u32, pub until: f64, pub total: f64 }
+
+/// Cambió quién la tiene abierta: la tapa sube con el primero y baja con el último.
+pub fn settle_lid(mut g: Core, piece: u32) {
+    let .Some(j) = g.pieces.at(piece) else { return }
+    if !amon.game.has_lid(g.pieces.rows[j].piece.piece) { return }
+    let used = false
+    for p in g.players.rows { if p.open == piece { used = true } }
+    let state = g.pieces.rows[j].piece.state
+    if used == ((state & amon.protocol.PieceState.OPEN) != 0) { return }
+    g.pieces.rows[j].piece.state = state ^ amon.protocol.PieceState.OPEN
+    g.update_piece(piece)
+}
+
+/// Deja lo que tenía abierto y lo que estaba forzando, sin avisarle: ya no está para leerlo.
+pub fn Core.hands_off(mut g: Core, player: u32) {
+    let .Some(i) = g.players.at(player) else { return }
+    let piece = g.players.rows[i].open
+    g.players.rows[i].open = 0
+    g.players.rows[i].forcing = .None
+    settle_lid(mut g, piece)
+}
+
+/// Lo que se guardó con la tapa abierta entra al mundo con la tapa cerrada: todavía no hay nadie.
+pub fn shut_lid(mut p: amon.protocol.BuildPiece) -> bool {
+    if !amon.game.has_lid(p.piece) || (p.state & amon.protocol.PieceState.OPEN) == 0 { return false }
+    p.state ^= amon.protocol.PieceState.OPEN
+    true
+}
+
+/// Se repuso: hay que forzarla de nuevo.
+pub fn reseal(mut g: Core, piece: u32) {
+    let .Some(j) = g.pieces.at(piece) else { return }
+    let state = g.pieces.rows[j].piece.state
+    if (state & amon.protocol.PieceState.FORCED) == 0 { return }
+    g.pieces.rows[j].piece.state = state ^ amon.protocol.PieceState.FORCED
+    g.update_piece(piece)
+}
+
+/// `UseAction.FORCE`: arranca la cuenta. La que ya forzó otro abre al toque.
+pub fn start_forcing(mut g: Core, player: u32, piece: u32) -> u8 {
+    let .Some(j) = g.pieces.at(piece) else { return amon.protocol.ActionCode.INVALID }
+    let p = g.pieces.rows[j].piece
+    if !amon.game.is_sealed(p.piece, p.state) { return open_piece(mut g, player, piece) }
+    g.close_container(player)
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    let total = amon.game.force_ms(p.piece)
+    // Volver a pedirla no regala ni saca tiempo.
+    if g.players.rows[i].forcing is .Some(f) && f.piece == piece { return amon.protocol.ActionCode.OK }
+    stop_forcing(mut g, player)
+    g.players.rows[i].forcing = .Some(Forced { piece, until: g.time + total, total })
+    g.send(player, .Forcing { piece_id: piece, left_ms: total.to_u16(), total_ms: total.to_u16() })
+    amon.protocol.ActionCode.OK
+}
+
+/// La soltó, se alejó, le pegaron o usó las manos para otra cosa.
+pub fn stop_forcing(mut g: Core, player: u32) {
+    let .Some(i) = g.players.at(player) else { return }
+    let .Some(f) = g.players.rows[i].forcing else { return }
+    g.players.rows[i].forcing = .None
+    g.send(player, .Forcing { piece_id: f.piece, left_ms: 0, total_ms: f.total.to_u16() })
+}
+
+/// `UseAction.LET_GO`: si ya está con otra caja, el aviso llegó tarde y esa sigue.
+pub fn let_go(mut g: Core, player: u32, piece: u32) {
+    if g.players.at(player) is .Some(i) && g.players.rows[i].forcing is .Some(f) && f.piece == piece { stop_forcing(mut g, player) }
+}
+
+/// Una vez por paso y por jugador: si sigue ahí y se cumplió el tiempo, la abre.
+pub fn step_forcing(mut g: Core, player: u32) {
+    let .Some(i) = g.players.at(player) else { return }
+    let .Some(f) = g.players.rows[i].forcing else { return }
+    let .Some(j) = g.pieces.at(f.piece) else {
+        stop_forcing(mut g, player)
+        return
+    }
+    if reach(mut g, player, f.piece, CLOSE_RANGE) != amon.protocol.ActionCode.OK {
+        stop_forcing(mut g, player)
+        return
+    }
+    let p = g.pieces.rows[j].piece
+    // Otro la abrió antes: no hay nada más que forzar.
+    if amon.game.is_sealed(p.piece, p.state) && g.time < f.until - 0.01 { return }
+    g.pieces.rows[j].piece.state |= amon.protocol.PieceState.FORCED
+    stop_forcing(mut g, player)
+    let _ = open_piece(mut g, player, f.piece)
+}
+
+/// Mensaje `TakeAll`: de lo que está abierto, todo lo que entre.
+pub fn take_everything(mut g: Core, player: u32) -> u8 {
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    let piece = g.players.rows[i].open
+    let .Some(j) = g.pieces.at(piece) else { return amon.protocol.ActionCode.INVALID }
+    let kind = g.pieces.rows[j].piece.piece
+    if g.pieces.rows[j].items.is_none() || !amon.game.can_take_all(kind) { return amon.protocol.ActionCode.INVALID }
+    if !(distance_to(g, player, piece) <= CLOSE_RANGE) || is_out_of_sight(mut g, player, piece) { return amon.protocol.ActionCode.TOO_FAR }
+    let items = std.mem.replace(mut g.pieces.rows[j].items, .None) ?? []
+    let taken = amon.game.take_all(mut g.players.rows[i].inventory, mut items, kind)
+    g.pieces.rows[j].items = .Some(move items)
+    if taken.moved {
+        note_taken(mut g, piece)
+        g.notify(player, Notice.INVENTORY)
+        g.items_changed(piece)
+    }
+    if taken.left { amon.protocol.ActionCode.NO_SPACE } else { amon.protocol.ActionCode.OK }
+}

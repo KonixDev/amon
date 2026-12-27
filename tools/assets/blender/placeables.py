@@ -16,38 +16,96 @@ FRONT = rot("Z", 180)
 
 
 def small_box():
-    fit(scan("wooden_crate_01", limit=2900), (0.9, 0.5, 0.5), FRONT)
+    body = scan("wooden_crate_01", lambda n: not n.endswith(("lid", "latch")), 2950)
+    lid = scan("wooden_crate_01", lambda n: n.endswith(("lid", "latch")), 860)
+    at = kit.fit_all((body, lid), (0.9, 0.491, 0.5), FRONT)
+    for o in (body, lid):
+        place(o, (0, 0.0045, 0))
+    bare = [kit.duplicate(o, "bare") for o in (body, lid)]
+    # El escaneo no trae bisagras: dos de correa, con el nudo justo en el eje.
+    axis = at((0, -0.196, 0.299)) + Y * 0.0045
+    top = at((0, 0, 0.329)).z
+
+    def fixed(x):
+        cyl((x - 0.036, axis.y, axis.z), (x - 0.0125, axis.y, axis.z), 0.0088, "worn", sides=10, bevel=0.001, uv=5)
+        cyl((x + 0.0125, axis.y, axis.z), (x + 0.036, axis.y, axis.z), 0.0088, "worn", sides=10, bevel=0.001, uv=5)
+        box((0.072, 0.005, 0.085), (x, axis.y - 0.001, axis.z - 0.046), "worn", bevel=0.0015, uv=5)
+        for k in (-1, 1):
+            bolt((x + k * 0.022, axis.y - 0.003, axis.z - 0.066), (0, -1, 0), 0.0065, "worn")
+
+    def moving(x):
+        cyl((x - 0.0115, axis.y, axis.z), (x + 0.0115, axis.y, axis.z), 0.0088, "worn", sides=10, bevel=0.001, uv=5)
+        y, z, t = axis.y - 0.0025, axis.z, 0.0045
+        prism([(y - t, z), (y - t, top - 0.012), (y + 0.010, top + t), (y + 0.150, top + t), (y + 0.150, top - 0.001), (y + 0.013, top - 0.001), (y, top - 0.015), (y, z)], 0.036, "worn", (x, 0, 0), None, 0.001, 5)
+        for d in (0.05, 0.12):
+            bolt((x, y + d, top + t), (0, 0, 1), 0.0065, "worn")
+
+    def far_body():
+        # Reducidas, las tablas dejan ranuras en las esquinas: atras va un marco del color de la madera.
+        x, y, _ = at((0.335, 0.183, 0))
+        kit.painted_as(kit.rings([(2 * x, 2 * y, 0.012), (2 * x, 2 * y, axis.z - 0.004)], "sleeve"), bare[0])
+        kit.reduce(bare[0], 295, "far")
+        bpy.data.objects.remove(bare[0])
+        for s in (-0.27, 0.27):
+            box((0.072, 0.005, 0.085), (s, axis.y - 0.001, axis.z - 0.046), "worn", uv=5)
+
+    def far_lid():
+        kit.reduce(bare[1], 88, "far")
+        bpy.data.objects.remove(bare[1])
+        for s in (-0.27, 0.27):
+            box((0.036, 0.160, 0.004), (s, axis.y + 0.075, top + 0.0025), "worn", uv=5)
+    return with_iron(body, fixed, 0.27), with_iron(lid, moving, 0.27), axis, (1150, 400, 115), far_body, far_lid
+
+
+def with_iron(obj, build, x):
+    """`obj` con el mismo herraje en -x y en x."""
+    return merge(obj, kit.gather(lambda: [build(s * x) for s in (-1, 1)]))
+
+
+def merge(obj, other):
+    only(obj)
+    other.select_set(True)
+    bpy.ops.object.join()
+    return obj
 
 
 def large_box():
-    fit(scan("wooden_military_crate", limit=2950), (1.7, 0.8, 0.8), FRONT)
+    body = scan("wooden_military_crate", lambda n: not n.endswith(("lid", "latch")), 2800)
+    lid = scan("wooden_military_crate", lambda n: n.endswith(("lid", "latch")), 1400)
+    at = kit.fit_all((body, lid), (1.7, 0.8, 0.8), FRONT)
+    return body, lid, at((0, -0.231, 0.415)), (1400, 480, 130)
 
 
 def scrap_crate():
-    """Cajon militar abierto, con fierros adentro."""
-    body = scan("old_military_crate", lambda n: n.endswith(("crate_b", "latch_b", "loop_b")), 1150)
-    lo, hi = kit.bounds(body)
-    mid = -(lo + hi) / 2
-    place(body, (mid.x, mid.y, 0))
-    lid = scan("old_military_crate", lambda n: n.endswith("lid_a"), 420)
-    lo, hi = kit.bounds(lid)
-    # Bisagra en el borde de atras.
-    place(lid, (-(lo.x + hi.x) / 2, -hi.y, -lo.z))
-    place(lid, (0, 0.235, 0.25), rot("X", -92))
-    for i in range(6):
-        a = Vector((rng.uniform(-0.3, 0.3), rng.uniform(-0.12, 0.12), 0.16 + 0.012 * i))
-        d = rot("Z", rng.uniform(0, 180)) @ rot("Y", rng.uniform(-24, 24)) @ X * rng.uniform(0.14, 0.24)
-        a.x, a.y = a.x * 0.6, a.y * 0.4
-        d.y = max(-0.13, min(0.13, d.y))
-        cyl(a - d, a + d, rng.uniform(0.008, 0.017), "rust" if i % 2 else "worn", sides=8)
-    for i in range(5):
-        box((rng.uniform(0.13, 0.22), rng.uniform(0.08, 0.13), 0.006), (rng.uniform(-0.24, 0.24), rng.uniform(-0.08, 0.08), 0.19 + 0.013 * i),
-            ("worn", "rust", "olive")[i % 3], rot("Z", rng.uniform(0, 180)) @ rot("X", rng.uniform(-28, 28)), 0.0015, 4, 0.006)
-    for x, y, r in ((-0.17, -0.06, 0.055), (0.13, 0.05, 0.042), (0.24, -0.07, 0.035)):
-        gear(Vector((x, y, 0.262)), r, rot("X", rng.uniform(-35, 35)) @ rot("Y", rng.uniform(-30, 30)))
-    for o in bpy.data.objects:
-        if o.type == "MESH":
-            place(o, turn=FRONT, scale=(1.24, 1.24, 1.4))
+    """Cajon militar cerrado sobre dos tirantes, con unos fierros en el fondo."""
+    body = scan("old_military_crate", lambda n: n.endswith(("crate_b", "latch_b")), 2150)
+    lid = scan("old_military_crate", lambda n: n.endswith(("lid_a", "loop_a")), 1100)
+    # En la escena van uno al lado del otro.
+    place(lid, (1, 0, 0))
+    rise = 0.075
+    at = kit.fit_all((body, lid), (1.0, 0.58, 0.455), FRONT)
+    for o in (body, lid):
+        place(o, (0, 0, rise))
+    floor = at((0, 0, 0.048)).z + rise
+
+    def inside():
+        for x in (-0.31, 0.31):
+            box((0.105, 0.535, rise + 0.02), (x, 0, (rise + 0.02) / 2), "planks", bevel=0.008, uv=2)
+        for x, y, turn, ln, r, mat in ((-0.20, 0.06, 12, 0.21, 0.013, "rust"), (-0.12, -0.09, -24, 0.17, 0.010, "worn"), (0.21, 0.02, 78, 0.13, 0.016, "rust"), (0.27, -0.07, 35, 0.12, 0.008, "worn")):
+            d = rot("Z", turn) @ X * ln
+            a = Vector((x, y, floor + r))
+            cyl(a - d, a + d + Z * 0.012, r, mat, sides=8)
+        # Recortes de chapa doblada: (centro, largo, vuelo, alto del doblez, giro).
+        for x, y, ln, d, h, turn, mat in ((-0.27, -0.05, 0.20, 0.07, 0.030, 18, "rust"), (0.10, 0.11, 0.17, 0.06, 0.018, -12, "worn"), (0.34, 0.11, 0.11, 0.05, 0.035, 48, "rust"), (-0.06, -0.06, 0.12, 0.05, 0.022, 62, "worn")):
+            prism([(-d, 0), (-d * 0.2, h), (d, h * 0.35), (d, h * 0.35 + 0.005), (-d * 0.2, h + 0.006), (-d, 0.005)], ln, mat, (x, y, floor + 0.004), rot("Z", turn) @ rot("Y", 4), 0, 4)
+        for x, y, r, turn in ((0.09, -0.09, 0.060, rot("X", 13)), (-0.35, 0.12, 0.046, rot("Y", 16))):
+            gear(Vector((x, y, floor + 0.026)), r, turn, 7)
+        # Rollo de alambre y unas tuercas sueltas.
+        tube([(0.215 + (0.062 + 0.004 * math.sin(i * 1.9)) * math.cos(i * 0.62), -0.10 + (0.058 + 0.004 * math.cos(i * 1.3)) * math.sin(i * 0.62), floor + 0.008 + 0.0011 * i) for i in range(28)], 0.0042, "rust", 4)
+        for x, y in ((-0.05, 0.09), (0.02, 0.05), (-0.20, 0.14), (0.38, -0.02), (-0.40, -0.12)):
+            bolt((x, y, floor + 0.006), (0.15, 0.1, 1), 0.013, "worn")
+    merge(body, kit.gather(inside))
+    return body, lid, at((0, -0.216, 0.251)) + Z * rise, (1100, 400, 175)
 
 
 def gear(at, r, turn, teeth=9, mat="rust"):
@@ -490,19 +548,22 @@ def recycler_far():
 
 kit.setup(SRC, OUT, NAME)
 reset()
-globals()[NAME]()
-obj = join_all()
-if NAME in ("explosive_charge", "recycler", "scrap_crate"):
-    # Lo que sobresale para un lado cuenta en su caja: el origen va al centro de todo.
-    lo, hi = kit.bounds(obj)
-    place(obj, (-(lo.x + hi.x) / 2, -(lo.y + hi.y) / 2, -lo.z))
-if NAME != "code_lock":
-    for v in obj.data.vertices:
-        v.co.z = max(0.0, v.co.z)
+made = globals()[NAME]()
 limits = [int(n) for n in LIMITS.split(",")]
-own = globals().get(f"{NAME}_far")
-levels(obj, limits[:2] if own else limits)
-if own:
-    kit.far(own, limits[2])
-print("TRIS", NAME, triangles(obj), [[round(c, 3) for c in p] for p in kit.bounds(obj)])
+if made:
+    kit.lidded(*made[:3], limits, *made[3:])
+else:
+    obj = join_all()
+    if NAME in ("explosive_charge", "recycler"):
+        # Lo que sobresale para un lado cuenta en su caja: el origen va al centro de todo.
+        lo, hi = kit.bounds(obj)
+        place(obj, (-(lo.x + hi.x) / 2, -(lo.y + hi.y) / 2, -lo.z))
+    if NAME != "code_lock":
+        for v in obj.data.vertices:
+            v.co.z = max(0.0, v.co.z)
+    own = globals().get(f"{NAME}_far")
+    levels(obj, limits[:2] if own else limits)
+    if own:
+        kit.far(own, limits[2])
+    print("TRIS", NAME, triangles(obj), [[round(c, 3) for c in p] for p in kit.bounds(obj)])
 export(os.path.join(OUT, f"{NAME}.glb"), colors=False)

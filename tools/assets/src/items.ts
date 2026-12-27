@@ -40,6 +40,8 @@ const MATERIALS: Readonly<Record<string, Look>> = {
   paint_red: { source: 'rusty_metal_03', saturation: 1.0, brightness: 0.58, hue: -34 },
   /** Chapa pintada de gris claro. */
   panel: { source: 'green_metal_rust', saturation: 0.12, brightness: 1.35 },
+  /** Forro de las cajas militares: espuma y tela casi negras. */
+  foam: { source: 'rough_linen', saturation: 0.05, brightness: 0.17 },
   blanket: { source: 'rough_linen', saturation: 0.6, brightness: 0.36, hue: -125 },
   /** Cáscara de papa, cruda y quemada. */
   tuber: { source: 'fabric_leather_02', saturation: 0.85, brightness: 1.75, hue: 12 },
@@ -70,7 +72,7 @@ const RECIPES: Readonly<Record<string, Recipe>> = {
   shotgun: { scans: [], looks: ['brass', 'burnt', 'gunmetal', 'stock', 'string', 'worn'] },
   smg: { scans: [], looks: ['gunmetal', 'hide', 'stock', 'worn'] },
   bolt_rifle: { scans: ['bolt_action_rifle_7_62'], looks: [] },
-  small_box: { scans: ['wooden_crate_01'], looks: [] },
+  small_box: { scans: ['wooden_crate_01'], looks: ['worn'] },
   large_box: { scans: ['wooden_military_crate'], looks: [] },
   sleeping_bag: { scans: [], looks: ['blanket', 'hide', 'lining', 'sack'] },
   tool_cupboard: { scans: ['painted_wooden_cabinet_02', 'oil_tin', 'ammo_box', 'cross_pein_hammer'], looks: ['rust', 'string', 'worn'] },
@@ -84,9 +86,9 @@ const RECIPES: Readonly<Record<string, Recipe>> = {
   explosive_charge: { scans: ['alarm_clock_01'], looks: ['blanket', 'brass', 'hide', 'planks', 'red', 'sack', 'wire', 'worn'] },
   code_lock: { scans: [], looks: ['gunmetal', 'rust', 'worn'] },
   recycler: { scans: [], looks: ['burnt', 'gunmetal', 'olive', 'rust', 'worn', 'yellow'] },
-  scrap_crate: { scans: ['old_military_crate'], looks: ['olive', 'rust', 'worn'] },
-  military_crate: { scans: [], looks: ['gunmetal', 'olive', 'worn'] },
-  elite_crate: { scans: [], looks: ['brass', 'gunmetal', 'paint_red', 'worn'] },
+  scrap_crate: { scans: ['old_military_crate'], looks: ['planks', 'rust', 'worn'] },
+  military_crate: { scans: [], looks: ['foam', 'gunmetal', 'olive', 'worn'] },
+  elite_crate: { scans: [], looks: ['brass', 'foam', 'gunmetal', 'paint_red', 'worn'] },
   ...Object.fromEntries(CARD_COLORS.flatMap((color) => [
     [`card_reader_${color}`, { scans: [], looks: ['gunmetal', `paint_${color}`, 'worn'] }],
     [`security_door_${color}`, { scans: [], looks: ['gunmetal', `paint_${color}`, 'worn'] }],
@@ -129,22 +131,25 @@ const ACCESSORIES = [
   'old_drill_press', 'alarm_clock_01',
 ]
 /** Ataduras, cables y detalles finos. */
-const FINE = ['string', 'wire', 'brass', 'copper', 'red', 'burnt', 'hide', 'sack']
+const FINE = ['string', 'wire', 'brass', 'copper', 'red', 'burnt', 'hide', 'sack', 'foam']
 /** Donde el accesorio es el objeto. */
 const STARS: Readonly<Record<string, string>> = { hammer: 'cross_pein_hammer', homemade_bomb: 'oil_tin' }
 
 const textureSize = (name: string): Record<string, number> => Object.fromEntries([
   // La comida mide diez centímetros: con 256 sobra.
   ...Object.keys(MATERIALS).map((material) => [material, FINE.includes(material) || ([...FOOD, ...MEALS] as readonly string[]).includes(name) ? 256 : 512]),
+  // Bisagras y tirantes: poca cosa al lado del cajón.
+  ...(name === 'small_box' ? [['worn', 256]] : name === 'scrap_crate' ? [['planks', 256]] : []),
   ...ACCESSORIES.filter((id) => STARS[name] !== id).map((id) => [`m_${id}`, 256]),
 ])
 
-/** El escaneo del cajón trae leyendas en inglés: se tapan con madera de las tablas de al lado. */
+/** Los escaneos de los cajones traen leyendas en inglés: se tapan con madera de las tablas de al lado. */
 export const PATCHES: Readonly<Record<string, readonly Patch[]>> = {
   m_wooden_military_crate: [
     { x: 4, y: 690, width: 17, height: 252, fromX: 21 }, { x: 526, y: 718, width: 18, height: 214, fromX: 550 },
     { x: 634, y: 448, width: 28, height: 92, fromX: 546 }, { x: 692, y: 460, width: 34, height: 94, fromX: 572 },
   ],
+  m_military_crate_m_01: [{ x: 840, y: 806, width: 21, height: 207, fromX: 864 }],
 }
 
 interface Job { name: string; limits: readonly number[]; target: string }

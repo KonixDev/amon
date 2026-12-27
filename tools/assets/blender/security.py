@@ -15,7 +15,7 @@ import bpy
 from mathutils import Vector
 import kit
 from common import cli, export, join_all, reset, triangles
-from kit import bolt, box, cyl, flat, lathe, levels, place, prism, rot, smooth_path, tube
+from kit import bolt, box, cyl, flat, lathe, levels, place, prism, rings, rot, smooth_path, tube
 
 SRC, OUT, NAME, LIMITS = cli()
 COLORS = ("green", "blue", "red")
@@ -422,40 +422,69 @@ def carry(x, z, mat="rope"):
 
 
 def latch(x, y, z, mat="worn"):
-    """Cierre a presion: gancho, palanca y remaches."""
+    """Cierre a presion, lo que queda en el cajon: chapa, palanca y su perno."""
     box((0.062, 0.008, 0.058), (x, y, z - 0.052), "gunmetal", bevel=0.002)
-    box((0.046, 0.012, 0.078), (x, y + 0.006, z - 0.022), mat, bevel=0.0035)
-    box((0.056, 0.010, 0.022), (x, y + 0.003, z + 0.030), "gunmetal", bevel=0.002)
+    box((0.046, 0.012, 0.070), (x, y + 0.006, z - 0.026), mat, bevel=0.0035)
     cyl((x - 0.030, y + 0.010, z - 0.004), (x + 0.030, y + 0.010, z - 0.004), 0.0052, mat, sides=8)
 
 
-def military_crate():
-    """Cajon de chapa verde, cerrado: nervaduras, tapa con pestaña, cierres y marcas gastadas."""
+def catch(x, y, z, mat="worn"):
+    """Lo que se va con la tapa: el gancho donde traba la palanca."""
+    box((0.056, 0.010, 0.024), (x, y + 0.002, z + 0.032), "gunmetal", bevel=0.002)
+    box((0.034, 0.013, 0.012), (x, y + 0.008, z + 0.026), mat, bevel=0.002)
+
+
+def knuckles(x, axis, half, r, moving, mat="gunmetal"):
+    """Bisagra de tres nudos: el del medio va con la tapa. Suma la hoja atornillada de su lado."""
+    y, z = axis
+    third = half / 3
+    for a, b in (((-third, third),) if moving else ((-half, -third - 0.001), (third + 0.001, half))):
+        cyl((x + a, y, z), (x + b, y, z), r, mat, sides=10, bevel=r * 0.15)
+    if moving:
+        # Corta: apenas agarra el canto de la tapa, que arriba se angosta.
+        box((2 * third, 0.007, 0.018), (x, y + r * 0.35, z + 0.009), mat, bevel=0.002)
+        return
+    box((2 * half, 0.006, 0.052), (x, y + r * 0.55, z - 0.031), mat, bevel=0.002)
+    for s in (-1, 1):
+        bolt((x + s * half * 0.62, y + r * 0.55 - 0.003, z - 0.036), (0, -1, 0), 0.0065, "worn")
+
+
+CRATE = (1.04, 0.53)
+CRATE_AXIS = (-CRATE[1] / 2 - 0.018, 0.437)
+
+
+def military_crate_body():
+    """Cajon de chapa verde: nervaduras, cierres y marcas gastadas; adentro, espuma con sus huecos."""
     flat("stencil", (0.24, 0.23, 0.155), 0.9)
-    w, d = 1.04, 0.53
+    w, d = CRATE
     for x in (-0.36, 0.36):
         box((0.10, d - 0.02, 0.045), (x, 0, 0.0225), "gunmetal", bevel=0.004, uv=2)
-    box((w, d, 0.385), (0, 0, 0.235), "olive", bevel=0.010, uv=1.3)
+    rings([(w - 0.02, d - 0.02, 0.0425, 0.004), (w, d, 0.0525, 0.010), (w, d, 0.4215, 0.010), (w - 0.012, d - 0.012, 0.4275, 0.008), (w - 0.040, d - 0.040, 0.4275, 0.004)], "olive", first=True)
+    # Pestaña doblada hacia adentro y paredes.
+    rings([(w - 0.040, d - 0.040, 0.4275, 0.004), (w - 0.044, d - 0.044, 0.4235, 0.004), (w - 0.044, d - 0.044, 0.407, 0.004), (w - 0.030, d - 0.030, 0.405, 0.004), (w - 0.030, d - 0.030, 0.060, 0.004)], "olive", last=True)
+    # Forro de espuma: paredes gruesas, piso y los tabiques que separan los huecos.
+    iw, id_ = w - 0.031, d - 0.031
+    rings([(iw, id_, 0.345, 0.004), (iw - 0.016, id_ - 0.016, 0.352, 0.006), (iw - 0.040, id_ - 0.040, 0.350, 0.010), (iw - 0.054, id_ - 0.054, 0.338, 0.014), (iw - 0.060, id_ - 0.060, 0.115, 0.014)], "foam", last=True, uv=6)
+    fw, fd = iw - 0.062, id_ - 0.062
+    box((fw, 0.050, 0.085), (0, 0.045, 0.150), "foam", bevel=0.012, uv=6)
+    for x in (-0.13, 0.22):
+        box((0.050, fd / 2 + 0.030, 0.085), (x, -fd / 4 + 0.015, 0.149), "foam", bevel=0.012, uv=6)
+    for x in (-0.30, 0.30):
+        box((0.070, fd / 2 - 0.045, 0.060), (x, fd / 4 + 0.022, 0.136), "foam", bevel=0.012, uv=6)
     # Nervaduras del cuerpo y esquineros.
     for s in (-1, 1):
         for x in (-0.33, 0.33):
             box((0.042, 0.016, 0.35), (x, s * (d / 2 + 0.004), 0.235), "olive", bevel=0.005, uv=1.3)
         box((w + 0.008, 0.012, 0.034), (0, s * (d / 2 + 0.003), 0.075), "olive", bevel=0.004, uv=1.3)
         for x in (-w / 2, w / 2):
-            for z in (0.075, 0.395):
+            for z in (0.075, 0.385):
                 k = 1 if x > 0 else -1
                 box((0.066, 0.010, 0.066), (x - k * 0.024, s * (d / 2 + 0.004), z), "gunmetal", bevel=0.003)
                 box((0.010, 0.066, 0.066), (x + k * 0.004, s * (d / 2 - 0.024), z), "gunmetal", bevel=0.003)
                 bolt((x - k * 0.032, s * (d / 2 + 0.009), z), (0, s, 0), 0.007, "worn")
-    # Tapa.
-    box((w + 0.030, d + 0.030, 0.030), (0, 0, 0.437), "gunmetal", bevel=0.006, uv=2)
-    box((w + 0.036, d + 0.034, 0.112), (0, 0, 0.505), "olive", bevel=0.014, uv=1.3, taper=(0.985, 0.965))
-    for x in (-0.33, 0.33):
-        box((0.052, d + 0.012, 0.012), (x, 0, 0.565), "olive", bevel=0.004, uv=1.3)
     for x in (-0.20, 0.20):
         latch(x, d / 2 + 0.012, 0.425)
-    for x in (-0.33, 0.33):
-        cyl((x - 0.05, -d / 2 - 0.018, 0.437), (x + 0.05, -d / 2 - 0.018, 0.437), 0.012, "gunmetal", sides=10, bevel=0.002)
+        knuckles(x, CRATE_AXIS, 0.055, 0.011, False)
     for s in (-1, 1):
         carry(s * w / 2, 0.29)
     # Marcas: tres barras inclinadas y una linea; nada escrito.
@@ -463,44 +492,102 @@ def military_crate():
     for i in range(3):
         box((0.020, 0.0016, 0.095), (-0.055 + i * 0.042, y, 0.225), "stencil", rot("Y", 24))
     box((0.20, 0.0016, 0.010), (0.0, y, 0.150), "stencil")
+
+
+def military_crate_lid():
+    """Tapa honda: pestaña de chapa que calza por afuera del cajon; por dentro, refuerzos y una plancha de espuma."""
+    flat("stencil", (0.24, 0.23, 0.155), 0.9)
+    w, d = CRATE
+    seat = 0.4285
+    rings([(w - 0.030, d - 0.030, seat), (w + 0.003, d + 0.003, seat), (w + 0.003, d + 0.003, 0.422), (w + 0.026, d + 0.026, 0.422), (w + 0.030, d + 0.030, 0.426), (w + 0.030, d + 0.030, 0.450), (w + 0.020, d + 0.018, 0.452)], "gunmetal", uv=2)
+    rings([(w + 0.018, d + 0.016, 0.4515, 0.006), (w + 0.036, d + 0.034, 0.462, 0.014), (w + 0.021, d + 0.016, 0.548, 0.014), (w - 0.008, d - 0.012, 0.561, 0.006)], "olive", last=True)
+    # Por dentro.
+    rings([(w - 0.040, d - 0.040, 0.546, 0.010), (w - 0.030, d - 0.030, 0.536, 0.010), (w - 0.030, d - 0.030, seat, 0.010)], "olive", first=True)
+    for x in (-0.33, 0.33):
+        box((0.060, d - 0.034, 0.024), (x, 0, 0.535), "gunmetal", bevel=0.007, uv=2)
+        for y in (-0.19, 0.19):
+            bolt((x, y, 0.523), (0, 0, -1), 0.008, "worn")
+    for y in (-0.18, 0.18):
+        box((w - 0.40, 0.030, 0.018), (0, y, 0.538), "gunmetal", bevel=0.005, uv=2)
+    box((0.585, 0.315, 0.032), (0, 0, 0.532), "foam", bevel=0.012, uv=6)
+    for x in (-0.432, 0.432):
+        box((0.120, 0.400, 0.026), (x, 0, 0.535), "foam", bevel=0.010, uv=6)
+    for x in (-0.33, 0.33):
+        box((0.052, d + 0.012, 0.012), (x, 0, 0.565), "olive", bevel=0.004, uv=1.3)
+    for x in (-0.20, 0.20):
+        catch(x, d / 2 + 0.014, 0.425)
+        knuckles(x, CRATE_AXIS, 0.055, 0.011, True)
     for i in range(2):
         box((0.030, 0.22, 0.0016), (0.02 + i * 0.066, 0.0, 0.5614), "stencil", rot("Z", 24))
 
 
-def military_crate_far():
+def military_crate_body_far():
+    w, d = CRATE
     for x in (-0.36, 0.36):
         box((0.10, 0.50, 0.045), (x, 0, 0.0225), "gunmetal", uv=2)
-    box((1.04, 0.54, 0.385), (0, 0, 0.235), "olive", uv=1.3)
-    box((1.07, 0.56, 0.030), (0, 0, 0.437), "gunmetal", uv=2)
-    box((1.076, 0.564, 0.112), (0, 0, 0.505), "olive", uv=1.3, taper=(0.985, 0.965))
+    rings([(w, d + 0.01, 0.0425), (w, d + 0.01, 0.4275), (w - 0.035, d - 0.035, 0.4275), (w - 0.035, d - 0.035, 0.345)], "olive", first=True)
+    rings([(w - 0.035, d - 0.035, 0.345), (w - 0.09, d - 0.09, 0.345), (w - 0.09, d - 0.09, 0.125)], "foam", last=True, uv=6)
     for x in (-0.20, 0.20):
-        box((0.06, 0.02, 0.10), (x, 0.28, 0.40), "worn")
+        box((0.06, 0.02, 0.07), (x, 0.28, 0.385), "worn")
     for s in (-1, 1):
         for x in (-0.33, 0.33):
             box((0.042, 0.012, 0.35), (x, s * 0.274, 0.235), "olive", uv=1.3)
-        box((0.02, 0.18, 0.07), (s * 0.53, 0, 0.27), "rope")
+        box((0.02, 0.18, 0.03), (s * 0.53, 0, 0.25), "rope")
+    flat("stencil", (0.24, 0.23, 0.155), 0.9)
+    for i in range(3):
+        box((0.020, 0.0016, 0.095), (-0.055 + i * 0.042, d / 2 + 0.006, 0.225), "stencil", rot("Y", 24))
+    box((0.20, 0.0016, 0.010), (0.0, d / 2 + 0.006, 0.150), "stencil")
 
 
-def elite_crate():
-    """Baul blindado: acero oscuro, cantoneras gruesas, franja roja de punta a punta y dos trabas."""
-    w, d = 1.03, 0.57
+def military_crate_lid_far():
+    w, d = CRATE
+    rings([(w - 0.03, d - 0.03, 0.4285), (w + 0.030, d + 0.030, 0.4285), (w + 0.030, d + 0.030, 0.452)], "gunmetal", uv=2)
+    rings([(w + 0.036, d + 0.034, 0.452, 0.014), (w + 0.021, d + 0.016, 0.548, 0.014), (w - 0.008, d - 0.012, 0.561, 0.006)], "olive", last=True)
+    for x in (-0.33, 0.33):
+        box((0.052, d + 0.012, 0.012), (x, 0, 0.565), "olive", uv=1.3)
+    for i in range(2):
+        box((0.030, 0.22, 0.0016), (0.02 + i * 0.066, 0.0, 0.5614), "stencil", rot("Z", 24))
+    rings([(w - 0.03, d - 0.03, 0.540), (w - 0.03, d - 0.03, 0.4285)], "olive", first=True)
+    box((0.585, 0.315, 0.020), (0, 0, 0.532), "foam", uv=6)
+
+
+VAULT = (1.03, 0.57)
+VAULT_AXIS = (-VAULT[1] / 2 - 0.014, 0.500)
+
+
+def pads(w, d, z0, z1, thick):
+    """Acolchado en gajos contra las cuatro paredes."""
+    for s in (-1, 1):
+        for n, span, turn in ((5, w, 0), (3, d, 90)):
+            wide = (span - (0 if n == 5 else 2 * thick)) / n
+            for i in range(n):
+                p = Vector((-(span - (0 if n == 5 else 2 * thick)) / 2 + wide * (i + 0.5), s * ((d if n == 5 else w) / 2 - thick / 2), (z0 + z1) / 2))
+                box((wide - 0.002, thick, z1 - z0), rot("Z", turn) @ p, "foam", rot("Z", turn), thick * 0.42, 6)
+
+
+def elite_crate_body():
+    """Baul blindado: acero oscuro, cantoneras gruesas y dos trabas; paredes de cuatro dedos y acolchado."""
+    w, d = VAULT
     for x in (-0.40, 0.40):
         box((0.11, d + 0.02, 0.050), (x, 0, 0.025), "worn", bevel=0.006, uv=2)
-    box((w, d, 0.44), (0, 0, 0.265), "gunmetal", bevel=0.016, uv=1.2)
-    box((w + 0.012, d + 0.012, 0.024), (0, 0, 0.490), "bore")
-    box((w + 0.016, d + 0.016, 0.165), (0, 0, 0.583), "gunmetal", bevel=0.024, uv=1.2, taper=(0.965, 0.94))
-    # Franja roja: sube por el frente, cruza la tapa y baja por atras.
+    rings([(w - 0.032, d - 0.032, 0.045, 0.006), (w, d, 0.061, 0.016), (w, d, 0.480, 0.016)], "gunmetal", first=True, uv=1.2)
+    # Junta de goma, apenas mas alta que el canto de acero.
+    rings([(w - 0.004, d - 0.004, 0.478, 0.016), (w + 0.012, d + 0.012, 0.479, 0.018), (w + 0.012, d + 0.012, 0.498, 0.018), (w + 0.008, d + 0.008, 0.500, 0.016), (w - 0.010, d - 0.010, 0.500, 0.014), (w - 0.012, d - 0.012, 0.495, 0.014)], "bore")
+    rings([(w - 0.012, d - 0.012, 0.496, 0.014), (w - 0.082, d - 0.082, 0.496, 0.042), (w - 0.090, d - 0.090, 0.490, 0.042), (w - 0.090, d - 0.090, 0.445, 0.042)], "worn", uv=2)
+    iw, id_ = w - 0.090, d - 0.090
+    # La ochava de las esquinas tapa el dorso de las cantoneras.
+    rings([(iw, id_, 0.445, 0.042), (iw, id_, 0.100, 0.042)], "gunmetal", last=True, uv=1.2)
+    pads(iw - 0.002, id_ - 0.002, 0.095, 0.428, 0.030)
+    # Piso acolchado y el soporte con cuna para lo largo.
+    box((iw - 0.05, id_ - 0.05, 0.050), (0, 0, 0.110), "foam", bevel=0.014, uv=6)
+    for x in (-0.27, 0.27):
+        prism([(-0.15, 0.13), (0.15, 0.13), (0.15, 0.185), (0.085, 0.185), (0.055, 0.155), (0.005, 0.155), (-0.025, 0.185), (-0.055, 0.185), (-0.075, 0.165), (-0.105, 0.165), (-0.125, 0.185), (-0.15, 0.185)], 0.050, "foam", (x, 0, 0), None, 0.006, 6)
     for s in (-1, 1):
         for x in (-0.285, 0.285):
-            box((0.120, 0.008, 0.405), (x, s * (d / 2 + 0.002), 0.265), "paint_red", bevel=0.002, uv=1.4)
-            box((0.120, 0.008, 0.120), (x, s * (d / 2 + 0.0045), 0.578), "paint_red", rot("X", s * 5.5), 0.002, uv=1.4)
-    for x in (-0.285, 0.285):
-        box((0.120, d - 0.075, 0.008), (x, 0, 0.6655), "paint_red", bevel=0.002, uv=1.4)
-    # Cantoneras.
+            box((0.120, 0.008, 0.390), (x, s * (d / 2 + 0.002), 0.262), "paint_red", uv=1.4)
     for sx in (-1, 1):
         for sy in (-1, 1):
             box((0.078, 0.078, 0.400), (sx * (w / 2 - 0.024), sy * (d / 2 - 0.024), 0.265), "worn", bevel=0.012, uv=2)
-            box((0.090, 0.090, 0.105), (sx * (w / 2 - 0.028), sy * (d / 2 - 0.030), 0.580), "worn", bevel=0.014, uv=2, taper=(0.86, 0.86))
             for z in (0.11, 0.42):
                 bolt((sx * (w / 2 - 0.030), sy * (d / 2 + 0.015), z), (0, sy, 0), 0.010, "gunmetal")
                 bolt((sx * (w / 2 + 0.015), sy * (d / 2 - 0.030), z), (sx, 0, 0), 0.010, "gunmetal")
@@ -518,6 +605,8 @@ def elite_crate():
     cyl((0, y + 0.010, 0.270), (0, y + 0.030, 0.270), 0.016, "worn", sides=12, bevel=0.003)
     for x in (-0.150, 0.150):
         latch(x, d / 2 + 0.010, 0.500)
+    for x in (-0.13, 0.13):
+        knuckles(x, VAULT_AXIS, 0.075, 0.0125, False, "worn")
     # Manijas de caño en las puntas.
     for s in (-1, 1):
         x = s * (w / 2)
@@ -526,33 +615,86 @@ def elite_crate():
             box((0.012, 0.045, 0.060), (x + s * 0.004, yy, 0.36), "worn", bevel=0.003)
 
 
-def elite_crate_far():
-    w, d = 1.03, 0.57
-    for x in (-0.40, 0.40):
-        box((0.11, d, 0.050), (x, 0, 0.025), "worn", uv=2)
-    box((w, d, 0.44), (0, 0, 0.265), "gunmetal", uv=1.2)
-    box((w + 0.016, d + 0.016, 0.165), (0, 0, 0.583), "gunmetal", uv=1.2, taper=(0.965, 0.94))
+def elite_crate_lid():
+    """Tapa maciza: canto de acero, dos costillas atornilladas, acolchado y los dientes donde entran las trabas."""
+    w, d = VAULT
+    seat = 0.5005
+    rings([(w - 0.090, d - 0.090, seat, 0.060), (w - 0.032, d - 0.032, seat, 0.012), (w + 0.016, d + 0.016, 0.522, 0.024), (w - 0.016, d - 0.018, 0.6415, 0.024), (w - 0.062, d - 0.064, 0.6655, 0.010)], "gunmetal", last=True, uv=1.2)
+    rings([(w - 0.110, d - 0.110, 0.622, 0.056), (w - 0.090, d - 0.090, 0.604, 0.060), (w - 0.090, d - 0.090, seat, 0.060)], "gunmetal", first=True, uv=1.2)
     for x in (-0.285, 0.285):
-        box((0.120, d + 0.022, 0.620), (x, 0, 0.360), "paint_red", uv=1.4)
+        box((0.075, d - 0.096, 0.040), (x, 0, 0.604), "worn", bevel=0.010, uv=2)
+        for y in (-0.19, 0.19):
+            bolt((x, y, 0.584), (0, 0, -1), 0.011, "gunmetal")
+    for x, wide in ((0, 0.485), (-0.392, 0.130), (0.392, 0.130)):
+        n = 3 if wide > 0.2 else 1
+        for i in range(n):
+            box((wide / n - 0.002, d - 0.110, 0.034), (x + wide * ((i + 0.5) / n - 0.5), 0, 0.606), "foam", bevel=0.014, uv=6)
+    for x in (-0.150, 0.150):
+        box((0.070, 0.020, 0.042), (x, d / 2 - 0.054, 0.530), "worn", bevel=0.004, uv=2)
+        cyl((x - 0.022, d / 2 - 0.066, 0.522), (x + 0.022, d / 2 - 0.066, 0.522), 0.008, "brass", sides=8)
+        catch(x, d / 2 + 0.010, 0.500)
+    # La franja roja sigue por la tapa.
+    for s in (-1, 1):
+        for x in (-0.285, 0.285):
+            box((0.120, 0.008, 0.106), (x, s * (d / 2 + 0.0040), 0.584), "paint_red", rot("X", s * 5.5), uv=1.4)
+    for x in (-0.285, 0.285):
+        box((0.120, d - 0.075, 0.008), (x, 0, 0.6655), "paint_red", uv=1.4)
     for sx in (-1, 1):
         for sy in (-1, 1):
-            box((0.085, 0.085, 0.55), (sx * (w / 2 - 0.026), sy * (d / 2 - 0.026), 0.34), "worn", uv=2)
+            box((0.090, 0.090, 0.105), (sx * (w / 2 - 0.028), sy * (d / 2 - 0.030), 0.580), "worn", bevel=0.014, uv=2, taper=(0.86, 0.86))
+    for x in (-0.13, 0.13):
+        knuckles(x, VAULT_AXIS, 0.075, 0.0125, True, "worn")
+
+
+def elite_crate_body_far():
+    w, d = VAULT
+    for x in (-0.40, 0.40):
+        box((0.11, d, 0.050), (x, 0, 0.025), "worn", uv=2)
+    rings([(w, d, 0.045), (w, d, 0.498)], "gunmetal", first=True, uv=1.2)
+    rings([(w, d, 0.498), (w - 0.09, d - 0.09, 0.498), (w - 0.09, d - 0.09, 0.430)], "worn", uv=2)
+    rings([(w - 0.09, d - 0.09, 0.430), (w - 0.15, d - 0.15, 0.430), (w - 0.15, d - 0.15, 0.130)], "foam", last=True, uv=6)
+    for s in (-1, 1):
+        for x in (-0.285, 0.285):
+            box((0.120, 0.010, 0.430), (x, s * (d / 2 + 0.003), 0.270), "paint_red", uv=1.4)
+        for y in (-1, 1):
+            box((0.085, 0.085, 0.42), (s * (w / 2 - 0.026), y * (d / 2 - 0.026), 0.255), "worn", uv=2)
     box((0.210, 0.05, 0.215), (0, d / 2, 0.270), "worn", uv=3)
     box((0.10, 0.03, 0.10), (0, d / 2 + 0.018, 0.270), "brass")
 
 
+def elite_crate_lid_far():
+    w, d = VAULT
+    rings([(w - 0.09, d - 0.09, 0.5005), (w + 0.010, d + 0.010, 0.5005), (w - 0.016, d - 0.018, 0.6415), (w - 0.062, d - 0.064, 0.6655)], "gunmetal", last=True, uv=1.2)
+    rings([(w - 0.09, d - 0.09, 0.600), (w - 0.09, d - 0.09, 0.5005)], "foam", first=True, uv=6)
+    for x in (-0.285, 0.285):
+        box((0.120, d - 0.070, 0.010), (x, 0, 0.6645), "paint_red", uv=1.4)
+        for s in (-1, 1):
+            box((0.120, 0.012, 0.115), (x, s * (d / 2 + 0.001), 0.580), "paint_red", rot("X", s * 5.5), uv=1.4)
+    for sx in (-1, 1):
+        for sy in (-1, 1):
+            box((0.090, 0.040, 0.105), (sx * (w / 2 - 0.028), sy * (d / 2 - 0.008), 0.580), "worn", uv=2, taper=(0.86, 0.86))
+
+
+# Eje de la bisagra (y, z) y triangulos de la tapa por nivel.
+LIDDED = {"military_crate": (CRATE_AXIS, (1180, 430, 90)), "elite_crate": (VAULT_AXIS, (1250, 450, 90))}
+
 kit.setup(SRC, OUT, NAME)
 reset()
 paints()
-base, _, last = NAME.rpartition("_")
-WITH_ARG = base in ("card_reader", "security_door") and last in COLORS or base == "pickup"
-make = (lambda suffix: globals()[base + suffix](last)) if WITH_ARG else (lambda suffix: globals()[NAME + suffix]())
-make("")
-obj = join_all()
-for v in obj.data.vertices:
-    v.co.z = max(0.0, v.co.z)
 limits = [int(n) for n in LIMITS.split(",")]
-levels(obj, limits[:2])
-kit.far(lambda: make("_far"), limits[2])
-print("TRIS", NAME, triangles(obj), [[round(c, 3) for c in p] for p in kit.bounds(obj)])
+if NAME in LIDDED:
+    axis, share = LIDDED[NAME]
+    body, lid = (kit.gather(globals()[f"{NAME}_{part}"]) for part in ("body", "lid"))
+    kit.lidded(body, lid, (0, *axis), limits, share, globals()[f"{NAME}_body_far"], globals()[f"{NAME}_lid_far"])
+else:
+    base, _, last = NAME.rpartition("_")
+    WITH_ARG = base in ("card_reader", "security_door") and last in COLORS or base == "pickup"
+    make = (lambda suffix: globals()[base + suffix](last)) if WITH_ARG else (lambda suffix: globals()[NAME + suffix]())
+    make("")
+    obj = join_all()
+    for v in obj.data.vertices:
+        v.co.z = max(0.0, v.co.z)
+    levels(obj, limits[:2])
+    kit.far(lambda: make("_far"), limits[2])
+    print("TRIS", NAME, triangles(obj), [[round(c, 3) for c in p] for p in kit.bounds(obj)])
 export(os.path.join(OUT, f"{NAME}.glb"), colors=False)

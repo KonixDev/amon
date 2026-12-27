@@ -66,6 +66,8 @@ pub struct Game {
     pub rooms: Rooms = Rooms {}
     /// El golpe propio en curso, el punto marcado y los avisos por descartar (`strike.blood`).
     pub strikes: Strikes = Strikes {}
+    /// Forzar, tapas y botín (`handling.blood`).
+    pub handling: Handling = Handling {}
     pub fire: amon.game.FireState = amon.game.FireState { slot: 0, item: 0, ready_at: 0.0 }
     pub remotes: Vec<Remote> = []
     pub beasts: Vec<Beast> = []
@@ -222,6 +224,8 @@ pub fn Game.welcome(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
     g.ui.worn = [0; 4]
     g.ui.water = .None
     g.strikes = Strikes {}
+    g.handling = Handling {}
+    g.ui.forcing = .None
     g.fuses.clear()
     g.rooms = Rooms {}
     g.ui.radiation = amon.ui.RadiationInfo {}
@@ -370,6 +374,7 @@ pub fn Game.act(mut g: Game, action: Action, now: f64) {
         .InteractEnd => {
             if g.lift is .Some(lift) && g.ui.target is .Some(target) && lift.id == target.id { g.interact(now) }
             g.drop_lift()
+            g.stop_prying(true, now)
         }
         .Escape => {}
     }
@@ -381,6 +386,9 @@ pub fn Game.rotate_piece(mut g: Game) { if g.held_piece().is_some() { g.turn = (
 pub fn Game.open_panel(mut g: Game, panel: amon.ui.Panel, now: f64) {
     if panel == .Map { g.controls.open_map() } else { g.controls.pause(true) }
     g.drop_lift()
+    g.stop_prying(true, now)
+    // Un clic guardado no sale con el panel abierto.
+    g.strikes.eager_until = -1.0
     g.ui.panel = panel
     g.ui.crafting = false
     g.ui.code = .None
@@ -412,6 +420,7 @@ pub fn Game.close_panel(mut g: Game, resume: bool) {
 }
 
 pub fn Game.close_stash(mut g: Game) {
+    g.forget_box()
     if g.stash.close(mut g.ui.stash) && g.conn.send(.CloseContainer) { g.stash.closed() }
 }
 
@@ -445,6 +454,15 @@ pub fn Game.reload(mut g: Game, now: f64) {
 
 /// Lo que se puede levantar o tiene cerradura espera a ver si se mantiene; lo demás se usa al apretar.
 pub fn Game.press_use(mut g: Game, now: f64) {
+    // Con la tapa todavía subiendo, la E se arrepiente.
+    if g.ui.stash.lifting_lid {
+        g.close_stash()
+        return
+    }
+    if g.ui.target is .Some(sealed) && sealed.tap == .Some(.Force) {
+        g.pry(sealed, now)
+        return
+    }
     if g.ui.target is .Some(target) && (target.pick_up || target.lock_menu) {
         g.lift = .Some(Lift { id: target.id, at: now, lock: target.lock_menu })
         g.ui.lifting = true
@@ -461,11 +479,18 @@ pub fn Game.drop_lift(mut g: Game) {
 /// Un toque de E: la pieza que se mira o, si no, la bolsa más cercana.
 pub fn Game.interact(mut g: Game, now: f64) {
     if g.ui.target is .Some(target) && target.tap is .Some(tap) {
-        if tap.action() is .Some(action) { g.use_piece(target.id, action, "") } else { g.go_to(.Inventory, true, now) }
+        if tap.action() is .Some(action) {
+            g.use_piece(target.id, action, "")
+            g.gesture(gesture_of(target.piece, tap))
+        } else { g.go_to(.Inventory, true, now) }
         return
     }
     if g.nearest_bag() is .Some(id) {
-        let _ = g.conn.send(.Interact { entity_id: id })
+        if g.conn.send(.Interact { entity_id: id }) {
+            g.gesture(.Lift)
+            for e in mut g.entities { e.lift_bag(id) }
+            g.sounds.play(Sound.BAG, .None, 1.0)
+        }
         return
     }
     if g.ui.can_invite && g.looked is .Some(id) {
@@ -476,6 +501,7 @@ pub fn Game.interact(mut g: Game, now: f64) {
     // Con la cantimplora en la mano y lugar adentro, se llena; si no, se toma con las manos.
     let held = amon.game.slot_at(g.ui.inventory, g.fire.slot)
     let fills = held.item == amon.protocol.ItemId.CANTEEN && held.extra < amon.game.CANTEEN_GULPS
+    g.gesture(.Lift)
     let _ = g.conn.send(.Drink { slot: if fills { g.fire.slot } else { amon.protocol.ANY_SLOT } })
 }
 
@@ -579,7 +605,7 @@ pub fn Game.place(mut g: Game, now: f64) {
     // puede aceptarlo, así que se manda y se lee su respuesta.
     if code == amon.protocol.ActionCode.OK || code == amon.protocol.ActionCode.NOT_AUTHORIZED {
         let r = preview.request
-        let _ = g.conn.send(.Build { piece: r.piece, target_id: r.target_id, socket: r.socket, pos: r.pos, yaw: r.yaw })
+        if g.conn.send(.Build { piece: r.piece, target_id: r.target_id, socket: r.socket, pos: r.pos, yaw: r.yaw }) { g.gesture(.Place) }
     } else {
         g.sounds.play(Sound.EMPTY, .None, 1.0)
         g.show_notice(code, amon.ui.code_text(code), now, 2000.0)
@@ -609,6 +635,7 @@ pub fn Game.use_held(mut g: Game, now: f64, clicked: bool) {
             return
         }
         if target.hp.to_u32() >= amon.game.piece_max_hp(target.piece, target.tier) {
+            g.strikes.eager_until = -1.0
             g.sounds.play(Sound.EMPTY, .None, 1.0)
             g.show_notice(amon.protocol.ActionCode.INVALID, amon.ui.HammerText.reason(.Full), now, 2000.0)
             return
@@ -872,6 +899,7 @@ pub fn Game.update_target(mut g: Game, eye: Aim, now: f64) {
     }
     g.ui.hammer_target = hammered
     if g.ui.panel == .Hammer && g.fire.item != amon.protocol.ItemId.HAMMER { g.close_panel(false) }
+    g.hold_prying(now)
     let .Some(lift) = g.lift else { return }
     let same = if target is .Some(t) { t.id == lift.id } else { false }
     if !g.controls.interacting || !same {
@@ -885,6 +913,7 @@ pub fn Game.update_target(mut g: Game, eye: Aim, now: f64) {
         }
     } else if !lift.lock && now - lift.at >= amon.ui.PICK_UP_MS {
         g.use_piece(lift.id, amon.protocol.UseAction.PICK_UP, "")
+        g.gesture(.Lift)
         g.drop_lift()
     }
 }
@@ -955,6 +984,7 @@ pub fn Game.frame(mut g: Game, time: f64, now: f64) -> f64 {
     }
     g.step_blow(now)
     g.show_spot(now)
+    g.step_handling(now)
     let alpha = g.accumulator / STEP
     g.draw_remotes(now, dt)
     g.draw_beasts(now)

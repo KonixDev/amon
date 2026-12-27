@@ -34,7 +34,7 @@ export interface PackOptions {
   cutout?: readonly string[]
   /** Materiales que se mezclan con lo de atrás por su alfa, a doble cara: tejidos que de lejos tienen que esfumarse, no cortarse. */
   blended?: readonly string[]
-  /** `LOD1` y `LOD2` con escala 0, como las piezas: quien dibuja la escena entera ve solo `LOD0`. */
+  /** `LOD1` y `LOD2` (y `LID1` y `LID2`) con escala 0, como las piezas: quien dibuja la escena entera ve solo `LOD0`. */
   hideFar?: boolean
   /** Materiales que usan los mapas de otro: partes de una misma piel, que el juego muestra o esconde por separado. */
   sameAs?: Readonly<Record<string, string>>
@@ -143,7 +143,7 @@ export async function packModel(raw: string, target: string, options: PackOption
   if (options.resample) await doc.transform(resample({ tolerance: 2e-3 }))
   await doc.transform(dedup({ keepUniqueNames: options.keepNames ?? false }), prune({ keepAttributes: true, keepLeaves: true }), weld())
   await io.write(raw.replace(/\.glb$/, '.view.glb'), doc)
-  if (options.hideFar) for (const node of doc.getRoot().listNodes()) if (/^LOD[12]$/.test(node.getName())) node.setScale([0, 0, 0])
+  if (options.hideFar) for (const node of doc.getRoot().listNodes()) if (/^(LOD|LID)[12]$/.test(node.getName())) node.setScale([0, 0, 0])
   // Las posiciones quedan en metros y en coma flotante: así la geometría se puede instanciar sin la matriz del nodo.
   await doc.transform(
     reorder({ encoder: MeshoptEncoder, target: 'size' }),

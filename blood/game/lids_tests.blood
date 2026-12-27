@@ -1,0 +1,78 @@
+/// Tapas, cajas que se fuerzan y tomar todo.
+namespace amon.game
+
+const LD_CRATES: [u8; 3] = [amon.protocol.PieceKind.SCRAP_CRATE, amon.protocol.PieceKind.MILITARY_CRATE, amon.protocol.PieceKind.ELITE_CRATE]
+const LD_BOXES: [u8; 2] = [amon.protocol.PieceKind.SMALL_BOX, amon.protocol.PieceKind.LARGE_BOX]
+
+priv fn ld_in(list: [u8], piece: u8) -> bool {
+    for v in list { if v == piece { return true } }
+    false
+}
+
+test "tienen tapa los cofres y las cajas del mundo; solo se fuerzan las del mundo, y más cuanto mejores" {
+    let times: Vec<f64> = []
+    for piece in LD_CRATES { times.push(force_ms(piece)) }
+    assert times == [600.0, 1200.0, 2000.0]
+    for v in 0u32..256 {
+        let piece = v.to_u8()
+        let lidded = ld_in(LD_CRATES, piece) || ld_in(LD_BOXES, piece)
+        assert (v, has_lid(piece)) == (v, lidded) && can_take_all(piece) == lidded && (lid_ms(piece) > 0.0) == lidded
+        assert (force_ms(piece) > 0.0) == ld_in(LD_CRATES, piece)
+        // Los demás bits de estado no la destraban.
+        for state in 0u8..32 { assert is_sealed(piece, state) == (ld_in(LD_CRATES, piece) && (state & amon.protocol.PieceState.FORCED) == 0) }
+    }
+}
+
+test "tomar todo: vacía la caja, completa pilas y conserva las balas cargadas" {
+    let own = bag_of([of(amon.protocol.ItemId.SCRAP, 10)])
+    let crate = box_of(amon.protocol.PieceKind.ELITE_CRATE, [of(amon.protocol.ItemId.SCRAP, 40), of(amon.protocol.ItemId.MEDKIT, 1)])
+    crate[7] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.SMG, count: 1, extra: 17 }
+    let taken = take_all(mut own, mut crate, amon.protocol.PieceKind.ELITE_CRATE)
+    assert taken.moved && !taken.left && is_empty(crate)
+    assert count_item(own, amon.protocol.ItemId.SCRAP) == 50 && count_item(own, amon.protocol.ItemId.MEDKIT) == 1
+    let loaded = false
+    for s in own { if s.item == amon.protocol.ItemId.SMG && s.extra == 17 { loaded = true } }
+    assert loaded
+    // Vacía no hay nada que mover, y tampoco quedó nada.
+    let again = take_all(mut own, mut crate, amon.protocol.PieceKind.ELITE_CRATE)
+    assert !again.moved && !again.left
+}
+
+test "tomar todo sin lugar: entra lo que completa una pila y lo demás queda" {
+    let rock = amon.protocol.InventorySlot { item: amon.protocol.ItemId.ROCK, count: 1 }
+    let own: Vec<amon.protocol.InventorySlot> = Vec.filled(30, rock)
+    let max = item_def(amon.protocol.ItemId.SCRAP).max_stack
+    own[4] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.SCRAP, count: (max - 5).to_u16() }
+    let box = box_of(amon.protocol.PieceKind.SMALL_BOX, [of(amon.protocol.ItemId.CLOTH, 3), of(amon.protocol.ItemId.SCRAP, 12)])
+    let some = take_all(mut own, mut box, amon.protocol.PieceKind.SMALL_BOX)
+    assert some.moved && some.left
+    assert own[4].count.to_u32() == max && count_item(box, amon.protocol.ItemId.SCRAP) == 7 && count_item(box, amon.protocol.ItemId.CLOTH) == 3
+    let (before, kept) = (own.clone(), box.clone())
+    let none = take_all(mut own, mut box, amon.protocol.PieceKind.SMALL_BOX)
+    assert !none.moved && none.left && own == before && box == kept
+}
+
+test "tomar todo miles de veces al azar: nada aparece ni se pierde" {
+    let random = Random { state: 77 }
+    for _ in 0u32..3000 {
+        let piece = LD_CRATES[(random.next() * 3.0).to_u64() % 3]
+        let crate = fill_room_crate(piece, mut random)
+        let own = create_inventory(30)
+        // Casillas ocupadas: de ninguna a todas.
+        let used = (random.next() * 31.0).to_u64()
+        for i in 0..std.num.min(used, 30) { own[i] = amon.protocol.InventorySlot { item: if i % 3 == 0 { amon.protocol.ItemId.SCRAP } else { amon.protocol.ItemId.ROCK }, count: 1 } }
+        let before: Vec<u32> = []
+        for v in 0u8..80 { before.push(count_item(own, v) + count_item(crate, v)) }
+        let full = !is_empty(crate)
+        let taken = take_all(mut own, mut crate, piece)
+        for v in 1u8..80 { assert count_item(own, v) + count_item(crate, v) == before[v] }
+        assert taken.left == !is_empty(crate) && (taken.moved || taken.left) == full
+    }
+}
+
+test "lo que vale: la roja, las armas largas y la carga explosiva son lo que se vino a buscar" {
+    for item in [amon.protocol.ItemId.RED_CARD, amon.protocol.ItemId.ASSAULT_RIFLE, amon.protocol.ItemId.BOLT_RIFLE, amon.protocol.ItemId.SMG, amon.protocol.ItemId.EXPLOSIVE_CHARGE] { assert worth_of(item) == 2 }
+    for item in [amon.protocol.ItemId.GREEN_CARD, amon.protocol.ItemId.BLUE_CARD, amon.protocol.ItemId.FUSE, amon.protocol.ItemId.MEDKIT, amon.protocol.ItemId.SHOTGUN, amon.protocol.ItemId.CROSSBOW, amon.protocol.ItemId.METAL_PICKAXE] { assert worth_of(item) == 1 }
+    for item in [amon.protocol.ItemId.NONE, amon.protocol.ItemId.SCRAP, amon.protocol.ItemId.WOOD, amon.protocol.ItemId.CLOTH, amon.protocol.ItemId.BANDAGE, amon.protocol.ItemId.AMMO_9MM, amon.protocol.ItemId.CAN] { assert worth_of(item) == 0 }
+    for v in 0u32..256 { assert worth_of(v.to_u8()) <= 2 }
+}
