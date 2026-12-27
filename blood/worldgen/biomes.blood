@@ -1,0 +1,229 @@
+/// Los cuatro biomas: manchas grandes que salen de la semilla, de un clima de ruido, altura y norte frío.
+///
+/// Las partes de cada uno se cortan sobre la tierra de cada mundo (como el nivel del mar en `build_field`), así que ninguna
+/// semilla se queda sin alguno. Los bordes se funden en unos 150 m, siempre igual de anchos.
+namespace amon.worldgen
+
+/// El orden de los pesos en `Globals.biome` y en `biome_at`: no se reordena.
+pub struct Biome {}
+pub const Biome.TEMPERATE: u8 = 0
+pub const Biome.ARID: u8 = 1
+pub const Biome.TUNDRA: u8 = 2
+pub const Biome.SNOW: u8 = 3
+pub const Biome.COUNT: u64 = 4
+
+/// Parte de la tierra que toca a cada bioma: desde, y cuánto más puede sumar la semilla. El templado se queda con el resto.
+priv const SNOW_SHARE: [f64; 2] = [0.21, 0.07]
+priv const TUNDRA_SHARE: [f64; 2] = [0.19, 0.06]
+priv const ARID_SHARE: [f64; 2] = [0.20, 0.07]
+/// Medio lado, en celdas, de la ventana que borra las manchas chicas y de la que funde los bordes.
+priv const TIDY_REACH: u64 = 6
+priv const BLEND_REACH: u64 = 3
+
+/// Metros de una mancha: en un mundo grande son más grandes, pero no en proporción.
+priv fn patch_size(size: u32) -> f64 { if size == 2048 { 800.0 } else if size == 4096 { 1300.0 } else { 1900.0 } }
+
+/// Celdas de playa, templadas o de tundra, que tiene que tener la isla principal: son los lugares donde se aparece.
+priv const MILD_SHORE: u64 = 40
+priv const CLIMATES: u32 = 12
+
+/// Llena `g.biome`. Va después de los ríos: usa la altura gruesa ya terminada. Si la isla principal queda casi sin playas donde
+/// aparecer (pasa en una de cada cien de 2 km), prueba con otro clima y se queda con el que más tenga.
+priv fn build_biomes(mut g: Globals, islands: Islands, params: WorldParams) {
+    let beaches = beach_cells(g, islands)
+    let best: u32 = 0
+    let most: u64 = 0
+    for turn in 0..CLIMATES {
+        spread_biomes(mut g, params, turn)
+        let mild: u64 = 0
+        for i in beaches { if g.biome[i * 4 + Biome.TEMPERATE.to_u64()].to_u32() + g.biome[i * 4 + Biome.TUNDRA.to_u64()].to_u32() > 235 { mild += 1 } }
+        if mild >= MILD_SHORE || mild == beaches.len() { return }
+        if mild > most {
+            most = mild
+            best = turn
+        }
+    }
+    spread_biomes(mut g, params, best)
+}
+
+/// Orillas bajas y suaves de la isla principal, en la grilla gruesa.
+priv fn beach_cells(g: Globals, islands: Islands) -> Vec<u64> {
+    let n = g.n.to_u64()
+    let half = (n - 1).to_f64() * CELL * 0.5
+    let out: Vec<u64> = []
+    for i in 0..g.coast.len() {
+        if islands.label[i] != islands.largest || g.coast[i] < 14.0 || g.coast[i] > 48.0 { continue }
+        let x = (i % n).to_f64() * CELL - half
+        let z = (i / n).to_f64() * CELL - half
+        let h = natural_height(g, x, z)
+        if h < 0.7 || h > 5.0 { continue }
+        let steep: f64 = 0.0
+        for k in 0u64..4 { steep = steep.max((natural_height(g, x + DIR_X[k * 4] * 4.0, z + DIR_Z[k * 4] * 4.0) - h).abs()) }
+        if steep < 1.6 { out.push(i) }
+    }
+    out
+}
+
+/// Un intento. `turn` corre el ruido: 0 es el clima de la semilla.
+priv fn spread_biomes(mut g: Globals, params: WorldParams, turn: u32) {
+    let shift = turn.to_f64() * 17.37
+    let n = g.n.to_u64()
+    let half = (n - 1).to_f64() * CELL * 0.5
+    let f = 1.0 / patch_size(params.size)
+    // El frío viene del norte, corrido hasta unos 45° según la semilla.
+    let toward = (10 + (hash32(params.seed, 91, 0) % 5).to_u64()) & 15
+    let cold: Vec<f32> = Vec.with_capacity(n * n)
+    let dry: Vec<f32> = Vec.with_capacity(n * n)
+    for iz in 0..n {
+        let z = iz.to_f64() * CELL - half
+        for ix in 0..n {
+            let x = ix.to_f64() * CELL - half
+            let north = (x * DIR_X[toward] + z * DIR_Z[toward]) / half
+            let high = clamp((g.height[iz * n + ix].to_f64() - 25.0) / 200.0, 0.0, 1.0)
+            cold.push((fbm(g.perm, x * f + 13.1 + shift, z * f - 7.7, 3, 90.0) + north * 0.62 + high * 0.34).to_f32())
+            dry.push((fbm(g.perm, x * f - 31.9 - shift, z * f + 21.3, 3, 95.0) - north * 0.3 - high * 0.2).to_f32())
+        }
+    }
+    let land: u64 = 0
+    for d in g.coast { if d > 0.0 { land += 1 } }
+    let share = [
+        pick_share(params.seed, 92, SNOW_SHARE), pick_share(params.seed, 93, TUNDRA_SHARE), pick_share(params.seed, 94, ARID_SHARE),
+    ]
+    let kind: Vec<u8> = Vec.filled(n * n, Biome.TEMPERATE)
+    let all = land.to_f64()
+    let snow_from = cut_at(cold, g.coast, kind, all * share[0])
+    let tundra_from = cut_at(cold, g.coast, kind, all * (share[0] + share[1]))
+    for i in 0..n * n { kind[i] = if cold[i].to_f64() >= snow_from { Biome.SNOW } else if cold[i].to_f64() >= tundra_from { Biome.TUNDRA } else { Biome.TEMPERATE } }
+    let arid_from = cut_at(dry, g.coast, kind, all * share[2])
+    for i in 0..n * n { if kind[i] == Biome.TEMPERATE && dry[i].to_f64() >= arid_from { kind[i] = Biome.ARID } }
+
+    // Primero gana el que más hay alrededor: sin islotes ni flecos. Después se funden los bordes.
+    let tidy = spread_kinds(kind, n, TIDY_REACH)
+    for i in 0..n * n {
+        let top: u64 = 0
+        for k in 1..Biome.COUNT { if tidy[i * 4 + k] > tidy[i * 4 + top] { top = k } }
+        kind[i] = top.to_u8()
+    }
+    let soft = spread_kinds(kind, n, BLEND_REACH)
+    let side = BLEND_REACH * 2 + 1
+    let full = (side * side * side * side).to_u32()
+    g.biome = Vec.filled(n * n * 4, 0)
+    for i in 0..n * n {
+        let left: u32 = 255
+        let top: u64 = 0
+        for k in 0..Biome.COUNT {
+            let v = soft[i * 4 + k]
+            if v > soft[i * 4 + top] { top = k }
+            let w = v * 255 / full
+            left -= w
+            g.biome[i * 4 + k] = w.to_u8()
+        }
+        g.biome[i * 4 + top] = (g.biome[i * 4 + top].to_u32() + left).to_u8()
+    }
+}
+
+priv fn pick_share(seed: u32, salt: u32, share: [f64; 2]) -> f64 { share[0] + (hash32(seed, salt, 0).to_f64() / TWO_32) * share[1] }
+
+/// Desde qué valor hay `wanted` celdas de tierra templada, de mayor a menor.
+priv fn cut_at(field: [f32], coast: [f32], kind: [u8], wanted: f64) -> f64 {
+    let bins: u64 = 4096
+    let histogram: Vec<u32> = Vec.filled(bins, 0)
+    // Los dos campos quedan siempre entre -4 y 4.
+    let k = (bins - 1).to_f64() / 8.0
+    for i in 0..field.len() {
+        if coast[i] <= 0.0 || kind[i] != Biome.TEMPERATE { continue }
+        histogram[(clamp(field[i].to_f64() + 4.0, 0.0, 8.0) * k).floor().to_u64()] += 1
+    }
+    let need = wanted.floor().to_i64()
+    let bin = bins - 1
+    while bin > 0 && need > 0 {
+        need -= histogram[bin].to_i64()
+        bin -= 1
+    }
+    (bin + 1).to_f64() / k - 4.0
+}
+
+/// Cuánto hay de cada bioma alrededor de cada celda: dos ventanas cuadradas, una después de la otra. En enteros, así el
+/// orden de las sumas no cambia nada. Cada celda suma (2 · reach + 1)^4.
+priv fn spread_kinds(kind: [u8], n: u64, reach: u64) -> Vec<u32> {
+    let a: Vec<u32> = Vec.filled(n * n * 4, 0)
+    for i in 0..n * n { a[i * 4 + kind[i].to_u64()] = 1 }
+    let b: Vec<u32> = Vec.filled(n * n * 4, 0)
+    for _ in 0u64..2 {
+        slide(a, mut b, n, reach, 1, n)
+        slide(b, mut a, n, reach, n, 1)
+    }
+    a
+}
+
+/// Suma corrida a lo largo de una dirección: `step` entre celdas de una línea y `line` entre líneas. En el borde se repite la última.
+priv fn slide(from: [u32], mut to: [u32], n: u64, reach: u64, step: u64, line: u64) {
+    for l in 0..n {
+        for k in 0u64..4 {
+            let base = l * line * 4 + k
+            let sum = from[base] * (reach + 1).to_u32()
+            for i in 1..=reach { sum += from[base + i * step * 4] }
+            for i in 0..n {
+                to[base + i * step * 4] = sum
+                let enter = std.num.min(i + reach + 1, n - 1)
+                let leave = if i > reach { i - reach } else { 0 }
+                sum += from[base + enter * step * 4]
+                sum -= from[base + leave * step * 4]
+            }
+        }
+    }
+}
+
+/// Cuánto hay de cada bioma en un punto, en el orden de `Biome`. Suman 1.
+pub fn biome_at(w: World, x: f64, z: f64) -> [f64; 4] { sample_biome(w.globals, x, z) }
+
+/// El que más pesa. En empate, el de número menor.
+pub fn main_biome(weights: [f64; 4]) -> u8 {
+    let top: u64 = 0
+    for k in 1..Biome.COUNT { if weights[k] > weights[top] { top = k } }
+    top.to_u8()
+}
+
+priv fn sample_biome(g: Globals, x: f64, z: f64) -> [f64; 4] { read_biome(g.biome, g.n.to_u64(), x, z) }
+
+/// Lo mismo para quien solo tiene la grilla (`Globals.biome`) y el lado del mundo en metros. Vacía = todo templado.
+pub fn biome_in(grid: [u8], size: f64, x: f64, z: f64) -> [f64; 4] {
+    let n = (size / CELL).floor().to_u64() + 1
+    if grid.len() != n * n * 4 { return [1.0, 0.0, 0.0, 0.0] }
+    read_biome(grid, n, x, z)
+}
+
+priv fn read_biome(grid: [u8], n: u64, x: f64, z: f64) -> [f64; 4] {
+    let last = (n - 1).to_f64()
+    let half = last * CELL * 0.5
+    let gx = clamp((x + half) / CELL, 0.0, last)
+    let gz = clamp((z + half) / CELL, 0.0, last)
+    let cx = gx.floor().min(last - 1.0)
+    let cz = gz.floor().min(last - 1.0)
+    let fx = gx - cx
+    let fz = gz - cz
+    let i = (cz.to_u64() * n + cx.to_u64()) * 4
+    let j = i + n * 4
+    let out: [f64; 4] = [0.0; 4]
+    for k in 0u64..4 {
+        let v0 = grid[i + k].to_f64()
+        let v1 = grid[j + k].to_f64()
+        let a = v0 + (grid[i + 4 + k].to_f64() - v0) * fx
+        let b = v1 + (grid[j + 4 + k].to_f64() - v1) * fx
+        out[k] = (a + (b - a) * fz) / 255.0
+    }
+    out
+}
+
+/// El bioma de un nodo de la grilla gruesa.
+priv fn node_biome(g: Globals, i: u64) -> u64 {
+    let top: u64 = 0
+    for k in 1..Biome.COUNT { if g.biome[i * 4 + k] > g.biome[i * 4 + top] { top = k } }
+    top
+}
+
+/// Un número por bioma, mezclado según los pesos.
+@inline
+priv fn blend(weights: [f64; 4], values: [f64; 4]) -> f64 {
+    weights[0] * values[0] + weights[1] * values[1] + weights[2] * values[2] + weights[3] * values[3]
+}

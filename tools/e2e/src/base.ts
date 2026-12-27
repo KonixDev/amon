@@ -6,7 +6,7 @@
  */
 import { createInventory } from '@amon/shared/game'
 import { ActionCode, Button, ClaimState, ItemId, PieceKind, PieceState, Tier } from '@amon/shared/protocol'
-import { createWorld, heightAt, sitesOf } from '@amon/shared/worldgen'
+import { createWorld, heightAt, sitesOf } from '../../mundo.ts'
 import {
   TestServer, check, countOf, eventually, look, lookAt, openChrome, press, scenario, select, shot, stateOf, submitEntry, use, waitForGame, walkTo,
 } from './lib.ts'
@@ -249,12 +249,15 @@ await scenario('base', [server], async () => {
       if (onEntry) await submitEntry(checker, 'Ana')
       await waitForGame(checker, 'AnaSitio')
     }
-    // Acercarse no hace falta si ya estamos en el sitio; movemos si está > 2.5 m
-    const distCrate = Math.hypot(crate.pos.x - found.x, crate.pos.z - found.z)
-    if (distCrate > 2.4) {
-      await moveChecker({ x: crate.pos.x + 1.3, y: crate.pos.y + 0.3, z: crate.pos.z })
+    // La caja está contra una pared o un mueble del edificio, según cómo quedó girado el sitio: se prueba de cada lado.
+    for (let side = 0; side < 4; side++) {
+      const turn = crate.yaw + side * Math.PI / 2
+      await moveChecker({ x: crate.pos.x - Math.sin(turn) * 1.3, y: crate.pos.y + 0.3, z: crate.pos.z - Math.cos(turn) * 1.3 })
+      await checker.evaluate((id) => { (window as unknown as Amon).__amon.test.open(id) }, crate.id)
+      const opened = async (): Promise<boolean> => (await stateOf(checker)).container?.pieceId === crate.id
+      for (let wait = 0; wait < 15 && !await opened(); wait++) await Bun.sleep(100)
+      if (await opened()) break
     }
-    await checker.evaluate((id) => { (window as unknown as Amon).__amon.test.open(id) }, crate.id)
     const crateOpen = await eventually('abre caja de chatarra real', () => stateOf(checker), (s) => s.container?.pieceId === crate.id, 4000)
     const scrapIdx = crateOpen.container?.slots.findIndex((sl) => sl.item === ItemId.Scrap) ?? -1
     if (scrapIdx >= 0) {

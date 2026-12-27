@@ -7,9 +7,12 @@ import { createStarterInventory, takeItem } from '@amon/shared/game'
 import type { Inventory } from '@amon/shared/game'
 import { ItemId } from '@amon/shared/protocol'
 import { identityOf } from '../../../server/src/game/identity.ts'
-import { Store } from '../../../server/src/store.ts'
+import { WORLDGEN_VERSION } from '../../mundo.ts'
+import { SavedGame } from '../../partida.ts'
 
 const ROOT = join(import.meta.dir, '../../..')
+/** `AMON_SERVIDOR=<binario>` prueba otro servidor. */
+const SERVER = process.env['AMON_SERVIDOR'] ? [process.env['AMON_SERVIDOR']] : [process.execPath, 'server/src/main.ts']
 
 export interface Place { x: number; y: number; z: number; yaw: number }
 
@@ -34,7 +37,7 @@ function kit(): Inventory {
 /** Deja escrita una partida guardada con un jugador en cada lugar, con ese equipo, y la abre. */
 export async function startServer(seed: number, size: WorldSize, places: readonly Place[]): Promise<TestServer> {
   const dir = await mkdtemp(join(tmpdir(), 'amon-bots-'))
-  const store = new Store(dir, { seed, size })
+  const store = new SavedGame(dir, { seed, size }, WORLDGEN_VERSION)
   store.save({
     world: { nextId: places.length + 1, worldMs: 0, dayTime: 0.5 },
     players: places.map((place, i) => ({
@@ -47,7 +50,7 @@ export async function startServer(seed: number, size: WorldSize, places: readonl
 
   const log = Bun.file(join(dir, 'server.log'))
   const child = Bun.spawn(
-    [process.execPath, 'server/src/main.ts', '--port', '0', '--seed', String(seed), '--size', String(size), '--data', dir],
+    [...SERVER, '--port', '0', '--seed', String(seed), '--size', String(size), '--data', dir],
     { cwd: ROOT, env: { ...process.env, AMON_NO_CLIENT: '1', AMON_KIT: 'prueba' }, stdin: 'ignore', stdout: log, stderr: log },
   )
   const stop = async (): Promise<void> => {

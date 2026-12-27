@@ -1,6 +1,6 @@
 /**
- * Compila los bots de Blood y los corre contra un servidor de verdad:
- *   bun blood/bots/pruebas/correr.ts [--servidor <binario>]     sin `--servidor`, contra el de TypeScript
+ * Compila los bots de Blood y los corre contra un servidor Blood de verdad:
+ *   bun blood/bots/pruebas/correr.ts [--servidor <binario>]     sin `--servidor`, compila el servidor
  *   … --comparar [segundos]     bots de TypeScript y de Blood, uno después del otro, contra el mismo servidor
  * `AMON_BOTS` y `AMON_BOTS_CASO`: binarios ya hechos. `AISLADO=bots` compila en una copia aparte.
  */
@@ -9,9 +9,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ActionCode, ActionKind, PlayerFlag, RejectCode, decodeClient, encodeServer } from '../../../shared/src/protocol/index.ts'
 import type { ServerMessage } from '../../../shared/src/protocol/index.ts'
-import { createWorld, findSpawn, heightAt } from '../../../shared/src/worldgen/index.ts'
 import type { Report } from '../../../tools/bots/src/run.ts'
-import { startServer } from '../../../tools/bots/test/server.ts'
+import { PROTOCOL_VERSION, WORLDGEN_VERSION, createWorld, findSpawn, heightAt } from '../../mundo/index.ts'
 import type { Place } from '../../../tools/bots/test/server.ts'
 
 const ROOT = join(import.meta.dir, '../../..')
@@ -35,7 +34,10 @@ const option = (name: string): string | undefined => {
   const at = process.argv.indexOf(name)
   return at < 0 ? undefined : process.argv[at + 1] ?? ''
 }
-const SERVER = option('--servidor')
+const SERVER = option('--servidor') ?? build('amon.server.main', 'servidor')
+// Así saben contra qué servidor corren los que sirven para los dos: `tools/mundo.ts`.
+process.env['AMON_SERVIDOR'] = SERVER
+const { startServer } = await import('../../../tools/bots/test/server.ts')
 const compare = option('--comparar')
 
 interface Running { url: string; pid: number; stop(): Promise<void> }
@@ -44,9 +46,8 @@ async function openServer(): Promise<Running> {
   const dir = mkdtempSync(join(tmp, 'partida-'))
   const file = join(dir, 'server.log')
   const log = openSync(file, 'w')
-  const command = SERVER === undefined ? [process.execPath, 'server/src/main.ts'] : [SERVER]
   // La entrada queda abierta: con la consola cerrada el servidor podría darse por terminado.
-  const child = Bun.spawn([...command, '--port', '0', '--data', dir, '--kit', 'prueba', '--seed', '7', '--size', '4096'], {
+  const child = Bun.spawn([SERVER, '--port', '0', '--data', dir, '--kit', 'prueba', '--seed', '7', '--size', '4096'], {
     cwd: ROOT, env: { ...process.env, AMON_NO_CLIENT: '1' }, stdin: 'pipe', stdout: log, stderr: log,
   })
   closeSync(log)
@@ -140,7 +141,7 @@ async function cases(): Promise<void> {
         const message = typeof data === 'string' ? null : decodeClient(data)
         if (message?.type === 'Hello') {
           send(ws, {
-            type: 'Welcome', protocol: 1, worldgen: 1, playerId: 1, seed: 7, size: 2048, time: 0, dayTime: 0.5,
+            type: 'Welcome', protocol: PROTOCOL_VERSION, worldgen: WORLDGEN_VERSION, playerId: 1, seed: 7, size: 2048, time: 0, dayTime: 0.5,
             dayLengthSec: 60, serverName: 'falso', pos, yaw,
           })
         }

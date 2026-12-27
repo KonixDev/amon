@@ -1,0 +1,123 @@
+/// Lo que `index.ts` le pregunta al mundo. Un mundo es el número de su caja. Los números sueltos vuelven como `f64`; todo
+/// lo demás, como bytes little-endian por `Out`, en el orden en que lo lee `index.ts`.
+namespace amon.mundo
+
+pub shareable extern service Out {
+    /// JS los copia en el momento.
+    fn bytes(data: [u8]) = "mundo_bytes";
+}
+
+pub fn main() {}
+
+priv fn put_f64(mut out: std.bytes.Bytes, v: f64) { out.push_u64_le(v.to_bits()) }
+
+/// Cantidad y valores.
+priv fn put_f32s(mut out: std.bytes.Bytes, values: [f32]) {
+    out.reserve(values.len() * 4 + 4)
+    out.push_u32_le(values.len().to_u32())
+    for v in values { out.push_u32_le(v.to_bits()) }
+}
+
+priv fn put_u8s(mut out: std.bytes.Bytes, values: [u8]) {
+    out.push_u32_le(values.len().to_u32())
+    out.push_bytes(values)
+}
+
+@export("amon_mundo_worldgen_version")
+pub fn worldgen_version() -> u32 { amon.config.WORLDGEN_VERSION.to_u32() }
+
+@export("amon_mundo_protocol_version")
+pub fn protocol_version() -> u32 { amon.config.PROTOCOL_VERSION.to_u32() }
+
+@export("amon_mundo_prop_kinds")
+pub fn prop_kinds() -> u32 { amon.worldgen.PropKind.COUNT.to_u32() }
+
+@export("amon_mundo_new")
+pub fn new(seed: u32, size: u32) -> u64 {
+    std.hot.box_new(amon.worldgen.create_world(amon.worldgen.WorldParams { seed, size }))
+}
+
+@export("amon_mundo_globals")
+pub fn globals(world: u64) needs { Out } {
+    let out = std.bytes.Bytes.new()
+    std.hot.with_box(world) { w: amon.worldgen.World => amon.worldgen.globals_to_bytes(w, mut out) }
+    Out.bytes(out)
+}
+
+@export("amon_mundo_height")
+pub fn height(world: u64, x: f64, z: f64) -> f64 {
+    std.hot.with_box(world) { w: amon.worldgen.World => amon.worldgen.height_at(w, x, z) }
+}
+
+/// NaN = seco.
+@export("amon_mundo_water")
+pub fn water(world: u64, x: f64, z: f64) -> f64 {
+    std.hot.with_box(world) { w: amon.worldgen.World => amon.worldgen.water_level_at(w, x, z) ?? std.f64.NAN }
+}
+
+@export("amon_mundo_forest")
+pub fn forest(world: u64, x: f64, z: f64, h: f64) -> f64 {
+    std.hot.with_box(world) { w: amon.worldgen.World => amon.worldgen.forest_at(w, x, z, h) }
+}
+
+@export("amon_mundo_biome")
+pub fn biome(world: u64, x: f64, z: f64) needs { Out } {
+    let weights = std.hot.with_box(world) { w: amon.worldgen.World => amon.worldgen.biome_at(w, x, z) }
+    let out = std.bytes.Bytes.new()
+    for v in weights { put_f64(mut out, v) }
+    Out.bytes(out)
+}
+
+/// Por sitio: tipo, x, y, z, radio. `reserved` = los que todavía no tienen edificio.
+@export("amon_mundo_sites")
+pub fn sites(world: u64, reserved: bool) needs { Out } {
+    let found = std.hot.with_box(world) { w: amon.worldgen.World => if reserved { amon.worldgen.reserved_sites_of(w) } else { amon.worldgen.sites_of(w) } }
+    let out = std.bytes.Bytes.new()
+    for s in found { for v in [s.kind.to_f64(), s.x, s.y, s.z, s.radius] { put_f64(mut out, v) } }
+    Out.bytes(out)
+}
+
+@export("amon_mundo_spawn")
+pub fn spawn(world: u64, n: u32) needs { Out } {
+    let s = std.hot.with_box(world) { w: amon.worldgen.World => amon.worldgen.find_spawn(w, n) }
+    let out = std.bytes.Bytes.new()
+    for v in [s.x, s.y, s.z, s.yaw] { put_f64(mut out, v) }
+    Out.bytes(out)
+}
+
+@export("amon_mundo_sector")
+pub fn sector(world: u64, sx: u32, sz: u32) needs { Out } {
+    let s = std.hot.with_box(world) { w: amon.worldgen.World => amon.worldgen.generate_sector(w, sx, sz) }
+    let out = std.bytes.Bytes.new()
+    put_f32s(mut out, s.heights)
+    put_u8s(mut out, s.materials)
+    put_u8s(mut out, s.props.kind)
+    put_f32s(mut out, s.props.x)
+    put_f32s(mut out, s.props.y)
+    put_f32s(mut out, s.props.z)
+    put_f32s(mut out, s.props.yaw)
+    put_f32s(mut out, s.props.scale)
+    Out.bytes(out)
+}
+
+@export("amon_mundo_tile")
+pub fn tile(world: u64, x0: f64, z0: f64, step: f64) needs { Out } {
+    let t = std.hot.with_box(world) { w: amon.worldgen.World => amon.worldgen.generate_tile(w, x0, z0, step) }
+    let out = std.bytes.Bytes.new()
+    put_f32s(mut out, t.heights)
+    put_u8s(mut out, t.materials)
+    Out.bytes(out)
+}
+
+@export("amon_mundo_ground")
+pub fn ground(heights: [f32], lx: f64, lz: f64) -> f64 { amon.worldgen.ground_from_heights(heights, lx, lz) }
+
+@export("amon_mundo_hash")
+pub fn hash(sx: u32, sz: u32, heights: [f32], materials: [u8], kind: [u8], x: [f32], y: [f32], z: [f32], yaw: [f32], scale: [f32]) -> u32 {
+    amon.worldgen.hash_sector(amon.worldgen.Sector {
+        sx, sz, heights: heights.to_vec(), materials: materials.to_vec(),
+        props: amon.worldgen.Props {
+            kind: kind.to_vec(), x: x.to_vec(), y: y.to_vec(), z: z.to_vec(), yaw: yaw.to_vec(), scale: scale.to_vec(),
+        },
+    })
+}

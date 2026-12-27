@@ -189,6 +189,10 @@ BROADLEAF = {
     # Copa redonda: ramita tupida, casi sin claros.
     "leaves_broad": dict(leaves="LeafSet024", size=(0.066, 0.106), count=225, forks=11, fan=0.85, wood=(0.070, 0.055, 0.042), vary=0.34, hue=0.12),
     "leaves_bush": dict(leaves="LeafSet024", size=(0.060, 0.095), count=190, forks=13, fan=0.95, wood=(0.080, 0.062, 0.048), vary=0.36, hue=0.14),
+    # Zona seca: hojitas de a pares a los lados de un nervio, con mucho aire entre medio.
+    "leaves_acacia": dict(draw="pinnate", leaves="LeafSet024", size=(0.034, 0.048), count=46, wood=(0.080, 0.060, 0.044), vary=0.30, hue=0.10),
+    # Mata seca: casi todo ramita, con alguna hoja chica.
+    "leaves_dry": dict(draw="twiggy", leaves="LeafSet024", size=(0.036, 0.062), count=120, wood=(0.150, 0.112, 0.074), vary=0.36, hue=0.16),
 }
 
 
@@ -288,6 +292,83 @@ def spray_leaves(cards, rng, spec):
         cards.photo(rng, (q.x, q.y, z), dd, size, normal, (k * (1 + h * 0.35), k * (1 - h * 0.55), k * (1 - h * 0.4)), rng.uniform(0.72, 1.12))
 
 
+def spray_pinnate(cards, rng, spec):
+    """Ramita de espinillo: base en (0, 0), punta en y = 1,1. Varilla en zigzag y hojas compuestas, de foliolos chicos."""
+    stem = [Vector(((0.022 if i % 2 else -0.022) * (i > 0) + rng.uniform(-0.01, 0.01), 0.90 * i / 9, 0)) for i in range(10)]
+    wood = lambda p, q, w0, w1: cards.strip((*p.xy, 0.05), (*q.xy, 0.05), w0, w1, shade(rng, spec["wood"], 0.14), Vector((0, 0, 1)))
+    for p, q in zip(stem, stem[1:]):
+        wood(p, q, 0.0085 * (1.1 - p.y * 0.7), 0.0085 * (1.1 - q.y * 0.7))
+    spots = [(stem[k], (stem[min(9, k + 1)] - stem[k - 1]).normalized(), 1) for k in range(2, 10)]
+    for i in range(8):
+        t = 0.10 + 0.78 * (i + rng.uniform(-0.2, 0.2)) / 8
+        p, side = stem[min(9, max(0, round(t * 9)))], 1 if i % 2 else -1
+        d = turn2(side * rng.uniform(0.75, 1.15)) @ Vector((0, 1, 0))
+        reach = (0.16 + 0.24 * math.sin(math.pi * min(1, 0.25 + t * 0.8))) * rng.uniform(0.8, 1.15)
+        knee = p + d * reach * 0.5 + Vector((0, 0.018 * side, 0))
+        tip = p + turn2(side * -0.2) @ d * reach
+        wood(p, knee, 0.0046, 0.0036)
+        wood(knee, tip, 0.0036, 0.0018)
+        spots += [(knee, d, 1), (tip, d, 0), (p.lerp(knee, 0.6), d, 1), (knee.lerp(tip, 0.6), d, 1)]
+    low, high = spec["size"]
+    for i in range(spec["count"]):
+        p, d, bent = spots[i % len(spots)]
+        way = turn2((1 if i % 2 else -1) * rng.uniform(0.5, 1.15) * bent + rng.gauss(0, 0.25)) @ d
+        long, curl = rng.uniform(0.15, 0.25), rng.uniform(-0.5, 0.5)
+        z, pairs = 0.06 + 0.12 * i / spec["count"], rng.randint(7, 10)
+        k = (1 + rng.uniform(-spec["vary"], spec["vary"])) * (0.66 + 0.40 * i / spec["count"])
+        h = rng.uniform(-1, 1) * spec["hue"]
+        q = p.copy()
+        for j in range(pairs + 1):
+            u = j / pairs
+            turned = turn2(curl * u) @ way
+            nxt = q + turned * (long / pairs)
+            if abs(nxt.x) > 0.44 or nxt.y > 1.17 or nxt.y < 0.03:
+                break
+            cards.strip((*q.xy, z), (*nxt.xy, z), 0.0024, 0.0020, shade(rng, [c * 1.6 for c in spec["wood"]], 0.1), Vector((0, 0, 1)))
+            size = rng.uniform(low, high) * (0.72 + 0.42 * math.sin(math.pi * (0.15 + 0.75 * u)))
+            for side in (-1, 1) if j < pairs else (0,):
+                dd = turn2(side * rng.uniform(0.95, 1.25)) @ turned
+                normal = Vector((dd.x * 0.35 + rng.gauss(0, 0.25), dd.y * 0.35 + rng.gauss(0, 0.25), 1)).normalized()
+                tone = k * rng.uniform(0.86, 1.14)
+                cards.photo(rng, (nxt.x, nxt.y, z + 0.004), dd, size, normal, (tone * (1 + h * 0.35), tone * (1 - h * 0.55), tone * (1 - h * 0.4)), rng.uniform(0.50, 0.68))
+            q = nxt
+
+
+def spray_twiggy(cards, rng, spec):
+    """Ramita de mata seca: horquetas finas y quebradas, y pocas hojas, chicas, en las puntas."""
+    spots = []
+
+    def fork(p, d, length, width, depth):
+        steps = 4
+        for s in range(steps):
+            # Hacia afuera, pero buscando la luz: asi no se sale de la lamina.
+            d = (turn2(rng.gauss(0, 0.17)) @ d + Vector((-0.55 * p.x, 0.10, 0))).normalized()
+            q = p + d * (length / steps)
+            if abs(q.x) > 0.45 or not 0 <= q.y < 1.17:
+                break
+            w = width * (1 - 0.16 * s)
+            cards.strip((*p.xy, 0.05 - 0.01 * depth), (*q.xy, 0.05 - 0.01 * depth), w, w * 0.84, shade(rng, spec["wood"], 0.22), Vector((0, 0, 1)))
+            p = q
+            if depth >= 1:
+                spots.append((p.copy(), d.copy()))
+            if depth < 3 and s < steps - 1 or (depth < 2 and s == steps - 1):
+                side = 1 if (s + depth) % 2 else -1
+                fork(p, turn2(side * rng.uniform(0.45, 0.95)) @ d, length * rng.uniform(0.42, 0.60), width * 0.62, depth + 1)
+    fork(Vector((0, 0, 0)), Vector((rng.uniform(-0.06, 0.06), 1, 0)).normalized(), 0.86, 0.0125, 0)
+    low, high = spec["size"]
+    for i in range(spec["count"]):
+        p, d = rng.choice(spots)
+        dd = turn2(rng.gauss(0, 0.8)) @ d
+        size = rng.uniform(low, high)
+        end = p + dd * size
+        if abs(end.x) > 0.47 or end.y > 1.21 or end.y < 0.02:
+            continue
+        normal = Vector((dd.x * 0.35 + rng.gauss(0, 0.32), dd.y * 0.35 + rng.gauss(0, 0.32), 1)).normalized()
+        k, h = 1 + rng.uniform(-spec["vary"], spec["vary"]), rng.uniform(-1, 1) * spec["hue"]
+        k *= 0.70 + 0.36 * i / spec["count"]
+        cards.photo(rng, (p.x, p.y, 0.06 + 0.10 * i / spec["count"]), dd, size, normal, (k * (1 + h * 0.35), k * (1 - h * 0.55), k * (1 - h * 0.4)), rng.uniform(0.55, 0.85))
+
+
 def leaf_material(path, view):
     mat = bpy.data.materials.new(view)
     mat.use_nodes = True
@@ -319,10 +400,11 @@ def leaf_foliage(name, spec):
     reset()
     path, cells = leaf_atlas(spec["leaves"])
     rng = random.Random(name)
+    spray = dict(pinnate=spray_pinnate, twiggy=spray_twiggy).get(spec.get("draw"), spray_leaves)
     cards = LeafCards(cells)
     for cx in (0.5, 1.5):
         cards.m = Matrix.Translation((cx, 0.012, 0))
-        spray_leaves(cards, rng, spec)
+        spray(cards, rng, spec)
     for x in (0.01, 1.01):
         # Una rama: cuatro ramitas mas chicas sobre un eje.
         bough = Matrix.Translation((x, 1.625, 0)) @ Matrix.Rotation(-math.pi / 2, 4, "Z")
@@ -330,7 +412,7 @@ def leaf_foliage(name, spec):
         cards.strip((0, 0, 0), (0, 0.8, 0), 0.007, 0.003, spec["wood"], Vector((0, 0, 1)))
         for k, (y, turn, size) in enumerate(((0.06, 0.75, 0.40), (0.14, -0.72, 0.42), (0.34, 0.62, 0.42), (0.42, -0.60, 0.40), (0.46, 0.0, 0.44))):
             cards.m = bough @ Matrix.Translation((0, y, 0.2 * k)) @ Matrix.Rotation(turn, 4, "Z") @ Matrix.Scale(size, 4)
-            spray_leaves(cards, rng, spec)
+            spray(cards, rng, spec)
     mesh = bpy.data.meshes.new("cards")
     mesh.from_pydata(cards.v, [], cards.f)
     # La normal en rojo y verde; en el azul, el espesor: lo de abajo, mas tapado.
@@ -401,6 +483,76 @@ def birch_bark():
     save_pixels(to_srgb(color).astype(np.float32), os.path.join(OUT, "bark_birch.color.png"))
     save_pixels((flat * 0.5 + 0.5).astype(np.float32), os.path.join(OUT, "bark_birch.normal.png"), "Non-Color")
     save_pixels(np.dstack([1 - dark * 0.35, np.clip(rough * 0.5 + 0.42 + dark * 0.2, 0, 1), np.zeros((n, n))]).astype(np.float32), os.path.join(OUT, "bark_birch.orm.png"), "Non-Color")
+
+
+# La piel del cardon: cuatro costillas por lamina, con sus areolas parejas a lo alto.
+CACTUS_RIBS, CACTUS_AREOLES = 4, 14
+
+
+def cactus_skin():
+    """Piel de cardon: la corteza verde y lisa del escaneo, con el valle entre costillas en sombra y una fila de espinas por filo."""
+    reset()
+    load = lambda kind: pixels(bpy.data.images.load(os.path.join(OUT, f"skin.{kind}")))[..., :3].astype(np.float64)
+    rgb, nrm, orm = load("color.jpg"), load("normal.jpg"), load("orm.png")
+    rgb = np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+    n = rgb.shape[0]
+    grey = rgb @ np.array((0.3, 0.6, 0.1))
+    level = np.clip(grey / grey.mean(), 0.45, 1.7)
+    # Lo que en el escaneo tira a pardo son cicatrices: quedan de corcho.
+    scar = np.clip((rgb[..., 0] / np.maximum(rgb[..., 1], 1e-3) - 0.95) * 3.0, 0, 1) * 0.5
+    # Fuera las ondas grandes del escaneo: la forma la da la costilla.
+    wide = nrm.copy()
+    for axis in (0, 1):
+        wide = sum(np.roll(wide, k * 8, axis) for k in range(-8, 9)) / 17
+    nrm = np.clip(nrm - wide + np.array((0.5, 0.5, 1.0)), 0, 1)
+    yy, xx = np.mgrid[0:n, 0:n] / n
+    rib = np.abs(np.sin(math.pi * xx * CACTUS_RIBS))
+    bloom = 0.5 + 0.5 * np.sin(yy * math.tau * 2 + np.sin(xx * math.tau) * 1.1) * np.sin(yy * math.tau * 5 + 1.3)
+    # Verde agrisado: ceroso en el filo, mas hondo y frio en el valle.
+    deep, waxy = np.array((0.070, 0.098, 0.056)), np.array((0.172, 0.196, 0.118))
+    color = deep + (waxy - deep) * (rib ** 0.9 * (0.80 + 0.28 * bloom))[..., None]
+    color = color * (level ** 0.62)[..., None]
+    color = color * (1 - scar[..., None]) + np.array((0.215, 0.165, 0.105)) * (level ** 0.4)[..., None] * scar[..., None]
+    bump, felt, spine, tone = (np.zeros((n, n)) for _ in range(4))
+    rng = np.random.default_rng(31)
+
+    def window(cx, cy, half):
+        iy, ix = np.arange(int(cy) - half, int(cy) + half + 1), np.arange(int(cx) - half, int(cx) + half + 1)
+        return np.ix_(iy % n, ix % n), (ix - cx)[None, :], (iy - cy)[:, None]
+    for k in range(CACTUS_RIBS):
+        for j in range(CACTUS_AREOLES):
+            cx = (k + 0.5) / CACTUS_RIBS * n + rng.uniform(-3, 3)
+            cy = (j + 0.5 + 0.10 * math.sin(k * 2.1)) / CACTUS_AREOLES * n + rng.uniform(-2, 2)
+            at, dx, dy = window(cx, cy, 13)
+            blob = np.clip(1.25 - np.hypot(dx / 9.0, dy / 7.5), 0, 1)
+            felt[at] = np.maximum(felt[at], blob)
+            for _ in range(rng.integers(9, 13)):
+                a, long = rng.uniform(0, math.tau), rng.uniform(15, 44)
+                ex, ey = math.cos(a) * long * 0.92, math.sin(a) * long
+                at, dx, dy = window(cx, cy, int(long) + 4)
+                u = np.clip((dx * ex + dy * ey) / (long * long), 0, 1)
+                far = np.hypot(dx - ex * u, dy - ey * u)
+                line = np.clip(1.6 - 0.9 * u - far + 0.55, 0, 1)
+                better = line > spine[at]
+                spine[at] = np.where(better, line, spine[at])
+                tone[at] = np.where(better, rng.uniform(0.7, 1.15) * (1 - 0.45 * u), tone[at])
+                # La sombrita de la espina en la piel.
+                at, dx, dy = window(cx + 3, cy - 4, int(long) + 4)
+                far = np.hypot(dx - ex * u, dy - ey * u)
+                bump[at] = np.maximum(bump[at], np.clip(2.4 - far, 0, 1) * 0.5)
+    color *= (1 - 0.45 * bump * (1 - spine))[..., None]
+    color = color * (1 - felt[..., None]) + np.array((0.34, 0.29, 0.20)) * felt[..., None]
+    color = color * (1 - spine[..., None]) + np.array((0.52, 0.44, 0.29)) * tone[..., None] * spine[..., None]
+    high = np.maximum(felt * 0.9, spine)
+    slope = lambda axis: (np.roll(high, -1, axis) - np.roll(high, 1, axis)) * 0.5
+    flat = nrm * 2 - 1
+    flat = np.dstack([flat[..., 0] * 0.8 - slope(1), flat[..., 1] * 0.8 - slope(0), np.maximum(flat[..., 2], 0.3)])
+    flat /= np.linalg.norm(flat, axis=2, keepdims=True)
+    ao = np.clip((0.58 + 0.42 * rib ** 0.7) * (0.6 + 0.4 * orm[..., 0]), 0, 1)
+    rough = np.clip(0.60 + 0.12 * (1 - rib) + 0.25 * np.maximum(np.maximum(felt, spine), scar) + (orm[..., 1] - orm[..., 1].mean()) * 0.4, 0, 1)
+    save_pixels(to_srgb(color).astype(np.float32), os.path.join(OUT, "cactus.color.png"))
+    save_pixels((flat * 0.5 + 0.5).astype(np.float32), os.path.join(OUT, "cactus.normal.png"), "Non-Color")
+    save_pixels(np.dstack([ao, rough, np.zeros((n, n))]).astype(np.float32), os.path.join(OUT, "cactus.orm.png"), "Non-Color")
 
 
 def emission(name, attribute, view=False):
@@ -626,6 +778,12 @@ SPECIES = {
     # Copa redonda: tronco corto que se abre en brazos gruesos y una cupula de hojas con bultos.
     "broadleaf": dict(kind="broad", bark="bark_broad", foliage="leaves_broad", height=9.8, radius=0.25, crown=0.20, spread=3.55, lean=0.7, seed=71,
                       branches=36, tip=0.90, round=0.78, rise=(0.30, 1.05), sag=0.12, twigs=6, sprays=4, spray=1.12, hang=0.08, hole=0.05, rib=0.06, v=0.5),
+    # Espinillo: tronco corto y torcido que se abre en cuatro o cinco brazos, y una copa ancha, chata y rala.
+    "acacia": dict(kind="umbrella", bark="bark_acacia", foliage="leaves_acacia", height=5.4, radius=0.20, fork=1.25, spread=2.95, dome=0.85, seed=83,
+                   arms=5, points=350, spray=0.90, v=0.8),
+    "cactus": dict(kind="cactus", bark="cactus", foliage=None, height=4.9, radius=0.268, seed=97,
+                   arms=((1.25, 0.4, 0.62, 2.35, 0.160), (1.95, 2.7, 0.56, 2.05, 0.150), (1.60, 4.75, 0.60, 1.25, 0.145))),
+    "dry_shrub": dict(kind="shrub", bark="bark_dead", foliage="leaves_dry", height=0.92, seed=101, stems=15),
 }
 
 
@@ -1037,6 +1195,331 @@ def bush(spec, level):
     return b
 
 
+def carried(path):
+    """Un marco por punto que acompania la curva sin girar de golpe: (direccion, costado, el otro costado)."""
+    side, out = None, []
+    for i in range(len(path)):
+        d = (path[min(i + 1, len(path) - 1)] - path[max(i - 1, 0)]).normalized()
+        side = (side - d * side.dot(d)).normalized() if side else (Vector((1, 0, 0)) - d * d.x).normalized()
+        out.append((d, side.copy(), d.cross(side)))
+    return out
+
+
+def rod(b, path, radii, sides, v_scale, color):
+    """Como `Builder.tube`, para ramas que cambian mucho de rumbo: `tube` las estrangula al pasar de paradas a acostadas."""
+    rows, dist = [], 0.0
+    for i, (p, (_, s, o)) in enumerate(zip(path, carried(path))):
+        dist += (p - path[i - 1]).length if i else 0
+        row = []
+        for k in range(sides + 1):
+            a = math.tau * k / sides
+            out = s * math.cos(a) + o * math.sin(a)
+            row.append(b.vert(p + out * (radii[i](a) if callable(radii[i]) else radii[i]), (k / sides, dist * v_scale), out, color(p)))
+        rows.append(row)
+    b.grid(rows, 0)
+
+
+def umbrella_skeleton(spec):
+    """La copa llama a las ramas: cada punto de luz tira de la punta mas cercana, y de ahi salen solas las horquetas."""
+    rng = random.Random(spec["seed"])
+    H, S, step = spec["height"], spec["spread"], 0.17
+    lights = []
+    while len(lights) < spec["points"]:
+        a, r = rng.uniform(0, math.tau), math.sqrt(rng.random())
+        edge = S * (0.90 + 0.30 * noise.noise(Vector((math.cos(a) * 1.4 + spec["seed"], math.sin(a) * 1.4, 0))))
+        x, y = math.cos(a) * r * edge, math.sin(a) * r * edge
+        # Manchones: la copa son varias bandejas, con cielo entre medio.
+        if noise.noise(Vector((x * 0.62 + 7, y * 0.62, spec["seed"]))) < -0.16:
+            continue
+        top = H - spec["dome"] * r ** 2.2 + 0.45 * noise.noise(Vector((x * 0.7, y * 0.7, 3.0)))
+        lights.append(Vector((x, y, top - rng.random() ** 1.5 * 0.55)))
+    # (punto, padre)
+    nodes, parent = [Vector((0, 0, -0.35)), Vector((0, 0, 0)), Vector((0.01, 0.0, 0.20))], [-1, 0, 1]
+    p, d = nodes[-1].copy(), Vector((0.16, 0.06, 1)).normalized()
+
+    def grow(at, d, length, wobble, lift):
+        p, last = nodes[at].copy(), at
+        for _ in range(max(1, round(length / step))):
+            d = (d + Vector((rng.gauss(0, wobble), rng.gauss(0, wobble), rng.gauss(lift, wobble * 0.6)))).normalized()
+            p = p + d * step
+            nodes.append(p.copy())
+            parent.append(last)
+            last = len(nodes) - 1
+        return last
+    head = grow(2, d, spec["fork"] - 0.2, 0.19, 0.03)
+    for k in range(spec["arms"]):
+        a = k * math.tau / spec["arms"] + rng.uniform(-0.35, 0.35)
+        lean = rng.uniform(0.80, 1.55)
+        way = Vector((math.cos(a) * lean, math.sin(a) * lean, 1)).normalized()
+        knee = grow(head - k % 3, way, rng.uniform(0.8, 1.4), 0.17, -0.02)
+        # Y cada brazo se abre en dos.
+        for side in (-1, 1):
+            grow(knee, (Matrix.Rotation(side * rng.uniform(0.35, 0.75), 3, "Z") @ way + Vector((0, 0, rng.uniform(-0.15, 0.25)))).normalized(), rng.uniform(0.4, 0.8), 0.17, 0.0)
+    alive = list(lights)
+    for _ in range(70):
+        pull = {}
+        for q in alive:
+            near = min(range(3, len(nodes)), key=lambda i: (nodes[i] - q).length_squared)
+            pull.setdefault(near, []).append(q)
+        if not pull:
+            break
+        for near, mine in pull.items():
+            way = sum(((q - nodes[near]).normalized() for q in mine), Vector())
+            way = way.normalized() if way.length > 1e-3 else (mine[0] - nodes[near]).normalized()
+            way = (way + Vector((rng.gauss(0, 0.22), rng.gauss(0, 0.22), rng.gauss(0.04, 0.16)))).normalized()
+            nodes.append(nodes[near] + way * step)
+            parent.append(near)
+        alive = [q for q in alive if min((q - p).length_squared for p in nodes) > 0.27 ** 2]
+    kids = [[] for _ in nodes]
+    for i, k in enumerate(parent):
+        if k >= 0:
+            kids[k].append(i)
+    tips = [0] * len(nodes)
+    for i in reversed(range(len(nodes))):
+        tips[i] = sum(tips[k] for k in kids[i]) or 1
+    whole = tips[0]
+    thick = [max(0.0065, spec["radius"] * (n / whole) ** 0.47) for n in tips]
+    chains = []
+
+    def follow(i, start):
+        path = ([start] if start is not None else []) + [i]
+        while kids[path[-1]]:
+            best, *rest = sorted(kids[path[-1]], key=lambda k: -tips[k])
+            for k in rest:
+                follow(k, path[-1])
+            path.append(best)
+        chains.append(path)
+    follow(0, None)
+    return nodes, parent, kids, tips, thick, chains
+
+
+def umbrella(spec, level):
+    """Arbol de sombrilla (espinillo, algarrobo): se ve la madera desde abajo y el cielo por la copa."""
+    nodes, parent, kids, tips, thick, chains = umbrella_skeleton(spec)
+    rng = random.Random(spec["seed"] + 1)
+    b, H = Builder(), spec["height"]
+    toe, ends = spec["seed"] % 6, []
+    shine = lambda p: max(0.0, min(1.0, 0.52 + 0.34 * (p.z - (H - spec["dome"] - 0.4)) / (spec["dome"] + 0.4) + 0.24 * math.hypot(p.x, p.y) / spec["spread"]))
+    for path in chains:
+        first = path[1] if len(path) > 1 else path[0]
+        # Un brazo que no llego a la luz se seco y se cayo.
+        if thick[first] < (0.0, 0.034, 0.070)[level] or nodes[path[-1]].z < H - spec["dome"] - 1.6:
+            continue
+        trunk = path[0] == 0
+        if level:
+            path = [i for i in path if thick[i] >= (0, 0.020, 0.046)[level]]
+        # Los nudos de mas se saltean: quedan los que tuercen la rama.
+        skip = (1 if trunk else 2, 3, 7)[level]
+        keep = path[:2] if trunk else path[:1]
+        keep += path[len(keep):-1][::skip] + path[-1:]
+        if trunk and level == 0:
+            keep = path
+        if len(keep) < 2:
+            continue
+        ends.append((nodes[keep[-1]], (nodes[keep[-1]] - nodes[keep[-2]]).normalized()))
+        size = thick[first]
+        sides = (16 if trunk else 9 if size > 0.07 else 6 if size > 0.035 else 4 if size > 0.014 else 3, 8 if trunk else 4 if size > 0.06 else 3, 5 if trunk else 3)[level]
+        points, radii = [nodes[i] for i in keep], []
+        for k, i in enumerate(keep):
+            body = thick[i] if k or trunk else min(thick[i], size * 1.25)
+            z = nodes[i].z
+            if trunk and i < 3:
+                # Al pie, raices que apenas asoman.
+                foot = math.exp(-max(0.0, z + 0.15) / 0.16)
+
+                def ring(a, body=body, foot=foot):
+                    return body * (1.04 + 0.05 * math.sin(3 * a + toe) + foot * (0.12 + 0.55 * max(0.0, math.sin(4 * a + toe)) ** 1.4))
+                radii.append(ring if level < 2 else body * (1.05 + 0.3 * foot))
+            elif size > 0.05 and level < 2:
+                # Madera vieja: bultos y costillas que giran con el tronco.
+                radii.append(lambda a, body=body, z=z: body * (1 + 0.09 * math.sin(3 * a + z * 2.6 + toe) + 0.07 * math.sin(2 * a - z * 3.7)))
+            else:
+                radii.append(body * (0.55 if i == path[-1] else 1))
+        phase = (path[1] * 0.618) % 1
+        rod(b, points, radii, sides, spec["v"], lambda p, phase=phase, trunk=trunk: (
+            0.55 * max(0, p.z / H) ** 2, 0.0 if trunk else phase,
+            (0.62 + 0.38 * min(1, max(0, p.z + 0.05) / 0.5)) * (1 - 0.30 * min(1, max(0, p.z / H - 0.45) * 2))))
+    # Ramitas: en cada punta y a lo largo de las varas finas.
+    sprays = []
+    for i, n in enumerate(tips):
+        if i < 4 or thick[i] > 0.034 or nodes[i].z < H - spec["dome"] - 1.25:
+            continue
+        along = (nodes[i] - nodes[parent[i]]).normalized()
+        for turn in ((0.0,) if not kids[i] else (rng.choice((-1, 1)) * rng.uniform(0.6, 1.2),)):
+            if kids[i] and rng.random() < 0.34:
+                continue
+            d = Matrix.Rotation(turn, 3, "Z") @ along
+            d = Vector((d.x, d.y, d.z * 0.40 + rng.uniform(-0.18, 0.22))).normalized()
+            size = spec["spray"] * rng.uniform(0.70, 1.12)
+            p = nodes[i]
+            sprays.append(dict(p=p, d=d, size=size, roll=rng.uniform(-0.55, 0.55), tile=rng.randrange(2), phase=(i * 0.377) % 1,
+                               wind=min(1.0, 0.36 + 0.58 * p.z / H), light=shine(p + d * size * 0.5)))
+    step, grow = ((1, 1.0), (5, 1.95), (14, 3.0))[level]
+    middle = H - spec["dome"] - 1.3
+    if level:
+        # De lejos queda una de cada tantas, y una donde se corta cada rama: ninguna termina pelada.
+        sprays = sprays[step // 2::step] + [
+            dict(p=p, d=Vector((d.x, d.y, d.z * 0.4)).normalized(), size=spec["spray"] * 0.8, roll=0.4 * (-1) ** k, tile=k % 2, phase=(k * 0.377) % 1,
+                 wind=min(1.0, 0.36 + 0.58 * p.z / H), light=shine(p)) for k, (p, d) in enumerate(ends)]
+    for one in sprays:
+        size, d = one["size"] * grow, one["d"]
+        tilt = Vector((0, 0, 1)) + d.cross(Vector((0, 0, 1))) * one["roll"]
+        center = lambda p: Vector((p.x * 0.35, p.y * 0.35, middle))
+        # De lejos, las de la orilla se corren hacia adentro: no queda ninguna suelta en el aire.
+        base = one["p"] if level < 2 else Vector((one["p"].x * 0.92, one["p"].y * 0.92, one["p"].z))
+        way = flat(base - d * size * (0.05, 0.34, 0.45)[level], d, size, 0.10)
+        occl = lambda s, top=one["light"]: top * (0.82 + 0.18 * s)
+        for turn, share, other in ((0, 1.0, one["tile"]), (1.1 if one["tile"] else -1.1, 0.80, 1 - one["tile"])):
+            fold = level < 2 and not turn
+            card(b, way, size * share * 0.80, Matrix.Rotation(turn, 3, d) @ tilt, 2 if fold and level == 0 else 1, 3 if fold else 2, SPRAY + other,
+                 lambda s, w=one["wind"]: w * (0.6 + 0.4 * s), one["phase"], occl, center, 0.12)
+    return b
+
+
+def cactus(spec, level):
+    """Cardon: columna acanalada y brazos que salen de costado y doblan para arriba."""
+    rng = random.Random(spec["seed"])
+    b, H = Builder(), spec["height"]
+    felt = (0.5 / CACTUS_RIBS, 0.5 / CACTUS_AREOLES)
+
+    def column(path, radius, turns, phase, sway, shade_foot):
+        """`turns` laminas alrededor. El giro acompania la curva: las costillas no saltan en el codo."""
+        ribs = turns * CACTUS_RIBS
+        around = (ribs * 4, ribs * 2, max(5, ribs // 2))[level]
+        frames = carried(path)
+        rows, dist = [], 0.0
+        length = sum((q - p).length for p, q in zip(path, path[1:]))
+        for i, p in enumerate(path):
+            dist += (p - path[i - 1]).length if i else 0
+            d, s, o = frames[i]
+            size, slope = radius(dist, length)
+            row = []
+            for k in range(around + 1):
+                a, x = math.tau * k / around, k / around * ribs
+                crest = abs(math.sin(math.pi * x)) ** 0.8
+                out = s * math.cos(a) + o * math.sin(a)
+                across = o * math.cos(a) - s * math.sin(a)
+                deep = 0.24 if level < 2 else 0.0
+                r = size * (1 - deep * (1 - crest)) if level < 2 else size * 0.93
+                # Cuanto cae la costilla a cada lado del filo.
+                fall = -deep * math.cos(math.pi * x) * (1 if math.sin(math.pi * x) > 0 else -1) * math.pi * ribs / math.tau if x % 1 > 1e-6 else 0.0
+                normal = out + across * max(-1.1, min(1.1, fall)) * 0.9 - d * slope
+                light = (0.72 + 0.28 * crest) * (shade_foot + (1 - shade_foot) * min(1, dist / 0.5))
+                row.append(b.vert(p + out * r, (turns * k / around, dist / 0.6), normal, (sway * max(0, p.z / H) ** 2, phase, light)))
+            rows.append(row)
+        b.grid(rows, 0)
+        if level == 0:
+            # Espinas de verdad en el filo: apenas se ven, pero la silueta deja de ser un canio liso.
+            gap, z = 0.6 / CACTUS_AREOLES * 2, 0.12
+            while z < length - 0.05:
+                i = min(range(len(path)), key=lambda i: abs(i / (len(path) - 1) * length - z))
+                along, at = 0.0, 0
+                while at < len(path) - 2 and along + (path[at + 1] - path[at]).length < z:
+                    along += (path[at + 1] - path[at]).length
+                    at += 1
+                f = (z - along) / max(1e-4, (path[at + 1] - path[at]).length)
+                p, (d, s, o) = path[at].lerp(path[at + 1], min(1, f)), frames[at]
+                size, _ = radius(z, length)
+                for rib in range(ribs):
+                    if rng.random() < 0.30:
+                        continue
+                    a = math.tau * (rib + 0.5) / ribs
+                    out, across = s * math.cos(a) + o * math.sin(a), o * math.cos(a) - s * math.sin(a)
+                    base = p + out * size * 0.985 + d * rng.uniform(-0.02, 0.02)
+                    for _ in range(2):
+                        way = (out + across * rng.uniform(-0.9, 0.9) + d * rng.uniform(-0.6, 0.9)).normalized()
+                        wide = way.cross(d).normalized() * 0.0013
+                        tip = base + way * rng.uniform(0.022, 0.050)
+                        # Dos caras con vertices propios: con los mismos, el exportador deja una sola.
+                        for corners in ((base - wide, base + wide, tip), (tip, base + wide, base - wide)):
+                            b.face([b.vert(q, felt, out, (sway * max(0, p.z / H) ** 2, phase, 1.0)) for q in corners], 0)
+                z += gap
+
+    def dome(r, foot, end):
+        """Radio a lo largo: pie angosto, cuerpo parejo con algun anio flaco, y punta redonda."""
+        def radius(s, length):
+            left = (length - s) / (r * 1.25)
+            cap = math.sqrt(max(0.0, 1 - (1 - left) ** 2)) if left < 1 else 1.0
+            neck = 1 - foot * math.exp(-s / end)
+            years = 1 + 0.030 * math.sin(s * 4.3 + r * 40) + 0.018 * math.sin(s * 9.1)
+            return max(0.012, r * cap * neck * years), (1 - left) * 1.2 if left < 1 else 0.0
+        return radius
+
+    def spaced(way, count, tail):
+        """Puntos parejos, mas juntos en la punta redonda."""
+        ts = [i / count for i in range(count)]
+        last = 1 - 1 / count
+        ts = [t for t in ts if t < 1 - tail] + [1 - tail * (1 - math.sin(math.pi / 2 * k / 5)) for k in range(6)] if level == 0 else ([t * (1 - tail) for t in (i / count for i in range(count + 1))] + [1 - tail * 0.45, 1 - tail * 0.10, 1.0])
+        return [way(t) for t in ts]
+    R = spec["radius"]
+    lean = (rng.uniform(-0.10, 0.10), rng.uniform(-0.10, 0.10))
+    stem = lambda t: Vector((lean[0] * max(0, t) ** 2 + 0.035 * math.sin(t * 5), lean[1] * max(0, t) ** 2 + 0.03 * math.sin(t * 4), -0.3 + (H + 0.3) * t))
+    path = spaced(stem, (30, 9, 3)[level], R * 1.25 / (H + 0.3))
+    path[0].x = path[0].y = 0.0
+    column(path, dome(R, 0.10, 0.35), 3, 0.0, 0.05, 0.55)
+    for z, a, out, up, r in spec["arms"]:
+        a += rng.uniform(-0.15, 0.15)
+        d = Vector((math.cos(a), math.sin(a), 0))
+        root = stem((z + 0.3) / (H + 0.3)) + d * R * 0.55
+        # Sale casi derecho, dobla en un codo y sube con una vuelta suave.
+        bend, drift = rng.uniform(0.30, 0.40), Vector((rng.uniform(-0.12, 0.12), rng.uniform(-0.12, 0.12), 0))
+        run = out - bend
+        lengths = (run, bend * math.pi / 2, up)
+        total = sum(lengths)
+
+        def arm(t, root=root, d=d, bend=bend, run=run, lengths=lengths, total=total, drift=drift, up=up):
+            s = t * total
+            if s < lengths[0]:
+                return root + d * s + Vector((0, 0, 0.10 * s))
+            base = root + d * run + Vector((0, 0, 0.10 * run))
+            s -= lengths[0]
+            if s < lengths[1]:
+                k = s / bend
+                return base + d * (bend * math.sin(k)) + Vector((0, 0, bend * (1 - math.cos(k))))
+            s -= lengths[1]
+            return base + d * (bend - 0.05 * s) + drift * (s / up) ** 2 + Vector((0, 0, bend + s))
+        column(spaced(arm, (26, 10, 5)[level], r * 1.25 / total), dome(r, 0.30, 0.16), 2, rng.random(), 0.09, 0.8)
+    return b
+
+
+def shrub(spec, level):
+    """Mata seca: varas finas y quebradas desde el pie, abiertas, con ramitas ralas en las puntas."""
+    rng = random.Random(spec["seed"])
+    b, H, n = Builder(), spec["height"], spec["stems"]
+    center = lambda p: Vector((0, 0, p.z - 0.25))
+    for i in range(n):
+        a = i * 2.39996 + rng.uniform(-0.45, 0.45)
+        tilt = 0.08 + 0.86 * math.sqrt((i + 0.5) / n)
+        long = H * rng.uniform(0.62, 0.98) * (1.02 - 0.10 * tilt)
+        d = Vector((math.cos(a) * math.sin(tilt), math.sin(a) * math.sin(tilt), math.cos(tilt)))
+        base, phase = Vector((math.cos(a) * 0.045, math.sin(a) * 0.045, -0.05)), rng.random()
+        kinks = [Vector((rng.gauss(0, 0.035), rng.gauss(0, 0.035), rng.gauss(0.012, 0.02))) * H for _ in range(5)]
+        lift = rng.uniform(0.05, 0.30)
+
+        def stem(t, base=base, d=d, long=long, kinks=kinks, lift=lift):
+            x = max(0.0, min(3.999, t * 4))
+            k = kinks[int(x)].lerp(kinks[int(x) + 1], x - int(x)) * min(1, t * 3)
+            return base + d * (long * t) + k + Vector((0, 0, lift * long * t * t))
+        if level < 2:
+            segs = 5 - 3 * level
+            b.tube([stem(0.95 * k / segs) for k in range(segs + 1)], [(0.0105 if level == 0 else 0.013) * (1 - 0.72 * k / segs) for k in range(segs + 1)], 3, 0, v_scale=2, cap=False,
+                   color=lambda p, t, phase=phase: (0.45 * t, phase, 0.42 + 0.42 * t))
+        for k in range(6):
+            t = 0.20 + 0.72 * (k + rng.random() * 0.7) / 6
+            side = Matrix.Rotation(k * 2.4 + rng.uniform(-0.5, 0.5), 3, d) @ d.orthogonal().normalized()
+            nd = (d * rng.uniform(0.55, 1.1) + side * rng.uniform(0.5, 0.95) + Vector((0, 0, 0.12))).normalized()
+            size, tile, roll = H * rng.uniform(0.36, 0.54) * (1.12 - 0.3 * t), rng.randrange(2), rng.uniform(-1, 1)
+            if (level == 1 and k % 3 == 0) or (level == 2 and k % 2 != i % 2):
+                continue
+            grow, tilt_up = (1.0, 1.25, 1.45)[level], Vector((roll, -roll * 0.6, 0.8))
+            card(b, flat(stem(t), nd, size * grow, 0.06), size * grow * 0.80, tilt_up, 2 if level == 0 else 1, 2, SPRAY + tile,
+                 lambda s, t=t: 0.8 * (0.3 * t + 0.7 * s), phase, lambda s, t=t: 0.46 + 0.34 * t + 0.20 * s, center)
+            if level == 0:
+                card(b, flat(stem(t), nd, size * 0.9, 0.04), size * 0.72, tilt_up.cross(nd), 1, 2, SPRAY + 1 - tile,
+                     lambda s, t=t: 0.8 * (0.3 * t + 0.7 * s), phase, lambda s, t=t: 0.46 + 0.34 * t + 0.20 * s, center)
+    return b
+
+
 # --- Impostor ----------------------------------------------------------------------------------------------------
 
 # Luz que queda en el corazon de la copa, y tono de la rama mas oscura y la mas clara (`LEAF_INNER`, `LEAF_BRANCH`).
@@ -1120,7 +1603,7 @@ def impostor(name, obj, mats):
     for normal in (False, True):
         for slot, m in enumerate(mats):
             path = next(os.path.join(OUT, f"{m}.color.{e}") for e in ("png", "jpg") if os.path.exists(os.path.join(OUT, f"{m}.color.{e}")))
-            obj.data.materials[slot] = impostor_material(f"imp{normal}{slot}", path, not m.startswith("bark"), normal)
+            obj.data.materials[slot] = impostor_material(f"imp{normal}{slot}", path, m.startswith(("leaves", "needles")), normal)
         passes.append(render_pixels(TMP))
     color, normal = passes
     mask = color[..., 3] > 0.3
@@ -1139,6 +1622,8 @@ def impostor(name, obj, mats):
 job = ONLY[0]
 if job == "bark_birch":
     birch_bark()
+elif job == "cactus_skin":
+    cactus_skin()
 elif job in BROADLEAF:
     leaf_foliage(job, BROADLEAF[job])
 elif job in SCANS:
@@ -1148,7 +1633,7 @@ elif job in FOLIAGE:
 else:
     spec = SPECIES[job]
     reset()
-    make = dict(conifer=conifer, dead=dead, bush=bush, broad=broad)[spec["kind"]]
+    make = dict(conifer=conifer, dead=dead, bush=bush, broad=broad, umbrella=umbrella, cactus=cactus, shrub=shrub)[spec["kind"]]
     mats = [spec.get("bark", "bark")] + ([spec["foliage"]] if spec["foliage"] else [])
     lods = []
     for level in range(3):

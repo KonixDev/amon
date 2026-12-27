@@ -11,6 +11,7 @@ import { Sky, createSkyTable, sunDirection } from '../../../client/src/render/wo
 import { fallbackModel } from '../../../client/src/render/world/models.ts'
 import { PROP_KINDS } from '../../../shared/src/worldgen/index.ts'
 import { Cases, bytes, f, list, n } from '../../golden/gen/formato.ts'
+import * as mundo from '../../mundo/index.ts'
 import { Vector3 } from '../../../client/node_modules/three/build/three.module.js'
 
 const cases = new Cases('nature', ['Generado por blood/nature/pruebas/casos.ts.'])
@@ -62,7 +63,8 @@ PROP_KINDS.forEach((name, kind) => {
   }))
 })
 
-// El Worker de verdad, con un `self` de mentira.
+// El Worker de verdad, con un `self` de mentira y sobre el mundo de Blood: los objetos son otros, las matrices se arman igual.
+Bun.plugin({ name: 'mundo de Blood', setup(build) { build.module('@amon/shared/worldgen', () => ({ exports: { ...mundo, worldFromGlobals: () => { throw new Error('acá el mundo se pide con create') } }, loader: 'object' })) } })
 let last: Record<string, unknown> = {}
 const self = { postMessage: (m: Record<string, unknown>) => { last = m }, onmessage: (_: unknown): void => {} }
 Object.assign(globalThis, { self })

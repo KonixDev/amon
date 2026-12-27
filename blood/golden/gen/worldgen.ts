@@ -1,9 +1,12 @@
-/** Casos de `amon.worldgen`. Un mundo se nombra con dos enteros: semilla y tamaño. */
+/**
+ * Casos de `amon.worldgen`: los contesta `blood/mundo`, o sea el código de Blood compilado a WASM, y las pruebas los
+ * comparan con el nativo. Un mundo se nombra con dos enteros: semilla y tamaño.
+ */
 import {
-  PROP_KINDS, SITE_KINDS, createWorld, findSpawn, forestAt, generateSector, generateTile, groundFromHeights,
-  hashSector, heightAt, sitesOf, waterLevelAt,
-} from '../../../shared/src/worldgen/index.ts'
-import type { SectorData, World, WorldParams } from '../../../shared/src/worldgen/index.ts'
+  PROP_KINDS, SITE_KINDS, biomeAt, createWorld, findSpawn, forestAt, generateSector, generateTile, groundFromHeights,
+  hashSector, heightAt, reservedSitesOf, sitesOf, waterLevelAt,
+} from '../../mundo/index.ts'
+import type { ReservedSite, SectorData, World, WorldParams } from '../../mundo/index.ts'
 import { Cases, Rand, bytes, f, list, n, option } from './formato.ts'
 
 const WORLDS: readonly WorldParams[] = [
@@ -77,13 +80,16 @@ function sectorsOf(world: World, rand: Rand): [number, number][] {
   return out
 }
 
+const writeSites = (sites: readonly ReservedSite[]): string =>
+  list(sites, (site) => [n(SITE_KINDS.indexOf(site.kind)), f(site.x), f(site.y), f(site.z), f(site.radius)].join(' '))
+
 const props = (p: SectorData['props']): Data[] => [p.kind, p.x, p.y, p.z, p.yaw, p.scale]
 
 export function build(): Cases {
   const cases = new Cases('worldgen', [
     'Un mundo es: semilla tamaño. Donde la salida es un array largo va: cantidad y FNV-1a de sus bytes.',
     'ground_from_heights: el primer argumento k arma heights[i] = f32((i * (7919 + 2k) % 1009) / 37 - 9), 65 x 65.',
-  ])
+  ], 'blood/mundo (el código de Blood en WASM)')
   const rand = new Rand(20260805)
 
   for (const params of WORLDS) {
@@ -91,10 +97,11 @@ export function build(): Cases {
     const g = world.globals
     const w = `${n(params.seed)} ${n(params.size)}`
     cases.add('create_world', [w], [n(g.n), ...[
-      g.height, g.coast, g.cliff, g.rough, g.perm, g.moisture, g.rivers, g.riverIndex.start, g.riverIndex.items,
-      g.roads, g.roadIndex.start, g.roadIndex.items, g.sites, g.siteIndex.start, g.siteIndex.items, g.spawns,
+      g.height, g.coast, g.cliff, g.rough, g.perm, g.moisture, g.biome, g.rivers, g.riverIndex.start,
+      g.riverIndex.items, g.roads, g.roadIndex.start, g.roadIndex.items, g.sites, g.siteIndex.start, g.siteIndex.items, g.spawns,
     ].map(digest)])
-    cases.add('sites_of', [w], [list(sitesOf(world), (site) => [n(SITE_KINDS.indexOf(site.kind)), f(site.x), f(site.y), f(site.z), f(site.radius)].join(' '))])
+    cases.add('sites_of', [w], [writeSites(sitesOf(world))])
+    cases.add('reserved_sites_of', [w], [writeSites(reservedSitesOf(world))])
 
     let rivers = 0
     let sea = 0
@@ -103,6 +110,7 @@ export function build(): Cases {
       const level = waterLevelAt(world, x, z)
       if (level !== null) { if (level > 0) rivers++; else sea++ }
       cases.add('height_at', [w, f(x), f(z)], [f(h)])
+      cases.add('biome_at', [w, f(x), f(z)], biomeAt(world, x, z).map(f))
       cases.add('water_level_at', [w, f(x), f(z)], [option(level, f)])
       cases.add('forest_at', [w, f(x), f(z), f(h)], [f(forestAt(world, x, z, h))])
     }

@@ -128,15 +128,16 @@ test "especies: el bosque mezcla coníferas, verdes y otoño, y es siempre el mi
         for sx in 6u32..26 {
             let g = ground_of(w, sx, sz)
             let again = ground_of(w, sx, sz)
-            let looks = choose_looks(mut g, 2048.0)
-            assert looks == choose_looks(mut again, 2048.0)
+            let looks = choose_looks(mut g, 2048.0, [])
+            assert looks == choose_looks(mut again, 2048.0, [])
             for i in 0..looks.len() {
                 let kind = g.props.kind[i]
                 let look = looks[i]
                 let mark = g.matrices[i * 16 + 3].to_f64()
                 assert mark == leaf_mark(look).to_f32().to_f64()
                 if look.kind == BIRCH || look.kind == BROADLEAF { assert kind <= amon.worldgen.PropKind.PINE_C && mark >= 0.25 && mark <= 0.75 } else { assert look.kind == kind }
-                if kind > amon.worldgen.PropKind.PINE_C { continue }
+                // Las proporciones son las del bosque templado: en los otros biomas los árboles van salteados.
+                if kind > amon.worldgen.PropKind.PINE_C || amon.worldgen.biome_at(w, g.props.x[i].to_f64(), g.props.z[i].to_f64())[0] < 0.95 { continue }
                 let leafy: u64 = if look.kind == kind { 0 } else { 1 }
                 if leafy == 0 { pines += 1.0 } else if look.tone > 0.3 { autumn += 1.0 } else { green += 1.0 }
                 if look.kind == BIRCH { birches += 1.0 }
@@ -159,7 +160,7 @@ test "especies: el bosque mezcla coníferas, verdes y otoño, y es siempre el mi
     assert autumn / all > 0.12 && autumn / all < 0.28
     assert edge[1] / (edge[0] + edge[1]) > heart[1] / (heart[0] + heart[1]) + 0.1
     // La última columna no se toca y lo que no es árbol tampoco.
-    assert look_of(amon.worldgen.PropKind.DEAD_TREE, 5.0, 5.0, 1.0) == Look { kind: amon.worldgen.PropKind.DEAD_TREE }
+    assert look_of(amon.worldgen.PropKind.DEAD_TREE, 5.0, 5.0, 1.0, [1.0, 0.0, 0.0, 0.0]) == Look { kind: amon.worldgen.PropKind.DEAD_TREE }
 }
 
 test "al talar un pino que se ve como otro árbol cae y queda ese otro" {
@@ -314,9 +315,14 @@ test "cada copia se recorta sola, y lo que se ve sale de cerca a lejos" {
             let dx = p.ground.props.x[i].to_f64() - x
             let dz = p.ground.props.z[i].to_f64() - z
             let scale = p.ground.props.scale[i].to_f64()
-            let dy = p.ground.props.y[i].to_f64() + SOME_BALL.center.y * scale - y
+            // El centro de la esfera, con la inclinación de las piedras.
+            let m = p.ground.matrices
+            let up = SOME_BALL.center.y
+            let bx = dx + m[i * 16 + 4].to_f64() * up
+            let bz = dz + m[i * 16 + 6].to_f64() * up
+            let dy = m[i * 16 + 13].to_f64() + m[i * 16 + 5].to_f64() * up - y
             let room = SOME_BALL.radius * scale + SWAY_ROOM
-            if -dz * sin - dx.abs() * cos < -room || -dz * sin - dy.abs() * cos < -room || -dz < 0.2 - room { continue }
+            if -bz * sin - bx.abs() * cos < -room || -bz * sin - dy.abs() * cos < -room || -bz < 0.2 - room { continue }
             let d = dx.hypot(dz)
             if d > v.bands[2].out1 { continue }
             let k = p.looks[i].kind.to_u64() * LISTS
@@ -370,4 +376,30 @@ test "imágenes de impostor: achicar, copa en los bordes y silueta" {
     let filled: u64 = 0
     for i in 0u64..1024 * 256 { if pine[i * 4 + 3] == 255 { filled += 1 } }
     assert filled > 50000 && filled < 150000
+}
+
+test "especies: cada bioma tiene los suyos, y en el borde se mezclan" {
+    let seen: [[u64; 16]; 4] = [[0; 16]; 4]
+    for land in 0u64..4 {
+        let biome: [f64; 4] = [0.0; 4]
+        biome[land] = 1.0
+        for i in 0u64..3000 {
+            let kind: u8 = if i % 3 == 0 { amon.worldgen.PropKind.BUSH } else { amon.worldgen.PropKind.PINE_A }
+            let look = look_of(kind, (i % 60).to_f64() * 7.3, (i / 60).to_f64() * 9.1, 2.0, biome)
+            seen[land][look.kind] += 1
+            assert is_tree(look.kind) && look.tone >= 0.0 && look.tone <= 1.0
+        }
+        // Lo muerto y las piedras son iguales en todos lados.
+        for kind in amon.worldgen.PropKind.DEAD_TREE..amon.worldgen.PropKind.BUSH { assert look_of(kind, 5.0, 5.0, 1.0, biome) == Look { kind } }
+    }
+    let arid = seen[amon.worldgen.Biome.ARID]
+    let tundra = seen[amon.worldgen.Biome.TUNDRA]
+    let snow = seen[amon.worldgen.Biome.SNOW]
+    assert seen[0][ACACIA] + seen[0][CACTUS] + seen[0][DRY_SHRUB] == 0
+    assert arid[ACACIA] > 600 && arid[CACTUS] > 600 && arid[ACACIA] + arid[CACTUS] + arid[DRY_SHRUB] == 3000
+    assert tundra[BIRCH] > 900 && tundra[amon.worldgen.PropKind.PINE_A] > 500 && tundra[BROADLEAF] == 0
+    assert snow[amon.worldgen.PropKind.PINE_A] == 2000 && snow[DRY_SHRUB] > 600
+    let mixed: u64 = 0
+    for i in 0u64..400 { if look_of(0, i.to_f64() * 5.1, (i % 7).to_f64() * 11.3, 2.0, [0.0, 0.5, 0.5, 0.0]).kind == CACTUS { mixed += 1 } }
+    assert mixed > 50 && mixed < 150
 }

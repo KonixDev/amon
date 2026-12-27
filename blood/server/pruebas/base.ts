@@ -12,10 +12,11 @@ import { join } from 'node:path'
 import { createContainer, createInventory } from '../../../shared/src/game/index.ts'
 import type { Inventory } from '../../../shared/src/game/index.ts'
 import { ItemId, PieceKind, Tier, decodeServer } from '../../../shared/src/protocol/index.ts'
-import { PropKind } from '../../../shared/src/worldgen/index.ts'
 import { loadConfig } from '../../../server/src/config.ts'
 import { Store } from '../../../server/src/store.ts'
 import type { Changes, PieceExtra } from '../../../server/src/store.ts'
+import { SavedGame } from '../../../tools/partida.ts'
+import { PropKind, WORLDGEN_VERSION } from '../../mundo/index.ts'
 
 const tmp = mkdtempSync(join(tmpdir(), 'amon-base-'))
 const children = new Set<Bun.Subprocess>()
@@ -41,8 +42,8 @@ function build(entry: string, name: string): string {
 const SERVER = process.env['SERVIDOR'] ?? build('amon.server.main', 'servidor-bin')
 const PARTIDA = process.env['PARTIDA'] ?? build('amon.server.pruebas.main', 'partida-bin')
 
-const PARAMS = { seed: 7, size: 2048 }
-const partida = (order: string, dir: string, seed = PARAMS.seed): { code: number | null; out: string; err: string } => {
+const PARAMS = { seed: 7, size: 2048 } as const
+const partida = (order: string, dir: string, seed: number = PARAMS.seed): { code: number | null; out: string; err: string } => {
   const { exitCode, stdout, stderr } = Bun.spawnSync([PARTIDA, order, dir, String(seed), String(PARAMS.size)])
   return { code: exitCode, out: String(stdout), err: String(stderr) }
 }
@@ -58,7 +59,7 @@ const EXTRA_KEYS: readonly (keyof PieceExtra)[] = [
 
 /** Lo mismo que escribe `partida leer`. */
 function dump(dir: string): string {
-  const store = new Store(dir, PARAMS)
+  const store = new SavedGame(dir, PARAMS, WORLDGEN_VERSION)
   const lines: (string | number | boolean)[][] = []
   const world = store.loadWorld()
   if (world) lines.push(['mundo', world.nextId, world.worldMs, world.dayTime])
@@ -128,7 +129,7 @@ function integrity(what: string, file: string): void {
 
 function saves(): void {
   const dir = join(tmp, 'partida')
-  const store = new Store(dir, PARAMS)
+  const store = new SavedGame(dir, PARAMS, WORLDGEN_VERSION)
   store.save(sample())
   for (const identity of BANNED) store.ban(identity, 'Malo')
   check('con la partida abierta en Bun, Blood no entra', partida('leer', dir).err.includes('Otro servidor'), partida('leer', dir))
@@ -142,7 +143,7 @@ function saves(): void {
   check('Blood cambia y guarda', changed.code === 0 && changed.out !== before, changed.err)
   integrity('después de Blood', join(dir, 'world.sqlite'))
   same('lo que guardó Blood, leído por Bun', dump(dir), changed.out)
-  const again = new Store(dir, PARAMS)
+  const again = new SavedGame(dir, PARAMS, WORLDGEN_VERSION)
   again.save({ ...sample(), pieces: [], players: [], bags: [], resources: [], removedPieces: [900] })
   again.close()
   same('y otra vez Blood, después de guardar Bun', partida('leer', dir).out, dump(dir))
@@ -163,7 +164,7 @@ function saves(): void {
   const fresh = join(tmp, 'nueva')
   check('Blood crea una partida', partida('leer', fresh).code === 0)
   same('las tablas que crea Blood son las de Bun', schema(join(fresh, 'world.sqlite')), schema(join(dir, 'world.sqlite')))
-  const seeded = new Store(fresh, PARAMS)
+  const seeded = new SavedGame(fresh, PARAMS, WORLDGEN_VERSION)
   seeded.save(sample())
   seeded.close()
   same('una partida que creó Blood, usada por Bun', partida('leer', fresh).out, dump(fresh))

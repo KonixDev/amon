@@ -1,6 +1,12 @@
 # Qué cubren los casos generados
 
-`bun blood/golden/gen/todo.ts` los rehace, `--comprobar` falla si no coinciden con el TypeScript y `--detalle` cuenta los de cada función. Van aparte los de cada autor (`*-extra`, `interop-*`).
+`bun blood/golden/gen/todo.ts` los rehace, `--comprobar` falla si no coinciden con lo que da hoy el generador y `--detalle` cuenta los de cada función. Van aparte los de cada autor (`*-extra`, `interop-*`).
+
+Contra quién se compara:
+- `protocol`, `sim`, `game` y los demás: el TypeScript congelado de `shared/`.
+- `worldgen`: el mundo ya no es el del TypeScript. Los casos los da el mismo código de Blood compilado a WebAssembly (`blood/mundo`) y las pruebas los comparan con el nativo: dicen que da igual en las dos máquinas y que nadie lo cambió sin querer, no que esté bien. Que esté bien lo miran `worldgen/*_tests.blood`.
+- `sites-extra`: el servidor de TypeScript puesto sobre el mundo de Blood. Hoy todos los sitios tienen edificio, así que coinciden cuántas cajas y recicladores hay y su vida, no el lugar.
+- `sector-hashes.json`: 64 sectores de dos mundos en nativo, WASM y Chromium. Los rehace `bun blood/golden/navegador/correr.ts --guardar`.
 
 | Módulo | Casos | Por función |
 |---|---|---|
@@ -24,6 +30,6 @@ El TypeScript quedó congelado en la etapa 2. Los archivos de `casos/` no cambia
 - **`validate_placement`**: cerca de una sala cerrada contesta `NOT_AUTHORIZED`. Ningún caso tiene una sala: se prueba en `game/cards_tests.blood`.
 
 ## Con qué precisión
-- Sin seno, coseno, tangente ni `hypot` de por medio: f64 exacto. Es todo `worldgen` y `protocol`, los proyectiles y las cuentas de `game`.
+- Sin seno, coseno, tangente ni `hypot` de por medio: f64 exacto. Es todo `worldgen` (biomas incluidos) y `protocol`, los proyectiles y las cuentas de `game`.
 - Con ellos (pasos del jugador, rayos contra el mundo, formas, encastres, dispersión): igual después de redondear a f32, y 0 si da menos de 1e-9. La biblioteca de Blood y la de JavaScript difieren en 1 o 2 ulp: 83 de 545 senos probados.
 - `Structures.remove`: qué cae, sin mirar el orden. `pay_upkeep` y `upkeep_per_hour`: una cantidad 0 es lo mismo que nada.

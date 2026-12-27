@@ -30,7 +30,18 @@ def drop_vertex_color():
         bsdf = next((n for n in nodes if n.type == "BSDF_PRINCIPLED"), None)
         tex = next((n for n in nodes if n.type == "TEX_IMAGE" and n.image and "color" in n.image.name), None)
         if bsdf and tex and any(n.type in ("VERTEX_COLOR", "ATTRIBUTE") for n in nodes):
-            mat.node_tree.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+            links = mat.node_tree.links
+            links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+            if mat.name.startswith(("leaves", "needles")):
+                # El azul de su mapa de normales es espesor: aca no sirve. Y el color lo termina el tinte del juego.
+                for link in list(bsdf.inputs["Normal"].links):
+                    links.remove(link)
+                if mat.name.startswith("leaves"):
+                    tint = nodes.new("ShaderNodeMix")
+                    tint.data_type, tint.blend_type, tint.inputs["Factor"].default_value = "RGBA", "MULTIPLY", 1
+                    tint.inputs[7].default_value = (0.66, 0.78, 0.46, 1)
+                    links.new(tex.outputs["Color"], tint.inputs[6])
+                    links.new(tint.outputs[2], bsdf.inputs["Base Color"])
 
 
 x, top, gap = 0.0, 0.0, None

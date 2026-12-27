@@ -36,7 +36,7 @@ pub fn generate_tile(w: World, x0: f64, z0: f64, step: f64) -> Tile {
             heights.push(s.h.to_f32())
             river.push(s.at.river_core.to_f32())
             road.push(s.at.road_edge.to_f32())
-            site.push(s.at.site_edge.to_f32())
+            site.push(s.at.yard_edge.to_f32())
         }
     }
     let materials: Vec<u8> = Vec.filled(SIDE * SIDE * 8, 0)
@@ -52,7 +52,7 @@ pub fn generate_tile(w: World, x0: f64, z0: f64, step: f64) -> Tile {
                 slope: (gx * gx + gz * gz).sqrt(),
                 river: river[p].to_f64(),
                 road_edge: road[p].to_f64(),
-                site_edge: site[p].to_f64(),
+                yard_edge: site[p].to_f64(),
             })
             quantize(weights, mut materials, iz * SIDE + ix)
         }
@@ -67,7 +67,7 @@ priv struct Ground {
     slope: f64
     river: f64
     road_edge: f64
-    site_edge: f64
+    yard_edge: f64
 }
 
 /// Reparte el suelo entre los 8 materiales, de abajo hacia arriba. Índices según MATERIALS.
@@ -79,25 +79,46 @@ priv fn paint(g: Globals, x: f64, z: f64, at: Ground) -> [f64; 8] {
     let mix = n1 * 0.6 + n2 * 0.4
     let cliff = sample_grid(g.cliff, n, x, z)
     let moisture = sample_grid(g.moisture, n, x, z)
+    let biome = sample_biome(g, x, z)
+    // El borde de un bioma se deshace en manchas: el dibujo funde los colores, esto rompe la línea.
+    let arid = ragged(biome[Biome.ARID], mix)
+    let tundra = ragged(biome[Biome.TUNDRA], mix)
+    let snow = ragged(biome[Biome.SNOW], mix)
     let w: [f64; 8] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    cover(mut w, 1, 1.0 - smoothstep(0.34, 0.56, moisture + mix * 0.12))
+    // En el templado el pasto es verde casi en todos lados: el seco queda en manchones.
+    cover(mut w, 1, 1.0 - smoothstep(0.34, 0.56, moisture + mix * 0.12 + biome[Biome.TEMPERATE] * 0.17))
     cover(mut w, 1, smoothstep(85.0, 135.0, h + mix * 18.0) * 0.7)
-    cover(mut w, 3, smoothstep(0.15, 0.55, forest_density(g, x, z, h) + mix * 0.15) * 0.9)
+    cover(mut w, 3, smoothstep(0.15, 0.55, forest_in(g, x, z, h, biome) + mix * 0.15) * 0.9)
+    // Árido: tierra pelada con manchones de pasto seco. Tundra: brezal, con pedregullo a la vista.
+    cover(mut w, 1, arid * 0.8)
+    cover(mut w, 2, arid * smoothstep(-0.42, 0.12, n1 + n2 * 0.35))
+    cover(mut w, 1, tundra * 0.55)
+    cover(mut w, 4, tundra * smoothstep(0.34, 0.62, n1 * 0.7 + n2 * 0.5) * 0.7)
     cover(mut w, 2, smoothstep(0.42, 0.62, at.slope + mix * 0.12) * 0.75)
     cover(mut w, 4, smoothstep(105.0, 165.0, h + mix * 25.0) * 0.55)
-    cover(mut w, 7, smoothstep(158.0, 182.0, h + mix * 22.0) * (1.0 - smoothstep(0.8, 1.15, at.slope)))
+    // Nieve en lo más alto y en todo su bioma, hasta donde la pendiente la aguanta.
+    let settles = 1.0 - smoothstep(0.8, 1.15, at.slope + mix * 0.2)
+    cover(mut w, 7, smoothstep(158.0, 182.0, h + mix * 22.0) * settles)
+    cover(mut w, 7, snow * settles)
     // Costa: arena en las playas, canto rodado al pie de los acantilados.
     let shore = 1.0 - smoothstep(2.2, 4.4, h + mix * 1.3)
     cover(mut w, 6, shore * (1.0 - cliff * 0.75))
     cover(mut w, 4, shore * smoothstep(0.35, 0.8, cliff))
+    // La nieve llega hasta donde no la moja el mar.
+    cover(mut w, 7, snow * smoothstep(1.1, 2.1, h + mix * 0.8) * settles * 0.85)
     cover(mut w, 5, smoothstep(0.72, 1.0, at.slope + mix * 0.14))
     cover(mut w, 4, at.river)
     cover(mut w, 2, (1.0 - smoothstep(0.2, 2.6, at.road_edge + mix * 0.8)) * 0.8)
     cover(mut w, 4, 1.0 - smoothstep(-0.8, 0.5, at.road_edge + mix * 0.5))
-    cover(mut w, 2, (1.0 - smoothstep(-6.0, 5.0, at.site_edge + mix * 4.0)) * 0.6)
-    cover(mut w, 4, (1.0 - smoothstep(-14.0, -3.0, at.site_edge + mix * 6.0)) * 0.6)
+    cover(mut w, 2, (1.0 - smoothstep(-6.0, 5.0, at.yard_edge + mix * 4.0)) * 0.6)
+    cover(mut w, 4, (1.0 - smoothstep(-14.0, -3.0, at.yard_edge + mix * 6.0)) * 0.6)
+    // Caminos y patios a medio tapar: la huella se sigue viendo.
+    cover(mut w, 7, snow * smoothstep(-2.6, 1.6, at.road_edge.min(at.yard_edge * 0.25) + mix * 1.6) * 0.8 * (1.0 - at.river) * settles * smoothstep(1.1, 2.1, h))
     w
 }
+
+@inline
+priv fn ragged(weight: f64, mix: f64) -> f64 { smoothstep(0.22, 0.78, weight + mix * 0.34 * (1.0 - (weight * 2.0 - 1.0).abs())) }
 
 @inline
 priv fn cover(mut w: [f64; 8], material: u64, alpha: f64) {
@@ -235,6 +256,18 @@ priv fn scatter(w: World, sx: u32, sz: u32, x0: f64, z0: f64, heights: [f32]) ->
     s.props
 }
 
+/// Lo que cambia de un bioma a otro (`Biome`). Nieve y árido son de mineral; el templado, de madera y tela.
+priv const NODE_CHANCE: [f64; 4] = [0.7, 1.7, 0.95, 1.8]
+priv const NODE_METAL: [f64; 4] = [0.0, 0.0, 0.02, 0.16]
+priv const NODE_SULFUR: [f64; 4] = [0.0, 0.17, 0.0, 0.05]
+/// Rocas de más, en los lugares donde podría ir una.
+priv const ROCK_EXTRA: [f64; 4] = [0.0, 0.035, 0.02, 0.012]
+/// Árboles sueltos fuera del bosque, arbustos (tela) sueltos y del borde del bosque, y árboles secos de más.
+priv const LONE_TREE: [f64; 4] = [0.0, 0.013, 0.008, 0.006]
+priv const LONE_BUSH: [f64; 4] = [0.02, 0.011, 0.009, 0.004]
+priv const EDGE_BUSH: [f64; 4] = [0.3, 0.1, 0.1, 0.08]
+priv const DEAD_EXTRA: [f64; 4] = [0.0, 0.16, 0.05, 0.05]
+
 /// Nodos de mineral: uno cada 32 × 32 m como mucho, a 12 m o más entre sí.
 priv fn scatter_nodes(g: Globals, mut s: Scatter, heights: [f32], l: Layer) {
     for i in 0..l.per * l.per {
@@ -245,9 +278,11 @@ priv fn scatter_nodes(g: Globals, mut s: Scatter, heights: [f32], l: Layer) {
         let x = s.x0 + p.lx
         let z = s.z0 + p.lz
         let rocky = clamp(sample_grid(g.rough, g.n.to_u64(), x, z) * 0.5 + slope * 0.7 + smoothstep(20.0, 90.0, y) * 0.35, 0.0, 1.0)
-        if p.a > 0.16 + rocky * 0.55 || !is_open(g, x, z, 3.0) { continue }
-        let metal = 0.24 + rocky * 0.16
-        let sulfur = 0.1 + smoothstep(25.0, 110.0, y) * 0.2
+        let biome = sample_biome(g, x, z)
+        let chance = (0.16 + rocky * 0.55) * blend(biome, NODE_CHANCE)
+        if p.a > chance || !is_open(g, x, z, 3.0) { continue }
+        let metal = 0.24 + rocky * 0.16 + blend(biome, NODE_METAL)
+        let sulfur = 0.1 + smoothstep(25.0, 110.0, y) * 0.2 + blend(biome, NODE_SULFUR)
         let kind = if p.b < sulfur { PropKind.SULFUR_NODE } else if p.b < sulfur + metal { PropKind.METAL_NODE } else { PropKind.STONE_NODE }
         add_prop(mut s, kind, p, y, 0.85 + p.a * 0.4)
     }
@@ -264,8 +299,8 @@ priv fn scatter_rocks(g: Globals, mut s: Scatter, heights: [f32], l: Layer) {
         let z = s.z0 + p.lz
         let cliff = sample_grid(g.cliff, g.n.to_u64(), x, z)
         let coast = (1.0 - smoothstep(1.0, 5.0, y)) * (0.04 + cliff * 0.45)
-        let chance = coast + smoothstep(0.4, 0.9, slope) * 0.5 + smoothstep(90.0, 170.0, y) * 0.16 + 0.015
-        // `s.solid` todavía es 0, igual que en TypeScript: `blocked` no frena a ninguna en esta capa.
+        let chance = coast + smoothstep(0.4, 0.9, slope) * 0.5 + smoothstep(90.0, 170.0, y) * 0.16 + 0.015 + blend(sample_biome(g, x, z), ROCK_EXTRA)
+        // `s.solid` todavía es 0: `blocked` no frena a ninguna en esta capa.
         if p.a > chance || !is_open(g, x, z, 5.0) || blocked(s, p, 7.0) { continue }
         add_prop(mut s, if p.b < 0.35 { PropKind.ROCK_LARGE } else { PropKind.ROCK_MEDIUM }, p, y, 0.7 + p.b * 0.75)
     }
@@ -281,16 +316,18 @@ priv fn scatter_plants(g: Globals, mut s: Scatter, heights: [f32], l: Layer) {
         if slope > 0.7 { continue }
         let x = s.x0 + p.lx
         let z = s.z0 + p.lz
-        let density = forest_density(g, x, z, y)
-        let tree = density * 0.62 * (1.0 - smoothstep(0.45, 0.7, slope))
-        let bush = 0.012 + density * (1.0 - density) * 0.22
+        let biome = sample_biome(g, x, z)
+        let density = forest_in(g, x, z, y, biome)
+        // Más arriba no crece nada, tampoco suelto.
+        let tree = (density * 0.62 + blend(biome, LONE_TREE) * (1.0 - smoothstep(90.0, 130.0, y))) * (1.0 - smoothstep(0.45, 0.7, slope))
+        let bush = blend(biome, LONE_BUSH) + density * (1.0 - density) * blend(biome, EDGE_BUSH)
         if p.a > tree + bush || !is_open(g, x, z, 2.2) || blocked(s, p, 3.0) { continue }
         if p.a > tree {
             if y < 120.0 { add_prop(mut s, PropKind.BUSH, p, y, 0.7 + p.b * 0.6) }
             continue
         }
         // El límite del bosque y los bordes ralos tienen más árboles secos.
-        let dead = 0.03 + (1.0 - density) * 0.09 + smoothstep(80.0, 130.0, y) * 0.12
+        let dead = 0.03 + (1.0 - density) * 0.09 + smoothstep(80.0, 130.0, y) * 0.12 + blend(biome, DEAD_EXTRA)
         let high = smoothstep(25.0, 95.0, y)
         let which = (p.b - dead) / (1.0 - dead)
         let kind = if p.b < dead { PropKind.DEAD_TREE } else if which < 0.5 - high * 0.35 { PropKind.PINE_A } else if which < 0.8 - high * 0.3 { PropKind.PINE_B } else { PropKind.PINE_C }

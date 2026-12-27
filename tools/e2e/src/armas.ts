@@ -1,7 +1,7 @@
 /** Las armas y herramientas de la etapa 2 en el juego de verdad: hacha de metal, ballesta, subfusil, escopeta y jeringa. */
 import { Button, ItemId } from '@amon/shared/protocol'
 import { addItem, createInventory } from '@amon/shared/game'
-import { createWorld, heightAt } from '@amon/shared/worldgen'
+import { createWorld, heightAt } from '../../mundo.ts'
 import type { Amon } from './lib.ts'
 import {
   TestServer, check, countOf, eventually, look, lookAt, named, openChrome, press, scenario, select, shot, stateOf, submitEntry, use,

@@ -4,7 +4,7 @@
 import type { Page } from 'playwright'
 import { createInventory } from '@amon/shared/game'
 import { ActionCode, ItemId, PieceKind, PieceState } from '@amon/shared/protocol'
-import { createWorld, heightAt } from '@amon/shared/worldgen'
+import { createWorld, heightAt } from '../../mundo.ts'
 import { TestServer, check, countOf, eventually, look, openChrome, scenario, select, shot, stateOf, submitEntry, use, waitForGame } from './lib.ts'
 import type { State } from './lib.ts'
 import { findPlace } from './lugar.ts'

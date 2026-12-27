@@ -42,7 +42,7 @@ Un paquete no usa a otro que no esté en su `package.blood`. `caps: []` en todo 
 `server/game/` se reparte en `core` (estado y avisos), `players` (jugadores, combate, recursos, bucle), `build` (construcción, armario, cerraduras, explosivos) y `craft` (fabricación, contenedores, bolsas, sitios). El estado es un solo `Core`; se pasa él y el número de lo que se toca. Las filas se editan en su lugar: `if g.players.at(id) is .Some(i) { g.players.rows[i].hp -= 5 }`; `i` no se guarda de una llamada a otra.
 
 ## Casos generados
-`golden/gen/<modulo>.ts` corre el TypeScript actual y escribe `golden/casos/<modulo>.txt` (formato en `golden/golden.blood`). Cada módulo tiene un `golden_tests.blood` que los recorre: `std.sys.Fs.read_text("golden/casos/<modulo>.txt")` (la raíz es `blood/`). El nombre de cada caso es el de la función en Blood y los argumentos van en el orden de su firma.
+`golden/gen/<modulo>.ts` corre el TypeScript actual (los del mundo, el `.wasm` de `mundo/`, que las pruebas comparan con el nativo) y escribe `golden/casos/<modulo>.txt` (formato en `golden/golden.blood`). Cada módulo tiene un `golden_tests.blood` que los recorre: `std.sys.Fs.read_text("golden/casos/<modulo>.txt")` (la raíz es `blood/`). El nombre de cada caso es el de la función en Blood y los argumentos van en el orden de su firma.
 
 ## Estado en WASM
 Blood no tiene variables globales: el estado vive en una caja (`std.hot.box_new`) y cada `@export` recibe su número. Se saca con `box_take`, se usa y se devuelve con `box_put`. Por eso JavaScript nunca llama a un `@export` mientras corre otro: el puente encola.
@@ -69,6 +69,13 @@ amon_query(h, name: [u8], args: [u8], mut out: [u8]) -> u32     `window.__amon`:
 
 worker.wasm:  amon_worker_init() -> u64 · amon_worker_message(h, data: [u8], blob: u32)
 ```
+
+## Mundo v2
+`WORLDGEN_VERSION` 2; el TypeScript se quedó en la 1. Lo que se aparta de `docs/CONTRATOS.md` §4:
+- **`biome_at(w, x, z) -> [f64; 4]`:** pesos que suman 1, en el orden de `Biome`: 0 templado, 1 árido, 2 tundra, 3 nieve. `Globals.biome` los guarda por nodo de 16 m, 4 bytes que suman 255; en `globals_to_bytes` va después de `moisture`.
+- **`Globals.sites`:** primero los tipos 0–5, después 8 `TRADING_POST` (radio 40, llano, con camino), y al final 7 `LARGE_CAVE` (radio 72; un camino llega hasta el borde) y 6 `SMALL_CAVE` (radio 36). Las cuevas no aplanan ni limpian: `y` es la altura natural del centro. `sites_of` da los que tienen edificio (`has_building`) y `reserved_sites_of`, los demás.
+- **Aparición:** playas templadas o de tundra de la isla principal.
+- **`PropKind` y `MATERIALS` no cambian:** cardones, espinillos y matas secas son aspecto de los pinos y arbustos de siempre (`nature/species.blood`); el brezo y el desierto, capas que son solo del dibujo.
 
 ## Mapa
 - **Celda:** 128 m. Columna de oeste a este con letras (A…Z, AA…) y fila de norte a sur desde la 1: `amon.ui.cell_name`.

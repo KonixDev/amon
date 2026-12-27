@@ -64,8 +64,8 @@ export class Cases {
   private readonly lines: string[] = []
   private readonly seen = new Set<string>()
   readonly counts = new Map<string, number>()
-  constructor(readonly module: string, notes: readonly string[] = []) {
-    this.lines.push(`# Generado por blood/golden/gen/${module}.ts con el código de shared/: no se edita a mano.`)
+  constructor(readonly module: string, notes: readonly string[] = [], source = 'el código de shared/') {
+    this.lines.push(`# Generado por blood/golden/gen/${module}.ts con ${source}: no se edita a mano.`)
     for (const note of notes) this.lines.push(`# ${note}`)
   }
   /** Una entrada repetida no suma nada: se escribe una sola vez. */

@@ -2,16 +2,16 @@
  * Cuánto tarda un cuadro sin el tope de la pantalla y, con `--partes`, cuánto se ahorra al apagar cada efecto. Los relojes
  * de la placa no sirven en una Mac: las pasadas se superponen. Carga la página una sola vez. Con la máquina tranquila:
  *
- *   bun blood/scripts/gpu.ts [--calidad high] [--vistas camino,bosque] [--pantallas 1920x1080x1,1512x860x2] [--partes] [--cliente carpeta]
+ *   bun blood/scripts/gpu.ts [--calidad high] [--vistas camino,bosque] [--pantallas 1920x1080x1,1512x860x2] [--partes] [--cliente carpeta] [--semilla 7] [--mapa 4096]
  *
+ * También hay una vista por bioma: `--vistas templado,arido,tundra,nieve`.
  * El tamaño que importa es el del canvas (`→`): lo elige el juego.
  */
 import { join, resolve } from 'node:path'
 import { chromium } from 'playwright'
-import { createWorld } from '../../shared/src/worldgen/index.ts'
 import { staticPath } from '../../server/src/http.ts'
-import { findViews } from '../../tools/medir/src/capturas.ts'
-import { road } from './lugares.ts'
+import { createWorld } from '../mundo/index.ts'
+import { biomeViews, isBiome, road, sizeOf } from './lugares.ts'
 
 const args = process.argv.slice(2)
 const option = (name: string, fallback: string): string => {
@@ -19,9 +19,14 @@ const option = (name: string, fallback: string): string => {
   return at < 0 ? fallback : args[at + 1] ?? fallback
 }
 const dist = resolve(option('cliente', join(import.meta.dir, '../dist/client')))
-const world = createWorld({ seed: 7, size: 4096 })
+// Lo mira `tools/mundo.ts` para saber que el mundo es el de Blood.
+process.env['AMON_CLIENT'] = dist
+const { findViews } = await import('../../tools/medir/src/capturas.ts')
+const seed = Number(option('semilla', '7'))
+const size = sizeOf(option('mapa', '4096'))
+const world = createWorld({ seed, size })
 const wanted = option('vistas', 'camino,bosque,pradera').split(',')
-const views = [road(world), ...findViews(world)].filter((v) => wanted.includes(v.name))
+const views = [...[road(world), ...findViews(world)].filter((v) => wanted.includes(v.name)), ...wanted.filter(isBiome).map((name) => biomeViews(world, name)[0]!)]
 const screens = option('pantallas', '1920x1080x1,1512x860x2').split(',').map((s) => s.split('x').map(Number) as [number, number, number])
 
 /** Número de `Opt` (`blood/ui/options.blood`) y el valor con el que se prueba sin ese efecto. */
@@ -54,7 +59,7 @@ try {
   const cdp = await page.context().newCDPSession(page)
   const quality = option('calidad', 'high')
   const begin = Date.now()
-  await page.goto(`http://127.0.0.1:${server.port}/?volar=1&semilla=7&mapa=4096&calidad=${quality}&limpio=1&hora=${option('hora', '0.42')}`)
+  await page.goto(`http://127.0.0.1:${server.port}/?volar=1&semilla=${seed}&mapa=${size}&calidad=${quality}&limpio=1&hora=${option('hora', '0.42')}`)
   const ready = async (): Promise<void> => {
     await page.waitForFunction(() => (window as unknown as { __amon: Handle }).__amon.settled(), undefined, { timeout: 20_000 })
   }

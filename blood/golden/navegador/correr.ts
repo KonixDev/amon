@@ -1,18 +1,22 @@
 /**
  * El mundo de Blood tiene que dar lo mismo en todos lados: compila `amon.worldgen` nativo y para WebAssembly, saca
- * los hashes de 64 sectores y los compara con los guardados. Equivale a `tools/browser-hash/run.ts`.
+ * los hashes de 64 sectores y los compara con los de `golden/casos/sector-hashes.json`.
  *
  *   bun blood/golden/navegador/correr.ts                    nativo, WASM en Bun y WASM en Chromium
  *   bun blood/golden/navegador/correr.ts --sin-navegador    sin Chromium
+ *   bun blood/golden/navegador/correr.ts --guardar          rehace los guardados, si todos dan lo mismo
+ *
+ * `--guardar` es solo para cuando el mundo cambió a propósito, con `WORLDGEN_VERSION` nueva en `config/config.blood`.
  */
 import { cp, mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import saved from '../../../shared/test/sector-hashes.json'
+import saved from '../casos/sector-hashes.json'
 import { sectorsOf, wasmHashes } from './hashes.ts'
 
 const root = join(import.meta.dir, '../..')
 const useBrowser = !process.argv.includes('--sin-navegador')
+const save = process.argv.includes('--guardar')
 
 function run(command: string[], what: string): string {
   const { exitCode, stdout, stderr } = Bun.spawnSync(command)
@@ -71,15 +75,28 @@ try {
   ]
   if (useBrowser) results.push(await inChromium(wasm))
 
-  saved.worlds.forEach(({ seed, size, hashes }, w) => {
+  const version = Number(/WORLDGEN_VERSION: u16 = (\d+)/.exec(await Bun.file(join(copy, 'config/config.blood')).text())?.[1])
+  if (!save && saved.worldgenVersion !== version) {
+    failures++
+    console.error(`MAL lo guardado es de la versión ${saved.worldgenVersion} del mundo y config.blood dice ${version}: --guardar`)
+  }
+  // Al guardar, la vara es el nativo.
+  const expected = save ? saved.worlds.map((world, w) => ({ ...world, hashes: results[0]!.hashes[w]! })) : saved.worlds
+  expected.forEach(({ seed, size, hashes }, w) => {
     for (const result of results) {
       const got = result.hashes[w] ?? []
       const wrong = hashes.flatMap((hash, i) => (got[i] === hash ? [] : [i]))
       failures += wrong.length
-      console.log(`${wrong.length === 0 ? 'OK ' : 'MAL'} semilla ${seed}, ${size} m: ${hashes.length - wrong.length}/${hashes.length} iguales a lo guardado en ${result.name}`)
-      for (const i of wrong.slice(0, 5)) console.error(`  sector ${i} (${sectorsOf(size)[i]!.join(', ')}): ${got[i]} · guardado ${hashes[i]}`)
+      console.log(`${wrong.length === 0 ? 'OK ' : 'MAL'} semilla ${seed}, ${size} m: ${hashes.length - wrong.length}/${hashes.length} iguales ${save ? 'al nativo' : 'a lo guardado'} en ${result.name}`)
+      for (const i of wrong.slice(0, 5)) console.error(`  sector ${i} (${sectorsOf(size)[i]!.join(', ')}): ${got[i]} · ${save ? 'nativo' : 'guardado'} ${hashes[i]}`)
     }
   })
+  if (save && failures === 0) {
+    const lines = expected.map((world) => `    ${JSON.stringify(world)}`).join(',\n')
+    const path = join(root, 'golden/casos/sector-hashes.json')
+    await Bun.write(path, `{\n  "worldgenVersion": ${version},\n  "worlds": [\n${lines}\n  ]\n}\n`)
+    console.log(`Guardado ${path}`)
+  }
 } finally {
   await rm(copy, { recursive: true, force: true })
 }

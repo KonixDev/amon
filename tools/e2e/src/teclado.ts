@@ -5,7 +5,7 @@
 import { join } from 'node:path'
 import type { Page } from 'playwright'
 import { Button, ItemId } from '@amon/shared/protocol'
-import { createWorld, heightAt } from '@amon/shared/worldgen'
+import { createWorld, heightAt } from '../../mundo.ts'
 import {
   TestServer, check, closeAll, eventually, lookAt, named, openChrome, press, scenario, select, shot, stateOf, submitEntry, use, waitForGame,
 } from './lib.ts'

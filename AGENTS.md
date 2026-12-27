@@ -18,7 +18,7 @@
 
 ## Generación del mundo
 - En `shared/src/worldgen/` solo `+ - * /`, enteros y `Math.sqrt/floor/abs/min/max/imul`. Un test recorre el AST y falla con cualquier otra cosa.
-- Si cambia el mundo que sale de una semilla: subir `WORLDGEN_VERSION` y regenerar los hashes con `bun tools/browser-hash/update.ts`. Si no querías cambiarlo, el test en rojo es un bug tuyo.
+- Si cambia el mundo que sale de una semilla: subir `WORLDGEN_VERSION` y regenerar los hashes con `bun tools/browser-hash/update.ts`. En Blood, que tiene su propio mundo, los pasos están en `blood/README.md`, «Los biomas». Si no querías cambiarlo, el test en rojo es un bug tuyo.
 - Nunca reordenar `PROP_KINDS`, `MATERIALS`, `SITE_KINDS` ni los números de `protocol/enums.ts`: se agrega al final.
 
 ## Cómo probar

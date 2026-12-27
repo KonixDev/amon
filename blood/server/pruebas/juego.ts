@@ -11,15 +11,14 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createStarterInventory } from '../../../shared/src/game/index.ts'
-import { createWorld, heightAt } from '../../../shared/src/worldgen/index.ts'
-import { Store } from '../../../server/src/store.ts'
 import { modeFor } from '../../../tools/bots/src/behaviors.ts'
-import { runBots } from '../../../tools/bots/src/run.ts'
+import { SavedGame } from '../../../tools/partida.ts'
+import { WORLDGEN_VERSION, createWorld, heightAt } from '../../mundo/index.ts'
 
 const ROOT = join(import.meta.dir, '../../..')
 const COUNT = Number(process.env['JUGADORES'] ?? '5')
 const SECONDS = Number(process.env['SEGUNDOS'] ?? '20')
-const PARAMS = { seed: 7, size: 2048 } as const
+const PARAMS = { seed: 123, size: 2048 } as const
 const tmp = mkdtempSync(join(tmpdir(), 'amon-juego-'))
 let failed = 0
 
@@ -46,13 +45,13 @@ function freePort(): Promise<number> {
 }
 
 /** El llano sin sitio de `blood/server/game/core/flat_tests.blood`: los sitios tienen edificio y ahí no se ven entre todos. */
-const FLAT = { x: 100, z: -646 } as const
+const FLAT = { x: 150, z: -125 } as const
 
 /** Todos en ronda en el llano, con el equipo de prueba. */
 function together(dir: string, tokens: readonly Uint8Array[]): void {
   mkdirSync(dir)
   const world = createWorld(PARAMS)
-  const store = new Store(dir, PARAMS)
+  const store = new SavedGame(dir, PARAMS, WORLDGEN_VERSION)
   store.save({
     world: { nextId: 1000, worldMs: 0, dayTime: 0.4 }, pieces: [], removedPieces: [], bags: [], removedBags: [], resources: [], removedResources: [],
     players: tokens.map((token, i) => {
@@ -68,6 +67,9 @@ function together(dir: string, tokens: readonly Uint8Array[]): void {
 }
 
 const binary = process.env['SERVIDOR'] ?? build()
+// Así saben los bots que el mundo es el de Blood: `tools/mundo.ts`.
+process.env['AMON_SERVIDOR'] = binary
+const { runBots } = await import('../../../tools/bots/src/run.ts')
 const port = await freePort()
 const data = join(tmp, 'datos')
 const tokens = Array.from({ length: COUNT }, (_, i) => new Uint8Array(32).fill(i + 1))

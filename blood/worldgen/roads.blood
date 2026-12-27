@@ -6,8 +6,11 @@ priv const MAX_GRADE: f64 = 0.16
 
 /// La red en construcción y los datos de trabajo de cada búsqueda.
 priv struct RoadNet {
+    n: u64
     node_of: Vec<u32>
     nodes: Vec<u32> = []
+    /// Celdas por las que no se pasa: el disco de cada cueva.
+    closed: Vec<bool>
     /// De a dos: los nodos de cada tramo.
     edges: Vec<u32> = []
     links: Vec<Vec<u32>> = []
@@ -50,7 +53,7 @@ priv fn connect_sites(mut r: RoadNet, g: Globals, ground: [f32], river_dist: [f3
             let z = iz + NZ[k]
             if x < 1 || z < 1 || x >= side - 1 || z >= side - 1 { continue }
             let j = (z * side + x).to_u64()
-            if ground[j].to_f64() < 1.6 || g.coast[j] < 14.0 { continue }
+            if ground[j].to_f64() < 1.6 || g.coast[j] < 14.0 || r.closed[j] { continue }
             let length = ND[k] * CELL
             let grade = (ground[j].to_f64() - ground[i].to_f64()).abs() / length
             let steep = grade / 0.09
@@ -82,9 +85,30 @@ priv fn connect_sites(mut r: RoadNet, g: Globals, ground: [f32], river_dist: [f3
     }
 }
 
-/// Árbol mínimo (Prim) por isla, por distancia en línea recta.
-priv fn join_sites(mut r: RoadNet, g: Globals, ground: [f32], island: [u32], river_dist: [f32], sites: [f32], cell_of: [u32]) {
-    let count = cell_of.len()
+/// La celda en la que está cada sitio de los primeros `count`.
+priv fn site_cells(n: u64, sites: [f32], count: u64) -> Vec<u32> {
+    let half = (n - 1).to_f64() * CELL * 0.5
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for s in 0..count {
+        let iz = ((sites[s * 5 + 2].to_f64() + half) / CELL + 0.5).floor().to_u64()
+        let ix = ((sites[s * 5].to_f64() + half) / CELL + 0.5).floor().to_u64()
+        out.push((iz * n + ix).to_u32())
+    }
+    out
+}
+
+/// Une los sitios de cada isla con caminos que esquivan pendientes, agua y mar: árbol mínimo (Prim), por distancia en
+/// línea recta.
+priv fn join_sites(g: Globals, ground: [f32], island: [u32], river_dist: [f32], sites: [f32]) -> RoadNet {
+    let n = g.n.to_u64()
+    let count = sites.len() / 5
+    let cell_of = site_cells(n, sites, count)
+    let r = RoadNet {
+        n, node_of: Vec.filled(n * n, NONE), closed: Vec.filled(n * n, false),
+        cost: Vec.filled(n * n, 0.0),
+        stamp: Vec.filled(n * n, 0),
+        from: Vec.filled(n * n, 0),
+    }
     let joined: Vec<bool> = Vec.filled(count, false)
     for s in 0..count {
         if joined[s] { continue }
@@ -113,28 +137,26 @@ priv fn join_sites(mut r: RoadNet, g: Globals, ground: [f32], island: [u32], riv
             connect_sites(mut r, g, ground, river_dist, cell_of[a], cell_of[b])
         }
     }
+    r
 }
 
-/// Une los sitios de cada isla con caminos que esquivan pendientes, agua y mar.
-priv fn build_roads(g: Globals, ground: [f32], island: [u32], river_dist: [f32], sites: [f32]) -> Vec<f32> {
-    let n = g.n.to_u64()
-    let half = (n - 1).to_f64() * CELL * 0.5
-    let count = sites.len() / 5
-    let cell_of: Vec<u32> = Vec.with_capacity(count)
-    for s in 0..count {
-        let iz = ((sites[s * 5 + 2].to_f64() + half) / CELL + 0.5).floor().to_u64()
-        let ix = ((sites[s * 5].to_f64() + half) / CELL + 0.5).floor().to_u64()
-        cell_of.push((iz * n + ix).to_u32())
-    }
-    let r = RoadNet {
-        node_of: Vec.filled(n * n, NONE),
-        cost: Vec.filled(n * n, 0.0),
-        stamp: Vec.filled(n * n, 0),
-        from: Vec.filled(n * n, 0),
-    }
-    join_sites(mut r, g, ground, island, river_dist, sites, cell_of)
+/// Metros hasta el camino más cercano, en la grilla gruesa.
+priv fn road_distance(r: RoadNet) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(r.n * r.n, 1e9)
+    for cell in r.nodes { out[cell] = 0.0 }
+    chamfer(mut out, r.n)
+    out
+}
 
-    // Suaviza la traza y después el perfil. Los sitios quedan fijos.
+/// Suaviza la traza y el perfil de la red y la pasa a tramos.
+priv fn finish_roads(r: RoadNet, ground: [f32], sites: [f32]) -> Vec<f32> {
+    let n = r.n
+    let half = (n - 1).to_f64() * CELL * 0.5
+    // Las cuevas van al final y no aplanan nada: el camino no se acomoda a ellas.
+    let count: u64 = 0
+    while count < sites.len() / 5 && !is_cave(sites[count * 5 + 4].to_u8()) { count += 1 }
+    let cell_of = site_cells(n, sites, count)
+    // Los sitios quedan fijos.
     let total = r.nodes.len()
     let px: Vec<f64> = Vec.with_capacity(total)
     let pz: Vec<f64> = Vec.with_capacity(total)

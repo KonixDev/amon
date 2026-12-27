@@ -5,8 +5,8 @@ import type { PieceCollider } from '@amon/shared/game'
 import type { BuildPiece } from '@amon/shared/protocol'
 import { propColliderAt } from '@amon/shared/sim'
 import type { Collider, CollisionWorld, CylinderCollider } from '@amon/shared/sim'
-import { PropKind, createWorld, forestAt, generateSector, groundFromHeights, heightAt, waterLevelAt } from '@amon/shared/worldgen'
-import type { World, WorldParams } from '@amon/shared/worldgen'
+import { PropKind, createWorld, forestAt, generateSector, groundFromHeights, heightAt, waterLevelAt } from '../../mundo.ts'
+import type { World, WorldParams } from '../../mundo.ts'
 
 interface Sector {
   heights: Float32Array

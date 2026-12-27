@@ -70,7 +70,7 @@ function demo({ ui = {}, stash = {}, rest = {} }: Patch): DemoState {
   }
 }
 
-const info: ServerInfo = { name: 'Archipiélago', players: 3, maxPlayers: 50, password: false, protocol: 2, worldgen: 1 }
+const info: ServerInfo = { name: 'Archipiélago', players: 3, maxPlayers: 50, password: false, protocol: 2, worldgen: 2 }
 const owner: HostStatus = { game: { name: 'Partida de Ana', port: 28900, password: '', size: 4096 }, saved: false, addresses: ['192.168.0.10', '10.0.0.4'] }
 const own: ClaimInfo = { state: ClaimState.Own, upkeepSec: 93_600, at: NOW }
 const cupboard = { container: box(PieceKind.ToolCupboard, [[0, ItemId.Wood, 500], [1, ItemId.Stone, 300]]) }

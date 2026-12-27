@@ -1,6 +1,9 @@
 /**
  * Rehace todos los archivos de casos. Con `--comprobar` deja todo como estaba y falla si lo guardado no
- * coincide con lo que da hoy el TypeScript; con `--detalle` dice cuántos casos tiene cada función.
+ * coincide con lo que da hoy el generador; con `--detalle` dice cuántos casos tiene cada función.
+ *
+ * Los de `worldgen` y `sites-extra` salen del mundo de Blood (`blood/mundo`, que compila a WASM: hacen falta Blood y
+ * `wasm-ld`); los demás, del TypeScript de `shared/`.
  */
 import { basename, join } from 'node:path'
 import type { Cases } from './formato.ts'
@@ -9,12 +12,13 @@ const check = process.argv.includes('--comprobar')
 const detail = process.argv.includes('--detalle')
 const casesPath = (name: string): string => join(import.meta.dir, `../casos/${name}.txt`)
 const read = async (path: string): Promise<string | null> => (await Bun.file(path).exists() ? Bun.file(path).text() : null)
+const fromBlood: readonly string[] = ['worldgen', 'sites-extra']
 let failures = 0
 
 function report(name: string, saved: string | null, text: string): void {
   if (check && saved !== text) {
     failures++
-    console.error(`MAL ${name}.txt no coincide con lo que da el TypeScript: bun blood/golden/gen/todo.ts`)
+    console.error(`MAL ${name}.txt no coincide con lo que da hoy ${fromBlood.includes(name) ? 'el mundo de Blood' : 'el TypeScript'}: bun blood/golden/gen/todo.ts`)
   } else console.log(`OK  ${name}: ${text.split('\n').filter((line) => line !== '' && !line.startsWith('#')).length} renglones, ${text.length} bytes`)
 }
 

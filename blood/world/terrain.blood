@@ -1,4 +1,4 @@
-/// El suelo dibujado: material con nueve capas (las ocho del mundo y el canto rodado) y las baldosas en la GPU.
+/// El suelo dibujado: material con once capas (las ocho del mundo, el canto rodado, el brezal y el desierto) y las baldosas en la GPU.
 ///
 /// Lecturas de textura por píxel, sin contar luz ni niebla: cerca, 6 de ruido y de 2 a 4 (2,6 en promedio) por material presente (lo normal
 /// son dos o tres materiales); en un acantilado, roca en dos caras y dos escalas; a más de `GROUND_NEAR` metros, 2 por
@@ -63,7 +63,7 @@ const GROUND_LOOK: str = r#"
 #define SHINGLE_LIMIT 80.0, 100.0
 // Relieve por paralaje: metros hasta donde llega, y hondura en metros de cada material.
 #define DEEP_REACH 8.0, 14.0
-#define DEEP_BY_LAYER float[ 9 ]( 0.030, 0.030, 0.045, 0.050, 0.035, 0.0, 0.040, 0.060, 0.070 )
+#define DEEP_BY_LAYER float[ 11 ]( 0.030, 0.030, 0.045, 0.050, 0.035, 0.0, 0.040, 0.060, 0.070, 0.050, 0.025 )
 // Sombra propia: cuánta, contra el sol y con el cielo cubierto.
 #define DEEP_SHADE 0.85
 #define DEEP_SHADE_SKY 0.4
@@ -71,14 +71,24 @@ const GROUND_LOOK: str = r#"
 #define MICRO_SCALE 5.3
 #define MICRO_BUMP 0.55
 #define MICRO_REACH 3.0, 8.0
+// Biomas: desde y hasta qué peso cambia el suelo.
+#define LAND_EDGE 0.3, 0.7
+// La roca y el pasto seco del árido, y el pasto que queda entre el brezo.
+#define ARID_ROCK vec3( 2.05, 1.62, 1.18 )
+#define ARID_GRASS vec3( 1.32, 1.12, 0.82 )
+#define TUNDRA_GRASS vec3( 1.42, 0.88, 0.46 )
+#define MILD_GRASS vec3( 0.74, 1.04, 0.72 )
+#define ARID_TRACK vec3( 1.62, 1.28, 0.94 )
+// Liquen anaranjado en los rellanos de la tundra.
+#define TUNDRA_MOSS vec3( 0.200, 0.098, 0.026 )
 "#
 
 const GROUND_PARS: str = r#"
 uniform sampler2DArray groundColor;
 uniform sampler2DArray groundDetail;
 uniform sampler2D roadMap;
-uniform float groundScale[ 9 ];
-uniform vec3 groundTint[ 9 ];
+uniform float groundScale[ 11 ];
+uniform vec3 groundTint[ 11 ];
 uniform vec2 forestFade;
 uniform float roadScale;
 uniform float groundLevel;
@@ -86,7 +96,10 @@ varying vec4 vMatA;
 varying vec4 vMatB;
 varying vec3 vWorld;
 varying vec3 vWorldNormal;
+varying vec4 vLand;
 vec3 gAlbedo; vec3 gNormal; float gRough; float gAo; float gHeight; float gPuddle; float gShade; vec2 gShift;
+// Templado, árido, tundra y nieve en este punto, con el borde roto.
+vec4 gLand;
 
 // Una repetición de la textura, corrida (y girada, si `spin`) según el número de zona.
 void groundRead( int layer, vec2 p, vec2 dx, vec2 dy, float index, bool spin, out vec4 c, out vec4 d, out vec2 b ) {
@@ -254,6 +267,8 @@ void groundAdd( int layer, float w, vec3 n, vec3 axis, vec3 dpx, vec3 dpy, vec2 
     bump = vec3( b.x, 0.0, b.y );
   }
   c.rgb *= groundTint[ layer ];
+  if ( layer < 2 ) c.rgb *= mix( vec3( 1.0 ), ARID_GRASS, gLand.y ) * mix( vec3( 1.0 ), TUNDRA_GRASS, gLand.z ) * mix( vec3( 1.0 ), MILD_GRASS, gLand.x );
+  if ( layer == 4 || layer == 8 ) c.rgb *= mix( vec3( 1.0 ), ARID_TRACK, gLand.y );
   // Las placas más claras del camino, apagadas.
   if ( layer == 4 ) c.rgb /= 0.75 + GROUND_STONES * dot( c.rgb, vec3( 0.333 ) );
   if ( layer == 5 ) {
@@ -272,10 +287,13 @@ void groundAdd( int layer, float w, vec3 n, vec3 axis, vec3 dpx, vec3 dpy, vec2 
     c.rgb = mix( c.rgb, c.rgb * vec3( 1.12, 1.0, 0.84 ), smoothstep( 0.5, 0.7, strata ) * 0.6 );
     c.rgb *= 1.0 - ROCK_STAINS * smoothstep( 0.52, 0.72, stain ) * steep;
     bump.y += ( strata - 0.5 ) * ROCK_LEDGE * steep;
+    c.rgb *= mix( vec3( 1.0 ), ARID_ROCK, gLand.y );
     // Musgo y pasto corto en los rellanos.
     float up = n.y + bump.y * 1.2 + ( d.a - 0.5 ) * 0.35;
-    float moss = smoothstep( 0.86, 0.96, up + ( zone.x - 0.5 ) * 0.7 ) * MOSS_MAX;
-    c.rgb = mix( c.rgb, MOSS_COLOR * ( 0.55 + 0.9 * d.a ), moss );
+    float moss = smoothstep( 0.86, 0.96, up + ( zone.x - 0.5 ) * 0.7 ) * MOSS_MAX * ( 1.0 - gLand.y );
+    c.rgb = mix( c.rgb, mix( MOSS_COLOR, TUNDRA_MOSS, gLand.z ) * ( 0.55 + 0.9 * d.a ), moss * ( 1.0 - gLand.w ) );
+    // Con nieve, lo que mira para arriba la junta.
+    c.rgb = mix( c.rgb, vec3( 0.52, 0.56, 0.62 ), smoothstep( 0.62, 0.86, up + ( zone.x - 0.5 ) * 0.5 ) * gLand.w );
     d.b = mix( d.b, 0.95, moss );
   }
   // Mezcla por altura: asoma primero lo que sobresale (piedras antes que barro, y el pasto entre las piedras).
@@ -301,6 +319,7 @@ const GROUND_MAIN: str = r#"
   vec4 meso = texture2D( noiseMap, vWorld.xz * 0.029 );
   vec4 fine = texture2D( noiseMap, vWorld.xz * 0.17 );
   vec2 zone = vec2( textureLod( noiseMap, vWorld.xz * 0.014, 4.0 ).r, textureLod( noiseMap, vWorld.xz * 0.0041, 3.0 ).g );
+  gLand = smoothstep( LAND_EDGE, vLand + ( macro.g * 0.5 + meso.a * 0.3 + fine.g * 0.2 - 0.5 ) * 0.7 * ( 1.0 - abs( vLand * 2.0 - 1.0 ) ) );
   // Los bordes entre materiales se rompen con ruido: la grilla de 1 m (o 16 m) no se adivina.
   vec4 rag = ( meso - 0.5 ) * GROUND_RAGGED + ( fine - 0.5 ) * GROUND_FRAYED * ( 1.0 - far );
   vec4 a = max( vMatA + vMatA * ( 1.0 - vMatA ) * rag, 0.0 );
@@ -318,7 +337,7 @@ const GROUND_MAIN: str = r#"
   float shingle = b.z * strand + b.x * river;
   b.z *= 1.0 - strand; b.x *= 1.0 - river;
   // La tierra de las laderas se cierra con pasto seco: queda pelada solo en manchones.
-  float turfed = a.z * astray * 0.75 * smoothstep( 0.68, 0.5, meso.g * 0.6 + fine.a * 0.4 );
+  float turfed = a.z * astray * 0.75 * smoothstep( 0.68, 0.5, meso.g * 0.6 + fine.a * 0.4 ) * ( 1.0 - gLand.y );
   a.y += turfed * 0.6; a.x += turfed * 0.4; a.z -= turfed;
   // Roca que aflora en las laderas, con el borde recortado y en relieve.
   vec2 cragSlope;
@@ -332,6 +351,12 @@ const GROUND_MAIN: str = r#"
   float bald = smoothstep( GROUND_BALD, meso.b * 0.65 + fine.r * 0.35 ) * GROUND_BALD_MAX;
   a.z += ( a.x + a.y * 0.6 ) * bald;
   a.x *= 1.0 - bald; a.y *= 1.0 - bald * 0.6;
+  // Lo que en cada bioma es de otra cosa: el pasto y la hojarasca de la tundra son brezo, y la tierra del árido, desierto.
+  vec4 heathy = vec4( 1.0, 1.0, 0.25, 0.8 ) * gLand.z * mix( 0.62, 1.0, smoothstep( 0.36, 0.56, meso.r * 0.6 + macro.a * 0.4 ) );
+  float heath = dot( a, heathy );
+  a *= 1.0 - heathy;
+  float desert = a.z * gLand.y + a.w * gLand.y * 0.6;
+  a.z *= 1.0 - gLand.y; a.w *= 1.0 - gLand.y * 0.6;
 
   // El camino: dos huellas hundidas, un lomo con pasto y el borde comido.
   float rut = 0.0;
@@ -346,12 +371,14 @@ const GROUND_MAIN: str = r#"
       rutSlope = off / max( length( off ), 0.05 ) * ( 2.0 * t * rut * RUT_DEPTH );
       float crown = ( 1.0 - smoothstep( 0.2, 0.62, r ) ) * ROAD_CROWN * smoothstep( 0.34, 0.52, meso.a * 0.5 + fine.g * 0.5 );
       float verge = smoothstep( ROAD_VERGE, r + ( fine.a - 0.5 ) * 1.2 );
-      float turf = clamp( crown + verge * 0.9, 0.0, 1.0 ) * b.x;
+      // En el patio de un sitio el ripio sigue más allá del camino: la banquina se pierde de a poco, sin corte.
+      float beside = 1.0 - smoothstep( 3.6, 6.6, lane + ( meso.g - 0.5 ) * 2.0 );
+      float turf = clamp( crown + verge * 0.9, 0.0, 1.0 ) * b.x * beside;
       float mud = ( rut * RUT_MUD ) * ( b.x - turf );
       a.x += turf * 0.6; a.y += turf * 0.3; a.z += turf * 0.1 + mud;
       b.x -= turf + mud;
       // La capa de barro agrietado se corta en manchones de tierra suelta.
-      float worn = b.x * smoothstep( 0.5, 0.64, meso.g * 0.55 + fine.a * 0.45 ) * 0.85;
+      float worn = b.x * smoothstep( 0.5, 0.64, meso.g * 0.55 + fine.a * 0.45 ) * 0.85 * beside;
       a.z += worn; b.x -= worn;
       const vec4 bank = vec4( ROAD_SHINGLE );
       float loose = smoothstep( bank.x, bank.y, r ) * ( 1.0 - smoothstep( bank.z, bank.w, r ) ) * smoothstep( 0.22, 0.5, meso.b * 0.5 + fine.r * 0.5 );
@@ -360,7 +387,7 @@ const GROUND_MAIN: str = r#"
   }
 
   float top = max( max( max( a.x, a.y ), max( a.z, a.w ) ), max( max( b.x, b.y ), max( b.z, b.w ) ) );
-  top = max( top, shingle );
+  top = max( max( top, shingle ), max( heath, desert ) );
   float total = 1e-5;
   // Lo que pesa menos que esto no se distingue debajo de los otros, y leerlo cuesta igual.
   float cut = top * 0.18;
@@ -371,13 +398,17 @@ const GROUND_MAIN: str = r#"
     if ( b[ i ] >= top ) lead = i + 4;
   }
   if ( shingle >= top ) lead = 8;
+  if ( heath >= top ) lead = 9;
+  if ( desert >= top ) lead = 10;
   if ( groundLevel > 1.5 && dist < 14.0 ) groundDeep( lead, n, dpx.xz, dpy.xz, zone.x, dist );
   #endif
   for ( int i = 0; i < 4; i ++ ) {
     if ( a[ i ] > cut ) groundAdd( i, a[ i ] - cut, n, axis, dpx, dpy, zone, near, total );
     if ( b[ i ] > cut ) groundAdd( i + 4, b[ i ] - cut, n, axis, dpx, dpy, zone, near, total );
   }
-  if ( shingle > cut ) groundAdd( 8, shingle - cut, n, axis, dpx, dpy, zone, near, total );
+  // Las tres que son solo del dibujo, en una vuelta: cada llamada escrita aparte alarga el shader.
+  vec3 extra = vec3( shingle, heath, desert );
+  for ( int i = 0; i < 3; i ++ ) if ( extra[ i ] > cut ) groundAdd( 8 + i, extra[ i ] - cut, n, axis, dpx, dpy, zone, near, total );
   gAlbedo /= total; gNormal /= total; gRough /= total; gAo /= total; gHeight /= total;
   #ifdef GROUND_DEEP
   // Grano de cerca: la misma textura, mucho más chica.
@@ -391,7 +422,7 @@ const GROUND_MAIN: str = r#"
   }
   #endif
   gAlbedo *= mix( 0.84, 1.2, macro.r * 0.6 + meso.g * 0.4 );
-  gAlbedo = mix( gAlbedo, gAlbedo * vec3( 1.1, 1.0, 0.84 ), macro.b );
+  gAlbedo = mix( gAlbedo, gAlbedo * vec3( 1.1, 1.0, 0.84 ), macro.b * ( 1.0 - 0.85 * clamp( b.w, 0.0, 1.0 ) ) );
   // Manchones más oscuros y verdosos: humedad del suelo.
   gAlbedo *= mix( vec3( 1.0 ), vec3( 0.88, 0.92, 0.88 ), smoothstep( 0.5, 0.75, macro.g * 0.5 + meso.a * 0.5 ) );
   // Sombra propia entre los terrones y las piedras.
@@ -405,7 +436,7 @@ const GROUND_MAIN: str = r#"
   gRough = max( gRough, 0.84 );
 
   // Mojado: lo que junta agua (barro, camino, arena) se oscurece y brilla más que el pasto y la roca.
-  float sum = a.x + a.y + a.z + a.w + b.x + b.y + b.z + b.w + shingle + 1e-5;
+  float sum = a.x + a.y + a.z + a.w + b.x + b.y + b.z + b.w + shingle + heath + desert + 1e-5;
   float mudShare = clamp( ( a.z + b.x ) / sum, 0.0, 1.0 );
   float soak = clamp( ( mudShare + ( b.z + shingle ) * 0.9 / sum + ( a.w + b.y ) * 0.65 / sum ), 0.35, 1.0 );
   float low = clamp( 0.75 + ( 0.5 - gHeight ) * 1.2 + ( meso.r - 0.5 ) * 0.8 + rut * 0.3, 0.0, 1.0 );
@@ -487,8 +518,8 @@ pub fn terrain_material(t: GroundTextures, trees_end: f64, level: u8) -> amon.gf
             amon.gfx.Uniform { name: "groundLevel", size: 1, values: [level.to_f64().to_f32()] },
         ]
         pieces: [
-            amon.gfx.replace_piece("pars_vertex", "attribute vec4 matA; attribute vec4 matB; varying vec4 vMatA; varying vec4 vMatB; varying vec3 vWorld; varying vec3 vWorldNormal;"),
-            amon.gfx.after_piece("begin_vertex", "vMatA = matA; vMatB = matB; vWorldNormal = normal; vWorld = ( modelMatrix * vec4( position, 1.0 ) ).xyz;"),
+            amon.gfx.replace_piece("pars_vertex", "attribute vec4 matA; attribute vec4 matB; varying vec4 vMatA; varying vec4 vMatB; varying vec3 vWorld; varying vec3 vWorldNormal; varying vec4 vLand;"),
+            amon.gfx.after_piece("begin_vertex", "vMatA = matA; vMatB = matB; vWorldNormal = normal; vWorld = ( modelMatrix * vec4( position, 1.0 ) ).xyz; vLand = biomeOf( vWorld.xz );"),
             amon.gfx.replace_piece("pars_fragment", "$packed$deep$GROUND_LOOK$RAIN_RINGS${amon.nature.GROUND_CRAGS}$GROUND_PARS"),
             amon.gfx.replace_piece("map_fragment", GROUND_MAIN),
             amon.gfx.replace_piece("roughnessmap_fragment", "float roughnessFactor = clamp( gRough, 0.05, 1.0 );"),

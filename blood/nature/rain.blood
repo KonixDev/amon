@@ -1,4 +1,4 @@
-/// Lluvia y llovizna: rayitas finas alrededor de la cámara. Las posiciones salen del shader (una caja que se repite y
+/// Lluvia y llovizna: rayitas finas alrededor de la cámara; en el bioma de nieve, copos. Las posiciones salen del shader (una caja que se repite y
 /// acompaña al ojo), así que por cuadro solo viajan cuatro números. Cuántas gotas hay lo dice `Settings.particles`; en 0 no
 /// se dibuja.
 namespace amon.nature
@@ -21,6 +21,9 @@ const RAIN_SHUTTER: f64 = 0.046
 /// Opacidad de una gota, de 0 a 1: llovizna y lluvia.
 const DRIZZLE_ALPHA: f64 = 0.17
 const RAIN_ALPHA: f64 = 0.3
+/// Copos: caída en metros por segundo y opacidad.
+const SNOW_FALL: f64 = 1.5
+const SNOW_ALPHA: f64 = 0.8
 /// Por debajo de esto no se dibuja nada.
 const RAIN_MIN: f64 = 0.015
 
@@ -28,30 +31,35 @@ const RAIN_VERTEX: str = r#"
 // Medio ancho de la gota (m) y el mínimo en píxeles; más fina que eso, se aclara en lugar de titilar.
 const float DROP_WIDTH = 0.0016;
 const float DROP_PIXELS = 0.55;
+// Medio lado de un copo (m) y lo que se hamaca al caer.
+const float FLAKE = 0.0085;
+const float FLAKE_SWING = 0.22;
 // Cuánto se ve la gota en el centro de la pantalla, donde está la mira.
 const float AIM_ALPHA = 0.3;
 #include <common>
 attribute vec4 place;
-// Corrimiento de la caja, su lado, la velocidad y la opacidad.
+// Corrimiento de la caja, su lado, la velocidad, la opacidad y si son copos.
 uniform vec3 shift, velocity;
 uniform vec4 look;
 varying float vAlpha;
 varying vec2 vPlace;
 varying float vGleam;
 void main() {
-	vec3 local = mod( place.xyz * look.x + shift, look.x ) - look.x * 0.5;
+	vec3 local = mod( place.xyz * look.x + shift + look.w * FLAKE_SWING * sin( time * ( 0.8 + place.w ) + place.zxy * 40.0 ) * vec3( 1.0, 0.0, 1.0 ), look.x ) - look.x * 0.5;
 	float away = length( local );
 	vec3 along = velocity * look.y * ( 0.6 + 0.8 * place.w );
 	vec3 side = normalize( cross( velocity, local ) + vec3( 1e-5, 0.0, 0.0 ) );
 	float pixel = 2.0 * away / ( projectionMatrix[ 1 ][ 1 ] * viewportHeight );
-	float wide = max( DROP_WIDTH, pixel * DROP_PIXELS );
+	float thin = mix( DROP_WIDTH, FLAKE * ( 0.6 + 0.8 * place.w ), look.w );
+	float wide = max( thin, pixel * DROP_PIXELS );
+	along = mix( along, normalize( velocity ) * wide * 2.0, look.w );
 	vec3 world = cameraPosition + local + along * position.y + side * wide * 2.0 * position.x;
 	gl_Position = projectionMatrix * viewMatrix * vec4( world, 1.0 );
 	vPlace = position.xy * 2.0;
 	// La gota junta la luz que tiene detrás: a contraluz brilla.
 	vGleam = pow( max( dot( normalize( local ), keyLightDirection ), 0.0 ), 6.0 );
 	vec2 screen = gl_Position.xy / max( gl_Position.w, 0.05 );
-	vAlpha = look.z * mix( 0.45, 1.0, DROP_WIDTH / wide ) * ( 0.5 + 0.5 * place.w );
+	vAlpha = look.z * mix( 0.45, 1.0, thin / wide ) * ( 0.5 + 0.5 * place.w );
 	// Ni pegada al ojo ni cortada en el borde de la caja.
 	vAlpha *= smoothstep( 0.7, 1.8, away ) * ( 1.0 - smoothstep( look.x * 0.34, look.x * 0.5, away ) );
 	vAlpha *= mix( AIM_ALPHA, 1.0, smoothstep( 0.04, 0.4, length( screen ) ) );
@@ -65,11 +73,13 @@ const float DROP_BRIGHT = 0.85;
 varying float vAlpha;
 varying vec2 vPlace;
 varying float vGleam;
+uniform vec4 look;
 void main() {
 	// Más llena abajo, donde va la gota, y deshecha arriba.
 	float along = 0.5 + 0.5 * vPlace.y;
 	float shape = smoothstep( 0.0, 0.7, along ) * ( 1.0 - smoothstep( 0.92, 1.0, along ) ) * ( 1.0 - vPlace.x * vPlace.x * 0.6 );
-	gl_FragColor = vec4( hemisphereSky * RECIPROCAL_PI * DROP_BRIGHT + keyLightColor * vGleam * 0.35, vAlpha * shape * 1.45 );
+	shape = mix( shape, smoothstep( 1.0, 0.35, length( vPlace ) ), look.w );
+	gl_FragColor = vec4( hemisphereSky * RECIPROCAL_PI * mix( DROP_BRIGHT, 1.25, look.w ) + keyLightColor * vGleam * 0.35, vAlpha * shape * 1.45 );
 	#include <tonemapping_fragment>
 	#include <colorspace_fragment>
 }
@@ -133,29 +143,35 @@ pub fn Rain.new(mut r: amon.gfx.Renderer, quality: u8) -> Rain needs { amon.web.
 /// Cuánto techo hay sobre la cámara, de 0 (al aire libre) a 1 (no se ve llover).
 pub fn Rain.set_covered(mut w: Rain, covered: f64) { if covered.is_finite() { w.covered = clamp01(covered) } }
 
-/// Velocidad de las gotas con ese clima.
-priv fn rain_velocity(rain: f64, wind: f64) -> amon.gfx.Vec3 {
-    amon.gfx.vec3(WIND_X * RAIN_WIND * wind, -(DRIZZLE_FALL + (RAIN_FALL - DRIZZLE_FALL) * rain), WIND_Z * RAIN_WIND * wind)
+/// Velocidad de las gotas con ese clima. `snow` = 1 si son copos.
+priv fn rain_velocity(rain: f64, wind: f64, snow: f64) -> amon.gfx.Vec3 {
+    let fall = DRIZZLE_FALL + (RAIN_FALL - DRIZZLE_FALL) * rain
+    let push = RAIN_WIND * wind * (1.0 - 0.6 * snow)
+    amon.gfx.vec3(WIND_X * push, -(fall + (SNOW_FALL - fall) * snow), WIND_Z * push)
 }
 
 priv fn in_box(v: f64) -> f64 { v - (v / RAIN_BOX).floor() * RAIN_BOX }
 
-/// Después de `Sky.frame`: usa el clima y la luz que dejó en `r.light`.
-pub fn Rain.frame(mut w: Rain, mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
+/// Después de `Sky.frame`: usa el clima y la luz que dejó en `r.light`. `cold` = cuánto hay de bioma de nieve ahí.
+pub fn Rain.frame(mut w: Rain, mut r: amon.gfx.Renderer, cold: f64) needs { amon.web.Gl } {
     let passed = r.time - w.last_time
     w.last_time = r.time
     let rain = clamp01(r.light.rain)
     let seen = rain * (1.0 - w.covered)
     if w.mesh == 0 || !(seen > RAIN_MIN) { return }
-    let v = rain_velocity(rain, clamp01(r.light.wind))
+    let snow: f64 = if cold > 0.5 { 1.0 } else { 0.0 }
+    // En el límite se corta la lluvia y empiezan los copos.
+    let edge = smooth(0.0, 0.16, (cold - 0.5).abs())
+    let v = rain_velocity(rain, clamp01(r.light.wind), snow)
     // Se suma de a poco: si el viento cambia, las gotas doblan en lugar de saltar.
     if passed > 0.0 && passed < 0.5 { w.fallen = w.fallen.add(v.scale(passed)) }
     w.fallen = amon.gfx.vec3(in_box(w.fallen.x), in_box(w.fallen.y), in_box(w.fallen.z))
     let shift = w.fallen.sub(r.camera.position)
     r.set_uniform(w.material, "shift", three(amon.gfx.vec3(in_box(shift.x), in_box(shift.y), in_box(shift.z))))
     r.set_uniform(w.material, "velocity", three(v))
-    let alpha = (DRIZZLE_ALPHA + (RAIN_ALPHA - DRIZZLE_ALPHA) * rain) * smooth(0.0, 0.12, seen)
-    let look: [f32; 4] = [RAIN_BOX.to_f32(), RAIN_SHUTTER.to_f32(), alpha.to_f32(), 0.0]
+    let drop = DRIZZLE_ALPHA + (RAIN_ALPHA - DRIZZLE_ALPHA) * rain
+    let alpha = (drop + (SNOW_ALPHA - drop) * snow) * edge * smooth(0.0, 0.12, seen)
+    let look: [f32; 4] = [RAIN_BOX.to_f32(), RAIN_SHUTTER.to_f32(), alpha.to_f32(), snow.to_f32()]
     r.set_uniform(w.material, "look", look)
     // La llovizna tiene menos gotas, no solo más claras.
     let count = (std.num.min(w.drops, drops_of(r.settings.particles)).to_f64() * (0.35 + 0.65 * smooth(0.0, 0.7, seen))).to_i32()

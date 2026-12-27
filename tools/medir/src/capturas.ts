@@ -1,7 +1,7 @@
 /** Busca en el mundo una playa, un bosque, un acantilado y una vista alta, y los fotografía a varias horas. */
 import type { Page } from 'playwright'
-import { createWorld, findSpawn, forestAt, generateTile, heightAt } from '@amon/shared/worldgen'
-import type { World } from '@amon/shared/worldgen'
+import { createWorld, findSpawn, forestAt, generateTile, heightAt } from '../../mundo.ts'
+import type { World } from '../../mundo.ts'
 import { WORLD_SIZES } from '@amon/shared/config'
 
 interface View { name: string; x: number; y: number; z: number; yaw: number; pitch: number }

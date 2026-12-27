@@ -7,6 +7,8 @@ AMON_NO_CLIENT=1 bun server/src/main.ts --port 31234 --seed 7 --kit prueba --dat
 bun run bots --url ws://127.0.0.1:31234/ws --count 20 --seconds 60 --mode mixto --pid <pid> --json salida.json
 ```
 
+Contra el servidor Blood, los bots tienen que saberlo (su mundo es otro): `AMON_SERVIDOR=<binario> bun run bots --url …`.
+
 | Opción | Por defecto | |
 |---|---|---|
 | `--url` | `ws://127.0.0.1:28900/ws` | |

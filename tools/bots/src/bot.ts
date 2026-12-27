@@ -2,14 +2,15 @@
  * Un jugador sin gráficos: habla el protocolo real, predice su cuerpo con `stepPlayer` como el cliente
  * y sabe solo lo que el servidor le contó. Qué hacer en cada paso lo decide su comportamiento.
  */
-import { INPUT_HZ, PROTOCOL_VERSION, WORLDGEN_VERSION } from '@amon/shared/config'
+import { INPUT_HZ, PROTOCOL_VERSION } from '@amon/shared/config'
 import { BANDAGE_USE_MS, BELT_SLOTS, MAX_HP, countItem, createInventory, weaponOf } from '@amon/shared/game'
 import type { Inventory } from '@amon/shared/game'
 import { ActionKind, EntityKind, ItemId, PlayerFlag, decodeServer, encodeClient } from '@amon/shared/protocol'
 import type { ClientMessage, PlayerSnapshot, SelfState, ServerMessage, Vec3 } from '@amon/shared/protocol'
 import { createPlayerState, eyeHeight, restorePlayer, stepPlayer } from '@amon/shared/sim'
 import type { PlayerInput, PlayerState } from '@amon/shared/sim'
-import type { WorldParams } from '@amon/shared/worldgen'
+import { WORLDGEN_VERSION } from '../../mundo.ts'
+import type { WorldParams } from '../../mundo.ts'
 import { Metrics, actionName, addTo, codeName } from './metrics.ts'
 import { BotWorld } from './world.ts'
 import type { SharedWorld } from './world.ts'

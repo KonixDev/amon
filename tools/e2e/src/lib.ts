@@ -9,8 +9,9 @@ import { createStarterInventory } from '@amon/shared/game'
 import type { Inventory } from '@amon/shared/game'
 import type { AmonHandle, AmonTest } from '../../../client/src/game/debug.ts'
 import { identityOf } from '../../../server/src/game/identity.ts'
-import { Store } from '../../../server/src/store.ts'
-import type { SavedPlayer } from '../../../server/src/store.ts'
+import type { SavedPlayer, Store } from '../../../server/src/store.ts'
+import { WORLDGEN_VERSION } from '../../mundo.ts'
+import { SavedGame } from '../../partida.ts'
 
 export type Amon = { __amon: AmonHandle & { test: AmonTest } }
 export type State = NonNullable<ReturnType<AmonTest['state']>>
@@ -91,7 +92,7 @@ export class TestServer {
 
   /** Abre la partida guardada, con el servidor apagado. */
   withStore<T>(use: (store: Store) => T): T {
-    const store = new Store(this.dir, { seed: this.seed, size: this.size })
+    const store = new SavedGame(this.dir, { seed: this.seed, size: this.size }, WORLDGEN_VERSION)
     try {
       return use(store)
     } finally {

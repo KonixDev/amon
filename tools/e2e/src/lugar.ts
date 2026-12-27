@@ -1,8 +1,8 @@
 /** Elige dónde se juega la prueba: un pino con un claro plano al lado, un arbusto cerca y el mar más próximo a un punto. */
 import { SECTOR_SIZE } from '@amon/shared/config'
 import { PROP_SHAPES } from '@amon/shared/sim'
-import { PropKind, findSpawn, generateSector, heightAt, waterLevelAt } from '@amon/shared/worldgen'
-import type { World } from '@amon/shared/worldgen'
+import { PropKind, findSpawn, generateSector, heightAt, waterLevelAt } from '../../mundo.ts'
+import type { World } from '../../mundo.ts'
 
 /** Parado en `x`, `z` con el pino en `tx`, `tz` a la espalda; el claro queda hacia `away`. */
 export interface Place { x: number; z: number; tx: number; tz: number; yaw: number; away: { x: number; z: number } }

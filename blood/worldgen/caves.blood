@@ -1,0 +1,155 @@
+/// Los lugares guardados para las cuevas: discos en una ladera, sin aplanar ni limpiar nada.
+namespace amon.worldgen
+
+/// Cuánto tiene que subir la ladera de una cueva, en metros, de un borde al otro; y su pendiente ideal.
+priv const CAVE_RISE: f64 = 10.0
+priv const CAVE_GRADE: f64 = 0.36
+/// Altura mínima del centro: el fondo de la cueva queda sobre el mar.
+priv const CAVE_FLOOR: f64 = 16.0
+/// Metros libres alrededor de una cueva, sin río, camino ni otro lugar.
+priv const CAVE_GAP: f64 = 15.0
+
+
+/// Suma las cuevas al final de `sites`: grandes y después chicas. A cada grande le hace un camino que termina en el borde
+/// de abajo de su disco.
+priv fn place_caves(mut sites: Vec<f32>, mut net: RoadNet, g: Globals, ground: [f32], islands: Islands, river_dist: [f32], seed: u32) {
+    let n = g.n.to_u64()
+    let half = (n - 1).to_f64() * CELL * 0.5
+    let span = QUADRANT / CELL_SIDE
+    let per_side = (n - 1) / span
+    let quadrants = per_side * per_side
+    let census = Census {}
+    let whole = Search { x0: 0, z0: 0, side: n - 1, gap: CAVE_GAP, wet: false }
+    for kind in [SiteKind.LARGE_CAVE, SiteKind.SMALL_CAVE] {
+        // Cada 4 cuadrantes, 2 grandes y 6 chicas; en 2 km, una y dos.
+        let count = if kind == SiteKind.LARGE_CAVE { (quadrants + 1) / 2 } else { quadrants + (quadrants + 1) / 2 }
+        let road_dist = road_distance(net)
+        // Las grandes llevan camino: van en la isla que seguro tiene.
+        let all = Search { main: kind == SiteKind.LARGE_CAVE, ..whole }
+        for k in 0..count {
+            // Las chicas, una por cuadrante; las que sobran y las grandes, en cualquier lado.
+            let own = if kind == SiteKind.SMALL_CAVE && k < quadrants { Search { x0: (k % per_side) * span, z0: (k / per_side) * span, side: span, ..whole } } else { all }
+            let found = search_cave(g, ground, islands, river_dist, road_dist, sites, census, seed, kind, own)
+            if found.is_none() { found = search_cave(g, ground, islands, river_dist, road_dist, sites, census, seed, kind, all) }
+            let .Some(i) = found else { continue }
+            let x = (i % n).to_f64() * CELL - half
+            let z = (i / n).to_f64() * CELL - half
+            push_site(mut sites, x, natural_height(g, x, z), z, kind)
+            census_add(mut census, kind, node_biome(g, i))
+            close_disc(mut net, i, SITE_RADIUS[kind] + CAVE_GAP)
+            if kind != SiteKind.LARGE_CAVE { continue }
+            if cave_door(g, ground, i, SITE_RADIUS[kind] + CAVE_GAP) is .Some(door) {
+                if nearest_node(net, islands.label, door) is .Some(to) { connect_sites(mut net, g, ground, river_dist, door, to) }
+            }
+            road_dist = road_distance(net)
+        }
+    }
+}
+
+priv fn search_cave(g: Globals, ground: [f32], islands: Islands, river_dist: [f32], road_dist: [f32], sites: [f32], c: Census, seed: u32, kind: u8, s: Search) -> Option<u64> {
+    let n = g.n.to_u64()
+    let half = (n - 1).to_f64() * CELL * 0.5
+    let radius = SITE_RADIUS[kind]
+    let best: Option<u64> = .None
+    let best_score: f64 = 1e9
+    // Los ríos y caminos se corren al suavizarlos: el margen incluye una celda, y su propio ancho.
+    let clear = radius + s.gap + CELL * 1.5
+    let iz = s.z0 + 1
+    while iz < s.z0 + s.side {
+        let ix = s.x0 + 1
+        while ix < s.x0 + s.side {
+            let i = iz * n + ix
+            let x = ix.to_f64() * CELL - half
+            let z = iz.to_f64() * CELL - half
+            ix += 2
+            if s.main && islands.label[i] != islands.largest { continue }
+            if ground[i].to_f64() < CAVE_FLOOR || g.coast[i].to_f64() < radius + 45.0 { continue }
+            if river_dist[i].to_f64() < clear + 8.0 || road_dist[i].to_f64() < clear || !is_free(sites, x, z, radius + s.gap) { continue }
+            let slope = hillside(ground, n, i, radius)
+            if slope.rise < CAVE_RISE || slope.rise > radius * 1.7 { continue }
+            let value = (slope.rise / (radius * 2.0) - CAVE_GRADE).abs() * 6.0 + slope.bend / radius * 4.0 +
+                (hash32(seed, i.to_u32(), 53).to_f64() / TWO_32) * 0.5 + census_penalty(c, kind, node_biome(g, i))
+            if value < best_score {
+                best_score = value
+                best = .Some(i)
+            }
+        }
+        iz += 2
+    }
+    best
+}
+
+/// Una ladera vista desde su centro.
+@derive(Copy)
+priv struct Hillside {
+    /// Metros que sube de un borde del disco al de enfrente, por donde más sube.
+    rise: f64
+    /// Rumbo (0–15) hacia abajo.
+    down: u64
+    /// Cuánto se aparta el centro de la mitad: una loma o un pozo no son una ladera.
+    bend: f64
+}
+
+priv fn hillside(ground: [f32], n: u64, i: u64, radius: f64) -> Hillside {
+    let out = Hillside { rise: 0.0, down: 0, bend: 0.0 }
+    for down in 0u64..16 {
+        let low = ground_beside(ground, n, i, down, radius)
+        let high = ground_beside(ground, n, i, (down + 8) & 15, radius)
+        if high - low > out.rise { out = Hillside { rise: high - low, down, bend: (ground[i].to_f64() - (high + low) * 0.5).abs() } }
+    }
+    out
+}
+
+/// Altura gruesa a `away` metros de una celda, hacia un rumbo.
+priv fn ground_beside(ground: [f32], n: u64, i: u64, toward: u64, away: f64) -> f64 {
+    ground[cell_beside(n, i, toward, away)].to_f64()
+}
+
+priv fn cell_beside(n: u64, i: u64, toward: u64, away: f64) -> u64 {
+    let last = (n - 1).to_f64()
+    let x = clamp(((i % n).to_f64() + DIR_X[toward] * away / CELL + 0.5).floor(), 0.0, last)
+    let z = clamp(((i / n).to_f64() + DIR_Z[toward] * away / CELL + 0.5).floor(), 0.0, last)
+    z.to_u64() * n + x.to_u64()
+}
+
+/// Cierra a los caminos lo que hay a menos de `reach` metros de una celda.
+priv fn close_disc(mut net: RoadNet, i: u64, reach: f64) {
+    let n = net.n
+    let cells = (reach / CELL).floor().to_u64() + 1
+    for iz in (i / n) - std.num.min(cells, i / n)..=std.num.min(i / n + cells, n - 1) {
+        for ix in (i % n) - std.num.min(cells, i % n)..=std.num.min(i % n + cells, n - 1) {
+            let dx = (ix.to_f64() - (i % n).to_f64()) * CELL
+            let dz = (iz.to_f64() - (i / n).to_f64()) * CELL
+            if dx * dx + dz * dz < reach * reach { net.closed[iz * n + ix] = true }
+        }
+    }
+}
+
+/// Dónde termina el camino de una cueva grande: abajo de la ladera, apenas afuera del disco.
+priv fn cave_door(g: Globals, ground: [f32], i: u64, reach: f64) -> Option<u32> {
+    let n = g.n.to_u64()
+    let down = hillside(ground, n, i, reach).down
+    for turn in [0u64, 1, 15, 2, 14, 3, 13] {
+        let cell = cell_beside(n, i, (down + turn) & 15, reach + CELL)
+        if ground[cell].to_f64() >= 2.0 && g.coast[cell] >= 16.0 { return .Some(cell.to_u32()) }
+    }
+    .None
+}
+
+/// El nodo de la red más cercano, en la misma isla.
+priv fn nearest_node(net: RoadNet, island: [u32], from: u32) -> Option<u32> {
+    let n = net.n
+    let best: Option<u32> = .None
+    let nearest: f64 = 1e18
+    for cell in net.nodes {
+        if island[cell] != island[from] { continue }
+        let dx = (cell.to_u64() % n).to_f64() - (from.to_u64() % n).to_f64()
+        let dz = (cell.to_u64() / n).to_f64() - (from.to_u64() / n).to_f64()
+        let d = dx * dx + dz * dz
+        if d < nearest {
+            nearest = d
+            best = .Some(cell)
+        }
+    }
+    best
+}

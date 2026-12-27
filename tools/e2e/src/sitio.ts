@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import type { Page } from 'playwright'
 import { createInventory } from '@amon/shared/game'
 import { ActionCode, Button, ItemId, PieceKind } from '@amon/shared/protocol'
-import { createWorld, heightAt, sitesOf, waterLevelAt } from '@amon/shared/worldgen'
+import { createWorld, heightAt, sitesOf, waterLevelAt } from '../../mundo.ts'
 import { TestServer, check, eventually, look, netOf, openChrome, press, scenario, select, shot, stateOf, submitEntry, waitForGame } from './lib.ts'
 import type { Amon } from './lib.ts'
 

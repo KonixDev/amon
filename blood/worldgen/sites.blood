@@ -2,14 +2,18 @@
 namespace amon.worldgen
 
 /// Radio de cada tipo, por número de SiteKind.
-priv const SITE_RADIUS: [f64; 6] = [22.0, 26.0, 42.0, 55.0, 58.0, 65.0]
-/// Los grandes y exigentes eligen primero.
-priv const PICK_ORDER: [u8; 6] = [
+priv const SITE_RADIUS: [f64; 9] = [22.0, 26.0, 42.0, 55.0, 58.0, 65.0, 36.0, 72.0, 40.0]
+/// Los grandes y exigentes eligen primero. Los reservados van después de todos: los números de los demás no cambian el
+/// día que tengan edificio.
+priv const PICK_ORDER: [u8; 7] = [
     SiteKind.RADAR_BASE, SiteKind.QUARRY, SiteKind.MEAT_PLANT,
-    SiteKind.RAIL_STATION, SiteKind.FUEL_STOP, SiteKind.LIGHTHOUSE,
+    SiteKind.RAIL_STATION, SiteKind.FUEL_STOP, SiteKind.LIGHTHOUSE, SiteKind.TRADING_POST,
 ]
 /// Un sitio de cada tipo por cuadrante de 2 × 2 km.
 priv const QUADRANT: u64 = 2048
+/// Cuánto pesa que ya haya otro del mismo tipo en ese bioma, y que en ese bioma ya haya más lugares de los que le tocan.
+priv const SAME_KIND: f64 = 0.7
+priv const CROWDED: f64 = 2.0
 
 @derive(Copy)
 priv struct Spot {
@@ -46,7 +50,9 @@ priv fn score(kind: u8, s: Spot, d: f64, cliff: f64) -> f64 {
         SiteKind.RAIL_STATION => s.rel * 7.0 + s.mean / 50.0 + (if d < 110.0 { 1.0 } else { 0.0 }),
         SiteKind.MEAT_PLANT => s.rel * 6.0 + (d - 120.0).abs() / 80.0 + cliff + s.mean / 40.0,
         SiteKind.QUARRY => s.rel * 2.0 + (s.mean - 55.0).abs() / 30.0,
-        _ => s.rel * 3.0 - s.mean / 45.0,
+        SiteKind.TRADING_POST => s.rel * 7.0 + s.mean / 70.0 + (if d < 200.0 { 1.0 } else { 0.0 }),
+        // Alto, pero adonde se pueda subir con un camino.
+        _ => s.rel * 3.0 - s.mean.min(130.0) / 45.0,
     }
 }
 
@@ -59,9 +65,29 @@ priv struct Search {
     gap: f64
     /// Acepta quedar al lado de un río.
     wet: bool
+    /// Solo en la isla más grande: la que seguro tiene caminos.
+    main: bool = false
 }
 
-priv fn search_site(g: Globals, ground: [f32], river_dist: [f32], out: [f64], seed: u32, kind: u8, s: Search) -> Option<u64> {
+/// Cuántos lugares hay ya en cada bioma: de cada tipo, y entre todos.
+priv struct Census {
+    kinds: [[f64; 4]; 9] = [[0.0; 4]; 9]
+    all: [f64; 4] = [0.0; 4]
+    total: f64 = 0.0
+}
+
+/// Lo que se le suma al puntaje para repartir los lugares entre los biomas.
+priv fn census_penalty(c: Census, kind: u8, biome: u64) -> f64 {
+    c.kinds[kind][biome] * SAME_KIND + (if c.total > 0.0 { (c.all[biome] / c.total - 0.25).max(0.0) * CROWDED } else { 0.0 })
+}
+
+priv fn census_add(mut c: Census, kind: u8, biome: u64) {
+    c.kinds[kind][biome] += 1.0
+    c.all[biome] += 1.0
+    c.total += 1.0
+}
+
+priv fn search_site(g: Globals, ground: [f32], islands: Islands, river_dist: [f32], out: [f32], c: Census, seed: u32, kind: u8, s: Search) -> Option<u64> {
     let n = g.n.to_u64()
     let half = (n - 1).to_f64() * CELL * 0.5
     let radius = SITE_RADIUS[kind]
@@ -72,9 +98,13 @@ priv fn search_site(g: Globals, ground: [f32], river_dist: [f32], out: [f64], se
         let ix = s.x0 + 1
         while ix < s.x0 + s.side {
             let i = iz * n + ix
-            if site_fits(g, ground, river_dist, out, i, ix.to_f64() * CELL - half, iz.to_f64() * CELL - half, radius, s) {
+            let x = ix.to_f64() * CELL - half
+            let z = iz.to_f64() * CELL - half
+            if (!s.main || islands.label[i] == islands.largest) && site_fits(g, ground, river_dist, out, i, x, z, radius, s) {
                 let value = score(kind, measure(ground, n, ix, iz, radius), g.coast[i].to_f64(), g.cliff[i].to_f64()) +
-                    (hash32(seed, i.to_u32(), 51).to_f64() / TWO_32) * 0.35
+                    (hash32(seed, i.to_u32(), 51).to_f64() / TWO_32) * 0.35 + census_penalty(c, kind, node_biome(g, i))
+                // El puesto va donde ya hay un claro: mientras no se construya, no se nota.
+                if kind == SiteKind.TRADING_POST && value < best_score { value += woods_around(g, ground, n, i) * 6.0 }
                 if value < best_score {
                     best_score = value
                     best = .Some(i)
@@ -87,53 +117,77 @@ priv fn search_site(g: Globals, ground: [f32], river_dist: [f32], out: [f64], se
     best
 }
 
+/// Bosque promedio donde iría el puesto y justo afuera.
+priv fn woods_around(g: Globals, ground: [f32], n: u64, i: u64) -> f64 {
+    let half = (n - 1).to_f64() * CELL * 0.5
+    let sum: f64 = 0.0
+    for k in 0u64..16 {
+        let cell = cell_beside(n, i, k, if k & 1 == 0 { 28.0 } else { 60.0 })
+        sum += forest_density(g, (cell % n).to_f64() * CELL - half, (cell / n).to_f64() * CELL - half, ground[cell].to_f64())
+    }
+    sum / 16.0
+}
+
 /// Tierra firme, lejos del río y de los sitios ya puestos.
-priv fn site_fits(g: Globals, ground: [f32], river_dist: [f32], out: [f64], i: u64, x: f64, z: f64, radius: f64, s: Search) -> bool {
+priv fn site_fits(g: Globals, ground: [f32], river_dist: [f32], out: [f32], i: u64, x: f64, z: f64, radius: f64, s: Search) -> bool {
     if g.coast[i].to_f64() < radius + 12.0 || ground[i] < 2.0 { return false }
     if !s.wet && river_dist[i].to_f64() < radius + 34.0 { return false }
+    is_free(out, x, z, site_outer_radius(radius) + s.gap)
+}
+
+/// ¿Entra un disco de `reach` metros sin pisar lo que deforma ninguno de los lugares ya puestos?
+priv fn is_free(out: [f32], x: f64, z: f64, reach: f64) -> bool {
     for k in 0..out.len() / 5 {
-        let dx = out[k * 5] - x
-        let dz = out[k * 5 + 2] - z
-        let min = site_outer_radius(radius) + site_outer_radius(out[k * 5 + 3]) + s.gap
+        let dx = out[k * 5].to_f64() - x
+        let dz = out[k * 5 + 2].to_f64() - z
+        let radius = out[k * 5 + 3].to_f64()
+        let min = reach + (if is_cave(out[k * 5 + 4].to_u8()) { radius } else { site_outer_radius(radius) })
         if dx * dx + dz * dz < min * min { return false }
     }
     true
 }
 
-/// Elige los lugares planos para monumentos. `ground` es la altura final gruesa; se aplana ahí mismo para que
+/// Elige los lugares planos: los de edificio y el puesto. `ground` es la altura final gruesa; se aplana ahí mismo para que
 /// los caminos ya vean cada sitio terminado.
-priv fn place_sites(g: Globals, mut ground: [f32], river_dist: [f32], seed: u32) -> Vec<f32> {
+priv fn place_sites(g: Globals, mut ground: [f32], islands: Islands, river_dist: [f32], seed: u32) -> Vec<f32> {
     let n = g.n.to_u64()
     let half = (n - 1).to_f64() * CELL * 0.5
-    let out: Vec<f64> = []
+    let out: Vec<f32> = []
+    let census = Census {}
     let span = QUADRANT / CELL_SIDE
     let per_side = (n - 1) / span
+    let quadrants = per_side * per_side
+    let whole = Search { x0: 0, z0: 0, side: n - 1, gap: 60.0, wet: false }
     for kind in PICK_ORDER {
-        for q in 0..per_side * per_side {
+        // Puestos hay menos: uno cada 4 × 4 km.
+        let post = kind == SiteKind.TRADING_POST
+        for q in 0..(if post { if quadrants > 4 { quadrants / 4 } else { 1 } } else { quadrants }) {
             let own = Search { x0: (q % per_side) * span, z0: (q / per_side) * span, side: span, gap: 60.0, wet: false }
-            let found = search_site(g, ground, river_dist, out, seed, kind, own)
+            if post && quadrants <= 4 { own = whole }
+            if post && quadrants > 4 { own = Search { x0: (q % 2) * span * 2, z0: (q / 2) * span * 2, side: span * 2, gap: 60.0, wet: false } }
+            let all = Search { main: post, ..whole }
+            own.main = post
+            let found = search_site(g, ground, islands, river_dist, out, census, seed, kind, own)
             // Cuadrante casi todo mar: va al mejor lugar libre del resto del mapa.
-            let whole = Search { x0: 0, z0: 0, side: n - 1, gap: 60.0, wet: false }
-            if found.is_none() { found = search_site(g, ground, river_dist, out, seed, kind, whole) }
+            if found.is_none() { found = search_site(g, ground, islands, river_dist, out, census, seed, kind, all) }
             if found.is_none() {
-                found = search_site(g, ground, river_dist, out, seed, kind, Search { gap: 0.0, wet: true, ..whole })
+                found = search_site(g, ground, islands, river_dist, out, census, seed, kind, Search { gap: 0.0, wet: true, ..all })
             }
             let .Some(i) = found else { continue }
             let ix = i % n
             let iz = i / n
             let radius = SITE_RADIUS[kind]
             let y = measure(ground, n, ix, iz, radius).mean.max(3.0)
-            out.push(ix.to_f64() * CELL - half)
-            out.push(y)
-            out.push(iz.to_f64() * CELL - half)
-            out.push(radius)
-            out.push(kind.to_f64())
+            push_site(mut out, ix.to_f64() * CELL - half, y, iz.to_f64() * CELL - half, kind)
+            census_add(mut census, kind, node_biome(g, i))
             flatten(mut ground, n, ix, iz, y, radius)
         }
     }
-    let sites: Vec<f32> = Vec.with_capacity(out.len())
-    for v in out { sites.push(v.to_f32()) }
-    sites
+    out
+}
+
+priv fn push_site(mut out: Vec<f32>, x: f64, y: f64, z: f64, kind: u8) {
+    for v in [x, y, z, SITE_RADIUS[kind], kind.to_f64()] { out.push(v.to_f32()) }
 }
 
 priv fn flatten(mut ground: [f32], n: u64, ix: u64, iz: u64, y: f64, radius: f64) {

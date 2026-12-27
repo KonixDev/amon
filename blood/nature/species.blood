@@ -1,4 +1,4 @@
-/// Qué árbol se dibuja en cada pino del servidor. Es solo aspecto: el choque, la vida y la madera siguen siendo los del pino.
+/// Qué árbol se dibuja en cada pino del servidor, según el bioma y lo que tiene alrededor. Es solo aspecto: el choque, la vida y la madera siguen siendo los del pino.
 /// Sale del lugar y de los vecinos del sector, sin azar: todos ven el mismo bosque y no cambia al volver.
 namespace amon.nature
 
@@ -16,6 +16,12 @@ const BROAD_EDGE: [f64; 2] = [0.34, 0.93]
 const BROAD_HEART: [f64; 2] = [0.06, 0.78]
 /// De la hoja ancha, cuántos son abedules en una mancha verde y en una de otoño.
 const BIRCH_SHARE: [f64; 2] = [0.16, 0.66]
+/// En el árido, cuántos son cardones; el resto, espinillos.
+const CACTUS_SHARE: f64 = 0.46
+/// En la tundra, cuántos son abedules dorados; el resto, pinos.
+const TUNDRA_BIRCH: f64 = 0.62
+/// Matas secas en lugar de arbustos, por bioma.
+const SHRUB_SHARE: [f64; 4] = [0.0, 1.0, 0.45, 0.8]
 
 /// El árbol dibujado y su tono: 0 = pleno verano, 1 = fin de otoño.
 @derive(Copy, Eq)
@@ -23,15 +29,28 @@ priv struct Look { kind: u8, tone: f64 = 0.0 }
 
 /// Lo que va en el cuarto número de la matriz y en la fracción de `kindYaw.x`: 0 en lo que no es hoja ancha.
 priv fn leaf_mark(l: Look) -> f64 {
-    if l.kind == BIRCH || l.kind == BROADLEAF || l.kind == amon.worldgen.PropKind.BUSH { 0.25 + 0.5 * unit(l.tone) } else { 0.0 }
+    if l.kind == BIRCH || l.kind == BROADLEAF || l.kind == ACACIA || l.kind == DRY_SHRUB || l.kind == amon.worldgen.PropKind.BUSH { 0.25 + 0.5 * unit(l.tone) } else { 0.0 }
+}
+
+/// Un bioma por objeto, al azar según los pesos: en el borde se mezclan los dos.
+priv fn land_of(biome: [f64; 4], dice: f64) -> u8 {
+    let sum: f64 = 0.0
+    for k in 0u64..4 {
+        sum += biome[k]
+        if dice < sum { return k.to_u8() }
+    }
+    amon.worldgen.main_biome(biome)
 }
 
 /// `crowd` = árboles cada 100 m² alrededor.
-priv fn look_of(kind: u8, x: f64, z: f64, crowd: f64) -> Look {
+priv fn look_of(kind: u8, x: f64, z: f64, crowd: f64, biome: [f64; 4]) -> Look {
     let ix = (x * 8.0).floor().to_i32()
     let iz = (z * 8.0).floor().to_i32()
     let own = lattice(ix, iz, 107)
-    let autumn = ramp(0.50, 0.68, patches(x, z, AUTUMN_SIZE, 103))
+    // Corrido: dos sorteos en el mismo lugar que solo cambian la sal se parecen.
+    let land = land_of(biome, lattice(ix + 7919, iz - 4409, 131))
+    if land != amon.worldgen.Biome.TEMPERATE && is_tree(kind) && kind != amon.worldgen.PropKind.DEAD_TREE { return far_look(kind, land, own, lattice(ix, iz, 113)) }
+    let autumn = ramp(0.58, 0.74, patches(x, z, AUTUMN_SIZE, 103))
     if kind == amon.worldgen.PropKind.BUSH {
         return Look { kind, tone: if own < 0.1 + 0.35 * autumn { 0.35 + 0.4 * lattice(ix, iz, 113) } else { 0.12 * lattice(ix, iz, 113) } }
     }
@@ -52,8 +71,19 @@ priv fn look_of(kind: u8, x: f64, z: f64, crowd: f64) -> Look {
     Look { kind: BROADLEAF, tone: 0.24 * lattice(ix, iz, 127) }
 }
 
-/// Elige el aspecto de cada objeto y anota el tono en su matriz.
-priv fn choose_looks(mut g: Ground, size: f64) -> Vec<Look> {
+/// Fuera del templado: cardones y espinillos, abedules dorados entre pinos ralos, y solo pinos en la nieve.
+priv fn far_look(kind: u8, land: u8, own: f64, tone: f64) -> Look {
+    if kind == amon.worldgen.PropKind.BUSH {
+        let red = land == amon.worldgen.Biome.TUNDRA
+        return Look { kind: if own < SHRUB_SHARE[land] { DRY_SHRUB } else { kind }, tone: if red { 0.55 + 0.45 * tone } else { 0.36 + 0.3 * tone } }
+    }
+    if land == amon.worldgen.Biome.ARID { return if own < CACTUS_SHARE { Look { kind: CACTUS } } else { Look { kind: ACACIA, tone: 0.2 + 0.22 * tone } } }
+    if land == amon.worldgen.Biome.TUNDRA && own < TUNDRA_BIRCH { return Look { kind: BIRCH, tone: 0.55 + 0.45 * tone } }
+    Look { kind }
+}
+
+/// Elige el aspecto de cada objeto y anota el tono en su matriz. `biomes` = `Globals.biome`; vacío, todo templado.
+priv fn choose_looks(mut g: Ground, size: f64, biomes: [u8]) -> Vec<Look> {
     let side = amon.config.SECTOR_SIZE.to_f64()
     let x0 = g.sx.to_f64() * side - size / 2.0
     let z0 = g.sz.to_f64() * side - size / 2.0
@@ -77,7 +107,7 @@ priv fn choose_looks(mut g: Ground, size: f64) -> Vec<Look> {
         // Del otro lado del sector no se sabe qué hay: se cuenta solo la parte de la ventana que cae adentro.
         let wide = (x + CROWD_REACH).min(x0 + side) - (x - CROWD_REACH).max(x0)
         let deep = (z + CROWD_REACH).min(z0 + side) - (z - CROWD_REACH).max(z0)
-        let look = look_of(kind, x, z, near * 100.0 / (wide * deep).max(1.0))
+        let look = look_of(kind, x, z, near * 100.0 / (wide * deep).max(1.0), amon.worldgen.biome_in(biomes, size, x, z))
         g.matrices[i * 16 + 3] = leaf_mark(look).to_f32()
         out.push(look)
     }

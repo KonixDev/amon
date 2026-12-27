@@ -5,7 +5,7 @@ import { HAND_LOOKS, HAND_POSES } from './hands.ts'
 import { PIECES } from './pieces.ts'
 
 export const MAX_FILE_BYTES = 9 * 1024 * 1024
-export const MAX_TOTAL_BYTES = 176 * 1024 * 1024
+export const MAX_TOTAL_BYTES = 184 * 1024 * 1024
 
 export interface ModelSpec {
   /** Tope de triángulos por malla: LOD0, LOD1, LOD2. */
@@ -27,6 +27,8 @@ export interface Collider {
 }
 
 const tree: ModelSpec = { limits: [40000, 7000, 1400], maxMaterials: 2, impostor: true }
+/** Lo de las zonas áridas y la tundra: nada pesa más que el abedul. */
+const dryTree: ModelSpec = { limits: [14100, 2050, 350], maxMaterials: 2, impostor: true }
 const rock: ModelSpec = { limits: [16000, 3500, 700], maxMaterials: 1 }
 const weapon: ModelSpec = { limits: [25000] }
 const piece: ModelSpec = { limits: [3000, 1200, 500], maxMaterials: 2 }
@@ -58,6 +60,9 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   'models/trees/bush.glb': tree,
   'models/trees/birch.glb': tree,
   'models/trees/broadleaf.glb': tree,
+  'models/trees/acacia.glb': dryTree,
+  'models/trees/cactus.glb': dryTree,
+  'models/trees/dry_shrub.glb': dryTree,
   'models/trees/fallen_log.glb': rock,
   'models/trees/stump.glb': rock,
   'models/rocks/rock_small.glb': rock,

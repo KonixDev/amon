@@ -1,7 +1,7 @@
 /// El mundo entero: la fase global y las preguntas sobre un punto.
 namespace amon.worldgen
 
-/// Fase global: relieve grueso, ríos, sitios y caminos. Se corre una vez por mundo. El tamaño tiene que ser uno de
+/// Fase global: relieve grueso, ríos, biomas, sitios y caminos. Se corre una vez por mundo. El tamaño tiene que ser uno de
 /// `amon.config.WORLD_SIZES`: si no, frena el programa.
 pub fn create_world(params: WorldParams) -> World
     requires is_world_size(params.size)
@@ -11,8 +11,12 @@ pub fn create_world(params: WorldParams) -> World
     let river_dist = build_rivers(mut g, water, params.seed)
     let ground = coarse_ground(mut g, river_dist)
     let islands = label_islands(g)
-    g.sites = place_sites(g, mut ground, river_dist, params.seed)
-    g.roads = build_roads(g, ground, islands.label, river_dist, g.sites)
+    build_biomes(mut g, islands, params)
+    let sites = place_sites(g, mut ground, islands, river_dist, params.seed)
+    let net = join_sites(g, ground, islands.label, river_dist, sites)
+    place_caves(mut sites, mut net, g, ground, islands, river_dist, params.seed)
+    g.roads = finish_roads(net, ground, sites)
+    g.sites = move sites
     g.river_index = segment_index(params.size, g.rivers, RIVER_BANK)
     g.road_index = segment_index(params.size, g.roads, ROAD_BANK)
     g.site_index = site_index(params.size, g.sites)
@@ -58,11 +62,25 @@ pub fn water_level_at(w: World, x: f64, z: f64) -> Option<f64> {
 /// Bosque 0–1 en un punto; `h` es su altura. Sirve para el mapa y el relieve lejano.
 pub fn forest_at(w: World, x: f64, z: f64, h: f64) -> f64 { forest_density(w.globals, x, z, h) }
 
-pub fn sites_of(w: World) -> Vec<Site> {
+/// ¿Hay algo construido en los lugares de este tipo? El que le haga un edificio a un reservado lo suma acá, y pasa solo de
+/// `reserved_sites_of` a `sites_of`, detrás de los que ya estaban.
+pub fn has_building(kind: u8) -> bool { kind <= SiteKind.RADAR_BASE }
+
+priv fn is_cave(kind: u8) -> bool { kind == SiteKind.SMALL_CAVE || kind == SiteKind.LARGE_CAVE }
+
+/// Los lugares con edificio.
+pub fn sites_of(w: World) -> Vec<Site> { sites_with(w, true) }
+
+/// Los lugares guardados para lo que viene. El puesto está en llano y sobre un camino. Las cuevas, en ladera y sin tocar:
+/// `x` y `z` son el centro del disco, `y` la altura ahí, y hasta la grande llega un camino que termina en el borde.
+pub fn reserved_sites_of(w: World) -> Vec<Site> { sites_with(w, false) }
+
+priv fn sites_with(w: World, built: bool) -> Vec<Site> {
     let s: [f32] = w.globals.sites
     let out: Vec<Site> = Vec.with_capacity(s.len() / 5)
     for i in 0..s.len() / 5 {
         let o = i * 5
+        if has_building(s[o + 4].to_u8()) != built { continue }
         out.push(Site {
             kind: s[o + 4].to_u8(),
             x: s[o].to_f64(),
@@ -79,6 +97,8 @@ priv struct Islands {
     label: Vec<u32>
     /// Celdas de cada isla.
     area: Vec<u64>
+    /// La más grande.
+    largest: u32 = 0
 }
 
 priv fn label_islands(g: Globals) -> Islands {
@@ -107,24 +127,28 @@ priv fn label_islands(g: Globals) -> Islands {
         }
         area.push(cells)
     }
-    Islands { label, area }
+    let largest: u64 = 0
+    for k in 1..area.len() { if area[k] > area[largest] { largest = k } }
+    Islands { label, area, largest: largest.to_u32() }
 }
 
-/// Playas de la isla principal con salida caminable hacia adentro.
+/// Playas templadas o de tundra de la isla principal, con salida caminable hacia adentro.
 priv fn collect_spawns(g: Globals, islands: Islands) -> Vec<f32> {
     let n = g.n.to_u64()
-    let largest: u64 = 0
-    for k in 1..islands.area.len() { if islands.area[k] > islands.area[largest] { largest = k } }
     let half = (n - 1).to_f64() * CELL * 0.5
     let out: Vec<f32> = []
-    for max_grade in [0.45f64, 0.8] {
+    // Con el clima ya elegido para que alcancen (`build_biomes`), la última vuelta es solo por si no quedara ninguna.
+    for (max_grade, mild) in [(0.45f64, 0.9f64), (0.8, 0.9), (0.8, 0.0)] {
+        if mild == 0.0 && !out.is_empty() { break }
         for iz in 2..n - 2 {
             for ix in 2..n - 2 {
                 let i = iz * n + ix
                 let d = g.coast[i]
-                if islands.label[i] != largest.to_u32() || d < 14.0 || d > 48.0 { continue }
+                if islands.label[i] != islands.largest || d < 14.0 || d > 48.0 { continue }
                 let x = ix.to_f64() * CELL - half
                 let z = iz.to_f64() * CELL - half
+                let biome = sample_biome(g, x, z)
+                if biome[Biome.TEMPERATE] + biome[Biome.TUNDRA] < mild { continue }
                 if walkable_inland(g, x, z, max_grade) is .Some(facing) {
                     out.push(x.to_f32())
                     out.push(z.to_f32())

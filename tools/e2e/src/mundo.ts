@@ -1,6 +1,6 @@
 /** Lo que se hace con el mundo sin pelear: Ana saca tela de un arbusto y Beto entra al mar y nada. */
 import { Button, ItemId } from '@amon/shared/protocol'
-import { createWorld, findSpawn, heightAt } from '@amon/shared/worldgen'
+import { createWorld, findSpawn, heightAt } from '../../mundo.ts'
 import {
   TestServer, check, countOf, eventually, look, lookAt, netOf, openChrome, press, scenario, select, shot, stateOf, submitEntry, use, waitForGame,
   walkTo,

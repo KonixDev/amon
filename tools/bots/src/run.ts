@@ -1,6 +1,6 @@
 /** Conecta los bots, los deja jugar y arma el informe. Lo usan el comando y los tests. */
 import { WORLD_SIZES } from '@amon/shared/config'
-import type { WorldParams } from '@amon/shared/worldgen'
+import type { WorldParams } from '../../mundo.ts'
 import { createBehavior } from './behaviors.ts'
 import type { Mode } from './behaviors.ts'
 import { Bot } from './bot.ts'

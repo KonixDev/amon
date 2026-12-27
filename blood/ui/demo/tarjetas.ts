@@ -119,7 +119,7 @@ async function prepare(): Promise<void> {
   await server.start()
   await server.stop('SIGTERM')
   rows = db((d) => d.query('SELECT id, piece, tier, x, y, z, yaw, state, items, extra FROM pieces').all() as Row[]).filter((r) => JSON.parse(r.extra).spot >= 1_000_000)
-  const { createWorld, sitesOf } = await import('../../../shared/src/worldgen/index.ts')
+  const { createWorld, sitesOf } = await import('../../mundo/index.ts')
   const kinds = ['Lighthouse', 'FuelStop', 'RailStation', 'MeatPlant', 'Quarry', 'RadarBase']
   siteOf = sitesOf(createWorld({ seed: 7, size: 2048 })).map((s) => kinds.indexOf(s.kind))
   check('hay salas en los seis lugares', new Set(rows.map((r) => Math.floor((JSON.parse(r.extra).spot - 1_000_000) / 32))).size === 6, rows.length)

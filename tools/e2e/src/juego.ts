@@ -4,7 +4,7 @@
  * afuera, con el servidor apagado, es dónde está parado cada uno.
  */
 import { Button, ItemId, PieceKind } from '@amon/shared/protocol'
-import { createWorld, heightAt } from '@amon/shared/worldgen'
+import { createWorld, heightAt } from '../../mundo.ts'
 import { TEXTOS } from '../../../client/src/textos.ts'
 import {
   TestServer, check, countOf, eventually, lanAddress, look, lookAt, marksOf, named, openChrome, press, scenario, select, shot, stateOf,

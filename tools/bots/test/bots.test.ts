@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { ActionCode, ActionKind, PlayerFlag, RejectCode, decodeClient, encodeServer } from '@amon/shared/protocol'
 import type { ServerMessage } from '@amon/shared/protocol'
-import { createWorld, findSpawn, heightAt } from '@amon/shared/worldgen'
+import { createWorld, findSpawn, heightAt } from '../../mundo.ts'
 import { percentile } from '../src/metrics.ts'
 import { ProcessWatch, parseCpuTime, parseGetProcess, parsePs, sampleProcess } from '../src/process.ts'
 import type { ProcessSample } from '../src/process.ts'

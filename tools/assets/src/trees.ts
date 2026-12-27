@@ -6,7 +6,8 @@ import { packModel } from './glb.ts'
 import { ASSETS_DIR, CACHE_DIR, ensureDir } from './paths.ts'
 import { download, modelGltf, textureMap } from './polyhaven.ts'
 
-const SPECIES = ['pine_a', 'pine_b', 'pine_c', 'dead_tree', 'bush', 'birch', 'broadleaf'] as const
+const SPECIES = ['pine_a', 'pine_b', 'pine_c', 'dead_tree', 'bush', 'birch', 'broadleaf', 'acacia', 'cactus', 'dry_shrub'] as const
+type Species = (typeof SPECIES)[number]
 /** Renovales escaneados de los que salen las ramitas (`SCANS` en `trees.py`). */
 const SCANS = ['fir_sapling', 'pine_sapling_small'] as const
 /** Hojas y corteza clara de ambientCG (CC0): `LEAF_SETS` y `birch_bark` en `trees.py`. */
@@ -14,10 +15,22 @@ const AMBIENTCG = ['LeafSet007', 'LeafSet024', 'Bark009'] as const
 /** Lado de la corteza: el tronco se mira de cerca. */
 const BARK = 2048
 /** El arbusto apenas muestra madera, y los de hoja ancha van más chicos para no pesar. */
-const BARK_SIZE: Readonly<Partial<Record<(typeof SPECIES)[number], number>>> = { bush: 512, birch: 1024, broadleaf: 768 }
+const BARK_SIZE: Readonly<Partial<Record<Species, number>>> = { bush: 512, birch: 1024, broadleaf: 768, acacia: 1024, dry_shrub: 512 }
 /** Lo que hay tirado en el bosque, sin choque, y el escaneo de cada uno (`PIECES` en `floor.py`). */
 const FLOOR = { fallen_log: 'dead_tree_trunk_02', stump: 'tree_stump_01' } as const
-const FOLIAGE = ['needles_spruce', 'needles_pine', 'leaves_bush', 'leaves_birch', 'leaves_broad'] as const
+const FOLIAGE = ['needles_spruce', 'needles_pine', 'leaves_bush', 'leaves_birch', 'leaves_broad', 'leaves_acacia', 'leaves_dry'] as const
+/** Lo que se dibuja antes que el árbol, y para cuáles. */
+const DRAWN: Readonly<Record<(typeof FOLIAGE)[number] | 'bark_birch' | 'cactus_skin', readonly Species[]>> = {
+  needles_spruce: ['pine_a'],
+  needles_pine: ['pine_b', 'pine_c'],
+  leaves_bush: ['bush'],
+  leaves_birch: ['birch'],
+  leaves_broad: ['broadleaf'],
+  leaves_acacia: ['acacia'],
+  leaves_dry: ['dry_shrub'],
+  bark_birch: ['birch'],
+  cactus_skin: ['cactus'],
+}
 
 /** Baja un material de ambientCG y deja sus mapas de 1K en `ambientcg/<id>/`. */
 async function ambientMaps(id: string): Promise<void> {
@@ -75,15 +88,22 @@ export async function buildTrees(): Promise<void> {
     .modulate({ saturation: 0.5, brightness: 1.05 })
     .png()
     .toFile(join(raw, 'bark_broad.color.png'))
-  const conifers = species.some((name) => name.startsWith('pine'))
-  const foliage = FOLIAGE.filter((name) => conifers || !name.startsWith('needles'))
-  await Promise.all([...foliage, 'bark_birch'].map((name) => runBlender('trees.py', [SOURCE_DIR, raw, name])))
+  // Algarrobo: corteza rajada, parda y seca.
+  await rawMaterial('bark_willow_02', raw, 'bark_acacia')
+  await sharp(join(raw, 'bark_acacia.color.jpg'))
+    .modulate({ saturation: 0.7, brightness: 0.72 })
+    .png()
+    .toFile(join(raw, 'bark_acacia.color.png'))
+  // De acá sale la piel del cardón (`cactus_skin` en `trees.py`).
+  await rawMaterial('fever_tree_bark', raw, 'skin')
+  const drawn = Object.entries(DRAWN).filter(([, users]) => users.some((name) => species.includes(name)))
+  await Promise.all(drawn.map(([name]) => runBlender('trees.py', [SOURCE_DIR, raw, name])))
   await Promise.all(species.map(async (name) => {
     await runBlender('trees.py', [SOURCE_DIR, raw, name])
     const bark = BARK_SIZE[name] ?? BARK
     await packModel(join(raw, `${name}.glb`), join(out, `${name}.glb`), {
       cutout: FOLIAGE,
-      textureSize: { bark, bark_dead: bark, bark_birch: bark, bark_broad: bark, needles_spruce: 2048, needles_pine: 2048 },
+      textureSize: { bark, bark_dead: bark, bark_birch: bark, bark_broad: bark, bark_acacia: bark, needles_spruce: 2048, needles_pine: 2048 },
     })
     for (const [suffix, quality] of [['', 86], ['_normal', 84]] as const) {
       await sharp(join(raw, `${name}_impostor${suffix}.png`))

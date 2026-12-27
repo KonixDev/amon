@@ -1,7 +1,7 @@
 /** Lo que comparten la página y `correr.ts`: qué sectores se miran y cómo se le piden al `.wasm`. */
 export interface HashWorld { seed: number; size: number }
 
-/** Los 64 de `shared/test/sector-hashes.ts`: una cuadrícula de 8 × 8 sobre todo el mapa. */
+/** Los 64 de `amon.worldgen.hashes_of_listed_world`: una cuadrícula de 8 × 8 sobre todo el mapa. */
 export function sectorsOf(size: number): [sx: number, sz: number][] {
   const step = size / 64 / 8
   return Array.from({ length: 64 }, (_, i) => [(i % 8) * step + ((i * 5) % step), Math.floor(i / 8) * step + ((i * 3) % step)])

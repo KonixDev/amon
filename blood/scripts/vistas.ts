@@ -9,12 +9,15 @@
  * `--corre 0,0.25,0.5,0.75`: en vez de apuntando, corriendo, congelado en esos momentos de la zancada.
  * `--manos 0,1,2,3`: con cuáles de las manos que se eligen en Opciones (de fábrica, la primera).
  * `--sitio rail_station` (o los demás): parado en el camino que llega, mirando el edificio, y dos vistas más de cerca.
+ * `--bioma arido` (o `templado`, `tundra`, `nieve`; varios con coma): tres vistas a la altura de los ojos bien adentro del bioma.
+ * `--semilla 7 --mapa 4096`: qué mundo.
  */
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { createWorld, heightAt, sitesOf } from '../../shared/src/worldgen/index.ts'
-import type { SiteKind } from '../../shared/src/worldgen/types.ts'
-import { road } from './lugares.ts'
+import { BIOMES, createWorld, heightAt, sitesOf } from '../mundo/index.ts'
+import type { SiteKind } from '../mundo/index.ts'
+import { biomeViews, isBiome, road, sizeOf } from './lugares.ts'
+import type { Place } from './lugares.ts'
 
 const ROOT = join(import.meta.dir, '../..')
 const args = process.argv.slice(2)
@@ -25,6 +28,9 @@ const option = (name: string, fallback: string): string => {
 const hour = Number(option('hora', '0.36'))
 const quality = option('calidad', 'medium')
 const siteName = option('sitio', '')
+const biomes = option('bioma', '').split(',').filter(Boolean)
+const seed = Number(option('semilla', '7'))
+const size = sizeOf(option('mapa', '4096'))
 const held = option('mano', '').split(',').filter(Boolean).map(Number)
 const hands = option('manos', '0').split(',').map(Number)
 const strides = option('corre', '').split(',').filter(Boolean).map(Number)
@@ -36,17 +42,19 @@ const folder = resolve(args[0] ?? '/tmp/amon-vistas')
 const only = args[1]?.split(',')
 mkdirSync(folder, { recursive: true })
 
-const world = createWorld({ seed: 7, size: 4096 })
+const world = createWorld({ seed, size })
 const h = (x: number, z: number): number => heightAt(world, x, z)
-const way = road(world)
-const views = [way, { ...way, name: 'claro', x: way.x + Math.cos(way.yaw) * 9, z: way.z - Math.sin(way.yaw) * 9, yaw: way.yaw + 0.5, pitch: -0.12 }, ...findViews(world)]
-for (const v of views) if (v.name === 'claro') v.y = h(v.x, v.z) + 1.65
+function usualViews(): Place[] {
+  const way = road(world)
+  const [x, z] = [way.x + Math.cos(way.yaw) * 9, way.z - Math.sin(way.yaw) * 9]
+  return [way, { name: 'claro', x, y: h(x, z) + 1.65, z, yaw: way.yaw + 0.5, pitch: -0.12 }, ...findViews(world)]
+}
 
 const SITES: Readonly<Record<string, SiteKind>> = {
   lighthouse: 'Lighthouse', fuel_stop: 'FuelStop', rail_station: 'RailStation', meat_plant: 'MeatPlant', quarry: 'Quarry', radar_base: 'RadarBase',
 }
 /** Vistas de un sitio: desde donde entra el camino, que es hacia donde mira el frente (igual que `amon.sites`). */
-function siteViews(name: string): typeof views {
+function siteViews(name: string): Place[] {
   const s = sitesOf(world).find((site) => site.kind === SITES[name])
   if (!s) throw new Error(`No hay sitio ${name}. Hay: ${Object.keys(SITES).join(', ')}`)
   const r = world.globals.roads
@@ -60,17 +68,18 @@ function siteViews(name: string): typeof views {
     break
   }
   // `turn` gira alrededor del edificio y `away` es la distancia, en radios.
-  const stand = (view: string, turn: number, away: number, pitch: number): (typeof views)[number] => {
+  const stand = (view: string, turn: number, away: number, pitch: number): Place => {
     const [c, n] = [Math.cos(turn), Math.sin(turn)]
     const [x, z] = [s.x + (front.x * c - front.z * n) * s.radius * away, s.z + (front.z * c + front.x * n) * s.radius * away]
     return { name: view, x, y: h(x, z) + 1.65, z, yaw: Math.atan2(x - s.x, z - s.z), pitch }
   }
   return [stand(name, 0.12, 1, 0.02), stand(`${name}_cerca`, 0.62, 0.62, 0.03), stand(`${name}_lejos`, 0.5, 2.4, 0.02), stand(`${name}_centro`, 0.0, 0.3, 0.05)]
 }
-if (siteName) views.splice(0, views.length, ...siteViews(siteName))
+for (const name of biomes) if (!isBiome(name)) throw new Error(`No hay bioma ${name}. Hay: ${BIOMES.join(', ')}`)
+const views = siteName ? siteViews(siteName) : biomes.length > 0 ? biomes.filter(isBiome).flatMap((name) => biomeViews(world, name)) : usualViews()
 
 await withClient(async (browser, origin) => {
-  const page = await openFly(browser, origin, { semilla: '7', mapa: '4096', calidad: quality, limpio: '1', hora: String(hour) })
+  const page = await openFly(browser, origin, { semilla: String(seed), mapa: String(size), calidad: quality, limpio: '1', hora: String(hour) })
   for (const view of views) {
     if (only && !only.includes(view.name)) continue
     await page.evaluate((v) => { window.__amon.look(v.x, v.y, v.z, v.yaw, v.pitch) }, view)

@@ -125,6 +125,8 @@ priv struct Feature {
     site_height: f64 = 0.0
     /// Metros hasta el borde del sitio (negativo adentro).
     site_edge: f64 = 1e9
+    /// Lo mismo, contando solo los que tienen edificio: alrededor de esos el suelo está pisado.
+    yard_edge: f64 = 1e9
 }
 
 priv fn bucket_of(size: f64, x: f64, z: f64) -> u64 {
@@ -211,6 +213,7 @@ priv fn sample_sites(mut f: Feature, sites: [f32], index: BucketIndex, b: u64, x
         let r = sites[o + 3].to_f64()
         let edge = (dx * dx + dz * dz).sqrt() - r
         if edge < f.site_edge { f.site_edge = edge }
+        if edge < f.yard_edge && has_building(sites[o + 4].to_u8()) { f.yard_edge = edge }
         let w = 1.0 - smoothstep(2.0, site_outer_radius(r) - r, edge)
         if w <= 0.0 { continue }
         if w > f.site_weight { f.site_weight = w }
@@ -237,15 +240,21 @@ priv fn surface(g: Globals, x: f64, z: f64) -> Surface {
     Surface { h, at: f }
 }
 
-/// Bosque 0–1 según humedad, altura y claros. `h` es la altura del punto.
-priv fn forest_density(g: Globals, x: f64, z: f64, h: f64) -> f64 {
+/// Por bioma: cuánto corre la humedad y qué parte del bosque queda en pie.
+priv const FOREST_WET: [f64; 4] = [0.07, -0.16, -0.04, 0.03]
+priv const FOREST_KEEP: [f64; 4] = [1.0, 0.2, 0.42, 0.74]
+
+/// Bosque 0–1 según humedad, altura, claros y bioma. `h` es la altura del punto.
+priv fn forest_density(g: Globals, x: f64, z: f64, h: f64) -> f64 { forest_in(g, x, z, h, sample_biome(g, x, z)) }
+
+priv fn forest_in(g: Globals, x: f64, z: f64, h: f64, biome: [f64; 4]) -> f64 {
     if h < 2.5 { return 0.0 }
-    let moisture = sample_grid(g.moisture, g.n.to_u64(), x, z)
+    let moisture = sample_grid(g.moisture, g.n.to_u64(), x, z) + blend(biome, FOREST_WET)
     let patch = noise(g.perm, x * 0.0061, z * 0.0061, 70.0) * 0.3 + noise(g.perm, x * 0.017, z * 0.017, 71.0) * 0.16
     let clearing = smoothstep(0.42, 0.62, noise(g.perm, x * 0.0113, z * 0.0113, 72.0))
     let wooded = smoothstep(0.4, 0.62, moisture + patch)
     let altitude = smoothstep(2.5, 9.0, h) * (1.0 - smoothstep(95.0, 150.0, h))
-    wooded * altitude * (1.0 - clearing)
+    wooded * altitude * (1.0 - clearing) * blend(biome, FOREST_KEEP)
 }
 
 @derive(Copy)
@@ -314,10 +323,12 @@ priv fn segment_index(size: u32, seg: [f32], bank: f64) -> BucketIndex {
     build_index(size, rects)
 }
 
+/// Los sitios que cambian el suelo. Las cuevas, que van al final, no entran: la ladera queda como estaba.
 priv fn site_index(size: u32, sites: [f32]) -> BucketIndex {
     let rects: Vec<Rect> = Vec.with_capacity(sites.len() / 5)
     for i in 0..sites.len() / 5 {
         let o = i * 5
+        if is_cave(sites[o + 4].to_u8()) { break }
         let x = sites[o].to_f64()
         let z = sites[o + 2].to_f64()
         let reach = site_outer_radius(sites[o + 3].to_f64()) + 1.0

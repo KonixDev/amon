@@ -116,13 +116,15 @@ pub struct Vegetation {
     /// Objetos que cambiaron de estado y tienen impostor.
     priv changed: Vec<u32> = []
     priv props: u32 = 0
+    /// `Globals.biome`; vacío hasta que llega el mundo.
+    priv biomes: Vec<u8> = []
     priv dirty: bool = true
     priv last: amon.gfx.Mat4 = amon.gfx.Mat4.identity()
     /// Lo mismo por mapa de sombra: hacia dónde miraba cuando se armó su lista, y si hay que rehacerla igual.
     priv last_shade: [amon.gfx.Mat4; 4] = [amon.gfx.Mat4.identity(); 4]
     priv shade_dirty: [bool; 4] = [true; 4]
     /// Esfera de cada tipo sin escalar: con ella se recorta cada copia.
-    priv balls: [amon.gfx.Sphere; 16] = [SOME_BALL; 16]
+    priv balls: [amon.gfx.Sphere; 18] = [SOME_BALL; 18]
     priv picks: Vec<u64> = []
     priv scratch: Vec<f32> = []
     priv scratch_yaw: Vec<f32> = []
@@ -131,7 +133,7 @@ pub struct Vegetation {
 
     // — Carga —
     priv models: Vec<u32> = []
-    priv models_done: [bool; 15] = [false; 15]
+    priv models_done: [bool; 18] = [false; 18]
     priv manifest: u32 = 0
     priv manifest_read: bool = false
     priv cards: Vec<CardFile> = []
@@ -179,6 +181,9 @@ pub fn Vegetation.new(mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, size: u3
     v.card_mesh = r.geometry(card(), amon.gfx.TRIANGLES)
     v
 }
+
+/// Los biomas del mundo (`Globals.biome`). Va antes que los sectores.
+pub fn Vegetation.set_biomes(mut v: Vegetation, weights: Vec<u8>) { v.biomes = weights.clone() }
 
 /// Hasta dónde hay árboles, en metros.
 pub fn Vegetation.far(v: Vegetation) -> f64 { v.far_m }
@@ -476,13 +481,14 @@ priv fn next_block(mut v: Vegetation) -> Option<u32> {
 /// Musgo de cada tipo: poco en los minerales y casi nada en el abedul, que tiene que verse blanco.
 priv fn moss_of(kind: u8) -> f64 {
     if kind == BIRCH { return MOSS_BIRCH }
+    if kind >= ACACIA && kind <= DRY_SHRUB { return MOSS_DRY }
     if is_tree(kind) { return 1.0 }
     if kind <= amon.worldgen.PropKind.ROCK_LARGE || kind.to_u64() >= KINDS { MOSS_STONE } else { MOSS_MINERAL }
 }
 
-/// Qué tocón deja: 0 = pino (y los muertos), 1 = abedul, 2 = copa redonda.
+/// Qué tocón deja: 0 = pino (y los muertos), 1 = abedul, 2 = copa redonda o espinillo. El cardón no deja.
 priv fn stump_of(kind: u8) -> Option<u64> {
-    if kind <= amon.worldgen.PropKind.DEAD_TREE { .Some(0) } else if kind == BIRCH { .Some(1) } else if kind == BROADLEAF { .Some(2) } else { .None }
+    if kind <= amon.worldgen.PropKind.DEAD_TREE { .Some(0) } else if kind == BIRCH { .Some(1) } else if kind == BROADLEAF || kind == ACACIA { .Some(2) } else { .None }
 }
 
 /// Cuánto bosque rodea a cada piedra, de 0 a 1, en un lugar de su matriz que siempre es 0 (`ROCK_VERTEX` lo lee).
@@ -565,7 +571,7 @@ pub fn Vegetation.add_ground(mut v: Vegetation, move g: Ground) {
     if sx >= v.per_side || sz >= v.per_side { return }
     v.remove_ground(sx, sz)
     mark_forest(mut g)
-    let looks = choose_looks(mut g, v.size)
+    let looks = choose_looks(mut g, v.size, v.biomes)
     let min_y = std.f64.INFINITY
     let max_y = std.f64.NEG_INFINITY
     for h in g.heights {
@@ -822,7 +828,7 @@ priv fn copy_seen(f: amon.gfx.Frustum, ball: amon.gfx.Sphere, from: Vec<f32>, i:
 priv fn pick(list: u64, d: f64, plot: u64, i: u64) -> u64 { (list << 56) | ((d * 64.0).to_u64() << 32) | (plot << 11) | i }
 
 /// Los objetos de un sector que ve la cámara, en sus niveles.
-priv fn collect(mut picks: Vec<u64>, p: Plot, plot: u64, bands: [Band; 3], balls: [amon.gfx.Sphere; 16], f: amon.gfx.Frustum, cx: f64, cz: f64, underground: bool) {
+priv fn collect(mut picks: Vec<u64>, p: Plot, plot: u64, bands: [Band; 3], balls: [amon.gfx.Sphere; 18], f: amon.gfx.Frustum, cx: f64, cz: f64, underground: bool) {
     let reach2 = bands[2].out1 * bands[2].out1
     for i in 0..p.gone.len() {
         let dx = p.ground.props.x[i].to_f64() - cx
@@ -853,7 +859,7 @@ priv fn is_cleared(clearings: Vec<amon.gfx.Vec3>, x: f64, z: f64) -> bool {
 }
 
 /// Lo mismo con los troncos caídos y los tocones: a lo lejos no se ven.
-priv fn collect_decor(mut picks: Vec<u64>, p: Plot, plot: u64, bands: [Band; 3], balls: [amon.gfx.Sphere; 16], f: amon.gfx.Frustum, cx: f64, cz: f64, clearings: Vec<amon.gfx.Vec3>) {
+priv fn collect_decor(mut picks: Vec<u64>, p: Plot, plot: u64, bands: [Band; 3], balls: [amon.gfx.Sphere; 18], f: amon.gfx.Frustum, cx: f64, cz: f64, clearings: Vec<amon.gfx.Vec3>) {
     for i in 0..p.decor.len() {
         let dx = p.decor_at[i * 16 + 12].to_f64() - cx
         let dz = p.decor_at[i * 16 + 14].to_f64() - cz
@@ -867,7 +873,7 @@ priv fn collect_decor(mut picks: Vec<u64>, p: Plot, plot: u64, bands: [Band; 3],
 }
 
 /// Lo de un sector que entra en el mapa de sombra `shade`, esté o no a la vista: lo que queda atrás también da sombra.
-priv fn collect_shade(mut picks: Vec<u64>, p: Plot, plot: u64, shade: u64, reach: f64, decor: bool, balls: [amon.gfx.Sphere; 16], f: amon.gfx.Frustum, cx: f64, cz: f64, clearings: Vec<amon.gfx.Vec3>) {
+priv fn collect_shade(mut picks: Vec<u64>, p: Plot, plot: u64, shade: u64, reach: f64, decor: bool, balls: [amon.gfx.Sphere; 18], f: amon.gfx.Frustum, cx: f64, cz: f64, clearings: Vec<amon.gfx.Vec3>) {
     for i in 0..p.gone.len() {
         // Bajo tierra no llega el sol.
         if p.gone[i] || p.buried[i] { continue }

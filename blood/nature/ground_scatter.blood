@@ -39,6 +39,9 @@ const HEATH_SIZE: f64 = 13.0
 const BLOOM_SIZE: f64 = 17.0
 /// Pasto en los manchones de la tierra pelada, de 0 a 1.
 const DIRT_TUFTS: f64 = 0.62
+/// Lo que queda de eso, y del pasto, en el árido.
+const ARID_TUFTS: f64 = 0.34
+const ARID_KEEP: f64 = 0.4
 /// Debajo de esta altura no crece nada: es playa mojada.
 const LOWEST_PLANT: f64 = 1.2
 const LOWEST_STONE: f64 = 0.12
@@ -76,6 +79,10 @@ priv struct Soil {
     wet: f64 = 0.0
     /// La franja de canto rodado junto al agua.
     shore: f64 = 0.0
+    /// Biomas que cambian lo que crece.
+    arid: f64 = 0.0
+    tundra: f64 = 0.0
+    snow: f64 = 0.0
     /// Manchones de margaritas y de amapolas.
     daisy: f64 = 0.0
     poppy: f64 = 0.0
@@ -173,7 +180,7 @@ priv fn rock_radius(kind: u8) -> f64 {
 priv fn share_of(s: amon.worldgen.Sector, at: u64) -> f64 { s.materials[at].to_f64() / 255.0 }
 
 /// El suelo del sector, 65 × 65 a 1 m.
-priv fn read_soil(size: u32, s: amon.worldgen.Sector) -> Vec<Soil> {
+priv fn read_soil(size: u32, s: amon.worldgen.Sector, biomes: [u8]) -> Vec<Soil> {
     // La tierra pelada de alrededor de los caminos y las lomas también da pasto; el ripio, no.
     let side = SECTOR_SIDE
     let second = side * side * 4
@@ -189,8 +196,11 @@ priv fn read_soil(size: u32, s: amon.worldgen.Sector) -> Vec<Soil> {
             let z = z0 + iz.to_f64()
             let dirt = share_of(s, v + 2)
             let y = amon.worldgen.ground_from_heights(s.heights, ix.to_f64(), iz.to_f64())
+            let biome = amon.worldgen.biome_in(biomes, size.to_f64(), x, z)
+            let arid = biome[amon.worldgen.Biome.ARID]
             out.push(Soil {
-                plant: share_of(s, v) + share_of(s, v + 1) * 0.9 + forest * 0.42 + dirt * 0.68, dry: share_of(s, v + 1), forest
+                arid, tundra: biome[amon.worldgen.Biome.TUNDRA], snow: biome[amon.worldgen.Biome.SNOW]
+                plant: (share_of(s, v) + share_of(s, v + 1)) * 0.86 * (1.0 + (ARID_KEEP - 1.0) * arid) + forest * 0.42 + dirt * 0.68 * (1.0 - arid), dry: share_of(s, v + 1), forest
                 path: unit(dirt * 0.3 + share_of(s, second + v)), rock: share_of(s, second + v + 1), sand: share_of(s, second + v + 2)
                 tuft: patches(x, z, PATCH_SIZE, 11) * 0.65 + patches(x, z, PATCH_SIZE * 0.37, 23) * 0.35
                 heath: patches(x, z, HEATH_SIZE, 37) * 0.7 + patches(x, z, PATCH_SIZE, 41) * 0.3
@@ -249,7 +259,7 @@ priv fn read_soil(size: u32, s: amon.worldgen.Sector) -> Vec<Soil> {
         let g = out[i]
         let grown = unit(g.plant + (g.edge * 0.25 + g.stone * 0.35 + g.tree * 0.2) * (1.0 - g.sand) - (g.path + g.rock) * 0.9)
         // En la tierra pelada quedan matas sueltas.
-        let stray = DIRT_TUFTS * share_of(s, i * 4 + 2) * ramp(0.42, 0.7, g.tuft)
+        let stray = (DIRT_TUFTS + (ARID_TUFTS - DIRT_TUFTS) * g.arid) * share_of(s, i * 4 + 2) * ramp(0.42, 0.7, g.tuft)
         out[i].plant = if grown > stray { grown } else { stray }
     }
     out
@@ -273,11 +283,11 @@ priv fn chance(species: u64, g: Soil) -> f64 {
         SHORT => g.plant * (0.72 + 0.5 * g.tuft + 0.3 * g.edge + 0.3 * g.stone),
         TALL => g.plant * (0.16 + 0.64 * ramp(0.5, 0.72, g.tuft) + 0.6 * g.edge + 0.55 * g.stone + 0.2 * g.tree) * (1.0 - 0.6 * g.forest),
         REED => open * ramp(0.25, 0.7, g.plant) * g.wet * (0.3 + 0.7 * ramp(0.4, 0.6, g.tuft)) * (1.0 - g.edge),
-        HEATHER => g.plant * (0.9 * ramp(0.5, 0.66, g.heath) + 0.12 * g.stone) * (1.0 - 0.6 * g.forest) * (1.0 - 0.7 * g.edge),
-        FERN => open * (g.forest * (0.2 + 0.75 * ramp(0.4, 0.6, g.heath)) + 0.25 * g.tree) * (1.0 - g.edge),
+        HEATHER => g.plant * (0.9 * ramp(0.5 - 0.16 * g.tundra, 0.66 - 0.12 * g.tundra, g.heath) + 0.12 * g.stone) * (1.0 - g.arid) * (1.0 - 0.6 * g.forest) * (1.0 - 0.7 * g.edge),
+        FERN => open * (g.forest * (0.2 + 0.75 * ramp(0.4, 0.6, g.heath)) + 0.25 * g.tree) * (1.0 - g.edge) * (1.0 - g.arid) * (1.0 - g.snow),
         MOSS => open * (0.35 * g.forest + 0.3 * g.tree + 0.55 * g.stone) * (0.35 + 0.9 * g.tuft),
-        STONES => 0.34 * g.path + 0.5 * g.rock + 0.6 * g.edge + 0.25 * g.stone + g.sand * (0.25 * ramp(0.35, 0.62, g.tuft) + 0.75 * g.shore) + 0.05 * g.forest + 0.03 * g.plant,
-        FLOWER => bloom(g) * (ramp(0.46, 0.6, g.daisy) + 0.6 * ramp(0.54, 0.68, g.poppy)),
+        STONES => 0.34 * g.path + 0.5 * g.rock + 0.6 * g.edge + 0.25 * g.stone + g.sand * (0.25 * ramp(0.35, 0.62, g.tuft) + 0.75 * g.shore) + 0.05 * g.forest + 0.03 * g.plant + 0.22 * g.arid * ramp(0.4, 0.7, g.heath) + 0.1 * g.tundra,
+        FLOWER => bloom(g) * (1.0 - g.arid) * (1.0 - g.snow) * (1.0 - 0.75 * g.tundra) * (ramp(0.46, 0.6, g.daisy) + 0.6 * ramp(0.54, 0.68, g.poppy)),
         DRIFT => g.sand * (0.12 + 0.6 * ramp(0.5, 0.7, g.heath)),
         _ => open * (0.6 * g.forest + 0.8 * g.tree),
     }
@@ -313,18 +323,18 @@ priv fn packed_slope(v: f64) -> u32 { ((if v < -1.4 { -1.4 } else if v > 1.4 { 1
 /// Las copias van por turno, de 0 a 1: dibujar las primeras n es dibujar menos, parejo en toda la celda.
 pub fn scatter_grass(size: u32, s: amon.worldgen.Sector, per_metre: f64, mut out: std.bytes.Bytes) {
     let none: Vec<f32> = []
-    scatter_ground(size, s, per_metre, none, { _x, _y, _z => false }, mut out)
+    scatter_ground(size, s, per_metre, none, [], { _x, _y, _z => false }, mut out)
 }
 
-/// Lo mismo, con los caminos (`Globals.roads`): el pasto llega hasta la huella y crece en el lomo. `gone` = ahí no hay suelo (la
-/// boca de una cueva); recibe x, y, z del mundo.
-pub fn scatter_ground(size: u32, s: amon.worldgen.Sector, per_metre: f64, roads: [f32], gone: (f64, f64, f64) -> bool, mut out: std.bytes.Bytes) {
+/// Lo mismo, con los caminos (`Globals.roads`), donde el pasto llega hasta la huella y crece en el lomo, y los biomas
+/// (`Globals.biome`). `gone` = ahí no hay suelo (la boca de una cueva); recibe x, y, z del mundo.
+pub fn scatter_ground(size: u32, s: amon.worldgen.Sector, per_metre: f64, roads: [f32], biomes: [u8], gone: (f64, f64, f64) -> bool, mut out: std.bytes.Bytes) {
     let sector = amon.config.SECTOR_SIZE.to_f64()
     let x0 = s.sx.to_f64() * sector - size.to_f64() / 2.0
     let z0 = s.sz.to_f64() * sector - size.to_f64() / 2.0
     // Impar: el azar no puede arrancar en 0.
     let rng = ((s.sx + 1).wrapping_mul(73856093) ^ (s.sz + 1).wrapping_mul(19349663)) | 1
-    let soil = read_soil(size, s)
+    let soil = read_soil(size, s, biomes)
     let near = roads_near(roads, x0, z0)
     let place = std.bytes.Bytes.new()
     let tint: Vec<u8> = []

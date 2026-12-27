@@ -17,6 +17,22 @@ blood/scripts/blood.sh test           # pruebas
 - En una Mac lo que ahoga son los bytes por píxel que escribe la escena y los triángulos, no las cuentas de los shaders: antes de sumar un destino o agrandar un formato en `gfx/post.blood`, medir.
 - `world/pace.blood` baja y sube sola la resolución para llegar a 60 cuadros por segundo (Opciones → Resolución automática). En `/?volar=1` está apagada, para poder comparar.
 
+## Los biomas
+
+Cuatro: templado, árido, tundra y nieve. Salen de `worldgen/biomes.blood`: un clima (ruido grande, altura y norte frío) cortado para que cada semilla tenga siempre los cuatro, entre 15 y 39 % de la tierra en 4 km (800 semillas), con el borde fundido en unos 150 m. `biome_at` da los cuatro pesos.
+
+- **Qué cambia en cada uno:** suelo, `paint`; recursos, las tablas de `worldgen/sector.blood` (`NODE_CHANCE`, `LONE_TREE`…); bosque, `FOREST_KEEP` en `sample.blood`. Medido por sector: metal 0,2 en el templado y 0,9 en la nieve; azufre 0,1 y 0,5 en el árido; árboles, 79 contra 8 en el árido.
+- **El dibujo** lee `biomeOf( xz )`, que está en todos los shaders (`Renderer.set_biomes`): suelo en `world/terrain.blood`, qué árbol se ve en `nature/species.blood`, nieve en copas y piedras en `nature/trees.blood`, pasto en `nature/grass.blood`, luz y niebla en `BIOME_*` de `nature/sky.blood`. En la nieve, la lluvia cae en copos.
+- **Lugares reservados** (`reserved_sites_of`): 6 cueva chica, 7 cueva grande y 8 puesto. Ya cuentan para los caminos y para que nada se les ponga encima. Mientras no estén en `has_building` no salen por `sites_of`: ni edificio, ni cueva, ni nombre en el mapa. Las cuevas de `caves/` se prenden sumando ahí 6 y 7.
+- **Cambiar el mundo que sale de una semilla** muda los lugares y parte del terreno: una partida de antes abre, con aviso, pero conviene empezar otra. Subir `WORLDGEN_VERSION` y rehacer los casos:
+
+```sh
+bun blood/golden/gen/todo.ts && bun blood/world/pruebas/casos.ts && bun blood/nature/pruebas/casos.ts
+bun blood/golden/navegador/correr.ts --guardar     # nativo, WASM y Chromium tienen que dar los mismos bits
+```
+
+La fase global tarda 45 ms en 4 km y 320 en 8. Para mirarlos: `bun blood/scripts/vistas.ts /tmp/vistas --bioma templado,arido,tundra,nieve --semilla 7`.
+
 ## El mapa
 
 La G abre `ui/map.blood`. Los píxeles los pinta el Worker (`world/map_paint.blood`) con `generate_tile` y `forest_at`, y **el color del suelo sale de un solo lugar**, `map_color`: un material o un bioma nuevo se agrega ahí. `world/map_sheet.blood` decide qué trozos se piden: el mundo entero después de entrar, de a uno y detrás de todo lo demás; el detalle, al acercar. De la gente muestra solo al equipo.
@@ -73,6 +89,8 @@ AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/cuerpo.ts /tmp/amon-cuerpo
 Tarda unos tres minutos: abre una partida de antes de la supervivencia, toma agua, llena la cantimplora, se viste, pasa frío y reinicia el servidor. La ropa y lo que va en la mano se miran con `bun blood/entities/demo/correr.ts <carpeta> --armas 60,65`.
 
 ## Pruebas con navegador contra Blood
+
+Las herramientas en TypeScript le preguntan el mundo al juego con `blood/mundo/index.ts`: las mismas funciones que `shared/src/worldgen`, más `biomeAt` y `reservedSitesOf`, contestadas por `blood/worldgen` compilado a WASM. Compila solo la primera vez después de un cambio. Las que sirven para los dos juegos (`e2e`, `bots`, `medir`) importan `tools/mundo.ts`, que elige según `AMON_SERVIDOR` o el cliente de `AMON_CLIENT`.
 
 `bun run e2e` corre contra el servidor TypeScript y saltea la tanda `sitio`, que necesita los edificios. Contra Blood (las rutas, absolutas):
 

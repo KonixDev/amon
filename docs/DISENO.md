@@ -38,7 +38,7 @@ Todo lo demás del primer pedido sigue vigente, también el orden de etapas y lo
 | Lo lejano se ve recién al llegar | **Mejora:** relieve lejano de toda la isla en baja resolución desde el primer segundo |
 
 ### Reglas
-1. **La generación es idéntica en cliente y servidor.** Medido el 25/12/2026: `Math.sin`, `cos`, `exp` y `tanh` dan bits distintos en Bun y en Chromium; `sqrt` da igual. Por eso `shared/worldgen/` usa **solo** `+ - * / Math.sqrt Math.floor Math.abs Math.min Math.max Math.imul` y tablas propias. Prohibido `Math.random` y el resto de `Math`. Un test recorre el código y falla si aparece otra cosa, y otro compara el hash de 64 sectores en Bun y en Chromium.
+1. **La generación es idéntica en cliente y servidor.** Medido el 25/12/2026: `Math.sin`, `cos`, `exp` y `tanh` dan bits distintos en Bun y en Chromium; `sqrt` da igual. Por eso `shared/worldgen/` usa **solo** `+ - * / Math.sqrt Math.floor Math.abs Math.min Math.max Math.imul` y tablas propias. Prohibido `Math.random` y el resto de `Math`. Un test recorre el código y falla si aparece otra cosa, y otro compara el hash de 64 sectores en Bun y en Chromium. En Blood rige lo mismo en `blood/worldgen/`, y se comparan el nativo, el `.wasm` en Bun y en Chromium.
 2. **Anillos de detalle del terreno:** 0–128 m a 1 m por vértice, –384 m a 2 m, –1 km a 4 m, el resto a 16 m. Uniones sin grietas (faldones o costura).
 3. **Orden de carga:** de cerca a lejos, primero lo que está delante de la cámara. Lo que ya no hace falta se cancela.
 4. **Presupuesto en el hilo principal: 3 ms por cuadro** para subir geometría. Todo lo demás en Workers, con buffers transferibles y reutilizados.

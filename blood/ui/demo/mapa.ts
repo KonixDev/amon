@@ -14,7 +14,7 @@ process.env['AMON_CLIENT'] ??= resolve(import.meta.dir, '../../dist/client')
 if (!process.env['AMON_SERVIDOR']) throw new Error('falta AMON_SERVIDOR: el binario del servidor Blood')
 const { createInventory, createStarterInventory } = await import('../../../shared/src/game/index.ts')
 const { ItemId } = await import('../../../shared/src/protocol/index.ts')
-const { createWorld, findSpawn, heightAt } = await import('../../../shared/src/worldgen/index.ts')
+const { createWorld, findSpawn, heightAt } = await import('../../mundo/index.ts')
 const { TestServer, check: checkAll, eventually, lookAt, look, openChrome, scenario, select, stateOf, use, walkTo } = await import('../../../tools/e2e/src/lib.ts')
 
 const folder = resolve(process.argv[2] ?? '/tmp/amon-mapa')
