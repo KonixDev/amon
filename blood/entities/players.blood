@@ -151,6 +151,11 @@ priv fn Rig.wears(rig: Rig, part: amon.gfx.Part, p: Player, dressed: bool) -> bo
     PACKS[p.id.to_u64() % LOOKS] || rig.loaded.materials[k].name != "canvas"
 }
 
+/// Lo que tarda un cuerpo en quedarse quieto: la caída al morir es lo más largo.
+const SETTLES_IN: f64 = 2.5
+/// Lo que cambia su forma sin que camine.
+const POSTURE: u8 = amon.protocol.PlayerFlag.DEAD | amon.protocol.PlayerFlag.CROUCHING | amon.protocol.PlayerFlag.IN_WATER | amon.protocol.PlayerFlag.AIMING
+
 pub struct Player {
     pub id: u32
     pub view: PlayerView
@@ -169,6 +174,11 @@ pub struct Player {
     kick: f64 = 0.0
     /// Recién le pegaron: lo pone `Entities.impact`.
     hurt: bool = false
+    /// Segundos que le quedan de moverse, caer o agacharse: mientras tanto, las sombras que da se rehacen. Al aparecer, también.
+    pub restless: f64 = SETTLES_IN
+    was: Option<(u8, u8, f64)> = .None
+    /// Cuánto arde la antorcha que lleva, de 0 a 1.
+    pub burn: f64 = 0.0
     /// Cuánto giran las piernas hacia donde va, en radianes.
     side: f64 = 0.0
     airborne: f64 = 0.0
@@ -201,12 +211,16 @@ pub fn Player.has(p: Player, flag: u8) -> bool { (p.view.flags & flag) != 0 }
 /// Avanza la animación y deja el esqueleto resuelto.
 pub fn Player.step(mut p: Player, rig: Rig, dt: f64) {
     if dt <= 0.0 { return }
+    p.burn = if p.view.item == amon.protocol.ItemId.TORCH { burn_step(p.burn, p.has(amon.protocol.PlayerFlag.TORCH_LIT), dt) } else { 0.0 }
     let dx = p.view.x - p.last_x
     let dz = p.view.z - p.last_z
     p.last_x = p.view.x
     p.last_z = p.view.z
     let moved = dx.hypot(dz)
     p.speed += ((moved / dt).min(8.0) - p.speed) * (1.0 - (-dt / 0.08).exp())
+    let now = (p.view.flags & POSTURE, p.view.item, p.view.yaw)
+    p.restless = if p.speed > 0.05 || p.kick > 0.01 || p.was != .Some(now) { SETTLES_IN } else { (p.restless - dt).max(0.0) }
+    p.was = .Some(now)
     // Para atrás, el ciclo va al revés.
     let forward = -p.view.yaw.sin() * dx - p.view.yaw.cos() * dz
     let direction = if forward < -0.3 * moved { -1.0 } else { 1.0 }
@@ -354,7 +368,7 @@ pub fn Player.draw(p: Player, mut r: amon.gfx.Renderer, rig: Rig, wardrobe: Ward
                 bones = posed
                 if bones < 0 { continue }
             } else { matrix = place.mul(p.figure.world[part.node]) }
-            r.push(amon.gfx.Draw { mesh: rig.loaded.meshes[part.mesh][part.primitive], material: rig.material_of(part, outfit), matrix, bones, visible: seen, cast: amon.gfx.CAST_ALL, cull: false })
+            r.push(amon.gfx.Draw { mesh: rig.loaded.meshes[part.mesh][part.primitive], material: rig.material_of(part, outfit), matrix, bones, visible: seen, cast: amon.gfx.CAST_ALL, lamps: true, cull: false })
         }
         wardrobe.draw(mut r, rig, p, place, far, seen)
         if dressed { gear.draw(mut r, wanted, place, posed, seen) }
@@ -362,7 +376,7 @@ pub fn Player.draw(p: Player, mut r: amon.gfx.Renderer, rig: Rig, wardrobe: Ward
     } else {
         // Sin animaciones, el muñeco se acuesta.
         let body = if p.dead { place.mul(amon.gfx.Mat4.compose(amon.gfx.vec3(0.0, 0.0, 0.0), amon.gfx.Quat.from_euler_xyz(-std.f64.PI / 2.0, 0.0, 0.0), amon.gfx.vec3(1.0, 1.0, 1.0))) } else { place }
-        for part in rig.dummy { r.push(amon.gfx.Draw { mesh: part.mesh, material: part.material, matrix: body.mul(part.place), cast: amon.gfx.CAST_ALL }) }
+        for part in rig.dummy { r.push(amon.gfx.Draw { mesh: part.mesh, material: part.material, matrix: body.mul(part.place), cast: amon.gfx.CAST_ALL, lamps: true }) }
         grip = body.mul(rig.grip)
     }
     if p.dead { return grip }

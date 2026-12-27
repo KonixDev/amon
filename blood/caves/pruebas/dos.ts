@@ -118,6 +118,7 @@ await scenario('cuevas', [server], async () => {
   for (const page of [ana, beto]) {
     await page.waitForFunction(([x, z]) => (window as unknown as { __amon: Handle }).__amon.caves().some((d) => d.ready && d.mouths.some((m) => Math.hypot(m.x - x!, m.z - z!) < 1)), [mouth.x, mouth.z], { timeout: 30_000 })
     await select(page, 0)
+    await page.evaluate(() => { (window as unknown as { __amon: { test: { rightClick(): void } } }).__amon.test.rightClick() })
   }
   await picture(beto, '0-afuera')
 

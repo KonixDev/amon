@@ -45,11 +45,18 @@ const UNIT_CAVE: u32 = 19
 /// El mapa de sombra otra vez, leído como número (`plain_unit`): busca quién tapa.
 const UNIT_SHADOW_PLAIN: u32 = 20
 const UNIT_BIOME: u32 = 21
-const UNITS: u64 = 22
+/// Los mapas de sombra de las luces puntuales (`shades.blood`).
+const UNIT_SHADE: u32 = 22
+const UNITS: u64 = 23
 
 /// Cada pasada tiene su tramo del bloque `Frame`, alineado a 256 bytes.
-const FRAME_STRIDE: u64 = 384
-const FRAME_BYTES: u32 = 1536
+const FRAME_STRIDE: u64 = 640
+const FRAME_BYTES: u32 = 2560
+/// Donde empiezan las luces puntuales en ese tramo, y lo que va después de sus cuatro listas.
+const FRAME_LIGHTS: u64 = 140
+const FRAME_REST: u64 = FRAME_LIGHTS + MAX_POINT_LIGHTS * 16
+/// La pasada de las sombras de las luces: después de la cámara y las cascadas.
+const SHADE_SLOT: u64 = MAX_CASCADES + 1
 
 const HAS_INSTANCES: u32 = 1
 const HAS_BONES: u32 = 2
@@ -77,6 +84,8 @@ pub enum TextureFormat {
     R32ui
     /// Mapa de sombra: el shader pregunta si algo está más lejos.
     Depth
+    /// Lo mismo en 16 bits.
+    Depth16
     /// Profundidad que se lee como número. Va con `linear: false`.
     DepthPlain
 }
@@ -94,6 +103,7 @@ priv fn TextureFormat.codes(f: TextureFormat) -> FormatCodes {
         .R16f => FormatCodes { internal: 0x822D, format: 0x1903, kind: HALF_FLOAT },
         .Rgba32f => FormatCodes { internal: 0x8814, format: 0x1908, kind: FLOAT },
         .R32ui => FormatCodes { internal: 0x8236, format: 0x8D94, kind: UNSIGNED_INT },
+        .Depth16 => FormatCodes { internal: 0x81A5, format: 0x1902, kind: UNSIGNED_SHORT },
         .Depth | .DepthPlain => FormatCodes { internal: 0x81A6, format: 0x1902, kind: UNSIGNED_INT },
     }
 }
@@ -320,8 +330,16 @@ pub struct Lighting {
 pub struct PointLight {
     pub position: Vec3
     pub color: Vec3
+    /// Hasta dónde llega; 0 = sin tope.
     pub distance: f64 = 0.0
-    pub decay: f64 = 2.0
+    /// Radio de la fuente, en metros: más grande, menos quema lo que tiene al lado y más blanda es.
+    pub size: f64 = 0.1
+    /// Hacia dónde alumbra. El largo, de 0 (a todos lados) a 1 (para atrás, nada).
+    pub aim: Vec3 = Vec3 {}
+    /// Un número propio para que haga sombra (`shades.blood`); 0 = sin. Si hay lugar para ella, no alumbra hasta tenerla.
+    pub shade: u32 = 0
+    /// Lo que tiene el centro a menos de esto no le hace sombra: la propia fuente, quien la lleva.
+    pub skip: f64 = 0.0
     /// Bajo tierra: luz del día que llega a ese lugar, de 0 a 1. `.None` = afuera.
     pub buried: Option<f64> = .None
 }
@@ -389,6 +407,8 @@ pub struct Draw {
     pub visible: bool = true
     /// Cascadas en las que hace sombra: bit 0 la más cercana, bit 2 de la tercera en adelante.
     pub cast: u32 = 0
+    /// Hace sombra también con las luces puntuales. Si se mueve o cambia, avisar con `stir_shades`.
+    pub lamps: bool = false
     /// Cascadas exactas, un bit por cada una, en lugar de `cast`: para lo que ya viene recortado contra cada una.
     pub only: u32 = 0
     pub receive: bool = true
@@ -404,7 +424,7 @@ pub struct Draw {
 priv struct State {
     program: u32 = 0
     vao: u32 = 0
-    textures: [u32; 22] = [0; 22]
+    textures: [u32; 23] = [0; 23]
     /// Unidad activa: sobre ella escriben las subidas.
     unit: u32 = 99
     cull: u32 = 0
@@ -473,6 +493,7 @@ pub struct Renderer {
     priv shadow_texture: u32 = 0
     priv shadow_side: u32 = 0
     priv shadow_framebuffers: Vec<u32> = []
+    priv shades: Shades = Shades {}
     priv sky_texture: u32 = 0
     priv noise_texture: u32 = 0
     priv biome_texture: u32 = 0
@@ -496,7 +517,7 @@ pub fn Renderer.new() -> Renderer needs { amon.web.Gl } {
     r.programs.push(Program { state: 2 })
     r.batches.push(Batch {})
     r.scratch = Vec.filled(64, 0.0)
-    r.frame = Vec.filled(FRAME_STRIDE * (MAX_CASCADES + 1), 0.0)
+    r.frame = Vec.filled(FRAME_STRIDE * (SHADE_SLOT + 1), 0.0)
     for _ in 0..MAX_CASCADES { r.shadow.push([]) }
     amon.web.Gl.plain_unit(UNIT_SHADOW_PLAIN)
     amon.web.Gl.depth_func(0x0203)
@@ -514,6 +535,7 @@ pub fn Renderer.new() -> Renderer needs { amon.web.Gl } {
     r.sky_texture = r.texture(TextureSpec { width: 1, height: 1 })
     r.write_pixels(r.sky_texture, 0, grey)
     r.grow_bones(8)
+    make_shades(mut r, 1, 0)
     r
 }
 
@@ -567,7 +589,7 @@ pub fn Renderer.texture(mut r: Renderer, spec: TextureSpec) -> u32 needs { amon.
     let min: u32 = if spec.mipmaps { 0x2703 } else { mag }
     let wrap_x: u32 = if spec.repeat_x { 0x2901 } else { 0x812F }
     let wrap_y: u32 = if spec.repeat_y { 0x2901 } else { 0x812F }
-    amon.web.Gl.texture_params(target, min, mag, wrap_x, wrap_y, spec.anisotropy.min(r.anisotropy).to_f32(), spec.format == .Depth)
+    amon.web.Gl.texture_params(target, min, mag, wrap_x, wrap_y, spec.anisotropy.min(r.anisotropy).to_f32(), spec.format == .Depth || spec.format == .Depth16)
     id
 }
 
@@ -1008,6 +1030,7 @@ priv fn settle(mut r: Renderer, program: u32, wait: bool) needs { amon.web.Gl } 
     amon.web.Gl.uniform_block(gl, "Frame", 0)
     sampler(gl, "shadowMap", UNIT_SHADOW)
     sampler(gl, "shadowDepth", UNIT_SHADOW_PLAIN)
+    sampler(gl, "lampShade", UNIT_SHADE)
     sampler(gl, "dfgLUT", UNIT_DFG)
     sampler(gl, "skyTable", UNIT_SKY)
     sampler(gl, "noiseMap", UNIT_NOISE)
@@ -1169,15 +1192,20 @@ pub fn Renderer.begin_frame(mut r: Renderer, camera: Camera) needs { amon.web.Gl
     r.opaque.clear()
     r.clear.clear()
     for i in 0..r.shadow.len() { r.shadow[i].clear() }
+    r.shades.casters.clear()
+    r.shades.missing = false
+    fit_shades(mut r)
     if r.next_row > r.bone_rows { r.grow_bones(r.next_row * 2) }
     r.next_row = 0
     for i in 1..r.programs.len() { if r.programs[i].state == 0 { settle(mut r, i.to_u32(), false) } }
 }
 
-/// Luz puntual de este cuadro. Entran 6, o `MAX_POINT_LIGHTS` con las sombras en alto; las que sobran se ignoran.
+/// Luz puntual de este cuadro. Entran 8, 14 o `MAX_POINT_LIGHTS` según las sombras; las que sobran se ignoran.
 pub fn Renderer.point_light(mut r: Renderer, light: PointLight) {
-    let most: u64 = if r.settings.shadows >= 2 { MAX_POINT_LIGHTS } else { 6 }
+    let most: u64 = if r.settings.shadows >= 2 { MAX_POINT_LIGHTS } else if r.settings.shadows == 1 { 14 } else { 8 }
     if r.lights.len() >= most || light.color == vec3(0.0, 0.0, 0.0) { return }
+    // La que no toca nada de lo que se ve no cuesta: su sombra queda guardada para cuando se dé vuelta.
+    if light.distance > 0.0 && !r.frustum.sphere(Sphere { center: light.position, radius: light.distance }) { return }
     r.lights.push(light)
 }
 
@@ -1229,7 +1257,8 @@ pub fn Renderer.push(mut r: Renderer, d: Draw) needs { amon.web.Gl } {
             if wanted != 0 && r.cascades[i].due && (!cull || r.cascades[i].frustum.sphere(sphere)) { cast |= bit }
         }
     }
-    if !visible && cast == 0 { return }
+    let lamps = d.lamps && r.shades.slots.len() > 0
+    if !visible && cast == 0 && !lamps { return }
     let bits = draw_bits(r, d)
     let main: u32 = 0
     let depth: u32 = 0
@@ -1237,7 +1266,7 @@ pub fn Renderer.push(mut r: Renderer, d: Draw) needs { amon.web.Gl } {
         main = program_for(mut r, d.material, bits)
         if r.programs[main].state == 0 { r.waiting += 1 }
     }
-    if cast != 0 {
+    if cast != 0 || lamps {
         depth = program_for(mut r, d.material, bits | FOR_DEPTH)
         if r.programs[depth].state == 0 { r.waiting += 1 }
     }
@@ -1255,6 +1284,11 @@ pub fn Renderer.push(mut r: Renderer, d: Draw) needs { amon.web.Gl } {
         } else {
             r.clear.push(order | ((0xffff_ffffu64 - away.to_f32().to_bits().to_u64()) << 16) | index)
         }
+    }
+    if lamps && r.programs[depth].state == 0 { r.shades.missing = true }
+    if lamps && r.programs[depth].state == 1 {
+        // La esfera de lo que se deforma no dice dónde está: va una del tamaño de una persona.
+        r.shades.casters.push((index, if d.cull { sphere } else { Sphere { center: d.matrix.position().add(vec3(0.0, 0.9, 0.0)), radius: 1.2 } }))
     }
     if cast != 0 && r.programs[depth].state == 1 {
         for i in 0..r.cascades.len() {
@@ -1275,7 +1309,9 @@ priv fn fill_frame(mut r: Renderer, slot: u64) {
     let at = slot * FRAME_STRIDE
     let view = r.view
     let projection = r.projection
-    if slot > 0 {
+    if slot == SHADE_SLOT {
+        projection = r.shades.projection
+    } else if slot > 0 {
         view = r.cascades[slot - 1].view
         projection = r.cascades[slot - 1].projection
     }
@@ -1299,16 +1335,22 @@ priv fn fill_frame(mut r: Renderer, slot: u64) {
     put(mut r.frame, at + 136, view.direction(vec3(0.0, 1.0, 0.0)).normalize(), r.cascades.len().to_f64())
     for i in 0..r.lights.len() {
         let p = r.lights[i]
-        put(mut r.frame, at + 140 + i * 4, view.point(p.position), p.distance)
-        put(mut r.frame, at + 204 + i * 4, p.color, if p.buried is .Some(day) { -1.0 - day } else { p.decay })
+        let from = at + FRAME_LIGHTS + i * 4
+        let lane = MAX_POINT_LIGHTS * 4
+        put(mut r.frame, from, view.point(p.position), p.distance)
+        let (layer, ready) = shade_of(r.shades, p.shade)
+        put(mut r.frame, from + lane, if ready { p.color } else { Vec3 {} }, if p.buried is .Some(day) { -1.0 - day } else { 1.0 })
+        put(mut r.frame, from + lane * 2, view.direction(p.aim), p.size * p.size)
+        put(mut r.frame, from + lane * 3, vec3(layer, 1.0 / SHADE_SPREAD, 1.0 / r.shades.side.to_f64()), 0.0)
     }
-    put(mut r.frame, at + 268, vec3(l.wetness, l.clouds, l.rain), l.wind)
-    fill_look(mut r, at + 272)
-    for i in 0..4 { put(mut r.frame, at + 300 + i * 4, l.sides[i], 0.0) }
+    let rest = at + FRAME_REST
+    put(mut r.frame, rest, vec3(l.wetness, l.clouds, l.rain), l.wind)
+    fill_look(mut r, rest + 4)
+    for i in 0..4 { put(mut r.frame, rest + 32 + i * 4, l.sides[i], 0.0) }
     // Del ojo de ahora a la pantalla de antes: en doble precisión, porque lejos del origen los metros no entran en 32 bits.
-    r.before.mul(r.view.inverse()).write(mut r.frame, at + 316)
-    put(mut r.frame, at + 332, vec3(r.cave.x, r.cave.z, 1.0 / r.cave.width), if r.cave.texture != 0 { 1.0 } else { 0.0 })
-    put(mut r.frame, at + 336, vec3(r.cave.base, r.cave.side, r.cave.eye), 0.0)
+    r.before.mul(r.view.inverse()).write(mut r.frame, rest + 48)
+    put(mut r.frame, rest + 64, vec3(r.cave.x, r.cave.z, 1.0 / r.cave.width), if r.cave.texture != 0 { 1.0 } else { 0.0 })
+    put(mut r.frame, rest + 68, vec3(r.cave.base, r.cave.side, r.cave.eye), 0.0)
 }
 
 priv fn use_frame(mut r: Renderer, slot: u32) needs { amon.web.Gl } {
@@ -1466,12 +1508,12 @@ priv fn use_vao(mut r: Renderer, vao: u32) needs { amon.web.Gl } {
     amon.web.Gl.bind_vao(vao)
 }
 
-/// Un dibujo de la lista. `slot` = 0 en la cámara, 1 en adelante en las cascadas.
+/// Un dibujo de la lista. `slot` = 0 en la cámara, 1 en adelante en las cascadas, `SHADE_SLOT` en la cara de una luz.
 priv fn run(mut r: Renderer, index: u64, slot: u64) needs { amon.web.Gl } {
     let d = r.draws[index]
     let depth = slot > 0
     let program = if depth { r.draw_programs[index][1] } else { r.draw_programs[index][0] }
-    let view = if depth { r.cascades[slot - 1].view } else { r.view }
+    let view = if slot == SHADE_SLOT { r.shades.view } else if depth { r.cascades[slot - 1].view } else { r.view }
     use_program(mut r, program)
     use_material(mut r, program, d.material)
     if d.map != 0 { bind(mut r, UNIT_MAP, d.map) }
@@ -1497,7 +1539,9 @@ priv fn run(mut r: Renderer, index: u64, slot: u64) needs { amon.web.Gl } {
 
 /// Ordena y dibuja todo lo que se pidió.
 pub fn Renderer.end_frame(mut r: Renderer) needs { amon.web.Gl } {
+    plan_shades(mut r)
     fill_frame(mut r, 0)
+    if r.shades.turn.len() > 0 { fill_frame(mut r, SHADE_SLOT) }
     for i in 0..r.cascades.len() { if r.cascades[i].due { fill_frame(mut r, i + 1) } }
     amon.web.Gl.bind_buffer(UNIFORM_BUFFER, r.buffers[r.frame_buffer].gl)
     amon.web.Gl.buffer_write_f32(UNIFORM_BUFFER, 0, r.frame)
@@ -1520,6 +1564,8 @@ pub fn Renderer.end_frame(mut r: Renderer) needs { amon.web.Gl } {
         r.cascades[i].due = false
     }
 
+    draw_shades(mut r)
+
     amon.web.Gl.bind_framebuffer(scene_framebuffer(mut r))
     amon.web.Gl.viewport(0, 0, r.width, r.height)
     clear_depth(mut r, true)
@@ -1528,6 +1574,7 @@ pub fn Renderer.end_frame(mut r: Renderer) needs { amon.web.Gl } {
         bind(mut r, UNIT_SHADOW, r.shadow_texture)
         bind(mut r, UNIT_SHADOW_PLAIN, r.shadow_texture)
     }
+    bind(mut r, UNIT_SHADE, r.shades.texture)
     r.opaque.sort()
     for k in 0..r.opaque.len() { run(mut r, r.opaque[k] & 65535, 0) }
     r.clear.sort()

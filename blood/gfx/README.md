@@ -12,6 +12,7 @@ Reemplaza a Three.js. Está hecho a la medida de `client/src/render/`: lo que es
 | `renderer.blood` | `Renderer`: texturas, buffers, mallas, materiales, sombras y el cuadro |
 | `post.blood` | lo que va después de la escena: oclusión, niebla con volumen, reflejos, suavizado temporal, exposición, brillo, corrección de color (`Grade`) y números de la niebla baja (`Mist`) |
 | `batch.blood` | lotes (`BatchedMesh`) |
+| `shades.blood` | la sombra de las luces puntuales: seis mapas por luz, guardados de un cuadro al otro |
 | `assets.blood` | `Assets`: pedir y subir archivos de a poco |
 | `demo/` | todo lo anterior junto, en una página |
 
@@ -24,10 +25,12 @@ integrador   assets.pump(mut r, 3.0)              pide, decodifica y sube hasta 
 integrador   r.time = …; r.begin_frame(camera)    desde acá valen r.frustum, r.view y el recorte
 cielo        r.light = Lighting { … }             sol, ambiente, niebla y exposición
 cielo        r.aim_cascade(i)                     SOLO las cascadas que se redibujan en este cuadro
-entidades    r.point_light(…)                     hasta 6; 16 con las sombras en alto o ultra
+entidades    r.point_light(…)                     8 con las sombras en bajo, 14 en medio, 24 en alto o ultra
 todos        r.push(Draw { … })                   en cualquier orden
 integrador   r.end_frame()                        sombras → opaco → transparente → pases finales
 ```
+**Luces puntuales.** `size` es el radio de la fuente: sin él, 1/d² quema en blanco lo que está pegado. `aim` la inclina para un lado. Con `shade` (un número propio) hace sombra: no pasa paredes, ni en la escena ni en el halo de la niebla. Les hacen sombra los `Draw` con `lamps: true`; el mapa se guarda y se rehace solo si la luz se corre o si alguien avisa con `r.stir_shades(lugar, radio)` que ahí cerca algo apareció, se fue o se movió. Potencias pensadas para la noche: de día hay que subirlas (`amon.entities.lamp_lift`).
+
 `push` recorta por la esfera de la malla contra la cámara y contra cada cascada pedida, así que las cascadas se piden **antes** que cualquier `push`. Una cascada sin pedir conserva su mapa anterior.
 Orden: primero lo opaco (por `order`, después por programa y material, de cerca a lejos), después lo transparente (por `order`, de lejos a cerca). Los números de hoy: cielo 10, río 19, mar 20, arma 50.
 Un dibujo cuyo programa todavía se compila se saltea en ese cuadro (`r.waiting`). Para que no pase jugando, en la carga: `r.prepare(draw)` de todo lo que vaya a aparecer, esperar `r.compiling() == 0` y, si tarda más de 800 ms, `r.finish_programs()`.
@@ -77,7 +80,7 @@ r.set_uniform(m, "groundTint", tint)
 Los trozos se llaman como en Three.js, así que un `patch(v, '#include <x>', …)` de hoy es un `Piece` con `at: "x"`:
 - **Declaraciones** (vacíos, para uso propio): `pars_vertex` y `pars_fragment`. Reemplazan a los cambios sobre `common` y `clipping_planes_pars_fragment`; `pars_fragment` va después de la niebla y la luz, puede usar `vFogRay`, `skyColor()` y demás.
 - **Vértices**, en este orden: `uv_vertex`, `color_vertex`, `batching_vertex`, `beginnormal_vertex` (define `objectNormal`), `morphnormal_vertex`, `skinbase_vertex`, `skinnormal_vertex`, `defaultnormal_vertex`, `normal_vertex`, `begin_vertex` (define `transformed`), `morphtarget_vertex`, `skinning_vertex`, `project_vertex` (define `mvPosition`), `worldpos_vertex`, `shadowmap_vertex`, `fog_vertex`.
-- **Fragmentos**: `map_fragment`, `color_fragment`, `alphatest_fragment`, `roughnessmap_fragment` (define `roughnessFactor`), `metalnessmap_fragment` (`metalnessFactor`), `normal_fragment_begin` (`normal`), `normal_fragment_maps`, `emissivemap_fragment`, `lights_physical_fragment`, `lights_fragment_begin`, `lights_fragment_end`, `aomap_fragment`, `opaque_fragment`, `tonemapping_fragment`, `colorspace_fragment`.
+- **Fragmentos**: `map_fragment`, `color_fragment`, `alphatest_fragment`, `roughnessmap_fragment` (define `roughnessFactor`), `metalnessmap_fragment` (`metalnessFactor`), `normal_fragment_begin` (`normal`), `normal_fragment_maps`, `emissivemap_fragment`, `lights_physical_fragment`, `lamp_shadow_pars_fragment` (`getLampShadow`), `lights_fragment_begin`, `lights_fragment_end`, `aomap_fragment`, `opaque_fragment`, `tonemapping_fragment`, `colorspace_fragment`.
 - **Sombra**: usa los mismos cambios de vértices (el viento mueve también la sombra), con `DEPTH_PASS` definido, y ninguno de fragmentos. Para recortarla con algo propio: `depth_pars_fragment` y `depth_fragment`.
 
 Un nombre mal escrito deja el material sin dibujar y sale en la consola; `material_source(m, 0, false)?` lo prueba en un test.

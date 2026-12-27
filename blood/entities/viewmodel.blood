@@ -199,6 +199,9 @@ pub struct View {
     dip_pace: f64 = 0.0
     kick_side: f64 = 0.0
     calm: bool = false
+    /// La antorcha está prendida, y cuánto arde.
+    pub lit: bool = false
+    pub burn: f64 = 0.0
     /// Cuánto cae el antebrazo.
     pub bend: f64 = 0.0
     /// De la empuñadura al ojo.
@@ -214,6 +217,8 @@ pub fn View.set_held(mut v: View, item: u8, visible: bool) {
     v.reload_left = 0.0
     v.swing_at = 1.0
     v.raised = 0.0
+    // Se guarda: la que se saque prende de cero.
+    v.burn = 0.0
 }
 
 pub fn View.set_motion(mut v: View, speed: f64, grounded: bool, aiming: bool, turn_x: f64, turn_y: f64) {
@@ -268,6 +273,7 @@ pub fn View.step(mut v: View, dt: f64, mut dice: Dice) {
     v.flash_left = (v.flash_left - dt).max(0.0)
     let hold = v.hold
     v.draw = (v.draw + dt / 0.32).min(1.0)
+    v.burn = burn_step(v.burn, v.lit && v.item == amon.protocol.ItemId.TORCH, dt)
     // Al apuntar con mira, el antebrazo cae hacia abajo y afuera.
     v.bend = if hold.sighted { hold.drop + (1.0 - hold.drop) * v.aim } else { hold.drop }
     v.swing_at = (v.swing_at + dt / 0.5).min(1.0)
@@ -450,20 +456,30 @@ priv fn near_draw(mesh: u32, material: u32, matrix: amon.gfx.Mat4, morph: f64, z
 /// La luz de la antorcha propia, arriba y atrás del hombro: alumbra lo de adelante sin quemar la mano. Va antes que cualquier
 /// otra del cuadro: las luces tienen tope y ésta no puede quedar afuera.
 pub fn light_own_torch(mut r: amon.gfx.Renderer, v: View) {
-    if !v.shown() || v.item != amon.protocol.ItemId.TORCH { return }
+    if !v.shown() || v.burn <= 0.0 { return }
     let root = amon.gfx.Mat4.compose(r.camera.position, r.camera.rotation, ONE)
-    r.point_light(amon.gfx.PointLight { position: root.point(amon.gfx.vec3(0.55, 0.62, 0.35)), color: amon.gfx.color(TORCH_COLOR).scale(TORCH_POWER * torch_need(r) * torch_beat(r.time, 0.0)), distance: TORCH_REACH })
+    r.point_light(amon.gfx.PointLight { position: root.point(amon.gfx.vec3(0.45, 0.45, 0.1)), color: amon.gfx.color(TORCH_COLOR).scale(TORCH_POWER * v.burn * torch_need(r) * torch_beat(r.time, 0.0)), distance: TORCH_REACH, size: TORCH_SIZE })
 }
 
 /// La llama de la antorcha propia.
-priv fn draw_flame(mut r: amon.gfx.Renderer, look: EffectLook, root: amon.gfx.Mat4, base: amon.gfx.Mat4, zoom: f64) needs { amon.web.Gl } {
+priv fn draw_flame(mut r: amon.gfx.Renderer, look: EffectLook, root: amon.gfx.Mat4, base: amon.gfx.Mat4, zoom: f64, burn: f64) needs { amon.web.Gl } {
     let head = base.mul(fit_of(amon.protocol.ItemId.TORCH)).point(amon.gfx.vec3(0.0, TORCH_HEAD, 0.0))
     // Un cartel no pasa por el agrandado de la mano: se lo lleva al mismo lugar de la pantalla.
     let widen = root.mul(lens_matrix(r.camera.fov)).mul(root.inverse())
+    for (wide, tall, up, cover) in FLAME_BODY {
+        let body = near_draw(look.quad, look.flame, amon.gfx.Mat4.compose(widen.point(head.add(amon.gfx.vec3(0.0, up * burn, 0.0))), amon.gfx.Quat {}, amon.gfx.vec3(wide * zoom, tall * zoom * burn, 1.0)), 0.0, zoom)
+        body.color = [FLAME_BODY_COLOR.x.to_f32(), FLAME_BODY_COLOR.y.to_f32(), FLAME_BODY_COLOR.z.to_f32(), (cover * burn).to_f32()]
+        body.extra = [0.0, 0.0, 0.0, 0.0]
+        body.order = 49
+        r.push(body)
+    }
     for k in 0u64..5 {
         let (sway, up, wide, tall, tint) = flame_tongue(k, r.time)
+        // Prende de abajo para arriba.
+        up *= 0.3 + 0.7 * burn
+        tall *= 0.4 + 0.6 * burn
         let flame = near_draw(look.quad, look.glow, amon.gfx.Mat4.compose(widen.point(head.add(amon.gfx.vec3(sway, up, 0.0))), amon.gfx.Quat {}, amon.gfx.vec3(wide * zoom, tall * zoom, 1.0)), 0.0, zoom)
-        flame.color = tint
+        flame.color = [tint[0], tint[1], tint[2], tint[3] * burn.to_f32()]
         flame.extra = [0.0, 0.0, 0.0, 0.0]
         r.push(flame)
     }
@@ -517,7 +533,7 @@ pub fn Hands.draw(mut h: Hands, mut r: amon.gfx.Renderer, v: View, look: EffectL
             }
         }
     }
-    if v.item == amon.protocol.ItemId.TORCH { draw_flame(mut r, look, root, base, zoom) }
+    if v.burn > 0.0 { draw_flame(mut r, look, root, base, zoom, v.burn) }
     if v.flash_left <= 0.0 { return }
     let tint = amon.gfx.color(0xffc873)
     // El destello es un cartel sin esa marca: se lo agranda acá.

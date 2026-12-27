@@ -10,6 +10,8 @@ priv const FROZEN_ACTION: u8 = 10
 priv fn new_item(item: u8) -> bool { item > FROZEN_ITEM && ItemId.known(item) }
 priv fn new_piece(piece: u8) -> bool { piece > FROZEN_PIECE && PieceKind.known(piece) }
 
+priv fn new_flag(flags: u8) -> bool { flags & PlayerFlag.TORCH_LIT != 0 }
+
 /// ¿Lleva algún número que solo existe en Blood?
 priv fn is_new_client(m: ClientMessage) -> bool {
     match m {
@@ -24,7 +26,7 @@ priv fn is_new_client(m: ClientMessage) -> bool {
 priv fn is_new_server(m: ServerMessage) -> bool {
     match m {
         .Radiation { .. } | .PieceTimer { .. } | .Body { .. } | .Worn { .. } => true
-        .Snapshot { players, .. } => players.any({ p => new_item(p.item) })
+        .Snapshot { me, players, .. } => new_flag(me.flags) || players.any({ p => new_item(p.item) || new_flag(p.flags) })
         .EntityEnter { item, .. } | .ShotFx { item, .. } | .Death { item, .. } | .KillFeed { item, .. } | .Gathered { item, .. } => new_item(item)
         .BuildAdd { pieces } => pieces.any({ p => new_piece(p.piece) })
         .Inventory { slots, .. } => slots.any({ s => new_item(s.item) })
@@ -32,6 +34,24 @@ priv fn is_new_server(m: ServerMessage) -> bool {
         .CraftQueue { jobs } => jobs.any({ j => new_item(j.item) })
         .Blueprints { items } => items.any({ i => new_item(i) })
         _ => false
+    }
+}
+
+priv fn flagged(mine: u8, other: u8) -> ServerMessage {
+    let me = SelfState { pos: Vec3 {}, vel: Vec3 {}, flags: mine, hp: 90, hunger: 1, thirst: 2 }
+    .Snapshot { time: 5, ack_seq: 3, me, players: [PlayerSnapshot { id: 4, x: 1.0, y: 2.0, z: 3.0, yaw: 0.0, pitch: 0.0, flags: other, item: ItemId.TORCH }] }
+}
+
+test "antorcha prendida: el bit 128 viaja en el estado propio y en el de los demás, sin pisar el de recargar" {
+    let lit = PlayerFlag.TORCH_LIT | PlayerFlag.GROUNDED
+    let out = std.bytes.Bytes.new()
+    assert encode_server(flagged(lit, lit), mut out)
+    assert decode_server(std.bytes.Bytes.into_vec(move out)) is .Some(m) && m is .Snapshot { me, players, .. } && me.flags == lit && players[0].flags == lit
+    // Los ocho bits están en uso: cualquiera vale y cada uno llega como salió.
+    for flags in 0u8..=255 {
+        let any = std.bytes.Bytes.new()
+        assert encode_server(flagged(flags, 255 - flags), mut any)
+        assert decode_server(std.bytes.Bytes.into_vec(move any)) is .Some(m) && m is .Snapshot { me, players, .. } && me.flags == flags && players[0].flags == 255 - flags
     }
 }
 

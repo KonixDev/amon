@@ -1,0 +1,199 @@
+/// Las sombras de las luces puntuales: a cada luz que la pide (`PointLight.shade`), seis mapas, uno por cara de un cubo
+/// alrededor de ella. Se guardan de un cuadro al otro y se rehacen solo si la luz se corrió o si algo cambió cerca
+/// (`stir_shades`), de a pocas luces por cuadro: una casa quieta con diez faroles no cuesta ningún dibujo.
+///
+/// Les hace sombra lo que se pide con `Draw.lamps`. Sin búfer de luz (calidad baja) no hay ninguna.
+namespace amon.gfx
+
+/// Tangente del medio ángulo de cada cara. Pasa de 1 para que el desenfoque del borde lea lo mismo que la cara de al lado.
+const SHADE_SPREAD: f64 = 1.04
+/// Una pared nunca es la propia fuente, por más cerca que esté: lo que mide más que esto siempre hace sombra.
+const SHADE_SMALL: f64 = 1.5
+/// Lo que se puede correr una luz sin rehacer su sombra.
+const SHADE_SLACK: f64 = 0.03
+/// Cuántas se rehacen en un cuadro, como mucho.
+const SHADES_AT_ONCE: u64 = 3
+
+@derive(Copy)
+priv struct Shade {
+    /// 0 = libre.
+    key: u32 = 0
+    at: Vec3 = Vec3 {}
+    reach: f64 = 0.0
+    skip: f64 = 0.0
+    /// Ya tiene algo dibujado.
+    ready: bool = false
+    stale: bool = false
+    /// Cuadro en el que se pidió por última vez, y en el que se dibujó.
+    asked: u32 = 0
+    drawn: u32 = 0
+}
+
+@derive(std.Default)
+priv struct Shades {
+    texture: u32 = 0
+    side: u32 = 1
+    framebuffers: Vec<u32> = []
+    slots: Vec<Shade> = []
+    /// Los dibujos de este cuadro que les hacen sombra, con su esfera (radio negativo = sin recorte).
+    casters: Vec<(u64, Sphere)> = []
+    /// A alguno le falta el programa: lo que se dibuje en este cuadro está incompleto y se rehace.
+    missing: bool = false
+    /// Los lugares que se rehacen en este cuadro.
+    turn: Vec<u64> = []
+    projection: Mat4 = Mat4 { m: IDENTITY }
+    /// La cara que se está dibujando.
+    turns: u64 = 0
+    face: u64 = 0
+    view: Mat4 = Mat4 { m: IDENTITY }
+    at: Vec3 = Vec3 {}
+    reach: f64 = 0.0
+    skip: f64 = 0.0
+}
+
+/// Lado de cada cara y cuántas luces, según `Settings.shadows`.
+pub fn shade_plan(level: u8) -> (u32, u64) { match level { 0 => (1, 0), 1 => (384, 9), 2 => (512, 14), _ => (640, 18) } }
+
+/// Primera capa de esa luz (−1 = no tiene sombra) y si ya puede alumbrar.
+priv fn shade_of(s: Shades, key: u32) -> (f64, bool) {
+    if key == 0 { return (-1.0, true) }
+    for i in 0..s.slots.len() { if s.slots[i].key == key { return ((i * 6).to_f64(), s.slots[i].ready) } }
+    (-1.0, true)
+}
+
+priv fn make_shades(mut r: Renderer, side: u32, count: u64) needs { amon.web.Gl } {
+    r.free_texture(r.shades.texture)
+    for f in r.shades.framebuffers { amon.web.Gl.framebuffer_free(f) }
+    r.shades = Shades { side, projection: Mat4.perspective(SHADE_SPREAD.atan() * 360.0 / std.f64.PI, 1.0, SHADE_NEAR, SHADE_FAR) }
+    // Aunque no haya ninguna, los shaders la nombran: queda una de un texel.
+    let layers = std.num.max(count * 6, 1)
+    r.shades.texture = r.texture(TextureSpec { width: side, height: side, layers: layers.to_u32(), format: .Depth16 })
+    for i in 0..count * 6 {
+        let framebuffer = amon.web.Gl.framebuffer_new()
+        amon.web.Gl.bind_framebuffer(framebuffer)
+        let _ = amon.web.Gl.framebuffer_depth_layer(r.textures[r.shades.texture].gl, i.to_u32())
+        r.shades.framebuffers.push(framebuffer)
+    }
+    for _ in 0..count { r.shades.slots.push(Shade {}) }
+    amon.web.Gl.bind_framebuffer(0)
+}
+
+/// Si cambió la calidad, otros mapas.
+priv fn fit_shades(mut r: Renderer) needs { amon.web.Gl } {
+    let (side, count) = shade_plan(if r.screen.post.hdr { r.settings.shadows } else { 0 })
+    if side != r.shades.side || count != r.shades.slots.len() { make_shades(mut r, side, count) }
+}
+
+/// Algo que tapa la luz apareció, se fue o se movió ahí: las sombras de alrededor se rehacen.
+pub fn Renderer.stir_shades(mut r: Renderer, at: Vec3, radius: f64) {
+    for i in 0..r.shades.slots.len() {
+        if r.shades.slots[i].key != 0 && r.shades.slots[i].at.distance(at) < r.shades.slots[i].reach + radius { r.shades.slots[i].stale = true }
+    }
+}
+
+/// Cuántas luces tienen sombra guardada y cuántas esperan que se la rehagan.
+pub fn Renderer.shade_counts(r: Renderer) -> (u64, u64) {
+    let (kept, waiting) = (0u64, 0u64)
+    for s in r.shades.slots {
+        if s.key == 0 { continue }
+        if s.ready { kept += 1 }
+        if s.stale { waiting += 1 }
+    }
+    (kept, waiting)
+}
+
+/// Le da lugar a cada luz que pide sombra y elige cuáles se rehacen.
+priv fn plan_shades(mut r: Renderer) {
+    r.shades.turn.clear()
+    if r.shades.slots.is_empty() { return }
+    let now = r.frames.wrapping_add(1)
+    // Primero las que ya tienen lugar: así ninguna nueva se queda con el de una que sigue.
+    for pass in 0..2 {
+        for k in 0..r.lights.len() {
+            let light = r.lights[k]
+            if light.shade == 0 { continue }
+            let own: Option<u64> = .None
+            let free: Option<u64> = .None
+            for i in 0..r.shades.slots.len() {
+                if r.shades.slots[i].key == light.shade { own = .Some(i) }
+                if r.shades.slots[i].asked == now { continue }
+                if free is .Some(f) && r.shades.slots[f].key != 0 && (r.shades.slots[i].key == 0 || r.shades.slots[i].asked < r.shades.slots[f].asked) { free = .Some(i) }
+                if free.is_none() { free = .Some(i) }
+            }
+            if own is .Some(i) {
+                let s = r.shades.slots[i]
+                if s.at.distance(light.position) > SHADE_SLACK || s.reach != light.distance || s.skip != light.skip { s.stale = true }
+                s.asked = now
+                r.shades.slots[i] = s
+            } else if pass == 1 && free is .Some(i) {
+                r.shades.slots[i] = Shade { key: light.shade, stale: true, asked: now }
+            }
+        }
+    }
+    let most: u64 = if r.settings.shadows < 2 { 1 } else if r.settings.shadows == 2 { 2 } else { SHADES_AT_ONCE }
+    while r.shades.turn.len() < most {
+        let best: Option<u64> = .None
+        for i in 0..r.shades.slots.len() {
+            let s = r.shades.slots[i]
+            if s.asked != now || !s.stale || r.shades.turn.contains(i) { continue }
+            let .Some(b) = best else {
+                best = .Some(i)
+                continue
+            }
+            // La que no tiene nada va antes; si no, la que hace más que espera.
+            let other = r.shades.slots[b]
+            if (!s.ready && other.ready) || (s.ready == other.ready && s.drawn < other.drawn) { best = .Some(i) }
+        }
+        let .Some(i) = best else { break }
+        r.shades.turn.push(i)
+        for light in r.lights {
+            if light.shade != r.shades.slots[i].key { continue }
+            r.shades.slots[i] = Shade { key: light.shade, at: light.position, reach: light.distance, skip: light.skip, ready: true, stale: r.shades.missing, asked: now, drawn: now }
+            break
+        }
+    }
+}
+
+/// La cámara de cada cara: +x, −x, +y, −y, +z, −z. El shader hace la misma cuenta (`getLampShadow`).
+pub fn shade_view(at: Vec3, face: u64) -> Mat4 {
+    let s: f64 = if face % 2 == 0 { 1.0 } else { -1.0 }
+    let (right, up, ahead) = match face / 2 {
+        0 => (vec3(0.0, 0.0, s), vec3(0.0, 1.0, 0.0), vec3(s, 0.0, 0.0))
+        1 => (vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, s), vec3(0.0, s, 0.0))
+        _ => (vec3(-s, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, s))
+    }
+    Mat4 { m: [
+        right.x, up.x, -ahead.x, 0.0, right.y, up.y, -ahead.y, 0.0, right.z, up.z, -ahead.z, 0.0,
+        -right.dot(at), -up.dot(at), ahead.dot(at), 1.0,
+    ] }
+}
+
+/// Dibuja las que tocan en este cuadro.
+priv fn draw_shades(mut r: Renderer) needs { amon.web.Gl } {
+    if r.shades.turn.is_empty() { return }
+    amon.web.Gl.viewport(0, 0, r.shades.side, r.shades.side)
+    use_frame(mut r, SHADE_SLOT.to_u32())
+    for t in 0..r.shades.turn.len() {
+        let slot = r.shades.turn[t]
+        let s = r.shades.slots[slot]
+        r.shades.turns = t
+        r.shades.at = s.at
+        r.shades.reach = s.reach
+        r.shades.skip = s.skip
+        for face in 0u64..6 {
+            r.shades.face = face
+            r.shades.view = shade_view(s.at, face)
+            let frustum = Frustum.from_matrix(r.shades.projection.mul(r.shades.view))
+            amon.web.Gl.bind_framebuffer(r.shades.framebuffers[slot * 6 + face])
+            clear_depth(mut r, false)
+            for k in 0..r.shades.casters.len() {
+                let (index, sphere) = r.shades.casters[k]
+                if r.draws[index].batch == 0 && sphere.radius >= 0.0 {
+                    let away = sphere.center.distance(s.at)
+                    if away - sphere.radius > s.reach || (away < s.skip && sphere.radius < SHADE_SMALL) || !frustum.sphere(sphere) { continue }
+                }
+                run(mut r, index, SHADE_SLOT)
+            }
+        }
+    }
+}

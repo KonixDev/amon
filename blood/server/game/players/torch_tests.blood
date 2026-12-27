@@ -1,0 +1,126 @@
+/// La antorcha: se prende y se apaga con ella en la mano, la ven los demás y solo prendida calienta y cuida de los animales.
+namespace amon.server
+
+priv const TT_SLOT: u8 = 1
+/// Ana con la antorcha en la segunda casilla, en la mano y apagada, y Beto al lado.
+priv fn tt_pair() -> (Gt, u32, u32) {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 3.0, 0.0)
+    gt_empty(mut h, a)
+    gt_set_slot(mut h, a, TT_SLOT, amon.protocol.ItemId.TORCH, 1, 0)
+    gt_set_slot(mut h, a, 2, amon.protocol.ItemId.ROCK, 1, 0)
+    tt_hold(mut h, a, TT_SLOT)
+    (move h, a, b)
+}
+/// Cómo la ve Beto en el último estado que le llegó.
+priv fn tt_seen(h: Gt, viewer: u32, id: u32) -> bool {
+    let lit = false
+    for m in h.clients[viewer - 1].inbox {
+        if m is .Snapshot { players, .. } { for p in players { if p.id == id { lit = p.flags & amon.protocol.PlayerFlag.TORCH_LIT != 0 } } }
+    }
+    lit
+}
+/// Cómo se ve ella misma.
+priv fn tt_own(h: Gt, c: u32) -> bool {
+    let last: Option<u8> = .None
+    for m in h.clients[c - 1].inbox { if m is .Snapshot { me, .. } { last = .Some(me.flags) } }
+    // Sin ningún estado recibido la prueba no estaría mirando nada.
+    assert last.is_some()
+    ((last ?? 0) & amon.protocol.PlayerFlag.TORCH_LIT) != 0
+}
+/// Elige la casilla y espera a que le llegue cómo quedó.
+priv fn tt_hold(mut h: Gt, c: u32, slot: u8) {
+    gt_select(mut h, c, slot)
+    gt_run(mut h, 200.0)
+}
+priv fn tt_click(mut h: Gt, c: u32) -> u8 { sv_ask(mut h, c, .UseItem { slot: TT_SLOT }) }
+/// Un lugar donde no se hace pie.
+priv fn tt_deep(h: Gt) -> (f64, f64, f64) {
+    for i in 0..4096u64 {
+        let x = (i % 64).to_f64() * 32.0 - 1000.0
+        let z = (i / 64).to_f64() * 32.0 - 1000.0
+        let .Some(level) = amon.worldgen.water_level_at(h.game.core.terrain.world, x, z) else { continue }
+        if level - amon.worldgen.height_at(h.game.core.terrain.world, x, z) > 4.0 { return (x, level, z) }
+    }
+    assert false
+    (0.0, 0.0, 0.0)
+}
+
+test "antorcha: apagada al sacarla; un pedido la prende, otro la apaga, y el otro jugador lo ve" {
+    let (h, a, b) = tt_pair()
+    let ana = gt_id(h, a)
+    gt_run(mut h, 200.0)
+    assert !tt_own(h, a) && !tt_seen(h, b, ana)
+    assert tt_click(mut h, a) == amon.protocol.ActionCode.OK
+    assert tt_own(h, a) && tt_seen(h, b, ana)
+    assert tt_click(mut h, a) == amon.protocol.ActionCode.OK
+    assert !tt_own(h, a) && !tt_seen(h, b, ana)
+}
+
+test "antorcha: guardada no alumbra y no se prende; al sacarla sigue como estaba" {
+    let (h, a, b) = tt_pair()
+    let ana = gt_id(h, a)
+    let _ = tt_click(mut h, a)
+    tt_hold(mut h, a, 2)
+    assert !tt_own(h, a) && !tt_seen(h, b, ana)
+    // Con otra cosa en la mano el pedido no hace nada.
+    assert tt_click(mut h, a) == amon.protocol.ActionCode.INVALID
+    tt_hold(mut h, a, TT_SLOT)
+    assert tt_own(h, a) && tt_seen(h, b, ana)
+    // Ni con la casilla de otra cosa.
+    assert sv_ask(mut h, a, .UseItem { slot: 2 }) == amon.protocol.ActionCode.INVALID && tt_own(h, a)
+    // Si se queda sin ninguna, la próxima viene apagada.
+    gt_set_slot(mut h, a, TT_SLOT, amon.protocol.ItemId.NONE, 0, 0)
+    gt_run(mut h, 200.0)
+    gt_set_slot(mut h, a, TT_SLOT, amon.protocol.ItemId.TORCH, 1, 0)
+    gt_run(mut h, 200.0)
+    assert !tt_own(h, a)
+}
+
+test "antorcha: nadar la apaga, en el agua no prende y al salir sigue apagada" {
+    let (h, a, _b) = tt_pair()
+    let _ = tt_click(mut h, a)
+    let dry = gt_state(h, a)
+    let (x, level, z) = tt_deep(h)
+    gt_place(mut h, a, x, z)
+    let i = gt_row(h, a)
+    h.game.core.players.rows[i].state.y = level - 1.2
+    h.game.core.players.rows[i].state.grounded = false
+    gt_run(mut h, 500.0)
+    assert gt_state(h, a).in_water && !tt_own(h, a)
+    assert tt_click(mut h, a) == amon.protocol.ActionCode.WATER && !tt_own(h, a)
+    gt_place(mut h, a, dry.x, dry.z)
+    gt_run(mut h, 200.0)
+    assert !gt_state(h, a).in_water && !tt_own(h, a)
+    assert tt_click(mut h, a) == amon.protocol.ActionCode.OK && tt_own(h, a)
+}
+
+test "antorcha: la muerte la apaga, y quien reaparece la tiene apagada" {
+    let (h, a, b) = tt_pair()
+    let ana = gt_id(h, a)
+    let _ = tt_click(mut h, a)
+    hurt_direct(mut h.game.core, ana, 500.0, Blame { item: 0, from_x: 0.0, from_z: 0.0 })
+    gt_run(mut h, 200.0)
+    assert !tt_own(h, a) && !tt_seen(h, b, ana)
+    assert tt_click(mut h, a) == amon.protocol.ActionCode.DEAD
+    assert sv_ask(mut h, a, .Respawn) == amon.protocol.ActionCode.OK
+    // La del equipo inicial va en la segunda casilla.
+    tt_hold(mut h, a, TT_SLOT)
+    assert h.game.core.players.rows[gt_row(h, a)].torch == false && !tt_own(h, a)
+}
+
+priv fn tt_feared(h: Gt) -> bool { h.game.core.around.people.len() > 0 && h.game.core.around.people[0].torch }
+
+test "antorcha: solo prendida calienta y la ven los animales" {
+    let (h, a, _b) = tt_pair()
+    let i = gt_row(h, a)
+    gt_run(mut h, 300.0)
+    assert surroundings_of(mut h.game.core, i, 0.5).fire == 0.0 && !tt_feared(h)
+    let _ = tt_click(mut h, a)
+    gt_run(mut h, 300.0)
+    assert surroundings_of(mut h.game.core, i, 0.5).fire > 0.1 && tt_feared(h)
+    let _ = tt_click(mut h, a)
+    gt_run(mut h, 300.0)
+    assert surroundings_of(mut h.game.core, i, 0.5).fire == 0.0 && !tt_feared(h)
+}

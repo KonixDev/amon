@@ -75,6 +75,8 @@ async function siege(torch: boolean): Promise<{ lost: number; near: number; died
   const label = torch ? 'con-antorcha' : 'sin-antorcha'
   server.command('time 0')
   await select(page, torch ? 0 : 1)
+  // Con solo tenerla en la mano no alcanza: hay que prenderla.
+  if (torch) await page.evaluate(() => { (window as unknown as { __amon: { test: { rightClick(): void } } }).__amon.test.rightClick() })
   await page.waitForTimeout(600)
   server.command('animal lobo 5')
   await eventually(`${label}: llegan los cinco lobos`, () => beastsOf(page), (all) => all.filter((b) => b.kind === 4).length >= 5, 8000)

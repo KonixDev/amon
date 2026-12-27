@@ -32,8 +32,11 @@ pub struct BadShader { pub why: str }
 
 pub struct Source { pub vertex: str, pub fragment: str }
 
-/// Luces puntuales como mucho.
-pub const MAX_POINT_LIGHTS: u64 = 16
+/// Luces puntuales como mucho. El número está también en `Frame` y en `lights_fragment_begin`.
+pub const MAX_POINT_LIGHTS: u64 = 24
+/// Los mapas de sombra de las luces: desde cuántos metros de la luz y hasta dónde (`LAMP_DEPTH` son las mismas cuentas).
+pub const SHADE_NEAR: f64 = 0.1
+pub const SHADE_FAR: f64 = 40.0
 pub const MAX_CASCADES: u64 = 4
 
 /// Lugar fijo de cada atributo: cualquier malla sirve con cualquier programa. `position` siempre es el 0.
@@ -81,8 +84,13 @@ layout(std140) uniform Frame {
 	float pointLightCount;
 	vec3 hemisphereUp;
 	float cascadeCount;
-	vec4 pointLightPosition[ 16 ];
-	vec4 pointLightColor[ 16 ];
+	// Lugar en el espacio de la cámara y alcance · color y 1, o −1 − la luz del día si está bajo tierra · hacia dónde
+	// alumbra (el largo, de 0 a 1, dice cuánto) y tamaño² de la fuente · primera capa de su sombra (−1 = sin), 1 / tangente
+	// del medio ángulo de cada cara y lado de un texel.
+	vec4 pointLightPosition[ 24 ];
+	vec4 pointLightColor[ 24 ];
+	vec4 pointLightAim[ 24 ];
+	vec4 pointLightShade[ 24 ];
 	// Clima, de 0 a 1: x = suelo mojado, y = nubes, z = lluvia, w = viento.
 	vec4 weather;
 	// La corrección de color (`Grade` en `post.blood`): saturación, contraste, oliva, negros · sombras y hasta dónde
@@ -476,6 +484,7 @@ varying vec3 vViewPosition;
 #include <lights_pars_begin>
 #include <normal_pars_fragment>
 #include <lights_physical_pars_fragment>
+#include <lamp_shadow_pars_fragment>
 #include <shadowmap_pars_fragment>
 #include <normalmap_pars_fragment>
 #include <tonemapping_pars_fragment>
@@ -748,10 +757,10 @@ vec3 F_Schlick( const in vec3 f0, const in float f90, const in float dotVH ) {
 	float fresnel = exp2( ( - 5.55473 * dotVH - 6.98316 ) * dotVH );
 	return f0 * ( 1.0 - fresnel ) + ( f90 * fresnel );
 }
-float getDistanceAttenuation( const in float lightDistance, const in float cutoffDistance, const in float decayExponent ) {
-	float distanceFalloff = 1.0 / max( pow( lightDistance, decayExponent ), 0.01 );
-	if ( cutoffDistance > 0.0 ) distanceFalloff *= pow2( saturate( 1.0 - pow4( lightDistance / cutoffDistance ) ) );
-	return distanceFalloff;
+/// Una luz con cuerpo: de cerca deja de crecer en lugar de quemar lo que tiene pegado, y llega a cero en su alcance.
+float getDistanceAttenuation( const in float distance2, const in float reach, const in float size2 ) {
+	float falloff = 1.0 / max( distance2 + size2, 0.01 );
+	return reach > 0.0 ? falloff * pow2( saturate( 1.0 - pow2( distance2 / ( reach * reach ) ) ) ) : falloff;
 }
 vec3 getHemisphereLightIrradiance( const in vec3 normal ) {
 	float up = 0.5 * dot( normal, hemisphereUp ) + 0.5;
@@ -831,6 +840,16 @@ void RE_Direct( const in IncidentLight directLight, const in vec3 geometryNormal
 	vec3 F = F_Schlick( material.specularColor, material.specularF90, saturate( dot( geometryViewDir, halfDir ) ) );
 	reflectedLight.directDiffuse += irradiance * BRDF_Lambert( material.diffuseContribution ) * ( 1.0 - F );
 }
+/// Una luz puntual con cuerpo: `soft` (de 0 a 1) es cuánto del cielo del punto ocupa. Dobla un poco las esquinas y abre el reflejo.
+void RE_Point( const in IncidentLight directLight, const in float soft, const in vec3 geometryNormal, const in vec3 geometryViewDir, const in PhysicalMaterial material, inout ReflectedLight reflectedLight ) {
+	float wrap = soft * 0.6;
+	float dotNL = dot( geometryNormal, directLight.direction );
+	PhysicalMaterial wide = material;
+	wide.roughness = min( material.roughness + soft * 0.6, 1.0 );
+	// El reflejo va con el ángulo de verdad: al ras, con el doblado, saltan chispas.
+	if ( dotNL > 0.0 ) reflectedLight.directSpecular += dotNL * directLight.color * BRDF_GGX( directLight.direction, geometryViewDir, geometryNormal, wide ) * material.multiScatteringCompensation;
+	reflectedLight.directDiffuse += saturate( ( dotNL + wrap ) / ( 1.0 + wrap ) ) * directLight.color * BRDF_Lambert( material.diffuseContribution );
+}
 void RE_IndirectDiffuse( const in vec3 irradiance, const in PhysicalMaterial material, inout ReflectedLight reflectedLight ) {
 	vec3 singleScattering = vec3( 0.0 );
 	vec3 multiScattering = vec3( 0.0 );
@@ -857,6 +876,46 @@ vec3 computeMultiBounceOcclusion( const in float visibility, const in vec3 albed
 	vec3 c = 2.7552 * albedo + 0.6903;
 	return max( vec3( visibility ), ( ( visibility * a + b ) * visibility + c ) * visibility );
 }
+"#
+
+/// La sombra de las luces puntuales: seis caras por luz, cada una en su capa. `away` va de la luz al punto y `facing` es la
+/// normal, las dos en el mundo. Las caras son las de `shade_view` en `renderer.blood`.
+const LAMP_SHADOW_PARS_FRAGMENT: str = r#"
+#ifndef LOW_QUALITY
+	uniform sampler2DArrayShadow lampShade;
+	#define LAMP_DEPTH( major ) ( 40.0 / 39.9 - ( 40.0 * 0.1 / 39.9 ) / ( major ) )
+	/// Dónde se lee en el mapa: lugar en la cara, capa y profundidad.
+	vec4 lampPlace( vec4 look, vec3 away ) {
+		vec3 size = abs( away );
+		vec3 at;
+		if ( size.x >= size.y && size.x >= size.z ) at = vec3( away.z * sign( away.x ), away.y, away.x > 0.0 ? 0.0 : 1.0 );
+		else if ( size.y >= size.z ) at = vec3( away.x, away.z * sign( away.y ), away.y > 0.0 ? 2.0 : 3.0 );
+		else at = vec3( - away.x * sign( away.z ), away.y, away.z > 0.0 ? 4.0 : 5.0 );
+		float major = max( size.x, max( size.y, size.z ) );
+		return vec4( at.xy / major * look.y * 0.5 + 0.5, look.x + at.z, LAMP_DEPTH( major * 0.995 ) );
+	}
+	float getLampShadow( vec4 look, vec3 away, vec3 facing ) {
+		// Un poco despegado de la superficie, más cuanto más grande es el texel a esa distancia.
+		vec4 at = lampPlace( look, away + facing * ( 0.015 + length( away ) * look.z * 1.5 ) );
+		float depth = at.w;
+		float phi = fract( 52.9829189 * fract( dot( gl_FragCoord.xy + shadowFx.w, vec2( 0.06711056, 0.00583715 ) ) ) ) * PI2;
+		// Tres lecturas en el borde del redondel. Si dicen lo mismo, es eso: solo la penumbra paga las demás.
+		vec2 spin = vec2( cos( phi ), sin( phi ) ) * 0.011;
+		float layer = at.z;
+		float light = texture( lampShade, vec4( at.xy + spin, layer, depth ) )
+			+ texture( lampShade, vec4( at.xy + vec2( - 0.5 * spin.x - 0.866 * spin.y, 0.866 * spin.x - 0.5 * spin.y ), layer, depth ) )
+			+ texture( lampShade, vec4( at.xy + vec2( - 0.5 * spin.x + 0.866 * spin.y, - 0.866 * spin.x - 0.5 * spin.y ), layer, depth ) );
+		if ( light < 0.001 ) return 0.0;
+		if ( light > 2.999 ) return 1.0;
+		int taps = int( min( shadowFx.x, 10.0 ) );
+		for ( int k = 0; k < 10; k ++ ) {
+			if ( k >= taps ) break;
+			float turn = float( k ) * 2.399963229728653 + phi + 0.5;
+			light += texture( lampShade, vec4( at.xy + vec2( cos( turn ), sin( turn ) ) * sqrt( ( float( k ) + 0.5 ) / float( taps ) ) * 0.011, layer, depth ) );
+		}
+		return light / float( taps + 3 );
+	}
+#endif
 "#
 
 /// Un solo mapa con una capa por cascada. Se usa la primera que contiene al punto; la última se funde en el borde.
@@ -1120,15 +1179,35 @@ material.multiScatteringCompensation = 1.0 + material.specularColorBlended * ( 1
 #endif
 IncidentLight directLight;
 int pointLights = int( pointLightCount );
-for ( int i = 0; i < 16; i ++ ) {
+#ifndef LOW_QUALITY
+	vec3 lampFacing = ( vec4( nonPerturbedNormal, 0.0 ) * viewMatrix ).xyz;
+#endif
+for ( int i = 0; i < 24; i ++ ) {
 	if ( i >= pointLights ) break;
 	vec3 lVector = pointLightPosition[ i ].xyz - geometryPosition;
-	directLight.direction = normalize( lVector );
-	// Una luz bajo tierra manda, en lugar del exponente, −1 − la luz del día donde está. La roca no la deja pasar.
+	float distance2 = dot( lVector, lVector );
+	float reach = pointLightPosition[ i ].w;
+	if ( reach > 0.0 && distance2 >= reach * reach ) continue;
+	vec4 lampAim = pointLightAim[ i ];
+	directLight.direction = lVector * inversesqrt( max( distance2, 1e-8 ) );
+	float soft = sqrt( lampAim.w / max( distance2 + lampAim.w, 1e-4 ) );
+	if ( dot( geometryNormal, directLight.direction ) <= - soft * 0.6 ) continue;
+	// Una luz bajo tierra manda −1 − la luz del día donde está. La roca no la deja pasar.
 	bool buried = pointLightColor[ i ].w < 0.0;
-	directLight.color = pointLightColor[ i ].rgb * getDistanceAttenuation( length( lVector ), pointLightPosition[ i ].w, buried ? 2.0 : pointLightColor[ i ].w );
+	// Lo que va en la mano está siempre pegado a la luz: se la mira como si estuviera a un metro y pico.
+	directLight.color = pointLightColor[ i ].rgb * getDistanceAttenuation( distance2, reach, lampAim.w + ( drawExtra.w > 0.5 ? 2.2 : 0.0 ) );
 	if ( buried != ( caveHere.y > 0.5 ) ) directLight.color *= buried ? - 1.0 - pointLightColor[ i ].w : caveHere.x;
-	RE_Direct( directLight, geometryNormal, geometryViewDir, material, reflectedLight );
+	float leaning = length( lampAim.xyz );
+	if ( leaning > 0.01 ) directLight.color *= mix( 1.0, smoothstep( - 0.25, 0.8, - dot( directLight.direction, lampAim.xyz ) / leaning ), leaning );
+	#ifndef LOW_QUALITY
+		if ( pointLightShade[ i ].x >= 0.0 ) {
+			// Lo que ya casi no llega no paga la sombra, y donde da la sombra no se hace ninguna otra cuenta.
+			float lit = max( directLight.color.r, directLight.color.g ) * toneMappingExposure < 0.004 ? 0.0 : getLampShadow( pointLightShade[ i ], - ( vec4( lVector, 0.0 ) * viewMatrix ).xyz, lampFacing );
+			if ( lit <= 0.0 ) continue;
+			directLight.color *= lit;
+		}
+	#endif
+	RE_Point( directLight, soft, geometryNormal, geometryViewDir, material, reflectedLight );
 }
 float cascadeShadow = 1.0;
 #ifdef USE_SHADOWMAP
@@ -1265,6 +1344,7 @@ priv fn chunk(name: view str) -> Option<str> {
         "normal_pars_fragment" => NORMAL_PARS_FRAGMENT,
         "lights_physical_pars_fragment" => LIGHTS_PHYSICAL_PARS_FRAGMENT,
         "shadowmap_pars_fragment" => SHADOWMAP_PARS_FRAGMENT,
+        "lamp_shadow_pars_fragment" => LAMP_SHADOW_PARS_FRAGMENT,
         "normalmap_pars_fragment" => NORMALMAP_PARS_FRAGMENT,
         "tonemapping_pars_fragment" => TONEMAPPING_PARS_FRAGMENT,
         "pars_vertex" | "pars_fragment" | "depth_pars_fragment" | "depth_fragment" => "",

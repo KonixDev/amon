@@ -159,6 +159,12 @@ Las reglas están en `game/survival.blood` (puras, con todos los números para a
 
 **Guardado:** tabla `bodies` (JSON con las necesidades y `worn`), aparte como la de los equipos. Una partida de antes abre con todos como recién llegados.
 
+## Antorcha y luces
+- **Protocolo 9.** `PlayerFlag.TORCH_LIT` = 128: la antorcha que lleva en la mano está prendida, en `Snapshot.me` y en los demás. Con el 64 de los guardias (`RELOADING`) ya no queda ningún bit libre. No hay mensaje nuevo: `UseItem { slot }` con la antorcha en la mano la prende o la apaga. `Invalid` = no la tiene en la mano; `Water` = está nadando.
+- **Manda el servidor** (`Player.torch` y `torch_lit`, en `players/actions.blood`). Apagada no calienta ni la ven los animales y los guardias. La apagan nadar, morir y quedarse sin ninguna; guardada no alumbra y al sacarla sigue prendida. No se guarda en la partida: quien vuelve a entrar la tiene apagada.
+- **En la pantalla:** clic derecho; con ella en la mano no se apunta, y `AIM` no se manda.
+- **Luces de las piezas:** los números, en `entities/lamps.blood`. A la vez alumbran 6, 8, 10 o 14 según la calidad de las sombras, las más cercanas; desde media, cada una con su sombra. En baja no hay sombra y la luz pasa las paredes. Los edificios de los sitios tampoco les hacen sombra.
+
 ## Lo que queda en TypeScript, y por qué
 - `web/puente/`: WebGL2, WebSocket, mouse, audio, imágenes y DOM solo existen en JavaScript.
 - `desktop/` (Electron), `tools/assets/` (Blender) y `tools/e2e`, `tools/medir` (Playwright).

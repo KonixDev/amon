@@ -7,6 +7,8 @@ const FOV_AIM: f64 = 52.0
 /// Más atraso que esto en un cuadro (pestaña escondida) no se recupera: el servidor igual lo descartaría.
 const MAX_CATCH_UP: f64 = 0.2
 const BUILD_COOLDOWN_MS: f64 = 300.0
+/// Entre un clic y otro de la antorcha.
+const TORCH_PAUSE_MS: f64 = 250.0
 const TURN_STEP: f64 = std.f64.PI / 4.0
 /// Los demás que dejaron de venir en los estados se esconden.
 const STALE_MS: f64 = 1500.0
@@ -105,6 +107,7 @@ pub struct Game {
     /// Hora del día que vino en el saludo, hasta que haya mundo.
     priv day: f64 = 0.0
     priv built_at: f64 = LONG_AGO
+    priv torch_at: f64 = LONG_AGO
     priv scenery_until: f64 = 0.0
     priv lift: Option<Lift> = .None
     priv workbench_at: f64 = LONG_AGO
@@ -608,6 +611,25 @@ pub fn Game.use_held(mut g: Game, now: f64, clicked: bool) {
     if weapon.ranged { g.shoot(weapon, now, clicked) } else { g.swing(now) }
 }
 
+/// Se lo pide al servidor: prendida o apagada queda recién cuando él lo dice (`Game.hear_torch`).
+pub fn Game.turn_torch(mut g: Game, now: f64) {
+    if now - g.torch_at < TORCH_PAUSE_MS { return }
+    g.torch_at = now
+    if g.predictor.state.in_water {
+        g.sounds.play(Sound.EMPTY, .None, 1.0)
+        g.show_notice(amon.protocol.ActionCode.WATER, amon.ui.TorchText.WET.clone(), now, 2000.0)
+        return
+    }
+    let _ = g.conn.send(.UseItem { slot: g.fire.slot })
+}
+
+/// Lo que dice el servidor de la antorcha propia. Suena cuando cambia en la mano, no al sacarla ni al guardarla.
+pub fn Game.hear_torch(mut g: Game, lit: bool) {
+    if lit == g.ui.torch { return }
+    g.ui.torch = lit
+    if g.fire.item == amon.protocol.ItemId.TORCH { g.sounds.play(if lit { Sound.TORCH_ON } else { Sound.TORCH_OFF }, .None, 1.0) }
+}
+
 /// Por qué no sirve comer o tomar eso ahora, con lo mismo que va a mirar el servidor.
 priv fn Game.no_need_for(g: Game, item: u8) -> Option<str> {
     let .Some(food) = amon.game.food_of(item) else { return .None }
@@ -679,9 +701,16 @@ pub fn Game.step(mut g: Game, now: f64) {
     g.projectiles.step(STEP, mut g.scene.world, now, mut g.scratch)
     if g.dead || !g.conn.online() {
         let _ = g.controls.take_click()
+        let _ = g.controls.take_other_click()
         return
     }
     let buttons = g.controls.buttons(now)
+    let other = g.controls.take_other_click()
+    if g.fire.item == amon.protocol.ItemId.TORCH {
+        // Con la antorcha no se apunta: el clic derecho la prende y la apaga.
+        buttons &= ~amon.protocol.Button.AIM
+        if other { g.turn_torch(now) }
+    }
     g.falling = if g.predictor.state.grounded { 0.0 } else { std.f64.max(-g.predictor.state.vy, 0.0) }
     let sent = g.predictor.step(buttons, g.controls.yaw, g.controls.pitch, mut g.scene.world, mut g.scratch)
     if sent is .Some(input) { let _ = g.conn.send(.Input { seq: input.seq, buttons: input.buttons, yaw: input.yaw, pitch: input.pitch }) }
@@ -898,6 +927,7 @@ pub fn Game.frame(mut g: Game, time: f64, now: f64) -> f64 {
     let s = g.predictor.state
     for e in mut g.entities {
         e.set_held(g.fire.item, !g.dead)
+        e.set_torch(g.ui.torch)
         e.set_motion((s.vx * s.vx + s.vz * s.vz).sqrt(), s.grounded, g.ui.aiming, yaw - g.last_yaw, pitch - g.last_pitch)
         e.set_gait(g.body.phase, s.vx * yaw.cos() - s.vz * yaw.sin(), s.vy, g.calm)
         e.set_fuse_lights(g.lights)

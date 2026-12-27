@@ -1,0 +1,89 @@
+/// Las sombras de las luces, sin placa: las cuentas de las caras y a quién le toca.
+namespace amon.gfx
+
+priv fn st_renderer(count: u64) -> Renderer {
+    let r = Renderer {}
+    r.settings.shadows = 2
+    for _ in 0..count { r.shades.slots.push(Shade {}) }
+    r
+}
+priv fn st_light(key: u32, x: f64) -> PointLight { PointLight { position: vec3(x, 1.0, 0.0), color: vec3(1.0, 1.0, 1.0), distance: 10.0, shade: key } }
+/// Un cuadro con esas luces.
+priv fn st_frame(mut r: Renderer, lights: Vec<PointLight>) {
+    r.lights.clear()
+    for l in lights { r.lights.push(l) }
+    plan_shades(mut r)
+    r.frames += 1
+}
+
+test "las seis caras miran para afuera, sin espejar, y cubren todo alrededor" {
+    let at = vec3(3.0, -2.0, 7.0)
+    let projection = Mat4.perspective(SHADE_SPREAD.atan() * 360.0 / std.f64.PI, 1.0, SHADE_NEAR, SHADE_FAR)
+    for face in 0u64..6 { assert (shade_view(at, face).determinant3() - 1.0).abs() < 1e-9 }
+    for i in 0..500u64 {
+        let k = i.to_f64()
+        let way = vec3((k * 1.7).sin(), (k * 0.9 + 1.0).sin(), (k * 2.3 + 2.0).cos())
+        let size = vec3(way.x.abs(), way.y.abs(), way.z.abs())
+        let major = size.x.max(size.y).max(size.z)
+        if major < 0.05 { continue }
+        // La cara que elige el shader, con sus cuentas.
+        let (u, v, face) = if size.x >= size.y && size.x >= size.z { (way.z * way.x.signum(), way.y, if way.x > 0.0 { 0u64 } else { 1 }) }
+            else if size.y >= size.z { (way.x, way.z * way.y.signum(), if way.y > 0.0 { 2u64 } else { 3 }) }
+            else { (-way.x * way.z.signum(), way.y, if way.z > 0.0 { 4u64 } else { 5 }) }
+        let p = shade_view(at, face).point(at.add(way.scale(4.0)))
+        assert (-p.z - major * 4.0).abs() < 1e-9 && (p.x - u * 4.0).abs() < 1e-9 && (p.y - v * 4.0).abs() < 1e-9
+        assert Frustum.from_matrix(projection.mul(shade_view(at, face))).sphere(Sphere { center: at.add(way.scale(4.0)), radius: 0.0 })
+        // La profundidad de `LAMP_DEPTH`.
+        let z = projection.m[10] * p.z + projection.m[14]
+        assert (z / -p.z * 0.5 + 0.5 - (SHADE_FAR / (SHADE_FAR - SHADE_NEAR) - SHADE_FAR * SHADE_NEAR / (SHADE_FAR - SHADE_NEAR) / (major * 4.0))).abs() < 1e-6
+    }
+}
+
+test "una casa quieta no rehace ninguna sombra; mover algo cerca rehace solo las de ahí" {
+    let r = st_renderer(6)
+    let lights = [st_light(i, i.to_f64() * 30.0) for i in 1u32..=4]
+    st_frame(mut r, lights)
+    // De a dos por cuadro; la que todavía no tiene la suya no alumbra.
+    assert r.shades.turn.len() == 2 && !shade_of(r.shades, 4).1 && shade_of(r.shades, 1).1
+    st_frame(mut r, lights)
+    assert r.shades.turn.len() == 2 && r.shade_counts() == (4, 0)
+    for _ in 0..20 {
+        st_frame(mut r, lights)
+        assert r.shades.turn.is_empty()
+    }
+    r.stir_shades(vec3(33.0, 1.0, 2.0), 4.0)
+    st_frame(mut r, lights)
+    assert r.shades.turn.len() == 1 && r.shades.slots[r.shades.turn[0]].key == 1
+    // La que se corre, también; un temblor de la mano, no.
+    let moved = lights.clone()
+    moved[2].position.x += 0.01
+    st_frame(mut r, moved)
+    assert r.shades.turn.is_empty()
+    moved[2].position.x += 0.2
+    st_frame(mut r, moved)
+    assert r.shades.turn.len() == 1 && r.shades.slots[r.shades.turn[0]].key == 3
+}
+
+test "con más luces que lugares, una nueva no le saca el suyo a las que siguen" {
+    let r = st_renderer(3)
+    let three = [st_light(i, i.to_f64()) for i in 1u32..=3]
+    for _ in 0..3 { st_frame(mut r, three) }
+    let kept = [shade_of(r.shades, i).0 for i in 1u32..=3]
+    let four: Vec<PointLight> = [st_light(9, 0.0), three[0], three[1], three[2]]
+    for _ in 0..3 { st_frame(mut r, four) }
+    assert [shade_of(r.shades, i).0 for i in 1u32..=3] == kept
+    // Sin lugar alumbra igual, sin sombra.
+    assert shade_of(r.shades, 9) == (-1.0, true)
+    // Se va una y entra ella, en ese lugar.
+    let next: Vec<PointLight> = [st_light(9, 0.0), three[0], three[2]]
+    for _ in 0..3 { st_frame(mut r, next) }
+    assert shade_of(r.shades, 9) == (kept[1], true)
+}
+
+test "en baja no hay ninguna, y el shader de esa calidad no la nombra" {
+    assert shade_plan(0).1 == 0
+    for level in 1u8..=3 { assert shade_plan(level).1 * 6 <= 256 && shade_plan(level).1 <= MAX_POINT_LIGHTS }
+    let low = any_source(Material { name: "a" }, 0, true, true, true)?
+    let high = any_source(Material { name: "a" }, 0, true, false, false)?
+    assert low.fragment.contains("#define LOW_QUALITY") && high.fragment.contains("getLampShadow( pointLightShade") && !high.fragment.contains("#define LOW_QUALITY")
+}

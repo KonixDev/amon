@@ -6,7 +6,7 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeou
 /** Órdenes que pasan tal cual: el nombre y sus argumentos. */
 const COMMANDS = [
   'look', 'select', 'reload', 'interact', 'piece', 'move', 'craft', 'cancelCraft', 'learn', 'open', 'useAction', 'toggle', 'upgrade', 'repair',
-  'demolish', 'authorize', 'lock', 'unlock', 'transfer', 'place', 'drop', 'chat', 'respawn',
+  'demolish', 'authorize', 'lock', 'unlock', 'transfer', 'place', 'drop', 'chat', 'respawn', 'rightClick',
 ] as const
 
 export function exposeForTests(module: Module, scripted: boolean): void {
@@ -28,6 +28,8 @@ export function exposeForTests(module: Module, scripted: boolean): void {
       look: (x: number, y: number, z: number, yaw: number, pitch: number) => { ask('look', x, y, z, yaw, pitch) },
       tally: () => ask('tally'),
       setting: (id: number, value: number) => { ask('setting', id, value) },
+      stand: (...piece: number[]) => { ask('stand', ...piece) },
+      person: (...who: number[]) => { ask('person', ...who) },
       fell: (stone: number) => { ask('fell', stone) },
       hold: (item: number, aiming: number, hands = 0, stride = -1) => { ask('hold', item, aiming, hands, stride) },
     })

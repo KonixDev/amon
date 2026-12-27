@@ -70,6 +70,15 @@ AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/animales.ts /tmp/amon-animales 
 bun blood/bots/pruebas/animales.ts --servidor /tmp/amon-server --bots /tmp/amon-bots      # --sin: lo mismo sin animales
 ```
 
+## Las luces y la antorcha
+
+```sh
+bun blood/scripts/luces.ts /tmp/amon-luces --hora 0.98                 # 19 vistas; --medir: cuánto cuestan a 1080p
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/antorcha.ts /tmp/amon-antorcha
+```
+
+Lo primero, volando y sin servidor: cuartos con farol, horno y fogata, los mismos del otro lado de la pared, una base con ocho faroles y la antorcha propia y ajena. Lo segundo, dos Chrome en una partida: prender y apagar con el mouse, cambiar de objeto y meterse al agua. Al tocar una luz, mirar de noche **y** de día: la exposición cambia siete veces.
+
 ## Las cuevas
 
 El paquete es `caves/` y el dibujo, `world/caves.blood`. `plan.blood` arma el plano, `carve.blood` lo talla y comprueba que de cada rincón se pueda volver a la salida; si no, prueba con otro. Para mirarlas y medirlas volando, con y sin antorcha:

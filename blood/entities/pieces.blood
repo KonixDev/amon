@@ -27,6 +27,8 @@ priv fn glow_tint(name: str, hex: u32) -> amon.gfx.Vec3 { amon.gfx.color(hex).sc
 const DOOR_SECONDS: f64 = 0.28
 /// La de acero pesa.
 const STEEL_SECONDS: f64 = 0.75
+/// Lo más que ocupa una pieza alrededor de su origen: las sombras de las luces que la alcanzan se rehacen con ella.
+const WHOLE_PIECE: f64 = 4.3
 /// Metros que se mueve el ojo antes de volver a elegir el detalle de todo.
 const REPLAN: f64 = 0.6
 /// Cambios de detalle por cuadro: al correr entre casas no se juntan todos en uno.
@@ -77,6 +79,8 @@ pub struct Field {
     touched: Vec<u64> = []
     moving: Vec<u64> = []
     trash: Vec<Copies> = []
+    /// Dónde estaban las que se fueron desde el último cuadro.
+    gone: Vec<amon.gfx.Vec3> = []
     pub lamps: Lamps
     /// Lucecitas de las salas cerradas (`signal_of`).
     pub signals: Vec<LitPiece> = []
@@ -214,6 +218,7 @@ pub fn Field.remove(mut f: Field, id: u32) {
     let .Some(slot) = f.index.remove(id) else { return }
     drop_copies(mut f, slot)
     f.pieces[slot].alive = false
+    f.gone.push(amon.gfx.vec3(f.pieces[slot].at.x, f.pieces[slot].at.y, f.pieces[slot].at.z))
     f.free.push(slot)
     set_lit(mut f, f.pieces[slot].at, false)
 }
@@ -246,8 +251,12 @@ priv fn batch_for(mut f: Field, mut r: amon.gfx.Renderer, key: str, look: amon.g
     batch
 }
 priv fn flat_look() -> amon.gfx.Material { amon.gfx.Material { name: "liso", vertex_colors: true, roughness: 0.6 } }
-/// Lo encendido no depende de la luz que recibe.
+/// Lo encendido no depende de la luz que recibe. El de vidrios, brasas y pantallas baja con la exposición (`Field.draw`).
 priv fn bright_look() -> amon.gfx.Material { amon.gfx.Material { name: "encendido", kind: .Basic, vertex_colors: true, color: amon.gfx.vec3(2.2, 2.2, 2.2) } }
+priv fn signal_look() -> amon.gfx.Material { amon.gfx.Material { name: "señal", ..bright_look() } }
+/// Las señales y lo demás van en lotes distintos: a las señales no se les cambia el brillo.
+priv fn bright_key(name: str) -> str { if name == "go" || name == "stop" || name == "light" { "signal" } else { "bright" } }
+priv fn look_for(key: str) -> amon.gfx.Material { if key == "signal" { signal_look() } else { bright_look() } }
 priv fn shade_look() -> amon.gfx.Material { amon.gfx.Material { name: "sombra de piezas", kind: .Basic } }
 
 priv struct Bundle { key: str, when: When, look: amon.gfx.Material, lods: [amon.gfx.Geometry; 3] }
@@ -303,11 +312,11 @@ priv fn figure_from(mut f: Field, mut r: amon.gfx.Renderer, one: amon.gfx.Loaded
             } else if idle_glow_of(look.name) is .Some(hex) {
                 add_bundle(mut list, "flat", .On, flat_look(), lod, g)
                 g.tint(glow_tint(look.name, hex))
-                add_bundle(mut list, "bright", .Off, bright_look(), lod, g)
+                add_bundle(mut list, bright_key(look.name), .Off, look_for(bright_key(look.name)), lod, g)
             } else if glow is .Some(hex) {
                 add_bundle(mut list, "flat", .Off, flat_look(), lod, g)
                 g.tint(glow_tint(look.name, hex))
-                add_bundle(mut list, "bright", .On, bright_look(), lod, g)
+                add_bundle(mut list, bright_key(look.name), .On, look_for(bright_key(look.name)), lod, g)
             } else { add_bundle(mut list, "flat", .Always, flat_look(), lod, g) }
         }
     }
@@ -367,6 +376,7 @@ priv fn show_copies(f: Field, mut r: amon.gfx.Renderer, c: Copies, lod: i32, on:
 priv fn place(f: Field, mut r: amon.gfx.Renderer, slot: u64) {
     let .Some(body) = f.pieces[slot].body else { return }
     let at = f.pieces[slot].at
+    r.stir_shades(amon.gfx.vec3(at.x, at.y, at.z), WHOLE_PIECE)
     let m = standing_matrix(at, f.pieces[slot].open)
     move_copies(f, mut r, body, m)
     for i in 0..f.pieces[slot].locks.len() {
@@ -383,6 +393,8 @@ priv fn refresh(mut f: Field, mut r: amon.gfx.Renderer, slot: u64, force: bool) 
     let distance = f.seen.distance(amon.gfx.vec3(at.x, at.y + def.center_y, at.z))
     let lod = choose_lod(distance, (def.hx * def.hx + def.hy * def.hy + def.hz * def.hz).sqrt(), f.quality, f.pieces[slot].lod)
     let changed = force || lod != f.pieces[slot].lod
+    // Lo que de lejos no se dibujaba tampoco hacía sombra.
+    if (lod >= HIDDEN) != (f.pieces[slot].lod >= HIDDEN) { r.stir_shades(amon.gfx.vec3(at.x, at.y, at.z), WHOLE_PIECE) }
     f.pieces[slot].lod = lod
     if changed && f.pieces[slot].body is .Some(body) { show_copies(f, mut r, body, lod, shows_on(at)) }
     if f.pieces[slot].locks.len() > 0 {
@@ -466,6 +478,8 @@ pub fn Field.frame(mut f: Field, mut r: amon.gfx.Renderer, mut a: amon.gfx.Asset
     let eye = r.camera.position
     for i in 0..f.trash.len() { erase(f, mut r, f.trash[i]) }
     f.trash.clear()
+    for at in f.gone { r.stir_shades(at, WHOLE_PIECE) }
+    f.gone.clear()
     sweep(mut f, mut r, eye)
     for k in 0..f.touched.len() {
         let slot = f.touched[k]
@@ -480,13 +494,19 @@ pub fn Field.frame(mut f: Field, mut r: amon.gfx.Renderer, mut a: amon.gfx.Asset
     for i in 0..f.trash.len() { erase(f, mut r, f.trash[i]) }
     f.trash.clear()
     turn_doors(mut f, mut r, dt)
+    f.lamps.fit(r.settings.shadows)
     f.lamps.step(dt, f.lit, eye)
 }
 
+/// El brillo de lo encendido para que se vea caliente sin quedar blanco: de noche el diafragma se abre siete veces.
+priv fn ember_level(r: amon.gfx.Renderer) -> f64 { 1.6 * (0.6 / r.light.exposure.max(0.2)).pow(0.9) }
+
 pub fn Field.draw(f: Field, mut r: amon.gfx.Renderer, look: EffectLook) needs { amon.web.Gl } {
+    let ember = ember_level(r)
     for b in f.batches {
+        if b.key == "bright" { r.set_color(b.material, amon.gfx.vec3(ember, ember, ember), 1.0) }
         if r.batch_count(b.batch) == 0 { continue }
-        r.push(if b.shadow { amon.gfx.Draw { batch: b.batch, material: b.material, visible: false, cast: amon.gfx.CAST_ALL } } else { amon.gfx.Draw { batch: b.batch, material: b.material } })
+        r.push(if b.shadow { amon.gfx.Draw { batch: b.batch, material: b.material, visible: false, cast: amon.gfx.CAST_ALL, lamps: true } } else { amon.gfx.Draw { batch: b.batch, material: b.material } })
     }
     f.lamps.draw(mut r, look)
     let eye = r.camera.position
@@ -509,6 +529,7 @@ pub fn Field.warm_up(mut f: Field, mut r: amon.gfx.Renderer, dot: u32) needs { a
     let _ = batch_for(mut f, mut r, "warm", amon.gfx.Material { name: "calentar", map: dot, normal_map: dot, orm_map: dot, has_ao: true, vertex_colors: true, normal_scale: [1.0, -1.0] })
     let _ = batch_for(mut f, mut r, "flat", flat_look())
     let _ = batch_for(mut f, mut r, "bright", bright_look())
+    let _ = batch_for(mut f, mut r, "signal", signal_look())
     let _ = batch_for(mut f, mut r, "shadow", shade_look())
-    for b in f.batches { r.prepare(if b.shadow { amon.gfx.Draw { batch: b.batch, material: b.material, visible: false, cast: amon.gfx.CAST_ALL } } else { amon.gfx.Draw { batch: b.batch, material: b.material } }) }
+    for b in f.batches { r.prepare(if b.shadow { amon.gfx.Draw { batch: b.batch, material: b.material, visible: false, cast: amon.gfx.CAST_ALL, lamps: true } } else { amon.gfx.Draw { batch: b.batch, material: b.material } }) }
 }

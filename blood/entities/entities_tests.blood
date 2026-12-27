@@ -95,21 +95,119 @@ priv fn fires(count: u32, piece: u8) -> Vec<LitPiece> {
 
 test "se prenden solo las luces más cercanas, y siempre hay la misma cantidad" {
     let near: Vec<u64> = []
-    let lit = fires(9, amon.protocol.PieceKind.CAMPFIRE)
+    let lit = fires(11, amon.protocol.PieceKind.CAMPFIRE)
     nearest_lit(lit, 0.0, 0.0, 0.0, lamp_slots(1), mut near)
-    assert near == [0, 1, 2]
+    assert near == [0, 1, 2, 3, 4, 5, 6, 7]
     nearest_lit(fires(1, amon.protocol.PieceKind.SMALL_BOX), 0.0, 0.0, 0.0, 3, mut near)
     assert near.len() == 0
     let lamps = Lamps.new(1)
     for _ in 0..60 { lamps.step(1.0 / 60.0, lit, amon.gfx.vec3(0.0, 0.0, 0.0)) }
     assert lamps.slots.len() == lamp_slots(1)
-    for s in lamps.slots { assert s.level > 0.9 }
+    // Las de al lado, enteras; la última, cerca de la que quedó afuera, ya afloja.
+    for s in lamps.slots { if s.at is .Some(p) { assert if p.id < 7 { s.level > 0.9 } else { s.level < 0.9 } } }
     // Al irse para la otra punta, las mismas luces se mudan.
-    for _ in 0..120 { lamps.step(1.0 / 60.0, lit, amon.gfx.vec3(32.0, 0.0, 0.0)) }
+    for _ in 0..120 { lamps.step(1.0 / 60.0, lit, amon.gfx.vec3(40.0, 0.0, 0.0)) }
     let sum: u32 = 0
     for s in lamps.slots { if s.at is .Some(p) { sum += p.id } }
-    assert sum == 6 + 7 + 8
-    assert lamp_slots(0) == 2 && lamp_slots(2) == 4
+    assert sum == 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10
+    assert lamp_slots(0) == 6 && lamp_slots(1) == 8 && lamp_slots(2) == 10 && lamp_slots(3) == 14
+    // Con las antorchas (la propia y tres ajenas) y un par de destellos, todas entran en el tope de luces.
+    assert lamp_slots(3) + 1 + TORCHES_AT_ONCE + 2 <= amon.gfx.MAX_POINT_LIGHTS
+    lamps.fit(0)
+    assert lamps.slots.len() == 6
+    lamps.fit(2)
+    assert lamps.slots.len() == 10
+}
+
+test "al caminar, una luz se cambia por otra cuando las dos están apagadas" {
+    assert lamp_share(1.0, 60.0) == 1.0 && lamp_share(60.0, 60.0) == 0.0 && lamp_share(80.0, 60.0) == 0.0
+    // Una hilera larga de faroles, caminando de una punta a la otra: ninguno salta de golpe.
+    let lit = fires(30, amon.protocol.PieceKind.LANTERN)
+    let lamps = Lamps.new(1)
+    let before: Map<u32, f64> = Map.new()
+    let jump: f64 = 0.0
+    for i in 0..1800u64 {
+        lamps.step(1.0 / 60.0, lit, amon.gfx.vec3(i.to_f64() * 0.05, 0.0, 0.0))
+        let now: Map<u32, f64> = Map.new()
+        for s in lamps.slots { if s.at is .Some(p) { now.insert(p.id, s.level) } }
+        if i > 60 {
+            for (id, level) in now.entries() { jump = jump.max((level - (before.lookup(id) ?? 0.0)).abs()) }
+            for (id, level) in before.entries() { if now.lookup(id).is_none() { jump = jump.max(level) } }
+        }
+        before = now
+    }
+    // Lo más que cambia en un cuadro es lo que baja un fundido de `LAMP_FADE`.
+    assert jump < 0.11
+}
+
+test "cada fuente en su lugar: la fogata alumbra más que el horno y el farol, y el reciclador es un testigo" {
+    let on = amon.protocol.PieceState.ON
+    let .Some(fire) = light_of(amon.protocol.PieceKind.CAMPFIRE, on) else { assert false }
+    let .Some(oven) = light_of(amon.protocol.PieceKind.FURNACE, on) else { assert false }
+    let .Some(lantern) = light_of(amon.protocol.PieceKind.LANTERN, on) else { assert false }
+    let .Some(recycler) = light_of(amon.protocol.PieceKind.RECYCLER, on) else { assert false }
+    assert fire.power > lantern.power && fire.power > oven.power && lantern.power > recycler.power * 20.0
+    // El horno alumbra para el lado de la boca, desde afuera de su cuerpo; la fogata y el farol, para todos.
+    assert oven.lean > 0.5 && oven.z < -amon.game.piece_def(amon.protocol.PieceKind.FURNACE).hz && fire.lean == 0.0 && lantern.lean == 0.0
+    // Ninguna quema lo que tiene pegado: al lado da a lo sumo quince veces lo que a tres metros.
+    for l in [fire, oven, lantern] { assert (9.0 + l.size * l.size) / (l.size * l.size) < 15.0 }
+}
+
+priv fn hold_still(mut p: Player, rig: Rig, seconds: f64) { for _ in 0..(seconds * 60.0).to_u64() { p.step(rig, 1.0 / 60.0) } }
+
+test "la sombra de alguien se rehace al aparecer, moverse, agacharse, morir e irse; quieto, no" {
+    let here = PlayerView { x: 4.0, y: 1.0, z: -2.0, yaw: 0.3, pitch: 0.0, flags: amon.protocol.PlayerFlag.GROUNDED, item: 0 }
+    let rig = Rig {}
+    let p = Player.new(7, here)
+    p.step(rig, 1.0 / 60.0)
+    assert p.restless > 0.0
+    hold_still(mut p, rig, 4.0)
+    assert p.restless == 0.0
+    for flags in [amon.protocol.PlayerFlag.GROUNDED | amon.protocol.PlayerFlag.CROUCHING, amon.protocol.PlayerFlag.GROUNDED, amon.protocol.PlayerFlag.DEAD] {
+        p.view.flags = flags
+        p.step(rig, 1.0 / 60.0)
+        // Alcanza para la caída entera, y después se queda quieta.
+        assert p.restless > 2.0
+        hold_still(mut p, rig, 4.0)
+        assert p.restless == 0.0
+    }
+    p.view.x += 0.2
+    p.step(rig, 1.0 / 60.0)
+    assert p.restless > 0.0
+    // El que se va avisa dónde estaba; una reconexión, por todos.
+    let e = Entities.new(1)
+    e.set_player(7, here)
+    e.set_player(8, PlayerView { x: 9.0, ..here })
+    e.set_player(9, PlayerView { x: 12.0, ..here })
+    e.remove_player(7)
+    assert e.gone.len() == 1 && e.gone[0].x == 4.0
+    e.clear()
+    assert e.gone.len() == 3
+}
+
+test "la antorcha prende de a poco, se apaga más rápido y guardada no alumbra" {
+    let v = View {}
+    let dice = Dice {}
+    v.set_held(amon.protocol.ItemId.TORCH, true)
+    for _ in 0..60 { v.step(1.0 / 60.0, mut dice) }
+    assert v.burn == 0.0
+    v.lit = true
+    v.step(1.0 / 60.0, mut dice)
+    assert v.burn > 0.0 && v.burn < 0.1
+    for _ in 0..60 { v.step(1.0 / 60.0, mut dice) }
+    assert v.burn == 1.0
+    v.set_held(amon.protocol.ItemId.ROCK, true)
+    v.step(1.0 / 60.0, mut dice)
+    assert v.burn == 0.0
+    v.set_held(amon.protocol.ItemId.TORCH, true)
+    for _ in 0..60 { v.step(1.0 / 60.0, mut dice) }
+    v.lit = false
+    let left: u32 = 0
+    while v.burn > 0.0 && left < 60 {
+        v.step(1.0 / 60.0, mut dice)
+        left += 1
+    }
+    assert left > 5 && left.to_f64() / 60.0 < TORCH_CATCH
 }
 
 test "la cerradura va en las dos caras de la puerta, y al frente en lo demás" {
@@ -755,7 +853,7 @@ test "el halo de la puerta se ve a 60 metros y más, y la alarma titila sin apag
 }
 
 test "la luz de una sala no le saca el lugar a las fogatas" {
-    let lit = fires(3, amon.protocol.PieceKind.CAMPFIRE)
+    let lit = fires(7, amon.protocol.PieceKind.CAMPFIRE)
     for i in 0u32..5 { lit.push(LitPiece { id: 100 + i, piece: amon.protocol.PieceKind.BEACON, x: 0.0, y: 0.0, z: 1.0 + i.to_f64(), yaw: 0.0, state: 0 }) }
     let near: Vec<u64> = []
     nearest_lit(lit, 0.0, 0.0, 0.0, lamp_slots(1), mut near)
@@ -763,7 +861,7 @@ test "la luz de una sala no le saca el lugar a las fogatas" {
     for i in near { if lit[i].piece == amon.protocol.PieceKind.BEACON { beacons += 1 } }
     assert near.len() == lamp_slots(1) && beacons == 1
     // De lejos la luz no llega a la pared: queda el halo.
-    nearest_lit([LitPiece { state: 0, ..lit[3] }], 0.0, 0.0, 30.0, 2, mut near)
+    nearest_lit([LitPiece { state: 0, ..lit[7] }], 0.0, 0.0, 30.0, 2, mut near)
     assert near.is_empty()
 }
 

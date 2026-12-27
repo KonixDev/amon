@@ -26,6 +26,7 @@ Contra quién se compara:
 El TypeScript quedó congelado en la etapa 2. Los archivos de `casos/` no cambian: siguen diciendo qué hace él. Lo que acá es distinto se cuenta justo y tiene prueba propia:
 - **Protocolo 4** (`config_tests`): TypeScript sigue en el 2.
 - **Objetos 48 a 53, piezas 66 a 74 y acciones 11 a 14** (tarjetas y botín militar): 20 casos de `protocol` decían que esos números se rechazan (4 de `encode_client`, 11 de `encode_server`, 2 y 3 de las lecturas). Se reconocen por el número (`is_new_client`, `is_new_server`) y se exige que sean esos y ninguno más. Lo que valen, con los mensajes 93 y 94, en `protocol/departures_tests.blood`.
+- **Bit 128 de `PlayerFlag`** (antorcha prendida): 3 casos de `protocol` decían que un estado con ese bit y sin el 64 se rechaza (2 de `encode_server` y 1 de `decode_server`). Se reconocen igual, y lo que vale está en `departures_tests.blood`.
 - **`fill_scrap_crate`**: después de lo de siempre puede salir un fusible. Los casos se corren contra esa primera parte (`scrap_and_bonus`), y la caja entera, en `game/loot_tests.blood`.
 - **`validate_placement`**: cerca de una sala cerrada contesta `NOT_AUTHORIZED`. Ningún caso tiene una sala: se prueba en `game/cards_tests.blood`.
 
