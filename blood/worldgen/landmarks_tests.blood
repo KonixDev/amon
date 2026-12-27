@@ -1,0 +1,153 @@
+/// Los parajes, lo que hay al costado de los caminos y el relieve a escala de persona.
+namespace amon.worldgen
+
+/// ¿Se llega caminando? Desde el patio, por pasos de 2 m que se pueden subir y bajar, o con el agua a la cintura, hasta alguna parte a 80 m.
+priv fn walk_in(w: World, s: Site) -> bool {
+    let side: u64 = 81
+    let heights: Vec<f64> = []
+    for iz in 0..side { for ix in 0..side { heights.push(height_at(w, s.x + ix.to_f64() * 2.0 - 80.0, s.z + iz.to_f64() * 2.0 - 80.0)) } }
+    let seen: Vec<bool> = Vec.filled(side * side, false)
+    let middle = side * side / 2
+    seen[middle] = true
+    let stack: Vec<u64> = [middle]
+    while stack.try_pop() is .Some(i) {
+        let (ix, iz) = (i % side, i / side)
+        if ix == 0 || iz == 0 || ix == side - 1 || iz == side - 1 { return true }
+        for j in [i - 1, i + 1, i - side, i + side] {
+            if seen[j] || heights[j] < -1.0 || (heights[j] - heights[i]).abs() > 2.2 { continue }
+            seen[j] = true
+            stack.push(j)
+        }
+    }
+    false
+}
+
+priv fn check_landmarks(params: WorldParams, least: u64, kinds: u64) {
+    let w = create_world(params)
+    let sites = sites_of(w)
+    let count: [u64; 18] = [0; 18]
+    let total: u64 = 0
+    let monuments_over = false
+    let roadside: u64 = 0
+    for i in 0..sites.len() {
+        let s = sites[i]
+        // Primero los monumentos: el número de un sitio no cambia por sumar parajes.
+        if !is_landmark(s.kind) {
+            assert !monuments_over
+            continue
+        }
+        monuments_over = true
+        count[s.kind] += 1
+        total += 1
+        for j in 0..i { assert (sites[j].x - s.x).hypot(sites[j].z - s.z) > site_outer_radius(sites[j].radius) + site_outer_radius(s.radius) }
+        for o in reserved_sites_of(w) { assert (o.x - s.x).hypot(o.z - s.z) > o.radius + s.radius + 10.0 }
+        let road = away_from(w.globals.roads, s.x, s.z)
+        // Ni el camino ni el río le pisan el patio.
+        assert road > s.radius + ROAD_BANK
+        assert away_from(w.globals.rivers, s.x, s.z) > s.radius + 5.0
+        if is_roadside(s.kind) && road < s.radius + 55.0 { roadside += 1 }
+        assert walk_in(w, s)
+        if is_coastal(s.kind) {
+            // Tierra de un lado, al nivel del piso, y agua del otro.
+            let (dx, dz) = seaward(w, s.x, s.z)
+            assert (dx * dx + dz * dz - 1.0).abs() < 1e-9
+            assert s.y == SHORE_FLOOR.to_f32().to_f64()
+            assert (height_at(w, s.x - dx * s.radius * 0.7, s.z - dz * s.radius * 0.7) - s.y).abs() < 0.5
+            assert height_at(w, s.x + dx * 22.0, s.z + dz * 22.0) < 0.2
+        }
+    }
+    assert total >= least
+    let found: u64 = 0
+    for c in count { if c > 0 { found += 1 } }
+    assert found >= kinds
+    assert roadside >= count[SiteKind.CHECKPOINT] + count[SiteKind.HOMESTEAD]
+}
+
+// En dos mitades: cada mundo tarda, y con la máquina ocupada una sola prueba pasaba los 30 s.
+test "parajes: de los nueve tipos, separados, con el camino donde va y se llega caminando" {
+    for i in 0u64..TEST_SEEDS.len() { if i % 2 == 0 { check_landmarks(WorldParams { seed: TEST_SEEDS[i], size: 4096 }, 40, 9) } }
+}
+test "parajes: lo mismo en la otra mitad de las semillas" {
+    for i in 0u64..TEST_SEEDS.len() { if i % 2 == 1 { check_landmarks(WorldParams { seed: TEST_SEEDS[i], size: 4096 }, 40, 9) } }
+}
+test "parajes: también en 2 y en 8 km" {
+    for i in 0u32..6 { check_landmarks(WorldParams { seed: many_seeds(i), size: 2048 }, 9, 7) }
+    check_landmarks(WorldParams { seed: 5, size: 8192 }, 150, 9)
+}
+
+/// Lo que sube y baja el suelo en un cuadrado de 12 m: el máximo menos el mínimo.
+priv fn drop_across(w: World, x: f64, z: f64) -> f64 {
+    let lo: f64 = 1e9
+    let hi: f64 = -1e9
+    for k in 0u64..25 {
+        let h = height_at(w, x + (k % 5).to_f64() * 3.0 - 6.0, z + (k / 5).to_f64() * 3.0 - 6.0)
+        lo = lo.min(h)
+        hi = hi.max(h)
+    }
+    hi - lo
+}
+
+test "relieve: quebrado en los cuatro biomas, con llanos donde construir y sin pozos bajo el mar" {
+    // Lo mismo medido en la versión 2, que se sentía plana: 1,9 en el árido y 3,2 en el templado.
+    let least: [f64; 4] = [3.3, 2.7, 3.7, 2.7]
+    let drops: [Vec<f64>; 4] = [[], [], [], []]
+    let flat: f64 = 0.0
+    let land: f64 = 0.0
+    for seed in [1u32, 7, 42, 1337] {
+        let w = test_world_of(seed)
+        for i in 0u64..1800 {
+            let x = ((i * 1009) % 3701).to_f64() - 1850.0
+            let z = ((i * 2503) % 3697).to_f64() - 1848.0
+            if sample_grid(w.globals.coast, w.globals.n.to_u64(), x, z) < 20.0 { continue }
+            assert height_at(w, x, z) > 0.0 || water_level_at(w, x, z) is .Some(_)
+            let f = sample_features(w.globals, x, z)
+            if f.river_weight == 0.0 { assert height_at(w, x, z) > 0.2 }
+            let d = drop_across(w, x, z)
+            drops[main_at(w, x, z)].push(d)
+            land += 1.0
+            if d < 1.5 { flat += 1.0 }
+        }
+    }
+    assert flat / land > 0.17 && flat / land < 0.4
+    for k in 0u64..4 {
+        drops[k].sort_by { a, b => if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal } }
+        assert drops[k][drops[k].len() / 2] > least[k]
+    }
+}
+
+test "caminos: postes, chatarra y autos, cada cuánto y los postes fuera de la calzada" {
+    let found: [f64; 20] = [0.0; 20]
+    let metres: f64 = 0.0
+    for seed in [7u32] {
+        let w = test_world_of(seed)
+        let roads: [f32] = w.globals.roads
+        for k in 0..roads.len() / 8 { metres += (roads[k * 8 + 4].to_f64() - roads[k * 8].to_f64()).hypot(roads[k * 8 + 5].to_f64() - roads[k * 8 + 1].to_f64()) }
+        for sz in 0u32..64 {
+            for sx in 0u32..64 {
+                let b = (sz * 64 + sx).to_u64()
+                if w.globals.road_index.start[b] == w.globals.road_index.start[b + 1] && w.globals.site_index.start[b] == w.globals.site_index.start[b + 1] { continue }
+                let p = generate_sector(w, sx, sz).props
+                for i in 0..p.kind.len() {
+                    if p.kind[i] < PropKind.BOULDER { continue }
+                    found[p.kind[i]] += 1.0
+                    if p.kind[i] == PropKind.BOAT { assert p.y[i] < 3.0 }
+                    if p.kind[i] == PropKind.POLE { assert away_from(roads, p.x[i].to_f64(), p.z[i].to_f64()) > 0.7 }
+                }
+            }
+        }
+    }
+    let km = metres / 1000.0
+    assert found[PropKind.POLE] / km > 12.0
+    assert (found[PropKind.CAR] + found[PropKind.VAN]) / km > 2.0 && (found[PropKind.CAR] + found[PropKind.VAN]) / km < 6.0
+    assert found[PropKind.JUNK] / km > 3.0 && found[PropKind.BARREL] / km > 8.0
+    for k in PropKind.BOULDER..=PropKind.BOAT { assert found[k] > 10.0 }
+}
+
+test "yaw_toward da el giro que mira hacia ahí" {
+    for i in 0u64..720 {
+        let a = i.to_f64() * TAU / 720.0
+        let yaw = yaw_toward(a.cos(), a.sin())
+        assert (-yaw.sin() - a.cos()).abs() < 0.0001 && (-yaw.cos() - a.sin()).abs() < 0.0001
+        assert yaw >= 0.0 && yaw <= TAU
+    }
+}

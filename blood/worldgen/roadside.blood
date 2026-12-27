@@ -1,0 +1,148 @@
+/// Lo que quedó a los costados de los caminos, en los parajes y en las playas. Va por tramo de camino: el mismo tramo deja siempre
+/// lo mismo, y cada cosa la pone el sector en el que cae.
+namespace amon.worldgen
+
+/// Un poste cada tantos tramos (de unos 16 m), y a cuántos metros del eje.
+priv const POLE_EVERY: u64 = 3
+priv const POLE_SIDE: f64 = 5.4
+/// Parte de los tramos con un auto o una camioneta, y con barriles o chatarra.
+priv const WRECK_CHANCE: f64 = 0.058
+priv const LITTER_CHANCE: f64 = 0.2
+
+/// Lo que mide cada cosa a la redonda, con `scale` 1: lo demás la esquiva.
+priv fn reach_of(kind: u8) -> f64 {
+    match kind {
+        PropKind.BOULDER => 3.1
+        PropKind.CRAG => 2.8
+        PropKind.SLAB => 3.5
+        PropKind.CAR => 2.4
+        PropKind.VAN => 2.9
+        PropKind.BOAT => 2.1
+        PropKind.JUNK => 1.0
+        PropKind.BARREL => 0.35
+        PropKind.POLE => 0.2
+        PropKind.ROCK_LARGE => 1.8
+        PropKind.ROCK_MEDIUM => 1.1
+        _ => 1.1
+    }
+}
+
+/// El giro que mira hacia (dx, dz), de largo 1, de 0 a TAU. Con la tabla de rumbos y una corrección: sin arcotangente.
+priv fn yaw_toward(dx: f64, dz: f64) -> f64 {
+    let k: u64 = 0
+    let most: f64 = -2.0
+    for i in 0u64..16 {
+        let along = DIR_X[i] * dx + DIR_Z[i] * dz
+        if along > most {
+            most = along
+            k = i
+        }
+    }
+    let off = DIR_X[k] * dz - DIR_Z[k] * dx
+    let turn = k.to_f64() / 16.0 * TAU + off + off * off * off / 6.0
+    // Adelante es (-seno, -coseno): para mirar al rumbo a, -90° - a.
+    let yaw = TAU * 1.75 - turn
+    if yaw >= TAU { yaw - TAU } else if yaw < 0.0 { yaw + TAU } else { yaw }
+}
+
+/// Un número de 0 a 1 del tramo `k`.
+@inline
+priv fn dice(seed: u32, k: u32, salt: u32) -> f64 { hash32(seed, k, salt).to_f64() / TWO_32 }
+
+/// Pone algo en un punto del mundo si cae en este sector, en seco y sin pisar nada.
+priv fn drop_at(g: Globals, mut s: Scatter, heights: [f32], kind: u8, x: f64, z: f64, yaw: f64, scale: f64) -> bool {
+    let p = Pick { lx: x - s.x0, lz: z - s.z0, a: 0.0, b: 0.0, c: yaw / TAU }
+    if p.lx < 0.0 || p.lz < 0.0 || p.lx >= 64.0 || p.lz >= 64.0 { return false }
+    let y = ground_from_heights(heights, p.lx, p.lz)
+    if y < 0.5 || slope_at(heights, p.lx, p.lz) > (if kind == PropKind.CAR || kind == PropKind.VAN { 0.2 } else { 0.42 }) || blocked(s, p, reach_of(kind) * scale + 0.3) { return false }
+    let f = sample_features(g, x, z)
+    if f.river_core > 0.0 || f.site_edge < 1.5 { return false }
+    // El camino, para los autos y poco más.
+    if f.road_edge < 0.8 && kind != PropKind.CAR && kind != PropKind.VAN { return false }
+    add_solid(mut s, kind, p, y, scale)
+    true
+}
+
+/// Postes, autos, barriles y chatarra de los caminos que tocan el sector.
+priv fn scatter_roadside(g: Globals, mut s: Scatter, heights: [f32], seed: u32, bucket: u64) {
+    let index: view BucketIndex = g.road_index
+    for n in index.start[bucket]..index.start[bucket + 1] {
+        let k = index.items[n]
+        let o = k.to_u64() * 8
+        let ax = g.roads[o].to_f64()
+        let az = g.roads[o + 1].to_f64()
+        let dx = g.roads[o + 4].to_f64() - ax
+        let dz = g.roads[o + 5].to_f64() - az
+        let long = (dx * dx + dz * dz).sqrt()
+        if long < 4.0 { continue }
+        let ux = dx / long
+        let uz = dz / long
+        let along = yaw_toward(ux, uz)
+        if k.to_u64() % POLE_EVERY == 0 && dice(seed, k, 71) > 0.12 {
+            // Alguno quedó torcido.
+            drop_at(g, mut s, heights, PropKind.POLE, ax + dx * 0.5 - uz * POLE_SIDE, az + dz * 0.5 + ux * POLE_SIDE, along, 0.94 + dice(seed, k, 72) * 0.12)
+        }
+        if dice(seed, k, 73) < WRECK_CHANCE {
+            let t = 0.2 + dice(seed, k, 74) * 0.6
+            // Entre el carril y la banquina de enfrente a los postes; uno de cada cinco, cruzado.
+            let side = 1.4 + dice(seed, k, 75) * 3.4
+            let turn = (dice(seed, k, 76) - 0.5) * (if dice(seed, k, 77) < 0.2 { 2.6 } else { 0.5 })
+            let yaw = along + turn + TAU
+            drop_at(g, mut s, heights, if dice(seed, k, 78) < 0.62 { PropKind.CAR } else { PropKind.VAN }, ax + dx * t + uz * side, az + dz * t - ux * side, yaw - (yaw / TAU).floor() * TAU, 1.0)
+        }
+        if dice(seed, k, 79) < LITTER_CHANCE {
+            let t = dice(seed, k, 80)
+            let side = (4.3 + dice(seed, k, 81) * 3.0) * (if dice(seed, k, 82) < 0.7 { 1.0 } else { -1.0 })
+            drop_litter(g, mut s, heights, seed, k, ax + dx * t + uz * side, az + dz * t - ux * side)
+        }
+    }
+}
+
+/// Un montón de chatarra, o de uno a tres barriles juntos.
+priv fn drop_litter(g: Globals, mut s: Scatter, heights: [f32], seed: u32, k: u32, x: f64, z: f64) {
+    if dice(seed, k, 83) < 0.38 {
+        drop_at(g, mut s, heights, PropKind.JUNK, x, z, dice(seed, k, 84) * TAU, 0.85 + dice(seed, k, 85) * 0.3)
+        return
+    }
+    let count = 1 + (dice(seed, k, 86) * 3.0).floor().to_u32()
+    for i in 0..count {
+        let to = (hash32(seed, k, 87 + i) & 15).to_u64()
+        let away = if i == 0 { 0.0 } else { 1.1 + dice(seed, k, 90 + i) * 0.5 }
+        drop_at(g, mut s, heights, PropKind.BARREL, x + DIR_X[to] * away, z + DIR_Z[to] * away, dice(seed, k, 93 + i) * TAU, 0.95 + dice(seed, k, 96 + i) * 0.1)
+    }
+}
+
+/// Alrededor de los parajes: la gente dejó cosas. Y botes varados cerca de la caleta y del naufragio.
+priv fn scatter_around(g: Globals, mut s: Scatter, heights: [f32], seed: u32, bucket: u64) {
+    let index: view BucketIndex = g.site_index
+    for n in index.start[bucket]..index.start[bucket + 1] {
+        let k = index.items[n]
+        let o = k.to_u64() * 5
+        let kind = g.sites[o + 4].to_u8()
+        if !is_landmark(kind) { continue }
+        let r = g.sites[o + 3].to_f64()
+        for i in 0u32..5 {
+            let id = k * 8 + i
+            let h = hash32(seed, id, 111)
+            let to = (h & 15).to_u64()
+            let away = r + 2.2 + dice(seed, id, 112) * 5.0
+            let x = g.sites[o].to_f64() + DIR_X[to] * away
+            let z = g.sites[o + 2].to_f64() + DIR_Z[to] * away
+            if is_coastal(kind) && i < 3 { drop_at(g, mut s, heights, PropKind.BOAT, x, z, dice(seed, id, 113) * TAU, 1.0) } else if dice(seed, id, 114) < 0.7 { drop_litter(g, mut s, heights, seed ^ 0x51f1, id, x, z) }
+        }
+    }
+}
+
+/// Un bote cada tanto en cualquier playa.
+priv fn scatter_boats(g: Globals, mut s: Scatter, heights: [f32], l: Layer) {
+    for i in 0..l.per * l.per {
+        let p = pick(l, i)
+        if p.a > 0.12 { continue }
+        let y = ground_from_heights(heights, p.lx, p.lz)
+        if y < 0.5 || y > 1.7 || slope_at(heights, p.lx, p.lz) > 0.2 { continue }
+        let x = s.x0 + p.lx
+        let z = s.z0 + p.lz
+        if sample_grid(g.cliff, g.n.to_u64(), x, z) > 0.3 { continue }
+        drop_at(g, mut s, heights, PropKind.BOAT, x, z, p.c * TAU, 1.0)
+    }
+}

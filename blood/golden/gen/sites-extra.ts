@@ -8,8 +8,10 @@
 import * as mundo from '../../mundo/index.ts'
 import { f } from './formato.ts'
 
-// Antes de cargar el servidor: así genera sectores, alturas y agua con las mismas funciones que el mundo que recibe.
-Bun.plugin({ name: 'mundo de Blood', setup(build) { build.module('@amon/shared/worldgen', () => ({ exports: { ...mundo }, loader: 'object' })) } })
+// Antes de cargar el servidor: así genera sectores, alturas y agua con las mismas funciones que el mundo que recibe. De los
+// lugares ve solo los monumentos: los parajes no existen en TypeScript, y van después en la lista.
+const sitesOf = (world: mundo.World): mundo.Site[] => mundo.sitesOf(world).filter(({ kind }) => mundo.SITE_KINDS.indexOf(kind) < 6)
+Bun.plugin({ name: 'mundo de Blood', setup(build) { build.module('@amon/shared/worldgen', () => ({ exports: { ...mundo, sitesOf }, loader: 'object' })) } })
 const { GameServer } = await import('../../../server/src/game/server.ts')
 
 const output = process.argv[2] ?? new URL('../casos/sites-extra.txt', import.meta.url).pathname

@@ -71,12 +71,13 @@ amon_query(h, name: [u8], args: [u8], mut out: [u8]) -> u32     `window.__amon`:
 worker.wasm:  amon_worker_init() -> u64 · amon_worker_message(h, data: [u8], blob: u32)
 ```
 
-## Mundo v2
-`WORLDGEN_VERSION` 2; el TypeScript se quedó en la 1. Lo que se aparta de `docs/CONTRATOS.md` §4:
+## Mundo v3
+`WORLDGEN_VERSION` 3 (2 = biomas; 3 = relieve a escala de persona, objetos nuevos y parajes); el TypeScript se quedó en la 1. Lo que se aparta de `docs/CONTRATOS.md` §4:
 - **`biome_at(w, x, z) -> [f64; 4]`:** pesos que suman 1, en el orden de `Biome`: 0 templado, 1 árido, 2 tundra, 3 nieve. `Globals.biome` los guarda por nodo de 16 m, 4 bytes que suman 255; en `globals_to_bytes` va después de `moisture`.
-- **`Globals.sites`:** primero los tipos 0–5, después 8 `TRADING_POST` (radio 40, llano, con camino), y al final 7 `LARGE_CAVE` (radio 72; un camino llega hasta el borde) y 6 `SMALL_CAVE` (radio 36). Las cuevas no aplanan ni limpian: `y` es la altura natural del centro. `sites_of` da los que tienen edificio (`has_building`) y `reserved_sites_of`, los demás.
+- **`Globals.lay`:** después de `biome`, 4 bytes por nodo: cuánto hay de lomas, escalones, cañadas y médanos (0 a 255).
+- **`Globals.sites`:** primero los tipos 0–5, después 8 `TRADING_POST` (radio 40, llano, con camino), y al final 7 `LARGE_CAVE` (radio 72; un camino llega hasta el borde) y 6 `SMALL_CAVE` (radio 36). Las cuevas no aplanan ni limpian: `y` es la altura natural del centro. Después de las cuevas, los parajes: 9 naufragio (radio 16), 10 caleta (15), 11 avión caído (17), 12 torre de vigía (9), 13 puesto de estancia (18), 14 capilla (14), 15 retén (15), 16 antena (10) y 17 aserradero (18). Los de radio menor a 20 deforman hasta `radio · 1,25 + 9` m; los demás, hasta `radio · 1,5 + 24`. En 9 y 10 `y` es 1,2 y se aplana solo del lado de tierra: `seaward(w, x, z)` da la dirección al mar. `sites_of` da los que tienen edificio (`has_building`) y `reserved_sites_of`, los demás.
 - **Aparición:** playas templadas o de tundra de la isla principal.
-- **`PropKind` y `MATERIALS` no cambian:** cardones, espinillos y matas secas son aspecto de los pinos y arbustos de siempre (`nature/species.blood`); el brezo y el desierto, capas que son solo del dibujo.
+- **`PropKind` nuevos:** 11 peñasco (radio 3,1 m, alto 4,2), 12 aguja (2,8 y 8), 13 laja (3,5 y 1), 14 barril, 15 chatarra, 16 auto, 17 camioneta, 18 poste y 19 bote; `yaw` del poste y de los autos sigue al camino. Los peñascos pueden ir hasta 1,4 m hundidos en la ladera. `MATERIALS` no cambia: cardones, espinillos y matas secas son aspecto de los pinos y arbustos de siempre (`nature/species.blood`); el brezo y el desierto, capas que son solo del dibujo.
 
 ## Mapa
 - **Celda:** 128 m. Columna de oeste a este con letras (A…Z, AA…) y fila de norte a sur desde la 1: `amon.ui.cell_name`.

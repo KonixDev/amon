@@ -1,0 +1,199 @@
+/// La estación de tren y el frigorífico: con la física del juego se llega a cada caja, de a pie y con saltos.
+namespace amon.sites
+
+/// Un tramo: a dónde y cómo (`C` caminando, `R` corriendo, `S` de un salto; después de un `R` salta con el envión).
+priv const C: u8 = 0
+priv const S: u8 = 1
+priv const R: u8 = 2
+
+/// El edificio con todas sus cajas de botín puestas.
+priv fn mg_world(kind: u8) -> amon.sim.TestWorld {
+    let rows: Vec<[f64; 7]> = []
+    boxes_of(kind, mut rows)
+    let list: Vec<amon.sim.Collider> = []
+    for b in rows { list.push(amon.sim.test_box(b[0], b[1], b[2], b[3], b[4], b[5], b[6], amon.sim.FIXED_ID)) }
+    let spots: Vec<[f64; 5]> = []
+    spots_of(kind, mut spots)
+    for s in spots { list.push(amon.sim.test_box(s[0], s[1] + 0.4, s[2], 0.55, 0.4, 0.4, s[3], 9)) }
+    amon.sim.test_world(amon.sim.test_flat, 0.0, move list)
+}
+
+/// Hace el recorrido; devuelve en qué tramo se trabó, o `path.len()` si llegó.
+priv fn mg_go(mut w: amon.sim.TestWorld, mut p: amon.sim.PlayerState, path: Vec<(f64, f64, u8)>) -> u64 {
+    let k = amon.sim.Scratch {}
+    for n in 0..path.len() {
+        let (x, z, how) = path[n]
+        let steps: u64 = 0
+        // Sin carrera, frena antes de saltar: el envión de costado lo sacaría del cajón.
+        if how == S && (n == 0 || path[n - 1].2 != R) { amon.sim.test_walk(mut w, mut k, mut p, 0, 0.0, 10) }
+        while (x - p.x).hypot(z - p.z) > 0.2 {
+            if steps > 700 { return n }
+            // El que salta corre, y al llegar encima afloja: cae donde quería. Si no llegó, prueba otra vez.
+            let far = (x - p.x).hypot(z - p.z)
+            let keys = amon.protocol.Button.FORWARD
+            if how == R || (how == S && far > 1.8) { keys |= amon.protocol.Button.RUN }
+            if how == S && far < 0.7 && p.vx.hypot(p.vz) > 1.5 { keys = 0 }
+            if how == S && steps % 60 == 0 { keys |= amon.protocol.Button.JUMP }
+            amon.sim.test_walk(mut w, mut k, mut p, keys, (p.x - x).atan2(p.z - z), 1)
+            steps += 1
+        }
+        // Que termine de caer antes del próximo tramo.
+        if how == S { amon.sim.test_walk(mut w, mut k, mut p, 0, 0.0, 12) }
+    }
+    path.len()
+}
+
+/// Desde `from` llega a la caja `spot`: parado en su mismo piso, a menos de dos metros y medio. Devuelve qué falló, o nada.
+priv fn mg_reach(kind: u8, spot: u64, from: (f64, f64), path: Vec<(f64, f64, u8)>) -> str {
+    let w = mg_world(kind)
+    let k = amon.sim.Scratch {}
+    let p = amon.sim.test_standing(mut w, mut k, from.0, from.1)
+    let end = mg_go(mut w, mut p, path)
+    let spots: Vec<[f64; 5]> = []
+    spots_of(kind, mut spots)
+    let s = spots[spot]
+    if end == path.len() && (p.y - s[1]).abs() < 0.35 && (s[0] - p.x).hypot(s[2] - p.z) < 2.5 { return "" }
+    "caja ${spot}: tramo ${end} de ${path.len()}, quedó en ${p.x} ${p.y} ${p.z}; la caja está en ${s[0]} ${s[1]} ${s[2]}"
+}
+
+/// Cada caja: apoyada, sin nada adentro ni encima, y con las calidades que tienen que ser.
+priv fn mg_spots(kind: u8, radius: f64, grades: [u64; 3]) -> str {
+    let rows: Vec<[f64; 7]> = []
+    boxes_of(kind, mut rows)
+    let spots: Vec<[f64; 5]> = []
+    spots_of(kind, mut spots)
+    let count: [u64; 3] = [0, 0, 0]
+    for b in rows { if b[0].hypot(b[2]) > radius { return "choque afuera del radio: ${b[0]} ${b[1]} ${b[2]}" } }
+    for n in 0..spots.len() {
+        let s = spots[n]
+        count[s[4].to_u64()] += 1
+        let (sin, cos) = s[3].sin_cos()
+        for u in [-0.53f64, 0.0, 0.53] {
+            for v in [-0.38f64, 0.0, 0.38] {
+                let (x, z) = (s[0] + u * cos + v * sin, s[2] + v * cos - u * sin)
+                let held = s[1] < 0.02
+                for b in rows {
+                    let (dx, dz) = (x - b[0], z - b[2])
+                    let (bs, bc) = b[6].sin_cos()
+                    if (dx * bc - dz * bs).abs() > b[3] || (dx * bs + dz * bc).abs() > b[5] { continue }
+                    if (b[1] + b[4] - s[1]).abs() < 0.03 { held = true }
+                    if b[1] + b[4] > s[1] + 0.03 && b[1] - b[4] < s[1] + 0.95 { return "caja ${n}: la pisa algo en ${b[0]} ${b[1]} ${b[2]}" }
+                }
+                if !held { return "caja ${n}: en el aire" }
+            }
+        }
+    }
+    if count == grades { "" } else { "calidades: ${count[0]} ${count[1]} ${count[2]}" }
+}
+
+const TREN: u8 = amon.worldgen.SiteKind.RAIL_STATION
+
+test "estación: las cajas están apoyadas, libres y con su calidad" { assert mg_spots(TREN, 42.0, [4, 3, 2]) == "" }
+
+test "estación: a las cajas de chatarra se llega caminando" {
+    assert mg_reach(TREN, 0, (2.7, -14.0), [(2.7, -8.0, C), (3.9, -6.0, C), (3.9, -0.45, C), (6.4, -0.45, C), (9.4, -2.6, C), (9.4, -4.0, C)]) == ""
+    assert mg_reach(TREN, 1, (2.7, -14.0), [(2.7, -8.0, C), (3.9, -6.0, C), (3.9, -0.45, C), (6.4, -0.45, C), (8.6, -0.9, C), (10.15, 1.3, C), (10.15, 3.6, C), (8.2, 4.2, C), (7.4, 4.4, C)]) == ""
+    assert mg_reach(TREN, 2, (5.0, 24.0), [(4.2, 29.0, C), (0.3, 29.0, C), (0.4, 30.2, C)]) == ""
+    // El coche del medio, desde el costado.
+    assert mg_reach(TREN, 5, (-3.0, 0.1), [(-4.2, 0.13, C), (-5.95, 0.13, C), (-5.95, 5.4, C)]) == ""
+}
+
+test "estación: la garita, por el puente al que le falta un tramo" {
+    assert mg_reach(TREN, 3, (6.75, -24.0), [(6.75, -32.4, C), (-0.1, -32.4, R), (-4.0, -32.4, S), (-10.0, -32.4, C), (-12.6, -32.4, C), (-13.6, -31.9, C)]) == ""
+}
+
+test "estación: al tanque de agua se sube por su escalera" {
+    assert mg_reach(TREN, 4, (-10.72, -8.0), [(-10.72, -17.2, C), (-11.95, -17.6, C), (-11.95, -13.0, C), (-15.4, -12.95, C)]) == ""
+}
+
+test "estación: por el coche trepado al techo, de techo en techo al blindado, y se vuelve a salir" {
+    let climb: Vec<(f64, f64, u8)> = [(-6.0, -28.0, C), (-6.0, -16.5, C), (-6.0, -14.0, C), (-5.5, -11.0, C), (-5.5, 11.5, C), (-5.4, 13.2, R), (-5.2, 17.0, S), (-4.9, 18.0, C), (-5.0, 20.6, C)]
+    // Baja por la escotilla y pasa al fondo.
+    let down: Vec<(f64, f64, u8)> = [(-6.1, 21.9, C), (-6.0, 19.3, C), (-6.0, 17.9, C)]
+    let all = climb.clone()
+    for one in down { all.push(one) }
+    assert mg_reach(TREN, 6, (-6.0, -33.6), all) == ""
+    let w = mg_world(TREN)
+    let k = amon.sim.Scratch {}
+    let p = amon.sim.test_standing_at(mut w, mut k, -6.0, 1.3, 19.0)
+    let end = mg_go(mut w, mut p, [(-5.9, 21.6, C), (-5.9, 23.1, C), (-5.9, 23.8, S), (-5.9, 25.0, S)])
+    assert end == 4 && p.y > 3.7
+}
+
+test "estación: el altillo del depósito se cruza por la viga, y al de cargas se trepa por la estiba" {
+    assert mg_reach(TREN, 7, (-23.0, -9.0), [(-23.0, -3.6, C), (-29.18, -2.2, C), (-29.18, 0.3, C), (-29.18, 3.6, C), (-28.2, 5.0, C), (-28.2, 12.2, C), (-18.0, 12.2, C), (-17.9, 13.4, C)]) == ""
+    assert mg_reach(TREN, 8, (17.0, 3.3), [(23.0, 3.3, C), (24.9, 3.6, S), (26.3, 3.6, S), (27.6, 3.6, C), (27.9, 5.3, S), (28.3, 7.2, S), (28.4, 11.4, C)]) == ""
+}
+
+const CARNE: u8 = amon.worldgen.SiteKind.MEAT_PLANT
+
+/// Del marco girado del frigorífico (el de `meat_plant.py`: x a la derecha, z hacia quien llega) al del sitio.
+priv fn mg_turned(x: f64, z: f64) -> (f64, f64) {
+    let (sin, cos) = (TAU * 0.5 - 40.0 * TAU / 360.0).sin_cos()
+    (x * cos + z * sin, z * cos - x * sin)
+}
+priv fn mg_inside(spot: u64, from: (f64, f64), path: Vec<(f64, f64, u8)>) -> str {
+    let out: Vec<(f64, f64, u8)> = []
+    for (x, z, how) in path {
+        let (a, b) = mg_turned(x, z)
+        out.push((a, b, how))
+    }
+    mg_reach(CARNE, spot, mg_turned(from.0, from.1), out)
+}
+priv fn mg_join(a: Vec<(f64, f64, u8)>, b: Vec<(f64, f64, u8)>) -> Vec<(f64, f64, u8)> {
+    let out = a.clone()
+    for one in b { out.push(one) }
+    out
+}
+
+test "frigorífico: las cajas están apoyadas, libres y con su calidad" { assert mg_spots(CARNE, 55.0, [5, 3, 2]) == "" }
+
+test "frigorífico: a la nave, la oficina, los corrales y el camión se llega caminando" {
+    assert mg_inside(0, (1.9, 13.6), [(1.9, 4.0, C), (-0.4, -6.0, C), (-0.7, -8.8, C)]) == ""
+    assert mg_inside(1, (1.9, 13.6), [(1.9, 4.0, C), (3.6, 1.0, C), (4.8, 0.2, C), (7.9, -2.2, C), (7.9, -4.5, C), (7.9, -12.2, C), (2.4, -13.4, C), (2.4, -16.8, C)]) == ""
+    assert mg_inside(8, (-35.0, 9.5), [(-35.0, -12.6, C), (-35.6, -13.2, C)]) == ""
+    assert mg_inside(9, (-7.5, 10.5), [(-7.5, 18.6, C), (-12.5, 18.6, C), (-15.65, 18.3, C), (-16.4, 18.9, C), (-17.7, 19.1, C)]) == ""
+}
+
+test "frigorífico: la sala de máquinas, el túnel y las calderas" {
+    assert mg_inside(4, (13.2, 3.6), [(13.4, 0.2, C), (14.0, -1.6, C), (15.4, -4.0, C), (15.4, -9.0, C), (13.7, -11.9, C)]) == ""
+    assert mg_inside(6, (13.2, 3.6), [(13.4, 0.2, C), (14.0, -1.6, C), (15.4, -4.0, C), (15.6, -9.0, C), (15.6, -12.0, C), (16.0, -13.6, C), (16.0, -18.8, C), (19.9, -19.2, C), (20.3, -20.9, C)]) == ""
+}
+
+test "frigorífico: por la escalera de incendio al techo, y por los tablones a la viga de la grúa" {
+    assert mg_inside(3, (-4.42, -21.5), [(-4.42, -9.8, C), (-3.0, -9.8, C), (-3.0, 6.2, C), (-3.0, 7.05, C), (3.2, 7.05, C), (3.9, 8.2, C), (3.9, 14.0, C), (4.6, 14.2, C)]) == ""
+}
+
+test "frigorífico: por la pasarela rota al nido, del nido al techo, y a las dos cintas" {
+    let up: Vec<(f64, f64, u8)> = [(1.9, 4.0, C), (3.6, 1.0, C), (4.8, 0.2, C), (7.9, -2.2, C), (7.9, -4.5, C), (7.9, -12.2, C), (-2.1, -12.2, C), (-2.1, -9.0, R), (-2.1, -6.0, S)]
+    let bunk = mg_join(up, [(-2.4, -5.2, C), (-2.4, -4.2, C), (1.9, -4.2, C), (2.7, -3.2, C)])
+    assert mg_inside(2, (1.9, 13.6), bunk) == ""
+    // Sale por la claraboya y termina en el techo.
+    let w = mg_world(CARNE)
+    let k = amon.sim.Scratch {}
+    let (x, z) = mg_turned(3.0, -2.6)
+    let p = amon.sim.test_standing_at(mut w, mut k, x, 9.5, z)
+    let out: Vec<(f64, f64, u8)> = []
+    for (a, b) in [(2.9f64, -1.8f64), (0.5, -1.8), (-1.5, -2.2), (-3.0, -4.0)] { let (u, v) = mg_turned(a, b); out.push((u, v, C)) }
+    assert mg_go(mut w, mut p, out) == 4
+    assert p.y > 9.7
+    let belts = mg_join(up, [(0.4, -5.1, C), (0.4, -3.1, C), (-2.1, -2.2, C), (-2.1, 3.2, C)])
+    assert mg_inside(7, (1.9, 13.6), mg_join(belts, [(-3.6, 3.12, C), (-13.0, 1.24, C), (-14.3, 1.6, C)])) == ""
+    // La otra cinta da al techo de la sala de máquinas.
+    let end: Vec<(f64, f64, u8)> = []
+    for (a, b, how) in mg_join(belts, [(-2.1, 5.1, C), (7.8, 5.1, C), (7.9, 1.9, C), (13.7, 1.9, C), (13.7, -0.9, C)]) { let (u, v) = mg_turned(a, b); end.push((u, v, how)) }
+    let start = mg_turned(1.9, 13.6)
+    let q = amon.sim.test_standing(mut w, mut k, start.0, start.1)
+    assert mg_go(mut w, mut q, end) == end.len()
+    assert (q.y - 4.5).abs() < 0.2
+}
+
+test "frigorífico: al tanque se sube por la escalera caracol" {
+    let path: Vec<(f64, f64, u8)> = [(23.3, -7.3, C), (21.5, -7.3, C), (21.5, -11.0, C), (20.5, -12.2, C), (16.4, -11.8, C), (16.3, -8.0, C), (17.2, -7.4, C)]
+    for i in 0..17 {
+        let a = (236.0 + 15.6 * (i.to_f64() + 0.5)) * TAU / 360.0
+        path.push((18.9 + a.cos() * 2.45, -4.3 + a.sin() * 2.45, C))
+    }
+    path.push((18.5, -3.9, C))
+    assert mg_inside(5, (23.3, -13.0), path) == ""
+}

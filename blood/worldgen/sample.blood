@@ -13,9 +13,9 @@ priv const ROAD_BANK: f64 = 13.0
 /// Cuánto sube la cornisa de un acantilado pleno.
 priv const CLIFF_RISE: f64 = 21.0
 
-/// Radio hasta el que un sitio deforma el terreno.
+/// Radio hasta el que un sitio deforma el terreno. Los parajes son los de menos de 20 m: apenas tocan lo de alrededor.
 @inline
-priv fn site_outer_radius(radius: f64) -> f64 { radius * 1.8 + 30.0 }
+priv fn site_outer_radius(radius: f64) -> f64 { if radius < 20.0 { radius * 1.25 + 9.0 } else { radius * 1.5 + 24.0 } }
 
 priv fn sample_grid(grid: [f32], n: u64, x: f64, z: f64) -> f64 {
     let last = (n - 1).to_f64()
@@ -88,6 +88,15 @@ priv fn spline_value(grid: [f32], s: Spline) -> f64 {
 
 /// Altura natural: sin ríos, caminos ni sitios.
 priv fn natural_height(g: Globals, x: f64, z: f64) -> f64 {
+    let r = natural_parts(g, x, z)
+    r.plain + r.lay
+}
+
+/// La altura natural en dos partes: el relieve grueso, y lo que le suman lomas, escalones y cañadas.
+@derive(Copy)
+priv struct Relief { plain: f64, lay: f64 }
+
+priv fn natural_parts(g: Globals, x: f64, z: f64) -> Relief {
     let n = g.n.to_u64()
     let s = spline_at(n, x, z)
     let base = spline_value(g.height, s)
@@ -103,11 +112,12 @@ priv fn natural_height(g: Globals, x: f64, z: f64) -> f64 {
         }
     }
     let h = base + detail
+    let lay = lay_height(g, s, x, z, base)
     let cliff = spline_value(g.cliff, s)
-    if cliff <= 0.0 || base < -3.0 { return h }
+    if cliff <= 0.0 || base < -3.0 { return Relief { plain: h, lay } }
     // La cornisa sube de golpe a pocos metros del agua, con el borde mordido por el ruido.
     let d = spline_value(g.coast, s) + noise(p, x * 0.037, z * 0.037, 63.0) * 7.0
-    h + CLIFF_RISE * cliff * smoothstep(7.0, 24.0, d)
+    Relief { plain: h + CLIFF_RISE * cliff * smoothstep(7.0, 24.0, d), lay }
 }
 
 /// Lo que hay en un punto.
@@ -141,7 +151,7 @@ priv fn sample_features(g: Globals, x: f64, z: f64) -> Feature {
     let b = bucket_of((g.n - 1).to_f64() * CELL, x, z)
     sample_rivers(mut f, g.rivers, g.river_index, b, x, z)
     sample_roads(mut f, g.roads, g.road_index, b, x, z)
-    sample_sites(mut f, g.sites, g.site_index, b, x, z)
+    sample_sites(mut f, g, b, x, z)
     f
 }
 
@@ -204,17 +214,25 @@ priv fn sample_roads(mut f: Feature, seg: [f32], index: BucketIndex, b: u64, x: 
     if sum > 0.0 { f.road_height /= sum }
 }
 
-priv fn sample_sites(mut f: Feature, sites: [f32], index: BucketIndex, b: u64, x: f64, z: f64) {
+priv fn sample_sites(mut f: Feature, g: Globals, b: u64, x: f64, z: f64) {
+    let sites: [f32] = g.sites
+    let index: view BucketIndex = g.site_index
     let sum: f64 = 0.0
     for k in index.start[b]..index.start[b + 1] {
         let o = index.items[k].to_u64() * 5
+        let kind = sites[o + 4].to_u8()
+        // Las cuevas no cambian el suelo: la ladera queda como estaba.
+        if is_cave(kind) { continue }
         let dx = x - sites[o].to_f64()
         let dz = z - sites[o + 2].to_f64()
         let r = sites[o + 3].to_f64()
         let edge = (dx * dx + dz * dz).sqrt() - r
         if edge < f.site_edge { f.site_edge = edge }
-        if edge < f.yard_edge && has_building(sites[o + 4].to_u8()) { f.yard_edge = edge }
+        // En un paraje está pisado solo el medio.
+        let yard = if is_landmark(kind) { edge + r * 0.4 } else { edge }
+        if yard < f.yard_edge && has_building(kind) { f.yard_edge = yard }
         let w = 1.0 - smoothstep(2.0, site_outer_radius(r) - r, edge)
+        if w > 0.0 && is_coastal(kind) { w *= smoothstep(-2.0, 6.0, sample_grid(g.coast, g.n.to_u64(), x, z)) }
         if w <= 0.0 { continue }
         if w > f.site_weight { f.site_weight = w }
         let k2 = w * w * w
@@ -323,15 +341,14 @@ priv fn segment_index(size: u32, seg: [f32], bank: f64) -> BucketIndex {
     build_index(size, rects)
 }
 
-/// Los sitios que cambian el suelo. Las cuevas, que van al final, no entran: la ladera queda como estaba.
+/// Los sitios, con lo que alcanzan a cambiar del suelo. Las cuevas van solo para no correr los números.
 priv fn site_index(size: u32, sites: [f32]) -> BucketIndex {
     let rects: Vec<Rect> = Vec.with_capacity(sites.len() / 5)
     for i in 0..sites.len() / 5 {
         let o = i * 5
-        if is_cave(sites[o + 4].to_u8()) { break }
         let x = sites[o].to_f64()
         let z = sites[o + 2].to_f64()
-        let reach = site_outer_radius(sites[o + 3].to_f64()) + 1.0
+        let reach = if is_cave(sites[o + 4].to_u8()) { 0.0 } else { site_outer_radius(sites[o + 3].to_f64()) + 1.0 }
         rects.push(Rect { x0: x - reach, z0: z - reach, x1: x + reach, z1: z + reach })
     }
     build_index(size, rects)

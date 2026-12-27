@@ -1,7 +1,7 @@
 /** Elige dónde se juega la prueba: un pino con un claro plano al lado, un arbusto cerca y el mar más próximo a un punto. */
 import { SECTOR_SIZE } from '@amon/shared/config'
 import { PROP_SHAPES } from '@amon/shared/sim'
-import { PropKind, findSpawn, generateSector, heightAt, waterLevelAt } from '../../mundo.ts'
+import { PropKind, findSpawn, generateSector, heightAt, sitesOf, waterLevelAt } from '../../mundo.ts'
 import type { World } from '../../mundo.ts'
 
 /** Parado en `x`, `z` con el pino en `tx`, `tz` a la espalda; el claro queda hacia `away`. */
@@ -22,9 +22,10 @@ function* sectorsNear(world: World, x: number, z: number, reach: number) {
 export function findPlace(world: World): Place {
   const h = (x: number, z: number): number => heightAt(world, x, z)
   const spawn = findSpawn(world, 0)
+  const sites = sitesOf(world)
   let best: Place | null = null
   let bestScore = Infinity
-  for (const props of sectorsNear(world, spawn.x, spawn.z, 5)) {
+  for (const props of sectorsNear(world, spawn.x, spawn.z, 8)) {
     for (let i = 0; i < props.count; i++) {
       if (!TREES.includes(props.kind[i]!)) continue
       const tx = props.x[i]!
@@ -43,14 +44,19 @@ export function findPlace(world: World): Place {
             high = Math.max(high, y)
           }
         }
+        // El piso de un sitio es el más llano de todos, y está lleno de cosas.
+        if (sites.some((s) => Math.hypot(s.x - x, s.z - z) < s.radius + 20)) continue
         if (low < 3 || waterLevelAt(world, x, z) !== null) continue
         let near = 0
         for (let j = 0; j < props.count; j++) {
-          if (j === i || !PROP_SHAPES[props.kind[j] as PropKind]) continue
+          // Lo que solo existe en el mundo de Blood (peñascos, autos, postes) no está en la tabla y mide hasta 4 m.
+          const later = props.kind[j]! > PropKind.Bush
+          if (j === i || (!later && !PROP_SHAPES[props.kind[j] as PropKind])) continue
           const dx = props.x[j]! - x
           const dz = props.z[j]! - z
           const along = dx * away.x + dz * away.z
-          if (along > -1 && along < 13 && Math.abs(dx * away.z - dz * away.x) < 5) near++
+          const wide = later ? 3 : 0
+          if (along > -1 - wide && along < 13 + wide && Math.abs(dx * away.z - dz * away.x) < 5 + wide) near++
         }
         const score = high - low + near * 2
         if (score < bestScore) {

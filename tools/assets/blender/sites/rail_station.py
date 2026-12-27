@@ -18,6 +18,7 @@ from mathutils import Matrix, Vector, noise
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common_site import FIXTURES_ARE, ROOMS_ARE  # noqa: E402
 from parts_secure import (BLUE, GREEN, MILITARY, PICKUP, SCRAP, STEEL_DARK, SWITCH, door_fixtures, frame_parts)  # noqa: E402
+import parts_rail_yard  # noqa: E402
 from parts_rail_station import (PITCH, RAIL_TOP, Builder, locomotive, pebble, rail, rot, shade, sleeper, subtract, wagon)  # noqa: E402
 
 SOURCES, OUT, BLOOD = sys.argv[sys.argv.index("--") + 1:][:3]
@@ -1158,18 +1159,18 @@ def colliders():
     solid(-1.32, 1.32, y - 1.14, y + 0.9, zr + 1.28, zr + 3.5)
     for f in (1, -1):
         solid(-1.2, 1.2, y + f * 4.6, y + f * 5.0, zr + 0.75, zr + 1.3)
-    # vagones: dos cerrados y uno abierto que se puede pisar
-    for y in WAGONS:
-        solid(-1.38, 1.38, y - 3.6, y + 3.6, zr + 0.25, zr + 3.55)
-    x, y, fl = SIDING, WAGON_OPEN, zr + 1.16
-    solid(x - 1.27, x + 1.27, y - 3.6, y + 3.6, fl - 0.35, fl)
-    solid(x - 1.0, x + 1.0, y - 3.0, y + 3.0, 0, fl - 0.35)
-    solid(x - 1.4, x + 1.4, y - 3.68, y + 3.68, fl + 2.25, fl + 2.5)
-    for f in (-1, 1):
-        solid(x - 1.3, x + 1.3, y + f * 3.52, y + f * 3.64, fl, fl + 2.25)
-    solid(x + 1.2, x + 1.36, y - 3.6, y + 3.6, fl, fl + 2.25)
-    solid(x - 1.32, x - 1.2, y - 3.6, y - 0.86, fl, fl + 2.25)
-    solid(x - 1.42, x - 1.2, y + 0.86, y + 3.6, fl, fl + 2.25)
+    # vagones: uno cerrado y dos abiertos que se pueden pisar, cada uno con la puerta de su lado (`s`)
+    solid(-1.38, 1.38, WAGONS[0] - 3.6, WAGONS[0] + 3.6, zr + 0.25, zr + 3.55)
+    fl = zr + 1.16
+    for x, y, s in ((SIDING, WAGON_OPEN, -1), (0, WAGONS[1], 1)):
+        solid(x - 1.27, x + 1.27, y - 3.6, y + 3.6, fl - 0.35, fl)
+        solid(x - 1.0, x + 1.0, y - 3.0, y + 3.0, 0, fl - 0.35)
+        solid(x - 1.4, x + 1.4, y - 3.68, y + 3.68, fl + 2.25, fl + 2.5)
+        for f in (-1, 1):
+            solid(x - 1.3, x + 1.3, y + f * 3.52, y + f * 3.64, fl, fl + 2.25)
+        solid(*sorted((x - s * 1.2, x - s * 1.36)), y - 3.6, y + 3.6, fl, fl + 2.25)
+        solid(*sorted((x + s * 1.2, x + s * 1.32)), y - 3.6, y - 0.86, fl, fl + 2.25)
+        solid(*sorted((x + s * 1.2, x + s * 1.42)), y + 0.86, y + 3.6, fl, fl + 2.25)
     for name, px, py, pz, a, tx, _, s in PLACED:
         if name in BLOCKING:
             r, h = BLOCKING[name]
@@ -1368,8 +1369,8 @@ def write_blood():
         f"pub const RAIL_STATION_BOXES: [[f64; 7]; {len(BOXES)}] = [", *map(row, BOXES), "]", "",
         "/// Lugar x, y, z; alcance en metros; color 0xRRGGBB.",
         f"pub const RAIL_STATION_LAMPS: [[f64; 5]; {len(LAMPS)}] = [", *map(row, LAMPS), "]", "",
-        "/// Lugar x, y, z del piso y giro, para cajas de botín.",
-        f"pub const RAIL_STATION_SPOTS: [[f64; 4]; {len(SPOTS)}] = [", *map(row, SPOTS), "]", "",
+        "/// Lugar x, y, z del piso, giro y calidad de cada caja de botín: 0 chatarra, 1 buena, 2 militar.",
+        f"pub const RAIL_STATION_SPOTS: [[f64; 5]; {len(SPOTS)}] = [", *map(row, SPOTS), "]", "",
         "/// " + FIXTURES_ARE,
         f"pub const RAIL_STATION_FIXTURES: [[f64; 7]; {len(FIXTURES)}] = [", *map(row, FIXTURES), "]", "",
         "/// " + ROOMS_ARE,
@@ -1390,8 +1391,13 @@ def main():
     BOXES[:] = solids
     colliders()
     LAMPS.extend([(LX, LZ + 0.12, -LY, 11.0, float(0xFFB060)), (XR, LZ + 0.12, -1.2, 6.0, float(0xFFA850))])
-    SPOTS.extend([(x, z, -y, a) for x, y, z, a in (
-        (10.55, 5.4, FLOOR, 0.0), (6.1, -4.9, FLOOR, 1.57), (9.3, -5.4, FLOOR, 0.0), (4.7, -8.9, FLOOR, 1.57), (SIDING + 0.6, WAGON_OPEN - 1.2, RAIL_TOP + 1.16, 1.57), (SIDING + 0.5, WAGON_OPEN + 1.6, RAIL_TOP + 1.16, 0.3), (13.9, -3.2, 0.0, 0.8))])
+    # Las de la estación misma son de chatarra; las buenas y las militares están en la playa (`parts_rail_yard.py`).
+    SPOTS.extend([(x, z, -y, a, grade) for x, y, z, a, grade in (
+        (10.55, 5.4, FLOOR, 0.0, 0), (6.1, -4.9, FLOOR, 1.57, 0), (-0.55, WAGONS[1] - 2.2, RAIL_TOP + 1.16, 1.57, 0))])
+    yard = parts_rail_yard.build()
+    BOXES.extend(tuple(b) for b in yard.boxes)
+    LAMPS.extend(tuple(float(v) for v in lamp) for lamp in yard.lamps)
+    SPOTS.extend(tuple(p) for p in yard.spots)
     secured()
     check_walk()
     write_blood()
@@ -1434,6 +1440,9 @@ def main():
     img.filepath_raw = os.path.join(OUT, LEAF + ".color.png")
     img.file_format = "PNG"
     img.save()
+    # La playa trae su propia sombra por vértice; va después de hornear para no mezclar las dos.
+    yard.bake(rays=20, far=7.0, dark=0.5)
+    yard.objects()
     bpy.ops.object.select_all(action="SELECT")
     bpy.ops.export_scene.gltf(filepath=os.path.join(OUT, "rail_station.glb"), export_format="GLB", export_image_format="NONE", export_yup=True,
                               export_apply=True, export_vertex_color="ACTIVE", export_animations=False, export_tangents=False, export_normals=True, export_materials="EXPORT")

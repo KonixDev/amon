@@ -7,12 +7,14 @@ Se arma en un marco girado: x a la derecha y z hacia quien llega, con la nave de
 import math
 import os
 import sys
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bpy
 from mathutils import Vector, noise
 from mathutils.bvhtree import BVHTree
 from common_site import BOTH, FAR, NEAR, UV, Site
+import parts_meat_plant as more
 from parts_secure import BLUE, FUSE_BOX, FUSE_SEC, MILITARY, PICKUP, RED, SWITCH, conduit, doorway, plate, table
 
 OUT, DATA = sys.argv[sys.argv.index("--") + 1:][:2]
@@ -114,6 +116,14 @@ def wall(a, b, y0, y1, windows=(), doors=(), thick=0.4, inner="plaster_damp", gr
             s.window((p.x, p.z), (q.x, q.z), lo, hi, *grid, broken, IRON)
     s.plane(a + UP * y1 - n * thick / 2, d * L, n * thick, BRICK, (0.8, 0.8, 0.8), BOTH, 2.0, UP)
     s.wall_boxes(a, d, L, y0, y1, doors, thick)
+
+
+def rewall(seed, a, b, y0, y1, old, new, **kw):
+    """La pared `new` (ventanas, puertas) en el lugar de `old`: gasta el azar de la vieja, y así lo que sigue no se mueve."""
+    with s.discard():
+        wall(a, b, y0, y1, *old, **kw)
+    with s.aside(seed):
+        wall(a, b, y0, y1, *new, **kw)
 
 
 def pilaster(x, z, y0, y1, n, wide=0.62, proud=0.16):
@@ -232,8 +242,9 @@ def pipe(path, r, mat=IRON, tint=None, bend=2.2, flange=True, sides=14):
                         s.tube(a + d * (t + off - 0.022), a + d * (t + off + 0.022), r * 1.3 + 0.02, sides=sides, mat=IRON, tint=(0.7, 0.6, 0.55), lods=NEAR)
 
 
-def conveyor(p0, p1, wide=1.5, high=1.75, legs=()):
-    """Cinta cubierta: tunel de chapas sobre dos vigas reticuladas, con techito, ventanucos y paneles caidos."""
+def conveyor(p0, p1, wide=1.5, high=2.35, legs=(), gate=()):
+    """Cinta cubierta: tunel de chapas sobre dos vigas reticuladas, con techito, ventanucos y paneles caidos. Se camina por adentro.
+    `gate` = (lado, tramos) sin chapa: por ahi se sale."""
     p0, p1 = Vector(p0), Vector(p1)
     D = p1 - p0
     k = round(D.length / 0.84)
@@ -252,6 +263,12 @@ def conveyor(p0, p1, wide=1.5, high=1.75, legs=()):
             if R.random() < 0.05:
                 continue
             o, u = (a, e * 1.03) if side > 0 else (a + e, -e * 1.03)
+            if gate and gate[0] == side and i in gate[1]:
+                with s.discard():
+                    s.sheet(o, u, UP, s.pick_sheet(0.5), curl=0.1 if R.random() < 0.12 else 0)
+                    if win:
+                        s.sheet(o, u, UP, s.pick_sheet(0.5))
+                continue
             s.sheet(o + n * side * 0.06, u, UP * (high * (0.5 if win else 1.0)), s.pick_sheet(0.5), curl=0.1 if R.random() < 0.12 else 0)
             if win:
                 s.sheet(o + n * side * 0.06 + UP * high * 0.84, u, UP * high * 0.16, s.pick_sheet(0.5))
@@ -262,7 +279,16 @@ def conveyor(p0, p1, wide=1.5, high=1.75, legs=()):
                 s.sheet(*((o, u, v) if side < 0 else (o + u, -u, v)), s.pick_sheet(0.65), curl=0.12 if R.random() < 0.15 else 0)
     s.poly([p0 + n * wide / 2, p1 + n * wide / 2, p1 - n * wide / 2, p0 - n * wide / 2], -UP, [(0, 0), (0, D.length * UV), (wide * UV, D.length * UV), (wide * UV, 0)], "timber_dark", (0.5, 0.5, 0.5))
     s.poly([p0 + n * wide / 2 + UP * 0.05, p1 + n * wide / 2 + UP * 0.05, p1 - n * wide / 2 + UP * 0.05, p0 - n * wide / 2 + UP * 0.05], UP, [(0, 0), (0, D.length * UV), (wide * UV, D.length * UV), (wide * UV, 0)], "planks_weathered", (0.5, 0.5, 0.5))
-    s.beam(p0 + UP * 0.45, p1 + UP * 0.45, 0.8, 0.05, "timber_dark", (0.3, 0.3, 0.3))
+    s.beam(p0 + UP * 0.1, p1 + UP * 0.1, 0.8, 0.05, "timber_dark", (0.3, 0.3, 0.3))
+    yaw = math.atan2(n.x, n.z)
+    for i in range(k):
+        c = p0 + e * (i + 0.5)
+        flat = math.hypot(e.x, e.z)
+        s.solid(c - UP * 0.1, (flat + 0.02, 0.4, wide + 0.1), yaw)
+        s.solid(c + UP * (high + 0.3), (flat + 0.02, 0.36, wide + 0.3), yaw)
+        for side in (-1, 1):
+            if not (gate and gate[0] == side and i in gate[1]):
+                s.solid(c + n * side * (wide / 2 + 0.05) + UP * (high / 2 + 0.05), (flat + 0.02, high + 0.4, 0.1), yaw)
     for t in legs:
         c = p0 + D * t
         for side in (-1, 1):
@@ -333,10 +359,13 @@ bays = [Z1 - 2.6 - i * 5.2 for i in range(5)]
 low = lambda c, start: (abs(c - start) - 1.05, 1.5, abs(c - start) + 1.05, 4.0)
 high = lambda c, start: (abs(c - start) - 1.15, 5.5, abs(c - start) + 1.15, 8.5)
 wall((X0, Z1), (X1, Z1), 0, EAVE, [(1.0, 5.6, 3.3, 8.5), (4.85, 5.6, 7.15, 8.5), (8.7, 5.6, 11.0, 8.5)], [(3.2, 0, 6.2, 3.5)])
-wall((X1, Z1), (X1, Z0), 0, EAVE, [low(c, Z1) for c in bays[1:]] + [high(c, Z1) for c in bays])
+# Donde entran las cintas hay un paso a la altura de la pasarela de adentro.
+rewall(71, (X1, Z1), (X1, Z0), 0, EAVE, ([low(c, Z1) for c in bays[1:]] + [high(c, Z1) for c in bays],),
+       ([low(c, Z1) for c in bays[1:]] + [(0.75, 5.5, 2.95, 8.5)] + [high(c, Z1) for c in bays[1:]], [(3.4, 6.55, 4.8, 8.85)]))
 s.chunk("c01")
 wall((X1, Z0), (X0, Z0), 0, EAVE, [(1.6, 5.6, 3.9, 8.5), (8.1, 5.6, 10.4, 8.5)], [(4.8, 0, 7.0, 3.0)])
-wall((X0, Z0), (X0, Z1), 0, EAVE, [low(c, Z0) for c in bays[1:4]] + [high(c, Z0) for c in bays])
+rewall(72, (X0, Z0), (X0, Z1), 0, EAVE, ([low(c, Z0) for c in bays[1:4]] + [high(c, Z0) for c in bays],),
+       ([low(c, Z0) for c in bays[1:4]] + [high(c, Z0) for c in bays[1:]], [(22.5, 6.15, 23.9, 8.45)]))
 for i in range(6):
     z = Z1 - 0.32 - i * (Z1 - Z0 - 0.64) / 5
     pilaster(X1 + 0.2, z, 0, EAVE - 0.05, (1, 0))
@@ -367,14 +396,28 @@ s.sheet_roof((LX0 + 0.1, LLOW, Z1 + 0.6), (0, 0, Z0 - Z1 - 1.2), (X0 - LX0 - 0.8
 s.chunk("c03")
 MID = (LX0 + LX1) / 2
 for e in (-1, 1):
-    s.sheet_roof((MID, RIDGE, Z1 + 0.9), (0, 0, Z0 - Z1 - 1.8), (e * (LX1 - MID + 0.5), LHIGH - 0.15 - RIDGE, 0), missing=0.025, rust=0.45)
+    lantern_roof = lambda skip=(): s.sheet_roof((MID, RIDGE, Z1 + 0.9), (0, 0, Z0 - Z1 - 1.8), (e * (LX1 - MID + 0.5), LHIGH - 0.15 - RIDGE, 0), missing=0.025, rust=0.45, skip=skip)
+    if e > 0:
+        lantern_roof()
+        continue
+    with s.discard():
+        lantern_roof()
+    with s.aside(73):  # la claraboya rota: por ahí se baja a la nave
+        lantern_roof([(i, k) for i in (9, 10, 11, 12) for k in range(2)])
 s.beam((MID, RIDGE + 0.03, Z1 + 0.9), (MID, RIDGE + 0.03, Z0 - 0.9), 0.4, 0.05, IRON)
 glass = [(1.2 + i * 3.1, LLOW + 0.45, 3.3 + i * 3.1, LHIGH - 0.35) for i in range(8)]
 s.sheet_wall((LX1, Z1), (LX1, Z0), LLOW - 0.15, LHIGH, glass, out=-1, rust=0.35, solid=False)
-s.sheet_wall((LX0, Z0), (LX0, Z1), LLOW - 0.15, LHIGH, glass, out=-1, rust=0.35, solid=False)
+with s.discard():
+    s.sheet_wall((LX0, Z0), (LX0, Z1), LLOW - 0.15, LHIGH, glass, out=-1, rust=0.35, solid=False)
+with s.aside(74):
+    s.sheet_wall((LX0, Z0), (LX0, Z1), LLOW - 0.15, LHIGH, [*glass[:5], (*glass[5][:1], LLOW - 0.15, glass[5][2], LHIGH), *glass[6:]], out=-1, rust=0.35, solid=False)
 for h in glass:
     s.window((LX1, Z1 - h[0]), (LX1, Z1 - h[2]), h[1], h[3], 5, 2, 0.6, IRON)
-    s.window((LX0, Z0 + h[0]), (LX0, Z0 + h[2]), h[1], h[3], 5, 2, 0.6, IRON)
+    if h != glass[5]:
+        s.window((LX0, Z0 + h[0]), (LX0, Z0 + h[2]), h[1], h[3], 5, 2, 0.6, IRON)
+        continue
+    with s.discard():
+        s.window((LX0, Z0 + h[0]), (LX0, Z0 + h[2]), h[1], h[3], 5, 2, 0.6, IRON)
 gable = lambda t: RIDGE - 0.1 - abs(t - 0.5) * 2 * (RIDGE - LHIGH)
 for z, e in ((Z1 + 0.05, -1), (Z0 - 0.05, 1)):
     hole = [(1.2, 11.2, 4.0, 13.0)]
@@ -482,7 +525,10 @@ for x in (7.22, 8.58):
     for i in range(0, STEPS, 3):
         y, z = FLOOR + rise * (i + 1), MZ + run * (STEPS - 1 - i)
         s.tube((x, y, z), (x, y + 1.05, z), 0.018, sides=6, mat=IRON, caps=False, lods=NEAR)
-rail([(X0 + 0.3, MEZZ, MZ + 0.02), (7.15, MEZZ, MZ + 0.02)])
+with s.discard():
+    rail([(X0 + 0.3, MEZZ, MZ + 0.02), (7.15, MEZZ, MZ + 0.02)])
+with s.aside(75):  # a la izquierda sigue la pasarela
+    rail([(-1.35, MEZZ, MZ + 0.02), (7.15, MEZZ, MZ + 0.02)])
 # Oficina: tabique de tablas y ventanas.
 for a, b, holes in (((-2.8, -15.0), (4.0, -15.0), [(0.8, MEZZ + 1.0, 2.8, MEZZ + 2.2), (4.6, MEZZ, 5.7, MEZZ + 2.2)]), ((4.0, -15.0), (4.0, -19.8), [(1.4, MEZZ + 1.0, 3.4, MEZZ + 2.2)])):
     d = (Vector((b[0], 0, b[1])) - Vector((a[0], 0, a[1])))
@@ -615,7 +661,7 @@ s.window((cab.x + 0.72, cab.z + 0.86), (cab.x + 0.72, cab.z - 0.86), cab.y - 0.1
 for x, z in ((-0.6, -0.7), (-0.6, 0.7), (0.6, -0.7), (0.6, 0.7)):
     s.beam(cab + Vector((x, 0.85, z)), (cab.x + x * 0.8, GY + 0.36, cab.z + z), 0.07, 0.07, IRON)
 hook = Vector((GX, 5.0, 12.4))
-s.box((GX, GY + 0.72, hook.z), (1.7, 0.25, 1.3), IRON, rusty())
+s.box((GX, GY + 0.72, hook.z), (1.2, 0.25, 1.3), IRON, rusty())
 s.tube((GX - 0.5, GY + 1.05, hook.z), (GX + 0.5, GY + 1.05, hook.z), 0.3, sides=18, mat=IRON)
 for dx, dz in ((-0.16, -0.1), (0.16, -0.1), (-0.16, 0.1), (0.16, 0.1)):
     s.tube((GX + dx, GY + 0.9, hook.z + dz), hook + Vector((dx * 0.8, 0.45, dz * 0.6)), 0.014, sides=5, mat="timber_dark", tint=(0.35, 0.33, 0.32), caps=False)
@@ -702,16 +748,21 @@ s.chunk("c10")
 BX0, BX1, BZ0, BZ1, BH = 11.0, 22.0, -13.0, -1.0, 4.3
 for a, b, holes, doors in (((BX0, BZ1), (BX1, BZ1), [(5.4, 1.5, 6.9, 3.2)], []), ((BX1, BZ1), (BX1, BZ0), [(1.2, 1.4, 2.9, 3.3), (4.6, 1.4, 6.3, 3.3), (8.0, 1.4, 9.7, 3.3)], []),
                            ((BX1, BZ0), (BX0, BZ0), [], []), ((BX0, BZ0), (BX0, BZ1), [], [])):
-    wall(a, b, 0, BH, holes, doors, grid=(4, 4), broken=0.4)
+    passes = {(BX0, BZ1): [(2.0, 0, 4.0, 2.65)], (BX1, BZ0): [(5.2, 0, 6.8, 2.4)]}.get(a, [])
+    rewall(76 + round(a[0] + a[1]), a, b, 0, BH, (holes, doors), (holes, passes), grid=(4, 4), broken=0.4)
     cornice(a, b, BH - 0.1)
-s.solid(((BX0 + BX1) / 2, BH / 2, (BZ0 + BZ1) / 2), (BX1 - BX0, BH + 0.3, BZ1 - BZ0))
+s.solid(((BX0 + BX1) / 2, BH + 0.06, (BZ0 + BZ1) / 2), (BX1 - BX0 + 0.7, 0.32, BZ1 - BZ0 + 0.7))
 s.box(((BX0 + BX1) / 2, BH + 0.1, (BZ0 + BZ1) / 2), (BX1 - BX0, 0.24, BZ1 - BZ0), "concrete_worn", (0.7, 0.7, 0.68), BOTH, step=1.5, skip=("-y",))
 for x in (11.3, 14.8, 18.4, 21.7):
     pilaster(x, BZ1 + 0.2, 0, BH - 0.15, (0, 1), 0.5, 0.12)
 for z in (-1.3, -5.0, -8.6, -12.7):
     pilaster(BX1 + 0.2, z, 0, BH - 0.15, (1, 0), 0.5, 0.12)
 corner(BX1 + 0.34, BZ1 + 0.34, 1, 1, 0.6, BH - 0.4)
-rail([(BX0 + 4, BH + 0.3, BZ1 + 0.1), (BX1 + 0.1, BH + 0.3, BZ1 + 0.1), (BX1 + 0.1, BH + 0.3, BZ0)], solid=False)
+with s.discard():
+    rail([(BX0 + 4, BH + 0.3, BZ1 + 0.1), (BX1 + 0.1, BH + 0.3, BZ1 + 0.1), (BX1 + 0.1, BH + 0.3, BZ0)], solid=False)
+with s.aside(77):  # deja libre la llegada de la escalera
+    rail([(BX0 + 4, BH + 0.22, BZ1 + 0.1), (BX1 + 0.1, BH + 0.22, BZ1 + 0.1), (BX1 + 0.1, BH + 0.22, more.LAND[1])])
+    rail([(BX1 + 0.1, BH + 0.22, more.LAND[0]), (BX1 + 0.1, BH + 0.22, BZ0)])
 s.chunk("c11")
 for x, z, r, h in ((18.9, -4.3, 1.95, 6.0), (14.4, -4.9, 1.85, 5.4), (19.1, -9.6, 1.8, 5.2)):
     y0 = BH + 0.55
@@ -726,11 +777,17 @@ for x, z, r, h in ((18.9, -4.3, 1.95, 6.0), (14.4, -4.9, 1.85, 5.4), (19.1, -9.6
         y = y0 + (i % 6) * h / 6
         s.beam((x + math.cos(a) * (r + 0.015), y, z + math.sin(a) * (r + 0.015)), (x + math.cos(a) * (r + 0.015), y + h / 6, z + math.sin(a) * (r + 0.015)), 0.05, 0.02, IRON, lods=NEAR)
     ring = [Vector((x + math.cos(2 * math.pi * i / 14) * (r + 0.05), y0 + h, z + math.sin(2 * math.pi * i / 14) * (r + 0.05))) for i in range(15)]
-    for p, q in zip(ring, ring[1:]):
+    for k, (p, q) in enumerate(zip(ring, ring[1:])):
         s.tube(p, p + UP * 0.95, 0.022, sides=5, mat=IRON, caps=False, lods=BOTH)
+        if (x, k) in ((18.9, 4), (18.9, 5)):  # por acá entra la escalera caracol
+            with s.discard():
+                s.tube(p, q, 0.026, sides=6, mat=IRON, caps=False)
+                s.tube(p, q, 0.018, sides=5, mat=IRON, caps=False, lods=NEAR)
+            continue
         s.tube(p + UP * 0.95, q + UP * 0.95, 0.026, sides=6, mat=IRON, caps=False)
         s.tube(p + UP * 0.5, q + UP * 0.5, 0.018, sides=5, mat=IRON, caps=False, lods=NEAR)
-ladder(18.9 + 2.15, -4.3, BH + 0.3, BH + 6.6, (1, 0))
+with s.discard():
+    ladder(18.9 + 2.15, -4.3, BH + 0.3, BH + 6.6, (1, 0))
 ladder(14.4, -4.9 + 2.05, BH + 0.3, BH + 6.0, (0, 1))
 pipe([(16.9, BH + 0.3, -3.2), (16.9, BH + 4.4, -3.2), (16.9, BH + 4.4, -6.5), (16.9, BH + 0.4, -6.5)], 0.22)
 pipe([(18.9, BH + 1.3, -2.4), (18.9, BH + 1.3, -0.4), (18.9, 2.6, -0.4), (18.9, 2.6, 0.1), (18.9, 0.0, 0.1)], 0.24)
@@ -780,10 +837,10 @@ s.solid((KX, 7, KZ), (1.9, 14, 1.9))
 
 # --- Cintas cubiertas ------------------------------------------------------------------------------------------------------
 s.chunk("c13")
-conveyor((9.1, 6.6, 1.9), (17.6, 3.0, 1.9), legs=(0.62,))
+conveyor((9.1, 6.6, 1.9), (17.6, 3.0, 1.9), legs=(0.62,), gate=(-1, (5, 6)))
 block((18.3, 1.1, 1.9), (1.7, 2.3, 2.0), "concrete_worn", solid=True)
-s.box((18.3, 2.95, 1.9), (1.9, 1.5, 2.1), "corrugated_rust", None, BOTH, step=0.5)
-conveyor((-3.2, 6.2, 3.2), (-13.2, 3.2, 1.2), legs=(0.35, 0.72))
+s.box((18.55, 3.6, 1.9), (1.9, 2.9, 2.1), "corrugated_rust", None, BOTH, step=0.5, solid=True)
+conveyor((-3.2, 6.2, 3.2), (-13.2, 2.35, 1.2), legs=(0.35, 0.72))
 
 # --- Segundo galpon al fondo: x -22..-12.5, z -11..4 --------------------------------------------------------------------------
 s.chunk("c14")
@@ -793,10 +850,17 @@ peak = lambda t: SR - 0.08 - abs(t - 0.5) * 2 * (SR - SE)
 s.sheet_wall((SX0, SZ1), (SX1, SZ1), 0.6, 0, [(3.0, 0, 6.4, 3.6), (0.8, 3.0, 2.2, 4.6), (7.2, 3.0, 8.6, 4.6)], out=-1, rust=0.4, top=peak)
 s.sheet_wall((SX1, SZ0), (SX0, SZ0), 0.6, 0, [(3.4, 0, 6.0, 3.0)], out=-1, rust=0.5, top=peak)
 side = [(1.2 + i * 3.6, 2.4, 3.6 + i * 3.6, 4.2) for i in range(4)]
-s.sheet_wall((SX1, SZ1), (SX1, SZ0), 0.6, SE, side, out=-1, rust=0.45)
+with s.discard():
+    s.sheet_wall((SX1, SZ1), (SX1, SZ0), 0.6, SE, side, out=-1, rust=0.45)
+with s.aside(78):
+    s.sheet_wall((SX1, SZ1), (SX1, SZ0), 0.6, SE, [(1.75, 2.35, 3.55, 5.1), *side[1:]], out=-1, rust=0.45)
 s.sheet_wall((SX0, SZ0), (SX0, SZ1), 0.6, SE, side, out=-1, rust=0.5, missing=0.04)
 for h in side:
-    s.window((SX1, SZ1 - h[0]), (SX1, SZ1 - h[2]), h[1], h[3], 6, 4, 0.55, IRON)
+    if h == side[0]:
+        with s.discard():
+            s.window((SX1, SZ1 - h[0]), (SX1, SZ1 - h[2]), h[1], h[3], 6, 4, 0.55, IRON)
+    else:
+        s.window((SX1, SZ1 - h[0]), (SX1, SZ1 - h[2]), h[1], h[3], 6, 4, 0.55, IRON)
     s.window((SX0, SZ0 + h[0]), (SX0, SZ0 + h[2]), h[1], h[3], 6, 4, 0.55, IRON)
 for a in (0.8, 7.2):
     s.window((SX0 + a, SZ1), (SX0 + a + 1.4, SZ1), 3.0, 4.6, 4, 4, 0.5, IRON)
@@ -845,7 +909,11 @@ for i in range(6):
     s.box((PX1 + 0.09, PH / 2 + 0.05, PZ0 + 0.7 + i * 1.2), (0.18, PH, 0.26), "timber_dark", None, BOTH)
 for k in range(2):  # escalones
     s.box((-7.5, 0.3 * (k + 1) / 2, PZ0 - 0.2 - 0.36 * (1 - k)), (2.4, 0.3 * (k + 1), 0.4), "concrete_worn", None, BOTH, solid=True)
-rail([(PX0 + 0.1, PH, PZ0 + 0.1), (PX0 + 0.1, PH, PZ1 - 0.1), (-10.2, PH, PZ1 - 0.1)])
+with s.discard():
+    rail([(PX0 + 0.1, PH, PZ0 + 0.1), (PX0 + 0.1, PH, PZ1 - 0.1), (-10.2, PH, PZ1 - 0.1)])
+with s.aside(79):  # contra el medio quedó un camión de culata
+    rail([(PX0 + 0.1, PH, PZ0 + 0.1), (PX0 + 0.1, PH, 17.3)])
+    rail([(PX0 + 0.1, PH, 19.9), (PX0 + 0.1, PH, PZ1 - 0.1), (-10.2, PH, PZ1 - 0.1)])
 rail([(-5.8, PH, PZ1 - 0.1), (PX1 - 0.1, PH, PZ1 - 0.1)])
 rail([(PX0 + 0.1, PH, PZ0 + 0.1), (-9.0, PH, PZ0 + 0.1)])
 # Muelle: tablones sobre vigas de hierro y pilotes cruzados.
@@ -997,8 +1065,9 @@ def weather(rays=12, far=7.0, dark=0.36):
 
 
 # --- Botin y recorrido ----------------------------------------------------------------------------------------------------------
-for at, a in (((-2.0, FLOOR, -9.3), 0.0), ((2.9, MEZZ, -18.9), 0.0), ((6.0, MEZZ, -14.0), 0.4), ((-0.9, 0.14, 10.4), 0.2), ((21.9, 0.04, 15.8), 1.57), ((-18.6, 0.12, -9.6), 0.1), ((-8.0, PH, 27.3), 0.0)):
+for at, a in (((-2.0, FLOOR, -9.3), 0.0), ((2.9, MEZZ, -18.9), 0.0)):
     s.spot(at, a)
+more.build(s, SimpleNamespace(**globals()))
 
 
 def walk(name, path, y=0.0, radius=0.35, high=1.8, step=0.32):

@@ -105,6 +105,41 @@ export function biomeViews(world: World, name: Biome): Place[] {
   return picked
 }
 
+/** Parado en `count` puntos de tierra al azar, mirando a cualquier lado: lo que se encuentra de verdad quien camina, sin elegir. */
+export function randomViews(world: World, count: number): Place[] {
+  let state = world.params.seed + 1
+  const random = (): number => { state = Math.imul(state, 1_664_525) + 1_013_904_223 | 0; return (state >>> 8) / 2 ** 24 }
+  const places: Place[] = []
+  while (places.length < count) {
+    const [x, z, yaw] = [(random() - 0.5) * world.params.size, (random() - 0.5) * world.params.size, random() * Math.PI * 2]
+    const y = heightAt(world, x, z)
+    if (y < 3 || waterLevelAt(world, x, z) !== null || !clear(world, x, z, yaw)) continue
+    places.push({ name: `azar-${places.length + 1}`, x, y: y + EYES, z, yaw, pitch: -0.02 })
+  }
+  return places
+}
+
+/** Parado cerca de `count` cosas de ese tipo, repartidas por el mundo. `away` = metros. */
+export function thingViews(world: World, kind: number, count: number, away: number): Place[] {
+  const side = world.params.size / 64
+  const places: Place[] = []
+  for (let i = 0; i < side * side && places.length < count; i++) {
+    const at = i * 1597 % (side * side)
+    const { props } = generateSector(world, at % side, Math.floor(at / side))
+    const j = props.kind.indexOf(kind)
+    if (j < 0) continue
+    for (let k = 0; k < 8; k++) {
+      const yaw = k / 8 * Math.PI * 2
+      const [x, z] = [props.x[j]! + Math.sin(yaw) * away, props.z[j]! + Math.cos(yaw) * away]
+      const y = heightAt(world, x, z)
+      if (y < 0.5 || Math.abs(y - props.y[j]!) > away * 0.25 || !clear(world, x + Math.sin(yaw) * 9, z + Math.cos(yaw) * 9, yaw + Math.PI)) continue
+      places.push({ name: `cosa-${kind}-${places.length + 1}`, x, y: y + EYES, z, yaw, pitch: -0.03 })
+      break
+    }
+  }
+  return places
+}
+
 export const isBiome = (name: string): name is Biome => (BIOMES as readonly string[]).includes(name)
 
 export function sizeOf(text: string): WorldSize {

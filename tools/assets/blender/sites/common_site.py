@@ -78,10 +78,10 @@ class Site:
         p = self.M @ Vector(at)
         self.lamps.append([p.x, p.y, p.z, reach, color])
 
-    def spot(self, at, yaw=0.0):
-        """Donde va una caja de botin (1,1 x 0,8 m): sobre un piso o el suelo, sin nada encima."""
+    def spot(self, at, yaw=0.0, grade=0):
+        """Donde va una caja de botin (1,1 x 0,8 m): sobre un piso o el suelo, sin nada encima. `grade`: 0 chatarra, 1 buena, 2 militar."""
         p = self.M @ Vector(at)
-        self.spots.append([p.x, p.y, p.z, self.yaw() + yaw])
+        self.spots.append([p.x, p.y, p.z, self.yaw() + yaw, grade])
 
     def fixture(self, piece, level, at, yaw=0.0, seconds=0.0):
         """Una pieza de la sala cerrada, que pone el servidor: `piece` = PieceKind, `level` = color (1 verde, 2 azul, 3 roja; 4 = fusible
@@ -522,7 +522,7 @@ class Site:
                 "namespace amon.sites\n\n"
                 + table("BOXES", 7, self.boxes, "x, y, z del centro, medio ancho, medio alto, medio fondo y giro.")
                 + table("LAMPS", 5, self.lamps, "x, y, z, alcance y color 0xRRGGBB.", 4)
-                + table("SPOTS", 4, self.spots, "x, y, z y giro de cada caja de botín.")
+                + table("SPOTS", 5, self.spots, "x, y, z, giro y calidad de cada caja de botín: 0 chatarra, 1 buena, 2 militar.")
                 + "\n" + table("FIXTURES", 7, self.fixtures, FIXTURES_ARE)
                 + "\n" + table("ROOMS", 8, self.rooms, ROOMS_ARE))
         with open(os.path.join(blood_dir, f"{self.name}.blood"), "w", encoding="utf-8", newline="\n") as f:

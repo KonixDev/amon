@@ -1,0 +1,187 @@
+/// Los parajes del monte (torre de vigía, puesto de estancia, capilla y aserradero): con la física del juego se llega a pie, o
+/// saltando, a cada caja de botín.
+namespace amon.sites
+
+/// Un tramo del recorrido: a dónde, a qué altura se termina (los pies) y si hay que saltar para llegar.
+@derive(Copy)
+priv struct Leg { x: f64, z: f64, y: f64, jump: bool }
+priv fn on(x: f64, z: f64, y: f64) -> Leg { Leg { x, z, y, jump: false } }
+priv fn hop(x: f64, z: f64, y: f64) -> Leg { Leg { x, z, y, jump: true } }
+
+/// Recorre los tramos y devuelve el número del primero que no se pudo, o nada si llegó.
+priv fn trek(mut w: amon.sim.TestWorld, mut s: amon.sim.PlayerState, path: Vec<Leg>) -> str {
+    let k = amon.sim.Scratch {}
+    for n in 0..path.len() {
+        let leg = path[n]
+        let steps: u64 = 0
+        let from = s.y
+        while (leg.x - s.x).hypot(leg.z - s.z) > 0.22 && steps < 260 {
+            let push = if leg.jump && steps < 2 { amon.protocol.Button.FORWARD | amon.protocol.Button.JUMP } else { amon.protocol.Button.FORWARD }
+            amon.sim.test_walk(mut w, mut k, mut s, push, (s.x - leg.x).atan2(s.z - leg.z), 1)
+            steps += 1
+        }
+        // Que se asiente: un salto termina en el piso.
+        amon.sim.test_walk(mut w, mut k, mut s, 0, 0.0, 20)
+        if (leg.x - s.x).hypot(leg.z - s.z) > 0.6 || (s.y - leg.y).abs() > 0.12 {
+            return "tramo ${n}: quiso (${leg.x}, ${leg.y}, ${leg.z}) desde y=${from} y quedó en (${s.x}, ${s.y}, ${s.z})"
+        }
+    }
+    ""
+}
+
+/// La caja del lugar de botín: entera al aire, apoyada, y a la vista y a la mano desde donde quedó el jugador.
+priv fn at_hand(mut w: amon.sim.TestWorld, s: amon.sim.PlayerState, spot: [f64; 5]) -> str {
+    let k = amon.sim.Scratch {}
+    let c = amon.sim.test_box(spot[0], spot[1] + 0.35, spot[2], 0.55, 0.35, 0.325, spot[3], 7)
+    w.list.push(c)
+    let seen = sees(mut w, mut k, s.x, s.y + 1.6, s.z, c, SEE)
+    let _ = w.list.pop() catch { _ => c }
+    if seen { "" } else { "no alcanza la caja de (${spot[0]}, ${spot[1]}, ${spot[2]}) desde (${s.x}, ${s.y}, ${s.z})" }
+}
+
+/// Lo que se le pide a cualquier paraje antes de caminarlo.
+priv fn check_layout(boxes: Vec<amon.sim.Collider>, spots: Vec<[f64; 5]>, radius: f64, least: u64) -> str {
+    if spots.len() < least || spots.len() > 4 || boxes.len() > 220 { return "${spots.len()} lugares y ${boxes.len()} cajas" }
+    let best: u64 = 0
+    for c in boxes {
+        if c.x.hypot(c.z) > radius + 0.4 { return "fuera del radio: ${c.x}, ${c.y}, ${c.z}" }
+    }
+    for r in spots {
+        if r[4] > 0.0 { best += 1 }
+        let (sin, cos) = r[3].sin_cos()
+        for u in [-0.55f64, 0.0, 0.55] {
+            for v in [-0.4f64, 0.0, 0.4] {
+                let (x, z) = (r[0] + u * cos + v * sin, r[2] + v * cos - u * sin)
+                for h in [0.05f64, 0.4, 0.78] {
+                    if inside(boxes, x, r[1] + h, z) { return "algo pisa la caja de (${r[0]}, ${r[1]}, ${r[2]}) en (${x}, ${z}) a ${h}" }
+                }
+                if r[1] > 0.2 && !inside(boxes, x, r[1] - 0.05, z) { return "en el aire: (${r[0]}, ${r[1]}, ${r[2]}) en (${x}, ${z})" }
+            }
+        }
+    }
+    if best == 0 { "ninguna caja buena" } else { "" }
+}
+
+// ───────────────────────────── torre de vigía ─────────────────────────────
+
+/// Los cuatro tramos y la trampa: termina parado en la cabina.
+priv fn climb_watchtower(mut w: amon.sim.TestWorld, mut s: amon.sim.PlayerState) -> str {
+    let path: Vec<Leg> = [on(0.0, -4.5, 0.0), on(0.0, -1.2, 0.0), on(1.7, -1.0, 0.0), on(1.75, 0.6, 0.0)]
+    for k in 1..5 {
+        let y = 2.72 * k.to_f64()
+        let side = if k % 2 == 1 { -1.55 } else { 1.55 }
+        path.push(on(side, if k % 2 == 1 { 0.58 } else { 1.72 }, y))
+        if k < 4 { path.push(on(side, if k % 2 == 1 { 1.72 } else { 0.58 }, y)) }
+    }
+    trek(mut w, mut s, path)
+}
+
+test "torre de vigía: se sube a la cabina y por el tablón se llega a la caja militar" {
+    let boxes = raw_boxes(WATCHTOWER_BOXES)
+    let spots: Vec<[f64; 5]> = []
+    for r in WATCHTOWER_SPOTS { spots.push(r) }
+    assert check_layout(boxes, spots, 9.0, 3) == ""
+    let w = amon.sim.test_world(amon.sim.test_flat, 0.0, move boxes)
+    let k = amon.sim.Scratch {}
+    let s = amon.sim.test_standing(mut w, mut k, 0.0, -8.5)
+    assert trek(mut w, mut s, [on(-3.4, -8.6, 0.0), on(-5.0, -6.6, 0.0), on(-4.9, -5.4, 0.0)]) == ""
+    assert at_hand(mut w, s, spots[0]) == ""
+    assert trek(mut w, mut s, [on(-3.7, -8.4, 0.0), on(0.0, -7.6, 0.0)]) == ""
+    assert climb_watchtower(mut w, mut s) == ""
+    let top = 10.88
+    assert trek(mut w, mut s, [on(1.6, 0.2, top), on(0.1, 0.0, top), on(-0.6, 0.3, top)]) == ""
+    assert at_hand(mut w, s, spots[1]) == ""
+    assert trek(mut w, mut s, [on(1.45, 0.0, top), on(1.45, -2.98, top), on(2.96, -2.98, top), on(2.96, -1.7, top)]) == ""
+    // Por el tablón, sin caerse.
+    assert trek(mut w, mut s, [on(2.96, 0.9, top)]) == ""
+    assert at_hand(mut w, s, spots[2]) == ""
+    // Y de vuelta abajo por donde se subió.
+    assert trek(mut w, mut s, [on(2.96, -2.98, top), on(1.45, -2.98, top), on(1.6, 1.72, top), on(-1.55, 1.72, 8.16), on(-1.55, 0.58, 8.16), on(1.55, 0.58, 5.44)]) == ""
+}
+
+// ───────────────────────────── puesto de estancia ─────────────────────────────
+
+test "puesto de estancia: dormitorio, altillo por el tablón, entrepiso por los fardos y el tanque" {
+    let boxes = raw_boxes(HOMESTEAD_BOXES)
+    let spots: Vec<[f64; 5]> = []
+    for r in HOMESTEAD_SPOTS { spots.push(r) }
+    assert check_layout(boxes, spots, 18.0, 4) == ""
+    let w = amon.sim.test_world(amon.sim.test_flat, 0.0, move boxes)
+    let k = amon.sim.Scratch {}
+    // Por la tranquera, la galería y la puerta, al dormitorio.
+    let s = amon.sim.test_standing(mut w, mut k, 0.0, -17.6)
+    assert trek(mut w, mut s, [on(0.0, -14.0, 0.0), on(1.8, -9.5, 0.0), on(1.5, -4.5, 0.0), on(-7.1, -3.0, 0.0), on(-7.1, -0.4, 0.3), on(-7.1, 2.2, 0.3), on(-7.6, 3.98, 0.3), on(-9.7, 3.98, 0.3), on(-11.3, 3.2, 0.3)]) == ""
+    assert at_hand(mut w, s, spots[2]) == ""
+    // Por la escalera al altillo, y por el tablón sobre el agujero.
+    assert trek(mut w, mut s, [on(-9.7, 3.98, 0.3), on(-7.4, 3.98, 0.3), on(-7.0, 5.2, 0.3), on(-5.2, 7.55, 0.3), on(-3.68, 7.58, 0.3), on(-3.68, 4.3, 2.95), on(-6.6, 4.46, 2.95), on(-9.0, 4.46, 2.95), on(-10.5, 4.5, 2.95)]) == ""
+    assert at_hand(mut w, s, spots[0]) == ""
+    assert trek(mut w, mut s, [on(-9.0, 4.46, 2.95), on(-6.4, 4.46, 2.95), on(-3.68, 4.3, 2.95), on(-3.68, 7.58, 0.3), on(-5.4, 7.55, 0.3), on(-7.1, 5.0, 0.3), on(-7.1, 2.2, 0.3), on(-7.1, -3.0, 0.0)]) == ""
+    // Al galpón: de fardo en fardo hasta el entrepiso.
+    assert trek(mut w, mut s, [on(1.8, -2.6, 0.0), on(5.6, 1.9, 0.0), on(6.0, 3.6, 0.0), on(6.9, 6.1, 0.0), hop(8.1, 6.1, 0.85), hop(9.05, 6.12, 1.7), hop(10.4, 6.1, 2.62)]) == ""
+    assert at_hand(mut w, s, spots[1]) == ""
+    // Al tanque, por los bloques, y afuera de nuevo.
+    let s = amon.sim.test_standing(mut w, mut k, -8.0, -5.1)
+    assert trek(mut w, mut s, [on(-9.4, -5.1, 0.0), on(-10.4, -5.1, 0.4), hop(-12.1, -5.0, 0.05)]) == ""
+    assert at_hand(mut w, s, spots[3]) == ""
+    assert trek(mut w, mut s, [on(-11.45, -5.0, 0.4), hop(-9.6, -5.1, 0.0), on(-9.0, -5.1, 0.0)]) == ""
+}
+
+// ───────────────────────────── capilla ─────────────────────────────
+
+/// De los metros del panteón a los del sitio.
+priv fn of_crypt(x: f64, z: f64) -> (f64, f64) {
+    let (sin, cos) = 0.45f64.sin_cos()
+    (6.6 + x * cos + z * sin, 7.5 + z * cos - x * sin)
+}
+
+test "capilla: se sube al campanario, se llega al altar y por el derrumbe se sale al panteón" {
+    let boxes = raw_boxes(CHAPEL_BOXES)
+    let spots: Vec<[f64; 5]> = []
+    for r in CHAPEL_SPOTS { spots.push(r) }
+    assert check_layout(boxes, spots, 14.0, 3) == ""
+    let w = amon.sim.test_world(amon.sim.test_flat, 0.0, move boxes)
+    let k = amon.sim.Scratch {}
+    let s = amon.sim.test_standing(mut w, mut k, -1.7, -14.0)
+    assert trek(mut w, mut s, [on(-1.6, -11.0, 0.0), on(-1.8, -9.4, 0.0), on(-1.8, -7.6, 0.08), on(-0.6, -6.1, 0.08), on(2.2, -6.09, 0.08)]) == ""
+    // Una vuelta y un cuarto pegado a las paredes, hasta las campanas.
+    let turns: Vec<Leg> = [on(4.12, -6.08, 1.44), on(4.12, -7.92, 2.88), on(2.28, -7.92, 4.32), on(2.28, -6.08, 5.76), on(4.12, -6.08, 7.2), on(4.1, -6.9, 7.2)]
+    assert trek(mut w, mut s, turns) == ""
+    assert at_hand(mut w, s, spots[1]) == ""
+    assert trek(mut w, mut s, [on(4.12, -6.08, 7.2), on(2.28, -6.08, 5.76), on(2.28, -7.92, 4.32), on(4.12, -7.92, 2.88), on(4.12, -6.08, 1.44), on(2.2, -6.09, 0.08)]) == ""
+    assert trek(mut w, mut s, [on(-0.6, -6.1, 0.08), on(-1.8, -4.6, 0.08), on(-1.8, -0.8, 0.08), on(-0.6, 0.6, 0.29)]) == ""
+    assert at_hand(mut w, s, spots[2]) == ""
+    // Por donde se cayó el muro, al cementerio.
+    assert trek(mut w, mut s, [on(0.85, 0.0, 0.29), on(0.85, -1.4, 0.08), on(3.2, -1.4, 0.0)]) == ""
+    let (ax, az) = of_crypt(0.0, -3.2)
+    let (bx, bz) = of_crypt(0.05, -0.6)
+    assert trek(mut w, mut s, [on(ax, az, 0.0), on(bx, bz, 0.06)]) == ""
+    assert at_hand(mut w, s, spots[0]) == ""
+}
+
+// ───────────────────────────── aserradero ─────────────────────────────
+
+test "aserradero: se trepa a las dos pilas, se salta a la tolva y se entra a la casilla por la ventana" {
+    let boxes = raw_boxes(SAWMILL_BOXES)
+    let spots: Vec<[f64; 5]> = []
+    for r in SAWMILL_SPOTS { spots.push(r) }
+    assert check_layout(boxes, spots, 18.0, 4) == ""
+    let w = amon.sim.test_world(amon.sim.test_flat, 0.0, move boxes)
+    let k = amon.sim.Scratch {}
+    // La pila de la derecha, capa por capa; de la punta a la pasarela y por encima del borde.
+    let s = amon.sim.test_standing(mut w, mut k, 1.8, -17.5)
+    assert trek(mut w, mut s, [on(2.2, -12.0, 0.0), on(2.3, -1.6, 0.0), on(3.6, 0.0, 0.0), on(7.4, 2.2, 0.0), on(8.9, 2.6, 0.0)]) == ""
+    assert trek(mut w, mut s, [hop(9.55, 2.6, 0.8), hop(10.0, 2.6, 1.53), hop(10.4, 2.6, 2.25), hop(10.8, 2.6, 2.98), hop(11.35, 2.6, 3.71), on(11.35, 3.1, 3.71), hop(11.35, 4.3, 4.2), hop(11.3, 5.75, 4.55)]) == ""
+    assert at_hand(mut w, s, spots[0]) == ""
+    assert trek(mut w, mut s, [hop(11.35, 2.4, 3.71)]) == ""
+    // La de la izquierda: arriba está la caja que iba a levantar la grúa.
+    let s = amon.sim.test_standing(mut w, mut k, -11.4, -5.2)
+    assert trek(mut w, mut s, [on(-11.4, -4.45, 0.0), hop(-11.4, -3.75, 0.8), hop(-11.4, -3.33, 1.53), hop(-11.4, -2.95, 2.25), hop(-11.4, -2.4, 2.98)]) == ""
+    assert at_hand(mut w, s, spots[2]) == ""
+    // Por el galpón a la caja del fondo, y a la casilla.
+    let s = amon.sim.test_standing(mut w, mut k, 2.3, -1.6)
+    assert trek(mut w, mut s, [on(-4.4, -0.6, 0.0), on(-5.5, 2.2, 0.0), on(-5.6, 4.8, 0.0), on(-3.0, 6.9, 0.0), on(-1.9, 7.9, 0.0)]) == ""
+    assert at_hand(mut w, s, spots[3]) == ""
+    assert trek(mut w, mut s, [on(-3.0, 6.9, 0.0), on(-5.8, 6.3, 0.0), on(-7.0, 6.6, 0.0), on(-7.15, 8.57, 0.4), on(-8.9, 8.57, 0.14)]) == ""
+    assert at_hand(mut w, s, spots[1]) == ""
+    assert trek(mut w, mut s, [on(-7.15, 8.57, 0.4), on(-6.7, 6.4, 0.0)]) == ""
+}

@@ -10,6 +10,8 @@
   - MakeHuman se pide por versión (`v2.0.18`) o por SHA de commit, no por `master`.
 - **Objetos de la etapa 2** (`src/items.ts`): `blender/arms.py` lo que va en la mano, `blender/placeables.py` lo que se apoya, con las piezas de `blender/kit.py`. Agregar uno: su función en el script, su receta en `RECIPES` (de ahí salen los créditos) y su tope en `limits.ts`.
 - **Salas cerradas** (`placeables` también las arma): `blender/security.py`, con un modelo por color de la misma función. Existen solo en Blood: su caja va a mano en `limits.ts` y es la de `blood/game/pieces.blood`. El juego maneja por nombre los materiales lisos: `stop` alumbra apagado, `go` prendido, y `on_…`/`off_…` solo existen en su estado; tienen que seguir en los tres niveles (hay test). `bun src/review.ts salida.jpg 365 fuse_box+on beacon@2` los muestra prendidos o de lejos.
+- **Objetos sueltos del mundo** (`wild`): `blender/wild.py` arma peñascos, tambores, autos, postes y botes, a la medida del choque de `blood/sim/props.blood`.
+- **Sitios** (`bun src/sites.ts <sitio>`): `blender/sites/<sitio>.py` escribe el modelo y `blood/sites/<sitio>.blood`; `parts_*.py` son piezas para reusar y `site_view.py` los muestra sin abrir el juego. `rail_station` se arma con `src/rail-station.ts`.
 - `AMON_ASSETS_SOLO=beacon,fuse_box` rehace solo esos, sin tocar los demás.
 - Íconos: `icons/sheet.webp` se recorta con sharp y los que no trae, o no coinciden con el modelo, se dibujan en el Chromium de Playwright. Los `icon_*` de `arms.py` (munición, polvos, curación) existen solo para su ícono. `icons` necesita los modelos ya armados.
 - **Rehacer solo algo**: `AMON_TERRAIN=heath,desert` con `terrain` y `AMON_TREES=acacia,cactus` con `trees` tocan solo esos archivos; los demás quedan como están.

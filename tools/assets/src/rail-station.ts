@@ -11,7 +11,7 @@ export const RAIL_STATION_SOURCES = [
 ] as const
 
 export const RAIL_STATION_MODEL = 'models/sites/rail_station.glb'
-const LIMITS = { LOD0: 300_000, LOD1: 50_000 } as const
+const LIMITS = { LOD0: 430_000, LOD1: 80_000 } as const
 const CHUNK_LIMIT = 60_000
 
 /**
@@ -43,7 +43,8 @@ async function prepare(raw: string): Promise<string> {
 export async function packRailStation(raw: string): Promise<ModelInfo> {
   const target = join(ASSETS_DIR, RAIL_STATION_MODEL)
   const small = Object.fromEntries([...RAIL_STATION_SOURCES, 'Lantern_01_brass', 'vintage_suitcase_01', 'vintage_suitcase_02', 'leaf_weed'].map((name) => [name, 512]))
-  await packModel(await prepare(raw), target, { textureSize: small })
+  // El relieve y el brillo de lo escaneado van a 256: son cosas chicas, y así la playa entera entra en 9 MB.
+  await packModel(await prepare(raw), target, { textureSize: small, steps: { position: 1024, uv: 512, normal: 63 }, maps: { normal: { size: 256, quality: 82 }, orm: { size: 256, quality: 78 } } })
   const info = await inspectModel(target)
   for (const [level, limit] of Object.entries(LIMITS)) {
     const chunks = info.lods.filter((lod) => lod.name.endsWith(level))

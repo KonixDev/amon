@@ -14,6 +14,7 @@ import { MANIFEST_PATH, type Manifest, buildManifest, imageSize, listAssets } fr
 import { ASSETS_DIR } from '../src/paths.ts'
 import { PEOPLE, SKIN_PARTS } from '../src/player.ts'
 import { TERRAIN, TERRAIN_SIZE } from '../src/terrain.ts'
+import { WILD } from '../src/wild.ts'
 
 const manifest = (await Bun.file(MANIFEST_PATH).json()) as Manifest
 const files = listAssets()
@@ -185,6 +186,38 @@ test('personas y guardias: mismo esqueleto, y la piel de cada uno en una sola te
     if (!path.includes('guard')) expect([path, new Set(skin.map((material) => material.getBaseColorTexture())).size]).toEqual([path, 1])
     expect([path, root.listMaterials().filter((material) => !material.getBaseColorTexture()).map((material) => material.getName())]).toEqual([path, []])
   }
+})
+
+describe('lo suelto del campo', () => {
+  // Ancho, alto y largo del choque, que está fijado en el juego, y lo que cada uno se puede salir (un espejo, un cable).
+  const sizes: Readonly<Record<string, readonly [width: number, height: number, length: number, slack: number]>> = {
+    boulder: [6, 4.2, 6, 0.05], crag: [5.2, 8, 5.2, 0.05], slab: [6.8, 1, 6.8, 0.05], barrel: [0.64, 0.9, 0.64, 0.02], junk: [1.9, 0.9, 1.9, 0.02],
+    car: [1.8, 1.45, 4.3, 0.1], van: [2.1, 2.1, 5.2, 0.1], boat: [1.5, 0.8, 3.8, 0.06],
+  }
+  const boxOf = (name: string): readonly number[] => {
+    const box = manifest.models[`models/wild/${name}.glb`]?.box
+    if (!box) throw new Error(`Falta ${name}`)
+    return [...box.min, ...box.max]
+  }
+
+  test('cada modelo mide lo que choca y entra en el suelo', () => {
+    expect([...Object.keys(sizes), 'pole'].sort()).toEqual(Object.keys(WILD).sort())
+    for (const [name, [width, height, length, slack]] of Object.entries(sizes)) {
+      const [x0 = 0, y0 = 0, z0 = 0, x1 = 0, y1 = 0, z1 = 0] = boxOf(name)
+      expect([name, Math.abs(x1 - x0 - width) <= slack * 2, Math.abs(y1 - height) <= slack, Math.abs(z1 - z0 - length) <= slack]).toEqual([name, true, true, true])
+      // Origen en el centro de la base, con algo enterrado.
+      expect([name, Math.abs(x0 + x1) / 2 < 0.05, Math.abs(z0 + z1) / 2 < 0.05, y0 < -0.05]).toEqual([name, true, true, true])
+    }
+  })
+
+  test('el poste: 8,5 m sobre el suelo, 0,8 enterrados y la cruceta a lo ancho', () => {
+    const [x0 = 0, y0 = 0, , x1 = 0, y1 = 0] = boxOf('pole')
+    expect([Math.abs(y1 - 8.5) < 0.02, Math.abs(y0 + 0.8) < 0.02, x1 - x0 > 2]).toEqual([true, true, true])
+  })
+
+  test('ninguno pasa de 1,3 MB', () => {
+    for (const name of Object.keys(WILD)) expect([name, (manifest.models[`models/wild/${name}.glb`]?.bytes ?? 0) <= 1_300_000]).toEqual([name, true])
+  })
 })
 
 describe('modelos', () => {

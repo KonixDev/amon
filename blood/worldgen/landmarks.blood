@@ -1,0 +1,194 @@
+/// Los parajes: lugares chicos entre los monumentos. Se eligen al final, con los ríos, los caminos y las cuevas ya puestos, y van
+/// al final de `Globals.sites`: el número de los demás no cambia.
+namespace amon.worldgen
+
+/// Parajes por cuadrante de 2 × 2 km.
+priv const LANDMARKS: u64 = 12
+priv const LANDMARK_KINDS: u64 = 9
+/// Metros del borde del disco al eje del camino: los que miran al camino, y lo menos que se alejan los demás.
+priv const ROADSIDE: [f64; 2] = [25.0, 48.0]
+priv const OFFROAD: f64 = 25.0
+/// Metros entre lo que deforma un paraje y lo que deforma cualquier otro lugar.
+priv const LANDMARK_GAP: f64 = 45.0
+/// Metros sobre el mar del piso de los que están en la playa.
+priv const SHORE_FLOOR: f64 = 1.2
+
+priv fn is_landmark(kind: u8) -> bool { kind >= SiteKind.SHIPWRECK && kind <= SiteKind.SAWMILL }
+
+/// Los que están en la orilla: el suelo se aplana solo del lado de tierra.
+priv fn is_coastal(kind: u8) -> bool { kind == SiteKind.SHIPWRECK || kind == SiteKind.FISHING_COVE }
+
+priv fn is_roadside(kind: u8) -> bool { kind == SiteKind.CHECKPOINT || kind == SiteKind.HOMESTEAD }
+
+/// Lo que se mira para elegir.
+priv struct LandmarkMap {
+    ground: Vec<f32>
+    /// Metros hasta el eje del camino, en la grilla gruesa.
+    road_dist: Vec<f32>
+    largest: u32
+    census: Census = Census {}
+}
+
+/// Metros hasta el eje del camino ya suavizado: exactos cerca, y por barridos lejos.
+priv fn traced_distance(roads: [f32], n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(n * n, 1e9)
+    let half = (n - 1).to_f64() * CELL * 0.5
+    let last = (n - 1).to_f64()
+    for k in 0..roads.len() / 8 {
+        let o = k * 8
+        let ax = roads[o].to_f64()
+        let az = roads[o + 1].to_f64()
+        let dx = roads[o + 4].to_f64() - ax
+        let dz = roads[o + 5].to_f64() - az
+        let x0 = clamp(((ax.min(ax + dx) + half) / CELL).floor() - 1.0, 0.0, last).to_u64()
+        let x1 = clamp(((ax.max(ax + dx) + half) / CELL).floor() + 2.0, 0.0, last).to_u64()
+        let z0 = clamp(((az.min(az + dz) + half) / CELL).floor() - 1.0, 0.0, last).to_u64()
+        let z1 = clamp(((az.max(az + dz) + half) / CELL).floor() + 2.0, 0.0, last).to_u64()
+        for iz in z0..=z1 {
+            for ix in x0..=x1 {
+                let x = ix.to_f64() * CELL - half
+                let z = iz.to_f64() * CELL - half
+                let t = clamp(((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz), 0.0, 1.0)
+                let ex = x - ax - dx * t
+                let ez = z - az - dz * t
+                let d = (ex * ex + ez * ez).sqrt().to_f32()
+                if d < out[iz * n + ix] { out[iz * n + ix] = d }
+            }
+        }
+    }
+    chamfer(mut out, n)
+    out
+}
+
+/// Suma los parajes al final de `sites`. `g.roads` ya tiene que estar.
+priv fn place_landmarks(mut sites: Vec<f32>, g: Globals, ground: [f32], islands: Islands, river_dist: [f32], seed: u32) {
+    let n = g.n.to_u64()
+    let half = (n - 1).to_f64() * CELL * 0.5
+    let map = LandmarkMap { ground: ground.to_vec(), road_dist: traced_distance(g.roads, n), largest: islands.largest }
+    let span = QUADRANT / CELL_SIDE
+    let per_side = (n - 1) / span
+    let rng = Rng { state: hash32(seed, 61, 0) }
+    let deck: Vec<u8> = []
+    // De a uno por cuadrante: así cada tanda queda repartida por todo el mapa.
+    for _ in 0..LANDMARKS {
+        for q in 0..per_side * per_side {
+            if deck.is_empty() { deck = shuffled_kinds(mut rng) }
+            let .Some(kind) = deck.try_pop() else { continue }
+            let own = Search { x0: (q % per_side) * span, z0: (q / per_side) * span, side: span, gap: LANDMARK_GAP, wet: false }
+            let found = search_landmark(g, map, islands, river_dist, sites, seed, kind, own)
+            if found.is_none() { found = search_landmark(g, map, islands, river_dist, sites, seed, kind, Search { x0: 0, z0: 0, side: n - 1, ..own }) }
+            // En un mapa chico ya no queda lugar con tanto aire.
+            if found.is_none() { found = search_landmark(g, map, islands, river_dist, sites, seed, kind, Search { x0: 0, z0: 0, side: n - 1, gap: 8.0, wet: false }) }
+            let .Some(i) = found else { continue }
+            let y = if is_coastal(kind) { SHORE_FLOOR } else { measure(map.ground, n, i % n, i / n, disc_of(kind)).mean.max(3.0) }
+            push_site(mut sites, (i % n).to_f64() * CELL - half, y, (i / n).to_f64() * CELL - half, kind)
+            census_add(mut map.census, kind, node_biome(g, i))
+        }
+    }
+}
+
+/// Un mazo con uno de cada tipo.
+priv fn shuffled_kinds(mut rng: Rng) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for k in 0..LANDMARK_KINDS { out.push(SiteKind.SHIPWRECK + k.to_u8()) }
+    let i = LANDMARK_KINDS - 1
+    while i > 0 {
+        let j = (rng_next(mut rng) * (i + 1).to_f64()).floor().to_u64()
+        out.swap(i, j)
+        i -= 1
+    }
+    out
+}
+
+/// Radio con el que se mide el desnivel: en la grilla gruesa, un disco de menos de 20 m es un solo nodo.
+priv fn disc_of(kind: u8) -> f64 { SITE_RADIUS[kind].max(10.0) + 12.0 }
+
+priv fn search_landmark(g: Globals, map: LandmarkMap, islands: Islands, river_dist: [f32], sites: [f32], seed: u32, kind: u8, s: Search) -> Option<u64> {
+    let n = g.n.to_u64()
+    let half = (n - 1).to_f64() * CELL * 0.5
+    let radius = SITE_RADIUS[kind]
+    let coastal = is_coastal(kind)
+    let best: Option<u64> = .None
+    let best_score: f64 = 1e9
+    // La franja de playa es angosta: ahí se miran todos los nodos.
+    let stride: u64 = if coastal { 1 } else { 3 }
+    let iz = s.z0 + 2
+    while iz < s.z0 + s.side - 1 {
+        let ix = s.x0 + 2
+        while ix < s.x0 + s.side - 1 {
+            let i = iz * n + ix
+            ix += stride
+            let d = g.coast[i].to_f64()
+            if coastal { if d < 5.0 || d > 17.0 { continue } } else if d < radius + 24.0 || map.ground[i] < 5.0 { continue }
+            let road = map.road_dist[i].to_f64()
+            if river_dist[i].to_f64() < radius + 34.0 || road < radius + OFFROAD { continue }
+            if is_roadside(kind) && (road < radius + ROADSIDE[0] || road > radius + ROADSIDE[1]) { continue }
+            let x = (i % n).to_f64() * CELL - half
+            let z = iz.to_f64() * CELL - half
+            if !is_free(sites, x, z, site_outer_radius(radius) + s.gap) { continue }
+            let value = landmark_score(g, map, kind, i) + (hash32(seed, i.to_u32(), 62).to_f64() / TWO_32) * 0.6 + census_penalty(map.census, kind, node_biome(g, i))
+            if value >= best_score { continue }
+            value += crowding(sites, x, z)
+            // Los que van en el monte: bosque alrededor.
+            if (kind == SiteKind.PLANE_CRASH || kind == SiteKind.SAWMILL) && value < best_score { value += (1.0 - woods_around(g, map.ground, n, i)) * 3.5 }
+            // El campo se abrió hace mucho.
+            if kind == SiteKind.HOMESTEAD && value < best_score { value += woods_around(g, map.ground, n, i) * 1.5 }
+            if value < best_score {
+                best_score = value
+                best = .Some(i)
+            }
+        }
+        iz += stride
+    }
+    best
+}
+
+/// Menor es mejor.
+priv fn landmark_score(g: Globals, map: LandmarkMap, kind: u8, i: u64) -> f64 {
+    let n = g.n.to_u64()
+    if is_coastal(kind) {
+        // Playa suave, mar que se hace hondo de a poco y tierra baja atrás.
+        let cliff = g.cliff[i].to_f64()
+        if cliff > 0.3 { return 1e9 }
+        let land = measure(map.ground, n, i % n, i / n, 60.0)
+        return cliff * 6.0 + land.rel * 10.0 + (land.mean - 1.5).abs() * 0.35 + (g.coast[i].to_f64() - 10.0).abs() * 0.12
+    }
+    let spot = measure(map.ground, n, i % n, i / n, disc_of(kind))
+    // Más de esto y el patio queda cortado en la ladera.
+    if spot.rel > 0.42 { return 1e9 }
+    let rise = spot.mean - around_height(map.ground, n, i, 110.0)
+    match kind {
+        SiteKind.WATCHTOWER | SiteKind.RADIO_MAST => spot.rel * 2.0 - clamp(rise, -6.0, 16.0) * 0.16 - spot.mean.min(120.0) / 90.0,
+        SiteKind.CHAPEL => spot.rel * 4.0 - clamp(rise, -4.0, 6.0) * 0.12 + spot.mean / 90.0,
+        SiteKind.PLANE_CRASH => spot.rel * 3.0 + spot.mean / 120.0,
+        _ => spot.rel * 6.0 + spot.mean / 80.0,
+    }
+}
+
+/// Altura media a `away` metros a la redonda.
+priv fn around_height(ground: [f32], n: u64, i: u64, away: f64) -> f64 {
+    let sum: f64 = 0.0
+    for k in 0u64..8 { sum += ground_beside(ground, n, i, k * 2, away) }
+    sum / 8.0
+}
+
+/// Que no se amontonen: cuánto molesta el lugar más cercano.
+priv fn crowding(sites: [f32], x: f64, z: f64) -> f64 {
+    let nearest: f64 = 1e12
+    for k in 0..sites.len() / 5 {
+        let dx = sites[k * 5].to_f64() - x
+        let dz = sites[k * 5 + 2].to_f64() - z
+        nearest = nearest.min(dx * dx + dz * dz)
+    }
+    (1.0 - nearest.sqrt() / 420.0).max(0.0) * 3.0
+}
+
+/// Hacia dónde está el mar, como dirección de largo 1: por donde más baja la distancia a la costa.
+pub fn seaward(w: World, x: f64, z: f64) -> (f64, f64) {
+    let g: view Globals = w.globals
+    let n = g.n.to_u64()
+    let dx = sample_grid(g.coast, n, x - 24.0, z) - sample_grid(g.coast, n, x + 24.0, z)
+    let dz = sample_grid(g.coast, n, x, z - 24.0) - sample_grid(g.coast, n, x, z + 24.0)
+    let long = (dx * dx + dz * dz).sqrt()
+    if long < 0.001 { (0.0, 1.0) } else { (dx / long, dz / long) }
+}

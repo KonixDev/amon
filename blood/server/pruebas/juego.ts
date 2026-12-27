@@ -18,7 +18,7 @@ import { WORLDGEN_VERSION, createWorld, heightAt } from '../../mundo/index.ts'
 const ROOT = join(import.meta.dir, '../../..')
 const COUNT = Number(process.env['JUGADORES'] ?? '5')
 const SECONDS = Number(process.env['SEGUNDOS'] ?? '20')
-const PARAMS = { seed: 123, size: 2048 } as const
+const PARAMS = { seed: 33718, size: 2048 } as const
 const tmp = mkdtempSync(join(tmpdir(), 'amon-juego-'))
 let failed = 0
 
@@ -45,7 +45,7 @@ function freePort(): Promise<number> {
 }
 
 /** El llano sin sitio de `blood/server/game/core/flat_tests.blood`: los sitios tienen edificio y ahí no se ven entre todos. */
-const FLAT = { x: 150, z: -125 } as const
+const FLAT = { x: -257, z: 278 } as const
 
 /** Todos en ronda en el llano, con el equipo de prueba. */
 function together(dir: string, tokens: readonly Uint8Array[]): void {

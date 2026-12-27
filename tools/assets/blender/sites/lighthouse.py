@@ -1,5 +1,5 @@
-"""Faro abandonado: torre de mampostería pintada con escalera caracol hasta el balcón, casa del farero, galpón de
-combustible, tanque de agua, bote dado vuelta y muro de piedra.
+"""Faro abandonado: torre de mampostería pintada con escalera caracol hasta el balcón y otra de hierro hasta la linterna, casa del
+farero, casa de máquinas, cobertizo de botes con altillo, mirador de piedra sobre una bóveda, aljibe, grúa y muro de piedra.
 
     blender -b --factory-startup -P lighthouse.py -- <carpeta de salida> <carpeta blood/sites>
 """
@@ -12,6 +12,7 @@ from mathutils import Vector, noise
 from common_site import BOTH, FAR, NEAR, UV, Site
 from parts_secure import GREEN, LOOSE_FUSE, PICKUP
 from parts_rock import buoy, coil, fbm, lathe, peeled, quad, stone, surf
+from parts_road import block, cable, crate, generator, masonry as rendered, ring as hoop, skin, stretch, table
 
 OUT, DATA = sys.argv[sys.argv.index("--") + 1:][:2]
 s = Site("lighthouse", seed=23)
@@ -272,7 +273,9 @@ for i in range(10):
     s.pop()
 # Hoja de hierro de la salida al balcón, abierta contra los vidrios.
 s.push(yaw=-math.radians(EXIT))
-s.push(-0.62, B + 0.02, -APO - 0.07, 2.55)
+s.pop()
+s.push(yaw=-math.radians(EXIT + 36))
+s.push(-0.66, B + 0.02, -APO - 0.15, 0.0)
 s.box((0.5, 1.02, 0), (0.98, 2.04, 0.045), "metal_painted", (0.55, 0.60, 0.56), BOTH, step=0.4)
 for yy in (0.12, 1.02, 1.92):
     s.box((0.5, yy, -0.03), (0.96, 0.08, 0.03), "metal_rust", lods=NEAR)
@@ -280,27 +283,163 @@ s.tube((0.9, 1.0, -0.09), (0.9, 1.16, -0.09), 0.014, sides=6, mat="metal_rust", 
 s.solid((0.5, 1.02, 0), (0.98, 2.04, 0.07))
 s.pop()
 s.pop()
-# Lente: anillos de prisma alrededor del foco, en su armazón.
-s.tube((0, B + 0.9, 0), (0, B + 1.02, 0), 0.66, sides=24, mat="metal_rust")
-L0, L1 = B + 1.02, B + 2.42
-for j in range(13):
-    y0, y1 = L0 + (L1 - L0) * j / 13, L0 + (L1 - L0) * (j + 1) / 13
-    r = 0.36 + 0.20 * math.sin(math.pi * (j + 0.5) / 13)
-    lathe(s, [(r - 0.05, y0 + 0.004), (r + 0.035, (y0 + y1) / 2), (r - 0.05, y1 - 0.004)], "glass_dirty", 20, (1, 1, 1), NEAR, smooth=False)
-for i in range(6):
+# La máquina de relojería que hacía girar la lente: tambor con su cable, engranajes y manivela.
+s.tube((0, B + 0.9, 0), (0, B + 1.0, 0), 0.62, sides=20, mat="metal_rust")
+for sg in (-1, 1):
+    s.box((0, B + 1.36, sg * 0.30), (0.66, 0.74, 0.04), "metal_painted", (0.40, 0.50, 0.44), BOTH, step=0.5)
+s.tube((0.06, B + 1.32, -0.26), (0.06, B + 1.32, 0.26), 0.20, sides=16, mat="planks_weathered", tint=(0.8, 0.72, 0.6), lods=NEAR)
+for k in range(7):
+    s.tube((0.06, B + 1.32, -0.22 + 0.065 * k), (0.06, B + 1.32, -0.18 + 0.065 * k), 0.215, sides=14, mat="metal_rust", tint=(0.5, 0.46, 0.42), lods=NEAR)
+for x, y, rr, z in ((0.06, 1.32, 0.25, -0.345), (-0.20, 1.55, 0.13, -0.345), (0.24, 1.58, 0.10, -0.35)):
+    s.tube((x, B + y, z), (x, B + y, z - 0.03), rr, sides=18, mat="metal_rust", tint=(0.95, 0.78, 0.42), lods=NEAR)
+    for k in range(18):
+        a = k * math.pi / 9
+        s.box((x + math.cos(a) * (rr + 0.012), B + y + math.sin(a) * (rr + 0.012), z - 0.015), (0.022, 0.022, 0.028), "metal_rust", (0.9, 0.74, 0.4), NEAR)
+s.beam((0.06, B + 1.32, 0.34), (0.32, B + 1.12, 0.36), 0.03, 0.04, "metal_rust", lods=NEAR)
+s.tube((0.32, B + 1.12, 0.34), (0.32, B + 1.12, 0.50), 0.022, sides=6, mat="timber_dark", lods=NEAR)
+s.tube((0, B + 1.7, 0), (0, GLASS + 0.2, 0), 0.05, sides=8, mat="metal_rust")
+s.solid((0, B + 1.35, 0), (0.7, 0.9, 0.7))
+
+# --- La linterna: por afuera, una escalera de hierro pegada al muro sube del balcón a la galería de arriba ----------------------------
+s.chunk("c17")
+UP, STEP_UP, WIDE_DEG, FOOT = 3.05, 8, 6.3, 220.0
+U = B + UP
+HEAD = FOOT - STEP_UP * WIDE_DEG
+OUTER, GAP = 3.18, 252.0 - 360.0
+slab = lambda r0, r1, a0, a1, y0, y1, n, lods=BOTH: [
+    (surf(s, lambda u, q: dir_of(u) * q + Vector((0, y, 0)), [a0 + (a1 - a0) * i / n for i in range(n + 1)], [r0, r1], "metal_rust", (0.66, 0.60, 0.55) if up else (0.42, 0.38, 0.35), lods, lambda u, q, p: (p.x * UV, p.z * UV), flip=up, smooth=False))
+    for y, up in ((y1, True), (y0, False))] + [
+    (surf(s, lambda u, q: dir_of(u) * r1 + Vector((0, q, 0)), [a0 + (a1 - a0) * i / n for i in range(n + 1)], [y0, y1], "metal_rust", (0.6, 0.55, 0.5), lods, lambda u, q, p: (u * 0.03, q * UV), flip=False, smooth=False))]
+slab(0.02, 2.24, 0, 360, U - 0.14, U, 20)
+slab(2.24, OUTER, GAP, HEAD, U - 0.14, U, 20)
+for i in range(12):
+    s.push(yaw=-math.radians(15 * i))
+    s.solid((0, U - 0.07, 0), (0.62, 0.14, 4.46))
+    s.pop()
+n = 18
+for i in range(n):
+    a = GAP + (HEAD - GAP) * (i + 0.5) / n
+    s.push(yaw=-math.radians(a))
+    s.solid((0, U - 0.07, -(2.15 + OUTER) / 2), (2 * OUTER * math.tan(math.radians((HEAD - GAP) / n / 2)) + 0.02, 0.14, OUTER - 2.15))
+    s.beam((0, U - 0.16, -2.2), (0, U - 0.16, -OUTER + 0.04), 0.05, 0.10, "metal_rust", lods=NEAR)
+    s.beam((0, U - 0.85, -2.2), (0, U - 0.18, -OUTER + 0.1), 0.04, 0.05, "metal_rust", lods=BOTH if i % 2 else NEAR)
+    s.pop()
+high = lambda h: Vector((0, U + h, 0))
+for i in range(n):
+    a0, a1 = GAP + (HEAD - GAP) * i / n, GAP + (HEAD - GAP) * (i + 1) / n
+    p0, p1 = dir_of(a0) * (OUTER - 0.05), dir_of(a1) * (OUTER - 0.05)
+    s.tube(p0 + high(0), p0 + high(1.06), 0.024, sides=6, mat="metal_rust", caps=False)
+    for h in (1.05, 0.70, 0.35):
+        if (i, h) not in ((5, 0.70), (12, 0.35)):
+            s.tube(p0 + high(h), p1 + high(h), 0.022 if h > 1 else 0.013, sides=6, mat="metal_rust", caps=False, lods=BOTH if h > 1 else NEAR)
+    s.push(yaw=-math.radians((a0 + a1) / 2))
+    s.solid((0, U + 0.54, -(OUTER - 0.05)), ((p1 - p0).length + 0.02, 1.08, 0.06))
+    s.pop()
+# Cierre de la galería, del lado del hueco.
+e0, e1 = dir_of(GAP) * 2.24, dir_of(GAP) * (OUTER - 0.05)
+for h in (1.05, 0.55):
+    s.tube(e0 + high(h), e1 + high(h), 0.02, sides=6, mat="metal_rust", caps=False)
+s.push(yaw=-math.radians(GAP))
+s.solid((0, U + 0.54, -(2.24 + OUTER) / 2), (0.06, 1.08, OUTER - 2.24))
+s.pop()
+for k in range(STEP_UP):
+    a = FOOT - WIDE_DEG * (k + 0.5)
+    yt = B + UP * (k + 1) / STEP_UP
+    wedge(a, WIDE_DEG / 2 + 0.6, 2.22, 3.12, yt - 0.05, yt, "metal_rust", s.tint(0.06, 0.78), BOTH, 1)
+    s.push(yaw=-math.radians(a))
+    s.solid((0, yt - 0.11, -2.67), (0.31, 0.22, 0.92))
+    if k % 2 == 0:
+        s.solid((-0.17, yt + 0.66, -3.15), (0.68, 1.32, 0.05))
+    s.pop()
+    p = dir_of(a) * 3.14
+    s.tube(p + Vector((0, yt - 0.12, 0)), p + Vector((0, yt + 1.0, 0)), 0.018, sides=5, mat="metal_rust", caps=False, lods=NEAR)
+for r0 in (2.26, 3.12):
     prev = None
-    for j in range(8):
-        t = j / 7
-        p = dir_of(60 * i) * (0.40 + 0.21 * math.sin(math.pi * t)) + Vector((0, L0 + (L1 - L0) * t, 0))
+    for k in range(STEP_UP + 1):
+        q = dir_of(FOOT - WIDE_DEG * k) * r0 + Vector((0, B + UP * max(0.15, k - 0.2) / STEP_UP, 0))
         if prev:
-            s.tube(prev, p, 0.016, sides=6, mat="metal_rust", tint=(0.95, 0.8, 0.5), caps=False, lods=NEAR)
-        prev = p
-s.tube((0, L1, 0), (0, L1 + 0.10, 0), 0.40, 0.12, sides=20, mat="metal_rust")
-lathe(s, [(0.02, L0 + 0.30)] + [(0.21 * math.sin(math.pi * t / 8), L0 + 0.70 - 0.40 * math.cos(math.pi * t / 8)) for t in range(1, 8)] + [(0.02, L0 + 1.10)], "lamp_glow", 16)
-s.lamp((0, L0 + 0.7, 0), 46.0, 0xFFE9C4)
+            s.beam(prev, q, 0.035, 0.16, "metal_rust", (0.62, 0.56, 0.5), BOTH)
+            if r0 > 3:
+                for h, rr in ((1.05, 0.022), (0.55, 0.013)):
+                    s.tube(prev + Vector((0, h, 0)), q + Vector((0, h, 0)), rr, sides=6, mat="metal_rust", caps=False, lods=BOTH if h > 1 else NEAR)
+        prev = q
+
+# Los vidrios de la linterna y su puerta.
+s.chunk("c18")
+CROWN, WAY = U + 2.75, 7
+for i in range(10):
+    a = EXIT + 36 * i
+    c = dir_of(a + 18) * corner
+    s.tube(c + Vector((0, U, 0)), c + Vector((0, CROWN + 0.05, 0)), 0.055, sides=10, mat="metal_rust", tint=(0.9, 0.86, 0.82))
+    s.push(yaw=-math.radians(a))
+    half = APO * math.tan(math.pi / 10)
+    s.box((0, CROWN + 0.02, -APO), (2 * half, 0.16, 0.14), "metal_rust", (0.85, 0.82, 0.8), BOTH)
+    if i != WAY:
+        s.box((0, U + 0.30, -APO), (2 * half, 0.60, 0.08), "metal_painted", (0.92, 0.88, 0.80), BOTH, step=0.5)
+        s.box((0, U + 0.63, -APO), (2 * half, 0.06, 0.16), "metal_rust", (0.9, 0.86, 0.82), BOTH)
+        s.window((-half + 0.04, -APO), (half - 0.04, -APO), U + 0.66, CROWN - 0.05, cols=2, rows=4, broken=0.30, mat="metal_rust")
+        s.solid((0, (U + CROWN) / 2, -APO), (2 * half + 0.05, CROWN - U, 0.10))
+    s.pop()
+s.push(yaw=-math.radians(EXIT + 36 * (WAY + 1)))
+s.push(-0.60, U + 0.02, -APO - 0.13, 0.0)
+s.box((0.45, 1.02, 0), (0.88, 2.04, 0.04), "metal_painted", (0.55, 0.60, 0.56), BOTH, step=0.5)
+s.box((0.45, 1.42, -0.025), (0.60, 0.9, 0.012), "glass_dirty", (1, 1, 1), NEAR)
+s.solid((0.45, 1.02, 0), (0.88, 2.04, 0.06))
+s.pop()
+s.pop()
+# La gran lente: anillos de prisma alrededor del foco, en su armazón de bronce, sobre el carro que giraba.
+BRASS = (0.98, 0.80, 0.44)
+L0, L1 = U + 0.55, U + 2.35
+s.tube((0, U, 0), (0, U + 0.30, 0), 0.34, 0.28, sides=16, mat="metal_painted", tint=(0.40, 0.50, 0.44))
+s.tube((0, U + 0.30, 0), (0, U + 0.42, 0), 0.60, sides=24, mat="metal_rust", tint=BRASS)
+s.tube((0, U + 0.42, 0), (0, L0, 0), 0.50, 0.56, sides=24, mat="metal_rust", tint=(0.6, 0.56, 0.5))
+belly = lambda t: 0.40 + 0.27 * math.sin(math.pi * t) ** 0.8
+for j in range(17):
+    if 7 <= j <= 9:
+        continue
+    y0, y1 = L0 + (L1 - L0) * j / 17, L0 + (L1 - L0) * (j + 1) / 17
+    rr = belly((j + 0.5) / 17)
+    lathe(s, [(rr - 0.05, y0 + 0.006), (rr + 0.045, (y0 + y1) / 2), (rr - 0.05, y1 - 0.006)], "glass_dirty", 24, (1, 1, 1), NEAR, smooth=False)
+for i in range(8):
+    d = dir_of(45 * i + 10)
+    side = Vector((-d.z, 0, d.x))
+    prev = None
+    for j in range(9):
+        t = j / 8
+        q = d * (belly(t) + 0.055) + Vector((0, L0 + (L1 - L0) * t, 0))
+        if prev:
+            s.tube(prev, q, 0.018, sides=6, mat="metal_rust", tint=BRASS, caps=False, lods=NEAR)
+        prev = q
+    # Ojo de buey: lente redonda con sus aros.
+    c = dir_of(45 * i + 32.5) * 0.70 + Vector((0, (L0 + L1) / 2, 0))
+    out = dir_of(45 * i + 32.5)
+    if i == 5:
+        continue
+    for rr, k in ((0.22, 0.0), (0.15, 0.03), (0.08, 0.05)):
+        s.tube(c + out * (k - 0.03), c + out * k, rr, rr * 0.86, sides=14, mat="glass_dirty", tint=(1, 1, 1), lods=NEAR)
+    side = Vector((-out.z, 0, out.x))
+    for k in range(12):
+        q0, q1 = [c + side * math.cos(w) * 0.235 + Vector((0, math.sin(w) * 0.235, 0)) for w in (k * math.pi / 6, (k + 1) * math.pi / 6)]
+        s.tube(q0, q1, 0.016, sides=5, mat="metal_rust", tint=BRASS, caps=False, lods=NEAR)
+s.tube((0, L0, 0), (0, L1, 0), 0.56, sides=16, mat="glass_dirty", tint=(1, 1, 1), caps=False, lods=FAR)
+s.tube((0, L1, 0), (0, L1 + 0.12, 0), 0.44, 0.14, sides=20, mat="metal_rust", tint=BRASS)
+lathe(s, [(0.02, L0 + 0.45)] + [(0.22 * math.sin(math.pi * t / 8), (L0 + L1) / 2 - 0.42 * math.cos(math.pi * t / 8)) for t in range(1, 8)] + [(0.02, L1 - 0.45)], "lamp_glow", 16)
+for turn in (0, math.pi / 4):
+    s.push(yaw=turn)
+    s.solid((0, (U + L1) / 2, 0), (1.12, L1 - U, 1.12))
+    s.pop()
+s.lamp((0, (L0 + L1) / 2, 0), 46.0, 0xFFE9C4)
+# Lo que quedó del último que subió.
+q = dir_of(30) * 1.55
+s.push(q.x, U, q.z, -math.radians(30))
+s.box((0, 0.05, 0), (0.62, 0.09, 1.0), "canvas_worn", (0.55, 0.50, 0.38), BOTH)
+s.pop()
+q = dir_of(75) * 1.75
+s.tube(q + high(0), q + high(0.22), 0.05, sides=8, mat="glass_dirty", tint=(1, 1, 1), lods=NEAR)
 
 # Cúpula de cobre verde con costillas, sombrerete y pararrayos.
 s.chunk("c04")
+GLASS = CROWN
 dome = [(2.30, GLASS + 0.06), (2.56, GLASS + 0.05), (2.58, GLASS + 0.12), (2.40, GLASS + 0.26), (2.16, GLASS + 0.52), (1.80, GLASS + 0.86), (1.36, GLASS + 1.16), (0.86, GLASS + 1.38), (0.36, GLASS + 1.50), (0.30, GLASS + 1.62)]
 verdigris = lambda u, v, p: [c * (0.80 + 0.5 * fbm((p.x * 1.6, p.y * 0.8, p.z * 1.6), 4)) for c in COPPER]
 lathe(s, dome, "metal_painted", 40, verdigris)
@@ -619,7 +758,7 @@ for k in range(4):
     s.pop()
 
 # --- Muro de piedra seca y senda de lajas ---------------------------------------------------------------------------------------------
-for part, (a0, a1) in enumerate(((20, 82), (96, 158), (202, 262), (274, 338))):
+for part, (a0, a1) in enumerate(((20, 82), (96, 158), (208, 262), (274, 338))):
     s.chunk(f"c{12 + part}")
     n = round(math.radians(a1 - a0) * 17.6 / 1.6)
     for i in range(n):
@@ -680,12 +819,303 @@ s.push(13.2, 0, -3.6, 0.62)
 s.fixture(PICKUP, LOOSE_FUSE, (-0.65, 0.995, 1.0), 0.6)
 s.pop()
 
+# --- Casa de máquinas -----------------------------------------------------------------------------------------------------------------------
+s.chunk("c19")
+s.push(6.5, 0, 12.2)
+EW, ED, EF = 2.6, 2.0, 0.16
+s.box((0, 0.0, 0), (2 * EW + 0.4, 0.32, 2 * ED + 0.4), "concrete_worn", (0.8, 0.8, 0.78), BOTH, step=1.0, skip=("-y",))
+s.solid((0, 0.0, 0), (2 * EW + 0.4, 0.32, 2 * ED + 0.4))
+s.box((-0.95, -0.02, -2.6), (1.7, 0.18, 0.7), "concrete_mossy", (0.82, 0.82, 0.78), BOTH)
+s.solid((-0.95, -0.02, -2.6), (1.7, 0.18, 0.7))
+wash = dict(coat="whitewash", tint=(0.96, 0.95, 0.90), band=((0.60, 0.20, 0.14), 0.7), step=0.4)
+rendered(s, (-EW, -ED), (EW, -ED), EF, 3.7, [(1.1, EF, 2.2, 2.3), (3.3, 1.2, 4.5, 2.3)], 1, seed=31.0, **wash)
+rendered(s, (-EW, ED), (EW, ED), EF, 3.0, [(1.4, 1.5, 3.8, 2.4)], -1, seed=33.0, **wash)
+s.chunk("c20")
+rendered(s, (-EW, -ED), (-EW, ED), EF, 3.0, [], -1, seed=35.0, bare=0.05, **wash)
+rendered(s, (EW, -ED), (EW, ED), EF, 3.0, [(1.5, 1.2, 2.6, 2.2)], 1, seed=37.0, **wash)
+for x, out in ((-EW, -1), (EW, 1)):
+    for k, way in ((0.12, 1), (-0.12, -1)):
+        tri = [(x + out * k, 3.0, -ED), (x + out * k, 3.0, ED), (x + out * k, 3.7, -ED)]
+        s.poly(tri, (out * way, 0, 0), [(q[2] * UV, q[1] * UV) for q in tri], "whitewash" if way > 0 else "plaster_damp", (0.9, 0.89, 0.84), BOTH if way > 0 else NEAR)
+s.window((0.7, -ED), (1.9, -ED), 1.2, 2.3, cols=2, rows=2, mat="metal_rust")
+s.window((EW, -0.5), (EW, 0.6), 1.2, 2.2, cols=2, rows=2, mat="metal_rust")
+for k in range(7):
+    s.beam((-1.2, 1.56 + 0.13 * k, ED + 0.02), (1.2, 1.56 + 0.13 * k, ED + 0.02), 0.10, 0.02, "metal_rust", lods=NEAR)
+s.solid((0, 1.95, ED), (2.4, 0.9, 0.10))
+for x in (-2.2, -0.75, 0.75, 2.2):
+    s.beam((x, 3.66, -ED - 0.3), (x, 2.96, ED + 0.3), 0.08, 0.14, "timber_dark", lods=NEAR)
+for i in range(7):
+    if i == 5:
+        s.sheet((-EW - 0.25 + 0.81 * i, 3.80, -ED - 0.35), (0.85, 0, 0), (0, -0.36, 2.2), s.pick_sheet(0.7), wavy=False)
+        continue
+    s.sheet((-EW - 0.25 + 0.81 * i, 3.80 + 0.006 * (i % 2), -ED - 0.35), (0.85, 0, 0), (0, -0.78, 2 * ED + 0.75), s.pick_sheet(0.7), wavy=i % 3 == 0)
+for k in range(2):
+    s.solid((0, 3.62 - 0.38 * k, -1.05 + 2.2 * k), (2 * EW + 0.5, 0.30, 2.3))
+s.plank_door((-1.48, -ED - 0.18), 1.05, 2.05, 2.95, y=EF)
+generator(s, 0.5, EF - 0.02, 0.15, 0.0, (0.40, 0.50, 0.44))
+s.tube((-0.05, 1.7, 0.27), (-0.05, 4.3, 0.27), 0.06, sides=8, mat="metal_rust", tint=(0.6, 0.45, 0.38))
+s.tube((-0.05, 4.3, 0.27), (-0.05, 4.42, 0.27), 0.12, 0.03, sides=10, mat="metal_rust")
+s.push(-EW + 0.16, 0, 0.9, -math.pi / 2)
+s.box((0, 1.35, 0), (1.5, 1.3, 0.10), "concrete_worn", (0.36, 0.37, 0.38), BOTH, step=0.6)
+for k in range(3):
+    s.tube((-0.45 + 0.45 * k, 1.72, -0.05), (-0.45 + 0.45 * k, 1.72, -0.09), 0.13, sides=14, mat="metal_rust", tint=(0.95, 0.78, 0.42), lods=NEAR)
+    s.tube((-0.45 + 0.45 * k, 1.72, -0.09), (-0.45 + 0.45 * k, 1.72, -0.095), 0.11, sides=14, mat="plaster_damp", tint=(0.96, 0.94, 0.84), lods=NEAR)
+    s.beam((-0.45 + 0.45 * k, 1.20, -0.06), (-0.45 + 0.45 * k, 1.40 if k != 1 else 1.05, -0.20), 0.03, 0.04, "metal_rust", (0.95, 0.78, 0.42), NEAR)
+s.pop()
+table(s, 1.55, EF, 1.55, 0, (1.7, 0.84, 0.56))
+s.box((1.2, EF + 0.92, 1.55), (0.36, 0.16, 0.22), "metal_painted", (0.60, 0.24, 0.17), NEAR)
+s.spot((-1.75, EF, 1.42), 0.0, grade=0)
+cable(s, (-1.0, 3.5, -2.1), (-1.6, 5.2, -5.0), 0.25, 0.014, 6, "timber_dark", (0.2, 0.2, 0.2))
+s.pop()
+for x, z in ((10.55, 11.0), (10.75, 12.5)):
+    s.box((x, 0.12, z), (1.3, 0.4, 1.3), "concrete_mossy", lods=BOTH)
+    s.tube((x, 0.3, z), (x, 2.5, z), 0.58, sides=20, mat="metal_rust", tint=(1.0, 0.92, 0.86), rows=2)
+    s.tube((x, 2.5, z), (x, 2.68, z), 0.58, 0.16, sides=20, mat="metal_rust", tint=(0.9, 0.82, 0.76))
+    for y in (0.9, 1.7):
+        s.tube((x, y - 0.025, z), (x, y + 0.025, z), 0.595, sides=20, mat="metal_rust", tint=(0.7, 0.64, 0.6), caps=False, lods=NEAR)
+    s.solid((x, 1.3, z), (1.08, 2.7, 1.08))
+    s.tube((x - 0.5, 0.5, z), (9.2, 0.45, z - 0.1), 0.03, sides=6, mat="metal_rust", lods=NEAR)
+
+# --- Cobertizo de botes, con la rampa hacia el agua ---------------------------------------------------------------------------------------------
+s.chunk("c21")
+s.push(-6.0, 0, 11.9)
+BW, BD, EH, RH, LF = 2.2, 2.7, 3.1, 5.5, 2.35
+posts = [(x, z) for x in (-BW, BW) for z in (-BD, -0.9, 0.9, BD)]
+for x, z in posts:
+    s.beam((x, -0.2, z), (x, EH, z), 0.16, 0.16, "timber_dark")
+s.sheet_wall((-BW, -BD), (BW, -BD), 0.05, EH, holes=[(2.9, 0, 3.95, 2.15)], out=1, rust=0.7, top=lambda t: EH + (RH - EH) * (1 - abs(t - 0.5) * 2))
+s.sheet_wall((-BW, -BD), (-BW, BD), 0.05, EH, out=-1, rust=0.6, missing=0.10)
+s.sheet_wall((BW, -BD), (BW, BD), 0.05, EH, out=1, rust=0.75, missing=0.06)
+s.chunk("c22")
+for z in (-BD, -0.9, 0.9, BD):
+    for sg in (-1, 1):
+        s.beam((sg * (BW + 0.25), EH - 0.2, z), (0, RH + 0.03, z), 0.08, 0.15, "timber_dark")
+    s.beam((-BW, EH + 0.02, z), (BW, EH + 0.02, z), 0.10, 0.14, "timber_dark", lods=NEAR) if z > 0.5 else None
+for sg in (-1, 1):
+    for i in range(7):
+        if (sg, i) in ((1, 4), (-1, 5)):
+            continue
+        z0 = -BD - 0.25 + 0.845 * i
+        s.sheet((0, RH + 0.12 + 0.006 * (i % 2), z0 if sg > 0 else z0 + 0.88), (0, 0, 0.88 * sg), (sg * (BW + 0.35), -(RH - EH) * (BW + 0.35) / BW, 0), s.pick_sheet(0.72), wavy=i % 3 == 0)
+    for k in range(6):
+        t = (k + 0.5) / 6
+        s.solid((sg * (BW + 0.3) * t, RH + 0.14 - (RH - EH) * (BW + 0.3) / BW * t, 0), ((BW + 0.3) / 6 + 0.02, 0.26, 2 * BD + 0.4))
+# Altillo: ahí guardaban lo que el mar traía.
+s.beam((-BW, LF - 0.16, -0.55), (BW, LF - 0.16, -0.55), 0.12, 0.18, "timber_dark")
+s.beam((-BW, LF - 0.16, -1.7), (BW, LF - 0.16, -1.7), 0.10, 0.16, "timber_dark", lods=NEAR)
+for i in range(15):
+    s.box((-BW + 0.05 + (2 * BW - 0.1) * (i + 0.5) / 15, LF - 0.03, (-BD - 0.5) / 2 + 0.02), ((2 * BW - 0.1) / 15 - 0.012, 0.05, BD - 0.5), "planks_weathered", s.tint(0.16, 0.72), BOTH if i % 2 else NEAR, step=2.4)
+s.solid((0, LF - 0.10, (-BD - 0.5) / 2), (2 * BW, 0.20, BD - 0.5))
+s.spot((-0.95, LF, -2.12), 0.0, grade=1)
+coil(s, 0.9, LF, -2.1, 0.30, 5)
+buoy(s, 1.5, LF, -1.5, 0.30, (0.80, 0.72, 0.42), 0.4, 1.1)
+# Estante de redes: el escalón entre el bote y el altillo.
+for x in (1.05, 1.95):
+    for z in (-0.35, 0.95):
+        s.beam((x, 0, z), (x, 1.62, z), 0.09, 0.09, "timber_dark")
+for y in (0.55, 1.10, 1.62):
+    s.box((1.5, y, 0.3), (1.0, 0.06, 1.45), "planks_weathered", s.tint(0.1, 0.7), BOTH, step=1.5)
+s.solid((1.5, 0.825, 0.3), (1.0, 1.65, 1.45))
+for y, c in ((0.58, (0.42, 0.50, 0.44)), (1.13, (0.62, 0.50, 0.34))):
+    heap = lambda u, v: (1.5 + 0.42 * u, y + 0.30 * (1 - u * u) ** 0.6 * (1 - v * v) ** 0.6 * (0.8 + 0.5 * noise.noise((u * 3, v * 3, y))), 0.3 + 0.62 * v)
+    skin(s, heap, [-1, -0.6, -0.2, 0.2, 0.6, 1], [-1, -0.6, -0.2, 0.2, 0.6, 1], "canvas_worn", c, (0, 1, 0), NEAR)
+# El bote en su cuna, derecho: se le ve el fondo y las bancadas.
+s.push(-0.35, 0.34, 0.75, math.pi / 2)
+BL, BB = 4.3, 0.80
+wide_at = lambda u: BB * (min(1.0, 0.70 + 1.3 * u) if u < 0.23 else (1 - max(0.0, (u - 0.42) / 0.58) ** 2.2)) + 0.02
+deep_at = lambda u: 0.60 + 0.16 * max(0.0, u - 0.55) * 2
+for sg in (-1, 1):
+    for j in range(6):
+        t0, t1 = j / 6, (j + 1) / 6 + 0.02
+        c, tone = ((0.30, 0.46, 0.50) if j > 0 else (0.86, 0.80, 0.66)), s.tint(0.08)
+
+        def plank(u, t):
+            w, h = min(t, 1.0) ** 0.62, 1 - (1 - min(t, 1.0)) ** 2.6
+            lap = 0.012 * (t1 - t) / (t1 - t0)
+            # t = 0 es la quilla.
+            return ((u - 0.5) * BL, deep_at(u) * (1 - (1 - min(t, 1.0) ** 1.9)) + 0.10 * max(0.0, u - 0.7), sg * (w * wide_at(u) + lap))
+        us = [i / 12 for i in range(13)]
+        skin(s, plank, us, [t0, (t0 + t1) / 2, t1], "planks_weathered", lambda u, t, p: [a * b * (0.85 + 0.4 * fbm((p.x * 1.4, p.z * 3, j), 3)) for a, b in zip(c, tone)], (0, -0.2, sg), NEAR, lambda u, t, p: (t * 0.5 + j * 0.13, p.x * UV))
+        skin(s, lambda u, t: Vector(plank(u, t)) * 0.975 + Vector((0, 0.012, 0)), us[::2], [t0, t1], "planks_weathered", (0.62, 0.60, 0.55), (0, 1, -sg), NEAR, lambda u, t, p: (t * 0.5, p.x * UV))
+    skin(s, lambda u, t: ((u - 0.5) * BL, deep_at(u) * t + 0.10 * max(0.0, u - 0.7), sg * wide_at(u) * t ** 0.5), [0, 0.3, 0.7, 1], [0, 0.4, 1], "planks_weathered", (0.34, 0.48, 0.50), (0, -0.2, sg), FAR)
+    prev = None
+    for i in range(11):
+        u = i / 10
+        q = Vector(((u - 0.5) * BL, deep_at(u) + 0.10 * max(0.0, u - 0.7), sg * (wide_at(u) + 0.02)))
+        if prev:
+            s.beam(prev, q, 0.05, 0.06, "timber_dark", lods=NEAR)
+        prev = q
+stern = [(-BL / 2, deep_at(0) * (k / 4) ** 1.9, sg * (k / 4) ** 0.62 * wide_at(0)) for sg, ks in ((-1, range(4, -1, -1)), (1, range(1, 5))) for k in ks]
+for way in (-1, 1):
+    s.poly([(x + 0.02 * (way > 0), y, z) for x, y, z in stern], (way, 0, 0), [(z * UV, y * UV) for _, y, z in stern], "planks_weathered", (0.34, 0.48, 0.50), BOTH if way < 0 else NEAR)
+s.beam((-BL / 2, -0.03, 0), (BL / 2, 0.06, 0), 0.06, 0.10, "timber_dark", lods=BOTH)
+s.beam((BL / 2, 0.04, 0), (BL / 2 + 0.06, 0.95, 0), 0.06, 0.09, "timber_dark", lods=BOTH)
+for u in (0.16, 0.42, 0.68):
+    s.box(((u - 0.5) * BL, 0.50, 0), (0.24, 0.035, 2 * wide_at(u) * 0.94), "planks_weathered", (0.72, 0.68, 0.6), NEAR)
+s.beam((-1.6, 0.56, 0.3), (1.2, 0.62, 0.15), 0.05, 0.05, "planks_weathered", lods=NEAR)
+s.solid((-0.15, 0.31, 0), (3.7, 0.66, 1.4))
+s.pop()
+for z in (-0.65, 0.75, 2.05):
+    s.box((-0.35, 0.16, z), (1.7, 0.22, 0.18), "timber_dark", lods=BOTH)
+    for e in (-1, 1):
+        s.beam((-0.35 + e * 0.75, 0.25, z), (-0.35 + e * 0.60, 0.62, z), 0.10, 0.14, "timber_dark", lods=NEAR)
+# Remos y chalecos contra la pared; rampa de durmientes con su malacate.
+for k in range(3):
+    s.beam((-2.06, 0.05, -2.2 + 0.22 * k), (-2.10, 2.1, -2.0 + 0.2 * k), 0.045, 0.045, "planks_weathered", lods=NEAR)
+s.box((1.4, 0.36, -2.25), (1.1, 0.72, 0.6), "planks_weathered", (0.6, 0.55, 0.48), BOTH, solid=True)
+s.chunk("c23")
+for k in range(13):
+    z = -1.2 + 0.78 * k
+    s.box((-0.35 + s.rng.uniform(-.05, .05), 0.0, z), (2.3, 0.14, 0.22), "wood_sleeper", s.tint(0.14, 0.9), BOTH if k % 2 else NEAR, step=2.4)
+for e in (-1, 1):
+    s.beam((-0.35 + e * 0.62, 0.11, -1.4), (-0.35 + e * 0.62, 0.09, 8.5), 0.10, 0.10, "metal_rust", (0.8, 0.7, 0.62), BOTH)
+s.push(-0.35, 0, -2.05)
+s.tube((-0.42, 0.55, 0), (0.42, 0.55, 0), 0.16, sides=14, mat="planks_weathered")
+for e in (-1, 1):
+    s.box((e * 0.48, 0.4, 0), (0.09, 0.8, 0.5), "timber_dark", lods=BOTH)
+    s.tube((e * 0.44, 0.55, 0), (e * 0.52, 0.55, 0), 0.30, sides=14, mat="metal_rust", lods=NEAR)
+s.solid((0, 0.42, 0), (1.05, 0.84, 0.6))
+s.pop()
+s.pop()
+
+# --- Mirador de piedra: abajo una bóveda, arriba la campana de niebla ------------------------------------------------------------------------------
+s.chunk("c24")
+s.push(8.4, 0, -10.6)
+RUB = "stone_rubble"
+CW, CD, TOP1, TOP2 = 2.2, 2.0, 1.2, 2.56
+
+
+def wall(c, size, tint=None, mat=RUB, step=0.9, bottom=False):
+    block(s, c, size, mat, tint, step=step, bottom=bottom)
+
+
+# Muros de la bóveda; la boca mira a la torre.
+wall((-CW + 0.35, TOP2 / 2 - 0.25, 0), (0.7, TOP2 + 0.0, 2 * CD))
+wall((CW - 0.35, TOP2 / 2 - 0.25, 0), (0.7, TOP2 + 0.0, 2 * CD))
+wall((0, TOP2 / 2 - 0.25, -CD + 0.35), (2 * CW - 1.4, TOP2 + 0.0, 0.7))
+for sg in (-1, 1):
+    x0, x1 = 0.55, CW - 0.7
+    wall((sg * (x0 + x1) / 2, TOP2 / 2 - 0.25, CD - 0.30), (x1 - x0, TOP2 + 0.0, 0.6))
+wall((0, 2.22, CD - 0.30), (1.1, 0.30, 0.6), mat="concrete_mossy", bottom=True)
+s.box((0, 2.16, CD + 0.02), (1.5, 0.24, 0.10), "concrete_mossy", lods=BOTH)
+wall((0, TOP2 - 0.12, 0), (2 * CW + 0.16, 0.26, 2 * CD + 0.16), (0.86, 0.86, 0.80), "concrete_mossy", bottom=True)
+arch = lambda a, z: (math.sin(a) * 1.5, 1.55 + math.cos(a) * 0.72, z)
+surf(s, arch, [math.radians(-90 + 22.5 * i) for i in range(9)], [-CD + 0.7, -0.4, 0.5, CD - 0.6], "brick_red", (0.62, 0.58, 0.55), NEAR, lambda u, v, p: (u * 0.75, p.z * UV), flip=False)
+s.box((0, 0.03, 0.05), (2 * CW - 1.4, 0.08, 2 * CD - 1.2), "concrete_mossy", (0.6, 0.6, 0.56), NEAR, skip=("-y",))
+s.spot((-0.75, 0.07, -0.85), 0.0, grade=1)
+s.drum(0.95, -0.85, 0.07, mat="metal_painted", tint=(0.5, 0.56, 0.42))
+s.box((1.15, 0.30, 0.25), (0.55, 0.46, 0.8), "planks_weathered", (0.6, 0.55, 0.48), NEAR)
+s.solid((1.15, 0.30, 0.25), (0.55, 0.46, 0.8))
+s.tube((-0.95, 0.07, 0.55), (-0.95, 0.24, 0.55), 0.05, sides=8, mat="metal_rust", lods=NEAR)
+s.plank_door((0.52, CD + 0.03), 1.0, 1.95, -1.15, y=0.0)
+# Terraza baja y sus escalones.
+s.chunk("c25")
+TX0, TX1 = -CW - 2.3, -CW
+wall(((TX0 + TX1) / 2, TOP1 / 2 - 0.15, 0), (TX1 - TX0, TOP1 + 0.1, 2 * CD))
+s.box(((TX0 + TX1) / 2, TOP1 - 0.05, 0), (TX1 - TX0 + 0.08, 0.10, 2 * CD + 0.08), "concrete_mossy", (0.88, 0.88, 0.82), BOTH, step=0.8)
+for k in range(3):
+    h = TOP1 * (k + 1) / 4
+    wall((TX0 + 0.75, h / 2 - 0.1, CD + 1.02 - 0.34 * k - 0.17), (1.5, h + 0.2, 0.36), mat="concrete_mossy", step=1.0)
+for k in range(3):
+    h = (TOP2 - TOP1) * (k + 1) / 4
+    wall((TX1 - 1.05 + 0.35 * k + 0.175, TOP1 + h / 2, -CD + 0.6), (0.36, h, 1.2), mat="concrete_mossy", step=1.0)
+# Parapetos, comidos en las puntas.
+for a, b, hs in (((TX0, -CD), (TX1, -CD), (0.9, 0.95, 0.6)), ((TX0, -CD), (TX0, CD), (0.9, 0.9, 0.35, 0.0, 0.5))):
+    n = len(hs)
+    for k, h in enumerate(hs):
+        if h:
+            c = ((a[0] + (b[0] - a[0]) * (k + 0.5) / n), TOP1 + h / 2, (a[1] + (b[1] - a[1]) * (k + 0.5) / n))
+            wall((c[0] + (0.17 if a[0] == b[0] else 0), c[1], c[2] + (0.17 if a[1] == b[1] else 0)), (abs(b[0] - a[0]) / n if a[0] != b[0] else 0.34, h, abs(b[1] - a[1]) / n if a[1] != b[1] else 0.34), step=1.0)
+for a, b, hs in (((-CW, -CD), (CW, -CD), (0.55, 1.0, 1.0, 0.6, 1.0)), ((CW, -CD), (CW, CD), (1.0, 1.0, 0.45, 0.0, 0.7)), ((-CW + 0.3, CD), (CW, CD), (0.8, 0.9, 0.9, 0.7))):
+    n = len(hs)
+    for k, h in enumerate(hs):
+        if h:
+            c = ((a[0] + (b[0] - a[0]) * (k + 0.5) / n), TOP2 + h / 2, (a[1] + (b[1] - a[1]) * (k + 0.5) / n))
+            zz = c[2] + (0.17 if a[1] == b[1] == -CD else -0.17 if a[1] == b[1] else 0)
+            wall((c[0] - (0.17 if a[0] == b[0] else 0), c[1], zz), (abs(b[0] - a[0]) / n if a[0] != b[0] else 0.34, h, abs(b[1] - a[1]) / n if a[1] != b[1] else 0.34), step=1.0)
+for k in range(9):
+    stone(s, (CW + s.rng.uniform(0.2, 0.9), 0.10, 0.4 + s.rng.uniform(-0.9, 1.0)), (s.rng.uniform(0.25, 0.5), 0.26, s.rng.uniform(0.22, 0.42)), cuts=1, yaw=s.rng.uniform(0, 3))
+# Campana de niebla en su horca, y el largavistas de chapa.
+for x in (-0.75, 0.75):
+    s.beam((x + 0.35, TOP2, 0.9), (x + 0.35, TOP2 + 2.3, 0.9), 0.14, 0.14, "timber_dark")
+    s.solid((x + 0.35, TOP2 + 1.15, 0.9), (0.16, 2.3, 0.16))
+s.beam((-0.65, TOP2 + 2.3, 0.9), (1.35, TOP2 + 2.3, 0.9), 0.16, 0.16, "timber_dark")
+s.push(0.35, TOP2, 0.9)
+lathe(s, [(0.36, 1.35), (0.33, 1.42), (0.27, 1.60), (0.24, 1.85), (0.20, 1.98), (0.05, 2.06), (0.02, 2.07)], "metal_painted", 20, (0.42, 0.62, 0.50))
+lathe(s, [(0.34, 1.36), (0.25, 1.60), (0.02, 1.95)], "metal_rust", 16, (0.3, 0.3, 0.28), NEAR, inside=True)
+s.tube((0, 1.85, 0), (0, 1.28, 0.05), 0.02, sides=6, mat="metal_rust", lods=NEAR)
+s.tube((0, 2.05, 0), (0, 2.25, 0), 0.03, sides=6, mat="metal_rust", lods=NEAR)
+s.pop()
+s.push(-0.7, TOP2, -1.15, 0.25)
+s.tube((0, 0, 0), (0, 1.15, 0), 0.05, sides=8, mat="metal_rust")
+s.tube((0, 1.22, 0.32), (0, 1.30, -0.42), 0.075, 0.10, sides=12, mat="metal_painted", tint=(0.42, 0.52, 0.46))
+s.solid((0, 0.6, 0), (0.16, 1.2, 0.16))
+s.pop()
+s.pop()
+
+# --- Aljibe -----------------------------------------------------------------------------------------------------------------------------------------------
+s.chunk("c26")
+s.push(-1.9, 0, -2.9, 0.4)
+lathe(s, [(0.92, -0.2), (0.90, 0.80), (0.94, 0.80), (0.94, 0.94), (0.62, 0.94), (0.62, 0.80)], RUB, 20, (0.95, 0.94, 0.88))
+lathe(s, [(0.62, 0.05), (0.62, 0.90)], RUB, 16, (0.5, 0.5, 0.46), NEAR, inside=True)
+s.tube((0, 0.10, 0), (0, 0.16, 0), 0.62, sides=16, mat="glass_dirty", tint=(0.2, 0.25, 0.25), lods=NEAR)
+s.tube((0, 0.02, 0), (0, 0.10, 0), 0.62, sides=16, mat="timber_dark", tint=(0.10, 0.12, 0.12))
+for sg in (-1, 1):
+    s.beam((sg * 0.80, 0.9, 0), (sg * 0.80, 2.15, 0), 0.12, 0.12, "timber_dark")
+s.beam((-1.05, 2.18, 0), (1.05, 2.18, 0), 0.12, 0.14, "timber_dark")
+s.tube((-0.85, 1.72, 0), (0.85, 1.72, 0), 0.085, sides=10, mat="planks_weathered")
+s.beam((0.85, 1.72, 0), (0.95, 1.45, 0.05), 0.03, 0.03, "metal_rust", lods=NEAR)
+s.tube((0.1, 1.64, 0.08), (0.1, 1.18, 0.08), 0.012, sides=4, mat="planks_weathered", tint=(0.78, 0.7, 0.5), lods=NEAR)
+s.tube((0.1, 0.92, 0.08), (0.1, 1.16, 0.08), 0.11, 0.14, sides=12, mat="metal_rust")
+for i in range(4):
+    s.box((-0.48 + 0.16 * i, 0.965, 0.0), (0.15, 0.04, 1.45), "planks_weathered", s.tint(0.15, 0.8), NEAR if i % 2 else BOTH)
+for turn in (0, math.pi / 4):
+    s.push(yaw=turn)
+    s.solid((0, 0.4, 0), (1.5, 1.1, 1.5))
+    s.pop()
+s.pop()
+
+# --- Grúa de carga y lo que nunca se despachó ------------------------------------------------------------------------------------------------------------------
+s.chunk("c27")
+s.push(1.8, 0, 15.2, math.pi - 0.22)
+block(s, (0, 0.25, 0), (1.6, 0.9, 1.6), RUB, (0.95, 0.94, 0.88), solid=False)
+s.box((0, 0.73, 0), (1.7, 0.12, 1.7), "concrete_mossy", lods=BOTH)
+s.solid((0, 0.35, 0), (1.7, 0.90, 1.7))
+s.tube((0, 0.7, 0), (0, 0.85, 0), 0.5, sides=16, mat="metal_rust")
+head = Vector((0, 4.6, 0.12))
+s.beam((0, 0.8, 0), head, 0.22, 0.22, "timber_dark")
+jib0, jib1 = Vector((0, 1.15, -0.2)), Vector((0, 5.0, -5.0))
+s.beam(jib0, jib1, 0.16, 0.20, "timber_dark")
+s.beam(head + Vector((0, 0, 0)), Vector((0, 0.9, 1.1)), 0.06, 0.06, "metal_rust")
+s.tube(head, jib1, 0.016, sides=5, mat="metal_rust", caps=False)
+s.beam((0, 2.6, 0.06), jib0.lerp(jib1, 0.42), 0.10, 0.12, "timber_dark")
+s.tube((-0.09, 5.0, -5.0), (0.09, 5.0, -5.0), 0.17, sides=14, mat="metal_rust")
+s.push(0, 1.15, 0.45)
+s.tube((-0.36, 0, 0), (0.36, 0, 0), 0.15, sides=12, mat="metal_rust")
+hoop(s, (0.44, 0, 0), 0.32, 0.018, "x", 14)
+for k in range(3):
+    a = k * math.pi / 3
+    s.tube((0.44, math.cos(a) * 0.32, math.sin(a) * 0.32), (0.44, -math.cos(a) * 0.32, -math.sin(a) * 0.32), 0.012, sides=4, mat="metal_rust", caps=False, lods=NEAR)
+s.pop()
+s.tube((0, 4.85, -5.12), (0, 2.75, -5.12), 0.012, sides=4, mat="metal_rust", caps=False)
+s.beam((0, 2.75, -5.12), (0, 2.45, -5.12), 0.07, 0.10, "metal_rust")
+hoop(s, (0, 2.36, -5.12), 0.09, 0.018, "x", 8)
+for dx, dz in ((-0.45, -0.35), (0.45, -0.35), (0.45, 0.35), (-0.45, 0.35)):
+    s.tube((0, 2.30, -5.12), (dx, 1.62, -5.12 + dz), 0.010, sides=4, mat="planks_weathered", tint=(0.8, 0.7, 0.5), caps=False, lods=NEAR)
+crate(s, 0, 0.95, -5.12, (1.0, 0.68, 0.8), 0.0)
+s.pop()
+crate(s, -1.35, 0, 15.3, (2.5, 0.84, 1.35), 0.08, (0.66, 0.60, 0.52))
+crate(s, -1.95, 0.84, 15.32, (1.25, 0.80, 1.15), 0.02, (0.74, 0.66, 0.54))
+s.drum(0.3, 14.0, mat="metal_painted", tint=(0.45, 0.55, 0.62))
+coil(s, -3.0, 0.0, 16.2, 0.34, 5)
+
 s.spot((X0 + 1.0, HF + 0.02, Z0 + 0.85), 0.0)
-s.spot((X1 - 3.4, HF + 0.02, Z1 - 0.65), 0.0)
-p = dir_of(60) * 2.70 + Vector((TX, B, TZ))
-s.spot(p, -math.radians(60))
-s.spot((-6.3, 0.0, -9.6), 0.9)
-s.spot((11.6, 0.0, 0.3), 1.2)
-s.spot((-5.0, 0.0, 10.2), 0.1)
-s.spot((7.6, 0.0, 9.6), 0.5)
+s.push(TX, 0, TZ)
+# La del balcón va primera: el guardia arma su ronda con los primeros lugares de botín, y así sube a mirar.
+s.spot(dir_of(60) * 2.70 + Vector((0, B, 0)), -math.radians(60))
+s.spots.insert(0, s.spots.pop())
+p = dir_of(312) * 1.50 + Vector((0, U, 0))
+s.spot(p, -math.radians(312), grade=2)
+s.pop()
+stretch(s)
 s.save(OUT, DATA, "faro")

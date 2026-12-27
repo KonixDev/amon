@@ -13,7 +13,19 @@ import { createWorld, heightAt, sitesOf, waterLevelAt } from '../../mundo.ts'
 import { TestServer, check, eventually, look, netOf, openChrome, press, scenario, select, shot, stateOf, submitEntry, waitForGame } from './lib.ts'
 import type { Amon } from './lib.ts'
 
-const SEED = 7
+/** La primera semilla desde la 7 en la que un camino llega a la estación: en algunas queda sola en una isla. */
+function seedWithRoad(): number {
+  for (let seed = 7; seed < 60; seed++) {
+    const w = createWorld({ seed, size: 2048 })
+    const at = sitesOf(w).find((s) => s.kind === 'RailStation')
+    const { roads } = w.globals
+    for (let i = 0; at && i < roads.length; i += 8) {
+      if ((Math.hypot(roads[i]! - at.x, roads[i + 1]! - at.z) < at.radius) !== (Math.hypot(roads[i + 4]! - at.x, roads[i + 5]! - at.z) < at.radius)) return seed
+    }
+  }
+  throw new Error('ninguna semilla tiene la estación con camino')
+}
+const SEED = seedWithRoad()
 const world = createWorld({ seed: SEED, size: 2048 })
 const server = new TestServer(SEED, 2048)
 const old = new TestServer(Number(process.env['AMON_PARTIDA_SEMILLA'] ?? 1), 4096)

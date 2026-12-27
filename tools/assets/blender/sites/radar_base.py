@@ -1,4 +1,5 @@
-"""Base de radar abandonada: antena parabolica sobre un cerro, bunker semienterrado, casilla con azotea, torres y cerco roto.
+"""Base de radar abandonada: antena parabolica sobre un cerro, bunker semienterrado, casilla con azotea, torres y cerco roto;
+y, unidos por pasarelas, torre de control, radomo, hangar con un helicóptero, barraca y un polvorín tapado de tierra.
 
     blender -b --factory-startup -P radar_base.py -- <carpeta de salida> <carpeta blood/sites>
 
@@ -15,6 +16,9 @@ import numpy as np
 from mathutils import Matrix, Vector, noise
 from mathutils.bvhtree import BVHTree
 from common_site import BOTH, FAR, NEAR, UV, Site, lerp
+from parts_heavy import (OLIVE, army_truck, bar, booth, catwalk, flight, helicopter, leg, masonry, pierced, rails, sandbags, slab, spool, tin_roof)
+from parts_loader import patch
+from parts_rock import surf
 from parts_secure import ELITE, FUSE_BOX, FUSE_SEC, MILITARY, RED, SWITCH, conduit, doorway, plate
 
 OUT, DATA = sys.argv[sys.argv.index("--") + 1:][:2]
@@ -577,7 +581,6 @@ generator(-3.2, FLOOR, 6.9, 0.0)
 for x, z in ((-4.7, 2.6), (-4.65, 3.25), (-4.0, 2.6)):
     s.drum(x, z, FLOOR, mat="metal_rust", tint=s.tint(0.2, 0.8))
 s.spot((-2.2, FLOOR, 2.75), 0.0)
-s.spot((3.0, FLOOR, 2.9), 0.0)
 # Sala de control: la puerta roja, lo mejor del juego y el tablero, que esta en el cuarto del generador.
 with s.aside(72):
     s.push(1.1, FLOOR, 8.8)
@@ -659,11 +662,13 @@ for i in range(16):
     s.poly([(math.cos(a) * r, 3.96, math.sin(a) * r) for a, r in ((a0, 1.4), (a1, 1.4), (a1, 2.7), (a0, 2.7))], (0, -1, 0), [(0, 0), (.4, 0), (.4, .6), (0, .6)], "metal_rust", (0.5, 0.45, 0.42))
     if i % 2 == 0:
         s.tube((math.cos(a0) * 1.55, 3.1, math.sin(a0) * 1.55), (math.cos(a0) * 2.6, 3.95, math.sin(a0) * 2.6), 0.03, sides=5, mat="metal_rust", caps=False)
-s.rail([(math.cos(math.pi / 8 * i) * 2.65, math.sin(math.pi / 8 * i) * 2.65) for i in range(1, 17)], 4.0, every=1.1, solid=False)
-for q in (-0.22, 0.22):
-    s.tube((2.72, 1.4, q), (2.72, 5.0, q), 0.025, sides=6, mat="metal_rust", caps=False)
-for k in range(12):
-    s.tube((2.72, 1.65 + k * 0.28, -0.22), (2.72, 1.65 + k * 0.28, 0.22), 0.014, sides=5, mat="metal_rust", caps=False, lods=NEAR)
+with s.discard():
+    # La baranda chica y la escalera de gato de antes: ahora la plataforma es más ancha y se camina (al final del archivo).
+    s.rail([(math.cos(math.pi / 8 * i) * 2.65, math.sin(math.pi / 8 * i) * 2.65) for i in range(1, 17)], 4.0, every=1.1, solid=False)
+    for q in (-0.22, 0.22):
+        s.tube((2.72, 1.4, q), (2.72, 5.0, q), 0.025, sides=6, mat="metal_rust", caps=False)
+    for k in range(12):
+        s.tube((2.72, 1.65 + k * 0.28, -0.22), (2.72, 1.65 + k * 0.28, 0.22), 0.014, sides=5, mat="metal_rust", caps=False, lods=NEAR)
 
 # Horquilla, contrapesos y eje de elevacion, girados hacia donde mira el plato.
 s.push(0, 0, 0, heading)
@@ -772,7 +777,6 @@ s.pop()
 s.chunk("c03")
 s.box((-2.6, 2.1, -1.6), (0.9, 1.4, 0.45), "metal_painted", (0.45, 0.48, 0.42), BOTH, step=0.4, solid=True)
 s.cable((-2.6, 2.75, -1.5), (-1.2, 4.0, -0.7), 0.3, 0.03)
-s.spot((-2.9, 1.4, 1.6), 0.8)
 s.pop()
 
 # --- Casilla ----------------------------------------------------------------------------------------------------------
@@ -793,7 +797,9 @@ for a, b in (((0, -2.9), (9.8, 0.22)), ((0, 2.9), (9.8, 0.22))):
     s.block((a[0], 3.55, a[1]), (b[0], 0.26, b[1]), "concrete_worn", None, 0.5, 0.05)
 for x in (-4.8, 4.8):
     s.block((x, 3.55, 0), (0.22, 0.26, 5.6), "concrete_worn", None, 0.5, 0.05)
-s.rail([(-4.75, -2.85), (4.75, -2.85), (4.75, 2.85), (-1.0, 2.85)], 3.66)
+with s.discard():
+    # Ahora se abre para las pasarelas: está más abajo, con ellas.
+    s.rail([(-4.75, -2.85), (4.75, -2.85), (4.75, 2.85), (-1.0, 2.85)], 3.66)
 s.push(-0.75, Y0, -2.36, math.radians(-70))
 s.box((0.48, 1.03, 0), (0.95, 2.05, 0.05), "metal_rust", (0.85, 0.75, 0.68), BOTH, step=0.4)
 s.solid((0.48, 1.03, 0), (0.95, 2.05, 0.08))
@@ -1046,7 +1052,6 @@ generator(10.6, height(10.6, 24.6) - 0.05, 24.6, 0.5)
 pallet(9.6, 19.4, 3, 0.4)
 crate(9.0, height(9.0, 17.6), 17.6, yaw=0.5)
 s.cable((9.6, 6.2, 24.4), (6.0, 6.6, 23.6), 0.6, 0.03)
-s.spot((-9.2, 0.0, -45.2), 0.4)
 
 # --- Pasto sobre el cerro ----------------------------------------------------------------------------------------------
 
@@ -1101,6 +1106,585 @@ for _ in range(9000):
     tuft(x, z, R.uniform(0.7, 1.35))
     count += 1
 
+
+# ==================================================================================================================================
+# Lo que se agrega a la base: torre de control, radomo, hangar con el helicóptero, barraca, polvorín tapado de tierra, generadores,
+# entrada con garitas y las pasarelas que unen los techos. Con su propio azar: no mueve nada de lo de antes.
+
+
+def frame(x, y, z, yaw):
+    """De los metros de un cuerpo girado a los del sitio."""
+    m = Matrix.Translation((x, y, z)) @ Matrix.Rotation(yaw, 4, "Y")
+    return lambda a, b, c: m @ Vector((a, b, c))
+
+
+def trestle(p, side, wide=0.75):
+    """Pata doble bajo una pasarela, apoyada en el cerro."""
+    feet = []
+    for e in (-1, 1):
+        top = p + side * e * wide - Vector((0, 0.25, 0))
+        ground = height(top.x, top.z)
+        base = Vector((top.x, ground - 0.3, top.z)) + side * e * 0.03 * (top.y - ground)
+        bar(s, base, top, 0.14, None)
+        s.box((base.x, ground, base.z), (0.5, 0.4, 0.5), "concrete_worn", s.tint(0.05, 0.85), BOTH, step=9)
+        s.solid(((base.x + top.x) / 2, (ground + top.y) / 2, (base.z + top.z) / 2), (0.2, top.y - ground, 0.2))
+        feet.append((base, top))
+    (a, b), (c, d) = feet
+    bar(s, a.lerp(b, 0.15), c.lerp(d, 0.92), 0.07, None)
+    bar(s, c.lerp(d, 0.15), a.lerp(b, 0.92), 0.07, None)
+
+
+def walkway(a, b, wide=1.35, posts=(0.33, 0.67)):
+    catwalk(s, a, b, wide, (1, 1), "metal_rust", (0.72, 0.66, 0.6))
+    d = Vector((b.x - a.x, 0, b.z - a.z)).normalized()
+    for t in posts:
+        trestle(a.lerp(b, t), Vector((-d.z, 0, d.x)))
+
+
+SHELLS = (0.44, 0.46, 0.34)
+
+with s.aside(91):
+    # --- Torre de control: tres tramos de escalera por dentro y un piso de vidrio arriba de todo ----------------------------------------------
+    TOWER = (-36.0, 0.0, 14.0, 0.68)
+    s.chunk("c16")
+    s.push(*TOWER)
+    H, C = 2.5, 12.0
+    s.block((0, 0.0, 0), (5.7, 0.4, 5.7), "concrete_mossy", (0.8, 0.8, 0.78), 1.4, 0.04, skip=("-y",))
+    s.solid((0, 0.0, 0), (5.3, 0.4, 5.3))
+    slits = [(2.0, 2.4, 2.9, 3.6), (2.0, 6.4, 2.9, 7.6), (2.0, 10.0, 2.9, 11.0)]
+    for a, b, holes in (((-H, -H), (H, -H), slits), ((-H, H), (H, H), [(2.0, 4.6, 2.9, 5.6), (2.0, 8.4, 2.9, 9.4)]), ((-H, -H + 0.15), (-H, H - 0.15), [(2.0, 5.4, 2.8, 6.4)]),
+                        ((H, -H + 0.15), (H, H - 0.15), [(0.2, 0.2, 1.3, 2.35), (0.2, 4.13, 1.3, 6.3)])):
+        s.wall(a, b, 0.0, C - 0.2, 0.3, holes=holes, step=1.25, plugs=False, base=0.95, solid=False)
+        pierced(s, a, b, 0.0, C - 0.2, holes, 0.3)
+    G = 0.2
+    for k in range(3):
+        y0 = G if k == 0 else 4.0 * k + G * (1 - k / 3)
+        y1 = 4.0 * (k + 1) + G * (1 - (k + 1) / 3) if k < 2 else C
+        ym = (y0 + y1) / 2
+        flight(s, (-1.45, y0, -1.15), (-1.45, ym, 1.1), 1.55, (1, 0), "concrete_worn", (0.72, 0.72, 0.7))
+        flight(s, (1.45, ym, 1.1), (1.45, y1, -1.15), 1.55, (1, 0), "concrete_worn", (0.72, 0.72, 0.7))
+        slab(s, (0, ym - 0.08, 1.72), (4.7, 0.16, 1.26), "concrete_worn", (0.7, 0.7, 0.68))
+        if k < 2:
+            slab(s, (0, y1 - 0.08, -1.75), (4.7, 0.16, 1.22), "concrete_worn", (0.7, 0.7, 0.68))
+            rails(s, [(-0.62, y1, -1.17), (0.62, y1, -1.17)])
+        rails(s, [(-0.62, ym, 1.12), (0.62, ym, 1.12)])
+    # El piso de vidrio: vuela 1,3 m por lado sobre el fuste.
+    s.chunk("c17")
+    Q = 3.7
+    for (x0, x1, z0, z1) in ((-Q, Q, -Q, -1.15), (-Q, Q, 2.3, Q), (-Q, -2.3, -1.15, 2.3), (2.3, Q, -1.15, 2.3), (-2.3, 0.62, -1.15, -0.25)):
+        slab(s, ((x0 + x1) / 2, C - 0.1, (z0 + z1) / 2), (x1 - x0, 0.2, z1 - z0), "concrete_worn", (0.74, 0.74, 0.71))
+    for e in (-1, 1):
+        s.block((e * Q, C - 0.12, 0), (0.24, 0.5, 2 * Q + 0.24), "concrete_mossy", None, 1.4, 0.05)
+        s.block((0, C - 0.12, e * Q), (2 * Q - 0.24, 0.5, 0.24), "concrete_mossy", None, 1.4, 0.05)
+        for z in (-1.6, 0, 1.6):
+            bar(s, (e * 2.6, C - 1.5, z), (e * (Q - 0.1), C - 0.3, z), 0.16, 0.2, "concrete_worn", (0.7, 0.7, 0.68))
+    rails(s, [(-2.3, C, -0.2), (0.6, C, -0.2), (0.6, C, -1.12)])
+    rails(s, [(-2.3, C, -0.2), (-2.3, C, 2.3), (2.3, C, 2.3), (2.3, C, -1.12)])
+    lo, hi = Q - 0.08, Q + 0.22
+    for a, b in (((-1, -1), (1, -1)), ((1, -1), (1, 1)), ((1, 1), (-1, 1)), ((-1, 1), (-1, -1))):
+        p0, p1 = Vector((a[0] * lo, C, a[1] * lo)), Vector((b[0] * lo, C, b[1] * lo))
+        q0, q1 = Vector((a[0] * hi, C + 2.75, a[1] * hi)), Vector((b[0] * hi, C + 2.75, b[1] * hi))
+        out = Vector(((a[0] + b[0]) / 2, 0.1, (a[1] + b[1]) / 2))
+        n = out.normalized() * 0.05
+        for way, tint in ((1, OLIVE), (-1, (0.6, 0.6, 0.55))):
+            patch(s, p0 + n * way, p1 + n * way, p1.lerp(q1, 0.33) + n * way, p0.lerp(q0, 0.33) + n * way, out * way, "metal_painted", tint, BOTH, 1.6)
+        for i in range(6):
+            t = i / 5
+            bar(s, p0.lerp(p1, t).lerp(q0.lerp(q1, t), 0.33), q0.lerp(q1, t), 0.11 if i in (0, 5) else 0.07, None, "metal_painted", (0.42, 0.45, 0.38))
+        bar(s, p0.lerp(q0, 0.34), p1.lerp(q1, 0.34), 0.12, 0.08, "metal_painted", (0.42, 0.45, 0.38))
+        for i in range(5):
+            if R.random() < 0.22:
+                continue
+            q = [p0.lerp(p1, i / 5).lerp(q0.lerp(q1, i / 5), 0.35), p0.lerp(p1, (i + 1) / 5).lerp(q0.lerp(q1, (i + 1) / 5), 0.35), q0.lerp(q1, (i + 1) / 5), q0.lerp(q1, i / 5)]
+            if R.random() < 0.35:
+                q[2] = q[1].lerp(q[2], R.uniform(0.25, 0.6))
+                q[3] = q[0].lerp(q[3], R.uniform(0.15, 0.8))
+            s.poly(q, out, [((v.x + v.z) * UV, v.y * UV) for v in q], "glass_dirty", (1, 1, 1), BOTH)
+        c = (p0 + p1) / 2
+        s.solid((c.x + out.x * 0.12, C + 1.3, c.z + out.z * 0.12), (abs(p1.x - p0.x) + 0.3, 2.9, abs(p1.z - p0.z) + 0.3))
+    s.block((0, C + 2.9, 0), (2 * hi + 0.7, 0.3, 2 * hi + 0.7), "concrete_mossy", (0.86, 0.86, 0.84), 1.6, 0.07)
+    s.solid((0, C + 2.9, 0), (2 * hi + 0.7, 0.3, 2 * hi + 0.7))
+    # Consolas mirando a la pista, y lo mejor en la punta de atrás.
+    s.box((0.2, C + 0.42, -3.05), (4.2, 0.84, 0.7), "metal_painted", OLIVE, BOTH, True, 1.4)
+    for i in range(4):
+        s.box((-1.3 + i * 1.0, C + 1.02, -3.15), (0.62, 0.42, 0.4), "metal_painted", [c * R.uniform(0.8, 1.1) for c in OLIVE], NEAR, step=9)
+        s.box((-1.3 + i * 1.0, C + 1.03, -2.94), (0.44, 0.28, 0.02), "timber_dark", (0.10, 0.16, 0.12), NEAR, step=9)
+    s.box((-3.1, C + 0.5, 0.9), (0.6, 1.0, 1.6), "metal_painted", (0.5, 0.5, 0.46), BOTH, True, 9)
+    s.spot((2.75, C, 2.95), 0.0, 2)
+    s.lantern(-0.6, C + 2.1, -1.9, reach=16.0)
+    s.tube((-2.4, C + 3.05, 2.4), (-2.4, C + 8.2, 2.4), 0.07, 0.03, sides=6, mat="metal_rust")
+    for k in range(3):
+        s.tube((-3.0, C + 5.0 + k * 0.9, 2.4), (-1.8, C + 5.0 + k * 0.9, 2.4), 0.025, sides=4, mat="metal_rust", caps=False)
+    s.tube((1.6, C + 3.05, 0), (1.6, C + 4.0, 0), 0.16, sides=8, mat="metal_rust")
+    s.push(1.6, C + 4.25, 0, 0.7)
+    for flip in (False, True):
+        surf(s, lambda u, v: (u * 1.9, v * 0.42, 0.35 * (1 - u * u) - 0.25 * v * v), [-1 + i / 4 for i in range(9)], [-1, 0, 1], "metal_painted", (0.66, 0.30, 0.22) if flip else (0.75, 0.72, 0.66), BOTH, lambda u, v, p: (p.x * UV, p.y * UV), flip=flip)
+    s.pop()
+    s.tube((2.9, C + 3.05, 2.9), (2.9, C + 3.45, 2.9), 0.1, sides=8, mat="lamp_glow", tint=(1, 0.4, 0.25))
+    s.lamp((2.9, C + 3.6, 2.9), 24.0, 0xFF5A34)
+    s.pop()
+
+    # --- Pasarela de la torre al techo del puesto de guardia, y el nido de bolsas que quedó arriba ----------------------------------------------
+    s.chunk("c18")
+    at_tower, at_guard = frame(*TOWER), frame(GUARD[0], GUARD[2], GUARD[1], -0.2)
+    a, b = at_tower(2.35, 4.13, -1.75), at_guard(-2.35, 2.82, -0.3)
+    walkway(a, b, 1.35, (0.3, 0.62))
+    s.push(GUARD[0], GUARD[2] + 2.82, GUARD[1], -0.2)
+    sandbags(s, 0.2, -1.75, math.pi / 2, 3.4, 4)
+    sandbags(s, 2.15, -0.4, 0.0, 2.4, 4)
+    s.pop()
+
+    # --- Techo de la casilla: escaleras, y de ahí dos pasarelas: al plato y al radomo --------------------------------------------------------------
+    s.chunk("c19")
+    at_hut = frame(HUT[0], HUT[2], HUT[1], 0.16)
+    foot = at_hut(-13.0, 0, 0.9)
+    s.push(HUT[0], HUT[2], HUT[1], 0.16)
+    low = height(foot.x, foot.z) - HUT[2]
+    flight(s, (-13.0, low - 0.05, 0.9), (-9.75, 2.24, 0.9), 1.4)
+    flight(s, (-7.1, 2.24, -0.42), (-5.08, 3.69, -0.42), 1.2)
+    rails(s, [(-9.6, 2.24, -1.2), (-5.2, 2.24, -1.2)])
+    rails(s, [(-9.65, 2.24, 0.1), (-9.65, 2.24, -1.2)])
+    rails(s, [(-4.75, 3.43, -1.15), (-4.75, 3.43, -2.85), (4.75, 3.43, -2.85), (4.75, 3.43, -0.85)])
+    rails(s, [(4.75, 3.43, 0.85), (4.75, 3.43, 2.85), (-1.6, 3.43, 2.85)])
+    sandbags(s, 2.6, -2.2, math.pi / 2, 2.4, 3, 3.43)
+    s.pop()
+    # Plataforma nueva alrededor del pie del plato, del lado de atrás.
+    s.push(DISH[0], DISH[2], DISH[1])
+    back = math.atan2(-AXIS.z, -AXIS.x)
+    ring = [back + math.radians(-118 + 236 * i / 14) for i in range(15)]
+    pt = lambda a, r, y: Vector((math.cos(a) * r, y, math.sin(a) * r))
+    RIN, ROUT, PY = 1.9, 3.95, 4.02
+    entry = at_hut(-3.4, 3.69, 2.95)
+    toward = math.atan2(entry.z - DISH[1], entry.x - DISH[0])
+    for a0, a1 in zip(ring, ring[1:]):
+        q = [pt(a0, RIN, PY), pt(a1, RIN, PY), pt(a1, ROUT, PY), pt(a0, ROUT, PY)]
+        s.poly(q, (0, 1, 0), [(p.x * UV, p.z * UV) for p in q], "metal_rust", (0.72, 0.66, 0.6))
+        s.poly([p - Vector((0, 0.09, 0)) for p in q], (0, -1, 0), [(p.x * UV, p.z * UV) for p in q], "metal_rust", (0.45, 0.4, 0.37))
+        mid = (a0 + a1) / 2
+        s.poly([q[2], q[3], q[3] - Vector((0, 0.18, 0)), q[2] - Vector((0, 0.18, 0))], pt(mid, 1, 0), [(0, 0), (0.5, 0), (0.5, 0.09), (0, 0.09)], "metal_rust", (0.7, 0.64, 0.58))
+        s.solid(pt(mid, (RIN + ROUT) / 2, PY - 0.1), (2 * ROUT * math.tan((a1 - a0) / 2) - 0.02, 0.2, ROUT - RIN), math.pi / 2 - mid)
+        bar(s, pt(a0, 1.6, 2.9), pt(a0, ROUT - 0.15, PY - 0.14), 0.09)
+        near = abs((mid - toward + math.pi) % (2 * math.pi) - math.pi)
+        if near > 0.24:
+            rails(s, [pt(a0, ROUT - 0.05, PY), pt(a1, ROUT - 0.05, PY)])
+    for a in (ring[0], ring[-1]):
+        rails(s, [pt(a, RIN + 0.1, PY), pt(a, ROUT - 0.05, PY)])
+    # Del lado contrario al de la llegada, para tener que dar la vuelta.
+    far = ring[-2] if abs((ring[-2] - toward + math.pi) % (2 * math.pi) - math.pi) > abs((ring[1] - toward + math.pi) % (2 * math.pi) - math.pi) else ring[1]
+    c = pt(far, 3.05, PY)
+    s.spot((c.x, c.y, c.z), math.pi / 2 - far, 1)
+    end = pt(toward, ROUT - 0.1, PY)
+    s.pop()
+    walkway(entry, Vector((DISH[0], DISH[2], DISH[1])) + end, 1.35, (0.5,))
+
+    # --- Radomo: esfera de paneles sobre un tambor de hormigón -------------------------------------------------------------------------------------
+    s.chunk("c20")
+    RX, RZ, RY, BR = 46.0, 1.0, 5.4, 6.2
+    exit_at = at_hut(4.85, 3.69, 0.0)
+    door = math.atan2(exit_at.z - RZ, exit_at.x - RX)
+    s.push(RX, 0, RZ)
+    N = 16
+    for i in range(N):
+        a0, a1 = door + 2 * math.pi * (i - 0.5) / N, door + 2 * math.pi * (i + 0.5) / N
+        for r, y0, y1, mat, k in ((5.0, -0.3, RY - 0.45, "concrete_worn", 0.92), (5.45, RY - 0.45, RY - 0.02, "concrete_mossy", 0.95)):
+            q = [pt(a0, r, y0), pt(a1, r, y0), pt(a1, r, y1), pt(a0, r, y1)]
+            for h0, h1 in (((0, 0.5), (0.5, 1)) if y1 > y0 + 2 else ((0, 1),)):
+                p = [q[0].lerp(q[3], h0), q[1].lerp(q[2], h0), q[1].lerp(q[2], h1), q[0].lerp(q[3], h1)]
+                w = 2 * r * math.sin(math.pi / N) * UV
+                s.poly(p, pt((a0 + a1) / 2, 1, 0), [(i * w, p[0].y * UV), (i * w + w, p[0].y * UV), (i * w + w, p[2].y * UV), (i * w, p[2].y * UV)], mat, s.tint(0.05, k))
+        q = [pt(a0, 5.45, RY - 0.02), pt(a1, 5.45, RY - 0.02), Vector((0, RY - 0.02, 0))]
+        s.poly(q, (0, 1, 0), [(p.x * UV, p.z * UV) for p in q], "concrete_worn", (0.72, 0.72, 0.7))
+        q = [pt(a0, 5.45, RY - 0.45), pt(a1, 5.45, RY - 0.45), pt(a1, 5.0, RY - 0.45), pt(a0, 5.0, RY - 0.45)]
+        s.poly(q, (0, -1, 0), [(p.x * UV, p.z * UV) for p in q], "concrete_worn", (0.5, 0.5, 0.48))
+    for k in range(4):
+        w = 5.45 * math.cos(math.pi / 8)
+        s.solid((0, RY / 2 - 0.12, 0), (2 * w, RY + 0.2, 2 * w * math.tan(math.pi / 8)), -door + k * math.pi / 4)
+    CY = RY + 3.4
+    lats = [math.radians(v) for v in (-33, -10, 12, 33, 54, 74)]
+    ball = lambda a, f, r=BR: Vector((math.cos(a) * math.cos(f) * r, CY + math.sin(f) * r, math.sin(a) * math.cos(f) * r))
+    gone = {(0, 0), (0, 1), (5, 3), (6, 3), (6, 4), (11, 2), (2, 4), (13, 3)}
+    for i in range(N):
+        a0, a1 = door + 2 * math.pi * (i - 0.5) / N, door + 2 * math.pi * (i + 0.5) / N
+        for k, (f0, f1) in enumerate(zip(lats, lats[1:])):
+            q = [ball(a0, f0), ball(a1, f0), ball(a1, f1), ball(a0, f1)]
+            bar(s, q[0], q[3], 0.09, None, "metal_painted", (0.55, 0.56, 0.54))
+            bar(s, q[3], q[2], 0.07, None, "metal_painted", (0.55, 0.56, 0.54))
+            if (i, k) in gone:
+                continue
+            shade, whole = R.uniform(0.84, 1.04), R.random() < 0.86
+            mid = sum(q, Vector()) / 4 - Vector((0, CY, 0))
+            # Los sanos toman un pedazo de la pintura donde casi no hay óxido, muy ampliado; los otros, la chapa entera.
+            size, u0, v0 = (0.035, R.uniform(0.122, 0.150), R.uniform(0.725, 0.765)) if whole else (1.1, i * 0.37, k * 0.23)
+            for way, tint in ((1, (0.96 * shade, 0.94 * shade, 0.88 * shade)), (-1, (0.62 * shade, 0.62 * shade, 0.58 * shade))):
+                n = mid.normalized() * (0.02 * way)
+                s.poly([p + n for p in q], mid * way, [(u0 + u * size, v0 + v * size) for u, v in ((0, 0), (1, 0), (1, 1), (0, 1))], "metal_painted", tint)
+        a = (a0 + a1) / 2
+        for r, y0, y1 in ((5.95, RY, RY + 4.6), (5.0, RY + 4.6, RY + 7.4)):
+            if i == 0 and y0 == RY:
+                y0 = RY + 3.5
+            if y0 > RY + 4 and any((i, k) in gone for k in (3, 4)):
+                continue
+            c = pt(a, r, (y0 + y1) / 2)
+            s.solid((c.x, c.y, c.z), (0.24, y1 - y0, 2 * r * math.tan(math.pi / N)), -a)
+    s.solid((0, CY + 6.1, 0), (6.5, 0.4, 6.5))
+    top = [ball(door + 2 * math.pi * (i - 0.5) / N, lats[-1]) for i in range(N)]
+    for p, q in zip(top, top[1:] + top[:1]):
+        s.poly([p, q, Vector((0, CY + BR, 0))], (0, 1, 0), [(0, 0), (0.4, 0), (0.2, 0.6)], "metal_painted", (0.85, 0.85, 0.8))
+        s.poly([p, q, Vector((0, CY + BR - 0.03, 0))], (0, -1, 0), [(0, 0), (0.4, 0), (0.2, 0.6)], "metal_painted", (0.5, 0.5, 0.46))
+    # Adentro: el radar chico parado sobre su pedestal, tableros contra la curva y la caja del otro lado.
+    s.tube((0, RY, 0), (0, RY + 1.9, 0), 0.75, 0.5, sides=12, mat="metal_painted", tint=OLIVE)
+    s.solid((0, RY + 1.2, 0), (1.3, 2.4, 1.3))
+    s.push(0, RY + 3.0, 0, -door + 0.6)
+    bar(s, (0, -1.1, 0), (0, 0.4, 0), 0.4, None, "metal_painted", OLIVE)
+    for flip in (False, True):
+        surf(s, lambda u, v: (u * 2.7, v * 0.9 + 0.3, 0.8 - 0.6 * (1 - u * u) - 0.25 * (1 - v * v)), [-1 + i / 5 for i in range(11)], [-1, -0.4, 0.4, 1], "metal_painted", (0.52, 0.55, 0.45) if flip else (0.72, 0.70, 0.62), BOTH, lambda u, v, p: (p.x * UV, p.y * UV), flip=flip)
+    bar(s, (0, -0.4, 0.4), (0, 0.2, 2.0), 0.1)
+    s.box((0, 0.3, 2.0), (0.9, 0.3, 0.25), "metal_rust", None, BOTH, step=9)
+    s.pop()
+    for k in (3, 4.2, 11.5, 12.7):
+        a = door + 2 * math.pi * k / N
+        c = pt(a, 4.55, RY)
+        s.push(c.x, c.y, c.z, math.pi / 2 - a)
+        s.box((0, 0.85, 0), (1.2, 1.7, 0.6), "metal_painted", [v * R.uniform(0.85, 1.1) for v in OLIVE], BOTH, True, 9)
+        s.box((0, 1.25, -0.31), (0.9, 0.5, 0.03), "timber_dark", (0.12, 0.16, 0.13), NEAR, step=9)
+        for i in range(5):
+            s.box((-0.4 + i * 0.2, 0.75, -0.315), (0.08, 0.06, 0.03), "metal_painted", R.choice([(0.7, 0.2, 0.15), (0.75, 0.7, 0.5), (0.2, 0.2, 0.2)]), NEAR, step=9)
+        s.pop()
+    c = pt(door + math.pi, 3.9, RY)
+    s.spot((c.x, c.y, c.z), math.pi / 2 - door, 2)
+    lit = pt(door + math.pi * 0.72, 3.4, RY)
+    s.lantern(lit.x, RY + 3.2, lit.z, reach=16.0)
+    s.pop()
+    walkway(exit_at, Vector((RX, RY, RZ)) + pt(door, 5.3, 0), 1.35)
+
+    # --- Hangar de medio caño, con el helicóptero a medio desarmar ------------------------------------------------------------------------------------
+    s.chunk("c21")
+    HANGAR = (39.0, 0.0, -17.0, 0.57)
+    s.push(*HANGAR)
+    ARC = [(-6.5, 0.0), (-6.4, 2.5), (-5.2, 4.8), (-2.8, 6.3), (0.0, 6.8), (2.8, 6.3), (5.2, 4.8), (6.4, 2.5), (6.5, 0.0)]
+    DEEP = 6.5
+    s.box((0, 0.0, 0), (13.6, 0.24, 2 * DEEP + 0.6), "concrete_worn", (0.72, 0.72, 0.69), BOTH, step=2.4, skip=("-y",))
+    s.solid((0, 0.0, 0), (13.6, 0.24, 2 * DEEP + 0.6))
+    for i in range(7):
+        z0, z1 = -DEEP + 2 * DEEP * i / 7, -DEEP + 2 * DEEP * (i + 1) / 7
+        for k, ((x0, y0), (x1, y1)) in enumerate(zip(ARC, ARC[1:])):
+            if (i, k) in ((2, 5), (3, 5), (5, 2), (3, 1)):
+                continue
+            mat, tint = R.choice(["corrugated_rust", "corrugated_grey", "corrugated_grey"]), s.tint(0.12, 0.9)
+            n = Vector((-(y1 - y0), x1 - x0, 0)).normalized()
+            L = math.hypot(x1 - x0, y1 - y0)
+            for way, off in ((1, 0.0), (-1, -0.04)):
+                q = [Vector((x0, y0, z0)) + n * off, Vector((x1, y1, z0)) + n * off, Vector((x1, y1, z1)) + n * off, Vector((x0, y0, z1)) + n * off]
+                s.poly(q, n * way, [(0, k * L * UV), (0, (k + 1) * L * UV), ((z1 - z0) * UV, (k + 1) * L * UV), ((z1 - z0) * UV, k * L * UV)], mat, tint if way > 0 else [c * 0.62 for c in tint])
+        for (x0, y0), (x1, y1) in zip(ARC, ARC[1:]):
+            bar(s, (x0 * 0.975, y0 * 0.975, z0), (x1 * 0.975, y1 * 0.975, z0), 0.09, 0.16, "metal_rust")
+    for x, y, w, h in ((6.48, 1.3, 0.25, 2.7), (5.95, 3.6, 0.9, 2.2), (4.2, 5.6, 2.2, 1.5)):
+        for e in (-1, 1):
+            s.solid((e * x, y, 0), (w, h, 2 * DEEP))
+    s.solid((0, 6.6, 0), (6.6, 0.7, 2 * DEEP))
+
+    def arch(x):
+        x = max(-6.49, min(6.49, x))
+        for (x0, y0), (x1, y1) in zip(ARC, ARC[1:]):
+            if x0 <= x <= x1:
+                return max(0.4, y0 + (y1 - y0) * (x - x0) / max(1e-6, x1 - x0))
+    s.sheet_wall((-6.5, -DEEP), (6.5, -DEEP), 0.1, 6, holes=[(3.6, 0, 10.6, 4.7)], out=1, rust=0.35, solid=False, top=lambda t: arch(-6.5 + 13 * t))
+    s.sheet_wall((-6.5, DEEP), (6.5, DEEP), 0.1, 6, holes=[(9.4, 0, 10.5, 2.25), (4.6, 3.6, 8.4, 5.0)], out=-1, rust=0.35, solid=False, top=lambda t: arch(-6.5 + 13 * t))
+    s.window((-1.9, DEEP), (1.9, DEEP), 3.6, 5.0, 4, 1, 0.6, "metal_rust")
+    for x0, x1, y0, y1, z in ((-6.5, -2.9, 0, 4.6, -DEEP), (4.1, 6.5, 0, 4.6, -DEEP), (-6.0, 6.0, 4.7, 6.2, -DEEP), (-6.5, 2.9, 0, 4.6, DEEP), (4.0, 6.5, 0, 4.6, DEEP), (2.9, 4.0, 2.25, 4.6, DEEP), (-4.5, 4.5, 4.6, 6.2, DEEP)):
+        s.solid(((x0 + x1) / 2, (y0 + y1) / 2, z), (x1 - x0, y1 - y0, 0.18))
+    # Un portón corrido, vencido hacia adelante.
+    s.push(-4.6, 0.1, -DEEP - 0.5, 0.05, -0.10)
+    s.box((0, 2.25, 0), (3.4, 4.5, 0.08), "corrugated_grey", (0.62, 0.68, 0.58), BOTH, step=1.7)
+    for y in (0.3, 2.2, 4.2):
+        s.box((0, y, -0.06), (3.4, 0.14, 0.05), "metal_rust", None, BOTH, step=9)
+    s.pop()
+    s.solid((-4.6, 2.3, -DEEP - 0.65), (3.4, 4.5, 0.5))
+    s.push(1.2, 0.12, -0.6, 0.12)
+    helicopter(s)
+    s.spot((0.0, 0.80, 1.08), 0.0, 1)
+    s.pop()
+    # La cola, sobre caballetes; el motor, en su cuna; andamio y tambores.
+    s.tube((-4.3, 1.25, -3.6), (-4.3, 1.45, 2.2), 0.46, 0.22, sides=12, mat="metal_painted", tint=OLIVE)
+    s.box((-4.3, 2.1, 2.5), (0.09, 1.7, 0.9), "metal_painted", OLIVE, BOTH, step=9)
+    s.box((-4.3, 1.45, 1.6), (1.7, 0.06, 0.5), "metal_painted", OLIVE, BOTH, step=9)
+    s.tube((-4.18, 2.4, 2.55), (-4.05, 2.4, 2.55), 0.1, sides=8, mat="metal_rust")
+    bar(s, (-4.05, 1.6, 2.55), (-4.05, 3.2, 2.55), 0.14, 0.04, "metal_painted", (0.35, 0.35, 0.33))
+    for z in (-2.6, 0.9):
+        for x in (-4.75, -3.85):
+            bar(s, (x, 0.1, z), (-4.3, 0.95, z), 0.09)
+        bar(s, (-4.8, 0.9, z), (-3.8, 0.9, z), 0.12)
+    s.solid((-4.3, 1.0, -0.6), (1.0, 1.9, 6.4))
+    s.box((4.6, 0.55, 3.6), (1.1, 0.7, 1.7), "metal_rust", (0.62, 0.6, 0.58), BOTH, True, 9)
+    s.tube((4.6, 1.1, 2.9), (4.6, 1.1, 4.2), 0.34, sides=10, mat="metal_rust", tint=(0.75, 0.72, 0.68))
+    for i in range(5):
+        s.tube((4.3 + 0.15 * i, 1.35, 3.2 + 0.2 * (i % 3)), (4.3 + 0.15 * i, 1.6, 3.2 + 0.2 * (i % 3)), 0.04, sides=6, mat="metal_rust", lods=NEAR)
+    s.box((5.2, 0.95, -1.0), (0.8, 0.08, 3.0), "planks_weathered", (0.6, 0.56, 0.48), BOTH, step=9)
+    for z in (-2.3, 0.3):
+        s.box((5.2, 0.5, z), (0.7, 0.8, 0.1), "metal_painted", OLIVE, BOTH, step=9)
+    s.solid((5.2, 0.55, -1.0), (0.8, 0.9, 3.0))
+    for i in range(7):
+        s.box((5.2 + R.uniform(-0.2, 0.2), 1.05, -2.2 + i * 0.4), (R.uniform(0.1, 0.3), R.uniform(0.08, 0.2), R.uniform(0.1, 0.3)), R.choice(["metal_rust", "metal_painted"]), s.tint(0.3, 0.6), NEAR, step=9)
+    for x, z in ((-5.4, 4.9), (-4.7, 5.3), (-5.3, 5.6)):
+        s.drum(x, z, 0.12, mat="metal_painted", tint=(0.40, 0.45, 0.32))
+    s.lantern(2.6, 4.3, -3.6, reach=18.0)
+    s.pop()
+
+    # --- Helipuerto delante del hangar -------------------------------------------------------------------------------------------------------------
+    s.chunk("c22")
+    s.push(28.5, 0, -34.5, 0.57)
+    for i in range(3):
+        for k in range(3):
+            s.box((-4.1 + i * 4.1, 0.0, -4.1 + k * 4.1), (4.06, 0.24 + R.uniform(-0.02, 0.02), 4.06), "concrete_worn", s.tint(0.07, 0.78), BOTH, step=4.1, skip=("-y",))
+    s.solid((0, 0.0, 0), (12.3, 0.24, 12.3))
+    for c, size in (((-1.5, 0.137, 0), (0.55, 0.012, 5.0)), ((1.5, 0.137, 0), (0.55, 0.012, 5.0)), ((0, 0.137, 0), (2.4, 0.012, 0.55))):
+        s.box(c, size, "whitewash", (0.9, 0.9, 0.86), BOTH, step=9)
+    for i in range(24):
+        a0, a1 = 2 * math.pi * i / 24, 2 * math.pi * (i + 1) / 24
+        if i % 6 == 5:
+            continue
+        q = [pt(a0, 4.9, 0.141), pt(a1, 4.9, 0.141), pt(a1, 5.3, 0.141), pt(a0, 5.3, 0.141)]
+        s.poly(q, (0, 1, 0), [(p.x * UV, p.z * UV) for p in q], "whitewash", (0.88, 0.80, 0.42))
+    for x in (-5.8, 5.8):
+        for z in (-5.8, 5.8):
+            s.tube((x, 0.12, z), (x, 0.3, z), 0.11, 0.08, sides=8, mat="metal_rust")
+    s.tube((7.4, -0.2, 4.6), (7.4, 5.4, 4.6), 0.06, 0.04, sides=6, mat="metal_painted", tint=(0.8, 0.76, 0.7))
+    s.solid((7.4, 2.6, 4.6), (0.14, 5.4, 0.14))
+    prev = Vector((7.4, 5.2, 4.6))
+    for k in range(4):
+        nxt = prev + Vector((0.5, -0.12 - 0.09 * k, 0.12))
+        s.tube(prev, nxt, 0.24 - 0.04 * k, 0.20 - 0.04 * k, sides=8, mat="canvas_worn", tint=(0.85, 0.34, 0.16) if k % 2 == 0 else (0.9, 0.88, 0.82), caps=k == 3)
+        prev = nxt
+    s.pop()
+    s.push(20.5, 0, -43.6, 1.25)
+    army_truck(s)
+    s.pop()
+    for x, z, lying in ((36.6, -31.0, None), (37.3, -30.6, None), (36.9, -30.1, None), (35.8, -29.7, 0.7)):
+        s.drum(x, z, lying=lying, mat="metal_painted", tint=(0.40, 0.45, 0.32))
+
+    # --- Barraca: cuchetas, armarios y, detrás de la pared rota, el cuarto del oficial ---------------------------------------------------------------
+    s.chunk("c23")
+    s.push(-41.0, 0, -12.0, -2.03)
+    BX, BZ, E, RG = 6.6, 3.0, 2.75, 4.2
+    BR_, IN = (0.74, 0.72, 0.62), (0.82, 0.82, 0.74)
+    s.box((0, 0.02, 0), (2 * BX + 0.4, 0.26, 2 * BZ + 0.4), "concrete_worn", (0.7, 0.7, 0.67), BOTH, step=2.4, skip=("-y",))
+    s.solid((0, 0.02, 0), (2 * BX + 0.4, 0.26, 2 * BZ + 0.4))
+    F = 0.15
+    front = [(1.4, F, 2.5, F + 2.15), (3.4, 1.15, 5.0, 2.15), (6.2, 1.15, 7.8, 2.15), (10.6, 1.15, 12.0, 2.15)]
+    rear_ = [(1.6, 1.15, 3.2, 2.15), (4.6, 1.15, 6.2, 2.15), (7.4, F, 8.4, F + 2.1)]
+    masonry(s, (-BX, -BZ), (BX, -BZ), F, E, front, 0.26, "plaster_damp", BR_)
+    masonry(s, (-BX, BZ), (BX, BZ), F, E, rear_, 0.26, "plaster_damp", BR_)
+    for x in (-BX, BX):
+        masonry(s, (x, -BZ), (x, BZ), F, E, [(2.3, 1.15, 3.7, 2.15)] if x < 0 else [], 0.26, "plaster_damp", BR_)
+        for way in (1, -1):
+            q = [(x + 0.12 * way, E, -BZ), (x + 0.12 * way, E, BZ), (x + 0.12 * way, RG, 0)]
+            s.poly(q, (way, 0, 0), [(p[2] * UV, p[1] * UV) for p in q], "planks_weathered", (0.66, 0.62, 0.52))
+        s.window((x, -BZ + 2.3), (x, -BZ + 3.7), 1.15, 2.15, 2, 1, 0.6) if x < 0 else None
+    for h in front[1:]:
+        s.window((-BX + h[0], -BZ), (-BX + h[2], -BZ), h[1], h[3], 2, 1, 0.55)
+    for h in rear_[:2]:
+        s.window((-BX + h[0], BZ), (-BX + h[2], BZ), h[1], h[3], 2, 1, 0.55)
+    tin_roof(s, (-BX - 0.5, RG + 0.06, 0), (2 * BX + 1.0, 0, 0), (0, -(RG - E) * 1.13, -BZ * 1.13), missing=0.10, base=0.85)
+    tin_roof(s, (-BX - 0.5, RG + 0.06, 0), (2 * BX + 1.0, 0, 0), (0, -(RG - E) * 1.13, BZ * 1.13), missing=0.0, base=0.85)
+    for x in (-4.4, -2.2, 0.0, 2.2, 4.4):
+        bar(s, (x, E, -BZ), (x, E, BZ), 0.1, 0.16, "timber_dark")
+        bar(s, (x, E, 0), (x, RG - 0.05, 0), 0.1, None, "timber_dark")
+    # Tabique con un boquete a mazazos: el cuarto del oficial no tiene otra entrada.
+    masonry(s, (2.6, -BZ + 0.13), (2.6, BZ - 0.13), F, E, [(3.3, F + 0.25, 4.6, F + 2.3)], 0.16, "plaster_damp", IN)
+    for y, z, w in ((0.5, 0.62, 0.5), (0.35, 1.5, 0.4), (0.33, 0.9, 0.3)):
+        s.box((2.2 + w * 0.4, y - 0.1, z - 0.3), (w, 0.2, 0.26), "brick_red", s.tint(0.1, 0.8), NEAR, step=9)
+
+    def bunk(x, z, yaw):
+        s.push(x, F, z, yaw)
+        for y in (0.42, 1.38):
+            s.box((0, y, 0), (0.85, 0.05, 1.95), "metal_rust", IRONISH, BOTH, step=9)
+            s.box((R.uniform(-0.05, 0.05), y + 0.09, 0), (0.8, 0.13, 1.88), "canvas_worn", [c * R.uniform(0.8, 1.05) for c in (0.62, 0.60, 0.5)], BOTH, step=9)
+        for px in (-0.41, 0.41):
+            for pz in (-0.96, 0.96):
+                s.box((px, 0.85, pz), (0.05, 1.7, 0.05), "metal_rust", IRONISH, NEAR, step=9)
+        s.solid((0, 0.8, 0), (0.85, 1.6, 1.95))
+        s.pop()
+    IRONISH = (0.5, 0.48, 0.45)
+    for x in (-3.9, -2.2, -0.5):
+        bunk(x, 1.9, 0.0)
+    for x in (-0.6, 1.6):
+        bunk(x, -1.9, 0.0)
+    for i, x in enumerate((-6.2, -5.7, -5.2)):
+        s.box((x, F + 0.95, 2.55), (0.47, 1.9, 0.5), "metal_painted", [c * R.uniform(0.9, 1.1) for c in OLIVE], BOTH, True, 9)
+        if i != 1:
+            s.box((x, F + 1.5, 2.29), (0.28, 0.04, 0.02), "metal_rust", None, NEAR, step=9)
+    s.tube((-5.6, F, -0.2), (-5.6, F + 0.9, -0.2), 0.3, 0.26, sides=12, mat="metal_rust", tint=(0.5, 0.46, 0.44))
+    s.tube((-5.6, F + 0.9, -0.2), (-5.6, RG + 0.9, -0.2), 0.07, sides=6, mat="metal_rust", caps=False)
+    s.solid((-5.6, F + 0.45, -0.2), (0.55, 0.9, 0.55))
+    s.box((5.3, F + 0.4, -1.9), (1.6, 0.8, 0.8), "metal_painted", OLIVE, BOTH, True, 9)
+    s.box((5.3, F + 0.83, -1.9), (0.5, 0.03, 0.36), "plaster_damp", (0.95, 0.92, 0.8), NEAR, step=9)
+    s.box((3.1, F + 0.95, -2.5), (0.9, 1.9, 0.6), "timber_dark", (0.6, 0.55, 0.5), BOTH, True, 9)
+    s.spot((5.6, F, 1.9), math.pi / 2, 1)
+    s.lantern(-1.4, 2.35, 0.0, reach=12.0)
+    s.pop()
+    sandbags(s, -35.6, -13.2, 1.1, 2.4, 4)
+
+    # --- Polvorín tapado de tierra: se sube la rampa, se entra por la casamata y adentro se baja ------------------------------------------------------
+    s.chunk("c24")
+    MOUND = (-31.0, 0.0, 33.0, -0.756)
+    s.push(*MOUND)
+    W, Z0, Z1, T, CEI, SILL = 3.0, -1.6, 3.8, 0.3, 2.75, 1.75
+    grey = (0.78, 0.78, 0.75)
+    slab(s, (0, 0.0, 1.0), (6.6, 0.2, 6.2), "concrete_worn", (0.62, 0.62, 0.6))
+    F = 0.1
+    for a, b, holes in (((-W, Z1), (W, Z1), ()), ((-W, Z0), (-W, Z1), ()), ((W, Z0), (W, Z1), ()), ((-W, Z0), (W, Z0), [(1.9, F, 4.1, 2.75)])):
+        masonry(s, a, b, F, CEI, holes, T, "concrete_worn", grey, 1.8)
+    s.box((0, CEI + 0.2, (Z0 + Z1) / 2), (2 * W + T, 0.4, Z1 - Z0 + T), "concrete_worn", (0.7, 0.7, 0.68), BOTH, step=2)
+    s.solid((0, CEI + 0.2, (Z0 + Z1) / 2), (2 * W + T, 0.4, Z1 - Z0 + T))
+    # Casamata: el hueco de la escalera, con su puerta arriba.
+    for e in (-1, 1):
+        masonry(s, (e * 1.25, -4.9), (e * 1.25, Z0), -0.2, 4.15, (), T, "concrete_worn", grey, 1.8)
+    s.box((0, 4.3, -3.3), (3.3, 0.32, 3.9), "concrete_mossy", (0.86, 0.86, 0.83), BOTH, True, 1.6)
+    s.box((0, 3.45, Z0), (2.3, 1.45, T), "concrete_worn", grey, BOTH, True, 9)
+    s.box((0, 4.0, -4.9), (2.3, 0.3, T), "concrete_worn", grey, BOTH, True, 9)
+    slab(s, (0, SILL - 0.6, -4.75), (2.3, 1.2, 0.7), "concrete_worn", (0.7, 0.7, 0.67))
+    flight(s, (0, F, -2.1), (0, SILL, -4.4), 2.1, (0, 0), "concrete_worn", (0.68, 0.68, 0.66), True)
+    s.push(1.08, SILL, -5.05, math.radians(105))
+    s.box((0.95, 1.05, 0), (1.9, 2.08, 0.08), "metal_rust", (0.85, 0.72, 0.62), BOTH, step=1.0)
+    s.solid((0.95, 1.05, 0), (1.9, 2.08, 0.1))
+    s.pop()
+    # Rampa de losas entre dos muros que bajan.
+    RA = 10.4
+    s.hexa([(-1.15, -0.3, -RA), (1.15, -0.3, -RA), (1.15, -0.3, -5.05), (-1.15, -0.3, -5.05)], [(-1.15, 0.02, -RA), (1.15, 0.02, -RA), (1.15, SILL, -5.05), (-1.15, SILL, -5.05)], "concrete_worn", (0.7, 0.7, 0.67), 1.4, 0.02)
+    for i in range(6):
+        s.solid((0, SILL * (i + 0.5) / 6 - 0.4, -RA + (RA - 5.05) * (i + 0.5) / 6), (2.3, 0.8, (RA - 5.05) / 6 + 0.02))
+    for e in (-1, 1):
+        z0, z1 = -4.9, -RA + 1.0
+        s.hexa([(e * 1.1, -0.3, z1), (e * 1.4, -0.3, z1), (e * 1.4, -0.3, z0), (e * 1.1, -0.3, z0)], [(e * 1.1, 0.75, z1), (e * 1.4, 0.75, z1), (e * 1.4, 3.7, z0), (e * 1.1, 3.7, z0)], "concrete_worn", s.tint(0.04, 0.88), 1.2, 0.04)
+        for i in range(5):
+            t = (i + 0.5) / 5
+            s.solid((e * 1.25, (0.75 + 2.95 * t) / 2, z1 + (z0 - z1) * t), (0.32, 0.75 + 2.95 * t, (z0 - z1) / 5 + 0.02))
+    # El lomo de tierra: baja del techo hasta el suelo, y deja libre la rampa.
+    TOPY, RUN = 3.75, 3.5
+    core = lambda x, z: math.hypot(max(0.0, abs(x) - 3.2), max(0.0, z - 3.6, -1.9 - z - 0.55 * max(0.0, 1.5 - max(0.0, abs(x) - 1.4))))
+
+    def earth(x, z):
+        t = core(x, z) / RUN
+        if t >= 1:
+            return 0.0
+        y = TOPY * (1 - t * t * (3 - 2 * t)) if t > 0 else TOPY
+        return y + 0.12 * noise.noise((x * 0.6, z * 0.6, 2.0)) * min(1.0, 3 * (1 - t))
+    for lod, cell in ((0, 0.85), (1, 1.9)):
+        xs, zs = spread([-7.2, -1.42, 1.42, 7.2], cell), spread([-6.2, -1.7, 7.4], cell)
+
+        def tint(u, v, p):
+            k = 0.82 + 0.2 * noise.noise((p.x * 0.4, p.z * 0.4, 7)) + 0.1 * noise.noise((p.x * 1.3, p.z * 1.3, 1))
+            return (0.84 * k, 0.88 * k, 0.68 * k)
+        surf(s, lambda u, v: (u, earth(u, v) - (0.08 if earth(u, v) < 0.05 else 0), v), xs, zs, GROUND, tint, (lod,), lambda u, v, p: (p.x * 0.42, p.z * 0.42),
+             lambda u, v: not (abs(u) < 1.42 and v < -1.7) and max(earth(u - 0.45, v - 0.45), earth(u + 0.45, v + 0.45), earth(u - 0.45, v + 0.45), earth(u + 0.45, v - 0.45)) > 0.02, True)
+    # Choque del lomo: anillos de escalones por fuera de las paredes.
+    LV = 11
+    for k in range(LV):
+        y = TOPY * (k + 0.5) / LV
+        lo_, hi_ = 0.0, 1.0
+        for _ in range(20):
+            m = (lo_ + hi_) / 2
+            lo_, hi_ = (m, hi_) if 1 - m * m * (3 - 2 * m) > (k + 0.5) / LV else (lo_, m)
+        out = RUN * lo_
+        x1, zb, zf = 3.2 + out * 0.93, 3.6 + out * 0.93, -1.9 - out * 0.93
+        for e in (-1, 1):
+            s.solid((e * (3.15 + x1) / 2, y / 2, (zb + zf) / 2), (x1 - 3.15, y, (zb - zf) - out * 0.35))
+            s.solid((e * (1.42 + 3.3) / 2, y / 2, (zf + Z0 - 0.1) / 2), (3.3 - 1.42, y, Z0 - 0.1 - zf))
+        s.solid((0, y / 2, (3.95 + zb) / 2), (6.4 + out * 1.2, y, zb - 3.95))
+    s.solid((0, TOPY - 0.3, 1.0), (6.6, 0.6, 5.8))
+    for x in (-1.8, 1.6):
+        s.tube((x, 3.5, 2.4), (x, 4.6, 2.4), 0.12, sides=8, mat="metal_rust")
+        s.tube((x, 4.6, 2.4), (x, 4.75, 2.4), 0.24, 0.05, sides=8, mat="metal_rust")
+    # Adentro: estantes con proyectiles, cajones y, al fondo, lo que vinieron a buscar.
+    for e in (-1, 1):
+        for y in (0.35, 1.0, 1.65):
+            s.box((e * 2.6, F + y, 0.9), (0.6, 0.06, 3.2), "metal_rust", None, BOTH, step=9)
+            for i in range(7):
+                if R.random() < 0.35:
+                    continue
+                z = -0.45 + i * 0.44
+                s.tube((e * 2.6, F + y + 0.03, z), (e * 2.6, F + y + 0.34, z), 0.075, sides=8, mat="metal_painted", tint=SHELLS, caps=False, lods=NEAR)
+                s.tube((e * 2.6, F + y + 0.34, z), (e * 2.6, F + y + 0.52, z), 0.075, 0.015, sides=8, mat="metal_rust", tint=(0.8, 0.6, 0.3), caps=False, lods=NEAR)
+        for z in (-0.65, 0.9, 2.45):
+            s.box((e * 2.6, F + 0.95, z), (0.6, 1.9, 0.06), "metal_rust", None, NEAR, step=9)
+        s.solid((e * 2.6, F + 0.95, 0.9), (0.62, 1.9, 3.2))
+    crate(-1.7, F, 3.25, (1.1, 0.6, 0.7), 0.05, tint=(0.6, 0.62, 0.46))
+    crate(-1.65, F + 0.61, 3.25, (0.9, 0.45, 0.6), -0.1, tint=(0.6, 0.62, 0.46))
+    s.spot((0.9, F, 3.1), 0.0, 2)
+    s.lantern(0.0, 2.2, 0.9, reach=10.0)
+    s.lantern(0.75, SILL + 1.85, -5.35, arm=(0.0, 0.3), reach=13.0)
+    s.pop()
+
+    # --- Generadores bajo techo y tanque de combustible -----------------------------------------------------------------------------------------------
+    s.chunk("c25")
+    s.push(-29.5, 0, -29.5, -0.8)
+    s.box((0, 0.0, 0), (7.4, 0.24, 4.6), "concrete_worn", (0.72, 0.72, 0.7), BOTH, step=2.4, skip=("-y",))
+    s.solid((0, 0.0, 0), (7.4, 0.24, 4.6))
+    for x in (-3.4, 0, 3.4):
+        for z in (-2.0, 2.0):
+            leg(s, x, z, 0.1, 3.1 if z < 0 else 2.7, 0.13, foot=False)
+    s.sheet_wall((-3.5, 2.1), (3.5, 2.1), 0.12, 2.8, out=-1, rust=0.5, missing=0.06)
+    s.sheet_wall((3.5, -2.1), (3.5, 2.1), 0.12, 2.8, out=1, rust=0.5, top=lambda t: 3.2 - 0.4 * t)
+    tin_roof(s, (-4.0, 3.3, -2.7), (8.0, 0, 0), (0, -0.5, 5.3), missing=0.06, base=0.88)
+    for x in (-1.9, 1.4):
+        s.box((x, 0.75, 0.3), (2.2, 1.1, 1.0), "metal_painted", OLIVE, BOTH, True, 1.2)
+        s.box((x, 0.2, 0.3), (2.5, 0.2, 1.1), "metal_rust", None, BOTH, step=9)
+        s.box((x + 0.9, 1.45, 0.3), (0.5, 0.35, 0.6), "metal_painted", (0.5, 0.5, 0.45), BOTH, step=9)
+        for i in range(5):
+            s.box((x - 0.4, 0.45 + i * 0.14, -0.21), (1.1, 0.05, 0.03), "metal_rust", (0.4, 0.38, 0.36), NEAR, step=9)
+        s.tube((x - 0.6, 1.3, 0.5), (x - 0.6, 3.7, 0.5), 0.07, sides=8, mat="metal_rust")
+    s.pop()
+    s.push(-24.0, 0, -31.8, -0.8)
+    s.tube((-2.0, 1.5, 0), (2.0, 1.5, 0), 0.95, sides=18, mat="metal_painted", tint=(0.55, 0.58, 0.48), rows=2)
+    for x in (-1.3, 1.3):
+        s.box((x, 0.35, 0), (0.3, 1.1, 1.7), "concrete_worn", None, BOTH, step=9)
+    s.tube((0, 2.4, 0), (0, 2.6, 0), 0.28, sides=10, mat="metal_rust")
+    s.solid((0, 1.25, 0), (4.0, 2.4, 1.7))
+    s.pop()
+    s.cable((-27.0, 2.6, -31.5), (-13.5, 2.9, -31.0), 0.7, 0.03, 8, lods=BOTH)
+
+    # --- La entrada: dos garitas, barrera levantada, bloques de hormigón en zigzag y parapetos ----------------------------------------------------------
+    s.chunk("c26")
+    for x, z, yaw in ((6.4, -51.5, math.pi / 2 + 0.2), (-10.6, -51.0, -math.pi / 2 - 0.2)):
+        s.push(x, 0, z, yaw)
+        booth(s)
+        s.pop()
+    s.tube((4.6, 0.0, -50.0), (4.6, 1.1, -50.0), 0.12, sides=8, mat="metal_painted", tint=(0.7, 0.68, 0.6))
+    s.solid((4.6, 0.55, -50.0), (0.3, 1.1, 0.3))
+    a, b = Vector((5.4, 0.75, -50.0)), Vector((-0.6, 5.6, -50.0))
+    for i in range(8):
+        bar(s, a.lerp(b, i / 8), a.lerp(b, (i + 1) / 8), 0.1, 0.13, "metal_painted", (0.78, 0.22, 0.15) if i % 2 else (0.86, 0.84, 0.78))
+    for x, z, yaw in ((3.4, -55.0, 0.1), (-4.8, -54.0, -0.12), (-5.0, -48.0, 0.2), (15.8, -47.6, 0.5)):
+        s.push(x, 0, z, yaw)
+        ring4 = lambda w, y: [(-1.25, y, -w), (1.25, y, -w), (1.25, y, w), (-1.25, y, w)]
+        s.hexa(ring4(0.36, -0.1), ring4(0.13, 0.92), "concrete_worn", s.tint(0.05, 0.85), 1.2, 0.04)
+        s.solid((0, 0.42, 0), (2.5, 1.0, 0.5))
+        s.pop()
+    sandbags(s, -13.4, -46.4, 1.0, 2.6, 5)
+    sandbags(s, 9.6, -48.0, 1.75, 2.6, 5)
+
+    # --- Antenas chicas sobre trípodes, del lado de atrás -----------------------------------------------------------------------------------------------
+    for x, z, a, r in ((41.0, 21.0, 0.6, 1.3), (45.0, 17.0, 1.0, 1.1), (-44.0, 25.0, -0.7, 1.4)):
+        y = height(x, z)
+        s.push(x, y, z, a)
+        for q in range(3):
+            t = 2 * math.pi * q / 3
+            bar(s, (math.cos(t) * 0.9, -0.1, math.sin(t) * 0.9), (0, 1.6, 0), 0.08)
+        s.tube((0, 1.4, 0), (0, 2.1, 0), 0.09, sides=6, mat="metal_rust")
+        for flip in (False, True):
+            surf(s, lambda u, v: (math.cos(u) * v * r, 2.1 + math.sin(u) * v * r + 0.35 * v * v, -0.2 - 0.45 * v * v), [2 * math.pi * i / 12 for i in range(13)], [0.02, 0.55, 1], "metal_painted",
+                 (0.76, 0.73, 0.68) if flip else (0.55, 0.5, 0.45), BOTH, lambda u, v, p: (p.x * UV, p.y * UV), flip=flip)
+        bar(s, (0, 2.0, -0.2), (0, 2.5, -1.1), 0.05)
+        s.solid((0, 1.0, 0), (0.7, 2.2, 0.7))
+        s.pop()
+    spool(s, 38.6, -5.2, 0.0, 0.8, 0.8)
+    pallet(47.5, -8.8, 3, 0.4, 0.0)
+    crate(-31.8, 0.0, 8.6, (1.1, 0.7, 0.8), 0.4, tint=(0.6, 0.62, 0.46))
+    crate(-32.9, 0.0, 7.6, (0.9, 0.5, 0.7), 1.0, tint=(0.6, 0.62, 0.46))
+
+s.spot((-9.2, 0.0, -45.2), 0.4)
+# El orden no cambia lo que hay en cada una: el sexto lugar sigue siendo el de la entrada.
+s.spots.insert(5, s.spots.pop())
 
 # --- Texturas propias ---------------------------------------------------------------------------------------------------
 def save_image(name, rgba):

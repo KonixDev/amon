@@ -7,6 +7,7 @@ import { PEOPLE, type Person } from './player.ts'
 import { SITE_TEXTURES } from './site-textures.ts'
 import { RAIL_STATION_MODEL, RAIL_STATION_SOURCES } from './rail-station.ts'
 import { TERRAIN } from './terrain.ts'
+import { WILD } from './wild.ts'
 
 export interface Credit {
   /** Ruta dentro de assets/, con comodín `*`. */
@@ -137,6 +138,8 @@ const AUTHORS: Readonly<Record<string, string>> = {
   wooden_bookshelf_worn: 'Ulan Cabanilla',
   old_tyre: 'MP',
   hand_truck: 'Mutanzom3D',
+  wood_peeling_paint_weathered: 'Dimitrios Savva, Rob Tuytel',
+  stacked_stone_wall: 'Dimitrios Savva',
 }
 
 const VOICE_CARDS = 'https://huggingface.co/rhasspy/piper-voices/blob/main/es/es_ES'
@@ -253,6 +256,9 @@ export const CREDITS: readonly Credit[] = [
   { pattern: 'models/sites/meat_plant.glb', origin: OWN, author: 'AMON', license: CC0, changes: 'Geometría hecha por código (tools/assets/blender/sites/meat_plant.py); usa las texturas de `models/sites/textures`. Meshopt' },
   { pattern: 'models/sites/lighthouse.glb', origin: OWN, author: 'AMON', license: CC0, changes: 'Geometría hecha por código (tools/assets/blender/sites/lighthouse.py); usa las texturas de `models/sites/textures`. Meshopt' },
   { pattern: 'models/sites/quarry.glb', origin: OWN, author: 'AMON', license: CC0, changes: 'Geometría hecha por código (tools/assets/blender/sites/quarry.py), con la pala cargadora incluida; usa las texturas de `models/sites/textures`. Meshopt' },
+  ...['shipwreck', 'fishing_cove', 'plane_crash', 'watchtower', 'homestead', 'chapel', 'checkpoint', 'radio_mast', 'sawmill'].map((name): Credit => ({
+    pattern: `models/sites/${name}.glb`, origin: OWN, author: 'AMON', license: CC0, changes: `Geometría hecha por código (tools/assets/blender/sites/${name}.py); usa las texturas de \`models/sites/textures\`. Meshopt`,
+  })),
   {
     pattern: 'models/sites/radar_base.glb', origin: ph('sparse_grass', 'rock_moss_set_01'), author: 'AMON; Amal Kumar, Kless Gyzen', license: CC0,
     changes: 'Geometría hecha por código (tools/assets/blender/sites/radar_base.py); piedras, pasto y suelo de los escaneos, reducidos; lo demás usa las texturas de `models/sites/textures`. WebP y Meshopt',
@@ -325,6 +331,10 @@ export const CREDITS: readonly Credit[] = [
   ...BLOOD_ICONS.map((name): Credit => ({
     pattern: `icons/${name}.webp`, origin: OWN, author: 'AMON', license: CC0, changes: 'Modelado, pintado y dibujado por código en Blender (tools/assets/blender/animal_icons.py), 128 px, WebP',
   })),
+  ...Object.entries(WILD).map(([name, { scans, tiles }]) => scanned(`models/wild/${name}.glb`, [...scans, ...tiles],
+    tiles.length > 0
+      ? 'Geometría, desgaste y lámina hechos por código en este repo (tools/assets/blender/wild.py), con las texturas y los escaneos del origen proyectados y recoloreados; tres niveles, WebP y Meshopt'
+      : 'Varios escaneos unidos y deformados a la medida del juego (tools/assets/blender/wild.py), horneados en una lámina, llevados al gris de las otras rocas y con liquen por código; tres niveles, WebP y Meshopt')),
   { pattern: 'manifest.json', origin: OWN, author: 'AMON', license: CC0, changes: 'Índice generado' },
   { pattern: 'CREDITOS.md', origin: OWN, author: 'AMON', license: CC0, changes: 'Tabla generada' },
 ]

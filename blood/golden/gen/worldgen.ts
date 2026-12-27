@@ -29,6 +29,12 @@ function formula(k: number): Float32Array {
   return out
 }
 
+/** Dónde empieza cada sitio: todos los monumentos y las cuevas, y los primeros parajes (hay de los nueve). */
+const someSites = (sites: Float32Array): number[] => {
+  const all = Array.from({ length: sites.length / 5 }, (_, i) => i * 5)
+  return [...all.filter((o) => sites[o + 4]! < 9), ...all.filter((o) => sites[o + 4]! >= 9).slice(0, 12)].slice(0, 70)
+}
+
 /** Puntos donde cambia algo: bordes, ríos, caminos, sitios y costa. */
 function pointsOf(world: World, rand: Rand): [number, number][] {
   const { params: { size }, globals: g } = world
@@ -52,9 +58,9 @@ function pointsOf(world: World, rand: Rand): [number, number][] {
   }
   across(g.rivers, 60, (w) => [0, w * 0.2, w * 0.5, w * 0.8, w - 0.01, w + 0.01, w + 2.9, w + 3.1, w + 10, w + 17.9, w + 18.1])
   across(g.roads, 45, (w) => [0, w - 0.1, w + 0.9, w + 1.1, w + 6, w + 12.9, w + 13.1])
-  for (let o = 0; o < g.sites.length; o += 5) {
+  for (const o of someSites(g.sites)) {
     const [x, , z, r] = g.sites.subarray(o, o + 4) as unknown as [number, number, number, number]
-    for (const d of [0, r - 1, r + 1.9, r + 2.1, r * 1.8 + 29.9, r * 1.8 + 30.1]) out.push(rand.chance(0.5) ? [x + d, z] : [x - d * 0.6, z + d * 0.8])
+    for (const d of [0, r - 1, r + 1.9, r + 2.1, ...(r < 20 ? [r * 1.25 + 8.9, r * 1.25 + 9.1] : [r * 1.5 + 23.9, r * 1.5 + 24.1])]) out.push(rand.chance(0.5) ? [x + d, z] : [x - d * 0.6, z + d * 0.8])
   }
   for (let o = 0; o < Math.min(g.spawns.length, 45); o += 3) out.push([g.spawns[o]! - rand.between(0, 40), g.spawns[o + 1]! + rand.between(-20, 20)])
   return out
@@ -72,7 +78,7 @@ function sectorsOf(world: World, rand: Rand): [number, number][] {
       out.push([at(seg[o]!), at(seg[o + 1]!)])
     }
   }
-  for (let o = 0; o < g.sites.length; o += 5) out.push([at(g.sites[o]!), at(g.sites[o + 2]!)])
+  for (const o of someSites(g.sites)) out.push([at(g.sites[o]!), at(g.sites[o + 2]!)])
   let top = 0
   for (let i = 0; i < g.height.length; i++) if (g.height[i]! > g.height[top]!) top = i
   out.push([at((top % g.n) * 16 - size / 2), at(Math.floor(top / g.n) * 16 - size / 2)])
@@ -97,7 +103,7 @@ export function build(): Cases {
     const g = world.globals
     const w = `${n(params.seed)} ${n(params.size)}`
     cases.add('create_world', [w], [n(g.n), ...[
-      g.height, g.coast, g.cliff, g.rough, g.perm, g.moisture, g.biome, g.rivers, g.riverIndex.start,
+      g.height, g.coast, g.cliff, g.rough, g.perm, g.moisture, g.biome, g.lay, g.rivers, g.riverIndex.start,
       g.riverIndex.items, g.roads, g.roadIndex.start, g.roadIndex.items, g.sites, g.siteIndex.start, g.siteIndex.items, g.spawns,
     ].map(digest)])
     cases.add('sites_of', [w], [writeSites(sitesOf(world))])

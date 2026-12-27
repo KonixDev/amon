@@ -8,18 +8,27 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, w
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { WORLD_SIZES } from '../../shared/src/config.ts'
-import { PROP_KINDS, SITE_KINDS as BUILT_KINDS } from '../../shared/src/worldgen/types.ts'
+import { PROP_KINDS as FIRST_PROPS, SITE_KINDS as FIRST_SITES } from '../../shared/src/worldgen/types.ts'
 import type {
-  BucketIndex, PropArrays, SectorData, Site, Spawn, TileData, World as SharedWorld, WorldGlobals as SharedGlobals, WorldParams,
+  BucketIndex, PropArrays, SectorData, Site as SharedSite, Spawn, TileData, World as SharedWorld, WorldGlobals as SharedGlobals, WorldParams,
 } from '../../shared/src/worldgen/types.ts'
 
-export { MATERIALS, PROP_KINDS, PropKind } from '../../shared/src/worldgen/types.ts'
-export type { BucketIndex, PropArrays, SectorData, Site, Spawn, Terrain, TileData, WorldParams } from '../../shared/src/worldgen/types.ts'
+export { MATERIALS } from '../../shared/src/worldgen/types.ts'
+export type { BucketIndex, PropArrays, SectorData, Spawn, Terrain, TileData, WorldParams } from '../../shared/src/worldgen/types.ts'
 
-/** Los que tienen edificio y, al final, los reservados: cueva chica, cueva grande y puesto. */
-export const SITE_KINDS = [...BUILT_KINDS, 'SmallCave', 'LargeCave', 'TradingPost'] as const
+/** Los once de siempre y, desde la versión 3 del mundo, peñascos y lo que dejó la gente. */
+export const PROP_KINDS = [...FIRST_PROPS, 'Boulder', 'Crag', 'Slab', 'Barrel', 'Junk', 'Car', 'Van', 'Pole', 'Boat'] as const
+export type PropKindName = (typeof PROP_KINDS)[number]
+export const PropKind = Object.fromEntries(PROP_KINDS.map((name, i) => [name, i])) as Record<PropKindName, number>
+
+/** Por número: los seis monumentos, los que van sin edificio (cuevas y puesto) y los parajes. */
+export const SITE_KINDS = [
+  ...FIRST_SITES, 'SmallCave', 'LargeCave', 'TradingPost',
+  'Shipwreck', 'FishingCove', 'PlaneCrash', 'Watchtower', 'Homestead', 'Chapel', 'Checkpoint', 'RadioMast', 'Sawmill',
+] as const
 export type SiteKind = (typeof SITE_KINDS)[number]
-export interface ReservedSite extends Omit<Site, 'kind'> { kind: SiteKind }
+export interface Site extends Omit<SharedSite, 'kind'> { kind: SiteKind }
+export type ReservedSite = Site
 
 /** El orden de los pesos. */
 export const BIOMES = ['templado', 'arido', 'tundra', 'nieve'] as const
@@ -29,6 +38,8 @@ export type BiomeWeights = [temperate: number, arid: number, tundra: number, sno
 export interface WorldGlobals extends SharedGlobals {
   /** n × n × 4: los pesos de cada bioma en la grilla gruesa. Suman 255. */
   biome: Uint8Array
+  /** n × n × 4: cuánto hay de lomas, escalones, cañadas y médanos. */
+  lay: Uint8Array
 }
 export interface World extends SharedWorld { globals: WorldGlobals }
 
@@ -109,7 +120,7 @@ blood.__wasm_call_ctors?.()
 /** Las de `blood/config`: lo que tiene que decir un cliente de prueba al saludar. */
 export const WORLDGEN_VERSION = blood.amon_mundo_worldgen_version()
 export const PROTOCOL_VERSION = blood.amon_mundo_protocol_version()
-if (blood.amon_mundo_prop_kinds() !== PROP_KINDS.length) throw new Error('blood/worldgen tiene otros PROP_KINDS que shared/: hay que decirlos en blood/mundo/index.ts')
+if (blood.amon_mundo_prop_kinds() !== PROP_KINDS.length) throw new Error('blood/worldgen tiene otros PROP_KINDS que blood/mundo/index.ts: hay que decirlos ahí')
 
 /** Lee lo último que contestó el módulo. Los arreglos vienen con su cantidad adelante. */
 class Reader {
@@ -171,7 +182,7 @@ export function createWorld({ seed, size }: WorldParams): World {
   // El orden de `globals_to_bytes`; las propiedades se evalúan de arriba abajo.
   const r = new Reader()
   const globals: WorldGlobals = {
-    n: r.u32(), height: r.f32s(), coast: r.f32s(), cliff: r.f32s(), rough: r.f32s(), perm: r.u8s(), moisture: r.f32s(), biome: r.u8s(),
+    n: r.u32(), height: r.f32s(), coast: r.f32s(), cliff: r.f32s(), rough: r.f32s(), perm: r.u8s(), moisture: r.f32s(), biome: r.u8s(), lay: r.u8s(),
     rivers: r.f32s(), riverIndex: r.index(), roads: r.f32s(), roadIndex: r.index(), sites: r.f32s(), siteIndex: r.index(), spawns: r.f32s(),
   }
   r.end()
@@ -199,22 +210,22 @@ export function biomeAt(world: SharedWorld, x: number, z: number): BiomeWeights 
   return [r.f64(), r.f64(), r.f64(), r.f64()]
 }
 
-function readSites<K extends SiteKind>(world: SharedWorld, reserved: boolean, kinds: readonly (K | undefined)[]): (Omit<Site, 'kind'> & { kind: K })[] {
+function readSites(world: SharedWorld, reserved: boolean): Site[] {
   blood.amon_mundo_sites(handleOf(world), Number(reserved))
   const r = new Reader()
-  const out: (Omit<Site, 'kind'> & { kind: K })[] = []
+  const out: Site[] = []
   while (!r.done) {
     const number = r.f64()
-    const kind = kinds[number]
+    const kind = SITE_KINDS[number]
     if (kind === undefined) throw new Error(`tipo de sitio inesperado: ${number}`)
     out.push({ kind, x: r.f64(), y: r.f64(), z: r.f64(), radius: r.f64() })
   }
   return out
 }
-/** Los que tienen edificio. */
-export const sitesOf = (world: SharedWorld): Site[] => readSites(world, false, BUILT_KINDS)
+/** Los que tienen edificio: primero los monumentos y al final los parajes. */
+export const sitesOf = (world: SharedWorld): Site[] => readSites(world, false)
 /** Los lugares guardados para lo que viene: cuevas y puestos. */
-export const reservedSitesOf = (world: SharedWorld): ReservedSite[] => readSites(world, true, SITE_KINDS)
+export const reservedSitesOf = (world: SharedWorld): ReservedSite[] => readSites(world, true)
 
 /** Lugar de aparición número `n`. */
 export function findSpawn(world: SharedWorld, n: number): Spawn {

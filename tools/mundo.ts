@@ -5,13 +5,15 @@
  */
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import type { SiteKind } from '../blood/mundo/index.ts'
 import type * as Shared from '../shared/src/worldgen/index.ts'
 
 const client = process.env['AMON_CLIENT']
 /** El cliente de Blood se reconoce por su módulo: el de TypeScript no tiene. */
 export const isBlood = Boolean(process.env['AMON_SERVIDOR']) || (client !== undefined && existsSync(join(client, 'worker.wasm')))
 
-type Source = Pick<typeof Shared, 'createWorld' | 'heightAt' | 'waterLevelAt' | 'forestAt' | 'sitesOf' | 'findSpawn' | 'generateSector' | 'generateTile' | 'groundFromHeights'>
+type Source = Pick<typeof Shared, 'createWorld' | 'heightAt' | 'waterLevelAt' | 'forestAt' | 'findSpawn' | 'generateSector' | 'generateTile' | 'groundFromHeights'>
+  & { sitesOf: (world: Shared.World) => { kind: SiteKind; x: number; y: number; z: number; radius: number }[] }
   & { WORLDGEN_VERSION: number }
 const source: Source = isBlood
   ? await import('../blood/mundo/index.ts')

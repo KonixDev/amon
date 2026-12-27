@@ -54,6 +54,8 @@ const ROCK_LOOK: str = r#"
 /// Musgo en las piedras sueltas y en los minerales: estos se tienen que reconocer de lejos.
 const MOSS_STONE: f64 = 0.95
 const MOSS_MINERAL: f64 = 0.22
+/// En lo que dejó la gente, apenas.
+const MOSS_LEFT: f64 = 0.12
 /// Musgo y liquen en la corteza clara.
 const MOSS_BIRCH: f64 = 0.16
 /// En lo que crece en zona seca no hay.
@@ -65,25 +67,28 @@ const FOREST_TREES: f64 = 4.0
 const LEAF_SHADOW_CUT: f64 = 0.32
 
 /// Archivo de cada `PropKind`, en orden, y después los que son solo dibujo: el servidor los ve como pinos.
-pub const MODEL_PATHS: [str; 16] = [
+pub const MODEL_PATHS: [str; 25] = [
     "models/trees/pine_a.glb", "models/trees/pine_b.glb", "models/trees/pine_c.glb", "models/trees/dead_tree.glb",
     "models/rocks/rock_small.glb", "models/rocks/rock_medium.glb", "models/rocks/rock_large.glb",
     "models/rocks/stone_node.glb", "models/rocks/metal_node.glb", "models/rocks/sulfur_node.glb", "models/trees/bush.glb",
+    "models/wild/boulder.glb", "models/wild/crag.glb", "models/wild/slab.glb", "models/wild/barrel.glb", "models/wild/junk.glb",
+    "models/wild/car.glb", "models/wild/van.glb", "models/wild/pole.glb", "models/wild/boat.glb",
     "models/trees/birch.glb", "models/trees/broadleaf.glb", "models/trees/acacia.glb", "models/trees/cactus.glb", "models/trees/dry_shrub.glb",
 ]
-const KINDS: u64 = 16
+const KINDS: u64 = 25
 /// Los aspectos que un pino del servidor puede tomar (`species.blood`): abedul, copa redonda, espinillo y cardón.
-const BIRCH: u8 = 11
-const BROADLEAF: u8 = 12
-const ACACIA: u8 = 13
-const CACTUS: u8 = 14
+/// Arrancan donde terminan los `PropKind`: si se suma uno allá, todos estos se corren (una prueba lo mira).
+const BIRCH: u8 = 20
+const BROADLEAF: u8 = 21
+const ACACIA: u8 = 22
+const CACTUS: u8 = 23
 /// Y el que puede tomar un arbusto: la mata seca.
-const DRY_SHRUB: u8 = 15
+const DRY_SHRUB: u8 = 24
 /// Decoración del bosque, sin choque: va en las listas después de los objetos del servidor.
 const DECOR_PATHS: [str; 2] = ["models/trees/fallen_log.glb", "models/trees/stump.glb"]
-const LOG: u64 = 16
-const STUMP: u64 = 17
-const DRAWN: u64 = 18
+const LOG: u64 = 25
+const STUMP: u64 = 26
+const DRAWN: u64 = 27
 /// Después de todo lo demás, los tocones de lo talado: de pino, de abedul y de copa redonda.
 const STUMPS: u64 = 3
 /// Un tronco caído cada tantos árboles de bosque cerrado, y un tocón.
@@ -94,6 +99,18 @@ const STUMP_CHANCE: f64 = 0.12
 pub fn has_leaves(look: u8) -> bool { look <= amon.worldgen.PropKind.PINE_C || look == BIRCH || look == BROADLEAF || look == ACACIA }
 pub fn has_broad_leaves(look: u8) -> bool { look == BIRCH || look == BROADLEAF || look == ACACIA }
 priv fn is_tree(kind: u8) -> bool { kind <= amon.worldgen.PropKind.DEAD_TREE || kind == amon.worldgen.PropKind.BUSH || (kind >= BIRCH && kind <= DRY_SHRUB) }
+/// Piedra: se gasta por etapas y al final se parte en pedazos. Los autos, barriles, postes y botes, no.
+priv fn is_stone(kind: u8) -> bool {
+    (kind >= amon.worldgen.PropKind.ROCK_SMALL && kind <= amon.worldgen.PropKind.SULFUR_NODE) || (kind >= amon.worldgen.PropKind.BOULDER && kind <= amon.worldgen.PropKind.SLAB)
+}
+
+/// Capas de las imágenes planas: solo lo que es árbol tiene una.
+const CARDS: u64 = 10
+priv fn card_layer(kind: u8) -> Option<u64> {
+    if kind <= amon.worldgen.PropKind.DEAD_TREE { return .Some(kind.to_u64()) }
+    if kind == amon.worldgen.PropKind.BUSH { return .Some(4) }
+    if kind >= BIRCH && kind <= DRY_SHRUB { .Some(5 + (kind - BIRCH).to_u64()) } else { .None }
+}
 
 /// Entrada y salida de cada nivel, en metros: dos niveles conviven en la franja y se reparten los píxeles.
 @derive(Copy)
@@ -117,6 +134,24 @@ priv fn bands_of(level: u8) -> [Band; 3] {
         Band { in0: e[0], in1: e[1], out0: e[2], out1: e[3] },
         Band { in0: e[2], in1: e[3], out0: e[4], out1: e[5] },
     ]
+}
+
+/// Cuánto más lejos llega cada nivel de un tipo. Los peñascos son hitos: en Media se ven a 387 m, y los postes, autos y botes, a
+/// 246. No tienen imagen plana: más allá se funden y listo.
+priv fn reach_of(kind: u64) -> f64 {
+    if kind == amon.worldgen.PropKind.BOULDER.to_u64() || kind == amon.worldgen.PropKind.CRAG.to_u64() { return 2.2 }
+    if kind == amon.worldgen.PropKind.SLAB.to_u64() || (kind >= amon.worldgen.PropKind.CAR.to_u64() && kind <= amon.worldgen.PropKind.BOAT.to_u64()) { return 1.4 }
+    1.0
+}
+/// Lo más que da `reach_of`.
+const LONGEST_REACH: f64 = 2.2
+
+priv fn stretched(bands: [Band; 3], kind: u64) -> [Band; 3] {
+    let k = reach_of(kind)
+    if k == 1.0 { return bands }
+    let out = bands
+    for i in 0u64..3 { out[i] = Band { in0: bands[i].in0 * k, in1: bands[i].in1 * k, out0: bands[i].out0 * k, out1: bands[i].out1 * k } }
+    out
 }
 
 priv fn far_of(level: u8) -> f64 { if level == 0 { 600.0 } else if level == 1 { 900.0 } else { 1000.0 } }
@@ -210,7 +245,8 @@ const ROCK_FRAGMENT: str = r#"
 	float moss = upward + ( broad - 0.5 ) * 1.0 + ( middle - 0.5 ) * 0.9 + ( grain - 0.5 ) * 0.3 + vForest * ROCK_FOREST;
 	moss = smoothstep( ROCK_MOSS.x, ROCK_MOSS.y, moss ) * mossAmount * ( 1.0 - vLand.y ) * ( 1.0 - 0.8 * vLand.w );
 	float plain = 0.45 + 0.55 * step( 0.5, mossAmount );
-	diffuseColor.rgb *= mix( vec3( 1.0 ), ARID_STONE, vLand.y * plain );
+	// La chapa y la madera (`MOSS_LEFT`) no son del color de las piedras del lugar.
+	diffuseColor.rgb *= mix( vec3( 1.0 ), ARID_STONE, vLand.y * plain * step( 0.17, mossAmount ) );
 	diffuseColor.rgb *= ROCK_LIGHTNESS * mix( 0.84, 1.16, grain ) * mix( ROCK_FOOT.x, 1.0, smoothstep( 0.0, ROCK_FOOT.y, vRock.w ) );
 	diffuseColor.rgb = mix( diffuseColor.rgb, mix( ROCK_MOSS_DARK, ROCK_MOSS_LIGHT, middle * 0.6 + grain * 0.4 ), moss );
 	normal = normalize( mix( normal, nonPerturbedNormal, moss * 0.5 ) );
@@ -390,7 +426,7 @@ attribute vec4 place;
 attribute vec2 kindYaw;
 varying vec3 vTint;
 uniform float treesEnd;
-uniform vec4 impostorSize[ 16 ];
+uniform vec4 impostorSize[ 10 ];
 varying vec3 vCard;
 varying float vNear;
 varying mat3 vFacing;

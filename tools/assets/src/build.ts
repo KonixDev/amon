@@ -15,11 +15,13 @@ import { buildRocks } from './rocks.ts'
 import { buildTerrain } from './terrain.ts'
 import { buildTrees } from './trees.ts'
 import { buildVoices } from './voices.ts'
+import { buildWild } from './wild.ts'
 
 const GROUPS: Readonly<Record<string, () => Promise<void>>> = {
   terrain: buildTerrain,
   trees: buildTrees,
   rocks: buildRocks,
+  wild: buildWild,
   weapons: buildWeapons,
   props: buildProps,
   arms: buildArms,
@@ -33,6 +35,8 @@ const GROUPS: Readonly<Record<string, () => Promise<void>>> = {
   animals: buildAnimals,
   voices: buildVoices,
   icons: buildIcons,
+  /** Solo los créditos y el manifiesto, con lo que ya está en el disco. */
+  listas: async () => {},
 }
 
 const asked = process.argv.slice(2)

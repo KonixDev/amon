@@ -27,7 +27,7 @@ Cuatro: templado, árido, tundra y nieve. Salen de `worldgen/biomes.blood`: un c
 
 - **Qué cambia en cada uno:** suelo, `paint`; recursos, las tablas de `worldgen/sector.blood` (`NODE_CHANCE`, `LONE_TREE`…); bosque, `FOREST_KEEP` en `sample.blood`. Medido por sector: metal 0,2 en el templado y 0,9 en la nieve; azufre 0,1 y 0,5 en el árido; árboles, 79 contra 8 en el árido.
 - **El dibujo** lee `biomeOf( xz )`, que está en todos los shaders (`Renderer.set_biomes`): suelo en `world/terrain.blood`, qué árbol se ve en `nature/species.blood`, nieve en copas y piedras en `nature/trees.blood`, pasto en `nature/grass.blood`, luz y niebla en `BIOME_*` de `nature/sky.blood`. En la nieve, la lluvia cae en copos.
-- **Lugares reservados** (`reserved_sites_of`): 6 cueva chica, 7 cueva grande y 8 puesto. Ya cuentan para los caminos y para que nada se les ponga encima. Mientras no estén en `has_building` no salen por `sites_of`: ni edificio, ni cueva, ni nombre en el mapa. Las cuevas de `caves/` se prenden sumando ahí 6 y 7.
+- **Lugares reservados** (`reserved_sites_of`): 6 cueva chica, 7 cueva grande y 8 puesto. Ya cuentan para los caminos y para que nada se les ponga encima. Mientras no estén en `has_building` no salen por `sites_of`.
 - **Cambiar el mundo que sale de una semilla** muda los lugares y parte del terreno: una partida de antes abre, con aviso, pero conviene empezar otra. Subir `WORLDGEN_VERSION` y rehacer los casos:
 
 ```sh
@@ -35,7 +35,14 @@ bun blood/golden/gen/todo.ts && bun blood/world/pruebas/casos.ts && bun blood/na
 bun blood/golden/navegador/correr.ts --guardar     # nativo, WASM y Chromium tienen que dar los mismos bits
 ```
 
-La fase global tarda 45 ms en 4 km y 320 en 8. Para mirarlos: `bun blood/scripts/vistas.ts /tmp/vistas --bioma templado,arido,tundra,nieve --semilla 7`.
+La fase global tarda unos 20 ms más que en la versión 2 en 4 km. Para mirarlos: `bun blood/scripts/vistas.ts /tmp/vistas --bioma templado,arido,tundra,nieve --semilla 7`; `--azar 8` para lo que se encuentra caminando, sin elegir, y `--cosa 11,16` para los objetos sueltos.
+
+## El relieve, los objetos sueltos y los parajes
+
+- **Relieve a escala de persona**, `worldgen/lay.blood`: lomas, escalones de roca, cañadas y médanos encima del relieve grueso. `Globals.lay` dice por nodo cuánto hay de cada cosa (ahí ya están apagados la costa, los ríos y los llanos donde se construye) y `lay_height` pone la forma. Los cortes se apagan a lo largo: siempre hay por dónde subir. Uno de cada cinco lugares sigue siendo llano (menos de 1,5 m de desnivel en 12).
+- **Peñascos** (`PropKind` 11 a 13), en `scatter_crags`: campos de piedras, laderas y cumbres. **Lo que dejó la gente** (14 a 19), en `worldgen/roadside.blood`: sale del número de tramo del camino; poste cada tres tramos, un auto o camioneta cada 300 m, barriles o chatarra cada 80, y botes en las playas.
+- **Parajes** (`SiteKind` 9 a 17), en `worldgen/landmarks.blood`: 12 por cuadrante de 2 × 2 km, elegidos con todo lo demás ya puesto y al final de la lista, así que el número de los otros sitios no cambia. No tienen camino propio. El naufragio y la caleta van en la orilla, con el piso a 1,2 m del mar, y miran al agua (`seaward`).
+- **El llano de las pruebas del servidor** (`server/game/core/flat_tests.blood`) depende de la semilla: si un cambio lo arruina, hay que buscar otro.
 
 ## El mapa
 
@@ -46,6 +53,15 @@ AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/mapa.ts /tmp/amon-mapa 7:4096
 ```
 
 Lo recorre en Chrome (abrir caminando, acercar, marcar, morir, volver a entrar), mide y deja capturas.
+
+## Los parajes y las cosas sueltas
+
+```sh
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/parajes.ts /tmp/amon-parajes 7:2048
+bun blood/scripts/vistas.ts /tmp/vistas --sitio shipwreck,quarry --semilla 7      # desde el aire, de afuera y de cerca
+```
+
+Lo primero, una partida de verdad: rompe un barril, choca con un auto, va a cada paraje y mira sus cajas. Todas las cajas de un sitio salen de su tabla `SPOTS`; la quinta columna es la calidad (0 chatarra, 1 buena, 2 militar) y el botín está en `game/loot.blood`.
 
 ## Las tarjetas
 

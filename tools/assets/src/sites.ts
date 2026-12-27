@@ -11,7 +11,11 @@ import { modelGltf, textureMap } from './polyhaven.ts'
  *
  *   bun tools/assets/src/sites.ts fuel_stop …       `--empaquetar` = sin volver a correr Blender
  */
-export const SITE_MODELS = ['lighthouse', 'fuel_stop', 'rail_station', 'meat_plant', 'quarry', 'radar_base'] as const
+export const SITE_MODELS = [
+  'lighthouse', 'fuel_stop', 'rail_station', 'meat_plant', 'quarry', 'radar_base',
+  // Parajes.
+  'shipwreck', 'fishing_cove', 'plane_crash', 'watchtower', 'homestead', 'chapel', 'checkpoint', 'radio_mast', 'sawmill',
+] as const
 
 /** Sitios con materiales propios, además de los compartidos: qué lado llevan sus texturas, cuáles tienen transparencia y a cuánto se redondean. */
 const OWN_TEXTURES: Readonly<Record<string, PackOptions>> = {

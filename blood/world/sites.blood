@@ -6,6 +6,12 @@ namespace amon.world
 /// Metros del ojo al sitio desde los que se pide su modelo, y hasta los que se dibuja una vez cargado.
 const LOAD_FROM: f64 = 620.0
 const SEEN_TO: f64 = 1600.0
+/// Los parajes son muchos (unos 48 en 4 km) y chicos: más lejos que esto son un punto que igual cuesta dibujar. Los que asoman por
+/// encima de los árboles se ven de más lejos: son los que llaman a ir.
+const WAYSIDE_SEEN_TO: f64 = 640.0
+const TALL_SEEN_TO: f64 = 1150.0
+/// Un paraje pasa antes al nivel liviano que un monumento.
+const WAYSIDE_WHOLE: f64 = 0.8
 /// Metros hasta donde un trozo va entero, por nivel del ajuste de vegetación (el que manda las distancias).
 const WHOLE_TO: [f64; 4] = [45.0, 90.0, 130.0, 190.0]
 /// Metros hasta donde hace sombra.
@@ -41,16 +47,23 @@ const SITE_WEAR: str = r#"
 	diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.050, 0.058, 0.018 ) * ( 0.45 + 1.1 * siteFine ), siteMoss );
 	roughnessFactor = mix( roughnessFactor, 0.96, siteMoss );
 	metalnessFactor *= 1.0 - siteMoss;
+	// En lo nevado se junta nieve en techos y patios. Adentro no: la oclusión horneada (el color de vértice) dice qué está a cielo abierto.
+	float siteCold = smoothstep( 0.25, 0.75, biomeOf( siteAt.xz ).w );
+	float siteOpen = smoothstep( 0.52, 0.76, max( vColor.r, max( vColor.g, vColor.b ) ) );
+	float siteSnow = siteCold * siteOpen * smoothstep( 0.4, 0.75, siteFace.y ) * smoothstep( 0.34, 0.48, siteBlot + 0.22 * ( siteFine - 0.5 ) + 0.3 * ( siteUp.y - 0.8 ) );
+	diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.60, 0.64, 0.70 ) * ( 0.88 + 0.24 * siteFine ), siteSnow );
+	roughnessFactor = mix( roughnessFactor, 0.82, siteSnow );
+	metalnessFactor *= 1.0 - siteSnow;
 	// Las paredes se mojan menos y a chorros.
 	float siteWet = weather.x * mix( 0.35 + 0.4 * siteBlot, 1.0, smoothstep( 0.0, 0.6, siteFace.y ) );
 	float siteDrinks = ( 1.0 - metalnessFactor ) * smoothstep( 0.25, 0.8, roughnessFactor );
-	diffuseColor.rgb *= 1.0 - 0.38 * siteWet * siteDrinks;
+	diffuseColor.rgb *= 1.0 - 0.38 * siteWet * siteDrinks * ( 1.0 - siteSnow );
 	roughnessFactor = mix( roughnessFactor, max( roughnessFactor * 0.5, 0.16 ), siteWet * ( 1.0 - 0.7 * siteMoss ) );
 	float sitePool = smoothstep( 0.35, 0.9, weather.x ) * smoothstep( 0.985, 0.998, siteFace.y ) * smoothstep( 0.47, 0.38, siteBlot );
 	roughnessFactor = mix( roughnessFactor, 0.06, sitePool );
 	metalnessFactor *= 1.0 - sitePool;
 	diffuseColor.rgb *= 1.0 - 0.35 * sitePool;
-	normal = normalize( mix( normal, nonPerturbedNormal, max( sitePool, siteMoss * 0.5 ) ) );
+	normal = normalize( mix( normal, nonPerturbedNormal, max( sitePool, max( siteMoss * 0.5, siteSnow * 0.6 ) ) ) );
 #endif
 "#
 
@@ -89,6 +102,17 @@ pub struct Sites {
     /// `manifest.json`: un sitio sin modelo todavía no se pide.
     manifest: Option<u32> = .None
     time: f64 = 0.0
+}
+
+priv fn is_wayside(kind: u8) -> bool { kind >= amon.worldgen.SiteKind.SHIPWRECK }
+
+/// Metros del ojo hasta los que se dibuja un edificio.
+priv fn seen_to(kind: u8) -> f64 {
+    if !is_wayside(kind) { return SEEN_TO }
+    match kind {
+        amon.worldgen.SiteKind.WATCHTOWER | amon.worldgen.SiteKind.RADIO_MAST | amon.worldgen.SiteKind.SHIPWRECK | amon.worldgen.SiteKind.CHAPEL => TALL_SEEN_TO
+        _ => WAYSIDE_SEEN_TO
+    }
 }
 
 priv fn worn(look: amon.gfx.Material) -> amon.gfx.Material {
@@ -267,6 +291,9 @@ priv fn listed(a: amon.gfx.Assets, manifest: u32, kind: u8) -> bool {
     text.contains("\"models/sites/${amon.sites.file_of(kind)}.glb\"")
 }
 
+/// Se pide antes de poder verlo; cada tipo se carga una vez y sirve para todos los suyos.
+priv fn load_from(kind: u8) -> f64 { if is_wayside(kind) { seen_to(kind) } else { LOAD_FROM } }
+
 /// Pide y arma lo que está cerca: un edificio por cuadro.
 priv fn load(mut s: Sites, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, eye: amon.gfx.Vec3) needs { amon.web.Gl, amon.web.Host } {
     let list = s.manifest ?? a.file("manifest.json")
@@ -276,7 +303,7 @@ priv fn load(mut s: Sites, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, eye
         let i = p.kind.to_u64()
         // Un sitio sin edificio propio (las cuevas) no se carga acá.
         if i >= s.buildings.len() { continue }
-        if s.buildings[i].stage != .No || (p.x - eye.x).hypot(p.z - eye.z) > LOAD_FROM + p.radius { continue }
+        if s.buildings[i].stage != .No || (p.x - eye.x).hypot(p.z - eye.z) > load_from(p.kind) + p.radius { continue }
         if !listed(a, list, p.kind) {
             s.buildings[i].stage = .Never
             continue
@@ -399,8 +426,10 @@ pub fn Sites.frame(mut s: Sites, mut r: amon.gfx.Renderer, mut a: amon.gfx.Asset
     let whole = WHOLE_TO[std.num.min(r.settings.vegetation, 3)]
     for p in s.map.placed {
         if p.kind.to_u64() >= s.buildings.len() || s.buildings[p.kind].stage != .Here { continue }
+        // Antes que ninguna otra cuenta: casi todos quedan lejos.
+        if (p.x - eye.x).hypot(p.z - eye.z) > seen_to(p.kind) { continue }
         let base = amon.gfx.Mat4.at(amon.gfx.vec3(p.x, p.y, p.z), p.yaw)
-        if base.position().distance(eye) > SEEN_TO { continue }
+        let whole = if is_wayside(p.kind) { whole * WAYSIDE_WHOLE } else { whole }
         for c in s.buildings[p.kind].chunks {
             let away = (base.point(c.center).distance(eye) - c.radius).max(0.0)
             let near = away < whole || c.far.is_empty()

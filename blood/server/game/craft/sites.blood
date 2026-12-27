@@ -2,7 +2,7 @@
 namespace amon.server
 
 const SITE_CRATES: u32 = 3
-/// Lugares numerados por sitio: las cajas y, al final, el reciclador.
+/// Lugares numerados por sitio: las tres primeras cajas y, al final, el reciclador. Las demás cajas, en `EXTRA_SPOTS`.
 const SITE_SPOTS: u32 = SITE_CRATES + 1
 /// En qué parte del radio del sitio: ni en el medio ni en el borde.
 const SITE_INNER: f64 = 0.25
@@ -16,42 +16,99 @@ priv fn has_recycler(site: u8) -> bool {
     site == amon.worldgen.SiteKind.MEAT_PLANT || site == amon.worldgen.SiteKind.QUARRY || site == amon.worldgen.SiteKind.RADAR_BASE
 }
 
+/// Un paraje: chico, entre los monumentos. Tiene las cajas que marca su modelo y ninguna más.
+priv fn is_wayside(site: u8) -> bool { site >= amon.worldgen.SiteKind.SHIPWRECK }
+
+/// Las cajas de un sitio que pasan de las tres primeras: 16 lugares por sitio, desde acá.
+const EXTRA_SPOTS: u32 = 0x40000
+const EXTRA_PER_SITE: u32 = 16
+
+/// El número de lugar de la caja `k` del sitio `number`.
+priv fn crate_spot(number: u32, k: u32) -> u32 { if k < SITE_CRATES { number * SITE_SPOTS + k } else { EXTRA_SPOTS + number * EXTRA_PER_SITE + k } }
+
+/// De qué sitio es ese lugar y cuál de sus cajas; `.None` = de una cueva, de una sala o un reciclador.
+priv fn crate_at(spot: Option<u32>) -> Option<(u64, u32)> {
+    let .Some(n) = spot else { return .None }
+    if n >= SECURE_SPOTS || (n >= CAVE_SPOTS && n < EXTRA_SPOTS) { return .None }
+    if n >= EXTRA_SPOTS { return .Some((((n - EXTRA_SPOTS) / EXTRA_PER_SITE).to_u64(), (n - EXTRA_SPOTS) % EXTRA_PER_SITE)) }
+    if n % SITE_SPOTS == SITE_CRATES { .None } else { .Some(((n / SITE_SPOTS).to_u64(), n % SITE_SPOTS)) }
+}
+
+/// Calidad de la caja de ese lugar: 0 = chatarra, 1 = buena, 2 = militar. Sale del edificio; las de las cuevas no tienen.
+priv fn grade_of(g: Core, spot: Option<u32>) -> u8 {
+    let .Some((number, k)) = crate_at(spot) else { return 0 }
+    if number >= g.terrain.sites.placed.len() { return 0 }
+    let spots: Vec<amon.sites.Spot> = []
+    g.terrain.sites.placed[number].spots(mut spots)
+    if k.to_u64() < spots.len() { spots[k].grade } else { 0 }
+}
+
+priv fn crate_of(grade: u8) -> u8 { if grade >= 2 { amon.protocol.PieceKind.MILITARY_CRATE } else { amon.protocol.PieceKind.SCRAP_CRATE } }
+
 /// Pone lo que falte: en un mundo nuevo, todo; en uno guardado, nada (están en la partida, con su número
 /// de lugar). Va antes de cargar lo talado, para que el lugar dependa solo de la semilla y lo construido.
 pub fn place_site_pieces(mut g: Core) {
+    let homes = g.terrain.sites.placed.clone()
+    let sites = amon.worldgen.sites_of(g.terrain.world)
+    drop_misfits(mut g, homes)
     let taken: Set<u32> = Set.new()
     for p in g.pieces.rows { if p.extra.spot is .Some(spot) { taken.insert(spot) } }
-    let base: u32 = 0
-    let homes = g.terrain.sites.placed.clone()
     let spots: Vec<amon.sites.Spot> = []
-    let number: u64 = 0
-    for site in amon.worldgen.sites_of(g.terrain.world) {
+    for number in 0..sites.len() {
+        let site = sites[number]
         spots.clear()
         homes[number].spots(mut spots)
-        let home = number
-        number += 1
-        rehome(mut g, base, spots)
-        for k in 0..SITE_SPOTS {
-            let spot = base + k
-            let piece = if k < SITE_CRATES { amon.protocol.PieceKind.SCRAP_CRATE } else { amon.protocol.PieceKind.RECYCLER }
-            if taken.contains(spot) || (k == SITE_CRATES && !has_recycler(site.kind)) { continue }
-            let inside: Option<amon.game.Transform> = if k < SITE_CRATES && k.to_u64() < spots.len() { .Some(spot_transform(spots[k.to_u64()])) } else { .None }
-            let found = if inside.is_some() { inside } else { find_site_spot(mut g, site, piece, spot) }
+        rehome(mut g, number.to_u32(), spots)
+        for k in 0..crate_count(site.kind, spots.len()) {
+            let spot = crate_spot(number.to_u32(), k)
+            if taken.contains(spot) { continue }
+            let marked = k.to_u64() < spots.len()
+            let grade = if marked { spots[k].grade } else { 0 }
+            let piece = crate_of(grade)
+            let found: Option<amon.game.Transform> = if marked { .Some(spot_transform(spots[k])) } else { find_site_spot(mut g, site, piece, spot) }
             let .Some(at) = found else { continue }
-            let tier = amon.game.build_tier_of(piece)
-            let items = if k < SITE_CRATES { fill_loose_crate(piece, mut g.random) } else { amon.game.create_inventory(amon.game.container_slots(piece)) }
-            let id = g.new_id()
-            let made = amon.protocol.BuildPiece {
-                id, piece, tier, pos: amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }, yaw: at.yaw,
-                hp: amon.game.piece_max_hp(piece, tier).to_u16(), owner: 0,
-            }
-            g.add_piece(SavedPiece { piece: made, placed_at: g.world_ms, items: .Some(items), extra: PieceExtra { spot: .Some(spot) } })
-            g.dirty_pieces.change(id)
+            let items = fill_loose_crate(piece, grade, mut g.random)
+            add_world_piece(mut g, piece, at, spot, move items)
         }
-        rehome_recycler(mut g, site, home, base)
-        base += SITE_SPOTS
+        let spot = number.to_u32() * SITE_SPOTS + SITE_CRATES
+        if has_recycler(site.kind) && !taken.contains(spot) {
+            let piece = amon.protocol.PieceKind.RECYCLER
+            if find_site_spot(mut g, site, piece, spot) is .Some(at) { add_world_piece(mut g, piece, at, spot, move amon.game.create_inventory(amon.game.container_slots(piece))) }
+        }
+        rehome_recycler(mut g, site, number, number.to_u32() * SITE_SPOTS)
     }
     place_cave_crates(mut g, taken)
+}
+
+/// Cuántas cajas lleva: las marcadas y, en un monumento con menos de tres, las que falten en cualquier parte del patio.
+priv fn crate_count(kind: u8, marked: u64) -> u32 {
+    let most = std.num.min(marked, EXTRA_PER_SITE.to_u64()).to_u32()
+    if is_wayside(kind) { most } else { std.num.max(most, SITE_CRATES) }
+}
+
+/// Una partida de cuando el sitio tenía otras cajas: se van las que ya no tienen lugar o ahora son de otra clase.
+priv fn drop_misfits(mut g: Core, homes: Vec<amon.sites.Placed>) {
+    let left: Vec<u32> = []
+    let spots: Vec<amon.sites.Spot> = []
+    for row in g.pieces.rows {
+        let .Some((number, k)) = crate_at(row.extra.spot) else { continue }
+        if number >= homes.len() {
+            left.push(row.piece.id)
+            continue
+        }
+        spots.clear()
+        homes[number].spots(mut spots)
+        if k >= crate_count(homes[number].kind, spots.len()) || row.piece.piece != crate_of(grade_of(g, row.extra.spot)) { left.push(row.piece.id) }
+    }
+    for id in left { g.remove_piece(id) }
+}
+
+priv fn add_world_piece(mut g: Core, piece: u8, at: amon.game.Transform, spot: u32, move items: Vec<amon.protocol.InventorySlot>) {
+    let tier = amon.game.build_tier_of(piece)
+    let id = g.new_id()
+    let made = amon.protocol.BuildPiece { id, piece, tier, pos: amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }, yaw: at.yaw, hp: amon.game.piece_max_hp(piece, tier).to_u16(), owner: 0 }
+    g.add_piece(SavedPiece { piece: made, placed_at: g.world_ms, items: .Some(items), extra: PieceExtra { spot: .Some(spot) } })
+    g.dirty_pieces.change(id)
 }
 
 /// Lugares numerados de las cuevas: 16 por cueva, desde acá.
@@ -88,27 +145,28 @@ priv fn rehome_cave_crate(mut g: Core, spot: u32, at: amon.game.Transform) {
     }
 }
 
-/// ¿Es la caja de una cueva? Se repone sola, no con una sala.
-pub fn is_cave_spot(spot: Option<u32>) -> bool { if spot is .Some(n) { n >= CAVE_SPOTS && n < SECURE_SPOTS } else { false } }
+/// ¿Es la caja de una cueva?
+pub fn is_cave_spot(spot: Option<u32>) -> bool { if spot is .Some(n) { n >= CAVE_SPOTS && n < EXTRA_SPOTS } else { false } }
 
-/// Milisegundos hasta que vuelve lo de una caja suelta: la militar vale el viaje y tarda el triple.
-pub fn crate_refill_ms(piece: u8) -> f64 { if piece == amon.protocol.PieceKind.MILITARY_CRATE { amon.game.SCRAP_CRATE_REFILL_MS * 3.0 } else { amon.game.SCRAP_CRATE_REFILL_MS } }
+/// ¿Es una caja suelta del mundo, de un sitio o de una cueva? Se repone sola, no con una sala.
+pub fn is_loose_spot(spot: Option<u32>) -> bool { if spot is .Some(n) { n < SECURE_SPOTS } else { false } }
 
-/// Lo que trae una caja suelta, nueva o repuesta.
-pub fn fill_loose_crate(piece: u8, mut random: amon.game.Random) -> Vec<amon.protocol.InventorySlot> {
-    if piece != amon.protocol.PieceKind.SCRAP_CRATE { return amon.game.fill_room_crate(piece, mut random) }
+/// Milisegundos hasta que vuelve lo de una caja suelta: la militar vale el viaje y tarda el triple, y la buena, el doble.
+pub fn crate_refill_ms(piece: u8, grade: u8) -> f64 { if grade == 1 { amon.game.SCRAP_CRATE_REFILL_MS * 2.0 } else if piece == amon.protocol.PieceKind.MILITARY_CRATE { amon.game.SCRAP_CRATE_REFILL_MS * 3.0 } else { amon.game.SCRAP_CRATE_REFILL_MS } }
+
+/// Lo que trae una caja suelta, nueva o repuesta. La buena es la misma caja con lo de una sala verde; la militar de un sitio trae
+/// menos que la de una sala o una cueva (`grade` 0).
+pub fn fill_loose_crate(piece: u8, grade: u8, mut random: amon.game.Random) -> Vec<amon.protocol.InventorySlot> {
+    if grade == 2 { return amon.game.fill_field_crate(mut random) }
+    if piece != amon.protocol.PieceKind.SCRAP_CRATE || grade == 1 { return amon.game.fill_room_crate(piece, mut random) }
     let crate = amon.game.fill_scrap_crate(mut random)
     amon.game.add_rations(mut random, mut crate)
     crate
 }
 
 priv fn add_cave_crate(mut g: Core, at: amon.game.Transform, spot: u32, piece: u8) {
-    let tier = amon.game.build_tier_of(piece)
-    let items = fill_loose_crate(piece, mut g.random)
-    let id = g.new_id()
-    let made = amon.protocol.BuildPiece { id, piece, tier, pos: amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }, yaw: at.yaw, hp: amon.game.piece_max_hp(piece, tier).to_u16(), owner: 0 }
-    g.add_piece(SavedPiece { piece: made, placed_at: g.world_ms, items: .Some(items), extra: PieceExtra { spot: .Some(spot) } })
-    g.dirty_pieces.change(id)
+    let items = fill_loose_crate(piece, 0, mut g.random)
+    add_world_piece(mut g, piece, at, spot, move items)
 }
 
 priv fn spot_transform(s: amon.sites.Spot) -> amon.game.Transform {
@@ -117,11 +175,11 @@ priv fn spot_transform(s: amon.sites.Spot) -> amon.game.Transform {
 
 /// Una partida guardada antes de que hubiera edificio tiene sus cajas en cualquier parte del sitio, quizás adentro de una
 /// pared: se mudan a su lugar con lo que guardan y el mismo número de pieza.
-priv fn rehome(mut g: Core, base: u32, spots: Vec<amon.sites.Spot>) {
-    for k in 0..std.num.min(SITE_CRATES.to_u64(), spots.len()) {
+priv fn rehome(mut g: Core, number: u32, spots: Vec<amon.sites.Spot>) {
+    for k in 0..std.num.min(EXTRA_PER_SITE.to_u64(), spots.len()) {
         let at = spot_transform(spots[k])
         for i in 0..g.pieces.rows.len() {
-            if g.pieces.rows[i].extra.spot != .Some(base + k.to_u32()) { continue }
+            if g.pieces.rows[i].extra.spot != .Some(crate_spot(number, k.to_u32())) { continue }
             let p = g.pieces.rows[i].piece
             if (p.pos.x - at.x).hypot(p.pos.z - at.z) < 0.01 && (p.pos.y - at.y).abs() < 0.01 { break }
             move_piece(mut g, p.id, at)
@@ -143,6 +201,7 @@ priv fn move_piece(mut g: Core, id: u32, at: amon.game.Transform) {
 /// iría en un mundo nuevo. Sin lugar libre, se queda donde está.
 priv fn rehome_recycler(mut g: Core, site: amon.worldgen.Site, home: u64, base: u32) {
     let spot = base + SITE_CRATES
+    let extra = EXTRA_SPOTS + base / SITE_SPOTS * EXTRA_PER_SITE
     let own: Vec<amon.sim.Collider> = []
     let around: Vec<amon.sim.Collider> = []
     let id: u32 = 0
@@ -153,7 +212,7 @@ priv fn rehome_recycler(mut g: Core, site: amon.worldgen.Site, home: u64, base: 
             id = row.piece.id
             stuck = crowds_room(g, row.piece.pos.x, row.piece.pos.z)
             amon.game.piece_colliders(placed_of(row.piece), mut own)
-        } else if at >= base && at < spot {
+        } else if (at >= base && at < spot) || (at >= extra && at < extra + EXTRA_PER_SITE) {
             amon.game.piece_colliders(placed_of(row.piece), mut around)
         }
     }

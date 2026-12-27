@@ -94,7 +94,14 @@ priv fn paint(g: Globals, x: f64, z: f64, at: Ground) -> [f64; 8] {
     cover(mut w, 2, arid * smoothstep(-0.42, 0.12, n1 + n2 * 0.35))
     cover(mut w, 1, tundra * 0.55)
     cover(mut w, 4, tundra * smoothstep(0.34, 0.62, n1 * 0.7 + n2 * 0.5) * 0.7)
+    // Claros pelados en el pasto y fondo de cañada: tierra con pedregullo.
+    cover(mut w, 2, smoothstep(0.40, 0.62, n1 * 0.75 + n2 * 0.45) * biome[Biome.TEMPERATE] * 0.55)
+    let bed = gully_bed(g, x, z)
+    cover(mut w, 2, bed * 0.8)
+    cover(mut w, 4, bed * smoothstep(-0.25, 0.25, mix) * 0.75)
     cover(mut w, 2, smoothstep(0.42, 0.62, at.slope + mix * 0.12) * 0.75)
+    // Al pie y al borde de los cortes, piedra suelta.
+    cover(mut w, 4, smoothstep(0.55, 0.72, at.slope + mix * 0.25) * 0.5)
     cover(mut w, 4, smoothstep(105.0, 165.0, h + mix * 25.0) * 0.55)
     // Nieve en lo más alto y en todo su bioma, hasta donde la pendiente la aguanta.
     let settles = 1.0 - smoothstep(0.8, 1.15, at.slope + mix * 0.2)
@@ -176,6 +183,13 @@ priv fn slope_at(heights: [f32], lx: f64, lz: f64) -> f64 {
     (gx * gx + gz * gz).sqrt()
 }
 
+/// La peor pendiente de los cuatro vértices de alrededor: ningún árbol queda colgado de un corte.
+priv fn steepest(heights: [f32], lx: f64, lz: f64) -> f64 {
+    let x = lx.floor()
+    let z = lz.floor()
+    slope_at(heights, x, z).max(slope_at(heights, x + 1.0, z)).max(slope_at(heights, x, z + 1.0)).max(slope_at(heights, x + 1.0, z + 1.0))
+}
+
 /// Un lugar candidato, en metros dentro del sector, con sus tres números al azar.
 @derive(Copy)
 priv struct Pick {
@@ -214,8 +228,8 @@ priv fn pick(l: Layer, i: u32) -> Pick {
 priv struct Scatter {
     x0: f64
     z0: f64
-    /// Los primeros `solid` son nodos y rocas grandes: lo demás los esquiva.
-    solid: u64 = 0
+    /// Los primeros son los que chocan fuerte (autos, nodos, rocas), con lo que mide cada uno a la redonda: lo demás los esquiva.
+    solid: Vec<f64> = []
     props: Props = Props {}
 }
 
@@ -229,11 +243,20 @@ priv fn add_prop(mut s: Scatter, kind: u8, p: Pick, y: f64, scale: f64) {
     s.props.scale.push(scale.to_f32())
 }
 
+/// Uno de los que esquiva lo que se pone después.
+priv fn add_solid(mut s: Scatter, kind: u8, p: Pick, y: f64, scale: f64) {
+    if s.props.kind.len() == MAX_PROPS { return }
+    add_prop(mut s, kind, p, y, scale)
+    s.solid.push(reach_of(kind) * scale)
+}
+
+/// ¿Hay algo grande a menos de `gap` metros de su borde?
 priv fn blocked(s: Scatter, p: Pick, gap: f64) -> bool {
-    for i in 0..s.solid {
+    for i in 0..s.solid.len() {
         let dx = s.props.x[i].to_f64() - s.x0 - p.lx
         let dz = s.props.z[i].to_f64() - s.z0 - p.lz
-        if dx * dx + dz * dz < gap * gap { return true }
+        let reach = s.solid[i] + gap
+        if dx * dx + dz * dz < reach * reach { return true }
     }
     false
 }
@@ -246,13 +269,18 @@ priv fn is_open(g: Globals, x: f64, z: f64, margin: f64) -> bool {
 
 priv fn scatter(w: World, sx: u32, sz: u32, x0: f64, z0: f64, heights: [f32]) -> Props {
     let s = Scatter { x0, z0 }
+    let g: view Globals = w.globals
     let sector = sz * 4096 + sx
     let seed = w.params.seed
-    scatter_nodes(w.globals, mut s, heights, Layer { step: 32.0, spread: 0.625, per: 2, salt: hash32(seed, sector, 101) })
-    scatter_rocks(w.globals, mut s, heights, Layer { step: 16.0, spread: 0.6, per: 4, salt: hash32(seed, sector, 102) })
-    s.solid = s.props.kind.len()
-    scatter_plants(w.globals, mut s, heights, Layer { step: 4.0, spread: 0.62, per: 16, salt: hash32(seed, sector, 103) })
-    scatter_pebbles(w.globals, mut s, heights, Layer { step: 8.0, spread: 0.8, per: 8, salt: hash32(seed, sector, 104) })
+    let bucket = (sz * (w.params.size / amon.config.SECTOR_SIZE) + sx).to_u64()
+    scatter_roadside(g, mut s, heights, seed, bucket)
+    scatter_around(g, mut s, heights, seed, bucket)
+    scatter_boats(g, mut s, heights, Layer { step: 32.0, spread: 0.5, per: 2, salt: hash32(seed, sector, 105) })
+    scatter_nodes(g, mut s, heights, Layer { step: 32.0, spread: 0.625, per: 2, salt: hash32(seed, sector, 101) }, quarry_near(g, bucket))
+    scatter_crags(g, mut s, heights, Layer { step: 32.0, spread: 0.6, per: 2, salt: hash32(seed, sector, 106) })
+    scatter_rocks(g, mut s, heights, Layer { step: 16.0, spread: 0.6, per: 4, salt: hash32(seed, sector, 102) })
+    scatter_plants(g, mut s, heights, Layer { step: 4.0, spread: 0.62, per: 16, salt: hash32(seed, sector, 103) })
+    scatter_pebbles(g, mut s, heights, Layer { step: 8.0, spread: 0.8, per: 8, salt: hash32(seed, sector, 104) })
     s.props
 }
 
@@ -261,15 +289,21 @@ priv const NODE_CHANCE: [f64; 4] = [0.7, 1.7, 0.95, 1.8]
 priv const NODE_METAL: [f64; 4] = [0.0, 0.0, 0.02, 0.16]
 priv const NODE_SULFUR: [f64; 4] = [0.0, 0.17, 0.0, 0.05]
 /// Rocas de más, en los lugares donde podría ir una.
-priv const ROCK_EXTRA: [f64; 4] = [0.0, 0.035, 0.02, 0.012]
+priv const ROCK_EXTRA: [f64; 4] = [0.01, 0.045, 0.04, 0.04]
+/// Peñascos y lajas, igual; y qué parte de los peñascos son agujas.
+priv const CRAG_EXTRA: [f64; 4] = [0.055, 0.16, 0.14, 0.08]
+priv const CRAG_TALL: [f64; 4] = [0.16, 0.42, 0.3, 0.3]
 /// Árboles sueltos fuera del bosque, arbustos (tela) sueltos y del borde del bosque, y árboles secos de más.
-priv const LONE_TREE: [f64; 4] = [0.0, 0.013, 0.008, 0.006]
-priv const LONE_BUSH: [f64; 4] = [0.02, 0.011, 0.009, 0.004]
+priv const LONE_TREE: [f64; 4] = [0.006, 0.013, 0.011, 0.011]
+priv const LONE_BUSH: [f64; 4] = [0.046, 0.024, 0.02, 0.016]
+/// Montecitos en el campo abierto: cuántos árboles y cuántas matas.
+priv const COPSE_TREE: [f64; 4] = [0.18, 0.06, 0.12, 0.13]
+priv const COPSE_BUSH: [f64; 4] = [0.18, 0.1, 0.09, 0.08]
 priv const EDGE_BUSH: [f64; 4] = [0.3, 0.1, 0.1, 0.08]
 priv const DEAD_EXTRA: [f64; 4] = [0.0, 0.16, 0.05, 0.05]
 
 /// Nodos de mineral: uno cada 32 × 32 m como mucho, a 12 m o más entre sí.
-priv fn scatter_nodes(g: Globals, mut s: Scatter, heights: [f32], l: Layer) {
+priv fn scatter_nodes(g: Globals, mut s: Scatter, heights: [f32], l: Layer, quarry: Option<u64>) {
     for i in 0..l.per * l.per {
         let p = pick(l, i)
         let y = ground_from_heights(heights, p.lx, p.lz)
@@ -280,11 +314,63 @@ priv fn scatter_nodes(g: Globals, mut s: Scatter, heights: [f32], l: Layer) {
         let rocky = clamp(sample_grid(g.rough, g.n.to_u64(), x, z) * 0.5 + slope * 0.7 + smoothstep(20.0, 90.0, y) * 0.35, 0.0, 1.0)
         let biome = sample_biome(g, x, z)
         let chance = (0.16 + rocky * 0.55) * blend(biome, NODE_CHANCE)
-        if p.a > chance || !is_open(g, x, z, 3.0) { continue }
+        // Alrededor de la cantera la veta aflora.
+        if quarry is .Some(o) {
+            let dx = x - g.sites[o].to_f64()
+            let dz = z - g.sites[o + 2].to_f64()
+            chance += 0.55 * (1.0 - smoothstep(12.0, 70.0, (dx * dx + dz * dz).sqrt() - g.sites[o + 3].to_f64()))
+        }
+        if p.a > chance || !is_open(g, x, z, 3.0) || blocked(s, p, 1.5) { continue }
         let metal = 0.24 + rocky * 0.16 + blend(biome, NODE_METAL)
         let sulfur = 0.1 + smoothstep(25.0, 110.0, y) * 0.2 + blend(biome, NODE_SULFUR)
         let kind = if p.b < sulfur { PropKind.SULFUR_NODE } else if p.b < sulfur + metal { PropKind.METAL_NODE } else { PropKind.STONE_NODE }
-        add_prop(mut s, kind, p, y, 0.85 + p.a * 0.4)
+        add_solid(mut s, kind, p, y, 0.85 + (p.a * 0.4).min(0.4))
+    }
+}
+
+/// La cantera que alcanza el sector, si hay: dónde empieza en `sites`.
+priv fn quarry_near(g: Globals, bucket: u64) -> Option<u64> {
+    let index: view BucketIndex = g.site_index
+    for n in index.start[bucket]..index.start[bucket + 1] {
+        let o = index.items[n].to_u64() * 5
+        if g.sites[o + 4].to_u8() == SiteKind.QUARRY { return .Some(o) }
+    }
+    .None
+}
+
+/// Campos de piedras: manchas de unos 60 m donde aflora la roca, de 0 a 1.
+priv fn rock_field(g: Globals, x: f64, z: f64) -> f64 { smoothstep(0.16, 0.5, noise(g.perm, x * 0.0092, z * 0.0092, 140.0)) }
+
+/// El suelo más bajo a `away` metros de un punto, dentro del sector.
+priv fn lowest_around(heights: [f32], lx: f64, lz: f64, away: f64) -> f64 {
+    let low: f64 = 1e9
+    for half_k in 0u64..8 { low = low.min(ground_from_heights(heights, lx + DIR_X[half_k * 2] * away, lz + DIR_Z[half_k * 2] * away)) }
+    low
+}
+
+/// Peñascos, agujas y lajas: en los campos de piedras, en las laderas quebradas y en lo alto. Entran como mucho cuatro por sector y
+/// lejos del borde: miden varios metros y el sector de al lado no los ve.
+priv fn scatter_crags(g: Globals, mut s: Scatter, heights: [f32], l: Layer) {
+    for i in 0..l.per * l.per {
+        let p = pick(l, i)
+        let y = ground_from_heights(heights, p.lx, p.lz)
+        if y < 3.5 { continue }
+        let slope = slope_at(heights, p.lx, p.lz)
+        let x = s.x0 + p.lx
+        let z = s.z0 + p.lz
+        let biome = sample_biome(g, x, z)
+        let chance = blend(biome, CRAG_EXTRA) + rock_field(g, x, z) * 0.6 + smoothstep(0.3, 0.7, slope) * 0.3 + smoothstep(80.0, 150.0, y) * 0.12
+        if p.a > chance { continue }
+        let tall = blend(biome, CRAG_TALL) + smoothstep(0.4, 0.8, slope) * 0.15
+        let kind = if p.b < tall { PropKind.CRAG } else if slope < 0.35 && p.b > 0.74 { PropKind.SLAB } else { PropKind.BOULDER }
+        let scale = 0.55 + (p.c * 7.0 - (p.c * 7.0).floor()) * 0.7
+        let reach = reach_of(kind) * scale
+        if !is_open(g, x, z, reach + 2.0) || blocked(s, p, reach + 0.8) { continue }
+        // Hundido del lado de abajo: en una ladera no queda en el aire. Con más de 1,5 m pasaría por algo de una cueva (`BURIED`, en `nature`).
+        let base = y - (0.2 * scale + slope * reach * 0.6).min(1.4)
+        // Donde el suelo cae más que lo que está enterrado, quedaría asomada en el aire.
+        if base - lowest_around(heights, p.lx, p.lz, reach * 0.8) > 0.55 * scale { continue }
+        add_solid(mut s, kind, p, base, scale)
     }
 }
 
@@ -299,10 +385,11 @@ priv fn scatter_rocks(g: Globals, mut s: Scatter, heights: [f32], l: Layer) {
         let z = s.z0 + p.lz
         let cliff = sample_grid(g.cliff, g.n.to_u64(), x, z)
         let coast = (1.0 - smoothstep(1.0, 5.0, y)) * (0.04 + cliff * 0.45)
-        let chance = coast + smoothstep(0.4, 0.9, slope) * 0.5 + smoothstep(90.0, 170.0, y) * 0.16 + 0.015 + blend(sample_biome(g, x, z), ROCK_EXTRA)
-        // `s.solid` todavía es 0: `blocked` no frena a ninguna en esta capa.
-        if p.a > chance || !is_open(g, x, z, 5.0) || blocked(s, p, 7.0) { continue }
-        add_prop(mut s, if p.b < 0.35 { PropKind.ROCK_LARGE } else { PropKind.ROCK_MEDIUM }, p, y, 0.7 + p.b * 0.75)
+        let chance = coast + smoothstep(0.4, 0.9, slope) * 0.5 + smoothstep(90.0, 170.0, y) * 0.16 + 0.015 + blend(sample_biome(g, x, z), ROCK_EXTRA) + rock_field(g, x, z) * 0.26
+        if p.a > chance || !is_open(g, x, z, 5.0) || blocked(s, p, 1.6) { continue }
+        let scale = 0.7 + p.b * 0.75
+        // En una ladera, más enterrada: si no, queda parada sobre la punta.
+        add_solid(mut s, if p.b < 0.35 { PropKind.ROCK_LARGE } else { PropKind.ROCK_MEDIUM }, p, y - (slope * 0.8).min(0.7) * scale, scale)
     }
 }
 
@@ -319,9 +406,11 @@ priv fn scatter_plants(g: Globals, mut s: Scatter, heights: [f32], l: Layer) {
         let biome = sample_biome(g, x, z)
         let density = forest_in(g, x, z, y, biome)
         // Más arriba no crece nada, tampoco suelto.
-        let tree = (density * 0.62 + blend(biome, LONE_TREE) * (1.0 - smoothstep(90.0, 130.0, y))) * (1.0 - smoothstep(0.45, 0.7, slope))
-        let bush = blend(biome, LONE_BUSH) + density * (1.0 - density) * blend(biome, EDGE_BUSH)
-        if p.a > tree + bush || !is_open(g, x, z, 2.2) || blocked(s, p, 3.0) { continue }
+        let copse = smoothstep(0.42, 0.62, noise(g.perm, x * 0.027, z * 0.027, 141.0)) * (1.0 - density)
+        let low = 1.0 - smoothstep(90.0, 130.0, y)
+        let tree = (density * 0.62 + (blend(biome, LONE_TREE) + copse * blend(biome, COPSE_TREE)) * low) * (1.0 - smoothstep(0.45, 0.7, slope))
+        let bush = blend(biome, LONE_BUSH) + density * (1.0 - density) * blend(biome, EDGE_BUSH) + copse * blend(biome, COPSE_BUSH)
+        if p.a > tree + bush || steepest(heights, p.lx, p.lz) > 0.95 || !is_open(g, x, z, 2.2) || blocked(s, p, 1.0) { continue }
         if p.a > tree {
             if y < 120.0 { add_prop(mut s, PropKind.BUSH, p, y, 0.7 + p.b * 0.6) }
             continue
@@ -342,8 +431,8 @@ priv fn scatter_pebbles(g: Globals, mut s: Scatter, heights: [f32], l: Layer) {
         let y = ground_from_heights(heights, p.lx, p.lz)
         if y < -2.0 { continue }
         let slope = slope_at(heights, p.lx, p.lz)
-        let chance = 0.02 + (1.0 - smoothstep(0.5, 4.0, y)) * 0.1 + smoothstep(0.35, 0.8, slope) * 0.22 + smoothstep(90.0, 160.0, y) * 0.12
-        if p.a > chance || !is_open(g, s.x0 + p.lx, s.z0 + p.lz, 1.0) || blocked(s, p, 3.0) { continue }
+        let chance = 0.05 + (1.0 - smoothstep(0.5, 4.0, y)) * 0.1 + smoothstep(0.35, 0.8, slope) * 0.22 + smoothstep(90.0, 160.0, y) * 0.12 + rock_field(g, s.x0 + p.lx, s.z0 + p.lz) * 0.16
+        if p.a > chance || !is_open(g, s.x0 + p.lx, s.z0 + p.lz, 1.0) || blocked(s, p, 0.6) { continue }
         add_prop(mut s, PropKind.ROCK_SMALL, p, y, 0.6 + p.b * 0.8)
     }
 }

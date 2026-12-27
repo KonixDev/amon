@@ -1,0 +1,126 @@
+/// El relieve a escala de persona: lomas, escalones de roca, cañadas y médanos encima del relieve grueso.
+///
+/// `Globals.lay` dice, por nodo de 16 m, cuánto hay de cada cosa: ahí ya están apagadas la costa, los ríos y los llanos donde se
+/// construye. `lay_height` pone la forma. Todo lo que tiene un corte se apaga de a poco a lo largo: siempre hay por dónde subir.
+namespace amon.worldgen
+
+/// Canales de `Globals.lay`, de 0 a 255.
+priv const LAY_HILLS: u64 = 0
+priv const LAY_STEPS: u64 = 1
+priv const LAY_GULLIES: u64 = 2
+priv const LAY_DUNES: u64 = 3
+
+/// Metros que sube o baja cada cosa, a pleno.
+priv const HILL_RISE: f64 = 14.0
+priv const KNOB_RISE: f64 = 1.9
+priv const STEP_RISE: f64 = 8.6
+priv const GULLY_DEPTH: f64 = 7.5
+priv const DUNE_RISE: f64 = 4.2
+
+/// Por bioma: cuánto hay de lomas, de escalones y de cañadas.
+priv const HILLY: [f64; 4] = [1.0, 0.72, 0.95, 0.95]
+priv const STEPPED: [f64; 4] = [0.7, 1.0, 0.8, 0.7]
+priv const GULLIED: [f64; 4] = [0.85, 1.0, 0.9, 0.6]
+
+/// Llena `g.lay`. Va después de los biomas.
+priv fn build_lay(mut g: Globals, river_dist: [f32]) {
+    let n = g.n.to_u64()
+    let half = (n - 1).to_f64() * CELL * 0.5
+    let lay: Vec<u8> = Vec.filled(n * n * 4, 0)
+    for iz in 0..n {
+        let z = iz.to_f64() * CELL - half
+        for ix in 0..n {
+            let i = iz * n + ix
+            let land = smoothstep(14.0, 58.0, g.coast[i].to_f64()) * smoothstep(3.0, 10.0, g.height[i].to_f64()) * smoothstep(16.0, 60.0, river_dist[i].to_f64())
+            if land <= 0.0 { continue }
+            let x = ix.to_f64() * CELL - half
+            let at = i * 4
+            let biome = [g.biome[at].to_f64() / 255.0, g.biome[at + 1].to_f64() / 255.0, g.biome[at + 2].to_f64() / 255.0, g.biome[at + 3].to_f64() / 255.0]
+            // Los llanos: manchas donde casi no hay lomas y nunca un corte.
+            let rolling = smoothstep(-0.33, 0.02, noise(g.perm, x * 0.0031, z * 0.0031, 130.0))
+            let steps = smoothstep(-0.34, -0.06, noise(g.perm, x * 0.0034, z * 0.0034, 131.0)) * rolling
+            // La montaña ya tiene lo suyo.
+            let soft = 1.0 - g.rough[i].to_f64() * 0.55
+            lay[at + LAY_HILLS] = to_byte(land * soft * (0.16 + 0.84 * rolling) * blend(biome, HILLY))
+            lay[at + LAY_STEPS] = to_byte(land * soft * steps * blend(biome, STEPPED))
+            lay[at + LAY_GULLIES] = to_byte(land * soft * rolling * smoothstep(-0.2, 0.12, noise(g.perm, x * 0.0031, z * 0.0031, 132.0)) * blend(biome, GULLIED))
+            lay[at + LAY_DUNES] = to_byte(land * biome[Biome.ARID] * (1.0 - steps * 0.85) * (0.35 + 0.65 * smoothstep(-0.3, 0.3, noise(g.perm, x * 0.0052, z * 0.0052, 137.0))))
+        }
+    }
+    g.lay = move lay
+}
+
+@inline
+priv fn to_byte(v: f64) -> u8 { (clamp(v, 0.0, 1.0) * 255.0).floor().to_u8() }
+
+/// Lo que se le suma a la altura gruesa `base`.
+priv fn lay_height(g: Globals, s: Spline, x: f64, z: f64, base: f64) -> f64 {
+    if g.lay.is_empty() || base < 3.0 { return 0.0 }
+    let l = spline_lay(g.lay, s)
+    if l[LAY_HILLS] <= 0.0 { return 0.0 }
+    let p: [u8] = g.perm
+    // Todo se corre un poco: sin esto se nota que las lomas salen de una grilla.
+    let wx = x + noise(p, x * 0.0079, z * 0.0079, 120.0) * 24.0
+    let wz = z + noise(p, x * 0.0079 + 5.3, z * 0.0079 - 2.9, 121.0) * 24.0
+    let swell = noise(p, wx * 0.0098, wz * 0.0098, 122.0)
+    let hump = noise(p, wx * 0.0231, wz * 0.0231, 123.0)
+    let knob = noise(p, x * 0.056, z * 0.056, 124.0)
+    let h = l[LAY_HILLS] * ((swell + hump * 0.58) * HILL_RISE + knob * (0.55 + 0.45 * hump) * KNOB_RISE)
+    if l[LAY_STEPS] > 0.004 { h += step_height(p, x, z, wx, wz, l[LAY_STEPS]) }
+    if l[LAY_GULLIES] > 0.004 { h -= gully_depth(p, x, z, l[LAY_GULLIES]) }
+    if l[LAY_DUNES] > 0.004 {
+        // Médanos: largos de través al viento, con el filo corrido.
+        let across = (x * 0.92 + z * 0.39) + noise(p, x * 0.012, z * 0.012, 128.0) * 16.0
+        let along = z * 0.92 - x * 0.39
+        let crest = 1.0 - noise(p, across * 0.021, along * 0.0062, 129.0).abs() * 1.6
+        if crest > 0.0 { h += l[LAY_DUNES] * crest * crest * DUNE_RISE }
+    }
+    if h >= 0.0 { return h }
+    // Una hondonada nunca llega al nivel del mar.
+    let room = (base - 1.6) * 0.85
+    h * room / (room - h)
+}
+
+/// Los cuatro canales en un punto, de 0 a 1 y sin aristas de grilla.
+priv fn spline_lay(lay: [u8], s: Spline) -> [f64; 4] {
+    let across = [s.iv * s.iv * s.iv, s.v1, s.v2, s.v * s.v * s.v]
+    let out: [f64; 4] = [0.0; 4]
+    for r in 0u64..4 {
+        for c in 0u64..4 {
+            let at = (s.rows[r] + s.cols[c]) * 4
+            let w = across[r] * s.u[c]
+            for k in 0u64..4 { out[k] += lay[at + k].to_f64() * w }
+        }
+    }
+    for k in 0u64..4 { out[k] /= 36.0 * 255.0 }
+    out
+}
+
+/// Dos juegos de escalones: de un lado de la línea el suelo está más alto. La altura cambia a lo largo y llega a cero: ahí se sube
+/// caminando.
+priv fn step_height(p: [u8], x: f64, z: f64, wx: f64, wz: f64, amount: f64) -> f64 {
+    let ragged_edge = noise(p, x * 0.061, z * 0.061, 125.0) * 0.085 + noise(p, x * 0.17, z * 0.17, 136.0) * 0.03
+    let field = noise(p, wx * 0.0083, wz * 0.0083, 126.0) + ragged_edge
+    let tall = smoothstep(-0.42, 0.08, noise(p, x * 0.0137, z * 0.0137, 127.0))
+    let first = smoothstep(0.03, 0.068, field)
+    let second = smoothstep(0.25, 0.285, field)
+    amount * tall * (first + second * 0.75) * STEP_RISE
+}
+
+/// Cañadas secas: el fondo plano y angosto, y los costados que se abren.
+priv fn gully_depth(p: [u8], x: f64, z: f64, amount: f64) -> f64 {
+    let bend = noise(p, x * 0.019, z * 0.019, 133.0) * 0.07
+    let line = (noise(p, x * 0.0066, z * 0.0066, 134.0) + bend).abs()
+    if line > 0.17 { return 0.0 }
+    let deep = 0.45 + 0.55 * smoothstep(-0.3, 0.3, noise(p, x * 0.0093, z * 0.0093, 135.0))
+    amount * deep * (1.0 - smoothstep(0.02, 0.17, line)) * GULLY_DEPTH
+}
+
+/// ¿Fondo de una cañada? De 0 a 1, para pintarlo.
+priv fn gully_bed(g: Globals, x: f64, z: f64) -> f64 {
+    if g.lay.is_empty() { return 0.0 }
+    let amount = read_biome(g.lay, g.n.to_u64(), x, z)[LAY_GULLIES]
+    if amount < 0.12 { return 0.0 }
+    let bend = noise(g.perm, x * 0.019, z * 0.019, 133.0) * 0.07
+    smoothstep(0.12, 0.4, amount) * (1.0 - smoothstep(0.02, 0.06, (noise(g.perm, x * 0.0066, z * 0.0066, 134.0) + bend).abs()))
+}

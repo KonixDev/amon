@@ -8,15 +8,17 @@
  * `--espera 500`: milisegundos antes de cada una de esas capturas; con menos de 500 todavía se está sacando.
  * `--corre 0,0.25,0.5,0.75`: en vez de apuntando, corriendo, congelado en esos momentos de la zancada.
  * `--manos 0,1,2,3`: con cuáles de las manos que se eligen en Opciones (de fábrica, la primera).
- * `--sitio rail_station` (o los demás): parado en el camino que llega, mirando el edificio, y dos vistas más de cerca.
+ * `--sitio rail_station` (o los demás; varios con coma): desde el aire, de afuera, parado en el camino que llega y de cerca.
  * `--bioma arido` (o `templado`, `tundra`, `nieve`; varios con coma): tres vistas a la altura de los ojos bien adentro del bioma.
+ * `--azar 8`: parado en ocho puntos cualquiera, sin elegir.
+ * `--cosa 16,17`: dos de cada objeto suelto de ese número (`PropKind`).
  * `--semilla 7 --mapa 4096`: qué mundo.
  */
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { BIOMES, createWorld, heightAt, sitesOf } from '../mundo/index.ts'
 import type { SiteKind } from '../mundo/index.ts'
-import { biomeViews, isBiome, road, sizeOf } from './lugares.ts'
+import { biomeViews, isBiome, randomViews, road, sizeOf, thingViews } from './lugares.ts'
 import type { Place } from './lugares.ts'
 
 const ROOT = join(import.meta.dir, '../..')
@@ -29,6 +31,8 @@ const hour = Number(option('hora', '0.36'))
 const quality = option('calidad', 'medium')
 const siteName = option('sitio', '')
 const biomes = option('bioma', '').split(',').filter(Boolean)
+const things = option('cosa', '').split(',').filter(Boolean).map(Number)
+const wandering = Number(option('azar', '0'))
 const seed = Number(option('semilla', '7'))
 const size = sizeOf(option('mapa', '4096'))
 const held = option('mano', '').split(',').filter(Boolean).map(Number)
@@ -52,6 +56,8 @@ function usualViews(): Place[] {
 
 const SITES: Readonly<Record<string, SiteKind>> = {
   lighthouse: 'Lighthouse', fuel_stop: 'FuelStop', rail_station: 'RailStation', meat_plant: 'MeatPlant', quarry: 'Quarry', radar_base: 'RadarBase',
+  shipwreck: 'Shipwreck', fishing_cove: 'FishingCove', plane_crash: 'PlaneCrash', watchtower: 'Watchtower', homestead: 'Homestead',
+  chapel: 'Chapel', checkpoint: 'Checkpoint', radio_mast: 'RadioMast', sawmill: 'Sawmill',
 }
 /** Vistas de un sitio: desde donde entra el camino, que es hacia donde mira el frente (igual que `amon.sites`). */
 function siteViews(name: string): Place[] {
@@ -73,15 +79,20 @@ function siteViews(name: string): Place[] {
     const [x, z] = [s.x + (front.x * c - front.z * n) * s.radius * away, s.z + (front.z * c + front.x * n) * s.radius * away]
     return { name: view, x, y: h(x, z) + 1.65, z, yaw: Math.atan2(x - s.x, z - s.z), pitch }
   }
-  return [stand(name, 0.12, 1, 0.02), stand(`${name}_cerca`, 0.62, 0.62, 0.03), stand(`${name}_lejos`, 0.5, 2.4, 0.02), stand(`${name}_centro`, 0.0, 0.3, 0.05)]
+  // Desde el aire: lo que se ve volando, a 45° para abajo.
+  const above = (view: string, turn: number, away: number): Place => {
+    const p = stand(view, turn, away, -0.62)
+    return { ...p, y: s.y + s.radius * away * 0.72 + 4 }
+  }
+  return [above(`${name}_aire`, 0.6, 1.5), stand(`${name}_afuera`, 0.35, 1.7, 0.03), stand(name, 0.12, 1, 0.02), stand(`${name}_cerca`, 0.62, 0.62, 0.03), stand(`${name}_lejos`, 0.5, 2.4, 0.02), stand(`${name}_centro`, 0.0, 0.3, 0.05)]
 }
 for (const name of biomes) if (!isBiome(name)) throw new Error(`No hay bioma ${name}. Hay: ${BIOMES.join(', ')}`)
-const views = siteName ? siteViews(siteName) : biomes.length > 0 ? biomes.filter(isBiome).flatMap((name) => biomeViews(world, name)) : usualViews()
+const views = siteName ? siteName.split(',').flatMap(siteViews) : things.length > 0 ? things.flatMap((kind) => thingViews(world, kind, 2, kind < 14 ? 14 : 9)) : wandering > 0 ? randomViews(world, wandering) : biomes.length > 0 ? biomes.filter(isBiome).flatMap((name) => biomeViews(world, name)) : usualViews()
 
 await withClient(async (browser, origin) => {
   const page = await openFly(browser, origin, { semilla: String(seed), mapa: String(size), calidad: quality, limpio: '1', hora: String(hour) })
   for (const view of views) {
-    if (only && !only.includes(view.name)) continue
+    if (only && !only.some((name) => view.name === name || (name.startsWith('_') && view.name.endsWith(name)))) continue
     await page.evaluate((v) => { window.__amon.look(v.x, v.y, v.z, v.yaw, v.pitch) }, view)
     await page.waitForTimeout(400)
     await page.waitForFunction(() => window.__amon.settled(), undefined, { timeout: 20_000 })
