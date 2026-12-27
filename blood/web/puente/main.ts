@@ -6,6 +6,7 @@ import { Blobs, commonHost, pageHost } from './host.ts'
 import { Module, importsFor } from './modulo.ts'
 import type { Import } from './modulo.ts'
 import { exposeForTests } from './pruebas.ts'
+import { Pace } from './ritmo.ts'
 import { Audio } from './sonido.ts'
 import { TEXTOS } from './textos.ts'
 
@@ -92,6 +93,7 @@ async function start(): Promise<void> {
   const images = new Map<number, GlImage>()
   const audio = new Audio()
   const dom = new DomView(root, (handler, kind, value, x, y) => { module?.send('amon_ui_event', handler, kind, value, x, y) })
+  const pace = new Pace(() => canvas.getContext('webgl2'))
   let gl: Record<string, Import> = {}
   let hasGl = true
   try {
@@ -101,7 +103,7 @@ async function start(): Promise<void> {
     console.error(error)
     hasGl = false
   }
-  const host = pageHost(current, blobs, { canvas, dom, audio, images, worker, hasGl, failed: crashed })
+  const host = pageHost(current, blobs, { canvas, dom, audio, images, pace, worker, hasGl, failed: crashed })
   const absent = new Set<string>()
   const imports = importsFor(compiled, { ...commonHost(current, blobs), ...host, ...gl }, (name) => {
     if (!absent.has(name) && (hasGl || !name.startsWith('gl_'))) console.error(`[puente] falta ${name}`)
@@ -117,11 +119,10 @@ async function start(): Promise<void> {
   app.start('amon_init', encoder.encode(location.search), encoder.encode(served), innerWidth, innerHeight, devicePixelRatio)
   listen(app, canvas, dom, audio)
   exposeForTests(app, query.get('prueba') === '1')
-  const frame = (now: number): void => {
+  pace.start((now) => {
     app.send('amon_frame', now)
-    if (app.alive) requestAnimationFrame(frame)
-  }
-  requestAnimationFrame(frame)
+    return app.alive
+  })
 }
 
 start().catch((error: unknown) => {

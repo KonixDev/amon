@@ -21,6 +21,17 @@ export function exposeForTests(module: Module, scripted: boolean): void {
     caves: () => ask('caves'),
   }
   Object.assign(window, { __amon: handle })
+  // Prueba de rendimiento (`/?benchmark=1`): lo que lee `scripts/benchmark.ts`.
+  if (new URLSearchParams(location.search).has('benchmark')) {
+    Object.assign(handle, {
+      bench: () => ask('bench'),
+      frames: (run: number) => ask('frames', run),
+      show: (leg: number, seconds: number) => { ask('show', leg, seconds) },
+      rest: () => ask('rest') === true,
+      tally: () => ask('tally'),
+    })
+    return
+  }
   // Vuelo libre (`/?volar=1`): lo que leen `tools/medir`.
   if (new URLSearchParams(location.search).has('volar')) {
     Object.assign(handle, {

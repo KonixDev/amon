@@ -1,0 +1,241 @@
+/// `/?benchmark=1`: la prueba de rendimiento. La vuela y la mide `amon.world.Bench`; acá se le da el mundo, se escriben el cartel y
+/// la hoja de resultados, se guarda la vez anterior y se contesta `window.__amon`.
+namespace amon.client
+
+/// Resultado anterior en esta PC: puntaje y cuadros por segundo de cada tramo. Uno por condiciones.
+const BENCH_KEY: str = "amon.benchmark."
+const MAX_BENCH: u64 = 1024
+
+pub fn App.bench_step(mut a: App, now: f64) needs { amon.web.Gl, amon.web.Host } {
+    if a.bench[0].step == .Done { return }
+    if a.game.scene.world.views.is_empty() && !a.no_gl {
+        let look = amon.gfx.settings_of(a.bench[0].quality)
+        put_settings(mut a.ui.view.options, look)
+        for (id, value) in a.bench[0].changes.clone() { change_option(mut a.ui.view.options, id, value) }
+        a.ui.view.options.set(amon.ui.Opt.AUTO_RESOLUTION, 0.0)
+        let view = amon.world.WorldView.start(a.bench[0].params(), settings_from(a.ui.view.options), now)
+        view.resize(a.bench[0].width, a.bench[0].height, 1.0)
+        a.game.scene.world.views.push(move view)
+        a.game.entities.push(amon.entities.Entities.new(a.bench[0].quality))
+        // Para comparar entre personas, siempre la misma mano.
+        a.game.entities[0].wear(0)
+        a.bench_card = gpu_here()
+        a.bench[0].gpu_clock = !a.bench_card.contains("Apple")
+        // La primera pregunta busca el reloj: que no sea en un cuadro medido.
+        let _ = a.game.scene.world.views[0].take_gpu_ms()
+        amon.web.Host.frame_pace(true)
+    }
+    if !a.no_gl { a.bench[0].frame(mut a.game.scene.world.views[0], mut a.game.entities[0], now, amon.web.Host.page_hidden()) }
+    let d = std.mem.replace(mut a.fly_text, amon.ui.Dom.new())
+    d.begin(.Page)
+    if a.no_gl || a.bench[0].failed {
+        d.leaf("p", "bench-label", amon.ui.FlyText.FAILED)
+        amon.web.Host.frame_pace(false)
+    } else if a.bench[0].step == .Done {
+        // Terminó: que la placa descanse.
+        amon.web.Host.frame_pace(false)
+        amon.ui.draw_bench_sheet(mut d, a.bench_results())
+        a.keep_bench()
+    } else {
+        let b = a.bench[0]
+        let (title, detail) = match b.step {
+            .Loading => (amon.ui.BenchText.LOADING, fly_loading(b.loading))
+            .Closing => (amon.ui.BenchText.TITLE, amon.ui.BenchText.CLOSING)
+            .Preparing => (amon.ui.BenchText.TITLE, "${bench_place(b)} · ${amon.ui.BenchText.PREPARING}")
+            _ => (amon.ui.BenchText.TITLE, bench_place(b))
+        }
+        // En la carga el cartel cambia con cada paso; volando, solo al cambiar de tramo: no puede ensuciar lo que se mide.
+        if b.step != .Showing { amon.ui.draw_bench_label(mut d, title, detail, if b.step == .Closing { 1.0 } else { b.progress() }) }
+    }
+    if d.finish() { amon.web.Host.dom_apply(d.tree()) }
+    a.fly_text = move d
+}
+
+priv fn bench_place(b: amon.world.Bench) -> str {
+    let count = b.legs.len()
+    amon.ui.BenchText.step(b.pass.to_u64() * count + b.leg + 1, count * b.passes.to_u64(), b.legs[b.leg].name)
+}
+
+/// Lo que tiene que ser igual para que dos resultados se comparen.
+priv fn bench_conditions(b: amon.world.Bench) -> str {
+    let out = "${amon.world.BENCH_VERSION}-${amon.config.WORLDGEN_VERSION}-${quality_name(b.quality)}-${b.width}x${b.height}"
+    for (id, value) in b.changes { out.push("-$id:$value") }
+    for leg in b.legs { out.push("-${leg.name}") }
+    out
+}
+
+priv fn bench_low(legs: Vec<amon.world.LegReport>) -> f64 {
+    let list: Vec<f64> = []
+    for l in legs { list.push(l.low1) }
+    amon.world.even_mean(list)
+}
+
+priv fn App.bench_results(a: App) -> amon.ui.BenchSheet needs { amon.web.Host } {
+    let b = a.bench[0]
+    let legs = b.totals()
+    let score = amon.world.score_of(legs)
+    let (late, hidden) = b.spoiled()
+    let room: Vec<u8> = Vec.filled(MAX_BENCH, 0)
+    let size = amon.web.Host.storage_get("$BENCH_KEY${bench_conditions(b)}", mut room)
+    let before: Vec<f64> = []
+    if size > 0 && size.to_u64() <= MAX_BENCH {
+        for part in std.text.from_utf8_lossy(room.view_of()[0..size.to_u64()]).split(",") {
+            let v = std.num.parse_f64(part) ?? 0.0
+            before.push(if v.is_finite() { v.max(0.0) } else { 0.0 })
+        }
+    }
+    // Lo tocado a mano, o de otra ruta, no se compara.
+    if before.len() != legs.len() + 1 { before = Vec.filled(legs.len() + 1, 0.0) }
+    let rows: Vec<amon.ui.BenchRow> = []
+    for i in 0..legs.len() {
+        let l = legs[i]
+        rows.push(amon.ui.BenchRow { name: b.legs[i].name.clone(), fps: l.fps, low: l.low1, worst: l.worst, hitches: l.hitches, cpu: l.cpu, gpu: l.gpu, before: before[i + 1] })
+    }
+    amon.ui.BenchSheet { score, fps: score / 10.0, low: bench_low(legs), before: before[0], quality: b.quality, width: b.width, height: b.height, drawn: a.game.scene.world.views[0].drawn_size(), card: a.bench_card.clone(), rows, late, hidden }
+}
+
+/// Queda como «la vez anterior», si sirve para comparar.
+priv fn App.keep_bench(a: App) needs { amon.web.Host } {
+    let b = a.bench[0]
+    let (late, hidden) = b.spoiled()
+    if late || hidden { return }
+    let legs = b.totals()
+    let text = "${amon.world.score_of(legs)}"
+    for l in legs { text.push(",${std.text.fmt_f64_fixed(l.fps, 2)}") }
+    let _ = amon.web.Host.storage_set("$BENCH_KEY${bench_conditions(b)}", text)
+}
+
+/// La dirección de la misma prueba en otra calidad.
+priv fn bench_query_of(b: amon.world.Bench, quality: u8) -> str {
+    let out = "benchmark=1&calidad=${quality_name(quality)}&pantalla=${b.width}x${b.height}&vueltas=${b.passes}"
+    for i in 0..b.changes.len() { out.push("${if i == 0 { "&ajustes=" } else { "," }}${b.changes[i].0}:${b.changes[i].1}") }
+    if b.legs.len() < amon.world.bench_legs().len() { for i in 0..b.legs.len() { out.push("${if i == 0 { "&tramos=" } else { "," }}${b.legs[i].name}") } }
+    out
+}
+
+/// Un botón de la hoja.
+pub fn App.bench_tap(mut a: App, handler: u32) needs { amon.web.Host } {
+    if a.bench[0].step != .Done { return }
+    match handler {
+        amon.ui.BenchAct.BACK => { amon.web.Host.open_page("") }
+        amon.ui.BenchAct.SAVE => {
+            let b = a.bench[0]
+            amon.web.Host.save_file("amon-rendimiento-${quality_name(b.quality)}-${amon.world.score_of(b.totals()).to_u32()}.json", a.bench_text())
+        }
+        _ => { if handler >= amon.ui.BenchAct.AGAIN && handler < amon.ui.BenchAct.AGAIN + 4 { amon.web.Host.open_page(bench_query_of(a.bench[0], (handler - amon.ui.BenchAct.AGAIN).to_u8())) } }
+    }
+}
+
+priv fn put_report(mut w: std.json.Writer, r: amon.world.LegReport) {
+    put_u32(mut w, "frames", r.frames)
+    for (name, v) in [("seconds", r.seconds), ("fps", r.fps), ("low1", r.low1), ("low01", r.low01), ("ms", r.ms), ("p50", r.p50), ("p95", r.p95), ("p99", r.p99), ("worst", r.worst), ("cpu", r.cpu), ("cpu95", r.cpu95)] { put_num(mut w, name, v) }
+    put_mark(mut w, "gpu", r.gpu)
+    put_mark(mut w, "gpu95", r.gpu95)
+    put_u32(mut w, "hitches", r.hitches)
+    put_num(mut w, "calls", r.calls)
+    put_num(mut w, "triangles", r.triangles)
+    put_num(mut w, "seenCalls", r.seen_calls)
+    put_num(mut w, "seenTriangles", r.seen_triangles)
+    put_num(mut w, "pending", r.pending)
+}
+
+/// Todo lo medido, en JSON. Mientras no terminó, solo por dónde va.
+priv fn App.bench_text(a: App) -> str {
+    let b = a.bench[0]
+    let done = b.step == .Done
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("done", done)
+    w.field_bool("failed", b.failed || a.no_gl)
+    put_num(mut w, "progress", b.progress())
+    w.field_str("leg", b.legs[b.leg].name)
+    w.field_str("conditions", bench_conditions(b))
+    put_u32(mut w, "version", amon.world.BENCH_VERSION)
+    put_u32(mut w, "worldgen", amon.config.WORLDGEN_VERSION.to_u32())
+    w.field_str("game", amon.config.GAME_VERSION)
+    w.field_str("quality", quality_name(b.quality))
+    put_u32(mut w, "width", b.width)
+    put_u32(mut w, "height", b.height)
+    w.field_str("card", a.bench_card)
+    if !a.game.scene.world.views.is_empty() {
+        let (width, height) = a.game.scene.world.views[0].drawn_size()
+        put_u32(mut w, "drawnWidth", width)
+        put_u32(mut w, "drawnHeight", height)
+        w.key("load")
+        w.begin_object()
+        put_marks(mut w, a.game.scene.world.views[0].stats())
+        w.end_object()
+    }
+    w.key("legs")
+    w.begin_array()
+    let totals = b.totals()
+    for i in 0..b.legs.len() {
+        w.begin_object()
+        w.field_str("name", b.legs[i].name)
+        put_num(mut w, "lasts", b.legs[i].seconds)
+        if done { put_report(mut w, totals[i]) }
+        w.end_object()
+    }
+    w.end_array()
+    if done {
+        let (late, hidden) = b.spoiled()
+        put_num(mut w, "score", amon.world.score_of(totals))
+        put_num(mut w, "low1", bench_low(totals))
+        w.field_bool("late", late)
+        w.field_bool("hidden", hidden)
+        w.key("runs")
+        w.begin_array()
+        for r in b.runs {
+            w.begin_object()
+            w.field_str("leg", b.legs[r.leg].name)
+            put_u32(mut w, "pass", r.pass)
+            put_num(mut w, "waited", r.waited)
+            w.field_bool("late", r.late)
+            w.field_bool("hidden", r.hidden)
+            put_report(mut w, r.report)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Los cuadros de un tramo volado, uno detrás del otro: momento, ms, procesador, placa, dibujos, triángulos y lo que esperaba turno para cargar.
+priv fn frames_text(r: amon.world.LegRun) -> str {
+    let out = "["
+    let first = true
+    for s in r.frames {
+        if !first { out.push(",") }
+        first = false
+        out.push("[${std.text.fmt_f64_fixed(s.at, 4)},${std.text.fmt_f64_fixed(s.ms, 2)},${std.text.fmt_f64_fixed(s.cpu, 2)},${std.text.fmt_f64_fixed(s.gpu, 2)},${s.calls},${s.triangles},${s.pending}]")
+    }
+    out.push("]")
+    out
+}
+
+/// `bench`, `frames [tramo volado]`, `show [tramo, segundos]`, `rest`, `tally`.
+pub fn App.bench_query(mut a: App, name: str, args: QueryArgs) -> str needs { amon.web.Gl } {
+    if name == "bench" { return a.bench_text() }
+    if name == "frames" {
+        let at = args.number(0).max(0.0).to_u64()
+        return if at < a.bench[0].runs.len() { frames_text(a.bench[0].runs[at]) } else { "" }
+    }
+    if a.game.scene.world.views.is_empty() { return "" }
+    match name {
+        "show" => {
+            a.bench[0].show(mut a.game.entities[0], mut a.game.scene.world.views[0], args.number(0).max(0.0).to_u64(), args.number(1))
+            ""
+        }
+        "rest" => if a.game.scene.world.views[0].at_rest() { "true" } else { "false" }
+        "stats" => stats_text(a.game.scene.world.views[0].stats())
+        "tally" => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("text", a.game.scene.world.views[0].tally())
+            w.end_object()
+            w.finish()
+        }
+        _ => ""
+    }
+}

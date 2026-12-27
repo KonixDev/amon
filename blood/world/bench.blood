@@ -1,0 +1,251 @@
+/// La prueba de rendimiento: `/?benchmark=1[&calidad=high&pantalla=1920x1080&tramos=bosque,noche&vueltas=1&ajustes=2:0]`, sin servidor.
+/// Vuela la ruta de `bench_route.blood` y mide cada cuadro. Para que dos mediciones se puedan comparar:
+///
+/// - el mundo, la hora, el clima, la cámara, el viento y los personajes dependen solo de los segundos que pasaron en el tramo;
+/// - la imagen mide siempre lo mismo, sea cual sea la ventana, y la resolución automática está apagada;
+/// - los cuadros no esperan al monitor (`Host.frame_pace`);
+/// - cada tramo arranca con todo cargado y asentado: lo que se carga en el camino sí es parte de la medición.
+namespace amon.world
+
+/// Lo que marca el reloj del mundo al empezar cada tramo.
+const CLOCK_START: f64 = 100.0
+/// Segundos seguidos sin nada pendiente antes de largar, y cuánto se espera como mucho.
+const CALM_SECONDS: f64 = 1.0
+const WAIT_MOST: f64 = 30.0
+/// Cuadros que se esperan al final por los relojes de la placa que faltan.
+const CLOSING_FRAMES: u32 = 90
+const MOST_PASSES: f64 = 20.0
+
+@derive(Copy, Eq)
+pub enum BenchStep { Loading, Preparing, Running, Closing, Showing, Done }
+
+/// Un tramo ya volado, en una vuelta.
+pub struct LegRun {
+    pub leg: u64
+    pub pass: u32
+    /// No terminó de cargar antes de largar, o la ventana estuvo tapada: no sirve para comparar.
+    pub late: bool = false
+    pub hidden: bool = false
+    /// Lo que tardó en quedar listo.
+    pub waited: f64 = 0.0
+    began: f64 = -1.0
+    pub frames: Vec<FrameSample> = []
+    pub report: LegReport = LegReport {}
+}
+
+pub struct Bench {
+    pub quality: u8 = 2
+    pub width: u32 = 1920
+    pub height: u32 = 1080
+    pub passes: u32 = 1
+    /// Opciones cambiadas sobre la calidad: número de `amon.ui.Opt` y valor.
+    pub changes: Vec<(u8, f64)> = []
+    pub legs: Vec<Leg> = []
+    pub step: BenchStep = .Loading
+    /// Paso de la carga, para el cartel.
+    pub loading: LoadStep = .World
+    pub failed: bool = false
+    /// ¿Se le puede creer al reloj de la placa? En las de Apple no: las pasadas se superponen y da más que el cuadro entero.
+    pub gpu_clock: bool = true
+    /// El tramo de ahora y los que ya están.
+    pub leg: u64 = 0
+    pub pass: u32 = 0
+    pub runs: Vec<LegRun> = []
+    priv path: Path = Path {}
+    priv last: f64 = 0.0
+    priv waited: f64 = 0.0
+    priv calm: f64 = 0.0
+    priv acted: f64 = 0.0
+    priv closing: u32 = 0
+    /// Cuadros que esperan su reloj: tramo volado y cuadro, en orden.
+    priv timing: Vec<(u64, u64)> = []
+    priv timed_from: u64 = 0
+    priv shown: f64 = 0.0
+    /// Milisegundos del hilo principal entre el cuadro anterior y este. Los suma quien recibe los mensajes.
+    pub aside: f64 = 0.0
+}
+
+/// Empieza un cuadro del tramo a los `now` ms: cierra el anterior, que duró hasta acá, y dice en qué segundo va.
+pub fn LegRun.tick(mut r: LegRun, now: f64) -> f64 {
+    if r.began < 0.0 { r.began = now }
+    let at = now - r.began
+    if !r.frames.is_empty() {
+        let last = r.frames.len() - 1
+        r.frames[last].ms = at - r.frames[last].at * 1000.0
+    }
+    at / 1000.0
+}
+
+pub fn Bench.wanted(query: str) -> bool { query_value(query, "benchmark") is .Some(_) }
+
+/// Los números separados por `by`; lo que no es un número no cuenta.
+priv fn numbers_in(text: str, by: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for part in text.split(by) {
+        let v = std.num.parse_f64(part) ?? std.f64.INFINITY
+        if v.is_finite() { out.push(v) }
+    }
+    out
+}
+
+pub fn Bench.new(query: str) -> Bench {
+    let b = Bench {}
+    let asked = query_value(query, "calidad") ?? ""
+    if !asked.is_empty() { b.quality = amon.gfx.preset_named(asked) }
+    let sides = numbers_in(query_value(query, "pantalla") ?? "", "x")
+    if sides.len() == 2 && sides[0] >= 320.0 && sides[0] <= 3840.0 && sides[1] >= 200.0 && sides[1] <= 2160.0 {
+        b.width = sides[0].to_u32()
+        b.height = sides[1].to_u32()
+    }
+    b.passes = query_number(query, "vueltas", 1.0).max(1.0).min(MOST_PASSES).to_u32()
+    for change in (query_value(query, "ajustes") ?? "").split(",") {
+        let pair = numbers_in(change, ":")
+        if pair.len() == 2 && pair[0] >= 0.0 && pair[0] < 256.0 { b.changes.push((pair[0].to_u8(), pair[1])) }
+    }
+    b.legs = bench_legs_named(query_value(query, "tramos") ?? "")
+    if b.legs.is_empty() { b.legs = bench_legs() }
+    b
+}
+
+pub fn Bench.params(b: Bench) -> amon.worldgen.WorldParams { amon.worldgen.WorldParams { seed: BENCH_SEED, size: BENCH_SIZE } }
+
+/// Cuánto va, de 0 a 1, contando la carga de cada tramo como parte de él.
+pub fn Bench.progress(b: Bench) -> f64 {
+    let whole = (b.legs.len() * b.passes.to_u64()).to_f64()
+    (b.pass.to_f64() * b.legs.len().to_f64() + b.leg.to_f64()) / whole.max(1.0)
+}
+
+/// Para mirar un momento de la ruta sin medir: deja la cámara ahí. `at_rest` dice cuándo está la imagen.
+pub fn Bench.show(mut b: Bench, mut e: amon.entities.Entities, mut w: WorldView, leg: u64, t: f64) {
+    if leg >= b.legs.len() || b.step == .Loading || !t.is_finite() { return }
+    b.leg = leg
+    prepare(mut b, mut e, mut w)
+    b.step = .Showing
+    b.shown = t.max(0.0).min(b.legs[leg].seconds)
+}
+
+priv fn prepare(mut b: Bench, mut e: amon.entities.Entities, mut w: WorldView) {
+    b.step = .Preparing
+    b.waited = 0.0
+    b.calm = 0.0
+    b.acted = 0.0
+    let leg = b.legs[b.leg]
+    if w.world is .Some(world) {
+        b.path = Path.of(world, leg)
+        set_cast(mut e, world, leg.cast)
+    }
+    w.arrive()
+    w.set_day(leg.day)
+}
+
+priv fn aim(b: Bench, mut w: WorldView, t: f64) {
+    let c = b.path.at(t)
+    w.set_camera(c.x, c.y, c.z, c.yaw, c.pitch, BENCH_FOV)
+}
+
+priv fn act(mut b: Bench, mut e: amon.entities.Entities, w: WorldView, t: f64) {
+    if w.world is .Some(world) { act_cast(mut e, world, b.legs[b.leg].cast, b.acted, t) }
+    b.acted = t
+}
+
+/// Los relojes de la placa que ya contestaron.
+priv fn collect(mut b: Bench, mut w: WorldView) needs { amon.web.Gl } {
+    while b.timed_from < b.timing.len() {
+        let .Some(ms) = w.take_gpu_ms() else { return }
+        let (run, frame) = b.timing[b.timed_from]
+        b.runs[run].frames[frame].gpu = ms
+        b.timed_from += 1
+    }
+}
+
+/// Un cuadro. `hidden` = nadie ve la página, y el navegador puede frenarla.
+pub fn Bench.frame(mut b: Bench, mut w: WorldView, mut e: amon.entities.Entities, now: f64, hidden: bool) needs { amon.web.Gl, amon.web.Host } {
+    if b.step == .Done || b.failed { return }
+    let ms = if b.last > 0.0 { (now - b.last).max(0.0) } else { 16.0 }
+    b.last = now
+    let dt = (ms / 1000.0).min(0.25)
+    if b.step == .Loading {
+        let (step, _) = w.loading(mut e, now)
+        b.loading = step
+        b.failed = w.failure() is .Some(_)
+        if step == .Ready { prepare(mut b, mut e, mut w) }
+        return
+    }
+    if b.step == .Closing {
+        w.bench_frame(mut e, dt, now, CLOCK_START, false)
+        collect(mut b, mut w)
+        b.closing += 1
+        if b.timed_from < b.timing.len() && b.closing < CLOSING_FRAMES { return }
+        for r in mut b.runs { r.report = report_of(r.frames) }
+        b.step = .Done
+        return
+    }
+    if b.step == .Showing {
+        aim(b, mut w, b.shown)
+        act(mut b, mut e, w, b.shown)
+        w.bench_frame(mut e, dt, now, CLOCK_START + b.shown, false)
+        return
+    }
+    if b.step == .Preparing {
+        aim(b, mut w, 0.0)
+        act(mut b, mut e, w, 0.0)
+        w.bench_frame(mut e, dt, now, CLOCK_START, false)
+        collect(mut b, mut w)
+        b.waited += dt
+        b.calm = if w.at_rest() { b.calm + dt } else { 0.0 }
+        if b.calm < CALM_SECONDS && b.waited < WAIT_MOST { return }
+        b.runs.push(LegRun { leg: b.leg, pass: b.pass, late: b.calm < CALM_SECONDS, waited: b.waited })
+        b.step = .Running
+        b.aside = 0.0
+        return
+    }
+    let run = b.runs.len() - 1
+    let t = b.runs[run].tick(now)
+    if hidden { b.runs[run].hidden = true }
+    if t >= b.legs[b.leg].seconds {
+        next_leg(mut b, mut e, mut w)
+        return
+    }
+    let begin = amon.web.Host.now()
+    aim(b, mut w, t)
+    act(mut b, mut e, w, t)
+    w.bench_frame(mut e, dt, now, CLOCK_START + t, b.gpu_clock)
+    let s = w.stats()
+    if b.gpu_clock { b.timing.push((run, b.runs[run].frames.len())) }
+    b.runs[run].frames.push(FrameSample { at: t, cpu: amon.web.Host.now() - begin + b.aside, calls: s.calls, triangles: s.triangles, seen_calls: s.seen_calls, seen_triangles: s.seen_triangles, pending: s.tiles_pending + s.sectors_pending + s.uploads_queued })
+    b.aside = 0.0
+    collect(mut b, mut w)
+}
+
+priv fn next_leg(mut b: Bench, mut e: amon.entities.Entities, mut w: WorldView) {
+    b.leg += 1
+    if b.leg == b.legs.len() {
+        b.leg = 0
+        b.pass += 1
+    }
+    if b.pass < b.passes { prepare(mut b, mut e, mut w) } else {
+        b.step = .Closing
+        b.closing = 0
+    }
+}
+
+/// Lo que se muestra: un informe por tramo, con todas las vueltas juntas.
+pub fn Bench.totals(b: Bench) -> Vec<LegReport> {
+    let out: Vec<LegReport> = []
+    for leg in 0..b.legs.len() {
+        let all: Vec<FrameSample> = []
+        for r in b.runs { if r.leg == leg { for s in r.frames { all.push(s) } } }
+        out.push(report_of(all))
+    }
+    out
+}
+/// ¿Alguna parte no sirve para comparar? Tarde y tapada.
+pub fn Bench.spoiled(b: Bench) -> (bool, bool) {
+    let late = false
+    let hidden = false
+    for r in b.runs {
+        late = late || r.late
+        hidden = hidden || r.hidden
+    }
+    (late, hidden)
+}

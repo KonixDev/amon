@@ -112,6 +112,12 @@ export function createGl(
     return decoder.decode(u8.slice(from, from + (bytes >>> 0)))
   }
 
+  // Recién se pide al medir: jugando no hace falta.
+  let timer: { TIME_ELAPSED_EXT: number; GPU_DISJOINT_EXT: number } | null | undefined
+  const timing: WebGLQuery[] = []
+  let timed = false
+  const findTimer = (): void => { if (timer === undefined) timer = gl.getExtension('EXT_disjoint_timer_query_webgl2') as typeof timer ?? null }
+
   const programs = new Table<Program>()
   const locations: WebGLUniformLocation[] = []
   const buffers = new Table<WebGLBuffer>()
@@ -508,6 +514,29 @@ export function createGl(
         gl.uniform1i(where, i)
         gl.drawElements(mode, i32[from + i] ?? 0, gl.UNSIGNED_INT, i32[starts + i] ?? 0)
       }
+    },
+
+    gl_timer_start(): void {
+      findTimer()
+      if (!timer || timed) return
+      const query = gl.createQuery()
+      gl.beginQuery(timer.TIME_ELAPSED_EXT, query)
+      timing.push(query)
+      timed = true
+    },
+    gl_timer_stop(): void {
+      if (!timer || !timed) return
+      gl.endQuery(timer.TIME_ELAPSED_EXT)
+      timed = false
+    },
+    gl_timer_take(): number {
+      findTimer()
+      const [query] = timing
+      if (!timer || !query || (timed && timing.length === 1) || gl.getQueryParameter(query, gl.QUERY_RESULT_AVAILABLE) !== true) return -2
+      timing.shift()
+      const ms = Number(gl.getQueryParameter(query, gl.QUERY_RESULT)) / 1e6
+      gl.deleteQuery(query)
+      return gl.getParameter(timer.GPU_DISJOINT_EXT) === true ? -1 : ms
     },
   }
 }

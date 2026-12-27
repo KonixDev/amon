@@ -13,6 +13,23 @@ blood/scripts/blood.sh test           # pruebas
 
 ## Rendimiento
 
+**La prueba de rendimiento** (`/?benchmark=1`, o el botón de la entrada) vuela doce tramos fijos por la semilla 7 (unos dos minutos) y da un puntaje: vuelo alto, bosque, pradera, costa, estación, árido, nevada, tormenta, base de noche, cueva, pelea y carrera. Es la vara para decir «esto anda más rápido»:
+
+```sh
+bun blood/scripts/benchmark.ts                                               # una vuelta de blood/dist/client
+bun blood/scripts/benchmark.ts antes=/tmp/antes ahora=blood/dist/client      # cuatro vueltas de cada una, alternadas, y qué cambió de verdad
+bun blood/scripts/benchmark.ts antes=… ahora=… --tramos bosque,noche --vueltas 3     # para iterar
+bun blood/scripts/benchmark.ts antes=… ahora=… --red                         # en otra máquina de la red: abre el enlace y corre sola
+bun blood/scripts/benchmark.ts --fotos /tmp/fotos                            # tres capturas por tramo, siempre del mismo momento
+```
+
+- **Se repite igual porque** la cámara, la hora, el clima, el viento y los personajes dependen solo de los segundos del tramo (`world/bench_route.blood`); la imagen mide 1920 × 1080 sea cual sea la ventana; la resolución automática está apagada; los cuadros no esperan al monitor (`web/puente/ritmo.ts`), y cada tramo larga con todo cargado.
+- **Qué mirar:** `ms` es el promedio por cuadro; `p99` y «1 % más lento», lo que se siente; `tirones`, los cuadros del doble del normal y 8 ms más; `proc`, el hilo principal (el cuadro y lo que mandan los Workers); `placa`, solo donde el navegador lo deja medir (en una Mac no); `en cola`, cuánto mundo esperaba para cargarse. Si avisa que «no dibuja lo mismo» es que cambiaron los triángulos o los dibujos de la cámara: además de más rápido puede verse distinto, y ahí van las fotos.
+- **MEJOR o PEOR:** el ruido grande no es de cada cuadro sino de la máquina, que por ratos anda 2 o 3 % más lenta. Por eso, comparando, la ruta se parte en bloques de tres tramos y las versiones se alternan en cada uno: lo que se compara se midió con medio minuto de diferencia. El ruido se estima entre todas las rondas; al lado de cada cambio va, entre paréntesis, lo mínimo que se distingue con esas vueltas. Si lo que se busca es más chico, más `--vueltas`. Hacen falta tres. En una M4 con otras cosas andando, con tres vueltas, dos copias de la misma versión dieron 393 y 394 puntos y ningún tramo se separó más de 0,8 %; dibujar 10 % menos de píxeles se vio en los doce. Entre corridas distintas (`--ver` con lo de otro día) van los números sin veredicto. Manda el puntaje; con doce tramos y varias medidas, alguno suelto puede dar distinto por azar.
+- **Si se cambia la ruta, o algo de lo que se mide,** subir `BENCH_VERSION`: los resultados viejos dejan de compararse solos. Si un cambio del mundo la hace chocar con el suelo, un tronco, un edificio o la roca de la cueva, lo dice `world/bench_tests.blood`.
+
+Para mirar una parte de cerca:
+
 - **En la PC de quien juega:** `bun blood/scripts/pc.ts antes=<carpeta> ahora=blood/dist/client` sirve el juego en la red y la otra máquina abre el enlace. En Windows dice cuánto tarda la placa en cada material y en cada pase (`&partes`), saca capturas con el reloj clavado (`&fotos`), corre y cuenta los tirones (`&correr=200`) y prueba un cambio de shader sin compilar (`&cambio=`). `--ver antes,ahora` compara. No mira el monitor: sirve con la pantalla apagada.
 - `bun blood/scripts/gpu.ts`: lo mismo en esta máquina, sin el reloj de la placa. `--reparto` dice en qué se van los triángulos y `--partes`, cuánto ahorra apagar cada efecto. `bun blood/scripts/vistas.ts` saca las mismas vistas para comparar cómo se ve.
 - En una Mac lo que ahoga son los bytes por píxel que escribe la escena y los triángulos, no las cuentas de los shaders: antes de sumar un destino o agrandar un formato en `gfx/post.blood`, medir.

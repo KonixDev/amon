@@ -12,6 +12,9 @@ pub struct Stats {
     pub upload_max_ms: f64 = 0.0
     pub calls: u32 = 0
     pub triangles: u32 = 0
+    /// Los de la cámara, sin los mapas de sombra.
+    pub seen_calls: u32 = 0
+    pub seen_triangles: u32 = 0
     pub sectors_ready: u32 = 0
     pub sectors_pending: u32 = 0
     pub tiles_visible: u32 = 0
@@ -522,6 +525,38 @@ pub fn WorldView.frame(mut w: WorldView, mut e: amon.entities.Entities, dt: f64,
     w.counts.frame_ms = amon.web.Host.now() - begin
 }
 
+/// Un cuadro de la prueba de rendimiento: el viento, las nubes y el agua como a los `clock` segundos, tarde lo que tarde, y con
+/// `timed` el reloj de la placa, que contesta después en `take_gpu_ms`.
+pub fn WorldView.bench_frame(mut w: WorldView, mut e: amon.entities.Entities, dt: f64, now: f64, clock: f64, timed: bool) needs { amon.web.Gl, amon.web.Host } {
+    free_shaders(mut w, now)
+    w.r.time = clock - dt
+    w.sites.time = clock - dt
+    e.field.lamps.time = clock - dt
+    if timed { w.r.time_start() }
+    w.frame(mut e, dt, now)
+    if timed { w.r.time_stop() }
+}
+/// Un programa que Chrome no da por terminado no puede demorar la prueba: como en la carga, se lo exige.
+priv fn free_shaders(mut w: WorldView, now: f64) needs { amon.web.Gl } {
+    if w.r.waiting == w.shaders_left && w.r.waiting > 0 && now - w.shaders_since > SHADERS_STUCK_MS { w.r.finish_one() }
+    else if w.r.waiting == w.shaders_left && w.r.waiting > 0 { return }
+    w.shaders_left = w.r.waiting
+    w.shaders_since = now
+}
+/// Ver `Renderer.take_time`.
+pub fn WorldView.take_gpu_ms(mut w: WorldView) -> Option<f64> needs { amon.web.Gl } { w.r.take_time() }
+
+/// Lo que se dibuja de verdad, en píxeles: con la calidad baja es menos que la imagen.
+pub fn WorldView.drawn_size(w: WorldView) -> (u32, u32) { (w.r.width, w.r.height) }
+/// La cámara saltó a otro lado: la luz no viene de a poco desde el lugar anterior.
+pub fn WorldView.arrive(mut w: WorldView) { w.sky.arrive() }
+
+/// No queda nada por llegar, subir, compilar ni calcular para lo que se está mirando.
+pub fn WorldView.at_rest(w: WorldView) -> bool {
+    settled(w) && !w.replan && !w.blocks_left && w.map.ready() >= 1.0 && w.r.waiting == 0 && w.assets.pending() == 0 && !w.bounce.busy()
+        && w.jobs.idle() && !w.sites.busy() && w.sky.settled()
+}
+
 /// Trabajo de cada cuadro fuera del dibujo: pedir, recibir y subir dentro del presupuesto.
 priv fn pump_world(mut w: WorldView, budget: f64) needs { amon.web.Gl, amon.web.Host } {
     let dx = w.camera.position.x - w.plan_x
@@ -817,6 +852,7 @@ pub fn WorldView.tally(w: WorldView) -> str { w.r.tally() }
 pub fn WorldView.stats(w: WorldView) -> Stats {
     Stats {
         quality: w.quality, upload_ms: w.uploads.last_ms, upload_max_ms: w.uploads.peak_ms, calls: w.r.calls, triangles: w.r.triangles.to_u32()
+        seen_calls: w.r.seen_calls, seen_triangles: w.r.seen_triangles.to_u32()
         tiles_visible: w.tree.visible.len().to_u32(), uploads_queued: w.uploads.size().to_u32(), cancelled: w.jobs.cancelled
         props: w.vegetation.prop_count(), workers: w.workers, ..w.counts
     }

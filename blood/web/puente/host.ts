@@ -3,6 +3,7 @@ import { gpuSpeed } from './placa.ts'
 import type { DomView } from './dom.ts'
 import type { GlImage } from './gl.ts'
 import type { Import, Module } from './modulo.ts'
+import type { Pace } from './ritmo.ts'
 import type { Audio } from './sonido.ts'
 
 /** ArrayBuffers que quedan de este lado, por número. 0 = ninguno. */
@@ -82,6 +83,7 @@ export interface Page {
   dom: DomView
   audio: Audio
   images: Map<number, GlImage>
+  pace: Pace
   /** `worker.wasm` ya compilado, o que no se pudo. */
   worker: Promise<WebAssembly.Module>
   /** Sin WebGL2 no se puede jugar. */
@@ -109,7 +111,7 @@ function lock(canvas: HTMLCanvasElement): void {
 }
 
 /** Solo en la página. */
-export function pageHost(module: () => Module, blobs: Blobs, { canvas, dom, audio, images, worker, hasGl, failed }: Page) {
+export function pageHost(module: () => Module, blobs: Blobs, { canvas, dom, audio, images, pace, worker, hasGl, failed }: Page) {
   const sockets = new Map<number, WebSocket>()
   let workers: Worker[] = []
   let lastImage = 0
@@ -253,6 +255,17 @@ export function pageHost(module: () => Module, blobs: Blobs, { canvas, dom, audi
     },
     web_timer: (id: number, ms: number) => { setTimeout(() => { module().send('amon_timer', id) }, ms) },
     web_reload_page: () => { location.reload() },
+    web_open_page: (pointer: number, size: number) => { location.search = module().text(pointer, size) },
+    web_page_hidden: () => document.hidden,
+    web_frame_pace: (free: number) => { pace.free = free !== 0 },
+    web_save_file: (namePointer: number, nameSize: number, pointer: number, size: number) => {
+      const link = document.createElement('a')
+      const url = URL.createObjectURL(new Blob([module().copy(pointer, size)], { type: 'application/json' }))
+      link.href = url
+      link.download = module().text(namePointer, nameSize)
+      link.click()
+      setTimeout(() => { URL.revokeObjectURL(url) }, 10_000)
+    },
 
     web_sound_new: (pointer: number, count: number, rate: number) => {
       const samples = module().copy(pointer, (count >>> 0) * 4)

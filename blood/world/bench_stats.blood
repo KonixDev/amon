@@ -1,0 +1,140 @@
+/// Las cuentas de la prueba de rendimiento: de los cuadros de un tramo, los números que se comparan. Acá no se toca la placa.
+namespace amon.world
+
+/// Un cuadro medido.
+@derive(Copy)
+pub struct FrameSample {
+    /// Segundos desde que empezó el tramo.
+    pub at: f64 = 0.0
+    /// Desde que empezó hasta que empezó el siguiente.
+    pub ms: f64 = 0.0
+    /// Lo que trabajó el hilo principal: el cuadro y lo que mandaron los Workers desde el anterior.
+    pub cpu: f64 = 0.0
+    /// Lo que trabajó la placa; −1 = no se sabe.
+    pub gpu: f64 = -1.0
+    /// Dibujos y triángulos: todos, y solo los de la cámara.
+    pub calls: u32 = 0
+    pub triangles: u32 = 0
+    pub seen_calls: u32 = 0
+    pub seen_triangles: u32 = 0
+    /// Pedazos de mundo que esperaban turno: por armarse o por subir a la placa.
+    pub pending: u32 = 0
+}
+
+@derive(Copy)
+pub struct LegReport {
+    pub frames: u32 = 0
+    pub seconds: f64 = 0.0
+    pub fps: f64 = 0.0
+    /// El promedio del 1 % (y del 0,1 %) de los cuadros más lentos, en cuadros por segundo.
+    pub low1: f64 = 0.0
+    pub low01: f64 = 0.0
+    pub ms: f64 = 0.0
+    pub p50: f64 = 0.0
+    pub p95: f64 = 0.0
+    pub p99: f64 = 0.0
+    pub worst: f64 = 0.0
+    /// Cuadros que se notan como un tirón: más del doble que el del medio y 8 ms más largos.
+    pub hitches: u32 = 0
+    pub cpu: f64 = 0.0
+    pub cpu95: f64 = 0.0
+    /// −1 = el navegador no lo dice.
+    pub gpu: f64 = -1.0
+    pub gpu95: f64 = -1.0
+    pub calls: f64 = 0.0
+    pub triangles: f64 = 0.0
+    pub seen_calls: f64 = 0.0
+    pub seen_triangles: f64 = 0.0
+    /// Pedazos de mundo que esperaban turno, en promedio: si la carga se atrasa, sube.
+    pub pending: f64 = 0.0
+}
+
+pub const HITCH_TIMES: f64 = 2.0
+pub const HITCH_MS: f64 = 8.0
+
+priv fn in_order(list: Vec<f64>) -> Vec<f64> {
+    let out = list.clone()
+    out.sort_by { a, b => if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal } }
+    out
+}
+/// El valor que deja a `part` de la lista por debajo. `sorted` de menor a mayor.
+priv fn at_part(sorted: Vec<f64>, part: f64) -> f64 {
+    if sorted.is_empty() { return 0.0 }
+    sorted[std.num.min((sorted.len().to_f64() * part).floor().to_u64(), sorted.len() - 1)]
+}
+/// Cuadros por segundo de la parte más lenta: un cuadro por lo menos.
+priv fn slowest(sorted: Vec<f64>, part: f64) -> f64 {
+    let count = std.num.min(std.num.max((sorted.len().to_f64() * part).ceil().to_u64(), 1), sorted.len())
+    let sum = 0.0
+    for i in sorted.len() - count..sorted.len() { sum += sorted[i] }
+    if sum > 0.0 { 1000.0 * count.to_f64() / sum } else { 0.0 }
+}
+
+/// `fps`, `ms`, los percentiles y los más lentos son de los cuadros. Lo demás es a lo largo del recorrido: cada cuadro pesa lo que
+/// duró, así una parte que ahora va más rápido, y junta más cuadros, no tira del promedio.
+pub fn report_of(samples: Vec<FrameSample>) -> LegReport {
+    let r = LegReport { frames: samples.len().to_u32() }
+    let (times, cpu, gpu): (Vec<f64>, Vec<f64>, Vec<f64>) = ([], [], [])
+    let sum: f64 = 0.0
+    let (gpu_sum, gpu_time): (f64, f64) = (0.0, 0.0)
+    for s in samples {
+        times.push(s.ms)
+        cpu.push(s.cpu)
+        sum += s.ms
+        r.cpu += s.cpu * s.ms
+        r.calls += s.calls.to_f64() * s.ms
+        r.triangles += s.triangles.to_f64() * s.ms
+        r.seen_calls += s.seen_calls.to_f64() * s.ms
+        r.seen_triangles += s.seen_triangles.to_f64() * s.ms
+        r.pending += s.pending.to_f64() * s.ms
+        if s.gpu >= 0.0 {
+            gpu.push(s.gpu)
+            gpu_sum += s.gpu * s.ms
+            gpu_time += s.ms
+        }
+    }
+    if sum <= 0.0 { return LegReport { frames: r.frames } }
+    r.cpu /= sum
+    r.calls /= sum
+    r.triangles /= sum
+    r.seen_calls /= sum
+    r.seen_triangles /= sum
+    r.pending /= sum
+    r.seconds = sum / 1000.0
+    r.ms = sum / samples.len().to_f64()
+    r.fps = 1000.0 / r.ms
+    times = in_order(times)
+    r.p50 = at_part(times, 0.5)
+    r.p95 = at_part(times, 0.95)
+    r.p99 = at_part(times, 0.99)
+    r.worst = times[times.len() - 1]
+    r.low1 = slowest(times, 0.01)
+    r.low01 = slowest(times, 0.001)
+    for ms in times { if ms > r.p50 * HITCH_TIMES && ms > r.p50 + HITCH_MS { r.hitches += 1 } }
+    r.cpu95 = at_part(in_order(cpu), 0.95)
+    // Con pocos medidos el promedio sería de otra cosa.
+    if gpu.len() * 2 > samples.len() && gpu_time > 0.0 {
+        r.gpu = gpu_sum / gpu_time
+        r.gpu95 = at_part(in_order(gpu), 0.95)
+    }
+    r
+}
+
+/// El promedio en el que todos los tramos pesan igual, vayan rápido o lento: la media geométrica. Si uno mejora 10 %, sube lo mismo
+/// sea cual sea.
+pub fn even_mean(list: Vec<f64>) -> f64 {
+    if list.is_empty() { return 0.0 }
+    let sum = 0.0
+    for v in list {
+        if v <= 0.0 { return 0.0 }
+        sum += v.ln()
+    }
+    (sum / list.len().to_f64()).exp()
+}
+
+/// El puntaje: diez veces esa media de los cuadros por segundo.
+pub fn score_of(legs: Vec<LegReport>) -> f64 {
+    let list: Vec<f64> = []
+    for l in legs { list.push(l.fps) }
+    (even_mean(list) * 10.0).round()
+}

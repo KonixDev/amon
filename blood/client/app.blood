@@ -49,6 +49,10 @@ pub struct App {
     fly_text: amon.ui.Dom = amon.ui.Dom.new()
     fly_said: f64 = 0.0
     fly_clean: bool = false
+    /// `/?benchmark=1`: uno, y tampoco hay partida.
+    pub bench: Vec<amon.world.Bench> = []
+    /// La placa, preguntada una vez antes de empezar: preguntarle algo la frena.
+    bench_card: str = ""
 }
 
 /// El valor de `name` en `?a=1&b=2`; vacío si está sin valor, nada si no está.
@@ -89,13 +93,17 @@ pub fn App.new(query: str, served: str, width: u32, height: u32, dpr: f64) -> Ap
     a.apply_options()
     a.game.calm = flags & amon.web.PAGE_CALM != 0
     a.game.ui.scripted = (query_param(query, "prueba") ?? "") == "1"
-    if amon.world.Fly.wanted(query) { a.fly.push(amon.world.Fly.new(query)) }
+    if amon.world.Bench.wanted(query) { a.bench.push(amon.world.Bench.new(query)) } else if amon.world.Fly.wanted(query) { a.fly.push(amon.world.Fly.new(query)) }
     a
 }
 
 /// Un cuadro.
 pub fn App.frame(mut a: App, time: f64) needs { amon.web.Gl, amon.web.Host } {
     let now = amon.web.Host.now()
+    if !a.bench.is_empty() {
+        a.bench_step(now)
+        return
+    }
     if !a.fly.is_empty() {
         a.fly_frame(now)
         return
@@ -122,7 +130,7 @@ pub fn App.frame(mut a: App, time: f64) needs { amon.web.Gl, amon.web.Host } {
 
 /// Lo que quedó pedido: mundo nuevo, red, sonido, mouse y pantalla. Al final de todo lo que pueda cambiar algo.
 pub fn App.settle(mut a: App, now: f64) needs { amon.web.Gl, amon.web.Host } {
-    if !a.fly.is_empty() { return }
+    if !a.fly.is_empty() || !a.bench.is_empty() { return }
     a.follow_map()
     a.ui.update(a.game.ui, now)
     for command in a.ui.take_commands() { a.run(command, now) }
@@ -208,6 +216,7 @@ priv fn App.run(mut a: App, c: amon.ui.UiCommand, now: f64) needs { amon.web.Gl,
             a.game.running = false
             if a.ui.desktop { amon.web.Host.desktop(ASK_STOP, amon.web.DESKTOP_STOP, "") } else { amon.web.Host.reload_page() }
         }
+        .Benchmark => { amon.web.Host.open_page("benchmark=1") }
         .Resume => { a.game.resume() }
         .ClosePanel => { a.game.close_panel(true) }
         .Go { panel, crafting } => { a.game.go_to(panel, crafting, now) }
@@ -254,7 +263,9 @@ pub fn App.worker_message(mut a: App, worker: u32, data: [u8], blob: u32) needs 
         if blob != 0 { amon.web.Host.blob_free(blob) }
         return
     }
+    let begin = if a.bench.is_empty() { 0.0 } else { amon.web.Host.now() }
     a.game.scene.world.views[0].worker_message(worker, data, blob)
+    for b in mut a.bench { b.aside += amon.web.Host.now() - begin }
 }
 
 pub fn App.resize(mut a: App, width: u32, height: u32, dpr: f64) needs { amon.web.Gl } {
@@ -263,10 +274,13 @@ pub fn App.resize(mut a: App, width: u32, height: u32, dpr: f64) needs { amon.we
     a.dpr = dpr
     a.ui.view.page_width = width.to_f64()
     a.ui.view.page_height = height.to_f64()
+    // La prueba de rendimiento dibuja siempre del mismo tamaño.
+    if !a.bench.is_empty() { return }
     for v in mut a.game.scene.world.views { v.resize(width, height, dpr) }
 }
 
 pub fn App.key(mut a: App, code: str, down: bool, repeat: bool, now: f64) {
+    if !a.bench.is_empty() { return }
     if !a.fly.is_empty() {
         a.fly[0].key(code, down)
         return
@@ -281,7 +295,10 @@ pub fn App.key(mut a: App, code: str, down: bool, repeat: bool, now: f64) {
 }
 
 /// Con el mouse tomado.
-pub fn App.pointer_move(mut a: App, dx: f64, dy: f64) { if a.fly.is_empty() { a.game.controls.turn(dx, dy) } else { a.fly[0].pointer(dx, dy) } }
+pub fn App.pointer_move(mut a: App, dx: f64, dy: f64) {
+    if !a.bench.is_empty() { return }
+    if a.fly.is_empty() { a.game.controls.turn(dx, dy) } else { a.fly[0].pointer(dx, dy) }
+}
 
 pub fn App.blur(mut a: App) {
     a.game.controls.release()
@@ -289,6 +306,7 @@ pub fn App.blur(mut a: App) {
 }
 
 pub fn App.pointer_button(mut a: App, button: u32, down: bool) needs { amon.web.Host } {
+    if !a.bench.is_empty() { return }
     if !a.fly.is_empty() {
         if down && a.fly[0].metres <= 0.0 { amon.web.Host.pointer_lock(true) }
         return
@@ -318,6 +336,7 @@ pub fn App.lock_changed(mut a: App, on: bool) {
 
 /// `window.__amon`: el JSON, o vacío si no hay nada que contestar.
 pub fn App.query(mut a: App, name: str, args: [u8], now: f64) -> str needs { amon.web.Gl } {
+    if !a.bench.is_empty() { return a.bench_query(name, query_args(args)) }
     if !a.fly.is_empty() { return a.fly_query(name, query_args(args)) }
     if !a.game.active { return "" }
     match name {

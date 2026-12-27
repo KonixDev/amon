@@ -1,0 +1,147 @@
+/// La prueba de rendimiento: la ruta vuela libre en el mundo de hoy, la cámara depende solo del tiempo y las cuentas dan lo que dicen.
+namespace amon.world
+
+priv fn frames(times: Vec<f64>) -> Vec<FrameSample> {
+    let out: Vec<FrameSample> = []
+    for ms in times { out.push(FrameSample { ms, cpu: ms / 2.0, calls: 10, triangles: 1000, pending: 4 }) }
+    out
+}
+
+test "promedio, percentiles y tirones de una lista conocida" {
+    // 98 cuadros de 10 ms, uno de 21 y uno de 60.
+    let times: Vec<f64> = Vec.filled(98, 10.0)
+    times.push(21.0)
+    times.push(60.0)
+    let r = report_of(frames(times))
+    assert r.frames == 100 && (r.seconds - 1.061).abs() < 1e-9 && (r.fps - 100.0 / 1.061).abs() < 1e-6
+    assert r.p50 == 10.0 && r.p95 == 10.0 && r.p99 == 60.0 && r.worst == 60.0
+    // El 1 % de cien es uno solo: el peor.
+    assert (r.low1 - 1000.0 / 60.0).abs() < 1e-9 && r.low1 == r.low01
+    // Los dos pasan del doble y de 8 ms de más.
+    assert r.hitches == 2 && r.calls == 10.0 && r.pending == 4.0 && r.gpu == -1.0
+}
+
+test "a lo largo del recorrido, cada cuadro pesa lo que duró" {
+    // Media parte del tiempo con 100 triángulos y media con 300, aunque la segunda tenga cuatro veces más cuadros.
+    let list: Vec<FrameSample> = [FrameSample { ms: 40.0, cpu: 8.0, triangles: 100, seen_triangles: 50 }]
+    for _ in 0..4 { list.push(FrameSample { ms: 10.0, cpu: 2.0, triangles: 300, seen_triangles: 50 }) }
+    let r = report_of(list)
+    assert (r.triangles - 200.0).abs() < 1e-9 && (r.cpu - 5.0).abs() < 1e-9 && r.seen_triangles == 50.0 && (r.ms - 16.0).abs() < 1e-9
+}
+
+test "a cada cuadro le toca lo que duró él, y el reloj arranca en el primero" {
+    let run = LegRun { leg: 0, pass: 0 }
+    for now in [5000.0f64, 5010.0, 5040.0] {
+        let t = run.tick(now)
+        assert (t - (now - 5000.0) / 1000.0).abs() < 1e-9
+        run.frames.push(FrameSample { at: t })
+    }
+    // El último se cierra cuando se ve que el tramo terminó.
+    let _ = run.tick(5045.0)
+    assert (run.frames[0].ms - 10.0).abs() < 1e-9 && (run.frames[1].ms - 30.0).abs() < 1e-9 && (run.frames[2].ms - 5.0).abs() < 1e-9
+}
+
+test "un cuadro largo en una máquina rapidísima no es un tirón" {
+    let times: Vec<f64> = Vec.filled(200, 2.0)
+    times.push(9.0)
+    assert report_of(frames(times)).hitches == 0
+}
+
+test "sin cuadros, o con la placa medida a medias, no se inventa nada" {
+    let none = report_of([])
+    assert none.frames == 0 && none.fps == 0.0 && none.low1 == 0.0
+    let some = frames(Vec.filled(10, 5.0))
+    for i in 0..4 { some[i].gpu = 3.0 }
+    assert report_of(some).gpu == -1.0
+    for i in 0..6 { some[i].gpu = 3.0 }
+    assert report_of(some).gpu == 3.0
+}
+
+test "en el puntaje todos los tramos pesan igual" {
+    let legs: Vec<LegReport> = [LegReport { fps: 40.0 }, LegReport { fps: 160.0 }]
+    assert score_of(legs) == 800.0
+    let slow: Vec<LegReport> = [LegReport { fps: 44.0 }, LegReport { fps: 160.0 }]
+    let fast: Vec<LegReport> = [LegReport { fps: 40.0 }, LegReport { fps: 176.0 }]
+    assert score_of(slow) == score_of(fast) && score_of(slow) > 800.0
+    assert score_of([]) == 0.0
+}
+
+test "lo que se pide en la dirección, y lo que no se entiende" {
+    let b = Bench.new("?benchmark=1&calidad=ultra&pantalla=1280x720&tramos=noche,bosque,nada&vueltas=3&ajustes=2:0,x:1,4:3")
+    assert b.quality == amon.gfx.Preset.ULTRA && b.width == 1280 && b.height == 720 && b.passes == 3
+    // En el orden de la ruta, no en el que se escribieron.
+    assert b.legs.len() == 2 && b.legs[0].name == "bosque" && b.legs[1].name == "noche"
+    assert b.changes.len() == 2 && b.changes[0] == (2u8, 0.0f64) && b.changes[1] == (4u8, 3.0f64)
+    let plain = Bench.new("?benchmark=1&pantalla=9x99999&tramos=nada&vueltas=-4")
+    assert plain.quality == amon.gfx.Preset.HIGH && plain.width == 1920 && plain.passes == 1 && plain.legs.len() == 12
+    assert Bench.wanted("?benchmark=1") && !Bench.wanted("?volar=1")
+}
+
+test "la cámara pasa por sus puntos, sin saltos, y mira adonde dice" {
+    let p = Path { seconds: 4.0, eyes: [amon.gfx.vec3(0.0, 1.0, 0.0), amon.gfx.vec3(10.0, 2.0, 0.0), amon.gfx.vec3(20.0, 1.0, 5.0)], aims: [amon.gfx.vec3(0.0, 1.0, -10.0), amon.gfx.vec3(20.0, 2.0, 0.0), amon.gfx.vec3(20.0, 11.0, -5.0)] }
+    let first = p.at(0.0)
+    let middle = p.at(2.0)
+    let last = p.at(4.0)
+    assert first.x == 0.0 && first.yaw.abs() < 1e-9 && first.pitch.abs() < 1e-9
+    assert (middle.x - 10.0).abs() < 1e-9 && (middle.y - 2.0).abs() < 1e-9 && (middle.yaw + std.f64.PI / 2.0).abs() < 1e-9
+    assert (last.z - 5.0).abs() < 1e-9 && (last.pitch - std.f64.PI / 4.0).abs() < 1e-9
+    // Pasado de tiempo se queda en el final.
+    assert p.at(9.0) == last && p.at(2.0) == middle
+}
+
+/// Si cambia el mundo y esto da rojo: correr `bun blood/scripts/benchmark.ts --fotos <carpeta>`, acomodar la ruta y subir `BENCH_VERSION`.
+test "la ruta no choca con el suelo ni con los troncos, y no pega saltos" {
+    let world = amon.worldgen.create_world(amon.worldgen.WorldParams { seed: BENCH_SEED, size: BENCH_SIZE })
+    let half = BENCH_SIZE.to_f64() / 2.0
+    let caves = amon.caves.CaveMap.places(world)
+    let sites = amon.sites.SiteMap.new(world)
+    // Todo lo que está mal, junto: tramo y segundo.
+    let wrong = ""
+    let solids: Vec<amon.sim.Collider> = []
+    for leg in bench_legs() {
+        let path = Path.of(world, leg)
+        let before = path.at(0.0)
+        let sector: Option<(u32, u32, amon.worldgen.Sector)> = .None
+        for i in 0..(leg.seconds * 20.0).to_u32() + 1 {
+            let c = path.at(i.to_f64() / 20.0)
+            let when = "${leg.name} ${std.text.fmt_f64_fixed(i.to_f64() / 20.0, 2)}"
+            // En un vigésimo de segundo no gira más de 6 grados.
+            let turn = (c.yaw - before.yaw).abs()
+            if turn.min(std.f64.PI * 2.0 - turn) > 0.105 || (c.pitch - before.pitch).abs() > 0.105 { wrong.push("$when gira de golpe\n") }
+            before = c
+            // Los edificios: a menos de 25 cm de una caja se ve por adentro.
+            solids.clear()
+            sites.colliders(c.x - 1.0, c.z - 1.0, c.x + 1.0, c.z + 1.0, mut solids)
+            for s in solids {
+                let (sin, cos) = s.yaw.sin_cos()
+                let (dx, dz) = (c.x - s.x, c.z - s.z)
+                if (dx * cos - dz * sin).abs() < s.hx + 0.25 && (dx * sin + dz * cos).abs() < s.hz + 0.25 && (c.y - s.y).abs() < s.hy + 0.25 { wrong.push("$when adentro de un edificio\n") }
+            }
+            if leg.level {
+                caves.dig_near(world, c.x - 1.0, c.z - 1.0, c.x + 1.0, c.z + 1.0)
+                // A la entrada todavía es al aire libre.
+                if c.y > amon.worldgen.height_at(world, c.x, c.z) + 0.3 { continue }
+                let free = if caves.at(c.x, c.z) is .Some(g) { c.y > g.floor + 0.4 && c.y < g.roof - 0.25 } else { false }
+                if !free { wrong.push("$when adentro de la roca\n") }
+                continue
+            }
+            let over = c.y - bench_ground(world, c.x, c.z)
+            if c.x.abs() >= half || c.z.abs() >= half || over < 0.7 { wrong.push("$when a ${std.text.fmt_f64_fixed(over, 2)} m del suelo\n") }
+            // Los troncos, solo volando bajo.
+            if over > 6.0 { continue }
+            let sx = ((c.x + half) / 64.0).floor().to_u32()
+            let sz = ((c.z + half) / 64.0).floor().to_u32()
+            let known = if sector is .Some(s) { s.0 == sx && s.1 == sz } else { false }
+            if !known { sector = .Some((sx, sz, amon.worldgen.generate_sector(world, sx, sz))) }
+            if sector is .Some(s) {
+                for k in 0..s.2.props.kind.len() {
+                    // Los arbustos y las piedritas no llegan a la cámara.
+                    if s.2.props.kind[k] == amon.worldgen.PropKind.BUSH || s.2.props.kind[k] == amon.worldgen.PropKind.ROCK_SMALL { continue }
+                    let away = (s.2.props.x[k].to_f64() - c.x).hypot(s.2.props.z[k].to_f64() - c.z)
+                    if away < 0.9 { wrong.push("$when a ${std.text.fmt_f64_fixed(away, 2)} m de un objeto ${s.2.props.kind[k]} en ${s.2.props.x[k]}, ${s.2.props.z[k]}\n") }
+                }
+            }
+        }
+    }
+    assert wrong == ""
+}
