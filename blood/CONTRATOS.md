@@ -177,9 +177,13 @@ Las reglas están en `game/survival.blood` (puras, con todos los números para a
 - **Qué suena y qué salta** según lo golpeado: `amon.game.impact_of_resource` e `impact_of_piece`, en los dos lados.
 - **Punto marcado.** Servidor → cliente, 109 `SweetSpot { resource_id: u32, pos: Vec3, streak: u8, left_ms: u16 }`, solo a quien golpea: después de cada golpe que junta algo de un árbol, piedra o mineral (no arbustos). `left_ms` 0 = ya no está. Acertarle (el rayo del golpe a menos de `spot_reach` de `pos`) rinde `SPOT_YIELD` = 1,5 veces por golpe y la corre; el total del recurso es el mismo. Errarle la deja y pone `streak` en 0. Vence a los 10 s sin golpes. El lugar se elige probando el rayo: siempre se alcanza desde donde está parado. No se guarda.
 - **Lo que se ve de un recurso empezado** (corte en el tronco, piedra gastada en cuatro etapas) sale de `ResourceState.hp`, es solo dibujo y vive en `nature/struck.blood`. El choque no cambia.
-- **Tomas de sonido:** `assets/sounds/golpes.bin`, formato en `blood/scripts/sonidos.ts`. Números de `Sound` 44 a 46.
+- **Tomas de sonido:** `assets/sounds/golpes.bin`, formato en `blood/scripts/sonidos.ts`. Números de `Sound` 44 a 46. Los del 47 al 51, del arma en las manos (cargador, cerrojo y cartucho), son por código y no están ahí.
 
 **Protocolo 10.**
+
+## Armas en las manos
+- **Todo es dibujo del que las tiene.** Las piezas que se mueven, los pasos de la recarga, el retroceso y el tiempo de apuntado (`entities/gun_parts.blood`, `entities/gunplay.blood`, `client/game/recoil.blood`) no viajan por la red. Mandan `reload_ms`, `interval_ms` y `spread_*` de `game/weapons.blood`, iguales en los dos lados: la recarga dibujada dura `reload_ms` y el cerrojo, menos que `interval_ms`.
+- **La precisión de mira vale desde que se aprieta el botón**, no desde que el arma llega al ojo.
 
 ## Lo que queda en TypeScript, y por qué
 - `web/puente/`: WebGL2, WebSocket, mouse, audio, imágenes y DOM solo existen en JavaScript.

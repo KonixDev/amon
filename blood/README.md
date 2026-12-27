@@ -127,6 +127,17 @@ bun blood/entities/demo/correr.ts /tmp/amon-golpes --golpes 2,15                
 
 Los ruidos de golpes y pasos los mezcla `bun blood/scripts/sonidos.ts <Audio de Impact Sounds de Kenney> --escuchar <carpeta>`.
 
+## Las armas
+
+Los modelos vienen en una malla sola; `entities/gun_parts.blood` les separa corredera, cerrojo, cargador y caños al cargarlos, por dónde está cada isla de triángulos. Qué hace cada pieza y cada mano al recargar, cuánto patea y cuánto tarda en apuntar cada arma está en `entities/gunplay.blood`; de dónde salieron las ideas, en `docs/FPS-ABIERTOS.md`. **Si se cambia un modelo de arma**, `gunplay_tests.blood` avisa si una pieza dejó de salir.
+
+```sh
+bun blood/entities/demo/correr.ts /tmp/amon-armas --recargas 5,52                 # tiras cuadro por cuadro, sin partida; --clases=0,1,2
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/armas.ts /tmp/amon-armas fusil    # sin nombres, todas
+```
+
+Lo segundo, en una partida: los tiros que cuenta el servidor, cuánto sube la mira y cuánto vuelve, y la recarga a tiempo con sus ruidos.
+
 ## Pruebas con navegador contra Blood
 
 Las herramientas en TypeScript le preguntan el mundo al juego con `blood/mundo/index.ts`: las mismas funciones que `shared/src/worldgen`, más `biomeAt` y `reservedSitesOf`, contestadas por `blood/worldgen` compilado a WASM. Compila solo la primera vez después de un cambio. Las que sirven para los dos juegos (`e2e`, `bots`, `medir`) importan `tools/mundo.ts`, que elige según `AMON_SERVIDOR` o el cliente de `AMON_CLIENT`.

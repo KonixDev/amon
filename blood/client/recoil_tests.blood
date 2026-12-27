@@ -1,0 +1,127 @@
+/// El retroceso de la puntería.
+namespace amon.client
+
+const FRAME_SEC: f64 = 1.0 / 60.0
+
+/// Cuánto quedó girada la mirada después de `seconds` sin tocar nada.
+priv fn settle(mut k: Recoil, seconds: f64) -> (f64, f64) {
+    let yaw: f64 = 0.0
+    let pitch: f64 = 0.0
+    for _ in 0..(seconds / FRAME_SEC).round().to_u32() {
+        let (y, p) = k.step(FRAME_SEC, 0.0, 0.0)
+        yaw += y
+        pitch += p
+    }
+    (yaw, pitch)
+}
+
+test "retroceso: un tiro sube entero, en varios cuadros, y vuelve algo más de la mitad" {
+    let k = Recoil {}
+    let _ = k.shoot(amon.protocol.ItemId.PISTOL_9MM, 0.03, 0.012, false, 0.0)
+    let first = k.step(FRAME_SEC, 0.0, 0.0).1
+    assert first > 0.003 && first < 0.02
+    let top = first + settle(mut k, 0.12).1
+    assert top > 0.028 && top <= 0.03
+    let end = top + settle(mut k, 2.0).1
+    assert (end - 0.03 * (1.0 - GIVE_BACK)).abs() < 0.0005
+}
+
+test "retroceso: en ráfaga no vuelve nada" {
+    let k = Recoil {}
+    let climbed: f64 = 0.0
+    for _ in 0..10 {
+        let _ = k.shoot(amon.protocol.ItemId.ASSAULT_RIFLE, 0.021, 0.014, false, 0.0)
+        for _ in 0..8 {
+            let up = k.step(FRAME_SEC, 0.0, 0.0).1
+            assert up >= 0.0
+            climbed += up
+        }
+    }
+    assert climbed > 0.2 && climbed <= 0.21
+}
+
+test "retroceso: lo que ya bajó la mano no baja dos veces" {
+    let k = Recoil {}
+    let _ = k.shoot(amon.protocol.ItemId.BOLT_RIFLE, 0.06, 0.0, false, 0.0)
+    let up = settle(mut k, 0.1).1
+    // La persona compensó de más: no hay nada que devolver.
+    let _ = k.step(FRAME_SEC, 0.0, -0.06)
+    assert settle(mut k, 2.0).1.abs() < 0.002 && up > 0.05
+    // Y si acompaña para arriba, se devuelve igual.
+    let other = Recoil {}
+    let _ = other.shoot(amon.protocol.ItemId.BOLT_RIFLE, 0.06, 0.0, false, 0.0)
+    let _ = settle(mut other, 0.1)
+    let _ = other.step(FRAME_SEC, 0.0, 0.02)
+    assert settle(mut other, 2.0).1 < -0.025
+}
+
+test "retroceso: el dibujo es siempre el mismo, no se va para un lado solo y agachado patea menos" {
+    for item in [amon.protocol.ItemId.SMG, amon.protocol.ItemId.ASSAULT_RIFLE] {
+        let left: u32 = 0
+        let right: u32 = 0
+        for i in 0u32..30 {
+            let d = drift_of(item, i)
+            assert d.abs() <= 1.0
+            if d < 0.0 { left += 1 } else { right += 1 }
+        }
+        assert left >= 6 && right >= 6
+    }
+    let k = Recoil {}
+    let low = Recoil {}
+    for _ in 0..4 {
+        let a = k.shoot(amon.protocol.ItemId.SMG, 0.013, 0.01, false, 0.4)
+        let b = low.shoot(amon.protocol.ItemId.SMG, 0.013, 0.01, true, 0.4)
+        assert (b - a * CROUCHED).abs() < 1e-12
+    }
+    assert k.streak == 4
+    let _ = settle(mut k, 1.0)
+    let _ = k.shoot(amon.protocol.ItemId.SMG, 0.013, 0.01, false, 0.0)
+    assert k.streak == 1
+}
+
+test "retroceso: tirando de a uno se va para los dos lados, según el azar" {
+    for item in [amon.protocol.ItemId.SHOTGUN, amon.protocol.ItemId.BOLT_RIFLE, amon.protocol.ItemId.PIPE_PISTOL] {
+        for chance in [-0.8f64, 0.8] {
+            let k = Recoil {}
+            assert (k.shoot(item, 0.06, 0.02, false, chance) - chance * 0.02).abs() < 1e-12
+        }
+    }
+}
+
+test "retroceso: lo que topó mirando para arriba no se cobra después" {
+    let k = Recoil {}
+    let _ = k.shoot(amon.protocol.ItemId.BOLT_RIFLE, 0.06, 0.0, false, 0.0)
+    for _ in 0..8 { k.blocked(k.step(FRAME_SEC, 0.0, 0.0).1) }
+    assert settle(mut k, 2.0).1.abs() < 0.003
+}
+
+test "saltar: un toque justo antes de caer vale, y no da dos saltos" {
+    let c = Controls {}
+    let _ = c.key_down("Space", false)
+    let _ = c.key_up("Space")
+    let jump = amon.protocol.Button.JUMP
+    assert c.take_buttons(1000.0) & jump != 0 && c.take_buttons(1100.0) & jump != 0
+    assert c.take_buttons(1130.0) & jump == 0
+    let _ = c.key_down("Space", false)
+    let _ = c.key_up("Space")
+    assert c.take_buttons(2000.0) & jump != 0
+    c.jumped()
+    assert c.take_buttons(2033.0) & jump == 0
+    // Mantenida sigue saltando, como siempre; al abrir un panel se olvida.
+    let _ = c.key_down("Space", false)
+    assert c.take_buttons(3000.0) & jump != 0 && c.take_buttons(3500.0) & jump != 0
+    c.pause(true)
+    assert c.take_buttons(3510.0) & jump == 0
+}
+
+test "los pasos de la recarga tienen cada uno su ruido" {
+    for cue in [amon.entities.Cue.MAG_OUT, amon.entities.Cue.MAG_IN, amon.entities.Cue.BOLT_BACK, amon.entities.Cue.BOLT_HOME, amon.entities.Cue.OPEN, amon.entities.Cue.CLOSE, amon.entities.Cue.ROUND_IN, amon.entities.Cue.STRING] {
+        let sound = cue_sound(cue)
+        assert sound >= Sound.MAG_OUT && sound <= Sound.ROUND_IN
+        let random = amon.game.Random { state: 5 }
+        let top: f32 = 0.0
+        for v in render_sound(sound, mut random) { top = top.max(v.abs()) }
+        assert top > 0.05
+    }
+    assert Sound.VOICE.to_u64() == SOUND_COUNT
+}

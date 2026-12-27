@@ -1,0 +1,318 @@
+/// Cómo se siente cada arma: cuánto patea, cuánto tarda en llegar a la mira y cómo se recarga, paso por paso.
+/// Una recarga es una planilla: qué hace el arma, qué hace cada pieza y dónde está cada mano en cada momento. Las manos siguen a la
+/// pieza que agarran, así que si se corre un número la mano va con ella. Ideas y proporciones de tiempo de FPS abiertos con licencia
+/// MIT o ISC (claude-of-duty, turfwar, openstrike, tinystrike): `docs/FPS-ABIERTOS.md`.
+namespace amon.entities
+
+/// Lo propio de cada arma. `back`, `climb` y `roll`: hasta dónde la llevan un tiro (metros, radianes, radianes).
+@derive(Copy)
+pub struct Feel {
+    pub back: f64 = 0.03
+    pub climb: f64 = 0.05
+    pub roll: f64 = 0.03
+    /// Segundos hasta tener la mira en el ojo.
+    pub ads: f64 = 0.20
+    /// Cuánto queda del campo de visión al apuntar.
+    pub zoom: f64 = 0.70
+    /// Metros que retrocede la corredera o el cerrojo con cada tiro; 0 = no se mueve sola.
+    pub slide: f64 = 0.0
+}
+
+pub fn feel_of(item: u8) -> Feel {
+    match item {
+        amon.protocol.ItemId.PISTOL_9MM => Feel { back: 0.034, climb: 0.20, roll: 0.05, ads: 0.15, zoom: 0.80, slide: 0.036 }
+        amon.protocol.ItemId.PIPE_PISTOL => Feel { back: 0.060, climb: 0.34, roll: 0.09, ads: 0.17, zoom: 0.80 }
+        amon.protocol.ItemId.SMG => Feel { back: 0.020, climb: 0.030, roll: 0.022, ads: 0.18, zoom: 0.76, slide: 0.050 }
+        amon.protocol.ItemId.ASSAULT_RIFLE => Feel { back: 0.030, climb: 0.042, roll: 0.026, ads: 0.22, zoom: 0.69, slide: 0.058 }
+        amon.protocol.ItemId.SHOTGUN => Feel { back: 0.080, climb: 0.17, roll: 0.05, ads: 0.21, zoom: 0.76 }
+        amon.protocol.ItemId.BOLT_RIFLE => Feel { back: 0.085, climb: 0.13, roll: 0.045, ads: 0.28, zoom: 0.60 }
+        amon.protocol.ItemId.CROSSBOW => Feel { back: 0.026, climb: 0.045, roll: 0.02, ads: 0.26, zoom: 0.68 }
+        amon.protocol.ItemId.BOW => Feel { back: 0.020, climb: 0.030, roll: 0.03, ads: 0.24, zoom: 0.72 }
+        _ => Feel {}
+    }
+}
+
+/// Avanza lo que falta para apuntar, de 0 a 1 y parejo; bajar el arma es un poco más rápido. La curva la pone `aim_curve`.
+pub fn aim_toward(from: f64, aiming: bool, item: u8, dt: f64) -> f64 {
+    let ads = feel_of(item).ads
+    if aiming { (from + dt / ads).min(1.0) } else { (from - dt * 1.3 / ads).max(0.0) }
+}
+pub fn aim_curve(t: f64) -> f64 { t * t * (3.0 - 2.0 * t) }
+
+/// Con `reload` empezada no se apunta: las manos están en otra cosa. El arco se carga apuntando.
+pub fn aims_while_loading(item: u8) -> bool { !is_jointed(item) }
+
+/// Un resorte con masa que se pasa apenas de largo: rapidez `RATE` y freno `DAMP`.
+@derive(Copy)
+pub struct Kick { pub value: f64 = 0.0, pub pace: f64 = 0.0 }
+const RATE: f64 = 32.0
+const DAMP: f64 = 0.52
+/// Lo que llega a subir un resorte así si se lo empuja con rapidez `RATE`: para pedir la altura y no el empujón.
+const REACH: f64 = 0.53
+pub fn Kick.push(mut k: Kick, peak: f64) { k.pace += peak * RATE / REACH }
+pub fn Kick.step(mut k: Kick, h: f64) {
+    k.pace += (-RATE * RATE * k.value - 2.0 * DAMP * RATE * k.pace) * h
+    k.value += k.pace * h
+}
+
+/// Dónde anda la corredera a los `t` segundos del tiro, de 0 a 1: se va de golpe y vuelve con el resorte.
+pub fn slide_at(t: f64) -> f64 {
+    if t < 0.0 || t >= 0.10 { 0.0 } else if t < 0.022 { t / 0.022 } else { 1.0 - (t - 0.022) / 0.078 }
+}
+
+/// Un corrimiento y un giro (radianes).
+@derive(Copy)
+pub struct Offset { pub x: f64 = 0.0, pub y: f64 = 0.0, pub z: f64 = 0.0, pub rx: f64 = 0.0, pub ry: f64 = 0.0, pub rz: f64 = 0.0 }
+pub fn Offset.toward(a: Offset, b: Offset, k: f64) -> Offset {
+    Offset { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, z: a.z + (b.z - a.z) * k, rx: a.rx + (b.rx - a.rx) * k, ry: a.ry + (b.ry - a.ry) * k, rz: a.rz + (b.rz - a.rz) * k }
+}
+/// El giro es alrededor de `pivot`.
+pub fn Offset.matrix(o: Offset, pivot: amon.gfx.Vec3) -> amon.gfx.Mat4 {
+    let turned = amon.gfx.Mat4.compose(pivot.add(amon.gfx.vec3(o.x, o.y, o.z)), amon.gfx.Quat.from_euler_yxz(o.rx, o.ry, o.rz), ONE)
+    turned.mul(shift(-pivot.x, -pivot.y, -pivot.z))
+}
+pub fn Offset.size(o: Offset) -> f64 { o.x.abs() + o.y.abs() + o.z.abs() + o.rx.abs() + o.ry.abs() + o.rz.abs() }
+
+/// En el momento `t` (0 a 1 de toda la acción) está en `to`.
+@derive(Copy)
+pub struct Key { pub t: f64 = 2.0, pub to: Offset = Offset {} }
+const KEYS: u64 = 10
+/// Una columna de la planilla. Los renglones que sobran tienen `t` 2: nunca llegan.
+const STILL: [Key; 10] = [Key {}; 10]
+
+priv fn ease_in_out(k: f64) -> f64 { k * k * (3.0 - 2.0 * k) }
+
+/// Antes del primer renglón, el primero; después del último, el último.
+pub fn sample(track: [Key; 10], t: f64) -> Offset {
+    if track[0].t > 1.0 { return Offset {} }
+    if t <= track[0].t { return track[0].to }
+    for i in 1..KEYS {
+        let next = track[i]
+        if next.t > 1.0 { return track[i - 1].to }
+        if t >= next.t { continue }
+        let last = track[i - 1]
+        return last.to.toward(next.to, ease_in_out((t - last.t) / (next.t - last.t)))
+    }
+    track[KEYS - 1].to
+}
+
+/// Dónde puede estar una mano: en su lugar, sobre una pieza (`GunPart`) o en el bolsillo, fuera de la vista.
+pub const AT_HOME: u8 = 10
+pub const AT_POCKET: u8 = 11
+@derive(Copy)
+pub struct Station { pub t: f64 = 2.0, pub at: u8 = AT_HOME }
+
+/// Lo que suena, y cuándo.
+pub struct Cue {}
+pub const Cue.NONE: u8 = 0
+pub const Cue.MAG_OUT: u8 = 1
+pub const Cue.MAG_IN: u8 = 2
+pub const Cue.BOLT_BACK: u8 = 3
+pub const Cue.BOLT_HOME: u8 = 4
+/// Se abre (y saltan las vainas) y se cierra.
+pub const Cue.OPEN: u8 = 5
+pub const Cue.CLOSE: u8 = 6
+pub const Cue.ROUND_IN: u8 = 7
+pub const Cue.STRING: u8 = 8
+
+const NO_CUE: (f64, u8) = (2.0, 0)
+/// Una acción entera: recarga o cerrojo. Las manos no se mueven hasta que la mira bajó: el codo de apuntar y el de la cadera son dos mallas.
+@derive(Copy)
+pub struct Act {
+    pub gun: [Key; 10] = STILL
+    pub parts: [[Key; 10]; 6] = [STILL; 6]
+    pub left: [Station; 8] = [Station {}; 8]
+    pub right: [Station; 8] = [Station {}; 8]
+    pub cues: [(f64, u8); 5] = [NO_CUE; 5]
+}
+
+priv fn go(x: f64, y: f64, z: f64, rx: f64, ry: f64, rz: f64) -> Offset { Offset { x, y, z, rx, ry, rz } }
+priv fn key(t: f64, x: f64, y: f64, z: f64, rx: f64, ry: f64, rz: f64) -> Key { Key { t, to: go(x, y, z, rx, ry, rz) } }
+priv fn rest(t: f64) -> Key { Key { t } }
+priv fn track(rows: [Key]) -> [Key; 10] {
+    let out = STILL
+    for i in 0..rows.len() { out[i] = rows[i] }
+    out
+}
+priv fn hands(rows: [(f64, u8)]) -> [Station; 8] {
+    let out: [Station; 8] = [Station {}; 8]
+    for i in 0..rows.len() { out[i] = Station { t: rows[i].0, at: rows[i].1 } }
+    out
+}
+priv fn cues(rows: [(f64, u8)]) -> [(f64, u8); 5] {
+    let out: [(f64, u8); 5] = [NO_CUE; 5]
+    for i in 0..rows.len() { out[i] = rows[i] }
+    out
+}
+
+/// Cargador por abajo, con la izquierda. `raise` = cómo se muestra el arma; `out` = hacia dónde sale el cargador.
+priv fn magazine_act(raise: Offset, out: Offset, empty: bool) -> Act {
+    let a = Act {}
+    let knock = Offset { y: raise.y + 0.014, rx: raise.rx + 0.035, ..raise }
+    let pull = Offset { y: raise.y - 0.012, rx: raise.rx - 0.03, ..raise }
+    // Para llegar a la manija, que está a la derecha, el arma se vuelca al otro lado.
+    let turned = Offset { x: raise.x - 0.02, y: raise.y - 0.005, rz: raise.rz * -0.55, ry: raise.ry + 0.10, ..raise }
+    a.gun = if empty { track([rest(0.0), Key { t: 0.12, to: raise }, Key { t: 0.21, to: pull }, Key { t: 0.30, to: raise }, Key { t: 0.61, to: raise }, Key { t: 0.655, to: knock }, Key { t: 0.76, to: turned }, Key { t: 0.85, to: turned }, rest(1.0)]) }
+        else { track([rest(0.0), Key { t: 0.13, to: raise }, Key { t: 0.23, to: pull }, Key { t: 0.32, to: raise }, Key { t: 0.70, to: raise }, Key { t: 0.745, to: knock }, Key { t: 0.82, to: raise }, rest(1.0)]) }
+    let pocket = go(-0.13, -0.40, 0.17, 0.4, 0.0, 0.3)
+    // Con una bala en la recámara no hay que tocar el cerrojo: se hace con más calma.
+    let k = if empty { 1.0 } else { 1.13 }
+    a.parts[GunPart.MAG] = track([rest(0.18 * k), Key { t: 0.26 * k, to: out }, Key { t: 0.36 * k, to: pocket }, Key { t: 0.385 * k, to: pocket }, Key { t: 0.54 * k, to: Offset { y: out.y * 1.1, ..out } }, rest(0.65 * k)])
+    if empty {
+        a.left = hands([(0.062, AT_HOME), (0.17, GunPart.MAG), (0.67, GunPart.MAG), (0.765, GunPart.BOLT), (0.83, GunPart.BOLT), (0.95, AT_HOME)])
+        a.cues = cues([(0.205, Cue.MAG_OUT), (0.64, Cue.MAG_IN), (0.79, Cue.BOLT_BACK), (0.835, Cue.BOLT_HOME)])
+    } else {
+        a.left = hands([(0.062, AT_HOME), (0.19, GunPart.MAG), (0.77, GunPart.MAG), (0.93, AT_HOME)])
+        a.cues = cues([(0.23, Cue.MAG_OUT), (0.725, Cue.MAG_IN)])
+    }
+    a
+}
+
+/// La manija va hasta el fondo y se suelta: vuelve sola.
+priv fn charge(travel: f64) -> [Key; 10] { track([rest(0.77), key(0.82, 0.0, 0.0, travel, 0.0, 0.0, 0.0), key(0.828, 0.0, 0.0, travel, 0.0, 0.0, 0.0), rest(0.842)]) }
+
+/// La recarga de `item`; `empty` = se quedó sin ninguna.
+pub fn reload_act(item: u8, empty: bool) -> Act {
+    match item {
+        amon.protocol.ItemId.ASSAULT_RIFLE => {
+            let a = magazine_act(go(-0.045, 0.060, -0.02, 0.20, 0.10, -0.42), go(-0.01, -0.12, -0.045, 0.32, 0.0, 0.0), empty)
+            if empty { a.parts[GunPart.BOLT] = charge(0.058) }
+            a
+        }
+        amon.protocol.ItemId.SMG => {
+            let a = magazine_act(go(-0.045, 0.080, -0.03, 0.18, 0.12, -0.44), go(-0.01, -0.13, -0.016, 0.0, 0.0, 0.0), empty)
+            if empty { a.parts[GunPart.BOLT] = charge(0.050) }
+            a
+        }
+        amon.protocol.ItemId.PISTOL_9MM => pistol_act(empty)
+        amon.protocol.ItemId.BOLT_RIFLE => rifle_act(empty)
+        amon.protocol.ItemId.SHOTGUN => shotgun_act()
+        amon.protocol.ItemId.PIPE_PISTOL => pipe_act()
+        amon.protocol.ItemId.CROSSBOW => crossbow_act()
+        _ => Act {}
+    }
+}
+
+/// Cuánto se vuelca la empuñadura de la pistola, y con ella el cargador.
+const PISTOL_LEAN: f64 = 0.27
+
+/// El cargador vacío cae solo; la izquierda trae el nuevo, lo mete de un palmazo y, si no quedaba ninguna, la corredera se suelta.
+priv fn pistol_act(empty: bool) -> Act {
+    let a = Act {}
+    let raise = go(-0.075, 0.060, 0.03, 0.26, 0.20, -0.30)
+    let knock = Offset { y: raise.y + 0.020, rx: raise.rx + 0.09, ..raise }
+    let snap = Offset { z: raise.z - 0.014, rx: raise.rx - 0.07, ..raise }
+    a.gun = track([rest(0.0), Key { t: 0.13, to: raise }, Key { t: 0.60, to: raise }, Key { t: 0.655, to: knock }, Key { t: 0.74, to: raise }, Key { t: 0.785, to: if empty { snap } else { raise } }, Key { t: 0.86, to: raise }, rest(1.0)])
+    // Sale y entra por el eje de la empuñadura.
+    let down = PISTOL_LEAN.cos()
+    let aft = PISTOL_LEAN.sin()
+    a.parts[GunPart.MAG] = track([
+        rest(0.12), key(0.17, 0.0, -0.10 * down, 0.10 * aft, 0.0, 0.0, 0.0), key(0.25, 0.0, -0.55, 0.12, 0.5, 0.0, 0.0), key(0.28, -0.13, -0.34, 0.12, 0.2, 0.0, 0.2)
+        key(0.31, -0.13, -0.34, 0.12, 0.2, 0.0, 0.2), key(0.52, 0.0, -0.13 * down, 0.13 * aft, 0.0, 0.0, 0.0), rest(0.645),
+    ])
+    if empty { a.parts[GunPart.BOLT] = track([key(0.0, 0.0, 0.0, 0.034, 0.0, 0.0, 0.0), key(0.765, 0.0, 0.0, 0.034, 0.0, 0.0, 0.0), rest(0.785)]) }
+    a.left = hands([(0.07, AT_HOME), (0.19, AT_POCKET), (0.27, AT_POCKET), (0.30, GunPart.MAG), (0.68, GunPart.MAG), (0.86, AT_HOME)])
+    a.cues = if empty { cues([(0.13, Cue.MAG_OUT), (0.64, Cue.MAG_IN), (0.78, Cue.BOLT_HOME)]) } else { cues([(0.13, Cue.MAG_OUT), (0.64, Cue.MAG_IN)]) }
+    a
+}
+
+/// La derecha abre el cerrojo, la izquierda cambia el cargador y la derecha lo cierra. Con una en la recámara, solo el cargador.
+const BOLT_LIFT: f64 = 1.05
+const BOLT_PULL: f64 = 0.088
+priv fn rifle_act(empty: bool) -> Act {
+    let raise = go(-0.040, 0.050, 0.0, 0.16, 0.08, -0.30)
+    let a = magazine_act(raise, go(0.0, -0.13, 0.0, 0.10, 0.0, 0.0), false)
+    if !empty { return a }
+    a.gun = track([rest(0.0), key(0.08, -0.02, 0.020, 0.01, 0.10, 0.04, -0.12), key(0.17, -0.02, 0.015, 0.03, 0.13, 0.04, -0.10), Key { t: 0.28, to: raise }, Key { t: 0.64, to: raise }, key(0.675, raise.x, raise.y + 0.014, raise.z, raise.rx + 0.035, raise.ry, raise.rz), key(0.80, -0.02, 0.020, 0.02, 0.10, 0.04, -0.12), key(0.88, -0.02, 0.018, 0.0, 0.08, 0.04, -0.10), rest(1.0)])
+    let pocket = go(-0.13, -0.40, 0.17, 0.4, 0.0, 0.3)
+    a.parts[GunPart.MAG] = track([rest(0.27), key(0.34, 0.0, -0.13, 0.0, 0.10, 0.0, 0.0), Key { t: 0.425, to: pocket }, Key { t: 0.445, to: pocket }, key(0.58, 0.0, -0.14, 0.0, 0.10, 0.0, 0.0), rest(0.67)])
+    a.parts[GunPart.BOLT] = track([rest(0.12), key(0.15, 0.0, 0.0, 0.0, 0.0, 0.0, BOLT_LIFT), key(0.195, 0.0, 0.0, BOLT_PULL, 0.0, 0.0, BOLT_LIFT), key(0.83, 0.0, 0.0, BOLT_PULL, 0.0, 0.0, BOLT_LIFT), key(0.875, 0.0, 0.0, 0.0, 0.0, 0.0, BOLT_LIFT), rest(0.91)])
+    a.right = hands([(0.068, AT_HOME), (0.115, GunPart.BOLT), (0.205, GunPart.BOLT), (0.27, AT_HOME), (0.74, AT_HOME), (0.82, GunPart.BOLT), (0.915, GunPart.BOLT), (0.99, AT_HOME)])
+    a.left = hands([(0.16, AT_HOME), (0.265, GunPart.MAG), (0.69, GunPart.MAG), (0.80, AT_HOME)])
+    a.cues = cues([(0.18, Cue.BOLT_BACK), (0.29, Cue.MAG_OUT), (0.66, Cue.MAG_IN), (0.875, Cue.BOLT_HOME)])
+    a
+}
+
+/// Cuánto tarda el cerrojo entre tiro y tiro: menos que la espera del servidor (1,5 s).
+pub const CYCLE_SEC: f64 = 1.25
+/// Después de cada tiro: levantar, tirar, empujar y trabar. Salta la vaina.
+pub fn cycle_act() -> Act {
+    let a = Act {}
+    a.gun = track([rest(0.14), key(0.29, -0.004, -0.006, 0.0, 0.03, 0.015, -0.07), key(0.42, -0.004, -0.010, 0.020, 0.055, 0.015, -0.09), key(0.50, -0.004, -0.010, 0.020, 0.055, 0.015, -0.09), key(0.63, -0.004, -0.006, -0.006, 0.02, 0.015, -0.08), key(0.71, -0.004, -0.010, 0.0, 0.03, 0.01, -0.02), rest(0.90)])
+    a.parts[GunPart.BOLT] = track([rest(0.29), key(0.36, 0.0, 0.0, 0.0, 0.0, 0.0, BOLT_LIFT), key(0.45, 0.0, 0.0, BOLT_PULL, 0.0, 0.0, BOLT_LIFT), key(0.51, 0.0, 0.0, BOLT_PULL, 0.0, 0.0, BOLT_LIFT), key(0.61, 0.0, 0.0, 0.0, 0.0, 0.0, BOLT_LIFT), rest(0.68)])
+    a.right = hands([(0.12, AT_HOME), (0.28, GunPart.BOLT), (0.70, GunPart.BOLT), (0.88, AT_HOME)])
+    a.cues = cues([(0.43, Cue.BOLT_BACK), (0.61, Cue.BOLT_HOME)])
+    a
+}
+
+/// Se quiebra, saltan las vainas, entran los dos cartuchos juntos y se cierra de un tirón. La izquierda lleva los caños.
+priv fn shotgun_act() -> Act {
+    let a = Act {}
+    let open = go(-0.060, 0.035, -0.02, 0.36, 0.16, -0.16)
+    a.gun = track([rest(0.0), key(0.07, -0.02, 0.015, 0.0, 0.05, 0.05, -0.05), Key { t: 0.18, to: open }, Key { t: 0.56, to: open }, key(0.62, open.x, open.y - 0.012, open.z - 0.006, open.rx, open.ry, open.rz), Key { t: 0.74, to: open }, key(0.83, -0.03, 0.030, 0.0, 0.10, 0.05, -0.05), key(0.86, -0.02, 0.012, 0.012, 0.02, 0.03, -0.02), rest(1.0)])
+    a.parts[GunPart.BARREL] = track([rest(0.07), key(0.16, 0.0, 0.0, 0.0, -0.66, 0.0, 0.0), key(0.19, 0.0, 0.0, 0.0, -0.60, 0.0, 0.0), key(0.76, 0.0, 0.0, 0.0, -0.60, 0.0, 0.0), rest(0.835)])
+    // Respecto de los caños.
+    a.parts[GunPart.ROUND] = track([key(0.32, -0.12, -0.30, 0.34, 0.0, 0.0, 0.0), key(0.345, -0.12, -0.30, 0.34, 0.0, 0.0, 0.0), key(0.47, 0.0, 0.012, 0.105, 0.0, 0.0, 0.0), key(0.55, 0.0, 0.0, 0.075, 0.0, 0.0, 0.0), rest(0.62)])
+    a.left = hands([(0.20, AT_HOME), (0.32, GunPart.ROUND), (0.62, GunPart.ROUND), (0.74, AT_HOME)])
+    a.cues = cues([(0.13, Cue.OPEN), (0.60, Cue.ROUND_IN), (0.83, Cue.CLOSE)])
+    a
+}
+
+/// El caño corre para adelante, entra un cartucho por atrás y se lo trae de vuelta contra el percutor.
+priv fn pipe_act() -> Act {
+    let a = Act {}
+    let raise = go(-0.075, 0.035, 0.13, 0.14, 0.30, -0.22)
+    a.gun = track([rest(0.0), Key { t: 0.14, to: raise }, key(0.27, raise.x, raise.y, raise.z - 0.012, raise.rx - 0.05, raise.ry, raise.rz), Key { t: 0.40, to: raise }, Key { t: 0.74, to: raise }, key(0.80, raise.x, raise.y + 0.006, raise.z + 0.026, raise.rx + 0.08, raise.ry, raise.rz), Key { t: 0.87, to: raise }, rest(1.0)])
+    let away = go(0.0, 0.0, -0.105, 0.0, 0.0, 0.0)
+    a.parts[GunPart.BARREL] = track([rest(0.18), Key { t: 0.28, to: away }, Key { t: 0.73, to: away }, rest(0.80)])
+    a.parts[GunPart.ROUND] = track([key(0.41, -0.10, -0.36, 0.22, 0.0, 0.0, 0.0), key(0.43, -0.10, -0.36, 0.22, 0.0, 0.0, 0.0), key(0.57, -0.012, 0.010, 0.075, 0.0, -0.25, 0.0), rest(0.65)])
+    a.left = hands([(0.07, AT_HOME), (0.18, GunPart.BARREL), (0.30, GunPart.BARREL), (0.42, GunPart.ROUND), (0.64, GunPart.ROUND), (0.72, GunPart.BARREL), (0.82, GunPart.BARREL), (0.96, AT_HOME)])
+    a.cues = cues([(0.26, Cue.OPEN), (0.63, Cue.ROUND_IN), (0.79, Cue.CLOSE)])
+    a
+}
+
+/// Cuánto adelante queda la cuerda floja.
+pub const LOOSE_STRING: f64 = 0.200
+/// La izquierda trae la cuerda hasta la nuez, haciendo fuerza, y después apoya un virote.
+priv fn crossbow_act() -> Act {
+    let a = Act {}
+    let raise = go(-0.055, 0.020, 0.04, 0.24, 0.10, -0.12)
+    a.gun = track([rest(0.0), Key { t: 0.13, to: raise }, key(0.26, raise.x, raise.y - 0.014, raise.z + 0.018, raise.rx + 0.05, raise.ry, raise.rz - 0.03), key(0.38, raise.x, raise.y - 0.022, raise.z + 0.040, raise.rx + 0.09, raise.ry, raise.rz + 0.03), Key { t: 0.45, to: raise }, Key { t: 0.76, to: raise }, rest(1.0)])
+    let slack = go(0.0, 0.0, -LOOSE_STRING, 0.0, 0.0, 0.0)
+    a.parts[GunPart.STRING] = track([Key { t: 0.17, to: slack }, rest(0.39)])
+    a.parts[GunPart.ROUND] = track([key(0.50, -0.14, -0.36, 0.26, 0.0, 0.0, 0.0), key(0.52, -0.14, -0.36, 0.26, 0.0, 0.0, 0.0), key(0.69, 0.0, 0.035, -0.03, 0.05, 0.0, 0.0), rest(0.77)])
+    a.left = hands([(0.08, AT_HOME), (0.17, GunPart.STRING), (0.40, GunPart.STRING), (0.50, GunPart.ROUND), (0.78, GunPart.ROUND), (0.93, AT_HOME)])
+    a.cues = cues([(0.385, Cue.STRING), (0.76, Cue.ROUND_IN)])
+    a
+}
+
+/// Alrededor de qué gira cada pieza.
+pub fn pivot_of(item: u8, part: u8) -> amon.gfx.Vec3 {
+    if part == GunPart.MAG { return amon.gfx.vec3(0.0, 0.0, if item == amon.protocol.ItemId.PISTOL_9MM { -0.02 } else { -0.135 }) }
+    if part == GunPart.BOLT && item == amon.protocol.ItemId.BOLT_RIFLE { return amon.gfx.vec3(0.0, 0.0735, -0.10) }
+    if part == GunPart.BARREL && item == amon.protocol.ItemId.SHOTGUN { return amon.gfx.vec3(0.0, 0.012, -0.128) }
+    if part == GunPart.ROUND { return if item == amon.protocol.ItemId.SHOTGUN { amon.gfx.vec3(0.0, 0.036, -0.163) } else if item == amon.protocol.ItemId.CROSSBOW { amon.gfx.vec3(0.0, 0.0605, -0.2) } else { amon.gfx.vec3(0.0, 0.072, -0.004) } }
+    amon.gfx.Vec3 {}
+}
+/// Los cartuchos van con los caños.
+pub fn carried_by_barrel(item: u8, part: u8) -> bool { part == GunPart.ROUND && item != amon.protocol.ItemId.CROSSBOW }
+
+/// De una pose de mano a otra: el lugar en línea recta y el giro por el camino corto.
+pub fn between(a: amon.gfx.Mat4, b: amon.gfx.Mat4, k: f64) -> amon.gfx.Mat4 {
+    if k <= 0.0 { return a }
+    if k >= 1.0 { return b }
+    let from = a.decompose()
+    let to = b.decompose()
+    amon.gfx.Mat4.compose(from.position.lerp(to.position, k), amon.gfx.Quat.slerp(from.rotation, to.rotation, k), from.scale)
+}
+
+/// Entre qué dos lugares está una mano en `t`, y cuánto le falta: `(de, a, k)`. `.None` = no tiene nada que hacer.
+pub fn stations_at(row: [Station; 8], t: f64) -> Option<(u8, u8, f64)> {
+    if row[0].t > 1.0 { return .None }
+    if t <= row[0].t { return .Some((row[0].at, row[0].at, 0.0)) }
+    for i in 1u64..8 {
+        if row[i].t > 1.0 { return .Some((row[i - 1].at, row[i - 1].at, 0.0)) }
+        if t < row[i].t { return .Some((row[i - 1].at, row[i].at, ease_in_out((t - row[i - 1].t) / (row[i].t - row[i - 1].t)))) }
+    }
+    .Some((row[7].at, row[7].at, 0.0))
+}

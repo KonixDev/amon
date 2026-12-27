@@ -1,0 +1,152 @@
+/// Las piezas que se mueven de cada arma. Los modelos vienen en una sola malla, pero hechos de islas: cáscaras que no comparten
+/// ningún punto. Acá se separan al cargarlos, por dónde está cada una; los archivos no cambian. Solo para la mano propia.
+namespace amon.entities
+
+/// `BODY` es el arma misma; `ROUND`, lo que se carga: cartuchos o virote.
+pub struct GunPart {}
+pub const GunPart.BODY: u8 = 0
+pub const GunPart.MAG: u8 = 1
+/// Corredera, cerrojo o manija.
+pub const GunPart.BOLT: u8 = 2
+/// Caños que se quiebran o se corren.
+pub const GunPart.BARREL: u8 = 3
+pub const GunPart.ROUND: u8 = 4
+/// La cuerda de la ballesta: no se mueve entera, se estira.
+pub const GunPart.STRING: u8 = 5
+pub const GUN_PARTS: u64 = 6
+
+/// De qué pieza es una isla, por su caja (metros desde la empuñadura). El test cuenta cuánto se lleva cada una.
+pub fn part_of(item: u8, b: amon.gfx.Box3) -> u8 {
+    let low = b.min
+    let high = b.max
+    match item {
+        // La corredera, con el alza y el seguro; el caño a la vista y el martillo se quedan.
+        amon.protocol.ItemId.PISTOL_9MM => if low.y > 0.0495 && low.z > -0.130 && high.z < 0.018 { GunPart.BOLT } else { GunPart.BODY }
+        amon.protocol.ItemId.PIPE_PISTOL => if low.z < -0.22 { GunPart.BARREL } else { GunPart.BODY }
+        amon.protocol.ItemId.SHOTGUN => if high.z < -0.125 { GunPart.BARREL } else { GunPart.BODY }
+        amon.protocol.ItemId.SMG => {
+            if low.z > -0.17 && high.z < -0.10 && high.y < 0.008 { GunPart.MAG }
+            else if low.x > 0.0163 && low.y > 0.05 && high.z < -0.06 { GunPart.BOLT }
+            else { GunPart.BODY }
+        }
+        amon.protocol.ItemId.ASSAULT_RIFLE => {
+            if low.z > -0.215 && high.z < -0.09 && high.y < 0.0245 && low.y < 0.0 { GunPart.MAG }
+            else if low.x > 0.010 && low.y > 0.0585 && low.z > -0.15 && high.z < -0.06 { GunPart.BOLT }
+            else { GunPart.BODY }
+        }
+        amon.protocol.ItemId.BOLT_RIFLE => {
+            if low.z > -0.20 && high.z < -0.112 && low.y > -0.025 && high.y < 0.035 { GunPart.MAG }
+            else if low.y > 0.035 && low.z > -0.21 && high.z < -0.03 { GunPart.BOLT }
+            else { GunPart.BODY }
+        }
+        amon.protocol.ItemId.CROSSBOW => {
+            if low.y > 0.0505 && high.z < -0.054 { GunPart.ROUND }
+            else if high.x - low.x > 0.25 && low.y > 0.03 { GunPart.STRING }
+            else { GunPart.BODY }
+        }
+        _ => GunPart.BODY
+    }
+}
+/// Las que se arman por piezas y tienen su recarga en `gunplay.blood`.
+pub fn is_jointed(item: u8) -> bool {
+    amon.game.ranged_of(item).is_some() && item != amon.protocol.ItemId.BOW
+}
+
+priv fn root_of(mut up: Vec<u32>, i: u32) -> u32 {
+    let at = i
+    while up[at] != at {
+        up[at] = up[up[at]]
+        at = up[at]
+    }
+    at
+}
+
+/// A qué isla va cada vértice: el número de uno cualquiera de los suyos. Dos vértices en el mismo punto son de la misma.
+priv fn islands(g: amon.gfx.Geometry) -> Vec<u32> {
+    let up: Vec<u32> = []
+    let seen: Map<u64, u32> = Map.new()
+    for i in 0..g.count() {
+        let key: u64 = 0
+        // Centésimas de milímetro, corridas para que no haya negativos.
+        for k in 0..3 { key = key * 2_097_152 + ((g.position[i * 3 + k].to_f64() * 1e5).round() + 1_048_576.0).max(0.0).min(2_097_151.0).to_u64() }
+        let own = i.to_u32()
+        if seen.get_cloned(key) is .Some(first) { up.push(first) } else {
+            up.push(own)
+            seen.insert(key, own)
+        }
+    }
+    for t in 0..g.index.len() / 3 {
+        let a = root_of(mut up, g.index[t * 3])
+        for k in 1u64..3 {
+            let b = root_of(mut up, g.index[t * 3 + k])
+            up[b] = a
+        }
+    }
+    for i in 0..up.len() { up[i] = root_of(mut up, i.to_u32()) }
+    up
+}
+
+/// La malla de un arma repartida en sus piezas; las que no tiene no están.
+pub fn split_gun(item: u8, g: amon.gfx.Geometry) -> Vec<(u8, amon.gfx.Geometry)> {
+    let home = islands(g)
+    let boxes: Vec<amon.gfx.Box3> = Vec.filled(g.count(), amon.gfx.Box3 {})
+    for i in 0..g.count() {
+        let at = amon.gfx.vec3(g.position[i * 3].to_f64(), g.position[i * 3 + 1].to_f64(), g.position[i * 3 + 2].to_f64())
+        boxes[home[i]] = boxes[home[i]].expand(at)
+    }
+    let kind: Vec<u8> = Vec.filled(g.count(), GunPart.BODY)
+    for i in 0..g.count() { if home[i].to_u64() == i { kind[i] = part_of(item, boxes[i]) } }
+    let out: Vec<(u8, amon.gfx.Geometry)> = []
+    for part in 0..GUN_PARTS.to_u8() {
+        let one = amon.gfx.Geometry {}
+        let moved: Vec<u32> = Vec.filled(g.count(), std.u32.MAX)
+        for i in g.index {
+            if kind[home[i]] != part { continue }
+            if moved[i] == std.u32.MAX {
+                moved[i] = one.count().to_u32()
+                let v = i.to_u64()
+                for k in 0..3 { one.position.push(g.position[v * 3 + k]) }
+                if g.normal.len() > 0 { for k in 0..3 { one.normal.push(g.normal[v * 3 + k]) } }
+                if g.uv.len() > 0 { for k in 0..2 { one.uv.push(g.uv[v * 2 + k]) } }
+                if g.color.len() > 0 { for k in 0..4 { one.color.push(g.color[v * 4 + k]) } }
+            }
+            one.index.push(moved[i])
+        }
+        if one.index.len() > 0 { out.push((part, move one)) }
+    }
+    out
+}
+
+/// Dónde descansa el cartucho en la recámara: el centro, y cuánto mide.
+const SHELL_LONG: f64 = 0.062
+const SHELL_WIDE: f64 = 0.0092
+
+/// Lo que se ve solo al recargar y el modelo no trae: el cargador de la pistola y los cartuchos.
+pub fn loose_parts(mut r: amon.gfx.Renderer, item: u8) -> Vec<ModelPart> needs { amon.web.Gl } {
+    let out: Vec<ModelPart> = []
+    if item == amon.protocol.ItemId.PISTOL_9MM {
+        let steel = r.material(weathered(standard_look("cargador", 0x4b4e50, 0.42, 0.75), .Kit))
+        let brass = r.material(weathered(standard_look("vaina", 0xb08a45, 0.36, 0.8), .Kit))
+        // Adentro de la empuñadura, volcado como ella.
+        let lean = amon.gfx.Mat4.compose(amon.gfx.vec3(0.0, -0.004, -0.018), amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(1.0, 0.0, 0.0), -PISTOL_LEAN), ONE)
+        for (wide, tall, deep, y, z) in [(0.0150f64, 0.094f64, 0.0250f64, 0.0f64, 0.0f64), (0.0185, 0.0075, 0.0330, -0.0490, -0.001), (0.0158, 0.030, 0.0080, -0.012, 0.009)] {
+            out.push(ModelPart { mesh: r.geometry(amon.gfx.box_geometry(wide, tall, deep), amon.gfx.TRIANGLES), material: steel, place: lean.mul(shift(0.0, y, z)), moves: GunPart.MAG })
+        }
+        let along = amon.gfx.Mat4.compose(amon.gfx.vec3(0.0, 0.0495, -0.002), amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(1.0, 0.0, 0.0), -1.45), ONE)
+        out.push(ModelPart { mesh: r.geometry(cylinder_geometry(0.0035, 0.0048, 0.024, 12), amon.gfx.TRIANGLES), material: brass, place: lean.mul(along), moves: GunPart.MAG })
+    }
+    let chambers: Vec<amon.gfx.Vec3> = match item {
+        amon.protocol.ItemId.SHOTGUN => [amon.gfx.vec3(-0.0128, 0.036, -0.163), amon.gfx.vec3(0.0128, 0.036, -0.163)]
+        amon.protocol.ItemId.PIPE_PISTOL => [amon.gfx.vec3(0.0, 0.072, -0.004)]
+        _ => []
+    }
+    if chambers.len() == 0 { return out }
+    let red = r.material(weathered(standard_look("cartucho", 0x8c2a1e, 0.62, 0.0), .Kit))
+    let brass = r.material(weathered(standard_look("culote", 0xb08a45, 0.36, 0.8), .Kit))
+    let lying = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(1.0, 0.0, 0.0), -std.f64.PI / 2.0)
+    for c in chambers {
+        out.push(ModelPart { mesh: r.geometry(cylinder_geometry(SHELL_WIDE, SHELL_WIDE, SHELL_LONG, 16), amon.gfx.TRIANGLES), material: red, place: amon.gfx.Mat4.compose(c, lying, ONE), moves: GunPart.ROUND })
+        out.push(ModelPart { mesh: r.geometry(cylinder_geometry(SHELL_WIDE + 0.0004, SHELL_WIDE + 0.0012, 0.016, 16), amon.gfx.TRIANGLES), material: brass, place: amon.gfx.Mat4.compose(c.add(amon.gfx.vec3(0.0, 0.0, SHELL_LONG / 2.0 - 0.006)), lying, ONE), moves: GunPart.ROUND })
+    }
+    out
+}

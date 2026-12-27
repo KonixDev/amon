@@ -161,6 +161,8 @@ const PULL: f64 = 0.32
 const DRAWER_SIZE: f64 = 0.74
 priv fn ease(from: f64, to: f64, dt: f64, seconds: f64) -> f64 { from + (to - from) * (1.0 - (-dt / seconds).exp()) }
 
+const STAY: amon.gfx.Mat4 = amon.gfx.Mat4 { m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
+
 pub struct View {
     pub item: u8 = 0
     pub visible: bool = false
@@ -174,7 +176,41 @@ pub struct View {
     pub tried: Option<(SwingPose, f64)> = .None
     /// Cuánto se acomodó el antebrazo al golpe.
     pub reach: f64 = 0.0
+    /// Recién tirado, de 1 a 0: hasta que baja, el arco no pone otra flecha.
     kick: f64 = 0.0
+    /// El retroceso: para atrás, boca arriba y de costado.
+    back: Kick = Kick {}
+    climb: Kick = Kick {}
+    roll: Kick = Kick {}
+    /// Segundos desde el último tiro, para la corredera.
+    since: f64 = 9.0
+    /// Balas en el arma, y si la recarga empezó sin ninguna.
+    loaded: u32 = 1
+    dry: bool = false
+    slot: u8 = 0
+    /// Recién recargada: el inventario puede tardar un paso en enterarse, y hasta entonces no se la ve vacía otra vez.
+    filled: f64 = 0.0
+    /// Vainas que quedaron adentro: saltan al abrir.
+    inside: u32 = 0
+    /// Lo que le falta al cerrojo entre tiro y tiro.
+    cycle_left: f64 = 0.0
+    /// De 0 a 1, parejo: `aim` es esto con su curva.
+    sight: f64 = 0.0
+    /// Dónde está cada pieza respecto del arma, y cuáles se ven.
+    pub parts: [amon.gfx.Mat4; 6] = [STAY; 6]
+    pub seen: [bool; 6] = [true; 6]
+    /// Metros que está corrida la cuerda de la ballesta.
+    pub slack: f64 = 0.0
+    /// Las manos fuera de su lugar: dónde y cuánto (0 = en su lugar, 1 = con los dedos en la pieza).
+    pub support_at: amon.gfx.Mat4 = STAY
+    pub support_reach: f64 = 0.0
+    pub main_at: amon.gfx.Mat4 = STAY
+    pub main_reach: f64 = 0.0
+    /// Con qué codo se dibuja la derecha mientras maneja el cerrojo: se elige al tirar.
+    pub main_aimed: bool = false
+    /// Lo que tiene que sonar y las vainas por saltar: los vacía quien los atiende.
+    pub cues: Vec<u8> = []
+    pub spent: u32 = 0
     pub flash_left: f64 = 0.0
     flash_turn: f64 = 0.0
     flash_size: f64 = 0.2
@@ -199,7 +235,6 @@ pub struct View {
     raised: f64 = 0.0
     dip: f64 = 0.0
     dip_pace: f64 = 0.0
-    kick_side: f64 = 0.0
     calm: bool = false
     /// La antorcha está prendida, y cuánto arde.
     pub lit: bool = false
@@ -207,9 +242,16 @@ pub struct View {
     /// Cuánto cae el antebrazo.
     pub bend: f64 = 0.0
     /// De la empuñadura al ojo.
-    pub pivot: amon.gfx.Mat4 = amon.gfx.Mat4 { m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
+    pub pivot: amon.gfx.Mat4 = STAY
 }
 
+/// Un número que no es de ningún objeto: hace que `set_held` lo saque de nuevo, aunque sea igual al de antes.
+const ANOTHER: u8 = 254
+pub fn View.set_slot(mut v: View, slot: u8) {
+    if slot == v.slot { return }
+    v.slot = slot
+    v.item = ANOTHER
+}
 pub fn View.set_held(mut v: View, item: u8, visible: bool) {
     v.visible = visible
     if item == v.item { return }
@@ -220,6 +262,13 @@ pub fn View.set_held(mut v: View, item: u8, visible: bool) {
     v.swing = Swing { back_hand: v.swing.back_hand }
     v.reach = 0.0
     v.raised = 0.0
+    v.since = 9.0
+    v.cycle_left = 0.0
+    v.filled = 0.0
+    v.inside = 0
+    v.back = Kick {}
+    v.climb = Kick {}
+    v.roll = Kick {}
     // Se guarda: la que se saque prende de cero.
     v.burn = 0.0
 }
@@ -259,14 +308,41 @@ pub fn View.cancel_swing(mut v: View) {
 pub fn View.shoot(mut v: View, mut dice: Dice) {
     v.kick = 1.0
     v.raised = 0.7
-    v.kick_side = dice.roll() * 2.0 - 1.0
+    v.since = 0.0
+    v.loaded = v.loaded.saturating_sub(1)
+    v.filled = 0.0
+    if !casing_of(v.item) { v.inside += 1 }
+    let feel = feel_of(v.item)
+    // Con la mira en el ojo el hombro aguanta: patea para atrás y casi no levanta.
+    let firm = 1.0 - v.aim * 0.68
+    v.back.push(feel.back * (1.0 - v.aim * 0.25) * (0.9 + dice.roll() * 0.2))
+    v.climb.push(feel.climb * firm * (0.9 + dice.roll() * 0.2))
+    v.roll.push(feel.roll * firm * (dice.roll() * 2.0 - 1.0))
+    if v.item == amon.protocol.ItemId.BOLT_RIFLE && v.loaded > 0 {
+        v.cycle_left = CYCLE_SEC
+        v.main_aimed = v.aim > 0.5
+    }
     if amon.game.is_firearm(v.item) { v.flash_left = 0.045 }
     v.flash_turn = dice.roll() * std.f64.PI
 }
 pub fn View.reload(mut v: View, seconds: f64) {
     v.reload_total = seconds.max(0.1)
     v.reload_left = v.reload_total
+    // Con la vaina todavía adentro, al de cerrojo hay que abrirlo igual.
+    v.dry = v.loaded == 0 || (v.item == amon.protocol.ItemId.BOLT_RIFLE && v.inside > 0)
+    v.filled = 0.0
+    v.cycle_left = 0.0
+    v.main_aimed = false
 }
+/// Cuántas quedan, según el inventario. Lo que recién se tiró o se cargó en la mano manda por un rato: el servidor contesta después.
+pub fn View.set_loaded(mut v: View, loaded: u32) {
+    if (v.filled > 0.0 && loaded == 0) || (v.since < 0.3 && loaded > v.loaded && !v.working()) { return }
+    v.loaded = loaded
+}
+/// La recarga se cortó (otra casilla, la pestaña escondida): las manos sueltan lo que estaban haciendo.
+pub fn View.set_reloading(mut v: View, reloading: bool) { if !reloading && v.working() && v.reload_left > 0.12 { v.reload_left = 0.0 } }
+/// Está en una recarga con sus pasos.
+pub fn View.working(v: View) -> bool { v.reload_left > 0.0 && is_jointed(v.item) }
 /// Con la mano vacía no se ve nada.
 pub fn View.shown(v: View) -> bool { v.visible && v.item != amon.protocol.ItemId.NONE }
 
@@ -297,7 +373,9 @@ pub fn View.step(mut v: View, dt: f64, mut dice: Dice) {
     v.swing.step(dt)
     let striking = v.swing.busy() || v.tried.is_some()
     v.kick = ease(v.kick, 0.0, dt, 0.07)
-    v.aim = ease(v.aim, if v.aiming && !striking { 1.0 } else { 0.0 }, dt, 0.06)
+    v.since += dt
+    v.sight = aim_toward(v.sight, v.aiming && !striking && !v.working(), v.item, dt)
+    v.aim = aim_curve(v.sight)
     let parts = (dt / 0.008).ceil().max(1.0)
     let h = dt / parts
     for _ in 0..parts.to_u64() {
@@ -307,6 +385,9 @@ pub fn View.step(mut v: View, dt: f64, mut dice: Dice) {
         v.sway_y += v.pace_y * h
         v.dip_pace += (-120.0 * v.dip - 14.0 * v.dip_pace) * h
         v.dip += v.dip_pace * h
+        v.back.step(h)
+        v.climb.step(h)
+        v.roll.step(h)
     }
     v.lean = ease(v.lean, if v.grounded { v.side } else { 0.0 }, dt, 0.15)
     v.lift = ease(v.lift, if v.grounded { 0.0 } else { (-v.rising * 0.006).max(-0.03).min(0.05) }, dt, 0.09)
@@ -314,7 +395,18 @@ pub fn View.step(mut v: View, dt: f64, mut dice: Dice) {
     v.run = ease(v.run, if v.grounded && v.speed > 4.2 && !v.aiming && !striking && v.reload_left <= 0.0 && v.raised <= 0.0 { 1.0 } else { 0.0 }, dt, if v.raised > 0.0 { 0.04 } else { 0.16 })
     v.amount = ease(v.amount, if v.grounded { (v.speed / 5.8).min(1.0) } else { 0.0 }, dt, 0.12)
     v.walk += dt * (4.5 + v.speed * 1.15)
+    let old_done = 1.0 - v.reload_left / v.reload_total
+    let old_cycle = 1.0 - v.cycle_left / CYCLE_SEC
+    let was_working = v.working()
     v.reload_left = (v.reload_left - dt).max(0.0)
+    v.filled = (v.filled - dt).max(0.0)
+    if was_working && v.reload_left == 0.0 {
+        v.loaded = std.num.max(v.loaded, 1)
+        v.filled = 0.3
+    }
+    let was_cycling = v.cycle_left > 0.0
+    v.cycle_left = (v.cycle_left - dt).max(0.0)
+    let moved_gun = v.play(was_working, old_done, was_cycling, old_cycle)
     let aim = v.aim
     let loose = 1.0 - aim * 0.85
     let still = if v.calm { 0.2 } else { 1.0 }
@@ -333,18 +425,19 @@ pub fn View.step(mut v: View, dt: f64, mut dice: Dice) {
     v.reach = reach
     let moved = struck.at.sub(still_at.at)
     let done = 1.0 - v.reload_left / v.reload_total
-    let tilt = if v.reload_left > 0.0 { ((done * 1.15).min(1.0) * std.f64.PI).sin() } else { 0.0 }
+    // Lo que no es un arma por piezas solo baja y se ladea.
+    let tilt = if v.reload_left > 0.0 && !is_jointed(v.item) { ((done * 1.15).min(1.0) * std.f64.PI).sin() } else { 0.0 }
     let hidden = (1.0 - v.draw) * (1.0 - v.draw)
     let at = amon.gfx.vec3(
         hold.x + (hold.aim_x - hold.x) * aim + bob_x * shake + v.sway_x * 0.4 * loose - lean * 0.0035 + run * stride.x + moved.x,
         hold.y + (hold.aim_y - hold.y) * aim + bob_y * shake - v.sway_y * 0.4 * loose - hidden * 0.35 - tilt * 0.09 + drop + run * stride.y + moved.y,
-        hold.z + (hold.aim_z - hold.z) * aim + v.kick * 0.055 + run * stride.z + moved.z)
+        hold.z + (hold.aim_z - hold.z) * aim + v.back.value + run * stride.z + moved.z)
     let turn = amon.gfx.Quat.from_euler_yxz(
-        hold.rx + (hold.aim_rx - hold.rx) * aim + v.kick * 0.16 - hidden * 0.8 - tilt * 0.35 + v.sway_y * loose + drop * 0.9 + run * stride.rx,
-        hold.ry + (hold.aim_ry - hold.ry) * aim + v.sway_x * 1.4 * loose + run * stride.ry + v.kick * v.kick_side * 0.02 * loose,
-        hold.rz + (hold.aim_rz - hold.rz) * aim + tilt * 0.7 + bob_x * 0.6 * shake + run * stride.rz - lean * 0.012 + v.sway_x * 0.7 * loose + v.kick * v.kick_side * 0.05 * loose)
+        hold.rx + (hold.aim_rx - hold.rx) * aim + v.climb.value - hidden * 0.8 - tilt * 0.35 + v.sway_y * loose + drop * 0.9 + run * stride.rx,
+        hold.ry + (hold.aim_ry - hold.ry) * aim + v.sway_x * 1.4 * loose + run * stride.ry + v.roll.value * 0.4,
+        hold.rz + (hold.aim_rz - hold.rz) * aim + tilt * 0.7 + bob_x * 0.6 * shake + run * stride.rz - lean * 0.012 + v.sway_x * 0.7 * loose + v.roll.value + (v.sight * (1.0 - v.sight) * 4.0) * (if hold.sighted && !hold.left { -0.05 } else { 0.0 }))
     if striking { turn = struck.turn.mul(still_at.turn.invert()).mul(turn) }
-    v.pivot = amon.gfx.Mat4.compose(at, turn, ONE)
+    v.pivot = amon.gfx.Mat4.compose(at.add(amon.gfx.vec3(moved_gun.x, moved_gun.y, moved_gun.z)), amon.gfx.Quat.from_euler_yxz(moved_gun.rx, moved_gun.ry, moved_gun.rz).mul(turn), ONE)
     v.flash_size = 0.2 + dice.roll() * 0.08
 }
 
@@ -354,12 +447,82 @@ pub fn View.pull(v: View) -> Option<f64> {
     if ready { .Some(v.aim * PULL) } else { .None }
 }
 
-/// Cuánto se fue la mano de apoyo mientras recarga: 0 = en su lugar.
-pub fn View.fumble(v: View) -> f64 {
-    if v.reload_left <= 0.0 { return 0.0 }
-    let done = 1.0 - v.reload_left / v.reload_total
-    let s = (done * std.f64.PI).sin()
-    s * (2.0 - s)
+/// Las piezas y las manos en este momento: la planilla de la recarga, la del cerrojo o la corredera de un tiro. Devuelve cuánto se
+/// corre el arma entera, y anota lo que tiene que sonar entre el cuadro anterior y éste.
+priv fn View.play(mut v: View, was_working: bool, old_done: f64, was_cycling: bool, old_cycle: f64) -> Offset {
+    v.support_reach = 0.0
+    v.main_reach = 0.0
+    v.slack = 0.0
+    if !is_jointed(v.item) { return Offset {} }
+    let feel = feel_of(v.item)
+    let crossbow = v.item == amon.protocol.ItemId.CROSSBOW
+    let pistol = v.item == amon.protocol.ItemId.PISTOL_9MM
+    for k in 0..GUN_PARTS { v.parts[k] = STAY }
+    // El cargador de la pistola va adentro de la empuñadura y los cartuchos, en la recámara: solo se ven al recargar.
+    v.seen = [true, !pistol, true, true, crossbow && v.loaded > 0, true]
+    if was_working || was_cycling {
+        let act = if was_working { reload_act(v.item, v.dry) } else { cycle_act() }
+        let before = if was_working { old_done } else { old_cycle }
+        let t = if was_working { 1.0 - v.reload_left / v.reload_total } else { 1.0 - v.cycle_left / CYCLE_SEC }
+        for (when, cue) in act.cues { if cue != Cue.NONE && when > before && when <= t { v.sound(cue) } }
+        if t < 1.0 {
+            for k in 1u8..GUN_PARTS.to_u8() {
+                let o = sample(act.parts[k], t)
+                if k == GunPart.STRING {
+                    v.slack = o.z
+                    v.parts[k] = shift(0.0, 0.0, o.z)
+                    continue
+                }
+                v.parts[k] = o.matrix(pivot_of(v.item, k))
+                if k == GunPart.MAG && pistol { v.seen[k] = o.size() > 0.004 }
+            }
+            if carried_by_barrel(v.item, GunPart.ROUND) {
+                v.parts[GunPart.ROUND] = v.parts[GunPart.BARREL].mul(v.parts[GunPart.ROUND])
+                v.seen[GunPart.ROUND] = t > 0.30 && sample(act.parts[GunPart.BARREL], t).size() > 0.004
+            }
+            if crossbow { v.seen[GunPart.ROUND] = t > 0.45 }
+            if support_of(v.item) is .Some(home) {
+                let (at, reach) = v.hand_at(act.left, t, home)
+                v.support_at = at
+                v.support_reach = reach
+            }
+            let (at, reach) = v.hand_at(act.right, t, grip_of(v.item))
+            v.main_at = at
+            v.main_reach = reach
+            // Con la mira en el ojo se trabaja sin sacarla del blanco.
+            return Offset {}.toward(sample(act.gun, t), 1.0 - v.aim * 0.6)
+        }
+    }
+    // Sin nada que hacer, la corredera sigue al último tiro; vacía, queda atrás.
+    let open = if pistol && v.loaded == 0 && v.since > 0.022 { 1.0 } else { slide_at(v.since) }
+    v.parts[GunPart.BOLT] = shift(0.0, 0.0, feel.slide * open)
+    if crossbow && v.loaded == 0 {
+        // La cuerda pega adelante y tiembla.
+        v.slack = -LOOSE_STRING * (v.since / 0.03).min(1.0) + 0.018 * (-v.since * 14.0).exp() * (v.since * 95.0).sin()
+    }
+    Offset {}
+}
+
+priv fn View.sound(mut v: View, cue: u8) {
+    // Si nadie los atiende no se juntan.
+    if v.cues.len() < 8 { v.cues.push(cue) }
+    if cue != Cue.OPEN && (cue != Cue.BOLT_BACK || v.item != amon.protocol.ItemId.BOLT_RIFLE) { return }
+    v.spent += v.inside
+    v.inside = 0
+}
+
+/// Dónde está una mano en `t`, y cuánto dejó su lugar.
+priv fn View.hand_at(v: View, row: [Station; 8], t: f64, home: Grip) -> (amon.gfx.Mat4, f64) {
+    let .Some((from, to, k)) = stations_at(row, t) else { return (STAY, 0.0) }
+    let gone = (if from == AT_HOME { 0.0 } else { 1.0 - k }) + (if to == AT_HOME { 0.0 } else { k })
+    (between(v.station(from, home), v.station(to, home), k), gone)
+}
+fn View.station(v: View, at: u8, home: Grip) -> amon.gfx.Mat4 {
+    if at == AT_POCKET { return shift(-0.16, -0.50, 0.12).mul(home.place()) }
+    // El guardamano de la escopeta es de los caños.
+    if at == AT_HOME { return if v.item == amon.protocol.ItemId.SHOTGUN && home.left { v.parts[GunPart.BARREL].mul(home.place()) } else { home.place() } }
+    let .Some(g) = reach_of(v.item, at) else { return home.place() }
+    v.parts[at].mul(g.place())
 }
 
 /// La cuerda es un tubo de tres anillos: se corre el del medio.
@@ -373,7 +536,14 @@ const PALM: u8 = 255
 
 /// Una mano ya cerrada sobre su objeto. `item` = de quién es; los que comparten postura comparten malla.
 @derive(Copy)
-pub struct Gloved { item: u8, main: u32, support: u32 }
+pub struct Gloved {
+    item: u8
+    main: u32
+    support: u32
+    /// Las que van de su lugar a una pieza: la izquierda, y la derecha en la cadera y apuntando. 0 = no hace falta.
+    support_reach: u32 = 0
+    main_reach: [u32; 2] = [0; 2]
+}
 
 /// Una de las manos que se pueden elegir (`HANDS_MODELS`), con las posturas que ya se usaron.
 pub struct Gloves {
@@ -390,6 +560,8 @@ pub struct Hands {
     /// El brazo de siempre, del personaje: solo si falta el archivo de la mano.
     arm: Vec<ArmPart> = []
     pub cord: Cord = Cord {}
+    /// La de la ballesta.
+    pub lath: Cord = Cord {}
     sets: [Gloves; 4] = [Gloves {}, Gloves {}, Gloves {}, Gloves {}]
     /// La puesta, en `sets`.
     worn: u64 = 0
@@ -406,8 +578,13 @@ pub fn Gloves.make(mut h: Gloves, mut r: amon.gfx.Renderer, file: amon.gfx.Loade
     h.drawer = closed(h.model, mut r, drawer_grip(), still, still)
 }
 
-priv fn closed(m: HandModel, mut r: amon.gfx.Renderer, g: Grip, hip: amon.gfx.Quat, aim: amon.gfx.Quat) -> u32 needs { amon.web.Gl } {
-    let one = m.close(g, hip, aim)
+/// El agarre de una pieza con esa mano: todos los de un arma comparten los dedos, así que alcanza con el primero.
+priv fn first_reach(item: u8, left: bool) -> Option<Grip> {
+    for part in 1u8..GUN_PARTS.to_u8() { if reach_of(item, part) is .Some(g) && g.left == left { return .Some(g) } }
+    .None
+}
+priv fn closed(m: HandModel, mut r: amon.gfx.Renderer, g: Grip, hip: amon.gfx.Quat, aim: amon.gfx.Quat) -> u32 needs { amon.web.Gl } { morphing(mut r, m.close(g, hip, aim)) }
+priv fn morphing(mut r: amon.gfx.Renderer, one: ArmShape) -> u32 needs { amon.web.Gl } {
     let base = r.geometry(one.shape, amon.gfx.TRIANGLES)
     r.with_morph(base, one.dropped.position, one.dropped.normal)
 }
@@ -425,6 +602,11 @@ pub fn Gloves.of_item(mut h: Gloves, mut r: amon.gfx.Renderer, item: u8) -> Glov
     let support: u32 = 0
     if support_of(key) is .Some(g) { support = closed(h.model, mut r, g, hip, aim) }
     let made = Gloved { item: key, main, support }
+    if support_of(key) is .Some(g) { if first_reach(key, true) is .Some(to) { made.support_reach = morphing(mut r, h.model.reach(g, g.hip, to, hip)) } }
+    if first_reach(key, false) is .Some(to) {
+        let g = grip_of(key)
+        made.main_reach = [morphing(mut r, h.model.reach(g, g.hip, to, hip)), morphing(mut r, h.model.reach(g, g.aim, to, aim))]
+    }
     h.gloved.push(made)
     made
 }
@@ -464,6 +646,30 @@ priv fn stretch(mut c: Cord, mut r: amon.gfx.Renderer, aim: f64, pull: f64) need
         c.now[i * 3 + 1] = (c.rest[i * 3 + 1].to_f64() + REST.y * aim).to_f32()
         c.now[i * 3 + 2] = (c.rest[i * 3 + 2].to_f64() + pull).to_f32()
     }
+    r.write_f32(c.buffer, 0, c.now)
+}
+
+/// Copia la cuerda de la ballesta: el modelo la trae tensa.
+pub fn Cord.make_lath(mut c: Cord, mut r: amon.gfx.Renderer, bow: amon.gfx.Loaded) needs { amon.web.Gl } {
+    for part in lod_parts(bow.model, 0) {
+        let p = bow.model.meshes[part.mesh].primitives[part.primitive].clone()
+        if look_of(bow, p).name != "string" { continue }
+        for (moves, g) in split_gun(amon.protocol.ItemId.CROSSBOW, bow.model.geometry(p)) {
+            if moves != GunPart.STRING { continue }
+            c.rest = g.position.clone()
+            c.now = g.position.clone()
+            c.mesh = r.geometry(g, amon.gfx.TRIANGLES)
+            c.buffer = r.buffer_of(c.mesh, 0)
+            return
+        }
+    }
+}
+/// Media pala: ahí la cuerda no se mueve.
+const LATH: f64 = 0.327
+priv fn stretch_lath(mut c: Cord, mut r: amon.gfx.Renderer, slack: f64) needs { amon.web.Gl } {
+    if c.last[0] == slack { return }
+    c.last[0] = slack
+    for i in 0..c.rest.len() / 3 { c.now[i * 3 + 2] = (c.rest[i * 3 + 2].to_f64() + slack * (1.0 - c.rest[i * 3].to_f64().abs() / LATH).max(0.0)).to_f32() }
     r.write_f32(c.buffer, 0, c.now)
 }
 
@@ -516,12 +722,12 @@ pub fn Hands.draw(mut h: Hands, mut r: amon.gfx.Renderer, v: View, look: EffectL
     let bent = if swings(v.item) { v.reach } else { v.aim }
     if dressed {
         let g = h.sets[k].of_item(mut r, v.item)
-        r.push(near_draw(g.main, skin, base.mul(grip_of(v.item).place()), bent, zoom))
+        let bolting = g.main_reach[if v.main_aimed { 1 } else { 0 }]
+        if v.main_reach > 0.0 && bolting != 0 { r.push(near_draw(bolting, skin, base.mul(v.main_at), v.main_reach, zoom)) }
+        else { r.push(near_draw(g.main, skin, base.mul(grip_of(v.item).place()), bent, zoom)) }
         if g.support != 0 && support_of(v.item) is .Some(grip) {
-            // Al recargar suelta el guardamano, busca el cargador y vuelve.
-            let away = v.fumble()
-            let hand = shift(-0.02 * away, -0.13 * away, 0.10 * away).mul(grip.place())
-            r.push(near_draw(g.support, skin, base.mul(hand), bent, zoom))
+            if v.support_reach > 0.0 && g.support_reach != 0 { r.push(near_draw(g.support_reach, skin, base.mul(v.support_at), v.support_reach, zoom)) }
+            else { r.push(near_draw(g.support, skin, base.mul(if v.working() { v.station(AT_HOME, grip) } else { grip.place() }), bent, zoom)) }
         }
     } else {
         let arm = base.mul(amon.gfx.Mat4.compose(hold.hand, amon.gfx.Quat {}, amon.gfx.vec3(if hold.left { -hold.size } else { hold.size }, hold.size, hold.size)))
@@ -529,9 +735,16 @@ pub fn Hands.draw(mut h: Hands, mut r: amon.gfx.Renderer, v: View, look: EffectL
     }
     let bow = v.item == amon.protocol.ItemId.BOW
     let model = base.mul(fit_of(v.item))
+    if h.lath.mesh != 0 && v.item == amon.protocol.ItemId.CROSSBOW { stretch_lath(mut h.lath, mut r, v.slack) }
     for p in held {
+        if p.moves == GunPart.STRING && h.lath.mesh != 0 {
+            r.push(near_draw(h.lath.mesh, p.material, model, 0.0, zoom))
+            continue
+        }
+        if !v.seen[p.moves] { continue }
         let mesh = if bow && p.cord && h.cord.mesh != 0 { h.cord.mesh } else { p.mesh }
-        r.push(near_draw(mesh, p.material, model.mul(p.place), 0.0, zoom))
+        let place = if p.moves == GunPart.BODY { model } else { model.mul(v.parts[p.moves]) }
+        r.push(near_draw(mesh, p.material, place.mul(p.place), 0.0, zoom))
     }
     if bow {
         let pull = v.pull()

@@ -7,6 +7,7 @@
  *   bun blood/entities/demo/correr.ts [carpeta] [--armas] [--guardias]     en /tmp/amon-c1172/entidades
  *   bun blood/entities/demo/correr.ts [carpeta] --armas 60,65            solo esos `ItemId`
  *   bun blood/entities/demo/correr.ts [carpeta] --golpes 2,33            el golpe de esas herramientas, cuadro por cuadro
+ *   bun blood/entities/demo/correr.ts [carpeta] --recargas 5,52          recargar y tirar con esas armas, cuadro por cuadro
  *   bun blood/entities/demo/correr.ts --servir                la deja abierta para mirarla a mano
  * La página es la de la demo de `gfx`.
  */
@@ -34,7 +35,7 @@ const server = Bun.serve({
 })
 console.log(`escena en ${server.url}`)
 
-interface Shown { gfx?: { failed?: string; ready?: boolean; frames?: number }; pin?: (item: number, aim: number) => void; look?: (which: number) => void; freeze?: (item: number, ms: number, end: number) => void }
+interface Shown { gfx?: { failed?: string; ready?: boolean; frames?: number }; pin?: (item: number, aim: number) => void; look?: (which: number) => void; freeze?: (item: number, ms: number, end: number) => void; replay?: (item: number, ms: number, kind: number, aim: number) => void }
 
 if (!process.argv.includes('--servir')) {
   const { chromium } = await import('playwright')
@@ -61,9 +62,10 @@ if (!process.argv.includes('--servir')) {
         const look = exports['demo_look'] as (h: bigint, which: number) => void
         const pose = exports['demo_pose'] as (h: bigint, item: number, ...n: number[]) => void
         const freeze = exports['demo_freeze'] as (h: bigint, item: number, ms: number, end: number) => void
+        const replay = exports['demo_replay'] as (h: bigint, item: number, ms: number, kind: number, aim: number) => void
         return { exports: { ...exports, demo_init: (...a: number[]) => {
           const h = init(...a)
-          Object.assign(window, { pin: (item: number, aim: number) => { pin(h, item, aim) }, look: (which: number) => { look(h, which) }, freeze: (item: number, ms: number, end: number) => { freeze(h, item, ms, end) }, pose: (item: number, ...n: number[]) => { pose(h, item, ...n) } })
+          Object.assign(window, { pin: (item: number, aim: number) => { pin(h, item, aim) }, look: (which: number) => { look(h, which) }, freeze: (item: number, ms: number, end: number) => { freeze(h, item, ms, end) }, pose: (item: number, ...n: number[]) => { pose(h, item, ...n) }, replay: (item: number, ms: number, kind: number, aim: number) => { replay(h, item, ms, kind, aim) } })
           return h
         } } }
       },
@@ -137,6 +139,30 @@ if (!process.argv.includes('--servir')) {
         }
         Bun.spawnSync(['ffmpeg', '-v', 'error', '-y', '-i', join(output, `golpe-${name}-${end}-%02d.png`), '-vf', 'scale=480:-1,tile=4x3:padding=4', '-frames:v', '1', join(output, `tira-${name}-${end}.png`)])
         for (const file of files) await Bun.file(file).delete()
+      }
+    }
+  }
+  if (process.argv.includes('--recargas')) {
+    // `reload_ms` de `amon.game.weapon_of`. Clase 0 = con balas adentro, 1 = vacía, 2 = un tiro.
+    const guns: Record<number, [string, number]> = { 5: ['pistola', 2000], 21: ['ballesta', 2600], 22: ['cano', 2000], 23: ['escopeta', 2800], 24: ['subfusil', 2400], 25: ['cerrojo', 3200], 52: ['fusil', 3000] }
+    const chosen = process.argv[process.argv.indexOf('--recargas') + 1]?.split(',').map(Number).filter(Boolean) ?? []
+    const kinds = process.argv.find((a) => a.startsWith('--clases='))?.slice(9).split(',').map(Number) ?? [0, 1, 2]
+    const box = { x: 320, y: 180, width: 960, height: 540 }
+    for (const [id, [name, reload]] of Object.entries(guns)) {
+      if (chosen.length > 0 && !chosen.includes(Number(id))) continue
+      for (const kind of kinds) {
+        const shot = kind === 2
+        const times = shot ? (Number(id) === 25 ? [0, 20, 60, 200, 350, 450, 560, 640, 760, 850, 1000, 1200] : [0, 10, 20, 35, 50, 70, 90, 115, 140, 180, 230, 300])
+          : Array.from({ length: 16 }, (_, k) => Math.round(reload * (k * 0.0645 + 0.02)))
+        await page.evaluate(([i, k]) => { (window as unknown as Shown).replay?.(i!, 0, k!, 0) }, [Number(id), kind])
+        await page.waitForTimeout(500)
+        for (const [k, ms] of times.entries()) {
+          await page.evaluate(([i, t, c]) => { (window as unknown as Shown).replay?.(i!, t!, c!, 0) }, [Number(id), ms, kind])
+          await page.waitForTimeout(60)
+          await page.screenshot({ path: join(output, `accion-${String(k).padStart(2, '0')}.png`), clip: box })
+        }
+        Bun.spawnSync(['ffmpeg', '-v', 'error', '-y', '-i', join(output, 'accion-%02d.png'), '-vf', `scale=480:-1,tile=4x${times.length / 4}:padding=4`, '-frames:v', '1', join(output, `recarga-${name}-${kind}.png`)])
+        for (const k of times.keys()) await Bun.file(join(output, `accion-${String(k).padStart(2, '0')}.png`)).delete()
       }
     }
   }

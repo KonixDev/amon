@@ -1,0 +1,326 @@
+/// Las armas por piezas: que cada pieza salga del modelo, que la recarga termine a tiempo y que manos y piezas no salten.
+namespace amon.entities
+
+const GUNS: [u8; 7] = [
+    amon.protocol.ItemId.PISTOL_9MM, amon.protocol.ItemId.PIPE_PISTOL, amon.protocol.ItemId.SHOTGUN, amon.protocol.ItemId.SMG,
+    amon.protocol.ItemId.BOLT_RIFLE, amon.protocol.ItemId.ASSAULT_RIFLE, amon.protocol.ItemId.CROSSBOW,
+]
+
+/// Triángulos de cada pieza, sumando todos los materiales.
+priv fn pieces_of(item: u8) -> [u64; 6] needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, amon.gfx.BadModel } {
+    let m = asset_model(item_path(item) ?? "")?
+    let out: [u64; 6] = [0; 6]
+    for part in lod_parts(m, 0) {
+        let g = m.geometry(m.meshes[part.mesh].primitives[part.primitive].clone())
+        let whole = g.index.len()
+        let sum: u64 = 0
+        for (kind, one) in split_gun(item, g) {
+            out[kind] += one.index.len() / 3
+            sum += one.index.len()
+            // Cada pieza se lleva sus propios vértices, con todo lo que traían.
+            assert one.normal.len() == one.position.len() && one.uv.len() * 3 == one.position.len() * 2
+            for i in one.index { assert i.to_u64() < one.count() }
+        }
+        // No se pierde ni se repite ningún triángulo.
+        assert sum == whole
+    }
+    out
+}
+
+test "cada arma se separa en las piezas que su recarga mueve" {
+    provide { std.sys.Host } {
+        for item in GUNS {
+            let have = pieces_of(item)?
+            assert have[GunPart.BODY] > 500
+            for dry in [false, true] {
+                let act = reload_act(item, dry)
+                for k in 1u8..GUN_PARTS.to_u8() {
+                    if act.parts[k][0].t > 1.0 { continue }
+                    // Lo que el modelo no trae lo pone `loose_parts`.
+                    let loose = (k == GunPart.MAG && item == amon.protocol.ItemId.PISTOL_9MM) || carried_by_barrel(item, k)
+                    assert loose || have[k] > 20
+                }
+            }
+        }
+        // La corredera, y nada más que ella: el modelo original la trae aparte y tiene estos triángulos.
+        assert pieces_of(amon.protocol.ItemId.PISTOL_9MM)?[GunPart.BOLT] == 2212
+        assert pieces_of(amon.protocol.ItemId.BOLT_RIFLE)?[GunPart.BOLT] == 1089 + 1906
+    }
+}
+
+test "la planilla está en orden, cierra donde empezó y suena una vez cada cosa" {
+    let all: Vec<Act> = [cycle_act()]
+    for item in GUNS { for dry in [false, true] { all.push(reload_act(item, dry)) } }
+    for act in all {
+        for row in [act.gun, act.parts[1], act.parts[2], act.parts[3], act.parts[4], act.parts[5]] {
+            let last = -1.0
+            for k in row {
+                if k.t > 1.0 { continue }
+                assert k.t > last
+                last = k.t
+            }
+            // Todo vuelve a su lugar.
+            assert sample(row, 1.0).size() < 1e-9
+        }
+        for row in [act.left, act.right] {
+            let last = -1.0
+            let at = AT_HOME
+            for s in row {
+                if s.t > 1.0 { continue }
+                assert s.t > last
+                last = s.t
+                at = s.at
+            }
+            assert at == AT_HOME && row[0].at == AT_HOME
+        }
+        let last = 0.0
+        for (when, cue) in act.cues {
+            if cue == Cue.NONE { continue }
+            assert when > last && when < 1.0
+            last = when
+        }
+        assert last > 0.0
+    }
+}
+
+priv fn holding(item: u8, loaded: u32, aiming: bool) -> View {
+    let v = View {}
+    let dice = Dice {}
+    v.set_held(item, true)
+    v.set_loaded(loaded)
+    for _ in 0..90 {
+        v.set_motion(0.0, true, aiming, 0.0, 0.0)
+        v.step(1.0 / 60.0, mut dice)
+    }
+    v
+}
+
+test "recargar: las manos llegan a la pieza sin saltos, suena todo y al final está como antes" {
+    for item in GUNS {
+        let .Some(def) = amon.game.ranged_of(item) else { assert false }
+        for dry in [false, true] {
+            let v = holding(item, if dry { 0 } else { 1 }, false)
+            let dice = Dice {}
+            v.cues.clear()
+            v.reload(def.reload_ms / 1000.0)
+            let .Some(home) = support_of(item) else { assert false }
+            let hand = home.place()
+            let other = grip_of(item).place()
+            let furthest: f64 = 0.0
+            let heard: u64 = 0
+            let steps = (def.reload_ms / 1000.0 * 120.0).to_u32() + 2
+            for i in 0..steps {
+                v.step(1.0 / 120.0, mut dice)
+                heard += v.cues.len()
+                v.cues.clear()
+                let now = if v.support_reach > 0.0 { v.support_at } else { v.station(AT_HOME, home) }
+                // A 120 cuadros por segundo nadie mueve la mano más de 4 cm en uno.
+                if now.position().distance(hand.position()) > 0.04 { assert (item, dry, i) == (0, false, 0) }
+                hand = now
+                let right = if v.main_reach > 0.0 { v.main_at } else { grip_of(item).place() }
+                assert right.position().distance(other.position()) < 0.04
+                other = right
+                furthest = furthest.max(v.support_reach)
+            }
+            assert furthest > 0.99
+            let wanted: u64 = 0
+            for (_, cue) in reload_act(item, dry).cues { if cue != Cue.NONE { wanted += 1 } }
+            assert heard == wanted
+            // El inventario llega un paso tarde: mientras tanto nada se vuelve a abrir.
+            for _ in 0..4 {
+                v.set_loaded(0)
+                v.step(1.0 / 120.0, mut dice)
+                for k in 1u64..GUN_PARTS { assert v.parts[k].position().length() < 1e-9 && v.parts[k].direction(amon.gfx.vec3(0.0, 1.0, 0.0)).y > 0.9999 }
+                assert v.slack == 0.0
+            }
+            assert !v.working() && v.support_reach == 0.0 && v.main_reach == 0.0
+        }
+    }
+}
+
+test "vacía, la pistola queda abierta y la ballesta floja; cargadas, no" {
+    let open = holding(amon.protocol.ItemId.PISTOL_9MM, 0, false)
+    assert (open.parts[GunPart.BOLT].position().z - 0.036).abs() < 1e-9
+    let shut = holding(amon.protocol.ItemId.PISTOL_9MM, 3, false)
+    assert shut.parts[GunPart.BOLT].position().z == 0.0 && !shut.seen[GunPart.MAG]
+    let slack = holding(amon.protocol.ItemId.CROSSBOW, 0, false)
+    assert (slack.slack + LOOSE_STRING).abs() < 1e-3 && !slack.seen[GunPart.ROUND]
+    let ready = holding(amon.protocol.ItemId.CROSSBOW, 1, false)
+    assert ready.slack == 0.0 && ready.seen[GunPart.ROUND]
+}
+
+test "cada tiro patea lo que dice la tabla y se acomoda; apuntando levanta menos de la mitad" {
+    for item in GUNS {
+        let peaks: Vec<f64> = []
+        for aiming in [false, true] {
+            let v = holding(item, 5, aiming)
+            let dice = Dice {}
+            v.shoot(mut dice)
+            let top: f64 = 0.0
+            let back: f64 = 0.0
+            for i in 0..60 {
+                v.set_motion(0.0, true, aiming, 0.0, 0.0)
+                v.step(1.0 / 120.0, mut dice)
+                top = top.max(v.climb.value)
+                back = back.max(v.back.value)
+            }
+            // Llega a lo que dice la tabla, con el azar de cada tiro.
+            assert back > feel_of(item).back * 0.55 && back < feel_of(item).back * 1.2
+            // A medio segundo no queda nada.
+            assert v.climb.value.abs() < 0.002 && v.back.value.abs() < 0.001
+            peaks.push(top)
+        }
+        assert peaks[1] < peaks[0] * 0.5
+    }
+}
+
+test "el resorte del retroceso aguanta un cuadro larguísimo" {
+    let v = holding(amon.protocol.ItemId.ASSAULT_RIFLE, 30, false)
+    let dice = Dice {}
+    for _ in 0..30 {
+        v.shoot(mut dice)
+        v.step(0.25, mut dice)
+        assert v.back.value.is_finite() && v.back.value.abs() < 0.2 && v.climb.value.abs() < 0.5
+    }
+}
+
+test "el cerrojo se maneja entre tiro y tiro, termina antes que la espera y con la última no hace falta" {
+    let .Some(def) = amon.game.ranged_of(amon.protocol.ItemId.BOLT_RIFLE) else { assert false }
+    assert CYCLE_SEC * 1000.0 < def.interval_ms
+    let v = holding(amon.protocol.ItemId.BOLT_RIFLE, 3, true)
+    let dice = Dice {}
+    v.shoot(mut dice)
+    let pulled: f64 = 0.0
+    let reach: f64 = 0.0
+    for _ in 0..(CYCLE_SEC * 120.0).to_u32() + 2 {
+        v.set_motion(0.0, true, true, 0.0, 0.0)
+        v.step(1.0 / 120.0, mut dice)
+        pulled = pulled.max(v.parts[GunPart.BOLT].direction(amon.gfx.vec3(1.0, 0.0, 0.0)).y)
+        reach = reach.max(v.main_reach)
+        // Se trabaja sin bajar la mira.
+        assert v.aim == 1.0
+    }
+    assert pulled > 0.8 && reach > 0.99 && v.spent == 1 && v.main_reach == 0.0
+    // Recargar enseguida del tiro no se traga la vaina.
+    v.shoot(mut dice)
+    v.step(0.1, mut dice)
+    v.reload(3.2)
+    for _ in 0..200 { v.step(1.0 / 60.0, mut dice) }
+    assert v.spent == 2
+    let last = holding(amon.protocol.ItemId.BOLT_RIFLE, 1, true)
+    last.shoot(mut dice)
+    last.step(0.3, mut dice)
+    assert last.main_reach == 0.0 && last.spent == 0
+    last.reload(3.2)
+    for _ in 0..200 { last.step(1.0 / 60.0, mut dice) }
+    assert last.spent == 1
+}
+
+test "las vainas de la escopeta saltan al abrirla, tantas como se tiraron" {
+    // Vacía de fábrica no tiene ninguna.
+    for (loaded, shots) in [(2u32, 2u32), (2, 1), (0, 0)] {
+        let wanted = shots
+        let v = holding(amon.protocol.ItemId.SHOTGUN, loaded, false)
+        let dice = Dice {}
+        for _ in 0..shots {
+            v.shoot(mut dice)
+            v.step(0.7, mut dice)
+        }
+        v.reload(2.8)
+        for _ in 0..120 { v.step(1.0 / 60.0, mut dice) }
+        assert v.spent == wanted
+    }
+}
+
+test "cada arma llega a la mira en su tiempo, y mientras se recarga no se apunta" {
+    let before: f64 = 0.0
+    for item in [amon.protocol.ItemId.PISTOL_9MM, amon.protocol.ItemId.SMG, amon.protocol.ItemId.ASSAULT_RIFLE, amon.protocol.ItemId.BOLT_RIFLE] {
+        let at: f64 = 0.0
+        let t: f64 = 0.0
+        while at < 1.0 {
+            at = aim_toward(at, true, item, 0.005)
+            t += 0.005
+        }
+        assert (t - feel_of(item).ads).abs() < 0.011 && t > before
+        before = t
+        assert aim_toward(1.0, false, item, 0.05) < 1.0 - 0.05 / feel_of(item).ads
+    }
+    let v = holding(amon.protocol.ItemId.ASSAULT_RIFLE, 4, true)
+    let dice = Dice {}
+    assert v.aim == 1.0
+    v.reload(3.0)
+    for _ in 0..30 {
+        v.set_motion(0.0, true, true, 0.0, 0.0)
+        v.step(1.0 / 60.0, mut dice)
+    }
+    assert v.aim == 0.0
+    // El arco se carga apuntando.
+    let bow = holding(amon.protocol.ItemId.BOW, 0, true)
+    bow.reload(1.0)
+    bow.step(0.1, mut dice)
+    assert bow.aim == 1.0
+}
+
+test "una recarga cortada se suelta, y tirar rápido no hace parpadear la corredera" {
+    let dice = Dice {}
+    let v = holding(amon.protocol.ItemId.PISTOL_9MM, 0, false)
+    v.reload(2.0)
+    v.step(0.5, mut dice)
+    v.set_reloading(true)
+    assert v.working()
+    v.set_reloading(false)
+    assert !v.working()
+    v.cues.clear()
+    for _ in 0..180 { v.step(1.0 / 60.0, mut dice) }
+    assert v.cues.len() == 0
+    // La última: el servidor todavía contesta que quedaba una.
+    let last = holding(amon.protocol.ItemId.PISTOL_9MM, 1, false)
+    last.shoot(mut dice)
+    last.set_loaded(1)
+    last.step(0.1, mut dice)
+    assert last.parts[GunPart.BOLT].position().z > 0.03
+}
+
+test "recargar y tirar no pide memoria en cada cuadro" {
+    let dice = Dice {}
+    for item in GUNS {
+        let v = holding(item, 0, false)
+        v.reload(2.0)
+        for _ in 0..130 { v.step(1.0 / 60.0, mut dice) }
+        v.cues.clear()
+        v.step(0.4, mut dice)
+        v.set_loaded(0)
+        v.reload(2.0)
+        assert v.dry
+        let before = std.perf.heap_allocs()
+        for _ in 0..130 { v.step(1.0 / 60.0, mut dice) }
+        assert std.perf.heap_allocs() == before
+    }
+}
+
+test "recargar apuntando: las manos esperan a que baje la mira" {
+    let dice = Dice {}
+    for item in GUNS {
+        let .Some(def) = amon.game.ranged_of(item) else { assert false }
+        let v = holding(item, 0, true)
+        v.reload(def.reload_ms / 1000.0)
+        for _ in 0..80 {
+            v.set_motion(0.0, true, true, 0.0, 0.0)
+            v.step(1.0 / 120.0, mut dice)
+            if v.support_reach > 0.0 || v.main_reach > 0.0 { assert v.aim < 0.02 }
+        }
+    }
+}
+
+test "dos escopetas iguales son dos: las vainas de una no saltan de la otra" {
+    let dice = Dice {}
+    let v = holding(amon.protocol.ItemId.SHOTGUN, 2, false)
+    v.shoot(mut dice)
+    v.set_slot(3)
+    v.set_held(amon.protocol.ItemId.SHOTGUN, true)
+    v.set_loaded(1)
+    assert v.draw == 0.0
+    v.reload(2.8)
+    for _ in 0..120 { v.step(1.0 / 60.0, mut dice) }
+    assert v.spent == 0
+}

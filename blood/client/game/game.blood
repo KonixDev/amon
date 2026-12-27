@@ -3,7 +3,6 @@
 namespace amon.client
 
 const FOV: f64 = 75.0
-const FOV_AIM: f64 = 52.0
 /// Más atraso que esto en un cuadro (pestaña escondida) no se recupera: el servidor igual lo descartaría.
 const MAX_CATCH_UP: f64 = 0.2
 const BUILD_COOLDOWN_MS: f64 = 300.0
@@ -97,6 +96,12 @@ pub struct Game {
     priv last: f64 = 0.0
     priv accumulator: f64 = 0.0
     priv fov: f64 = FOV
+    /// Cuánto falta para tener la mira en el ojo, de 0 a 1: lleva el mismo paso que el arma en la mano.
+    priv sight: f64 = 0.0
+    /// El aumento de la mira que se tiene: al cambiar de arma apuntando, pasa de uno a otro sin salto.
+    priv zoom: f64 = 0.7
+    recoil: Recoil = Recoil {}
+    priv cues: Vec<u8> = []
     /// El campo de visión de Opciones; apuntando se achica en la misma proporción.
     pub fov_chosen: f64 = FOV
     priv body: Body = Body {}
@@ -524,7 +529,8 @@ pub fn Game.after_fire(mut g: Game, before: Option<f64>, now: f64) {
     }
     let ms = std.f64.max(at - now, 0.0)
     for e in mut g.entities { e.reload(ms / 1000.0) }
-    g.sounds.play(Sound.RELOAD, .None, 1.0)
+    // Las armas por piezas suenan paso a paso (`hear_hands`).
+    if !amon.entities.is_jointed(g.fire.item) { g.sounds.play(Sound.RELOAD, .None, 1.0) }
     let key = next_key(mut g)
     g.ui.busy = .Some(amon.ui.Busy { key, ms })
     g.busy_until = std.f64.INFINITY
@@ -697,10 +703,10 @@ pub fn Game.shoot(mut g: Game, weapon: amon.game.WeaponDef, now: f64, clicked: b
         e.shoot()
     }
     g.sounds.play(shot_sound(weapon.item), .None, 1.0)
-    let kick = (g.random.next() * 2.0 - 1.0) * weapon.recoil_yaw
+    let chance = g.random.next() * 2.0 - 1.0
+    let kick = g.recoil.shoot(weapon.item, weapon.recoil_pitch, weapon.recoil_yaw, s.crouching, chance)
     // Además de lo que corre la puntería, la cabeza acusa el golpe y vuelve sola.
     g.body.recoil(std.f64.min(weapon.recoil_pitch * 9.0, 0.5), if kick < 0.0 { -1.0 } else { 1.0 })
-    g.controls.look(yaw + kick, pitch + weapon.recoil_pitch)
 }
 
 // ——— Pasos y cuadros ———
@@ -712,9 +718,13 @@ pub fn Game.step(mut g: Game, now: f64) {
     if g.dead || !g.conn.online() {
         let _ = g.controls.take_click()
         let _ = g.controls.take_other_click()
+        // Un toque de saltar de antes no vale al volver.
+        let _ = g.controls.take_buttons(now)
+        g.controls.jumped()
         return
     }
-    let buttons = g.controls.buttons(now)
+    let buttons = g.controls.take_buttons(now)
+    let standing = g.predictor.state.grounded
     let other = g.controls.take_other_click()
     if g.fire.item == amon.protocol.ItemId.TORCH {
         // Con la antorcha no se apunta: el clic derecho la prende y la apaga.
@@ -723,6 +733,7 @@ pub fn Game.step(mut g: Game, now: f64) {
     }
     g.falling = if g.predictor.state.grounded { 0.0 } else { std.f64.max(-g.predictor.state.vy, 0.0) }
     let sent = g.predictor.step(buttons, g.controls.yaw, g.controls.pitch, mut g.scene.world, mut g.scratch)
+    if standing && !g.predictor.state.grounded { g.controls.jumped() }
     if sent is .Some(input) { let _ = g.conn.send(.Input { seq: input.seq, buttons: input.buttons, yaw: input.yaw, pitch: input.pitch }) }
     g.ui.aiming = buttons & amon.protocol.Button.AIM != 0
     let before = g.fire.reload_at
@@ -763,6 +774,29 @@ priv fn Game.kick_up(mut g: Game, power: f64, stepping: bool) {
     let foot = if stepping { if g.body.phase < 0.5 { 0.12 } else { -0.12 } } else { 0.0 }
     let at = amon.gfx.vec3(s.x - sin * ahead + cos * foot, if wet { patch.water } else { s.y }, s.z - cos * ahead - sin * foot)
     for e in mut g.entities { e.footfall(patch, at, amon.gfx.vec3(s.vx, 0.0, s.vz), power, wet) }
+}
+
+/// La patada de los tiros, repartida en los cuadros que siguen. Lo que se movió la mirada desde el cuadro anterior es de la mano.
+priv fn Game.kick_aim(mut g: Game, dt: f64) {
+    if g.dead {
+        g.recoil.clear()
+        return
+    }
+    let moved = g.controls.yaw - g.last_yaw
+    if moved > std.f64.PI { moved -= std.f64.TAU } else if moved < -std.f64.PI { moved += std.f64.TAU }
+    let (yaw, pitch) = g.recoil.step(dt, moved, g.controls.pitch - g.last_pitch)
+    if yaw == 0.0 && pitch == 0.0 { return }
+    let before = g.controls.pitch
+    g.controls.look(g.controls.yaw + yaw, before + pitch)
+    // Mirando casi derecho para arriba no entra toda: lo que no subió tampoco vuelve.
+    g.recoil.blocked(before + pitch - g.controls.pitch)
+}
+
+/// Cargadores, cerrojos y cartuchos de las manos propias.
+priv fn Game.hear_hands(mut g: Game) {
+    g.cues.clear()
+    for e in mut g.entities { e.take_cues(mut g.cues) }
+    for c in g.cues { g.sounds.play(cue_sound(c), .None, 1.0) }
 }
 
 /// Lo que cayó o rebotó en el último cuadro: ruido, polvo y temblor.
@@ -919,10 +953,15 @@ pub fn Game.frame(mut g: Game, time: f64, now: f64) -> f64 {
     }
     g.projectiles.removed.clear()
 
+    g.kick_aim(dt)
     let view = g.predictor.view(if g.dead { 1.0 } else { alpha }, dt)
-    let zoomed = g.ui.aiming && amon.game.ranged_of(g.fire.item).is_some()
-    g.fov += ((if zoomed { FOV_AIM / FOV } else { 1.0 }) * g.fov_chosen - g.fov) * (1.0 - (-dt / 0.07).exp())
-    g.controls.zoom = g.fov / g.fov_chosen
+    let zoomed = g.ui.aiming && amon.game.ranged_of(g.fire.item).is_some() && (g.fire.reload_at.is_none() || amon.entities.aims_while_loading(g.fire.item))
+    g.sight = amon.entities.aim_toward(g.sight, zoomed, g.fire.item, dt)
+    g.zoom += (amon.entities.feel_of(g.fire.item).zoom - g.zoom) * (if g.sight == 0.0 { 1.0 } else { 1.0 - (-dt / 0.07).exp() })
+    g.fov = g.fov_chosen * (1.0 - (1.0 - g.zoom) * amon.entities.aim_curve(g.sight))
+    // Lo que se ve más grande se mueve más despacio, justo en esa medida: la mano recorre lo mismo en la pantalla.
+    let half = std.f64.PI / 360.0
+    g.controls.zoom = (g.fov * half).tan() / (g.fov_chosen * half).tan()
     let eyes = view.y + (if g.dead { 0.35 } else { view.eyes })
     let yaw = g.controls.yaw
     let pitch = g.controls.pitch
@@ -944,7 +983,10 @@ pub fn Game.frame(mut g: Game, time: f64, now: f64) -> f64 {
     for at in g.beeps { g.sounds.play(Sound.BEEP, .Some(at), 1.0) }
     let s = g.predictor.state
     for e in mut g.entities {
+        e.set_slot(g.fire.slot)
         e.set_held(g.fire.item, !g.dead)
+        e.set_reloading(g.fire.reload_at.is_some())
+        e.set_loaded(amon.game.slot_at(g.ui.inventory, g.fire.slot).extra.to_u32())
         e.set_torch(g.ui.torch)
         e.set_motion((s.vx * s.vx + s.vz * s.vz).sqrt(), s.grounded, g.ui.aiming, yaw - g.last_yaw, pitch - g.last_pitch)
         e.set_gait(g.body.phase, s.vx * yaw.cos() - s.vz * yaw.sin(), s.vy, g.calm)
@@ -952,6 +994,7 @@ pub fn Game.frame(mut g: Game, time: f64, now: f64) -> f64 {
     }
     g.follow_team(dt)
     g.hear_falls()
+    g.hear_hands()
     g.rooms.hear(mut g.sounds, mut g.random, if g.dead { 0.0 } else { g.ui.radiation.rate }, amon.protocol.Vec3 { x: s.x, y: s.y, z: s.z }, now)
     g.rooms.show(g.scene.world, s.x, s.z, now, mut g.ui.clocks)
     g.last_yaw = yaw
