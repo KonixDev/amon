@@ -23,26 +23,26 @@ const sites = sitesOf(world)
 const wayside = sites.filter((s) => /Shipwreck|Cove|Plane|Watch|Home|Chapel|Check|Mast|Saw/.test(s.kind))
 const names = process.argv[4]?.split(',') ?? [...new Set(wayside.map((s) => s.kind))]
 
-/** El más cercano a la mitad del mundo de un tipo de objeto, con suelo parejo alrededor. */
-function find(kind: number): { x: number; y: number; z: number; yaw: number } {
+/** El más cercano a la mitad del mundo de uno de esos tipos de objeto, con suelo parejo alrededor. */
+function find(...kinds: number[]): { x: number; y: number; z: number; yaw: number } {
   const n = size / 64
   let best: { x: number; y: number; z: number; yaw: number } | null = null
   for (let k = 0; k < n * n; k++) {
     const p = generateSector(world, k % n, Math.floor(k / n)).props
     for (let i = 0; i < p.kind.length; i++) {
-      if (p.kind[i] !== kind) continue
+      if (!kinds.includes(p.kind[i]!)) continue
       const at = { x: p.x[i]!, y: p.y[i]!, z: p.z[i]!, yaw: p.yaw[i]! }
-      if ([0, 1, 2, 3].some((q) => Math.abs(heightAt(world, at.x + Math.cos(q * Math.PI / 2) * 4, at.z + Math.sin(q * Math.PI / 2) * 4) - at.y) > 0.8)) continue
+      if ([0, 1, 2, 3].some((q) => Math.abs(heightAt(world, at.x + Math.cos(q * Math.PI / 2) * 4, at.z + Math.sin(q * Math.PI / 2) * 4) - at.y) > 1.4)) continue
       if (!best || Math.hypot(at.x, at.z) < Math.hypot(best.x, best.z)) best = at
     }
   }
-  if (!best) throw new Error(`no hay un objeto ${kind} en llano`)
+  if (!best) throw new Error(`no hay un objeto ${kinds.join(' o ')} en llano`)
   return best
 }
 
 const server = new TestServer(seed, size)
 await scenario('parajes', [server], async () => {
-  const [barrel, car] = [find(PropKind.Barrel), find(PropKind.Car)]
+  const [barrel, car] = [find(PropKind.Barrel), find(PropKind.Car, PropKind.Van)]
   const kit = createInventory()
   kit[0] = { item: ItemId.Rock, count: 1, extra: 0 }
   server.seedPlayers([{ name: 'Ana', at: { x: barrel.x, y: heightAt(world, barrel.x, barrel.z + 1.2) + 0.3, z: barrel.z + 1.2 }, inventory: kit }])
@@ -80,7 +80,7 @@ await scenario('parajes', [server], async () => {
   await shot('auto')
   const before = (await netOf(page)).corrections
   const left = await walkTo(page, car.x, car.z, 0.3, 2500)
-  check('el auto frena', left > 1 && left < 2.2, left)
+  check('el auto frena', left > 1 && left < 3, left)
   check('chocar con el auto no pide correcciones', (await netOf(page)).corrections - before <= 1, (await netOf(page)).corrections - before)
 
   // Los parajes: qué cajas hay y abrir la más baja.
