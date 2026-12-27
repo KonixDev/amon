@@ -7,8 +7,11 @@ const PAGE = 'https://quaternius.itch.io/universal-animation-library'
 const UPLOAD = '17958403'
 const MODEL = 'Universal Animation Library[Standard]/Unreal-Godot/UAL1_Standard.glb'
 
-/** Baja la versión gratuita oficial (CC0) desde itch.io y devuelve el .glb con cuerpo, esqueleto y clips. */
-export async function animationLibrary(): Promise<string> {
+let ready: Promise<string> | undefined
+/** Baja la versión gratuita oficial (CC0) desde itch.io (una vez por corrida) y devuelve el .glb con cuerpo, esqueleto y clips. */
+export const animationLibrary = (): Promise<string> => (ready ??= open())
+
+async function open(): Promise<string> {
   const dir = ensureDir(join(CACHE_DIR, 'quaternius'))
   const model = join(dir, MODEL)
   const zip = join(dir, 'ual.zip')

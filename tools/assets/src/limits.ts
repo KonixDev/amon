@@ -4,9 +4,10 @@ import { ANIMALS, animalClips } from './animals.ts'
 import { GUARD_RANKS } from './guards.ts'
 import { HAND_LOOKS, HAND_POSES } from './hands.ts'
 import { PIECES } from './pieces.ts'
+import { PEOPLE } from './player.ts'
 
 export const MAX_FILE_BYTES = 9 * 1024 * 1024
-export const MAX_TOTAL_BYTES = 188 * 1024 * 1024
+export const MAX_TOTAL_BYTES = 194 * 1024 * 1024
 
 export interface ModelSpec {
   /** Tope de triángulos por malla: LOD0, LOD1, LOD2. */
@@ -136,13 +137,14 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   'models/props/exit_button.glb': secured(0.2, 0.26, 0.08),
   'models/props/beacon.glb': secured(0.26, 0.22, 0.2),
   ...Object.fromEntries(PIECES.map((name) => [`models/build/${name}.glb`, piece])),
-  'models/player/player.glb': {
-    limits: [25000, 6000, 2000],
-    clips: ['idle', 'walk', 'run', 'crouch_idle', 'crouch_walk', 'jump', 'aim', 'death', 'swing', 'hurt'],
-  },
+  // Piel en seis partes y pelo en dos. Los movimientos de todos vienen en la primera.
+  ...Object.fromEntries(PEOPLE.map((name) => [`models/player/${name}.glb`, {
+    limits: [23500, 5500, 1650], maxMaterials: 8,
+    clips: name === 'player' ? ['idle', 'walk', 'run', 'crouch_idle', 'crouch_walk', 'jump', 'aim', 'death', 'swing', 'hurt'] : [],
+  }])),
   ...Object.fromEntries(ANIMALS.map((name) => [`models/animals/${name}.glb`, { limits: [15000, 4800, 1300], maxMaterials: 1, clips: animalClips(name) }])),
-  // Lo que se pone un guardia sobre el cuerpo del jugador, sin gorro ni mochila: entre los dos pesan lo mismo que un jugador.
-  ...Object.fromEntries(Object.values(GUARD_RANKS).map((path) => [path, { limits: [6500, 2000, 650], maxMaterials: 1 }])),
+  // Un guardia entero: uniforme, manos y, el pesado, armadura.
+  ...Object.fromEntries(Object.values(GUARD_RANKS).map((path) => [path, { limits: [15000, 4300, 1250], maxMaterials: 3 }])),
   // Una mano con su antebrazo: la otra es la misma, espejada. Entre las dos, 28 mil: es lo que más cerca se mira.
   ...Object.fromEntries(Object.values(HAND_LOOKS).map((path) => [path, { limits: [14000], maxMaterials: 1, clips: HAND_POSES }])),
 }

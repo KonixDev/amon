@@ -8,6 +8,8 @@ pub enum Wear {
     Kit
     /// La ropa de los demás.
     Clothes
+    /// Uniformes y prendas que ya vienen con su desgaste pintado.
+    Tailored
     /// Piezas de construcción y colocables.
     Built
 }
@@ -22,13 +24,13 @@ const GRIME: f64 = 0.22
 /// Cuánto color queda (1 = el del archivo): armas, ropa y piezas.
 const KIT_COLOR: f64 = 0.80
 const CLOTHES_COLOR: f64 = 0.70
+const TAILORED_COLOR: f64 = 0.94
 const BUILT_COLOR: f64 = 0.86
 /// Empapado: cuánto oscurece lo que chupa agua y cuánto baja su rugosidad.
 const WET_DARK: f64 = 0.30
 const WET_SHINE: f64 = 0.42
-/// El guante: cuánto relieve, y el tono (lineal) que multiplica a su textura.
+/// El guante: cuánto relieve.
 const GLOVE_RELIEF: f64 = 1.0
-const GLOVE_TINT: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
 
 const WORN_COLOR: str = r#"
 float wornGrain = 0.5;
@@ -66,6 +68,7 @@ pub fn weathered(look: amon.gfx.Material, wear: Wear) -> amon.gfx.Material {
     let color = match wear {
         .Kit => KIT_COLOR
         .Clothes => CLOTHES_COLOR
+        .Tailored => TAILORED_COLOR
         .Built => BUILT_COLOR
     }
     out.pieces.push(amon.gfx.after_piece("pars_fragment", worn_numbers(color)))
@@ -82,60 +85,46 @@ diffuseColor.rgb *= 1.0 - gloveWet * mix( 0.22, 0.40, gloveCloth );
 roughnessFactor = mix( roughnessFactor, roughnessFactor * mix( 0.52, 0.80, gloveCloth ), gloveWet );
 "#
 
-pub fn glove_look(look: amon.gfx.Material) -> amon.gfx.Material {
+/// `tone` = la piel de quien la lleva; blanco en las que están cubiertas.
+pub fn glove_look(look: amon.gfx.Material, tone: amon.gfx.Vec3) -> amon.gfx.Material {
     let out = look.clone()
-    out.color = GLOVE_TINT
+    out.color = tone
     out.normal_scale = [out.normal_scale[0] * GLOVE_RELIEF, out.normal_scale[1] * GLOVE_RELIEF]
     if out.map != 0 { out.pieces.push(amon.gfx.after_piece("roughnessmap_fragment", GLOVE_WET)) }
     out
 }
 
 /// Piel: la luz entra un poco y vuelve roja donde ya no pega de frente (orejas, nariz, borde de la sombra).
-/// Los ojos son lo único liso del archivo de la cabeza: brillan.
+/// Los ojos son lo único liso de la textura, y la ropa interior lo más áspero: a ninguno le entra.
 const SKIN_LIGHT: str = r#"
-float skinSoft = smoothstep( 0.30, 0.50, material.roughness );
+float skinSoft = smoothstep( 0.18, 0.34, material.roughness ) * ( 1.0 - smoothstep( 0.80, 0.90, material.roughness ) );
 float skinSide = dot( geometryNormal, keyLightDirection );
-vec3 skinWrap = saturate( ( skinSide + vec3( 0.42, 0.20, 0.13 ) ) / ( 1.0 + vec3( 0.42, 0.20, 0.13 ) ) ) - saturate( skinSide );
+vec3 skinWrap = saturate( ( skinSide + vec3( 0.27, 0.16, 0.12 ) ) / ( 1.0 + vec3( 0.27, 0.16, 0.12 ) ) ) - saturate( skinSide );
 reflectedLight.directDiffuse += max( skinWrap, vec3( 0.0 ) ) * skinSoft * keyLightColor * mix( 0.35, 1.0, cascadeShadow ) * BRDF_Lambert( material.diffuseContribution );
 "#
 const SKIN_WET: str = r#"
 roughnessFactor = mix( roughnessFactor, roughnessFactor * 0.62, weather.x * 0.8 );
 "#
-/// El color `emissive` no se usa como luz: es el tono de la campera, y va acá para que todas las ropas compartan programa.
-/// El azul de la textura dice qué se tiñe: 1 = campera, medio = pantalón. `diffuse` trae el del pantalón.
-const DYED: str = r#"
-#ifdef USE_MAP
-	float dyeMask = texture2D( ormMap, vMapUv ).b;
-	float dyeCoat = smoothstep( 0.68, 0.82, dyeMask );
-	float dyeLegs = smoothstep( 0.22, 0.36, dyeMask ) * ( 1.0 - dyeCoat );
-	diffuseColor.rgb = diffuseColor.rgb / max( diffuse, vec3( 0.05 ) ) * mix( mix( vec3( 1.0 ), diffuse, dyeLegs ), emissive, dyeCoat );
-#endif
-totalEmissiveRadiance = vec3( 0.0 );
-"#
-
 /// Telas, cuero y chapa de la ropa que se ponen los jugadores.
 pub fn cloth_look(look: amon.gfx.Material) -> amon.gfx.Material {
     let out = look.clone()
     if out.name != "plate" { out.metalness = 0.0 }
-    weathered(out, if out.name == "plate" { .Kit } else { .Clothes })
+    weathered(out, if out.name == "plate" { .Kit } else if out.name.ends_with("_cloth") { .Tailored } else { .Clothes })
 }
 
-/// El material de un cuerpo según su nombre en el archivo: cabeza, ropa teñida, lana o lo demás.
-pub fn person_look(look: amon.gfx.Material, coat: amon.gfx.Vec3, legs: amon.gfx.Vec3, wool: amon.gfx.Vec3) -> amon.gfx.Material {
-    if look.name == "head" {
-        let skin = look.clone()
-        skin.metalness = 0.0
-        skin.pieces.push(amon.gfx.after_piece("roughnessmap_fragment", SKIN_WET))
-        skin.pieces.push(amon.gfx.before_piece("lights_fragment_end", SKIN_LIGHT))
-        return skin
-    }
+/// El material de un cuerpo según su nombre en el archivo: uniforme, armadura o guantes de guardia, pelo, o piel (lo demás).
+pub fn person_look(look: amon.gfx.Material) -> amon.gfx.Material {
+    if look.name == "uniform" || look.name == "gear" || look.name == "gloves" { return weathered(look, .Tailored) }
     let out = look.clone()
-    if out.name == "body" || out.name == "leather" { out.metalness = 0.0 }
-    if out.name == "body" && out.orm_map != 0 {
-        out.color = legs
-        out.emissive = coat
-        out.pieces.push(amon.gfx.after_piece("color_fragment", DYED))
+    out.metalness = 0.0
+    if out.name.starts_with("hair") {
+        // Mechones recortados: el borde lo suaviza el recorte por cobertura.
+        out.roughness = 0.62
+        out.alpha_to_coverage = true
+        out.soft_normal = true
+        return out
     }
-    if out.name == "knit" { out.color = wool }
-    weathered(out, .Clothes)
+    out.pieces.push(amon.gfx.after_piece("roughnessmap_fragment", SKIN_WET))
+    out.pieces.push(amon.gfx.before_piece("lights_fragment_end", SKIN_LIGHT))
+    out
 }

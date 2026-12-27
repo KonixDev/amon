@@ -7,10 +7,12 @@ import { CREDITS, creditsMarkdown, matches } from '../src/credits.ts'
 import { GARMENTS } from '../src/clothes.ts'
 import { BLOOD_ICONS, ICON_SIZE, MAX_ICONS_BYTES, RENDERED_ICONS, SHEET_NAMES } from '../src/icons.ts'
 import { gltfIO } from '../src/glb.ts'
+import { GUARD_RANKS } from '../src/guards.ts'
 import { FOOD, isLook, looksOf } from '../src/items.ts'
 import { MAX_FILE_BYTES, MAX_TOTAL_BYTES, MODELS } from '../src/limits.ts'
 import { MANIFEST_PATH, type Manifest, buildManifest, imageSize, listAssets } from '../src/manifest.ts'
 import { ASSETS_DIR } from '../src/paths.ts'
+import { PEOPLE, SKIN_PARTS } from '../src/player.ts'
 import { TERRAIN, TERRAIN_SIZE } from '../src/terrain.ts'
 
 const manifest = (await Bun.file(MANIFEST_PATH).json()) as Manifest
@@ -30,8 +32,8 @@ describe('créditos', () => {
     expect(files.filter((path) => !CREDITS.some((credit) => matches(credit.pattern, path)))).toEqual([])
     for (const credit of CREDITS) {
       expect(credit.author).not.toBe('')
-      // Las tipografías son OFL, el cuerpo del jugador MIT y las dos pantallas del menú, propias: también se pueden usar.
-      expect(['CC0', 'SIL OFL', 'MIT', 'Propia del proyecto'].filter((known) => credit.license.includes(known))).not.toEqual([])
+      // Las tipografías son OFL y las dos pantallas del menú, propias: también se pueden usar.
+      expect(['CC0', 'SIL OFL', 'Propia del proyecto'].filter((known) => credit.license.includes(known))).not.toEqual([])
     }
   })
 
@@ -155,11 +157,33 @@ test('ropa: cada prenda con sus dos niveles, sobre el esqueleto del jugador', as
   const [clothes, player] = await Promise.all(['clothes', 'player'].map((name) => io.read(join(ASSETS_DIR, `models/player/${name}.glb`))))
   const bones = new Set(player?.getRoot().listNodes().map((node) => node.getName()))
   const nodes = clothes?.getRoot().listNodes().filter((node) => node.getMesh()) ?? []
-  expect(nodes.map((node) => node.getName()).sort()).toEqual(GARMENTS.flatMap((name) => [`${name}_0`, `${name}_1`]).sort())
+  expect(nodes.map((node) => node.getName()).sort()).toEqual(GARMENTS.flatMap((name) => {
+    // Los sombreros le van a cualquiera; lo demás, uno por cuerpo.
+    const cuts = name.endsWith('_hat') ? [name] : [`${name}_m`, `${name}_f`]
+    return cuts.flatMap((cut) => [`${cut}_0`, `${cut}_1`])
+  }).sort())
   for (const node of nodes) {
     const triangles = node.getMesh()?.listPrimitives().reduce((sum, p) => sum + (p.getIndices()?.getCount() ?? 0) / 3, 0) ?? 0
     expect(triangles).toBeLessThanOrEqual(node.getName().endsWith('_0') ? 7000 : 1000)
     expect(node.getSkin()?.listJoints().filter((joint) => !bones.has(joint.getName()))).toEqual([])
+    // Sin textura se vería blanca.
+    const bare = node.getMesh()?.listPrimitives().filter((p) => !p.getMaterial()?.getBaseColorTexture()).length
+    expect([node.getName(), bare]).toEqual([node.getName(), 0])
+  }
+})
+
+test('personas y guardias: mismo esqueleto, y la piel de cada uno en una sola textura', async () => {
+  const io = await gltfIO()
+  const read = async (path: string) => (await io.read(join(ASSETS_DIR, path))).getRoot()
+  const bones = (root: Awaited<ReturnType<typeof read>>) => root.listSkins()[0]?.listJoints().map((joint) => joint.getName())
+  const first = await read('models/player/player.glb')
+  for (const path of [...PEOPLE.map((name) => `models/player/${name}.glb`), ...Object.values(GUARD_RANKS)]) {
+    const root = await read(path)
+    expect([path, bones(root)]).toEqual([path, bones(first)])
+    const skin = root.listMaterials().filter((material) => (SKIN_PARTS as readonly string[]).includes(material.getName()) && !path.includes('guard'))
+    // Cada copia de más serían 12 MB de memoria de video.
+    if (!path.includes('guard')) expect([path, new Set(skin.map((material) => material.getBaseColorTexture())).size]).toEqual([path, 1])
+    expect([path, root.listMaterials().filter((material) => !material.getBaseColorTexture()).map((material) => material.getName())]).toEqual([path, []])
   }
 })
 

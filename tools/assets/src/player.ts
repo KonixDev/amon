@@ -1,33 +1,43 @@
 import { join } from 'node:path'
 import { rawDir, runBlender } from './blender.ts'
-import { prepareMaterials } from './gear.ts'
 import { packModel } from './glb.ts'
+import { makeHuman } from './makehuman.ts'
 import { ASSETS_DIR, ensureDir } from './paths.ts'
 import { animationLibrary } from './quaternius.ts'
-import { rocketbox } from './rocketbox.ts'
 
-/** Lo que se le suma al cuerpo: gorro, cuello y manta de lana; mochila y correas de lona. */
-const CLOTHES = {
-  knit: { source: 'knitted_fleece', saturation: 0.5, brightness: 0.95 },
-  canvas: { source: 'hessian_230', saturation: 0.55, brightness: 0.62 },
-} as const
+/** Las personas que pueden tocar, en el orden de `PEOPLE_MODELS` en `blood/entities/people.blood`. La primera trae los clips. */
+export const PEOPLE = ['player', 'person_1', 'person_2', 'person_3', 'person_4', 'person_5', 'person_6', 'person_7'] as const
+export type Person = (typeof PEOPLE)[number]
+/** Partes de la piel: lo que tapa la ropa no se dibuja. */
+export const SKIN_PARTS = ['head', 'torso', 'hands', 'legs', 'shins', 'feet'] as const
 
-let raw: Promise<string> | undefined
+const raw = new Map<Person, Promise<string>>()
 
-/** Arma el cuerpo crudo (una vez por corrida) y devuelve su carpeta: `player.glb`, `body.blend` y los mapas. */
-export function rawPlayer(): Promise<string> {
-  raw ??= (async () => {
-    const dir = ensureDir(rawDir('player'))
-    const [clips, person] = await Promise.all([animationLibrary(), rocketbox('Professions', 'Gardener_Male_01', 'm106'), prepareMaterials(CLOTHES, dir)])
-    await runBlender('player.py', [clips, dir, person])
+/** Arma una persona (una vez por corrida) y devuelve su carpeta: `player.glb`, `body.blend` y los mapas. */
+export function rawPerson(person: Person): Promise<string> {
+  const known = raw.get(person)
+  if (known) return known
+  const made = (async () => {
+    const dir = ensureDir(rawDir(person))
+    const [clips, source] = await Promise.all([animationLibrary(), makeHuman()])
+    await runBlender('people.py', [source, dir, person, clips])
     return dir
   })()
-  return raw
+  raw.set(person, made)
+  return made
 }
 
 export async function buildPlayer(): Promise<void> {
-  await packModel(join(await rawPlayer(), 'player.glb'), join(ASSETS_DIR, 'models/player/player.glb'), {
-    textureSize: { body: 2048, leather: 2048, head: 1024, knit: 512, canvas: 512 },
-    dyed: ['body', 'leather'],
-  })
+  await Promise.all(PEOPLE.map(async (person) => {
+    const skin = Object.fromEntries(SKIN_PARTS.filter((part) => part !== 'head').map((part) => [part, 'head']))
+    await packModel(join(await rawPerson(person), 'player.glb'), join(ASSETS_DIR, `models/player/${person}.glb`), {
+      sameAs: { ...skin, hair_low: 'hair' },
+      keepNames: true,
+      cutout: ['hair', 'hair_low'],
+      // Son ocho: cada una ocupa unos 20 MB en la placa. Entera (2048), 35.
+      textureSize: { head: 1536, hair: 768 },
+      maps: { normal: { size: 1024, quality: 84 }, orm: { size: 512, quality: 80 } },
+      steps: { position: 4096, uv: 4096, normal: 512 },
+    })
+  }))
 }

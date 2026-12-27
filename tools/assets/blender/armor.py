@@ -1,37 +1,81 @@
-"""Ropa de los guardias: chaleco, casco, cara cubierta y protecciones, hechas a medida sobre el cuerpo del jugador.
+"""La armadura del guardia pesado: casco cerrado con careta, placas de acero y protecciones, a medida sobre su uniforme.
 
-Argumentos: carpeta del cuerpo (`body.blend`, de `player.py`), carpeta de salida y rango. Todo lo del rango queda en
-una sola malla con un solo material, y con el mismo esqueleto que el jugador: el juego manda los huesos una vez."""
+    blender -b -P armor.py -- <uniforme> <salida> <persona> <telas>
+
+`uniforme` = carpeta de `outfits.py heavy` (sin cabeza); `persona`, la de `people.py` de donde sale la cabeza que va adentro del
+casco; `telas`, `canvas.color.*` y `knit.color.*`. La armadura queda en una malla con un solo material y se junta con el uniforme."""
 import math
 import os
+import shutil
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bmesh
 import bpy
 import numpy as np
-from mathutils import Vector, noise
+from mathutils import Matrix, Vector, noise
 from common import Builder, cli, decimate, duplicate, export, only, pixels, save_pixels, triangles
+from skeleton import hang
 
-BODY, OUT, RANK = cli()
-LOOKOUT, SOLDIER, HEAVY = (RANK == name for name in ("lookout", "soldier", "heavy"))
+UNIFORM, OUT, PERSON, CLOTHS = cli()
 SIDE = 1024
-LODS = (6400, 1900, 620)
+LODS = (5200, 1500, 420)
 # Tela y brillo de cada material: textura, tono (sRGB), metros por repeticion, rugosidad, metal, relieve, desgaste.
 CLOTH, PLATE, STEEL, RUBBER, LENS, KNIT, BAND, WEB = range(8)
 TONES = {
-    "lookout": {CLOTH: (0.47, 0.43, 0.33), PLATE: (0.32, 0.32, 0.27), KNIT: (0.29, 0.30, 0.25), WEB: (0.52, 0.47, 0.36)},
-    "soldier": {CLOTH: (0.17, 0.18, 0.18), PLATE: (0.23, 0.25, 0.25), KNIT: (0.13, 0.135, 0.14), WEB: (0.25, 0.26, 0.255)},
-    "heavy": {CLOTH: (0.135, 0.14, 0.145), PLATE: (0.345, 0.36, 0.37), KNIT: (0.10, 0.10, 0.105), WEB: (0.21, 0.215, 0.22)},
-}[RANK] | {STEEL: (0.42, 0.42, 0.42), RUBBER: (0.085, 0.085, 0.085), LENS: (0.05, 0.06, 0.07), BAND: (0.55, 0.145, 0.10)}
+    CLOTH: (0.135, 0.14, 0.145), PLATE: (0.300, 0.312, 0.322), KNIT: (0.10, 0.10, 0.105), WEB: (0.21, 0.215, 0.22),
+    STEEL: (0.42, 0.42, 0.42), RUBBER: (0.085, 0.085, 0.085), LENS: (0.05, 0.06, 0.07), BAND: (0.42, 0.10, 0.07),
+}
 FINISH = {
     CLOTH: ("cordura", 0.075, 0.90, 0.0, 0.5, 0.35), WEB: ("cordura", 0.06, 0.86, 0.0, 0.6, 0.30), BAND: ("cordura", 0.10, 0.88, 0.0, 0.5, 0.25),
     KNIT: ("wool", 0.12, 0.95, 0.0, 0.8, 0.0), PLATE: ("paint", 0.35, 0.58, 0.0, 0.15, 1.0), STEEL: ("paint", 0.25, 0.45, 0.9, 0.15, 0.6),
     RUBBER: ("paint", 0.20, 0.80, 0.0, 0.1, 0.3), LENS: ("paint", 0.40, 0.22, 1.0, 0.0, 0.0),
 }
 
-bpy.ops.wm.open_mainfile(filepath=os.path.join(BODY, "body.blend"))
-body = next(o for o in bpy.data.objects if o.type == "MESH")
+bpy.ops.wm.open_mainfile(filepath=os.path.join(UNIFORM, "body.blend"))
+uniform = [bpy.data.objects[f"LOD{i}"] for i in range(3)]
 rig = next(o for o in bpy.data.objects if o.type == "ARMATURE")
+rig.data.pose_position = "REST"
+rig.rotation_euler = (0, 0, 0)
+
+
+def skull():
+    """La cabeza de la persona, sin pelo, y a qué altura mira."""
+    with bpy.data.libraries.load(os.path.join(PERSON, "body.blend")) as (_, here):
+        here.objects = ["LOD0"]
+    obj = here.objects[0]
+    bpy.context.scene.collection.objects.link(obj)
+    names = [m.name.split(".")[0] for m in obj.data.materials]
+    layer = obj.data.uv_layers[0].data
+    eyes = [obj.data.vertices[v].co.z for p in obj.data.polygons if names[p.material_index] == "head" and min(layer[i].uv.x + layer[i].uv.y for i in p.loop_indices) > 1.69 for v in p.vertices]
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    bmesh.ops.delete(bm, geom=[f for f in bm.faces if names[f.material_index] != "head"], context="FACES")
+    bm.to_mesh(obj.data)
+    bm.free()
+    return obj, sum(eyes) / len(eyes)
+
+
+# Donde se apoya todo: el uniforme con la cabeza puesta.
+head_only, EYES = skull()
+body = duplicate(uniform[0], "measure")
+bpy.ops.object.select_all(action="DESELECT")
+for o in (head_only, body):
+    o.parent = None
+    o.modifiers.clear()
+    o.matrix_world = Matrix.Identity(4)
+    o.select_set(True)
+bpy.context.view_layer.objects.active = body
+bpy.ops.object.join()
+bpy.context.view_layer.update()
+print("OJOS", round(EYES, 3))
+
+
+def tall(z):
+    """La careta se dibujó para una persona con los ojos a 1,666 m: del cuello para arriba, a la medida de esta."""
+    return z if z < 1.50 else 1.50 + (z - 1.50) * (EYES - 1.50) / 0.166
+
+
 UP = Vector((0, 0, 1))
 
 
@@ -90,11 +134,11 @@ class Surface:
 
 
 FRONT, LEFT = Vector((0, -1, 0)), Vector((1, 0, 0))
-torso = Surface(lambda t: Vector((0, 0.022, t)), FRONT, LEFT, 0.90, 1.47, 0.235, blur=4)
-head = Surface(lambda t: Vector((0, -0.020 + 0.010 * (t - 1.62) / 0.1, t)), FRONT, LEFT, 1.455, 1.75, 0.155, blur=2, cells=(80, 60))
+torso = Surface(lambda t: Vector((0, 0.022, t)), FRONT, LEFT, 0.90, 1.47, 0.30, blur=4)
+head = Surface(lambda t: Vector((0, -0.020 + 0.010 * (t - tall(1.62)) / 0.1, t)), FRONT, LEFT, 1.455, tall(1.75), 0.155, blur=2, cells=(80, 60))
 # El cuello del pasamontanas va por adentro del de la campera.
-for j, z in enumerate(np.linspace(1.455, 1.75, 60)):
-    head.table[j] = np.minimum(head.table[j], 0.070 + max(0, z - 1.522) * 4)
+for j, z in enumerate(np.linspace(1.455, tall(1.75), 60)):
+    head.table[j] = np.minimum(head.table[j], 0.070 + max(0, z - tall(1.522)) * 4)
 limb = {}
 for s, e in ((1, "l"), (-1, "r")):
     limb[f"arm_{e}"] = Surface(lambda t, s=s: Vector((s * t, 0.064, 1.415)), UP, FRONT, 0.19, 0.72, 0.16, cells=(32, 24))
@@ -194,66 +238,17 @@ def block(part, frame, size, mat, bevel=0.008, corner=0.010, taper=1.0, shift=(0
     part.lid(ids[-1], mat)
 
 
-def pouch(surface, a, t, size, flap=0.42, magazine=False, hold=None, lift=0.0):
-    """Portacargador: bolsillo, tapa con hebilla y, si se ve, el cargador."""
-    frame = surface.frame(a, t)
-    part = Part(hold or "rigid", frame[0].z)
-    w, h, d = size
-    block(part, frame, size, CLOTH, puff=0.03, shift=(0, 0, lift))
-    if magazine:
-        block(part, frame, (w * 0.74, h * 0.62, d * 0.58), RUBBER, bevel=0.004, corner=0.006, shift=(0, h * 0.36, lift + d * 0.16))
-        block(part, frame, (w * 0.30, h * 0.62, 0.006), WEB, bevel=0.002, corner=0.003, shift=(0, h * 0.24, lift + d * 0.86))
-    else:
-        block(part, frame, (w * 1.05, h * flap, d + 0.007), CLOTH, bevel=0.006, corner=0.008, shift=(0, h * (0.5 - flap / 2) + 0.004, lift))
-        block(part, frame, (w * 0.26, h * flap * 0.75, 0.007), WEB, bevel=0.002, corner=0.003, shift=(0, h * (0.5 - flap * 0.85), lift + d + 0.004))
-    return part
-
-
-def strap(part, path, half, thick, mat, out=None):
-    part.tube(path, [lambda a: half * abs(math.cos(a)) + thick] * len(path), 8, mat)
-
-
-def shoulder_path(x_front, x_back, lift, low=1.40, back_low=1.40):
-    """Del pecho a la espalda por arriba del hombro, apoyado en la tela."""
-    path = []
-    for i in range(17):
-        k = i / 16
-        x = x_front + (x_back - x_front) * k
-        a = math.radians(200 * k - 10)
-        o = Vector((x, 0.045, low))
-        d = Vector((0, -math.cos(a), math.sin(a)))
-        hit, where, _, _ = body.ray_cast(o + d * 0.5, -d, distance=0.5)
-        if hit:
-            path.append(where + d * lift)
-    for _ in range(3):
-        path = [path[0]] + [(a + b * 2 + c) / 4 for a, b, c in zip(path, path[1:], path[2:])] + [path[-1]]
-    return path
-
-
-def tape(part, path, side, half, thick, mat):
-    """Cinta plana y ancha a lo largo de `side`: las correas de los hombros."""
-    rows = []
-    for i, p in enumerate(path):
-        way = (path[min(i + 1, len(path) - 1)] - path[max(i - 1, 0)]).normalized()
-        out = way.cross(side).normalized()
-        out = out if out.dot(p - Vector((p.x, 0.045, 1.38))) > 0 else -out
-        rows.append([p + side * (half * x) + out * (thick * y) for x, y in ((-1, -0.9), (-1, 0.55), (-0.8, 1), (0.8, 1), (1, 0.55), (1, -0.9))])
-    part.solid(rows, mat)
-
-
 # 3. Cabeza.
-EYES = 1.666
-
 
 def balaclava(top, slit):
     """Lana ajustada desde el cuello; `slit` = abertura de los ojos (abajo, arriba y medio ancho en radianes)."""
     part = Part("skin")
     around = 40
     low, high, half = slit
-    levels = [1.464, 1.484, 1.500, 1.515, 1.527, 1.535, 1.546, 1.562, 1.580, 1.600, 1.622, low]
+    levels = [*map(tall, (1.464, 1.484, 1.500, 1.515, 1.527, 1.535, 1.546, 1.562, 1.580, 1.600, 1.622)), low]
     if top > high:
         levels += [EYES, high] + [high + (top - high) * k / 3 for k in (1, 2, 3)]
-    thick = lambda t, a: 0.0055 + 0.006 * math.exp(-((t - 1.512) / 0.014) ** 2) * (1 + 0.5 * math.sin(3 * a + 1))
+    thick = lambda t, a: 0.0055 + 0.006 * math.exp(-((t - tall(1.512)) / 0.014) ** 2) * (1 + 0.5 * math.sin(3 * a + 1))
     point = lambda t, i, lift=0.0: head.at(2 * math.pi * i / around, t, thick(t, 2 * math.pi * i / around) + lift)
     ids = [[part.vert(point(t, i), (0, 0), UP) for i in range(around)] for t in levels]
     open_at = lambda i: min(i, around - i) * 2 * math.pi / around <= half + 1e-6
@@ -272,7 +267,7 @@ def balaclava(top, slit):
         part.tube(edge, [0.0045] * len(edge), 6, KNIT, cap=False)
 
 
-HEAD_MIDDLE = Vector((0, -0.018, 1.660))
+HEAD_MIDDLE = Vector((0, -0.018, tall(1.660)))
 
 
 class Dome:
@@ -319,253 +314,82 @@ def wave(points):
     return f
 
 
-def earcups(dome_x, z=1.652, y=0.004, size=(0.052, 0.074, 0.030)):
-    part = Part("Head")
-    for s in (-1, 1):
-        frame = (Vector((s * dome_x, y, z)), Vector((0, -s, 0)), UP, Vector((s, 0, 0)))
-        block(part, frame, size, RUBBER, bevel=0.010, corner=0.022, back=0.030, sides=4)
-        block(part, frame, (size[0] * 0.66, size[1] * 0.66, 0.006), PLATE, bevel=0.003, corner=0.014, shift=(0, 0, size[2]))
-    return part
+balaclava(tall(1.72), (tall(1.645), tall(1.690), math.radians(54)))
+helmet = Dome(0.127, 0.147, 0.144, 0.153)
+rim = wave([(0, 0.40), (50, 0.34), (75, -0.10), (100, -0.52), (180, -0.60)])
+part = Part("Head")
+shell(part, helmet, rim, PLATE)
+trim = [helmet.at(2 * math.pi * i / 40, rim(2 * math.pi * i / 40), 0.0) for i in range(42)]
+part.tube(trim, [0.0042] * 42, 6, RUBBER, cap=False)
+# Rieles, soporte de adelante y velcro.
+for s in (-1, 1):
+    for k in range(4):
+        block(part, helmet.frame(s * math.radians(78 + 11 * k), 0.36), (0.026, 0.020, 0.011), RUBBER, bevel=0.003, corner=0.004)
+block(part, helmet.frame(0, 0.66), (0.044, 0.046, 0.013), RUBBER, bevel=0.004, corner=0.006)
+# Careta blindada: placa que tapa toda la cara, con una ventana angosta de vidrio oscuro.
+mask = Part("Head")
+
+def face(a, z, lift=0.0):
+    """Curva por delante de la nariz; arriba y a los costados se pega al casco."""
+    fit = math.sqrt(1 - min(max((z - HEAD_MIDDLE.z) / helmet.z, 0), 0.95) ** 2)
+    x = min(0.126, helmet.x * fit + 0.006)
+    y = min(0.143 - 0.016 * min(max((tall(1.640) - z) / 0.09, 0), 1), helmet.fore * fit + 0.007)
+    return Vector((math.sin(a) * (x + lift), -0.018 - math.cos(a) * (y + lift), z))
+
+chin_line = wave([(0, tall(1.546)), (40, tall(1.552)), (85, tall(1.590))])
+rows = []
+for k, lift in ((0, -0.012), (0, 0.0), (0.04, 0.005), (0.25, 0.005), (0.45, 0.005), (0.62, 0.005), (0.80, 0.005), (0.96, 0.005), (1, 0.0), (1, -0.012)):
+    rows.append([face(a, chin_line(a) + (tall(1.738) - chin_line(a)) * k, lift - (0.016 if i in (0, 22) else 0)) for i, a in enumerate(np.radians([-88, *np.linspace(-88, 88, 21), 88]))])
+mask.solid(rows, PLATE)
+rows = []
+for y, lift in ((-1, 0.0), (-1, 0.010), (-0.8, 0.012), (0.8, 0.012), (1, 0.010), (1, 0.0)):
+    rows.append([face(a, EYES + 0.002 + y * 0.025 * (1 if 0 < i < 14 else 0.6), lift) for i, a in enumerate(np.radians(np.linspace(-56, 56, 15)))])
+mask.solid(rows, LENS)
+for y in (-0.031, 0.035):
+    mask.tube([face(a, EYES + y, 0.007) for a in np.radians(np.linspace(-62, 62, 15))], [0.006] * 15, 6, PLATE)
+for s in (-1, 1):
+    hinge = face(s * math.radians(86), tall(1.700), 0.0)
+    block(mask, (hinge, Vector((0, -s, 0)), UP, Vector((s, 0, 0))), (0.036, 0.036, 0.016), STEEL, bevel=0.004, corner=0.017, sides=4, back=0.02)
+# Respiraderos.
+for s in (-1, 1):
+    for k in range(3):
+        a = s * math.radians(20 + 9 * k)
+        p = face(a, tall(1.594), 0.003)
+        out = Vector((math.sin(a), -math.cos(a), 0))
+        block(mask, (p, out.cross(UP) * -1, UP, out), (0.007, 0.030, 0.005), RUBBER, bevel=0.002, corner=0.003)
 
 
-if LOOKOUT:
-    balaclava(0, (1.640, 1.640, 0))
-    # Gorra de visera blanda, con el vuelo de atras mas bajo.
-    cap = Dome(0.103, 0.121, 0.126, 0.135, Vector((0, -0.020, 1.665)))
-    cap.hem = wave([(0, 0.26), (60, 0.20), (110, -0.02), (180, -0.20)])
-    part = Part("Head")
-    around, crown = 40, 1.792
-    lines = []
-    # Vincha, costado casi derecho, y la copa chata que se hunde apenas.
-    for up, wide in [(0, -0.006), (0, 0.004), (0.004, 0.006), (0.026, 0.006), (0.029, 0.003)]:
-        lines.append([cap.at(2 * math.pi * i / around, cap.hem(2 * math.pi * i / around), wide) + UP * up for i in range(around)])
-    for k, shrink in ((0.35, 1.0), (0.7, 0.99), (0.93, 0.97), (1.0, 0.92), (0.99, 0.62), (0.97, 0.30)):
-        row = []
-        for i in range(around):
-            a = 2 * math.pi * i / around
-            low = cap.at(a, cap.hem(a), 0.003) + UP * 0.029
-            wide = Vector((math.sin(a) * 0.106, -0.018 - math.cos(a) * (0.120 if math.cos(a) > 0 else 0.124), 0))
-            p = Vector(((low.x if k < 0.5 else wide.x) * shrink, (low.y + 0.018 if k < 0.5 else wide.y + 0.018) * shrink - 0.018, low.z + (crown + 0.008 * math.cos(a) - low.z) * k))
-            row.append(p + (p - HEAD_MIDDLE).normalized() * 0.005 * noise.noise(p * 34))
-        lines.append(row)
-    part.lid(part.solid(lines, CLOTH, closed=True)[-1], CLOTH)
-    rows = []
-    for k, (reach, low) in enumerate(((0, 0), (0.35, 0.002), (0.7, 0.007), (1.0, 0.015), (1.0, 0.019), (0.7, 0.012), (0.35, 0.007), (0, 0.005))):
-        row = []
-        for i in range(15):
-            a = math.radians(-68 + 136 * i / 14)
-            p = cap.at(a, cap.hem(a) + 0.03, 0.002)
-            out = Vector((math.sin(a) * 0.45, -math.cos(a) ** 0.6, 0))
-            row.append(p + out * (0.066 * reach * math.cos(a * 1.25) ** 0.5) - UP * (low + 0.014 * reach * (math.sin(a) ** 2)))
-        rows.append(row)
-    part.solid(rows, CLOTH)
-    earcups(0.100)
-    arc = Part("Head")
-    path = [Vector((math.sin(a) * 0.117, 0.006, 1.672 + math.cos(a) * 0.134)) for a in np.radians(np.linspace(-92, 92, 19))]
-    arc.tube(path, [0.0055] * len(path), 6, RUBBER)
-    # Microfono del auricular.
-    path = [Vector((0.112, -0.012, 1.636)), Vector((0.108, -0.055, 1.612)), Vector((0.082, -0.105, 1.597)), Vector((0.045, -0.136, 1.594))]
-    arc.tube(path, [0.003] * 4, 6, RUBBER)
-    arc.tube([path[-1] + Vector((0.012, 0.004, 0)), path[-1] - Vector((0.012, 0.004, 0))], [0.007] * 2, 8, RUBBER)
-
-if SOLDIER or HEAVY:
-    balaclava(1.72, (1.645, 1.690, math.radians(54)))
-    grow = 0.010 if HEAVY else 0.0
-    helmet = Dome(0.117 + grow, 0.137 + grow, 0.134 + grow, 0.143 + grow)
-    rim = wave([(0, 0.40), (45, 0.36), (75, 0.12), (100, -0.24), (180, -0.36)]) if SOLDIER else wave([(0, 0.40), (50, 0.34), (75, -0.10), (100, -0.52), (180, -0.60)])
-    part = Part("Head")
-    shell(part, helmet, rim, PLATE)
-    trim = [helmet.at(2 * math.pi * i / 40, rim(2 * math.pi * i / 40), 0.0) for i in range(42)]
-    part.tube(trim, [0.0042] * 42, 6, RUBBER, cap=False)
-    # Rieles, soporte de adelante y velcro.
-    for s in (-1, 1):
-        for k in range(4):
-            block(part, helmet.frame(s * math.radians(78 + 11 * k), 0.36), (0.026, 0.020, 0.011), RUBBER, bevel=0.003, corner=0.004)
-    block(part, helmet.frame(0, 0.66), (0.044, 0.046, 0.013), RUBBER, bevel=0.004, corner=0.006)
-    if SOLDIER:
-        # Antiparras subidas al casco, con su elastico.
-        for width, height, deep, mat in ((0.158, 0.064, 0.028, RUBBER), (0.140, 0.048, 0.033, LENS)):
-            rows = []
-            for y, d in ((-1.0, -0.006), (-1.0, deep * 0.7), (-0.86, deep), (0, deep + 0.004), (0.86, deep), (1.0, deep * 0.7), (1.0, -0.006)):
-                rows.append([helmet.at(x * width / 0.27, 0.60 + y * height / 0.29 * (0.86 + 0.14 * math.cos(x * 3)), d * (1 if 0 < i < 10 else 0.2)) for i, x in enumerate(np.linspace(-1, 1, 11))])
-            part.solid(rows, mat)
-        belt = [helmet.at(a, 0.60 - 0.42 * (1 - math.cos(a)) / 2, 0.003) for a in np.linspace(0.5, 2 * math.pi - 0.5, 28)]
-        strap(part, belt, 0.0, 0.004, WEB)
-        for row in (-0.009, 0.009):
-            strap(part, [p + UP * row for p in belt], 0.0, 0.004, WEB)
-        earcups(0.104, 1.640, 0.006, (0.048, 0.066, 0.024))
-        # Barbijo: baja pegado a la cara y pasa por debajo del menton.
-        chin = Part("Head")
-        half = [(82, 1.665), (76, 1.640), (69, 1.615), (60, 1.590), (47, 1.570), (32, 1.558), (16, 1.553)]
-        path = [head.at(math.radians(-a), z, 0.0095) for a, z in half] + [head.at(0, 1.552, 0.0095)] + [head.at(math.radians(a), z, 0.0095) for a, z in reversed(half)]
-        strap(chin, path, 0.005, 0.0022, WEB)
-    else:
-        # Careta blindada: placa que tapa toda la cara, con una ventana angosta de vidrio oscuro.
-        mask = Part("Head")
-
-        def face(a, z, lift=0.0):
-            """Curva por delante de la nariz; arriba y a los costados se pega al casco."""
-            fit = math.sqrt(1 - min(max((z - HEAD_MIDDLE.z) / helmet.z, 0), 0.95) ** 2)
-            x = min(0.126, helmet.x * fit + 0.006)
-            y = min(0.143 - 0.016 * min(max((1.640 - z) / 0.09, 0), 1), helmet.fore * fit + 0.007)
-            return Vector((math.sin(a) * (x + lift), -0.018 - math.cos(a) * (y + lift), z))
-
-        chin_line = wave([(0, 1.546), (40, 1.552), (85, 1.590)])
-        rows = []
-        for k, lift in ((0, -0.012), (0, 0.0), (0.04, 0.005), (0.25, 0.005), (0.45, 0.005), (0.62, 0.005), (0.80, 0.005), (0.96, 0.005), (1, 0.0), (1, -0.012)):
-            rows.append([face(a, chin_line(a) + (1.738 - chin_line(a)) * k, lift - (0.016 if i in (0, 22) else 0)) for i, a in enumerate(np.radians([-88, *np.linspace(-88, 88, 21), 88]))])
-        mask.solid(rows, PLATE)
-        rows = []
-        for y, lift in ((-1, 0.0), (-1, 0.010), (-0.8, 0.012), (0.8, 0.012), (1, 0.010), (1, 0.0)):
-            rows.append([face(a, EYES + 0.002 + y * 0.025 * (1 if 0 < i < 14 else 0.6), lift) for i, a in enumerate(np.radians(np.linspace(-56, 56, 15)))])
-        mask.solid(rows, LENS)
-        for y in (-0.031, 0.035):
-            mask.tube([face(a, EYES + y, 0.007) for a in np.radians(np.linspace(-62, 62, 15))], [0.006] * 15, 6, PLATE)
-        for s in (-1, 1):
-            hinge = face(s * math.radians(86), 1.700, 0.0)
-            block(mask, (hinge, Vector((0, -s, 0)), UP, Vector((s, 0, 0))), (0.036, 0.036, 0.016), STEEL, bevel=0.004, corner=0.017, sides=4, back=0.02)
-        # Respiraderos.
-        for s in (-1, 1):
-            for k in range(3):
-                a = s * math.radians(20 + 9 * k)
-                p = face(a, 1.594, 0.003)
-                out = Vector((math.sin(a), -math.cos(a), 0))
-                block(mask, (p, out.cross(UP) * -1, UP, out), (0.007, 0.030, 0.005), RUBBER, bevel=0.002, corner=0.003)
-
-
-# 4. Torso.
-def belt(z, half=0.022):
-    part = Part("spine")
-    band(part, torso, z - half, z + half, 0.009, WEB, around=40)
-    block(part, torso.frame(0, z), (0.052, 0.050, 0.014), RUBBER, bevel=0.004, corner=0.006, shift=(0, 0, 0.006))
-
-
-belt(0.985)
-if LOOKOUT:
-    # Pechera liviana: tres portacargadores chatos, correas en H y los prismaticos colgados.
-    rig_part = Part("spine")
-    sheet(rig_part, torso, 1.135, 1.245, lambda k: (math.radians(-66), math.radians(66)), 0.012, CLOTH, nu=14, nv=3)
-    band(rig_part, torso, 1.165, 1.200, 0.006, WEB, around=40)
-    for a in (-44, -15, 15, 44):
-        pouch(torso, math.radians(a), 1.178, (0.064, 0.100, 0.026), lift=0.010)
-    straps = Part("skin")
-    for s in (-1, 1):
-        path = [torso.at(s * math.radians(38), t, 0.007) for t in (1.235, 1.27, 1.31, 1.35)] + shoulder_path(s * 0.108, s * 0.092, 0.011)[1:-1] + [torso.at(math.pi - s * math.radians(26 - k * 8), t, 0.007) for k, t in enumerate((1.36, 1.30, 1.24, 1.19))]
-        tape(straps, path, LEFT, 0.019, 0.004, WEB)
-    glass = Part("rigid", 1.315)
-    p, right, up, out = torso.frame(0, 1.315)
-    for s in (-1, 1):
-        o = p + right * (s * 0.032) + out * 0.036
-        glass.tube([o + up * z for z in (0.052, 0.034, 0.030, -0.020, -0.026, -0.058)], [0.017, 0.018, 0.021, 0.021, 0.026, 0.026], 12, RUBBER)
-        glass.tube([o - up * 0.0585, o - up * 0.060], [0.021, 0.021], 12, LENS)
-        glass.tube([o + up * 0.0525, o + up * 0.054], [0.012, 0.012], 10, LENS)
-    block(glass, (p + out * 0.030, right, up, out), (0.046, 0.034, 0.016), RUBBER)
-    cord = Part("skin")
-    for s in (-1, 1):
-        path = [p + right * (s * 0.036) + out * 0.030 + up * 0.040] + [torso.at(s * math.radians(a), t, 0.008) for a, t in ((20, 1.385), (30, 1.415), (42, 1.440))] + [Vector((s * 0.062, -0.030, 1.492))]
-        cord.tube(path, [0.0035] * len(path), 6, WEB)
-    pouch(torso, math.radians(112), 1.035, (0.105, 0.125, 0.050))
-    pouch(torso, math.radians(-118), 1.030, (0.085, 0.110, 0.045))
-else:
-    deep = 0.040 if HEAVY else 0.026
-    top = 1.432
-    front_side = lambda k: 62 - 20 * max(0, (k - 0.55) / 0.45) ** 1.3 if SOLDIER else 68 - 18 * max(0, (k - 0.6) / 0.4) ** 1.3
-    plates = Part("spine")
-    for turn in (0, math.pi):
-        half = lambda k, turn=turn: math.radians(front_side(k)) * (1 if turn == 0 else 1.02)
-        sheet(plates, torso, 1.075 if SOLDIER else 1.030, top, lambda k, h=half, c=turn: (c - h(k), c + h(k)), deep, CLOTH, nu=12, nv=10, soft=0.020)
-    # Faja que cierra los costados.
-    sides = Part("spine")
-    for s in (-1, 1):
-        c = s * math.pi / 2
-        sheet(sides, torso, 1.085, 1.235 if SOLDIER else 1.265, lambda k: (c - math.radians(44), c + math.radians(44)), 0.014 if SOLDIER else 0.026, CLOTH, nu=8, nv=4)
-    straps = Part("skin")
-    wide = 0.036 if HEAVY else 0.029
-    for s in (-1, 1):
-        path = shoulder_path(s * 0.105, s * 0.100, 0.012 if SOLDIER else 0.018)
-        tape(straps, path, LEFT, wide, 0.011 if SOLDIER else 0.016, CLOTH)
-    if SOLDIER:
-        # Cinchas a lo ancho, cargadores, bolsillo del pecho y radio.
-        webbing = Part("spine")
-        for z in (1.125, 1.165, 1.205, 1.335):
-            for turn in (0, math.pi):
-                sheet(webbing, torso, z - 0.010, z + 0.010, lambda k, c=turn: (c - math.radians(56), c + math.radians(56)), deep + 0.003, WEB, nu=12, nv=1, soft=0.003, sink=-deep)
-        for a in (-33, 0, 33):
-            pouch(torso, math.radians(a), 1.150, (0.078, 0.125, 0.034), magazine=True, lift=deep - 0.004)
-        pouch(torso, math.radians(-16), 1.300, (0.110, 0.080, 0.018), lift=deep - 0.004)
-        block(Part("rigid", 1.31), torso.frame(math.radians(27), 1.305), (0.062, 0.040, 0.004), BAND, bevel=0.001, corner=0.003, shift=(0, 0.02, deep))
-        pouch(torso, math.radians(90), 1.130, (0.085, 0.120, 0.036), lift=0.012)
-        pouch(torso, math.radians(-92), 1.130, (0.080, 0.110, 0.040), lift=0.012)
-        radio = Part("rigid", 1.33)
-        frame = torso.frame(math.radians(180 - 34), 1.330)
-        block(radio, frame, (0.062, 0.135, 0.034), CLOTH, shift=(0, 0, deep))
-        block(radio, frame, (0.052, 0.050, 0.026), RUBBER, bevel=0.004, corner=0.006, shift=(0, 0.080, deep + 0.004))
-        base = frame[0] + frame[3] * (deep + 0.018) + UP * 0.10 + frame[1] * 0.014
-        radio.tube([base, base + UP * 0.03, base + Vector((0.002, 0.004, 0.13)), base + Vector((0.006, 0.014, 0.23))], [0.006, 0.0035, 0.003, 0.002], 6, RUBBER)
-        back = Part("spine")
-        sheet(back, torso, 1.110, 1.300, lambda k: (math.pi - math.radians(30), math.pi + math.radians(30)), lambda u, k: deep + 0.040 * (math.sin(math.pi * min(max(u, 0.04), 0.96)) ** 0.35), CLOTH, nu=8, nv=6, soft=0.018)
-    else:
-        # Placas de acero atornilladas sobre la tela, cuello alto y mochila de municion.
-        steel = Part("spine")
-        rounded = lambda k: 50 - 16 * max(0, (k - 0.62) / 0.38) ** 1.4
-        for turn in (0, math.pi):
-            sheet(steel, torso, 1.185, 1.405, lambda k, c=turn: (c - math.radians(rounded(k)), c + math.radians(rounded(k))), deep + 0.018, PLATE, nu=12, nv=8, soft=0.012, sink=-deep + 0.01)
-        sheet(steel, torso, 1.045, 1.170, lambda k: (-math.radians(50), math.radians(50)), deep + 0.013, PLATE, nu=12, nv=4, soft=0.010, sink=-deep + 0.01)
-        for a, z in ((-38, 1.215), (38, 1.215), (-26, 1.378), (26, 1.378), (-42, 1.062), (42, 1.062), (-42, 1.152), (42, 1.152)):
-            block(Part("rigid", z), torso.frame(math.radians(a), z), (0.017, 0.017, 0.005), STEEL, bevel=0.0015, corner=0.0084, shift=(0, 0, deep + 0.016), sides=3)
-        for a in (-24, 24):
-            pouch(torso, math.radians(a), 1.105, (0.098, 0.115, 0.046), lift=deep + 0.008)
-        for a in (90, -90):
-            pouch(torso, math.radians(a), 1.150, (0.110, 0.135, 0.050), lift=0.022)
-        block(Part("rigid", 1.34), torso.frame(math.radians(20), 1.335), (0.070, 0.034, 0.004), BAND, bevel=0.001, corner=0.003, shift=(0, 0, deep + 0.018))
-        pack = Part("rigid", 1.24)
-        frame = torso.frame(math.pi, 1.235)
-        block(pack, frame, (0.240, 0.250, 0.105), CLOTH, bevel=0.022, corner=0.030, shift=(0, 0, deep + 0.012), sides=4)
-        block(pack, frame, (0.252, 0.070, 0.112), CLOTH, bevel=0.016, corner=0.022, shift=(0, 0.098, deep + 0.012), sides=4)
-        for x in (-0.070, 0.070):
-            block(pack, frame, (0.026, 0.180, 0.122), WEB, bevel=0.004, corner=0.005, shift=(x, 0.020, deep + 0.004))
-        collar = Part("bone", "spine_03")
-        rows = []
-        for z, lift in ((1.440, 0.030), (1.470, 0.040), (1.505, 0.044), (1.535, 0.046), (1.541, 0.040), (1.535, 0.032), (1.480, 0.024)):
-            row = []
-            for i in range(29):
-                a = math.radians(38 + 284 * i / 28)
-                r = 0.078 + lift
-                row.append(Vector((math.sin(a) * r * 1.12, 0.004 - math.cos(a) * r, z - 0.030 * max(0, -math.cos(a - math.pi)) * (1 if z > 1.5 else 0.3))))
-            rows.append(row)
-        collar.solid(rows, CLOTH)
+# 4. Torso: placas de acero atornilladas sobre el chaleco y cuello alto.
+steel = Part("spine")
+rounded = lambda k: 50 - 16 * max(0, (k - 0.62) / 0.38) ** 1.4
+for turn in (0, math.pi):
+    sheet(steel, torso, 1.205, 1.405, lambda k, c=turn: (c - math.radians(rounded(k)), c + math.radians(rounded(k))), 0.016, PLATE, nu=12, nv=8, soft=0.012)
+for a, z in ((-38, 1.232), (38, 1.232), (-26, 1.378), (26, 1.378)):
+    block(Part("rigid", z), torso.frame(math.radians(a), z), (0.017, 0.017, 0.005), STEEL, bevel=0.0015, corner=0.0084, shift=(0, 0, 0.015), sides=3)
+collar = Part("bone", "spine_03")
+rows = []
+for z, out in ((1.440, 0.030), (1.470, 0.040), (1.505, 0.044), (1.535, 0.046), (1.541, 0.040), (1.535, 0.032), (1.480, 0.024)):
+    row = []
+    for i in range(29):
+        a = math.radians(38 + 284 * i / 28)
+        r = 0.078 + out
+        row.append(Vector((math.sin(a) * r * 1.12, 0.004 - math.cos(a) * r, tall(z) - 0.030 * max(0, -math.cos(a - math.pi)) * (1 if z > 1.5 else 0.3))))
+    rows.append(row)
+collar.solid(rows, CLOTH)
 
 # 5. Brazos y piernas.
 for e, s in (("l", 1), ("r", -1)):
     arm, leg = limb[f"arm_{e}"], limb[f"leg_{e}"]
     band(Part("skin"), arm, 0.312, 0.392, 0.005, BAND, around=20)
-    if HEAVY:
-        part = Part("bone", f"upperarm_{e}")
-        for t0, t1, lift, half in ((0.200, 0.305, 0.030, 92), (0.285, 0.375, 0.022, 84)):
-            sheet(part, arm, t0, t1, lambda k, h=half: (-math.radians(h), math.radians(h)), lambda u, k, l=lift: l + 0.008 * math.sin(math.pi * u), PLATE, nu=10, nv=3, soft=0.010)
-        part = Part("bone", f"lowerarm_{e}")
-        sheet(part, arm, 0.520, 0.690, lambda k: (-math.radians(82 - 14 * k), math.radians(82 - 14 * k)), 0.014, PLATE, nu=8, nv=4, soft=0.010)
-        part = Part("bone", f"thigh_{e}")
-        sheet(part, leg, 0.640, 0.840, lambda k: (-math.radians(30), math.radians(100)), 0.018, PLATE, nu=10, nv=5, soft=0.012)
-        for t in (0.665, 0.735):
-            band(part, leg, t - 0.013, t + 0.013, 0.006, WEB, around=24)
-        part = Part("bone", f"calf_{e}")
-        sheet(part, leg, 0.200, 0.425, lambda k: (-math.radians(40 + 6 * k), math.radians(66 + 12 * k)), 0.015, PLATE, nu=8, nv=5, soft=0.012)
-        for t in (0.245, 0.375):
-            band(part, leg, t - 0.012, t + 0.012, 0.006, WEB, around=24)
-    if SOLDIER or HEAVY:
-        # Rodillera y correa siguen a la tela: con la rodilla doblada, un solo hueso las deja en el aire.
-        part = Part("skin")
-        sheet(part, leg, 0.450, 0.572, lambda k: (-math.radians(40), math.radians(62)), lambda u, k: 0.012 + 0.012 * math.sin(math.pi * min(max(u, 0), 1)) * math.sin(math.pi * min(max(k, 0), 1)), PLATE, nu=8, nv=5, soft=0.016)
-        band(part, leg, 0.462, 0.480, 0.005, WEB, around=24)
-if SOLDIER or LOOKOUT:
-    leg = limb["leg_r"]
-    part = Part("bone", "thigh_r")
-    frame = leg.frame(math.radians(88), 0.745)
-    block(part, frame, (0.070, 0.165, 0.034), CLOTH, taper=0.94)
-    block(part, frame, (0.032, 0.075, 0.026), RUBBER, bevel=0.006, corner=0.008, shift=(-0.012, 0.100, 0.004))
-    for t in (0.680, 0.740):
-        band(part, leg, t - 0.012, t + 0.012, 0.005, WEB, around=24)
+    part = Part("bone", f"upperarm_{e}")
+    for t0, t1, lift, half in ((0.200, 0.305, 0.030, 92), (0.285, 0.375, 0.022, 84)):
+        sheet(part, arm, t0, t1, lambda k, h=half: (-math.radians(h), math.radians(h)), lambda u, k, l=lift: l + 0.008 * math.sin(math.pi * u), PLATE, nu=10, nv=3, soft=0.010)
+    part = Part("bone", f"lowerarm_{e}")
+    sheet(part, arm, 0.520, 0.690, lambda k: (-math.radians(82 - 14 * k), math.radians(82 - 14 * k)), 0.014, PLATE, nu=8, nv=4, soft=0.010)
+    part = Part("bone", f"thigh_{e}")
+    sheet(part, leg, 0.640, 0.840, lambda k: (-math.radians(30), math.radians(80)), 0.008, PLATE, nu=10, nv=5, soft=0.012)
+    part = Part("bone", f"calf_{e}")
+    sheet(part, leg, 0.200, 0.425, lambda k: (-math.radians(40 + 6 * k), math.radians(66 + 12 * k)), 0.015, PLATE, nu=8, nv=5, soft=0.012)
 
 
 # 6. Todo a una malla con los huesos del cuerpo.
@@ -628,12 +452,12 @@ bpy.ops.uv.select_all(action="SELECT")
 bpy.ops.uv.average_islands_scale()
 bpy.ops.uv.pack_islands(margin=3 / SIDE, rotate=True)
 bpy.ops.object.mode_set(mode="OBJECT")
-print("TRIS antes", RANK, triangles(gear))
+print("TRIS antes", triangles(gear))
 
 
 # 7. Una sola textura horneada: tela o pintura, sombra de los rincones, bordes gastados y mugre.
 def source(name):
-    stem = os.path.join(BODY, f"{name}.color")
+    stem = os.path.join(CLOTHS, f"{name}.color")
     img = bpy.data.images.load(next(p for p in (stem + ".png", stem + ".jpg") if os.path.exists(p)), check_existing=True)
     img.colorspace_settings.name = "Non-Color"
     return img
@@ -737,6 +561,8 @@ scene = bpy.context.scene
 scene.render.engine = "CYCLES"
 scene.cycles.device = "CPU"
 scene.cycles.samples = 16
+# El uniforme se guardó horneando de una malla a otra.
+scene.render.bake.use_selected_to_active = False
 scene.render.bake.margin = 8
 only(gear)
 for kind in ("color", "orm", "normal"):
@@ -759,15 +585,23 @@ gear.data.materials.append(one)
 gear.data.polygons.foreach_set("material_index", [0] * len(gear.data.polygons))
 levels = [decimate(gear, LODS[0])]
 levels += [decimate(duplicate(gear, f"LOD{i}"), LODS[i]) for i in (1, 2)]
-for obj in levels:
-    obj.parent = rig
-    obj.modifiers.new("Armature", "ARMATURE").object = rig
-bpy.ops.wm.save_as_mainfile(filepath=os.path.join(OUT, "guard.blend"), copy=True)
 bpy.data.objects.remove(body)
-for action in list(bpy.data.actions):
-    bpy.data.actions.remove(action)
-rig.data.pose_position = "POSE"
-rig.rotation_mode = "XYZ"
-rig.rotation_euler = (0, 0, math.pi)
-print("TRIS guardia", RANK, [triangles(o) for o in levels])
+done = []
+for i, (cloth, armor) in enumerate(zip(uniform, levels)):
+    cloth.parent = None
+    cloth.modifiers.clear()
+    cloth.matrix_world = Matrix.Identity(4)
+    bpy.ops.object.select_all(action="DESELECT")
+    armor.select_set(True)
+    cloth.select_set(True)
+    bpy.context.view_layer.objects.active = cloth
+    bpy.ops.object.join()
+    cloth.name = cloth.data.name = f"LOD{i}"
+    done.append(cloth)
+hang(rig, done)
+rig.rotation_mode, rig.rotation_euler = "XYZ", (0, 0, math.pi)
+print("TRIS heavy", [triangles(o) for o in done])
+for file in os.listdir(UNIFORM):
+    if file.endswith(".png"):
+        shutil.copy(os.path.join(UNIFORM, file), OUT)
 export(os.path.join(OUT, "guard.glb"), colors=False, animations=False)

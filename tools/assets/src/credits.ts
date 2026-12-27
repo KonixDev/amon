@@ -1,7 +1,9 @@
 import { CLOTHES, GARMENTS } from './clothes.ts'
 import { BLOOD_ICONS, RENDERED_ICONS, iconModel, SHEET_A_NAMES, SHEET_B_NAMES } from './icons.ts'
 import { itemSources } from './items.ts'
+import { GUARD_RANKS } from './guards.ts'
 import { MODELS } from './limits.ts'
+import { PEOPLE, type Person } from './player.ts'
 import { SITE_TEXTURES } from './site-textures.ts'
 import { RAIL_STATION_MODEL, RAIL_STATION_SOURCES } from './rail-station.ts'
 import { TERRAIN } from './terrain.ts'
@@ -138,6 +140,26 @@ const AUTHORS: Readonly<Record<string, string>> = {
 }
 
 const VOICE_CARDS = 'https://huggingface.co/rhasspy/piper-voices/blob/main/es/es_ES'
+const MPFB = 'https://github.com/makehumancommunity/mpfb2/releases/tag/v2.0.18'
+const MAKEHUMAN_PACKS = 'https://static.makehumancommunity.org/assets/assetpacks.html'
+/** Paquetes de cada persona, además de los del sistema. La piel del relieve va en todas. */
+const RELIEF = 'skins02: mindfront_skin_male_african_middleage'
+const PERSON_SOURCES: Readonly<Record<Person, readonly string[]>> = {
+  player: [RELIEF, 'skins02: jartur69_middleage_slavic_male_with_genitals_and_beard'],
+  person_1: [RELIEF],
+  person_2: [RELIEF],
+  person_3: [RELIEF, 'skins02: mindfront_aksel_skin'],
+  person_4: [RELIEF],
+  person_5: [RELIEF, 'skin old_caucasian_male'],
+  person_6: [RELIEF, 'skins01: onlytheghosts_middle_aged_eurasian_female'],
+  person_7: [RELIEF, 'skins02: toigo_light_skin_male_ginger'],
+}
+const PERSON_AUTHORS: Readonly<Record<Person, string>> = {
+  player: 'jartur69', person_1: 'Mindfront', person_2: 'MakeHuman Community', person_3: 'Mindfront', person_4: 'MakeHuman Community',
+  person_5: 'MakeHuman Community', person_6: 'OnlyTheGhosts', person_7: 'MargaretToigo',
+}
+const grabbed = (slug: string): string => `https://grab3d.com/models/characters/${slug}/`
+const MESHY = 'Original hecho con IA (Meshy) y corregido en Blender por su autor'
 const QUATERNIUS = 'https://quaternius.com/packs/universalanimationlibrary.html'
 
 function scanned(pattern: string, ids: readonly string[], changes: string): Credit {
@@ -155,6 +177,15 @@ const REDUCED = 'Reducido a tres niveles, detalle horneado en el mapa de normale
 const CODED = 'Geometría hecha por código en este repo (tools/assets/blender); texturas del origen reducidas y recoloreadas'
 const RECOLORED = 'Reducida, recoloreada, oclusión/rugosidad/metal en un mapa, WebP'
 
+const GARMENT_CLOTHS = [...new Set(Object.values(CLOTHES).map((look) => look.source))]
+/** De dónde salió una prenda: recortada de un modelo ajeno, o hecha por código con telas de Poly Haven. */
+function garmentOrigin(name: (typeof GARMENTS)[number]): Omit<Credit, 'pattern' | 'changes'> {
+  if (name === 'coat' || name === 'pants' || name === 'boots') {
+    return { origin: grabbed(name === 'coat' ? 'female-pilot' : 'female-soldier'), author: 'Grab3D (Alexander Popov)', license: CC0 }
+  }
+  const { origin, author, license } = scanned('', GARMENT_CLOTHS, '')
+  return { origin, author, license }
+}
 const DRAWN = 'Dibujado con el modelo del juego en tools/assets/src/icons-page.ts, 128 px, WebP'
 
 /** Los íconos que se dibujan con un modelo propio llevan los créditos de ese modelo. */
@@ -226,13 +257,13 @@ export const CREDITS: readonly Credit[] = [
     pattern: 'models/sites/radar_base.glb', origin: ph('sparse_grass', 'rock_moss_set_01'), author: 'AMON; Amal Kumar, Kless Gyzen', license: CC0,
     changes: 'Geometría hecha por código (tools/assets/blender/sites/radar_base.py); piedras, pasto y suelo de los escaneos, reducidos; lo demás usa las texturas de `models/sites/textures`. WebP y Meshopt',
   },
-  {
-    pattern: 'models/player/player.glb',
-    origin: `https://github.com/microsoft/Microsoft-Rocketbox (Gardener_Male_01) · ${QUATERNIUS} · ${ph('knitted_fleece', 'hessian_230')}`,
-    author: 'Microsoft Rocketbox, Copyright (c) 2020 Microsoft (cuerpo y sus texturas); Quaternius (esqueleto y clips); colormass, Rico Cilliers (telas)',
-    license: 'MIT (cuerpo) · CC0 1.0 (lo demás)',
-    changes: 'Cuerpo llevado al esqueleto de los clips, ropa recoloreada con desgaste y barro; gorro, cuello, mochila y manta hechos por código; 10 clips elegidos y renombrados; tres niveles, WebP y Meshopt',
-  },
+  ...PEOPLE.map((name): Credit => ({
+    pattern: `models/player/${name}.glb`,
+    origin: `${MPFB} · ${MAKEHUMAN_PACKS} (makehuman_system_assets, ${PERSON_SOURCES[name].join(', ')})${name === 'player' ? ` · ${QUATERNIUS}` : ''}`,
+    author: `MakeHuman Community (cuerpo, pelo, ojos); ${PERSON_AUTHORS[name]} (piel); Mindfront (relieve)${name === 'player' ? '; Quaternius (esqueleto y movimientos)' : ''}`,
+    license: CC0,
+    changes: `Cara y cuerpo armados con las deformaciones de MakeHuman y llevados al esqueleto de los movimientos; ropa interior, mugre y poros pintados por código, pelo teñido${name === 'person_5' || name === 'person_7' ? ' y barba propia' : ''} (tools/assets/blender/people.py)${name === 'player' ? '; 10 movimientos elegidos, con los hombros más bajos' : ''}; tres niveles, WebP y Meshopt`,
+  })),
   ...ANIMAL_SOURCES.map(([name, page, changes]): Credit => ({
     pattern: `models/animals/${name}.glb`,
     origin: page.split(' ').map((slug) => `https://grab3d.com/models/animals/${slug}/`).join(' · '),
@@ -240,27 +271,25 @@ export const CREDITS: readonly Credit[] = [
     license: CC0,
     changes: `Original hecho con IA (Meshy) y corregido en Blender por su autor. Acá: ${changes}reducido a tres niveles con color y relieve horneados, a escala real, largo del pelo pintado y ${name.endsWith('wolf') ? 13 : 11} clips (paso y carrera del original, los demás por código); WebP y Meshopt`,
   })),
-  scanned('models/player/clothes.glb', [...new Set(Object.values(CLOTHES).map((look) => look.source))], 'Prendas hechas por código sobre el cuerpo del jugador (tools/assets/blender/clothes.py); telas y chapa recoloreadas; dos niveles, WebP y Meshopt'),
   {
-    pattern: 'models/player/guard_*.glb',
-    origin: `https://github.com/microsoft/Microsoft-Rocketbox (Gardener_Male_01, medidas del cuerpo) · ${QUATERNIUS} · ${ph('knitted_fleece', 'hessian_230')}`,
-    author: 'AMON (diseño y geometría); Microsoft Rocketbox, Copyright (c) 2020 Microsoft (cuerpo sobre el que se midió); Quaternius (esqueleto); colormass, Rico Cilliers (telas)',
-    license: 'MIT (cuerpo) · CC0 1.0 (lo demás)',
-    changes: 'Uniforme de guardia propio, un archivo por rango, hecho por código (tools/assets/blender/guards.py): chaleco, casco, cara cubierta y protecciones; una textura horneada; tres niveles, WebP y Meshopt',
+    pattern: 'models/player/clothes.glb',
+    origin: `${grabbed('female-pilot')} (campera) · ${grabbed('female-soldier')} (pantalón y borceguíes) · ${ph(...GARMENT_CLOTHS)}`,
+    author: 'Grab3D (Alexander Popov); AMON (sombreros y chaleco); Rob Tuytel, colormass, Rico Cilliers, Amal Kumar (telas y chapa)', license: CC0,
+    changes: `${MESHY}. Acá: prendas recortadas, teñidas, con textura horneada y a medida de los dos cuerpos (tools/assets/blender/outfits.py); sombreros y chaleco hechos por código (clothes.py); dos niveles, WebP y Meshopt`,
   },
+  ...([['lookout', 'female-pilot', ''], ['soldier', 'soldier', ''], ['heavy', 'soldier', '; casco, careta y placas propias, hechas por código (armor.py)']] as const).map(([rank, source, extra]): Credit => ({
+    pattern: GUARD_RANKS[rank],
+    origin: `${grabbed(source)} · ${MPFB} y ${MAKEHUMAN_PACKS} (manos: ${PERSON_SOURCES[rank === 'lookout' ? 'person_2' : 'player'].join(', ')})${rank === 'heavy' ? ` · ${ph('knitted_fleece', 'hessian_230')}` : ''}`,
+    author: `Grab3D (Alexander Popov); MakeHuman Community, Mindfront${rank === 'lookout' ? '' : ' y jartur69'} (manos)${rank === 'heavy' ? '; colormass, Rico Cilliers (telas)' : ''}`,
+    license: CC0,
+    changes: `${MESHY}. Acá: reducido con color y relieve horneados, llevado al esqueleto del juego, manos articuladas, colores apagados, barro y brazalete (tools/assets/blender/outfits.py)${extra}; tres niveles, WebP y Meshopt`,
+  })),
   {
     pattern: 'audio/guards.mp3',
     origin: `Piper 1.9.2 (https://github.com/OHF-Voice/piper1-gpl) con las voces es_ES-davefx-medium (${VOICE_CARDS}/davefx/medium/MODEL_CARD) y es_ES-carlfm-medium (${VOICE_CARDS}/carlfm/medium/MODEL_CARD)`,
     author: 'AMON (textos y proceso); voces entrenadas por Rhasspy / Open Home Foundation con https://github.com/OHF-Voice/voice-datasets (davefx, CC0) y https://github.com/carlfm01/my-speech-datasets (LibriVox, dominio público), sobre el modelo rdh (https://github.com/r-dh/dutch-vl-tts, CC0, entrenado desde cero)',
     license: 'CC0 1.0',
     changes: '50 frases propias sintetizadas, con pronunciación rioplatense, filtradas como radio o tela, con chasquido de radio; MP3 mono (tools/assets/voices/guards.py)',
-  },
-  {
-    pattern: 'models/player/rocketbox-MIT.txt',
-    origin: 'https://github.com/microsoft/Microsoft-Rocketbox/blob/master/LICENSE.md',
-    author: 'Microsoft Rocketbox, Copyright (c) 2020 Microsoft',
-    license: 'MIT',
-    changes: 'Texto de la licencia',
   },
   ...['models/player/hands.glb', 'models/player/hands_*.glb'].map((pattern): Credit => ({
     pattern,
@@ -289,8 +318,8 @@ export const CREDITS: readonly Credit[] = [
   scanned('icons/sulfur.webp', ['namaqualand_boulder_02'], DRAWN),
   scanned('icons/cloth.webp', ['hessian_230'], `${DRAWN}. Tela doblada hecha por código con la textura de la bolsa`),
   scanned('icons/pistol.webp', ['service_pistol'], DRAWN),
-  ...GARMENTS.map((name) => scanned(`models/weapons/${name}.glb`, [...new Set(Object.values(CLOTHES).map((look) => look.source))], 'La prenda de `models/player/clothes.glb` en miniatura, para llevarla en la mano; WebP y Meshopt')),
-  ...GARMENTS.map((name) => scanned(`icons/${name}.webp`, [...new Set(Object.values(CLOTHES).map((look) => look.source))], DRAWN)),
+  ...GARMENTS.map((name): Credit => ({ ...garmentOrigin(name), pattern: `models/weapons/${name}.glb`, changes: 'La prenda de `models/player/clothes.glb` en miniatura, para llevarla en la mano; WebP y Meshopt' })),
+  ...GARMENTS.map((name): Credit => ({ ...garmentOrigin(name), pattern: `icons/${name}.webp`, changes: DRAWN })),
   { pattern: 'icons/berries.webp', origin: OWN, author: 'AMON', license: CC0, changes: DRAWN },
   ...RENDERED_ICONS.filter((name) => !OLD_ICONS.includes(name) && name !== 'berries' && !(GARMENTS as readonly string[]).includes(name)).map((name) => scanned(`icons/${name}.webp`, itemSources(iconModel(name)), DRAWN)),
   ...BLOOD_ICONS.map((name): Credit => ({

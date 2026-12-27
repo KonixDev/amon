@@ -1,0 +1,157 @@
+/// Las personas que pueden tocar (`tools/assets/blender/people.py`): cuerpos en ropa interior, con los huesos del jugador, y qué
+/// parte de cada uno tapa la ropa. Cuál es cada jugador sale de su número, que la partida le guarda: siempre el mismo, y para todos igual.
+/// Los guardias son de cuerpo entero y se dibujan igual (`guards.blood`).
+namespace amon.entities
+
+pub const PEOPLE: u64 = 8
+/// La primera es la de `player.glb`, que además trae los movimientos de todos.
+pub const PEOPLE_MODELS: [str; 8] = [
+    "models/player/player.glb", "models/player/person_1.glb", "models/player/person_2.glb", "models/player/person_3.glb",
+    "models/player/person_4.glb", "models/player/person_5.glb", "models/player/person_6.glb", "models/player/person_7.glb",
+]
+/// La ropa viene cortada para los dos cuerpos.
+const WOMEN: [bool; 8] = [false, false, true, false, true, false, true, false]
+/// Por cuánto se multiplica la piel de la mano en primera persona para que sea la suya.
+const HAND_TONES: [amon.gfx.Vec3; 8] = [
+    amon.gfx.Vec3 { x: 1.0, y: 1.0, z: 1.0 }, amon.gfx.Vec3 { x: 0.34, y: 0.26, z: 0.22 }, amon.gfx.Vec3 { x: 1.08, y: 1.0, z: 0.98 }, amon.gfx.Vec3 { x: 0.98, y: 0.92, z: 0.82 },
+    amon.gfx.Vec3 { x: 0.26, y: 0.19, z: 0.17 }, amon.gfx.Vec3 { x: 0.98, y: 0.88, z: 0.78 }, amon.gfx.Vec3 { x: 1.0, y: 0.93, z: 0.86 }, amon.gfx.Vec3 { x: 1.05, y: 0.90, z: 0.84 },
+]
+
+/// Al azar pero fijo: quienes entran uno atrás del otro no tienen números parecidos por casualidad.
+@overflow(wrap)
+pub fn person_of(id: u32) -> u8 {
+    let h = (id ^ (id >> 16)) * 0x45d9f3b
+    h = (h ^ (h >> 16)) * 0x45d9f3b
+    ((h ^ (h >> 16)) % PEOPLE.to_u32()).to_u8()
+}
+pub fn is_woman(person: u8) -> bool { person.to_u64() < PEOPLE && WOMEN[person.to_u64()] }
+pub fn hand_tone(person: u8) -> amon.gfx.Vec3 { HAND_TONES[if person.to_u64() < PEOPLE { person.to_u64() } else { 0 }] }
+
+priv fn wears(worn: [u8; 4], item: u8) -> bool { worn[0] == item || worn[1] == item || worn[2] == item || worn[3] == item }
+
+/// ¿La ropa tapa esa parte (`material`)? Lo tapado no se dibuja: así la piel nunca atraviesa la tela.
+pub fn covered(material: str, worn: [u8; 4]) -> bool {
+    let pants = wears(worn, amon.protocol.ItemId.PANTS)
+    let boots = wears(worn, amon.protocol.ItemId.BOOTS)
+    match material {
+        "torso" => wears(worn, amon.protocol.ItemId.COAT)
+        "legs" => pants
+        "feet" => boots
+        // Entre la botamanga y la caña: se ve si falta cualquiera de las dos.
+        "shins" => pants && boots
+        // Lo que cuelga por debajo del gorro (`hair_low`) sigue a la vista.
+        "hair" => wears(worn, amon.protocol.ItemId.WOOL_HAT) || wears(worn, amon.protocol.ItemId.STRAW_HAT)
+        _ => false
+    }
+}
+
+/// Qué cuerpo dibujar y de quién es la ropa que le va.
+@derive(Copy)
+pub struct Shape { pub body: u64, pub woman: bool }
+
+/// Un cuerpo entero listo para dibujar, de persona o de guardia. Usa el esqueleto del jugador, que se manda una sola vez.
+pub struct Body {
+    entry: Option<u64> = .None
+    /// Ya se sabe si llegó.
+    pub tried: bool = false
+    parts: Vec<BodyPart> = []
+    levels: Vec<u64> = []
+    /// Nombre de cada material: dice qué parte es.
+    names: Vec<str> = []
+}
+@derive(Copy)
+priv struct BodyPart { mesh: u32, material: u32, name: u64 }
+
+pub fn Body.ready(b: Body) -> bool { b.parts.len() > 0 }
+
+/// ¿Los huesos de `gear` son los del cuerpo, en el mismo orden y en el mismo lugar? Si no, no se puede compartir el esqueleto.
+pub fn same_bones(body: amon.gfx.Model, gear: amon.gfx.Model) -> bool {
+    if body.skins.len() == 0 || gear.skins.len() != 1 || body.skins[0].joints.len() != gear.skins[0].joints.len() { return false }
+    for i in 0..body.skins[0].joints.len() {
+        if body.nodes[body.skins[0].joints[i]].name != gear.nodes[gear.skins[0].joints[i]].name { return false }
+        for k in 0..16 { if !((body.skins[0].inverse[i].m[k] - gear.skins[0].inverse[i].m[k]).abs() < 0.001) { return false } }
+    }
+    true
+}
+
+/// Las partes de cada nivel de detalle y dónde empieza cada uno, con el final al final.
+pub fn level_parts(m: amon.gfx.Model, mut parts: Vec<amon.gfx.Part>, mut levels: Vec<u64>) {
+    for lod in 0u64..3 {
+        let start = parts.len()
+        for node in 0..m.nodes.len() {
+            let .Some(mesh) = m.nodes[node].mesh else { continue }
+            let name = m.nodes[node].name.clone()
+            // Un cuerpo sin niveles es uno solo, de cerca y de lejos.
+            if name != "LOD$lod" && (lod > 0 || name.starts_with("LOD")) { continue }
+            for primitive in 0..m.meshes[mesh].primitives.len() { parts.push(amon.gfx.Part { node, mesh, primitive }) }
+        }
+        if parts.len() > start { levels.push(start) }
+    }
+    levels.push(parts.len())
+}
+
+/// Pone lo que llegó, si sirve para este esqueleto.
+pub fn Body.make(mut b: Body, mut r: amon.gfx.Renderer, bones: amon.gfx.Model, one: amon.gfx.Loaded) needs { amon.web.Gl } {
+    if one.meshes.len() == 0 || !same_bones(bones, one.model) { return }
+    let looks: Vec<u32> = []
+    for m in one.materials {
+        looks.push(r.material(person_look(m)))
+        b.names.push(m.name.clone())
+    }
+    if looks.len() == 0 {
+        looks.push(r.material(standard_look("cuerpo", 0x7d6a5c, 0.9, 0.0)))
+        b.names.push("")
+    }
+    let parts: Vec<amon.gfx.Part> = []
+    level_parts(one.model, mut parts, mut b.levels)
+    for p in parts {
+        let k = one.model.meshes[p.mesh].primitives[p.primitive].material ?? 0
+        let name = if k < looks.len() { k } else { 0 }
+        b.parts.push(BodyPart { mesh: one.meshes[p.mesh][p.primitive], material: looks[name], name })
+    }
+}
+
+/// Lo que se ve del cuerpo con esa ropa puesta. `bones` ya mandados.
+pub fn Body.draw(b: Body, mut r: amon.gfx.Renderer, wanted: u64, worn: [u8; 4], matrix: amon.gfx.Mat4, bones: i32, seen: bool) needs { amon.web.Gl } {
+    if b.parts.len() == 0 || bones < 0 { return }
+    let last = b.levels.len() - 2
+    let level = if wanted < last { wanted } else { last }
+    for k in b.levels[level]..b.levels[level + 1] {
+        let part = b.parts[k]
+        if covered(b.names[part.name], worn) { continue }
+        r.push(amon.gfx.Draw { mesh: part.mesh, material: part.material, matrix, bones, visible: seen, cast: amon.gfx.CAST_ALL, lamps: true, cull: false })
+    }
+}
+
+/// Pide un cuerpo la primera vez y lo arma cuando llega.
+pub fn Entities.fetch(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, k: u64, path: str) needs { amon.web.Gl } {
+    if e.bodies[k].tried { return }
+    let i = e.library.want(mut a, path, amon.gfx.ModelOptions { keep: true, texture_size: e.body_textures })
+    let arrival = e.library.arrival(mut a, i)
+    if arrival == .Loading { return }
+    e.bodies[k].tried = true
+    if arrival == .Here {
+        let file = e.library.take(i)
+        e.bodies[k].make(mut r, e.rig.loaded.model, file)
+    }
+}
+
+/// Qué cuerpo le toca, en `Entities.bodies`: primero las personas y después los guardias, por rango.
+pub fn body_index(person: u8, rank: u8) -> u64 { if rank == 0 { person.to_u64() % PEOPLE } else { PEOPLE + rank.to_u64() - 1 } }
+
+/// El cuerpo de un jugador, pedido si hace falta. Mientras baja, o si no llegó, el de `player.glb`: nadie es invisible.
+pub fn Entities.shape_of(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, p: u64) -> Shape needs { amon.web.Gl } {
+    let person = e.players[p].person
+    let rank = e.players[p].rank
+    if e.rig.parts == 0 { return Shape { body: 0, woman: false } }
+    let k = body_index(person, rank)
+    // Donde hay un guardia hay más: se piden los tres.
+    if rank != 0 { for i in 0..GUARD_MODELS.len() { e.fetch(mut r, mut a, PEOPLE + i, GUARD_MODELS[i]) } } else { e.fetch(mut r, mut a, k, PEOPLE_MODELS[k]) }
+    if e.bodies[k].ready() { Shape { body: k, woman: rank == 0 && is_woman(person) } } else { Shape { body: 0, woman: false } }
+}
+
+/// Cambia la persona que le tocó por su número: para la escena de prueba. Una que no existe no cambia nada.
+pub fn Entities.set_person(mut e: Entities, id: u32, person: u8) {
+    if person.to_u64() >= PEOPLE { return }
+    if player_at(e, id) is .Some(i) { e.players[i].person = person }
+}

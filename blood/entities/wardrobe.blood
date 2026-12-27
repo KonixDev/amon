@@ -1,10 +1,10 @@
 /// La ropa que se ponen los demás (`assets/models/player/clothes.glb`, de `tools/assets/blender/clothes.py`). Va sobre el cuerpo
-/// con sus mismos huesos: al llegar el archivo se le cambia la numeración por la del jugador, y desde ahí lo mueve la misma
+/// (`people.blood` esconde lo que tapa) con sus mismos huesos: al llegar el archivo se le cambia la numeración por la del jugador, y desde ahí lo mueve la misma
 /// animación. Se pide la primera vez que alguien se viste.
 namespace amon.entities
 
 const CLOTHES_FILE: str = "models/player/clothes.glb"
-/// Cada prenda es un nodo por nivel: `coat_0` de cerca, `coat_1` de lejos.
+/// Cada prenda es un nodo por nivel, y si sigue al cuerpo, uno para cada uno: `coat_m_0` y `coat_f_0` de cerca, `wool_hat_1` de lejos.
 priv const NEAR_CUT: f64 = 14.0
 
 pub fn garment_name(item: u8) -> str {
@@ -20,7 +20,7 @@ pub fn garment_name(item: u8) -> str {
 }
 
 @derive(Copy)
-priv struct Cloth { item: u8, level: u64, mesh: u32, material: u32, skin: u64 }
+priv struct Cloth { item: u8, woman: bool, level: u64, mesh: u32, material: u32, skin: u64 }
 
 pub struct Wardrobe {
     file: Option<u32> = .None
@@ -43,14 +43,22 @@ priv fn anyone_dressed(players: Vec<Player>) -> bool {
     false
 }
 
-priv fn wears(worn: [u8; 4], item: u8) -> bool { worn[0] == item || worn[1] == item || worn[2] == item || worn[3] == item }
+/// El de su cuerpo o, si la prenda es una sola para todos, ese.
+pub fn garment_node(m: amon.gfx.Model, name: str, woman: bool, level: u64) -> Option<u64> {
+    let cut = if woman { "f" } else { "m" }
+    if m.node("${name}_${cut}_$level") is .Some(node) { return .Some(node) }
+    m.node("${name}_$level")
+}
+
+/// ¿Ya hay ropa para dibujar?
+pub fn Wardrobe.hung(w: Wardrobe) -> bool { !w.cloths.is_empty() }
 
 /// Pide el archivo cuando hace falta y lo arma cuando llega.
-pub fn Wardrobe.step(mut w: Wardrobe, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, mut rig: Rig, players: Vec<Player>) needs { amon.web.Gl } {
-    if w.done || rig.parts.len() == 0 { return }
+pub fn Wardrobe.step(mut w: Wardrobe, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, mut rig: Rig, players: Vec<Player>, texture_size: u32) needs { amon.web.Gl } {
+    if w.done || rig.parts == 0 { return }
     let file = w.file ?? {
         if !anyone_dressed(players) { return }
-        let asked = a.model(CLOTHES_FILE, amon.gfx.ModelOptions { keep: true })
+        let asked = a.model(CLOTHES_FILE, amon.gfx.ModelOptions { keep: true, texture_size })
         w.file = .Some(asked)
         asked
     }
@@ -71,27 +79,29 @@ pub fn Wardrobe.step(mut w: Wardrobe, mut r: amon.gfx.Renderer, mut a: amon.gfx.
         let name = garment_name(item)
         if name == "" { continue }
         for level in 0u64..2 {
-            let .Some(node) = loaded.model.node("${name}_$level") else { continue }
-            let .Some(mesh) = loaded.model.nodes[node].mesh else { continue }
-            let .Some(own) = loaded.model.nodes[node].skin else { continue }
-            let .Some(skin) = skins[own] else { continue }
-            for k in 0..loaded.model.meshes[mesh].primitives.len() {
-                let material = loaded.model.meshes[mesh].primitives[k].material ?? 0
-                if material >= materials.len() { continue }
-                w.cloths.push(Cloth { item, level, mesh: loaded.meshes[mesh][k], material: materials[material], skin })
+            for woman in [false, true] {
+                let .Some(node) = garment_node(loaded.model, name, woman, level) else { continue }
+                let .Some(mesh) = loaded.model.nodes[node].mesh else { continue }
+                let .Some(own) = loaded.model.nodes[node].skin else { continue }
+                let .Some(skin) = skins[own] else { continue }
+                for k in 0..loaded.model.meshes[mesh].primitives.len() {
+                    let material = loaded.model.meshes[mesh].primitives[k].material ?? 0
+                    if material >= materials.len() { continue }
+                    w.cloths.push(Cloth { item, woman, level, mesh: loaded.meshes[mesh][k], material: materials[material], skin })
+                }
             }
         }
     }
 }
 
-/// Lo que lleva puesto. Los huesos se mandan una vez por esqueleto.
-pub fn Wardrobe.draw(w: Wardrobe, mut r: amon.gfx.Renderer, rig: Rig, p: Player, place: amon.gfx.Mat4, far: f64, seen: bool) needs { amon.web.Gl } {
+/// Lo que lleva puesto, en el corte del cuerpo que se dibujó. Los huesos se mandan una vez por esqueleto.
+pub fn Wardrobe.draw(w: Wardrobe, mut r: amon.gfx.Renderer, rig: Rig, p: Player, woman: bool, place: amon.gfx.Mat4, far: f64, seen: bool) needs { amon.web.Gl } {
     if w.cloths.is_empty() || p.worn == [0u8; 4] { return }
     let level: u64 = if far < NEAR_CUT { 0 } else { 1 }
     let bones: i32 = -1
     let posed: u64 = 0
     for c in w.cloths {
-        if c.level != level || !wears(p.worn, c.item) { continue }
+        if c.level != level || c.woman != woman || !wears(p.worn, c.item) { continue }
         if bones < 0 || posed != c.skin {
             bones = r.bones(p.figure, rig.loaded.model, c.skin)
             posed = c.skin

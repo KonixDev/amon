@@ -1,6 +1,6 @@
 import { existsSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { type Accessor, type Document, NodeIO, type Primitive } from '@gltf-transform/core'
+import { type Accessor, type Document, NodeIO, type Primitive, type Texture } from '@gltf-transform/core'
 import { ALL_EXTENSIONS, EXTMeshoptCompression, EXTTextureWebP } from '@gltf-transform/extensions'
 import { dedup, getBounds, prune, quantize, reorder, resample, weld } from '@gltf-transform/functions'
 import { MeshoptDecoder, MeshoptEncoder } from 'meshoptimizer'
@@ -36,6 +36,8 @@ export interface PackOptions {
   blended?: readonly string[]
   /** `LOD1` y `LOD2` con escala 0, como las piezas: quien dibuja la escena entera ve solo `LOD0`. */
   hideFar?: boolean
+  /** Materiales que usan los mapas de otro: partes de una misma piel, que el juego muestra o esconde por separado. */
+  sameAs?: Readonly<Record<string, string>>
   /** Los materiales sin textura que solo cambian de nombre siguen separados: el juego los viste por ese nombre. */
   keepNames?: boolean
   /** Materiales que usan el azul del ORM para otra cosa (qué se tiñe): su metal es cero. */
@@ -69,21 +71,24 @@ export async function coverPatches(source: string | Uint8Array, patches: readonl
 /** Blender exporta solo geometría y nombres de material; los mapas se enganchan acá por nombre. */
 async function attachTextures(doc: Document, dir: string, options: PackOptions): Promise<void> {
   doc.createExtension(EXTTextureWebP).setRequired(true)
+  const made = new Map<string, Texture>()
   for (const material of doc.getRoot().listMaterials()) {
-    const name = material.getName()
+    const name = options.sameAs?.[material.getName()] ?? material.getName()
     const size = options.textureSize?.[name] ?? 1024
     const blended = options.blended?.includes(name) ?? false
     const cutout = blended || (options.cutout?.includes(name) ?? false)
     for (const kind of MAP_KINDS) {
       const path = findMap(dir, name, kind)
       if (!path) continue
+      const ready = made.get(path)
       const patches = kind === 'color' ? options.patches?.[name] : undefined
       const own = options.maps?.[kind]
       const image = sharp(patches ? await coverPatches(path, patches) : path).resize(own?.size ?? size, own?.size ?? size, { fit: 'inside', withoutEnlargement: true })
-      const data = await (kind === 'color' && cutout ? image : image.removeAlpha())
+      const texture = ready ?? doc.createTexture(`${name}_${kind}`).setMimeType('image/webp')
+      made.set(path, texture)
+      if (!ready) texture.setImage(new Uint8Array(await (kind === 'color' && cutout ? image : image.removeAlpha())
         .webp({ quality: own?.quality ?? (kind === 'normal' ? 88 : 82), alphaQuality: 90, effort: 5, smartSubsample: true })
-        .toBuffer()
-      const texture = doc.createTexture(`${name}_${kind}`).setMimeType('image/webp').setImage(new Uint8Array(data))
+        .toBuffer()))
       if (kind === 'color') material.setBaseColorTexture(texture).setBaseColorFactor([1, 1, 1, 1])
       if (kind === 'normal') material.setNormalTexture(texture)
       if (kind === 'orm') {

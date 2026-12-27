@@ -147,6 +147,7 @@ Las reglas están en `game/survival.blood` (puras, con todos los números para a
 - **Lluvia:** `amon.game.rain_at` es la de `amon.nature.weather_at`; una prueba del cliente las compara.
 - **Heridas:** si se muere desangrado, la muerte es de quien la abrió. Eso no se guarda: al volver de otra sesión la herida sigue, sin autor.
 - **Agua:** se toma la que está por encima de 0 (ríos); en 0 es mar. `water_in_reach` corre igual en los dos lados.
+- **Personas:** no viajan por la red: `person_of(número de jugador)`, sobre `PEOPLE` = 8, da lo mismo en todos los clientes, y el número se guarda en la partida. Cambiar la cuenta o el orden de `PEOPLE_MODELS` le cambia la cara a todo el mundo: se agrega al final sabiendo eso.
 - **Ropa:** cuatro lugares (`WearPlace`) fuera de las 30 casillas. `guard` baja el daño de su `HitZone`. Al morir va a la bolsa.
 - **Fogata:** cocina una unidad de cada pila (`cooked`) cada 8 s, junto con una madera que se quema.
 - **Cantimplora:** los tragos van en `extra`, como las balas de un arma.

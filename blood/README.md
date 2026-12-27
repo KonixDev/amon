@@ -107,6 +107,14 @@ AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/cuerpo.ts /tmp/amon-cuerpo
 
 Tarda unos tres minutos: abre una partida de antes de la supervivencia, toma agua, llena la cantimplora, se viste, pasa frío y reinicia el servidor. La ropa y lo que va en la mano se miran con `bun blood/entities/demo/correr.ts <carpeta> --armas 60,65`.
 
+## Las personas
+
+Ocho cuerpos en ropa interior. Cuál le toca a cada uno sale de su número de jugador, que la partida guarda (`person_of`, en `entities/people.blood`): siempre el mismo, sin mensaje de red. La ropa va encima y `covered` dice qué parte del cuerpo tapa cada prenda; una prenda nueva se agrega ahí y en `wardrobe.blood`. Los guardias son cuerpos enteros por el mismo camino. Se baja cada uno la primera vez que aparece.
+
+```sh
+bun blood/entities/demo/correr.ts /tmp/amon-personas --guardias --vistas personas,personas-vestidas,vigia,soldado,pesado
+```
+
 ## Los golpes
 
 ```sh

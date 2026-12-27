@@ -49,8 +49,10 @@ test "ropa: cada prenda tiene sus dos niveles y sus huesos son los del jugador" 
             assert (name != "") == amon.game.garment_of(d.id).is_some()
             if name == "" { continue }
             for level in 0u64..2 {
-                let node = clothes.node("${name}_$level") ?? { assert false; 0 }
-                assert clothes.nodes[node].mesh.is_some() && clothes.nodes[node].skin.is_some()
+                for woman in [false, true] {
+                    let node = garment_node(clothes, name, woman, level) ?? { assert false; 0 }
+                    assert clothes.nodes[node].mesh.is_some() && clothes.nodes[node].skin.is_some()
+                }
             }
         }
         for k in 0..clothes.skins.len() {
@@ -748,7 +750,7 @@ test "los materiales gastados y el guante compilan: sus trozos existen" {
         assert s.fragment.contains("wornWet") && s.fragment.contains("#define WORN_METAL")
     }
     // El guante se dibuja con su propio campo de visión.
-    let s = amon.gfx.material_source(glove_look(amon.gfx.Material { name: "x", map: 1, orm_map: 1 }), 0, false)?
+    let s = amon.gfx.material_source(glove_look(amon.gfx.Material { name: "x", map: 1, orm_map: 1 }, ONE), 0, false)?
     assert s.fragment.contains("gloveCloth") && s.vertex.contains("mvPosition.xy * drawExtra.w")
 }
 
@@ -858,8 +860,8 @@ test "en la mano cada tarjeta es de su color, aunque el material se llame igual"
 
 priv const RANKS: [u8; 3] = [amon.protocol.GuardRank.LOOKOUT, amon.protocol.GuardRank.SOLDIER, amon.protocol.GuardRank.HEAVY]
 
-test "guardia: cada rango tiene su ropa, distinta a la de cualquier jugador, y un rango que no existe no cambia nada" {
-    for id in 0u32..9 { assert outfit_of(id, 0) < LOOKS }
+test "guardia: cada rango tiene su cuerpo, distinto al de cualquier jugador, y un rango que no existe no cambia nada" {
+    for person in 0u8..9 { assert body_index(person, 0) < PEOPLE }
     let e = Entities.new(1)
     let v = PlayerView { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, flags: 1, item: amon.protocol.ItemId.SMG }
     e.set_player(9, v)
@@ -868,34 +870,119 @@ test "guardia: cada rango tiene su ropa, distinta a la de cualquier jugador, y u
     assert e.players[0].rank == 0
     for k in 0..3 {
         e.set_guard(9, RANKS[k])
-        assert e.players[0].rank == RANKS[k] && outfit_of(9, RANKS[k]) == LOOKS + k
-        // Sin mochila siempre; el gorro solo mientras no llegó su ropa.
-        assert guard_hides("canvas", RANKS[k], false) && !guard_hides("knit", RANKS[k], false) && guard_hides("knit", RANKS[k], true)
-        assert !guard_hides("body", RANKS[k], true) && guard_hides("head", RANKS[k], true) == (RANKS[k] == amon.protocol.GuardRank.HEAVY)
+        assert e.players[0].rank == RANKS[k] && body_index(5, RANKS[k]) == PEOPLE + k
     }
+    assert e.bodies.len() == PEOPLE + 3
     e.set_guard(9, 0)
     assert e.players[0].rank == 0
     e.remove_player(9)
     e.set_guard(9, amon.protocol.GuardRank.SOLDIER)
+    e.set_person(9, 2)
     assert e.counts().players == 0
 }
 
-test "guardia: su ropa usa los huesos del cuerpo, con tres niveles y un solo material" {
+test "guardia: de cuerpo entero, con los huesos del jugador y tres niveles" {
     provide { std.sys.Host } {
         let body = asset_model("models/player/player.glb")?
         for path in GUARD_MODELS {
             let m = asset_model(path)?
-            assert same_bones(body, m) && m.materials.len() == 1
+            assert same_bones(body, m)
             let parts: Vec<amon.gfx.Part> = []
             let levels: Vec<u64> = []
             level_parts(m, mut parts, mut levels)
-            assert parts.len() == 3 && levels == [0, 1, 2, 3]
-            // Nada flota lejos del cuerpo ni atraviesa el piso.
-            let box = m.bounds(m.meshes[parts[0].mesh].primitives[0]).0
-            assert box.min.y > 0.1 && box.max.y < 1.90 && box.max.z - box.min.z < 0.75
+            assert levels.len() == 4
+            let box = amon.gfx.Box3 {}
+            for k in levels[0]..levels[1] {
+                let b = m.bounds(m.meshes[parts[k].mesh].primitives[parts[k].primitive]).0
+                box = box.expand(b.min).expand(b.max)
+            }
+            // De los pies al casco: nada atraviesa el piso ni flota.
+            assert box.min.y > -0.03 && box.min.y < 0.05 && box.max.y > 1.70 && box.max.y < 1.90 && box.max.z - box.min.z < 0.75
         }
         assert !same_bones(body, asset_model("models/player/hands.glb")?)
     }
+}
+
+test "personas: todas con los huesos del jugador, las mismas partes y tres niveles" {
+    provide { std.sys.Host } {
+        let body = asset_model(PEOPLE_MODELS[0])?
+        for path in PEOPLE_MODELS {
+            let m = asset_model(path)?
+            assert same_bones(body, m)
+            let parts: Vec<amon.gfx.Part> = []
+            let levels: Vec<u64> = []
+            level_parts(m, mut parts, mut levels)
+            assert levels.len() == 4
+            for lod in 0..3 {
+                let seen: Vec<str> = []
+                for k in levels[lod]..levels[lod + 1] {
+                    if m.meshes[parts[k].mesh].primitives[parts[k].primitive].material is .Some(at) { seen.push(m.materials[at].name.clone()) }
+                }
+                // Sin una de estas, sacarse la ropa dejaría un agujero.
+                for part in ["head", "torso", "hands", "legs", "shins", "feet"] {
+                    // De lejos la pantorrilla va con la pierna.
+                    if part == "shins" && lod == 2 { continue }
+                    assert seen.find_index({ one => one == part }).is_some()
+                }
+            }
+        }
+    }
+}
+
+test "la persona sale del número: siempre la misma, tocan todas y los vecinos no se repiten" {
+    let many: [u32; 8] = [0; 8]
+    let same: u32 = 0
+    for id in 1u32..801 {
+        many[person_of(id).to_u64()] += 1
+        if person_of(id) == person_of(id + 1) { same += 1 }
+    }
+    for n in many { assert n > 60 && n < 140 }
+    assert same < 160
+    let e = Entities.new(1)
+    e.set_player(3, PlayerView { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, flags: 1, item: 0 })
+    assert e.players[0].person == person_of(3)
+    // Vuelve a aparecer y es el mismo.
+    e.remove_player(3)
+    e.set_player(3, PlayerView { x: 5.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, flags: 1, item: 0 })
+    assert e.players[0].person == person_of(3)
+    e.set_person(3, 200)
+    assert e.players[0].person == person_of(3)
+}
+
+test "en otro servidor se es otra persona: la mano ya armada se tiñe de nuevo, una sola vez" {
+    let e = Entities.new(1)
+    e.be(4)
+    assert e.own_person == 4 && e.retone
+    e.retone = false
+    e.be(4)
+    assert !e.retone
+    e.be(1)
+    assert e.own_person == 1 && e.retone && hand_tone(1) != hand_tone(4)
+}
+
+test "la ropa y las partes del cuerpo se llaman como el código las busca" {
+    provide { std.sys.Host } {
+        let m = asset_model(PEOPLE_MODELS[7])?
+        // Todo lo que una prenda puede tapar existe de verdad en el archivo, y no hay partes que nadie conozca.
+        for part in ["torso", "legs", "shins", "feet", "hair"] { assert m.materials.find_index({ one => one.name == part }).is_some() }
+        for one in m.materials { assert ["head", "torso", "hands", "legs", "shins", "feet", "hair", "hair_low"].find_index({ name => name == one.name }).is_some() }
+    }
+}
+
+test "la ropa esconde lo que tapa, y nada más" {
+    let none = [0u8; 4]
+    for part in ["head", "torso", "hands", "legs", "shins", "feet", "hair", "hair_low"] { assert !covered(part, none) }
+    let coat = [0u8, amon.protocol.ItemId.COAT, 0, 0]
+    assert covered("torso", coat) && !covered("hands", coat) && !covered("legs", coat)
+    // El chaleco deja los brazos a la vista.
+    assert !covered("torso", [0u8, amon.protocol.ItemId.METAL_VEST, 0, 0])
+    let pants = [0u8, 0, amon.protocol.ItemId.PANTS, 0]
+    let boots = [0u8, 0, 0, amon.protocol.ItemId.BOOTS]
+    let both = [0u8, 0, amon.protocol.ItemId.PANTS, amon.protocol.ItemId.BOOTS]
+    assert covered("legs", pants) && !covered("shins", pants) && !covered("feet", pants)
+    assert covered("feet", boots) && !covered("shins", boots) && !covered("legs", boots)
+    assert covered("legs", both) && covered("shins", both) && covered("feet", both)
+    for hat in [amon.protocol.ItemId.WOOL_HAT, amon.protocol.ItemId.STRAW_HAT] { assert covered("hair", [hat, 0, 0, 0]) && !covered("hair_low", [hat, 0, 0, 0]) && !covered("head", [hat, 0, 0, 0]) }
 }
 
 priv fn soldier(rig: Rig, item: u8, flags: u8) -> Player {

@@ -40,8 +40,8 @@ pub struct Entities {
     base: [u64; 3] = [0; 3]
     rig: Rig = Rig {}
     wardrobe: Wardrobe = Wardrobe {}
-    /// La ropa de guardia, por rango.
-    gear: [GuardGear; 3] = [GuardGear {}, GuardGear {}, GuardGear {}]
+    /// Las personas y, después, los guardias por rango: ver `body_index`.
+    bodies: Vec<Body> = []
     look: EffectLook = EffectLook {}
     items: Vec<ItemModel> = []
     arrow: Vec<ModelPart> = []
@@ -61,6 +61,12 @@ pub struct Entities {
     hands: Hands = Hands {}
     /// La mano elegida, en `HANDS_MODELS`.
     chosen: u64 = 0
+    /// Quién es uno mismo, en `PEOPLE_MODELS`: el tono de la mano desnuda. Cambia con `be`.
+    own_person: u8 = 0
+    /// Falta teñir la mano ya armada.
+    retone: bool = false
+    /// Lado máximo de la textura de un cuerpo; 0 = la del archivo.
+    body_textures: u32 = 0
     effects: Effects = Effects.new()
     debris: Debris = Debris.new()
     spot: SpotLight = SpotLight {}
@@ -77,13 +83,21 @@ pub struct Entities {
 
 /// `quality`: 0 = baja, 1 = media, 2 = alta.
 pub fn Entities.new(quality: u8) -> Entities {
-    let e = Entities { field: Field.new(quality) }
+    let e = Entities { field: Field.new(quality), body_textures: if quality == 0 { 768 } else { 0 } }
     for _ in 0..ITEMS { e.items.push(ItemModel {}) }
+    for _ in 0..PEOPLE + GUARD_MODELS.len() { e.bodies.push(Body {}) }
     e
 }
 
 /// Elige la mano (`HANDS_MODELS`). También jugando: mientras baja, sigue la anterior.
 pub fn Entities.wear(mut e: Entities, look: u64) { if look < HANDS_MODELS.len() { e.chosen = look } }
+
+/// Quién es uno mismo. También con el mundo ya cargado: en otro servidor toca otra persona.
+pub fn Entities.be(mut e: Entities, person: u8) {
+    if e.own_person == person { return }
+    e.own_person = person
+    e.retone = true
+}
 
 /// ¿Ya se ve la mano elegida? `Missing` = su archivo no llegó y sigue la que había.
 pub fn Entities.wearing(e: Entities) -> Arrival {
@@ -93,12 +107,17 @@ pub fn Entities.wearing(e: Entities) -> Arrival {
 
 /// Pone la mano elegida, y la pide la primera vez. `false` = todavía no llegó.
 priv fn Entities.dress(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets) -> bool needs { amon.web.Gl } {
+    if e.retone {
+        e.retone = false
+        if e.hands.sets[BARE_HANDS].model.ready { r.set_color(e.hands.sets[BARE_HANDS].skin, hand_tone(e.own_person), 1.0) }
+    }
     for k in [e.chosen, 0] {
         if !e.hands.sets[k].tried {
             let at = e.library.want(mut a, HANDS_MODELS[k], amon.gfx.ModelOptions { gpu: false, keep: true })
             if e.library.arrival(mut a, at) == .Loading { return false }
             let file = e.library.take(at)
-            e.hands.sets[k].make(mut r, file)
+            // Solo la desnuda es del color de quien la mira: en las otras se teñiría la tela.
+            e.hands.sets[k].make(mut r, file, if k == BARE_HANDS { hand_tone(e.own_person) } else { ONE })
         }
         if e.hands.sets[k].model.ready {
             e.hands.worn = k
@@ -116,7 +135,7 @@ pub fn Entities.load(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx.
     let alone = amon.gfx.ModelOptions { gpu: false, keep: true }
     if !e.asked {
         e.asked = true
-        e.base[0] = e.library.want(mut a, "models/player/player.glb", amon.gfx.ModelOptions { keep: true })
+        e.base[0] = e.library.want(mut a, "models/player/player.glb", amon.gfx.ModelOptions { keep: true, texture_size: e.body_textures })
         e.base[1] = e.library.want(mut a, "models/weapons/arrow.glb", alone)
         e.base[2] = e.library.want(mut a, "models/props/loot_bag.glb", alone)
         for item in BASIC { if item_path(item) is .Some(path) { e.items[item].entry = .Some(e.library.want(mut a, path, alone)) } }
@@ -131,6 +150,9 @@ pub fn Entities.load(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx.
     e.spot.make(mut r, e.look)
     let player = e.library.take(e.base[0])
     e.rig.make(mut r, .Some(player))
+    // El primer cuerpo es el del mismo archivo que trae los movimientos.
+    e.bodies[0].tried = true
+    e.bodies[0].make(mut r, e.rig.loaded.model, e.rig.loaded)
     e.arrow = e.library.parts(mut r, e.base[1], 0, false)
     if e.arrow.len() == 0 { e.arrow = simple_arrow(mut r) }
     e.bag = e.library.parts(mut r, e.base[2], 0, false)
@@ -186,17 +208,16 @@ priv fn warm(e: Entities, mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
     r.prepare(amon.gfx.Draw { mesh: e.streak[0], material: plain, cast: amon.gfx.CAST_ALL })
     let g = e.ghosts[amon.protocol.PieceKind.WALL]
     for k in 0..4 { r.prepare(amon.gfx.Draw { mesh: if k % 2 == 0 { g.fill } else { g.line }, material: e.ghost_looks[k] }) }
-    for part in e.rig.parts {
-        let bones: i32 = if e.rig.loaded.model.nodes[part.node].skin.is_some() { 0 } else { -1 }
-        r.prepare(amon.gfx.Draw { mesh: e.rig.loaded.meshes[part.mesh][part.primitive], material: e.rig.material_of(part, 0), bones, cast: amon.gfx.CAST_ALL })
-    }
-    // Los animales aparecen sin aviso: sus dos programas se arman acá, con el cuerpo del jugador.
-    if e.rig.parts.len() > 0 && e.rig.loaded.materials.len() > 0 {
-        let part = e.rig.parts[0]
+    for part in e.bodies[0].parts { r.prepare(amon.gfx.Draw { mesh: part.mesh, material: part.material, bones: 0, cast: amon.gfx.CAST_ALL }) }
+    // Los animales y los guardias aparecen sin aviso: sus programas se arman acá, con el cuerpo del jugador.
+    if e.bodies[0].ready() && e.rig.loaded.materials.len() > 0 {
+        let mesh = e.bodies[0].parts[0].mesh
+        let skin = e.rig.loaded.materials[0].clone()
         for shell in [false, true] {
-            let look = r.material(fur_look(e.rig.loaded.materials[0], 0, shell))
-            r.prepare(amon.gfx.Draw { mesh: e.rig.loaded.meshes[part.mesh][part.primitive], material: look, bones: 0, cast: if shell { 0 } else { amon.gfx.CAST_ALL } })
+            let look = r.material(fur_look(skin, 0, shell))
+            r.prepare(amon.gfx.Draw { mesh, material: look, bones: 0, cast: if shell { 0 } else { amon.gfx.CAST_ALL } })
         }
+        r.prepare(amon.gfx.Draw { mesh, material: r.material(weathered(skin, .Tailored)), bones: 0, cast: amon.gfx.CAST_ALL })
     }
     let k = e.hands.worn
     if e.hands.sets[k].drawer != 0 { r.prepare(amon.gfx.Draw { mesh: e.hands.sets[k].drawer, material: e.hands.sets[k].skin }) }
@@ -233,19 +254,18 @@ pub fn Entities.frame(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx
     e.torches.clear()
     for at in e.gone { r.stir_shades(at, 1.0) }
     e.gone.clear()
-    e.wardrobe.step(mut r, mut a, mut e.rig, e.players)
+    e.wardrobe.step(mut r, mut a, mut e.rig, e.players, e.body_textures)
     for i in 0..e.players.len() {
         if !e.players[i].dressed {
             e.players[i].dressed = true
-            if e.rig.parts.len() > 0 { e.players[i].figure = e.rig.figure(mut e.dice) }
+            if e.rig.parts > 0 { e.players[i].figure = e.rig.figure(mut e.dice) }
         }
-        let rank = e.players[i].rank
-        e.outfit(mut r, mut a, rank)
+        let shape = e.shape_of(mut r, mut a, i)
         e.players[i].step(e.rig, dt)
         let item = held_index(e.players[i].view.item)
         // Con las manos vacías mientras baja el modelo.
         let _ = item_ready(mut e, mut r, mut a, item, 1)
-        let grip = e.players[i].draw(mut r, e.rig, e.wardrobe, e.items[item].parts[1], e.gear[if rank == 0 { 0 } else { rank.to_u64() - 1 }])
+        let grip = e.players[i].draw(mut r, e.rig, e.wardrobe, e.items[item].parts[1], e.bodies, shape)
         let v = e.players[i].view
         // Cuerpo que se mueve, se agacha o cae al lado de una lámpara: su sombra va con él.
         if e.players[i].restless > 0.0 { r.stir_shades(amon.gfx.vec3(v.x, v.y + 0.9, v.z), 1.0) }

@@ -12,14 +12,8 @@ function matcher(pattern: string): RegExp {
   return new RegExp(`^${escaped}$`)
 }
 
-/** Solo el personaje puede traer partes MIT (Microsoft Rocketbox), y con el texto de la licencia al lado. */
-const MIT_FOLDER = 'models/player/'
-const MIT_TEXT = `${MIT_FOLDER}rocketbox-MIT.txt`
-const MIT_LICENSES = ['MIT', 'MIT (cuerpo) · CC0 1.0 (lo demás)']
-
-/** CC0 en todos lados. Las letras pueden ser OFL; los fondos de la interfaz, imágenes propias, y el personaje, MIT. */
-function isAllowed(pattern: string, license: string, files: readonly string[]): boolean {
-  if (MIT_LICENSES.includes(license)) return pattern.startsWith(MIT_FOLDER) && files.includes(MIT_TEXT)
+/** CC0 en todos lados. Las letras pueden ser OFL, y los fondos de la interfaz, imágenes propias. */
+function isAllowed(pattern: string, license: string): boolean {
   return /^CC0( 1\.0)?$/.test(license) || (pattern.startsWith('fonts/') && license === 'SIL OFL 1.1') || (pattern.startsWith('ui/') && license === 'Propia del proyecto')
 }
 
@@ -40,7 +34,7 @@ function creditProblems(files: readonly string[], markdown: string): string[] {
       problems.push(`fila incompleta: ${pattern}`)
       continue
     }
-    if (!isAllowed(pattern, cells[3] ?? '', files)) {
+    if (!isAllowed(pattern, cells[3] ?? '')) {
       problems.push(`licencia que no es CC0: ${pattern}`)
       continue
     }
@@ -82,12 +76,8 @@ describe('reglas de la tabla', () => {
     expect(creditProblems(['a.glb'], table(row('a.glb', 'Propia del proyecto')))).toContain('licencia que no es CC0: a.glb')
   })
 
-  test('MIT solo en el personaje y con el texto de la licencia', () => {
-    const body = 'models/player/player.glb', text = 'models/player/rocketbox-MIT.txt', mixed = 'MIT (cuerpo) · CC0 1.0 (lo demás)'
-    expect(creditProblems([body, text], table(row(body, mixed), row(text, 'MIT')))).toEqual([])
-    expect(creditProblems([body], table(row(body, mixed)))).toContain(`licencia que no es CC0: ${body}`)
-    expect(creditProblems(['a.glb', text], table(row('a.glb', 'MIT'), row(text, 'MIT')))).toContain('licencia que no es CC0: a.glb')
-    expect(creditProblems([body, text], table(row(body, 'MIT o algo así'), row(text, 'MIT')))).toContain(`licencia que no es CC0: ${body}`)
+  test('MIT no entra: hoy todo lo ajeno es CC0', () => {
+    expect(creditProblems(['models/player/player.glb'], table(row('models/player/player.glb', 'MIT')))).toContain('licencia que no es CC0: models/player/player.glb')
   })
 
   test('falla un archivo sin cubrir', () => {

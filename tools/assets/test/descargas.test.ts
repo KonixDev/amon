@@ -103,7 +103,7 @@ test('lo anotado en el repo: direcciones fijas y hashes completos', async () => 
     expect(hash).toMatch(/^[0-9a-f]{64}$/)
   }
   // Cada fuente tiene lo suyo.
-  for (const host of ['dl.polyhaven.org', 'raw.githubusercontent.com/makehumancommunity', 'files.makehumancommunity.org', 'download.blender.org', 'Microsoft-Rocketbox', 'quaternius.itch.io']) {
+  for (const host of ['dl.polyhaven.org', 'raw.githubusercontent.com/makehumancommunity', 'files.makehumancommunity.org', 'download.blender.org', 'github.com/makehumancommunity/mpfb2', 'grab3d.com', 'quaternius.itch.io']) {
     expect(entries.some(([address]) => address.includes(host))).toBe(true)
   }
 })

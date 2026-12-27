@@ -1,7 +1,8 @@
 /**
  * Compila la escena, la sirve en un puerto libre y saca capturas en Chrome: una general y, con `--armas`, una por
  * objeto en la mano (en la cadera y apuntando; `--desde=48` saltea los anteriores). Con `--guardias`, los tres rangos de
- * cerca, a 30 y a 60 m, cada arma en las posturas difíciles, y cuánto cuestan doce guardias contra doce jugadores.
+ * cerca, a 30 y a 60 m, cada arma en las posturas difíciles, cuánto cuestan doce guardias contra doce jugadores, y las ocho
+ * personas sin ropa y vestidas (`--vistas personas,soldado` elige).
  * Desde la raíz del repo:
  *   bun blood/entities/demo/correr.ts [carpeta] [--armas] [--guardias]     en /tmp/amon-c1172/entidades
  *   bun blood/entities/demo/correr.ts [carpeta] --armas 60,65            solo esos `ItemId`
@@ -98,8 +99,11 @@ if (!process.argv.includes('--servir')) {
     }
   }
   if (process.argv.includes('--guardias')) {
-    const views = ['vigia', 'soldado', 'pesado', 'a-30-m', 'a-60-m', 'armas', 'armas-de-costado', 'doce-jugadores', 'doce-guardias']
+    const views = ['vigia', 'soldado', 'pesado', 'a-30-m', 'a-60-m', 'armas', 'armas-de-costado', 'doce-jugadores', 'doce-guardias', 'personas', 'personas-vestidas']
+    // `--vistas personas,soldado`: solo esas.
+    const some = process.argv.includes('--vistas') ? process.argv[process.argv.indexOf('--vistas') + 1]?.split(',') : undefined
     for (const [i, name] of views.entries()) {
+      if (some && !some.includes(name)) continue
       await page.evaluate((which) => { (window as unknown as Shown).look?.(which) }, i + 1)
       await page.waitForTimeout(i < 3 ? 6000 : 3500)
       // Tres momentos: la mano que recarga y las piernas que corren no paran quietas.

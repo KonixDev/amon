@@ -71,6 +71,11 @@ await scenario('cuerpo', [server], async () => {
   const old = await bodyOf(ana)
   check('partida vieja: abre con hambre y sed de recién llegado, sin ropa y con sus cosas', old.hunger >= 198 && old.thirst >= 198 && old.worn.every((w) => w === 0) && old.inventory[0]?.item !== 0, old.worn)
 
+  // Recién llegada, en ropa interior, como la ve otro.
+  await look(ana, bank.yaw + Math.PI, 0)
+  await lookAt(beto, bank.x, bank.y + 1.0, bank.z)
+  await Bun.sleep(2500)
+  await shot(beto, '0-recien-llegada')
   // Agua.
   await look(ana, bank.yaw, -0.5)
   await eventually('ve que hay agua que se toma', () => bodyOf(ana), (b) => b.water === true)

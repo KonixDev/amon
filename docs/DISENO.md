@@ -113,7 +113,7 @@ HUD mínimo (vida, sed, hambre, brújula, barra rápida, munición, recolección
 - **Árboles:** no se usan los de Poly Haven tal cual. Se arman con un generador propio (tronco con corteza escaneada y ramas planas dibujadas con Blender a partir de esos modelos).
 - **Nano Banana 3:** íconos de objetos, fondo del menú y de carga, carteles, afiches y manchas de los monumentos, y láminas de referencia. **No** para texturas que se repiten ni para modelos: no da mapas de relieve y se notan las uniones.
 - `assets/CREDITOS.md`: origen, autor y licencia de cada archivo. Un test falla si hay un archivo sin entrada.
-- **Personas:** cuerpo base de MakeHuman/MPFB (verificar y anotar la licencia de lo exportado) y animaciones de Universal Animation Library (CC0). **Animales:** no se encontró una fuente CC0 realista; se modelan en Blender por código. Es el riesgo visual más grande.
+- **Personas:** ocho cuerpos de MakeHuman/MPFB 2.0.18 en ropa interior, a los que se les va poniendo la ropa; a cada jugador le toca uno, siempre el mismo. Guardias y prendas, de modelos de grab3d.com. Animaciones de Universal Animation Library. Todo CC0. **Animales:** no se encontró una fuente CC0 realista; se modelan en Blender por código. Es el riesgo visual más grande.
 - **Sonido:** por código o CC0, posicional, con pasos por superficie y disparos con cola según la distancia.
 - **Calidades** baja, media, alta y ultra, con ajuste automático. Meta: 60 cuadros por segundo a 1080p en calidad media en una GTX 1060 o similar.
 

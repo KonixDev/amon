@@ -2,7 +2,7 @@
 lobo blanco y del oso pardo, que si tienen.
 
 `joints` son sus articulaciones, marcadas mirando la malla ya girada (mira a +Y, metros del original). Cada hueso lleva su
-giro, su lugar y el largo que le toca, como en `player.py`; asi los movimientos del otro le sirven tal cual."""
+giro, su lugar y el largo que le toca, como en `skeleton.py`; asi los movimientos del otro le sirven tal cual."""
 import math
 
 import bpy
