@@ -6,6 +6,12 @@
  * Desde la raíz del repo:
  *   bun blood/entities/demo/correr.ts [carpeta] [--armas] [--guardias]     en /tmp/amon-c1172/entidades
  *   bun blood/entities/demo/correr.ts [carpeta] --armas 60,65            solo esos `ItemId`
+ *   bun blood/entities/demo/correr.ts [carpeta] --lamina                 todo lo que entra en la barra, en la mano, en una sola imagen (30 s)
+ *   bun blood/entities/demo/correr.ts [carpeta] --filas hacha,lata         lo que los demás ven: doce personas congeladas, cada una un momento
+ *       después; `--giros=0.7,2.4` de qué lado, `--posturas=2` agachados, `--persona=4 --ropa=1`, `--lado=3.14` de dónde viene el golpe
+ *   bun blood/entities/demo/correr.ts [carpeta] --usar 60,8,28             comer, tomar y curarse, cuadro por cuadro; `--que=1` mirarlo de cerca,
+ *       2 sacarlo, 3 guardarlo, 4 que lo corten a la mitad
+ *   bun blood/entities/demo/correr.ts [carpeta] --multitud                 cuánto cuesta animar veinte personas en cada cuadro
  *   bun blood/entities/demo/correr.ts [carpeta] --golpes 2,33            el golpe de esas herramientas, cuadro por cuadro
  *   bun blood/entities/demo/correr.ts [carpeta] --recargas 5,52          recargar y tirar con esas armas, cuadro por cuadro
  *   bun blood/entities/demo/correr.ts [carpeta] --gestos 0,2,5,28          los gestos de la mano libre con cada objeto (0 = vacía);
@@ -37,7 +43,7 @@ const server = Bun.serve({
 })
 console.log(`escena en ${server.url}`)
 
-interface Shown { gfx?: { failed?: string; ready?: boolean; frames?: number }; pin?: (item: number, aim: number) => void; look?: (which: number) => void; freeze?: (item: number, ms: number, end: number) => void; gesture?: (...n: number[]) => void; hand?: (...n: number[]) => void; replay?: (item: number, ms: number, kind: number, aim: number) => void }
+interface Shown { gfx?: { failed?: string; ready?: boolean; frames?: number }; pin?: (item: number, aim: number) => void; look?: (which: number) => void; freeze?: (item: number, ms: number, end: number) => void; gesture?: (...n: number[]) => void; hand?: (...n: number[]) => void; replay?: (item: number, ms: number, kind: number, aim: number) => void; reel?: (...n: number[]) => void; doing?: (...n: number[]) => void; crowd?: (frames: number, busy: number) => void }
 
 if (!process.argv.includes('--servir')) {
   const { chromium } = await import('playwright')
@@ -67,9 +73,12 @@ if (!process.argv.includes('--servir')) {
         const replay = exports['demo_replay'] as (h: bigint, item: number, ms: number, kind: number, aim: number) => void
         const gesture = exports['demo_gesture'] as (h: bigint, ...n: number[]) => void
         const hand = exports['demo_hand'] as (h: bigint, ...n: number[]) => void
+        const reel = exports['demo_reel'] as (h: bigint, ...n: number[]) => void
+        const crowd = exports['demo_crowd'] as (h: bigint, frames: number, busy: number) => void
+        const doing = exports['demo_doing'] as (h: bigint, ...n: number[]) => void
         return { exports: { ...exports, demo_init: (...a: number[]) => {
           const h = init(...a)
-          Object.assign(window, { pin: (item: number, aim: number) => { pin(h, item, aim) }, look: (which: number) => { look(h, which) }, freeze: (item: number, ms: number, end: number) => { freeze(h, item, ms, end) }, pose: (item: number, ...n: number[]) => { pose(h, item, ...n) }, gesture: (...n: number[]) => { gesture(h, ...n) }, hand: (...n: number[]) => { hand(h, ...n) }, replay: (item: number, ms: number, kind: number, aim: number) => { replay(h, item, ms, kind, aim) } })
+          Object.assign(window, { crowd: (frames: number, busy: number) => { crowd(h, frames, busy) }, doing: (...n: number[]) => { doing(h, ...n) }, reel: (...n: number[]) => { reel(h, ...n) }, pin: (item: number, aim: number) => { pin(h, item, aim) }, look: (which: number) => { look(h, which) }, freeze: (item: number, ms: number, end: number) => { freeze(h, item, ms, end) }, pose: (item: number, ...n: number[]) => { pose(h, item, ...n) }, gesture: (...n: number[]) => { gesture(h, ...n) }, hand: (...n: number[]) => { hand(h, ...n) }, replay: (item: number, ms: number, kind: number, aim: number) => { replay(h, item, ms, kind, aim) } })
           return h
         } } }
       },
@@ -103,6 +112,66 @@ if (!process.argv.includes('--servir')) {
         await page.screenshot({ path: join(output, `mano-${String(item).padStart(2, '0')}${aim ? '-apuntando' : ''}.png`) })
       }
     }
+  }
+  if (process.argv.includes('--multitud')) {
+    // ms por cuadro de animar veinte personas, quietas o caminando y haciendo cosas: la mediana de siete tandas.
+    for (const busy of [0, 1]) {
+      const ms = await page.evaluate((b) => Array.from({ length: 7 }, () => { const at = performance.now(); (window as unknown as Shown).crowd?.(240, b); return (performance.now() - at) / 240 }).toSorted((x, y) => x - y)[3]!, busy)
+      console.log(`veinte personas ${busy ? 'ocupadas' : 'sin hacer nada'}: ${ms.toFixed(3)} ms por cuadro`)
+    }
+  }
+  if (process.argv.includes('--usar')) {
+    // `--usar 60,8` los usa; `--que=1` los mira de cerca, 2 los saca, 3 los guarda, 4 los usa y lo cortan a la mitad.
+    const spans: Record<number, number> = { 8: 2000, 28: 1000, 29: 4000, 53: 1500, 60: 2500, 61: 2500, 62: 600, 63: 1500, 64: 1500, 65: 1200, 72: 2000, 75: 2000 }
+    const what = Number(process.argv.find((a) => a.startsWith('--que='))?.slice(6) ?? 0)
+    // Desnudas, como de fábrica; `--manos=0` mitones, 1 guantes, 2 vendas.
+    const hands = Number(process.argv.find((a) => a.startsWith('--manos='))?.slice(8) ?? 3)
+    for (const item of (process.argv[process.argv.indexOf('--usar') + 1] ?? '').split(',').map(Number)) {
+      const span = what === 1 ? 2600 : what === 2 ? 520 : what === 3 ? 160 : (spans[item] ?? 2000)
+      for (let k = 0; k < 12; k++) {
+        await page.evaluate((n) => { (window as unknown as Shown).doing?.(...n) }, [item, what, span * (k + 0.5) / 12, hands])
+        await page.waitForTimeout(k === 0 ? 450 : 55)
+        await page.screenshot({ path: join(output, `usar-${String(k).padStart(2, '0')}.jpg`), type: 'jpeg', quality: 86, clip: { x: 160, y: 90, width: 1120, height: 630 } })
+      }
+      Bun.spawnSync(['bash', '-c', `ffmpeg -v error -y -i '${output}/usar-%02d.jpg' -vf 'scale=480:-1,tile=4x3:padding=3' -frames:v 1 '${output}/uso-${item}-${what}.jpg' && rm '${output}'/usar-[0-9][0-9].jpg`])
+    }
+  }
+  if (process.argv.includes('--filas')) {
+    // Cada fila: `[acto, dato, objeto, desde, hasta]`; los actos, los de `PlayerAct` y los de `reel.blood`.
+    const rows: Record<string, number[]> = {
+      hacha: [1, 2, 2, 0, 0.8], pico: [1, 3, 15, 0, 0.9], 'pico-metal': [1, 3, 17, 0, 0.9], piedra: [1, 3, 1, 0, 0.8], machete: [1, 5, 20, 0, 0.7], lanza: [1, 5, 19, 0, 0.95],
+      martillo: [1, 2, 14, 0, 0.6], antorcha: [1, 2, 18, 0, 0.8], 'hacha-aire': [1, 0, 2, 0, 0.8],
+      lata: [3, 0, 60, 0, 2], carne: [3, 0, 75, 0, 2], cantimplora: [3, 0, 65, 0, 2], venda: [3, 0, 8, 0, 3], jeringa: [3, 0, 28, 0, 2], botiquin: [3, 0, 29, 0, 3], yodo: [3, 0, 53, 0, 2],
+      tocar: [5, 0, 2, 0, 0.6], empujar: [6, 0, 52, 0, 0.6], levantar: [7, 0, 2, 0, 0.8], forzar: [8, 0, 15, 0, 1.2], asentar: [9, 0, 14, 0, 0.5], cortar: [3, 0, 60, 0, 1],
+      morir: [20, 0, 2, 0, 1.6], herido: [21, 0, 2, 0, 0.6], correr: [22, 0, 2, 0, 1.6], saltar: [23, 0, 2, 0, 1.2], quieto: [22, 0, 2, -0.1, 0],
+    }
+    const flag = (name: string, other: number): number => Number(process.argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3) ?? other)
+    const some = process.argv[process.argv.indexOf('--filas') + 1]?.split(',').filter((name) => name in rows) ?? []
+    const turns = (process.argv.find((a) => a.startsWith('--giros='))?.slice(8) ?? '0.7').split(',').map(Number)
+    for (const name of some.length > 0 ? some : Object.keys(rows)) {
+      const row = rows[name]!
+      for (const [k, turn] of turns.entries()) {
+        await page.evaluate((n) => { (window as unknown as Shown).reel?.(...n) }, [...row, flag('posturas', 0), turn, flag('lado', 0), flag('persona', 0), flag('ropa', 0), flag('mira', 0)])
+        await page.waitForTimeout(450)
+        await page.screenshot({ path: join(output, `fila-${name}${turns.length > 1 ? `-${k}` : ''}.jpg`), type: 'jpeg', quality: 86 })
+      }
+    }
+  }
+  if (process.argv.includes('--lamina')) {
+    const some = process.argv[process.argv.indexOf('--lamina') + 1]?.split(',').map(Number).filter(Boolean) ?? []
+    const all = Array.from({ length: 75 }, (_, k) => k + 1).filter((item) => (item <= 53 || item >= 60) && (some.length === 0 || some.includes(item)))
+    // La primera vuelta los baja; la segunda los mira.
+    for (const wait of [some.length > 0 ? 200 : 40, 130]) {
+      for (const [k, item] of all.entries()) {
+        await page.evaluate((i) => { (window as unknown as Shown).pin?.(i, 0) }, item)
+        await page.waitForTimeout(wait)
+        // Las manos ocupan el cuarto de abajo a la derecha.
+        if (wait === 130) await page.screenshot({ path: join(output, `lamina-${String(k).padStart(2, '0')}.jpg`), type: 'jpeg', quality: 88, clip: { x: 560, y: 220, width: 660, height: 500 } })
+      }
+    }
+    const wide = Math.min(all.length, 9)
+    Bun.spawnSync(['bash', '-c', `ffmpeg -v error -y -i '${output}/lamina-%02d.jpg' -vf 'scale=330:-1,tile=${wide}x${Math.ceil(all.length / wide)}:padding=3' -frames:v 1 '${output}/lamina.jpg' && rm '${output}'/lamina-[0-9]*.jpg`])
+    console.log('en la lámina, por renglón:', all.join(' '))
   }
   if (process.argv.includes('--guardias')) {
     const views = ['vigia', 'soldado', 'pesado', 'a-30-m', 'a-60-m', 'armas', 'armas-de-costado', 'doce-jugadores', 'doce-guardias', 'personas', 'personas-vestidas']

@@ -49,6 +49,14 @@ pub fn gesture(h: u64, item: u32, which: u32, ms: f64, end: f64, aim: u32, calm:
 pub fn hand(h: u64, which: u32, slot: u32, pose: i32, ax: f64, ay: f64, az: f64, fx: f64, fy: f64, fz: f64, px: f64, py: f64, pz: f64, wx: f64, wy: f64, wz: f64) {
     amon.entities.demo.hand(h, which, slot, pose, [ax, ay, az], [fx, fy, fz], [px, py, pz], [wx, wy, wz])
 }
+@export("demo_doing")
+pub fn doing(h: u64, item: u32, which: u32, ms: f64, hands: u32) { amon.entities.demo.doing(h, item, which, ms, hands) }
+@export("demo_crowd")
+pub fn crowd(h: u64, frames: u32, busy: u32) { amon.entities.demo.crowd(h, frames, busy) }
+@export("demo_reel")
+pub fn reel(h: u64, act: u32, arg: u32, item: u32, from: f64, to: f64, flags: u32, turn: f64, side: f64, person: u32, dressed: u32, pitch: f64) {
+    amon.entities.demo.reel(h, amon.entities.demo.Reel { act, arg: arg.to_u8(), item: item.to_u8(), from, to, flags: flags.to_u8(), turn, side, person: person.to_u8(), dressed: dressed != 0, pitch })
+}
 @export("demo_freeze")
 pub fn freeze(h: u64, item: u32, ms: f64, end: u32) { amon.entities.demo.freeze(h, item, ms, end) }
 `

@@ -1,0 +1,240 @@
+/// Comer, tomar, vendarse, inyectarse y abrir el botiquín, en primera persona. Dura lo mismo que la acción en el servidor, así que
+/// lo último que hace la mano es cuando llega el efecto. Las poses están escritas como se las ve, en los ejes del ojo (x derecha,
+/// y arriba, −z adelante; metros). La mano libre usa el mismo mecanismo que los gestos de `touches.blood`.
+namespace amon.entities
+
+/// Dos formas más de la mano libre, después de las de `touches.blood`: el antebrazo ofrecido y la mano que revuelve.
+pub const BARE_ARM: u64 = 6
+pub const RUMMAGE: u64 = 7
+
+/// Lo que se está usando. `cut` = segundos desde que se cortó; negativo = sigue.
+@derive(Copy)
+pub struct Using {
+    pub item: u8 = 0
+    pub clock: f64 = 0.0
+    pub total: f64 = 0.0
+    cut: f64 = -1.0
+    /// Desde dónde vuelve si se corta, y dónde estaba la otra mano.
+    from: Option<SwingPose> = .None
+    free_from: Option<HandSeen> = .None
+}
+/// Lo que tarda en soltarlo cuando lo cortan: un tirón y abajo.
+const CUT_HOME: f64 = 0.24
+
+pub fn Using.busy(u: Using) -> bool { u.total > 0.0 }
+pub fn Using.working(u: Using) -> bool { u.total > 0.0 && u.cut < 0.0 }
+/// Cuánto va, de 0 a 1.
+pub fn Using.done(u: Using) -> f64 { if u.total <= 0.0 { 0.0 } else { (u.clock / u.total).min(1.0) } }
+
+pub fn Using.step(mut u: Using, dt: f64) {
+    if !u.busy() { return }
+    if u.cut >= 0.0 {
+        u.cut += dt
+        if u.cut >= CUT_HOME { u = Using {} }
+        return
+    }
+    u.clock += dt
+    if u.clock >= u.total { u = Using {} }
+}
+pub fn Using.stop(mut u: Using, now: SwingPose, free: Option<HandSeen>) {
+    if !u.working() { return }
+    u.cut = 0.0
+    u.from = .Some(now)
+    u.free_from = free
+}
+
+const RIGHT: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+const AHEAD: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+const UP: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+priv fn spun(axis: amon.gfx.Vec3, angle: f64) -> amon.gfx.Quat { amon.gfx.Quat.from_axis_angle(axis, angle) }
+
+/// Hacia dónde sale la aguja en el modelo de la jeringa (`shapes.blood`) y hacia dónde se la clava.
+priv fn needle_way() -> amon.gfx.Vec3 { AHEAD.rotate(amon.gfx.Quat.from_euler_xyz(0.75, 0.5, 0.0)) }
+const STAB: amon.gfx.Vec3 = amon.gfx.Vec3 { x: -0.78, y: -0.50, z: -0.38 }
+
+/// Lo que `v` tiene de costado respecto de `axis`.
+priv fn across_of(axis: amon.gfx.Vec3, v: amon.gfx.Vec3) -> amon.gfx.Vec3 { v.add_scaled(axis, -v.dot(axis)).normalize() }
+/// Gira la mano alrededor de la aguja hasta que el antebrazo sale para abajo a la derecha, por donde está el hombro.
+priv fn level_arm(turn: amon.gfx.Quat, rest: SwingPose) -> amon.gfx.Quat {
+    let axis = STAB.normalize()
+    let is = across_of(axis, DOWN.normalize().rotate(rest.turn.invert()).rotate(turn))
+    let want = across_of(axis, amon.gfx.vec3(0.42, -0.86, 0.30))
+    spun(axis, is.cross(want).dot(axis).atan2(is.dot(want))).mul(turn)
+}
+
+/// El antebrazo izquierdo cruzado adelante, con el puño a la derecha; el medio del antebrazo es donde se trabaja.
+pub fn bare_arm() -> HandKey { hand_key(RELAXED, [0.055, -0.150, -0.500], [0.93, 0.30, -0.22], [0.20, -0.50, 0.84], [-0.94, -0.33, 0.10]) }
+/// Un punto del antebrazo, a `away` metros del medio de la palma.
+priv fn on_arm(away: f64) -> amon.gfx.Vec3 {
+    let k = bare_arm()
+    k.at.at.add_scaled(k.way.normalize(), away)
+}
+pub fn rummage() -> HandKey { hand_key(CRADLE, [-0.020, -0.120, -0.520], [0.62, -0.30, -0.72], [0.20, -0.92, 0.30], [-0.55, -0.60, 0.58]) }
+
+/// Dónde está lo que se usa, a los `u` del gesto; `rest` = en la cadera.
+pub fn Using.pose(u: Using, rest: SwingPose) -> SwingPose {
+    if !u.busy() { return rest }
+    if u.cut >= 0.0 {
+        let k = u.cut / CUT_HOME
+        // Lo aparta de golpe y recién después lo baja.
+        let jerk = (k * std.f64.PI).sin() * 0.045
+        let back = blend(u.from ?? rest, rest, smooth(k))
+        return SwingPose { at: back.at.add(amon.gfx.vec3(jerk, -jerk * 0.8, 0.0)), turn: back.turn }
+    }
+    let t = u.done()
+    // El último tramo es la vuelta: el efecto llega con la mano bajando.
+    let home = smooth(part(t, 1.0 - (0.26 / u.total).min(0.3), 1.0))
+    let at = if goes_to_mouth(u.item) { u.at_mouth(t, rest) } else { u.on_body(t, rest) }
+    blend(at, rest, home)
+}
+
+priv fn Using.at_mouth(u: Using, t: f64, rest: SwingPose) -> SwingPose {
+    let (near, tip) = mouthful(u.item, t, u.total)
+    if drinks_from(u.item) {
+        // El pico busca los labios, que están abajo del cuadro: se ve el fondo subir.
+        let tall = if u.item == amon.protocol.ItemId.CANTEEN { 0.110 } else if u.item == amon.protocol.ItemId.IODINE { 0.075 } else { 0.055 }
+        let turn = spun(RIGHT, 0.30 + 1.05 * tip).mul(spun(UP, 0.25))
+        let lips = amon.gfx.vec3(0.030, -0.155 + 0.030 * tip, -0.235)
+        return blend(rest, SwingPose { at: lips.sub(UP.rotate(turn).scale(tall)).add(amon.gfx.vec3(0.0, 0.0, -0.040)), turn }, near)
+    }
+    // Cada bocado: llega, muerde de un tironcito y baja a masticar.
+    let n = bites_of(u.item, u.total)
+    let bite = (t * n).min(n - 1e-6).fract()
+    let tug = smooth(part(bite, 0.42, 0.50)) * (1.0 - smooth(part(bite, 0.50, 0.60)))
+    let close = SwingPose { at: amon.gfx.vec3(0.060, -0.128 - 0.016 * tug, -0.360 + 0.032 * tug), turn: spun(RIGHT, 0.42 + 0.16 * tug).mul(spun(UP, 0.35)) }
+    // Entre uno y otro no vuelve a la cadera: queda a mano, moviéndose apenas al masticar.
+    let chew = (u.clock * 15.0).sin() * 0.0025 * (1.0 - near)
+    let low = SwingPose { at: rest.at.lerp(close.at, 0.45).add(amon.gfx.vec3(0.0, -0.030 + chew, 0.0)), turn: rest.turn.slerp(close.turn, 0.35) }
+    blend(blend(rest, low, smooth(part(t, 0.0, 0.15))), close, near)
+}
+
+priv fn Using.on_body(u: Using, t: f64, rest: SwingPose) -> SwingPose {
+    match u.item {
+        amon.protocol.ItemId.SYRINGE => {
+            let turn = level_arm(amon.gfx.Quat.from_unit_vectors(needle_way(), STAB.normalize()), rest)
+            // La punta de la aguja, desde la empuñadura.
+            let tip = needle_way().scale(0.135).add(amon.gfx.vec3(-0.03, 0.05, -0.05))
+            let skin = on_arm(0.165).add(amon.gfx.vec3(0.012, 0.034, 0.010))
+            let into = SwingPose { at: skin.sub(tip.rotate(turn)), turn }
+            let ready = SwingPose { at: into.at.add_scaled(STAB.normalize(), -0.075), turn }
+            let aim = smooth(part(t, 0.10, 0.36))
+            let jab = part(t, 0.40, 0.45)
+            let out = smooth(part(t, 0.82, 0.90))
+            // Empuja el émbolo: la mano tiembla apenas y se apoya.
+            let press = smooth(part(t, 0.46, 0.80))
+            let shiver = (u.clock * 60.0).sin() * 0.0008 * press * (1.0 - out)
+            let held = blend(ready, into, jab * jab * (1.0 - out))
+            blend(rest, SwingPose { at: held.at.add(amon.gfx.vec3(shiver, -0.006 * press, shiver)), turn: held.turn }, aim)
+        }
+        amon.protocol.ItemId.BANDAGE => {
+            // Vueltas alrededor del antebrazo, corriéndose de la muñeca al codo.
+            let (k, turns) = u.wraps()
+            let a = turns * std.f64.TAU
+            let along = bare_arm().way.normalize()
+            let over = along.cross(AHEAD).normalize()
+            let front = along.cross(over).normalize()
+            let middle = on_arm(0.150 + 0.095 * k)
+            let at = middle.add_scaled(over, a.cos() * 0.088).add_scaled(front, a.sin() * 0.070)
+            let turn = spun(along, -a * 0.12).mul(spun(UP, 0.55)).mul(spun(RIGHT, 0.35 + 0.18 * a.sin()))
+            // La empuñadura está debajo del rollo.
+            blend(rest, SwingPose { at: at.add(amon.gfx.vec3(0.030, -0.040, 0.020)), turn }, smooth(part(t, 0.04, 0.16)))
+        }
+        _ => {
+            // El botiquín: se lo pone adelante, se revuelve adentro y se lo aprieta contra uno.
+            let open = SwingPose { at: amon.gfx.vec3(0.125, -0.270, -0.560), turn: spun(RIGHT, 0.42).mul(spun(UP, 0.10)) }
+            let bump = u.dig(t) * 0.007
+            blend(rest, SwingPose { at: open.at.add(amon.gfx.vec3(0.0, -bump, 0.0)), turn: open.turn }, smooth(part(t, 0.02, 0.14)))
+        }
+    }
+}
+
+/// La venda: qué parte del antebrazo ya está cubierta y cuántas vueltas van.
+pub fn Using.wraps(u: Using) -> (f64, f64) {
+    if u.item != amon.protocol.ItemId.BANDAGE || !u.busy() { return (0.0, 0.0) }
+    let k = part(u.done(), 0.16, 0.86)
+    (k, k * (u.total / 0.62).round().max(2.0))
+}
+/// Las veces que la mano entra al botiquín.
+priv fn Using.dig(u: Using, t: f64) -> f64 {
+    let n = (u.total / 0.9).round().max(2.0)
+    let v = (part(t, 0.16, 0.88) * n).fract()
+    smooth(part(v, 0.10, 0.40)) * (1.0 - smooth(part(v, 0.62, 0.92)))
+}
+
+/// La mano libre: ofrece el antebrazo o revuelve. `None` = en lo suyo.
+pub fn Using.hand(u: Using, home: SwingPose, drift: amon.gfx.Vec3) -> Option<HandSeen> {
+    if !u.busy() || goes_to_mouth(u.item) { return .None }
+    if u.cut >= 0.0 {
+        let .Some(from) = u.free_from else { return .None }
+        let k = smooth(u.cut / CUT_HOME)
+        return .Some(HandSeen { at: blend(from.at, home, k), shape: from.shape, open: from.open * (1.0 - k) })
+    }
+    let t = u.done()
+    let kit = u.item == amon.protocol.ItemId.MEDKIT
+    let key = if kit { rummage() } else { bare_arm() }
+    let at = key.at.at.add(drift)
+    if kit {
+        let deep = u.dig(t)
+        at = at.add(amon.gfx.vec3(0.075 * deep, 0.035 - 0.105 * deep, -0.020 * deep))
+    } else if u.item == amon.protocol.ItemId.SYRINGE {
+        // Acusa el pinchazo.
+        let sting = part(t, 0.44, 0.47) * (1.0 - smooth(part(t, 0.47, 0.60)))
+        at = at.add(amon.gfx.vec3(-0.010 * sting, -0.014 * sting, 0.012 * sting))
+    }
+    let k = smooth(part(t, 0.0, 0.14)) * (1.0 - smooth(part(t, 1.0 - (0.24 / u.total).min(0.3), 1.0)))
+    // Entra por abajo a la izquierda, con la forma ya puesta: no se abre en la pantalla.
+    .Some(HandSeen { at: curved(home, SwingPose { at, turn: key.at.turn }, k, amon.gfx.vec3(-0.03, -0.05, 0.02)), shape: if kit { RUMMAGE } else { BARE_ARM }, open: smooth(part(k, 0.0, 0.45)) })
+}
+
+/// Lo que queda de la comida: baja con cada bocado.
+pub fn Using.left(u: Using) -> f64 {
+    if !u.working() || !goes_to_mouth(u.item) || drinks_from(u.item) { return 1.0 }
+    let n = bites_of(u.item, u.total)
+    // Se achica cuando está en la boca, no a la vista.
+    let eaten = (u.done() * n + 0.5).floor()
+    1.0 - 0.22 * (eaten / n * 2.0).min(2.0)
+}
+
+// ——— Sacar, guardar y mirar ———
+
+/// Cuánto tarda en subir y en bajar, y cómo entra: `roll` de costado, `pitch` de punta, `side` desde afuera. `heavy` = lo que se pasa y vuelve.
+@derive(Copy)
+pub struct Carry { pub up: f64, pub down: f64, pub roll: f64, pub pitch: f64, pub side: f64, pub heavy: f64 }
+pub fn carry_of(item: u8) -> Carry {
+    match item {
+        amon.protocol.ItemId.SHOTGUN | amon.protocol.ItemId.BOLT_RIFLE | amon.protocol.ItemId.ASSAULT_RIFLE | amon.protocol.ItemId.CROSSBOW => Carry { up: 0.46, down: 0.15, roll: -0.62, pitch: -0.55, side: 0.12, heavy: 1.0 }
+        amon.protocol.ItemId.SMG => Carry { up: 0.38, down: 0.13, roll: -0.50, pitch: -0.55, side: 0.10, heavy: 0.7 }
+        amon.protocol.ItemId.BOW | amon.protocol.ItemId.SPEAR => Carry { up: 0.37, down: 0.12, roll: -0.40, pitch: -0.35, side: 0.08, heavy: 0.6 }
+        // De la cintura, la boca primero.
+        amon.protocol.ItemId.PISTOL_9MM | amon.protocol.ItemId.PIPE_PISTOL => Carry { up: 0.30, down: 0.10, roll: -0.15, pitch: -1.10, side: 0.05, heavy: 0.4 }
+        amon.protocol.ItemId.STONE_PICKAXE | amon.protocol.ItemId.METAL_PICKAXE => Carry { up: 0.37, down: 0.12, roll: 0.30, pitch: -0.90, side: 0.10, heavy: 1.0 }
+        amon.protocol.ItemId.STONE_HATCHET | amon.protocol.ItemId.METAL_HATCHET | amon.protocol.ItemId.HAMMER | amon.protocol.ItemId.MACHETE | amon.protocol.ItemId.TORCH => Carry { up: 0.29, down: 0.10, roll: 0.22, pitch: -0.95, side: 0.07, heavy: 0.6 }
+        amon.protocol.ItemId.ROCK => Carry { up: 0.30, down: 0.10, roll: 0.0, pitch: -0.60, side: 0.05, heavy: 0.6 }
+        // Sobre la palma no se vuelca: se caería.
+        _ => Carry { up: if amon.game.places(item).is_some() { 0.36 } else { 0.27 }, down: 0.10, roll: 0.0, pitch: -0.35, side: 0.04, heavy: 0.3 }
+    }
+}
+/// Saliendo de abajo: cuánto falta para llegar (1 a 0) y cuánto se pasó de largo.
+pub fn rise_of(draw: f64, c: Carry) -> (f64, f64) {
+    let t = draw.max(0.0).min(1.0)
+    let left = (1.0 - (t / 0.80).min(1.0)).pow(2.2)
+    (left, (part(t, 0.62, 1.0) * std.f64.PI).sin() * c.heavy)
+}
+
+/// Lo que dura mirarlo entero.
+pub const INSPECT_SECONDS: f64 = 2.6
+/// Mirar lo que se lleva: se arrima, muestra un lado, después el otro, y vuelve. `None` en `t` = quieto.
+pub fn inspect_at(item: u8, t: f64) -> Offset {
+    let k = (t / INSPECT_SECONDS).max(0.0).min(1.0)
+    let up = smooth(part(k, 0.0, 0.18)) * (1.0 - smooth(part(k, 0.84, 1.0)))
+    // De un lado al otro, con una pausa en cada uno.
+    let face = smooth(part(k, 0.06, 0.24)) - 2.0 * smooth(part(k, 0.42, 0.60)) + smooth(part(k, 0.84, 1.0))
+    let hold = hold_of(item)
+    let long = support_of(item).is_some() || hold.left
+    let palm = !has_own_hold(item) || item == amon.protocol.ItemId.MEDKIT || item == amon.protocol.ItemId.BANDAGE || item == amon.protocol.ItemId.IODINE || item == amon.protocol.ItemId.BUILDING_PLAN
+    // Hacia el medio de la pantalla, sin llegar: la mira tiene que quedar a la vista.
+    let to_x = (0.09 - hold.x) * 0.62
+    if long { return Offset { x: to_x * up, y: 0.050 * up, z: 0.015 * up, rx: 0.10 * up, ry: 0.62 * face, rz: (0.42 * face + 0.10) * up } }
+    if palm { return Offset { x: to_x * up, y: 0.075 * up, z: 0.130 * up, rx: 0.22 * up, ry: 0.75 * face, rz: 0.10 * face } }
+    Offset { x: to_x * up, y: 0.065 * up, z: 0.050 * up, rx: 0.16 * up - 0.12 * face, ry: 1.05 * face, rz: 0.30 * face }
+}

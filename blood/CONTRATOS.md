@@ -197,6 +197,18 @@ Las reglas están en `game/survival.blood` (puras, con todos los números para a
 
 **Protocolo 12.**
 
+## Lo que se le ve hacer a cada uno
+- **Servidor → cliente, 112 `Doing { id: u32, act: u8, arg: u8 }`**, a los que están a menos de `RADIUS_ENTITIES`, nunca a quien lo hace. `PlayerAct`: 1 `SWING`, 2 `STRIKE` (`arg` = `ImpactKind`, 0 = aire), 3 `USE` (`arg` = `ItemId`), 4 `STOP`, 5 `TOUCH`, 6 `PUSH`, 7 `LIFT`, 8 `FORCE` (hasta `STOP`), 9 `PLACE`. Es solo dibujo: perderse uno no cambia nada, y quien entra a mitad de un gesto no lo ve. Los tiros siguen siendo `ShotFx`.
+- **Cliente → servidor, 40 `SwingStart`**: arrancó el brazo. Sale con el clic; `Swing` sigue saliendo en el contacto y es el único que golpea, así que ni la cadencia ni el daño cambian. El servidor lo muestra solo si ese golpe puede salir a tiempo (`wind_up`) y no más seguido que la cadencia. **Quien no lo manda no esconde nada:** `STRIKE` sale con cada golpe que cuenta, y los demás ven el brazo caer igual. No lleva `ActionResult`.
+- **Los tiempos salen de las mismas tablas en los dos lados:** `amon.game.swing_of` para el golpe y `use_ms_of` para comer, tomar y curarse. El gesto propio y el ajeno terminan cuando llega el efecto.
+- **Qué gesto va con cada `Use`:** `act_of_use` en el servidor y `gesture_of` en el cliente dicen lo mismo; si cambia uno, cambia el otro.
+- **Un gesto propio nunca frena a la persona.** Guardar lo de antes y sacar lo nuevo entra en el `deploy_ms` del arma; un golpe, un tiro, una recarga o usar algo terminan de guardar en el acto, y cualquier cosa corta la mirada de cerca (X). El efecto de comer o curarse sigue siendo del servidor.
+- **Dónde cae un muerto es solo dibujo:** cada pantalla elige el lado libre más parecido a para donde lo empujaron. La bolsa y el lugar de la muerte son los del servidor.
+- **Sonidos 74 a 77** (`CHEW`, `GULP`, `WRAP`, `INJECT`), por código; las voces de los guardias arrancan en el 78.
+- **Cortes de `LET_GO`:** el servidor contesta cada `Use` en orden, y su `Forcing` 0 sale antes que esa respuesta. Un `Forcing` 0 cuenta como corte de verdad apenas llegó la respuesta del `LET_GO` anterior.
+
+**Protocolo 13.**
+
 ## Lo que queda en TypeScript, y por qué
 - `web/puente/`: WebGL2, WebSocket, mouse, audio, imágenes y DOM solo existen en JavaScript.
 - `desktop/` (Electron), `tools/assets/` (Blender) y `tools/e2e`, `tools/medir` (Playwright).

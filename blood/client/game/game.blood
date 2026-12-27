@@ -68,6 +68,8 @@ pub struct Game {
     pub strikes: Strikes = Strikes {}
     /// Forzar, tapas y botín (`handling.blood`).
     pub handling: Handling = Handling {}
+    /// Quién está comiendo, tomando o curándose, para los ruidos (`uses.blood`).
+    pub usages: Vec<Usage> = []
     pub fire: amon.game.FireState = amon.game.FireState { slot: 0, item: 0, ready_at: 0.0 }
     pub remotes: Vec<Remote> = []
     pub beasts: Vec<Beast> = []
@@ -369,6 +371,7 @@ pub fn Game.act(mut g: Game, action: Action, now: f64) {
         .Map => { if panel == .Map { g.close_panel(true) } else if panel == .None || panel == .Inventory || panel == .Team { g.go_to(.Map, false, now) } }
         .Rotate => { g.rotate_piece() }
         .Reload => { g.reload(now) }
+        .Inspect => { if panel == .None && g.ui.busy.is_none() && g.strikes.blow.is_none() && g.handling.prying.is_none() { for e in mut g.entities { e.inspect() } } }
         .ReloadOrRotate => { if g.held_piece().is_some() { g.rotate_piece() } else { g.reload(now) } }
         .Interact => { g.press_use(now) }
         .InteractEnd => {
@@ -433,6 +436,8 @@ pub fn Game.select(mut g: Game, slot: u8, now: f64) {
     g.cancel_blow()
     g.selected_at = now
     amon.game.select_slot(mut g.fire, g.ui.inventory, slot, now)
+    // Lo pesado suena más grave al sacarlo.
+    if g.fire.item != amon.protocol.ItemId.NONE { g.sounds.play_at(Sound.GRAB, .None, 0.7, 1.15 - 0.45 * amon.entities.carry_of(g.fire.item).heavy) }
     g.ui.selected = slot
     g.ui.busy = .None
 }
@@ -658,7 +663,8 @@ pub fn Game.use_held(mut g: Game, now: f64, clicked: bool) {
         let key = next_key(mut g)
         g.ui.busy = .Some(amon.ui.Busy { key, ms, item })
         g.busy_until = now + ms
-        for e in mut g.entities { e.reload(ms / 1000.0) }
+        for e in mut g.entities { e.use_item(ms / 1000.0) }
+        g.hear_use(0, item, ms, now)
         return
     }
     let .Some(weapon) = amon.game.weapon_of(item) else { return }
@@ -770,6 +776,7 @@ pub fn Game.step(mut g: Game, now: f64) {
     if clicked || g.controls.using || g.wants_swing(now) { g.use_held(now, clicked) }
     let s = g.predictor.state
     if !g.was_grounded && s.grounded { g.land(g.falling) }
+    if g.was_grounded && !s.grounded && s.vy > 2.0 { g.body.leap() }
     g.was_grounded = s.grounded
     let eye = Aim { x: s.x, y: s.y + amon.sim.eye_height(s.crouching), z: s.z, yaw: g.controls.yaw, pitch: g.controls.pitch }
     g.update_preview(eye)
@@ -985,6 +992,8 @@ pub fn Game.frame(mut g: Game, time: f64, now: f64) -> f64 {
     g.step_blow(now)
     g.show_spot(now)
     g.step_handling(now)
+    if g.ui.busy.is_none() { g.hush_use(0) }
+    g.step_uses(now)
     let alpha = g.accumulator / STEP
     g.draw_remotes(now, dt)
     g.draw_beasts(now)
@@ -1028,6 +1037,7 @@ pub fn Game.frame(mut g: Game, time: f64, now: f64) -> f64 {
         e.set_slot(g.fire.slot)
         e.set_held(g.fire.item, !g.dead)
         e.set_reloading(g.fire.reload_at.is_some())
+        e.set_using(if g.ui.busy is .Some(busy) { busy.item != amon.protocol.ItemId.NONE } else { false })
         e.set_loaded(amon.game.slot_at(g.ui.inventory, g.fire.slot).extra.to_u32())
         e.set_torch(g.ui.torch)
         e.set_motion((s.vx * s.vx + s.vz * s.vz).sqrt(), s.grounded, g.ui.aiming, yaw - g.last_yaw, pitch - g.last_pitch)
@@ -1079,6 +1089,7 @@ pub fn Game.draw_remotes(mut g: Game, now: f64, dt: f64) {
         if pose.flags & amon.protocol.PlayerFlag.DEAD != 0 {
             let patch = ground_patch(mut g.scene.world, pose.x, pose.y, pose.z)
             for e in mut g.entities { e.set_slope(id, patch) }
+            g.settle_fall(id, amon.protocol.Vec3 { x: pose.x, y: pose.y, z: pose.z }, pose.yaw)
         }
     }
 }

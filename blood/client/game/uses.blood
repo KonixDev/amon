@@ -1,0 +1,73 @@
+/// A qué suena comer, tomar y curarse, uno mismo y los demás: los ruidos caen con los bocados, los tragos y las vueltas de la venda que
+/// se ven (`amon.entities.mouthful` y `Using`), y se cortan con el gesto.
+namespace amon.client
+
+/// Alguien usando algo. `who` 0 = uno mismo; `next` = cuántos ruidos ya sonaron.
+@derive(Copy)
+pub struct Usage { who: u32, item: u8, since: f64, ms: f64, next: u32 = 0 }
+/// Más gente comiendo a la vez no se distingue.
+const MOST_USAGES: u64 = 12
+
+/// `at` = parte del gesto, de 0 a 1.
+@derive(Copy)
+pub struct UseNoise { pub at: f64, pub sound: u8, pub rate: f64 }
+/// El ruido número `k`: en qué parte del gesto, cuál y con qué tono. `None` = no hay más.
+pub fn use_noise(item: u8, ms: f64, k: u32) -> Option<UseNoise> {
+    let i = k.to_f64()
+    let odd = if k % 2 == 1 { 1.12 } else { 0.94 }
+    if amon.entities.drinks_from(item) {
+        let n = std.f64.max((ms / 480.0).round(), 2.0)
+        if i >= n { return .None }
+        return .Some(UseNoise { at: 0.30 + 0.52 * i / n, sound: Sound.GULP, rate: odd })
+    }
+    if amon.entities.goes_to_mouth(item) {
+        // Un mordisco y dos masticadas por bocado.
+        let n = amon.entities.bites_of(item, ms / 1000.0) * 3.0
+        if i >= n { return .None }
+        let into: [f64; 3] = [0.44, 0.66, 0.86]
+        return .Some(UseNoise { at: ((i / 3.0).floor() + into[k % 3]) / (n / 3.0), sound: Sound.CHEW, rate: if k % 3 == 0 { 0.82 } else { odd * 1.1 } })
+    }
+    match item {
+        amon.protocol.ItemId.SYRINGE => {
+            if k > 0 { return .None }
+            .Some(UseNoise { at: 0.44, sound: Sound.INJECT, rate: 1.0 })
+        }
+        amon.protocol.ItemId.MEDKIT => {
+            if k >= 5 { return .None }
+            if k < 3 { return .Some(UseNoise { at: 0.24 + 0.18 * i, sound: Sound.BAG, rate: 1.15 * odd }) }
+            .Some(UseNoise { at: 0.22 + 0.14 * i, sound: Sound.WRAP, rate: odd })
+        }
+        _ => {
+            let n = std.f64.max((ms / 620.0).round(), 2.0)
+            if i >= n { return .None }
+            .Some(UseNoise { at: 0.20 + 0.66 * i / n, sound: Sound.WRAP, rate: odd })
+        }
+    }
+}
+
+pub fn Game.hear_use(mut g: Game, who: u32, item: u8, ms: f64, now: f64) {
+    g.usages.retain { u => u.who != who }
+    if g.usages.len() < MOST_USAGES { g.usages.push(Usage { who, item, since: now, ms }) }
+}
+/// Se cortó: no suena nada más.
+pub fn Game.hush_use(mut g: Game, who: u32) { g.usages.retain { u => u.who != who } }
+
+/// Un cuadro: lo que le toca sonar a cada uno.
+pub fn Game.step_uses(mut g: Game, now: f64) {
+    for i in 0..g.usages.len() {
+        let u = g.usages[i]
+        let at: Option<amon.protocol.Vec3> = .None
+        if u.who != 0 {
+            let .Some(r) = g.remotes.find_index({ r => r.id == u.who }) else { continue }
+            if !g.remotes[r].seen { continue }
+            at = .Some(amon.protocol.Vec3 { x: g.remotes[r].pose.x, y: g.remotes[r].pose.y + 1.4, z: g.remotes[r].pose.z })
+        }
+        while use_noise(u.item, u.ms, u.next) is .Some(noise) {
+            if now < u.since + noise.at * u.ms { break }
+            u.next += 1
+            g.sounds.play_at(noise.sound, at, 1.0, noise.rate)
+        }
+        g.usages[i] = u
+    }
+    g.usages.retain { u => now < u.since + u.ms }
+}

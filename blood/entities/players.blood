@@ -37,6 +37,13 @@ pub struct Rig {
     /// Cada brazo: hombro, codo y muñeca.
     left: Vec<u64> = []
     right: Vec<u64> = []
+    /// Cada pierna: cadera, rodilla y tobillo.
+    legs: [Vec<u64>; 2] = [[], []]
+    head: Option<u64> = .None
+    /// A qué paso corre la caída.
+    death_pace: f64 = DEATH_PACE
+    /// Del hueso de la cabeza a los ejes del cuerpo.
+    face: amon.gfx.Quat = amon.gfx.Quat {}
     /// De la mano a la palma.
     pub grip: amon.gfx.Mat4 = amon.gfx.Mat4 { m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
     /// Sin archivo, un muñeco simple.
@@ -45,12 +52,12 @@ pub struct Rig {
 const AIM: u64 = 5
 const JUMP: u64 = 6
 const DEATH: u64 = 7
-/// De la cintura para arriba: el golpe con lo que lleva en la mano y el sacudón al recibir uno.
-const SWING: u64 = 8
+/// El del archivo tarda en soltarse: así cae cuando lo matan.
+const DEATH_PACE: f64 = 1.3
+/// De la cintura para arriba: el sacudón al recibir un golpe. El 8 es el golpe del archivo: ahora cada herramienta tiene el suyo (`deeds.blood`).
 const HURT: u64 = 9
-/// Segundos que dura el golpe entero, y cuánto pesa el sacudón contra lo demás.
-const SWING_TIME: f64 = 0.95
-const HURT_WEIGHT: f64 = 5.0
+/// Cuánto pesa contra lo demás: hacia dónde se va el cuerpo lo pone `Player.push`.
+const HURT_WEIGHT: f64 = 2.2
 
 /// Centro de la palma derecha, con el esqueleto ya resuelto.
 pub fn palm_of(f: amon.gfx.Figure, m: amon.gfx.Model, hand: u64) -> amon.gfx.Vec3 {
@@ -75,10 +82,9 @@ pub fn Rig.prepare(mut rig: Rig) {
     let upper: Option<amon.gfx.Clip> = .None
     if rig.loaded.model.clip("aim") is .Some(k) { upper = .Some(rig.loaded.model.clips[k].only(rig.loaded.model, "aim_upper", { n => is_upper(n) })) }
     if move upper is .Some(clip) { rig.loaded.model.clips.push(clip) }
-    for (name, half, slot) in [("swing", "swing_upper", SWING), ("hurt", "hurt_upper", HURT)] {
-        let .Some(k) = rig.loaded.model.clip(name) else { continue }
-        let clip = rig.loaded.model.clips[k].only(rig.loaded.model, half, { n => is_upper(n) })
-        rig.clips[slot] = rig.loaded.model.clips.len().to_i32()
+    if rig.loaded.model.clip("hurt") is .Some(k) {
+        let clip = rig.loaded.model.clips[k].only(rig.loaded.model, "hurt_upper", { n => is_upper(n) })
+        rig.clips[HURT] = rig.loaded.model.clips.len().to_i32()
         rig.loaded.model.clips.push(clip)
     }
     for i in 0..5 { if rig.loaded.model.clip(LOOPS[i]) is .Some(k) { rig.clips[i] = k.to_i32() } }
@@ -93,10 +99,15 @@ pub fn Rig.prepare(mut rig: Rig) {
     for name in ["upperarm_l", "lowerarm_l", "hand_l"] { if rig.loaded.model.node(name) is .Some(n) { rig.left.push(n) } }
     rig.right = []
     for name in ["upperarm_r", "lowerarm_r", "hand_r"] { if rig.loaded.model.node(name) is .Some(n) { rig.right.push(n) } }
+    rig.legs = [[], []]
+    for name in ["thigh_l", "calf_l", "foot_l"] { if rig.loaded.model.node(name) is .Some(n) { rig.legs[0].push(n) } }
+    for name in ["thigh_r", "calf_r", "foot_r"] { if rig.loaded.model.node(name) is .Some(n) { rig.legs[1].push(n) } }
+    rig.head = rig.loaded.model.node("Head")
     // En la pose de apuntar, lo que se tiene en la mano mira derecho hacia adelante: de ahí sale el agarre.
     if rig.hand is .Some(hand) {
         let pose = aim_pose(rig.loaded.model)
         if rig.spine is .Some(chest) { rig.chest = pose.world[chest].decompose().rotation }
+        if rig.head is .Some(head) { rig.face = pose.world[head].decompose().rotation.invert() }
         rig.grip = pose.world[hand].inverse().mul(amon.gfx.Mat4.translation(palm_of(pose, rig.loaded.model, hand)))
     }
 }
@@ -136,11 +147,20 @@ pub struct Player {
     pub dressed: bool = false
     last_x: f64
     last_z: f64
+    /// Lo que se movió en este cuadro.
+    step_x: f64 = 0.0
+    step_z: f64 = 0.0
     pub speed: f64 = 0.0
     dead: bool = false
     kick: f64 = 0.0
-    /// Recién le pegaron: lo pone `Entities.impact`.
+    /// Recién le pegaron, y hacia dónde lo empuja (en el mundo, sin altura): lo pone `Entities.impact`.
     hurt: bool = false
+    shoved: amon.gfx.Vec3 = amon.gfx.Vec3 {}
+    shoved_for: f64 = 0.0
+    /// Lo que hace con las manos.
+    pub deed: Deed = Deed {}
+    /// El peso: hacia dónde se va el cuerpo por un golpe, por arrancar o frenar, y cuánto ceden las rodillas al caer.
+    heft: Heft = Heft {}
     /// Segundos que le quedan de moverse, caer o agacharse: mientras tanto, las sombras que da se rehacen. Al aparecer, también.
     pub restless: f64 = SETTLES_IN
     was: Option<(u8, u8, f64)> = .None
@@ -149,12 +169,17 @@ pub struct Player {
     /// Cuánto giran las piernas hacia donde va, en radianes.
     side: f64 = 0.0
     airborne: f64 = 0.0
-    /// Cambiando el cargador y curándose: cuánto se nota, de 0 a 1, y por qué vuelta va.
+    /// Cambiando el cargador: cuánto se nota, de 0 a 1, y por qué vuelta va.
     pub reloading: f64 = 0.0
-    pub treating: f64 = 0.0
     work: f64 = 0.0
     /// Cómo queda el cuerpo si muere acá: lo pone `Entities.set_slope`.
     pub lying: amon.gfx.Quat = amon.gfx.Quat {}
+    /// Muerto: cuánto gira para caer hacia donde hay lugar, cuánto se corre y desde cuándo.
+    pub fall: Fall = Fall {}
+    /// Ya se lo vio: el que aparece muerto no se cae de nuevo.
+    met: bool = false
+    /// Metros a quien mira.
+    away: f64 = 0.0
 }
 
 pub fn Player.new(id: u32, view: PlayerView) -> Player { Player { id, view, person: person_of(id), figure: amon.gfx.Figure.empty(), last_x: view.x, last_z: view.z } }
@@ -173,6 +198,9 @@ pub fn Rig.figure(rig: Rig, mut dice: Dice) -> amon.gfx.Figure {
     f
 }
 
+/// Lo que está haciendo con las manos (`PlayerAct`), recién avisado.
+pub fn Player.does(mut p: Player, act: u8, arg: u8) { if !p.dead { p.deed.start(act, arg, p.view.item) } }
+
 pub fn Player.has(p: Player, flag: u8) -> bool { (p.view.flags & flag) != 0 }
 
 /// Avanza la animación y deja el esqueleto resuelto.
@@ -184,6 +212,8 @@ pub fn Player.step(mut p: Player, rig: Rig, dt: f64) {
     p.last_x = p.view.x
     p.last_z = p.view.z
     let moved = dx.hypot(dz)
+    p.step_x = dx
+    p.step_z = dz
     p.speed += ((moved / dt).min(8.0) - p.speed) * (1.0 - (-dt / 0.08).exp())
     let now = (p.view.flags & POSTURE, p.view.item, p.view.yaw)
     p.restless = if p.speed > 0.05 || p.kick > 0.01 || p.was != .Some(now) { SETTLES_IN } else { (p.restless - dt).max(0.0) }
@@ -201,8 +231,6 @@ pub fn Player.step(mut p: Player, rig: Rig, dt: f64) {
     let wanted: u64 = if p.has(amon.protocol.PlayerFlag.CROUCHING) { if moving { 4 } else { 3 } } else if !moving { 0 } else if p.speed > 4.0 { 2 } else { 1 }
     let blend = 1.0 - (-dt / 0.09).exp()
     let armed = amon.game.ranged_of(p.view.item).is_some()
-    let tool = !armed && rig.clips[SWING] >= 0
-    let struck = tool && p.kick >= 1.0
     let hurt = p.hurt && !dead
     p.hurt = false
     p.kick = (p.kick - dt * 3.2).max(0.0)
@@ -211,11 +239,21 @@ pub fn Player.step(mut p: Player, rig: Rig, dt: f64) {
     let aside = if moving && moved > 1e-5 && !dead { -(across.atan2((forward * direction).max(moved * 0.2))).max(-1.05).min(1.05) } else { 0.0 }
     p.side += (aside - p.side) * (1.0 - (-dt / 0.14).exp())
     let aiming = p.has(amon.protocol.PlayerFlag.AIMING)
-    let raise = if dead { 0.0 } else if aiming { OVERRIDE } else if armed { 6.0 } else if p.kick > 0.0 && !tool { OVERRIDE } else { 0.0 }
-    let swing = if armed { p.kick * 0.12 } else if tool { 0.0 } else { -(p.kick * std.f64.PI).sin() * 0.7 }
+    let raise = if dead { 0.0 } else if aiming { OVERRIDE } else if armed { 6.0 } else { 0.0 }
+    let swing = if armed { p.kick * 0.12 } else { 0.0 }
     let turn = p.view.pitch * 0.7 + swing
     let speed = p.speed
-    if p.figure.actions.len() > 0 { pose(mut p.figure, rig, dt, Pose { dead, died, jumping, wanted, blend, raise, speed, direction, turn, struck, hurt, side: p.side }) }
+    if p.figure.actions.len() > 0 { pose(mut p.figure, rig, dt, Pose { dead, died, jumping, wanted, blend, raise, speed, direction, turn, hurt: hurt && p.shoved.x * p.view.yaw.sin() + p.shoved.z * p.view.yaw.cos() > -0.2, side: p.side }) }
+    if died && dead && !p.met && p.figure.actions.len() > 0 && rig.clips[DEATH] >= 0 {
+        // Ya estaba tirado cuando se lo empezó a ver.
+        for i in 0..p.figure.actions.len() { if i != DEATH { p.figure.actions[i].weight = 0.0 } }
+        p.figure.actions[DEATH].time = rig.loaded.model.clips[rig.clips[DEATH].to_u64()].duration
+        p.figure.update(rig.loaded.model, 0.0)
+        p.figure.solve(rig.loaded.model)
+        p.fall.since = FALL_SECONDS
+    }
+    p.met = true
+    p.weigh(dt, dead)
     p.gesture(rig, dt, armed, dead)
 }
 
@@ -224,28 +262,41 @@ priv fn Player.gesture(mut p: Player, rig: Rig, dt: f64, armed: bool, dead: bool
     let item = p.view.item
     let soft = 1.0 - (-dt / 0.12).exp()
     let reload = armed && !dead && p.has(amon.protocol.PlayerFlag.RELOADING)
-    let treat_now = treats_with(item) && !dead
+    p.deed.step(item, dt)
     p.reloading += (if reload { 1.0 } else { 0.0 } - p.reloading) * soft
-    p.treating += (if treat_now { 1.0 } else { 0.0 } - p.treating) * soft
     // La vuelta empieza con la mano en el arma.
-    if p.reloading < 0.02 && p.treating < 0.02 { p.work = 0.0 } else { p.work += dt / (if treat_now { WRAP_TIME } else { MAGAZINE_TIME }) }
-    if dead || p.figure.actions.len() == 0 { return }
+    if p.reloading < 0.02 { p.work = 0.0 } else { p.work += dt / MAGAZINE_TIME }
+    if dead {
+        p.deed = Deed {}
+        return
+    }
+    if p.figure.actions.len() == 0 { return }
     if armed {
         // Lo que inclina el torso: correr, agacharse y andar de costado.
         let bent = (p.figure.actions[2].weight + p.figure.actions[3].weight + p.figure.actions[4].weight + p.side.abs() * 2.0).min(1.0)
         steady(mut p.figure, rig, p.view.pitch * 0.7 + p.kick * 0.12, raised(p.figure) * bent)
         if support_of(item) is .Some(g) && g.pose == GUARD { reach(mut p.figure, rig, amon.gfx.vec3(g.x, g.y, g.z)) }
         if p.reloading > 0.02 { change_magazine(mut p.figure, rig, item, p.work, p.reloading * raised(p.figure)) }
-    } else if p.treating > 0.02 { treat(mut p.figure, rig, item, p.work, p.treating) }
+    }
+    // De lejos no se nota y cuesta igual.
+    if p.away > DEEDS_REACH { return }
+    let s = p.deed.stance()
+    let (tilt, sag) = p.heft.bend(p.view.yaw)
+    sink_body(mut p.figure, rig, s.sink + sag)
+    let y = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 1.0, 0.0), s.twist)
+    let x = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(1.0, 0.0, 0.0), -s.lean)
+    if s.twist != 0.0 || s.lean != 0.0 || s.nod != 0.0 || p.heft.shaken() { bend_torso(mut p.figure, rig, tilt.mul(y).mul(x), s.nod) }
+    p.deed.arms(mut p.figure, rig, p.view.pitch)
 }
 
 @derive(Copy)
-priv struct Pose { dead: bool, died: bool, jumping: bool, wanted: u64, blend: f64, raise: f64, speed: f64, direction: f64, turn: f64, struck: bool, hurt: bool, side: f64 }
+priv struct Pose { dead: bool, died: bool, jumping: bool, wanted: u64, blend: f64, raise: f64, speed: f64, direction: f64, turn: f64, hurt: bool, side: f64 }
 
 priv fn pose(mut f: amon.gfx.Figure, rig: Rig, dt: f64, p: Pose) {
     if p.died && rig.clips[DEATH] >= 0 {
         if p.dead {
             f.actions[DEATH].restart()
+            f.actions[DEATH].speed = rig.death_pace
             f.actions[DEATH].weight = 1.0
         } else { f.actions[DEATH].stop() }
     }
@@ -262,15 +313,11 @@ priv fn pose(mut f: amon.gfx.Figure, rig: Rig, dt: f64, p: Pose) {
         f.actions[JUMP].weight += (if p.jumping { 1.0 } else { 0.0 } - f.actions[JUMP].weight) * p.blend
     }
     f.actions[AIM].weight += (p.raise - f.actions[AIM].weight) * p.blend
-    for (slot, fresh, most) in [(SWING, p.struck, OVERRIDE), (HURT, p.hurt, HURT_WEIGHT)] {
-        if rig.clips[slot] < 0 { continue }
-        if fresh {
-            f.actions[slot].restart()
-            if slot == SWING { f.actions[slot].speed = (rig.loaded.model.clips[rig.clips[slot].to_u64()].duration / SWING_TIME).max(1.0) }
-        }
-        let target = if f.actions[slot].running() && !p.dead { most } else { 0.0 }
-        f.actions[slot].weight += (target - f.actions[slot].weight) * p.blend
-        if target == 0.0 && f.actions[slot].weight < 0.02 { f.actions[slot].stop() }
+    if rig.clips[HURT] >= 0 {
+        if p.hurt { f.actions[HURT].restart() }
+        let target = if f.actions[HURT].running() && !p.dead { HURT_WEIGHT } else { 0.0 }
+        f.actions[HURT].weight += (target - f.actions[HURT].weight) * p.blend
+        if target == 0.0 && f.actions[HURT].weight < 0.02 { f.actions[HURT].stop() }
     }
     f.update(rig.loaded.model, dt)
     if rig.hips is .Some(hips) && rig.waist is .Some(waist) && p.side.abs() > 0.02 {
@@ -307,8 +354,12 @@ priv fn twist(mut f: amon.gfx.Figure, rig: Rig, node: u64, angle: f64) {
 pub fn Player.draw(p: Player, mut r: amon.gfx.Renderer, rig: Rig, wardrobe: Wardrobe, held: Vec<ModelPart>, bodies: Vec<Body>, shape: Shape) -> amon.gfx.Mat4 needs { amon.web.Gl } {
     let v = p.view
     let feet = amon.gfx.vec3(v.x, v.y, v.z)
-    let place = amon.gfx.Mat4.at(feet, v.yaw)
-    if p.dead { place = amon.gfx.Mat4.compose(feet, p.lying.mul(amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 1.0, 0.0), v.yaw)), ONE) }
+    // Arrancando se echa adelante y frenando, atrás: gira entero alrededor de los pies.
+    let place = amon.gfx.Mat4.compose(feet, p.heft.lean().mul(amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 1.0, 0.0), v.yaw)), ONE)
+    if p.dead {
+        let k = p.fall.done()
+        place = amon.gfx.Mat4.compose(feet.add_scaled(p.fall.slide, k), p.lying.mul(amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 1.0, 0.0), v.yaw + p.fall.turn * k)), ONE)
+    }
     // El cuerpo se deforma: su caja quieta no sirve para descartarlo. Ésta lo envuelve parado, saltando y acostado.
     let seen = r.frustum.sphere(amon.gfx.Sphere { center: amon.gfx.vec3(v.x, v.y + 1.0, v.z), radius: 2.6 })
     let grip = place

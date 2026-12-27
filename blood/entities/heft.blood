@@ -1,0 +1,156 @@
+/// El peso de los demás: se echan adelante al arrancar y atrás al frenar, las rodillas ceden al caer, un golpe los empuja hacia el
+/// otro lado y el que muere cae para donde lo empujaron, si ahí entra. Todo por código, encima del ciclo que esté andando.
+namespace amon.entities
+
+/// Metros hasta los que se dibujan los gestos y el peso.
+const DEEDS_REACH: f64 = 60.0
+/// Cuánto se inclina por cada m/s² y hasta cuánto, en radianes.
+const LEAN_PER_PULL: f64 = 0.0085
+const LEAN_MOST: f64 = 0.17
+/// Lo que tarda en caer.
+const FALL_SECONDS: f64 = 0.7
+/// El empujón de un golpe, en radianes por segundo.
+const SHOVE: f64 = 8.5
+/// Cuánto cuenta un golpe para decidir hacia dónde cae: después, muere de otra cosa.
+const SHOVED_SECONDS: f64 = 2.5
+
+/// Un resorte en el plano: `at` vuelve a cero.
+@derive(Copy)
+priv struct Sway { x: f64 = 0.0, z: f64 = 0.0, vx: f64 = 0.0, vz: f64 = 0.0 }
+priv fn Sway.step(mut s: Sway, stiff: f64, damp: f64, to_x: f64, to_z: f64, dt: f64) {
+    let parts = (dt / 0.01).ceil().max(1.0).min(12.0)
+    let h = (dt / parts).min(0.02)
+    for _ in 0..parts.to_u64() {
+        s.vx += ((to_x - s.x) * stiff - s.vx * damp) * h
+        s.vz += ((to_z - s.z) * stiff - s.vz * damp) * h
+        s.x += s.vx * h
+        s.z += s.vz * h
+    }
+}
+
+@derive(Copy)
+pub struct Heft {
+    /// Velocidad suavizada, en el mundo.
+    vx: f64 = 0.0
+    vz: f64 = 0.0
+    /// Hacia dónde se echa el cuerpo entero, y hacia dónde lo empujó un golpe: el largo es el ángulo.
+    lean_to: Sway = Sway {}
+    push: Sway = Sway {}
+    /// Torsión por un golpe de costado.
+    spin: f64 = 0.0
+    spin_pace: f64 = 0.0
+    /// Metros que bajó la cadera al caer.
+    sag: f64 = 0.0
+    sag_pace: f64 = 0.0
+    /// La caída que viene trayendo.
+    falling: f64 = 0.0
+    last_y: Option<f64> = .None
+}
+
+/// Alrededor de qué eje y cuánto hay que girar para inclinarse hacia `x`, `z`.
+priv fn tip_over(x: f64, z: f64) -> amon.gfx.Quat {
+    let angle = x.hypot(z)
+    if angle < 1e-4 { return amon.gfx.Quat {} }
+    amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(z / angle, 0.0, -x / angle), angle)
+}
+
+pub fn Heft.lean(h: Heft) -> amon.gfx.Quat { tip_over(h.lean_to.x, h.lean_to.z) }
+fn Heft.shaken(h: Heft) -> bool { h.push.x.hypot(h.push.z) > 0.002 || h.spin.abs() > 0.002 }
+/// Lo que se dobla el torso, en los ejes del cuerpo, y cuánto baja la cadera.
+fn Heft.bend(h: Heft, yaw: f64) -> (amon.gfx.Quat, f64) {
+    if !h.shaken() { return (amon.gfx.Quat {}, h.sag) }
+    let local = amon.gfx.vec3(h.push.x, 0.0, h.push.z).rotate(amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 1.0, 0.0), -yaw))
+    (amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 1.0, 0.0), h.spin).mul(tip_over(local.x, local.z)), h.sag)
+}
+
+/// Le pegaron en ese punto: el cuerpo se va para el otro lado, y se tuerce si fue lejos del medio.
+pub fn Player.shove(mut p: Player, x: f64, y: f64, z: f64) {
+    p.hurt = true
+    p.shoved_for = SHOVED_SECONDS
+    let dx = p.view.x - x
+    let dz = p.view.z - z
+    let away = dx.hypot(dz)
+    if away < 0.02 { return }
+    p.shoved = amon.gfx.vec3(dx / away, 0.0, dz / away)
+    // En la cabeza se dobla más; en las piernas, casi nada y se le aflojan.
+    let high = y - p.view.y
+    let k = if high > 1.45 { 1.25 } else if high > 0.8 { 1.0 } else { 0.35 }
+    p.heft.push.vx += p.shoved.x * SHOVE * k
+    p.heft.push.vz += p.shoved.z * SHOVE * k
+    // De qué costado fue, según hacia dónde mira.
+    let across = p.shoved.x * p.view.yaw.cos() - p.shoved.z * p.view.yaw.sin()
+    p.heft.spin_pace += across * 5.0 * k
+    if high < 0.8 { p.heft.sag_pace += 0.9 }
+}
+
+/// Un cuadro del peso, con la posición ya puesta.
+fn Player.weigh(mut p: Player, dt: f64, dead: bool) {
+    let h = p.heft
+    let v = p.view
+    if dead {
+        p.heft = Heft { last_y: .Some(v.y) }
+        p.fall.since += dt
+        return
+    }
+    p.fall = Fall {}
+    p.shoved_for = (p.shoved_for - dt).max(0.0)
+    if p.shoved_for == 0.0 { p.shoved = amon.gfx.Vec3 {} }
+    let old_x = h.vx
+    let old_z = h.vz
+    let smooth_by = 1.0 - (-dt / 0.09).exp()
+    h.vx += (p.step_x / dt - h.vx) * smooth_by
+    h.vz += (p.step_z / dt - h.vz) * smooth_by
+    // Un salto de lugar no es un arranque.
+    if p.step_x.hypot(p.step_z) > 1.5 {
+        h.vx = old_x
+        h.vz = old_z
+    }
+    let airborne = p.airborne > 0.0
+    let still = (if airborne { 0.35 } else { 1.0 }) * (if p.has(amon.protocol.PlayerFlag.AIMING) { 0.3 } else { 1.0 })
+    let ax = (h.vx - old_x) / dt * LEAN_PER_PULL * still
+    let az = (h.vz - old_z) / dt * LEAN_PER_PULL * still
+    let much = (ax.hypot(az) / LEAN_MOST).max(1.0)
+    h.lean_to.step(110.0, 15.0, ax / much, az / much, dt)
+    h.push.step(150.0, 17.0, 0.0, 0.0, dt)
+    let up = v.y - (h.last_y ?? v.y)
+    h.last_y = .Some(v.y)
+    if airborne { h.falling = (h.falling * 0.6 + (-up / dt) * 0.4).max(0.0).min(16.0) } else if h.falling > 1.5 {
+        h.sag_pace += 0.7 + (h.falling - 1.5) * 0.34
+        h.falling = 0.0
+    } else { h.falling = 0.0 }
+    let parts = (dt / 0.01).ceil().max(1.0).min(12.0)
+    let s = (dt / parts).min(0.02)
+    for _ in 0..parts.to_u64() {
+        h.sag_pace += (-130.0 * h.sag - 16.0 * h.sag_pace) * s
+        h.sag += h.sag_pace * s
+        h.spin_pace += (-150.0 * h.spin - 17.0 * h.spin_pace) * s
+        h.spin += h.spin_pace * s
+    }
+    h.sag = h.sag.max(-0.02).min(0.42)
+    p.heft = h
+}
+
+/// Cómo cae el que murió. `turn` = lo que gira mientras cae; `slide` = lo que se corre para entrar.
+@derive(Copy)
+pub struct Fall { pub turn: f64 = 0.0, pub slide: amon.gfx.Vec3 = amon.gfx.Vec3 {}, pub since: f64 = 0.0, pub settled: bool = false }
+fn Fall.done(f: Fall) -> f64 { smooth((f.since / FALL_SECONDS).min(1.0)) }
+/// Metros de los pies a la cabeza ya acostado, con aire.
+pub const FALL_ROOM: f64 = 1.95
+/// Más que esto no se da vuelta: cae torcido, no hace un trompo.
+pub const FALL_TURN: f64 = 1.9
+
+/// Hacia dónde le toca caer: para donde lo empujaron o, si nadie lo tocó, para atrás.
+pub fn Player.fall_way(p: Player) -> amon.gfx.Vec3 {
+    let back = amon.gfx.vec3(p.view.yaw.sin(), 0.0, p.view.yaw.cos())
+    if p.shoved.length() < 0.5 { back } else { p.shoved }
+}
+/// Cae hacia `way`, con los pies corridos `slide`.
+pub fn Player.fall_to(mut p: Player, way: amon.gfx.Vec3, slide: amon.gfx.Vec3) {
+    // El movimiento del archivo cae de espaldas.
+    let turn = way.x.atan2(way.z) - p.view.yaw
+    turn -= (turn / std.f64.TAU).round() * std.f64.TAU
+    // Quien busca lugar puede pasarse un poco del tope.
+    p.fall.turn = turn.max(-FALL_TURN - 1.0).min(FALL_TURN + 1.0)
+    p.fall.slide = slide
+    p.fall.settled = true
+}

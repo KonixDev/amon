@@ -1,0 +1,88 @@
+/// Ruidos de comer, tomar y curarse, y cómo se corta: uno mismo y los demás.
+namespace amon.client
+
+const UN_USED: [u8; 11] = [
+    amon.protocol.ItemId.BANDAGE, amon.protocol.ItemId.SYRINGE, amon.protocol.ItemId.MEDKIT, amon.protocol.ItemId.IODINE, amon.protocol.ItemId.CAN, amon.protocol.ItemId.HOT_CAN,
+    amon.protocol.ItemId.BERRIES, amon.protocol.ItemId.POTATO, amon.protocol.ItemId.RAW_MEAT, amon.protocol.ItemId.ROAST_MEAT, amon.protocol.ItemId.CANTEEN,
+]
+
+test "cada cosa suena al menos una vez, en orden y antes de que termine" {
+    for item in UN_USED {
+        let .Some(ms) = amon.game.use_ms_of(item) else { assert false }
+        let last: f64 = 0.0
+        let k: u32 = 0
+        while use_noise(item, ms, k) is .Some(n) {
+            assert n.at > last && n.at < 1.0 && n.sound >= Sound.BAG && n.sound <= Sound.INJECT && n.rate > 0.5 && n.rate < 1.5
+            last = n.at
+            k += 1
+            assert k < 40
+        }
+        assert k > 0
+    }
+}
+
+priv fn un_count(g: Game, sound: u8) -> u32 {
+    let n: u32 = 0
+    for p in g.sounds.queue { if p.sound == sound { n += 1 } }
+    n
+}
+
+test "vendarse suena mientras dura; cambiar de objeto lo calla" {
+    for cut in [false, true] {
+        let g = playing_game()
+        give(mut g, [amon.protocol.ItemId.BANDAGE, amon.protocol.ItemId.ROCK])
+        g.ui.hp = 40
+        g.last = 3000.0
+        frames(mut g, 3000.0, 3300.0)
+        g.sounds.queue.clear()
+        g.controls.clicks = 1
+        frames(mut g, 3300.0, 3800.0)
+        let some = un_count(g, Sound.WRAP)
+        assert some >= 1 && g.usages.len() == 1
+        if cut { g.select(1, 3800.0) }
+        frames(mut g, 3800.0, 5500.0)
+        assert g.usages.is_empty() && (if cut { un_count(g, Sound.WRAP) == some } else { un_count(g, Sound.WRAP) > some })
+    }
+}
+
+test "al que come al lado se lo oye, y si lo cortan deja de sonar" {
+    let g = playing_game()
+    g.last = 3000.0
+    g.remotes.push(Remote { id: 9, seen: true, pose: amon.entities.PlayerView { x: 2.0, y: 0.0, z: -2.0, yaw: 0.0, pitch: 0.0, flags: 1, item: amon.protocol.ItemId.ROAST_MEAT } })
+    tell(mut g, .Doing { id: 9, act: amon.protocol.PlayerAct.USE, arg: amon.protocol.ItemId.ROAST_MEAT }, 3000.0)
+    assert g.usages.len() == 1
+    g.sounds.queue.clear()
+    g.step_uses(4000.0)
+    assert un_count(g, Sound.CHEW) >= 2
+    tell(mut g, .Doing { id: 9, act: amon.protocol.PlayerAct.STOP, arg: 0 }, 4000.0)
+    assert g.usages.is_empty()
+}
+
+test "un golpe recibido tuerce la cabeza según de dónde vino, no mueve la puntería, y con menos movimiento no se siente" {
+    let rolls: [f64; 2] = [0.0; 2]
+    for (k, from) in [(0u64, 1.57f64), (1, -1.57)] {
+        let b = Body {}
+        b.buffet(from, 1.0)
+        for _ in 0..8 {
+            let pose = b.step(BodyMotion {}, 1.0 / 60.0, false)
+            if pose.roll.abs() > rolls[k].abs() { rolls[k] = pose.roll }
+        }
+    }
+    assert rolls[0] > 0.004 && (rolls[0] + rolls[1]).abs() < 0.001
+    let quiet = Body {}
+    quiet.buffet(1.57, 1.0)
+    for _ in 0..8 { assert quiet.step(BodyMotion {}, 1.0 / 60.0, true).roll.abs() < 1e-9 }
+    let g = playing_game()
+    let yaw = g.controls.yaw
+    tell(mut g, .Hurt { damage: 40, from_yaw: 1.0 }, 3000.0)
+    assert g.controls.yaw == yaw && g.body.twist.pace != 0.0
+}
+
+test "el acierto que mata suena distinto del común y no se pierde entre perdigones" {
+    let g = playing_game()
+    g.sounds.queue.clear()
+    tell(mut g, .HitConfirm { zone: 2, damage: 10, killed: false }, 3000.0)
+    tell(mut g, .HitConfirm { zone: 2, damage: 10, killed: false }, 3005.0)
+    tell(mut g, .HitConfirm { zone: 2, damage: 90, killed: true }, 3010.0)
+    assert un_count(g, Sound.HIT) == 2 && g.sounds.queue[1].rate < g.sounds.queue[0].rate
+}

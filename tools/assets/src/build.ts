@@ -6,7 +6,7 @@ import { buildProps, buildWeapons } from './gear.ts'
 import { buildGuards } from './guards.ts'
 import { buildHands } from './hands.ts'
 import { buildIcons } from './icons.ts'
-import { buildArms, buildFood, buildPlaceables } from './items.ts'
+import { buildArms, buildFood, buildHandfuls, buildPlaceables } from './items.ts'
 import { MANIFEST_PATH, buildManifest } from './manifest.ts'
 import { ASSETS_DIR, ensureDir } from './paths.ts'
 import { buildPieces } from './pieces.ts'
@@ -26,6 +26,7 @@ const GROUPS: Readonly<Record<string, () => Promise<void>>> = {
   props: buildProps,
   arms: buildArms,
   food: buildFood,
+  handfuls: buildHandfuls,
   placeables: buildPlaceables,
   build: buildPieces,
   player: buildPlayer,

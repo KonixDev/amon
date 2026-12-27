@@ -169,10 +169,15 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
         .HitConfirm { zone, killed, .. } => {
             let key = next_key(mut g)
             g.ui.hit = .Some(amon.ui.HitMark { key, until: now + 350.0, killed, head: zone == amon.protocol.HitZone.HEAD })
-            g.play_hit(Sound.HIT, now, .None)
+            // En la cabeza, más agudo; el que lo mata, grave y más fuerte.
+            if now - g.heard[Sound.HIT] >= SAME_HIT_MS || killed {
+                g.heard[Sound.HIT] = now
+                g.sounds.play_at(Sound.HIT, .None, if killed { 1.7 } else { 1.0 }, if killed { 0.55 } else if zone == amon.protocol.HitZone.HEAD { 1.45 } else { 1.0 })
+            }
         }
         .Hurt { damage, from_yaw } => {
             g.body.jolt(0.35 + damage.to_f64() / 80.0, 1.2)
+            g.body.buffet(from_yaw - g.controls.yaw, std.f64.min(0.5 + damage.to_f64() / 50.0, 1.4))
             let key = next_key(mut g)
             g.ui.hurt.push(amon.ui.HurtMark { key, until: now + 1200.0, angle: from_yaw - g.controls.yaw, damage: damage.to_u32() })
             keep_last(mut g.ui.hurt, 4)
@@ -229,6 +234,7 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
             g.stash.container_closed(mut g.ui.stash)
             if g.ui.stash.container.is_none() { g.forget_box() }
         }
+        .Doing { id, act, arg } => { g.see_act(id, act, arg, now) }
         .Forcing { piece_id, left_ms, .. } => { g.forcing_changed(piece_id, left_ms.to_f64(), now) }
         .CraftQueue { jobs } => {
             g.ui.stash.queue = jobs.clone()
@@ -250,6 +256,20 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
         .AnimalCall { call, pos, .. } => { g.hear_beast(call, pos) }
         _ => {}
     }
+}
+
+/// Lo que otro hace con las manos: el cuerpo lo muestra y, si es un golpe, corta el aire cuando corresponde.
+priv fn Game.see_act(mut g: Game, id: u32, act: u8, arg: u8, now: f64) {
+    let .Some(i) = g.remotes.find_index({ r => r.id == id }) else { return }
+    if !g.remotes[i].seen { return }
+    for e in mut g.entities { e.player_does(id, act, arg) }
+    if act == amon.protocol.PlayerAct.USE && amon.game.use_ms_of(arg) is .Some(ms) { g.hear_use(id, arg, ms, now) }
+    if act == amon.protocol.PlayerAct.STOP { g.hush_use(id) }
+    if act != amon.protocol.PlayerAct.SWING { return }
+    let pose = g.remotes[i].pose
+    let .Some(def) = amon.game.swing_of(pose.item) else { return }
+    let (rate, volume) = whoosh_of(pose.item)
+    g.sounds.play_later(Sound.SWING, .Some(amon.protocol.Vec3 { x: pose.x, y: pose.y + 1.3, z: pose.z }), volume, rate, (def.contact_ms - WHOOSH_MS) / 1000.0)
 }
 
 /// El guardia `i` dice lo suyo desde `at`.
@@ -360,6 +380,8 @@ priv fn Game.die(mut g: Game, move death: amon.ui.DeathInfo, now: f64) {
 priv fn Game.action_result(mut g: Game, action: u8, code: u8, now: f64) {
     let done = g.stash.result(g.ui.stash, action, code)
     let ok = code == amon.protocol.ActionCode.OK
+    // Lo que había para cortar ya se avisó: el servidor manda `Forcing` antes que esta respuesta.
+    if done is .Some(cut) && cut.action == amon.protocol.UseAction.LET_GO { g.let_go_answered() }
     let use_action: u8 = 0
     if done is .Some(used) {
         use_action = used.action

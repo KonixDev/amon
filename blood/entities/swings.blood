@@ -8,7 +8,15 @@ pub struct SwingPose { pub at: amon.gfx.Vec3, pub turn: amon.gfx.Quat }
 
 /// Con el brazo atrás, en el contacto y pasado de largo. `lift` = parte de la carga en que ya llegó arriba.
 @derive(Copy)
-priv struct SwingPath { back: SwingPose, touch: SwingPose, past: SwingPose, lift: f64, weight: f64 }
+pub struct SwingPath {
+    back: SwingPose
+    touch: SwingPose
+    past: SwingPose
+    lift: f64
+    weight: f64
+    /// Cuánto se aparta de la recta al subir y al volver: visto de afuera, la mano rodea el hombro en vez de atravesarlo.
+    round: amon.gfx.Vec3 = amon.gfx.Vec3 {}
+}
 
 /// `up` = del puño a la cabeza de la herramienta; `edge` = hacia dónde corta (o la punta de la lanza).
 pub fn swing_pose(at: [f64; 3], up: [f64; 3], edge: [f64; 3]) -> SwingPose {
@@ -108,6 +116,8 @@ pub struct Swing {
     total: f64 = 0.8
     outcome: amon.game.Contact = .Air
     back_hand: bool = false
+    /// Segundos que espera clavado en el contacto si nadie dijo qué tocó.
+    patience: f64 = PATIENCE
     /// Desde dónde se vuelve cuando se corta a la mitad.
     from: SwingPose = SwingPose { at: amon.gfx.Vec3 {}, turn: amon.gfx.Quat {} }
 }
@@ -140,7 +150,7 @@ pub fn Swing.step(mut s: Swing, dt: f64) {
     if s.phase == .Rest { return }
     s.clock += dt
     match s.phase {
-        .Going => { if s.clock > s.contact + PATIENCE { s.land(.Air) } }
+        .Going => { if s.clock > s.contact + s.patience { s.land(.Air) } }
         .Done => { if s.clock >= s.total - s.contact { s.phase = .Rest } }
         .Back => { if s.clock >= CANCEL_SECONDS { s.phase = .Rest } }
         .Rest => {}
@@ -158,12 +168,13 @@ const LOAD: f64 = 0.64
 
 /// Dónde está la herramienta y cuánto se acomodó el antebrazo al golpe (0 a 1). `rest` = en la cadera.
 pub fn Swing.pose(s: Swing, item: u8, rest: SwingPose) -> (SwingPose, f64) {
-    let (at, reach) = s.track(item, rest)
+    let (at, reach) = s.along(path_of(item, s.back_hand), rest)
     // El antebrazo está acomodado para el golpe de derecha: en el revés queda como venía.
     (at, if s.back_hand && item == amon.protocol.ItemId.MACHETE { 0.0 } else { reach })
 }
-priv fn Swing.track(s: Swing, item: u8, rest: SwingPose) -> (SwingPose, f64) {
-    let .Some(p) = path_of(item, s.back_hand) else { return (rest, 0.0) }
+/// Lo mismo por cualquier camino: el que se ve desde los ojos o el del cuerpo entero (`deeds.blood`).
+pub fn Swing.along(s: Swing, path: Option<SwingPath>, rest: SwingPose) -> (SwingPose, f64) {
+    let .Some(p) = path else { return (rest, 0.0) }
     match s.phase {
         .Rest => (rest, 0.0)
         .Back => { let k = smooth(s.clock / CANCEL_SECONDS); (blend(s.from, rest, k), 0.0) }
@@ -174,7 +185,7 @@ priv fn Swing.track(s: Swing, item: u8, rest: SwingPose) -> (SwingPose, f64) {
                 let up = smooth(t / (LOAD * p.lift))
                 let hang = part(t, LOAD * p.lift, LOAD)
                 let over = before(p.back, p.touch, 0.06 * p.weight * smooth(hang))
-                return (blend(s.from, over, up), 0.0)
+                return (curved(s.from, over, up, p.round), 0.0)
             }
             let q = (t - LOAD) / (1.0 - LOAD)
             // Cae acelerando: casi todo el recorrido se hace en los últimos cuadros. La muñeca suelta la cabeza al final.
@@ -187,6 +198,24 @@ priv fn Swing.track(s: Swing, item: u8, rest: SwingPose) -> (SwingPose, f64) {
             (SwingPose { at: at.add(amon.gfx.vec3(0.02 * bow, 0.035 * bow, -0.03 * bow)), turn: top.turn.slerp(p.touch.turn, snap) }, snap)
         }
         .Done => after(s, p, rest)
+    }
+}
+
+/// Cuánto metió el cuerpo: −1 con todo cargado atrás, 0 en reposo, 1 en el contacto y un poco más si siguió de largo.
+pub fn Swing.drive(s: Swing) -> f64 {
+    let rest = (s.total - s.contact) * 0.94
+    match s.phase {
+        .Rest => 0.0
+        .Back => 0.0
+        .Going => {
+            let t = (s.clock / s.contact).min(1.0)
+            // La cadera arranca antes que la mano.
+            if t < LOAD * 0.9 { -smooth(t / (LOAD * 0.8)) } else { -1.0 + 2.0 * smooth((t - LOAD * 0.9) / (1.0 - LOAD * 0.9)) }
+        }
+        .Done => {
+            let through = if s.outcome == .Air { 0.30 * smooth(s.clock / 0.14) } else { 0.08 * smooth(s.clock / 0.05) }
+            (1.0 + through) * (1.0 - smooth(part(s.clock, 0.16, rest)))
+        }
     }
 }
 
@@ -205,7 +234,7 @@ priv fn after(s: Swing, p: SwingPath, rest: SwingPose) -> (SwingPose, f64) {
                 return (blend(p.touch, p.past, out), 1.0)
             }
             let home = smooth(part(t, through, end))
-            (blend(p.past, rest, home), 1.0 - home)
+            (curved(p.past, rest, home, p.round), 1.0 - home)
         }
         .Bite => {
             // Entra unos centímetros más, tiembla clavada, se la arranca y vuelve.
@@ -222,7 +251,7 @@ priv fn after(s: Swing, p: SwingPath, rest: SwingPose) -> (SwingPose, f64) {
                 return (blend(stuck, pulled, k * k), 1.0 - 0.25 * k * k)
             }
             let home = smooth(part(t, free, end))
-            (blend(pulled, rest, home), 0.75 * (1.0 - home))
+            (curved(pulled, rest, home, p.round), 0.75 * (1.0 - home))
         }
         .Bounce => {
             // Frena en seco, con un temblor en la muñeca, y salta para atrás más rápido de lo que vuelve.
@@ -238,7 +267,7 @@ priv fn after(s: Swing, p: SwingPath, rest: SwingPose) -> (SwingPose, f64) {
                 return (blend(jarred, thrown, out), 1.0 - 0.45 * out)
             }
             let home = smooth(part(t, hop, end))
-            (blend(thrown, rest, home), 0.55 * (1.0 - home))
+            (curved(thrown, rest, home, p.round), 0.55 * (1.0 - home))
         }
         .Soft => {
             if t < stop { return (blend(p.touch, p.past, 0.12 * t / stop), 1.0) }
@@ -249,7 +278,7 @@ priv fn after(s: Swing, p: SwingPath, rest: SwingPose) -> (SwingPose, f64) {
             }
             let slow = blend(p.touch, p.past, 0.82)
             let home = smooth(part(t, through, end))
-            (blend(slow, rest, home), 1.0 - home)
+            (curved(slow, rest, home, p.round), 1.0 - home)
         }
     }
 }

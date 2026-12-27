@@ -270,6 +270,7 @@ pub fn Entities.frame(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx
             if e.rig.parts > 0 { e.players[i].figure = e.rig.figure(mut e.dice) }
         }
         let shape = e.shape_of(mut r, mut a, i)
+        e.players[i].away = amon.gfx.vec3(e.players[i].view.x, e.players[i].view.y, e.players[i].view.z).distance(r.camera.position)
         e.players[i].step(e.rig, dt)
         let item = held_index(e.players[i].view.item)
         // Con las manos vacías mientras baja el modelo.
@@ -330,10 +331,14 @@ pub fn Entities.frame(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx
     for s in e.field.scuffs { e.debris.scuff(s) }
     e.field.scuffs.clear()
     e.field.draw(mut r, e.look)
+    // Primero avanza la mano: en este paso puede terminar de guardar lo de antes y sacar otra cosa.
+    e.view.step(dt, mut e.dice)
     let item = held_index(e.view.item)
     let _ = item_ready(mut e, mut r, mut a, item, 0)
+    // Lo que está por salir se pide mientras se guarda lo otro.
+    let coming = held_index(e.view.coming())
+    if coming != item { let _ = item_ready(mut e, mut r, mut a, coming, 0) }
     let _ = e.dress(mut r, mut a)
-    e.view.step(dt, mut e.dice)
     e.hands.draw(mut r, e.view, e.look, e.items[item].parts[0], e.arrow)
     if e.shot_waiting {
         e.shot_waiting = false
@@ -369,7 +374,7 @@ pub fn Entities.set_worn(mut e: Entities, id: u32, worn: [u8; 4]) { if player_at
 /// Golpe o disparo de otro jugador.
 pub fn Entities.player_used(mut e: Entities, id: u32, shot: bool) {
     let .Some(i) = player_at(e, id) else { return }
-    e.players[i].kick = 1.0
+    if shot { e.players[i].kick = 1.0 } else { e.players[i].does(amon.protocol.PlayerAct.SWING, 0) }
     let v = e.players[i].view
     if !shot || !amon.game.is_firearm(v.item) { return }
     let reach = 0.62 + muzzle_of(v.item)
@@ -378,6 +383,8 @@ pub fn Entities.player_used(mut e: Entities, id: u32, shot: bool) {
     let eyes = amon.sim.eye_height(v.flags & amon.protocol.PlayerFlag.CROUCHING != 0)
     e.effects.muzzle(amon.gfx.vec3(v.x - v.yaw.sin() * flat, v.y + eyes - 0.15 + v.pitch.sin() * reach, v.z - v.yaw.cos() * flat))
 }
+/// Lo que hace con las manos, avisado por el servidor (`PlayerAct`, `arg` según cuál).
+pub fn Entities.player_does(mut e: Entities, id: u32, act: u8, arg: u8) { if player_at(e, id) is .Some(i) { e.players[i].does(act, arg) } }
 pub fn Entities.remove_player(mut e: Entities, id: u32) {
     let .Some(i) = player_at(e, id) else { return }
     let v = e.players[i].view
@@ -422,6 +429,15 @@ pub fn Entities.set_slope(mut e: Entities, id: u32, patch: Patch) {
     let .Some(i) = player_at(e, id) else { return }
     e.players[i].lying = lying_on(patch, e.players[i].view.y)
 }
+/// Hacia dónde le toca caer al que acaba de morir; `None` = ya se decidió, o no está muerto.
+pub fn Entities.fall_way(e: Entities, id: u32) -> Option<amon.gfx.Vec3> {
+    let .Some(i) = player_at(e, id) else { return .None }
+    let p = e.players[i]
+    if p.fall.settled || !p.has(amon.protocol.PlayerFlag.DEAD) { return .None }
+    .Some(p.fall_way())
+}
+/// Cae hacia `way`, con los pies corridos `slide`: quien llama ya miró que ahí entre.
+pub fn Entities.fall_to(mut e: Entities, id: u32, way: amon.gfx.Vec3, slide: amon.gfx.Vec3) { if player_at(e, id) is .Some(i) { e.players[i].fall_to(way, slide) } }
 /// La persona la está agarrando: cuando el servidor la saque, sube con la mano en vez de desaparecer.
 pub fn Entities.lift_bag(mut e: Entities, id: u32) { for b in mut e.bags { if b.id == id { b.mine = 1.0 } } }
 pub fn Entities.remove_bag(mut e: Entities, id: u32) {
@@ -467,9 +483,9 @@ pub fn Entities.set_ghost(mut e: Entities, ghost: Option<Ghost>) {
     e.ghost = ghost
 }
 /// De qué casilla es lo que se tiene: dos armas iguales son dos armas. Va antes que `set_held`.
-pub fn Entities.set_slot(mut e: Entities, slot: u8) { e.view.set_slot(slot) }
+pub fn Entities.set_slot(mut e: Entities, slot: u8) { e.view.wanted_slot = slot }
 /// Arma en la mano propia.
-pub fn Entities.set_held(mut e: Entities, item: u8, visible: bool) { e.view.set_held(item, visible) }
+pub fn Entities.set_held(mut e: Entities, item: u8, visible: bool) { e.view.swap_to(item, visible) }
 /// La antorcha propia está prendida: lo dice el servidor.
 pub fn Entities.set_torch(mut e: Entities, lit: bool) { e.view.lit = lit }
 pub fn Entities.set_motion(mut e: Entities, speed: f64, grounded: bool, aiming: bool, turn_x: f64, turn_y: f64) { e.view.set_motion(speed, grounded, aiming, turn_x, turn_y) }
@@ -504,7 +520,13 @@ pub fn Entities.shoot(mut e: Entities) {
     e.view.shoot(mut e.dice)
     e.shot_waiting = true
 }
-/// Empieza una recarga, o a usar lo que se tiene en la mano.
+/// Empieza a comer, tomar o curarse con lo que tiene en la mano: el gesto dura lo mismo que la acción.
+pub fn Entities.use_item(mut e: Entities, seconds: f64) { e.view.use_item(seconds) }
+/// Si todavía lo está usando: cortado a la mitad, la mano lo suelta.
+pub fn Entities.set_using(mut e: Entities, using: bool) { e.view.set_using(using) }
+/// Mira de cerca lo que tiene en la mano.
+pub fn Entities.inspect(mut e: Entities) { e.view.inspect() }
+/// Empieza una recarga.
 pub fn Entities.reload(mut e: Entities, seconds: f64) { e.view.reload(seconds) }
 /// Cuántas quedan cargadas en el arma: sin ninguna, la corredera queda atrás y la ballesta, floja.
 pub fn Entities.set_loaded(mut e: Entities, loaded: u32) { e.view.set_loaded(loaded) }
@@ -522,7 +544,7 @@ pub fn Entities.impact(mut e: Entities, kind: u8, x: f64, y: f64, z: f64) {
         // Al jugador más cercano al golpe se le sacude el cuerpo.
         for i in 0..e.players.len() {
             let v = e.players[i].view
-            if (v.x - x).hypot(v.z - z) < 0.7 && y > v.y - 0.2 && y < v.y + 2.1 { e.players[i].hurt = true }
+            if (v.x - x).hypot(v.z - z) < 0.7 && y > v.y - 0.2 && y < v.y + 2.1 { e.players[i].shove(x, y, z) }
         }
         e.wildlife.struck(x, y, z)
     }

@@ -1,0 +1,133 @@
+/// Lo que los demás ven hacer a un jugador (`Doing`). Ana es la conexión 1 y Beto, al lado, la 2.
+namespace amon.server
+
+priv fn ac_pair() -> Gt {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let _ = gt_join(mut h, "Beto", 2, 6.0, 0.0)
+    gt_empty(mut h, a)
+    gt_set_slot(mut h, a, 0, amon.protocol.ItemId.STONE_HATCHET, 1, 0)
+    gt_run(mut h, 1000.0)
+    ac_forget(mut h)
+    h
+}
+priv fn ac_forget(mut h: Gt) { for c in 1u32..=h.clients.len().to_u32() { gt_clear(mut h, c) } }
+/// Lo que vio `c` de otro, en orden.
+priv fn ac_seen(h: Gt, c: u32) -> Vec<(u8, u8)> {
+    let out: Vec<(u8, u8)> = []
+    for m in h.clients[c - 1].inbox { if m is .Doing { id, act, arg } { if id == gt_id(h, 1) { out.push((act, arg)) } } }
+    out
+}
+const AC: [u8; 9] = [
+    amon.protocol.PlayerAct.SWING, amon.protocol.PlayerAct.STRIKE, amon.protocol.PlayerAct.USE, amon.protocol.PlayerAct.STOP, amon.protocol.PlayerAct.TOUCH,
+    amon.protocol.PlayerAct.PUSH, amon.protocol.PlayerAct.LIFT, amon.protocol.PlayerAct.FORCE, amon.protocol.PlayerAct.PLACE,
+]
+
+test "un golpe: los demás ven subir el brazo y dónde termina; el que pega no recibe nada" {
+    let h = ac_pair()
+    gt_say(mut h, 1, .SwingStart)
+    gt_run(mut h, 300.0)
+    assert ac_seen(h, 2) == [(AC[0], 0)]
+    gt_say(mut h, 1, .Swing { yaw: 0.0, pitch: -1.4, time: 0 })
+    gt_run(mut h, 100.0)
+    assert ac_seen(h, 2) == [(AC[0], 0), (AC[1], amon.protocol.ImpactKind.DIRT)]
+    // El aviso no lleva respuesta; el golpe, sí.
+    assert ac_seen(h, 1).is_empty() && gt_codes(h, 1) == [amon.protocol.ActionCode.OK]
+    gt_run(mut h, 1000.0)
+    ac_forget(mut h)
+    gt_say(mut h, 1, .Swing { yaw: 0.0, pitch: 1.2, time: 0 })
+    gt_run(mut h, 100.0)
+    // Sin aviso, el golpe se ve igual: no avisar no esconde nada.
+    assert ac_seen(h, 2) == [(AC[1], 0)]
+}
+
+test "amagar sin parar no se ve más seguido que un golpe, ni acelera ni frena la cadencia" {
+    let h = ac_pair()
+    for _ in 0u32..20 {
+        gt_say(mut h, 1, .SwingStart)
+        gt_run(mut h, 100.0)
+    }
+    assert ac_seen(h, 2).len() <= 3
+    ac_forget(mut h)
+    gt_say(mut h, 1, .Swing { yaw: 0.0, pitch: 1.2, time: 0 })
+    gt_ticks(mut h, 1)
+    gt_say(mut h, 1, .SwingStart)
+    gt_say(mut h, 1, .Swing { yaw: 0.0, pitch: 1.2, time: 0 })
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, 1) == [amon.protocol.ActionCode.OK, amon.protocol.ActionCode.TOO_FAST]
+    // El brazo todavía no podía subir: ese aviso no se cuenta.
+    assert ac_seen(h, 2) == [(AC[1], 0)]
+}
+
+test "sin nada que golpee, o muerto, no hay aviso" {
+    for dead in [false, true] {
+        let h = ac_pair()
+        if dead { let i = gt_row(h, 1); h.game.core.players.rows[i].dead = true } else { gt_set_slot(mut h, 1, 0, amon.protocol.ItemId.PISTOL_9MM, 1, 0); gt_run(mut h, 1000.0) }
+        ac_forget(mut h)
+        gt_say(mut h, 1, .SwingStart)
+        gt_run(mut h, 100.0)
+        assert ac_seen(h, 2).is_empty()
+    }
+}
+
+test "vendarse se ve empezar; si termina no hay corte, y si lo cortan, sí" {
+    for how in 0u32..4 {
+        let h = ac_pair()
+        gt_set_slot(mut h, 1, 1, amon.protocol.ItemId.BANDAGE, 3, 0)
+        let i = gt_row(h, 1)
+        h.game.core.players.rows[i].hp = 40
+        gt_say(mut h, 1, .SelectSlot { slot: 1 })
+        gt_run(mut h, 100.0)
+        ac_forget(mut h)
+        gt_say(mut h, 1, .UseItem { slot: 1 })
+        gt_run(mut h, 300.0)
+        assert ac_seen(h, 2) == [(AC[2], amon.protocol.ItemId.BANDAGE)]
+        match how {
+            1 => gt_say(mut h, 1, .SelectSlot { slot: 0 })
+            2 => hurt_direct(mut h.game.core, gt_id(h, 1), 5.0, Blame { item: 0, from_x: 0.0, from_z: 0.0 })
+            3 => hurt_direct(mut h.game.core, gt_id(h, 1), 500.0, Blame { item: 0, from_x: 0.0, from_z: 0.0 })
+            _ => {}
+        }
+        gt_run(mut h, 8000.0)
+        assert ac_seen(h, 2) == (if how == 0 { [(AC[2], amon.protocol.ItemId.BANDAGE)] } else { [(AC[2], amon.protocol.ItemId.BANDAGE), (AC[3], 0)] })
+    }
+}
+
+test "cajas, puertas y piezas: cada una con su gesto, y forzar dura hasta que se suelta" {
+    let h = ac_pair()
+    let s = gt_state(h, 1)
+    let crate = gt_piece(mut h, amon.protocol.PieceKind.MILITARY_CRATE, s.x, s.y, s.z - 1.3, 1000)
+    let door = gt_piece(mut h, amon.protocol.PieceKind.DOOR, s.x + 1.2, s.y, s.z, 200)
+    ac_forget(mut h)
+    gt_say(mut h, 1, .Use { piece_id: crate, action: amon.protocol.UseAction.FORCE, code: "" })
+    gt_run(mut h, 300.0)
+    gt_say(mut h, 1, .Use { piece_id: crate, action: amon.protocol.UseAction.LET_GO, code: "" })
+    gt_run(mut h, 100.0)
+    assert ac_seen(h, 2) == [(AC[7], 0), (AC[3], 0)]
+    ac_forget(mut h)
+    gt_say(mut h, 1, .Use { piece_id: crate, action: amon.protocol.UseAction.FORCE, code: "" })
+    gt_run(mut h, 1500.0)
+    assert ac_seen(h, 2) == [(AC[7], 0), (AC[3], 0)]
+    gt_say(mut h, 1, .CloseContainer)
+    gt_run(mut h, 500.0)
+    ac_forget(mut h)
+    gt_say(mut h, 1, .Use { piece_id: crate, action: amon.protocol.UseAction.OPEN, code: "" })
+    gt_run(mut h, 500.0)
+    gt_say(mut h, 1, .Use { piece_id: door, action: amon.protocol.UseAction.TOGGLE, code: "" })
+    gt_run(mut h, 100.0)
+    // Lo rechazado no se ve.
+    gt_say(mut h, 1, .Use { piece_id: door, action: amon.protocol.UseAction.OPEN, code: "" })
+    gt_run(mut h, 100.0)
+    assert ac_seen(h, 2) == [(AC[4], 0), (AC[5], 0)]
+}
+
+test "el que está lejos no se entera" {
+    let h = ac_pair()
+    let x = h.flat.x + amon.config.RADIUS_ENTITIES + 60.0
+    let i = gt_row(h, 2)
+    h.game.core.players.rows[i].state.x = x
+    ac_forget(mut h)
+    gt_say(mut h, 1, .SwingStart)
+    gt_ticks(mut h, 1)
+    assert ac_seen(h, 2).is_empty()
+}

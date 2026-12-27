@@ -110,6 +110,23 @@ const RECIPES: Readonly<Record<string, Recipe>> = {
   potato: { scans: [], looks: ['tuber'] },
   roast_potato: { scans: [], looks: ['char'] },
   canteen: { scans: [], looks: ['blanket', 'hide', 'ingot', 'string', 'worn'] },
+  // Lo que se junta, la munición y los polvos: en la mano, lo mismo que muestra su ícono.
+  wood: { scans: [], looks: ['bark', 'string'] },
+  stone: { scans: [], looks: ['flint'] },
+  metal_ore: { scans: [], looks: ['ingot', 'rust'] },
+  sulfur: { scans: [], looks: ['coal', 'sulfur'] },
+  cloth: { scans: [], looks: ['sack'] },
+  metal: { scans: [], looks: ['ingot'] },
+  sulfur_powder: { scans: [], looks: ['sack', 'sulfur'] },
+  charcoal: { scans: [], looks: ['coal'] },
+  gunpowder: { scans: [], looks: ['powder', 'sack'] },
+  scrap: { scans: [], looks: ['rust', 'worn'] },
+  arrows: { scans: [], looks: ['flint', 'string', 'wood'] },
+  ammo_9mm: { scans: [], looks: ['brass', 'copper', 'olive'] },
+  shell: { scans: [], looks: ['brass', 'red'] },
+  ammo_762: { scans: [], looks: ['brass', 'copper', 'string'] },
+  leather: { scans: [], looks: ['burnt', 'hide'] },
+  animal_fat: { scans: [], looks: ['tallow'] },
   icon_metal: { scans: [], looks: ['ingot'] },
   icon_sulfur_powder: { scans: [], looks: ['sulfur'] },
   icon_charcoal: { scans: [], looks: ['coal'] },
@@ -137,7 +154,7 @@ const STARS: Readonly<Record<string, string>> = { hammer: 'cross_pein_hammer', h
 
 const textureSize = (name: string): Record<string, number> => Object.fromEntries([
   // La comida mide diez centímetros: con 256 sobra.
-  ...Object.keys(MATERIALS).map((material) => [material, FINE.includes(material) || ([...FOOD, ...MEALS] as readonly string[]).includes(name) ? 256 : 512]),
+  ...Object.keys(MATERIALS).map((material) => [material, FINE.includes(material) || ([...FOOD, ...MEALS, ...HANDFULS] as readonly string[]).includes(name) ? 256 : 512]),
   // Bisagras y tirantes: poca cosa al lado del cajón.
   ...(name === 'small_box' ? [['worn', 256]] : name === 'scrap_crate' ? [['planks', 256]] : []),
   ...ACCESSORIES.filter((id) => STARS[name] !== id).map((id) => [`m_${id}`, 256]),
@@ -193,6 +210,12 @@ const buildAll = (script: NonNullable<ModelSpec['script']>): Promise<void> =>
 /** Lo que se come o se toma, con modelo para la mano. */
 export const MEALS = ['raw_meat', 'roast_meat'] as const
 export const FOOD = ['can', 'hot_can', 'berries', 'potato', 'roast_potato', 'canteen'] as const
+/** Recursos, munición y polvos. */
+export const HANDFULS = [
+  'wood', 'stone', 'metal_ore', 'sulfur', 'cloth', 'metal', 'sulfur_powder', 'charcoal', 'gunpowder',
+  'scrap', 'arrows', 'ammo_9mm', 'shell', 'ammo_762', 'leather', 'animal_fat',
+] as const
+export const buildHandfuls = (): Promise<void> => buildItems('arms.py', HANDFULS.map((name) => ({ name, limits: MODELS[`models/weapons/${name}.glb`]?.limits ?? [], target: join(ASSETS_DIR, `models/weapons/${name}.glb`) })))
 export const buildFood = (): Promise<void> => buildItems('arms.py', [...FOOD, ...MEALS].map((name) => ({ name, limits: MODELS[`models/weapons/${name}.glb`]?.limits ?? [], target: join(ASSETS_DIR, `models/weapons/${name}.glb`) })))
 export const buildArms = (): Promise<void> => buildAll('arms.py')
 export const buildPlaceables = async (): Promise<void> => { await buildAll('placeables.py'); await buildAll('security.py') }

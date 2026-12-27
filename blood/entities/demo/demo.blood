@@ -30,6 +30,9 @@ pub struct State {
     gesture: amon.entities.Gesture = .Touch
     gesture_end: f64 = 99.0
     gesture_calm: bool = false
+    /// Usar, mirar, sacar o guardar, quieto a los tantos segundos (negativo = nada).
+    doing_at: f64 = -1.0
+    doing: u32 = 0
     /// Campo de visión pedido para mirar un gesto.
     gesture_fov: f64 = 70.0
     post: u32 = 0
@@ -44,6 +47,8 @@ pub struct State {
     look: u32 = 0
     shown: u32 = 0
     look_since: f64 = 0.0
+    /// La fila congelada (`reel.blood`); `act` 0 = no hay.
+    reel: Reel = Reel {}
 }
 
 const SHOW: [u8; 28] = [
@@ -233,9 +238,15 @@ pub fn frame(h: u64, now: f64) needs { amon.web.Gl, amon.web.Host } {
         turn = amon.gfx.Quat.from_euler_yxz(if s.gesture == .Push { -0.08 } else { -0.62 }, 0.0, 0.0)
         if !aim { fov = s.gesture_fov }
     }
+    let reeling = s.reel.act != 0
     if s.look != 0 {
         eye = PARADE_EYE
         fov = parade_lens(s.look)
+    }
+    if reeling {
+        eye = amon.gfx.vec3(CLEARING, 4.6, 3.4)
+        turn = amon.gfx.Quat.from_euler_yxz(-0.42, 0.0, 0.0)
+        fov = 30.0
     }
     s.r.time = t
     s.r.begin_frame(amon.gfx.Camera { position: eye, rotation: if s.look != 0 { amon.gfx.Quat.from_euler_yxz(-0.10 / (1.0 + s.look.to_f64() % 6.0 / 4.0), 0.0, 0.0) } else { turn }, fov })
@@ -244,9 +255,14 @@ pub fn frame(h: u64, now: f64) needs { amon.web.Gl, amon.web.Host } {
         fog_color: amon.gfx.vec3(0.62, 0.7, 0.8), fog_density: if s.look == 0 { 0.004 } else { 0.0008 }, fog_height: 170.0, exposure: 0.92
     }
     for i in 0..3 { s.r.aim_cascade(i) }
-    if s.look == 0 { act(mut s, t) }
-    parade(mut s, t)
-    s.e.set_held(item, s.look == 0)
+    if s.look == 0 && !reeling { act(mut s, t) }
+    if reeling { reel_frame(mut s) } else { parade(mut s, t) }
+    if s.pinned != 255 && s.doing_at < 0.0 {
+        // Para la captura, ya arriba: ni guarda lo de antes ni sube.
+        s.e.view.set_held(item, s.look == 0 && !reeling)
+        s.e.view.draw = 1.0
+    } else if s.doing_at < 0.0 { s.e.set_held(item, s.look == 0 && !reeling) }
+    if reeling { dt = 0.0 }
     if amon.game.ranged_of(item) is .Some(def) { s.e.set_loaded(def.magazine) }
     let walking = beat % 40 < 20 && s.pinned == 255
     s.e.set_motion(if walking { 3.2 } else { 0.0 }, true, aim, 0.0, 0.0)
@@ -274,6 +290,10 @@ pub fn frame(h: u64, now: f64) needs { amon.web.Gl, amon.web.Host } {
     }
     if s.gesture_at >= 0.0 {
         act_gesture(mut s, aim)
+        dt = 0.0
+    }
+    if s.doing_at >= 0.0 {
+        act_doing(mut s, item)
         dt = 0.0
     }
     s.e.frame(mut s.r, mut s.a, dt)
@@ -340,6 +360,43 @@ pub fn replay(h: u64, item: u32, ms: f64, kind: u32, aim: u32) {
     s.pinned_aim = aim != 0
     s.acting = ms / 1000.0
     s.acting_kind = kind
+    std.hot.box_put(h, move s)
+}
+
+/// Lo que lleva, desde cero hasta el momento pedido: 0 = lo usa, 1 = lo mira, 2 = lo saca, 3 = lo guarda, 4 = lo usa y lo cortan a mitad.
+priv fn act_doing(mut s: State, item: u8) {
+    s.e.view = amon.entities.View {}
+    let dice = amon.entities.Dice {}
+    s.e.view.set_held(item, true)
+    if amon.game.ranged_of(item) is .Some(def) { s.e.set_loaded(def.magazine) }
+    if s.doing != 2 { for _ in 0..90 { s.e.view.step(1.0 / 60.0, mut dice) } }
+    let total = (amon.game.use_ms_of(item) ?? 2000.0) / 1000.0
+    match s.doing {
+        0 | 4 => s.e.view.use_item(total)
+        1 => s.e.view.inspect()
+        3 => {
+            s.e.set_slot(1)
+            s.e.set_held(amon.protocol.ItemId.ROCK, true)
+        }
+        _ => {}
+    }
+    let at: f64 = 0.0
+    while at < s.doing_at {
+        s.e.view.step(1.0 / 120.0, mut dice)
+        at += 1.0 / 120.0
+        if s.doing == 4 && at > total * 0.5 { s.e.set_using(false) }
+    }
+}
+/// Pide uno de esos; `ms` negativo = lo suelta.
+pub fn doing(h: u64, item: u32, which: u32, ms: f64, hands: u32) {
+    let s = std.hot.box_take<State>(h)
+    s.e.wear(hands.to_u64())
+    s.pinned = item.to_u8()
+    s.pinned_aim = false
+    s.frozen = -1.0
+    s.gesture_at = -1.0
+    s.doing = which
+    s.doing_at = ms / 1000.0
     std.hot.box_put(h, move s)
 }
 

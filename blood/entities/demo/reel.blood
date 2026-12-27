@@ -1,0 +1,145 @@
+/// Una fila de personas haciendo lo mismo, cada una congelada un momento después que la anterior: la tira entera en un cuadro.
+namespace amon.entities.demo
+
+const REEL: u64 = 12
+/// Qué hacen: un `PlayerAct`, o uno de estos.
+const REEL_DIE: u32 = 20
+const REEL_HURT: u32 = 21
+/// Arranca a correr, frena, salta y cae.
+const REEL_MOVE: u32 = 22
+const REEL_JUMP: u32 = 23
+
+@derive(Copy)
+pub struct Reel {
+    pub act: u32 = 0
+    pub arg: u8 = 0
+    pub item: u8 = 0
+    /// Segundos del primero al último, y entre pasos de la cuenta.
+    pub from: f64 = 0.0
+    pub to: f64 = 1.0
+    pub flags: u8 = 0
+    /// Hacia dónde miran: 0 = de frente a quien mira.
+    pub turn: f64 = 0.0
+    /// De qué lado viene el golpe, en radianes desde el frente.
+    pub side: f64 = 0.0
+    pub person: u8 = 0
+    pub dressed: bool = false
+    pub pitch: f64 = 0.0
+    done: bool = false
+}
+
+/// Ropa entera, para ver si algo se atraviesa.
+const REEL_CLOTHES: [u8; 4] = [amon.protocol.ItemId.WOOL_HAT, amon.protocol.ItemId.COAT, amon.protocol.ItemId.PANTS, amon.protocol.ItemId.BOOTS]
+
+priv fn reel_view(reel: Reel, k: u64, t: f64) -> amon.entities.PlayerView {
+    let row = (k / 6).to_f64()
+    let base = amon.entities.PlayerView { x: CLEARING + (k % 6).to_f64() * 1.35 - 3.37, y: 0.0, z: -5.0 - row * 4.2, yaw: FACING + reel.turn, pitch: reel.pitch, flags: reel.flags | amon.protocol.PlayerFlag.GROUNDED, item: reel.item }
+    let ahead = amon.gfx.vec3(-base.yaw.sin(), 0.0, -base.yaw.cos())
+    let dead = amon.protocol.PlayerFlag.DEAD
+    if reel.act == REEL_DIE && t >= 0.0 { return amon.entities.PlayerView { flags: base.flags | dead, ..base } }
+    if reel.act == REEL_MOVE && t > 0.0 {
+        // Un segundo corriendo, con la entrada y la frenada de `sim`.
+        let run = 5.8 * ((t / 0.12).min(1.0) * (1.0 - ((t - 1.0) / 0.12).max(0.0).min(1.0)))
+        // Corre en el lugar: el cuerpo lee la velocidad de `reel_step`.
+        return amon.entities.PlayerView { flags: base.flags | (if run > 4.0 { amon.protocol.PlayerFlag.RUNNING } else { 0 }), ..base }
+    }
+    if reel.act == REEL_JUMP && t > 0.0 {
+        let up = (6.4 * t - 10.0 * t * t).max(0.0)
+        return amon.entities.PlayerView { y: up, flags: if up > 0.0 { 0 } else { base.flags }, x: base.x + ahead.x * 0.0, ..base }
+    }
+    base
+}
+
+/// La gente aparece un cuadro; al siguiente, con sus cuerpos ya armados, cada uno se adelanta hasta su momento.
+priv fn reel_frame(mut s: State) {
+    let reel = s.reel
+    if s.shown != REEL_SHOWN {
+        for id in FIRST..LAST { s.e.remove_player(id) }
+        s.shown = REEL_SHOWN
+    }
+    if reel.done { return }
+    let ready = true
+    for k in 0..REEL {
+        let id = FIRST + k.to_u32()
+        s.e.set_player(id, reel_view(reel, k, -1.0))
+        s.e.set_person(id, reel.person)
+        if reel.dressed { s.e.set_worn(id, REEL_CLOTHES) }
+        for p in s.e.players { if p.id == id && p.figure.actions.len() == 0 { ready = false } }
+    }
+    if !ready { return }
+    s.reel.done = true
+    for i in 0..s.e.players.len() {
+        if s.e.players[i].id < FIRST { continue }
+        let k = (s.e.players[i].id - FIRST).to_u64()
+        let goal = reel.from + (reel.to - reel.from) * k.to_f64() / (REEL - 1).to_f64()
+        let dt = 1.0 / 120.0
+        // Todos arrancan en el mismo punto del vaivén.
+        for a in 0..5 { s.e.players[i].figure.actions[a].time = 0.0 }
+        let t: f64 = -0.6
+        let struck = false
+        let started = false
+        while t < goal - 1e-9 {
+            if t >= 0.0 && !started {
+                started = true
+                if reel.act <= 9 && reel.act > 0 { s.e.player_does(s.e.players[i].id, reel.act.to_u8(), if reel.act == 3 { reel.item } else { 0 }) }
+                if reel.act == REEL_HURT || reel.act == REEL_DIE {
+                    let v = s.e.players[i].view
+                    let a = v.yaw + reel.side
+                    s.e.impact(amon.protocol.ImpactKind.FLESH, v.x - a.sin() * 0.3, v.y + 1.35, v.z - a.cos() * 0.3)
+                }
+            }
+            if reel.act == 1 && !struck && amon.game.swing_of(reel.item) is .Some(def) && t >= def.contact_ms / 1000.0 {
+                struck = true
+                s.e.player_does(s.e.players[i].id, amon.protocol.PlayerAct.STRIKE, reel.arg)
+            }
+            let v = reel_view(reel, k, t)
+            if reel.act == REEL_MOVE {
+                // Se corre el mundo bajo los pies: se le resta lo andado a la posición anterior.
+                let run = if t > 0.0 { 5.8 * ((t / 0.12).min(1.0) * (1.0 - ((t - 1.0) / 0.12).max(0.0).min(1.0))) } else { 0.0 }
+                s.e.players[i].last_x = v.x + v.yaw.sin() * run * dt
+                s.e.players[i].last_z = v.z + v.yaw.cos() * run * dt
+            }
+            s.e.players[i].view = v
+            s.e.players[i].step(s.e.rig, dt)
+            if reel.act == REEL_DIE && t >= 0.0 && !s.e.players[i].fall.settled {
+                let way = s.e.players[i].fall_way()
+                s.e.players[i].fall_to(way, amon.gfx.Vec3 {})
+            }
+            t += dt
+        }
+    }
+}
+const REEL_SHOWN: u32 = 99
+
+/// Pide una fila; `act` 0 = vuelve a la escena de siempre.
+pub fn reel(h: u64, reel: Reel) {
+    let s = std.hot.box_take<State>(h)
+    for id in FIRST..LAST { s.e.remove_player(id) }
+    s.reel = reel
+    s.look = 0
+    s.shown = 0
+    std.hot.box_put(h, move s)
+}
+
+/// Veinte personas haciendo cosas distintas, `frames` cuadros de 1/60: la página le toma el tiempo. Es lo que cuestan los cuerpos en
+/// la CPU; dibujarlos cuesta lo mismo, hagan lo que hagan. `busy` 0 = quietas.
+pub fn crowd(h: u64, frames: u32, busy: u32) {
+    let s = std.hot.box_take<State>(h)
+    let dice = amon.entities.Dice {}
+    let tools: [u8; 5] = [amon.protocol.ItemId.STONE_HATCHET, amon.protocol.ItemId.STONE_PICKAXE, amon.protocol.ItemId.CAN, amon.protocol.ItemId.SMG, amon.protocol.ItemId.ROCK]
+    let people: Vec<amon.entities.Player> = []
+    for k in 0u32..20 {
+        let p = amon.entities.Player.new(k + 1, amon.entities.PlayerView { x: k.to_f64(), y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, flags: amon.protocol.PlayerFlag.GROUNDED, item: tools[k % 5] })
+        p.figure = s.e.rig.figure(mut dice)
+        people.push(p)
+    }
+    for n in 0..frames {
+        for k in 0u32..20 {
+            if busy != 0 && (n + k * 3) % 50 == 0 && people[k].view.item != amon.protocol.ItemId.SMG { crowd_act(mut people[k]) }
+            people[k].view.z -= if k % 2 == 0 { 0.05 } else { 0.0 }
+            people[k].step(s.e.rig, 1.0 / 60.0)
+        }
+    }
+    std.hot.box_put(h, move s)
+}
+priv fn crowd_act(mut p: amon.entities.Player) { if p.view.item == amon.protocol.ItemId.CAN { p.does(amon.protocol.PlayerAct.USE, amon.protocol.ItemId.CAN) } else { p.does(amon.protocol.PlayerAct.SWING, 0) } }

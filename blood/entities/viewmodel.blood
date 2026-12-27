@@ -256,6 +256,20 @@ pub struct View {
     pub pivot: amon.gfx.Mat4 = STAY
     /// El giro de `pivot`.
     turned: amon.gfx.Quat = amon.gfx.Quat {}
+    /// Lo que está comiendo, tomando o poniéndose (`uses.blood`).
+    pub using: Using = Using {}
+    /// Guardando lo de antes, de 0 a 1, y lo que sale después: casilla y objeto.
+    stow: f64 = 0.0
+    next: Option<(u8, u8)> = .None
+    wanted_slot: u8 = 0
+    /// Segundos que lleva mirándolo (negativo = no), y cuánto se nota.
+    looking: f64 = -1.0
+    look_share: f64 = 0.0
+    look_at: Offset = Offset {}
+    /// Los brazos atrasados al arrancar y pasados al frenar.
+    haul: Kick = Kick {}
+    was_speed: f64 = 0.0
+    was_grounded: bool = true
 }
 
 /// Un número que no es de ningún objeto: hace que `set_held` lo saque de nuevo, aunque sea igual al de antes.
@@ -273,6 +287,8 @@ pub fn View.set_held(mut v: View, item: u8, visible: bool) {
     v.item = item
     v.hold = hold_of(item)
     v.draw = 0.0
+    v.looking = -1.0
+    v.using = Using {}
     v.reload_left = 0.0
     v.swing = Swing { back_hand: v.swing.back_hand }
     v.reach = 0.0
@@ -287,6 +303,42 @@ pub fn View.set_held(mut v: View, item: u8, visible: bool) {
     // Se guarda: la que se saque prende de cero.
     v.burn = 0.0
 }
+
+/// Lo mismo que `set_held`, pero guardando primero lo que había. Se llama en cada cuadro con lo que manda el juego.
+pub fn View.swap_to(mut v: View, item: u8, visible: bool) {
+    let same = item == v.item && v.wanted_slot == v.slot
+    if !visible || same || !v.shown() {
+        // Se arrepintió a mitad de guardarlo: vuelve a subir de donde estaba.
+        if v.next.is_some() && same {
+            v.draw = 1.0 - v.stow * 0.6
+            v.stow = 0.0
+        }
+        v.next = .None
+        if !same || !visible {
+            v.stow = 0.0
+            v.set_slot(v.wanted_slot)
+        }
+        v.set_held(item, visible)
+        return
+    }
+    if v.next.is_none() {
+        v.cut_gesture()
+        v.stop_using()
+        v.looking = -1.0
+    }
+    v.next = .Some((v.wanted_slot, item))
+}
+/// Hay algo más urgente que terminar de guardar: lo nuevo ya está en la mano.
+priv fn View.settle(mut v: View) {
+    v.looking = -1.0
+    let .Some((slot, item)) = v.next else { return }
+    v.next = .None
+    v.stow = 0.0
+    v.set_slot(slot)
+    v.set_held(item, v.visible)
+}
+/// Lo que está por salir: conviene tener su modelo listo.
+pub fn View.coming(v: View) -> u8 { if v.next is .Some((_, item)) { item } else { v.item } }
 
 pub fn View.set_motion(mut v: View, speed: f64, grounded: bool, aiming: bool, turn_x: f64, turn_y: f64) {
     v.speed = speed
@@ -310,6 +362,7 @@ priv fn View.resting(v: View) -> SwingPose { SwingPose { at: amon.gfx.vec3(v.hol
 priv fn View.swung_to(v: View) -> SwingPose { v.swing.pose(v.item, v.resting()).0 }
 /// Arranca un golpe: el filo llega en `contact` segundos y el brazo queda libre a los `total`.
 pub fn View.begin_swing(mut v: View, contact: f64, total: f64) {
+    v.settle()
     if !swings(v.item) { return }
     v.cut_gesture()
     let from = v.swung_to()
@@ -322,6 +375,7 @@ pub fn View.cancel_swing(mut v: View) {
     v.swing.cancel(from)
 }
 pub fn View.shoot(mut v: View, mut dice: Dice) {
+    v.settle()
     v.cut_gesture()
     v.kick = 1.0
     v.raised = 0.7
@@ -343,6 +397,7 @@ pub fn View.shoot(mut v: View, mut dice: Dice) {
     v.flash_turn = dice.roll() * std.f64.PI
 }
 pub fn View.reload(mut v: View, seconds: f64) {
+    v.settle()
     v.cut_gesture()
     v.reload_total = seconds.max(0.1)
     v.reload_left = v.reload_total
@@ -352,8 +407,27 @@ pub fn View.reload(mut v: View, seconds: f64) {
     v.cycle_left = 0.0
     v.main_aimed = false
 }
+/// Empieza a usar lo que lleva: comer, tomar, vendarse, inyectarse. Dura `seconds`, igual que en el servidor.
+pub fn View.use_item(mut v: View, seconds: f64) {
+    v.settle()
+    v.cut_gesture()
+    v.using = Using { item: v.item, total: seconds.max(0.1) }
+}
+priv fn View.stop_using(mut v: View) {
+    let now = v.using.pose(v.resting())
+    let free = v.hand()
+    v.using.stop(now, free)
+}
+/// El juego dice si todavía lo está usando: cortado antes de terminar, la mano lo aparta.
+pub fn View.set_using(mut v: View, using: bool) { if !using && v.using.working() && v.using.total - v.using.clock > 0.12 { v.stop_using() } }
+/// Mira de cerca lo que tiene en la mano. Con las manos en algo, no.
+pub fn View.inspect(mut v: View) {
+    if !v.shown() || v.next.is_some() || v.swing.busy() || v.using.busy() || v.reload_left > 0.0 || v.touch.busy() || v.aiming || v.draw < 1.0 { return }
+    v.looking = if v.looking >= 0.0 { -1.0 } else { 0.0 }
+}
 /// Cuántas quedan, según el inventario. Lo que recién se tiró o se cargó en la mano manda por un rato: el servidor contesta después.
 pub fn View.set_loaded(mut v: View, loaded: u32) {
+    if v.next.is_some() { return }
     if (v.filled > 0.0 && loaded == 0) || (v.since < 0.3 && loaded > v.loaded && !v.working()) { return }
     v.loaded = loaded
 }
@@ -364,8 +438,9 @@ pub fn View.working(v: View) -> bool { v.reload_left > 0.0 && is_jointed(v.item)
 /// La mano libre hace un gesto; si ya estaba en otro, arranca desde donde está.
 /// Recargando no hay mano libre: un gesto corto se saltea y forzar espera.
 pub fn View.gesture(mut v: View, which: Gesture) {
+    v.settle()
     v.waiting = v.working() && which == .Force
-    if v.working() { return }
+    if v.working() || v.using.working() { return }
     let now = v.hand()
     v.touch.start(which, now)
 }
@@ -390,6 +465,7 @@ pub fn View.hand_home(v: View) -> SwingPose {
 }
 /// La mano libre haciendo un gesto, contada como izquierda; `None` = está en lo suyo. Con el arco es la derecha: se dibuja espejada.
 pub fn View.hand(v: View) -> Option<HandSeen> {
+    if v.using.busy() { return v.using.hand(v.hand_home(), v.drift) }
     v.touch.hand(v.hand_home(), v.tried_keys ?? keys_of(v.touch.which), v.calm, v.drift, v.aim)
 }
 /// Con la mano vacía no se ve nada, salvo un gesto.
@@ -415,12 +491,22 @@ priv fn stride_of(hold: Hold, two_hands: bool, beat: f64, step: f64) -> Stride {
 pub fn View.step(mut v: View, dt: f64, mut dice: Dice) {
     v.flash_left = (v.flash_left - dt).max(0.0)
     let hold = v.hold
-    v.draw = (v.draw + dt / 0.32).min(1.0)
+    if v.next is .Some((slot, item)) {
+        v.stow += dt / carry_of(v.item).down
+        if v.stow >= 1.0 {
+            v.next = .None
+            v.stow = 0.0
+            v.set_slot(slot)
+            v.set_held(item, v.visible)
+            return v.step(0.0, mut dice)
+        }
+    } else { v.draw = (v.draw + dt / carry_of(v.item).up).min(1.0) }
+    v.using.step(dt)
     v.burn = burn_step(v.burn, v.lit && v.item == amon.protocol.ItemId.TORCH, dt)
     // Al apuntar con mira, el antebrazo cae hacia abajo y afuera.
     v.bend = if hold.sighted { hold.drop + (1.0 - hold.drop) * v.aim } else { hold.drop }
     v.swing.step(dt)
-    let striking = v.swing.busy() || v.tried.is_some()
+    let striking = v.swing.busy() || v.tried.is_some() || v.using.busy()
     v.kick = ease(v.kick, 0.0, dt, 0.07)
     v.since += dt
     v.sight = aim_toward(v.sight, v.aiming && !striking && !v.working(), v.item, dt)
@@ -437,7 +523,24 @@ pub fn View.step(mut v: View, dt: f64, mut dice: Dice) {
         v.back.step(h)
         v.climb.step(h)
         v.roll.step(h)
+        v.haul.step(h)
     }
+    // Los brazos pesan: al arrancar quedan atrás, al frenar siguen de largo y al saltar tardan en despegar.
+    if dt > 0.0 {
+        let pull = ((v.speed - v.was_speed) / dt).max(-45.0).min(45.0)
+        v.haul.push(pull * dt * 0.055)
+        v.was_speed = v.speed
+        if v.was_grounded && !v.grounded && v.rising > 2.0 { v.dip_pace -= 0.42 }
+        v.was_grounded = v.grounded
+    }
+    // Cualquier otra cosa corta la mirada.
+    if v.looking >= 0.0 {
+        v.looking += dt
+        if v.looking > INSPECT_SECONDS || striking || v.aiming || v.reload_left > 0.0 || v.touch.busy() || v.speed > 4.2 { v.looking = -1.0 }
+    }
+    let wanted_look = if v.looking >= 0.0 { 1.0 } else { 0.0 }
+    v.look_share = if wanted_look > v.look_share { 1.0 } else { ease(v.look_share, wanted_look, dt, 0.05) }
+    if v.looking >= 0.0 { v.look_at = inspect_at(v.item, v.looking) }
     v.lean = ease(v.lean, if v.grounded { v.side } else { 0.0 }, dt, 0.15)
     v.lift = ease(v.lift, if v.grounded { 0.0 } else { (-v.rising * 0.006).max(-0.03).min(0.05) }, dt, 0.09)
     v.raised = (v.raised - dt).max(0.0)
@@ -474,13 +577,21 @@ pub fn View.step(mut v: View, dt: f64, mut dice: Dice) {
     let drop = (v.dip * still + v.lift * still) * loose
     // El golpe: lo que se corre la mano de la cadera, y la vuelta que le agrega al arma.
     let still_at = v.resting()
-    let (struck, reach) = v.tried ?? v.swing.pose(v.item, still_at)
+    let (struck, reach) = v.tried ?? (if v.using.busy() { (v.using.pose(still_at), 0.0) } else { v.swing.pose(v.item, still_at) })
     v.reach = reach
     let moved = struck.at.sub(still_at.at)
     let done = 1.0 - v.reload_left / v.reload_total
     // Lo que no es un arma por piezas solo baja y se ladea.
     let tilt = if v.reload_left > 0.0 && !is_jointed(v.item) { ((done * 1.15).min(1.0) * std.f64.PI).sin() } else { 0.0 }
-    let hidden = (1.0 - v.draw) * (1.0 - v.draw)
+    let carry = carry_of(v.item)
+    let (rising, past) = rise_of(v.draw, carry)
+    // Guardar es más corto y va acelerando.
+    let hidden = rising.max(v.stow * v.stow * (3.0 - 2.0 * v.stow))
+    let outward = if hold.left { -1.0 } else { 1.0 }
+    let settle = past * 0.014 * still
+    let haul = v.haul.value * loose * still
+    let seen_at = v.look_at
+    let look = v.look_share
     // Acompaña un gesto. Apuntando no: la mira no se corre.
     let asked = if hold.left { v.touch.clear_bow() } else { v.touch.nudge(support_of(v.item).is_some(), v.calm) }
     let follow = 1.0 - (-dt / 0.022).exp()
@@ -489,13 +600,13 @@ pub fn View.step(mut v: View, dt: f64, mut dice: Dice) {
     let lean_turn = v.nudge.turn.scale(1.0 - aim)
     v.drift = amon.gfx.vec3(bob_x * 0.35 + v.sway_x * 0.25, bob_y * 0.5 - v.sway_y * 0.25, 0.0)
     let at = amon.gfx.vec3(
-        hold.x + (hold.aim_x - hold.x) * aim + bob_x * shake + v.sway_x * 0.4 * loose - lean * 0.0035 + run * stride.x + moved.x + lean_at.x,
-        hold.y + (hold.aim_y - hold.y) * aim + bob_y * shake - v.sway_y * 0.4 * loose - hidden * 0.35 - tilt * 0.09 + drop + run * stride.y + moved.y + lean_at.y,
-        hold.z + (hold.aim_z - hold.z) * aim + v.back.value + run * stride.z + moved.z + lean_at.z)
+        hold.x + (hold.aim_x - hold.x) * aim + bob_x * shake + v.sway_x * 0.4 * loose - lean * 0.0035 + run * stride.x + moved.x + lean_at.x + hidden * carry.side * outward + seen_at.x * look,
+        hold.y + (hold.aim_y - hold.y) * aim + bob_y * shake - v.sway_y * 0.4 * loose - hidden * 0.35 + settle - tilt * 0.09 + drop + run * stride.y + moved.y + lean_at.y - haul.abs() * 0.25 + seen_at.y * look,
+        hold.z + (hold.aim_z - hold.z) * aim + v.back.value + run * stride.z + moved.z + lean_at.z + haul + seen_at.z * look)
     let turn = amon.gfx.Quat.from_euler_yxz(
-        hold.rx + (hold.aim_rx - hold.rx) * aim + v.climb.value - hidden * 0.8 - tilt * 0.35 + v.sway_y * loose + drop * 0.9 + run * stride.rx + lean_turn.x,
-        hold.ry + (hold.aim_ry - hold.ry) * aim + v.sway_x * 1.4 * loose + run * stride.ry + v.roll.value * 0.4 + lean_turn.y,
-        hold.rz + (hold.aim_rz - hold.rz) * aim + tilt * 0.7 + bob_x * 0.6 * shake + run * stride.rz - lean * 0.012 + v.sway_x * 0.7 * loose + v.roll.value + (v.sight * (1.0 - v.sight) * 4.0) * (if hold.sighted && !hold.left { -0.05 } else { 0.0 }) + lean_turn.z)
+        hold.rx + (hold.aim_rx - hold.rx) * aim + v.climb.value + hidden * carry.pitch + settle * 2.2 - tilt * 0.35 + v.sway_y * loose + drop * 0.9 + run * stride.rx + lean_turn.x + haul * 1.4 + seen_at.rx * look,
+        hold.ry + (hold.aim_ry - hold.ry) * aim + v.sway_x * 1.4 * loose + run * stride.ry + v.roll.value * 0.4 + lean_turn.y + seen_at.ry * look,
+        hold.rz + (hold.aim_rz - hold.rz) * aim + tilt * 0.7 + bob_x * 0.6 * shake + run * stride.rz - lean * 0.012 + v.sway_x * 0.7 * loose + v.roll.value + (v.sight * (1.0 - v.sight) * 4.0) * (if hold.sighted && !hold.left { -0.05 } else { 0.0 }) + lean_turn.z + hidden * carry.roll * outward + seen_at.rz * look)
     if striking { turn = struck.turn.mul(still_at.turn.invert()).mul(turn) }
     v.turned = amon.gfx.Quat.from_euler_yxz(moved_gun.rx, moved_gun.ry, moved_gun.rz).mul(turn)
     v.pivot = amon.gfx.Mat4.compose(at.add(amon.gfx.vec3(moved_gun.x, moved_gun.y, moved_gun.z)), v.turned, ONE)
@@ -631,6 +742,8 @@ pub struct Hands {
     sets: [Gloves; 4] = [Gloves {}, Gloves {}, Gloves {}, Gloves {}]
     /// La puesta, en `sets`.
     worn: u64 = 0
+    /// La venda enroscada en el antebrazo; 0 = todavía no se usó.
+    wrap: u32 = 0
 }
 
 /// Queda sin preparar si el archivo no está o no sirve.
@@ -803,6 +916,28 @@ priv fn draw_flame(mut r: amon.gfx.Renderer, look: EffectLook, root: amon.gfx.Ma
     }
 }
 
+/// Radio del antebrazo de cada mano de `HANDS_MODELS`, con su manga: la venda va por encima.
+const WRAP_ROUND: [f64; 4] = [0.071, 0.071, 0.071, 0.071]
+/// La venda ya puesta sobre el antebrazo: crece con las vueltas.
+priv fn draw_wrap(mut h: Hands, mut r: amon.gfx.Renderer, v: View, held: Vec<ModelPart>, root: amon.gfx.Mat4, zoom: f64) needs { amon.web.Gl } {
+    let (k, _) = v.using.wraps()
+    if k <= 0.02 || held.is_empty() { return }
+    let .Some(arm) = v.using.hand(v.hand_home(), v.drift) else { return }
+    if h.wrap == 0 {
+        // De largo uno y acostada a lo largo de X: se estira al dibujarla.
+        let g = cylinder_geometry(1.04, 0.94, 1.0, 20)
+        g.transform(amon.gfx.Mat4.compose(amon.gfx.vec3(-0.5, 0.0, 0.0), amon.gfx.Quat.from_euler_xyz(0.0, 0.0, std.f64.PI / 2.0), ONE))
+        h.wrap = r.geometry(g, amon.gfx.TRIANGLES)
+    }
+    let key = bare_arm()
+    let way = key.way.normalize()
+    // Va con el brazo, también cuando entra y cuando se va.
+    let moved = arm.at.turn.mul(key.at.turn.invert())
+    let at = arm.at.at.add_scaled(way.rotate(moved), 0.145)
+    let turn = moved.mul(amon.gfx.Quat.from_unit_vectors(amon.gfx.vec3(-1.0, 0.0, 0.0), way))
+    r.push(near_draw(h.wrap, held[0].material, root.mul(amon.gfx.Mat4.compose(at, turn, amon.gfx.vec3(0.030 + 0.085 * k, WRAP_ROUND[h.worn], WRAP_ROUND[h.worn] * 0.90))), 0.0, zoom))
+}
+
 pub fn Hands.draw(mut h: Hands, mut r: amon.gfx.Renderer, v: View, look: EffectLook, held: Vec<ModelPart>, arrow: Vec<ModelPart>) needs { amon.web.Gl } {
     if !v.visible { return }
     let hold = v.hold
@@ -815,7 +950,7 @@ pub fn Hands.draw(mut h: Hands, mut r: amon.gfx.Renderer, v: View, look: EffectL
     // La mano libre va aparte: también sale sin nada en la otra.
     let free = if dressed { v.hand() } else { Option<HandSeen>.None }
     if free is .Some(f) {
-        let to = if v.tried_keys is .Some(tried) { tried[key_of(f.shape)] } else { shape_key(f.shape) }
+        let to = if v.using.busy() { shape_key(f.shape) } else if v.tried_keys is .Some(tried) { tried[key_of(f.shape)] } else { shape_key(f.shape) }
         let mesh = h.sets[k].free_of(mut r, v.item, v.aim > 0.5, f.shape, to)
         // Con el arco la libre es la derecha: la misma pose, en el espejo.
         let place = if hold.left { amon.gfx.Mat4.compose(amon.gfx.vec3(BOW_ASIDE - f.at.at.x, f.at.at.y, f.at.at.z), mirrored(f.at.turn), ONE) } else { amon.gfx.Mat4.compose(f.at.at, f.at.turn, amon.gfx.vec3(-1.0, 1.0, 1.0)) }
@@ -839,6 +974,10 @@ pub fn Hands.draw(mut h: Hands, mut r: amon.gfx.Renderer, v: View, look: EffectL
     }
     let bow = v.item == amon.protocol.ItemId.BOW
     let model = base.mul(fit_of(v.item))
+    // Mordida: se achica hacia la palma.
+    let left = v.using.left()
+    if left < 1.0 { model = model.mul(amon.gfx.Mat4.compose(amon.gfx.Vec3 {}, amon.gfx.Quat {}, amon.gfx.vec3(left, left, left))) }
+    draw_wrap(mut h, mut r, v, held, root, zoom)
     if h.lath.mesh != 0 && v.item == amon.protocol.ItemId.CROSSBOW { stretch_lath(mut h.lath, mut r, v.slack) }
     for p in held {
         if p.moves == GunPart.STRING && h.lath.mesh != 0 {

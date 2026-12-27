@@ -1,0 +1,160 @@
+/// Comer, tomar y curarse en primera persona, sacar, guardar y mirar: los tiempos, los cortes y que nada salte ni quede colgado.
+namespace amon.entities
+
+const UT_STEP: f64 = 1.0 / 120.0
+priv fn ut_view(item: u8) -> View {
+    let v = View {}
+    v.set_held(item, true)
+    ut_run(mut v, 1.0)
+    v
+}
+priv fn ut_run(mut v: View, seconds: f64) {
+    let dice = Dice {}
+    let left = seconds
+    while left > 1e-9 {
+        v.step(UT_STEP, mut dice)
+        left -= UT_STEP
+    }
+}
+const UT_USED: [u8; 11] = [
+    amon.protocol.ItemId.BANDAGE, amon.protocol.ItemId.SYRINGE, amon.protocol.ItemId.MEDKIT, amon.protocol.ItemId.IODINE, amon.protocol.ItemId.CAN, amon.protocol.ItemId.HOT_CAN,
+    amon.protocol.ItemId.BERRIES, amon.protocol.ItemId.POTATO, amon.protocol.ItemId.RAW_MEAT, amon.protocol.ItemId.ROAST_MEAT, amon.protocol.ItemId.CANTEEN,
+]
+
+test "todo lo que se usa tiene su gesto: dura lo que la acción, no salta entre cuadros y termina en la cadera" {
+    for item in UT_USED {
+        let .Some(ms) = amon.game.use_ms_of(item) else { assert false }
+        let v = ut_view(item)
+        let rest = v.pivot.position()
+        v.use_item(ms / 1000.0)
+        let dice = Dice {}
+        let last = rest
+        let far: f64 = 0.0
+        let clock: f64 = 0.0
+        while clock < ms / 1000.0 - UT_STEP * 1.5 {
+            v.step(UT_STEP, mut dice)
+            clock += UT_STEP
+            assert v.using.working()
+            let now = v.pivot.position()
+            assert now.distance(last) < 0.034 && now.z < -0.10
+            far = far.max(now.distance(rest))
+            last = now
+        }
+        assert far > 0.09 && last.distance(rest) < 0.03
+        ut_run(mut v, 0.05)
+        assert !v.using.busy() && v.hand().is_none() && v.pivot.position().distance(rest) < 0.02
+    }
+}
+
+test "lo que va al brazo usa la otra mano; lo que va a la boca, no" {
+    for item in UT_USED {
+        let v = ut_view(item)
+        v.use_item(2.0)
+        ut_run(mut v, 1.0)
+        assert v.hand().is_some() != goes_to_mouth(item)
+        assert v.using.left() == (if goes_to_mouth(item) && !drinks_from(item) { v.using.left().min(0.99) } else { 1.0 })
+    }
+}
+
+test "cortado a la mitad la mano lo aparta y vuelve enseguida; el que ya terminaba, termina" {
+    for item in UT_USED {
+        let v = ut_view(item)
+        let rest = v.pivot.position()
+        v.use_item(2.0)
+        ut_run(mut v, 0.9)
+        v.set_using(true)
+        assert v.using.working()
+        let before = v.pivot.position()
+        v.set_using(false)
+        assert v.using.busy() && !v.using.working()
+        ut_run(mut v, UT_STEP)
+        assert v.pivot.position().distance(before) < 0.02
+        ut_run(mut v, 0.30)
+        assert !v.using.busy() && v.pivot.position().distance(rest) < 0.02
+    }
+    let v = ut_view(amon.protocol.ItemId.CAN)
+    v.use_item(1.0)
+    ut_run(mut v, 0.92)
+    // El aviso de que ya está llega un pelo antes que el final del gesto.
+    v.set_using(false)
+    assert v.using.working()
+}
+
+test "cambiar de objeto guarda lo de antes y saca lo nuevo; un golpe o un tiro no esperan" {
+    let v = ut_view(amon.protocol.ItemId.BOLT_RIFLE)
+    v.wanted_slot = 1
+    v.swap_to(amon.protocol.ItemId.STONE_HATCHET, true)
+    assert v.item == amon.protocol.ItemId.BOLT_RIFLE && v.coming() == amon.protocol.ItemId.STONE_HATCHET
+    let high = v.pivot.position().y
+    ut_run(mut v, 0.10)
+    assert v.pivot.position().y < high - 0.08
+    ut_run(mut v, 0.10)
+    v.swap_to(amon.protocol.ItemId.STONE_HATCHET, true)
+    assert v.item == amon.protocol.ItemId.STONE_HATCHET && v.draw < 1.0
+    // Se arrepiente antes de terminar: la de antes vuelve a subir.
+    ut_run(mut v, 1.0)
+    v.wanted_slot = 2
+    v.swap_to(amon.protocol.ItemId.PISTOL_9MM, true)
+    ut_run(mut v, 0.04)
+    v.wanted_slot = 1
+    v.swap_to(amon.protocol.ItemId.STONE_HATCHET, true)
+    ut_run(mut v, 0.6)
+    assert v.item == amon.protocol.ItemId.STONE_HATCHET && v.next.is_none() && v.draw == 1.0
+    // Con lo nuevo pedido y un golpe encima, ya está en la mano.
+    v.wanted_slot = 3
+    v.swap_to(amon.protocol.ItemId.MACHETE, true)
+    v.begin_swing(0.18, 0.7)
+    assert v.item == amon.protocol.ItemId.MACHETE && v.swing.busy()
+}
+
+test "nada sale más lento de lo que el arma tarda en poder usarse" {
+    for item in 1u8..76 {
+        let c = carry_of(item)
+        assert c.up <= 0.46 && c.down <= 0.15
+        if amon.game.weapon_of(item) is .Some(def) { assert (c.up + c.down) * 1000.0 <= def.deploy_ms + 100.0 }
+    }
+}
+
+test "mirar lo que se lleva muestra los dos lados, vuelve solo, y cualquier otra cosa lo corta" {
+    for item in 1u8..76 {
+        if !amon.protocol.ItemId.known(item) { continue }
+        let v = ut_view(item)
+        let rest = v.pivot.position()
+        let was = v.turned
+        v.inspect()
+        ut_run(mut v, INSPECT_SECONDS * 0.33)
+        let one = v.turned
+        ut_run(mut v, INSPECT_SECONDS * 0.38)
+        let two = v.turned
+        let front = amon.gfx.vec3(0.0, 0.0, -1.0)
+        assert front.rotate(one).dot(front.rotate(two)) < 0.75
+        ut_run(mut v, INSPECT_SECONDS * 0.29 + 0.4)
+        assert v.looking < 0.0 && v.pivot.position().distance(rest) < 0.02 && front.rotate(v.turned).dot(front.rotate(was)) > 0.999
+    }
+    let v = ut_view(amon.protocol.ItemId.STONE_HATCHET)
+    v.inspect()
+    ut_run(mut v, 0.5)
+    v.begin_swing(0.3, 0.8)
+    assert v.looking < 0.0
+    // Con la mano ocupada no empieza.
+    v.inspect()
+    assert v.looking < 0.0
+}
+
+test "el que pidió menos movimiento no siente el envión de arrancar, frenar y saltar" {
+    let much: [f64; 2] = [0.0; 2]
+    for k in 0u64..2 {
+        let v = ut_view(amon.protocol.ItemId.ASSAULT_RIFLE)
+        let dice = Dice {}
+        v.set_gait(0.0, 0.0, 0.0, k == 1)
+        ut_run(mut v, 0.5)
+        let rest = v.pivot.position()
+        // De golpe a toda carrera, sin llegar a la pose de correr.
+        v.set_motion(4.0, true, false, 0.0, 0.0)
+        for _ in 0..12 {
+            v.step(UT_STEP, mut dice)
+            much[k] = much[k].max((v.pivot.position().z - rest.z).abs())
+        }
+    }
+    assert much[0] > 0.010 && much[1] < much[0] * 0.35
+}

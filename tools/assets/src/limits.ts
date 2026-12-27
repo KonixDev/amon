@@ -44,6 +44,9 @@ const arm: ModelSpec = { limits: [25000, 5000, 1000], script: 'arms.py' }
 /** Comida y bebida: se mira de cerca al usarla y es chica. */
 const food: ModelSpec = { limits: [9000, 2200, 500], script: 'arms.py' }
 
+/** Recursos, munición y polvos: se los lleva en la mano, pero no se los usa de cerca. */
+const handful: ModelSpec = { limits: [3600, 1000, 260], script: 'arms.py' }
+
 const PLACED: readonly number[] = [3000, 1000, 300]
 /** Cajas con tapa: por dentro también se miran. */
 const LIDDED = { limits: [4200, 1500, 450], lid: true } as const
@@ -104,6 +107,22 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   'models/weapons/potato.glb': food,
   'models/weapons/roast_potato.glb': food,
   'models/weapons/canteen.glb': food,
+  'models/weapons/wood.glb': handful,
+  'models/weapons/stone.glb': handful,
+  'models/weapons/metal_ore.glb': handful,
+  'models/weapons/sulfur.glb': handful,
+  'models/weapons/cloth.glb': handful,
+  'models/weapons/metal.glb': handful,
+  'models/weapons/sulfur_powder.glb': handful,
+  'models/weapons/charcoal.glb': handful,
+  'models/weapons/gunpowder.glb': handful,
+  'models/weapons/scrap.glb': handful,
+  'models/weapons/arrows.glb': handful,
+  'models/weapons/ammo_9mm.glb': handful,
+  'models/weapons/shell.glb': handful,
+  'models/weapons/ammo_762.glb': handful,
+  'models/weapons/leather.glb': handful,
+  'models/weapons/animal_fat.glb': handful,
   // Ropa en miniatura: la arma `clothes.py` sobre el cuerpo.
   'models/weapons/wool_hat.glb': { limits: [7000, 1000, 260] },
   'models/weapons/straw_hat.glb': { limits: [7000, 1000, 260] },

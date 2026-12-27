@@ -1,0 +1,274 @@
+/// Lo que se les ve hacer a los demás: golpes a tiempo, comida en la boca, pies en el piso y caídas para el lado que corresponde.
+namespace amon.entities
+
+const DT_STEP: f64 = 1.0 / 120.0
+priv fn dt_rig() -> Rig needs { std.sys.Fs, std.sys.Env } {
+    let model = try { asset_model("models/player/player.glb")? } catch { _ => { assert false; amon.gfx.Model {} } }
+    let rig = Rig { loaded: amon.gfx.Loaded { model } }
+    rig.prepare()
+    rig
+}
+priv fn dt_person(rig: Rig, item: u8, flags: u8) -> Player {
+    let dice = Dice {}
+    let p = Player.new(1, PlayerView { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, flags: flags | amon.protocol.PlayerFlag.GROUNDED, item })
+    p.figure = rig.figure(mut dice)
+    dt_run(mut p, rig, 0.6)
+    p
+}
+priv fn dt_run(mut p: Player, rig: Rig, seconds: f64) {
+    let left = seconds
+    while left > 1e-9 {
+        p.step(rig, DT_STEP)
+        left -= DT_STEP
+    }
+}
+/// La punta de lo que lleva, a `long` metros de la mano hacia arriba del mango.
+priv fn dt_tip(p: Player, rig: Rig, long: amon.gfx.Vec3) -> amon.gfx.Vec3 { p.figure.world[rig.right[2]].mul(rig.grip).point(long) }
+const DT_TOOLS: [u8; 9] = [
+    amon.protocol.ItemId.ROCK, amon.protocol.ItemId.STONE_HATCHET, amon.protocol.ItemId.METAL_HATCHET, amon.protocol.ItemId.STONE_PICKAXE, amon.protocol.ItemId.METAL_PICKAXE,
+    amon.protocol.ItemId.MACHETE, amon.protocol.ItemId.SPEAR, amon.protocol.ItemId.HAMMER, amon.protocol.ItemId.TORCH,
+]
+
+test "cada herramienta: la mano está adelante justo en el contacto, atrás un momento antes, y al final vuelve sin saltos" {
+    provide { std.sys.Host } {
+        let rig = dt_rig()
+        for item in DT_TOOLS {
+            let .Some(def) = amon.game.swing_of(item) else { assert false }
+            for crouch in [0u8, amon.protocol.PlayerFlag.CROUCHING] {
+                let p = dt_person(rig, item, crouch)
+                // El mismo, sin golpear: respira igual.
+                let still = dt_person(rig, item, crouch)
+                let hand = rig.right[2]
+                let rest = p.figure.world[hand].position()
+                p.does(amon.protocol.PlayerAct.SWING, 0)
+                let last = rest
+                let fastest: f64 = 0.0
+                let deepest: f64 = 9.0
+                let clock: f64 = 0.0
+                let at_contact = rest
+                let before = rest
+                let struck = false
+                while clock < def.total_ms / 1000.0 + 0.6 {
+                    p.step(rig, DT_STEP)
+                    still.step(rig, DT_STEP)
+                    clock += DT_STEP
+                    if !struck && clock >= def.contact_ms / 1000.0 {
+                        struck = true
+                        p.does(amon.protocol.PlayerAct.STRIKE, amon.protocol.ImpactKind.WOOD)
+                    }
+                    let now = p.figure.world[hand].position()
+                    if clock < def.contact_ms / 1000.0 * 0.66 { before = now }
+                    if clock < def.contact_ms / 1000.0 + 0.02 { at_contact = now }
+                    fastest = fastest.max(now.distance(last))
+                    deepest = deepest.min(now.z)
+                    last = now
+                }
+                // Adelante del cuerpo, casi lo más adelante que llega, y bastante más que cargando.
+                assert at_contact.z < -0.24 && at_contact.z < deepest + 0.14 && before.z > at_contact.z + 0.10
+                // 1/120 s: ni la caída del machete recorre más de esto.
+                assert fastest < 0.17
+                assert last.distance(still.figure.world[hand].position()) < 0.02 && p.deed.kind == .Nothing
+            }
+        }
+    }
+}
+
+test "el golpe del que no se avisó se ve caer igual, y el que nunca llega sigue de largo y termina" {
+    provide { std.sys.Host } {
+        let rig = dt_rig()
+        let p = dt_person(rig, amon.protocol.ItemId.STONE_HATCHET, 0)
+        let rest = p.figure.world[rig.right[2]].position()
+        p.does(amon.protocol.PlayerAct.STRIKE, 0)
+        dt_run(mut p, rig, 0.13)
+        assert p.figure.world[rig.right[2]].position().distance(rest) > 0.25
+        dt_run(mut p, rig, 1.2)
+        assert p.deed.kind == .Nothing
+        p.does(amon.protocol.PlayerAct.SWING, 0)
+        dt_run(mut p, rig, 1.5)
+        assert p.deed.kind == .Nothing
+        // Cambió de objeto a mitad del golpe: suelta enseguida.
+        p.does(amon.protocol.PlayerAct.SWING, 0)
+        dt_run(mut p, rig, 0.1)
+        p.view.item = amon.protocol.ItemId.CAN
+        dt_run(mut p, rig, 0.6)
+        assert p.deed.kind == .Nothing
+    }
+}
+
+test "los que golpean con las dos manos tienen las dos en el mango" {
+    provide { std.sys.Host } {
+        let rig = dt_rig()
+        for item in [amon.protocol.ItemId.STONE_PICKAXE, amon.protocol.ItemId.SPEAR] {
+            let .Some(def) = amon.game.swing_of(item) else { assert false }
+            let p = dt_person(rig, item, 0)
+            p.does(amon.protocol.PlayerAct.SWING, 0)
+            dt_run(mut p, rig, def.contact_ms / 1000.0)
+            assert p.figure.world[rig.left[2]].position().distance(p.figure.world[rig.right[2]].position()) < 0.50
+        }
+    }
+}
+
+test "comer y tomar llegan a la boca, terminan con el efecto, y cortados sueltan" {
+    provide { std.sys.Host } {
+        let rig = dt_rig()
+        for item in [amon.protocol.ItemId.CAN, amon.protocol.ItemId.BERRIES, amon.protocol.ItemId.POTATO, amon.protocol.ItemId.ROAST_MEAT, amon.protocol.ItemId.CANTEEN, amon.protocol.ItemId.IODINE] {
+            let .Some(ms) = amon.game.use_ms_of(item) else { assert false }
+            let p = dt_person(rig, item, 0)
+            let rest = p.figure.world[rig.right[2]].position()
+            p.does(amon.protocol.PlayerAct.USE, item)
+            let nearest: f64 = 9.0
+            let clock: f64 = 0.0
+            while clock < ms / 1000.0 {
+                p.step(rig, DT_STEP)
+                clock += DT_STEP
+                nearest = nearest.min(p.figure.world[rig.right[2]].position().distance(p.figure.world[rig.head ?? 0].position()))
+            }
+            assert nearest < 0.30
+            dt_run(mut p, rig, 0.5)
+            assert p.deed.kind == .Nothing && p.figure.world[rig.right[2]].position().distance(rest) < 0.06
+            p.does(amon.protocol.PlayerAct.USE, item)
+            dt_run(mut p, rig, ms / 1000.0 * 0.4)
+            p.does(amon.protocol.PlayerAct.STOP, 0)
+            dt_run(mut p, rig, 0.45)
+            assert p.deed.kind == .Nothing
+        }
+    }
+}
+
+test "recién sacado de la barra, el aviso de que come llega antes que el objeto a su mano: el gesto sigue" {
+    provide { std.sys.Host } {
+        let rig = dt_rig()
+        let p = dt_person(rig, amon.protocol.ItemId.STONE_HATCHET, 0)
+        p.does(amon.protocol.PlayerAct.USE, amon.protocol.ItemId.CAN)
+        dt_run(mut p, rig, 0.15)
+        p.view.item = amon.protocol.ItemId.CAN
+        dt_run(mut p, rig, 0.8)
+        assert p.deed.share > 0.9 && !p.deed.ending
+        p.view.item = amon.protocol.ItemId.STONE_HATCHET
+        dt_run(mut p, rig, 0.02)
+        assert p.deed.ending
+    }
+}
+
+test "agacharse a levantar algo baja la mano cerca del piso y no mueve los pies" {
+    provide { std.sys.Host } {
+        let rig = dt_rig()
+        let p = dt_person(rig, amon.protocol.ItemId.STONE_HATCHET, 0)
+        let feet = [p.figure.world[rig.legs[0][2]].position(), p.figure.world[rig.legs[1][2]].position()]
+        p.does(amon.protocol.PlayerAct.LIFT, 0)
+        let lowest: f64 = 9.0
+        for _ in 0..60 {
+            p.step(rig, DT_STEP)
+            lowest = lowest.min(p.figure.world[rig.left[2]].position().y)
+            for k in 0..2 { assert p.figure.world[rig.legs[k][2]].position().distance(feet[k]) < 0.03 }
+        }
+        assert lowest < 0.55
+        // Forzar sigue hasta que se suelta.
+        p.does(amon.protocol.PlayerAct.FORCE, 0)
+        dt_run(mut p, rig, 2.0)
+        assert p.deed.share > 0.9
+        p.does(amon.protocol.PlayerAct.STOP, 0)
+        dt_run(mut p, rig, 0.5)
+        assert p.deed.kind == .Nothing
+    }
+}
+
+test "un golpe lo dobla para el lado contrario, y el que muere cae para ahí" {
+    provide { std.sys.Host } {
+        let rig = dt_rig()
+        for (x, z) in [(0.0f64, -0.3f64), (0.0, 0.3), (0.3, 0.0), (-0.3, 0.0)] {
+            let p = dt_person(rig, 0, 0)
+            let head = p.figure.world[rig.head ?? 0].position()
+            p.shove(x, 1.35, z)
+            let far = amon.gfx.Vec3 {}
+            for _ in 0..30 {
+                p.step(rig, DT_STEP)
+                let moved = p.figure.world[rig.head ?? 0].position().sub(head)
+                if moved.length() > far.length() { far = moved }
+            }
+            assert far.x * -x + far.z * -z > 0.012
+            p.view.flags = amon.protocol.PlayerFlag.DEAD
+            p.step(rig, DT_STEP)
+            let way = p.fall_way()
+            assert way.x * -x + way.z * -z > 0.29
+            p.fall_to(way, amon.gfx.Vec3 {})
+            dt_run(mut p, rig, 2.5)
+            // Los pies quedan donde estaban y la cabeza, para allá: nadie da más de media vuelta.
+            let laid = p.figure.world[rig.head ?? 0].position().rotate(amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 1.0, 0.0), p.fall.turn))
+            assert laid.y < 0.5 && laid.x * way.x + laid.z * way.z > (if z > 0.0 { 0.15 } else { 0.9 })
+        }
+    }
+}
+
+test "un golpe viejo no decide para dónde cae" {
+    provide { std.sys.Host } {
+        let rig = dt_rig()
+        let p = dt_person(rig, 0, 0)
+        p.shove(0.3, 1.3, 0.0)
+        dt_run(mut p, rig, 1.0)
+        assert p.fall_way().x < -0.9
+        dt_run(mut p, rig, 2.0)
+        assert p.fall_way().z > 0.9
+    }
+}
+
+test "el que aparece muerto ya está tirado, y al revivir se levanta derecho" {
+    provide { std.sys.Host } {
+        let rig = dt_rig()
+        let dice = Dice {}
+        let p = Player.new(1, PlayerView { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, flags: amon.protocol.PlayerFlag.DEAD, item: 0 })
+        p.figure = rig.figure(mut dice)
+        p.step(rig, DT_STEP)
+        assert p.figure.world[rig.head ?? 0].position().y < 0.5
+        p.view.flags = amon.protocol.PlayerFlag.GROUNDED
+        dt_run(mut p, rig, 0.8)
+        assert p.figure.world[rig.head ?? 0].position().y > 1.3 && p.fall.turn == 0.0
+    }
+}
+
+test "arrancar lo echa adelante, frenar atrás, y caer de alto le dobla las rodillas sin hundir los pies" {
+    provide { std.sys.Host } {
+        let rig = dt_rig()
+        let p = dt_person(rig, 0, 0)
+        let up = amon.gfx.vec3(0.0, 1.0, 0.0)
+        let most: f64 = 0.0
+        let least: f64 = 0.0
+        for k in 0..240 {
+            // Un segundo corriendo hacia −z y otro parado.
+            if k < 120 { p.view.z -= 5.8 * DT_STEP }
+            p.step(rig, DT_STEP)
+            let lean = -up.rotate(p.heft.lean()).z
+            most = most.max(lean)
+            least = least.min(lean)
+        }
+        assert most > 0.03 && most < 0.2 && least < -0.03 && least > -0.2
+        dt_run(mut p, rig, 0.5)
+        let hips = p.figure.world[rig.hips ?? 0].position().y
+        p.view.flags = 0
+        for k in 0..60 {
+            p.view.y = 3.0 - 3.0 * k.to_f64() / 60.0
+            p.step(rig, DT_STEP)
+        }
+        p.view.y = 0.0
+        p.view.flags = amon.protocol.PlayerFlag.GROUNDED
+        let low = hips
+        for _ in 0..60 {
+            p.step(rig, DT_STEP)
+            low = low.min(p.figure.world[rig.hips ?? 0].position().y)
+            for k in 0..2 { assert p.figure.world[rig.legs[k][2]].position().y > 0.02 }
+        }
+        assert low < hips - 0.05
+    }
+}
+
+test "resolver un hueso solo da lo mismo que resolver el cuerpo entero" {
+    provide { std.sys.Host } {
+        let rig = dt_rig()
+        let p = dt_person(rig, amon.protocol.ItemId.STONE_PICKAXE, 0)
+        p.does(amon.protocol.PlayerAct.SWING, 0)
+        dt_run(mut p, rig, 0.3)
+        let part = p.figure.world.clone()
+        p.figure.solve(rig.loaded.model)
+        for i in 0..part.len() { assert part[i].position().distance(p.figure.world[i].position()) < 1e-6 }
+    }
+}

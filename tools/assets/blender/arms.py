@@ -579,6 +579,238 @@ def icon_charcoal():
     lumps("coal", 15, 0.036, 0.085, 0.085, 2, 0.75)
 
 
+# --- Recursos, municion y polvos, para la mano: lo mismo que muestra su icono, apoyado en la palma. -----------------------
+
+def palmful(build, wide, turn=None):
+    """Lleva lo que arma `build` a `wide` metros en su lado mas largo, centrado y apoyado donde empieza la palma."""
+    obj = kit.gather(build)
+    if turn:
+        kit.place(obj, turn=turn)
+    lo, hi = kit.bounds(obj)
+    k = wide / max(hi[i] - lo[i] for i in range(3))
+    mid = (lo + hi) / 2
+    return kit.place(obj, (-mid.x * k, -mid.y * k, -lo.z * k - 0.026), None, k)
+
+
+def wood():
+    """Troncos cortados, atados con cuerda."""
+    flat("cut", (0.42, 0.25, 0.12), 0.85)
+    flat("ring", (0.22, 0.115, 0.05), 0.9)
+    def logs():
+        spots = [(-0.021, 0.0), (0.021, 0.001), (0.0, 0.036), (-0.041, 0.036), (0.041, 0.037), (-0.020, 0.071), (0.022, 0.070)]
+        for i, (y, z) in enumerate(spots):
+            r = 0.0195 + 0.0022 * math.sin(i * 2.7)
+            long = 0.105 + 0.010 * math.sin(i * 1.9)
+            shift = 0.008 * math.sin(i * 3.3)
+            path = [Vector((shift - long + 2 * long * t / 5, y + 0.0018 * math.sin(t * 1.4 + i), z + 0.0015 * math.cos(t + i))) for t in range(6)]
+            tube(path, [lambda a, r=r, i=i, t=t: r * (1 + 0.07 * math.sin(3 * a + i) + 0.03 * math.sin(7 * a + t)) for t in range(6)], "bark", 14, 7, cap=False, u=0.5)
+            for s, end in ((-1, path[0]), (1, path[-1])):
+                lathe([(0, 0.0008), (r * 1.01, 0)], "cut", end, rot("Y", 90 * s), 14, 9)
+                for ring in (0.38, 0.70):
+                    lathe([(r * ring, 0.0010), (r * (ring + 0.07), 0.0010)], "ring", end, rot("Y", 90 * s), 14, 9)
+        for x in (-0.045, 0.038):
+            around = [(-0.050, -0.012), (0.0, -0.022), (0.050, -0.012), (0.063, 0.036), (0.040, 0.084), (0.0, 0.093), (-0.040, 0.084), (-0.062, 0.036), (-0.050, -0.012)]
+            for k in (0, 0.0048):
+                tube(smooth_path([(x + k + 0.002 * math.sin(j), y, z) for j, (y, z) in enumerate(around)], 5), 0.0027, "string", 6)
+    palmful(logs, 0.160, rot("Z", -20))
+
+
+def stone():
+    palmful(lambda: lumps("flint", 9, 0.030, 0.052, 0.045, 3, 0.62), 0.135)
+
+
+def metal_ore():
+    """Piedra oxidada con vetas de metal."""
+    def ore():
+        lumps("rust", 5, 0.040, 0.046, 0.030, 5, 0.70)
+        lumps("ingot", 7, 0.0085, 0.060, 0.050, 9, 0.8)
+    palmful(ore, 0.125)
+
+
+def sulfur():
+    def ore():
+        lumps("sulfur", 8, 0.030, 0.050, 0.040, 6, 0.75)
+        lumps("coal", 7, 0.015, 0.056, 0.052, 1, 0.8)
+    palmful(ore, 0.130)
+
+
+def cloth():
+    """Lienzos doblados."""
+    def pile():
+        for i in range(5):
+            z = 0.0085 * i
+            a = 2.5 * math.sin(i * 2.1)
+            loft([((x, 0.002 * math.sin(i + x * 40), z + 0.0012 * math.sin(x * 45 + i)), 0.052 + 0.0015 * math.sin(i * 1.7), 0.0044) for x in (-0.066, -0.063, -0.03, 0.0, 0.03, 0.062, 0.066)], "sack", 18, 5.5, 5, 0.8, 0.02, 60)
+            kit.place(kit.bpy.context.scene.objects[-1], turn=rot("Z", a))
+    palmful(pile, 0.130, rot("Z", 18))
+
+
+def metal():
+    palmful(lambda: bars("ingot", 1), 0.125)
+
+
+def bowl(mat, size, high):
+    """Un trapo abierto en la palma, con el polvo adentro."""
+    N = 30
+    b = kit.Builder()
+    rows = []
+    for k in range(7):
+        t = k / 6
+        row = []
+        for i in range(N + 1):
+            a = 2 * math.pi * i / N
+            r = size * t * (1 + 0.13 * t * math.cos(4 * a) + 0.05 * t * math.sin(9 * a))
+            row.append(b.vert(Vector((r * math.cos(a), r * math.sin(a), high * t ** 2.2 + 0.006 * t * t * math.sin(6 * a + 1))), (t * 2, i / N * 3), (0, 0, 1)))
+        rows.append(row)
+    b.grid(rows, 0)
+    under = [[b.vert(Vector(b.verts[i]) - Vector((0, 0, 0.002)), b.uvs[i], (0, 0, -1)) for i in row] for row in rows]
+    b.grid(under, 0)
+    b.face_outwards(0)
+    kit.from_builder(b, [mat], 70)
+
+
+def powder(mat):
+    def spill():
+        bowl("sack", 0.075, 0.020)
+        heap(mat, 0.050, 0.030, 0.0012, 2)
+        kit.place(kit.bpy.context.scene.objects[-1], (0, 0, 0.004))
+        lumps(mat, 9, 0.0035, 0.040, 0.010, 4)
+    palmful(spill, 0.145)
+
+
+def sulfur_powder():
+    powder("sulfur")
+
+
+def gunpowder():
+    powder("powder")
+
+
+def charcoal():
+    palmful(lambda: lumps("coal", 12, 0.030, 0.056, 0.050, 2, 0.75), 0.130)
+
+
+def gear_wheel(at, turn, r, teeth, mat):
+    lathe([(r * 0.30, 0), (r * 0.80, 0), (r * 0.80, 0.006), (r * 0.30, 0.006), (r * 0.30, 0)], mat, at, turn, 20, 8)
+    for i in range(teeth):
+        a = 2 * math.pi * i / teeth
+        box((r * 0.26, r * 0.20, 0.006), Vector(at) + turn @ Vector((r * 0.90 * math.cos(a), r * 0.90 * math.sin(a), 0.003)), mat, turn @ rot("Z", math.degrees(a)), 0.0006, 8)
+
+
+def scrap():
+    """Chapa doblada, engranajes, un tirante y bulones."""
+    def junk():
+        prism([(-0.055, 0.0), (-0.012, 0.004), (0.015, 0.022), (0.052, 0.018), (0.052, 0.0205), (0.014, 0.0250), (-0.013, 0.007), (-0.055, 0.003)], 0.060, "rust", (-0.010, 0.0, 0.010), rot("Z", 28), 0.0, 7)
+        gear_wheel((0.034, -0.026, 0.020), rot("X", 28) @ rot("Y", 12), 0.027, 12, "worn")
+        gear_wheel((0.010, 0.040, 0.030), rot("X", -34) @ rot("Y", -16), 0.019, 10, "worn")
+        cyl((-0.070, -0.030, 0.008), (0.045, 0.012, 0.046), 0.0050, "worn", sides=10)
+        cyl((-0.050, 0.044, 0.010), (0.060, 0.020, 0.012), 0.0042, "rust", sides=10)
+        for x, y, z, a in ((-0.036, -0.034, 0.012, 20), (0.052, 0.022, 0.022, 110), (-0.020, 0.030, 0.026, 65)):
+            t = rot("Z", a) @ rot("Y", 82)
+            cyl(Vector((x, y, z)), Vector((x, y, z)) + t @ Vector((0, 0, 0.026)), 0.0036, "worn", sides=10)
+            bolt((x, y, z), t @ Vector((0, 0, -1)), 0.0075, "worn")
+    palmful(junk, 0.140)
+
+
+def arrows():
+    """Un manojo corto: puntas para adelante, plumas atras."""
+    def bundle():
+        for i in range(6):
+            a = i * 1.05
+            r = 0.0 if i == 0 else 0.0075
+            y, z = r * math.cos(a), r * math.sin(a)
+            fan = 1.9
+            tail, tip = Vector((-0.150, y * fan, z * fan)), Vector((0.135 + 0.010 * math.sin(i * 2), y * fan, z * fan))
+            cyl(tail, tip, 0.0032, "wood", sides=8)
+            way = (tip - tail).normalized()
+            loft([(tip + way * d, w, h) for d, w, h in ((-0.004, 0.0030, 0.0030), (0.004, 0.0072, 0.0028), (0.018, 0.0040, 0.0020), (0.030, 0.0006, 0.0006))], "flint", 8, 1.6, 9, 0.8, 0.1, 20)
+            for k in range(3):
+                t = rot("X", 120 * k + 40 * i)
+                prism([(0.0030, -0.020), (0.0125, -0.016), (0.0115, 0.018), (0.0030, 0.026)], 0.0009, "string", tail + Vector((0.026, 0, 0)), t @ rot("Y", 90) @ rot("X", 0), 0.0, 9)
+        for x in (-0.030, 0.026):
+            bind((x, 0, 0), X, 0.0175, 0.0175, 4, 0.0036, 0.0030, "string", 2)
+    palmful(bundle, 0.27, rot("Z", 58) @ rot("Y", -8))
+
+
+def round_shell(at, turn, r, high, nose):
+    lathe([(0, 0), (r * 1.10, 0), (r * 1.12, high * 0.02), (r * 0.94, high * 0.05), (r, high * 0.09), (r * 0.98, high * 0.70)], "brass", at, turn, 16, 14)
+    lathe([(r * 0.93, high * 0.69), (r * 0.93, high * 0.76), (r * 0.70, high * nose), (0, high)], "copper", at, turn, 16, 14)
+
+
+def ammo_9mm():
+    """Caja de carton abierta con las balas paradas."""
+    flat("inside", (0.10, 0.075, 0.05), 0.9)
+    def carton():
+        w, d, h, t = 0.076, 0.052, 0.034, 0.0022
+        for size, at in (((w, d, t), (0, 0, t / 2)), ((w, t, h), (0, d / 2, h / 2)), ((w, t, h), (0, -d / 2, h / 2)), ((t, d, h), (w / 2, 0, h / 2)), ((t, d, h), (-w / 2, 0, h / 2))):
+            box(size, at, "olive", None, 0.0005, 9)
+        box((w, 0.050, t), (0, d / 2 + 0.017, h + 0.019), "olive", rot("X", 50), 0.0005, 9)
+        box((w * 0.94, d * 0.92, 0.002), (0, 0, h * 0.60), "inside")
+        for i in range(6):
+            for j in range(4):
+                round_shell((-0.0305 + 0.0122 * i, -0.0180 + 0.0120 * j, h * 0.55), Matrix.Identity(3), 0.0047, 0.024, 0.92)
+    palmful(carton, 0.100, rot("Z", 24))
+    # Dos sueltas, delante de la caja.
+    for x, y, a in ((-0.030, -0.052, 60), (0.012, -0.056, 100)):
+        round_shell((x, y, -0.021), rot("Z", a) @ rot("Y", 90), 0.0050, 0.026, 0.92)
+
+
+def shell():
+    def three():
+        for i, (y, z) in enumerate(((-0.0125, 0), (0.0125, 0), (0.0, 0.0215))):
+            t = rot("Y", 90) @ rot("Z", i * 50)
+            at = (-0.034 + 0.004 * i, y, z)
+            lathe([(0, 0), (0.0128, 0), (0.0128, 0.003), (0.0114, 0.004), (0.0114, 0.021), (0.0110, 0.0215)], "brass", at, t, 22, 9)
+            lathe([(0.0110, 0.0210), (0.0110, 0.064), (0.0098, 0.0675), (0.0072, 0.0680), (0.0060, 0.0650), (0, 0.0648)], "red", at, t, 22, 9)
+    palmful(three, 0.105, rot("Z", -28))
+
+
+def ammo_762():
+    def five():
+        for i, (y, z) in enumerate(((-0.0150, 0), (0.0, 0), (0.0150, 0), (-0.0075, 0.0128), (0.0075, 0.0128))):
+            t = rot("Y", 90)
+            at = (-0.036 + 0.003 * math.sin(i * 2), y, z)
+            lathe([(0, 0), (0.0066, 0), (0.0068, 0.0012), (0.0055, 0.002), (0.0062, 0.0035), (0.0058, 0.036), (0.0043, 0.0425), (0.0043, 0.05)], "brass", at, t, 16, 12)
+            lathe([(0.0039, 0.049), (0.0039, 0.058), (0.003, 0.066), (0.0014, 0.0735), (0, 0.075)], "copper", at, t, 16, 12)
+        for x in (-0.012,):
+            bind((x, 0, 0.0055), X, 0.0235, 0.0155, 3, 0.0034, 0.0028, "string", 4)
+    palmful(five, 0.115, rot("Z", -26))
+
+
+def leather():
+    """Cuero enrollado, con dos tientos."""
+    def rolled():
+        N, L = 46, 0.070
+        b = kit.Builder()
+        spiral = []
+        for i in range(N + 1):
+            t = i / N
+            a = 2 * math.pi * 2.6 * t
+            r = 0.008 + 0.019 * t
+            spiral.append(Vector((0, r * math.cos(a), r * math.sin(a) * 0.86)))
+        # La punta del cuero cuelga apenas.
+        spiral += [spiral[-1] + Vector((0, 0.006, -0.010)), spiral[-1] + Vector((0, 0.009, -0.019))]
+        for s in (1, -1):
+            rows = []
+            for j in range(9):
+                x = -L + 2 * L * j / 8
+                rows.append([b.vert(p + Vector((x + 0.003 * math.sin(k * 0.5) * (abs(j - 4) == 4), 0, 0)) + p.normalized() * (0.0011 * s), (x * 7, k * 0.12), p.normalized() * s) for k, p in enumerate(spiral)])
+            b.grid(rows, 0)
+        kit.from_builder(b, ["hide"], 70)
+        obj = kit.bpy.context.scene.objects[-1]
+        obj.data.materials[0].use_backface_culling = False
+        # Los cantos del rollo: si no, se ve a traves.
+        for side in (-1, 1):
+            lathe([(0, 0), (0.0255, 0)], "hide", (side * (L - 0.004), 0, 0), rot("Y", 90 * side), 20, 9)
+        for x in (-0.034, 0.034):
+            tube([(x, 0.0305 * math.cos(k / 18 * 2 * math.pi), 0.0268 * math.sin(k / 18 * 2 * math.pi)) for k in range(19)], 0.0024, "burnt", 6, cap=False)
+    palmful(rolled, 0.150, rot("Z", -22))
+
+
+def animal_fat():
+    palmful(lambda: lumps("tallow", 5, 0.036, 0.040, 0.022, 7, 0.40), 0.120)
+
+
 kit.setup(SRC, OUT, NAME)
 reset()
 globals()[NAME]()

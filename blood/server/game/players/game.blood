@@ -375,6 +375,11 @@ priv fn Game.run_queue(mut g: Game, conn: u32) {
             g.move_body(player, q.message, q.at)
             continue
         }
+        // Es solo para que lo vean los demás: no lleva respuesta.
+        if q.message is .SwingStart {
+            if q.rejected == ACCEPTED { let _ = g.act(player, q.message, q.at) }
+            continue
+        }
         let code = if q.rejected == ACCEPTED { g.act(player, q.message, q.at) } else { q.rejected }
         g.core.send_to(conn, .ActionResult { action: q.message.id(), code })
     }
@@ -407,7 +412,7 @@ priv fn settle_fire(mut g: Core, player: u32, at: f64) {
 /// Tirar, golpear, recargar, usar un objeto o construir (también con el martillo).
 priv fn keeps_hands_busy(m: amon.protocol.ClientMessage) -> bool {
     match m {
-        .Fire { .. } | .Swing { .. } | .Reload | .UseItem { .. } | .Drink { .. } => true
+        .Fire { .. } | .Swing { .. } | .SwingStart | .Reload | .UseItem { .. } | .Drink { .. } => true
         .Build { .. } | .Upgrade { .. } | .Repair { .. } | .Demolish { .. } => true
         _ => false
     }
@@ -441,6 +446,10 @@ priv fn Game.act(mut g: Game, player: u32, message: amon.protocol.ClientMessage,
             g.core.players.rows[i].heal_at = .None
             swing(mut g.core, player, yaw, pitch, time, at)
         }
+        .SwingStart => {
+            wind_up(mut g.core, player, at)
+            ok
+        }
         .Reload => {
             let code = amon.game.start_reload(mut g.core.players.rows[i].fire, mut g.core.players.rows[i].inventory, at)
             let s = g.core.players.rows[i].state
@@ -463,16 +472,35 @@ priv fn Game.act(mut g: Game, player: u32, message: amon.protocol.ClientMessage,
             settle_fire(mut g.core, player, at)
             ok
         }
-        .Build { piece, target_id, socket, pos, yaw } => build(mut g.core, player, amon.game.PlacementRequest { piece, target_id, socket, pos, yaw })
-        .Interact { entity_id } => interact(mut g.core, player, entity_id)
+        .Build { piece, target_id, socket, pos, yaw } => {
+            let code = build(mut g.core, player, amon.game.PlacementRequest { piece, target_id, socket, pos, yaw })
+            if code == ok { g.core.show_act(player, amon.protocol.PlayerAct.PLACE, 0) }
+            code
+        }
+        .Interact { entity_id } => {
+            let code = interact(mut g.core, player, entity_id)
+            if code == ok { g.core.show_act(player, amon.protocol.PlayerAct.LIFT, 0) }
+            code
+        }
         .UseItem { slot } => use_item(mut g.core, player, slot)
         .Craft { item, count } => craft(mut g.core, player, item, count.to_u32())
         .CancelCraft { index } => cancel_craft_job(mut g.core, player, index)
         .Upgrade { piece_id, tier } => upgrade(mut g.core, player, piece_id, tier)
-        .Repair { piece_id } => repair(mut g.core, player, piece_id)
+        .Repair { piece_id } => {
+            let made = if g.core.pieces.at(piece_id) is .Some(k) { amon.game.impact_of_piece(g.core.pieces.rows[k].piece.piece, g.core.pieces.rows[k].piece.tier) } else { 0 }
+            let code = repair(mut g.core, player, piece_id)
+            // El martillazo se ve, haya servido o no.
+            if g.core.players.rows[i].fire.item == amon.protocol.ItemId.HAMMER { g.core.show_act(player, amon.protocol.PlayerAct.STRIKE, made) }
+            code
+        }
         .Demolish { piece_id } => demolish(mut g.core, player, piece_id)
         .Learn { item } => learn_recipe(mut g.core, player, item)
-        .Use { piece_id, action, code } => use_piece(mut g.core, player, piece_id, action, code)
+        .Use { piece_id, action, code } => {
+            let kind: u8 = if g.core.pieces.at(piece_id) is .Some(k) { g.core.pieces.rows[k].piece.piece } else { 0 }
+            let done = use_piece(mut g.core, player, piece_id, action, code)
+            if done == ok && act_of_use(kind, action, g.core.players.rows[i].forcing.is_some()) is .Some(act) { g.core.show_act(player, act, 0) }
+            done
+        }
         .Transfer { from_side, from, to_side, to, count } => {
             transfer_item(mut g.core, player, amon.game.TransferRequest { from_side, from, to_side, to, count: count.to_u32() })
         }
@@ -482,7 +510,11 @@ priv fn Game.act(mut g: Game, player: u32, message: amon.protocol.ClientMessage,
             ok
         }
         .TakeAll => take_everything(mut g.core, player)
-        .Drink { slot } => drink(mut g.core, player, slot)
+        .Drink { slot } => {
+            let code = drink(mut g.core, player, slot)
+            if code == ok { g.core.show_act(player, amon.protocol.PlayerAct.LIFT, 0) }
+            code
+        }
         .Wear { place, slot } => wear(mut g.core, player, place, slot)
         .DropItem { slot, count } => drop_item(mut g.core, player, slot, count.to_u32())
         _ => invalid
@@ -547,6 +579,7 @@ priv fn Game.step_body(mut g: Game, player: u32, elapsed: f64) {
         close_if_far(mut g.core, player)
         step_forcing(mut g.core, player)
     }
+    settle_using(mut g.core, player)
     let .Some(k) = g.core.players.at(player) else { return }
     keep_torch(mut g.core.players.rows[k])
     if !g.core.players.rows[k].dead { step_noise(mut g.core, k) }
