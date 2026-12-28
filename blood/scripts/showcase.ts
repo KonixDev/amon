@@ -252,7 +252,7 @@ async function renderRoute(clientDir: string, label: string, route: Route, forma
     const samples: Shot[] = []
     for (const scene of scenes) for (const part of [0, 0.5, 1]) {
       let t = 0
-      for (const s of scenes) { if (s === scene) { t = part * s.seconds; break } t += s.seconds }
+      for (const s of scenes) { if (s === scene) { t += part * s.seconds; break } t += s.seconds }
       samples.push(shotAt(scenes, t))
     }
     const seen = new Set<string>()
