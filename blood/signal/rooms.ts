@@ -1,28 +1,379 @@
-/** Presenta a los jugadores: pasa señas entre quien arma una sala y quien entra. Prueba C-1413. */
-export interface Line { send(text: string): void; close(): void }
-interface Room { host: Line | null; guests: Map<number, Line>; last: number }
+/**
+ * Núcleo del servicio de presentación de salas WebRTC: solo pasa señas entre anfitrión y amigos.
+ * No depende de Bun, Node ni Cloudflare (`crypto.subtle` tampoco se usa).
+ */
+
+export const SIGNAL_VERSION = 1
+export const DEFAULT_ICE: readonly string[] = [
+  'stun:stun.cloudflare.com:3478',
+  'stun:stun.l.google.com:19302',
+]
+
+export const MAX_GUEST_BYTES = 16_384
+export const MAX_GUEST_MESSAGES = 64
+export const GUEST_TIMEOUT_MS = 60_000
+export const MAX_WAITING_GUESTS = 16
+export const MAX_JOINS_PER_SEC = 5
+export const MAX_HOST_MESSAGE_BYTES = 16_384
+
+const ROOM_RE = /^[a-z2-7]{16}$/
+const SECRET_RE = /^[0-9a-f]{64}$/
+const BASE32 = 'abcdefghijklmnopqrstuvwxyz234567'
+
+const SHA256_K = Uint32Array.from([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+])
+
+const rotr = (x: number, n: number): number => (x >>> n) | (x << (32 - n))
+
+/** SHA-256 puro para ambientes sin `crypto.subtle`. */
+export function sha256(data: Uint8Array): Uint8Array<ArrayBuffer> {
+  const bitLen = data.length * 8
+  const paddedLen = Math.ceil((data.length + 9) / 64) * 64
+  const padded = new Uint8Array(paddedLen)
+  padded.set(data)
+  padded[data.length] = 0x80
+  const view = new DataView(padded.buffer)
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false)
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false)
+
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19
+  const w = new Uint32Array(64)
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(offset + i * 4, false)
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15]!, 7) ^ rotr(w[i - 15]!, 18) ^ (w[i - 15]! >>> 3)
+      const s1 = rotr(w[i - 2]!, 17) ^ rotr(w[i - 2]!, 19) ^ (w[i - 2]! >>> 10)
+      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7
+    for (let i = 0; i < 64; i++) {
+      const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
+      const ch = (e & f) ^ (~e & g)
+      const temp1 = (h + s1 + ch + SHA256_K[i]! + w[i]!) >>> 0
+      const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
+      const maj = (a & b) ^ (a & c) ^ (b & c)
+      const temp2 = (s0 + maj) >>> 0
+      h = g; g = f; f = e; e = (d + temp1) >>> 0
+      d = c; c = b; b = a; a = (temp1 + temp2) >>> 0
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0
+  }
+
+  const digest = new Uint8Array(32)
+  const out = new DataView(digest.buffer)
+  out.setUint32(0, h0, false); out.setUint32(4, h1, false); out.setUint32(8, h2, false); out.setUint32(12, h3, false)
+  out.setUint32(16, h4, false); out.setUint32(20, h5, false); out.setUint32(24, h6, false); out.setUint32(28, h7, false)
+  return digest
+}
+
+export function isValidRoom(name: string): boolean { return ROOM_RE.test(name) }
+export function isValidSecret(secret: string): boolean { return SECRET_RE.test(secret) }
+
+/** Base32 sin relleno de los primeros 10 bytes de SHA-256 del secreto (32 bytes en hex). `null` si el secreto es inválido. */
+export function roomOfSecret(secretHex: string): string | null {
+  if (!SECRET_RE.test(secretHex)) return null
+  const bytes = new Uint8Array(32)
+  for (let i = 0; i < 32; i++) bytes[i] = Number.parseInt(secretHex.slice(i * 2, i * 2 + 2), 16)
+  const digest = sha256(bytes)
+  let out = ''
+  let bits = 0
+  let count = 0
+  for (let i = 0; i < 10; i++) {
+    bits = (bits << 8) | digest[i]!
+    count += 8
+    while (count >= 5) {
+      count -= 5
+      out += BASE32[(bits >>> count) & 31]!
+    }
+  }
+  return out
+}
+
+export interface SignalInfo {
+  signal: 1
+  page: string | null
+  ice: string[]
+}
+
+export function signalInfo(page: string | null = null, ice: readonly string[] = DEFAULT_ICE): SignalInfo {
+  return { signal: SIGNAL_VERSION, page: page && page.length > 0 ? page : null, ice: [...ice] }
+}
+
+export interface Line {
+  send(text: string): void
+  close(code?: number, reason?: string): void
+}
+
+interface Guest {
+  id: number
+  line: Line
+  bytes: number
+  messages: number
+  joinedAt: number
+}
+
+interface Room {
+  host: Line | null
+  guests: Map<number, Guest>
+  guestByLine: Map<Line, Guest>
+  last: number
+  joinTimes: number[]
+}
+
+const encoder = new TextEncoder()
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isPositiveId(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 0x7fffffff
+}
+
+function safeSend(line: Line, payload: object): void {
+  try {
+    line.send(JSON.stringify(payload))
+  } catch {
+    // El enchufe ya cerró del otro lado.
+  }
+}
+
+function safeClose(line: Line, code?: number, reason?: string): void {
+  try {
+    line.close(code, reason)
+  } catch {
+    // Ya estaba cerrado.
+  }
+}
 
 export class Rooms {
   private readonly rooms = new Map<string, Room>()
-  heard(name: string, line: Line, role: { id: number } , text: string): void {
-    const message = JSON.parse(text) as { t: string; id?: number; data?: unknown }
-    let room = this.rooms.get(name)
-    if (message.t === 'host') {
-      room ??= { host: null, guests: new Map(), last: 0 }
-      room.host = line
-      this.rooms.set(name, room)
-      line.send(JSON.stringify({ t: 'ready' }))
-    } else if (message.t === 'join') {
-      if (!room?.host) { line.send(JSON.stringify({ t: 'error', code: 'no-room' })); line.close(); return }
-      role.id = ++room.last
-      room.guests.set(role.id, line)
-    } else if (message.t === 'data' && role.id > 0) room?.host?.send(JSON.stringify({ t: 'from', id: role.id, data: message.data }))
-    else if (message.t === 'to' && room?.host === line) room.guests.get(message.id ?? 0)?.send(JSON.stringify({ t: 'data', data: message.data }))
+
+  constructor(private readonly now: () => number = () => Date.now()) {}
+
+  get roomCount(): number { return this.rooms.size }
+
+  guestCount(name: string): number { return this.rooms.get(name)?.guests.size ?? 0 }
+
+  hasHost(name: string): boolean { return this.rooms.get(name)?.host !== null && this.rooms.has(name) }
+
+  heard(name: string, line: Line, text: string): void {
+    if (!isValidRoom(name)) {
+      safeClose(line, 1008, 'room')
+      return
+    }
+    const now = this.now()
+    const room = this.rooms.get(name)
+    const guest = room?.guestByLine.get(line)
+    const size = encoder.encode(text).byteLength
+
+    if (size === 0 || size > MAX_HOST_MESSAGE_BYTES) {
+      this.rejectLine(name, line, guest)
+      return
+    }
+
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      this.rejectLine(name, line, guest)
+      return
+    }
+    if (!isRecord(parsed) || typeof parsed['t'] !== 'string') {
+      this.rejectLine(name, line, guest)
+      return
+    }
+
+    const kind = parsed['t']
+    if (kind === 'host') {
+      this.onHost(name, line, guest, parsed['secret'])
+    } else if (kind === 'to') {
+      this.onTo(room, line, guest, parsed['id'], parsed['data'])
+    } else if (kind === 'drop') {
+      this.onDrop(room, line, guest, parsed['id'])
+    } else if (kind === 'join') {
+      this.onJoin(name, line, guest, size, now)
+    } else if (kind === 'data') {
+      this.onGuestData(name, room, line, guest, parsed['data'], size, now)
+    } else {
+      this.rejectLine(name, line, guest)
+    }
   }
-  left(name: string, line: Line, role: { id: number }): void {
+
+  left(name: string, line: Line): void {
     const room = this.rooms.get(name)
     if (!room) return
-    if (room.host === line) this.rooms.delete(name)
-    else room.guests.delete(role.id)
+    if (room.host === line) {
+      room.host = null
+      const pending = [...room.guests.values()]
+      room.guests.clear()
+      room.guestByLine.clear()
+      for (const guest of pending) safeClose(guest.line)
+      this.rooms.delete(name)
+      return
+    }
+    const guest = room.guestByLine.get(line)
+    if (!guest) return
+    room.guestByLine.delete(line)
+    room.guests.delete(guest.id)
+    if (room.host) safeSend(room.host, { t: 'gone', id: guest.id })
+  }
+
+  sweep(at: number = this.now()): void {
+    for (const [name, room] of this.rooms) {
+      this.sweepRoom(room, at)
+      if (!room.host && room.guests.size === 0) this.rooms.delete(name)
+    }
+  }
+
+  private rejectLine(name: string, line: Line, guest: Guest | undefined): void {
+    if (guest) {
+      this.removeGuest(name, guest, true)
+      safeClose(line, 1008, 'bad-message')
+      return
+    }
+    const room = this.rooms.get(name)
+    if (room?.host === line) {
+      this.left(name, line)
+    }
+    safeClose(line, 1008, 'bad-message')
+  }
+
+  private removeGuest(name: string, guest: Guest, notifyHost: boolean): void {
+    const room = this.rooms.get(name)
+    if (!room) return
+    if (!room.guests.delete(guest.id)) return
+    room.guestByLine.delete(guest.line)
+    if (notifyHost && room.host) safeSend(room.host, { t: 'gone', id: guest.id })
+  }
+
+  private sweepRoom(room: Room, now: number): void {
+    const cutoff = now - 1000
+    while (room.joinTimes.length > 0 && room.joinTimes[0]! <= cutoff) room.joinTimes.shift()
+    for (const guest of [...room.guests.values()]) {
+      if (now - guest.joinedAt >= GUEST_TIMEOUT_MS) {
+        room.guests.delete(guest.id)
+        room.guestByLine.delete(guest.line)
+        safeClose(guest.line, 1000, 'timeout')
+        if (room.host) safeSend(room.host, { t: 'gone', id: guest.id })
+      }
+    }
+  }
+
+  private onHost(name: string, line: Line, guest: Guest | undefined, secret: unknown): void {
+    if (guest || typeof secret !== 'string' || roomOfSecret(secret) !== name) {
+      if (guest) this.removeGuest(name, guest, true)
+      safeClose(line, 1008, 'secret')
+      return
+    }
+    let room = this.rooms.get(name)
+    if (!room) {
+      room = { host: null, guests: new Map(), guestByLine: new Map(), last: 0, joinTimes: [] }
+      this.rooms.set(name, room)
+    }
+    if (room.host === line) {
+      safeSend(line, { t: 'ready' })
+      return
+    }
+    const previous = room.host
+    const oldGuests = [...room.guests.values()]
+    room.guests.clear()
+    room.guestByLine.clear()
+    room.host = line
+    if (previous) {
+      safeSend(previous, { t: 'taken' })
+      safeClose(previous, 1000, 'taken')
+    }
+    for (const old of oldGuests) safeClose(old.line)
+    safeSend(line, { t: 'ready' })
+  }
+
+  private onTo(room: Room | undefined, line: Line, guest: Guest | undefined, id: unknown, data: unknown): void {
+    if (guest || !room || room.host !== line || !isPositiveId(id) || !isRecord(data)) {
+      safeClose(line, 1008, 'bad-to')
+      return
+    }
+    const target = room.guests.get(id)
+    if (target) safeSend(target.line, { t: 'data', data })
+  }
+
+  private onDrop(room: Room | undefined, line: Line, guest: Guest | undefined, id: unknown): void {
+    if (guest || !room || room.host !== line || !isPositiveId(id)) {
+      safeClose(line, 1008, 'bad-drop')
+      return
+    }
+    const target = room.guests.get(id)
+    if (!target) return
+    room.guests.delete(id)
+    room.guestByLine.delete(target.line)
+    safeClose(target.line, 1000, 'drop')
+  }
+
+  private onJoin(name: string, line: Line, guest: Guest | undefined, size: number, now: number): void {
+    const room = this.rooms.get(name)
+    if (guest || room?.host === line) {
+      this.rejectLine(name, line, guest)
+      return
+    }
+    if (!room?.host) {
+      safeSend(line, { t: 'error', code: 'no-room' })
+      safeClose(line, 1000, 'no-room')
+      return
+    }
+    this.sweepRoom(room, now)
+    if (room.joinTimes.length >= MAX_JOINS_PER_SEC) {
+      safeSend(line, { t: 'error', code: 'busy' })
+      safeClose(line, 1000, 'busy')
+      return
+    }
+    room.joinTimes.push(now)
+    if (room.guests.size >= MAX_WAITING_GUESTS) {
+      safeSend(line, { t: 'error', code: 'full' })
+      safeClose(line, 1000, 'full')
+      return
+    }
+    const id = ++room.last
+    const created: Guest = { id, line, bytes: size, messages: 1, joinedAt: now }
+    room.guests.set(id, created)
+    room.guestByLine.set(line, created)
+  }
+
+  private onGuestData(
+    name: string,
+    room: Room | undefined,
+    line: Line,
+    guest: Guest | undefined,
+    data: unknown,
+    size: number,
+    now: number,
+  ): void {
+    if (!room || !guest || !room.host) {
+      this.rejectLine(name, line, guest)
+      return
+    }
+    if (now - guest.joinedAt >= GUEST_TIMEOUT_MS) {
+      this.removeGuest(name, guest, true)
+      safeClose(line, 1000, 'timeout')
+      return
+    }
+    guest.messages += 1
+    guest.bytes += size
+    if (guest.messages > MAX_GUEST_MESSAGES || guest.bytes > MAX_GUEST_BYTES || !isRecord(data)) {
+      this.removeGuest(name, guest, true)
+      safeClose(line, 1008, 'limit')
+      return
+    }
+    safeSend(room.host, { t: 'from', id: guest.id, data })
   }
 }

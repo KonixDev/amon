@@ -1,4 +1,5 @@
 /** `window.__amon`: lo que leen las pruebas y las mediciones (docs/CONTRATOS.md §8), sobre `amon_query`. */
+import type { PartyDebug } from './host.ts'
 import type { Module } from './modulo.ts'
 
 const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms) })
@@ -10,7 +11,7 @@ const COMMANDS = [
   'talk', 'trade', 'takeJob', 'finishJob', 'dropJob',
 ] as const
 
-export function exposeForTests(module: Module, scripted: boolean): void {
+export function exposeForTests(module: Module, scripted: boolean, partyDebug?: PartyDebug): void {
   const ask = (name: string, ...args: unknown[]): unknown => module.query(name, args) ?? null
   const handle = {
     stats: () => ask('stats'),
@@ -77,6 +78,12 @@ export function exposeForTests(module: Module, scripted: boolean): void {
       strikes: () => ask('strikes'),
       /** Lo que la cámara se corre por el cuerpo en este cuadro, y las balas mostradas. */
       sway: () => ask('sway'),
+      /** Partida en el navegador (`Host.party` + `amon_party`), solo en `?prueba=1`. */
+      party: (action: number, args?: unknown) => { ask('party', action, typeof args === 'string' ? args : JSON.stringify(args ?? {})) },
+      partyState: () => ask('partyState'),
+      partyStats: () => partyDebug?.stats() ?? Promise.resolve(null),
+      partySentBytes: () => partyDebug?.sentBytes() ?? 0,
+      awakeState: () => partyDebug?.awakeState() ?? 'no',
     },
   })
 }

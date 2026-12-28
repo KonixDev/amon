@@ -60,8 +60,17 @@ export interface PartyStats {
   startMs: number
 }
 
+export interface PartyReadyInfo {
+  room: string
+  secret: string
+  name: string
+  seed: number
+  size: number
+  pvp: boolean
+}
+
 export type FromParty =
-  | { type: 'ready'; room?: string }
+  | { type: 'ready'; room?: string; party?: PartyReadyInfo }
   | { type: 'out'; packet: Uint8Array<ArrayBuffer> }
   | { type: 'greeted'; conn: number }
   | { type: 'saveStatus'; ok: boolean; detail?: string }
@@ -189,6 +198,7 @@ async function start(message: Extract<ToParty, { type: 'start' }>): Promise<void
     players: message.rules.players,
     pvp: message.rules.pvp ?? true,
   }
+  let loadedInfo: PartyReadyInfo | undefined
   let rowBytes: Uint8Array<ArrayBuffer> = new Uint8Array(0)
 
   if (message.room !== undefined) {
@@ -219,6 +229,14 @@ async function start(message: Extract<ToParty, { type: 'start' }>): Promise<void
       seed: loaded.party.seed,
       size: loaded.party.size,
       players: message.rules.players,
+      pvp: loaded.party.pvp,
+    }
+    loadedInfo = {
+      room: loaded.party.room,
+      secret: loaded.party.secret,
+      name: loaded.party.name,
+      seed: loaded.party.seed,
+      size: loaded.party.size,
       pvp: loaded.party.pvp,
     }
     rowBytes = encodeRows(loaded.rows)
@@ -290,7 +308,11 @@ async function start(message: Extract<ToParty, { type: 'start' }>): Promise<void
   startMs = performance.now() - begin
   for (const queued of waiting.splice(0)) deliver(app, queued)
   expected = performance.now()
-  say(activeRoom !== null ? { type: 'ready', room: activeRoom } : { type: 'ready' })
+  say(
+    activeRoom !== null
+      ? { type: 'ready', room: activeRoom, ...(loadedInfo !== undefined ? { party: loadedInfo } : {}) }
+      : { type: 'ready' },
+  )
   loop(app)
 }
 

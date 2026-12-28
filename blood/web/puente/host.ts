@@ -1,11 +1,36 @@
 /** Lo que declara `web/host.blood`, función por función. Un puntero llega como i32: `Module.bytes/copy/text` lo acomodan. */
-import { gpuSpeed } from './placa.ts'
+import {
+  LEASE_MS,
+  PartyStoreError,
+  deleteParty,
+  exportParty,
+  importParty,
+  listParties,
+  openPartyDb,
+  randomHex,
+  roomOfSecret,
+} from './guardado.ts'
 import type { DomView } from './dom.ts'
 import type { GlImage } from './gl.ts'
 import type { Import, Module } from './modulo.ts'
+import type { PartyReadyInfo, PartyStats } from './partida.ts'
+import { gpuSpeed } from './placa.ts'
 import type { Pace } from './ritmo.ts'
-import type { Plug, PlugEvents } from './salas.ts'
+import {
+  DEFAULT_ICE,
+  MAX_PLAYERS,
+  Party,
+  SOCKET_FAIL,
+  isValidRoomCode,
+  joinRoom,
+  parseJsonObject,
+  parseSignalInfo,
+  signalUrls,
+  stayAwake,
+} from './salas.ts'
+import type { AwakeHandle, ParsedSignalInfo, Plug, PlugEvents } from './salas.ts'
 import type { Audio } from './sonido.ts'
+import { TEXTOS } from './textos.ts'
 
 /** ArrayBuffers que quedan de este lado, por número. 0 = ninguno. */
 export class Blobs {
@@ -79,6 +104,33 @@ export const desktop = (globalThis as { amonDesktop?: DesktopBridge }).amonDeskt
 const DESKTOP_HOST = 1
 const DESKTOP_STOP = 2
 
+const PARTY_LIST = 0
+const PARTY_OPEN = 1
+const PARTY_CLOSE = 2
+const PARTY_DELETE = 3
+const PARTY_EXPORT = 4
+const PARTY_IMPORT = 5
+
+const PARTY_EVENT_LINK = 1
+const PARTY_EVENT_CRASHED = 2
+const PARTY_EVENT_SAVE_FAILED = 3
+const PARTY_EVENT_SAVE_OK = 4
+
+const ROOM_SOCKET_PREFIX = 'amon-room:'
+const TOKEN_PREFIX = 'amon.token.sala:'
+const HEX64_RE = /^[0-9a-f]{64}$/
+const WORLD_SIZES = new Set([2048, 4096, 8192])
+const SIGNAL_INFO_TIMEOUT_MS = 4_000
+const SIGNAL_CACHE_MS = 30_000
+
+const encoder = new TextEncoder()
+
+export interface PartyDebug {
+  stats(): Promise<PartyStats | null>
+  sentBytes(): number
+  awakeState(): string
+}
+
 export interface Page {
   canvas: HTMLCanvasElement
   dom: DomView
@@ -87,11 +139,13 @@ export interface Page {
   pace: Pace
   /** `worker.wasm` ya compilado, o que no se pudo. */
   worker: Promise<WebAssembly.Module>
+  /** Compila `hosting.wasm` a demanda (solo al abrir una partida). */
+  compileHosting: () => Promise<WebAssembly.Module>
   /** Sin WebGL2 no se puede jugar. */
   hasGl: boolean
   failed: (detail: string) => void
-  /** Cómo se entra a esa dirección si no es un servidor. */
-  rooms: (url: string) => ((events: PlugEvents) => Plug) | null
+  /** Solo para `?prueba=1`: recibe el acceso de medición a la partida abierta. */
+  onPartyDebug?: (debug: PartyDebug) => void
 }
 
 /** Sin permiso, o en modo privado, no hay dónde guardar: se juega igual. */
@@ -120,12 +174,152 @@ export async function download(url: string): Promise<ArrayBuffer> {
   return response.arrayBuffer()
 }
 
+function hexToBytes(hex: string): Uint8Array<ArrayBuffer> | null {
+  if (!HEX64_RE.test(hex)) return null
+  const out = new Uint8Array(32)
+  for (let i = 0; i < 32; i++) out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16)
+  return out
+}
+
+function ownerTokenForRoom(room: string, explicitHex?: string): Uint8Array<ArrayBuffer> {
+  if (explicitHex !== undefined) {
+    const parsed = hexToBytes(explicitHex)
+    if (parsed) return parsed
+  }
+  const key = `${TOKEN_PREFIX}${room}`
+  const store = storage()
+  try {
+    const saved = store?.getItem(key) ?? null
+    if (saved) {
+      const parsed = hexToBytes(saved)
+      if (parsed) return parsed
+    }
+  } catch {
+    // Sin acceso a localStorage.
+  }
+  const freshHex = randomHex(32)
+  try {
+    store?.setItem(key, freshHex)
+  } catch {
+    // Modo privado: dura lo que dure la pestaña.
+  }
+  return hexToBytes(freshHex)!
+}
+
+function randomSeed(): number {
+  const buf = new Uint32Array(1)
+  crypto.getRandomValues(buf)
+  return buf[0]!
+}
+
+function readSignalMeta(): { info: string; wsRoom: (room: string) => string } {
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="amon-signal"]')
+  return signalUrls(meta?.content, location.href)
+}
+
+function pickJsonFile(): Promise<string | null> {
+  return new Promise((resolve) => {
+    const input = document.createElement('input')
+    input.type = 'file'
+    input.accept = '.json,application/json'
+    let settled = false
+    const finish = (value: string | null): void => {
+      if (settled) return
+      settled = true
+      resolve(value)
+    }
+    input.onchange = () => {
+      const file = input.files?.[0]
+      if (!file) { finish(null); return }
+      file.text().then(finish, () => { finish(null) })
+    }
+    input.addEventListener('cancel', () => { finish(null) })
+    input.click()
+  })
+}
+
+function downloadJsonFile(name: string, text: string): void {
+  const link = document.createElement('a')
+  const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }))
+  link.href = url
+  link.download = name
+  link.click()
+  setTimeout(() => { URL.revokeObjectURL(url) }, 10_000)
+}
+
+function jsonBuffer(value: unknown): ArrayBuffer {
+  return encoder.encode(JSON.stringify(value)).buffer
+}
+
+function partyErrorPayload(error: unknown): { ok: false; error: string; detail: string } {
+  if (error instanceof PartyStoreError) return { ok: false, error: error.code, detail: error.message }
+  return { ok: false, error: 'failed', detail: error instanceof Error ? error.message : String(error) }
+}
+
 /** Solo en la página. */
-export function pageHost(module: () => Module, blobs: Blobs, { canvas, dom, audio, images, pace, worker, hasGl, failed, rooms }: Page) {
+export function pageHost(
+  module: () => Module,
+  blobs: Blobs,
+  { canvas, dom, audio, images, pace, worker, compileHosting, hasGl, failed, onPartyDebug }: Page,
+) {
   const sockets = new Map<number, WebSocket>()
   const plugs = new Map<number, Plug>()
   let workers: Worker[] = []
   let lastImage = 0
+  let hostingPromise: Promise<WebAssembly.Module> | null = null
+  let activeParty: Party | null = null
+  let activeAwake: AwakeHandle | null = null
+  let detachPartyListeners: (() => void) | null = null
+  let cachedSignal: { at: number; info: ParsedSignalInfo } | null = null
+
+  const notifyParty = (kind: number, text: string): void => {
+    module().send('amon_party', kind, encoder.encode(text))
+  }
+
+  const releaseAwake = (): void => {
+    activeAwake?.close()
+    activeAwake = null
+  }
+
+  const clearPartyHooks = (): void => {
+    detachPartyListeners?.()
+    detachPartyListeners = null
+  }
+
+  const fetchSignalInfo = async (): Promise<ParsedSignalInfo> => {
+    if (cachedSignal && Date.now() - cachedSignal.at < SIGNAL_CACHE_MS) return cachedSignal.info
+    const urls = readSignalMeta()
+    const controller = new AbortController()
+    const timer = setTimeout(() => { controller.abort() }, SIGNAL_INFO_TIMEOUT_MS)
+    try {
+      const response = await fetch(urls.info, { signal: controller.signal, cache: 'no-store' })
+      if (!response.ok) throw new Error(`${response.status}`)
+      const parsed = parseSignalInfo(await response.json())
+      if (!parsed) throw new Error('respuesta inválida de /signal/info')
+      cachedSignal = { at: Date.now(), info: parsed }
+      return parsed
+    } catch {
+      return { signal: 1, page: null, ice: [...DEFAULT_ICE] }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  const ensureHosting = (): Promise<WebAssembly.Module> => {
+    if (!hostingPromise) {
+      hostingPromise = compileHosting().catch((error: unknown) => {
+        hostingPromise = null
+        throw error
+      })
+    }
+    return hostingPromise
+  }
+
+  onPartyDebug?.({
+    stats: () => activeParty ? activeParty.stats() : Promise.resolve(null),
+    sentBytes: () => activeParty?.sentBytes ?? 0,
+    awakeState: () => activeAwake?.state ?? 'no',
+  })
 
   const fetched = (id: number, load: Promise<ArrayBuffer>): void => {
     load.then(
@@ -138,6 +332,267 @@ export function pageHost(module: () => Module, blobs: Blobs, { canvas, dom, audi
     const answer = action === DESKTOP_STOP ? await desktop.stop() : action === DESKTOP_HOST ? await desktop.host(JSON.parse(args)) : await desktop.status()
     return new TextEncoder().encode(JSON.stringify(answer ?? null)).buffer
   }
+
+  const openParty = async (rawArgs: string, awake: AwakeHandle | null): Promise<ArrayBuffer> => {
+    const releaseIfUnused = (): void => {
+      if (awake && activeAwake === awake) releaseAwake()
+      else awake?.close()
+    }
+    if (activeParty) {
+      releaseIfUnused()
+      return jsonBuffer({ ok: false, error: 'already_open', detail: TEXTOS.partyLeased })
+    }
+    const parsed = rawArgs.trim() === '' ? {} : parseJsonObject(rawArgs)
+    if (!parsed) {
+      releaseIfUnused()
+      return jsonBuffer({ ok: false, error: 'invalid', detail: '' })
+    }
+
+    const reqRoom = parsed['room']
+    const reqSecret = parsed['secret']
+    const reqName = parsed['name']
+    const reqSeed = parsed['seed']
+    const reqSize = parsed['size']
+    const reqPlayers = parsed['players']
+    const reqPvp = parsed['pvp']
+    const reqOwner = parsed['owner']
+
+    let room: string
+    let secret: string | undefined
+    if (typeof reqRoom === 'string' && reqRoom.length > 0) {
+      if (!isValidRoomCode(reqRoom)) {
+        releaseIfUnused()
+        return jsonBuffer({ ok: false, error: 'invalid', detail: '' })
+      }
+      room = reqRoom
+      if (typeof reqSecret === 'string' && reqSecret.length > 0) {
+        if (!HEX64_RE.test(reqSecret) || roomOfSecret(reqSecret) !== room) {
+          releaseIfUnused()
+          return jsonBuffer({ ok: false, error: 'invalid', detail: '' })
+        }
+        secret = reqSecret
+      }
+    } else {
+      secret = typeof reqSecret === 'string' && HEX64_RE.test(reqSecret) ? reqSecret : randomHex(32)
+      room = roomOfSecret(secret)
+    }
+
+    const name = typeof reqName === 'string' && reqName.trim().length > 0 ? reqName.trim().slice(0, 64) : 'Partida'
+    const seed = typeof reqSeed === 'number' && Number.isInteger(reqSeed) && reqSeed >= 0 && reqSeed <= 0xffffffff ? reqSeed : randomSeed()
+    const size = typeof reqSize === 'number' && WORLD_SIZES.has(reqSize) ? reqSize : 2048
+    const players = typeof reqPlayers === 'number' && Number.isInteger(reqPlayers) && reqPlayers >= 1
+      ? Math.min(reqPlayers, MAX_PLAYERS)
+      : MAX_PLAYERS
+    const pvp = typeof reqPvp === 'boolean' ? reqPvp : true
+    const owner = ownerTokenForRoom(room, typeof reqOwner === 'string' ? reqOwner : undefined)
+
+    try {
+      const [hostingModule, sigInfo] = await Promise.all([ensureHosting(), fetchSignalInfo()])
+      const urls = readSignalMeta()
+
+      let settled = false
+      let resolveReady!: (info: PartyReadyInfo | undefined) => void
+      let rejectReady!: (error: Error) => void
+      const readyPromise = new Promise<PartyReadyInfo | undefined>((resolve, reject) => {
+        resolveReady = resolve
+        rejectReady = reject
+      })
+
+      let created!: Party
+      created = new Party({
+        module: hostingModule,
+        rules: { name, seed, size, players, pvp },
+        room,
+        ...(secret !== undefined ? { secret } : {}),
+        owner,
+        onReady: (info) => {
+          if (!settled) {
+            settled = true
+            resolveReady(info)
+          }
+        },
+        onSaveStatus: (ok, detail) => {
+          if (activeParty !== created) return
+          if (ok) notifyParty(PARTY_EVENT_SAVE_OK, '')
+          else notifyParty(PARTY_EVENT_SAVE_FAILED, detail ?? '')
+        },
+        onLeaseLost: () => {
+          if (!settled) {
+            settled = true
+            rejectReady(new PartyStoreError('lease_lost', TEXTOS.partyLeaseLost))
+            return
+          }
+          if (activeParty === created) {
+            activeParty = null
+            clearPartyHooks()
+            releaseAwake()
+            notifyParty(PARTY_EVENT_CRASHED, TEXTOS.partyLeaseLost)
+          }
+        },
+        onFailed: (detail) => {
+          if (!settled) {
+            settled = true
+            rejectReady(new Error(detail))
+            return
+          }
+          if (activeParty === created) {
+            activeParty = null
+            clearPartyHooks()
+            releaseAwake()
+            notifyParty(PARTY_EVENT_CRASHED, detail)
+          }
+        },
+      })
+
+      const info = await readyPromise
+      activeParty = created
+      activeAwake = awake
+
+      const finalRoom = info?.room ?? room
+      const finalSecret = info?.secret ?? secret
+      const finalName = info?.name ?? name
+      const finalSeed = info?.seed ?? seed
+      const finalSize = info?.size ?? size
+      const finalPvp = info?.pvp ?? pvp
+
+      const onVisibility = (): void => { if (document.hidden && activeParty === created) created.save() }
+      const onPageHide = (): void => { if (activeParty === created) created.save() }
+      const onPointerDown = (): void => { activeAwake?.resume() }
+      document.addEventListener('visibilitychange', onVisibility)
+      window.addEventListener('pagehide', onPageHide)
+      window.addEventListener('pointerdown', onPointerDown, { capture: true })
+      detachPartyListeners = () => {
+        document.removeEventListener('visibilitychange', onVisibility)
+        window.removeEventListener('pagehide', onPageHide)
+        window.removeEventListener('pointerdown', onPointerDown, { capture: true })
+      }
+
+      if (finalSecret) {
+        created.publish(urls.wsRoom(finalRoom), finalSecret, {
+          ice: sigInfo.ice,
+          onState: (state) => {
+            if (activeParty === created) notifyParty(PARTY_EVENT_LINK, JSON.stringify({ state, page: sigInfo.page }))
+          },
+        })
+      }
+
+      return jsonBuffer({
+        ok: true,
+        room: finalRoom,
+        name: finalName,
+        seed: finalSeed,
+        size: finalSize,
+        pvp: finalPvp,
+        page: sigInfo.page,
+      })
+    } catch (error) {
+      releaseIfUnused()
+      return jsonBuffer(partyErrorPayload(error))
+    }
+  }
+
+  const askParty = async (action: number, rawArgs: string, awake: AwakeHandle | null): Promise<ArrayBuffer> => {
+    if (action === PARTY_OPEN) return openParty(rawArgs, awake)
+    if (action === PARTY_CLOSE) {
+      const current = activeParty
+      activeParty = null
+      clearPartyHooks()
+      releaseAwake()
+      const saved = current ? await current.stop() : true
+      return jsonBuffer({ ok: true, saved })
+    }
+    if (action === PARTY_LIST) {
+      const db = await openPartyDb()
+      try {
+        const now = Date.now()
+        const all = await listParties(db)
+        return jsonBuffer({
+          ok: true,
+          parties: all.map((p) => ({
+            room: p.room,
+            name: p.name,
+            seed: p.seed,
+            size: p.size,
+            pvp: p.pvp,
+            worldgen: p.worldgen,
+            format: p.format,
+            created: p.created,
+            played: p.played,
+            leased: p.lease !== null && now - p.lease.at < LEASE_MS,
+          })),
+        })
+      } catch (error) {
+        return jsonBuffer(partyErrorPayload(error))
+      } finally {
+        db.close()
+      }
+    }
+    if (action === PARTY_DELETE) {
+      const parsed = parseJsonObject(rawArgs)
+      const room = parsed?.['room']
+      if (typeof room !== 'string' || !isValidRoomCode(room)) {
+        return jsonBuffer({ ok: false, error: 'invalid', detail: '' })
+      }
+      if (activeParty?.room === room) {
+        return jsonBuffer({ ok: false, error: 'leased', detail: TEXTOS.partyLeased })
+      }
+      const db = await openPartyDb()
+      try {
+        await deleteParty(db, room)
+        return jsonBuffer({ ok: true, room })
+      } catch (error) {
+        return jsonBuffer(partyErrorPayload(error))
+      } finally {
+        db.close()
+      }
+    }
+    if (action === PARTY_EXPORT) {
+      const parsed = parseJsonObject(rawArgs)
+      const room = parsed?.['room']
+      if (typeof room !== 'string' || !isValidRoomCode(room)) {
+        return jsonBuffer({ ok: false, error: 'invalid', detail: '' })
+      }
+      const db = await openPartyDb()
+      try {
+        const payload = await exportParty(db, room)
+        downloadJsonFile(`amon-${room}.json`, payload)
+        return jsonBuffer({ ok: true, room })
+      } catch (error) {
+        return jsonBuffer(partyErrorPayload(error))
+      } finally {
+        db.close()
+      }
+    }
+    if (action === PARTY_IMPORT) {
+      const parsed = rawArgs.trim() === '' ? null : parseJsonObject(rawArgs)
+      const direct = typeof parsed?.['json'] === 'string' ? parsed['json'] : null
+      const raw = direct ?? await pickJsonFile()
+      if (raw === null) return jsonBuffer({ ok: false, error: 'cancelled', detail: '' })
+      const db = await openPartyDb()
+      try {
+        const imported = await importParty(db, raw)
+        return jsonBuffer({
+          ok: true,
+          party: {
+            room: imported.room,
+            name: imported.name,
+            seed: imported.seed,
+            size: imported.size,
+            pvp: imported.pvp,
+            worldgen: imported.worldgen,
+            created: imported.created,
+            played: imported.played,
+          },
+        })
+      } catch (error) {
+        return jsonBuffer(partyErrorPayload(error))
+      } finally {
+        db.close()
+      }
+    }
+    return jsonBuffer({ ok: false, error: 'invalid', detail: '' })
+  }
+
   const decode = async (blob: ArrayBuffer | undefined, offset: number, size: number, side: number, flip: boolean): Promise<ImageBitmap> => {
     if (!blob) throw new Error('no hay de dónde leer la imagen')
     const source = new Blob([new Uint8Array(blob, offset, size)])
@@ -155,6 +610,16 @@ export function pageHost(module: () => Module, blobs: Blobs, { canvas, dom, audi
     web_page_flags: () => (desktop ? 1 : 0) | (location.protocol === 'https:' ? 2 : 0)
       | (window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 4 : 0) | (hasGl ? 0 : 8),
     web_desktop: (id: number, action: number, pointer: number, size: number) => { fetched(id, askDesktop(action, module().text(pointer, size))) },
+    web_party: (id: number, action: number, pointer: number, size: number) => {
+      const argsText = module().text(pointer, size)
+      // Se prende el sonido de -100 dB acá, adentro del clic de la persona, antes de cualquier await.
+      let awake: AwakeHandle | null = null
+      if (action === PARTY_OPEN && !activeParty) {
+        const parsed = argsText.trim() === '' ? null : parseJsonObject(argsText)
+        if (parsed?.['awake'] !== false) awake = stayAwake()
+      }
+      fetched(id, askParty(action, argsText, awake))
+    },
     web_fetch: (id: number, pointer: number, size: number) => { fetched(id, download(module().text(pointer, size))) },
     web_image_decode: (id: number, blob: number, offset: number, bytes: number, size: number, flip: number) => {
       decode(blobs.get(blob), offset >>> 0, bytes >>> 0, size, flip !== 0).then(
@@ -204,20 +669,51 @@ export function pageHost(module: () => Module, blobs: Blobs, { canvas, dom, audi
     web_socket_open: (id: number, pointer: number, size: number) => {
       const closed = (): void => {
         sockets.delete(id)
+        plugs.delete(id)
         module().send('amon_socket_close', id)
       }
       try {
         const url = module().text(pointer, size)
-        const room = rooms(url)
-        if (room) {
-          let plug: Plug | null = null
-          const own = (): boolean => plug !== null && plugs.get(id) === plug
-          plug = room({
+        if (url.startsWith(ROOM_SOCKET_PREFIX)) {
+          const room = url.slice(ROOM_SOCKET_PREFIX.length)
+          if (!isValidRoomCode(room)) {
+            module().send('amon_socket_failed', id, SOCKET_FAIL.NO_ROOM)
+            closed()
+            return
+          }
+          let wrapper: Plug | null = null
+          let inner: Plug | null = null
+          let cancelled = false
+          const own = (): boolean => !cancelled && wrapper !== null && plugs.get(id) === wrapper
+          const events: PlugEvents = {
             open: () => { if (own()) module().send('amon_socket_open', id) },
             message: (data) => { if (own()) module().send('amon_socket_message', id, data) },
-            closed: () => { if (own()) { plugs.delete(id); module().send('amon_socket_close', id) } },
+            failed: (reason) => { if (own()) module().send('amon_socket_failed', id, reason) },
+            closed: () => {
+              if (own()) {
+                plugs.delete(id)
+                module().send('amon_socket_close', id)
+              }
+            },
+          }
+          wrapper = {
+            send: (data) => inner ? inner.send(data) : false,
+            close: () => {
+              cancelled = true
+              inner?.close()
+              inner = null
+            },
+          }
+          plugs.set(id, wrapper)
+          if (activeParty && activeParty.room === room) {
+            inner = activeParty.join(events)
+            return
+          }
+          const urls = readSignalMeta()
+          void fetchSignalInfo().then((sigInfo) => {
+            if (!own()) return
+            inner = joinRoom(urls.wsRoom(room), events, { ice: sigInfo.ice })
           })
-          plugs.set(id, plug)
           return
         }
         const socket = new WebSocket(url)

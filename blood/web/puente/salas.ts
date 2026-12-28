@@ -1,128 +1,542 @@
 /**
- * Partidas sin servidor: la que corre en esta página (un Worker) y las de otros, por WebRTC. Para el juego las dos son un
- * enchufe más, con los mismos bytes que por WebSocket. El servicio de presentación (`blood/signal/`) solo pasa las señas.
+ * Partidas sin servidor: la que corre en esta página (un Worker con `hosting.wasm`) y las de otros, por WebRTC.
+ * Para el juego las dos son un enchufe más, con los mismos bytes que por WebSocket.
+ * El servicio de presentación (`blood/signal/`) solo pasa las señas.
  */
-import type { FromParty, PartyRules, PartyStats, ToParty } from './partida.ts'
+import type { FromParty, PartyReadyInfo, PartyRules, PartyStats, ToParty } from './partida.ts'
+
+export const SOCKET_FAIL = {
+  /** No hay nadie en esa sala. */
+  NO_ROOM: 1,
+  /** Las dos redes no se pudieron conectar (WebRTC / ICE). */
+  NETWORK: 2,
+  /** No contesta el servicio de presentación. */
+  SIGNAL: 3,
+  /** La sala está llena. */
+  FULL: 4,
+} as const
+export type SocketFailReason = (typeof SOCKET_FAIL)[keyof typeof SOCKET_FAIL]
 
 export interface Plug {
   send(data: Uint8Array<ArrayBuffer>): boolean
   close(): void
 }
-export interface PlugEvents { open(): void; message(data: Uint8Array): void; closed(): void }
 
-const CLOSE_MARK = 0xffffffff
-const LOCAL = 1
-/** Un mensaje grande va en pedazos: el primer byte dice si sigue (1) o si es el último (0). */
-const PIECE = 16_000
-const MAX_IN = 4096
-const MAX_FROM_HOST = 4 << 20
-
-function sendPieces(channel: RTCDataChannel, data: Uint8Array): void {
-  for (let at = 0; at === 0 || at < data.length; at += PIECE) {
-    const part = data.subarray(at, at + PIECE)
-    const out = new Uint8Array(part.length + 1)
-    out[0] = at + PIECE < data.length ? 1 : 0
-    out.set(part, 1)
-    channel.send(out)
-  }
+export interface PlugEvents {
+  open(): void
+  message(data: Uint8Array): void
+  failed?(reason: SocketFailReason): void
+  closed(): void
 }
-/** Junta los pedazos; `null` = el otro lado manda algo que no es del juego. */
-class Pieces {
+
+export const CLOSE_MARK = 0xffffffff
+/** Un mensaje grande va en pedazos: el primer byte dice si sigue (1) o si es el último (0). */
+export const PIECE = 16_000
+/** Tope de mensaje entrante de un amigo (`MAX_MESSAGE_BYTES`). */
+export const MAX_IN = 4096
+/** Tope de mensaje entrante desde el anfitrión (4 MB). */
+export const MAX_FROM_HOST = 4 << 20
+/** Topes que en el servidor nativo cuidaba `net.blood`. */
+export const MAX_PLAYERS = 8
+export const MAX_WAITING = 8
+export const MAX_QUEUE = 4 << 20
+
+export const DEFAULT_ICE: readonly string[] = [
+  'stun:stun.cloudflare.com:3478',
+  'stun:stun.l.google.com:19302',
+]
+
+const LOCAL = 1
+const MAX_SDP_CHARS = 16_384
+const MAX_CANDIDATE_CHARS = 4096
+const MAX_FIELD_CHARS = 256
+const HANDSHAKE_TIMEOUT_MS = 60_000
+const JOIN_TIMEOUT_MS = 25_000
+const RECONNECT_BACKOFF_MS = [1000, 2000, 4000, 8000, 10_000] as const
+const ROOM_RE = /^[a-z2-7]{16}$/
+
+export function isValidRoomCode(room: string): boolean { return ROOM_RE.test(room) }
+
+/** Parte un mensaje en pedazos con 1 (sigue) o 0 (último) adelante. */
+export function splitPieces(data: Uint8Array, pieceSize = PIECE): Uint8Array<ArrayBuffer>[] {
+  const chunks: Uint8Array<ArrayBuffer>[] = []
+  for (let at = 0; at === 0 || at < data.length; at += pieceSize) {
+    const part = data.subarray(at, at + pieceSize)
+    const out = new Uint8Array(part.length + 1)
+    out[0] = at + pieceSize < data.length ? 1 : 0
+    out.set(part, 1)
+    chunks.push(out)
+  }
+  return chunks
+}
+
+export function sendPieces(channel: Pick<RTCDataChannel, 'send'>, data: Uint8Array): void {
+  for (const chunk of splitPieces(data, PIECE)) channel.send(chunk)
+}
+
+/** Junta los pedazos; `null` = el otro lado manda algo que no es del juego; `undefined` = faltan pedazos. */
+export class Pieces {
   private parts: Uint8Array[] = []
   private size = 0
+
   constructor(private readonly max: number) {}
-  add(data: unknown): Uint8Array<ArrayBuffer> | null | undefined {
-    if (!(data instanceof ArrayBuffer) || data.byteLength < 1) return null
-    const piece = new Uint8Array(data)
-    this.size += piece.length - 1
-    if (this.size > this.max || (piece[0] !== 0 && piece[0] !== 1)) return null
-    this.parts.push(piece.subarray(1))
-    if (piece[0] === 1) return undefined
-    const whole = new Uint8Array(this.size)
-    let at = 0
-    for (const part of this.parts) { whole.set(part, at); at += part.length }
+
+  reset(): void {
     this.parts = []
     this.size = 0
+  }
+
+  add(data: unknown): Uint8Array<ArrayBuffer> | null | undefined {
+    if (!(data instanceof ArrayBuffer) || data.byteLength < 1) {
+      this.reset()
+      return null
+    }
+    const piece = new Uint8Array(data)
+    const flag = piece[0]
+    if (flag !== 0 && flag !== 1) {
+      this.reset()
+      return null
+    }
+    this.size += piece.length - 1
+    if (this.size > this.max) {
+      this.reset()
+      return null
+    }
+    this.parts.push(piece.subarray(1))
+    if (flag === 1) return undefined
+    const whole = new Uint8Array(this.size)
+    let at = 0
+    for (const part of this.parts) {
+      whole.set(part, at)
+      at += part.length
+    }
+    this.reset()
     return whole
   }
 }
 
-type Signal = { description: RTCSessionDescriptionInit } | { candidate: RTCIceCandidateInit }
-const ICE: RTCConfiguration = { iceServers: [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }] }
+// ───────────────────────────── validación de JSON ajeno ─────────────────────────────
 
-/** Un `RTCPeerConnection` con sus señas en orden: los candidatos que llegan antes que la descripción esperan. */
+export type Signal = { description: RTCSessionDescriptionInit } | { candidate: RTCIceCandidateInit }
+
+export type HostSignalMessage =
+  | { t: 'ready' }
+  | { t: 'taken' }
+  | { t: 'gone'; id: number }
+  | { t: 'from'; id: number; data: Signal }
+
+export type GuestSignalMessage =
+  | { t: 'data'; data: Signal }
+  | { t: 'error'; code: 'no-room' | 'full' | 'busy' }
+
+export interface ParsedSignalInfo {
+  signal: 1
+  page: string | null
+  ice: string[]
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isPositiveInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 0x7fffffff
+}
+
+export function parseJsonObject(raw: unknown): Record<string, unknown> | null {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 32_768) return null
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    return isRecord(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function isSdpType(value: unknown): value is RTCSdpType {
+  return value === 'offer' || value === 'answer' || value === 'pranswer' || value === 'rollback'
+}
+
+export function parseSignal(raw: unknown): Signal | null {
+  if (!isRecord(raw)) return null
+  if ('description' in raw && raw['description'] !== undefined) {
+    const desc = raw['description']
+    if (!isRecord(desc)) return null
+    const type = desc['type']
+    if (!isSdpType(type)) return null
+    const sdp = desc['sdp']
+    if (sdp !== undefined && (typeof sdp !== 'string' || sdp.length > MAX_SDP_CHARS)) return null
+    const clean: RTCSessionDescriptionInit = sdp !== undefined ? { type, sdp } : { type }
+    return { description: clean }
+  }
+  if ('candidate' in raw && raw['candidate'] !== undefined) {
+    const cand = raw['candidate']
+    if (!isRecord(cand)) return null
+    const candidate = cand['candidate']
+    if (typeof candidate !== 'string' || candidate.length > MAX_CANDIDATE_CHARS) return null
+    const sdpMid = cand['sdpMid']
+    if (sdpMid !== undefined && sdpMid !== null && (typeof sdpMid !== 'string' || sdpMid.length > MAX_FIELD_CHARS)) return null
+    const sdpMLineIndex = cand['sdpMLineIndex']
+    if (
+      sdpMLineIndex !== undefined &&
+      sdpMLineIndex !== null &&
+      (typeof sdpMLineIndex !== 'number' || !Number.isInteger(sdpMLineIndex) || sdpMLineIndex < 0 || sdpMLineIndex > 65_535)
+    ) {
+      return null
+    }
+    const usernameFragment = cand['usernameFragment']
+    if (
+      usernameFragment !== undefined &&
+      usernameFragment !== null &&
+      (typeof usernameFragment !== 'string' || usernameFragment.length > MAX_FIELD_CHARS)
+    ) {
+      return null
+    }
+    const clean: RTCIceCandidateInit = { candidate }
+    if (sdpMid !== undefined) clean.sdpMid = sdpMid
+    if (sdpMLineIndex !== undefined) clean.sdpMLineIndex = sdpMLineIndex
+    if (usernameFragment !== undefined) clean.usernameFragment = usernameFragment
+    return { candidate: clean }
+  }
+  return null
+}
+
+export function parseHostSignalMessage(raw: unknown): HostSignalMessage | null {
+  const obj = parseJsonObject(raw)
+  if (!obj) return null
+  const kind = obj['t']
+  if (kind === 'ready') return { t: 'ready' }
+  if (kind === 'taken') return { t: 'taken' }
+  if (kind === 'gone') {
+    const id = obj['id']
+    return isPositiveInt(id) ? { t: 'gone', id } : null
+  }
+  if (kind === 'from') {
+    const id = obj['id']
+    const signal = parseSignal(obj['data'])
+    return isPositiveInt(id) && signal ? { t: 'from', id, data: signal } : null
+  }
+  return null
+}
+
+export function parseGuestSignalMessage(raw: unknown): GuestSignalMessage | null {
+  const obj = parseJsonObject(raw)
+  if (!obj) return null
+  const kind = obj['t']
+  if (kind === 'data') {
+    const signal = parseSignal(obj['data'])
+    return signal ? { t: 'data', data: signal } : null
+  }
+  if (kind === 'error') {
+    const code = obj['code']
+    if (code === 'no-room' || code === 'full' || code === 'busy') return { t: 'error', code }
+    return null
+  }
+  return null
+}
+
+export function parseSignalInfo(raw: unknown): ParsedSignalInfo | null {
+  if (!isRecord(raw) || raw['signal'] !== 1) return null
+  const page = raw['page']
+  if (page !== null && page !== undefined && (typeof page !== 'string' || page.length > 1024)) return null
+  const rawIce = raw['ice']
+  if (!Array.isArray(rawIce) || rawIce.length > 16) return null
+  const ice: string[] = []
+  for (const item of rawIce) {
+    if (typeof item !== 'string' || item.length === 0 || item.length > 512) return null
+    if (!/^(?:stun|stuns|turn|turns):/i.test(item)) return null
+    ice.push(item)
+  }
+  return { signal: 1, page: typeof page === 'string' && page.length > 0 ? page : null, ice: ice.length > 0 ? ice : [...DEFAULT_ICE] }
+}
+
+/** Resuelve las URLs de `/signal/info` y `/signal/<sala>` a partir de `<meta name="amon-signal">`. */
+export function signalUrls(metaContent: string | null | undefined, pageHref: string): { info: string; wsRoom: (room: string) => string } {
+  const raw = (metaContent ?? '').trim()
+  const base = raw === '' ? new URL('/signal', pageHref) : new URL(raw, pageHref)
+  const cleanPath = base.pathname.replace(/\/+$/, '')
+  const infoUrl = new URL(base.href)
+  infoUrl.pathname = `${cleanPath}/info`
+  infoUrl.search = ''
+  infoUrl.hash = ''
+  const wsProto = base.protocol === 'https:' || base.protocol === 'wss:' ? 'wss:' : 'ws:'
+  return {
+    info: infoUrl.href,
+    wsRoom: (room: string) => `${wsProto}//${base.host}${cleanPath}/${room}`,
+  }
+}
+
+function rtcConfig(ice?: readonly string[]): RTCConfiguration {
+  const urls = ice && ice.length > 0 ? [...ice] : [...DEFAULT_ICE]
+  return { iceServers: [{ urls }] }
+}
+
+// ───────────────────────────── WebRTC Peer ─────────────────────────────
+
+/** Un `RTCPeerConnection` con sus señas en orden y limpieza completa al cerrar. */
 class Peer {
-  readonly rtc = new RTCPeerConnection(ICE)
+  readonly rtc: RTCPeerConnection
   private early: RTCIceCandidateInit[] = []
   private chain = Promise.resolve()
-  constructor(private readonly tell: (signal: Signal) => void, private readonly failed: () => void) {
-    this.rtc.onicecandidate = ({ candidate }) => { if (candidate) tell({ candidate: candidate.toJSON() }) }
-    this.rtc.onconnectionstatechange = () => { if (this.rtc.connectionState === 'failed') failed() }
+  private closed = false
+
+  constructor(
+    ice: readonly string[] | undefined,
+    private readonly tell: (signal: Signal) => void,
+    private readonly onFailed: () => void,
+  ) {
+    this.rtc = new RTCPeerConnection(rtcConfig(ice))
+    this.rtc.onicecandidate = ({ candidate }) => {
+      if (this.closed || !candidate) return
+      const json = candidate.toJSON()
+      if (typeof json.candidate === 'string') this.tell({ candidate: json })
+    }
+    this.rtc.onconnectionstatechange = () => {
+      if (!this.closed && this.rtc.connectionState === 'failed') this.fail()
+    }
+    this.rtc.oniceconnectionstatechange = () => {
+      if (!this.closed && this.rtc.iceConnectionState === 'failed') this.fail()
+    }
   }
+
+  private fail(): void {
+    if (this.closed) return
+    this.onFailed()
+  }
+
   async offer(): Promise<void> {
+    if (this.closed) return
     await this.rtc.setLocalDescription()
-    this.tell({ description: this.rtc.localDescription!.toJSON() as RTCSessionDescriptionInit })
+    if (this.closed) return
+    const local = this.rtc.localDescription
+    if (!local) throw new Error('sin descripción local')
+    const parsed = parseSignal({ description: local.toJSON() })
+    if (!parsed || !('description' in parsed)) throw new Error('descripción local incompleta')
+    this.tell(parsed)
   }
-  take(signal: Signal): void { this.chain = this.chain.then(() => this.apply(signal)).catch(() => { this.failed() }) }
+
+  take(signal: Signal): void {
+    if (this.closed) return
+    this.chain = this.chain.then(() => this.apply(signal)).catch(() => { this.fail() })
+  }
+
   private async apply(signal: Signal): Promise<void> {
+    if (this.closed) return
     if ('candidate' in signal) {
       if (this.rtc.remoteDescription) await this.rtc.addIceCandidate(signal.candidate)
       else this.early.push(signal.candidate)
       return
     }
     await this.rtc.setRemoteDescription(signal.description)
-    for (const candidate of this.early.splice(0)) await this.rtc.addIceCandidate(candidate)
-    if (signal.description.type === 'offer') await this.offer()
+    if (this.closed) return
+    for (const candidate of this.early.splice(0)) {
+      if (this.closed) return
+      await this.rtc.addIceCandidate(candidate)
+    }
+    if (!this.closed && signal.description.type === 'offer') await this.offer()
   }
+
+  close(): void {
+    if (this.closed) return
+    this.closed = true
+    this.early.length = 0
+    this.rtc.onicecandidate = null
+    this.rtc.onconnectionstatechange = null
+    this.rtc.oniceconnectionstatechange = null
+    this.rtc.ondatachannel = null
+    try {
+      this.rtc.close()
+    } catch {
+      // Ya cerrado.
+    }
+  }
+}
+
+// ───────────────────────────── sonido de -100 dB ─────────────────────────────
+
+export interface AwakeHandle {
+  readonly state: AudioContextState
+  resume(): void
+  close(): void
 }
 
 /**
- * Con la pestaña atrás, Chrome le saca prioridad al proceso entero y la partida se arrastra (medido: pasos de 130 ms). No lo
- * hace con quien tiene una salida de sonido andando: una señal constante de -100 dB, que no se oye ni prende el parlante.
+ * Con la pestaña atrás, Chrome le saca prioridad al proceso entero y la partida se arrastra (medido: pasos de 130 ms).
+ * No lo hace con una salida de sonido andando: una señal constante de -100 dB (`1e-5`), que no se oye ni prende el parlante.
+ * Debe llamarse dentro de un clic de la persona.
  */
-export function stayAwake(): AudioContext {
-  const context = new AudioContext()
-  const source = new ConstantSourceNode(context, { offset: 1e-5 })
-  source.connect(context.destination)
-  source.start()
-  return context
+export function stayAwake(): AwakeHandle | null {
+  try {
+    const context = new AudioContext()
+    const source = new ConstantSourceNode(context, { offset: 1e-5 })
+    source.connect(context.destination)
+    source.start()
+    void context.resume().catch(() => {})
+    let closed = false
+    return {
+      get state() { return context.state },
+      resume() {
+        if (!closed && context.state === 'suspended') void context.resume().catch(() => {})
+      },
+      close() {
+        if (closed) return
+        closed = true
+        try { source.stop() } catch { /* ya parado */ }
+        try { source.disconnect() } catch { /* ya desconectado */ }
+        void context.close().catch(() => {})
+      },
+    }
+  } catch {
+    return null
+  }
 }
 
-/** La partida de esta página. */
+// ───────────────────────────── Partida (anfitrión) ─────────────────────────────
+
+export type SignalLinkState = 'open' | 'lost' | 'taken'
+
+export interface PartyOptions {
+  module: WebAssembly.Module
+  rules: PartyRules
+  room?: string
+  secret?: string
+  owner?: Uint8Array<ArrayBuffer>
+  worldgen?: number
+  onReady?: (info?: PartyReadyInfo) => void
+  onSaveStatus?: (ok: boolean, detail?: string) => void
+  onLeaseLost?: () => void
+  onFailed: (detail: string) => void
+}
+
+interface ActivePlug {
+  deliver(data: Uint8Array<ArrayBuffer>): void
+  end(immediate?: boolean): void
+  remote: boolean
+  greeted: boolean
+}
+
+interface PeerEntry {
+  peer: Peer
+  connected: boolean
+  channel: RTCDataChannel | null
+  timer: ReturnType<typeof setTimeout> | null
+}
+
+/** La partida que corre en esta página. */
 export class Party {
-  private readonly worker = new Worker(new URL('partida.js', document.baseURI), { type: 'module' })
-  private readonly plugs = new Map<number, { deliver(data: Uint8Array<ArrayBuffer>): void; end(): void }>()
+  readonly room: string | null
+  readonly maxPlayers: number
+  private readonly worker: Worker
+  private readonly plugs = new Map<number, ActivePlug>()
+  private readonly peers = new Map<number, PeerEntry>()
+  private readonly onReady: ((info?: PartyReadyInfo) => void) | undefined
+  private readonly onSaveStatus: ((ok: boolean, detail?: string) => void) | undefined
+  private readonly onLeaseLost: (() => void) | undefined
+  private readonly onFailed: (detail: string) => void
   private last = LOCAL
+  private waiting = 0
   private asked: ((stats: PartyStats) => void)[] = []
+  private stopWaiters: ((saved: boolean) => void)[] = []
+  private signalSocket: WebSocket | null = null
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private reconnectAttempt = 0
+  private signalTaken = false
+  private stopped = false
   sentBytes = 0
 
-  constructor(module: WebAssembly.Module, rules: PartyRules, private readonly failed: (detail: string) => void) {
+  constructor(options: PartyOptions) {
+    this.room = options.room ?? null
+    this.maxPlayers = Math.min(Math.max(1, Math.floor(options.rules.players)), MAX_PLAYERS)
+    this.onReady = options.onReady
+    this.onSaveStatus = options.onSaveStatus
+    this.onLeaseLost = options.onLeaseLost
+    this.onFailed = options.onFailed
+
+    this.worker = new Worker(new URL('partida.js', document.baseURI), { type: 'module' })
     this.worker.onmessage = ({ data }: MessageEvent<FromParty>) => { this.heard(data) }
-    this.worker.onerror = (event) => { failed(event.message) }
-    this.post({ type: 'start', module, rules })
+    this.worker.onerror = (event) => {
+      this.close()
+      this.onFailed(event.message || 'error en el Worker de la partida')
+    }
+    const startMsg: ToParty = {
+      type: 'start',
+      module: options.module,
+      rules: { ...options.rules, players: this.maxPlayers },
+      ...(options.room !== undefined ? { room: options.room } : {}),
+      ...(options.secret !== undefined ? { secret: options.secret } : {}),
+      ...(options.owner !== undefined ? { owner: options.owner } : {}),
+      ...(options.worldgen !== undefined ? { worldgen: options.worldgen } : {}),
+    }
+    const transfer = options.owner ? [options.owner.buffer] : []
+    this.post(startMsg, transfer)
   }
-  private post(message: ToParty, transfer: Transferable[] = []): void { this.worker.postMessage(message, transfer) }
+
+  get playerCount(): number { return this.plugs.size }
+  get waitingCount(): number { return this.waiting }
+
+  private post(message: ToParty, transfer: Transferable[] = []): void {
+    if (this.stopped) return
+    this.worker.postMessage(message, transfer)
+  }
+
   private heard(message: FromParty): void {
-    if (message.type === 'failed') this.failed(message.detail)
-    else if (message.type === 'stats') for (const done of this.asked.splice(0)) done(message.stats)
-    else if (message.type === 'out') this.spread(message.packet)
+    if (message.type === 'ready') {
+      this.onReady?.(message.party)
+    } else if (message.type === 'failed') {
+      this.close()
+      this.onFailed(message.detail)
+    } else if (message.type === 'leaseLost') {
+      this.close()
+      this.onLeaseLost?.()
+    } else if (message.type === 'saveStatus') {
+      this.onSaveStatus?.(message.ok, message.detail)
+    } else if (message.type === 'greeted') {
+      const plug = this.plugs.get(message.conn)
+      if (plug && plug.remote && !plug.greeted) {
+        plug.greeted = true
+        this.waiting = Math.max(0, this.waiting - 1)
+      }
+    } else if (message.type === 'stopped') {
+      this.finishStop(message.saved)
+    } else if (message.type === 'stats') {
+      for (const done of this.asked.splice(0)) done(message.stats)
+    } else if (message.type === 'out') {
+      this.spread(message.packet)
+    }
   }
+
   private spread(packet: Uint8Array<ArrayBuffer>): void {
-    const view = new DataView(packet.buffer)
+    const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength)
     for (let at = 1; at + 8 <= packet.length;) {
       const conn = view.getUint32(at, true)
       const size = view.getUint32(at + 4, true)
       at += 8
       const plug = this.plugs.get(conn)
-      if (size === CLOSE_MARK) { plug?.end(); continue }
+      if (size === CLOSE_MARK) {
+        plug?.end(false)
+        continue
+      }
+      if (at + size > packet.length) break
       plug?.deliver(packet.subarray(at, at + size))
       at += size
     }
   }
-  stats(): Promise<PartyStats> { return new Promise((resolve) => { this.asked.push(resolve); this.post({ type: 'stats' }) }) }
+
+  stats(): Promise<PartyStats> {
+    return new Promise((resolve) => {
+      this.asked.push(resolve)
+      this.post({ type: 'stats' })
+    })
+  }
+
+  save(): void { this.post({ type: 'save' }) }
 
   /** Quien juega en esta misma página. */
   join(events: PlugEvents): Plug {
+    if (this.stopped) {
+      queueMicrotask(() => { events.closed() })
+      return { send: () => false, close: () => {} }
+    }
     const conn = ++this.last
     let live = true
     const end = (): void => {
@@ -132,103 +546,467 @@ export class Party {
       this.post({ type: 'close', conn })
       queueMicrotask(() => { events.closed() })
     }
-    this.plugs.set(conn, { deliver: (data) => { events.message(data) }, end })
+    this.plugs.set(conn, {
+      deliver: (data) => { events.message(data) },
+      end,
+      remote: false,
+      greeted: true,
+    })
     this.post({ type: 'open', conn })
     queueMicrotask(() => { if (live) events.open() })
     return {
-      send: (data) => { if (live) this.post({ type: 'data', conn, data }, [data.buffer]); return live },
-      close: () => { events = { open() {}, message() {}, closed() {} }; end() },
+      send: (data) => {
+        if (!live || this.stopped) return false
+        this.post({ type: 'data', conn, data }, [data.buffer])
+        return true
+      },
+      close: () => {
+        events = { open() {}, message() {}, closed() {} }
+        end()
+      },
     }
   }
 
   /** Un amigo que llegó por WebRTC. */
   private welcome(channel: RTCDataChannel, gone: () => void): void {
+    if (this.stopped || this.plugs.size >= this.maxPlayers || this.waiting >= MAX_WAITING) {
+      gone()
+      return
+    }
     const conn = ++this.last
     const pieces = new Pieces(MAX_IN)
     let live = true
-    const end = (): void => {
-      if (!live) return
-      live = false
-      this.plugs.delete(conn)
-      this.post({ type: 'close', conn })
-      // Que salga lo último (el motivo del rechazo) antes de cortar.
-      setTimeout(gone, 500)
-    }
-    this.plugs.set(conn, {
+    let closingTimer: ReturnType<typeof setTimeout> | null = null
+
+    const entry: ActivePlug = {
+      remote: true,
+      greeted: false,
       deliver: (data) => {
-        if (channel.readyState !== 'open') return
+        if (!live || channel.readyState !== 'open') return
+        if (channel.bufferedAmount + data.length > MAX_QUEUE) {
+          end(true)
+          return
+        }
         this.sentBytes += data.length
-        sendPieces(channel, data)
+        try {
+          sendPieces(channel, data)
+        } catch {
+          end(true)
+          return
+        }
+        if (channel.bufferedAmount > MAX_QUEUE) {
+          end(true)
+          return
+        }
         if (channel.bufferedAmount > 0) this.post({ type: 'backlog', conn, bytes: channel.bufferedAmount })
       },
-      end,
-    })
-    channel.onclose = end
+      end: (immediate = false) => { end(immediate) },
+    }
+
+    const end = (immediate = false): void => {
+      if (!live) return
+      live = false
+      if (!entry.greeted) {
+        entry.greeted = true
+        this.waiting = Math.max(0, this.waiting - 1)
+      }
+      this.plugs.delete(conn)
+      channel.onmessage = null
+      channel.onclose = null
+      this.post({ type: 'close', conn })
+      if (immediate) {
+        if (closingTimer !== null) clearTimeout(closingTimer)
+        gone()
+      } else {
+        // Que salga lo último (el motivo del rechazo) antes de cortar.
+        closingTimer = setTimeout(gone, 500)
+      }
+    }
+
+    this.waiting++
+    this.plugs.set(conn, entry)
+    channel.onclose = () => { end(true) }
     channel.onmessage = ({ data }: MessageEvent<unknown>) => {
       const whole = pieces.add(data)
-      if (whole === null) end()
+      if (whole === null) end(true)
       else if (whole && live) this.post({ type: 'data', conn, data: whole }, [whole.buffer])
     }
     this.post({ type: 'open', conn })
   }
 
-  /** Queda esperando amigos en la sala. */
-  publish(url: string): void {
-    const peers = new Map<number, Peer>()
-    const socket = new WebSocket(url)
-    const drop = (id: number): void => { peers.get(id)?.rtc.close(); peers.delete(id) }
-    socket.onopen = () => { socket.send(JSON.stringify({ t: 'host' })) }
-    socket.onmessage = ({ data }: MessageEvent<string>) => {
-      const message = JSON.parse(data) as { t: string; id: number; data: Signal }
-      if (message.t !== 'from') return
-      const { id } = message
-      let peer = peers.get(id)
-      if (!peer) {
-        peer = new Peer((signal) => { socket.send(JSON.stringify({ t: 'to', id, data: signal })) }, () => { drop(id) })
-        peer.rtc.ondatachannel = ({ channel }) => {
-          channel.binaryType = 'arraybuffer'
-          const ready = (): void => { this.welcome(channel, () => { drop(id) }) }
-          if (channel.readyState === 'open') ready()
-          else channel.onopen = ready
-        }
-        peers.set(id, peer)
-      }
-      peer.take(message.data)
+  private pendingPeerCount(): number {
+    let count = 0
+    for (const entry of this.peers.values()) if (!entry.connected) count++
+    return count
+  }
+
+  private dropPeer(id: number): void {
+    const entry = this.peers.get(id)
+    if (!entry) return
+    this.peers.delete(id)
+    if (entry.timer !== null) clearTimeout(entry.timer)
+    if (entry.channel) {
+      entry.channel.onopen = null
+      entry.channel.onclose = null
+      entry.channel.onmessage = null
+      try { entry.channel.close() } catch { /* ya cerrado */ }
+    }
+    entry.peer.close()
+  }
+
+  private dropPendingPeers(): void {
+    for (const [id, entry] of [...this.peers]) {
+      if (!entry.connected) this.dropPeer(id)
     }
   }
+
+  /**
+   * Publica la sala en el servicio de presentación y mantiene la conexión viva:
+   * si se corta la presentación, reintenta con espera creciente sin frenar ni cortar la partida.
+   */
+  publish(
+    url: string,
+    secret: string,
+    options: { ice?: readonly string[]; onState?: (state: SignalLinkState) => void } = {},
+  ): void {
+    if (this.stopped) return
+    this.stopSignal()
+    this.signalTaken = false
+    this.reconnectAttempt = 0
+    let lastState: SignalLinkState | null = null
+    const notify = (state: SignalLinkState): void => {
+      if (lastState === state) return
+      lastState = state
+      options.onState?.(state)
+    }
+
+    const sendSignal = (socket: WebSocket, payload: object): void => {
+      if (socket.readyState === WebSocket.OPEN) {
+        try { socket.send(JSON.stringify(payload)) } catch { /* se reintenta al cerrarse */ }
+      }
+    }
+
+    const connect = (): void => {
+      if (this.stopped || this.signalTaken) return
+      let socket: WebSocket
+      try {
+        socket = new WebSocket(url)
+      } catch {
+        notify('lost')
+        scheduleReconnect()
+        return
+      }
+      this.signalSocket = socket
+      const current = (): boolean => this.signalSocket === socket && !this.stopped
+
+      socket.onopen = () => {
+        if (!current()) return
+        sendSignal(socket, { t: 'host', secret })
+      }
+
+      socket.onmessage = ({ data }: MessageEvent<unknown>) => {
+        if (!current()) return
+        const message = parseHostSignalMessage(data)
+        if (!message) return
+        if (message.t === 'ready') {
+          this.reconnectAttempt = 0
+          notify('open')
+          return
+        }
+        if (message.t === 'taken') {
+          this.signalTaken = true
+          this.stopSignal()
+          notify('taken')
+          return
+        }
+        if (message.t === 'gone') {
+          const existing = this.peers.get(message.id)
+          if (existing && !existing.connected) this.dropPeer(message.id)
+          return
+        }
+        const { id } = message
+        let entry = this.peers.get(id)
+        if (!entry) {
+          if (
+            this.plugs.size >= this.maxPlayers ||
+            this.waiting + this.pendingPeerCount() >= MAX_WAITING
+          ) {
+            sendSignal(socket, { t: 'drop', id })
+            return
+          }
+          const peer = new Peer(
+            options.ice,
+            (signal) => {
+              if (current()) sendSignal(socket, { t: 'to', id, data: signal })
+            },
+            () => {
+              const e = this.peers.get(id)
+              if (e && !e.connected && current()) sendSignal(socket, { t: 'drop', id })
+              this.dropPeer(id)
+            },
+          )
+          const timer = setTimeout(() => {
+            const e = this.peers.get(id)
+            if (e && !e.connected) {
+              if (current()) sendSignal(socket, { t: 'drop', id })
+              this.dropPeer(id)
+            }
+          }, HANDSHAKE_TIMEOUT_MS)
+          entry = { peer, connected: false, channel: null, timer }
+          const created = entry
+          peer.rtc.ondatachannel = ({ channel }) => {
+            if (created.channel !== null || channel.label !== 'amon') {
+              try { channel.close() } catch { /* ignorar */ }
+              return
+            }
+            created.channel = channel
+            channel.binaryType = 'arraybuffer'
+            const ready = (): void => {
+              if (this.peers.get(id) !== created) {
+                try { channel.close() } catch { /* ya cerrado */ }
+                return
+              }
+              created.connected = true
+              if (created.timer !== null) {
+                clearTimeout(created.timer)
+                created.timer = null
+              }
+              this.welcome(channel, () => { this.dropPeer(id) })
+            }
+            if (channel.readyState === 'open') ready()
+            else channel.onopen = ready
+          }
+          this.peers.set(id, created)
+        }
+        entry.peer.take(message.data)
+      }
+
+      const disconnected = (): void => {
+        if (!current()) return
+        this.signalSocket = null
+        this.dropPendingPeers()
+        if (this.signalTaken || this.stopped) return
+        notify('lost')
+        scheduleReconnect()
+      }
+      socket.onclose = disconnected
+      socket.onerror = () => {
+        if (current()) {
+          try { socket.close() } catch { /* ignorar */ }
+        }
+      }
+    }
+
+    const scheduleReconnect = (): void => {
+      if (this.stopped || this.signalTaken || this.reconnectTimer !== null) return
+      const delay = RECONNECT_BACKOFF_MS[Math.min(this.reconnectAttempt, RECONNECT_BACKOFF_MS.length - 1)]!
+      this.reconnectAttempt++
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null
+        connect()
+      }, delay)
+    }
+
+    connect()
+  }
+
+  private stopSignal(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+    const socket = this.signalSocket
+    this.signalSocket = null
+    if (socket) {
+      socket.onopen = null
+      socket.onmessage = null
+      socket.onclose = null
+      socket.onerror = null
+      try { socket.close() } catch { /* ya cerrado */ }
+    }
+  }
+
+  /** Avisa, guarda lo último en IndexedDB, corta a todos y cierra el Worker. */
+  stop(): Promise<boolean> {
+    if (this.stopped) return Promise.resolve(true)
+    this.stopSignal()
+    for (const id of [...this.peers.keys()]) this.dropPeer(id)
+    return new Promise((resolve) => {
+      this.stopWaiters.push(resolve)
+      this.post({ type: 'stop' })
+      setTimeout(() => { this.finishStop(false) }, 5_000)
+    })
+  }
+
+  private finishStop(saved: boolean): void {
+    if (this.stopped) return
+    this.stopped = true
+    this.stopSignal()
+    for (const id of [...this.peers.keys()]) this.dropPeer(id)
+    for (const plug of [...this.plugs.values()]) plug.end(true)
+    this.plugs.clear()
+    this.waiting = 0
+    this.worker.terminate()
+    for (const resolve of this.stopWaiters.splice(0)) resolve(saved)
+  }
+
+  close(): void { this.finishStop(false) }
 }
 
-/** La partida de otro. */
-export function joinRoom(url: string, events: PlugEvents): Plug {
-  const socket = new WebSocket(url)
+// ───────────────────────────── Entrar a una sala (amigo) ─────────────────────────────
+
+export interface JoinRoomOptions {
+  ice?: readonly string[]
+  timeoutMs?: number
+}
+
+/** La partida de otro, por WebRTC. */
+export function joinRoom(url: string, events: PlugEvents, options: JoinRoomOptions = {}): Plug {
   const pieces = new Pieces(MAX_FROM_HOST)
   let live = true
-  const end = (): void => {
+  let opened = false
+  let gotHostSignal = false
+  let peer: Peer | null = null
+  let channel: RTCDataChannel | null = null
+  let socket: WebSocket | null = null
+  let timeout: ReturnType<typeof setTimeout> | null = null
+
+  const cleanup = (): void => {
+    if (timeout !== null) {
+      clearTimeout(timeout)
+      timeout = null
+    }
+    if (socket) {
+      socket.onopen = null
+      socket.onmessage = null
+      socket.onclose = null
+      socket.onerror = null
+      try { socket.close() } catch { /* ya cerrado */ }
+      socket = null
+    }
+    if (channel) {
+      channel.onopen = null
+      channel.onclose = null
+      channel.onmessage = null
+      try { channel.close() } catch { /* ya cerrado */ }
+      channel = null
+    }
+    peer?.close()
+    peer = null
+  }
+
+  const end = (reason?: SocketFailReason): void => {
     if (!live) return
     live = false
-    socket.close()
-    peer.rtc.close()
+    const notifyFailure = !opened && reason !== undefined
+    cleanup()
+    if (notifyFailure) events.failed?.(reason)
     events.closed()
   }
-  const peer = new Peer((signal) => { socket.send(JSON.stringify({ t: 'data', data: signal })) }, end)
-  const channel = peer.rtc.createDataChannel('amon', { ordered: true })
-  channel.binaryType = 'arraybuffer'
-  channel.onopen = () => { socket.close(); events.open() }
-  channel.onclose = end
-  channel.onmessage = ({ data }: MessageEvent<unknown>) => {
+
+  try {
+    socket = new WebSocket(url)
+  } catch {
+    queueMicrotask(() => { end(SOCKET_FAIL.SIGNAL) })
+    return { send: () => false, close: () => { live = false; cleanup() } }
+  }
+
+  const activeSocket = socket
+  const sendSignal = (payload: object): void => {
+    if (activeSocket.readyState === WebSocket.OPEN) {
+      try { activeSocket.send(JSON.stringify(payload)) } catch { end(SOCKET_FAIL.SIGNAL) }
+    }
+  }
+
+  try {
+    peer = new Peer(
+      options.ice,
+      (signal) => { if (live && !opened) sendSignal({ t: 'data', data: signal }) },
+      () => { end(opened ? undefined : SOCKET_FAIL.NETWORK) },
+    )
+    channel = peer.rtc.createDataChannel('amon', { ordered: true })
+  } catch {
+    queueMicrotask(() => { end(SOCKET_FAIL.NETWORK) })
+    return { send: () => false, close: () => { live = false; cleanup() } }
+  }
+
+  const activePeer = peer
+  const activeChannel = channel
+  activeChannel.binaryType = 'arraybuffer'
+
+  timeout = setTimeout(() => {
+    if (!opened) end(gotHostSignal ? SOCKET_FAIL.NETWORK : SOCKET_FAIL.SIGNAL)
+  }, options.timeoutMs ?? JOIN_TIMEOUT_MS)
+
+  activeChannel.onopen = () => {
+    if (!live || opened) return
+    opened = true
+    if (timeout !== null) {
+      clearTimeout(timeout)
+      timeout = null
+    }
+    if (socket) {
+      socket.onopen = null
+      socket.onmessage = null
+      socket.onclose = null
+      socket.onerror = null
+      try { socket.close() } catch { /* ya cerrado */ }
+      socket = null
+    }
+    events.open()
+  }
+  activeChannel.onclose = () => { end(opened ? undefined : SOCKET_FAIL.NETWORK) }
+  activeChannel.onmessage = ({ data }: MessageEvent<unknown>) => {
     const whole = pieces.add(data)
-    if (whole === null) end()
+    if (whole === null) end(opened ? undefined : SOCKET_FAIL.NETWORK)
     else if (whole && live) events.message(whole)
   }
-  socket.onopen = () => { socket.send(JSON.stringify({ t: 'join' })); peer.offer().catch(end) }
-  socket.onmessage = ({ data }: MessageEvent<string>) => {
-    const message = JSON.parse(data) as { t: string; data: Signal }
-    if (message.t === 'data') peer.take(message.data)
-    else if (message.t === 'error') end()
+
+  activeSocket.onopen = () => {
+    if (!live) return
+    sendSignal({ t: 'join' })
+    activePeer.offer().catch(() => { end(SOCKET_FAIL.NETWORK) })
   }
-  socket.onclose = () => { if (channel.readyState !== 'open') end() }
+  activeSocket.onmessage = ({ data }: MessageEvent<unknown>) => {
+    if (!live || opened) return
+    const message = parseGuestSignalMessage(data)
+    if (!message) {
+      end(SOCKET_FAIL.SIGNAL)
+      return
+    }
+    if (message.t === 'data') {
+      gotHostSignal = true
+      activePeer.take(message.data)
+    } else if (message.code === 'no-room') {
+      end(SOCKET_FAIL.NO_ROOM)
+    } else if (message.code === 'full') {
+      end(SOCKET_FAIL.FULL)
+    } else {
+      end(SOCKET_FAIL.SIGNAL)
+    }
+  }
+  activeSocket.onerror = () => {
+    if (live && !opened) end(gotHostSignal ? SOCKET_FAIL.NETWORK : SOCKET_FAIL.SIGNAL)
+  }
+  activeSocket.onclose = () => {
+    if (live && !opened) end(gotHostSignal ? SOCKET_FAIL.NETWORK : SOCKET_FAIL.SIGNAL)
+  }
+
   return {
-    send: (data) => { if (!live || channel.readyState !== 'open') return false; sendPieces(channel, data); return true },
-    close: () => { events = { open() {}, message() {}, closed() {} }; end() },
+    send: (data) => {
+      if (!live || !opened || !channel || channel.readyState !== 'open') return false
+      try {
+        sendPieces(channel, data)
+        return true
+      } catch {
+        end()
+        return false
+      }
+    },
+    close: () => {
+      events = { open() {}, message() {}, closed() {} }
+      live = false
+      cleanup()
+    },
   }
 }

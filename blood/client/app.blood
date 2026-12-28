@@ -8,6 +8,7 @@ const ASK_STATUS: u32 = 1
 const ASK_HOST: u32 = 2
 const ASK_STOP: u32 = 3
 const ASK_TAKES: u32 = 4
+const ASK_PARTY: u32 = 5
 /// Uno por archivo de `PACK_FILES`, seguidos.
 const ASK_PACKS: u32 = 10
 const ASK_INFO: u32 = 20
@@ -43,6 +44,12 @@ pub struct App {
     /// Pregunta de `/info` en curso.
     info_seq: u32 = 0
     info_turn: u32 = 0
+    /// Última respuesta de `Host.party` y avisos de `amon_party`.
+    party_seq: u32 = 0
+    party_answer: str = ""
+    party_link: str = ""
+    party_error: str = ""
+    party_save_ok: bool = true
     /// Para cuándo está pedido el reloj de la red.
     armed: Option<f64> = .None
     sound_ids: Vec<u32> = []
@@ -267,7 +274,38 @@ pub fn App.fetched(mut a: App, id: u32, ok: bool, blob: u32, bytes: u32) needs {
     else if id == ASK_STATUS { a.ui.status_arrived(data) }
     else if id == ASK_HOST { a.ui.host_arrived(data) }
     else if id == ASK_STOP { amon.web.Host.reload_page() }
+    else if id == ASK_PARTY {
+        a.party_seq = a.party_seq.wrapping_add(1)
+        a.party_answer = if ok { std.text.from_utf8_lossy(data) } else { "" }
+    }
     else if id == ASK_INFO + a.info_turn { a.ui.info_arrived(a.info_seq, ok, data) }
+}
+
+/// Aviso desde el puente sobre la partida que corre en esta página (`amon_party`).
+pub fn App.party_event(mut a: App, kind: u32, data: [u8], _now: f64) {
+    let text = short_text(data)
+    match kind {
+        amon.web.PARTY_EVENT_LINK => { a.party_link = text }
+        amon.web.PARTY_EVENT_CRASHED => { a.party_error = text }
+        amon.web.PARTY_EVENT_SAVE_FAILED => {
+            a.party_save_ok = false
+            a.party_error = text
+        }
+        amon.web.PARTY_EVENT_SAVE_OK => { a.party_save_ok = true }
+        _ => {}
+    }
+}
+
+priv fn App.party_state_json(a: App) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("seq", a.party_seq.to_u64())
+    w.field_str("answer", a.party_answer)
+    w.field_str("link", a.party_link)
+    w.field_str("error", a.party_error)
+    w.field_bool("saveOk", a.party_save_ok)
+    w.end_object()
+    w.finish()
 }
 
 pub fn App.image(mut a: App, id: u32, image: u32, width: u32, height: u32) needs { amon.web.Gl, amon.web.Host } {
@@ -352,9 +390,19 @@ pub fn App.lock_changed(mut a: App, on: bool) {
 }
 
 /// `window.__amon`: el JSON, o vacío si no hay nada que contestar.
-pub fn App.query(mut a: App, name: str, args: [u8], now: f64) -> str needs { amon.web.Gl } {
+pub fn App.query(mut a: App, name: str, args: [u8], now: f64) -> str needs { amon.web.Gl, amon.web.Host } {
     if !a.bench.is_empty() { return a.bench_query(name, query_args(args)) }
     if !a.fly.is_empty() { return a.fly_query(name, query_args(args)) }
+    if a.game.ui.scripted {
+        if name == "party" {
+            let qa = query_args(args)
+            let action = qa.number(0).to_u32()
+            let payload = qa.text
+            amon.web.Host.party(ASK_PARTY, action, payload)
+            return ""
+        }
+        if name == "partyState" { return a.party_state_json() }
+    }
     if !a.game.active { return "" }
     match name {
         "stats" => a.game.stats_json()

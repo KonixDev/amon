@@ -43,6 +43,12 @@ test('sha256 y roomOfSecret funcionan sin crypto.subtle', () => {
   expect(hex(sha256(new Uint8Array(0)))).toBe('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855')
   expect(hex(sha256(new TextEncoder().encode('abc')))).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
 
+  // Casos fijos compartidos con `blood/signal/rooms.test.ts` y `blood/ui/address_tests.blood`.
+  expect(roomOfSecret('00'.repeat(32))).toBe('mzuhvlpymk6xo3ep')
+  expect(roomOfSecret('0123456789abcdef'.repeat(4))).toBe('jccp3kx6ur6ct7vh')
+  expect(roomOfSecret('ff'.repeat(32))).toBe('v6lbg5qpojrv7pnu')
+  expect(roomOfSecret('a5'.repeat(32))).toBe('7sfwiaa4l7oq6l2a')
+
   const secret = randomHex(32)
   const room = roomOfSecret(secret)
   expect(room).toMatch(/^[a-z2-7]{16}$/)

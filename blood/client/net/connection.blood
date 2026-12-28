@@ -22,9 +22,13 @@ pub enum NetEvent {
     Retrying { attempt: u32 }
     /// Nunca se llegó a entrar.
     Failed
+    /// No se pudo entrar a una sala (motivo 1 a 4 de `amon_socket_failed`).
+    RoomFailed { reason: u32 }
 }
 
 const HELLO_TIMEOUT_MS: f64 = 8000.0
+/// Con una sala por WebRTC el saludo puede tardar más en armar la conexión.
+const ROOM_HELLO_TIMEOUT_MS: f64 = 25_000.0
 /// Sin una sola palabra del servidor en este tiempo, se da por cortado.
 const SILENCE_MS: f64 = 10_000.0
 const PING_FAST_MS: f64 = 200.0
@@ -42,6 +46,7 @@ pub struct Connection {
     /// Número del enchufe en uso; lo que llega de otro no cuenta. 0 = ninguno.
     priv socket: u32 = 0
     priv last_socket: u32 = 0
+    priv fail_reason: u32 = 0
     priv open: bool = false
     priv joined: bool = false
     priv ever_joined: bool = false
@@ -67,9 +72,11 @@ pub fn Connection.connect(mut c: Connection, now: f64) {
     c.last_socket = c.last_socket.wrapping_add(1)
     if c.last_socket == 0 { c.last_socket = 1 }
     c.socket = c.last_socket
+    c.fail_reason = 0
     c.open = false
     c.out.push(.Open { id: c.socket, url: c.url.clone() })
-    c.hello_by = .Some(now + HELLO_TIMEOUT_MS)
+    let timeout = if c.url.starts_with(amon.ui.ROOM_SOCKET_PREFIX) { ROOM_HELLO_TIMEOUT_MS } else { HELLO_TIMEOUT_MS }
+    c.hello_by = .Some(now + timeout)
     c.retry_at = .None
 }
 
@@ -136,6 +143,12 @@ pub fn Connection.arrived(mut c: Connection, id: u32, data: [u8], now: f64) -> O
     .Some(.Message { message })
 }
 
+/// El puente avisa el motivo de falla antes de `amon_socket_close`.
+pub fn Connection.failed(mut c: Connection, id: u32, reason: u32) {
+    if id != c.socket || id == 0 { return }
+    c.fail_reason = reason
+}
+
 /// El puente avisa que el enchufe se cerró.
 pub fn Connection.dropped(mut c: Connection, id: u32, now: f64) -> Option<NetEvent> {
     if id != c.socket || id == 0 { return .None }
@@ -192,7 +205,9 @@ priv fn Connection.lost(mut c: Connection, now: f64) -> Option<NetEvent> {
     c.open = false
     if !c.ever_joined {
         c.closed = true
-        return .Some(.Failed)
+        let reason = c.fail_reason
+        c.fail_reason = 0
+        return if reason != 0 { .Some(.RoomFailed { reason }) } else { .Some(.Failed) }
     }
     c.attempt = c.attempt.saturating_add(1)
     c.retry_at = .Some(now + BACKOFF_MS[std.num.min(c.attempt, 5) - 1])
