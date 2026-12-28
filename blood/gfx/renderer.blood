@@ -492,6 +492,8 @@ pub struct Renderer {
     pub ground: f64 = 0.0
     /// Segundos: el `time` de los shaders.
     pub time: f64 = 0.0
+    /// Cuánto se está apuntando, de 0 a 1: con eso se ablanda el fondo, si el efecto de cámara está prendido.
+    pub aim: f64 = 0.0
     /// Del último cuadro.
     pub calls: u32 = 0
     pub triangles: u64 = 0
@@ -508,6 +510,11 @@ pub struct Renderer {
     /// Mundo → pantalla del cuadro anterior, y dónde estaba el ojo: para volver a encontrar cada punto.
     priv before: Mat4 = Mat4 { m: IDENTITY }
     priv before_eye: Vec3 = Vec3 {}
+    /// Dónde está en la pantalla (de −1 a 1: izquierda, abajo, derecha, arriba) lo que va en la mano y no deja profundidad: la llama de
+    /// la antorcha, el fogonazo. Vacío si la izquierda pasa a la derecha.
+    priv steady: [f64; 4] = NOTHING_STEADY
+    /// El aumento de ese cuadro: `m[5]` de su proyección.
+    priv before_lens: f64 = 0.0
     priv frames: u32 = 0
     /// Sube con cada cambio de cámara: la vista, cada mapa de sombra, cada cara de una luz.
     priv pass: u32 = 1
@@ -1343,6 +1350,7 @@ pub fn Renderer.take_time(mut r: Renderer) -> Option<f64> needs { amon.web.Gl } 
 pub fn Renderer.begin_frame(mut r: Renderer, camera: Camera) needs { amon.web.Gl } {
     r.before = r.projection.mul(r.view)
     r.before_eye = r.camera.position
+    r.before_lens = r.projection.m[5]
     r.camera = camera
     r.view = Mat4.compose(camera.position, camera.rotation, vec3(1.0, 1.0, 1.0)).inverse()
     r.projection = Mat4.perspective(camera.fov, r.width.to_f64() / r.height.to_f64(), camera.near, camera.far)
@@ -1352,6 +1360,7 @@ pub fn Renderer.begin_frame(mut r: Renderer, camera: Camera) needs { amon.web.Gl
     r.waiting = 0
     r.lights.clear()
     r.glows.clear()
+    r.steady = NOTHING_STEADY
     r.draws.clear()
     r.draw_programs.clear()
     r.opaque.clear()
@@ -1413,6 +1422,24 @@ priv fn draw_bits(r: Renderer, d: Draw) -> u32 {
 /// ¿Este material deja primero su profundidad? Con varias muestras por píxel o sin pase final, no: el recorte es otro.
 priv fn goes_ahead(r: Renderer, material: u32) -> bool { r.materials[material].spec.carved || r.materials[material].spec.prepass && r.screen.post.hdr && r.screen.post.samples <= 1 }
 
+const NOTHING_STEADY: [f64; 4] = [9.0, 9.0, -9.0, -9.0]
+/// Más lejos que esto no está en la mano (la marca de dónde se golpea también va con `front`).
+const STEADY_REACH: f64 = 1.6
+
+/// Suma a `steady` un cartel de lado `matrix`.
+priv fn hold_steady(mut r: Renderer, matrix: Mat4) {
+    let eye = r.view.point(matrix.position())
+    if eye.z > -0.05 || eye.length() > STEADY_REACH { return }
+    let half = matrix.max_scale() * 0.5 / -eye.z
+    let x = eye.x / -eye.z
+    let y = eye.y / -eye.z
+    let s = r.steady
+    r.steady = [
+        s[0].min((x - half) * r.projection.m[0]), s[1].min((y - half) * r.projection.m[5])
+        s[2].max((x + half) * r.projection.m[0]), s[3].max((y + half) * r.projection.m[5])
+    ]
+}
+
 /// Pide un dibujo para este cuadro, en la cámara y en las sombras que se estén por redibujar.
 pub fn Renderer.push(mut r: Renderer, d: Draw) needs { amon.web.Gl } {
     if r.draws.len() >= 65535 || (d.mesh == 0 && d.batch == 0) { return }
@@ -1430,6 +1457,7 @@ pub fn Renderer.push(mut r: Renderer, d: Draw) needs { amon.web.Gl } {
     }
     let lamps = d.lamps && r.shades.slots.len() > 0
     if !visible && cast == 0 && !lamps { return }
+    if visible && d.front && r.screen.post.motion && !r.materials[d.material].spec.depth_write { hold_steady(mut r, d.matrix) }
     let bits = draw_bits(r, d)
     let main: u32 = 0
     let depth: u32 = 0

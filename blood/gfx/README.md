@@ -51,8 +51,11 @@ Las texturas que llegan jugando suben con `write_image_rows` y los `.glb` se lee
 | unión | escena × oclusión + reflejos + niebla | sola, si no hay ninguno de los de arriba | 0,12 ms |
 | suavizado temporal | proyección corrida, historia buscada con la profundidad y recortada por los vecinos; si la escena tiene menos píxeles que el canvas, los completa | `temporal: false` | 0,23 ms |
 | exposición | un píxel que se acostumbra de a poco, de 0,78 a 1,18; con el cuadro lleno de luz baja hasta 0,3 | `adapt: false` | 0,03 ms |
+| desenfoque de fondo | al apuntar (`r.aim`), lo que está bastante más lejos que lo apuntado se ablanda; el centro, el arma y lo cercano quedan nítidos. Solo con el efecto de cámara en alta y ultra | `backdrop: false` | – |
+| desenfoque al girar | promedia a lo largo de lo que se corrió la cámara en `SHUTTER` segundos, buscado con la profundidad como el suavizado temporal. Lo que va en la mano no entra. Con la cámara quieta no se dibuja | `motion: false` | – |
 | brillo | de 1/4 a 1/64 | `bloom: false` | 0,04 ms |
 | final (+ FXAA) | nitidez, viñeta, curva ACES, `Grade`, sRGB | `fxaa: false` | 0,08 ms |
+| efecto de cámara | otro programa del pase final (`FILM`): grano, colores que se separan en las esquinas y más viñeta. Apagado corre el de siempre | `film: false` | – |
 
 `post_of(settings)` traduce `r.settings` a estos pases y `set_settings` los cambia en vivo: se sueltan los búferes y se rehacen en el cuadro siguiente. Los programas de los materiales no se rearman (los niveles van en el bloque `Frame`: `shadowFx`, `screenFx`), salvo al pasar a la calidad baja o salir de ella.
 

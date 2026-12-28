@@ -1,6 +1,7 @@
 /// Lo que pasa después de dibujar la escena, en este orden: oclusión y sombra de contacto del sol, niebla con volumen,
-/// reflejos en pantalla, la unión de todo eso (`COMPOSE_FRAGMENT`), suavizado temporal, exposición, brillo difuso y el
-/// pase final con la curva, la corrección de color, la nitidez y la viñeta. Los números del aspecto están acá arriba.
+/// reflejos en pantalla, la unión de todo eso (`COMPOSE_FRAGMENT`), suavizado temporal, exposición, desenfoque de fondo y al
+/// girar, brillo difuso y el pase final con la curva, la corrección de color, la nitidez, la viñeta y el efecto de cámara. Los
+/// números del aspecto están acá arriba.
 ///
 /// Hay que saber cuánto de cada punto es luz ambiente (sin niebla): eso y nada más oscurece la oclusión. Va en el alfa del
 /// búfer de luz o, si hacen falta más datos, en un segundo destino, `surface`: normal, rugosidad, espejo, sol y ambiente. En calidad baja, o si la placa no dibuja en números con coma, no hay nada de esto: los materiales
@@ -36,6 +37,28 @@ pub struct Grade {
     /// Fuerza de las sombras de contacto. 0 = sin.
     pub contact: f64 = 1.0
 }
+
+/// El efecto de cámara (`Settings.film`), que se suma a lo de `Grade`.
+@derive(Copy)
+priv struct Film {
+    /// Cuánto se separan el rojo y el azul en las esquinas, en alturas de la imagen (a 1080p, 2 píxeles)…
+    split: f64 = 0.0019
+    /// …fuerza del grano, de 0 a 1, y cuántas veces por segundo cambia…
+    grain: f64 = 0.055
+    rate: f64 = 24.0
+    /// …y lo que se oscurecen las esquinas además de `Grade.vignette`.
+    shade: f64 = 0.2
+}
+const FILM: Film = Film {}
+
+/// Segundos que queda abierto el obturador: lo que se corre la imagen en ese tiempo es lo que se desenfoca, vaya a los cuadros
+/// por segundo que vaya. Y lo más largo que puede ser, en alturas de la imagen.
+const SHUTTER: f64 = 0.009
+const SMEAR_MOST: f64 = 0.05
+/// Con muchos cuadros por segundo cada uno mueve poco: a lo sumo se estira esto.
+const SHUTTER_MOST: f64 = 3.0
+/// Lo más que se ablanda el fondo al apuntar, en alturas de la imagen (a 1080p, 6 píxeles de radio).
+const BACKDROP_REACH: f64 = 0.0055
 
 /// Bancos de niebla baja. La forma de las manchas está en `MIST_PARS_FRAGMENT` (`shader.blood`).
 @derive(Copy)
@@ -74,6 +97,12 @@ pub struct Post {
     /// El ojo se acostumbra de a poco a lo claro y a lo oscuro.
     pub adapt: bool = false
     pub bloom: bool = false
+    /// Desenfoque al girar.
+    pub motion: bool = false
+    /// Grano, aberración y viñeta de cámara, en el pase final.
+    pub film: bool = false
+    /// Desenfoque de lo que está detrás de donde se apunta (`Renderer.aim`).
+    pub backdrop: bool = false
 }
 
 /// Los pases que piden unos ajustes. La calidad baja escribe derecho en el canvas.
@@ -87,6 +116,8 @@ pub fn post_of(s: Settings) -> Post {
         horizons: if s.occlusion > 1 { (s.occlusion - 1).to_u32() } else { 0 }, volume: marches[s.volumetrics]
         reflections: if s.antialias == 2 { 0 } else { rays[s.reflections] }
         temporal: s.antialias == 3, fxaa: s.antialias == 1, adapt: s.volumetrics > 1, bloom: s.bloom
+        // El de fondo es parte del efecto de cámara, y va solo en alta y ultra.
+        motion: s.motion_blur, film: s.film, backdrop: s.film && s.volumetrics > 1
     }
 }
 
@@ -724,6 +755,119 @@ void main() {
 }
 "#
 
+/// A cuántos metros está lo que se apunta, en un solo píxel que cambia de a poco: el promedio de alrededor del centro, sin el arma. Lo lejano pesa más:
+/// un pasto o el borde de una pared delante de la mira no ablandan todo lo demás.
+const FOCUS_FRAGMENT: str = r#"
+uniform sampler2D sceneDepth, past;
+uniform float quick;
+varying vec2 vPlace;
+void main() {
+	vec2 shape = vec2( textureSize( sceneDepth, 0 ) );
+	float sum = 0.0;
+	float weights = 0.0;
+	for ( int i = 0; i < 16; i ++ ) {
+		float a = float( i ) * 2.3999632;
+		float depth = textureLod( sceneDepth, 0.5 + vec2( cos( a ) * shape.y / shape.x, sin( a ) ) * 0.035 * sqrt( ( float( i ) + 0.5 ) / 16.0 ), 0.0 ).r;
+		if ( depth < 0.04 ) continue;
+		sum += clamp( viewDistance( depth ), 0.5, 150.0 );
+		weights += 1.0;
+	}
+	float was = texelFetch( past, ivec2( 0 ), 0 ).r;
+	float want = weights > 0.0 ? sum / weights : max( was, 0.5 );
+	gl_FragColor = vec4( was > 0.1 ? exp2( mix( log2( was ), log2( want ), quick ) ) : want, 0.0, 0.0, 1.0 );
+}
+"#
+
+/// Desenfoque de fondo al apuntar: lo que está bastante más lejos que lo apuntado se ablanda. El centro de la pantalla, el arma y
+/// todo lo que esté a esa distancia o antes quedan nítidos; apuntando lejos, casi nada se ablanda.
+const BACKDROP_FRAGMENT: str = r#"
+#include <common>
+uniform sampler2D image, sceneDepth, focusMap;
+// Radio más grande, en píxeles.
+uniform float reach;
+varying vec2 vPlace;
+// Desde cuántas veces la distancia apuntada empieza, y hasta cuántos metros apuntados va entero: a 100 m ya no ablanda ni un píxel.
+#define BACKDROP_FROM 1.35
+#define BACKDROP_WHOLE 14.0
+#define BACKDROP_TAPS 16
+float focus;
+float soft( vec2 at ) {
+	float depth = textureLod( sceneDepth, at, 0.0 ).r;
+	return depth < 0.04 ? 0.0 : saturate( ( 1.0 - focus * BACKDROP_FROM / viewDistance( depth ) ) * 1.5 );
+}
+void main() {
+	vec3 color = texelFetch( image, ivec2( gl_FragCoord.xy ), 0 ).rgb;
+	gl_FragColor = vec4( color, 1.0 );
+	vec2 size = vec2( textureSize( image, 0 ) );
+	focus = texelFetch( focusMap, ivec2( 0 ), 0 ).r;
+	vec2 away = ( vPlace - 0.5 ) * vec2( size.x / size.y, 1.0 );
+	float most = reach * saturate( BACKDROP_WHOLE / focus ) * smoothstep( 0.05, 0.3, length( away ) );
+	if ( most < 0.5 ) return;
+	// La escena se dibujó corrida menos de un píxel.
+	vec2 shift = projectionMatrix[ 2 ].xy * 0.5;
+	float own = most * soft( vPlace - shift );
+	if ( own < 0.5 ) return;
+	float turn = grain( gl_FragCoord.xy ) * PI2;
+	float weights = 1.0;
+	for ( int i = 0; i < BACKDROP_TAPS; i ++ ) {
+		float far = own * sqrt( ( float( i ) + 0.5 ) / float( BACKDROP_TAPS ) );
+		float a = float( i ) * 2.3999632 + turn;
+		vec2 at = vPlace + vec2( cos( a ), sin( a ) ) * far / size;
+		// Lo nítido de adelante no se derrama sobre lo de atrás.
+		float w = saturate( most * soft( at - shift ) - far + 1.0 );
+		color += textureLod( image, at, 0.0 ).rgb * w;
+		weights += w;
+	}
+	gl_FragColor.rgb = color / weights;
+}
+"#
+
+/// Desenfoque al girar: cada punto se promedia a lo largo de lo que se corrió con la cámara mientras el obturador estuvo abierto.
+/// Lo que va en la mano no se corre, y tampoco deja su color en lo de atrás.
+const MOTION_FRAGMENT: str = r#"
+uniform sampler2D image, sceneDepth;
+// Qué parte de lo que se movió en este cuadro, lo más largo en píxeles, y cuánto más cerca se ve que en el cuadro anterior: el
+// aumento de la mira no es un movimiento.
+uniform vec4 smear;
+// El recuadro de la llama o el fogonazo propios, que no dejan profundidad.
+uniform vec4 steady;
+varying vec2 vPlace;
+float own( vec2 at, float wide ) {
+	vec2 out1 = max( steady.xy - at, at - steady.zw ) * vec2( wide, 1.0 );
+	return 1.0 - smoothstep( 0.0, 0.02, max( out1.x, out1.y ) );
+}
+bool held( vec2 at ) { return textureLod( sceneDepth, at, 0.0 ).r < 0.04; }
+void main() {
+	vec3 color = texelFetch( image, ivec2( gl_FragCoord.xy ), 0 ).rgb;
+	gl_FragColor = vec4( color, 1.0 );
+	vec2 size = vec2( textureSize( image, 0 ) );
+	vec2 texel = 1.0 / vec2( textureSize( sceneDepth, 0 ) );
+	vec2 shift = projectionMatrix[ 2 ].xy * 0.5;
+	vec2 place = vPlace - shift;
+	float depth = textureLod( sceneDepth, place, 0.0 ).r;
+	if ( depth < 0.04 || held( place + vec2( texel.x, 0.0 ) ) || held( place - vec2( texel.x, 0.0 ) ) || held( place + vec2( 0.0, texel.y ) ) || held( place - vec2( 0.0, texel.y ) ) ) return;
+	vec4 clip = reproject * vec4( viewAt( place, viewDistance( depth ) ), 1.0 );
+	if ( clip.w <= 0.001 ) return;
+	vec2 way = ( clip.xy / clip.w * smear.z * 0.5 + 0.5 - vPlace ) * smear.x * size * ( 1.0 - own( vPlace, size.x / size.y ) );
+	float far = length( way );
+	if ( far < 0.75 ) return;
+	way *= min( far, smear.y ) / far / size;
+	far = min( far, smear.y );
+	int taps = int( clamp( far * 0.4, 4.0, 14.0 ) );
+	float jump = grain( gl_FragCoord.xy );
+	float weights = 1.0;
+	for ( int i = 0; i < 14; i ++ ) {
+		if ( i >= taps ) break;
+		vec2 at = vPlace + way * ( ( float( i ) + jump ) / float( taps ) - 0.5 );
+		if ( at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0 || held( at - shift ) ) continue;
+		float w = 1.0 - own( at, size.x / size.y );
+		color += textureLod( image, at, 0.0 ).rgb * w;
+		weights += w;
+	}
+	gl_FragColor.rgb = color / weights;
+}
+"#
+
 /// FXAA sobre la imagen terminada.
 const FXAA_FRAGMENT: str = r#"
 uniform sampler2D image;
@@ -782,11 +926,21 @@ void main() {
 }
 "#
 
-/// El pase final: exposición, nitidez, brillo, viñeta, curva, corrección de color y sRGB.
+/// El pase final: exposición, nitidez, brillo, viñeta, curva, corrección de color y sRGB. Con `FILM`, además, el efecto de cámara:
+/// los colores se separan hacia las esquinas, que se oscurecen más, y encima va el grano. Sin `FILM` no cambia nada.
 const FINAL_FRAGMENT: str = r#"
 #include <common>
 #include <tonemapping_pars_fragment>
 uniform sampler2D image, bloomMap, adaptMap;
+#ifdef FILM
+	// Separación en las esquinas, fuerza del grano, veces por segundo y viñeta.
+	uniform vec4 film;
+	vec3 speck( vec2 at, float turn ) {
+		vec3 p = fract( vec3( at.xyx ) * vec3( 0.1031, 0.1030, 0.0973 ) + turn );
+		p += dot( p, p.yxz + 33.33 );
+		return fract( ( p.xxy + p.yzz ) * p.zyx );
+	}
+#endif
 varying vec2 vPlace;
 float brightness( vec3 c ) {
 	float l = dot( c, vec3( 0.2126, 0.7152, 0.0722 ) ) * toneMappingExposure;
@@ -808,11 +962,33 @@ void main() {
 		float crisp = clamp( l + ( l - 0.25 * ( a + b + c + d ) ) * gradeExtra.x * 2.0, low, high );
 		color *= ( crisp / ( 1.0 - crisp ) ) / max( l / ( 1.0 - l ), 1e-5 );
 	}
+	#ifdef FILM
+		vec2 high = vec2( last + 1 );
+		vec2 aside = ( vPlace - 0.5 ) * high / high.y;
+		// Crece con el cuadrado de la distancia al centro: donde se apunta no hay nada.
+		vec2 apart = aside * dot( aside, aside ) * film.x * high.y / high;
+		if ( dot( apart * high, apart * high ) > 0.04 ) {
+			vec3 middle = texelFetch( image, here, 0 ).rgb;
+			color.r = max( color.r + textureLod( image, vPlace - apart, 0.0 ).r - middle.r, 0.0 );
+			color.b = max( color.b + textureLod( image, vPlace + apart, 0.0 ).b - middle.b, 0.0 );
+		}
+	#endif
 	if ( gradeExtra.y > 0.0 ) color += texture2D( bloomMap, vPlace ).rgb * gradeExtra.y / toneMappingExposure;
 	if ( screenFx.w > 0.5 ) color *= texelFetch( adaptMap, ivec2( 0 ), 0 ).r;
 	vec2 corner = ( vPlace - 0.5 ) * vec2( 1.1, 0.95 );
 	color *= 1.0 - gradeLight.w * smoothstep( 0.12, 0.55, dot( corner, corner ) );
+	#ifdef FILM
+		color *= 1.0 - film.w * smoothstep( 0.06, 0.5, dot( corner, corner ) );
+	#endif
 	gl_FragColor = linearToOutputTexel( vec4( gradeColor( toneMapping( color ) ), 1.0 ) );
+	#ifdef FILM
+		// De un tamaño parecido en cualquier pantalla, siempre en píxeles enteros. Casi todo en el claro y algo en el color; más en lo oscuro, nada en el negro.
+		vec2 cell = floor( gl_FragCoord.xy / max( floor( high.y / 1080.0 + 0.5 ), 1.0 ) );
+		float turn = fract( floor( time * film.z ) * 0.61803399 );
+		vec3 dust = speck( cell, turn ) + speck( cell + 71.0, turn ) - 1.0;
+		float shine = saturate( dot( gl_FragColor.rgb, vec3( 0.2126, 0.7152, 0.0722 ) ) );
+		gl_FragColor.rgb += mix( vec3( dust.g ), dust, 0.35 ) * film.y * sqrt( shine ) * ( 1.0 - 0.75 * shine );
+	#endif
 	// Un poco de grano de menos de un tono: sin eso la niebla y el cielo hacen escalones.
 	gl_FragColor.rgb += ( grain( gl_FragCoord.xy ) - 0.5 ) / 255.0;
 }
@@ -853,6 +1029,12 @@ priv struct Screen {
     last_time: f64 = 0.0
     bloom: [Target; 5] = [Target {}; 5]
     done: Target = Target {}
+    /// La distancia a lo que se apunta: dos que se turnan. `focused_at` = el último cuadro que la buscó.
+    focus: [Target; 2] = [Target {}; 2]
+    focused_at: f64 = -1.0
+    /// La imagen con el fondo desenfocado y con el desenfoque al girar.
+    blurred: [Target; 2] = [Target {}; 2]
+    drawn_at: f64 = 0.0
     triangle: u32 = 0
     halve_material: u32 = 0
     contact_material: u32 = 0
@@ -867,6 +1049,10 @@ priv struct Screen {
     shrink_materials: [u32; 5] = [0; 5]
     grow_materials: [u32; 4] = [0; 4]
     final_material: u32 = 0
+    film_material: u32 = 0
+    focus_material: u32 = 0
+    backdrop_material: u32 = 0
+    motion_material: u32 = 0
     fxaa_material: u32 = 0
 }
 
@@ -900,6 +1086,11 @@ priv fn make_screen_materials(mut r: Renderer) needs { amon.web.Gl } {
     }
     for i in 0..BLOOM_LEVELS - 1 { r.screen.grow_materials[i] = r.material(screen_material("brillo, agrandar", GROW_FRAGMENT, ["source"], [], .Additive)) }
     r.screen.final_material = r.material(screen_material("final", FINAL_FRAGMENT, ["image", "bloomMap", "adaptMap"], [], .Opaque))
+    let film: Vec<f32> = [FILM.split.to_f32(), FILM.grain.to_f32(), FILM.rate.to_f32(), FILM.shade.to_f32()]
+    r.screen.film_material = r.material(screen_material("final, con efecto de cámara", "#define FILM\n$FINAL_FRAGMENT", ["image", "bloomMap", "adaptMap"], [Uniform { name: "film", size: 4, values: film }], .Opaque))
+    r.screen.focus_material = r.material(screen_material("distancia a lo apuntado", FOCUS_FRAGMENT, ["sceneDepth", "past"], [Uniform { name: "quick", size: 1, values: [1.0] }], .Opaque))
+    r.screen.backdrop_material = r.material(screen_material("desenfoque de fondo", BACKDROP_FRAGMENT, ["image", "sceneDepth", "focusMap"], [Uniform { name: "reach", size: 1, values: [0.0] }], .Opaque))
+    r.screen.motion_material = r.material(screen_material("desenfoque al girar", MOTION_FRAGMENT, ["image", "sceneDepth"], [Uniform { name: "smear", size: 4, values: [0.0, 0.0, 1.0, 0.0] }, Uniform { name: "steady", size: 4, values: [9.0, 9.0, -9.0, -9.0] }], .Opaque))
     r.screen.fxaa_material = r.material(screen_material("bordes", FXAA_FRAGMENT, ["image"], [], .Opaque))
 }
 
@@ -937,10 +1128,18 @@ pub fn Renderer.set_quality(mut r: Renderer, quality: u8) needs { amon.web.Gl } 
 /// Los pases que quedaron, según lo que puede la placa.
 pub fn Renderer.post(r: Renderer) -> Post { r.screen.post }
 
+/// El del pase final: con efecto de cámara o sin.
+priv fn closing_material(r: Renderer) -> u32 { if r.screen.post.film { r.screen.film_material } else { r.screen.final_material } }
+
 /// ¿Están todos los programas de los pases? Pide los que falten.
 priv fn screen_ready(mut r: Renderer) -> bool needs { amon.web.Gl } {
     let p = r.screen.post
-    let ready = screen_program(mut r, r.screen.final_material)
+    let ready = screen_program(mut r, closing_material(r))
+    if p.backdrop {
+        ready = screen_program(mut r, r.screen.focus_material) && ready
+        ready = screen_program(mut r, r.screen.backdrop_material) && ready
+    }
+    if p.motion { ready = screen_program(mut r, r.screen.motion_material) && ready }
     if p.halved() { ready = screen_program(mut r, r.screen.halve_material) && ready }
     if p.contact_samples > 0 { ready = screen_program(mut r, r.screen.contact_material) && ready }
     if p.horizons > 0 { ready = screen_program(mut r, r.screen.horizons_material) && ready }
@@ -991,11 +1190,16 @@ priv fn drop_out(mut r: Renderer) needs { amon.web.Gl } {
     for i in 0..2 {
         free_target(mut r, r.screen.history[i])
         free_target(mut r, r.screen.adapted[i])
+        free_target(mut r, r.screen.focus[i])
+        free_target(mut r, r.screen.blurred[i])
     }
     free_target(mut r, r.screen.done)
     for i in 0..BLOOM_LEVELS { free_target(mut r, r.screen.bloom[i]) }
     r.screen.history = [Target {}; 2]
     r.screen.adapted = [Target {}; 2]
+    r.screen.focus = [Target {}; 2]
+    r.screen.focused_at = -1.0
+    r.screen.blurred = [Target {}; 2]
     r.screen.done = Target {}
     r.screen.bloom = [Target {}; 5]
     r.screen.fresh = true
@@ -1141,9 +1345,22 @@ priv fn fit_screen(mut r: Renderer) needs { amon.web.Gl } {
         for i in 0..BLOOM_LEVELS - 1 { r.set_texture(r.screen.grow_materials[i], "source", r.screen.bloom[i + 1].texture) }
         bloom_map = r.screen.bloom[0].texture
     }
-    r.set_texture(r.screen.final_material, "image", image)
-    r.set_texture(r.screen.final_material, "bloomMap", bloom_map)
-    r.set_texture(r.screen.final_material, "adaptMap", nothing)
+    let closing = closing_material(r)
+    r.set_texture(closing, "image", image)
+    r.set_texture(closing, "bloomMap", bloom_map)
+    r.set_texture(closing, "adaptMap", nothing)
+    if post.backdrop {
+        if resized {
+            for i in 0..2 { r.screen.focus[i] = new_target(mut r, 1, 1, .Rgba16f, false) }
+            r.screen.blurred[0] = new_target(mut r, r.out_width, r.out_height, .Rgba16f, true)
+        }
+        r.set_texture(r.screen.focus_material, "sceneDepth", depth)
+        r.set_texture(r.screen.backdrop_material, "sceneDepth", depth)
+    }
+    if post.motion {
+        if resized { r.screen.blurred[1] = new_target(mut r, r.out_width, r.out_height, .Rgba16f, true) }
+        r.set_texture(r.screen.motion_material, "sceneDepth", depth)
+    }
     if post.fxaa {
         if resized { r.screen.done = new_target(mut r, r.out_width, r.out_height, .Rgba8, true) }
         r.set_texture(r.screen.fxaa_material, "image", r.screen.done.texture)
@@ -1202,6 +1419,7 @@ priv fn finish_screen(mut r: Renderer) needs { amon.web.Gl } {
     let now = r.screen.turn
     let old = 1 - now
     r.screen.turn = old
+    let image = if post.composed() { r.screen.lit.texture } else { s.texture }
     if post.temporal {
         let m = r.screen.temporal_material
         r.set_texture(m, "past", r.screen.history[old].texture)
@@ -1209,10 +1427,8 @@ priv fn finish_screen(mut r: Renderer) needs { amon.web.Gl } {
         let step = r.camera.position.sub(r.before_eye)
         r.set_uniform(m, "keep", [if r.screen.fresh || step.dot(step) > 16.0 { 0.0 } else { 0.93 }])
         pass(mut r, r.screen.history[now], m)
-        let image = r.screen.history[now].texture
-        r.set_texture(r.screen.final_material, "image", image)
+        image = r.screen.history[now].texture
         r.set_texture(r.screen.adapt_material, "source", image)
-        if post.bloom { r.set_texture(r.screen.shrink_materials[0], "source", image) }
     }
     if post.adapt {
         let passed = (r.time - r.screen.last_time).max(0.0).min(0.2)
@@ -1220,8 +1436,11 @@ priv fn finish_screen(mut r: Renderer) needs { amon.web.Gl } {
         r.set_texture(r.screen.adapt_material, "past", r.screen.adapted[old].texture)
         r.set_uniform(r.screen.adapt_material, "quick", [if r.screen.fresh { 1.0 } else { (1.0 - (-passed * 1.2).exp()).to_f32() }])
         pass(mut r, r.screen.adapted[now], r.screen.adapt_material)
-        r.set_texture(r.screen.final_material, "adaptMap", r.screen.adapted[now].texture)
+        r.set_texture(closing_material(r), "adaptMap", r.screen.adapted[now].texture)
     }
+    image = blur_image(mut r, image, now)
+    r.set_texture(closing_material(r), "image", image)
+    if post.bloom { r.set_texture(r.screen.shrink_materials[0], "source", image) }
     r.screen.fresh = false
     if post.bloom && r.grade.bloom > 0.0 {
         for i in 0..BLOOM_LEVELS { pass(mut r, r.screen.bloom[i], r.screen.shrink_materials[i]) }
@@ -1233,11 +1452,79 @@ priv fn finish_screen(mut r: Renderer) needs { amon.web.Gl } {
     }
     let canvas = Target { width: r.out_width, height: r.out_height }
     if post.fxaa {
-        pass(mut r, r.screen.done, r.screen.final_material)
+        pass(mut r, r.screen.done, closing_material(r))
         pass(mut r, canvas, r.screen.fxaa_material)
     } else {
-        pass(mut r, canvas, r.screen.final_material)
+        pass(mut r, canvas, closing_material(r))
     }
+}
+
+/// Los dos desenfoques, cada uno solo en los cuadros en que hay algo que desenfocar. Devuelve dónde quedó la imagen.
+priv fn blur_image(mut r: Renderer, from: u32, now: u64) -> u32 needs { amon.web.Gl } {
+    let post = r.screen.post
+    let image = from
+    let tall = r.out_height.to_f64()
+    let passed = r.time - r.screen.drawn_at
+    r.screen.drawn_at = r.time
+    // El primer dibujo de un programa puede trabar: se hace en la carga y no al apuntar por primera vez.
+    let first = r.screen.fresh
+    if post.backdrop && (r.aim > 0.02 || first) {
+        let m = r.screen.focus_material
+        // Al empezar a apuntar ya se sabe adónde; después, pasar por delante de una rama no lo cambia de golpe.
+        let since = r.time - r.screen.focused_at
+        let going = r.screen.focused_at >= 0.0 && since >= 0.0 && since < 0.25
+        r.set_texture(m, "past", r.screen.focus[1 - now].texture)
+        r.set_uniform(m, "quick", [if going { (1.0 - (-since * 9.0).exp()).to_f32() } else { 1.0 }])
+        pass(mut r, r.screen.focus[now], m)
+        r.screen.focused_at = r.time
+        let b = r.screen.backdrop_material
+        r.set_texture(b, "image", image)
+        r.set_texture(b, "focusMap", r.screen.focus[now].texture)
+        r.set_uniform(b, "reach", [(BACKDROP_REACH * tall * r.aim.min(1.0)).to_f32()])
+        pass(mut r, r.screen.blurred[0], b)
+        if r.aim > 0.02 { image = r.screen.blurred[0].texture }
+    }
+    if post.motion {
+        // Después de un salto de cámara no hubo movimiento, sino otro lugar.
+        let step = r.camera.position.sub(r.before_eye)
+        let part = if first || step.dot(step) > 16.0 { 0.0 } else { smear_part(passed, r.aim) }
+        let closer = if r.before_lens > 0.0 { r.projection.m[5] / r.before_lens } else { 1.0 }
+        let moving = part > 0.0 && most_moved(r.before.mul(r.view.inverse()), r.projection, closer) * part * tall >= 0.75
+        if moving || first {
+            let m = r.screen.motion_material
+            r.set_texture(m, "image", image)
+            r.set_uniform(m, "smear", [part.to_f32(), (SMEAR_MOST * tall).to_f32(), closer.to_f32(), 0.0])
+            let held = r.steady
+            r.set_uniform(m, "steady", [(held[0] * 0.5 + 0.5).to_f32(), (held[1] * 0.5 + 0.5).to_f32(), (held[2] * 0.5 + 0.5).to_f32(), (held[3] * 0.5 + 0.5).to_f32()])
+            pass(mut r, r.screen.blurred[1], m)
+            if moving { image = r.screen.blurred[1].texture }
+        }
+    }
+    image
+}
+
+/// Qué parte de lo que se movió la cámara en un cuadro de `passed` segundos queda en la imagen. Apuntando, menos: quien se sigue con la
+/// mira se mueve con ella, y se desenfocaría como el fondo.
+priv fn smear_part(passed: f64, aim: f64) -> f64 {
+    if !(passed > 0.0) { return 0.0 }
+    (SHUTTER / passed).min(SHUTTER_MOST) * (1.0 - 0.7 * aim.max(0.0).min(1.0))
+}
+
+/// Lo que más se corrió algo en la pantalla entre dos cuadros, en alturas de la imagen: mira las esquinas y el centro, de cerca y de
+/// lejos. `change` va del ojo de ahora a la pantalla de antes, y `closer` es cuánto más cerca se ve que entonces.
+priv fn most_moved(change: Mat4, projection: Mat4, closer: f64) -> f64 {
+    let most: f64 = 0.0
+    let wide: f64 = projection.m[5] / projection.m[0]
+    for far in [1.5f64, 1000.0] {
+        for y in [-1.0f64, 0.0, 1.0] {
+            for x in [-1.0f64, 0.0, 1.0] {
+                let was = change.point(vec3(x * far / projection.m[0], y * far / projection.m[5], -far))
+                let across: f64 = (was.x * closer - x) * wide * 0.5
+                most = most.max(across.hypot((was.y * closer - y) * 0.5))
+            }
+        }
+    }
+    most
 }
 
 /// Número de la serie de Halton, de 0 a 1: puntos bien repartidos.
