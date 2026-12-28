@@ -1,7 +1,6 @@
 import { join } from 'node:path'
 import type { Document, Primitive } from '@gltf-transform/core'
 import { weldPrimitive } from '@gltf-transform/functions'
-import { MeshoptEncoder } from 'meshoptimizer'
 import sharp from 'sharp'
 import { gltfIO } from './glb.ts'
 import { ASSETS_DIR } from './paths.ts'
@@ -330,8 +329,11 @@ export function trimPrimitive(doc: Document, part: Primitive, grid: Uint8Array, 
   return { area: left / had, before: count, after: faces.length / 3 }
 }
 
-/** Lo que rinde en la GTX 1080 Ti: con menos triángulos queda aire por recortar, y con más ya no baja. */
-const SHADE: TrimLevel = { mips: [0, 6], price: 0.012, bend: 0.03 }
+/**
+ * Lo que rinde en la GTX 1080 Ti: con menos triángulos queda aire por recortar, y con más ya no baja. Al mapa chico 7 se llega con las
+ * sombras en lo mínimo.
+ */
+const SHADE: TrimLevel = { mips: [0, 7], price: 0.012, bend: 0.03 }
 
 /** Cuánto agranda de lejos el alfa cada hoja: lo mismo que `leaf_fill` en `blood/nature/trees.blood`, en la calidad más alta. */
 export const LEAF_FILL: Readonly<Record<string, number>> = { needles_spruce: 0.14, needles_pine: 0.14, leaves_birch: 0.06 }
@@ -341,7 +343,6 @@ export const LEAF_FILL: Readonly<Record<string, number>> = { needles_spruce: 0.1
  * casi todo. En la cámara es al revés: ahí se sigue viendo `LOD1`. Los demás niveles no se tocan.
  */
 export async function addShade(doc: Document): Promise<string> {
-  await MeshoptEncoder.ready
   for (const old of doc.getRoot().listMeshes().filter((m) => m.getName() === 'SHADE1')) {
     for (const node of doc.getRoot().listNodes().filter((n) => n.getMesh() === old)) node.dispose()
     for (const part of old.listPrimitives()) {
@@ -362,21 +363,11 @@ export async function addShade(doc: Document): Promise<string> {
   const fill = LEAF_FILL[leaves.getMaterial()?.getName() ?? ''] ?? 0
   const done = trimPrimitive(doc, part, coverage(new Uint8Array(data), info.width, SHADE.mips, fill), SHADE)
   weldPrimitive(part)
-  // En el orden que mejor aprovecha los vértices ya hechos.
-  const index = part.getIndices()!
-  const [order, unique] = MeshoptEncoder.reorderMesh(Uint32Array.from(index.getArray()!), true, false)
-  index.setArray(Uint16Array.from(index.getArray()!, (v) => order[v]!))
-  for (const attribute of part.listAttributes()) {
-    const from = attribute.clone()
-    attribute.setArray(attribute.getArray()!.slice(0, unique * attribute.getElementSize()))
-    order.forEach((to, i) => { if (to < unique) attribute.setElement(to, from.getElement(i, [])) })
-    from.dispose()
-  }
   const shade = doc.createNode('SHADE1').setMesh(doc.createMesh('SHADE1').addPrimitive(part))
   const above = node.getParentNode()
   if (above) above.addChild(shade)
   else for (const scene of doc.getRoot().listScenes()) scene.addChild(shade)
-  return `queda ${Math.round(done.area * 100)} % de la superficie, ${done.before} → ${done.after} triángulos, ${unique} vértices`
+  return `queda ${Math.round(done.area * 100)} % de la superficie, ${done.before} → ${done.after} triángulos, ${part.getAttribute('POSITION')!.getCount()} vértices`
 }
 
 /** Lo mismo sobre un archivo ya terminado. */

@@ -9,6 +9,7 @@
  *                  `&partes=corte`, solo sus vértices (se pinta un píxel); `&niveles` separa las copias por triángulos de la malla, o sea por
  *                  nivel de detalle; `&cuadros=200`, más cuadros para promediar
  *   &vistas=noche  un patio con faroles y antorcha; `sitio`, un edificio
+ *   &benchmark=1&tramos=noche&momentos=0.1,0.5    en lugar de `&volar=1`: esos momentos, de 0 a 1, de los tramos de la prueba de rendimiento, quietos
  *   &reparto       los triángulos de cada material                  &pantalla=2560x1440   &vistas=camino,nieve   &rato=1200
  *   &parte=0.77    dibuja a esa parte del lado (en la cola: `parte:0.77`)
  *   &ajustes=6:2   cambia opciones ya adentro, por número (`Opt`)
@@ -19,6 +20,7 @@
  *   &correr=300    corre 300 m con el ritmo del monitor y cuenta los tirones, en vez de medir vistas
  *   &cambio=nombre prueba un cambio de shader sin compilar: `--cambios carpeta` tiene un `nombre.json` con ternas
  *                  [parte del nombre del programa, texto, reemplazo]; con &cola=otra,otra sigue solo con las demás
+ *                  `&cola=version:ahora,version:antes:2` sigue con otra versión; el resultado se llama `ahora` y `antes-2`
  * Con `&partes`, el `.json` dice en `orders` cuántos dibujos hizo cada programa. Trae también `compiled`: de cada programa, cuánto tardó en compilar y en qué momento estuvo.
  * Los números y las capturas quedan en `--salida`; `--ver nombre,nombre` los compara.
  */

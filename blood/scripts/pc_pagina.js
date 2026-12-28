@@ -4,6 +4,8 @@
  */
 (() => {
   const query = new URLSearchParams(location.search)
+  /** `benchmark=1&momentos=0.1,0.5`: esos momentos de cada tramo de la prueba de rendimiento, de 0 a 1, en lugar de las vistas. */
+  const moments = query.has('benchmark') ? (query.get('momentos') || '0.1,0.3,0.5,0.7,0.9').split(',').map(Number) : null
   const plan = query.get('medir')
   if (plan === null) return
   const [wide, high] = (query.get('pantalla') ?? '1920x1080').split('x').map(Number)
@@ -203,6 +205,8 @@
   WebAssembly.instantiate = async (module, imports) => {
     const own = imports?.env?.gl_program_new
     let memory = null
+    // La prueba de rendimiento pide sus cuadros sin esperar al monitor; acá ya salen así, y se los cuenta.
+    if (moments && imports?.env?.web_frame_pace) imports.env.web_frame_pace = () => {}
     if (own) imports.env.gl_program_new = (at, size, ...rest) => {
       naming = new TextDecoder().decode(new Uint8Array(memory.buffer).slice(at >>> 0, (at >>> 0) + size))
       return own(at, size, ...rest)
@@ -273,14 +277,15 @@
 
   const send = (name, body) => fetch(`${query.get('a') ?? ''}/__salida/${encodeURIComponent(name)}`, { method: 'POST', body, mode: query.has('a') ? 'no-cors' : 'same-origin' })
   const sleep = (ms) => new Promise((done) => { setTimeout(done, ms) })
+  /** Dónde mira el ojo mientras se mide. Un momento de un tramo queda quieto. */
+  const face = (v, yaw) => { if (!moments) window.__amon.look(v.x, v.y, v.z, yaw, v.pitch) }
   const count = (n) => new Promise((done) => { let left = n; const f = () => { if (--left <= 0) { after.delete(f); done() } }; after.add(f) })
   const until = async (test, ms) => { const from = performance.now(); while (!test()) { if (performance.now() - from > ms) return false; await sleep(50) } return true }
   const pick = (list, part) => [...list].sort((a, b) => a - b)[Math.min(list.length - 1, Math.floor(list.length * part))] ?? 0
 
   const measure = async (v, ms) => {
-    const amon = window.__amon
     const from = performance.now()
-    const turn = () => { amon.look(v.x, v.y, v.z, v.yaw + Math.sin((performance.now() - from) / 400) * 0.25, v.pitch) }
+    const turn = () => { face(v, v.yaw + Math.sin((performance.now() - from) / 400) * 0.25) }
     after.add(turn)
     await count(5)
     // El cuadro entero: tiempo de pared, procesador y placa.
@@ -326,7 +331,7 @@
     const rows = {}
     // Mirando de un lado al otro, igual que en la medición.
     const began = performance.now()
-    const turn = () => { amon.look(v.x, v.y, v.z, v.yaw + Math.sin((performance.now() - began) / 400) * 0.25, v.pitch) }
+    const turn = () => { face(v, v.yaw + Math.sin((performance.now() - began) / 400) * 0.25) }
     after.add(turn)
     for (const name of query.get('techo').split(',')) {
       const [what, part] = name.split(':')
@@ -351,8 +356,7 @@
     return out
   }
   const shoot = async (v, name) => {
-    const amon = window.__amon
-    amon.look(v.x, v.y, v.z, v.yaw, v.pitch)
+    face(v, v.yaw)
     // El reloj, siempre los mismos pasos: el viento y las nubes quedan igual en todas las versiones.
     for (let i = 0; i < 40; i++) { clock += 50; await count(1) }
     await count(33)
@@ -396,11 +400,11 @@
   }
 
   const go = async () => {
-    if (!query.has('volar')) { await play(); return }
-    const { views } = await (await fetch(`/__vistas.json?${new URLSearchParams({ semilla: query.get('semilla') ?? '7', mapa: query.get('mapa') ?? '4096', vistas: query.get('vistas') ?? '' })}`)).json()
+    if (!moments && !query.has('volar')) { await play(); return }
+    const { views } = moments ? { views: [] } : await (await fetch(`/__vistas.json?${new URLSearchParams({ semilla: query.get('semilla') ?? '7', mapa: query.get('mapa') ?? '4096', vistas: query.get('vistas') ?? '' })}`)).json()
     const out = { agent: navigator.userAgent, screen: [screen.width, screen.height], load: 0, card: '', timer: false, rows: {}, stats: {} }
     const began = performance.now()
-    if (!await until(() => window.__amon?.marks?.playable, 180000)) { await send(`${plan}.json`, JSON.stringify({ error: 'no cargó', marks: window.__amon?.marks })); return }
+    if (!await until(() => (moments ? window.__amon?.bench()?.load?.playable != null : window.__amon?.marks?.playable), 180000)) { await send(`${plan}.json`, JSON.stringify({ error: 'no cargó', marks: window.__amon?.marks })); return }
     out.load = performance.now() - began
     out.timer = timer !== null
     out.changed = [...window.__hechos ?? []]
@@ -419,24 +423,28 @@
     for (const pair of (query.get('ajustes') ?? '').split(',').filter(Boolean)) window.__amon.setting(...pair.split(':').map(Number))
     // `parte=0.77`: cuánto del lado se dibuja; el suavizado temporal completa el resto.
     if (query.has('parte')) window.__amon.share(Number(query.get('parte')))
+    if (moments) for (const [leg, { name, lasts }] of window.__amon.bench().legs.entries()) for (const part of moments) views.push({ name: `${name} ${part}`, leg, at: lasts * part })
     const still = performance.now()
     let n = 0
     for (const v of views) {
       document.title = `${plan} · ${v.name}`
-      window.__amon.time(v.day ?? Number(query.get('hora') ?? 0.42))
-      for (const piece of v.stand ?? []) window.__amon.stand(...piece)
-      window.__amon.hold(v.hold ?? -1, 0)
       if (shots) clock ??= still
-      window.__amon.look(v.x, v.y, v.z, v.yaw, v.pitch)
+      if (moments) window.__amon.show(v.leg, v.at)
+      else {
+        window.__amon.time(v.day ?? Number(query.get('hora') ?? 0.42))
+        for (const piece of v.stand ?? []) window.__amon.stand(...piece)
+        window.__amon.hold(v.hold ?? -1, 0)
+        window.__amon.look(v.x, v.y, v.z, v.yaw, v.pitch)
+      }
       await sleep(300)
-      await until(() => window.__amon.settled(), 15000)
+      await until(() => (moments ? window.__amon.rest() : window.__amon.settled()), 15000)
       // El suelo con relieve termina de compilar jugando.
       if (n++ === 0) await sleep(Number(query.get('espera') ?? 1500))
       await count(20)
       if (shots) await shoot(v, `${plan}-${v.name}`)
       else {
         out.rows[v.name] = await measure(v, Number(query.get('rato') ?? 1200))
-        out.stats[v.name] = window.__amon.stats()
+        out.stats[v.name] = window.__amon.stats() ?? { calls: 0, triangles: 0 }
         if (query.has('techo')) out.rows[v.name].ceiling = await ceiling(v, Number(query.get('rato') ?? 1200) / 2)
         if (query.has('capas')) out.rows[v.name].layers = await overdraw()
         if (query.has('reparto')) out.stats[v.name].tally = window.__amon.tally().text
@@ -448,12 +456,22 @@
     await send(`${plan}${shots ? '-fotos' : ''}.json`, JSON.stringify(out, null, 1))
     document.title = `${plan} · listo`
     // `cola=a,b`: sigue solo con las otras pruebas, cada una con su `cambio` y su nombre.
+    // El juego lee la dirección sin decodificar: las comas de `tramos` van tal cual.
+    const plain = () => query.toString().replaceAll('%2C', ',').replaceAll('%3A', ':')
     const [next, ...later] = (query.get('cola') ?? '').split(',').filter(Boolean)
     if (next) {
       // `parte:0.77` en la cola cambia la resolución en lugar de un shader.
       const [what, part] = next.split(':')
+      // `version:ahora`: lo mismo en otra de las versiones servidas; el resultado lleva su nombre, y con `version:ahora:2`, `ahora-2`.
+      if (what === 'version') {
+        const [, , again] = next.split(':')
+        query.set('medir', again ? `${part}-${again}` : part)
+        query.set('cola', later.join())
+        location.href = `/${part}/?${plain()}`
+        return
+      }
       for (const [key, value] of [['medir', part ? `${plan.replace(/-\d+$/, '')}-${Math.round(Number(part) * 100)}` : next], part ? [what, part] : ['cambio', next], ['cola', later.join()]]) query.set(key, value)
-      location.search = query.toString()
+      location.search = plain()
       return
     }
     // Terminó: que la placa descanse.

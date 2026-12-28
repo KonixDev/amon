@@ -37,9 +37,13 @@ pub struct Batch {
     /// Una para la cámara, una por cascada (`MAX_CASCADES` + 1) y una por luz de las que rehacen su sombra en el cuadro.
     priv id_textures: [u32; 8] = [0; 8]
     priv id_rows: u64 = 0
+    /// Lo último que se subió a cada una. Casi siempre se ve lo mismo que en el cuadro anterior, y volver a subirlo le cuesta a la placa.
+    priv sent: [Vec<u32>; 8] = [[], [], [], [], [], [], [], []]
     priv ids: Vec<u32> = []
     priv counts: Vec<i32> = []
     priv offsets: Vec<i32> = []
+    /// En qué cuadro se armó la lista de la cámara, mientras nadie la pise.
+    priv listed: u32 = 0
 }
 
 /// Un lote vacío. `bare` = solo posición: alcanza para la sombra.
@@ -182,6 +186,7 @@ priv fn sync_batch(mut r: Renderer, batch: u32) needs { amon.web.Gl } {
         for i in 0..r.batches[batch].id_textures.len() {
             r.free_texture(r.batches[batch].id_textures[i])
             r.batches[batch].id_textures[i] = r.texture(TextureSpec { width: BATCH_IDS_ACROSS.to_u32(), height: id_rows.to_u32(), format: .R32ui, linear: false })
+            r.batches[batch].sent[i].clear()
         }
         r.batches[batch].id_rows = id_rows
     }
@@ -194,6 +199,13 @@ priv fn run_batch(mut r: Renderer, batch: u32, slot: u64, draw_id: i32) needs { 
         run_batch_shade(mut r, batch, draw_id)
         return
     }
+    // La pasada de profundidad (`Material.prepass`) ya la armó y la subió.
+    if slot == 0 && r.batches[batch].listed == r.frames {
+        for n in r.batches[batch].counts { r.triangles += (n / 3).to_u64() }
+        send_batch(mut r, batch, slot, draw_id, false)
+        return
+    }
+    r.batches[batch].listed = if slot == 0 { r.frames } else { 0 }
     sync_batch(mut r, batch)
     let frustum = if slot == 0 { r.frustum } else { r.cascades[slot - 1].frustum }
     r.batches[batch].ids.clear()
@@ -214,6 +226,7 @@ priv fn run_batch(mut r: Renderer, batch: u32, slot: u64, draw_id: i32) needs { 
 priv fn run_batch_shade(mut r: Renderer, batch: u32, draw_id: i32) needs { amon.web.Gl } {
     let fresh = r.shades.face == 0
     if fresh {
+        r.batches[batch].listed = 0
         sync_batch(mut r, batch)
         let at = r.shades.at
         let reach = r.shades.reach
@@ -236,12 +249,13 @@ priv fn run_batch_shade(mut r: Renderer, batch: u32, draw_id: i32) needs { amon.
     send_batch(mut r, batch, SHADE_SLOT + std.num.min(r.shades.turns, SHADES_AT_ONCE - 1), draw_id, fresh)
 }
 
-/// Sube los números de copia, si `fresh`, y dibuja la lista. `lane` = cuál de las texturas de números usa.
+/// Sube los números de copia, si `fresh` y cambiaron, y dibuja la lista. `lane` = cuál de las texturas de números usa.
 priv fn send_batch(mut r: Renderer, batch: u32, lane: u64, draw_id: i32, fresh: bool) needs { amon.web.Gl } {
     let count = r.batches[batch].counts.len()
     if count == 0 { return }
     bind(mut r, UNIT_BATCH, r.batches[batch].matrix_texture)
-    if fresh {
+    if fresh && r.batches[batch].ids != r.batches[batch].sent[lane] {
+        r.batches[batch].sent[lane] = r.batches[batch].ids.clone()
         // La fila va entera: se completa.
         while r.batches[batch].ids.len() % BATCH_IDS_ACROSS != 0 { r.batches[batch].ids.push(0) }
         let rows = (r.batches[batch].ids.len() / BATCH_IDS_ACROSS).to_u32()
