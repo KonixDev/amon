@@ -18,8 +18,8 @@ export function trim(samples: Float32Array<ArrayBuffer>): Float32Array<ArrayBuff
   return samples.slice(start, end)
 }
 
-/** Volumen del viento con el ambiente al máximo. */
-const WIND = 0.22
+/** Volumen del viento con el ambiente al máximo. Con 0,22 tapaba las pisadas. */
+const WIND = 0.06
 const WIND_SECONDS = 8
 
 /** Viento de fondo: ruido grave en bucle con ráfagas lentas. Arranca callado. */

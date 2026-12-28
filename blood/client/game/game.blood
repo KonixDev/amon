@@ -32,6 +32,8 @@ pub struct Remote {
     pub pose: amon.entities.PlayerView = amon.entities.PlayerView { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, flags: 0, item: 0 }
     pub seen: bool = false
     pub walked: f64 = 0.0
+    /// Lo más alto que estuvo desde que dejó el piso.
+    priv top: f64 = 0.0
     /// Atiende en el puesto: su `VendorKind`.
     pub vendor: Option<u8> = .None
     /// Lo que lleva puesto, por `amon.game.WearPlace`.
@@ -780,6 +782,8 @@ pub fn Game.shoot(mut g: Game, weapon: amon.game.WeaponDef, now: f64, clicked: b
 
 // ——— Pasos y cuadros ———
 
+/// Metros que hay que caer para que se oiga la caída y no otro paso.
+const SOFT_DROP: f64 = 0.35
 priv fn stride_of(speed: f64) -> f64 { if speed > 4.0 { 2.1 } else { 1.45 } }
 
 pub fn Game.step(mut g: Game, now: f64) {
@@ -843,13 +847,13 @@ priv fn Game.feel_moves(mut g: Game, s: amon.sim.PlayerState, now: f64) {
     if s.climbing && !g.was_climbing {
         g.body.heave()
         g.sounds.play(Sound.GRAB, .None, 0.9)
-        let sound = g.step_sound()
-        g.sounds.play_at(sound, .None, 0.8, 0.8)
+        let floor = g.own_floor()
+        g.sounds.play_at(foot_sound(floor, Gait.WALK), .None, 0.8, 0.8)
     }
     if g.was_climbing && !s.climbing && !s.flying && s.vy >= 0.0 {
         // Llegó arriba: apoya la rodilla.
-        let sound = g.step_sound()
-        g.sounds.play(sound, .None, 1.0)
+        let floor = g.own_floor()
+        g.sounds.play(foot_sound(floor, Gait.WALK), .None, 1.0)
         g.body.land(3.0)
     }
     g.was_sliding = s.sliding
@@ -861,9 +865,9 @@ priv fn Game.land(mut g: Game, speed: f64) {
     if speed < 1.0 { return }
     g.body.land(speed)
     for e in mut g.entities { e.land(speed) }
-    let sound = g.step_sound()
-    g.sounds.play(sound, .None, std.f64.min(0.9 + speed * 0.14, 2.6))
-    if speed > 9.0 { g.sounds.play(Sound.DIRT, .None, 0.9) }
+    let floor = g.own_floor()
+    g.sounds.play(foot_sound(floor, Gait.RUN), .None, std.f64.min(0.9 + speed * 0.14, 2.6))
+    if land_volume(speed) > 0.0 { g.sounds.play(Sound.LAND, .None, land_volume(speed)) }
     g.kick_up(std.f64.min(speed / 7.0, 1.6), false)
 }
 
@@ -872,7 +876,8 @@ priv fn Game.kick_up(mut g: Game, power: f64, stepping: bool) {
     let s = g.predictor.state
     let patch = ground_patch(mut g.scene.world, s.x, s.y, s.z)
     let wet = patch.water > s.y + 0.02
-    if wet { g.sounds.play(Sound.SPLASH, .None, std.f64.min(0.35 + power * 0.5, 1.2)) }
+    // Al pisar, el agua ya suena en el paso.
+    if wet && !stepping { g.sounds.play(Sound.SPLASH, .None, std.f64.min(0.35 + power * 0.5, 1.2)) }
     // Sobre un piso construido no hay tierra que levantar.
     if !wet && s.y > patch.y + 0.12 { return }
     let ahead = if stepping { 0.35 } else { 0.0 }
@@ -953,8 +958,8 @@ priv fn Game.footstep(mut g: Game) {
     let s = g.predictor.state
     let speed = (s.vx * s.vx + s.vz * s.vz).sqrt()
     if speed < 0.6 { return }
-    let sound = g.step_sound()
-    g.sounds.play(sound, .None, if s.crouching { 0.35 } else { 0.7 + speed * 0.075 })
+    let floor = g.own_floor()
+    g.sounds.play(foot_sound(floor, gait_of(speed, s.crouching)), .None, if s.crouching { 0.35 } else { 0.7 + speed * 0.075 })
     g.kick_up(speed / 5.8 * (if s.crouching { 0.4 } else { 0.7 }), true)
 }
 
@@ -1174,11 +1179,18 @@ pub fn Game.draw_remotes(mut g: Game, now: f64, dt: f64) {
         } else if was_seen {
             if how == .Climb && amon.protocol.motion_of(old.flags) != .Climb { g.sounds.play(Sound.GRAB, .Some(amon.protocol.Vec3 { x: pose.x, y: pose.y + 1.0, z: pose.z }), 1.2) }
             let moved = ((pose.x - old.x) * (pose.x - old.x) + (pose.z - old.z) * (pose.z - old.z)).sqrt()
-            if pose.flags & amon.protocol.PlayerFlag.GROUNDED != 0 && moved < 1.0 { g.remotes[i].walked += moved }
-            if g.remotes[i].walked > stride_of(moved / std.f64.max(dt, 0.001)) {
+            let speed = moved / std.f64.max(dt, 0.001)
+            let here = amon.protocol.Vec3 { x: pose.x, y: pose.y, z: pose.z }
+            let alive = pose.flags & amon.protocol.PlayerFlag.DEAD == 0
+            if pose.flags & amon.protocol.PlayerFlag.GROUNDED == 0 {
+                g.remotes[i].top = if old.flags & amon.protocol.PlayerFlag.GROUNDED != 0 { pose.y } else { std.f64.max(g.remotes[i].top, pose.y) }
+            } else if old.flags & amon.protocol.PlayerFlag.GROUNDED == 0 && g.remotes[i].top - pose.y > SOFT_DROP && alive {
                 g.remotes[i].walked = 0.0
-                let volume = if pose.flags & amon.protocol.PlayerFlag.CROUCHING != 0 { 0.6 } else { 2.0 }
-                g.sounds.play(Sound.STEP, .Some(amon.protocol.Vec3 { x: pose.x, y: pose.y, z: pose.z }), volume)
+                g.hear_foot(here, speed, false, g.remotes[i].top - pose.y)
+            } else if moved < 1.0 { g.remotes[i].walked += moved }
+            if g.remotes[i].walked > stride_of(speed) {
+                g.remotes[i].walked = 0.0
+                g.hear_foot(here, speed, pose.flags & amon.protocol.PlayerFlag.CROUCHING != 0, 0.0)
             }
         }
         for e in mut g.entities {
