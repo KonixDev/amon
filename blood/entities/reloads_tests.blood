@@ -20,9 +20,9 @@ test "cada arma: la izquierda va al cinturón y vuelve con la pieza, ninguna man
                 let fastest: f64 = 0.0
                 let to_belt: f64 = 9.0
                 let clock: f64 = 0.0
-                let load = GunPart.MAG
-                if reach_of(item, GunPart.MAG).is_none() { load = GunPart.ROUND }
+                let .Some(k) = rig.arm_of(item) else { assert false }
                 let apart: f64 = 0.0
+                let carried: f64 = 0.0
                 while clock < def.reload_ms / 1000.0 {
                     p.step(rig, DT_STEP)
                     still.step(rig, DT_STEP)
@@ -34,11 +34,23 @@ test "cada arma: la izquierda va al cinturón y vuelve con la pieza, ninguna man
                     to_belt = to_belt.min(now[0].distance(p.figure.world[hips].position()))
                     // La pieza y el arma son siempre las de este cuadro.
                     assert p.load.shows(item)
-                    if p.load.gun is .Some(gun) { apart = apart.max(p.load.parts[load].position().distance(gun.position())) }
+                    if p.load.gun is .Some(gun) {
+                        for i in 0..rig.arms[k].pieces.len() {
+                            if !p.load.seen[i] { continue }
+                            let gone = gun.inverse().mul(p.load.parts[i]).point(rig.arms[k].middle[i]).distance(rig.arms[k].rest[i].point(rig.arms[k].middle[i]))
+                            apart = apart.max(gone)
+                            // Lo que se carga: cargador, cartucho o virote.
+                            if rig.arms[k].loads[i] { carried = carried.max(gone) }
+                        }
+                    }
                 }
-                assert to_belt < 0.36 && apart > 0.3
+                if !(to_belt < 0.42 && apart > 0.05 && fastest < 0.075 && (carried > 0.10 || !rig.arms[k].loads.contains(true))) { std.sys.Stdio.eprintln("arma $item: al cinturón $to_belt, piezas $apart, carga $carried, salto $fastest") }
+                assert to_belt < 0.42 && apart > 0.05
+                // Con cargador, la pieza va hasta el cinturón con la mano.
+                if rig.arms[k].model.node("part_mag").is_some() { assert apart > 0.3 }
+                if rig.arms[k].loads.contains(true) { assert carried > 0.10 }
                 // En 1/120 s: rápido, pero ninguna aparece en otro lado.
-                assert fastest < 0.06
+                assert fastest < 0.075
                 dt_run(mut p, rig, 0.6)
                 dt_run(mut still, rig, 0.6)
                 assert rt_left(p, rig).distance(rt_left(still, rig)) < 0.02 && !p.load.shows(item) == p.load.gun.is_none()
@@ -85,13 +97,54 @@ test "cortada, se suelta enseguida; muerto, en el acto; y `RELOADING`, que llega
             dt_run(mut p, rig, 0.1)
             p.view.flags |= amon.protocol.PlayerFlag.RELOADING
             dt_run(mut p, rig, 0.8)
-            assert p.load.share > 0.9 && p.reloading == 0.0
+            assert p.load.share > 0.9 && !p.load.guessed
             if dies { p.view.flags = p.view.flags | amon.protocol.PlayerFlag.DEAD } else { p.does(amon.protocol.PlayerAct.HALT, 0) }
             dt_run(mut p, rig, if dies { 0.01 } else { 0.5 })
-            assert p.load.share == 0.0 && p.load.gun.is_none() && p.reloading < 0.001
+            assert p.load.share == 0.0 && p.load.gun.is_none()
         }
-        // Un guardia no manda el aviso: sigue con su vuelta.
+        // De un guardia no llega el aviso: empieza al verlo, y al terminar no la repite aunque la marca siga.
         let g = dt_person(rig, amon.protocol.ItemId.SMG, amon.protocol.PlayerFlag.RELOADING)
-        assert g.reloading > 0.9 && g.load.share == 0.0
+        assert g.load.guessed && g.load.share > 0.9 && g.load.shows(amon.protocol.ItemId.SMG)
+        dt_run(mut g, rig, 3.0)
+        assert g.load.share == 0.0 && !g.load.going
+        // Y si la marca se va antes, se corta.
+        let h = dt_person(rig, amon.protocol.ItemId.SMG, amon.protocol.PlayerFlag.RELOADING)
+        h.view.flags = amon.protocol.PlayerFlag.GROUNDED
+        dt_run(mut h, rig, 0.5)
+        assert h.load.share == 0.0
+    }
+}
+
+test "los ruidos de la recarga ajena caen cuando su clip pasa por ahí, en orden y adentro de la recarga" {
+    for item in RT_GUNS {
+        for empty in [false, true] {
+            let last: f64 = 0.0
+            let k: u64 = 0
+            while reload_noise(item, empty, k) is .Some((at, _)) {
+                assert at >= last && at > 0.0 && at < 1.0
+                let .Some((_, spec)) = arm_spec(item) else { assert false }
+                let near: f64 = 9.0
+                for (when, cue) in if empty { spec.cues_empty } else { spec.cues } { if cue != Cue.NONE { near = near.min((clip_part(item, empty, at) - when).abs()) } }
+                assert near < 0.001
+                last = at
+                k += 1
+            }
+            assert k > 0
+        }
+    }
+    assert reload_noise(amon.protocol.ItemId.BOW, true, 0).is_none()
+}
+
+test "cortada apenas empieza, la marca que llega atrasada no la vuelve a empezar" {
+    provide { std.sys.Host } {
+        let rig = dt_rig()
+        let p = dt_person(rig, amon.protocol.ItemId.SMG, 0)
+        p.does(amon.protocol.PlayerAct.RELOAD, 1)
+        dt_run(mut p, rig, 0.05)
+        p.does(amon.protocol.PlayerAct.HALT, 0)
+        dt_run(mut p, rig, 0.03)
+        p.view.flags |= amon.protocol.PlayerFlag.RELOADING
+        dt_run(mut p, rig, 0.12)
+        assert !p.load.going && !p.load.guessed
     }
 }

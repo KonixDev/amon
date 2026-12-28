@@ -6,7 +6,7 @@ import sharp from 'sharp'
 import { CREDITS, creditsMarkdown, matches } from '../src/credits.ts'
 import { SHARED } from '../src/sketchfab.ts'
 import { GARMENTS } from '../src/clothes.ts'
-import { BLOOD_ICONS, ICON_SIZE, MAX_ICONS_BYTES, RENDERED_ICONS, SHEET_NAMES } from '../src/icons.ts'
+import { ARM_ICONS, BLOOD_ICONS, ICON_SIZE, MAX_ICONS_BYTES, RENDERED_ICONS, SHEET_NAMES } from '../src/icons.ts'
 import { CC_BY, ORIGINS } from '../src/firstperson/origins.ts'
 import { gltfIO } from '../src/glb.ts'
 import { GUARD_RANKS } from '../src/guards.ts'
@@ -17,6 +17,8 @@ import { ASSETS_DIR, REPO_DIR } from '../src/paths.ts'
 import { PEOPLE, SKIN_PARTS } from '../src/player.ts'
 import { TERRAIN, TERRAIN_SIZE } from '../src/terrain.ts'
 import { WILD } from '../src/wild.ts'
+import { sourceOf } from '../src/worldarms.ts'
+import { WORLD_ARMS, WORLD_DIR } from '../src/worldarms-list.ts'
 
 const manifest = (await Bun.file(MANIFEST_PATH).json()) as Manifest
 const files = listAssets()
@@ -43,7 +45,10 @@ describe('créditos', () => {
   test('lo que pide nombrar al autor lleva título, enlace y cambios, y está en los créditos del juego', async () => {
     const shown = await Bun.file(join(REPO_DIR, 'blood/ui/textos.blood')).text()
     const named = CREDITS.filter((credit) => credit.license.includes('CC BY'))
-    expect(named.map((credit) => credit.pattern).sort()).toEqual(files.filter((path) => path.startsWith('models/firstperson/') || /^models\/weapons\/(bandage|medkit|syringe)\.glb$/.test(path)))
+    expect(named.map((credit) => credit.pattern).sort()).toEqual([
+      ...files.filter((path) => /^models\/(firstperson|weapons\/world)\//.test(path) || /^models\/weapons\/(bandage|medkit|syringe)\.glb$/.test(path)),
+      ...ARM_ICONS.flatMap((name) => [`icons/${name}.webp`, `ui/engravings/${name}.webp`]),
+    ].sort())
     for (const credit of named) {
       expect([credit.pattern, credit.license]).toEqual([credit.pattern, CC_BY])
       expect(credit.origin).toMatch(/^«[^»]+» https:\/\/sketchfab\.com\/3d-models\/\S+/)
@@ -299,12 +304,26 @@ test('árboles de hoja ancha: los niveles lejanos llevan la rama entera, no la r
   }
 })
 
+test.each(Object.keys(WORLD_ARMS))('%s: la de afuera sale de la misma que se ve en la mano propia', async (name) => {
+  const made = await (await gltfIO()).read(join(ASSETS_DIR, WORLD_DIR, `${name}.glb`))
+  // Si falla: `bun tools/assets/src/build.ts world armicons`.
+  expect(made.getRoot().listScenes()[0]?.getExtras()['source']).toBe(await sourceOf(join(ASSETS_DIR, 'models/firstperson', `${name}.glb`)))
+})
+
 describe('modelos', () => {
   for (const [path, spec] of Object.entries(MODELS)) {
     test(path, () => {
       const model = manifest.models[path]
       if (!model) throw new Error(`Falta ${path}`)
-      expect(model.lods.map((lod) => lod.name)).toEqual((spec.lid ? ['LID', 'LOD'] : ['LOD']).flatMap((part) => spec.limits.map((_, level) => `${part}${level}`)))
+      const loose = model.lods.filter((lod) => lod.name.startsWith('part_'))
+      if (spec.looseLimit === undefined) expect(loose).toEqual([])
+      else {
+        expect(loose.length).toBeGreaterThan(1)
+        expect(model.clips).toContain('reload')
+        expect(model.clips.filter((clip) => clip !== 'reload' && clip !== 'reload_empty')).toEqual([])
+        expect(loose.reduce((sum, { triangles }) => sum + triangles, 0)).toBeLessThanOrEqual(spec.looseLimit * 1.02)
+      }
+      expect(model.lods.filter((lod) => !loose.includes(lod)).map((lod) => lod.name)).toEqual((spec.lid ? ['LID', 'LOD'] : ['LOD']).flatMap((part) => spec.limits.map((_, level) => `${part}${level}`)))
       for (const lod of model.lods) expect(lod.triangles).toBeGreaterThan(0)
       spec.limits.forEach((limit, level) => {
         const parts = model.lods.filter((lod) => lod.name.endsWith(String(level)))

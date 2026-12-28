@@ -2,7 +2,7 @@
  * Lo que uno le ve hacer al otro, en una partida de verdad: servidor Blood y dos Chrome, los dos con 100 ms de ida y vuelta.
  * Ana hace cosas y Beto la mira; se graba la pantalla de Beto (o la de Ana, con `--propio`).
  *
- *   AMON_SERVIDOR=<binario> [AMON_CLIENT=<cliente>] bun blood/ui/demo/otros.ts <carpeta> <golpes|usar|curarse|tocar|pelea|recargas|caer|medir> [--propio] [--ropa] [--agachada]
+ *   AMON_SERVIDOR=<binario> [AMON_CLIENT=<cliente>] bun blood/ui/demo/otros.ts <carpeta> <golpes|usar|curarse|tocar|pelea|recargas|caer|armas|medir> [--propio] [--ropa] [--agachada]
  *
  *   golpes   piedra, hacha, pico, machete, lanza y antorcha contra un árbol
  *   usar     comer, tomar, vendarse, inyectarse y el botiquín; y una venda cortada a la mitad
@@ -11,6 +11,8 @@
  *   pelea    Beto le pega a Ana de frente, de costado y de atrás hasta matarla, con una pared a su espalda
  *   recargas las ocho armas de a una, y dos cortadas a la mitad; anota los ruidos que le llegan a Beto. `--resto`: subfusil y caño
  *   caer     Beto mata a Ana mientras recarga: se corta, cae y su bolsa aparece apoyada
+ *   armas    los dos frente a frente con la misma arma, las siete de a una: quieta, apuntando, recargando y tirada al piso. Se
+ *            graban las dos pantallas y sale una foto de cada momento
  *   medir    ms entre que a Beto le llega el ruido del golpe y que ve caer el brazo, golpe por golpe
  *
  * Cada orden tarda menos de un minuto. Con una versión de antes saca lo mismo: lo que no exista, no se ve.
@@ -260,13 +262,13 @@ async function fight(target: Prop): Promise<void> {
   check('Ana murió', (await stateOf(t.ana) as unknown as { dead: boolean }).dead)
 }
 
-/** Nombre, `ItemId`, cargadas, ms de la recarga y en qué parte suena cada paso (`reload_act`; el arco, al apoyar la flecha). */
+/** Nombre, `ItemId`, cargadas, ms de la recarga y en qué parte suena cada paso (`reload_noise`; el arco, al apoyar la flecha). */
 type Gun = readonly [name: string, item: number, loaded: number, ms: number, noises: readonly number[]]
 const GUNS: readonly Gun[] = [
-  ['pistola', 5, 0, 2000, [0.13, 0.64, 0.78]], ['escopeta', 23, 0, 2800, [0.13, 0.60, 0.83]], ['fusil', 52, 6, 3000, [0.23, 0.725]],
-  ['cerrojo', 25, 0, 3200, [0.18, 0.29, 0.66, 0.875]], ['ballesta', 21, 0, 2600, [0.385, 0.76]], ['arco', 4, 1, 1500, [0.65]],
+  ['pistola', 5, 0, 2000, [0.12, 0.42, 0.72]], ['escopeta', 23, 0, 2800, [0.253, 0.736, 0.908]], ['fusil', 52, 6, 3000, [0.33, 0.74]],
+  ['cerrojo', 25, 0, 3200, [0.195, 0.411, 0.68, 0.88]], ['ballesta', 21, 0, 2600, [0.25, 0.716]], ['arco', 4, 1, 1500, [0.65]],
 ]
-const REST: readonly Gun[] = [['subfusil', 24, 0, 2400, [0.205, 0.64, 0.79, 0.835]], ['cano', 22, 0, 2000, [0.26, 0.63, 0.79]]]
+const REST: readonly Gun[] = [['subfusil', 24, 0, 2400, [0.225, 0.449, 0.685, 0.798]], ['cano', 22, 0, 2000, [0.283, 0.7, 0.833]]]
 const AMMO: readonly (readonly [number, number])[] = [[7, 100], [27, 100], [26, 20], [6, 10]]
 const reload = (page: Page): Promise<void> => page.evaluate(() => { (window as unknown as { __amon: { test: { reload: () => void } } }).__amon.test.reload() })
 const heard = (page: Page): Promise<{ at: number; length: number }[]> => page.evaluate(() => (window as unknown as Hooks).__heard.splice(0))
@@ -318,6 +320,57 @@ async function dying(target: Prop): Promise<void> {
   check('Ana murió recargando', (await stateOf(t.ana) as unknown as { dead: boolean }).dead)
 }
 
+/** Nombre, `ItemId`, balas adentro y ms de la recarga. */
+const FACING: readonly (readonly [name: string, item: number, loaded: number, ms: number])[] = [
+  ['pistola', 5, 3, 2000], ['cano', 22, 0, 2000], ['escopeta', 23, 0, 2800], ['subfusil', 24, 5, 2400], ['cerrojo', 25, 2, 3200], ['fusil', 52, 6, 3000], ['ballesta', 21, 0, 2600],
+]
+async function facing(target: Prop): Promise<void> {
+  // En una segunda tanda, la que no entra en la barra.
+  const guns = process.argv.includes('--resto') ? FACING.slice(6) : FACING.slice(0, 6)
+  const kit = (): ReturnType<typeof bag> => bag([...guns.map(([, item, loaded]) => [item, 1, loaded] as const), ...AMMO])
+  const ana = at(target, 0, 3), beto: Spot = { x: ana.x, y: ana.y, z: ana.z + 2.6, yaw: 0 }
+  server.seedPlayers([{ name: 'Ana', at: ana, hp: 100, inventory: kit() }, { name: 'Beto', at: beto, inventory: kit() }])
+  await server.start()
+  server.command('time 12')
+  const [a, b] = await Promise.all([['Ana', 1], ['Beto', 2]].map(async ([name, token]) => enter(name as string, token as number, await slowWire(server.port, 50), { after: listen }))) as [Page, Page]
+  const pages = [['ana', a], ['beto', b]] as const
+  await a.waitForTimeout(1500)
+  const eyes = async (low: number): Promise<void> => {
+    const [sa, sb] = [await stateOf(a), await stateOf(b)]
+    await Promise.all([lookAt(a, sb.x, sb.y + low, sb.z), lookAt(b, sa.x, sa.y + low, sa.z)])
+  }
+  const photo = async (name: string): Promise<void> => { await Promise.all(pages.map(([who, page]) => page.screenshot({ path: join(folder, `${name}-${who}.jpg`), type: 'jpeg', quality: 85 }))) }
+  const both = (act: (page: Page) => Promise<unknown>): Promise<unknown> => Promise.all(pages.map(([, page]) => act(page)))
+  const act = async (): Promise<void> => {
+    for (const [slot, [name, item, , ms]] of guns.entries()) {
+      await eyes(1.2)
+      await both((page) => select(page, slot))
+      await a.waitForTimeout(1300)
+      await photo(`${name}-1-quieta`)
+      void both((page) => page.evaluate(() => (window as unknown as { __amon: { test: { press: (b: number, ms: number) => Promise<void> } } }).__amon.test.press(128, 900)))
+      await a.waitForTimeout(650)
+      await photo(`${name}-2-apuntando`)
+      await a.waitForTimeout(500)
+      await both(reload)
+      for (const part of [0.35, 0.65]) { await a.waitForTimeout(ms * 0.3); await photo(`${name}-3-recarga-${part * 100}`) }
+      await a.waitForTimeout(ms * 0.45)
+      // Ana la tira: Beto tiene que ver el arma y no una bolsa.
+      await a.evaluate((k) => { (window as unknown as { __amon: { test: { drop: (slot: number, count: number) => void } } }).__amon.test.drop(k, 1) }, slot)
+      await a.waitForTimeout(250)
+      await eyes(0.25)
+      await a.waitForTimeout(900)
+      await photo(`${name}-4-piso`)
+      const lying = (await stateOf(b) as unknown as { bags: { arm: number }[] }).bags.map(({ arm }) => arm)
+      check(`${name}: en el piso se ve el arma`, lying.includes(item), lying)
+      // La junta: la que sigue cae sola.
+      await a.keyboard.press('e')
+      await a.waitForTimeout(700)
+    }
+  }
+  const suffix = process.argv.includes('--resto') ? '-resto' : ''
+  await film(a, `armas-ana${suffix}`, () => film(b, `armas-beto${suffix}`, act))
+}
+
 /** Los números de `amon.game.swing_of`. */
 const CONTACT: readonly (readonly [string, number])[] = [['piedra', 240], ['hacha', 290], ['pico', 370], ['machete', 180], ['lanza', 280], ['antorcha', 250]]
 async function measure(target: Prop): Promise<void> {
@@ -349,6 +402,7 @@ await scenario(`otros ${mode}`, [server], async () => {
   else if (mode === 'pelea') await fight(target)
   else if (mode === 'recargas') await reloads(target)
   else if (mode === 'caer') await dying(target)
+  else if (mode === 'armas') await facing(target)
   else if (mode === 'medir') await measure(target)
   else throw new Error(`no hay «${mode}»`)
 })

@@ -216,10 +216,14 @@ Todo por código sobre el esqueleto, encima del ciclo que esté andando: golpes 
 ```sh
 bun blood/entities/demo/correr.ts /tmp/amon-filas --filas hacha,lata,morir,cargar-fusil       # doce personas congeladas, una por momento; --persona, --ropa=1, --posturas=2
 bun blood/entities/demo/correr.ts /tmp/amon-filas --multitud                     # cuánto cuesta animar veinte por cuadro
-AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/otros.ts /tmp/amon-otros golpes  # también usar, tocar, pelea, recargas, caer y medir; --propio, --ropa, --agachada
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/otros.ts /tmp/amon-otros golpes  # también usar, tocar, pelea, recargas, caer, armas y medir; --propio, --ropa, --agachada
 ```
 
 Lo segundo, dos Chrome con 100 ms de ida y vuelta: graba lo que ve el que mira, y `medir` compara cuándo cae el brazo con cuándo suena el golpe.
+
+## Las armas de afuera
+
+Un arma es la misma en la mano propia, en la de otro, en la de un guardia, en el piso y en su ícono: todo sale de `assets/models/firstperson/<arma>.glb`. Si ese archivo cambia, `bun tools/assets/src/build.ts world armicons` rehace lo demás en segundos (`tools/assets/src/worldarms.ts`): tres niveles sin brazos ni huesos, las piezas sueltas, dónde van las manos y las recargas. Los `models/weapons/<arma>.glb` de estas armas son las viejas: los conserva el cliente TypeScript y Blood no los pide. El agarre de afuera no se ajusta a mano: es el de las palmas de la animación. `otros.ts <carpeta> armas` (y `--resto`) graba a dos jugadores frente a frente con cada una.
 
 ## Lo que va en la mano
 

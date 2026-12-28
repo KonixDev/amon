@@ -110,7 +110,6 @@ const RECIPES: Readonly<Record<string, Recipe>> = {
   timed_switch: { scans: [], looks: ['gunmetal', 'worn', 'yellow'] },
   exit_button: { scans: [], looks: ['gunmetal', 'worn'] },
   beacon: { scans: [], looks: ['gunmetal', 'worn'] },
-  assault_rifle: { scans: [], looks: ['burnt', 'gunmetal', 'stock', 'worn'] },
   iodine: { scans: [], looks: [] },
   // Curarse.
   syringe: { scans: ['syringe'], looks: [] },

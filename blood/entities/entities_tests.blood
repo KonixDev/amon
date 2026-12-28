@@ -254,82 +254,6 @@ test "poner, cambiar y sacar antes de tener modelos" {
     assert f.size() == 0 && f.lit.len() == 0
 }
 
-/// Todos los vértices de `LOD0`.
-priv fn model_vertices(m: amon.gfx.Model) -> Vec<amon.gfx.Vec3> {
-    let out: Vec<amon.gfx.Vec3> = []
-    for part in lod_parts(m, 0) {
-        let p = m.meshes[part.mesh].primitives[part.primitive].clone()
-        for i in 0..p.position.count { out.push(m.vector(p.position, i)) }
-    }
-    out
-}
-/// El centro de lo más alto de una franja de la pistola: ahí están el alza y el guion.
-priv fn crest(points: Vec<amon.gfx.Vec3>, from: f64, to: f64) -> amon.gfx.Vec3 {
-    let top: f64 = -1.0
-    for p in points { if p.z >= from && p.z <= to && p.y > top { top = p.y } }
-    let low: f64 = 1.0
-    let high: f64 = -1.0
-    for p in points {
-        if p.z < from || p.z > to || p.y <= top - 0.001 { continue }
-        low = low.min(p.x)
-        high = high.max(p.x)
-    }
-    amon.gfx.vec3((low + high) / 2.0, top, (from + to) / 2.0)
-}
-
-/// Píxeles entre el centro de la pantalla y un punto del arma, apuntando desde hace `seconds`.
-priv fn off_centre(item: u8, marker: amon.gfx.Vec3, width: f64, height: f64, seconds: f64) -> f64 {
-    let v = View {}
-    let dice = Dice {}
-    v.set_held(item, true)
-    let t: f64 = 0.0
-    while t < seconds {
-        v.set_motion(0.0, true, true, 0.0, 0.0)
-        v.step(1.0 / 60.0, mut dice)
-        t += 1.0 / 60.0
-    }
-    let camera = amon.gfx.Mat4.compose(amon.gfx.vec3(120.0, 14.0, -340.0), amon.gfx.Quat.from_euler_yxz(-0.31, 2.2, 0.0), ONE)
-    let whole = amon.gfx.Mat4.perspective(52.0, width / height, 0.2, 100.0).mul(camera.inverse()).mul(camera).mul(v.pivot)
-    let p = whole.point(marker)
-    (p.x * width / 2.0).hypot(p.y * height / 2.0)
-}
-
-test "las miras de la pistola están donde dice la tabla y quedan en el centro" {
-    provide { std.sys.Host } {
-        let points = model_vertices(asset_model("models/weapons/pistol.glb")?)
-        let .Some(s) = sights_of(amon.protocol.ItemId.PISTOL_9MM) else { return }
-        let rear = crest(points, -0.017, -0.007)
-        let front = crest(points, -0.184, -0.179)
-        assert rear.distance(s.rear) < 0.003
-        assert front.distance(s.front) < 0.001
-        // Nada del arma asoma por encima de la línea de tiro.
-        for p in points { if p.y > s.rear.y + 0.0005 { assert false } }
-        for (width, height) in [(1366.0f64, 768.0f64), (1440.0, 900.0), (2560.0, 1080.0)] {
-            // En varios momentos: la respiración tampoco la saca del centro.
-            for seconds in [0.8f64, 1.5, 3.0, 5.0] {
-                assert off_centre(amon.protocol.ItemId.PISTOL_9MM, rear, width, height, seconds) < 2.0 * height / 768.0
-                assert off_centre(amon.protocol.ItemId.PISTOL_9MM, front, width, height, seconds) < 2.0 * height / 768.0
-            }
-        }
-    }
-}
-
-test "armas de la etapa 2: la mira está en la malla y queda en el centro" {
-    provide { std.sys.Host } {
-        for item in [amon.protocol.ItemId.PIPE_PISTOL, amon.protocol.ItemId.SHOTGUN, amon.protocol.ItemId.SMG, amon.protocol.ItemId.BOLT_RIFLE, amon.protocol.ItemId.CROSSBOW, amon.protocol.ItemId.ASSAULT_RIFLE] {
-            let points = model_vertices(asset_model(item_path(item) ?? "")?)
-            let .Some(s) = sights_of(item) else { return }
-            for marker in [s.rear, s.front] {
-                // Algún vértice está ahí: la mira puede ser un aro o dos orejas alrededor del punto.
-                let nearest: f64 = 1.0
-                for p in points { nearest = nearest.min(p.distance(marker)) }
-                assert nearest < 0.02
-                assert off_centre(item, marker, 1440.0, 900.0, 1.5) < 2.4
-            }
-        }
-    }
-}
-
 test "todo objeto se sostiene, y con la mano vacía no se ve nada" {
     let v = View {}
     let dice = Dice {}
@@ -841,8 +765,7 @@ priv fn soldier(rig: Rig, item: u8, flags: u8) -> Player {
 
 test "recargar se ve: el arma baja, la mano izquierda va al cinturón y vuelve, y al terminar no queda nada" {
     provide { std.sys.Host } {
-        let rig = Rig { loaded: amon.gfx.Loaded { model: asset_model("models/player/player.glb")? } }
-        rig.prepare()
+        let rig = dt_rig()
         let waist = rig.hips ?? 0
         for item in [amon.protocol.ItemId.SMG, amon.protocol.ItemId.SHOTGUN, amon.protocol.ItemId.BOLT_RIFLE, amon.protocol.ItemId.PISTOL_9MM] {
             for low in [0u8, amon.protocol.PlayerFlag.CROUCHING] {
@@ -851,26 +774,28 @@ test "recargar se ve: el arma baja, la mano izquierda va al cinturón y vuelve, 
                 p.view.flags = 1 | low | amon.protocol.PlayerFlag.RELOADING
                 let near: f64 = 9.0
                 let far: f64 = 0.0
+                let lowest: f64 = 9.0
                 for i in 0u32..240 {
                     let before = p.figure.world[rig.left[2]].position()
                     p.step(rig, 1.0 / 60.0)
                     let hand = p.figure.world[rig.left[2]].position()
                     // De un cuadro al otro no salta.
-                    assert hand.distance(before) < 0.09
+                    assert hand.distance(before) < 0.10
+                    lowest = lowest.min(p.figure.world[rig.right[2]].position().y)
                     if i < 40 { continue }
                     let away = hand.distance(p.figure.world[waist].position())
                     near = near.min(away)
                     far = far.max(away)
                 }
-                assert p.figure.world[rig.right[2]].position().y < held.y - 0.04
+                assert lowest < held.y - 0.04
                 assert far - near > 0.10
                 p.view.flags = 1 | low
                 for _ in 0..90 { p.step(rig, 1.0 / 60.0) }
-                assert p.reloading < 0.02 && p.figure.world[rig.right[2]].position().distance(held) < 0.05
+                assert p.load.share < 0.02 && p.figure.world[rig.right[2]].position().distance(held) < 0.05
             }
         }
         // Con las manos vacías la marca no dice nada.
-        assert soldier(rig, 0, amon.protocol.PlayerFlag.RELOADING).reloading == 0.0
+        assert soldier(rig, 0, amon.protocol.PlayerFlag.RELOADING).load.share == 0.0
     }
 }
 

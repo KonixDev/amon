@@ -46,6 +46,10 @@ pub struct Rig {
     face: amon.gfx.Quat = amon.gfx.Quat {}
     /// De la mano a la palma.
     pub grip: amon.gfx.Mat4 = amon.gfx.Mat4 { m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
+    /// Las armas que ya llegaron (`world_arms.blood`).
+    pub arms: Vec<WorldArm> = []
+    /// 0 = baja, 1 = media, 2 = alta: de qué distancia cada nivel.
+    quality: u8 = 1
     /// Sin archivo, un muñeco simple.
     dummy: Vec<ModelPart> = []
 }
@@ -175,9 +179,6 @@ pub struct Player {
     /// Cuánto giran las piernas hacia donde va, en radianes.
     side: f64 = 0.0
     airborne: f64 = 0.0
-    /// Cambiando el cargador sin que se sepa desde cuándo (un guardia, el que aparece a mitad): cuánto se nota, de 0 a 1, y por qué vuelta va.
-    pub reloading: f64 = 0.0
-    work: f64 = 0.0
     /// Cómo queda el cuerpo si muere acá: lo pone `Entities.set_slope`.
     pub lying: amon.gfx.Quat = amon.gfx.Quat {}
     /// Muerto: cuánto gira para caer hacia donde hay lugar, cuánto se corre y desde cuándo.
@@ -271,14 +272,10 @@ pub fn Player.step(mut p: Player, rig: Rig, dt: f64) {
 /// Los brazos según lo que está haciendo, sobre la animación ya resuelta.
 priv fn Player.gesture(mut p: Player, rig: Rig, dt: f64, armed: bool, dead: bool) {
     let item = p.view.item
-    let soft = 1.0 - (-dt / 0.12).exp()
     let flagged = p.has(amon.protocol.PlayerFlag.RELOADING)
+    if armed && !dead && flagged && !p.load.told && p.load.quiet == 0.0 { p.load.guess(item) }
     p.load.step(item, flagged, dt)
-    let reload = armed && !dead && flagged && !p.load.told
     p.deed.step(item, dt)
-    p.reloading += (if reload { 1.0 } else { 0.0 } - p.reloading) * soft
-    // La vuelta empieza con la mano en el arma.
-    if p.reloading < 0.02 { p.work = 0.0 } else { p.work += dt / MAGAZINE_TIME }
     if dead {
         p.deed = Deed {}
         p.load = Reloading {}
@@ -289,8 +286,10 @@ priv fn Player.gesture(mut p: Player, rig: Rig, dt: f64, armed: bool, dead: bool
         // Lo que inclina el torso: correr, agacharse y andar de costado.
         let bent = (p.figure.actions[2].weight + p.figure.actions[3].weight + p.figure.actions[4].weight + p.side.abs() * 2.0).min(1.0)
         steady(mut p.figure, rig, p.view.pitch * 0.7 + p.kick * 0.12, raised(p.figure) * bent)
-        if support_of(item) is .Some(g) && g.long { reach(mut p.figure, rig, g.at) }
-        if p.reloading > 0.02 { change_magazine(mut p.figure, rig, item, p.work, p.reloading * raised(p.figure)) }
+        if rig.arm_of(item) is .Some(k) {
+            // Las cortas ya van con las dos manos en la pose: de lejos alcanza.
+            if rig.arms[k].long() || p.away < DEEDS_REACH { reach(mut p.figure, rig, k, if p.deed.kind == .Hand { p.deed.share } else { 0.0 }) }
+        }
     }
     p.feat.pose(mut p.figure, rig, p.view.yaw)
     // De lejos no se nota y cuesta igual.
@@ -371,7 +370,7 @@ priv fn twist(mut f: amon.gfx.Figure, rig: Rig, node: u64, angle: f64) {
     f.local[node].rotation = amon.gfx.Quat.from_axis_angle(axis, angle).mul(f.local[node].rotation).normalize()
 }
 
-/// `held` = lo que lleva en la mano, con el detalle de lejos; `shape`, el cuerpo que se le ve. Devuelve dónde quedó la empuñadura.
+/// `held` = lo que lleva en la mano, si no es un arma de `Rig.arms`; `shape`, el cuerpo que se le ve. Devuelve dónde quedó la empuñadura.
 /// `arrow` = la flecha, para el arco.
 pub fn Player.draw(p: Player, mut r: amon.gfx.Renderer, rig: Rig, wardrobe: Wardrobe, held: Vec<ModelPart>, arrow: Vec<ModelPart>, bodies: Vec<Body>, shape: Shape) -> amon.gfx.Mat4 needs { amon.web.Gl } {
     let v = p.view
@@ -404,7 +403,14 @@ pub fn Player.draw(p: Player, mut r: amon.gfx.Renderer, rig: Rig, wardrobe: Ward
     }
     if p.dead { return grip }
     if p.load.arrow is .Some(at) { for part in arrow { r.push(amon.gfx.Draw { mesh: part.mesh, material: part.material, matrix: place.mul(at).mul(part.place), cast: amon.gfx.CAST_ALL }) } }
-    let apart = p.load.shows(v.item)
+    if rig.arm_of(v.item) is .Some(k) {
+        if p.load.shows(v.item) && p.away < APART_REACH {
+            for part in rig.arms[k].loose { if p.load.seen[part.moves] { r.push(amon.gfx.Draw { mesh: part.mesh, material: part.material, matrix: place.mul(p.load.parts[part.moves]), cast: amon.gfx.CAST_ALL }) } }
+        } else {
+            for part in rig.arms[k].levels[arm_level(rig.quality, p.away)] { r.push(amon.gfx.Draw { mesh: part.mesh, material: part.material, matrix: grip, cast: amon.gfx.CAST_ALL }) }
+        }
+        return grip
+    }
     if p.deed.opens(v.item) {
         let (parts, roll) = p.deed.kit()
         for part in held {
@@ -413,9 +419,6 @@ pub fn Player.draw(p: Player, mut r: amon.gfx.Renderer, rig: Rig, wardrobe: Ward
         }
         return grip
     }
-    for part in held {
-        if apart && !p.load.seen[part.moves] { continue }
-        r.push(amon.gfx.Draw { mesh: part.mesh, material: part.material, matrix: (if apart { place.mul(p.load.parts[part.moves]) } else { grip }).mul(part.place), cast: amon.gfx.CAST_ALL })
-    }
+    for part in held { r.push(amon.gfx.Draw { mesh: part.mesh, material: part.material, matrix: grip.mul(part.place), cast: amon.gfx.CAST_ALL }) }
     grip
 }

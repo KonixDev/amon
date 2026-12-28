@@ -1,0 +1,95 @@
+/// Las armas vistas de afuera: que el archivo traiga todo, que sean la misma que la de la mano propia y que las manos lleguen.
+namespace amon.entities
+
+priv fn wt_arm(item: u8) -> Option<WorldArm> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = world_path(item) else { return .None }
+    let model = try { asset_model(path)? } catch { _ => return .None }
+    WorldArm.make(item, move model)
+}
+priv fn wt_triangles(m: amon.gfx.Model, name: str) -> u64 {
+    let n: u64 = 0
+    if m.node(name) is .Some(node) { for p in m.parts(node) { n += m.geometry(m.meshes[p.mesh].primitives[p.primitive]).index.len() / 3 } }
+    n
+}
+
+test "cada arma trae sus tres niveles, cada uno más liviano, y sus piezas sueltas" {
+    provide { std.sys.Host } {
+        for item in RT_GUNS {
+            let .Some(w) = wt_arm(item) else { assert false }
+            let near = wt_triangles(w.model, "LOD0")
+            let middle = wt_triangles(w.model, "LOD1")
+            let far = wt_triangles(w.model, "LOD2")
+            assert near > 3000 && near <= 5300 && middle > 900 && middle <= 1800 && far > 150 && far <= 440
+            assert w.pieces.len() >= 2 && w.pieces.len() <= WORLD_PIECES
+            assert body_parts(w.model, 0).len() == 1 && body_parts(w.model, 2).len() == 1
+        }
+        // Lo que no es un arma de fuego ni la ballesta sigue con su modelo de siempre.
+        assert world_path(amon.protocol.ItemId.BOW).is_none() && world_path(amon.protocol.ItemId.ROCK).is_none() && world_path(0).is_none()
+    }
+}
+
+test "la empuñadura está en la mano derecha, el caño adelante, y la izquierda va al guardamanos solo en las largas" {
+    provide { std.sys.Host } {
+        for item in RT_GUNS {
+            let .Some(w) = wt_arm(item) else { assert false }
+            // El origen cae adentro del arma, o pegado a ella, y hay bastante más arma adelante que a los costados.
+            assert off_box(w.box, amon.gfx.Vec3 {}) < 0.02
+            assert w.box.min.z < -0.12 && w.box.max.y > 0.03
+            let short = item == amon.protocol.ItemId.PISTOL_9MM || item == amon.protocol.ItemId.PIPE_PISTOL
+            assert w.long() != short
+            assert off_box(w.box, w.left) < 0.06
+        }
+    }
+}
+
+test "tirada en el piso queda acostada: ni enterrada ni en el aire, y con el medio donde estaba la bolsa" {
+    provide { std.sys.Host } {
+        for item in RT_GUNS {
+            let .Some(w) = wt_arm(item) else { assert false }
+            let at = w.lying()
+            let low: f64 = 9.0
+            let high: f64 = -9.0
+            for x in [w.box.min.x, w.box.max.x] { for y in [w.box.min.y, w.box.max.y] { for z in [w.box.min.z, w.box.max.z] {
+                let p = at.point(amon.gfx.vec3(x, y, z))
+                low = low.min(p.y)
+                high = high.max(p.y)
+            } } }
+            assert low > 0.0 && low < 0.01
+            // Apoya por el lado ancho.
+            assert high < 0.25 && high < (w.box.max.y - w.box.min.y).max(w.box.max.x - w.box.min.x)
+            let c = at.point(w.box.center())
+            assert c.x.abs() < 0.001 && c.z.abs() < 0.001
+        }
+    }
+}
+
+test "la izquierda del cuerpo queda como la de la primera persona: la palma en su lugar, con su giro y los dedos cerrados sobre el arma" {
+    provide { std.sys.Host } {
+        let rig = dt_rig()
+        for item in RT_GUNS {
+            let .Some(k) = rig.arm_of(item) else { assert false }
+            assert rig.arms[k].fingers.len() == 15
+            // Los dedos se cierran: la última falange del medio no sigue derecho la de la palma.
+            assert rig.arms[k].ways[5].z < 0.9
+            let p = dt_person(rig, item, amon.protocol.PlayerFlag.AIMING)
+            let hand = p.figure.world[rig.left[2]]
+            let gun = p.figure.world[rig.right[2]].mul(rig.grip)
+            // Si el brazo no llega, se corre para atrás por el guardamano; para los costados, nada.
+            let off = gun.inverse().point(hand.point(rig.arms[k].palm)).sub(rig.arms[k].left)
+            let gap = off.x.hypot(off.y)
+            let turn = hand.decompose().rotation.mul(rig.arms[k].back.invert())
+            let goal = gun.decompose().rotation.mul(rig.arms[k].turn)
+            let out = amon.gfx.vec3(0.0, 1.0, 0.0).rotate(turn).dot(amon.gfx.vec3(0.0, 1.0, 0.0).rotate(goal))
+            if !(gap < 0.03 && off.z > -0.01 && off.z < 0.12 && out > 0.97) { std.sys.Stdio.eprintln("arma $item: palma a $gap al costado y ${off.z} atrás, giro $out") }
+            assert gap < 0.03 && off.z > -0.01 && off.z < 0.12 && out > 0.97
+        }
+    }
+}
+
+test "correrse por el arma: lo justo para llegar, nada si ya llega, y lo más cerca posible si no alcanza" {
+    let back = amon.gfx.vec3(0.0, 0.0, 1.0)
+    let far = amon.gfx.vec3(0.0, 0.0, -0.7)
+    assert (slide_to(far, back, amon.gfx.Vec3 {}, 0.6) - 0.1).abs() < 1e-9 && slide_to(far, back, amon.gfx.Vec3 {}, 0.8) == 0.0
+    assert (slide_to(amon.gfx.vec3(0.9, 0.0, -0.3), back, amon.gfx.Vec3 {}, 0.6) - 0.3).abs() < 1e-9
+    assert slide_to(amon.gfx.vec3(0.9, 0.0, 0.3), back, amon.gfx.Vec3 {}, 0.6) == 0.0
+}

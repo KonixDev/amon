@@ -16,11 +16,12 @@ function matcher(pattern: string): RegExp {
 const CC_BY = 'CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)'
 
 /**
- * CC0 en todos lados. Las letras pueden ser OFL, y los fondos de la interfaz, imágenes propias. Los modelos y sus íconos también
- * pueden ser CC BY 4.0 si el origen enlaza al original: esos autores van además en los créditos del juego (`tools/assets/test`).
+ * CC0 en todos lados. Las letras pueden ser OFL, y los fondos de la interfaz, imágenes propias. Los modelos y lo que se
+ * dibuja de ellos (íconos y grabados) también pueden ser CC BY 4.0 si el origen enlaza al original: esos autores van además en los
+ * créditos del juego (`tools/assets/test`).
  */
 function isAllowed(pattern: string, license: string, origin: string): boolean {
-  if (license === CC_BY) return /^(models|icons)\//.test(pattern) && /https:\/\/\S+/.test(origin)
+  if (license === CC_BY) return /^(models|icons|ui\/engravings)\//.test(pattern) && /https:\/\/\S+/.test(origin)
   return /^CC0( 1\.0)?$/.test(license) || (pattern.startsWith('fonts/') && license === 'SIL OFL 1.1') || (pattern.startsWith('ui/') && license === 'Propia del proyecto')
 }
 
@@ -83,9 +84,11 @@ describe('reglas de la tabla', () => {
     expect(creditProblems(['a.glb'], table(row('a.glb', 'Propia del proyecto')))).toContain('licencia no admitida: a.glb')
   })
 
-  test('CC BY 4.0 solo en modelos e íconos, con el enlace a la licencia y al original', () => {
+  test('CC BY 4.0 solo en modelos, íconos y grabados, con el enlace a la licencia y al original', () => {
     const license = 'CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)'
     expect(creditProblems(['models/arma.glb'], table(row('models/arma.glb', license)))).toEqual([])
+    expect(creditProblems(['ui/engravings/arma.webp'], table(row('ui/engravings/arma.webp', license)))).toEqual([])
+    expect(creditProblems(['ui/fondo.webp'], table(row('ui/fondo.webp', license)))).toContain('licencia no admitida: ui/fondo.webp')
     expect(creditProblems(['terrain/a.webp'], table(row('terrain/a.webp', license)))).toContain('licencia no admitida: terrain/a.webp')
     for (const bad of [row('models/arma.glb', 'CC BY 4.0'), row('models/arma.glb', license.replace('/by/', '/by-nc/')), `| \`models/arma.glb\` | Sketchfab | Alguien | ${license} | Reducida |`]) {
       expect(creditProblems(['models/arma.glb'], table(bad))).toContain('licencia no admitida: models/arma.glb')

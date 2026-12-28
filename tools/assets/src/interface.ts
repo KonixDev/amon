@@ -13,6 +13,7 @@ import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import sharp from 'sharp'
 import type { Sharp } from 'sharp'
+import { ARM_ICONS } from './icons.ts'
 import { ASSETS_DIR, ensureDir } from './paths.ts'
 
 const ENGRAVING_SIZE = 320
@@ -46,6 +47,8 @@ async function engravings(from: string): Promise<void> {
   const names = readdirSync(join(ASSETS_DIR, 'icons')).filter((file) => file.endsWith('.webp')).map((file) => file.slice(0, -5)).sort()
   const out = ensureDir(join(ASSETS_DIR, 'ui/engravings'))
   await Promise.all(names.map(async (name, i) => {
+    // Los de las armas salen de su modelo (`build.ts armicons`).
+    if ((ARM_ICONS as readonly string[]).includes(name)) return
     const sheet = join(from, `plancha-${Math.floor(i / 24) + 1}.jpg`)
     const { width = 0, height = 0 } = await sharp(sheet).metadata()
     const [cell, row] = [width / 6, height / 4]

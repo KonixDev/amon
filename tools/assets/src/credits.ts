@@ -1,7 +1,7 @@
 import { CLOTHES, GARMENTS } from './clothes.ts'
 import { CC_BY, ORIGINS } from './firstperson/origins.ts'
 import { type ArmsName, FIRST_PERSON, FIRST_PERSON_ARMS, type FirstPerson, originsOf } from './firstperson/weapons.ts'
-import { BLOOD_ICONS, RENDERED_ICONS, iconModel, SHEET_A_NAMES, SHEET_B_NAMES } from './icons.ts'
+import { ARM_ICONS, BLOOD_ICONS, RENDERED_ICONS, iconModel, SHEET_A_NAMES, SHEET_B_NAMES } from './icons.ts'
 import { CURES, itemSources } from './items.ts'
 import { SHARED } from './sketchfab.ts'
 import { GUARD_RANKS } from './guards.ts'
@@ -12,6 +12,7 @@ import { RAIL_STATION_MODEL, RAIL_STATION_SOURCES } from './rail-station.ts'
 import { TERRAIN } from './terrain.ts'
 import { CLIFFS } from './cliffs.ts'
 import { WILD } from './wild.ts'
+import { WORLD_ARMS, WORLD_DIR } from './worldarms-list.ts'
 
 export interface Credit {
   /** Ruta dentro de assets/, con comodín `*`. */
@@ -218,6 +219,9 @@ const ANIMATED_CHANGES: Readonly<Partial<Record<FirstPerson | ArmsName, string>>
   smg: `Modelo agrandado al doble y partido en cargador, cerrojo, gatillo y arma, sin la chapa de la culata y con alza y guion agregados; óxido, soldadura y alambre pintados encima; manos y movimientos de «fps AK animated», con los dedos cerrados sobre este modelo; la mano derecha, de «sawnoff animated»; ${SEATED}`,
 }
 
+/** Lo que sale de esas armas: las de afuera, sus íconos y sus grabados. Son obras derivadas: llevan el mismo autor y la misma licencia. */
+const derived = (name: string, pattern: string, changes: string): Credit => ({ ...animated(name as FirstPerson, ''), pattern, changes })
+
 const REDUCED = 'Reducido a tres niveles, detalle horneado en el mapa de normales, color a paleta fría, WebP y Meshopt'
 const CODED = 'Geometría hecha por código en este repo (tools/assets/blender); texturas del origen reducidas y recoloreadas'
 const RECOLORED = 'Reducida, recoloreada, oclusión/rugosidad/metal en un mapa, WebP'
@@ -234,7 +238,7 @@ function garmentOrigin(name: (typeof GARMENTS)[number]): Omit<Credit, 'pattern' 
 const DRAWN = 'Dibujado con el modelo del juego en tools/assets/src/icons-page.ts, 128 px, WebP'
 
 /** Los íconos que se dibujan con un modelo propio llevan los créditos de ese modelo. */
-const OLD_ICONS: readonly string[] = ['rock', 'building_plan', 'metal_ore', 'sulfur', 'cloth', 'pistol']
+const OLD_ICONS: readonly string[] = ['rock', 'building_plan', 'metal_ore', 'sulfur', 'cloth']
 
 const OFL = 'SIL OFL 1.1'
 const FLOW = 'Imagen propia hecha con Google Flow'
@@ -250,7 +254,7 @@ export const CREDITS: readonly Credit[] = [
   { pattern: 'ui/carga.webp', origin: FLOW, author: 'AMON', license: 'Propia del proyecto', changes: 'Estación de tren, con Nano Banana 3; reducida a 2560 px, WebP' },
   { pattern: 'ui/body.webp', origin: FLOW, author: 'AMON', license: 'Propia del proyecto', changes: 'Cuerpo del inventario, con Nano Banana 3; la luz pasada a transparencia (tools/assets/src/interface.ts)' },
   ...['fuel_can', 'parcel', 'signal'].map((name) => ({ pattern: `ui/engravings/${name}.webp`, origin: OWN, author: 'AMON', license: CC0, changes: `Del ícono \`icons/${name}.webp\`, rayado por código (tools/assets/src/interface.ts)` })),
-  { pattern: 'ui/engravings/*.webp', origin: FLOW, author: 'AMON', license: 'Propia del proyecto', changes: 'Los íconos de los objetos redibujados como grabado con Nano Banana 3; recortados y con la luz pasada a transparencia (tools/assets/src/interface.ts)' },
+  { pattern: 'ui/engravings/*.webp', origin: FLOW, author: 'AMON', license: 'Propia del proyecto', changes: 'Los íconos de los objetos redibujados como grabado con Nano Banana 3, menos los de las armas de fuego y la ballesta, que tienen su fila; recortados y con la luz pasada a transparencia (tools/assets/src/interface.ts)' },
   scanned('ui/worn.webp', ['rusty_metal_04'], 'Máscara de desgaste de la marca, sacada de sus manchas (tools/assets/src/interface.ts)'),
   { pattern: 'ui/symbols.webp', origin: FLOW, author: 'AMON', license: 'Propia del proyecto', changes: 'Símbolos de la interfaz, con Nano Banana 3, en una sola tira; «todo» y la tilde, dibujados por código (tools/assets/src/interface.ts)' },
   ...Object.entries(TERRAIN).map(([name, material]) =>
@@ -351,6 +355,11 @@ export const CREDITS: readonly Credit[] = [
     changes: '50 frases propias sintetizadas, con pronunciación rioplatense, filtradas como radio o tela, con chasquido de radio; MP3 mono (tools/assets/voices/guards.py)',
   },
   ...([...Object.keys(FIRST_PERSON_ARMS), ...Object.keys(FIRST_PERSON)] as Array<FirstPerson | ArmsName>).map((name) => animated(name, ANIMATED_CHANGES[name] ?? `Arma ${REHUNG}`)),
+  ...Object.keys(WORLD_ARMS).map((name) => derived(name, `${WORLD_DIR}/${name}.glb`, 'El arma de la primera persona sin brazos ni huesos, en tres niveles y en piezas, con el lugar de las manos y sus recargas; WebP y Meshopt (tools/assets/src/worldarms.ts)')),
+  ...ARM_ICONS.flatMap((name) => [
+    derived(iconModel(name), `icons/${name}.webp`, 'Dibujado con el modelo del juego ya adaptado (tools/assets/src/icons-page.ts), fondo transparente, 128 px, WebP'),
+    derived(iconModel(name), `ui/engravings/${name}.webp`, 'El dibujo del ícono pasado a grabado por código (tools/assets/src/engrave.ts), 320 px, WebP'),
+  ]),
   ...SHEET_A_NAMES.map((name): Credit => ({
     pattern: `icons/${name}.webp`,
     origin: 'Lámina generada con IA para este proyecto, Nano Banana 3 (tools/assets/icons/sheet.webp)',
@@ -370,11 +379,10 @@ export const CREDITS: readonly Credit[] = [
   scanned('icons/metal_ore.webp', ['namaqualand_boulder_03'], DRAWN),
   scanned('icons/sulfur.webp', ['namaqualand_boulder_02'], DRAWN),
   scanned('icons/cloth.webp', ['hessian_230'], `${DRAWN}. Tela doblada hecha por código con la textura de la bolsa`),
-  scanned('icons/pistol.webp', ['service_pistol'], DRAWN),
   ...GARMENTS.map((name): Credit => ({ ...garmentOrigin(name), pattern: `models/weapons/${name}.glb`, changes: 'La prenda de `models/player/clothes.glb` en miniatura, para llevarla en la mano; WebP y Meshopt' })),
   ...GARMENTS.map((name): Credit => ({ ...garmentOrigin(name), pattern: `icons/${name}.webp`, changes: DRAWN })),
   { pattern: 'icons/berries.webp', origin: OWN, author: 'AMON', license: CC0, changes: DRAWN },
-  ...RENDERED_ICONS.filter((name) => !OLD_ICONS.includes(name) && name !== 'berries' && !(GARMENTS as readonly string[]).includes(name)).map((name) => scanned(`icons/${name}.webp`, itemSources(iconModel(name)), DRAWN)),
+  ...RENDERED_ICONS.filter((name) => !OLD_ICONS.includes(name) && !(ARM_ICONS as readonly string[]).includes(name) && name !== 'berries' && !(GARMENTS as readonly string[]).includes(name)).map((name) => scanned(`icons/${name}.webp`, itemSources(iconModel(name)), DRAWN)),
   ...BLOOD_ICONS.map((name): Credit => ({
     pattern: `icons/${name}.webp`, origin: OWN, author: 'AMON', license: CC0, changes: 'Modelado, pintado y dibujado por código en Blender (tools/assets/blender/animal_icons.py), 128 px, WebP',
   })),

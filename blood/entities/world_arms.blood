@@ -1,0 +1,290 @@
+/// Las armas vistas de afuera: en manos de otro o de un guardia y tiradas en el piso. Salen del mismo archivo que la primera persona
+/// (`tools/assets/src/worldarms.ts`), así que son la misma. Cada una trae tres niveles de una sola malla, sus piezas sueltas, dónde
+/// va la mano izquierda y los clips de recarga, con las piezas y las dos palmas. Todo, desde el medio de la palma derecha.
+namespace amon.entities
+
+/// Piezas sueltas de la que más trae (la ballesta), y un lugar más.
+pub const WORLD_PIECES: u64 = 8
+/// La izquierda más adelante que esto es que el arma va con las dos manos, al hombro.
+const SHOULDERED: f64 = -0.15
+/// La propia se dibuja sin sombras; las de afuera, con ellas, y un metal a la sombra no tiene qué reflejar: quedaban negras debajo de un
+/// árbol. Cuánto metal se les deja y cuánto se aclaran.
+const SHADED_METAL: f64 = 0.30
+const SHADED_COLOR: f64 = 1.20
+
+/// ¿Se la ve igual de adentro que de afuera? Las de fuego y la ballesta.
+pub fn is_world_arm(item: u8) -> bool { is_jointed(item) }
+/// El archivo de un arma; `None` = no es de éstas.
+pub fn world_path(item: u8) -> Option<str> {
+    let name: str = match item {
+        amon.protocol.ItemId.PISTOL_9MM => "pistol"
+        amon.protocol.ItemId.PIPE_PISTOL => "pipe_pistol"
+        amon.protocol.ItemId.SHOTGUN => "shotgun"
+        amon.protocol.ItemId.SMG => "smg"
+        amon.protocol.ItemId.BOLT_RIFLE => "bolt_rifle"
+        amon.protocol.ItemId.ASSAULT_RIFLE => "assault_rifle"
+        amon.protocol.ItemId.CROSSBOW => "crossbow"
+        _ => return .None
+    }
+    .Some("models/weapons/world/$name.glb")
+}
+
+const WAY_FINGERS: [str; 5] = ["index", "middle", "ring", "pinky", "thumb"]
+
+pub struct WorldArm {
+    pub item: u8
+    pub model: amon.gfx.Model
+    /// Los nodos `part_…`, dónde está cada uno en reposo y el medio y la caja de su malla, en sus ejes.
+    pub pieces: Vec<u64> = []
+    pub rest: Vec<amon.gfx.Mat4> = []
+    pub middle: Vec<amon.gfx.Vec3> = []
+    pub boxes: Vec<amon.gfx.Box3> = []
+    /// Lo que la mano saca y pone: cargador, cartuchos y virote. Lo demás no se separa del arma.
+    pub loads: Vec<bool> = []
+    /// Las palmas, izquierda y derecha.
+    pub hands: [u64; 2] = [0; 2]
+    /// Recargar con una bala adentro y vacía.
+    pub clips: [u64; 2] = [0; 2]
+    /// Dónde va la izquierda.
+    pub left: amon.gfx.Vec3 = amon.gfx.Vec3 {}
+    /// Cómo está girada la palma izquierda, y hacia dónde va cada falange (índice, medio, anular, meñique y pulgar) en sus ejes.
+    pub turn: amon.gfx.Quat = amon.gfx.Quat {}
+    pub ways: [amon.gfx.Vec3; 15] = [amon.gfx.Vec3 { x: 0.0, y: 0.0, z: 1.0 }; 15]
+    /// Lo mismo, calcado en el cuerpo de los demás (`Rig.add_arm`): los dedos cerrados sobre esta arma, de la mano a la palma y su giro.
+    fingers: Vec<(u64, amon.gfx.Quat)> = []
+    palm: amon.gfx.Vec3 = amon.gfx.Vec3 {}
+    back: amon.gfx.Quat = amon.gfx.Quat {}
+    /// El arma entera en reposo.
+    pub box: amon.gfx.Box3 = amon.gfx.Box3 {}
+    /// Lo que se dibuja: los tres niveles, y las piezas con su número en `moves`.
+    levels: [Vec<ModelPart>; 3] = [[], [], []]
+    loose: Vec<ModelPart> = []
+}
+
+/// `None` si al archivo le falta algo.
+pub fn WorldArm.make(item: u8, move model: amon.gfx.Model) -> Option<WorldArm> {
+    let .Some(whole) = model.node("LOD0") else { return .None }
+    let .Some(left) = model.node("hand_l") else { return .None }
+    let .Some(right) = model.node("hand_r") else { return .None }
+    let .Some(reload) = model.clip("reload") else { return .None }
+    let f = amon.gfx.Figure.new(model)
+    let box = amon.gfx.Box3 {}
+    for p in model.parts(whole) {
+        let b = model.bounds(model.meshes[p.mesh].primitives[p.primitive]).0
+        box = box.expand(b.min).expand(b.max)
+    }
+    let pieces: Vec<u64> = []
+    let rest: Vec<amon.gfx.Mat4> = []
+    let middle: Vec<amon.gfx.Vec3> = []
+    let boxes: Vec<amon.gfx.Box3> = []
+    let loads: Vec<bool> = []
+    for i in 0..model.nodes.len() {
+        if !model.nodes[i].name.starts_with("part_") { continue }
+        let .Some(mesh) = model.nodes[i].mesh else { continue }
+        pieces.push(i)
+        let name = model.nodes[i].name.clone()
+        loads.push(name == "part_mag" || name == "part_round" || name.starts_with("part_shell") || (name == "part_bolt" && item == amon.protocol.ItemId.CROSSBOW))
+        rest.push(f.world[i])
+        boxes.push(model.bounds(model.meshes[mesh].primitives[0]).0)
+        middle.push(boxes[boxes.len() - 1].center())
+    }
+    if pieces.len() == 0 || pieces.len() > WORLD_PIECES { return .None }
+    let ways: [amon.gfx.Vec3; 15] = [amon.gfx.Vec3 {}; 15]
+    for k in 0u64..5 { for j in 0u64..3 {
+        let .Some(way) = model.node("l_${WAY_FINGERS[k]}${j + 1}") else { return .None }
+        ways[k * 3 + j] = model.nodes[way].rest.position
+    } }
+    // La que se carga siempre igual trae uno solo.
+    let clips = [reload, model.clip("reload_empty") ?? reload]
+    .Some(WorldArm { item, pieces, rest, middle, boxes, loads, hands: [left, right], clips, left: f.world[left].position(), turn: f.world[left].decompose().rotation, ways, box, model })
+}
+
+/// Metros de la empuñadura a la boca.
+pub fn WorldArm.muzzle(w: WorldArm) -> f64 { -w.box.min.z }
+
+/// Va al hombro y con las dos manos.
+pub fn WorldArm.long(w: WorldArm) -> bool { w.left.z < SHOULDERED }
+
+/// Un cuerpo nuevo para mover sus piezas: `pose` dice en qué momento de la recarga.
+pub fn WorldArm.figure(w: WorldArm) -> amon.gfx.Figure {
+    let f = amon.gfx.Figure.new(w.model)
+    let _ = f.add(amon.gfx.Action { clip: w.clips[0], playing: true, speed: 0.0 })
+    f
+}
+pub fn WorldArm.pose(w: WorldArm, mut f: amon.gfx.Figure, empty: bool, done: f64) {
+    let clip = w.clips[if empty { 1 } else { 0 }]
+    f.actions[0].clip = clip
+    f.actions[0].time = w.model.clips[clip].duration * done
+    f.update(w.model, 0.0)
+    f.solve(w.model)
+}
+
+/// Metros de un punto a una caja; adentro, 0.
+pub fn off_box(b: amon.gfx.Box3, p: amon.gfx.Vec3) -> f64 {
+    let x = (b.min.x - p.x).max(p.x - b.max.x).max(0.0)
+    let y = (b.min.y - p.y).max(p.y - b.max.y).max(0.0)
+    let z = (b.min.z - p.z).max(p.z - b.max.z).max(0.0)
+    amon.gfx.vec3(x, y, z).length()
+}
+
+/// Apoyada en el piso, de lado, con el medio donde estaba la bolsa.
+pub fn WorldArm.lying(w: WorldArm) -> amon.gfx.Mat4 {
+    let c = w.box.center()
+    // La ballesta es más ancha que alta: apoya como se la lleva.
+    if w.box.max.x - w.box.min.x > w.box.max.y - w.box.min.y { return shift(-c.x, 0.004 - w.box.min.y, -c.z) }
+    // De costado, lo que era la derecha queda abajo.
+    let side = amon.gfx.Mat4.compose(amon.gfx.Vec3 {}, amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 0.0, 1.0), -std.f64.PI / 2.0), ONE)
+    shift(0.0, w.box.max.x + 0.004, 0.0).mul(side).mul(shift(0.0, -c.y, -c.z))
+}
+
+/// Los ejes de la palma izquierda del cuerpo, con el esqueleto resuelto: a lo ancho, el que sale de ella y a lo largo.
+priv fn palm_axes(f: amon.gfx.Figure, wrist: u64, index: u64, middle: u64, pinky: u64) -> amon.gfx.Quat {
+    let along = f.world[middle].position().sub(f.world[wrist].position()).normalize()
+    let wide = f.world[pinky].position().sub(f.world[index].position())
+    wide = wide.add_scaled(along, -wide.dot(along)).normalize()
+    let out = along.cross(wide)
+    amon.gfx.Mat4 { m: [wide.x, wide.y, wide.z, 0.0, out.x, out.y, out.z, 0.0, along.x, along.y, along.z, 0.0, 0.0, 0.0, 0.0, 1.0] }.decompose().rotation
+}
+
+/// Suma un arma, con la mano izquierda ya cerrada sobre ella: la misma que en primera persona, calcada una sola vez.
+pub fn Rig.add_arm(mut rig: Rig, move w: WorldArm) {
+    let bones: Vec<u64> = []
+    for finger in WAY_FINGERS { for j in 1u32..5 { if rig.loaded.model.node(if j == 4 { "${finger}_04_leaf_l" } else { "${finger}_0${j}_l" }) is .Some(n) { bones.push(n) } } }
+    if rig.left.len() == 3 && bones.len() == 20 {
+        let f = aim_pose(rig.loaded.model)
+        let hand = rig.left[2]
+        let axes = palm_axes(f, hand, bones[0], bones[4], bones[12])
+        w.back = f.world[hand].decompose().rotation.invert().mul(axes).invert()
+        for k in 0u64..5 { for j in 0u64..3 {
+            let at = bones[k * 4 + j]
+            let now = f.world[bones[k * 4 + j + 1]].position().sub(f.world[at].position())
+            turn_bone(mut f, rig, at, amon.gfx.Quat.from_unit_vectors(now.normalize(), w.ways[k * 3 + j].rotate(axes)))
+            w.fingers.push((at, f.local[at].rotation))
+        } }
+        // El medio de la palma, como lo mide `worldarms.ts`.
+        let flat = f.world[hand].position().lerp(f.world[bones[4]].position(), 0.7)
+        let tips = f.world[bones[6]].position().lerp(f.world[bones[10]].position(), 0.5)
+        w.palm = f.world[hand].inverse().point(flat.lerp(tips, 0.5))
+    }
+    rig.arms.push(w)
+}
+
+/// Lo más que la izquierda se corre para atrás por el arma cuando el brazo no llega a donde la puso el artista.
+const SLIDES: f64 = 0.11
+
+/// Cómo va la izquierda sobre el arma (`Rig.hold_left`), en los ejes del cuerpo.
+@derive(Copy)
+pub struct LeftHold {
+    /// El medio de la palma y su giro, y para atrás del arma.
+    pub palm: amon.gfx.Vec3
+    pub turn: amon.gfx.Quat
+    pub back: amon.gfx.Vec3
+    /// Hacia dónde dobla el codo.
+    pub side: amon.gfx.Vec3
+    /// Cuánto la sigue la muñeca y cuánto se cierran los dedos: 0 = como venga el brazo.
+    pub held: f64 = 1.0
+    pub closed: f64 = 1.0
+    /// Cómo quedó en el cuadro anterior: el giro de la mano respecto del antebrazo y cuánto estaba corrida por el arma. Después, lo más
+    /// que puede cambiar cada uno en éste: apenas el brazo deja de llegar, lo que hay que correrla salta de 0 a varios centímetros.
+    pub last: Option<(amon.gfx.Quat, f64)> = .None
+    pub most: f64 = 9.0
+    pub slide: f64 = 9.0
+}
+
+/// Ángulo entre dos giros.
+pub fn angle_between(a: amon.gfx.Quat, b: amon.gfx.Quat) -> f64 { 2.0 * (a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w).abs().min(1.0).acos() }
+
+/// Metros que hay que correr `at` hacia `way` para que quede a `far` de `from`; 0 si ya llega.
+pub fn slide_to(at: amon.gfx.Vec3, way: amon.gfx.Vec3, from: amon.gfx.Vec3, far: f64) -> f64 {
+    let off = at.sub(from)
+    let over = off.dot(off) - far * far
+    if over <= 0.0 { return 0.0 }
+    let half = off.dot(way)
+    let root = half * half - over
+    // Ni corriéndose llega: lo más cerca que pasa.
+    if root <= 0.0 { (-half).max(0.0) } else { (-half - root.sqrt()).max(0.0) }
+}
+
+/// Lleva la mano izquierda al arma `k`. Devuelve cómo quedó, para `LeftHold.last`.
+fn Rig.hold_left(rig: Rig, mut f: amon.gfx.Figure, k: u64, to: LeftHold, share: f64) -> (amon.gfx.Quat, f64) {
+    if rig.left.len() != 3 || share <= 0.0 { return to.last ?? (amon.gfx.Quat {}, 0.0) }
+    let hand = rig.left[2]
+    let goal = to.turn.mul(rig.arms[k].back)
+    let shoulder = f.world[rig.left[0]].position()
+    let elbow = f.world[rig.left[1]].position()
+    let long = (elbow.distance(shoulder) + f.world[hand].position().distance(elbow)) * 0.98
+    let wrist = to.palm.sub(rig.arms[k].palm.rotate(goal))
+    let run = slide_to(wrist, to.back, shoulder, long).min(SLIDES) * to.held
+    if to.last is .Some(before) { run = run.max(before.1 - to.slide).min(before.1 + to.slide) }
+    let slid = to.back.scale(run)
+    bend_arm(mut f, rig, rig.left, wrist.add(slid), to.side, share, false)
+    let bent = f.local[hand].rotation.slerp(f.world[rig.left[1]].decompose().rotation.invert().mul(goal), to.held * share).normalize()
+    if to.last is .Some(before) {
+        let gap = angle_between(before.0, bent)
+        if gap > to.most { bent = before.0.slerp(bent, to.most / gap).normalize() }
+    }
+    // Si la mano no quedó con el giro pedido, la muñeca se acomoda para que la palma igual esté donde va.
+    if to.held < 0.999 || to.last.is_some() {
+        let real = f.world[rig.left[1]].decompose().rotation.mul(bent)
+        bend_arm(mut f, rig, rig.left, to.palm.add(slid).sub(rig.arms[k].palm.rotate(real)), to.side, share, false)
+    }
+    f.local[hand].rotation = bent
+    for (at, closed) in rig.arms[k].fingers { f.local[at].rotation = f.local[at].rotation.slerp(closed, share * to.closed) }
+    f.solve_below(rig.loaded.model, hand)
+    (bent, run)
+}
+
+/// Qué lugar tiene en `Rig.arms`; `None` = no llegó.
+pub fn Rig.arm_of(rig: Rig, item: u8) -> Option<u64> {
+    for i in 0..rig.arms.len() { if rig.arms[i].item == item { return .Some(i) } }
+    .None
+}
+
+/// El nivel que toca a esa distancia.
+pub fn arm_level(quality: u8, away: f64) -> u64 {
+    let metres = lod_metres(quality)
+    if away < metres[0] { 0 } else if away < metres[1] { 1 } else { 2 }
+}
+
+/// Las mallas de un arma recién llegada.
+fn WorldArm.upload(mut w: WorldArm, mut r: amon.gfx.Renderer, one: amon.gfx.Loaded) needs { amon.web.Gl } {
+    let look = look_of(one, w.model.meshes[0].primitives[0])
+    // El desgaste del equipo, con el tono de lo que ya viene gastado: así comparte programa con todo lo demás que se lleva.
+    look.color = look.color.scale(TAILORED_COLOR / KIT_COLOR * SHADED_COLOR)
+    look.metalness = SHADED_METAL
+    let material = r.material(weathered(look, .Kit))
+    for lod in 0u64..3 {
+        for p in body_parts(w.model, lod) {
+            let g = w.model.geometry(w.model.meshes[p.mesh].primitives[p.primitive])
+            w.levels[lod].push(ModelPart { mesh: r.geometry(g, amon.gfx.TRIANGLES), material, place: STAY })
+        }
+    }
+    for k in 0..w.pieces.len() {
+        let .Some(mesh) = w.model.nodes[w.pieces[k]].mesh else { continue }
+        let g = w.model.geometry(w.model.meshes[mesh].primitives[0])
+        w.loose.push(ModelPart { mesh: r.geometry(g, amon.gfx.TRIANGLES), material, place: STAY, moves: k.to_u8() })
+    }
+    // La geometría ya está en la placa; quedan los nodos y los clips.
+    w.model.views.clear()
+}
+
+/// Pide un arma la primera vez. `true` = no hay nada que esperar: llegó, no existe o no es de éstas.
+pub fn Entities.arm_ready(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, item: u8) -> bool needs { amon.web.Gl } {
+    if e.rig.arm_of(item).is_some() || !is_world_arm(item) || e.items[item].stood_in { return true }
+    let .Some(path) = world_path(item) else { return true }
+    let i = e.library.want(mut a, path, amon.gfx.ModelOptions { gpu: false, keep: true, shared: true })
+    let arrival = e.library.arrival(mut a, i)
+    if arrival == .Loading { return false }
+    if arrival == .Here {
+        // Se copia: la entrada sigue ahí por si la mano propia necesita su reemplazo.
+        if WorldArm.make(item, e.library.entries[i].loaded.model.clone()) is .Some(arm) {
+            arm.upload(mut r, e.library.entries[i].loaded)
+            e.rig.add_arm(arm)
+            return true
+        }
+    }
+    // No vino o no sirve: el objeto armado por código, para que nadie apunte con las manos vacías.
+    e.items[item].parts[1] = simple_item(mut r, item)
+    e.items[item].stood_in = true
+    true
+}

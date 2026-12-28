@@ -6,6 +6,7 @@ import { GUARD_RANKS } from './guards.ts'
 import { PIECES } from './pieces.ts'
 import { PEOPLE } from './player.ts'
 import { WILD } from './wild.ts'
+import { WORLD_ARMS, WORLD_DIR, WORLD_LIMITS, WORLD_PARTS_LIMIT } from './worldarms-list.ts'
 
 export const MAX_FILE_BYTES = 9 * 1024 * 1024
 /** Con el mundo 3 (nueve parajes, seis monumentos ampliados y nueve objetos sueltos), los eventos y el puesto son unos 236 MB, y la primera persona animada suma 10 hasta que se borren las manos y armas viejas. */
@@ -17,6 +18,8 @@ export interface ModelSpec {
   /** Se abre: la tapa va aparte en `LID0..2` y el nodo vacío `hinge` marca el eje. */
   lid?: boolean
   maxMaterials?: number
+  /** Triángulos de las piezas sueltas, todas juntas. */
+  looseLimit?: number
   impostor?: boolean
   clips?: readonly string[]
   /** Con qué script de Blender se arma (los de la etapa 2; ver `items.ts`). */
@@ -158,7 +161,6 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   'models/props/pit_hopper.glb': fixed(2.0, 1.3, 1.6, [5000, 1600, 400]),
   'models/props/parcel.glb': fixed(0.6, 0.4, 0.45),
   'models/props/fuel_can.glb': { limits: PLACED, script: 'placeables.py' },
-  'models/weapons/assault_rifle.glb': arm,
   // Curarse: se miran de cerca, y por dentro.
   'models/weapons/syringe.glb': { limits: [6000, 1800, 420], script: 'arms.py' },
   'models/weapons/bandage.glb': { limits: [4000, 1100, 300], script: 'arms.py' },
@@ -194,6 +196,8 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   // Primera persona: una malla con huesos por arma y los brazos aparte, iguales para todas (`firstperson/rig.ts`).
   ...Object.fromEntries(Object.keys(FIRST_PERSON_ARMS).map((name) => [`models/firstperson/${name}.glb`, { limits: [14000], maxMaterials: 1, clips: [] }])),
   ...Object.fromEntries(Object.entries(FIRST_PERSON).map(([name, { cuts }]) => [`models/firstperson/${name}.glb`, { limits: [20000], maxMaterials: 1, clips: Object.keys(cuts) }])),
+  // Las mismas, vistas de afuera: tres niveles, y las piezas sueltas (`part_…`) con el tope de todas juntas.
+  ...Object.fromEntries(Object.keys(WORLD_ARMS).map((name) => [`${WORLD_DIR}/${name}.glb`, { limits: WORLD_LIMITS, looseLimit: WORLD_PARTS_LIMIT, maxMaterials: 1 }])),
   // Lo suelto del campo se repite por miles: un material, una llamada de dibujo.
   ...Object.fromEntries(Object.entries(WILD).map(([name, { limits }]) => [`models/wild/${name}.glb`, { limits, maxMaterials: 1 }])),
 }

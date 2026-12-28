@@ -6,7 +6,7 @@ import { buildFirstPerson } from './firstperson.ts'
 import { buildProps, buildWeapons } from './gear.ts'
 import { buildGuards } from './guards.ts'
 import { buildHolds } from './holds.ts'
-import { buildIcons } from './icons.ts'
+import { ARM_ICONS, buildIcons, drawIcons } from './icons.ts'
 import { buildArms, buildCures, buildEvents, buildFood, buildHandfuls, buildPlaceables } from './items.ts'
 import { buildLitter } from './litter.ts'
 import { MANIFEST_PATH, buildManifest, totalBytes } from './manifest.ts'
@@ -18,6 +18,7 @@ import { buildTerrain } from './terrain.ts'
 import { buildTrees } from './trees.ts'
 import { buildVoices } from './voices.ts'
 import { buildWild } from './wild.ts'
+import { buildWorldArms } from './worldarms.ts'
 
 const GROUPS: Readonly<Record<string, () => Promise<void>>> = {
   terrain: buildTerrain,
@@ -42,7 +43,11 @@ const GROUPS: Readonly<Record<string, () => Promise<void>>> = {
   holds: buildHolds,
   animals: buildAnimals,
   voices: buildVoices,
+  /** Las armas en manos de otros y en el piso, desde las de la primera persona. */
+  world: buildWorldArms,
   icons: buildIcons,
+  /** Solo los íconos y grabados de esas armas. */
+  armicons: () => drawIcons(ARM_ICONS),
   /** Solo los créditos y el manifiesto, con lo que ya está en el disco. */
   listas: async () => {},
 }
@@ -56,12 +61,15 @@ if (unknown.length > 0) {
 
 ensureDir(ASSETS_DIR)
 const groups = asked.length > 0 ? asked : Object.keys(GROUPS)
-await Promise.all(groups.filter((group) => group !== 'icons' && group !== 'clothes' && group !== 'holds').map((group) => GROUPS[group]?.()))
+await Promise.all(groups.filter((group) => !['icons', 'armicons', 'clothes', 'holds', 'world'].includes(group)).map((group) => GROUPS[group]?.()))
 // La ropa se corta sobre el jugador ya armado.
 if (groups.includes('clothes')) await buildClothes()
+// Salen de la primera persona ya armada.
+if (groups.includes('world')) await buildWorldArms()
 // Los agarres se resuelven sobre los modelos ya armados.
 if (groups.includes('holds')) await buildHolds()
 // Los íconos se dibujan con los modelos: van al final.
+if (asked.includes('armicons')) await drawIcons(ARM_ICONS)
 if (groups.includes('icons')) await buildIcons()
 await Bun.write(join(ASSETS_DIR, 'CREDITOS.md'), creditsMarkdown())
 const manifest = await buildManifest()

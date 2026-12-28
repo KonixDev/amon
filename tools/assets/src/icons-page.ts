@@ -9,6 +9,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { ItemId } from '@amon/shared/protocol'
 import { loadEntityModels } from '../../../client/src/render/entities/models.ts'
+import { WORLD_ARMS, WORLD_DIR } from './worldarms-list.ts'
 
 declare global {
   interface Window { drawIcon: (name: string) => Promise<string> }
@@ -26,6 +27,8 @@ const near = async (path: string, level = '0', lid = 0): Promise<Object3D> => {
   const { scene } = await loader.loadAsync(path)
   const hinge = scene.getObjectByName('hinge')
   scene.traverse((o) => {
+    // Las piezas sueltas de las armas están además en `LOD0`.
+    if (o.name.startsWith('part_')) o.visible = false
     if (!/^(LOD|LID)\d/.test(o.name)) return
     o.visible = o.name.slice(3).startsWith(level)
     o.scale.setScalar(1)
@@ -171,7 +174,7 @@ async function subject(all: string): Promise<Subject> {
   if (name === 'signal') return { object: await near('models/props/signal_smoke.glb', level), turn: 0.45, roll: 0.85, height: 0.25, exposure: 1.25, shine: 0.8 }
   const known = SUBJECTS[name]
   if (known) return known
-  const [folder, view] = name in WEAPONS ? ['models/weapons', WEAPONS[name]] : name in PROPS ? ['models/props', PROPS[name]] : ['icon-models', LOOSE[name]]
+  const [folder, view] = name in WEAPONS ? [name in WORLD_ARMS ? WORLD_DIR : 'models/weapons', WEAPONS[name]] : name in PROPS ? ['models/props', PROPS[name]] : ['icon-models', LOOSE[name]]
   if (!view) throw new Error(`Ícono desconocido: ${asked}`)
   const object = await near(folder === 'icon-models' ? `icon-models/icon_${name}` : `${folder}/${name}.glb`, level, Number(lid ?? 0))
   setState(object, state === 'on')

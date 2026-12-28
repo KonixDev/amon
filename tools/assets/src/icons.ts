@@ -4,8 +4,10 @@ import { chromium } from 'playwright'
 import sharp from 'sharp'
 import { rawDir, runBlender } from './blender.ts'
 import { buildClothes } from './clothes.ts'
+import { engrave } from './engrave.ts'
 import { buildIconModels, iconModelPath } from './items.ts'
 import { ASSETS_DIR, TOOL_DIR, ensureDir } from './paths.ts'
+import { WORLD_ARMS } from './worldarms-list.ts'
 
 export const ICON_SIZE = 128
 export const MAX_ICONS_BYTES = 540 * 1024
@@ -171,11 +173,15 @@ export async function drawWithPage(names: readonly string[], each: (name: string
   }
 }
 
+/** El ícono de cada arma se llama como su modelo, menos `rifle`. Su grabado sale del mismo dibujo: así nunca quedan de otro modelo. */
+export const ARM_ICONS = RENDERED_ICONS.filter((name) => iconModel(name) in WORLD_ARMS)
+
 /** Dibuja solo esos, con los modelos que ya están en `assets/`. */
 export const drawIcons = (names: readonly (typeof RENDERED_ICONS)[number][]): Promise<void> =>
   drawWithPage(names, async (name, png) => {
     const { data, info } = await sharp(png).ensureAlpha().raw().toBuffer({ resolveWithObject: true })
     await save(name, data, info.width, info.height)
+    if ((ARM_ICONS as readonly string[]).includes(name)) await engrave(png, join(ASSETS_DIR, 'ui/engravings', `${name}.webp`))
   })
 
 async function fromModels(): Promise<void> {

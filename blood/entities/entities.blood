@@ -28,6 +28,8 @@ priv struct Bag {
     /// Segundos en que, si se va del mundo, se va con la mano propia; y cuánto hace que se la está llevando (negativo = no).
     mine: f64 = 0.0
     going: f64 = -1.0
+    /// El arma que se ve en lugar de la bolsa; 0 = la bolsa.
+    arm: u8 = 0
 }
 /// Lo que tarda una bolsa en ir del suelo al cuerpo, y cuándo la mano ya cerró y tira.
 const BAG_LIFT: f64 = 0.34
@@ -35,6 +37,8 @@ const BAG_GRAB: f64 = 0.12
 /// La de un muerto se ve recién cuando el cuerpo ya se está cayendo (a los demás se los dibuja un rato después), y en cuánto se abulta.
 const BAG_WAIT: f64 = 0.55
 const BAG_SWELL: f64 = 0.28
+/// Metros hasta los que se dibuja un arma tirada.
+const ARM_SEEN: f64 = 140.0
 /// Metros hasta los que se ven salir y entrar las piezas del arma que otro recarga.
 const APART_REACH: f64 = 18.0
 /// Y hasta los que se ven saltar sus vainas.
@@ -42,7 +46,8 @@ const CASING_REACH: f64 = 16.0
 @derive(Copy)
 priv struct Shot { id: u32, item: u8, matrix: amon.gfx.Mat4 }
 /// Lo que se lleva en la mano: de cerca (0) y el de los demás (1).
-priv struct ItemModel { entry: Option<u64> = .None, ready: [bool; 2] = [false; 2], parts: [Vec<ModelPart>; 2] = [[], []] }
+/// `stood_in` = su archivo de `world_arms.blood` no llegó, y `parts[1]` lo reemplaza.
+priv struct ItemModel { entry: Option<u64> = .None, ready: [bool; 2] = [false; 2], parts: [Vec<ModelPart>; 2] = [[], []], stood_in: bool = false }
 @derive(Copy)
 priv struct GhostMesh { fill: u32 = 0, line: u32 = 0 }
 
@@ -118,7 +123,7 @@ pub struct Entities {
 
 /// `quality`: 0 = baja, 1 = media, 2 = alta.
 pub fn Entities.new(quality: u8) -> Entities {
-    let e = Entities { field: Field.new(quality), body_textures: if quality == 0 { 768 } else { 0 } }
+    let e = Entities { field: Field.new(quality), rig: Rig { quality }, body_textures: if quality == 0 { 768 } else { 0 } }
     for _ in 0..ITEMS { e.items.push(ItemModel {}) }
     for _ in 0..PEOPLE + GUARD_MODELS.len() { e.bodies.push(Body {}) }
     e
@@ -176,7 +181,8 @@ pub fn Entities.load(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx.
     if e.bag.len() == 0 { e.bag = simple_bag(mut r) }
     for item in BASIC {
         let _ = item_ready(mut e, mut r, mut a, item, 0)
-        let _ = item_ready(mut e, mut r, mut a, item, 1)
+        // Las armas las dibuja `world_arms.blood`.
+        if !is_world_arm(item) { let _ = item_ready(mut e, mut r, mut a, item, 1) }
     }
     if e.items[amon.protocol.ItemId.BOW].entry is .Some(i) { e.hands.cord.make(mut r, e.library.entries[i].loaded) }
     e.streak = [
@@ -250,9 +256,9 @@ priv fn item_ready(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx.As
         let arrival = e.library.arrival(mut a, i)
         if arrival == .Loading { return false }
         // Los de la etapa 1 tienen un solo nivel y materiales propios.
-        if arrival == .Here { e.items[item].parts[far] = e.library.parts(mut r, i, far, !is_basic(item), if far == 0 { item } else { 0 }) }
+        if arrival == .Here { e.items[item].parts[far] = e.library.parts(mut r, i, far, !is_basic(item), if far == 0 && !is_world_arm(item) { item } else { 0 }) }
     }
-    if e.items[item].parts[far].len() == 0 { e.items[item].parts[far] = simple_item(mut r, item) } else if far == 0 {
+    if e.items[item].parts[far].len() == 0 { e.items[item].parts[far] = simple_item(mut r, item) } else if far == 0 && !is_world_arm(item) {
         for p in loose_parts(mut r, item) { e.items[item].parts[0].push(p) }
         if item == amon.protocol.ItemId.CROSSBOW { if e.items[item].entry is .Some(i) { e.hands.lath.make_lath(mut r, e.library.entries[i].loaded) } }
     }
@@ -260,7 +266,7 @@ priv fn item_ready(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx.As
     true
 }
 
-/// Lo de la mano propia: con esqueleto si esa arma ya lo tiene; si no, el modelo de siempre (`Missing`).
+/// Lo de la mano propia: con esqueleto si esa arma ya lo tiene; si no llegó (`Missing`), el modelo de afuera, que es la misma.
 priv fn Entities.arm(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, item: u8) -> Arrival needs { amon.web.Gl } {
     let armed = e.armory.want(mut r, mut a, e.sleeves, item)
     if e.armory.known(item) is .Some(arm) { e.view.know_arm(arm) }
@@ -286,9 +292,10 @@ pub fn Entities.frame(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx
         e.players[i].step(e.rig, dt)
         let item = held_index(e.players[i].view.item)
         // Con las manos vacías mientras baja el modelo.
-        let _ = item_ready(mut e, mut r, mut a, item, 1)
-        // Recargando o con el botiquín abierto, y cerca, por piezas: las de la mano propia.
-        let apart = (e.players[i].load.shows(item) || e.players[i].deed.opens(item)) && e.players[i].away < APART_REACH && item_ready(mut e, mut r, mut a, item, 0)
+        let arm = is_world_arm(item)
+        // Con el botiquín abierto, y cerca, por piezas: las de la mano propia.
+        let apart = !arm && e.players[i].deed.opens(item) && e.players[i].away < APART_REACH && item_ready(mut e, mut r, mut a, item, 0)
+        let _ = if arm { e.arm_ready(mut r, mut a, item) } else { item_ready(mut e, mut r, mut a, item, 1) }
         let grip = e.players[i].draw(mut r, e.rig, e.wardrobe, e.items[item].parts[if apart { 0 } else { 1 }], e.arrow, e.bodies, shape)
         let v = e.players[i].view
         // Cuerpo que se mueve, se agacha o cae al lado de una lámpara: su sombra va con él.
@@ -313,6 +320,16 @@ pub fn Entities.frame(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx
             matrix = shift(at.x, at.y, at.z).mul(amon.gfx.Mat4.compose(amon.gfx.Vec3 {}, amon.gfx.Quat {}, amon.gfx.vec3(size, size, size))).mul(shift(-from.x, -from.y, -from.z)).mul(b.matrix)
         }
         if e.bags[i].settle(dt) is .Some(at) { matrix = if b.going >= 0.0 { matrix } else { at } } else { continue }
+        // Mientras el arma baja no hay nada: la bolsa aparecería y se cambiaría enseguida.
+        if b.arm != 0 && !e.arm_ready(mut r, mut a, b.arm) { continue }
+        if e.rig.arm_of(b.arm) is .Some(k) {
+            let away = r.camera.position.distance(matrix.position())
+            // Una bolsa se ve de más lejos que un arma acostada: de ahí en más es menos que un píxel.
+            if away > ARM_SEEN { continue }
+            let at = matrix.mul(e.rig.arms[k].lying())
+            for p in e.rig.arms[k].levels[arm_level(e.rig.quality, away)] { r.push(amon.gfx.Draw { mesh: p.mesh, material: p.material, matrix: at, cast: amon.gfx.CAST_ALL }) }
+            continue
+        }
         for p in e.bag { r.push(amon.gfx.Draw { mesh: p.mesh, material: p.material, matrix: matrix.mul(p.place), cast: amon.gfx.CAST_ALL }) }
     }
     e.bags.retain { b => b.going < BAG_LIFT }
@@ -438,7 +455,7 @@ pub fn Entities.player_used(mut e: Entities, id: u32, shot: bool) {
     if shot { e.players[i].kick = 1.0 } else { e.players[i].does(amon.protocol.PlayerAct.SWING, 0) }
     let v = e.players[i].view
     if !shot || !amon.game.is_firearm(v.item) { return }
-    let reach = 0.62 + muzzle_of(v.item)
+    let reach = 0.62 + (if e.rig.arm_of(v.item) is .Some(k) { e.rig.arms[k].muzzle() } else { muzzle_of(v.item) })
     let flat = v.pitch.cos() * reach
     // Apenas por debajo de los ojos, también agachado.
     let eyes = amon.sim.eye_height(v.flags & amon.protocol.PlayerFlag.CROUCHING != 0)
@@ -473,6 +490,7 @@ pub fn Entities.set_bag(mut e: Entities, id: u32, x: f64, y: f64, z: f64) {
         if e.bags[i].id == id {
             e.bags[i].matrix = matrix
             e.bags[i].going = -1.0
+            e.bags[i].arm = 0
             return
         }
     }
@@ -509,6 +527,14 @@ pub fn Entities.fall_way(e: Entities, id: u32) -> Option<amon.gfx.Vec3> {
 pub fn Entities.fall_to(mut e: Entities, id: u32, way: amon.gfx.Vec3, slide: amon.gfx.Vec3) { if player_at(e, id) is .Some(i) { e.players[i].fall_to(way, slide) } }
 /// La persona la está agarrando: cuando el servidor la saque, sube con la mano en vez de desaparecer.
 pub fn Entities.lift_bag(mut e: Entities, id: u32) { for b in mut e.bags { if b.id == id { b.mine = 1.0; b.since = BAG_SWELL } } }
+/// El arma que se ve por cada bolsa; 0 = la bolsa. Para las pruebas.
+pub fn Entities.bag_arms(e: Entities) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in e.bags { out.push(b.arm) }
+    out
+}
+/// Adentro hay solo un arma: se la ve a ella. Va después de poner la bolsa.
+pub fn Entities.bare_bag(mut e: Entities, id: u32, item: u8) { if is_world_arm(item) { for b in mut e.bags { if b.id == id { b.arm = item } } } }
 pub fn Entities.remove_bag(mut e: Entities, id: u32) {
     for b in mut e.bags { if b.id == id && b.mine > 0.0 && b.going < 0.0 { b.going = 0.0 } }
     e.bags.retain { b => b.id != id || b.going >= 0.0 }
