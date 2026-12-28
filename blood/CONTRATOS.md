@@ -30,7 +30,7 @@
 Un paquete no usa a otro que no esté en su `package.blood`. `caps: []` en todo salvo `server` y `bots`.
 
 ## Reglas
-- Blood 0.0.23, fijada. Antes de escribir: `tc/share/skill/SKILL.md` y sus `references/` (en la Mac, `~/.commercy-ops/tmp-C-1131/blood/tc/share/skill/`). Las firmas de `std` están en `std.sig` y las de los paquetes, en `pkg.sig`, al lado; ejemplos y fuentes en `~/.commercy-ops/tmp-C-1131/blood/src-blood` (commit posterior: ante diferencias manda 0.0.23).
+- Blood 0.0.23, fijada. Antes de escribir: `share/skill/SKILL.md` y sus `references/` dentro del toolchain instalado (por defecto, `~/.blood/toolchains/0.0.23/share/skill/`). Las firmas de `std` están en `std.sig` y las de los paquetes, en `pkg.sig`, al lado.
 - Se compila con `blood/scripts/blood.sh`. Con más gente trabajando a la vez, `AISLADO="<mis paquetes>"`: copia propia, donde lo de los demás está como en el último commit.
 - `firmas.blood` tiene las firmas públicas sin cuerpo. Al implementar una se la borra de ahí; el archivo desaparece cuando queda vacío. Una firma no se cambia por cuenta propia: se avisa a quien integra. Sumar funciones propias, sí.
 - **Números:** en TypeScript todo es f64. Acá también: se calcula en `f64`, en el mismo orden de operaciones, y `f32` aparece solo donde allá hay `Float32Array` o `Math.fround` (`.to_f32()`). `Math.imul`, `>>>` y compañía van en `u32`/`i32` con `@overflow(wrap)` o `wrapping_*`. `Math.round(x)` no es `(x + 0.5).floor()` en los bordes: ver `js_round` en `protocol/codec.blood`. En `worldgen`, solo `+ - * /`, enteros, `sqrt`, `floor`, `abs`, `min` y `max`: ni `mul_add` ni trigonometría.

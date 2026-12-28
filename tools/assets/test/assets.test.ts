@@ -37,14 +37,20 @@ describe('créditos', () => {
     expect(files.filter((path) => !CREDITS.some((credit) => matches(credit.pattern, path)))).toEqual([])
     for (const credit of CREDITS) {
       expect(credit.author).not.toBe('')
-      // Las tipografías son OFL y las dos pantallas del menú, propias: también se pueden usar.
-      expect(['CC0', 'SIL OFL', 'Propia del proyecto', CC_BY].filter((known) => credit.license.includes(known))).not.toEqual([])
+      // Las tipografías son OFL y los modelos o imágenes con atribución, CC BY 4.0: también se pueden usar.
+      expect(['CC0', 'SIL OFL', CC_BY].filter((known) => credit.license.includes(known))).not.toEqual([])
     }
   })
 
   test('lo que pide nombrar al autor lleva título, enlace y cambios, y está en los créditos del juego', async () => {
     const shown = await Bun.file(join(REPO_DIR, 'blood/ui/textos.blood')).text()
-    const named = CREDITS.filter((credit) => credit.license.includes('CC BY'))
+    const own = CREDITS.filter((credit) => credit.license.includes('CC BY') && credit.author === 'AMON')
+    expect(own.length).toBeGreaterThan(0)
+    for (const credit of own) {
+      expect([credit.pattern, credit.license]).toEqual([credit.pattern, CC_BY])
+      expect(credit.pattern.startsWith('ui/')).toBe(true)
+    }
+    const named = CREDITS.filter((credit) => credit.license.includes('CC BY') && credit.author !== 'AMON')
     expect(named.map((credit) => credit.pattern).sort()).toEqual([
       ...files.filter((path) => /^models\/(firstperson|weapons\/world)\//.test(path) || /^models\/weapons\/(bandage|medkit|syringe)\.glb$/.test(path)),
       ...ARM_ICONS.flatMap((name) => [`icons/${name}.webp`, `ui/engravings/${name}.webp`]),

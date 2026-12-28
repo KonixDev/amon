@@ -1,6 +1,7 @@
 # Créditos de los recursos
 
 Lo genera `bun run --cwd tools/assets build` desde `tools/assets/src/credits.ts`: no se edita a mano.
+Los recursos de `assets/` no van bajo la AGPL-3.0 del código: cada uno se rige por la licencia de su fila.
 Licencia de Poly Haven: https://polyhaven.com/license (CC0). Universal Animation Library: CC0 según su página y el `License.txt` del paquete.
 
 | archivo | origen (URL) | autor | licencia | cambios |
@@ -15,15 +16,15 @@ Licencia de Poly Haven: https://polyhaven.com/license (CC0). Universal Animation
 | `fonts/rajdhani-OFL.txt` | https://github.com/google/fonts/tree/main/ofl/rajdhani | Indian Type Foundry | SIL OFL 1.1 | Texto de la licencia |
 | `fonts/big-shoulders-stencil.woff2` | https://github.com/xotypeco/big_shoulders | The Big Shoulders Project Authors (XO Type Co) | SIL OFL 1.1 | Subconjunto latino variable de Google Fonts, sin cambios |
 | `fonts/big-shoulders-stencil-OFL.txt` | https://github.com/google/fonts/tree/main/ofl/bigshouldersstencil | The Big Shoulders Project Authors (XO Type Co) | SIL OFL 1.1 | Texto de la licencia |
-| `ui/menu.webp` | Imagen propia hecha con Google Flow | AMON | Propia del proyecto | Campamento frente al frigorífico, con Nano Banana 3; reducida a 2560 px, WebP |
-| `ui/carga.webp` | Imagen propia hecha con Google Flow | AMON | Propia del proyecto | Estación de tren, con Nano Banana 3; reducida a 2560 px, WebP |
-| `ui/body.webp` | Imagen propia hecha con Google Flow | AMON | Propia del proyecto | Cuerpo del inventario, con Nano Banana 3; la luz pasada a transparencia (tools/assets/src/interface.ts) |
+| `ui/menu.webp` | Imagen propia hecha con Google Flow | AMON | CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/) | Campamento frente al frigorífico, con Nano Banana 3; reducida a 2560 px, WebP |
+| `ui/carga.webp` | Imagen propia hecha con Google Flow | AMON | CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/) | Estación de tren, con Nano Banana 3; reducida a 2560 px, WebP |
+| `ui/body.webp` | Imagen propia hecha con Google Flow | AMON | CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/) | Cuerpo del inventario, con Nano Banana 3; la luz pasada a transparencia (tools/assets/src/interface.ts) |
 | `ui/engravings/fuel_can.webp` | Generado por código en este repo (tools/assets) | AMON | CC0 1.0 | Del ícono `icons/fuel_can.webp`, rayado por código (tools/assets/src/interface.ts) |
 | `ui/engravings/parcel.webp` | Generado por código en este repo (tools/assets) | AMON | CC0 1.0 | Del ícono `icons/parcel.webp`, rayado por código (tools/assets/src/interface.ts) |
 | `ui/engravings/signal.webp` | Generado por código en este repo (tools/assets) | AMON | CC0 1.0 | Del ícono `icons/signal.webp`, rayado por código (tools/assets/src/interface.ts) |
-| `ui/engravings/*.webp` | Imagen propia hecha con Google Flow | AMON | Propia del proyecto | Los íconos de los objetos redibujados como grabado con Nano Banana 3, menos los de las armas de fuego y la ballesta, que tienen su fila; recortados y con la luz pasada a transparencia (tools/assets/src/interface.ts) |
+| `ui/engravings/*.webp` | Imagen propia hecha con Google Flow | AMON | CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/) | Los íconos de los objetos redibujados como grabado con Nano Banana 3, menos los de las armas de fuego y la ballesta, que tienen su fila; recortados y con la luz pasada a transparencia (tools/assets/src/interface.ts) |
 | `ui/worn.webp` | https://polyhaven.com/a/rusty_metal_04 | Amal Kumar | CC0 1.0 | Máscara de desgaste de la marca, sacada de sus manchas (tools/assets/src/interface.ts) |
-| `ui/symbols.webp` | Imagen propia hecha con Google Flow | AMON | Propia del proyecto | Símbolos de la interfaz, con Nano Banana 3, en una sola tira; «todo» y la tilde, dibujados por código (tools/assets/src/interface.ts) |
+| `ui/symbols.webp` | Imagen propia hecha con Google Flow | AMON | CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/) | Símbolos de la interfaz, con Nano Banana 3, en una sola tira; «todo» y la tilde, dibujados por código (tools/assets/src/interface.ts) |
 | `terrain/grass_*.webp` | https://polyhaven.com/a/leafy_grass | Charlotte Baglioni | CC0 1.0 | Reducida a 1024 y a 2048 (`_2k`), color medio llevado a la paleta del juego, oclusión/rugosidad/altura en un mapa, WebP |
 | `terrain/dryGrass_*.webp` | https://polyhaven.com/a/withered_grass | Charlotte Baglioni | CC0 1.0 | Reducida a 1024 y a 2048 (`_2k`), color medio llevado a la paleta del juego, oclusión/rugosidad/altura en un mapa, WebP |
 | `terrain/dirt_*.webp` | https://polyhaven.com/a/dry_ground_rocks | Rob Tuytel | CC0 1.0 | Reducida a 1024 y a 2048 (`_2k`), color medio llevado a la paleta del juego, oclusión/rugosidad/altura en un mapa, WebP |

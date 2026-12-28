@@ -3,7 +3,6 @@
  * Una sola: `AMON_ASSETS_SOLO=assault_rifle bun src/build.ts firstperson`.
  */
 import { existsSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { Vector3 } from 'three'
 import { type Arms, type Bone, type Clip, FPS, type Marker, append, armsMesh, armsOf, bent, emptyMesh, rawOf, saveMaps, writeRigged } from './firstperson/convert.ts'
@@ -18,10 +17,10 @@ import { buildPipePistol, buildSmg, saveHomemadeMaps } from './firstperson/homem
 import { wearDown } from './firstperson/wear.ts'
 import { weather } from './firstperson/workshop.ts'
 import { packModel } from './glb.ts'
-import { ASSETS_DIR } from './paths.ts'
+import { ASSETS_DIR, REPO_DIR } from './paths.ts'
 
 /** Los originales piden cuenta para bajarlos: no se bajan solos. */
-const ORIGINALS = process.env.AMON_ARMAS ?? join(homedir(), '.commercy-ops/tmp-C-1291/fuentes/modelos')
+const ORIGINALS = process.env.AMON_ARMAS ?? join(REPO_DIR, 'tmp/firstperson-originals')
 export const FIRST_PERSON_DIR = 'models/firstperson'
 /** En cuántos cuadros se acomoda la punta de un clip que no termina en el reposo, y desde cuánto (metros, radianes) hace falta. */
 const EASE = 3

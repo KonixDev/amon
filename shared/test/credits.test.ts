@@ -19,14 +19,17 @@ const CC_BY = 'CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)'
 const NPS = 'Dominio público (NPS) y CC0 1.0'
 
 /**
- * CC0 en todos lados. Las letras pueden ser OFL, y los fondos de la interfaz, imágenes propias. Los modelos y lo que se
- * dibuja de ellos (íconos y grabados) también pueden ser CC BY 4.0 si el origen enlaza al original: esos autores van además en los
- * créditos del juego (`tools/assets/test`). Los sonidos, además, dominio público de `nps.gov`.
+ * CC0 en todos lados. Las letras pueden ser OFL, y las imágenes propias de la interfaz (`ui/`, autor `AMON`), CC BY 4.0.
+ * Los modelos de terceros y lo que se dibuja de ellos (íconos y grabados) también pueden ser CC BY 4.0 si el origen enlaza
+ * al original: esos autores van además en los créditos del juego (`tools/assets/test`). Los sonidos, además, dominio público de `nps.gov`.
  */
-function isAllowed(pattern: string, license: string, origin: string): boolean {
-  if (license === CC_BY) return /^(models|icons|ui\/engravings)\//.test(pattern) && /https:\/\/\S+/.test(origin)
+function isAllowed(pattern: string, license: string, origin: string, author: string): boolean {
+  if (license === CC_BY) {
+    if (pattern.startsWith('ui/') && author === 'AMON') return true
+    return /^(models|icons|ui\/engravings)\//.test(pattern) && /https:\/\/\S+/.test(origin)
+  }
   if (license === NPS) return pattern.startsWith('sounds/') && /^https:\/\/www\.nps\.gov\//.test(origin)
-  return /^CC0( 1\.0)?$/.test(license) || (pattern.startsWith('fonts/') && license === 'SIL OFL 1.1') || (pattern.startsWith('ui/') && license === 'Propia del proyecto')
+  return /^CC0( 1\.0)?$/.test(license) || (pattern.startsWith('fonts/') && license === 'SIL OFL 1.1')
 }
 
 /** Todo lo que está mal entre los archivos de assets/ y la tabla (vacío = en regla). */
@@ -46,7 +49,7 @@ function creditProblems(files: readonly string[], markdown: string): string[] {
       problems.push(`fila incompleta: ${pattern}`)
       continue
     }
-    if (!isAllowed(pattern, cells[3] ?? '', cells[1] ?? '')) {
+    if (!isAllowed(pattern, cells[3] ?? '', cells[1] ?? '', cells[2] ?? '')) {
       problems.push(`licencia no admitida: ${pattern}`)
       continue
     }
@@ -81,11 +84,14 @@ describe('reglas de la tabla', () => {
     expect(creditProblems([CREDITS_FILE], table())).toEqual([])
   })
 
-  test('OFL solo en las letras y propia solo en la interfaz', () => {
+  test('OFL solo en las letras y CC BY 4.0 sin enlace externo solo en la interfaz propia de AMON', () => {
     const files = ['fonts/a.woff2', 'ui/a.webp']
-    expect(creditProblems(files, table(row('fonts/a.woff2', 'SIL OFL 1.1'), row('ui/a.webp', 'Propia del proyecto')))).toEqual([])
+    const ownUi = `| \`ui/a.webp\` | Imagen propia | AMON | ${CC_BY} | Reducida |`
+    const ownOther = `| \`a.glb\` | Imagen propia | AMON | ${CC_BY} | Reducida |`
+    expect(creditProblems(files, table(row('fonts/a.woff2', 'SIL OFL 1.1'), ownUi))).toEqual([])
     expect(creditProblems(['a.glb'], table(row('a.glb', 'SIL OFL 1.1')))).toContain('licencia no admitida: a.glb')
-    expect(creditProblems(['a.glb'], table(row('a.glb', 'Propia del proyecto')))).toContain('licencia no admitida: a.glb')
+    expect(creditProblems(['a.glb'], table(ownOther))).toContain('licencia no admitida: a.glb')
+    expect(creditProblems(['ui/a.webp'], table(row('ui/a.webp', 'Propia del proyecto')))).toContain('licencia no admitida: ui/a.webp')
   })
 
   test('CC BY 4.0 solo en modelos, íconos y grabados, con el enlace a la licencia y al original', () => {
