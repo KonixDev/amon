@@ -223,10 +223,15 @@ function fakeGl(canvas: { width: number; height: number }): WebGL2RenderingConte
       if (b) b.element = element
     },
     bindBufferRange: (_t: number, _i: number, buffer: Buf, offset: number, size: number) => { range = { buffer, offset, size }; uniformBuffer = buffer },
-    bufferData: (target: number, what: number | (ArrayBufferView & { BYTES_PER_ELEMENT: number }), _usage: number, from = 0, count = 0) => {
+    bufferData: (target: number, what: number | (ArrayBufferView & { BYTES_PER_ELEMENT: number }), usage: number, from = 0, count = 0) => {
       const b = bound(target)!
       b.again = 0
-      if (typeof what === 'number') { b.bytes = what; return }
+      if (typeof what === 'number') {
+        // Leer una malla de un buffer dinámico es lentísimo en Windows. Lo que se rehace seguido pide memoria con los datos (`renew_f32`).
+        if (target !== C['UNIFORM_BUFFER'] && usage !== C['STATIC_DRAW']) problem('un buffer de malla nace sin `STATIC_DRAW` (`usage_of`)')
+        b.bytes = what
+        return
+      }
       checkData(what as never, from, count, 'bufferData')
       b.bytes = count * what.BYTES_PER_ELEMENT
     },

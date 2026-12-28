@@ -115,7 +115,9 @@
   let fresh = []
   /** Con `&niveles`, los triángulos de la malla van en el nombre: separa los niveles de detalle, que comparten programa. */
   const levels = query.has('niveles')
+  let flushBones = () => {}
   const mark = (shape = 0) => {
+    flushBones()
     const full = (target !== null && depthOnly.has(target) ? 'sombra · ' : '') + program
     if (!met.has(current)) { met.add(current); fresh.push(full) }
     if (!split || !timer) return
@@ -193,6 +195,30 @@
         alloc(t, what, use, from, count)
       }
       gl.bufferSubData = (t, at, data, from = 0, count = data.length) => { if (at !== 0 || !redone(t, data, from, count)) write(t, at, data, from, count) }
+    }
+    // `huesos`: cómo se suben los huesos de los cuerpos mientras se mide, que son una fila de su textura por cuerpo. `no`: quedan como
+    // estaban (solo dice cuánto cuesta subirlos); `juntos`: todas las filas del cuadro en una sola escritura, antes del primer dibujo.
+    const bones = query.get('huesos')
+    if (bones) {
+      const [write, storage] = [gl.texSubImage2D.bind(gl), gl.texStorage2D.bind(gl)]
+      const wide = 512
+      let [sheet, rows, kept] = [null, 0, null]
+      gl.texStorage2D = (t, levels, format, w, h) => { if (format === gl.RGBA32F && w === wide) { sheet = gl.getParameter(gl.TEXTURE_BINDING_2D); kept = new Float32Array(wide * 4 * h); rows = 0 } storage(t, levels, format, w, h) }
+      gl.texSubImage2D = (...args) => {
+        const [, , x, y, w, h, , kind, data, from] = args
+        if (!split0 || kind !== gl.FLOAT || x !== 0 || h !== 1 || w > wide || sheet === null || gl.getParameter(gl.TEXTURE_BINDING_2D) !== sheet) { write(...args); return }
+        if (bones === 'no') return
+        kept.set(data.subarray(from, from + w * 4), y * wide * 4)
+        rows = Math.max(rows, y + 1)
+      }
+      flushBones = () => {
+        if (rows === 0) return
+        const old = gl.getParameter(gl.TEXTURE_BINDING_2D)
+        gl.bindTexture(gl.TEXTURE_2D, sheet)
+        write(gl.TEXTURE_2D, 0, 0, 0, wide, rows, gl.RGBA, gl.FLOAT, kept, 0)
+        gl.bindTexture(gl.TEXTURE_2D, old)
+        rows = 0
+      }
     }
     const make = gl.createProgram.bind(gl)
     gl.createProgram = () => { const p = make(); names.set(p, naming); asked.set(p, performance.now()); return p }

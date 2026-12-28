@@ -13,6 +13,8 @@
  *                  `&volando=0.5`: en vez de quietos, van y vienen medio segundo por el tramo. Hace falta para lo que solo cuesta al moverse
  *   &subir=no      las listas de copias no se suben mientras se mide (la imagen se rompe); `nuevo`, `entero`, `chorro` y `fijo` son otras formas
  *                  de subirlas. En la cola, `subir:no`
+ *   &huesos=no     lo mismo con los huesos de los cuerpos; `juntos`, todos en una sola escritura por cuadro
+ *   &uso=estatico  todos los búferes de vértices como `STATIC_DRAW`, para las versiones de antes de la ronda 4
  *   &reparto       los triángulos de cada material                  &pantalla=2560x1440   &vistas=camino,nieve   &rato=1200
  *   &parte=0.77    dibuja a esa parte del lado (en la cola: `parte:0.77`)
  *   &ajustes=6:2   cambia opciones ya adentro, por número (`Opt`)
