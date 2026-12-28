@@ -33,7 +33,7 @@ const DRAWN: Readonly<Record<(typeof FOLIAGE)[number] | 'bark_birch' | 'cactus_s
 }
 
 /** Baja un material de ambientCG y deja sus mapas de 1K en `ambientcg/<id>/`. */
-async function ambientMaps(id: string): Promise<void> {
+export async function ambientMaps(id: string): Promise<void> {
   const dir = ensureDir(join(CACHE_DIR, 'ambientcg', id))
   const zip = await download(`https://ambientcg.com/get?file=${id}_1K-JPG.zip`, join(dir, `${id}.zip`))
   const unzip = Bun.spawnSync(['unzip', '-qoj', zip, `${id}_1K-JPG_*.jpg`, '-d', dir])

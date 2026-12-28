@@ -42,6 +42,7 @@ export function exposeForTests(module: Module, scripted: boolean): void {
       setting: (id: number, value: number) => { ask('setting', id, value) },
       stand: (...piece: number[]) => { ask('stand', ...piece) },
       person: (...who: number[]) => { ask('person', ...who) },
+      bag: (x: number, y: number, z: number) => { ask('bag', x, y, z) },
       fell: (stone: number) => { ask('fell', stone) },
       hold: (item: number, aiming: number, hands = 0, stride = -1) => { ask('hold', item, aiming, hands, stride) },
     })

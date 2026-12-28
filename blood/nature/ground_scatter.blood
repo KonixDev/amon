@@ -8,30 +8,40 @@ const TALL: u64 = 1
 const REED: u64 = 2
 const HEATHER: u64 = 3
 const FERN: u64 = 4
-const MOSS: u64 = 5
+/// Rincón de sombra: una rama caída, musgo o musgo con hongos (`nook_hue`). Van juntos para dibujarse en una sola llamada.
+const NOOK: u64 = 5
 const STONES: u64 = 6
 const LITTER: u64 = 7
 /// Lo que deja el mar: troncos y algas.
 const DRIFT: u64 = 8
 /// Flores de pradera: blancas y amarillas, y en otros manchones rojas con alguna violeta.
 const FLOWER: u64 = 9
-const SPECIES: u64 = 10
+/// Colchón de agujas.
+const NEEDLES: u64 = 10
+const SPECIES: u64 = 11
 
 /// Dos grupos de celdas: las matas (`SHORT`, `TALL` y `REED`) en celdas chicas, porque cambian de detalle con la distancia;
 /// lo demás en celdas grandes, para dibujar en pocas llamadas.
 const GROUPS: u64 = 2
 const GROUP_CELLS: [u32; 2] = [5, 2]
-const GROUP_FIRST: [u64; 3] = [0, 3, 10]
+const GROUP_FIRST: [u64; 3] = [0, 3, 11]
 
 // — Lo que define cuánto hay —
 
-/// Lugares por m² de cada especie, por cada mata por m² que se pide. Con 14: 2,7 altas, 1,1 juncos, 0,4 brezos, 0,35
-/// helechos, nada de musgo (de cerca, los almohadones parecían objetos), 1,5 grupos de piedritas, 1,1 de hojarasca y, donde hay
-/// flores, hasta 1,3 matas.
-const PLACES: [f64; 10] = [1.0, 0.19, 0.08, 0.03, 0.025, 0.0, 0.11, 0.08, 0.02, 0.095]
+/// Lugares por m² de cada especie, por cada mata por m² que se pide. Con 14: 2,7 altas, 1,1 juncos, 0,4 brezos, 0,5
+/// helechos, un rincón, 1,5 grupos de piedritas, 1,5 colchones de hojas y otro tanto de agujas (cada uno tapa más de un metro) y,
+/// donde hay flores, hasta 1,3 matas.
+const PLACES: [f64; 11] = [1.0, 0.19, 0.08, 0.03, 0.035, 0.07, 0.11, 0.11, 0.02, 0.095, 0.11]
+/// De los lugares de un rincón, cuántos pueden ser rama, musgo y hongos.
+const NOOK_PARTS: [f64; 3] = [0.26, 0.57, 0.17]
 /// Metros alrededor de un árbol o de una piedra en los que el pasto cambia.
 const TREE_REACH: f64 = 3.4
 const ROCK_REACH: f64 = 1.7
+/// Hasta dónde caen las hojas y las agujas de un árbol.
+const CANOPY_REACH: f64 = 5.2
+/// Lo que hay de cada cosa en el bosque lejos de los troncos. Disimula además el borde del sector, donde no se sabe qué árbol hay del
+/// otro lado: con menos, la hojarasca se corta en línea recta.
+const FALLEN_BASE: f64 = 0.45
 /// Lado de los manchones de pasto tupido y ralo, y de brezo, en metros.
 const PATCH_SIZE: f64 = 5.0
 const HEATH_SIZE: f64 = 13.0
@@ -74,6 +84,9 @@ priv struct Soil {
     tree: f64 = 0.0
     /// Contra una piedra.
     stone: f64 = 0.0
+    /// Bajo un árbol de hoja ancha y bajo un pino.
+    leaves: f64 = 0.0
+    needles: f64 = 0.0
     /// Manchones.
     tuft: f64 = 0.0
     heath: f64 = 0.0
@@ -195,6 +208,27 @@ priv fn rock_radius(kind: u8) -> f64 {
 
 priv fn share_of(s: amon.worldgen.Sector, at: u64) -> f64 { s.materials[at].to_f64() / 255.0 }
 
+/// Anota qué cae alrededor de cada árbol, según el que se dibuja ahí (`species`).
+priv fn drop_leaves(s: amon.worldgen.Sector, x0: f64, z0: f64, size: u32, biomes: [u8], mut out: Vec<Soil>) {
+    for i in 0..s.props.kind.len() {
+        if !is_tree(s.props.kind[i]) || s.props.kind[i] == amon.worldgen.PropKind.DEAD_TREE || s.props.kind[i] == amon.worldgen.PropKind.BUSH { continue }
+        let look = look_at(s.props, i, x0, z0, size.to_f64(), biomes)
+        if look.kind == CACTUS { continue }
+        let broad = look.kind > amon.worldgen.PropKind.PINE_C
+        let px = s.props.x[i].to_f64() - x0
+        let pz = s.props.z[i].to_f64() - z0
+        for iz in (unit((pz - CANOPY_REACH) / 64.0) * 64.0).floor().to_u64()..(unit((pz + CANOPY_REACH) / 64.0) * 64.0).floor().to_u64() + 1 {
+            for ix in (unit((px - CANOPY_REACH) / 64.0) * 64.0).floor().to_u64()..(unit((px + CANOPY_REACH) / 64.0) * 64.0).floor().to_u64() + 1 {
+                let dx = ix.to_f64() - px
+                let dz = iz.to_f64() - pz
+                let near = ramp(CANOPY_REACH, 1.2, (dx * dx + dz * dz).sqrt())
+                let at = iz * SECTOR_SIDE + ix
+                if broad { if near > out[at].leaves { out[at].leaves = near } } else if near > out[at].needles { out[at].needles = near }
+            }
+        }
+    }
+}
+
 /// El suelo del sector, 65 × 65 a 1 m.
 priv fn read_soil(size: u32, s: amon.worldgen.Sector, biomes: [u8]) -> Vec<Soil> {
     // La tierra pelada de alrededor de los caminos y las lomas también da pasto; el ripio, no.
@@ -245,6 +279,7 @@ priv fn read_soil(size: u32, s: amon.worldgen.Sector, biomes: [u8]) -> Vec<Soil>
             out[at].edge = unit(4.0 * around * (1.0 - around)) * (1.0 - out[at].path)
         }
     }
+    drop_leaves(s, x0, z0, size, biomes, mut out)
     for i in 0..s.props.kind.len() {
         let kind = s.props.kind[i]
         let rock = rock_radius(kind) * s.props.scale[i].to_f64()
@@ -294,6 +329,22 @@ priv fn flower_hue(g: Soil, r: f64) -> f64 {
     if r * (red + pale + 0.001) < red { if r * 7.0 - (r * 7.0).floor() < 0.84 { 0.62 } else { 0.9 } } else if r * 9.0 - (r * 9.0).floor() < 0.68 { 0.12 } else { 0.38 }
 }
 
+/// Probabilidad de que en un rincón haya una rama caída, musgo solo o musgo con hongos.
+priv fn nook_share(g: Soil) -> [f64; 3] {
+    let open = 1.0 - unit(g.path + g.rock)
+    let branch = open * (0.3 * g.forest + 0.55 * g.tree) * (1.0 - 0.4 * g.snow) * (1.0 - 0.5 * g.arid)
+    let moss = open * unit(0.12 * g.forest + 0.6 * g.tree + 0.6 * g.stone) * ramp(0.34, 0.62, g.tuft) * (1.0 - g.arid) * (1.0 - 0.85 * g.snow) * (1.0 - g.sand)
+    let mushroom = open * g.forest * (0.25 + 0.75 * g.tree) * ramp(0.42, 0.6, 1.0 - g.heath) * (1.0 - g.arid) * (1.0 - g.snow)
+    [branch * NOOK_PARTS[0], moss * NOOK_PARTS[1], mushroom * NOOK_PARTS[2]]
+}
+
+/// Qué hay en un rincón, como lo lee `CARDS_VERTEX`: hasta un tercio, la rama; hasta dos, musgo, y más allá, con hongos.
+priv fn nook_hue(g: Soil, r: f64) -> f64 {
+    let s = nook_share(g)
+    let at = r * (s[0] + s[1] + s[2])
+    if at < s[0] { 0.16 } else if at < s[0] + s[1] { 0.5 } else { 0.84 }
+}
+
 /// Probabilidad de que un lugar de la especie quede ocupado.
 priv fn chance(species: u64, g: Soil) -> f64 {
     let open = 1.0 - unit(g.path + g.rock)
@@ -302,12 +353,13 @@ priv fn chance(species: u64, g: Soil) -> f64 {
         TALL => g.plant * (0.16 + 0.64 * ramp(0.5, 0.72, g.tuft) + 0.6 * g.edge + 0.55 * g.stone + 0.2 * g.tree) * (1.0 - 0.6 * g.forest),
         REED => open * ramp(0.25, 0.7, g.plant) * g.wet * (0.3 + 0.7 * ramp(0.4, 0.6, g.tuft)) * (1.0 - g.edge),
         HEATHER => g.plant * (0.9 * ramp(0.5 - 0.16 * g.tundra, 0.66 - 0.12 * g.tundra, g.heath) + 0.12 * g.stone) * (1.0 - g.arid) * (1.0 - 0.6 * g.forest) * (1.0 - 0.7 * g.edge),
-        FERN => open * (g.forest * (0.2 + 0.75 * ramp(0.4, 0.6, g.heath)) + 0.25 * g.tree) * (1.0 - g.edge) * (1.0 - g.arid) * (1.0 - g.snow),
-        MOSS => open * (0.35 * g.forest + 0.3 * g.tree + 0.55 * g.stone) * (0.35 + 0.9 * g.tuft),
+        FERN => open * (g.forest * (0.25 + 0.75 * ramp(0.4, 0.6, g.heath)) + 0.3 * g.tree) * (1.0 - g.edge) * (1.0 - g.arid) * (1.0 - g.snow),
+        NOOK => nook_share(g)[0] + nook_share(g)[1] + nook_share(g)[2],
+        NEEDLES => open * (1.05 * g.needles + FALLEN_BASE * g.forest * (1.0 - g.leaves)) * (1.0 - 0.55 * g.snow) * (1.0 - g.arid),
         STONES => 0.34 * g.path + 0.5 * g.rock + 0.6 * g.edge + 0.25 * g.stone + g.sand * (0.25 * ramp(0.35, 0.62, g.tuft) + 0.75 * g.shore) + 0.05 * g.forest + 0.03 * g.plant + (0.08 + 0.26 * ramp(0.4, 0.7, g.heath)) * g.arid + 0.1 * g.tundra + (0.05 + 0.16 * ramp(0.5, 0.7, g.heath)) * g.snow,
         FLOWER => bloom(g) * (1.0 - g.arid) * (1.0 - g.snow) * (1.0 - 0.75 * g.tundra) * (ramp(0.46, 0.6, g.daisy) + 0.6 * ramp(0.54, 0.68, g.poppy)),
         DRIFT => g.sand * (0.12 + 0.6 * ramp(0.5, 0.7, g.heath)),
-        _ => open * (0.6 * g.forest + 0.8 * g.tree),
+        _ => open * (1.05 * g.leaves + FALLEN_BASE * g.forest * (1.0 - g.needles)) * (1.0 - 0.7 * g.snow) * (1.0 - unit(g.arid * 2.0)) * (1.0 - 0.3 * g.tundra),
     }
 }
 
@@ -321,9 +373,9 @@ priv fn size_of(species: u64, g: Soil, r: f64) -> f64 {
         HEATHER => 0.75 + 0.5 * r,
         FERN => 0.7 + 0.55 * r,
         FLOWER => 0.78 + 0.35 * r,
-        MOSS => 0.6 + 0.8 * r * r,
+        NOOK => 0.6 + 0.7 * r,
         STONES => 0.65 + 0.6 * r * r,
-        _ => 0.85 + 0.3 * r,
+        _ => 0.85 + 0.45 * r,
     }
     if v > 1.75 { 1.75 } else { v }
 }
@@ -392,7 +444,7 @@ pub fn scatter_ground(size: u32, s: amon.worldgen.Sector, per_metre: f64, roads:
                         tint.push(byte_of(gx / 2.8 + 0.5))
                         tint.push(byte_of(gz / 2.8 + 0.5))
                         // Los cascotes de ladrillo, solo al borde del camino.
-                        tint.push(byte_of(if species == FLOWER { flower_hue(g, r) } else if species == STONES && g.edge < 0.3 { r * 0.78 } else { r }))
+                        tint.push(byte_of(if species == FLOWER { flower_hue(g, r) } else if species == NOOK { nook_hue(g, r) } else if species == STONES && g.edge < 0.3 { r * 0.78 } else { r }))
                     }
                     tint.push(0)
                     if y < low { low = y }

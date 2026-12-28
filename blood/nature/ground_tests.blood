@@ -41,7 +41,7 @@ priv fn cells_of(w: amon.worldgen.World, sx: u32, sz: u32, per_metre: f64) -> Ve
 
 test "el mismo sector da siempre lo mismo, entra en su celda y se apoya en el suelo" {
     let w = amon.worldgen.create_world(SOIL_WORLD)
-    let seen: [u64; 10] = [0; 10]
+    let seen: [u64; 11] = [0; 11]
     // El último es playa: ahí está lo que deja el mar.
     for (sx, sz) in [(10u32, 12u32), (16, 16), (22, 14), (13, 20), (8, 17), (9, 7)] {
         let s = amon.worldgen.generate_sector(w, sx, sz)
@@ -84,20 +84,53 @@ test "tupido en el pasto, ralo en el camino, y cada cosa en su lugar" {
     let g = Soil { plant: 0.95, tuft: 0.5 }
     let road = Soil { path: 1.0, tuft: 0.5 }
     let side = Soil { plant: 0.9, path: 0.2, edge: 0.9, tuft: 0.5 }
-    let wood = Soil { plant: 0.4, forest: 1.0, tree: 0.6, tuft: 0.5, heath: 0.6 }
+    let wood = Soil { plant: 0.4, forest: 1.0, tree: 0.6, tuft: 0.6, heath: 0.6, leaves: 0.9 }
     let rock = Soil { plant: 0.9, stone: 1.0, tuft: 0.5 }
     assert chance(SHORT, g) > 0.75 && chance(SHORT, road) == 0.0 && chance(SHORT, side) > chance(SHORT, g)
     assert chance(TALL, side) > chance(TALL, g) * 3.0 && chance(TALL, rock) > chance(TALL, g) * 2.5
     assert size_of(SHORT, side, 0.5) > size_of(SHORT, g, 0.5) && size_of(SHORT, rock, 0.5) > size_of(SHORT, g, 0.5)
     assert chance(FERN, wood) > 0.4 && chance(FERN, g) == 0.0 && chance(LITTER, wood) > 0.8 && chance(LITTER, g) == 0.0
-    assert chance(MOSS, rock) > 0.3 && chance(MOSS, road) == 0.0 && chance(HEATHER, road) == 0.0
+    assert chance(NOOK, rock) > 0.15 && chance(NOOK, wood) > 0.25 && chance(NOOK, road) == 0.0 && chance(HEATHER, road) == 0.0
     assert chance(STONES, road) > 0.3 && chance(STONES, side) > chance(STONES, road) && chance(STONES, g) < 0.05
+    // Agujas bajo los pinos y hojas bajo los demás; en la nieve asoma poco y en el camino no queda nada.
+    let pines = Soil { needles: 0.9, leaves: 0.0, ..wood }
+    assert chance(NEEDLES, pines) > 0.8 && chance(LITTER, pines) < 0.1 && chance(NEEDLES, wood) < 0.1 && chance(NEEDLES, g) == 0.0
+    assert chance(NEEDLES, Soil { snow: 1.0, ..pines }) < chance(NEEDLES, pines) * 0.5 && chance(NEEDLES, Soil { path: 1.0, ..pines }) == 0.0
+    assert chance(NOOK, g) == 0.0
+    // Contra una piedra, solo musgo; en el árido, solo ramas; hongos, en lo húmedo del bosque.
+    let damp = Soil { heath: 0.2, ..wood }
+    let dry = Soil { arid: 1.0, ..wood }
+    for i in 0u32..20 {
+        let r = (i.to_f64() + 0.5) / 20.0
+        assert nook_hue(rock, r) == 0.5 && nook_hue(dry, r) == 0.16 && nook_hue(wood, r) != 0.84
+    }
+    assert nook_hue(damp, 0.01) == 0.16 && nook_hue(damp, 0.5) == 0.5 && nook_hue(damp, 0.99) == 0.84
     // El ruido de los manchones no tiene saltos, tampoco en las coordenadas negativas.
     for i in 0u32..400 {
         let x = i.to_f64() * 0.1 - 20.0
         assert (patches(x, -3.3, PATCH_SIZE, 11) - patches(x + 0.1, -3.3, PATCH_SIZE, 11)).abs() < 0.05
     }
     assert packed_slope(0.0) == 7 && packed_slope(9.0) == 14 && packed_slope(-9.0) == 0
+}
+
+test "las hojas y las agujas caen alrededor de su árbol" {
+    let w = amon.worldgen.create_world(SOIL_WORLD)
+    let trees: [f64; 2] = [0.0; 2]
+    for (sx, sz) in [(22u32, 14u32), (16, 16), (13, 20)] {
+        let s = amon.worldgen.generate_sector(w, sx, sz)
+        let x0 = sx.to_f64() * 64.0 - 1024.0
+        let z0 = sz.to_f64() * 64.0 - 1024.0
+        let soil = read_soil(2048, s, [])
+        for i in 0..s.props.kind.len() {
+            if s.props.kind[i] > amon.worldgen.PropKind.PINE_C { continue }
+            let which: u64 = if look_at(s.props, i, x0, z0, 2048.0, []).kind > amon.worldgen.PropKind.PINE_C { 0 } else { 1 }
+            let g = soil[round_up_half(s.props.z[i].to_f64() - z0).to_u64() * SECTOR_SIDE + round_up_half(s.props.x[i].to_f64() - x0).to_u64()]
+            assert (if which == 0 { g.leaves } else { g.needles }) > 0.95
+            trees[which] += 1.0
+        }
+    }
+    // En la prueba tiene que haber de los dos.
+    assert trees[0] > 5.0 && trees[1] > 5.0
 }
 
 /// Alto y radio de una forma.
@@ -117,8 +150,9 @@ test "medidas: matas de 25 cm a 1,1 m y nada suelto que parezca un obstáculo" {
     let short = reach_of_shape(ground_shape(SHORT, 0)).0
     let tall = reach_of_shape(ground_shape(TALL, 0)).0
     assert short * 0.8 > 0.2 && short * 1.75 < 0.8 && tall * 0.72 > 0.6 && tall * 1.22 < 1.2
-    assert reach_of_shape(ground_shape(STONES, 0)).0 * 1.25 < 0.1 && reach_of_shape(ground_shape(LITTER, 0)).0 * 1.15 < 0.1
-    assert reach_of_shape(ground_shape(MOSS, 0)).0 * 1.4 < 0.12
+    assert reach_of_shape(ground_shape(STONES, 0)).0 * 1.25 < 0.1 && reach_of_shape(ground_shape(LITTER, 0)).0 * 1.3 < 0.1
+    assert reach_of_shape(ground_shape(NEEDLES, 0)).0 * 1.3 < 0.1
+    assert reach_of_shape(ground_shape(NOOK, 0)).0 * 1.3 < 0.15
     assert reach_of_shape(ground_shape(HEATHER, 0)).0 * 1.25 < 0.55 && reach_of_shape(ground_shape(FERN, 0)).0 * 1.25 < 0.5
     for r in STONE_RADII { assert r * 2.0 * 1.12 * 1.36 * 1.25 < 0.23 }
     for species in 0..SPECIES {
@@ -129,8 +163,10 @@ test "medidas: matas de 25 cm a 1,1 m y nada suelto que parezca un obstáculo" {
             for v in g.position { assert v.is_finite() }
             for v in g.normal { assert v.is_finite() }
             // Lo que falta en una malla de menos detalle ya estaba achicado a cero.
-            for i in 0..g.count() { assert (if species < GROUP_FIRST[1] { g.normal[i * 3 + 1] } else { g.uv[i * 2] }).to_f64() < LEVEL_SHARE[level] }
+            for i in 0..g.count() { assert (if species < GROUP_FIRST[1] { g.normal[i * 3 + 1] } else if on_sheet(species) { g.color[i * 4 + 1] } else { g.uv[i * 2] }).to_f64() < LEVEL_SHARE[level] }
             if species >= GROUP_FIRST[1] { assert g.color.len() == g.count() * 4 }
+            // Ninguna punta se sale de la lámina.
+            if on_sheet(species) { for v in g.uv { assert v >= 0.0f32 && v <= 1.0f32 } }
         }
     }
 }
@@ -164,6 +200,11 @@ test "adentro de una fundación no crece nada, y afuera sí" {
         let p = amon.gfx.Mat4.at(amon.gfx.vec3(10.0, 0.0, -4.0), 0.6).point(amon.gfx.vec3(lx, 0.0, lz))
         assert floor_covers(square, p.x, p.z) == in_square && floor_covers(triangle, p.x, p.z) == in_triangle
     }
+    // Un colchón o una rama, que son anchos, se sacan desde más afuera que una mata.
+    let beside = amon.gfx.Mat4.at(amon.gfx.vec3(10.0, 0.0, -4.0), 0.6).point(amon.gfx.vec3(1.9, 0.0, 0.0))
+    for (species, gone) in [(SHORT, false), (FERN, false), (STONES, false), (LITTER, true), (NEEDLES, true), (NOOK, true)] {
+        assert turned_covers(square, square.yaw.cos(), square.yaw.sin(), beside.x, beside.z, floor_margin(species)) == gone
+    }
 }
 
 /// Triángulos y llamadas de lo que se ve parado en un lugar, con las mismas cuentas que `Grass.frame`.
@@ -182,8 +223,9 @@ priv fn cost_at(cells: Vec<(u32, u32, Vec<ReadCell>)>, sizes: Vec<u64>, quality:
             let half = (c.high - c.low) / 2.0 + 0.6
             if level > 2 || !frustum.sphere(amon.gfx.Sphere { center: amon.gfx.vec3(cx + side / 2.0, c.low + half, cz + side / 2.0), radius: (side * side / 2.0 + half * half).sqrt() + 0.5 }) { continue }
             for k in 0..c.counts.len() {
-                if c.counts[k] == 0 { continue }
-                triangles += copies_at(quality, c.group, away, c.counts[k]).to_u64() * sizes[(GROUP_FIRST[c.group] + k) * 3 + level]
+                let copies = if c.counts[k] == 0 { 0 } else { drawn_at(quality, c.group, GROUP_FIRST[c.group] + k, away, c.counts[k]) }
+                if copies == 0 { continue }
+                triangles += copies.to_u64() * sizes[(GROUP_FIRST[c.group] + k) * 3 + level]
                 calls += 1
             }
         }
@@ -218,7 +260,7 @@ test "costo en calidad media: hasta 1,2 millones de triángulos" {
 
 test "los shaders del suelo se arman, y la sombra lleva la misma deformación" {
     for quality in 0u64..4 {
-        for m in [grass_material(quality, Vec.filled(33, 0.1)), bits_material(quality)] {
+        for m in [grass_material(quality, Vec.filled(33, 0.1)), bits_material(quality), cards_material(quality, 1)] {
             for bits in [0u32, 16] {
                 let s = amon.gfx.material_source(m, bits, false)?
                 assert s.vertex.contains("groundWind( place.xz") && s.vertex.contains("crowdAt( away / reach )") && !s.vertex.contains("vec3( position )")

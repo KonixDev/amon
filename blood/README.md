@@ -61,6 +61,19 @@ La fase global tarda unos 20 ms más que en la versión 2 en 4 km. Para mirarlos
 - **Parajes** (`SiteKind` 9 a 17), en `worldgen/landmarks.blood`: 12 por cuadrante de 2 × 2 km, elegidos con todo lo demás ya puesto y al final de la lista, así que el número de los otros sitios no cambia. No tienen camino propio. El naufragio y la caleta van en la orilla, con el piso a 1,2 m del mar, y miran al agua (`seaward`).
 - **El llano de las pruebas del servidor** (`server/game/core/flat_tests.blood`) depende de la semilla: si un cambio lo arruina, hay que buscar otro.
 
+## El suelo del bosque
+
+Lo que hay tirado y lo que crece al ras: `nature/ground_scatter.blood` decide dónde (los colchones de hojas y los de agujas salen del árbol que se dibuja al lado, `look_at`; ramas, musgo y hongos son una sola especie, `NOOK`, para no sumar dibujos), `nature/ground_cards.blood` da la forma y `nature/grass.blood` lo dibuja. Todo lo que lleva textura sale de una sola lámina recortada, `assets/terrain/litter.webp`; la arma `bun tools/assets/src/build.ts litter`, y si se mueve un recorte (`REGIONS`) hay que copiarlo en `nature/ground_sheet.blood`.
+
+```sh
+bun blood/scripts/suelo.ts /tmp/amon-suelo antes=/tmp/antes ahora=blood/dist/client --calidad medium,ultra --caminar 8 --bolsa
+```
+
+Las mismas vistas de cerca en los cuatro biomas para cada versión, una caminata cuadro por cuadro y una bolsa tirada entre las hojas: algo que cayó al piso se tiene que seguir viendo.
+
+- Los colchones son planos y siguen la pendiente; para que un pozo no se los coma se acercan 3,5 cm al ojo (`MAT_PULL`), y por eso no puede ser más: taparían lo que está apoyado.
+- **Manchas negras en el suelo** = todos los materiales de un punto con peso cero. El ruido que rompe los bordes (`GROUND_RAGGED`, `GROUND_FRAYED`) puede borrar a la vez a los dos que se funden; `GROUND_LEAST` los devuelve.
+
 ## El mapa
 
 La G abre `ui/map.blood`. Los píxeles los pinta el Worker (`world/map_paint.blood`) con `generate_tile` y `forest_at`, y **el color del suelo sale de un solo lugar**, `map_color`: un material o un bioma nuevo se agrega ahí. `world/map_sheet.blood` decide qué trozos se piden: el mundo entero después de entrar, de a uno y detrás de todo lo demás; el detalle, al acercar. De la gente muestra solo al equipo.

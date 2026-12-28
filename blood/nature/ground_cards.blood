@@ -1,0 +1,277 @@
+/// Lo del suelo del bosque que se dibuja con la lámina (`ground_sheet`): helecho, colchón de hojas y de agujas, ramas caídas, hongos
+/// y musgo. Como en `ground_shapes`, cada parte lleva su turno y las mallas de menos detalle son las mismas sin las de turno alto.
+namespace amon.nature
+
+/// Lado del colchón de hojas y del de agujas en metros, con la copia en escala 1.
+const LEAF_MAT_SIDE: f64 = 1.16
+const NEEDLE_MAT_SIDE: f64 = 1.22
+/// Lo que se levantan del suelo; además el shader los acerca al ojo (`MAT_PULL`), para que un pozo del terreno no se los coma.
+const MAT_LIFT: f64 = 0.012
+/// `sway` de lo que está echado sobre el suelo.
+const LYING: f64 = -1.0
+/// Lo mismo para el colchón de agujas, que en la tundra no se dora como las hojas.
+const LYING_NEEDLES: f64 = -2.0
+/// `hue` de lo que en un rincón se ve solo a veces: con la rama, con el musgo o con los hongos.
+const WITH_BRANCH: f64 = 10.0
+const WITH_MOSS: f64 = 11.0
+const WITH_MUSHROOMS: f64 = 12.0
+
+/// Lo que comparten los vértices de una parte. `hue`: la copia que sortea más que esto la seca. `sway`: cuánto la mueve el
+/// viento, y también si es hoja (deja pasar la luz).
+@derive(Copy)
+priv struct Card { turn: f64, tone: f64 = 1.0, hue: f64 = NEVER, sway: f64 = 0.0 }
+
+/// Un vértice: `s` y `t`, de 0 a 1 en el recorte, con la `t` para abajo. En `color`: tono, turno, secado y viento.
+priv fn add_corner(mut g: amon.gfx.Geometry, p: amon.gfx.Vec3, n: amon.gfx.Vec3, at: Region, s: f64, t: f64, card: Card) -> u32 {
+    add_vertex(mut g, p, n.normalize())
+    g.uv.push(((at.x + at.w * s) / SHEET_SIDE).to_f32())
+    g.uv.push(((at.y + at.h * t) / SHEET_SIDE).to_f32())
+    for v in [card.tone, card.turn, card.hue, card.sway] { g.color.push(v.to_f32()) }
+    (g.count() - 1).to_u32()
+}
+
+priv fn add_face(mut g: amon.gfx.Geometry, a: u32, b: u32, c: u32) { for k in [a, b, c] { g.index.push(k) } }
+priv fn add_quad(mut g: amon.gfx.Geometry, a: u32, b: u32, c: u32, d: u32) {
+    add_face(mut g, a, b, c)
+    add_face(mut g, a, c, d)
+}
+
+const UP: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+
+/// Helecho: frondes arqueadas, cada una una tira doblada por el nervio.
+priv fn fern_card(share: f64) -> amon.gfx.Geometry {
+    let g = amon.gfx.Geometry {}
+    let fronds: u64 = 11
+    let steps: u64 = 5
+    for i in 0..fronds {
+        let turn = (i.to_f64() + 0.5) / fronds.to_f64()
+        if turn >= share { continue }
+        let yaw = i.to_f64() * 2.39996
+        // Las de afuera son más largas y están más echadas; las del medio, nuevas y paradas.
+        let young = spread(i, 0.7548)
+        let length = 0.74 - 0.24 * young + 0.1 * spread(i, 0.5698)
+        let rise = 0.86 + 0.34 * young
+        let ahead = amon.gfx.vec3(yaw.cos(), 0.0, yaw.sin())
+        let side = amon.gfx.vec3(-yaw.sin(), 0.0, yaw.cos())
+        let twist = (spread(i, 0.3247) - 0.5) * 0.7
+        let spot = frond_region(i)
+        let first = g.count().to_u32()
+        for k in 0..steps + 1 {
+            let t = k.to_f64() / steps.to_f64()
+            let here = amon.gfx.vec3(0.0, length * (rise * t - 0.76 * t * t) - 0.03 * (1.0 - t), 0.0).add_scaled(ahead, length * (0.2 * t + 0.66 * t * t)).add_scaled(side, length * twist * 0.3 * t * t)
+            let half = length * 0.15
+            let card = Card { turn, tone: 0.62 + 0.5 * t, hue: 0.82 + 0.17 * spread(i, 0.4142), sway: 0.2 * t * t + 0.01 }
+            let up = UP.add_scaled(ahead, 0.35)
+            for s in [-1.0f64, 0.0, 1.0] {
+                // Las pinas suben un poco desde el nervio: la fronde es un canalón.
+                let p = here.add_scaled(side, s * half).add(amon.gfx.vec3(0.0, s.abs() * half * 0.22, 0.0))
+                let _ = add_corner(mut g, p, up.add_scaled(side, s * -0.4), spot, 0.5 + s * 0.5, 1.0 - t, card)
+            }
+        }
+        for k in 0..steps {
+            let at = first + k.to_u32() * 3
+            add_quad(mut g, at, at + 1, at + 4, at + 3)
+            add_quad(mut g, at + 1, at + 2, at + 5, at + 4)
+        }
+    }
+    g
+}
+
+/// Un colchón echado: una grilla de 2 × 2, siempre presente.
+priv fn add_mat(mut g: amon.gfx.Geometry, side: f64, spot: Region, sway: f64) {
+    let first = g.count().to_u32()
+    for j in 0u64..3 {
+        for i in 0u64..3 {
+            let s = i.to_f64() / 2.0
+            let t = j.to_f64() / 2.0
+            let _ = add_corner(mut g, amon.gfx.vec3((s - 0.5) * side, MAT_LIFT, (t - 0.5) * side), UP, spot, s, t, Card { turn: 0.0, sway })
+        }
+    }
+    for j in 0u32..2 { for i in 0u32..2 { add_quad(mut g, first + j * 3 + i, first + j * 3 + i + 1, first + j * 3 + i + 4, first + j * 3 + i + 3) } }
+}
+
+/// Una hoja o ramita suelta, combada a lo largo. `curl`: cuánto se levantan las puntas, en partes del largo.
+priv fn add_loose(mut g: amon.gfx.Geometry, centre: amon.gfx.Vec3, yaw: f64, tilt: f64, roll: f64, long: f64, wide: f64, curl: f64, spot: Region, upright: bool, card: Card) {
+    let ahead = amon.gfx.vec3(yaw.cos(), tilt, yaw.sin()).normalize()
+    let side = amon.gfx.vec3(-yaw.sin(), roll, yaw.cos()).normalize()
+    let up = side.cross(ahead).normalize()
+    if up.y < 0.0 { up = up.scale(-1.0) }
+    let first = g.count().to_u32()
+    for k in 0u64..3 {
+        let t = k.to_f64() / 2.0
+        let bend = (t - 0.5) * 2.0
+        let here = centre.add_scaled(ahead, bend * long * 0.5).add_scaled(up, bend * bend * curl * long)
+        for s in [-1.0f64, 1.0] {
+            let n = up.add_scaled(ahead, bend * curl * -2.0)
+            let u = 0.5 + s * 0.5
+            let _ = if upright { add_corner(mut g, here.add_scaled(side, s * wide * 0.5), n, spot, u, 1.0 - t, card) } else { add_corner(mut g, here.add_scaled(side, s * wide * 0.5), n, spot, t, u, card) }
+        }
+    }
+    for k in 0u32..2 { add_quad(mut g, first + k * 2, first + k * 2 + 1, first + k * 2 + 3, first + k * 2 + 2) }
+}
+
+/// Hojarasca: un colchón de hojas y, encima, hojas sueltas dobladas que dan bulto de cerca.
+priv fn litter_card(share: f64) -> amon.gfx.Geometry {
+    let g = amon.gfx.Geometry {}
+    add_mat(mut g, LEAF_MAT_SIDE, LEAF_MAT, LYING)
+    let leaves: u64 = 18
+    for i in 0..leaves {
+        let turn = (i.to_f64() + 0.5) / leaves.to_f64()
+        if turn >= share { continue }
+        let place = i.to_f64() * 2.39996
+        // Algunas caen afuera del colchón: así no termina de golpe, como una alfombra.
+        let r = 0.95 * spread(i, 0.7548).sqrt()
+        let long = 0.075 + 0.04 * spread(i, 0.4142)
+        let centre = amon.gfx.vec3(place.cos() * r, 0.018 + 0.014 * spread(i, 0.5698), place.sin() * r)
+        add_loose(mut g, centre, i.to_f64() * 1.7, (spread(i, 0.3247) - 0.5) * 0.7, (spread(i, 0.618) - 0.5) * 0.8, long, long * 0.92, 0.1 + 0.16 * spread(i, 0.8191), leaf_region(i), true, Card { turn, tone: 0.75 + 0.5 * spread(i, 0.618), hue: 0.75 + 0.24 * spread(i, 0.5698) })
+    }
+    g
+}
+
+/// Bajo los pinos: colchón de agujas, ramitas y dos piñas acostadas.
+priv fn needle_card(share: f64) -> amon.gfx.Geometry {
+    let g = amon.gfx.Geometry {}
+    add_mat(mut g, NEEDLE_MAT_SIDE, NEEDLE_MAT, LYING_NEEDLES)
+    for i in 0u64..4 {
+        let turn = 0.1 + i.to_f64() * 0.24
+        if turn >= share { continue }
+        let place = i.to_f64() * 2.39996 + 0.8
+        let r = 0.2 + 0.36 * spread(i, 0.7548)
+        let long = 0.17 + 0.13 * spread(i, 0.4142)
+        add_loose(mut g, amon.gfx.vec3(place.cos() * r, 0.02, place.sin() * r), i.to_f64() * 1.9, 0.06, (spread(i, 0.618) - 0.5) * 0.3, long, long * 0.38, 0.05, sprig_region(i), false, Card { turn, tone: 0.85 + 0.3 * spread(i, 0.618), hue: 0.3 + 0.4 * spread(i, 0.5698) })
+    }
+    for i in 0u64..2 {
+        let turn = 0.2 + i.to_f64() * 0.35
+        if turn >= share { continue }
+        add_cone(mut g, i.to_f64() * 2.6 + 1.1, turn)
+    }
+    g
+}
+
+/// Una piña acostada: cuatro anillos, uno claro y uno oscuro, que se leen como escamas.
+priv fn add_cone(mut g: amon.gfx.Geometry, yaw: f64, turn: f64) {
+    let ahead = amon.gfx.vec3(yaw.cos(), 0.0, yaw.sin())
+    let side = amon.gfx.vec3(-yaw.sin(), 0.0, yaw.cos())
+    let centre = side.scale(0.24).add(amon.gfx.vec3(0.0, 0.02, 0.0))
+    let radii: [f64; 5] = [0.009, 0.026, 0.021, 0.022, 0.004]
+    for ring in 0u64..4 {
+        let near = centre.add_scaled(ahead, ring.to_f64() * 0.018 - 0.036)
+        add_limb(mut g, near, near.add_scaled(ahead, 0.018), radii[ring], radii[ring + 1], 5, ring.to_f64() * 0.1, ring.to_f64() * 0.1 + 0.08, Card { turn, tone: if ring % 2 == 0 { 1.25 } else { 0.7 } })
+    }
+}
+
+/// Un tramo de rama entre dos puntos, con la corteza a lo largo de `from_s` a `to_s`.
+priv fn add_limb(mut g: amon.gfx.Geometry, from: amon.gfx.Vec3, to: amon.gfx.Vec3, thick: f64, thin: f64, sides: u64, from_s: f64, to_s: f64, card: Card) {
+    let way = to.sub(from).normalize()
+    let side = way.cross(if way.y.abs() > 0.9 { amon.gfx.vec3(1.0, 0.0, 0.0) } else { UP }).normalize()
+    let up = side.cross(way)
+    let first = g.count().to_u32()
+    for k in 0..sides + 1 {
+        let a = k.to_f64() / sides.to_f64() * std.f64.TAU + 0.5
+        let n = side.scale(a.cos()).add_scaled(up, a.sin())
+        let _ = add_corner(mut g, from.add_scaled(n, thick), n, BARK_STRIP, from_s, k.to_f64() / sides.to_f64(), card)
+        let _ = add_corner(mut g, to.add_scaled(n, thin), n, BARK_STRIP, to_s, k.to_f64() / sides.to_f64(), card)
+    }
+    for k in 0..sides.to_u32() { add_quad(mut g, first + k * 2, first + k * 2 + 1, first + k * 2 + 3, first + k * 2 + 2) }
+}
+
+/// Una rama caída con sus horquetas, y un palito suelto al lado.
+priv fn add_branch(mut g: amon.gfx.Geometry, share: f64) {
+    let main = Card { turn: 0.0, hue: WITH_BRANCH }
+    let a = amon.gfx.vec3(-0.52, 0.016, 0.03)
+    let b = amon.gfx.vec3(-0.16, 0.034, -0.045)
+    let c = amon.gfx.vec3(0.17, 0.028, 0.02)
+    let d = amon.gfx.vec3(0.55, 0.014, -0.03)
+    add_limb(mut g, a, b, 0.019, 0.016, 5, 0.0, 0.33, main)
+    add_limb(mut g, b, c, 0.016, 0.012, 5, 0.33, 0.66, main)
+    add_limb(mut g, c, d, 0.012, 0.004, 4, 0.66, 1.0, main)
+    let forks: [(amon.gfx.Vec3, amon.gfx.Vec3, f64, f64); 5] = [
+        (b, amon.gfx.vec3(0.05, 0.085, -0.26), 0.01, 0.05), (c, amon.gfx.vec3(0.36, 0.06, 0.2), 0.008, 0.15), (amon.gfx.vec3(0.05, 0.085, -0.26), amon.gfx.vec3(0.23, 0.05, -0.33), 0.005, 0.4),
+        (amon.gfx.vec3(-0.3, 0.012, 0.3), amon.gfx.vec3(0.02, 0.016, 0.38), 0.007, 0.35), (amon.gfx.vec3(0.36, 0.06, 0.2), amon.gfx.vec3(0.5, 0.05, 0.19), 0.004, 0.7),
+    ]
+    for (from, to, thick, turn) in forks {
+        if turn < share { add_limb(mut g, from, to, thick, thick * 0.35, 3, 0.1, 0.6, Card { turn, tone: 0.85, hue: WITH_BRANCH }) }
+    }
+}
+
+/// Un grupo de hongos, en el centro de la copia (al alejarse, cada parte se achica hacia ahí): pie, sombrero abombado y laminillas abajo.
+priv fn add_mushrooms(mut g: amon.gfx.Geometry, share: f64) {
+    let heads: u64 = 5
+    let sides: u64 = 7
+    for i in 0..heads {
+        let turn = (i.to_f64() + 0.5) / heads.to_f64()
+        if turn >= share { continue }
+        let yaw = i.to_f64() * 2.39996
+        let r = if i == 0 { 0.0 } else { 0.035 + 0.075 * spread(i, 0.7548) }
+        let wide = 0.036 - 0.018 * spread(i, 0.5698)
+        let tall = 0.045 + 0.04 * spread(i, 0.4142)
+        let root = amon.gfx.vec3(yaw.cos() * r, -0.004, yaw.sin() * r)
+        let lean = amon.gfx.vec3(yaw.cos() * 0.22, 1.0, yaw.sin() * 0.22)
+        let head = root.add_scaled(lean, tall)
+        let card = Card { turn, tone: 0.75 + 0.45 * spread(i, 0.618), hue: WITH_MUSHROOMS }
+        // El pie toma lo claro de las laminillas.
+        let first = g.count().to_u32()
+        for k in 0u64..5 {
+            let a = k.to_f64() * std.f64.TAU / 4.0
+            let n = amon.gfx.vec3(a.cos(), 0.0, a.sin())
+            let _ = add_corner(mut g, root.add_scaled(n, wide * 0.27), n, CAP_GILLS, 0.5 + 0.1 * k.to_f64(), 0.95, Card { tone: 0.6, ..card })
+            let _ = add_corner(mut g, head.add_scaled(n, wide * 0.2), n, CAP_GILLS, 0.5 + 0.1 * k.to_f64(), 0.75, card)
+        }
+        for k in 0u32..4 { add_quad(mut g, first + k * 2, first + k * 2 + 1, first + k * 2 + 3, first + k * 2 + 2) }
+        let top = add_corner(mut g, head.add(amon.gfx.vec3(0.0, wide * 0.55, 0.0)), lean, CAP_TOP, 0.5, 0.5, card)
+        let under = add_corner(mut g, head.add(amon.gfx.vec3(0.0, wide * 0.02, 0.0)), amon.gfx.vec3(0.0, -1.0, 0.0), CAP_GILLS, 0.5, 0.5, Card { tone: 0.5, ..card })
+        let ring = g.count().to_u32()
+        for k in 0..sides + 1 {
+            let a = k.to_f64() / sides.to_f64() * std.f64.TAU
+            let out = amon.gfx.vec3(a.cos(), 0.0, a.sin())
+            let _ = add_corner(mut g, head.add_scaled(out, wide * 0.62).add(amon.gfx.vec3(0.0, wide * 0.4, 0.0)), out.add_scaled(UP, 1.3), CAP_TOP, 0.5 + a.cos() * 0.3, 0.5 + a.sin() * 0.3, card)
+            let _ = add_corner(mut g, head.add_scaled(out, wide).add(amon.gfx.vec3(0.0, wide * -0.06, 0.0)), out.add_scaled(UP, 0.25), CAP_TOP, 0.5 + a.cos() * 0.49, 0.5 + a.sin() * 0.49, card)
+            let _ = add_corner(mut g, head.add_scaled(out, wide * 0.98).add(amon.gfx.vec3(0.0, wide * -0.06, 0.0)), amon.gfx.vec3(0.0, -1.0, 0.0), CAP_GILLS, 0.5 + a.cos() * 0.48, 0.5 + a.sin() * 0.48, Card { tone: 0.7, ..card })
+        }
+        for k in 0..sides.to_u32() {
+            let at = ring + k * 3
+            add_face(mut g, top, at + 3, at)
+            add_quad(mut g, at, at + 3, at + 4, at + 1)
+            add_face(mut g, under, at + 2, at + 5)
+        }
+    }
+}
+
+/// Musgo: un almohadón bajo con el borde mordido y otro más chico al lado.
+priv fn add_moss(mut g: amon.gfx.Geometry, share: f64) {
+    let sides: u64 = 9
+    for i in 0u64..2 {
+        let turn = i.to_f64() * 0.35
+        if turn >= share { continue }
+        let radius = 0.31 - 0.1 * i.to_f64()
+        let tall = 0.05 - 0.014 * i.to_f64()
+        let centre = if i == 0 { amon.gfx.vec3(-0.2, -0.004, 0.14) } else { amon.gfx.vec3(0.07, -0.004, 0.3) }
+        let card = Card { turn, tone: 1.0 - 0.1 * i.to_f64(), hue: WITH_MOSS }
+        let top = add_corner(mut g, centre.add(amon.gfx.vec3(0.0, tall + 0.008, 0.0)), UP, MOSS_MAT, 0.5, 0.5, card)
+        let first = g.count().to_u32()
+        for ring in 1u64..4 {
+            let r = ring.to_f64() / 3.0
+            for k in 0..sides + 1 {
+                let a = k.to_f64() / sides.to_f64() * std.f64.TAU
+                // Abollado, y con el borde apenas arriba del suelo.
+                let lump = 1.0 + 0.22 * (a * 2.0 + i.to_f64() * 2.0).sin() * r
+                let p = amon.gfx.vec3(a.cos() * radius * r, tall * (1.0 - r * r) * lump + 0.008, a.sin() * radius * r)
+                let _ = add_corner(mut g, p.add(centre), amon.gfx.vec3(a.cos() * r * 0.5, 1.0, a.sin() * r * 0.5), MOSS_MAT, 0.5 + a.cos() * r * 0.5, 0.5 + a.sin() * r * 0.5, Card { tone: card.tone * (1.0 - 0.18 * r), ..card })
+            }
+        }
+        let across = sides.to_u32() + 1
+        for k in 0..sides.to_u32() {
+            add_face(mut g, top, first + k + 1, first + k)
+            for ring in 0u32..2 { add_quad(mut g, first + ring * across + k, first + ring * across + k + 1, first + (ring + 1) * across + k + 1, first + (ring + 1) * across + k) }
+        }
+    }
+}
+
+/// Un rincón de sombra: las tres cosas en una malla, y el shader deja las que tocan.
+priv fn nook_card(share: f64) -> amon.gfx.Geometry {
+    let g = amon.gfx.Geometry {}
+    add_branch(mut g, share)
+    add_moss(mut g, share)
+    add_mushrooms(mut g, share)
+    g
+}

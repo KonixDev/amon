@@ -8,6 +8,7 @@ import { buildGuards } from './guards.ts'
 import { buildHands } from './hands.ts'
 import { buildIcons } from './icons.ts'
 import { buildArms, buildFood, buildHandfuls, buildPlaceables } from './items.ts'
+import { buildLitter } from './litter.ts'
 import { MANIFEST_PATH, buildManifest, totalBytes } from './manifest.ts'
 import { ASSETS_DIR, ensureDir } from './paths.ts'
 import { buildPieces } from './pieces.ts'
@@ -20,6 +21,7 @@ import { buildWild } from './wild.ts'
 
 const GROUPS: Readonly<Record<string, () => Promise<void>>> = {
   terrain: buildTerrain,
+  litter: buildLitter,
   trees: buildTrees,
   rocks: buildRocks,
   wild: buildWild,

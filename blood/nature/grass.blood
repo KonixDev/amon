@@ -1,6 +1,6 @@
-/// Lo que cubre el suelo cerca del ojo: matas de pasto, brezo, helecho, musgo, piedritas y hojarasca. Las celdas se
-/// reciclan; el color sale en parte del suelo que tienen debajo. Qué va en cada lugar: `ground_scatter`; las formas:
-/// `ground_shapes`. Nada de esto choca.
+/// Lo que cubre el suelo cerca del ojo: matas de pasto, brezo, helecho, musgo, piedritas, hojarasca, ramas y hongos. Las celdas
+/// se reciclan; el color sale en parte del suelo que tienen debajo. Qué va en cada lugar: `ground_scatter`; las formas:
+/// `ground_shapes` y, las que llevan textura, `ground_cards`. Nada de esto choca.
 namespace amon.nature
 
 // — Cuánto y hasta dónde, por `Settings.grass` (0 a 3) —
@@ -22,6 +22,8 @@ const BITS_CASTS: f64 = 0.55
 /// ninguna en el borde. Cada una se achica en su momento.
 const CROWD_BLADES: [f64; 3] = [0.2, 0.7, 0.4]
 const CROWD_BITS: [f64; 3] = [0.35, 0.75, 0.5]
+/// Parte de `BITS_REACH` hasta la que se dibujan los rincones: el musgo y los hongos, de más lejos, no se distinguen.
+const NOOK_REACH: f64 = 0.6
 /// La hoja se ensancha con la distancia (por metro) para no bajar de un píxel.
 const WIDEN: f64 = 0.075
 
@@ -252,14 +254,88 @@ reflectedLight.directDiffuse += keyLightColor * cascadeShadow * diffuseColor.rgb
 "#
 const BITS_AO: str = "reflectedLight.indirectDiffuse *= mix( 0.8, 1.0, vBit.x );\nreflectedLight.indirectSpecular *= vBit.x;\n"
 
+const CARDS_PARS_VERTEX: str = r#"
+attribute vec4 place;
+attribute vec4 tint;
+#ifdef DEPTH_PASS
+	attribute vec4 color;
+#endif
+uniform float reach;
+uniform float level;
+uniform float nookReach;
+uniform vec3 crowd;
+varying vec4 vDry;
+varying vec4 vBit;
+varying vec2 vSpot;
+// Metros que lo echado se acerca al ojo, sin moverse en pantalla: así un pozo del terreno no se lo come.
+#define MAT_PULL 0.035
+"#
+/// `uv` es el lugar en la lámina; en `color`, tono, turno de la parte, desde qué azar está seca y cuánto la mueve el viento
+/// (−1 = hojas echadas sobre el suelo; −2 = agujas).
+const CARDS_VERTEX: str = r#"
+float keep = smoothstep( tint.w, tint.w + 0.12, color.b > 9.5 ? crowdAt( min( away / ( reach * nookReach ), 1.0 ) ) : crowdAt( away / reach ) );
+float fine = 1.1 - 0.6 * smoothstep( level * 0.5, max( level, 0.01 ), away );
+// Sobre la roca no crece ni se junta nada.
+keep *= 1.0 - step( 0.35, cragMask( normalize( vec3( - slope.x, 1.0, - slope.y ) ), texture2D( noiseMap, place.xz * 0.0037 ), texture2D( noiseMap, place.xz * 0.029 ), texture2D( noiseMap, place.xz * 0.083 ) ) );
+// En un rincón se ve la rama, el musgo o el musgo con hongos.
+if ( color.b > 9.5 ) keep *= color.b < 10.5 ? step( tint.z, 0.33 ) : step( color.b < 11.5 ? 0.33 : 0.67, tint.z );
+vec3 transformed = position * place.w * keep * smoothstep( color.g, color.g + 0.1, fine );
+transformed.xz = turn * transformed.xz;
+float height = transformed.y;
+transformed.y += dot( slope, transformed.xz );
+float sway = max( color.a, 0.0 );
+#ifndef DEPTH_PASS
+	vec4 land = biomeOf( place.xz );
+	vColor = vec4( vec3( color.r * ( 0.8 + 0.4 * fract( dice * 7.0 ) ) ), 1.0 );
+	// Lo seco pierde el verde. En la tundra las plantas viran al óxido y en el árido todo queda pajizo.
+	vDry = vec4( vec3( 1.75, 1.0, 0.5 ) * ( 0.8 + 0.5 * fract( dice * 11.0 ) ), step( color.b, tint.z ) * 0.9 );
+	if ( sway > 0.0 ) vDry = mix( vDry, vec4( 2.0, 0.85, 0.32, 0.85 ), land.z * 0.7 );
+	// Las hojas de los abedules de la tundra caen doradas.
+	else if ( ( color.a < 0.0 && color.a > - 1.5 ) || ( color.b > 0.72 && color.b < 1.0 ) ) vDry = mix( vDry, vec4( 2.5, 1.3, 0.3, 0.75 ), land.z );
+	vDry = mix( vDry, vec4( 1.65, 1.2, 0.72, 0.8 ), land.y * 0.75 );
+	vBit = vec4( color.a < 0.0 ? 1.0 : smoothstep( -0.02, 0.05, height ), min( sway * 20.0, 1.0 ), height, land.w );
+	vSpot = place.xz + transformed.xz;
+#endif
+transformed.xz += WIND_WAY * groundWind( place.xz, dice ).x * sway;
+transformed += place.xyz;
+"#
+const CARDS_PULL: str = r#"
+#ifndef DEPTH_PASS
+if ( color.a < 0.0 ) gl_Position = projectionMatrix * vec4( mvPosition.xyz * ( 1.0 - MAT_PULL / max( length( mvPosition.xyz ), 0.2 ) ), 1.0 );
+#endif
+"#
+const CARDS_PARS_FRAGMENT: str = r#"
+varying vec4 vDry;
+varying vec4 vBit;
+varying vec2 vSpot;
+uniform vec2 through;
+"#
+/// De lejos los mapas chicos promedian la transparencia con lo vacío: se la sube, o el helecho desaparece.
+const CARDS_MAP: str = r#"
+{
+	vec4 card = texture2D( map, vMapUv, caveLook.w - 0.4 );
+	vec2 texels = fwidth( vMapUv ) * vec2( textureSize( map, 0 ) );
+	card.a *= 1.0 + 0.3 * clamp( log2( max( max( texels.x, texels.y ), 1.0 ) ), 0.0, 4.0 );
+	diffuseColor *= card;
+}
+"#
+const CARDS_COLOR: str = r#"
+float grain = texture2D( noiseMap, vSpot * 0.61 ).b;
+diffuseColor.rgb = mix( diffuseColor.rgb, dot( diffuseColor.rgb, vec3( 0.32, 0.6, 0.08 ) ) * vDry.rgb, vDry.a );
+diffuseColor.rgb *= mix( 0.82, 1.18, grain ) * mix( 0.6, 1.0, vBit.x ) * mix( 1.0, 0.6, weather.x );
+// En la nieve asoma de a pedazos.
+diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.52, 0.56, 0.62 ), smoothstep( 0.36, 0.54, texture2D( noiseMap, vSpot * 1.7 ).g ) * smoothstep( 0.3, 0.8, vBit.w ) * 0.92 );
+"#
+const CARDS_ROUGHNESS: str = "float roughnessFactor = mix( 0.88, 0.4, weather.x * ( 0.4 + 0.6 * grain ) );\n"
+
 /// Sectores con lugar reservado desde la carga: crear buffers mientras se corre se nota.
 const RESERVED_SECTORS: [u64; 4] = [9, 9, 12, 20]
 
 /// Lugar en la GPU para una celda: un buffer con el tope de cada especie, y sus mallas por especie y nivel.
 @derive(Copy)
-priv struct Patch { buffer: u32, meshes: [u32; 21] = [0; 21] }
+priv struct Patch { buffer: u32, meshes: [u32; 24] = [0; 24] }
 @derive(Copy)
-priv struct Placed { group: u64, at: u64, patch: Patch, counts: [u32; 7] = [0; 7], sx: u32, sz: u32, x: f64, z: f64, low: f64, high: f64, stale: bool = false }
+priv struct Placed { group: u64, at: u64, patch: Patch, counts: [u32; 8] = [0; 8], sx: u32, sz: u32, x: f64, z: f64, low: f64, high: f64, stale: bool = false }
 
 /// Los bytes de un sector, como llegaron: hacen falta para sacar y devolver lo que tapa un piso.
 priv struct Kept { sx: u32, sz: u32, cells: Vec<u8> }
@@ -272,12 +348,14 @@ pub struct FloorSpot { pub id: u32, pub x: f64, pub z: f64, pub yaw: f64, pub tr
 const FLOOR_HALF: f64 = 1.5
 const FLOOR_TRI_DEPTH: f64 = 2.598
 const FLOOR_MARGIN: f64 = 0.14
+/// El de los colchones, el musgo y las ramas, que cubren más de medio metro a cada lado.
+const MAT_MARGIN: f64 = 0.6
 
 pub struct Grass {
     priv quality: u64 = 1
     priv density: f64 = 0.0
-    /// Matas y lo demás.
-    priv materials: [u32; 2] = [0; 2]
+    /// Matas, lo de color liso y lo de la lámina (`material_of`).
+    priv materials: [u32; 3] = [0; 3]
     /// Forma de cada especie y nivel; 0 = ese nivel no existe.
     priv shapes: Vec<u32> = []
     priv placed: Vec<Placed> = []
@@ -360,6 +438,42 @@ priv fn bits_material(quality: u64) -> amon.gfx.Material {
     }
 }
 
+/// Helecho, musgo, hojarasca, agujas, ramas y hongos: la textura es la lámina del suelo.
+priv fn cards_material(quality: u64, sheet: u32) -> amon.gfx.Material {
+    amon.gfx.Material {
+        name: "suelo del bosque", roughness: 0.88, metalness: 0.0, side: .Double, shadow_side: .Some(.Double), soft_normal: true, sky_fog: true, vertex_colors: true, outdoors: true
+        map: sheet, alpha_test: 0.45
+        uniforms: [
+            numbers("nookReach", [NOOK_REACH])
+            numbers("reach", [BITS_REACH[quality]])
+            numbers("level", [BITS_LEVEL_FROM[quality]])
+            numbers("crowd", CROWD_BITS)
+            numbers("through", [THROUGH_ALWAYS, THROUGH_AGAINST])
+        ]
+        pieces: [
+            amon.gfx.replace_piece("pars_vertex", "$CARDS_PARS_VERTEX$GROUND_WIND$GROUND_CRAGS")
+            amon.gfx.replace_piece("beginnormal_vertex", BITS_NORMAL)
+            amon.gfx.replace_piece("begin_vertex", CARDS_VERTEX)
+            amon.gfx.after_piece("project_vertex", CARDS_PULL)
+            amon.gfx.replace_piece("pars_fragment", CARDS_PARS_FRAGMENT)
+            amon.gfx.replace_piece("map_fragment", CARDS_MAP)
+            amon.gfx.after_piece("color_fragment", CARDS_COLOR)
+            amon.gfx.replace_piece("roughnessmap_fragment", CARDS_ROUGHNESS)
+            amon.gfx.after_piece("lights_fragment_end", BITS_THROUGH)
+            amon.gfx.after_piece("aomap_fragment", BITS_AO)
+        ]
+    }
+}
+
+/// ¿Sale de la lámina?
+priv fn on_sheet(species: u64) -> bool { species == FERN || species == NOOK || species == LITTER || species == NEEDLES }
+/// Lugar en `Grass.materials`.
+priv fn material_of(species: u64) -> u64 { if species < GROUP_FIRST[1] { 0 } else if on_sheet(species) { 2 } else { 1 } }
+/// Echado sobre el suelo: no hace sombra.
+priv fn lies(species: u64) -> bool { species == LITTER || species == NEEDLES }
+/// Cuánto más allá de un piso no se dibuja nada de esta especie.
+priv fn floor_margin(species: u64) -> f64 { if lies(species) || species == NOOK { MAT_MARGIN } else { FLOOR_MARGIN } }
+
 priv fn quality_index(quality: u8) -> u64 { if quality > 3 { 3 } else { quality.to_u64() } }
 
 /// Niveles que puede pedir una calidad. En baja, la mata de 16 hojas no se usa nunca.
@@ -367,18 +481,21 @@ priv fn has_level(quality: u64, species: u64, level: u64) -> bool {
     if species < GROUP_FIRST[1] { level > 0 || LEVEL_FROM[quality][0] > 0.0 } else { level == 1 || (level == 0 && BITS_LEVEL_FROM[quality] > 0.0) }
 }
 
-/// `quality` = `Settings.grass`; `average` = color medio de cada capa del suelo, 11 × 3 (lineal), para teñir.
-pub fn Grass.new(mut r: amon.gfx.Renderer, quality: u8, average: Vec<f32>) -> Grass needs { amon.web.Gl } {
+/// `quality` = `Settings.grass`; `average` = color medio de cada capa del suelo, 11 × 3 (lineal), para teñir; `sheet` = la
+/// textura de `GroundSheet`.
+pub fn Grass.new(mut r: amon.gfx.Renderer, quality: u8, average: Vec<f32>, sheet: u32) -> Grass needs { amon.web.Gl } {
     let q = quality_index(quality)
     let blades = r.material(grass_material(q, average))
     let bits = r.material(bits_material(q))
+    let cards = r.material(cards_material(q, sheet))
     let shapes: Vec<u32> = []
     for species in 0..SPECIES {
         for level in 0u64..3 { shapes.push(if has_level(q, species, level) { r.geometry(ground_shape(species, level), amon.gfx.TRIANGLES) } else { 0 }) }
     }
-    let g = Grass { quality: q, density: DENSITY[q], materials: [blades, bits], shapes, free: [[], []] }
+    let g = Grass { quality: q, density: DENSITY[q], materials: [blades, bits, cards], shapes, free: [[], []] }
     r.prepare(amon.gfx.Draw { mesh: g.shapes[1], material: blades, cast: 1 })
     r.prepare(amon.gfx.Draw { mesh: g.shapes[GROUP_FIRST[1] * 3 + 1], material: bits, cast: 1 })
+    r.prepare(amon.gfx.Draw { mesh: g.shapes[FERN * 3 + 1], material: cards, cast: 1 })
     for group in 0..GROUPS {
         for _ in 0..RESERVED_SECTORS[q] * (GROUP_CELLS[group] * GROUP_CELLS[group]).to_u64() {
             let made = make_patch(g, mut r, group)
@@ -500,25 +617,25 @@ pub fn Grass.add(mut g: Grass, mut r: amon.gfx.Renderer, sx: u32, sz: u32, world
 }
 
 /// ¿El punto cae adentro del piso?
-priv fn floor_covers(f: FloorSpot, x: f64, z: f64) -> bool { turned_covers(f, f.yaw.cos(), f.yaw.sin(), x, z) }
+priv fn floor_covers(f: FloorSpot, x: f64, z: f64) -> bool { turned_covers(f, f.yaw.cos(), f.yaw.sin(), x, z, FLOOR_MARGIN) }
 
 /// Lo mismo con el coseno y el seno del giro ya calculados: se pregunta por cada mata de la celda.
-priv fn turned_covers(f: FloorSpot, c: f64, s: f64, x: f64, z: f64) -> bool {
+priv fn turned_covers(f: FloorSpot, c: f64, s: f64, x: f64, z: f64, margin: f64) -> bool {
     let dx = x - f.x
     let dz = z - f.z
     // Al espacio de la pieza: la inversa del giro alrededor de Y.
     let lx = dx * c - dz * s
     let lz = dx * s + dz * c
-    if !f.triangle { return lx.abs() < FLOOR_HALF + FLOOR_MARGIN && lz.abs() < FLOOR_HALF + FLOOR_MARGIN }
+    if !f.triangle { return lx.abs() < FLOOR_HALF + margin && lz.abs() < FLOOR_HALF + margin }
     // Base en z = 0 y punta en z = `FLOOR_TRI_DEPTH`.
-    lz > -FLOOR_MARGIN && lx.abs() < (FLOOR_TRI_DEPTH - lz) * 0.57735 + FLOOR_MARGIN * 1.1547
+    lz > -margin && lx.abs() < (FLOOR_TRI_DEPTH - lz) * 0.57735 + margin * 1.1547
 }
 
 /// Sube los lugares de una celda. Lo que cae en un piso va con tamaño 0.
 priv fn write_places(mut g: Grass, mut r: amon.gfx.Renderer, c: Placed, cells: [u8]) needs { amon.web.Gl } {
     let side = amon.config.SECTOR_SIZE.to_f64() / GROUP_CELLS[c.group].to_f64()
     let near: Vec<(FloorSpot, f64, f64)> = []
-    for f in g.floors { if square_distance(c.x, c.z, side, f.x, f.z) < FLOOR_TRI_DEPTH + FLOOR_MARGIN { near.push((f, f.yaw.cos(), f.yaw.sin())) } }
+    for f in g.floors { if square_distance(c.x, c.z, side, f.x, f.z) < FLOOR_TRI_DEPTH + MAT_MARGIN { near.push((f, f.yaw.cos(), f.yaw.sin())) } }
     let at = c.at
     for k in 0..GROUP_FIRST[c.group + 1] - GROUP_FIRST[c.group] {
         let count = c.counts[k].to_u64()
@@ -529,11 +646,12 @@ priv fn write_places(mut g: Grass, mut r: amon.gfx.Renderer, c: Placed, cells: [
                 r.write(c.patch.buffer, start, cells[at..at + count * 16])
             } else {
                 g.scratch.clear()
+                let margin = floor_margin(GROUP_FIRST[c.group] + k)
                 for b in cells[at..at + count * 16] { g.scratch.push(b) }
                 for i in 0..count {
                     let x = std.f32.from_bits(u32_at(cells, at + i * 16)).to_f64()
                     let z = std.f32.from_bits(u32_at(cells, at + i * 16 + 8)).to_f64()
-                    for (f, cos, sin) in near { if turned_covers(f, cos, sin, x, z) { for b in 12u64..16 { g.scratch[i * 16 + b] = 0 } } }
+                    for (f, cos, sin) in near { if turned_covers(f, cos, sin, x, z, margin) { for b in 12u64..16 { g.scratch[i * 16 + b] = 0 } } }
                 }
                 r.write(c.patch.buffer, start, g.scratch.view_of())
             }
@@ -550,7 +668,7 @@ const STALE_AT_ONCE: u64 = 2
 priv fn mark_floor(mut g: Grass, f: FloorSpot) {
     for i in 0..g.placed.len() {
         let side = amon.config.SECTOR_SIZE.to_f64() / GROUP_CELLS[g.placed[i].group].to_f64()
-        if square_distance(g.placed[i].x, g.placed[i].z, side, f.x, f.z) < FLOOR_TRI_DEPTH + FLOOR_MARGIN { g.placed[i].stale = true }
+        if square_distance(g.placed[i].x, g.placed[i].z, side, f.x, f.z) < FLOOR_TRI_DEPTH + MAT_MARGIN { g.placed[i].stale = true }
     }
 }
 
@@ -632,6 +750,12 @@ priv fn copies_at(quality: u64, group: u64, away: f64, count: u32) -> u32 {
     if n < count { n } else { count }
 }
 
+/// Lo mismo para una especie, que puede terminar antes que su grupo; 0 = no hace falta dibujarla.
+priv fn drawn_at(quality: u64, group: u64, species: u64, away: f64, count: u32) -> u32 {
+    let far = if species == NOOK { away / NOOK_REACH } else { away }
+    if level_at(quality, group, far) > 2 { 0 } else { copies_at(quality, group, far, count) }
+}
+
 pub fn Grass.frame(mut g: Grass, mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
     refresh_stale(mut g, mut r)
     let eye = r.camera.position
@@ -643,10 +767,11 @@ pub fn Grass.frame(mut g: Grass, mut r: amon.gfx.Renderer) needs { amon.web.Gl }
         let level = level_at(g.quality, c.group, away)
         if level > 2 { continue }
         for k in 0..GROUP_FIRST[c.group + 1] - GROUP_FIRST[c.group] {
-            if c.counts[k] == 0 { continue }
             let species = GROUP_FIRST[c.group] + k
-            let cast: u32 = if species != SHORT && species != MOSS && away < CASTS_TO[g.quality] * (if c.group == 0 { 1.0 } else { BITS_CASTS }) { 1 } else { 0 }
-            r.push(amon.gfx.Draw { mesh: c.patch.meshes[k * 3 + level], material: g.materials[c.group], instances: copies_at(g.quality, c.group, away, c.counts[k]).to_i32(), cast })
+            let copies = if c.counts[k] == 0 { 0 } else { drawn_at(g.quality, c.group, species, away, c.counts[k]) }
+            if copies == 0 { continue }
+            let cast: u32 = if species != SHORT && !lies(species) && away < CASTS_TO[g.quality] * (if c.group == 0 { 1.0 } else { BITS_CASTS }) { 1 } else { 0 }
+            r.push(amon.gfx.Draw { mesh: c.patch.meshes[k * 3 + level], material: g.materials[material_of(species)], instances: copies.to_i32(), cast })
         }
     }
 }

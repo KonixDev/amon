@@ -86,7 +86,7 @@ function pick(tree: FileTree, id: string, ...path: string[]): RemoteFile {
   return node as RemoteFile
 }
 
-export type TextureMap = 'Diffuse' | 'nor_gl' | 'AO' | 'Rough' | 'Displacement'
+export type TextureMap = 'Diffuse' | 'nor_gl' | 'AO' | 'Rough' | 'Displacement' | 'Alpha'
 
 /** Baja un mapa de una textura CC0 y devuelve la ruta local. */
 export async function textureMap(
