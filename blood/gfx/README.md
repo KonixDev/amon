@@ -13,6 +13,7 @@ Reemplaza a Three.js. Está hecho a la medida de `client/src/render/`: lo que es
 | `post.blood` | lo que va después de la escena: oclusión, niebla con volumen, reflejos, suavizado temporal, exposición, brillo, corrección de color (`Grade`) y números de la niebla baja (`Mist`) |
 | `batch.blood` | lotes (`BatchedMesh`) |
 | `shades.blood` | la sombra de las luces puntuales: seis mapas por luz, guardados de un cuadro al otro |
+| `painting.blood` | texturas que pinta la placa antes de la escena (`canvas`, `paint`): el mar |
 | `bounce.blood` | la grilla de luz que rebota: la sube, la funde y la cuenta que hacen los materiales |
 | `assets.blood` | `Assets`: pedir y subir archivos de a poco |
 | `demo/` | todo lo anterior junto, en una página |

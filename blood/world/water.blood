@@ -1,5 +1,5 @@
-/// Mar y ríos con el mismo material. De cerca y desde `Settings.water` 2 la ola mueve la malla (solo a la vista: la altura
-/// del agua es del servidor); de lejos, y en los niveles bajos, está nada más que en la normal.
+/// Mar y ríos con el mismo material. Las olas vienen pintadas en texturas (`sea.blood`). De cerca y desde `Settings.water` 2
+/// además mueven la malla (solo a la vista: la altura del agua es del servidor); en los niveles bajos están nada más que en la normal.
 namespace amon.world
 
 const WATER_VERTEX: str = r#"
@@ -14,7 +14,7 @@ uniform sampler2D depthMap;
 uniform float worldSize, waterLevel;
 void main() {
   vec4 world = modelMatrix * vec4( position, 1.0 );
-  // La ola se calcula en el lugar quieto; la normal del fragmento usa el mismo.
+  // La ola se lee en el lugar quieto; la normal del fragmento usa el mismo.
   vWorld = world.xyz;
   vBank = bank;
   vRise = 0.0;
@@ -24,15 +24,18 @@ void main() {
     vec2 at = ( ( world.xz / worldSize + 0.5 ) * ( points - 1.0 ) + 0.5 ) / points;
     bool inside = all( greaterThan( at, vec2( 0.0 ) ) ) && all( lessThan( at, vec2( 1.0 ) ) );
     float deep = inside ? - textureLod( depthMap, at, 0.0 ).r : 35.0;
-    float gust = 0.6 + 0.8 * textureLod( noiseMap, world.xz * 0.0023 + time * 0.0016, 0.0 ).b;
-    float height = mix( WAVE_CALM, WAVE_STORM, weather.w ) * gust * smoothstep( 0.2, 5.0, deep );
-    float near = 1.0 - smoothstep( SWELL_REACH * 0.55, SWELL_REACH, away );
-    vec3 move = height > 0.001 ? swellAt( world.xz ) * height * near : vec3( 0.0 );
-    // El borde sube y baja por la playa.
-    float swell = textureLod( noiseMap, world.xz * 0.021, 2.0 ).r;
-    float shallow = 1.0 - smoothstep( 0.2, 2.2, deep );
-    vRise = move.y + SWASH * ( 0.5 + weather.w ) * swashAt( swell ) * shallow * near;
-    world.xz += move.xz;
+    vec4 drift = seaDrift( world.xz );
+    vec4 open = seaOpen( deep ) * vec4( drift.zw, 1.0, 1.0 );
+    vec2 p = world.xz + drift.xy;
+    // Cada vértice lee el promedio de lo que le toca: más lejos, casillas más grandes.
+    float cell = log2( max( away * 0.11, 1.0 ) * 128.0 );
+    vec3 lod = max( cell + log2( SEA_SIDES.xyz ), 0.0 );
+    float high = seaLongLift( p, drift.z, lod.x ) * open.x
+      + textureLod( sea1, seaSpin( p, SEA_TURN1 ) * SEA_SIDES.y, lod.y ).b * open.y;
+    if ( away < 40.0 ) high += textureLod( sea2, seaSpin( p, SEA_TURN2 ) * SEA_SIDES.z, lod.z ).b * open.z * ( 1.0 - smoothstep( 20.0, 40.0, away ) );
+    if ( inside && deep < SURF_FROM ) high += surfLift( deep, world.xz );
+    // Pegada al ojo la ola se aplasta: quien nada no queda con la cabeza abajo del agua. Y cerca va baja, para que no tape a los demás.
+    vRise = high * ( 1.0 - smoothstep( SWELL_REACH * 0.55, SWELL_REACH, away ) ) * mix( mix( SWELL_NEAR, SWELL_CLOSE, smoothstep( 2.0, 14.0, away ) ), 1.0, smoothstep( 60.0, 200.0, away ) );
     world.y += vRise;
   }
   vec4 mvPosition = viewMatrix * world;
@@ -40,50 +43,22 @@ void main() {
   #include <fog_vertex>
 }"#
 
-/// El oleaje, igual para los vértices y los píxeles.
+/// Lo que comparten los vértices y los píxeles del agua.
 const WATER_WAVES: str = r#"
-// Alto de las olas sin viento y con viento fuerte.
-#define WAVE_CALM 0.55
-#define WAVE_STORM 1.3
-// Ola más larga (metros) y cuánto más corta es cada una que sigue.
-#define WAVE_LONG 21.0
-#define WAVE_NEXT 0.68
-// Cuánto se abren los rumbos alrededor del viento (radianes).
-#define WAVE_SPREAD 0.95
-#define WAVE_STEEP 0.09
-// Hasta dónde se mueve la malla (metros), cuánto del alto se ve de verdad, y cuánto sube el agua por la playa.
-#define SWELL_REACH 260.0
-#define SWELL_LIFT 0.62
-#define SWASH 0.11
-vec2 waveWarp( vec2 p ) {
-  // Ruido suave a propósito: con detalle, las olas se enroscan como aceite.
-  return p + ( textureLod( noiseMap, p * 0.0061 + time * 0.0007, 4.0 ).rg - 0.5 ) * 14.0
-    + ( textureLod( noiseMap, p * 0.027 - time * 0.0017, 4.0 ).ba - 0.5 ) * 2.6;
+// Hasta dónde se mueve la malla (metros), y qué parte de la ola queda pegada al ojo y cerca.
+#define SWELL_REACH 420.0
+#define SWELL_NEAR 0.2
+#define SWELL_CLOSE 0.42
+// Desde qué hondura se levantan las olas que van a la playa, y desde cuál rompen.
+#define SURF_FROM 3.4
+#define SURF_BREAKS 1.0
+// Forma de una ola de playa: el frente parado mira a la arena y la espalda cae larga.
+float surfShape( float back ) { return back < 0.1 ? smoothstep( 0.0, 0.1, back ) : exp( ( 0.1 - back ) * 5.0 ); }
+float surfTall( float depth ) { return mix( SURF_HIGH, weather.w ) * smoothstep( 0.0, 0.5, depth ) * ( 1.0 - smoothstep( 1.3, SURF_FROM, depth ) ); }
+float surfLift( float depth, vec2 p ) {
+  float march = max( depth, 0.0 ) / SURF_GAP + surfTide( p );
+  return surfShape( fract( march ) ) * surfTall( depth ) * surfForce( floor( march ), p );
 }
-vec2 waveWay( int i ) {
-  float turn = 0.55 + sin( float( i ) * 2.4 + 0.4 ) * WAVE_SPREAD;
-  return vec2( cos( turn ), sin( turn ) );
-}
-float wavePhase( int i, vec2 dir, vec2 q, float k ) { return dot( dir, q ) * k + sqrt( 9.8 * k ) * time * 0.85 + float( i ) * 1.7; }
-/// Las cinco olas largas: cuánto se corre el agua (x, alto, z). Se junta hacia la cresta, como en una ola de verdad.
-vec3 swellAt( vec2 p ) {
-  vec2 q = waveWarp( p );
-  vec3 move = vec3( 0.0 );
-  float wave = WAVE_LONG, steep = WAVE_STEEP;
-  for ( int i = 0; i < 5; i ++ ) {
-    vec2 dir = waveWay( i );
-    float k = 6.2831853 / wave;
-    float phase = wavePhase( i, dir, q, k );
-    float high = steep * 1.6 / k * SWELL_LIFT;
-    move.y += ( exp( sin( phase ) - 1.0 ) - 0.46 ) * high;
-    move.xz += dir * cos( phase ) * high * 0.45;
-    wave *= WAVE_NEXT;
-    steep *= 1.02;
-  }
-  return move;
-}
-/// Cuánto trepó el agua por la playa, de −0,5 a 1: sube rápido y baja despacio.
-float swashAt( float swell ) { float s = fract( time * 0.085 + swell * 1.9 ); return s < 0.3 ? mix( - 0.5, 1.0, smoothstep( 0.0, 0.3, s ) ) : mix( 1.0, - 0.5, smoothstep( 0.3, 1.0, s ) ); }
 "#
 
 /// Aros de las gotas: pendiente de la superficie en `p` (metros). También los usan los charcos del suelo.
@@ -112,28 +87,23 @@ vec2 rainRings( vec2 p, float rain ) {
 const WATER_LOOK: str = r#"
 // Luz que devuelve el agua: playa, honda, y a cuántos metros de hondura (1/x) pasa de una a otra.
 #define SEA_SHALLOW vec3( 0.070, 0.215, 0.205 )
-#define SEA_DEEP vec3( 0.009, 0.040, 0.078 )
+#define SEA_DEEP vec3( 0.007, 0.034, 0.062 )
 #define SEA_FADE 0.3
 #define RIVER_BODY vec3( 0.030, 0.088, 0.078 )
+// La luz que atraviesa la cresta cuando el sol está atrás de la ola.
+#define SEA_GLOW vec3( 0.045, 0.200, 0.165 )
 // Cuánto tapa el fondo cada metro de agua, en el mar y en los ríos.
 #define SEA_CLOUDY 0.42
 #define RIVER_CLOUDY 0.8
-// Altura del rizo fino.
-#define WAVE_CHOP 1.35
-// Parte del reflejo que llega al ojo.
-#define SEA_MIRROR 0.47
-// Crestas blancas: desde qué altura de ola (más bajo = más) y cuántas con viento.
-#define CAPS_FROM 0.58
-#define CAPS_MAX 0.6
-// Espuma: metros desde la orilla que cubre, y su brillo.
-#define FOAM_REACH 3.6
-#define FOAM_LIGHT 0.85
-// Rompientes: metros entre una línea y la que sigue, cuántas llegan por segundo, hasta qué distancia de la orilla nacen y
-// cuánto bulto tienen.
-#define BREAKER_GAP 8.5
-#define BREAKER_PACE 0.115
-#define BREAKER_FROM 30.0
-#define BREAKER_BUMP 0.42
+// Parte del reflejo que llega al ojo, en el mar y en los ríos.
+#define SEA_MIRROR 0.55
+#define RIVER_MIRROR 0.47
+// Lo empinado de cada tamaño, en calma y con tormenta (`SEA_SIZES`), y metros por vuelta de su ola media.
+#define SEA_STEEP_CALM vec4( 0.026, 0.050, 0.070, 0.075 )
+#define SEA_STEEP_STORM vec4( 0.068, 0.112, 0.115, 0.100 )
+#define SEA_MIDDLE vec4( 30.0, 6.9, 1.6, 0.29 )
+// Brillo de la espuma.
+#define FOAM_LIGHT 1.0
 // Corriente de los ríos (metros por segundo).
 #define RIVER_PACE 0.9
 "#
@@ -156,47 +126,10 @@ vec2 noiseSlope( vec2 p, float e, int channel ) {
   return vec2( dx[ channel ], dz[ channel ] );
 }
 
-// Doce olas de 19 m a 25 cm, con rumbos alrededor del viento y torcidas por ruido. Cada una se apaga cuando ya no entra en
-// un píxel, y lo que se pierde se junta en `lost`: de lejos el mar es áspero, no un espejo.
-// Devuelve la pendiente y, en z, cuánto es cresta.
-vec3 wavesAt( vec2 p, float dist, float shortest, out float lost ) {
-  vec2 q = waveWarp( p );
-  vec2 s = vec2( 0.0 );
-  float crest = 0.0;
-  float wave = WAVE_LONG, steep = WAVE_STEEP;
-  lost = 0.0;
-  for ( int i = 0; i < 12; i ++ ) {
-    float keep = ( 1.0 - smoothstep( 16.0, 70.0, dist / wave ) ) * ( 1.0 - smoothstep( shortest * 0.4, shortest, wave ) );
-    lost += steep * steep * 0.3 * ( 1.0 - keep );
-    if ( keep > 0.0 ) {
-      vec2 dir = waveWay( i );
-      float k = 6.2831853 / wave;
-      float phase = wavePhase( i, dir, q, k );
-      float peak = exp( sin( phase ) - 1.0 );
-      s += dir * cos( phase ) * peak * steep * 1.6 * keep;
-      if ( i < 4 ) crest += peak * keep * 0.3;
-    }
-    wave *= WAVE_NEXT;
-    steep *= 1.02;
-  }
-  return vec3( s, crest );
-}
-
-// Espuma: manchas de borde blando deshechas en una red de hilos. `cover` = cuánta hay, de 0 a 1.
-float foamLace( vec2 p, float cover, float dist ) {
-  float lod = clamp( log2( dist * 0.03 ), 0.0, 6.0 );
-  vec4 big = textureLod( noiseMap, p * 0.055 + time * 0.0025, max( lod - 2.0, 1.5 ) );
-  vec4 small = textureLod( noiseMap, p * 0.21 + ( big.xy - 0.5 ) * 0.35 - time * 0.005, max( lod - 1.0, 0.7 ) );
-  vec4 fine = textureLod( noiseMap, p * 0.83 + ( small.xy - 0.5 ) * 0.2 + time * 0.008, lod );
-  float body = big.b * 0.45 + small.b * 0.35 + fine.b * 0.2;
-  float patches = smoothstep( 0.86 - cover * 0.62, 1.16 - cover * 0.62, body );
-  float web = ( 1.0 - abs( small.g * 2.0 - 1.0 ) ) * 0.6 + ( 1.0 - abs( fine.g * 2.0 - 1.0 ) ) * 0.4;
-  return patches * mix( 0.35 + 0.4 * cover, 1.0, smoothstep( 0.55, 0.95, web ) );
-}
-
 void main() {
   vec3 view = - normalize( vFogRay );
   float dist = length( vFogRay );
+  vec2 dpx = dFdx( vWorld.xz ), dpy = dFdy( vWorld.xz );
   float river = step( 0.5, vBank.z );
   // El primer y el último punto de la textura caen justo en los bordes del mundo.
   float points = float( textureSize( depthMap, 0 ).x );
@@ -207,120 +140,142 @@ void main() {
   float depth = mix( 35.0, - bed, inside );
   float q = 1.0 - vBank.x * vBank.x;
   depth = mix( depth, vBank.y * max( q, 0.0 ), river );
-  // Metros hasta la orilla, por la pendiente del fondo: contra un acantilado la espuma es tan ancha como en la playa.
-  vec2 fall = vec2( texture2D( depthMap, uv + vec2( texel, 0.0 ) ).r, texture2D( depthMap, uv + vec2( 0.0, texel ) ).r ) - bed;
   if ( depth < - 1.5 ) discard;
-  // Con la ola arriba hay más agua, y al trepar por la playa la orilla se corre.
+  float still = depth;
+  // Con la ola arriba hay más agua.
   depth = max( depth + vRise, 0.0 );
-  float shore = mix( 60.0, depth / max( length( fall ) / ( texel * worldSize ), 0.035 ), inside );
-  shore = mix( shore, ( 1.0 - abs( vBank.x ) ) * vBank.y * 7.0, river );
 
-  // Reparo de la costa y calma de los ríos.
-  float open = mix( 0.3 + 0.7 * smoothstep( 0.0, 4.0, depth ), 0.3, river );
-  float gust = 0.6 + 0.8 * texture2D( noiseMap, vWorld.xz * 0.0023 + time * 0.0016 ).b;
-  float height = mix( WAVE_CALM, WAVE_STORM, weather.w ) * gust * open;
-  float lost;
-  vec3 waves = wavesAt( vWorld.xz, dist, mix( 1000.0, 4.0, river ), lost );
-  vec2 slope = waves.xy;
-  float chop = 1.0 - smoothstep( 20.0, 110.0, dist );
-  if ( chop > 0.0 ) {
-    slope += noiseSlope( vWorld.xz * 0.12 + time * vec2( 0.021, 0.014 ), 0.005, 3 ) * WAVE_CHOP * chop;
-    slope += noiseSlope( vWorld.zx * 0.41 + time * vec2( -0.052, 0.061 ), 0.006, 1 ) * WAVE_CHOP * 0.7 * chop * chop;
+  // Las cuatro olas, cada una en su cuadrado: pendiente, alto y espuma.
+  vec4 drift = seaDrift( vWorld.xz );
+  vec2 p = vWorld.xz + drift.xy;
+  vec4 open = seaOpen( still ) * ( 1.0 - river );
+  vec4 gain = open * vec4( drift.zw, 0.55 + 0.45 * drift.w, 0.6 + 0.4 * drift.z );
+  // Lo que ya no entra en un píxel pasa a aspereza: de lejos el mar es áspero, no un espejo. Las chicas ni se leen.
+  float footprint = dist * 0.0011 / sqrt( max( view.y, 0.004 ) );
+  vec4 lost = smoothstep( vec4( 0.1 ), vec4( 0.7 ), footprint / SEA_MIDDLE );
+  vec4 lod = max( log2( footprint * 128.0 * SEA_SIDES ), 0.0 );
+  vec4 s0 = vec4( 0.0 ), s1 = vec4( 0.0 ), s2 = vec4( 0.0 ), s3 = vec4( 0.0 );
+  if ( river < 0.5 ) {
+    s0 = seaLong( p, drift.z, lod.x );
+    if ( lost.y < 0.99 ) s1 = seaMiddle( p, lod.y );
+    if ( lost.z < 0.99 ) s2 = textureLod( sea2, seaSpin( p, SEA_TURN2 ) * SEA_SIDES.z, lod.z );
+    if ( lost.w < 0.99 ) s3 = textureLod( sea3, seaSpin( p, SEA_TURN3 ) * SEA_SIDES.w, lod.w );
   }
-  slope *= height;
+  vec2 slope = s0.xy * gain.x + s1.xy * gain.y + seaBack( s2.xy, SEA_TURN2 ) * gain.z + seaBack( s3.xy, SEA_TURN3 ) * gain.w;
+  float high = s0.z * gain.x + s1.z * gain.y;
+  vec4 steep = mix( SEA_STEEP_CALM, SEA_STEEP_STORM, weather.w ) * gain;
+  float rough2 = dot( steep * steep, lost ) + mix( 0.0012, 0.0008, river );
+
   // Los ríos corren: el rizo viaja con el agua, en dos tiempos que se relevan para que no se estire.
   float rapid = 0.0;
   if ( river > 0.5 ) {
-    vec2 px = dFdx( vWorld.xz ), py = dFdy( vWorld.xz );
-    vec2 side = vec2( dFdx( vBank.x ) * py.y - dFdy( vBank.x ) * px.y, dFdy( vBank.x ) * px.x - dFdx( vBank.x ) * py.x );
-    float turn = px.x * py.y - py.x * px.y;
+    vec2 side = vec2( dFdx( vBank.x ) * dpy.y - dFdy( vBank.x ) * dpx.y, dFdy( vBank.x ) * dpx.x - dFdx( vBank.x ) * dpy.x );
+    float turn = dpx.x * dpy.y - dpy.x * dpx.y;
     side = side * sign( turn ) / max( length( side ), 1e-6 );
     vec2 way = vec2( side.y, - side.x ) * RIVER_PACE * ( 0.35 + 0.65 * max( q, 0.0 ) );
     float t0 = fract( time * 0.31 ), t1 = fract( t0 + 0.5 );
     vec2 a0 = vWorld.xz - way * t0 * 3.2, a1 = vWorld.xz - way * t1 * 3.2 + 7.3;
     float turnOf = abs( t0 * 2.0 - 1.0 );
     vec2 flow = mix( noiseSlope( a0 * 0.31, 0.006, 3 ) + noiseSlope( a0 * 0.83, 0.006, 1 ) * 0.5, noiseSlope( a1 * 0.31, 0.006, 3 ) + noiseSlope( a1 * 0.83, 0.006, 1 ) * 0.5, turnOf );
-    slope += flow * 1.5 * ( 1.0 - smoothstep( 25.0, 120.0, dist ) );
+    // Manda la corriente; el viento apenas los riza, con ruido que pasa y sin las olas del mar.
+    vec2 breeze = noiseSlope( vWorld.xz * 0.12 + time * vec2( 0.021, 0.014 ), 0.005, 3 ) * 1.35 + noiseSlope( vWorld.zx * 0.41 + time * vec2( - 0.052, 0.061 ), 0.006, 1 ) * 0.95;
+    slope += ( flow * 1.5 + breeze * mix( 0.17, 0.39, weather.w ) ) * ( 1.0 - smoothstep( 25.0, 120.0, dist ) );
     rapid = mix( texture2D( noiseMap, a0 * 0.19 ).b, texture2D( noiseMap, a1 * 0.19 ).b, turnOf );
   }
-  // Rompientes: líneas paralelas a la costa que avanzan, con el frente filoso y una estela que se deshace.
-  float breaker = 0.0;
-  float steepness = length( fall ) / ( texel * worldSize );
-  if ( river < 0.5 && shore < BREAKER_FROM * 1.3 && dist < 700.0 ) {
-    float swellAlong = textureLod( noiseMap, vWorld.xz * 0.011, 2.0 ).g;
-    // Por hondura y no por distancia: así cada línea sigue la forma de la costa sin cortarse.
-    float march = max( - bed, 0.0 ) * 16.0 / BREAKER_GAP + time * BREAKER_PACE * ( 0.8 + 0.5 * weather.w ) + swellAlong * 1.6;
-    float line = floor( march ), back = march - line;
-    float whole = textureLod( noiseMap, vWorld.xz * 0.019 + line * vec2( 0.37, 0.61 ), 2.0 ).r;
-    float alive = smoothstep( 0.34, 0.62, whole + 0.16 * weather.w ) * ( 1.0 - smoothstep( BREAKER_FROM * 0.45, BREAKER_FROM, shore ) ) * smoothstep( 0.0, 0.12, depth );
-    breaker = smoothstep( 0.0, 0.02, back ) * ( 0.42 * ( 1.0 - smoothstep( 0.05, 0.11, back ) ) + 0.5 * ( 1.0 - smoothstep( 0.04, 0.5, back ) ) ) * alive;
-    // El frente es una loma que mira a la playa.
-    vec2 toSea = - fall / max( length( fall ), 1e-5 );
-    float front = smoothstep( 0.9, 1.0, back ) * ( 1.0 - smoothstep( 0.0, 0.03, back - 0.97 ) ) + ( 1.0 - smoothstep( 0.0, 0.1, back ) );
-    slope += toSea * BREAKER_BUMP * alive * ( front - 0.35 * smoothstep( 0.1, 0.3, back ) * ( 1.0 - smoothstep( 0.3, 0.7, back ) ) ) * ( 1.0 - smoothstep( 120.0, 400.0, dist ) );
+
+  // Las olas de la playa: líneas que siguen la forma de la costa, se paran donde hay poca agua y se rompen.
+  float white = 0.0;
+  if ( river < 0.5 && still < SURF_FROM && inside > 0.5 && dist < 800.0 ) {
+    vec2 fall = ( vec2( textureLod( depthMap, uv + vec2( texel, 0.0 ), 0.0 ).r, textureLod( depthMap, uv + vec2( 0.0, texel ), 0.0 ).r ) - bed ) / ( texel * worldSize );
+    float march = max( still, 0.0 ) / SURF_GAP + surfTide( vWorld.xz );
+    float back = fract( march );
+    float force = surfForce( floor( march ), vWorld.xz );
+    float tall = surfTall( still ) * force;
+    float lean = back < 0.1 ? 15.0 * ( 1.0 - abs( back * 20.0 - 1.0 ) ) : - 5.0 * exp( ( 0.1 - back ) * 5.0 );
+    vec2 push = - fall / SURF_GAP * lean * tall;
+    slope += push * min( 1.0, 0.9 / max( length( push ), 1e-4 ) ) * ( 1.0 - smoothstep( 150.0, 500.0, dist ) );
+    // Rompe: el labio blanco adelante y atrás la estela que se deshace.
+    float broken = 1.0 - smoothstep( SURF_BREAKS * 0.6, SURF_BREAKS * ( 0.95 + 1.1 * weather.w ), still );
+    white = force * broken * ( smoothstep( 0.0, 0.05, back ) * ( 1.0 - smoothstep( 0.1, 0.22, back ) ) * 0.45 + mix( 0.4, 0.62, weather.w ) * exp( - back * mix( 3.2, 1.8, weather.w ) ) );
+    // Contra la roca el agua golpea: más espuma donde el fondo cae a pique.
+    float cliff = smoothstep( 0.35, 1.1, length( fall ) );
+    white = max( white, cliff * ( 1.0 - smoothstep( 0.0, 2.2, still ) ) * ( 0.45 + 0.45 * exp( - back * 2.0 ) * force ) );
   }
   #ifndef LOW_QUALITY
     if ( weather.z > 0.02 && dist < 40.0 ) slope += rainRings( vWorld.xz, weather.z ) * 0.6 * ( 1.0 - smoothstep( 20.0, 40.0, dist ) );
   #endif
-  // Lo que se perdió de olas, como aspereza; el rizo fino siempre está.
-  float rough2 = ( lost + 0.006 ) * height * height;
   vec3 n = normalize( vec3( - slope.x, 1.0, - slope.y ) );
   if ( view.y < 0.0 ) n = - n;
 
+  // La cara que da vuelta la espalda no se ve: se la endereza hasta el borde.
+  float turned = dot( n, view );
+  if ( turned < 0.03 ) n = normalize( n + view * ( 0.03 - turned ) );
   float facing = max( dot( n, view ), 0.0 );
   float sigma = sqrt( rough2 );
   // Fresnel de un mar picado: rasante no llega a ser espejo.
   float fresnel = 0.02 + 0.98 * pow( 1.0 - facing, 5.0 * exp( - 2.69 * sigma ) ) / ( 1.0 + 22.7 * pow( sigma, 1.5 ) );
   vec3 r = reflect( - view, n );
   // Las caras que se ven de lejos son las que miran al ojo: reflejan cielo más alto.
-  r.y = abs( r.y ) + 0.02 + sigma * 1.6;
+  r.y = abs( r.y ) + 0.02 + sigma * 1.2;
   vec3 sky = skyReflection( normalize( r ), clamp( sigma * 1.5, 0.05, 0.6 ) );
 
   // Lo que devuelve el agua: turquesa en lo playo, azul profundo en lo hondo.
   vec3 light = ambientColor * 0.32 + keyColor * max( keyDir.y, 0.0 ) * 0.3;
   vec3 body = mix( SEA_SHALLOW, SEA_DEEP, 1.0 - exp( - depth * SEA_FADE ) );
-  body = mix( body, RIVER_BODY, river );
-  // En el valle entre dos olas entra menos cielo; las crestas dejan pasar un poco de luz.
-  sky *= mix( 0.74, 1.12, clamp( waves.z * 1.1, 0.0, 1.0 ) * open + ( 1.0 - open ) * 0.7 );
-  body = mix( body, SEA_SHALLOW, clamp( waves.z - 0.35, 0.0, 1.0 ) * 0.3 * open * ( 1.0 - river ) ) * light;
+  body = mix( body, RIVER_BODY, river ) * light;
+  // En el valle entre dos olas entra menos cielo; la cresta deja pasar la luz del sol que tiene atrás.
+  float crest = clamp( 0.5 + ( high + vRise * 0.5 ) / mix( 0.35, 1.0, weather.w ) * 0.5, 0.0, 1.0 );
+  // A lo lejos se empareja: ahí muchas crestas entran en un píxel.
+  crest = mix( crest, 0.5, smoothstep( 300.0, 1100.0, dist ) );
+  sky *= mix( 1.0, mix( 0.72, 1.1, crest ), 1.0 - river );
+  vec2 sunward = normalize( keyDir.xz + 1e-4 ), eyeward = normalize( view.xz + 1e-4 );
+  float through = max( - dot( sunward, eyeward ), 0.0 );
+  body += SEA_GLOW * keyColor * crest * crest * ( 0.10 + 0.5 * through * through * through ) * ( 1.0 - 0.6 * keyDir.y ) * ( 1.0 - smoothstep( 0.35, 0.85, facing ) ) * ( 1.0 - river ) * open.y;
   vec3 h = normalize( view + keyDir );
   float gloss = clamp( 1.2 / ( rough2 + 0.003 ), 30.0, 400.0 );
   vec3 glint = keyColor * pow( max( dot( n, h ), 0.0 ), gloss ) * ( gloss + 8.0 ) * 0.0055 * ( 0.02 + fresnel );
-  vec3 color = mix( body, sky * SEA_MIRROR, fresnel ) + glint;
+  vec3 color = mix( body, sky * mix( SEA_MIRROR, RIVER_MIRROR, river ), fresnel ) + glint;
   float alpha = 1.0 - exp( - depth * mix( SEA_CLOUDY, RIVER_CLOUDY, river ) );
   alpha = max( alpha, fresnel * smoothstep( 0.0, 0.25, depth ) );
 
-  // Espuma: el borde que va y viene, rompientes que avanzan hacia la orilla y crestas con viento.
+  // Espuma: la de la playa, la de las crestas que se pliegan con viento y la de los rápidos.
   float foam = 0.0;
-  float show = 1.0 - smoothstep( 350.0, 1100.0, dist );
+  float show = 1.0 - smoothstep( 500.0, 1600.0, dist );
   if ( show > 0.0 ) {
-    float swell = textureLod( noiseMap, vWorld.xz * 0.021, 1.0 ).r;
-    float reach = FOAM_REACH * ( 0.6 + 0.6 * weather.w ) * ( 0.4 + 1.2 * swell );
-    float climb = waterLevel > 1.5 ? 0.33 + 0.67 * swashAt( textureLod( noiseMap, vWorld.xz * 0.021, 2.0 ).r ) : 0.5 + 0.5 * sin( time * 0.6 + swell * 9.0 );
-    float edge = 1.0 - smoothstep( 0.0, reach * ( 0.35 + 0.35 * climb ), shore );
-    float cover = max( edge * 0.85, breaker ) * mix( 1.0, 0.3, river );
-    // Contra la roca el agua golpea: más espuma donde el fondo cae a pique.
-    cover += ( 1.0 - smoothstep( 0.0, reach * 1.6, shore ) ) * smoothstep( 0.3, 0.9, steepness ) * 0.4 * ( 1.0 - river );
-    cover = max( cover, smoothstep( CAPS_FROM, 1.0, waves.z * gust ) * CAPS_MAX * smoothstep( 0.3, 0.85, weather.w ) * open * ( 1.0 - river ) );
-    cover = max( cover, smoothstep( 0.6, 0.8, rapid ) * 0.3 * river );
-    if ( cover > 0.02 ) foam = foamLace( vWorld.xz + slope * 1.5, clamp( cover, 0.0, 1.0 ), dist ) * smoothstep( 0.0, 0.25, cover ) * show * smoothstep( 0.0, 0.03, depth );
+    // Una cresta mediana rompe si además la levanta una larga.
+    float caps = ( s1.a * smoothstep( - 0.25, 0.75, s0.z * gain.x * 2.0 + s0.a ) + s0.a * 0.5 ) * open.y * smoothstep( 0.32, 0.85, weather.w + ( drift.w - 1.0 ) * 0.25 );
+    caps += s2.a * 0.35 * smoothstep( 0.45, 0.9, weather.w ) * open.y;
+    // Lo recién roto, bien blanco; lo que se deshace, apenas hilos.
+    float cover = max( white, smoothstep( 0.12, 1.0, caps ) * 0.66 ) * ( 1.0 - river );
+    cover = max( cover, max( smoothstep( 0.6, 0.8, rapid ) * 0.4, 0.26 * ( 1.0 - smoothstep( 0.0, 1.6, ( 1.0 - abs( vBank.x ) ) * vBank.y * 7.0 ) ) ) * river );
+    if ( cover > 0.02 ) foam = foamAt( vWorld.xz + slope * 0.6, min( cover, 1.0 ), dist, dpx, dpy ) * smoothstep( 0.0, 0.2, cover ) * show * smoothstep( 0.0, 0.04, depth );
   }
-  color = mix( color, ( ambientColor * 0.3 + keyColor * max( keyDir.y, 0.05 ) * 0.28 ) * FOAM_LIGHT, foam * 0.85 );
-  alpha = max( alpha, foam * 0.8 );
+  color = mix( color, ( ambientColor * 0.3 + keyColor * max( dot( n, keyDir ), 0.05 ) * 0.28 ) * FOAM_LIGHT, foam * 0.92 );
+  alpha = max( alpha, foam * 0.92 );
   gl_FragColor = vec4( color, alpha );
   // Para los reflejos en pantalla (`post.blood`): la normal del agua y cuánto espeja.
-  if ( alpha > 0.3 ) setSurface( normalize( ( viewMatrix * vec4( n, 0.0 ) ).xyz ), clamp( sigma * 1.5, 0.05, 0.6 ) );
+  if ( alpha > 0.3 ) setSurface( normalize( ( viewMatrix * vec4( n, 0.0 ) ).xyz ), clamp( sigma * 1.5 + foam * 0.5, 0.05, 0.6 ) );
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
 }"#
 
 /// `depth` = textura con la altura del suelo.
-pub fn water_material(depth: u32, world_size: u32) -> amon.gfx.Material {
+pub fn water_material(depth: u32, foam: u32, world_size: u32) -> amon.gfx.Material {
     amon.gfx.Material {
         name: "agua", kind: .Raw, vertex: WATER_VERTEX, fragment: WATER_FRAGMENT, sky_fog: true
         blending: .Alpha, side: .Double
-        textures: [amon.gfx.ExtraTexture { name: "depthMap", texture: depth }]
-        pieces: [amon.gfx.replace_piece("pars_fragment", "$WATER_WAVES$WATER_LOOK$RAIN_RINGS"), amon.gfx.replace_piece("pars_vertex", WATER_WAVES)]
+        textures: [
+            amon.gfx.ExtraTexture { name: "depthMap", texture: depth },
+            amon.gfx.ExtraTexture { name: "foamMap", texture: foam },
+            amon.gfx.ExtraTexture { name: "sea0", texture: 0 },
+            amon.gfx.ExtraTexture { name: "sea1", texture: 0 },
+            amon.gfx.ExtraTexture { name: "sea2", texture: 0 },
+            amon.gfx.ExtraTexture { name: "sea3", texture: 0 },
+        ]
+        pieces: [
+            amon.gfx.replace_piece("pars_fragment", "$SEA_LOOKUP$SURF$WATER_WAVES$WATER_LOOK$RAIN_RINGS"),
+            amon.gfx.replace_piece("pars_vertex", "$SEA_LOOKUP$SURF$WATER_WAVES"),
+        ]
         uniforms: [
             amon.gfx.Uniform { name: "worldSize", size: 1, values: [world_size.to_f64().to_f32()] },
             amon.gfx.Uniform { name: "waterLevel", size: 1, values: [1.0] },
@@ -339,7 +294,19 @@ pub struct Water {
     /// 0 = la isla no tiene ríos.
     priv river: u32 = 0
     priv depth: u32 = 0
+    priv waves: Sea = Sea {}
+    priv foam: Foam = Foam {}
+    /// La capa de la arena (`surf.blood`).
+    priv surf: u32 = 0
+    /// Alto del suelo cada 16 m, para saber si desde acá se ve el mar.
+    priv heights: Vec<f32> = []
+    priv nodes: u32 = 0
+    /// A cuántos metros está el agua más cercana que se ve, y cuadros hasta volver a mirar.
+    priv near: f64 = 0.0
+    priv look: u32 = 0
 }
+/// Cada cuántos cuadros se mira si se ve el mar.
+const LOOK_EVERY: u32 = 2
 
 priv fn depth_texture(mut r: amon.gfx.Renderer, side: u32) -> u32 needs { amon.web.Gl } {
     r.texture(amon.gfx.TextureSpec { width: side, height: side, format: .R16f })
@@ -359,14 +326,17 @@ pub fn Water.new(mut r: amon.gfx.Renderer, w: amon.worldgen.World) -> Water need
     for h in w.globals.height { data.push(amon.gfx.half(h.to_f64().max(-40.0).min(8.0))) }
     let depth = depth_texture(mut r, w.globals.n)
     r.write_half(depth, data)
-    let material = r.material(water_material(depth, w.params.size))
+    let foam = Foam.new(mut r)
+    let material = r.material(water_material(depth, foam.canvas.texture, w.params.size))
     let far: f32 = 14000.0
     let sea = water_mesh(mut r, [-far, 0.0, -far, -far, 0.0, far, far, 0.0, far, far, 0.0, -far], Vec.filled(12, 0.0), [0, 1, 2, 0, 2, 3])
     let (spots, faces) = swell_grid()
     let swell = water_mesh(mut r, spots, Vec.filled(spots.len(), 0.0), faces)
     let (position, bank, index) = river_mesh(w.globals.rivers)
     let river: u32 = if index.len() == 0 { 0 } else { water_mesh(mut r, position, bank, index) }
-    Water { material, sea, swell, river, depth }
+    let out = Water { material, sea, swell, river, depth, waves: Sea.new(mut r), foam, surf: r.material(surf_material(foam.canvas.texture)), heights: w.globals.height.clone(), nodes: w.globals.n }
+    out.show_waves(mut r)
+    out
 }
 
 /// Metros de cada casilla cerca del ojo, cuántas parejas hay a cada lado y cuánto crece cada una de las que siguen.
@@ -452,6 +422,14 @@ pub fn Water.set_depth(mut w: Water, mut r: amon.gfx.Renderer, blob: u32, side: 
     w.depth = fresh
 }
 
+/// Le da al material las olas de este cuadro.
+priv fn Water.show_waves(w: Water, mut r: amon.gfx.Renderer) {
+    r.set_texture(w.material, "sea0", w.waves.texture(0))
+    r.set_texture(w.material, "sea1", w.waves.texture(1))
+    r.set_texture(w.material, "sea2", w.waves.texture(2))
+    r.set_texture(w.material, "sea3", w.waves.texture(3))
+}
+
 priv fn water_draws(w: Water, x: f64, z: f64, moving: bool) -> (amon.gfx.Draw, amon.gfx.Draw) {
     // Clavado a una grilla para que las coordenadas interpoladas no bailen; la que se mueve, a sus propias casillas.
     let snap = if moving { SWELL_CELL } else { 64.0 }
@@ -462,10 +440,46 @@ priv fn water_draws(w: Water, x: f64, z: f64, moving: bool) -> (amon.gfx.Draw, a
     )
 }
 
+/// El suelo en un punto, de la grilla gruesa; afuera del mundo hay mar.
+priv fn Water.ground(w: Water, x: f64, z: f64) -> f64 {
+    let half = (w.nodes.to_f64() - 1.0) * 8.0
+    let gx = ((x + half) / 16.0).round()
+    let gz = ((z + half) / 16.0).round()
+    if gx < 0.0 || gz < 0.0 || gx >= w.nodes.to_f64() || gz >= w.nodes.to_f64() { return -30.0 }
+    w.heights[(gz * w.nodes.to_f64() + gx).to_u64()].to_f64()
+}
+
+/// ¿Se ve el mar? `buried` = el ojo está bajo tierra.
+pub fn Water.look(mut w: Water, r: amon.gfx.Renderer, buried: bool) {
+    if buried {
+        w.near = std.f64.INFINITY
+        w.look = 0
+        return
+    }
+    if w.look > 0 {
+        w.look -= 1
+        return
+    }
+    w.look = LOOK_EVERY
+    let near = sea_in_sight(r.camera.position, r.frustum, { x, z => w.ground(x, z) })
+    w.near = near
+}
+
+/// La resaca encima de una baldosa de la costa, ya cargada: el mismo dibujo con otro material.
+pub fn Water.surf_draw(w: Water, tile: amon.gfx.Draw) -> amon.gfx.Draw {
+    let over = tile
+    over.material = w.surf
+    over.cast = 0
+    over.order = SURF_ORDER
+    over
+}
+/// Primera entre lo transparente: va pegada al suelo, y el humo y las llamas le pasan por delante.
+const SURF_ORDER: i32 = -100
+
 pub fn Water.prepare(w: Water, mut r: amon.gfx.Renderer) needs { amon.web.Gl } { r.prepare(water_draws(w, 0.0, 0.0, false).0) }
 
-/// Después de `Sky.frame`: usa su luz.
-pub fn Water.frame(w: Water, mut r: amon.gfx.Renderer, sky: amon.nature.Sky) needs { amon.web.Gl } {
+/// Después de `Sky.frame`: usa su luz. `look` va antes.
+pub fn Water.frame(mut w: Water, mut r: amon.gfx.Renderer, sky: amon.nature.Sky) needs { amon.web.Gl } {
     let dir = sky.key_direction()
     let color = sky.key_color()
     let ambient = r.light.sky
@@ -477,7 +491,11 @@ pub fn Water.frame(w: Water, mut r: amon.gfx.Renderer, sky: amon.nature.Sky) nee
     r.set_uniform(w.material, "ambientColor", three)
     let level = r.settings.water
     r.set_uniform(w.material, "waterLevel", [level.to_f64().to_f32()])
+    r.set_uniform(w.surf, "surfReach", [surf_reach(level).to_f32()])
     let (sea, river) = water_draws(w, r.camera.position.x, r.camera.position.z, level >= 2)
+    w.foam.frame(mut r)
+    w.waves.frame(mut r, r.light.wind, w.near)
+    w.show_waves(mut r)
     if w.river != 0 { r.push(river) }
     r.push(sea)
 }

@@ -74,6 +74,20 @@ Las mismas vistas de cerca en los cuatro biomas para cada versión, una caminata
 - Los colchones son planos y siguen la pendiente; para que un pozo no se los coma se acercan 3,5 cm al ojo (`MAT_PULL`), y por eso no puede ser más: taparían lo que está apoyado.
 - **Manchas negras en el suelo** = todos los materiales de un punto con peso cero. El ruido que rompe los bordes (`GROUND_RAGGED`, `GROUND_FRAYED`) puede borrar a la vez a los dos que se funden; `GROUND_LEAST` los devuelve.
 
+## El mar
+
+- **Las olas se pintan en texturas** (`world/sea.blood`): en cada cuadro, cuatro cuadrados de 128 × 128, de 181 m a 2,7 m de lado, con 32 olas cada uno. Por texel queda la pendiente, el alto y la espuma, que nace donde la cresta se pliega y se deshace de a poco. Cambiar cómo es el mar es cambiar `SEA_SIZES` (cuánto de cada tamaño, en calma y con tormenta).
+- **Que no se repita a la vista** depende de tres cosas: cada cuadrado va con otro paso y otro giro, los dos más grandes se leen dos veces y `seaDrift` los tuerce. La espuma saca las manchas de `noiseMap` y no de su propia textura.
+- **Es solo dibujo.** La altura del agua es la del servidor. Pegada al ojo la ola se aplasta (`SWELL_NEAR`), para no tapar a quien nada.
+- **La orilla** la hacen el agua y la arena con la misma cuenta (`SURF`): la ola se para, rompe, trepa por la playa y al irse deja brillo y un hilo de espuma. Lo de la arena es una capa transparente sobre las baldosas de la costa (`world/surf.blood`): metido en el material del suelo encarecía todo el mapa, hasta el bosque (+10 %).
+- **Lo que no se ve no se pinta:** `sea_in_sight` busca el mar más cercano a la vista. Tierra adentro no se pinta nada, y con el mar lejos, solo las olas grandes. Los ríos no usan estas olas: su rizo es ruido que corre con el agua. Se pintan dos cuadrados por cuadro.
+- `Renderer.canvas` y `Renderer.paint` (`gfx/painting.blood`) sirven para cualquier otra textura que pinte la placa.
+
+```sh
+bun blood/scripts/mar.ts /tmp/mar                          # orilla, espuma, a ras, acantilado y desde lo alto, en calma y con tormenta
+bun blood/scripts/mar.ts /tmp/mar orilla --cuadros 8 --cada 1000      # una vuelta entera de la ola en la playa
+```
+
 ## El mapa
 
 La G abre `ui/map.blood`. Los píxeles los pinta el Worker (`world/map_paint.blood`) con `generate_tile` y `forest_at`, y **el color del suelo sale de un solo lugar**, `map_color`: un material o un bioma nuevo se agrega ahí. `world/map_sheet.blood` decide qué trozos se piden: el mundo entero después de entrar, de a uno y detrás de todo lo demás; el detalle, al acercar. De la gente muestra solo al equipo.

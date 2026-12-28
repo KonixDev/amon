@@ -1,0 +1,74 @@
+namespace amon.world
+
+test "el mar es siempre el mismo y cada cuadrado se repite sin costura" {
+    for i in 0..SEA_SIZES.len() {
+        let waves = sea_waves(i)
+        let again = sea_waves(i)
+        assert waves.len() == SEA_WAVES
+        let steep: f64 = 0.0
+        for k in 0..waves.len() {
+            let w = waves[k]
+            assert w.x == again[k].x && w.z == again[k].z && w.high == again[k].high && w.start == again[k].start
+            // Vueltas enteras: el borde de un lado sigue en el otro. Y más de cinco texeles por ola: no hace escalera.
+            let turns = w.x.hypot(w.z)
+            assert w.x == w.x.floor() && w.z == w.z.floor() && turns >= 1.0 && turns < SEA_TEXELS.to_f64() / 5.0
+            assert w.high > 0.0 && w.high.is_finite() && w.pace > 0.0
+            let own = w.high * turns * std.f64.TAU / SEA_SIZES[i].side
+            steep += own * own / 2.0
+        }
+        // Lo empinado del conjunto lo fija `SEA_SIZES`.
+        assert (steep - 1.0).abs() < 1e-9
+    }
+}
+
+test "los números del mar en los shaders son los de la tabla" {
+    let close: fn(f64, f64) -> bool = { a, b => (a - b).abs() < 0.0001 }
+    let sides: [f64; 4] = [0.00552486, 0.02325581, 0.08849558, 0.37037037]
+    let turns: [[f64; 2]; 4] = [[1.0, 0.0], [0.8138785, 0.5810352], [0.2578500, 0.9661850], [-0.5639851, 0.8257850]]
+    assert SEA_LOOKUP.contains("SEA_SIDES vec4( 0.00552486, 0.02325581, 0.08849558, 0.37037037 )")
+    assert SEA_LOOKUP.contains("SEA_TURN1 vec2( 0.8138785, 0.5810352 )") && SEA_LOOKUP.contains("SEA_TURN2 vec2( 0.2578500, 0.9661850 )")
+    assert SEA_LOOKUP.contains("SEA_TURN3 vec2( - 0.5639851, 0.8257850 )")
+    assert WATER_LOOK.contains("SEA_STEEP_CALM vec4( 0.026, 0.050, 0.070, 0.075 )") && WATER_LOOK.contains("SEA_STEEP_STORM vec4( 0.068, 0.112, 0.115, 0.100 )")
+    let calm: [f64; 4] = [0.026, 0.05, 0.07, 0.075]
+    let storm: [f64; 4] = [0.068, 0.112, 0.115, 0.1]
+    for i in 0u64..4 {
+        assert close(sides[i] * SEA_SIZES[i].side, 1.0) && close(turns[i][0], SEA_TURN[i].cos()) && close(turns[i][1], SEA_TURN[i].sin())
+        assert close(calm[i], SEA_SIZES[i].calm) && close(storm[i], SEA_SIZES[i].storm)
+    }
+}
+
+test "la ola no tapa a quien nada, ni a los que nadan cerca" {
+    // Los ojos quedan a 1,65 − SWIM_DEPTH del agua quieta; la malla deja una parte de la ola pegada al ojo y otra cerca.
+    assert WATER_WAVES.contains("#define SWELL_NEAR 0.2") && WATER_WAVES.contains("#define SWELL_CLOSE 0.42")
+    let square: f64 = 0.0
+    for i in 0u64..3 {
+        for w in sea_waves(i) {
+            let high = w.high * SEA_SIZES[i].storm
+            square += high * high / 2.0
+        }
+    }
+    let eyes = 1.65 - amon.sim.SWIM_DEPTH
+    // Tres desvíos es la cresta más alta de una hora de tormenta; las ráfagas la agrandan hasta 1,4.
+    assert square.sqrt() * 3.0 * 1.4 * 0.2 < eyes
+    // A los demás, con tormenta y sin contar las ráfagas, el agua les llega a los ojos menos de una vez cada cien.
+    assert square.sqrt() * 2.33 * 0.42 < eyes + 0.02
+}
+
+/// Lo que ve un ojo a 1,7 m sobre un suelo a 2 m, mirando al norte (z negativo) o al sur.
+priv fn st_view(eye: amon.gfx.Vec3, south: bool) -> amon.gfx.Frustum {
+    let turn = amon.gfx.Quat.from_euler_yxz(0.0, if south { std.f64.PI } else { 0.0 }, 0.0)
+    let place = amon.gfx.Mat4.compose(eye, turn, amon.gfx.vec3(1.0, 1.0, 1.0))
+    amon.gfx.Frustum.from_matrix(amon.gfx.Mat4.perspective(75.0, 1.78, 0.2, 12000.0).mul(place.inverse()))
+}
+
+test "el mar se pinta solo si puede verse" {
+    let eye = amon.gfx.vec3(0.0, 3.7, 0.0)
+    // Tierra a 2 m y, desde z = 100, mar.
+    let ahead = sea_in_sight(eye, st_view(eye, true), { x, z => if z > 100.0 { -5.0 } else { 2.0 } })
+    assert ahead > 60.0 && ahead < 125.0
+    // De espaldas, no hay nada que pintar.
+    assert sea_in_sight(eye, st_view(eye, false), { x, z => if z > 100.0 { -5.0 } else { 2.0 } }) > 1e9
+    // Una loma de 40 m en el medio lo tapa; una de 3 m, no.
+    assert sea_in_sight(eye, st_view(eye, true), { x, z => if z > 100.0 { -5.0 } else if z > 40.0 { 40.0 } else { 2.0 } }) > 1e9
+    assert sea_in_sight(eye, st_view(eye, true), { x, z => if z > 100.0 { -5.0 } else if z > 40.0 { 3.0 } else { 2.0 } }) < 125.0
+}

@@ -1,0 +1,324 @@
+/// Las olas y la espuma del mar, pintadas en texturas chicas que se repiten. `water.blood` y `surf.blood` las leen.
+///
+/// En cada cuadro la placa pinta cuatro cuadrados de mar, de 181 m a 2,7 m de lado, con treinta y dos olas cada uno: por texel
+/// queda la pendiente, el alto y cuánta espuma hay. Como cada tamaño se repite a un paso distinto, con otro giro y torcido por
+/// ruido, el conjunto no se repite a la vista. Sumar las olas ahí y no en cada píxel de la pantalla sale más barato, y los mapas
+/// chicos de la textura las apagan solas a lo lejos.
+///
+/// Adaptado de `src/ocean.js` de M7mdt7/jet-threejs-video (https://github.com/M7mdt7/jet-threejs-video, MIT, © 2026 M7mdt7): los cuatro tamaños, la
+/// espuma donde la ola se pliega y la luz que atraviesa la cresta. Acá hay 32 olas por tamaño y no 72, la forma ya sale corrida hacia
+/// la cresta (alcanza con mover la malla para arriba) y la espuma recuerda dónde estaba.
+namespace amon.world
+
+/// Olas en cada tamaño: igual que en `SEA_PAINT`.
+const SEA_WAVES: u64 = 32
+
+/// Un tamaño de ola: metros del cuadrado, vueltas de la ola más larga y de la más corta, qué tan empinada es en promedio en calma
+/// y con tormenta, cuánto se abren los rumbos y segundos que tarda en deshacerse la espuma.
+@derive(Copy)
+priv struct SeaSize { side: f64, from: f64, to: f64, calm: f64, storm: f64, spread: f64, fade: f64 }
+
+const SEA_SIZES: [SeaSize; 4] = [
+    SeaSize { side: 181.0, from: 3.0, to: 12.0, calm: 0.026, storm: 0.068, spread: 0.7, fade: 5.0 },
+    SeaSize { side: 43.0, from: 3.0, to: 13.0, calm: 0.05, storm: 0.112, spread: 1.1, fade: 3.2 },
+    SeaSize { side: 11.3, from: 3.3, to: 15.0, calm: 0.07, storm: 0.115, spread: 1.5, fade: 1.2 },
+    SeaSize { side: 2.7, from: 4.0, to: 22.0, calm: 0.075, storm: 0.1, spread: 2.2, fade: 0.5 },
+]
+/// Rumbo del oleaje y giro de cada cuadrado (radianes): los mismos de `SEA_LOOKUP`.
+const SEA_WAY: f64 = 0.55
+const SEA_TURN: [f64; 4] = [0.0, 0.62, 1.31, 2.17]
+/// Cuánto se junta la ola hacia la cresta: más = más filosa. En las chicas no se nota, y cuesta el doble.
+const SEA_PINCH: [f64; 4] = [1.5, 1.5, 0.0, 0.0]
+/// Hasta qué distancia (metros) se distingue cada tamaño: si el mar que se ve está más lejos, no hace falta pintarlo.
+const SEA_FAR: [f64; 4] = [20000.0, 20000.0, 700.0, 150.0]
+
+/// Una ola: vueltas enteras en el cuadrado, alto en metros si el conjunto fuera de empinado 1, cuánto gira por segundo y de dónde arranca.
+@derive(Copy)
+priv struct SeaWave { x: f64, z: f64, high: f64, pace: f64, start: f64 }
+
+/// Azar de 0 a 1, siempre el mismo.
+priv struct SeaDice { state: u32 }
+priv fn SeaDice.roll(mut d: SeaDice) -> f64 {
+    d.state = d.state.wrapping_mul(1664525).wrapping_add(1013904223)
+    (d.state >> 8).to_f64() / 16777216.0
+}
+
+/// Las olas de un cuadrado: el mar de todos es el mismo.
+priv fn sea_waves(which: u64) -> Vec<SeaWave> {
+    let size = SEA_SIZES[which]
+    let dice = SeaDice { state: 7919 + which.to_u32() * 104729 }
+    let out: Vec<SeaWave> = []
+    let sum: f64 = 0.0
+    for i in 0..SEA_WAVES {
+        // Repartidas de la más larga a la más corta; las largas van más parejas.
+        let turns = size.from * (size.to / size.from).pow((i.to_f64() + dice.roll()) / SEA_WAVES.to_f64())
+        let way = SEA_WAY + SEA_TURN[which] + (dice.roll() + dice.roll() + dice.roll() - 1.5) * size.spread
+        let x = js_round(turns * way.cos())
+        let z = js_round(turns * way.sin())
+        if x == 0.0 && z == 0.0 { x = size.from }
+        let steep = (0.6 + dice.roll()).pow(1.4)
+        sum += steep * steep / 2.0
+        let k = x.hypot(z) * std.f64.TAU / size.side
+        // La gravedad y, en las más cortas, la tensión del agua.
+        out.push(SeaWave { x, z, high: steep / k, pace: (9.81 * k * (1.0 + k * k * 0.0000074)).sqrt(), start: dice.roll() * std.f64.TAU })
+    }
+    for i in 0..out.len() { out[i].high /= sum.sqrt() }
+    out
+}
+
+/// Un cuadrado de mar. `waves`: vueltas en x y en z, alto en metros y fase de este momento. `sea`: lado en metros, cuánto se junta
+/// hacia la cresta, cuánta espuma de antes queda y 1 / lo empinado del conjunto.
+const SEA_PAINT: str = r#"
+uniform sampler2D past;
+uniform vec4 waves[ 32 ];
+uniform vec4 sea;
+varying vec2 vPlace;
+void main() {
+  // De dónde vino el agua que ahora está acá: las crestas se angostan y los valles se abren.
+  vec2 pull = vec2( 0.0 );
+  if ( sea.y > 0.0 ) for ( int i = 0; i < 32; i ++ ) {
+    vec4 w = waves[ i ];
+    pull += normalize( w.xy ) * w.z * cos( 6.2831853 * dot( w.xy, vPlace ) + w.w );
+  }
+  vec2 at = vPlace - pull * sea.y / sea.x;
+  vec2 slope = vec2( 0.0 );
+  vec3 fold = vec3( 0.0 );
+  float high = 0.0;
+  for ( int i = 0; i < 32; i ++ ) {
+    vec4 w = waves[ i ];
+    float turns = length( w.xy );
+    vec2 dir = w.xy / turns;
+    float phase = 6.2831853 * dot( w.xy, at ) + w.w;
+    float s = sin( phase ), steep = turns * 6.2831853 / sea.x * w.z;
+    high += w.z * s;
+    slope += dir * steep * cos( phase );
+    fold += vec3( dir.x * dir.x, dir.x * dir.y, dir.y * dir.y ) * steep * s;
+  }
+  float crest = ( fold.x + fold.z ) * sea.w;
+  fold *= sea.y;
+  float shut = max( ( 1.0 - fold.x ) * ( 1.0 - fold.z ) - fold.y * fold.y, 0.35 );
+  slope = vec2( ( 1.0 - fold.z ) * slope.x + fold.y * slope.y, fold.y * slope.x + ( 1.0 - fold.x ) * slope.y ) / shut;
+  // La espuma nace donde la cresta se pliega y después se deshace de a poco.
+  float foam = max( smoothstep( 1.35, 2.5, crest ), textureLod( past, vPlace, 0.0 ).a * sea.z );
+  gl_FragColor = vec4( slope, high, foam );
+}"#
+
+/// La espuma vista de cerca, una sola vez: red de burbujas grande (r), mediana (g), manchas (b) y burbujas chicas (a). Se repite sin costura.
+const FOAM_PAINT: str = r#"
+varying vec2 vPlace;
+vec2 foamHash( vec2 c ) {
+  vec3 h = fract( vec3( c.xyx ) * vec3( 0.1031, 0.1030, 0.0973 ) );
+  h += dot( h, h.yzx + 33.33 );
+  return fract( ( h.xx + h.yz ) * h.zy );
+}
+float foamNoise( vec2 p, float cells ) {
+  vec2 c = floor( p ), f = fract( p );
+  f = f * f * ( 3.0 - 2.0 * f );
+  float a = foamHash( mod( c, cells ) ).x, b = foamHash( mod( c + vec2( 1.0, 0.0 ), cells ) ).x;
+  float d = foamHash( mod( c + vec2( 0.0, 1.0 ), cells ) ).x, e = foamHash( mod( c + 1.0, cells ) ).x;
+  return mix( mix( a, b, f.x ), mix( d, e, f.x ), f.y );
+}
+// Distancia al borde entre las dos burbujas más cercanas.
+float foamCell( vec2 p, float cells ) {
+  vec2 c = floor( p ), f = fract( p );
+  float first = 9.0, second = 9.0;
+  for ( int y = - 1; y <= 1; y ++ ) for ( int x = - 1; x <= 1; x ++ ) {
+    vec2 n = vec2( float( x ), float( y ) );
+    float d = length( n + foamHash( mod( c + n, cells ) + 17.0 ) - f );
+    if ( d < first ) { second = first; first = d; } else second = min( second, d );
+  }
+  return second - first;
+}
+void main() {
+  vec2 warp = vec2( foamNoise( vPlace * 9.0, 9.0 ), foamNoise( vPlace * 9.0 + 4.0, 9.0 ) ) - 0.5;
+  warp += ( vec2( foamNoise( vPlace * 27.0, 27.0 ), foamNoise( vPlace * 27.0 + 11.0, 27.0 ) ) - 0.5 ) * 0.4;
+  float big = 1.0 - smoothstep( 0.02, 0.3, foamCell( vPlace * 11.0 + warp * 0.9, 11.0 ) );
+  float middle = 1.0 - smoothstep( 0.02, 0.36, foamCell( vPlace * 29.0 + warp * 1.6, 29.0 ) );
+  float small = 1.0 - smoothstep( 0.05, 0.5, foamCell( vPlace * 83.0 + warp * 2.0, 83.0 ) );
+  float blot = foamNoise( vPlace * 5.0 + warp * 0.5, 5.0 ) * 0.5 + foamNoise( vPlace * 13.0 + warp, 13.0 ) * 0.3 + foamNoise( vPlace * 37.0, 37.0 ) * 0.2;
+  gl_FragColor = vec4( big, middle, smoothstep( 0.2, 0.8, blot ), small );
+}"#
+
+/// Cómo se leen los cuatro cuadrados, para vértices y píxeles.
+const SEA_LOOKUP: str = r#"
+uniform sampler2D sea0, sea1, sea2, sea3;
+// 1 / lado de cada cuadrado, y el coseno y el seno de su giro.
+#define SEA_SIDES vec4( 0.00552486, 0.02325581, 0.08849558, 0.37037037 )
+#define SEA_TURN1 vec2( 0.8138785, 0.5810352 )
+#define SEA_TURN2 vec2( 0.2578500, 0.9661850 )
+#define SEA_TURN3 vec2( - 0.5639851, 0.8257850 )
+#define SEA_CROSS vec2( 0.9139, - 0.4058 )
+#define SEA_CROSS1 vec2( 0.9801, 0.1987 )
+vec2 seaSpin( vec2 p, vec2 turn ) { return vec2( p.x * turn.x - p.y * turn.y, p.x * turn.y + p.y * turn.x ); }
+vec2 seaBack( vec2 s, vec2 turn ) { return seaSpin( s, vec2( turn.x, - turn.y ) ); }
+// El mar en grande: xy = cuánto se tuerce el dibujo (metros), z y w = ráfagas que agrandan las olas largas y las medianas.
+vec4 seaDrift( vec2 p ) {
+  // Muy desenfocado a propósito: con detalle, las olas se enroscan como aceite.
+  vec4 far = textureLod( noiseMap, p * 0.0023 + time * 0.0009, 4.5 );
+  vec4 mid = textureLod( noiseMap, p.yx * 0.0071 - time * 0.0012, 3.0 );
+  // Y una torsión enorme y muy suave: desde lo alto, los cuadrados no quedan en fila hasta el horizonte.
+  vec4 vast = textureLod( noiseMap, p * 0.0006 + 0.37, 4.5 );
+  return vec4( ( far.rg - 0.5 ) * vec2( 34.0, 22.0 ) + ( vast.rb - 0.5 ) * 90.0, 0.62 + 0.76 * far.b, 0.45 + 1.1 * mix( far.a, mid.r, 0.55 ) );
+}
+// Las olas más largas, leídas dos veces con otro paso y otro rumbo: desde un cerro su cuadrado se vería repetido.
+// `lot`: cuánto manda cada lectura, según el lugar.
+vec2 seaShare( float gust ) { float k = smoothstep( 0.75, 1.25, gust ) * 1.1 + 0.235; return vec2( cos( k ), sin( k ) ); }
+// `lod`: el mapa chico que toca, ya calculado. El filtro anisotrópico, con el mar a lo lejos, costaba más que todo el resto del agua.
+vec4 seaLong( vec2 p, float gust, float lod ) {
+  vec2 lot = seaShare( gust );
+  vec4 a = textureLod( sea0, p * SEA_SIDES.x, lod ), b = textureLod( sea0, seaSpin( p, SEA_CROSS ) * SEA_SIDES.x * 1.37 + 0.31, lod + 0.45 );
+  return vec4( a.xy * lot.x + seaBack( b.xy, SEA_CROSS ) * lot.y, a.b * lot.x + b.b * lot.y * 0.73, max( a.a * lot.x, b.a * lot.y ) );
+}
+// Lo mismo con las medianas.
+vec4 seaMiddle( vec2 p, float lod ) {
+  vec4 a = textureLod( sea1, seaSpin( p, SEA_TURN1 ) * SEA_SIDES.y, lod ), b = textureLod( sea1, seaSpin( p, SEA_CROSS1 ) * SEA_SIDES.y * 0.77 + 0.17, lod - 0.38 );
+  return vec4( seaBack( a.xy, SEA_TURN1 ) * 0.8 + seaBack( b.xy, SEA_CROSS1 ) * 0.6, a.b * 0.8 + b.b * 0.6, max( a.a, b.a ) );
+}
+float seaLongLift( vec2 p, float gust, float lod ) {
+  vec2 lot = seaShare( gust );
+  return textureLod( sea0, p * SEA_SIDES.x, lod ).b * lot.x + textureLod( sea0, seaSpin( p, SEA_CROSS ) * SEA_SIDES.x * 1.37 + 0.31, lod + 0.45 ).b * lot.y * 0.73;
+}
+// Cuánto queda de cada tamaño según la hondura: cerca de la playa las largas ya no entran.
+vec4 seaOpen( float depth ) { return smoothstep( vec4( 0.4, 0.1, - 0.4, - 1.2 ), vec4( 8.0, 3.2, 1.2, 0.8 ), vec4( depth ) ); }
+"#
+
+/// Las olas que llegan a la playa: iguales para el agua, que las levanta, y para la arena, donde trepan y se escurren.
+const SURF: str = r#"
+uniform sampler2D foamMap;
+// Cuántas llegan por segundo, metros de hondura entre una y la que sigue, y alto (metros) sin viento y con tormenta.
+#define SURF_PACE 0.115
+#define SURF_GAP 0.62
+#define SURF_HIGH 0.2, 0.46
+// Metros que sube el agua sobre el nivel del mar al llegar, en calma y con tormenta.
+#define SURF_RUN 0.2, 0.42
+// Dónde está cada parte de la vuelta: `floor` = qué ola, `fract` = cuánto hace que llegó.
+float surfTide( vec2 p ) { return time * SURF_PACE + textureLod( noiseMap, p * 0.0087, 3.0 ).g * 2.2 + textureLod( noiseMap, p * 0.053, 2.0 ).b * 0.12; }
+// Fuerza de una ola en ese tramo de playa: unas llegan enteras y otras ni se ven.
+float surfForce( float wave, vec2 p ) {
+  float n = textureLod( noiseMap, p * 0.0143 + mod( wave, 64.0 ) * vec2( 0.37, 0.61 ), 2.0 ).r;
+  return smoothstep( 0.24, 0.66, n + 0.14 * weather.w );
+}
+// Hasta dónde trepó: sube rápido, se frena y baja despacio.
+float surfRise( float back ) {
+  if ( back < 0.3 ) { float k = 1.0 - back / 0.3; return 1.0 - k * k; }
+  float k = ( back - 0.3 ) / 0.7;
+  return 1.0 - k * k * ( 1.6 - 0.6 * k );
+}
+float surfRun( float wave, vec2 p ) { return mix( SURF_RUN, weather.w ) * ( 0.3 + 0.9 * surfForce( wave, p ) ); }
+// Espuma en `p` (metros): con poca se ve la red de burbujas; con mucha se cierra. `cover` de 0 a 1.
+// `dx` y `dy`: lo que cambia `p` de un píxel al otro, calculado afuera: adentro de un `if` no vale.
+float foamAt( vec2 p, float cover, float dist, vec2 dx, vec2 dy ) {
+  vec4 wide = textureGrad( foamMap, p * 0.13, dx * 0.13, dy * 0.13 );
+  vec4 near = textureGrad( foamMap, vec2( p.y, - p.x ) * 0.41 + wide.b * 0.06, vec2( dx.y, - dx.x ) * 0.41, vec2( dy.y, - dy.x ) * 0.41 );
+  // Las manchas grandes salen del ruido, con otro paso, y de lejos mandan ellas: el dibujo de la red no se repite a la vista.
+  vec4 blot = textureGrad( noiseMap, p * 0.0317, dx * 0.0317, dy * 0.0317 ), spot = textureGrad( noiseMap, p.yx * 0.113, dx.yx * 0.113, dy.yx * 0.113 );
+  float close = 1.0 - smoothstep( 25.0, 110.0, dist );
+  float web = blot.a * 0.3 + spot.b * 0.2 + mix( 0.19, wide.r * 0.2 + near.r * 0.16 + near.g * 0.14 + near.a * 0.08, close );
+  // Lejos la red se promedia: el umbral se ablanda para que no titile.
+  float soft = 0.16 + 0.3 * smoothstep( 15.0, 160.0, dist );
+  float edge = mix( 0.92, 0.24, cover );
+  return smoothstep( edge - soft * 0.5, edge + soft, web + 0.1 ) * ( 0.72 + 0.28 * near.g );
+}
+"#
+
+/// Lado de cada cuadrado y de la espuma, en texeles.
+const SEA_TEXELS: u32 = 128
+const FOAM_TEXELS: u32 = 512
+
+/// La espuma de cerca, que leen el agua y la arena. Se pinta una vez.
+@derive(Copy)
+pub struct Foam { pub canvas: amon.gfx.Canvas = amon.gfx.Canvas {}, priv material: u32 = 0, priv done: bool = false }
+
+pub fn foam_material() -> amon.gfx.Material { amon.gfx.painting_material("espuma", FOAM_PAINT, [], []) }
+
+pub fn Foam.new(mut r: amon.gfx.Renderer) -> Foam needs { amon.web.Gl } { Foam { canvas: r.canvas(FOAM_TEXELS, false), material: r.material(foam_material()) } }
+pub fn Foam.frame(mut f: Foam, mut r: amon.gfx.Renderer) needs { amon.web.Gl } { if !f.done && f.material != 0 { f.done = r.paint(f.canvas, f.material) } }
+
+pub fn sea_material() -> amon.gfx.Material {
+    amon.gfx.painting_material("olas", SEA_PAINT, ["past"], [
+        amon.gfx.Uniform { name: "waves", size: 4, values: Vec.filled(SEA_WAVES * 4, 0.0) },
+        amon.gfx.Uniform { name: "sea", size: 4, values: [1.0, 0.0, 0.0, 0.0] },
+    ])
+}
+
+/// Un cuadrado con sus dos copias: mientras se pinta una, la otra dice dónde había espuma.
+priv struct SeaSquare { waves: Vec<SeaWave>, canvas: [amon.gfx.Canvas; 2], material: u32, turn: u64 = 0, time: f64 = 0.0, painted: bool = false }
+
+pub struct Sea { priv squares: Vec<SeaSquare> = [], priv values: Vec<f32> = [], priv odd: u64 = 0 }
+
+pub fn Sea.new(mut r: amon.gfx.Renderer) -> Sea needs { amon.web.Gl } {
+    let out = Sea { values: Vec.filled(SEA_WAVES * 4, 0.0) }
+    for i in 0..SEA_SIZES.len() {
+        let canvas = [r.canvas(SEA_TEXELS, true), r.canvas(SEA_TEXELS, true)]
+        out.squares.push(SeaSquare { waves: sea_waves(i), canvas, material: r.material(sea_material()), time: r.time })
+    }
+    out
+}
+
+/// La textura del cuadrado `i` que vale en este cuadro.
+pub fn Sea.texture(s: Sea, i: u64) -> u32 { s.squares[i].canvas[s.squares[i].turn].texture }
+
+/// Pinta el mar de este momento, dos cuadrados por cuadro (una larga y una chica, después las otras): cada destino que se abre cuesta, y
+/// a treinta veces por segundo no se nota. `wind` de 0 a 1; `near`, a cuántos metros está el mar más cercano que se ve.
+pub fn Sea.frame(mut s: Sea, mut r: amon.gfx.Renderer, wind: f64, near: f64) needs { amon.web.Gl } {
+    s.odd = 1 - s.odd
+    for i in 0..s.squares.len() {
+        if i % 2 != s.odd { continue }
+        // La primera vez siempre, así el programa se compila en la carga y no al llegar a la costa.
+        if near > SEA_FAR[i] && s.squares[i].painted { continue }
+        let size = SEA_SIZES[i]
+        let steep = size.calm + (size.storm - size.calm) * wind.max(0.0).min(1.0)
+        for k in 0..SEA_WAVES {
+            let w = s.squares[i].waves[k]
+            // La fase, ya sin las vueltas enteras: en 32 bits, con horas de juego, la ola temblaría.
+            let phase = w.start + w.pace * r.time
+            s.values[k * 4] = w.x.to_f32()
+            s.values[k * 4 + 1] = w.z.to_f32()
+            s.values[k * 4 + 2] = (w.high * steep).to_f32()
+            s.values[k * 4 + 3] = (phase - (phase / std.f64.TAU).floor() * std.f64.TAU).to_f32()
+        }
+        let m = s.squares[i].material
+        let next = 1 - s.squares[i].turn
+        let passed = (r.time - s.squares[i].time).max(0.0)
+        r.set_uniform(m, "waves", s.values)
+        r.set_uniform(m, "sea", [size.side.to_f32(), SEA_PINCH[i].to_f32(), (-passed / size.fade).exp().to_f32(), (1.0 / steep).to_f32()])
+        r.set_texture(m, "past", s.squares[i].canvas[1 - next].texture)
+        if r.paint(s.squares[i].canvas[next], m) {
+            s.squares[i].turn = next
+            s.squares[i].time = r.time
+            s.squares[i].painted = true
+        }
+    }
+}
+
+/// Rumbos que se miran para saber si se ve el mar, primer paso (metros), cuánto crece cada uno y hasta dónde.
+const LOOKS: u32 = 40
+const LOOK_STEP: f64 = 8.0
+const LOOK_GROW: f64 = 1.22
+const LOOK_FAR: f64 = 3600.0
+
+/// A cuántos metros está el mar más cercano que puede entrar en la vista; infinito si lo tapan las lomas. `ground` da el suelo. Los ríos
+/// no cuentan: no llevan estas olas. Ante la duda dice que se ve: baja las lomas 3 m y no cuenta los árboles.
+pub fn sea_in_sight(eye: amon.gfx.Vec3, frustum: amon.gfx.Frustum, ground: (f64, f64) -> f64) -> f64 {
+    let best = std.f64.INFINITY
+    for k in 0..LOOKS {
+        let (sin, cos) = (k.to_f64() / LOOKS.to_f64() * std.f64.TAU).sin_cos()
+        let skyline = -9.0
+        let d = LOOK_STEP
+        while d < LOOK_FAR && d < best {
+            let x = eye.x + sin * d
+            let z = eye.z + cos * d
+            let high = ground(x, z)
+            // Un círculo más ancho que lo que separa dos rumbos, para que un giro rápido no encuentre el mar quieto.
+            if high < 0.5 && (high.max(0.0) - eye.y) / d >= skyline - 0.004
+                && frustum.sphere(amon.gfx.Sphere { center: amon.gfx.vec3(x, high.max(0.0), z), radius: 6.0 + d * 0.35 }) {
+                best = d
+                break
+            }
+            skyline = skyline.max((high.max(0.0) - 3.0 - eye.y) / d)
+            d *= LOOK_GROW
+        }
+    }
+    // El agua empieza antes del punto donde se la encontró.
+    best / LOOK_GROW
+}
