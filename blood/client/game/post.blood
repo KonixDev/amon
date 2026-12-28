@@ -1,0 +1,204 @@
+/// El puesto, los encargos y las canteras, del lado de quien juega: con quién se puede hablar, el mostrador abierto y el ruido de las palas.
+namespace amon.client
+
+/// Metros a los que se cierra solo el mostrador al alejarse: los mismos que del lado del servidor.
+const SHOP_RANGE: f64 = amon.game.INTERACT_RANGE + 1.0
+/// Cada cuánto explota un cilindro y cada cuánto cae una tanda de piedra.
+const CHUG_MS: f64 = 210.0
+const ROCKS_MS: f64 = 1300.0
+/// Del centro del motor a su escape, y de la cantera a la punta de cada cinta, en sus ejes.
+const EXHAUST: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.47, y: 1.55, z: -0.24 }
+const SPOUTS: [amon.gfx.Vec3; 2] = [amon.gfx.Vec3 { x: -6.2, y: 7.6, z: 11.5 }, amon.gfx.Vec3 { x: 17.4, y: 7.9, z: 17.6 }]
+
+/// Una pala andando.
+@derive(Copy)
+pub struct RunningPit { pub site: u8, pub engine: amon.protocol.Vec3, pub plume: amon.entities.PitSmoke, pub chug_at: f64 = 0.0, pub rocks_at: f64 = 0.0 }
+
+/// Quien atiende y está al alcance, hacia donde se mira.
+pub fn Game.nearest_vendor(g: Game) -> Option<(u32, u8)> {
+    let s = g.predictor.state
+    let (sin, cos) = g.controls.yaw.sin_cos()
+    let best: Option<(u32, u8)> = .None
+    let nearest = amon.game.INTERACT_RANGE
+    for r in g.remotes {
+        let .Some(kind) = r.vendor else { continue }
+        if !r.seen { continue }
+        let dx = r.pose.x - s.x
+        let dy = r.pose.y - s.y
+        let dz = r.pose.z - s.z
+        let distance = (dx * dx + dy * dy + dz * dz).sqrt()
+        if !(distance < nearest) || -sin * dx - cos * dz < distance * 0.6 { continue }
+        nearest = distance
+        best = .Some((r.id, kind))
+    }
+    best
+}
+
+/// Lo que cuenta con el paso del tiempo y con dónde se está parado.
+pub fn Game.step_post(mut g: Game) {
+    g.ui.post.near = if g.dead { .None } else { g.nearest_vendor() }
+    if g.ui.panel != .Shop { return }
+    let near = false
+    if g.ui.post.shop is .Some(shop) {
+        for r in g.remotes { if r.id == shop.vendor { near = (r.pose.x - g.predictor.state.x).hypot(r.pose.z - g.predictor.state.z) <= SHOP_RANGE } }
+    }
+    if !near { g.close_panel(false) }
+}
+
+/// `Shop`, `Job`, `Post` y `Pits`.
+pub fn Game.receive_post(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
+    match m {
+        .Shop { vendor, kind, offers, jobs, next_ms } => {
+            if kind >= amon.game.VENDOR_KINDS { return }
+            let asked = g.talking == .Some(vendor)
+            g.talking = .None
+            g.ui.post.shop = .Some(amon.ui.ShopView { vendor, kind, offers: offers.clone(), jobs: jobs.clone(), next_ms, at: now })
+            // Solo se abre si se lo acaba de pedir: después, el servidor lo repite cuando cambia lo que queda.
+            if asked && g.ui.panel == .None && !g.dead { g.open_panel(.Shop, now) }
+        }
+        .Job { state, def, progress, left_ms, placed, x, z } => {
+            if state == amon.protocol.JobState.ACTIVE {
+                if amon.ui.job_def(def).is_none() || !is_near_world(amon.protocol.Vec3 { x, y: 0.0, z }) { return }
+                g.ui.post.job = .Some(amon.ui.JobInfo { def, progress, left_ms, placed, x, z, at: now })
+                return
+            }
+            let had = g.ui.post.job.is_some()
+            g.ui.post.job = .None
+            if !had { return }
+            if state == amon.protocol.JobState.PAID {
+                g.sounds.play(Sound.COINS, .None, 1.0)
+                g.show_notice(amon.protocol.ActionCode.OK, amon.ui.PostText.PAID.clone(), now, 4000.0)
+            } else if state == amon.protocol.JobState.EXPIRED { g.show_notice(amon.protocol.ActionCode.INVALID, amon.ui.PostText.EXPIRED.clone(), now, 5000.0) }
+        }
+        .Post { inside, marked_ms } => {
+            let was = g.ui.post.marked_until > now
+            g.ui.post.inside = inside
+            g.ui.post.marked_until = if marked_ms > 0 { now + marked_ms.to_f64() } else { 0.0 }
+            if marked_ms > 0 && !was {
+                g.sounds.play(Sound.MARKED, .None, 1.0)
+                if g.ui.panel == .Shop { g.close_panel(false) }
+            }
+        }
+        .Pits { sites } => {
+            g.ui.post.pits = sites.clone()
+            g.pits_stale = true
+        }
+        _ => {}
+    }
+}
+
+/// Arma la lista de palas con lo que dijo el servidor, cuando ya se sabe qué mundo es.
+priv fn Game.find_pits(mut g: Game) {
+    if g.scene.world.views.is_empty() || g.scene.world.views[0].sites.map.placed.is_empty() { return }
+    g.pits_stale = false
+    let old = std.mem.take(mut g.pits)
+    let list: Vec<amon.sites.Fitting> = []
+    for site in g.ui.post.pits {
+        let .Some(p) = g.scene.world.views[0].sites.map.placed.get_cloned(site.to_u64()) else { continue }
+        list.clear()
+        p.fittings(mut list)
+        for f in list {
+            if f.piece != amon.protocol.PieceKind.PIT_ENGINE { continue }
+            let (sin, cos) = f.at.yaw.sin_cos()
+            let mouth = amon.gfx.vec3(f.at.x + EXHAUST.x * cos + EXHAUST.z * sin, f.at.y + EXHAUST.y, f.at.z + EXHAUST.z * cos - EXHAUST.x * sin)
+            let spouts = SPOUTS
+            for k in 0u64..2 {
+                let (x, z) = p.point(SPOUTS[k].x, SPOUTS[k].z)
+                spouts[k] = amon.gfx.vec3(x, p.y + SPOUTS[k].y, z)
+            }
+            let pit = RunningPit { site, engine: amon.protocol.Vec3 { x: f.at.x, y: f.at.y + 0.6, z: f.at.z }, plume: amon.entities.PitSmoke { at: mouth, spouts } }
+            for o in old { if o.site == site { pit = RunningPit { chug_at: o.chug_at, rocks_at: o.rocks_at, ..pit } } }
+            g.pits.push(pit)
+        }
+    }
+    let plumes: Vec<amon.entities.PitSmoke> = [p.plume for p in g.pits]
+    for e in mut g.entities { e.set_plumes(plumes) }
+}
+
+/// El motor golpea parejo y la piedra cae a los tirones.
+pub fn Game.hear_pits(mut g: Game, now: f64) {
+    if g.pits_stale { g.find_pits() }
+    for i in 0..g.pits.len() {
+        let p = g.pits[i]
+        if now >= p.chug_at {
+            g.pits[i].chug_at = now + CHUG_MS
+            g.sounds.play(Sound.DIGGER, .Some(p.engine), 1.0)
+        }
+        if now >= p.rocks_at {
+            g.pits[i].rocks_at = now + ROCKS_MS * (0.6 + 0.8 * g.random.next())
+            let s = p.plume.spouts[(now / ROCKS_MS).floor().to_u64() % 2]
+            g.sounds.play(Sound.ROCKS, .Some(amon.protocol.Vec3 { x: s.x, y: s.y - 5.0, z: s.z }), 1.0)
+        }
+    }
+}
+
+/// Para las pruebas: con quién se puede hablar, el mostrador, el encargo, las palas y dónde está cada lugar.
+pub fn Game.post_json(g: Game, now: f64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("inside", g.ui.post.inside)
+    put_num(mut w, "markedMs", (g.ui.post.marked_until - now).max(0.0))
+    put_u32(mut w, "near", if g.ui.post.near is .Some(near) { near.0 } else { 0 })
+    w.key("shop")
+    if g.ui.post.shop is .Some(shop) {
+        w.begin_object()
+        put_u32(mut w, "vendor", shop.vendor)
+        put_u32(mut w, "kind", shop.kind.to_u32())
+        w.key("jobs")
+        w.begin_array()
+        for j in shop.jobs { w.u64(j.def.to_u64()) }
+        w.end_array()
+        w.end_object()
+    } else { w.null() }
+    w.key("job")
+    if g.ui.post.job is .Some(job) {
+        w.begin_object()
+        put_u32(mut w, "def", job.def.to_u32())
+        put_u32(mut w, "count", amon.ui.job_count(g.ui, job))
+        w.field_bool("placed", job.placed)
+        put_num(mut w, "x", job.x)
+        put_num(mut w, "z", job.z)
+        w.end_object()
+    } else { w.null() }
+    w.field_u64("pits", g.pits.len())
+    w.key("vendors")
+    w.begin_array()
+    for r in g.remotes {
+        let .Some(kind) = r.vendor else { continue }
+        w.begin_object()
+        put_u32(mut w, "id", r.id)
+        put_u32(mut w, "kind", kind.to_u32())
+        put_num(mut w, "x", r.pose.x)
+        put_num(mut w, "z", r.pose.z)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("sites")
+    w.begin_array()
+    if !g.scene.world.views.is_empty() {
+        for p in g.scene.world.views[0].sites.map.placed {
+            w.begin_object()
+            put_u32(mut w, "kind", p.kind.to_u32())
+            put_vec3_at(mut w, amon.protocol.Vec3 { x: p.x, y: p.y, z: p.z })
+            put_num(mut w, "yaw", p.yaw)
+            put_num(mut w, "radius", p.radius)
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Lo que manda una prueba a mano, sin las comprobaciones de la interfaz: así se ve qué rechaza el servidor.
+pub fn Game.post_command(mut g: Game, name: str, a: QueryArgs) -> bool {
+    let _ = match name {
+        "talk" => g.send(.Talk { vendor: a.id(0) })
+        "trade" => g.send(.Trade { vendor: a.id(0), offer: a.byte(1), count: a.byte(2) })
+        "takeJob" => g.send(.TakeJob { vendor: a.id(0), job: a.byte(1) })
+        "finishJob" => g.send(.FinishJob { vendor: a.id(0) })
+        "dropJob" => g.send(.DropJob)
+        _ => { return false }
+    }
+    true
+}

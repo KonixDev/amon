@@ -1,0 +1,67 @@
+/// Refuerzos: guardias que llegan de afuera del sitio a cuidar algo, mientras dure el motivo. Van en lugares después de la
+/// dotación (`Ward.staff`): si mueren no vuelven, y cuando se los despide se van sin que nadie los vea desaparecer.
+namespace amon.server
+
+/// Hasta cuántos por sitio entre todas las oleadas.
+const MAX_HIRED: u64 = 12
+/// Entradas que se prueban por guardia: la que un jugador esté mirando no sirve.
+const ENTRANCES: u32 = 12
+/// Mientras corren hacia la pelea, el puesto sigue despierto aunque no tengan a nadie cerca.
+const MARCH_MS: f64 = 45000.0
+/// El despedido se va recién cuando no hay nadie a menos de esto.
+const LEAVE_RANGE: f64 = 70.0
+
+/// Cómo le fue a uno: entró; ahora no hay por dónde; no hay nadie cerca y el puesto no está armado; ese sitio no lleva.
+@derive(Copy, Eq)
+pub enum Hire { Came, Blocked, Asleep, Never }
+
+/// Uno hacia `at`, con ese rango y esa arma. `anyway` = alcanza con que la entrada esté lejos de todos, aunque se la vea.
+pub fn hire_guard(mut g: Core, w: u64, one: (u8, u8), at: amon.protocol.Vec3, anyway: bool) -> Hire {
+    if w >= g.wards.len() { return .Never }
+    if !g.wards[w].post.ready || !g.wards[w].held { return .Asleep }
+    let .Some(slot) = free_seat(g, w) else { return .Never }
+    if !g.wards[w].post.enlist(slot, one.0, one.1, at) { return .Blocked }
+    if slot == g.wards[w].return_at.len() { g.wards[w].return_at.push(std.f64.INFINITY) }
+    for _ in 0..ENTRANCES {
+        let .Some(q) = g.wards[w].post.entrance(slot, at, SPAWN_CLEAR) else { continue }
+        if !(if anyway { is_far_from_all(g, q) } else { is_hidden(mut g, q) }) { continue }
+        put_guard(mut g, w, slot, q)
+        if g.wards[w].post.guards[slot].id == 0 { return .Blocked }
+        let now = g.time
+        g.wards[w].post.summon(slot, at, now)
+        g.wards[w].stirred_until = std.f64.max(g.wards[w].stirred_until, g.time + MARCH_MS)
+        return .Came
+    }
+    .Blocked
+}
+
+/// ¿Están todos lejos?
+priv fn is_far_from_all(g: Core, at: amon.protocol.Vec3) -> bool {
+    for p in g.players.rows { if !p.dead && within(p.state.x, p.state.z, at.x, at.z, SPAWN_CLEAR) { return false } }
+    true
+}
+
+/// Un lugar de refuerzo sin nadie, o uno nuevo.
+priv fn free_seat(g: Core, w: u64) -> Option<u64> {
+    let staff = g.wards[w].staff
+    for slot in staff..g.wards[w].post.guards.len() { if g.wards[w].post.guards[slot].id == 0 { return .Some(slot) } }
+    let next = g.wards[w].post.guards.len()
+    if next - staff >= MAX_HIRED { .None } else { .Some(next) }
+}
+
+/// Los que quedan en pie se van cuando no hay nadie cerca ni nadie los ve. Se llama una vez por segundo mientras no haya motivo.
+pub fn dismiss_guards(mut g: Core, w: u64) {
+    if w >= g.wards.len() { return }
+    for slot in g.wards[w].staff..g.wards[w].post.guards.len() {
+        let id = g.wards[w].post.guards[slot].id
+        if id == 0 || g.wards[w].post.guards[slot].hp == 0 { continue }
+        let s = g.wards[w].post.guards[slot].state
+        let seen = false
+        for p in g.players.rows { if !p.dead && within(p.state.x, p.state.z, s.x, s.z, LEAVE_RANGE) { seen = true } }
+        if seen || !is_hidden(mut g, amon.protocol.Vec3 { x: s.x, y: s.y, z: s.z }) { continue }
+        g.hide(id)
+        g.entity_grid.remove(id)
+        let _ = g.guards.remove(id)
+        g.wards[w].post.guards[slot].id = 0
+    }
+}

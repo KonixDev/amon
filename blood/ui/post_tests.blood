@@ -1,0 +1,82 @@
+/// El mostrador, los encargos y lo que se ve jugando, dibujados en todos sus estados.
+namespace amon.ui
+
+priv fn shop_of(kind: u8) -> ShopView {
+    let offers: Vec<amon.protocol.OfferLeft> = []
+    for i in 0u8..amon.game.OFFERS.len().to_u8() { if amon.game.OFFERS[i].vendor == kind { offers.push(amon.protocol.OfferLeft { offer: i, left: if offers.len() == 1 { 0 } else { 3 } }) } }
+    let jobs: Vec<amon.protocol.BoardJob> = []
+    if kind == amon.game.VendorKind.JOBS { for i in 0u8..amon.game.JOBS.len().to_u8() { jobs.push(amon.protocol.BoardJob { def: i, done: i == 0 }) } }
+    ShopView { vendor: 40, kind, offers, jobs, next_ms: 90000 }
+}
+priv fn at_shop(kind: u8, scrap: u16) -> UiState {
+    let s = playing()
+    s.inventory = Vec.filled(30, amon.protocol.InventorySlot {})
+    s.inventory[0] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.SCRAP, count: scrap }
+    s.panel = .Shop
+    s.post.shop = .Some(shop_of(kind))
+    s
+}
+priv fn shop_ui() -> Ui { Ui.new(Boot { name: "Ana", served: "localhost:28900" }) }
+
+test "cada mostrador se dibuja, con y sin plata" {
+    for kind in 0u8..amon.game.VENDOR_KINDS {
+        for scrap in [0u16, 1000] {
+            let u = shop_ui()
+            let page = page_of(mut u, at_shop(kind, scrap), 0.0)
+            assert page.count(PostText.vendor(kind)) == 1
+            if kind != amon.game.VendorKind.JOBS { assert page.count(PostText.SOLD_OUT) == 1 }
+        }
+    }
+}
+
+test "cada encargo se dibuja en el tablero, en curso, listo, y jugando" {
+    for def in 0u8..amon.game.JOBS.len().to_u8() {
+        let s = at_shop(amon.game.VendorKind.JOBS, 5)
+        s.post.job = .Some(JobInfo { def, progress: 10, left_ms: 60000, placed: true, x: 100.0, z: -50.0, at: 0.0 })
+        let u = shop_ui()
+        assert page_of(mut u, s, 0.0).count(PostText.FINISH) == 1
+        s.panel = .None
+        assert page_of(mut u, s, 0.0).count(PostText.HUD_TITLE) == 1
+        // Con todo encima, a cobrar.
+        let rule = amon.game.JOBS[def]
+        if rule.kind != amon.game.JobKind.RUN_PIT { for i in 1u64..30 { s.inventory[i] = amon.protocol.InventorySlot { item: rule.item, count: 1000 } } } else { s.post.job = .Some(JobInfo { def, progress: rule.count, left_ms: 0, placed: true, x: 0.0, z: 0.0, at: 0.0 }) }
+        assert page_of(mut u, s, 0.0).count(PostText.GO_BACK) == 1
+        s.panel = .Map
+        s.map.size = 4096
+        assert page_of(mut u, s, 0.0).count(PostText.HUD_TITLE) >= 1
+    }
+}
+
+test "zona sin pelea y marcado, y qué dice la E" {
+    let u = shop_ui()
+    let s = at_shop(0, 0)
+    s.panel = .None
+    s.post.inside = true
+    s.post.near = .Some((40, amon.game.VendorKind.DEPOT))
+    let page = page_of(mut u, s, 0.0)
+    assert page.count(PostText.SAFE) == 1 && page.count(PostText.talk(amon.game.VendorKind.DEPOT)) == 1
+    s.post.marked_until = 5000.0
+    assert page_of(mut u, s, 0.0).count(PostText.MARKED) == 1
+    assert page_of(mut u, s, 6000.0).count(PostText.MARKED) == 0
+}
+
+test "los botones mandan lo que dicen" {
+    let u = shop_ui()
+    let s = at_shop(0, 100)
+    let _ = page_of(mut u, s, 0.0)
+    u.event(s, act(Act.TRADE, 3 << 8 | 5), On.CLICK.to_u32(), [], 0.0, 0.0, 0.0)
+    u.event(s, act(Act.TAKE_JOB, 4), On.CLICK.to_u32(), [], 0.0, 0.0, 0.0)
+    u.event(s, act(Act.FINISH_JOB, 0), On.CLICK.to_u32(), [], 0.0, 0.0, 0.0)
+    u.event(s, act(Act.DROP_JOB, 0), On.CLICK.to_u32(), [], 0.0, 0.0, 0.0)
+    let sent = u.take_commands()
+    assert sent == [UiCommand.Trade { vendor: 40, offer: 3, count: 5 }, .TakeJob { vendor: 40, job: 4 }, .FinishJob { vendor: 40 }, .DropJob]
+}
+
+test "cuántos cambios entran: lo que alcanza, lo que queda y el tope" {
+    let o = amon.game.OFFERS[0]
+    let inv = Vec.filled(30, amon.protocol.InventorySlot {})
+    inv[0] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.SCRAP, count: 35 }
+    assert trades_possible(inv, o, 20, 10) == 3 && trades_possible(inv, o, 2, 10) == 2 && trades_possible(inv, o, 0, 1) == 0
+    inv[0].count = 1000
+    assert trades_possible(inv, o, 20, 255) == amon.game.MAX_TRADES
+}

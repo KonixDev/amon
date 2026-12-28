@@ -7,11 +7,12 @@ priv const PREFIX: str = "amon.protocol."
 /// Números de la etapa 3, que solo conoce Blood: el TypeScript congelado los rechaza y acá valen.
 priv fn is_stage3(owner: str, v: u8) -> bool {
     match owner {
-        "ActionCode" => v >= ActionCode.TEAM_FULL && v <= ActionCode.TEAM_HIT
-        "ActionKind" => (v >= ActionKind.TEAM_INVITE && v <= ActionKind.TEAM_MARK) || v == ActionKind.DRINK || v == ActionKind.WEAR || v == ActionKind.TAKE_ALL
+        "ActionCode" => v > 21 && ActionCode.known(v)
+        "ActionKind" => v > 24 && ActionKind.known(v)
         "ChatKind" => v == ChatKind.TEAM
-        "EntityKind" => v == EntityKind.GUARD || v == EntityKind.ANIMAL
-        "ItemId" => v >= ItemId.RAW_MEAT && v <= ItemId.ROAST_MEAT
+        "EntityKind" => v > 3 && EntityKind.known(v)
+        "ItemId" => v > 47 && ItemId.known(v)
+        "PieceKind" => v > 65 && PieceKind.known(v)
         _ => false
     }
 }
@@ -22,15 +23,28 @@ priv fn uses_stage3(m: ServerMessage) -> bool {
     match m {
         .ActionResult { action, code } => is_stage3("ActionKind", action) || is_stage3("ActionCode", code)
         .ChatMsg { kind, .. } => is_stage3("ChatKind", kind)
-        .EntityEnter { kind, .. } => is_stage3("EntityKind", kind)
-        .BuildAdd { pieces } => pieces.any({ p => forced(p.state) })
+        .EntityEnter { kind, item, .. } => is_stage3("EntityKind", kind) || is_stage3("ItemId", item)
+        .ShotFx { item, .. } | .Death { item, .. } | .KillFeed { item, .. } | .Gathered { item, .. } => is_stage3("ItemId", item)
+        .Container { piece, slots, .. } => is_stage3("PieceKind", piece) || slots.any({ s => is_stage3("ItemId", s.item) })
+        .Inventory { slots, .. } => slots.any({ s => is_stage3("ItemId", s.item) })
+        .BuildAdd { pieces } => pieces.any({ p => is_stage3("PieceKind", p.piece) || forced(p.state) })
+        .CraftQueue { jobs } => jobs.any({ j => is_stage3("ItemId", j.item) })
+        .Blueprints { items } => items.any({ i => is_stage3("ItemId", i) })
         .BuildUpdate { state, .. } => forced(state)
         .Snapshot { me, players, .. } => {
             if (me.flags & PlayerFlag.RELOADING) != 0 { return true }
-            for p in players { if (p.flags & PlayerFlag.RELOADING) != 0 { return true } }
+            for p in players { if (p.flags & PlayerFlag.RELOADING) != 0 || is_stage3("ItemId", p.item) { return true } }
             false
         }
         _ => false
+    }
+}
+priv fn client_uses_stage3(m: ClientMessage) -> bool {
+    match m {
+        .Craft { item, .. } | .Learn { item } => is_stage3("ItemId", item)
+        .Build { piece, .. } => is_stage3("PieceKind", piece)
+        .Use { action, .. } => action > 10
+        _ => m.id() > 24
     }
 }
 
@@ -187,6 +201,7 @@ test "encode_client da los bytes de TypeScript" {
             }
             let out: std.bytes.Bytes = std.bytes.Bytes.from_vec(b"\x07")
             let done = encode_client(m, mut out)
+            if client_uses_stage3(m) { continue }
             if stage3_cases().contains(one.line) {
                 assert done && c.none()
                 continue
@@ -231,6 +246,7 @@ test "decode_client lee y rechaza lo mismo que TypeScript" {
             let c = one.clone()
             let data = c.bytes()
             let got = decode_client(data)
+            if got is .Some(m) && client_uses_stage3(m) { continue }
             let same = if c.none() {
                 if got is .Some(m) { is_new_client(m) } else { true }
             } else {

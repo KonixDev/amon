@@ -122,12 +122,13 @@ const WEAPONS: Record<string, View> = {
 const PROPS: Record<string, View> = {
   small_box: prop(), large_box: prop(1), scrap_crate: prop(1, 0.7), sleeping_bag: prop(1, 0.95, Math.PI - 0.95), tool_cupboard: prop(1, 0.25), campfire: prop(1, 0.6),
   furnace: prop(1, 0.4), workbench_1: prop(1, 0.45), workbench_2: prop(1.35, 0.45), workbench_3: prop(1.35, 0.4), recycler: prop(1, 0.45),
-  lantern: prop(1, 0.25), homemade_bomb: prop(1.25, 0.4), explosive_charge: prop(1, 0.3), code_lock: prop(1.25, 0.25),
+  lantern: prop(1, 0.25), homemade_bomb: prop(1.25, 0.4), explosive_charge: prop(1, 0.3), code_lock: prop(1.25, 0.25), fuel_can: prop(1.1, 0.3), parcel: prop(1.1, 0.6), sentry: prop(1.2, 0.35), pit_engine: prop(1.2, 0.45), pit_hopper: prop(1.2, 0.6),
   military_crate: prop(1.1, 0.5), elite_crate: prop(1.3, 0.5), fuse_box: prop(1.2, 0.2), timed_switch: prop(1.1, 0.2), exit_button: prop(1.1, 0.2), beacon: prop(1.2, 0.2),
   ...Object.fromEntries(['green', 'blue', 'red'].flatMap((color) => [
     [`card_reader_${color}`, prop(1.2, 0.2)], [`security_door_${color}`, prop(1.2, 0.1)], [`pickup_${color}`, { ...prop(0.62, 1.7, Math.PI + 0.45), roll: 0.18 }],
   ])),
   pickup_fuse: { ...prop(0.75, 0.7, 0.5), roll: 0.5 },
+  supply_drop: prop(1, 0.5), locked_crate: prop(1.2, 0.5), parachute: prop(1, -0.15), plane: prop(1, 0.35, Math.PI - 0.8),
 }
 /** Lo que no tiene modelo en el juego: `items.ts` lo deja en la carpeta temporal. */
 const LOOSE: Record<string, View> = {
@@ -167,6 +168,7 @@ async function subject(all: string): Promise<Subject> {
   const [name = '', level] = asked.split('@')
   const alias = ALIAS[name]
   if (alias) return subject(alias)
+  if (name === 'signal') return { object: await near('models/props/signal_smoke.glb', level), turn: 0.45, roll: 0.85, height: 0.25, exposure: 1.25, shine: 0.8 }
   const known = SUBJECTS[name]
   if (known) return known
   const [folder, view] = name in WEAPONS ? ['models/weapons', WEAPONS[name]] : name in PROPS ? ['models/props', PROPS[name]] : ['icon-models', LOOSE[name]]

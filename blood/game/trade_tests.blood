@@ -1,0 +1,262 @@
+/// Precios, encargos y la pala de la cantera, y una hora de juego con números.
+namespace amon.game
+
+priv fn purse(items: Vec<Cost>) -> Vec<amon.protocol.InventorySlot> {
+    let v = create_inventory(30)
+    assert add_all(mut v, items) == []
+    v
+}
+priv fn offer_of(item: u8) -> Offer {
+    for o in OFFERS { if o.give.item == item { return o } }
+    assert false
+    OFFERS[0]
+}
+
+/// Cuánta chatarra se le puede sacar como mucho a una unidad: vendiéndola en el acopio o reciclándola.
+priv fn worth(item: u8, depth: u32) -> f64 {
+    if item == amon.protocol.ItemId.SCRAP { return 1.0 }
+    let best = 0.0
+    for o in OFFERS { if o.price.item == item { best = best.max(o.give.count.to_f64() / o.price.count.to_f64()) } }
+    if depth > 0 && recycle(item) is .Some(parts) {
+        let sum = 0.0
+        for c in parts { sum += c.count.to_f64() * worth(c.item, depth - 1) }
+        best = best.max(sum)
+    }
+    best
+}
+
+test "nadie gana comprando para revender o reciclar" {
+    for o in OFFERS {
+        if o.price.item != amon.protocol.ItemId.SCRAP { continue }
+        assert o.give.count.to_f64() * worth(o.give.item, 4) < o.price.count.to_f64() * 0.8
+    }
+}
+
+test "nadie gana comprando materiales para fabricar, reciclar y volver a vender" {
+    // Lo más barato que se consigue cada material con chatarra, contra lo que devuelve lo fabricado.
+    for r in recipes() {
+        let spent = 0.0
+        let buyable = true
+        for c in r.cost {
+            if c.item == amon.protocol.ItemId.SCRAP { spent += c.count.to_f64(); continue }
+            let cheapest: f64 = 1.0e9
+            for o in OFFERS { if o.give.item == c.item && o.price.item == amon.protocol.ItemId.SCRAP { cheapest = cheapest.min(o.price.count.to_f64() / o.give.count.to_f64()) } }
+            if cheapest > 1.0e8 { buyable = false }
+            spent += cheapest * c.count.to_f64()
+        }
+        if buyable { assert worth(r.item, 4) * r.yields.to_f64() < spent }
+    }
+}
+
+test "un bidón comprado no se paga vendiendo lo que saca" {
+    let made = 0.0
+    for c in PIT_LOAD { made += (c.count * (FUEL_CAN_MS / PIT_LOAD_MS).to_u32()).to_f64() * worth(c.item, 0) }
+    assert made < offer_of(amon.protocol.ItemId.FUEL_CAN).price.count.to_f64()
+    // Pero fundido vale mucho más que el bidón: por eso hay que defenderla.
+    let metal = (20 * (FUEL_CAN_MS / PIT_LOAD_MS).to_u32()).to_f64()
+    let o = offer_of(amon.protocol.ItemId.METAL)
+    assert metal * o.price.count.to_f64() / o.give.count.to_f64() > 2.0 * offer_of(amon.protocol.ItemId.FUEL_CAN).price.count.to_f64()
+}
+
+test "cada oferta usa objetos que existen, entra en el inventario y es de quien vende" {
+    for o in OFFERS {
+        assert o.give.count > 0 && o.price.count > 0 && o.stock > 0 && o.every_ms > 0.0 && o.vendor < VENDOR_KINDS && o.vendor != VendorKind.JOBS
+        assert item_def(o.give.item).max_stack > 0 && item_def(o.price.item).max_stack > 0
+        assert (o.price.item == amon.protocol.ItemId.SCRAP) != (o.give.item == amon.protocol.ItemId.SCRAP)
+    }
+}
+
+test "comprar cobra y entrega justo" {
+    let o = offer_of(amon.protocol.ItemId.BANDAGE)
+    let inv = purse([Cost { item: amon.protocol.ItemId.SCRAP, count: 25 }])
+    let spent = 0.0
+    assert trade(mut inv, mut spent, o, 2, 1000.0) == amon.protocol.ActionCode.OK
+    assert count_item(inv, amon.protocol.ItemId.SCRAP) == 5 && count_item(inv, amon.protocol.ItemId.BANDAGE) == 6
+    assert o.left(spent, 1000.0) == o.stock - 2
+    // Sin plata no cambia nada.
+    let before = inv.clone()
+    let debt = spent
+    assert trade(mut inv, mut spent, o, 1, 1000.0) == amon.protocol.ActionCode.NO_RESOURCES
+    assert inv == before && spent == debt
+    assert trade(mut inv, mut spent, o, 0, 1000.0) == amon.protocol.ActionCode.INVALID
+    assert trade(mut inv, mut spent, o, 11, 1000.0) == amon.protocol.ActionCode.INVALID
+}
+
+test "sin lugar no se cobra" {
+    let inv = create_inventory(30)
+    for i in 0u64..30 { inv[i] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.ROCK, count: 1 } }
+    inv[0] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.SCRAP, count: 500 }
+    let before = inv.clone()
+    let spent = 0.0
+    assert trade(mut inv, mut spent, offer_of(amon.protocol.ItemId.LANTERN), 1, 0.0) == amon.protocol.ActionCode.NO_SPACE
+    assert inv == before && spent == 0.0
+    // Si la chatarra se va entera, su casilla alcanza.
+    inv[0].count = 20
+    assert trade(mut inv, mut spent, offer_of(amon.protocol.ItemId.LANTERN), 1, 0.0) == amon.protocol.ActionCode.OK
+    assert inv[0].item == amon.protocol.ItemId.LANTERN
+}
+
+test "lo que se agota vuelve de a uno" {
+    let o = offer_of(amon.protocol.ItemId.PISTOL_9MM)
+    let inv = purse([Cost { item: amon.protocol.ItemId.SCRAP, count: 1000 }])
+    let spent = 0.0
+    assert trade(mut inv, mut spent, o, 2, 0.0) == amon.protocol.ActionCode.OK
+    assert trade(mut inv, mut spent, o, 1, 0.0) == amon.protocol.ActionCode.SOLD_OUT
+    assert o.left(spent, o.every_ms - 1.0) == 0
+    assert o.left(spent, o.every_ms) == 1
+    assert o.left(spent, o.every_ms * 2.0) == 2 && o.left(spent, o.every_ms * 50.0) == o.stock
+    // Una partida con un reloj roto no se traba ni desborda.
+    assert o.left(1.0e300, 0.0) == 0 && o.left(std.f64.NAN, 0.0) == o.stock
+}
+
+test "la cantimplora se vende llena" {
+    let inv = purse([Cost { item: amon.protocol.ItemId.SCRAP, count: 25 }])
+    let spent = 0.0
+    assert trade(mut inv, mut spent, offer_of(amon.protocol.ItemId.CANTEEN), 1, 0.0) == amon.protocol.ActionCode.OK
+    assert inv.any({ s => s.item == amon.protocol.ItemId.CANTEEN && s.extra == CANTEEN_GULPS })
+}
+
+test "de las tarjetas solo se vende la verde, y sale más que el fusible que hace falta para usarla" {
+    for o in OFFERS { assert o.give.item != amon.protocol.ItemId.BLUE_CARD && o.give.item != amon.protocol.ItemId.RED_CARD }
+    assert offer_of(amon.protocol.ItemId.GREEN_CARD).price.count > offer_of(amon.protocol.ItemId.FUSE).price.count
+}
+
+test "qué cuenta para cada encargo de cazar" {
+    let stag = Option<u8>.Some(amon.protocol.AnimalKind.STAG)
+    let white = Option<u8>.Some(amon.protocol.AnimalKind.WHITE_WOLF)
+    for j in JOBS {
+        assert (j.counts(stag)) == (j.kind == JobKind.HUNT && j.prey == Prey.ANIMAL)
+        assert (j.counts(white)) == (j.kind == JobKind.HUNT && j.prey != Prey.GUARD)
+        assert (j.counts(.None)) == (j.kind == JobKind.HUNT && j.prey == Prey.GUARD)
+    }
+}
+
+test "la pala: gasta un bidón al empezar y vuelca cada seis segundos" {
+    let tank = create_inventory(1)
+    let hopper = create_inventory(12)
+    assert !can_start_pit(tank)
+    assert add_item(mut tank, amon.protocol.ItemId.FUEL_CAN, 2, 0) == 2
+    let seconds: u32 = 0
+    while step_pit(mut tank, mut hopper, (seconds + 1).to_f64() * 1000.0) {
+        seconds += 1
+        if seconds == 1 { assert count_item(tank, amon.protocol.ItemId.FUEL_CAN) == 1 && is_empty(hopper) }
+        if seconds == 6 { assert count_item(hopper, amon.protocol.ItemId.STONE) == 30 }
+        assert seconds < 1000
+    }
+    assert seconds == 360 && is_empty(tank)
+    assert count_item(hopper, amon.protocol.ItemId.STONE) == 1800 && count_item(hopper, amon.protocol.ItemId.METAL_ORE) == 1200 && count_item(hopper, amon.protocol.ItemId.SULFUR) == 480
+}
+
+test "la pala se para con la tolva llena y no pierde nada" {
+    let tank = purse([Cost { item: amon.protocol.ItemId.FUEL_CAN, count: 5 }])
+    let hopper = create_inventory(2)
+    hopper[0] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.STONE, count: 990 }
+    hopper[1] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.METAL_ORE, count: 1 }
+    let before = hopper.clone()
+    assert !step_pit(mut tank, mut hopper, 6000.0)
+    assert hopper == before
+    // Ni quema otro bidón para no sacar nada.
+    assert !pit_has_room(hopper) && !step_pit(mut tank, mut hopper, 1000.0) && count_item(tank, amon.protocol.ItemId.FUEL_CAN) == 5
+}
+
+test "ningún encargo de traer se cumple con ganancia comprando todo en el puesto" {
+    for j in JOBS {
+        if j.kind != JobKind.BRING { continue }
+        let cheapest: f64 = 1.0e9
+        let bonus: f64 = 1.0e9
+        for o in OFFERS {
+            let each = o.price.count.to_f64() / o.give.count.to_f64()
+            if o.price.item == amon.protocol.ItemId.SCRAP && o.give.item == j.item { cheapest = cheapest.min(each) }
+            if o.price.item == amon.protocol.ItemId.SCRAP && o.give.item == j.bonus.item { bonus = bonus.min(each) }
+        }
+        assert bonus < 1.0e8 && j.scrap.to_f64() + bonus * j.bonus.count.to_f64() < cheapest * j.count.to_f64()
+    }
+}
+
+test "al motor solo entra combustible" {
+    let own = purse([Cost { item: amon.protocol.ItemId.WOOD, count: 10 }, Cost { item: amon.protocol.ItemId.FUEL_CAN, count: 3 }])
+    let tank = create_inventory(container_slots(amon.protocol.PieceKind.PIT_ENGINE))
+    let put = TransferRequest { from_side: amon.protocol.Side.OWN, from: 0, to_side: amon.protocol.Side.CONTAINER, to: 0, count: 10 }
+    assert !apply_transfer(mut own, mut tank, amon.protocol.PieceKind.PIT_ENGINE, put)
+    assert apply_transfer(mut own, mut tank, amon.protocol.PieceKind.PIT_ENGINE, TransferRequest { from: 1, count: 3, ..put })
+    // Tampoco cambiándolo de lugar con lo que se lleva.
+    let swap = TransferRequest { from_side: amon.protocol.Side.CONTAINER, from: 0, to_side: amon.protocol.Side.OWN, to: 0, count: 3 }
+    assert !apply_transfer(mut own, mut tank, amon.protocol.PieceKind.PIT_ENGINE, swap)
+    assert count_item(tank, amon.protocol.ItemId.FUEL_CAN) == 3
+    let hopper = create_inventory(container_slots(amon.protocol.PieceKind.PIT_HOPPER))
+    assert !apply_transfer(mut own, mut hopper, amon.protocol.PieceKind.PIT_HOPPER, put)
+}
+
+test "el tablero: uno de cada clase, cambia siempre y es igual para todos" {
+    let seen: Set<u8> = Set.new()
+    for seed in [0u32, 7, 1234, 94113867, 0xffffffff] {
+        for board in 0u32..12 {
+            let now = board_jobs(seed, board)
+            assert JOBS[now[0]].kind == JobKind.BRING && JOBS[now[1]].kind == JobKind.RECOVER && JOBS[now[2]].kind == JobKind.HUNT && (JOBS[now[3]].kind == JobKind.RUN_PIT || JOBS[now[3]].kind == JobKind.HOLD_CRATE)
+            assert now == board_jobs(seed, board)
+            let next = board_jobs(seed, board + 1)
+            for k in 0u64..4 { assert now[k] != next[k] }
+            for j in now { let _ = seen.insert(j) }
+        }
+    }
+    assert seen.len() == JOBS.len()
+    assert board_of(-5.0) == 0 && board_of(BOARD_MS) == 1
+}
+
+test "cobrar un encargo de traer" {
+    let job = ActiveJob { def: 2, until: 1.0e9, serial: 9 }
+    let def = JOBS[2]
+    let inv = purse([Cost { item: def.item, count: def.count - 1 }])
+    assert job_progress(job, inv) == def.count - 1
+    let before = inv.clone()
+    assert finish_job(mut inv, job) == amon.protocol.ActionCode.NO_RESOURCES && inv == before
+    let _ = add_item(mut inv, def.item, 5, 0)
+    assert job_progress(job, inv) == def.count
+    assert finish_job(mut inv, job) == amon.protocol.ActionCode.OK
+    assert count_item(inv, def.item) == 4 && count_item(inv, amon.protocol.ItemId.SCRAP) == def.scrap && count_item(inv, def.bonus.item) == def.bonus.count
+}
+
+test "el paquete tiene que ser el de este encargo" {
+    let job = ActiveJob { def: 4, until: 1.0e9, serial: 500 }
+    let inv = create_inventory(30)
+    let _ = add_item(mut inv, amon.protocol.ItemId.PARCEL, 1, 499)
+    assert finish_job(mut inv, job) == amon.protocol.ActionCode.NO_RESOURCES
+    let _ = add_item(mut inv, amon.protocol.ItemId.PARCEL, 1, 500)
+    assert parcel_slot(inv, 500) == .Some(1)
+    assert finish_job(mut inv, job) == amon.protocol.ActionCode.OK
+    assert parcel_slot(inv, 499).is_some() && parcel_slot(inv, 500).is_none()
+    // Un número que no existe en una partida guardada no rompe nada.
+    assert finish_job(mut inv, ActiveJob { def: 200, ..job }) == amon.protocol.ActionCode.INVALID && job_progress(ActiveJob { def: 200, ..job }, inv) == 0
+}
+
+test "cada encargo se cobra una vez por tablero" {
+    let log = JobLog {}
+    log.note(3, 1)
+    log.note(3, 8)
+    assert log.has(3, 1) && log.has(3, 8) && !log.has(3, 2) && !log.has(4, 1)
+    log.note(4, 2)
+    assert !log.has(3, 1) && log.has(4, 2)
+}
+
+/// Lo que rinde una hora, en chatarra, según cómo se la gaste. Los tiempos son los medidos con las reglas de hoy: un pico de
+/// metal saca 32 por golpe y un golpe es un segundo; se cuenta otro tanto de caminar entre vetas y 6 minutos de ida y vuelta al puesto.
+test "una hora de juego: ninguna manera de ganar chatarra deja atrás a las otras" {
+    let trip = 6.0
+    // Juntar y vender en el acopio: lo que da el mejor material, con el tope de lo que el acopio compra.
+    let gather: f64 = 0.0
+    for (item, per_minute) in [(amon.protocol.ItemId.WOOD, 600.0f64), (amon.protocol.ItemId.STONE, 600.0), (amon.protocol.ItemId.CLOTH, 60.0), (amon.protocol.ItemId.METAL_ORE, 250.0), (amon.protocol.ItemId.SULFUR, 200.0)] {
+        gather = gather.max(per_minute * (60.0 - 2.0 * trip) * worth(item, 0))
+    }
+    // Cajas de chatarra: tres por lugar, 30 cada una; un lugar cada seis minutos.
+    let crates = 60.0 / 6.0 * 3.0 * 30.0
+    // Encargos: tres tableros por hora, con dos encargos de cada uno que alcanza el tiempo.
+    let jobs = 0.0
+    for j in JOBS { jobs += j.scrap.to_f64() }
+    jobs = jobs / JOBS.len().to_f64() * 4.0
+    assert gather > 250.0 && gather < 900.0
+    assert crates > gather * 0.8 && crates < gather * 2.0
+    assert jobs > 250.0 && jobs < crates
+    // Con una hora bien jugada alcanza para una pistola y sus balas, no para un arsenal.
+    let pistol = offer_of(amon.protocol.ItemId.PISTOL_9MM).price.count.to_f64()
+    assert crates > pistol * 2.0 && crates < pistol * 6.0
+}

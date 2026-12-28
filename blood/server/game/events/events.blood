@@ -1,0 +1,654 @@
+/// Lo que pasa en el mundo sin que nadie lo empiece: el avión que tira una caja, la señal que lo llama y la caja con
+/// traba. El calendario está en `agenda.blood` y dónde cae cada cosa, en `landing.blood`.
+namespace amon.server
+
+/// La caja en el suelo se abre recién después de esto, y desaparece después de esto otro.
+priv const DROP_SHUT_MS: f64 = 90000.0
+priv const DROP_LIFE_MS: f64 = 1800000.0
+/// La caja con traba: cuánto tarda y cuánto queda abierta.
+pub const LOCKED_WAIT_MS: f64 = 900000.0
+priv const LOCKED_LIFE_MS: f64 = 1800000.0
+/// Segundos buscando una entrada que nadie vea; después alcanza con que esté lejos: mirar todo el borde no frena la oleada.
+priv const PATIENCE: u32 = 15
+/// En qué momento de la espera llega cada oleada.
+priv const WAVES: [f64; 2] = [0.2, 0.6]
+/// Vencida, con alguien a menos de esto espera; pero no más que lo otro: quedarse al lado no puede frenar a las próximas.
+priv const WATCHED_RANGE: f64 = 30.0
+priv const OVERTIME_MS: f64 = 600000.0
+
+const PLANE_SPEED: f64 = 78.0
+/// Aparece y se va afuera del mundo.
+const PLANE_MARGIN: f64 = 700.0
+/// Cuánto pasa de costado, como mucho: la recta del avión la sabe todo el mundo y no puede señalar el lugar.
+const PLANE_ASIDE: f64 = 110.0
+const PLANE_CLEAR: f64 = 80.0
+const PLANE_LOW: f64 = 150.0
+/// La caja sale un poco antes, baja a esta velocidad y el viento la lleva hasta el lugar.
+const RELEASE_BEFORE: f64 = 45.0
+const FALL_SPEED: f64 = 5.5
+/// Radio de la zona que se avisa, y cuánto puede estar corrido el centro.
+const ZONE_RADIUS: f64 = 180.0
+const ZONE_SHIFT: f64 = 120.0
+/// Hasta dónde se le cuenta a alguien que baja un paracaídas.
+const CHUTE_RANGE: f64 = 2600.0
+/// El humo de una señal dura esto si nadie viene, y esto otro después de que la caja tocó el suelo.
+const SMOKE_MS: f64 = 240000.0
+const SMOKE_AFTER_MS: f64 = 20000.0
+/// Señales encendidas o en el aire: de una persona y entre todas.
+const MAX_OWN_SIGNALS: u64 = 2
+const MAX_SIGNALS: u64 = 12
+
+// ───────────────────────────── drop ─────────────────────────────
+
+/// Metros hasta salir del cuadrado de lado `2 * edge` yendo desde (x, z) hacia (dx, dz).
+priv fn way_out(x: f64, z: f64, dx: f64, dz: f64, edge: f64) -> f64 {
+    let tx = if dx > 1e-6 { (edge - x) / dx } else if dx < -1e-6 { (-edge - x) / dx } else { std.f64.INFINITY }
+    let tz = if dz > 1e-6 { (edge - z) / dz } else if dz < -1e-6 { (-edge - z) / dz } else { std.f64.INFINITY }
+    tx.min(tz).max(0.0)
+}
+
+/// El avión sale ya hacia ese lugar.
+priv fn launch_drop(mut g: Core, x: f64, y: f64, z: f64, smoke: u32) {
+    let (dz, dx) = (g.events.random.next() * std.f64.TAU).sin_cos()
+    let edge = g.terrain.half + PLANE_MARGIN
+    let aside = (g.events.random.next() * 2.0 - 1.0) * PLANE_ASIDE
+    let mid_x = x - dz * aside
+    let mid_z = z + dx * aside
+    let back = way_out(mid_x, mid_z, -dx, -dz, edge)
+    let ahead = way_out(mid_x, mid_z, dx, dz, edge)
+    // Por arriba de todo lo que cruza.
+    let height = PLANE_LOW.max(y + 130.0)
+    let at = -back
+    while at < ahead {
+        let px = mid_x + dx * at
+        let pz = mid_z + dz * at
+        if px.abs() < g.terrain.half && pz.abs() < g.terrain.half { height = height.max(amon.worldgen.height_at(g.terrain.world, px, pz) + PLANE_CLEAR) }
+        at += 40.0
+    }
+    let (sin, cos) = (g.events.random.next() * std.f64.TAU).sin_cos()
+    let shift = ZONE_SHIFT * g.events.random.next().sqrt()
+    let release = g.world_ms + (back - RELEASE_BEFORE).max(0.0) / PLANE_SPEED * 1000.0
+    let id = g.new_id()
+    let drop = Drop {
+        id, chute: g.new_id(), called: smoke != 0, phase: amon.protocol.EventPhase.COMING, x, y, z, zone_x: x + cos * shift, zone_z: z + sin * shift,
+        from_x: mid_x - dx * back, from_z: mid_z - dz * back, to_x: mid_x + dx * ahead, to_z: mid_z + dz * ahead, height,
+        start: g.world_ms, flight_ms: (back + ahead) / PLANE_SPEED * 1000.0, release, touch: release + (height - y) / FALL_SPEED * 1000.0, crate: 0, until: 0.0, smoke,
+    }
+    if !drop.called { g.log.push(Texts.drop_log(x, z)) }
+    g.events.agenda.drops.push(drop)
+    g.events.stale = true
+    tell_flights(mut g)
+}
+
+/// Dónde se abre el paracaídas: abajo del avión, donde estaba al largarla.
+priv fn chute_from(d: Drop) -> amon.protocol.Vec3 {
+    let k = if d.flight_ms > 0.0 { ((d.release - d.start) / d.flight_ms).max(0.0).min(1.0) } else { 0.0 }
+    amon.protocol.Vec3 { x: d.from_x + (d.to_x - d.from_x) * k, y: d.height - 4.0, z: d.from_z + (d.to_z - d.from_z) * k }
+}
+
+priv fn place_crate(mut g: Core, piece: u8, x: f64, y: f64, z: f64, yaw: f64, state: u8) -> u32 {
+    let id = g.new_id()
+    let tier = amon.protocol.Tier.WOOD
+    let made = amon.protocol.BuildPiece {
+        id, piece, tier, pos: amon.protocol.Vec3 { x: x.to_f32().to_f64(), y: y.to_f32().to_f64(), z: z.to_f32().to_f64() }, yaw,
+        hp: amon.game.piece_max_hp(piece, tier).to_u16(), owner: 0, state,
+    }
+    let items: Option<Vec<amon.protocol.InventorySlot>> = if amon.game.is_event_crate(piece) { .Some(amon.game.fill_event_crate(piece, mut g.events.random)) } else { .None }
+    g.add_piece(SavedPiece { piece: made, placed_at: g.world_ms, items, extra: PieceExtra {} })
+    g.dirty_pieces.change(id)
+    id
+}
+
+/// Le saca lo que tenga: lo que desaparece no deja bolsa.
+priv fn vanish(mut g: Core, piece: u32) {
+    if empty_out(mut g, piece) { g.remove_piece(piece) }
+}
+priv fn empty_out(mut g: Core, piece: u32) -> bool {
+    let .Some(i) = g.pieces.at(piece) else { return false }
+    g.pieces.rows[i].items = .None
+    true
+}
+
+priv fn piece_state(mut g: Core, piece: u32, state: u8) {
+    let .Some(i) = g.pieces.at(piece) else { return }
+    g.pieces.rows[i].piece.state = state
+    g.update_piece(piece)
+}
+
+priv const SHUT: u8 = amon.protocol.PieceState.LOCKED | amon.protocol.PieceState.ON
+
+/// Un paso de los aviones. De atrás para adelante: el que termina sale de la lista.
+priv fn step_drops(mut g: Core, second: bool) {
+    let k = g.events.agenda.drops.len()
+    while k > 0 {
+        k -= 1
+        let phase = g.events.agenda.drops[k].phase
+        if phase == amon.protocol.EventPhase.COMING && g.world_ms >= g.events.agenda.drops[k].release {
+            g.events.agenda.drops[k].phase = amon.protocol.EventPhase.FALLING
+            g.events.stale = true
+            tell_flights(mut g)
+        } else if phase == amon.protocol.EventPhase.FALLING {
+            // Mientras baja se tiene listo el suelo: sin él no se sabe qué construyeron ahí, y no toca tierra.
+            let ready = ground_loaded(mut g, g.events.agenda.drops[k].x, g.events.agenda.drops[k].z)
+            if ready && g.world_ms >= g.events.agenda.drops[k].touch { land_drop(mut g, k) }
+        } else if second && phase >= amon.protocol.EventPhase.COUNTING {
+            let crate = g.events.agenda.drops[k].crate
+            if phase == amon.protocol.EventPhase.COUNTING && g.world_ms >= g.events.agenda.drops[k].until {
+                g.events.agenda.drops[k].phase = amon.protocol.EventPhase.OPEN
+                g.events.agenda.drops[k].until = g.world_ms + DROP_LIFE_MS / g.rules.events.speed
+                g.events.stale = true
+                piece_state(mut g, crate, 0)
+            } else if spent(g, crate, g.events.agenda.drops[k].until, phase) {
+                vanish(mut g, crate)
+                let _ = g.events.agenda.drops.try_remove(k)
+                g.events.stale = true
+            }
+        }
+    }
+}
+
+/// ¿Terminó una caja? Vacía y cerrada por todos, o vencida y sin nadie cerca.
+priv fn spent(g: Core, piece: u32, until: f64, phase: u8) -> bool {
+    let .Some(i) = g.pieces.at(piece) else { return true }
+    if phase != amon.protocol.EventPhase.OPEN { return false }
+    if g.world_ms >= until + OVERTIME_MS / g.rules.events.speed { return true }
+    for p in g.players.rows { if p.open == piece { return false } }
+    if g.pieces.rows[i].items is .Some(items) && amon.game.is_empty(items) { return true }
+    if g.world_ms < until { return false }
+    let at = g.pieces.rows[i].piece.pos
+    for p in g.players.rows { if within(p.state.x, p.state.z, at.x, at.z, WATCHED_RANGE) { return false } }
+    true
+}
+
+priv fn land_drop(mut g: Core, k: u64) {
+    let (x, y, z) = settle_landing(mut g, g.events.agenda.drops[k].x, g.events.agenda.drops[k].y, g.events.agenda.drops[k].z)
+    let yaw = amon.game.drop_yaw(g.events.agenda.drops[k].chute).to_f32().to_f64()
+    let crate = place_crate(mut g, amon.protocol.PieceKind.SUPPLY_DROP, x, y, z, yaw, SHUT)
+    g.events.agenda.drops[k].x = x
+    g.events.agenda.drops[k].y = y
+    g.events.agenda.drops[k].z = z
+    g.events.agenda.drops[k].crate = crate
+    g.events.agenda.drops[k].phase = amon.protocol.EventPhase.COUNTING
+    g.events.agenda.drops[k].until = g.world_ms + DROP_SHUT_MS / g.rules.events.speed
+    let smoke = g.events.agenda.drops[k].smoke
+    for s in mut g.events.agenda.smokes { if s.piece == smoke { s.until = g.world_ms + SMOKE_AFTER_MS } }
+    g.events.stale = true
+    impact(mut g, amon.protocol.ImpactKind.DIRT, x, y, z)
+    tell_timer(mut g, crate)
+}
+
+// ───────────────────────────── señal ─────────────────────────────
+
+/// La tira hacia donde mira. Se gasta al tirarla.
+pub fn throw_signal(mut g: Core, player: u32, slot: u8) -> u8 {
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    let item = amon.game.slot_at(g.players.rows[i].inventory, slot).item
+    let .Some(def) = amon.game.throw_of(item) else { return amon.protocol.ActionCode.INVALID }
+    // De la mano, no de la mochila.
+    if g.players.rows[i].fire.item != item || g.players.rows[i].fire.slot != slot { return amon.protocol.ActionCode.INVALID }
+    let own: u64 = 0
+    let all = g.events.agenda.smokes.len()
+    for s in g.events.agenda.smokes { if s.by == player { own += 1 } }
+    for p in g.projectiles.rows {
+        if p.item != item { continue }
+        all += 1
+        if p.shooter == player { own += 1 }
+    }
+    if own >= MAX_OWN_SIGNALS || all >= MAX_SIGNALS {
+        g.send(player, .ChatMsg { from: "", text: Texts.TOO_MANY_SIGNALS, kind: amon.protocol.ChatKind.SYSTEM })
+        return amon.protocol.ActionCode.TOO_FAST
+    }
+    if !amon.game.take_from_slot(mut g.players.rows[i].inventory, slot, 1) { return amon.protocol.ActionCode.INVALID }
+    g.notify(player, Notice.INVENTORY)
+    g.players.rows[i].heal_at = .None
+    let s = g.players.rows[i].state
+    let (sin, cos) = g.players.rows[i].yaw.sin_cos()
+    let (up, flat) = (g.players.rows[i].pitch + 0.12).min(std.f64.HALF_PI).sin_cos()
+    let origin = amon.protocol.Vec3 { x: s.x, y: s.y + amon.sim.eye_height(s.crouching) - 0.1, z: s.z }
+    let dir = amon.protocol.Vec3 { x: -sin * flat, y: up, z: -cos * flat }
+    g.broadcast_near(origin.x, origin.z, .ShotFx { shooter_id: player, item, origin, dir })
+    let id = g.new_projectile_id()
+    g.add_projectile(Projectile {
+        id, shooter: player, item, origin,
+        flight: amon.sim.create_projectile(origin.x, origin.y, origin.z, dir.x * def.speed, dir.y * def.speed, dir.z * def.speed),
+    })
+    amon.protocol.ActionCode.OK
+}
+
+/// La señal tocó algo: queda en el piso echando humo y sale a buscarse dónde puede caer la caja.
+pub fn light_signal(mut g: Core, by: u32, at: amon.protocol.Vec3) {
+    let y = floor_below(mut g, at)
+    // Un número entero, para que la pieza quede apoyada y no de canto.
+    let yaw = (g.events.random.next() * std.f64.TAU - std.f64.PI).to_f32().to_f64()
+    let piece = place_crate(mut g, amon.protocol.PieceKind.SIGNAL_SMOKE, at.x, y, at.z, yaw, amon.protocol.PieceState.ON)
+    g.events.agenda.smokes.push(Smoke { piece, by, until: g.world_ms + SMOKE_MS, served: false })
+    g.events.seeks.push(Seek { near: true, x: at.x, z: at.z, smoke: piece })
+}
+
+/// No hay dónde caer: la señal se apaga y vuelve a quedar en el piso, sin gastar.
+priv fn give_back(mut g: Core, piece: u32) {
+    let .Some(k) = g.events.agenda.smokes.find_index({ s => s.piece == piece }) else { return }
+    let by = g.events.agenda.smokes[k].by
+    let at = if g.pieces.at(piece) is .Some(i) { g.pieces.rows[i].piece.pos } else { return }
+    let _ = g.events.agenda.smokes.try_remove(k)
+    vanish(mut g, piece)
+    let one = amon.game.create_inventory(6)
+    amon.game.add_item(mut one, amon.protocol.ItemId.SIGNAL, 1, 0)
+    leave_bag(mut g, at, "", one, 0)
+    g.send(by, .ChatMsg { from: "", text: Texts.NO_LANDING, kind: amon.protocol.ChatKind.SYSTEM })
+}
+
+priv fn step_smokes(mut g: Core) {
+    let k = g.events.agenda.smokes.len()
+    while k > 0 {
+        k -= 1
+        if g.world_ms < g.events.agenda.smokes[k].until { continue }
+        let piece = g.events.agenda.smokes[k].piece
+        let _ = g.events.agenda.smokes.try_remove(k)
+        vanish(mut g, piece)
+    }
+}
+
+/// De a uno por paso: buscar lugar para el que hace más que espera.
+priv fn step_seeks(mut g: Core) {
+    if g.events.seeks.is_empty() { return }
+    let s = g.events.seeks[0]
+    match search_landing(mut g, mut s) {
+        .Later => g.events.seeks[0] = s
+        .Found { x, y, z } => {
+            let _ = g.events.seeks.try_remove(0)
+            for m in mut g.events.agenda.smokes { if m.piece == s.smoke { m.served = true } }
+            if !s.near { g.events.agenda.owed = false }
+            launch_drop(mut g, x, y, z, s.smoke)
+        }
+        .Nowhere => {
+            let _ = g.events.seeks.try_remove(0)
+            if s.smoke != 0 { give_back(mut g, s.smoke) } else {
+                // No hay dónde: se prueba otra vez en un rato, no dentro de una hora.
+                if !s.near && g.events.agenda.owed {
+                    g.events.agenda.owed = false
+                    g.events.agenda.drop_at = g.events.agenda.active_ms + REST_MS
+                }
+                g.log.push(Texts.NO_DROP.clone())
+            }
+        }
+    }
+}
+
+// ───────────────────────────── caja con traba ─────────────────────────────
+
+/// Dónde va en cada lugar grande, en los ejes del edificio: a cielo abierto y con lugar para pelear alrededor. Va en el
+/// primero que esté libre: los recicladores se ponen al azar. `spots_tests.blood` controla que entren y que se llegue.
+@derive(Copy)
+priv struct CrateSpot { kind: u8, x: f64, y: f64, z: f64 }
+const CRATE_SPOTS: [CrateSpot; 12] = [
+    CrateSpot { kind: amon.worldgen.SiteKind.RADAR_BASE, x: 18.0, y: 0.0, z: -24.0 },
+    CrateSpot { kind: amon.worldgen.SiteKind.RADAR_BASE, x: -22.0, y: 0.0, z: -17.0 },
+    CrateSpot { kind: amon.worldgen.SiteKind.RADAR_BASE, x: -26.0, y: 0.0, z: 18.0 },
+    CrateSpot { kind: amon.worldgen.SiteKind.MEAT_PLANT, x: 11.0, y: 0.0, z: 0.0 },
+    CrateSpot { kind: amon.worldgen.SiteKind.MEAT_PLANT, x: 4.0, y: 0.0, z: 6.0 },
+    CrateSpot { kind: amon.worldgen.SiteKind.MEAT_PLANT, x: -2.0, y: 0.0, z: 16.0 },
+    CrateSpot { kind: amon.worldgen.SiteKind.QUARRY, x: 0.0, y: 0.0, z: 0.0 },
+    CrateSpot { kind: amon.worldgen.SiteKind.QUARRY, x: 8.0, y: 0.0, z: 5.0 },
+    CrateSpot { kind: amon.worldgen.SiteKind.QUARRY, x: -8.0, y: 0.0, z: 5.0 },
+    CrateSpot { kind: amon.worldgen.SiteKind.RAIL_STATION, x: -11.0, y: 0.0, z: 0.0 },
+    CrateSpot { kind: amon.worldgen.SiteKind.RAIL_STATION, x: -1.0, y: 0.0, z: -11.0 },
+    CrateSpot { kind: amon.worldgen.SiteKind.RAIL_STATION, x: 12.0, y: 0.0, z: 10.0 },
+]
+/// Con las órdenes de administrador puede haber más de una.
+priv const MAX_CRATES: u64 = 6
+/// Tres de cada cuatro van a la base de radar.
+priv const RADAR_CHANCE: f64 = 0.75
+
+priv fn holds_crate(kind: u8) -> bool {
+    for s in CRATE_SPOTS { if s.kind == kind { return true } }
+    false
+}
+
+/// Lugar en `SiteMap.placed`; `.None` si el mundo no tiene ninguno.
+priv fn pick_crate_site(mut g: Core) -> Option<u32> {
+    let radar = g.events.random.next() < RADAR_CHANCE
+    let fits: Vec<u32> = []
+    let rest: Vec<u32> = []
+    for i in 0..g.terrain.sites.placed.len() {
+        let kind = g.terrain.sites.placed[i].kind
+        if !holds_crate(kind) { continue }
+        if (kind == amon.worldgen.SiteKind.RADAR_BASE) == radar { fits.push(i.to_u32()) } else { rest.push(i.to_u32()) }
+    }
+    if fits.is_empty() { fits = move rest }
+    if fits.is_empty() { return .None }
+    .Some(fits[(g.events.random.next() * fits.len().to_f64()).floor().to_u64() % fits.len()])
+}
+
+priv fn place_locked_crate(mut g: Core, site: u32) -> bool {
+    if site.to_u64() >= g.terrain.sites.placed.len() || g.events.agenda.crates.len() >= MAX_CRATES { return false }
+    let home = g.terrain.sites.placed[site]
+    let chosen: Option<CrateSpot> = .None
+    let near: Vec<u32> = []
+    for spot in CRATE_SPOTS {
+        if spot.kind != home.kind { continue }
+        let (x, z) = home.point(spot.x, spot.z)
+        near.clear()
+        g.piece_grid.near(x, z, 2.6, mut near)
+        if near.is_empty() { chosen = .Some(spot); break }
+    }
+    let .Some(spot) = chosen else { return false }
+    let (x, z) = home.point(spot.x, spot.z)
+    let piece = place_crate(mut g, amon.protocol.PieceKind.LOCKED_CRATE, x, home.y + spot.y, z, home.yaw.to_f32().to_f64(), amon.protocol.PieceState.LOCKED)
+    let id = g.new_id()
+    g.events.agenda.crates.push(LockedCrate { id, piece, site, phase: amon.protocol.EventPhase.IDLE, began: 0.0, until: 0.0, waves: 0 })
+    g.events.stale = true
+    true
+}
+
+/// Alguien la activó: arranca la cuenta y se entera todo el servidor.
+pub fn activate_crate(mut g: Core, piece: u32) -> u8 {
+    for k in 0..g.events.agenda.crates.len() {
+        if g.events.agenda.crates[k].piece != piece { continue }
+        if g.events.agenda.crates[k].phase != amon.protocol.EventPhase.IDLE { return amon.protocol.ActionCode.INVALID }
+        g.events.agenda.crates[k].phase = amon.protocol.EventPhase.COUNTING
+        g.events.agenda.crates[k].began = g.world_ms
+        g.events.agenda.crates[k].until = g.world_ms + LOCKED_WAIT_MS / g.rules.events.speed
+        g.events.stale = true
+        piece_state(mut g, piece, SHUT)
+        tell_timer(mut g, piece)
+        return amon.protocol.ActionCode.OK
+    }
+    amon.protocol.ActionCode.INVALID
+}
+
+priv fn step_locked_crates(mut g: Core) {
+    let k = g.events.agenda.crates.len()
+    while k > 0 {
+        k -= 1
+        let piece = g.events.agenda.crates[k].piece
+        let phase = g.events.agenda.crates[k].phase
+        let until = g.events.agenda.crates[k].until
+        call_waves(mut g, k)
+        if phase == amon.protocol.EventPhase.COUNTING {
+            if g.world_ms >= until {
+                g.events.agenda.crates[k].phase = amon.protocol.EventPhase.OPEN
+                g.events.agenda.crates[k].until = g.world_ms + LOCKED_LIFE_MS / g.rules.events.speed
+                g.events.stale = true
+                piece_state(mut g, piece, 0)
+                if g.pieces.at(piece) is .Some(i) {
+                    let at = g.pieces.rows[i].piece.pos
+                    note_crate(mut g, at.x, at.z)
+                }
+            }
+        } else if spent(g, piece, until, phase) {
+            vanish(mut g, piece)
+            let _ = g.events.agenda.crates.try_remove(k)
+            g.events.stale = true
+        }
+    }
+}
+
+/// Una oleada en camino: los que todavía no entraron. No se guarda.
+pub struct Squad {
+    piece: u32
+    site: u32
+    heavy: bool
+    left: Vec<(u8, u8)>
+    /// Segundos seguidos sin encontrar por dónde entrar.
+    stuck: u32 = 0
+    told: bool = false
+}
+
+const SOLDIER: (u8, u8) = (amon.protocol.GuardRank.SOLDIER, amon.protocol.ItemId.SMG)
+const HEAVY: (u8, u8) = (amon.protocol.GuardRank.HEAVY, amon.protocol.ItemId.SHOTGUN)
+/// Un pesado adelante: el aviso sale con el primero que entra.
+priv fn squad_of(c: LockedCrate, wave: u64) -> Squad {
+    Squad { piece: c.piece, site: c.site, heavy: wave > 0, left: if wave == 0 { [SOLDIER, SOLDIER, SOLDIER, SOLDIER] } else { [HEAVY, SOLDIER, HEAVY, SOLDIER, SOLDIER] } }
+}
+
+/// Las oleadas que ya tocan salen, de a una por vez: la segunda espera a que haya entrado la primera. Con la caja abierta
+/// también: irse lejos mientras cuenta no las evita.
+priv fn call_waves(mut g: Core, k: u64) {
+    let c = g.events.agenda.crates[k].clone()
+    let wave = c.waves.to_u64()
+    if c.phase < amon.protocol.EventPhase.COUNTING || wave >= WAVES.len() { return }
+    if c.phase == amon.protocol.EventPhase.COUNTING && g.world_ms < c.began + (c.until - c.began) * WAVES[wave] { return }
+    for s in g.events.squads { if s.piece == c.piece { return } }
+    g.events.agenda.crates[k].waves += 1
+    g.events.squads.push(squad_of(c, wave))
+}
+
+/// Una vez por segundo entra uno de cada oleada, si hay por dónde. Sin nadie cerca del sitio esperan.
+priv fn step_squads(mut g: Core) {
+    let k = g.events.squads.len()
+    while k > 0 {
+        k -= 1
+        let site = g.events.squads[k].site
+        let .Some(i) = g.pieces.at(g.events.squads[k].piece) else { let _ = g.events.squads.try_remove(k); continue }
+        let at = g.pieces.rows[i].piece.pos
+        let one = g.events.squads[k].left[0]
+        match hire_guard(mut g, site.to_u64(), one, at, g.events.squads[k].stuck >= PATIENCE) {
+            .Came => {
+                let _ = g.events.squads[k].left.try_remove(0)
+                g.events.squads[k].stuck = 0
+                if !g.events.squads[k].told {
+                    g.events.squads[k].told = true
+                    g.say(Texts.reinforcements(g.terrain.sites.placed[site].kind, g.events.squads[k].heavy))
+                }
+            }
+            .Blocked => {
+                g.events.squads[k].stuck += 1
+                // Prueba el que sigue: su ronda es otra.
+                let _ = g.events.squads[k].left.try_remove(0)
+                g.events.squads[k].left.push(one)
+            }
+            .Asleep => {}
+            .Never => g.events.squads[k].left.clear()
+        }
+        if g.events.squads[k].left.is_empty() { let _ = g.events.squads.try_remove(k) }
+    }
+}
+
+/// Sin caja con traba en ese sitio, los refuerzos se van.
+priv fn send_home(mut g: Core) {
+    for w in 0..g.wards.len() {
+        if g.wards[w].post.guards.len() <= g.wards[w].staff { continue }
+        let wanted = false
+        for c in g.events.agenda.crates { if c.site.to_u64() == w { wanted = true } }
+        if !wanted { dismiss_guards(mut g, w) }
+    }
+}
+
+// ───────────────────────────── el paso ─────────────────────────────
+
+/// `second` = una vez por segundo.
+pub fn step_events(mut g: Core, elapsed: f64, second: bool) {
+    if g.players.len() > 0 && g.rules.events.calendar {
+        match g.events.agenda.turn(g.rules.events, mut g.events.random, elapsed) {
+            .Drop => g.events.seeks.push(Seek { near: false })
+            .Crate => { if pick_crate_site(mut g) is .Some(site) { let _ = place_locked_crate(mut g, site) } }
+            .Nothing => {}
+        }
+    }
+    step_seeks(mut g)
+    step_drops(mut g, second)
+    if second {
+        step_locked_crates(mut g)
+        step_squads(mut g)
+        send_home(mut g)
+        step_smokes(mut g)
+        tell_flights(mut g)
+    }
+    if g.events.stale {
+        g.events.stale = false
+        let marks = event_marks(g)
+        g.broadcast(.Events { marks })
+    }
+}
+
+// ───────────────────────────── avisos ─────────────────────────────
+
+priv fn left_until(g: Core, until: f64) -> u32 { (until - g.world_ms).max(0.0).min(4.0e9).ceil().to_u32() }
+
+pub fn event_marks(g: Core) -> Vec<amon.protocol.EventMark> {
+    let marks: Vec<amon.protocol.EventMark> = []
+    for c in g.events.agenda.crates {
+        if c.site.to_u64() >= g.terrain.sites.placed.len() || marks.len() >= amon.protocol.MAX_EVENTS { continue }
+        let home = g.terrain.sites.placed[c.site]
+        let left = if c.phase == amon.protocol.EventPhase.COUNTING { left_until(g, c.until) } else { 0 }
+        marks.push(amon.protocol.EventMark { id: c.id, kind: amon.protocol.EventKind.LOCKED_CRATE, phase: c.phase, x: home.x, z: home.z, radius: home.radius, left_ms: left })
+    }
+    for d in g.events.agenda.drops {
+        if d.called || marks.len() >= amon.protocol.MAX_EVENTS { continue }
+        let left = if d.phase == amon.protocol.EventPhase.COUNTING { left_until(g, d.until) } else { 0 }
+        marks.push(amon.protocol.EventMark { id: d.id, kind: amon.protocol.EventKind.DROP, phase: d.phase, x: d.zone_x, z: d.zone_z, radius: ZONE_RADIUS, left_ms: left })
+    }
+    marks
+}
+
+/// Al que acaba de entrar: la lista va aunque esté vacía, y lo que llegue después es novedad.
+pub fn greet_events(mut g: Core, conn: u32) {
+    let marks = event_marks(g)
+    g.out.send(conn, .Events { marks })
+    tell_flights(mut g)
+}
+
+/// Cada avión y cada paracaídas, una sola vez a cada uno. El paracaídas, recién cuando se lo puede ver.
+priv fn tell_flights(mut g: Core) {
+    for k in 0..g.events.agenda.drops.len() {
+        let d = g.events.agenda.drops[k].clone()
+        if g.world_ms < d.start + d.flight_ms {
+            let m: amon.protocol.ServerMessage = .Flight {
+                id: d.id, kind: amon.protocol.EntityKind.PLANE, from: amon.protocol.Vec3 { x: d.from_x, y: d.height, z: d.from_z }, to: amon.protocol.Vec3 { x: d.to_x, y: d.height, z: d.to_z },
+                elapsed_ms: (g.world_ms - d.start).max(0.0).to_u32(), duration_ms: d.flight_ms.to_u32(),
+            }
+            tell_flight(mut g, d.id, d.x, d.z, std.f64.INFINITY, m)
+        }
+        if d.phase == amon.protocol.EventPhase.FALLING {
+            let m: amon.protocol.ServerMessage = .Flight {
+                id: d.chute, kind: amon.protocol.EntityKind.PARACHUTE, from: chute_from(d), to: amon.protocol.Vec3 { x: d.x, y: d.y, z: d.z },
+                elapsed_ms: (g.world_ms - d.release).max(0.0).to_u32(), duration_ms: (d.touch - d.release).to_u32(),
+            }
+            tell_flight(mut g, d.chute, d.x, d.z, CHUTE_RANGE, m)
+        }
+    }
+}
+
+priv fn tell_flight(mut g: Core, id: u32, x: f64, z: f64, range: f64, m: amon.protocol.ServerMessage) {
+    g.conns.clear()
+    for i in 0..g.players.len() {
+        let conn = g.players.rows[i].conn
+        if conn == 0 || !(range == std.f64.INFINITY || within(g.players.rows[i].state.x, g.players.rows[i].state.z, x, z, range)) { continue }
+        let .Some(s) = g.sessions.at(conn) else { continue }
+        if g.sessions.rows[s].flights.insert(id) { g.conns.push(conn) }
+    }
+    g.out.send_many(g.conns, m)
+}
+
+/// Cuánto le falta a una caja para abrirse; `.None` si no espera nada.
+pub fn event_timer(g: Core, piece: amon.protocol.BuildPiece) -> Option<amon.protocol.ServerMessage> {
+    if !amon.game.is_event_crate(piece.piece) || piece.state != SHUT { return .None }
+    for d in g.events.agenda.drops { if d.crate == piece.id { return .Some(timer_message(piece.id, d.until - g.world_ms, DROP_SHUT_MS / g.rules.events.speed)) } }
+    for c in g.events.agenda.crates { if c.piece == piece.id { return .Some(timer_message(piece.id, c.until - g.world_ms, LOCKED_WAIT_MS / g.rules.events.speed)) } }
+    .None
+}
+
+priv fn tell_timer(mut g: Core, piece: u32) {
+    let .Some(i) = g.pieces.at(piece) else { return }
+    if event_timer(g, g.pieces.rows[i].piece) is .Some(m) { g.tell_piece(piece, m) }
+}
+
+// ───────────────────────────── partida ─────────────────────────────
+
+/// Después de cargar las piezas: lo guardado y lo que hay en el mundo tienen que coincidir. Una caja que nadie recuerda
+/// se va, y un evento sin su caja se termina.
+pub fn restore_events(mut g: Core, text: str) {
+    let agenda = read_agenda(text)
+    let known: Vec<u32> = []
+    for d in agenda.drops { if d.crate != 0 { known.push(d.crate) } }
+    for c in agenda.crates { known.push(c.piece) }
+    for s in agenda.smokes { known.push(s.piece) }
+    let orphans: Vec<u32> = []
+    for p in g.pieces.rows {
+        let ours = amon.game.is_event_crate(p.piece.piece) || p.piece.piece == amon.protocol.PieceKind.SIGNAL_SMOKE
+        if ours && !known.contains(p.piece.id) { orphans.push(p.piece.id) }
+    }
+    for id in orphans { vanish(mut g, id) }
+    agenda.drops.retain { d => d.phase < amon.protocol.EventPhase.COUNTING || g.pieces.at(d.crate).is_some() }
+    let sites = g.terrain.sites.placed.len()
+    agenda.crates.retain { c => g.pieces.at(c.piece).is_some() && c.site.to_u64() < sites }
+    agenda.smokes.retain { s => g.pieces.at(s.piece).is_some() }
+    // Los guardias no se guardan: la última oleada que ya había salido vuelve a venir, y las de antes no.
+    for c in agenda.crates { if c.phase >= amon.protocol.EventPhase.COUNTING && c.waves > 0 { g.events.squads.push(squad_of(c, c.waves.to_u64() - 1)) } }
+    // Una señal que todavía no tenía avión lo vuelve a pedir.
+    for s in agenda.smokes {
+        if s.served { continue }
+        if g.pieces.at(s.piece) is .Some(i) { g.events.seeks.push(Seek { near: true, x: g.pieces.rows[i].piece.pos.x, z: g.pieces.rows[i].piece.pos.z, smoke: s.piece }) }
+    }
+    let aloft = std.mem.take(mut agenda.aloft)
+    if agenda.owed { g.events.seeks.push(Seek { near: false }) }
+    g.events.agenda = move agenda
+    for a in aloft {
+        let _ = ground_loaded(mut g, a.x, a.z)
+        while g.terrain.pending() > 0 { g.terrain.pump(1000.0) }
+        light_signal(mut g, a.by, amon.protocol.Vec3 { x: a.x, y: a.y, z: a.z })
+    }
+}
+
+// ───────────────────────────── administrador ─────────────────────────────
+
+/// Para probar cada uno sin esperar al calendario. Con un jugador, cerca de él.
+pub fn event_command(mut g: Core, what: str, who: Option<u32>) -> str {
+    let near: Option<amon.protocol.Vec3> = if who is .Some(id) { g.position_of(id) } else { .None }
+    match what {
+        "drop" => {
+            g.events.seeks.push(if near is .Some(at) { Seek { near: true, x: at.x, z: at.z, tried: 400 } } else { Seek { near: false } })
+            Texts.EVENT_DROP
+        }
+        "signal" => {
+            let .Some(at) = near else { return Texts.EVENT_NEEDS_PLAYER }
+            light_signal(mut g, who ?? 0, at)
+            Texts.EVENT_SIGNAL
+        }
+        "crate" => {
+            if pick_crate_site(mut g) is .Some(site) && place_locked_crate(mut g, site) { Texts.EVENT_CRATE } else { Texts.EVENT_NO_SITE }
+        }
+        "start" => {
+            for c in g.events.agenda.crates.clone() {
+                if c.phase == amon.protocol.EventPhase.IDLE && activate_crate(mut g, c.piece) == amon.protocol.ActionCode.OK { return Texts.EVENT_STARTED }
+            }
+            Texts.EVENT_NO_CRATE
+        }
+        "list" => list_events(g)
+        "clear" => {
+            clear_events(mut g)
+            Texts.EVENTS_CLEARED
+        }
+        _ => Texts.usage(Texts.EVENT_USAGE)
+    }
+}
+
+priv fn minutes_left(a: Agenda, at: f64) -> str { js_number(((at - a.active_ms).max(0.0) / 60000.0).ceil()) }
+
+priv fn list_events(g: Core) -> str {
+    let all: Vec<str> = []
+    for d in g.events.agenda.drops { all.push(Texts.event_drop(d.x, d.z, Texts.event_phase(d.phase, left_until(g, d.until) / 1000))) }
+    for c in g.events.agenda.crates {
+        let home = g.terrain.sites.placed[c.site]
+        all.push(Texts.event_crate(home.x, home.z, Texts.event_phase(c.phase, left_until(g, c.until) / 1000)))
+    }
+    let a: view Agenda = g.events.agenda
+    "${if all.is_empty() { Texts.EVENTS_NONE } else { std.text.join(all, "; ") }}. ${Texts.event_next(minutes_left(a, a.drop_at), minutes_left(a, a.crate_at))}"
+}
+
+/// Se va todo lo que había; el calendario sigue.
+priv fn clear_events(mut g: Core) {
+    let gone: Vec<u32> = []
+    for d in g.events.agenda.drops { if d.crate != 0 { gone.push(d.crate) } }
+    for c in g.events.agenda.crates { gone.push(c.piece) }
+    for s in g.events.agenda.smokes { gone.push(s.piece) }
+    g.events.agenda.drops.clear()
+    g.events.agenda.crates.clear()
+    g.events.agenda.smokes.clear()
+    g.events.agenda.owed = false
+    g.events.seeks.clear()
+    g.events.squads.clear()
+    g.events.stale = true
+    for id in gone { vanish(mut g, id) }
+}

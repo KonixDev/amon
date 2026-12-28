@@ -546,6 +546,173 @@ def recycler_far():
     box((0.24, 0.34, 0.2), (0.56, 0.06, 0.5), "olive")
 
 
+def sentry():
+    """Defensa del puesto: base de hormigon armado, cupula de chapa y una corona de seis bocas. Tira para cualquier lado sin girar."""
+    flat("bore", (0.012, 0.011, 0.010), 0.95)
+    lathe([(0, 0), (0.46, 0), (0.47, 0.05), (0.40, 0.12), (0.36, 0.44), (0.40, 0.50), (0.40, 0.56), (0, 0.56)], "stone", sides=20, uv=1.4)
+    for k in range(6):
+        a = k / 6 * 2 * math.pi
+        d = Vector((math.sin(a), math.cos(a), 0))
+        bolt(d * 0.43 + Vector((0, 0, 0.085)), (d + Z).normalized(), 0.028, "rust")
+        cyl(d * 0.375 + Vector((0, 0, 0.12)), d * 0.375 + Vector((0, 0, 0.5)), 0.018, "rust", sides=6)
+    lathe([(0.30, 0.56), (0.30, 0.66), (0.42, 0.70), (0.44, 0.78), (0.44, 1.04), (0.41, 1.08), (0.41, 1.10)], "olive", sides=24, uv=1.6)
+    lathe([(0.405, 1.10), (0.405, 1.27), (0, 1.27)], "bore", sides=24)
+    lathe([(0.41, 1.27), (0.45, 1.27), (0.455, 1.31), (0.36, 1.42), (0.18, 1.48), (0, 1.50)], "olive", sides=24, uv=1.6)
+    for k in range(6):
+        a = (k + 0.5) / 6 * 2 * math.pi
+        d = Vector((math.sin(a), math.cos(a), 0))
+        box((0.05, 0.05, 0.20), d * 0.415 + Vector((0, 0, 1.185)), "gunmetal", rot("Z", -math.degrees(a)), 0.005)
+    for k in range(6):
+        a = k / 6 * 2 * math.pi
+        d = Vector((math.sin(a), math.cos(a), 0))
+        pipe(d * 0.30 + Vector((0, 0, 1.18)), d * 0.49 + Vector((0, 0, 1.18)), 0.030, 0.015, "gunmetal", sides=10)
+        lathe([(0.042, 0), (0.042, 0.05)], "worn", d * 0.40 + Vector((0, 0, 1.18)), d.to_track_quat("Z", "Y").to_matrix(), 10)
+        for z in (0.80, 1.02):
+            bolt(d * 0.44 + Vector((0, 0, z)), d, 0.014, "worn")
+    # Caja de balas y la luz: roja cuando esta tirando.
+    box((0.24, 0.16, 0.20), (0.0, -0.40, 0.88), "yellow", bevel=0.008)
+    flat("light", (0.35, 0.03, 0.02), 0.3)
+    lathe([(0.055, 0), (0.055, 0.02), (0.042, 0.025)], "worn", (0, 0.43, 0.91), rot("X", -90), 12)
+    lathe([(0.042, 0.012), (0.036, 0.035), (0, 0.045)], "light", (0, 0.43, 0.91), rot("X", -90), 12)
+
+
+def pit_engine():
+    """Motor diesel de la cantera: bloque con aletas, radiador, volante, escape alto y el tanque donde entra el bidon."""
+    flat("bore", (0.012, 0.011, 0.010), 0.95)
+    for y in (-0.34, 0.34):
+        box((1.96, 0.12, 0.14), (0, y, 0.07), "gunmetal", bevel=0.01, uv=1.5)
+    for x in (-0.8, 0.0, 0.8):
+        box((0.12, 0.80, 0.10), (x, 0, 0.13), "gunmetal", bevel=0.008)
+    # Bloque y tapa de cilindros.
+    box((0.92, 0.46, 0.46), (0.02, 0, 0.42), "olive", bevel=0.018, uv=1.4)
+    box((0.86, 0.34, 0.16), (0.02, 0, 0.72), "olive", bevel=0.02, uv=1.4)
+    for k in range(4):
+        x = -0.30 + k * 0.215
+        cyl((x, 0, 0.78), (x, 0, 0.86), 0.075, "worn", sides=14, bevel=0.008)
+        bolt((x, 0, 0.86), Z, 0.028, "rust")
+        for q in range(4):
+            box((0.17, 0.50, 0.014), (x, 0, 0.30 + q * 0.075), "gunmetal", bevel=0.003)
+        cyl((x, 0.17, 0.72), (x, 0.31, 0.66), 0.034, "rust", sides=10)
+    tube(smooth_path([(-0.36, 0.33, 0.64), (0.10, 0.33, 0.64), (0.40, 0.32, 0.66), (0.47, 0.26, 0.84), (0.47, 0.24, 1.10)], 5), 0.045, "rust", 10)
+    # Silenciador y salida: de aca sale el humo.
+    lathe([(0.03, 0), (0.09, 0.02), (0.095, 0.05), (0.095, 0.30), (0.09, 0.33), (0.045, 0.35)], "rust", (0.47, 0.24, 1.02), sides=16)
+    pipe((0.47, 0.24, 1.35), (0.47, 0.24, 1.50), 0.045, 0.036, "rust", sides=12, depth=0.06)
+    # Radiador y ventilador, a la derecha.
+    box((0.11, 0.70, 0.72), (0.80, 0, 0.52), "gunmetal", bevel=0.012, uv=1.5)
+    box((0.02, 0.58, 0.56), (0.862, 0, 0.52), "bore")
+    for k in range(9):
+        box((0.012, 0.58, 0.012), (0.874, 0, 0.27 + k * 0.0625), "worn")
+    cyl((0.74, 0, 0.90), (0.86, 0, 0.90), 0.05, "worn", sides=12, bevel=0.006)
+    tube(smooth_path([(0.76, 0.1, 0.84), (0.62, 0.12, 0.90), (0.48, 0.05, 0.82)], 5), 0.028, "burnt", 8)
+    # Volante con correa, a la izquierda.
+    lathe([(0.0, 0), (0.06, 0), (0.06, 0.02), (0.25, 0.025), (0.26, 0.0), (0.31, 0.0), (0.315, 0.09), (0.26, 0.095), (0.25, 0.055), (0.06, 0.06), (0.05, 0.11), (0, 0.11)], "rust", (-0.60, 0, 0.45), rot("Y", 90), 26, 2)
+    for k in range(5):
+        a = k / 5 * 2 * math.pi
+        box((0.05, 0.045, 0.20), (-0.545, math.sin(a) * 0.16, 0.45 + math.cos(a) * 0.16), "rust", rot("X", -math.degrees(a)), 0.006)
+    cyl((-0.50, 0, 0.45), (-0.70, 0, 0.45), 0.035, "worn", sides=12)
+    # Tanque: el frente es donde se mete el bidon.
+    lathe([(0, 0), (0.17, 0.01), (0.19, 0.04), (0.19, 0.62), (0.17, 0.65), (0, 0.66)], "yellow", (-0.98, 0.10, 0.98), rot("Y", 90), 22, 1.6)
+    for x in (-0.86, -0.46):
+        box((0.04, 0.38, 0.05), (x, 0.10, 0.80), "gunmetal", bevel=0.004)
+        for y in (-0.06, 0.26):
+            box((0.045, 0.045, 0.66), (x, y, 0.48), "gunmetal", bevel=0.004)
+    lathe([(0.055, 0), (0.055, 0.05), (0.075, 0.05), (0.075, 0.09), (0.05, 0.10), (0, 0.10)], "brass", (-0.66, 0.13, 1.155), rot("X", -14), 14)
+    tube(smooth_path([(-0.40, 0.10, 0.86), (-0.32, 0.22, 0.80), (-0.30, 0.26, 0.60)], 5), 0.012, "copper", 6)
+    # Tablero.
+    box((0.30, 0.06, 0.34), (0.16, 0.39, 0.98), "gunmetal", rot("X", 8), 0.008)
+    for x in (0.05, 0.27):
+        box((0.035, 0.035, 0.42), (x, 0.36, 0.62), "gunmetal")
+    flat("light", (0.35, 0.03, 0.02), 0.3)
+    flat("go", (0.04, 0.22, 0.07), 0.4)
+    flat("dial", (0.38, 0.36, 0.30), 0.5)
+    for x, z, r, mat in ((0.09, 0.90, 0.024, "light"), (0.23, 0.90, 0.024, "go"), (0.09, 1.04, 0.045, "dial"), (0.23, 1.04, 0.045, "dial")):
+        lathe([(r * 1.3, 0), (r * 1.3, 0.008), (r * 1.05, 0.012)], "worn", (x, 0.418 - (z - 0.98) * 0.14, z), rot("X", -82), 12)
+        lathe([(r * 1.05, 0.006), (r * 0.9, 0.018 if mat != "dial" else 0.009), (0, 0.02 if mat != "dial" else 0.009)], mat, (x, 0.418 - (z - 0.98) * 0.14, z), rot("X", -82), 12)
+
+
+def pit_hopper():
+    """Tolva donde cae lo que muele la cantera: batea de chapa en patas con mineral adentro y una boca al frente."""
+    flat("bore", (0.012, 0.011, 0.010), 0.95)
+    for x in (-0.86, 0.86):
+        for y in (-0.62, 0.62):
+            box((0.12, 0.12, 0.72), (x, y, 0.36), "gunmetal", bevel=0.008)
+            box((0.22, 0.22, 0.025), (x, y, 0.0125), "worn", bevel=0.004)
+        box((0.07, 1.24, 0.09), (x, 0, 0.18), "gunmetal", bevel=0.006)
+    # Paredes inclinadas, cada una de dos caras.
+    h0, h1, z0, z1 = Vector((0.52, 0.34)), Vector((0.95, 0.76)), 0.36, 1.22
+    for nx, ny in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        b = Builder()
+        t = Vector((-ny, nx))
+        n = Vector((nx, ny, -0.45)).normalized()
+        for inset, sgn in ((0, 1), (0.03, -1)):
+            pts = [Vector((nx * (h.x - inset) + t.x * q * (h.x - inset), ny * (h.y - inset) + t.y * q * (h.y - inset), z)) for h, q, z in ((h0, -1, z0), (h0, 1, z0), (h1, 1, z1), (h1, -1, z1))]
+            ids = [b.vert(p, ((p.x if nx == 0 else p.y) * 0.9, p.z * 0.9), n * sgn) for p in pts]
+            b.face(ids if sgn > 0 else ids[::-1], 0)
+        from_builder(b, ["yellow"], 30)
+        ln = (h1.x if nx == 0 else h1.y) * 2 + 0.08
+        box((0.08, ln, 0.08) if nx else (ln, 0.08, 0.08), (nx * h1.x, ny * h1.y, z1), "gunmetal", bevel=0.008)
+        for k in (-0.55, 0.0, 0.55):
+            a = Vector((nx * (h0.x + 0.03) + t.x * k * h0.x, ny * (h0.y + 0.03) + t.y * k * h0.y, z0))
+            c = Vector((nx * (h1.x + 0.03) + t.x * k * h1.x, ny * (h1.y + 0.03) + t.y * k * h1.y, z1 - 0.04))
+            cyl(a, c, 0.025, "gunmetal", sides=6)
+    box((1.04, 0.68, 0.03), (0, 0, z0), "worn")
+    # Mineral: un monton desparejo y piedras sueltas.
+    b = Builder()
+    rows = []
+    for i in range(13):
+        row = []
+        for k in range(11):
+            x, y = -0.84 + i * 0.14, -0.66 + k * 0.132
+            high = 0.98 + 0.20 * max(0.0, 1 - (x / 0.9) ** 2 - (y / 0.75) ** 2) + 0.05 * noise.noise(Vector((x * 5, y * 5, 2)))
+            row.append(b.vert(Vector((x, y, high)), (x * 1.5, y * 1.5), Vector((0, 0, 1))))
+        rows.append(row)
+    for i in range(12):
+        for k in range(10):
+            b.face([rows[i][k], rows[i + 1][k], rows[i + 1][k + 1], rows[i][k + 1]], 0)
+    from_builder(b, ["stone"], 20)
+    for k in range(26):
+        x, y = rng.uniform(-0.7, 0.7), rng.uniform(-0.52, 0.52)
+        z = 1.0 + 0.20 * max(0.0, 1 - (x / 0.9) ** 2 - (y / 0.75) ** 2)
+        q = rng.uniform(0.07, 0.17)
+        box((q * 1.2, q, q * 0.8), (x, y, z), ("stone", "stone", "rust", "sulfur")[k % 4], rot("Z", rng.uniform(0, 180)) @ rot("X", rng.uniform(-40, 40)), q * 0.16, 2.5, q * 0.14)
+    # Boca con compuerta y palanca, al frente.
+    box((0.62, 0.05, 0.36), (0, 0.45, 0.58), "gunmetal", rot("X", 24), 0.008)
+    box((0.46, 0.04, 0.24), (0, 0.485, 0.57), "worn", rot("X", 24), 0.006)
+    cyl((0.36, 0.52, 0.62), (0.52, 0.72, 0.94), 0.02, "worn", sides=8)
+    cyl((0.49, 0.68, 0.88), (0.54, 0.745, 0.985), 0.03, "rust", sides=10, bevel=0.006)
+
+
+def parcel():
+    """Paquete de un encargo: caja de lona atada con soga, con su etiqueta."""
+    box((0.54, 0.38, 0.32), (0, 0, 0.165), "sack", bevel=0.035, uv=2.2, jitter=0.012)
+    for x in (-0.13, 0.13):
+        tube([(x, -0.205, 0.02), (x, -0.21, 0.31), (x, -0.17, 0.345), (x, 0.17, 0.345), (x, 0.21, 0.31), (x, 0.205, 0.02)], 0.012, "string", 6)
+    tube([(-0.285, 0, 0.02), (-0.29, 0, 0.31), (-0.25, 0, 0.35), (0.25, 0, 0.35), (0.29, 0, 0.31), (0.285, 0, 0.02)], 0.012, "string", 6)
+    for q in (-1, 1):
+        tube(smooth_path([(0.13, 0, 0.352), (0.13 + q * 0.05, 0.045, 0.385), (0.13 + q * 0.085, 0.01, 0.372), (0.13, 0, 0.355)], 5), 0.009, "string", 5)
+    flat("tag", (0.72, 0.64, 0.44), 0.8)
+    box((0.12, 0.008, 0.085), (-0.05, 0.204, 0.20), "tag", rot("Y", 7), 0.002)
+    for k in range(3):
+        box((0.08 - 0.015 * k, 0.004, 0.007), (-0.055, 0.2095, 0.222 - k * 0.02), "burnt", rot("Y", 7))
+    box((0.09, 0.012, 0.09), (0.17, 0.200, 0.10), "rust", rot("Y", -5), 0.003)
+
+
+def fuel_can():
+    """Bidon de veinte litros: cuerpo con nervios en cruz, tres manijas y pico."""
+    box((0.34, 0.16, 0.40), (0, 0, 0.21), "yellow", bevel=0.03, uv=2.4)
+    for q in (-1, 1):
+        for s in (-1, 1):
+            box((0.028, 0.018, 0.40), (0, q * 0.079, 0.21), "yellow", rot("Y", s * 38), 0.006)
+        box((0.29, 0.012, 0.022), (0, q * 0.079, 0.365), "yellow", bevel=0.004)
+        box((0.29, 0.012, 0.022), (0, q * 0.079, 0.055), "yellow", bevel=0.004)
+    box((0.35, 0.018, 0.40), (0, 0, 0.21), "yellow", bevel=0.005)
+    for y in (-0.052, 0.0, 0.052):
+        tube(smooth_path([(-0.10, y, 0.405), (-0.085, y, 0.465), (0.045, y, 0.465), (0.06, y, 0.405)], 4), 0.010, "gunmetal", 7)
+    cyl((0.115, 0, 0.395), (0.145, 0, 0.455), 0.034, "worn", sides=14, bevel=0.004)
+    cyl((0.143, 0, 0.452), (0.152, 0, 0.472), 0.040, "gunmetal", sides=14, bevel=0.004)
+    box((0.05, 0.016, 0.012), (0.115, 0, 0.478), "gunmetal", rot("Y", 25), 0.002)
+
+
 kit.setup(SRC, OUT, NAME)
 reset()
 made = globals()[NAME]()

@@ -1,6 +1,6 @@
 # Recursos gráficos
 
-`bun run --cwd tools/assets build` baja los originales, los procesa y escribe `assets/`. Con uno o más grupos rehace solo eso: `terrain`, `trees`, `rocks`, `weapons`, `props`, `arms`, `food`, `placeables`, `build`, `player`, `clothes`, `guards`, `hands`, `firstperson`, `animals`, `voices`, `icons`.
+`bun run --cwd tools/assets build` baja los originales, los procesa y escribe `assets/`. Con uno o más grupos rehace solo eso: `terrain`, `trees`, `rocks`, `weapons`, `props`, `arms`, `food`, `placeables`, `events`, `build`, `player`, `clothes`, `guards`, `hands`, `firstperson`, `animals`, `voices`, `icons`.
 
 - **Blender 4.5** en `/Applications`, o su ruta en `BLENDER` (sirve el del .dmg sin instalar). Corre sin ventana, hasta tres a la vez.
 - Los originales quedan en una carpeta temporal (`AMON_ASSETS_CACHE` para elegirla), nunca en el repo.
@@ -14,7 +14,8 @@
 - **Objetos sueltos del mundo** (`wild`): `blender/wild.py` arma peñascos, tambores, autos, postes y botes, a la medida del choque de `blood/sim/props.blood`.
 - **Sitios** (`bun src/sites.ts <sitio>`): `blender/sites/<sitio>.py` escribe el modelo y `blood/sites/<sitio>.blood`; `parts_*.py` son piezas para reusar y `site_view.py` los muestra sin abrir el juego. `bun src/site-check.ts` busca caras al revés: el juego no dibuja la espalda de una cara, y un montón o una pared dados vuelta se ven como un hueco (lo controla `test/site-check.test.ts`). `rail_station` se arma con `src/rail-station.ts`.
 - `AMON_ASSETS_SOLO=beacon,fuse_box` rehace solo esos, sin tocar los demás.
-- Íconos: `icons/sheet.webp` se recorta con sharp y los que no trae, o no coinciden con el modelo, se dibujan en el Chromium de Playwright. Los `icon_*` de `arms.py` (munición, polvos, curación) existen solo para su ícono. `icons` necesita los modelos ya armados.
+- **Eventos** (`events`): `blender/events.py` arma el avión, el paracaídas, sus cajas y la señal. Son piezas solo de Blood: su caja de choque está en `limits.ts` y tiene que ser la de `blood/game/pieces.blood`. El paracaídas cuelga de las argollas de `supply_drop`: comparten origen.
+- Íconos: `icons/sheet.webp` se recorta con sharp y los que no trae, o no coinciden con el modelo, se dibujan en el Chromium de Playwright. Los `icon_*` de `arms.py` (munición, polvos, curación) existen solo para su ícono. `icons` necesita los modelos ya armados; con `AMON_ICONOS=signal` dibuja solo ese.
 - **Rehacer solo algo**: `AMON_TERRAIN=heath,desert` con `terrain` y `AMON_TREES=acacia,cactus` con `trees` tocan solo esos archivos; los demás quedan como están.
 - `bun test` controla créditos, topes de triángulos, pesos y que `assets/manifest.json` coincida con el disco.
 - **Manos** (`hands`): la forma es la mano esculpida de Blender Studio (`hands_body.py`) y la piel, una foto de MakeHuman (`hands_skin.py`); la manga es tela simulada (`hands_sleeve.py`). `blender/hands.py` la viste, la pinta y le pone un clip quieto por agarre (`hands_grips.py`, `hands_rig.py`; el mango es el eje Y del origen). Hay cuatro versiones (`HAND_LOOKS` en `src/hands.ts`), cada una en su archivo: se eligen jugando, y `bun src/hands.ts vendas /tmp/vendas.glb` arma una suelta para mirarla. Qué agarre usa cada objeto y dónde va está en `blood/entities/hands.blood`; `blender/hands_view.py` lee esa tabla y los dibuja desde la cámara del juego.

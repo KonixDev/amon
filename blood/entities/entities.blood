@@ -46,8 +46,8 @@ priv struct GhostMesh { fill: u32 = 0, line: u32 = 0 }
 
 /// Los de la etapa 1 bajan en la carga; el resto, la primera vez que hacen falta.
 const BASIC: [u8; 4] = [amon.protocol.ItemId.ROCK, amon.protocol.ItemId.STONE_HATCHET, amon.protocol.ItemId.BOW, amon.protocol.ItemId.PISTOL_9MM]
-const ITEMS: u64 = 76
-const PIECES: u64 = 66
+const ITEMS: u64 = 82
+const PIECES: u64 = 79
 
 pub struct Entities {
     ready: bool = false
@@ -85,10 +85,16 @@ pub struct Entities {
     /// Lado máximo de la textura de un cuerpo; 0 = la del archivo.
     body_textures: u32 = 0
     effects: Effects = Effects.new()
+    plumes: Vec<PitSmoke> = []
+    /// Humo sin niebla, para las columnas de lejos.
+    far_smoke: u32 = 0
+    time: f64 = 0.0
     debris: Debris = Debris.new()
     spot: SpotLight = SpotLight {}
     /// Sube con cada `clear`: lo que puso el mundo (restos de campamento) hay que ponerlo de nuevo.
     pub cleared: u32 = 0
+    /// Aviones, paracaídas y humo de señales.
+    pub skies: Skies = Skies.new()
     /// Hay un casquillo por saltar: sale cuando se sabe dónde quedó el arma.
     shot_waiting: bool = false
     dice: Dice = Dice {}
@@ -164,6 +170,7 @@ pub fn Entities.load(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx.
 
     e.look = EffectLook.make(mut r)
     e.debris.make(mut r)
+    e.far_smoke = r.material(amon.gfx.Material { name: "humo lejano", kind: .Sprite, map: e.look.texture, blending: .Alpha, depth_write: false, fog: false })
     e.spot.make(mut r, e.look)
     let player = e.library.take(e.base[0])
     e.rig.make(mut r, .Some(player))
@@ -193,7 +200,7 @@ pub fn Entities.load(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx.
         r.material(amon.gfx.Material { name: "vista previa mala", kind: .Basic, color: amon.gfx.color(0xe8503c), opacity: 0.32, blending: .Alpha, depth_write: false }),
         r.material(amon.gfx.Material { name: "borde malo", kind: .Basic, color: amon.gfx.color(0xff9a86) }),
     ]
-    for piece in 0u32..66 {
+    for piece in 0u32..79 {
         let kind = piece.to_u8()
         if !amon.protocol.PieceKind.known(kind) {
             e.ghosts.push(GhostMesh {})
@@ -216,7 +223,7 @@ pub fn Entities.load(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx.
 
 /// Compila en la carga lo que va a aparecer jugando, así nada llega un cuadro tarde.
 priv fn warm(e: Entities, mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
-    for material in [e.look.glow, e.look.flame, e.look.smoke] { r.prepare(amon.gfx.Draw { mesh: e.look.quad, material }) }
+    for material in [e.look.glow, e.look.flame, e.look.smoke, e.far_smoke] { r.prepare(amon.gfx.Draw { mesh: e.look.quad, material }) }
     let speck = r.geometry(amon.gfx.Geometry { position: [0.0, 0.0, 0.0], color: [1.0, 1.0, 1.0, 1.0] }, amon.gfx.POINTS)
     r.prepare(amon.gfx.Draw { mesh: speck, material: e.look.sparks })
     r.prepare(amon.gfx.Draw { mesh: e.streak[0], material: e.streak[1] })
@@ -320,6 +327,12 @@ pub fn Entities.frame(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx
             r.push(amon.gfx.Draw { mesh: e.streak[0], material: e.streak[1], matrix: s.matrix, receive: false })
             continue
         }
+        if s.item == amon.protocol.ItemId.SIGNAL {
+            // Va dando vueltas en el aire.
+            let spin = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(1.0, 0.3, 0.0).normalize(), e.skies.time() * 9.0)
+            if e.skies.ready(mut r, mut a, mut e.library, SKY_SIGNAL) { e.skies.draw_signal(mut r, s.matrix.mul(amon.gfx.Mat4.compose(amon.gfx.Vec3 {}, spin, ONE))) }
+            continue
+        }
         for p in e.arrow { r.push(amon.gfx.Draw { mesh: p.mesh, material: p.material, matrix: s.matrix.mul(p.place), cast: amon.gfx.CAST_ALL }) }
     }
     if e.ghost is .Some(g) && g.piece.to_u64() < e.ghosts.len() {
@@ -354,8 +367,11 @@ pub fn Entities.frame(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx
         for _ in 0..e.view.spent { e.debris.eject(root.point(from), root.direction(way)) }
         e.view.spent = 0
     }
+    e.skies.frame(mut r, mut a, mut e.library, e.look, mut e.dice, dt)
     e.effects.step(dt)
     e.effects.draw(mut r, e.look)
+    e.time += dt
+    for p in e.plumes { p.draw(mut r, e.look, e.far_smoke, e.time) }
     e.debris.frame(mut r, e.look, dt)
     e.spot.frame(mut r, e.look, dt)
 }
@@ -479,10 +495,16 @@ pub fn Entities.remove_bag(mut e: Entities, id: u32) {
 pub fn Entities.set_piece(mut e: Entities, p: amon.protocol.BuildPiece) {
     if !amon.protocol.PieceKind.known(p.piece) { return }
     e.field.set(Standing { id: p.id, piece: p.piece, tier: p.tier, x: p.pos.x, y: p.pos.y, z: p.pos.z, yaw: p.yaw, state: p.state })
+    if p.piece == amon.protocol.PieceKind.SIGNAL_SMOKE { e.skies.light(p.id, p.pos.x, p.pos.y, p.pos.z, false, mut e.dice) }
+}
+/// Una señal que se acaba de encender: el humo sale de a poco.
+pub fn Entities.light_signal(mut e: Entities, p: amon.protocol.BuildPiece) { e.skies.light(p.id, p.pos.x, p.pos.y, p.pos.z, true, mut e.dice) }
+pub fn Entities.remove_piece(mut e: Entities, id: u32) {
+    e.field.remove(id)
+    e.skies.put_out(id)
 }
 /// Algo del paisaje con el modelo de una pieza: no choca ni se usa. `id` lejos de los del servidor.
 pub fn Entities.set_relic(mut e: Entities, id: u32, piece: u8, x: f64, y: f64, z: f64, yaw: f64) { e.field.set(Standing { id, piece, tier: amon.game.build_tier_of(piece), x, y, z, yaw, state: 0 }) }
-pub fn Entities.remove_piece(mut e: Entities, id: u32) { e.field.remove(id) }
 
 /// Flecha o bala en el aire, con su velocidad.
 pub fn Entities.set_projectile(mut e: Entities, id: u32, item: u8, x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64) {
@@ -581,6 +603,8 @@ pub fn Entities.impact(mut e: Entities, kind: u8, x: f64, y: f64, z: f64) {
     e.debris.impact(kind, amon.gfx.vec3(x, y, z))
 }
 /// Luces que titilan sobre los explosivos puestos (cupo fijo).
+/// Las canteras que están trabajando.
+pub fn Entities.set_plumes(mut e: Entities, plumes: Vec<PitSmoke>) { e.plumes = plumes.clone() }
 pub fn Entities.set_fuse_lights(mut e: Entities, lights: Vec<FuseLight>) { e.effects.set_fuses(lights) }
 
 /// Una pieza que se acaba de poner cae a su lugar con su polvo; `raised` = la que ya estaba cambió de nivel.
@@ -604,6 +628,8 @@ pub fn Entities.clear(mut e: Entities) {
     e.field.clear()
     e.bags.clear()
     e.shots.clear()
+    e.plumes.clear()
+    e.skies.clear()
     e.ghost = .None
     e.spot.set(.None)
 }

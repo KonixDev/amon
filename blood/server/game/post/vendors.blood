@@ -1,0 +1,106 @@
+/// Quienes atienden: hablar, cambiar y mirar al que se acerca. No se mueven del mostrador ni se los puede lastimar.
+namespace amon.server
+
+/// Metros hasta los que siguen con la mirada, y cuánto giran por segundo.
+const LOOK_RANGE: f64 = 7.0
+const LOOK_TURN: f64 = 3.2
+const VENDOR_CHEST: f64 = 1.45
+/// Un poco más que para empezar a hablar: en el borde no se corta.
+const STOP_TALK_RANGE: f64 = amon.game.INTERACT_RANGE + 1.0
+
+/// `OK` si puede tratar con él: cerca, a la vista y sin marca.
+priv fn deal_with(mut g: Core, player: u32, vendor: u32) -> u8 {
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    let .Some(v) = g.post.vendors.at(vendor) else { return amon.protocol.ActionCode.INVALID }
+    let who = g.post.vendors.rows[v]
+    let s = g.players.rows[i].state
+    if !((who.x - s.x).hypot(who.y - s.y).hypot(who.z - s.z) <= amon.game.INTERACT_RANGE) { return amon.protocol.ActionCode.TOO_FAR }
+    if !is_clear(mut g, player, who.x, who.y + VENDOR_CHEST, who.z) { return amon.protocol.ActionCode.OBSTRUCTED }
+    if is_marked(g, player) { return amon.protocol.ActionCode.MARKED }
+    amon.protocol.ActionCode.OK
+}
+
+pub fn talk(mut g: Core, player: u32, vendor: u32) -> u8 {
+    let code = deal_with(mut g, player, vendor)
+    if code != amon.protocol.ActionCode.OK { return code }
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    g.players.rows[i].guest.shop = vendor
+    g.players.rows[i].guest.stale |= GuestNotice.SHOP
+    code
+}
+
+pub fn trade_with(mut g: Core, player: u32, vendor: u32, offer: u8, count: u8) -> u8 {
+    let code = deal_with(mut g, player, vendor)
+    if code != amon.protocol.ActionCode.OK { return code }
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    let .Some(v) = g.post.vendors.at(vendor) else { return amon.protocol.ActionCode.INVALID }
+    let at = offer.to_u64()
+    if at >= amon.game.OFFERS.len() || at >= g.post.spent.len() { return amon.protocol.ActionCode.INVALID }
+    let o = amon.game.OFFERS[at]
+    if o.vendor != g.post.vendors.rows[v].kind { return amon.protocol.ActionCode.INVALID }
+    let done = amon.game.trade(mut g.players.rows[i].inventory, mut g.post.spent[at], o, count, g.world_ms)
+    if done != amon.protocol.ActionCode.OK { return done }
+    g.notify(player, Notice.INVENTORY)
+    // A todos los que estén mirando ese mostrador les cambia lo que queda.
+    refresh_shops(mut g, o.vendor)
+    done
+}
+
+priv fn refresh_shops(mut g: Core, kind: u8) {
+    for i in 0..g.players.len() {
+        if g.post.vendors.at(g.players.rows[i].guest.shop) is .Some(v) && g.post.vendors.rows[v].kind == kind { g.players.rows[i].guest.stale |= GuestNotice.SHOP }
+    }
+}
+
+pub fn shop_message(g: Core, i: u64) -> Option<amon.protocol.ServerMessage> {
+    let .Some(v) = g.post.vendors.at(g.players.rows[i].guest.shop) else { return .None }
+    let who = g.post.vendors.rows[v]
+    let offers: Vec<amon.protocol.OfferLeft> = []
+    for k in 0..amon.game.OFFERS.len() {
+        let o = amon.game.OFFERS[k]
+        if o.vendor == who.kind { offers.push(amon.protocol.OfferLeft { offer: k.to_u8(), left: o.left(g.post.spent[k], g.world_ms) }) }
+    }
+    let jobs: Vec<amon.protocol.BoardJob> = []
+    let board = amon.game.board_of(g.world_ms)
+    if who.kind == amon.game.VendorKind.JOBS {
+        for def in amon.game.board_jobs(g.terrain.world.params.seed, board) { jobs.push(amon.protocol.BoardJob { def, done: g.players.rows[i].guest.errand.log.has(board, def) }) }
+    }
+    let next = (board.to_f64() + 1.0) * amon.game.BOARD_MS - g.world_ms
+    .Some(amon.protocol.ServerMessage.Shop { vendor: who.id, kind: who.kind, offers, jobs, next_ms: std.f64.max(next, 0.0).ceil().to_u32() })
+}
+
+/// Giran de a poco hacia el que tengan más cerca, y si no hay nadie vuelven a mirar al frente.
+pub fn step_vendors(mut g: Core, elapsed: f64) {
+    for v in mut g.post.vendors.rows {
+        let goal = v.home_yaw
+        let nearest = LOOK_RANGE
+        for p in g.players.rows {
+            if p.dead { continue }
+            let away = (p.state.x - v.x).hypot(p.state.z - v.z)
+            if away >= nearest || away < 0.2 { continue }
+            nearest = away
+            goal = std.f64.atan2(-(p.state.x - v.x), -(p.state.z - v.z))
+        }
+        let left = short_turn(goal - v.yaw)
+        let most = LOOK_TURN * elapsed / 1000.0
+        v.yaw = short_turn(v.yaw + std.f64.max(-most, std.f64.min(most, left)))
+    }
+}
+
+/// Entre −π y π.
+priv fn short_turn(a: f64) -> f64 { a - ((a + std.f64.PI) / std.f64.TAU).floor() * std.f64.TAU }
+
+/// Una vez por segundo: el que se alejó dejó de hablar; el resto ve volver lo que se había agotado.
+pub fn step_shops(mut g: Core) {
+    let ten = (g.time / 10000.0).floor() != ((g.time - 1000.0) / 10000.0).floor()
+    for i in 0..g.players.len() {
+        if g.players.rows[i].guest.shop == 0 { continue }
+        let near = false
+        if g.post.vendors.at(g.players.rows[i].guest.shop) is .Some(v) {
+            let who = g.post.vendors.rows[v]
+            let s = g.players.rows[i].state
+            near = !g.players.rows[i].dead && (who.x - s.x).hypot(who.z - s.z) <= STOP_TALK_RANGE
+        }
+        if !near { g.players.rows[i].guest.shop = 0 } else if ten { g.players.rows[i].guest.stale |= GuestNotice.SHOP }
+    }
+}

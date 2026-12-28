@@ -1,0 +1,196 @@
+/// Los eventos del mundo: qué está pasando ahora y cuándo toca lo próximo. Todo esto se guarda con la partida.
+///
+/// Hay un solo calendario, y corre nada más que con alguien conectado (`active_ms`): lo que tocaba mientras no había
+/// nadie no se junta, sale cuando vuelve la gente. De los que salen solos hay uno a la vez, con un respiro en el medio.
+namespace amon.server
+
+/// Cada cuánto sale cada uno, en minutos con gente, y cuánto se apuran todas las esperas (1 = normal).
+@derive(Copy, Eq)
+pub struct EventRules {
+    pub drop_min: f64 = 40.0
+    pub drop_max: f64 = 60.0
+    pub crate_min: f64 = 60.0
+    pub crate_max: f64 = 90.0
+    pub speed: f64 = 1.0
+    /// Sin calendario quedan las señales y las órdenes de administrador.
+    pub calendar: bool = true
+}
+
+/// Un avión que viene, tira una caja y se va. Las horas son de `Core.world_ms`.
+@derive(Eq, std.Json)
+pub struct Drop {
+    pub id: u32
+    /// El número del paracaídas en la red.
+    pub chute: u32
+    /// La pidió una señal: no se avisa ni va al mapa.
+    pub called: bool
+    pub phase: u8
+    /// Dónde cae.
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    /// El medio de la zona que se le dice a la gente.
+    pub zone_x: f64
+    pub zone_z: f64
+    /// Recorrido del avión, a `height`.
+    pub from_x: f64
+    pub from_z: f64
+    pub to_x: f64
+    pub to_z: f64
+    pub height: f64
+    pub start: f64
+    pub flight_ms: f64
+    /// Cuándo larga la caja y cuándo toca el suelo.
+    pub release: f64
+    pub touch: f64
+    /// La caja en el suelo; 0 = todavía no.
+    pub crate: u32
+    /// Trabada: cuándo se puede abrir. Abierta: cuándo desaparece.
+    pub until: f64
+    /// El humo que la llamó; 0 = ninguno.
+    pub smoke: u32
+}
+
+/// La caja con traba de un lugar grande.
+@derive(Eq, std.Json)
+pub struct LockedCrate {
+    pub id: u32
+    pub piece: u32
+    /// Lugar en `SiteMap.placed`.
+    pub site: u32
+    pub phase: u8
+    /// Cuándo la activaron.
+    pub began: f64
+    pub until: f64
+    /// Oleadas de refuerzos que ya salieron; quiénes faltan entrar está en `Events.squads`.
+    pub waves: u8
+}
+
+/// Una señal encendida en el suelo.
+@derive(Eq, std.Json)
+pub struct Smoke { pub piece: u32, pub by: u32, pub until: f64, pub served: bool }
+
+/// Una señal que todavía vuela: los proyectiles no se guardan, y esta ya se gastó.
+@derive(Eq, std.Json)
+pub struct Aloft { pub by: u32, pub x: f64, pub y: f64, pub z: f64 }
+
+@derive(Eq, std.Json)
+pub struct Agenda {
+    /// Milisegundos con alguien conectado.
+    pub active_ms: f64 = 0.0
+    /// Cuándo toca cada uno, en `active_ms`; 0 = sin sortear.
+    pub drop_at: f64 = 0.0
+    pub crate_at: f64 = 0.0
+    /// Hasta cuándo no sale otro solo, en `active_ms`.
+    pub quiet_until: f64 = 0.0
+    /// Ya tocaba el avión y falta encontrarle lugar.
+    pub owed: bool = false
+    pub drops: Vec<Drop> = []
+    pub crates: Vec<LockedCrate> = []
+    pub smokes: Vec<Smoke> = []
+    /// Solo en lo guardado: se llena al guardar.
+    pub aloft: Vec<Aloft> = []
+}
+
+/// Se está buscando dónde cae: de a pocos lugares por paso. `near` = alrededor de (x, z); si no, sola.
+@derive(Copy)
+priv struct Seek {
+    near: bool
+    x: f64 = 0.0
+    z: f64 = 0.0
+    tried: u32 = 0
+    smoke: u32 = 0
+    /// El lugar que espera a que carguen sus sectores.
+    held: Option<(f64, f64)> = .None
+}
+
+pub struct Events {
+    pub agenda: Agenda = Agenda {}
+    priv seeks: Vec<Seek> = []
+    /// Oleadas de guardias en camino.
+    priv squads: Vec<Squad> = []
+    /// A dónde se llega caminando desde la costa.
+    priv reach: ReachMap
+    /// Aparte del azar del juego: lo que sortean los eventos no cambia lo que sale de una caja o de un golpe.
+    priv random: amon.game.Random
+    /// Cambió algo que va al mapa.
+    priv stale: bool = false
+}
+
+pub fn Events.new(world: amon.worldgen.World, seed: u32) -> Events {
+    Events { reach: ReachMap.new(world), random: amon.game.Random { state: (seed ^ 0x5eed_c0de) | 1 } }
+}
+
+pub fn Agenda.to_text(a: Agenda) -> str { std.json.encode(a) }
+
+/// Lo que se guarda: la agenda y las señales que están en el aire.
+pub fn saved_agenda(g: Core) -> str {
+    let a = g.events.agenda.clone()
+    a.aloft.clear()
+    for p in g.projectiles.rows {
+        if amon.game.throw_of(p.item).is_some() { a.aloft.push(Aloft { by: p.shooter, x: p.flight.x, y: p.flight.y, z: p.flight.z }) }
+    }
+    a.to_text()
+}
+
+/// Lo que no se entiende es una agenda vacía: se pierde lo que estaba pasando, no la partida.
+pub fn read_agenda(text: str) -> Agenda {
+    if text == "" { return Agenda {} }
+    let a: Agenda = try { std.json.decode<Agenda>(text)? } catch { _ => return Agenda {} }
+    // El archivo lo puede tocar cualquiera.
+    for v in [a.active_ms, a.drop_at, a.crate_at, a.quiet_until] { if !(v >= 0.0 && v < 1.0e15) { return Agenda {} } }
+    for d in a.drops {
+        for v in [d.x, d.y, d.z, d.zone_x, d.zone_z, d.from_x, d.from_z, d.to_x, d.to_z, d.height] { if !(v.abs() < 1.0e5) { return Agenda {} } }
+        let timed = d.start >= 0.0 && d.release >= d.start && d.touch >= d.release && d.touch < d.start + 1.0e7 && d.start < 1.0e15
+        if !amon.protocol.EventPhase.known(d.phase) || !timed || !(d.flight_ms >= 0.0 && d.flight_ms < 1.0e7) || !d.until.is_finite() { return Agenda {} }
+    }
+    for c in a.crates { if !amon.protocol.EventPhase.known(c.phase) || !c.until.is_finite() || !c.began.is_finite() { return Agenda {} } }
+    for s in a.aloft { if !(s.x.abs() < 1.0e4 && s.y.abs() < 1.0e4 && s.z.abs() < 1.0e4) { return Agenda {} } }
+    if a.drops.len() + a.crates.len() + a.smokes.len() + a.aloft.len() > 64 { return Agenda {} }
+    a
+}
+
+// ───────────────────────────── calendario ─────────────────────────────
+
+/// Después de que termina uno, cuánto espera el otro.
+priv const REST_MS: f64 = 300000.0
+priv const MINUTE_MS: f64 = 60000.0
+
+priv fn minutes_between(mut random: amon.game.Random, min: f64, max: f64) -> f64 { (min + (max - min).max(0.0) * random.next()) * MINUTE_MS }
+
+/// ¿Hay alguno de los que salen solos en marcha? Una caja con traba que nadie activó no cuenta: puede esperar horas.
+pub fn Agenda.busy(a: Agenda) -> bool {
+    if a.owed { return true }
+    for d in a.drops { if !d.called && d.phase != amon.protocol.EventPhase.OPEN { return true } }
+    for c in a.crates { if c.phase == amon.protocol.EventPhase.COUNTING { return true } }
+    false
+}
+
+@derive(Copy, Eq)
+pub enum Due { Nothing, Drop, Crate }
+
+/// Corre el calendario `elapsed_ms` con gente adentro y dice si toca largar algo.
+pub fn Agenda.turn(mut a: Agenda, rules: EventRules, mut random: amon.game.Random, elapsed_ms: f64) -> Due {
+    a.active_ms += elapsed_ms * rules.speed
+    if a.drop_at <= 0.0 { a.drop_at = a.active_ms + minutes_between(mut random, rules.drop_min, rules.drop_max) }
+    if a.crate_at <= 0.0 && a.crates.is_empty() { a.crate_at = a.active_ms + minutes_between(mut random, rules.crate_min, rules.crate_max) }
+    if a.busy() {
+        a.quiet_until = a.active_ms + REST_MS
+        return .Nothing
+    }
+    if a.active_ms < a.quiet_until { return .Nothing }
+    // Con los dos vencidos sale el que más esperó.
+    let crate_due = a.crates.is_empty() && a.active_ms >= a.crate_at
+    if a.active_ms >= a.drop_at && !(crate_due && a.crate_at < a.drop_at) {
+        // El próximo se cuenta desde este, no desde cuando tocaba: por más atrasado que venga, sale uno solo.
+        a.drop_at = a.active_ms + minutes_between(mut random, rules.drop_min, rules.drop_max)
+        a.owed = true
+        return .Drop
+    }
+    if crate_due {
+        a.crate_at = 0.0
+        a.quiet_until = a.active_ms + REST_MS
+        return .Crate
+    }
+    .Nothing
+}

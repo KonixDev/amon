@@ -1,0 +1,82 @@
+/// Las palas de las canteras: el motor quema lo que tiene adentro y vuelca en la tolva. Todos ven el humo.
+namespace amon.server
+
+const FUEL_CHANCE: f64 = 0.35
+/// Cada cuánto el motor vuelve a llamar la atención de los guardias: van a ver, y les queda tiempo de volver a la ronda.
+const PIT_NOISE_MS: f64 = 75000.0
+/// Lo que lo oye un animal: como quien pica piedra, un poco más lejos. Más de `amon.fauna.BANG` sería un disparo.
+const NOISE_ENGINE: f64 = 55.0
+
+priv fn pit_of(g: Core, engine: u32) -> Option<Pit> {
+    for p in g.post.pits { if p.engine == engine { return .Some(p) } }
+    .None
+}
+
+/// Un segundo de motor. Devuelve si sigue andando.
+pub fn run_pit(mut g: Core, engine: u32, elapsed_ms: f64) -> bool {
+    let .Some(pit) = pit_of(g, engine) else { return false }
+    let .Some(e) = g.pieces.at(engine) else { return false }
+    let .Some(h) = g.pieces.at(pit.hopper) else { return false }
+    if (elapsed_ms / PIT_NOISE_MS).floor() != ((elapsed_ms - amon.game.MACHINE_STEP_MS) / PIT_NOISE_MS).floor() || elapsed_ms <= amon.game.MACHINE_STEP_MS {
+        let at = g.pieces.rows[e].piece.pos
+        g.noise(amon.guards.NoiseKind.ENGINE, at.x, at.y, at.z, 0)
+        make_noise(mut g, at.x, at.y, at.z, NOISE_ENGINE, 0)
+    }
+    let tank = std.mem.replace(mut g.pieces.rows[e].items, .None) ?? []
+    let hopper = std.mem.replace(mut g.pieces.rows[h].items, .None) ?? []
+    let fuel = amon.game.count_item(tank, amon.protocol.ItemId.FUEL_CAN)
+    let before = hopper.clone()
+    let on = amon.game.step_pit(mut tank, mut hopper, elapsed_ms)
+    let burned = amon.game.count_item(tank, amon.protocol.ItemId.FUEL_CAN) != fuel
+    let dropped = hopper != before
+    g.pieces.rows[e].items = .Some(move tank)
+    g.pieces.rows[h].items = .Some(move hopper)
+    if burned { g.items_changed(engine) }
+    if dropped { g.items_changed(pit.hopper) }
+    on
+}
+
+pub fn hopper_has_room(g: Core, engine: u32) -> bool {
+    let .Some(pit) = pit_of(g, engine) else { return false }
+    let .Some(h) = g.pieces.at(pit.hopper) else { return false }
+    if g.pieces.rows[h].items is .Some(items) { amon.game.pit_has_room(items) } else { false }
+}
+
+priv fn pit_is_on(g: Core, p: Pit) -> bool { if g.pieces.at(p.engine) is .Some(i) { piece_is_on(g.pieces.rows[i]) } else { false } }
+
+/// Se prendió o se apagó una: se entera todo el mundo, esté donde esté.
+pub fn pits_changed(mut g: Core) { for p in mut g.players.rows { p.guest.stale |= GuestNotice.PITS } }
+
+pub fn running_pits(g: Core) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in g.post.pits { if p.site < 256 && out.len() < amon.protocol.MAX_PITS && pit_is_on(g, p) { out.push(p.site.to_u8()) } }
+    out
+}
+
+pub fn near_running_pit(g: Core, x: f64, z: f64, range: f64) -> bool {
+    for p in g.post.pits { if within(p.x, p.z, x, z, range) && pit_is_on(g, p) { return true } }
+    false
+}
+
+pub fn nearest_pit(g: Core, x: f64, z: f64) -> Option<Pit> {
+    let best: Option<Pit> = .None
+    let nearest = std.f64.INFINITY
+    for p in g.post.pits {
+        let away = (p.x - x).hypot(p.z - z)
+        if away < nearest {
+            nearest = away
+            best = .Some(p)
+        }
+    }
+    best
+}
+
+/// En las cajas de una estación de servicio, a veces, queda un bidón.
+pub fn add_fuel(mut g: Core, x: f64, z: f64, mut crate: Vec<amon.protocol.InventorySlot>) {
+    for i in 0..g.terrain.sites.placed.len() {
+        let p = g.terrain.sites.placed[i]
+        if p.kind != amon.worldgen.SiteKind.FUEL_STOP || !within(p.x, p.z, x, z, p.radius) { continue }
+        if g.random.next() < FUEL_CHANCE { let _ = amon.game.add_item(mut crate, amon.protocol.ItemId.FUEL_CAN, 1, 0) }
+        return
+    }
+}

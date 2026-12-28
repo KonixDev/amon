@@ -35,7 +35,12 @@ pub struct Fauna {
 
 /// Qué pasó al herir a uno.
 @derive(Copy, Eq)
-pub struct Wound { pub damage: u32, pub killed: bool }
+pub struct Wound {
+    pub damage: u32
+    pub killed: bool
+    /// Nunca lo hirieron desde un refugio, donde no podía contestar.
+    pub fair: bool = true
+}
 
 /// Lo que salió de un golpe al cuerpo. `count` 0 = no era herramienta para eso.
 @derive(Copy, Eq)
@@ -66,6 +71,9 @@ pub fn Fauna.step<W: amon.sim.CollisionWorld + Land>(mut f: Fauna, around: Surro
     if f.sweep { sweep_gone(mut f) }
     f.clock += dt
     f.tick += 1
+    // Antes de salir: `hurt` los mira aunque todavía no haya andado ningún animal.
+    f.work.havens.clear()
+    for h in around.havens { f.work.havens.push(Solid { x: h.x, z: h.z, reach: h.radius, radius: h.radius }) }
     if f.all.is_empty() { return }
     let work = std.mem.replace(mut f.work, Work {})
     work.rays = RAYS
@@ -94,6 +102,7 @@ pub fn Fauna.step<W: amon.sim.CollisionWorld + Land>(mut f: Fauna, around: Surro
         if !awake { continue }
         let h = f.herds[n]
         if h.family == .Wolf { plan_pack(mut f, n, m, around, mut w, mut work, mut out) } else { drift(mut f, n) }
+        leave_havens(mut f.herds[n], around.havens)
     }
     for i in 0..f.all.len() {
         if f.all[i].dead || f.all[i].asleep { continue }
@@ -103,7 +112,7 @@ pub fn Fauna.step<W: amon.sim.CollisionWorld + Land>(mut f: Fauna, around: Surro
         if f.all[i].dead { continue }
         if beat == 0 || (beat == 2 && f.all[i].speed > 4.5) { steer(mut f.all[i], dt, f.clock, around.flames, mut w, mut work) }
         move_body(mut f.all[i], dt, around.people, mut w, mut work, f.tick)
-        if f.all[i].lands_at > 0.0 && f.clock >= f.all[i].lands_at { land_blow(mut f.all[i], around.people, mut w, mut k, mut out) }
+        if f.all[i].lands_at > 0.0 && f.clock >= f.all[i].lands_at { land_blow(mut f.all[i], around.people, around.havens, mut w, mut k, mut out) }
         let at = f.all[i].past_next % PAST
         f.all[i].past[at] = Pose { at: f.clock, x: f.all[i].x, y: f.all[i].y, z: f.all[i].z, yaw: f.all[i].yaw }
         f.all[i].past_next = at + 1
@@ -114,6 +123,7 @@ pub fn Fauna.step<W: amon.sim.CollisionWorld + Land>(mut f: Fauna, around: Surro
 priv fn sane(around: Surroundings) -> bool {
     if !around.wind.is_finite() || !around.wind_yaw.is_finite() || !around.day_time.is_finite() { return false }
     for p in around.people { if !person_ok(p) { return false } }
+    for h in around.havens { if !h.x.is_finite() || !h.z.is_finite() || !h.radius.is_finite() { return false } }
     for f in around.flames { if !f.x.is_finite() || !f.z.is_finite() { return false } }
     for n in around.noises { if !n.x.is_finite() || !n.z.is_finite() || !n.radius.is_finite() { return false } }
     true
@@ -129,6 +139,7 @@ priv fn cleaned(around: Surroundings) -> Surroundings {
         wind_yaw: if around.wind_yaw.is_finite() { around.wind_yaw } else { 0.0 }
     }
     for p in around.people { if person_ok(p) { c.people.push(p) } }
+    for h in around.havens { if h.x.is_finite() && h.z.is_finite() && h.radius.is_finite() { c.havens.push(h) } }
     for f in around.flames { if f.x.is_finite() && f.z.is_finite() { c.flames.push(f) } }
     for n in around.noises { if n.x.is_finite() && n.z.is_finite() && n.radius.is_finite() { c.noises.push(n) } }
     c
@@ -186,6 +197,19 @@ priv fn drift(mut f: Fauna, n: u64) {
     f.herds[n].move_at = f.clock + f.dice.range(35.0, 80.0)
 }
 
+/// Su lugar nunca queda adentro de un refugio ni pegado: no podrían llegar.
+priv fn leave_havens(mut h: Herd, havens: Vec<Haven>) {
+    if h.lair { return }
+    for v in havens {
+        let away = flat(v.x, v.z, h.home_x, h.home_z)
+        let least_away = v.radius + 15.0
+        if away >= least_away { continue }
+        let (dx, dz): (f64, f64) = if away > 0.1 { ((h.home_x - v.x) / away, (h.home_z - v.z) / away) } else { (1.0, 0.0) }
+        h.home_x = v.x + dx * least_away
+        h.home_z = v.z + dz * least_away
+    }
+}
+
 priv fn herd_index(f: Fauna, id: u32) -> Option<u64> {
     for n in 0..f.herds.len() { if f.herds[n].id == id { return .Some(n) } }
     .None
@@ -219,10 +243,11 @@ priv fn think<W: amon.sim.CollisionWorld + Land>(mut f: Fauna, i: u64, m: Moment
 }
 
 /// El golpe que venía: llega si sigue al alcance y no hay nada en el medio.
-priv fn land_blow<W: amon.sim.CollisionWorld>(mut a: Animal, people: Vec<Person>, mut w: W, mut k: amon.sim.Scratch, mut out: Vec<Event>) {
+priv fn land_blow<W: amon.sim.CollisionWorld>(mut a: Animal, people: Vec<Person>, havens: Vec<Haven>, mut w: W, mut k: amon.sim.Scratch, mut out: Vec<Event>) {
     a.lands_at = 0.0
     let .Some(i) = person_at(people, a.focus) else { return }
     let p = people[i]
+    if sheltered(havens, p.x, p.z) { return }
     let st = stats_of(a.kind)
     if chest_to(a, p.x, p.z) > st.reach + 0.45 || off_nose(a, p.x, p.z) > 1.2 || (p.y - a.y).abs() > 1.4 { return }
     let (sin, cos) = a.yaw.sin_cos()
@@ -345,6 +370,9 @@ pub fn Fauna.hurt(mut f: Fauna, id: u32, damage: f64, by: u32, from_x: f64, from
     f.all[i].hp -= real
     f.all[i].asleep = false
     let now = f.clock
+    let from_haven = f.work.havens.any({ h => flat(h.x, h.z, from_x, from_z) < h.reach })
+    if from_haven { f.all[i].cheated = true }
+    let fair = !f.all[i].cheated
     if !(f.all[i].hp > 0.0) {
         fall(mut f, i)
         // Los suyos lo sienten.
@@ -355,7 +383,7 @@ pub fn Fauna.hurt(mut f: Fauna, id: u32, damage: f64, by: u32, from_x: f64, from
             if a.herd != herd || a.dead || flat(a.x, a.z, x, z) > 40.0 { continue }
             alert_to(mut a, now, by, from_x, from_z)
         }
-        return .Some(Wound { damage: given, killed: true })
+        return .Some(Wound { damage: given, killed: true, fair })
     }
     alert_to(mut f.all[i], now, by, from_x, from_z)
     f.all[i].hurt_at = now
@@ -376,7 +404,9 @@ pub fn Fauna.hurt(mut f: Fauna, id: u32, damage: f64, by: u32, from_x: f64, from
         withdraw(mut f.all[i], mut f.dice, now, from_x, from_z, 1.6)
         f.all[i].rest_until = now + f.dice.range(3.5, 6.0)
     }
-    .Some(Wound { damage: given, killed: false })
+    // Al que le tira desde donde no puede entrar no lo espera parado.
+    if from_haven && (family == .Bear || family == .Boar) { become(mut f.all[i], .Flee, now, 12.0) }
+    .Some(Wound { damage: given, killed: false, fair })
 }
 
 priv fn alert_to(mut a: Animal, now: f64, by: u32, x: f64, z: f64) {

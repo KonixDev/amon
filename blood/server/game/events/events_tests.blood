@@ -1,0 +1,587 @@
+/// El avión, la señal, la caja con traba y el calendario, con el servidor en memoria y el reloj apurado.
+namespace amon.server
+
+priv const TEST_SPEED: f64 = 60.0
+
+priv fn ev_config() -> Config { Config { events: EventRules { speed: TEST_SPEED, calendar: false }, ..gt_config() } }
+priv fn ev_order(mut h: Gt, line: str) -> str {
+    let answer = h.game.command(line, mut h.out)
+    gt_deliver(mut h)
+    answer
+}
+/// La última lista de marcas que le llegó; `.None` si ninguna.
+priv fn ev_marks(h: Gt, c: u32) -> Option<Vec<amon.protocol.EventMark>> {
+    let last: Option<Vec<amon.protocol.EventMark>> = .None
+    for m in h.clients[c - 1].inbox { if m is .Events { marks } { last = .Some(marks.clone()) } }
+    last
+}
+priv fn ev_flights(h: Gt, c: u32, wanted: u8) -> u64 { gt_count(h, c, { m => if m is .Flight { kind, .. } { kind == wanted } else { false } }) }
+priv fn ev_crate(h: Gt, kind: u8) -> Option<u64> { h.game.core.pieces.rows.find_index({ p => p.piece.piece == kind }) }
+/// Da pasos hasta que pase algo, como mucho `ms`.
+priv fn ev_until(mut h: Gt, ms: f64, done: Gt -> bool) -> bool {
+    let left = (ms / TICK_MS).ceil().to_u64()
+    while left > 0 {
+        if done(h) { return true }
+        gt_ticks(mut h, 1)
+        left -= 1
+    }
+    done(h)
+}
+priv fn ev_phase(h: Gt) -> u8 { if h.game.core.events.agenda.drops.is_empty() { 0 } else { h.game.core.events.agenda.drops[0].phase } }
+
+/// Lo que hay en el disco: solo lo que el juego pidió guardar.
+priv struct EvDisk { pieces: Vec<SavedPiece> = [], bags: Vec<SavedBag> = [] }
+
+/// Cerrar y volver a abrir el servidor.
+priv fn ev_reopen(mut h: Gt, mut disk: EvDisk, config: Config) -> Gt {
+    let c = h.game.changes()
+    for p in c.pieces { disk.pieces.retain { q => q.piece.id != p.piece.id }; disk.pieces.push(p.clone()) }
+    disk.pieces.retain { q => !c.removed_pieces.contains(q.piece.id) }
+    for b in c.bags { disk.bags.retain { q => q.id != b.id }; disk.bags.push(b.clone()) }
+    disk.bags.retain { q => !c.removed_bags.contains(q.id) }
+    let saved = Saved { world: .Some(c.world), players: c.players.clone(), pieces: disk.pieces.clone(), bags: disk.bags.clone(), events: c.events.clone() }
+    gt_with(config, move saved)
+}
+
+// ───────────────────────────── dónde cae ─────────────────────────────
+
+/// Recorre el mundo a pie desde las playas, a pasos de 8 m y con las alturas de verdad: no usa nada de `landing.blood`.
+priv struct Walked { side: u64, half: f64, reached: Vec<bool> }
+priv const PACE: f64 = 8.0
+priv fn walk_world(w: amon.worldgen.World) -> Walked {
+    let half = w.params.size.to_f64() / 2.0
+    let side = (half * 2.0 / PACE).to_u64()
+    let height: Vec<f64> = []
+    for i in 0..side * side { height.push(amon.worldgen.height_at(w, ((i % side).to_f64() + 0.5) * PACE - half, ((i / side).to_f64() + 0.5) * PACE - half)) }
+    let out = Walked { side, half, reached: Vec.filled(side * side, false) }
+    let stack: Vec<u64> = []
+    for n in 0u32..40 {
+        let s = amon.worldgen.find_spawn(w, n)
+        let at = out.cell(s.x, s.z)
+        if !out.reached[at] { out.reached[at] = true; stack.push(at) }
+    }
+    while stack.try_pop() is .Some(i) {
+        for k in 0u64..4 {
+            if (k == 0 && i % side == 0) || (k == 1 && i % side + 1 == side) || (k == 2 && i < side) || (k == 3 && i + side >= side * side) { continue }
+            let j = match k { 0 => i - 1, 1 => i + 1, 2 => i - side, _ => i + side }
+            // Ni al mar ni por una ladera que hace resbalar.
+            if out.reached[j] || height[j] < 0.0 || (height[j] - height[i]).abs() > PACE * 1.0 { continue }
+            out.reached[j] = true
+            stack.push(j)
+        }
+    }
+    out
+}
+priv fn Walked.cell(w: Walked, x: f64, z: f64) -> u64 { ((z + w.half) / PACE).floor().to_u64() * w.side + ((x + w.half) / PACE).floor().to_u64() }
+
+/// Seis cajas en un mundo: en tierra, a cielo abierto, lejos de los sitios y donde se llega caminando.
+priv fn six_drops(seed: u32, size: u32) {
+    let world = amon.worldgen.create_world(amon.worldgen.WorldParams { seed, size })
+    let walked = walk_world(world)
+    let rules = Rules { max_players: 10, pvp: true, gather_rate: 1.0, test_kit: false, upkeep: true, events: EventRules {} }
+    let g = Core.new(move world, rules, seed)
+    place_site_pieces(mut g)
+    for _ in 0u32..6 {
+        let s = Seek { near: false }
+        let steps: u32 = 0
+        let found: Option<(f64, f64, f64)> = .None
+        while found.is_none() {
+            match search_landing(mut g, mut s) {
+                .Found { x, y, z } => found = .Some((x, y, z))
+                .Later => { while g.terrain.pending() > 0 { g.terrain.pump(1000.0) } }
+                .Nowhere => assert false
+            }
+            steps += 1
+            assert steps < 400
+        }
+        let (x, y, z) = found ?? (0.0, 0.0, 0.0)
+        // En seco y con el suelo donde dice.
+        assert y > 1.0 && (amon.worldgen.height_at(g.terrain.world, x, z) - y).abs() < 0.5 && amon.worldgen.water_level_at(g.terrain.world, x, z).is_none()
+        assert g.terrain.caves.mouth_distance(x, z) >= MOUTH_GAP
+        for site in amon.worldgen.sites_of(g.terrain.world) { assert (site.x - x).hypot(site.z - z) > site.radius + 20.0 }
+        // Nada arriba ni a los costados: un rayo desde el cielo llega al suelo en toda la caja.
+        for d in [(0.0f64, 0.0f64), (0.8, 0.8), (-0.8, 0.8), (0.8, -0.8), (-0.8, -0.8)] {
+            let hit = amon.sim.RayHit {}
+            let down = amon.sim.ray_between(x + d.0, y + 80.0, z + d.1, x + d.0, y - 5.0, z + d.1)
+            let _ = amon.sim.raycast_world(mut g.terrain, down, mut hit, mut g.scratch)
+            assert hit.kind == amon.sim.HitKind.TERRAIN
+        }
+        assert walked.reached[walked.cell(x, z)]
+        // La próxima no puede caer en el mismo lugar por culpa de esta.
+        place_crate(mut g, amon.protocol.PieceKind.SUPPLY_DROP, x, y, z, 0.0, SHUT)
+    }
+}
+// Treinta en total. Un mundo por prueba: corren a la vez.
+test "dónde caen: seis cajas en la semilla 7" { six_drops(7, 4096) }
+test "dónde caen: seis cajas en la semilla 1234" { six_drops(1234, 2048) }
+test "dónde caen: seis cajas en la semilla 94113867" { six_drops(94113867, 4096) }
+test "dónde caen: seis cajas en la semilla 5" { six_drops(5, 2048) }
+test "dónde caen: seis cajas en la semilla 4242" { six_drops(4242, 4096) }
+
+test "una caja no cae sobre una base, y si la construyen mientras baja se corre al costado" {
+    let h = gt_with(ev_config(), Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let _ = a
+    let f = h.flat
+    // Un piso de 7 × 7 cimientos.
+    for i in 0u32..49 { gt_piece(mut h, amon.protocol.PieceKind.FOUNDATION, f.x - 9.0 + (i % 7).to_f64() * 3.0, f.y, f.z - 9.0 + (i / 7).to_f64() * 3.0, 250) }
+    assert built_near(h.game.core, f.x + 60.0, f.z, BASE_GAP) && !built_near(h.game.core, f.x + 90.0, f.z, BASE_GAP)
+    let (x, _y, z) = settle_landing(mut h.game.core, f.x, f.y, f.z)
+    assert !blocked(mut h.game.core, x, z, 0) && !built_near(h.game.core, x, z, CALLED_GAP) && (x - f.x).hypot(z - f.z) < 45.0
+    // Sin nada abajo, no se mueve.
+    let (x1, _y1, z1) = settle_landing(mut h.game.core, f.x + 24.0, f.y, f.z)
+    assert x1 == f.x + 24.0 && z1 == f.z
+}
+
+// ───────────────────────────── el avión ─────────────────────────────
+
+test "el avión pasa, tira la caja, tarda en abrirse, se saquea y se va: todos se enteran de la zona y no del lugar" {
+    let h = gt_with(ev_config(), Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 3.0, 0.0)
+    assert ev_order(mut h, "event drop") == Texts.EVENT_DROP
+    assert ev_until(mut h, 20000.0, { h => !h.game.core.events.agenda.drops.is_empty() })
+    gt_ticks(mut h, 2)
+    for c in [a, b] {
+        let marks = ev_marks(h, c) ?? []
+        assert marks.len() == 1 && marks[0].kind == amon.protocol.EventKind.DROP && marks[0].phase == amon.protocol.EventPhase.COMING
+        assert ev_flights(h, c, amon.protocol.EntityKind.PLANE) == 1 && ev_flights(h, c, amon.protocol.EntityKind.PARACHUTE) == 0
+        // La zona contiene el lugar, pero su centro no lo delata.
+        let d: view Drop = h.game.core.events.agenda.drops[0]
+        let off = (marks[0].x - d.x).hypot(marks[0].z - d.z)
+        assert off < marks[0].radius && off > 1.0
+        // Tampoco la recta del avión: va de borde a borde y pasa de costado.
+        let long = (d.to_x - d.from_x).hypot(d.to_z - d.from_z)
+        let aside = ((d.to_x - d.from_x) * (d.z - d.from_z) - (d.to_z - d.from_z) * (d.x - d.from_x)).abs() / long
+        assert aside > 0.5 && aside <= PLANE_ASIDE
+        for (x, z) in [(d.from_x, d.from_z), (d.to_x, d.to_z)] { assert (x.abs().max(z.abs()) - 1024.0 - PLANE_MARGIN).abs() < 0.01 }
+    }
+    assert ev_until(mut h, 60000.0, { h => ev_phase(h) == amon.protocol.EventPhase.FALLING })
+    gt_ticks(mut h, 2)
+    assert ev_flights(h, a, amon.protocol.EntityKind.PARACHUTE) == 1 && ev_flights(h, a, amon.protocol.EntityKind.PLANE) == 1
+    assert ev_crate(h, amon.protocol.PieceKind.SUPPLY_DROP).is_none()
+    assert ev_until(mut h, 60000.0, { h => ev_phase(h) == amon.protocol.EventPhase.COUNTING })
+    let i = ev_crate(h, amon.protocol.PieceKind.SUPPLY_DROP) ?? { assert false; 0 }
+    let crate = h.game.core.pieces.rows[i].piece
+
+    // Trabada: ni con código ni a golpes.
+    gt_place(mut h, a, crate.pos.x + 1.9, crate.pos.z)
+    gt_ticks(mut h, 12)
+    assert gt_count(h, a, { m => if m is .PieceTimer { piece_id, left_ms, .. } { piece_id == crate.id && left_ms > 0 } else { false } }) >= 1
+    gt_clear(mut h, a)
+    gt_say(mut h, a, .Use { piece_id: crate.id, action: amon.protocol.UseAction.OPEN, code: "" })
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [amon.protocol.ActionCode.LOCKED]
+    assert ev_until(mut h, 3000.0, { h => ev_phase(h) == amon.protocol.EventPhase.OPEN })
+    gt_clear(mut h, a)
+    gt_say(mut h, a, .Use { piece_id: crate.id, action: amon.protocol.UseAction.OPEN, code: "" })
+    gt_ticks(mut h, 2)
+    assert gt_codes(h, a) == [amon.protocol.ActionCode.OK]
+    // No se puede guardar nada adentro.
+    gt_empty(mut h, a)
+    gt_set_slot(mut h, a, 0, amon.protocol.ItemId.WOOD, 10, 0)
+    gt_say(mut h, a, .Transfer { from_side: amon.protocol.Side.OWN, from: 0, to_side: amon.protocol.Side.CONTAINER, to: amon.protocol.ANY_SLOT, count: 10 })
+    gt_ticks(mut h, 1)
+    assert gt_has(h, a, amon.protocol.ItemId.WOOD) == 10
+    let loot = h.game.core.pieces.rows[ev_crate(h, amon.protocol.PieceKind.SUPPLY_DROP) ?? 0].items.clone() ?? []
+    for slot in 0u8..18 {
+        if loot[slot].count == 0 { continue }
+        gt_say(mut h, a, .Transfer { from_side: amon.protocol.Side.CONTAINER, from: slot, to_side: amon.protocol.Side.OWN, to: amon.protocol.ANY_SLOT, count: loot[slot].count })
+        gt_ticks(mut h, 3)
+    }
+    assert gt_has(h, a, amon.protocol.ItemId.SCRAP) >= 80 && gt_has(h, a, amon.protocol.ItemId.MEDKIT) >= 1
+    // Con alguien mirando adentro no desaparece; al cerrarla vacía, sí, y sin dejar bolsa.
+    gt_ticks(mut h, 60)
+    assert ev_crate(h, amon.protocol.PieceKind.SUPPLY_DROP).is_some()
+    gt_say(mut h, a, .CloseContainer)
+    gt_ticks(mut h, 60)
+    assert ev_crate(h, amon.protocol.PieceKind.SUPPLY_DROP).is_none() && h.game.core.events.agenda.drops.is_empty() && h.game.core.bags.len() == 0
+    assert (ev_marks(h, a) ?? [amon.protocol.EventMark { id: 0, kind: 1, phase: 1, x: 0.0, z: 0.0, radius: 0.0 }]).is_empty()
+}
+
+test "el que entra con el avión en el aire lo ve por donde va" {
+    let h = gt_with(ev_config(), Saved {})
+    let _ = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let _ = ev_order(mut h, "event drop")
+    assert ev_until(mut h, 20000.0, { h => !h.game.core.events.agenda.drops.is_empty() })
+    gt_run(mut h, 5000.0)
+    let late = gt_hello(mut h, "Tarde", 9)
+    let seen: u32 = 0
+    for m in h.clients[late - 1].inbox { if m is .Flight { elapsed_ms, duration_ms, .. } { seen = elapsed_ms; assert elapsed_ms < duration_ms } }
+    assert seen >= 4900 && seen < 5200 && (ev_marks(h, late) ?? []).len() == 1
+}
+
+test "si construyen donde va a caer, la caja toca tierra al lado, también después de reiniciar sin nadie cerca" {
+    for restart in [false, true] {
+        let h = gt_with(ev_config(), Saved {})
+        let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+        let _ = ev_order(mut h, "event drop Ana")
+        assert ev_until(mut h, 90000.0, { h => ev_phase(h) == amon.protocol.EventPhase.FALLING })
+        let d = h.game.core.events.agenda.drops[0].clone()
+        for i in 0u32..9 { gt_piece(mut h, amon.protocol.PieceKind.FOUNDATION, d.x - 3.0 + (i % 3).to_f64() * 3.0, d.y, d.z - 3.0 + (i / 3).to_f64() * 3.0, 250) }
+        gt_run(mut h, 1000.0)
+        let done = if restart {
+            h.game.handle(.Closed(a), h.now, mut h.out)
+            ev_reopen(mut h, mut EvDisk {}, ev_config())
+        } else { move h }
+        assert ev_until(mut done, 60000.0, { h => ev_phase(h) >= amon.protocol.EventPhase.COUNTING })
+        let i = ev_crate(done, amon.protocol.PieceKind.SUPPLY_DROP) ?? { assert false; 0 }
+        let at = done.game.core.pieces.rows[i].piece.pos
+        assert !built_near(done.game.core, at.x, at.z, CALLED_GAP) && (at.x - d.x).hypot(at.z - d.z) < 45.0
+    }
+}
+
+test "una caja abierta con alguien parado al lado no se queda para siempre" {
+    let h = gt_with(ev_config(), Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let _ = ev_order(mut h, "event crate")
+    let _ = ev_order(mut h, "event start")
+    assert ev_until(mut h, 16000.0, { h => h.game.core.events.agenda.crates[0].phase == amon.protocol.EventPhase.OPEN })
+    let i = ev_crate(h, amon.protocol.PieceKind.LOCKED_CRATE) ?? 0
+    let at = h.game.core.pieces.rows[i].piece
+    gt_place(mut h, a, at.pos.x + 1.9, at.pos.z)
+    gt_say(mut h, a, .Use { piece_id: at.id, action: amon.protocol.UseAction.OPEN, code: "" })
+    gt_run(mut h, 35000.0)
+    assert ev_crate(h, amon.protocol.PieceKind.LOCKED_CRATE).is_some()
+    gt_run(mut h, 8000.0)
+    assert ev_crate(h, amon.protocol.PieceKind.LOCKED_CRATE).is_none() && h.game.core.players.rows[gt_row(h, a)].open == 0
+}
+
+// ───────────────────────────── la señal ─────────────────────────────
+
+/// Le da una señal en la primera casilla y la tira hacia donde se diga.
+priv fn ev_throw(mut h: Gt, c: u32, yaw: f64, pitch: f64) {
+    gt_set_slot(mut h, c, 0, amon.protocol.ItemId.SIGNAL, 1, 0)
+    let i = gt_row(h, c)
+    h.game.core.players.rows[i].yaw = yaw
+    h.game.core.players.rows[i].pitch = pitch
+    gt_say(mut h, c, .UseItem { slot: 0 })
+    gt_ticks(mut h, 1)
+}
+
+test "reiniciar con la señal en el aire, o con el humo esperando avión: no se pierde" {
+    let disk = EvDisk {}
+    let h = gt_with(ev_config(), Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    gt_empty(mut h, a)
+    ev_throw(mut h, a, 0.0, 0.5)
+    assert h.game.core.projectiles.len() == 1 && gt_has(h, a, amon.protocol.ItemId.SIGNAL) == 0
+    let h2 = ev_reopen(mut h, mut disk, ev_config())
+    assert h2.game.core.events.agenda.smokes.len() == 1 && h2.game.core.events.agenda.aloft.is_empty() && !h2.game.core.events.agenda.smokes[0].served
+    let h3 = ev_reopen(mut h2, mut disk, ev_config())
+    assert h3.game.core.events.agenda.smokes.len() == 1
+    assert ev_until(mut h3, 10000.0, { h => h.game.core.events.agenda.drops.len() == 1 })
+    // El avión que tocaba por calendario y no llegó a salir tampoco se olvida.
+    h3.game.core.events.agenda.owed = true
+    let h4 = ev_reopen(mut h3, mut disk, ev_config())
+    assert ev_until(mut h4, 20000.0, { h => h.game.core.events.agenda.drops.len() == 2 }) && !h4.game.core.events.agenda.owed
+}
+
+test "contra una pared la señal cae al piso, no queda colgada; y nadie enciende más de dos" {
+    let h = gt_with(ev_config(), Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    gt_empty(mut h, a)
+    let f = h.flat
+    for i in 0u32..3 { gt_piece(mut h, amon.protocol.PieceKind.WALL, f.x - 3.0 + i.to_f64() * 3.0, f.y, f.z - 4.0, 250) }
+    for turn in [0.0f64, 0.11] {
+        ev_throw(mut h, a, turn, 0.1)
+        gt_run(mut h, 1500.0)
+    }
+    assert h.game.core.events.agenda.smokes.len() == 2
+    for s in h.game.core.events.agenda.smokes {
+        let i = h.game.core.pieces.at(s.piece) ?? { assert false; 0 }
+        let at = h.game.core.pieces.rows[i].piece.pos
+        assert at.z > f.z - 4.0 && (at.y - (h.game.core.terrain.ground_at(at.x, at.z) ?? -9.0)).abs() < 0.05
+    }
+    gt_clear(mut h, a)
+    ev_throw(mut h, a, 0.0, 0.5)
+    assert gt_codes(h, a) == [amon.protocol.ActionCode.TOO_FAST] && gt_has(h, a, amon.protocol.ItemId.SIGNAL) == 1
+    assert gt_count(h, a, { m => if m is .ChatMsg { text, .. } { text == Texts.TOO_MANY_SIGNALS } else { false } }) == 1
+}
+
+test "la señal se tira, se gasta, echa humo y el avión viene a ese lugar sin avisarle a nadie" {
+    let h = gt_with(ev_config(), Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    gt_empty(mut h, a)
+    gt_set_slot(mut h, a, 0, amon.protocol.ItemId.SIGNAL, 1, 0)
+    gt_say(mut h, a, .UseItem { slot: 0 })
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [amon.protocol.ActionCode.OK] && gt_has(h, a, amon.protocol.ItemId.SIGNAL) == 0
+    // Otra vez, sin tener: nada.
+    gt_say(mut h, a, .UseItem { slot: 0 })
+    assert ev_until(mut h, 6000.0, { h => ev_crate(h, amon.protocol.PieceKind.SIGNAL_SMOKE).is_some() })
+    assert h.game.core.projectiles.len() == 0 && h.game.core.events.agenda.smokes.len() == 1
+    let i = ev_crate(h, amon.protocol.PieceKind.SIGNAL_SMOKE) ?? 0
+    let smoke = h.game.core.pieces.rows[i].piece.pos
+    assert (smoke.x - h.flat.x).hypot(smoke.z - h.flat.z) > 5.0
+    assert ev_until(mut h, 10000.0, { h => !h.game.core.events.agenda.drops.is_empty() })
+    let d = h.game.core.events.agenda.drops[0].clone()
+    assert d.called && (d.x - smoke.x).hypot(d.z - smoke.z) < 40.0
+    assert ev_until(mut h, 120000.0, { h => ev_crate(h, amon.protocol.PieceKind.SUPPLY_DROP).is_some() })
+    assert ev_flights(h, a, amon.protocol.EntityKind.PLANE) == 1
+    for m in h.clients[a - 1].inbox { if m is .Events { marks } { assert marks.is_empty() } }
+    // El humo se apaga un rato después.
+    assert ev_crate(h, amon.protocol.PieceKind.SIGNAL_SMOKE).is_some()
+    gt_run(mut h, 23000.0)
+    assert ev_crate(h, amon.protocol.PieceKind.SIGNAL_SMOKE).is_none() && h.game.core.events.agenda.smokes.is_empty()
+}
+
+test "en el mar la señal no se pierde: queda en una bolsa y se explica" {
+    let h = gt_with(ev_config(), Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    // El borde del mundo es siempre mar.
+    light_signal(mut h.game.core, gt_id(h, a), amon.protocol.Vec3 { x: -1000.0, y: 0.0, z: -1000.0 })
+    gt_ticks(mut h, 400)
+    assert h.game.core.events.agenda.smokes.is_empty() && h.game.core.events.agenda.drops.is_empty() && ev_crate(h, amon.protocol.PieceKind.SIGNAL_SMOKE).is_none()
+    assert h.game.core.bags.len() == 1 && amon.game.count_item(h.game.core.bags.rows[0].bag.inventory, amon.protocol.ItemId.SIGNAL) == 1
+    assert gt_count(h, a, { m => if m is .ChatMsg { text, .. } { text == Texts.NO_LANDING } else { false } }) == 1
+}
+
+// ───────────────────────────── la caja con traba ─────────────────────────────
+
+test "la caja con traba se activa una vez, cuenta para todos, manda dos oleadas y se abre" {
+    let h = gt_with(ev_config(), Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 3.0, 0.0)
+    assert ev_order(mut h, "event start") == Texts.EVENT_NO_CRATE && ev_order(mut h, "event crate") == Texts.EVENT_CRATE
+    let i = ev_crate(h, amon.protocol.PieceKind.LOCKED_CRATE) ?? { assert false; 0 }
+    let crate = h.game.core.pieces.rows[i].piece
+    gt_ticks(mut h, 2)
+    assert (ev_marks(h, b) ?? [])[0].phase == amon.protocol.EventPhase.IDLE
+    // De lejos no, y sin activar tampoco se abre.
+    gt_clear(mut h, a)
+    gt_say(mut h, a, .Use { piece_id: crate.id, action: amon.protocol.UseAction.TOGGLE, code: "" })
+    gt_ticks(mut h, 1)
+    gt_place(mut h, a, crate.pos.x + 1.9, crate.pos.z)
+    gt_say(mut h, a, .Use { piece_id: crate.id, action: amon.protocol.UseAction.OPEN, code: "" })
+    gt_ticks(mut h, 1)
+    gt_say(mut h, a, .Use { piece_id: crate.id, action: amon.protocol.UseAction.TOGGLE, code: "" })
+    gt_ticks(mut h, 1)
+    gt_say(mut h, a, .Use { piece_id: crate.id, action: amon.protocol.UseAction.TOGGLE, code: "" })
+    gt_ticks(mut h, 1)
+    let codes = gt_codes(h, a)
+    assert codes == [amon.protocol.ActionCode.TOO_FAR, amon.protocol.ActionCode.LOCKED, amon.protocol.ActionCode.OK, amon.protocol.ActionCode.INVALID]
+    let mark = (ev_marks(h, b) ?? [])[0]
+    // Quince minutos, sesenta veces más rápido.
+    assert mark.phase == amon.protocol.EventPhase.COUNTING && mark.left_ms > 14500 && mark.left_ms <= 15000
+    gt_run(mut h, 5000.0)
+    assert h.game.core.events.agenda.crates[0].waves == 1
+    gt_run(mut h, 6000.0)
+    assert h.game.core.events.agenda.crates[0].waves == 2
+    assert ev_until(mut h, 6000.0, { h => h.game.core.events.agenda.crates[0].phase == amon.protocol.EventPhase.OPEN })
+    let j = ev_crate(h, amon.protocol.PieceKind.LOCKED_CRATE) ?? 0
+    assert h.game.core.pieces.rows[j].piece.state == 0
+    let items = h.game.core.pieces.rows[j].items.clone() ?? []
+    assert amon.game.count_item(items, amon.protocol.ItemId.EXPLOSIVE_CHARGE) >= 2 && amon.game.count_item(items, amon.protocol.ItemId.MEDKIT) == 2
+    // Vencida y sin nadie cerca, se va con lo que tenía.
+    gt_place(mut h, a, h.flat.x, h.flat.z)
+    gt_run(mut h, 32000.0)
+    assert ev_crate(h, amon.protocol.PieceKind.LOCKED_CRATE).is_none() && h.game.core.events.agenda.crates.is_empty() && h.game.core.bags.len() == 0
+}
+
+/// Los refuerzos en pie en un sitio, y cuántos de ellos son pesados.
+priv fn ev_hired(h: Gt, w: u64) -> (u64, u64) {
+    let (all, heavy): (u64, u64) = (0, 0)
+    for slot in h.game.core.wards[w].staff..h.game.core.wards[w].post.guards.len() {
+        if h.game.core.wards[w].post.guards[slot].id == 0 || h.game.core.wards[w].post.guards[slot].hp == 0 { continue }
+        all += 1
+        if h.game.core.wards[w].post.guards[slot].rank == amon.protocol.GuardRank.HEAVY { heavy += 1 }
+    }
+    (all, heavy)
+}
+/// Al lado de la caja, invencible, con el puesto de guardias ya armado.
+priv fn ev_stand_by(mut h: Gt, c: u32, w: u64, x: f64, z: f64) {
+    gt_place(mut h, c, x + 1.9, z)
+    h.game.core.players.rows[gt_row(h, c)].god = true
+    assert ev_until(mut h, 60000.0, { h => h.game.core.wards[w].post.ready && h.game.core.wards[w].held })
+}
+
+test "la caja con traba trae guardias: dos oleadas, la segunda con pesados, y al reiniciar vuelve la última" {
+    // Diez veces más rápido: la cuenta dura 90 s y las oleadas salen a los 18 y a los 54.
+    let config = Config { guards: true, events: EventRules { speed: 10.0, calendar: false }, ..gt_config() }
+    let disk = EvDisk {}
+    let h = gt_with(config, Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let w = h.game.core.wards.find_index({ x => x.post.place.kind == amon.worldgen.SiteKind.RADAR_BASE }) ?? { assert false; 0 }
+    assert place_locked_crate(mut h.game.core, w.to_u32())
+    let i = ev_crate(h, amon.protocol.PieceKind.LOCKED_CRATE) ?? { assert false; 0 }
+    let crate = h.game.core.pieces.rows[i].piece
+    ev_stand_by(mut h, a, w, crate.pos.x, crate.pos.z)
+    gt_run(mut h, 2000.0)
+    assert ev_hired(h, w) == (0, 0)
+    assert activate_crate(mut h.game.core, crate.id) == amon.protocol.ActionCode.OK
+    assert ev_until(mut h, 25000.0, { h => h.game.core.events.agenda.crates[0].waves == 1 })
+    assert ev_until(mut h, 30000.0, { h => ev_hired(h, w).0 == 4 })
+    assert ev_hired(h, w).1 == 0
+    let said = Texts.reinforcements(amon.worldgen.SiteKind.RADAR_BASE, false)
+    assert gt_count(h, a, { m => if m is .ChatMsg { text, .. } { text == said } else { false } }) == 1
+    assert ev_until(mut h, 45000.0, { h => h.game.core.events.agenda.crates[0].waves == 2 })
+    assert ev_until(mut h, 30000.0, { h => ev_hired(h, w) == (9, 2) })
+    // Se corta el servidor: vuelven los de la segunda, no los de la primera.
+    let h2 = ev_reopen(mut h, mut disk, config)
+    // Aunque se corte dos veces seguidas.
+    h2 = ev_reopen(mut h2, mut disk, config)
+    assert h2.game.core.events.agenda.crates[0].waves == 2
+    let b = gt_join(mut h2, "Ana", 1, 0.0, 0.0)
+    ev_stand_by(mut h2, b, w, crate.pos.x, crate.pos.z)
+    assert ev_until(mut h2, 30000.0, { h => ev_hired(h, w) == (5, 2) })
+    gt_run(mut h2, 5000.0)
+    assert ev_hired(h2, w).0 == 5
+    // Terminado el motivo, con Ana lejos, se van y no queda ninguno.
+    let _ = ev_order(mut h2, "event clear")
+    gt_place(mut h2, b, h2.flat.x, h2.flat.z)
+    gt_run(mut h2, 3000.0)
+    assert ev_hired(h2, w).0 == 0
+}
+
+/// La caja con traba en un sitio de ese tipo, activada por uno que no muere.
+priv fn ev_started(kind: u8) -> (Gt, u32, u64, amon.protocol.Vec3) {
+    let h = gt_with(Config { guards: true, events: EventRules { speed: 30.0, calendar: false }, ..gt_config() }, Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let w = h.game.core.wards.find_index({ x => x.post.place.kind == kind }) ?? { assert false; 0 }
+    assert place_locked_crate(mut h.game.core, w.to_u32())
+    let i = ev_crate(h, amon.protocol.PieceKind.LOCKED_CRATE) ?? { assert false; 0 }
+    let crate = h.game.core.pieces.rows[i].piece
+    ev_stand_by(mut h, a, w, crate.pos.x, crate.pos.z)
+    assert activate_crate(mut h.game.core, crate.id) == amon.protocol.ActionCode.OK
+    (h, a, w, crate.pos)
+}
+
+test "irse lejos mientras cuenta no evita las oleadas: esperan, y salen igual con la caja ya abierta" {
+    let (h, a, w, at) = ev_started(amon.worldgen.SiteKind.RADAR_BASE)
+    // A 700 m: el puesto se duerme.
+    gt_place(mut h, a, if at.x > 0.0 { at.x - 700.0 } else { at.x + 700.0 }, at.z)
+    assert ev_until(mut h, 60000.0, { h => h.game.core.events.agenda.crates[0].phase == amon.protocol.EventPhase.OPEN })
+    assert ev_hired(h, w).0 == 0
+    ev_stand_by(mut h, a, w, at.x, at.z)
+    assert ev_until(mut h, 40000.0, { h => ev_hired(h, w) == (9, 2) })
+}
+
+test "en la estación de tren, chica, uno de cada lado de la caja no frenan la oleada" {
+    let (h, _a, w, at) = ev_started(amon.worldgen.SiteKind.RAIL_STATION)
+    let b = gt_join(mut h, "Beto", 2, 0.0, 0.0)
+    gt_place(mut h, b, at.x - 1.9, at.z)
+    h.game.core.players.rows[gt_row(h, b)].god = true
+    assert ev_until(mut h, 40000.0, { h => ev_hired(h, w).0 >= 4 })
+}
+
+// ───────────────────────────── calendario ─────────────────────────────
+
+test "el calendario espera a la gente, sale uno por vez y los atrasados no se juntan" {
+    let a = Agenda {}
+    let r = amon.game.Random { state: 99 }
+    let rules = EventRules {}
+    let minute = 60000.0
+    // El primero, entre 40 y 60 minutos con gente.
+    let at: f64 = 0.0
+    while a.turn(rules, mut r, 1000.0) == .Nothing { at += 1000.0 }
+    assert at >= 40.0 * minute && at <= 60.0 * minute + 1000.0
+    // Diez horas de golpe: sale uno solo, y el siguiente se cuenta desde ahí.
+    a.owed = false
+    a.crate_at = a.active_ms + 900.0 * minute
+    let due = a.turn(rules, mut r, 600.0 * minute)
+    assert due == .Drop && a.drop_at >= a.active_ms + 40.0 * minute
+    // Mientras se le busca lugar, nada más sale.
+    for _ in 0..60 { assert a.turn(rules, mut r, 1000.0) == .Nothing }
+    a.owed = false
+    a.crate_at = a.active_ms
+    // La caja con traba también está vencida, pero espera a que termine el avión y un rato más.
+    let drop = Drop {
+        id: 1, chute: 2, called: false, phase: amon.protocol.EventPhase.FALLING, x: 0.0, y: 0.0, z: 0.0, zone_x: 0.0, zone_z: 0.0, from_x: 0.0, from_z: 0.0, to_x: 0.0, to_z: 0.0,
+        height: 0.0, start: 0.0, flight_ms: 0.0, release: 0.0, touch: 0.0, crate: 0, until: 0.0, smoke: 0,
+    }
+    a.drops.push(drop)
+    for _ in 0..600 { assert a.turn(rules, mut r, 1000.0) == .Nothing }
+    a.drops[0].phase = amon.protocol.EventPhase.OPEN
+    let waited: f64 = 0.0
+    while a.turn(rules, mut r, 1000.0) == .Nothing { waited += 1000.0 }
+    assert waited >= 4.0 * minute && waited <= 5.0 * minute + 1000.0 && a.crate_at == 0.0
+}
+
+test "sin nadie conectado el calendario no corre" {
+    let h = gt_with(Config { events: EventRules { speed: 100.0 }, ..gt_config() }, Saved {})
+    gt_run(mut h, 60000.0)
+    assert h.game.core.events.agenda.active_ms == 0.0
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    gt_run(mut h, 2000.0)
+    let before = h.game.core.events.agenda.active_ms
+    assert before > 200000.0 && before < 230000.0
+    h.game.handle(.Closed(a), h.now, mut h.out)
+    gt_run(mut h, 5000.0)
+    assert h.game.core.events.agenda.active_ms == before
+}
+
+test "el calendario larga solo el avión y la caja con traba" {
+    let h = gt_with(Config { events: EventRules { speed: 200.0 }, ..gt_config() }, Saved {})
+    let _ = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    assert ev_until(mut h, 25000.0, { h => !h.game.core.events.agenda.drops.is_empty() })
+    assert h.game.core.events.agenda.crates.is_empty()
+    // La caja con traba aparece cuando el avión terminó y pasó el respiro.
+    assert ev_until(mut h, 200000.0, { h => !h.game.core.events.agenda.crates.is_empty() })
+}
+
+// ───────────────────────────── reinicio ─────────────────────────────
+
+test "reiniciar con el avión en el aire, la caja cayendo, trabada y la otra contando: todo sigue donde estaba" {
+    let config = ev_config()
+    let disk = EvDisk {}
+    let h = gt_with(config, Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let _ = ev_order(mut h, "event crate")
+    let _ = ev_order(mut h, "event start")
+    gt_run(mut h, 5000.0)
+    assert h.game.core.events.agenda.crates[0].waves == 1
+    let _ = ev_order(mut h, "event drop")
+    assert ev_until(mut h, 20000.0, { h => !h.game.core.events.agenda.drops.is_empty() })
+    let _ = a
+    // La cuenta sigue desde donde iba. Los guardias no se guardan: la oleada que ya había llegado vuelve a venir.
+    let left = h.game.core.events.agenda.crates[0].until - h.game.core.world_ms
+    let saved = h.game.core.events.agenda.clone()
+    let h2 = ev_reopen(mut h, mut disk, config)
+    assert h2.game.core.events.agenda == saved
+    assert (h2.game.core.events.agenda.crates[0].until - h2.game.core.world_ms - left).abs() < 0.001
+    let b = gt_join(mut h2, "Beto", 2, 0.0, 0.0)
+    assert ev_until(mut h2, 60000.0, { h => ev_phase(h) == amon.protocol.EventPhase.FALLING })
+    gt_run(mut h2, 3000.0)
+    let h3 = ev_reopen(mut h2, mut disk, config)
+    let c = gt_hello(mut h3, "Beto", 2)
+    let fell: u32 = 0
+    for m in h3.clients[c - 1].inbox { if m is .Flight { kind, elapsed_ms, .. } && kind == amon.protocol.EntityKind.PARACHUTE { fell = elapsed_ms } }
+    assert fell >= 2900 && fell < 3300
+    assert ev_until(mut h3, 60000.0, { h => ev_phase(h) == amon.protocol.EventPhase.COUNTING })
+    let h4 = ev_reopen(mut h3, mut disk, config)
+    let _ = gt_join(mut h4, "Ana", 1, 0.0, 0.0)
+    let i = ev_crate(h4, amon.protocol.PieceKind.SUPPLY_DROP) ?? { assert false; 0 }
+    let items = h4.game.core.pieces.rows[i].items.clone() ?? []
+    assert h4.game.core.pieces.rows[i].piece.state == SHUT && !amon.game.is_empty(items)
+    assert ev_until(mut h4, 5000.0, { h => ev_phase(h) == amon.protocol.EventPhase.OPEN })
+    let _ = b
+}
+
+test "una agenda rota o piezas sin dueño no frenan la partida ni dejan cajas eternas" {
+    assert read_agenda("") == Agenda {} && read_agenda("{") == Agenda {} && read_agenda("[1]") == Agenda {}
+    let a = Agenda { active_ms: 1.5, drop_at: 7.25, crates: [LockedCrate { id: 1, piece: 2, site: 3, phase: 4, began: 5.5, until: 6.0, waves: 1 }], smokes: [Smoke { piece: 9, by: 1, until: 3.0, served: true }] }
+    assert read_agenda(a.to_text()) == a
+    assert read_agenda(a.to_text().replace("\"phase\":4", "\"phase\":44")) == Agenda {}
+    let h = gt_with(ev_config(), Saved {})
+    let _ = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let _ = ev_order(mut h, "event crate")
+    h.game.core.events.agenda = Agenda {}
+    let again = ev_reopen(mut h, mut EvDisk {}, ev_config())
+    assert ev_crate(again, amon.protocol.PieceKind.LOCKED_CRATE).is_none() && again.game.core.bags.len() == 0
+}
+
+test "las órdenes de administrador se explican, y clear deja el mundo limpio" {
+    let h = gt_with(ev_config(), Saved {})
+    let _ = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    assert ev_order(mut h, "event") == Texts.usage(Texts.EVENT_USAGE) && ev_order(mut h, "event signal") == Texts.EVENT_NEEDS_PLAYER
+    assert ev_order(mut h, "event drop Nadie") == Texts.no_player("Nadie")
+    assert ev_order(mut h, "event signal Ana") == Texts.EVENT_SIGNAL && ev_order(mut h, "event crate") == Texts.EVENT_CRATE
+    gt_run(mut h, 1000.0)
+    let list = ev_order(mut h, "event list")
+    assert list.contains("caja con traba en") && list.contains("caja del avión en") && list.contains("Próximo avión")
+    assert ev_order(mut h, "event clear") == Texts.EVENTS_CLEARED
+    gt_ticks(mut h, 2)
+    assert ev_crate(h, amon.protocol.PieceKind.LOCKED_CRATE).is_none() && ev_crate(h, amon.protocol.PieceKind.SIGNAL_SMOKE).is_none() && h.game.core.bags.len() == 0
+    assert ev_order(mut h, "give Ana Signal") == Texts.gave("Ana", 1, "Signal")
+}

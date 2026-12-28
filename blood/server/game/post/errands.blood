@@ -1,0 +1,197 @@
+/// Encargos de cada jugador: tomarlos, avanzarlos y cobrarlos. Las reglas y los premios están en `game/jobs.blood`.
+namespace amon.server
+
+/// Cuántos lugares se prueban para dejar un paquete, y a cuánto del puesto tienen que estar.
+const PARCEL_TRIES: u32 = 40
+const PARCEL_FROM: f64 = 150.0
+const PARCEL_TO: f64 = 1800.0
+/// Después de dejar uno: no se puede volver a sortear hasta que toque el paquete más cerca.
+const DROP_WAIT_MS: f64 = 60000.0
+
+pub fn take_job(mut g: Core, player: u32, vendor: u32, def: u8) -> u8 {
+    let invalid = amon.protocol.ActionCode.INVALID
+    let code = deal_with(mut g, player, vendor)
+    if code != amon.protocol.ActionCode.OK { return code }
+    let .Some(i) = g.players.at(player) else { return invalid }
+    let .Some(v) = g.post.vendors.at(vendor) else { return invalid }
+    if g.post.vendors.rows[v].kind != amon.game.VendorKind.JOBS || g.players.rows[i].guest.errand.job.is_some() { return invalid }
+    let board = amon.game.board_of(g.world_ms)
+    let offered = false
+    for d in amon.game.board_jobs(g.terrain.world.params.seed, board) { if d == def { offered = true } }
+    if !offered || g.players.rows[i].guest.errand.log.has(board, def) { return invalid }
+    if g.time < g.players.rows[i].guest.job_ready { return amon.protocol.ActionCode.TOO_FAST }
+    let rule = amon.game.JOBS[def]
+    let job = amon.game.ActiveJob { def, until: g.world_ms + rule.minutes * 60000.0, serial: 1 + (g.random.next() * 65534.0).floor().to_u16() }
+    if rule.kind == amon.game.JobKind.RECOVER {
+        let .Some(parcel) = leave_parcel(mut g, player, job.until) else { return amon.protocol.ActionCode.NO_SPACE }
+        job.parcel = parcel.id
+        job.x = parcel.pos.x
+        job.z = parcel.pos.z
+        job.placed = true
+    }
+    // Sin calendario de eventos no va a caer ninguna.
+    if rule.kind == amon.game.JobKind.HOLD_CRATE && !g.rules.events.calendar && !g.events.agenda.crates.any({ c => c.phase != amon.protocol.EventPhase.OPEN }) { return amon.protocol.ActionCode.NO_SPACE }
+    if rule.kind == amon.game.JobKind.RUN_PIT {
+        let s = g.players.rows[i].state
+        let .Some(pit) = nearest_pit(g, s.x, s.z) else { return amon.protocol.ActionCode.NO_SPACE }
+        job.x = pit.x
+        job.z = pit.z
+        job.placed = true
+    }
+    g.players.rows[i].guest.errand.job = .Some(job)
+    g.players.rows[i].guest.job_state = amon.protocol.JobState.ACTIVE
+    g.players.rows[i].guest.stale |= GuestNotice.JOB
+    amon.protocol.ActionCode.OK
+}
+
+/// Un paquete en uno de los lugares elegidos al arrancar, ni pegado al puesto ni en la otra punta.
+priv fn leave_parcel(mut g: Core, player: u32, until: f64) -> Option<amon.protocol.BuildPiece> {
+    let .Some(i) = g.players.at(player) else { return .None }
+    let s = g.players.rows[i].state
+    if g.post.drops.is_empty() { return .None }
+    for _ in 0..PARCEL_TRIES {
+        let at = g.post.drops[std.num.min((g.random.next() * g.post.drops.len().to_f64()).floor().to_u64(), g.post.drops.len() - 1)]
+        let away = (at.x - s.x).hypot(at.z - s.z)
+        if away < PARCEL_FROM || away > PARCEL_TO || parcel_at(g, at.x, at.z) { continue }
+        let id = g.new_id()
+        let tier = amon.game.build_tier_of(amon.protocol.PieceKind.PARCEL)
+        let piece = amon.protocol.BuildPiece {
+            id, piece: amon.protocol.PieceKind.PARCEL, tier, pos: amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }, yaw: at.yaw,
+            hp: amon.game.piece_max_hp(amon.protocol.PieceKind.PARCEL, tier).to_u16(), owner: player,
+        }
+        g.place_piece(piece, PieceExtra { ready_at: .Some(until) })
+        g.post.parcels.push(id)
+        return .Some(piece)
+    }
+    .None
+}
+
+priv fn parcel_at(g: Core, x: f64, z: f64) -> bool {
+    for id in g.post.parcels { if g.pieces.at(id) is .Some(k) && within(g.pieces.rows[k].piece.pos.x, g.pieces.rows[k].piece.pos.z, x, z, 0.5) { return true } }
+    false
+}
+
+/// Junta el paquete de su encargo o del de alguien de su equipo. El de otro no se puede tocar.
+pub fn take_parcel(mut g: Core, player: u32, piece: u32) -> u8 {
+    let .Some(k) = g.pieces.at(piece) else { return amon.protocol.ActionCode.INVALID }
+    let owner = g.pieces.rows[k].piece.owner
+    if player != owner && !same_team(g, player, owner) { return amon.protocol.ActionCode.NOT_AUTHORIZED }
+    // Con quien lo pidió desconectado no se sabe qué serie lleva.
+    let .Some(i) = g.players.at(owner) else { return amon.protocol.ActionCode.NOT_AUTHORIZED }
+    let .Some(job) = g.players.rows[i].guest.errand.job else { return amon.protocol.ActionCode.NOT_AUTHORIZED }
+    if job.parcel != piece { return amon.protocol.ActionCode.NOT_AUTHORIZED }
+    let .Some(w) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    if amon.game.add_item(mut g.players.rows[w].inventory, amon.protocol.ItemId.PARCEL, 1, job.serial) == 0 { return amon.protocol.ActionCode.NO_SPACE }
+    drop_parcel(mut g, piece)
+    g.players.rows[i].guest.errand.job = .Some(amon.game.ActiveJob { parcel: 0, progress: 1, ..job })
+    g.players.rows[i].guest.stale |= GuestNotice.JOB
+    g.notify(player, Notice.INVENTORY)
+    amon.protocol.ActionCode.OK
+}
+
+priv fn drop_parcel(mut g: Core, piece: u32) {
+    if piece == 0 { return }
+    g.post.parcels.retain { p => p != piece }
+    if g.pieces.at(piece) is .Some(k) && g.pieces.rows[k].piece.piece == amon.protocol.PieceKind.PARCEL { g.remove_piece(piece) }
+}
+
+/// Deja de llevar el encargo, por lo que sea.
+priv fn end_job(mut g: Core, player: u32, state: u8) {
+    let .Some(i) = g.players.at(player) else { return }
+    let .Some(job) = g.players.rows[i].guest.errand.job else { return }
+    g.players.rows[i].guest.errand.job = .None
+    g.players.rows[i].guest.job_state = state
+    g.players.rows[i].guest.stale |= GuestNotice.JOB | GuestNotice.SHOP
+    drop_parcel(mut g, job.parcel)
+}
+
+pub fn drop_job(mut g: Core, player: u32) -> u8 {
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    if g.players.rows[i].guest.errand.job.is_none() { return amon.protocol.ActionCode.INVALID }
+    g.players.rows[i].guest.job_ready = g.time + DROP_WAIT_MS
+    end_job(mut g, player, amon.protocol.JobState.NONE)
+    amon.protocol.ActionCode.OK
+}
+
+/// Entrega y cobra. El encargo se borra en el mismo paso: repetir el mensaje no paga dos veces.
+pub fn finish_errand(mut g: Core, player: u32, vendor: u32) -> u8 {
+    let invalid = amon.protocol.ActionCode.INVALID
+    let code = deal_with(mut g, player, vendor)
+    if code != amon.protocol.ActionCode.OK { return code }
+    let .Some(i) = g.players.at(player) else { return invalid }
+    let .Some(v) = g.post.vendors.at(vendor) else { return invalid }
+    if g.post.vendors.rows[v].kind != amon.game.VendorKind.JOBS { return invalid }
+    let .Some(job) = g.players.rows[i].guest.errand.job else { return invalid }
+    if g.world_ms > job.until { return invalid }
+    let done = amon.game.finish_job(mut g.players.rows[i].inventory, job)
+    if done != amon.protocol.ActionCode.OK { return done }
+    g.players.rows[i].guest.errand.log.note(amon.game.board_of(g.world_ms), job.def)
+    end_job(mut g, player, amon.protocol.JobState.PAID)
+    g.notify(player, Notice.INVENTORY)
+    done
+}
+
+/// Alguien bajó un animal (su `AnimalKind`) o a un guardia (`.None`). Les cuenta a él y a los de su equipo que anden cerca. Desde la
+/// zona sin pelea no vale: ahí nadie corre peligro.
+pub fn note_kill(mut g: Core, killer: u32, animal: Option<u8>) {
+    let .Some(k) = g.players.at(killer) else { return }
+    let from = g.players.rows[k].state
+    if in_post(g, from.x, from.z) { return }
+    for i in 0..g.players.len() {
+        let id = g.players.ids[i]
+        let s = g.players.rows[i].state
+        if id != killer && (g.players.rows[i].dead || !same_team(g, id, killer) || !within(s.x, s.z, from.x, from.z, amon.game.HUNT_TEAM_RANGE) || in_post(g, s.x, s.z)) { continue }
+        let .Some(job) = g.players.rows[i].guest.errand.job else { continue }
+        if job.def.to_u64() < amon.game.JOBS.len() && amon.game.JOBS[job.def].counts(animal) { advance_job(mut g, i, job) }
+    }
+}
+
+/// Se abrió sola una caja con traba: cumple quien la aguantó hasta el final.
+pub fn note_crate(mut g: Core, x: f64, z: f64) {
+    for i in 0..g.players.len() {
+        if g.players.rows[i].dead || g.players.rows[i].conn == 0 || !within(g.players.rows[i].state.x, g.players.rows[i].state.z, x, z, amon.game.CRATE_GUARD_RANGE) { continue }
+        let .Some(job) = g.players.rows[i].guest.errand.job else { continue }
+        if job.def.to_u64() < amon.game.JOBS.len() && amon.game.JOBS[job.def].kind == amon.game.JobKind.HOLD_CRATE { advance_job(mut g, i, job) }
+    }
+}
+
+priv fn advance_job(mut g: Core, i: u64, job: amon.game.ActiveJob) {
+    if job.progress >= amon.game.JOBS[job.def].count || g.world_ms > job.until { return }
+    g.players.rows[i].guest.errand.job = .Some(amon.game.ActiveJob { progress: job.progress + 1, ..job })
+    g.players.rows[i].guest.stale |= GuestNotice.JOB
+}
+
+/// Una vez por segundo: lo que cuenta con el tiempo y lo que venció.
+pub fn step_jobs(mut g: Core) {
+    for i in 0..g.players.len() {
+        let .Some(job) = g.players.rows[i].guest.errand.job else { continue }
+        let id = g.players.ids[i]
+        if g.world_ms > job.until || job.def.to_u64() >= amon.game.JOBS.len() {
+            end_job(mut g, id, amon.protocol.JobState.EXPIRED)
+            continue
+        }
+        let rule = amon.game.JOBS[job.def]
+        if rule.kind != amon.game.JobKind.RUN_PIT || g.players.rows[i].dead || job.progress >= rule.count { continue }
+        let s = g.players.rows[i].state
+        if !near_running_pit(g, s.x, s.z, amon.game.PIT_GUARD_RANGE) { continue }
+        advance_job(mut g, i, job)
+    }
+    // Los paquetes de quien no volvió.
+    let k = g.post.parcels.len()
+    while k > 0 {
+        k -= 1
+        let id = g.post.parcels[k]
+        let old = if g.pieces.at(id) is .Some(j) { g.world_ms > (g.pieces.rows[j].extra.ready_at ?? 0.0) } else { true }
+        if old { drop_parcel(mut g, id) }
+    }
+}
+
+pub fn job_message(g: Core, i: u64) -> amon.protocol.ServerMessage {
+    let state = g.players.rows[i].guest.job_state
+    let .Some(job) = g.players.rows[i].guest.errand.job else {
+        return .Job { state: if state == amon.protocol.JobState.ACTIVE { amon.protocol.JobState.NONE } else { state }, def: 0, progress: 0, left_ms: 0, placed: false, x: 0.0, z: 0.0 }
+    }
+    .Job {
+        state: amon.protocol.JobState.ACTIVE, def: job.def, progress: job.progress, left_ms: std.f64.max(job.until - g.world_ms, 0.0).ceil().to_u32(), placed: job.placed, x: job.x, z: job.z
+    }
+}

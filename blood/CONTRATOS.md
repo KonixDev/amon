@@ -86,7 +86,37 @@ worker.wasm:  amon_worker_init() -> u64 · amon_worker_message(h, data: [u8], bl
 - **`localStorage`:** `amon.map.<servidor>.<semilla>.<tamaño>` = `m x z,…,d x z` (marcas y última muerte, en metros). `amon.options` sin `key.map` es de antes del mapa: al leerlo, rotar deja la G.
 - Recargar y rotar pueden tener la misma tecla: rota con el plano o un colocable en la mano.
 
-**Protocolo 4** (`amon.config`): sube con cada fase de la etapa 3 que cambia mensajes. El TypeScript se quedó en el 2.
+## Puesto de intercambio, encargos y cantera
+**Protocolo 16.** El puesto es el lugar 8 de `sites_of`: sumarlo a `has_building` no cambia el terreno, así que `WORLDGEN_VERSION` sigue igual.
+- **Números:** piezas 84 defensa, 85 motor de la cantera, 86 tolva, 87 paquete, 88 mesa del puesto (nivel 2) y 89 fogón, todas `.World`: ni se rompen ni se levantan. Objetos 80 bidón de combustible (pila 5) y 81 paquete (pila 1; `extra` = la serie del encargo). Entidad 8 = quien atiende: `item` es su `VendorKind` y viaja en la lista de jugadores del `Snapshot`.
+- **Dónde van:** `sites/fittings.blood`, en los ejes del edificio. `Placed.fittings` da las piezas y `Placed.keepers`, quienes atienden. Son piezas con `extra.spot` desde `0x0100_0000` (32 por sitio): se ponen al arrancar y, si cambia el lugar, se mudan. Quienes atienden no se guardan.
+- **Zona sin pelea:** radio del sitio + 14 m. Un golpe adentro, o tirado desde adentro, no lastima y deja **marcado** al que pega por 5 min: las defensas le tiran, cualquiera le puede pegar y nadie le vende. Excepción: a quien lastimaste hace menos de 45 s te puede contestar en cualquier lado. Un guardia nunca lastima a quien está adentro ni lo ve (`may_hurt`, `gather_bodies`). Pegarle a quien atiende avisa una vez y marca la segunda. No se construye hasta 16 m más allá de la zona.
+- **Animales:** la zona es un `amon.fauna.Haven`. Para ellos es una pared redonda (entra en `gather` como un sólido más, así que chocar, elegir rumbo y buscar camino la respetan solos), a quien está adentro no lo ven, no lo oyen ni lo muerden, y el que quedó adentro sale caminando.
+- **Nadie se guarda ahí:** volver a entrar después de 60 s, o 10 min sin moverse, deja afuera, en el camino (`Placed.gate`).
+- **Precios:** `game/trade.blood`. El lugar en `OFFERS` viaja y se guarda: se agrega al final. De cada oferta se guarda solo hasta cuándo tarda en volver lo vendido (`meta`, `trade.<n>`). Las pruebas no dejan pasar un precio con el que se gane revendiendo, reciclando, fabricando o cumpliendo encargos con lo comprado.
+- **Botica y tarjetas:** la botica vende latas, papas, yodo y la cantimplora llena. De las tarjetas se vende solo la verde (con el fusible, en la ferretería): la azul y la roja se ganan adentro de las salas. La señal de humo no se vende.
+- **Fogón** (`POST_FIRE`): `Use` con `TOGGLE` empieza a asar lo crudo que se lleva encima, una unidad de cada pila (hasta cuatro) cada 8 s y sin madera (`post/fire.blood`). Se corta a más de 1 m del alcance de la mano; repetir la orden no reinicia nada. Calienta como una fogata.
+- **Encargos:** `game/jobs.blood`. Uno por jugador; el tablero sale de la semilla y de `world_ms` y cambia cada 20 min, con uno por renglón: traer, recuperar, cazar (`HUNT`, con su `Prey`: animales, lobos o guardias) y aguantar (la pala o una caja con traba, `HOLD_CRATE`). Lo que baja alguien les cuenta a los de su equipo a menos de 100 m (`note_kill`); lo herido alguna vez desde la zona sin pelea no cuenta (`Wound.fair`), y desde ahí el oso y el jabalí huyen en vez de embestir. La caja cuenta para quien está vivo a menos de 40 m cuando se abre (`note_crate`). Se guarda en la tabla `errands`.
+- **Cantera:** un bidón = 3 min = 900 de piedra, 600 de metal y 240 de azufre. El bidón se gasta al arrancar. El motor hace ruido al prender y cada 75 s: 130 m para los guardias (`NoiseKind.ENGINE`), 55 para los animales.
+- **Quienes atienden** son siempre las mismas cinco personas con su ropa (`entities/vendors.blood`); no viaja nada.
+
+| Id | Cliente → servidor | Campos | Ritmo (ráfaga) |
+|---|---|---|---|
+| 34 | Talk | vendor u32 | 4 (6) |
+| 35 | Trade | vendor u32, offer u8, count u8 (1–10) | 6 (10) |
+| 36 | TakeJob | vendor u32, job u8 | 2 (6) |
+| 37 | FinishJob | vendor u32 | 2 (6) |
+| 38 | DropJob | – | 2 (4) |
+
+| Id | Servidor → cliente | Campos |
+|---|---|---|
+| 105 | Shop | vendor u32, kind u8, offers lista (≤ 64) {offer u8, left u8}, jobs lista (≤ 8) {def u8, done bool}, nextMs u32 |
+| 106 | Job | state u8 (0 nada, 1 en curso, 2 cobrado, 3 vencido), def u8, progress u32, leftMs u32, placed bool, x f32, z f32 |
+| 107 | Post | inside bool, markedMs u32 |
+| 108 | Pits | sites lista (≤ 64) u8: lugar en `SiteMap.placed`. A todos, estén donde estén |
+
+`Shop` se repite solo a quien está hablando cuando cambia lo que queda; el cliente abre el mostrador únicamente si acaba de mandar `Talk`. Códigos nuevos: 60 se terminó, 61 marcado, 62 zona sin construir.
+**Protocolo 6** (`amon.config`): sube con cada fase de la etapa 3 que cambia mensajes. El TypeScript se quedó en el 2.
 
 ## Salas y tarjetas
 Todo esto existe solo en Blood; los números son de `protocol/enums.blood`.
@@ -219,7 +249,7 @@ Archivos en `assets/models/firstperson`: `arms.glb` (guantes) y `arms_bare.glb` 
 - **Qué gesto va con cada `Use`:** `act_of_use` en el servidor y `gesture_of` en el cliente dicen lo mismo; si cambia uno, cambia el otro.
 - **Un gesto propio nunca frena a la persona.** Guardar lo de antes y sacar lo nuevo entra en el `deploy_ms` del arma; un golpe, un tiro, una recarga o usar algo terminan de guardar en el acto, y cualquier cosa corta la mirada de cerca (X). El efecto de comer o curarse sigue siendo del servidor.
 - **Dónde cae un muerto es solo dibujo:** cada pantalla elige el lado libre más parecido a para donde lo empujaron. La bolsa y el lugar de la muerte son los del servidor.
-- **Sonidos 74 a 77** (`CHEW`, `GULP`, `WRAP`, `INJECT`), por código; las voces de los guardias arrancan en el 78.
+- **Sonidos 74 a 77** (`CHEW`, `GULP`, `WRAP`, `INJECT`), por código; después van los de los eventos (78 a 81) y los del puesto (82 a 85), y las voces de los guardias arrancan en el 86.
 - **Cortes de `LET_GO`:** el servidor contesta cada `Use` en orden, y su `Forcing` 0 sale antes que esa respuesta. Un `Forcing` 0 cuenta como corte de verdad apenas llegó la respuesta del `LET_GO` anterior.
 
 **Protocolo 13.**
@@ -233,6 +263,29 @@ Archivos en `assets/models/firstperson`: `arms.glb` (guantes) y `arms_bare.glb` 
 - **Martillo:** `Upgrade`, `Repair` y `Demolish` miran el alcance antes que la clase de pieza. Lejos o tapada contestan `TooFar` u `Obstructed` sea lo que sea, y no se ve ningún martillazo.
 
 **Protocolo 14.**
+
+## Eventos
+El avión que tira una caja, la señal que lo llama y la caja con traba. Reglas en `server/game/events/`, dibujo en `entities/skies.blood`, avisos en `client/game/events.blood`.
+
+- **Números:** objeto 56 señal; piezas 76 caja con traba, 77 caja del avión, 78 señal encendida; `EntityKind` 6 avión y 7 paracaídas (viajan en `Flight`, nunca en `EntityEnter`).
+- **Mensajes (servidor → cliente):**
+```
+95 Events      count:u16 × { id:u32, kind:u8, phase:u8, x:f32, z:f32, radius:f32, leftMs:u32 }   la lista entera; la primera, al entrar
+96 Flight      id:u32, kind:u8, from:3×f32, to:3×f32, elapsedMs:u32, durationMs:u32               en línea recta
+```
+  Cuánto falta para abrir una caja va en el `PieceTimer` (94) de las salas.
+  La recta del avión pasa hasta a 110 m del lugar y va de borde a borde: tampoco lo señala.
+  Activar la caja es `Use` con `TOGGLE`; tirar la señal, `UseItem`. `kind`: 1 caja del avión, 2 caja con traba. `phase`: 1 viene, 2 cae, 3 sin activar, 4 cuenta, 5 abierta.
+- **Qué no se manda:** `Events` trae el centro de una zona corrido hasta 120 m del lugar; el lugar justo se ve en `Flight` del paracaídas, que va solo a quien está a menos de 2600 m. Una caja pedida con señal no aparece en `Events`.
+- **Una caja trabada** tiene `state` = `LOCKED | ON` (la con traba sin activar, solo `LOCKED`) y no hay código que la abra.
+- **Calendario** (`Agenda`): uno solo, en milisegundos con gente conectada. Sale un evento por vez y después hay 5 minutos de respiro; el próximo se sortea desde el que salió, así los atrasados no se juntan. Una caja sin activar no frena a los demás.
+- **Dónde cae** (`landing.blood`): en tierra a la que se llega caminando desde una playa, llano, a cielo abierto, a más de 60 m de algo construido y fuera de los sitios. Si alguien construye ahí mientras baja, se corre al lugar libre más cercano. La de una señal cae a menos de 120 m; si no hay dónde, la señal vuelve al piso sin gastarse. Cada persona puede tener dos encendidas; entre todos, doce.
+- **Partida:** la agenda va en JSON en la tabla `notes` (clave `events`), en la misma transacción que las piezas. La tabla no sube `user_version`: las herramientas de TypeScript la ignoran. Al cargar, una caja que la agenda no nombra se borra.
+- **`server.json`:** `events` (false = sin calendario), `dropMin` y `dropMax` (40 y 60 minutos), `crateMin` y `crateMax` (60 y 90), `eventSpeed` (cuántas veces más rápido corren las esperas; el vuelo y la caída, no). Se escriben solo si no son los de fábrica.
+- **Refuerzos** (`server/game/guards/reinforcements.blood`): con la cuenta de la caja con traba en marcha llegan dos oleadas, a un quinto (4 soldados) y a tres quintos (2 pesados y 3 soldados). Entra uno por segundo por el borde del sitio, a más de 45 m de cualquiera y donde nadie lo vea (si en 15 segundos no hay por dónde, alcanza con la distancia), y ocupan lugares después de la dotación (`Ward.staff`): si mueren no vuelven y, cuando ya no hay caja, se van recién con todos a más de 70 m y sin que se los vea. Sin nadie cerca del sitio la oleada espera, y sale igual con la caja ya abierta. No se guardan: después de un reinicio vuelve entera la última que había salido. No suman mensajes: son guardias como los demás.
+- **Administrador:** `event drop [jugador]`, `event signal <jugador>`, `event crate`, `event start` (activa la caja), `event list`, `event clear`; `give <jugador> Signal`.
+
+**Protocolo 15.**
 
 ## Lo que queda en TypeScript, y por qué
 - `web/puente/`: WebGL2, WebSocket, mouse, audio, imágenes y DOM solo existen en JavaScript.

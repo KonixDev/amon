@@ -30,14 +30,15 @@ export const RENDERED_ICONS = [
   'hammer', 'metal_hatchet', 'metal_pickaxe', 'torch', 'spear', 'machete', 'crossbow', 'pipe_pistol', 'shotgun', 'smg', 'rifle',
   'small_box', 'large_box', 'sleeping_bag', 'tool_cupboard', 'code_lock', 'campfire', 'furnace',
   'workbench_1', 'workbench_2', 'workbench_3', 'lantern', 'homemade_bomb', 'explosive_charge',
-  'green_card', 'blue_card', 'red_card', 'fuse', 'assault_rifle', 'iodine',
+  'green_card', 'blue_card', 'red_card', 'fuse', 'assault_rifle', 'iodine', 'signal',
+  'fuel_can', 'parcel',
   // Supervivencia (etapa 3): solo existen en Blood.
   'can', 'hot_can', 'berries', 'potato', 'roast_potato', 'canteen', 'wool_hat', 'straw_hat', 'coat', 'metal_vest', 'pants', 'boots',
 ] as const
 
 /** Los íconos que se llaman distinto que su modelo. */
 const ICON_MODEL: Readonly<Record<string, string>> = {
-  rifle: 'bolt_rifle', green_card: 'pickup_green', blue_card: 'pickup_blue', red_card: 'pickup_red', fuse: 'pickup_fuse',
+  rifle: 'bolt_rifle', green_card: 'pickup_green', blue_card: 'pickup_blue', red_card: 'pickup_red', fuse: 'pickup_fuse', signal: 'signal_smoke',
 }
 export const iconModel = (name: string): string => ICON_MODEL[name] ?? name
 
@@ -192,7 +193,13 @@ export async function buildBloodIcons(): Promise<void> {
   }))
 }
 
+/** Con `AMON_ICONOS=signal,…` dibuja solo esos, con los modelos que ya están en `assets/`. */
 export async function buildIcons(): Promise<void> {
   ensureDir(join(ASSETS_DIR, 'icons'))
+  const only = process.env['AMON_ICONOS']?.split(',')
+  if (only) return drawIcons(RENDERED_ICONS.filter((name) => only.includes(name)))
   await Promise.all([fromSheet('sheet.webp', SHEET_ICONS), fromSheet('sheet_b.webp', SHEET_B_ICONS, true), fromModels(), buildBloodIcons()])
 }
+
+/** Solo algunos de los dibujados: `bun tools/assets/src/icons.ts fuel_can parcel`. */
+if (import.meta.main) await drawIcons(RENDERED_ICONS.filter((name) => process.argv.includes(name)))

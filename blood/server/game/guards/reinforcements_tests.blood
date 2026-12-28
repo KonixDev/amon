@@ -1,0 +1,73 @@
+/// Refuerzos en el servidor: llegan sin que se los vea aparecer, no vuelven si mueren y se van cuando ya no hacen falta.
+namespace amon.server
+
+priv const RF_CREW: [(u8, u8); 3] = [
+    (amon.protocol.GuardRank.HEAVY, amon.protocol.ItemId.SHOTGUN), (amon.protocol.GuardRank.SOLDIER, amon.protocol.ItemId.SMG), (amon.protocol.GuardRank.SOLDIER, amon.protocol.ItemId.SMG),
+]
+priv fn rf_hired(h: Gt, w: u64) -> u64 {
+    let n: u64 = 0
+    for slot in h.game.core.wards[w].staff..h.game.core.wards[w].post.guards.len() { if h.game.core.wards[w].post.guards[slot].id != 0 && h.game.core.wards[w].post.guards[slot].hp > 0 { n += 1 } }
+    n
+}
+
+/// Los tres, reintentando como lo hace el juego.
+priv fn rf_hire_all(mut h: Gt, w: u64, at: amon.protocol.Vec3) -> bool {
+    for one in RF_CREW {
+        let tries: u32 = 0
+        while hire_guard(mut h.game.core, w, one, at, false) != .Came { tries += 1; if tries > 60 { return false } }
+    }
+    true
+}
+
+test "refuerzos: llegan de lejos y sin que se los vea, no vuelven si mueren y se van cuando no hay motivo" {
+    let h = gt_with(Config { guards: true, ..gt_config() }, Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let w = h.game.core.wards.find_index({ x => x.post.place.kind == amon.worldgen.SiteKind.RADAR_BASE }) ?? { assert false; 0 }
+    let place = h.game.core.wards[w].post.place
+    let (x, z) = place.point(18.0, -24.0)
+    let at = amon.protocol.Vec3 { x, y: place.y, z }
+    let heavy = RF_CREW[0]
+    // Con nadie cerca no hay puesto armado: se vuelve a probar después.
+    assert hire_guard(mut h.game.core, w, heavy, at, false) == .Asleep
+    let i = gt_row(h, a)
+    h.game.core.players.rows[i].god = true
+    gt_place(mut h, a, x + 2.0, z)
+    let left: u32 = 60 * 30
+    while !(h.game.core.wards[w].post.ready && h.game.core.wards[w].held) && left > 0 { gt_ticks(mut h, 1); left -= 1 }
+    assert left > 0
+    // La dotación de siempre no molesta en esta prueba.
+    for slot in 0..h.game.core.wards[w].staff { h.game.core.wards[w].return_at[slot] = std.f64.INFINITY }
+    assert rf_hire_all(mut h, w, at) && rf_hired(h, w) == 3
+    let me = gt_state(h, a)
+    for slot in h.game.core.wards[w].staff..h.game.core.wards[w].post.guards.len() {
+        let s = h.game.core.wards[w].post.guards[slot].state
+        // Lejos, y tapado: de los ojos de Ana a la cabeza del que entra hay algo en el medio.
+        assert (s.x - me.x).hypot(s.z - me.z) >= SPAWN_CLEAR
+        let block = amon.sim.RayHit {}
+        let line = amon.sim.ray_between(me.x, me.y + amon.sim.eye_height(false), me.z, s.x, s.y + 1.6, s.z)
+        assert amon.sim.raycast_world(mut h.game.core.terrain, line, mut block, mut h.game.core.scratch)
+    }
+    // Muere uno y no vuelve; los demás se van recién con Ana lejos.
+    let slot = h.game.core.wards[w].staff
+    let id = h.game.core.wards[w].post.guards[slot].id
+    hurt_guard(mut h.game.core, id, 500, 0, Blame { item: 0, from_x: x, from_z: z })
+    assert rf_hired(h, w) == 2 && h.game.core.wards[w].return_at[slot] == std.f64.INFINITY
+    gt_deliver_core(mut h)
+    for slot in h.game.core.wards[w].staff..h.game.core.wards[w].post.guards.len() {
+        let s = h.game.core.wards[w].post.guards[slot].state
+        if h.game.core.wards[w].post.guards[slot].hp > 0 { gt_place(mut h, a, s.x + 3.0, s.z) }
+    }
+    let near = rf_hired(h, w)
+    dismiss_guards(mut h.game.core, w)
+    assert near == 2 && rf_hired(h, w) >= 1
+    gt_place(mut h, a, h.flat.x, h.flat.z)
+    dismiss_guards(mut h.game.core, w)
+    gt_deliver_core(mut h)
+    assert rf_hired(h, w) == 0
+    // Los lugares se vuelven a usar: no crecen con cada oleada. El del muerto sigue ocupado hasta que se levanta.
+    gt_place(mut h, a, x + 2.0, z)
+    assert ev_until(mut h, 60000.0, { h => h.game.core.wards[w].post.ready && h.game.core.wards[w].held && h.game.core.wards[w].post.guards[h.game.core.wards[w].staff].id == 0 })
+    let seats = h.game.core.wards[w].post.guards.len()
+    assert seats == h.game.core.wards[w].staff + 3
+    assert rf_hire_all(mut h, w, at) && rf_hired(h, w) == 3 && h.game.core.wards[w].post.guards.len() == seats
+}

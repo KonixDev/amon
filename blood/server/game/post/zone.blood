@@ -1,0 +1,308 @@
+/// La zona sin pelea del puesto: ahí nadie lastima a nadie. El que lo intenta queda marcado, las defensas le tiran, los
+/// demás lo pueden matar y nadie le vende. Tampoco sirve para guardarse: el que se va o se queda quieto aparece afuera.
+namespace amon.server
+
+pub const MARK_MS: f64 = 300000.0
+/// Un golpe a quien atiende puede ser un clic de más: el segundo en este rato ya no.
+const WARN_MS: f64 = 60000.0
+/// Los perdigones de un mismo tiro cuentan una vez.
+const SAME_BLOW_MS: f64 = 600.0
+/// El que lastimó a alguien no se puede refugiar de esa persona por este rato.
+const GRUDGE_MS: f64 = 45000.0
+/// Quieto este rato en la zona, se lo saca. Se avisa un minuto antes.
+const IDLE_LIMIT_MS: f64 = 600000.0
+const IDLE_NOTICE_MS: f64 = 540000.0
+/// Volver enseguida (se cortó la conexión) no mueve a nadie.
+const BACK_SOON_MS: f64 = 60000.0
+
+const SENTRY_RANGE: f64 = 75.0
+const SENTRY_EVERY_MS: f64 = 260.0
+/// Lo que tardan en girar hacia alguien recién marcado.
+const SENTRY_WAKE_MS: f64 = 700.0
+const SENTRY_MUZZLE: f64 = 1.2
+/// Del eje a la boca: afuera de su propia caja.
+const SENTRY_BARREL: f64 = 0.95
+const SENTRY_SPREAD: f64 = 0.022
+const SENTRY_ITEM: u8 = amon.protocol.ItemId.SMG
+
+/// Números de lugar de las piezas fijas: lejos de los de las cajas (`place_site_pieces`).
+const FITTING_SPOTS: u32 = 0x0100_0000
+const FITTINGS_PER_SITE: u32 = 32
+/// Lugares para paquetes por sitio.
+const DROPS_PER_SITE: u32 = 2
+
+/// Pone lo fijo de cada lugar que falte y arma las listas. En una partida guardada las piezas ya están; si cambió dónde van,
+/// se mudan con lo que guardan. Va después de cargar las piezas.
+pub fn place_fittings(mut g: Core) {
+    let known: Map<u32, u32> = Map.new()
+    for p in g.pieces.rows { if p.extra.spot is .Some(spot) && spot >= FITTING_SPOTS { known.insert(spot, p.piece.id) } }
+    let homes = g.terrain.sites.placed.clone()
+    let list: Vec<amon.sites.Fitting> = []
+    let keepers: Vec<amon.sites.Keeper> = []
+    for site in 0..homes.len() {
+        list.clear()
+        homes[site].fittings(mut list)
+        let pit = Pit { site, engine: 0, hopper: 0, x: homes[site].x, z: homes[site].z }
+        for k in 0..list.len() {
+            let spot = FITTING_SPOTS + site.to_u32() * FITTINGS_PER_SITE + k.to_u32()
+            let id = fit(mut g, list[k], spot, known.get_cloned(spot))
+            if list[k].piece == amon.protocol.PieceKind.SENTRY { g.post.sentries.push(Sentry { id, x: list[k].at.x, y: list[k].at.y + SENTRY_MUZZLE, z: list[k].at.z }) }
+            if list[k].piece == amon.protocol.PieceKind.PIT_ENGINE { pit = Pit { engine: id, x: list[k].at.x, z: list[k].at.z, ..pit } }
+            if list[k].piece == amon.protocol.PieceKind.PIT_HOPPER { pit.hopper = id }
+        }
+        if pit.engine != 0 && pit.hopper != 0 { g.post.pits.push(pit) }
+        keepers.clear()
+        homes[site].keepers(mut keepers)
+        for k in keepers {
+            let id = g.new_id()
+            g.post.vendors.put(id, Vendor { id, kind: k.kind, x: k.at.x, y: k.at.y, z: k.at.z, home_yaw: k.at.yaw, yaw: k.at.yaw })
+            g.entity_grid.place(id, k.at.x, k.at.z)
+        }
+    }
+    mark_havens(mut g)
+    clear_posts(mut g)
+}
+
+/// Donde se dejan los paquetes. Va después de poner todo lo del mundo, y una sola vez: buscar lugar genera terreno.
+pub fn find_drops(mut g: Core) {
+    for site in amon.worldgen.sites_of(g.terrain.world) {
+        if site.kind > amon.worldgen.SiteKind.RADAR_BASE { continue }
+        for k in 0..DROPS_PER_SITE {
+            let n = FITTING_SPOTS * 2 + g.post.drops.len().to_u32() + k
+            if find_site_spot(mut g, site, amon.protocol.PieceKind.PARCEL, n) is .Some(at) { g.post.drops.push(at) }
+        }
+    }
+}
+
+/// Lo que alguien había construido donde ahora hay un puesto se saca; lo que guardaba queda en bolsas.
+priv fn clear_posts(mut g: Core) {
+    let old: Vec<u32> = []
+    for p in g.pieces.rows { if amon.game.piece_def(p.piece.piece).group != .World && no_build_at(g, p.piece.pos.x, p.piece.pos.z) { old.push(p.piece.id) } }
+    if old.is_empty() { return }
+    let bombs = g.remove_pieces(old)
+    if !bombs.is_empty() { let _ = g.remove_pieces(bombs) }
+}
+
+/// Una pieza fija en su lugar. Devuelve su número.
+priv fn fit(mut g: Core, f: amon.sites.Fitting, spot: u32, known: Option<u32>) -> u32 {
+    let at = spot_transform(f.at)
+    if known is .Some(id) && g.pieces.at(id) is .Some(i) && g.pieces.rows[i].piece.piece == f.piece {
+        let p = g.pieces.rows[i].piece.pos
+        if (p.x - at.x).hypot(p.z - at.z) > 0.01 || (p.y - at.y).abs() > 0.01 { move_piece(mut g, id, at) }
+        return id
+    }
+    let id = g.new_id()
+    let tier = amon.game.build_tier_of(f.piece)
+    let slots = amon.game.container_slots(f.piece)
+    // El fogón no se apaga nunca.
+    let state = if f.piece == amon.protocol.PieceKind.POST_FIRE { amon.protocol.PieceState.ON } else { 0 }
+    g.add_piece(SavedPiece {
+        piece: amon.protocol.BuildPiece { id, piece: f.piece, tier, pos: amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }, yaw: at.yaw, hp: amon.game.piece_max_hp(f.piece, tier).to_u16(), owner: 0, state }
+        placed_at: g.world_ms, items: if slots > 0 { .Some(amon.game.create_inventory(slots)) } else { .None }, extra: PieceExtra { spot: .Some(spot) }
+    })
+    g.dirty_pieces.change(id)
+    id
+}
+
+pub fn in_post(g: Core, x: f64, z: f64) -> bool { g.terrain.sites.post_at(x, z, 0.0).is_some() }
+
+/// Ni en la zona ni pegado a ella.
+pub fn no_build_at(g: Core, x: f64, z: f64) -> bool { g.terrain.sites.post_at(x, z, amon.sites.NO_BUILD_MARGIN).is_some() }
+
+pub fn is_marked(g: Core, player: u32) -> bool { if g.post.marks.get_cloned(player) is .Some(until) { until > g.world_ms } else { false } }
+
+/// Queda marcado: las defensas lo buscan y cualquiera le puede tirar. Aunque se haya ido: lo espera al volver.
+pub fn mark_player(mut g: Core, player: u32) {
+    if player == 0 { return }
+    if !is_marked(g, player) { for s in mut g.post.sentries { s.next_shot = std.f64.max(s.next_shot, g.time + SENTRY_WAKE_MS) } }
+    g.post.marks.insert(player, g.world_ms + MARK_MS)
+    g.tell_guest(player, GuestNotice.POST)
+}
+
+/// ¿Vale este golpe? En la zona, solo contra un marcado o contra quien lastimó hace poco al que pega; intentar otra cosa marca.
+/// Las defensas, solo contra marcados; los guardias, a nadie que esté adentro. `from` = de dónde salió el golpe: el que tiró ya puede no estar.
+pub fn may_hurt(mut g: Core, attacker: u32, victim: u32, from_x: f64, from_z: f64) -> bool {
+    if attacker == victim { return true }
+    if is_guard(attacker) && g.players.at(victim) is .Some(v) { return !in_post(g, g.players.rows[v].state.x, g.players.rows[v].state.z) }
+    if is_marked(g, victim) { return true }
+    if is_sentry(g, attacker) { return false }
+    let .Some(v) = g.players.at(victim) else { return true }
+    let him = g.players.rows[v].guest
+    if him.foe == attacker && attacker != 0 && g.time < him.foe_until { return true }
+    if !in_post(g, g.players.rows[v].state.x, g.players.rows[v].state.z) && !in_post(g, from_x, from_z) { return true }
+    mark_player(mut g, attacker)
+    false
+}
+
+/// Lastimó a alguien: por un rato, esa persona le puede contestar en cualquier lado.
+pub fn note_foe(mut g: Core, attacker: u32, victim: u32) {
+    if attacker == victim { return }
+    let .Some(i) = g.players.at(attacker) else { return }
+    g.players.rows[i].guest.foe = victim
+    g.players.rows[i].guest.foe_until = g.time + GRUDGE_MS
+}
+
+pub fn is_sentry(g: Core, id: u32) -> bool {
+    for s in g.post.sentries { if s.id == id { return true } }
+    false
+}
+
+/// Le pegaron a quien atiende: no le pasa nada, pero la segunda vez marca.
+pub fn insult(mut g: Core, player: u32) {
+    let .Some(i) = g.players.at(player) else { return }
+    let left = g.players.rows[i].guest.warned_until - g.time
+    if left > 0.0 {
+        if left < WARN_MS - SAME_BLOW_MS { mark_player(mut g, player) }
+        return
+    }
+    g.players.rows[i].guest.warned_until = g.time + WARN_MS
+    whisper(mut g, player, Texts.POST_WARNING)
+}
+
+/// Renglón del servidor en el chat de uno.
+pub fn whisper(mut g: Core, player: u32, text: str) { g.send(player, .ChatMsg { from: "", text: js_slice(text, amon.protocol.MAX_CHAT), kind: amon.protocol.ChatKind.SYSTEM }) }
+
+/// Las defensas le tiran al marcado más cercano que vean: son balas de verdad, se pueden esquivar o tapar.
+pub fn step_sentries(mut g: Core) {
+    if g.post.marks.is_empty() || g.post.sentries.is_empty() { return }
+    for k in 0..g.post.sentries.len() {
+        let s = g.post.sentries[k]
+        if g.time < s.next_shot { continue }
+        let .Some(target) = sentry_target(mut g, s) else { continue }
+        g.post.sentries[k].next_shot = g.time + SENTRY_EVERY_MS
+        sentry_fire(mut g, s, target)
+    }
+}
+
+priv fn sentry_target(mut g: Core, s: Sentry) -> Option<u64> {
+    let best: Option<u64> = .None
+    let nearest = SENTRY_RANGE
+    for i in 0..g.players.len() {
+        if g.players.rows[i].dead || g.players.rows[i].conn == 0 || !is_marked(g, g.players.ids[i]) { continue }
+        let p = g.players.rows[i].state
+        let away = (p.x - s.x).hypot(p.z - s.z)
+        if away >= nearest { continue }
+        let hit = amon.sim.RayHit {}
+        let line = amon.sim.ray_between(p.x, p.y + amon.sim.eye_height(p.crouching) - 0.25, p.z, s.x, s.y, s.z)
+        if amon.sim.raycast_world(mut g.terrain, line, mut hit, mut g.scratch) && hit.id != s.id { continue }
+        nearest = away
+        best = .Some(i)
+    }
+    best
+}
+
+priv fn sentry_fire(mut g: Core, s: Sentry, target: u64) {
+    let .Some(def) = amon.game.ranged_of(SENTRY_ITEM) else { return }
+    let p = g.players.rows[target].state
+    let flight = apart(amon.protocol.Vec3 { x: p.x, y: p.y, z: p.z }, amon.protocol.Vec3 { x: s.x, y: s.y, z: s.z }) / def.speed
+    let dx = p.x + p.vx * flight - s.x
+    let dy = p.y + amon.sim.player_height(p.crouching) * 0.6 - s.y
+    let dz = p.z + p.vz * flight - s.z
+    let long = std.f64.max((dx * dx + dy * dy + dz * dz).sqrt(), 0.1)
+    let aim: [f64; 3] = [dx / long, dy / long, dz / long]
+    for k in 0u64..3 { aim[k] += (g.random.next() * 2.0 - 1.0) * SENTRY_SPREAD }
+    let size = (aim[0] * aim[0] + aim[1] * aim[1] + aim[2] * aim[2]).sqrt()
+    let dir = amon.protocol.Vec3 { x: aim[0] / size, y: aim[1] / size, z: aim[2] / size }
+    let origin = amon.protocol.Vec3 { x: s.x + dir.x * SENTRY_BARREL, y: s.y + dir.y * SENTRY_BARREL, z: s.z + dir.z * SENTRY_BARREL }
+    g.broadcast_near(origin.x, origin.z, .ShotFx { shooter_id: s.id, item: SENTRY_ITEM, origin, dir })
+    g.add_projectile(Projectile {
+        id: g.new_projectile_id(), shooter: s.id, item: SENTRY_ITEM, origin,
+        flight: amon.sim.create_projectile(origin.x, origin.y, origin.z, dir.x * def.speed, dir.y * def.speed, dir.z * def.speed),
+    })
+}
+
+/// Una vez por segundo: quién entró o salió, a quién se perdona y quién se quedó a dormir.
+pub fn step_guests(mut g: Core) {
+    let over: Vec<u32> = []
+    g.post.marks.for_each { id, until => if until <= g.world_ms { over.push(id) } }
+    for id in over {
+        let _ = g.post.marks.remove(id)
+        g.tell_guest(id, GuestNotice.POST)
+    }
+    for i in 0..g.players.len() {
+        let id = g.players.ids[i]
+        let s = g.players.rows[i].state
+        let inside = in_post(g, s.x, s.z)
+        if inside != g.players.rows[i].guest.inside {
+            g.players.rows[i].guest.inside = inside
+            g.players.rows[i].guest.told_idle = false
+            g.players.rows[i].guest.active_at = g.time
+            g.players.rows[i].guest.stale |= GuestNotice.POST
+        }
+        // Una tecla trabada contra la pared no es estar jugando.
+        let rest = g.players.rows[i].guest
+        if (s.x - rest.rest_x).hypot(s.z - rest.rest_z) > 0.3 || g.players.rows[i].yaw != rest.rest_yaw {
+            g.players.rows[i].guest = Guest { active_at: g.time, told_idle: false, rest_x: s.x, rest_z: s.z, rest_yaw: g.players.rows[i].yaw, ..rest }
+        }
+        if !inside || g.players.rows[i].dead { continue }
+        let idle = g.time - g.players.rows[i].guest.active_at
+        if idle >= IDLE_LIMIT_MS {
+            leave_post(mut g, id)
+            whisper(mut g, id, Texts.POST_MOVED)
+        } else if idle >= IDLE_NOTICE_MS && !g.players.rows[i].guest.told_idle {
+            g.players.rows[i].guest.told_idle = true
+            whisper(mut g, id, Texts.POST_IDLE)
+        }
+    }
+}
+
+/// Lo deja parado afuera, en el camino. Los demás lo ven irse y aparecer.
+priv fn leave_post(mut g: Core, player: u32) {
+    let .Some(i) = g.players.at(player) else { return }
+    let s = g.players.rows[i].state
+    let .Some(site) = g.terrain.sites.post_at(s.x, s.z, 0.0) else { return }
+    let p = g.terrain.sites.placed[site]
+    let (x, z) = p.gate()
+    g.terrain.want_point(x, z)
+    while g.terrain.pending() > 0 { g.terrain.pump(1000.0) }
+    let y = g.terrain.ground_at(x, z) ?? s.y
+    g.hide(player)
+    g.close_container(player)
+    g.players.rows[i].state = amon.sim.PlayerState { x, y: y + 0.05, z, flying: s.flying }
+    g.players.rows[i].history.clear()
+    g.players.rows[i].guest.inside = false
+    g.players.rows[i].guest.shop = 0
+    g.players.rows[i].guest.active_at = g.time
+    g.players.rows[i].guest.stale |= GuestNotice.POST
+    g.entity_grid.place(player, x, z)
+    let _ = g.terrain.want(x, z)
+}
+
+/// Vuelve a entrar al juego. Si se había ido desde la zona hace rato, aparece afuera: ahí adentro no se guarda nadie. Devuelve si
+/// lo movió.
+pub fn wake_guest(mut g: Core, player: u32) -> bool {
+    let .Some(i) = g.players.at(player) else { return false }
+    let s = g.players.rows[i].state
+    // El guardado se lleva a los que se fueron: la hora va aparte.
+    let soon = if g.post.left_at.remove(player) is .Some(at) { g.time - at < BACK_SOON_MS } else { false }
+    let moved = !g.players.rows[i].dead && !soon && in_post(g, s.x, s.z)
+    if moved { leave_post(mut g, player) }
+    g.players.rows[i].guest.active_at = g.time
+    g.players.rows[i].guest.shop = 0
+    g.players.rows[i].guest.cooks_at = 0
+    if g.players.rows[i].guest.errand.job.is_some() { g.players.rows[i].guest.job_state = amon.protocol.JobState.ACTIVE }
+    g.players.rows[i].guest.stale |= GuestNotice.JOB | GuestNotice.POST | GuestNotice.PITS
+    moved
+}
+
+/// Se cortó: si estaba adentro, tiene un minuto para volver al mismo lugar.
+pub fn guest_left(mut g: Core, player: u32) {
+    let .Some(i) = g.players.at(player) else { return }
+    let s = g.players.rows[i].state
+    if !g.players.rows[i].dead && in_post(g, s.x, s.z) { g.post.left_at.insert(player, g.time) }
+}
+
+/// Lo que cambió para un jugador, a su conexión.
+pub fn send_guest(mut g: Core, conn: u32, i: u64) {
+    let stale = g.players.rows[i].guest.stale
+    if stale == 0 { return }
+    g.players.rows[i].guest.stale = 0
+    if (stale & GuestNotice.POST) != 0 {
+        let until = g.post.marks.get_cloned(g.players.ids[i]) ?? 0.0
+        let s = g.players.rows[i].state
+        g.out.send(conn, .Post { inside: in_post(g, s.x, s.z), marked_ms: std.f64.max(until - g.world_ms, 0.0).ceil().to_u32() })
+    }
+    if (stale & GuestNotice.PITS) != 0 { g.out.send(conn, .Pits { sites: running_pits(g) }) }
+    if (stale & GuestNotice.JOB) != 0 { g.out.send(conn, job_message(g, i)) }
+    if (stale & GuestNotice.SHOP) != 0 && shop_message(g, i) is .Some(m) { g.out.send(conn, m) }
+}

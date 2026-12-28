@@ -4,11 +4,11 @@ namespace amon.ui
 
 /// Lo que dice el botón.
 @derive(Copy, Eq)
-pub enum UseLabel { Open, OpenDoor, CloseDoor, TurnOn, TurnOff, Craft, AddLock, SwipeCard, InsertFuse, PullSwitch, ExitRoom, TakeLoose, Force }
+pub enum UseLabel { Open, OpenDoor, CloseDoor, TurnOn, TurnOff, Craft, AddLock, SwipeCard, InsertFuse, PullSwitch, ExitRoom, TakeLoose, Force, Activate, Cook }
 
 /// Lo que falta para que la E sirva: se dice antes de apretar. Igual se puede probar, y contesta el servidor.
 @derive(Copy, Eq)
-pub enum Missing { Power, Card, Fuse, Closed, Running }
+pub enum Missing { Power, Card, Fuse, Closed, Running, Raw }
 
 @derive(Copy, Eq)
 pub struct Target {
@@ -25,6 +25,8 @@ pub struct Target {
     pub missing: Option<Missing> = .None
     /// Con `tap: .Force`, cuánto hay que mantener la E; 0 en lo demás.
     pub force_ms: f64 = 0.0
+    /// Una caja de evento que todavía no abre: se muestra cuánto falta.
+    pub shut: bool = false
 }
 /// Cuánto hay que mantener la E para levantar.
 pub const PICK_UP_MS: f64 = 700.0
@@ -56,6 +58,9 @@ priv fn is_container(piece: u8) -> bool {
         amon.protocol.PieceKind.FURNACE => true
         amon.protocol.PieceKind.RECYCLER => true
         amon.protocol.PieceKind.SCRAP_CRATE | amon.protocol.PieceKind.MILITARY_CRATE | amon.protocol.PieceKind.ELITE_CRATE => true
+        amon.protocol.PieceKind.LOCKED_CRATE | amon.protocol.PieceKind.SUPPLY_DROP => true
+        amon.protocol.PieceKind.PIT_ENGINE => true
+        amon.protocol.PieceKind.PIT_HOPPER => true
         _ => false
     }
 }
@@ -70,6 +75,8 @@ priv fn is_lockable(piece: u8) -> bool {
     }
 }
 
+priv fn is_shut(piece: u8, state: u8) -> bool { amon.game.is_event_crate(piece) && state & amon.protocol.PieceState.LOCKED != 0 }
+
 priv fn label_of(piece: u8, state: u8, held: u8) -> Option<UseLabel> {
     if held == amon.protocol.ItemId.CODE_LOCK && is_lockable(piece) && state & amon.protocol.PieceState.HAS_LOCK == 0 { return .Some(.AddLock) }
     if piece == amon.protocol.PieceKind.DOOR {
@@ -79,6 +86,8 @@ priv fn label_of(piece: u8, state: u8, held: u8) -> Option<UseLabel> {
         return .Some(if state & amon.protocol.PieceState.ON != 0 { UseLabel.TurnOff } else { UseLabel.TurnOn })
     }
     if amon.game.is_sealed(piece, state) { return .Some(.Force) }
+    if piece == amon.protocol.PieceKind.POST_FIRE { return .Some(.Cook) }
+    if is_shut(piece, state) { return if piece == amon.protocol.PieceKind.LOCKED_CRATE && state & amon.protocol.PieceState.ON == 0 { .Some(.Activate) } else { .None } }
     if is_container(piece) { return .Some(.Open) }
     if amon.game.workbench_level_of(piece) > 0 { .Some(.Craft) } else { .None }
 }
@@ -124,6 +133,14 @@ pub fn target_of(piece: amon.protocol.BuildPiece, held: u8, inventory: Vec<amon.
     let lock_menu = is_lockable(piece.piece) && piece.state & amon.protocol.PieceState.HAS_LOCK != 0
     let pick_up = !lock_menu && amon.game.piece_def(piece.piece).group == amon.game.PieceGroup.Placeable
         && amon.game.explosive_def(piece.piece).is_none()
-    if tap.is_none() && !pick_up && !lock_menu { return .None }
-    .Some(Target { id: piece.id, piece: piece.piece, tap, pick_up, lock_menu, force_ms: if tap == .Some(.Force) { amon.game.force_ms(piece.piece) } else { 0.0 } })
+    // El paquete de un encargo se levanta igual; si es de otro, el servidor dice que no.
+    if piece.piece == amon.protocol.PieceKind.PARCEL { pick_up = true }
+    let shut = is_shut(piece.piece, piece.state)
+    if tap.is_none() && !pick_up && !lock_menu && !shut { return .None }
+    // El fogón del puesto asa lo que se lleva encima.
+    let nothing_raw = tap == .Some(.Cook) && !inventory.any({ slot => slot.count > 0 && amon.game.cooked(slot.item) != amon.protocol.ItemId.NONE })
+    .Some(Target {
+        id: piece.id, piece: piece.piece, tap, pick_up, lock_menu, shut, missing: if nothing_raw { .Some(.Raw) } else { .None }
+        force_ms: if tap == .Some(.Force) { amon.game.force_ms(piece.piece) } else { 0.0 }
+    })
 }

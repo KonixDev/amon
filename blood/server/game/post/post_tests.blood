@@ -1,0 +1,739 @@
+/// El puesto, los encargos y la cantera, con el servidor entero en memoria. El puesto se pone a mano en el llano de las pruebas.
+namespace amon.server
+
+/// Un puesto con el frente hacia -z, en el llano: ahí el ángulo del edificio es 0 y las tablas se leen derecho.
+priv fn pt_new_with(config: Config) -> Gt {
+    let h = gt_with(config, Saved {})
+    pt_post(mut h)
+    h
+}
+priv fn pt_post(mut h: Gt) {
+    h.game.core.terrain.sites.add(amon.worldgen.Site { kind: amon.worldgen.SiteKind.TRADING_POST, x: h.flat.x, y: h.flat.y, z: h.flat.z, radius: 40.0 }, amon.sites.HEADINGS * 3 / 4)
+    h.game.core.post.vendors = Table.new()
+    h.game.core.post.sentries.clear()
+    h.game.core.post.pits.clear()
+    place_fittings(mut h.game.core)
+    gt_deliver_core(mut h)
+}
+priv fn pt_new() -> Gt { pt_new_with(gt_config()) }
+
+priv fn pt_vendor(h: Gt, kind: u8) -> Vendor {
+    for v in h.game.core.post.vendors.rows { if v.kind == kind && within(v.x, v.z, h.flat.x, h.flat.z, 40.0) { return v } }
+    assert false
+    h.game.core.post.vendors.rows[0]
+}
+/// El llano no es una mesa: sobre las losas del puesto, que están a su altura.
+priv fn pt_on_floor(mut h: Gt, c: u32) {
+    let i = gt_row(h, c)
+    h.game.core.players.rows[i].state.y = h.flat.y + 0.07
+}
+/// Parado a dos metros del mostrador, mirándolo.
+priv fn pt_stand(mut h: Gt, c: u32, kind: u8) {
+    let v = pt_vendor(h, kind)
+    gt_place(mut h, c, v.x - v.home_yaw.sin() * 2.0, v.z - v.home_yaw.cos() * 2.0)
+    pt_on_floor(mut h, c)
+    gt_run(mut h, 100.0)
+    gt_clear(mut h, c)
+}
+priv fn pt_purse(mut h: Gt, c: u32, item: u8, count: u32) {
+    gt_empty(mut h, c)
+    let i = gt_row(h, c)
+    assert amon.game.add_item(mut h.game.core.players.rows[i].inventory, item, count, 0) == count
+}
+/// Manda algo y devuelve el código con que contestó.
+priv fn pt_ask(mut h: Gt, c: u32, m: amon.protocol.ClientMessage) -> u8 {
+    gt_clear(mut h, c)
+    gt_say(mut h, c, m)
+    gt_ticks(mut h, 2)
+    let codes = gt_codes(h, c)
+    assert codes.len() == 1
+    codes[0]
+}
+priv fn pt_offer(item: u8) -> u8 {
+    for i in 0..amon.game.OFFERS.len() { if amon.game.OFFERS[i].give.item == item { return i.to_u8() } }
+    assert false
+    0
+}
+priv fn pt_job_of(h: Gt, kind: u8) -> u8 {
+    for d in amon.game.board_jobs(h.game.core.terrain.world.params.seed, amon.game.board_of(h.game.core.world_ms)) { if amon.game.JOBS[d].kind == kind { return d } }
+    assert false
+    0
+}
+priv fn pt_guest(h: Gt, c: u32) -> Guest { h.game.core.players.rows[gt_row(h, c)].guest }
+priv const OK: u8 = amon.protocol.ActionCode.OK
+priv const SCRAP: u8 = amon.protocol.ItemId.SCRAP
+
+test "puesto: hablar, comprar y lo que se rechaza" {
+    let h = pt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let v = pt_vendor(h, amon.game.VendorKind.SUPPLIES)
+    let bandage = pt_offer(amon.protocol.ItemId.BANDAGE)
+    pt_purse(mut h, a, SCRAP, 25)
+    // De lejos no: ni hablar ni comprar, aunque sepa el número.
+    assert pt_ask(mut h, a, .Talk { vendor: v.id }) == amon.protocol.ActionCode.TOO_FAR
+    assert pt_ask(mut h, a, .Trade { vendor: v.id, offer: bandage, count: 1 }) == amon.protocol.ActionCode.TOO_FAR
+    assert gt_has(h, a, SCRAP) == 25
+    pt_stand(mut h, a, amon.game.VendorKind.SUPPLIES)
+    pt_purse(mut h, a, SCRAP, 25)
+    assert pt_ask(mut h, a, .Talk { vendor: v.id }) == OK
+    assert gt_count(h, a, { m => m is .Shop { kind: 0, offers, .. } && offers.len() == 8 }) == 1
+    assert pt_ask(mut h, a, .Trade { vendor: v.id, offer: bandage, count: 2 }) == OK
+    assert gt_has(h, a, amon.protocol.ItemId.BANDAGE) == 6 && gt_has(h, a, SCRAP) == 5
+    assert gt_count(h, a, { m => m is .Shop { offers, .. } && offers[0].left == amon.game.OFFERS[0].stock - 2 }) == 1
+    // Sin plata, lo de otro mostrador, un número que no existe y cantidades absurdas.
+    assert pt_ask(mut h, a, .Trade { vendor: v.id, offer: bandage, count: 1 }) == amon.protocol.ActionCode.NO_RESOURCES
+    pt_purse(mut h, a, SCRAP, 1000)
+    assert pt_ask(mut h, a, .Trade { vendor: v.id, offer: pt_offer(amon.protocol.ItemId.PISTOL_9MM), count: 1 }) == amon.protocol.ActionCode.INVALID
+    assert pt_ask(mut h, a, .Trade { vendor: v.id, offer: 255, count: 1 }) == amon.protocol.ActionCode.INVALID
+    assert pt_ask(mut h, a, .Trade { vendor: v.id, offer: bandage, count: 0 }) == amon.protocol.ActionCode.INVALID
+    assert pt_ask(mut h, a, .Trade { vendor: v.id, offer: bandage, count: 255 }) == amon.protocol.ActionCode.INVALID
+    assert pt_ask(mut h, a, .Trade { vendor: 0xffffffff, offer: bandage, count: 1 }) == amon.protocol.ActionCode.INVALID
+    assert gt_has(h, a, SCRAP) == 1000
+}
+
+test "puesto: la misma compra repetida se cobra cada vez y nunca de más" {
+    let h = pt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    pt_stand(mut h, a, amon.game.VendorKind.ARMS)
+    pt_purse(mut h, a, SCRAP, 700)
+    let v = pt_vendor(h, amon.game.VendorKind.ARMS)
+    let pistol = pt_offer(amon.protocol.ItemId.PISTOL_9MM)
+    // Cinco pedidos en el mismo paso: hay dos pistolas.
+    for _ in 0u32..5 { gt_say(mut h, a, .Trade { vendor: v.id, offer: pistol, count: 1 }) }
+    gt_ticks(mut h, 2)
+    let out = amon.protocol.ActionCode.SOLD_OUT
+    assert gt_codes(h, a) == [OK, OK, out, out, out]
+    assert gt_has(h, a, SCRAP) == 260 && gt_has(h, a, amon.protocol.ItemId.PISTOL_9MM) == 2
+}
+
+test "puesto: a los demás se los ve atendiendo y siguen con la mirada" {
+    let h = pt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    gt_run(mut h, 200.0)
+    let v = pt_vendor(h, amon.game.VendorKind.JOBS)
+    assert gt_seen(h, a).contains(v.id)
+    gt_place(mut h, a, v.x + 2.0, v.z + 2.0)
+    gt_run(mut h, 2000.0)
+    let now = pt_vendor(h, amon.game.VendorKind.JOBS)
+    assert (now.yaw - std.f64.atan2(-2.0, -2.0)).abs() < 0.05
+}
+
+test "zona: el que tira no lastima a nadie, queda marcado y las defensas lo matan" {
+    let h = pt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 4.0)
+    let b = gt_join(mut h, "Beto", 2, 0.0, -4.0)
+    gt_run(mut h, 1100.0)
+    gt_select(mut h, a, 4)
+    gt_clear(mut h, a)
+    gt_clear(mut h, b)
+    gt_input(mut h, a, amon.protocol.Button.AIM, 0.0, 0.0)
+    gt_shoot(mut h, a, b, 1.1)
+    gt_run(mut h, 300.0)
+    assert gt_hp(h, b) == 100 && is_marked(h.game.core, gt_id(h, a)) && !is_marked(h.game.core, gt_id(h, b))
+    assert gt_count(h, a, { m => m is .Post { inside: true, marked_ms } && marked_ms > 290000 }) == 1
+    gt_run(mut h, 6000.0)
+    assert gt_count(h, a, { m => m is .Death { killer_name, item: 24, .. } && killer_name == Texts.SENTRY }) == 1
+    assert gt_hp(h, b) == 100
+    // Al morir se salda.
+    assert !is_marked(h.game.core, gt_id(h, a))
+}
+
+test "zona: al marcado lo puede matar cualquiera sin quedar marcado, y nadie le vende" {
+    let h = pt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 4.0)
+    let b = gt_join(mut h, "Beto", 2, 0.0, -4.0)
+    gt_select(mut h, a, 4)
+    h.game.core.post.sentries.clear()
+    mark_player(mut h.game.core, gt_id(h, b))
+    gt_input(mut h, a, amon.protocol.Button.AIM, 0.0, 0.0)
+    gt_shoot(mut h, a, b, 1.1)
+    gt_run(mut h, 300.0)
+    assert gt_hp(h, b) == 65 && !is_marked(h.game.core, gt_id(h, a))
+    pt_stand(mut h, b, amon.game.VendorKind.SUPPLIES)
+    let v = pt_vendor(h, amon.game.VendorKind.SUPPLIES)
+    assert pt_ask(mut h, b, .Talk { vendor: v.id }) == amon.protocol.ActionCode.MARKED
+    // A los cinco minutos se olvida.
+    h.game.core.world_ms += MARK_MS
+    gt_run(mut h, 1100.0)
+    assert pt_ask(mut h, b, .Talk { vendor: v.id }) == OK
+}
+
+test "zona: tirar de afuera hacia adentro tampoco vale" {
+    let h = pt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 0.0, 0.0)
+    let (gx, gz) = h.game.core.terrain.sites.placed[h.game.core.terrain.sites.placed.len() - 1].gate()
+    gt_place(mut h, a, gx, gz)
+    assert !in_post(h.game.core, gx, gz)
+    let attacker = gt_id(h, a)
+    let victim = gt_id(h, b)
+    assert !may_hurt(mut h.game.core, attacker, victim, gx, gz) && is_marked(h.game.core, attacker)
+    // Los dos afuera: como siempre.
+    gt_place(mut h, b, gx, gz - 5.0)
+    let _ = h.game.core.post.marks.remove(attacker)
+    assert may_hurt(mut h.game.core, attacker, victim, gx, gz) && !is_marked(h.game.core, attacker)
+    // Tirar desde adentro e irse antes de que llegue el tiro no salva: lo espera marcado.
+    h.game.handle(.Closed(a), h.now, mut h.out)
+    assert !may_hurt(mut h.game.core, attacker, victim, h.flat.x, h.flat.z) && is_marked(h.game.core, attacker)
+}
+
+test "zona: a quien atiende no le pasa nada; la primera vez avisa y la segunda marca" {
+    let h = pt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    pt_stand(mut h, a, amon.game.VendorKind.DEPOT)
+    gt_select(mut h, a, 0)
+    let v = pt_vendor(h, amon.game.VendorKind.DEPOT)
+    gt_place(mut h, a, v.x, v.z - 1.4)
+    pt_on_floor(mut h, a)
+    gt_run(mut h, 100.0)
+    gt_clear(mut h, a)
+    gt_swing(mut h, a, std.f64.PI, 0.0)
+    gt_run(mut h, 1500.0)
+    assert gt_count(h, a, { m => m is .ChatMsg { text, .. } && text == Texts.POST_WARNING }) == 1
+    assert !is_marked(h.game.core, gt_id(h, a))
+    gt_swing(mut h, a, std.f64.PI, 0.0)
+    gt_run(mut h, 200.0)
+    assert is_marked(h.game.core, gt_id(h, a))
+}
+
+test "zona: no se construye ni se pone una bolsa de dormir" {
+    let h = pt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 8.0)
+    gt_set_slot(mut h, a, 0, amon.protocol.ItemId.SLEEPING_BAG, 1, 0)
+    gt_select(mut h, a, 1)
+    gt_select(mut h, a, 0)
+    let s = gt_state(h, a)
+    let y = h.game.core.terrain.ground_at(s.x, s.z - 2.0) ?? s.y
+    let m = amon.protocol.ClientMessage.Build { piece: amon.protocol.PieceKind.SLEEPING_BAG, target_id: 0, socket: amon.protocol.FREE_SOCKET, pos: amon.protocol.Vec3 { x: s.x, y, z: s.z - 2.0 }, yaw: 0.0 }
+    assert pt_ask(mut h, a, m) == amon.protocol.ActionCode.SAFE_ZONE
+    assert gt_has(h, a, amon.protocol.ItemId.SLEEPING_BAG) == 1
+}
+
+test "zona: el que se va adentro vuelve afuera; si se le cortó, no" {
+    let h = pt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    gt_run(mut h, 1100.0)
+    assert pt_guest(h, a).inside
+    let at = gt_state(h, a)
+    h.game.handle(.Closed(a), h.now, mut h.out)
+    // Justo se guardó la partida: igual cuenta como que recién se cortó.
+    let _ = h.game.changes()
+    h.game.saved(true, mut h.out)
+    gt_run(mut h, 3000.0)
+    let again = gt_hello(mut h, "Ana", 1)
+    assert (gt_state(h, again).x - at.x).hypot(gt_state(h, again).z - at.z) < 1.0
+    gt_run(mut h, 1100.0)
+    h.game.handle(.Closed(again), h.now, mut h.out)
+    gt_run(mut h, 61000.0)
+    let late = gt_hello(mut h, "Ana", 1)
+    let s = gt_state(h, late)
+    assert !in_post(h.game.core, s.x, s.z)
+    gt_ticks(mut h, 2)
+    assert gt_count(h, late, { m => m is .ChatMsg { text, .. } && text == Texts.POST_MOVED }) == 1
+}
+
+test "zona: quieto diez minutos, afuera; moverse alcanza para quedarse" {
+    let h = pt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 3.0, 0.0)
+    gt_run(mut h, 1100.0)
+    let i = gt_row(h, a)
+    h.game.core.players.rows[i].guest.active_at = h.game.core.time - 545000.0
+    gt_run(mut h, 1100.0)
+    assert gt_count(h, a, { m => m is .ChatMsg { text, .. } && text == Texts.POST_IDLE }) == 1
+    h.game.core.players.rows[i].guest.active_at = h.game.core.time - 599500.0
+    let k = gt_row(h, b)
+    h.game.core.players.rows[k].guest.active_at = h.game.core.time - 598000.0
+    for _ in 0u32..40 { gt_input(mut h, b, amon.protocol.Button.FORWARD, 0.0, 0.0); gt_ticks(mut h, 1) }
+    gt_run(mut h, 1000.0)
+    let s = gt_state(h, a)
+    let still = gt_state(h, b)
+    assert !in_post(h.game.core, s.x, s.z) && in_post(h.game.core, still.x, still.z)
+}
+
+test "encargo de traer: tomar, cobrar una sola vez y no poder repetirlo" {
+    let h = pt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let v = pt_vendor(h, amon.game.VendorKind.JOBS)
+    let def = pt_job_of(h, amon.game.JobKind.BRING)
+    let rule = amon.game.JOBS[def]
+    assert pt_ask(mut h, a, .TakeJob { vendor: v.id, job: def }) == amon.protocol.ActionCode.TOO_FAR
+    pt_stand(mut h, a, amon.game.VendorKind.JOBS)
+    // Uno que hoy no está en el tablero, y uno que no existe.
+    let other = if def == 0 { 1u8 } else { 0u8 }
+    assert pt_ask(mut h, a, .TakeJob { vendor: v.id, job: other }) == amon.protocol.ActionCode.INVALID
+    assert pt_ask(mut h, a, .TakeJob { vendor: v.id, job: 200 }) == amon.protocol.ActionCode.INVALID
+    assert pt_ask(mut h, a, .TakeJob { vendor: v.id, job: def }) == OK
+    assert gt_count(h, a, { m => m is .Job { state: 1, def: d, .. } && d == def }) == 1
+    // Dos a la vez, no.
+    assert pt_ask(mut h, a, .TakeJob { vendor: v.id, job: pt_job_of(h, amon.game.JobKind.RECOVER) }) == amon.protocol.ActionCode.INVALID
+    pt_purse(mut h, a, rule.item, rule.count - 1)
+    assert pt_ask(mut h, a, .FinishJob { vendor: v.id }) == amon.protocol.ActionCode.NO_RESOURCES
+    pt_purse(mut h, a, rule.item, rule.count)
+    gt_clear(mut h, a)
+    // Tres veces en el mismo paso: se paga una.
+    for _ in 0u32..3 { gt_say(mut h, a, .FinishJob { vendor: v.id }) }
+    gt_ticks(mut h, 2)
+    let no = amon.protocol.ActionCode.INVALID
+    assert gt_codes(h, a) == [OK, no, no]
+    assert gt_has(h, a, SCRAP) == rule.scrap && gt_has(h, a, rule.item) == 0 && gt_has(h, a, rule.bonus.item) == rule.bonus.count
+    assert gt_count(h, a, { m => m is .Job { state: 2, .. } }) == 1
+    gt_run(mut h, 3000.0)
+    assert pt_ask(mut h, a, .TakeJob { vendor: v.id, job: def }) == no
+}
+
+test "encargo de recuperar: el paquete es de uno solo, viaja en el inventario y se entrega" {
+    let h = pt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 0.0, 0.0)
+    pt_stand(mut h, a, amon.game.VendorKind.JOBS)
+    let v = pt_vendor(h, amon.game.VendorKind.JOBS)
+    let def = pt_job_of(h, amon.game.JobKind.RECOVER)
+    h.game.core.random.fixed = []
+    assert pt_ask(mut h, a, .TakeJob { vendor: v.id, job: def }) == OK
+    let job = pt_guest(h, a).errand.job ?? { assert false; amon.game.ActiveJob { def: 0, until: 0.0, serial: 0 } }
+    assert job.placed && job.parcel != 0
+    let k = h.game.core.pieces.at(job.parcel) ?? { assert false; 0 }
+    let pos = h.game.core.pieces.rows[k].piece.pos
+    for c in [b, a] {
+        gt_place(mut h, c, pos.x + 1.0, pos.z)
+        gt_empty(mut h, c)
+        gt_run(mut h, 100.0)
+        let want = if c == a { OK } else { amon.protocol.ActionCode.NOT_AUTHORIZED }
+        assert pt_ask(mut h, c, .Use { piece_id: job.parcel, action: amon.protocol.UseAction.PICK_UP, code: "" }) == want
+    }
+    assert h.game.core.pieces.at(job.parcel).is_none() && h.game.core.post.parcels.is_empty()
+    assert gt_has(h, a, amon.protocol.ItemId.PARCEL) == 1 && gt_has(h, b, amon.protocol.ItemId.PARCEL) == 0
+    pt_stand(mut h, a, amon.game.VendorKind.JOBS)
+    assert pt_ask(mut h, a, .FinishJob { vendor: v.id }) == OK
+    assert gt_has(h, a, amon.protocol.ItemId.PARCEL) == 0 && gt_has(h, a, SCRAP) == amon.game.JOBS[def].scrap
+}
+
+test "encargo: dejarlo o que venza se lleva el paquete" {
+    let h = pt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    pt_stand(mut h, a, amon.game.VendorKind.JOBS)
+    let v = pt_vendor(h, amon.game.VendorKind.JOBS)
+    let def = pt_job_of(h, amon.game.JobKind.RECOVER)
+    h.game.core.random.fixed = []
+    assert pt_ask(mut h, a, .DropJob) == amon.protocol.ActionCode.INVALID
+    assert pt_ask(mut h, a, .TakeJob { vendor: v.id, job: def }) == OK && h.game.core.post.parcels.len() == 1
+    assert pt_ask(mut h, a, .DropJob) == OK && h.game.core.post.parcels.is_empty()
+    gt_run(mut h, 3000.0)
+    // No se puede sortear hasta que toque cerca.
+    assert pt_ask(mut h, a, .TakeJob { vendor: v.id, job: def }) == amon.protocol.ActionCode.TOO_FAST
+    gt_run(mut h, 60000.0)
+    assert pt_ask(mut h, a, .TakeJob { vendor: v.id, job: def }) == OK
+    let parcel = h.game.core.post.parcels[0]
+    gt_clear(mut h, a)
+    h.game.core.world_ms += 3600000.0
+    gt_run(mut h, 1100.0)
+    assert gt_count(h, a, { m => m is .Job { state: 3, .. } }) == 1
+    assert h.game.core.pieces.at(parcel).is_none() && pt_guest(h, a).errand.job.is_none()
+}
+
+test "zona: el que lastima afuera no se puede refugiar adentro de quien lastimó" {
+    let h = pt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 4.0)
+    let b = gt_join(mut h, "Beto", 2, 0.0, -4.0)
+    let c = gt_join(mut h, "Caro", 3, 6.0, 0.0)
+    gt_select(mut h, a, 4)
+    note_foe(mut h.game.core, gt_id(h, b), gt_id(h, a))
+    gt_input(mut h, a, amon.protocol.Button.AIM, 0.0, 0.0)
+    gt_shoot(mut h, a, b, 1.1)
+    gt_run(mut h, 300.0)
+    assert gt_hp(h, b) == 65 && !is_marked(h.game.core, gt_id(h, a))
+    // Para los demás sigue siendo zona sin pelea.
+    let third = gt_id(h, c)
+    let him = gt_id(h, b)
+    assert !may_hurt(mut h.game.core, third, him, h.flat.x, h.flat.z) && is_marked(h.game.core, third)
+    // Y el permiso vence.
+    gt_run(mut h, 46000.0)
+    let first = gt_id(h, a)
+    assert !may_hurt(mut h.game.core, first, him, h.flat.x, h.flat.z)
+}
+
+test "zona: una bomba no mata adentro aunque su dueño se haya ido" {
+    let h = pt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 0.0, 1.5)
+    let owner = gt_id(h, a)
+    pt_on_floor(mut h, b)
+    let s = gt_state(h, b)
+    h.game.handle(.Closed(a), h.now, mut h.out)
+    let id = h.game.core.new_id()
+    let bomb = amon.protocol.BuildPiece { id, piece: amon.protocol.PieceKind.EXPLOSIVE_CHARGE, tier: amon.protocol.Tier.WOOD, pos: amon.protocol.Vec3 { x: s.x, y: s.y + 0.2, z: s.z - 1.0 }, yaw: 0.0, hp: 100, owner }
+    h.game.core.place_piece(bomb, PieceExtra { detonate_at: .Some(h.game.core.world_ms) })
+    gt_run(mut h, 200.0)
+    assert h.game.core.pieces.at(id).is_none()
+    assert gt_hp(h, b) == 100 && is_marked(h.game.core, owner)
+}
+
+test "zona: los perdigones de un tiro a quien atiende son un solo golpe" {
+    let h = pt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let id = gt_id(h, a)
+    for _ in 0u32..8 { insult(mut h.game.core, id) }
+    assert !is_marked(h.game.core, id)
+    gt_run(mut h, 1000.0)
+    insult(mut h.game.core, id)
+    assert is_marked(h.game.core, id)
+}
+
+test "zona: nadie puede tapiar el lugar donde se deja a los que se saca" {
+    let h = pt_new()
+    let p = h.game.core.terrain.sites.placed[h.game.core.terrain.sites.placed.len() - 1]
+    let (x, z) = p.gate()
+    for k in 0u32..8 {
+        let a = k.to_f64() * std.f64.TAU / 8.0
+        assert no_build_at(h.game.core, x + a.cos() * 6.0, z + a.sin() * 6.0)
+    }
+    assert !in_post(h.game.core, x, z)
+}
+
+test "zona: lo construido antes de que hubiera puesto se saca y deja lo que guardaba" {
+    let h = gt_new()
+    let box = gt_piece(mut h, amon.protocol.PieceKind.SMALL_BOX, h.flat.x + 9.0, h.flat.y, h.flat.z + 3.0, 100)
+    let far = gt_piece(mut h, amon.protocol.PieceKind.SMALL_BOX, h.flat.x + 120.0, h.flat.y, h.flat.z, 100)
+    let i = h.game.core.pieces.at(box) ?? { assert false; 0 }
+    let items = amon.game.create_inventory(12)
+    items[0] = amon.protocol.InventorySlot { item: SCRAP, count: 77 }
+    h.game.core.pieces.rows[i].items = .Some(move items)
+    pt_post(mut h)
+    assert h.game.core.pieces.at(box).is_none() && h.game.core.pieces.at(far).is_some()
+    assert h.game.core.bags.len() == 1 && amon.game.count_item(h.game.core.bags.rows[0].bag.inventory, SCRAP) == 77
+}
+
+/// El motor y la tolva de la primera cantera, y su lugar.
+priv fn pt_pit(h: Gt) -> Pit {
+    assert !h.game.core.post.pits.is_empty()
+    h.game.core.post.pits[0]
+}
+
+test "cantera: con combustible trabaja, avisa a todos, llena la tolva y se para sola" {
+    let h = pt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 0.0, 0.0)
+    let pit = pt_pit(h)
+    let e = h.game.core.pieces.rows[h.game.core.pieces.at(pit.engine) ?? 0].piece
+    // Adelante del motor.
+    gt_place(mut h, a, e.pos.x - e.yaw.sin() * 1.6, e.pos.z - e.yaw.cos() * 1.6)
+    pt_purse(mut h, a, amon.protocol.ItemId.FUEL_CAN, 1)
+    gt_run(mut h, 200.0)
+    let use_it = amon.protocol.ClientMessage.Use { piece_id: pit.engine, action: amon.protocol.UseAction.TOGGLE, code: "" }
+    assert pt_ask(mut h, a, use_it) == amon.protocol.ActionCode.NO_RESOURCES
+    assert pt_ask(mut h, a, .Use { piece_id: pit.engine, action: amon.protocol.UseAction.OPEN, code: "" }) == OK
+    assert pt_ask(mut h, a, .Transfer { from_side: 0, from: 0, to_side: 1, to: amon.protocol.ANY_SLOT, count: 1 }) == OK
+    // Con el encargo de cuidarla.
+    let i = gt_row(h, a)
+    h.game.core.players.rows[i].guest.errand.job = .Some(amon.game.ActiveJob { def: 7, until: 1.0e12, serial: 1 })
+    gt_clear(mut h, b)
+    assert pt_ask(mut h, a, use_it) == OK
+    assert gt_count(h, b, { m => m is .Pits { sites } && sites == [pit.site.to_u8()] }) == 1
+    gt_run(mut h, 61000.0)
+    assert ct_in(h.game.core, pit.hopper, amon.protocol.ItemId.STONE) == 300 && ct_in(h.game.core, pit.hopper, amon.protocol.ItemId.METAL_ORE) == 200
+    let done = pt_guest(h, a).errand.job ?? { assert false; amon.game.ActiveJob { def: 0, until: 0.0, serial: 0 } }
+    assert done.progress >= 59 && done.progress <= 62
+    gt_clear(mut h, b)
+    gt_run(mut h, 121000.0)
+    assert ct_in(h.game.core, pit.hopper, amon.protocol.ItemId.STONE) == 900 && ct_in(h.game.core, pit.engine, amon.protocol.ItemId.FUEL_CAN) == 0
+    assert gt_count(h, b, { m => m is .Pits { sites } && sites.is_empty() }) == 1
+}
+
+test "cantera, encargo y stock sobreviven a apagar y prender" {
+    let h = pt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let pit = pt_pit(h)
+    let e = h.game.core.pieces.at(pit.engine) ?? 0
+    h.game.core.pieces.rows[e].items = .Some([amon.protocol.InventorySlot { item: amon.protocol.ItemId.FUEL_CAN, count: 2 }])
+    set_piece_on(mut h.game.core, pit.engine, true)
+    let i = gt_row(h, a)
+    let job = amon.game.ActiveJob { def: 7, progress: 40, until: 5.0e6, serial: 77, x: 10.5, z: -20.25, placed: true }
+    h.game.core.players.rows[i].guest.errand = Errand { job: .Some(job), log: amon.game.JobLog { board: 2, done: 5 } }
+    h.game.core.post.spent[3] = 123456.0
+    gt_run(mut h, 30000.0)
+    let stone = ct_in(h.game.core, pit.hopper, amon.protocol.ItemId.STONE)
+    assert stone == 150
+    let c = h.game.changes()
+    assert c.players.len() == 1 && unpack_errand(pack_errand(c.players[0].errand)) == c.players[0].errand && c.players[0].errand.log.done == 5
+    // Solo lo que se mandó a guardar: en una partida nueva es todo.
+    let k = gt_with(gt_config(), Saved { world: .Some(c.world), players: c.players.clone(), pieces: c.pieces.clone(), trade: c.trade.clone() })
+    assert k.game.core.post.spent[3] == 123456.0
+    let same = pt_pit(k)
+    assert same.engine == pit.engine && same.hopper == pit.hopper && running_pits(k.game.core).len() == 1
+    gt_run(mut k, 7000.0)
+    assert ct_in(k.game.core, pit.hopper, amon.protocol.ItemId.STONE) == stone + 30
+    let back = gt_hello(mut k, "Ana", 1)
+    assert pt_guest(k, back).errand.log.done == 5
+    assert (pt_guest(k, back).errand.job ?? { assert false; job }).serial == 77
+}
+
+test "un encargo guardado que no se entiende se pierde sin romper nada" {
+    for text in ["", "[]", "{", "[1]", "[1,2,3]", "[1,2,250,0,0,0,0,0,0,0]", "[null,2]", "[\"a\",1]"] {
+        let e = unpack_errand(text)
+        assert e.job.is_none()
+    }
+    assert unpack_errand("[4,9]").log == amon.game.JobLog { board: 4, done: 9 }
+    assert pack_errand(Errand {}) == "[0,0]"
+}
+
+test "lo fijo de cada cantera no pisa el edificio, las cajas ni el reciclador, en varias semillas" {
+    let own: Vec<amon.sim.Collider> = []
+    let around: Vec<amon.sim.Collider> = []
+    for seed in [7u32, 42, 1234, 94113867] {
+        let world = amon.worldgen.create_world(amon.worldgen.WorldParams { seed, size: 2048 })
+        let g = Core.new(move world, Rules { max_players: 4, pvp: true, gather_rate: 1.0, test_kit: true, upkeep: true }, 1)
+        place_fittings(mut g)
+        place_site_pieces(mut g)
+        find_drops(mut g)
+        assert !g.post.pits.is_empty() && g.post.drops.len() >= 8
+        for pit in g.post.pits {
+            for id in [pit.engine, pit.hopper] {
+                own.clear()
+                around.clear()
+                let p = g.pieces.rows[g.pieces.at(id) ?? 0].piece
+                amon.game.piece_colliders(placed_of(p), mut own)
+                g.terrain.sites.solids_of(pit.site, mut around)
+                for q in g.pieces.rows { if q.piece.id != id && within(q.piece.pos.x, q.piece.pos.z, p.pos.x, p.pos.z, 12.0) { amon.game.piece_colliders(placed_of(q.piece), mut around) } }
+                assert !own.is_empty()
+                for a in own { for c in around { assert !amon.game.shapes_overlap(a, c, 0.02) } }
+            }
+        }
+    }
+}
+
+test "en las cajas de la estación de servicio a veces hay combustible, y en las demás no" {
+    let h = gt_new()
+    let found: u32 = 0
+    for p in h.game.core.terrain.sites.placed.clone() {
+        h.game.core.random = amon.game.Random { state: 99 }
+        for _ in 0u32..60 {
+            let crate = amon.game.create_inventory(6)
+            add_fuel(mut h.game.core, p.x + 3.0, p.z, mut crate)
+            let cans = amon.game.count_item(crate, amon.protocol.ItemId.FUEL_CAN)
+            assert cans == 0 || p.kind == amon.worldgen.SiteKind.FUEL_STOP
+            found += cans
+        }
+    }
+    assert found > 8 && found < 45
+}
+
+/// Le da un encargo de esa clase y con esa presa, sin pasar por el tablero.
+priv fn pt_give_job(mut h: Gt, c: u32, wanted: amon.game.JobDef -> bool) -> amon.game.JobDef {
+    for i in 0..amon.game.JOBS.len() {
+        if !wanted(amon.game.JOBS[i]) { continue }
+        h.game.core.players.rows[gt_row(h, c)].guest.errand.job = .Some(amon.game.ActiveJob { def: i.to_u8(), until: 1.0e12, serial: 1 })
+        return amon.game.JOBS[i]
+    }
+    assert false
+    amon.game.JOBS[0]
+}
+priv fn pt_progress(h: Gt, c: u32) -> u32 { if pt_guest(h, c).errand.job is .Some(j) { j.progress } else { 0 } }
+
+test "encargo de cazar: cuenta lo que baja uno o su equipo cerca, nunca lo de otro, de otra presa o tirando desde la zona" {
+    let h = pt_new()
+    let far = 200.0
+    let a = gt_join(mut h, "Ana", 1, 0.0, far)
+    let b = gt_join(mut h, "Beto", 2, 5.0, far)
+    let c = gt_join(mut h, "Caro", 3, 10.0, far)
+    let rule = pt_give_job(mut h, a, { d => d.prey == amon.game.Prey.WOLF })
+    let _ = pt_give_job(mut h, b, { d => d.prey == amon.game.Prey.WOLF })
+    let ana = gt_id(h, a)
+    let wolf = Option<u8>.Some(amon.protocol.AnimalKind.WOLF)
+    note_kill(mut h.game.core, ana, .Some(amon.protocol.AnimalKind.BOAR))
+    note_kill(mut h.game.core, ana, .None)
+    note_kill(mut h.game.core, gt_id(h, c), wolf)
+    note_kill(mut h.game.core, 0, wolf)
+    assert pt_progress(h, a) == 0 && pt_progress(h, b) == 0
+    note_kill(mut h.game.core, ana, wolf)
+    assert pt_progress(h, a) == 1 && pt_progress(h, b) == 0
+    // En equipo y cerca, a los dos; lejos, no.
+    let _ = tt_invite(mut h, a, "Beto")
+    let _ = tt_answer(mut h, b, a, true)
+    assert same_team(h.game.core, ana, gt_id(h, b))
+    note_kill(mut h.game.core, ana, wolf)
+    assert pt_progress(h, a) == 2 && pt_progress(h, b) == 1
+    gt_place(mut h, b, h.flat.x + 5.0, h.flat.z + far + 120.0)
+    note_kill(mut h.game.core, ana, wolf)
+    assert pt_progress(h, a) == rule.count && pt_progress(h, b) == 1
+    // De más no suma, y desde la zona tampoco.
+    note_kill(mut h.game.core, ana, wolf)
+    assert pt_progress(h, a) == rule.count
+    gt_place(mut h, b, h.flat.x, h.flat.z)
+    note_kill(mut h.game.core, gt_id(h, b), wolf)
+    assert pt_progress(h, b) == 1
+}
+
+test "encargo de cazar: un animal de verdad, a tiros, cuenta y se cobra una vez [cerebro]" {
+    let h = pt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let v = pt_vendor(h, amon.game.VendorKind.JOBS)
+    let rule = pt_give_job(mut h, a, { d => d.kind == amon.game.JobKind.HUNT && d.prey == amon.game.Prey.ANIMAL })
+    let (x, z) = (h.flat.x + 150.0, h.flat.z)
+    gt_place(mut h, a, x, z)
+    // Desde la zona, aunque la remate afuera, no cuenta.
+    gt_run(mut h, 100.0)
+    let cheap = h.game.core.fauna.add(amon.protocol.AnimalKind.BEAR, x, h.flat.y, z - 6.0, 0.0, 0)
+    let shot = amon.sim.RayHit { kind: amon.sim.HitKind.ANIMAL, id: cheap, zone: amon.protocol.HitZone.TORSO, x, y: 1.0, z: z - 6.0 }
+    let _ = strike_animal(mut h.game.core, gt_id(h, a), amon.protocol.ItemId.PISTOL_9MM, shot, 6.0, h.flat.x, h.flat.z)
+    for _ in 0u32..30 { let _ = strike_animal(mut h.game.core, gt_id(h, a), amon.protocol.ItemId.BOLT_RIFLE, shot, 6.0, x, z) }
+    assert h.game.core.fauna.at(cheap) is .Some(k) && h.game.core.fauna.view(k).dead && pt_progress(h, a) == 0
+    for _ in 0..rule.count {
+        let id = h.game.core.fauna.add(amon.protocol.AnimalKind.DOE, x, h.flat.y, z - 6.0, 0.0, 0)
+        let _ = strike_animal(mut h.game.core, gt_id(h, a), amon.protocol.ItemId.BOLT_RIFLE, amon.sim.RayHit { kind: amon.sim.HitKind.ANIMAL, id, zone: amon.protocol.HitZone.HEAD, x, y: 1.0, z: z - 6.0 }, 6.0, x, z)
+        let _ = strike_animal(mut h.game.core, gt_id(h, a), amon.protocol.ItemId.BOLT_RIFLE, amon.sim.RayHit { kind: amon.sim.HitKind.ANIMAL, id, zone: amon.protocol.HitZone.HEAD, x, y: 1.0, z: z - 6.0 }, 6.0, x, z)
+    }
+    assert pt_progress(h, a) == rule.count
+    pt_stand(mut h, a, amon.game.VendorKind.JOBS)
+    gt_empty(mut h, a)
+    assert pt_ask(mut h, a, .FinishJob { vendor: v.id }) == OK && gt_has(h, a, SCRAP) == rule.scrap
+    assert pt_ask(mut h, a, .FinishJob { vendor: v.id }) == amon.protocol.ActionCode.INVALID && gt_has(h, a, SCRAP) == rule.scrap
+}
+
+test "encargo de la caja con traba: hay que estar vivo y al lado cuando se abre" {
+    let h = pt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 200.0)
+    let b = gt_join(mut h, "Beto", 2, 5.0, 200.0)
+    let c = gt_join(mut h, "Caro", 3, 60.0, 200.0)
+    for one in [a, b, c] { let _ = pt_give_job(mut h, one, { d => d.kind == amon.game.JobKind.HOLD_CRATE }) }
+    h.game.core.players.rows[gt_row(h, b)].dead = true
+    note_crate(mut h.game.core, h.flat.x, h.flat.z + 200.0)
+    assert pt_progress(h, a) == 1 && pt_progress(h, b) == 0 && pt_progress(h, c) == 0
+}
+
+test "encargo de la caja con traba: se cumple cuando el calendario la abre, no antes" {
+    let h = pt_new_with(Config { events: EventRules { speed: 60.0, calendar: false }, ..gt_config() })
+    let a = gt_join(mut h, "Ana", 1, 0.0, 200.0)
+    let site: u32 = 0
+    for i in 0..h.game.core.terrain.sites.placed.len() { if h.game.core.terrain.sites.placed[i].kind == amon.worldgen.SiteKind.RADAR_BASE { site = i.to_u32() } }
+    let _ = pt_give_job(mut h, a, { d => d.kind == amon.game.JobKind.HOLD_CRATE })
+    assert place_locked_crate(mut h.game.core, site)
+    let i = h.game.core.pieces.rows.find_index({ p => p.piece.piece == amon.protocol.PieceKind.LOCKED_CRATE }) ?? { assert false; 0 }
+    let crate = h.game.core.pieces.rows[i].piece
+    gt_place(mut h, a, crate.pos.x + 1.9, crate.pos.z)
+    gt_run(mut h, 200.0)
+    let _ = pt_ask(mut h, a, .Use { piece_id: crate.id, action: amon.protocol.UseAction.TOGGLE, code: "" })
+    assert h.game.core.events.agenda.crates[0].phase == amon.protocol.EventPhase.COUNTING && pt_progress(h, a) == 0
+    let left: u32 = 0
+    while h.game.core.events.agenda.crates[0].phase == amon.protocol.EventPhase.COUNTING && left < 1200 {
+        assert pt_progress(h, a) == 0
+        h.game.core.players.rows[gt_row(h, a)].hp = 100
+        gt_ticks(mut h, 1)
+        left += 1
+    }
+    assert h.game.core.events.agenda.crates[0].phase == amon.protocol.EventPhase.OPEN && pt_progress(h, a) == 1
+}
+
+test "encargo de guardias: cuenta el que cae de un tiro o de una bomba, una vez" {
+    let h = gw_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let _ = pt_give_job(mut h, a, { d => d.prey == amon.game.Prey.GUARD })
+    let id = gw_put(mut h, 0, 0.0, -10.0)
+    let blame = Blame { killer: gt_id(h, a), name: "Ana", item: amon.protocol.ItemId.BOLT_RIFLE, from_x: h.flat.x, from_z: h.flat.z }
+    hurt_guard(mut h.game.core, id, 1, amon.protocol.HitZone.TORSO, blame)
+    assert pt_progress(h, a) == 0
+    hurt_guard(mut h.game.core, id, 5000, amon.protocol.HitZone.TORSO, blame)
+    hurt_guard(mut h.game.core, id, 5000, 0, blame)
+    assert pt_progress(h, a) == 1
+    // Con una bomba (`zone` 0), otro.
+    let w = gw_far(h)
+    h.game.core.wards[w].post.guards.push(amon.guards.Guard { rank: 1 })
+    h.game.core.wards[w].return_at.push(0.0)
+    let other = gw_put(mut h, h.game.core.wards[w].post.guards.len() - 1, 0.0, -14.0)
+    hurt_guard(mut h.game.core, other, 5000, 0, blame)
+    assert pt_progress(h, a) == 2
+}
+
+test "zona: un guardia no lastima a nadie adentro, ni queda marcado; afuera, sí" {
+    let h = pt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let ana = gt_id(h, a)
+    let guard = FIRST_GUARD | 5
+    assert !may_hurt(mut h.game.core, guard, ana, h.flat.x, h.flat.z + 100.0) && !is_marked(h.game.core, guard)
+    gt_place(mut h, a, h.flat.x, h.flat.z + 200.0)
+    assert may_hurt(mut h.game.core, guard, ana, h.flat.x, h.flat.z + 190.0)
+    // Ni a un marcado, que para eso están las defensas.
+    gt_place(mut h, a, h.flat.x, h.flat.z)
+    mark_player(mut h.game.core, ana)
+    assert !may_hurt(mut h.game.core, guard, ana, h.flat.x, h.flat.z + 100.0)
+}
+
+test "zona: los animales la tienen como refugio y ninguno entra detrás de alguien [cerebro]" {
+    let h = pt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    assert h.game.core.around.havens.any({ v => v.x == h.flat.x && v.z == h.flat.z && v.radius == 40.0 + amon.sites.POST_MARGIN })
+    gt_run(mut h, 1000.0)
+    let id = h.game.core.fauna.add(amon.protocol.AnimalKind.BEAR, h.flat.x, h.flat.y, h.flat.z - 57.0, std.f64.PI, 0)
+    for _ in 0u32..300 {
+        gt_ticks(mut h, 1)
+        if h.game.core.fauna.at(id) is .Some(i) {
+            let s = h.game.core.fauna.view(i)
+            assert !in_post(h.game.core, s.x, s.z)
+        }
+    }
+    assert gt_hp(h, a) == 100
+}
+
+test "fogón: asa lo crudo sin madera, de a tandas, y se corta al alejarse" {
+    let h = pt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let fire: u32 = 0
+    for p in h.game.core.pieces.rows { if p.piece.piece == amon.protocol.PieceKind.POST_FIRE && within(p.piece.pos.x, p.piece.pos.z, h.flat.x, h.flat.z, 40.0) { fire = p.piece.id } }
+    let at = h.game.core.pieces.rows[h.game.core.pieces.at(fire) ?? 0].piece.pos
+    gt_place(mut h, a, at.x, at.z - 1.6)
+    pt_on_floor(mut h, a)
+    gt_run(mut h, 100.0)
+    let cook = amon.protocol.ClientMessage.Use { piece_id: fire, action: amon.protocol.UseAction.TOGGLE, code: "" }
+    gt_empty(mut h, a)
+    assert pt_ask(mut h, a, cook) == amon.protocol.ActionCode.NO_RESOURCES
+    pt_purse(mut h, a, amon.protocol.ItemId.RAW_MEAT, 3)
+    assert pt_ask(mut h, a, cook) == OK
+    gt_clear(mut h, a)
+    gt_run(mut h, 9500.0)
+    assert gt_has(h, a, amon.protocol.ItemId.ROAST_MEAT) == 1 && gt_has(h, a, amon.protocol.ItemId.RAW_MEAT) == 2
+    assert gt_count(h, a, { m => m is .Gathered { item, count } && item == amon.protocol.ItemId.ROAST_MEAT && count == 1 }) == 1
+    // Apretar de nuevo no apura nada.
+    for _ in 0u32..6 { let _ = pt_ask(mut h, a, cook); gt_run(mut h, 500.0) }
+    assert gt_has(h, a, amon.protocol.ItemId.ROAST_MEAT) == 1
+    gt_place(mut h, a, at.x, at.z - 9.0)
+    gt_run(mut h, 20000.0)
+    assert gt_has(h, a, amon.protocol.ItemId.ROAST_MEAT) == 1 && pt_guest(h, a).cooks_at == 0
+}
+
+test "cantera: el motor llama a los guardias y a los animales al prender y de tanto en tanto" {
+    let h = pt_new_with(Config { guards: true, ..gt_config() })
+    let pit = pt_pit(h)
+    let e = h.game.core.pieces.at(pit.engine) ?? 0
+    h.game.core.pieces.rows[e].items = .Some([amon.protocol.InventorySlot { item: amon.protocol.ItemId.FUEL_CAN, count: 1 }])
+    let heard: Vec<u32> = []
+    for second in 1u32..=160 {
+        h.game.core.around.noises.clear()
+        h.game.core.noises.clear()
+        assert run_pit(mut h.game.core, pit.engine, second.to_f64() * 1000.0)
+        let guards = h.game.core.noises.any({ n => n.kind == amon.guards.NoiseKind.ENGINE })
+        assert guards == (h.game.core.around.noises.len() > 0)
+        if guards { heard.push(second) }
+    }
+    assert heard == [1, 75, 150]
+}
+
+test "zona: una caja pedida con señal desde el puesto cae afuera, o la señal no se gasta" {
+    let h = pt_new()
+    let _ = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    for (dx, dz) in [(0.0f64, 0.0f64), (45.0, 0.0), (0.0, -50.0)] {
+        let s = Seek { near: true, x: h.flat.x + dx, z: h.flat.z + dz }
+        let done = false
+        for _ in 0u32..600 {
+            match search_landing(mut h.game.core, mut s) {
+                .Found { x, z, .. } => {
+                    assert !in_post(h.game.core, x, z)
+                    done = true
+                }
+                .Nowhere => { done = true }
+                .Later => { gt_ticks(mut h, 1) }
+            }
+            if done { break }
+        }
+        assert done
+    }
+}

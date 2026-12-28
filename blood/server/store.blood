@@ -1,5 +1,6 @@
 /// Guardado en SQLite (WAL). Un solo proceso por base, una transacción por guardado y migraciones numeradas
-/// por `PRAGMA user_version`: se agregan al final y nunca se editan. El mismo archivo que `server/src/store.ts`.
+/// por `PRAGMA user_version`: se agregan al final y nunca se editan. El mismo archivo que `server/src/store.ts`, más una tabla
+/// que él no mira (`notes`): sin subir la versión, las herramientas de TypeScript lo siguen abriendo.
 namespace amon.server
 
 /// Falló algo de la partida ya abierta: lo que se quiso guardar no se guardó.
@@ -16,6 +17,9 @@ pub struct Saved {
     pub teams: Vec<SavedTeam> = []
     /// Identidades expulsadas.
     pub bans: Vec<str> = []
+    pub trade: Vec<f64> = []
+    /// Lo que estaba pasando en el mundo: ver `read_agenda`.
+    pub events: str = ""
 }
 
 pub linear struct Store {
@@ -62,6 +66,9 @@ const TEAMS_TABLE: str = "CREATE TABLE IF NOT EXISTS teams (id INTEGER PRIMARY K
 /// Hambre, sed, temperatura, herida y ropa de cada jugador: aparte por lo mismo. Sin fila = recién llegado.
 const BODIES_TABLE: str = "CREATE TABLE IF NOT EXISTS bodies (player INTEGER PRIMARY KEY, body TEXT NOT NULL)"
 
+/// Los encargos, igual que los equipos.
+const ERRANDS_TABLE: str = "CREATE TABLE IF NOT EXISTS errands (player INTEGER PRIMARY KEY, data TEXT NOT NULL)"
+
 // ───────────────────────────── abrir y cerrar ─────────────────────────────
 
 /// `dir` es la carpeta de la partida; si no existe, se crea.
@@ -73,7 +80,9 @@ pub fn Store.open(dir: str, seed: u32, size: u32) -> Store needs { std.sys.Fs, s
     try {
         migrate(mut db)?
         let _ = db.exec(TEAMS_TABLE)?
+        let _ = db.exec(ERRANDS_TABLE)?
         let _ = db.exec(BODIES_TABLE)?
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS notes (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID")?
         check_params(mut db, seed, size)?
     } catch {
         StartError { message, exit_code } => fail StartError { message, exit_code }
@@ -224,6 +233,31 @@ pub fn unpack_blueprints(text: str) -> Vec<u8> fails { StoreError } {
             if ids.at_view(i) is .Some(v) && v.as_f64() == .Some(item.to_f64()) { out.push(item); break }
         }
     }
+    out
+}
+
+/// `[tablero, cobrados]` y, con un encargo en curso, además `[…, cuál, avance, hasta, serie, paquete, x, z, tiene lugar]`.
+pub fn pack_errand(e: Errand) -> str {
+    let out = "[${e.log.board},${e.log.done}"
+    if e.job is .Some(j) { out.push(",${j.def},${j.progress},${js_number(j.until)},${j.serial},${j.parcel},${js_number(j.x)},${js_number(j.z)},${if j.placed { 1u32 } else { 0u32 }}") }
+    out.push("]")
+    out
+}
+
+/// Un encargo que no se entiende se pierde: es mejor que no poder abrir la partida.
+pub fn unpack_errand(text: str) -> Errand {
+    let v = std.json.Value.parse(text) ?? { return Errand {} }
+    let n: Vec<f64> = []
+    for i in 0..v.len() {
+        let .Some(x) = v.at_view(i) else { return Errand {} }
+        let f = x.as_f64() ?? { return Errand {} }
+        if !f.is_finite() { return Errand {} }
+        n.push(f)
+    }
+    if n.len() < 2 { return Errand {} }
+    let out = Errand { log: amon.game.JobLog { board: n[0].to_u32(), done: n[1].to_u32() } }
+    if n.len() < 10 || !(n[2] >= 0.0) || n[2].to_u64() >= amon.game.JOBS.len() { return out }
+    out.job = .Some(amon.game.ActiveJob { def: n[2].to_u8(), progress: n[3].to_u32(), until: n[4], serial: n[5].to_u16(), parcel: n[6].to_u32(), x: n[7], z: n[8], placed: n[9] != 0.0 })
     out
 }
 
@@ -442,6 +476,10 @@ priv fn load_all(mut db: bsqlite.Database) -> Saved needs { std.sys.Fs } fails {
             inventory: unpack_inventory(text_at(r, i, 10), amon.protocol.INVENTORY_SLOTS, false)?, blueprints: unpack_blueprints(text_at(r, i, 11))?, body, worn,
         })
     }
+    let errands: Map<u32, Errand> = Map.new()
+    r = db.query("SELECT player, data FROM errands")?
+    for i in 0..r.len() { errands.insert(clamp_int(int_at(r, i, 0), 0xffffffff).to_u32(), unpack_errand(text_at(r, i, 1))) }
+    for p in mut out.players { p.errand = errands.get_cloned(p.id) ?? Errand {} }
     r = db.query("SELECT id, piece, tier, x, y, z, yaw, hp, owner, state, placed_at, items, extra FROM pieces")?
     for i in 0..r.len() {
         let kind = clamp_int(int_at(r, i, 1), 255).to_u8()
@@ -484,6 +522,9 @@ priv fn load_all(mut db: bsqlite.Database) -> Saved needs { std.sys.Fs } fails {
     }
     r = db.query("SELECT identity FROM bans")?
     for i in 0..r.len() { out.bans.push(text_at(r, i, 0)) }
+    for k in 0..amon.game.OFFERS.len() { out.trade.push(meta(mut db, "trade.$k")? ?? 0.0) }
+    r = db.query("SELECT value FROM notes WHERE key = 'events'")?
+    if r.len() > 0 { out.events = text_at(r, 0, 0) }
     out
 }
 
@@ -521,11 +562,14 @@ priv fn save_all(mut db: bsqlite.Database, c: Changes) needs { std.sys.Fs } fail
     set_meta(mut db, "nextId", c.world.next_id.to_f64())?
     set_meta(mut db, "worldMs", c.world.world_ms)?
     set_meta(mut db, "dayTime", c.world.day_time)?
+    for k in 0..c.trade.len() { set_meta(mut db, "trade.$k", c.trade[k])? }
+    let _ = db.exec_params("INSERT OR REPLACE INTO notes VALUES ('events', ?)", [bsqlite.OwnedVal.text(c.events)])?
     for p in c.players {
         let _ = db.exec_params("INSERT OR REPLACE INTO players VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
             .Int(p.id.to_i64()), bsqlite.OwnedVal.text(p.identity), bsqlite.OwnedVal.text(p.name), .Real(p.x), .Real(p.y), .Real(p.z), .Real(p.yaw),
             .Int(p.hp.to_i64()), .Int(if p.dead { 1 } else { 0 }), .Int(p.selected.to_i64()), bsqlite.OwnedVal.text(pack_inventory(p.inventory)), bsqlite.OwnedVal.text(pack_ids(p.blueprints)),
         ])?
+        let _ = db.exec_params("INSERT OR REPLACE INTO errands VALUES (?, ?)", [.Int(p.id.to_i64()), bsqlite.OwnedVal.text(pack_errand(p.errand))])?
         let _ = db.exec_params("INSERT OR REPLACE INTO bodies VALUES (?, ?)", [.Int(p.id.to_i64()), bsqlite.OwnedVal.text(pack_body(p.body, p.worn))])?
     }
     for p in c.pieces {

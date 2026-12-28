@@ -39,6 +39,9 @@ priv fn raycast_players(g: Core, ray: amon.sim.Ray, except: u32, time: f64, mut 
         let pose = if time < g.time { g.players.rows[i].pose_at(time) ?? now } else { now }
         let _ = amon.sim.raycast_player(pose, g.players.ids[i], ray, mut hit)
     }
+    for v in g.post.vendors.rows {
+        if within(v.x, v.z, mid_x, mid_z, reach) { let _ = amon.sim.raycast_player(amon.sim.PlayerPose { x: v.x, y: v.y, z: v.z, crouching: false }, v.id, ray, mut hit) }
+    }
 }
 
 /// Lo mismo contra los guardias en pie.
@@ -103,7 +106,7 @@ priv fn land_swing(mut g: Core, player: u32, yaw: f64, pitch: f64, time: u32, at
             return gather(mut g, player, bush, false)
         }
     }
-    strike(mut g, player, item, hit, hit.distance, def.range)
+    strike(mut g, player, item, hit, hit.distance, def.range, s.x, s.z)
 }
 
 /// El arbusto más cercano hacia donde mira, sin una pared en el medio.
@@ -136,8 +139,8 @@ pub fn is_clear(mut g: Core, player: u32, x: f64, y: f64, z: f64) -> bool {
     block.kind != amon.sim.HitKind.BOX && !amon.sim.is_rock_between(mut g.terrain, line, block)
 }
 
-/// Resuelve a quién o a qué le pegó `item`. `range` = hasta dónde llega el brazo; en un tiro no cuenta.
-priv fn strike(mut g: Core, attacker: u32, item: u8, hit: amon.sim.RayHit, distance: f64, range: f64) -> u8 {
+/// Resuelve a quién o a qué le pegó `item`. `range` = hasta dónde llega el brazo; en un tiro no cuenta. `from_*` = de dónde salió.
+priv fn strike(mut g: Core, attacker: u32, item: u8, hit: amon.sim.RayHit, distance: f64, range: f64, from_x: f64, from_z: f64) -> u8 {
     let ok = amon.protocol.ActionCode.OK
     if hit.kind != amon.sim.HitKind.PLAYER && amon.game.ranged_of(item).is_some() { g.noise(amon.guards.NoiseKind.IMPACT, hit.x, hit.y, hit.z, attacker) }
     match hit.kind {
@@ -159,8 +162,8 @@ priv fn strike(mut g: Core, attacker: u32, item: u8, hit: amon.sim.RayHit, dista
             make_noise(mut g, hit.x, hit.y, hit.z, NOISE_WORK, attacker)
             let .Some(i) = g.pieces.at(hit.id) else { return ok }
             let p = g.pieces.rows[i].piece
-            // Un guardia no es quien para voltearle la casa a nadie.
-            if amon.game.piece_def(p.piece).group == .World || is_guard(attacker) { return ok }
+            // Ni las defensas del puesto ni un guardia son quienes para voltearle la casa a nadie.
+            if amon.game.piece_def(p.piece).group == .World || is_sentry(g, attacker) || is_guard(attacker) { return ok }
             let damage = amon.game.compute_piece_damage(item, p.tier, g.random.next())
             if damage == 0 { return ok }
             let hp = p.hp.to_u32()
@@ -177,9 +180,12 @@ priv fn strike(mut g: Core, attacker: u32, item: u8, hit: amon.sim.RayHit, dista
                 hurt_guard(mut g, hit.id, amon.game.compute_damage(item, hit.zone, distance), hit.zone, blame)
                 return ok
             }
-            if g.rules.pvp || is_guard(attacker) { hurt(mut g, hit.id, attacker, item, hit.zone, distance) }
+            if g.post.vendors.at(hit.id).is_some() { insult(mut g, attacker) } else if (g.rules.pvp || is_sentry(g, attacker) || is_guard(attacker)) && may_hurt(mut g, attacker, hit.id, from_x, from_z) {
+                note_foe(mut g, attacker, hit.id)
+                hurt(mut g, hit.id, attacker, item, hit.zone, distance)
+            }
         }
-        amon.sim.HitKind.ANIMAL => { return strike_animal(mut g, attacker, item, hit, distance) }
+        amon.sim.HitKind.ANIMAL => { return strike_animal(mut g, attacker, item, hit, distance, from_x, from_z) }
         _ => {}
     }
     ok
@@ -221,6 +227,13 @@ priv fn blame_of(g: Core, attacker: u32, item: u8, distance: f64) -> Blame {
         blame.from_x = g.players.rows[a].state.x
         blame.from_z = g.players.rows[a].state.z
         blame.from_y = g.players.rows[a].state.y
+    } else if is_sentry(g, attacker) {
+        blame.name = Texts.SENTRY
+        if g.pieces.at(attacker) is .Some(s) {
+            blame.from_x = g.pieces.rows[s].piece.pos.x
+            blame.from_z = g.pieces.rows[s].piece.pos.z
+            blame.from_y = g.pieces.rows[s].piece.pos.y
+        }
     } else {
         for p in g.leaving {
             if p.id != attacker { continue }
@@ -234,7 +247,9 @@ priv fn blame_of(g: Core, attacker: u32, item: u8, distance: f64) -> Blame {
 }
 
 /// Daño directo (cerradura, explosivos).
-pub fn hurt_direct(mut g: Core, victim: u32, damage: f64, blame: Blame) { hurt_zone(mut g, victim, damage, blame, 0) }
+pub fn hurt_direct(mut g: Core, victim: u32, damage: f64, blame: Blame) {
+    hurt_zone(mut g, victim, damage, blame, 0)
+}
 
 /// Mordida, zarpazo o topetazo: la ropa del torso frena una parte y lo demás puede abrir una herida.
 pub fn hurt_by_beast(mut g: Core, victim: u32, damage: f64, blame: Blame) {
@@ -281,6 +296,8 @@ priv fn die(mut g: Core, player: u32, name: str) {
     let .Some(i) = g.players.at(player) else { return }
     g.players.rows[i].dead = true
     g.players.rows[i].hp = 0
+    // Ya pagó.
+    if g.post.marks.remove(player).is_some() { g.tell_guest(player, GuestNotice.POST) }
     drop_spot(mut g, player)
     g.players.rows[i].buttons = 0
     g.players.rows[i].state.vx = 0.0
@@ -379,7 +396,7 @@ pub fn step_projectiles(mut g: Core) {
         i -= 1
         if i >= g.projectiles.len() { continue }
         let p = g.projectiles.rows[i]
-        let done = if amon.game.ranged_of(p.item) is .Some(def) { let time = g.time; advance(mut g, mut p, def, time) } else { true }
+        let done = if amon.game.flight_of(p.item) is .Some(def) { let time = g.time; advance(mut g, mut p, def, time) } else { true }
         if done {
             g.remove_entity(p.id)
         } else {
@@ -407,10 +424,21 @@ priv fn advance(mut g: Core, mut p: Projectile, def: amon.game.WeaponDef, time: 
     // Entre guardias las balas siguen de largo.
     if !is_guard(p.shooter) { raycast_guards(g, ray, time, mut hit) }
     if hit.kind != amon.sim.HitKind.NONE {
+        if amon.game.throw_of(p.item).is_some() {
+            // Un paso atrás del golpe: justo en la cara de una pared, el rayo que busca el piso no sabe de qué lado está.
+            let speed = (p.flight.vx * p.flight.vx + p.flight.vy * p.flight.vy + p.flight.vz * p.flight.vz).sqrt().max(0.01)
+            light_signal(mut g, p.shooter, amon.protocol.Vec3 { x: hit.x - p.flight.vx / speed * 0.2, y: hit.y - p.flight.vy / speed * 0.2, z: hit.z - p.flight.vz / speed * 0.2 })
+            return true
+        }
         let distance = (hit.x - p.origin.x).hypot(hit.y - p.origin.y).hypot(hit.z - p.origin.z)
-        let _ = strike(mut g, p.shooter, def.item, hit, distance, 0.0)
+        let _ = strike(mut g, p.shooter, def.item, hit, distance, 0.0, p.origin.x, p.origin.z)
         return true
     }
     let half = g.terrain.half
-    p.flight.age >= def.projectile.life || p.flight.x.abs() > half || p.flight.z.abs() > half
+    let gone = p.flight.age >= def.projectile.life || p.flight.x.abs() > half || p.flight.z.abs() > half
+    // Una señal que se va del mundo tampoco se pierde.
+    if gone && amon.game.throw_of(p.item).is_some() {
+        light_signal(mut g, p.shooter, amon.protocol.Vec3 { x: p.flight.x.max(1.0 - half).min(half - 1.0), y: p.flight.y, z: p.flight.z.max(1.0 - half).min(half - 1.0) })
+    }
+    gone
 }

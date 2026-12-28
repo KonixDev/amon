@@ -35,12 +35,12 @@ export interface DemoState {
   /** Direcciones de la partida propia, en la pausa. */
   shared: string[] | null
   steps: Step[]
-  /** Solo de Blood: ya se apretó Escape, así que la pausa muestra el menú y no la invitación. */
-  menu?: boolean
   /** Solo de Blood: la página de fabricar, y el equipo. La ventana la pone `pagina.ts`. */
   crafting?: boolean
   team?: { mates: { id: number; name: string; flags: number; x: number; y: number; z: number }[] }
   page?: { width: number; height: number }
+  /** Solo de Blood: ya se apretó Escape, así que la pausa muestra el menú y no la invitación. */
+  menu?: boolean
   /** Solo de Blood (etapa 3): el cuerpo, la ropa puesta y objetos que TypeScript no conoce. */
   body?: {
     heat?: number; wet?: number; bleed?: number; why?: number; harm?: number; water?: boolean
@@ -151,8 +151,8 @@ export const VIEWS: Readonly<Record<string, DemoState>> = {
   }),
   'inventory-info': demo({ ui: { panel: 'inventory', selected: 1 }, rest: { body: { heat: -30, wet: 40, worn: [Item.WoolHat, 0, 0, Item.Boots] } } }),
   'team': demo({ ui: { panel: 'team' as UiState['panel'] }, rest: { team: { mates: [{ id: 1, name: 'Ana', flags: 1, x: 0, y: 0, z: 0 }, { id: 2, name: 'Beto', flags: 1, x: 120, y: 0, z: 40 }, { id: 3, name: 'Caro', flags: 0, x: 0, y: 0, z: 0 }] } } }),
-  'options': demo({ ui: { locked: false }, rest: { menu: true, steps: [{ click: '.menu button:nth-child(2)' }] } }),
-  'options-keys': demo({ ui: { locked: false }, rest: { menu: true, steps: [{ click: '.menu button:nth-child(2)' }, { click: '.options .tabs button:nth-child(2)' }] } }),
+  'options': demo({ ui: { locked: false }, rest: { steps: [{ click: '.menu button:nth-child(2)' }] } }),
+  'options-keys': demo({ ui: { locked: false }, rest: { steps: [{ click: '.menu button:nth-child(2)' }, { click: '.options .tabs button:nth-child(2)' }] } }),
   'credits': demo({ ui: { screen: 'entry' }, rest: { info, steps: [{ click: '.row-button:last-child' }] } }),
   'plan': demo({ ui: { panel: 'plan' } }),
   'lock': demo({ ui: { panel: 'lock', menuPiece: wall({ piece: PieceKind.SmallBox, state: PieceState.HasLock | PieceState.Locked }) } }),

@@ -12,7 +12,7 @@ import { modelGltf, textureMap } from './polyhaven.ts'
  *   bun tools/assets/src/sites.ts fuel_stop …       `--empaquetar` = sin volver a correr Blender
  */
 export const SITE_MODELS = [
-  'lighthouse', 'fuel_stop', 'rail_station', 'meat_plant', 'quarry', 'radar_base',
+  'lighthouse', 'fuel_stop', 'rail_station', 'meat_plant', 'quarry', 'radar_base', 'trading_post',
   // Parajes.
   'shipwreck', 'fishing_cove', 'plane_crash', 'watchtower', 'homestead', 'chapel', 'checkpoint', 'radio_mast', 'sawmill',
 ] as const

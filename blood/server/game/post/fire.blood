@@ -1,0 +1,51 @@
+/// El fogón del puesto: arde solo y asa lo crudo que cada uno lleva encima, sin pedir madera. Hay que quedarse al lado.
+namespace amon.server
+
+/// Tarda lo mismo que en una fogata, y hasta dónde se puede alejar quien asa.
+const POST_COOK_MS: f64 = amon.game.COOK_MS
+const POST_COOK_RANGE: f64 = amon.game.INTERACT_RANGE + 1.0
+
+priv fn has_raw(inventory: Vec<amon.protocol.InventorySlot>) -> bool {
+    for s in inventory { if s.count > 0 && amon.game.cooked(s.item) != amon.protocol.ItemId.NONE { return true } }
+    false
+}
+
+/// La E en el fogón: empieza a asar. Se corta alejándose; repetirla no reinicia la tanda.
+pub fn use_post_fire(mut g: Core, player: u32, piece: u32) -> u8 {
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    if !has_raw(g.players.rows[i].inventory) { return amon.protocol.ActionCode.NO_RESOURCES }
+    if g.players.rows[i].guest.cooks_at != 0 { return amon.protocol.ActionCode.OK }
+    g.players.rows[i].guest.cooks_at = piece
+    g.players.rows[i].guest.cooks_since = g.time
+    amon.protocol.ActionCode.OK
+}
+
+/// Una vez por segundo: cada tanda, una unidad de cada pila cruda, hasta cuatro, como en una fogata. Lo que no entra sigue crudo.
+pub fn step_post_fire(mut g: Core) {
+    for i in 0..g.players.len() {
+        let at = g.players.rows[i].guest.cooks_at
+        if at == 0 { continue }
+        let s = g.players.rows[i].state
+        let near = if g.pieces.at(at) is .Some(k) { within(g.pieces.rows[k].piece.pos.x, g.pieces.rows[k].piece.pos.z, s.x, s.z, POST_COOK_RANGE) } else { false }
+        if !near || g.players.rows[i].dead || g.players.rows[i].conn == 0 {
+            g.players.rows[i].guest.cooks_at = 0
+            continue
+        }
+        if g.time - g.players.rows[i].guest.cooks_since < POST_COOK_MS - 1.0 { continue }
+        g.players.rows[i].guest.cooks_since = g.time
+        let before = g.players.rows[i].inventory.clone()
+        amon.game.cook(mut g.players.rows[i].inventory, amon.game.COOK_PILES)
+        if g.players.rows[i].inventory == before {
+            g.players.rows[i].guest.cooks_at = 0
+            continue
+        }
+        let id = g.players.ids[i]
+        for raw in [amon.protocol.ItemId.RAW_MEAT, amon.protocol.ItemId.POTATO, amon.protocol.ItemId.CAN] {
+            let meal = amon.game.cooked(raw)
+            let more = amon.game.count_item(g.players.rows[i].inventory, meal) - amon.game.count_item(before, meal)
+            if more > 0 { g.send(id, .Gathered { item: meal, count: more.to_u16() }) }
+        }
+        g.notify(id, Notice.INVENTORY)
+        if !has_raw(g.players.rows[i].inventory) { g.players.rows[i].guest.cooks_at = 0 }
+    }
+}

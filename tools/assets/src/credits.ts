@@ -229,6 +229,7 @@ export const CREDITS: readonly Credit[] = [
   { pattern: 'ui/menu.webp', origin: FLOW, author: 'AMON', license: 'Propia del proyecto', changes: 'Campamento frente al frigorífico, con Nano Banana 3; reducida a 2560 px, WebP' },
   { pattern: 'ui/carga.webp', origin: FLOW, author: 'AMON', license: 'Propia del proyecto', changes: 'Estación de tren, con Nano Banana 3; reducida a 2560 px, WebP' },
   { pattern: 'ui/body.webp', origin: FLOW, author: 'AMON', license: 'Propia del proyecto', changes: 'Cuerpo del inventario, con Nano Banana 3; la luz pasada a transparencia (tools/assets/src/interface.ts)' },
+  ...['fuel_can', 'parcel', 'signal'].map((name) => ({ pattern: `ui/engravings/${name}.webp`, origin: OWN, author: 'AMON', license: CC0, changes: `Del ícono \`icons/${name}.webp\`, rayado por código (tools/assets/src/interface.ts)` })),
   { pattern: 'ui/engravings/*.webp', origin: FLOW, author: 'AMON', license: 'Propia del proyecto', changes: 'Los íconos de los objetos redibujados como grabado con Nano Banana 3; recortados y con la luz pasada a transparencia (tools/assets/src/interface.ts)' },
   scanned('ui/worn.webp', ['rusty_metal_04'], 'Máscara de desgaste de la marca, sacada de sus manchas (tools/assets/src/interface.ts)'),
   { pattern: 'ui/symbols.webp', origin: FLOW, author: 'AMON', license: 'Propia del proyecto', changes: 'Símbolos de la interfaz, con Nano Banana 3, en una sola tira; «todo» y la tilde, dibujados por código (tools/assets/src/interface.ts)' },
@@ -283,6 +284,7 @@ export const CREDITS: readonly Credit[] = [
   { pattern: 'models/sites/fuel_stop.glb', origin: OWN, author: 'AMON', license: CC0, changes: 'Geometría hecha por código (tools/assets/blender/sites/fuel_stop.py); usa las texturas de `models/sites/textures`. Meshopt' },
   { pattern: 'models/sites/meat_plant.glb', origin: OWN, author: 'AMON', license: CC0, changes: 'Geometría hecha por código (tools/assets/blender/sites/meat_plant.py); usa las texturas de `models/sites/textures`. Meshopt' },
   { pattern: 'models/sites/lighthouse.glb', origin: OWN, author: 'AMON', license: CC0, changes: 'Geometría hecha por código (tools/assets/blender/sites/lighthouse.py); usa las texturas de `models/sites/textures`. Meshopt' },
+  { pattern: 'models/sites/trading_post.glb', origin: OWN, author: 'AMON', license: CC0, changes: 'Geometría hecha por código (tools/assets/blender/sites/trading_post.py); usa las texturas de `models/sites/textures`. Meshopt' },
   { pattern: 'models/sites/quarry.glb', origin: OWN, author: 'AMON', license: CC0, changes: 'Geometría hecha por código (tools/assets/blender/sites/quarry.py), con la pala cargadora incluida; usa las texturas de `models/sites/textures`. Meshopt' },
   ...['shipwreck', 'fishing_cove', 'plane_crash', 'watchtower', 'homestead', 'chapel', 'checkpoint', 'radio_mast', 'sawmill'].map((name): Credit => ({
     pattern: `models/sites/${name}.glb`, origin: OWN, author: 'AMON', license: CC0, changes: `Geometría hecha por código (tools/assets/blender/sites/${name}.py); usa las texturas de \`models/sites/textures\`. Meshopt`,

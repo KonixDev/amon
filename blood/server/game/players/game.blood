@@ -47,7 +47,7 @@ pub struct Game {
 }
 
 pub fn Game.new(config: Config, move world: amon.worldgen.World, move saved: Saved, now_ms: f64) -> Game {
-    let rules = Rules { max_players: config.max_players, pvp: config.pvp, gather_rate: config.gather_rate, test_kit: config.test_kit, upkeep: config.upkeep }
+    let rules = Rules { max_players: config.max_players, pvp: config.pvp, gather_rate: config.gather_rate, test_kit: config.test_kit, upkeep: config.upkeep, events: config.events }
     let salt = std.crypto.sha256(std.bytes.of_str("${now_ms} ${config.seed} ${std.perf.now_ns()}"))
     let key: [u8; 16] = [0; 16]
     for i in 0u64..16 { key[i] = salt[i] }
@@ -55,15 +55,20 @@ pub fn Game.new(config: Config, move world: amon.worldgen.World, move saved: Sav
     let day_time = FIRST_DAY_TIME
     let banned: Set<str> = Set.new()
     let known: std.SecureMap<str, SavedPlayer> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes(key))
-    let Saved { world: at, players, pieces, bags, resources, teams, bans: out_list } = move saved
+    let Saved { world: at, players, pieces, bags, resources, teams, bans: out_list, trade, events } = move saved
     for identity in out_list { let _ = banned.insert(identity.clone()) }
     if at is .Some(w) {
         core.next_id = w.next_id
         core.world_ms = w.world_ms
         day_time = w.day_time
         for p in move pieces { core.add_piece(move p) }
+        place_fittings(mut core)
         place_secure_pieces(mut core)
         place_site_pieces(mut core)
+        find_drops(mut core)
+        for i in 0..std.num.min(trade.len(), core.post.spent.len()) { core.post.spent[i] = trade[i] }
+        for p in core.pieces.rows { if p.piece.piece == amon.protocol.PieceKind.PARCEL { core.post.parcels.push(p.piece.id) } }
+        restore_events(mut core, events)
         for bag in move bags {
             core.entity_grid.place(bag.id, bag.x, bag.z)
             core.bags.put(bag.id, Bag { bag: bag.clone() })
@@ -72,8 +77,10 @@ pub fn Game.new(config: Config, move world: amon.worldgen.World, move saved: Sav
         for p in move players { known.insert(p.identity.clone(), p.clone()) }
         for t in move teams { restore_team(mut core, t.clone()) }
     } else {
+        place_fittings(mut core)
         place_secure_pieces(mut core)
         place_site_pieces(mut core)
+        find_drops(mut core)
     }
     if config.guards { make_wards(mut core) }
     Game { config: config.clone(), core: move core, start_ms: now_ms, day_time, banned: move banned, known: move known }
@@ -99,6 +106,7 @@ pub fn Game.disconnect(mut g: Game, conn: u32) {
     g.core.players.rows[i].conn = 0
     g.core.players.rows[i].buttons = 0
     g.core.hands_off(id)
+    guest_left(mut g.core, id)
     // El que corta y vuelve recupera su fila entera, menos los poderes.
     g.core.players.rows[i].god = false
     g.core.players.rows[i].state.flying = false
@@ -236,6 +244,7 @@ priv fn Game.enter(mut g: Game, conn: u32, identity: str, wanted: str) {
     // Entra al mundo sin conexión: recién se lo muestra a los demás después de su `Welcome`.
     g.core.players.put(id, move player)
     if dead { let _ = respawn(mut g.core, id) }
+    let moved = wake_guest(mut g.core, id)
     let .Some(i) = g.core.players.at(id) else { return }
     let .Some(s) = g.core.sessions.at(conn) else { return }
     g.core.players.rows[i].last_input_at = g.core.time
@@ -256,7 +265,9 @@ priv fn Game.enter(mut g: Game, conn: u32, identity: str, wanted: str) {
         server_name: js_slice(g.config.name, 64), pos: amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }, yaw: g.core.players.rows[i].yaw,
     })
     g.core.out.send(conn, .Worn { id, items: g.core.players.rows[i].worn })
+    greet_events(mut g.core, conn)
     g.core.appear(id, at.x, at.z)
+    if moved { whisper(mut g.core, id, Texts.POST_MOVED) }
     g.asked.greeted.push(conn)
     g.core.say(Texts.joined(name))
     g.asked.log.push(Texts.joined_log(name, id, identity[0..16].clone()))
@@ -276,6 +287,7 @@ priv fn Game.recall_player(mut g: Game, identity: str, name: str) -> Player {
         player.hp = saved.hp
         player.dead = saved.dead
         player.learned = saved.blueprints.clone()
+        player.guest.errand = saved.errand
         player.dose = saved.dose
         player.body = saved.body
         player.worn = saved.worn
@@ -331,12 +343,15 @@ priv fn Game.tick(mut g: Game, time: f64, backlog: Vec<Backlog>) {
         i += 1
     }
     step_machines(mut g.core)
+    step_vendors(mut g.core, elapsed)
+    step_sentries(mut g.core)
     step_circuits(mut g.core)
     step_explosives(mut g.core)
     step_upkeep(mut g.core)
     step_guards(mut g.core, elapsed, g.day_time, g.executed)
     step_projectiles(mut g.core)
     step_animals(mut g.core, g.day_time, second)
+    step_events(mut g.core, elapsed, second)
     let round = g.core.terrain.round
     for k in 0..g.core.players.len() {
         let x = g.core.players.rows[k].state.x
@@ -519,6 +534,11 @@ priv fn Game.act(mut g: Game, player: u32, message: amon.protocol.ClientMessage,
         }
         .Wear { place, slot } => wear(mut g.core, player, place, slot)
         .DropItem { slot, count } => drop_item(mut g.core, player, slot, count.to_u32())
+        .Talk { vendor } => talk(mut g.core, player, vendor)
+        .Trade { vendor, offer, count } => trade_with(mut g.core, player, vendor, offer, count)
+        .TakeJob { vendor, job } => take_job(mut g.core, player, vendor, job)
+        .FinishJob { vendor } => finish_errand(mut g.core, player, vendor)
+        .DropJob => drop_job(mut g.core, player)
         _ => invalid
     }
 }
@@ -594,6 +614,10 @@ priv fn Game.every_second(mut g: Game) {
     step_survival(mut g.core, g.day_time)
     regrow(mut g.core)
     refill_crates(mut g.core)
+    step_guests(mut g.core)
+    step_shops(mut g.core)
+    step_jobs(mut g.core)
+    step_post_fire(mut g.core)
     renew_rooms(mut g.core)
     step_radiation(mut g.core)
     tend_guards(mut g.core)
@@ -636,6 +660,7 @@ priv fn Game.publish(mut g: Game, conn: u32, snapshot: bool, backlog: Vec<Backlo
         g.core.players.rows[i].stale = 0
         g.send_notices(conn, player, i, stale)
     }
+    send_guest(mut g.core, conn, i)
     if g.core.sessions.rows[s].scenery_due {
         g.core.sessions.rows[s].scenery_due = false
         update_scenery(mut g.core, s, i)
@@ -697,7 +722,7 @@ priv fn saved_of(p: Player) -> (SavedPlayer, Vec<amon.game.Cost>) {
     }
     let saved = SavedPlayer {
         id: p.id, identity: p.identity.clone(), name: p.name.clone(), x: p.state.x, y: p.state.y, z: p.state.z, yaw: p.yaw, hp: p.hp, dead: p.dead,
-        selected: p.fire.slot, inventory: move inventory, blueprints: p.learned.clone(), dose: p.dose, body: p.body, worn: p.worn,
+        selected: p.fire.slot, inventory: move inventory, blueprints: p.learned.clone(), errand: p.guest.errand, dose: p.dose, body: p.body, worn: p.worn,
     }
     (move saved, move rest)
 }
@@ -736,7 +761,7 @@ pub fn Game.changes(mut g: Game) -> Changes {
     Changes {
         world: SavedWorld { next_id: g.core.next_id, world_ms: g.core.world_ms, day_time: g.day_time },
         players, pieces, removed_pieces: g.core.dirty_pieces.removed.items(), bags, removed_bags,
-        resources, removed_resources: g.core.dirty_resources.removed.items(),
+        resources, removed_resources: g.core.dirty_resources.removed.items(), trade: g.core.post.spent.clone(), events: saved_agenda(g.core),
         teams: teams_to_save(mut g.core), removed_teams: g.core.dirty_teams.removed.items(),
     }
 }

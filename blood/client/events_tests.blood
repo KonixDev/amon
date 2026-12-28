@@ -1,0 +1,60 @@
+/// Los eventos del lado de quien juega: por dónde va el avión, qué se anuncia y lo que manda un servidor hostil.
+namespace amon.client
+
+priv fn mark(id: u32, kind: u8, phase: u8, left_ms: u32) -> amon.protocol.EventMark { amon.protocol.EventMark { id, kind, phase, x: 100.0, z: -200.0, radius: 180.0, left_ms } }
+
+test "el avión va derecho de punta a punta, se borra al irse, y el paracaídas espera a que la tela caiga" {
+    let g = playing_game()
+    let from = amon.protocol.Vec3 { x: -3000.0, y: 200.0, z: 0.0 }
+    let to = amon.protocol.Vec3 { x: 3000.0, y: 200.0, z: 0.0 }
+    // Ya llevaba un cuarto del viaje cuando nos enteramos.
+    g.receive(.Flight { id: 5, kind: amon.protocol.EntityKind.PLANE, from, to, elapsed_ms: 20000, duration_ms: 80000 }, 1000.0)
+    let json = g.events_json(1000.0)
+    assert json.contains("\"x\":-1500") && json.contains("\"kind\":6")
+    g.sounds.queue.clear()
+    g.step_sky(1000.0)
+    assert g.sky.len() == 1 && g.sounds.queue.len() == 1 && g.sounds.queue[0].sound == Sound.ENGINE
+    // Se oye antes de tenerlo encima, y más fuerte de cerca.
+    let far = g.sounds.queue[0].volume
+    g.sounds.queue.clear()
+    g.step_sky(21000.0)
+    assert g.sounds.queue[0].volume > far * 3.0
+    g.step_sky(61500.0)
+    assert g.sky.len() == 0
+    g.receive(.Flight { id: 6, kind: amon.protocol.EntityKind.PARACHUTE, from: to, to: amon.protocol.Vec3 { x: 10.0 }, elapsed_ms: 0, duration_ms: 1000 }, 0.0)
+    g.step_sky(2000.0)
+    assert g.sky.len() == 1
+    g.step_sky(9000.0)
+    assert g.sky.len() == 0
+}
+
+test "la primera lista no se anuncia; un cambio, sí, y caer no cuenta" {
+    let g = playing_game()
+    let drop = amon.protocol.EventKind.DROP
+    g.receive(.Events([mark(1, drop, amon.protocol.EventPhase.COMING, 0)]), 0.0)
+    assert g.ui.events.len() == 1 && g.ui.news.is_none()
+    g.receive(.Events([mark(1, drop, amon.protocol.EventPhase.FALLING, 0)]), 100.0)
+    assert g.ui.news.is_none()
+    g.receive(.Events([mark(1, drop, amon.protocol.EventPhase.COUNTING, 90000)]), 200.0)
+    assert g.ui.news is .Some(news) && news.mark.phase == amon.protocol.EventPhase.COUNTING && g.ui.events[0].until == 90200.0
+    g.expire(20000.0)
+    assert g.ui.news.is_none()
+    g.receive(.Events([]), 30000.0)
+    assert g.ui.events.is_empty() && g.ui.news.is_none()
+}
+
+test "números imposibles de un servidor hostil no se guardan" {
+    let g = playing_game()
+    let far = amon.protocol.Vec3 { x: 1.0e30 }
+    g.receive(.Flight { id: 1, kind: amon.protocol.EntityKind.PLANE, from: far, to: far, elapsed_ms: 0, duration_ms: 10 }, 0.0)
+    g.receive(.Flight { id: 1, kind: amon.protocol.EntityKind.PLANE, from: amon.protocol.Vec3 {}, to: amon.protocol.Vec3 {}, elapsed_ms: 4294967295, duration_ms: 4294967295 }, 0.0)
+    assert g.sky.len() == 0
+    g.receive(.Flight { id: 2, kind: amon.protocol.EntityKind.PLANE, from: amon.protocol.Vec3 {}, to: amon.protocol.Vec3 {}, elapsed_ms: 0, duration_ms: 0 }, 0.0)
+    g.step_sky(1.0)
+    g.receive(.Events([amon.protocol.EventMark { id: 1, kind: 1, phase: 1, x: 1.0e30, z: 0.0, radius: 1.0 }]), 0.0)
+    assert g.ui.events.is_empty()
+    for i in 0u32..500 {
+        g.receive(.Flight { id: 100 + i, kind: amon.protocol.EntityKind.PARACHUTE, from: amon.protocol.Vec3 {}, to: amon.protocol.Vec3 {}, elapsed_ms: 0, duration_ms: 1000 }, 0.0)
+    }
+    assert g.sky.len() <= 32
+}

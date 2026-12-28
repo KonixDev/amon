@@ -33,6 +33,11 @@ const MATERIALS: Readonly<Record<string, Look>> = {
   copper: { source: 'green_metal_rust', saturation: 1.7, brightness: 1.4, hue: -82, metal: 0.6 },
   red: { source: 'green_metal_rust', saturation: 2.2, brightness: 0.95, hue: -112 },
   olive: { source: 'green_metal_rust', saturation: 0.55, brightness: 0.9, hue: -30, metal: 0.15 },
+  /** Lo de los eventos tiene que verse de lejos. */
+  orange: { source: 'green_metal_rust', saturation: 3, brightness: 1.25, hue: -72 },
+  orange_cloth: { source: 'rough_linen', saturation: 4.2, brightness: 0.85, hue: 158 },
+  white_cloth: { source: 'rough_linen', saturation: 0.25, brightness: 1.25 },
+  hull: { source: 'green_metal_rust', saturation: 0.3, brightness: 1.05, hue: -20, metal: 0.2 },
   yellow: { source: 'rusty_metal_03', saturation: 0.75, brightness: 0.72, metal: 0.15 },
   /** Pintura de lectores, puertas y tarjetas. */
   paint_green: { source: 'green_metal_rust', saturation: 1.9, brightness: 0.95, hue: 18 },
@@ -89,6 +94,11 @@ const RECIPES: Readonly<Record<string, Recipe>> = {
   scrap_crate: { scans: ['old_military_crate'], looks: ['planks', 'rust', 'worn'] },
   military_crate: { scans: [], looks: ['foam', 'gunmetal', 'olive', 'worn'] },
   elite_crate: { scans: [], looks: ['brass', 'foam', 'gunmetal', 'paint_red', 'worn'] },
+  sentry: { scans: [], looks: ['gunmetal', 'olive', 'rust', 'stone', 'worn', 'yellow'] },
+  pit_engine: { scans: [], looks: ['brass', 'burnt', 'copper', 'gunmetal', 'olive', 'rust', 'worn', 'yellow'] },
+  pit_hopper: { scans: [], looks: ['gunmetal', 'rust', 'stone', 'sulfur', 'worn', 'yellow'] },
+  parcel: { scans: [], looks: ['burnt', 'rust', 'sack', 'string'] },
+  fuel_can: { scans: [], looks: ['gunmetal', 'worn', 'yellow'] },
   ...Object.fromEntries(CARD_COLORS.flatMap((color) => [
     [`card_reader_${color}`, { scans: [], looks: ['gunmetal', `paint_${color}`, 'worn'] }],
     [`security_door_${color}`, { scans: [], looks: ['gunmetal', `paint_${color}`, 'worn'] }],
@@ -127,6 +137,11 @@ const RECIPES: Readonly<Record<string, Recipe>> = {
   ammo_762: { scans: [], looks: ['brass', 'copper', 'string'] },
   leather: { scans: [], looks: ['burnt', 'hide'] },
   animal_fat: { scans: [], looks: ['tallow'] },
+  supply_drop: { scans: [], looks: ['gunmetal', 'hide', 'olive', 'orange', 'planks', 'worn'] },
+  locked_crate: { scans: [], looks: ['burnt', 'gunmetal', 'olive', 'rust', 'worn', 'yellow'] },
+  signal_smoke: { scans: [], looks: ['olive', 'orange', 'worn'] },
+  parachute: { scans: [], looks: ['orange_cloth', 'string', 'white_cloth'] },
+  plane: { scans: [], looks: ['burnt', 'gunmetal', 'hull', 'orange', 'worn'] },
   icon_metal: { scans: [], looks: ['ingot'] },
   icon_sulfur_powder: { scans: [], looks: ['sulfur'] },
   icon_charcoal: { scans: [], looks: ['coal'] },
@@ -219,6 +234,14 @@ export const buildHandfuls = (): Promise<void> => buildItems('arms.py', HANDFULS
 export const buildFood = (): Promise<void> => buildItems('arms.py', [...FOOD, ...MEALS].map((name) => ({ name, limits: MODELS[`models/weapons/${name}.glb`]?.limits ?? [], target: join(ASSETS_DIR, `models/weapons/${name}.glb`) })))
 export const buildArms = (): Promise<void> => buildAll('arms.py')
 export const buildPlaceables = async (): Promise<void> => { await buildAll('placeables.py'); await buildAll('security.py') }
+export const buildEvents = (): Promise<void> => buildAll('events.py')
 export const iconModelPath = (name: string): string => join(rawDir('items'), `${name}.packed.glb`)
 export const buildIconModels = (): Promise<void> =>
   buildItems('arms.py', ICON_MODELS.map((name) => ({ name, limits: [60000], target: iconModelPath(name) })))
+
+/** Solo algunos: `bun tools/assets/src/items.ts sentry parcel`. */
+if (import.meta.main) {
+  const wanted = process.argv.slice(2)
+  const jobs = Object.entries(MODELS).filter(([path, spec]) => spec.script === 'placeables.py' && wanted.some((name) => path.endsWith(`/${name}.glb`)))
+  await buildItems('placeables.py', jobs.map(([path, spec]) => ({ name: path.replace(/^.*\/|\.glb$/g, ''), limits: spec.limits, target: join(ASSETS_DIR, path) })))
+}

@@ -68,6 +68,12 @@ priv fn has_flame(flames: Vec<amon.fauna.Flame>, x: f64, z: f64, depth: u8) -> b
     false
 }
 
+/// Los puestos de intercambio: ningún animal entra ni sigue a quien está adentro.
+pub fn mark_havens(mut g: Core) {
+    g.around.havens.clear()
+    for p in g.terrain.sites.placed { if p.kind == amon.worldgen.SiteKind.TRADING_POST { g.around.havens.push(amon.fauna.Haven { x: p.x, z: p.z, radius: p.radius + amon.sites.POST_MARGIN }) } }
+}
+
 priv fn look_around(mut g: Core, day_time: f64) {
     g.around.people.clear()
     for i in 0..g.players.rows.len() {
@@ -170,24 +176,20 @@ priv fn bite(mut g: Core, animal: u32, target: u32, damage: f64) {
 }
 
 /// Un golpe o un tiro que dio en un animal. A los muertos solo se los junta.
-pub fn strike_animal(mut g: Core, attacker: u32, item: u8, hit: amon.sim.RayHit, distance: f64) -> u8 {
+/// `from_*` = de dónde salió.
+pub fn strike_animal(mut g: Core, attacker: u32, item: u8, hit: amon.sim.RayHit, distance: f64, from_x: f64, from_z: f64) -> u8 {
     let ok = amon.protocol.ActionCode.OK
     impact(mut g, amon.protocol.ImpactKind.FLESH, hit.x, hit.y, hit.z)
     let .Some(i) = g.fauna.at(hit.id) else { return ok }
     let ranged = amon.game.ranged_of(item).is_some()
     if g.fauna.view(i).dead { return if ranged { ok } else { take_from_body(mut g, attacker, hit.id) } }
-    let from_x = hit.x
-    let from_z = hit.z
-    if g.players.at(attacker) is .Some(p) {
-        from_x = g.players.rows[p].state.x
-        from_z = g.players.rows[p].state.z
-    }
     let events = std.mem.take(mut g.happened)
     events.clear()
     let wound = g.fauna.hurt(hit.id, amon.game.compute_damage(item, hit.zone, distance).to_f64(), attacker, from_x, from_z, mut events)
     settle_animals(mut g, mut events)
     let .Some(w) = wound else { return ok }
     g.send(attacker, .HitConfirm { zone: hit.zone, damage: std.num.min(255, w.damage).to_u8(), killed: w.killed })
+    if w.killed && w.fair && g.fauna.at(hit.id) is .Some(k) { note_kill(mut g, attacker, .Some(g.fauna.view(k).kind)) }
     ok
 }
 
@@ -330,6 +332,10 @@ pub fn blast_animals(mut g: Core, pos: amon.protocol.Vec3, bomb: u8, radius: f64
 pub fn hurt_blasted(mut g: Core, hits: Vec<(u32, u32)>, pos: amon.protocol.Vec3, owner: u32) {
     let events = std.mem.take(mut g.happened)
     events.clear()
-    for (id, damage) in hits { let _ = g.fauna.hurt(id, damage.to_f64(), owner, pos.x, pos.z, mut events) }
+    let killed: Vec<u8> = []
+    for (id, damage) in hits {
+        if g.fauna.hurt(id, damage.to_f64(), owner, pos.x, pos.z, mut events) is .Some(w) && w.killed && w.fair && g.fauna.at(id) is .Some(k) { killed.push(g.fauna.view(k).kind) }
+    }
     settle_animals(mut g, mut events)
+    for kind in killed { note_kill(mut g, owner, .Some(kind)) }
 }

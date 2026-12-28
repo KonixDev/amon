@@ -9,8 +9,8 @@ import { PEOPLE } from './player.ts'
 import { WILD } from './wild.ts'
 
 export const MAX_FILE_BYTES = 9 * 1024 * 1024
-/** Con el mundo 3 (nueve parajes, seis monumentos ampliados y nueve objetos sueltos) son unos 227 MB, y la primera persona animada suma 10 hasta que se borren las manos y armas viejas. */
-export const MAX_TOTAL_BYTES = 250 * 1024 * 1024
+/** Con el mundo 3 (nueve parajes, seis monumentos ampliados y nueve objetos sueltos), los eventos y el puesto son unos 236 MB, y la primera persona animada suma 10 hasta que se borren las manos y armas viejas. */
+export const MAX_TOTAL_BYTES = 260 * 1024 * 1024
 
 export interface ModelSpec {
   /** Tope de triángulos por malla: LOD0, LOD1, LOD2. Con tapa, por nivel: cajón y tapa juntos. */
@@ -21,7 +21,7 @@ export interface ModelSpec {
   impostor?: boolean
   clips?: readonly string[]
   /** Con qué script de Blender se arma (los de la etapa 2; ver `items.ts`). */
-  script?: 'arms.py' | 'placeables.py' | 'security.py'
+  script?: 'arms.py' | 'placeables.py' | 'security.py' | 'events.py'
   collider?: Collider
 }
 
@@ -57,11 +57,18 @@ function placed(piece: PieceKind): ModelSpec {
   return { limits: PLACED, script: 'placeables.py', collider: { hx, hy, hz, center: { x: centerX, y: centerY, z: centerZ } } }
 }
 
+/** Lo mismo para las piezas que existen solo en Blood (`blood/game/pieces.blood`): ancho, alto y fondo. */
+function fixed(width: number, height: number, depth: number, limits = PLACED): ModelSpec {
+  return { limits, script: 'placeables.py', collider: { hx: width / 2, hy: height / 2, hz: depth / 2, center: { x: 0, y: height / 2, z: 0 } } }
+}
 /** Lo de las salas cerradas existe solo en Blood: la caja (ancho, alto, fondo) es la de `blood/game/pieces.blood`. */
 export const CARD_COLORS = ['green', 'blue', 'red'] as const
 function secured(width: number, height: number, depth: number, x = 0): ModelSpec {
   return { limits: PLACED, script: 'security.py', collider: { hx: width / 2, hy: height / 2, hz: depth / 2, center: { x, y: height / 2, z: 0 } } }
 }
+/** Pieza que existe solo en Blood (`blood/game/pieces.blood`), con sus medidas enteras. */
+const event = (width: number, height: number, depth: number): ModelSpec =>
+  ({ limits: PLACED, script: 'events.py', collider: { hx: width / 2, hy: height / 2, hz: depth / 2, center: { x: 0, y: height / 2, z: 0 } } })
 
 /** Todo lo que tiene que existir. El test y el manifiesto salen de acá. */
 export const MODELS: Readonly<Record<string, ModelSpec>> = {
@@ -147,6 +154,11 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   'models/props/code_lock.glb': { limits: PLACED, script: 'placeables.py' },
   'models/props/recycler.glb': placed(PieceKind.Recycler),
   'models/props/scrap_crate.glb': { ...placed(PieceKind.ScrapCrate), ...LIDDED },
+  'models/props/sentry.glb': fixed(1.0, 1.5, 1.0, [5000, 1600, 400]),
+  'models/props/pit_engine.glb': fixed(2.0, 1.5, 1.0, [8000, 2400, 500]),
+  'models/props/pit_hopper.glb': fixed(2.0, 1.3, 1.6, [5000, 1600, 400]),
+  'models/props/parcel.glb': fixed(0.6, 0.4, 0.45),
+  'models/props/fuel_can.glb': { limits: PLACED, script: 'placeables.py' },
   'models/weapons/assault_rifle.glb': arm,
   'models/weapons/iodine.glb': { limits: [3000, 1000, 300], script: 'arms.py' },
   'models/props/military_crate.glb': { ...secured(1.1, 0.6, 0.6), ...LIDDED },
@@ -162,6 +174,11 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   'models/props/timed_switch.glb': secured(0.28, 0.42, 0.16),
   'models/props/exit_button.glb': secured(0.2, 0.26, 0.08),
   'models/props/beacon.glb': secured(0.26, 0.22, 0.2),
+  'models/props/supply_drop.glb': event(1.6, 1.3, 1.6),
+  'models/props/locked_crate.glb': event(1.8, 1.1, 1),
+  'models/props/signal_smoke.glb': event(0.24, 0.12, 0.12),
+  'models/props/parachute.glb': { limits: [4000, 1400, 500], script: 'events.py' },
+  'models/props/plane.glb': { limits: [9000, 3000, 900], script: 'events.py' },
   ...Object.fromEntries(PIECES.map((name) => [`models/build/${name}.glb`, piece])),
   // Piel en seis partes y pelo en dos. Los movimientos de todos vienen en la primera.
   ...Object.fromEntries(PEOPLE.map((name) => [`models/player/${name}.glb`, {

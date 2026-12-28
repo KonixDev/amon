@@ -38,6 +38,11 @@ priv fn client_samples() -> Vec<ClientMessage> {
         .TeamOrder { order: TeamOrder.PROMOTE, player_id: 4294967295 },
         .TeamChat("acá, en el faro"),
         .TeamMark { kind: MarkKind.DANGER, id: 3, pos: POS },
+        .Talk(9),
+        .Trade { vendor: 9, offer: 23, count: 10 },
+        .TakeJob { vendor: 9, job: 8 },
+        .FinishJob(4294967295),
+        .DropJob,
         .Drink(ANY_SLOT),
         .Wear { place: 3, slot: 29 },
         .TakeAll,
@@ -99,6 +104,11 @@ priv fn server_samples() -> Vec<ServerMessage> {
         .Blueprints([ItemId.SMG, ItemId.CODE_LOCK]),
         .Claim { state: ClaimState.OWN, upkeep_sec: 86400 },
         .Beds([Bed { piece_id: i.to_u32(), pos: POS, ready_in_ms: 120000 } for i in 0..MAX_BEDS]),
+        .Shop { vendor: 9, kind: 4, offers: [OfferLeft { offer: 3, left: 20 }], jobs: [BoardJob { def: 2, done: true }, BoardJob { def: 5, done: false }], next_ms: 1200000 },
+        .Job { state: JobState.ACTIVE, def: 4, progress: 1, left_ms: 2700000, placed: true, x: -1500.5, z: 2000.25 },
+        .Post { inside: true, marked_ms: 300000 },
+        .Pits([1, 9, 27]),
+        .AnimalCall { id: 77, call: AnimalCall.HOWL, pos: POS },
         .GuardLook { id: 2130706432, rank: GuardRank.HEAVY },
         .GuardSpeak { id: 2130706432, call: GuardCall.RETREAT, pos: POS },
         .Team {
@@ -113,6 +123,8 @@ priv fn server_samples() -> Vec<ServerMessage> {
         .Flying { on: true },
         .Forcing { piece_id: 4294967295, left_ms: 1200, total_ms: 2000 },
         .Doing { id: 4294967295, act: PlayerAct.USE, arg: ItemId.ROAST_MEAT },
+        .Events([EventMark { id: i.to_u32(), kind: EventKind.DROP, phase: EventPhase.COUNTING, x: -1024.5, z: 77.25, radius: 150.0, left_ms: 900000 } for i in 0..MAX_EVENTS]),
+        .Flight { id: 4, kind: EntityKind.PLANE, from: POS, to: Vec3 { x: -1500.5, y: 200.0, z: 0.25 }, elapsed_ms: 0, duration_ms: 4294967295 },
     ]
 }
 
@@ -142,15 +154,22 @@ priv fn patched(data: [u8], at: u64, with: [u8]) -> Vec<u8> {
 test "los ids son los del contrato" {
     let clients = client_samples()
     let servers = server_samples()
-    // Después de los de las etapas 1 y 2, los de la 3: cada fase tiene su tramo reservado.
-    let late_clients = [25u8, 26, 27, 28, 29, 32, 33, 39, 40]
-    let late_servers = [91u8, 92, 98, 99, 100, 101, 102, 109, 110, 111, 112]
-    assert clients.len() == 24 + late_clients.len() && servers.len() == 27 + late_servers.len()
-    for i in 0..clients.len() {
-        let id = if i < 24 { i + 1 } else { late_clients[i - 24].to_u64() }
-        assert clients[i].id() == id && client_bytes(clients[i])[0] == id
-    }
-    for i in 0..servers.len() { assert server_bytes(servers[i])[0] == (if i < 27 { i + 64 } else { late_servers[i - 27].to_u64() }) }
+    // Los que faltan son de otras fases: `docs/DISENO.md` §10.
+    let ids: Vec<u8> = [c.id() for c in clients]
+    for i in 0..clients.len() { assert client_bytes(clients[i])[0] == ids[i] }
+    ids.sort()
+    let want: Vec<u8> = []
+    for i in 1u8..=29 { want.push(i) }
+    for i in 32u8..=40 { want.push(i) }
+    assert ids == want
+    let sent: Vec<u8> = [server_bytes(m)[0] for m in servers]
+    sent.sort()
+    want.clear()
+    for i in 64u8..=92 { want.push(i) }
+    for i in 95u8..=96 { want.push(i) }
+    for i in 98u8..=103 { want.push(i) }
+    for i in 105u8..=112 { want.push(i) }
+    assert sent == want
 }
 
 test "lo que hace otro viaja con su dato, y uno que no va con eso se rechaza" {
@@ -414,7 +433,7 @@ test "cada acción contesta con el id de su mensaje" {
         ActionKind.INTERACT, ActionKind.CHAT, ActionKind.RESPAWN, ActionKind.USE_ITEM, ActionKind.CRAFT, ActionKind.CANCEL_CRAFT,
         ActionKind.UPGRADE, ActionKind.REPAIR, ActionKind.DEMOLISH, ActionKind.USE, ActionKind.CLOSE_CONTAINER, ActionKind.TRANSFER,
         ActionKind.LEARN, ActionKind.DROP_ITEM, ActionKind.RESPAWN_AT, ActionKind.TEAM_INVITE, ActionKind.TEAM_ANSWER, ActionKind.TEAM_ORDER,
-        ActionKind.TEAM_CHAT, ActionKind.TEAM_MARK, ActionKind.DRINK, ActionKind.WEAR, ActionKind.TAKE_ALL,
+        ActionKind.TEAM_CHAT, ActionKind.TEAM_MARK, ActionKind.TALK, ActionKind.TRADE, ActionKind.TAKE_JOB, ActionKind.FINISH_JOB, ActionKind.DROP_JOB, ActionKind.DRINK, ActionKind.WEAR, ActionKind.TAKE_ALL,
     ]
 }
 
@@ -500,4 +519,14 @@ test "una cantidad mentida se rechaza sin pedir memoria" {
 test "js_round redondea como Math.round" {
     assert js_round(0.49999999999999994) == 0.0 && js_round(0.5) == 1.0 && js_round(-0.5) == 0.0 && js_round(-0.51) == -1.0
     assert js_round(-2.5) == -2.0 && js_round(2.5) == 3.0 && js_round(4503599627370497.0) == 4503599627370497.0
+}
+
+test "puesto: topes y números desconocidos" {
+    assert decode_client([35, 9, 0, 0, 0, 255, 255]) == .Some(.Trade { vendor: 9, offer: 255, count: 255 })
+    for id in [34u8, 37] { assert decode_client([id, 1, 0, 0]).is_none() && decode_client([id, 1, 0, 0, 0, 0]).is_none() }
+    assert decode_client([38, 0]).is_none() && decode_client([41]).is_none()
+    // Un renglón de más del tope, o que no están: se rechaza antes de pedir memoria.
+    assert reject_for_free([105, 1, 0, 0, 0, 0, 65, 0]) && reject_for_free([108, 255, 255]) && reject_for_free([108, 4, 0, 1])
+    assert decode_server([106, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_none()
+    assert refuses_server(.Pits(Vec.filled(MAX_PITS + 1, 1)))
 }

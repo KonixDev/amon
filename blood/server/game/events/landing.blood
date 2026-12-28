@@ -1,0 +1,199 @@
+/// Dónde puede caer una caja: en tierra, a cielo abierto, donde se llega caminando y sin nada de nadie abajo.
+namespace amon.server
+
+/// Lo más empinado que se cuenta como camino, en metros por metro: el personaje sube hasta 1,19.
+priv const WALK_GRADE: f64 = 0.85
+/// Metros que tiene que haber sobre el mar.
+priv const DRY: f64 = 1.2
+/// Una caja sola no cae a menos de esto de algo construido, ni del borde de un sitio.
+priv const BASE_GAP: f64 = 60.0
+priv const SITE_GAP: f64 = 25.0
+/// La que pide una señal puede caer entre construcciones, no encima.
+priv const CALLED_GAP: f64 = 6.0
+/// Hasta dónde se corre la que pide una señal, y las que caen solas de un jugador.
+priv const CALLED_REACH: f64 = 120.0
+priv const NEAR_MIN: f64 = 250.0
+priv const NEAR_MAX: f64 = 1400.0
+/// Lejos de la boca de una cueva: ahí el suelo se abre.
+priv const MOUTH_GAP: f64 = 10.0
+/// Media caja y aire para rodearla.
+priv const ROOM: f64 = 2.6
+priv const MAX_TILT: f64 = 0.45
+
+/// Nodos de la grilla gruesa del mundo a los que se llega caminando desde alguna playa de aparición.
+pub struct ReachMap { n: u64, cell: f64, half: f64, open: Vec<bool> }
+
+pub fn ReachMap.new(w: amon.worldgen.World) -> ReachMap {
+    let g: view amon.worldgen.Globals = w.globals
+    let n = g.n.to_u64()
+    let size = w.params.size.to_f64()
+    let m = ReachMap { n, cell: size / (n - 1).to_f64(), half: size / 2.0, open: Vec.filled(n * n, false) }
+    let stack: Vec<u64> = []
+    for i in 0..g.spawns.len() / 3 {
+        let at = m.node(g.spawns[i * 3].to_f64(), g.spawns[i * 3 + 1].to_f64())
+        if !m.open[at] && g.coast[at] > 0.0 {
+            m.open[at] = true
+            stack.push(at)
+        }
+    }
+    let climb = m.cell * WALK_GRADE
+    while stack.try_pop() is .Some(i) {
+        let ix = i % n
+        let iz = i / n
+        for k in 0u64..4 {
+            if (k == 0 && ix == 0) || (k == 1 && ix + 1 == n) || (k == 2 && iz == 0) || (k == 3 && iz + 1 == n) { continue }
+            let j = match k { 0 => i - 1, 1 => i + 1, 2 => i - n, _ => i + n }
+            if m.open[j] || g.coast[j] <= 0.0 || (g.height[j].to_f64() - g.height[i].to_f64()).abs() > climb { continue }
+            m.open[j] = true
+            stack.push(j)
+        }
+    }
+    m
+}
+
+priv fn ReachMap.node(m: ReachMap, x: f64, z: f64) -> u64 {
+    let last = (m.n - 1).to_f64()
+    let ix = ((x + m.half) / m.cell + 0.5).floor().max(0.0).min(last).to_u64()
+    let iz = ((z + m.half) / m.cell + 0.5).floor().max(0.0).min(last).to_u64()
+    iz * m.n + ix
+}
+
+/// ¿Los cuatro nodos de alrededor están al alcance?
+pub fn ReachMap.has(m: ReachMap, x: f64, z: f64) -> bool {
+    if !(x.abs() < m.half && z.abs() < m.half) { return false }
+    let c = m.cell / 2.0
+    for dx in [-c, c] { for dz in [-c, c] { if !m.open[m.node(x + dx, z + dz)] { return false } } }
+    true
+}
+
+/// La altura del suelo si por el relieve ahí se puede: llano, seco y con salida a pie. No mira árboles ni construcciones.
+/// `anywhere` = también en una isla a la que no se llega caminando: quien tiró la señal ya está ahí.
+priv fn level_ground(g: Core, x: f64, z: f64, anywhere: bool) -> Option<f64> {
+    if !anywhere && !g.events.reach.has(x, z) { return .None }
+    if g.terrain.caves.mouth_distance(x, z) < MOUTH_GAP { return .None }
+    let w: view amon.worldgen.World = g.terrain.world
+    let here = amon.worldgen.height_at(w, x, z)
+    if here < DRY || amon.worldgen.water_level_at(w, x, z).is_some() { return .None }
+    let lowest = here
+    let highest = here
+    for d in [(-1.2f64, -1.2f64), (1.2, -1.2), (-1.2, 1.2), (1.2, 1.2)] {
+        let h = amon.worldgen.height_at(w, x + d.0, z + d.1)
+        lowest = lowest.min(h)
+        highest = highest.max(h)
+    }
+    if highest - lowest > MAX_TILT { return .None }
+    // Para salir a pie para casi cualquier lado.
+    let free: u32 = 0
+    for k in 0u32..8 {
+        let (sin, cos) = (k.to_f64() * std.f64.PI / 4.0).sin_cos()
+        let before = here
+        let ok = true
+        for s in 1u32..=4 {
+            let far = s.to_f64() * 4.0
+            let h = amon.worldgen.height_at(w, x + cos * far, z + sin * far)
+            if h < 0.3 || (h - before).abs() > 4.0 * WALK_GRADE { ok = false; break }
+            before = h
+        }
+        if ok { free += 1 }
+    }
+    if free < 6 { return .None }
+    .Some(lowest)
+}
+
+/// ¿Hay algo que puso un jugador a menos de `gap`?
+priv fn built_near(g: Core, x: f64, z: f64, gap: f64) -> bool {
+    let near: Vec<u32> = []
+    g.piece_grid.near(x, z, gap, mut near)
+    for id in near { if g.pieces.at(id) is .Some(i) && amon.game.piece_def(g.pieces.rows[i].piece.piece).group != .World { return true } }
+    false
+}
+
+/// ¿Hay un árbol, una piedra, un edificio o una pieza donde va la caja? Pide sus sectores: hay que haberlos cargado.
+priv fn blocked(mut g: Core, x: f64, z: f64, except: u32) -> bool {
+    let near: Vec<amon.sim.Collider> = []
+    g.terrain.colliders(x - ROOM, z - ROOM, x + ROOM, z + ROOM, mut near)
+    for c in near {
+        if c.id == except && except != 0 { continue }
+        let away = if c.kind == amon.sim.ColliderKind.CYLINDER { (c.x - x).hypot(c.z - z) - c.radius } else { amon.game.flat_distance_to(c, x, z) }
+        if away < ROOM { return true }
+    }
+    false
+}
+
+/// Pide los sectores alrededor de la caja; `true` = ya están.
+priv fn ground_loaded(mut g: Core, x: f64, z: f64) -> bool {
+    let ready = true
+    for dx in [-ROOM, ROOM] {
+        for dz in [-ROOM, ROOM] {
+            if !g.terrain.is_loaded(x + dx, z + dz) { ready = false }
+            g.terrain.want_point(x + dx, z + dz)
+        }
+    }
+    ready
+}
+
+/// Por qué se sigue buscando.
+@derive(Copy, Eq)
+priv enum Search { Found { x: f64, y: f64, z: f64 }, Later, Nowhere }
+
+/// Candidatos por paso: cada uno es un puñado de alturas.
+priv const TRIES_PER_STEP: u32 = 24
+priv const MAX_TRIES: u32 = 4000
+
+/// El candidato número `k`: alrededor de una señal, en espiral; si cae sola, cerca de alguien y si no, en cualquier parte.
+priv fn candidate(mut g: Core, s: Seek) -> (f64, f64) {
+    if s.near {
+        let r = 3.2 + 1.9 * s.tried.to_f64().sqrt()
+        let (sin, cos) = (s.tried.to_f64() * 2.399_963_229_728_653).sin_cos()
+        return (s.x + cos * r, s.z + sin * r)
+    }
+    if s.tried < 1200 && g.players.len() > 0 {
+        let who = (g.events.random.next() * g.players.len().to_f64()).floor().to_u64() % g.players.len()
+        let (sin, cos) = (g.events.random.next() * std.f64.TAU).sin_cos()
+        let r = NEAR_MIN + (NEAR_MAX - NEAR_MIN) * g.events.random.next()
+        return (g.players.rows[who].state.x + cos * r, g.players.rows[who].state.z + sin * r)
+    }
+    let half = g.terrain.half * 0.92
+    ((g.events.random.next() * 2.0 - 1.0) * half, (g.events.random.next() * 2.0 - 1.0) * half)
+}
+
+/// Un paso de búsqueda. Con `Later`, `s` queda donde hay que seguir: el mismo lugar si faltaba cargarlo.
+priv fn search_landing(mut g: Core, mut s: Seek) -> Search {
+    for _ in 0..TRIES_PER_STEP {
+        if s.tried >= MAX_TRIES { return .Nowhere }
+        let (x, z) = s.held ?? candidate(mut g, s)
+        s.held = .None
+        if s.near && (x - s.x).hypot(z - s.z) > CALLED_REACH { return .Nowhere }
+        let .Some(y) = level_ground(g, x, z, s.near) else { s.tried += 1; continue }
+        if !s.near && near_site(g, x, z) { s.tried += 1; continue }
+        // En la zona sin pelea la juntaría cualquiera sin riesgo.
+        if no_build_at(g, x, z) { s.tried += 1; continue }
+        if built_near(g, x, z, if s.near { CALLED_GAP } else { BASE_GAP }) { s.tried += 1; continue }
+        if !ground_loaded(mut g, x, z) {
+            s.held = .Some((x, z))
+            return .Later
+        }
+        if blocked(mut g, x, z, s.smoke) { s.tried += 1; continue }
+        return .Found { x, y, z }
+    }
+    .Later
+}
+
+priv fn near_site(g: Core, x: f64, z: f64) -> bool {
+    for p in g.terrain.sites.placed { if (p.x - x).hypot(p.z - z) < p.radius + SITE_GAP { return true } }
+    false
+}
+
+/// Alguien pudo construir ahí mientras bajaba: el lugar libre más cercano, entre lo que ya está cargado. Si no hay, el mismo.
+priv fn settle_landing(mut g: Core, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    if !blocked(mut g, x, z, 0) { return (x, y, z) }
+    for k in 0u32..700 {
+        let r = 2.0 + 1.9 * k.to_f64().sqrt()
+        let (sin, cos) = (k.to_f64() * 2.399_963_229_728_653).sin_cos()
+        let nx = x + cos * r
+        let nz = z + sin * r
+        let .Some(ny) = level_ground(g, nx, nz, true) else { continue }
+        if g.terrain.is_loaded(nx, nz) && !no_build_at(g, nx, nz) && !built_near(g, nx, nz, CALLED_GAP) && !blocked(mut g, nx, nz, 0) { return (nx, ny, nz) }
+    }
+    (x, y, z)
+}

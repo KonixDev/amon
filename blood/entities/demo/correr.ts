@@ -177,7 +177,7 @@ if (!process.argv.includes('--servir')) {
     console.log('en la lámina, por renglón:', all.join(' '))
   }
   if (process.argv.includes('--guardias')) {
-    const views = ['vigia', 'soldado', 'pesado', 'a-30-m', 'a-60-m', 'armas', 'armas-de-costado', 'doce-jugadores', 'doce-guardias', 'personas', 'personas-vestidas']
+    const views = ['vigia', 'soldado', 'pesado', 'a-30-m', 'a-60-m', 'armas', 'armas-de-costado', 'doce-jugadores', 'doce-guardias', 'personas', 'personas-vestidas', 'vendedores']
     // `--vistas personas,soldado`: solo esas.
     const some = process.argv.includes('--vistas') ? process.argv[process.argv.indexOf('--vistas') + 1]?.split(',') : undefined
     for (const [i, name] of views.entries()) {

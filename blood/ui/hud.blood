@@ -22,7 +22,7 @@ priv fn draw_hud(mut d: Dom, v: ViewState, s: UiState, now: f64) {
         draw_compass(mut d, v, s)
         draw_invitation(mut d, v, s)
         if !full && !zoomed {
-            d.open_key("div", if s.can_take || s.target.is_some() { "crosshair active" } else { "crosshair" }, 2)
+            d.open_key("div", if s.can_take || s.target.is_some() || s.post.near.is_some() { "crosshair active" } else { "crosshair" }, 2)
             d.close()
         }
         if zoomed {
@@ -54,9 +54,11 @@ priv fn draw_hud(mut d: Dom, v: ViewState, s: UiState, now: f64) {
         draw_banner(mut d, s)
     }
     if playing {
-        if s.panel == .None || s.panel == .Chat { draw_center(mut d, v, s) }
+        if s.panel == .None || s.panel == .Chat { draw_center(mut d, v, s, now) }
         draw_claim(mut d, s.claim, now)
+        draw_post_hud(mut d, s, now)
         if s.panel != .Map && !full { draw_clocks(mut d, s, now) }
+        if !full { draw_events(mut d, s, now) }
         d.open_key("div", "gathered", 9)
         for g in s.gathered {
             d.open_key("p", "", g.key)
@@ -215,7 +217,7 @@ priv fn draw_water(mut d: Dom, v: ViewState, s: UiState, fresh: bool) {
 }
 
 /// Lo que pasa cerca de la mira: construir, martillo, juntar, recargar y avisos.
-priv fn draw_center(mut d: Dom, v: ViewState, s: UiState) {
+priv fn draw_center(mut d: Dom, v: ViewState, s: UiState, now: f64) {
     d.open_key("div", "center", 7)
     if s.notice is .Some(notice) {
         d.open_key("p", if notice.code == amon.protocol.ActionCode.OK { "notice done" } else { "notice" }, GIVEN | notice.key)
@@ -232,12 +234,20 @@ priv fn draw_center(mut d: Dom, v: ViewState, s: UiState) {
     }
     // Con la tapa subiendo no hay nada que ofrecer.
     if s.target is .Some(target) && !s.stash.lifting_lid {
-        if target.missing is .Some(what) {
+        if target.shut && target.tap.is_none() {
+            d.open_key("p", "use shut", 5)
+            d.leaf("b", "", piece_name(target.piece))
+            let left: f64 = 0.0
+            for c in s.clocks { if c.piece_id == target.id { left = c.until - now } }
+            d.text(" · ${if left > 0.0 { EventText.opens(clock_left(now + left, now)) } else { EventText.OPENING }}")
+            d.close()
+        } else if target.missing is .Some(what) {
             d.open_key("p", if what == .Running { "use ready" } else { "use lacks" }, 5)
             d.text(RoomText.missing(what, target.level))
             d.close()
         } else if target.tap is .Some(tap) { draw_use(mut d, v, 1, RoomText.verb(tap, target.level), .None, false) }
     }
+    if s.target.is_none() && s.post.near is .Some(near) { draw_use(mut d, v, 5, PostText.talk(near.1), .None, false) }
     if s.can_take { draw_use(mut d, v, 2, HudText.TAKE, .None, false) }
     if s.water is .Some(fresh) { draw_water(mut d, v, s, fresh) }
     if amon.game.slot_at(s.inventory, s.selected).item == amon.protocol.ItemId.TORCH && s.busy.is_none() {
@@ -250,7 +260,7 @@ priv fn draw_center(mut d: Dom, v: ViewState, s: UiState) {
     if s.can_invite { draw_use(mut d, v, 5, TeamText.INVITE_LOOKED, .None, false) }
     if s.target is .Some(target) {
         if target.lock_menu { draw_use(mut d, v, 3, HudText.LOCK_MENU, .Some(LOCK_MENU_MS), s.lifting) }
-        if target.pick_up { draw_use(mut d, v, 4, HudText.PICK_UP, .Some(PICK_UP_MS), s.lifting) }
+        if target.pick_up { draw_use(mut d, v, 4, if target.piece == amon.protocol.PieceKind.PARCEL { PostText.PARCEL } else { HudText.PICK_UP }, .Some(PICK_UP_MS), s.lifting) }
     }
     if s.body_near && !s.can_take && s.target.is_none() {
         d.open_key("div", "build", 8)
@@ -287,6 +297,53 @@ priv fn draw_build(mut d: Dom, v: ViewState, s: UiState, build: BuildHint) {
     d.close()
 }
 
+/// «12:05», redondeado para arriba: en 0:00 ya está.
+priv fn clock_left(until: f64, now: f64) -> str {
+    let seconds = ((until - now) / 1000.0).ceil().max(0.0).min(359999.0).to_u64()
+    let rest = seconds % 60
+    "${seconds / 60}:${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+/// Dónde es un evento, para decirlo: el lugar si es una caja con traba; la celda si es una zona.
+priv fn event_place(s: UiState, m: amon.protocol.EventMark) -> str {
+    if m.kind == amon.protocol.EventKind.LOCKED_CRATE {
+        for site in s.map.sites { if (site.x - m.x).hypot(site.z - m.z) < 30.0 { return "${MapText.site(site.kind)} (${cell_name(s.map.size, m.x, m.z)})" } }
+    }
+    if s.map.size == 0 { "" } else { cell_name(s.map.size, m.x, m.z) }
+}
+priv fn event_class(kind: u8) -> str { if kind == amon.protocol.EventKind.DROP { "drop" } else { "crate" } }
+priv fn event_name(kind: u8) -> str { if kind == amon.protocol.EventKind.DROP { EventText.DROP } else { EventText.CRATE } }
+
+/// Al lado de la caja ya está su reloj grande (`draw_clocks`): no hace falta decirlo dos veces.
+priv fn is_near_crate(s: UiState, kind: u8) -> bool {
+    let piece = if kind == amon.protocol.EventKind.DROP { amon.protocol.PieceKind.SUPPLY_DROP } else { amon.protocol.PieceKind.LOCKED_CRATE }
+    for c in s.clocks { if c.piece == piece { return true } }
+    false
+}
+
+/// Abajo de la brújula: el aviso de lo que acaba de pasar o, si no hay, los eventos en marcha con su cuenta y a cuánto están.
+priv fn draw_events(mut d: Dom, s: UiState, now: f64) {
+    if s.events.is_empty() && s.news.is_none() { return }
+    d.open_key("div", "events", 16)
+    d.attr("role", "status")
+    if s.news is .Some(news) {
+        d.open_key("p", "news ${event_class(news.mark.kind)}", GIVEN | news.key)
+        d.text(EventText.news(news.mark.kind, news.mark.phase, event_place(s, news.mark), clock_left(now + news.mark.left_ms.to_f64(), now)))
+        d.close()
+    }
+    for e in s.events {
+        // Una caja que nadie activó está en el mapa: acá no hace falta que moleste.
+        if e.mark.phase == amon.protocol.EventPhase.IDLE || is_near_crate(s, e.mark.kind) { continue }
+        d.open_key("p", "event ${event_class(e.mark.kind)}", e.mark.id & 0x0fff_ffff)
+        d.leaf("i", "", "")
+        d.leaf("strong", "", event_name(e.mark.kind))
+        d.text(" ${if s.map.size == 0 { "" } else { cell_name(s.map.size, e.mark.x, e.mark.z) }}")
+        d.leaf("span", "", EventText.state(e.mark.phase, clock_left(e.until, now)))
+        d.close()
+    }
+    d.close()
+}
+
 /// Indicador fijo de zona reclamada y mantenimiento.
 priv fn draw_claim(mut d: Dom, claim: ClaimInfo, now: f64) {
     if claim.state == amon.protocol.ClaimState.NONE { return }
@@ -316,6 +373,7 @@ priv fn draw_compass(mut d: Dom, v: ViewState, s: UiState) {
     }
     d.close()
     draw_compass_marks(mut d, v, s, heading)
+    draw_job_bearing(mut d, s, heading)
     d.close()
     draw_compass_team(mut d, s, heading)
     if s.map.size == 0 { return }

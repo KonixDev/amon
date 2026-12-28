@@ -7,6 +7,7 @@
  *   simbolos.jpg            27 símbolos blancos sobre negro, en 7 × 4, en el orden de `SYMBOLS`
  *
  *   bun tools/assets/src/interface.ts <carpeta>
+ *   bun tools/assets/src/interface.ts --rayar signal parcel     # sin lámina: el grabado sale del ícono, rayado por código
  */
 import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
@@ -57,6 +58,34 @@ async function engravings(from: string): Promise<void> {
   console.log(`${names.length} grabados`)
 }
 
+/** Para un objeto que todavía no está en las láminas: el ícono en tinta clara, con rayas que se ensanchan donde hay sombra. */
+async function hatch(name: string): Promise<void> {
+  const { data, info } = await sharp(join(ASSETS_DIR, 'icons', `${name}.webp`)).resize(ENGRAVING_SIZE, ENGRAVING_SIZE, { kernel: 'lanczos3' }).ensureAlpha().raw().toBuffer({ resolveWithObject: true })
+  const size = ENGRAVING_SIZE
+  const light = new Float32Array(size * size)
+  let [low, high] = [1, 0]
+  for (let i = 0; i < size * size; i++) {
+    const at = i * info.channels
+    light[i] = (data[at]! * 0.3 + data[at + 1]! * 0.59 + data[at + 2]! * 0.11) / 255
+    if (data[at + 3]! > 200) { low = Math.min(low, light[i]!); high = Math.max(high, light[i]!) }
+  }
+  const out = Buffer.alloc(size * size * 4)
+  for (let i = 0; i < size * size; i++) {
+    const [x, y] = [i % size, Math.floor(i / size)]
+    const tone = Math.min(1, Math.max(0, (light[i]! - low) / Math.max(high - low, 0.01))) ** 0.75
+    // Dos tramas: una siempre, la cruzada solo en lo más oscuro.
+    const one = Math.abs(((x + y * 0.55) / 4.2) % 1 - 0.5) * 2
+    const two = Math.abs(((x * 0.55 - y + size) / 4.2) % 1 - 0.5) * 2
+    const ink = Math.max(one > 0.35 + tone * 0.95 ? 0.62 : 0, tone < 0.35 && two > 0.45 + tone ? 0.55 : 0)
+    const shade = Math.round(255 * (0.42 + 0.5 * tone) * (1 - ink))
+    out[i * 4] = shade
+    out[i * 4 + 1] = Math.round(shade * 0.985)
+    out[i * 4 + 2] = Math.round(shade * 0.94)
+    out[i * 4 + 3] = data[i * info.channels + 3]!
+  }
+  await sharp(out, { raw: { width: size, height: size, channels: 4 } }).webp({ quality: 80, alphaQuality: 85 }).toFile(join(ensureDir(join(ASSETS_DIR, 'ui/engravings')), `${name}.webp`))
+}
+
 /** Una máscara casi llena, con saltaduras donde la chapa tiene las manchas más oscuras. */
 async function worn(from: string): Promise<void> {
   const size = 512
@@ -89,7 +118,8 @@ async function symbols(from: string): Promise<void> {
   console.log(`${SYMBOLS.length} símbolos`)
 }
 
-if (import.meta.main) {
+if (import.meta.main && process.argv[2] === '--rayar') await Promise.all(process.argv.slice(3).map(hatch))
+else if (import.meta.main) {
   const from = process.argv[2]
   if (from === undefined) throw new Error('Uso: bun tools/assets/src/interface.ts <carpeta con los originales>')
   const ui = join(ASSETS_DIR, 'ui')

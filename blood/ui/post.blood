@@ -1,0 +1,234 @@
+/// El puesto de intercambio y los encargos: el mostrador abierto, el encargo que se lleva y si se está en la zona sin pelea.
+namespace amon.ui
+
+/// Lo que contestó quien atiende. `at` = `Host.now` cuando llegó.
+pub struct ShopView {
+    pub vendor: u32
+    pub kind: u8
+    pub offers: Vec<amon.protocol.OfferLeft> = []
+    pub jobs: Vec<amon.protocol.BoardJob> = []
+    pub next_ms: u32 = 0
+    pub at: f64 = 0.0
+}
+
+@derive(Copy, Eq)
+pub struct JobInfo { pub def: u8, pub progress: u32, pub left_ms: u32, pub placed: bool, pub x: f64, pub z: f64, pub at: f64 }
+
+pub struct PostState {
+    pub shop: Option<ShopView> = .None
+    pub job: Option<JobInfo> = .None
+    pub inside: bool = false
+    /// `Host.now` hasta cuando está marcado; 0 = no lo está.
+    pub marked_until: f64 = 0.0
+    /// Quien atiende y está al alcance: su número y su `VendorKind`.
+    pub near: Option<(u32, u8)> = .None
+    /// Lugares en la lista de sitios de las canteras que están trabajando.
+    pub pits: Vec<u8> = []
+}
+
+pub fn job_def(def: u8) -> Option<amon.game.JobDef> { if def.to_u64() < amon.game.JOBS.len() { .Some(amon.game.JOBS[def]) } else { .None } }
+
+/// Cuánto lleva del encargo: lo que se trae se cuenta de lo que hay encima; el paquete, si ya lo juntó.
+pub fn job_count(s: UiState, job: JobInfo) -> u32 {
+    let .Some(def) = job_def(job.def) else { return 0 }
+    let have = match def.kind {
+        amon.game.JobKind.BRING => amon.game.count_item(s.inventory, def.item)
+        // Uno viejo, de otro encargo, no cuenta: el servidor dice si ya juntó este.
+        amon.game.JobKind.RECOVER => std.num.min(job.progress, amon.game.count_item(s.inventory, amon.protocol.ItemId.PARCEL))
+        _ => job.progress
+    }
+    std.num.min(have, def.count)
+}
+
+priv fn ms_left(total: f64, since: f64, now: f64) -> f64 { (total - (now - since)).max(0.0) }
+
+/// Cuántos cambios entran con lo que tiene y lo que queda, hasta `want`.
+pub fn trades_possible(inventory: Vec<amon.protocol.InventorySlot>, o: amon.game.Offer, left: u8, want: u8) -> u8 {
+    let paid = amon.game.count_item(inventory, o.price.item) / std.num.max(o.price.count, 1)
+    std.num.min(std.num.min(paid, left.to_u32()), std.num.min(want, amon.game.MAX_TRADES).to_u32()).to_u8()
+}
+
+// ——— Mostrador ———
+
+priv fn draw_shop(mut d: Dom, s: UiState, now: f64) {
+    let .Some(shop) = s.post.shop else { return }
+    open_panel(mut d, 25)
+    d.open("div", "shop-wrap")
+    d.open("section", if shop.kind == amon.game.VendorKind.JOBS { "shop jobs" } else { "shop" })
+    d.zone()
+    d.open("header", "")
+    d.open("div", "")
+    d.leaf("h2", "", PostText.vendor(shop.kind))
+    d.leaf("p", "", PostText.greeting(shop.kind))
+    d.close()
+    d.open("p", "purse")
+    item_icon(mut d, amon.protocol.ItemId.SCRAP)
+    d.leaf("b", "", "${amon.game.count_item(s.inventory, amon.protocol.ItemId.SCRAP)}")
+    d.close()
+    d.close()
+    if shop.kind == amon.game.VendorKind.JOBS { draw_board(mut d, s, shop, now) } else {
+        d.open("ul", "offers")
+        for o in shop.offers { if o.offer.to_u64() < amon.game.OFFERS.len() { draw_offer(mut d, s, amon.game.OFFERS[o.offer], o) } }
+        d.close()
+        d.leaf("p", "foot", PostText.RESTOCK)
+    }
+    d.close()
+    d.close()
+    draw_panel_notice(mut d, s)
+    d.close()
+}
+
+priv fn draw_offer(mut d: Dom, s: UiState, o: amon.game.Offer, line: amon.protocol.OfferLeft) {
+    let can = trades_possible(s.inventory, o, line.left, 1) > 0
+    d.open_key("li", if line.left == 0 { "sold" } else if can { "" } else { "poor" }, line.offer.to_u32() + 1)
+    item_icon(mut d, o.give.item)
+    d.open("div", "what")
+    d.leaf("strong", "", if o.give.count > 1 { "${o.give.count} × ${item_name(o.give.item)}" } else { item_name(o.give.item) })
+    d.leaf("small", "", if line.left == 0 { PostText.SOLD_OUT } else { PostText.left(line.left) })
+    d.close()
+    d.open("div", "price")
+    item_icon(mut d, o.price.item)
+    d.leaf("b", "", "${o.price.count}")
+    d.close()
+    d.open("div", "buy")
+    for count in [1u8, 5] {
+        open_button(mut d, if count == 1 { "main" } else { "" }, count.to_u32(), act(Act.TRADE, line.offer.to_u32() << 8 | count.to_u32()))
+        d.flag("disabled", trades_possible(s.inventory, o, line.left, count) < count)
+        d.attr("title", PostText.buy_title(o, count))
+        d.text(if count == 1 { PostText.TRADE } else { "×$count" })
+        d.close()
+    }
+    d.close()
+    d.close()
+}
+
+priv fn draw_reward(mut d: Dom, def: amon.game.JobDef) {
+    d.open("p", "reward")
+    d.leaf("span", "", PostText.REWARD)
+    item_icon(mut d, amon.protocol.ItemId.SCRAP)
+    d.leaf("b", "", "${def.scrap}")
+    if def.bonus.count > 0 {
+        item_icon(mut d, def.bonus.item)
+        d.leaf("b", "", if def.bonus.count > 1 { "${def.bonus.count} × ${item_name(def.bonus.item)}" } else { item_name(def.bonus.item) })
+    }
+    d.close()
+}
+
+priv fn draw_job_bar(mut d: Dom, have: u32, need: u32) {
+    d.open("div", if have >= need { "job-bar full" } else { "job-bar" })
+    d.open("i", "")
+    d.style("transform", "scaleX(${number_text((have.to_f64() / std.num.max(need, 1).to_f64()).min(1.0))})")
+    d.close()
+    d.close()
+}
+
+priv fn draw_board(mut d: Dom, s: UiState, shop: ShopView, now: f64) {
+    if s.post.job is .Some(job) && job_def(job.def) is .Some(def) {
+        let have = job_count(s, job)
+        d.open_key("div", "job own", 1)
+        d.leaf("strong", "", PostText.job(def))
+        d.leaf("small", "", PostText.time_left(ms_left(job.left_ms.to_f64(), job.at, now)))
+        draw_job_bar(mut d, have, def.count)
+        d.leaf("p", "", PostText.progress(def, have))
+        draw_reward(mut d, def)
+        d.open("div", "buy")
+        open_button(mut d, "main", 1, act(Act.FINISH_JOB, 0))
+        d.flag("disabled", have < def.count)
+        d.text(PostText.FINISH)
+        d.close()
+        text_button(mut d, "", 2, act(Act.DROP_JOB, 0), PostText.DROP)
+        d.close()
+        d.close()
+    } else {
+        for j in shop.jobs {
+            let .Some(def) = job_def(j.def) else { continue }
+            d.open_key("div", if j.done { "job done" } else { "job" }, 10 + j.def.to_u32())
+            d.leaf("strong", "", PostText.job(def))
+            d.leaf("p", "", PostText.job_help(def))
+            draw_reward(mut d, def)
+            d.open("div", "buy")
+            open_button(mut d, "main", 1, act(Act.TAKE_JOB, j.def.to_u32()))
+            d.flag("disabled", j.done)
+            d.text(if j.done { PostText.DONE } else { PostText.TAKE })
+            d.close()
+            d.leaf("small", "", PostText.minutes(def.minutes))
+            d.close()
+            d.close()
+        }
+    }
+    d.open_key("p", "foot", 5)
+    d.text(PostText.next_board(ms_left(shop.next_ms.to_f64(), shop.at, now)))
+    d.close()
+}
+
+/// Lo que manda cada botón del mostrador.
+pub fn Ui.post_event(mut u: Ui, s: UiState, what: u32, which: u32) {
+    let .Some(shop) = s.post.shop else {
+        if what == Act.DROP_JOB { u.commands.push(.DropJob) }
+        return
+    }
+    match what {
+        Act.TRADE => { u.commands.push(.Trade { vendor: shop.vendor, offer: (which >> 8).to_u8(), count: (which & 255).to_u8() }) }
+        Act.TAKE_JOB => { u.commands.push(.TakeJob { vendor: shop.vendor, job: which.to_u8() }) }
+        Act.FINISH_JOB => { u.commands.push(.FinishJob { vendor: shop.vendor }) }
+        Act.DROP_JOB => { u.commands.push(.DropJob) }
+        _ => {}
+    }
+}
+
+// ——— Jugando ———
+
+/// Arriba a la izquierda: el encargo en curso. Al lado de la zona: si acá no se pelea, o si quedó marcado.
+priv fn draw_post_hud(mut d: Dom, s: UiState, now: f64) {
+    if s.post.job is .Some(job) && job_def(job.def) is .Some(def) {
+        let have = job_count(s, job)
+        let done = have >= def.count
+        d.open_key("div", if done { "job-hud done" } else { "job-hud" }, 20)
+        d.leaf("small", "", PostText.HUD_TITLE)
+        d.leaf("strong", "", if done { PostText.GO_BACK } else { PostText.job(def) })
+        draw_job_bar(mut d, have, def.count)
+        d.open("p", "")
+        d.leaf("b", "", PostText.count(def, have))
+        if job.placed && !done { d.leaf("span", "", PostText.away((job.x - s.at.x).hypot(job.z - s.at.z), bearing_point(s.at.x, s.at.z, job.x, job.z))) }
+        d.leaf("em", "", seconds_text(ms_left(job.left_ms.to_f64(), job.at, now)))
+        d.close()
+        d.close()
+    }
+    let marked = s.post.marked_until - now
+    if marked > 0.0 || s.post.inside {
+        d.open_key("div", if marked > 0.0 { "zone marked" } else { "zone" }, 21)
+        d.attr("role", "status")
+        d.leaf("strong", "", if marked > 0.0 { PostText.MARKED } else { PostText.SAFE })
+        d.leaf("span", "", if marked > 0.0 { seconds_text(marked) } else { PostText.SAFE_HELP })
+        d.close()
+    }
+}
+
+/// Rumbo de un punto, en octavos desde el norte hacia el este.
+priv fn bearing_point(x0: f64, z0: f64, x: f64, z: f64) -> u64 {
+    let turn = std.f64.atan2(x - x0, z0 - z) / std.f64.TAU * 8.0
+    ((turn + 8.5).floor().to_u64()) % 8
+}
+
+/// La marca del encargo en la brújula.
+priv fn draw_job_bearing(mut d: Dom, s: UiState, heading: f64) {
+    let .Some(job) = s.post.job else { return }
+    if !job.placed { return }
+    let bearing = std.f64.atan2(job.x - s.at.x, s.at.z - job.z) * (180.0 / std.f64.PI)
+    let turn = (bearing - heading + 900.0).rem_euclid(360.0) - 180.0
+    if turn.abs() > 60.0 { return }
+    d.open_key("em", "job-mark", 99)
+    d.style("transform", "translateX(${px(turn * COMPASS_SCALE)})")
+    d.leaf("i", "", "!")
+    d.close()
+}
+/// Y en el mapa.
+priv fn draw_job_place(mut d: Dom, v: MapView, s: UiState) {
+    let .Some(job) = s.post.job else { return }
+    if !job.placed { return }
+    d.open_key("div", "atlas-job", 900)
+    place(mut d, job.x * v.scale, job.z * v.scale)
+    d.leaf("i", "", "!")
+    d.leaf("span", "", PostText.HUD_TITLE)
+    d.close()
+}

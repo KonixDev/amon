@@ -7,6 +7,7 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeou
 const COMMANDS = [
   'look', 'select', 'reload', 'interact', 'piece', 'move', 'craft', 'cancelCraft', 'learn', 'open', 'useAction', 'toggle', 'upgrade', 'repair',
   'demolish', 'authorize', 'lock', 'unlock', 'transfer', 'place', 'drop', 'chat', 'respawn', 'rightClick',
+  'talk', 'trade', 'takeJob', 'finishJob', 'dropJob',
 ] as const
 
 export function exposeForTests(module: Module, scripted: boolean): void {
@@ -17,8 +18,10 @@ export function exposeForTests(module: Module, scripted: boolean): void {
     get marks() { return ask('marks') },
     player: () => ask('player'),
     map: () => ask('map'),
+    post: () => ask('post'),
     team: () => ask('team'),
     caves: () => ask('caves'),
+    events: () => ask('events'),
   }
   Object.assign(window, { __amon: handle })
   // Prueba de rendimiento (`/?benchmark=1`): lo que lee `scripts/benchmark.ts`.

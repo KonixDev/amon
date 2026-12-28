@@ -1,0 +1,157 @@
+/// Los eventos del lado de quien juega: dónde va cada avión y cada paracaídas, cuánto falta para cada caja y qué se avisa.
+namespace amon.client
+
+const MAX_SKY: u64 = 32
+/// Cada tramo de motor y de humo dura el doble que esto: se pisan y no se corta.
+const HUM_EVERY_MS: f64 = 600.0
+const BEEP_EVERY_MS: f64 = 1500.0
+const NEWS_MS: f64 = 9000.0
+/// m/s del sonido, para que el motor suba y baje de tono al pasar.
+const SOUND_SPEED: f64 = 340.0
+
+@derive(Copy)
+priv struct SkyFlight { id: u32, kind: u8, from: amon.protocol.Vec3, to: amon.protocol.Vec3, start: f64, duration: f64 }
+
+pub struct EventSky {
+    flights: Vec<SkyFlight> = []
+    next_hum: f64 = 0.0
+    next_beep: f64 = 0.0
+    /// Ya llegó la primera lista: lo de después es novedad.
+    known: bool = false
+}
+
+pub fn EventSky.len(s: EventSky) -> u64 { s.flights.len() }
+
+/// Dónde está a la hora `now`, y qué parte del viaje lleva (más de 1 = llegó).
+priv fn SkyFlight.at(f: SkyFlight, now: f64) -> (amon.protocol.Vec3, f64) {
+    let t = if f.duration > 0.0 { ((now - f.start) / f.duration).max(0.0) } else { 1.0 }
+    let k = t.min(1.0)
+    (amon.protocol.Vec3 { x: f.from.x + (f.to.x - f.from.x) * k, y: f.from.y + (f.to.y - f.from.y) * k, z: f.from.z + (f.to.z - f.from.z) * k }, t)
+}
+
+/// Empieza un viaje. Un avión arranca y termina afuera del mundo: el tope es más ancho que para lo demás.
+pub fn Game.flight(mut g: Game, id: u32, kind: u8, from: amon.protocol.Vec3, to: amon.protocol.Vec3, elapsed_ms: u32, duration_ms: u32, now: f64) {
+    for v in [from, to] { if !(v.x.abs() < 20000.0 && v.y.abs() < 5000.0 && v.z.abs() < 20000.0) { return } }
+    if g.sky.flights.len() >= MAX_SKY || duration_ms > 1_000_000 { return }
+    g.sky.flights.retain { f => f.id != id }
+    g.sky.flights.push(SkyFlight { id, kind, from, to, start: now - elapsed_ms.to_f64(), duration: duration_ms.to_f64() })
+}
+
+pub fn Game.clear_events(mut g: Game) {
+    g.sky = EventSky {}
+    g.ui.events.clear()
+    g.ui.news = .None
+}
+
+/// La lista entera de lo que hay. Lo que cambió respecto de la anterior se anuncia; la primera, no: ya estaba.
+pub fn Game.set_events(mut g: Game, marks: Vec<amon.protocol.EventMark>, now: f64) {
+    let news: Option<amon.protocol.EventMark> = .None
+    for m in marks {
+        if !(m.x.abs() < 20000.0 && m.z.abs() < 20000.0 && m.radius >= 0.0 && m.radius < 2000.0) { return }
+        let before: u8 = 0
+        for e in g.ui.events { if e.mark.id == m.id { before = e.mark.phase } }
+        if m.phase != before && m.phase != amon.protocol.EventPhase.FALLING { news = .Some(m) }
+    }
+    g.ui.events.clear()
+    for m in marks { g.ui.events.push(amon.ui.EventView { mark: m, until: now + m.left_ms.to_f64() }) }
+    if g.sky.known && news is .Some(mark) {
+        let key = next_key(mut g)
+        g.ui.news = .Some(amon.ui.EventNews { key, until: now + NEWS_MS, mark })
+        if mark.kind == amon.protocol.EventKind.LOCKED_CRATE { g.sounds.play(Sound.ALARM, .None, 1.0) }
+    }
+    g.sky.known = true
+}
+
+/// Mueve y hace sonar lo que hay en el aire, y las cajas que están por abrirse.
+pub fn Game.step_sky(mut g: Game, now: f64) {
+    let hum = now >= g.sky.next_hum
+    if hum { g.sky.next_hum = now + HUM_EVERY_MS }
+    let i = g.sky.flights.len()
+    while i > 0 {
+        i -= 1
+        let f = g.sky.flights[i]
+        let (at, t) = f.at(now)
+        let done = (now - f.start - f.duration) / 1000.0
+        let over = if f.kind == amon.protocol.EntityKind.PLANE { t >= 1.0 } else { done > amon.entities.COLLAPSE_SECONDS }
+        if over {
+            let _ = g.sky.flights.try_remove(i)
+            for e in mut g.entities { e.skies.remove(f.id) }
+            continue
+        }
+        let dx = f.to.x - f.from.x
+        let dz = f.to.z - f.from.z
+        let yaw = if f.kind == amon.protocol.EntityKind.PLANE { std.f64.atan2(-dx, -dz) } else { amon.game.drop_yaw(f.id) }
+        for e in mut g.entities { e.skies.set(amon.entities.SkyView { id: f.id, kind: f.kind, x: at.x, y: at.y, z: at.z, yaw, t: t.min(1.0), done: done.max(0.0) }) }
+        if hum && f.kind == amon.protocol.EntityKind.PLANE {
+            let speed = dx.hypot(dz) / std.f64.max(f.duration / 1000.0, 1.0)
+            let s = g.predictor.state
+            let away = length3(amon.protocol.Vec3 { x: at.x - s.x, y: at.y - s.y, z: at.z - s.z })
+            let along = dx.hypot(dz)
+            // Lo rápido que se acerca: del ángulo entre su rumbo y quien escucha.
+            let closing = if away > 1.0 && along > 1.0 { speed * ((s.x - at.x) * dx + (s.z - at.z) * dz) / (away * along) } else { 0.0 }
+            g.sounds.hum(Sound.ENGINE, at, SOUND_SPEED / std.f64.max(SOUND_SPEED - closing, 100.0))
+        }
+    }
+    let beep = now >= g.sky.next_beep
+    if beep { g.sky.next_beep = now + BEEP_EVERY_MS }
+    if !hum && !beep { return }
+    let s = g.predictor.state
+    let near: Vec<amon.game.PlacedPiece> = []
+    amon.game.BuildWorld.pieces_near(g.scene.world, s.x, s.z, 60.0, mut near)
+    for p in near {
+        let at = amon.protocol.Vec3 { y: p.pos.y + 0.6, ..p.pos }
+        if hum && p.piece == amon.protocol.PieceKind.SIGNAL_SMOKE { g.sounds.hum(Sound.HISS, at, 1.0) }
+        if beep && p.piece == amon.protocol.PieceKind.LOCKED_CRATE && p.state & amon.protocol.PieceState.ON != 0 { g.sounds.play(Sound.BEEP, .Some(at), 1.6) }
+    }
+}
+
+/// Para las pruebas: lo que hay en el cielo, las marcas y las cuentas.
+pub fn Game.events_json(g: Game, now: f64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("flights")
+    w.begin_array()
+    for f in g.sky.flights {
+        let (at, t) = f.at(now)
+        w.begin_object()
+        w.field_u64("kind", f.kind.to_u64())
+        w.field_f64("x", at.x)
+        w.field_f64("y", at.y)
+        w.field_f64("z", at.z)
+        w.field_f64("t", t)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("marks")
+    w.begin_array()
+    for e in g.ui.events {
+        w.begin_object()
+        w.field_u64("kind", e.mark.kind.to_u64())
+        w.field_u64("phase", e.mark.phase.to_u64())
+        w.field_f64("x", e.mark.x)
+        w.field_f64("z", e.mark.z)
+        w.field_f64("left", (e.until - now).max(0.0))
+        w.end_object()
+    }
+    w.end_array()
+    w.key("pieces")
+    w.begin_array()
+    let near: Vec<amon.game.PlacedPiece> = []
+    let s = g.predictor.state
+    amon.game.BuildWorld.pieces_near(g.scene.world, s.x, s.z, amon.config.RADIUS_BUILDINGS, mut near)
+    for p in near {
+        if !amon.game.is_event_crate(p.piece) && p.piece != amon.protocol.PieceKind.SIGNAL_SMOKE { continue }
+        w.begin_object()
+        w.field_u64("id", p.id.to_u64())
+        w.field_u64("piece", p.piece.to_u64())
+        w.field_u64("state", p.state.to_u64())
+        w.field_f64("x", p.pos.x)
+        w.field_f64("y", p.pos.y)
+        w.field_f64("z", p.pos.z)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_bool("news", g.ui.news.is_some())
+    w.end_object()
+    w.finish()
+}

@@ -1,0 +1,201 @@
+/// Lo que cruza el cielo y el humo de las señales: el avión con sus hélices, la caja colgada del paracaídas y la columna de
+/// humo de color. Los modelos se piden recién cuando hacen falta.
+namespace amon.entities
+
+/// Un avión o un paracaídas en este cuadro. `done` = segundos desde que terminó su viaje (el paracaídas se desinfla).
+@derive(Copy, Eq)
+pub struct SkyView { pub id: u32, pub kind: u8, pub x: f64, pub y: f64, pub z: f64, pub yaw: f64, pub t: f64, pub done: f64 = 0.0 }
+
+/// Segundos que tarda en caer la tela.
+pub const COLLAPSE_SECONDS: f64 = 4.5
+/// Desde acá alcanza con el nivel liviano: hasta ahí, cada cuerda cuenta.
+const SKY_FAR: f64 = 420.0
+
+const PUFFS: u64 = 220
+const PUFF_LIFE: f64 = 13.0
+const PUFFS_PER_SECOND: f64 = 9.0
+/// Naranja quemado: se distingue del humo de una explosión y de cualquier atardecer.
+const SIGNAL_COLOR: u32 = 0xd95a2b
+
+@derive(Copy)
+priv struct Puff3 { at: amon.gfx.Vec3 = amon.gfx.Vec3 {}, age: f64 = 1.0e9, size: f64 = 1.0, turn: f64 = 0.0, tone: f64 = 1.0 }
+@derive(Copy)
+priv struct Plume { id: u32, at: amon.gfx.Vec3, wait: f64 = 0.0 }
+
+pub struct Skies {
+    views: Vec<SkyView> = []
+    plumes: Vec<Plume> = []
+    puffs: Vec<Puff3>
+    next: u64 = 0
+    /// Avión, paracaídas, caja y señal: lugar en la biblioteca, y las mallas de cerca y de lejos.
+    entry: [Option<u64>; 4] = [.None; 4]
+    near: [Vec<ModelPart>; 4] = [[], [], [], []]
+    far: [Vec<ModelPart>; 4] = [[], [], [], []]
+    made: [bool; 4] = [false; 4]
+    blade: u32 = 0
+    blade_look: u32 = 0
+    clock: f64 = 0.0
+}
+const PLANE: u64 = 0
+const CHUTE: u64 = 1
+const CRATE: u64 = 2
+pub const SKY_SIGNAL: u64 = 3
+const SKY_PATHS: [str; 4] = ["models/props/plane.glb", "models/props/parachute.glb", "models/props/supply_drop.glb", "models/props/signal_smoke.glb"]
+
+pub fn Skies.new() -> Skies { Skies { puffs: Vec.filled(PUFFS, Puff3 {}) } }
+
+pub fn Skies.set(mut s: Skies, v: SkyView) {
+    for i in 0..s.views.len() { if s.views[i].id == v.id { s.views[i] = v; return } }
+    s.views.push(v)
+}
+pub fn Skies.remove(mut s: Skies, id: u32) { s.views.retain({ v => v.id != id }) }
+pub fn Skies.time(s: Skies) -> f64 { s.clock }
+pub fn Skies.count(s: Skies) -> u64 { s.views.len() }
+pub fn Skies.smoking(s: Skies) -> u64 { s.plumes.len() }
+pub fn Skies.clear(mut s: Skies) {
+    s.views.clear()
+    s.plumes.clear()
+    for p in mut s.puffs { p.age = 1.0e9 }
+}
+
+/// Empieza a echar humo. La columna ya viene armada: el que llega tarde la ve entera.
+pub fn Skies.light(mut s: Skies, id: u32, x: f64, y: f64, z: f64, fresh: bool, mut dice: Dice) {
+    for p in s.plumes { if p.id == id { return } }
+    let at = amon.gfx.vec3(x, y + 0.12, z)
+    s.plumes.push(Plume { id, at })
+    if fresh { return }
+    let n = (PUFF_LIFE * PUFFS_PER_SECOND).to_u64()
+    for k in 0..n {
+        let age = k.to_f64() / PUFFS_PER_SECOND
+        s.emit(at, mut dice)
+        let last = (s.next + PUFFS - 1) % PUFFS
+        let t: f64 = 0.0
+        while t < age {
+            s.puffs[last] = drift(s.puffs[last], 0.1)
+            t += 0.1
+        }
+    }
+}
+/// Se apagó: lo que ya salió se sigue yendo.
+pub fn Skies.put_out(mut s: Skies, id: u32) { s.plumes.retain({ p => p.id != id }) }
+
+priv fn Skies.emit(mut s: Skies, at: amon.gfx.Vec3, mut dice: Dice) {
+    let a = dice.roll() * std.f64.TAU
+    let r = dice.roll() * 0.15
+    s.puffs[s.next] = Puff3 { at: amon.gfx.vec3(at.x + a.cos() * r, at.y, at.z + a.sin() * r), age: 0.0, size: 0.55 + dice.roll() * 0.9, turn: a, tone: 0.5 + dice.roll() * 0.62 }
+    s.next = (s.next + 1) % PUFFS
+}
+
+/// Sale con fuerza, se frena, y el viento se lo lleva cada vez más de costado.
+priv fn drift(p: Puff3, dt: f64) -> Puff3 {
+    let up = 1.5 + 4.2 * (-p.age * 0.35).exp()
+    let push = 0.25 + 1.5 * (1.0 - (-p.age * 0.3).exp())
+    let curl = (p.age * 0.9 + p.turn).sin() * (0.35 + p.age * 0.09)
+    Puff3 { at: amon.gfx.vec3(p.at.x + (push * 0.86 + curl * 0.5) * dt, p.at.y + up * dt, p.at.z + (push * 0.5 - curl * 0.86) * dt), age: p.age + dt, ..p }
+}
+
+/// ¿Ya se puede dibujar? Lo pide si hace falta.
+pub fn Skies.ready(mut s: Skies, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, mut l: Library, which: u64) -> bool needs { amon.web.Gl } {
+    if s.made[which] { return true }
+    let entry = s.entry[which] ?? l.want_kit(mut a, SKY_PATHS[which])
+    s.entry[which] = .Some(entry)
+    let arrival = l.arrival(mut a, entry)
+    if arrival == .Loading { return false }
+    if arrival == .Here {
+        s.near[which] = whole_size(l.parts(mut r, entry, 0, true, 0))
+        s.far[which] = whole_size(l.parts(mut r, entry, 2, true, 0))
+    }
+    s.made[which] = true
+    true
+}
+/// Acá nada va achicado a la palma de la mano.
+priv fn whole_size(parts: Vec<ModelPart>) -> Vec<ModelPart> { [ModelPart { place: amon.gfx.Mat4.identity(), ..p } for p in parts] }
+
+pub fn Skies.draw_signal(s: Skies, mut r: amon.gfx.Renderer, at: amon.gfx.Mat4) needs { amon.web.Gl } {
+    for p in s.near[SKY_SIGNAL] { r.push(amon.gfx.Draw { mesh: p.mesh, material: p.material, matrix: at, cast: amon.gfx.CAST_ALL }) }
+}
+
+priv fn draw_parts(mut r: amon.gfx.Renderer, parts: Vec<ModelPart>, m: amon.gfx.Mat4) needs { amon.web.Gl } {
+    for p in parts { r.push(amon.gfx.Draw { mesh: p.mesh, material: p.material, matrix: m, cast: amon.gfx.CAST_ALL }) }
+}
+
+pub fn Skies.frame(mut s: Skies, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, mut l: Library, look: EffectLook, mut dice: Dice, dt: f64) needs { amon.web.Gl } {
+    s.clock += dt
+    let eye = r.camera.position
+    for i in 0..s.views.len() {
+        let v = s.views[i]
+        let at = amon.gfx.vec3(v.x, v.y, v.z)
+        let far = eye.distance(at) > SKY_FAR
+        if v.kind == amon.protocol.EntityKind.PLANE {
+            if s.ready(mut r, mut a, mut l, PLANE) { s.draw_plane(mut r, v, far) }
+        } else {
+            let whole = s.ready(mut r, mut a, mut l, CHUTE)
+            let crate = s.ready(mut r, mut a, mut l, CRATE)
+            // La caja en el suelo ya es una pieza: la dibuja quien dibuja las piezas.
+            if crate && v.done <= 0.0 { draw_parts(mut r, if far { s.far[CRATE] } else { s.near[CRATE] }, hanging(v, s.clock)) }
+            if whole { draw_parts(mut r, if far { s.far[CHUTE] } else { s.near[CHUTE] }, hanging(v, s.clock).mul(folded(v.done))) }
+        }
+    }
+    for i in 0..s.plumes.len() {
+        s.plumes[i].wait -= dt
+        while s.plumes[i].wait <= 0.0 {
+            s.plumes[i].wait += 1.0 / PUFFS_PER_SECOND
+            s.emit(s.plumes[i].at, mut dice)
+        }
+    }
+    // De noche el humo no alumbra: toma la luz que hay.
+    let light = r.light.key_color.scale(0.16 * r.light.key_direction.y.max(0.0).sqrt()).add(r.light.sky.scale(0.55))
+    let tint = amon.gfx.color(SIGNAL_COLOR)
+    for i in 0..PUFFS {
+        let p = s.puffs[i]
+        if p.age >= PUFF_LIFE { continue }
+        p = drift(p, dt)
+        s.puffs[i] = p
+        let k = (p.age / PUFF_LIFE).min(1.0)
+        let size = p.size * (0.7 + 8.5 * k.sqrt() * (0.35 + 0.65 * k))
+        let color = amon.gfx.vec3(tint.x * light.x * p.tone, tint.y * light.y * p.tone, tint.z * light.z * p.tone)
+        look.sprite(mut r, look.smoke, p.at, size, size, color, 0.46 * (p.age * 4.0).min(1.0) * (1.0 - k).pow(1.2))
+    }
+}
+
+/// Colgada de la tela: se hamaca, y al llegar queda derecha y con el giro de la pieza.
+priv fn hanging(v: SkyView, clock: f64) -> amon.gfx.Mat4 {
+    let calm = (1.0 - v.t) * 8.0
+    let sway = 0.10 * calm.min(1.0)
+    let base = amon.gfx.vec3(v.x, v.y, v.z)
+    let lean = amon.gfx.Quat.from_euler_xyz((clock * 1.1).sin() * sway, 0.0, (clock * 0.83 + 1.0).sin() * sway)
+    let turn = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 1.0, 0.0), v.yaw + (1.0 - v.t) * 2.5)
+    // El eje está arriba, en la tela.
+    let pivot = amon.gfx.vec3(0.0, 13.0, 0.0)
+    amon.gfx.Mat4.compose(base.add(pivot), lean.mul(turn), ONE).mul(amon.gfx.Mat4.translation(pivot.scale(-1.0)))
+}
+
+/// La tela cuando ya no la sostiene el aire: baja, se achata y se corre con el viento.
+priv fn folded(done: f64) -> amon.gfx.Mat4 {
+    if done <= 0.0 { return amon.gfx.Mat4.identity() }
+    let k = (done / COLLAPSE_SECONDS).min(1.0)
+    let down = k * k * (3.0 - 2.0 * k)
+    let tip = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.4, 0.0, -0.9).normalize(), down * 0.35)
+    amon.gfx.Mat4.compose(amon.gfx.vec3(3.0 * down, 0.0, 1.6 * down), tip, amon.gfx.vec3(1.0 - 0.15 * down, 1.0 - 0.97 * down, 1.0 - 0.15 * down))
+}
+
+/// El modelo mide 26 m; así queda como un carguero y se lo distingue a dos kilómetros.
+const PLANE_SIZE: f64 = 1.6
+const ENGINE_X: f64 = 4.3
+const ENGINE_Z: f64 = -3.62
+priv fn Skies.draw_plane(mut s: Skies, mut r: amon.gfx.Renderer, v: SkyView, far: bool) needs { amon.web.Gl } {
+    // Apenas se balancea: no es una foto pasando.
+    let lean = amon.gfx.Quat.from_euler_xyz((s.clock * 0.31).sin() * 0.012, 0.0, (s.clock * 0.47).sin() * 0.03)
+    let m = amon.gfx.Mat4.compose(amon.gfx.vec3(v.x, v.y, v.z), amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 1.0, 0.0), v.yaw).mul(lean), amon.gfx.vec3(PLANE_SIZE, PLANE_SIZE, PLANE_SIZE))
+    draw_parts(mut r, if far { s.far[PLANE] } else { s.near[PLANE] }, m)
+    if s.blade == 0 {
+        s.blade = r.geometry(amon.gfx.box_geometry(4.3, 0.24, 0.07), amon.gfx.TRIANGLES)
+        s.blade_look = r.material(weathered(standard_look("helice", 0x23211f, 0.6, 0.3), .Kit))
+    }
+    for side in [-1.0f64, 1.0] {
+        for k in 0u32..2 {
+            let turn = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 0.0, 1.0), s.clock * 23.0 * side + k.to_f64() * std.f64.PI / 2.0)
+            r.push(amon.gfx.Draw { mesh: s.blade, material: s.blade_look, matrix: m.mul(amon.gfx.Mat4.compose(amon.gfx.vec3(ENGINE_X * side, 0.0, ENGINE_Z), turn, ONE)) })
+        }
+    }
+}

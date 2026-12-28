@@ -1,0 +1,151 @@
+/// Encargos: qué se pide, qué se paga y cómo se avanza. Cada jugador lleva uno por vez. El tablero cambia cada
+/// `BOARD_MS` y sale de la semilla y de la hora: no se guarda, y es el mismo para todos.
+namespace amon.game
+
+pub struct JobKind {}
+/// Traer materiales: se entregan al cobrar.
+pub const JobKind.BRING: u8 = 1
+/// Recuperar un paquete de un lugar y traerlo.
+pub const JobKind.RECOVER: u8 = 2
+/// Estar al lado de la pala de una cantera mientras trabaja, en segundos.
+pub const JobKind.RUN_PIT: u8 = 3
+/// Bajar lo que dice `prey`, uno o alguien de su equipo que esté cerca.
+pub const JobKind.HUNT: u8 = 4
+/// Estar vivo al lado de una caja con traba cuando se abre.
+pub const JobKind.HOLD_CRATE: u8 = 5
+
+/// Qué hay que cazar.
+pub struct Prey {}
+pub const Prey.ANIMAL: u8 = 0
+/// Lobos, de los dos.
+pub const Prey.WOLF: u8 = 1
+pub const Prey.GUARD: u8 = 2
+
+/// `count` = unidades, o segundos en `RUN_PIT`. `prey`, solo en `HUNT`. `scrap` y `bonus` se pagan juntos.
+@derive(Copy, Eq)
+pub struct JobDef { pub kind: u8, pub item: u8 = 0, pub prey: u8 = 0, pub count: u32, pub scrap: u32, pub bonus: Cost = Cost {}, pub minutes: f64 }
+
+priv fn bring(item: u8, count: u32, scrap: u32, bonus: Cost) -> JobDef { JobDef { kind: JobKind.BRING, item, count, scrap, bonus, minutes: 40.0 } }
+priv fn cost_or(item: u8, count: u32) -> Cost { Cost { item, count } }
+
+/// El lugar en la tabla viaja por red y se guarda en la partida: se agrega al final.
+pub const JOBS: [JobDef; 13] = [
+    bring(amon.protocol.ItemId.WOOD, 2000, 50, cost_or(amon.protocol.ItemId.BANDAGE, 3)),
+    bring(amon.protocol.ItemId.STONE, 2000, 50, cost_or(amon.protocol.ItemId.ARROW, 20)),
+    bring(amon.protocol.ItemId.CLOTH, 200, 45, cost_or(amon.protocol.ItemId.SYRINGE, 1)),
+    bring(amon.protocol.ItemId.METAL, 300, 60, cost_or(amon.protocol.ItemId.AMMO_9MM, 16)),
+    JobDef { kind: JobKind.RECOVER, item: amon.protocol.ItemId.PARCEL, count: 1, scrap: 110, bonus: Cost { item: amon.protocol.ItemId.SYRINGE, count: 2 }, minutes: 45.0 },
+    JobDef { kind: JobKind.RECOVER, item: amon.protocol.ItemId.PARCEL, count: 1, scrap: 90, bonus: Cost { item: amon.protocol.ItemId.AMMO_9MM, count: 32 }, minutes: 45.0 },
+    JobDef { kind: JobKind.RECOVER, item: amon.protocol.ItemId.PARCEL, count: 1, scrap: 80, bonus: Cost { item: amon.protocol.ItemId.MEDKIT, count: 1 }, minutes: 45.0 },
+    JobDef { kind: JobKind.RUN_PIT, count: 150, scrap: 100, bonus: Cost { item: amon.protocol.ItemId.FUEL_CAN, count: 1 }, minutes: 45.0 },
+    JobDef { kind: JobKind.RUN_PIT, count: 320, scrap: 220, bonus: Cost { item: amon.protocol.ItemId.FUEL_CAN, count: 2 }, minutes: 60.0 },
+    JobDef { kind: JobKind.HUNT, prey: Prey.ANIMAL, count: 4, scrap: 80, bonus: Cost { item: amon.protocol.ItemId.ARROW, count: 20 }, minutes: 45.0 },
+    JobDef { kind: JobKind.HUNT, prey: Prey.WOLF, count: 3, scrap: 110, bonus: Cost { item: amon.protocol.ItemId.SHELL, count: 8 }, minutes: 45.0 },
+    JobDef { kind: JobKind.HUNT, prey: Prey.GUARD, count: 3, scrap: 130, bonus: Cost { item: amon.protocol.ItemId.SYRINGE, count: 2 }, minutes: 45.0 },
+    JobDef { kind: JobKind.HOLD_CRATE, count: 1, scrap: 200, bonus: Cost { item: amon.protocol.ItemId.MEDKIT, count: 1 }, minutes: 120.0 },
+]
+
+/// Cada cuánto cambia el tablero, en ms de mundo, y cuántos encargos muestra.
+pub const BOARD_MS: f64 = 1200000.0
+pub const BOARD_JOBS: u64 = 4
+/// Metros a los que hay que estar de la pala para que cuente.
+pub const PIT_GUARD_RANGE: f64 = 60.0
+/// Y de una caja con traba cuando se abre.
+pub const CRATE_GUARD_RANGE: f64 = 40.0
+/// Lo que baja uno del equipo les cuenta a los que estén a menos de esto de él.
+pub const HUNT_TEAM_RANGE: f64 = 100.0
+
+/// Número del tablero de esa hora.
+pub fn board_of(world_ms: f64) -> u32 { (std.f64.max(world_ms, 0.0) / BOARD_MS).floor().to_u32() }
+
+/// En qué renglón del tablero va: traer, recuperar, cazar y aguantar en un lugar (la pala o la caja con traba).
+priv fn board_row(kind: u8) -> u64 {
+    match kind {
+        JobKind.BRING => 0
+        JobKind.RECOVER => 1
+        JobKind.HUNT => 2
+        _ => 3
+    }
+}
+
+/// Los encargos de ese tablero, uno por renglón.
+pub fn board_jobs(seed: u32, board: u32) -> [u8; 4] {
+    let out: [u8; 4] = [0; 4]
+    for k in 0..BOARD_JOBS {
+        let all: Vec<u8> = []
+        for i in 0u8..JOBS.len().to_u8() { if board_row(JOBS[i].kind) == k { all.push(i) } }
+        // Corrido desde un lugar que da la semilla: dos tableros seguidos nunca piden lo mismo.
+        let from = seed.wrapping_mul(0x9e3779b1).wrapping_add(k.to_u32().wrapping_mul(0x85ebca6b)) >> 8
+        out[k] = all[(from.wrapping_add(board) % all.len().to_u32()).to_u64()]
+    }
+    out
+}
+
+/// ¿Cuenta para ese encargo haber bajado un animal de este tipo (`AnimalKind`)? `.None` = era un guardia.
+pub fn JobDef.counts(d: JobDef, animal: Option<u8>) -> bool {
+    if d.kind != JobKind.HUNT { return false }
+    match animal {
+        .Some(kind) => d.prey == Prey.ANIMAL || (d.prey == Prey.WOLF && (kind == amon.protocol.AnimalKind.WOLF || kind == amon.protocol.AnimalKind.WHITE_WOLF))
+        .None => d.prey == Prey.GUARD
+    }
+}
+
+/// El encargo que lleva un jugador. Todo lo que hay que guardar.
+@derive(Copy, Eq)
+pub struct ActiveJob {
+    pub def: u8
+    pub progress: u32 = 0
+    /// ms de mundo.
+    pub until: f64
+    /// Va en `extra` del paquete: uno de otro encargo no sirve.
+    pub serial: u16
+    /// Pieza del paquete mientras nadie lo juntó; 0 = no hay.
+    pub parcel: u32 = 0
+    /// Adónde hay que ir; con `placed` falso, el encargo no tiene lugar.
+    pub x: f64 = 0.0
+    pub z: f64 = 0.0
+    pub placed: bool = false
+}
+
+/// Lo que un jugador hizo en el tablero de ahora: cada encargo se cobra una vez por tablero.
+@derive(Copy, Eq)
+pub struct JobLog { pub board: u32 = 0, pub done: u32 = 0 }
+
+pub fn JobLog.has(l: JobLog, board: u32, def: u8) -> bool { l.board == board && (l.done >> def.to_u32()) & 1 != 0 }
+pub fn JobLog.note(mut l: JobLog, board: u32, def: u8) {
+    if l.board != board { l = JobLog { board } }
+    l.done |= 1u32 << def.to_u32()
+}
+
+/// Casilla con el paquete de este encargo.
+pub fn parcel_slot(inv: Vec<amon.protocol.InventorySlot>, serial: u16) -> Option<u8> {
+    for i in 0..inv.len() { if inv[i].item == amon.protocol.ItemId.PARCEL && inv[i].extra == serial { return .Some(i.to_u8()) } }
+    .None
+}
+
+/// Cuánto lleva: en lo que se trae, lo que tiene encima.
+pub fn job_progress(job: ActiveJob, inv: Vec<amon.protocol.InventorySlot>) -> u32 {
+    if job.def.to_u64() >= JOBS.len() { return 0 }
+    let def = JOBS[job.def]
+    let have = match def.kind {
+        JobKind.BRING => count_item(inv, def.item)
+        JobKind.RECOVER => if parcel_slot(inv, job.serial).is_some() { 1 } else { 0 }
+        _ => job.progress
+    }
+    std.num.min(have, def.count)
+}
+
+/// Entrega lo pedido y cobra, todo o nada. Quien llama borra el encargo en el mismo paso: no se cobra dos veces.
+pub fn finish_job(mut inv: Vec<amon.protocol.InventorySlot>, job: ActiveJob) -> u8 {
+    if job.def.to_u64() >= JOBS.len() { return amon.protocol.ActionCode.INVALID }
+    let def = JOBS[job.def]
+    if job_progress(job, inv) < def.count { return amon.protocol.ActionCode.NO_RESOURCES }
+    let next = inv.clone()
+    if def.kind == JobKind.BRING && !take_item(mut next, def.item, def.count) { return amon.protocol.ActionCode.NO_RESOURCES }
+    if def.kind == JobKind.RECOVER && parcel_slot(next, job.serial) is .Some(slot) && !take_from_slot(mut next, slot, 1) { return amon.protocol.ActionCode.NO_RESOURCES }
+    let pay: Vec<Cost> = [Cost { item: amon.protocol.ItemId.SCRAP, count: def.scrap }]
+    if def.bonus.count > 0 { pay.push(def.bonus) }
+    if !add_all(mut next, pay).is_empty() { return amon.protocol.ActionCode.NO_SPACE }
+    inv = move next
+    amon.protocol.ActionCode.OK
+}

@@ -52,7 +52,14 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
             }
         }
         .EntityEnter { id, kind, name, pos, vel, item } => {
-            if kind == amon.protocol.EntityKind.PLAYER || kind == amon.protocol.EntityKind.GUARD {
+            if kind == amon.protocol.EntityKind.VENDOR {
+                if item >= amon.game.VENDOR_KINDS { return }
+                g.forget(id)
+                if g.remote_at(id) is .Some(i) {
+                    g.remotes[i].name = amon.ui.PostText.vendor(item)
+                    g.remotes[i].vendor = .Some(item)
+                }
+            } else if kind == amon.protocol.EntityKind.PLAYER || kind == amon.protocol.EntityKind.GUARD {
                 if id == g.player_id { return }
                 g.forget(id)
                 if g.remote_at(id) is .Some(i) {
@@ -106,18 +113,25 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
                 if !is_near_world(p.pos) { continue }
                 g.scene.add_piece(p)
                 g.rooms.watch(p)
-                for e in mut g.entities { e.set_piece(p) }
+                let fresh_smoke = alone && p.piece == amon.protocol.PieceKind.SIGNAL_SMOKE
+                for e in mut g.entities {
+                    if fresh_smoke { e.light_signal(p) }
+                    e.set_piece(p)
+                }
                 for v in mut g.scene.world.views { clear_grass(mut v, p) }
                 let away = ((p.pos.x - s.x) * (p.pos.x - s.x) + (p.pos.z - s.z) * (p.pos.z - s.z)).sqrt()
                 let fresh = alone && away < amon.config.RADIUS_BUILDINGS - FRESH_EDGE_MARGIN
                 g.fuses.add(p.id, p.piece, p.pos, p.yaw, now, fresh)
                 // De a una y dentro del radio es alguien construyendo; en lote o en el borde, algo que ya estaba.
-                if fresh && amon.game.piece_def(p.piece).group != .World { g.piece_placed(p, false) }
+                if fresh && amon.game.is_event_crate(p.piece) { g.sounds.play(Sound.TREE_FALL, .Some(p.pos), 1.0) }
+                else if fresh && amon.game.piece_def(p.piece).group != .World { g.piece_placed(p, false) }
             }
         }
         .BuildUpdate { id, hp, tier, state } => {
             let .Some(old) = g.scene.world.find_piece(id) else { return }
             let updated = amon.protocol.BuildPiece { hp, tier, state, ..old }
+            // Se destrabó una caja de evento: el pestillo se oye.
+            if amon.game.is_event_crate(old.piece) && old.state & amon.protocol.PieceState.LOCKED != 0 && state & amon.protocol.PieceState.LOCKED == 0 { g.sounds.play(Sound.UNLATCH, .Some(old.pos), 1.0) }
             g.scene.add_piece(updated)
             g.rooms.watch(updated)
             if change_sound(old, updated) is .Some(sound) { g.sounds.play(sound, .Some(old.pos), 1.0) }
@@ -163,7 +177,9 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
         .ShotFx { shooter_id, item, origin, .. } => {
             if shooter_id == g.player_id { return }
             let ranged = amon.game.ranged_of(item).is_some()
-            for e in mut g.entities { e.player_used(shooter_id, ranged) }
+            // Lo que se tira a mano sale empujando el brazo: no es un golpe.
+            let thrown = amon.game.throw_of(item).is_some()
+            for e in mut g.entities { if thrown { e.player_does(shooter_id, amon.protocol.PlayerAct.PUSH, 0) } else { e.player_used(shooter_id, ranged) } }
             g.sounds.play(if ranged { shot_sound(item) } else { Sound.SWING }, .Some(origin), 1.0)
         }
         .ImpactFx { kind, pos } => { if !g.is_echo(kind, pos, now) { g.impact(g.struck_by_other(kind, pos), now) } }
@@ -246,6 +262,7 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
             g.ui.stash.beds = beds.clone()
             g.ui.stash.beds_at = now
         }
+        .Shop { .. } | .Job { .. } | .Post { .. } | .Pits { .. } => { g.receive_post(m, now) }
         // Lo que falta confirmar se vuelve a hacer volando (o a pie) con el próximo `Snapshot`.
         .Flying { on } => { g.predictor.state.flying = on }
         .Radiation { rate, dose, shielded } => { g.ui.radiation = amon.ui.RadiationInfo { rate: rate.to_f64() / 10.0, dose: dose.to_u32(), shielded } }
@@ -255,6 +272,8 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
         .TeamMarks { marks } => { g.team_marks(marks, now) }
         .SweetSpot { resource_id, pos, streak, left_ms } => { g.spot_changed(resource_id, pos, streak, left_ms.to_f64(), now) }
         .AnimalCall { call, pos, .. } => { g.hear_beast(call, pos) }
+        .Events { marks } => { g.set_events(marks, now) }
+        .Flight { id, kind, from, to, elapsed_ms, duration_ms } => { g.flight(id, kind, from, to, elapsed_ms, duration_ms, now) }
         _ => {}
     }
 }
@@ -390,12 +409,20 @@ priv fn Game.action_result(mut g: Game, action: u8, code: u8, now: f64) {
         use_action = used.action
         if answer_sound(use_action, ok) is .Some(sound) { g.sounds.play(sound, .None, 1.0) }
         if ok && used.action == amon.protocol.UseAction.ADD_LOCK { g.ask_code(used.piece_id, true, now) }
-        if code == amon.protocol.ActionCode.LOCKED && used.action >= amon.protocol.UseAction.TOGGLE && used.action <= amon.protocol.UseAction.CLEAR_AUTHORIZED {
+        if used.action == amon.protocol.UseAction.TOGGLE && g.ui.target is .Some(target) && target.id == used.piece_id && target.piece == amon.protocol.PieceKind.POST_FIRE {
+            if ok { g.show_notice(code, amon.ui.PostText.COOKING.clone(), now, 4000.0) } else if code == amon.protocol.ActionCode.NO_RESOURCES {
+                g.show_notice(code, amon.ui.PostText.NOTHING_RAW.clone(), now, 2500.0)
+                return
+            }
+        }
+        let crate = if g.scene.world.find_piece(used.piece_id) is .Some(p) { amon.game.is_event_crate(p.piece) } else { false }
+        if !crate && code == amon.protocol.ActionCode.LOCKED && used.action >= amon.protocol.UseAction.TOGGLE && used.action <= amon.protocol.UseAction.CLEAR_AUTHORIZED {
             g.ask_code(used.piece_id, false, now)
             return
         }
     }
     if ok {
+        if action == amon.protocol.ActionKind.TRADE { g.sounds.play(Sound.COINS, .None, 1.0) }
         if action == amon.protocol.ActionKind.DRINK { g.sounds.play(Sound.SPLASH, .None, 0.5) }
         if action == amon.protocol.ActionKind.WEAR { g.sounds.play(Sound.PICKUP, .None, 0.8) }
         if action == amon.protocol.ActionKind.TAKE_ALL { g.sounds.play(Sound.BAG, .None, 0.9) }
@@ -403,6 +430,7 @@ priv fn Game.action_result(mut g: Game, action: u8, code: u8, now: f64) {
         return
     }
     if action == amon.protocol.ActionKind.USE_ITEM { g.ui.busy = .None }
+    if action == amon.protocol.ActionKind.TALK { g.talking = .None }
     if action == amon.protocol.ActionKind.BUILD && code == amon.protocol.ActionCode.NOT_AUTHORIZED && g.blocked_by_room() {
         g.show_notice(code, amon.ui.RoomText.TOO_CLOSE.clone(), now, 2500.0)
         return

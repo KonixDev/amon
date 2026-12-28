@@ -44,7 +44,7 @@ Cuatro: templado, árido, tundra y nieve. Salen de `worldgen/biomes.blood`: un c
 
 - **Qué cambia en cada uno:** suelo, `paint`; recursos, las tablas de `worldgen/sector.blood` (`NODE_CHANCE`, `LONE_TREE`…); bosque, `FOREST_KEEP` en `sample.blood`. Medido por sector: metal 0,2 en el templado y 0,9 en la nieve; azufre 0,1 y 0,5 en el árido; árboles, 79 contra 8 en el árido.
 - **El dibujo** lee `biomeOf( xz )`, que está en todos los shaders (`Renderer.set_biomes`): suelo en `world/terrain.blood`, qué árbol se ve en `nature/species.blood`, nieve en copas y piedras en `nature/trees.blood`, pasto en `nature/grass.blood`, luz y niebla en `BIOME_*` de `nature/sky.blood`. En la nieve, la lluvia cae en copos.
-- **Lugares reservados** (`reserved_sites_of`): 6 cueva chica, 7 cueva grande y 8 puesto. Ya cuentan para los caminos y para que nada se les ponga encima. Mientras no estén en `has_building` no salen por `sites_of`.
+- **Lugares reservados** (`reserved_sites_of`): 6 cueva chica y 7 cueva grande. Cuentan para los caminos y para que nada se les ponga encima; no están en `has_building`, así que no salen por `sites_of`. El 8, el puesto, sí.
 - **Cambiar el mundo que sale de una semilla** muda los lugares y parte del terreno: una partida de antes abre, con aviso, pero conviene empezar otra. Subir `WORLDGEN_VERSION` y rehacer los casos:
 
 ```sh
@@ -245,6 +245,16 @@ AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/armas.ts /tmp/amon-armas fusil 
 
 Lo segundo, en una partida: los tiros que cuenta el servidor, cuánto sube la mira y cuánto vuelve, y la recarga a tiempo con sus ruidos.
 
+## Eventos
+
+Avión con caja, señal de humo y caja con traba: `CONTRATOS.md` (Eventos). Para verlos sin esperar, `event drop Ana` en la consola del servidor, o `"eventSpeed": 60` en `server.json`.
+
+```sh
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/eventos.ts /tmp/amon-eventos            # avion,senal,caja
+```
+
+Los tres con dos Chrome, el servidor reiniciado a mitad de cada uno y capturas.
+
 ## Pruebas con navegador contra Blood
 
 Las herramientas en TypeScript le preguntan el mundo al juego con `blood/mundo/index.ts`: las mismas funciones que `shared/src/worldgen`, más `biomeAt` y `reservedSitesOf`, contestadas por `blood/worldgen` compilado a WASM. Compila solo la primera vez después de un cambio. Las que sirven para los dos juegos (`e2e`, `bots`, `medir`) importan `tools/mundo.ts`, que elige según `AMON_SERVIDOR` o el cliente de `AMON_CLIENT`.
@@ -255,4 +265,10 @@ Las herramientas en TypeScript le preguntan el mundo al juego con `blood/mundo/i
 bun blood/scripts/build.ts
 blood/scripts/blood.sh build amon.server.main -o /tmp/amon-server
 AMON_SERVIDOR=/tmp/amon-server AMON_CLIENT="$PWD/blood/dist/client" bun run e2e sitio juego
+```
+
+El puesto, los encargos y la cantera, con Chrome y capturas (`puesto`, `cantera` o `caza`; las trampas también):
+
+```sh
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/puesto.ts /tmp/amon-puesto 7:4096 puesto
 ```
