@@ -21,6 +21,9 @@
  *   &techo=sombras,arboles,lado:0.5    cuánto baja el cuadro sin cada sistema (`SYSTEMS` en `pc_pagina.js`; juntos, `arboles+pasto`; un
  *                  programa, `=roca`) o a menos resolución. `corte`: se pinta un píxel, queda lo que cuestan los vértices. `vacio`: cada
  *                  dibujo con un solo triángulo, queda lo que cuesta mandar las órdenes (y los pases de pantalla). `&sin=` deja toda la medición así
+ *                  `@139=0`: con otro valor en ese número del bloque `Frame` (su lugar en bytes, en `gfx/pruebas/simulado.ts`, dividido por 4). 139 = 0,
+ *                  sin leer la sombra del sol; 549 = 0, sin buscar quién tapa. `#` separa repeticiones: `@139=0%231,@139=0%232`. Al alternar en
+ *                  la misma carga se distinguen 0,05 ms; entre dos cargas iguales hay hasta 0,3
  *   &capas         cuántas veces se pinta cada píxel, en total y por programa
  *   &correr=300    corre 300 m con el ritmo del monitor y cuenta los tirones, en vez de medir vistas
  *   &cambio=nombre prueba un cambio de shader sin compilar: `--cambios carpeta` tiene un `nombre.json` con ternas

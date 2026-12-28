@@ -63,7 +63,7 @@
   const drawn = () => (target !== null && depthOnly.has(target) ? 'sombra ' : '') + program
   /** Uno o varios sistemas (`arboles+pasto`; la dirección trae el `+` como espacio), `nada`, o el principio del nombre de un material (`=roca`). */
   const covers = (what) => {
-    if (what === '' || what === 'vacio') return false
+    if (what === '' || what === 'vacio' || what[0] === '@') return false
     if (what === 'nada') return true
     return what[0] === '=' ? drawn().startsWith(what.slice(1)) : what.split(/[+ ]/).includes(systemOf(drawn()))
   }
@@ -219,6 +219,15 @@
         gl.bindTexture(gl.TEXTURE_2D, old)
         rows = 0
       }
+    }
+    // `techo=@139=0`: ese número del bloque `Frame` de la cámara (los lugares están en `gfx/pruebas/simulado.ts`, en bytes: van de a 4), con otro valor.
+    // Prende y apaga algo en la misma carga: entre dos cargas iguales hay hasta 0,3 ms de diferencia.
+    const frame = gl.bufferSubData.bind(gl)
+    gl.bufferSubData = (t, at, data, from = 0, count = data.length - from) => {
+      if (t !== gl.UNIFORM_BUFFER || at !== 0 || skipped[0] !== '@') { frame(t, at, data, from, count); return }
+      const copy = data.slice(from, from + count)
+      for (const pair of skipped.replace(/#.*/, '').split('@').filter(Boolean)) { const [where, value] = pair.split('=').map(Number); copy[where] = value }
+      frame(t, at, copy)
     }
     const make = gl.createProgram.bind(gl)
     gl.createProgram = () => { const p = make(); names.set(p, naming); asked.set(p, performance.now()); return p }

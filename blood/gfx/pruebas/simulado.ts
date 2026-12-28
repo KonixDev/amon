@@ -164,6 +164,7 @@ function fakeGl(canvas: { width: number; height: number }): WebGL2RenderingConte
         if (compares(read) && !deep(t.format)) problem(`${name}: ${sampler} compara contra una textura que no es de profundidad`)
         if ((deep(t.format) || t.format === C['R32UI']) && !compares(read) && !nearest(read)) problem(`${name}: ${sampler} mezcla puntos de un formato que no se puede mezclar`)
         if (t.levels > 1 && t.stale && !(own && flat(own))) problem(`${name}: ${sampler} no tiene sus mapas chicos`)
+        if (sampler === 'shadowDepth' && name !== 'sombra para buscar') seekSide = t.width
         if (framebuffer && holds(framebuffer, t)) problem(`${name}: lee la textura en la que está dibujando`)
       }
     }
@@ -476,6 +477,8 @@ e = new WebAssembly.Instance(module, { env: imports as WebAssembly.ModuleImports
 e.__wasm_call_ctors()
 handle = e.demo_init(1280, 720, 1, Number(process.env['CALIDAD'] ?? 1))
 
+/** Lado del mapa en el que los materiales buscaron quién tapa la última vez; 0 = ninguno busca. */
+let seekSide = 0
 let worst = 0
 let grew = 0
 let total = 0
@@ -496,6 +499,8 @@ for (let i = 0; i < 4000 && ready < 240; i++) {
   }
   if (e.demo_stat(handle, 6) > 0 && ready > 5) problem('quedan dibujos esperando su programa')
 }
+// Con sombras en alto se busca en la copia chica (`SeekMap`); en el mapa entero se ve igual, pero en Windows cuesta hasta medio milisegundo.
+if (Number(process.env['CALIDAD'] ?? 1) >= 2 && seekSide !== 512) problem(`la sombra se busca en un mapa de ${seekSide}, no en la copia chica`)
 if (ready < 240) problem(`no terminó de cargar: ${ready} cuadros listos`)
 if (e.demo_stat(handle, 2) > 0) problem('hay programas rotos')
 if (grew > 0) problem(`${grew} de 180 cuadros pidieron memoria`)

@@ -129,7 +129,7 @@ r.set_cascades(2048, [CascadeSpec { half: 14.0, radius: 2.2, bias: -0.00006, nor
 r.aim_cascade(0)                                                  // cada cuadro que toque, después de `begin_frame`
 r.push(Draw { mesh, material, cast: CAST_ALL })                   // bit i = cascada i
 ```
-`shadows` 0 y 1: borde fijo de 5 muestras. 2 y 3: cuatro cascadas y penumbra según la distancia a lo que tapa (`shadowDepth`, el mismo mapa leído como número en la unidad 20). El bit 2 de `cast` vale de la tercera cascada en adelante. `cascades_of` está en `nature/sky.blood`.
+`shadows` 0 y 1: borde fijo de 5 muestras. 2 y 3: cuatro cascadas y penumbra según la distancia a lo que tapa (`shadowDepth`, la unidad 20: una copia de las cascadas cercanas a un cuarto de lado, `SeekMap`, que se rehace con cada una). Leer salteado en el mapa entero, que no entra en la caché de la placa, costaba 1 de los 7,5 ms del bosque. El bit 2 de `cast` vale de la tercera cascada en adelante. `cascades_of` está en `nature/sky.blood`.
 Todas van en un arreglo de texturas de profundidad. Se dibujan las caras de atrás, salvo `shadow_side`.
 
 ## Cargar un modelo

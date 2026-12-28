@@ -409,6 +409,23 @@ priv struct Cascade {
     due: bool = false
 }
 
+/// Las cascadas en las que se busca quién tapa, a lo sumo: las mismas dos que `getShadow` en `shader.blood`.
+const SEEK_LAYERS: u64 = 2
+/// Cuántas veces más chico es el lado del mapa donde se busca.
+const SEEK_SHRINK: u32 = 4
+/// Copia chica de los mapas de sombra cercanos. Buscar quién tapa son lecturas salteadas en casi un metro a la redonda: en el mapa
+/// entero (16 MB por cascada) cada una va hasta la memoria de la placa; en este entran en su caché. Son las mismas profundidades, una de
+/// cada cuatro por lado: dicen cuán ancha es la penumbra y, si es ancha, dan la sombra. La de borde fino se lee del mapa entero.
+@derive(std.Default)
+priv struct SeekMap {
+    texture: u32 = 0
+    framebuffers: Vec<u32> = []
+    /// Uno por capa; se arman una vez.
+    materials: Vec<u32> = []
+    /// Un bit por capa ya copiada. Hasta que están todas, se busca en el mapa entero.
+    filled: u32 = 0
+}
+
 /// Todas las cascadas, para `Draw.cast`. El bit 2 vale también para la cuarta, si la hay.
 pub const CAST_ALL: u32 = 7
 
@@ -550,6 +567,7 @@ pub struct Renderer {
     priv shadow_texture: u32 = 0
     priv shadow_side: u32 = 0
     priv shadow_framebuffers: Vec<u32> = []
+    priv seek: SeekMap = SeekMap {}
     priv shades: Shades = Shades {}
     priv sky_texture: u32 = 0
     priv noise_texture: u32 = 0
@@ -1284,6 +1302,7 @@ pub fn Renderer.set_cascades(mut r: Renderer, side: u32, cascades: [CascadeSpec]
     r.free_texture(r.shadow_texture)
     for f in r.shadow_framebuffers { amon.web.Gl.framebuffer_free(f) }
     r.shadow_framebuffers.clear()
+    drop_seek(mut r)
     r.cascades.clear()
     r.shadow_side = side
     r.shadow_texture = r.texture(TextureSpec { width: side, height: side, layers: cascades.len().to_u32(), format: .Depth })
@@ -1295,6 +1314,77 @@ pub fn Renderer.set_cascades(mut r: Renderer, side: u32, cascades: [CascadeSpec]
         r.shadow_framebuffers.push(framebuffer)
     }
     amon.web.Gl.bind_framebuffer(0)
+}
+
+const SEEK_FRAGMENT: str = r#"
+uniform sampler2DArray shadowDepth;
+uniform float layer;
+void main() {
+	ivec2 at = ivec2( gl_FragCoord.xy ) * SEEK_SHRINK + SEEK_SHRINK / 2;
+	gl_FragDepth = texelFetch( shadowDepth, ivec3( at, int( layer ) ), 0 ).r;
+	gl_FragColor = vec4( 0.0 );
+}
+"#
+
+priv fn drop_seek(mut r: Renderer) needs { amon.web.Gl } {
+    r.free_texture(r.seek.texture)
+    for f in r.seek.framebuffers { amon.web.Gl.framebuffer_free(f) }
+    r.seek.framebuffers.clear()
+    r.seek.texture = 0
+    r.seek.filled = 0
+}
+
+/// La copia chica, con una capa por cascada en la que se busca (`seekers_of`). Con sombras en lo mínimo o en el medio, ninguna.
+priv fn make_seek(mut r: Renderer) needs { amon.web.Gl } {
+    let layers = std.num.min(std.num.min((seekers_of(r) / 4.0).to_u64(), SEEK_LAYERS), r.cascades.len())
+    if r.seek.framebuffers.len() == layers { return }
+    drop_seek(mut r)
+    if layers == 0 { return }
+    let side = r.shadow_side / SEEK_SHRINK
+    r.seek.texture = r.texture(TextureSpec { width: side, height: side, layers: layers.to_u32(), format: .DepthPlain })
+    for i in 0..layers {
+        let framebuffer = amon.web.Gl.framebuffer_new()
+        amon.web.Gl.bind_framebuffer(framebuffer)
+        let _ = amon.web.Gl.framebuffer_depth_layer(r.textures[r.seek.texture].gl, i.to_u32())
+        r.seek.framebuffers.push(framebuffer)
+        if r.seek.materials.len() > i { continue }
+        r.seek.materials.push(r.material(Material {
+            name: "sombra para buscar", kind: .Raw, vertex: SCREEN_VERTEX, fragment: "#define SEEK_SHRINK $SEEK_SHRINK\n$SEEK_FRAGMENT", side: .Double
+            fog: false, shadows: false, uniforms: [Uniform { name: "layer", size: 1, values: [i.to_f64().to_f32()] }]
+        }))
+    }
+}
+
+/// Copia la cascada `i`, recién dibujada.
+priv fn fill_seek(mut r: Renderer, i: u64) needs { amon.web.Gl } {
+    if i >= r.seek.framebuffers.len() { return }
+    need_triangle(mut r)
+    let material = r.seek.materials[i]
+    let program = program_for(mut r, material, 0)
+    settle(mut r, program, false)
+    if r.programs[program].state != 1 {
+        if r.programs[program].state == 0 { r.waiting += 1 }
+        return
+    }
+    let side = r.shadow_side / SEEK_SHRINK
+    amon.web.Gl.bind_framebuffer(r.seek.framebuffers[i])
+    amon.web.Gl.viewport(0, 0, side, side)
+    clear_depth(mut r, false)
+    bind(mut r, UNIT_SHADOW_PLAIN, r.shadow_texture)
+    use_program(mut r, program)
+    use_material(mut r, program, material)
+    use_look(mut r, material, false, false, false, false)
+    use_vao(mut r, r.meshes[r.screen.triangle].vao)
+    amon.web.Gl.draw_arrays(TRIANGLES, 0, 3, 1)
+    r.calls += 1
+    r.triangles += 1
+    r.seek.filled |= 1u32 << i.to_u32()
+}
+
+/// Dónde se busca quién tapa.
+priv fn seek_texture(r: Renderer) -> u32 {
+    let all = (1u32 << r.seek.framebuffers.len().to_u32()) - 1
+    if all != 0 && r.seek.filled == all { r.seek.texture } else { r.shadow_texture }
 }
 
 /// Pide que la cascada `i` se redibuje en este cuadro, centrada un poco delante de la cámara y clavada a la
@@ -1803,6 +1893,7 @@ pub fn Renderer.end_frame(mut r: Renderer) needs { amon.web.Gl } {
     bind(mut r, UNIT_BONES, r.bone_texture)
     r.frames = r.frames.wrapping_add(1)
 
+    make_seek(mut r)
     // Las listas se ordenan con `sort_unstable`: ninguna repite un número, y `sort` pide memoria con más de 256.
     for i in 0..r.cascades.len() {
         if !r.cascades[i].due { continue }
@@ -1813,6 +1904,7 @@ pub fn Renderer.end_frame(mut r: Renderer) needs { amon.web.Gl } {
         use_frame(mut r, i.to_u32() + 1)
         r.pass = r.pass.wrapping_add(1)
         for k in 0..r.shadow[i].len() { run(mut r, r.shadow[i][k] & 65535, i + 1, false) }
+        fill_seek(mut r, i)
         r.cascades[i].due = false
     }
 
@@ -1829,7 +1921,7 @@ pub fn Renderer.end_frame(mut r: Renderer) needs { amon.web.Gl } {
     r.pass = r.pass.wrapping_add(1)
     if r.shadow_texture != 0 {
         bind(mut r, UNIT_SHADOW, r.shadow_texture)
-        bind(mut r, UNIT_SHADOW_PLAIN, r.shadow_texture)
+        bind(mut r, UNIT_SHADOW_PLAIN, seek_texture(r))
     }
     bind(mut r, UNIT_SHADE, r.shades.texture)
     if r.ahead.len() > 0 {
