@@ -6,6 +6,8 @@ interface PendingCapture { width: number; height: number }
 interface Recording {
   recorder: MediaRecorder
   stream: MediaStream
+  /** Solo las pistas de este video; las de audio son del AudioContext y se reusan al grabar de nuevo. */
+  ownTracks: MediaStreamTrack[]
   frame: HTMLCanvasElement
   ctx: CanvasRenderingContext2D
   chunks: Blob[]
@@ -79,30 +81,31 @@ export class Photo {
       return 0
     }
     if (!ctx) return 0
-    let stream: MediaStream
+    let ownTracks: MediaStreamTrack[]
     try {
-      stream = frame.captureStream(60)
+      ownTracks = frame.captureStream(60).getTracks()
     } catch {
       return 0
     }
+    const stream = new MediaStream([...ownTracks])
     const audio = this.audio.capture()
     if (audio) for (const track of audio.getAudioTracks()) stream.addTrack(track)
     let mime = ''
     for (const candidate of MIME_CANDIDATES) if (MediaRecorder.isTypeSupported(candidate)) { mime = candidate; break }
     if (!mime) {
-      for (const track of stream.getTracks()) track.stop()
+      for (const track of ownTracks) track.stop()
       return 0
     }
     let recorder: MediaRecorder
     try {
       recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 14_000_000 })
     } catch {
-      for (const track of stream.getTracks()) track.stop()
+      for (const track of ownTracks) track.stop()
       return 0
     }
     const ext = mime.startsWith('video/mp4') ? 'mp4' : 'webm'
     const chunks: Blob[] = []
-    const held: Recording = { recorder, stream, frame, ctx, chunks, mime, ext, stopped: false }
+    const held: Recording = { recorder, stream, ownTracks, frame, ctx, chunks, mime, ext, stopped: false }
     recorder.ondataavailable = (event) => { if (event.data.size > 0) chunks.push(event.data) }
     recorder.onerror = () => {
       this.note(2)
@@ -112,7 +115,7 @@ export class Photo {
     try {
       recorder.start(1000)
     } catch {
-      for (const track of stream.getTracks()) track.stop()
+      for (const track of ownTracks) track.stop()
       return 0
     }
     this.recording = held
@@ -124,7 +127,7 @@ export class Photo {
     if (held.stopped) return
     held.stopped = true
     if (this.recording === held) this.recording = null
-    for (const track of held.stream.getTracks()) track.stop()
+    for (const track of held.ownTracks) track.stop()
     if (!save) return
     try {
       const blob = new Blob(held.chunks, { type: held.mime })
