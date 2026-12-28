@@ -109,13 +109,14 @@
   /** Programas que dibujaron por primera vez en este cuadro: ahí la placa termina de prepararlos, y puede trabarse. */
   const met = new Set()
   let fresh = []
-  const mark = () => {
+  /** Con `&niveles`, los triángulos de la malla van en el nombre: separa los niveles de detalle, que comparten programa. */
+  const levels = query.has('niveles')
+  const mark = (shape = 0) => {
     const full = (target !== null && depthOnly.has(target) ? 'sombra · ' : '') + program
     if (!met.has(current)) { met.add(current); fresh.push(full) }
     if (!split || !timer) return
-    const kind = (target !== null && depthOnly.has(target) ? `sombra ${depthOnly.get(target)} · ` : '') + program
-    orders[kind] = (orders[kind] ?? 0) + 1
-    const next = (target !== null && depthOnly.has(target) ? `sombra ${depthOnly.get(target)} · ` : '') + program
+    const next = (target !== null && depthOnly.has(target) ? `sombra ${depthOnly.get(target)} · ` : '') + program + (levels && shape ? ` ${shape}` : '')
+    orders[next] = (orders[next] ?? 0) + 1
     if (next === label && open) return
     stop()
     label = next
@@ -180,7 +181,7 @@
     wrap('framebufferTextureLayer', (_t, _a, _x, _l, layer) => { if (target) depthOnly.set(target, layer) })
     for (const name of ['drawElements', 'drawElementsInstanced', 'drawArrays', 'drawArraysInstanced']) {
       const own = gl[name].bind(gl)
-      gl[name] = (...args) => { if (hidden()) return; mark(); if (counted !== null && target === sceneTarget && target !== null) count1(own, args); else own(...emptied(name, args)) }
+      gl[name] = (...args) => { if (hidden()) return; mark(name === 'drawElementsInstanced' ? args[1] / 3 : 0); if (counted !== null && target === sceneTarget && target !== null) count1(own, args); else own(...emptied(name, args)) }
     }
     const multi = gl.getExtension('WEBGL_multi_draw')
     if (multi) {
@@ -293,9 +294,12 @@
     const gpu = (ledger.get('cuadro') ?? 0) / n
     const row = { wall, cpu, cpu95, gpu, gpu95: pick(each, 0.95), frames: n }
     if (query.has('partes')) {
+      // `partes=corte`: se pinta un solo píxel, así que lo que queda en cada parte son sus vértices.
+      if (query.get('partes') === 'corte') { gl.enable(gl.SCISSOR_TEST); gl.scissor(0, 0, 1, 1) }
       ledger = new Map(); frames = 0; orders = {}; split = true
-      await count(40)
+      await count(Number(query.get('cuadros') ?? 40))
       split = false
+      gl.disable(gl.SCISSOR_TEST)
       const m = frames
       await count(6)
       row.orders = Object.fromEntries(Object.entries(orders).map(([k, n]) => [k, n / m]))

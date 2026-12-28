@@ -37,7 +37,7 @@
 
 ## Lo que tiene que saber quien los dibuja
 
-- **Todo `.glb`** necesita `MeshoptDecoder` y soporte de WebP. Mallas `LOD0`, `LOD1`, `LOD2`. Posiciones en metros y coma flotante: la geometría se puede instanciar sin la matriz del nodo. El frente es `-Z`.
+- **Todo `.glb`** necesita `MeshoptDecoder` y soporte de WebP. Mallas `LOD0`, `LOD1`, `LOD2`; los árboles con hojas, además `SHADE1`, solo para los mapas de sombra (`src/trim.ts`). Posiciones en metros y coma flotante: la geometría se puede instanciar sin la matriz del nodo. El frente es `-Z`.
 - **Color de vértice de los árboles** (`COLOR_0`): R = cuánto se mueve con el viento, G = fase de la rama, B = oclusión. **No es un tinte**: `GLTFLoader` prende `vertexColors` solo y hay que apagarlo (`material.vertexColors = false`) y leer el atributo en el shader.
 - **`cactus`** es todo opaco, con un solo material (`cactus`, con su color final): no lleva tinte de hoja. `acacia` y `dry_shrub` tienen la hoja neutra, como `broadleaf`.
 - **Follaje**: normales infladas y doble cara. Three.js invierte la normal en el reverso; para luz pareja conviene anular ese giro en el shader (`faceDirection`).

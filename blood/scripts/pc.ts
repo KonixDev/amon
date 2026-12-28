@@ -6,6 +6,8 @@
  *
  * Después, en la otra: `http://<esta>:28950/ahora/?volar=1&calidad=high&limpio=1&medir=ahora`. Se le puede sumar
  *   &partes        el tiempo de cada material y de cada pase        &fotos     capturas con el reloj clavado, sin medir
+ *                  `&partes=corte`, solo sus vértices (se pinta un píxel); `&niveles` separa las copias por triángulos de la malla, o sea por
+ *                  nivel de detalle; `&cuadros=200`, más cuadros para promediar
  *   &vistas=noche  un patio con faroles y antorcha; `sitio`, un edificio
  *   &reparto       los triángulos de cada material                  &pantalla=2560x1440   &vistas=camino,nieve   &rato=1200
  *   &parte=0.77    dibuja a esa parte del lado (en la cola: `parte:0.77`)

@@ -323,10 +323,14 @@ describe('modelos', () => {
         expect(model.clips.filter((clip) => clip !== 'reload' && clip !== 'reload_empty')).toEqual([])
         expect(loose.reduce((sum, { triangles }) => sum + triangles, 0)).toBeLessThanOrEqual(spec.looseLimit * 1.02)
       }
-      expect(model.lods.filter((lod) => !loose.includes(lod)).map((lod) => lod.name)).toEqual((spec.lid ? ['LID', 'LOD'] : ['LOD']).flatMap((part) => spec.limits.map((_, level) => `${part}${level}`)))
+      // La silueta de las hojas, solo para la sombra (`trim.ts`): no es un nivel, pero tampoco puede crecer sin que se note.
+      const shade = model.lods.filter((lod) => lod.name === 'SHADE1')
+      expect(shade.length).toBe(path.startsWith('models/trees/') && model.materials.some((name) => /^(needles|leaves)_/.test(name)) ? 1 : 0)
+      for (const lod of shade) expect(lod.triangles).toBeLessThanOrEqual(9000)
+      expect(model.lods.filter((lod) => !loose.includes(lod) && !shade.includes(lod)).map((lod) => lod.name)).toEqual((spec.lid ? ['LID', 'LOD'] : ['LOD']).flatMap((part) => spec.limits.map((_, level) => `${part}${level}`)))
       for (const lod of model.lods) expect(lod.triangles).toBeGreaterThan(0)
       spec.limits.forEach((limit, level) => {
-        const parts = model.lods.filter((lod) => lod.name.endsWith(String(level)))
+        const parts = model.lods.filter((lod) => !shade.includes(lod) && lod.name.endsWith(String(level)))
         expect(parts.reduce((sum, lod) => sum + lod.triangles, 0)).toBeLessThanOrEqual(limit)
       })
       if (spec.maxMaterials) expect(model.materials.length).toBeLessThanOrEqual(spec.maxMaterials)

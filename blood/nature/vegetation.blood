@@ -196,14 +196,14 @@ pub fn Vegetation.far(v: Vegetation) -> f64 { v.far_m }
 // — Carga de modelos e impostores —
 
 /// Suma una parte a la lista `level` del tipo y, si es la 1 o la 2, también a la de su sombra. La sombra usa el
-/// mismo material: la pasada de profundidad solo toma el viento y el recorte.
-priv fn add_part(mut v: Vegetation, mut r: amon.gfx.Renderer, kind: u64, level: u64, shape: u32, material: u32) needs { amon.web.Gl } {
+/// mismo material: la pasada de profundidad solo toma el viento y el recorte. `shade` = la malla de esa sombra.
+priv fn add_part(mut v: Vegetation, mut r: amon.gfx.Renderer, kind: u64, level: u64, shape: u32, shade_shape: u32, material: u32) needs { amon.web.Gl } {
     let mesh = r.instanced(shape, 256)
     v.lists[kind * LISTS + level].parts.push(ListPart { mesh, material })
     r.prepare(amon.gfx.Draw { mesh, material })
     if level == 0 || (level == 2 && !v.far_shadow) { return }
     for shade in (level - 1) * 2..level * 2 {
-        let copy = r.instanced(shape, 256)
+        let copy = r.instanced(shade_shape, 256)
         v.lists[kind * LISTS + 3 + shade].parts.push(ListPart { mesh: copy, material })
         r.prepare(amon.gfx.Draw { mesh: copy, material, visible: false, cast: amon.gfx.CAST_ALL })
     }
@@ -241,11 +241,24 @@ priv fn use_model(mut v: Vegetation, mut r: amon.gfx.Renderer, kind: u64, one: a
                 let base = if which < one.materials.len() { one.materials[which].clone() } else { amon.gfx.Material { name: "" } }
                 made[which] = r.material(prop_material(base, is_tree(kind.to_u8()), base.alpha_test > 0.0, stretched(v.bands, kind)[level], moss_of(kind.to_u8()), leaf_fill(kind, r.settings.vegetation)))
             }
-            add_part(mut v, mut r, kind, level, one.meshes[part.mesh][part.primitive], made[which])
+            let shape = one.meshes[part.mesh][part.primitive]
+            // Las hojas de los mapas de sombra de cerca van recortadas a su contorno (`SHADE1`): lo transparente es casi todo lo que cuestan.
+            let shade = if level == 1 && base_is_leaf(one, which) { trimmed_leaves(one) ?? shape } else { shape }
+            add_part(mut v, mut r, kind, level, shape, shade, made[which])
             if level == 0 && base_is_bark(one, which) { if stump_of(kind.to_u8()) is .Some(s) { make_stumps(mut v, mut r, s, one.materials[which]) } }
         }
     }
     true
+}
+
+priv fn base_is_leaf(one: amon.gfx.Loaded, which: u64) -> bool { which < one.materials.len() && one.materials[which].alpha_test > 0.0 }
+
+/// La malla de `SHADE1`, si el archivo la trae (`tools/assets/src/trim.ts`).
+priv fn trimmed_leaves(one: amon.gfx.Loaded) -> Option<u32> {
+    let .Some(node) = one.model.node("SHADE1") else { return .None }
+    let parts = one.model.parts(node)
+    if parts.len() != 1 { return .None }
+    .Some(one.meshes[parts[0].mesh][parts[0].primitive])
 }
 
 /// El tronco es lo que no se recorta por transparencia.
@@ -263,7 +276,7 @@ priv fn use_simple(mut v: Vegetation, mut r: amon.gfx.Renderer, kind: u64) needs
                 shape = r.with_copies(shape, [amon.gfx.Attribute { location: amon.gfx.attribute_location("sway") ?? 6, buffer: sway, size: 4 }])
             }
             let material = r.material(prop_material(base, tree, part.foliage, stretched(v.bands, kind)[level], moss_of(kind.to_u8()), leaf_fill(kind, r.settings.vegetation)))
-            add_part(mut v, mut r, kind, level, shape, material)
+            add_part(mut v, mut r, kind, level, shape, shape, material)
         }
     }
 }
@@ -894,8 +907,14 @@ priv fn collect_decor(mut picks: Vec<u64>, p: Plot, plot: u64, bands: [Band; 3],
     }
 }
 
+/// A cuántos metros del sol queda la copia `i`, para la cámara `sun` de un mapa de sombra.
+priv fn from_sun(sun: amon.gfx.Mat4, at: Vec<f32>, i: u64) -> f64 {
+    let o = i * 16 + 12
+    (-(sun.m[2] * at[o].to_f64() + sun.m[6] * at[o + 1].to_f64() + sun.m[10] * at[o + 2].to_f64() + sun.m[14])).max(0.0)
+}
+
 /// Lo de un sector que entra en el mapa de sombra `shade`, esté o no a la vista: lo que queda atrás también da sombra.
-priv fn collect_shade(mut picks: Vec<u64>, p: Plot, plot: u64, shade: u64, reach: f64, decor: bool, balls: [amon.gfx.Sphere; 35], f: amon.gfx.Frustum, cx: f64, cz: f64, clearings: Vec<amon.gfx.Vec3>) {
+priv fn collect_shade(mut picks: Vec<u64>, p: Plot, plot: u64, shade: u64, reach: f64, decor: bool, balls: [amon.gfx.Sphere; 35], f: amon.gfx.Frustum, sun: amon.gfx.Mat4, cx: f64, cz: f64, clearings: Vec<amon.gfx.Vec3>) {
     for i in 0..p.gone.len() {
         // Bajo tierra no llega el sol.
         if p.gone[i] || p.buried[i] { continue }
@@ -906,7 +925,7 @@ priv fn collect_shade(mut picks: Vec<u64>, p: Plot, plot: u64, shade: u64, reach
         let dz = p.ground.props.z[i].to_f64() - cz
         let d2 = dx * dx + dz * dz
         if d2 >= reach * reach || !copy_seen(f, balls[kind], p.ground.matrices, i) { continue }
-        picks.push(pick(kind.to_u64() * LISTS + 3 + shade, d2.sqrt(), plot, i))
+        picks.push(pick(kind.to_u64() * LISTS + 3 + shade, from_sun(sun, p.ground.matrices, i), plot, i))
     }
     if !decor || shade >= 2 { return }
     for i in 0..p.decor.len() {
@@ -914,7 +933,7 @@ priv fn collect_shade(mut picks: Vec<u64>, p: Plot, plot: u64, shade: u64, reach
         let dz = p.decor_at[i * 16 + 14].to_f64() - cz
         let d2 = dx * dx + dz * dz
         if d2 >= DECOR_SHADE * DECOR_SHADE || !copy_seen(f, balls[p.decor[i]], p.decor_at, i) || is_cleared(clearings, dx + cx, dz + cz) { continue }
-        picks.push(pick(p.decor[i] * LISTS + 3 + shade, d2.sqrt(), plot, i | PICK_DECOR))
+        picks.push(pick(p.decor[i] * LISTS + 3 + shade, from_sun(sun, p.decor_at, i), plot, i | PICK_DECOR))
     }
 }
 
@@ -981,7 +1000,7 @@ priv fn sort_out(mut v: Vegetation, frustum: amon.gfx.Frustum, cx: f64, cz: f64)
 }
 
 /// Lo que hace sombra en el mapa `shade`, que cubre `frustum`.
-priv fn sort_shade(mut v: Vegetation, shade: u64, frustum: amon.gfx.Frustum, cx: f64, cz: f64) {
+priv fn sort_shade(mut v: Vegetation, shade: u64, frustum: amon.gfx.Frustum, sun: amon.gfx.Mat4, cx: f64, cz: f64) {
     for i in 0..v.lists.len() { if i % LISTS == 3 + shade { v.lists[i].count = 0 } }
     if shade >= 2 && !v.far_shadow { return }
     // En Media los árboles llegan a 176 m: atrás no pueden dar sombra desde más lejos que adelante, o la sombra aparece y se va al girar.
@@ -994,7 +1013,7 @@ priv fn sort_shade(mut v: Vegetation, shade: u64, frustum: amon.gfx.Frustum, cx:
         for sx in sector_of(v, cx - reach)..sector_of(v, cx + reach) + 1 {
             let .Some(p) = plot_index(v, sx, sz) else { continue }
             if !frustum.sphere(plot_sphere(v.plots[p], sx.to_f64() * side - half, sz.to_f64() * side - half, side)) { continue }
-            collect_shade(mut picks, v.plots[p], p, shade, reach, v.decor_on, v.balls, frustum, cx, cz, v.clearings)
+            collect_shade(mut picks, v.plots[p], p, shade, reach, v.decor_on, v.balls, frustum, sun, cx, cz, v.clearings)
         }
     }
     v.picks = move picks
@@ -1071,7 +1090,7 @@ pub fn Vegetation.frame(mut v: Vegetation, mut r: amon.gfx.Renderer) needs { amo
         if !v.shade_dirty[shade] && still(look.0, v.last_shade[shade]) { continue }
         v.last_shade[shade] = look.0
         v.shade_dirty[shade] = false
-        sort_shade(mut v, shade, look.1, eye.x, eye.z)
+        sort_shade(mut v, shade, look.1, look.0, eye.x, eye.z)
         for i in 0..v.lists.len() { if i % LISTS == 3 + shade { send_list(v, mut r, i) } }
     }
     for i in 0..v.lists.len() {

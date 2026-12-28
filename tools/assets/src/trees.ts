@@ -5,6 +5,7 @@ import { SOURCE_DIR, rawDir, runBlender } from './blender.ts'
 import { packModel } from './glb.ts'
 import { ASSETS_DIR, CACHE_DIR, ensureDir } from './paths.ts'
 import { download, modelGltf, textureMap } from './polyhaven.ts'
+import { shadeFile } from './trim.ts'
 
 const SPECIES = ['pine_a', 'pine_b', 'pine_c', 'dead_tree', 'bush', 'birch', 'broadleaf', 'acacia', 'cactus', 'dry_shrub'] as const
 type Species = (typeof SPECIES)[number]
@@ -105,6 +106,7 @@ export async function buildTrees(): Promise<void> {
       cutout: FOLIAGE,
       textureSize: { bark, bark_dead: bark, bark_birch: bark, bark_broad: bark, bark_acacia: bark, needles_spruce: 2048, needles_pine: 2048, leaves_birch: 2048, leaves_broad: 2048 },
     })
+    await shadeFile(join(out, `${name}.glb`))
     for (const [suffix, quality] of [['', 86], ['_normal', 84]] as const) {
       await sharp(join(raw, `${name}_impostor${suffix}.png`))
         .webp({ quality, alphaQuality: 90, effort: 5, smartSubsample: true })
