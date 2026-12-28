@@ -50,7 +50,7 @@ pub fn hand(h: u64, which: u32, slot: u32, pose: i32, ax: f64, ay: f64, az: f64,
     amon.entities.demo.hand(h, which, slot, pose, [ax, ay, az], [fx, fy, fz], [px, py, pz], [wx, wy, wz])
 }
 @export("demo_doing")
-pub fn doing(h: u64, item: u32, which: u32, ms: f64, hands: u32) { amon.entities.demo.doing(h, item, which, ms, hands) }
+pub fn doing(h: u64, item: u32, which: u32, ms: f64, hands: u32, person: u32) { amon.entities.demo.doing(h, item, which, ms, hands, person) }
 @export("demo_crowd")
 pub fn crowd(h: u64, frames: u32, busy: u32) { amon.entities.demo.crowd(h, frames, busy) }
 @export("demo_reel")

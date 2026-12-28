@@ -10,7 +10,7 @@
  *   bun blood/entities/demo/correr.ts [carpeta] --filas hacha,lata         lo que los demás ven: doce personas congeladas, cada una un momento
  *       después; `--giros=0.7,2.4` de qué lado, `--posturas=2` agachados, `--persona=4 --ropa=1`, `--lado=3.14` de dónde viene el golpe
  *   bun blood/entities/demo/correr.ts [carpeta] --usar 60,8,28             comer, tomar y curarse, cuadro por cuadro; `--que=1` mirarlo de cerca,
- *       2 sacarlo, 3 guardarlo, 4 que lo corten a la mitad
+ *       2 sacarlo, 3 guardarlo, 4 que lo corten a la mitad; `--persona=4` de quién son los dedos
  *   bun blood/entities/demo/correr.ts [carpeta] --primera 52               un arma con esqueleto entera, en tiras, y en 4:3 y 21:9;
  *       `--sin-armar --cadera=0.12,-0.17,-0.3,0,0.02,0,0.32 --corriendo=…` prueba otro encuadre sin compilar; varios, separados por `;`;
  *       `--tiras=recarga,recarga-con-vaina` saca solo esas
@@ -226,12 +226,13 @@ if (!process.argv.includes('--servir')) {
     // `--usar 60,8` los usa; `--que=1` los mira de cerca, 2 los saca, 3 los guarda, 4 los usa y lo cortan a la mitad.
     const spans: Record<number, number> = { 8: 2000, 28: 1000, 29: 4000, 53: 1500, 60: 2500, 61: 2500, 62: 600, 63: 1500, 64: 1500, 65: 1200, 72: 2000, 75: 2000 }
     const what = Number(process.argv.find((a) => a.startsWith('--que='))?.slice(6) ?? 0)
-    // `--manos=0` mitones, como de fábrica; 1, guantes.
+    // `--manos=0` mitones, como de fábrica; 1, guantes. `--persona=4`: de quién son los dedos.
+    const person = Number(process.argv.find((a) => a.startsWith('--persona='))?.slice(10) ?? 0)
     const hands = Number(process.argv.find((a) => a.startsWith('--manos='))?.slice(8) ?? 0)
     for (const item of (process.argv[process.argv.indexOf('--usar') + 1] ?? '').split(',').map(Number)) {
       const span = what === 1 ? 2600 : what === 2 ? 520 : what === 3 ? 160 : (spans[item] ?? 2000)
       for (let k = 0; k < 12; k++) {
-        await page.evaluate((n) => { (window as unknown as Shown).doing?.(...n) }, [item, what, span * (k + 0.5) / 12, hands])
+        await page.evaluate((n) => { (window as unknown as Shown).doing?.(...n) }, [item, what, span * (k + 0.5) / 12, hands, person])
         await page.waitForTimeout(k === 0 ? 450 : 55)
         await page.screenshot({ path: join(output, `usar-${String(k).padStart(2, '0')}.jpg`), type: 'jpeg', quality: 86, clip: { x: 160, y: 90, width: 1120, height: 630 } })
       }

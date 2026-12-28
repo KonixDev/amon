@@ -32,16 +32,17 @@ BODIES = {
     "female": dict(age=0.5, muscle=0.66, weight=0.44, race={"caucasian": 0.6, "african": 0.4}, cup=0.36, firm=0.8),
 }
 # race/age/details: la cara. skin/eye/hair: que textura y que malla. beard: largo en metros. hair_color: el del pelo, la barba y las cejas.
+# calm: a la foto le sobra rojo (`less_red`).
 PEOPLE = {
     "player": dict(sex="male", age=0.58, race={"caucasian": 1}, skin="skins02/skins/jartur69_middleage_slavic_male_with_genitals_and_beard", eye="blue", brow="eyebrow006", hair="short02",
                    details={"nose-hump-incr": 0.35, "head-rectangular": 0.4, "chin-width-incr": 0.35, "chin-jaw-drop-incr": 0.2}, hair_color=(0.2, 0.145, 0.1), cloth=(0.33, 0.35, 0.37)),
-    "person_1": dict(sex="male", age=0.55, race={"african": 1}, skin="skins02/skins/mindfront_skin_male_african_middleage", eye="brown",
+    "person_1": dict(sex="male", age=0.55, race={"african": 1}, skin="skins02/skins/mindfront_skin_male_african_middleage", eye="brown", calm=True,
                      details={"head-square": 0.4, "chin-width-incr": 0.2}, cloth=(0.52, 0.50, 0.45)),
     "person_2": dict(sex="female", age=0.52, race={"caucasian": 1}, skin="sys/skins/young_caucasian_female", eye="green", brow="eyebrow001", hair="ponytail01",
                      details={"head-oval": 0.4, "chin-prominent-incr": 0.2, "nose-scale-horiz-decr": 0.2}, hair_color=(0.34, 0.17, 0.09), cloth=(0.24, 0.27, 0.30)),
     "person_3": dict(sex="male", age=0.60, race={"asian": 0.75, "caucasian": 0.25}, skin="skins02/skins/mindfront_aksel_skin", eye="brown", hair="short04",
                      details={"head-oval": 0.3, "head-fat-decr": 0.4}, hair_color=(0.075, 0.065, 0.06), cloth=(0.20, 0.22, 0.27)),
-    "person_4": dict(sex="female", age=0.52, race={"african": 1}, skin="sys/skins/young_african_female", eye="brown", hair="afro01",
+    "person_4": dict(sex="female", age=0.52, race={"african": 1}, skin="sys/skins/young_african_female", eye="brown", hair="afro01", calm=True,
                      details={"mouth-lowerlip-volume-incr": 0.2, "head-diamond": 0.3}, hair_color=(0.07, 0.055, 0.05), cloth=(0.45, 0.40, 0.33)),
     "person_5": dict(sex="male", age=0.80, race={"caucasian": 1}, skin="sys/skins/old_caucasian_male", eye="grey", brow="eyebrow009", hair="short04", beard=0.055,
                      details={"nose-volume-incr": 0.4, "head-square": 0.3}, hair_color=(0.55, 0.54, 0.52), cloth=(0.40, 0.38, 0.33)),
@@ -306,7 +307,22 @@ def first(folder, skip=("NRM", "SPEC")):
     return os.path.join(folder, next(f for f in sorted(os.listdir(folder)) if f.lower().endswith(".png") and not any(s in f for s in skip)))
 
 
+def less_red(photo):
+    """Las fotos de piel oscura vienen color ladrillo (en luz, rojo / verde de 2,7 a 3,2; una de verdad ronda 2) y al sol se veían
+    naranjas. Se achica solo lo que se pasa, con la misma claridad: palmas, plantas y uñas quedan como estaban."""
+    light = np.where(photo <= 0.04045, photo / 12.92, ((photo + 0.055) / 1.055) ** 2.4) + 0.002
+    weight = np.array([0.2126, 0.7152, 0.0722], np.float32)
+    red, green = light[..., 0] / light[..., 1], light[..., 1] / light[..., 2]
+    red = np.where(red > 1.9, 1.9 * (np.maximum(red, 1.9) / 1.9) ** 0.25, red)
+    green = np.where(green > 1.4, 1.4 * (np.maximum(green, 1.4) / 1.4) ** 0.35, green)
+    out = np.stack([red, np.ones_like(red), 1 / green], axis=2)
+    out = np.clip(out * ((light @ weight) / (out @ weight))[..., None] - 0.002, 0, 1)
+    return np.where(out <= 0.0031308, out * 12.92, 1.055 * np.maximum(out, 0.0031308) ** (1 / 2.4) - 0.055).astype(np.float32)
+
+
 photo = picture(first(SPEC["skin"]))
+if SPEC.get("calm"):
+    photo = less_red(photo)
 lit = photo @ np.array([0.2126, 0.7152, 0.0722], np.float32)
 x, y, z, arm = (where[..., i] for i in range(4))
 fabric = underwear(x, y, z, arm) * known
