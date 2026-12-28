@@ -143,6 +143,15 @@ Todo esto existe solo en Blood; los números son de `protocol/enums.blood`.
 - **Protocolo 11.** Volar es `PlayerState.flying`. Servidor → cliente: 110 `Flying { on: bool }`, solo a quien vuela y cada vez que cambia, así predice lo mismo que el servidor. Ningún mensaje del cliente lo pide. 12 m/s, 36 con correr; saltar sube y agacharse baja; atraviesa todo menos el suelo y no pasa de 400 m de alto.
 - **Invencible** es `Player.god`: corta en `hurt_zone`, y `step_survival` lo deja como nuevo cada segundo, sin hambre, frío, sangrado ni radiación. Todo daño nuevo a un jugador pasa por ahí o mira `god`.
 
+## Movimiento
+Lo que Blood suma al punto 6 de `docs/CONTRATOS.md`; las reglas y sus números, en `sim/player.blood`.
+- **Protocolo 17**, sin mensajes ni campos nuevos: posición, velocidad y `flags` siguen alcanzando para retomar. Los ocho bits están en uso, así que lo nuevo son combinaciones que antes no salían, y se leen con `amon.protocol.motion_of`: `RUNNING|CROUCHING` = se desliza; `RUNNING|IN_WATER` = trepa; con `GROUNDED` además, recién salido de un borde (solo en el estado propio). Quien mire `RUNNING` o `IN_WATER` sueltos tiene que descartar primero esos tres.
+- **Deslizarse:** agacharse viniendo a más de 4,8 m/s. Frena a 3,6 m/s² y termina a 3: 0,78 s y 3,4 m en llano, y nunca más rápido que corriendo. Cuesta abajo acelera, hasta 8 m/s. Dobla apenas; la cortan soltar la tecla, saltar, el agua y quedarse sin piso. Para guardias y animales se oye y se ve como correr; los guardias no se deslizan.
+- **Trepar:** con saltar apretado, yendo hacia adelante, sin agacharse y pegado a algo cuyo borde esté hasta `CLIMB_HEIGHT` (1,1 m) por encima de los pies; con el salto, 2,2 m de donde está parado (subido a un horno propio, 3,7: cerca de una base ajena no se puede poner). Sube a 2,7 m/s y arriba tiene que entrar parado: ni por una ventana ni a una pared de 3 m. El terreno no se trepa. No se agarra cayendo a más de 4 m/s. Agacharse o ir para atrás lo suelta. Mientras tanto `Fire` contesta `INVALID`. El cliente deja de mandar `JUMP` hasta que se suelta la barra: si no, al llegar arriba saltaría de nuevo.
+- **Borde:** al quedarse sin piso sin haber saltado, el salto vale mientras no caiga a más de 2,5 m/s: cuatro pasos, 0,13 s.
+- **Casos del TypeScript:** ningún paso guardado cambia de posición ni de velocidad. Solo se apartan, contados, los 24 `flags` de `restore_player` que ahora quieren decir otra cosa y los 7 pasos que salen de un borde.
+- **Para probar:** `blood/ui/demo/mover.ts`.
+
 ## Guardias
 - **Protocolo 8.** `EntityKind.GUARD` = 4: viaja en la lista de `Snapshot` como un jugador. Servidor → cliente: 91 `GuardLook` (número u32, `GuardRank` u8), justo después de su `EntityEnter`; 92 `GuardSpeak` (número u32, `GuardCall` u8 de 1 a 11, lugar). `PlayerFlag.RELOADING` = 64, también en jugadores. En un rayo un guardia es `HitKind.PLAYER`: qué es lo dice el número.
 - **Números:** desde `0x7f00_0000` (`FIRST_GUARD`), y nunca se guardan en la partida; su bolsa, sí.

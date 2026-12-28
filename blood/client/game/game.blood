@@ -119,6 +119,10 @@ pub struct Game {
     pub fov_chosen: f64 = FOV
     priv body: Body = Body {}
     priv was_grounded: bool = true
+    priv was_sliding: bool = false
+    priv was_climbing: bool = false
+    /// Cuándo raspa de nuevo el piso, deslizándose.
+    priv scrape_at: f64 = LONG_AGO
     /// Velocidad de caída del último paso en el aire.
     priv falling: f64 = 0.0
     /// Segundos hasta la próxima gota, bajo tierra.
@@ -779,10 +783,12 @@ pub fn Game.step(mut g: Game, now: f64) {
         // Un toque de saltar de antes no vale al volver.
         let _ = g.controls.take_buttons(now)
         g.controls.jumped()
+        g.was_sliding = false
+        g.was_climbing = false
         return
     }
     let buttons = g.controls.take_buttons(now)
-    let standing = g.predictor.state.grounded
+    let was = g.predictor.state
     let other = g.controls.take_other_click()
     if g.fire.item == amon.protocol.ItemId.TORCH {
         // Con la antorcha no se apunta: el clic derecho la prende y la apaga.
@@ -791,22 +797,55 @@ pub fn Game.step(mut g: Game, now: f64) {
     }
     g.falling = if g.predictor.state.grounded { 0.0 } else { std.f64.max(-g.predictor.state.vy, 0.0) }
     let sent = g.predictor.step(buttons, g.controls.yaw, g.controls.pitch, mut g.scene.world, mut g.scratch)
-    if standing && !g.predictor.state.grounded { g.controls.jumped() }
+    // Saltó (del piso o de un borde recién dejado) o se agarró: el toque ya se usó.
+    let is = g.predictor.state
+    if is.climbing && !was.climbing { g.controls.climbed() } else if !is.grounded && (was.grounded || is.vy > was.vy + 1.0) { g.controls.jumped() }
     if sent is .Some(input) { let _ = g.conn.send(.Input { seq: input.seq, buttons: input.buttons, yaw: input.yaw, pitch: input.pitch }) }
     g.ui.aiming = buttons & amon.protocol.Button.AIM != 0
     let before = g.fire.reload_at
     let _ = amon.game.tick_fire(mut g.fire, mut g.ui.inventory, now)
     g.after_fire(before, now)
     let clicked = g.controls.take_click()
-    if clicked || g.controls.using || g.wants_swing(now) { g.use_held(now, clicked) }
     let s = g.predictor.state
+    // Trepando, las manos están en el borde.
+    if s.climbing { g.ui.aiming = false } else if clicked || g.controls.using || g.wants_swing(now) { g.use_held(now, clicked) }
     if !g.was_grounded && s.grounded { g.land(g.falling) }
-    if g.was_grounded && !s.grounded && s.vy > 2.0 { g.body.leap() }
+    if s.vy > 2.0 && !s.climbing && !s.grounded && (g.was_grounded || was.off_edge) { g.body.leap() }
     g.was_grounded = s.grounded
+    g.feel_moves(s, now)
     let eye = Aim { x: s.x, y: s.y + amon.sim.eye_height(s.crouching), z: s.z, yaw: g.controls.yaw, pitch: g.controls.pitch }
     g.update_preview(eye)
     g.update_target(eye, now)
     if g.ui.panel == .Inventory { g.find_workbench(now, false) }
+}
+
+/// Lo que se siente y se oye al deslizarse y al trepar.
+priv fn Game.feel_moves(mut g: Game, s: amon.sim.PlayerState, now: f64) {
+    if s.sliding && !g.was_sliding {
+        g.body.drop()
+        g.scrape_at = now
+    }
+    if s.sliding && now >= g.scrape_at {
+        // El roce sigue mientras se mueve, cada vez más flojo.
+        let k = ((s.vx * s.vx + s.vz * s.vz).sqrt() / 5.8).min(1.2)
+        g.sounds.play_at(Sound.DIRT, .None, 0.75 * k, 0.55 + 0.2 * k)
+        g.kick_up(0.9 * k, false)
+        g.scrape_at = now + 110.0
+    }
+    if s.climbing && !g.was_climbing {
+        g.body.heave()
+        g.sounds.play(Sound.GRAB, .None, 0.9)
+        let sound = g.step_sound()
+        g.sounds.play_at(sound, .None, 0.8, 0.8)
+    }
+    if g.was_climbing && !s.climbing && !s.flying && s.vy >= 0.0 {
+        // Llegó arriba: apoya la rodilla.
+        let sound = g.step_sound()
+        g.sounds.play(sound, .None, 1.0)
+        g.body.land(3.0)
+    }
+    g.was_sliding = s.sliding
+    g.was_climbing = s.climbing
 }
 
 /// Los pies vuelven al suelo a `speed` m/s.
@@ -1049,7 +1088,7 @@ pub fn Game.frame(mut g: Game, time: f64, now: f64) -> f64 {
     let body = g.predictor.state
     let old_phase = g.body.phase
     let wading = !body.in_water && amon.sim.water_at(mut g.scene.world, body.x, body.y, body.z) is .Some(level) && level > body.y + 0.1
-    let motion = BodyMotion { vx: body.vx, vz: body.vz, yaw, grounded: body.grounded, swimming: body.in_water, crouching: body.crouching, aiming: g.ui.aiming, wading }
+    let motion = BodyMotion { vx: body.vx, vz: body.vz, yaw, grounded: body.grounded, swimming: body.in_water, crouching: body.crouching, aiming: g.ui.aiming, wading, sliding: body.sliding, climbing: body.climbing }
     let pose = if g.dead { CameraPose {} } else { g.body.step(motion, dt, g.calm) }
     // Cada media vuelta apoya un pie.
     if !g.dead && (old_phase * 2.0).floor() != (g.body.phase * 2.0).floor() { g.footstep() }
@@ -1072,8 +1111,10 @@ pub fn Game.frame(mut g: Game, time: f64, now: f64) -> f64 {
         e.set_using(if g.ui.busy is .Some(busy) { busy.item != amon.protocol.ItemId.NONE } else { false })
         e.set_loaded(amon.game.slot_at(g.ui.inventory, g.fire.slot).extra.to_u32())
         e.set_torch(g.ui.torch)
-        e.set_motion((s.vx * s.vx + s.vz * s.vz).sqrt(), s.grounded, g.ui.aiming, yaw - g.last_yaw, pitch - g.last_pitch)
+        // Deslizándose los pies no marcan el paso; trepando, la velocidad es hacia dónde va a salir.
+        e.set_motion(if s.sliding || s.climbing { 0.0 } else { (s.vx * s.vx + s.vz * s.vz).sqrt() }, s.grounded, g.ui.aiming, yaw - g.last_yaw, pitch - g.last_pitch)
         e.set_gait(g.body.phase, s.vx * yaw.cos() - s.vz * yaw.sin(), s.vy, g.calm)
+        e.set_climbing(s.climbing)
         e.set_fuse_lights(g.lights)
     }
     g.follow_team(dt)
@@ -1103,7 +1144,16 @@ pub fn Game.draw_remotes(mut g: Game, now: f64, dt: f64) {
         }
         g.remotes[i].pose = pose
         g.remotes[i].seen = true
-        if was_seen {
+        let how = amon.protocol.motion_of(pose.flags)
+        if was_seen && how == .Slide && pose.flags & amon.protocol.PlayerFlag.DEAD == 0 {
+            // Raspa en vez de pisar.
+            g.remotes[i].walked += dt
+            if g.remotes[i].walked > 0.11 {
+                g.remotes[i].walked = 0.0
+                g.sounds.play_at(Sound.DIRT, .Some(amon.protocol.Vec3 { x: pose.x, y: pose.y, z: pose.z }), 0.9, 0.7)
+            }
+        } else if was_seen {
+            if how == .Climb && amon.protocol.motion_of(old.flags) != .Climb { g.sounds.play(Sound.GRAB, .Some(amon.protocol.Vec3 { x: pose.x, y: pose.y + 1.0, z: pose.z }), 1.2) }
             let moved = ((pose.x - old.x) * (pose.x - old.x) + (pose.z - old.z) * (pose.z - old.z)).sqrt()
             if pose.flags & amon.protocol.PlayerFlag.GROUNDED != 0 && moved < 1.0 { g.remotes[i].walked += moved }
             if g.remotes[i].walked > stride_of(moved / std.f64.max(dt, 0.001)) {

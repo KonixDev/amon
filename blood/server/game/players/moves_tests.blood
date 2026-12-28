@@ -1,0 +1,99 @@
+/// Deslizarse, trepar y el margen del borde, vistos desde el servidor.
+namespace amon.server
+
+priv const SPRINTING: u16 = amon.protocol.Button.FORWARD | amon.protocol.Button.RUN
+
+/// Lo último que `c` vio de `id`, y lo último que le llegó de sí mismo.
+priv fn mv_seen(h: Gt, c: u32, id: u32) -> (u8, u8) {
+    let out: (u8, u8) = (0, 0)
+    for m in h.clients[c - 1].inbox {
+        if m is .Snapshot { me, players, .. } {
+            out.1 = me.flags
+            for p in players { if p.id == id { out.0 = p.flags } }
+        }
+    }
+    out
+}
+priv fn mv_go(mut h: Gt, c: u32, buttons: u16, steps: u64) {
+    for _ in 0..steps {
+        gt_input(mut h, c, buttons, 0.0, 0.0)
+        gt_ticks(mut h, 1)
+    }
+}
+
+test "deslizarse viaja en flags, propio y ajeno, y termina solo" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 6.0)
+    let b = gt_join(mut h, "Beto", 2, 4.0, 0.0)
+    let id = gt_id(h, a)
+    mv_go(mut h, a, SPRINTING, 40)
+    mv_go(mut h, a, SPRINTING | amon.protocol.Button.CROUCH, 4)
+    assert gt_state(h, a).sliding
+    let (seen, _) = mv_seen(h, b, id)
+    let (_, own) = mv_seen(h, a, id)
+    assert amon.protocol.motion_of(seen) == .Slide && amon.protocol.motion_of(own) == .Slide
+    mv_go(mut h, a, SPRINTING | amon.protocol.Button.CROUCH, 40)
+    assert !gt_state(h, a).sliding && gt_state(h, a).crouching
+}
+
+test "trepar una media pared: lo ven los demás, y mientras tanto no se dispara" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 4.0, 0.0)
+    let id = gt_id(h, a)
+    let s = gt_state(h, a)
+    let _ = gt_piece(mut h, amon.protocol.PieceKind.HALF_WALL, s.x, s.y, s.z - 0.8, 500)
+    gt_set_slot(mut h, a, 0, amon.protocol.ItemId.PISTOL_9MM, 1, 10)
+    gt_select(mut h, a, 1)
+    gt_select(mut h, a, 0)
+    let up = amon.protocol.Button.FORWARD | amon.protocol.Button.JUMP
+    let steps: u64 = 0
+    while !gt_state(h, a).climbing {
+        mv_go(mut h, a, up, 1)
+        steps += 1
+        assert steps < 60
+    }
+    gt_clear(mut h, a)
+    gt_clear(mut h, b)
+    gt_fire_up(mut h, a)
+    mv_go(mut h, a, up, 1)
+    assert gt_state(h, a).climbing
+    assert gt_codes(h, a) == [amon.protocol.ActionCode.INVALID] && gt_extra(h, a, 0) == 10
+    let (seen, _) = mv_seen(h, b, id)
+    assert amon.protocol.motion_of(seen) == .Climb
+    mv_go(mut h, a, up, 20)
+    assert !gt_state(h, a).climbing && gt_state(h, a).y > s.y + 1.4
+}
+
+test "el margen del borde solo lo sabe quien se cae" {
+    let h = gt_new()
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 4.0, 0.0)
+    let i = gt_row(h, a)
+    // Se quedó sin piso.
+    h.game.core.players.rows[i].state.y += 3.0
+    gt_clear(mut h, a)
+    gt_clear(mut h, b)
+    mv_go(mut h, a, 0, 2)
+    assert gt_state(h, a).off_edge
+    let (seen, _) = mv_seen(h, b, gt_id(h, a))
+    let (_, own) = mv_seen(h, a, gt_id(h, a))
+    assert amon.protocol.motion_of(own) == .OffEdge
+    assert amon.protocol.motion_of(seen) == .Plain && seen & (amon.protocol.PlayerFlag.GROUNDED | amon.protocol.PlayerFlag.IN_WATER) == 0
+}
+
+test "morir deslizándose o trepando corta el movimiento: los demás no ven a un muerto que se sigue moviendo" {
+    for climbing in [false, true] {
+        let h = gt_new()
+        let a = gt_join(mut h, "Ana", 1, 0.0, 6.0)
+        let b = gt_join(mut h, "Beto", 2, 4.0, 0.0)
+        let i = gt_row(h, a)
+        let s = gt_state(h, a)
+        h.game.core.players.rows[i].state = amon.sim.PlayerState { vz: -5.0, sliding: !climbing, crouching: !climbing, climbing, grounded: !climbing, ..s }
+        finish_off(mut h.game.core, gt_id(h, a), Blame { item: 0, from_x: 0.0, from_z: 0.0 })
+        gt_clear(mut h, b)
+        gt_run(mut h, 200.0)
+        let (seen, _) = mv_seen(h, b, gt_id(h, a))
+        assert seen & amon.protocol.PlayerFlag.DEAD != 0 && amon.protocol.motion_of(seen) == .Plain
+    }
+}

@@ -1,0 +1,67 @@
+/// Los demás deslizándose y trepando, por código encima de sus ciclos: el modelo no trae esos movimientos.
+namespace amon.entities
+
+/// Deslizándose: cuánto se echa atrás el cuerpo (radianes), cuánto baja la cadera y hasta dónde estira la pierna.
+const SLIDE_BACK: f64 = 0.38
+const SLIDE_SINK: f64 = 0.34
+const SLIDE_LEG: f64 = 0.62
+/// Lo que tarda en subir los brazos hasta el pecho mientras trepa.
+const CLIMB_SECONDS: f64 = 0.42
+
+@derive(Copy)
+pub struct Feat {
+    /// Cuánto se nota cada cosa, de 0 a 1.
+    pub slide: f64 = 0.0
+    pub climb: f64 = 0.0
+    /// Segundos que lleva trepando.
+    climbing: f64 = 0.0
+    /// Hacia dónde se desliza, en el mundo.
+    way_x: f64 = 0.0
+    way_z: f64 = 0.0
+}
+
+/// `dx`, `dz` = lo que se movió en este cuadro.
+fn Feat.step(mut f: Feat, how: amon.protocol.Motion, dead: bool, dx: f64, dz: f64, dt: f64) {
+    if dead {
+        f = Feat {}
+        return
+    }
+    let sliding = how == .Slide
+    let climbing = how == .Climb
+    f.slide += (if sliding { 1.0 } else { 0.0 } - f.slide) * (1.0 - (-dt / (if sliding { 0.06 } else { 0.11 })).exp())
+    f.climb += (if climbing { 1.0 } else { 0.0 } - f.climb) * (1.0 - (-dt / (if climbing { 0.05 } else { 0.10 })).exp())
+    f.climbing = if climbing { f.climbing + dt } else if f.climb < 0.02 { 0.0 } else { f.climbing }
+    let far = dx.hypot(dz)
+    if sliding && far > 1e-4 {
+        f.way_x = dx / far
+        f.way_z = dz / far
+    }
+}
+
+/// Hacia atrás de donde va, alrededor de los pies.
+fn Feat.lean(f: Feat) -> amon.gfx.Quat { tip_over(-f.way_x * SLIDE_BACK * f.slide, -f.way_z * SLIDE_BACK * f.slide) }
+
+/// Las piernas de la deslizada y los brazos de la trepada, con el esqueleto ya resuelto.
+fn Feat.pose(f: Feat, mut figure: amon.gfx.Figure, rig: Rig, yaw: f64) {
+    if f.slide > 0.02 && rig.legs[0].len() == 3 && rig.legs[1].len() == 3 {
+        sink_body(mut figure, rig, SLIDE_SINK * f.slide)
+        // Una pierna estirada hacia donde va, la otra recogida abajo.
+        let ahead = amon.gfx.vec3(f.way_x, 0.0, f.way_z).rotate(amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 1.0, 0.0), -yaw))
+        let hip = figure.world[rig.legs[1][0]].position()
+        let foot = figure.world[rig.legs[1][2]].position()
+        let out = amon.gfx.vec3(hip.x + ahead.x * SLIDE_LEG, 0.16, hip.z + ahead.z * SLIDE_LEG)
+        bend_arm(mut figure, rig, rig.legs[1], foot.lerp(out, f.slide), amon.gfx.vec3(0.15, 1.0, -0.4), 1.0, true)
+    }
+    if f.climb > 0.02 && rig.left.len() == 3 && rig.right.len() == 3 {
+        // Las manos quedan en el borde y es el cuerpo el que sube: arrancan altas y terminan a la cintura.
+        let k = smooth(f.climbing / CLIMB_SECONDS)
+        let high = 1.62 - 0.72 * k
+        bend_arm(mut figure, rig, rig.left, amon.gfx.vec3(-0.24, high, -0.42), amon.gfx.vec3(-0.9, -0.5, 0.3), f.climb, true)
+        bend_arm(mut figure, rig, rig.right, amon.gfx.vec3(0.24, high, -0.42), amon.gfx.vec3(0.9, -0.5, 0.3), f.climb, true)
+        // Una rodilla sube a buscar el apoyo.
+        if rig.legs[0].len() == 3 {
+            let foot = figure.world[rig.legs[0][2]].position()
+            bend_arm(mut figure, rig, rig.legs[0], foot.lerp(amon.gfx.vec3(-0.12, 0.42, -0.24), f.climb * (std.f64.PI * k).sin()), amon.gfx.vec3(-0.2, 0.3, -1.0), 1.0, true)
+        }
+    }
+}

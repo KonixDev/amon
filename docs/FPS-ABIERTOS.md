@@ -34,9 +34,9 @@ Son proyectos chicos y nuevos: valen por lo que se lee en el código, no por tra
 | Retroceso de la puntería: sube en cuadros, sigue un dibujo y devuelve el 55 % al dejar de tirar; agachado patea 15 % menos | `blood/client/game/recoil.blood` |
 | Tiempo y aumento de la mira por arma, y sensibilidad por tangente | `Feel.ads` y `Feel.zoom` |
 | Un toque de salto vale 120 ms | `Controls.take_buttons` |
+| Deslizarse (0,78 s), trepar bordes y saltar hasta 0,13 s después de quedarse sin piso | `blood/sim/player.blood`; cámara y ruidos en `Game.feel_moves`; el cuerpo de los demás, `blood/entities/feats.blood` |
 
 ## Qué quedó afuera
 
-- **Deslizarse, trepar y el salto un instante después de dejar el borde**: cambian la física, que corren igual cliente y servidor, y el estado que viaja por la red.
 - **Solo ideas, nunca código:** Quake III, ioquake3, OpenArena, Xonotic, Veloren (GPL). Los que no traen licencia, ni eso.
 - **Modelos:** las manos propias son mejores que las libres que encontramos. Sirven la jeringa y la venda de Sketchfab (CC BY: piden nombrar al autor) y el botiquín de Poly Haven (CC0). Hay que desconfiar de los que copian juegos comerciales con licencia libre puesta encima.

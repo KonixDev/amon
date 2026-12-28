@@ -29,6 +29,23 @@ priv const MAX_PASSES: u64 = 8
 /// Resbalar nunca aleja más que el tramo; esto deja lugar para el roce.
 priv const MAX_PUSH: f64 = SUBSTEP * 1.25
 priv const SQRT1_2: f64 = 0.707_106_781_186_547_6
+/// Deslizarse: hace falta venir corriendo, y termina cuando ya casi no se mueve. En llano son 0,78 s y 3,4 m.
+priv const SLIDE_FROM: f64 = 4.8
+priv const SLIDE_END: f64 = 3.0
+priv const SLIDE_FRICTION: f64 = 3.6
+/// Qué parte de la gravedad tira cuesta abajo, hasta dónde acelera, y cuánto se dobla.
+priv const SLIDE_PULL: f64 = 0.5
+priv const SLIDE_TOP: f64 = 8.0
+priv const SLIDE_STEER: f64 = 4.0
+/// Trepar: qué tan pegado hay que estar, cuánto hay que mirarlo de frente (metros que se metería) y a qué velocidad sube y sale.
+priv const CLIMB_AHEAD: f64 = 0.12
+priv const CLIMB_FACING: f64 = 0.05
+priv const CLIMB_SPEED: f64 = 2.7
+priv const CLIMB_EXIT: f64 = 3.0
+/// Cayendo más rápido no alcanza a agarrarse: un borde no salva de una caída.
+priv const CLIMB_FALL: f64 = 4.0
+/// Al quedarse sin piso se puede saltar hasta caer a esta velocidad: cuatro pasos, 0,13 s.
+priv const EDGE_FALL: f64 = 2.5
 /// Volar: despacio, con la tecla de correr, y lo que tarda en llegar a esa velocidad y en frenar.
 priv const FLY_SPEED: f64 = 12.0
 priv const FLY_FAST: f64 = 36.0
@@ -50,17 +67,24 @@ pub fn player_height(crouching: bool) -> f64 { if crouching { PLAYER_CROUCH_HEIG
 /// Altura de los ojos sobre los pies.
 pub fn eye_height(crouching: bool) -> f64 { if crouching { EYE_CROUCH_HEIGHT } else { EYE_HEIGHT } }
 
-/// `flags` del protocolo a partir del estado.
+/// `flags` del protocolo a partir del estado. Lo que no puede pasar a la vez dice lo que no tiene bit propio: corriendo y
+/// agachado es deslizarse; corriendo y en el agua, trepar, y si además pisa, recién salido de un borde.
 pub fn player_flags(s: PlayerState, aiming: bool, dead: bool) -> u8 {
     let f: u8 = 0
     if s.grounded { f |= amon.protocol.PlayerFlag.GROUNDED }
     if s.crouching { f |= amon.protocol.PlayerFlag.CROUCHING }
     if s.running { f |= amon.protocol.PlayerFlag.RUNNING }
     if s.in_water { f |= amon.protocol.PlayerFlag.IN_WATER }
+    if s.sliding { f |= amon.protocol.PlayerFlag.SLIDING }
+    if s.climbing { f |= amon.protocol.PlayerFlag.CLIMBING }
+    if s.off_edge { f |= amon.protocol.PlayerFlag.OFF_EDGE }
     if aiming { f |= amon.protocol.PlayerFlag.AIMING }
     if dead { f |= amon.protocol.PlayerFlag.DEAD }
     f
 }
+
+/// Lo que ven los demás: el margen del borde le sirve solo a quien predice su cuerpo; para el resto está en el aire.
+pub fn flags_for_others(flags: u8) -> u8 { if amon.protocol.motion_of(flags) == .OffEdge { flags & ~amon.protocol.PlayerFlag.OFF_EDGE } else { flags } }
 
 /// Carga en `s` lo que llegó en `Snapshot.me`, para volver a aplicar las entradas pendientes. `flying` no viene ahí: lo
 /// cambia `Flying`.
@@ -71,10 +95,14 @@ pub fn restore_player(mut s: PlayerState, me: amon.protocol.SelfState) {
     s.vx = me.vel.x
     s.vy = me.vel.y
     s.vz = me.vel.z
-    s.grounded = me.flags & amon.protocol.PlayerFlag.GROUNDED != 0
+    let how = amon.protocol.motion_of(me.flags)
+    s.sliding = how == .Slide
+    s.climbing = how == .Climb
+    s.off_edge = how == .OffEdge
+    s.grounded = me.flags & amon.protocol.PlayerFlag.GROUNDED != 0 && !s.off_edge
     s.crouching = me.flags & amon.protocol.PlayerFlag.CROUCHING != 0
-    s.running = me.flags & amon.protocol.PlayerFlag.RUNNING != 0
-    s.in_water = me.flags & amon.protocol.PlayerFlag.IN_WATER != 0
+    s.running = me.flags & amon.protocol.PlayerFlag.RUNNING != 0 && how == .Plain
+    s.in_water = me.flags & amon.protocol.PlayerFlag.IN_WATER != 0 && how == .Plain
 }
 
 /// Deja en `k.solid` lo que frena el cuerpo y está al alcance del centro.
@@ -236,6 +264,7 @@ priv fn push_out(mut s: PlayerState, near: [Near], low: f64, high: f64, from_x: 
 /// Pendiente del terreno: dy/dx, dy/dz y su largo.
 @derive(Copy)
 priv struct Slope { gx: f64, gz: f64, len: f64 }
+priv const FLAT: Slope = Slope { gx: 0.0, gz: 0.0, len: 0.0 }
 
 priv fn slope_at<W: CollisionWorld>(mut w: W, x: f64, y: f64, z: f64, here: f64) -> Slope {
     let e = PLAYER_RADIUS
@@ -301,6 +330,71 @@ priv fn drive(mut s: PlayerState, wish_x: f64, wish_z: f64, dt: f64) {
     approach(mut s, wish_x, wish_z, rate * dt)
 }
 
+/// Deslizándose: frena de a poco, la cuesta tira y las teclas apenas doblan. `g` = la pendiente que pisa.
+priv fn glide(mut s: PlayerState, g: Slope, wish_x: f64, wish_z: f64, dt: f64) {
+    let pull = SLIDE_PULL * PLAYER_GRAVITY / (1.0 + g.len * g.len) * dt
+    s.vx -= pull * g.gx
+    s.vz -= pull * g.gz
+    let speed = (s.vx * s.vx + s.vz * s.vz).sqrt()
+    let left = least(speed - SLIDE_FRICTION * dt, SLIDE_TOP)
+    if left < SLIDE_END {
+        s.sliding = false
+        return
+    }
+    let wish = (wish_x * wish_x + wish_z * wish_z).sqrt()
+    if wish > 0.0 {
+        let along = (s.vx * wish_x + s.vz * wish_z) / (speed * speed)
+        s.vx += (wish_x - s.vx * along) / wish * SLIDE_STEER * dt
+        s.vz += (wish_z - s.vz * along) / wish * SLIDE_STEER * dt
+        speed = (s.vx * s.vx + s.vz * s.vz).sqrt()
+    }
+    s.vx *= left / speed
+    s.vz *= left / speed
+}
+
+/// El borde que tiene enfrente hacia `dx, dz` (unitario) y se puede trepar: alto, con lugar para pararse arriba y nada en el
+/// medio. `low` = desde qué altura de los pies cuenta. `.None` = no hay.
+priv fn ledge_ahead<W: CollisionWorld>(s: PlayerState, mut w: W, near: [Near], dx: f64, dz: f64, low: f64) -> Option<f64> {
+    let x = s.x + dx * CLIMB_AHEAD
+    let z = s.z + dz * CLIMB_AHEAD
+    let top = std.f64.NEG_INFINITY
+    for c in near {
+        if c.top > top && c.top > s.y + low && c.top <= s.y + CLIMB_HEIGHT && c.bottom < s.y + PLAYER_HEIGHT && penetration(c, x, z).depth > CLIMB_FACING { top = c.top }
+    }
+    if top == std.f64.NEG_INFINITY { return .None }
+    if blocked(near, x, z, top, top + PLAYER_HEIGHT) || blocked(near, s.x, s.z, s.y + AIR_STEP, top + PLAYER_HEIGHT) { return .None }
+    // El terreno o la roca de una cueva no pueden quedar por encima del borde.
+    if (floor_at(mut w, x, top, z) ?? std.f64.INFINITY) > top + AIR_STEP { return .None }
+    if least(rock_above(mut w, s.x, s.y, s.z), rock_above(mut w, x, top, z)) < top + PLAYER_HEIGHT { return .None }
+    .Some(top)
+}
+
+/// Un paso trepando: sube derecho, pegado al borde, y al llegar arriba sale hacia adelante. `false` = lo soltó (agachado, para
+/// atrás o ya no hay borde) y este paso sigue como cualquier otro, cayendo.
+priv fn climb<W: CollisionWorld>(mut s: PlayerState, mut w: W, near: [Near], buttons: u16, dt: f64) -> bool {
+    let speed = (s.vx * s.vx + s.vz * s.vz).sqrt()
+    let quit = speed < 1e-6 || held(buttons, amon.protocol.Button.CROUCH) || held(buttons, amon.protocol.Button.BACK)
+    let ledge = if quit { Option<f64>.None } else { ledge_ahead(s, mut w, near, s.vx / speed, s.vz / speed, 0.0) }
+    let .Some(top) = ledge else {
+        s.climbing = false
+        s.vx = 0.0
+        s.vy = 0.0
+        s.vz = 0.0
+        return false
+    }
+    s.y += CLIMB_SPEED * dt
+    s.vy = CLIMB_SPEED
+    if s.y >= top {
+        // Los pies ya pasaron el borde: el paso que viene lo pisa.
+        s.y = top
+        s.vy = 0.0
+        s.climbing = false
+    }
+    s.y = fround(s.y)
+    s.vy = fround(s.vy)
+    true
+}
+
 /// Finito y sin velocidades imposibles: con eso ningún lazo del paso se puede ir de largo.
 priv fn sane(s: PlayerState) -> bool {
     s.x.is_finite() && s.y.is_finite() && s.z.is_finite() && s.vy.is_finite()
@@ -324,6 +418,9 @@ priv fn fly<W: CollisionWorld>(mut s: PlayerState, input: PlayerInput, dt: f64, 
     s.crouching = false
     s.running = false
     s.in_water = false
+    s.sliding = false
+    s.climbing = false
+    s.off_edge = false
     let ahead = axis(held(buttons, amon.protocol.Button.FORWARD), held(buttons, amon.protocol.Button.BACK))
     let side = axis(held(buttons, amon.protocol.Button.RIGHT), held(buttons, amon.protocol.Button.LEFT))
     let up = axis(held(buttons, amon.protocol.Button.JUMP), held(buttons, amon.protocol.Button.CROUCH))
@@ -371,6 +468,7 @@ pub fn step_player<W: CollisionWorld>(mut s: PlayerState, input: PlayerInput, dt
     collect(mut k, area_x, area_z, area_reach)
 
     let buttons = input.buttons
+    if s.climbing && climb(mut s, mut w, k.solid, buttons, dt) { return }
     // En seco `level` no se usa: `wet` lo cuida.
     let water = water_at(mut w, s.x, s.y, s.z)
     let wet = water.is_some()
@@ -378,6 +476,13 @@ pub fn step_player<W: CollisionWorld>(mut s: PlayerState, input: PlayerInput, dt
     let swimming = wet && level - start > SWIM_DEPTH && s.y < level - SWIM_DEPTH + 0.3
     s.in_water = swimming
 
+    let wading = wet && level - s.y > WADE_DEPTH
+    if swimming || wading || !s.grounded || !held(buttons, amon.protocol.Button.CROUCH) {
+        s.sliding = false
+    } else if !s.crouching && s.running && held(buttons, amon.protocol.Button.FORWARD) && s.vx * s.vx + s.vz * s.vz >= SLIDE_FROM * SLIDE_FROM {
+        // `running` todavía es el del paso anterior: venía corriendo.
+        s.sliding = true
+    }
     if held(buttons, amon.protocol.Button.CROUCH) && !swimming {
         s.crouching = true
     } else if s.crouching && !blocked(k.solid, s.x, s.z, s.y + STEP_HEIGHT, s.y + PLAYER_HEIGHT) && fits_in_cave(mut w, s, PLAYER_HEIGHT) {
@@ -413,16 +518,36 @@ pub fn step_player<W: CollisionWorld>(mut s: PlayerState, input: PlayerInput, dt
 
     if swimming {
         approach(mut s, wish_x, wish_z, WATER_ACCEL * dt)
+    } else if s.sliding {
+        let hill = if s.y < start + 0.1 { slope_at(mut w, s.x, s.y, s.z, start) } else { FLAT }
+        glide(mut s, hill, wish_x, wish_z, dt)
     } else if s.grounded {
         if wishing { drive(mut s, wish_x, wish_z, dt) } else { approach(mut s, 0.0, 0.0, GROUND_FRICTION * dt) }
     } else if wishing {
         approach(mut s, wish_x, wish_z, AIR_ACCEL * dt)
     }
 
+    if !swimming && !s.crouching && ahead > 0.0 && held(buttons, amon.protocol.Button.JUMP) && (s.grounded || s.vy > -CLIMB_FALL) {
+        // Pegado a un borde alto, saltar lo trepa. Lo que se sube caminando no cuenta.
+        if ledge_ahead(s, mut w, k.solid, -sin, -cos, if s.grounded { STEP_HEIGHT } else { AIR_STEP }).is_some() {
+            s.climbing = true
+            s.grounded = false
+            s.off_edge = false
+            s.running = false
+            s.vx = fround(-sin * CLIMB_EXIT)
+            s.vy = 0.0
+            s.vz = fround(-cos * CLIMB_EXIT)
+            let _ = climb(mut s, mut w, k.solid, buttons, dt)
+            return
+        }
+    }
     if swimming {
         s.grounded = false
-    } else if s.grounded && held(buttons, amon.protocol.Button.JUMP) {
+        s.off_edge = false
+    } else if (s.grounded || s.off_edge) && held(buttons, amon.protocol.Button.JUMP) {
         s.grounded = false
+        s.sliding = false
+        s.off_edge = false
         s.vy = jump_speed()
     }
 
@@ -463,6 +588,7 @@ pub fn step_player<W: CollisionWorld>(mut s: PlayerState, input: PlayerInput, dt
         if !s.grounded { continue }
         if support < s.y - STEP_HEIGHT {
             s.grounded = false
+            s.off_edge = true
             s.vy = 0.0
         } else {
             s.y = support
@@ -487,6 +613,7 @@ pub fn step_player<W: CollisionWorld>(mut s: PlayerState, input: PlayerInput, dt
         s.vy = 0.0
         if support < s.y - STEP_HEIGHT {
             s.grounded = false
+            s.off_edge = true
         } else {
             if support <= s.y || !blocked(k.solid, s.x, s.z, support, support + height) { s.y = support }
             if support == ground {
@@ -507,8 +634,9 @@ pub fn step_player<W: CollisionWorld>(mut s: PlayerState, input: PlayerInput, dt
             clamp_to_ceiling(mut s, mut w, k.solid, y, height)
         } else {
             s.y = support
-            let slope = if support == ground { slope_at(mut w, s.x, s.y, s.z, ground) } else { Slope { gx: 0.0, gz: 0.0, len: 0.0 } }
+            let slope = if support == ground { slope_at(mut w, s.x, s.y, s.z, ground) } else { FLAT }
             if slope.len > MAX_SLOPE {
+                s.off_edge = false
                 slide(mut s, slope)
             } else {
                 // Las rodillas se comen el golpe: cuanto más alto, menos envión queda.
@@ -523,6 +651,11 @@ pub fn step_player<W: CollisionWorld>(mut s: PlayerState, input: PlayerInput, dt
             }
         }
     }
+
+    // Con esto `flags`, la posición y la velocidad alcanzan para retomar: ver `player_flags`.
+    if s.grounded || s.vy < -EDGE_FALL { s.off_edge = false }
+    if !s.grounded { s.sliding = false }
+    if s.off_edge { s.running = false }
 
     s.x = fround(s.x)
     s.y = fround(s.y)

@@ -127,7 +127,7 @@ Botones: 1 adelante, 2 atrás, 4 izquierda, 8 derecha, 16 saltar, 32 correr, 64 
 
 Los mensajes 85 a 90 están en el punto 11.
 
-`flags`: 1 en piso, 2 agachado, 4 corriendo, 8 apuntando, 16 muerto, 32 en agua.
+`flags`: 1 en piso, 2 agachado, 4 corriendo, 8 apuntando, 16 muerto, 32 en agua. En Blood, 64 recargando y 128 antorcha prendida; las combinaciones que dicen deslizarse y trepar están en `blood/CONTRATOS.md`, «Movimiento».
 Los proyectiles viajan por `EntityEnter`/`EntityLeave`; el cliente los simula con la misma función compartida.
 
 ### Reglas del servidor
@@ -189,7 +189,7 @@ propColliderAt(props, index, resourceId): CylinderCollider | null    // se calcu
 - `PROP_SHAPES` son las medidas de choque con `scale` 1, a la medida de `assets/models`.
 
 Jugador: radio 0,35, alto 1,8 (1,2 agachado), ojos a 1,65 (1,05), escalón 0,45 (solo desde el piso). Caminar 3,2 m/s, correr 5,8, agachado 1,6, nadar 2. Salto que sube cerca de 1,1 m y dura 0,7 s (gravedad del jugador 18; la de los proyectiles, 9,81). Pendiente máxima caminable 50°: más parado resbala, y con envión tampoco se trepa. Se nada con más de 1,25 m de agua.
-El cuerpo pesa: arranca y dobla a 16 m/s² (caminar, 0,2 s), pasa de caminar a correr a 6 (correr, 0,63 s), frena a 14 (corriendo, 1,1 m), en el aire corrige a 3 y nadando a 6. Cuesta arriba la velocidad baja 40 % por cada metro de subida por metro de avance; con agua se camina más lento desde 0,1 m. Al caer a más de 4 m/s pierde envión, hasta 70 % a 16 m/s. Ninguna regla pasa de 5,8 m/s fuera del resbalón (tope 10). No hay estado nuevo: posición, velocidad y `flags` siguen alcanzando para retomar.
+El cuerpo pesa: arranca y dobla a 16 m/s² (caminar, 0,2 s), pasa de caminar a correr a 6 (correr, 0,63 s), frena a 14 (corriendo, 1,1 m), en el aire corrige a 3 y nadando a 6. Cuesta arriba la velocidad baja 40 % por cada metro de subida por metro de avance; con agua se camina más lento desde 0,1 m. Al caer a más de 4 m/s pierde envión, hasta 70 % a 16 m/s. Ninguna regla pasa de 5,8 m/s fuera del resbalón (tope 10). No hay estado nuevo: posición, velocidad y `flags` siguen alcanzando para retomar. Blood suma deslizarse, trepar y un margen para saltar al dejar un borde: `blood/CONTRATOS.md`, «Movimiento».
 Una entrada = un paso de 1/30 s. El servidor acepta 30 por segundo más una ráfaga de 6; el resto se descarta. Eso hace imposible ir más rápido.
 
 ## 7. game

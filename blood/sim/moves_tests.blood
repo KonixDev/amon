@@ -1,0 +1,360 @@
+/// Deslizarse, trepar y el margen para saltar al dejar un borde. No existen en el TypeScript.
+namespace amon.sim
+
+priv const AHEAD: u16 = amon.protocol.Button.FORWARD
+priv const SPRINT: u16 = amon.protocol.Button.FORWARD | amon.protocol.Button.RUN
+priv const DUCK: u16 = amon.protocol.Button.CROUCH
+priv const HOP: u16 = amon.protocol.Button.JUMP
+
+priv fn pace(s: PlayerState) -> f64 { s.vx.hypot(s.vz) }
+/// Una caja apoyada en el piso con el frente en z = -2, mirando al jugador.
+priv fn block(top: f64) -> Collider { test_box(0.0, top / 2.0, -4.0, 4.0, top / 2.0, 2.0, 0.0, 1) }
+priv fn hillside(_x: f64, z: f64, param: f64) -> Option<f64> { .Some(200.0 + z * param) }
+priv fn puddle(_x: f64, _z: f64, _param: f64) -> Option<f64> { .Some(0.5) }
+
+/// Lo que dura, lo que avanza y lo más rápido que va una deslizada, ya corriendo, con el suelo subiendo `rise` por metro.
+priv struct Glide { seconds: f64, long: f64, top: f64 }
+priv fn glide_on(rise: f64) -> Glide {
+    let w = test_world(hillside, -rise, [])
+    let k = Scratch {}
+    let s = test_standing(mut w, mut k, 0.0, 0.0)
+    test_walk(mut w, mut k, mut s, SPRINT, 0.0, 60)
+    let from = s.z
+    let out = Glide { seconds: 0.0, long: 0.0, top: 0.0 }
+    test_walk(mut w, mut k, mut s, SPRINT | DUCK, 0.0, 1)
+    while s.sliding && out.seconds < 5.0 {
+        assert s.grounded && s.crouching && !s.running
+        out.top = most(out.top, pace(s))
+        out.seconds += TEST_DT
+        test_walk(mut w, mut k, mut s, SPRINT | DUCK, 0.0, 1)
+    }
+    out.long = from - s.z
+    out
+}
+
+test "deslizarse: en llano dura 0,78 s, avanza 3,4 m y nunca pasa la velocidad de correr" {
+    let flat = glide_on(0.0)
+    assert (flat.seconds - 0.78).abs() < 0.05
+    assert flat.long > 3.1 && flat.long < 3.8
+    assert flat.top <= RUN_SPEED
+}
+
+test "deslizarse: cuesta abajo llega más lejos y tiene tope; cuesta arriba se corta" {
+    let flat = glide_on(0.0)
+    let gentle = glide_on(-0.25)
+    assert gentle.long > flat.long * 1.5 && gentle.top <= RUN_SPEED
+    let steep = glide_on(-0.8)
+    assert steep.top > 7.5 && steep.top <= SLIDE_TOP + 1e-5
+    assert glide_on(0.3).long < flat.long * 0.7
+}
+
+test "deslizarse: hace falta venir corriendo y apretar agacharse" {
+    let w = test_world(test_flat, 0.0, [])
+    let k = Scratch {}
+    let slow = test_standing(mut w, mut k, 0.0, 0.0)
+    test_walk(mut w, mut k, mut slow, AHEAD, 0.0, 30)
+    test_walk(mut w, mut k, mut slow, SPRINT | DUCK, 0.0, 1)
+    assert slow.crouching && !slow.sliding
+    // Recién arrancando a correr tampoco.
+    let early = test_standing(mut w, mut k, 0.0, 0.0)
+    test_walk(mut w, mut k, mut early, SPRINT, 0.0, 8)
+    test_walk(mut w, mut k, mut early, SPRINT | DUCK, 0.0, 1)
+    assert early.crouching && !early.sliding
+    // Con la tecla apretada no empieza otra al terminar, y soltándola se para enseguida.
+    let s = test_standing(mut w, mut k, 0.0, 0.0)
+    test_walk(mut w, mut k, mut s, SPRINT, 0.0, 60)
+    test_walk(mut w, mut k, mut s, SPRINT | DUCK, 0.0, 10)
+    assert s.sliding
+    let cut = s
+    test_walk(mut w, mut k, mut cut, SPRINT, 0.0, 1)
+    assert !cut.sliding && !cut.crouching
+    test_walk(mut w, mut k, mut s, SPRINT | DUCK, 0.0, 60)
+    assert !s.sliding && s.crouching && (pace(s) - CROUCH_SPEED).abs() < 0.01
+}
+
+test "deslizarse una y otra vez no es más rápido que correr" {
+    let w = test_world(test_flat, 0.0, [])
+    let k = Scratch {}
+    let run = test_standing(mut w, mut k, 0.0, 0.0)
+    test_walk(mut w, mut k, mut run, SPRINT, 0.0, 600)
+    for down in [2u64, 6, 12, 24] {
+        for up in [2u64, 10, 24] {
+            for leap in [false, true] {
+                let s = test_standing(mut w, mut k, 0.0, 0.0)
+                let n: u64 = 0
+                while n < 600 {
+                    let phase = n % (down + up)
+                    let keys = if phase >= down { SPRINT } else if leap && phase + 1 == down { SPRINT | DUCK | HOP } else { SPRINT | DUCK }
+                    test_walk(mut w, mut k, mut s, keys, 0.0, 1)
+                    assert pace(s) <= RUN_SPEED + 1e-5
+                    n += 1
+                }
+                assert -s.z <= -run.z
+            }
+        }
+    }
+}
+
+test "deslizarse: dobla apenas, un salto la corta, el agua y una pared también" {
+    let w = test_world(test_flat, 0.0, [])
+    let k = Scratch {}
+    let s = test_standing(mut w, mut k, 0.0, 0.0)
+    test_walk(mut w, mut k, mut s, SPRINT, 0.0, 60)
+    test_walk(mut w, mut k, mut s, SPRINT | DUCK, 0.0, 1)
+    let turned = s
+    test_walk(mut w, mut k, mut turned, SPRINT | DUCK, std.f64.PI / 2.0, 15)
+    // Mirando a la izquierda (−x) sigue yendo sobre todo hacia adelante.
+    assert turned.sliding && turned.vx < -0.5 && -turned.vz > -turned.vx
+    let hop = s
+    let before = pace(hop)
+    test_walk(mut w, mut k, mut hop, SPRINT | DUCK | HOP, 0.0, 1)
+    assert !hop.sliding && !hop.grounded && hop.vy > 5.0 && pace(hop) > before - 0.3
+    w.water_fn = puddle
+    test_walk(mut w, mut k, mut s, SPRINT | DUCK, 0.0, 1)
+    assert !s.sliding
+    let walled = test_world(test_flat, 0.0, [test_box(0.0, 1.5, -14.0, 9.0, 1.5, 0.1, 0.0, 1)])
+    let p = test_standing(mut walled, mut k, 0.0, 0.0)
+    test_walk(mut walled, mut k, mut p, SPRINT, 0.0, 60)
+    test_walk(mut walled, mut k, mut p, SPRINT | DUCK, 0.0, 60)
+    assert !p.sliding && p.z >= -13.56
+}
+
+test "deslizarse pasa por abajo de un hueco de 1,3 m y ahí adentro no se para" {
+    let w = test_world(test_flat, 0.0, [test_box(0.0, 2.3, -13.0, 5.0, 1.0, 2.0, 0.0, 1)])
+    let k = Scratch {}
+    let s = test_standing(mut w, mut k, 0.0, 0.0)
+    while s.z > -10.0 { test_walk(mut w, mut k, mut s, SPRINT, 0.0, 1) }
+    test_walk(mut w, mut k, mut s, SPRINT | DUCK, 0.0, 12)
+    assert s.sliding && s.z < -10.7
+    test_walk(mut w, mut k, mut s, SPRINT, 0.0, 1)
+    assert !s.sliding && s.crouching
+    test_walk(mut w, mut k, mut s, SPRINT, 0.0, 120)
+    assert s.z < -15.4 && !s.crouching
+}
+
+/// Corre contra una caja de ese alto con las teclas puestas y devuelve cómo quedó a los `steps` pasos.
+priv fn face(top: f64, keys: u16, steps: u64) -> PlayerState {
+    let w = test_world(test_flat, 0.0, [block(top)])
+    let k = Scratch {}
+    let s = test_standing(mut w, mut k, 0.0, 0.0)
+    test_walk(mut w, mut k, mut s, keys, 0.0, steps)
+    s
+}
+
+test "trepar: con saltar apretado sube hasta 2,1 m; media pared y un auto sí, una pared no" {
+    for top in [0.6f64, 0.8, 1.0, 1.2, 1.45, 1.5, 1.8, 2.1] {
+        let s = face(top, AHEAD | HOP, 75)
+        assert s.z < -2.0 && s.y >= top - 1e-4
+    }
+    for top in [2.3f64, 2.5, 3.0, 4.0] {
+        let s = face(top, AHEAD | HOP, 300)
+        assert s.z >= -1.66 && s.y < 1.2
+    }
+    // Sin saltar no trepa nada.
+    let walk = face(0.8, AHEAD, 90)
+    assert walk.y == 0.0 && walk.z >= -1.66
+}
+
+test "trepar: sube parejo, a menos de 2,8 m/s, y tarda lo que pide el alto" {
+    let w = test_world(test_flat, 0.0, [block(1.0)])
+    let k = Scratch {}
+    let s = test_standing(mut w, mut k, 0.0, -1.6)
+    test_walk(mut w, mut k, mut s, AHEAD, 0.0, 5)
+    let steps: u64 = 0
+    let last = s.y
+    let hung = false
+    while !(s.grounded && s.y >= 0.99) {
+        test_walk(mut w, mut k, mut s, AHEAD | (if steps == 0 { HOP } else { 0 }), 0.0, 1)
+        hung = hung || s.climbing
+        assert s.y - last < 0.095 && s.y <= 1.0 + 1e-6
+        assert !s.climbing || (!s.grounded && !s.running && !s.in_water)
+        last = s.y
+        steps += 1
+        assert steps < 30
+    }
+    // Un toque alcanza, y son unas cuatro décimas.
+    assert hung && steps >= 11 && steps <= 15
+}
+
+test "trepar: no si arriba no entra parado, ni por una ventana" {
+    let k = Scratch {}
+    for roof in [1.0f64, 1.4, 1.7] {
+        let w = test_world(test_flat, 0.0, [block(1.1), test_box(0.0, 1.1 + roof + 0.5, -4.0, 4.0, 0.5, 2.0, 0.0, 2)])
+        let s = test_standing(mut w, mut k, 0.0, 0.0)
+        for _i in 0..150 {
+            test_walk(mut w, mut k, mut s, AHEAD | HOP, 0.0, 1)
+            assert !s.climbing
+        }
+        assert s.z >= -2.0
+    }
+    // Con techo sobre él tampoco: se daría la cabeza.
+    let low = test_world(test_flat, 0.0, [block(1.0), test_box(0.0, 2.5, -1.0, 4.0, 0.3, 1.2, 0.0, 2)])
+    let p = test_standing(mut low, mut k, 0.0, 0.0)
+    for _i in 0..60 {
+        test_walk(mut low, mut k, mut p, AHEAD | HOP, 0.0, 1)
+        assert !p.climbing
+    }
+}
+
+test "trepar: se suelta agachándose, yendo para atrás o si el borde desaparece" {
+    let k = Scratch {}
+    for why in 0..3 {
+        let w = test_world(test_flat, 0.0, [block(1.0)])
+        let s = test_standing(mut w, mut k, 0.0, -1.6)
+        test_walk(mut w, mut k, mut s, AHEAD | HOP, 0.0, 6)
+        assert s.climbing && s.y > 0.3
+        if why == 2 { w.list.clear() }
+        test_walk(mut w, mut k, mut s, if why == 0 { AHEAD | DUCK } else if why == 1 { amon.protocol.Button.BACK } else { 0 }, 0.0, 1)
+        assert !s.climbing && s.vy < 0.0
+        test_walk(mut w, mut k, mut s, 0, 0.0, 30)
+        assert s.grounded && s.y == 0.0
+    }
+    // Soltar todo no lo tira: termina de subir.
+    let w = test_world(test_flat, 0.0, [block(1.0)])
+    let s = test_standing(mut w, mut k, 0.0, -1.6)
+    test_walk(mut w, mut k, mut s, AHEAD | HOP, 0.0, 3)
+    test_walk(mut w, mut k, mut s, 0, 0.0, 30)
+    assert s.grounded && s.y == 1.0
+}
+
+test "trepar: de costado no, y cayendo rápido tampoco: no salva de una caída" {
+    let w = test_world(test_flat, 0.0, [block(1.0)])
+    let k = Scratch {}
+    let side = test_standing(mut w, mut k, 0.0, -1.65)
+    for _i in 0..12 {
+        test_walk(mut w, mut k, mut side, AHEAD | HOP, 1.4, 1)
+        assert !side.climbing
+    }
+    // Pasa pegado al borde: despacio se agarra; a 10 m/s sigue de largo.
+    let tower = test_world(test_flat, 0.0, [block(20.0)])
+    let slow = PlayerState { x: 0.0, y: 19.5, z: -1.65, vy: -2.0 }
+    test_walk(mut tower, mut k, mut slow, AHEAD | HOP, 0.0, 1)
+    assert slow.climbing
+    let fast = PlayerState { x: 0.0, y: 19.5, z: -1.65, vy: -10.0 }
+    while !fast.grounded {
+        test_walk(mut tower, mut k, mut fast, AHEAD | HOP, 0.0, 1)
+        assert !fast.climbing
+    }
+    assert fast.y == 0.0
+}
+
+test "trepar: un tronco, una piedra y un triángulo; el terreno no" {
+    let k = Scratch {}
+    for c in [test_cylinder(0.0, -0.5, -3.0, 1.05, 1.5, 7), test_prism(0.0, 0.5, -3.0, 0.9, 0.5, 0.0, 8)] {
+        let w = test_world(test_flat, 0.0, [c])
+        let s = test_standing(mut w, mut k, 0.0, 0.0)
+        while s.z > -2.6 { test_walk(mut w, mut k, mut s, AHEAD | HOP, 0.0, 1) }
+        assert s.y >= 1.0 - 1e-4
+    }
+}
+
+/// Un escalón de tierra a pico, en z = -3.
+priv fn bank(_x: f64, z: f64, param: f64) -> Option<f64> { .Some(if z < -3.0 { param } else { 0.0 }) }
+
+test "trepar: un escalón de tierra no se trepa, y desde el piso no se agarra nada enterrado en él" {
+    let k = Scratch {}
+    // La caja llega a 0,6 m, pero el terreno de arriba la tapa: se la pisa de un salto, no se trepa.
+    for boxed in [false, true] {
+        let w = test_world(bank, 2.2, [])
+        if boxed { w.list.push(test_box(0.0, 0.3, -4.0, 2.0, 0.3, 1.0, 0.0, 1)) }
+        let s = test_standing(mut w, mut k, 0.0, 0.0)
+        for _i in 0..150 {
+            test_walk(mut w, mut k, mut s, AHEAD | HOP, 0.0, 1)
+            assert !s.climbing && s.y < (if boxed { 1.72 } else { 1.2 })
+        }
+        assert s.z > -3.4
+    }
+}
+
+/// Camina hasta caerse de una plataforma de 3 m, espera `wait` pasos en el aire y salta. Devuelve lo más alto que llega.
+priv fn late_jump(wait: u64) -> f64 {
+    let w = test_world(test_flat, 0.0, [test_box(0.0, 1.5, 0.0, 3.0, 1.5, 3.0, 0.0, 1)])
+    let k = Scratch {}
+    let s = test_standing_at(mut w, mut k, 0.0, 3.0, 0.0)
+    while s.grounded { test_walk(mut w, mut k, mut s, SPRINT, 0.0, 1) }
+    assert s.off_edge && !s.running && s.y < 3.0
+    test_walk(mut w, mut k, mut s, SPRINT, 0.0, wait)
+    let top = s.y
+    for _i in 0..20 {
+        test_walk(mut w, mut k, mut s, SPRINT | HOP, 0.0, 1)
+        assert !s.off_edge || s.vy < 0.0
+        top = most(top, s.y)
+    }
+    top
+}
+
+test "borde: hasta 0,13 s después de quedarse sin piso todavía salta; más tarde no" {
+    for wait in 0u64..=3 { assert late_jump(wait) > 3.7 }
+    assert late_jump(4) <= 3.0
+    assert late_jump(9) <= 3.0
+}
+
+test "borde: un salto no da otro salto, y resbalar de una ladera tampoco" {
+    let w = test_world(test_flat, 0.0, [])
+    let k = Scratch {}
+    let s = test_standing(mut w, mut k, 0.0, 0.0)
+    test_walk(mut w, mut k, mut s, SPRINT | HOP, 0.0, 1)
+    while !s.grounded {
+        assert !s.off_edge && s.y < 1.11
+        test_walk(mut w, mut k, mut s, SPRINT | HOP, 0.0, 1)
+    }
+    let steep = test_world(hillside, -1.7, [])
+    let p = test_standing(mut steep, mut k, 0.0, 0.0)
+    for _i in 0..90 {
+        test_walk(mut steep, mut k, mut p, SPRINT | HOP, 0.0, 1)
+        assert !p.off_edge
+    }
+}
+
+/// Lo que llega en un `Snapshot` cuando el servidor está en `s`.
+priv fn sent(s: PlayerState) -> amon.protocol.SelfState {
+    amon.protocol.SelfState {
+        pos: amon.protocol.Vec3 { x: s.x, y: s.y, z: s.z }, vel: amon.protocol.Vec3 { x: s.vx, y: s.vy, z: s.vz },
+        flags: player_flags(s, false, false), hp: 100, hunger: 0, thirst: 0,
+    }
+}
+
+test "retomar a mitad de una deslizada, de una trepada o de un borde da exactamente lo mismo" {
+    let list: Vec<Collider> = []
+    let dice = TestRandom { state: 77 }
+    for i in 0u32..60 {
+        let top = dice.range(0.3, 2.2)
+        list.push(test_box(dice.range(-14.0, 14.0), top / 2.0, dice.range(-14.0, 14.0), dice.range(0.3, 1.8), top / 2.0, dice.range(0.3, 1.8), dice.range(-3.0, 3.0), i + 1))
+    }
+    let w = test_world(test_flat, 0.0, move list)
+    let k = Scratch {}
+    let s = test_standing_at(mut w, mut k, 0.0, 6.0, 0.0)
+    let yaw = 0.0
+    let keys: u16 = SPRINT
+    let (slides, climbs, edges) = (0u64, 0u64, 0u64)
+    for n in 0..30000 {
+        if dice.next() % 12 == 0 { yaw += dice.range(-1.2, 1.2) }
+        if s.x.hypot(s.z) > 14.0 { yaw = s.x.atan2(s.z) }
+        if dice.next() % 9 == 0 {
+            keys = SPRINT
+            if dice.next() % 3 == 0 { keys |= DUCK }
+            if dice.next() % 2 == 0 { keys |= HOP }
+        }
+        let copy = PlayerState { x: 9.0, y: 9.0, z: 9.0, sliding: true, climbing: true, off_edge: true, running: true }
+        restore_player(mut copy, sent(s))
+        assert copy == s
+        test_walk(mut w, mut k, mut s, keys, yaw, 1)
+        test_walk(mut w, mut k, mut copy, keys, yaw, 1)
+        assert copy == s
+        if s.sliding { slides += 1 }
+        if s.climbing { climbs += 1 }
+        if s.off_edge { edges += 1 }
+        assert s.y >= 0.0 && s.y < 6.1
+    }
+    assert slides > 100 && climbs > 100 && edges > 100
+}
+
+test "volar corta la deslizada y la trepada" {
+    let w = test_world(test_flat, 0.0, [])
+    let k = Scratch {}
+    for s in [PlayerState { x: 0.0, y: 0.0, z: 0.0, vz: -5.0, grounded: true, crouching: true, sliding: true }, PlayerState { x: 0.0, y: 0.5, z: 0.0, vz: -3.0, climbing: true }] {
+        let p = PlayerState { flying: true, ..s }
+        test_walk(mut w, mut k, mut p, 0, 0.0, 1)
+        assert !p.sliding && !p.climbing && !p.off_edge
+    }
+}

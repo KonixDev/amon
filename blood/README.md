@@ -153,6 +153,14 @@ Lo primero, volando y sin servidor: cuartos con farol, horno y fogata, los mismo
 
 De dónde sale la idea: los volúmenes de irradiancia de Enlisted (Gaijin, GDC 2019) y DDGI (Majercik y otros, 2019). Costo en una Mac, con ocho faroles a la vista en alta: 40,6 contra 37,9 ms por cuadro.
 
+## Deslizarse y trepar
+
+```sh
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/mover.ts /tmp/amon-mover
+```
+
+Dos Chrome con 100 ms de red: Ana se desliza, trepa una media pared y un horno y no puede con una pared entera; Beto la mira. Deja un video y una tira de cada pantalla, y comprueba que el servidor no corrija nunca. Reglas y números: `CONTRATOS.md`, «Movimiento».
+
 ## Las cuevas
 
 El paquete es `caves/` y el dibujo, `world/caves.blood`. `plan.blood` arma el plano, `carve.blood` lo talla y comprueba que de cada rincón se pueda volver a la salida; si no, prueba con otro. Para mirarlas y medirlas volando, con y sin antorcha:
