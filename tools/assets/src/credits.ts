@@ -1,4 +1,6 @@
 import { CLOTHES, GARMENTS } from './clothes.ts'
+import { CC_BY, ORIGINS } from './firstperson/origins.ts'
+import { type ArmsName, FIRST_PERSON, FIRST_PERSON_ARMS, type FirstPerson, originsOf } from './firstperson/weapons.ts'
 import { BLOOD_ICONS, RENDERED_ICONS, iconModel, SHEET_A_NAMES, SHEET_B_NAMES } from './icons.ts'
 import { itemSources } from './items.ts'
 import { GUARD_RANKS } from './guards.ts'
@@ -176,6 +178,26 @@ function scanned(pattern: string, ids: readonly string[], changes: string): Cred
   return { pattern, origin: ph(...ids), author: [...authors].join(', '), license: CC0, changes }
 }
 
+/** Primera persona (CC BY 4.0): título, autor y enlace de cada original, y qué se le cambió. */
+function animated(name: FirstPerson | ArmsName, changes: string): Credit {
+  const origins = originsOf(name).map((file) => ORIGINS[file])
+  return {
+    pattern: `models/firstperson/${name}.glb`,
+    origin: origins.map(({ title, url }) => `«${title}» ${url}`).join(' · '),
+    author: [...new Set(origins.map(({ author }) => author))].join(', '),
+    license: CC_BY,
+    changes: `${changes}; WebP y Meshopt (tools/assets/src/firstperson.ts)`,
+  }
+}
+const REHUNG = 'pasada a metros y al esqueleto único del juego, piezas unidas en una malla con huesos, animación cortada en clips y puesta en los brazos comunes'
+const ANIMATED_CHANGES: Readonly<Partial<Record<FirstPerson | ArmsName, string>>> = {
+  arms: 'Solo los brazos, sin la carabina; pasados a metros y al esqueleto único del juego',
+  arms_bare: 'Llevados al esqueleto y las proporciones de los otros brazos, para usar sus mismas animaciones',
+  bolt_rifle: 'Modelo del Lee-Enfield sin bayoneta, correa ni munición, partido en cerrojo, cargador y arma y con sus materiales en una lámina; manos, recarga y cerrojo de «FPS animations sniper rifle» (fusil original de Oleg Anufriev y brazos de DJMaesen, que no se usan), adaptados a este modelo; guardar, sacar y golpe, de «sawnoff animated»',
+  pipe_pistol: 'Modelo partido en cerrojo, gatillo y arma, con sus materiales en una lámina; manos y movimientos de «animated pistol», con la recarga armada de dos tramos',
+  smg: 'Modelo agrandado y partido en cargador, cerrojo, gatillo y arma; manos y movimientos de «fps AK animated», corridos para que agarren este modelo; sacar, de «sawnoff animated»',
+}
+
 const REDUCED = 'Reducido a tres niveles, detalle horneado en el mapa de normales, color a paleta fría, WebP y Meshopt'
 const CODED = 'Geometría hecha por código en este repo (tools/assets/blender); texturas del origen reducidas y recoloreadas'
 const RECOLORED = 'Reducida, recoloreada, oclusión/rugosidad/metal en un mapa, WebP'
@@ -304,6 +326,7 @@ export const CREDITS: readonly Credit[] = [
     license: CC0,
     changes: 'Mano y antebrazo del cuerpo esculpido, ensanchados y con esqueleto propio; piel de la foto de MakeHuman; guante, manga simulada, agarres y desgaste hechos por código (tools/assets/blender/hands.py); WebP y Meshopt',
   })),
+  ...([...Object.keys(FIRST_PERSON_ARMS), ...Object.keys(FIRST_PERSON)] as Array<FirstPerson | ArmsName>).map((name) => animated(name, ANIMATED_CHANGES[name] ?? `Arma ${REHUNG}`)),
   ...SHEET_A_NAMES.map((name): Credit => ({
     pattern: `icons/${name}.webp`,
     origin: 'Lámina generada con IA para este proyecto, Nano Banana 3 (tools/assets/icons/sheet.webp)',

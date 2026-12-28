@@ -25,7 +25,6 @@ export interface Manifest {
   }
   models: Record<string, ModelInfo & { impostor?: Impostor; collider?: Collider }>
   files: Record<string, number>
-  totalBytes: number
 }
 
 export const MANIFEST_PATH = join(ASSETS_DIR, 'manifest.json')
@@ -51,6 +50,9 @@ async function impostorOf(model: string, previous?: Impostor): Promise<Impostor 
   const { width, height, bottom } = size
   return { color, normal: `${base}_impostor_normal.webp`, views: 8, width, height, bottom }
 }
+
+/** El total no se guarda: con un solo número para todos, dos ramas que tocan recursos chocan siempre ahí. */
+export const totalBytes = ({ files }: Pick<Manifest, 'files'>): number => Object.values(files).reduce((sum, bytes) => sum + bytes, 0)
 
 export async function buildManifest(): Promise<Manifest> {
   const previous = existsSync(MANIFEST_PATH) ? ((await Bun.file(MANIFEST_PATH).json()) as Manifest) : undefined
@@ -89,7 +91,6 @@ export async function buildManifest(): Promise<Manifest> {
     },
     models,
     files,
-    totalBytes: Object.values(files).reduce((sum, bytes) => sum + bytes, 0),
   }
 }
 

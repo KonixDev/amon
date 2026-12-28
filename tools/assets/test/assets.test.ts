@@ -6,12 +6,13 @@ import sharp from 'sharp'
 import { CREDITS, creditsMarkdown, matches } from '../src/credits.ts'
 import { GARMENTS } from '../src/clothes.ts'
 import { BLOOD_ICONS, ICON_SIZE, MAX_ICONS_BYTES, RENDERED_ICONS, SHEET_NAMES } from '../src/icons.ts'
+import { CC_BY, ORIGINS } from '../src/firstperson/origins.ts'
 import { gltfIO } from '../src/glb.ts'
 import { GUARD_RANKS } from '../src/guards.ts'
 import { FOOD, isLook, looksOf } from '../src/items.ts'
 import { MAX_FILE_BYTES, MAX_TOTAL_BYTES, MODELS } from '../src/limits.ts'
 import { MANIFEST_PATH, type Manifest, buildManifest, imageSize, listAssets } from '../src/manifest.ts'
-import { ASSETS_DIR } from '../src/paths.ts'
+import { ASSETS_DIR, REPO_DIR } from '../src/paths.ts'
 import { PEOPLE, SKIN_PARTS } from '../src/player.ts'
 import { TERRAIN, TERRAIN_SIZE } from '../src/terrain.ts'
 import { WILD } from '../src/wild.ts'
@@ -34,8 +35,22 @@ describe('créditos', () => {
     for (const credit of CREDITS) {
       expect(credit.author).not.toBe('')
       // Las tipografías son OFL y las dos pantallas del menú, propias: también se pueden usar.
-      expect(['CC0', 'SIL OFL', 'Propia del proyecto'].filter((known) => credit.license.includes(known))).not.toEqual([])
+      expect(['CC0', 'SIL OFL', 'Propia del proyecto', CC_BY].filter((known) => credit.license.includes(known))).not.toEqual([])
     }
+  })
+
+  test('lo que pide nombrar al autor lleva título, enlace y cambios, y está en los créditos del juego', async () => {
+    const shown = await Bun.file(join(REPO_DIR, 'blood/ui/textos.blood')).text()
+    const named = CREDITS.filter((credit) => credit.license.includes('CC BY'))
+    expect(named.map((credit) => credit.pattern).sort()).toEqual(files.filter((path) => path.startsWith('models/firstperson/')))
+    for (const credit of named) {
+      expect([credit.pattern, credit.license]).toEqual([credit.pattern, CC_BY])
+      expect(credit.origin).toMatch(/^«[^»]+» https:\/\/sketchfab\.com\/3d-models\/\S+/)
+      expect([credit.pattern, credit.changes.length > 60]).toEqual([credit.pattern, true])
+    }
+    expect(shown).toContain('creativecommons.org/licenses/by/4.0')
+    for (const page of ['bumstrum', 'Lyndschoko', 'MadeByYeshe', 'Moony_State', 'ccransh']) expect(shown).toContain(`sketchfab.com/${page}`)
+    for (const { title, author } of Object.values(ORIGINS)) expect([title, shown.includes(title), shown.includes(author)]).toEqual([title, true, true])
   })
 
   test('ninguna fila sobra y el .md está al día', async () => {

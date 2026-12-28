@@ -1,0 +1,204 @@
+/**
+ * Armas y brazos de la primera persona, desde los modelos animados de los autores (CC BY 4.0). Ver `firstperson/rig.ts`.
+ * Una sola: `AMON_ASSETS_SOLO=assault_rifle bun src/build.ts firstperson`.
+ */
+import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { Vector3 } from 'three'
+import { bodyMaps, bodyMesh } from './firstperson/body.ts'
+import { type Arms, type Bone, type Clip, FPS, type Marker, append, armsMesh, armsOf, bent, emptyMesh, rawOf, saveMaps, writeRigged } from './firstperson/convert.ts'
+import { Player } from './firstperson/player.ts'
+import { ARM_BONES, type Frame, METERS, type Pose, between, need, pointsToGame, pose, seenFrom, toLocals, within } from './firstperson/rig.ts'
+import { Source, geometryOf, plain } from './firstperson/source.ts'
+import { ORIGINS, type OriginFile } from './firstperson/origins.ts'
+import { type ArmsName, FIRST_PERSON, FIRST_PERSON_ARMS, type FirstPerson, type Segment, type Weapon } from './firstperson/weapons.ts'
+import { packModel } from './glb.ts'
+import { ASSETS_DIR } from './paths.ts'
+
+/** Los originales piden cuenta para bajarlos: no se bajan solos. */
+const ORIGINALS = process.env.AMON_ARMAS ?? join(homedir(), '.commercy-ops/tmp-C-1291/fuentes/modelos')
+export const FIRST_PERSON_DIR = 'models/firstperson'
+/** En cuántos cuadros se acomoda la punta de un clip que no termina en el reposo, y desde cuánto (metros, radianes) hace falta. */
+const EASE = 3
+const OFF = { gap: 0.002, turn: 0.02 } as const
+/** Cuadros en los que se funden dos tramos pegados. */
+const JOIN = 6
+const STEPS = { position: 8192, uv: 8192, normal: 256 } as const
+
+async function open(file: OriginFile): Promise<Source> {
+  const path = join(ORIGINALS, file)
+  if (!existsSync(path)) throw new Error(`Falta ${path}: indicá la carpeta de los originales en AMON_ARMAS`)
+  const hash = new Bun.CryptoHasher('sha256').update(await Bun.file(path).arrayBuffer()).digest('hex')
+  if (hash !== ORIGINS[file].sha256) throw new Error(`${path} no es el original anotado: tiene ${hash}`)
+  return Source.open(path)
+}
+
+async function buildArms(name: ArmsName, arms: Arms): Promise<void> {
+  const raw = rawOf(name), source = await open(FIRST_PERSON_ARMS[name])
+  await saveMaps(source, 'arms', raw, 'arms')
+  await writeRigged(join(raw, `${name}.glb`), 'arms', armsMesh(source, arms), arms.bones, [], [])
+  await packModel(join(raw, `${name}.glb`), join(ASSETS_DIR, FIRST_PERSON_DIR, `${name}.glb`), { steps: STEPS })
+}
+
+type State = Map<string, Pose>
+const apart = (a: State, b: State): boolean => [...a].some(([bone, one]) => {
+  const other = need(b, bone)
+  return one.position.distanceTo(other.position) > OFF.gap || one.rotation.angleTo(other.rotation) > OFF.turn
+})
+const blend = (a: State, b: State, mix: number): State => new Map([...a].map(([bone, one]) => [bone, between(one, need(b, bone), mix)]))
+
+async function buildWeapon(name: FirstPerson, arms: Arms): Promise<void> {
+  const spec: Weapon = FIRST_PERSON[name]
+  const source = await open(spec.source)
+  const player = new Player(source, spec, arms)
+  const local: Frame = { eye: new Vector3(), meters: METERS * (spec.scale ?? 1) }
+  const mesh = emptyMesh()
+  const raw = rawOf(name)
+
+  /** Piezas: su reposo respecto del arma, de cuál cuelgan y cómo están en cada cuadro (respecto del arma). */
+  const parents = new Map<string, string | null>([['gun', null]])
+  const bind = new Map<string, Pose>([['gun', pose()]])
+  const moves = new Map<string, (frame: number, clip?: string) => Pose>()
+  let order = ['gun']
+
+  if (spec.body) {
+    const { body } = spec
+    for (const [bone, { copies, pivot, frames }] of Object.entries(body.bones)) {
+      const at = pose(new Vector3(...pivot).multiplyScalar(0.01)), rest = player.partAt(copies, spec.idle)
+      // La pieza copia el movimiento de la otra como si estuviera en su lugar: se corre y gira igual, sobre su propio eje.
+      const start = pose(at.position.clone(), rest.rotation.clone())
+      parents.set(bone, 'gun')
+      bind.set(bone, at)
+      moves.set(bone, (frame, clip) => {
+        if (frames && (frame < frames[0] || frame > frames[1])) return at
+        const now = player.partAt(copies, frame, clip)
+        const moved = pose(start.position.clone().add(now.position).sub(rest.position), now.rotation)
+        return pose(moved.position, moved.rotation.clone().multiply(start.rotation.clone().invert()))
+      })
+      order.push(bone)
+    }
+    const other = await open(body.source)
+    bodyMesh(other, body, (bone) => {
+      const at = order.indexOf(bone)
+      if (at < 0) throw new Error(`${name}: no hay hueso ${bone}`)
+      return ARM_BONES.length + at
+    }, mesh)
+    await bodyMaps(other, body, raw)
+  } else {
+    const gun = source.node(spec.gun), animation = source.clip(spec.clip), idle = spec.idle / FPS
+    const parts = new Map([...Object.entries(spec.parts), ...(spec.bends ?? []).map((bone) => [bone, bone] as const)].map(([part, node]) => [part, source.node(node)]))
+    /** De qué cuelga cada pieza: de otra que la contenga (la bala, del cargador) o del arma. */
+    const owner = (node: ReturnType<Source['node']>): string => {
+      for (let up: typeof node | null = node; up; up = up.getParentNode()) {
+        if (up === gun) return 'gun'
+        for (const [part, own] of parts) if (own === up) return part
+      }
+      throw new Error(`${node.getName()} no es del arma`)
+    }
+    for (const [part, node] of parts) {
+      parents.set(part, owner(node.getParentNode() ?? node))
+      moves.set(part, (frame, clip) => player.partAt(node.getName(), frame, clip))
+      bind.set(part, player.partAt(node.getName(), spec.idle))
+    }
+    const depth = (part: string): number => part === 'gun' ? 0 : 1 + depth(parents.get(part) ?? 'gun')
+    order = ['gun', ...[...parts.keys()].sort((a, b) => depth(a) - depth(b))]
+    const toGun = source.world(gun, animation, idle).invert()
+    for (const node of source.doc.getRoot().listNodes()) {
+      const drawn = node.getMesh(), skin = node.getSkin()
+      if (!drawn) continue
+      if (skin) {
+        // La malla que se dobla está en el reposo de su esqueleto, que no es el del arma en la mano.
+        const names = skin.listJoints().map((joint) => plain(joint.getName()))
+        if (!names.some((bone) => spec.bends?.includes(bone))) continue
+        const own = source.bindPose(spec.bends?.[0] ?? '')
+        for (const primitive of drawn.listPrimitives()) append(mesh, ...bent(primitive, names, own, (bone) => {
+          const at = order.indexOf(bone)
+          return at < 0 ? null : { joint: ARM_BONES.length + at, bind: need(bind, bone) }
+        }, local))
+        continue
+      }
+      const to = pointsToGame(local).multiply(toGun).multiply(source.world(node, animation, idle))
+      const joint = ARM_BONES.length + order.indexOf(owner(node))
+      for (const primitive of drawn.listPrimitives()) append(mesh, geometryOf(primitive, to), joint)
+    }
+    await saveMaps(source, spec.material ?? '', raw, 'gun')
+  }
+
+  const allParents = new Map<string, string | null>([...ARM_BONES, ...parents])
+  const at = (frame: number, clip?: string, carry?: (one: Pose) => Pose): State => {
+    const gun = player.gunAt(frame, clip)
+    const world = player.armsAt(frame, clip)
+    world.set('gun', gun)
+    for (const part of order) if (part !== 'gun') world.set(part, within(gun, (moves.get(part) ?? (() => pose()))(frame, clip)))
+    if (carry) for (const [bone, one] of world) world.set(bone, carry(one))
+    return toLocals(world, allParents)
+  }
+  const rests = { idle: at(spec.idle), empty: at(spec.empty ?? spec.idle) }
+
+  const lender = Object.values(spec.cuts).some(({ borrows }) => borrows) ? FIRST_PERSON.shotgun : null
+  const lent = lender && new Player(await open(lender.source), { ...lender, eye: spec.eye }, arms)
+  /** Lo que hizo el arma que presta el movimiento, desde su reposo, alrededor del ojo. */
+  const borrowed = (frame: number): State => {
+    if (!lent || !lender) throw new Error('Sin quién preste')
+    const from = lent.gunAt(lender.idle), to = lent.gunAt(frame)
+    return at(spec.idle, undefined, (one) => within(to, seenFrom(from, one)))
+  }
+
+  const clips = Object.entries(spec.cuts).map(([clip, cut]): Clip => {
+    const run = ({ from, to, clip: own }: Segment): State[] => Array.from({ length: to - from + 1 }, (_, i) => cut.borrows ? borrowed(from + i) : at(from + i, own))
+    const frames = run(cut)
+    const starts = [{ segment: cut as Segment, at: 0 }]
+    for (const segment of cut.then ?? []) {
+      const more = run(segment), first = frames.length - JOIN
+      starts.push({ segment, at: first })
+      more.forEach((state, i) => {
+        const before = frames[first + i]
+        if (before && i < JOIN) frames[first + i] = blend(before, state, (i + 1) / (JOIN + 1))
+        else frames.push(state)
+      })
+    }
+    const last = frames.length - 1
+    // Solo si hace falta: un disparo arranca en el reposo y pega el salto en el cuadro siguiente, y fundirlo se lo come.
+    for (const side of ['start', 'end'] as const) {
+      const kind = cut[side] ?? 'idle', tip = frames[side === 'start' ? 0 : last]
+      if (kind === 'away' || !tip || !apart(tip, rests[kind])) continue
+      for (let i = 0; i < Math.min(EASE, frames.length >> 1); i++) {
+        const index = side === 'start' ? i : last - i, here = frames[index]
+        if (here) frames[index] = blend(here, rests[kind], 1 - i / EASE)
+      }
+    }
+    const when = (frame: number): number => {
+      const { segment, at: first } = starts.findLast(({ segment: { from, to } }) => frame >= from && frame <= to) ?? { segment: cut, at: 0 }
+      return Math.round((first + frame - segment.from) / FPS * 1000) / 1000
+    }
+    return {
+      name: clip, seconds: last / FPS,
+      frames: new Map([...allParents.keys()].map((bone) => [bone, frames.map((one) => need(one, bone))])),
+      events: Object.fromEntries(Object.entries(cut.events ?? {}).map(([event, frame]) => [event, when(frame)])),
+    }
+  })
+
+  const bones: Bone[] = [
+    ...arms.bones.map((bone) => ({ ...bone, local: need(rests.idle, bone.name) })),
+    ...order.map((part) => ({ name: part, parent: parents.get(part) ?? null, bind: need(bind, part), local: need(rests.idle, part) })),
+  ]
+  const markers = Object.entries(spec.markers ?? {}).map(([marker, [x, y, z]]): Marker => ({ name: marker, parent: 'gun', at: new Vector3(x, y, z).multiplyScalar(0.01) }))
+  await writeRigged(join(raw, `${name}.glb`), 'gun', mesh, bones, clips, markers)
+  await packModel(join(raw, `${name}.glb`), join(ASSETS_DIR, FIRST_PERSON_DIR, `${name}.glb`), { textureSize: { gun: spec.textureSize ?? 1024 }, steps: STEPS })
+}
+
+export async function buildFirstPerson(): Promise<void> {
+  if (process.env.AMON_ARMAS === undefined && !existsSync(ORIGINALS)) {
+    // Quien rehace todo desde cero en otra máquina se queda con los que ya están en el repo.
+    console.warn(`firstperson: sin los originales en ${ORIGINALS}, quedan los de assets/`)
+    return
+  }
+  const only = process.env.AMON_ASSETS_SOLO?.split(',')
+  const known = [...Object.keys(FIRST_PERSON_ARMS), ...Object.keys(FIRST_PERSON)]
+  // La variable también la usan otros grupos: solo es un error si ninguno de los nombres es de acá.
+  if (only && !only.some((name) => known.includes(name))) throw new Error(`Nada de la primera persona se llama ${only.join(', ')}. Hay: ${known.join(', ')}`)
+  const arms = armsOf(await open(FIRST_PERSON_ARMS.arms))
+  for (const name of Object.keys(FIRST_PERSON_ARMS) as ArmsName[]) if (!only || only.includes(name)) await buildArms(name, arms)
+  for (const name of Object.keys(FIRST_PERSON) as FirstPerson[]) if (!only || only.includes(name)) await buildWeapon(name, arms)
+}

@@ -1,6 +1,7 @@
 import { PIECES as SHARED_PIECES } from '@amon/shared/game'
 import { PieceKind } from '@amon/shared/protocol'
 import { ANIMALS, animalClips } from './animals.ts'
+import { FIRST_PERSON, FIRST_PERSON_ARMS } from './firstperson/weapons.ts'
 import { GUARD_RANKS } from './guards.ts'
 import { HAND_LOOKS, HAND_POSES } from './hands.ts'
 import { PIECES } from './pieces.ts'
@@ -8,8 +9,8 @@ import { PEOPLE } from './player.ts'
 import { WILD } from './wild.ts'
 
 export const MAX_FILE_BYTES = 9 * 1024 * 1024
-/** Con el mundo 3 (nueve parajes, seis monumentos ampliados y nueve objetos sueltos) son unos 225 MB. */
-export const MAX_TOTAL_BYTES = 235 * 1024 * 1024
+/** Con el mundo 3 (nueve parajes, seis monumentos ampliados y nueve objetos sueltos) son unos 227 MB, y la primera persona animada suma 10 hasta que se borren las manos y armas viejas. */
+export const MAX_TOTAL_BYTES = 250 * 1024 * 1024
 
 export interface ModelSpec {
   /** Tope de triángulos por malla: LOD0, LOD1, LOD2. Con tapa, por nivel: cajón y tapa juntos. */
@@ -172,6 +173,9 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   ...Object.fromEntries(Object.values(GUARD_RANKS).map((path) => [path, { limits: [15000, 4300, 1250], maxMaterials: 3 }])),
   // Una mano con su antebrazo: la otra es la misma, espejada. Entre las dos, 28 mil: es lo que más cerca se mira.
   ...Object.fromEntries(Object.values(HAND_LOOKS).map((path) => [path, { limits: [14000], maxMaterials: 1, clips: HAND_POSES }])),
+  // Primera persona: una malla con huesos por arma y los brazos aparte, iguales para todas (`firstperson/rig.ts`).
+  ...Object.fromEntries(Object.keys(FIRST_PERSON_ARMS).map((name) => [`models/firstperson/${name}.glb`, { limits: [14000], maxMaterials: 1, clips: [] }])),
+  ...Object.fromEntries(Object.entries(FIRST_PERSON).map(([name, { cuts }]) => [`models/firstperson/${name}.glb`, { limits: [20000], maxMaterials: 1, clips: Object.keys(cuts) }])),
   // Lo suelto del campo se repite por miles: un material, una llamada de dibujo.
   ...Object.fromEntries(Object.entries(WILD).map(([name, { limits }]) => [`models/wild/${name}.glb`, { limits, maxMaterials: 1 }])),
 }

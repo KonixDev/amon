@@ -12,8 +12,15 @@ function matcher(pattern: string): RegExp {
   return new RegExp(`^${escaped}$`)
 }
 
-/** CC0 en todos lados. Las letras pueden ser OFL, y los fondos de la interfaz, imágenes propias. */
-function isAllowed(pattern: string, license: string): boolean {
+/** La licencia con su enlace: CC BY pide decir cuál es y dónde leerla. */
+const CC_BY = 'CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)'
+
+/**
+ * CC0 en todos lados. Las letras pueden ser OFL, y los fondos de la interfaz, imágenes propias. Los modelos y sus íconos también
+ * pueden ser CC BY 4.0 si el origen enlaza al original: esos autores van además en los créditos del juego (`tools/assets/test`).
+ */
+function isAllowed(pattern: string, license: string, origin: string): boolean {
+  if (license === CC_BY) return /^(models|icons)\//.test(pattern) && /https:\/\/\S+/.test(origin)
   return /^CC0( 1\.0)?$/.test(license) || (pattern.startsWith('fonts/') && license === 'SIL OFL 1.1') || (pattern.startsWith('ui/') && license === 'Propia del proyecto')
 }
 
@@ -34,8 +41,8 @@ function creditProblems(files: readonly string[], markdown: string): string[] {
       problems.push(`fila incompleta: ${pattern}`)
       continue
     }
-    if (!isAllowed(pattern, cells[3] ?? '')) {
-      problems.push(`licencia que no es CC0: ${pattern}`)
+    if (!isAllowed(pattern, cells[3] ?? '', cells[1] ?? '')) {
+      problems.push(`licencia no admitida: ${pattern}`)
       continue
     }
     const regex = matcher(pattern)
@@ -72,12 +79,21 @@ describe('reglas de la tabla', () => {
   test('OFL solo en las letras y propia solo en la interfaz', () => {
     const files = ['fonts/a.woff2', 'ui/a.webp']
     expect(creditProblems(files, table(row('fonts/a.woff2', 'SIL OFL 1.1'), row('ui/a.webp', 'Propia del proyecto')))).toEqual([])
-    expect(creditProblems(['a.glb'], table(row('a.glb', 'SIL OFL 1.1')))).toContain('licencia que no es CC0: a.glb')
-    expect(creditProblems(['a.glb'], table(row('a.glb', 'Propia del proyecto')))).toContain('licencia que no es CC0: a.glb')
+    expect(creditProblems(['a.glb'], table(row('a.glb', 'SIL OFL 1.1')))).toContain('licencia no admitida: a.glb')
+    expect(creditProblems(['a.glb'], table(row('a.glb', 'Propia del proyecto')))).toContain('licencia no admitida: a.glb')
   })
 
-  test('MIT no entra: hoy todo lo ajeno es CC0', () => {
-    expect(creditProblems(['models/player/player.glb'], table(row('models/player/player.glb', 'MIT')))).toContain('licencia que no es CC0: models/player/player.glb')
+  test('CC BY 4.0 solo en modelos e íconos, con el enlace a la licencia y al original', () => {
+    const license = 'CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)'
+    expect(creditProblems(['models/arma.glb'], table(row('models/arma.glb', license)))).toEqual([])
+    expect(creditProblems(['terrain/a.webp'], table(row('terrain/a.webp', license)))).toContain('licencia no admitida: terrain/a.webp')
+    for (const bad of [row('models/arma.glb', 'CC BY 4.0'), row('models/arma.glb', license.replace('/by/', '/by-nc/')), `| \`models/arma.glb\` | Sketchfab | Alguien | ${license} | Reducida |`]) {
+      expect(creditProblems(['models/arma.glb'], table(bad))).toContain('licencia no admitida: models/arma.glb')
+    }
+  })
+
+  test('MIT no entra: lo ajeno es CC0 o CC BY', () => {
+    expect(creditProblems(['models/player/player.glb'], table(row('models/player/player.glb', 'MIT')))).toContain('licencia no admitida: models/player/player.glb')
   })
 
   test('falla un archivo sin cubrir', () => {

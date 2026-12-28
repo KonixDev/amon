@@ -2,12 +2,13 @@ import { join } from 'node:path'
 import { buildAnimals } from './animals.ts'
 import { buildClothes } from './clothes.ts'
 import { creditsMarkdown } from './credits.ts'
+import { buildFirstPerson } from './firstperson.ts'
 import { buildProps, buildWeapons } from './gear.ts'
 import { buildGuards } from './guards.ts'
 import { buildHands } from './hands.ts'
 import { buildIcons } from './icons.ts'
 import { buildArms, buildFood, buildHandfuls, buildPlaceables } from './items.ts'
-import { MANIFEST_PATH, buildManifest } from './manifest.ts'
+import { MANIFEST_PATH, buildManifest, totalBytes } from './manifest.ts'
 import { ASSETS_DIR, ensureDir } from './paths.ts'
 import { buildPieces } from './pieces.ts'
 import { buildPlayer } from './player.ts'
@@ -33,6 +34,7 @@ const GROUPS: Readonly<Record<string, () => Promise<void>>> = {
   clothes: buildClothes,
   guards: buildGuards,
   hands: buildHands,
+  firstperson: buildFirstPerson,
   animals: buildAnimals,
   voices: buildVoices,
   icons: buildIcons,
@@ -57,4 +59,4 @@ if (groups.includes('icons')) await buildIcons()
 await Bun.write(join(ASSETS_DIR, 'CREDITOS.md'), creditsMarkdown())
 const manifest = await buildManifest()
 await Bun.write(MANIFEST_PATH, `${JSON.stringify(manifest, null, 2)}\n`)
-console.log(`assets/: ${(manifest.totalBytes / 1024 / 1024).toFixed(1)} MB`)
+console.log(`assets/: ${(totalBytes(manifest) / 1024 / 1024).toFixed(1)} MB`)
