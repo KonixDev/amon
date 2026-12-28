@@ -192,13 +192,16 @@ function animated(name: FirstPerson | ArmsName, changes: string): Credit {
   }
 }
 const REHUNG = 'pasada a metros y al esqueleto único del juego, piezas unidas en una malla con huesos, animación cortada en clips y puesta en los brazos comunes'
+const SEATED = 'brazos llevados a los hombros de quien mira'
 const ANIMATED_CHANGES: Readonly<Partial<Record<FirstPerson | ArmsName, string>>> = {
   arms: 'Solo los brazos, sin la carabina; pasados a metros y al esqueleto único del juego',
   arms_bare: 'Llevados al esqueleto y las proporciones de los otros brazos, para usar sus mismas animaciones',
-  pistol: `Arma ${REHUNG}; brazos llevados a los hombros de quien mira y desgaste pintado encima`,
+  pistol: `Arma ${REHUNG}; ${SEATED} y desgaste pintado encima`,
   bolt_rifle: 'Modelo del Lee-Enfield sin bayoneta ni correa, partido en cerrojo, cargador, bala y arma, con sus materiales en una lámina y desgaste pintado encima; recarga y cerrojo de «FPS animations sniper rifle» (fusil original de Oleg Anufriev y brazos de DJMaesen, que no se usan), corregidos para la perilla y el cargador de este modelo; mano izquierda de «fps AK animated»',
-  pipe_pistol: 'Modelo partido en cerrojo, gatillo y arma, con sus materiales en una lámina; manos y movimientos de «animated pistol», con la recarga armada de dos tramos',
-  smg: 'Modelo agrandado y partido en cargador, cerrojo, gatillo y arma; manos y movimientos de «fps AK animated», corridos para que agarren este modelo; sacar, de «sawnoff animated»',
+  shotgun: `Arma ${REHUNG}; ${SEATED}; óxido, madera, soldadura y alambre pintados encima`,
+  crossbow: `Arma ${REHUNG}; ${SEATED}; óxido, madera, alambre y trapo pintados encima, y la flecha se va de la vista después del tiro`,
+  pipe_pistol: `Modelo espejado, agrandado un cuarto y partido en cerrojo, gatillo y arma, con sus materiales en una lámina; óxido, soldadura y alambre pintados encima; manos y movimientos de «animated pistol», con los dedos cerrados sobre este modelo y una recarga propia; el cartucho, afinado, y la mano que lo lleva, de «sawnoff animated»; ${SEATED}`,
+  smg: `Modelo agrandado al doble y partido en cargador, cerrojo, gatillo y arma, sin la chapa de la culata y con alza y guion agregados; óxido, soldadura y alambre pintados encima; manos y movimientos de «fps AK animated», con los dedos cerrados sobre este modelo; la mano derecha, de «sawnoff animated»; ${SEATED}`,
 }
 
 const REDUCED = 'Reducido a tres niveles, detalle horneado en el mapa de normales, color a paleta fría, WebP y Meshopt'

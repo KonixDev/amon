@@ -46,8 +46,8 @@ describe('primera persona', () => {
 
   test('las piezas y los clips son los pedidos, y cada vértice usa huesos que existen', () => {
     for (const name of names) {
-      const { parts, bends, body, cuts }: Weapon = FIRST_PERSON[name], one = doc(name)
-      expect(bones(one).slice(ARM_BONES.length).sort()).toEqual(['gun', ...Object.keys(body?.bones ?? parts), ...(bends ?? [])].sort())
+      const { parts, bends, cuts }: Weapon = FIRST_PERSON[name], one = doc(name)
+      expect(bones(one).slice(ARM_BONES.length).sort()).toEqual(['gun', ...Object.keys(parts), ...(bends ?? [])].sort())
       for (const clip of one.getRoot().listAnimations()) {
         const { seconds, events } = clip.getExtras() as { seconds: number; events: Record<string, number> }
         const cut = cuts[clip.getName()]
@@ -100,19 +100,21 @@ describe('primera persona', () => {
     }
   })
 
-  test('los brazos de las militares no pegan vueltas: ningún hueso gira más de 45° de un cuadro al otro', () => {
-    for (const name of ['pistol', 'bolt_rifle'] as const) for (const clip of doc(name).getRoot().listAnimations()) for (const channel of clip.listChannels()) {
+  test('los brazos no pegan vueltas: ningún hueso gira de golpe de un cuadro al otro', () => {
+    // El autor de la escopeta y la ballesta da vuelta la mano en dos cuadros; una vuelta de más serían 180°. El golpe con el arma no se usa.
+    const most: Partial<Record<FirstPerson, number>> = { shotgun: 60, crossbow: 50 }
+    for (const name of ['pistol', 'bolt_rifle', 'pipe_pistol', 'shotgun', 'smg', 'crossbow'] as const) for (const clip of doc(name).getRoot().listAnimations().filter((one) => one.getName() !== 'melee')) for (const channel of clip.listChannels()) {
       const bone = channel.getTargetNode()?.getName() ?? '', times = channel.getSampler()?.getInput(), turns = channel.getSampler()?.getOutput()
       if (!/_(arm|elbow|wrist)$/.test(bone) || channel.getTargetPath() !== 'rotation' || !times || !turns) continue
       const at = (i: number): Quaternion => new Quaternion().fromArray(turns.getElement(i, [])).normalize()
       const worst = Math.max(...Array.from({ length: times.getCount() - 1 }, (_, i) => at(i).angleTo(at(i + 1)) / Math.max(1, (times.getScalar(i + 1) - times.getScalar(i)) * 30)))
-      expect([name, clip.getName(), bone, worst < Math.PI / 4]).toEqual([name, clip.getName(), bone, true])
+      expect([name, clip.getName(), bone, worst * 180 / Math.PI < (most[name] ?? 45)]).toEqual([name, clip.getName(), bone, true])
     }
   })
 
   test('cada hueso del arma mueve algo, y la boca está en la punta', () => {
-    // El arma entera cuelga de `bowbase` en la ballesta, y la bala de la pistola de caño es solo el lugar.
-    const bare = ['crossbow gun', 'pipe_pistol round', ...['L', 'R'].flatMap((side) => ['bow', 'bow_2', 'bow_3', 'bow_4', 'bow_5', 'bow_6', 'bowtip', 'wire', 'wiretip'].map((bone) => `crossbow ${side}_${bone}`))]
+    // El arma entera cuelga de `bowbase` en la ballesta.
+    const bare = ['crossbow gun', ...['L', 'R'].flatMap((side) => ['bow', 'bow_2', 'bow_3', 'bow_4', 'bow_5', 'bow_6', 'bowtip', 'wire', 'wiretip'].map((bone) => `crossbow ${side}_${bone}`))]
     for (const name of names) {
       const one = doc(name), used = new Set<number>()
       let tip = 0

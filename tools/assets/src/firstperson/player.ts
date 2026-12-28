@@ -1,12 +1,10 @@
 /** Las manos y las piezas de un arma animada, cuadro por cuadro, en los ejes del juego. */
 import type { Animation, Node } from '@gltf-transform/core'
-import { Euler, Matrix4, Quaternion, Vector3 } from 'three'
+import { type Matrix4, Vector3 } from 'three'
 import { type Arms, FPS, armsReader } from './convert.ts'
-import { ARM_BONES, type Frame, METERS, type Pose, dressArms, gunToGame, need, pose, seenFrom, within } from './rig.ts'
+import { type Frame, METERS, type Pose, gunToGame } from './rig.ts'
 import type { Source } from './source.ts'
-import type { Nudge, Rig } from './weapons.ts'
-
-const HAND = /_(wrist|palm|thumb|point|middle|ring|pink)/
+import type { Rig } from './weapons.ts'
 
 export class Player {
   private readonly source: Source
@@ -40,46 +38,10 @@ export class Player {
     return gunToGame(gun.invert().multiply(world), { eye: new Vector3(), meters: this.frame.meters * unit })
   }
 
-  /** Los brazos, con los retoques de esta arma. */
   armsAt(frame: number, clip?: string): Map<string, Pose> {
     const name = clip ?? this.rig.clip
     const read = this.readers.get(name) ?? armsReader(this.source, this.arms, this.frame, name, this.rig.skeleton)
     this.readers.set(name, read)
-    const out = read(frame / FPS), nudges = (this.rig.nudges ?? []).filter((one) => one.clip === undefined || one.clip === name)
-    if (nudges.length === 0) return out
-    const gun = this.gunAt(frame, clip)
-    for (const nudge of nudges) push(out, gun, nudge, frame)
-    return dressArms(out, this.arms.rest)
-  }
-}
-
-/** Cuánto pesa un retoque en ese cuadro: entra y sale de a poco. */
-function weightAt({ frames }: Nudge, frame: number): number {
-  if (!frames) return 1
-  const [a, b, c, d] = frames
-  const smooth = (t: number): number => { const x = Math.min(1, Math.max(0, t)); return x * x * (3 - 2 * x) }
-  return Math.min(b > a ? smooth((frame - a) / (b - a)) : Number(frame >= a), d > c ? smooth((d - frame) / (d - c)) : Number(frame <= d))
-}
-
-function push(arms: Map<string, Pose>, gun: Pose, nudge: Nudge, frame: number): void {
-  const weight = weightAt(nudge, frame)
-  if (weight <= 0) return
-  const side = `${nudge.side}_`
-  const turn = new Quaternion().slerp(new Quaternion().setFromEuler(new Euler(...(nudge.turn ?? [0, 0, 0]).map((x) => x * Math.PI / 180) as [number, number, number])), weight)
-  const move = new Vector3(...(nudge.move ?? [0, 0, 0])).multiplyScalar(0.01 * weight), about = new Vector3(...(nudge.about ?? [0, 0, 0])).multiplyScalar(0.01)
-  for (const [bone] of ARM_BONES) {
-    if (!bone.startsWith(side)) continue
-    const here = seenFrom(gun, need(arms, bone))
-    const turns = HAND.test(bone) || nudge.arm === true
-    arms.set(bone, within(gun, pose(here.position.sub(about).applyQuaternion(turn).add(about).add(move), turns ? turn.clone().multiply(here.rotation) : here.rotation)))
-  }
-  for (const [finger, degrees] of Object.entries(nudge.curl ?? {})) {
-    // Cerrar o abrir un dedo: gira sobre la línea de los nudillos.
-    const across = need(arms, `${side}pink1`).position.clone().sub(need(arms, `${side}point1`).position).normalize()
-    const bones = [1, 2, 3].map((k) => `${side}${finger}${k}`)
-    bones.forEach((bone, k) => {
-      const one = need(arms, bone)
-      arms.set(bone, pose(one.position, new Quaternion().setFromAxisAngle(across, degrees * (k + 1) * weight * Math.PI / 180 * (nudge.side === 'L' ? 1 : -1)).multiply(one.rotation)))
-    })
+    return read(frame / FPS)
   }
 }

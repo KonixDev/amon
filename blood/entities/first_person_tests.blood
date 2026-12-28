@@ -94,7 +94,7 @@ test "las manos no se despegan: la derecha de la empuñadura, y la izquierda del
                 assert ft_slack(mut g, clip, 0.0, 1.0, "L_wrist", "gun") < 0.015
             }
             for (clip, cues) in [(FP_RELOAD, g.spec.cues), (FP_EMPTY, g.spec.cues_empty)] {
-                if clip != FP_EMPTY || !g.spec.bolted { assert ft_slack(mut g, clip, 0.0, 1.0, "R_wrist", "gun") < 0.02 }
+                if !g.spec.opens && (clip != FP_EMPTY || !g.spec.bolted) { assert ft_slack(mut g, clip, 0.0, 1.0, "R_wrist", "gun") < 0.02 }
                 if g.model.node("mag").is_none() { continue }
                 let out = ft_when(cues, Cue.MAG_OUT)
                 let in_ = ft_when(cues, Cue.MAG_IN)
@@ -106,17 +106,18 @@ test "las manos no se despegan: la derecha de la empuñadura, y la izquierda del
     }
 }
 
-test "los brazos de las militares salen de los hombros de quien mira: ninguna manga se cruza delante del ojo" {
+test "los brazos salen de los hombros de quien mira: ninguna manga se cruza delante del ojo" {
     provide { std.sys.Host } {
         let rigs = ft_rigs()?
         for g in mut rigs {
-            if g.item != amon.protocol.ItemId.PISTOL_9MM && g.item != amon.protocol.ItemId.BOLT_RIFLE { continue }
+            if g.item == amon.protocol.ItemId.ASSAULT_RIFLE { continue }
             // El modelo se armó para esta cadera: si cambia la planilla, hay que rehacerlo.
             assert g.still.position().distance(amon.gfx.vec3(g.spec.hip.x, g.spec.hip.y, g.spec.hip.z)) < 0.003
             for clip in 0u64..8 {
                 for k in 0..31 {
                     ft_pose(mut g, clip, k.to_f64() / 30.0)
-                    for name in ["L_arm", "L_elbow", "R_arm", "R_elbow"] { assert ft_node(g, name).y < -0.18 }
+                    // La cuerda de la ballesta se tensa con el codo en el aire, a un palmo de la cara y abajo del cuadro.
+                    for name in ["L_arm", "L_elbow", "R_arm", "R_elbow"] { assert ft_node(g, name).y < if g.item == amon.protocol.ItemId.CROSSBOW { -0.16 } else { -0.18 } }
                 }
             }
         }
@@ -253,7 +254,8 @@ test "un tiro la encuentra ya en la mano, aunque todavía estuviera saliendo" {
             assert g.now == FP_DRAW
             v.shoot(mut dice)
             ft_run(mut g, mut v, 2.0)
-            assert g.now == FP_IDLE
+            // La ballesta queda sin flecha: su reposo es el de vacía.
+            assert g.now == if v.loaded == 0 && g.clips[FP_BARE] != g.clips[FP_IDLE] { FP_BARE } else { FP_IDLE }
         }
     }
 }
@@ -322,9 +324,30 @@ test "la recarga dura justo lo que dice el servidor, con una bala y vacía, y su
                 ft_run(mut g, mut v, FT_STEP * 3.0)
                 assert g.now == FP_IDLE
                 let wanted: u64 = 0
-                for (when, cue) in if empty { g.spec.cues_empty } else { g.spec.cues } { if cue != Cue.NONE { wanted += 1 } }
+                for (when, cue) in if empty { g.spec.cues_empty } else { g.spec.cues } { if cue != Cue.NONE && cue != Cue.SHELLS_OUT { wanted += 1 } }
                 assert v.cues.len() == wanted
             }
+        }
+    }
+}
+
+test "la escopeta se abre una sola vez, y las vainas salen después, con la mano" {
+    provide { std.sys.Host } {
+        let rigs = ft_rigs()?
+        for g in mut rigs {
+            if g.item != amon.protocol.ItemId.SHOTGUN { continue }
+            let v = ft_view(g)
+            let dice = Dice {}
+            ft_run(mut g, mut v, 1.5)
+            v.shoot(mut dice)
+            ft_run(mut g, mut v, 0.8)
+            let seconds = ft_reload_seconds(g.item)
+            v.cues.clear()
+            v.reload(seconds)
+            ft_run(mut g, mut v, seconds * 0.4)
+            assert v.cues == [Cue.BOLT_BACK] && v.spent == 0
+            ft_run(mut g, mut v, seconds * 0.62)
+            assert v.cues == [Cue.BOLT_BACK, Cue.ROUND_IN, Cue.CLOSE] && v.spent == 1
         }
     }
 }
@@ -387,6 +410,8 @@ priv fn ft_leap(mut g: ArmRig, mut v: View, mut last: Vec<amon.gfx.Vec3>) -> f64
 /// Lo más que se corre por cuadro un dedo de la izquierda al hacer un gesto. La mano da media vuelta para apoyar la palma, y la punta del
 /// dedo está a 17 cm de la muñeca: 9 m/s.
 const FT_REACH: f64 = 0.075
+/// Cortado, el gesto vuelve en `CUT_SECONDS`, sea cual sea el camino. El de la pistola de caño es el más largo: está más pegada al cuerpo.
+const FT_CUT_PIPE: f64 = 0.09
 
 /// 0 si está bien; si no, un número que dice dónde: arma, tramo (tirando, cargando o después), en qué parte se cortó y con qué.
 priv fn ft_where(good: bool, item: u8, part: u32, cut: f64, end: u64) -> f64 { if good { 0.0 } else { item.to_f64() * 10000000.0 + part.to_f64() * 10000.0 + cut * 1000.0 + end.to_f64() } }
@@ -490,7 +515,8 @@ test "un gesto cortado por una recarga, un tiro o un cambio de arma no tira la m
                     }
                 }
                 for _ in 0..12 {
-                    assert ft_leap(mut g, mut v, mut last) < FT_REACH
+                    let leap = ft_leap(mut g, mut v, mut last)
+                    assert ft_where(leap < if g.item == amon.protocol.ItemId.PIPE_PISTOL { FT_CUT_PIPE } else { FT_REACH }, g.item, 0, leap, end) == 0.0
                     // Vuelve: nunca más lejos del arma que cuando estaba tocando, salvo que sea el arma la que se va, para abajo; y nunca
                     // más adelante.
                     let now = g.place.mul(g.figure.world[g.left[2]]).position()

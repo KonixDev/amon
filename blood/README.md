@@ -256,12 +256,14 @@ Lo segundo, en una partida: los tiros que cuenta el servidor, cuánto sube la mi
 
 ## Las armas con esqueleto
 
-El camino nuevo de la primera persona, con el fusil automático, la pistola de 9 mm y el fusil de cerrojo: `entities/first_person.blood`. Los brazos (`models/firstperson/arms.glb`) y el arma comparten un esqueleto y los mueven clips de un artista; `View` pone encima balanceo, inercia, retroceso y apuntado, igual que antes. Un arma sin planilla sigue por el camino viejo («Las armas», arriba).
+El camino nuevo de la primera persona, con todas las armas de fuego y la ballesta: `entities/first_person.blood`. Los brazos (`models/firstperson/arms.glb`) y el arma comparten un esqueleto y los mueven clips de un artista; `View` pone encima balanceo, inercia, retroceso y apuntado, igual que antes. Un arma sin planilla sigue por el camino viejo («Las armas», arriba).
 
 - **Sumar un arma:** devolver su modelo y su `ArmSpec` en `entities/fp_<arma>.blood`. Nada más: las miras y la boca salen de los marcadores del modelo. Si al apuntar el guion no asoma por la muesca del alza, `ArmSpec.notch` levanta la línea de tiro sobre el marcador.
 - **Clips de más, si el arma los trae:** `fire_last` es el tiro que la deja vacía, e `idle_empty`, cómo queda (la corredera atrás). Sin ellos van `fire` e `idle`.
 - **El cerrojo se abre dentro del tiro** (`ArmSpec.bolted`): el clip `fire` trae los dos movimientos y termina antes de que el servidor deje tirar otra vez; la vaina salta cuando suena `Cue.BOLT_BACK` de `cues_fire`. Con la última bala no se abre, y se empieza por ahí al recargar.
-- **El `hip` de la planilla está también en el armado** de la pistola (`tools/assets/src/firstperson/weapons.ts`) y del cerrojo (`enfield.ts`): de ahí salen los hombros. Si se cambia uno, se cambia el otro y se rehace el modelo; si no, una manga se puede cruzar delante del ojo.
+- **El `hip` de la planilla está también en el armado** del cerrojo (`enfield.ts`) y de las demás, menos el fusil automático (`tools/assets/src/firstperson/weapons.ts`): de ahí salen los hombros. Si se cambia uno, se cambia el otro y se rehace el modelo; si no, una manga se puede cruzar delante del ojo.
+- **Las que vienen sin manos** (pistola de caño y subfusil) las arma `tools/assets/src/firstperson/homemade.ts`: toma el cuerpo y las manos de otra, cierra cada dedo hasta tocar este modelo y hace la recarga con marcas. El óxido, la soldadura y el alambre de las caseras salen de `workshop.ts` y `looks.ts`; `tools/assets/test/homemade.test.ts` mide en milímetros si una mano flota o atraviesa.
+- **`Cue.SHELLS_OUT`** tira las vainas sin otro ruido: en la escopeta salen con la mano, un rato después de que se abre.
 - **El clip sale del estado del juego**, no de un reloj propio (`ArmRig.wanted`): la recarga dura lo que dice el servidor y `ArmSpec.pace` reparte ese tiempo. Lo que se corta a la mitad se funde desde donde estaba.
 - **Apuntando**, brazos y arma se corren juntos para que la línea de tiro no se mueva, haga lo que haga el clip.
 - **Tocar, empujar o forzar algo** lo hace la izquierda del mismo esqueleto, que dobla el codo hasta donde va la mano libre (`ArmRig.reach_out`).
