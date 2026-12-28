@@ -198,8 +198,7 @@ priv fn slot_row(row: std.json.Value) -> Option<[f64; 4]> {
 
 /// Llena un inventario de `slots` casillas. `grows` = hace lugar para todo lo guardado (una bolsa puede tener más
 /// casillas que un jugador). Un objeto que esta versión no conoce se pierde: es mejor que no poder abrir la partida.
-pub fn unpack_inventory(text: str, slots: u64, grows: bool) -> Vec<amon.protocol.InventorySlot> fails { StoreError } {
-    let rows = try { std.json.Value.parse(text)? } catch { e => fail bad_json(e) }
+pub fn unpack_inventory_value(rows: std.json.Value, slots: u64, grows: bool) -> Vec<amon.protocol.InventorySlot> {
     let out: Vec<amon.protocol.InventorySlot> = Vec.filled(slots, amon.protocol.InventorySlot {})
     for i in 0..rows.len() {
         let .Some(row) = rows.at_view(i) else { break }
@@ -208,12 +207,19 @@ pub fn unpack_inventory(text: str, slots: u64, grows: bool) -> Vec<amon.protocol
         if !(slot >= 0.0 && slot < 65536.0) || slot.floor() != slot { continue }
         let at = slot.to_u64()
         if grows { while at >= out.len() { out.push(amon.protocol.InventorySlot {}) } }
+        if !(cell[1] >= 0.0 && cell[1] <= 255.0) { continue }
         let item = cell[1].to_u8()
         if at >= out.len() || item.to_f64() != cell[1] || item == amon.protocol.ItemId.NONE || !amon.protocol.ItemId.known(item) { continue }
         if !(cell[2] >= 1.0 && cell[2] <= amon.game.item_def(item).max_stack.to_f64()) { continue }
-        out[at] = amon.protocol.InventorySlot { item, count: cell[2].to_u16(), extra: cell[3].to_u16() }
+        let extra: u16 = if cell[3] >= 0.0 && cell[3] <= 65535.0 { cell[3].to_u16() } else { 0 }
+        out[at] = amon.protocol.InventorySlot { item, count: cell[2].to_u16(), extra }
     }
     out
+}
+
+pub fn unpack_inventory(text: str, slots: u64, grows: bool) -> Vec<amon.protocol.InventorySlot> fails { StoreError } {
+    let rows = try { std.json.Value.parse(text)? } catch { e => fail bad_json(e) }
+    unpack_inventory_value(rows, slots, grows)
 }
 
 pub fn pack_ids(ids: Vec<u8>) -> str {
@@ -224,8 +230,7 @@ pub fn pack_ids(ids: Vec<u8>) -> str {
 }
 
 /// En orden de `ItemId` y solo lo que hoy se fabrica.
-pub fn unpack_blueprints(text: str) -> Vec<u8> fails { StoreError } {
-    let ids = try { std.json.Value.parse(text)? } catch { e => fail bad_json(e) }
+pub fn unpack_blueprints_value(ids: std.json.Value) -> Vec<u8> {
     let out: Vec<u8> = []
     for item in 0..=255u8 {
         if !amon.protocol.ItemId.known(item) || amon.game.recipe_of(item) is .None { continue }
@@ -236,6 +241,11 @@ pub fn unpack_blueprints(text: str) -> Vec<u8> fails { StoreError } {
     out
 }
 
+pub fn unpack_blueprints(text: str) -> Vec<u8> fails { StoreError } {
+    let ids = try { std.json.Value.parse(text)? } catch { e => fail bad_json(e) }
+    unpack_blueprints_value(ids)
+}
+
 /// `[tablero, cobrados]` y, con un encargo en curso, además `[…, cuál, avance, hasta, serie, paquete, x, z, tiene lugar]`.
 pub fn pack_errand(e: Errand) -> str {
     let out = "[${e.log.board},${e.log.done}"
@@ -244,21 +254,28 @@ pub fn pack_errand(e: Errand) -> str {
     out
 }
 
+priv fn safe_u32(v: f64) -> u32 { if v >= 0.0 && v <= 4294967295.0 { v.to_u32() } else if v > 4294967295.0 { 4294967295 } else { 0 } }
+priv fn safe_u16(v: f64) -> u16 { if v >= 0.0 && v <= 65535.0 { v.to_u16() } else if v > 65535.0 { 65535 } else { 0 } }
+
 /// Un encargo que no se entiende se pierde: es mejor que no poder abrir la partida.
-pub fn unpack_errand(text: str) -> Errand {
-    let v = std.json.Value.parse(text) ?? { return Errand {} }
+pub fn unpack_errand_value(v: std.json.Value) -> Errand {
     let n: Vec<f64> = []
-    for i in 0..v.len() {
+    for i in 0..std.num.min(v.len(), 10) {
         let .Some(x) = v.at_view(i) else { return Errand {} }
         let f = x.as_f64() ?? { return Errand {} }
         if !f.is_finite() { return Errand {} }
         n.push(f)
     }
     if n.len() < 2 { return Errand {} }
-    let out = Errand { log: amon.game.JobLog { board: n[0].to_u32(), done: n[1].to_u32() } }
-    if n.len() < 10 || !(n[2] >= 0.0) || n[2].to_u64() >= amon.game.JOBS.len() { return out }
-    out.job = .Some(amon.game.ActiveJob { def: n[2].to_u8(), progress: n[3].to_u32(), until: n[4], serial: n[5].to_u16(), parcel: n[6].to_u32(), x: n[7], z: n[8], placed: n[9] != 0.0 })
+    let out = Errand { log: amon.game.JobLog { board: safe_u32(n[0]), done: safe_u32(n[1]) } }
+    if n.len() < 10 || !(n[2] >= 0.0 && n[2] < amon.game.JOBS.len().to_f64()) { return out }
+    out.job = .Some(amon.game.ActiveJob { def: n[2].to_u8(), progress: safe_u32(n[3]), until: n[4], serial: safe_u16(n[5]), parcel: safe_u32(n[6]), x: n[7], z: n[8], placed: n[9] != 0.0 })
     out
+}
+
+pub fn unpack_errand(text: str) -> Errand {
+    let v = std.json.Value.parse(text) ?? { return Errand {} }
+    unpack_errand_value(v)
 }
 
 priv fn extra_key(mut out: str, key: str) { out.push(if out.len() > 1 { ",\"$key\":" } else { "\"$key\":" }) }
@@ -313,28 +330,31 @@ pub fn pack_extra(e: PieceExtra) -> str {
     out
 }
 
-priv fn num_in(v: std.json.Value, key: str) -> Option<f64> { if v.get_view(key) is .Some(x) { x.as_f64() } else { .None } }
-priv fn u32_in(v: std.json.Value, key: str) -> Option<u32> { if num_in(v, key) is .Some(x) { .Some(x.to_u32()) } else { .None } }
+priv fn num_in(v: std.json.Value, key: str) -> Option<f64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    let .Some(n) = x.as_f64() else { return .None }
+    if n.is_finite() { .Some(n) } else { .None }
+}
+priv fn u32_in(v: std.json.Value, key: str) -> Option<u32> { if num_in(v, key) is .Some(x) { .Some(safe_u32(x)) } else { .None } }
 priv fn ids_in(v: std.json.Value, key: str) -> Option<Vec<u32>> {
     let .Some(list) = v.get_view(key) else { return .None }
     let out: Vec<u32> = []
-    for i in 0..list.len() { if list.at_view(i) is .Some(x) && x.as_f64() is .Some(n) { out.push(n.to_u32()) } }
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) && x.as_f64() is .Some(n) && n.is_finite() { out.push(safe_u32(n)) } }
     .Some(out)
 }
 
-pub fn unpack_extra(text: str) -> PieceExtra fails { StoreError } {
-    let v = try { std.json.Value.parse(text)? } catch { e => fail bad_json(e) }
+pub fn unpack_extra_value(v: std.json.Value) -> PieceExtra {
     let owed: Option<Vec<amon.game.Amount>> = .None
     if v.get_view("owed") is .Some(o) && o is .Object { keys, values } {
         let all: Vec<amon.game.Amount> = []
         for i in 0..keys.len() {
-            if values[i].as_f64() is .Some(count) { all.push(amon.game.Amount { item: std.num.parse_u8(keys[i]) ?? { continue }, count }) }
+            if values[i].as_f64() is .Some(count) && count.is_finite() { all.push(amon.game.Amount { item: std.num.parse_u8(keys[i]) ?? { continue }, count }) }
         }
         all.sort_by { a, b => a.item.cmp(b.item) }
         owed = .Some(all)
     }
     let unpaid: Option<Vec<u8>> = .None
-    if ids_in(v, "unpaid") is .Some(ids) { unpaid = .Some([id.to_u8() for id in ids]) }
+    if ids_in(v, "unpaid") is .Some(ids) { unpaid = .Some([std.num.min(id, 255).to_u8() for id in ids]) }
     PieceExtra {
         lit_at: num_in(v, "litAt"), ran_ms: num_in(v, "ranMs"), refill_at: num_in(v, "refillAt"), spot: u32_in(v, "spot"),
         damaged_at: num_in(v, "damagedAt"), authorized: ids_in(v, "authorized"), upkeep_at: num_in(v, "upkeepAt"), owed, unpaid,
@@ -343,6 +363,11 @@ pub fn unpack_extra(text: str) -> PieceExtra fails { StoreError } {
         attached_to: u32_in(v, "attachedTo"), decay_at: num_in(v, "decayAt"), decay: num_in(v, "decay"),
         until: num_in(v, "until"), loot_at: num_in(v, "lootAt"),
     }
+}
+
+pub fn unpack_extra(text: str) -> PieceExtra fails { StoreError } {
+    let v = try { std.json.Value.parse(text)? } catch { e => fail bad_json(e) }
+    unpack_extra_value(v)
 }
 
 // ───────────────────────────── equipos ─────────────────────────────
@@ -387,8 +412,7 @@ priv fn number_at(row: std.json.Value, i: u64, limit: f64) -> f64 {
 }
 priv fn id_at(row: std.json.Value, i: u64) -> u32 { std.f64.max(number_at(row, i, 4294967295.0), 0.0).to_u32() }
 
-pub fn unpack_mates(text: str) -> Vec<SavedMate> fails { StoreError } {
-    let rows = try { std.json.Value.parse(text)? } catch { e => fail bad_json(e) }
+pub fn unpack_mates_value(rows: std.json.Value) -> Vec<SavedMate> {
     let out: Vec<SavedMate> = []
     for i in 0..rows.len() {
         let .Some(row) = rows.at_view(i) else { break }
@@ -403,8 +427,12 @@ pub fn unpack_mates(text: str) -> Vec<SavedMate> fails { StoreError } {
     out
 }
 
-pub fn unpack_marks(text: str) -> Vec<SavedMark> fails { StoreError } {
+pub fn unpack_mates(text: str) -> Vec<SavedMate> fails { StoreError } {
     let rows = try { std.json.Value.parse(text)? } catch { e => fail bad_json(e) }
+    unpack_mates_value(rows)
+}
+
+pub fn unpack_marks_value(rows: std.json.Value) -> Vec<SavedMark> {
     let out: Vec<SavedMark> = []
     for i in 0..rows.len() {
         let .Some(row) = rows.at_view(i) else { break }
@@ -412,6 +440,11 @@ pub fn unpack_marks(text: str) -> Vec<SavedMark> fails { StoreError } {
         if id != 0 { out.push(SavedMark { id, owner: id_at(row, 1), x: number_at(row, 2, 9000.0), z: number_at(row, 3, 9000.0) }) }
     }
     out
+}
+
+pub fn unpack_marks(text: str) -> Vec<SavedMark> fails { StoreError } {
+    let rows = try { std.json.Value.parse(text)? } catch { e => fail bad_json(e) }
+    unpack_marks_value(rows)
 }
 
 /// Cómo está el cuerpo y qué tiene puesto.
@@ -433,8 +466,7 @@ priv fn within_or(v: Option<f64>, low: f64, high: f64, other: f64) -> f64 {
 }
 
 /// `{}` (una partida de antes de que hubiera hambre) da a alguien recién llegado, sin ropa.
-pub fn unpack_body(text: str) -> (amon.game.BodyState, [u8; 4]) fails { StoreError } {
-    let v = try { std.json.Value.parse(text)? } catch { e => fail bad_json(e) }
+pub fn unpack_body_value(v: std.json.Value) -> (amon.game.BodyState, [u8; 4]) {
     let fresh = amon.game.BodyState {}
     let body = amon.game.BodyState {
         hunger: within_or(num_in(v, "hunger"), 0.0, amon.game.MAX_NEED, fresh.hunger), thirst: within_or(num_in(v, "thirst"), 0.0, amon.game.MAX_NEED, fresh.thirst),
@@ -448,6 +480,11 @@ pub fn unpack_body(text: str) -> (amon.game.BodyState, [u8; 4]) fails { StoreErr
         }
     }
     (body, worn)
+}
+
+pub fn unpack_body(text: str) -> (amon.game.BodyState, [u8; 4]) fails { StoreError } {
+    let v = try { std.json.Value.parse(text)? } catch { e => fail bad_json(e) }
+    unpack_body_value(v)
 }
 
 // ───────────────────────────── leer ─────────────────────────────

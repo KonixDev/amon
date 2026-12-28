@@ -6,60 +6,172 @@ pub fn main() {}
 
 /// Lo que sale hacia el puente por `Host.reply`: el primer byte dice qué es.
 ///   1: envíos y cortes: `[conexión u32, largo u32, bytes]…`; largo 0xffffffff = cortar
-///   2: un renglón de la consola
-const OUT_SENDS: u8 = 1
-const OUT_LOG: u8 = 2
+///   2: filas para guardar: `[largo u16, clave, largo u32, valor]…`; largo 0xffffffff = borrar
+///   3: conexión que saludó (`u32` LE)
+///   4: no se puede abrir lo guardado (texto UTF-8 para mostrar)
+pub const OUT_SENDS: u8 = 1
+pub const OUT_ROWS: u8 = 2
+pub const OUT_GREETED: u8 = 3
+pub const OUT_ERROR: u8 = 4
 const CLOSE_MARK: u32 = 0xffffffff
 /// En WASM `std.perf.now_ns` no anda: los topes por paso son por cantidad.
 const SECTORS_PER_STEP: u32 = 1
 const PREPARE_TURNS: u32 = 1
+const MAX_RULES_BYTES: u64 = 4096
+const MAX_SALT_BYTES: u64 = 1024
+const OWNER_TOKEN_BYTES: u64 = 32
+const MAX_BACKLOG_ENTRIES: u64 = 1024
 
 pub struct Party {
     game: amon.server.Game
     out: amon.server.Outbox
     backlog: Vec<amon.server.Backlog> = []
     packet: std.bytes.Bytes = std.bytes.Bytes.new()
+    stopped: bool = false
 }
 
-@export("amon_hosting_init")
-pub fn init(seed: u32, size: u32, players: u32, now: f64) -> u64 {
-    let config = amon.server.Config {
-        name: "Prueba", host: "", port: 0, max_players: players, seed, size, password: "", pvp: true, gather_rate: 1.0, day_length: 60.0,
-        test_kit: true, upkeep: true, bots: 0, admins: [],
+priv struct ParsedRules { name: str, seed: u32, size: u32, players: u32, pvp: bool }
+
+priv fn reply_error(message: str) needs { amon.web.Host } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(OUT_ERROR)
+    out.push_str(message)
+    amon.web.Host.reply(out.view_of(), 0)
+}
+
+priv fn parse_u32_field(v: std.json.Value, key: str, min: f64, max: f64) -> u32 fails { amon.server.StoreError } {
+    let .Some(field) = v.get_view(key) else {
+        fail amon.server.StoreError { message: amon.server.Texts.number_range(key, true, amon.server.js_number(min), amon.server.js_number(max)) }
     }
-    let world = amon.worldgen.create_world(amon.worldgen.WorldParams { seed, size })
-    let game = amon.server.Game.new(config, move world, amon.server.Saved {}, now)
+    let .Some(n) = field.as_f64() else {
+        fail amon.server.StoreError { message: amon.server.Texts.number_range(key, true, amon.server.js_number(min), amon.server.js_number(max)) }
+    }
+    if !n.is_finite() || n.floor() != n || n < min || n > max {
+        fail amon.server.StoreError { message: amon.server.Texts.number_range(key, true, amon.server.js_number(min), amon.server.js_number(max)) }
+    }
+    n.to_u32()
+}
+
+pub fn parse_rules(raw: [u8]) -> ParsedRules fails { amon.server.StoreError } {
+    if raw.len() == 0 || raw.len() > MAX_RULES_BYTES {
+        fail amon.server.StoreError { message: amon.server.Texts.BAD_REQUEST }
+    }
+    let text = try { std.bytes.to_str(raw)? } catch { _ => fail amon.server.StoreError { message: amon.server.Texts.BAD_REQUEST } }
+    let v = try { std.json.Value.parse(text)? } catch { _ => fail amon.server.StoreError { message: amon.server.Texts.BAD_REQUEST } }
+    if !(v is .Object { .. }) { fail amon.server.StoreError { message: amon.server.Texts.BAD_REQUEST } }
+
+    let name = amon.server.Texts.default_name(amon.config.GAME_NAME)
+    if v.get_view("name") is .Some(nv) {
+        let .Some(s) = nv.as_str() else { fail amon.server.StoreError { message: amon.server.Texts.text_range("name", 1, 64) } }
+        let len = amon.server.js_len(s)
+        if len < 1 || len > 64 { fail amon.server.StoreError { message: amon.server.Texts.text_range("name", 1, 64) } }
+        name = s.clone()
+    }
+    let seed = parse_u32_field(v, "seed", 0.0, 4294967295.0)?
+    let size_n = parse_u32_field(v, "size", 1.0, 4294967295.0)?
+    let valid_size = false
+    let all_sizes: str = ""
+    for known in amon.config.WORLD_SIZES {
+        if known == size_n { valid_size = true }
+        all_sizes.push(if all_sizes == "" { "$known" } else { ", $known" })
+    }
+    if !valid_size { fail amon.server.StoreError { message: amon.server.Texts.one_of("size", all_sizes) } }
+    let players = parse_u32_field(v, "players", 1.0, amon.protocol.MAX_SNAPSHOT_PLAYERS.to_f64())?
+    let pvp = true
+    if v.get_view("pvp") is .Some(pv) {
+        if pv is .Bool(b) { pvp = b } else { fail amon.server.StoreError { message: amon.server.Texts.not_bool("pvp") } }
+    }
+    ParsedRules { name, seed, size: size_n, players, pvp }
+}
+
+/// Arranca la partida; devuelve el número de caja, o 0 si no se pudo abrir (y ya mandó `OUT_ERROR`).
+@export("amon_hosting_init")
+pub fn init(rules: [u8], owner: [u8], rows: [u8], salt: [u8], now: f64) -> u64 needs { amon.web.Host } {
+    if !now.is_finite() || now < 0.0 {
+        reply_error(amon.server.Texts.BAD_REQUEST)
+        return 0
+    }
+    if owner.len() != 0 && owner.len() != OWNER_TOKEN_BYTES {
+        reply_error(amon.server.Texts.BAD_REQUEST)
+        return 0
+    }
+    if salt.len() > MAX_SALT_BYTES {
+        reply_error(amon.server.Texts.BAD_REQUEST)
+        return 0
+    }
+    let parsed = try { parse_rules(rules)? } catch { e => { reply_error(e.message); return 0 } }
+    let unpacked = try { unpack_rows(rows, parsed.seed, parsed.size)? } catch { e => { reply_error(e.message); return 0 } }
+
+    let config = amon.server.default_config(parsed.seed)
+    config.name = parsed.name
+    config.host = ""
+    config.port = 0
+    config.max_players = parsed.players
+    config.size = parsed.size
+    config.pvp = parsed.pvp
+    if owner.len() == OWNER_TOKEN_BYTES { config.admins = [amon.server.identity_of(owner.to_vec())] }
+    if salt.len() > 0 {
+        let digest = std.crypto.sha256(salt)
+        let e = std.bytes.load_u64_le(digest, 0)
+        config.entropy = if e == 0 { 1 } else { e }
+    }
+
+    let world = amon.worldgen.create_world(amon.worldgen.WorldParams { seed: parsed.seed, size: parsed.size })
+    let game = amon.server.Game.new(config, move world, move unpacked.saved, now)
     game.core.terrain.per_turn = SECTORS_PER_STEP
     game.core.prepare_turns = PREPARE_TURNS
-    std.hot.box_new(Party { game: move game, out: amon.server.Outbox.new() })
+
+    let party = Party { game: move game, out: amon.server.Outbox.new() }
+    if unpacked.worldgen_changed {
+        amon.web.Host.log(2, amon.server.Texts.WORLDGEN_CHANGED)
+        party.emit_worldgen_cleanup(unpacked.dropped_keys)
+    }
+    std.hot.box_new(move party)
 }
 
 /// `kind`: 0 = se conectó, 1 = mensaje, 2 = se cortó.
 @export("amon_hosting_event")
 pub fn event(h: u64, kind: u32, conn: u32, data: [u8], now: f64) needs { amon.web.Host } {
+    if h == 0 || !now.is_finite() || now < 0.0 { return }
     let p = std.hot.box_take<Party>(h)
-    match kind {
-        0 => p.game.handle(.Open(conn), now, mut p.out)
-        1 => p.game.handle(.Message { conn, data: data.to_vec() }, now, mut p.out)
-        _ => p.game.handle(.Closed(conn), now, mut p.out)
+    if !p.stopped {
+        match kind {
+            0 => p.game.handle(.Open(conn), now, mut p.out)
+            1 => p.game.handle(.Message { conn, data: data.to_vec() }, now, mut p.out)
+            _ => p.game.handle(.Closed(conn), now, mut p.out)
+        }
+        p.settle()
     }
-    p.settle()
     std.hot.box_put(h, move p)
 }
 
 /// Lo que una conexión tiene sin salir; vale hasta el próximo paso.
 @export("amon_hosting_backlog")
 pub fn backlog(h: u64, conn: u32, bytes: u32) {
+    if h == 0 { return }
     let p = std.hot.box_take<Party>(h)
-    p.backlog.push(amon.server.Backlog { conn, bytes: bytes.to_u64() })
+    if !p.stopped {
+        let updated = false
+        for i in 0..p.backlog.len() {
+            if p.backlog[i].conn == conn {
+                p.backlog[i].bytes = bytes.to_u64()
+                updated = true
+                break
+            }
+        }
+        if !updated && p.backlog.len() < MAX_BACKLOG_ENTRIES {
+            p.backlog.push(amon.server.Backlog { conn, bytes: bytes.to_u64() })
+        }
+    }
     std.hot.box_put(h, move p)
 }
 
 /// Los pasos que correspondan hasta `now`.
 @export("amon_hosting_step")
 pub fn step(h: u64, now: f64) needs { amon.web.Host } {
+    if h == 0 || !now.is_finite() || now < 0.0 { return }
     let p = std.hot.box_take<Party>(h)
-    if p.game.ms_until_next_step(now) <= 0.0 {
+    if !p.stopped && p.game.ms_until_next_step(now) <= 0.0 {
         p.game.step(now, p.backlog, mut p.out)
         p.backlog.clear()
         p.settle()
@@ -70,19 +182,76 @@ pub fn step(h: u64, now: f64) needs { amon.web.Host } {
 /// Cuántos ms faltan para el próximo paso.
 @export("amon_hosting_left")
 pub fn left(h: u64, now: f64) -> f64 {
+    if h == 0 || !now.is_finite() || now < 0.0 { return 0.0 }
     let p = std.hot.box_take<Party>(h)
-    let ms = p.game.ms_until_next_step(now)
+    let ms = if p.stopped { 0.0 } else { p.game.ms_until_next_step(now) }
     std.hot.box_put(h, move p)
     ms
 }
 
-priv fn Party.settle(mut p: Party) needs { amon.web.Host } {
-    let asked = p.game.requests()
-    for line in asked.log { amon.web.Host.log(1, line) }
-    if asked.save {
-        let _changes = p.game.changes()
-        p.game.saved(true, mut p.out)
+/// Guardar ya (por ejemplo, al ocultarse la pestaña).
+@export("amon_hosting_save")
+pub fn save(h: u64) needs { amon.web.Host } {
+    if h == 0 { return }
+    let p = std.hot.box_take<Party>(h)
+    if !p.stopped {
+        let asked = p.game.requests()
+        p.emit_requests(asked.greeted, asked.log)
+        p.save_changes(asked.bans)
+        p.flush_sends()
     }
+    std.hot.box_put(h, move p)
+}
+
+/// Avisar, cortar a todos y dejar lo último para guardar.
+@export("amon_hosting_stop")
+pub fn stop(h: u64) needs { amon.web.Host } {
+    if h == 0 { return }
+    let p = std.hot.box_take<Party>(h)
+    if !p.stopped {
+        p.stopped = true
+        p.game.shutdown(mut p.out)
+        let asked = p.game.requests()
+        p.emit_requests(asked.greeted, asked.log)
+        p.save_changes(asked.bans)
+        p.flush_sends()
+    }
+    std.hot.box_put(h, move p)
+}
+
+priv fn Party.emit_worldgen_cleanup(mut p: Party, dropped_keys: Vec<str>) needs { amon.web.Host } {
+    let changes = p.game.changes()
+    p.packet.clear()
+    p.packet.push_byte(OUT_ROWS)
+    for key in dropped_keys { push_delete(mut p.packet, key) }
+    pack_changes(mut p.packet, changes, [], p.game.config.seed, p.game.config.size)
+    amon.web.Host.reply(p.packet.view_of(), 0)
+    p.game.saved(true, mut p.out)
+    p.flush_sends()
+}
+
+priv fn Party.emit_requests(mut p: Party, greeted: Vec<u32>, log: Vec<str>) needs { amon.web.Host } {
+    for line in log { amon.web.Host.log(1, line) }
+    for conn in greeted {
+        p.packet.clear()
+        p.packet.push_byte(OUT_GREETED)
+        p.packet.push_u32_le(conn)
+        amon.web.Host.reply(p.packet.view_of(), 0)
+    }
+}
+
+priv fn Party.save_changes(mut p: Party, bans: Vec<amon.server.Ban>) needs { amon.web.Host } {
+    let changes = p.game.changes()
+    p.packet.clear()
+    p.packet.push_byte(OUT_ROWS)
+    pack_changes(mut p.packet, changes, bans, p.game.config.seed, p.game.config.size)
+    amon.web.Host.reply(p.packet.view_of(), 0)
+    // Al juego se le contesta enseguida; si la escritura falla, el puente guarda las filas y las junta con la próxima tanda.
+    p.game.saved(true, mut p.out)
+}
+
+priv fn Party.flush_sends(mut p: Party) needs { amon.web.Host } {
+    for id in p.out.failed { amon.web.Host.log(2, amon.server.Texts.unsendable(id)) }
     if !p.out.sends.is_empty() || !p.out.closes.is_empty() {
         p.packet.clear()
         p.packet.push_byte(OUT_SENDS)
@@ -98,4 +267,18 @@ priv fn Party.settle(mut p: Party) needs { amon.web.Host } {
         amon.web.Host.reply(p.packet.view_of(), 0)
     }
     p.out.clear()
+}
+
+priv fn Party.settle(mut p: Party) needs { amon.web.Host } {
+    let asked = p.game.requests()
+    p.emit_requests(asked.greeted, asked.log)
+    if asked.save {
+        p.save_changes(asked.bans)
+    } else if !asked.bans.is_empty() {
+        p.packet.clear()
+        p.packet.push_byte(OUT_ROWS)
+        pack_bans(mut p.packet, asked.bans)
+        amon.web.Host.reply(p.packet.view_of(), 0)
+    }
+    p.flush_sends()
 }
