@@ -103,7 +103,7 @@ export async function buildTrees(): Promise<void> {
     const bark = BARK_SIZE[name] ?? BARK
     await packModel(join(raw, `${name}.glb`), join(out, `${name}.glb`), {
       cutout: FOLIAGE,
-      textureSize: { bark, bark_dead: bark, bark_birch: bark, bark_broad: bark, bark_acacia: bark, needles_spruce: 2048, needles_pine: 2048 },
+      textureSize: { bark, bark_dead: bark, bark_birch: bark, bark_broad: bark, bark_acacia: bark, needles_spruce: 2048, needles_pine: 2048, leaves_birch: 2048, leaves_broad: 2048 },
     })
     for (const [suffix, quality] of [['', 86], ['_normal', 84]] as const) {
       await sharp(join(raw, `${name}_impostor${suffix}.png`))

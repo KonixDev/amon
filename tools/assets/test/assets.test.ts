@@ -280,6 +280,21 @@ describe('lo suelto del campo', () => {
   })
 })
 
+/** De lejos hay menos tarjetas y más grandes: con la ramita de cerca estirada, una hoja medía 29 cm y la copa parecía pintada. */
+test('árboles de hoja ancha: los niveles lejanos llevan la rama entera, no la ramita estirada', async () => {
+  for (const [name, foliage] of [['birch', 'leaves_birch'], ['broadleaf', 'leaves_broad'], ['bush', 'leaves_bush'], ['acacia', 'leaves_acacia']] as const) {
+    const root = (await (await gltfIO()).read(join(ASSETS_DIR, `models/trees/${name}.glb`))).getRoot()
+    for (const node of root.listNodes().filter((node) => /^LOD[0-2]$/.test(node.getName()))) {
+      const uv = node.getMesh()?.listPrimitives().find((p) => p.getMaterial()?.getName() === foliage)?.getAttribute('TEXCOORD_0')
+      if (!uv) throw new Error(`${name} ${node.getName()} no tiene hojas`)
+      // Las ramas enteras ocupan la franja de arriba de la lámina (`TILES` en `trees.py`).
+      const rows = Array.from({ length: uv.getCount() }, (_, i) => uv.getElement(i, [0, 0])[1]!)
+      if (node.getName() === 'LOD0') expect(Math.min(...rows)).toBeGreaterThan(0.37)
+      else expect(Math.max(...rows)).toBeLessThan(0.38)
+    }
+  }
+})
+
 describe('modelos', () => {
   for (const [path, spec] of Object.entries(MODELS)) {
     test(path, () => {

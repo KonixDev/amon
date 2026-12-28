@@ -7,15 +7,15 @@ namespace amon.nature
 /// Follaje. Los tintes multiplican el color de la textura; cada conífera cae en algún punto entre oliva y verde frío.
 const LEAF_LOOK: str = r#"
 #define LEAF_LIGHTNESS 2.1
-#define LEAF_OLIVE vec3( 1.02, 1.12, 0.62 )
-#define LEAF_BLUE vec3( 0.78, 1.08, 0.80 )
+#define LEAF_OLIVE vec3( 0.98, 1.05, 0.72 )
+#define LEAF_BLUE vec3( 0.82, 1.02, 0.86 )
 // Una de cada ocho, más o menos, amarronada.
-#define LEAF_DRY vec3( 1.25, 1.0, 0.55 )
+#define LEAF_DRY vec3( 1.18, 0.98, 0.66 )
 // Hoja ancha: la textura es neutra y el color sale de acá, de pleno verano a fin de otoño (`Look.tone`).
-#define BROAD_GREEN vec3( 0.44, 0.70, 0.48 )
-#define BROAD_LIME vec3( 0.66, 0.78, 0.46 )
-#define BROAD_GOLD vec3( 1.16, 0.78, 0.40 )
-#define BROAD_RUST vec3( 0.98, 0.50, 0.33 )
+#define BROAD_GREEN vec3( 0.38, 0.67, 0.68 )
+#define BROAD_LIME vec3( 0.50, 0.73, 0.68 )
+#define BROAD_GOLD vec3( 0.98, 0.74, 0.62 )
+#define BROAD_RUST vec3( 0.84, 0.48, 0.52 )
 // Cuánto cambia de claro a oscuro entre árboles y entre ramas (LEAF_BRANCH e INNER, iguales a los de `trees.py`).
 #define LEAF_TREE vec2( 0.80, 1.18 )
 #define LEAF_BRANCH vec2( 0.78, 1.22 )
@@ -23,13 +23,17 @@ const LEAF_LOOK: str = r#"
 #define LEAF_INNER 0.64
 // Luz que pasa hacia el ojo: siempre y contra el sol.
 #define LEAF_THROUGH vec2( 0.03, 0.16 )
-#define LEAF_THROUGH_COLOR vec3( 1.15, 1.0, 0.42 )
+#define LEAF_THROUGH_COLOR vec3( 1.02, 1.04, 0.55 )
 #define LEAF_WET_DARK 0.18
 // Alfa: nitidez del mapa (negativo = más fino) y relleno de los bordes. Más alto = copa más tupida.
 #define LEAF_SHARP - 0.9
 #define LEAF_COVER 0.9
 // Cuánto tapan las agujas de lejos.
 #define LEAF_FAR 1.35
+// Lado de las láminas de rama, en píxeles: con él, el relleno de lejos (`leaf_fill`) depende de la distancia y no de la calidad.
+#define LEAF_SHEET 2048.0
+// Una tarjeta vista de canto estira sus hojas en rayas, como pinceladas: con qué coseno, al cuadrado, se apaga y con cuál está entera.
+#define LEAF_EDGE vec2( 0.01, 0.115 )
 // Corteza mojada: cuánto oscurece y qué rugosidad le queda.
 #define BARK_WET vec2( 0.38, 0.55 )
 #define BARK_MOSS vec2( 0.62, 1.05 )
@@ -164,6 +168,8 @@ const SNOW_LOOK: str = r#"
 #define SNOW_ROCK vec2( 0.42, 0.72 )
 #define SNOW_BARK vec2( 0.30, 0.66 )
 #define SNOW_LEAF_MAX 0.88
+// Cuánto manda cada aguja en dónde queda la nieve.
+#define SNOW_GRAIN 0.45
 // Las piedras del árido son claras y calientes; los minerales, la mitad.
 #define ARID_STONE vec3( 1.95, 1.56, 1.16 )
 "#
@@ -283,7 +289,8 @@ const TREE_VERTEX: str = r#"
 }
 "#
 
-/// Los mapas chicos de estas texturas cubren lo mismo que el grande con el corte en 0,5 (medido: 0,90 a 1,05 hasta 8 px).
+/// Los mapas chicos de la hoja ancha cubren lo mismo que el grande con el corte en 0,5; los de aguja y abedul pierden hasta la
+/// mitad a partir de 64 px, y eso lo repone `leaf_fill`.
 /// Lo que afina las copas es el borde suave de la cobertura, que empieza en el corte: se corre medio píxel hacia afuera.
 const LEAF_FRAGMENT: str = r#"
 vec4 leaf = texture2D( map, vMapUv, LEAF_SHARP + caveLook.w );
@@ -300,9 +307,17 @@ const LEAF_ALPHA: str = r#"
 if ( screenFx.x < 0.5 )
 #endif
 {
+vec2 leafStep = fwidth( vMapUv );
+if ( leafFill.y > 0.5 ) {
+	vec3 leafFace = cross( dFdx( vViewPosition ), dFdy( vViewPosition ) );
+	float along = dot( leafFace, vViewPosition );
+	diffuseColor.a *= smoothstep( LEAF_EDGE.x, LEAF_EDGE.y, along * along / max( dot( leafFace, leafFace ) * dot( vViewPosition, vViewPosition ), 1e-24 ) );
+}
+// Los mapas chicos promedian el alfa y lo fino se borra: se le devuelve lo que tapaba.
+if ( leafFill.x > 0.0 ) diffuseColor.a *= 1.0 + leafFill.x * clamp( log2( max( max( leafStep.x, leafStep.y ) * LEAF_SHEET, 1.0 ) ) - 3.0, 0.0, 4.0 );
 #ifdef ALPHA_TO_COVERAGE
 {
-	vec2 texels = fwidth( vMapUv ) * vec2( textureSize( map, 0 ) );
+	vec2 texels = leafStep * vec2( textureSize( map, 0 ) );
 	float many = smoothstep( 0.35, 1.5, max( texels.x, texels.y ) );
 	float edge = smoothstep( alphaTest - 0.1, alphaTest - 0.1 + max( fwidth( diffuseColor.a ), 0.001 ), diffuseColor.a );
 	float grain = fract( 52.9829189 * fract( dot( gl_FragCoord.xy, vec2( 0.06711056, 0.00583715 ) ) ) ) - 0.5;
@@ -354,6 +369,10 @@ float leafThick = 0.4;
 if ( vSnow > 0.0 ) {
 	// Arriba de cada rama, en manchones, y menos en el corazón de la copa.
 	float load = dot( normal, hemisphereUp ) + ( vBranch - 0.5 ) * 0.55 + ( vAo - 0.6 ) * 0.5;
+#ifdef USE_MAP
+	// Se asienta en las agujas de arriba y deja oscuros los huecos: el dibujo de la rama se sigue leyendo bajo la nieve.
+	load += SNOW_GRAIN * clamp( dot( leaf.rgb, vec3( 1.0 ) ) / max( dot( textureLod( map, vMapUv, 6.0 ).rgb, vec3( 1.0 ) ), 0.001 ) - 1.0, - 1.0, 1.0 );
+#endif
 	diffuseColor.rgb = mix( diffuseColor.rgb, SNOW_ALBEDO, smoothstep( SNOW_LEAF.x, SNOW_LEAF.y, load ) * SNOW_LEAF_MAX * vSnow );
 }
 "#
@@ -377,8 +396,17 @@ priv fn band_uniform(b: Band) -> amon.gfx.Uniform {
     amon.gfx.Uniform { name: "fadeBand", size: 4, values: [b.in0.to_f32(), b.in1.to_f32(), b.out0.to_f32(), b.out1.to_f32()] }
 }
 
+/// Cuánta cobertura recupera una copa por cada mapa más chico, a partir del cuarto, y si se apagan las tarjetas de canto. La hoja
+/// ancha no pierde cobertura. Hasta Media (`Settings.vegetation`) va la mitad y sin apagar cantos: medido en el bosque, +1,5 % por
+/// cuadro contra +5 % con todo.
+priv fn leaf_fill(kind: u64, quality: u8) -> [f32; 2] {
+    let keep: f32 = if kind <= amon.worldgen.PropKind.PINE_C.to_u64() { 0.14 } else if kind == BIRCH.to_u64() { 0.06 } else { 0.0 }
+    if quality < 2 { [keep * 0.5, 0.0] } else { [keep, 1.0] }
+}
+const NO_FILL: [f32; 2] = [0.0, 0.0]
+
 /// El material de una parte en un nivel. Sirve también para su sombra, con el recorte del archivo.
-priv fn prop_material(base: amon.gfx.Material, tree: bool, foliage: bool, band: Band, moss: f64) -> amon.gfx.Material {
+priv fn prop_material(base: amon.gfx.Material, tree: bool, foliage: bool, band: Band, moss: f64, fill: [f32; 2]) -> amon.gfx.Material {
     let m = base.clone()
     m.name = if foliage { "copa" } else if tree { "tronco" } else { "roca" }
     m.sky_fog = true
@@ -392,9 +420,10 @@ priv fn prop_material(base: amon.gfx.Material, tree: bool, foliage: bool, band: 
     m.pieces = [
         amon.gfx.replace_piece("pars_vertex", if tree { "$LEAF_LOOK$TREE_PARS_VERTEX$LEAF_TINT" } else { ROCK_PARS_VERTEX }),
         amon.gfx.after_piece("begin_vertex", if tree { TREE_VERTEX } else { ROCK_VERTEX }),
-        amon.gfx.replace_piece("pars_fragment", if tree { "$LEAF_LOOK$SNOW_LOOK$FADE_PARS\nvarying float vAo;\nvarying float vBranch;\nvarying vec3 vTint;\nvarying vec4 vBark;\nvarying float vSnow;\nuniform float mossAmount;" } else { "$ROCK_LOOK$SNOW_LOOK$FADE_PARS\nvarying float vForest;\nvarying vec4 vRock;\nvarying vec4 vLand;\nuniform float mossAmount;" }),
+        amon.gfx.replace_piece("pars_fragment", if tree { "$LEAF_LOOK$SNOW_LOOK$FADE_PARS\nvarying float vAo;\nvarying float vBranch;\nvarying vec3 vTint;\nvarying vec4 vBark;\nvarying float vSnow;\nuniform float mossAmount;\nuniform vec2 leafFill;\n#ifdef PREPASS_DEPTH\n\tvarying vec3 vViewPosition;\n#endif" } else { "$ROCK_LOOK$SNOW_LOOK$FADE_PARS\nvarying float vForest;\nvarying vec4 vRock;\nvarying vec4 vLand;\nuniform float mossAmount;" }),
     ]
     m.uniforms.push(amon.gfx.Uniform { name: "mossAmount", size: 1, values: [moss.to_f32()] })
+    if tree { m.uniforms.push(amon.gfx.Uniform { name: "leafFill", size: 2, values: [fill[0], fill[1]] }) }
     m.pieces.push(amon.gfx.replace_piece("project_vertex", PROP_PROJECT))
     m.pieces.push(amon.gfx.replace_piece("worldpos_vertex", PROP_WORLDPOS))
     if !tree { m.pieces.push(amon.gfx.after_piece("normal_fragment_maps", ROCK_FRAGMENT)) }

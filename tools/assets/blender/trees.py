@@ -16,7 +16,7 @@ TMP = os.path.join(OUT, f"_tmp{os.getpid()}.exr")
 
 
 # --- Textura de follaje ------------------------------------------------------------------------------------------
-# Lamina de 1024 = 2 x 2 unidades. Abajo, dos ramitas de cerca (1 x 1,25); arriba, dos ramas enteras acostadas
+# Lamina cuadrada de 2 x 2 unidades (`SHEET` pixeles de lado). Abajo, dos ramitas de cerca (1 x 1,25); arriba, dos ramas enteras acostadas
 # (1 x 0,75) para los niveles lejanos. Cada pieza se dibuja en metros propios y `Cards.m` la lleva a su lugar.
 
 SPRAY, BOUGH = 0, 2
@@ -181,14 +181,15 @@ NEUTRAL = np.array((0.200, 0.160, 0.050))
 # Hojas de cada lamina: columnas, filas (cortes desde arriba, en fracciones) y para donde apunta la punta.
 LEAF_SETS = {
     "LeafSet007": dict(cols=(0.0, 0.5, 1.0), rows=(0.0, 0.405, 0.68, 1.0), tip="right"),
-    "LeafSet024": dict(cols=(0.0, 0.335, 0.665, 1.0), rows=(0.0, 0.337, 0.670, 1.0), tip="up"),
+    # La tercera fila no: son hojas comidas por bichos, y a dos metros parecen un recorte mal hecho.
+    "LeafSet024": dict(cols=(0.0, 0.335, 0.665, 1.0), rows=(0.0, 0.337, 0.670), tip="up"),
 }
 BROADLEAF = {
-    # Abedul: pocas hojas sueltas que cuelgan de varillas finas.
-    "leaves_birch": dict(leaves="LeafSet007", size=(0.075, 0.118), count=185, forks=11, fan=1.0, wood=(0.060, 0.036, 0.030), vary=0.30, hue=0.30),
+    # Abedul: hojas chicas y sueltas que cuelgan de varillas finas.
+    "leaves_birch": dict(leaves="LeafSet007", size=(0.056, 0.092), count=300, forks=13, fan=1.0, wood=(0.060, 0.036, 0.030), vary=0.30, hue=0.22),
     # Copa redonda: ramita tupida, casi sin claros.
-    "leaves_broad": dict(leaves="LeafSet024", size=(0.066, 0.106), count=225, forks=11, fan=0.85, wood=(0.070, 0.055, 0.042), vary=0.34, hue=0.12),
-    "leaves_bush": dict(leaves="LeafSet024", size=(0.060, 0.095), count=190, forks=13, fan=0.95, wood=(0.080, 0.062, 0.048), vary=0.36, hue=0.14),
+    "leaves_broad": dict(leaves="LeafSet024", size=(0.056, 0.092), count=300, forks=13, fan=0.95, wood=(0.070, 0.055, 0.042), vary=0.34, hue=0.12),
+    "leaves_bush": dict(leaves="LeafSet024", size=(0.052, 0.084), count=240, forks=13, fan=0.95, wood=(0.080, 0.062, 0.048), vary=0.36, hue=0.14),
     # Zona seca: hojitas de a pares a los lados de un nervio, con mucho aire entre medio.
     "leaves_acacia": dict(draw="pinnate", leaves="LeafSet024", size=(0.034, 0.048), count=46, wood=(0.080, 0.060, 0.044), vary=0.30, hue=0.10),
     # Mata seca: casi todo ramita, con alguna hoja chica.
@@ -232,6 +233,8 @@ class LeafCards(Cards):
     def __init__(self, cells):
         super().__init__()
         self.cells, self.uv, self.kind = cells, [], []
+        # Hasta donde puede llegar una hoja: (x0, x1, y0, y1). Afuera hay otra pieza o el borde de la tarjeta.
+        self.box = (-9.0, 9.0, -9.0, 9.0)
 
     def strip(self, *args):
         super().strip(*args)
@@ -245,6 +248,9 @@ class LeafCards(Cards):
         s = Vector((d.y, -d.x, 0))
         length *= k
         half = length * wide * 0.5 * squeeze
+        x0, x1, y0, y1 = self.box
+        if any(not (x0 + half < p.x < x1 - half and y0 + half < p.y < y1 - half) for p in (a, a + d * length)):
+            return
         up = Vector((0, 0, 1))
         mid = lambda u, v: ((u[0] + v[0]) / 2, (u[1] + v[1]) / 2)
         for side, u0, u1 in ((-1, p0, p3), (1, p1, p2)):
@@ -369,6 +375,37 @@ def spray_twiggy(cards, rng, spec):
         cards.photo(rng, (p.x, p.y, 0.06 + 0.10 * i / spec["count"]), dd, size, normal, (k * (1 + h * 0.35), k * (1 - h * 0.55), k * (1 - h * 0.4)), rng.uniform(0.55, 0.85))
 
 
+def contact(depth, cover, mask):
+    """Sombra de lo que hay encima: la hoja tapada se oscurece junto al borde de la que la tapa. Sin esto, dos hojas del
+    mismo color se funden en una mancha. `depth` = altura en unidades de la lamina; las ramas de arriba van mas chicas."""
+    n = depth.shape[0]
+    high = np.where(cover > 0.05, depth, 0.0)
+
+    def under(scale):
+        total, weight = np.zeros((n, n), np.float32), 0.0
+        for reach, power in ((0.0045, 1.0), (0.011, 0.9), (0.024, 0.7)):
+            step = reach * scale * n / 2
+            for k in range(8):
+                a = math.tau * (k + 0.5 * (reach > 0.01)) / 8
+                move = (round(math.sin(a) * step), round(math.cos(a) * step))
+                above = np.roll(high, move, (0, 1)) - high
+                total += power * np.clip(above / (0.030 * scale), 0, 1)
+                weight += power
+        return total / weight
+    near, far = under(1.0), under(0.42)
+    # En Blender la fila 0 es la de abajo: las ramas enteras arrancan en 0,625.
+    cut = int(n * 0.625)
+    return np.where(mask, np.concatenate([near[:cut], far[cut:]]), 0.0)
+
+
+def even(rgb, mask, tone):
+    """Lleva cada franja (ramitas y ramas enteras) al mismo tono medio: si no, la copa se oscurece al cambiar de nivel."""
+    cut, out = int(rgb.shape[0] * 0.625), rgb.copy()
+    for part in (slice(None, cut), slice(cut, None)):
+        out[part] *= tone / rgb[part][mask[part]].mean()
+    return out
+
+
 def leaf_material(path, view):
     mat = bpy.data.materials.new(view)
     mat.use_nodes = True
@@ -406,18 +443,19 @@ def leaf_foliage(name, spec):
         cards.m = Matrix.Translation((cx, 0.012, 0))
         spray(cards, rng, spec)
     for x in (0.01, 1.01):
-        # Una rama: cuatro ramitas mas chicas sobre un eje.
+        # Una rama: cinco ramitas mas chicas sobre un eje, con menos hojas: se pisan, y tiene que tapar lo mismo que la ramita.
         bough = Matrix.Translation((x, 1.625, 0)) @ Matrix.Rotation(-math.pi / 2, 4, "Z")
-        cards.m = bough
+        cards.m, cards.box = bough, (x, x + 0.985, 1.255, 1.995)
         cards.strip((0, 0, 0), (0, 0.8, 0), 0.007, 0.003, spec["wood"], Vector((0, 0, 1)))
         for k, (y, turn, size) in enumerate(((0.06, 0.75, 0.40), (0.14, -0.72, 0.42), (0.34, 0.62, 0.42), (0.42, -0.60, 0.40), (0.46, 0.0, 0.44))):
             cards.m = bough @ Matrix.Translation((0, y, 0.2 * k)) @ Matrix.Rotation(turn, 4, "Z") @ Matrix.Scale(size, 4)
-            spray(cards, rng, spec)
+            spray(cards, rng, dict(spec, count=round(spec["count"] * 0.72)))
     mesh = bpy.data.meshes.new("cards")
     mesh.from_pydata(cards.v, [], cards.f)
     # La normal en rojo y verde; en el azul, el espesor: lo de abajo, mas tapado.
     deep = np.clip(0.75 - np.array([v.z for v in cards.v]) * 3.2, 0.25, 0.75)
-    for key, data in (("col", np.array(cards.c)), ("nrm", np.array([(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, 0) for n in cards.n]))):
+    tall = np.repeat(np.array([[v.z] for v in cards.v]), 3, axis=1)
+    for key, data in (("col", np.array(cards.c)), ("nrm", np.array([(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, 0) for n in cards.n])), ("alt", tall)):
         if key == "nrm":
             data[:, 2] = deep
         attr = mesh.color_attributes.new(key, "FLOAT_COLOR", "POINT")
@@ -427,19 +465,23 @@ def leaf_foliage(name, spec):
     mesh.uv_layers.new(name="UVMap").data.foreach_set("uv", np.array(cards.uv, np.float32)[loops].ravel())
     obj = bpy.data.objects.new("cards", mesh)
     bpy.context.scene.collection.objects.link(obj)
-    cam = flat_scene(1024, 1024, 2.0, 32)
+    cam = flat_scene(SHEET, SHEET, 2.0, 12)
     cam.location = (1.0, 1.0, 10)
     shots = []
-    for view in ("col", "nrm"):
+    for view in ("col", "nrm", "alt"):
         mesh.materials.clear()
         mesh.materials.append(emission(f"wood_{view}", view))
         mesh.materials.append(leaf_material(path, view))
         mesh.polygons.foreach_set("material_index", cards.kind)
         shots.append(render_pixels(TMP))
-    color, normal = shots
+    color, normal, high = shots
     os.remove(path)
     mask = color[..., 3] > 0.25
-    save_pixels(np.dstack([to_srgb(bleed(color[..., :3], mask, 24)), np.clip(color[..., 3] * 1.15, 0, 1)]), os.path.join(OUT, f"{name}.color.png"))
+    rgb, level = color[..., :3], color[..., :3][mask].mean()
+    # La sombra no cambia el tono medio: ese lo pone el shader.
+    rgb = rgb * (1 - 0.78 * contact(high[..., 0], color[..., 3], mask) ** 0.7)[..., None]
+    rgb = even(rgb, mask, level)
+    save_pixels(np.dstack([to_srgb(bleed(rgb, mask, 24)), np.clip(color[..., 3] * 1.15, 0, 1)]), os.path.join(OUT, f"{name}.color.png"))
     save_pixels(bleed(normal[..., :3], mask, 24), os.path.join(OUT, f"{name}.normal.png"), "Non-Color")
     print("TRIS", name, "cubre", round(float((color[..., 3] > 0.5).mean()), 3))
 
@@ -597,6 +639,10 @@ def scan_material(path_color, kind):
         L(geo.outputs["Normal"], mul.inputs[0])
         L(mul.outputs[0], add.inputs[0])
         L(add.outputs[0], em.inputs["Color"])
+    elif kind == "high":
+        geo, sep = N("ShaderNodeNewGeometry"), N("ShaderNodeSeparateXYZ")
+        L(geo.outputs["Position"], sep.inputs[0])
+        L(sep.outputs["Z"], em.inputs["Color"])
     else:
         # Cada aguja suma un poco y deja ver la de atras: al final, cuantas hay una encima de la otra.
         clear, both = N("ShaderNodeBsdfTransparent"), N("ShaderNodeAddShader")
@@ -687,7 +733,7 @@ def scan_foliage(name, spec):
     cam = flat_scene(SHEET, SHEET, 2.0, 14)
     cam.location = (1.0, 1.0, 10)
     shots = {}
-    for kind in ("color", "normal", "thick"):
+    for kind in ("color", "normal", "thick", "high"):
         for n in names:
             look = scan_material(maps[n], kind)
             for o in pieces:
@@ -707,7 +753,10 @@ def scan_foliage(name, spec):
     # Y aguja por aguja: la que mira al cielo, clara; la de costado, casi negra. Sin eso, de lejos la ramita es una hoja.
     face = np.clip(normal[..., 2] * 2 - 1, 0, 1)
     rgb = rgb * ((0.30 + 1.05 * face ** 1.5) * (1.15 - 0.55 * np.clip(deep * 1.3, 0, 1)))[..., None]
-    rgb = rgb * spec["tone"] / rgb.mean(axis=2)[mask].mean()
+    # La ramita de adelante se despega de la de atras.
+    high = shots["high"][..., 0]
+    rgb = rgb * (1 - 0.72 * contact(high - high[mask].min(), cover, mask) ** 0.7)[..., None]
+    rgb = even(rgb, mask, spec["tone"])
     nrm = normal[..., :3].copy()
     nrm[..., 2] = np.clip(deep, 0, 1)
     save_pixels(np.dstack([to_srgb(bleed(rgb, mask, 24)), np.clip(cover, 0, 1)]), os.path.join(OUT, f"{name}.color.png"))
@@ -1081,6 +1130,8 @@ def broad(spec, level):
                around, 0, v_scale=1, u_repeat=1, cap=False, color=lambda p, t, one=one: (one["wind"] * (0.2 + 0.8 * t), one["phase"], one["light"]))
     middle = Vector((0, 0, H * (spec["crown"] + spec["tip"]) * 0.47))
     step, grow = ((1, 1.0), (4, 1.72), (11, 2.75))[level]
+    # De lejos hay menos tarjetas y mas grandes: llevan la rama entera, no la ramita estirada, y la hoja queda de su tamano.
+    piece = BOUGH if level else SPRAY
     for k, one in enumerate(sprays):
         if k % step != step // 2 and step > 1:
             continue
@@ -1093,7 +1144,7 @@ def broad(spec, level):
         occl = lambda s, top=one["light"]: top * (0.80 + 0.20 * s)
         for turn, share, other in ((0, 1.0, one["tile"]), (1.25 if one["tile"] else -1.25, 0.86, 1 - one["tile"])):
             fold = level < 2 and not turn
-            card(b, way, size * share * 0.80, Matrix.Rotation(turn, 3, d) @ tilt, 2 if fold and level == 0 else 1, 3 if fold else 2, SPRAY + other,
+            card(b, way, size * share * 0.80, Matrix.Rotation(turn, 3, d) @ tilt, 2 if fold and level == 0 else 1, 3 if fold else 2, piece + other,
                  lambda s, w=one["wind"]: w * (0.6 + 0.4 * s), one["phase"], occl, center, 0.14)
     return b
 
@@ -1180,7 +1231,7 @@ def bush(spec, level):
                 continue
             grow, tilt_up = (1.0, 1.45, 2.0)[level], Vector((roll, -roll * 0.6, 0.8))
             shade_in = 0.38 + 0.5 * t
-            card(b, flat(stem(t), nd, size * grow, 0.10), size * grow * 0.82, tilt_up, 2 if level == 0 else 1, 2, SPRAY + tile,
+            card(b, flat(stem(t), nd, size * grow, 0.10), size * grow * 0.82, tilt_up, 2 if level == 0 else 1, 2, (BOUGH if level else SPRAY) + tile,
                  lambda s, t=t: 0.9 * (0.3 * t + 0.7 * s), phase, lambda s, o=shade_in: o + 0.22 * s, center)
             if level == 0:
                 card(b, flat(stem(t), nd, size * 0.9, 0.05), size * 0.7, tilt_up.cross(nd), 1, 2, SPRAY + 1 - tile,
@@ -1371,7 +1422,7 @@ def umbrella(spec, level):
         occl = lambda s, top=one["light"]: top * (0.82 + 0.18 * s)
         for turn, share, other in ((0, 1.0, one["tile"]), (1.1 if one["tile"] else -1.1, 0.80, 1 - one["tile"])):
             fold = level < 2 and not turn
-            card(b, way, size * share * 0.80, Matrix.Rotation(turn, 3, d) @ tilt, 2 if fold and level == 0 else 1, 3 if fold else 2, SPRAY + other,
+            card(b, way, size * share * 0.80, Matrix.Rotation(turn, 3, d) @ tilt, 2 if fold and level == 0 else 1, 3 if fold else 2, (BOUGH if level else SPRAY) + other,
                  lambda s, w=one["wind"]: w * (0.6 + 0.4 * s), one["phase"], occl, center, 0.12)
     return b
 
@@ -1523,7 +1574,7 @@ def shrub(spec, level):
 # --- Impostor ----------------------------------------------------------------------------------------------------
 
 # Luz que queda en el corazon de la copa, y tono de la rama mas oscura y la mas clara (`LEAF_INNER`, `LEAF_BRANCH`).
-INNER, BRANCH_TONE = 0.30, (0.78, 1.22)
+INNER, BRANCH_TONE = 0.64, (0.78, 1.22)
 
 
 def impostor_material(name, color_path, cutout, normal):
