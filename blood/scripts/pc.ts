@@ -10,6 +10,9 @@
  *                  nivel de detalle; `&cuadros=200`, más cuadros para promediar
  *   &vistas=noche  un patio con faroles y antorcha; `sitio`, un edificio
  *   &benchmark=1&tramos=noche&momentos=0.1,0.5    en lugar de `&volar=1`: esos momentos, de 0 a 1, de los tramos de la prueba de rendimiento, quietos
+ *                  `&volando=0.5`: en vez de quietos, van y vienen medio segundo por el tramo. Hace falta para lo que solo cuesta al moverse
+ *   &subir=no      las listas de copias no se suben mientras se mide (la imagen se rompe); `nuevo`, `entero`, `chorro` y `fijo` son otras formas
+ *                  de subirlas. En la cola, `subir:no`
  *   &reparto       los triángulos de cada material                  &pantalla=2560x1440   &vistas=camino,nieve   &rato=1200
  *   &parte=0.77    dibuja a esa parte del lado (en la cola: `parte:0.77`)
  *   &ajustes=6:2   cambia opciones ya adentro, por número (`Opt`)

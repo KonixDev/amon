@@ -277,6 +277,10 @@ export function createGl(
       refresh()
       if (count !== 0) gl.bufferSubData(target, offset >>> 0, f32, (data >>> 0) / 4, count >>> 0)
     },
+    gl_buffer_renew_f32(target: number, data: Pointer, count: number, usage: number): void {
+      refresh()
+      if (count !== 0) gl.bufferData(target, f32, usage, (data >>> 0) / 4, count >>> 0)
+    },
     gl_buffer_write_u16(target: number, offset: number, data: Pointer, count: number): void {
       refresh()
       if (count !== 0) gl.bufferSubData(target, offset >>> 0, u16, (data >>> 0) / 2, count >>> 0)

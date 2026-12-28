@@ -103,7 +103,7 @@ Ya están declarados en los dos shaders, **no hay que repetirlos**: `time`, `noi
 let mesh = r.geometry(box_geometry(1.0, 1.0, 1.0), TRIANGLES)
 let many = r.instanced(mesh, 256)                 // una matriz por copia
 matrix.push(mut data)                             // 16 f32 al final de la lista
-r.set_matrices(many, data)                        // agranda solo
+r.set_matrices(many, data)                        // memoria nueva cada vez; si no cambió nada, no llamarla
 r.push(Draw { mesh: many, material: m, cull: false, cast: CAST_ALL })
 r.push(Draw { mesh: near_list, material: m, visible: false, cast: 3 })   // solo sombra, cascadas 0 y 1
 
@@ -119,7 +119,9 @@ Lotes (piezas): `r.batch(false)` por material y `r.batch(true)` (solo posición)
 
 Carteles y puntos: `kind: .Sprite` sobre `quad_geometry()`; tamaño en la escala de `matrix`, giro en `extra[0]`, opacidad en `color[3]`, textura en `map`. `kind: .Points` con malla `POINTS` y tamaño en metros en `extra[0]`. Líneas: `kind: .Basic` con malla `LINES`.
 
-El arma en la mano: `Draw { front: true, receive: false, cull: false, order: 50 }`. Una segunda forma de la misma malla: `r.with_morph(mesh, position, normal)` y `Draw.morph`. La cuerda del arco: `r.write_f32(r.buffer_of(mesh, 0), 0, data)`.
+El arma en la mano: `Draw { front: true, receive: false, cull: false, order: 50 }`. Una segunda forma de la misma malla: `r.with_morph(mesh, position, normal)` y `Draw.morph`. La cuerda del arco: `r.renew_f32(r.buffer_of(mesh, 0), data)`.
+
+Lo que cambia seguido va con `renew_f32` (o `set_matrices`), nunca con `write_f32` encima: en Windows el navegador da por quieto al buffer que se usó tres veces sin cambios, y desde ahí cada escritura pasa por una copia que la placa espera. En el bosque eran 3 de los 10 ms. `write_f32` y `write_blob` son para lo que se carga una vez. `simulado.ts` avisa si uno se reescribe en cada cuadro.
 
 ## Sombras
 ```blood

@@ -64,6 +64,14 @@ priv struct PropList {
     count: u64 = 0
     /// Lugar para `len / 16` copias; crece solo.
     matrices: Vec<f32> = []
+    /// Las que ya tiene la placa.
+    sent: Vec<f32> = []
+}
+
+/// Una parte nueva todavía no tiene las copias: la lista se vuelve a subir.
+priv fn add_list_part(mut l: PropList, part: ListPart) {
+    l.parts.push(part)
+    l.sent.clear()
 }
 
 /// Imágenes planas de 2 × 2 sectores en un solo dibujo.
@@ -199,12 +207,12 @@ pub fn Vegetation.far(v: Vegetation) -> f64 { v.far_m }
 /// mismo material: la pasada de profundidad solo toma el viento y el recorte. `shade` = la malla de esa sombra.
 priv fn add_part(mut v: Vegetation, mut r: amon.gfx.Renderer, kind: u64, level: u64, shape: u32, shade_shape: u32, material: u32) needs { amon.web.Gl } {
     let mesh = r.instanced(shape, 256)
-    v.lists[kind * LISTS + level].parts.push(ListPart { mesh, material })
+    add_list_part(mut v.lists[kind * LISTS + level], ListPart { mesh, material })
     r.prepare(amon.gfx.Draw { mesh, material })
     if level == 0 || (level == 2 && !v.far_shadow) { return }
     for shade in (level - 1) * 2..level * 2 {
         let copy = r.instanced(shade_shape, 256)
-        v.lists[kind * LISTS + 3 + shade].parts.push(ListPart { mesh: copy, material })
+        add_list_part(mut v.lists[kind * LISTS + 3 + shade], ListPart { mesh: copy, material })
         r.prepare(amon.gfx.Draw { mesh: copy, material, visible: false, cast: amon.gfx.CAST_ALL })
     }
 }
@@ -1066,8 +1074,26 @@ priv fn apply_settings(mut v: Vegetation, mut r: amon.gfx.Renderer) {
     touch(mut v)
 }
 
-priv fn send_list(v: Vegetation, mut r: amon.gfx.Renderer, i: u64) needs { amon.web.Gl } {
+/// ¿Son las mismas copias, y en el mismo orden, que las últimas que se subieron?
+priv fn same_copies(l: PropList) -> bool {
+    let numbers = l.count * 16
+    if l.sent.len() != numbers { return false }
+    // Lo que cambia es casi siempre dónde está: con eso solo ya se descarta.
+    for i in 0..l.count { if l.sent[i * 16 + 12] != l.matrices[i * 16 + 12] || l.sent[i * 16 + 14] != l.matrices[i * 16 + 14] { return false } }
+    for o in 0..numbers { if l.sent[o] != l.matrices[o] { return false } }
+    true
+}
+
+priv fn keep_sent(mut l: PropList) {
+    l.sent.clear()
+    for o in 0..l.count * 16 { l.sent.push(l.matrices[o]) }
+}
+
+/// Sube una lista. De un cuadro al otro casi todas quedan iguales aunque la cámara se mueva, y esas ya están.
+priv fn send_list(mut v: Vegetation, mut r: amon.gfx.Renderer, i: u64) needs { amon.web.Gl } {
+    if same_copies(v.lists[i]) { return }
     let numbers = v.lists[i].count * 16
+    keep_sent(mut v.lists[i])
     for part in v.lists[i].parts {
         if numbers == 0 { r.set_copies(part.mesh, 0) } else { r.set_matrices(part.mesh, v.lists[i].matrices[0..numbers]) }
     }
@@ -1083,7 +1109,7 @@ pub fn Vegetation.frame(mut v: Vegetation, mut r: amon.gfx.Renderer) needs { amo
         v.last = whole
         v.dirty = false
         sort_out(mut v, r.frustum, eye.x, eye.z)
-        for i in 0..v.lists.len() { if i % LISTS < 3 { send_list(v, mut r, i) } }
+        for i in 0..v.lists.len() { if i % LISTS < 3 { send_list(mut v, mut r, i) } }
     }
     for shade in 0..std.num.min(r.cascade_count(), SHADES) {
         let .Some(look) = r.cascade_due(shade) else { continue }
@@ -1091,7 +1117,7 @@ pub fn Vegetation.frame(mut v: Vegetation, mut r: amon.gfx.Renderer) needs { amo
         v.last_shade[shade] = look.0
         v.shade_dirty[shade] = false
         sort_shade(mut v, shade, look.1, look.0, eye.x, eye.z)
-        for i in 0..v.lists.len() { if i % LISTS == 3 + shade { send_list(v, mut r, i) } }
+        for i in 0..v.lists.len() { if i % LISTS == 3 + shade { send_list(mut v, mut r, i) } }
     }
     for i in 0..v.lists.len() {
         if v.lists[i].count == 0 { continue }

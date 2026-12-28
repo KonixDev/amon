@@ -26,6 +26,8 @@
   let current = null
   let target = null
   let split = false
+  /** Midiendo: lo que se sube antes es la carga. */
+  let split0 = false
   let open = null
   let waiting = []
   let ledger = new Map()
@@ -162,7 +164,36 @@
     const sharp = (window.__cambios ?? []).find(([which]) => which === '@anisotropía')
     if (sharp) { const own = gl.texParameterf.bind(gl); gl.texParameterf = (t, name, v) => { own(t, name, t === gl.TEXTURE_2D_ARRAY && name === 0x84fe ? Math.min(v, sharp[2]) : v) } }
     // `uso=estatico`: todos los búferes como `STATIC_DRAW`. En Windows los `DYNAMIC_DRAW` se copian en cada dibujo.
-    if (query.get('uso') === 'estatico') { const own = gl.bufferData.bind(gl); gl.bufferData = (t, size) => { own(t, size, t === gl.UNIFORM_BUFFER ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW) } }
+    if (query.get('uso') === 'estatico') { const own = gl.bufferData.bind(gl); gl.bufferData = (t, what, _use, ...part) => { own(t, what, t === gl.UNIFORM_BUFFER ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW, ...part) } }
+    // Cómo se suben las listas de copias mientras se mide. `no`: quedan como estaban (la imagen se rompe; solo dice cuánto cuesta subirlas).
+    // `nuevo`: pide memoria nueva y escribe; `entero`, `chorro` y `fijo`: la pide con los datos, como DYNAMIC, STREAM y STATIC_DRAW.
+    const upload = query.get('subir')
+    if (upload) {
+      const [write, alloc, bind] = ['bufferSubData', 'bufferData', 'bindBuffer'].map((name) => gl[name].bind(gl))
+      const sizes = new WeakMap()
+      let bound = null
+      const uses = { entero: gl.DYNAMIC_DRAW, chorro: gl.STREAM_DRAW, fijo: gl.STATIC_DRAW }
+      gl.bindBuffer = (t, b) => { if (t === gl.ARRAY_BUFFER) bound = b; bind(t, b) }
+      const reserve = (t, bytes, use) => { if (t === gl.ARRAY_BUFFER && bound) sizes.set(bound, bytes); alloc(t, bytes, use) }
+      /** ¿Es una lista que se rehace mientras se mide? Entonces va como se pidió. Los clientes de antes de la ronda 3 la escriben encima; los de después, con memoria nueva. */
+      const redone = (t, data, from, count) => {
+        if (t !== gl.ARRAY_BUFFER || !split0) return false
+        if (upload === 'no') return true
+        const bytes = count * data.BYTES_PER_ELEMENT
+        if (uses[upload]) { if (bound) sizes.set(bound, bytes); alloc(t, data, uses[upload], from, count); return true }
+        if (upload !== 'nuevo') return false
+        reserve(t, Math.max(sizes.get(bound) ?? 0, bytes), gl.DYNAMIC_DRAW)
+        write(t, 0, data, from, count)
+        return true
+      }
+      gl.bufferData = (t, what, use, from = 0, count = what.length) => {
+        if (typeof what === 'number') { reserve(t, what, use); return }
+        if (redone(t, what, from, count)) return
+        if (t === gl.ARRAY_BUFFER && bound) sizes.set(bound, count * what.BYTES_PER_ELEMENT)
+        alloc(t, what, use, from, count)
+      }
+      gl.bufferSubData = (t, at, data, from = 0, count = data.length) => { if (at !== 0 || !redone(t, data, from, count)) write(t, at, data, from, count) }
+    }
     const make = gl.createProgram.bind(gl)
     gl.createProgram = () => { const p = make(); names.set(p, naming); asked.set(p, performance.now()); return p }
     // El estreno de cada programa termina en un `finish`, que en Chrome no espera; `getError`, sí: ahí se ve cuánto tarda en armarlo.
@@ -278,14 +309,20 @@
   const send = (name, body) => fetch(`${query.get('a') ?? ''}/__salida/${encodeURIComponent(name)}`, { method: 'POST', body, mode: query.has('a') ? 'no-cors' : 'same-origin' })
   const sleep = (ms) => new Promise((done) => { setTimeout(done, ms) })
   /** Dónde mira el ojo mientras se mide. Un momento de un tramo queda quieto. */
-  const face = (v, yaw) => { if (!moments) window.__amon.look(v.x, v.y, v.z, yaw, v.pitch) }
+  /** `volando=0.5`: en vez de quietos, cada momento va y viene esos segundos por su tramo, a la velocidad de la prueba. */
+  const sway = query.has('volando') ? Number(query.get('volando') || 0.5) : 0
+  const face = (v, yaw, spent = 0) => {
+    if (!moments) window.__amon.look(v.x, v.y, v.z, yaw, v.pitch)
+    else if (sway > 0) { const turn = (spent / 1000 / sway) % 2; window.__amon.show(v.leg, Math.min(v.at + sway * (turn < 1 ? turn : 2 - turn), v.lasts)) }
+  }
   const count = (n) => new Promise((done) => { let left = n; const f = () => { if (--left <= 0) { after.delete(f); done() } }; after.add(f) })
   const until = async (test, ms) => { const from = performance.now(); while (!test()) { if (performance.now() - from > ms) return false; await sleep(50) } return true }
   const pick = (list, part) => [...list].sort((a, b) => a - b)[Math.min(list.length - 1, Math.floor(list.length * part))] ?? 0
 
   const measure = async (v, ms) => {
+    split0 = true
     const from = performance.now()
-    const turn = () => { face(v, v.yaw + Math.sin((performance.now() - from) / 400) * 0.25) }
+    const turn = () => { face(v, v.yaw + Math.sin((performance.now() - from) / 400) * 0.25, performance.now() - from) }
     after.add(turn)
     await count(5)
     // El cuadro entero: tiempo de pared, procesador y placa.
@@ -311,6 +348,7 @@
       row.parts = Object.fromEntries([...ledger].map(([k, t]) => [k, t / m]).sort((a, b) => b[1] - a[1]))
     }
     after.delete(turn)
+    split0 = false
     return row
   }
   /**
@@ -331,7 +369,7 @@
     const rows = {}
     // Mirando de un lado al otro, igual que en la medición.
     const began = performance.now()
-    const turn = () => { face(v, v.yaw + Math.sin((performance.now() - began) / 400) * 0.25) }
+    const turn = () => { face(v, v.yaw + Math.sin((performance.now() - began) / 400) * 0.25, performance.now() - began) }
     after.add(turn)
     for (const name of query.get('techo').split(',')) {
       const [what, part] = name.split(':')
@@ -423,7 +461,7 @@
     for (const pair of (query.get('ajustes') ?? '').split(',').filter(Boolean)) window.__amon.setting(...pair.split(':').map(Number))
     // `parte=0.77`: cuánto del lado se dibuja; el suavizado temporal completa el resto.
     if (query.has('parte')) window.__amon.share(Number(query.get('parte')))
-    if (moments) for (const [leg, { name, lasts }] of window.__amon.bench().legs.entries()) for (const part of moments) views.push({ name: `${name} ${part}`, leg, at: lasts * part })
+    if (moments) for (const [leg, { name, lasts }] of window.__amon.bench().legs.entries()) for (const part of moments) views.push({ name: `${name} ${part}`, leg, at: lasts * part, lasts })
     const still = performance.now()
     let n = 0
     for (const v of views) {
@@ -460,7 +498,7 @@
     const plain = () => query.toString().replaceAll('%2C', ',').replaceAll('%3A', ':')
     const [next, ...later] = (query.get('cola') ?? '').split(',').filter(Boolean)
     if (next) {
-      // `parte:0.77` en la cola cambia la resolución en lugar de un shader.
+      // `parte:0.77` en la cola cambia la resolución en lugar de un shader; `subir:no`, esa opción, y queda puesta para las que siguen.
       const [what, part] = next.split(':')
       // `version:ahora`: lo mismo en otra de las versiones servidas; el resultado lleva su nombre, y con `version:ahora:2`, `ahora-2`.
       if (what === 'version') {
@@ -470,7 +508,7 @@
         location.href = `/${part}/?${plain()}`
         return
       }
-      for (const [key, value] of [['medir', part ? `${plan.replace(/-\d+$/, '')}-${Math.round(Number(part) * 100)}` : next], part ? [what, part] : ['cambio', next], ['cola', later.join()]]) query.set(key, value)
+      for (const [key, value] of [['medir', part === undefined ? next : what === 'parte' ? `${plan.replace(/-\d+$/, '')}-${Math.round(Number(part) * 100)}` : `${what}-${part}`], part ? [what, part] : ['cambio', next], ['cola', later.join()]]) query.set(key, value)
       location.search = plain()
       return
     }

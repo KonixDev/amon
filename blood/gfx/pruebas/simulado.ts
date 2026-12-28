@@ -23,7 +23,7 @@ const dom = readFileSync(join(root, 'node_modules/typescript-js/lib/lib.dom.d.ts
 const C: Record<string, number> = {}
 for (const [, name, value] of dom.matchAll(/readonly (\w+): (0x[0-9A-Fa-f]+|\d+);/g)) C[name!] = Number(value)
 
-interface Buf { bytes: number; element: boolean | null }
+interface Buf { bytes: number; element: boolean | null; again: number }
 interface Tex { target: number; width: number; height: number; layers: number; levels: number; format: number; depth: boolean; mips: boolean }
 interface Store { width: number; height: number; format: number; samples: number }
 interface Attr { size: number; type: number; stride: number; offset: number; divisor: number; buffer: Buf }
@@ -33,6 +33,8 @@ interface Prog { shaders: Shader[]; asked: number; samplers: Map<string, number>
 const sizeOf = (type: number): number => (type === C['BYTE'] || type === C['UNSIGNED_BYTE'] ? 1 : type === C['SHORT'] || type === C['UNSIGNED_SHORT'] || type === C['HALF_FLOAT'] ? 2 : 4)
 
 let drawCalls = 0
+/** Cuadros con todo cargado. */
+let ready = 0
 let polygons = 0
 const sources: { name: string; vertex: string; fragment: string }[] = []
 
@@ -161,7 +163,7 @@ function fakeGl(canvas: { width: number; height: number }): WebGL2RenderingConte
     getUniformBlockIndex: (p: Prog, name: string) => (p.shaders.some((s) => s.source.includes(`uniform ${name}`)) ? 0 : C['INVALID_INDEX']),
     uniformBlockBinding: (p: Prog, _index: number, binding: number) => { p.blocks.set('Frame', binding) },
     useProgram: (p: Prog | null) => { program = p },
-    createBuffer: (): Buf => ({ bytes: 0, element: null }), deleteBuffer: () => {},
+    createBuffer: (): Buf => ({ bytes: 0, element: null, again: 0 }), deleteBuffer: () => {},
     bindBuffer: (target: number, b: Buf | null) => {
       if (target === C['ELEMENT_ARRAY_BUFFER']) (vao ?? main).element = b
       else if (target === C['UNIFORM_BUFFER']) uniformBuffer = b
@@ -171,12 +173,20 @@ function fakeGl(canvas: { width: number; height: number }): WebGL2RenderingConte
       if (b) b.element = element
     },
     bindBufferRange: (_t: number, _i: number, buffer: Buf, offset: number, size: number) => { range = { buffer, offset, size }; uniformBuffer = buffer },
-    bufferData: (target: number, bytes: number) => { bound(target)!.bytes = bytes },
+    bufferData: (target: number, what: number | (ArrayBufferView & { BYTES_PER_ELEMENT: number }), _usage: number, from = 0, count = 0) => {
+      const b = bound(target)!
+      b.again = 0
+      if (typeof what === 'number') { b.bytes = what; return }
+      checkData(what as never, from, count, 'bufferData')
+      b.bytes = count * what.BYTES_PER_ELEMENT
+    },
     bufferSubData: (target: number, offset: number, data: ArrayBufferView & { BYTES_PER_ELEMENT: number; byteLength: number }, from = 0, count?: number) => {
       const b = bound(target)
       if (!b) { problem('bufferSubData sin buffer'); return }
       if (count !== undefined) checkData(data as never, from, count, 'bufferSubData')
       const bytes = count === undefined ? data.byteLength : count * data.BYTES_PER_ELEMENT
+      // Escribir encima en cada cuadro es lentísimo en Windows: para eso está `renew_f32`. Mientras carga, no cuenta.
+      if (ready > 60 && target === C['ARRAY_BUFFER'] && offset === 0 && (b.again += 1) > 8) problem('un buffer de vértices se reescribe una y otra vez desde el principio sin pedir memoria nueva (`renew_f32`)')
       if (offset + bytes > b.bytes) problem(`buffer de ${b.bytes} bytes: se escriben ${offset + bytes}`)
     },
     createVertexArray: (): Vao => ({ attributes: new Map(), element: null }), deleteVertexArray: () => {},
@@ -367,7 +377,6 @@ e = new WebAssembly.Instance(module, { env: imports as WebAssembly.ModuleImports
 e.__wasm_call_ctors()
 handle = e.demo_init(1280, 720, 1, Number(process.env['CALIDAD'] ?? 1))
 
-let ready = 0
 let worst = 0
 let grew = 0
 let total = 0
