@@ -68,6 +68,10 @@ pub fn sights_of(item: u8) -> Option<Sights> {
 /// Pose que deja la línea alza–guion sobre el eje de la cámara, con la empuñadura a `distance` del ojo.
 priv fn sight_line(item: u8, distance: f64, h: Hold) -> Hold {
     let .Some(s) = sights_of(item) else { return h }
+    line_up(s, distance, h)
+}
+/// Lo mismo, con las miras a mano.
+pub fn line_up(s: Sights, distance: f64, h: Hold) -> Hold {
     let across = s.front.x - s.rear.x
     let ry = across.atan2(s.rear.z - s.front.z)
     let rise = s.rear.y - s.front.y
@@ -270,9 +274,49 @@ pub struct View {
     haul: Kick = Kick {}
     was_speed: f64 = 0.0
     was_grounded: bool = true
+    /// Las armas que ya tienen su modelo con esqueleto (`first_person.blood`).
+    arms: Vec<KnownArm> = []
     /// Agarrado de un borde: lo que lleva en la mano baja mientras dura.
     pub climbing: bool = false
     hang: f64 = 0.0
+}
+
+/// Llegó el modelo con esqueleto de un arma. Si es la que está en la mano, se saca de nuevo.
+pub fn View.know_arm(mut v: View, arm: KnownArm) {
+    if v.arm_of(arm.item).is_some() { return }
+    v.arms.push(arm)
+    if v.item != arm.item { return }
+    v.hold = arm.hold
+    v.draw = 0.0
+}
+/// Todo de nuevo, con las armas que ya llegaron: para la escena de prueba.
+pub fn View.fresh(v: View) -> View { View { arms: v.arms.clone() } }
+/// Le cambiaron los números a un arma.
+pub fn View.relearn(mut v: View, arm: KnownArm) {
+    v.arms.retain { a => a.item != arm.item }
+    v.arms.push(arm)
+    v.hold = v.hold_for(v.item)
+}
+pub fn View.arm_of(v: View, item: u8) -> Option<ArmSpec> {
+    for a in v.arms { if a.item == item { return .Some(a.spec) } }
+    .None
+}
+fn View.hold_for(v: View, item: u8) -> Hold {
+    for a in v.arms { if a.item == item { return a.hold } }
+    hold_of(item)
+}
+/// Cuánto tarda en salir y en guardarse. La que trae sus clips no baja ni sube además por su cuenta.
+fn View.carry(v: View, item: u8) -> Carry {
+    let c = carry_of(item)
+    if v.arm_of(item) is .Some(a) { Carry { up: a.up, down: a.down, ..c } } else { c }
+}
+/// Con las manos todavía sacándola, o ya guardándola, no hay mira que poner en el ojo. Las del camino viejo, siempre.
+pub fn View.can_aim(v: View) -> bool { v.arm_of(v.item).is_none() || (v.draw > 0.6 && v.next.is_none()) }
+/// Por qué parte del clip va la recarga.
+pub fn View.reload_part(v: View) -> f64 {
+    let done = 1.0 - v.reload_left / v.reload_total
+    let .Some(a) = v.arm_of(v.item) else { return done }
+    paced(if v.dry { a.pace_empty } else { a.pace }, done)
 }
 
 /// Un número que no es de ningún objeto: hace que `set_held` lo saque de nuevo, aunque sea igual al de antes.
@@ -288,7 +332,7 @@ pub fn View.set_held(mut v: View, item: u8, visible: bool) {
     // El gesto sigue: la mano libre no lleva el objeto. Con el arco la libre es la otra.
     if hold_of(item).left != v.hold.left { v.touch = Touch { pulls: v.touch.pulls } }
     v.item = item
-    v.hold = hold_of(item)
+    v.hold = v.hold_for(item)
     v.draw = 0.0
     v.looking = -1.0
     v.using = Using {}
@@ -495,7 +539,7 @@ pub fn View.step(mut v: View, dt: f64, mut dice: Dice) {
     v.flash_left = (v.flash_left - dt).max(0.0)
     let hold = v.hold
     if v.next is .Some((slot, item)) {
-        v.stow += dt / carry_of(v.item).down
+        v.stow += dt / v.carry(v.item).down
         if v.stow >= 1.0 {
             v.next = .None
             v.stow = 0.0
@@ -503,7 +547,11 @@ pub fn View.step(mut v: View, dt: f64, mut dice: Dice) {
             v.set_held(item, v.visible)
             return v.step(0.0, mut dice)
         }
-    } else { v.draw = (v.draw + dt / carry_of(v.item).up).min(1.0) }
+    } else {
+        let before = v.draw
+        v.draw = (v.draw + dt / v.carry(v.item).up).min(1.0)
+        if v.shown() { if v.arm_of(v.item) is .Some(a) { for (when, cue) in a.cues_draw { if cue != Cue.NONE && when > before && when <= v.draw { v.sound(cue) } } } }
+    }
     v.using.step(dt)
     v.burn = burn_step(v.burn, v.lit && v.item == amon.protocol.ItemId.TORCH, dt)
     // Al apuntar con mira, el antebrazo cae hacia abajo y afuera.
@@ -512,7 +560,8 @@ pub fn View.step(mut v: View, dt: f64, mut dice: Dice) {
     let striking = v.swing.busy() || v.tried.is_some() || v.using.busy()
     v.kick = ease(v.kick, 0.0, dt, 0.07)
     v.since += dt
-    v.sight = aim_toward(v.sight, v.aiming && !striking && !v.working(), v.item, dt)
+    let arm = v.arm_of(v.item)
+    v.sight = aim_toward(v.sight, v.aiming && !striking && !v.working() && v.can_aim(), v.item, dt)
     v.aim = aim_curve(v.sight)
     let parts = (dt / 0.008).ceil().max(1.0)
     let h = dt / parts
@@ -587,10 +636,16 @@ pub fn View.step(mut v: View, dt: f64, mut dice: Dice) {
     let done = 1.0 - v.reload_left / v.reload_total
     // Lo que no es un arma por piezas solo baja y se ladea.
     let tilt = if v.reload_left > 0.0 && !is_jointed(v.item) { ((done * 1.15).min(1.0) * std.f64.PI).sin() } else { 0.0 }
-    let carry = carry_of(v.item)
+    let carry = v.carry(v.item)
     let (rising, past) = rise_of(v.draw, carry)
     // Guardar es más corto y va acelerando.
     let hidden = rising.max(v.stow * v.stow * (3.0 - 2.0 * v.stow))
+    // La que trae sus clips se saca y se guarda con ellos.
+    if arm is .Some(a) {
+        hidden = 0.0
+        past = 0.0
+        stride = Stride { x: stride.x + a.run.x, y: stride.y + a.run.y, z: stride.z + a.run.z, rx: stride.rx + a.run.rx, ry: stride.ry + a.run.ry, rz: stride.rz + a.run.rz }
+    }
     let outward = if hold.left { -1.0 } else { 1.0 }
     let settle = past * 0.014 * still
     let haul = v.haul.value * loose * still
@@ -630,6 +685,15 @@ priv fn View.play(mut v: View, was_working: bool, old_done: f64, was_cycling: bo
     v.main_reach = 0.0
     v.slack = 0.0
     if !is_jointed(v.item) { return Offset {} }
+    if v.arm_of(v.item) is .Some(a) {
+        // Las piezas y las manos las mueve el clip: acá solo suena.
+        if !was_working { return Offset {} }
+        let rows = if v.dry { a.pace_empty } else { a.pace }
+        let before = paced(rows, old_done)
+        let now = v.reload_part()
+        for (when, cue) in if v.dry { a.cues_empty } else { a.cues } { if cue != Cue.NONE && when > before && when <= now { v.sound(cue) } }
+        return Offset {}
+    }
     let feel = feel_of(v.item)
     let crossbow = v.item == amon.protocol.ItemId.CROSSBOW
     let pistol = v.item == amon.protocol.ItemId.PISTOL_9MM
@@ -1003,10 +1067,15 @@ pub fn Hands.draw(mut h: Hands, mut r: amon.gfx.Renderer, v: View, look: EffectL
         }
     }
     if v.burn > 0.0 { draw_flame(mut r, look, root, base, zoom, v.burn) }
+    draw_flash(mut r, v, look, root, v.pivot, zoom)
+}
+
+/// El fogonazo, en la boca del arma. `gun` = de la empuñadura al ojo.
+fn draw_flash(mut r: amon.gfx.Renderer, v: View, look: EffectLook, root: amon.gfx.Mat4, gun: amon.gfx.Mat4, zoom: f64) needs { amon.web.Gl } {
     if v.flash_left <= 0.0 { return }
     let tint = amon.gfx.color(0xffc873)
     // El destello es un cartel sin esa marca: se lo agranda acá.
-    let spot = root.mul(lens_matrix(r.camera.fov)).mul(v.pivot).point(amon.gfx.vec3(0.0, hold.bore, -hold.muzzle - 0.06))
+    let spot = root.mul(lens_matrix(r.camera.fov)).mul(gun).point(amon.gfx.vec3(0.0, v.hold.bore, -v.hold.muzzle - 0.06))
     let flash = near_draw(look.quad, look.glow, amon.gfx.Mat4.compose(spot, amon.gfx.Quat {}, ONE.scale(v.flash_size * zoom)), 0.0, zoom)
     flash.color = [tint.x.to_f32(), tint.y.to_f32(), tint.z.to_f32(), 1.0]
     flash.extra = [v.flash_turn.to_f32(), 0.0, 0.0, 0.0]

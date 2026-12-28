@@ -57,6 +57,8 @@ pub fn crowd(h: u64, frames: u32, busy: u32) { amon.entities.demo.crowd(h, frame
 pub fn reel(h: u64, act: u32, arg: u32, item: u32, from: f64, to: f64, flags: u32, turn: f64, side: f64, person: u32, dressed: u32, pitch: f64) {
     amon.entities.demo.reel(h, amon.entities.demo.Reel { act, arg: arg.to_u8(), item: item.to_u8(), from, to, flags: flags.to_u8(), turn, side, person: person.to_u8(), dressed: dressed != 0, pitch })
 }
+@export("demo_arm")
+pub fn arm(h: u64, item: u32, what: u32, x: f64, y: f64, z: f64, rx: f64, ry: f64, rz: f64, eye: f64) { amon.entities.demo.arm(h, item, what, [x, y, z], [rx, ry, rz], eye) }
 @export("demo_freeze")
 pub fn freeze(h: u64, item: u32, ms: f64, end: u32) { amon.entities.demo.freeze(h, item, ms, end) }
 `

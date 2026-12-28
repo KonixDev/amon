@@ -1,0 +1,412 @@
+/// Primera persona con esqueleto: brazos animados por un artista que agarran un arma de verdad. Los clips ponen los dedos, el arma y
+/// sus piezas; encima va, entero, lo que ya calculaba `View`: balanceo, inercia, retroceso con resortes, apuntado y su propio lente.
+///
+/// Cada arma tiene su archivo, `fp_<arma>.blood`, con sus números (`ArmSpec`) y nada más. La que devuelve `None` sigue con el camino
+/// viejo (`gunplay.blood` y `hands.blood`). El modelo es `models/firstperson/<arma>.glb`: un solo esqueleto, con los huesos de
+/// `arms.glb` primero y los del arma después, en metros, con el frente en −Z y el ojo en el origen. Las miras y la boca salen de sus
+/// marcadores (`sight_rear`, `sight_front`, `muzzle`): acá no se anotan.
+namespace amon.entities
+
+/// Los brazos, que son los mismos para todas.
+pub const ARMS_PATH: str = "models/firstperson/arms.glb"
+
+/// Los clips, por nombre. Todos salen de la pose de `idle` y vuelven a ella, menos sacar, que solo llega, y guardar, que solo sale.
+const FP_CLIPS: [str; 6] = ["idle", "draw", "stow", "fire", "reload", "reload_empty"]
+pub const FP_IDLE: u64 = 0
+pub const FP_DRAW: u64 = 1
+pub const FP_STOW: u64 = 2
+pub const FP_FIRE: u64 = 3
+pub const FP_RELOAD: u64 = 4
+pub const FP_EMPTY: u64 = 5
+/// Segundos que tarda en fundirse lo que había con cada clip. El tiro va aparte: tiene que sentirse en el mismo cuadro.
+const FP_BLEND: [f64; 6] = [0.16, 0.10, 0.16, 0.025, 0.12, 0.12]
+/// Lo que se corta con las manos lejos del arma tarda esto en volver, tire o no.
+const FP_FAR: f64 = 0.18
+
+/// Qué parte del giro de la mano libre se lleva el antebrazo. Crece hasta todo en la media vuelta: ahí +180° y −180° son lo mismo.
+const FOREARM: f64 = 0.85
+
+/// Lo propio de un arma. Las partes van de 0 a 1.
+@derive(Copy)
+pub struct ArmSpec {
+    /// Dónde va la empuñadura en la cadera, desde el ojo, y su giro.
+    pub hip: Offset
+    /// Del alza al ojo, apuntando.
+    pub eye: f64 = 0.32
+    /// Cuánto por arriba de `sight_rear` pasa la línea de tiro: lo hondo de la muesca, para que el guion se vea parado en ella.
+    pub notch: f64 = 0.0
+    /// Segundos en sacarla y en guardarla.
+    pub up: f64 = 0.8
+    pub down: f64 = 0.25
+    /// Qué parte del clip se ve en cada parte de la recarga, `(recarga, clip)`: la recarga dura lo que dice el servidor, y así lo
+    /// que sobra se va en buscar el cargador, fuera de la vista, y no en mover las manos en cámara lenta. Con una bala y vacía.
+    pub pace: [(f64, f64); 8] = EVEN
+    pub pace_empty: [(f64, f64); 8] = EVEN
+    /// Qué suena, en partes del clip.
+    pub cues: [(f64, u8); 5] = [NO_CUE; 5]
+    pub cues_empty: [(f64, u8); 5] = [NO_CUE; 5]
+    pub cues_draw: [(f64, u8); 5] = [NO_CUE; 5]
+    /// Corriendo, cuánto se aparta además de lo de siempre.
+    pub run: Offset = Offset {}
+    /// Por dónde saltan las vainas, desde la empuñadura.
+    pub port: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.03, y: 0.07, z: -0.04 }
+    /// En qué parte de `reload` la izquierda va abierta: así va cuando suelta el arma para tocar algo.
+    pub open: f64 = 0.15
+}
+/// Parejo.
+pub const EVEN: [(f64, f64); 8] = [(0.0, 0.0), (1.0, 1.0), (2.0, 1.0), (2.0, 1.0), (2.0, 1.0), (2.0, 1.0), (2.0, 1.0), (2.0, 1.0)]
+
+/// El archivo y los números de un arma; `None` = todavía va por el camino viejo.
+pub fn arm_spec(item: u8) -> Option<(str, ArmSpec)> {
+    match item {
+        amon.protocol.ItemId.ASSAULT_RIFLE => fp_assault_rifle()
+        amon.protocol.ItemId.PISTOL_9MM => fp_pistol()
+        amon.protocol.ItemId.BOLT_RIFLE => fp_bolt_rifle()
+        amon.protocol.ItemId.PIPE_PISTOL => fp_pipe_pistol()
+        amon.protocol.ItemId.SHOTGUN => fp_shotgun()
+        amon.protocol.ItemId.SMG => fp_smg()
+        amon.protocol.ItemId.CROSSBOW => fp_crossbow()
+        _ => .None
+    }
+}
+
+/// La parte del clip que toca cuando la recarga va por `t`.
+pub fn paced(rows: [(f64, f64); 8], t: f64) -> f64 {
+    if t <= rows[0].0 { return rows[0].1 }
+    for i in 1u64..8 {
+        let (when, to) = rows[i]
+        if when > 1.0 { return rows[i - 1].1 }
+        if t < when {
+            let (last, from) = rows[i - 1]
+            return from + (to - from) * (t - last) / (when - last)
+        }
+    }
+    rows[7].1
+}
+
+/// Un arma con sus brazos, lista para moverse. Sin GPU: las pruebas usan esto mismo.
+pub struct ArmRig {
+    pub item: u8 = 0
+    pub spec: ArmSpec
+    pub model: amon.gfx.Model
+    pub figure: amon.gfx.Figure
+    /// Lugar en `Model.clips`, en el orden de `FP_CLIPS`.
+    pub clips: [u64; 6] = [0; 6]
+    /// El hueso del arma, y de él a la empuñadura: frente en −Z y miras derechas para arriba.
+    gun: u64 = 0
+    frame: amon.gfx.Mat4 = STAY
+    /// La empuñadura en `idle`, en los ejes del archivo.
+    pub still: amon.gfx.Mat4 = STAY
+    /// Lo que usa `View` para ponerla en la cadera y en la mira.
+    pub hold: Hold
+    pub sights: Sights
+    tip: amon.gfx.Vec3
+    /// Hombro, codo y muñeca izquierdos, y los dedos con su pose abierta.
+    pub left: [u64; 3] = [0; 3]
+    fingers: Vec<(u64, amon.gfx.Quat)> = []
+    /// Qué clip va, y por qué segundo.
+    pub now: u64 = 0
+    pub time: f64 = 0.0
+    clock: f64 = 0.0
+    since: f64 = 9.0
+    /// Lo que se veía al cambiar de clip, y cuánto queda de eso. `posed` = lo del último cuadro, sin el gesto de la mano libre: ése
+    /// se va por su cuenta, y contado dos veces la mano saldría disparada.
+    from: Vec<amon.gfx.Transform> = []
+    posed: Vec<amon.gfx.Transform> = []
+    /// Cuánto se la clava en la línea de tiro: sacándola y guardándola, nada, o quedaría colgada frente al ojo.
+    firm: f64 = 0.0
+    fade: f64 = 0.0
+    fade_over: f64 = 0.1
+    /// Del archivo al ojo, y de la empuñadura al ojo con lo que el clip mueve el arma.
+    pub place: amon.gfx.Mat4 = STAY
+    pub gun_at: amon.gfx.Mat4 = STAY
+}
+
+/// `None` si al archivo le falta algo: el arma sigue con el camino viejo.
+pub fn ArmRig.make(item: u8, spec: ArmSpec, move model: amon.gfx.Model) -> Option<ArmRig> {
+    if model.skins.len() == 0 { return .None }
+    let clips: [u64; 6] = [0; 6]
+    for k in 0..6 {
+        let .Some(at) = model.clip(FP_CLIPS[k]) else { return .None }
+        clips[k] = at
+    }
+    let .Some(gun) = model.node("gun") else { return .None }
+    let .Some(rear) = model.node("sight_rear") else { return .None }
+    let .Some(front) = model.node("sight_front") else { return .None }
+    let .Some(muzzle) = model.node("muzzle") else { return .None }
+    let left: [u64; 3] = [0; 3]
+    for (k, name) in [(0u64, "L_arm"), (1, "L_elbow"), (2, "L_wrist")] {
+        let .Some(at) = bone_named(model, name) else { return .None }
+        left[k] = at
+    }
+    let figure = amon.gfx.Figure.new(model)
+    let _ = figure.add(amon.gfx.Action { clip: clips[FP_RELOAD], playing: true, speed: 0.0, time: model.clips[clips[FP_RELOAD]].duration * spec.open })
+    figure.update(model, 0.0)
+    let fingers: Vec<(u64, amon.gfx.Quat)> = []
+    for i in 0..model.nodes.len() { if i != left[2] && model.under(i, left[2]) { fingers.push((i, figure.local[i].rotation)) } }
+    figure.actions[0].clip = clips[FP_IDLE]
+    figure.actions[0].time = 0.0
+    figure.update(model, 0.0)
+    figure.solve(model)
+
+    // Los ejes de la empuñadura salen de las miras: adelante, del alza al guion; arriba, de la boca a la línea de tiro.
+    let root = figure.world[gun]
+    let a = figure.world[rear].position()
+    let b = figure.world[front].position()
+    let mouth = figure.world[muzzle].position()
+    let ahead = b.sub(a).normalize()
+    let above = a.sub(mouth)
+    above = above.add_scaled(ahead, -above.dot(ahead))
+    if !(a.distance(b) > 0.02) || !(above.length() > 0.004) { return .None }
+    let up = above.normalize()
+    let side = ahead.cross(up)
+    let at = root.position()
+    let still = amon.gfx.Mat4 { m: [side.x, side.y, side.z, 0.0, up.x, up.y, up.z, 0.0, -ahead.x, -ahead.y, -ahead.z, 0.0, at.x, at.y, at.z, 1.0] }
+    let back = still.inverse()
+    let sights = Sights { rear: back.point(a), front: back.point(b) }
+    let tip = back.point(mouth)
+    let hold = held_by(spec, sights, tip)
+    .Some(ArmRig { item, spec, model, figure, clips, gun, frame: root.inverse().mul(still), still, hold, sights, tip, left, fingers })
+}
+/// En la cadera, donde dice la planilla; apuntando, con el alza a `eye` del ojo.
+priv fn held_by(spec: ArmSpec, sights: Sights, tip: amon.gfx.Vec3) -> Hold {
+    let line = Sights { rear: sights.rear.add(amon.gfx.vec3(0.0, spec.notch, 0.0)), front: sights.front }
+    line_up(line, spec.eye + sights.rear.z, Hold { drop: 0.5, muzzle: -tip.z, bore: tip.y, ..gun_hold(spec.hip) })
+}
+priv fn gun_hold(o: Offset) -> Hold { Hold { x: o.x, y: o.y, z: o.z, rx: o.rx, ry: o.ry, rz: o.rz, aim_x: 0.0, aim_y: 0.0, aim_z: 0.0 } }
+/// El conversor les deja a los huesos el nombre del autor, con un número atrás.
+priv fn bone_named(m: amon.gfx.Model, name: str) -> Option<u64> {
+    if m.node(name) is .Some(at) { return .Some(at) }
+    for i in 0..m.nodes.len() { if m.nodes[i].name.starts_with("${name}_0") { return .Some(i) } }
+    .None
+}
+/// Las que ya tiene un arma, para que `View` las use.
+pub fn ArmRig.known(g: ArmRig) -> KnownArm { KnownArm { item: g.item, spec: g.spec, hold: g.hold } }
+@derive(Copy)
+pub struct KnownArm { pub item: u8, pub spec: ArmSpec, pub hold: Hold }
+
+pub fn ArmRig.length(g: ArmRig, clip: u64) -> f64 { g.model.clips[g.clips[clip]].duration }
+
+/// Qué clip toca y por qué segundo va: sale de cómo está `View`, así nunca se desfasa del juego.
+fn ArmRig.wanted(g: ArmRig, v: View) -> (u64, f64) {
+    if v.stow > 0.0 { return (FP_STOW, v.stow * g.length(FP_STOW)) }
+    if v.working() {
+        let clip = if v.dry { FP_EMPTY } else { FP_RELOAD }
+        return (clip, v.reload_part() * g.length(clip))
+    }
+    if v.since < g.length(FP_FIRE) { return (FP_FIRE, v.since) }
+    if v.draw < 1.0 { return (FP_DRAW, v.draw * g.length(FP_DRAW)) }
+    let round = g.length(FP_IDLE)
+    (FP_IDLE, if round > 0.0 { g.clock % round } else { 0.0 })
+}
+
+/// Un cuadro, con `View` ya avanzada.
+pub fn ArmRig.step(mut g: ArmRig, v: View, dt: f64) {
+    g.clock += dt
+    let (clip, time) = g.wanted(v)
+    // El mismo clip que vuelve a empezar también se funde: otro tiro, otra recarga.
+    let again = clip == g.now && clip != FP_IDLE && time < g.time - 1e-6
+    // Recién sale: lo que haya quedado de la vez anterior no viene al caso.
+    if clip == FP_DRAW && (g.now != FP_DRAW || again) && v.draw < 0.35 { g.forget() }
+    if (clip != g.now || again) && g.posed.len() > 0 {
+        copy_pose(g.posed, mut g.from)
+        // Un tiro encima de un corte no le apura la vuelta a la mano.
+        let left = g.fade * g.fade_over
+        let cut = (g.now == FP_RELOAD || g.now == FP_EMPTY || g.now == FP_DRAW) && g.time < g.length(g.now) * 0.97
+        g.fade_over = FP_BLEND[clip].max(left).max(if cut { FP_FAR } else { 0.0 })
+        g.fade = 1.0
+    }
+    g.now = clip
+    g.time = time
+    g.figure.actions[0].clip = g.clips[clip]
+    g.figure.actions[0].time = time.min(g.length(clip))
+    g.figure.update(g.model, 0.0)
+    if g.fade > 0.0 {
+        g.fade = (g.fade - dt / g.fade_over).max(0.0)
+        let k = aim_curve(g.fade)
+        for i in 0..g.from.len() {
+            let to = g.figure.local[i]
+            g.figure.local[i] = amon.gfx.Transform { position: to.position.lerp(g.from[i].position, k), rotation: to.rotation.slerp(g.from[i].rotation, k), scale: to.scale }
+        }
+    }
+    copy_pose(g.figure.local, mut g.posed)
+    g.figure.solve(g.model)
+    let held = g.figure.world[g.gun].mul(g.frame)
+    let firm = if clip == FP_DRAW || clip == FP_STOW { 0.0 } else { 1.0 }
+    g.firm += (firm - g.firm) * (1.0 - (-dt / 0.035).exp())
+    // Con la mira en el ojo el cuerpo entero acompaña al arma: haga lo que haga el clip, la línea de tiro no se corre.
+    g.place = v.pivot.mul(between(g.still, held, v.aim * g.firm).inverse())
+    g.gun_at = g.place.mul(held)
+    if v.hand() is .Some(free) { g.reach_out(v, free) }
+}
+
+/// Lo próximo que se vea no viene de ningún lado.
+pub fn ArmRig.forget(mut g: ArmRig) {
+    g.posed.clear()
+    g.fade = 0.0
+    g.firm = 0.0
+}
+priv fn copy_pose(from: Vec<amon.gfx.Transform>, mut to: Vec<amon.gfx.Transform>) {
+    to.clear()
+    for t in from { to.push(t) }
+}
+
+/// La izquierda suelta el arma y hace el gesto (`touches.blood`). Se corre lo mismo que se corre la mano libre desde el arma: al
+/// empezar y al terminar está justo donde la dejó el clip.
+priv fn ArmRig.reach_out(mut g: ArmRig, v: View, free: HandSeen) {
+    let home = v.hand_home()
+    let turn = free.at.turn.mul(home.turn.invert())
+    let from = g.place.mul(g.figure.world[g.left[2]])
+    let to = from.position().sub(home.at).rotate(turn).add(free.at.at)
+    let gone = (to.distance(from.position()) / 0.12).min(1.0)
+    if gone <= 0.0 { return }
+    for (node, open) in g.fingers { g.figure.local[node].rotation = g.figure.local[node].rotation.slerp(open, gone) }
+    let back = g.place.inverse()
+    g.bend(back.point(to), back.decompose().rotation.mul(turn).mul(from.decompose().rotation).normalize())
+}
+
+/// Lleva la muñeca izquierda a un lugar del archivo, con ese giro. El codo dobla para donde venía; si no llega, se adelanta el hombro.
+fn ArmRig.bend(mut g: ArmRig, target: amon.gfx.Vec3, turn: amon.gfx.Quat) {
+    let shoulder_at = g.left[0]
+    let elbow_at = g.left[1]
+    let wrist_at = g.left[2]
+    let shoulder = g.figure.world[shoulder_at].position()
+    let elbow = g.figure.world[elbow_at].position()
+    let wrist = g.figure.world[wrist_at].position()
+    let upper = elbow.distance(shoulder)
+    let lower = wrist.distance(elbow)
+    let along = target.sub(shoulder).normalize()
+    let far = target.distance(shoulder).max((upper - lower).abs() + 0.01)
+    let most = (upper + lower) * 0.985
+    if far > most {
+        let above = if g.model.nodes[shoulder_at].parent is .Some(p) { g.figure.world[p] } else { STAY }
+        shoulder = shoulder.add_scaled(along, far - most)
+        g.figure.local[shoulder_at].position = above.inverse().point(shoulder)
+        g.figure.solve_below(g.model, shoulder_at)
+        far = most
+        elbow = g.figure.world[elbow_at].position()
+        wrist = g.figure.world[wrist_at].position()
+    }
+    let was = wrist.sub(shoulder).normalize()
+    let out = elbow.sub(shoulder)
+    out = out.add_scaled(was, -out.dot(was)).rotate(amon.gfx.Quat.from_unit_vectors(was, along))
+    out = out.add_scaled(along, -out.dot(along))
+    out = if out.length() > 1e-4 { out.normalize() } else { amon.gfx.vec3(0.0, -1.0, 0.0) }
+    let x = (upper * upper - lower * lower + far * far) / (2.0 * far)
+    let joint = shoulder.add_scaled(along, x).add_scaled(out, (upper * upper - x * x).max(0.0).sqrt())
+    turn_node(mut g.figure, g.model, shoulder_at, amon.gfx.Quat.from_unit_vectors(elbow.sub(shoulder).normalize(), joint.sub(shoulder).normalize()))
+    let now = g.figure.world[elbow_at].position()
+    turn_node(mut g.figure, g.model, elbow_at, amon.gfx.Quat.from_unit_vectors(g.figure.world[wrist_at].position().sub(now).normalize(), target.sub(now).normalize()))
+    // Lo que la mano gira sobre el largo del brazo lo lleva casi todo el antebrazo: girando sola, la manga se estrangula en la muñeca.
+    let bone = g.figure.local[wrist_at].position.normalize()
+    let extra = g.figure.world[elbow_at].decompose().rotation.invert().mul(turn).mul(g.figure.local[wrist_at].rotation.invert())
+    let sign = if extra.w < 0.0 { -1.0 } else { 1.0 }
+    let twist = 2.0 * (sign * amon.gfx.vec3(extra.x, extra.y, extra.z).dot(bone)).atan2(sign * extra.w)
+    let half = twist / std.f64.PI
+    turn_node(mut g.figure, g.model, elbow_at, amon.gfx.Quat.from_axis_angle(target.sub(now).normalize(), twist * (FOREARM + (1.0 - FOREARM) * half * half)))
+    turn_node(mut g.figure, g.model, wrist_at, turn.mul(g.figure.world[wrist_at].decompose().rotation.invert()))
+}
+/// Gira un hueso, en los ejes del cuerpo, con lo que cuelga de él.
+fn turn_node(mut f: amon.gfx.Figure, m: amon.gfx.Model, node: u64, turn: amon.gfx.Quat) {
+    let above = if m.nodes[node].parent is .Some(up) { f.world[up].decompose().rotation } else { amon.gfx.Quat {} }
+    f.local[node].rotation = above.invert().mul(turn).mul(above).mul(f.local[node].rotation).normalize()
+    f.solve_below(m, node)
+}
+
+// ——— Lo que se dibuja ———
+
+/// Un archivo de los de acá: no traen niveles de detalle, así que no pasan por `Library`.
+@derive(Copy)
+priv struct ArmFile { file: u32 = 0, asked: bool = false, taken: bool = false, rig: Option<u64> = .None, warm: bool = false }
+
+pub struct Armory {
+    arms: ArmFile = ArmFile {}
+    /// Los brazos ya en la placa.
+    sleeves: Vec<(u32, u32)> = []
+    /// Por objeto; `rig` = su lugar en `rigs`.
+    files: Vec<ArmFile> = []
+    rigs: Vec<ArmRig> = []
+    parts: Vec<Vec<(u32, u32)>> = []
+}
+
+/// Pide el arma y los brazos la primera vez. `Missing` = no tiene, o no sirve: va por el camino viejo.
+pub fn Armory.want(mut s: Armory, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, item: u8) -> Arrival needs { amon.web.Gl } {
+    let .Some((path, spec)) = arm_spec(item) else { return .Missing }
+    while s.files.len() < ITEMS { s.files.push(ArmFile {}) }
+    // Las manos son las mismas en todas las armas, y las texturas también: una sola vez en la placa.
+    let options = amon.gfx.ModelOptions { shared: true }
+    if !s.arms.asked { s.arms = ArmFile { file: a.model(ARMS_PATH, options), asked: true } }
+    if !s.files[item].asked { s.files[item] = ArmFile { file: a.model(path, options), asked: true } }
+    if s.files[item].rig is .Some(k) {
+        // Entera de una vez: hasta que la placa tenga todos sus programas, no sale.
+        if !s.files[item].warm {
+            for (mesh, material) in s.sleeves { if !r.compiled(amon.gfx.Draw { bones: 0, ..near_draw(mesh, material, STAY, 0.0, 1.0) }) { return .Loading } }
+            for (mesh, material) in s.parts[k] { if !r.compiled(amon.gfx.Draw { bones: 0, ..near_draw(mesh, material, STAY, 0.0, 1.0) }) { return .Loading } }
+            s.files[item].warm = true
+        }
+        return .Here
+    }
+    if s.files[item].taken { return .Missing }
+    if !a.done(s.arms.file) || !a.done(s.files[item].file) { return .Loading }
+    s.files[item].taken = true
+    if !s.arms.taken {
+        s.arms.taken = true
+        if a.stage(s.arms.file) == .Ready { s.sleeves = drawable(mut r, a.take(s.arms.file), true) }
+    }
+    if s.sleeves.len() == 0 || a.stage(s.files[item].file) != .Ready { return .Missing }
+    let loaded = a.take(s.files[item].file)
+    let parts = drawable(mut r, loaded, false)
+    let .Some(rig) = ArmRig.make(item, spec, move std.mem.replace(mut loaded.model, amon.gfx.Model {})) else { return .Missing }
+    s.files[item].rig = .Some(s.rigs.len())
+    s.rigs.push(rig)
+    s.parts.push(parts)
+    .Loading
+}
+priv fn drawable(mut r: amon.gfx.Renderer, one: amon.gfx.Loaded, skin: bool) -> Vec<(u32, u32)> needs { amon.web.Gl } {
+    let out: Vec<(u32, u32)> = []
+    for m in 0..one.meshes.len() {
+        for p in 0..one.meshes[m].len() {
+            let look = look_of(one, one.model.meshes[m].primitives[p])
+            let material = r.material(if skin { glove_look(look, ONE) } else { weathered(look, .Tailored) })
+            out.push((one.meshes[m][p], material))
+        }
+    }
+    out
+}
+
+priv fn Armory.rig_of(s: Armory, item: u8) -> Option<u64> { if item.to_u64() < s.files.len() { s.files[item].rig } else { .None } }
+/// Lo que `View` necesita saber del arma.
+pub fn Armory.known(s: Armory, item: u8) -> Option<KnownArm> {
+    let .Some(k) = s.rig_of(item) else { return .None }
+    .Some(s.rigs[k].known())
+}
+
+/// El arma y los brazos, y el fogonazo.
+pub fn Armory.draw(mut s: Armory, mut r: amon.gfx.Renderer, v: View, look: EffectLook, dt: f64) needs { amon.web.Gl } {
+    if !v.shown() { return }
+    let .Some(k) = s.rig_of(v.item) else { return }
+    s.rigs[k].step(v, dt)
+    let root = amon.gfx.Mat4.compose(r.camera.position, r.camera.rotation, ONE)
+    let zoom = lens(r.camera.fov)
+    let bones = r.bones(s.rigs[k].figure, s.rigs[k].model, 0)
+    if bones < 0 { return }
+    let place = root.mul(s.rigs[k].place)
+    for (mesh, material) in s.sleeves { r.push(amon.gfx.Draw { bones, ..near_draw(mesh, material, place, 0.0, zoom) }) }
+    for (mesh, material) in s.parts[k] { r.push(amon.gfx.Draw { bones, ..near_draw(mesh, material, place, 0.0, zoom) }) }
+    draw_flash(mut r, v, look, root, s.rigs[k].gun_at, zoom)
+}
+/// Otros números para un arma ya cargada: para acomodarla mirando, sin compilar.
+pub fn Armory.tune(mut s: Armory, item: u8, spec: ArmSpec) {
+    let .Some(k) = s.rig_of(item) else { return }
+    s.rigs[k].spec = spec
+    s.rigs[k].hold = held_by(spec, s.rigs[k].sights, s.rigs[k].tip)
+}
+/// Para la escena de prueba: cada cuadro, sin nada de los anteriores.
+pub fn Armory.forget(mut s: Armory) {
+    for k in 0..s.rigs.len() {
+        s.rigs[k].forget()
+        s.rigs[k].firm = 1.0
+    }
+}
+/// De dónde saltan las vainas y el fogonazo: la empuñadura, con lo que el clip la mueve.
+pub fn Armory.gun_at(s: Armory, v: View) -> amon.gfx.Mat4 { if s.rig_of(v.item) is .Some(k) { s.rigs[k].gun_at } else { v.pivot } }

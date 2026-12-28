@@ -253,6 +253,22 @@ AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/armas.ts /tmp/amon-armas fusil 
 
 Lo segundo, en una partida: los tiros que cuenta el servidor, cuánto sube la mira y cuánto vuelve, y la recarga a tiempo con sus ruidos.
 
+## Las armas con esqueleto
+
+El camino nuevo de la primera persona, por ahora solo con el fusil automático: `entities/first_person.blood`. Los brazos (`models/firstperson/arms.glb`) y el arma comparten un esqueleto y los mueven clips de un artista; `View` pone encima balanceo, inercia, retroceso y apuntado, igual que antes. Un arma sin planilla sigue por el camino viejo («Las armas», arriba).
+
+- **Sumar un arma:** devolver su modelo y su `ArmSpec` en `entities/fp_<arma>.blood`. Nada más: las miras y la boca salen de los marcadores del modelo. Si al apuntar el guion no asoma por la muesca del alza, `ArmSpec.notch` levanta la línea de tiro sobre el marcador.
+- **El clip sale del estado del juego**, no de un reloj propio (`ArmRig.wanted`): la recarga dura lo que dice el servidor y `ArmSpec.pace` reparte ese tiempo. Lo que se corta a la mitad se funde desde donde estaba.
+- **Apuntando**, brazos y arma se corren juntos para que la línea de tiro no se mueva, haga lo que haga el clip.
+- **Tocar, empujar o forzar algo** lo hace la izquierda del mismo esqueleto, que dobla el codo hasta donde va la mano libre (`ArmRig.reach_out`).
+- **La opción «Manos»** no cambia estos brazos, que ya vienen con guantes: vale para todo lo demás.
+
+```sh
+bun blood/entities/demo/correr.ts /tmp/armas --primera 52        # todo en tiras, y en 4:3 y 21:9
+bun blood/entities/demo/correr.ts /tmp/armas --primera 52 --sin-armar --cadera=0.1,-0.17,-0.3,0,0.02,0,0.32     # otro encuadre, sin compilar
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/primera.ts /tmp/primera 52     # filmada en una partida
+```
+
 ## Eventos
 
 Avión con caja, señal de humo y caja con traba: `CONTRATOS.md` (Eventos). Para verlos sin esperar, `event drop Ana` en la consola del servidor, o `"eventSpeed": 60` en `server.json`.

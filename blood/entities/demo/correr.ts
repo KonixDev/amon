@@ -11,6 +11,8 @@
  *       después; `--giros=0.7,2.4` de qué lado, `--posturas=2` agachados, `--persona=4 --ropa=1`, `--lado=3.14` de dónde viene el golpe
  *   bun blood/entities/demo/correr.ts [carpeta] --usar 60,8,28             comer, tomar y curarse, cuadro por cuadro; `--que=1` mirarlo de cerca,
  *       2 sacarlo, 3 guardarlo, 4 que lo corten a la mitad
+ *   bun blood/entities/demo/correr.ts [carpeta] --primera 52               un arma con esqueleto entera, en tiras, y en 4:3 y 21:9;
+ *       `--sin-armar --cadera=0.12,-0.17,-0.3,0,0.02,0,0.32 --corriendo=…` prueba otro encuadre sin compilar; varios, separados por `;`
  *   bun blood/entities/demo/correr.ts [carpeta] --multitud                 cuánto cuesta animar veinte personas en cada cuadro
  *   bun blood/entities/demo/correr.ts [carpeta] --golpes 2,33            el golpe de esas herramientas, cuadro por cuadro
  *   bun blood/entities/demo/correr.ts [carpeta] --recargas 5,52          recargar y tirar con esas armas, cuadro por cuadro
@@ -43,7 +45,7 @@ const server = Bun.serve({
 })
 console.log(`escena en ${server.url}`)
 
-interface Shown { gfx?: { failed?: string; ready?: boolean; frames?: number }; pin?: (item: number, aim: number) => void; look?: (which: number) => void; freeze?: (item: number, ms: number, end: number) => void; gesture?: (...n: number[]) => void; hand?: (...n: number[]) => void; replay?: (item: number, ms: number, kind: number, aim: number) => void; reel?: (...n: number[]) => void; doing?: (...n: number[]) => void; crowd?: (frames: number, busy: number) => void }
+interface Shown { arm?: (...n: number[]) => void; gfx?: { failed?: string; ready?: boolean; frames?: number }; pin?: (item: number, aim: number) => void; look?: (which: number) => void; freeze?: (item: number, ms: number, end: number) => void; gesture?: (...n: number[]) => void; hand?: (...n: number[]) => void; replay?: (item: number, ms: number, kind: number, aim: number) => void; reel?: (...n: number[]) => void; doing?: (...n: number[]) => void; crowd?: (frames: number, busy: number) => void }
 
 if (!process.argv.includes('--servir')) {
   const { chromium } = await import('playwright')
@@ -69,6 +71,7 @@ if (!process.argv.includes('--servir')) {
         const pin = exports['demo_pin'] as (h: bigint, item: number, aim: number) => void
         const look = exports['demo_look'] as (h: bigint, which: number) => void
         const pose = exports['demo_pose'] as (h: bigint, item: number, ...n: number[]) => void
+        const arm = exports['demo_arm'] as (h: bigint, ...n: number[]) => void
         const freeze = exports['demo_freeze'] as (h: bigint, item: number, ms: number, end: number) => void
         const replay = exports['demo_replay'] as (h: bigint, item: number, ms: number, kind: number, aim: number) => void
         const gesture = exports['demo_gesture'] as (h: bigint, ...n: number[]) => void
@@ -78,7 +81,7 @@ if (!process.argv.includes('--servir')) {
         const doing = exports['demo_doing'] as (h: bigint, ...n: number[]) => void
         return { exports: { ...exports, demo_init: (...a: number[]) => {
           const h = init(...a)
-          Object.assign(window, { crowd: (frames: number, busy: number) => { crowd(h, frames, busy) }, doing: (...n: number[]) => { doing(h, ...n) }, reel: (...n: number[]) => { reel(h, ...n) }, pin: (item: number, aim: number) => { pin(h, item, aim) }, look: (which: number) => { look(h, which) }, freeze: (item: number, ms: number, end: number) => { freeze(h, item, ms, end) }, pose: (item: number, ...n: number[]) => { pose(h, item, ...n) }, gesture: (...n: number[]) => { gesture(h, ...n) }, hand: (...n: number[]) => { hand(h, ...n) }, replay: (item: number, ms: number, kind: number, aim: number) => { replay(h, item, ms, kind, aim) } })
+          Object.assign(window, { arm: (...n: number[]) => { arm(h, ...n) }, crowd: (frames: number, busy: number) => { crowd(h, frames, busy) }, doing: (...n: number[]) => { doing(h, ...n) }, reel: (...n: number[]) => { reel(h, ...n) }, pin: (item: number, aim: number) => { pin(h, item, aim) }, look: (which: number) => { look(h, which) }, freeze: (item: number, ms: number, end: number) => { freeze(h, item, ms, end) }, pose: (item: number, ...n: number[]) => { pose(h, item, ...n) }, gesture: (...n: number[]) => { gesture(h, ...n) }, hand: (...n: number[]) => { hand(h, ...n) }, replay: (item: number, ms: number, kind: number, aim: number) => { replay(h, item, ms, kind, aim) } })
           return h
         } } }
       },
@@ -110,6 +113,99 @@ if (!process.argv.includes('--servir')) {
         await page.evaluate(([i, a]) => { (window as unknown as Shown).pin?.(i!, a!) }, [item, aim])
         await page.waitForTimeout(700)
         await page.screenshot({ path: join(output, `mano-${String(item).padStart(2, '0')}${aim ? '-apuntando' : ''}.png`) })
+      }
+    }
+  }
+  if (process.argv.includes('--primera')) {
+    // Un arma con esqueleto entera: sacarla, tirar, recargar con y sin bala, guardarla, correr, apuntar y tocar algo, y cómo entra
+    // en 4:3 y 21:9. `--cadera=x,y,z,rx,ry,rz,ojo` y `--corriendo=x,y,z,rx,ry,rz` prueban otro encuadre sin compilar (`ArmSpec`).
+    const flag = (name: string): number[] | undefined => process.argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3).split(',').map(Number)
+    const spans: Record<number, number> = { 5: 2000, 21: 2600, 22: 2000, 23: 2800, 24: 2400, 25: 3200, 52: 3000 }
+    const call = (name: 'arm' | 'pin' | 'replay' | 'doing' | 'gesture', n: number[]): Promise<void> => page.evaluate(([f, v]) => { (window as unknown as Record<string, (...a: number[]) => void>)[f]?.(...v) }, [name, n] as const)
+    for (const item of (process.argv[process.argv.indexOf('--primera') + 1] ?? '').split(',').map(Number)) {
+      const reload = spans[item] ?? 2000
+      const frame = async (): Promise<void> => {
+        await call('pin', [item, 0])
+        await page.waitForTimeout(900)
+        const hip = flag('cadera'), run = flag('corriendo')
+        if (hip) await call('arm', [item, 0, ...hip])
+        if (run) await call('arm', [item, 1, ...run, 0])
+      }
+      await frame()
+      const strips: [string, number, (k: number) => Promise<void>][] = [
+        ['sacar', 12, (k) => call('doing', [item, 2, 700 * (k + 0.5) / 12, 3])],
+        ['guardar', 4, (k) => call('doing', [item, 3, 200 * (k + 0.5) / 4, 3])],
+        ['mirar', 12, (k) => call('doing', [item, 1, 2600 * (k + 0.5) / 12, 3])],
+        ['tiro', 8, (k) => call('replay', [item, [0, 12, 25, 45, 70, 110, 170, 260][k]!, 2, 0])],
+        ['tiro-apuntando', 8, (k) => call('replay', [item, [0, 12, 25, 45, 70, 110, 170, 260][k]!, 2, 1])],
+        ['recarga', 16, (k) => call('replay', [item, reload * (k + 0.4) / 16, 0, 0])],
+        ['recarga-vacia', 16, (k) => call('replay', [item, reload * (k + 0.4) / 16, 1, 0])],
+      ]
+      const take = async (name: string, count: number, go: (k: number) => Promise<void>, wait: number): Promise<void> => {
+        for (let k = 0; k < count; k++) {
+          await go(k)
+          await page.waitForTimeout(wait)
+          await page.screenshot({ path: join(output, `primera-${String(k).padStart(2, '0')}.jpg`), type: 'jpeg', quality: 88 })
+        }
+        Bun.spawnSync(['bash', '-c', `ffmpeg -v error -y -i '${output}/primera-%02d.jpg' -vf 'scale=640:-2,tile=4x${Math.ceil(count / 4)}:padding=3' -frames:v 1 '${output}/${item}-${name}.jpg' && rm '${output}'/primera-[0-9][0-9].jpg`])
+      }
+      const release = async (): Promise<void> => {
+        await call('gesture', [item, 0, -1, 0, 0, 0, 70])
+        await call('replay', [item, -1, 0, 0])
+        await call('doing', [item, 0, -1, 3])
+      }
+      const speed = (n: number): Promise<void> => call('arm', [item, 2, n, 0, 0, 0, 0, 0, 0])
+      // Varios encuadres separados por `;`: cada uno, en la cadera, apuntando y corriendo, en una sola lámina.
+      const list = (name: string): number[][] => (process.argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3) ?? '').split(';').filter(Boolean).map((v) => v.split(',').map(Number))
+      const hips = list('cadera'), runs = list('corriendo')
+      if (hips.length > 1 || runs.length > 1) {
+        for (let k = 0; k < Math.max(hips.length, runs.length); k++) {
+          const hip = hips[Math.min(k, hips.length - 1)], run = runs[Math.min(k, runs.length - 1)]
+          if (hip) await call('arm', [item, 0, ...hip])
+          if (run) await call('arm', [item, 1, ...run, 0])
+          for (const [n, aim, pace] of [[0, 0, 0], [1, 1, 0], [2, 0, 6]] as const) {
+            await speed(pace)
+            await call('pin', [item, aim])
+            await page.waitForTimeout(650)
+            await page.screenshot({ path: join(output, `prueba-${String(k * 3 + n).padStart(2, '0')}.jpg`), type: 'jpeg', quality: 90 })
+          }
+          await speed(0)
+        }
+        Bun.spawnSync(['bash', '-c', `ffmpeg -v error -y -i '${output}/prueba-%02d.jpg' -vf 'scale=640:-2,tile=3x${Math.max(hips.length, runs.length)}:padding=3' -frames:v 1 '${output}/${item}-pruebas.jpg' && rm '${output}'/prueba-[0-9][0-9].jpg`])
+        continue
+      }
+      for (const [name, count, go] of strips) {
+        await release()
+        await take(name, count, go, 60)
+      }
+      await release()
+      for (const [name, which] of [['tocar', 0], ['empujar', 1], ['forzar', 3]] as const) await take(name, 8, (k) => call('gesture', [item, which, [25, 60, 95, 130, 175, 230, 290, 380][k]! * (which === 3 ? 2.2 : 1), 700, 0, 0, 70]), 60)
+      await release()
+      await speed(6)
+      await call('pin', [item, 0])
+      await page.waitForTimeout(700)
+      await take('correr', 8, async () => {}, 90)
+      await speed(0)
+      for (const [name, width, height] of [['16x9', 1280, 720], ['4x3', 960, 720], ['21x9', 1680, 720]] as const) {
+        await page.setViewportSize({ width, height })
+        if (name !== '16x9') {
+          // La página toma el tamaño al empezar.
+          await page.reload()
+          await page.waitForFunction(() => ((window as unknown as Shown).gfx?.frames ?? 0) > 60, null, { timeout: 90_000 })
+          await frame()
+        }
+        for (const aim of [0, 1]) {
+          await call('pin', [item, aim])
+          await page.waitForTimeout(700)
+          await page.screenshot({ path: join(output, `${item}-${name}${aim ? '-mira' : ''}.jpg`), type: 'jpeg', quality: 90 })
+        }
+        // El cargador afuera y el cerrojo: donde más se acercan las manos al ojo.
+        for (const part of [0.55, 0.76]) {
+          await call('replay', [item, reload * part, 1, 0])
+          await page.waitForTimeout(80)
+          await page.screenshot({ path: join(output, `${item}-${name}-recarga-${Math.round(part * 100)}.jpg`), type: 'jpeg', quality: 90 })
+        }
+        await call('replay', [item, -1, 0, 0])
       }
     }
   }
