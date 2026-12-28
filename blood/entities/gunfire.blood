@@ -1,0 +1,640 @@
+/// Lo que deja un tiro en el mundo: fogonazo con luz, humo que queda en el caño, chispas con estela, marcas de bala y el agua que
+/// salta. Las astillas, los terrones, el polvo y las vainas son de `debris.blood`. Cupos fijos: no asigna memoria al jugar.
+namespace amon.entities
+
+/// Cómo se ve el tiro de cada arma: medio ancho del fogonazo (metros), cuánto alumbra, cuánto humo larga y cuánto sacude la cabeza.
+@derive(Copy)
+pub struct Blaze { pub size: f64 = 0.0, pub light: f64 = 0.0, pub smoke: f64 = 0.0, pub shake: f64 = 0.0 }
+pub fn blaze_of(item: u8) -> Blaze {
+    match item {
+        amon.protocol.ItemId.PISTOL_9MM => Blaze { size: 0.15, light: 0.65, smoke: 0.30, shake: 0.50 }
+        amon.protocol.ItemId.SMG => Blaze { size: 0.14, light: 0.60, smoke: 0.22, shake: 0.32 }
+        amon.protocol.ItemId.ASSAULT_RIFLE => Blaze { size: 0.21, light: 0.90, smoke: 0.30, shake: 0.42 }
+        amon.protocol.ItemId.BOLT_RIFLE => Blaze { size: 0.27, light: 1.15, smoke: 0.55, shake: 1.0 }
+        // Pólvora de cartucho: mucha llama y mucho humo.
+        amon.protocol.ItemId.SHOTGUN => Blaze { size: 0.33, light: 1.35, smoke: 1.0, shake: 1.0 }
+        amon.protocol.ItemId.PIPE_PISTOL => Blaze { size: 0.30, light: 1.20, smoke: 0.95, shake: 0.85 }
+        // Sin pólvora: solo el tirón de la cuerda.
+        amon.protocol.ItemId.CROSSBOW => Blaze { shake: 0.22 }
+        amon.protocol.ItemId.BOW => Blaze { shake: 0.10 }
+        _ => Blaze {}
+    }
+}
+
+/// Lo que dura el fogonazo que se ve, y su luz: el ojo la nota un poco más.
+pub const FLASH_SECONDS: f64 = 0.045
+const GLARE_SECONDS: f64 = 0.085
+const GLARE_POWER: f64 = 26.0
+const GLARE_REACH: f64 = 15.0
+const FLASH_LOOKS: u64 = 3
+const FLASH_PIXELS: u64 = 128
+/// Fogonazos ajenos a la vez, y cuántos alumbran.
+const OTHERS_POOL: u64 = 10
+const OTHERS_LIT: u64 = 3
+/// Más lejos que esto no alumbran a nadie que se vea.
+const LIT_REACH: f64 = 60.0
+/// Destellos de una bala contra un metal: aparte, para que un escopetazo no apague los fogonazos.
+const GLINT_POOL: u64 = 6
+/// Por nivel de `particles`.
+const SMOKE_LIMIT: [u64; 4] = [6, 16, 30, 44]
+const SPARK_LIMIT: [u64; 4] = [24, 64, 130, 220]
+const HOLE_LIMIT: [u64; 4] = [16, 56, 110, 180]
+const HOLE_SECONDS: [f64; 4] = [20.0, 45.0, 75.0, 110.0]
+const RING_POOL: u64 = 12
+const RING_SECONDS: f64 = 0.9
+/// Metros que se despega una marca de su pared.
+const HOLE_LIFT: f64 = 0.008
+const HOLE_PIXELS: u64 = 64
+const HOLE_KINDS: u64 = 4
+
+@derive(Copy)
+priv struct Glare { at: amon.gfx.Vec3 = amon.gfx.Vec3 {}, way: amon.gfx.Vec3 = amon.gfx.Vec3 {}, left: f64 = 0.0, size: f64 = 0.0, light: f64 = 0.0, turn: f64 = 0.0, look: u64 = 0 }
+@derive(Copy)
+priv struct Wisp {
+    at: amon.gfx.Vec3 = amon.gfx.Vec3 {}
+    vel: amon.gfx.Vec3 = amon.gfx.Vec3 {}
+    left: f64 = 0.0
+    duration: f64 = 1.0
+    from: f64 = 0.02
+    to: f64 = 0.2
+    opacity: f64 = 0.1
+    turn: f64 = 0.0
+    /// Empieza alumbrado por su propio fogonazo.
+    hot: f64 = 0.0
+}
+@derive(Copy)
+priv struct Spark { at: amon.gfx.Vec3 = amon.gfx.Vec3 {}, vel: amon.gfx.Vec3 = amon.gfx.Vec3 {}, left: f64 = 0.0, floor: f64 = -1000.0 }
+@derive(Copy)
+priv struct Ripple { at: amon.gfx.Vec3 = amon.gfx.Vec3 {}, left: f64 = 0.0, size: f64 = 0.5 }
+
+/// Sobre qué está una marca: cuando eso se cae, se abre o se rompe, la marca se va.
+@derive(Copy, Eq)
+pub enum HoleOn { Ground, Prop(u32), Piece(u32) }
+@derive(Copy)
+priv struct Hole { kind: u64 = 0, matrix: amon.gfx.Mat4 = STAY, size: f64 = 0.0, left: f64 = 0.0, on: HoleOn = .Ground }
+
+/// Una bala que llegó: qué tocó (`ImpactKind`), dónde, hacia dónde mira esa cara y hacia dónde iba. `marks` = deja marca.
+@derive(Copy)
+pub struct BulletHit {
+    pub kind: u8
+    pub at: amon.gfx.Vec3
+    pub normal: amon.gfx.Vec3
+    pub way: amon.gfx.Vec3
+    pub on: HoleOn = .Ground
+    /// A lo largo de qué va la veta, en un tronco.
+    pub grain: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub marks: bool = true
+    /// Un perdigón pesa menos que una bala.
+    pub power: f64 = 1.0
+}
+
+pub struct Gunfire {
+    others: [Glare; 10] = [Glare {}; 10]
+    next_other: u64 = 0
+    glints: [Glare; 6] = [Glare {}; 6]
+    next_glint: u64 = 0
+    /// El propio: la luz sigue al arma, así que acá solo se guarda cuánto le queda.
+    own: Glare = Glare {}
+    wisps: Vec<Wisp> = []
+    next_wisp: u64 = 0
+    wisp_limit: u64 = 16
+    sparks: Vec<Spark> = []
+    next_spark: u64 = 0
+    spark_limit: u64 = 64
+    holes: Vec<Hole> = []
+    next_hole: u64 = 0
+    level: u64 = 1
+    /// Cambió alguna marca: hay que volver a subir sus matrices.
+    stale: bool = false
+    ripples: [Ripple; 12] = [Ripple {}; 12]
+    next_ripple: u64 = 0
+    /// Cuánto se calentó el caño propio, de 0 a 1, y cuánto falta para el próximo hilo de humo.
+    heat: f64 = 0.0
+    rest: f64 = 0.0
+    dice: Dice = Dice { seed: 0x1b873593 }
+    looks: Vec<u32> = []
+    blaze: u32 = 0
+    smoke: u32 = 0
+    ring: u32 = 0
+    spark_mesh: u32 = 0
+    spark_look: u32 = 0
+    hole_meshes: Vec<u32> = []
+    hole_looks: Vec<u32> = []
+    rows: Vec<f32> = []
+}
+
+pub fn Gunfire.new() -> Gunfire {
+    Gunfire {
+        wisps: Vec.filled(SMOKE_LIMIT[3], Wisp {}), sparks: Vec.filled(SPARK_LIMIT[3], Spark {}), holes: Vec.filled(HOLE_LIMIT[3], Hole {})
+        rows: Vec.with_capacity(16 * SPARK_LIMIT[3])
+    }
+}
+
+// ——— Imágenes ———
+
+/// Manchas parejas de 0 a 1, sin repetirse a la vista: lo que despareja al fuego y a las marcas.
+priv struct Mottle { grid: Vec<f64> }
+priv fn mottle(seed: u32) -> Mottle {
+    let dice = Dice { seed }
+    let grid: Vec<f64> = Vec.with_capacity(256)
+    for _ in 0..256 { grid.push(dice.roll()) }
+    Mottle { grid }
+}
+priv fn Mottle.one(m: Mottle, x: f64, y: f64) -> f64 {
+    let (ix, iy) = (x.floor(), y.floor())
+    let (fx, fy) = (smooth(x - ix), smooth(y - iy))
+    // Se pide siempre cerca del origen: con 1600 de más, el entero no es negativo.
+    let (a, b) = ((ix + 1600.0).to_u64(), (iy + 1600.0).to_u64())
+    let low = m.grid[(b & 15) * 16 + (a & 15)] * (1.0 - fx) + m.grid[(b & 15) * 16 + ((a + 1) & 15)] * fx
+    let high = m.grid[((b + 1) & 15) * 16 + (a & 15)] * (1.0 - fx) + m.grid[((b + 1) & 15) * 16 + ((a + 1) & 15)] * fx
+    low + (high - low) * fy
+}
+priv fn Mottle.at(m: Mottle, x: f64, y: f64) -> f64 { m.one(x, y) * 0.55 + m.one(x * 2.1 + 5.3, y * 2.1 + 1.7) * 0.30 + m.one(x * 4.3 + 2.9, y * 4.3 + 8.1) * 0.15 }
+
+/// La boca del arma de frente: un centro blanco y tres a cinco llamaradas desparejas, revueltas por el gas.
+pub fn blaze_pixels(look: u64) -> Vec<u8> {
+    let dice = Dice { seed: 0x3c6ef372 + look.to_u32() * 7919 }
+    let m = mottle(0x51ed270b + look.to_u32() * 104729)
+    let count = 3 + look % 3
+    // Seno y coseno de hacia dónde sale cada una, largo y ancho.
+    let tongues: Vec<(f64, f64, f64, f64)> = []
+    for k in 0..count {
+        let (sin, cos) = ((k.to_f64() + dice.roll() * 0.8) / count.to_f64() * std.f64.TAU).sin_cos()
+        tongues.push((sin, cos, 0.62 + dice.roll() * 0.34, 0.17 + dice.roll() * 0.13))
+    }
+    let out: Vec<u8> = Vec.with_capacity(FLASH_PIXELS * FLASH_PIXELS * 4)
+    let half = FLASH_PIXELS.to_f64() / 2.0
+    for y in 0..FLASH_PIXELS {
+        for x in 0..FLASH_PIXELS {
+            let u = (x.to_f64() + 0.5 - half) / half
+            let v = (y.to_f64() + 0.5 - half) / half
+            let d = u.hypot(v)
+            let wx = u + (m.at(u * 3.0 + 4.0, v * 3.0 + 4.0) - 0.5) * 0.42 * d
+            let wy = v + (m.at(u * 3.0 + 11.0, v * 3.0 + 7.0) - 0.5) * 0.42 * d
+            let bright = (1.0 - wx.hypot(wy) / 0.34).max(0.0).pow(1.5) * 1.7
+            for (sin, cos, long, wide) in tongues {
+                let along = wx * cos + wy * sin
+                if along <= 0.0 { continue }
+                let across = (wy * cos - wx * sin).abs()
+                let left = (1.0 - along / long).max(0.0)
+                bright += smooth((1.0 - across / (wide * (0.35 + left.sqrt() * 0.9))).max(0.0)) * left * 0.85
+            }
+            bright *= 0.55 + 0.9 * m.at(u * 5.0 + 2.0, v * 5.0 + 9.0)
+            bright += (1.0 - d).max(0.0).pow(2.5) * 0.22
+            let a = (bright * (1.0 - d).max(0.0).min(0.25) * 4.0).min(1.0)
+            // Blanca en el medio, naranja en las puntas.
+            let hot = ((bright - 0.42).max(0.0) * 1.1).min(1.0)
+            out.push(255)
+            out.push((138.0 + 108.0 * hot).to_u8())
+            out.push((48.0 + 158.0 * hot).to_u8())
+            out.push((a * 255.0).to_u8())
+        }
+    }
+    out
+}
+
+/// Un aro que se abre en el agua, con otro más flojo adentro.
+priv fn ripple_pixels() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64 * 64 * 4)
+    for y in 0..64 {
+        for x in 0..64 {
+            let d = (x.to_f64() - 31.5).hypot(y.to_f64() - 31.5) / 31.5
+            let a = (1.0 - (d - 0.82).abs() / 0.13).max(0.0) + (1.0 - (d - 0.48).abs() / 0.11).max(0.0) * 0.5 + (1.0 - d / 0.25).max(0.0) * 0.6
+            for _ in 0..3 { out.push(255) }
+            out.push((a.min(1.0) * 255.0).to_u8())
+        }
+    }
+    out
+}
+
+const WOOD_HOLE: u64 = 0
+const STONE_HOLE: u64 = 1
+const METAL_HOLE: u64 = 2
+const DIRT_HOLE: u64 = 3
+fn hole_kind(kind: u8) -> Option<u64> {
+    match kind {
+        amon.protocol.ImpactKind.WOOD => .Some(WOOD_HOLE)
+        amon.protocol.ImpactKind.STONE => .Some(STONE_HOLE)
+        amon.protocol.ImpactKind.METAL => .Some(METAL_HOLE)
+        amon.protocol.ImpactKind.DIRT => .Some(DIRT_HOLE)
+        _ => .None
+    }
+}
+/// Lado de cada marca, en metros: el agujero es la sexta parte; lo demás es lo que saltó alrededor.
+const HOLE_SIZE: [f64; 4] = [0.23, 0.20, 0.22, 0.32]
+
+/// Un punto de una marca: rojo, verde, azul y cobertura (de 0 a 1), y qué tan hondo es.
+@derive(Copy)
+priv struct Dent { r: f64, g: f64, b: f64, a: f64, deep: f64 }
+/// 1 hasta `from`, 0 desde `to`.
+priv fn fade(from: f64, to: f64, d: f64) -> f64 { ((to - d) / (to - from)).max(0.0).min(1.0) }
+priv fn byte(v: f64) -> u8 { (v.max(0.0).min(1.0) * 255.0 + 0.5).floor().to_u8() }
+priv fn dent_at(m: Mottle, kind: u64, u: f64, v: f64) -> Dent {
+    let q = u.hypot(v)
+    // El borde nunca es redondo.
+    let rough = 0.72 + 0.56 * m.at(u * 2.2 + 3.1, v * 2.2 + 6.4)
+    let grain = m.at(u * 7.0 + 1.3, v * 7.0 + 4.2)
+    let p = if kind == WOOD_HOLE {
+        // La madera se abre a lo largo de la veta y queda clara donde se arrancó.
+        let fiber = m.at(u * 15.0 + 2.0, v * 1.6 + 5.0)
+        let torn = fade(0.40, 0.50, (u * 1.6).hypot(v * 0.88) / rough + (fiber - 0.5) * 0.5)
+        let core = fade(0.13, 0.21, (u * 1.2).hypot(v) / rough)
+        let pale = (0.55 + 0.65 * fiber) * (1.0 - core)
+        Dent { r: 0.92 * pale + 0.045 * core, g: 0.74 * pale + 0.03 * core, b: 0.52 * pale + 0.02 * core, a: (torn * 0.96).max(core), deep: core + torn * (0.25 + fiber * 0.35) }
+    } else if kind == STONE_HOLE {
+        let d = q / rough
+        let chip = fade(0.42, 0.60, d + (grain - 0.5) * 0.25)
+        let core = fade(0.08, 0.24, d)
+        let tone = (0.46 + grain * 0.36) * (1.0 - core * 0.80)
+        Dent { r: tone, g: tone * 0.975, b: tone * 0.93, a: (chip * 0.92).max(fade(0.40, 0.95, d) * 0.38), deep: core * 0.7 + chip * (0.25 + grain * 0.4) }
+    } else if kind == METAL_HOLE {
+        let d = q / (0.86 + rough * 0.14)
+        let core = fade(0.17, 0.25, d)
+        // El borde pelado y doblado; afuera, la pintura quemada.
+        let bare = fade(0.27, 0.36, d + (grain - 0.5) * 0.10) * (1.0 - core)
+        let rest = (1.0 - core - bare).max(0.0)
+        let tone = (0.58 + grain * 0.42) * bare
+        Dent { r: 0.02 * core + tone + rest * 0.09, g: 0.02 * core + tone + rest * 0.08, b: 0.02 * core + tone * 1.03 + rest * 0.075, a: core.max(bare * 0.9).max(fade(0.28, 0.92, d / (0.7 + rough * 0.3)) * 0.50), deep: core * 1.2 - bare * 0.5 }
+    } else {
+        let d = q / rough
+        let tone = 0.40 + grain * 0.95
+        Dent { r: 0.20 * tone, g: 0.145 * tone, b: 0.10 * tone, a: fade(0.30, 0.95, d + (grain - 0.5) * 0.3) * 0.86, deep: fade(0.20, 0.66, d) * 0.9 + grain * 0.35 }
+    }
+    // Llega a nada antes del borde del cuadro, se deforme como se deforme.
+    p.a *= fade(0.80, 0.97, q)
+    p
+}
+/// Color y relieve de una marca.
+pub fn hole_pixels(kind: u64) -> (Vec<u8>, Vec<u8>) {
+    let m = mottle(0x2f0b4c47 + kind.to_u32() * 7001)
+    let color: Vec<u8> = Vec.with_capacity(HOLE_PIXELS * HOLE_PIXELS * 4)
+    let deep: Vec<f64> = Vec.with_capacity(HOLE_PIXELS * HOLE_PIXELS)
+    let half = HOLE_PIXELS.to_f64() / 2.0
+    for y in 0..HOLE_PIXELS {
+        for x in 0..HOLE_PIXELS {
+            let p = dent_at(m, kind, (x.to_f64() + 0.5 - half) / half, (y.to_f64() + 0.5 - half) / half)
+            for c in [p.r, p.g, p.b, p.a] { color.push(byte(c)) }
+            deep.push(p.deep)
+        }
+    }
+    let bumps: Vec<u8> = Vec.with_capacity(HOLE_PIXELS * HOLE_PIXELS * 4)
+    let last = HOLE_PIXELS - 1
+    for y in 0..HOLE_PIXELS {
+        for x in 0..HOLE_PIXELS {
+            let sx = (deep[y * HOLE_PIXELS + std.num.min(x + 1, last)] - deep[y * HOLE_PIXELS + x.saturating_sub(1)]) * 2.2
+            let sy = (deep[std.num.min(y + 1, last) * HOLE_PIXELS + x] - deep[y.saturating_sub(1) * HOLE_PIXELS + x]) * 2.2
+            let long = (sx * sx + sy * sy + 1.0).sqrt()
+            // La fila 0 va arriba: la vertical, al revés.
+            for c in [sx / long * 0.5 + 0.5, -sy / long * 0.5 + 0.5, 0.5 / long + 0.5, 1.0] { bumps.push(byte(c)) }
+        }
+    }
+    (color, bumps)
+}
+
+pub fn Gunfire.make(mut g: Gunfire, mut r: amon.gfx.Renderer, look: EffectLook, cloud: u32) needs { amon.web.Gl } {
+    if g.looks.len() > 0 { return }
+    g.smoke = cloud
+    let flash = FLASH_PIXELS.to_u32()
+    for k in 0..FLASH_LOOKS {
+        let texture = r.texture(amon.gfx.TextureSpec { width: flash, height: flash, format: .Srgb8, mipmaps: true })
+        r.write_pixels(texture, 0, blaze_pixels(k))
+        r.mipmaps(texture)
+        g.looks.push(texture)
+    }
+    g.blaze = r.material(amon.gfx.Material { name: "fogonazo", kind: .Sprite, map: g.looks[0], blending: .Additive, depth_write: false, tone_mapped: false, fog: false })
+    let round = r.texture(amon.gfx.TextureSpec { width: 64, height: 64, mipmaps: true })
+    r.write_pixels(round, 0, ripple_pixels())
+    r.mipmaps(round)
+    g.ring = r.material(amon.gfx.Material { name: "aro en el agua", kind: .Basic, map: round, blending: .Alpha, side: .Double, depth_write: false })
+    // De largo uno y con la punta en el origen: se estira hacia atrás con la rapidez.
+    let line = amon.gfx.box_geometry(1.0, 1.0, 1.0)
+    line.transform(shift(0.0, 0.0, 0.5))
+    g.spark_mesh = r.instanced(r.geometry(line, amon.gfx.TRIANGLES), SPARK_LIMIT[3].to_u32())
+    g.spark_look = r.material(amon.gfx.Material { name: "chispa", kind: .Basic, color: amon.gfx.color(0xffb050).scale(2.4), blending: .Additive, depth_write: false, tone_mapped: false })
+    let quad = r.geometry(amon.gfx.quad_geometry(), amon.gfx.TRIANGLES)
+    let side = HOLE_PIXELS.to_u32()
+    for kind in 0..HOLE_KINDS {
+        let (color, bumps) = hole_pixels(kind)
+        let map = r.texture(amon.gfx.TextureSpec { width: side, height: side, format: .Srgb8, mipmaps: true })
+        r.write_pixels(map, 0, color)
+        r.mipmaps(map)
+        let relief = r.texture(amon.gfx.TextureSpec { width: side, height: side, mipmaps: true })
+        r.write_pixels(relief, 0, bumps)
+        r.mipmaps(relief)
+        let metal = kind == METAL_HOLE
+        g.hole_looks.push(r.material(amon.gfx.Material { name: "marca de bala", map, normal_map: relief, roughness: if metal { 0.45 } else { 0.92 }, metalness: if metal { 0.15 } else { 0.0 }, blending: .Alpha, depth_write: false }))
+        g.hole_meshes.push(r.instanced(quad, HOLE_LIMIT[3].to_u32()))
+    }
+    r.prepare(amon.gfx.Draw { mesh: g.hole_meshes[0], material: g.hole_looks[0] })
+    r.prepare(amon.gfx.Draw { mesh: g.spark_mesh, material: g.spark_look })
+    r.prepare(amon.gfx.Draw { mesh: look.quad, material: g.blaze })
+    r.prepare(amon.gfx.Draw { mesh: look.quad, material: g.ring })
+}
+
+// ——— Lo que pasa ———
+
+priv fn Gunfire.spread(mut g: Gunfire, amount: f64) -> f64 { (g.dice.roll() * 2.0 - 1.0) * amount }
+
+priv fn Gunfire.wisp(mut g: Gunfire, w: Wisp) {
+    let i = g.next_wisp % g.wisp_limit
+    g.next_wisp = (i + 1) % g.wisp_limit
+    g.wisps[i] = Wisp { left: w.duration, turn: g.dice.roll() * std.f64.TAU, ..w }
+}
+
+/// Humo de un tiro, de `at` hacia `way`. `clear` = cuánto molesta a la mira, de 0 a 1: ahí sale menos y más chico.
+priv fn Gunfire.puff_out(mut g: Gunfire, item: u8, at: amon.gfx.Vec3, way: amon.gfx.Vec3, clear: f64) {
+    let smoke = blaze_of(item).smoke
+    if smoke <= 0.0 { return }
+    let count: u64 = if smoke > 0.8 { 4 } else if smoke > 0.5 { 2 } else { 1 }
+    for k in 0..count {
+        let push = 1.6 + k.to_f64() * 1.3 + g.dice.roll()
+        let vel = way.scale(push * (0.6 + smoke * 0.7)).add(amon.gfx.vec3(g.spread(0.22), 0.16 + g.dice.roll() * 0.2, g.spread(0.22)))
+        let to = (0.30 + smoke * 0.55) * (1.0 - clear * 0.45) * (0.8 + g.dice.roll() * 0.4)
+        g.wisp(Wisp { at: at.add_scaled(way, 0.05 + k.to_f64() * 0.10), vel, duration: 0.55 + smoke * 0.75 + g.dice.roll() * 0.25, from: 0.05 + smoke * 0.05, to, opacity: (0.13 + smoke * 0.17) * (1.0 - clear * 0.62), hot: 1.0 })
+    }
+}
+
+/// Tiro propio: la luz y el fogonazo salen de `draw_own`, que sabe dónde quedó la boca.
+pub fn Gunfire.fire(mut g: Gunfire, item: u8) {
+    let b = blaze_of(item)
+    if b.size <= 0.0 { return }
+    g.own = Glare { left: GLARE_SECONDS, size: b.size * (0.85 + g.dice.roll() * 0.3), light: b.light * (0.9 + g.dice.roll() * 0.2), turn: g.dice.roll() * std.f64.TAU, look: (g.dice.roll() * FLASH_LOOKS.to_f64()).to_u64() }
+    g.heat = (g.heat + 0.10 + b.smoke * 0.30).min(1.0)
+    // El hilo de humo espera a que el tiro termine de salir.
+    g.rest = 0.13
+}
+
+/// Tiro de otro: `at` es la boca de su arma. `near` = metros hasta el ojo.
+pub fn Gunfire.fire_other(mut g: Gunfire, item: u8, at: amon.gfx.Vec3, way: amon.gfx.Vec3, near: f64) {
+    let b = blaze_of(item)
+    if b.size <= 0.0 { return }
+    // De lejos se agranda un poco: tiene que verse de dónde vino.
+    let size = b.size * (1.35 + (near / 90.0).min(1.6))
+    g.others[g.next_other] = Glare { at, way, left: GLARE_SECONDS, size, light: b.light, turn: g.dice.roll() * std.f64.TAU, look: (g.dice.roll() * FLASH_LOOKS.to_f64()).to_u64() }
+    g.next_other = (g.next_other + 1) % OTHERS_POOL
+    if near < 60.0 { g.puff_out(item, at, way, 0.0) }
+}
+
+/// Las chispas saltan rebotando: más o menos por donde sale la bala.
+priv fn Gunfire.sparkle(mut g: Gunfire, hit: BulletHit, count: u64, speed: f64, floor: f64) {
+    let along = hit.way.dot(hit.normal)
+    let back = hit.way.add_scaled(hit.normal, -2.0 * along)
+    let some = (count * g.spark_limit + SPARK_LIMIT[1] - 1) / SPARK_LIMIT[1]
+    for _ in 0..some {
+        let push = speed * (0.35 + g.dice.roll() * 0.9)
+        let toward = hit.normal.scale(0.55).add_scaled(back, 0.45).add(amon.gfx.vec3(g.spread(0.62), g.spread(0.62), g.spread(0.62)))
+        // Ninguna entra en la pared.
+        let into = toward.dot(hit.normal)
+        if into < 0.05 { toward = toward.add_scaled(hit.normal, 0.05 - into) }
+        let i = g.next_spark % g.spark_limit
+        g.next_spark = (i + 1) % g.spark_limit
+        g.sparks[i] = Spark { at: hit.at.add_scaled(hit.normal, 0.01), vel: toward.normalize().scale(push), left: 0.12 + g.dice.roll() * 0.34, floor }
+    }
+}
+
+/// Deja la marca y las chispas de una bala. `floor` = altura del suelo ahí abajo.
+pub fn Gunfire.hit(mut g: Gunfire, hit: BulletHit, floor: f64) {
+    if hit.kind == amon.protocol.ImpactKind.METAL {
+        g.sparkle(hit, 16, 7.5 * (0.6 + hit.power * 0.4), floor)
+        g.glints[g.next_glint] = Glare { at: hit.at.add_scaled(hit.normal, 0.03), left: FLASH_SECONDS, size: 0.10 * hit.power, turn: g.dice.roll() * std.f64.TAU }
+        g.next_glint = (g.next_glint + 1) % GLINT_POOL
+    } else if hit.kind == amon.protocol.ImpactKind.STONE { g.sparkle(hit, 4, 5.0, floor) }
+    if !hit.marks { return }
+    let .Some(kind) = hole_kind(hit.kind) else { return }
+    let limit = HOLE_LIMIT[g.level]
+    let i = g.next_hole % limit
+    g.next_hole = (i + 1) % limit
+    let n = hit.normal.normalize()
+    let grain = if kind == WOOD_HOLE { hit.grain } else { amon.gfx.vec3(g.spread(1.0), g.spread(1.0), g.spread(1.0)) }
+    let side = grain.cross(n)
+    // Una tabla acostada: cualquier lado sirve.
+    if side.length() < 0.05 { side = amon.gfx.vec3(1.0, 0.0, 0.0).cross(n) }
+    if side.length() < 0.05 { side = amon.gfx.vec3(0.0, 0.0, 1.0).cross(n) }
+    let x = side.normalize()
+    let y = n.cross(x)
+    let at = hit.at.add_scaled(n, HOLE_LIFT)
+    g.holes[i] = Hole {
+        kind, left: HOLE_SECONDS[g.level], on: hit.on, size: HOLE_SIZE[kind] * (0.82 + g.dice.roll() * 0.36) * (0.55 + hit.power * 0.45)
+        matrix: amon.gfx.Mat4 { m: [x.x, x.y, x.z, 0.0, y.x, y.y, y.z, 0.0, n.x, n.y, n.z, 0.0, at.x, at.y, at.z, 1.0] }
+    }
+    g.stale = true
+}
+
+/// Lo que tenía marcas ya no está ahí.
+pub fn Gunfire.forget(mut g: Gunfire, on: HoleOn) {
+    for i in 0..g.holes.len() {
+        if g.holes[i].left <= 0.0 || g.holes[i].on != on { continue }
+        g.holes[i].left = 0.0
+        g.stale = true
+    }
+}
+pub fn Gunfire.clear(mut g: Gunfire) {
+    for i in 0..g.holes.len() { g.holes[i].left = 0.0 }
+    g.stale = true
+}
+pub fn Gunfire.hole_count(g: Gunfire) -> u64 {
+    let n: u64 = 0
+    for h in g.holes { if h.left > 0.0 { n += 1 } }
+    n
+}
+
+/// Una bala entró al agua.
+pub fn Gunfire.ripple(mut g: Gunfire, at: amon.gfx.Vec3, power: f64) {
+    g.ripples[g.next_ripple] = Ripple { at: at.add(amon.gfx.vec3(0.0, 0.02, 0.0)), left: RING_SECONDS, size: 0.45 + power * 0.65 }
+    g.next_ripple = (g.next_ripple + 1) % RING_POOL
+}
+
+// ——— Un cuadro ———
+
+/// La luz que le llega al humo y al polvo: no tienen brillo propio.
+pub fn air_light(r: amon.gfx.Renderer) -> amon.gfx.Vec3 {
+    let sun = r.light.key_direction.y.max(0.0) * 0.5 + 0.1
+    r.light.sky.add_scaled(r.light.key_color, sun).scale(1.0 / std.f64.PI)
+}
+
+priv fn glow_light(at: amon.gfx.Vec3, power: f64, left: f64) -> amon.gfx.PointLight {
+    // Pega de golpe y se apaga en curva.
+    let k = (left / GLARE_SECONDS).min(1.0)
+    amon.gfx.PointLight { position: at, color: amon.gfx.color(0xffb765).scale(GLARE_POWER * power * k * k), distance: GLARE_REACH, size: 0.25, brief: true }
+}
+
+/// Lo propio, con el arma ya en su lugar. `muzzle` = la boca en el mundo, tal como se la ve; `way` = hacia dónde apunta; `aim` de 0 a 1.
+pub fn Gunfire.draw_own(mut g: Gunfire, mut r: amon.gfx.Renderer, look: EffectLook, item: u8, muzzle: amon.gfx.Vec3, way: amon.gfx.Vec3, zoom: f64, aim: f64, dt: f64) needs { amon.web.Gl } {
+    if g.own.left == GLARE_SECONDS { g.puff_out(item, muzzle, way, aim) }
+    if g.own.left > 0.0 {
+        let gone = GLARE_SECONDS - g.own.left
+        if gone < FLASH_SECONDS {
+            let k = gone / FLASH_SECONDS
+            // Con la mira en el ojo es más chico y más flojo: el blanco se tiene que seguir viendo.
+            let size = g.own.size * 2.0 * zoom * (0.85 + k * 0.45) * (1.0 - aim * 0.42)
+            let shown = (1.0 - k * k * 0.75) * (1.0 - aim * 0.35)
+            r.push(amon.gfx.Draw {
+                mesh: look.quad, material: g.blaze, map: g.looks[g.own.look % FLASH_LOOKS], matrix: amon.gfx.Mat4.compose(muzzle, amon.gfx.Quat {}, amon.gfx.vec3(size, size, 1.0))
+                order: 50, receive: false, cull: false, front: true, color: [1.0, 1.0, 1.0, shown.to_f32()], extra: [g.own.turn.to_f32(), 0.0, 0.0, 0.0]
+            })
+        }
+        // Un poco delante de la boca: alumbra lo que hay alrededor y no quema el arma.
+        r.point_light(glow_light(muzzle.add_scaled(way, 0.35).add(amon.gfx.vec3(0.0, 0.12, 0.0)), g.own.light, g.own.left))
+        g.own.left -= dt
+    }
+    // El caño caliente sigue largando un hilo, que queda en el aire y se desarma.
+    g.heat = (g.heat - dt * 0.42).max(0.0)
+    g.rest -= dt
+    if g.rest > 0.0 || g.heat < 0.12 || blaze_of(item).size <= 0.0 { return }
+    g.rest = 0.075 + g.dice.roll() * 0.05
+    let vel = amon.gfx.vec3(g.spread(0.035), 0.17 + g.dice.roll() * 0.10, g.spread(0.035))
+    g.wisp(Wisp { at: muzzle, vel, duration: 0.75 + g.heat * 0.55, from: 0.010, to: 0.055 + g.heat * 0.085, opacity: 0.30 * g.heat.sqrt() * (1.0 - aim * 0.72) })
+}
+
+/// Se guardó el arma, o es otra: el caño de la nueva está frío.
+pub fn Gunfire.cool(mut g: Gunfire) {
+    g.heat = 0.0
+    g.own.left = 0.0
+}
+
+pub fn Gunfire.step(mut g: Gunfire, dt: f64) {
+    for i in 0..OTHERS_POOL { if g.others[i].left > 0.0 { g.others[i].left -= dt } }
+    for i in 0..GLINT_POOL { if g.glints[i].left > 0.0 { g.glints[i].left -= dt } }
+    for i in 0..RING_POOL { if g.ripples[i].left > 0.0 { g.ripples[i].left -= dt } }
+    for i in 0..g.wisps.len() {
+        if g.wisps[i].left <= 0.0 { continue }
+        let w = g.wisps[i]
+        w.left -= dt
+        w.at = w.at.add_scaled(w.vel, dt)
+        // Lo frena el aire, pero lo tibio sigue subiendo.
+        let slow = (-4.2 * dt).exp()
+        w.vel = amon.gfx.vec3(w.vel.x * slow, 0.14 + (w.vel.y - 0.14) * slow, w.vel.z * slow)
+        w.hot = (w.hot - dt / GLARE_SECONDS).max(0.0)
+        g.wisps[i] = w
+    }
+    for i in 0..g.sparks.len() {
+        if g.sparks[i].left <= 0.0 { continue }
+        let s = g.sparks[i]
+        s.left -= dt
+        s.vel = s.vel.scale((-2.6 * dt).exp())
+        s.vel.y -= GRAVITY * dt
+        s.at = s.at.add_scaled(s.vel, dt)
+        if s.at.y < s.floor {
+            s.at.y = s.floor
+            s.vel = amon.gfx.vec3(s.vel.x * 0.6, s.vel.y.abs() * 0.38, s.vel.z * 0.6)
+        }
+        g.sparks[i] = s
+    }
+    for i in 0..g.holes.len() {
+        if g.holes[i].left <= 0.0 { continue }
+        g.holes[i].left -= dt
+        // Al final se achica en vez de cortarse.
+        if g.holes[i].left < 0.6 { g.stale = true }
+    }
+}
+
+pub fn Gunfire.frame(mut g: Gunfire, mut r: amon.gfx.Renderer, look: EffectLook, dt: f64) needs { amon.web.Gl } {
+    if g.looks.is_empty() { return }
+    let level = std.num.min(r.settings.particles, 3).to_u64()
+    if level != g.level {
+        g.level = level
+        // Los que quedaron afuera del cupo nuevo se van.
+        for i in HOLE_LIMIT[level]..g.holes.len() { g.holes[i].left = 0.0 }
+        g.stale = true
+    }
+    g.wisp_limit = SMOKE_LIMIT[level]
+    g.spark_limit = SPARK_LIMIT[level]
+    g.step(dt)
+    for f in g.others {
+        if f.left <= 0.0 { continue }
+        let shown = g.draw_blaze(mut r, look, f, GLARE_SECONDS - f.left)
+        // De costado se ve la lengua que sale para adelante.
+        if shown > 0.0 { look.sprite(mut r, look.glow, f.at.add_scaled(f.way, f.size * 0.8), f.size * 1.1, f.size * 1.1, amon.gfx.color(0xffa04a), shown * 0.8) }
+    }
+    for f in g.glints { if f.left > 0.0 { let _ = g.draw_blaze(mut r, look, f, FLASH_SECONDS - f.left) } }
+    let light = air_light(r)
+    for w in g.wisps {
+        if w.left <= 0.0 { continue }
+        let t = 1.0 - w.left / w.duration
+        let size = w.from + (w.to - w.from) * (1.0 - (1.0 - t) * (1.0 - t))
+        let shown = w.opacity * (t * 12.0).min(1.0) * (1.0 - t) * (1.0 - t * 0.35)
+        let tint = light.scale(0.62).add_scaled(amon.gfx.vec3(1.0, 0.55, 0.22), w.hot * 0.5)
+        r.push(amon.gfx.Draw {
+            mesh: look.quad, material: g.smoke, matrix: amon.gfx.Mat4.compose(w.at, amon.gfx.Quat {}, amon.gfx.vec3(size, size, 1.0)), cull: false, receive: false, order: OVER_WATER
+            color: [tint.x.to_f32(), tint.y.to_f32(), tint.z.to_f32(), shown.to_f32()], extra: [(w.turn + t * 0.7).to_f32(), 0.0, 0.0, 0.0]
+        })
+    }
+    g.draw_sparks(mut r)
+    g.draw_holes(mut r)
+    let flat = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(1.0, 0.0, 0.0), -std.f64.PI / 2.0)
+    for p in g.ripples {
+        if p.left <= 0.0 { continue }
+        let t = 1.0 - p.left / RING_SECONDS
+        let size = p.size * (0.18 + 0.82 * (1.0 - (1.0 - t) * (1.0 - t))) * 2.0
+        r.push(amon.gfx.Draw {
+            mesh: look.quad, material: g.ring, matrix: amon.gfx.Mat4.compose(p.at, flat, amon.gfx.vec3(size, size, 1.0)), cull: false, receive: false, order: OVER_WATER
+            color: [light.x.to_f32(), light.y.to_f32(), light.z.to_f32(), ((1.0 - t) * (1.0 - t) * 0.85).to_f32()]
+        })
+    }
+}
+
+/// Un fogonazo que lleva `gone` segundos, de cara al ojo. Devuelve cuánto se ve.
+priv fn Gunfire.draw_blaze(g: Gunfire, mut r: amon.gfx.Renderer, look: EffectLook, f: Glare, gone: f64) -> f64 needs { amon.web.Gl } {
+    if gone >= FLASH_SECONDS { return 0.0 }
+    let k = gone / FLASH_SECONDS
+    let size = f.size * 2.0 * (0.85 + k * 0.45)
+    let shown = 1.0 - k * k * 0.75
+    r.push(amon.gfx.Draw { mesh: look.quad, material: g.blaze, map: g.looks[f.look % FLASH_LOOKS], matrix: amon.gfx.Mat4.compose(f.at, amon.gfx.Quat {}, amon.gfx.vec3(size, size, 1.0)), receive: false, cull: false, order: OVER_WATER, color: [1.0, 1.0, 1.0, shown.to_f32()], extra: [f.turn.to_f32(), 0.0, 0.0, 0.0] })
+    shown
+}
+
+/// Cuáles de los tiros ajenos alumbran: los más cercanos a `eye`.
+pub fn Gunfire.lit_near(g: Gunfire, eye: amon.gfx.Vec3) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..OTHERS_LIT {
+        let best: Option<u64> = .None
+        let nearest = LIT_REACH
+        for i in 0..OTHERS_POOL {
+            if g.others[i].left <= 0.0 || out.contains(i) || g.others[i].at.distance(eye) >= nearest { continue }
+            nearest = g.others[i].at.distance(eye)
+            best = .Some(i)
+        }
+        if best is .Some(i) { out.push(i) }
+    }
+    out
+}
+/// La luz de los tiros ajenos. Va después de los faroles: si no hay lugar para todas, no apaga ninguno.
+pub fn Gunfire.light_others(g: Gunfire, mut r: amon.gfx.Renderer) {
+    for i in g.lit_near(r.camera.position) { r.point_light(glow_light(g.others[i].at.add_scaled(g.others[i].way, 0.3), g.others[i].light, g.others[i].left)) }
+}
+
+priv fn Gunfire.draw_sparks(mut g: Gunfire, mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
+    g.rows.clear()
+    let eye = r.camera.position
+    for s in g.sparks {
+        if s.left <= 0.0 { continue }
+        let fast = s.vel.length()
+        if fast < 0.05 { continue }
+        // Un trazo del largo de lo que recorre en un cuadro y medio, y nunca más fino que un píxel.
+        let long = (fast * 0.024).max(0.012)
+        let thin = (0.0022f64).max(s.at.distance(eye) * 0.0011) * (s.left / 0.10).min(1.0)
+        amon.gfx.Mat4.compose(s.at, amon.gfx.Quat.from_unit_vectors(amon.gfx.vec3(0.0, 0.0, -1.0), s.vel.scale(1.0 / fast)), amon.gfx.vec3(thin, thin, long)).push(mut g.rows)
+    }
+    if g.rows.is_empty() { return }
+    r.set_matrices(g.spark_mesh, g.rows)
+    r.push(amon.gfx.Draw { mesh: g.spark_mesh, material: g.spark_look, cull: false, receive: false })
+}
+
+priv fn Gunfire.draw_holes(mut g: Gunfire, mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
+    let some: [bool; 4] = [false; 4]
+    for h in g.holes { if h.left > 0.0 { some[h.kind] = true } }
+    for kind in 0..HOLE_KINDS {
+        if g.stale {
+            g.rows.clear()
+            for h in g.holes {
+                if h.left <= 0.0 || h.kind != kind { continue }
+                let size = h.size * (h.left / 0.6).min(1.0)
+                h.matrix.mul(amon.gfx.Mat4.compose(amon.gfx.Vec3 {}, amon.gfx.Quat {}, amon.gfx.vec3(size, size, 1.0))).push(mut g.rows)
+            }
+            r.set_matrices(g.hole_meshes[kind], g.rows)
+        }
+        // Primero que el humo y el polvo, que van por delante.
+        if some[kind] { r.push(amon.gfx.Draw { mesh: g.hole_meshes[kind], material: g.hole_looks[kind], cull: false, order: -20 }) }
+    }
+    g.stale = false
+}

@@ -6,7 +6,7 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeou
 /** Órdenes que pasan tal cual: el nombre y sus argumentos. */
 const COMMANDS = [
   'look', 'select', 'reload', 'interact', 'piece', 'move', 'craft', 'cancelCraft', 'learn', 'open', 'useAction', 'toggle', 'upgrade', 'repair',
-  'demolish', 'authorize', 'lock', 'unlock', 'transfer', 'place', 'drop', 'chat', 'respawn', 'rightClick',
+  'demolish', 'authorize', 'lock', 'unlock', 'transfer', 'place', 'drop', 'chat', 'respawn', 'rightClick', 'click', 'release',
   'talk', 'trade', 'takeJob', 'finishJob', 'dropJob',
 ] as const
 
@@ -75,6 +75,8 @@ export function exposeForTests(module: Module, scripted: boolean): void {
       props: (reach: number) => ask('props', reach) ?? [],
       state: () => ask('state'),
       strikes: () => ask('strikes'),
+      /** Lo que la cámara se corre por el cuerpo en este cuadro, y las balas mostradas. */
+      sway: () => ask('sway'),
     },
   })
 }

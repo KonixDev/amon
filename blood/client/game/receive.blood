@@ -26,7 +26,7 @@ priv fn Game.forget(mut g: Game, id: u32) {
     for e in mut g.entities { e.remove_player(id) }
 }
 
-priv fn Game.play_hit(mut g: Game, sound: u8, now: f64, at: Option<amon.protocol.Vec3>) {
+pub fn Game.play_hit(mut g: Game, sound: u8, now: f64, at: Option<amon.protocol.Vec3>) {
     if now - g.heard[sound] < SAME_HIT_MS { return }
     g.heard[sound] = now
     g.sounds.play(sound, at, 1.0)
@@ -136,6 +136,8 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
             g.rooms.watch(updated)
             if change_sound(old, updated) is .Some(sound) { g.sounds.play(sound, .Some(old.pos), 1.0) }
             for e in mut g.entities { e.set_piece(updated) }
+            // Una puerta que gira o una pared de otro material no se queda con los agujeros de antes.
+            if old.tier != updated.tier || old.state != updated.state { for e in mut g.entities { e.forget_holes(.Piece(updated.id)) } }
             g.hear_hinge(old, updated)
             if old.tier != tier { g.piece_placed(updated, true) }
             if g.ui.hammer_target is .Some(p) && p.id == id { g.ui.hammer_target = .Some(updated) }
@@ -143,7 +145,10 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
         }
         .BuildRemove { id } => {
             g.scene.remove_piece(id)
-            for e in mut g.entities { e.remove_piece(id) }
+            for e in mut g.entities {
+                e.remove_piece(id)
+                e.forget_holes(.Piece(id))
+            }
             for v in mut g.scene.world.views { v.remove_floor(id) }
             g.fuses.remove(id)
             g.rooms.forget(id)
@@ -154,6 +159,8 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
             // De a pocos y ya jugando es alguien talando; en tanda, lo que ya estaba.
             let fresh = g.running && resources.len() <= 4 && now >= g.scenery_until
             for r in resources {
+                // Se cayó, o la piedra se gastó y ya no llega hasta donde estaban las marcas.
+                if r.hp == 0 || amon.nature.stage_of(r.hp) != amon.nature.stage_of(g.resources.get_cloned(r.resource_id) ?? 255) { for e in mut g.entities { e.forget_holes(.Prop(r.resource_id)) } }
                 if fresh && r.hp == 0 { g.fell(r.resource_id) }
                 // Lo terminó otro: la marca no queda en el aire.
                 if r.hp == 0 && g.strikes.spot is .Some(s) && s.resource_id == r.resource_id { g.strikes.spot = .None }
@@ -176,19 +183,17 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
         }
         .ShotFx { shooter_id, item, origin, dir } => {
             if shooter_id == g.player_id { return }
+            g.bullets.remember(item, origin, dir, false, now)
             let ranged = amon.game.ranged_of(item).is_some()
             // Lo que se tira a mano sale empujando el brazo: no es un golpe.
             let thrown = amon.game.throw_of(item).is_some()
             for e in mut g.entities { if thrown { e.player_does(shooter_id, amon.protocol.PlayerAct.PUSH, 0) } else { e.player_used(shooter_id, ranged) } }
-            if ranged {
-                g.remember_flight(item, origin, dir, now)
-                g.hear_shot(item, shooter_id, origin, now)
-            } else { g.sounds.play(Sound.SWING, .Some(origin), 1.0) }
+            if ranged { g.hear_shot(item, shooter_id, origin, now) } else { g.sounds.play(Sound.SWING, .Some(origin), 1.0) }
         }
-        .ImpactFx { kind, pos } => { if !g.is_echo(kind, pos, now) { g.impact(Struck { bullet: g.is_bullet(pos, now), ..g.struck_by_other(kind, pos) }, now) } }
+        .ImpactFx { kind, pos } => { if !g.is_echo(kind, pos, now) && !g.bullet_told(kind, pos, now) { g.impact(g.struck_by_other(kind, pos), now) } }
         .HitConfirm { zone, killed, .. } => {
             let key = next_key(mut g)
-            g.ui.hit = .Some(amon.ui.HitMark { key, until: now + 350.0, killed, head: zone == amon.protocol.HitZone.HEAD })
+            g.ui.hit = .Some(amon.ui.HitMark { key, until: now + (if killed { KILL_MARK_MS } else { HIT_MARK_MS }), killed, head: zone == amon.protocol.HitZone.HEAD })
             // En la cabeza, más agudo; el que lo mata, grave y más fuerte.
             if now - g.heard[Sound.HIT] >= SAME_HIT_MS || killed {
                 g.heard[Sound.HIT] = now
@@ -332,6 +337,17 @@ priv fn Game.fell(mut g: Game, id: u32) {
     let _ = g.scene.world.views[0].fell(id, from_x, from_z)
 }
 
+/// A qué suena un golpe, por `ImpactKind`; una bala, `bullet_sound`.
+priv fn hit_sound(kind: u8) -> u8 {
+    match kind {
+        amon.protocol.ImpactKind.DIRT => Sound.DIRT
+        amon.protocol.ImpactKind.WOOD => Sound.WOOD
+        amon.protocol.ImpactKind.STONE => Sound.STONE
+        amon.protocol.ImpactKind.METAL => Sound.METAL
+        _ => Sound.FLESH
+    }
+}
+
 /// Ruido, astillas y reacción de lo golpeado.
 pub fn Game.impact(mut g: Game, hit: Struck, now: f64) {
     let kind = hit.kind
@@ -345,14 +361,7 @@ pub fn Game.impact(mut g: Game, hit: Struck, now: f64) {
         e.impact(kind, pos.x, pos.y, pos.z)
     }
     if kind != amon.protocol.ImpactKind.EXPLOSION {
-        let sound = match kind {
-            amon.protocol.ImpactKind.DIRT => Sound.DIRT
-            amon.protocol.ImpactKind.WOOD => Sound.WOOD
-            amon.protocol.ImpactKind.STONE => Sound.STONE
-            amon.protocol.ImpactKind.METAL => Sound.METAL
-            _ => Sound.FLESH
-        }
-        g.play_hit(if hit.bullet { bullet_sound(kind) } else { sound }, now, .Some(pos))
+        g.play_hit(hit_sound(kind), now, .Some(pos))
         return
     }
     g.sounds.play(Sound.EXPLOSION, .Some(pos), 1.0)

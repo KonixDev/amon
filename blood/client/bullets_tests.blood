@@ -1,0 +1,192 @@
+/// Las balas del lado del que juega: qué se muestra en el acto, qué se descarta de lo que cuenta el servidor y qué sacude.
+namespace amon.client
+
+priv fn tick_count(g: Game, sound: u8) -> u32 {
+    let n: u32 = 0
+    for p in g.sounds.queue { if p.sound == sound { n += 1 } }
+    n
+}
+/// Ana con una 9 mm cargada, un pino a 6 m y piso llano.
+priv fn armed() -> Game {
+    let g = playing_game()
+    g.predictor.reset(0.0, 0.0, 0.0)
+    let tree = amon.nature.NearProp { resource_id: 77, kind: amon.worldgen.PropKind.PINE_A, x: 0.0, y: 0.0, z: -6.0, yaw: 0.0, scale: 1.0 }
+    g.scene.world.stand_in = .Some(StandIn { props: [tree] })
+    give(mut g, [amon.protocol.ItemId.PISTOL_9MM])
+    g.ui.inventory[0].extra = 12
+    g.last = 3000.0
+    frames(mut g, 3000.0, 3400.0)
+    let _ = sent_by(mut g)
+    g.sounds.queue.clear()
+    g
+}
+const LINE: amon.protocol.Vec3 = amon.protocol.Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+const EYE: amon.protocol.Vec3 = amon.protocol.Vec3 { x: 0.0, y: 1.6, z: 0.0 }
+
+test "la bala propia pega enseguida, y el aviso del servidor no la repite" {
+    let g = armed()
+    g.projectiles.shoot(amon.protocol.ItemId.PISTOL_9MM, EYE, LINE, amon.protocol.Vec3 {}, 3400.0)
+    g.bullets.remember(amon.protocol.ItemId.PISTOL_9MM, EYE, LINE, true, 3400.0)
+    frames(mut g, 3400.0, 3500.0)
+    assert g.bullets.shown == 1 && tick_count(g, Sound.WOOD) == 1
+    tell(mut g, .ImpactFx { kind: amon.protocol.ImpactKind.WOOD, pos: amon.protocol.Vec3 { x: 0.05, y: 1.58, z: -5.76 } }, 3600.0)
+    assert g.bullets.shown == 1 && tick_count(g, Sound.WOOD) == 1
+}
+
+test "la de otro se reconoce por su camino; un hachazo lejos del camino sigue siendo un hachazo" {
+    let g = armed()
+    tell(mut g, .ShotFx { shooter_id: 9, item: amon.protocol.ItemId.SMG, origin: EYE, dir: LINE }, 3400.0)
+    tell(mut g, .ImpactFx { kind: amon.protocol.ImpactKind.WOOD, pos: amon.protocol.Vec3 { x: 0.05, y: 1.58, z: -5.76 } }, 3450.0)
+    assert g.bullets.shown == 1
+    tell(mut g, .ImpactFx { kind: amon.protocol.ImpactKind.STONE, pos: amon.protocol.Vec3 { x: 8.0, y: 1.0, z: 3.0 } }, 3460.0)
+    assert g.bullets.shown == 1 && tick_count(g, Sound.STONE) == 1
+    // Un rato después ya no hay tiro que lo explique.
+    tell(mut g, .ImpactFx { kind: amon.protocol.ImpactKind.WOOD, pos: amon.protocol.Vec3 { x: 0.05, y: 1.58, z: -5.76 } }, 6000.0)
+    assert g.bullets.shown == 1
+}
+
+test "una flecha no es una bala: ni se recuerda ni deja agujero" {
+    let g = armed()
+    g.bullets.remember(amon.protocol.ItemId.BOW, EYE, LINE, false, 3400.0)
+    assert g.bullets.shot_to(amon.protocol.Vec3 { x: 0.0, y: 1.6, z: -5.0 }, 3401.0).is_none()
+}
+
+test "un tiro sacude la cabeza sin correr el centro de la pantalla, y con menos movimiento no la mueve" {
+    for calm in [false, true] {
+        let b = Body {}
+        b.blast(1.0, 1.0)
+        let most = CameraPose {}
+        for _ in 0..40 {
+            let p = b.step(BodyMotion {}, 1.0 / 60.0, calm)
+            assert p.pitch == 0.0 && p.yaw == 0.0
+            most = CameraPose { roll: most.roll.max(p.roll.abs()), back: most.back.max(p.back), wide: most.wide.max(p.wide), ..most }
+        }
+        if calm { assert most.roll == 0.0 && most.back == 0.0 && most.wide == 0.0 }
+        else { assert most.roll > 0.003 && most.roll < 0.02 && most.back > 0.01 && most.back < 0.04 && most.wide < 0.03 }
+        let last = b.step(BodyMotion {}, 1.0 / 60.0, calm)
+        assert last.roll.abs() < 0.0002 && last.back < 0.001
+    }
+}
+
+test "una ráfaga no suma sacudón sin tope, y apuntando sacude menos" {
+    let hip = Body {}
+    let eye = Body {}
+    let (a, b): (f64, f64) = (0.0, 0.0)
+    for i in 0..180 {
+        if i % 6 == 0 {
+            hip.blast(0.42, 1.0)
+            eye.blast(0.42, 1.0)
+        }
+        let p = hip.step(BodyMotion {}, 1.0 / 60.0, false)
+        let q = eye.step(BodyMotion { aiming: true }, 1.0 / 60.0, false)
+        if i < 60 { continue }
+        a = a.max(p.roll.abs())
+        b = b.max(q.roll.abs())
+    }
+    assert a < 0.012 && b < a * 0.6
+}
+
+test "si el servidor contesta antes que la bala dibujada, se muestra una sola vez y no queda nada volando" {
+    let g = armed()
+    g.projectiles.shoot(amon.protocol.ItemId.PISTOL_9MM, EYE, LINE, amon.protocol.Vec3 {}, 3400.0)
+    g.bullets.remember(amon.protocol.ItemId.PISTOL_9MM, EYE, LINE, true, 3400.0)
+    tell(mut g, .ImpactFx { kind: amon.protocol.ImpactKind.WOOD, pos: amon.protocol.Vec3 { x: 0.0, y: 1.6, z: -5.76 } }, 3401.0)
+    assert g.bullets.shown == 1 && g.projectiles.count() == 0
+    frames(mut g, 3401.0, 3700.0)
+    assert g.bullets.shown == 1 && tick_count(g, Sound.WOOD) == 1
+}
+
+test "un escopetazo: cada perdigón una vez, llegue antes o después el aviso" {
+    let .Some(gun) = amon.game.ranged_of(amon.protocol.ItemId.SHOTGUN) else { assert false }
+    for early in [false, true] {
+        let g = armed()
+        let ends: Vec<amon.protocol.Vec3> = []
+        for n in 0..gun.pellets {
+            // Abiertos parejo, todos contra el piso.
+            let k = n.to_f64() * 0.012
+            let dir = amon.protocol.Vec3 { x: k - 0.06, y: -0.30, z: -0.95 }
+            let long = length3(dir)
+            g.projectiles.shoot(gun.item, EYE, amon.protocol.Vec3 { x: dir.x / long, y: dir.y / long, z: dir.z / long }, amon.protocol.Vec3 {}, 3400.0)
+            let t = EYE.y / 0.30
+            ends.push(amon.protocol.Vec3 { x: dir.x * t, y: 0.0, z: dir.z * t })
+        }
+        g.bullets.remember(gun.item, EYE, amon.protocol.Vec3 { x: 0.0, y: -0.30, z: -0.954 }, true, 3400.0)
+        if !early { frames(mut g, 3400.0, 3600.0) }
+        for at in ends { tell(mut g, .ImpactFx { kind: amon.protocol.ImpactKind.DIRT, pos: at }, 3601.0) }
+        frames(mut g, 3601.0, 3900.0)
+        assert g.bullets.shown == gun.pellets && g.projectiles.count() == 0
+    }
+}
+
+test "un animal en el medio: lo de atrás no se marca" {
+    for there in [true, false] {
+        let g = armed()
+        g.scene.world.stand_in = .Some(StandIn { props: [amon.nature.NearProp { resource_id: 77, kind: amon.worldgen.PropKind.PINE_A, x: 0.0, y: 0.0, z: -30.0, yaw: 0.0, scale: 1.0 }] })
+        if there {
+            tell(mut g, .EntityEnter { id: 60, kind: amon.protocol.EntityKind.ANIMAL, name: "", pos: amon.protocol.Vec3 { x: 0.0, y: 0.6, z: -15.0 }, vel: amon.protocol.Vec3 {}, item: amon.protocol.AnimalKind.BEAR }, 3400.0)
+            for i in 0..g.beasts.len() {
+                g.beasts[i].seen = true
+                g.beasts[i].pose = amon.entities.PlayerView { x: 0.0, y: 0.6, z: -15.0, yaw: 0.0, pitch: 0.0, flags: 0, item: 0 }
+            }
+            assert g.beasts.len() == 1
+        }
+        assert g.someone_between(EYE, amon.protocol.Vec3 { x: 0.0, y: 1.6, z: -30.0 }) == there
+    }
+}
+
+test "un tiro con el origen en cualquier lado no se recuerda" {
+    let g = armed()
+    g.bullets.remember(amon.protocol.ItemId.SMG, amon.protocol.Vec3 { x: 1e9, y: 0.0, z: 0.0 }, LINE, false, 3400.0)
+    g.bullets.remember(amon.protocol.ItemId.SMG, EYE, amon.protocol.Vec3 {}, false, 3400.0)
+    assert g.bullets.shot_to(amon.protocol.Vec3 { x: 0.0, y: 1.6, z: -5.0 }, 3401.0).is_none()
+}
+
+/// Ana frente a un lago: el agua 1 m abajo de los pies, y el fondo a 3.
+priv fn by_the_lake() -> Game {
+    let g = armed()
+    g.scene.world.stand_in = .Some(StandIn { ground: -3.0, water: .Some(-1.0) })
+    g
+}
+/// Baja 1 m cada 2: del ojo al agua son 5,2 m, y al fondo, 9,2.
+const DOWN: amon.protocol.Vec3 = amon.protocol.Vec3 { x: 0.0, y: -0.4472135955, z: -0.894427191 }
+const BOTTOM: amon.protocol.Vec3 = amon.protocol.Vec3 { x: 0.0, y: -3.0, z: -9.2 }
+
+test "un tiro ajeno al agua salpica una sola vez, se lo haya visto volar o no" {
+    for flew in [false, true] {
+        let g = by_the_lake()
+        tell(mut g, .ShotFx { shooter_id: 9, item: amon.protocol.ItemId.SMG, origin: EYE, dir: DOWN }, 3400.0)
+        if flew {
+            let speed = 300.0
+            tell(mut g, .EntityEnter { id: 70, kind: amon.protocol.EntityKind.PROJECTILE, name: "", pos: EYE, vel: amon.protocol.Vec3 { x: 0.0, y: DOWN.y * speed, z: DOWN.z * speed }, item: amon.protocol.ItemId.SMG }, 3400.0)
+            frames(mut g, 3400.0, 3500.0)
+            assert g.bullets.wet == 1
+        }
+        tell(mut g, .ImpactFx { kind: amon.protocol.ImpactKind.DIRT, pos: BOTTOM }, 3510.0)
+        // El fondo no se muestra: solo el chorro, con un ruido.
+        assert g.bullets.wet == 1 && g.bullets.shown == 0 && tick_count(g, Sound.SPLASH) == 1
+    }
+}
+
+test "el tiro propio al agua salpica una sola vez, llegue antes o después el aviso" {
+    for early in [false, true] {
+        let g = by_the_lake()
+        g.projectiles.shoot(amon.protocol.ItemId.PISTOL_9MM, EYE, DOWN, amon.protocol.Vec3 {}, 3400.0)
+        g.bullets.remember(amon.protocol.ItemId.PISTOL_9MM, EYE, DOWN, true, 3400.0)
+        if !early { frames(mut g, 3400.0, 3600.0) }
+        tell(mut g, .ImpactFx { kind: amon.protocol.ImpactKind.DIRT, pos: BOTTOM }, 3601.0)
+        frames(mut g, 3601.0, 3900.0)
+        assert g.bullets.wet == 1 && g.bullets.shown == 0 && g.projectiles.count() == 0
+    }
+}
+
+test "la marca se apoya en las tablas y no en el borde del marco: el frente y el fondo de la pared no son iguales" {
+    let wall = amon.protocol.BuildPiece { id: 1, piece: amon.protocol.PieceKind.WALL, tier: amon.protocol.Tier.WOOD, pos: amon.protocol.Vec3 {}, yaw: 0.0, hp: 100, owner: 1 }
+    let ahead = amon.gfx.vec3(0.0, 0.0, 1.0)
+    assert skin_depth(wall, ahead) == 0.105 && skin_depth(wall, ahead.scale(-1.0)) == 0.022
+    // Girada un cuarto de vuelta, el frente mira a +x.
+    let turned = amon.protocol.BuildPiece { yaw: std.f64.PI / 2.0, ..wall }
+    assert skin_depth(turned, amon.gfx.vec3(1.0, 0.0, 0.0)) == 0.105 && skin_depth(turned, ahead) == 0.0
+    // El canto y el techo quedan como están; un piso no es una pared.
+    assert skin_depth(wall, amon.gfx.vec3(1.0, 0.0, 0.0)) == 0.0 && skin_depth(wall, amon.gfx.vec3(0.0, 1.0, 0.0)) == 0.0
+    assert skin_depth(amon.protocol.BuildPiece { piece: amon.protocol.PieceKind.FLOOR, ..wall }, ahead) == 0.0
+}

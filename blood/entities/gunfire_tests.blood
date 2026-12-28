@@ -1,0 +1,119 @@
+/// Fogonazo, humo, chispas, marcas de bala y vainas.
+namespace amon.entities
+
+priv fn hit_on(kind: u8, on: HoleOn) -> BulletHit { BulletHit { kind, at: amon.gfx.vec3(1.0, 2.0, 3.0), normal: amon.gfx.vec3(0.0, 0.0, 1.0), way: amon.gfx.vec3(0.0, 0.0, -1.0), on } }
+
+test "toda arma de fuego tiene fogonazo, luz y humo; las de cuerda, nada de eso" {
+    for item in 1u8..76 {
+        let b = blaze_of(item)
+        assert amon.game.is_firearm(item) == (b.size > 0.0 && b.light > 0.0 && b.smoke > 0.0)
+        assert b.shake >= 0.0 && b.shake <= 1.0
+        if amon.game.ranged_of(item).is_some() { assert b.shake > 0.0 }
+    }
+}
+
+test "una marca se queda en su pared, apoyada y derecha, hasta que la pared se va" {
+    let g = Gunfire.new()
+    g.hit(hit_on(amon.protocol.ImpactKind.WOOD, .Piece(7)), 0.0)
+    g.hit(hit_on(amon.protocol.ImpactKind.STONE, .Piece(8)), 0.0)
+    g.hit(hit_on(amon.protocol.ImpactKind.METAL, .Prop(7)), 0.0)
+    assert g.hole_count() == 3
+    let m = g.holes[0].matrix
+    // La veta para arriba, mirando para afuera, y apenas despegada.
+    assert (m.m[5] - 1.0).abs() < 1e-9 && (m.m[10] - 1.0).abs() < 1e-9 && m.m[14] > 3.0 && m.m[14] < 3.02
+    g.forget(.Piece(7))
+    assert g.hole_count() == 2
+    g.forget(.Prop(7))
+    assert g.hole_count() == 1
+    for _ in 0..700 { g.step(0.2) }
+    assert g.hole_count() == 0
+}
+
+test "la carne y lo que no se puede marcar no dejan agujero" {
+    let g = Gunfire.new()
+    g.hit(hit_on(amon.protocol.ImpactKind.FLESH, .Ground), 0.0)
+    g.hit(BulletHit { marks: false, ..hit_on(amon.protocol.ImpactKind.METAL, .Ground) }, 0.0)
+    assert g.hole_count() == 0
+}
+
+test "una marca en el piso o en el techo también tiene lado: ningún número roto" {
+    let g = Gunfire.new()
+    for n in [amon.gfx.vec3(0.0, 1.0, 0.0), amon.gfx.vec3(0.0, -1.0, 0.0), amon.gfx.vec3(1.0, 0.0, 0.0)] { g.hit(BulletHit { normal: n, ..hit_on(amon.protocol.ImpactKind.WOOD, .Ground) }, 0.0) }
+    for i in 0..3 { for v in g.holes[i].matrix.m { assert v.is_finite() } }
+    for i in 0..3 { assert amon.gfx.vec3(g.holes[i].matrix.m[0], g.holes[i].matrix.m[1], g.holes[i].matrix.m[2]).length() > 0.99 }
+}
+
+test "una ráfaga larga de muchos no pasa ningún cupo" {
+    let g = Gunfire.new()
+    let d = Debris.new()
+    for n in 0..4000 {
+        let hit = hit_on((1 + n % 5).to_u8(), .Ground)
+        g.fire_other(amon.protocol.ItemId.SHOTGUN, hit.at, hit.normal, 5.0)
+        g.hit(hit, 0.0)
+        d.bullet(hit)
+        d.splash(hit.at, 1.0)
+        d.eject(amon.protocol.ItemId.SMG, hit.at, hit.normal, amon.gfx.Vec3 {})
+        g.step(0.005)
+    }
+    let (smoke, sparks): (u64, u64) = (0, 0)
+    for w in g.wisps { if w.left > 0.0 { smoke += 1 } }
+    for s in g.sparks { if s.left > 0.0 { sparks += 1 } }
+    assert g.hole_count() == HOLE_LIMIT[1] && smoke > 8 && smoke <= SMOKE_LIMIT[1] && sparks > 8 && sparks <= SPARK_LIMIT[1]
+    assert d.count() <= BIT_LIMIT[1]
+}
+
+test "las chispas salen de la pared, nunca para adentro, y se apagan" {
+    let g = Gunfire.new()
+    g.hit(hit_on(amon.protocol.ImpactKind.METAL, .Ground), 0.0)
+    let lit: u32 = 0
+    for s in g.sparks {
+        if s.left <= 0.0 { continue }
+        lit += 1
+        assert s.vel.z > 0.0
+    }
+    assert lit == 16
+    for _ in 0..60 { g.step(1.0 / 60.0) }
+    for s in g.sparks { assert s.left <= 0.0 }
+}
+
+test "las vainas de cada arma caen, se acuestan y se quedan quietas" {
+    for item in [amon.protocol.ItemId.PISTOL_9MM, amon.protocol.ItemId.ASSAULT_RIFLE, amon.protocol.ItemId.SHOTGUN] {
+        let d = Debris.new()
+        d.patch = Patch { y: 0.0 }
+        d.eject(item, amon.gfx.vec3(0.0, 1.5, 0.0), amon.gfx.vec3(1.0, 0.75, 0.0), amon.gfx.vec3(0.0, 0.0, -4.0))
+        let kind = d.bits[0].kind
+        assert (kind == SHELL) == (item == amon.protocol.ItemId.SHOTGUN)
+        for _ in 0..240 { d.step(1.0 / 60.0) }
+        let b = d.bits[0]
+        assert b.left > 0.0 && b.touched && b.at.y < 0.05 && b.vel.length() < 0.3
+        // Se fue para adelante con quien corría, y quedó de costado.
+        assert b.at.z < -0.8 && b.at.x > 0.4
+        assert amon.gfx.vec3(0.0, 1.0, 0.0).rotate(b.turn).y.abs() < 0.1
+        assert d.taps.len() == 1
+    }
+}
+
+test "las imágenes: el fogonazo se apaga en el borde y cada marca tiene su agujero oscuro" {
+    for look in 0..FLASH_LOOKS {
+        let p = blaze_pixels(look)
+        let side = FLASH_PIXELS
+        assert p.len() == side * side * 4
+        for k in 0..side { assert p[k * 4 + 3] == 0 && p[(k * side) * 4 + 3] == 0 }
+        assert p[(side / 2 * side + side / 2) * 4 + 3] > 240
+    }
+    for kind in 0..HOLE_KINDS {
+        let (color, bumps) = hole_pixels(kind)
+        let middle = (HOLE_PIXELS / 2 * HOLE_PIXELS + HOLE_PIXELS / 2) * 4
+        assert color[middle] < 70 && color[middle + 3] > 200 && bumps.len() == color.len()
+        for k in 0..HOLE_PIXELS { assert color[k * 4 + 3] < 12 && color[(k * HOLE_PIXELS) * 4 + 3] < 12 }
+    }
+}
+
+test "alumbran los tiros más cercanos, no los últimos, y las balas contra un metal no los pisan" {
+    let g = Gunfire.new()
+    for away in [5.0f64, 200.0, 40.0, 30.0, 20.0, 90.0] { g.fire_other(amon.protocol.ItemId.SMG, amon.gfx.vec3(away, 0.0, 0.0), amon.gfx.vec3(0.0, 0.0, -1.0), away) }
+    for _ in 0..12 { g.hit(hit_on(amon.protocol.ImpactKind.METAL, .Ground), 0.0) }
+    assert g.lit_near(amon.gfx.Vec3 {}) == [0u64, 4, 3]
+    for _ in 0..10 { g.step(0.02) }
+    assert g.lit_near(amon.gfx.Vec3 {}).is_empty()
+}

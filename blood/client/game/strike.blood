@@ -9,6 +9,8 @@ const EAGER_MS: f64 = 220.0
 const WHOOSH_MS: f64 = 110.0
 /// Lo que se espera el aviso del servidor de un golpe ya mostrado, y a cuánto puede caer del lugar que se vio acá.
 const ECHO_MS: f64 = 1500.0
+/// Los que se recuerdan a la vez: dos escopetazos, con un aviso por perdigón.
+const SEEN_HITS: u64 = 24
 const ECHO_REACH: f64 = 0.9
 const ECHO_REACH_ALIVE: f64 = 1.8
 /// Mismos números que el servidor para juntar un arbusto.
@@ -40,8 +42,6 @@ pub struct Struck {
     pub prop: u8 = 255
     /// Es de los que juntan: en un tronco deja el corte.
     pub carves: bool = false
-    /// Fue una bala, no una herramienta.
-    pub bullet: bool = false
 }
 
 /// Todo lo del golpe propio que se guarda de un cuadro a otro. Cupos fijos.
@@ -49,7 +49,7 @@ pub struct Strikes {
     pub blow: Option<Blow> = .None
     pub spot: Option<SpotSeen> = .None
     eager_until: f64 = -1.0
-    echoes: [Echo; 6] = [Echo {}; 6]
+    echoes: [Echo; 24] = [Echo {}; 24]
     next_echo: u64 = 0
     near: Vec<amon.nature.NearProp> = []
     /// Para las pruebas y la medición: cuántos se mostraron y cuándo fue el último, en ms.
@@ -309,7 +309,7 @@ priv fn Game.gather_near(mut g: Game, at: amon.protocol.Vec3, reach: f64) {
     for v in g.scene.world.views { v.props_near(at.x - reach, at.z - reach, at.x + reach, at.z + reach, mut g.strikes.near) }
 }
 
-priv fn Game.prop_kind(mut g: Game, id: u32, at: amon.protocol.Vec3) -> Option<u8> {
+pub fn Game.prop_kind(mut g: Game, id: u32, at: amon.protocol.Vec3) -> Option<u8> {
     g.gather_near(at, PROP_REACH)
     for p in g.strikes.near { if p.resource_id == id { return .Some(p.kind) } }
     .None
@@ -343,15 +343,19 @@ priv fn bulk_of(kind: u8) -> (f64, f64, f64) {
 }
 
 /// Dónde le da el rayo a un animal vivo, antes de `limit` metros.
-priv fn Game.beast_struck(g: Game, ray: amon.sim.Ray, limit: f64) -> Option<amon.protocol.Vec3> {
+pub fn Game.beast_struck(g: Game, ray: amon.sim.Ray, limit: f64) -> Option<amon.protocol.Vec3> {
     let best = std.f64.min(ray.max, limit)
     let found: Option<amon.protocol.Vec3> = .None
     for b in g.beasts {
         if !b.seen || b.is_dead() || (b.pose.x - ray.ox).hypot(b.pose.z - ray.oz) > ray.max + 1.0 { continue }
         let (long, tall, thick) = bulk_of(b.kind)
         let (sin, cos) = b.pose.yaw.sin_cos()
+        // El brazo se mira entero; un tiro, solo donde pasa al lado del animal: repartido en todo el camino se lo saltearía.
+        let beside = (b.pose.x - ray.ox) * ray.dx + (b.pose.y + tall - ray.oy) * ray.dy + (b.pose.z - ray.oz) * ray.dz
+        let (start, length): (f64, f64) = if ray.max <= 4.0 { (0.0, ray.max) } else { (beside - long - thick - 0.3, (long + thick + 0.3) * 2.0) }
         for k in 0u64..12 {
-            let t = ray.max * (k + 1).to_f64() / 12.0
+            let t = start + length * (k + 1).to_f64() / 12.0
+            if t <= 0.0 { continue }
             if t >= best { break }
             let x = ray.ox + ray.dx * t - b.pose.x
             let y = ray.oy + ray.dy * t - b.pose.y
@@ -413,14 +417,14 @@ priv fn Game.tap_hammer(mut g: Game, now: f64) {
 
 // ——— El eco del servidor ———
 
-priv fn Game.remember_echo(mut g: Game, s: Struck, now: f64) {
+pub fn Game.remember_echo(mut g: Game, s: Struck, now: f64) {
     g.strikes.echoes[g.strikes.next_echo] = Echo { kind: s.kind, at: s.solid ?? s.at, until: now + ECHO_MS }
-    g.strikes.next_echo = (g.strikes.next_echo + 1) % 6
+    g.strikes.next_echo = (g.strikes.next_echo + 1) % SEEN_HITS
 }
 
 /// ¿Es el aviso de un golpe que ya se mostró? Cada uno se gasta una vez.
 pub fn Game.is_echo(mut g: Game, kind: u8, at: amon.protocol.Vec3, now: f64) -> bool {
-    for i in 0u64..6 {
+    for i in 0..SEEN_HITS {
         let e = g.strikes.echoes[i]
         if e.until < now || e.kind != kind { continue }
         let reach = if kind == amon.protocol.ImpactKind.FLESH { ECHO_REACH_ALIVE } else { ECHO_REACH }

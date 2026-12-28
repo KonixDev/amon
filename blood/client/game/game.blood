@@ -69,6 +69,8 @@ pub struct Game {
     pub rooms: Rooms = Rooms {}
     /// El golpe propio en curso, el punto marcado y los avisos por descartar (`strike.blood`).
     pub strikes: Strikes = Strikes {}
+    /// Los tiros que se vieron salir y las balas que llegan (`bullets.blood`).
+    pub bullets: Bullets = Bullets {}
     /// Forzar, tapas y botín (`handling.blood`).
     pub handling: Handling = Handling {}
     /// Quién está comiendo, tomando o curándose, para los ruidos (`uses.blood`).
@@ -118,6 +120,8 @@ pub struct Game {
     /// El campo de visión de Opciones; apuntando se achica en la misma proporción.
     pub fov_chosen: f64 = FOV
     priv body: Body = Body {}
+    /// Lo que el cuerpo corrió la cámara en el último cuadro.
+    pose: CameraPose = CameraPose {}
     priv was_grounded: bool = true
     priv was_sliding: bool = false
     priv was_climbing: bool = false
@@ -154,9 +158,6 @@ pub struct Game {
     priv drawn: Vec<DrawnProjectile> = []
     priv falls: Vec<amon.nature.FallEvent> = []
     priv taps: Vec<amon.gfx.Vec3> = []
-    /// Los últimos tiros, propios y ajenos: dicen qué impacto es de una bala.
-    flights: [Flight; 64] = [Flight {}; 64]
-    next_flight: u64 = 0
 }
 
 /// Un número que no se repite hasta los 2^28, para las animaciones de la interfaz.
@@ -757,16 +758,18 @@ pub fn Game.shoot(mut g: Game, weapon: amon.game.WeaponDef, now: f64, clicked: b
     let patch = ground_patch(mut g.scene.world, s.x, s.y, s.z)
     // Sobre un piso construido, el casquillo cae en el piso.
     if s.grounded && s.y > patch.y + 0.12 { patch = amon.entities.Patch { y: s.y, gx: 0.0, gz: 0.0, ..patch } }
+    g.bullets.remember(weapon.item, origin, dir, true, now)
     for e in mut g.entities {
         e.set_patch(patch)
+        e.set_going(s.vx, s.vy, s.vz)
         e.shoot()
     }
-    g.remember_flight(weapon.item, origin, dir, now)
     g.hear_shot(weapon.item, 0, origin, now)
     let chance = g.random.next() * 2.0 - 1.0
     let kick = g.recoil.shoot(weapon.item, weapon.recoil_pitch, weapon.recoil_yaw, s.crouching, chance)
     // Además de lo que corre la puntería, la cabeza acusa el golpe y vuelve sola.
     g.body.recoil(std.f64.min(weapon.recoil_pitch * 9.0, 0.5), if kick < 0.0 { -1.0 } else { 1.0 })
+    g.body.blast(amon.entities.blaze_of(weapon.item).shake, if kick < 0.0 { -1.0 } else { 1.0 })
 }
 
 // ——— Pasos y cuadros ———
@@ -775,6 +778,7 @@ priv fn stride_of(speed: f64) -> f64 { if speed > 4.0 { 2.1 } else { 1.45 } }
 
 pub fn Game.step(mut g: Game, now: f64) {
     g.projectiles.step(STEP, mut g.scene.world, now, mut g.scratch)
+    g.land_bullets(now)
     if g.dead || !g.conn.online() {
         let _ = g.controls.take_click()
         let _ = g.controls.take_other_click()
@@ -1088,12 +1092,15 @@ pub fn Game.frame(mut g: Game, time: f64, now: f64) -> f64 {
     let wading = !body.in_water && amon.sim.water_at(mut g.scene.world, body.x, body.y, body.z) is .Some(level) && level > body.y + 0.1
     let motion = BodyMotion { vx: body.vx, vz: body.vz, yaw, grounded: body.grounded, swimming: body.in_water, crouching: body.crouching, aiming: g.ui.aiming, wading, sliding: body.sliding, climbing: body.climbing }
     let pose = if g.dead { CameraPose {} } else { g.body.step(motion, dt, g.calm) }
+    g.pose = pose
     // Cada media vuelta apoya un pie.
     if !g.dead && (old_phase * 2.0).floor() != (g.body.phase * 2.0).floor() { g.footstep() }
     for v in mut g.scene.world.views {
         v.set_roll(pose.roll)
         v.set_aim(if g.dead { 0.0 } else { amon.entities.aim_curve(g.sight) })
-        v.set_camera(view.x + yaw.cos() * pose.right, eyes + pose.up, view.z - yaw.sin() * pose.right, yaw + pose.yaw, (pitch + pose.pitch).clamp(-1.56, 1.56), whole_of(g.fov * 10.0) / 10.0)
+        // El empujón de un tiro echa la cabeza para atrás, derecho: lo que está en la mira no se corre.
+        let away = pose.back * pitch.cos()
+        v.set_camera(view.x + yaw.cos() * pose.right + yaw.sin() * away, eyes + pose.up - pitch.sin() * pose.back, view.z - yaw.sin() * pose.right + yaw.cos() * away, yaw + pose.yaw, (pitch + pose.pitch).clamp(-1.56, 1.56), whole_of(g.fov * (1.0 + pose.wide) * 10.0) / 10.0)
     }
     g.sounds.listen(view.x, eyes, view.z, yaw)
     g.sounds.tick(dt)

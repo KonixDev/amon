@@ -1,0 +1,280 @@
+/// Dónde pegó cada bala. La propia se muestra en el mismo paso en que llega, contra lo que hay quieto y con la cara que tocó; el
+/// servidor sigue siendo quien decide a quién le dio, y su aviso de lo que ya se vio se descarta como los de `strike.blood`.
+/// La de los demás espera el aviso: `ImpactFx` no dice de qué es, así que se lo busca en el camino de los tiros que se vieron salir.
+namespace amon.client
+
+/// Lo que dura el aviso de que uno acertó; el que mata, más.
+const HIT_MARK_MS: f64 = 350.0
+const KILL_MARK_MS: f64 = 650.0
+/// Más que esto no vuela ninguna bala; se recuerda lo que tiran cuatro automáticas en ese rato.
+const SHOT_MS: f64 = 1800.0
+const SHOTS: u64 = 64
+/// Cuánto antes y cuánto después de lo que tarda la bala puede llegar el aviso, por la red: más tarde es el hacha de alguien.
+const EARLY_MS: f64 = 200.0
+const LATE_MS: f64 = 700.0
+/// A cuánto del camino puede caer.
+const SHOT_WIDE: f64 = 0.35
+/// Además de lo que abre el arma: lo que cae la bala en el camino.
+const SHOT_CONE: f64 = 0.012
+/// El rayo que busca qué cara tocó arranca a esto de donde pegó.
+const LAST_STRETCH: f64 = 2.0
+/// El tronco está medido hasta acá: más arriba la marca no sabe dónde apoyarse.
+const TRUNK_KNOWN: f64 = 3.1
+/// Un perdigón contra una bala.
+const PELLET_POWER: f64 = 0.62
+/// Más lejos que esto una marca no se ve: solo el polvo.
+const MARK_REACH: f64 = 120.0
+/// El chorro de una bala ajena y el que se deduce de su aviso son el mismo si caen a menos de esto.
+const SAME_SPLASH: f64 = 1.5
+
+@derive(Copy)
+pub struct SeenShot { item: u8 = 0, from: amon.protocol.Vec3 = amon.protocol.Vec3 {}, dir: amon.protocol.Vec3 = amon.protocol.Vec3 {}, speed: f64 = 1.0, at: f64 = -10_000.0, cone: f64 = 0.0, own: bool = false }
+/// El chorro de una bala ajena que todavía espera su aviso.
+@derive(Copy)
+pub struct SeenSplash { at: amon.protocol.Vec3 = amon.protocol.Vec3 {}, until: f64 = -1.0 }
+pub struct Bullets {
+    shots: [SeenShot; 64] = [SeenShot {}; 64]
+    next: u64 = 0
+    landed: Vec<Landing> = []
+    splashes: Vec<Splash> = []
+    wets: [SeenSplash; 64] = [SeenSplash {}; 64]
+    next_wet: u64 = 0
+    /// Para las pruebas: balas mostradas y entradas al agua.
+    pub shown: u32 = 0
+    pub wet: u32 = 0
+}
+
+/// Un tiro que salió recién. El de otro llega de la red: `dir` puede no medir uno, y `from` estar en cualquier lado.
+pub fn Bullets.remember(mut b: Bullets, item: u8, from: amon.protocol.Vec3, dir: amon.protocol.Vec3, own: bool, now: f64) {
+    let .Some(w) = amon.game.ranged_of(item) else { return }
+    let long = length3(dir)
+    if !amon.game.is_firearm(item) || !is_near_world(from) || !(long > 0.001 && long < 1000.0) { return }
+    b.shots[b.next] = SeenShot { item, from, dir: amon.protocol.Vec3 { x: dir.x / long, y: dir.y / long, z: dir.z / long }, speed: w.speed, at: now, cone: SHOT_CONE + w.spread_hip.max(w.spread_aim), own }
+    b.next = (b.next + 1) % SHOTS
+}
+/// El tiro que pudo haber caído en `at` a esta hora: el que pasa más cerca.
+pub fn Bullets.shot_to(b: Bullets, at: amon.protocol.Vec3, now: f64) -> Option<SeenShot> {
+    let best: Option<SeenShot> = .None
+    let nearest: f64 = 1.0
+    for s in b.shots {
+        if now - s.at > SHOT_MS { continue }
+        let (x, y, z) = (at.x - s.from.x, at.y - s.from.y, at.z - s.from.z)
+        let along = x * s.dir.x + y * s.dir.y + z * s.dir.z
+        let late = now - s.at - along / s.speed * 1000.0
+        if along <= 0.0 || late < -EARLY_MS || late > LATE_MS { continue }
+        let off = (x - s.dir.x * along).hypot(y - s.dir.y * along).hypot(z - s.dir.z * along) / (SHOT_WIDE + along * s.cone)
+        if off < nearest {
+            nearest = off
+            best = .Some(s)
+        }
+    }
+    best
+}
+
+fn power_of(item: u8) -> f64 {
+    if amon.game.ranged_of(item) is .Some(w) && w.pellets > 1 { PELLET_POWER } else if item == amon.protocol.ItemId.BOLT_RIFLE { 1.3 } else { 1.0 }
+}
+priv fn way_between(a: amon.protocol.Vec3, b: amon.protocol.Vec3) -> amon.gfx.Vec3 { amon.gfx.vec3(b.x - a.x, b.y - a.y, b.z - a.z).normalize() }
+
+/// Las balas y el agua del último paso.
+pub fn Game.land_bullets(mut g: Game, now: f64) {
+    std.mem.swap(mut g.bullets.landed, mut g.projectiles.landed)
+    std.mem.swap(mut g.bullets.splashes, mut g.projectiles.splashes)
+    g.projectiles.landed.clear()
+    g.projectiles.splashes.clear()
+    for i in 0..g.bullets.splashes.len() {
+        let s = g.bullets.splashes[i]
+        g.show_splash(s, now)
+        if s.own || !amon.game.is_firearm(s.item) { continue }
+        g.bullets.wets[g.bullets.next_wet] = SeenSplash { at: s.at, until: now + SHOT_MS }
+        g.bullets.next_wet = (g.bullets.next_wet + 1) % SHOTS
+    }
+    for i in 0..g.bullets.landed.len() {
+        let l = g.bullets.landed[i]
+        let at = amon.protocol.Vec3 { x: l.hit.x, y: l.hit.y, z: l.hit.z }
+        // Había alguien en el medio: eso lo dice el servidor.
+        if g.someone_between(l.from, at) { continue }
+        let kind = g.made_of(l.hit)
+        if l.wet {
+            // Se perdió en el agua: el aviso del fondo no se muestra.
+            g.remember_echo(Struck { kind, at }, now)
+            continue
+        }
+        g.bullet_hit(kind, l.hit, l.from, l.item, now)
+        g.remember_echo(Struck { kind, at }, now)
+    }
+}
+
+priv fn Game.show_splash(mut g: Game, s: Splash, now: f64) {
+    g.bullets.wet += 1
+    let power = if amon.game.is_firearm(s.item) { power_of(s.item) } else { 0.35 }
+    for e in mut g.entities { e.splash(amon.gfx.vec3(s.at.x, s.at.y, s.at.z), power) }
+    // Un escopetazo es un solo ruido.
+    if now - g.heard[Sound.SPLASH] < SAME_HIT_MS { return }
+    g.heard[Sound.SPLASH] = now
+    g.sounds.play_at(Sound.SPLASH, .Some(s.at), 0.5 + power * 0.4, 1.35)
+}
+
+/// El aviso de una bala que terminó en `bottom`, bajo el agua: el servidor pudo resolverla antes de que acá se la viera entrar.
+priv fn Game.splash_told(mut g: Game, shot: SeenShot, bottom: amon.protocol.Vec3, level: f64, now: f64) {
+    // Tiró desde abajo del agua: no cruzó nada.
+    if shot.from.y <= level { return }
+    let k = (shot.from.y - level) / (shot.from.y - bottom.y)
+    let at = amon.protocol.Vec3 { x: shot.from.x + (bottom.x - shot.from.x) * k, y: level, z: shot.from.z + (bottom.z - shot.from.z) * k }
+    for i in 0..SHOTS {
+        let w = g.bullets.wets[i]
+        if shot.own || w.until < now || (w.at.x - at.x).hypot(w.at.z - at.z) > SAME_SPLASH { continue }
+        g.bullets.wets[i].until = -1.0
+        return
+    }
+    g.show_splash(Splash { item: shot.item, at, own: shot.own }, now)
+}
+
+/// ¿Pasó por el cuerpo de alguien o de un animal, tal como se los ve?
+pub fn Game.someone_between(mut g: Game, from: amon.protocol.Vec3, to: amon.protocol.Vec3) -> bool {
+    let ray = amon.sim.ray_between(from.x, from.y, from.z, to.x, to.y, to.z)
+    let hit = amon.sim.RayHit {}
+    for r in g.remotes {
+        if !r.seen || r.pose.flags & amon.protocol.PlayerFlag.DEAD != 0 { continue }
+        if amon.sim.raycast_player(amon.sim.PlayerPose { x: r.pose.x, y: r.pose.y, z: r.pose.z, crouching: r.pose.flags & amon.protocol.PlayerFlag.CROUCHING != 0 }, r.id, ray, mut hit) { return true }
+    }
+    g.beast_struck(ray, ray.max).is_some()
+}
+
+/// `ImpactKind` de algo quieto, con las mismas reglas que el servidor.
+priv fn Game.made_of(mut g: Game, hit: amon.sim.RayHit) -> u8 {
+    match hit.kind {
+        amon.sim.HitKind.TERRAIN => amon.protocol.ImpactKind.DIRT
+        amon.sim.HitKind.CYLINDER => amon.game.impact_of_resource(g.prop_kind(hit.id, amon.protocol.Vec3 { x: hit.x, y: hit.y, z: hit.z }) ?? amon.worldgen.PropKind.PINE_A)
+        _ => if g.scene.world.find_piece(hit.id) is .Some(p) { amon.game.impact_of_piece(p.piece, p.tier) } else { amon.protocol.ImpactKind.STONE }
+    }
+}
+
+/// El aviso del servidor de algo que acá no se mostró. `false` = no fue una bala.
+pub fn Game.bullet_told(mut g: Game, kind: u8, pos: amon.protocol.Vec3, now: f64) -> bool {
+    if kind == amon.protocol.ImpactKind.EXPLOSION || !is_near_world(pos) { return false }
+    let .Some(shot) = g.bullets.shot_to(pos, now) else { return false }
+    // De cerca el servidor puede contestar antes de que la bala dibujada llegue.
+    // Sin ninguna en el aire, la propia ya se vio entera.
+    let seen_wet = if shot.own { g.projectiles.land_own(pos) ?? true } else { false }
+    if kind == amon.protocol.ImpactKind.FLESH {
+        g.show_bullet(Struck { kind, at: pos }, amon.gfx.vec3(-shot.dir.x, -shot.dir.y, -shot.dir.z), shot.from, shot.item, .Ground, false, now)
+        return true
+    }
+    // El fondo del agua no se ve saltar: se ve el chorro arriba.
+    if amon.sim.water_at(mut g.scene.world, pos.x, pos.y, pos.z) is .Some(level) && level > pos.y + 0.05 {
+        if !seen_wet { g.splash_told(shot, pos, level, now) }
+        return true
+    }
+    // Qué cara tocó: el mismo tiro, contra lo que se tiene acá.
+    let way = way_between(shot.from, pos)
+    let hit = amon.sim.RayHit {}
+    let back = std.f64.min(LAST_STRETCH, length3(amon.protocol.Vec3 { x: pos.x - shot.from.x, y: pos.y - shot.from.y, z: pos.z - shot.from.z }))
+    let ray = amon.sim.ray_between(pos.x - way.x * back, pos.y - way.y * back, pos.z - way.z * back, pos.x + way.x * 0.4, pos.y + way.y * 0.4, pos.z + way.z * 0.4)
+    let _ = amon.sim.raycast_world(mut g.scene.world, ray, mut hit, mut g.scratch)
+    if hit.kind == amon.sim.HitKind.NONE || (hit.x - pos.x).hypot(hit.y - pos.y).hypot(hit.z - pos.z) > 0.6 {
+        g.show_bullet(Struck { kind, at: pos }, way.scale(-1.0), shot.from, shot.item, .Ground, false, now)
+        return true
+    }
+    g.bullet_hit(kind, hit, shot.from, shot.item, now)
+    true
+}
+
+/// Cuánto más adentro que su choque está la cara que se ve de una pared: el marco llega al borde, las tablas y la chapa no.
+/// Medido en `models/build`, hasta lo que más sobresale de las tablas y de las ondas: el frente (+z) no es igual al fondo.
+fn skin_depth(p: amon.protocol.BuildPiece, normal: amon.gfx.Vec3) -> f64 {
+    match p.piece {
+        amon.protocol.PieceKind.WALL | amon.protocol.PieceKind.HALF_WALL | amon.protocol.PieceKind.DOOR_FRAME | amon.protocol.PieceKind.WINDOW_FRAME => {}
+        _ => { return 0.0 }
+    }
+    let facing = normal.x * p.yaw.sin() + normal.z * p.yaw.cos()
+    if facing.abs() < 0.9 { return 0.0 }
+    match p.tier {
+        amon.protocol.Tier.WOOD => if facing > 0.0 { 0.105 } else { 0.022 }
+        // Atrás tiene parches que llegan al borde.
+        amon.protocol.Tier.METAL => if facing > 0.0 { 0.095 } else { 0.0 }
+        amon.protocol.Tier.TWIG => if facing > 0.0 { 0.06 } else { 0.05 }
+        _ => 0.02
+    }
+}
+
+/// Una bala contra `hit`: se la apoya en lo que se dibuja, que no siempre está justo en su forma de choque.
+priv fn Game.bullet_hit(mut g: Game, kind: u8, hit: amon.sim.RayHit, from: amon.protocol.Vec3, item: u8, now: f64) {
+    let solid = amon.protocol.Vec3 { x: hit.x, y: hit.y, z: hit.z }
+    let normal = amon.gfx.vec3(hit.nx, hit.ny, hit.nz)
+    if normal.length() < 0.5 { normal = way_between(from, solid).scale(-1.0) }
+    let s = Struck { kind, at: solid }
+    if hit.kind == amon.sim.HitKind.BOX {
+        let .Some(p) = g.scene.world.find_piece(hit.id) else {
+            g.show_bullet(s, normal, from, item, .Ground, true, now)
+            return
+        }
+        // Sigue de largo hasta las tablas o la chapa, sin alejarse de más si entra muy de costado.
+        let deep = skin_depth(p, normal)
+        let way = way_between(from, solid)
+        let far = deep / (-way.dot(normal)).max(0.35)
+        s = Struck { at: amon.protocol.Vec3 { x: solid.x + way.x * far, y: solid.y + way.y * far, z: solid.z + way.z * far }, ..s }
+        g.show_bullet(s, normal, from, item, .Piece(hit.id), true, now)
+        return
+    }
+    if hit.kind != amon.sim.HitKind.CYLINDER {
+        g.show_bullet(s, normal, from, item, .Ground, true, now)
+        return
+    }
+    let prop = g.prop_kind(hit.id, solid) ?? amon.worldgen.PropKind.PINE_A
+    s = Struck { solid: .Some(solid), resource_id: hit.id, prop, ..s }
+    // Un auto, un bote o un barril no son un cilindro ni una bola: saltan chispas, pero una marca quedaría en el aire.
+    if prop >= amon.worldgen.PropKind.BARREL && prop != amon.worldgen.PropKind.POLE {
+        g.show_bullet(s, normal, from, item, .Prop(hit.id), false, now)
+        return
+    }
+    let face: Option<amon.nature.Face> = .None
+    for v in g.scene.world.views { face = v.face_of(hit.id, amon.gfx.vec3(from.x, from.y, from.z), amon.gfx.vec3(solid.x, solid.y, solid.z), 0.05) }
+    let .Some(f) = face else {
+        g.show_bullet(s, normal, from, item, .Prop(hit.id), false, now)
+        return
+    }
+    s = Struck { at: amon.protocol.Vec3 { x: f.at.x, y: f.at.y, z: f.at.z }, ..s }
+    let height: f64 = 0.0
+    for v in g.scene.world.views { if v.resource_at(hit.id) is .Some(root) { height = f.at.y - root.y } }
+    // Rozó la forma de choque sin tocar la piedra que se ve, o pegó en lo alto de un tronco: salta, pero no hay dónde marcar.
+    let marks = f.facing > 0.0 && (kind != amon.protocol.ImpactKind.WOOD || height < TRUNK_KNOWN)
+    g.bullet_on(s, f.normal, f.up, from, item, .Prop(hit.id), marks, now)
+}
+
+priv fn Game.show_bullet(mut g: Game, s: Struck, normal: amon.gfx.Vec3, from: amon.protocol.Vec3, item: u8, on: amon.entities.HoleOn, marks: bool, now: f64) {
+    g.bullet_on(s, normal, amon.gfx.vec3(0.0, 1.0, 0.0), from, item, on, marks, now)
+}
+priv fn Game.bullet_on(mut g: Game, s: Struck, normal: amon.gfx.Vec3, grain: amon.gfx.Vec3, from: amon.protocol.Vec3, item: u8, on: amon.entities.HoleOn, marks: bool, now: f64) {
+    if !is_near_world(s.at) { return }
+    g.bullets.shown += 1
+    g.shake_prop(s)
+    let me = g.predictor.state
+    let near = (s.at.x - me.x).hypot(s.at.y - me.y).hypot(s.at.z - me.z) < MARK_REACH
+    let patch = ground_patch(mut g.scene.world, s.at.x, s.at.y, s.at.z)
+    let hit = amon.entities.BulletHit { kind: s.kind, at: amon.gfx.vec3(s.at.x, s.at.y, s.at.z), normal: normal.normalize(), way: way_between(from, s.at), on, grain, marks: marks && near, power: power_of(item) }
+    for e in mut g.entities {
+        e.set_patch(patch)
+        e.set_ore(s.prop)
+        e.bullet(hit)
+    }
+    g.play_hit(bullet_sound(s.kind), now, .Some(s.at))
+}
+
+/// Para las pruebas de navegador: `{ roll, pitch, yaw, back, wide, bullets, splashes, holes }`.
+pub fn Game.sway_json(g: Game) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_f64("roll", g.pose.roll)
+    w.field_f64("pitch", g.pose.pitch)
+    w.field_f64("yaw", g.pose.yaw)
+    w.field_f64("back", g.pose.back)
+    w.field_f64("wide", g.pose.wide)
+    w.field_u64("bullets", g.bullets.shown.to_u64())
+    w.field_u64("splashes", g.bullets.wet.to_u64())
+    let holes: u64 = 0
+    for e in g.entities { holes = e.gunfire.hole_count() }
+    w.field_u64("holes", holes)
+    w.end_object()
+    w.finish()
+}

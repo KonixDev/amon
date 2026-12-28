@@ -262,6 +262,14 @@ AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/armas.ts /tmp/amon-armas fusil 
 
 Lo segundo, en una partida: los tiros que cuenta el servidor, cuánto sube la mira y cuánto vuelve, y la recarga a tiempo con sus ruidos.
 
+**El tiro** (`entities/gunfire.blood`): fogonazo, su luz, humo que queda en el caño, chispas, marcas de bala y agua. Lo de cada arma está en `blaze_of`, y sale de la boca que dicen `Hold.muzzle` y `Hold.bore`: un arma nueva con esos dos números ya lo tiene. Lo que salta y las vainas, en `debris.blood` (`Debris.bullet`, `eject`). Qué se muestra y cuándo, en `client/game/bullets.blood`; lo que sacude, en `Body.blast`, que no corre el centro de la pantalla. Todo lo transparente de los tiros va en el orden 21 (`OVER_WATER`): el agua se dibuja en el 20 y taparía lo de antes.
+
+```sh
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/tiros.ts /tmp/amon-tiros video escopeta      # contra madera, piedra, metal, tierra y agua; --noche, --mira
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/tiros.ts /tmp/amon-tiros calma               # con «menos movimiento» nada sacude; blanco: acertarle a otro
+AMON_SERVIDOR=/tmp/amon-server AMON_BOTS=/tmp/amon-bots bun blood/ui/demo/tiros.ts /tmp/amon-tiros rafaga
+```
+
 ## Las armas con esqueleto
 
 El camino nuevo de la primera persona, con todas las armas de fuego y la ballesta: `entities/first_person.blood`. Los brazos (`models/firstperson/arms.glb`) y el arma comparten un esqueleto y los mueven clips de un artista; `View` pone encima balanceo, inercia, retroceso y apuntado, igual que antes. Un arma sin planilla sigue por el camino viejo («Las armas», arriba).

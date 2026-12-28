@@ -10,6 +10,7 @@ const MERGE_DISTANCE: f64 = 14.0
 /// Nada del juego pasa de 750 m/s: más rápido, o más a la vez, es basura.
 const MAX_SPEED: f64 = 2000.0
 const MAX_FLYING: u64 = 600
+const MAX_SPLASHES: u64 = 24
 
 priv struct Flying {
     /// Del servidor, o negativo si es propio.
@@ -24,7 +25,17 @@ priv struct Flying {
     hand: Option<amon.protocol.Vec3> = .None
     adopted: bool = false
     travelled: f64 = 0.0
+    /// De dónde salió, y si ya entró al agua.
+    from: amon.protocol.Vec3 = amon.protocol.Vec3 {}
+    wet: bool = false
 }
+
+/// Una bala propia que tocó algo quieto: lo muestra `bullets.blood` sin esperar al servidor.
+@derive(Copy)
+pub struct Landing { pub item: u8, pub from: amon.protocol.Vec3, pub hit: amon.sim.RayHit, pub wet: bool }
+/// Algo entró al agua ahí. `own` = lo tiró uno.
+@derive(Copy)
+pub struct Splash { pub item: u8, pub at: amon.protocol.Vec3, pub own: bool }
 
 /// Lo que hay que dibujar. El número propio pasa a u32 por el otro extremo: no se cruza con los del servidor.
 @derive(Copy, Eq)
@@ -37,6 +48,9 @@ pub struct Projectiles {
     priv next_local: i64 = -1
     /// Los que hay que dejar de dibujar: los vacía quien dibuja.
     pub removed: Vec<u32> = []
+    /// Lo que pasó en el último paso: los vacía `bullets.blood`.
+    pub landed: Vec<Landing> = []
+    pub splashes: Vec<Splash> = []
 }
 
 /// El servidor puede nombrar el arma o la munición.
@@ -99,8 +113,18 @@ priv fn Projectiles.add(mut p: Projectiles, id: i64, item: u8, pos: amon.protoco
     if !(speed > 0.0) || p.flying.len() >= MAX_FLYING { return }
     p.flying.push(Flying {
         id, item, def: weapon.projectile, state: amon.sim.create_projectile(pos.x, pos.y, pos.z, vel.x, vel.y, vel.z),
-        dir: amon.protocol.Vec3 { x: vel.x / speed, y: vel.y / speed, z: vel.z / speed }, born_at: now, hand,
+        dir: amon.protocol.Vec3 { x: vel.x / speed, y: vel.y / speed, z: vel.z / speed }, born_at: now, hand, from: pos
     })
+}
+
+/// Dónde cruzó la superficie del agua en este paso, de arriba para abajo.
+priv fn water_crossed<W: amon.sim.CollisionWorld>(mut w: W, s: amon.sim.ProjectileState, hit: Option<amon.sim.RayHit>) -> Option<amon.protocol.Vec3> {
+    let (x, y, z) = if hit is .Some(h) { (h.x, h.y, h.z) } else { (s.x, s.y, s.z) }
+    if y >= s.py { return .None }
+    let level = amon.sim.water_at(mut w, x, y, z)?
+    if level <= y || level > s.py { return .None }
+    let k = (s.py - level) / (s.py - y)
+    .Some(amon.protocol.Vec3 { x: s.px + (x - s.px) * k, y: level, z: s.pz + (z - s.pz) * k })
 }
 
 pub fn Projectiles.step<W: amon.sim.CollisionWorld>(mut p: Projectiles, dt: f64, mut w: W, now: f64, mut k: amon.sim.Scratch) {
@@ -115,9 +139,15 @@ pub fn Projectiles.step<W: amon.sim.CollisionWorld>(mut p: Projectiles, dt: f64,
         let def = p.flying[i].def
         let state = p.flying[i].state
         let touched = amon.sim.sweep_projectile(mut state, def, dt, mut w, mut ray, mut hit, mut k)
+        if !p.flying[i].wet && water_crossed(mut w, state, if touched { .Some(hit) } else { .None }) is .Some(at) {
+            p.flying[i].wet = true
+            if p.splashes.len() < MAX_SPLASHES { p.splashes.push(Splash { item: p.flying[i].item, at, own: p.flying[i].id < 0 }) }
+        }
         p.flying[i].travelled += length3(amon.protocol.Vec3 { x: state.x - state.px, y: state.y - state.py, z: state.z - state.pz })
         if touched {
             if amon.game.is_firearm(p.flying[i].item) {
+                let f = p.flying[i]
+                if f.id < 0 { p.landed.push(Landing { item: f.item, from: f.from, hit, wet: f.wet }) }
                 p.drop_at(i)
                 continue
             }
@@ -156,6 +186,28 @@ pub fn Projectiles.draw(p: Projectiles, alpha: f64, mut out: Vec<DrawnProjectile
 pub fn Projectiles.clear(mut p: Projectiles) {
     while !p.flying.is_empty() { p.drop_at(p.flying.len() - 1) }
     p.alias.clear()
+}
+
+/// El servidor ya avisó dónde pegó una bala propia que acá todavía vuela: es la que iba más derecho a `at`. No se muestra otra vez.
+/// Devuelve si ya había entrado al agua; `None` = no quedaba ninguna.
+pub fn Projectiles.land_own(mut p: Projectiles, at: amon.protocol.Vec3) -> Option<bool> {
+    let best: Option<u64> = .None
+    let closest: f64 = 0.97
+    for i in 0..p.flying.len() {
+        if p.flying[i].id > 0 || !amon.game.is_firearm(p.flying[i].item) { continue }
+        let f = p.flying[i].from
+        let (x, y, z) = (at.x - f.x, at.y - f.y, at.z - f.z)
+        let long = x.hypot(y).hypot(z).max(0.01)
+        let along = (x * p.flying[i].dir.x + y * p.flying[i].dir.y + z * p.flying[i].dir.z) / long
+        // De dos tiros iguales, el que salió primero.
+        if along <= closest { continue }
+        closest = along
+        best = .Some(i)
+    }
+    let i = best?
+    let wet = p.flying[i].wet
+    p.drop_at(i)
+    .Some(wet)
 }
 
 priv fn Projectiles.drop_at(mut p: Projectiles, i: u64) {

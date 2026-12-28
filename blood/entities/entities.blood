@@ -37,6 +37,8 @@ const BAG_WAIT: f64 = 0.55
 const BAG_SWELL: f64 = 0.28
 /// Metros hasta los que se ven salir y entrar las piezas del arma que otro recarga.
 const APART_REACH: f64 = 18.0
+/// Y hasta los que se ven saltar sus vainas.
+const CASING_REACH: f64 = 16.0
 @derive(Copy)
 priv struct Shot { id: u32, item: u8, matrix: amon.gfx.Mat4 }
 /// Lo que se lleva en la mano: de cerca (0) y el de los demás (1).
@@ -93,6 +95,13 @@ pub struct Entities {
     far_smoke: u32 = 0
     time: f64 = 0.0
     debris: Debris = Debris.new()
+    pub gunfire: Gunfire = Gunfire.new()
+    /// Con qué se tiró por última vez: el caño de otra arma está frío.
+    fired: u8 = 0
+    /// La velocidad propia, para las vainas.
+    going: amon.gfx.Vec3 = amon.gfx.Vec3 {}
+    /// El suelo bajo los pies al tirar: las vainas pueden saltar un rato después.
+    stand: Patch = Patch {}
     spot: SpotLight = SpotLight {}
     /// Sube con cada `clear`: lo que puso el mundo (restos de campamento) hay que ponerlo de nuevo.
     pub cleared: u32 = 0
@@ -154,6 +163,7 @@ pub fn Entities.load(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx.
     e.look = EffectLook.make(mut r)
     e.debris.make(mut r)
     e.far_smoke = r.material(amon.gfx.Material { name: "humo lejano", kind: .Sprite, map: e.look.texture, blending: .Alpha, depth_write: false, fog: false })
+    e.gunfire.make(mut r, e.look, e.debris.cloud)
     e.spot.make(mut r, e.look)
     let player = e.library.take(e.base[0])
     e.rig.make(mut r, .Some(player))
@@ -308,7 +318,10 @@ pub fn Entities.frame(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx
     e.bags.retain { b => b.going < BAG_LIFT }
     for s in e.shots {
         if amon.game.is_firearm(s.item) {
-            r.push(amon.gfx.Draw { mesh: e.streak[0], material: e.streak[1], matrix: s.matrix, receive: false })
+            // La estela mide 2,6 m centrada en la bala: pegada al ojo se corta en cámara como un bloque crema.
+            if s.matrix.position().distance(r.camera.position) >= 2.0 {
+                r.push(amon.gfx.Draw { mesh: e.streak[0], material: e.streak[1], matrix: s.matrix, receive: false })
+            }
             continue
         }
         if s.item == amon.protocol.ItemId.SIGNAL {
@@ -353,15 +366,28 @@ pub fn Entities.frame(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx
         // Las de cartucho las escupen para atrás; las demás, por la ventana de la derecha. Las que tienen planilla dicen por dónde.
         let broken = e.view.item == amon.protocol.ItemId.SHOTGUN || e.view.item == amon.protocol.ItemId.PIPE_PISTOL
         let (from, way) = if e.view.arm_of(e.view.item) is .Some(arm) { (arm.port, amon.gfx.vec3(if arm.port.x < 0.0 { -1.0 } else { 1.0 }, 0.75, 0.25)) } else if broken { (amon.gfx.vec3(0.0, 0.07, -0.11), amon.gfx.vec3(0.35, 0.9, 0.8)) } else { (amon.gfx.vec3(0.03, 0.07, -0.04), amon.gfx.vec3(1.0, 0.75, 0.25)) }
-        for _ in 0..e.view.spent { e.debris.eject(root.point(from), root.direction(way)) }
+        let old = e.debris.patch
+        e.debris.patch = e.stand
+        for _ in 0..e.view.spent { e.debris.eject(e.view.item, root.point(from), root.direction(way), e.going) }
+        e.debris.patch = old
         e.view.spent = 0
     }
     e.skies.frame(mut r, mut a, mut e.library, e.look, mut e.dice, dt)
+    if e.view.item != e.fired {
+        e.fired = e.view.item
+        e.gunfire.cool()
+    }
+    if e.view.shown() && amon.game.is_firearm(e.view.item) {
+        let way = amon.gfx.vec3(0.0, 0.0, -1.0).rotate(r.camera.rotation)
+        let muzzle = e.view.muzzle_at(r, e.armory.gun_at(e.view))
+        e.gunfire.draw_own(mut r, e.look, e.view.item, muzzle, way, lens(r.camera.fov), e.view.aim, dt)
+    }
     e.effects.step(dt)
     e.effects.draw(mut r, e.look)
     e.time += dt
     for p in e.plumes { p.draw(mut r, e.look, e.far_smoke, e.time) }
     e.debris.frame(mut r, e.look, dt)
+    e.gunfire.frame(mut r, e.look, dt)
     e.spot.frame(mut r, e.look, dt)
 }
 
@@ -416,7 +442,15 @@ pub fn Entities.player_used(mut e: Entities, id: u32, shot: bool) {
     let flat = v.pitch.cos() * reach
     // Apenas por debajo de los ojos, también agachado.
     let eyes = amon.sim.eye_height(v.flags & amon.protocol.PlayerFlag.CROUCHING != 0)
-    e.effects.muzzle(amon.gfx.vec3(v.x - v.yaw.sin() * flat, v.y + eyes - 0.15 + v.pitch.sin() * reach, v.z - v.yaw.cos() * flat))
+    let (sin, cos) = v.yaw.sin_cos()
+    let way = amon.gfx.vec3(-sin * v.pitch.cos(), v.pitch.sin(), -cos * v.pitch.cos())
+    let near = amon.gfx.vec3(v.x, v.y + eyes, v.z).distance(e.debris.eye)
+    e.gunfire.fire_other(v.item, amon.gfx.vec3(v.x - sin * flat, v.y + eyes - 0.15 + v.pitch.sin() * reach, v.z - cos * flat), way, near)
+    if near > CASING_REACH || !casing_of(v.item) { return }
+    let old = e.debris.patch
+    e.debris.patch = Patch { x: v.x, z: v.z, y: v.y }
+    e.debris.eject(v.item, amon.gfx.vec3(v.x - sin * 0.42 + cos * 0.06, v.y + eyes - 0.14, v.z - cos * 0.42 - sin * 0.06), amon.gfx.vec3(cos, 0.75, -sin), amon.gfx.Vec3 {})
+    e.debris.patch = old
 }
 /// Lo que hace con las manos, avisado por el servidor (`PlayerAct`, `arg` según cuál).
 pub fn Entities.player_does(mut e: Entities, id: u32, act: u8, arg: u8) { if player_at(e, id) is .Some(i) { e.players[i].does(act, arg) } }
@@ -561,6 +595,9 @@ pub fn Entities.set_ore(mut e: Entities, prop: u8) { e.debris.ore = ore_bit(prop
 pub fn Entities.shed_leaves(mut e: Entities, root: amon.gfx.Vec3, leafy: bool, power: f64) { e.debris.shed_leaves(root, leafy, power) }
 pub fn Entities.shoot(mut e: Entities) {
     e.view.shoot(mut e.dice)
+    e.stand = e.debris.patch
+    e.fired = e.view.item
+    e.gunfire.fire(e.view.item)
     e.shot_waiting = true
 }
 /// Empieza a comer, tomar o curarse con lo que tiene en la mano: el gesto dura lo mismo que la acción.
@@ -595,6 +632,21 @@ pub fn Entities.impact(mut e: Entities, kind: u8, x: f64, y: f64, z: f64) {
     }
     e.debris.impact(kind, amon.gfx.vec3(x, y, z))
 }
+/// Una bala que llegó a algo: ver `BulletHit`. El suelo de abajo lo puso `set_patch`.
+pub fn Entities.bullet(mut e: Entities, hit: BulletHit) {
+    if hit.kind == amon.protocol.ImpactKind.FLESH { e.impact(hit.kind, hit.at.x, hit.at.y, hit.at.z) }
+    e.debris.bullet(hit)
+    e.gunfire.hit(hit, e.debris.patch.height(hit.at.x, hit.at.z))
+}
+/// Una bala entró al agua en `at`.
+pub fn Entities.splash(mut e: Entities, at: amon.gfx.Vec3, power: f64) {
+    e.debris.splash(at, power)
+    e.gunfire.ripple(at, power)
+}
+/// Lo que estaba marcado se cayó, se abrió o se rompió.
+pub fn Entities.forget_holes(mut e: Entities, on: HoleOn) { e.gunfire.forget(on) }
+/// La velocidad de uno mismo: las vainas la llevan.
+pub fn Entities.set_going(mut e: Entities, x: f64, y: f64, z: f64) { e.going = amon.gfx.vec3(x, y, z) }
 /// Luces que titilan sobre los explosivos puestos (cupo fijo).
 /// Las canteras que están trabajando.
 pub fn Entities.set_plumes(mut e: Entities, plumes: Vec<PitSmoke>) { e.plumes = plumes.clone() }
@@ -623,6 +675,7 @@ pub fn Entities.clear(mut e: Entities) {
     e.shots.clear()
     e.plumes.clear()
     e.skies.clear()
+    e.gunfire.clear()
     e.ghost = .None
     e.spot.set(.None)
 }
