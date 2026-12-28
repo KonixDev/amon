@@ -128,11 +128,11 @@ Dos Chrome en equipo y uno afuera, del que se mira cada mensaje que le llega. Re
 
 ## Animales
 
-`fauna` decide y `server/game/life` aplica. Cinco escenas en Chrome, de menos de un minuto cada una y de a dos o tres a la vez (`con` y `sin` antorcha de noche contra cinco lobos; `ciervo`, `jabali` y `oso` de día), y lo que cuestan 60 despiertos con 20 jugadores simulados:
+`fauna` decide y `server/game/life` aplica. Escenas en Chrome, de un minuto cada una y de a dos a la vez (`con` y `sin` antorcha de noche contra cinco lobos; `ciervo`, `jabali` y `oso` de día; `nieve`, los blancos; `nado`), lo que cuesta un cuadro con una manada al lado (`costo`, sola y con la máquina tranquila) y lo que cuestan al servidor 60 animales y los guardias, todos despiertos, con 20 jugadores simulados:
 
 ```sh
 AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/animales.ts /tmp/amon-animales con
-bun blood/bots/pruebas/animales.ts --servidor /tmp/amon-server --bots /tmp/amon-bots      # --sin: lo mismo sin animales
+bun blood/bots/pruebas/animales.ts --servidor /tmp/amon-server --bots /tmp/amon-bots      # --sin: sin animales; --sin-guardias
 ```
 
 ## Las luces y la antorcha

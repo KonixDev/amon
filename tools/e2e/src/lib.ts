@@ -143,10 +143,10 @@ const contexts: BrowserContext[] = []
 export const browserErrors: string[] = []
 
 /** Un Chrome aparte, con su perfil vacío: dos de estos son dos computadoras. */
-export async function openChrome(name: string, host: string, tokenNumber: number, viewport = { width: 1280, height: 720 }): Promise<Page> {
+export async function openChrome(name: string, host: string, tokenNumber: number, viewport = { width: 1280, height: 720 }, extra: readonly string[] = []): Promise<Page> {
   const profile = mkdtempSync(join(tmpdir(), 'amon-perfil-'))
   profiles.push(profile)
-  const args = ['--enable-gpu', '--ignore-gpu-blocklist', '--mute-audio', '--autoplay-policy=no-user-gesture-required']
+  const args = ['--enable-gpu', '--ignore-gpu-blocklist', '--mute-audio', '--autoplay-policy=no-user-gesture-required', ...extra]
   if (process.platform === 'darwin') args.push('--use-angle=metal')
   const context = await chromium.launchPersistentContext(profile, { channel: 'chrome', headless: true, viewport, args })
   contexts.push(context)

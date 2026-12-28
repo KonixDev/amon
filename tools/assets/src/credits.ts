@@ -328,7 +328,7 @@ export const CREDITS: readonly Credit[] = [
     origin: page.split(' ').map((slug) => `https://grab3d.com/models/animals/${slug}/`).join(' · '),
     author: 'Grab3D (Alexander Popov)',
     license: CC0,
-    changes: `Original hecho con IA (Meshy) y corregido en Blender por su autor. Acá: ${changes}reducido a tres niveles con color y relieve horneados, a escala real, largo del pelo pintado y ${name.endsWith('wolf') ? 13 : 11} clips (paso y carrera del original, los demás por código); WebP y Meshopt`,
+    changes: `Original hecho con IA (Meshy) y corregido en Blender por su autor. Acá: ${changes}reducido a tres niveles con color y relieve horneados, a escala real, largo del pelo pintado, boca con mandíbula, dientes y lengua, y ${name.endsWith('wolf') ? 14 : 12} clips (paso y carrera del original, los demás por código); WebP y Meshopt`,
   })),
   {
     pattern: 'models/player/clothes.glb',

@@ -2,7 +2,7 @@
 
 `blender -b -P animals.py -- <originales> <salida> <animal> [malla|clips]`. En dos pasos: `malla` reduce, desenvuelve y
 hornea color, relieve y brillo sobre la reducida, y anota cuanto pelo lleva cada vertice; `clips` arma el esqueleto y los
-movimientos (`animals_clips.py`) y exporta. Los originales miran a -Y; aca todo mira a +Y, que en el juego es -Z."""
+movimientos (`animals_clips.py`), abre la boca (`animals_mouth.py`) y exporta. Los originales miran a -Y; aca todo mira a +Y, que en el juego es -Z."""
 import math
 import os
 import sys
@@ -13,6 +13,7 @@ import numpy as np
 from mathutils import Matrix, Vector
 from animals_clips import FPS, clips
 from animals_dress import DRESSED, dress
+from animals_mouth import add_jaw
 from animals_rig import Rig, Skin
 from common import cli, decimate, duplicate, export, material, only, pixels, reset, save_pixels, triangles, weld
 
@@ -509,8 +510,8 @@ def shear(body, points, scale):
 def make_clips():
     bpy.ops.wm.open_mainfile(filepath=BLEND)
     data = np.load(os.path.join(OUT, f"{KIND}.npz"))
-    rig = Rig(data["names"], data["parents"], data["rest"])
     levels = [bpy.data.objects[f"LOD{i}"] for i in range(3)]
+    rig = Rig(*add_jaw(data["names"], data["parents"], data["rest"], levels, KIND))
     table, names = bone_weights(levels[1])
     order = np.argsort(-table, axis=1)[:, :4]
     weight = np.take_along_axis(table, order, 1)
@@ -521,7 +522,8 @@ def make_clips():
         frames = []
         for deltas in data[name]:
             pose = rig.pose()
-            for i, p in enumerate(rig.parents):
+            # La mandibula es nuestra: el original no la mueve.
+            for i, p in enumerate(rig.parents[:len(deltas)]):
                 turn = deltas[i][:3, :3]
                 pose.turn[i] = turn if p < 0 else deltas[p][:3, :3].T @ turn
             at = deltas[0] @ np.append(rig.rest[0], 1)

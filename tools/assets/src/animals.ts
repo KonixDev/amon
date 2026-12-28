@@ -6,7 +6,7 @@ import { ASSETS_DIR, ensureDir } from './paths.ts'
 
 /** Los de `AnimalKind` en `blood/protocol/enums.blood`, con el nombre de su archivo. */
 export const ANIMALS = ['stag', 'doe', 'boar', 'wolf', 'bear', 'white_wolf', 'polar_bear'] as const
-const CLIPS = ['idle', 'alert', 'graze', 'walk', 'trot', 'run', 'threat', 'attack', 'rest', 'hurt', 'death'] as const
+const CLIPS = ['idle', 'alert', 'graze', 'walk', 'trot', 'run', 'threat', 'attack', 'rest', 'swim', 'hurt', 'death'] as const
 export const animalClips = (name: string): readonly string[] => (name.endsWith('wolf') ? [...CLIPS, 'howl', 'stalk'] : CLIPS)
 
 /** `AMON_ANIMALES=wolf,bear` rehace solo esos; `AMON_ANIMALES_PASO=clips` no vuelve a hornear la malla. */

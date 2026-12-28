@@ -320,6 +320,107 @@ test "animales: lo silvestre es lejos del agua, de los edificios y de lo que alg
     assert forest >= 0.0 && forest <= 1.0
 }
 
+/// Los que aparecen solos alrededor de alguien parado en el medio de ese bioma: cuántos, y cuántos no son de donde salieron.
+priv fn an_settled(mut h: Gt, biome: u8, seconds: u32) -> (u32, u32, u32) {
+    // El lugar más metido en ese bioma: donde a la redonda también lo es.
+    let best = -1.0
+    let at: (f64, f64) = (0.0, 0.0)
+    for gx in -8i32..=8 {
+        for gz in -8i32..=8 {
+            let x = gx.to_f64() * 110.0
+            let z = gz.to_f64() * 110.0
+            let pure: f64 = 0.0
+            for k in 0u64..16 {
+                let (sin, cos) = (k.to_f64() * std.f64.TAU / 16.0).sin_cos()
+                let r = if k % 2 == 0 { 120.0 } else { 210.0 }
+                if amon.fauna.Land.wild(h.game.core.terrain, x + cos * r, z + sin * r) && amon.fauna.Land.biome(h.game.core.terrain, x + cos * r, z + sin * r) == biome { pure += 1.0 }
+            }
+            if pure > best { best = pure; at = (x, z) }
+        }
+    }
+    let y = amon.worldgen.height_at(h.game.core.terrain.world, at.0, at.1)
+    let _ = h.game.core.terrain.want_area(at.0, at.1, 240.0)
+    while h.game.core.terrain.pending() > 0 { h.game.core.terrain.pump(1000.0) }
+    let settled: u32 = 0
+    let strange: u32 = 0
+    let herds: u32 = 0
+    // Varios días y noches, y cada vez con el lugar vacío: así salen todos los que pueden salir.
+    for round in 0u32..12 {
+        let f = amon.fauna.Fauna.new(round + 1)
+        let around = amon.fauna.Surroundings { day_time: round.to_f64() / 12.0, people: [amon.fauna.Person { id: 1, x: at.0, y, z: at.1 }] }
+        let out: Vec<amon.fauna.Event> = []
+        for _ in 0..seconds {
+            f.clock += 1.0
+            f.populate(around, mut h.game.core.terrain, mut h.game.core.scratch, mut out)
+        }
+        for i in 0..f.len() {
+            let a = f.view(i)
+            settled += 1
+            let white = a.kind == amon.protocol.AnimalKind.WHITE_WOLF || a.kind == amon.protocol.AnimalKind.POLAR_BEAR
+            let snow = amon.fauna.Land.biome(h.game.core.terrain, a.x, a.z) == amon.worldgen.Biome.SNOW
+            if white != snow { strange += 1 }
+        }
+        herds += f.herds.len().to_u32()
+    }
+    dbg("bioma $biome en ${at.0} ${at.1} (${best} de 16): $settled animales en $herds grupos, $strange fuera de lugar")
+    // Si el lugar no es de ese bioma, la prueba no dice nada.
+    assert best >= 10.0
+    (settled, herds, strange)
+}
+
+test "animales: en la nieve salen solo lobos y osos blancos, y afuera ninguno blanco [cerebro]" {
+    let h = gt_new()
+    let snow = an_settled(mut h, amon.worldgen.Biome.SNOW, 90)
+    let mild = an_settled(mut h, amon.worldgen.Biome.TEMPERATE, 90)
+    let dry = an_settled(mut h, amon.worldgen.Biome.ARID, 90)
+    assert snow.0 > 0 && snow.2 == 0
+    assert mild.0 > 0 && mild.2 == 0 && dry.2 == 0
+    assert dry.0 > 0
+}
+
+/// Metros de agua; negativo = seco.
+priv fn an_wet(h: Gt, x: f64, z: f64) -> f64 { (amon.worldgen.water_level_at(h.game.core.terrain.world, x, z) ?? -100.0) - amon.worldgen.height_at(h.game.core.terrain.world, x, z) }
+
+test "animales: huir en masa al lado del agua no le come el paso al servidor [cerebro]" {
+    let h = gt_new()
+    // Una orilla: seco acá y hondo a 12 m.
+    let at: Option<(f64, f64)> = .None
+    for gx in -40i32..=40 {
+        for gz in -40i32..=40 {
+            let x = gx.to_f64() * 20.0
+            let z = gz.to_f64() * 20.0
+            if at.is_none() && an_wet(h, x, z) < -0.3 && an_wet(h, x, z + 12.0) > 1.3 { at = .Some((x, z)) }
+        }
+    }
+    let .Some((x, z)) = at else { assert false; return }
+    let _ = h.game.core.terrain.want_area(x, z, 160.0)
+    while h.game.core.terrain.pending() > 0 { h.game.core.terrain.pump(1000.0) }
+    let f = amon.fauna.Fauna.new(3)
+    let herd: u32 = 0
+    for n in 0u64..40 {
+        let px = x + (n % 10).to_f64() * 2.5 - 11.0
+        let pz = z - (n / 10).to_f64() * 2.5
+        let id = f.add(amon.protocol.AnimalKind.DOE, px, h.game.core.terrain.ground_at(px, pz) ?? 0.0, pz, 0.0, herd)
+        if n % 5 == 0 { herd = id }
+    }
+    // Del lado de tierra: los empuja al agua.
+    let around = amon.fauna.Surroundings { day_time: 0.5, people: [amon.fauna.Person { id: 1, x, y: h.game.core.terrain.ground_at(x, z - 22.0) ?? 0.0, z: z - 22.0 }] }
+    let out: Vec<amon.fauna.Event> = []
+    let times: Vec<f64> = []
+    let swam = false
+    for _ in 0u32..240 {
+        out.clear()
+        let start = std.perf.now_ns()
+        f.step(around, TICK_SEC, mut h.game.core.terrain, mut h.game.core.scratch, mut out)
+        times.push((std.perf.now_ns() - start).to_f64() / 1e6)
+        for i in 0..f.len() { if f.view(i).in_water { swam = true } }
+    }
+    times.sort_by({ a, b => if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal } })
+    dbg("cuarenta huyendo en la orilla $x $z: mitad ${times[120]} ms, p95 ${times[228]} ms, nadan: $swam")
+    // La mitad: con la máquina ocupada el p95 mide a los demás.
+    assert times[120] < 3.0
+}
+
 test "animales: los lobos ven la antorcha en la mano y la fogata prendida, no la apagada" {
     let h = an_alone(amon.protocol.ItemId.TORCH, 0)
     let fire = gt_piece(mut h, amon.protocol.PieceKind.CAMPFIRE, h.flat.x + 3.0, h.flat.y, h.flat.z, 100)

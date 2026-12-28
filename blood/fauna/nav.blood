@@ -9,7 +9,7 @@ priv const STEP_Z: [i64; 8] = [0, 0, 1, -1, 1, -1, 1, -1]
 priv const NO_CELL: u16 = 65535
 /// Pendiente que un animal sube o baja: más que eso es un barranco.
 pub const MAX_CLIMB: f64 = 1.0
-/// Agua más honda que esto no se cruza.
+/// Agua más honda que esto no se camina: se cruza a nado (`move.blood`, «Nadar») o no se cruza.
 pub const DEEP: f64 = 1.05
 
 @derive(Copy)
@@ -19,7 +19,7 @@ pub struct Spot { pub x: f64, pub z: f64 }
 priv struct Open { rank: f64, cell: u16 }
 
 pub struct Nav {
-    /// 0 = sin mirar, 1 = libre, 2 = tapada.
+    /// 0 = sin mirar, 1 = libre, 2 = tapada, 3 = agua honda para uno que nada.
     priv state: Vec<u8> = []
     priv height: Vec<f64> = []
     priv cost: Vec<f64> = []
@@ -58,7 +58,7 @@ priv fn heap_pop(mut heap: Vec<Open>) -> Option<Open> {
 
 /// Deja en `path` las esquinas del camino, de la última a la primera (se consume del final). Si no se llega, termina en lo
 /// más cerca que se pudo. Devuelve si llega.
-priv fn find_path<W: amon.sim.CollisionWorld>(mut work: Work, mut w: W, x: f64, y: f64, z: f64, goal_x: f64, goal_z: f64, radius: f64, den: bool, mut path: Vec<Spot>) -> bool {
+priv fn find_path<W: amon.sim.CollisionWorld>(mut work: Work, mut w: W, x: f64, y: f64, z: f64, goal_x: f64, goal_z: f64, radius: f64, den: bool, swims: bool, mut path: Vec<Spot>) -> bool {
     path.clear()
     let half = SIDE.to_f64() / 2.0
     let left = x.floor() - half
@@ -86,7 +86,8 @@ priv fn find_path<W: amon.sim.CollisionWorld>(mut work: Work, mut w: W, x: f64, 
     let start = cell_at(x - left, z - top)
     let goal = cell_at(gx - left, gz - top)
     work.nav.state[start] = 1
-    work.nav.height[start] = land(mut w, x, y, z) ?? 0.0
+    let bottom = land(mut w, x, y, z) ?? 0.0
+    work.nav.height[start] = if wet_at(mut w, x, y, z) is .Some(level) && level - bottom > DEEP { level - DRAUGHT } else { bottom }
     work.nav.cost[start] = 0.0
     heap_push(mut work.nav.heap, Open { rank: guess(start, goal), cell: start.to_u16() })
     let nearest = start
@@ -126,15 +127,18 @@ priv fn find_path<W: amon.sim.CollisionWorld>(mut work: Work, mut w: W, x: f64, 
                 let ground = known ?? 0.0
                 // Roca vista desde adentro: puede que desde otro lado sí se llegue.
                 if caves && known.is_some() && (ground - from).abs() > MAX_CLIMB * 1.414 { continue }
-                let wet = if wet_at(mut w, px, from, pz) is .Some(level) { level - ground > DEEP } else { false }
-                work.nav.state[next] = if known.is_none() || wet { 2 } else { 1 }
-                work.nav.height[next] = ground
+                let depth = if wet_at(mut w, px, from, pz) is .Some(level) { level - ground } else { 0.0 }
+                let wet = depth > DEEP
+                work.nav.state[next] = if known.is_none() || (wet && !swims) { 2 } else if wet { 3 } else { 1 }
+                // El que nada va por arriba: no le importa la forma del fondo, pero la orilla tiene que poder subirla.
+                work.nav.height[next] = if wet { ground + depth - DRAUGHT } else { ground }
                 if work.nav.state[next] == 2 { continue }
             }
             let run = if turn >= 4 { 1.414 } else { 1.0 }
             let rise = (work.nav.height[next] - work.nav.height[here]).abs()
             if rise > run * MAX_CLIMB { continue }
-            let total = spent + run + rise * 0.8
+            // Nadando se tarda el triple.
+            let total = spent + (if work.nav.state[next] == 3 { run * 3.0 } else { run + rise * 0.8 })
             if total >= work.nav.cost[next] { continue }
             work.nav.cost[next] = total
             work.nav.from[next] = here.to_u16()

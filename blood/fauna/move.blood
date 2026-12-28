@@ -9,6 +9,13 @@ priv const TOUCH: f64 = 0.02
 priv const SQUEEZE: f64 = 3.0
 /// Metros por segundo para atrás.
 priv const BACK_UP: f64 = 0.9
+/// Nadar: la otra orilla tiene que estar a menos de esto, para cruzar un río o una laguna y no perderse en el mar.
+priv const CROSSING: f64 = 48.0
+/// Con esto de agua ya se considera orilla.
+priv const SHOAL: f64 = 0.6
+/// Cada cuántos metros se mira, y cuánto se hunde el que nada, más o menos.
+priv const SOUNDING: f64 = 6.0
+priv const DRAUGHT: f64 = 0.8
 
 /// El hocico: un círculo adelante del centro, para que la cabeza no entre en las paredes.
 priv fn nose_of(b: Body) -> (f64, f64) { (b.head.forward * 0.72, b.radius * 0.62) }
@@ -38,6 +45,7 @@ priv fn move_body<W: amon.sim.CollisionWorld>(mut a: Animal, dt: f64, people: Ve
     // Para dar la vuelta frena; un quiebre a la carrera, casi nada.
     let hold = if a.speed > st.run * 0.4 { limit(1.45 - off.abs() * 0.5, 0.3, 1.0) } else { limit(1.25 - off.abs() * 0.75, 0.12, 1.0) }
     let aim = if a.going { a.want_speed * hold } else { 0.0 }
+    if a.wet > DEEP { aim = least(aim, swim_of(a.kind)) }
     let change = (if aim > a.speed { 7.5 } else { 11.0 }) * dt
     a.speed += limit(aim - a.speed, -change, change)
     if !(a.speed > 0.01) { a.speed = 0.0 }
@@ -67,10 +75,12 @@ priv fn move_body<W: amon.sim.CollisionWorld>(mut a: Animal, dt: f64, people: Ve
         }
     }
     let wet = if wet_at(mut w, a.x, a.y, a.z) is .Some(level) { level - start } else { 0.0 }
-    let slow = if wet > DEEP { 0.35 } else if wet > 0.3 { 1.0 - 0.4 * limit((wet - 0.3) / 0.7, 0.0, 1.0) } else { 1.0 }
+    let slow = if a.wet > DEEP { 1.0 } else if wet > 0.3 { 1.0 - 0.4 * limit((wet - 0.3) / 0.7, 0.0, 1.0) } else { 1.0 }
     let parts = std.num.max(1, (distance / STRIDE).ceil().to_u64())
     let step = distance * slow / parts.to_f64()
     let ground = start
+    // Lo que pisa: el fondo o, donde no hace pie, el agua que lo sostiene.
+    let floor = most(start, start + wet - b.chest.up)
     let edge = w.size() * 0.5 - b.radius - 1.0
     for part in 0..parts {
         let x0 = a.x
@@ -87,8 +97,10 @@ priv fn move_body<W: amon.sim.CollisionWorld>(mut a: Animal, dt: f64, people: Ve
         let moved = flat(x0, z0, x, z)
         if moved < 1e-6 { continue }
         let .Some(next) = tread(mut w, x, ground, z, a.den) else { break }
-        let rise = (next - ground).abs()
-        if rise > MAX_CLIMB * moved + 0.0001 || (rise > moved * 0.3 && steep(mut w, x, z, next)) {
+        let next_wet = if wet_at(mut w, x, next, z) is .Some(level) { level - next } else { 0.0 }
+        let next_floor = most(next, next + next_wet - b.chest.up)
+        let rise = (next_floor - floor).abs()
+        if rise > MAX_CLIMB * moved + 0.0001 || (rise > moved * 0.3 && next_floor == next && steep(mut w, x, z, next)) {
             // Barranco: prueba de costado, siguiendo la ladera sin subirla.
             let (gx, gz) = tilt(mut w, x0, z0, ground)
             let len = (gx * gx + gz * gz).sqrt()
@@ -99,12 +111,15 @@ priv fn move_body<W: amon.sim.CollisionWorld>(mut a: Animal, dt: f64, people: Ve
             let .Some(level) = tread(mut w, x, ground, z, a.den) else { break }
             if level - ground > 0.1 * moved || ground - level > MAX_CLIMB * moved || sunk(work.solids, b, x, z, a.yaw) > most(TOUCH, before) { break }
             next = level
+            next_wet = if wet_at(mut w, x, next, z) is .Some(top) { top - next } else { 0.0 }
+            next_floor = most(next, next + next_wet - b.chest.up)
         }
-        // Al agua honda no se entra; el que ya está, sale para donde sea menos honda.
-        if wet_at(mut w, x, next, z) is .Some(level) && level - next > DEEP && level - next > wet { break }
+        // Al agua honda se entra solo para cruzarla; el que ya está, sale para donde sea menos honda.
+        if !a.fords && next_wet > DEEP && next_wet > wet { break }
         a.x = x
         a.z = z
         ground = next
+        floor = next_floor
     }
     a.vx = (a.x - from_x) / dt
     a.vz = (a.z - from_z) / dt
@@ -126,13 +141,10 @@ priv fn steep<W: amon.sim.CollisionWorld>(mut w: W, x: f64, z: f64, here: f64) -
 /// Alto e inclinación.
 priv fn settle<W: amon.sim.CollisionWorld>(mut a: Animal, ground: f64, mut w: W, b: Body, dt: f64) {
     let y = ground
-    a.in_water = false
-    if wet_at(mut w, a.x, ground, a.z) is .Some(level) && level - ground > DEEP {
-        // Nada con el lomo afuera.
-        y = level - b.chest.up
-        if y < ground { y = ground }
-        a.in_water = true
-    }
+    a.wet = if wet_at(mut w, a.x, ground, a.z) is .Some(level) { level - ground } else { 0.0 }
+    // Donde no hace pie nada, con el lomo afuera. El que ya nada tarda un poco más en pisar: en el borde no parpadea.
+    a.in_water = a.wet > b.chest.up + (if a.in_water { -0.04 } else { 0.04 })
+    if a.in_water { y = most(ground, ground + a.wet - b.chest.up) }
     a.vy = limit((y - a.y) / dt, -20.0, 20.0)
     a.y = y
     let (sin, cos) = a.yaw.sin_cos()
@@ -267,12 +279,16 @@ priv fn steer<W: amon.sim.CollisionWorld>(mut a: Animal, dt: f64, now: f64, flam
         let yaw = to_goal + turn
         let (sin, cos) = yaw.sin_cos()
         let room = clear_way(work.solids, a.x, a.z, -sin, -cos, need, b.radius + 0.06, start_deep)
-        room = walkable(mut w, a.x, a.z, -sin, -cos, here, room, a.in_water, a.den)
+        // A nado se cruza solo hacia la meta: mirar qué hay detrás del agua cuesta.
+        let (dry_room, swims) = walkable(mut w, a, -sin, -cos, here, room, turn.cos() > 0.1)
+        room = dry_room
         if room > widest { widest = room }
         let score = turn.cos() + 0.3 * wrap(yaw - a.yaw).cos()
         let open = room / need
         if open < 0.999 { score -= (1.0 - open) * 2.2 }
         if room < 0.55 { score -= 4.0 }
+        // Si por tierra se rodea casi igual, no se moja.
+        if swims && a.wet <= DEEP { score -= 0.45 }
         for f in work.hot {
             let d = flat(f.x, f.z, a.x - sin * least(need, 3.0), a.z - cos * least(need, 3.0))
             if d < FIRE_FEAR && d < flat(f.x, f.z, a.x, a.z) + 0.2 { score -= 3.0 }
@@ -324,20 +340,107 @@ priv fn clear_way(solids: Vec<Solid>, x: f64, z: f64, dx: f64, dz: f64, reach: f
     clear
 }
 
-/// Lo que deja caminar el terreno: ni barrancos ni agua honda.
-priv fn walkable<W: amon.sim.CollisionWorld>(mut w: W, x: f64, z: f64, dx: f64, dz: f64, here: f64, room: f64, swimming: bool, den: bool) -> f64 {
+/// Metros por segundo a nado.
+pub fn swim_of(kind: u8) -> f64 {
+    match family_of(kind) {
+        .Deer => 3.0
+        .Boar => 2.1
+        .Bear => 2.6
+        .Wolf => 2.4
+    }
+}
+
+/// ¿Hay orilla para ese lado, desde `from` metros? El mar abierto, lo que todavía no se cargó y una pared de tierra, no.
+priv fn far_shore<W: amon.sim.CollisionWorld>(mut w: W, x: f64, z: f64, dx: f64, dz: f64, y: f64, from: f64) -> Option<f64> {
+    let at = from
+    while at < from + CROSSING {
+        at += SOUNDING
+        let .Some(ground) = land(mut w, x + dx * at, y, z + dz * at) else { return .None }
+        if wet_at(mut w, x + dx * at, ground, z + dz * at) is .Some(level) && level - ground > SHOAL { continue }
+        // Los últimos metros, de a uno: por ahí tiene que poder subir.
+        let floor: Option<f64> = .None
+        for k in 0..=SOUNDING.to_u64() {
+            let d = at - SOUNDING + k.to_f64()
+            let g = land(mut w, x + dx * d, y, z + dz * d) ?? { return .None }
+            let next = if wet_at(mut w, x + dx * d, g, z + dz * d) is .Some(level) { most(g, level - DRAUGHT) } else { g }
+            if floor is .Some(before) && next - before > MAX_CLIMB * 0.9 { return .None }
+            floor = .Some(next)
+        }
+        return .Some(at)
+    }
+    .None
+}
+
+/// Una vez por turno, con lo que decidió hacer: si le sirve cruzar y, cuando ya no, para dónde salir. `prey` = a quién siguen.
+priv fn mind_water<W: amon.sim.CollisionWorld>(mut a: Animal, prey: u32, people: Vec<Person>, now: f64, mut w: W) {
+    let deep = a.wet > DEEP
+    let hunts = a.mode == .Chase || a.mode == .Stalk || a.mode == .Ring
+    // Tranquilo, solo si trota: vuelve con los suyos, que quedaron del otro lado, o corre a un ciervo.
+    let trots = a.mode == .Calm && a.pace > stats_of(a.kind).walk + 0.2
+    a.fords = false
+    if a.den { return }
+    // Corrido hacia el mar abierto no hay para dónde: sale a la orilla, aunque el susto siga.
+    if a.mode == .Flee { a.fords = a.going && !(deep && (a.shore.is_some() || a.room < 1.0)) } else if a.going && (hunts || a.mode == .Return || trots) && (deep || flat(a.x, a.z, a.goal_x, a.goal_z) > 6.0) {
+        // A alguien que nada lo esperan en la orilla; y a un lugar que está en el agua no se va.
+        let swimmer = if hunts && person_at(people, prey) is .Some(k) { afloat(people[k], mut w) } else { false }
+        let sunken = if wet_at(mut w, a.goal_x, a.y, a.goal_z) is .Some(level) { level - (land(mut w, a.goal_x, a.y, a.goal_z) ?? level) > DEEP } else { false }
+        a.fords = !swimmer && !sunken
+    }
+    // Con agua al pecho se las arregla: solo no se queda ahí a pastar ni a dormir.
+    let idle = (a.mode == .Calm || a.mode == .Watch) && !a.going
+    if a.fords || !(deep || (a.in_water && idle)) {
+        a.shore = .None
+        return
+    }
+    // Trabado, o con el que lo asustó esperándolo ahí: busca otra.
+    if a.jams >= 3 { a.shore = .None }
+    if now >= a.shore_at && a.mode == .Flee && a.shore is .Some(s) && flat(s.x, s.z, a.last_x, a.last_z) < 14.0 { a.shore = .None }
+    if a.shore.is_none() {
+        if now < a.shore_at { return }
+        a.shore_at = now + 1.0
+        let best = std.f64.INFINITY
+        for k in 0..FAN {
+            let (sin, cos) = (a.yaw + k.to_f64() * TAU / FAN.to_f64()).sin_cos()
+            let .Some(away) = far_shore(mut w, a.x, a.z, -sin, -cos, a.y, 0.0) else { continue }
+            // Cerca del que lo asustó, solo si no hay otra.
+            let near = flat(a.x - sin * away, a.z - cos * away, a.last_x, a.last_z) < 14.0 && a.mode == .Flee
+            let cost = if near { away + 40.0 } else { away }
+            if cost >= best { continue }
+            best = cost
+            a.shore = .Some(Spot { x: a.x - sin * (away + 3.0), z: a.z - cos * (away + 3.0) })
+        }
+    }
+    let .Some(to) = a.shore else { return }
+    go(mut a, to.x, to.z, stats_of(a.kind).trot)
+    a.fords = true
+    a.act = amon.protocol.AnimalAct.NONE
+}
+
+/// Lo que deja andar el terreno: ni barrancos ni agua honda, salvo para cruzarla. Devuelve metros y si hay que nadar.
+priv fn walkable<W: amon.sim.CollisionWorld>(mut w: W, a: Animal, dx: f64, dz: f64, here: f64, room: f64, ahead: bool) -> (f64, bool) {
+    let swimming = a.wet > DEEP
+    let swims = false
+    let x = a.x
+    let z = a.z
     let at: f64 = 0.0
-    let level = here
+    let float = stats_of(a.kind).body.chest.up
+    // Lo que pisa: el suelo o, donde no hace pie, el agua.
+    let level = if swimming { most(here, a.y) } else { here }
     for _ in 0..3 {
         let next = at + least(1.2, room / 3.0 + 0.01)
         if next > room + 0.02 { break }
-        let .Some(g) = tread(mut w, x + dx * next, level, z + dz * next, den) else { return at }
-        if (g - level).abs() > MAX_CLIMB * 0.92 * (next - at) { return at }
-        if !swimming && wet_at(mut w, x + dx * next, g, z + dz * next) is .Some(s) && s - g > DEEP { return at }
+        let .Some(g) = tread(mut w, x + dx * next, level, z + dz * next, a.den) else { return (at, swims) }
+        let wet = if wet_at(mut w, x + dx * next, g, z + dz * next) is .Some(s) { s - g } else { 0.0 }
+        if wet > DEEP && !swims {
+            if a.fords { if !ahead || far_shore(mut w, x, z, dx, dz, g, next).is_none() { return (at, false) } } else if !swimming { return (at, false) }
+            swims = true
+        }
+        let floor = most(g, g + wet - float)
+        if (floor - level).abs() > MAX_CLIMB * 0.92 * (next - at) { return (at, swims) }
         at = next
-        level = g
+        level = floor
     }
-    room
+    (room, swims)
 }
 
 /// Cada segundo y medio mira si avanzó. Trabado, busca un camino.
@@ -363,6 +466,6 @@ priv fn unjam<W: amon.sim.CollisionWorld>(mut a: Animal, now: f64, mut w: W, mut
         return
     }
     work.searches -= 1
-    let _ = find_path(mut work, mut w, a.x, a.y, a.z, a.goal_x, a.goal_z, stats_of(a.kind).body.radius + 0.12, a.den, mut a.path)
+    let _ = find_path(mut work, mut w, a.x, a.y, a.z, a.goal_x, a.goal_z, stats_of(a.kind).body.radius + 0.12, a.den, a.fords, mut a.path)
     a.path_until = now + 9.0
 }

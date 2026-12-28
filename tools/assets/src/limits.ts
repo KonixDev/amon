@@ -189,7 +189,7 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
     limits: [23500, 5500, 1650], maxMaterials: 8,
     clips: name === 'player' ? ['idle', 'walk', 'run', 'crouch_idle', 'crouch_walk', 'jump', 'aim', 'death', 'swing', 'hurt'] : [],
   }])),
-  ...Object.fromEntries(ANIMALS.map((name) => [`models/animals/${name}.glb`, { limits: [15000, 4800, 1300], maxMaterials: 1, clips: animalClips(name) }])),
+  ...Object.fromEntries(ANIMALS.map((name) => [`models/animals/${name}.glb`, { limits: [15600, 5300, 1300], maxMaterials: 1, clips: animalClips(name) }])),
   // Un guardia entero: uniforme, manos y, el pesado, armadura.
   ...Object.fromEntries(Object.values(GUARD_RANKS).map((path) => [path, { limits: [15000, 4300, 1250], maxMaterials: 3 }])),
   // Una mano con su antebrazo: la otra es la misma, espejada. Entre las dos, 28 mil: es lo que más cerca se mira.

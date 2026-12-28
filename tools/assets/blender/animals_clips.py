@@ -60,6 +60,10 @@ def clips(kind, rig, skin, source):
 
     breath = lambda t: 0.006 * S * wave(t)
 
+    def gape(pose, angle):
+        """Baja la mandibula."""
+        return pose.bend(rig.at["jawbone"], X, -max(0.0, angle))
+
     # --- quieto -------------------------------------------------------------------------------------------------
     def idle(t):
         p = crouch(rig.pose(), 0.01 * S - breath(t * 2))
@@ -93,6 +97,7 @@ def clips(kind, rig, skin, source):
     def graze(t):
         p = graze_pose(t, low - 0.025 - 0.025 * wave(t * 4))
         p.bend(head, X, 0.05 * wave(t * 4, 0.25))
+        gape(p, 0.07 + 0.07 * wave(t * 4))
         return trim(p, t, 0.14, 0.05, 0.6).plant(stay=0.01)
     loop("graze", 4.0, graze)
 
@@ -160,6 +165,8 @@ def clips(kind, rig, skin, source):
     n = max(10, round(run_time * FPS))
     def gallop(p, t):
         p.bend(rig.tail, X, 0.55 if wolf else -0.15)
+        # Jadea con cada tranco.
+        gape(p, (0.20 if wolf else 0.12 if bear else 0.05) + 0.05 * wave(t))
         if bear:
             nod(p, 0.22, 0.06)
         return p
@@ -184,6 +191,25 @@ def clips(kind, rig, skin, source):
         lift_out(frames)
         out["stalk"] = (frames, pace_of(frames, n / FPS, 0.66))
 
+    # --- nadar: el juego pone el pecho a la altura del agua. Las patas reman abajo y la cabeza va afuera. -----------
+    n = round(1.05 * walk_time * FPS)
+    def swim(p, t):
+        p.tilt(X, 0.10 + 0.02 * wave(t * 2), rig.rest[chest] + p.move)
+        nod(p, 0.12 if deer else 0.34, -0.10 if deer else -0.22, 0.05 * wave(t))
+        p.move[2] += 0.012 * S * wave(t * 2)
+        for leg, phase in (("fL", 0.0), ("fR", 0.5), ("rL", 0.25), ("rR", 0.75)):
+            # Estira hacia atras empujando y vuelve plegada.
+            chain, foot, _ = rig.legs[leg]
+            tall = [b for b in chain if "clavicle" not in rig.names[b]]
+            back = max(0.0, wave(t, phase))
+            p.bend(tall[0], X, 0.30 * wave(t, phase + 0.25) + (0.25 if leg[0] == "f" else -0.10))
+            p.bend(tall[1:], X, (-0.75 if leg[0] == "f" else 0.55) * back)
+            p.bend(foot, X, -0.4 * back)
+        p.bend(rig.tail, X, 0.35)
+        gape(p, 0.06 + 0.04 * wave(t) if wolf or bear else 0.0)
+        return p
+    out["swim"] = (resample(walk, n, pose=swim), 0.0)
+
     # --- avisar -------------------------------------------------------------------------------------------------
     if boar:
         def threat(t):
@@ -192,6 +218,7 @@ def clips(kind, rig, skin, source):
             nod(p, -0.26, 0.02, 0.10 * wave(t))
             k = (t * 2) % 1
             dig = math.sin(math.pi * min(k / 0.7, 1)) if k < 0.7 else 0.0
+            gape(p, 0.10 + 0.08 * wave(t * 2, 0.4))
             sweep = 0.16 * S * (ease(0.0, 0.25, k) - 2 * ease(0.3, 0.62, k) + ease(0.7, 1.0, k))
             up = 0.12 * S * max(0.0, math.sin(math.pi * min(k / 0.36, 1)))
             trim(p, t, 0.10, 0.7, 0.3)
@@ -206,6 +233,7 @@ def clips(kind, rig, skin, source):
             p.move += np.array([0.0, -0.10 * S, 0.02 * S + breath(t)])
             roar = 0.5 - 0.5 * math.cos(2 * math.pi * t)
             nod(p, -0.62 + 0.20 * roar, -0.45 + 0.25 * roar, 0.16 * wave(t * 2))
+            gape(p, 0.14 + 0.52 * roar + 0.03 * wave(t * 12))
             p.plant("rL rR", stay=0.01)
             for side, sign in (("L", 1), ("R", -1)):
                 chain, foot, _ = rig.legs["f" + side]
@@ -219,6 +247,7 @@ def clips(kind, rig, skin, source):
         def threat(t):
             p = crouch(rig.pose(), 0.09 * S - breath(t * 4), -0.10, -0.03 * S)
             nod(p, -0.42, 0.30 + 0.02 * wave(t * 6), 0.06 * wave(t))
+            gape(p, 0.24 + 0.08 * wave(t) + 0.025 * wave(t * 9))
             return trim(p, t, 0.03, 0.55).plant(lift={"fL": (-0.03 * S, 0.05 * S, 0), "fR": (0.03 * S, 0.02 * S, 0)}, stay=0.01)
         loop("threat", 1.6, threat)
     else:
@@ -235,6 +264,9 @@ def clips(kind, rig, skin, source):
         back_off, hit, home = ease(0.0, 0.28, t), ease(0.25, 0.50, t), ease(0.55, 1.0, t)
         wind, thrust = back_off * (1 - hit), hit * (1 - home)
         p = rig.pose()
+        # La boca se abre antes de llegar y se cierra con el golpe.
+        bite = ease(0.02, 0.26, t) * (1 - ease(0.40, 0.52, t))
+        gape(p, (0.62 if wolf else 0.45 if bear else 0.22 if boar else 0.05) * bite)
         if bear:
             # Zarpazo: levanta la derecha y la baja cruzada.
             crouch(p, 0.05 * S * wind + 0.04 * S * thrust, 0.08 * wind - 0.05 * thrust, 0.12 * S * thrust - 0.05 * S * wind)
@@ -261,6 +293,7 @@ def clips(kind, rig, skin, source):
         def howl(t):
             p = crouch(rig.pose(), 0.03 * S - breath(t * 2), 0.07)
             nod(p, 0.42 + 0.03 * wave(t), 0.62 + 0.05 * wave(t, 0.15), 0.05 * wave(t))
+            gape(p, 0.30 + 0.05 * wave(t, 0.15))
             for side in "LR":
                 p.bend(rig.ears[side], X, 0.4)
             p.bend(rig.tail, X, 0.05)
@@ -300,6 +333,7 @@ def clips(kind, rig, skin, source):
         p = crouch(rig.pose(), 0.07 * S * k, 0.03 * k, -0.05 * S * k)
         p.tilt(Y, 0.07 * k, middle)
         nod(p, -0.10 * k, 0.12 * k, -0.45 * k)
+        gape(p, (0.20 if deer else 0.42) * k)
         p.bend(rig.tail, X, 0.3 * k)
         return p.plant(stay=0.01)
     once("hurt", 0.42, hurt)
@@ -310,6 +344,7 @@ def clips(kind, rig, skin, source):
         p = rig.pose()
         crouch(p, 0.30 * S * give, -0.14 * math.sin(math.pi * min(1, t / 0.6)) if t < 0.6 else 0.0)
         nod(p, -0.40 * give + 0.22 * slack, -0.10 * give - 0.05 * slack, 0.12 * slack)
+        gape(p, 0.30 * give * (1 - slack) + 0.13 * slack)
         if roll < 1:
             q = p.copy().plant(stay=0.006)
         limp = p.copy()
