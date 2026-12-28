@@ -1,4 +1,4 @@
-"""Lo suelto del campo (`models/wild`): rocas grandes de escaneos, y tambores, chatarra, autos, postes y botes por codigo.
+"""Lo suelto del campo (`models/wild`): rocas grandes de escaneos, acantilados con formas de GeoloJS, y tambores, chatarra, autos, postes y botes por codigo.
 
 Cada modelo termina en un solo material con su lamina propia: se arma con piezas marcadas por tipo (`paint`, `rubber`...),
 se despliega entero y se pinta punto por punto con su posicion en metros (`COATS`): el oxido sabe donde junta agua.
@@ -694,6 +694,133 @@ def rock():
     orm[..., 0] = np.clip(np.minimum(orm[..., 0], 1) * (0.25 + 0.75 * ao), 0, 1)
     orm[..., 1] = np.clip(orm[..., 1], 0.62, 1)
     orm[..., 2] = 0
+    finish_maps(rgb, orm, normal, cover, size)
+    levels(low)
+
+
+# -- Acantilados -------------------------------------------------------------------------------------------------------
+
+# Medida visible (ancho, fondo, alto) y cuanto baja de cero, siempre enterrado. El frente es +Y; lo de atras queda metido en la
+# ladera. `ends`: cuanto se van para atras y para abajo las puntas, que GeoloJS corta a plano. `dip`: metros que baja cada capa por metro de ancho. `parts`: donde va cada piedra de un monton (x, y, giro, medida).
+CLIFFS = {
+    "cliff_blocks": dict(size=(8.4, 4.2, 4.8), sink=0.9, dip=0.04),
+    "cliff_beds": dict(size=(7.6, 4.0, 5.2), sink=0.9, dip=0.03, ends=0.86),
+    "cliff_slate": dict(size=(7.6, 4.0, 5.0), sink=0.9, dip=0.70, ends=0.86),
+    "cliff_alcove": dict(size=(5.4, 4.6, 5.4), sink=0.9, dip=0.05),
+    "cliff_pillar": dict(size=(3.8, 3.4, 7.2), sink=0.9, dip=0.03),
+    "fallen_block": dict(size=(3.6, 2.7, 1.9), sink=0.55, dip=0.25),
+    "rubble": dict(size=(5.4, 3.8, 1.25), sink=0.45, dip=0.1, parts=[
+        (-1.55, 0.30, 20, (1.9, 1.5, 1.45)), (0.35, 0.75, 75, (1.6, 1.3, 1.0)), (1.75, -0.35, 130, (1.9, 1.5, 1.7)), (0.1, -0.95, 200, (2.2, 1.5, 1.25)),
+        (-1.0, 1.45, 250, (0.9, 0.8, 0.7)), (1.35, 1.35, 310, (1.0, 0.7, 0.75)), (-2.2, -0.95, 160, (1.0, 0.9, 0.8)), (0.95, 0.35, 15, (0.8, 0.7, 1.05)),
+    ]),
+    "sea_arch": dict(size=(13.0, 5.2, 8.6), sink=2.4, dip=0.12),
+}
+
+
+def cliff_shape(part):
+    bpy.ops.wm.ply_import(filepath=os.path.join(OUT, f"{NAME}.{part}.ply"))
+    return bpy.context.object
+
+
+def tuck_ends(obj, amount):
+    """Las dos puntas doblan hacia la ladera y bajan, a los mordiscos: el corte plano queda enterrado."""
+    lo, hi = bounds(obj)
+    half, mid = (hi.x - lo.x) / 2, (hi.x + lo.x) / 2
+    for v in obj.data.vertices:
+        rough = noise.noise(Vector((v.co.x * 0.9, 3.0, v.co.z * 0.8))) * 0.16 + noise.noise(Vector((v.co.x * 2.6, 7.0, v.co.z * 2.1))) * 0.06
+        k = float(smooth(0.42, 1.0, abs(v.co.x - mid) / half + rough * min(1.0, abs(v.co.x - mid) / half * 1.5))) * amount
+        v.co.y = lo.y + (v.co.y - lo.y) * (1 - k)
+        v.co.z = lo.z + (v.co.z - lo.z) * (1 - k * 0.42)
+    obj.data.update()
+
+
+def cliff():
+    spec = CLIFFS[NAME]
+    (wide, deep, high), sink = spec["size"], spec["sink"]
+    total = (wide, deep, high + sink)
+    if "parts" in spec:
+        stones = []
+        for i, (x, y, turn, size) in enumerate(spec["parts"]):
+            stone = cliff_shape(i % 4)
+            fit(stone, size, rot("Z", turn) @ rot("X", (i * 37) % 24 - 12) @ rot("Y", (i * 53) % 20 - 10))
+            stones.append(place(stone, (x, y, -sink * 0.7)))
+        raw = join_all()
+        raw = fit(raw, total)
+    else:
+        # El frente de GeoloJS mira a -Y.
+        raw = fit(cliff_shape(0), total, rot("Z", 180))
+        if "ends" in spec:
+            tuck_ends(raw, spec["ends"])
+            raw = fit(raw, total)
+    place(raw, (0, 0, -sink))
+    raw = weld(raw)
+    raw.data.materials.clear()
+    raw.data.materials.append(material("raw"))
+    low = duplicate(raw, "low")
+    bm = bmesh.new()
+    bm.from_mesh(low.data)
+    bmesh.ops.delete(bm, geom=[f for f in bm.faces if max(v.co.z for v in f.verts) < -sink + 0.12], context="FACES")
+    bm.to_mesh(low.data)
+    bm.free()
+    decimate(low, LIMITS[0])
+    low.data.shade_smooth()
+    low.data.set_sharp_from_angle(angle=math.radians(58))
+    low.data.materials.clear()
+    low.data.materials.append(material(NAME))
+    island_uv(low, {}, None, 72)
+    size = 2048
+    cycles(4)
+    # El relieve de la malla entera, sobre la liviana.
+    bpy.ops.object.select_all(action="DESELECT")
+    raw.select_set(True)
+    low.select_set(True)
+    bpy.context.view_layer.objects.active = low
+    normal = bake(low, size, "NORMAL", use_selected_to_active=True, cage_extrusion=0.12, max_ray_distance=0.35)
+    hit = normal[..., 3] > 0.5
+    normal = normal[..., :3] * 2 - 1
+    normal[~hit] = (0, 0, 1)
+    bpy.data.objects.remove(raw)
+    cycles(1)
+    cover = bake(low, size, pick=lambda name, nt: (1.0, 1.0, 1.0))[..., 0] > 0.5
+    p = (bake(low, size, pick=lambda name, nt: packed(nt, "Position"))[..., :3] - 0.5) * 40
+    n = bake(low, size, pick=lambda name, nt: packed(nt, "Normal"))[..., :3] * 2 - 1
+    cycles(24)
+    bpy.context.scene.world.light_settings.distance = 1.6
+    ao = bake(low, size, "AO")[..., 0]
+    q, m, dark = p[cover].astype(np.float32), n[cover].astype(np.float32), np.clip(ao[cover], 0, 1)
+    m /= np.maximum(np.linalg.norm(m, axis=1, keepdims=True), 1e-5)
+    # La roca del terreno, proyectada en metros, dos veces: la mancha grande y el grano.
+    broad, fine = luma(cast("marble_cliff_02", q, m, 4.6)), luma(cast("marble_cliff_02", q, m, 1.7, shift=0.31))
+    grit = (broad / broad.mean()) * 0.55 + (fine / fine.mean()) * 0.45
+    # Capas: a que altura de la pila esta cada punto. Unas claras y otras oscuras, con la junta entre dos hundida.
+    warp = (grain_noise(q, 0.45, 41) - 0.5) * 0.7 + (grain_noise(q, 2.4, 42, 3) - 0.5) * 0.12
+    level = q[:, 2] + q[:, 0] * spec["dip"] + warp
+    layer = grain_noise(np.stack([level * 0, level * 0, level], 1), 1.9, 43, 3)
+    thin = np.abs((level * 1.55 + grain_noise(q, 0.8, 44, 2) * 0.5) % 1 - 0.5)
+    wall = smooth(0.95, 0.5, np.abs(m[:, 2]))
+    seam = smooth(0.075, 0.0, thin) * smooth(0.40, 0.62, grain_noise(q, 0.7, 45, 3)) * wall
+    # Grietas paradas: finas, a los saltos.
+    along = q[:, 0] * np.abs(m[:, 1]) + q[:, 1] * np.abs(m[:, 0]) + (grain_noise(q, 1.1, 46, 3) - 0.5) * 0.9
+    split = smooth(0.030, 0.0, np.abs((along * 0.62) % 1 - 0.5)) * smooth(0.45, 0.62, grain_noise(q, 0.9, 47, 3)) * wall
+    crack = np.clip(np.maximum(seam * 0.8, split), 0, 1)
+    tone = 0.182 * np.power(np.clip(grit, 0.25, 2.6), 1.15) * (0.80 + 0.42 * layer)
+    color = tone[:, None] * np.array((1.02, 1.0, 0.965))
+    # Hierro en alguna capa y chorreaduras oscuras donde baja el agua.
+    rust = smooth(0.60, 0.78, grain_noise(np.stack([q[:, 0] * 0.3, q[:, 1] * 0.3, level * 1.2], 1), 1.0, 48, 3)) * wall
+    color = mix(color, color * np.array((1.22, 0.98, 0.74)), rust * 0.45)
+    drip = smooth(0.56, 0.78, grain_noise(q, np.array((2.1, 2.1, 0.22)), 49, 4)) * wall
+    color = mix(color, color * 0.62, drip * 0.55)
+    crust = smooth(0.60, 0.70, grain_noise(q, 2.2, 5, 5)) * smooth(0.1, 0.6, m[:, 2] + 0.25)
+    color = mix(color, color * 0.4 + np.array((0.27, 0.28, 0.23)) * 0.6, crust * 0.45)
+    foot = smooth(0.8, -0.1, q[:, 2])
+    color = color * (1 - 0.35 * foot[:, None]) * (1 - 0.72 * crack[:, None]) * (0.34 + 0.66 * dark)[:, None]
+    rgb, orm, h = np.zeros((size, size, 3), np.float32), np.zeros((size, size, 3), np.float32), np.zeros((size, size), np.float32)
+    rgb[cover] = np.clip(color, 0.004, 0.8)
+    orm[cover] = np.stack([dark * (1 - 0.6 * crack), np.clip(0.80 + 0.10 * (1 - grit), 0.62, 1), dark * 0], 1)
+    h[cover] = 0.016 * (np.clip(grit, 0.3, 2.0) - 1) - 0.030 * crack + 0.02 * layer * wall
+    du, dv = slope(h, p, cover)
+    normal[..., 0] -= np.clip(du, -1.3, 1.3)
+    normal[..., 1] -= np.clip(dv, -1.3, 1.3)
     finish_maps(rgb, orm, normal, cover, size)
     levels(low)
 
@@ -1657,6 +1784,8 @@ reset()
 kit.setup(SRC, OUT, NAME)
 if NAME in ROCKS:
     rock()
+elif NAME in CLIFFS:
+    cliff()
 elif NAME == "barrel":
     low = drum(0, 32)
     paint(low, {"drum": drum_coat(0.32)}, {}, unwrap=False)

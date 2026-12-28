@@ -17,7 +17,7 @@ export { MATERIALS } from '../../shared/src/worldgen/types.ts'
 export type { BucketIndex, PropArrays, SectorData, Spawn, Terrain, TileData, WorldParams } from '../../shared/src/worldgen/types.ts'
 
 /** Los once de siempre y, desde la versión 3 del mundo, peñascos y lo que dejó la gente. */
-export const PROP_KINDS = [...FIRST_PROPS, 'Boulder', 'Crag', 'Slab', 'Barrel', 'Junk', 'Car', 'Van', 'Pole', 'Boat'] as const
+export const PROP_KINDS = [...FIRST_PROPS, 'Boulder', 'Crag', 'Slab', 'Barrel', 'Junk', 'Car', 'Van', 'Pole', 'Boat', 'CliffBlocks', 'CliffBeds', 'CliffSlate', 'CliffAlcove', 'CliffPillar', 'FallenBlock', 'Rubble', 'SeaArch'] as const
 export type PropKindName = (typeof PROP_KINDS)[number]
 export const PropKind = Object.fromEntries(PROP_KINDS.map((name, i) => [name, i])) as Record<PropKindName, number>
 

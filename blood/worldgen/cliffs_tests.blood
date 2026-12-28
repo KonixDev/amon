@@ -1,0 +1,98 @@
+namespace amon.worldgen
+
+/// Un acantilado del mundo.
+priv struct CliffRow { kind: u8, x: f64, y: f64, z: f64, scale: f64, yaw: f64 }
+
+/// El suelo más bajo bajo una base girada, mirado cada 20 cm del ancho.
+priv fn lowest_under(w: World, kind: u8, x: f64, z: f64, yaw: f64, scale: f64) -> f64 {
+    let size = cliff_size(kind)
+    let (sin, cos) = yaw.sin_cos()
+    let low: f64 = 1e9
+    for i in 0u64..11 {
+        for k in 0u64..11 {
+            let u = (i.to_f64() / 5.0 - 1.0) * size[0] * scale
+            let v = (k.to_f64() / 5.0 - 1.0) * size[1] * scale
+            low = low.min(height_at(w, x + u * cos + v * sin, z - u * sin + v * cos))
+        }
+    }
+    low
+}
+
+priv fn cliffs_of(w: World, every: u32) -> Vec<CliffRow> {
+    let out: Vec<CliffRow> = []
+    let side = w.params.size / amon.config.SECTOR_SIZE
+    for n in 0..side * side / every {
+        let p = generate_sector(w, n * every % side, n * every / side).props
+        for i in 0..p.kind.len() {
+            if !is_cliff(p.kind[i]) { continue }
+            let (x, z) = (p.x[i].to_f64(), p.z[i].to_f64())
+            out.push(CliffRow { kind: p.kind[i], x, y: p.y[i].to_f64(), z, scale: p.scale[i].to_f64(), yaw: p.yaw[i].to_f64() })
+        }
+    }
+    out
+}
+
+priv fn verify_seated(seed: u32) {
+    let count: [u64; 28] = [0; 28]
+    let w = test_world_of(seed)
+    for c in cliffs_of(w, 13) {
+        count[c.kind] += 1
+        // Mirar el suelo de una base entera es caro: los primeros de cada tipo y, después, uno de cada cuatro.
+        if count[c.kind] > 12 && count[c.kind] % 4 != 1 { continue }
+        let low = lowest_under(w, c.kind, c.x, c.z, c.yaw, c.scale)
+        // Lo que cada modelo sigue para abajo de su base (`sink`, en `wild.py`), con unos centímetros de menos.
+        let sink: f64 = if c.kind == PropKind.FALLEN_BLOCK { 0.45 } else if c.kind == PropKind.RUBBLE { 0.38 } else if c.kind == PropKind.SEA_ARCH { 2.2 } else { 0.85 }
+        assert c.y - sink * c.scale < low - 0.1
+        // Lo de adelante queda a la vista, aunque el dorso esté bien adentro. Lo caído no tiene adelante.
+        let deep = cliff_size(c.kind)[1] * c.scale
+        let front = if c.kind == PropKind.FALLEN_BLOCK || c.kind == PropKind.RUBBLE { low } else { height_at(w, c.x - c.yaw.sin() * deep, c.z - c.yaw.cos() * deep) }
+        assert c.y + cliff_size(c.kind)[2] * c.scale > front + 0.25
+    }
+    for k in PropKind.CLIFF_BLOCKS..=PropKind.SEA_ARCH { assert count[k] > 3 }
+}
+
+test "ningún acantilado flota, y todos asoman, semilla 7" { verify_seated(7) }
+test "ningún acantilado flota, y todos asoman, semilla 15838" { verify_seated(15838) }
+
+test "las paredes van clavadas en una subida, y miran cuesta abajo" {
+    let w = test_world_of(7)
+    let seen: u64 = 0
+    for c in cliffs_of(w, 7) {
+        if c.kind > PropKind.CLIFF_PILLAR { continue }
+        let near_quarry = false
+        for s in sites_of(w) { if s.kind == SiteKind.QUARRY && (s.x - c.x).hypot(s.z - c.z) < s.radius + QUARRY_REACH + 1.0 { near_quarry = true } }
+        if near_quarry { continue }
+        seen += 1
+        // Del pie del frente al dorso.
+        let deep = cliff_size(c.kind)[1] * c.scale
+        let ahead = height_at(w, c.x - c.yaw.sin() * deep, c.z - c.yaw.cos() * deep)
+        let behind = height_at(w, c.x + c.yaw.sin() * deep, c.z + c.yaw.cos() * deep)
+        assert behind > ahead + deep * 0.5
+    }
+    assert seen > 100
+}
+
+test "nadie aparece adentro de una roca" {
+    for seed in [7u32, 42] {
+        let w = test_world_of(seed)
+        for n in 0u32..60 {
+            let at = find_spawn(w, n)
+            let p = generate_sector(w, ((at.x + 2048.0) / 64.0).floor().to_u32(), ((at.z + 2048.0) / 64.0).floor().to_u32()).props
+            for i in 0..p.kind.len() {
+                if !is_cliff(p.kind[i]) { continue }
+                assert (p.x[i].to_f64() - at.x).hypot(p.z[i].to_f64() - at.z) > cliff_size(p.kind[i])[0] * p.scale[i].to_f64() + 1.0
+            }
+        }
+    }
+}
+
+test "un acantilado no pisa caminos, ríos ni sitios" {
+    let w = test_world_of(42)
+    for c in cliffs_of(w, 7) {
+        let f = sample_features(w.globals, c.x, c.z)
+        assert f.river_core <= 0.0 && f.road_edge > 1.0 && f.site_edge > 0.5
+        let half = cliff_size(c.kind)[0] * c.scale * 0.75
+        if c.kind > PropKind.CLIFF_PILLAR { continue }
+        for side in [-half, half] { assert sample_features(w.globals, c.x + c.yaw.cos() * side, c.z - c.yaw.sin() * side).river_core <= 0.0 }
+    }
+}

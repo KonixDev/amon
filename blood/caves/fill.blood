@@ -96,10 +96,19 @@ priv fn add_crates(c: Clay, mut out: Cave, mut f: Filler, mut d: Dice, r: Room, 
     }
 }
 
-/// Rocas grandes a los lados de cada boca: se la reconoce de lejos.
+/// Metros del medio de la boca a su jamba.
+priv const MOUTH_SIDE: f64 = 2.9
+/// Del piso de la galería al dintel, como mínimo.
+priv const LINTEL_ROOM: f64 = 2.7
+/// Alto del choque del dintel con `scale` 1, y cuánto puede asomar por atrás: menos que un escalón (`STEP_HEIGHT`).
+priv const LINTEL_TOP: f64 = 1.8
+priv const LINTEL_LIP: f64 = 0.3
+
+/// Paredes de roca y piedras a los lados de cada boca: se la reconoce de lejos.
 priv fn frame_mouths(w: amon.worldgen.World, mut out: Cave, mut d: Dice) {
     for i in 0..out.mouths.len() {
         let m = out.mouths[i]
+        add_lintel(w, mut out, mut d, m)
         for side in [-1.0f64, 1.0] {
             for n in 0u64..3 {
                 let scale = roll(mut d, 0.55, 1.05) * (if n == 0 { 1.0 } else { 0.6 })
@@ -109,11 +118,120 @@ priv fn frame_mouths(w: amon.worldgen.World, mut out: Cave, mut d: Dice) {
                 let z = (m.z + m.in_z * along + m.in_x * across).to_f32().to_f64()
                 // Nada sobre el hueco ni sobre el techo fino.
                 if out.at(x, z) is .Some(g) && g.floor < g.roof { continue }
-                let kind = if n == 0 { amon.worldgen.PropKind.ROCK_LARGE } else { amon.worldgen.PropKind.ROCK_MEDIUM }
-                out.veins.push(Vein { kind, x, y: amon.worldgen.height_at(w, x, z) - 0.25 * scale, z, scale, turn: roll_of(mut d, 16).to_u8() })
+                if n == 0 && add_jamb(w, mut out, mut d, m, side) { continue }
+                let kind = if n == 0 { amon.worldgen.PropKind.ROCK_LARGE } else if n == 1 { amon.worldgen.PropKind.FALLEN_BLOCK } else { amon.worldgen.PropKind.ROCK_MEDIUM }
+                let turn = roll_of(mut d, 16)
+                // El bloque caído es ancho: se apoya en lo más bajo que pisa, no en el medio.
+                let y = if kind == amon.worldgen.PropKind.FALLEN_BLOCK { lowest_base(w, kind, x, z, turn, scale) - 0.15 } else { amon.worldgen.height_at(w, x, z) - 0.25 * scale }
+                out.veins.push(Vein { kind, x, y: y.to_f32().to_f64(), z, scale, turn: turn.to_u8() })
             }
         }
     }
+}
+
+/// El suelo más bajo bajo la base girada de una pieza.
+priv fn lowest_base(w: amon.worldgen.World, kind: u8, x: f64, z: f64, turn: u64, scale: f64) -> f64 {
+    let size = amon.worldgen.cliff_size(kind)
+    let (sin, cos) = (DIR_Z[turn], DIR_X[turn])
+    let low: f64 = 1e9
+    for i in 0u64..7 {
+        for k in 0u64..5 {
+            let u = (i.to_f64() / 3.0 - 1.0) * size[0] * scale
+            let v = (k.to_f64() / 2.0 - 1.0) * size[1] * scale
+            low = least(low, amon.worldgen.height_at(w, x + u * cos + v * sin, z - u * sin + v * cos))
+        }
+    }
+    low
+}
+
+/// El dieciseisavo de vuelta que más mira hacia afuera de una boca: así se guarda el giro.
+priv fn outward(m: Mouth) -> u64 {
+    let turn: u64 = 0
+    let most: f64 = -2.0
+    for k in 0u64..16 {
+        let along = DIR_Z[k] * m.in_x + DIR_X[k] * m.in_z
+        if along > most {
+            most = along
+            turn = k
+        }
+    }
+    turn
+}
+
+/// El dintel: un bloque atravesado apenas atrás del borde de arriba, donde el techo ya aguanta. Asoma de frente; el dorso queda casi a ras
+/// del suelo, así el que baja por la ladera lo pisa y cae en la boca. No baja de lo que hace falta para pasar parado y saltando.
+priv fn add_lintel(w: amon.worldgen.World, mut out: Cave, mut d: Dice, m: Mouth) {
+    let kind = amon.worldgen.PropKind.FALLEN_BLOCK
+    let scale = roll(mut d, 1.05, 1.25)
+    let size = amon.worldgen.cliff_size(kind)
+    let turn = outward(m)
+    let (sin, cos) = (DIR_Z[turn], DIR_X[turn])
+    for step in 0u64..24 {
+        let along = 7.5 + step.to_f64() * 0.35
+        let x = (m.x + m.in_x * along).to_f32().to_f64()
+        let z = (m.z + m.in_z * along).to_f32().to_f64()
+        let low: f64 = 1e9
+        let floor: f64 = -1e9
+        let behind: f64 = 1e9
+        let open = false
+        for i in 0u64..7 {
+            for k in 0u64..5 {
+                let u = (i.to_f64() / 3.0 - 1.0) * size[0] * scale
+                let v = (k.to_f64() / 2.0 - 1.0) * size[1] * scale
+                let px = x + u * cos + v * sin
+                let pz = z - u * sin + v * cos
+                let ground = amon.worldgen.height_at(w, px, pz)
+                low = least(low, ground)
+                // El borde de atrás, en el ancho por donde se baja derecho a la boca.
+                if k == 4 && i >= 2 && i <= 4 { behind = least(behind, ground) }
+                if out.at(px, pz) is .Some(g) && g.floor < g.roof {
+                    if g.roof > ground - 0.45 { open = true }
+                    if g.floor > floor { floor = g.floor }
+                }
+            }
+        }
+        if open { continue }
+        let y = least(low - 0.25, behind + LINTEL_LIP - LINTEL_TOP * scale)
+        // El modelo sigue medio metro para abajo de `y`.
+        if y - 0.5 * scale < floor + LINTEL_ROOM { continue }
+        out.veins.push(Vein { kind, x, y: y.to_f32().to_f64(), z, scale: scale.to_f32().to_f64(), turn: turn.to_u8() })
+        return
+    }
+}
+
+/// La jamba de una boca: una pared de roca a cada lado, de cara a quien llega. `false` = no hay dónde ponerla sin tapar el hueco.
+priv fn add_jamb(w: amon.worldgen.World, mut out: Cave, mut d: Dice, m: Mouth, side: f64) -> bool {
+    let kind = if roll(mut d, 0.0, 1.0) < 0.5 { amon.worldgen.PropKind.CLIFF_BLOCKS } else { amon.worldgen.PropKind.CLIFF_ALCOVE }
+    let scale = (if kind == amon.worldgen.PropKind.CLIFF_BLOCKS { 0.62 } else { 0.86 }) + roll(mut d, 0.0, 0.14)
+    let size = amon.worldgen.cliff_size(kind)
+    let half = size[0] * scale
+    let deep = size[1] * scale
+    let turn = outward(m)
+    let (sin, cos) = (DIR_Z[turn], DIR_X[turn])
+    for step in 0u64..5 {
+        let across = side * (MOUTH_SIDE + half + step.to_f64() * 0.45)
+        let along = 4.2 + step.to_f64() * 0.3
+        let x = (m.x + m.in_x * along - m.in_z * across).to_f32().to_f64()
+        let z = (m.z + m.in_z * along + m.in_x * across).to_f32().to_f64()
+        let low: f64 = 1e9
+        let open = false
+        for i in 0u64..7 {
+            for k in 0u64..5 {
+                let u = (i.to_f64() / 3.0 - 1.0) * (half + 0.4)
+                let v = (k.to_f64() / 2.0 - 1.0) * (deep + 0.4)
+                let px = x + u * cos + v * sin
+                let pz = z - u * sin + v * cos
+                if out.at(px, pz) is .Some(g) && g.floor < g.roof { open = true }
+                low = least(low, amon.worldgen.height_at(w, px, pz))
+            }
+        }
+        if open { continue }
+        // Donde la ladera la taparía entera no se la vería.
+        if low - 0.12 - size[2] * scale * 0.14 + size[2] * scale < amon.worldgen.height_at(w, x, z) + 0.8 { return false }
+        out.veins.push(Vein { kind, x, y: (low - 0.12 - size[2] * scale * 0.14).to_f32().to_f64(), z, scale: scale.to_f32().to_f64(), turn: turn.to_u8() })
+        return true
+    }
+    false
 }
 
 priv fn furnish(c: Clay, p: Plan, mut d: Dice, mut out: Cave) {

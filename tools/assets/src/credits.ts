@@ -9,6 +9,7 @@ import { PEOPLE, type Person } from './player.ts'
 import { SITE_TEXTURES } from './site-textures.ts'
 import { RAIL_STATION_MODEL, RAIL_STATION_SOURCES } from './rail-station.ts'
 import { TERRAIN } from './terrain.ts'
+import { CLIFFS } from './cliffs.ts'
 import { WILD } from './wild.ts'
 
 export interface Credit {
@@ -363,7 +364,11 @@ export const CREDITS: readonly Credit[] = [
   ...BLOOD_ICONS.map((name): Credit => ({
     pattern: `icons/${name}.webp`, origin: OWN, author: 'AMON', license: CC0, changes: 'Modelado, pintado y dibujado por código en Blender (tools/assets/blender/animal_icons.py), 128 px, WebP',
   })),
-  ...Object.entries(WILD).map(([name, { scans, tiles }]) => scanned(`models/wild/${name}.glb`, [...scans, ...tiles],
+  ...CLIFFS.map((name): Credit => ({
+    pattern: `models/wild/${name}.glb`, origin: `https://github.com/maxliebscher/GeoloJS · ${ph('marble_cliff_02')}`, author: 'Max Liebscher (forma); Amal Kumar (textura)', license: CC0,
+    changes: 'Forma calculada con GeoloJS, un generador con código MIT (© 2026 Max Liebscher) que se baja y no se copia acá (tools/assets/src/cliffs.ts), llevada a la medida del juego, con la roca del terreno proyectada y capas, grietas y líquen por código (tools/assets/blender/wild.py); no usa las texturas ni las fotos de GeoloJS. Tres niveles, WebP y Meshopt',
+  })),
+  ...Object.entries(WILD).filter(([name]) => !CLIFFS.includes(name)).map(([name, { scans, tiles }]) => scanned(`models/wild/${name}.glb`, [...scans, ...tiles],
     tiles.length > 0
       ? 'Geometría, desgaste y lámina hechos por código en este repo (tools/assets/blender/wild.py), con las texturas y los escaneos del origen proyectados y recoloreados; tres niveles, WebP y Meshopt'
       : 'Varios escaneos unidos y deformados a la medida del juego (tools/assets/blender/wild.py), horneados en una lámina, llevados al gris de las otras rocas y con liquen por código; tres niveles, WebP y Meshopt')),

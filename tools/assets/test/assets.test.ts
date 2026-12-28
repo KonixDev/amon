@@ -253,6 +253,9 @@ describe('lo suelto del campo', () => {
   const sizes: Readonly<Record<string, readonly [width: number, height: number, length: number, slack: number]>> = {
     boulder: [6, 4.2, 6, 0.05], crag: [5.2, 8, 5.2, 0.05], slab: [6.8, 1, 6.8, 0.05], barrel: [0.64, 0.9, 0.64, 0.02], junk: [1.9, 0.9, 1.9, 0.02],
     car: [1.8, 1.45, 4.3, 0.1], van: [2.1, 2.1, 5.2, 0.1], boat: [1.5, 0.8, 3.8, 0.06],
+    // `cliff_size` de `blood/worldgen/cliffs.blood`; sus cajas de choque las controla `blood/sim/cliffs_tests.blood`.
+    cliff_blocks: [8.4, 4.8, 4.2, 0.1], cliff_beds: [7.6, 5.2, 4, 0.1], cliff_slate: [7.6, 5, 4, 0.1], cliff_alcove: [5.4, 5.4, 4.6, 0.1],
+    cliff_pillar: [3.8, 7.2, 3.4, 0.1], fallen_block: [3.6, 1.9, 2.7, 0.06], rubble: [5.4, 1.25, 3.8, 0.06], sea_arch: [13, 8.6, 5.2, 0.1],
   }
   const boxOf = (name: string): readonly number[] => {
     const box = manifest.models[`models/wild/${name}.glb`]?.box

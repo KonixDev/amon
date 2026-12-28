@@ -1,0 +1,281 @@
+/// Los acantilados: piezas de roca con capas, grietas y aleros donde el terreno es casi una pared, y los bloques que se cayeron al pie.
+///
+/// El terreno es una sábana: no puede volar ni quebrarse. Estas piezas van clavadas en la ladera, con el frente mirando para abajo
+/// y el resto adentro. La base queda siempre por debajo del suelo más bajo que pisan: ninguna flota. El choque
+/// (`sim/cliff_boxes.blood`) sale de su propia malla. No se pican ni se gastan: son terreno.
+namespace amon.worldgen
+
+/// Pendiente (en 5 m) desde la que hay roca a la vista, y desde la que hay siempre.
+priv const CLIFF_FROM: f64 = 0.8
+priv const CLIFF_FULL: f64 = 0.95
+/// Metros entre dos filas de piezas en una pared alta: todas las de una fila quedan a la misma altura, como las capas de verdad.
+priv const COURSE: f64 = 5.2
+/// Hasta cuántos metros del borde de la cantera hay roca removida.
+priv const QUARRY_REACH: f64 = 26.0
+
+/// Medio ancho, medio fondo y alto a la vista, con `scale` 1. Los de `CLIFFS` en `tools/assets/blender/wild.py`.
+pub fn cliff_size(kind: u8) -> [f64; 3] {
+    match kind {
+        PropKind.CLIFF_BLOCKS => [4.2, 2.1, 4.8]
+        PropKind.CLIFF_BEDS => [3.8, 2.0, 5.2]
+        PropKind.CLIFF_SLATE => [3.8, 2.0, 5.0]
+        PropKind.CLIFF_ALCOVE => [2.7, 2.3, 5.4]
+        PropKind.CLIFF_PILLAR => [1.9, 1.7, 7.2]
+        PropKind.FALLEN_BLOCK => [1.8, 1.35, 1.9]
+        PropKind.RUBBLE => [2.7, 1.9, 1.25]
+        _ => [6.5, 2.6, 8.6]
+    }
+}
+
+/// Las piezas de acantilado: van paradas, no se pican y su choque son varias cajas.
+@inline
+pub fn is_cliff(kind: u8) -> bool { kind >= PropKind.CLIFF_BLOCKS && kind <= PropKind.SEA_ARCH }
+
+/// Las de pared, que van clavadas en la ladera.
+@inline
+priv fn is_wall(kind: u8) -> bool { kind >= PropKind.CLIFF_BLOCKS && kind <= PropKind.CLIFF_PILLAR }
+
+/// Uno de cada tantos lugares para lo que se desprende: con la grilla fina de las paredes serían demasiados.
+priv const SPOIL_SHARE: u32 = 4
+
+/// El suelo en un punto del sector o de los de al lado.
+priv fn ground_beyond(g: Globals, s: Scatter, heights: [f32], lx: f64, lz: f64) -> f64 {
+    if lx >= 0.0 && lz >= 0.0 && lx <= 64.0 && lz <= 64.0 { return ground_from_heights(heights, lx, lz) }
+    surface(g, s.x0 + lx, s.z0 + lz).h
+}
+
+/// ¿Aparece gente a menos de `reach` metros? Nadie tiene que nacer adentro de una piedra.
+priv fn near_spawn(g: Globals, x: f64, z: f64, reach: f64) -> bool {
+    let spawns: [f32] = g.spawns
+    for i in 0..spawns.len() / 3 {
+        let dx = spawns[i * 3].to_f64() - x
+        let dz = spawns[i * 3 + 1].to_f64() - z
+        if dx * dx + dz * dz < reach * reach { return true }
+    }
+    false
+}
+
+/// Cuánto sube el terreno por metro, medido en 5 m.
+priv fn lean_at(g: Globals, s: Scatter, heights: [f32], lx: f64, lz: f64) -> (f64, f64) {
+    (
+        (ground_beyond(g, s, heights, lx + 2.5, lz) - ground_beyond(g, s, heights, lx - 2.5, lz)) * 0.2,
+        (ground_beyond(g, s, heights, lx, lz + 2.5) - ground_beyond(g, s, heights, lx, lz - 2.5)) * 0.2
+    )
+}
+
+/// Dónde va una pieza: hacia dónde mira, y el suelo más bajo y el más alto que pisa.
+@derive(Copy)
+priv struct Seat { lx: f64, lz: f64, dx: f64, dz: f64, low: f64, high: f64 }
+
+/// Un rumbo de largo 1 corrido hacia un costado: `turn` es la tangente del giro. Sin seno ni coseno.
+priv fn turned(dx: f64, dz: f64, turn: f64) -> (f64, f64) {
+    let k = 1.0 / (1.0 + turn * turn).sqrt()
+    ((dx - dz * turn) * k, (dz + dx * turn) * k)
+}
+
+/// Mira toda la base cada metro, y un poco más afuera: entre dos puntos el suelo todavía puede bajar.
+priv fn seat_of(g: Globals, s: Scatter, heights: [f32], kind: u8, scale: f64, lx: f64, lz: f64, way: (f64, f64)) -> Seat {
+    let size = cliff_size(kind)
+    let (dx, dz) = way
+    let out = Seat { lx, lz, dx, dz, low: 1e9, high: -1e9 }
+    for i in 0u64..9 {
+        let across = (i.to_f64() / 4.0 - 1.0) * (size[0] * scale + 0.1)
+        for k in 0u64..5 {
+            // De adelante hacia atrás.
+            let ahead = (1.0 - k.to_f64() / 2.0) * (size[1] * scale + 0.1)
+            let y = ground_beyond(g, s, heights, lx + dx * ahead - dz * across, lz + dz * ahead + dx * across)
+            out.low = out.low.min(y)
+            out.high = out.high.max(y)
+        }
+    }
+    out
+}
+
+/// Metros que sube la ladera en los 18 de alrededor: una cara alta lleva piezas grandes.
+priv fn face_height(g: Globals, s: Scatter, heights: [f32], lx: f64, lz: f64, up: (f64, f64)) -> f64 {
+    ground_beyond(g, s, heights, lx + up.0 * 9.0, lz + up.1 * 9.0) - ground_beyond(g, s, heights, lx - up.0 * 9.0, lz - up.1 * 9.0)
+}
+
+/// ¿Ya hay una pieza de pared en ese tramo de la fila, o algo que quedaría adentro (un poste, un barril)? `y` = el suelo al pie.
+/// Las paredes se pisan a propósito, de costado y entre filas: así son una sola.
+priv fn is_taken(s: Scatter, lx: f64, y: f64, lz: f64, way: (f64, f64), half: f64, scale: f64) -> bool {
+    for i in 0..s.props.kind.len() {
+        let x = s.props.x[i].to_f64() - s.x0 - lx
+        let z = s.props.z[i].to_f64() - s.z0 - lz
+        let across = (z * way.0 - x * way.1).abs()
+        let ahead = (x * way.0 + z * way.1).abs()
+        if !is_wall(s.props.kind[i]) {
+            let reach = reach_of(s.props.kind[i]) * s.props.scale[i].to_f64()
+            if across < half + reach && ahead < 2.3 * scale + reach { return true }
+            continue
+        }
+        let other = s.props.scale[i].to_f64()
+        if (s.props.y[i].to_f64() - y).abs() < COURSE * 0.55 && ahead < 2.4 * (scale + other) && across < (half + cliff_size(s.props.kind[i])[0] * other) * 0.44 { return true }
+    }
+    false
+}
+
+/// El pie de la pared, si está apenas más abajo que ese punto: la primera fila arranca ahí y no colgada a media altura.
+priv fn toe_of(g: Globals, s: Scatter, heights: [f32], lx: f64, lz: f64, up: (f64, f64)) -> (f64, f64) {
+    let from = ground_beyond(g, s, heights, lx, lz)
+    for k in 1u64..9 {
+        let x = lx - up.0 * k.to_f64() * 0.6
+        let z = lz - up.1 * k.to_f64() * 0.6
+        if from - ground_beyond(g, s, heights, x, z) > COURSE * 0.7 { break }
+        // El metro de más abajo ya es playa: hasta acá llega la pared.
+        if ground_beyond(g, s, heights, x, z) - ground_beyond(g, s, heights, x - up.0, z - up.1) < 0.7 { return (x, z) }
+    }
+    (lx, lz)
+}
+
+/// Pone la pieza con la base en `y`.
+priv fn add_cliff(mut s: Scatter, kind: u8, seat: Seat, y: f64, scale: f64) {
+    add_solid(mut s, kind, Pick { lx: seat.lx, lz: seat.lz, a: 0.0, b: 0.0, c: yaw_toward(seat.dx, seat.dz) / TAU }, y, scale)
+}
+
+/// De qué roca es la zona: manchas de unos 250 m, para que un acantilado sea todo de la misma.
+priv fn rock_of(g: Globals, x: f64, z: f64, dice: f64, slope: f64) -> u8 {
+    // Sueltas en una ladera suave parecen puestas a mano: solo en lo más parado.
+    if slope > 0.95 && dice < 0.02 { return PropKind.CLIFF_ALCOVE }
+    if slope > 0.95 && dice > 0.988 { return PropKind.CLIFF_PILLAR }
+    // Los bloques redondos, salteados y en lo que no es tan parado: repetidos o clavados en una pared parecen papas.
+    let zone = noise(g.perm, x * 0.004, z * 0.004, 142.0) + (dice - 0.5) * 0.2
+    if zone > 0.04 { PropKind.CLIFF_SLATE } else if zone < -0.05 && slope < 1.3 && dice > 0.8 { PropKind.CLIFF_BLOCKS } else { PropKind.CLIFF_BEDS }
+}
+
+priv fn scatter_cliffs(g: Globals, mut s: Scatter, heights: [f32], l: Layer, quarry: Option<u64>) {
+    for i in 0..l.per * l.per {
+        let p = pick(l, i)
+        let first = lean_at(g, s, heights, p.lx, p.lz)
+        let steep = (first.0 * first.0 + first.1 * first.1).sqrt()
+        if steep < CLIFF_FROM || p.a > 0.55 + smoothstep(CLIFF_FROM, CLIFF_FULL, steep) * 0.45 { continue }
+        // El pie del frente va a la fila más cercana: sube o baja por la ladera hasta esa altura.
+        let up = (first.0 / steep, first.1 / steep)
+        let (lx, lz) = (p.lx, p.lz)
+        // Al pie de una pared el suelo todavía es suave: cuenta también lo que sube cuatro metros más arriba.
+        let above = lean_at(g, s, heights, lx + up.0 * 4.0, lz + up.1 * 4.0)
+        let wall = steep.max((above.0 * above.0 + above.1 * above.1).sqrt())
+        let shift = noise(g.perm, (s.x0 + lx) * 0.011, (s.z0 + lz) * 0.011, 143.0) * 3.0
+        let course = ((ground_from_heights(heights, lx, lz) - shift) / COURSE + 0.5).floor()
+        // En una ladera, una fila sí y una no: repisas con tierra en el medio, y no un tapiz de la misma piedra.
+        if wall < 1.5 && course * 0.5 != (course * 0.5).floor() { continue }
+        let level = course * COURSE + shift
+        for _ in 0u64..3 {
+            let off = clamp((level - ground_beyond(g, s, heights, lx, lz)) / steep, -2.5, 2.5)
+            lx += up.0 * off
+            lz += up.1 * off
+        }
+        let foot = toe_of(g, s, heights, lx, lz, up)
+        let y = ground_beyond(g, s, heights, foot.0, foot.1)
+        if y < -1.5 { continue }
+        // En una ladera de montaña la roca aflora por manchas, y entre una y otra se sube. Solo lo más parado va cubierto entero.
+        if noise(g.perm, (s.x0 + lx) * 0.021, (s.z0 + lz) * 0.021, 144.0) > smoothstep(1.3, 2.1, wall) * 1.2 - 0.06 { continue }
+        let kind = rock_of(g, s.x0 + lx, s.z0 + lz, p.b, steep)
+        let tall = smoothstep(10.0, 19.0, face_height(g, s, heights, lx, lz, up))
+        let scale = 0.82 + p.c * 0.5 + tall * 0.42
+        let half = cliff_size(kind)[0] * scale
+        // El frente sobresale medio metro del pie; el resto va para adentro.
+        let inside = cliff_size(kind)[1] * scale - 0.5
+        lx = foot.0 + up.0 * inside
+        lz = foot.1 + up.1 * inside
+        if lx < 0.0 || lz < 0.0 || lx >= 64.0 || lz >= 64.0 { continue }
+        let x = s.x0 + lx
+        let z = s.z0 + lz
+        let way = turned(-up.0, -up.1, (p.a - 0.5) * 0.5)
+        if is_taken(s, lx, y, lz, way, half, scale) || !is_open(g, x, z, half + 1.2) { continue }
+        // Tampoco las puntas: un cauce angosto puede pasar por un costado.
+        if !is_open(g, x - way.1 * half * 0.8, z + way.0 * half * 0.8, 0.5) || !is_open(g, x + way.1 * half * 0.8, z - way.0 * half * 0.8, 0.5) { continue }
+        if near_spawn(g, x, z, half + 4.0) { continue }
+        // En una cresta angosta el dorso, que es plano, quedaría a la vista del otro lado.
+        let deep = cliff_size(kind)[1] * scale
+        if ground_beyond(g, s, heights, lx - way.0 * deep, lz - way.1 * deep) - ground_beyond(g, s, heights, lx + way.0 * deep, lz + way.1 * deep) < deep * 0.65 { continue }
+        let seat = seat_of(g, s, heights, kind, scale, lx, lz, way)
+        let high = cliff_size(kind)[2] * scale
+        // Por detrás asoma poco: el terreno de arriba termina en el borde de la pieza.
+        let base = (seat.low - 0.35).min(seat.high - high * 0.84)
+        // Si más de la mitad quedó bajo tierra parece una laja tirada en la playa: no va.
+        if base + high < y + high * 0.48 { continue }
+        add_cliff(mut s, kind, seat, base, scale)
+    }
+    scatter_fallen(g, mut s, heights, l.salt)
+    if quarry is .Some(o) { scatter_spoil(g, mut s, heights, l, o) }
+}
+
+/// Alrededor de la cantera: lomos de roca que asoman del suelo y lo que tiraron afuera al cavar.
+priv fn scatter_spoil(g: Globals, mut s: Scatter, heights: [f32], l: Layer, quarry: u64) {
+    for i in 0..l.per * l.per {
+        let p = pick(l, i)
+        if p.a > 0.8 || i % SPOIL_SHARE != 0 { continue }
+        let dx = s.x0 + p.lx - g.sites[quarry].to_f64()
+        let dz = s.z0 + p.lz - g.sites[quarry + 2].to_f64()
+        let away = (dx * dx + dz * dz).sqrt()
+        let edge = away - g.sites[quarry + 3].to_f64()
+        if edge < 1.0 || edge > QUARRY_REACH || p.a > 0.8 * (1.0 - smoothstep(4.0, QUARRY_REACH, edge)) { continue }
+        let kind = if p.b < 0.34 { PropKind.CLIFF_BLOCKS } else if p.b < 0.62 { PropKind.FALLEN_BLOCK } else { PropKind.RUBBLE }
+        // Contra el corte, lo más grande.
+        let scale = 0.62 + p.c * 0.4 + (1.0 - smoothstep(3.0, 14.0, edge)) * 0.35
+        let reach = reach_of(kind) * scale
+        // Los lomos siguen el borde y miran para afuera.
+        let seat = seat_of(g, s, heights, kind, scale, p.lx, p.lz, turned(dx / away, dz / away, (p.a - 0.3) * 1.6))
+        if seat.high - seat.low > 1.7 || seat.low < 0.5 || !is_open(g, s.x0 + p.lx, s.z0 + p.lz, 1.0) || blocked(s, p, reach) { continue }
+        let f = sample_features(g, s.x0 + p.lx, s.z0 + p.lz)
+        if f.road_edge < reach + 2.0 || near_spawn(g, s.x0 + p.lx, s.z0 + p.lz, reach + 4.0) { continue }
+        let sunk = if kind == PropKind.CLIFF_BLOCKS { cliff_size(kind)[2] * scale * (0.35 + p.a * 0.4) } else { 0.05 }
+        add_cliff(mut s, kind, seat, seat.low - sunk, scale)
+    }
+}
+
+/// Lo que se desprendió: al pie de las paredes, donde la ladera afloja.
+priv fn scatter_fallen(g: Globals, mut s: Scatter, heights: [f32], salt: u32) {
+    let walls = s.props.kind.len()
+    for i in 0..walls {
+        if !is_wall(s.props.kind[i]) { continue }
+        let h = hash32(salt, i.to_u32(), 7)
+        let dice = (h & 1023).to_f64() / 1024.0
+        if dice > 0.72 { continue }
+        let turn = s.props.yaw[i].to_f64()
+        let k = ((turn / TAU * 16.0) + 0.5).floor().to_u64() & 15
+        // Adelante es (-seno, -coseno): el rumbo de la tabla que le corresponde.
+        let toward = (28 - k) & 15
+        let kind = if dice < 0.34 { PropKind.FALLEN_BLOCK } else { PropKind.RUBBLE }
+        let scale = 0.7 + ((h >> 10) & 1023).to_f64() / 1024.0 * 0.6
+        let side = ((h >> 20).to_f64() / 4096.0 - 0.5) * 5.0
+        for step in 0u64..8 {
+            let away = 1.8 + 2.3 * s.props.scale[i].to_f64() + step.to_f64() * 1.5
+            let lx = s.props.x[i].to_f64() - s.x0 + DIR_X[toward] * away - DIR_Z[toward] * side
+            let lz = s.props.z[i].to_f64() - s.z0 + DIR_Z[toward] * away + DIR_X[toward] * side
+            if lx < 1.0 || lz < 1.0 || lx > 63.0 || lz > 63.0 { break }
+            let spin = ((h >> 5) & 15).to_u64()
+            let seat = seat_of(g, s, heights, kind, scale, lx, lz, (DIR_X[spin], DIR_Z[spin]))
+            // Se para donde ya no rueda.
+            if seat.high - seat.low > 1.5 * scale { continue }
+            let reach = reach_of(kind) * scale
+            if seat.low < -3.0 { break }
+            if !is_open(g, s.x0 + lx, s.z0 + lz, reach + 1.5) || near_spawn(g, s.x0 + lx, s.z0 + lz, reach + 4.0) || blocked(s, Pick { lx, lz, a: 0.0, b: 0.0, c: 0.0 }, reach * 0.7) { continue }
+            add_cliff(mut s, kind, seat, seat.low - 0.15, scale)
+            break
+        }
+    }
+}
+
+/// Un arco en el agua baja, frente a la costa de acantilados.
+priv fn scatter_arches(g: Globals, mut s: Scatter, heights: [f32], l: Layer) {
+    for i in 0..l.per * l.per {
+        let p = pick(l, i)
+        if p.a > 0.34 { continue }
+        let y = ground_from_heights(heights, p.lx, p.lz)
+        if y > -1.4 || y < -5.0 { continue }
+        let x = s.x0 + p.lx
+        let z = s.z0 + p.lz
+        if sample_grid(g.cliff, g.n.to_u64(), x, z) < 0.5 { continue }
+        let (gx, gz) = lean_at(g, s, heights, p.lx, p.lz)
+        let slope = (gx * gx + gz * gz).sqrt()
+        if slope < 0.02 { continue }
+        let scale = 0.95 + p.b * 0.35
+        // De costado a la orilla: se ve el hueco desde la playa.
+        let seat = seat_of(g, s, heights, PropKind.SEA_ARCH, scale, p.lx, p.lz, turned(-gx / slope, -gz / slope, (p.c - 0.5) * 0.6))
+        if seat.high > 0.4 || seat.high - seat.low > 3.2 || !is_open(g, x, z, 12.0) || blocked(s, p, 8.0) { continue }
+        add_cliff(mut s, PropKind.SEA_ARCH, seat, seat.low, scale)
+        return
+    }
+}
