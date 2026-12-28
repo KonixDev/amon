@@ -5,7 +5,7 @@ import { creditsMarkdown } from './credits.ts'
 import { buildFirstPerson } from './firstperson.ts'
 import { buildProps, buildWeapons } from './gear.ts'
 import { buildGuards } from './guards.ts'
-import { buildHands } from './hands.ts'
+import { buildHolds } from './holds.ts'
 import { buildIcons } from './icons.ts'
 import { buildArms, buildCures, buildEvents, buildFood, buildHandfuls, buildPlaceables } from './items.ts'
 import { buildLitter } from './litter.ts'
@@ -37,8 +37,9 @@ const GROUPS: Readonly<Record<string, () => Promise<void>>> = {
   player: buildPlayer,
   clothes: buildClothes,
   guards: buildGuards,
-  hands: buildHands,
   firstperson: buildFirstPerson,
+  /** Cómo agarra la mano cada objeto: escribe `blood/entities/hold_data.blood`, no `assets/`. */
+  holds: buildHolds,
   animals: buildAnimals,
   voices: buildVoices,
   icons: buildIcons,
@@ -55,9 +56,11 @@ if (unknown.length > 0) {
 
 ensureDir(ASSETS_DIR)
 const groups = asked.length > 0 ? asked : Object.keys(GROUPS)
-await Promise.all(groups.filter((group) => group !== 'icons' && group !== 'clothes').map((group) => GROUPS[group]?.()))
+await Promise.all(groups.filter((group) => group !== 'icons' && group !== 'clothes' && group !== 'holds').map((group) => GROUPS[group]?.()))
 // La ropa se corta sobre el jugador ya armado.
 if (groups.includes('clothes')) await buildClothes()
+// Los agarres se resuelven sobre los modelos ya armados.
+if (groups.includes('holds')) await buildHolds()
 // Los íconos se dibujan con los modelos: van al final.
 if (groups.includes('icons')) await buildIcons()
 await Bun.write(join(ASSETS_DIR, 'CREDITOS.md'), creditsMarkdown())

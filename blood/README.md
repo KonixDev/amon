@@ -230,7 +230,9 @@ bun blood/entities/demo/correr.ts /tmp/amon-manos --lamina                      
 bun blood/entities/demo/correr.ts /tmp/amon-manos --usar 60,8,28 --que=0          # 1 mirarlo, 2 sacarlo, 3 guardarlo, 4 que lo corten
 ```
 
-**Curarse** (`uses.blood`): la jeringa, la venda y el botiquín son modelos de verdad, con piezas que se mueven (`part_of`, en `gun_parts.blood`): émbolo y líquido, tapa, y el rollo que sale en la mano. Los dedos de la jeringa y el pulgar que empuja se arman en `hands.blood` desde el agarre `draw`. La venda puesta y la tira hasta el rollo las dibuja `draw_wrap`, con la tela del mismo modelo. En una partida, con video:
+**Las manos** (`hands.blood`) son los brazos con esqueleto de las armas (`assets/models/firstperson/arms*.glb`, mitones o guantes, a elección) también con herramientas, comida, tarjetas y colocables. `View` dice dónde va el objeto, igual que siempre; `HeldArms` apoya la palma, pone los dedos que ya vienen resueltos sobre ese modelo (`hold_data.blood`, que escribe `bun tools/assets/src/build.ts holds`), saca el antebrazo hacia el hombro y mueve la otra mano con los gestos de `touches.blood` y `uses.blood`. Un objeto nuevo sin renglón propio va sobre la palma; su agarre se agrega en `tools/assets/src/firstperson/holds.ts`.
+
+**Curarse** (`uses.blood`): la jeringa, la venda y el botiquín son modelos de verdad, con piezas que se mueven (`part_of`, en `gun_parts.blood`): émbolo y líquido, tapa, y el rollo que sale en la mano. Los dedos de la jeringa y el pulgar que empuja son sus dos renglones de `hold_data.blood`. La venda puesta y la tira hasta el rollo las dibuja `draw_wrap`, con la tela del mismo modelo. En una partida, con video:
 
 ```sh
 AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/otros.ts /tmp/amon-otros curarse --propio      # sin --propio, visto por otro
@@ -273,7 +275,7 @@ El camino nuevo de la primera persona, con todas las armas de fuego y la ballest
 - **El clip sale del estado del juego**, no de un reloj propio (`ArmRig.wanted`): la recarga dura lo que dice el servidor y `ArmSpec.pace` reparte ese tiempo. Lo que se corta a la mitad se funde desde donde estaba.
 - **Apuntando**, brazos y arma se corren juntos para que la línea de tiro no se mueva, haga lo que haga el clip.
 - **Tocar, empujar o forzar algo** lo hace la izquierda del mismo esqueleto, que dobla el codo hasta donde va la mano libre (`ArmRig.reach_out`).
-- **La opción «Manos»** no cambia estos brazos, que ya vienen con guantes: vale para todo lo demás.
+- **La opción «Manos»** (mitones o guantes) cambia estos brazos y los de todo lo demás: son los mismos.
 
 ```sh
 bun blood/entities/demo/correr.ts /tmp/armas --primera 52        # todo en tiras, y en 4:3 y 21:9

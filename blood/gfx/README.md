@@ -119,7 +119,7 @@ Lotes (piezas): `r.batch(false)` por material y `r.batch(true)` (solo posición)
 
 Carteles y puntos: `kind: .Sprite` sobre `quad_geometry()`; tamaño en la escala de `matrix`, giro en `extra[0]`, opacidad en `color[3]`, textura en `map`. `kind: .Points` con malla `POINTS` y tamaño en metros en `extra[0]`. Líneas: `kind: .Basic` con malla `LINES`.
 
-El arma en la mano: `Draw { front: true, receive: false, cull: false, order: 50 }`. Segunda forma del brazo: `r.with_morph(mesh, position, normal)` y `Draw.morph`. La cuerda del arco: `r.write_f32(r.buffer_of(mesh, 0), 0, data)`.
+El arma en la mano: `Draw { front: true, receive: false, cull: false, order: 50 }`. Una segunda forma de la misma malla: `r.with_morph(mesh, position, normal)` y `Draw.morph`. La cuerda del arco: `r.write_f32(r.buffer_of(mesh, 0), 0, data)`.
 
 ## Sombras
 ```blood

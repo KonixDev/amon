@@ -374,23 +374,6 @@ test "las formas simples miran para afuera" {
     assert (box.max.y - 0.45).abs() < 1e-6 && (box.min.y + 0.45).abs() < 1e-6
 }
 
-test "el brazo sale del personaje: de la palma para atrás, y caído queda abajo" {
-    provide { std.sys.Host } {
-        let m = asset_model("models/player/player.glb")?
-        let arm = bake_arm(m)
-        assert arm.len() >= 2
-        for one in arm {
-            assert one.shape.count() == one.dropped.count() && one.shape.index.len() > 0
-            let box = one.shape.bounds().0
-            // La mano llega adelante de la palma, nunca más de un palmo.
-            assert box.min.z > -0.25 && box.min.x > -0.4 && box.max.x < 0.6
-            assert one.dropped.bounds().0.min.y <= box.max.y
-            for v in one.shape.position { if !v.to_f64().is_finite() { assert false } }
-            for v in one.dropped.position { if !v.to_f64().is_finite() { assert false } }
-        }
-    }
-}
-
 test "otro jugador: camina, corre, salta, apunta y muere" {
     provide { std.sys.Host } {
         let rig = Rig { loaded: amon.gfx.Loaded { model: asset_model("models/player/player.glb")? } }
@@ -498,135 +481,6 @@ test "I-451: dos materiales que se llaman igual con texturas distintas no son el
     assert look_key(bomb, big) == look_key(cupboard, big)
 }
 
-/// Cada mano que se puede elegir pasa por lo mismo: una prueba por archivo, así dice cuál falla.
-priv fn check_grips(h: HandModel) needs { std.sys.Stdio } {
-    assert h.ready
-    // Las del archivo y las dos de la jeringa.
-    assert h.clips.len() == POSES.len() + 2 && PLUNGER_OUT == POSES.len() && PLUNGER_IN == POSES.len() + 1
-    // Dos manos, hasta 28 mil triángulos.
-    assert h.index.len() / 3 * 2 <= 28000
-    for item in 1u8..54 {
-        let hold = hold_of(item)
-        let hip = amon.gfx.Quat.from_euler_yxz(hold.rx, hold.ry, hold.rz)
-        let aim = amon.gfx.Quat.from_euler_yxz(hold.aim_rx, hold.aim_ry, hold.aim_rz)
-        let grips: Vec<Grip> = [grip_of(item)]
-        if support_of(item) is .Some(g) { grips.push(g) }
-        for g in grips {
-            let one = h.close(g, hip, aim)
-            assert one.shape.count() == h.position.len() / 3 && one.dropped.count() == one.shape.count()
-            let place = g.place()
-            for (shape, turn) in [(one.shape, hip), (one.dropped, aim)] {
-                let lowest: f64 = 9.0
-                let nearest: f64 = 9.0
-                let backmost: f64 = -9.0
-                for v in 0..shape.count() {
-                    let p = amon.gfx.vec3(shape.position[v * 3].to_f64(), shape.position[v * 3 + 1].to_f64(), shape.position[v * 3 + 2].to_f64())
-                    if !(p.x + p.y + p.z).is_finite() { assert false }
-                    nearest = nearest.min((p.x * p.x + p.z * p.z).sqrt() + (p.y.abs() - 0.05).max(0.0))
-                    let seen = place.point(p).rotate(turn)
-                    lowest = lowest.min(seen.y)
-                    backmost = backmost.max(seen.z)
-                }
-                // La mano está sobre el mango, no al lado, y el codo queda abajo y hacia el ojo.
-                if !(nearest < 0.05 && backmost > g.z + 0.12 && lowest < -0.08) { std.sys.Stdio.eprintln("objeto $item, mano izquierda ${g.left}: $nearest $backmost $lowest") }
-                assert nearest < 0.05 && backmost > g.z + 0.12 && lowest < -0.08
-            }
-        }
-    }
-}
-
-/// Con el arma apuntada ninguna mano tapa la línea de las miras.
-priv fn check_sights(h: HandModel) needs { std.sys.Stdio } {
-    for item in [amon.protocol.ItemId.PISTOL_9MM, amon.protocol.ItemId.PIPE_PISTOL, amon.protocol.ItemId.SHOTGUN, amon.protocol.ItemId.SMG, amon.protocol.ItemId.BOLT_RIFLE, amon.protocol.ItemId.CROSSBOW, amon.protocol.ItemId.ASSAULT_RIFLE] {
-        let hold = hold_of(item)
-        let aim = amon.gfx.Quat.from_euler_yxz(hold.aim_rx, hold.aim_ry, hold.aim_rz)
-        let eye = amon.gfx.Mat4.compose(amon.gfx.vec3(hold.aim_x, hold.aim_y, hold.aim_z), aim, ONE)
-        let grips: Vec<Grip> = [grip_of(item)]
-        if support_of(item) is .Some(g) { grips.push(g) }
-        for g in grips {
-            let one = h.close(g, aim, aim)
-            let whole = eye.mul(g.place())
-            for v in 0..one.dropped.count() {
-                let p = whole.point(amon.gfx.vec3(one.dropped.position[v * 3].to_f64(), one.dropped.position[v * 3 + 1].to_f64(), one.dropped.position[v * 3 + 2].to_f64()))
-                // A menos de un grado y medio del centro no hay nada.
-                if p.z < -0.05 && p.x.hypot(p.y) < -p.z * 0.026 {
-                    std.sys.Stdio.eprintln("objeto $item, mano izquierda ${g.left}: ${p.x} ${p.y} ${p.z}")
-                    assert false
-                }
-            }
-        }
-    }
-}
-
-/// El codo cuelga: en la cadera el antebrazo sale hacia abajo, y no estirado hacia adelante ni acostado hacia un costado.
-test "en la cadera el codo queda abajo de la mano, más de lo que se abre" {
-    provide { std.sys.Host } {
-        let h = HandModel.read(asset_model(HANDS_MODELS[0])?)
-        let stretched: u32 = 0
-        for item in 1u8..54 {
-            let hold = hold_of(item)
-            let hip = amon.gfx.Quat.from_euler_yxz(hold.rx, hold.ry, hold.rz)
-            let g = grip_of(item)
-            // Lo que va apoyado en la palma no se empuña.
-            if g.pose == SHEET || g.pose == CRADLE { continue }
-            let one = h.close(g, hip, hip)
-            let elbow = amon.gfx.Vec3 {}
-            let far: f64 = 0.0
-            for v in 0..one.shape.count() {
-                let p = g.place().point(amon.gfx.vec3(one.shape.position[v * 3].to_f64(), one.shape.position[v * 3 + 1].to_f64(), one.shape.position[v * 3 + 2].to_f64())).rotate(hip)
-                if p.length() > far {
-                    far = p.length()
-                    elbow = p
-                }
-            }
-            // La lanza va bajo el brazo: el antebrazo acompaña al asta y el codo queda atrás, no colgando.
-            if g.pose == SHAFT {
-                assert elbow.z > far * 0.7 && elbow.y < 0.0
-                continue
-            }
-            // Con un arma larga el codo se abre un poco más.
-            let fall: f64 = if g.pose == STOCK { -0.40 } else { -0.45 }
-            if !(elbow.y < fall * far && elbow.x.abs() < -elbow.y * 1.2) {
-                std.sys.Stdio.eprintln("objeto $item: ${elbow.x} ${elbow.y} ${elbow.z}")
-                stretched += 1
-            }
-        }
-        assert stretched == 0
-    }
-}
-
-test "manos, mitones: agarran el mango, el antebrazo sale para atrás y no tapan las miras" {
-    provide { std.sys.Host } {
-        let h = HandModel.read(asset_model(HANDS_MODELS[0])?)
-        check_grips(h)
-        check_sights(h)
-    }
-}
-
-test "manos, guantes: agarran el mango, el antebrazo sale para atrás y no tapan las miras" {
-    provide { std.sys.Host } {
-        let h = HandModel.read(asset_model(HANDS_MODELS[1])?)
-        check_grips(h)
-        check_sights(h)
-    }
-}
-
-test "manos, vendas: agarran el mango, el antebrazo sale para atrás y no tapan las miras" {
-    provide { std.sys.Host } {
-        let h = HandModel.read(asset_model(HANDS_MODELS[2])?)
-        check_grips(h)
-        check_sights(h)
-    }
-}
-
-test "manos, desnudas: agarran el mango, el antebrazo sale para atrás y no tapan las miras" {
-    provide { std.sys.Host } {
-        let h = HandModel.read(asset_model(HANDS_MODELS[3])?)
-        check_grips(h)
-        check_sights(h)
-    }
-}
-
 test "el lente de las manos no corre las miras y deja lo mismo en pantalla con cualquier campo de visión" {
     let grip = amon.gfx.vec3(0.1, -0.12, -0.3)
     let seen: Vec<amon.gfx.Vec3> = []
@@ -673,7 +527,7 @@ test "en la cadera se ve lo que importa: la cabeza de la herramienta, la boca de
         let mouth = on_screen(item, amon.gfx.vec3(0.0, hold_of(item).bore, -hold_of(item).muzzle))
         assert mouth.x > 0.05 && mouth.x < 0.4 && mouth.y < -0.05 && mouth.y > -0.4
         let .Some(g) = support_of(item) else { assert false }
-        let left = on_screen(item, amon.gfx.vec3(g.x, g.y, g.z))
+        let left = on_screen(item, g.at)
         assert left.x.abs() < 0.5 && left.y > -0.8 && left.y < -0.2
         let right = on_screen(item, amon.gfx.Vec3 {})
         assert right.y < -0.9 && right.y > -1.4
@@ -741,7 +595,8 @@ test "los materiales gastados y el guante compilan: sus trozos existen" {
         assert s.fragment.contains("wornWet") && s.fragment.contains("#define WORN_METAL")
     }
     // El guante se dibuja con su propio campo de visión.
-    let s = amon.gfx.material_source(glove_look(amon.gfx.Material { name: "x", map: 1, orm_map: 1 }, ONE), 0, false)?
+    let _ = amon.gfx.material_source(glove_look(amon.gfx.Material { name: "x", map: 1, orm_map: 1 }, .None), 0, false)?
+    let s = amon.gfx.material_source(glove_look(amon.gfx.Material { name: "x", map: 1, orm_map: 1 }, .Some(ONE)), 0, false)?
     assert s.fragment.contains("gloveCloth") && s.vertex.contains("mvPosition.xy * drawExtra.w")
 }
 
@@ -890,7 +745,7 @@ test "guardia: de cuerpo entero, con los huesos del jugador y tres niveles" {
             // De los pies al casco: nada atraviesa el piso ni flota.
             assert box.min.y > -0.03 && box.min.y < 0.05 && box.max.y > 1.70 && box.max.y < 1.90 && box.max.z - box.min.z < 0.75
         }
-        assert !same_bones(body, asset_model("models/player/hands.glb")?)
+        assert !same_bones(body, asset_model("models/firstperson/arms.glb")?)
     }
 }
 

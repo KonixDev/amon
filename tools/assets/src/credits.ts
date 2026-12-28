@@ -350,13 +350,6 @@ export const CREDITS: readonly Credit[] = [
     license: 'CC0 1.0',
     changes: '50 frases propias sintetizadas, con pronunciación rioplatense, filtradas como radio o tela, con chasquido de radio; MP3 mono (tools/assets/voices/guards.py)',
   },
-  ...['models/player/hands.glb', 'models/player/hands_*.glb'].map((pattern): Credit => ({
-    pattern,
-    origin: `https://www.blender.org/download/demo-files/ (Human Base Meshes) · https://static.makehumancommunity.org/assets/assetpacks/makehuman_system_assets.html · ${ph('brown_leather', 'rough_linen', 'denim_fabric')}`,
-    author: 'Blender Studio (forma), MakeHuman Community (piel), Rob Tuytel, colormass, Rico Cilliers (cuero y telas)',
-    license: CC0,
-    changes: 'Mano y antebrazo del cuerpo esculpido, ensanchados y con esqueleto propio; piel de la foto de MakeHuman; guante, manga simulada, agarres y desgaste hechos por código (tools/assets/blender/hands.py); WebP y Meshopt',
-  })),
   ...([...Object.keys(FIRST_PERSON_ARMS), ...Object.keys(FIRST_PERSON)] as Array<FirstPerson | ArmsName>).map((name) => animated(name, ANIMATED_CHANGES[name] ?? `Arma ${REHUNG}`)),
   ...SHEET_A_NAMES.map((name): Credit => ({
     pattern: `icons/${name}.webp`,

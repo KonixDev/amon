@@ -7,7 +7,6 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { Group, Mesh, MeshStandardMaterial, PerspectiveCamera, Texture } from '../../../client/node_modules/three/build/three.module.js'
 import { GLTFLoader } from '../../../client/node_modules/three/examples/jsm/loaders/GLTFLoader.js'
 import { MeshoptDecoder } from '../../../client/node_modules/three/examples/jsm/libs/meshopt_decoder.module.js'
-import { bakeArm } from '../../../client/src/render/entities/arm.ts'
 import { itemPath } from '../../../client/src/render/entities/catalog.ts'
 import { itemModel } from '../../../client/src/render/entities/models.ts'
 import type { Models } from '../../../client/src/render/entities/models.ts'
@@ -70,14 +69,6 @@ for (let item = 1; item <= 47; item++) {
 const { scene, animations } = await load('models/player/player.glb')
 const player = { scene, clips: new Map(animations.map((clip) => [clip.name, clip])) } as unknown as NonNullable<Models['player']>
 const models: Models = { ...empty, player }
-const arm = bakeArm(player)
-arm?.children.forEach((child, i) => {
-  if (!(child instanceof Mesh)) return
-  const { attributes, morphAttributes, index } = (child as unknown as { geometry: { attributes: Record<string, { array: Float32Array }>; morphAttributes: Record<string, { array: Float32Array }[]>; index: { count: number } } }).geometry
-  // Cada número por su lugar: si algo cambia de orden o de valor, se nota.
-  const sum = (a: Float32Array): number => a.reduce((total, v, k) => total + v * ((k % 7) + 1), 0)
-  row('arm', [String(i)], [String(index.count), ...[attributes['position']!, attributes['normal']!, attributes['uv']!, morphAttributes['position']![0]!, morphAttributes['normal']![0]!].map((a) => `${a.array.length} ${f(sum(a.array))}`)])
-})
 {
   // Todo ciclo arranca en cero. Solo acá: con el azar en cero, Three.js les pone el mismo número a todos los clips.
   const { random } = Math

@@ -1,379 +1,329 @@
-/// Las manos de la primera persona: qué agarre usa cada objeto, dónde va cada mano y cómo se dibuja su material.
-/// Cada archivo trae una mano derecha con un clip quieto por agarre; la izquierda es la misma, espejada.
-/// La tabla la lee también `tools/assets/blender/hands_view.py`, que dibuja cada objeto en la mano sin abrir el juego:
-/// un renglón por agarre, con los números a la vista.
+/// Las manos de la primera persona en todo lo que no es un arma de fuego: los mismos brazos con esqueleto que traen las armas
+/// (`first_person.blood`), con los dedos cerrados de antemano sobre cada objeto (`hold_data.blood`).
+/// `View` dice dónde va el objeto; acá la palma se apoya en él, el antebrazo sale para el hombro y la otra mano hace su gesto.
 namespace amon.entities
 
-/// Las que se pueden elegir, en el orden de los nombres de `amon.ui.Opt.HANDS`: mitones, guantes, vendas y desnudas.
-pub const HANDS_MODELS: [str; 4] = [
-    "models/player/hands.glb", "models/player/hands_gloves.glb", "models/player/hands_wraps.glb", "models/player/hands_bare.glb",
-]
-pub const BARE_HANDS: u64 = 3
+/// Los brazos que se pueden elegir, en el orden de los nombres de `amon.ui.Opt.HANDS`: mitones y guantes. Son los mismos con
+/// cualquier cosa en la mano.
+pub const HANDS_MODELS: [str; 2] = ["models/firstperson/arms_bare.glb", "models/firstperson/arms.glb"]
 
-/// Una mano sobre un objeto. El agarre se arma alrededor del eje Y, con el frente en −Z.
-@derive(Copy)
-pub struct Grip {
-    /// Lugar en `POSES`.
-    pub pose: u64
-    /// Dónde queda el centro del mango, en metros desde la empuñadura del objeto.
-    pub x: f64
-    pub y: f64
-    pub z: f64
-    /// Primero la mano rodea el mango (`ry`), después el mango se inclina adelante o atrás (`rx`) y de costado (`rz`).
-    pub rx: f64
-    pub ry: f64
-    pub rz: f64
-    /// Hacia dónde sale el antebrazo desde la muñeca, mirando desde el ojo: en la cadera y apuntando.
-    pub hip: amon.gfx.Vec3
-    pub aim: amon.gfx.Vec3
-    /// Mano izquierda: la misma malla, espejada.
-    pub left: bool = false
+/// Los que muestran los dedos: se tiñen con la piel de quien los lleva.
+pub const BARE_HANDS: u64 = 0
+
+/// Las formas de la mano libre, en el orden de `SHAPE_ROWS`: estirada, puño, dedos en gancho, floja y la que tira de la cuerda.
+pub const FLAT: u64 = 0
+pub const FIST: u64 = 1
+pub const HOOK: u64 = 2
+pub const LOOSE: u64 = 3
+pub const STRING_HAND: u64 = 4
+
+/// Los huesos de los dedos de una mano: pulgar, índice, medio, la palma, anular y meñique.
+const FINGERS: u64 = 16
+const FINGER_NAMES: [str; 16] = [
+    "thumb1", "thumb2", "thumb3", "point1", "point2", "point3", "middle1", "middle2", "middle3", "palm", "ring1", "ring2", "ring3", "pink1", "pink2", "pink3",
+]
+
+priv fn small(n: i32) -> f64 { n.to_f64() / 10000.0 }
+priv fn turn_from(x: f64, y: f64, z: f64) -> amon.gfx.Quat { amon.gfx.quat(x, y, z, (1.0 - x * x - y * y - z * z).max(0.0).sqrt()) }
+priv fn seat_from(n: [i32; 6]) -> SwingPose { SwingPose { at: amon.gfx.vec3(small(n[0]), small(n[1]), small(n[2])), turn: turn_from(small(n[3]), small(n[4]), small(n[5])) } }
+priv fn fingers_from(n: [i32; 48]) -> [amon.gfx.Quat; 16] {
+    let out: [amon.gfx.Quat; 16] = [amon.gfx.Quat {}; 16]
+    for k in 0..FINGERS { out[k] = turn_from(small(n[k * 3]), small(n[k * 3 + 1]), small(n[k * 3 + 2])) }
+    out
 }
 
-/// `relaxed` es la mano floja: la libre, cuando entra y cuando se va (`touches.blood`).
-pub const POSES: [str; 13] = ["pistol", "grip", "stock", "tool", "tool_thin", "guard", "draw", "sheet", "cradle", "relaxed", "rock", "cup", "shaft"]
-const PISTOL: u64 = 0
-const GRIP: u64 = 1
-const STOCK: u64 = 2
-const TOOL: u64 = 3
-const TOOL_THIN: u64 = 4
-const GUARD: u64 = 5
-const DRAW: u64 = 6
-const SHEET: u64 = 7
-const CRADLE: u64 = 8
-const RELAXED: u64 = 9
-const FIST: u64 = 10
-const CUP: u64 = 11
-const SHAFT: u64 = 12
-/// Las dos de la jeringa se arman acá, desde `draw`: índice y medio en los aros y el pulgar en el del émbolo, afuera y apretado.
-/// Van a continuación de las del archivo.
-const PLUNGER_OUT: u64 = SHAFT + 1
-const PLUNGER_IN: u64 = SHAFT + 2
+/// Una mano sobre un objeto: dónde va el medio de la palma respecto de la empuñadura, y los dedos. Las izquierdas van en el espejo.
+@derive(Copy)
+pub struct HandOn { pub palm: SwingPose, pub fingers: [amon.gfx.Quat; 16] }
 
-/// La muñeca no dobla más que esto (coseno de 45°): lo que la manga alcanza a tapar.
-const WRIST_LIMIT: f64 = 0.70
-/// Tamaño de las manos: el arma está más cerca del ojo que en la vida real y a tamaño real tapan demasiado.
-const HAND_SIZE: f64 = 1.0
-
-const DOWN: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.16, y: -0.74, z: 0.65 }
-/// Arma larga en la cadera: el codo va abierto.
-const BRACED: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.32, y: -0.60, z: 0.72 }
-const AIMED: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.46, y: -0.70, z: 0.55 }
-/// Pistola a dos manos en la cadera: los codos cuelgan.
-const LOW: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.24, y: -0.78, z: 0.58 }
-const LOW_LEFT: amon.gfx.Vec3 = amon.gfx.Vec3 { x: -0.34, y: -0.74, z: 0.58 }
-/// Y apuntando: un brazo de cada lado, y no uno encima del otro.
-const PAIRED: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.72, y: -0.42, z: 0.55 }
-const PAIRED_LEFT: amon.gfx.Vec3 = amon.gfx.Vec3 { x: -0.72, y: -0.45, z: 0.52 }
-/// Brazo izquierdo: ya espejado, sale para la izquierda.
-const LEFT: amon.gfx.Vec3 = amon.gfx.Vec3 { x: -0.32, y: -0.74, z: 0.58 }
-/// Herramienta de perfil: el brazo entra por la esquina de abajo a la derecha.
-const SWUNG: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.45, y: -0.69, z: 0.56 }
-
-priv fn at(pose: u64, x: f64, y: f64, z: f64, rx: f64, ry: f64, rz: f64) -> Grip { Grip { pose, x, y, z, rx, ry, rz, hip: DOWN, aim: AIMED } }
-priv fn braced(pose: u64, x: f64, y: f64, z: f64, rx: f64, ry: f64, rz: f64) -> Grip { Grip { pose, x, y, z, rx, ry, rz, hip: BRACED, aim: AIMED } }
-priv fn swing(pose: u64, x: f64, y: f64, z: f64, rx: f64, ry: f64, rz: f64) -> Grip { Grip { pose, x, y, z, rx, ry, rz, hip: SWUNG, aim: SWUNG } }
-priv fn paired(pose: u64, x: f64, y: f64, z: f64, rx: f64, ry: f64, rz: f64) -> Grip { Grip { pose, x, y, z, rx, ry, rz, hip: LOW, aim: PAIRED } }
-priv fn cupped(pose: u64, x: f64, y: f64, z: f64, rx: f64, ry: f64, rz: f64) -> Grip { Grip { pose, x, y, z, rx, ry, rz, hip: LOW_LEFT, aim: PAIRED_LEFT, left: true } }
-priv fn left(pose: u64, x: f64, y: f64, z: f64, rx: f64, ry: f64, rz: f64) -> Grip { Grip { pose, x, y, z, rx, ry, rz, hip: LEFT, aim: LEFT, left: true } }
-
-/// La mano derecha; en el arco, la izquierda.
-pub fn grip_of(item: u8) -> Grip {
+/// Cómo agarra algo la mano que lo lleva (0), o la otra o su segunda forma (1). `None` = va sobre la palma, como un paquete.
+priv fn row_of(item: u8, which: u8) -> Option<u64> {
+    for i in 0..HOLD_ROWS.len() { if HOLD_ROWS[i].0 == item && HOLD_ROWS[i].1 == which { return .Some(i) } }
+    .None
+}
+/// El que hace de muestra para lo que no tiene su renglón.
+const PLAIN: u8 = amon.protocol.ItemId.STONE
+pub fn hand_on(item: u8, which: u8) -> Option<HandOn> {
+    let .Some(i) = row_of(item, which) else { return if which == 0 && item != PLAIN { hand_on(PLAIN, 0) } else { .None } }
+    .Some(HandOn { palm: seat_from(HOLD_ROWS[i].3), fingers: fingers_from(HOLD_ROWS[i].4) })
+}
+/// Dónde va el objeto respecto de la empuñadura.
+pub fn fit_of(item: u8) -> amon.gfx.Mat4 {
+    let .Some(i) = row_of(item, 0) else { return STAY }
+    let n = HOLD_ROWS[i].2
+    let size = small(n[6])
+    let at = seat_from([n[0], n[1], n[2], n[3], n[4], n[5]])
+    amon.gfx.Mat4.compose(at.at, at.turn, amon.gfx.vec3(size, size, size))
+}
+/// Lo mordido se achica hacia la palma: la mano no lo suelta.
+pub fn bitten(item: u8, left: f64) -> amon.gfx.Mat4 {
+    let .Some(hand) = hand_on(item, 0) else { return STAY }
+    let at = hand.palm.at
+    amon.gfx.Mat4.compose(at.scale(1.0 - left), amon.gfx.Quat {}, amon.gfx.vec3(left, left, left))
+}
+/// Lo de `models/props` que se agarra a su tamaño, y no achicado sobre la palma (`miniature_place`).
+pub fn is_gripped(item: u8) -> bool {
     match item {
-        amon.protocol.ItemId.PISTOL_9MM => paired(PISTOL, 0.0, 0.004, -0.009, -0.14, 0.0, 0.0)
-        amon.protocol.ItemId.PIPE_PISTOL => paired(GRIP, 0.0, -0.012, 0.009, -0.32, 0.0, 0.0)
-        amon.protocol.ItemId.SMG => at(GRIP, 0.0, -0.014, 0.008, -0.27, 0.0, 0.0)
-        amon.protocol.ItemId.ASSAULT_RIFLE => at(GRIP, 0.0, -0.014, 0.008, -0.31, 0.0, 0.0)
-        amon.protocol.ItemId.CROSSBOW => at(GRIP, 0.0, -0.030, 0.012, -0.32, 0.0, 0.0)
-        amon.protocol.ItemId.SHOTGUN => braced(STOCK, 0.008, -0.006, 0.040, -0.85, 0.0, 0.0)
-        amon.protocol.ItemId.BOLT_RIFLE => braced(STOCK, 0.003, 0.004, 0.026, -0.80, 0.0, 0.0)
-        amon.protocol.ItemId.STONE_HATCHET => swing(TOOL, 0.0, 0.0, -0.008, 0.0, 0.0, 0.0)
-        amon.protocol.ItemId.STONE_PICKAXE => swing(TOOL, 0.0, 0.0, -0.008, 0.0, 0.0, 0.0)
-        amon.protocol.ItemId.TORCH => swing(TOOL, 0.0, 0.0, -0.006, 0.0, 0.0, 0.0)
-        amon.protocol.ItemId.HAMMER => swing(TOOL_THIN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-        amon.protocol.ItemId.METAL_HATCHET => swing(TOOL_THIN, 0.0, -0.010, 0.004, 0.0, 0.0, 0.0)
-        amon.protocol.ItemId.METAL_PICKAXE => swing(TOOL_THIN, 0.0, 0.0, 0.001, 0.0, 0.0, 0.0)
-        amon.protocol.ItemId.MACHETE => swing(TOOL_THIN, 0.0, -0.006, -0.021, 0.0, 0.0, 0.0)
-        amon.protocol.ItemId.SPEAR => braced(SHAFT, 0.0, 0.0, 0.0, -1.57, 0.75, 0.0)
-        amon.protocol.ItemId.BOW => left(TOOL, 0.0, -0.030, 0.0, 0.0, 0.0, 0.0)
-        amon.protocol.ItemId.SYRINGE => Grip { pose: PLUNGER_OUT, x: 0.021, y: 0.033, z: 0.008, rx: 0.0, ry: 0.0, rz: 1.5708, hip: SYRINGE_ARM, aim: SYRINGE_ARM }
-        // Sobre la palma: `y` es la base del objeto más el alto de la forma (28 mm).
-        amon.protocol.ItemId.ROCK => swing(FIST, 0.0, -0.006, 0.0, 0.0, 0.0, 0.0)
-        amon.protocol.ItemId.BANDAGE => at(CRADLE, 0.0, -0.012, 0.012, -1.57, 1.57, 0.0)
-        amon.protocol.ItemId.BUILDING_PLAN => at(SHEET, -0.053, 0.0345, -0.030, -1.57, 1.57, 0.0)
-        amon.protocol.ItemId.IODINE => at(CRADLE, -0.010, 0.022, -0.030, -1.57, 1.57, 0.0)
-        amon.protocol.ItemId.MEDKIT => at(CRADLE, -0.005, -0.030, -0.030, -1.57, 1.57, 0.0)
-        // Un colocable achicado se apoya más arriba que un paquete: ver `miniature_place`.
-        _ => if is_miniature(item) { at(CRADLE, -0.040, 0.072, -0.090, -1.57, 1.57, 0.0) } else { at(CRADLE, 0.0, 0.003, -0.030, -1.57, 1.57, 0.0) }
+        amon.protocol.ItemId.CODE_LOCK | amon.protocol.ItemId.SIGNAL | amon.protocol.ItemId.LANTERN | amon.protocol.ItemId.FUEL_CAN => true
+        _ => card_level(item).is_some()
     }
 }
-/// En la cadera la muñeca va flexionada: así, al girar para pincharse, el antebrazo derecho queda abajo y no cruza la pantalla.
-const SYRINGE_ARM: amon.gfx.Vec3 = amon.gfx.Vec3 { x: -0.240, y: -0.612, z: 0.754 }
-/// La mano con el émbolo a fondo.
-pub fn pressing(g: Grip) -> Grip { Grip { pose: PLUNGER_IN, ..g } }
+pub fn shape_fingers(shape: u64) -> [amon.gfx.Quat; 16] { fingers_from(SHAPE_ROWS[shape]) }
 
-priv fn is_miniature(item: u8) -> bool { item == amon.protocol.ItemId.CODE_LOCK || item == amon.protocol.ItemId.SIGNAL || amon.game.places(item).is_some() || card_level(item).is_some() }
-
-/// La otra mano, en lo que se sostiene con las dos.
-pub fn support_of(item: u8) -> Option<Grip> {
+/// La otra mano, en lo que se sostiene con las dos. `at` = dónde, respecto de la empuñadura; `long` = arma larga o asta: la izquierda
+/// va adelante. En las pistolas envuelve a la derecha.
+@derive(Copy)
+pub struct Support { pub at: amon.gfx.Vec3, pub long: bool, pub palm: SwingPose }
+priv fn front(y: f64, z: f64, palm: [f64; 3], turn: [f64; 4]) -> Option<Support> {
+    .Some(Support { at: amon.gfx.vec3(0.0, y, z), long: true, palm: SwingPose { at: amon.gfx.vec3(palm[0], palm[1], palm[2]), turn: amon.gfx.quat(turn[0], turn[1], turn[2], turn[3]) } })
+}
+priv fn cupped(y: f64, z: f64, palm: [f64; 3], turn: [f64; 4]) -> Option<Support> {
+    let .Some(s) = front(y, z, palm, turn) else { return .None }
+    .Some(Support { long: false, ..s })
+}
+pub fn support_of(item: u8) -> Option<Support> {
     match item {
-        amon.protocol.ItemId.SHOTGUN => .Some(left(GUARD, 0.0, -0.002, -0.225, -1.57, 1.57, -0.12))
-        amon.protocol.ItemId.BOLT_RIFLE => .Some(left(GUARD, 0.0, 0.034, -0.290, -1.57, 1.57, -0.18))
-        amon.protocol.ItemId.SMG => .Some(left(GUARD, 0.0, 0.021, -0.265, -1.57, 1.57, -0.22))
-        amon.protocol.ItemId.ASSAULT_RIFLE => .Some(left(GUARD, 0.0, 0.030, -0.300, -1.57, 1.57, -0.20))
-        amon.protocol.ItemId.CROSSBOW => .Some(left(GUARD, 0.0, 0.013, -0.160, -1.57, 1.57, -0.15))
-        amon.protocol.ItemId.SPEAR => .Some(left(GUARD, 0.0, 0.0, -0.300, -1.57, 1.57, -0.40))
-        // Pistola: la izquierda envuelve los dedos de la derecha.
-        amon.protocol.ItemId.PISTOL_9MM => .Some(cupped(CUP, 0.0, -0.016, -0.018, -0.14, 0.0, 0.0))
-        amon.protocol.ItemId.PIPE_PISTOL => .Some(cupped(CUP, 0.0, -0.032, -0.004, -0.32, 0.0, 0.0))
+        amon.protocol.ItemId.SHOTGUN => front(-0.002, -0.225, [0.0075, -0.0301, -0.2272], [-0.2384, -0.2889, 0.7144, 0.5910])
+        amon.protocol.ItemId.BOLT_RIFLE => front(0.034, -0.290, [0.0092, 0.0064, -0.2922], [-0.2296, -0.2960, 0.7318, 0.5693])
+        amon.protocol.ItemId.SMG => front(0.021, -0.265, [0.0103, -0.0062, -0.2672], [-0.2237, -0.3005, 0.7431, 0.5545])
+        amon.protocol.ItemId.ASSAULT_RIFLE => front(0.030, -0.300, [0.0097, 0.0026, -0.3022], [-0.2267, -0.2982, 0.7375, 0.5619])
+        amon.protocol.ItemId.CROSSBOW => front(0.013, -0.160, [0.0083, -0.0149, -0.1622], [-0.2341, -0.2925, 0.7232, 0.5802])
+        amon.protocol.ItemId.PISTOL_9MM => cupped(-0.016, -0.018, [-0.0291, -0.0142, -0.0085], [-0.0002, 0.2059, -0.0290, 0.9782])
+        amon.protocol.ItemId.PIPE_PISTOL => cupped(-0.032, -0.004, [-0.0291, -0.0285, 0.0051], [-0.0881, 0.2024, -0.0474, 0.9742])
+        amon.protocol.ItemId.SPEAR => {
+            let .Some(hand) = hand_on(item, 1) else { return .None }
+            .Some(Support { at: amon.gfx.vec3(0.0, 0.0, -0.300), long: true, palm: hand.palm })
+        }
         _ => .None
     }
 }
-/// Dónde está la palma en cada agarre de apoyo, contada desde su mango: los números del clip, que el test compara con el
-/// archivo. Con esto la mano libre arranca justo de donde sostenía el arma.
-priv fn palm_in(pose: u64) -> SwingPose {
-    if pose == CUP { SwingPose { at: amon.gfx.vec3(0.0095, -0.0114, 0.0931), turn: amon.gfx.quat(0.0682, -0.2074, 0.0145, 0.9758) } } else { SwingPose { at: amon.gfx.vec3(0.0489, -0.0590, 0.0537), turn: amon.gfx.quat(0.3905, 0.0321, -0.0136, 0.9199) } }
-}
-/// El medio de la palma en la malla, que trae la muñeca en el origen, los dedos hacia −Z y la palma hacia −X.
-pub const PALM_AT: amon.gfx.Vec3 = amon.gfx.Vec3 { x: -0.016, y: 0.0, z: -0.085 }
+
 /// Un giro visto en el espejo.
 pub fn mirrored(q: amon.gfx.Quat) -> amon.gfx.Quat { amon.gfx.quat(q.x, -q.y, -q.z, q.w) }
 
-/// La mano de apoyo, contada como una mano libre: palma y giro respecto del objeto.
-pub fn Grip.free(g: Grip) -> SwingPose {
-    let palm = palm_in(g.pose)
-    let turn = turn_of(g)
-    let at = PALM_AT.rotate(palm.turn).add(palm.at).rotate(turn)
-    SwingPose { at: amon.gfx.vec3(g.x - at.x, g.y + at.y, g.z + at.z), turn: mirrored(turn.mul(palm.turn)) }
-}
-/// La que tensa el arco, desde donde la flecha apoya en la cuerda.
-pub fn drawer_grip() -> Grip { at(DRAW, 0.0, -0.040, 0.0, 0.0, 0.0, 0.0) }
+/// La muñeca no dobla más que esto (coseno de 50°): lo que la manga alcanza a tapar.
+const WRIST_LIMIT: f64 = 0.64
+/// El hombro derecho de quien mira, y para dónde dobla el codo. El izquierdo, en el espejo.
+const SHOULDER: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.27, y: -0.36, z: 0.10 }
+const ELBOW_OUT: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.80, y: -1.0, z: 0.25 }
+/// Hacia dónde sigue el brazo desde el codo: abajo y atrás, donde no se ve por dónde termina la manga.
+const UPPER_TO: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.27, y: -0.48, z: 0.10 }
 
-/// Dónde agarra una mano a una pieza que se mueve (`GunPart`), con la pieza en su lugar. Los números de cada arma usan todos la misma
-/// postura: así los dedos se arman una sola vez. `.None` = esa pieza no se agarra.
-/// Para acertar el giro: con el mango parado y `ry` 0, el antebrazo sale hacia quien mira. En lo que va acostado a lo largo del arma
-/// (`rx` −1,57), `ry` 0 lo saca para arriba, 1,57 para la izquierda y 3,14 para abajo.
-pub fn reach_of(item: u8, part: u8) -> Option<Grip> {
-    match item {
-        amon.protocol.ItemId.ASSAULT_RIFLE => {
-            if part == GunPart.MAG { .Some(left(TOOL, 0.0, -0.085, -0.142, 0.30, -0.35, 0.0)) }
-            else if part == GunPart.BOLT { .Some(left(TOOL, 0.046, 0.066, -0.135, 1.10, 0.20, 0.55)) }
-            else { .None }
-        }
-        amon.protocol.ItemId.SMG => {
-            if part == GunPart.MAG { .Some(left(TOOL, 0.0, -0.110, -0.134, 0.10, -0.35, 0.0)) }
-            else if part == GunPart.BOLT { .Some(left(TOOL, 0.044, 0.070, -0.131, 1.10, 0.20, 0.55)) }
-            else { .None }
-        }
-        amon.protocol.ItemId.PISTOL_9MM => if part == GunPart.MAG { .Some(left(TOOL_THIN, 0.0, -0.050, -0.006, -PISTOL_LEAN, -0.35, 0.0)) } else { .None }
-        amon.protocol.ItemId.BOLT_RIFLE => {
-            if part == GunPart.MAG { .Some(left(TOOL, 0.0, -0.040, -0.154, 0.0, -0.35, 0.0)) }
-            // La derecha, en la perilla.
-            else if part == GunPart.BOLT { .Some(at(DRAW, 0.036, 0.049, -0.130, 0.0, 0.0, 0.0)) }
-            else { .None }
-        }
-        amon.protocol.ItemId.SHOTGUN => if part == GunPart.ROUND { .Some(left(TOOL_THIN, 0.0, 0.036, -0.135, -1.57, 2.15, 0.0)) } else { .None }
-        amon.protocol.ItemId.PIPE_PISTOL => {
-            if part == GunPart.ROUND { .Some(left(TOOL_THIN, 0.0, 0.072, 0.022, -1.57, 2.15, 0.0)) }
-            else if part == GunPart.BARREL { .Some(left(TOOL_THIN, 0.0, 0.072, -0.165, -1.57, 2.35, 0.0)) }
-            else { .None }
-        }
-        amon.protocol.ItemId.CROSSBOW => {
-            if part == GunPart.STRING { .Some(left(TOOL_THIN, 0.0, 0.066, -0.050, 0.0, -0.55, 1.57)) }
-            else if part == GunPart.ROUND { .Some(left(TOOL_THIN, 0.0, 0.0605, -0.200, -1.57, 1.45, 0.0)) }
-            else { .None }
-        }
-        _ => .None
-    }
-}
+const LEFT: u64 = 0
+const RIGHT_SIDE: u64 = 1
+priv fn aside(v: amon.gfx.Vec3, side: u64) -> amon.gfx.Vec3 { if side == LEFT { amon.gfx.vec3(-v.x, v.y, v.z) } else { v } }
 
-priv fn turn_of(g: Grip) -> amon.gfx.Quat {
-    let around = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 1.0, 0.0), g.ry)
-    let pitch = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(1.0, 0.0, 0.0), g.rx)
-    amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 0.0, 1.0), g.rz).mul(pitch).mul(around)
-}
-
-/// De la mano (con su mango en el eje Y) al objeto.
-pub fn Grip.place(g: Grip) -> amon.gfx.Mat4 {
-    let still = amon.gfx.Quat {}
-    let mirror = amon.gfx.Mat4.compose(amon.gfx.vec3(g.x, g.y, g.z), still, amon.gfx.vec3(if g.left { -1.0 } else { 1.0 }, 1.0, 1.0))
-    mirror.mul(amon.gfx.Mat4.compose(amon.gfx.Vec3 {}, turn_of(g), amon.gfx.vec3(HAND_SIZE, HAND_SIZE, HAND_SIZE)))
-}
-
-/// Una dirección vista desde el ojo, pasada a los ejes de la mano. `held` = giro del objeto respecto del ojo.
-priv fn from_eye(g: Grip, held: amon.gfx.Quat, way: amon.gfx.Vec3) -> amon.gfx.Vec3 {
-    let v = way.normalize().rotate(held.invert())
-    amon.gfx.vec3(if g.left { -v.x } else { v.x }, v.y, v.z).rotate(turn_of(g).invert())
-}
-
-/// La malla de la mano, ya leída del archivo.
-pub struct HandModel {
+/// Los dos brazos, listos para ponerlos donde haga falta. Sin GPU: las pruebas usan esto mismo.
+pub struct HeldArms {
     pub ready: bool = false
-    clips: Vec<Vec<amon.gfx.Mat4>> = []
-    position: Vec<f32> = []
-    normal: Vec<f32> = []
-    uv: Vec<f32> = []
-    index: Vec<u32> = []
-    /// Cuatro huesos y cuatro pesos por vértice.
-    joints: Vec<u16> = []
-    weights: Vec<f32> = []
-    hand: u64 = 0
-    forearm: u64 = 0
-    wrist: amon.gfx.Vec3 = amon.gfx.Vec3 {}
+    pub model: amon.gfx.Model = amon.gfx.Model {}
+    pub figure: amon.gfx.Figure = amon.gfx.Figure.empty()
+    /// Hombro, codo y muñeca de cada lado, y los dedos.
+    pub joints: [[u64; 3]; 2] = [[0; 3]; 2]
+    fingers: [[u64; 16]; 2] = [[0; 16]; 2]
+    /// Del hombro al codo y del codo a la muñeca, y cómo cuelga la muñeca sin doblar.
+    upper: [amon.gfx.Vec3; 2] = [amon.gfx.Vec3 {}; 2]
+    lower: [amon.gfx.Transform; 2] = [amon.gfx.Transform {}; 2]
 }
 
-/// Gira un dedo entero desde su articulación `n`; `turn` es eje por ángulo, en los ejes del agarre. El hueso del doblez (`…h`) va a medias.
-priv fn turn_finger(mut bones: Vec<amon.gfx.Mat4>, names: Vec<str>, rest: Vec<amon.gfx.Vec3>, finger: str, n: u64, turn: [f64; 3]) {
-    let v = amon.gfx.vec3(turn[0], turn[1], turn[2])
-    let angle = v.length()
-    let .Some(joint) = names.find_index({ x => x == "${finger}_$n" }) else { return }
-    if angle < 1e-6 { return }
-    let at = bones[joint].point(rest[joint])
-    let whole = amon.gfx.Quat.from_axis_angle(v.normalize(), angle)
-    let back = amon.gfx.Mat4.translation(at.scale(-1.0))
-    let full = amon.gfx.Mat4.compose(at, whole, amon.gfx.vec3(1.0, 1.0, 1.0)).mul(back)
-    let half = amon.gfx.Mat4.compose(at, amon.gfx.Quat {}.slerp(whole, 0.5), amon.gfx.vec3(1.0, 1.0, 1.0)).mul(back)
-    for k in n..4 {
-        for i in 0..names.len() {
-            if names[i] == "${finger}_$k" { bones[i] = full.mul(bones[i]) }
-            if names[i] == "${finger}_${k}h" { bones[i] = (if k == n { half } else { full }).mul(bones[i]) }
+/// Queda sin preparar (`ready: false`) si al archivo le falta algún hueso.
+pub fn HeldArms.make(move model: amon.gfx.Model) -> HeldArms {
+    if model.skins.len() == 0 { return HeldArms {} }
+    let figure = amon.gfx.Figure.new(model)
+    let a = HeldArms { model, figure }
+    for side in 0u64..2 {
+        let letter = if side == LEFT { "L" } else { "R" }
+        for (k, name) in [(0u64, "arm"), (1, "elbow"), (2, "wrist")] {
+            let .Some(at) = a.model.node("${letter}_$name") else { return HeldArms {} }
+            a.joints[side][k] = at
+        }
+        for k in 0..FINGERS {
+            let .Some(at) = a.model.node("${letter}_${FINGER_NAMES[k]}") else { return HeldArms {} }
+            a.fingers[side][k] = at
+        }
+        a.upper[side] = a.figure.local[a.joints[side][1]].position
+        a.lower[side] = a.figure.local[a.joints[side][2]]
+    }
+    a.ready = true
+    a
+}
+
+/// Hacia dónde sale el antebrazo de una muñeca, con el hombro quieto: si no llega, se adelanta, que no se ve.
+fn HeldArms.forearm(a: HeldArms, side: u64, wrist: amon.gfx.Vec3) -> amon.gfx.Vec3 {
+    let upper = a.upper[side].length()
+    let lower = a.lower[side].position.length()
+    let shoulder = aside(SHOULDER, side)
+    let along = wrist.sub(shoulder).normalize()
+    let whole = wrist.distance(shoulder)
+    let far = whole.min((upper + lower) * 0.97).max((upper - lower).abs() + 0.01)
+    let from = shoulder.add_scaled(along, whole - far)
+    let pole = aside(ELBOW_OUT, side)
+    let out = pole.add_scaled(along, -pole.dot(along)).normalize()
+    let x = (upper * upper - lower * lower + far * far) / (2.0 * far)
+    from.add_scaled(along, x).add_scaled(out, (upper * upper - x * x).max(0.0).sqrt()).sub(wrist).normalize()
+}
+
+/// Esa mano no está en cuadro.
+pub fn HeldArms.hide(mut a: HeldArms, side: u64) { a.figure.local[a.joints[side][0]].scale = amon.gfx.Vec3 {} }
+
+/// Pone una mano: el medio de la palma en `palm`, en los ejes del ojo. La izquierda se dice en el espejo, como en `touches.blood`.
+/// `way` = hacia dónde sale el antebrazo; `None` = para el hombro. Los huesos no se estiran: lo que se corre es el hombro.
+pub fn HeldArms.put(mut a: HeldArms, side: u64, palm: SwingPose, fingers: [amon.gfx.Quat; 16], way: Option<amon.gfx.Vec3>) {
+    let inside = seat_from(PALM_IN_WRIST)
+    if side == LEFT { inside = SwingPose { at: aside(inside.at, LEFT), turn: mirrored(inside.turn) } }
+    let turn = palm.turn.mul(inside.turn.invert()).normalize()
+    let wrist = palm.at.sub(inside.at.rotate(turn))
+    let bone = a.lower[side].position
+    // El antebrazo acompaña entero el giro de la mano, así la manga nunca se retuerce; después se dobla hacia donde va.
+    let straight = turn.mul(a.lower[side].rotation.invert())
+    let along = bone.normalize().scale(-1.0).rotate(straight)
+    let want = (way ?? a.forearm(side, wrist)).normalize()
+    let level = along.dot(want)
+    if level < WRIST_LIMIT {
+        let off = want.add_scaled(along, -level)
+        want = if off.length() > 1e-6 { along.scale(WRIST_LIMIT).add_scaled(off.normalize(), (1.0 - WRIST_LIMIT * WRIST_LIMIT).sqrt()) } else { along }
+    }
+    let lower = amon.gfx.Quat.from_unit_vectors(along, want).mul(straight).normalize()
+    let elbow = wrist.sub(bone.rotate(lower))
+    let up = a.upper[side]
+    let upper = amon.gfx.Quat.from_unit_vectors(up.normalize().scale(-1.0).rotate(lower), aside(UPPER_TO, side).sub(elbow).normalize()).mul(lower).normalize()
+    let shoulder_at = a.joints[side][0]
+    let elbow_at = a.joints[side][1]
+    let wrist_at = a.joints[side][2]
+    a.figure.local[shoulder_at] = amon.gfx.Transform { position: elbow.sub(up.rotate(upper)), rotation: upper, scale: ONE }
+    a.figure.local[elbow_at].rotation = upper.invert().mul(lower).normalize()
+    a.figure.local[wrist_at].rotation = lower.invert().mul(turn).normalize()
+    for k in 0..FINGERS { a.figure.local[a.fingers[side][k]].rotation = if side == LEFT { mirrored(fingers[k]) } else { fingers[k] } }
+}
+priv fn mix_fingers(a: [amon.gfx.Quat; 16], b: [amon.gfx.Quat; 16], k: f64) -> [amon.gfx.Quat; 16] {
+    let out = a
+    for i in 0..FINGERS { out[i] = a[i].slerp(b[i], k) }
+    out
+}
+
+/// Con el arco, cuánto más a la derecha hace su gesto la mano que no lo sostiene.
+const BOW_ASIDE: f64 = 0.05
+
+/// Un cuadro, con `View` ya avanzada: las dos manos en su lugar.
+pub fn HeldArms.pose(mut a: HeldArms, v: View) {
+    let main = if v.hold.left { LEFT } else { RIGHT_SIDE }
+    let other = 1 - main
+    a.hide(LEFT)
+    a.hide(RIGHT_SIDE)
+    if v.shown() {
+        // Un arma de fuego trae sus manos: si su archivo falló, sale sola.
+        if arm_spec(v.item).is_some() { a.figure.solve(a.model); return }
+        if hand_on(v.item, 0) is .Some(hand) {
+            let fingers = hand.fingers
+            // El émbolo: la misma mano, con el pulgar a fondo.
+            if v.using.pressed() > 0.0 { if hand_on(v.item, 1) is .Some(end) { fingers = mix_fingers(fingers, end.fingers, v.using.pressed()) } }
+            a.put(main, v.carried(hand.palm), fingers, .None)
         }
     }
-}
-/// Los tres giros del pulgar con el émbolo afuera y a fondo: resueltos por cuenta para que la yema caiga adentro del aro.
-const THUMB_OUT: [[f64; 3]; 3] = [[-0.0372, 0.2108, -0.2290], [-0.4376, -0.2539, 0.4027], [-0.4332, -0.2238, -0.8830]]
-const THUMB_IN: [[f64; 3]; 3] = [[-0.1380, 0.2929, -0.5762], [-0.2619, -0.3324, 0.1785], [-0.0271, -0.3472, -0.4306]]
-priv fn plunger_hand(draw: Vec<amon.gfx.Mat4>, names: Vec<str>, rest: Vec<amon.gfx.Vec3>, thumb: [[f64; 3]; 3]) -> Vec<amon.gfx.Mat4> {
-    let bones = draw.clone()
-    // Índice y medio se abren para dejar pasar el cuerpo; los otros dos acompañan.
-    turn_finger(mut bones, names, rest, "index", 1, [0.2094, 0.0, 0.0])
-    turn_finger(mut bones, names, rest, "middle", 1, [-0.1920, 0.0, 0.0])
-    turn_finger(mut bones, names, rest, "ring", 1, [-0.1396, 0.2094, 0.0])
-    turn_finger(mut bones, names, rest, "pinky", 1, [-0.1047, 0.1396, 0.0])
-    for k in 0u64..3 { turn_finger(mut bones, names, rest, "thumb", k + 1, thumb[k]) }
-    bones
-}
-
-/// Queda sin preparar (`ready: false`) si al archivo le falta algo: se usa el brazo de siempre.
-pub fn HandModel.read(m: amon.gfx.Model) -> HandModel {
-    let h = HandModel {}
-    let .Some(node) = m.node("LOD0") else { return h }
-    let .Some(mesh) = m.nodes[node].mesh else { return h }
-    let .Some(skin) = m.nodes[node].skin else { return h }
-    if m.meshes[mesh].primitives.len() == 0 { return h }
-    let p = m.meshes[mesh].primitives[0].clone()
-    let .Some(joints) = p.joints else { return h }
-    let .Some(weights) = p.weights else { return h }
-    let found: u32 = 0
-    let names: Vec<str> = []
-    let rest: Vec<amon.gfx.Vec3> = []
-    for j in 0..m.skins[skin].joints.len() {
-        let name = m.nodes[m.skins[skin].joints[j]].name.clone()
-        names.push(name.clone())
-        rest.push(m.skins[skin].inverse[j].inverse().position())
-        if name == "hand" {
-            h.hand = j
-            found += 1
+    if v.hand() is .Some(free) {
+        // Sale de como estaba y se va abriendo a la forma del gesto.
+        let to = shape_key(free.shape)
+        if v.tried_keys is .Some(tried) && !v.using.busy() { to = tried[key_of(free.shape)] }
+        let idle = shape_fingers(LOOSE)
+        let away = hand_away().way
+        let from: Option<HandOn> = if v.shown() && support_of(v.item).is_some() { hand_on(v.item, 1) } else { .None }
+        if from is .Some(held) {
+            idle = held.fingers
+            let home = v.carried(held.palm)
+            away = a.forearm(LEFT, home.at)
         }
-        if name == "forearm" {
-            h.forearm = j
-            h.wrist = m.skins[skin].inverse[j].inverse().position()
-            found += 1
+        let way = away.normalize().lerp(to.way.normalize(), free.open)
+        // Con el arco la libre es la derecha: la misma pose, en el espejo.
+        let at = if main == LEFT { SwingPose { at: amon.gfx.vec3(BOW_ASIDE - free.at.at.x, free.at.at.y, free.at.at.z), turn: mirrored(free.at.turn) } } else { free.at }
+        a.put(other, at, mix_fingers(idle, shape_fingers(to.pose), free.open), .Some(aside(way, main)))
+    } else if v.shown() {
+        if main == LEFT {
+            if v.aim > 0.04 {
+                // Viene de abajo a buscar la cuerda, tira y, al soltar, queda atrás.
+                if hand_on(v.item, 1) is .Some(hand) {
+                    let short = 1.0 - v.aim
+                    let nock = amon.gfx.vec3(REST.x + short * 0.16, REST.y - short * 0.34, REST.z + v.aim * PULL + short * 0.05)
+                    a.put(other, v.carried(SwingPose { at: hand.palm.at.add(nock), turn: hand.palm.turn }), hand.fingers, .None)
+                }
+            }
+        } else if support_of(v.item).is_some() { if hand_on(v.item, 1) is .Some(hand) { a.put(other, v.carried(hand.palm), hand.fingers, .None) } }
+    }
+    a.figure.solve(a.model)
+}
+
+// ——— Lo que se dibuja ———
+
+/// Cómo se ven unos brazos: el tono de los dedos, si asoman.
+@derive(Copy)
+pub struct Sleeve { pub skin: Option<amon.gfx.Vec3> }
+/// Uno de los brazos de `HANDS_MODELS`.
+priv struct SleeveSet {
+    file: u32 = 0
+    asked: bool = false
+    taken: bool = false
+    /// La placa ya tiene sus programas.
+    warm: bool = false
+    /// Mallas y materiales; vacío = todavía no llegó, o no sirve.
+    parts: Vec<(u32, u32)> = []
+}
+/// Los brazos ya en la placa, que son los mismos para las armas y para todo lo demás.
+pub struct Sleeves {
+    sets: [SleeveSet; 2] = [SleeveSet {}, SleeveSet {}]
+    /// Los puestos.
+    worn: Option<u64> = .None
+    /// El esqueleto de lo que no trae el suyo: el de los dos es igual.
+    pub arms: HeldArms = HeldArms {}
+}
+
+/// Pone los elegidos, y los pide la primera vez: mientras bajan siguen los de antes. `false` = todavía no llegaron.
+pub fn Sleeves.dress(mut s: Sleeves, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, chosen: u64, tone: amon.gfx.Vec3) -> bool needs { amon.web.Gl } {
+    if s.worn == .Some(chosen) { return true }
+    // Los elegidos no sirven: quedan los que se venían viendo y, si no había, los otros.
+    for k in [chosen, 1 - chosen] {
+        if !s.sets[k].asked {
+            s.sets[k].asked = true
+            s.sets[k].file = a.model(HANDS_MODELS[k], amon.gfx.ModelOptions { shared: true })
         }
-    }
-    if found != 2 { return h }
-    for name in POSES {
-        let .Some(clip) = m.clip(name) else { return h }
-        let f = amon.gfx.Figure.new(m)
-        let _ = f.add(amon.gfx.Action { clip, playing: true })
-        f.update(m, 0.0)
-        f.solve(m)
-        let bones: Vec<amon.gfx.Mat4> = []
-        for j in 0..m.skins[skin].joints.len() { bones.push(f.world[m.skins[skin].joints[j]].mul(m.skins[skin].inverse[j])) }
-        h.clips.push(move bones)
-    }
-    for thumb in [THUMB_OUT, THUMB_IN] { h.clips.push(plunger_hand(h.clips[DRAW], names, rest, thumb)) }
-    let g = m.geometry(p)
-    if g.normal.len() != g.position.len() || g.uv.len() * 3 != g.position.len() * 2 { return h }
-    for v in 0..g.count() {
-        let total: f64 = 0.0
-        for k in 0..4 { total += m.number(weights, v, k) }
-        for k in 0..4 {
-            let j = m.number(joints, v, k).to_u64()
-            h.joints.push(if j < m.skins[skin].joints.len() { j.to_u16() } else { h.hand.to_u16() })
-            h.weights.push((m.number(weights, v, k) / total.max(1e-6)).to_f32())
+        if !s.sets[k].taken {
+            if !a.done(s.sets[k].file) { return false }
+            s.sets[k].taken = true
+            if a.stage(s.sets[k].file) == .Ready {
+                let loaded = a.take(s.sets[k].file)
+                s.sets[k].parts = drawable(mut r, loaded, .Some(Sleeve { skin: if k == BARE_HANDS { .Some(tone) } else { .None } }))
+                if !s.arms.ready { s.arms = HeldArms.make(move std.mem.replace(mut loaded.model, amon.gfx.Model {})) }
+            }
         }
-    }
-    h.position = g.position.clone()
-    h.normal = g.normal.clone()
-    h.uv = g.uv.clone()
-    h.index = g.index.clone()
-    h.ready = true
-    h
-}
-
-/// La mano cerrada en un agarre, con el antebrazo hacia `way` (en los ejes de la mano): posiciones y normales.
-priv fn close_hand(h: HandModel, pose: u64, way: amon.gfx.Vec3, mut position: Vec<f32>, mut normal: Vec<f32>) { bend_hand(h, h.clips[pose].clone(), way, mut position, mut normal) }
-priv fn bend_hand(h: HandModel, move bones: Vec<amon.gfx.Mat4>, way: amon.gfx.Vec3, mut position: Vec<f32>, mut normal: Vec<f32>) {
-    let palm = bones[h.hand]
-    let along = palm.direction(amon.gfx.vec3(0.0, 0.0, 1.0)).normalize()
-    let want = way.normalize()
-    let straight = along.dot(want)
-    if straight < WRIST_LIMIT {
-        let aside = want.add_scaled(along, -straight)
-        if aside.length() > 1e-6 { want = along.scale(WRIST_LIMIT).add_scaled(aside.normalize(), (1.0 - WRIST_LIMIT * WRIST_LIMIT).sqrt()) } else { want = along }
-    }
-    let wrist = palm.point(h.wrist)
-    let bend = amon.gfx.Mat4.compose(wrist, amon.gfx.Quat.from_unit_vectors(along, want), amon.gfx.vec3(1.0, 1.0, 1.0))
-    bones[h.forearm] = bend.mul(amon.gfx.Mat4.translation(wrist.scale(-1.0))).mul(palm)
-    for v in 0..h.position.len() / 3 {
-        let at = amon.gfx.vec3(h.position[v * 3].to_f64(), h.position[v * 3 + 1].to_f64(), h.position[v * 3 + 2].to_f64())
-        let up = amon.gfx.vec3(h.normal[v * 3].to_f64(), h.normal[v * 3 + 1].to_f64(), h.normal[v * 3 + 2].to_f64())
-        let p = amon.gfx.Vec3 {}
-        let n = amon.gfx.Vec3 {}
-        for k in 0..4 {
-            let w = h.weights[v * 4 + k].to_f64()
-            if w <= 0.0 { continue }
-            let j = h.joints[v * 4 + k].to_u64()
-            p = p.add_scaled(bones[j].point(at), w)
-            n = n.add_scaled(bones[j].direction(up), w)
+        if s.sets[k].parts.len() > 0 {
+            if !s.sets[k].warm {
+                for (mesh, material) in s.sets[k].parts { if !r.compiled(amon.gfx.Draw { bones: 0, ..near_draw(mesh, material, STAY, 0.0, 1.0) }) { return false } }
+                s.sets[k].warm = true
+            }
+            s.worn = .Some(k)
+            return true
         }
-        push3(mut position, p)
-        push3(mut normal, n.normalize())
+        if s.worn.is_some() { return true }
     }
+    true
 }
-
-/// Un agarre con el antebrazo en la cadera (`shape`) y apuntando (`dropped`). `hip` y `aim`: giro del objeto en cada caso.
-pub fn HandModel.close(h: HandModel, g: Grip, hip: amon.gfx.Quat, aim: amon.gfx.Quat) -> ArmShape {
-    let shape = amon.gfx.Geometry { uv: h.uv.clone(), index: h.index.clone() }
-    let dropped = amon.gfx.Geometry {}
-    close_hand(h, g.pose, from_eye(g, hip, g.hip), mut shape.position, mut shape.normal)
-    close_hand(h, g.pose, from_eye(g, aim, g.aim), mut dropped.position, mut dropped.normal)
-    ArmShape { shape, dropped, material: 0 }
+/// Es otra persona: los dedos toman su color.
+pub fn Sleeves.retone(s: Sleeves, mut r: amon.gfx.Renderer, tone: amon.gfx.Vec3) needs { amon.web.Gl } { for (_, material) in s.sets[BARE_HANDS].parts { r.set_color(material, tone, 1.0) } }
+/// ¿Ya se ven los elegidos? `Missing` = su archivo no llegó y siguen los que había.
+pub fn Sleeves.wearing(s: Sleeves, chosen: u64) -> Arrival {
+    if s.worn == .Some(chosen) { .Here } else if s.sets[chosen].taken && s.sets[chosen].parts.len() == 0 { .Missing } else { .Loading }
 }
-
-/// Una mano que va de un agarre a otro: `shape` es el primero y `dropped`, el segundo. `held` = giro del objeto respecto del ojo.
-pub fn HandModel.reach(h: HandModel, from: Grip, way: amon.gfx.Vec3, to: Grip, held: amon.gfx.Quat) -> ArmShape {
-    let shape = amon.gfx.Geometry { uv: h.uv.clone(), index: h.index.clone() }
-    let dropped = amon.gfx.Geometry {}
-    close_hand(h, from.pose, from_eye(from, held, way), mut shape.position, mut shape.normal)
-    close_hand(h, to.pose, from_eye(to, held, to.hip), mut dropped.position, mut dropped.normal)
-    ArmShape { shape, dropped, material: 0 }
+/// No llegaron ni unos ni otros: todo va sin manos.
+pub fn Sleeves.lost(s: Sleeves) -> bool { s.worn.is_none() && s.sets[0].taken && s.sets[1].taken }
+/// Sin brazos no hay arma con esqueleto que valga.
+pub fn Sleeves.ready(s: Sleeves) -> bool { s.worn.is_some() }
+/// Los brazos con los huesos de `bones`: los de un arma, o los propios.
+pub fn Sleeves.push(s: Sleeves, mut r: amon.gfx.Renderer, bones: i32, place: amon.gfx.Mat4, zoom: f64) needs { amon.web.Gl } {
+    let .Some(k) = s.worn else { return }
+    for (mesh, material) in s.sets[k].parts { r.push(amon.gfx.Draw { bones, ..near_draw(mesh, material, place, 0.0, zoom) }) }
 }
-
-/// Una mano libre, sin mango: con el medio de la palma en el origen. `shape` = como sale y `dropped` = haciendo lo suyo.
-/// Es una derecha; la izquierda se dibuja espejada.
-pub fn HandModel.free(h: HandModel, from: HandKey, to: HandKey) -> ArmShape {
-    let shape = amon.gfx.Geometry { uv: h.uv.clone(), index: h.index.clone() }
-    let dropped = amon.gfx.Geometry {}
-    free_hand(h, from, mut shape.position, mut shape.normal)
-    free_hand(h, to, mut dropped.position, mut dropped.normal)
-    ArmShape { shape, dropped, material: 0 }
-}
-priv fn free_hand(h: HandModel, k: HandKey, mut position: Vec<f32>, mut normal: Vec<f32>) {
-    let bones = h.clips[k.pose].clone()
-    let back = amon.gfx.Mat4.translation(PALM_AT.scale(-1.0)).mul(bones[h.hand].inverse())
-    for j in 0..bones.len() { bones[j] = back.mul(bones[j]) }
-    let way = k.way.normalize().rotate(k.at.turn.invert())
-    bend_hand(h, move bones, amon.gfx.vec3(-way.x, way.y, way.z), mut position, mut normal)
+/// Las manos de lo que no trae las suyas.
+pub fn Sleeves.draw(mut s: Sleeves, mut r: amon.gfx.Renderer, v: View, root: amon.gfx.Mat4, zoom: f64) needs { amon.web.Gl } {
+    if !s.arms.ready || !s.ready() { return }
+    s.arms.pose(v)
+    let bones = r.bones(s.arms.figure, s.arms.model, 0)
+    if bones >= 0 { s.push(mut r, bones, root, zoom) }
 }

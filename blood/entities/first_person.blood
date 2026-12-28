@@ -2,13 +2,10 @@
 /// sus piezas; encima va, entero, lo que ya calculaba `View`: balanceo, inercia, retroceso con resortes, apuntado y su propio lente.
 ///
 /// Cada arma tiene su archivo, `fp_<arma>.blood`, con sus números (`ArmSpec`) y nada más. La que devuelve `None` sigue con el camino
-/// viejo (`gunplay.blood` y `hands.blood`). El modelo es `models/firstperson/<arma>.glb`: un solo esqueleto, con los huesos de
+/// viejo (`gunplay.blood`, sin manos). El modelo es `models/firstperson/<arma>.glb`: un solo esqueleto, con los huesos de
 /// `arms.glb` primero y los del arma después, en metros, con el frente en −Z y el ojo en el origen. Las miras y la boca salen de sus
 /// marcadores (`sight_rear`, `sight_front`, `muzzle`): acá no se anotan.
 namespace amon.entities
-
-/// Los brazos, que son los mismos para todas.
-pub const ARMS_PATH: str = "models/firstperson/arms.glb"
 
 /// Los clips, por nombre. Todos salen de la pose de `idle` y vuelven a ella, menos sacar, que solo llega, y guardar, que solo sale.
 /// Los dos últimos son para las que se nota que se quedaron sin balas (la corredera atrás, el cerrojo que no se abre); si no están, van
@@ -210,7 +207,7 @@ pub fn ArmRig.make(item: u8, spec: ArmSpec, move model: amon.gfx.Model) -> Optio
 /// En la cadera, donde dice la planilla; apuntando, con el alza a `eye` del ojo.
 priv fn held_by(spec: ArmSpec, sights: Sights, tip: amon.gfx.Vec3) -> Hold {
     let line = Sights { rear: sights.rear.add(amon.gfx.vec3(0.0, spec.notch, 0.0)), front: sights.front }
-    line_up(line, spec.eye + sights.rear.z, Hold { drop: 0.5, muzzle: -tip.z, bore: tip.y, ..gun_hold(spec.hip) })
+    line_up(line, spec.eye + sights.rear.z, Hold { muzzle: -tip.z, bore: tip.y, ..gun_hold(spec.hip) })
 }
 priv fn gun_hold(o: Offset) -> Hold { Hold { x: o.x, y: o.y, z: o.z, rx: o.rx, ry: o.ry, rz: o.rz, aim_x: 0.0, aim_y: 0.0, aim_z: 0.0 } }
 /// El conversor les deja a los huesos el nombre del autor, con un número atrás.
@@ -381,54 +378,44 @@ fn turn_node(mut f: amon.gfx.Figure, m: amon.gfx.Model, node: u64, turn: amon.gf
 priv struct ArmFile { file: u32 = 0, asked: bool = false, taken: bool = false, rig: Option<u64> = .None, warm: bool = false }
 
 pub struct Armory {
-    arms: ArmFile = ArmFile {}
-    /// Los brazos ya en la placa.
-    sleeves: Vec<(u32, u32)> = []
     /// Por objeto; `rig` = su lugar en `rigs`.
     files: Vec<ArmFile> = []
     rigs: Vec<ArmRig> = []
     parts: Vec<Vec<(u32, u32)>> = []
 }
 
-/// Pide el arma y los brazos la primera vez. `Missing` = no tiene, o no sirve: va por el camino viejo.
-pub fn Armory.want(mut s: Armory, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, item: u8) -> Arrival needs { amon.web.Gl } {
+/// Pide el arma la primera vez. `Missing` = no tiene, o no sirve: va por el camino viejo.
+pub fn Armory.want(mut s: Armory, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, sleeves: Sleeves, item: u8) -> Arrival needs { amon.web.Gl } {
     let .Some((path, spec)) = arm_spec(item) else { return .Missing }
     while s.files.len() < ITEMS { s.files.push(ArmFile {}) }
-    // Las manos son las mismas en todas las armas, y las texturas también: una sola vez en la placa.
-    let options = amon.gfx.ModelOptions { shared: true }
-    if !s.arms.asked { s.arms = ArmFile { file: a.model(ARMS_PATH, options), asked: true } }
-    if !s.files[item].asked { s.files[item] = ArmFile { file: a.model(path, options), asked: true } }
+    if !s.files[item].asked { s.files[item] = ArmFile { file: a.model(path, amon.gfx.ModelOptions { shared: true }), asked: true } }
     if s.files[item].rig is .Some(k) {
         // Entera de una vez: hasta que la placa tenga todos sus programas, no sale.
         if !s.files[item].warm {
-            for (mesh, material) in s.sleeves { if !r.compiled(amon.gfx.Draw { bones: 0, ..near_draw(mesh, material, STAY, 0.0, 1.0) }) { return .Loading } }
             for (mesh, material) in s.parts[k] { if !r.compiled(amon.gfx.Draw { bones: 0, ..near_draw(mesh, material, STAY, 0.0, 1.0) }) { return .Loading } }
             s.files[item].warm = true
         }
         return .Here
     }
-    if s.files[item].taken { return .Missing }
-    if !a.done(s.arms.file) || !a.done(s.files[item].file) { return .Loading }
+    if s.files[item].taken || sleeves.lost() { return .Missing }
+    if !sleeves.ready() || !a.done(s.files[item].file) { return .Loading }
     s.files[item].taken = true
-    if !s.arms.taken {
-        s.arms.taken = true
-        if a.stage(s.arms.file) == .Ready { s.sleeves = drawable(mut r, a.take(s.arms.file), true) }
-    }
-    if s.sleeves.len() == 0 || a.stage(s.files[item].file) != .Ready { return .Missing }
+    if a.stage(s.files[item].file) != .Ready { return .Missing }
     let loaded = a.take(s.files[item].file)
-    let parts = drawable(mut r, loaded, false)
+    let parts = drawable(mut r, loaded, .None)
     let .Some(rig) = ArmRig.make(item, spec, move std.mem.replace(mut loaded.model, amon.gfx.Model {})) else { return .Missing }
     s.files[item].rig = .Some(s.rigs.len())
     s.rigs.push(rig)
     s.parts.push(parts)
     .Loading
 }
-priv fn drawable(mut r: amon.gfx.Renderer, one: amon.gfx.Loaded, skin: bool) -> Vec<(u32, u32)> needs { amon.web.Gl } {
+/// `sleeves` = son brazos.
+priv fn drawable(mut r: amon.gfx.Renderer, one: amon.gfx.Loaded, sleeves: Option<Sleeve>) -> Vec<(u32, u32)> needs { amon.web.Gl } {
     let out: Vec<(u32, u32)> = []
     for m in 0..one.meshes.len() {
         for p in 0..one.meshes[m].len() {
             let look = look_of(one, one.model.meshes[m].primitives[p])
-            let material = r.material(if skin { glove_look(look, ONE) } else { weathered(look, .Tailored) })
+            let material = r.material(if sleeves is .Some(s) { glove_look(look, s.skin) } else { weathered(look, .Tailored) })
             out.push((one.meshes[m][p], material))
         }
     }
@@ -443,7 +430,7 @@ pub fn Armory.known(s: Armory, item: u8) -> Option<KnownArm> {
 }
 
 /// El arma y los brazos, y el fogonazo.
-pub fn Armory.draw(mut s: Armory, mut r: amon.gfx.Renderer, v: View, look: EffectLook, dt: f64) needs { amon.web.Gl } {
+pub fn Armory.draw(mut s: Armory, mut r: amon.gfx.Renderer, sleeves: Sleeves, v: View, look: EffectLook, dt: f64) needs { amon.web.Gl } {
     if !v.shown() { return }
     let .Some(k) = s.rig_of(v.item) else { return }
     s.rigs[k].step(v, dt)
@@ -452,7 +439,7 @@ pub fn Armory.draw(mut s: Armory, mut r: amon.gfx.Renderer, v: View, look: Effec
     let bones = r.bones(s.rigs[k].figure, s.rigs[k].model, 0)
     if bones < 0 { return }
     let place = root.mul(s.rigs[k].place)
-    for (mesh, material) in s.sleeves { r.push(amon.gfx.Draw { bones, ..near_draw(mesh, material, place, 0.0, zoom) }) }
+    sleeves.push(mut r, bones, place, zoom)
     for (mesh, material) in s.parts[k] { r.push(amon.gfx.Draw { bones, ..near_draw(mesh, material, place, 0.0, zoom) }) }
     draw_flash(mut r, v, look, root, s.rigs[k].gun_at, zoom)
 }

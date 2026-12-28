@@ -1,0 +1,205 @@
+/// Las manos con esqueleto en lo que no es un arma de fuego: agarran, no saltan, no se estiran y no muestran por dónde terminan.
+namespace amon.entities
+
+priv fn arms_of(k: u64) -> HeldArms needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, amon.gfx.BadModel } { HeldArms.make(asset_model(HANDS_MODELS[k])?) }
+priv fn joint(a: HeldArms, side: u64, k: u64) -> amon.gfx.Vec3 { a.figure.world[a.joints[side][k]].position() }
+priv fn hidden(a: HeldArms, side: u64) -> bool { a.figure.local[a.joints[side][0]].scale.length() == 0.0 }
+priv fn blame(what: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(what)
+    assert false
+}
+/// Todo lo que entra en la barra y no trae sus propias manos.
+priv fn carried_items() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for item in 1u8..ITEMS.to_u8() { if amon.protocol.ItemId.known(item) && arm_spec(item).is_none() { out.push(item) } }
+    out
+}
+/// La punta de la manga: los puntos de la malla que lleva el hombro, vistos desde él.
+priv fn cuff_end(a: HeldArms, side: u64) -> Vec<amon.gfx.Vec3> {
+    let out: Vec<amon.gfx.Vec3> = []
+    let .Some(node) = a.model.node("LOD0") else { return out }
+    let .Some(mesh) = a.model.nodes[node].mesh else { return out }
+    let p = a.model.meshes[mesh].primitives[0].clone()
+    let .Some(joints) = p.joints else { return out }
+    let .Some(weights) = p.weights else { return out }
+    for v in 0..p.position.count {
+        for k in 0..4 {
+            if a.model.number(weights, v, k) < 0.6 { continue }
+            let j = a.model.number(joints, v, k).to_u64()
+            if a.model.skins[0].joints[j] != a.joints[side][0] { continue }
+            let at = a.model.skins[0].inverse[j].point(a.model.vector(p.position, v))
+            out.push(at)
+        }
+    }
+    // Lo más lejano del codo: por ahí se vería adentro.
+    let way = a.upper[side].normalize()
+    let first: f64 = 9.0
+    for at in out { first = first.min(at.dot(way)) }
+    out.retain { at => at.dot(way) < first + 0.015 }
+    out
+}
+/// Los huesos no se estiran y por donde termina la manga no se ve, tampoco en una pantalla de 21:9.
+priv fn whole_arm(a: HeldArms, side: u64, cuff: Vec<amon.gfx.Vec3>) -> bool {
+    let place = a.figure.world[a.joints[side][0]]
+    let shoulder = place.position()
+    let elbow = joint(a, side, 1)
+    let wrist = joint(a, side, 2)
+    let same = (elbow.distance(shoulder) - a.upper[side].length()).abs() < 1e-3 && (wrist.distance(elbow) - a.lower[side].position.length()).abs() < 1e-3
+    let half = (LENS * std.f64.PI / 360.0).tan()
+    if !same || cuff.len() < 6 { return false }
+    for p in cuff {
+        let q = place.point(p)
+        if -q.z > 0.02 && q.y > q.z * half && q.x.abs() < -q.z * half * 2.34 { return false }
+    }
+    true
+}
+
+test "cada objeto tiene sus dedos: ningún renglón repetido, y lo que no tiene el suyo va sobre la palma" {
+  provide { std.sys.Host } {
+    for i in 0..HOLD_ROWS.len() {
+        for j in 0..i { assert HOLD_ROWS[i].0 != HOLD_ROWS[j].0 || HOLD_ROWS[i].1 != HOLD_ROWS[j].1 }
+        for q in fingers_from(HOLD_ROWS[i].4) { assert (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w - 1.0).abs() < 1e-6 }
+    }
+    for item in carried_items() { if row_of(item, 0).is_none() { blame("el objeto $item no tiene su agarre") } }
+    assert hand_on(200, 0).is_some() && hand_on(200, 1).is_none()
+    for item in [amon.protocol.ItemId.SPEAR, amon.protocol.ItemId.BOW, amon.protocol.ItemId.SYRINGE] { assert hand_on(item, 1).is_some() }
+  }
+}
+
+test "los dos brazos sostienen todo: la palma donde va, el codo abajo y el hombro fuera del cuadro" {
+    provide { std.sys.Host } {
+        for look in 0u64..2 {
+            let a = arms_of(look)?
+            assert a.ready
+            let cuffs = [cuff_end(a, LEFT), cuff_end(a, RIGHT_SIDE)]
+            for item in carried_items() {
+                let v = drawn(item)
+                a.pose(v)
+                let main = if v.hold.left { LEFT } else { RIGHT_SIDE }
+                assert !hidden(a, main)
+                // La otra solo está si lo sostiene.
+                assert hidden(a, 1 - main) == (v.hold.left || support_of(item).is_none())
+                let wrist = joint(a, main, 2)
+                if !whole_arm(a, main, cuffs[main]) { blame("objeto $item: el brazo no llega o se ve por dónde termina") }
+                if !(joint(a, main, 1).y < wrist.y - 0.04 && joint(a, main, 1).z > wrist.z) { blame("objeto $item: el codo no cuelga") }
+            }
+        }
+    }
+}
+
+test "golpear: la mano va pegada a la herramienta y el brazo la sigue sin saltos ni estirones" {
+    provide { std.sys.Host } {
+        let a = arms_of(0)?
+        let cuffs = [cuff_end(a, LEFT), cuff_end(a, RIGHT_SIDE)]
+        let dice = Dice {}
+        for item in carried_items() {
+            if !swings(item) { continue }
+            for outcome in [amon.game.Contact.Air, amon.game.Contact.Bite, amon.game.Contact.Bounce] {
+                let v = drawn(item)
+                a.pose(v)
+                let last = [joint(a, RIGHT_SIDE, 1), joint(a, RIGHT_SIDE, 2)]
+                v.begin_swing(0.30, 0.85)
+                for i in 0..110 {
+                    if i == 36 { v.land_swing(outcome) }
+                    v.step(1.0 / 120.0, mut dice)
+                    a.pose(v)
+                    if !whole_arm(a, RIGHT_SIDE, cuffs[RIGHT_SIDE]) { blame("objeto $item, cuadro $i: se ve por dónde termina la manga") }
+                    for k in 0u64..2 {
+                        let now = joint(a, RIGHT_SIDE, k + 1)
+                        if now.distance(last[k]) > 0.07 { blame("objeto $item, cuadro $i: el brazo salta ${now.distance(last[k])}") }
+                        last[k] = now
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "los gestos: la libre sale de donde sostenía, vuelve ahí y nunca muestra el hombro" {
+    provide { std.sys.Host } {
+        let a = arms_of(0)?
+        let cuffs = [cuff_end(a, LEFT), cuff_end(a, RIGHT_SIDE)]
+        let dice = Dice {}
+        for item in [amon.protocol.ItemId.NONE, amon.protocol.ItemId.STONE_HATCHET, amon.protocol.ItemId.SPEAR, amon.protocol.ItemId.BOW] {
+            for which in [Gesture.Touch, Gesture.Push, Gesture.Lift, Gesture.Force, Gesture.Place] {
+                let v = drawn(item)
+                a.pose(v)
+                let free = if v.hold.left { RIGHT_SIDE } else { LEFT }
+                let still = joint(a, free, 2)
+                let held = support_of(item).is_some()
+                v.gesture(which)
+                let last = Option<amon.gfx.Vec3>.None
+                let seen: u32 = 0
+                for i in 0..130 {
+                    if i == 70 { v.end_gesture() }
+                    v.step(1.0 / 120.0, mut dice)
+                    a.pose(v)
+                    if hidden(a, free) {
+                        last = .None
+                        continue
+                    }
+                    if v.hand().is_some() { seen += 1 }
+                    if !whole_arm(a, free, cuffs[free]) { blame("gesto con $item, cuadro $i: se ve por dónde termina la manga") }
+                    let now = joint(a, free, 2)
+                    if last is .Some(before) { if now.distance(before) > 0.08 { blame("objeto $item, cuadro $i: la mano salta ${now.distance(before)}") } }
+                    last = .Some(now)
+                }
+                assert seen > 20
+                for _ in 0..60 { v.step(1.0 / 60.0, mut dice) }
+                a.pose(v)
+                assert hidden(a, free) == !held
+                if held { assert joint(a, free, 2).distance(still) < 0.01 }
+            }
+        }
+    }
+}
+
+test "el arco: la derecha aparece con la cuerda, va con ella y al soltar se va" {
+    provide { std.sys.Host } {
+        let a = arms_of(1)?
+        let cuffs = [cuff_end(a, LEFT), cuff_end(a, RIGHT_SIDE)]
+        let dice = Dice {}
+        let v = drawn(amon.protocol.ItemId.BOW)
+        for _ in 0..90 {
+            v.set_motion(0.0, true, true, 0.0, 0.0)
+            v.step(1.0 / 60.0, mut dice)
+        }
+        a.pose(v)
+        assert !hidden(a, RIGHT_SIDE) && v.aim > 0.99
+        let .Some(hand) = hand_on(amon.protocol.ItemId.BOW, 1) else { assert false }
+        let nock = v.pivot.point(REST.add(amon.gfx.vec3(0.0, 0.0, PULL)))
+        assert v.carried(SwingPose { at: hand.palm.at.add(REST).add(amon.gfx.vec3(0.0, 0.0, PULL)), turn: hand.palm.turn }).at.distance(nock) < 0.12
+        assert whole_arm(a, RIGHT_SIDE, cuffs[RIGHT_SIDE]) && whole_arm(a, LEFT, cuffs[LEFT])
+        for _ in 0..90 {
+            v.set_motion(0.0, true, false, 0.0, 0.0)
+            v.step(1.0 / 60.0, mut dice)
+        }
+        a.pose(v)
+        assert hidden(a, RIGHT_SIDE)
+    }
+}
+
+test "un arma de fuego cuyo archivo falló sale sola, no apoyada en la palma como una piedra" {
+    provide { std.sys.Host } {
+        let a = arms_of(0)?
+        let v = drawn(amon.protocol.ItemId.PISTOL_9MM)
+        a.pose(v)
+        assert hidden(a, LEFT) && hidden(a, RIGHT_SIDE)
+    }
+}
+
+test "si no llega ningún brazo nada se queda esperando" {
+    let s = Sleeves {}
+    assert !s.lost() && s.wearing(0) == .Loading
+    s.sets[0].taken = true
+    assert !s.lost() && s.wearing(0) == .Missing
+    s.sets[1].taken = true
+    assert s.lost() && !s.ready()
+}
+
+test "lo que se muerde se achica hacia la palma" {
+    for item in [amon.protocol.ItemId.POTATO, amon.protocol.ItemId.RAW_MEAT] {
+        let .Some(hand) = hand_on(item, 0) else { assert false }
+        assert bitten(item, 0.6).point(hand.palm.at).distance(hand.palm.at) < 1e-9 && bitten(item, 1.0).position().length() < 1e-9
+    }
+}

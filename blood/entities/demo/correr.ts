@@ -133,9 +133,9 @@ if (!process.argv.includes('--servir')) {
       }
       await frame()
       const strips: [string, number, (k: number) => Promise<void>][] = [
-        ['sacar', 12, (k) => call('doing', [item, 2, 700 * (k + 0.5) / 12, 3])],
-        ['guardar', 4, (k) => call('doing', [item, 3, 200 * (k + 0.5) / 4, 3])],
-        ['mirar', 12, (k) => call('doing', [item, 1, 2600 * (k + 0.5) / 12, 3])],
+        ['sacar', 12, (k) => call('doing', [item, 2, 700 * (k + 0.5) / 12, 0])],
+        ['guardar', 4, (k) => call('doing', [item, 3, 200 * (k + 0.5) / 4, 0])],
+        ['mirar', 12, (k) => call('doing', [item, 1, 2600 * (k + 0.5) / 12, 0])],
         ['tiro', 8, (k) => call('replay', [item, [0, 12, 25, 45, 70, 110, 170, 260][k]!, 2, 0])],
         ['tiro-apuntando', 8, (k) => call('replay', [item, [0, 12, 25, 45, 70, 110, 170, 260][k]!, 2, 1])],
         ['recarga', 16, (k) => call('replay', [item, reload * (k + 0.4) / 16, 0, 0])],
@@ -152,7 +152,7 @@ if (!process.argv.includes('--servir')) {
       const release = async (): Promise<void> => {
         await call('gesture', [item, 0, -1, 0, 0, 0, 70])
         await call('replay', [item, -1, 0, 0])
-        await call('doing', [item, 0, -1, 3])
+        await call('doing', [item, 0, -1, 0])
       }
       const speed = (n: number): Promise<void> => call('arm', [item, 2, n, 0, 0, 0, 0, 0, 0])
       // Varios encuadres separados por `;`: cada uno, en la cadera, apuntando y corriendo, en una sola lámina.
@@ -220,8 +220,8 @@ if (!process.argv.includes('--servir')) {
     // `--usar 60,8` los usa; `--que=1` los mira de cerca, 2 los saca, 3 los guarda, 4 los usa y lo cortan a la mitad.
     const spans: Record<number, number> = { 8: 2000, 28: 1000, 29: 4000, 53: 1500, 60: 2500, 61: 2500, 62: 600, 63: 1500, 64: 1500, 65: 1200, 72: 2000, 75: 2000 }
     const what = Number(process.argv.find((a) => a.startsWith('--que='))?.slice(6) ?? 0)
-    // Desnudas, como de fábrica; `--manos=0` mitones, 1 guantes, 2 vendas.
-    const hands = Number(process.argv.find((a) => a.startsWith('--manos='))?.slice(8) ?? 3)
+    // `--manos=0` mitones, como de fábrica; 1, guantes.
+    const hands = Number(process.argv.find((a) => a.startsWith('--manos='))?.slice(8) ?? 0)
     for (const item of (process.argv[process.argv.indexOf('--usar') + 1] ?? '').split(',').map(Number)) {
       const span = what === 1 ? 2600 : what === 2 ? 520 : what === 3 ? 160 : (spans[item] ?? 2000)
       for (let k = 0; k < 12; k++) {

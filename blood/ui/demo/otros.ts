@@ -72,7 +72,7 @@ const bag = (items: readonly (readonly [number, number, number?])[]): ReturnType
   const out = createInventory(30)
   items.forEach(([item, count, extra], i) => {
     // El servidor descarta la casilla pasada de su tope y el video sale sin nada en la mano.
-    if (count > ITEMS[item as ItemId].maxStack) throw new Error(`en una casilla no entran ${count} del objeto ${item}`)
+    if (count > (ITEMS[item as ItemId]?.maxStack ?? count)) throw new Error(`en una casilla no entran ${count} del objeto ${item}`)
     out[i] = { item: item as never, count, extra: extra ?? 0 }
   })
   return out
