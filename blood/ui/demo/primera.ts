@@ -20,14 +20,14 @@ const { findPlace } = await import('../../../tools/e2e/src/lugar.ts')
 const folder = resolve(process.argv[2] ?? '/tmp/amon-primera')
 mkdirSync(folder, { recursive: true })
 const item = Number(process.argv[3] ?? 52)
-/** Munición, cargador, recarga en ms y si es automática. */
-const GUNS: Record<number, [number, number, number, boolean]> = {
-  5: [ItemId.Ammo9mm, 12, 2000, false], 21: [ItemId.Arrow, 1, 2600, false], 22: [ItemId.Shell, 1, 2000, false], 23: [ItemId.Shell, 2, 2800, false],
-  24: [ItemId.Ammo9mm, 24, 2400, true], 25: [ItemId.Ammo762, 5, 3200, false], 52: [ItemId.Ammo762, 30, 3000, true],
+/** Munición, cargador, recarga en ms y lo que espera entre tiro y tiro la que no es automática (0 = lo es). */
+const GUNS: Record<number, [number, number, number, number]> = {
+  5: [ItemId.Ammo9mm, 12, 2000, 170], 21: [ItemId.Arrow, 1, 2600, 550], 22: [ItemId.Shell, 1, 2000, 550], 23: [ItemId.Shell, 2, 2800, 750],
+  24: [ItemId.Ammo9mm, 24, 2400, 0], 25: [ItemId.Ammo762, 5, 3200, 1550], 52: [ItemId.Ammo762, 30, 3000, 0],
 }
 const gun = GUNS[item]
 if (!gun) throw new Error(`no sé filmar el objeto ${item}`)
-const [ammo, full, reload, auto] = gun
+const [ammo, full, reload, rest] = gun
 
 const world = createWorld({ seed: 7, size: 4096 })
 const server = new TestServer(7, 4096)
@@ -81,7 +81,7 @@ await scenario('un arma en primera persona', [server], async () => {
   const loaded = async (): Promise<number> => (await stateOf(page)).inventory[0]?.extra ?? -1
   const wait = (ms: number): Promise<void> => page.waitForTimeout(ms)
   const load = (): Promise<void> => page.evaluate(() => { (window as unknown as Hooks).__amon.test.reload() })
-  const fire = (ms: number): Promise<unknown> => auto ? page.evaluate((t) => (window as unknown as Hooks).__amon.test.hold(t), ms) : use(page)
+  const fire = (ms: number): Promise<unknown> => rest === 0 ? page.evaluate((t) => (window as unknown as Hooks).__amon.test.hold(t), ms) : use(page).then(() => wait(rest))
 
   await wait(300)
   await act('sacar', async () => { await select(page, 0); await wait(1300) })
@@ -90,10 +90,10 @@ await scenario('un arma en primera persona', [server], async () => {
   await act('correr', () => press(page, Button.Forward | Button.Run, 1800))
   await wait(500)
   await look(page, outward, 0.02)
-  await act('tirar', async () => { await fire(650); await wait(350) })
+  await act('tirar', async () => { await fire(650); await fire(100); await wait(350) })
   await act('apuntar', () => press(page, Button.Aim, 900))
   await act('tirar-apuntando', async () => {
-    const aiming = press(page, Button.Aim, 1500)
+    const aiming = press(page, Button.Aim, 1500 + rest * 2)
     await wait(500)
     await fire(600)
     await aiming

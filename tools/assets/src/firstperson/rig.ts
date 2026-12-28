@@ -71,11 +71,6 @@ export interface Skeleton {
   along?: readonly [number, number, number]
   /** Qué parte de la mano queda donde la puso el autor: la muñeca, o los nudillos si su mano es de otro tamaño. */
   anchor?: 'wrist' | 'knuckles'
-  /**
-   * Dónde está el hombro derecho, en centímetros del juego desde el ojo (el izquierdo es su espejo). Si está, el brazo sale de
-   * ahí hacia el codo en vez de copiar el del autor, que con otra cámara se metería en el cuadro.
-   */
-  shoulder?: readonly [number, number, number]
 }
 
 const FORWARD = new Vector3(0, 0, -1)
@@ -106,7 +101,7 @@ export function relate(bind: Rest, rest: Rest, { along = [0, 0, -1] }: Skeleton)
  * Los brazos del autor (en los ejes del juego) puestos en los huesos del juego. La mano queda donde la puso el autor, que es la
  * que agarra: si el brazo del autor era más corto o más largo, lo que se corre es el hombro, que no se ve.
  */
-export function dressArms(source: ReadonlyMap<string, Pose>, rest: Rest, turns?: ReadonlyMap<string, Quaternion>, { anchor = 'wrist', shoulder }: Skeleton = {}): Map<string, Pose> {
+export function dressArms(source: ReadonlyMap<string, Pose>, rest: Rest, turns?: ReadonlyMap<string, Quaternion>, { anchor = 'wrist' }: Skeleton = {}): Map<string, Pose> {
   const locals = restLocals(rest)
   const turned = new Map(ARM_BONES.map(([name]) => [name, need(source, name).rotation.clone().multiply(turns ? need(turns, name) : new Quaternion())]))
   const out = new Map<string, Pose>()
@@ -118,15 +113,8 @@ export function dressArms(source: ReadonlyMap<string, Pose>, rest: Rest, turns?:
     }
     const side = name.slice(0, 2)
     const back = (at: Vector3, bone: string, on: string): Vector3 => at.sub(need(locals, `${side}${bone}`).position.clone().applyQuaternion(need(turned, `${side}${on}`)))
-    let turn = rotation
     const wrist = anchor === 'wrist' ? need(source, `${side}wrist`).position.clone() : back(need(source, `${side}middle1`).position.clone(), 'middle1', 'wrist')
-    const elbow = back(wrist, 'wrist', 'elbow')
-    if (shoulder) {
-      const forearm = need(turned, `${side}elbow`)
-      const from = new Vector3(side === 'L_' ? -shoulder[0] : shoulder[0], shoulder[1], shoulder[2]).multiplyScalar(0.01)
-      turn = new Quaternion().setFromUnitVectors(FORWARD.clone().applyQuaternion(forearm), elbow.clone().sub(from).normalize()).multiply(forearm)
-    }
-    out.set(name, pose(elbow.sub(need(locals, `${side}elbow`).position.clone().applyQuaternion(turn)), turn))
+    out.set(name, pose(back(back(wrist, 'wrist', 'elbow'), 'elbow', 'arm'), rotation))
   }
   return out
 }

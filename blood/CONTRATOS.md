@@ -235,10 +235,10 @@ Archivos en `assets/models/firstperson`: `arms.glb` (guantes) y `arms_bare.glb` 
 - Metros, `+Y` arriba, el arma apunta a `-Z` y **el origen es el ojo**. Con el arma derecha, el giro del hueso `gun` es la identidad.
 - **Un esqueleto por archivo.** Sus primeros 38 huesos son los de los brazos, siempre los mismos, en el mismo orden y con el mismo reposo (`ARM_BONES` en `rig.ts`); después van `gun` y las piezas. Por eso los brazos se dibujan con la fila de huesos del arma: una sola `Renderer.bones` para las dos mallas. Los huesos no se estiran: solo giran, salvo los dos hombros y las piezas.
 - Una malla (`LOD0`) y un material por archivo: `arms` o `gun`. Cada pieza rígida pesa entera en su hueso; el cuerpo del arma, en `gun` (en la ballesta, en `bowbase`, que se dobla con el arco). `round` en `pipe_pistol` no tiene malla: marca dónde va la bala en la mano.
-- Hijos de `gun` sin peso: `sight_rear`, `sight_front` y `muzzle`.
+- Hijos de `gun` sin peso: `sight_rear`, `sight_front` y `muzzle`. En `bolt_rifle`, además, `knob`, hijo de `bolt`: la perilla.
 - Clips: `idle` (se repite), `fire`, `reload`, `stow`, `draw`, y donde corresponde `reload_empty`, `melee`, `fire_last` e `idle_empty`. Empiezan y terminan en el reposo de `idle`; los de arma vacía, en el de `idle_empty`; `stow` termina y `draw` empieza fuera del cuadro. Duran lo que hizo el autor: el juego los ajusta a los tiempos del servidor.
 - `knife` no dispara: trae `slash`, `slash_back`, `stab` y `thrust`, sin marcadores, y su hoja va hacia `+Y` de `gun`.
-- **Lo que hay que esconder con el arma vacía:** la flecha de la ballesta (`bolt`) queda volando adelante en `fire`, `idle_empty` y el principio de `reload`, hasta que la mano la busca; en la pistola, `round` queda en la recámara en `idle_empty`.
+- **Lo que hay que esconder con el arma vacía:** la flecha de la ballesta (`bolt`) queda volando adelante en `fire`, `idle_empty` y el principio de `reload`, hasta que la mano la busca; en la pistola, `round` queda en la recámara en `idle_empty`, y las del cargador, en el que cae. Lo hace `ArmRig.spent_round` en las que tienen `ArmSpec.fetched`.
 - `extras` de cada clip: `seconds` y `events`, los segundos en que pasa cada cosa (`mag_out`, `mag_in`, `bolt_back`, `bolt_home`, `hit`…).
 
 ## El sonido de las armas

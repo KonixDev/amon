@@ -14,7 +14,6 @@ export class Player {
   private readonly frame: Frame
   private readonly arms: Arms
   private readonly gun: Node
-  private readonly bind: Matrix4 | null
   private readonly readers = new Map<string, (time: number) => Map<string, Pose>>()
 
   constructor(source: Source, rig: Rig, arms: Arms) {
@@ -23,15 +22,13 @@ export class Player {
     this.arms = arms
     this.frame = { eye: new Vector3(...rig.eye), meters: METERS * (rig.scale ?? 1) }
     this.gun = source.node(rig.gun)
-    this.bind = rig.skinned ? need(source.bindPose(rig.gun), rig.gun).clone().invert() : null
   }
 
   private clip(name?: string): Animation { return this.source.clip(name ?? this.rig.clip) }
 
-  /** El arma en los ejes del autor. Si es una malla con piel, su reposo es el que está derecho, no el hueso. */
+  /** El arma en los ejes del autor. */
   gunMatrix(frame: number, clip?: string): Matrix4 {
-    const world = this.source.world(this.gun, this.clip(clip), frame / FPS)
-    return this.bind ? world.multiply(this.bind) : world
+    return this.source.world(this.gun, this.clip(clip), frame / FPS)
   }
 
   gunAt(frame: number, clip?: string): Pose { return gunToGame(this.gunMatrix(frame, clip), this.frame) }
@@ -52,9 +49,7 @@ export class Player {
     if (nudges.length === 0) return out
     const gun = this.gunAt(frame, clip)
     for (const nudge of nudges) push(out, gun, nudge, frame)
-    // Los huesos ya son los del juego: queda recolgar el brazo de la mano corrida.
-    const shoulder = this.rig.skeleton?.shoulder
-    return dressArms(out, this.arms.rest, undefined, shoulder ? { shoulder } : {})
+    return dressArms(out, this.arms.rest)
   }
 }
 

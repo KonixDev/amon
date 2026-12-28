@@ -1,7 +1,9 @@
 /** Qué original usa cada arma, dónde se corta cada clip y cómo se llaman sus piezas en el juego. */
 import type { Body } from './body.ts'
+import { sidearm } from './finish.ts'
 import type { OriginFile } from './origins.ts'
 import type { Skeleton } from './rig.ts'
+import type { Painter } from './wear.ts'
 
 type Triple = readonly [number, number, number]
 
@@ -22,6 +24,8 @@ export interface Cut extends Segment {
   end?: 'empty' | 'away'
   /** Cuadros del original en los que pasa cada cosa: van al clip en segundos, para el sonido. */
   events?: Readonly<Record<string, number>>
+  /** Piezas que en este clip no se mueven del reposo, haga lo que haga el autor. */
+  still?: readonly string[]
 }
 
 /** Retoque de una mano respecto del arma, en centímetros y grados del juego. */
@@ -50,14 +54,14 @@ export interface Rig {
   scale?: number
   /** Nodo del arma entera. */
   gun: string
-  /** El arma es una malla con piel: sus huesos están torcidos y el derecho es su reposo. */
-  skinned?: boolean
   /** El ojo, en los ejes del autor (centímetros, `+X` es la izquierda). */
   eye: Triple
   nudges?: readonly Nudge[]
 }
 
 export interface Weapon extends Rig {
+  /** Tiene su propio armado, con estos originales: de acá salen solo los nombres de las piezas y de los clips. */
+  apart?: readonly OriginFile[]
   /** Material del arma, si el modelo es el mismo que trae la animación. */
   material?: string
   /** Nombre en el juego → nodo del original. Lo que no esté va con el arma. */
@@ -73,18 +77,14 @@ export interface Weapon extends Rig {
   /** Alza, guion y boca: centímetros del juego respecto del arma, con la boca hacia `-Z`. */
   markers?: Readonly<Record<string, Triple>>
   textureSize?: number
+  /** El `hip` de su planilla en el juego, en metros desde el ojo: si está, los brazos salen de los hombros de quien mira (`limbs.ts`). */
+  hip?: Triple
+  /** Desgaste pintado encima de los mapas del autor. */
+  finish?: Painter
 }
 
-/** El esqueleto de M5: huesos hacia `+Y`, sin nombre los dedos, y un antebrazo en tres tramos que se tuercen. */
-const CRANSH: Skeleton = {
-  along: [0, 1, 0], anchor: 'knuckles', shoulder: [22, -30, 14],
-  names: Object.fromEntries((['L', 'R'] as const).flatMap((side) => [
-    [`${side}_arm`, `UpArm_${side}`], [`${side}_elbow`, `BoneTwist_02.${side}`], [`${side}_wrist`, `Hand_${side}`], [`${side}_palm`, `Hand_${side}`],
-    ...([['point', 5], ['middle', 9], ['ring', 13], ['pink', 17], ['thumb', 20]] as const).flatMap(([finger, first]) =>
-      [0, 1, 2].map((k) => [`${side}_${finger}${k + 1}`, `Bone_${side}.${String(first + k).padStart(3, '0')}`])),
-  ])),
-}
-const RELOAD = 'Rig|SRifle_Reload', RELOAD_FULL = 'Rig|SRifle_Reload_Full', SHOT = 'Rig|SRifle_Shot_nosight'
+/** Un clip de un arma con armado propio: los cuadros se eligen allá. */
+const APART = { from: 0, to: 0 } as const
 
 export const FIRST_PERSON = {
   assault_rifle: {
@@ -111,12 +111,15 @@ export const FIRST_PERSON = {
       idle_empty: { from: 94, to: 94, start: 'empty', end: 'empty' },
       fire: { from: 0, to: 11 },
       fire_last: { from: 83, to: 94, end: 'empty' },
-      reload: { from: 12, to: 82, events: { mag_out: 20, mag_in: 48, slide_home: 59 } },
+      // El autor la recarga siempre con la corredera atrás; con una bala adentro no se abre.
+      reload: { from: 12, to: 82, still: ['slide', 'stop', 'hammer', 'round'], events: { mag_out: 20, mag_in: 48 } },
       reload_empty: { from: 95, to: 175, start: 'empty', events: { mag_out: 104, mag_in: 125, slide_home: 152 } },
       stow: { from: 176, to: 187, end: 'away' },
-      draw: { from: 187, to: 233, start: 'away', events: { slide_back: 201, slide_home: 211 } },
+      // Sin tirar de la corredera: el servidor deja usarla a los 0,5 s, y no entraba.
+      draw: { from: 187, to: 197, start: 'away', then: [{ from: 221, to: 233 }] },
     },
-    markers: { sight_rear: [0, 8.0, 0.5], sight_front: [0, 8.0, -16.5], muzzle: [0, 6.3, -17.6] },
+    markers: { sight_rear: [0, 8.14, 0.77], sight_front: [0, 8.14, -16.1], muzzle: [0, 6.8, -17.5] },
+    hip: [0.075, -0.135, -0.36], finish: sidearm,
   },
   shotgun: {
     source: 'C3-sawnoff-animated.glb', clip: 'allanims', gun: 'sawnoff', material: 'sawnoff',
@@ -164,36 +167,15 @@ export const FIRST_PERSON = {
     },
   },
   bolt_rifle: {
-    source: 'M5-fps-animations-sniper-rifle.glb', clip: 'Rig|SRifle_Idle', gun: 'Body', skinned: true, skeleton: CRANSH, parts: {}, textureSize: 2048,
-    eye: [0, 24, -20], idle: 0,
-    nudges: [
-      // La caja del Lee-Enfield es más fina y más alta que la del fusil original.
-      { side: 'L', move: [0.5, 6.4, 0], curl: { point: -9, middle: -9, ring: -9, pink: -9 } },
-      { side: 'L', clip: RELOAD, frames: [4, 14, 68, 80], move: [-0.5, -4.8, 0], curl: { point: 9, middle: 9, ring: 9, pink: 9 } },
-      { side: 'L', clip: RELOAD_FULL, frames: [34, 44, 96, 108], move: [-0.5, -4.8, 0], curl: { point: 9, middle: 9, ring: 9, pink: 9 } },
-      { side: 'R', clip: SHOT, frames: [10, 16, 31, 37], move: [-1.2, 1, 0] },
-      { side: 'R', clip: RELOAD_FULL, frames: [10, 17, 26, 32], move: [-1.2, 1, 0] },
-      { side: 'R', clip: RELOAD_FULL, frames: [112, 118, 126, 134], move: [-1.2, 1, 0] },
-    ],
-    body: {
-      source: 'M3-lee-enfield.glb', turn: [0, 180, 0], scale: 0.0752, at: [0, 0.9, -41.8],
-      sort: ({ material }) => material === 'Bayonet' || material === 'Strap' || material === 'Ammo' ? null : material === 'Magazine' ? 'mag' : material === 'Mechanic' ? 'bolt' : 'gun',
-      bones: {
-        bolt: { copies: 'Bolt', pivot: [0, 8.6, -13.7] },
-        mag: { copies: 'Mag', pivot: [0, -2.8, -27] },
-      },
-      sheet: { Wood: [0, 0, 0.5], Metal: [0.5, 0, 0.5], Mechanic: [0, 0.5, 0.5], Magazine: [0.5, 0.5, 0.5] }, sheetSize: [2048, 2048],
-    },
+    // Lo arma `enfield.ts`: el fusil de uno, las manos y el cerrojo de otro, y la izquierda del fusil automático.
+    apart: ['M3-lee-enfield.glb', 'M5-fps-animations-sniper-rifle.glb', 'M6-fps-ak-animated.glb'],
+    source: 'M5-fps-animations-sniper-rifle.glb', clip: 'Rig|SRifle_Idle', gun: 'Body', eye: [0, 0, 0], idle: 0,
+    parts: { bolt: 'Bolt', mag: 'Mag', round: 'Mag' },
     cuts: {
-      idle: { from: 0, to: 90 },
-      fire: { from: 0, to: 50, clip: SHOT, events: { bolt_back: 20, bolt_home: 30 } },
-      reload: { from: 0, to: 95, clip: RELOAD, events: { mag_out: 20, mag_in: 66 } },
-      reload_empty: { from: 0, to: 143, clip: RELOAD_FULL, events: { bolt_back: 23, mag_out: 48, mag_in: 94, bolt_home: 124 } },
-      stow: { from: 194, to: 204, borrows: 'shotgun', end: 'away' },
-      draw: { from: 204, to: 219, borrows: 'shotgun', start: 'away' },
-      melee: { from: 250, to: 270, borrows: 'shotgun', events: { hit: 257 } },
+      idle: APART, fire: { ...APART, events: { bolt_back: 0, bolt_home: 0 } }, fire_last: APART,
+      reload: { ...APART, events: { mag_out: 0, mag_in: 0 } }, reload_empty: { ...APART, events: { bolt_back: 0, mag_out: 0, mag_in: 0, bolt_home: 0 } },
+      stow: { ...APART, end: 'away' }, draw: { ...APART, start: 'away' },
     },
-    markers: { sight_rear: [0, 12, -49], sight_front: [0, 12.2, -91], muzzle: [0, 9.6, -94.5] },
   },
   pipe_pistol: {
     source: 'M1-animated-pistol.glb', clip: 'allanimations', gun: 'pistol', parts: {}, textureSize: 2048,
@@ -265,6 +247,7 @@ export type ArmsName = keyof typeof FIRST_PERSON_ARMS
 /** De qué originales sale cada archivo, para los créditos. */
 export function originsOf(name: FirstPerson | ArmsName): OriginFile[] {
   if (name === 'arms' || name === 'arms_bare') return [FIRST_PERSON_ARMS[name]]
-  const { source, body, cuts }: Weapon = FIRST_PERSON[name]
+  const { apart, source, body, cuts }: Weapon = FIRST_PERSON[name]
+  if (apart) return [...apart]
   return [...new Set([...(body ? [body.source] : []), source, ...(Object.values(cuts).some(({ borrows }) => borrows) ? [FIRST_PERSON.shotgun.source] : [])])]
 }

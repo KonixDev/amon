@@ -36,15 +36,19 @@ priv fn ft_run(mut g: ArmRig, mut v: View, seconds: f64) {
 priv fn ft_node(g: ArmRig, name: str) -> amon.gfx.Vec3 { g.figure.world[g.model.node(name) ?? 0].position() }
 priv fn ft_reload_seconds(item: u8) -> f64 { if amon.game.ranged_of(item) is .Some(def) { def.reload_ms / 1000.0 } else { 0.0 } }
 
+/// El clip solo, en esa parte.
+priv fn ft_pose(mut g: ArmRig, clip: u64, part: f64) {
+    g.figure.actions[0].clip = g.clips[clip]
+    g.figure.actions[0].time = g.length(clip) * part
+    g.figure.update(g.model, 0.0)
+    g.figure.solve(g.model)
+}
 /// Cuánto cambia, entre dos momentos del clip, la distancia entre dos huesos.
 priv fn ft_slack(mut g: ArmRig, clip: u64, from: f64, to: f64, a: str, b: str) -> f64 {
     let least: f64 = 9.0
     let most: f64 = 0.0
     for k in 0..41 {
-        g.figure.actions[0].clip = g.clips[clip]
-        g.figure.actions[0].time = g.length(clip) * (from + (to - from) * k.to_f64() / 40.0)
-        g.figure.update(g.model, 0.0)
-        g.figure.solve(g.model)
+        ft_pose(mut g, clip, from + (to - from) * k.to_f64() / 40.0)
         let d = ft_node(g, a).distance(ft_node(g, b))
         least = least.min(d)
         most = most.max(d)
@@ -75,20 +79,220 @@ test "guardar la otra y sacar ésta entra en lo que el servidor tarda en dejarla
     }
 }
 
+/// En qué parte pasa algo; 2 = no pasa.
+priv fn ft_when(cues: [(f64, u8); 5], wanted: u8) -> f64 {
+    for (when, cue) in cues { if cue == wanted { return when } }
+    2.0
+}
+
 test "las manos no se despegan: la derecha de la empuñadura, y la izquierda del guardamanos o del cargador que lleva" {
     provide { std.sys.Host } {
         let rigs = ft_rigs()?
         for g in mut rigs {
             for clip in [FP_IDLE, FP_FIRE] {
-                assert ft_slack(mut g, clip, 0.0, 1.0, "R_wrist", "gun") < 0.015
+                if clip != FP_FIRE || !g.spec.bolted { assert ft_slack(mut g, clip, 0.0, 1.0, "R_wrist", "gun") < 0.015 }
                 assert ft_slack(mut g, clip, 0.0, 1.0, "L_wrist", "gun") < 0.015
             }
             for (clip, cues) in [(FP_RELOAD, g.spec.cues), (FP_EMPTY, g.spec.cues_empty)] {
-                assert ft_slack(mut g, clip, 0.0, 1.0, "R_wrist", "gun") < 0.02
-                if g.model.node("mag").is_none() || cues[0].1 != Cue.MAG_OUT { continue }
-                // Desde que sale hasta que entra, el cargador va en la mano.
-                assert ft_slack(mut g, clip, cues[0].0 + 0.02, cues[1].0 - 0.02, "L_wrist", "mag") < 0.03
+                if clip != FP_EMPTY || !g.spec.bolted { assert ft_slack(mut g, clip, 0.0, 1.0, "R_wrist", "gun") < 0.02 }
+                if g.model.node("mag").is_none() { continue }
+                let out = ft_when(cues, Cue.MAG_OUT)
+                let in_ = ft_when(cues, Cue.MAG_IN)
+                if out > 1.0 || in_ > 1.0 { continue }
+                // Desde que sale hasta que entra, el cargador va en la mano; si el vacío cayó solo, desde que trae el otro.
+                assert ft_slack(mut g, clip, if clip == FP_EMPTY && g.item == amon.protocol.ItemId.PISTOL_9MM { g.spec.fetched } else { out + 0.02 }, in_ - 0.02, "L_wrist", "mag") < 0.03
             }
+        }
+    }
+}
+
+test "los brazos de las militares salen de los hombros de quien mira: ninguna manga se cruza delante del ojo" {
+    provide { std.sys.Host } {
+        let rigs = ft_rigs()?
+        for g in mut rigs {
+            if g.item != amon.protocol.ItemId.PISTOL_9MM && g.item != amon.protocol.ItemId.BOLT_RIFLE { continue }
+            // El modelo se armó para esta cadera: si cambia la planilla, hay que rehacerlo.
+            assert g.still.position().distance(amon.gfx.vec3(g.spec.hip.x, g.spec.hip.y, g.spec.hip.z)) < 0.003
+            for clip in 0u64..8 {
+                for k in 0..31 {
+                    ft_pose(mut g, clip, k.to_f64() / 30.0)
+                    for name in ["L_arm", "L_elbow", "R_arm", "R_elbow"] { assert ft_node(g, name).y < -0.18 }
+                }
+            }
+        }
+    }
+}
+
+/// Cuánto se corrió el cerrojo desde su lugar, y a cuánto está de su perilla el dedo más cercano.
+priv fn ft_bolt(g: ArmRig, home: f64) -> (f64, f64) {
+    let gun = g.figure.world[g.gun].inverse()
+    let knob = ft_node(g, "knob")
+    let near: f64 = 9.0
+    for name in ["R_thumb2", "R_thumb3", "R_point2", "R_point3", "R_middle2", "R_middle3", "R_ring2"] { near = near.min(ft_node(g, name).distance(knob)) }
+    (gun.point(ft_node(g, "bolt")).z - home, near)
+}
+
+test "el cerrojo se abre después de cada tiro, llevado por la mano, tira la vaina y se cierra antes de que el servidor deje tirar" {
+    provide { std.sys.Host } {
+        let rigs = ft_rigs()?
+        for g in mut rigs {
+            if !g.spec.bolted { continue }
+            let .Some(def) = amon.game.ranged_of(g.item) else { assert false }
+            assert g.length(FP_FIRE) * 1000.0 <= def.interval_ms
+            let v = ft_view(g)
+            let dice = Dice {}
+            ft_run(mut g, mut v, 2.0)
+            let home = g.figure.world[g.gun].inverse().point(ft_node(g, "bolt")).z
+            v.cues.clear()
+            v.shoot(mut dice)
+            assert v.spent == 0
+            let most: f64 = 0.0
+            while v.since < g.length(FP_FIRE) {
+                ft_run(mut g, mut v, FT_STEP)
+                let (open, far) = ft_bolt(g, home)
+                most = most.max(open)
+                // Mientras se mueve, la mano está en la perilla.
+                if open > 0.004 && open < 0.085 { assert far < 0.045 }
+                // Suena cuando pasa.
+                if v.cues.len() == 1 && v.spent == 1 { assert most > 0.05 }
+                if v.cues.len() == 2 { assert open < 0.02 }
+            }
+            assert most > 0.07 && v.spent == 1 && v.cues == [Cue.BOLT_BACK, Cue.BOLT_HOME]
+            // Con la última no hay nada que cargar: se abre recién al recargar.
+            v.set_loaded(1)
+            ft_run(mut g, mut v, 0.5)
+            v.spent = 0
+            v.shoot(mut dice)
+            for _ in 0..200 {
+                ft_run(mut g, mut v, FT_STEP)
+                assert ft_bolt(g, home).0 < 0.002
+            }
+            assert v.spent == 0
+            // Aunque el servidor corrija la cuenta, ese tiro ya fue.
+            v.set_loaded(1)
+            v.since = 0.5
+            ft_run(mut g, mut v, 0.6)
+            assert v.spent == 0 && ft_bolt(g, home).0 < 0.002
+            v.set_loaded(0)
+            v.reload(ft_reload_seconds(g.item))
+            most = 0.0
+            for _ in 0..(ft_reload_seconds(g.item) / FT_STEP).to_u32() + 6 {
+                ft_run(mut g, mut v, FT_STEP)
+                let (open, far) = ft_bolt(g, home)
+                most = most.max(open)
+                if open > 0.004 && open < 0.085 { assert far < 0.045 }
+            }
+            assert most > 0.07 && v.spent == 1
+        }
+    }
+}
+
+test "con el cerrojo a medias: recargar sigue desde ahí, y cambiar de arma no lo hace sonar" {
+    provide { std.sys.Host } {
+        let rigs = ft_rigs()?
+        for g in mut rigs {
+            if !g.spec.bolted { continue }
+            let home: f64 = 0.0
+            for at in [0.3f64, 0.65, 0.85, 1.1] {
+                let v = ft_view(g)
+                let dice = Dice {}
+                ft_run(mut g, mut v, 2.0)
+                home = g.figure.world[g.gun].inverse().point(ft_node(g, "bolt")).z
+                v.shoot(mut dice)
+                ft_run(mut g, mut v, at)
+                let was = ft_bolt(g, home).0
+                let open = at > g.spec.cues_fire[0].0 && at < g.spec.cues_fire[1].0
+                // El servidor cuenta la recarga desde que se puede volver a tirar.
+                let wait = ft_reload_seconds(g.item) + (if amon.game.ranged_of(g.item) is .Some(def) { def.interval_ms / 1000.0 - at } else { 0.0 })
+                v.reload(wait)
+                // Antes de abrirlo hay una vaina que sacar; abierto, hay que cerrarlo; cerrado, solo el cargador.
+                assert v.dry == (at < g.spec.cues_fire[1].0)
+                ft_run(mut g, mut v, 0.12)
+                if open { assert was > 0.015 && ft_bolt(g, home).0 > 0.07 }
+                ft_run(mut g, mut v, wait)
+                // Una sola vaina por tiro, pase lo que pase.
+                assert v.spent == 1 && ft_bolt(g, home).0 < 0.002
+            }
+            let v = ft_view(g)
+            let dice = Dice {}
+            ft_run(mut g, mut v, 2.0)
+            v.shoot(mut dice)
+            ft_run(mut g, mut v, g.spec.cues_fire[0].0 - 0.1)
+            v.cues.clear()
+            v.wanted_slot = 1
+            for _ in 0..40 {
+                v.swap_to(amon.protocol.ItemId.ROCK, true)
+                ft_run(mut g, mut v, FT_STEP)
+            }
+            assert v.item == amon.protocol.ItemId.ROCK && v.cues.len() == 0 && v.spent == 0
+            // Se arrepintió: vuelve al cerrojo, y la vaina salta una vez.
+            v = ft_view(g)
+            ft_run(mut g, mut v, 2.0)
+            v.shoot(mut dice)
+            ft_run(mut g, mut v, g.spec.cues_fire[0].0 - 0.05)
+            v.wanted_slot = 1
+            for _ in 0..12 {
+                v.swap_to(amon.protocol.ItemId.ROCK, true)
+                ft_run(mut g, mut v, FT_STEP)
+            }
+            v.wanted_slot = v.slot
+            v.swap_to(g.item, true)
+            ft_run(mut g, mut v, 2.0)
+            assert v.item == g.item && v.spent == 1 && v.cues == [Cue.BOLT_BACK, Cue.BOLT_HOME] && g.now == FP_IDLE
+        }
+    }
+}
+
+test "un tiro la encuentra ya en la mano, aunque todavía estuviera saliendo" {
+    provide { std.sys.Host } {
+        let rigs = ft_rigs()?
+        for g in mut rigs {
+            let v = ft_view(g)
+            let dice = Dice {}
+            ft_run(mut g, mut v, g.spec.up * 0.6)
+            assert g.now == FP_DRAW
+            v.shoot(mut dice)
+            ft_run(mut g, mut v, 2.0)
+            assert g.now == FP_IDLE
+        }
+    }
+}
+
+test "vacía se la ve vacía: ni una bala, y la corredera atrás también al guardarla y al sacarla" {
+    provide { std.sys.Host } {
+        let rigs = ft_rigs()?
+        for g in mut rigs {
+            if g.rounds.len() == 0 { continue }
+            let v = ft_view(g)
+            ft_run(mut g, mut v, 1.5)
+            for (node, _) in g.rounds { assert g.figure.local[node].scale.x == 1.0 }
+            v.set_loaded(0)
+            ft_run(mut g, mut v, 0.5)
+            let slide = g.model.node("slide")
+            let back = if slide is .Some(at) { g.figure.local[at].position } else { amon.gfx.Vec3 {} }
+            for (node, _) in g.rounds { assert g.figure.local[node].scale.x == 0.0 }
+            v.wanted_slot = 1
+            for _ in 0..10 {
+                v.swap_to(amon.protocol.ItemId.ROCK, true)
+                ft_run(mut g, mut v, FT_STEP)
+                if slide is .Some(at) { assert g.now == FP_STOW && g.figure.local[at].position.distance(back) < 0.001 }
+            }
+            v.wanted_slot = v.slot
+            v.swap_to(g.item, true)
+            for _ in 0..60 {
+                ft_run(mut g, mut v, FT_STEP)
+                for (node, _) in g.rounds { assert g.figure.local[node].scale.x == 0.0 }
+                if slide is .Some(at) { assert g.figure.local[at].position.distance(back) < 0.001 }
+            }
+            // Con el cargador nuevo, sí.
+            v.reload(ft_reload_seconds(g.item))
+            ft_run(mut g, mut v, ft_reload_seconds(g.item) + 0.1)
+            for (node, _) in g.rounds { assert g.figure.local[node].scale.x == 1.0 }
+            // Un tiro que llega antes que la cuenta no es el último.
+            v.loaded = 0
+            v.shoot(mut Dice {})
+            ft_run(mut g, mut v, FT_STEP)
+            assert g.now == FP_FIRE && !v.emptied
         }
     }
 }
@@ -180,6 +384,13 @@ priv fn ft_leap(mut g: ArmRig, mut v: View, mut last: Vec<amon.gfx.Vec3>) -> f64
     most
 }
 
+/// Lo más que se corre por cuadro un dedo de la izquierda al hacer un gesto. La mano da media vuelta para apoyar la palma, y la punta del
+/// dedo está a 17 cm de la muñeca: 9 m/s.
+const FT_REACH: f64 = 0.075
+
+/// 0 si está bien; si no, un número que dice dónde: arma, tramo (tirando, cargando o después), en qué parte se cortó y con qué.
+priv fn ft_where(good: bool, item: u8, part: u32, cut: f64, end: u64) -> f64 { if good { 0.0 } else { item.to_f64() * 10000000.0 + part.to_f64() * 10000.0 + cut * 1000.0 + end.to_f64() } }
+
 test "sin saltos: sacar, tirar, recargar, cortarla en cualquier momento, tocar algo y guardar" {
     provide { std.sys.Host } {
         let rigs = ft_rigs()?
@@ -196,12 +407,12 @@ test "sin saltos: sacar, tirar, recargar, cortarla en cualquier momento, tocar a
                     // Una ráfaga, y la recarga sin esperar a que termine el último tiro.
                     for _ in 0..3 {
                         v.shoot(mut dice)
-                        for _ in 0..16 { assert ft_leap(mut g, mut v, mut last) < most }
+                        for _ in 0..16 { assert ft_where(ft_leap(mut g, mut v, mut last) < most, g.item, 1, cut, end) == 0.0 }
                     }
                     v.reload(seconds)
                     let clock: f64 = 0.0
                     while clock < seconds * cut {
-                        assert ft_leap(mut g, mut v, mut last) < most
+                        assert ft_where(ft_leap(mut g, mut v, mut last) < most, g.item, 2, cut, end) == 0.0
                         clock += FT_STEP
                     }
                     match end {
@@ -223,9 +434,9 @@ test "sin saltos: sacar, tirar, recargar, cortarla en cualquier momento, tocar a
                         let leap = ft_leap(mut g, mut v, mut last)
                         // Ya salió la otra: ésta no se dibuja más.
                         if v.item != g.item { break }
-                        assert leap < most
+                        assert ft_where(leap < most, g.item, 3, cut, end) == 0.0
                     }
-                    if end == 1 { assert v.item == amon.protocol.ItemId.ROCK } else { assert !v.working() && g.now == FP_IDLE }
+                    if end == 1 { assert v.item == amon.protocol.ItemId.ROCK } else { assert !v.working() && (g.now == FP_IDLE || g.now == FP_BARE || (g.spec.bolted && g.now == FP_FIRE)) }
                 }
             }
             for which in [Gesture.Touch, .Push, .Lift, .Place] {
@@ -236,7 +447,7 @@ test "sin saltos: sacar, tirar, recargar, cortarla en cualquier momento, tocar a
                 v.gesture(which)
                 let far: f64 = 0.0
                 for _ in 0..100 {
-                    assert ft_leap(mut g, mut v, mut last) < most
+                    assert ft_leap(mut g, mut v, mut last) < FT_REACH
                     far = far.max(g.figure.world[g.left[2]].position().distance(home))
                     // El brazo llega: la muñeca se corrió desde el arma lo mismo que la palma del gesto.
                     if v.hand() is .Some(free) {
@@ -279,10 +490,12 @@ test "un gesto cortado por una recarga, un tiro o un cambio de arma no tira la m
                     }
                 }
                 for _ in 0..12 {
-                    assert ft_leap(mut g, mut v, mut last) < 0.06
-                    // Vuelve: nunca más lejos del arma que cuando estaba tocando.
+                    assert ft_leap(mut g, mut v, mut last) < FT_REACH
+                    // Vuelve: nunca más lejos del arma que cuando estaba tocando, salvo que sea el arma la que se va, para abajo; y nunca
+                    // más adelante.
                     let now = g.place.mul(g.figure.world[g.left[2]]).position()
-                    assert now.distance(g.place.mul(g.figure.world[g.gun]).position()) < before.distance(home) + 0.03
+                    let off = now.distance(g.place.mul(g.figure.world[g.gun]).position())
+                    assert off < before.distance(home) + 0.03 || now.z > before.z - 0.005
                 }
             }
         }
@@ -302,7 +515,10 @@ test "la mano libre puede dar la vuelta entera sin que el antebrazo salte al pas
             let last = amon.gfx.Quat {}
             let most: f64 = 0.0
             for k in 0..181 {
+                // Sin gesto, un cuadro olvida cuánto venía girando.
+                let kept = g.wrung
                 g.step(v, 0.0)
+                g.wrung = kept
                 let turn = amon.gfx.Quat.from_axis_angle(along, k.to_f64() * std.f64.PI / 90.0).mul(hand)
                 g.bend(wrist.position(), turn)
                 let off = turn.invert().mul(g.figure.world[g.left[2]].decompose().rotation)
@@ -314,6 +530,33 @@ test "la mano libre puede dar la vuelta entera sin que el antebrazo salte al pas
             }
             // La mano va de a 2°: el antebrazo la sigue, a lo sumo a 2,6°.
             assert most > 0.03 && most < 0.055
+        }
+    }
+}
+
+test "girando la vista mientras fuerza algo, el antebrazo no pega la vuelta" {
+    provide { std.sys.Host } {
+        let rigs = ft_rigs()?
+        for g in mut rigs {
+            for which in [Gesture.Force, .Touch, .Push] {
+                for way in [-1.0f64, 1.0] {
+                    let v = ft_view(g)
+                    ft_run(mut g, mut v, 1.5)
+                    v.gesture(which)
+                    let last = g.place.decompose().rotation.mul(g.figure.world[g.left[1]].decompose().rotation)
+                    for k in 0..220 {
+                        // La vista va y viene, siempre al tope del balanceo.
+                        let swing = if (k / 40) % 2 == 0 { way } else { -way }
+                        v.set_motion(0.0, true, false, swing * 0.02, -swing * 0.02)
+                        ft_run(mut g, mut v, FT_STEP)
+                        let now = g.place.decompose().rotation.mul(g.figure.world[g.left[1]].decompose().rotation)
+                        let moved = last.invert().mul(now)
+                        // 20° en 1/120 s ya es un latigazo; dar la vuelta eran 54.
+                        assert ft_where(2.0 * amon.gfx.vec3(moved.x, moved.y, moved.z).length() < 0.35, g.item, k.to_u32(), way, 0) == 0.0
+                        last = now
+                    }
+                }
+            }
         }
     }
 }

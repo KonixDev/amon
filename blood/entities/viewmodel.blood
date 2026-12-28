@@ -274,6 +274,11 @@ pub struct View {
     haul: Kick = Kick {}
     was_speed: f64 = 0.0
     was_grounded: bool = true
+    /// Con el último tiro se quedó sin balas: la corredera queda atrás y el cerrojo no se abre. Lo decide el tiro, no lo que después
+    /// corrija el servidor.
+    pub emptied: bool = false
+    /// La recarga empezó con el cerrojo ya abierto: la vacía se ve desde esta parte.
+    pub opened: f64 = 0.0
     /// Las armas que ya tienen su modelo con esqueleto (`first_person.blood`).
     arms: Vec<KnownArm> = []
     /// Agarrado de un borde: lo que lleva en la mano baja mientras dura.
@@ -313,11 +318,13 @@ fn View.carry(v: View, item: u8) -> Carry {
 /// Con las manos todavía sacándola, o ya guardándola, no hay mira que poner en el ojo. Las del camino viejo, siempre.
 pub fn View.can_aim(v: View) -> bool { v.arm_of(v.item).is_none() || (v.draw > 0.6 && v.next.is_none()) }
 /// Por qué parte del clip va la recarga.
-pub fn View.reload_part(v: View) -> f64 {
-    let done = 1.0 - v.reload_left / v.reload_total
+pub fn View.reload_part(v: View) -> f64 { v.part_at(1.0 - v.reload_left / v.reload_total) }
+fn View.part_at(v: View, done: f64) -> f64 {
     let .Some(a) = v.arm_of(v.item) else { return done }
-    paced(if v.dry { a.pace_empty } else { a.pace }, done)
+    if v.dry { v.opened + (1.0 - v.opened) * paced(a.pace_empty, done) } else { paced(a.pace, done) }
 }
+/// Entre que la mano abrió el cerrojo y lo cerró.
+fn View.bolt_open(v: View, a: ArmSpec) -> bool { a.bolted && !v.emptied && v.since > a.cues_fire[0].0 && v.since < a.cues_fire[1].0 }
 
 /// Un número que no es de ningún objeto: hace que `set_held` lo saque de nuevo, aunque sea igual al de antes.
 const ANOTHER: u8 = 254
@@ -359,6 +366,8 @@ pub fn View.swap_to(mut v: View, item: u8, visible: bool) {
         if v.next.is_some() && same {
             v.draw = 1.0 - v.stow * 0.6
             v.stow = 0.0
+            // Con la vaina todavía adentro, la mano vuelve al cerrojo.
+            if v.arm_of(v.item) is .Some(a) && a.bolted && v.inside > 0 && !v.emptied { v.since = v.since.min(a.cues_fire[0].0 - 0.2) }
         }
         v.next = .None
         if !same || !visible {
@@ -425,11 +434,17 @@ pub fn View.shoot(mut v: View, mut dice: Dice) {
     v.settle()
     v.cut_gesture()
     v.kick = 1.0
-    v.raised = 0.7
+    // Con el cerrojo a medio abrir no se corre con el arma cruzada.
+    v.raised = if v.arm_of(v.item) is .Some(a) && a.bolted { CYCLE_SEC + 0.15 } else { 0.7 }
     v.since = 0.0
-    v.loaded = v.loaded.saturating_sub(1)
+    // Un tiro justo al terminar de cargar llega antes que la cuenta: si se pudo tirar, cargada estaba.
+    let had = if v.loaded > 0 { v.loaded } else if amon.game.ranged_of(v.item) is .Some(def) { def.magazine } else { 1 }
+    v.loaded = had - 1
+    v.emptied = v.loaded == 0
+    // Si ya se puede tirar, ya está en la mano.
+    if v.arm_of(v.item).is_some() { v.draw = 1.0 }
     v.filled = 0.0
-    if !casing_of(v.item) { v.inside += 1 }
+    if v.item == amon.protocol.ItemId.BOLT_RIFLE { v.inside = 1 } else if !casing_of(v.item) { v.inside += 1 }
     let feel = feel_of(v.item)
     // Con la mira en el ojo el hombro aguanta: patea para atrás y casi no levanta.
     let firm = 1.0 - v.aim * 0.68
@@ -450,6 +465,13 @@ pub fn View.reload(mut v: View, seconds: f64) {
     v.reload_left = v.reload_total
     // Con la vaina todavía adentro, al de cerrojo hay que abrirlo igual.
     v.dry = v.loaded == 0 || (v.item == amon.protocol.ItemId.BOLT_RIFLE && v.inside > 0)
+    v.opened = 0.0
+    if v.arm_of(v.item) is .Some(a) {
+        if v.bolt_open(a) {
+            v.dry = true
+            v.opened = a.cues_empty[0].0
+        }
+    }
     v.filled = 0.0
     v.cycle_left = 0.0
     v.main_aimed = false
@@ -559,6 +581,7 @@ pub fn View.step(mut v: View, dt: f64, mut dice: Dice) {
     v.swing.step(dt)
     let striking = v.swing.busy() || v.tried.is_some() || v.using.busy()
     v.kick = ease(v.kick, 0.0, dt, 0.07)
+    let old_since = v.since
     v.since += dt
     let arm = v.arm_of(v.item)
     v.sight = aim_toward(v.sight, v.aiming && !striking && !v.working() && v.can_aim(), v.item, dt)
@@ -615,7 +638,7 @@ pub fn View.step(mut v: View, dt: f64, mut dice: Dice) {
     }
     let was_cycling = v.cycle_left > 0.0
     v.cycle_left = (v.cycle_left - dt).max(0.0)
-    let moved_gun = v.play(was_working, old_done, was_cycling, old_cycle)
+    let moved_gun = v.play(was_working, old_done, was_cycling, old_cycle, old_since)
     let aim = v.aim
     let loose = 1.0 - aim * 0.85
     let still = if v.calm { 0.2 } else { 1.0 }
@@ -680,16 +703,18 @@ pub fn View.pull(v: View) -> Option<f64> {
 
 /// Las piezas y las manos en este momento: la planilla de la recarga, la del cerrojo o la corredera de un tiro. Devuelve cuánto se
 /// corre el arma entera, y anota lo que tiene que sonar entre el cuadro anterior y éste.
-priv fn View.play(mut v: View, was_working: bool, old_done: f64, was_cycling: bool, old_cycle: f64) -> Offset {
+priv fn View.play(mut v: View, was_working: bool, old_done: f64, was_cycling: bool, old_cycle: f64, old_since: f64) -> Offset {
     v.support_reach = 0.0
     v.main_reach = 0.0
     v.slack = 0.0
     if !is_jointed(v.item) { return Offset {} }
     if v.arm_of(v.item) is .Some(a) {
         // Las piezas y las manos las mueve el clip: acá solo suena.
-        if !was_working { return Offset {} }
-        let rows = if v.dry { a.pace_empty } else { a.pace }
-        let before = paced(rows, old_done)
+        if !was_working {
+            if !v.emptied && v.next.is_none() { for (when, cue) in a.cues_fire { if cue != Cue.NONE && when > old_since && when <= v.since { v.sound(cue) } } }
+            return Offset {}
+        }
+        let before = v.part_at(old_done)
         let now = v.reload_part()
         for (when, cue) in if v.dry { a.cues_empty } else { a.cues } { if cue != Cue.NONE && when > before && when <= now { v.sound(cue) } }
         return Offset {}

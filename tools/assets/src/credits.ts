@@ -195,7 +195,8 @@ const REHUNG = 'pasada a metros y al esqueleto único del juego, piezas unidas e
 const ANIMATED_CHANGES: Readonly<Partial<Record<FirstPerson | ArmsName, string>>> = {
   arms: 'Solo los brazos, sin la carabina; pasados a metros y al esqueleto único del juego',
   arms_bare: 'Llevados al esqueleto y las proporciones de los otros brazos, para usar sus mismas animaciones',
-  bolt_rifle: 'Modelo del Lee-Enfield sin bayoneta, correa ni munición, partido en cerrojo, cargador y arma y con sus materiales en una lámina; manos, recarga y cerrojo de «FPS animations sniper rifle» (fusil original de Oleg Anufriev y brazos de DJMaesen, que no se usan), adaptados a este modelo; guardar, sacar y golpe, de «sawnoff animated»',
+  pistol: `Arma ${REHUNG}; brazos llevados a los hombros de quien mira y desgaste pintado encima`,
+  bolt_rifle: 'Modelo del Lee-Enfield sin bayoneta ni correa, partido en cerrojo, cargador, bala y arma, con sus materiales en una lámina y desgaste pintado encima; recarga y cerrojo de «FPS animations sniper rifle» (fusil original de Oleg Anufriev y brazos de DJMaesen, que no se usan), corregidos para la perilla y el cargador de este modelo; mano izquierda de «fps AK animated»',
   pipe_pistol: 'Modelo partido en cerrojo, gatillo y arma, con sus materiales en una lámina; manos y movimientos de «animated pistol», con la recarga armada de dos tramos',
   smg: 'Modelo agrandado y partido en cargador, cerrojo, gatillo y arma; manos y movimientos de «fps AK animated», corridos para que agarren este modelo; sacar, de «sawnoff animated»',
 }

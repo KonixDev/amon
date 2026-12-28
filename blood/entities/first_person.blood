@@ -11,20 +11,27 @@ namespace amon.entities
 pub const ARMS_PATH: str = "models/firstperson/arms.glb"
 
 /// Los clips, por nombre. Todos salen de la pose de `idle` y vuelven a ella, menos sacar, que solo llega, y guardar, que solo sale.
-const FP_CLIPS: [str; 6] = ["idle", "draw", "stow", "fire", "reload", "reload_empty"]
+/// Los dos últimos son para las que se nota que se quedaron sin balas (la corredera atrás, el cerrojo que no se abre); si no están, van
+/// el tiro y el reposo de siempre.
+const FP_CLIPS: [str; 8] = ["idle", "draw", "stow", "fire", "reload", "reload_empty", "fire_last", "idle_empty"]
+const FP_NEEDED: u64 = 6
 pub const FP_IDLE: u64 = 0
 pub const FP_DRAW: u64 = 1
 pub const FP_STOW: u64 = 2
 pub const FP_FIRE: u64 = 3
 pub const FP_RELOAD: u64 = 4
 pub const FP_EMPTY: u64 = 5
+pub const FP_LAST: u64 = 6
+pub const FP_BARE: u64 = 7
 /// Segundos que tarda en fundirse lo que había con cada clip. El tiro va aparte: tiene que sentirse en el mismo cuadro.
-const FP_BLEND: [f64; 6] = [0.16, 0.10, 0.16, 0.025, 0.12, 0.12]
+const FP_BLEND: [f64; 8] = [0.16, 0.10, 0.16, 0.025, 0.12, 0.12, 0.025, 0.12]
 /// Lo que se corta con las manos lejos del arma tarda esto en volver, tire o no.
 const FP_FAR: f64 = 0.18
 
-/// Qué parte del giro de la mano libre se lleva el antebrazo. Crece hasta todo en la media vuelta: ahí +180° y −180° son lo mismo.
+/// Qué parte del giro de la mano libre se lleva el antebrazo. Crece hasta todo en la media vuelta, y de ahí en más es todo.
 const FOREARM: f64 = 0.85
+/// Lo más rápido que gira, en radianes por segundo: con la mano muy doblada, una nada la da vuelta entera.
+const WRING: f64 = 30.0
 
 /// Lo propio de un arma. Las partes van de 0 a 1.
 @derive(Copy)
@@ -46,6 +53,12 @@ pub struct ArmSpec {
     pub cues: [(f64, u8); 5] = [NO_CUE; 5]
     pub cues_empty: [(f64, u8); 5] = [NO_CUE; 5]
     pub cues_draw: [(f64, u8); 5] = [NO_CUE; 5]
+    /// Lo que suena después de cada tiro, en segundos: con la última bala, nada. Si es `bolted`, primero se abre y después se cierra.
+    pub cues_fire: [(f64, u8); 5] = [NO_CUE; 5]
+    /// La derecha suelta la empuñadura para abrir el cerrojo, después de cada tiro y al recargar vacía.
+    pub bolted: bool = false
+    /// Desde qué parte de la recarga vacía la mano trae el cargador nuevo: hasta ahí no se ven balas. 0 = el modelo no las tiene.
+    pub fetched: f64 = 0.0
     /// Corriendo, cuánto se aparta además de lo de siempre.
     pub run: Offset = Offset {}
     /// Por dónde saltan las vainas, desde la empuñadura.
@@ -91,7 +104,7 @@ pub struct ArmRig {
     pub model: amon.gfx.Model
     pub figure: amon.gfx.Figure
     /// Lugar en `Model.clips`, en el orden de `FP_CLIPS`.
-    pub clips: [u64; 6] = [0; 6]
+    pub clips: [u64; 8] = [0; 8]
     /// El hueso del arma, y de él a la empuñadura: frente en −Z y miras derechas para arriba.
     gun: u64 = 0
     frame: amon.gfx.Mat4 = STAY
@@ -104,6 +117,14 @@ pub struct ArmRig {
     /// Hombro, codo y muñeca izquierdos, y los dedos con su pose abierta.
     pub left: [u64; 3] = [0; 3]
     fingers: Vec<(u64, amon.gfx.Quat)> = []
+    /// Las piezas que quedan distintas con el arma vacía, y cómo: los clips de sacarla y guardarla la traen siempre cargada.
+    bare: Vec<(u64, amon.gfx.Transform)> = []
+    /// Las balas, y si van en el cargador o en la recámara.
+    rounds: Vec<(u64, bool)> = []
+    /// Cuánto llevaba girada la mano libre en el cuadro anterior, para seguir de largo en la media vuelta y no volver por el otro lado.
+    wrung: f64 = 0.0
+    /// Lo que duró el último cuadro.
+    beat: f64 = 0.0
     /// Qué clip va, y por qué segundo.
     pub now: u64 = 0
     pub time: f64 = 0.0
@@ -125,11 +146,13 @@ pub struct ArmRig {
 /// `None` si al archivo le falta algo: el arma sigue con el camino viejo.
 pub fn ArmRig.make(item: u8, spec: ArmSpec, move model: amon.gfx.Model) -> Option<ArmRig> {
     if model.skins.len() == 0 { return .None }
-    let clips: [u64; 6] = [0; 6]
-    for k in 0..6 {
+    let clips: [u64; 8] = [0; 8]
+    for k in 0..FP_NEEDED {
         let .Some(at) = model.clip(FP_CLIPS[k]) else { return .None }
         clips[k] = at
     }
+    clips[FP_LAST] = model.clip(FP_CLIPS[FP_LAST]) ?? clips[FP_FIRE]
+    clips[FP_BARE] = model.clip(FP_CLIPS[FP_BARE]) ?? clips[FP_IDLE]
     let .Some(gun) = model.node("gun") else { return .None }
     let .Some(rear) = model.node("sight_rear") else { return .None }
     let .Some(front) = model.node("sight_front") else { return .None }
@@ -144,6 +167,20 @@ pub fn ArmRig.make(item: u8, spec: ArmSpec, move model: amon.gfx.Model) -> Optio
     figure.update(model, 0.0)
     let fingers: Vec<(u64, amon.gfx.Quat)> = []
     for i in 0..model.nodes.len() { if i != left[2] && model.under(i, left[2]) { fingers.push((i, figure.local[i].rotation)) } }
+    let bare: Vec<(u64, amon.gfx.Transform)> = []
+    if clips[FP_BARE] != clips[FP_IDLE] {
+        figure.actions[0].clip = clips[FP_BARE]
+        figure.actions[0].time = 0.0
+        figure.update(model, 0.0)
+        for i in 0..model.nodes.len() { if i != gun && model.under(i, gun) { bare.push((i, figure.local[i])) } }
+    }
+    let rounds: Vec<(u64, bool)> = []
+    if spec.fetched > 0.0 {
+        for name in ["round", "round_top", "round_next"] {
+            let .Some(at) = model.node(name) else { continue }
+            rounds.push((at, if model.node("mag") is .Some(mag) { model.under(at, mag) } else { false }))
+        }
+    }
     figure.actions[0].clip = clips[FP_IDLE]
     figure.actions[0].time = 0.0
     figure.update(model, 0.0)
@@ -166,7 +203,7 @@ pub fn ArmRig.make(item: u8, spec: ArmSpec, move model: amon.gfx.Model) -> Optio
     let sights = Sights { rear: back.point(a), front: back.point(b) }
     let tip = back.point(mouth)
     let hold = held_by(spec, sights, tip)
-    .Some(ArmRig { item, spec, model, figure, clips, gun, frame: root.inverse().mul(still), still, hold, sights, tip, left, fingers })
+    .Some(ArmRig { item, spec, model, figure, clips, gun, frame: root.inverse().mul(still), still, hold, sights, tip, left, fingers, bare, rounds })
 }
 /// En la cadera, donde dice la planilla; apuntando, con el alza a `eye` del ojo.
 priv fn held_by(spec: ArmSpec, sights: Sights, tip: amon.gfx.Vec3) -> Hold {
@@ -194,18 +231,21 @@ fn ArmRig.wanted(g: ArmRig, v: View) -> (u64, f64) {
         let clip = if v.dry { FP_EMPTY } else { FP_RELOAD }
         return (clip, v.reload_part() * g.length(clip))
     }
-    if v.since < g.length(FP_FIRE) { return (FP_FIRE, v.since) }
+    let shot = if v.emptied { FP_LAST } else { FP_FIRE }
+    if v.since < g.length(shot) { return (shot, v.since) }
     if v.draw < 1.0 { return (FP_DRAW, v.draw * g.length(FP_DRAW)) }
-    let round = g.length(FP_IDLE)
-    (FP_IDLE, if round > 0.0 { g.clock % round } else { 0.0 })
+    let still = if v.loaded == 0 && g.clips[FP_BARE] != g.clips[FP_IDLE] { FP_BARE } else { FP_IDLE }
+    let round = g.length(still)
+    (still, if round > 0.0 { g.clock % round } else { 0.0 })
 }
 
 /// Un cuadro, con `View` ya avanzada.
 pub fn ArmRig.step(mut g: ArmRig, v: View, dt: f64) {
     g.clock += dt
+    g.beat = dt
     let (clip, time) = g.wanted(v)
     // El mismo clip que vuelve a empezar también se funde: otro tiro, otra recarga.
-    let again = clip == g.now && clip != FP_IDLE && time < g.time - 1e-6
+    let again = clip == g.now && clip != FP_IDLE && clip != FP_BARE && time < g.time - 1e-6
     // Recién sale: lo que haya quedado de la vez anterior no viene al caso.
     if clip == FP_DRAW && (g.now != FP_DRAW || again) && v.draw < 0.35 { g.forget() }
     if (clip != g.now || again) && g.posed.len() > 0 {
@@ -229,7 +269,10 @@ pub fn ArmRig.step(mut g: ArmRig, v: View, dt: f64) {
             g.figure.local[i] = amon.gfx.Transform { position: to.position.lerp(g.from[i].position, k), rotation: to.rotation.slerp(g.from[i].rotation, k), scale: to.scale }
         }
     }
+    // Vacía sigue vacía mientras se guarda y se saca.
+    if v.loaded == 0 && (clip == FP_DRAW || clip == FP_STOW) { for (node, how) in g.bare { g.figure.local[node] = how } }
     copy_pose(g.figure.local, mut g.posed)
+    for (node, in_mag) in g.rounds { if g.spent_round(v, in_mag) { g.figure.local[node].scale = amon.gfx.Vec3 {} } }
     g.figure.solve(g.model)
     let held = g.figure.world[g.gun].mul(g.frame)
     let firm = if clip == FP_DRAW || clip == FP_STOW { 0.0 } else { 1.0 }
@@ -237,12 +280,22 @@ pub fn ArmRig.step(mut g: ArmRig, v: View, dt: f64) {
     // Con la mira en el ojo el cuerpo entero acompaña al arma: haga lo que haga el clip, la línea de tiro no se corre.
     g.place = v.pivot.mul(between(g.still, held, v.aim * g.firm).inverse())
     g.gun_at = g.place.mul(held)
-    if v.hand() is .Some(free) { g.reach_out(v, free) }
+    if v.hand() is .Some(free) { g.reach_out(v, free) } else { g.wrung = 0.0 }
+}
+
+/// Esa bala ya se tiró: en el cargador, hasta que la mano trae el nuevo; en la recámara, hasta que se cierra.
+fn ArmRig.spent_round(g: ArmRig, v: View, in_mag: bool) -> bool {
+    if g.now != FP_EMPTY { return v.loaded == 0 && g.now != FP_RELOAD }
+    if v.opened > 0.0 { return false }
+    let shut = 1.0
+    for (when, cue) in g.spec.cues_empty { if cue == Cue.BOLT_HOME { shut = when } }
+    g.time < g.length(FP_EMPTY) * (if in_mag { g.spec.fetched } else { shut })
 }
 
 /// Lo próximo que se vea no viene de ningún lado.
 pub fn ArmRig.forget(mut g: ArmRig) {
     g.posed.clear()
+    g.wrung = 0.0
     g.fade = 0.0
     g.firm = 0.0
 }
@@ -259,7 +312,10 @@ priv fn ArmRig.reach_out(mut g: ArmRig, v: View, free: HandSeen) {
     let from = g.place.mul(g.figure.world[g.left[2]])
     let to = from.position().sub(home.at).rotate(turn).add(free.at.at)
     let gone = (to.distance(from.position()) / 0.12).min(1.0)
-    if gone <= 0.0 { return }
+    if gone <= 0.0 {
+        g.wrung = 0.0
+        return
+    }
     for (node, open) in g.fingers { g.figure.local[node].rotation = g.figure.local[node].rotation.slerp(open, gone) }
     let back = g.place.inverse()
     g.bend(back.point(to), back.decompose().rotation.mul(turn).mul(from.decompose().rotation).normalize())
@@ -302,8 +358,11 @@ fn ArmRig.bend(mut g: ArmRig, target: amon.gfx.Vec3, turn: amon.gfx.Quat) {
     let extra = g.figure.world[elbow_at].decompose().rotation.invert().mul(turn).mul(g.figure.local[wrist_at].rotation.invert())
     let sign = if extra.w < 0.0 { -1.0 } else { 1.0 }
     let twist = 2.0 * (sign * amon.gfx.vec3(extra.x, extra.y, extra.z).dot(bone)).atan2(sign * extra.w)
+    twist += ((g.wrung - twist) / std.f64.TAU).round() * std.f64.TAU
+    if g.beat > 0.0 { twist = g.wrung + (twist - g.wrung).max(-WRING * g.beat).min(WRING * g.beat) }
+    g.wrung = twist
     let half = twist / std.f64.PI
-    turn_node(mut g.figure, g.model, elbow_at, amon.gfx.Quat.from_axis_angle(target.sub(now).normalize(), twist * (FOREARM + (1.0 - FOREARM) * half * half)))
+    turn_node(mut g.figure, g.model, elbow_at, amon.gfx.Quat.from_axis_angle(target.sub(now).normalize(), twist * (FOREARM + (1.0 - FOREARM) * half * half).min(1.0)))
     turn_node(mut g.figure, g.model, wrist_at, turn.mul(g.figure.world[wrist_at].decompose().rotation.invert()))
 }
 /// Gira un hueso, en los ejes del cuerpo, con lo que cuelga de él.
