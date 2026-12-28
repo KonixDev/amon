@@ -1,0 +1,176 @@
+/// Modo foto: la máscara del encuadre y el panel de controles. La cámara, el clima y la captura los lleva el cliente;
+/// acá están los números, los textos y lo que se toca.
+namespace amon.ui
+
+/// Qué cambia cada control (`UiCommand.PhotoSet`).
+pub struct PhotoOpt {}
+pub const PhotoOpt.FRAME: u8 = 0
+pub const PhotoOpt.FOV: u8 = 1
+pub const PhotoOpt.ROLL: u8 = 2
+pub const PhotoOpt.DAY: u8 = 3
+pub const PhotoOpt.WEATHER: u8 = 4
+pub const PhotoOpt.BLUR: u8 = 5
+pub const PhotoOpt.FOCUS: u8 = 6
+pub const PhotoOpt.RES: u8 = 7
+pub const PhotoOpt.HIDE: u8 = 8
+pub const PhotoOpt.CAPTURE: u8 = 9
+pub const PhotoOpt.RECORD: u8 = 10
+
+pub const FRAME_COUNT: u8 = 4
+/// Cuántas distancias de foco hay (`PhotoText.focus`).
+pub const FOCUS_COUNT: u8 = 5
+/// Metros de la distancia de foco elegida: el fondo se desenfoca detrás de ese plano.
+pub fn focus_distance(index: u8) -> f64 {
+    match index {
+        0 => 2.0
+        1 => 5.0
+        2 => 10.0
+        3 => 25.0
+        _ => 60.0
+    }
+}
+
+/// Ancho sobre alto de cada encuadre.
+pub fn frame_aspect(frame: u8) -> f64 {
+    match frame {
+        1 => 1.0
+        2 => 4.0 / 5.0
+        3 => 9.0 / 16.0
+        _ => 16.0 / 9.0
+    }
+}
+
+pub fn frame_name(frame: u8) -> str {
+    match frame {
+        1 => "1:1"
+        2 => "4:5"
+        3 => "9:16"
+        _ => "16:9"
+    }
+}
+
+/// Píxeles del archivo que sale: lado corto de 1080 o 2160.
+pub fn photo_size(frame: u8, res: u8) -> (u32, u32) {
+    let four = res == 1
+    match frame {
+        1 => (if four { 2160 } else { 1080 }, if four { 2160 } else { 1080 })
+        2 => (if four { 2160 } else { 1080 }, if four { 2700 } else { 1350 })
+        3 => (if four { 2160 } else { 1080 }, if four { 3840 } else { 1920 })
+        _ => (if four { 3840 } else { 1920 }, if four { 2160 } else { 1080 })
+    }
+}
+
+/// Dónde va el recuadro del encuadre dentro de la ventana: x, y, ancho y alto.
+pub fn frame_rect(frame: u8, page_w: f64, page_h: f64) -> (f64, f64, f64, f64) {
+    let aspect = frame_aspect(frame)
+    let (w, h) = if page_w / page_h.max(1.0) > aspect { (page_h * aspect, page_h) } else { (page_w, page_w / aspect) }
+    ((page_w - w) / 2.0, (page_h - h) / 2.0, w, h)
+}
+
+/// Qué se toca en el panel y en la pausa. `Act.PHOTO` entra o sale; `Act.PHOTO_SET` cambia lo demás.
+pub fn Ui.photo_event(mut u: Ui, s: UiState, what: u32, which: u32, kind: u8, text: str) {
+    if what == Act.PHOTO {
+        if s.screen == .Game && !s.death.is_some() { u.commands.push(.Photo) }
+        return
+    }
+    if what != Act.PHOTO_SET { return }
+    let id = (which >> 8).to_u8()
+    let chosen = (which & 255).to_f64()
+    let value = if kind == On.INPUT { std.num.parse_f64(text) ?? 0.0 } else { chosen }
+    u.commands.push(.PhotoSet { id, value })
+}
+
+priv fn photo_button(mut d: Dom, s: UiState, label: str, id: u8, value: u8, pressed: bool, main: bool, key: u32) {
+    open_button(mut d, if main { "main" } else { "" }, key, act(Act.PHOTO_SET, id.to_u32() << 8 | value.to_u32()))
+    d.pressed(pressed)
+    d.text(label)
+    d.close()
+}
+
+priv fn photo_choice(mut d: Dom, s: UiState, label: str, id: u8, count: u8, current: u8, naming: str) {
+    d.open("div", "opt")
+    d.leaf("span", "", label)
+    d.open("div", "levels")
+    d.attr("role", "group")
+    d.attr("aria-label", label)
+    for i in 0u8..count {
+        let text = match naming {
+            "frame" => frame_name(i)
+            "weather" => PhotoText.weather(i.to_u32())
+            "res" => PhotoText.resolution(i.to_u32())
+            "blur" => PhotoText.blur(i == 1)
+            _ => PhotoText.focus(i.to_u32())
+        }
+        photo_button(mut d, s, text, id, i, current == i, false, i.to_u32())
+    }
+    d.close()
+    d.close()
+}
+
+priv fn photo_slider(mut d: Dom, s: UiState, label: str, id: u8, low: f64, high: f64, step: f64, value: f64, shown: str) {
+    d.open("div", "opt")
+    d.leaf("span", "", label)
+    d.open("div", "slide")
+    d.open("input", "")
+    d.attr("type", "range")
+    d.attr("min", number_text(low))
+    d.attr("max", number_text(high))
+    d.attr("step", number_text(step))
+    d.attr("aria-label", label)
+    d.style("--v", number_text((value - low) / (high - low).max(0.0001)))
+    d.value(number_text(value), 0)
+    d.on(On.INPUT, act(Act.PHOTO_SET, id.to_u32() << 8))
+    d.close()
+    d.leaf("b", "", shown)
+    d.close()
+    d.close()
+}
+
+priv fn photo_clock(day: f64) -> str {
+    let hours = (day - day.floor()) * 24.0
+    let h = hours.floor().to_u32() % 24
+    let m = ((hours - hours.floor()) * 60.0).floor().min(59.0).to_u32()
+    "${if h < 10 { "0" } else { "" }}$h:${if m < 10 { "0" } else { "" }}$m"
+}
+
+priv fn draw_photo(mut d: Dom, v: ViewState, s: UiState, now: f64) {
+    let p = s.photo
+    let (x, y, w, h) = frame_rect(p.frame, v.page_width, v.page_height)
+    d.open_key("div", "photo-mask", 1)
+    d.open_key("div", "photo-frame", 1)
+    d.style("left", "${number_text(x)}px")
+    d.style("top", "${number_text(y)}px")
+    d.style("width", "${number_text(w)}px")
+    d.style("height", "${number_text(h)}px")
+    d.close()
+    d.close()
+    if p.hide { return }
+    d.open_key("section", "photo", 2)
+    d.attr("role", "dialog")
+    d.attr("aria-label", PhotoText.TITLE)
+    d.open("header", "")
+    d.leaf("h2", "", PhotoText.TITLE)
+    d.close()
+    d.leaf("p", if p.restricted { "photo-warn" } else { "photo-free" }, if p.restricted { PhotoText.WARN } else { PhotoText.FREE })
+    if !p.message.is_empty() { d.leaf("p", "photo-note", p.message) }
+    photo_choice(mut d, s, PhotoText.FRAME, PhotoOpt.FRAME, FRAME_COUNT, p.frame, "frame")
+    photo_slider(mut d, s, PhotoText.FOV, PhotoOpt.FOV, 20.0, 110.0, 1.0, p.fov, "${number_text((p.fov + 0.5).floor())}°")
+    photo_slider(mut d, s, PhotoText.ROLL, PhotoOpt.ROLL, -0.25, 0.25, 0.01, p.roll, "${number_text((p.roll * 180.0 / std.f64.PI).floor())}°")
+    photo_slider(mut d, s, PhotoText.DAY, PhotoOpt.DAY, 0.0, 1.0, 0.01, p.day, photo_clock(p.day))
+    photo_choice(mut d, s, PhotoText.WEATHER, PhotoOpt.WEATHER, 4, p.weather, "weather")
+    photo_choice(mut d, s, PhotoText.BLUR, PhotoOpt.BLUR, 2, if p.blur { 1 } else { 0 }, "blur")
+    photo_choice(mut d, s, PhotoText.FOCUS, PhotoOpt.FOCUS, FOCUS_COUNT, p.focus, "focus")
+    photo_choice(mut d, s, PhotoText.RES, PhotoOpt.RES, 2, p.res, "res")
+    d.open("div", "photo-actions")
+    open_button(mut d, "main", 1, act(Act.PHOTO_SET, PhotoOpt.CAPTURE.to_u32() << 8))
+    d.text(PhotoText.CAPTURE)
+    d.close()
+    photo_button(mut d, s, if p.recording { PhotoText.record_time(p.elapsed) } else { PhotoText.RECORD }, PhotoOpt.RECORD, 0, p.recording, false, 2)
+    photo_button(mut d, s, PhotoText.HIDE, PhotoOpt.HIDE, 0, false, false, 3)
+    open_button(mut d, "", 4, act(Act.PHOTO, 0))
+    d.text(PhotoText.EXIT)
+    d.close()
+    d.close()
+    d.leaf("p", "photo-help", PhotoText.HELP)
+    d.close()
+}

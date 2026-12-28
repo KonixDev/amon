@@ -103,6 +103,10 @@ pub struct Game {
     /// La persona pidió menos movimiento.
     pub calm: bool = false
     pub dead: bool = false
+    /// Modo foto abierto: cámara, controles y lo que solo vale para esta pantalla.
+    pub photo: Photo = Photo {}
+    /// Sube con cada golpe: el modo foto sale solo si cambia.
+    pub hurt_serial: u32 = 0
     priv saw_dead: bool = false
     /// A quién se le acaba de hablar: su `Shop` abre el mostrador.
     pub talking: Option<u32> = .None
@@ -1092,6 +1096,7 @@ pub fn Game.frame(mut g: Game, time: f64, now: f64) -> f64 {
     g.projectiles.removed.clear()
 
     g.kick_aim(dt)
+    g.photo_step(dt, now)
     let view = g.predictor.view(if g.dead { 1.0 } else { alpha }, dt)
     let zoomed = g.ui.aiming && amon.game.ranged_of(g.fire.item).is_some() && (g.fire.reload_at.is_none() || amon.entities.aims_while_loading(g.fire.item)) && (g.entities.is_empty() || g.entities[0].can_aim())
     g.sight = amon.entities.aim_toward(g.sight, zoomed, g.fire.item, dt)
@@ -1111,16 +1116,31 @@ pub fn Game.frame(mut g: Game, time: f64, now: f64) -> f64 {
     g.pose = pose
     // Cada media vuelta apoya un pie.
     if !g.dead && (old_phase * 2.0).floor() != (g.body.phase * 2.0).floor() { g.footstep() }
+    let shot = g.photo.clone()
     for v in mut g.scene.world.views {
+        if shot.on {
+            let p = shot
+            v.set_roll(p.roll)
+            v.set_aim(0.0)
+            v.set_day(p.day)
+            v.set_weather(p.weather)
+            v.set_camera(p.x, p.y, p.z, p.yaw, p.pitch, p.fov)
+            continue
+        }
         v.set_roll(pose.roll)
         v.set_aim(if g.dead { 0.0 } else { amon.entities.aim_curve(g.sight) })
         // El empujón de un tiro echa la cabeza para atrás, derecho: lo que está en la mira no se corre.
         let away = pose.back * pitch.cos()
         v.set_camera(view.x + yaw.cos() * pose.right + yaw.sin() * away, eyes + pose.up - pitch.sin() * pose.back, view.z - yaw.sin() * pose.right + yaw.cos() * away, yaw + pose.yaw, (pitch + pose.pitch).clamp(-1.56, 1.56), whole_of(g.fov * (1.0 + pose.wide) * 10.0) / 10.0)
     }
-    g.sounds.listen(view.x, eyes, view.z, yaw)
+    if shot.on {
+        g.sounds.listen(shot.x, shot.y, shot.z, shot.yaw)
+        g.hear_cave(amon.protocol.Vec3 { x: shot.x, y: shot.y, z: shot.z }, dt)
+    } else {
+        g.sounds.listen(view.x, eyes, view.z, yaw)
+        g.hear_cave(amon.protocol.Vec3 { x: view.x, y: eyes, z: view.z }, dt)
+    }
     g.sounds.tick(dt)
-    g.hear_cave(amon.protocol.Vec3 { x: view.x, y: eyes, z: view.z }, dt)
     g.look_around(amon.protocol.Vec3 { x: view.x, y: eyes, z: view.z }, now, dt)
     g.step_sky(now)
     g.fuses.step(now, mut g.beeps, mut g.lights)
@@ -1128,16 +1148,23 @@ pub fn Game.frame(mut g: Game, time: f64, now: f64) -> f64 {
     let s = g.predictor.state
     for e in mut g.entities {
         e.set_slot(g.fire.slot)
-        e.set_held(g.fire.item, !g.dead)
+        e.set_held(g.fire.item, !g.dead && !g.photo.on)
         e.set_reloading(g.fire.reload_at.is_some())
         e.set_using(if g.ui.busy is .Some(busy) { busy.item != amon.protocol.ItemId.NONE } else { false })
         e.set_loaded(amon.game.slot_at(g.ui.inventory, g.fire.slot).extra.to_u32())
-        e.set_torch(g.ui.torch)
+        e.set_torch(if g.photo.on { false } else { g.ui.torch })
         // Deslizándose los pies no marcan el paso; trepando, la velocidad es hacia dónde va a salir.
         e.set_motion(if s.sliding || s.climbing { 0.0 } else { (s.vx * s.vx + s.vz * s.vz).sqrt() }, s.grounded, g.ui.aiming, yaw - g.last_yaw, pitch - g.last_pitch)
         e.set_gait(g.body.phase, s.vx * yaw.cos() - s.vz * yaw.sin(), s.vy, g.calm)
         e.set_climbing(s.climbing)
         e.set_fuse_lights(g.lights)
+    }
+    if g.photo.on && !g.dead && !g.entities.is_empty() {
+        let st = g.predictor.state
+        let flags = amon.sim.flags_for_others(amon.sim.player_flags(st, false, false))
+        let v = amon.entities.PlayerView { x: st.x, y: st.y, z: st.z, yaw: g.photo.body_yaw, pitch: 0.0, flags, item: g.fire.item }
+        g.entities[0].set_player(g.player_id, v)
+        g.entities[0].set_worn(g.player_id, g.ui.worn)
     }
     g.follow_team(dt)
     g.hear_falls()
