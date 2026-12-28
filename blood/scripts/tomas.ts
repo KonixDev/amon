@@ -27,9 +27,9 @@ export const blank = (seconds: number): Track => new Float32Array(Math.ceil(seco
 export const peakOf = (x: Track): number => x.reduce((m, v) => Math.max(m, Math.abs(v)), 0)
 export const scaled = (x: Track, k: number): Track => x.map((v) => v * k)
 
-/** Un archivo de sonido entero, a `RATE`: los dos canales sumados, o uno. */
-export function readTrack(path: string, channel: 0 | 1 | 'mix' = 'mix'): Track {
-  const pan = channel === 'mix' ? ['-ac', '1'] : ['-af', `pan=mono|c0=c${channel}`]
+/** Un archivo de sonido entero, a `RATE`: los dos canales sumados, uno, o pasado por filtros de ffmpeg (`af`). */
+export function readTrack(path: string, channel: 0 | 1 | 'mix' = 'mix', af = ''): Track {
+  const pan = af ? ['-ac', '1', '-af', af] : channel === 'mix' ? ['-ac', '1'] : ['-af', `pan=mono|c0=c${channel}`]
   const { stdout } = Bun.spawnSync(['ffmpeg', '-v', 'error', '-i', path, ...pan, '-ar', String(RATE), '-f', 'f32le', '-'])
   if (stdout.length === 0) throw new Error(`no se pudo leer ${path}`)
   return new Float32Array(new Uint8Array(stdout).buffer)
@@ -129,6 +129,104 @@ export function level(x: Track, target: number, top = 0.97): Track {
   }
   return out
 }
+
+// ——— Pedazos ———
+
+/**
+ * Las grabaciones de dos carpetas: las de FSD50K por su número y las de Yellowstone por su nombre. `clean` = decibeles de fondo que
+ * se le sacan; `low`, lo que se corta abajo, en hertz.
+ */
+export function library(fsd: string, parks: string): (name: number | string, clean?: number, low?: number) => Track {
+  const read = new Map<string, Track>()
+  return (name, clean = 0, low = 60) => {
+    const key = `${name}|${clean}|${low}`
+    const known = read.get(key)
+    if (known) return known
+    const af = [`highpass=f=${low}`, `highpass=f=${low}`, ...(clean ? [`afftdn=nr=${clean}:nf=-42:tn=1`] : [])].join(',')
+    const track = readTrack(typeof name === 'number' ? join(fsd, `${name}.wav`) : join(parks, `${name}.mp3`), 'mix', af)
+    read.set(key, track)
+    return track
+  }
+}
+/** Un pedazo, a otra velocidad (menos de 1 = más grave y más largo), con el pico en 1 y las puntas suaves. */
+export function cut(x: Track, a: number, b: number, speed = 1, rise = 0.012, fall = 0.12): Track {
+  const part = x.slice(Math.round(a * RATE), Math.round(b * RATE))
+  const out = blank((b - a) / speed)
+  lay(out, scaled(part, 1 / peakOf(part)), 1, speed)
+  return ending(out.map((v, i) => v * Math.min(1, i / (rise * RATE))), Math.min(fall, (b - a) / speed / 2))
+}
+export const both = (...layers: readonly (readonly [x: Track, gain: number, at?: number])[]): Track => {
+  const out = blank(Math.max(...layers.map(([x, , at = 0]) => x.length / RATE + at)))
+  for (const [x, gain, at = 0] of layers) lay(out, x, gain, 1, at)
+  return out
+}
+// ——— Pasos ———
+
+export const HOP = Math.round(RATE * 0.005)
+/** Cuánto suena cada 5 ms, sin que mande el grave. */
+export function shape(x: Track): Float32Array<ArrayBuffer> {
+  const heard = filter(x, 'high', 260, 0.5)
+  const raw = Float32Array.from({ length: Math.max(1, Math.floor(x.length / HOP)) }, (_, i) => {
+    let sum = 0
+    for (let k = i * HOP; k < (i + 1) * HOP; k++) sum += heard[k]! ** 2
+    return Math.sqrt(sum / HOP)
+  })
+  return raw.map((_, i) => ((raw[i - 1] ?? 0) + raw[i]! + (raw[i + 1] ?? 0)) / 3)
+}
+
+/** Dónde buscar: de `a` a `b` segundos; `gap`, lo menos que hay entre un pie y el otro; `most`, lo más que dura un paso; `fade`, con
+ * qué parte de su golpe se da por terminado; `lead`, cuánto antes del golpe puede empezar. */
+export interface Walk { a?: number; b?: number; gap?: number; most?: number; fade?: number; lead?: number }
+/** Cómo suena un paso, en tres números: cuánto hay abajo de 250 Hz, arriba de 2500 Hz y cuánto dura. */
+function looks(x: Track): readonly number[] {
+  const energy = (y: Track): number => 10 * Math.log10(y.reduce((sum, v) => sum + v * v, 0) + 1e-9)
+  const all = energy(x)
+  return [energy(filter(x, 'low', 250)) - all, energy(filter(x, 'high', 2500)) - all, 20 * Math.log10(x.length / RATE)]
+}
+const middle = (list: readonly number[]): number => list.toSorted((m, n) => m - n)[list.length >> 1]!
+/** Los `count` pasos más limpios de una caminata, con el pico en 1, en el orden en que fueron. Los que no se parecen a los demás (un
+ * tropiezo, un pájaro, el que prende el grabador) quedan afuera. */
+export function cleanSteps(track: Track, { a = 0, b = 999, gap = 0.34, most = 0.42, fade = 0.035, lead = 0.18 }: Walk, count: number, name: string): Track[] {
+  const x = track.slice(Math.round(a * RATE), Math.round(b * RATE))
+  const env = shape(x), reach = Math.round(gap / 2 / 0.005)
+  const found: Array<{ first: number; last: number; clean: number }> = []
+  for (let i = 0; i < env.length; i++) {
+    let highest = true
+    for (let k = Math.max(0, i - reach); k <= Math.min(env.length - 1, i + reach); k++) if (env[k]! > env[i]! || (env[k] === env[i] && k < i)) { highest = false; break }
+    if (!highest || env[i]! < 1e-4) continue
+    // Para atrás hasta que arranca: el talón puede venir antes que el golpe más fuerte.
+    let first = i
+    while (first > 0 && (i - first) * 0.005 < lead && env[first - 1]! > env[i]! * 0.10) first--
+    let last = i, low = env[i]!
+    while (last < env.length - 1 && (last - first) * 0.005 < most && env[last + 1]! > env[i]! * fade) {
+      last++
+      low = Math.min(low, env[last]!)
+      // Lo que vuelve a crecer ya es el paso siguiente.
+      if (last - i > reach && env[last]! > low * 2.2 && env[last]! > env[i]! * 0.2) break
+    }
+    const quiet = Math.min(...env.slice(Math.max(0, first - 24), first + 1), ...env.slice(last, Math.min(env.length, last + 12)))
+    found.push({ first, last, clean: env[i]! / (quiet + 1e-5) })
+  }
+  const cut = ({ first, last }: { first: number; last: number }): Track => {
+    const out = x.slice(Math.max(0, first * HOP - 90), (last + 1) * HOP)
+    const top = peakOf(out), tail = Math.min(out.length * 0.45, 0.11 * RATE)
+    return out.map((v, i) => v / top * Math.min(1, i / 90) * Math.min(1, (out.length - 1 - i) / tail))
+  }
+  const clean = found.toSorted((m, n) => n.clean - m.clean).slice(0, Math.max(count, Math.ceil(count * 1.7)))
+  if (clean.length < count) throw new Error(`${name}: ${clean.length} pasos de ${count}`)
+  const all = clean.map((one) => { const track = cut(one); return { ...one, track, looks: looks(track) } })
+  const usual = [0, 1, 2].map((k) => middle(all.map((one) => one.looks[k]!)))
+  const odd = (one: { looks: readonly number[] }): number => one.looks.reduce((sum, v, k) => sum + Math.abs(v - usual[k]!), 0)
+  return all.toSorted((m, n) => odd(m) - odd(n)).slice(0, count).toSorted((m, n) => m.first - n.first).map((one) => one.track)
+}
+/** Varias capas en una toma: la grabación principal y lo que la acompaña. */
+export type Layer = readonly [from: Track[], gain: number, speed?: number, at?: number]
+export const mix = (count: number, layers: readonly Layer[], after: (x: Track) => Track = (x) => x): Track[] => Array.from({ length: count }, (_, k) => {
+  const seconds = Math.max(...layers.map(([list, , speed = 1, at = 0]) => list[k % list.length]!.length / RATE / speed + at))
+  const out = blank(seconds)
+  for (const [list, gain, speed = 1, at = 0] of layers) lay(out, list[k % list.length]!, gain * between(0.9, 1.1), speed * between(0.98, 1.02), at)
+  return ending(after(out), 0.03)
+})
 
 // ——— Archivo ———
 

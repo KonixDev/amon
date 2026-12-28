@@ -1,10 +1,11 @@
 /// Las tomas grabadas: golpes y pasos (`assets/sounds/golpes.bin`, que arma `blood/scripts/sonidos.ts`) y armas
-/// (`assets/sounds/armas.bin`, `blood/scripts/disparos.ts`); pisadas (`pasos.bin`, `blood/scripts/pasos.ts`). Mientras no llegan, o si faltan, suena lo que arma `sounds.blood` por código.
+/// (`assets/sounds/armas.bin`, `blood/scripts/disparos.ts`); pisadas (`pasos.bin`, `blood/scripts/pasos.ts`) y animales (`animales.bin`, `blood/scripts/animales.ts`), y truenos y demás (`cosas.bin`, `blood/scripts/cosas.ts`). Mientras no llegan, o si faltan, suena lo que arma `sounds.blood` por código; lo que no
+/// tiene reemplazo (animales, ambiente, fuego) se calla.
 namespace amon.client
 
 pub const TAKES_FILE: str = "sounds/golpes.bin"
 /// Se piden recién jugando, en este orden: no compiten con lo que hace falta para entrar.
-pub const PACK_FILES: [str; 2] = ["sounds/pasos.bin", "sounds/armas.bin"]
+pub const PACK_FILES: [str; 4] = ["sounds/pasos.bin", "sounds/animales.bin", "sounds/armas.bin", "sounds/cosas.bin"]
 /// Más que esto no es ese archivo.
 pub const MAX_TAKES_BYTES: u32 = 4_000_000
 const TAKES_MAGIC: u32 = 0x31534d41
@@ -91,9 +92,18 @@ const PACK_STEPS: [i32; 89] = [
 /// Las muestras de una toma, en `out`.
 pub fn unpack_take(data: [u8], t: PackedTake, mut out: Vec<f32>) {
     out.clear()
-    let last: i32 = 0
-    let index = t.start
-    for i in 0..t.samples {
+    let _ = unpack_some(data, t, mut Unpacking { index: t.start }, t.samples, mut out)
+}
+
+/// Por dónde va una toma a medio abrir.
+@derive(Copy)
+pub struct Unpacking { last: i32 = 0, index: i32 = 0 }
+
+/// Sigue desde donde quedó `out`, hasta `most` muestras más. `true` = la terminó.
+pub fn unpack_some(data: [u8], t: PackedTake, mut u: Unpacking, most: u64, mut out: Vec<f32>) -> bool {
+    let last = u.last
+    let index = u.index
+    for i in out.len()..std.num.min(out.len() + most, t.samples) {
         let byte = data[t.at + i / 2].to_i32()
         let code = if i % 2 == 0 { byte & 15 } else { byte >> 4 }
         let step = PACK_STEPS[index.to_u64()]
@@ -105,6 +115,8 @@ pub fn unpack_take(data: [u8], t: PackedTake, mut out: Vec<f32>) {
         index = std.num.max(std.num.min(index + PACK_MOVE[(code & 7).to_u64()], 88), 0)
         out.push((last.to_f64() / 32768.0).to_f32())
     }
+    u = Unpacking { last, index }
+    out.len() >= t.samples
 }
 
 /// Un archivo comprimido a medio abrir: se abre de a poco, para que entrar a jugar no tenga un tirón.
@@ -112,7 +124,9 @@ pub struct PackedFile {
     data: Vec<u8> = []
     rows: Vec<PackedTake> = []
     next: u64 = 0
+    /// La que se está abriendo: un trueno tiene doscientas mil muestras y no entra en un cuadro.
     samples: Vec<f32> = []
+    at: Unpacking = Unpacking {}
 }
 /// Con estas muestras ya no se abre otra en el mismo cuadro: alrededor de medio milisegundo.
 const SAMPLES_A_FRAME: u64 = 16_000
@@ -123,21 +137,28 @@ pub fn PackedFile.arrived(mut t: PackedFile, move data: Vec<u8>) {
     t.data = move data
 }
 
-/// Un cuadro: pasa al puente las que entren y le dice a `Sounds` cuáles hay. `false` = no había nada que abrir.
-pub fn PackedFile.step(mut t: PackedFile, mut s: Sounds, mut ids: Vec<u32>) -> bool needs { amon.web.Host } {
-    if t.next >= t.rows.len() || ids.len() < SOUND_COUNT + VOICE_COUNT.to_u64() { return false }
-    let done: u64 = 0
-    while t.next < t.rows.len() && done < SAMPLES_A_FRAME {
+/// Llegó y le quedan tomas por pasar; ya empezó.
+pub fn PackedFile.is_waiting(t: PackedFile) -> bool { t.next < t.rows.len() }
+pub fn PackedFile.is_open(t: PackedFile) -> bool { t.is_waiting() && (t.next > 0 || !t.samples.is_empty()) }
+
+/// Un cuadro: pasa al puente las que entren y le dice a `Sounds` cuáles hay.
+pub fn PackedFile.step(mut t: PackedFile, mut s: Sounds, mut ids: Vec<u32>) needs { amon.web.Host } {
+    if ids.len() < SOUND_COUNT + VOICE_COUNT.to_u64() { return }
+    let left = SAMPLES_A_FRAME
+    while t.next < t.rows.len() && left > 0 {
         let row = t.rows[t.next]
-        unpack_take(t.data, row, mut t.samples)
+        if t.samples.is_empty() { t.at = Unpacking { index: row.start } }
+        let had = t.samples.len()
+        let done = unpack_some(t.data, row, mut t.at, left, mut t.samples)
+        left -= std.num.min(t.samples.len() - had, left)
+        if !done { return }
         let place = ids.len().to_u32()
         ids.push(amon.web.Host.sound_new(t.samples, t.samples.len().to_u32(), row.rate))
         s.add_take(row.sound, place)
-        done += row.samples
+        t.samples.clear()
         t.next += 1
     }
     if t.next >= t.rows.len() { t = PackedFile {} }
-    true
 }
 
 /// Las de un sonido vienen seguidas; si llegan de otro archivo, las nuevas reemplazan a las que había.

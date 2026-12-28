@@ -2,16 +2,17 @@
  * Los sonidos del mundo como los oye el jugador, con el juego de verdad: servidor Blood y un Chrome que graba la pantalla y lo que
  * sale por el parlante.
  *
- *   AMON_SERVIDOR=<binario> [AMON_CLIENT=<cliente>] bun blood/ui/demo/sonidos.ts <carpeta> pasos|animales|ambiente [--solo=nieve,madera] [--medir]
+ *   AMON_SERVIDOR=<binario> [AMON_CLIENT=<cliente>] bun blood/ui/demo/sonidos.ts <carpeta> pasos|animales|ambiente [--solo=nieve,madera] [--medir] [--segundos=80]
  *
  * `pasos`: camina, corre, se agacha y salta en cada suelo; deja `pasos.mp4` y, por suelo y andar, el volumen y cuánto asoma sobre
  * el fondo. `animales`: aparecen lobos, un oso, un jabalí y ciervos, y hacen lo suyo. `ambiente`: diez segundos parado en el bosque
- * al amanecer, de día y de noche, en la costa, en lo pelado, en la nieve y con tormenta. Con una versión de antes saca lo mismo, para comparar. `--medir` no graba la pantalla.
+ * al amanecer, de día y de noche, en la costa, en lo pelado, en la nieve y con tormenta. Los relámpagos caen siempre a los mismos segundos
+ * de entrar (79, 92, 134): para oír un trueno, `--solo=tormenta --segundos=90`. Con una versión de antes saca lo mismo, para comparar. `--medir` no graba la pantalla.
  */
 import { Database } from 'bun:sqlite'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { MATERIALS, createWorld, generateSector, heightAt, sitesOf, waterLevelAt } from '../../mundo/index.ts'
+import { MATERIALS, biomeAt, createWorld, generateSector, heightAt, sitesOf, waterLevelAt } from '../../mundo/index.ts'
 
 process.env['AMON_CLIENT'] ??= resolve(import.meta.dir, '../../dist/client')
 if (!process.env['AMON_SERVIDOR']) throw new Error('falta AMON_SERVIDOR: el binario del servidor Blood')
@@ -32,7 +33,7 @@ const FORWARD = 1, JUMP = 16, RUN = 32, CROUCH = 64
 interface Run { name: string; x: number; z: number; y: number; yaw: number }
 
 /** Un tramo de `long` metros, parejo y del mismo material de punta a punta. */
-function stretch(name: string, materials: readonly string[], long = 24): Run {
+function stretch(name: string, materials: readonly string[], long = 24, biome = -1): Run {
   const side = SIZE / 64, sites = sitesOf(world)
   let best: Run | null = null, least = Infinity
   for (let n = 0; n < side * side; n++) {
@@ -47,6 +48,7 @@ function stretch(name: string, materials: readonly string[], long = 24): Run {
         steep = Math.max(steep, Math.abs(sector.heights[(iz + d) * 65 + ix]! - sector.heights[iz * 65 + ix]!))
       }
       const x = sx * 64 - SIZE / 2 + ix, z = sz * 64 - SIZE / 2 + iz
+      if (biome >= 0 && biomeAt(world, x, z)[biome]! < 0.9) continue
       if (thin < 0.6 || steep >= least || heightAt(world, x, z) < 0.6 || waterLevelAt(world, x, z) !== null || sites.some((s) => Math.hypot(s.x - x, s.z - z) < s.radius + 20)) continue
       least = steep
       best = { name, x, z: z + long / 2 - 1, y: heightAt(world, x, z + long / 2 - 1), yaw: 0 }
@@ -143,11 +145,11 @@ if (mode === 'pasos') await scenario('pasos', [], async () => {
 /** Quieto en un lugar a una hora, y lo que se manda por la consola al empezar. */
 interface Scene { name: string; at: { x: number; z: number }; hour: number; ms: number; order?: string }
 if (mode !== 'pasos') await scenario(mode, [], async () => {
-  const forest = stretch('bosque', ['forestFloor'], 16), bare = stretch('pelado', ['grass', 'dryGrass', 'dirt'], 32), snow = stretch('nieve', ['snow'], 20), sand = stretch('arena', ['sand'], 14)
+  const forest = stretch('bosque', ['forestFloor'], 16, 0), bare = stretch('pelado', ['grass', 'dryGrass', 'dirt'], 32), snow = stretch('nieve', ['snow'], 20), sand = shallows()
   const scenes: Scene[] = mode === 'animales'
     ? [['lobo', 'lobo 3', 22], ['oso', 'oso 1', 14], ['jabali', 'jabali 2', 14], ['ciervo', 'cierva 3', 12]].map(([name, order, seconds]) => ({ name: name as string, at: bare, hour: name === 'lobo' ? 22 : 10, ms: Number(seconds) * 1000, order: `animal ${order} Ana` }))
     : [{ name: 'amanecer', at: forest, hour: 6.4, ms: 9000 }, { name: 'bosque', at: forest, hour: 11, ms: 9000 }, { name: 'noche', at: forest, hour: 23, ms: 9000 }, { name: 'costa', at: sand, hour: 11, ms: 9000 },
-        { name: 'pelado', at: bare, hour: 11, ms: 9000 }, { name: 'nieve', at: snow, hour: 11, ms: 9000 }, { name: 'tormenta', at: bare, hour: 16.2, ms: 16_000 }]
+        { name: 'pelado', at: bare, hour: 11, ms: 9000 }, { name: 'nieve', at: snow, hour: 11, ms: 9000 }, { name: 'tormenta', at: bare, hour: 16.1, ms: 16_000 }]
   const server = new TestServer(SEED, SIZE)
   server.seedPlayers([{ name: 'Ana', at: { x: bare.x, y: bare.y + 0.3, z: bare.z, yaw: 0 }, inventory: createInventory(30) }])
   await server.start()
@@ -159,6 +161,7 @@ if (mode !== 'pasos') await scenario(mode, [], async () => {
   await page.mouse.click(480, 150)
   server.command('god Ana')
   await page.waitForTimeout(4000)
+  const lasting = flag('segundos') ? Number(flag('segundos')!.split('=')[1]) * 1000 : undefined
   const marks: { name: string; from: number; to: number }[] = []
   const shown = scenes.filter((c) => !only || only.includes(c.name))
   const f = await film(page, mode, async () => {
@@ -170,7 +173,7 @@ if (mode !== 'pasos') await scenario(mode, [], async () => {
       await look(page, 0, 0.05)
       if (c.order) server.command(c.order)
       const from = Date.now() / 1000
-      await page.waitForTimeout(c.ms)
+      await page.waitForTimeout(lasting ?? c.ms)
       marks.push({ name: c.name, from, to: Date.now() / 1000 })
     }
   }, flag('medir') !== undefined)

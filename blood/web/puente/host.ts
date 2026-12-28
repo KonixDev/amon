@@ -110,6 +110,13 @@ function lock(canvas: HTMLCanvasElement): void {
   }
 }
 
+/** Un archivo del juego, con su dirección relativa a la página. */
+export async function download(url: string): Promise<ArrayBuffer> {
+  const response = await fetch(new URL(url, document.baseURI))
+  if (!response.ok) throw new Error(`${response.status} ${url}`)
+  return response.arrayBuffer()
+}
+
 /** Solo en la página. */
 export function pageHost(module: () => Module, blobs: Blobs, { canvas, dom, audio, images, pace, worker, hasGl, failed }: Page) {
   const sockets = new Map<number, WebSocket>()
@@ -121,11 +128,6 @@ export function pageHost(module: () => Module, blobs: Blobs, { canvas, dom, audi
       (buffer) => { module().send('amon_fetched', id, 1, blobs.add(buffer), buffer.byteLength) },
       () => { module().send('amon_fetched', id, 0, 0, 0) },
     )
-  }
-  const download = async (url: string): Promise<ArrayBuffer> => {
-    const response = await fetch(new URL(url, document.baseURI))
-    if (!response.ok) throw new Error(`${response.status} ${url}`)
-    return response.arrayBuffer()
   }
   const askDesktop = async (action: number, args: string): Promise<ArrayBuffer> => {
     if (!desktop) throw new Error('no es el programa de escritorio')
@@ -276,6 +278,9 @@ export function pageHost(module: () => Module, blobs: Blobs, { canvas, dom, audi
     web_sound_play: (sound: number, volume: number, rate: number, x: number, y: number, z: number) => { audio.play(sound, volume, rate, x, y, z) },
 
     web_sound_volume: (effects: number, ambience: number) => { audio.setVolume(effects, ambience) },
+    web_sound_bed: (pointer: number, size: number) => audio.beds.add(module().text(pointer, size)),
+    web_sound_bed_level: (bed: number, level: number) => { audio.beds.level(bed, level) },
+    web_sound_shelter: (cover: number) => { audio.beds.shelter(cover) },
     web_gpu_name: (pointer: number, size: number) => {
       const gl = hasGl ? canvas.getContext('webgl2') : null
       const info = gl?.getExtension('WEBGL_debug_renderer_info')

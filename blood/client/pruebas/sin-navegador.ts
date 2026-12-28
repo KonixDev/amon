@@ -103,6 +103,9 @@ class Player {
         return this.sounds - count + 1
       },
       web_sound_volume: () => {},
+      web_sound_bed: () => 0,
+      web_sound_bed_level: () => {},
+      web_sound_shelter: () => {},
       web_gpu_name: () => 0,
       web_gpu_speed: () => 0,
       web_dom_apply: () => { this.drawn++ },

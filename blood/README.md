@@ -324,6 +324,15 @@ AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/sonidos.ts /tmp/amon-sonidos pa
 
 Salen de caminatas grabadas: el guion separa cada paso, descarta los que no se parecen al resto y elige los que más se despegan del fondo. Los .wav son los de FSD50K (Zenodo) con el número que figura en el guion. Que asomen sobre el viento importa más que la toma: con el viento de antes no se oían.
 
+## Animales y ambiente
+
+```sh
+bun blood/scripts/animales.ts <FSD50K> <Yellowstone> --medir --escuchar /tmp/oir      # también cosas.ts; ambiente.ts rehace los lechos
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/sonidos.ts /tmp/amon-sonidos animales  # o ambiente: bosque de día y de noche, costa, nieve, tormenta
+```
+
+La segunda carpeta son los .mp3 de la fonoteca de Yellowstone, con su nombre. Los lechos no se bajan al entrar: cada uno, la primera vez que hace falta.
+
 ## El sonido de las armas
 
 Disparos, recargas, impactos de bala y vainas son grabaciones CC0 mezcladas y niveladas por `blood/scripts/disparos.ts` (de dónde salió cada una, en `assets/CREDITOS.md`). Qué suena y cuándo, en `client/game/shots.blood`.

@@ -1,0 +1,127 @@
+/// El ambiente: qué lecho manda en cada lugar y a cada hora, y que pasar de uno a otro no tenga saltos.
+namespace amon.client
+
+const AT_FOREST: Surroundings = Surroundings { forest: 0.9, day: 0.4 }
+
+test "ambiente: de día pájaros, de noche grillos, y al amanecer cantan más que nunca" {
+    let noon = bed_levels(AT_FOREST)
+    let night = bed_levels(Surroundings { day: 0.98, ..AT_FOREST })
+    let dawn = bed_levels(Surroundings { day: 0.27, ..AT_FOREST })
+    assert noon[Bed.BIRDS] > 0.2 && noon[Bed.CRICKETS] < 0.01
+    assert night[Bed.CRICKETS] > 0.2 && night[Bed.BIRDS] < 0.01
+    assert dawn[Bed.BIRDS] > noon[Bed.BIRDS]
+    // El viento está siempre: entre los árboles en el monte, el otro en lo pelado.
+    let bare = bed_levels(Surroundings { forest: 0.0, biome: [0.0, 0.0, 1.0, 0.0], ..AT_FOREST })
+    assert noon[Bed.TREES] > noon[Bed.OPEN] * 2.0 && bare[Bed.OPEN] > bare[Bed.TREES] * 2.0
+}
+
+test "ambiente: el mar se oye en la costa, la lluvia calla a los pájaros, en la nieve no suena y bajo tierra solo queda la cueva" {
+    let coast = bed_levels(Surroundings { shore: 6.0 })
+    let near = bed_levels(Surroundings { shore: 80.0 })
+    assert coast[Bed.SEA] > 0.6 && near[Bed.SEA] > 0.02 && near[Bed.SEA] < coast[Bed.SEA] && bed_levels(Surroundings { shore: 400.0 })[Bed.SEA] == 0.0
+    let wet = bed_levels(Surroundings { rain: 0.6, wind: 0.8, ..AT_FOREST })
+    assert wet[Bed.RAIN] > 0.9 && wet[Bed.BIRDS] < 0.01 && wet[Bed.TREES] > bed_levels(AT_FOREST)[Bed.TREES]
+    assert bed_levels(Surroundings { rain: 0.6, biome: [0.0, 0.0, 0.0, 1.0], ..AT_FOREST })[Bed.RAIN] == 0.0
+    let deep = bed_levels(Surroundings { rain: 0.6, shore: 5.0, underground: 1.0, ..AT_FOREST })
+    for k in 0..BEDS { assert (deep[k] > 0.5) == (k == Bed.CAVE.to_u64()) }
+}
+
+test "ambiente: a lo largo del día nada salta ni se pasa, y a medianoche es lo mismo que al empezar" {
+    let last = bed_levels(Surroundings { day: 0.0, ..AT_FOREST })
+    let first = last
+    for i in 1u32..=2880 {
+        let day = i.to_f64() / 2880.0
+        let sky = amon.nature.weather_at(day)
+        let here = bed_levels(Surroundings { day, wind: 0.2, rain: sky.rain, ..AT_FOREST })
+        for k in 0..BEDS { assert here[k] >= 0.0 && here[k] <= 1.6 && (here[k] - last[k]).abs() < 0.06 }
+        last = here
+    }
+    for k in 0..BEDS { assert (last[k] - first[k]).abs() < 0.01 }
+}
+
+test "ambiente: están los siete lechos y cada cosa suelta tiene sus tomas" {
+    provide { std.sys.Host } {
+        for file in BED_FILES { assert std.sys.Fs.read("../assets/$file")?.len() > 50_000 }
+        let data = std.sys.Fs.read("../assets/sounds/cosas.bin")?
+        assert data.len().to_u32() <= MAX_TAKES_BYTES
+        let count: Vec<u32> = Vec.filled(SOUND_COUNT, 0)
+        for r in read_packed(data) { count[r.sound] += 1 }
+        for sound in Sound.THUNDER..=Sound.FIRE { assert is_scenery(sound) && count[sound] >= 2 }
+    }
+}
+
+test "lo que antes era por código ya viene grabado: talar, árbol, piedra, explosión, dolor, puertas, agua y motor" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("../assets/sounds/cosas.bin")?
+        let count: Vec<u32> = Vec.filled(SOUND_COUNT, 0)
+        for r in read_packed(data) { count[r.sound] += 1 }
+        for sound in [Sound.WOOD, Sound.CREAK, Sound.TREE_FALL, Sound.CRUMBLE, Sound.EXPLOSION, Sound.HURT, Sound.STEEL_OPEN, Sound.STEEL_CLOSE, Sound.LEVER, Sound.SPLASH, Sound.DRIP, Sound.ENGINE, Sound.ROCKS] { assert count[sound] >= 3 && !is_recorded(sound) }
+        assert count[Sound.ENGINE] == 6
+    }
+    // Llegan después que los golpes de siempre: los reemplazan.
+    let s = Sounds {}
+    for k in 0u32..5 { s.add_take(Sound.WOOD, 100 + k) }
+    for k in 0u32..3 { s.add_take(Sound.WOOD, 400 + k) }
+    assert s.takes[Sound.WOOD] == TakeRow { first: 400, count: 3 }
+}
+
+test "un fogón prendido crepita y uno apagado no" {
+    for (state, lit) in [(amon.protocol.PieceState.ON, true), (0u8, false)] {
+        let g = playing_game()
+        for _ in 0u32..5 { g.sounds.add_take(Sound.FIRE, 500 + g.sounds.takes[Sound.FIRE].count) }
+        tell(mut g, .BuildAdd { pieces: [room_piece(3, amon.protocol.PieceKind.CAMPFIRE, 1, -4.0, state)] }, 3000.0)
+        g.sounds.queue.clear()
+        for k in 0u32..7 { g.step_sky(4000.0 + k.to_f64() * 600.0) }
+        let heard: u32 = 0
+        for p in g.sounds.queue { if p.sound == Sound.FIRE { heard += 1 } }
+        assert (if lit { heard >= 2 && heard <= 3 } else { heard == 0 })
+    }
+}
+
+test "un relámpago alumbra dos veces y truena una sola, después de la luz y con sus rebotes atrás" {
+    let g = playing_game()
+    for k in 0u32..3 { g.sounds.add_take(Sound.THUNDER, 600 + k) }
+    g.sounds.echo = 1.0
+    let ear = amon.protocol.Vec3 {}
+    // Los dos destellos, cuadro a cuadro, y el del relámpago que sigue.
+    for bright in [1.0f64, 0.5, 0.1, 0.8, 0.3, 0.0] { g.thunder_of(1.5, bright, ear) }
+    let waits: Vec<f64> = []
+    for (wait, p) in g.sounds.later { if p.sound == Sound.THUNDER { waits.push(wait) } }
+    // El trueno y sus cuatro rebotes: nada suena antes del trueno.
+    assert g.sounds.queue.is_empty() && waits.len() == 5
+    let thunder = waits[4]
+    assert thunder >= 1.4 && thunder <= 6.0
+    for i in 0u64..4 { assert waits[i] > thunder }
+    g.thunder_of(2.5, 0.9, ear)
+    let all: u32 = 0
+    for (_, p) in g.sounds.later { if p.sound == Sound.THUNDER { all += 1 } }
+    assert all == 10
+}
+
+test "con varios fuegos se oyen los tres más cercanos" {
+    let g = playing_game()
+    for k in 0u32..5 { g.sounds.add_take(Sound.FIRE, 500 + k) }
+    let pieces: Vec<amon.protocol.BuildPiece> = []
+    for k in 0u32..6 { pieces.push(room_piece(10 + k, amon.protocol.PieceKind.FURNACE, 1, -24.0 + k.to_f64() * 4.0, amon.protocol.PieceState.ON)) }
+    tell(mut g, .BuildAdd { pieces }, 3000.0)
+    g.sounds.queue.clear()
+    for k in 0u32..3 { g.step_sky(4000.0 + k.to_f64() * 600.0) }
+    let heard: Vec<f64> = []
+    for p in g.sounds.queue { if p.sound == Sound.FIRE { heard.push(p.at.x.hypot(p.at.z)) } }
+    assert heard.len() == 3
+    for d in heard { assert d < 13.0 }
+}
+
+test "una toma larga abierta de a pedazos es la misma que de una vez" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("../assets/sounds/cosas.bin")?
+        let rows = read_packed(data)
+        let whole: Vec<f32> = []
+        unpack_take(data, rows[0], mut whole)
+        let parts: Vec<f32> = []
+        let at = Unpacking { index: rows[0].start }
+        let turns: u32 = 0
+        while !unpack_some(data, rows[0], mut at, 16_000, mut parts) { turns += 1 }
+        assert whole.len() > 100_000 && turns >= 6 && parts == whole
+    }
+}
