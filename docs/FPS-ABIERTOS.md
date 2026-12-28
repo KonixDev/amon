@@ -39,4 +39,4 @@ Son proyectos chicos y nuevos: valen por lo que se lee en el código, no por tra
 ## Qué quedó afuera
 
 - **Solo ideas, nunca código:** Quake III, ioquake3, OpenArena, Xonotic, Veloren (GPL). Los que no traen licencia, ni eso.
-- **Modelos:** las manos propias son mejores que las libres que encontramos. Sirven la jeringa y la venda de Sketchfab (CC BY: piden nombrar al autor) y el botiquín de Poly Haven (CC0). Hay que desconfiar de los que copian juegos comerciales con licencia libre puesta encima.
+- **Modelos:** las manos propias son mejores que las libres que encontramos. La jeringa y la venda de Sketchfab (CC BY: piden nombrar al autor) y el botiquín de Poly Haven (CC0) ya están en el juego (C-1297). Hay que desconfiar de los que copian juegos comerciales con licencia libre puesta encima.

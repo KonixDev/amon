@@ -160,6 +160,10 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   'models/props/parcel.glb': fixed(0.6, 0.4, 0.45),
   'models/props/fuel_can.glb': { limits: PLACED, script: 'placeables.py' },
   'models/weapons/assault_rifle.glb': arm,
+  // Curarse: se miran de cerca, y por dentro.
+  'models/weapons/syringe.glb': { limits: [6000, 1800, 420], script: 'arms.py' },
+  'models/weapons/bandage.glb': { limits: [4000, 1100, 300], script: 'arms.py' },
+  'models/weapons/medkit.glb': { limits: [14000, 3000, 700], script: 'arms.py' },
   'models/weapons/iodine.glb': { limits: [3000, 1000, 300], script: 'arms.py' },
   'models/props/military_crate.glb': { ...secured(1.1, 0.6, 0.6), ...LIDDED },
   'models/props/elite_crate.glb': { ...secured(1.1, 0.7, 0.65), ...LIDDED },

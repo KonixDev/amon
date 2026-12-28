@@ -579,6 +579,104 @@ def icon_charcoal():
     lumps("coal", 15, 0.036, 0.085, 0.085, 2, 0.75)
 
 
+# --- Curarse: las piezas que se mueven quedan como islas sueltas, y `gun_parts.blood` las separa por su caja. ----------------
+
+# La jeringa: metros por unidad del original, y a que altura del original estan los aros de los dedos.
+SYRINGE, RINGS = 0.0068, 2.75
+# Cuanto mas afuera arranca el embolo (en unidades del original): con la ventana llena.
+DRAWN = 1.2
+
+
+def syringe():
+    """Acostada, con la aguja para adelante y el origen entre los aros. El embolo arranca afuera y la ventana, llena."""
+    way = rot("X", 90)
+    barrel = scan("syringe", lambda n: "base" in n)
+    # Los vidrios son cuatro laminas opacas para este juego: se sacan, y por la ventana se ve el liquido.
+    drop_panes(barrel)
+    pump, dose = scan("syringe", lambda n: "pump" in n), scan("syringe", lambda n: "liquid" in n)
+    kit.place(pump, (0, 0, DRAWN))
+    lo, hi = kit.bounds(dose)
+    for v in dose.data.vertices:
+        v.co.z = lo.z + (v.co.z - lo.z) * (hi.z - lo.z + DRAWN) / (hi.z - lo.z)
+    for obj in (barrel, pump, dose):
+        kit.place(obj, (0, RINGS * SYRINGE, 0), way, SYRINGE)
+
+
+def drop_panes(obj):
+    import bmesh
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    seen, panes = set(), []
+    for first in bm.verts:
+        if first in seen:
+            continue
+        island, todo = [], [first]
+        seen.add(first)
+        while todo:
+            v = todo.pop()
+            island.append(v)
+            for e in v.link_edges:
+                w = e.other_vert(v)
+                if w not in seen:
+                    seen.add(w)
+                    todo.append(w)
+        lo, hi = min(v.co.z for v in island), max(v.co.z for v in island)
+        if abs(lo + 5.125) < 0.02 and abs(hi - 0.2212) < 0.02:
+            panes += island
+    if len(panes) != 80:
+        raise RuntimeError(f"Los vidrios de la jeringa eran 80 puntos y son {len(panes)}")
+    bmesh.ops.delete(bm, geom=panes, context="VERTS")
+    bm.to_mesh(obj.data)
+    bm.free()
+
+
+def roll(at, turn, scale):
+    """El rollo de venda; el original es de doce lados y se nota de cerca."""
+    import bpy
+    obj = scan("bandage_roll")
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.mesh.remove_doubles(threshold=1e-5)
+    bpy.ops.mesh.tris_convert_to_quads()
+    bpy.ops.object.mode_set(mode="OBJECT")
+    mod = obj.modifiers.new("round", "SUBSURF")
+    mod.levels = 1
+    bpy.ops.object.modifier_apply(modifier="round")
+    kit.shade(obj, 50)
+    return kit.place(obj, at, turn, scale)
+
+
+def bandage():
+    """El eje del rollo va de costado (X) y la punta suelta sale para adelante, por abajo."""
+    roll((0, 0, 0), rot("Z", 90), 0.036)
+
+
+BOX = 0.46
+
+
+def medkit():
+    """Apoyado: las trabas del lado de quien lo lleva y la bisagra del otro. Adentro, un rollo suelto que se saca y lo demas."""
+    scan("medical_box", scale=BOX)
+    floor = 0.0035
+    roll((-0.062, -0.022, floor + 0.0165), rot("Z", 90), 0.0205)
+    roll((-0.062, 0.030, floor + 0.0165), rot("Z", 84), 0.0205)
+    flat("paper", (0.52, 0.48, 0.38), 0.85)
+    flat("paper_band", (0.045, 0.16, 0.085), 0.8)
+    flat("amber", (0.20, 0.075, 0.018), 0.22)
+    flat("cap", (0.66, 0.65, 0.60), 0.5)
+    # Sobres de gasa apilados, un frasco acostado y una tela doblada.
+    for k, (x, y, turn) in enumerate(((0.012, 0.028, 4), (0.014, 0.024, -5), (0.010, 0.027, 2))):
+        z = floor + 0.004 + k * 0.0078
+        box((0.066, 0.052, 0.0070), (x, y, z), "paper", rot("Z", turn), 0.0014)
+        box((0.067, 0.012, 0.0072), (x, y, z), "paper_band", rot("Z", turn), 0.0008)
+    lay = rot("Y", 90)
+    lathe([(0, 0), (0.0125, 0), (0.0135, 0.0015), (0.0135, 0.040), (0.0120, 0.0440), (0.0085, 0.0465), (0.0085, 0.049)], "amber", (-0.012, -0.040, floor + 0.0135), lay, sides=20)
+    lathe([(0.0098, 0.0480), (0.0100, 0.0490), (0.0100, 0.0580), (0.0090, 0.0590), (0, 0.0592)], "cap", (-0.012, -0.040, floor + 0.0135), lay, sides=20)
+    for k in range(3):
+        box((0.040 - k * 0.002, 0.082 - k * 0.003, 0.0055), (0.078, 0.002, floor + 0.003 + k * 0.0060), "sack", rot("Z", (-3, 2, -1)[k]), 0.0022)
+
+
 # --- Recursos, municion y polvos, para la mano: lo mismo que muestra su icono, apoyado en la palma. -----------------------
 
 def palmful(build, wide, turn=None):

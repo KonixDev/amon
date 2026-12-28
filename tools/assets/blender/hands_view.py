@@ -1,6 +1,7 @@
 """Cada objeto en la mano, visto desde la cámara del juego, sin abrir el juego. Sirve para corregir los agarres:
 lee la tabla de `blood/entities/hands.blood` y las posturas de `viewmodel.blood`.
 Uso: blender -b -P hands_view.py -- <hands.glb sin comprimir> <carpeta con las armas sin comprimir> <salida.png> [objeto ...]
+La jeringa no está: sus dedos se arman en `hands.blood`, no son un clip del archivo.
 `APUNTANDO=1` dibuja la postura de apuntar; `LEJOS=1`, desde el costado."""
 import math
 import os
@@ -117,7 +118,7 @@ def hand(grip, base):
 
 # Lo que en el juego se arma con formas simples: medidas, centro y lugar (`fit_of`).
 BOXES = {
-    "ROCK": None, "MEDKIT": ((0.2, 0.13, 0.08), (-0.05, 0.035, -0.07)), "BANDAGE": ((0.07, 0.06, 0.06), (-0.015, 0.03, -0.03)),
+    "ROCK": None,
     "BUILDING_PLAN": ((0.18, 0.003, 0.126), (-0.06, 0.03, -0.055)), "WOOD": ((0.12, 0.09, 0.12), (0.0, 0.02, -0.03)),
 }
 

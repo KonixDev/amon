@@ -7,6 +7,7 @@ import type { Patch } from './glb.ts'
 import { CARD_COLORS, MODELS, type ModelSpec } from './limits.ts'
 import { ASSETS_DIR, ensureDir } from './paths.ts'
 import { modelGltf } from './polyhaven.ts'
+import { SHARED, sharedGltf } from './sketchfab.ts'
 
 const MATERIALS: Readonly<Record<string, Look>> = {
   wood: { source: 'rough_wood', saturation: 1.7, brightness: 0.78 },
@@ -111,6 +112,10 @@ const RECIPES: Readonly<Record<string, Recipe>> = {
   beacon: { scans: [], looks: ['gunmetal', 'worn'] },
   assault_rifle: { scans: [], looks: ['burnt', 'gunmetal', 'stock', 'worn'] },
   iodine: { scans: [], looks: [] },
+  // Curarse.
+  syringe: { scans: ['syringe'], looks: [] },
+  bandage: { scans: ['bandage_roll'], looks: [] },
+  medkit: { scans: ['medical_box', 'bandage_roll'], looks: ['sack'] },
   // Supervivencia (etapa 3).
   can: { scans: [], looks: ['ingot', 'sack'] },
   hot_can: { scans: [], looks: ['burnt', 'ingot'] },
@@ -181,6 +186,8 @@ export const PATCHES: Readonly<Record<string, readonly Patch[]>> = {
     { x: 4, y: 690, width: 17, height: 252, fromX: 21 }, { x: 526, y: 718, width: 18, height: 214, fromX: 550 },
     { x: 634, y: 448, width: 28, height: 92, fromX: 546 }, { x: 692, y: 460, width: 34, height: 94, fromX: 572 },
   ],
+  // «FIRST AID»: queda la cruz sola.
+  m_medical_box: [{ x: 204, y: 668, width: 48, height: 200, fromX: 256 }],
   m_military_crate_m_01: [{ x: 840, y: 806, width: 21, height: 207, fromX: 864 }],
 }
 
@@ -193,7 +200,7 @@ async function buildItems(script: string, jobs: readonly Job[]): Promise<void> {
   const raw = ensureDir(rawDir('items'))
   prepared ??= prepareMaterials(MATERIALS, raw)
   await prepared
-  await Promise.all([...new Set(jobs.flatMap(({ name }) => RECIPES[name]?.scans ?? []))].map((id) => modelGltf(id)))
+  await Promise.all([...new Set(jobs.flatMap(({ name }) => RECIPES[name]?.scans ?? []))].map((id) => id in SHARED ? sharedGltf(id) : modelGltf(id)))
   await Promise.all(jobs.map(({ name, limits }) => runBlender(script, [SOURCE_DIR, raw, name, limits.join(',')])))
   packing = packing.then(async () => {
     for (const { name, target } of jobs) {
@@ -230,6 +237,9 @@ export const HANDFULS = [
   'wood', 'stone', 'metal_ore', 'sulfur', 'cloth', 'metal', 'sulfur_powder', 'charcoal', 'gunpowder',
   'scrap', 'arrows', 'ammo_9mm', 'shell', 'ammo_762', 'leather', 'animal_fat',
 ] as const
+/** Lo de curarse. */
+export const CURES = ['syringe', 'bandage', 'medkit'] as const
+export const buildCures = (): Promise<void> => buildItems('arms.py', CURES.map((name) => ({ name, limits: MODELS[`models/weapons/${name}.glb`]?.limits ?? [], target: join(ASSETS_DIR, `models/weapons/${name}.glb`) })))
 export const buildHandfuls = (): Promise<void> => buildItems('arms.py', HANDFULS.map((name) => ({ name, limits: MODELS[`models/weapons/${name}.glb`]?.limits ?? [], target: join(ASSETS_DIR, `models/weapons/${name}.glb`) })))
 export const buildFood = (): Promise<void> => buildItems('arms.py', [...FOOD, ...MEALS].map((name) => ({ name, limits: MODELS[`models/weapons/${name}.glb`]?.limits ?? [], target: join(ASSETS_DIR, `models/weapons/${name}.glb`) })))
 export const buildArms = (): Promise<void> => buildAll('arms.py')

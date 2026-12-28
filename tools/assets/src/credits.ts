@@ -2,7 +2,8 @@ import { CLOTHES, GARMENTS } from './clothes.ts'
 import { CC_BY, ORIGINS } from './firstperson/origins.ts'
 import { type ArmsName, FIRST_PERSON, FIRST_PERSON_ARMS, type FirstPerson, originsOf } from './firstperson/weapons.ts'
 import { BLOOD_ICONS, RENDERED_ICONS, iconModel, SHEET_A_NAMES, SHEET_B_NAMES } from './icons.ts'
-import { itemSources } from './items.ts'
+import { CURES, itemSources } from './items.ts'
+import { SHARED } from './sketchfab.ts'
 import { GUARD_RANKS } from './guards.ts'
 import { MODELS } from './limits.ts'
 import { PEOPLE, type Person } from './player.ts'
@@ -180,6 +181,19 @@ function scanned(pattern: string, ids: readonly string[], changes: string): Cred
   return { pattern, origin: ph(...ids), author: [...authors].join(', '), license: CC0, changes }
 }
 
+/** Con un modelo de Sketchfab adentro: manda su licencia, que pide el nombre, el enlace y qué se cambió. `ids` = lo de Poly Haven que lleva además. */
+function shared(pattern: string, id: string, ids: readonly string[], changes: string): Credit {
+  const model = SHARED[id]
+  if (!model) throw new Error(`No está en SHARED: ${id}`)
+  const rest = ids.length > 0 ? scanned('', ids, '') : undefined
+  return {
+    pattern, origin: [`«${model.title}» ${model.page}`, ...(rest ? [rest.origin] : [])].join(' · '),
+    author: `${model.author}${rest ? ` (venda); ${rest.author} (caja y tela, ${CC0})` : ''}`,
+    license: CC_BY,
+    changes: `${changes}; tres niveles, WebP y Meshopt (tools/assets/blender/arms.py)`,
+  }
+}
+
 /** Primera persona (CC BY 4.0): título, autor y enlace de cada original, y qué se le cambió. */
 function animated(name: FirstPerson | ArmsName, changes: string): Credit {
   const origins = originsOf(name).map((file) => ORIGINS[file])
@@ -269,7 +283,10 @@ export const CREDITS: readonly Credit[] = [
   scanned('models/weapons/bow.glb', ['rough_wood', 'fabric_leather_02', 'hessian_230'], CODED),
   scanned('models/weapons/arrow.glb', ['rough_wood', 'fabric_leather_02', 'rock_face_03', 'rough_linen'], CODED),
   { pattern: 'models/weapons/berries.glb', origin: OWN, author: 'AMON', license: CC0, changes: 'Geometría hecha por código (tools/assets/blender/arms.py), en colores lisos; tres niveles, Meshopt' },
-  ...Object.entries(MODELS).filter(([path, spec]) => spec.script && !path.endsWith('/berries.glb')).map(([path]) =>
+  shared('models/weapons/syringe.glb', 'syringe', [], 'Acostada y a escala de la mano; sin los vidrios, con el émbolo afuera y la ventana llena; más clara'),
+  shared('models/weapons/bandage.glb', 'bandage_roll', [], 'A escala de la mano y con el doble de lados; las cruces rojas pasadas a verde y los avisos impresos borrados'),
+  shared('models/weapons/medkit.glb', 'bandage_roll', ['medical_box', 'hessian_230'], 'La caja, a escala de la mano y con su leyenda tapada; adentro, dos rollos de venda (con las cruces pasadas a verde), y gasas, frasco y tela hechos por código'),
+  ...Object.entries(MODELS).filter(([path, spec]) => spec.script && !path.endsWith('/berries.glb') && !(CURES as readonly string[]).includes(path.replace(/^.*\/|\.glb$/g, ''))).map(([path]) =>
     scanned(path, itemSources(path.replace(/^.*\/|\.glb$/g, '')), 'Armado y unido por código en este repo (tools/assets/blender) con escaneos y texturas del origen, reducidos y recoloreados; tres niveles, WebP y Meshopt' + (path.endsWith('/large_box.glb') ? '; leyendas pintadas tapadas' : ''))),
   scanned('models/props/loot_bag.glb', ['hessian_230'], CODED),
   scanned(RAIL_STATION_MODEL, RAIL_STATION_SOURCES, 'Edificio, andén, vías, locomotora, vagones y plantas hechos por código en este repo (tools/assets/blender/sites/rail_station.py); objetos chicos del origen reducidos y decolorados, 512 px, WebP y Meshopt'),

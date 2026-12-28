@@ -158,3 +158,174 @@ test "el que pidió menos movimiento no siente el envión de arrancar, frenar y 
     }
     assert much[0] > 0.010 && much[1] < much[0] * 0.35
 }
+
+test "la jeringa se vacía después de entrar la aguja, y la que sigue llena aparece con la mano fuera del cuadro" {
+    let v = ut_view(amon.protocol.ItemId.SYRINGE)
+    assert v.using.pressed() == 0.0 && v.parts[GunPart.PLUNGER].position().length() < 1e-9
+    v.use_item(1.0)
+    ut_run(mut v, 0.33)
+    // Primero entra la aguja y recién después baja el émbolo.
+    assert v.using.pressed() == 0.0
+    let last: f64 = 0.0
+    for _ in 0..40 {
+        ut_run(mut v, UT_STEP)
+        assert v.using.pressed() >= last
+        last = v.using.pressed()
+    }
+    assert last > 0.99 && (v.parts[GunPart.PLUNGER].position().z + STROKE).abs() < 5e-4
+    // Lo que queda del líquido está contra el fondo, y el émbolo no lo atraviesa.
+    let top = v.parts[GunPart.DOSE].point(amon.gfx.vec3(0.0, 0.0, -0.0263)).z
+    assert top > DOSE_END && top < DOSE_END + 0.002
+    let rest = v.hold.y
+    for _ in 0..48 {
+        let full = v.using.pressed() == 0.0
+        ut_run(mut v, UT_STEP)
+        // El cuadro en que cambia: la empuñadura, bien abajo.
+        if !full && v.using.pressed() == 0.0 { assert v.pivot.position().y < rest - 0.14 }
+    }
+    assert v.using.pressed() == 0.0
+}
+
+test "la aguja llega al antebrazo y no lo cruza de lado a lado" {
+    let v = ut_view(amon.protocol.ItemId.SYRINGE)
+    v.use_item(1.0)
+    ut_run(mut v, 0.50)
+    let tip = v.pivot.point(amon.gfx.vec3(0.0, 0.0, -NEEDLE_LONG))
+    let (way, over, front) = arm_axes()
+    let from = tip.sub(bare_arm().at.at)
+    let (tall, deep) = sleeve_at(from.dot(way))
+    let depth = (from.dot(over) / tall).hypot(from.dot(front) / deep)
+    assert depth < 1.0 && depth > 0.35 && from.dot(way) > 0.12 && from.dot(way) < 0.25
+}
+
+test "el botiquín se abre, el rollo sale en la mano y se cierra antes de volver" {
+    let v = ut_view(amon.protocol.ItemId.MEDKIT)
+    assert v.parts[GunPart.LID].position().length() < 1e-9 && v.seen[GunPart.ROLL]
+    v.use_item(4.0)
+    ut_run(mut v, 0.9)
+    // Abierta más de 90°: el borde de adelante quedó arriba y atrás de la bisagra.
+    let edge = v.parts[GunPart.LID].point(amon.gfx.vec3(0.0, 0.04, 0.08))
+    assert edge.y > 0.15 && edge.z < HINGE.z
+    // En el momento de cerrar la mano el rollo no salta.
+    let before = amon.gfx.Vec3 {}
+    let widest: f64 = 0.0
+    for k in 0..150 {
+        ut_run(mut v, UT_STEP)
+        if !v.seen[GunPart.ROLL] { break }
+        let now = v.pivot.mul(fit_of(v.item)).mul(v.parts[GunPart.ROLL]).point(ROLL_AT)
+        if k > 0 { widest = widest.max(now.distance(before)) }
+        before = now
+    }
+    assert widest > 0.004 && widest < 0.034
+    assert before.y < -0.20
+    ut_run(mut v, 0.6)
+    assert !v.seen[GunPart.ROLL]
+    ut_run(mut v, 1.05)
+    assert v.using.busy() && v.parts[GunPart.LID].point(amon.gfx.vec3(0.0, 0.04, 0.08)).distance(amon.gfx.vec3(0.0, 0.04, 0.08)) < 0.002
+}
+
+test "la venda da sus vueltas enteras, la tira va del brazo al rollo y cortada no queda nada colgado" {
+    let v = ut_view(amon.protocol.ItemId.BANDAGE)
+    v.use_item(2.0)
+    assert v.using.strip().is_none()
+    let last: f64 = 0.0
+    // Las dos puntas de la tira en el cuadro de antes: ninguna salta, y nace y muere sin largo.
+    let ends: Option<(amon.gfx.Vec3, amon.gfx.Vec3)> = .None
+    let longest: f64 = 0.0
+    for _ in 0..206 {
+        ut_run(mut v, UT_STEP)
+        assert v.using.wraps() >= last
+        last = v.using.wraps()
+        let now = ut_strip(v)
+        if now is .Some((a, b)) {
+            longest = longest.max(a.distance(b))
+            if ends is .Some((c, d)) { assert a.distance(c) < 0.030 && b.distance(d) < 0.034 } else { assert a.distance(b) < 0.030 }
+        } else if ends is .Some((c, d)) { assert c.distance(d) < 0.030 }
+        ends = now
+    }
+    assert longest > 0.05 && longest < 0.13
+    assert last == WRAPS.to_f64() && v.using.strip().is_none()
+    v = ut_view(amon.protocol.ItemId.BANDAGE)
+    v.use_item(2.0)
+    ut_run(mut v, 1.0)
+    v.set_using(false)
+    ut_run(mut v, 0.12)
+    assert v.using.strip().is_none()
+    ut_run(mut v, 0.2)
+    assert v.using.wraps() == 0.0
+}
+
+/// Las dos puntas de la tira, desde el ojo, como las dibuja `draw_wrap`.
+priv fn ut_strip(v: View) -> Option<(amon.gfx.Vec3, amon.gfx.Vec3)> {
+    let .Some((from, to, loose, torn)) = v.using.strip() else { return .None }
+    let edge = v.pivot.position().add(to)
+    .Some((from.lerp(edge, loose), edge.lerp(from, torn)))
+}
+
+test "las piezas de la jeringa y del botiquín salen del archivo" {
+    provide { std.sys.Host } {
+        for (item, wanted) in [(amon.protocol.ItemId.SYRINGE, [GunPart.PLUNGER, GunPart.DOSE]), (amon.protocol.ItemId.MEDKIT, [GunPart.LID, GunPart.ROLL])] {
+            let m = asset_model(item_path(item) ?? "")?
+            let found: [u64; 6] = [0; 6]
+            for part in lod_parts(m, 0) {
+                for (moves, g) in split_gun(item, m.geometry(m.meshes[part.mesh].primitives[part.primitive].clone())) { found[moves] += g.index.len() / 3 }
+            }
+            assert found[GunPart.BODY] > 500
+            for part in wanted { assert found[part] > 20 && found[part] < found[GunPart.BODY] * 4 }
+        }
+    }
+}
+
+test "terminar o cortar no hace saltar la tapa ni el rollo de la venda: llegan solos a su lugar" {
+    for (item, seconds, cut) in [
+        (amon.protocol.ItemId.SYRINGE, 1.0f64, 9.0f64), (amon.protocol.ItemId.SYRINGE, 1.0, 0.55), (amon.protocol.ItemId.BANDAGE, 2.0, 9.0), (amon.protocol.ItemId.BANDAGE, 2.0, 1.1),
+        (amon.protocol.ItemId.MEDKIT, 4.0, 9.0), (amon.protocol.ItemId.MEDKIT, 4.0, 1.6), (amon.protocol.ItemId.MEDKIT, 4.0, 2.6),
+    ] {
+        let v = ut_view(item)
+        v.use_item(seconds)
+        let clock: f64 = 0.0
+        let last = ut_spots(v)
+        while clock < seconds + 0.1 {
+            ut_run(mut v, UT_STEP)
+            clock += UT_STEP
+            if clock > cut { v.set_using(false) }
+            let now = ut_spots(v)
+            for k in 0u64..4 { assert now[k].distance(last[k]) < 0.045 }
+            last = now
+        }
+        assert !v.using.busy()
+    }
+}
+/// Un punto alejado del eje de cada pieza, en los ejes del objeto. El rollo del botiquín tiene su prueba, abajo.
+priv fn ut_spots(v: View) -> [amon.gfx.Vec3; 4] {
+    let none = amon.gfx.Vec3 {}
+    match v.item {
+        amon.protocol.ItemId.SYRINGE => [v.parts[GunPart.PLUNGER].point(none), v.parts[GunPart.DOSE].point(amon.gfx.vec3(0.0, 0.0, -0.0263)), none, none]
+        amon.protocol.ItemId.MEDKIT => [v.parts[GunPart.LID].point(amon.gfx.vec3(0.0, 0.04, 0.03)), none, none, none]
+        _ => [v.using.unrolled().point(amon.gfx.vec3(0.0, 0.029, 0.0)), none, none, none]
+    }
+}
+
+test "cortado con el rollo del botiquín en la mano, se va con ella y no vuelve de golpe a la caja abierta" {
+    let v = ut_view(amon.protocol.ItemId.MEDKIT)
+    v.use_item(4.0)
+    ut_run(mut v, 1.7)
+    v.set_using(false)
+    let last = v.pivot.mul(fit_of(v.item)).mul(v.parts[GunPart.ROLL]).point(ROLL_AT)
+    for _ in 0..26 {
+        ut_run(mut v, UT_STEP)
+        assert v.using.busy() && v.seen[GunPart.ROLL]
+        let now = v.pivot.mul(fit_of(v.item)).mul(v.parts[GunPart.ROLL]).point(ROLL_AT)
+        assert now.distance(last) < 0.05
+        last = now
+    }
+    // Y si ya lo había gastado, no aparece hasta que la tapa cerró.
+    v = ut_view(amon.protocol.ItemId.MEDKIT)
+    v.use_item(4.0)
+    ut_run(mut v, 2.6)
+    v.set_using(false)
+    ut_run(mut v, 0.15)
+    assert v.using.busy() && !v.seen[GunPart.ROLL]
+    ut_run(mut v, 0.15)
+    assert !v.using.busy() && v.seen[GunPart.ROLL] && v.parts[GunPart.LID].point(amon.gfx.vec3(0.0, 0.04, 0.08)).distance(amon.gfx.vec3(0.0, 0.04, 0.08)) < 1e-6
+}

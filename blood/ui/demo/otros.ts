@@ -2,10 +2,11 @@
  * Lo que uno le ve hacer al otro, en una partida de verdad: servidor Blood y dos Chrome, los dos con 100 ms de ida y vuelta.
  * Ana hace cosas y Beto la mira; se graba la pantalla de Beto (o la de Ana, con `--propio`).
  *
- *   AMON_SERVIDOR=<binario> [AMON_CLIENT=<cliente>] bun blood/ui/demo/otros.ts <carpeta> <golpes|usar|tocar|pelea|recargas|caer|medir> [--propio] [--ropa] [--agachada]
+ *   AMON_SERVIDOR=<binario> [AMON_CLIENT=<cliente>] bun blood/ui/demo/otros.ts <carpeta> <golpes|usar|curarse|tocar|pelea|recargas|caer|medir> [--propio] [--ropa] [--agachada]
  *
  *   golpes   piedra, hacha, pico, machete, lanza y antorcha contra un árbol
  *   usar     comer, tomar, vendarse, inyectarse y el botiquín; y una venda cortada a la mitad
+ *   curarse  venda, jeringa y botiquín: en la mano, mirándolos de cerca (X) y usándolos
  *   tocar    forzar una caja, abrirla, levantar una bolsa y colocar un cofre
  *   pelea    Beto le pega a Ana de frente, de costado y de atrás hasta matarla, con una pared a su espalda
  *   recargas las ocho armas de a una, y dos cortadas a la mitad; anota los ruidos que le llegan a Beto. `--resto`: subfusil y caño
@@ -18,11 +19,12 @@ import { Database } from 'bun:sqlite'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { Page } from 'playwright'
+import type { ItemId } from '../../../shared/src/protocol/enums.ts'
 import type { Spot } from '../../../tools/e2e/src/lib.ts'
 
 process.env['AMON_CLIENT'] ??= resolve(import.meta.dir, '../../dist/client')
 if (!process.env['AMON_SERVIDOR']) throw new Error('falta AMON_SERVIDOR: el binario del servidor Blood')
-const { createInventory } = await import('../../../shared/src/game/index.ts')
+const { ITEMS, createInventory } = await import('../../../shared/src/game/index.ts')
 const { TestServer, check, closeAll, eventually, lookAt, scenario, select, stateOf, use } = await import('../../../tools/e2e/src/lib.ts')
 const { enter, slowWire } = await import('./reloj.ts')
 
@@ -68,7 +70,11 @@ async function tree(): Promise<Prop> {
 
 const bag = (items: readonly (readonly [number, number, number?])[]): ReturnType<typeof createInventory> => {
   const out = createInventory(30)
-  items.forEach(([item, count, extra], i) => { out[i] = { item: item as never, count, extra: extra ?? 0 } })
+  items.forEach(([item, count, extra], i) => {
+    // El servidor descarta la casilla pasada de su tope y el video sale sin nada en la mano.
+    if (count > ITEMS[item as ItemId].maxStack) throw new Error(`en una casilla no entran ${count} del objeto ${item}`)
+    out[i] = { item: item as never, count, extra: extra ?? 0 }
+  })
   return out
 }
 const at = (p: Prop, turn: number, away: number): Spot => ({ x: p.x + Math.sin(turn) * away, y: p.y + 0.8, z: p.z + Math.cos(turn) * away, yaw: turn })
@@ -172,6 +178,25 @@ async function uses(target: Prop): Promise<void> {
       await t.ana.waitForTimeout(1100)
     }
     await t.ana.waitForTimeout(500)
+  })
+}
+
+async function cures(target: Prop): Promise<void> {
+  const t = await both(target, bag([[Item.bandage, 4], [Item.syringe, 2], [Item.medkit, 1]]), { hp: 4, look: 2.5, away: 2.1 })
+  // De espaldas al árbol: se ve el campo detrás de las manos.
+  const s = await stateOf(t.ana)
+  if (own) await lookAt(t.ana, s.x + 3, s.y + 1.0, s.z + 9)
+  await film(watched(t), `curarse${suffix}`, async () => {
+    for (const [slot, ms] of [[0, 2500], [1, 1500], [2, 4500]] as const) {
+      await select(t.ana, slot)
+      await t.ana.waitForTimeout(700)
+      if (own) {
+        await t.ana.keyboard.press('x')
+        await t.ana.waitForTimeout(2700)
+      }
+      await use(t.ana)
+      await t.ana.waitForTimeout(ms)
+    }
   })
 }
 
@@ -319,6 +344,7 @@ const target = await tree()
 await scenario(`otros ${mode}`, [server], async () => {
   if (mode === 'golpes') await blows(target)
   else if (mode === 'usar') await uses(target)
+  else if (mode === 'curarse') await cures(target)
   else if (mode === 'tocar') await touches(target)
   else if (mode === 'pelea') await fight(target)
   else if (mode === 'recargas') await reloads(target)

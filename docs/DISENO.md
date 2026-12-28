@@ -12,7 +12,7 @@ Supervivencia multijugador en primera persona, PvE y PvP, con mundo grande y per
 |---|---|---|---|
 | Dónde corre | Navegador, sin instalar | **Programa instalable en Windows**; el navegador queda para desarrollo, pruebas y entrar por la red local | Lo pide el pedido nuevo. Con Electron es el mismo código, no dos juegos |
 | Mundo | Una isla | **4 × 4 km por defecto (2, 4 u 8)**, cargado por sectores | «Mundos muy grandes que carguen rápido» |
-| Arte | Código o CC0 | CC0 escaneado + generado con código + imágenes de Nano Banana 3 | Autorizado en el pedido nuevo |
+| Arte | Código o CC0 | CC0 escaneado + modelos CC BY con su autor en los créditos + generado con código + imágenes de Nano Banana 3 | Autorizado en el pedido nuevo |
 | Contenido | Un enemigo simple | Animales, bots armados, monumentos, drops, mesa de trabajo, reciclador | Pedido nuevo |
 
 Todo lo demás del primer pedido sigue vigente, también el orden de etapas y los criterios de «está terminado».

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { ItemId } from '@amon/shared/protocol'
 import sharp from 'sharp'
 import { CREDITS, creditsMarkdown, matches } from '../src/credits.ts'
+import { SHARED } from '../src/sketchfab.ts'
 import { GARMENTS } from '../src/clothes.ts'
 import { BLOOD_ICONS, ICON_SIZE, MAX_ICONS_BYTES, RENDERED_ICONS, SHEET_NAMES } from '../src/icons.ts'
 import { CC_BY, ORIGINS } from '../src/firstperson/origins.ts'
@@ -42,15 +43,15 @@ describe('créditos', () => {
   test('lo que pide nombrar al autor lleva título, enlace y cambios, y está en los créditos del juego', async () => {
     const shown = await Bun.file(join(REPO_DIR, 'blood/ui/textos.blood')).text()
     const named = CREDITS.filter((credit) => credit.license.includes('CC BY'))
-    expect(named.map((credit) => credit.pattern).sort()).toEqual(files.filter((path) => path.startsWith('models/firstperson/')))
+    expect(named.map((credit) => credit.pattern).sort()).toEqual(files.filter((path) => path.startsWith('models/firstperson/') || /^models\/weapons\/(bandage|medkit|syringe)\.glb$/.test(path)))
     for (const credit of named) {
       expect([credit.pattern, credit.license]).toEqual([credit.pattern, CC_BY])
       expect(credit.origin).toMatch(/^«[^»]+» https:\/\/sketchfab\.com\/3d-models\/\S+/)
       expect([credit.pattern, credit.changes.length > 60]).toEqual([credit.pattern, true])
     }
     expect(shown).toContain('creativecommons.org/licenses/by/4.0')
-    for (const page of ['bumstrum', 'Lyndschoko', 'MadeByYeshe', 'Moony_State', 'ccransh']) expect(shown).toContain(`sketchfab.com/${page}`)
-    for (const { title, author } of Object.values(ORIGINS)) expect([title, shown.includes(title), shown.includes(author)]).toEqual([title, true, true])
+    for (const page of ['bumstrum', 'Lyndschoko', 'MadeByYeshe', 'Moony_State', 'ccransh', 'Tactical_Beard']) expect(shown).toContain(`sketchfab.com/${page}`)
+    for (const { title, author } of [...Object.values(ORIGINS), ...Object.values(SHARED)]) expect([title, shown.includes(title), shown.includes(author)]).toEqual([title, true, true])
   })
 
   test('ninguna fila sobra y el .md está al día', async () => {

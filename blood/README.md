@@ -230,6 +230,12 @@ bun blood/entities/demo/correr.ts /tmp/amon-manos --lamina                      
 bun blood/entities/demo/correr.ts /tmp/amon-manos --usar 60,8,28 --que=0          # 1 mirarlo, 2 sacarlo, 3 guardarlo, 4 que lo corten
 ```
 
+**Curarse** (`uses.blood`): la jeringa, la venda y el botiquín son modelos de verdad, con piezas que se mueven (`part_of`, en `gun_parts.blood`): émbolo y líquido, tapa, y el rollo que sale en la mano. Los dedos de la jeringa y el pulgar que empuja se arman en `hands.blood` desde el agarre `draw`. La venda puesta y la tira hasta el rollo las dibuja `draw_wrap`, con la tela del mismo modelo. En una partida, con video:
+
+```sh
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/otros.ts /tmp/amon-otros curarse --propio      # sin --propio, visto por otro
+```
+
 ## Cajas, puertas y bolsas
 
 ```sh
