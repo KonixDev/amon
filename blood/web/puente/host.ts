@@ -1,6 +1,7 @@
 /** Lo que declara `web/host.blood`, función por función. Un puntero llega como i32: `Module.bytes/copy/text` lo acomodan. */
 import { gpuSpeed } from './placa.ts'
 import type { DomView } from './dom.ts'
+import type { Photo } from './foto.ts'
 import type { GlImage } from './gl.ts'
 import type { Import, Module } from './modulo.ts'
 import type { Pace } from './ritmo.ts'
@@ -88,6 +89,8 @@ export interface Page {
   worker: Promise<WebAssembly.Module>
   /** Sin WebGL2 no se puede jugar. */
   hasGl: boolean
+  /** Modo foto: captura y grabación. */
+  photo: Photo
   failed: (detail: string) => void
 }
 
@@ -118,7 +121,7 @@ export async function download(url: string): Promise<ArrayBuffer> {
 }
 
 /** Solo en la página. */
-export function pageHost(module: () => Module, blobs: Blobs, { canvas, dom, audio, images, pace, worker, hasGl, failed }: Page) {
+export function pageHost(module: () => Module, blobs: Blobs, { canvas, dom, audio, images, pace, worker, hasGl, photo, failed }: Page) {
   const sockets = new Map<number, WebSocket>()
   let workers: Worker[] = []
   let lastImage = 0
@@ -307,5 +310,7 @@ export function pageHost(module: () => Module, blobs: Blobs, { canvas, dom, audi
       const from = pointer >>> 0
       dom.apply(module().bytes().subarray(from, from + (size >>> 0)))
     },
+    web_photo_capture: (width: number, height: number) => photo.capture(width >>> 0, height >>> 0),
+    web_photo_record: (on: number, width: number, height: number) => photo.record(on !== 0, width >>> 0, height >>> 0),
   } satisfies Record<string, Import>
 }

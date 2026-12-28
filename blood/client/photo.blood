@@ -1,0 +1,294 @@
+/// Modo foto dentro de la partida: la cámara se suelta del cuerpo y vuela, sin HUD ni manos. El cuerpo sigue en el juego
+/// y puede recibir daño. Con otros jugadores no se aleja más de unos metros ni atraviesa paredes; de administrador o solo,
+/// vuela libre. Lo que se cambia acá (hora, clima, desenfoque) es solo de esta pantalla.
+namespace amon.client
+
+/// Metros a los que la cámara puede alejarse del cuerpo en una partida con otros.
+pub const PHOTO_REACH: f64 = 4.5
+/// Metros por segundo volando despacio y con Shift.
+const PHOTO_SPEED: f64 = 3.5
+const PHOTO_FAST: f64 = 12.0
+/// Cuánto se separa de una pared para no tocarla.
+const PHOTO_SKIN: f64 = 0.18
+pub const PHOTO_BLUR_STRENGTH: f64 = 1.0
+
+@derive(Copy)
+priv struct PhotoKeys {
+    forward: bool = false
+    back: bool = false
+    left: bool = false
+    right: bool = false
+    up: bool = false
+    down: bool = false
+    fast: bool = false
+}
+
+pub struct Photo {
+    pub on: bool = false
+    pub frame: u8 = 0
+    pub day: f64 = 0.42
+    pub weather: u8 = 0
+    pub blur: bool = false
+    pub focus: u8 = 2
+    pub res: u8 = 0
+    pub hide: bool = false
+    pub recording: bool = false
+    pub record_started: f64 = 0.0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub yaw: f64 = 0.0
+    pub pitch: f64 = 0.0
+    pub roll: f64 = 0.0
+    pub fov: f64 = 75.0
+    /// Hacia dónde mira el cuerpo mientras la cámara se va.
+    pub body_yaw: f64 = 0.0
+    /// La cámara no se puede alejar ni atravesar paredes.
+    pub restricted: bool = true
+    pub can_free: bool = false
+    /// Pedido de captura para el próximo cuadro y los dos cuadros en que se dibuja a otro tamaño.
+    pub capture_pending: bool = false
+    pub capturing: bool = false
+    pub restore_capture: bool = false
+    /// Hay que pedirle al puente que corte la grabación (al salir, morir o terminar la partida).
+    pub stop_recording: bool = false
+    /// Último golpe recibido: si cambia mientras está abierto, se sale solo.
+    pub hurt_seen: u32 = 0
+    pub message: str = ""
+    pub message_until: f64 = 0.0
+    priv keys: PhotoKeys = PhotoKeys {}
+    priv scratch: amon.sim.Scratch = amon.sim.Scratch {}
+}
+
+priv fn axis(plus: bool, minus: bool) -> f64 { (if plus { 1.0 } else { 0.0 }) - (if minus { 1.0 } else { 0.0 }) }
+
+/// ¿Puede volar sin los límites de la partida? Administrador volando (`/fly`) o nadie más jugando.
+pub fn Game.photo_free(g: Game) -> bool {
+    if g.predictor.state.flying { return true }
+    for r in g.remotes {
+        if r.rank == 0 && r.vendor.is_none() { return false }
+    }
+    true
+}
+
+pub fn Game.photo_enter(mut g: Game, now: f64) {
+    if g.photo.on || !g.running || g.dead { return }
+    let s = g.predictor.state
+    let p = g.photo.clone()
+    p.on = true
+    p.x = s.x
+    p.y = s.y + amon.sim.eye_height(s.crouching)
+    p.z = s.z
+    p.yaw = g.controls.yaw
+    p.pitch = g.controls.pitch
+    p.roll = 0.0
+    p.fov = g.fov_chosen
+    p.body_yaw = g.controls.yaw
+    p.day = g.day
+    p.weather = 0
+    p.focus = 2
+    p.hide = false
+    p.recording = false
+    p.record_started = 0.0
+    p.capture_pending = false
+    p.stop_recording = false
+    p.hurt_seen = g.hurt_serial
+    p.message = ""
+    p.message_until = 0.0
+    p.keys = PhotoKeys {}
+    p.can_free = g.photo_free()
+    p.restricted = !p.can_free
+    g.ui.panel = .None
+    g.ui.crafting = false
+    g.ui.code = .None
+    g.ui.menu_piece = .None
+    g.controls.release()
+    g.controls.pause(false)
+    g.lock = .Some(false)
+    g.cancel_blow()
+    g.strikes.spot = .None
+    g.ui.lifting = false
+    g.ui.target = .None
+    g.preview = .None
+    for e in mut g.entities { e.set_ghost(.None) }
+    g.photo = p
+    g.photo_sync(now)
+}
+
+pub fn Game.photo_exit(mut g: Game, now: f64) {
+    if !g.photo.on { return }
+    g.photo.on = false
+    if g.photo.recording { g.photo.stop_recording = true }
+    g.photo.recording = false
+    g.photo.record_started = 0.0
+    g.photo.capture_pending = false
+    g.photo.keys = PhotoKeys {}
+    g.photo.message = ""
+    g.photo.message_until = 0.0
+    for e in mut g.entities {
+        e.remove_player(g.player_id)
+        e.set_torch(g.ui.torch)
+        e.set_held(g.fire.item, !g.dead)
+    }
+    for v in mut g.scene.world.views {
+        v.set_day(g.day)
+        v.set_weather(0)
+        v.set_roll(0.0)
+        v.set_aim(0.0)
+    }
+    let _ = now
+}
+
+/// Una tecla mientras está abierto: las del cuerpo para mover la cámara. Devuelve `true` si era para volar.
+pub fn Game.photo_key(mut g: Game, code: str, down: bool) -> bool {
+    if !g.photo.on { return false }
+    let keys = g.controls.keys
+    if code == keys[amon.ui.Key.FORWARD.to_u64()] { g.photo.keys.forward = down }
+    else if code == keys[amon.ui.Key.BACK.to_u64()] { g.photo.keys.back = down }
+    else if code == keys[amon.ui.Key.LEFT.to_u64()] { g.photo.keys.left = down }
+    else if code == keys[amon.ui.Key.RIGHT.to_u64()] { g.photo.keys.right = down }
+    else if code == keys[amon.ui.Key.JUMP.to_u64()] || code == "Space" { g.photo.keys.up = down }
+    else if code == keys[amon.ui.Key.CROUCH.to_u64()] { g.photo.keys.down = down }
+    else if code == keys[amon.ui.Key.RUN.to_u64()] || code == "ShiftLeft" || code == "ShiftRight" { g.photo.keys.fast = down }
+    else { return false }
+    true
+}
+
+pub fn Game.photo_blur_keys(mut g: Game) { g.photo.keys = PhotoKeys {} }
+
+/// Con el mouse tomado: la cámara mira, el cuerpo no.
+pub fn Game.photo_pointer(mut g: Game, dx: f64, dy: f64) {
+    if !g.photo.on || !(dx.is_finite() && dy.is_finite()) { return }
+    if dx.abs() > 600.0 || dy.abs() > 600.0 { return }
+    let turn = 0.0022 * g.controls.speed
+    g.photo.yaw -= dx * turn
+    g.photo.pitch = (g.photo.pitch - dy * (if g.controls.inverted { -turn } else { turn })).clamp(-1.55, 1.55)
+}
+
+/// Un control del panel. Capturar y grabar los maneja la app con el puente.
+pub fn Game.photo_set(mut g: Game, id: u8, value: f64, now: f64) {
+    if !g.photo.on || !value.is_finite() { return }
+    match id {
+        amon.ui.PhotoOpt.FRAME => { g.photo.frame = value.max(0.0).min(3.0).to_u8() }
+        amon.ui.PhotoOpt.FOV => { g.photo.fov = value.max(20.0).min(110.0) }
+        amon.ui.PhotoOpt.ROLL => { g.photo.roll = value.max(-0.25).min(0.25) }
+        amon.ui.PhotoOpt.DAY => { g.photo.day = value.max(0.0).min(1.0) }
+        amon.ui.PhotoOpt.WEATHER => { g.photo.weather = value.max(0.0).min(3.0).to_u8() }
+        amon.ui.PhotoOpt.BLUR => { g.photo.blur = value > 0.5 }
+        amon.ui.PhotoOpt.FOCUS => { g.photo.focus = value.max(0.0).min(4.0).to_u8() }
+        amon.ui.PhotoOpt.RES => { g.photo.res = value.max(0.0).min(1.0).to_u8() }
+        amon.ui.PhotoOpt.HIDE => { g.photo.hide = !g.photo.hide }
+        _ => {}
+    }
+    let _ = now
+}
+
+pub fn Game.photo_note(mut g: Game, text: str, now: f64, ms: f64) {
+    g.photo.message = text.clone()
+    g.photo.message_until = now + ms
+}
+
+priv fn Game.photo_move(mut g: Game, dx: f64, dy: f64, dz: f64, bx: f64, by: f64, bz: f64, free: bool) {
+    let p = g.photo.clone()
+    let tx = p.x + dx
+    let ty = p.y + dy
+    let tz = p.z + dz
+    if !free {
+        let ox = tx - bx
+        let oy = ty - by
+        let oz = tz - bz
+        let away = (ox * ox + oy * oy + oz * oz).sqrt()
+        if away > PHOTO_REACH {
+            let k = PHOTO_REACH / away
+            tx = bx + ox * k
+            ty = by + oy * k
+            tz = bz + oz * k
+        }
+        // Si venía volando libre (o el cuerpo se movió), no se frena en una pared que ya quedó atrás:
+        // se la trae al radio permitido alrededor del cuerpo de una vez.
+        let sx = p.x - bx
+        let sy = p.y - by
+        let sz = p.z - bz
+        let start = (sx * sx + sy * sy + sz * sz).sqrt()
+        if start > PHOTO_REACH + 1e-6 {
+            g.photo.x = tx
+            g.photo.y = ty
+            g.photo.z = tz
+            return
+        }
+        let rx = tx - p.x
+        let ry = ty - p.y
+        let rz = tz - p.z
+        let dist = (rx * rx + ry * ry + rz * rz).sqrt()
+        if dist > 1e-6 {
+            let ray = amon.sim.ray_between(p.x, p.y, p.z, tx, ty, tz)
+            let hit = amon.sim.RayHit {}
+            amon.sim.reset_hit(mut hit)
+            let touched = amon.sim.raycast_world(mut g.scene.world, ray, mut hit, mut g.photo.scratch)
+            if touched && hit.distance < dist {
+                let stop = (hit.distance - PHOTO_SKIN).max(0.0)
+                let k = stop / dist
+                tx = p.x + rx * k
+                ty = p.y + ry * k
+                tz = p.z + rz * k
+            }
+        }
+    } else {
+        let half = g.scene.world.side / 2.0 - 1.0
+        tx = tx.max(-half).min(half)
+        tz = tz.max(-half).min(half)
+        ty = ty.max(-200.0).min(400.0)
+    }
+    g.photo.x = tx
+    g.photo.y = ty
+    g.photo.z = tz
+}
+
+/// Cada cuadro con el modo abierto: vuelo, límites y salida automática si lo atacan o muere.
+pub fn Game.photo_step(mut g: Game, dt: f64, now: f64) {
+    if !g.photo.on { return }
+    if g.dead || g.ui.death.is_some() || g.hurt_serial != g.photo.hurt_seen {
+        g.photo_exit(now)
+        return
+    }
+    let free = g.photo_free()
+    g.photo.can_free = free
+    g.photo.restricted = !free
+    let k = g.photo.keys
+    let step = (if k.fast { PHOTO_FAST } else { PHOTO_SPEED }) * dt.max(0.0).min(0.1)
+    let forward = axis(k.forward, k.back)
+    let side = axis(k.right, k.left)
+    let lift = axis(k.up, k.down)
+    let s = g.predictor.state
+    let bx = s.x
+    let by = s.y + amon.sim.eye_height(s.crouching)
+    let bz = s.z
+    if forward == 0.0 && side == 0.0 && lift == 0.0 {
+        // Quieta, pero si el cuerpo se fue la cámara no se queda atrás.
+        if !free {
+            let away = ((g.photo.x - bx) * (g.photo.x - bx) + (g.photo.y - by) * (g.photo.y - by) + (g.photo.z - bz) * (g.photo.z - bz)).sqrt()
+            if away > PHOTO_REACH { g.photo_move(0.0, 0.0, 0.0, bx, by, bz, false) }
+        }
+        return
+    }
+    let (sin, cos) = g.photo.yaw.sin_cos()
+    let flat = g.photo.pitch.cos() * forward
+    let dx = (-sin * flat + cos * side) * step
+    let dz = (-cos * flat - sin * side) * step
+    let dy = (g.photo.pitch.sin() * forward + lift) * step
+    g.photo_move(dx, dy, dz, bx, by, bz, free)
+}
+
+/// Lo que la interfaz muestra del modo foto.
+pub fn Game.photo_sync(mut g: Game, now: f64) {
+    let free = g.photo_free()
+    g.photo.can_free = free
+    g.photo.restricted = !free
+    let p = g.photo.clone()
+    let elapsed = if p.recording { ((now - p.record_started) / 1000.0).max(0.0) } else { 0.0 }
+    g.ui.photo = amon.ui.PhotoView {
+        on: p.on, hide: p.hide, frame: p.frame, day: p.day, weather: p.weather, fov: p.fov, roll: p.roll, blur: p.blur,
+        focus: p.focus, res: p.res, recording: p.recording, elapsed, message: if now < p.message_until { p.message.clone() } else { "" },
+        restricted: p.restricted,
+    }
+}

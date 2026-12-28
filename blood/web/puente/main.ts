@@ -1,5 +1,6 @@
 /** Arma la página, levanta `client.wasm` y le pasa lo que hace la persona. No decide nada del juego. */
 import { DomView } from './dom.ts'
+import { Photo } from './foto.ts'
 import { createGl } from './gl.ts'
 import type { GlImage } from './gl.ts'
 import { Blobs, commonHost, download, pageHost } from './host.ts'
@@ -103,7 +104,8 @@ async function start(): Promise<void> {
     console.error(error)
     hasGl = false
   }
-  const host = pageHost(current, blobs, { canvas, dom, audio, images, pace, worker, hasGl, failed: crashed })
+  const photo = new Photo(canvas, audio, (code) => { try { module?.query('photo_note', [code]) } catch {} })
+  const host = pageHost(current, blobs, { canvas, dom, audio, images, pace, worker, hasGl, photo, failed: crashed })
   const absent = new Set<string>()
   const imports = importsFor(compiled, { ...commonHost(current, blobs), ...host, ...gl }, (name) => {
     if (!absent.has(name) && (hasGl || !name.startsWith('gl_'))) console.error(`[puente] falta ${name}`)
@@ -121,6 +123,7 @@ async function start(): Promise<void> {
   exposeForTests(app, query.get('prueba') === '1')
   pace.start((now) => {
     app.send('amon_frame', now)
+    photo.afterFrame()
     return app.alive
   })
 }
