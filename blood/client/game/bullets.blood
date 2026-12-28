@@ -180,9 +180,9 @@ pub fn Game.bullet_told(mut g: Game, kind: u8, pos: amon.protocol.Vec3, now: f64
     true
 }
 
-/// Cuánto más adentro que su choque está la cara que se ve de una pared: el marco llega al borde, las tablas y la chapa no.
+/// Cuánto más adentro que su choque está la cara que se ve de una pared en `at`: el marco llega al borde, las tablas y la chapa no.
 /// Medido en `models/build`, hasta lo que más sobresale de las tablas y de las ondas: el frente (+z) no es igual al fondo.
-fn skin_depth(p: amon.protocol.BuildPiece, normal: amon.gfx.Vec3) -> f64 {
+fn skin_depth(p: amon.protocol.BuildPiece, normal: amon.gfx.Vec3, at: amon.protocol.Vec3) -> f64 {
     match p.piece {
         amon.protocol.PieceKind.WALL | amon.protocol.PieceKind.HALF_WALL | amon.protocol.PieceKind.DOOR_FRAME | amon.protocol.PieceKind.WINDOW_FRAME => {}
         _ => { return 0.0 }
@@ -190,12 +190,41 @@ fn skin_depth(p: amon.protocol.BuildPiece, normal: amon.gfx.Vec3) -> f64 {
     let facing = normal.x * p.yaw.sin() + normal.z * p.yaw.cos()
     if facing.abs() < 0.9 { return 0.0 }
     match p.tier {
-        amon.protocol.Tier.WOOD => if facing > 0.0 { 0.105 } else { 0.022 }
+        amon.protocol.Tier.WOOD => if facing > 0.0 { beam_depth(p.piece, (at.x - p.pos.x) * p.yaw.cos() - (at.z - p.pos.z) * p.yaw.sin(), at.y - p.pos.y) ?? 0.105 } else { 0.022 }
         // Atrás tiene parches que llegan al borde.
         amon.protocol.Tier.METAL => if facing > 0.0 { 0.095 } else { 0.0 }
         amon.protocol.Tier.TWIG => if facing > 0.0 { 0.06 } else { 0.05 }
         _ => 0.02
     }
+}
+
+/// El armazón que sobresale en el frente de una pared de madera (`wood_wall`, en `tools/assets/blender/pieces.py`): `x` desde el medio e
+/// `y` desde el piso, en metros. Sin esto, la viga tapa la marca, que queda apoyada en las tablas de atrás. Vigas y marcos llegan al
+/// borde del choque; las diagonales van más adentro.
+priv fn beam_depth(piece: u8, x: f64, y: f64) -> Option<f64> {
+    let tall = piece != amon.protocol.PieceKind.HALF_WALL
+    let whole = !tall || piece == amon.protocol.PieceKind.WALL
+    let side = x.abs()
+    let top = if tall { 2.93 } else { 1.43 }
+    // Travesaños y parantes.
+    if y < 0.14 || y > top - 0.07 || (tall && (y - 1.5).abs() < 0.07) || side > 1.36 || (whole && side < 0.07) { return .Some(0.0) }
+    if !whole { return if around_hole(piece == amon.protocol.PieceKind.WINDOW_FRAME, side, y) { .Some(0.0) } else { .None } }
+    // Diagonales, una por paño: abajo se abren hacia arriba y en el paño alto se cierran.
+    let low = y < 1.5
+    let from = if low { 0.15 } else { 1.58 }
+    let to = if !tall { 1.35 } else if low { 1.42 } else { 2.85 }
+    let part = ((y - from) / (to - from)).max(0.0).min(1.0)
+    let middle = 0.715 + (if low { part - 0.5 } else { 0.5 - part }) * 1.22
+    let lean = (1.22f64).hypot(to - from) / (to - from)
+    if (side - middle).abs() < 0.055 * lean { .Some(0.045) } else { .None }
+}
+
+/// Lo que rodea el hueco de una puerta o una ventana: jambas, dintel, antepecho y los dos listones de abajo.
+priv fn around_hole(window: bool, side: f64, y: f64) -> bool {
+    let half = (if window { amon.game.WINDOW_WIDTH } else { amon.game.DOOR_WIDTH }) / 2.0
+    let from = if window { amon.game.WINDOW_SILL - 0.1 } else { 0.0 }
+    if side > half { return side < half + 0.131 && y > from && y < 2.33 }
+    (y > 2.2 && y < 2.332) || (window && ((y > from && y < from + 0.1) || (y < from && (side - 0.288).abs() < 0.05)))
 }
 
 /// Una bala contra `hit`: se la apoya en lo que se dibuja, que no siempre está justo en su forma de choque.
@@ -210,7 +239,7 @@ priv fn Game.bullet_hit(mut g: Game, kind: u8, hit: amon.sim.RayHit, from: amon.
             return
         }
         // Sigue de largo hasta las tablas o la chapa, sin alejarse de más si entra muy de costado.
-        let deep = skin_depth(p, normal)
+        let deep = skin_depth(p, normal, solid)
         let way = way_between(from, solid)
         let far = deep / (-way.dot(normal)).max(0.35)
         s = Struck { at: amon.protocol.Vec3 { x: solid.x + way.x * far, y: solid.y + way.y * far, z: solid.z + way.z * far }, ..s }

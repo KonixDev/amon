@@ -217,6 +217,8 @@ Todo por código sobre el esqueleto, encima del ciclo que esté andando: golpes 
 bun blood/entities/demo/correr.ts /tmp/amon-filas --filas hacha,lata,morir,cargar-fusil       # doce personas congeladas, una por momento; --persona, --ropa=1, --posturas=2
 bun blood/entities/demo/correr.ts /tmp/amon-filas --multitud                     # cuánto cuesta animar veinte por cuadro
 AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/otros.ts /tmp/amon-otros golpes  # también usar, tocar, pelea, recargas, caer, armas y medir; --propio, --ropa, --agachada
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/partida.ts /tmp/amon-partida --minutos 60      # dos jugadores, diez armas y cuatro biomas; --biomas nieve --armas arco --minutos 2, para probar corto
+bun blood/scripts/recorrido.ts /tmp/amon-recorrido bosque antes=/tmp/antes ahora=blood/dist/client      # el mismo movimiento de cámara con dos clientes, lado a lado
 ```
 
 Lo segundo, dos Chrome con 100 ms de ida y vuelta: graba lo que ve el que mira, y `medir` compara cuándo cae el brazo con cuándo suena el golpe.
