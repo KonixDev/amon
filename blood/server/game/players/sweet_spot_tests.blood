@@ -29,9 +29,19 @@ priv fn sp_gained(h: Gt, c: u32) -> u32 {
 }
 priv fn sp_gap(a: amon.protocol.Vec3, b: amon.protocol.Vec3) -> f64 { (a.x - b.x).hypot(a.y - b.y).hypot(a.z - b.z) }
 
+/// Sin los animales que salen solos: su azar arranca del reloj, y el ruido de los golpes los trae. Al que se queda dos minutos
+/// pegándole a una piedra a veces lo matan, y con él se va lo que juntó.
+priv fn sp_quiet() -> Gt {
+    let h = gt_new()
+    h.game.core.fauna.most = 0
+    h
+}
+/// Desde acá los lugares se sortean de verdad, y con la misma semilla salen siempre los mismos.
+priv fn sp_roll(mut h: Gt, seed: u32) { h.game.core.random = amon.game.Random { state: seed } }
+
 /// Ana con el hacha frente a un pino, y Beto al lado.
 priv fn sp_forest() -> (Gt, u32, u32, PropRef) {
-    let h = gt_new()
+    let h = sp_quiet()
     let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
     let b = gt_join(mut h, "Beto", 2, 5.0, 0.0)
     let tree = gt_prop(h, amon.worldgen.PropKind.PINE_A)
@@ -138,14 +148,15 @@ priv fn sp_below(mut h: Gt, prop: PropRef, away: f64) -> (f64, f64) {
     (px, pz)
 }
 
-test "en cada árbol y cada piedra se la alcanza siempre, y del recurso sale lo mismo que sin ella" {
-    let h = gt_new()
+/// Agota de un recurso de cada tipo, siempre a la marca, con los lugares que salen de `seed`.
+priv fn sp_exhaust_all(kinds: Vec<PropRef>, seed: u32) needs { std.sys.Stdio } {
+    let h = sp_quiet()
     let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
-    // Azar de verdad: acá importa que ningún lugar sorteado quede fuera de alcance.
-    h.game.core.random.fixed.clear()
-    h.game.core.random.used = 0
-    for kind in [amon.worldgen.PropKind.PINE_A, amon.worldgen.PropKind.PINE_C, amon.worldgen.PropKind.DEAD_TREE, amon.worldgen.PropKind.ROCK_MEDIUM, amon.worldgen.PropKind.ROCK_LARGE, amon.worldgen.PropKind.STONE_NODE, amon.worldgen.PropKind.METAL_NODE, amon.worldgen.PropKind.BOULDER, amon.worldgen.PropKind.CRAG, amon.worldgen.PropKind.SLAB, amon.worldgen.PropKind.POLE] {
-        let found = gt_prop(h, kind)
+    sp_roll(mut h, seed)
+    for found in kinds {
+        let kind = found.kind
+        // Si algo falla, estos renglones son los que dicen con qué semilla y en qué tipo.
+        std.sys.Stdio.eprintln("semilla $seed tipo $kind")
         let .Some(prop) = h.game.core.terrain.prop(found.resource_id) else { assert false }
         let .Some(shape) = amon.sim.prop_collider(kind, prop.scale) else { assert false }
         let wood = amon.game.resource_def(kind).substance == .Wood
@@ -157,10 +168,11 @@ test "en cada árbol y cada piedra se la alcanza siempre, y del recurso sale lo 
         gt_run(mut h, 1200.0)
         gt_clear(mut h, a)
         let item = amon.game.resource_def(kind).item
+        let total = amon.game.resource_def(kind).total
         let blows: u32 = 0
         let landed: u32 = 0
         let aim = amon.protocol.Vec3 { x: prop.x, y: prop.y + std.f64.min(shape.height * 0.6, 1.2), z: prop.z }
-        while blows < 40 && gt_has(h, a, item) < amon.game.resource_def(kind).total {
+        while blows < 40 && gt_has(h, a, item) < total {
             let streak = if sp_last(h, a) is .Some(s) { s.streak } else { 0 }
             sp_swing_at(mut h, a, aim)
             blows += 1
@@ -170,12 +182,24 @@ test "en cada árbol y cada piedra se la alcanza siempre, y del recurso sale lo 
             }
             gt_run(mut h, 1000.0)
         }
-        assert gt_has(h, a, item) == amon.game.resource_def(kind).total
-        provide { std.sys.Host } { std.sys.Stdio.eprintln("tipo $kind escala ${prop.scale}: $landed de $blows, base a ${prop.y - gt_state(h, a).y} de los pies") }
+        std.sys.Stdio.eprintln("    escala ${prop.scale}: $landed acertados de $blows, junta ${gt_has(h, a, item)} de $total, vida ${gt_hp(h, a)}, base a ${prop.y - gt_state(h, a).y} de los pies")
+        // Muerta no junta: si pasa, lo que falla no es la marca.
+        assert gt_hp(h, a) > 0
+        assert gt_has(h, a, item) == total
         // Todos menos el primero y el último, que ya no deja marca.
         assert landed + 2 == blows
         assert sp_last(h, a) is .Some(end) && end.left_ms == 0
     }
+}
+
+test "en cada árbol y cada piedra se la alcanza siempre, y del recurso sale lo mismo que sin ella" {
+    let h = gt_new()
+    let kinds: Vec<PropRef> = []
+    for kind in [amon.worldgen.PropKind.PINE_A, amon.worldgen.PropKind.PINE_C, amon.worldgen.PropKind.DEAD_TREE, amon.worldgen.PropKind.ROCK_MEDIUM, amon.worldgen.PropKind.ROCK_LARGE, amon.worldgen.PropKind.STONE_NODE, amon.worldgen.PropKind.METAL_NODE, amon.worldgen.PropKind.BOULDER, amon.worldgen.PropKind.CRAG, amon.worldgen.PropKind.SLAB, amon.worldgen.PropKind.POLE] { kinds.push(gt_prop(h, kind)) }
+    // Con los animales sueltos, en estas dos mataban a Ana: contra la laja y contra la mole. Para volver a verlo, en vez de
+    // `sp_quiet` va `gt_new` con `h.game.core.fauna = amon.fauna.Fauna.new(seed)`: fijar solo `core.random` no lo repite. Depende
+    // también del mundo: desde los acantilados con capas lo repite 1164093, y 5384920 ya no.
+    provide { std.sys.Host } { for seed in [5384920u32, 1164093] { sp_exhaust_all(kinds, seed) } }
 }
 
 /// Lo que hay cerca del llano sin nada a menos de 4 m.
@@ -206,10 +230,9 @@ priv fn sp_sizes(all: Vec<PropRef>, kind: u8) -> Vec<PropRef> {
 }
 
 test "de cualquier tamaño y desde cualquier lado: entra en lo que se ve, el brazo llega y siempre hay que mover la mira" {
-    let h = gt_new()
+    let h = sp_quiet()
     let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
-    h.game.core.random.fixed.clear()
-    h.game.core.random.used = 0
+    sp_roll(mut h, 7919)
     let id = gt_id(h, a)
     let all = sp_loners(h)
     let made: u32 = 0
@@ -261,10 +284,8 @@ test "de cualquier tamaño y desde cualquier lado: entra en lo que se ve, el bra
 /// Una piedra grande de cerca es toda pared: lo que se puede marcar entra en un palmo a cada lado de la mira. Con la marca
 /// anterior en el medio, ningún lugar sorteado se le apartaba y el golpe acertado se quedaba sin la próxima.
 test "un golpe acertado siempre deja otra marca, también pegado a una piedra grande" {
-    let h = gt_new()
+    let h = sp_quiet()
     let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
-    h.game.core.random.fixed.clear()
-    h.game.core.random.used = 0
     let id = gt_id(h, a)
     let stayed: u32 = 0
     for kind in [amon.worldgen.PropKind.ROCK_LARGE, amon.worldgen.PropKind.METAL_NODE, amon.worldgen.PropKind.PINE_A, amon.worldgen.PropKind.BOULDER, amon.worldgen.PropKind.SLAB] {
@@ -281,7 +302,7 @@ test "un golpe acertado siempre deja otra marca, también pegado a una piedra gr
         let part_way = shape.radius / (shape.radius + 0.75)
         let hit = amon.sim.RayHit { x: prop.x + (px - prop.x) * part_way, y: prop.y + std.f64.min(shape.height * 0.6, 1.2), z: prop.z + (pz - prop.z) * part_way }
         for seed in 1u32..150 {
-            h.game.core.random.state = seed * 7919
+            sp_roll(mut h, seed * 7919)
             // Entera, a la mitad y casi agotada: cuanto más gastada, menos lugar.
             let part = [1.0f64, 0.6, 0.2][(seed % 3).to_u64()]
             restore_resource(mut h.game.core, SavedResource { resource_id: prop.resource_id, kind, x: prop.x, z: prop.z, remaining: (amon.game.resource_def(kind).total.to_f64() * part).ceil().to_u32(), respawn_at: 0.0 })
@@ -301,7 +322,7 @@ test "un golpe acertado siempre deja otra marca, también pegado a una piedra gr
 }
 
 test "una piedra chica no lleva marca: el aro es más grande que ella" {
-    let h = gt_new()
+    let h = sp_quiet()
     let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
     // En suelo llano: en una ladera parada se resbala antes de pegarle.
     let flat: Option<PropRef> = .None
