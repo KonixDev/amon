@@ -13,7 +13,7 @@ VERSION=0.0.23
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 find_blood() {
   local c
-  for c in "${AMON_BLOOD:-}" "$HOME/.commercy-ops/tmp-C-1131/blood/tc/blood" "$HOME/.blood/toolchains/$VERSION/blood" "$HOME/.local/blood/blood" "$(command -v blood || true)"; do
+  for c in "${AMON_BLOOD:-}" "$HOME/.blood/toolchains/$VERSION/blood" "$HOME/.local/blood/blood" "$(command -v blood || true)"; do
     if [ -n "$c" ] && [ -x "$c" ] && "$c" --version 2>/dev/null | grep -qF "$VERSION"; then echo "$c"; return; fi
   done
   echo "Falta Blood $VERSION: ver blood/README.md" >&2; return 1

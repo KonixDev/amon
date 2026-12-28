@@ -15,14 +15,21 @@ function matcher(pattern: string): RegExp {
 /** La licencia con su enlace: CC BY pide decir cuál es y dónde leerla. */
 const CC_BY = 'CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)'
 
+/** La fonoteca del Servicio de Parques de EE. UU. es de dominio público (lo dice su página), mezclada con tomas CC0. */
+const NPS = 'Dominio público (NPS) y CC0 1.0'
+
 /**
- * CC0 en todos lados. Las letras pueden ser OFL, y los fondos de la interfaz, imágenes propias. Los modelos y lo que se
- * dibuja de ellos (íconos y grabados) también pueden ser CC BY 4.0 si el origen enlaza al original: esos autores van además en los
- * créditos del juego (`tools/assets/test`).
+ * CC0 en todos lados. Las letras pueden ser OFL, y las imágenes propias de la interfaz (`ui/`, autor `AMON`), CC BY 4.0.
+ * Los modelos de terceros y lo que se dibuja de ellos (íconos y grabados) también pueden ser CC BY 4.0 si el origen enlaza
+ * al original: esos autores van además en los créditos del juego (`tools/assets/test`). Los sonidos, además, dominio público de `nps.gov`.
  */
-function isAllowed(pattern: string, license: string, origin: string): boolean {
-  if (license === CC_BY) return /^(models|icons|ui\/engravings)\//.test(pattern) && /https:\/\/\S+/.test(origin)
-  return /^CC0( 1\.0)?$/.test(license) || (pattern.startsWith('fonts/') && license === 'SIL OFL 1.1') || (pattern.startsWith('ui/') && license === 'Propia del proyecto')
+function isAllowed(pattern: string, license: string, origin: string, author: string): boolean {
+  if (license === CC_BY) {
+    if (pattern.startsWith('ui/') && author === 'AMON') return true
+    return /^(models|icons|ui\/engravings)\//.test(pattern) && /https:\/\/\S+/.test(origin)
+  }
+  if (license === NPS) return pattern.startsWith('sounds/') && /^https:\/\/www\.nps\.gov\//.test(origin)
+  return /^CC0( 1\.0)?$/.test(license) || (pattern.startsWith('fonts/') && license === 'SIL OFL 1.1')
 }
 
 /** Todo lo que está mal entre los archivos de assets/ y la tabla (vacío = en regla). */
@@ -42,7 +49,7 @@ function creditProblems(files: readonly string[], markdown: string): string[] {
       problems.push(`fila incompleta: ${pattern}`)
       continue
     }
-    if (!isAllowed(pattern, cells[3] ?? '', cells[1] ?? '')) {
+    if (!isAllowed(pattern, cells[3] ?? '', cells[1] ?? '', cells[2] ?? '')) {
       problems.push(`licencia no admitida: ${pattern}`)
       continue
     }
@@ -77,11 +84,14 @@ describe('reglas de la tabla', () => {
     expect(creditProblems([CREDITS_FILE], table())).toEqual([])
   })
 
-  test('OFL solo en las letras y propia solo en la interfaz', () => {
+  test('OFL solo en las letras y CC BY 4.0 sin enlace externo solo en la interfaz propia de AMON', () => {
     const files = ['fonts/a.woff2', 'ui/a.webp']
-    expect(creditProblems(files, table(row('fonts/a.woff2', 'SIL OFL 1.1'), row('ui/a.webp', 'Propia del proyecto')))).toEqual([])
+    const ownUi = `| \`ui/a.webp\` | Imagen propia | AMON | ${CC_BY} | Reducida |`
+    const ownOther = `| \`a.glb\` | Imagen propia | AMON | ${CC_BY} | Reducida |`
+    expect(creditProblems(files, table(row('fonts/a.woff2', 'SIL OFL 1.1'), ownUi))).toEqual([])
     expect(creditProblems(['a.glb'], table(row('a.glb', 'SIL OFL 1.1')))).toContain('licencia no admitida: a.glb')
-    expect(creditProblems(['a.glb'], table(row('a.glb', 'Propia del proyecto')))).toContain('licencia no admitida: a.glb')
+    expect(creditProblems(['a.glb'], table(ownOther))).toContain('licencia no admitida: a.glb')
+    expect(creditProblems(['ui/a.webp'], table(row('ui/a.webp', 'Propia del proyecto')))).toContain('licencia no admitida: ui/a.webp')
   })
 
   test('CC BY 4.0 solo en modelos, íconos y grabados, con el enlace a la licencia y al original', () => {
@@ -93,6 +103,13 @@ describe('reglas de la tabla', () => {
     for (const bad of [row('models/arma.glb', 'CC BY 4.0'), row('models/arma.glb', license.replace('/by/', '/by-nc/')), `| \`models/arma.glb\` | Sketchfab | Alguien | ${license} | Reducida |`]) {
       expect(creditProblems(['models/arma.glb'], table(bad))).toContain('licencia no admitida: models/arma.glb')
     }
+  })
+
+  test('dominio público solo en los sonidos y si el origen es la página del Servicio de Parques', () => {
+    const line = (pattern: string, origin: string): string => `| \`${pattern}\` | ${origin} | NPS | Dominio público (NPS) y CC0 1.0 | Recortado |`
+    expect(creditProblems(['sounds/a.bin'], table(line('sounds/a.bin', 'https://www.nps.gov/yell/a.htm')))).toEqual([])
+    expect(creditProblems(['sounds/a.bin'], table(line('sounds/a.bin', 'https://otra.com/nps.gov')))).toContain('licencia no admitida: sounds/a.bin')
+    expect(creditProblems(['models/a.glb'], table(line('models/a.glb', 'https://www.nps.gov/yell/a.htm')))).toContain('licencia no admitida: models/a.glb')
   })
 
   test('MIT no entra: lo ajeno es CC0 o CC BY', () => {

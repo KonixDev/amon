@@ -2,7 +2,7 @@
 import { DomView } from './dom.ts'
 import { createGl } from './gl.ts'
 import type { GlImage } from './gl.ts'
-import { Blobs, commonHost, pageHost } from './host.ts'
+import { Blobs, commonHost, download, pageHost } from './host.ts'
 import { Module, importsFor } from './modulo.ts'
 import type { Page } from './host.ts'
 import type { Import } from './modulo.ts'
@@ -93,7 +93,7 @@ async function start(): Promise<void> {
   }
   const blobs = new Blobs()
   const images = new Map<number, GlImage>()
-  const audio = new Audio()
+  const audio = new Audio(download)
   const dom = new DomView(root, (handler, kind, value, x, y) => { module?.send('amon_ui_event', handler, kind, value, x, y) })
   const pace = new Pace(() => canvas.getContext('webgl2'))
   let gl: Record<string, Import> = {}

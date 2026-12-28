@@ -1,0 +1,92 @@
+/// Los pies: qué se pisa, qué toma toca según el andar, cómo se oye a los demás y que el archivo traiga todo.
+namespace amon.client
+
+priv fn st_heard(g: Game, from: u8, to: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in g.sounds.queue { if p.sound >= from && p.sound <= to { out.push(p.sound) } }
+    out
+}
+/// Con todas las tomas de pasos puestas.
+priv fn st_loaded(mut g: Game) {
+    let place: u32 = 2000
+    for sound in Sound.FOOT..=Sound.LAND { for _ in 0u32..4 { g.sounds.add_take(sound, place); place += 1 } }
+}
+
+test "el archivo de pasos: los nueve suelos con sus tres andares y la caída, cada uno con cinco tomas o más" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("../assets/sounds/pasos.bin")?
+        assert data.len().to_u32() <= MAX_TAKES_BYTES
+        let rows = read_packed(data)
+        let count: Vec<u32> = Vec.filled(SOUND_COUNT, 0)
+        for r in rows {
+            assert is_step(r.sound) && r.samples < r.rate.to_u64()
+            count[r.sound] += 1
+        }
+        for sound in Sound.FOOT..=Sound.LAND { assert count[sound] >= 5 }
+        let samples: Vec<f32> = []
+        for r in rows {
+            unpack_take(data, r, mut samples)
+            let top: f64 = 0.0
+            for v in samples { top = top.max(v.to_f64().abs()) }
+            // Ni saturada ni vacía, y termina en silencio.
+            assert top > 0.05 && top < 0.999 && samples[samples.len() - 1].to_f64().abs() < 0.02
+        }
+    }
+}
+
+test "pasos: caminar, correr y agacharse suenan distinto, y cada suelo tiene lo suyo" {
+    assert gait_of(1.6, true) == Gait.SNEAK && gait_of(5.8, true) == Gait.SNEAK
+    assert gait_of(amon.sim.WALK_SPEED, false) == Gait.WALK && gait_of(amon.sim.RUN_SPEED, false) == Gait.RUN
+    let seen: Set<u8> = Set.new()
+    for floor in 0u8..FLOORS { for gait in 0u8..3 { assert seen.insert(foot_sound(floor, gait)) && is_step(foot_sound(floor, gait)) } }
+    assert seen.len() == 27 && !seen.contains(Sound.LAND) && Sound.LAND.to_u64() < SOUND_COUNT
+    // Cada material del terreno, solo y mezclado.
+    for (k, floor) in [(0u64, Floor.GRASS), (1, Floor.GRASS), (2, Floor.GRASS), (3, Floor.LEAVES), (4, Floor.GRAVEL), (5, Floor.STONE), (6, Floor.SAND), (7, Floor.SNOW)] {
+        let ground: [f64; 8] = [0.09; 8]
+        ground[k] = 0.37
+        assert floor_of(ground) == floor
+    }
+}
+
+test "pasos: sin el archivo suena lo de antes, y con él, la toma del suelo" {
+    let g = playing_game()
+    g.sounds.play(foot_sound(Floor.WOOD, Gait.RUN), .None, 1.0)
+    g.sounds.play(foot_sound(Floor.METAL, Gait.WALK), .None, 1.0)
+    g.sounds.play(foot_sound(Floor.SNOW, Gait.SNEAK), .None, 1.0)
+    assert g.sounds.queue[0].sound == Sound.STEP_WOOD && g.sounds.queue[1].sound == Sound.STEP_STONE && g.sounds.queue[2].sound == Sound.STEP
+    g.sounds.queue.clear()
+    st_loaded(mut g)
+    g.sounds.play(foot_sound(Floor.WOOD, Gait.RUN), .None, 1.0)
+    assert g.sounds.queue[0].sound == foot_sound(Floor.WOOD, Gait.RUN) && g.sounds.queue[0].clip >= 2000
+}
+
+test "pasos: en el agua se chapotea, y sobre el pasto no" {
+    let g = playing_game()
+    let here = amon.protocol.Vec3 {}
+    assert g.floor_under(here) == Floor.GRASS
+    g.scene.world.stand_in = .Some(StandIn { water: .Some(0.2) })
+    assert g.floor_under(here) == Floor.WATER
+    // Mojado apenas: se pisa lo de abajo.
+    g.scene.world.stand_in = .Some(StandIn { water: .Some(0.01) })
+    assert g.floor_under(here) == Floor.GRASS
+}
+
+test "los pies de otro: corriendo se oye más que agachado, de lejos nada, y al caer de alto suena el cuerpo" {
+    let g = playing_game()
+    st_loaded(mut g)
+    let at = amon.protocol.Vec3 { x: 6.0 }
+    let loud: Vec<f64> = []
+    for (speed, crouching, gait) in [(5.8f64, false, Gait.RUN), (3.2, false, Gait.WALK), (1.6, true, Gait.SNEAK)] {
+        g.sounds.queue.clear()
+        g.hear_foot(at, speed, crouching, 0.0)
+        assert g.sounds.queue.len() == 1 && g.sounds.queue[0].sound == foot_sound(Floor.GRASS, gait)
+        loud.push(g.sounds.queue[0].volume)
+    }
+    assert loud[0] > loud[1] && loud[1] > loud[2] * 2.0
+    g.sounds.queue.clear()
+    g.hear_foot(amon.protocol.Vec3 { x: 90.0 }, 5.8, false, 0.0)
+    assert g.sounds.queue.is_empty()
+    g.hear_foot(at, 0.0, false, 3.0)
+    assert st_heard(g, Sound.FOOT, Sound.LAND) == [foot_sound(Floor.GRASS, Gait.RUN), Sound.LAND]
+    assert land_volume(1.0) == 0.0 && land_volume(6.3) > 0.3 && land_volume(14.0) > land_volume(8.0) && land_volume(40.0) <= 1.3
+}

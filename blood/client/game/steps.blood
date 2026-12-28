@@ -1,0 +1,119 @@
+/// Los pies: qué suelo pisa cada uno, qué toma le toca según cómo anda, y cómo cae. Vale para uno, los demás y los guardias.
+/// Las tomas las arma `blood/scripts/pasos.ts`; los números van también ahí.
+namespace amon.client
+
+/// De qué es el suelo, para el oído. No se reordenan: son filas de `pasos.bin`.
+pub struct Floor {}
+/// Pasto y tierra.
+pub const Floor.GRASS: u8 = 0
+/// El suelo del bosque: hojas y ramitas.
+pub const Floor.LEAVES: u8 = 1
+pub const Floor.SNOW: u8 = 2
+pub const Floor.SAND: u8 = 3
+/// Piedra suelta: caminos, patios, lechos secos y el piso de las cuevas.
+pub const Floor.GRAVEL: u8 = 4
+/// Roca, hormigón y ladrillo.
+pub const Floor.STONE: u8 = 5
+pub const Floor.WOOD: u8 = 6
+pub const Floor.METAL: u8 = 7
+pub const Floor.WATER: u8 = 8
+pub const FLOORS: u8 = 9
+
+pub struct Gait {}
+pub const Gait.WALK: u8 = 0
+pub const Gait.RUN: u8 = 1
+pub const Gait.SNEAK: u8 = 2
+const GAITS: u8 = 3
+
+/// `Floor` × `Gait`, y el cuerpo que cae encima de los pies.
+pub const Sound.FOOT: u8 = 150
+pub const Sound.LAND: u8 = 177
+pub fn is_step(sound: u8) -> bool { sound >= Sound.FOOT && sound <= Sound.LAND }
+
+pub fn foot_sound(floor: u8, gait: u8) -> u8 { Sound.FOOT + floor * GAITS + gait }
+
+/// Desde acá se corre: se camina a 3,2 m/s y se corre a 5,8.
+const RUNNING: f64 = 4.0
+pub fn gait_of(speed: f64, crouching: bool) -> u8 { if crouching { Gait.SNEAK } else if speed > RUNNING { Gait.RUN } else { Gait.WALK } }
+
+/// Lo que suena mientras no llegan las tomas.
+priv fn step_stand_in(sound: u8) -> u8 {
+    if sound == Sound.LAND { return Sound.DIRT }
+    match (sound - Sound.FOOT) / GAITS {
+        Floor.GRAVEL => Sound.STEP_STONE
+        Floor.STONE => Sound.STEP_STONE
+        Floor.METAL => Sound.STEP_STONE
+        Floor.WOOD => Sound.STEP_WOOD
+        Floor.WATER => Sound.SPLASH
+        _ => Sound.STEP
+    }
+}
+
+/// Las tomas vienen parejas entre los suelos: lo que uno se oye más que otro se dice acá.
+const FLOOR_LOUD: [f64; 9] = [0.90, 1.05, 1.0, 0.85, 1.10, 1.0, 1.05, 1.10, 1.05]
+/// Los pies propios tienen que asomar sobre el viento: se mide con `ui/demo/sonidos.ts pasos`.
+const STEP_GAIN: f64 = 0.42
+/// Metros hasta los que se oye pisar a otro.
+const STEP_REACH: f64 = 70.0
+priv fn step_recipe(sound: u8) -> SoundRecipe {
+    if sound == Sound.LAND { return SoundRecipe { gain: 0.55, near: 1.8, reach: STEP_REACH } }
+    SoundRecipe { gain: STEP_GAIN * FLOOR_LOUD[(sound - Sound.FOOT) / GAITS], near: 1.8, reach: STEP_REACH }
+}
+
+/// El material que manda en un punto del terreno, para el oído.
+pub fn floor_of(ground: [f64; 8]) -> u8 {
+    let top: u64 = 0
+    for k in 1u64..8 { if ground[k] > ground[top] { top = k } }
+    // Según `amon.worldgen.MATERIALS`.
+    [Floor.GRASS, Floor.GRASS, Floor.GRASS, Floor.LEAVES, Floor.GRAVEL, Floor.STONE, Floor.SAND, Floor.SNOW][top]
+}
+
+/// Con menos agua que esto por encima de la suela se pisa lo de abajo.
+const PUDDLE: f64 = 0.03
+
+/// Qué pisa alguien parado en ese punto.
+pub fn Game.floor_under(mut g: Game, at: amon.protocol.Vec3) -> u8 {
+    if amon.sim.water_at(mut g.scene.world, at.x, at.y + 0.3, at.z) is .Some(level) && level > at.y + PUDDLE { return Floor.WATER }
+    let hit = amon.sim.RayHit {}
+    let ray = amon.sim.ray_between(at.x, at.y + 0.4, at.z, at.x, at.y - 0.2, at.z)
+    let _ = amon.sim.raycast_world(mut g.scene.world, ray, mut hit, mut g.scratch)
+    let made = amon.protocol.ImpactKind.DIRT
+    if hit.kind == amon.sim.HitKind.CYLINDER {
+        made = amon.game.impact_of_resource(g.prop_kind(hit.id, amon.protocol.Vec3 { x: hit.x, y: hit.y, z: hit.z }) ?? amon.worldgen.PropKind.ROCK_LARGE)
+    } else if hit.kind == amon.sim.HitKind.BOX {
+        made = if g.scene.world.find_piece(hit.id) is .Some(p) { amon.game.impact_of_piece(p.piece, p.tier) } else { amon.protocol.ImpactKind.STONE }
+    }
+    match made {
+        amon.protocol.ImpactKind.WOOD => return Floor.WOOD
+        amon.protocol.ImpactKind.STONE => return Floor.STONE
+        amon.protocol.ImpactKind.METAL => return Floor.METAL
+        _ => {}
+    }
+    if amon.sim.cave_at(mut g.scene.world, at.x, at.y + 0.3, at.z).is_some() { return Floor.GRAVEL }
+    if g.scene.world.views.is_empty() { return Floor.GRASS }
+    let .Some(world) = g.scene.world.views[0].world else { return Floor.GRASS }
+    floor_of(amon.worldgen.ground_at(world, at.x, at.z))
+}
+
+/// Los pies propios.
+fn Game.own_floor(mut g: Game) -> u8 {
+    let s = g.predictor.state
+    g.floor_under(amon.protocol.Vec3 { x: s.x, y: s.y, z: s.z })
+}
+
+/// Cuánto se oye caer a `speed` m/s.
+pub fn land_volume(speed: f64) -> f64 { ((speed - 2.5) * 0.13).max(0.0).min(1.3) }
+
+/// Un pie de otro: el paso, o la caída si venía por el aire. `drop` = metros desde lo más alto.
+fn Game.hear_foot(mut g: Game, at: amon.protocol.Vec3, speed: f64, crouching: bool, drop: f64) {
+    if !g.sounds.within_earshot(at, STEP_REACH) { return }
+    let floor = g.floor_under(at)
+    if drop > 0.0 {
+        let fast = (2.0 * amon.sim.PLAYER_GRAVITY * drop).sqrt()
+        g.sounds.play(foot_sound(floor, Gait.RUN), .Some(at), 1.6 + fast * 0.16)
+        g.sounds.play(Sound.LAND, .Some(at), land_volume(fast) * 1.6)
+        return
+    }
+    let gait = gait_of(speed, crouching)
+    g.sounds.play(foot_sound(floor, gait), .Some(at), [1.6f64, 2.2, 0.6][gait])
+}

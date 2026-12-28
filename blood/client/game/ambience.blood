@@ -1,0 +1,194 @@
+/// Lo que suena de fondo según el lugar, la hora y el clima: qué lecho grabado y cuánto (`bed_levels`), y lo suelto que aparece cada
+/// tanto cerca o lejos: un trueno después del relámpago, una lechuza, un cuervo, una rama que cruje.
+namespace amon.client
+
+pub struct Bed {}
+/// Viento entre los pinos, y el que barre lo pelado.
+pub const Bed.TREES: u8 = 0
+pub const Bed.OPEN: u8 = 1
+pub const Bed.BIRDS: u8 = 2
+pub const Bed.CRICKETS: u8 = 3
+pub const Bed.SEA: u8 = 4
+pub const Bed.RAIN: u8 = 5
+pub const Bed.CAVE: u8 = 6
+pub const BEDS: u64 = 7
+pub const BED_FILES: [str; 7] = ["sounds/ambiente/arboles.mp3", "sounds/ambiente/viento.mp3", "sounds/ambiente/pajaros.mp3", "sounds/ambiente/grillos.mp3", "sounds/ambiente/mar.mp3", "sounds/ambiente/lluvia.mp3", "sounds/ambiente/cueva.mp3"]
+
+/// Lo suelto, de `cosas.bin`.
+pub const Sound.THUNDER: u8 = 180
+pub const Sound.OWL: u8 = 181
+pub const Sound.RAVEN: u8 = 182
+/// Una rama o un tronco que se queja con el viento.
+pub const Sound.TIMBER: u8 = 183
+
+/// Un tramo de fuego que entra y sale suave: se repiten pisándose (`Game.step_sky`).
+pub const Sound.FIRE: u8 = 184
+pub fn is_scenery(sound: u8) -> bool { sound >= Sound.THUNDER && sound <= Sound.FIRE }
+priv fn scenery_recipe(sound: u8) -> SoundRecipe {
+    match sound {
+        Sound.THUNDER => SoundRecipe { gain: 0.8, near: 70.0, reach: 400.0 }
+        Sound.TIMBER => SoundRecipe { gain: 0.35, near: 9.0, reach: 80.0 }
+        Sound.FIRE => SoundRecipe { gain: 0.34, near: 1.8, reach: 28.0 }
+        _ => SoundRecipe { gain: 0.4, near: 28.0, reach: 220.0 }
+    }
+}
+
+/// Dónde está parado el que escucha. Todo de 0 a 1 menos `day` (la hora) y `shore` (metros hasta el mar).
+@derive(Copy)
+pub struct Surroundings {
+    pub day: f64 = 0.4
+    pub wind: f64 = 0.2
+    pub rain: f64 = 0.0
+    pub forest: f64 = 0.0
+    /// Templado, árido, tundra y nieve.
+    pub biome: [f64; 4] = [1.0, 0.0, 0.0, 0.0]
+    pub shore: f64 = 1000.0
+    /// Metros sobre el mar: arriba sopla más.
+    pub height: f64 = 10.0
+    pub underground: f64 = 0.0
+    pub indoors: f64 = 0.0
+}
+
+priv fn glide(from: f64, to: f64, v: f64) -> f64 {
+    let t = ((v - from) / (to - from)).max(0.0).min(1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// De día 1 y de noche 0, con el amanecer y el atardecer en el medio (amanece a 0,25 y anochece a 0,75).
+pub fn daylight(day: f64) -> f64 {
+    let t = day - day.floor()
+    glide(0.215, 0.275, t) * (1.0 - glide(0.735, 0.80, t))
+}
+
+/// Cuánto suena cada lecho (`Bed`). Las tomas vienen parejas entre ellas: lo que uno pesa más que otro se dice acá.
+pub fn bed_levels(s: Surroundings) -> [f64; 7] {
+    let out: [f64; 7] = [0.0; 7]
+    let above = 1.0 - s.underground
+    let cold = s.biome[2] + s.biome[3]
+    let light = daylight(s.day)
+    let t = s.day - s.day.floor()
+    let near_sea = 1.0 - glide(12.0, 190.0, s.shore)
+    // Nunca se calma del todo; en lo alto y en lo frío, menos.
+    let blow = (0.22 + s.wind * 0.95 + glide(40.0, 150.0, s.height) * 0.35 + cold * 0.18).min(1.4)
+    out[Bed.TREES] = blow * (0.15 + 0.85 * s.forest) * above
+    out[Bed.OPEN] = blow * (0.75 - 0.5 * s.forest) * (0.55 + 0.45 * (cold + s.biome[1]).min(1.0)) * above
+    // Cantan al amanecer más que nunca, algo todo el día, y se callan con la lluvia, el frío y el viento.
+    let dawn = glide(0.205, 0.245, t) * (1.0 - glide(0.31, 0.42, t))
+    let green = (s.biome[0] + s.biome[2] * 0.35 + s.biome[1] * 0.25) * (0.35 + 0.65 * s.forest)
+    out[Bed.BIRDS] = (light * 0.42 + dawn * 0.5) * green * (1.0 - glide(0.05, 0.4, s.rain)) * (1.0 - 0.6 * glide(0.4, 0.9, s.wind)) * above
+    out[Bed.CRICKETS] = (1.0 - light) * (s.biome[0] * 0.8 + s.biome[1]) * (1.0 - glide(0.05, 0.35, s.rain)) * (1.0 - near_sea * 0.6) * 0.55 * above
+    out[Bed.SEA] = near_sea * near_sea * (0.75 + 0.35 * s.wind) * above
+    // En la nieve no llueve: cae callado.
+    out[Bed.RAIN] = glide(0.02, 0.6, s.rain) * (1.0 - s.biome[3]) * above
+    out[Bed.CAVE] = s.underground
+    out
+}
+
+/// Lo que se fijó de un lado y cuándo toca mirar de nuevo.
+pub struct Ambience {
+    pub around: Surroundings = Surroundings {}
+    /// Metros hasta el agua del mar hacia cada lado; se mira uno por vez.
+    shores: [f64; 8] = [1000.0; 8]
+    turn: u32 = 0
+    next: f64 = 0.0
+    /// De dónde vino el último relámpago que ya tiene su trueno: cada uno alumbra dos veces.
+    bolt: f64 = -1.0
+    next_call: f64 = 20.0
+}
+
+const LOOK_MS: f64 = 120.0
+const FAR_SHORE: f64 = 1000.0
+const SHORE_STEPS: [f64; 9] = [4.0, 12.0, 25.0, 45.0, 70.0, 100.0, 140.0, 190.0, 240.0]
+
+/// La altura en un punto; afuera del mapa, la del borde.
+priv fn height_near(w: amon.worldgen.World, x: f64, z: f64) -> f64 {
+    let half = w.params.size.to_f64() * 0.5 - 1.0
+    amon.worldgen.height_at(w, x.max(-half).min(half), z.max(-half).min(half))
+}
+
+/// Mira de a poco qué hay alrededor: un lado del mar por vez.
+pub fn Game.look_around(mut g: Game, ear: amon.protocol.Vec3, now: f64, dt: f64) {
+    if g.scene.world.views.is_empty() { return }
+    g.hear_thunder(ear)
+    g.hear_wild(ear, dt)
+    if now < g.ambience.next { return }
+    g.ambience.next = now + LOOK_MS
+    let around = g.ambience.around
+    let weather = g.scene.world.views[0].weather()
+    around.day = g.day
+    around.wind = weather.wind
+    around.rain = weather.rain
+    around.underground = g.sounds.echo
+    let turn = g.ambience.turn
+    g.ambience.turn = (turn + 1) % 8
+    if g.scene.world.views[0].world is .Some(world) {
+        let (sin, cos) = (turn.to_f64() * std.f64.PI / 4.0).sin_cos()
+        let found = FAR_SHORE
+        for d in SHORE_STEPS { if found == FAR_SHORE && height_near(world, ear.x + sin * d, ear.z + cos * d) < -0.15 { found = d } }
+        g.ambience.shores[turn.to_u64()] = found
+        around.shore = FAR_SHORE
+        for d in g.ambience.shores { around.shore = around.shore.min(d) }
+        if turn % 4 == 0 {
+            let floor = height_near(world, ear.x, ear.z)
+            around.height = floor
+            around.forest = amon.worldgen.forest_at(world, ear.x, ear.z, floor)
+            around.biome = amon.worldgen.biome_at(world, ear.x, ear.z)
+        }
+    }
+    if turn % 4 == 2 { around.indoors = g.enclosure(ear) }
+    g.ambience.around = around
+}
+
+/// El trueno de cada relámpago: más tarde cuanto más lejos cayó.
+priv fn Game.hear_thunder(mut g: Game, ear: amon.protocol.Vec3) {
+    let (turn, bright) = g.scene.world.views[0].bolt()
+    g.thunder_of(turn, bright, ear)
+}
+pub fn Game.thunder_of(mut g: Game, turn: f64, bright: f64, ear: amon.protocol.Vec3) {
+    if bright < 0.25 || turn == g.ambience.bolt { return }
+    g.ambience.bolt = turn
+    let seconds = 1.4 + g.random.next() * 4.5
+    let (sin, cos) = turn.sin_cos()
+    let at = amon.protocol.Vec3 { x: ear.x + sin * 60.0, y: ear.y + 25.0, z: ear.z + cos * 60.0 }
+    let hidden = 1.0 - g.sounds.echo * 0.75
+    g.sounds.play_later(Sound.THUNDER, .Some(at), (1.15 - seconds * 0.11) * hidden, 1.04 - seconds * 0.025, seconds)
+}
+
+/// Cada medio minuto o más, algo suelto en el monte.
+priv fn Game.hear_wild(mut g: Game, ear: amon.protocol.Vec3, dt: f64) {
+    g.ambience.next_call -= dt
+    if g.ambience.next_call > 0.0 { return }
+    g.ambience.next_call = 22.0 + g.random.next() * 45.0
+    let a = g.ambience.around
+    if a.underground > 0.3 || a.rain > 0.3 || a.forest + a.biome[2] < 0.25 { return }
+    let dark = 1.0 - daylight(a.day)
+    let dice = g.random.next()
+    let sound = if dice < 0.35 + a.wind * 0.4 { Sound.TIMBER } else if dark > 0.6 { Sound.OWL } else if dark < 0.3 { Sound.RAVEN } else { Sound.TIMBER }
+    if sound == Sound.TIMBER && a.forest < 0.3 { return }
+    let (sin, cos) = (g.random.next() * std.f64.TAU).sin_cos()
+    let away = if sound == Sound.TIMBER { 9.0 + g.random.next() * 22.0 } else { 35.0 + g.random.next() * 60.0 }
+    g.sounds.play(sound, .Some(amon.protocol.Vec3 { x: ear.x + sin * away, y: ear.y + 7.0, z: ear.z + cos * away }), 1.0)
+}
+
+/// Los lechos del puente y lo último que se le dijo de cada uno. Son de la página y no de la partida: volver a entrar no pide otros.
+pub struct SentBeds {
+    ids: Vec<u32> = []
+    levels: [f64; 7] = [-1.0; 7]
+    cover: f64 = -1.0
+}
+
+/// Le pasa al puente lo que cambió.
+pub fn App.apply_ambience(mut a: App) needs { amon.web.Host } {
+    if !a.game.running { return }
+    if a.beds.ids.is_empty() { for file in BED_FILES { a.beds.ids.push(amon.web.Host.sound_bed(file)) } }
+    let wanted = bed_levels(a.game.ambience.around)
+    for k in 0..BEDS {
+        if (wanted[k] - a.beds.levels[k]).abs() < 0.015 && (wanted[k] > 0.0 || a.beds.levels[k] == 0.0) { continue }
+        a.beds.levels[k] = wanted[k]
+        amon.web.Host.sound_bed_level(a.beds.ids[k], wanted[k].to_f32())
+    }
+    let cover = a.game.ambience.around.indoors * 0.62
+    if (cover - a.beds.cover).abs() < 0.02 { return }
+    a.beds.cover = cover
+    amon.web.Host.sound_shelter(cover.to_f32())
+}
