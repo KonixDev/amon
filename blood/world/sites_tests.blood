@@ -81,3 +81,74 @@ test "edificios: los formatos y los materiales propios de cada modelo se estrena
         assert found > 10
     }
 }
+
+/// Los datos crudos de un vértice, uno detrás del otro.
+priv fn raw_vertex(m: amon.gfx.Model, p: amon.gfx.Primitive, i: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let streams: Vec<Option<amon.gfx.Accessor>> = [.Some(p.position), p.normal, p.uv, p.color]
+    for part in streams {
+        let .Some(a) = part else { continue }
+        for k in 0..a.parts * a.component_bytes() { out.push(m.views[a.view][a.offset + i * a.stride + k]) }
+    }
+    out
+}
+
+priv fn joined_vertex(j: amon.gfx.Joined, i: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for which in 0u64..4 {
+        let a = j.kinds[which]
+        for k in 0..a.parts * a.component_bytes() {
+            let at = i * a.stride + k
+            out.push(if which == 0 { j.position[at] } else if which == 1 { j.normal[at] } else if which == 2 { j.uv[at] } else { j.color[at] })
+        }
+    }
+    out
+}
+
+test "edificios de lejos: unir las mallas de un material no cambia ni un vértice, y quedan pocas" {
+    provide { std.sys.Host } {
+        for kind in 0u8..amon.sites.KINDS.to_u8() {
+            let name = amon.sites.file_of(kind)
+            if name == "" { continue }
+            let bytes = std.sys.Fs.read("../assets/models/sites/$name.glb")?
+            let reader = amon.gfx.open_glb(bytes)?
+            while reader.step(bytes)? {}
+            let model = reader.finish(bytes)?
+            let bunches: Vec<Bunch> = []
+            let parts: u64 = 0
+            for n in 0..model.nodes.len() {
+                if !model.nodes[n].name.ends_with("_LOD1") { continue }
+                for part in model.parts(n) {
+                    let p = model.meshes[part.mesh].primitives[part.primitive]
+                    // Como en `take_building`: el nivel lejano puede venir con escala 0.
+                    let place = model.world(part.node)
+                    if place.max_scale() < 1e-6 { place = amon.gfx.Mat4.identity() }
+                    let glass = if p.material is .Some(k) { model.materials[k].name == "glass_dirty" || model.materials[k].blend } else { false }
+                    let made = SitePart { mesh: 0, skin: p.material ?? 999, material: 0, glass, place }
+                    // Un modelo corrido de su lugar o en otro formato volvería, sin avisar, a un dibujo por trozo.
+                    assert p.can_join() && joins(made) == !glass
+                    if glass { continue }
+                    parts += 1
+                    gather(mut bunches, model, Found { slot: 0, far: true, mesh: part.mesh, primitive: part.primitive, part: made, ball: model.bounds(p).1 })
+                }
+            }
+            let joined: u64 = 0
+            for b in bunches {
+                let data = join_bunch(b, model)
+                let at: u64 = 0
+                for (mesh, primitive) in b.from {
+                    let p = model.meshes[mesh].primitives[primitive]
+                    assert (p.material ?? 999) == b.part.skin
+                    for i in model.indices(p) {
+                        assert joined_vertex(data, data.index[at].to_u64()) == raw_vertex(model, p, i.to_u64())
+                        at += 1
+                    }
+                    joined += 1
+                }
+                assert at == data.index.len()
+            }
+            assert joined == parts
+            assert parts > 0 && bunches.len() * 2 < parts
+        }
+    }
+}

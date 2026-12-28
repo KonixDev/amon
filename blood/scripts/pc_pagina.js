@@ -40,6 +40,72 @@
     waiting.push(open)
     open = null
   }
+  // — El techo: `skipped` son los sistemas que no se dibujan —
+  /**
+   * Qué programas son de cada sistema; el orden importa: gana el primero. Los materiales con el mismo shader comparten programa, y se
+   * llama como el primero que lo compiló: todo lo de un edificio es «sitio chapa».
+   */
+  const SYSTEMS = [
+    ['sombras', /^sombra /], ['arboles', /^(copa|tronco|impostor|encendido)/], ['pasto', /^(pasto|suelo suelto|suelo del bosque)/], ['suelo', /^suelo/],
+    ['rocas', /^roca/], ['edificios', /^(sitio|wood|metal|cueva)/], ['cielo', /^(cielo|niebla|desenfoque de la niebla)/], ['agua', /^(agua|olas|resaca)/],
+    ['pantalla', /^(suaviz|unión|oclus|final|calentar|desenfoque|reflejos|exposición|brillo|profundidad|rebote)/],
+  ]
+  const systemOf = (name) => SYSTEMS.find(([, test]) => test.test(name))?.[0] ?? 'otros'
+  // `sin=vacio`, o un sistema: toda la medición va así.
+  const always = query.get('sin') ?? ''
+  let skipped = ''
+  /** Cuántos dibujos hizo cada programa mientras se medía por partes. */
+  let orders = {}
+  const drawn = () => (target !== null && depthOnly.has(target) ? 'sombra ' : '') + program
+  /** Uno o varios sistemas (`arboles+pasto`; la dirección trae el `+` como espacio), `nada`, o el principio del nombre de un material (`=roca`). */
+  const covers = (what) => {
+    if (what === '' || what === 'vacio') return false
+    if (what === 'nada') return true
+    return what[0] === '=' ? drawn().startsWith(what.slice(1)) : what.split(/[+ ]/).includes(systemOf(drawn()))
+  }
+  /** Lo que `techo` prueba se suma a lo que ya sacó `sin`. */
+  const hidden = () => covers(always) || covers(skipped)
+  /**
+   * `vacio`: las mismas órdenes con un solo triángulo cada una. Lo que tarda así casi no es de la placa sino del navegador y del driver,
+   * menos los pases de pantalla, que ya eran un triángulo y siguen costando lo suyo: restarlos con `&sin=vacio&partes`.
+   */
+  const emptied = (name, args) => {
+    if (skipped !== 'vacio' && always !== 'vacio') return args
+    const small = [...args]
+    if (name === 'multi') { small[1] = new Int32Array(args[6]).fill(3); small[2] = 0; return small }
+    const arrays = name.startsWith('drawArrays')
+    small[arrays ? 2 : 1] = 3
+    if (name.endsWith('Instanced')) small[arrays ? 3 : 4] = 1
+    return small
+  }
+
+  // — Píxeles pintados de más: cada dibujo contado deja el color a la mitad, y de cuánto quedó sale cuántas veces se pintó —
+  let counted = null
+  let sceneTarget = null
+  let layers = null
+  /** Los programas que dibujan en la escena, para contarlos de a uno. */
+  let met3d = new Set()
+  const count1 = (own, args) => {
+    const old = [gl.isEnabled(gl.BLEND), gl.getParameter(gl.BLEND_SRC_RGB), gl.getParameter(gl.BLEND_DST_RGB), gl.getParameter(gl.BLEND_SRC_ALPHA), gl.getParameter(gl.BLEND_DST_ALPHA), gl.getParameter(gl.COLOR_WRITEMASK)]
+    const on = old[5][0] && (counted === '*' || counted === program)
+    if (old[5][0]) met3d.add(program)
+    gl.colorMask(on, on, on, on)
+    gl.enable(gl.BLEND); gl.blendColor(0.5, 0.5, 0.5, 0.5); gl.blendFunc(gl.ZERO, gl.CONSTANT_COLOR)
+    own(...args)
+    gl.colorMask(...old[5]); gl.blendFuncSeparate(old[1], old[2], old[3], old[4])
+    if (!old[0]) gl.disable(gl.BLEND)
+  }
+  const readLayers = () => {
+    // El de la escena, que puede ser más chico que el canvas.
+    const [, , w, h] = gl.getParameter(gl.VIEWPORT)
+    const data = new Float32Array(w * h * 4)
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl.FLOAT, data)
+    let sum = 0
+    let most = 0
+    for (let i = 0; i < data.length; i += 4) { const n = data[i] > 0 && data[i] <= 1 ? Math.round(-Math.log2(data[i])) : 0; sum += n; if (n > most) most = n }
+    layers = { mean: sum / (w * h), most, error: gl.getError() }
+  }
+
   /** Programas que dibujaron por primera vez en este cuadro: ahí la placa termina de prepararlos, y puede trabarse. */
   const met = new Set()
   let fresh = []
@@ -47,6 +113,8 @@
     const full = (target !== null && depthOnly.has(target) ? 'sombra · ' : '') + program
     if (!met.has(current)) { met.add(current); fresh.push(full) }
     if (!split || !timer) return
+    const kind = (target !== null && depthOnly.has(target) ? `sombra ${depthOnly.get(target)} · ` : '') + program
+    orders[kind] = (orders[kind] ?? 0) + 1
     const next = (target !== null && depthOnly.has(target) ? `sombra ${depthOnly.get(target)} · ` : '') + program
     if (next === label && open) return
     stop()
@@ -90,6 +158,8 @@
     // `['@anisotropía', '', 4]`: el tope para los arreglos de texturas (el suelo).
     const sharp = (window.__cambios ?? []).find(([which]) => which === '@anisotropía')
     if (sharp) { const own = gl.texParameterf.bind(gl); gl.texParameterf = (t, name, v) => { own(t, name, t === gl.TEXTURE_2D_ARRAY && name === 0x84fe ? Math.min(v, sharp[2]) : v) } }
+    // `uso=estatico`: todos los búferes como `STATIC_DRAW`. En Windows los `DYNAMIC_DRAW` se copian en cada dibujo.
+    if (query.get('uso') === 'estatico') { const own = gl.bufferData.bind(gl); gl.bufferData = (t, size) => { own(t, size, t === gl.UNIFORM_BUFFER ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW) } }
     const make = gl.createProgram.bind(gl)
     gl.createProgram = () => { const p = make(); names.set(p, naming); asked.set(p, performance.now()); return p }
     // El estreno de cada programa termina en un `finish`, que en Chrome no espera; `getError`, sí: ahí se ve cuánto tarda en armarlo.
@@ -103,14 +173,20 @@
       return answer
     }
     wrap('useProgram', (p) => { current = p; program = p ? names.get(p) ?? '?' : '' })
-    wrap('bindFramebuffer', (_, f) => { target = f })
+    // Al salir de la escena, con todo dibujado, se lee cuántas veces se pintó cada píxel.
+    wrap('bindFramebuffer', (_, f) => { if (counted !== null && sceneTarget !== null && f !== sceneTarget) { readLayers(); sceneTarget = null; counted = null } target = f })
+    const wipe = gl.clear.bind(gl)
+    gl.clear = (bits) => { wipe(bits); if (counted !== null && bits === 0x4100) { sceneTarget = target; gl.clearColor(1, 1, 1, 1); wipe(0x4000); gl.clearColor(0, 0, 0, 1) } }
     wrap('framebufferTextureLayer', (_t, _a, _x, _l, layer) => { if (target) depthOnly.set(target, layer) })
-    for (const name of ['drawElements', 'drawElementsInstanced', 'drawArrays', 'drawArraysInstanced']) wrap(name, mark)
+    for (const name of ['drawElements', 'drawElementsInstanced', 'drawArrays', 'drawArraysInstanced']) {
+      const own = gl[name].bind(gl)
+      gl[name] = (...args) => { if (hidden()) return; mark(); if (counted !== null && target === sceneTarget && target !== null) count1(own, args); else own(...emptied(name, args)) }
+    }
     const multi = gl.getExtension('WEBGL_multi_draw')
     if (multi) {
       const own = multi.multiDrawElementsWEBGL.bind(multi)
       const seen = gl.getExtension.bind(gl)
-      const copy = { multiDrawElementsWEBGL: (...args) => { mark(); own(...args) } }
+      const copy = { multiDrawElementsWEBGL: (...args) => { if (hidden()) return; mark(); if (counted !== null && target === sceneTarget && target !== null) count1(own, args); else own(...emptied('multi', args)) } }
       gl.getExtension = (name) => (name === 'WEBGL_multi_draw' ? copy : seen(name))
     }
     // `espia`: en los cuadros largos, cuánto se fue en cada función de WebGL. Lo que falta es del juego.
@@ -217,15 +293,58 @@
     const gpu = (ledger.get('cuadro') ?? 0) / n
     const row = { wall, cpu, cpu95, gpu, gpu95: pick(each, 0.95), frames: n }
     if (query.has('partes')) {
-      ledger = new Map(); frames = 0; split = true
+      ledger = new Map(); frames = 0; orders = {}; split = true
       await count(40)
       split = false
       const m = frames
       await count(6)
+      row.orders = Object.fromEntries(Object.entries(orders).map(([k, n]) => [k, n / m]))
       row.parts = Object.fromEntries([...ledger].map(([k, t]) => [k, t / m]).sort((a, b) => b[1] - a[1]))
     }
     after.delete(turn)
     return row
+  }
+  /**
+   * El techo: el cuadro entero sin cada sistema, y a menos resolución. Se alterna con el completo, para que no engañe el resto de la
+   * máquina. Las sombras de los faroles se guardan: después de `corte` o `sombras`, en la vista `noche`, conviene recargar.
+   */
+  const ceiling = async (v, ms) => {
+    const time = async () => {
+      ledger = new Map(); frames = 0; whole = true
+      const from = performance.now()
+      await sleep(ms)
+      const [n, wall] = [frames, (performance.now() - from) / frames]
+      whole = false
+      await count(6)
+      return { gpu: (ledger.get('cuadro') ?? 0) / n, wall }
+    }
+    const amon = window.__amon
+    const rows = {}
+    // Mirando de un lado al otro, igual que en la medición.
+    const began = performance.now()
+    const turn = () => { amon.look(v.x, v.y, v.z, v.yaw + Math.sin((performance.now() - began) / 400) * 0.25, v.pitch) }
+    after.add(turn)
+    for (const name of query.get('techo').split(',')) {
+      const [what, part] = name.split(':')
+      const before = await time()
+      // `corte`: las mismas órdenes y los mismos vértices, pero se pinta un solo píxel.
+      if (part) amon.share(Number(part)); else if (what === 'corte') { gl.enable(gl.SCISSOR_TEST); gl.scissor(0, 0, 1, 1) } else skipped = what
+      await count(12)
+      const without = await time()
+      if (part) amon.share(Number(query.get('parte') ?? 1)); else if (what === 'corte') gl.disable(gl.SCISSOR_TEST); else skipped = ''
+      await count(12)
+      rows[name] = { before: before.gpu, without: without.gpu, wallBefore: before.wall, wall: without.wall }
+    }
+    after.delete(turn)
+    return rows
+  }
+  /** Cuántas veces se pintó cada píxel de la escena, en total y por programa (sin la pasada que solo deja profundidad). En baja no hay. */
+  const overdraw = async () => {
+    const ask = async (name) => { layers = null; counted = name; await until(() => layers !== null, 5000); counted = null; return layers }
+    met3d = new Set()
+    const out = { '*': await ask('*') }
+    for (const name of [...met3d]) out[name] = await ask(name)
+    return out
   }
   const shoot = async (v, name) => {
     const amon = window.__amon
@@ -314,6 +433,8 @@
       else {
         out.rows[v.name] = await measure(v, Number(query.get('rato') ?? 1200))
         out.stats[v.name] = window.__amon.stats()
+        if (query.has('techo')) out.rows[v.name].ceiling = await ceiling(v, Number(query.get('rato') ?? 1200) / 2)
+        if (query.has('capas')) out.rows[v.name].layers = await overdraw()
         if (query.has('reparto')) out.stats[v.name].tally = window.__amon.tally().text
       }
     }

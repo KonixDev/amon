@@ -10,10 +10,14 @@
  *   &reparto       los triángulos de cada material                  &pantalla=2560x1440   &vistas=camino,nieve   &rato=1200
  *   &parte=0.77    dibuja a esa parte del lado (en la cola: `parte:0.77`)
  *   &ajustes=6:2   cambia opciones ya adentro, por número (`Opt`)
+ *   &techo=sombras,arboles,lado:0.5    cuánto baja el cuadro sin cada sistema (`SYSTEMS` en `pc_pagina.js`; juntos, `arboles+pasto`; un
+ *                  programa, `=roca`) o a menos resolución. `corte`: se pinta un píxel, queda lo que cuestan los vértices. `vacio`: cada
+ *                  dibujo con un solo triángulo, queda lo que cuesta mandar las órdenes (y los pases de pantalla). `&sin=` deja toda la medición así
+ *   &capas         cuántas veces se pinta cada píxel, en total y por programa
  *   &correr=300    corre 300 m con el ritmo del monitor y cuenta los tirones, en vez de medir vistas
  *   &cambio=nombre prueba un cambio de shader sin compilar: `--cambios carpeta` tiene un `nombre.json` con ternas
  *                  [parte del nombre del programa, texto, reemplazo]; con &cola=otra,otra sigue solo con las demás
- * El `.json` trae también `compiled`: de cada programa, cuánto tardó en compilar y en qué momento estuvo.
+ * Con `&partes`, el `.json` dice en `orders` cuántos dibujos hizo cada programa. Trae también `compiled`: de cada programa, cuánto tardó en compilar y en qué momento estuvo.
  * Los números y las capturas quedan en `--salida`; `--ver nombre,nombre` los compara.
  */
 import { mkdirSync } from 'node:fs'

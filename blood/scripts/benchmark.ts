@@ -12,6 +12,8 @@
  *   --salida /tmp/amon-benchmark   los `.json`, con cada cuadro, y `informe.html`
  *   --red [puerto]          no abre Chrome acá: espera a que otra máquina de la red abra el enlace, y ahí corre sola
  *   --fotos <carpeta>       en vez de medir, tres capturas de cada tramo, siempre del mismo momento
+ *   --tapada                con la pantalla de la otra máquina apagada el navegador da la ventana por tapada: que cargue y valga
+ *                           igual. Los tramos no esperan al monitor (en la GTX 1080 Ti dieron lo mismo de las dos formas)
  *   --espera 20             segundos sin hacer nada antes de cada vuelta, si la máquina se calienta
  *
  * En una Mac la placa no dice cuánto trabajó: ahí mandan los ms por cuadro, que son del más lento de los dos.
@@ -141,6 +143,24 @@ const WATCH = `<script>(async () => {
   if (answer.ok) location.href = '/'
 })()</script>`
 
+/** Va antes que el juego. Con la ventana tapada el navegador frena `requestAnimationFrame` y la carga no termina: acá los cuadros salen solos. */
+const AWAKE = has('tapada') ? `<script>
+Object.defineProperty(document, 'hidden', { get: () => false })
+{
+  const channel = new MessageChannel()
+  let waiting = []
+  let due = 0
+  channel.port1.onmessage = () => {
+    if (performance.now() < due) return channel.port2.postMessage(0)
+    due = performance.now() + 8
+    const now = waiting
+    waiting = []
+    for (const run of now) run(performance.now())
+  }
+  window.requestAnimationFrame = (run) => { if (waiting.push(run) === 1) channel.port2.postMessage(0); return 0 }
+}
+</script>` : ''
+
 const LARGEST = 64 * 1024 * 1024
 const page = (text: string): Response => new Response(`<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,"><title>AMON</title><body style="font:20px system-ui;background:#111;color:#eee;padding:3em">${text}`, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } })
 
@@ -191,7 +211,7 @@ const server = Bun.serve({
     const file = path === null ? null : Bun.file(path)
     if (!file || !await file.exists()) return new Response('No existe', { status: 404 })
     if (rest !== '/') return new Response(file, { headers: { 'cache-control': 'no-cache' } })
-    return new Response((await file.text()).replace('</body>', () => `${shots ? '' : WATCH}</body>`), { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } })
+    return new Response((await file.text()).replace('<div id="app">', () => `${AWAKE}<div id="app">`).replace('</body>', () => `${shots ? '' : WATCH}</body>`), { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } })
   },
 })
 

@@ -14,7 +14,8 @@ const TALL_SEEN_TO: f64 = 1150.0
 const WAYSIDE_WHOLE: f64 = 0.8
 /// Metros hasta donde un trozo va entero, por nivel del ajuste de vegetación (el que manda las distancias).
 const WHOLE_TO: [f64; 4] = [45.0, 90.0, 130.0, 190.0]
-/// Metros hasta donde hace sombra.
+/// Metros hasta donde hace sombra. Un edificio entero más lejos que esto (en ultra, que `WHOLE_TO`) va unido: un dibujo por material
+/// (`Building.joined`).
 const CASTS_TO: f64 = 170.0
 /// Faroles: cuántos alumbran a la vez, desde dónde y con cuánta fuerza. El brillo del foco se ve de más lejos.
 const LAMPS_AT_ONCE: u64 = 4
@@ -81,12 +82,12 @@ priv struct SiteSkin { name: str, double: bool, pictures: [u32; 3], textures: [u
 @derive(Copy)
 priv struct SitePart { mesh: u32, skin: u64, material: u32, glass: bool, place: amon.gfx.Mat4 }
 
-priv struct Chunk { center: amon.gfx.Vec3, radius: f64, near: Vec<SitePart> = [], far: Vec<SitePart> = [], shown: bool = false }
+priv struct Chunk { center: amon.gfx.Vec3, radius: f64, near: Vec<SitePart> = [], far: Vec<SitePart> = [], shown: bool = false, primed: bool = false }
 
 @derive(Copy, Eq)
 priv enum Arrived { No, Waiting, Here, Never }
 
-priv struct Building { kind: u8, stage: Arrived = .No, file: u32 = 0, loaded: amon.gfx.Loaded = amon.gfx.Loaded {}, chunks: Vec<Chunk> = [] }
+priv struct Building { kind: u8, stage: Arrived = .No, file: u32 = 0, loaded: amon.gfx.Loaded = amon.gfx.Loaded {}, chunks: Vec<Chunk> = [], bunches: Vec<Bunch> = [], model: amon.gfx.Model = amon.gfx.Model {}, joined: Vec<SitePart> = [], primed: u64 = 0 }
 
 pub struct Sites {
     /// Cuántas partes les hacen sombra a las lámparas.
@@ -278,19 +279,46 @@ priv fn load_skins(mut s: Sites, mut r: amon.gfx.Renderer, a: amon.gfx.Assets) n
     }
 }
 
-/// Falta subir texturas de algún edificio.
+/// Falta subir texturas de algún edificio, unirlo o estrenar lo suyo.
 pub fn Sites.busy(s: Sites) -> bool {
+    for i in 0..s.buildings.len() { if !s.buildings[i].bunches.is_empty() { return true } }
     for i in 0..s.skins.len() { if s.skins[i].material == 0 { return true } }
     s.held
 }
 
 const NO_SKIN: u64 = 0xffff
 
+/// Lo que se une: todas las partes lejanas de un material (`from`, malla y primitiva del modelo) y la caja que las envuelve.
+priv struct Bunch { part: SitePart, box: amon.gfx.Box3 = amon.gfx.Box3 {}, from: Vec<(u64, u64)> = [] }
+
+/// ¿Va unida? El vidrio no: se mezcla de lejos a cerca, trozo por trozo. Tampoco lo que viene corrido de su lugar.
+priv fn joins(part: SitePart) -> bool { !part.glass && part.place.m == amon.gfx.Mat4.identity().m }
+
+/// Suma una parte al montón de su material. Con otro formato de vértices va en otro.
+priv fn gather(mut list: Vec<Bunch>, model: amon.gfx.Model, f: Found) {
+    let slot = list.len()
+    for i in 0..list.len() {
+        let (mesh, primitive) = list[i].from[0]
+        if list[i].part.skin == f.part.skin && list[i].part.material == f.part.material && model.meshes[mesh].primitives[primitive].joins_with(model.meshes[f.mesh].primitives[f.primitive]) { slot = i }
+    }
+    if slot == list.len() { list.push(Bunch { part: f.part }) }
+    let wide = amon.gfx.vec3(f.ball.radius, f.ball.radius, f.ball.radius)
+    list[slot].box = list[slot].box.expand(f.ball.center.sub(wide)).expand(f.ball.center.add(wide))
+    list[slot].from.push((f.mesh, f.primitive))
+}
+
+priv fn join_bunch(b: Bunch, model: amon.gfx.Model) -> amon.gfx.Joined {
+    let out = amon.gfx.Joined {}
+    for (mesh, primitive) in b.from { out.add(model, model.meshes[mesh].primitives[primitive]) }
+    out
+}
+
 /// Reparte los nodos `cNN_LOD0` y `cNN_LOD1` en trozos.
 priv fn take_building(mut s: Sites, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, i: u64) {
     let one = a.take(s.buildings[i].file)
     let names: Vec<str> = []
     let own: Vec<u32> = Vec.filled(one.materials.len(), 0)
+    let found: Vec<Found> = []
     for n in 0..one.model.nodes.len() {
         let name = one.model.nodes[n].name.clone()
         let at = name.find("_LOD") catch { NotFound { .. } => continue }
@@ -324,6 +352,7 @@ priv fn take_building(mut s: Sites, mut r: amon.gfx.Renderer, mut a: amon.gfx.As
                     made.material = own[m]
                 } else { made.skin = skin_for(mut s, r, mut a, look.name, look.side == .Double) }
             } else { made.skin = skin_for(mut s, r, mut a, "concrete_worn", false) }
+            found.push(Found { slot, far, mesh: part.mesh, primitive: part.primitive, part: made, ball })
             if far { s.buildings[i].chunks[slot].far.push(made) } else { s.buildings[i].chunks[slot].near.push(made) }
         }
         if !far || s.buildings[i].chunks[slot].radius < 0.0 {
@@ -331,6 +360,101 @@ priv fn take_building(mut s: Sites, mut r: amon.gfx.Renderer, mut a: amon.gfx.As
             s.buildings[i].chunks[slot].radius = box.size().length() * 0.5
         }
     }
+    for f in found {
+        // Un trozo sin nivel lejano se ve siempre con el de cerca.
+        if !joins(f.part) || (!f.far && !s.buildings[i].chunks[f.slot].far.is_empty()) { continue }
+        // Con una sola que no se deje, el edificio queda por trozos.
+        if !one.model.meshes[f.mesh].primitives[f.primitive].can_join() {
+            s.buildings[i].bunches.clear()
+            return
+        }
+        gather(mut s.buildings[i].bunches, one.model, f)
+    }
+    s.buildings[i].model = std.mem.replace(mut one.model, amon.gfx.Model {})
+}
+
+/// Una parte de un modelo recién leído, para unirla.
+@derive(Copy)
+priv struct Found { slot: u64, far: bool, mesh: u64, primitive: u64, part: SitePart, ball: amon.gfx.Sphere }
+
+/// Une y sube de a un material por cuadro: el edificio entero de una vez trabaría la llegada.
+priv fn send_bunch(mut s: Sites, mut r: amon.gfx.Renderer) needs { amon.web.Gl } {
+    for i in 0..s.buildings.len() {
+        let b = (try s.buildings[i].bunches.pop()).ok() ?? { continue }
+        b.part.mesh = r.joined(join_bunch(b, s.buildings[i].model), amon.gfx.Sphere { center: b.box.center(), radius: b.box.size().length() * 0.5 })
+        s.buildings[i].joined.push(b.part)
+        // La geometría en CPU ya no hace falta.
+        if s.buildings[i].bunches.is_empty() { s.buildings[i].model = amon.gfx.Model {} }
+        return
+    }
+}
+
+/// 0 = sus texturas no llegaron.
+priv fn material_of(s: Sites, part: SitePart) -> u32 { if part.skin == NO_SKIN { part.material } else { s.skins[part.skin].material } }
+
+/// ¿Llegaron todas las texturas de lo que se ve de lejos?
+priv fn chunk_ready(s: Sites, c: Chunk) -> bool {
+    for part in if c.far.is_empty() { c.near } else { c.far } { if material_of(s, part) == 0 { return false } }
+    true
+}
+
+/// Un edificio entero de lejos: sin sombras ni faroles que lo alumbren, con los mismos triángulos que trozo por trozo. `false` =
+/// hay que dibujarlo por trozos. `fresh` cuenta los trozos estrenados en el cuadro y `turn` dice si queda lugar para un material unido.
+priv fn draw_joined(mut s: Sites, mut r: amon.gfx.Renderer, kind: u64, base: amon.gfx.Mat4, eye: amon.gfx.Vec3, whole: f64, mut fresh: u64, mut turn: bool) -> bool needs { amon.web.Gl } {
+    if s.buildings[kind].joined.is_empty() || !s.buildings[kind].bunches.is_empty() { return false }
+    let from = whole.max(CASTS_TO)
+    for n in 0..s.buildings[kind].chunks.len() {
+        if base.point(s.buildings[kind].chunks[n].center).distance(eye) - s.buildings[kind].chunks[n].radius < from { return false }
+    }
+    // Se estrena de a un material por cuadro, encima de los trozos: recién con todos deja de ir por trozos.
+    let next: Option<u64> = .None
+    for i in s.buildings[kind].primed..s.buildings[kind].joined.len() {
+        let part = s.buildings[kind].joined[i]
+        if material_of(s, part) == 0 { return false }
+        if next.is_none() && r.frustum.sphere(r.sphere(part.mesh).transform(base)) { next = .Some(i) }
+    }
+    if next is .Some(i) {
+        s.held = true
+        if turn {
+            turn = false
+            let part = s.buildings[kind].joined[i]
+            r.push(amon.gfx.Draw { mesh: part.mesh, material: material_of(s, part), matrix: base })
+            // Los que ya se vieron van adelante.
+            let first = s.buildings[kind].primed
+            s.buildings[kind].joined[i] = s.buildings[kind].joined[first]
+            s.buildings[kind].joined[first] = part
+            s.buildings[kind].primed += 1
+        }
+        return false
+    }
+    // Lo que falta estrenar queda fuera de la cámara. Si no se vio nada, el edificio entero también.
+    if s.buildings[kind].primed == 0 { return false }
+    for i in 0..s.buildings[kind].joined.len() {
+        let part = s.buildings[kind].joined[i]
+        r.push(amon.gfx.Draw { mesh: part.mesh, material: material_of(s, part), matrix: base })
+    }
+    for n in 0..s.buildings[kind].chunks.len() {
+        // Los trozos se estrenan igual, de a pocos y encima de lo mismo (no se nota): si no, sería todo junto al acercarse.
+        let prime = false
+        // Con la textura del vidrio en camino no gasta el turno de otro.
+        if !s.buildings[kind].chunks[n].primed && chunk_ready(s, s.buildings[kind].chunks[n]) && r.frustum.sphere(amon.gfx.Sphere { center: base.point(s.buildings[kind].chunks[n].center), radius: s.buildings[kind].chunks[n].radius }) {
+            prime = fresh < CHUNKS_AT_ONCE
+            if prime { fresh += 1 } else { s.held = true }
+        }
+        let bare = s.buildings[kind].chunks[n].far.is_empty()
+        let count = if bare { s.buildings[kind].chunks[n].near.len() } else { s.buildings[kind].chunks[n].far.len() }
+        for k in 0..count {
+            let part = if bare { s.buildings[kind].chunks[n].near[k] } else { s.buildings[kind].chunks[n].far[k] }
+            if joins(part) && !prime { continue }
+            let material = material_of(s, part)
+            if material != 0 { r.push(amon.gfx.Draw { mesh: part.mesh, material, matrix: base.mul(part.place), order: if part.glass { 5 } else { 0 } }) }
+        }
+        if prime {
+            s.buildings[kind].chunks[n].primed = true
+            s.buildings[kind].chunks[n].shown = true
+        }
+    }
+    true
 }
 
 /// ¿El manifiesto nombra el modelo de ese sitio? Sin manifiesto se prueba igual.
@@ -358,7 +482,7 @@ priv fn load(mut s: Sites, mut r: amon.gfx.Renderer, mut a: amon.gfx.Assets, eye
             continue
         }
         s.buildings[i].stage = .Waiting
-        s.buildings[i].file = a.model("models/sites/${amon.sites.file_of(p.kind)}.glb", amon.gfx.ModelOptions {})
+        s.buildings[i].file = a.model("models/sites/${amon.sites.file_of(p.kind)}.glb", amon.gfx.ModelOptions { keep: true })
     }
     for i in 0..s.buildings.len() {
         if s.buildings[i].stage != .Waiting { continue }
@@ -511,9 +635,11 @@ pub fn Sites.frame(mut s: Sites, mut r: amon.gfx.Renderer, mut a: amon.gfx.Asset
     let eye = r.camera.position
     if s.open { load(mut s, mut r, mut a, eye) }
     light_lamps(mut s, mut r, eye, dt)
+    send_bunch(mut s, mut r)
     let whole = WHOLE_TO[std.num.min(r.settings.vegetation, 3)]
     let shading: u32 = 0
     let fresh: u64 = 0
+    let turn = true
     s.held = false
     for p in s.map.placed {
         if p.kind.to_u64() >= s.buildings.len() || s.buildings[p.kind].stage != .Here { continue }
@@ -521,11 +647,12 @@ pub fn Sites.frame(mut s: Sites, mut r: amon.gfx.Renderer, mut a: amon.gfx.Asset
         if (p.x - eye.x).hypot(p.z - eye.z) > seen_to(p.kind) { continue }
         let base = amon.gfx.Mat4.at(amon.gfx.vec3(p.x, p.y, p.z), p.yaw)
         let whole = if is_wayside(p.kind) { whole * WAYSIDE_WHOLE } else { whole }
+        if draw_joined(mut s, mut r, p.kind.to_u64(), base, eye, whole, mut fresh, mut turn) { continue }
         for n in 0..s.buildings[p.kind].chunks.len() {
             let center = base.point(s.buildings[p.kind].chunks[n].center)
             // A un lado o atrás no gasta el turno: se estrenaría todo junto al darse vuelta.
             if !s.buildings[p.kind].chunks[n].shown && r.frustum.sphere(amon.gfx.Sphere { center, radius: s.buildings[p.kind].chunks[n].radius }) {
-                if fresh == CHUNKS_AT_ONCE {
+                if fresh >= CHUNKS_AT_ONCE {
                     s.held = true
                     continue
                 }
@@ -536,14 +663,20 @@ pub fn Sites.frame(mut s: Sites, mut r: amon.gfx.Renderer, mut a: amon.gfx.Asset
             let away = (center.distance(eye) - c.radius).max(0.0)
             let near = away < whole || c.far.is_empty()
             let count = if near { c.near.len() } else { c.far.len() }
+            let ready = r.frustum.sphere(amon.gfx.Sphere { center, radius: c.radius })
             let cast: u32 = if away < CASTS_TO { amon.gfx.CAST_ALL } else { 0 }
             for k in 0..count {
                 let part = if near { c.near[k] } else { c.far[k] }
-                let material = if part.skin == NO_SKIN { part.material } else { s.skins[part.skin].material }
-                if material == 0 { continue }
+                let material = material_of(s, part)
+                if material == 0 {
+                    ready = false
+                    continue
+                }
                 if away < LAMP_FROM * 0.5 && !part.glass { shading += 1 }
                 r.push(amon.gfx.Draw { mesh: part.mesh, material, matrix: base.mul(part.place), cast: if part.glass { 0 } else { cast }, lamps: away < LAMP_FROM && !part.glass, order: if part.glass { 5 } else { 0 } })
             }
+            // Con una textura en camino, o con el nivel de cerca, lo de lejos todavía no se estrenó.
+            if ready && (!near || c.far.is_empty()) { s.buildings[p.kind].chunks[n].primed = true }
         }
     }
     // Terminó de llegar un modelo o una textura, o cambió el detalle: las sombras de estos faroles se rehacen.

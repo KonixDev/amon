@@ -1,0 +1,73 @@
+/// Varias mallas de un modelo, con el mismo material, en una sola: un dibujo en lugar de cien. En Windows cada dibujo se paga en
+/// el navegador y en el driver aunque tenga cuatro triángulos.
+namespace amon.gfx
+
+/// Lo unido, todavía en CPU: cada lista de datos como venía en el archivo, una detrás de la otra, y los índices corridos.
+pub struct Joined {
+    pub position: Vec<u8> = []
+    pub normal: Vec<u8> = []
+    pub uv: Vec<u8> = []
+    pub color: Vec<u8> = []
+    pub index: Vec<u32> = []
+    /// Cómo se lee cada una: posición, normal, textura y color.
+    pub kinds: Vec<Accessor> = []
+}
+
+/// Suma los datos de `a`, pegados de a `stride` bytes.
+priv fn add_bytes(mut out: Vec<u8>, m: Model, a: Accessor) {
+    let at = out.len()
+    // Al último elemento le puede faltar el relleno: queda en cero.
+    let have = std.num.min(a.count * a.stride, m.views[a.view].len() - a.offset)
+    out.resize_u8(at + a.count * a.stride, 0)
+    std.buf.copy_from_slice(mut out.items, at, m.views[a.view], a.offset, have)
+}
+
+priv fn same_kind(a: Accessor, b: Accessor) -> bool { a.kind == b.kind && a.parts == b.parts && a.stride == b.stride && a.normalized == b.normalized }
+
+/// Los cuatro datos de una malla; nada si le falta alguno.
+priv fn streams_of(p: Primitive) -> Option<Vec<Accessor>> {
+    let .Some(normal) = p.normal else { return .None }
+    let .Some(uv) = p.uv else { return .None }
+    let .Some(color) = p.color else { return .None }
+    if p.indices.is_none() { return .None }
+    .Some([p.position, normal, uv, color])
+}
+
+/// ¿Esa malla trae los cuatro datos y con índices? Si no, no se puede unir.
+pub fn Primitive.can_join(p: Primitive) -> bool { streams_of(p).is_some() }
+
+/// ¿Vienen con el mismo formato?
+pub fn Primitive.joins_with(p: Primitive, other: Primitive) -> bool {
+    let .Some(a) = streams_of(p) else { return false }
+    let .Some(b) = streams_of(other) else { return false }
+    for i in 0..4 { if !same_kind(a[i], b[i]) { return false } }
+    true
+}
+
+/// La suma al final, sin tocar un solo número. Antes hay que preguntar `joins_with`.
+pub fn Joined.add(mut j: Joined, m: Model, p: Primitive) {
+    let .Some(all) = streams_of(p) else { return }
+    let base = (if j.kinds.is_empty() { 0 } else { j.position.len() / j.kinds[0].stride }).to_u32()
+    if j.kinds.is_empty() { j.kinds = all.clone() }
+    add_bytes(mut j.position, m, all[0])
+    add_bytes(mut j.normal, m, all[1])
+    add_bytes(mut j.uv, m, all[2])
+    add_bytes(mut j.color, m, all[3])
+    for i in m.indices(p) { j.index.push(base + i) }
+}
+
+/// La sube. `sphere` = la que envuelve a todas.
+pub fn Renderer.joined(mut r: Renderer, j: Joined, sphere: Sphere) -> u32 needs { amon.web.Gl } {
+    let buffers: Vec<u32> = [r.vertices(j.position), r.vertices(j.normal), r.vertices(j.uv), r.vertices(j.color)]
+    let attributes: Vec<Attribute> = []
+    // El color va dos veces, como en `build_mesh`.
+    for (location, which) in [(0u32, 0u64), (1u32, 1u64), (2u32, 2u64), (3u32, 3u64), (6u32, 3u64)] {
+        let a = j.kinds[which]
+        attributes.push(Attribute { location, buffer: buffers[which], size: a.parts.to_u32(), kind: a.kind, normalized: a.normalized, stride: a.stride.to_u32() })
+    }
+    let index = r.indices_u32(j.index)
+    let id = r.mesh(MeshSpec { attributes, index, index_kind: UNSIGNED_INT, count: j.index.len().to_u32(), sphere })
+    buffers.push(index)
+    r.meshes[id].owned = buffers
+    id
+}
