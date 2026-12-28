@@ -3,7 +3,7 @@
  * bloques de uniforms y memoria pedida por cuadro. Si hay `glslangValidator` (variable `GLSLANG` o en el PATH),
  * también compila todos los shaders que arma. No abre un navegador ni usa la placa. Desde la raíz del repo:
  * `bun blood/gfx/pruebas/simulado.ts [carpeta donde dejar los .vert y .frag]`
- * `CALIDAD=0|1|2` elige los pases (1 si falta); `SIN_FLOTANTES=1` es una placa que no dibuja en RGBA16F.
+ * `CALIDAD=0|1|2|3` elige los pases (1 si falta; 3 es la alta con MSAA); `SIN_FLOTANTES=1` es una placa que no dibuja en RGBA16F.
  */
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -24,15 +24,33 @@ const C: Record<string, number> = {}
 for (const [, name, value] of dom.matchAll(/readonly (\w+): (0x[0-9A-Fa-f]+|\d+);/g)) C[name!] = Number(value)
 
 interface Buf { bytes: number; element: boolean | null; again: number }
-interface Tex { target: number; width: number; height: number; layers: number; levels: number; format: number; depth: boolean; mips: boolean }
+/** `stale`: se escribió y nadie rehizo los mapas chicos. Recién creada está toda en cero, mapas incluidos: se puede leer. */
+interface Tex { target: number; width: number; height: number; layers: number; levels: number; format: number; stale: boolean; look: Look }
+/** Cómo se lee: lo que cambian `texParameteri` en la textura y `samplerParameteri` en un sampler. */
+type Look = Map<number, number>
 interface Store { width: number; height: number; format: number; samples: number }
+/** Lo enganchado en un framebuffer; `layer` = -1 si no es una capa de un arreglo. */
+interface Side { on: Tex | Store; level: number; layer: number; width: number; height: number; samples: number }
+interface Frame { color: Side | null; second: Side | null; depth: Side | null }
 interface Attr { size: number; type: number; stride: number; offset: number; divisor: number; buffer: Buf }
 interface Vao { attributes: Map<number, Attr>; element: Buf | null }
 interface Shader { source: string; kind: number }
 interface Prog { shaders: Shader[]; asked: number; samplers: Map<string, number>; blocks: Map<string, number>; name: string }
 const sizeOf = (type: number): number => (type === C['BYTE'] || type === C['UNSIGNED_BYTE'] ? 1 : type === C['SHORT'] || type === C['UNSIGNED_SHORT'] || type === C['HALF_FLOAT'] ? 2 : 4)
 
+/** Los valores con los que nace una textura o un sampler. */
+const look = (): Look => new Map([
+  [C['TEXTURE_MIN_FILTER']!, C['NEAREST_MIPMAP_LINEAR']!], [C['TEXTURE_MAG_FILTER']!, C['LINEAR']!],
+  [C['TEXTURE_WRAP_S']!, C['REPEAT']!], [C['TEXTURE_WRAP_T']!, C['REPEAT']!], [C['TEXTURE_COMPARE_MODE']!, C['NONE']!], [C['TEXTURE_COMPARE_FUNC']!, C['LEQUAL']!],
+])
+const compares = (l: Look): boolean => l.get(C['TEXTURE_COMPARE_MODE']!) === C['COMPARE_REF_TO_TEXTURE']
+const flat = (l: Look): boolean => [C['NEAREST'], C['LINEAR']].includes(l.get(C['TEXTURE_MIN_FILTER']!)!)
+const nearest = (l: Look): boolean => l.get(C['TEXTURE_MAG_FILTER']!) === C['NEAREST'] && [C['NEAREST'], C['NEAREST_MIPMAP_NEAREST']].includes(l.get(C['TEXTURE_MIN_FILTER']!)!)
+const deep = (format: number): boolean => [C['DEPTH_COMPONENT16'], C['DEPTH_COMPONENT24'], C['DEPTH_COMPONENT32F']].includes(format)
+
 let drawCalls = 0
+/** El programa que se está creando, para nombrarlo en los avisos. */
+let making = ''
 /** Cuadros con todo cargado. */
 let ready = 0
 let polygons = 0
@@ -69,7 +87,7 @@ function fakeGl(canvas: { width: number; height: number }): WebGL2RenderingConte
   let program: Prog | null = null
   let unit = 0
   const units = Array.from({ length: 32 }, () => new Map<number, Tex>())
-  interface Frame { texture: Tex | null; color: Tex | Store | null; depth: Tex | Store | null }
+  const samplers = new Map<number, Look>()
   let framebuffer: Frame | null = null
   let reading: Frame | null = null
   let renderbuffer: Store | null = null
@@ -80,6 +98,21 @@ function fakeGl(canvas: { width: number; height: number }): WebGL2RenderingConte
     if (!found) problem('se sube a una textura que no está puesta')
     return found
   }
+  const frameAt = (target: number): Frame | null => (target === C['READ_FRAMEBUFFER'] ? reading : framebuffer)
+  const holds = (f: Frame, t: Tex): boolean => f.color?.on === t || f.second?.on === t || f.depth?.on === t
+  const attach = (target: number, attachment: number, side: Side): void => {
+    const to = frameAt(target)
+    if (!to) { problem('se engancha algo en el canvas'); return }
+    const part = ({ [C['COLOR_ATTACHMENT0']!]: 'color', [C['COLOR_ATTACHMENT1']!]: 'second', [C['DEPTH_ATTACHMENT']!]: 'depth' } as Record<number, keyof Frame>)[attachment]
+    if (!part) { problem(`enganche 0x${attachment.toString(16)} que nadie usa`); return }
+    if (deep(side.on.format) !== (part === 'depth')) problem(`formato 0x${side.on.format.toString(16)} enganchado como ${part}`)
+    to[part] = side
+  }
+  const attachTexture = (target: number, attachment: number, t: Tex | null, level: number, layer: number): void => {
+    if (!t || t.width === 0) { problem('se engancha una textura que no existe'); return }
+    if (level >= t.levels) problem(`se engancha el mapa ${level} de una textura con ${t.levels}`)
+    attach(target, attachment, { on: t, level, layer, width: Math.max(t.width >> level, 1), height: Math.max(t.height >> level, 1), samples: 0 })
+  }
   const checkData = (view: ArrayBufferView & { length?: number } | null, from: number, count: number, what: string): void => {
     if (view && 'length' in view && from + count > (view.length ?? 0)) problem(`${what}: lee ${from + count} de ${view.length}`)
     if (!Number.isInteger(from)) problem(`${what}: puntero desalineado`)
@@ -89,6 +122,7 @@ function fakeGl(canvas: { width: number; height: number }): WebGL2RenderingConte
     const t = texture(target)
     if (!t) return
     if (x + w > t.width || y + h > t.height || z >= Math.max(t.layers, 1)) problem(`textura de ${t.width}×${t.height}×${t.layers}: se escribe ${x + w}×${y + h} en la capa ${z}`)
+    t.stale = true
     if (ArrayBuffer.isView(data)) checkData(data, from, w * h * channels(format), 'texSubImage')
     const right: Record<number, [number, number]> = {
       [C['RGBA8']!]: [C['RGBA']!, C['UNSIGNED_BYTE']!], [C['SRGB8_ALPHA8']!]: [C['RGBA']!, C['UNSIGNED_BYTE']!], [C['RGBA16F']!]: [C['RGBA']!, C['HALF_FLOAT']!],
@@ -123,9 +157,14 @@ function fakeGl(canvas: { width: number; height: number }): WebGL2RenderingConte
       const t = units[at]!.get(want)
       if (!t) problem(`${name}: ${sampler} no tiene textura en la unidad ${at}`)
       else {
-        if (kind!.includes('Shadow') !== t.depth) problem(`${name}: ${sampler} y su textura no son del mismo tipo`)
-        if (t.levels > 1 && !t.mips) problem(`${name}: ${sampler} no tiene sus mapas chicos`)
-        if (framebuffer && (framebuffer.texture === t || framebuffer.color === t || framebuffer.depth === t)) problem(`${name}: lee la textura en la que está dibujando`)
+        // Un sampler puesto en la unidad manda sobre lo que diga la textura.
+        const own = samplers.get(at)
+        const read = own ?? t.look
+        if (kind!.includes('Shadow') !== compares(read)) problem(`${name}: ${sampler} y su textura no son del mismo tipo`)
+        if (compares(read) && !deep(t.format)) problem(`${name}: ${sampler} compara contra una textura que no es de profundidad`)
+        if ((deep(t.format) || t.format === C['R32UI']) && !compares(read) && !nearest(read)) problem(`${name}: ${sampler} mezcla puntos de un formato que no se puede mezclar`)
+        if (t.levels > 1 && t.stale && !(own && flat(own))) problem(`${name}: ${sampler} no tiene sus mapas chicos`)
+        if (framebuffer && holds(framebuffer, t)) problem(`${name}: lee la textura en la que está dibujando`)
       }
     }
     if (text.includes('uniform Frame')) {
@@ -146,9 +185,20 @@ function fakeGl(canvas: { width: number; height: number }): WebGL2RenderingConte
         checkDraw(1, null)
       },
     } : {}),
-    getParameter: (what: number) => (what === 0x84ff ? 16 : what === C['MAX_TEXTURE_SIZE'] ? 16384 : null),
+    getParameter: (what: number) => {
+      if (what === 0x84ff) return 16
+      if (what === C['MAX_TEXTURE_SIZE']) return 16384
+      if (what === C['ACTIVE_TEXTURE']) return C['TEXTURE0']! + unit
+      if (what === C['TEXTURE_BINDING_2D']) return units[unit]!.get(C['TEXTURE_2D']!) ?? null
+      if (what === C['TEXTURE_BINDING_2D_ARRAY']) return units[unit]!.get(C['TEXTURE_2D_ARRAY']!) ?? null
+      // `FRAMEBUFFER_BINDING` es el mismo número.
+      if (what === C['DRAW_FRAMEBUFFER_BINDING']) return framebuffer
+      if (what === C['READ_FRAMEBUFFER_BINDING']) return reading
+      problem(`getParameter(0x${what.toString(16)}): el WebGL de mentira no lo sabe`)
+      return null
+    },
     getError: () => 0, finish: () => {}, isContextLost: () => false, pixelStorei: () => {},
-    createProgram: (): Prog => ({ shaders: [], asked: 0, samplers: new Map(), blocks: new Map(), name: '' }),
+    createProgram: (): Prog => ({ shaders: [], asked: 0, samplers: new Map(), blocks: new Map(), name: making }),
     createShader: (kind: number): Shader => ({ source: '', kind }),
     shaderSource: (s: Shader, source: string) => { s.source = source },
     compileShader: () => {}, deleteShader: () => {}, linkProgram: () => {}, deleteProgram: () => {},
@@ -199,25 +249,49 @@ function fakeGl(canvas: { width: number; height: number }): WebGL2RenderingConte
       ;(vao ?? main).attributes.set(at, { size, type, stride, offset, divisor: 0, buffer: arrayBuffer })
     },
     vertexAttribDivisor: (at: number, divisor: number) => { (vao ?? main).attributes.get(at)!.divisor = divisor },
-    createTexture: (): Tex => ({ target: 0, width: 0, height: 0, layers: 0, levels: 1, format: 0, depth: false, mips: false }), deleteTexture: () => {},
+    createTexture: (): Tex => ({ target: 0, width: 0, height: 0, layers: 0, levels: 1, format: 0, stale: false, look: look() }),
+    // Lo que se borra deja de estar puesto.
+    deleteTexture: (t: Tex | null) => { for (const u of units) for (const [target, on] of u) if (on === t) u.delete(target) },
     activeTexture: (u: number) => { unit = u - C['TEXTURE0']! },
     bindTexture: (target: number, t: Tex | null) => { if (t) { t.target = target; units[unit]!.set(target, t) } else units[unit]!.delete(target) },
-    texParameteri: (target: number, what: number) => { if (what === C['TEXTURE_COMPARE_MODE']) texture(target)!.depth = true },
+    texParameteri: (target: number, what: number, value: number) => { texture(target)?.look.set(what, value) },
     texParameterf: () => {},
     texStorage2D: (target: number, levels: number, format: number, width: number, height: number) => { Object.assign(texture(target)!, { levels, format, width, height, layers: 0 }) },
     texStorage3D: (target: number, levels: number, format: number, width: number, height: number, layers: number) => { Object.assign(texture(target)!, { levels, format, width, height, layers }) },
+    texImage2D: (target: number, level: number, inside: number, format: number, type: number, source: { width: number; height: number }) => {
+      const t = texture(target)
+      if (!t) return
+      if (level !== 0) problem('texImage2D de un mapa chico')
+      Object.assign(t, { levels: 1, format: inside, width: source.width, height: source.height, layers: 0 })
+      sub(target, 0, 0, 0, source.width, source.height, format, type, source, 0)
+    },
     texSubImage2D: (target: number, _l: number, x: number, y: number, w: number, h: number, format: number, type: number, data: unknown, from = 0) => { sub(target, x, y, 0, w, h, format, type, data, from) },
     texSubImage3D: (target: number, _l: number, x: number, y: number, z: number, w: number, h: number, _d: number, format: number, type: number, data: unknown, from = 0) => { sub(target, x, y, z, w, h, format, type, data, from) },
-    generateMipmap: (target: number) => { texture(target)!.mips = true },
-    createFramebuffer: (): Frame => ({ texture: null, color: null, depth: null }), deleteFramebuffer: () => {},
+    generateMipmap: (target: number) => { texture(target)!.stale = false },
+    createFramebuffer: (): Frame => ({ color: null, second: null, depth: null }),
+    deleteFramebuffer: (f: Frame | null) => {
+      if (f && framebuffer === f) framebuffer = null
+      if (f && reading === f) reading = null
+    },
     bindFramebuffer: (target: number, f: Frame | null) => {
       if (target !== C['READ_FRAMEBUFFER']) framebuffer = f
       if (target !== C['DRAW_FRAMEBUFFER']) reading = f
     },
-    framebufferTexture2D: (_t: number, attachment: number, _k: number, t: Tex | null) => {
-      if (!framebuffer || !t || t.width === 0) { problem('framebuffer o textura que no existe'); return }
-      if (attachment === 0x8CE1) return
-      framebuffer[attachment === C['DEPTH_ATTACHMENT'] ? 'depth' : 'color'] = t
+    framebufferTexture2D: (target: number, attachment: number, _k: number, t: Tex | null, level: number) => {
+      if (t && t.layers > 0) problem('un arreglo de texturas se engancha por capa')
+      attachTexture(target, attachment, t, level, -1)
+    },
+    framebufferTextureLayer: (target: number, attachment: number, t: Tex | null, level: number, layer: number) => {
+      if (t && layer >= t.layers) problem(`se engancha la capa ${layer} de una textura con ${t.layers}`)
+      attachTexture(target, attachment, t, level, layer)
+    },
+    readPixels: (x: number, y: number, w: number, h: number, format: number, type: number, out: Uint8Array, from: number) => {
+      const side = reading?.color
+      if (!side) { problem('readPixels sin de dónde leer'); return }
+      if (side.samples > 0) problem('readPixels de varias muestras')
+      if (x < 0 || y < 0 || x + w > side.width || y + h > side.height) problem(`readPixels: se leen ${x + w}×${y + h} de ${side.width}×${side.height}`)
+      if (format !== C['RGBA'] || type !== C['UNSIGNED_BYTE']) problem('readPixels con otro formato')
+      checkData(out, from, w * h * 4, 'readPixels')
     },
     createRenderbuffer: (): Store => ({ width: 0, height: 0, format: 0, samples: 0 }), deleteRenderbuffer: () => {},
     bindRenderbuffer: (_t: number, b: Store | null) => { renderbuffer = b },
@@ -225,28 +299,47 @@ function fakeGl(canvas: { width: number; height: number }): WebGL2RenderingConte
       if (samples > 4) problem(`${samples} muestras`)
       Object.assign(renderbuffer!, { samples, format, width, height })
     },
-    framebufferRenderbuffer: (_t: number, attachment: number, _k: number, b: Store) => { framebuffer![attachment === C['DEPTH_ATTACHMENT'] ? 'depth' : 'color'] = b },
+    framebufferRenderbuffer: (target: number, attachment: number, _k: number, b: Store | null) => {
+      if (!b || b.width === 0) { problem('se engancha un renderbuffer que no existe'); return }
+      attach(target, attachment, { on: b, level: 0, layer: -1, width: b.width, height: b.height, samples: b.samples })
+    },
     getInternalformatParameter: () => new Int32Array([4, 2]),
-    blitFramebuffer: (x0: number, y0: number, x1: number, y1: number, ...rest: number[]) => {
-      if (!reading?.color || !framebuffer?.color || !reading.depth || !framebuffer.depth) { problem('blitFramebuffer sin color o sin profundidad'); return }
-      if ([x0, y0, x1, y1].some((v, i) => v !== rest[i])) problem('blitFramebuffer con varias muestras no cambia de tamaño')
-      for (const part of ['color', 'depth'] as const) {
-        const [a, b] = [reading[part]!, framebuffer[part]!]
-        if (a.format !== b.format || a.width !== b.width || a.height !== b.height || x1 !== a.width || y1 !== a.height) problem(`blitFramebuffer: ${part} distinto en los dos lados`)
+    blitFramebuffer: (x0: number, y0: number, x1: number, y1: number, X0: number, Y0: number, X1: number, Y1: number, mask: number, filter: number) => {
+      const parts = (['color', 'depth'] as const).filter((part) => mask & C[part === 'color' ? 'COLOR_BUFFER_BIT' : 'DEPTH_BUFFER_BIT']!)
+      if (parts.length === 0) problem('blitFramebuffer que no copia nada')
+      if (parts.includes('depth') && filter !== C['NEAREST']) problem('blitFramebuffer: la profundidad no se puede mezclar')
+      for (const part of parts) {
+        const [a, b] = [reading?.[part], framebuffer?.[part]]
+        if (!a || !b) { problem(`blitFramebuffer sin ${part}`); continue }
+        if (a.on === b.on && a.level === b.level && a.layer === b.layer) problem(`blitFramebuffer: ${part} se copia sobre sí mismo`)
+        if (b.samples > 0) problem(`blitFramebuffer: ${part} va a parar a varias muestras`)
+        if (x0 < 0 || y0 < 0 || x1 <= x0 || y1 <= y0 || x1 > a.width || y1 > a.height) problem(`blitFramebuffer: ${part} se lee de ${x0},${y0} a ${x1},${y1} y mide ${a.width}×${a.height}`)
+        if (X0 < 0 || Y0 < 0 || X1 <= X0 || Y1 <= Y0 || X1 > b.width || Y1 > b.height) problem(`blitFramebuffer: ${part} se escribe de ${X0},${Y0} a ${X1},${Y1} y mide ${b.width}×${b.height}`)
+        if ('stale' in b.on && b.level === 0) b.on.stale = true
+        // Solo el color de una muestra puede cambiar de tamaño y de formato.
+        if (part === 'color' && a.samples === 0) {
+          if ((a.on.format === C['R32UI']) !== (b.on.format === C['R32UI'])) problem('blitFramebuffer entre enteros y decimales')
+          continue
+        }
+        if (x0 !== X0 || y0 !== Y0 || x1 !== X1 || y1 !== Y1) problem(`blitFramebuffer: ${part} no puede cambiar de tamaño`)
+        if (a.on.format !== b.on.format || a.width !== b.width || a.height !== b.height || x1 !== a.width || y1 !== a.height) problem(`blitFramebuffer: ${part} distinto en los dos lados`)
       }
     },
-    invalidateFramebuffer: () => {},
-    framebufferTextureLayer: (_t: number, _a: number, t: Tex, _l: number, layer: number) => {
-      if (layer >= t.layers) problem('capa de sombra que no existe')
-      framebuffer!.texture = t
+    drawBuffers: () => {}, readBuffer: () => {},
+    createSampler: (): Look => look(),
+    samplerParameteri: (l: Look | null, what: number, value: number) => { if (l) l.set(what, value); else problem('samplerParameteri sin sampler') },
+    bindSampler: (u: number, l: Look | null) => {
+      if (u < 0 || u >= units.length) problem(`sampler en la unidad ${u}`)
+      if (l) samplers.set(u, l); else samplers.delete(u)
     },
-    drawBuffers: () => {}, readBuffer: () => {}, createSampler: () => ({}), samplerParameteri: () => {}, bindSampler: () => {},
-    invalidateFramebuffer: () => { if (!framebuffer) problem('se invalida el canvas') },
-    checkFramebufferStatus: () => {
-      const { color, depth, texture } = framebuffer!
-      if (texture) return C['FRAMEBUFFER_COMPLETE']
-      const samples = (side: Tex | Store): number => ('samples' in side ? side.samples : 0)
-      if (!color || (depth && (depth.width !== color.width || depth.height !== color.height || samples(depth) !== samples(color)))) problem('framebuffer incompleto')
+    invalidateFramebuffer: (target: number) => { if (!frameAt(target)) problem('se invalida el canvas') },
+    checkFramebufferStatus: (target: number) => {
+      const f = frameAt(target)
+      if (!f) { problem('se pregunta por el canvas'); return C['FRAMEBUFFER_COMPLETE'] }
+      const { color, second, depth } = f
+      // La sombra dibuja solo la profundidad, en una capa.
+      if (!color && !second && depth && depth.layer >= 0) return C['FRAMEBUFFER_COMPLETE']
+      if (!color || [second, depth].some((side) => side && (side.width !== color.width || side.height !== color.height || side.samples !== color.samples))) problem('framebuffer incompleto')
       return C['FRAMEBUFFER_COMPLETE']
     },
     drawElements: (_m: number, count: number, type: number, offset: number) => {
@@ -355,6 +448,7 @@ const host = {
 const gl = createGl(canvas as unknown as HTMLCanvasElement, () => e.memory, images, blobs)
 const made = gl.gl_program_new
 const imports: Record<string, Function> = { ...host, ...gl, gl_program_new: (...a: Parameters<typeof made>) => {
+  making = string(a[0], a[1])
   sources.push({ name: string(a[0], a[1]), vertex: string(a[2], a[3]), fragment: string(a[4], a[5]) })
   return made(...a)
 } }

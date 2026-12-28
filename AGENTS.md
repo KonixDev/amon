@@ -24,6 +24,7 @@
 ## Cómo probar
 - Antes de cerrar cada PR, con todo commiteado: `bash scripts/ci-local.sh`. Corre los pasos del CI y deja la constancia del commit que pide el merge.
 - `bun run typecheck`, `bun test`, `bun run build`.
+- `bun blood/gfx/pruebas/simulado.ts`, `bun blood/nature/pruebas/simulado.ts` y `bun blood/entities/demo/simulado.ts`: el dibujo contra un WebGL de mentira que revisa cada llamada y que un cuadro no pida memoria. Van en `ci-local`; si tocás `gfx/`, `nature/`, `entities/` o `web/puente/gl.ts`, corrélos vos (los dos primeros, también con `CALIDAD=0` y `2`).
 - `bun run test:browser`: hash de 64 sectores en Chromium (antes, una vez, `bunx playwright install chromium`).
 - `bun start` y jugar: `http://localhost:28900/`. Ver el mapa de una semilla: `/?seed=7&size=4096`; volar: `/?volar=1`.
 - `bun run e2e`: servidor real y dos Chrome (verse, talar, construir, pelear, bolsa, reinicios, clave, IP de la red), con capturas en `tools/e2e/salida/`. No corre en CI: si tocás cliente, servidor o protocolo, corrélo vos.

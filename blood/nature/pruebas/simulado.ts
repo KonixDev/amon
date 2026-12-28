@@ -45,9 +45,6 @@ test = swap(test, "import { assets, build } from '../demo/armar.ts'",
   `const assets = ${JSON.stringify(process.env['SIN_MODELOS'] ? join(folder, 'nada') : join(root, 'assets'))}\nconst build = (): string => ${JSON.stringify(folder)}`)
 test = swap(test, "new URL('../../../', import.meta.url).pathname", JSON.stringify(root))
 test = test.replaceAll("'../../web/puente/gl.ts'", JSON.stringify(join(blood, 'web/puente/gl.ts')))
-// Leer una imagen pasa por la GPU, y la demo de `gfx` no lo usa.
-test = swap(test, 'drawBuffers: () => {},', 'drawBuffers: () => {}, texImage2D: () => {}, framebufferTexture2D: () => {}, readPixels: () => {},')
-test = swap(test, '(what === 0x84ff ? 16', "(what === C['ACTIVE_TEXTURE'] ? C['TEXTURE0']! + unit : what === C['TEXTURE_BINDING_2D'] ? units[unit]!.get(C['TEXTURE_2D']!) ?? null : what === 0x84ff ? 16")
 if (process.env['SIN_MODELOS']) test = swap(test, 'if (level > 0) problem(', "if (level > 0 && !string(p, n).startsWith('falta el archivo')) problem(")
 const file = join(folder, 'prueba.ts')
 writeFileSync(file, test)

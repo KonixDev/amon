@@ -4,6 +4,17 @@ namespace amon.demo
 
 /// 0, 1 o 2: lo cambia el script con `CALIDAD`.
 const QUALITY: u8 = 1
+/// Un cuadro del juego, en segundos.
+const STEP: f64 = 0.0167
+/// Desde este cuadro cae nieve en lugar de lluvia.
+const SNOWS_FROM: u32 = 150
+/// Color medio de cada capa del suelo, como sale de `assets/manifest.json` por `GROUND_TINT` (`world/textures.blood`).
+const GROUND_AVERAGE: [f32; 33] = [
+    0.134, 0.13, 0.043, 0.226, 0.173, 0.08, 0.185, 0.138, 0.086, 0.142, 0.116, 0.05, 0.212, 0.176, 0.128, 0.172, 0.17, 0.166
+    0.29, 0.243, 0.183, 0.52, 0.56, 0.62, 0.215, 0.206, 0.188, 0.3, 0.135, 0.035, 0.4, 0.29, 0.185
+]
+/// Las partes de un cuadro, para saber cuál pide memoria.
+const PARTS: [str; 5] = ["cielo", "vegetación", "pasto", "lluvia", "end_frame"]
 
 pub fn root() {}
 
@@ -11,6 +22,7 @@ pub struct State {
     r: amon.gfx.Renderer
     a: amon.gfx.Assets
     w: amon.worldgen.World
+    sheet: amon.nature.GroundSheet
     sky: amon.nature.Sky
     rain: amon.nature.Rain
     plants: amon.nature.Vegetation
@@ -19,6 +31,8 @@ pub struct State {
     loaded: bool = false
     frames: u32 = 0
     allocs_frame: u64 = 0
+    /// Memoria pedida por cada parte desde el cuadro 60.
+    asked: [u64; 5] = [0; 5]
     spent: f64 = 0.0
     sky_spent: f64 = 0.0
     worst_load: f64 = 0.0
@@ -26,18 +40,34 @@ pub struct State {
 
 @export("demo_init")
 pub fn init(width: u32, height: u32, scale: f64) -> u64 needs { amon.web.Gl, amon.web.Host } {
+    // El orden y los tamaños son los de `WorldView.start`.
     let r = amon.gfx.Renderer.new()
-    r.resize(width, height, scale)
+    let settings = amon.gfx.settings_of(QUALITY)
+    r.set_settings(settings)
+    r.resize(width, height, scale, 1.0)
     let a = amon.gfx.Assets.new(1)
     let sky = amon.nature.Sky.new(mut r, QUALITY)
     let rain = amon.nature.Rain.new(mut r, QUALITY)
+    sky.finish_table(mut r)
+    let low = QUALITY == amon.nature.Quality.LOW
+    let sheet = amon.nature.GroundSheet.new(mut r, mut a, if settings.textures == 0 { 512 } else if settings.textures == 1 { 1024 } else { 2048 }, if low { 1.0 } else { 4.0 })
     let plants = amon.nature.Vegetation.new(mut r, mut a, 2048, QUALITY)
-    let average: Vec<f32> = Vec.filled(24, 0.12)
-    let grass = amon.nature.Grass.new(mut r, QUALITY, average)
+    let average: Vec<f32> = []
+    for v in GROUND_AVERAGE { average.push(v) }
+    let grass = amon.nature.Grass.new(mut r, settings.grass, average, sheet.texture)
     let w = amon.worldgen.create_world(amon.worldgen.WorldParams { seed: 7, size: 2048 })
+    r.set_biomes(w.globals.n, w.globals.biome)
+    plants.set_biomes(w.globals.biome)
     // Uno talado antes de que llegue nada.
     plants.set_resource(((16u32 * 32 + 16) << 10) + 2, 0)
-    std.hot.box_new(State { r, a, w, sky, rain, plants, grass })
+    std.hot.box_new(State { r, a, w, sheet, sky, rain, plants, grass })
+}
+
+/// El pasto de un sector, como lo arma el Worker (`world/worker.blood`); acá no hay cuevas.
+priv fn cells_of(s: State, sector: amon.worldgen.Sector) -> std.bytes.Bytes {
+    let cells = std.bytes.Bytes.new()
+    amon.nature.scatter_ground(2048, sector, s.grass.per_metre(), s.w.globals.roads, s.w.globals.biome, { _x, _y, _z => false }, mut cells)
+    cells
 }
 
 @export("demo_frame")
@@ -52,8 +82,7 @@ pub fn frame(h: u64, now: f64) needs { amon.web.Gl, amon.web.Host } {
             let sector = amon.worldgen.generate_sector(s.w, s.next % 32, s.next / 32)
             let matrices = amon.nature.prop_matrices(2048, sector)
             if sector.sx >= 15 && sector.sx < 18 && sector.sz >= 15 && sector.sz < 18 {
-                let cells = std.bytes.Bytes.new()
-                amon.nature.scatter_grass(2048, sector, s.grass.per_metre(), mut cells)
+                let cells = cells_of(s, sector)
                 s.grass.add(mut s.r, sector.sx, sector.sz, 2048, cells)
             }
             s.plants.add_ground(amon.nature.Ground { sx: sector.sx, sz: sector.sz, heights: sector.heights.clone(), props: sector.props.clone(), matrices })
@@ -63,7 +92,8 @@ pub fn frame(h: u64, now: f64) needs { amon.web.Gl, amon.web.Host } {
         let plants = s.plants.load(mut s.r, mut s.a)
         s.worst_load = s.worst_load.maximum(amon.web.Host.now() - begin)
         let blocks = s.plants.upload(mut s.r, 2.0)
-        s.loaded = s.next >= 1024 && plants && blocks && s.a.pending() == 0
+        let sheet = s.sheet.load(mut s.r, s.a)
+        s.loaded = s.next >= 1024 && plants && blocks && sheet && s.a.pending() == 0
         if s.loaded {
             // Sale y vuelve un sector con su bloque y su pasto, y se tala uno que ya está subido.
             let sector = amon.worldgen.generate_sector(s.w, 16, 16)
@@ -72,40 +102,57 @@ pub fn frame(h: u64, now: f64) needs { amon.web.Gl, amon.web.Host } {
             s.plants.add_ground(amon.nature.Ground { sx: 16, sz: 16, heights: sector.heights.clone(), props: sector.props.clone(), matrices })
             while !s.plants.upload(mut s.r, 5.0) {}
             s.grass.remove(mut s.r, 16, 16)
-            let cells = std.bytes.Bytes.new()
-            amon.nature.scatter_grass(2048, sector, s.grass.per_metre(), mut cells)
+            let cells = cells_of(s, sector)
             s.grass.add(mut s.r, 16, 16, 2048, cells)
             // Una base recién hecha y otra que se tira.
-            s.grass.set_floor(mut s.r, amon.nature.FloorSpot { id: 7, x: 9.0, z: 5.0, yaw: 0.4 })
-            s.grass.set_floor(mut s.r, amon.nature.FloorSpot { id: 8, x: 12.0, z: 5.0, yaw: 0.4, triangle: true })
-            s.grass.remove_floor(mut s.r, 7)
+            s.grass.set_floor(amon.nature.FloorSpot { id: 7, x: 9.0, z: 5.0, yaw: 0.4 })
+            s.grass.set_floor(amon.nature.FloorSpot { id: 8, x: 12.0, z: 5.0, yaw: 0.4, triangle: true })
+            s.grass.remove_floor(7)
             s.plants.set_resource(((17u32 * 32 + 16) << 10) + 1, 0)
             amon.web.Host.log(0, "${s.plants.prop_count()} objetos en 1024 sectores; peor paso de carga: ${s.worst_load} ms")
         }
     }
     if ready { s.frames += 1 }
-    let t = now / 1000.0
+    // El reloj es la cuenta de cuadros: la carga tarda distinto cada vez, y así lo que se mide es siempre lo mismo.
+    let t = s.frames.to_f64() * STEP
     // Camina, mira para los costados y va cambiando la hora.
-    // Los primeros cuadros recorren todo rápido: ahí crecen las listas, y después no se pide más memoria.
-    let walk = if s.frames < 60 { t * 15.0 } else { t }
+    // Los primeros cuadros hacen rápido el mismo recorrido y con la vista más abierta: ahí crecen las listas, y después
+    // no se pide más memoria.
+    let warming = s.frames < 60
+    let walk = if warming { t * 4.0 } else { t - 60.0 * STEP }
     let ex = 8.0 + 30.0 * (walk * 0.7).sin()
     let ez = 6.0 + 30.0 * (walk * 0.5).cos()
     // A la altura de los ojos: desde más arriba el pasto no se dibuja.
     let eye = amon.gfx.vec3(ex, (s.plants.height_at(ex, ez) ?? 20.0).maximum(0.0) + 1.7, ez)
     let yaw = 0.8 * (walk * 0.9).sin()
-    s.sky.set_day(0.3 + t * 0.002)
+    // La tarde de lluvia de `weather_at`, con la hora corriendo.
+    s.sky.set_day(0.66 + s.frames.to_f64() * 0.0001)
     s.r.time = t
-    s.r.begin_frame(amon.gfx.Camera { position: eye, rotation: amon.gfx.Quat.from_euler_yxz(-0.06, yaw, 0.0), fov: 75.0 })
+    s.r.begin_frame(amon.gfx.Camera { position: eye, rotation: amon.gfx.Quat.from_euler_yxz(-0.06, yaw, 0.0), fov: if warming { 100.0 } else { 75.0 } })
+    let biome = amon.worldgen.biome_at(s.w, ex, ez)
+    let marks: [u64; 6] = [std.perf.heap_allocs(); 6]
     let before = amon.web.Host.now()
-    s.sky.frame(mut s.r, yaw)
+    s.sky.frame(mut s.r, yaw, biome, STEP)
+    marks[1] = std.perf.heap_allocs()
     let start = amon.web.Host.now()
     if s.frames > 60 { s.sky_spent += start - before }
+    s.plants.step_falling(STEP)
+    s.plants.step_struck(STEP)
     s.plants.frame(mut s.r)
+    marks[2] = std.perf.heap_allocs()
     if s.frames > 60 { s.spent += amon.web.Host.now() - start }
     s.grass.frame(mut s.r)
-    s.rain.frame(mut s.r)
+    marks[3] = std.perf.heap_allocs()
+    s.rain.frame(mut s.r, if s.frames < SNOWS_FROM { biome[amon.worldgen.Biome.SNOW] } else { 1.0 })
+    marks[4] = std.perf.heap_allocs()
     s.r.end_frame()
+    marks[5] = std.perf.heap_allocs()
+    if s.frames > 60 { for i in 0u64..5 { s.asked[i] += marks[i + 1] - marks[i] } }
     s.allocs_frame = std.perf.heap_allocs() - allocs
+    if s.frames == SNOWS_FROM && !(s.r.light.rain > 0.3) { amon.web.Host.log(1, "no está lloviendo: ${s.r.light.rain}") }
+    if s.frames == 235 {
+        for i in 0u64..5 { if s.asked[i] > 0 { amon.web.Host.log(0, "${PARTS[i]}: ${s.asked[i]} pedidos de memoria") } }
+    }
     if s.frames == 235 { amon.web.Host.log(0, "vegetación: ${s.spent / 175.0} ms por cuadro; cielo: ${s.sky_spent / 175.0}") }
     std.hot.box_put(h, move s)
 }

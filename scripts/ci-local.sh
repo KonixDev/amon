@@ -103,6 +103,17 @@ launch "Blood: servidor"          with_db server blood/scripts/blood.sh build am
 launch "Blood: cliente"           with_db client bun blood/scripts/build.ts
 gather
 
+# Contra un WebGL de mentira, que revisa cada llamada y que un cuadro no pida memoria. `|| return`: adentro de `launch`
+# un error no corta la función.
+mock_gfx() {
+  local quality
+  for quality in 0 1 2 3; do CALIDAD=$quality bun blood/gfx/pruebas/simulado.ts "$LOGS/glsl-gfx" || return 1; done
+}
+launch "Blood: simulado de gfx"      with_db mock-gfx mock_gfx
+launch "Blood: simulado de nature"   with_db mock-nature bun blood/nature/pruebas/simulado.ts "$LOGS/glsl-nature"
+launch "Blood: simulado de entities" with_db mock-entities bun blood/entities/demo/simulado.ts "$LOGS/glsl-entities"
+gather
+
 # Miden tiempos: van solos.
 step "tests"                             bun test
 step "Chromium de Playwright"            bunx playwright install chromium

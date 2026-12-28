@@ -163,7 +163,8 @@ r.push(Draw { mesh, material, matrix: Mat4.at(position, yaw), bones, cull: false
 
 ## Pruebas
 - `AMON_ASSETS=$PWD/assets AISLADO="gfx web" blood/scripts/blood.sh test gfx` compara la matemática, los 87 modelos y la mezcla de animaciones con valores de Three.js. `AMON_ASSETS` hace falta en la copia aislada. Los valores se rehacen con `bun blood/gfx/pruebas/casos.ts`.
-- `bun blood/gfx/pruebas/simulado.ts` corre la demo contra un WebGL2 de mentira que revisa cada llamada, y compila todos los shaders si encuentra `glslangValidator` (`GLSLANG=ruta`). Falla si un cuadro en régimen pide memoria. `CALIDAD=0|1|2` elige los pases y `SIN_FLOTANTES=1` prueba la vuelta atrás.
+- `bun blood/gfx/pruebas/simulado.ts` corre la demo contra un WebGL2 de mentira que revisa cada llamada, y compila todos los shaders si encuentra `glslangValidator` (`GLSLANG=ruta`). Falla si un cuadro en régimen pide memoria. `CALIDAD=0|1|2|3` elige los pases (3 = la alta con MSAA) y `SIN_FLOTANTES=1` prueba la vuelta atrás. `ci-local` corre las cuatro calidades; al tocar un pase o `web/puente/gl.ts`, corrélo antes.
+- `bun blood/nature/pruebas/simulado.ts` (cielo, árboles, pasto y lluvia sobre un mundo de verdad: `escena.txt`) y `bun blood/entities/demo/simulado.ts` usan ese mismo WebGL. Van en `ci-local` con la calidad de siempre; al tocar `nature/`, corrélo también con `CALIDAD=0`, `CALIDAD=2` y `SIN_MODELOS=1`. Si cambia la firma de algo que la escena llama, se cambia ahí en el mismo PR.
 - `bun blood/gfx/demo/correr.ts` abre la demo en Chrome y deja la captura; con `--servir`, solo la sirve (`?calidad=0|1|2`).
 - En la consola, todo lo de acá empieza con `[gl]`; un shader que no compila muestra las líneas alrededor del error.
 
