@@ -4,10 +4,12 @@ import { createGl } from './gl.ts'
 import type { GlImage } from './gl.ts'
 import { Blobs, commonHost, pageHost } from './host.ts'
 import { Module, importsFor } from './modulo.ts'
+import type { Page } from './host.ts'
 import type { Import } from './modulo.ts'
 import { exposeForTests } from './pruebas.ts'
 import { Pace } from './ritmo.ts'
 import { Audio } from './sonido.ts'
+import { Party, joinRoom, stayAwake } from './salas.ts'
 import { TEXTOS } from './textos.ts'
 
 const query = new URLSearchParams(location.search)
@@ -103,7 +105,19 @@ async function start(): Promise<void> {
     console.error(error)
     hasGl = false
   }
-  const host = pageHost(current, blobs, { canvas, dom, audio, images, pace, worker, hasGl, failed: crashed })
+  // PRUEBA C-1413: `?sala=<código>` entra a esa sala; con `&anfitrion=<semilla>` además la arma acá.
+  const room = query.get('sala')
+  const signal = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/signal/${room}`
+  let party: Party | null = null
+  if (room !== null && query.has('anfitrion')) {
+    party = new Party(await compile('hosting.wasm'), { seed: Number(query.get('anfitrion')), size: Number(query.get('metros') ?? 2048), players: 20 }, crashed)
+    party.publish(signal)
+    const awake = query.has('despierta') ? stayAwake() : null
+    window.addEventListener('pointerdown', () => { void awake?.resume() })
+    Object.assign(window, { __party: party, __awake: awake })
+  }
+  const rooms: Page['rooms'] = () => room === null ? null : (events) => party ? party.join(events) : joinRoom(signal, events)
+  const host = pageHost(current, blobs, { canvas, dom, audio, images, pace, worker, hasGl, failed: crashed, rooms })
   const absent = new Set<string>()
   const imports = importsFor(compiled, { ...commonHost(current, blobs), ...host, ...gl }, (name) => {
     if (!absent.has(name) && (hasGl || !name.startsWith('gl_'))) console.error(`[puente] falta ${name}`)

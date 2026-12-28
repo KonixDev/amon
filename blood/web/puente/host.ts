@@ -4,6 +4,7 @@ import type { DomView } from './dom.ts'
 import type { GlImage } from './gl.ts'
 import type { Import, Module } from './modulo.ts'
 import type { Pace } from './ritmo.ts'
+import type { Plug, PlugEvents } from './salas.ts'
 import type { Audio } from './sonido.ts'
 
 /** ArrayBuffers que quedan de este lado, por número. 0 = ninguno. */
@@ -89,6 +90,8 @@ export interface Page {
   /** Sin WebGL2 no se puede jugar. */
   hasGl: boolean
   failed: (detail: string) => void
+  /** Cómo se entra a esa dirección si no es un servidor. */
+  rooms: (url: string) => ((events: PlugEvents) => Plug) | null
 }
 
 /** Sin permiso, o en modo privado, no hay dónde guardar: se juega igual. */
@@ -111,8 +114,9 @@ function lock(canvas: HTMLCanvasElement): void {
 }
 
 /** Solo en la página. */
-export function pageHost(module: () => Module, blobs: Blobs, { canvas, dom, audio, images, pace, worker, hasGl, failed }: Page) {
+export function pageHost(module: () => Module, blobs: Blobs, { canvas, dom, audio, images, pace, worker, hasGl, failed, rooms }: Page) {
   const sockets = new Map<number, WebSocket>()
+  const plugs = new Map<number, Plug>()
   let workers: Worker[] = []
   let lastImage = 0
 
@@ -201,7 +205,20 @@ export function pageHost(module: () => Module, blobs: Blobs, { canvas, dom, audi
         module().send('amon_socket_close', id)
       }
       try {
-        const socket = new WebSocket(module().text(pointer, size))
+        const url = module().text(pointer, size)
+        const room = rooms(url)
+        if (room) {
+          let plug: Plug | null = null
+          const own = (): boolean => plug !== null && plugs.get(id) === plug
+          plug = room({
+            open: () => { if (own()) module().send('amon_socket_open', id) },
+            message: (data) => { if (own()) module().send('amon_socket_message', id, data) },
+            closed: () => { if (own()) { plugs.delete(id); module().send('amon_socket_close', id) } },
+          })
+          plugs.set(id, plug)
+          return
+        }
+        const socket = new WebSocket(url)
         socket.binaryType = 'arraybuffer'
         const current = (): boolean => sockets.get(id) === socket
         socket.onopen = () => { if (current()) module().send('amon_socket_open', id) }
@@ -216,12 +233,16 @@ export function pageHost(module: () => Module, blobs: Blobs, { canvas, dom, audi
       }
     },
     web_socket_send: (id: number, pointer: number, size: number) => {
+      const plug = plugs.get(id)
+      if (plug) return plug.send(module().copy(pointer, size)) ? 1 : 0
       const socket = sockets.get(id)
       if (socket?.readyState !== WebSocket.OPEN) return 0
       socket.send(module().copy(pointer, size))
       return 1
     },
     web_socket_close: (id: number) => {
+      plugs.get(id)?.close()
+      plugs.delete(id)
       const socket = sockets.get(id)
       sockets.delete(id)
       socket?.close()

@@ -1,0 +1,101 @@
+/// `hosting.wasm`: el mismo juego del servidor adentro de un Worker del navegador de quien arma la partida. La base (reloj,
+/// mensajes y guardado) la pone `web/puente/partida.ts`, como `server/main.blood` la pone con sockets y disco.
+namespace amon.hosting
+
+pub fn main() {}
+
+/// Lo que sale hacia el puente por `Host.reply`: el primer byte dice qué es.
+///   1: envíos y cortes: `[conexión u32, largo u32, bytes]…`; largo 0xffffffff = cortar
+///   2: un renglón de la consola
+const OUT_SENDS: u8 = 1
+const OUT_LOG: u8 = 2
+const CLOSE_MARK: u32 = 0xffffffff
+/// En WASM `std.perf.now_ns` no anda: los topes por paso son por cantidad.
+const SECTORS_PER_STEP: u32 = 1
+const PREPARE_TURNS: u32 = 1
+
+pub struct Party {
+    game: amon.server.Game
+    out: amon.server.Outbox
+    backlog: Vec<amon.server.Backlog> = []
+    packet: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+@export("amon_hosting_init")
+pub fn init(seed: u32, size: u32, players: u32, now: f64) -> u64 {
+    let config = amon.server.Config {
+        name: "Prueba", host: "", port: 0, max_players: players, seed, size, password: "", pvp: true, gather_rate: 1.0, day_length: 60.0,
+        test_kit: true, upkeep: true, bots: 0, admins: [],
+    }
+    let world = amon.worldgen.create_world(amon.worldgen.WorldParams { seed, size })
+    let game = amon.server.Game.new(config, move world, amon.server.Saved {}, now)
+    game.core.terrain.per_turn = SECTORS_PER_STEP
+    game.core.prepare_turns = PREPARE_TURNS
+    std.hot.box_new(Party { game: move game, out: amon.server.Outbox.new() })
+}
+
+/// `kind`: 0 = se conectó, 1 = mensaje, 2 = se cortó.
+@export("amon_hosting_event")
+pub fn event(h: u64, kind: u32, conn: u32, data: [u8], now: f64) needs { amon.web.Host } {
+    let p = std.hot.box_take<Party>(h)
+    match kind {
+        0 => p.game.handle(.Open(conn), now, mut p.out)
+        1 => p.game.handle(.Message { conn, data: data.to_vec() }, now, mut p.out)
+        _ => p.game.handle(.Closed(conn), now, mut p.out)
+    }
+    p.settle()
+    std.hot.box_put(h, move p)
+}
+
+/// Lo que una conexión tiene sin salir; vale hasta el próximo paso.
+@export("amon_hosting_backlog")
+pub fn backlog(h: u64, conn: u32, bytes: u32) {
+    let p = std.hot.box_take<Party>(h)
+    p.backlog.push(amon.server.Backlog { conn, bytes: bytes.to_u64() })
+    std.hot.box_put(h, move p)
+}
+
+/// Los pasos que correspondan hasta `now`.
+@export("amon_hosting_step")
+pub fn step(h: u64, now: f64) needs { amon.web.Host } {
+    let p = std.hot.box_take<Party>(h)
+    if p.game.ms_until_next_step(now) <= 0.0 {
+        p.game.step(now, p.backlog, mut p.out)
+        p.backlog.clear()
+        p.settle()
+    }
+    std.hot.box_put(h, move p)
+}
+
+/// Cuántos ms faltan para el próximo paso.
+@export("amon_hosting_left")
+pub fn left(h: u64, now: f64) -> f64 {
+    let p = std.hot.box_take<Party>(h)
+    let ms = p.game.ms_until_next_step(now)
+    std.hot.box_put(h, move p)
+    ms
+}
+
+priv fn Party.settle(mut p: Party) needs { amon.web.Host } {
+    let asked = p.game.requests()
+    for line in asked.log { amon.web.Host.log(1, line) }
+    if asked.save {
+        let _changes = p.game.changes()
+        p.game.saved(true, mut p.out)
+    }
+    if !p.out.sends.is_empty() || !p.out.closes.is_empty() {
+        p.packet.clear()
+        p.packet.push_byte(OUT_SENDS)
+        for s in p.out.sends {
+            p.packet.push_u32_le(s.conn)
+            p.packet.push_u32_le((s.end - s.start).to_u32())
+            p.packet.push_bytes(p.out.bytes.view_range(s.start, s.end))
+        }
+        for conn in p.out.closes {
+            p.packet.push_u32_le(conn)
+            p.packet.push_u32_le(CLOSE_MARK)
+        }
+        amon.web.Host.reply(p.packet.view_of(), 0)
+    }
+    p.out.clear()
+}
