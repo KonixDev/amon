@@ -1,0 +1,263 @@
+/// Los disparos grabados: qué capa suena según la distancia y el lugar, que ninguna se repita, que cada arma tenga lo suyo y que el
+/// archivo se abra bien y de a poco.
+namespace amon.client
+
+const SH_GUNS: [u8; 6] = [amon.protocol.ItemId.PISTOL_9MM, amon.protocol.ItemId.PIPE_PISTOL, amon.protocol.ItemId.SMG, amon.protocol.ItemId.ASSAULT_RIFLE, amon.protocol.ItemId.SHOTGUN, amon.protocol.ItemId.BOLT_RIFLE]
+
+/// Todas las tomas puestas, sin puente ni archivo.
+priv fn sh_loaded() -> Sounds {
+    let s = Sounds {}
+    let place: u32 = 1000
+    for sound in RECORDED_FROM..RECORDED_END {
+        let count: u32 = if sound < Sound.PISTOL_MAG_OUT && (sound - Sound.SHOT) % SHOT_LAYERS == SHOT_NEAR { 4 } else { 3 }
+        for _ in 0..count {
+            s.add_take(sound, place)
+            place += 1
+        }
+    }
+    s
+}
+priv fn sh_far(x: f64) -> Option<amon.protocol.Vec3> { .Some(amon.protocol.Vec3 { x, y: 0.0, z: 0.0 }) }
+priv fn sh_layers(s: Sounds) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in s.queue { out.push((p.sound - Sound.SHOT) % SHOT_LAYERS) }
+    out
+}
+
+test "el archivo de armas: cada arma con sus cinco capas, cada ruido con sus tomas, y uno roto no se usa" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("../assets/sounds/armas.bin")?
+        assert data.len().to_u32() <= MAX_TAKES_BYTES
+        let rows = read_packed(data)
+        let count: Vec<u32> = Vec.filled(SOUND_COUNT, 0)
+        for r in rows { count[r.sound] += 1 }
+        for sound in RECORDED_FROM..RECORDED_END { assert count[sound] >= 2 }
+        for row in 0..GUN_ROWS { assert count[Sound.SHOT + row * SHOT_LAYERS] >= 4 && count[Sound.SHOT + row * SHOT_LAYERS + SHOT_MID] >= 3 }
+        let end = rows[rows.len() - 1]
+        assert end.at + (end.samples + 1) / 2 == data.len()
+        assert read_packed(data[..data.len() - 1]).is_empty() && read_packed(data[..40]).is_empty() && read_packed([]).is_empty()
+        for (at, value) in [(0u64, 0u8), (8, 5), (12, 0), (20, 200)] {
+            let bad = data.clone()
+            bad[at] = value
+            if at == 12 {
+                bad[13] = 0
+                bad[14] = 0
+            }
+            assert read_packed(bad).is_empty()
+        }
+    }
+}
+
+test "las tomas de cerca de las seis armas suenan igual de fuerte y ninguna satura" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("../assets/sounds/armas.bin")?
+        let samples: Vec<f32> = []
+        let low: f64 = 1.0
+        let high: f64 = 0.0
+        for r in read_packed(data) {
+            unpack_take(data, r, mut samples)
+            assert samples.len() == r.samples
+            let top: f64 = 0.0
+            for v in samples { top = top.max(v.to_f64().abs()) }
+            assert top > 0.03 && top < 0.999
+            if r.sound >= Sound.PISTOL_MAG_OUT || (r.sound - Sound.SHOT) % SHOT_LAYERS != SHOT_NEAR { continue }
+            // Energía del primer octavo de segundo.
+            let sum: f64 = 0.0
+            for i in 0..std.num.min(samples.len(), (r.rate / 8).to_u64()) { sum += samples[i].to_f64() * samples[i].to_f64() }
+            let rms = (sum / (r.rate / 8).to_f64()).sqrt()
+            low = low.min(rms)
+            high = high.max(rms)
+        }
+        // Menos de 5 dB entre la que más empuja y la que menos, sin el peso del oído.
+        assert low > 0.08 && high / low < 1.78
+    }
+}
+
+test "un tiro: de cerca golpe y cola, a media distancia otra toma, de lejos otra; nunca se queda mudo en el medio" {
+    let last: f64 = 9.0
+    for step in 0u32..52 {
+        let d = step.to_f64() * 5.0
+        let mix = shot_mix(d, Cover {})
+        let power = mix[0] * mix[0] + mix[1] * mix[1] + mix[2] * mix[2]
+        assert (power - 1.0).abs() < 1e-9
+        assert mix[SHOT_NEAR] <= last && mix[SHOT_ROOM] == 0.0
+        last = mix[SHOT_NEAR]
+    }
+    assert shot_mix(0.0, Cover {})[SHOT_NEAR] == 1.0 && shot_mix(80.0, Cover {})[SHOT_MID] == 1.0 && shot_mix(230.0, Cover {})[SHOT_FAR] == 1.0
+    // En un cuarto cambia la cola; con quien escucha del otro lado de la pared, además se apaga el golpe.
+    let inside = shot_mix(3.0, Cover { gun: 1.0, ear: 1.0 })
+    let behind = shot_mix(3.0, Cover { gun: 1.0, ear: 0.0, wall: 1.0 })
+    // Dos cuartos distintos no son el mismo cuarto.
+    let next_door = shot_mix(3.0, Cover { gun: 1.0, ear: 1.0, wall: 1.0 })
+    assert next_door[SHOT_NEAR] < 0.5 && next_door[SHOT_ROOM] < 0.5
+    assert inside[SHOT_OPEN] == 0.0 && inside[SHOT_ROOM] > 0.9 && inside[SHOT_NEAR] == 1.0
+    assert behind[SHOT_NEAR] < 0.5 && behind[SHOT_ROOM] < 0.5 && behind[SHOT_MID] > 0.2
+}
+
+test "cada arma tiene sus tomas, no repite la última, y más lejos suena más bajo" {
+    let s = sh_loaded()
+    let used: Set<u32> = Set.new()
+    for item in SH_GUNS {
+        let mine: Set<u32> = Set.new()
+        let last: u32 = 0
+        for k in 0u32..40 {
+            s.queue.clear()
+            s.shot(item, 0, .None, Cover {}, 1000.0 + k.to_f64() * 500.0)
+            assert sh_layers(s) == [SHOT_NEAR, SHOT_OPEN]
+            assert s.queue[0].clip != last
+            last = s.queue[0].clip
+            let _ = mine.insert(last)
+        }
+        assert mine.len() == 4
+        for clip in mine.items_view() { assert used.insert(clip) }
+        let loud: f64 = 9.0
+        for d in [5.0f64, 30.0, 80.0, 160.0, 240.0] {
+            s.queue.clear()
+            s.shot(item, 7, sh_far(d), Cover {}, 90_000.0 + d * 1000.0)
+            // Las capas se cruzan: cuenta la energía de las tres que cambian con la distancia.
+            let sum: f64 = 0.0
+            for p in s.queue { if (p.sound - Sound.SHOT) % SHOT_LAYERS <= SHOT_FAR { sum += p.volume * p.volume } }
+            assert sum.sqrt() < loud && s.queue[0].at.x != 0.0
+            loud = sum.sqrt()
+        }
+        assert sh_layers(s) == [SHOT_FAR]
+        // A esa distancia todavía le gana al viento, que a tope suena cerca de 0,2.
+        assert loud > 0.35
+        s.queue.clear()
+        s.shot(item, 7, sh_far(500.0), Cover {}, 900_000.0)
+        assert s.queue.is_empty()
+    }
+}
+
+test "una automática no junta una cola por bala, y cada tirador lleva la suya" {
+    let s = sh_loaded()
+    let tails: u64 = 0
+    let now: f64 = 1000.0
+    for _ in 0..20 {
+        s.queue.clear()
+        s.shot(amon.protocol.ItemId.SMG, 0, .None, Cover {}, now)
+        s.shot(amon.protocol.ItemId.SMG, 4, sh_far(6.0), Cover {}, now)
+        for k in sh_layers(s) { if k == SHOT_OPEN { tails += 1 } }
+        now += 110.0
+    }
+    // Cada 330 ms: siete por tirador.
+    assert tails == 14
+}
+
+test "sin el archivo, el tiro, la recarga y el gatillo suenan con lo hecho por código" {
+    let s = Sounds {}
+    for item in SH_GUNS {
+        s.queue.clear()
+        s.shot(item, 0, .None, Cover {}, 0.0)
+        assert s.queue.len() == 1 && !is_recorded(s.queue[0].sound)
+    }
+    s.queue.clear()
+    for sound in RECORDED_FROM..RECORDED_END {
+        let before = s.queue.len()
+        if before > 20 { s.queue.clear() }
+        s.play(sound, .None, 1.0)
+        if stand_in_of(sound) is .Some(made) { assert !is_recorded(made) && s.queue[s.queue.len() - 1].sound == made }
+    }
+}
+
+priv fn sh_piece(id: u32, piece: u8, x: f64, y: f64, z: f64, yaw: f64) -> amon.protocol.BuildPiece {
+    amon.protocol.BuildPiece { id, piece, tier: amon.protocol.Tier.STONE, pos: amon.protocol.Vec3 { x, y, z }, yaw, hp: 500, owner: 0, state: 0 }
+}
+/// Un cuarto de tres metros con el centro en `x`, sin cimiento: cuatro paredes y techo.
+priv fn sh_room(first: u32, x: f64) -> Vec<amon.protocol.BuildPiece> {
+    let half = std.f64.PI / 2.0
+    [
+        sh_piece(first, amon.protocol.PieceKind.WALL, x + 0.0, 0.0, -1.5, 0.0), sh_piece(first + 1, amon.protocol.PieceKind.WALL, x + 0.0, 0.0, 1.5, 0.0)
+        sh_piece(first + 2, amon.protocol.PieceKind.WALL, x - 1.5, 0.0, 0.0, half), sh_piece(first + 3, amon.protocol.PieceKind.WALL, x + 1.5, 0.0, 0.0, half)
+        sh_piece(first + 4, amon.protocol.PieceKind.FLOOR, x + 0.0, 3.0, 0.0, 0.0)
+    ]
+}
+/// Volumen de una capa entre lo que quedó por sonar; 0 = no está.
+priv fn sh_volume(g: Game, sound: u8) -> f64 {
+    for p in g.sounds.queue { if p.sound == sound { return p.volume } }
+    0.0
+}
+
+test "adentro es con techo y paredes; de una casa a otra el tiro llega apagado" {
+    let g = playing_game()
+    let here = amon.protocol.Vec3 { x: 0.0, y: 1.6, z: 0.0 }
+    assert g.enclosure(here) == 0.0
+    tell(mut g, .BuildAdd { pieces: sh_room(100, 0.0) }, 3000.0)
+    assert g.enclosure(here) == 1.0
+    g.sounds = sh_loaded()
+    g.hear_shot(amon.protocol.ItemId.ASSAULT_RIFLE, 0, here, 3100.0)
+    let first = Sound.SHOT + 3 * SHOT_LAYERS
+    assert sh_volume(g, first + SHOT_ROOM) > 0.9 && sh_volume(g, first + SHOT_OPEN) == 0.0
+    // Quien escucha está en ese cuarto y el arma en otro, a doce metros.
+    tell(mut g, .BuildAdd { pieces: sh_room(200, 12.0) }, 3200.0)
+    g.predictor.state.y = 0.0
+    g.sounds.queue.clear()
+    g.hear_shot(amon.protocol.ItemId.ASSAULT_RIFLE, 7, amon.protocol.Vec3 { x: 12.0, y: 1.6, z: 0.0 }, 4000.0)
+    assert sh_volume(g, first) > 0.0 && sh_volume(g, first) < 0.5 && sh_volume(g, first + SHOT_ROOM) < 0.5
+}
+
+test "la vaina suena distinto en un piso que en la tierra, y el cartucho distinto que la vaina" {
+    let g = playing_game()
+    g.sounds = sh_loaded()
+    let floor = sh_piece(100, amon.protocol.PieceKind.FLOOR, 0.0, 3.0, 0.0, 0.0)
+    tell(mut g, .BuildAdd { pieces: [floor] }, 3000.0)
+    for (item, y, sound) in [(amon.protocol.ItemId.SMG, 3.02f64, Sound.CASING_HARD), (amon.protocol.ItemId.SHOTGUN, 3.02, Sound.HULL_HARD), (amon.protocol.ItemId.SMG, 0.02, Sound.CASING_SOFT)] {
+        g.fire.item = item
+        g.sounds.queue.clear()
+        g.hear_casing(amon.protocol.Vec3 { x: 0.3, y, z: 0.2 })
+        assert g.sounds.queue[0].sound == sound
+    }
+}
+
+test "el impacto de una bala no suena como un hachazo" {
+    let g = playing_game()
+    g.sounds.queue.clear()
+    let from = amon.protocol.Vec3 { x: 1.0, y: 1.6, z: 0.0 }
+    let dir = amon.protocol.Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+    tell(mut g, .ShotFx { shooter_id: 8, item: amon.protocol.ItemId.SMG, origin: from, dir }, 5000.0)
+    assert g.is_bullet(amon.protocol.Vec3 { x: 1.5, y: 1.2, z: -20.0 }, 5100.0)
+    // A la hora en que esa bala ya pasó, es el hacha de alguien.
+    assert !g.is_bullet(amon.protocol.Vec3 { x: 1.5, y: 1.2, z: -20.0 }, 6000.0)
+    // Al costado, atrás, tarde, o un golpe que no salió de un caño: no es una bala.
+    assert !g.is_bullet(amon.protocol.Vec3 { x: 9.0, y: 1.2, z: -20.0 }, 5100.0) && !g.is_bullet(amon.protocol.Vec3 { x: 1.0, y: 1.6, z: 6.0 }, 5100.0)
+    assert !g.is_bullet(amon.protocol.Vec3 { x: 1.0, y: 1.6, z: -20.0 }, 9000.0)
+    for bullet in [true, false] {
+        g.sounds = sh_loaded()
+        g.impact(Struck { kind: amon.protocol.ImpactKind.METAL, at: amon.protocol.Vec3 { x: 1.0, y: 1.6, z: -4.0 }, bullet }, if bullet { 6000.0 } else { 7000.0 })
+        assert g.sounds.queue[0].sound == (if bullet { Sound.SHOT_METAL } else { Sound.METAL })
+    }
+}
+
+test "un guardia que recarga se oye desde que se le ve la marca, y si se corta se calla" {
+    for cut in [false, true] {
+        let g = playing_game()
+        g.sounds = sh_loaded()
+        enter_guard(mut g, 50, 3000.0)
+        g.last = 3000.0
+        let heard: Vec<u8> = []
+        let now: f64 = 3000.0
+        while now < 7000.0 {
+            let loading = now >= 3500.0 && now < (if cut { 4600.0 } else { 5900.0 })
+            let flags = amon.protocol.PlayerFlag.GROUNDED | if loading { amon.protocol.PlayerFlag.RELOADING } else { 0 }
+            tell(mut g, .Snapshot { time: 5000 + now.to_u32(), ack_seq: 0, me: amon.protocol.SelfState { pos: amon.protocol.Vec3 {}, vel: amon.protocol.Vec3 {}, flags: 1, hp: 100, hunger: 100, thirst: 100 }, players: [amon.protocol.PlayerSnapshot { id: 50, x: 5.0, y: 0.0, z: -5.0, yaw: 0.0, pitch: 0.0, flags, item: amon.protocol.ItemId.SMG }] }, now)
+            let _ = g.frame(now, now)
+            for p in g.sounds.queue { if p.sound >= Sound.PISTOL_MAG_OUT && p.sound <= Sound.HANDLE { heard.push(p.sound) } }
+            g.sounds.queue.clear()
+            now += 16.0
+        }
+        assert heard == (if cut { [Sound.HANDLE, Sound.SMG_MAG_OUT] } else { [Sound.HANDLE, Sound.SMG_MAG_OUT, Sound.SMG_MAG_IN, Sound.SMG_BACK, Sound.SMG_HOME] })
+    }
+}
+
+test "el cerrojo de otro se oye entre tiro y tiro" {
+    let g = playing_game()
+    g.sounds = sh_loaded()
+    tell(mut g, .ShotFx { shooter_id: 8, item: amon.protocol.ItemId.BOLT_RIFLE, origin: amon.protocol.Vec3 { x: 6.0, y: 1.6, z: 0.0 }, dir: amon.protocol.Vec3 { x: 0.0, y: 0.0, z: -1.0 } }, 5000.0)
+    let heard: Vec<u8> = []
+    for _ in 0..150 {
+        for p in g.sounds.queue { heard.push(p.sound) }
+        g.sounds.queue.clear()
+        g.sounds.tick(0.01)
+    }
+    assert heard[heard.len() - 2..] == [Sound.BOLT_GUN_BACK, Sound.BOLT_GUN_HOME] && heard[0] == Sound.SHOT + 5 * SHOT_LAYERS
+}

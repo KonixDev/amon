@@ -1,11 +1,13 @@
-/// Las tomas grabadas de golpes y pasos (`assets/sounds/golpes.bin`, que arma `blood/scripts/sonidos.ts`). Mientras no
-/// llegan, o si faltan, suena lo que arma `sounds.blood` por código.
+/// Las tomas grabadas: golpes y pasos (`assets/sounds/golpes.bin`, que arma `blood/scripts/sonidos.ts`) y armas
+/// (`assets/sounds/armas.bin`, `blood/scripts/disparos.ts`). Mientras no llegan, o si faltan, suena lo que arma `sounds.blood` por código.
 namespace amon.client
 
 pub const TAKES_FILE: str = "sounds/golpes.bin"
+pub const GUNS_FILE: str = "sounds/armas.bin"
 /// Más que esto no es ese archivo.
 pub const MAX_TAKES_BYTES: u32 = 4_000_000
 const TAKES_MAGIC: u32 = 0x31534d41
+const GUNS_MAGIC: u32 = 0x32534d41
 const MAX_TAKES: u64 = 256
 
 /// Tomas de un sonido: lugar de la primera entre los búferes del puente, y cuántas.
@@ -38,7 +40,7 @@ pub fn read_takes(data: [u8]) -> (u32, Vec<TakeSpan>) {
 
 /// Pasa las tomas al puente, después de los sonidos hechos por código y de las voces, y le dice a `Sounds` cuáles hay.
 pub fn load_takes(mut s: Sounds, mut ids: Vec<u32>, data: [u8]) needs { amon.web.Host } {
-    if ids.len() != SOUND_COUNT + VOICE_COUNT.to_u64() { return }
+    if ids.len() < SOUND_COUNT + VOICE_COUNT.to_u64() { return }
     let (rate, spans) = read_takes(data)
     let samples: Vec<f32> = []
     for t in spans {
@@ -51,6 +53,89 @@ pub fn load_takes(mut s: Sounds, mut ids: Vec<u32>, data: [u8]) needs { amon.web
         ids.push(amon.web.Host.sound_new(samples, samples.len().to_u32(), rate))
         s.add_take(t.sound, place)
     }
+}
+
+/// Una toma del archivo de armas: comprimida de a 4 bits (IMA ADPCM), con su paso inicial.
+@derive(Copy, Eq)
+pub struct PackedTake { pub sound: u8, pub at: u64, pub samples: u64, pub rate: u32, pub start: i32 }
+
+/// Las tomas del archivo de armas; vacío si no es lo que dice ser.
+pub fn read_packed(data: [u8]) -> Vec<PackedTake> {
+    let out: Vec<PackedTake> = []
+    if data.len() < 8 || word_at(data, 0) != GUNS_MAGIC { return out }
+    let count = word_at(data, 4).to_u64()
+    if count > MAX_TAKES || data.len() < 8 + count * 16 { return out }
+    let at = 8 + count * 16
+    for i in 0..count {
+        let row = 8 + i * 16
+        let sound = word_at(data, row)
+        let samples = word_at(data, row + 4).to_u64()
+        let rate = word_at(data, row + 8)
+        let start = word_at(data, row + 12)
+        if sound < RECORDED_FROM.to_u32() || sound >= RECORDED_END.to_u32() || samples == 0 || rate < 8000 || rate > 96000 || start > 88 { return [] }
+        if (samples + 1) / 2 > data.len() - at { return [] }
+        out.push(PackedTake { sound: sound.to_u8(), at, samples, rate, start: start.to_i32() })
+        at += (samples + 1) / 2
+    }
+    out
+}
+
+const PACK_MOVE: [i32; 8] = [-1, -1, -1, -1, 2, 4, 6, 8]
+const PACK_STEPS: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+    337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894,
+    6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+]
+
+/// Las muestras de una toma, en `out`.
+pub fn unpack_take(data: [u8], t: PackedTake, mut out: Vec<f32>) {
+    out.clear()
+    let last: i32 = 0
+    let index = t.start
+    for i in 0..t.samples {
+        let byte = data[t.at + i / 2].to_i32()
+        let code = if i % 2 == 0 { byte & 15 } else { byte >> 4 }
+        let step = PACK_STEPS[index.to_u64()]
+        let move_by = step >> 3
+        if code & 4 != 0 { move_by += step }
+        if code & 2 != 0 { move_by += step >> 1 }
+        if code & 1 != 0 { move_by += step >> 2 }
+        last = std.num.max(std.num.min(if code & 8 != 0 { last - move_by } else { last + move_by }, 32767), -32768)
+        index = std.num.max(std.num.min(index + PACK_MOVE[(code & 7).to_u64()], 88), 0)
+        out.push((last.to_f64() / 32768.0).to_f32())
+    }
+}
+
+/// El archivo de armas a medio abrir: se abre de a poco, para que entrar a jugar no tenga un tirón.
+pub struct GunTakes {
+    data: Vec<u8> = []
+    rows: Vec<PackedTake> = []
+    next: u64 = 0
+    samples: Vec<f32> = []
+}
+/// Con estas muestras ya no se abre otra en el mismo cuadro: alrededor de medio milisegundo.
+const SAMPLES_A_FRAME: u64 = 16_000
+
+pub fn GunTakes.arrived(mut t: GunTakes, move data: Vec<u8>) {
+    t.rows = read_packed(data)
+    t.next = 0
+    t.data = move data
+}
+
+/// Un cuadro: pasa al puente las que entren y le dice a `Sounds` cuáles hay.
+pub fn GunTakes.step(mut t: GunTakes, mut s: Sounds, mut ids: Vec<u32>) needs { amon.web.Host } {
+    if t.next >= t.rows.len() || ids.len() < SOUND_COUNT + VOICE_COUNT.to_u64() { return }
+    let done: u64 = 0
+    while t.next < t.rows.len() && done < SAMPLES_A_FRAME {
+        let row = t.rows[t.next]
+        unpack_take(t.data, row, mut t.samples)
+        let place = ids.len().to_u32()
+        ids.push(amon.web.Host.sound_new(t.samples, t.samples.len().to_u32(), row.rate))
+        s.add_take(row.sound, place)
+        done += row.samples
+        t.next += 1
+    }
+    if t.next >= t.rows.len() { t = GunTakes {} }
 }
 
 /// Las de un sonido vienen seguidas.

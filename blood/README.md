@@ -263,6 +263,17 @@ AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/eventos.ts /tmp/amon-eventos   
 
 Los tres con dos Chrome, el servidor reiniciado a mitad de cada uno y capturas.
 
+## El sonido de las armas
+
+Disparos, recargas, impactos de bala y vainas son grabaciones CC0 mezcladas y niveladas por `blood/scripts/disparos.ts` (de dónde salió cada una, en `assets/CREDITOS.md`). Qué suena y cuándo, en `client/game/shots.blood`.
+
+```sh
+bun blood/scripts/disparos.ts <carpeta con las fuentes> --medir --escuchar /tmp/oir       # rehace armas.bin; volumen y pico de cada toma
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/disparos.ts /tmp/amon-disparos --lejos=90   # video con sonido, de cerca y de lejos; --casa, --medir
+```
+
+Lo segundo graba lo que sale por el parlante, ya mezclado, y mide volumen y pico por arma. Para un arma nueva: una fila al final de `GUNS` en `disparos.ts` y de `gun_row`, y correr cinco lugares lo que viene después (`HANDS`, `HARD` y las vainas ahí; de `PISTOL_MAG_OUT` en adelante, `GUN_ROWS` y `stand_in_of` en `shots.blood`; `SOUND_COUNT` y `Sound.VOICE`). Su recarga ya suena si su planilla tiene los momentos.
+
 ## Pruebas con navegador contra Blood
 
 Las herramientas en TypeScript le preguntan el mundo al juego con `blood/mundo/index.ts`: las mismas funciones que `shared/src/worldgen`, más `biomeAt` y `reservedSitesOf`, contestadas por `blood/worldgen` compilado a WASM. Compila solo la primera vez después de un cambio. Las que sirven para los dos juegos (`e2e`, `bots`, `medir`) importan `tools/mundo.ts`, que elige según `AMON_SERVIDOR` o el cliente de `AMON_CLIENT`.

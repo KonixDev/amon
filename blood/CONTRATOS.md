@@ -158,7 +158,7 @@ Lo que Blood suma al punto 6 de `docs/CONTRATOS.md`; las reglas y sus números, 
 - **Quién decide:** la conducta es toda de `amon.guards`. El servidor (`server/game/guards/`) arma cada puesto con alguien a 450 m, lo despierta a 160 m de un guardia o con un tiro cerca, le cuenta `Body` y `Noise`, y resuelve sus `Order`. Solo `senses.blood` mira dónde está alguien de verdad; lo demás decide con `Contact`, lo que recuerda. Todo lugar que va o viene son los pies; la altura de los ojos la suma quien la usa.
 - **Ruidos:** lo que se oye pasa por `Core.noise` (guardias) y `make_noise` (animales). Lo que hacen los guardias en un paso lo oyen en el siguiente.
 - **Dotación:** `roster_of` en `guards/post.blood`: faro y estación de servicio, uno o ninguno; tren 3, cantera 4, frigorífico 5, radar 6. Vuelven a los 6 a 9 minutos, lejos y fuera de la vista de todos.
-- **Voces:** `assets/audio/guards.mp3`, una frase cada `VOICE_STEP`; se numeran después de los sonidos hechos por código (`Sound.VOICE` = `SOUND_COUNT`).
+- **Voces:** `assets/audio/guards.mp3`, una frase cada `VOICE_STEP`; se numeran después de todos los demás sonidos (`Sound.VOICE` = `SOUND_COUNT`).
 - **Para probar:** `/tp <jugador> <sitio> [metros]` y `/guards [sitio]`; `guards: false` en la configuración los apaga. Peleas medidas: `bun blood/bots/pruebas/asalto.ts`.
 
 ## Animales
@@ -221,7 +221,7 @@ Las reglas están en `game/survival.blood` (puras, con todos los números para a
 - **Qué suena y qué salta** según lo golpeado: `amon.game.impact_of_resource` e `impact_of_piece`, en los dos lados.
 - **Punto marcado.** Servidor → cliente, 109 `SweetSpot { resource_id: u32, pos: Vec3, streak: u8, left_ms: u16 }`, solo a quien golpea: después de cada golpe que junta algo de un árbol, piedra o mineral (no arbustos). `left_ms` 0 = ya no está. Acertarle (el rayo del golpe a menos de `spot_reach` de `pos`) rinde `SPOT_YIELD` = 1,5 veces por golpe y la corre; el total del recurso es el mismo. Errarle la deja y pone `streak` en 0. Vence a los 10 s sin golpes. El lugar se elige probando el rayo: siempre se alcanza desde donde está parado. No se guarda.
 - **Lo que se ve de un recurso empezado** (corte en el tronco, piedra gastada en cuatro etapas) sale de `ResourceState.hp`, es solo dibujo y vive en `nature/struck.blood`. El choque no cambia.
-- **Tomas de sonido:** `assets/sounds/golpes.bin`, formato en `blood/scripts/sonidos.ts`. Números de `Sound` 44 a 46, y del 47 al 68 los de tapas, puertas, palanca, botín, piezas e inventario. El archivo guarda el número de cada toma: si se corren, se corren en los dos lados. Los del 69 al 73, del arma en las manos (cargador, cerrojo y cartucho), son por código y no están ahí.
+- **Tomas de sonido:** `assets/sounds/golpes.bin`, formato en `blood/scripts/sonidos.ts`. Números de `Sound` 44 a 46, y del 47 al 68 los de tapas, puertas, palanca, botín, piezas e inventario. El archivo guarda el número de cada toma: si se corren, se corren en los dos lados. Los del 69 al 73, del arma en las manos (cargador, cerrojo y cartucho), son por código y no están ahí: hacen de reemplazo de los grabados (`armas.bin`).
 
 **Protocolo 10.**
 
@@ -239,6 +239,12 @@ Archivos en `assets/models/firstperson`: `arms.glb` (guantes) y `arms_bare.glb` 
 - `knife` no dispara: trae `slash`, `slash_back`, `stab` y `thrust`, sin marcadores, y su hoja va hacia `+Y` de `gun`.
 - **Lo que hay que esconder con el arma vacía:** la flecha de la ballesta (`bolt`) queda volando adelante en `fire`, `idle_empty` y el principio de `reload`, hasta que la mano la busca; en la pistola, `round` queda en la recámara en `idle_empty`.
 - `extras` de cada clip: `seconds` y `events`, los segundos en que pasa cada cosa (`mag_out`, `mag_in`, `bolt_back`, `bolt_home`, `hit`…).
+
+## El sonido de las armas
+- **`assets/sounds/armas.bin`**, formato en `blood/scripts/disparos.ts`; se pide recién jugando y se abre de a poco (`GunTakes`). Sin él suena `stand_in_of`. Números de `Sound` 78 a 141, en `client/game/shots.blood` y en `disparos.ts`; las voces de los guardias arrancan en `SOUND_COUNT` = 150. **Uno nuevo hecho por código va al final, desde el 150,** y corre solo `SOUND_COUNT` y `Sound.VOICE`; uno grabado agranda `RECORDED_END`, con su reemplazo en `stand_in_of` y su fila en `disparos.ts`.
+- **Un tiro son capas,** cinco números por arma (78 + 5 × fila de `gun_row`): cerca, media distancia, lejos, cola afuera y cola adentro. `shot_mix` las cruza con la distancia y el encierro (`Game.enclosure`: techo a menos de 9 m y paredes a menos de 11, donde está el arma y donde está quien escucha) y con si hay una pared entre los dos. Todas salen del `ShotFx` de siempre: no hay mensaje nuevo.
+- **Una recarga suena por momentos con nombre** (`amon.entities.Cue`): `MAG_OUT` sale el cargador, `MAG_IN` entra, `BOLT_BACK` cerrojo o corredera atrás, `BOLT_HOME` adelante, `OPEN` y `CLOSE` se abre y se cierra, `ROUND_IN` entra un cartucho, `STRING` engancha la cuerda. Quien cambie una animación solo pone en `Act.cues` en qué parte (0 a 1) pasa cada uno: `cue_sound(arma, momento)` elige el ruido, para la mano propia, los demás y los guardias.
+- **Qué impacto es de una bala** lo decide el cliente (`Game.is_bullet`): `ImpactFx` no lo dice, así que cuenta si cae en la línea de un `ShotFx` reciente y a la hora en que la bala llegaría. Un tiro de más de `RADIUS_ENTITIES` no avisa: su impacto suena como un golpe.
 
 ## Cajas, tapas y manos
 - **Tapa.** `PieceState.OPEN` en lo que tiene tapa (`amon.game.has_lid`: cofres y cajas del mundo) = alguien lo está usando; el mismo bit que ya usaban puertas y cosas sueltas, que no tienen tapa. Lo pone `settle_lid` con el primero y lo saca con el último: al cerrar, alejarse, desconectarse, morir o abrir otra. Guardado con la tapa abierta, entra cerrado (`shut_lid`). **Toda escritura de `Player.open` pasa por `open_piece`, `close_container` o `hands_off`.**
@@ -258,7 +264,7 @@ Archivos en `assets/models/firstperson`: `arms.glb` (guantes) y `arms_bare.glb` 
 - **Qué gesto va con cada `Use`:** `act_of_use` en el servidor y `gesture_of` en el cliente dicen lo mismo; si cambia uno, cambia el otro.
 - **Un gesto propio nunca frena a la persona.** Guardar lo de antes y sacar lo nuevo entra en el `deploy_ms` del arma; un golpe, un tiro, una recarga o usar algo terminan de guardar en el acto, y cualquier cosa corta la mirada de cerca (X). El efecto de comer o curarse sigue siendo del servidor.
 - **Dónde cae un muerto es solo dibujo:** cada pantalla elige el lado libre más parecido a para donde lo empujaron. La bolsa y el lugar de la muerte son los del servidor.
-- **Sonidos 74 a 77** (`CHEW`, `GULP`, `WRAP`, `INJECT`), por código; después van los de los eventos (78 a 81) y los del puesto (82 a 85), y las voces de los guardias arrancan en el 86.
+- **Sonidos 74 a 77** (`CHEW`, `GULP`, `WRAP`, `INJECT`), por código. Del 78 al 141 va lo grabado de las armas; después, por código, los de los eventos (142 a 145) y los del puesto (146 a 149), y las voces de los guardias arrancan en `SOUND_COUNT`.
 - **Cortes de `LET_GO`:** el servidor contesta cada `Use` en orden, y su `Forcing` 0 sale antes que esa respuesta. Un `Forcing` 0 cuenta como corte de verdad apenas llegó la respuesta del `LET_GO` anterior.
 
 **Protocolo 13.**

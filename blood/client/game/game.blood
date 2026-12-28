@@ -154,6 +154,9 @@ pub struct Game {
     priv drawn: Vec<DrawnProjectile> = []
     priv falls: Vec<amon.nature.FallEvent> = []
     priv taps: Vec<amon.gfx.Vec3> = []
+    /// Los últimos tiros, propios y ajenos: dicen qué impacto es de una bala.
+    flights: [Flight; 64] = [Flight {}; 64]
+    next_flight: u64 = 0
 }
 
 /// Un número que no se repite hasta los 2^28, para las animaciones de la interfaz.
@@ -584,7 +587,7 @@ pub fn Game.after_fire(mut g: Game, before: Option<f64>, now: f64) {
     let ms = std.f64.max(at - now, 0.0)
     for e in mut g.entities { e.reload(ms / 1000.0) }
     // Las armas por piezas suenan paso a paso (`hear_hands`).
-    if !amon.entities.is_jointed(g.fire.item) { g.sounds.play(Sound.RELOAD, .None, 1.0) }
+    g.sounds.play(if amon.entities.is_jointed(g.fire.item) { Sound.HANDLE } else { Sound.RELOAD }, .None, 1.0)
     let key = next_key(mut g)
     g.ui.busy = .Some(amon.ui.Busy { key, ms })
     g.busy_until = std.f64.INFINITY
@@ -642,12 +645,6 @@ pub fn Game.place(mut g: Game, now: f64) {
 
 /// Lo que se quiso poner no va porque está pegado a una sala cerrada.
 pub fn Game.blocked_by_room(g: Game) -> bool { if g.ui.build is .Some(hint) { hint.near_room } else { false } }
-
-priv fn shot_sound(item: u8) -> u8 {
-    if !amon.game.is_firearm(item) { return Sound.BOW }
-    if item == amon.protocol.ItemId.BOLT_RIFLE { return Sound.RIFLE }
-    if item == amon.protocol.ItemId.SHOTGUN || item == amon.protocol.ItemId.PIPE_PISTOL { Sound.SHOTGUN } else { Sound.PISTOL }
-}
 
 pub fn Game.use_held(mut g: Game, now: f64, clicked: bool) {
     let item = g.fire.item
@@ -736,7 +733,7 @@ pub fn Game.shoot(mut g: Game, weapon: amon.game.WeaponDef, now: f64, clicked: b
     let code = amon.game.try_fire(mut g.fire, mut g.ui.inventory, now, if weapon.automatic { STEP * 500.0 } else { 0.0 })
     g.after_fire(before, now)
     if code == amon.protocol.ActionCode.NO_AMMO {
-        if clicked { g.sounds.play(Sound.EMPTY, .None, 1.0) }
+        if clicked { g.sounds.play(if amon.game.is_firearm(weapon.item) { Sound.DRY } else { Sound.EMPTY }, .None, 1.0) }
         g.reload(now)
         return
     }
@@ -764,7 +761,8 @@ pub fn Game.shoot(mut g: Game, weapon: amon.game.WeaponDef, now: f64, clicked: b
         e.set_patch(patch)
         e.shoot()
     }
-    g.sounds.play(shot_sound(weapon.item), .None, 1.0)
+    g.remember_flight(weapon.item, origin, dir, now)
+    g.hear_shot(weapon.item, 0, origin, now)
     let chance = g.random.next() * 2.0 - 1.0
     let kick = g.recoil.shoot(weapon.item, weapon.recoil_pitch, weapon.recoil_yaw, s.crouching, chance)
     // Además de lo que corre la puntería, la cabeza acusa el golpe y vuelve sola.
@@ -894,7 +892,7 @@ priv fn Game.kick_aim(mut g: Game, dt: f64) {
 priv fn Game.hear_hands(mut g: Game) {
     g.cues.clear()
     for e in mut g.entities { e.take_cues(mut g.cues) }
-    for c in g.cues { g.sounds.play(cue_sound(c), .None, 1.0) }
+    for c in g.cues { g.sounds.play(cue_sound(g.fire.item, c), .None, 1.0) }
 }
 
 /// Lo que cayó o rebotó en el último cuadro: ruido, polvo y temblor.
@@ -937,7 +935,7 @@ pub fn Game.hear_falls(mut g: Game) {
     }
     g.taps.clear()
     for e in mut g.entities { e.take_taps(mut g.taps) }
-    for t in g.taps { g.sounds.play(Sound.CASING, .Some(amon.protocol.Vec3 { x: t.x, y: t.y, z: t.z }), 1.0) }
+    for i in 0..g.taps.len() { g.hear_casing(amon.protocol.Vec3 { x: g.taps[i].x, y: g.taps[i].y, z: g.taps[i].z }) }
 }
 
 /// Un paso propio, cuando el pie toca el suelo en la cámara.
@@ -1144,6 +1142,11 @@ pub fn Game.draw_remotes(mut g: Game, now: f64, dt: f64) {
         }
         g.remotes[i].pose = pose
         g.remotes[i].seen = true
+        // Los guardias no avisan cuándo empiezan a recargar: se les ve la marca.
+        if g.remotes[i].rank != 0 && was_seen {
+            let loading = pose.flags & amon.protocol.PlayerFlag.RELOADING != 0
+            if loading != (old.flags & amon.protocol.PlayerFlag.RELOADING != 0) { if loading { g.hear_load(id, amon.protocol.PlayerAct.reload_arg(true, 0.0), now) } else { g.hush_load(id) } }
+        }
         let how = amon.protocol.motion_of(pose.flags)
         if was_seen && how == .Slide && pose.flags & amon.protocol.PlayerFlag.DEAD == 0 {
             // Raspa en vez de pisar.

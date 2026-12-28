@@ -1,6 +1,8 @@
 /** Parlantes: reproduce los búferes que arma Blood, ubicados alrededor de la cabeza. */
-const MASTER = 0.7
-const MAX_VOICES = 32
+const MASTER = 0.8
+/** Lo que queda después del freno de picos: seis armas tirando juntas con una explosión llegan a 0,85. */
+const CEILING = 0.85
+const MAX_VOICES = 40
 const SPEED_OF_SOUND = 343
 
 /** A cuántas muestras por segundo se guarda lo que viene en archivos. */
@@ -69,7 +71,8 @@ export class Audio {
   private context: AudioContext | null = null
   private out: AudioNode | null = null
   private wind: GainNode | null = null
-  private voices = 0
+  /** Lo que está sonando, con su volumen. */
+  private readonly voices = new Set<{ volume: number; stop: () => void }>()
   private effects = 1
   private ambience = 0
 
@@ -83,7 +86,11 @@ export class Audio {
       const context = new AudioContext()
       const master = context.createGain()
       master.gain.value = MASTER
-      master.connect(context.createDynamicsCompressor()).connect(context.destination)
+      // Frena los picos y deja lo bajo como está. Con los valores del navegador, varias armas a la vez saturaban.
+      const brake = new DynamicsCompressorNode(context, { threshold: -10, knee: 8, ratio: 8, attack: 0.001, release: 0.1 })
+      const last = context.createGain()
+      last.gain.value = CEILING
+      master.connect(brake).connect(last).connect(context.destination)
       const effects = context.createGain()
       effects.gain.value = this.effects
       effects.connect(master)
@@ -138,10 +145,21 @@ export class Audio {
     return first + 1
   }
 
+  /** Con todo ocupado calla lo más bajo, si lo que llega es más fuerte: un tiro propio no se pierde por una hoja que cruje. */
+  private makeRoom(volume: number): boolean {
+    let quietest: { volume: number; stop: () => void } | null = null
+    for (const voice of this.voices) if (!quietest || voice.volume < quietest.volume) quietest = voice
+    if (!quietest || quietest.volume >= volume) return false
+    this.voices.delete(quietest)
+    quietest.stop()
+    return true
+  }
+
   play(sound: number, volume: number, rate: number, x: number, y: number, z: number): void {
     const { context, out } = this
     const buffer = this.sounds[sound - 1]
-    if (!context || !out || !buffer || context.state !== 'running' || this.voices >= MAX_VOICES) return
+    if (!context || !out || !buffer || context.state !== 'running') return
+    if (this.voices.size >= MAX_VOICES && !this.makeRoom(volume)) return
     const distance = Math.hypot(x, y, z)
     const gain = context.createGain()
     gain.gain.value = volume
@@ -154,9 +172,17 @@ export class Audio {
     source.buffer = buffer
     source.playbackRate.value = rate
     source.connect(gain)
-    this.voices++
+    const voice = {
+      volume,
+      stop: () => {
+        // Sin el clic de un corte seco.
+        gain.gain.setTargetAtTime(0, context.currentTime, 0.008)
+        source.stop(context.currentTime + 0.04)
+      },
+    }
+    this.voices.add(voice)
     source.onended = () => {
-      this.voices--
+      this.voices.delete(voice)
       gain.disconnect()
     }
     // De lejos el tiro se escucha después.

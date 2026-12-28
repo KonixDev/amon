@@ -97,17 +97,18 @@ pub const Sound.CHEW: u8 = 74
 pub const Sound.GULP: u8 = 75
 pub const Sound.WRAP: u8 = 76
 pub const Sound.INJECT: u8 = 77
+/// Del 78 al 141, lo que va grabado: `shots.blood`.
 /// Un tramo de motor y uno de humo: se repiten pisándose. Pestillo de una caja que se destraba y aviso a todo el servidor.
-pub const Sound.ENGINE: u8 = 78
-pub const Sound.HISS: u8 = 79
-pub const Sound.UNLATCH: u8 = 80
-pub const Sound.ALARM: u8 = 81
+pub const Sound.ENGINE: u8 = 142
+pub const Sound.HISS: u8 = 143
+pub const Sound.UNLATCH: u8 = 144
+pub const Sound.ALARM: u8 = 145
 /// Motor de la cantera (un golpe), piedra que cae de la cinta, chatarra que cambia de manos y marcado en el puesto.
-pub const Sound.DIGGER: u8 = 82
-pub const Sound.ROCKS: u8 = 83
-pub const Sound.COINS: u8 = 84
-pub const Sound.MARKED: u8 = 85
-pub const SOUND_COUNT: u64 = 86
+pub const Sound.DIGGER: u8 = 146
+pub const Sound.ROCKS: u8 = 147
+pub const Sound.COINS: u8 = 148
+pub const Sound.MARKED: u8 = 149
+pub const SOUND_COUNT: u64 = 150
 
 pub const SOUND_RATE: u32 = 32000
 
@@ -141,6 +142,7 @@ priv struct SoundRecipe {
 }
 
 priv fn sound_recipe(sound: u8) -> SoundRecipe {
+    if is_recorded(sound) { return recorded_recipe(sound) }
     match sound {
         Sound.STEP => SoundRecipe { gain: 0.16, near: 1.5, filter: LOWPASS, hiss_from: 900.0, hiss_to: 260.0, q: 0.6, hiss_sec: 0.09 }
         Sound.SWING => SoundRecipe { gain: 0.2, near: 2.0, filter: BANDPASS, hiss_from: 500.0, hiss_to: 1700.0, q: 1.4, hiss_sec: 0.2 }
@@ -229,17 +231,6 @@ priv fn sound_recipe(sound: u8) -> SoundRecipe {
         Sound.UNLATCH => SoundRecipe { gain: 0.8, near: 6.0, filter: BANDPASS, hiss_from: 2100.0, hiss_to: 700.0, q: 1.6, hiss_sec: 0.16, wave: TRIANGLE, tone_from: 320.0, tone_to: 110.0, tone_sec: 0.22, tone_gain: 0.9 }
         Sound.ALARM => SoundRecipe { gain: 0.16, near: 2.0, wave: TRIANGLE, tone_from: 520.0, tone_to: 505.0, tone_sec: 0.9, tone_gain: 0.8 }
         _ => SoundRecipe { gain: 0.18, near: 2.0, wave: TRIANGLE, tone_from: 420.0, tone_to: 640.0, tone_sec: 0.09, tone_gain: 1.0 }
-    }
-}
-
-/// Cómo suena cada paso de una recarga (`amon.entities.Cue`).
-pub fn cue_sound(cue: u8) -> u8 {
-    match cue {
-        amon.entities.Cue.MAG_OUT => Sound.MAG_OUT
-        amon.entities.Cue.MAG_IN => Sound.MAG_IN
-        amon.entities.Cue.BOLT_BACK | amon.entities.Cue.OPEN => Sound.BOLT_BACK
-        amon.entities.Cue.ROUND_IN => Sound.ROUND_IN
-        _ => Sound.BOLT_HOME
     }
 }
 
@@ -369,8 +360,8 @@ const VOICE_LINES: [u8; 11] = [3, 2, 2, 2, 2, 2, 2, 2, 2, 4, 2]
 const VOICE_TAKES: u8 = 25
 pub const VOICE_CASTS: u8 = 2
 pub const VOICE_COUNT: u8 = 50
-/// Las voces van después de los sonidos hechos por código.
-pub const Sound.VOICE: u8 = 86
+/// Las voces van después de todos los demás.
+pub const Sound.VOICE: u8 = 150
 /// Ninguna frase dura más que esto.
 pub const VOICE_MS: f64 = 1900.0
 /// Metros hasta donde se escucha, y hasta donde llega entera.
@@ -408,6 +399,8 @@ pub struct Sounds {
     pub echo: f64 = 0.0
     /// Rebotes por salir, con los segundos que les faltan.
     priv later: Vec<(f64, SoundPlay)> = []
+    /// La última cola de disparo de cada uno (`shots.blood`).
+    tails: [TailRow; 8] = [TailRow {}; 8]
 }
 
 /// Los rebotes de una sala de piedra: segundos después, volumen y cuánto más graves.
@@ -435,8 +428,13 @@ pub fn Sounds.hum(mut s: Sounds, sound: u8, at: amon.protocol.Vec3, rate: f64) {
     s.send(sound, sound.to_u32(), r.gain, r.near, r.reach, rate, .Some(at))
 }
 /// `rate` = más agudo y corto (arriba de 1) o más grave y largo.
-pub fn Sounds.play_at(mut s: Sounds, sound: u8, at: Option<amon.protocol.Vec3>, volume: f64, rate: f64) {
+pub fn Sounds.play_at(mut s: Sounds, wanted: u8, at: Option<amon.protocol.Vec3>, volume: f64, rate: f64) {
     if s.queue.len() >= 32 { return }
+    let sound = wanted
+    if s.takes[wanted].count == 0 {
+        let .Some(made) = stand_in_of(wanted) else { return }
+        sound = made
+    }
     let r = sound_recipe(sound)
     // Con varias tomas alcanza con variarlas un poco; la marca va afinada.
     let loose = if sound == Sound.SPOT { 0.0 } else if s.takes[sound].count > 0 { 0.09 } else { 0.16 }
@@ -457,30 +455,35 @@ pub fn Sounds.play_later(mut s: Sounds, sound: u8, at: Option<amon.protocol.Vec3
     s.later.push((wait, play))
 }
 
+/// Hacia dónde queda `at`, en los ejes de la cabeza, y a cuántos metros. Pegado o sin lugar no tiene lado.
+fn Sounds.toward(s: Sounds, at: Option<amon.protocol.Vec3>) -> (amon.protocol.Vec3, f64) {
+    let .Some(p) = at else { return (amon.protocol.Vec3 {}, 0.0) }
+    let dx = p.x - s.ear.x
+    let dy = p.y - s.ear.y
+    let dz = p.z - s.ear.z
+    let distance = (dx * dx + dy * dy + dz * dz).sqrt()
+    if distance <= 0.5 { return (amon.protocol.Vec3 {}, distance) }
+    let (sin, cos) = s.yaw.sin_cos()
+    (amon.protocol.Vec3 { x: dx * cos - dz * sin, y: dy, z: dx * sin + dz * cos }, distance)
+}
+
 priv fn Sounds.send(mut s: Sounds, sound: u8, clip: u32, loud: f64, near: f64, reach: f64, rate: f64, at: Option<amon.protocol.Vec3>) {
+    let (side, distance) = s.toward(at)
+    if !(distance <= reach) { return }
+    let volume = if distance > 0.5 { loud * near / (near + 1.1 * (std.f64.max(distance, near) - near)) } else { loud }
+    s.emit(SoundPlay { sound, clip, volume, rate, at: side }, true)
+}
+
+/// Lo deja para el puente; con `bounces`, bajo tierra le siguen sus rebotes.
+fn Sounds.emit(mut s: Sounds, play: SoundPlay, bounces: bool) {
     // Nadie escucha treinta y tantas cosas juntas: el puente tampoco las pasa.
     if s.queue.len() >= 32 { return }
-    let side = amon.protocol.Vec3 {}
-    let volume = loud
-    if at is .Some(p) {
-        let dx = p.x - s.ear.x
-        let dy = p.y - s.ear.y
-        let dz = p.z - s.ear.z
-        let distance = (dx * dx + dy * dy + dz * dz).sqrt()
-        if !(distance <= reach) { return }
-        if distance > 0.5 {
-            volume *= near / (near + 1.1 * (std.f64.max(distance, near) - near))
-            let (sin, cos) = s.yaw.sin_cos()
-            side = amon.protocol.Vec3 { x: dx * cos - dz * sin, y: dy, z: dx * sin + dz * cos }
-        }
-    }
-    let play = SoundPlay { sound, clip, volume, rate, at: side }
     s.queue.push(play)
-    if s.echo < 0.05 { return }
+    if s.echo < 0.05 || !bounces { return }
     for (wait, volume, rate) in ECHOES {
         if s.later.len() >= 48 { return }
         // El rebote viene de todos lados: pierde el rumbo.
-        s.later.push((wait * (0.8 + s.echo * 0.5), SoundPlay { sound, clip, volume: play.volume * volume * s.echo, rate: play.rate * rate, at: amon.protocol.Vec3 { x: side.x * -0.4, y: side.y * 0.5, z: side.z * -0.4 } }))
+        s.later.push((wait * (0.8 + s.echo * 0.5), SoundPlay { volume: play.volume * volume * s.echo, rate: play.rate * rate, at: amon.protocol.Vec3 { x: play.at.x * -0.4, y: play.at.y * 0.5, z: play.at.z * -0.4 }, ..play }))
     }
 }
 
@@ -489,6 +492,10 @@ pub fn prepare_sounds(mut ids: Vec<u32>) needs { amon.web.Host } {
     if !ids.is_empty() { return }
     let random = amon.game.Random { state: 12_345 }
     for sound in 0..SOUND_COUNT.to_u8() {
+        if is_recorded(sound) {
+            ids.push(0)
+            continue
+        }
         let samples = render_sound(sound, mut random)
         ids.push(amon.web.Host.sound_new(samples, samples.len().to_u32(), SOUND_RATE))
     }
