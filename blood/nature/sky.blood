@@ -67,9 +67,13 @@ const FAIR_AMBIENT: f64 = 1.4
 const FAIR_BOUNCE: f64 = 0.45
 /// Color del horizonte: sin esto la lejanía tira a verde.
 const FAIR_HORIZON: [f64; 3] = [0.98, 0.955, 1.08]
-/// Bruma baja al amanecer: densidad por metro que suma, y la de siempre.
-const DAWN_MIST: f64 = 0.0034
-const FAIR_MIST: f64 = 0.00015
+/// Bruma baja al amanecer y al atardecer: densidad por metro que suma, y la de siempre.
+const DAWN_MIST: f64 = 0.0028
+const DUSK_MIST: f64 = 0.0004
+const FAIR_MIST: f64 = 0.0003
+/// Aire de día, por metro: lo que despega un cerro del que tiene atrás. A 300 m se tiene que seguir viendo a una persona
+/// (`nature_tests.blood`).
+const FAIR_AIR: f64 = 0.00032
 
 // — Números para ajustar: las nubes que se ven —
 
@@ -91,6 +95,11 @@ const float CLOUD_THICK = 8.0;     // lo que tapa un kilómetro de nube llena
 const float CLOUD_LIGHT = 1.5;     // lo más claro y lo más oscuro, respecto del cielo de atrás
 const float CLOUD_DARK = 0.5;
 const vec3 CLOUD_SHADE_TINT = vec3( 0.93, 0.99, 1.06 );
+// Cuánto se corre el dibujo de costado por cada kilómetro que sube: lo grande para un lado y lo chico, para los dos. Y cuántos
+// cortes de ruido hay de la base al techo, para cada tamaño. Sin lo primero, y con pocos cortes, el mismo punto se repite
+// hacia arriba y la nube queda rayada como una cortina.
+const vec3 CLOUD_LEAN = vec3( 0.5, - 0.9, 0.9 );
+const vec3 CLOUD_CUTS = vec3( 3.1, 8.3, 23.0 );
 const float CLOUD_RELIEF = 0.5;    // luz de costado, hacia el sol
 const float CLOUD_AIR = 11.0;      // a esta distancia la bruma ya se las comió casi todas
 const float HIGH_CLOUD = 0.9;      // contraste de la capa alta, la que se ve por los huecos del manto
@@ -125,19 +134,22 @@ float slice( vec4 t, float z ) {
 	vec4 w = max( 1.0 - abs( mod( vec4( z ) - vec4( 0.0, 1.0, 2.0, 3.0 ) + 2.0, 4.0 ) - 2.0 ), 0.0 );
 	return ( dot( t, w ) - 0.5 ) / sqrt( dot( w, w ) ) + 0.5;
 }
+// De costado a donde se mira; en el cenit se apaga, para no hacer un remolino.
+vec2 cloudSide;
 // La nube en un punto: `p.xz` en km y `p.y` de 0 a 1 dentro de la capa. Devuelve cuánta hay y cuánta tiene encima.
 vec2 cloudAt( vec3 p, float from, float lod, bool fine ) {
 	vec2 uv = p.xz * CLOUD_SCALE - time * CLOUD_DRIFT;
+	vec2 lean = cloudSide * ( p.y * CLOUD_DEPTH * CLOUD_SCALE );
 	vec4 a = textureLod( noiseMap, uv, 1.5 );
-	vec4 b = textureLod( noiseMap, uv * 2.9 + ( a.ba - 0.5 ) * 0.2 - time * CLOUD_DRIFT * 0.4, max( lod - 1.5, 1.5 ) );
-	float n = ( a.r * 0.58 + slice( b, p.y * 2.2 ) * 0.42 - 0.5 ) * 1.35 + 0.5;
+	vec4 b = textureLod( noiseMap, ( uv + lean * CLOUD_LEAN.x ) * 2.9 + ( a.ba - 0.5 ) * 0.2 - time * CLOUD_DRIFT * 0.4, max( lod - 1.5, 1.5 ) );
+	float n = ( a.r * 0.58 + slice( b, p.y * CLOUD_CUTS.x ) * 0.42 - 0.5 ) * 1.35 + 0.5;
 	float body = clamp( ( n - from ) / CLOUD_BODY, 0.0, 1.0 );
 	if ( fine && body > 0.0 ) {
 		// Copos: bultos redondos con surcos filosos entre uno y otro, a dos tamaños.
-		vec4 c = textureLod( noiseMap, uv * 7.3 + ( b.ba - 0.5 ) * 0.2, max( lod - 0.5, 0.8 ) );
-		float bite = ( 1.0 - abs( slice( c, p.y * 5.0 ) * 2.0 - 1.0 ) ) * 0.64;
+		vec4 c = textureLod( noiseMap, ( uv + lean * CLOUD_LEAN.y ) * 7.3 + ( b.ba - 0.5 ) * 0.2, max( lod - 0.5, 0.8 ) );
+		float bite = ( 1.0 - abs( slice( c, p.y * CLOUD_CUTS.y ) * 2.0 - 1.0 ) ) * 0.64;
 		#ifndef LOW_SKY
-			bite += ( 1.0 - abs( slice( textureLod( noiseMap, uv * 23.0 + ( c.rg - 0.5 ) * 0.25, lod + 0.8 ), p.y * 15.0 ) * 2.0 - 1.0 ) ) * 0.36;
+			bite += ( 1.0 - abs( slice( textureLod( noiseMap, ( uv + lean * CLOUD_LEAN.z ) * 23.0 + ( c.rg - 0.5 ) * 0.25, lod + 0.8 ), p.y * CLOUD_CUTS.z ) * 2.0 - 1.0 ) ) * 0.36;
 		#else
 			bite += 0.25;
 		#endif
@@ -195,6 +207,7 @@ void main() {
 		float at = near + stride * mix( 0.5, grain, screenFx.z > 0.0 ? 0.9 : 0.0 );
 		float lod = clamp( log2( near * 0.055 / sqrt( dir.y + 0.02 ) ), 0.0, 4.0 );
 		vec3 base = mix( cloudLight * 0.8, plain, max( veil, 1.0 - air ) );
+		cloudSide = vec2( dir.z, - dir.x );
 		vec3 sunward = vec3( sunDir.x, max( sunDir.y, 0.12 ), sunDir.z );
 		vec3 beam = sunColor * ( 0.34 + 1.25 * pow( toward, 7.0 ) ) * mix( 1.0, 0.1, veil );
 		vec3 body = vec3( 0.0 );
@@ -554,7 +567,7 @@ priv fn derive_light(mut s: Sky) {
     s.light.exposure = exposure_at(sun_y, veil) * dusk_stop(sun_y, s.fair * (1.0 - veil))
     // La corrección de color está puesta para el día cubierto: con el cielo abierto se cierra el diafragma al dibujar.
     s.stop = 1.0 - (1.0 - veil) * smooth(0.0, 0.4, sun_y) * CLEAR_STOP
-    s.light.fog_density = 0.00019 + (1.0 - smooth(0.05, 0.6, sun_y)) * 0.00012 + OVERCAST_FOG * veil + RAIN_FOG * rain
+    s.light.fog_density = 0.00019 + (1.0 - smooth(0.05, 0.6, sun_y)) * 0.00012 + OVERCAST_FOG * veil + RAIN_FOG * rain + FAIR_AIR * s.fair * s.daylight
     s.light.fog_height = 170.0
 }
 
@@ -619,7 +632,7 @@ const BIOME_PACE: f64 = 2.5
 const BIOME_SUN: [[f64; 3]; 4] = [[1.0, 1.0, 1.0], [1.14, 1.03, 0.84], [1.13, 0.98, 0.80], [0.95, 0.99, 1.06]]
 const BIOME_AIR: [[f64; 3]; 4] = [[1.0, 1.0, 1.0], [1.06, 1.0, 0.90], [1.03, 0.98, 0.96], [0.92, 0.98, 1.08]]
 const BIOME_STOP: [f64; 4] = [1.0, 0.94, 1.0, 0.80]
-const BIOME_FOG: [f64; 4] = [1.0, 1.15, 1.2, 1.7]
+const BIOME_FOG: [f64; 4] = [1.0, 1.1, 1.12, 1.25]
 
 priv fn tint_light(mut l: amon.gfx.Lighting, biome: [f64; 4]) {
     let sun: [f64; 3] = [0.0; 3]
@@ -639,6 +652,12 @@ priv fn tint_light(mut l: amon.gfx.Lighting, biome: [f64; 4]) {
     l.fog_color = amon.gfx.vec3(l.fog_color.x * air[0], l.fog_color.y * air[1], l.fog_color.z * air[2])
     l.exposure *= stop
     l.fog_density *= fog
+}
+
+/// La bruma baja: crece antes de que salga el sol y se levanta a media mañana; a la tarde vuelve, menos, y se va con la noche.
+priv fn low_mist(sun: amon.gfx.Vec3) -> f64 {
+    let low = smooth(-0.16, 0.02, sun.y) * (1.0 - smooth(0.12, 0.42, sun.y))
+    FAIR_MIST + (if sun.x > 0.0 { DAWN_MIST } else { DUSK_MIST }) * low
 }
 
 /// Se llegó de golpe a otro lado: el aire es el del bioma nuevo desde el primer cuadro, y las sombras se rehacen todas.
@@ -672,9 +691,7 @@ pub fn Sky.frame(mut s: Sky, mut r: amon.gfx.Renderer, yaw: f64, biome: [f64; 4]
     let pace = 1.0 - (-dt.max(0.0) / BIOME_PACE).exp()
     for k in 0..4 { s.biome[k] += (biome[k] - s.biome[k]) * (if s.frames <= 8 { 1.0 } else { pace }) }
     tint_light(mut r.light, s.biome)
-    // La bruma del amanecer: crece antes de que salga el sol y se levanta a media mañana.
-    let low = if s.sun.x > 0.0 { smooth(-0.16, 0.02, s.sun.y) * (1.0 - smooth(0.12, 0.42, s.sun.y)) } else { 0.0 }
-    r.mist.density = FAIR_MIST + DAWN_MIST * low
+    r.mist.density = low_mist(s.sun)
     let due: u32 = if s.frames <= 8 { 15 } else { cascades_due(mut s.since, r.cascade_count(), if dt > 0.0 { dt } else { LOADING_STEP }) }
     for i in 0..r.cascade_count() { if due & (1u32 << i.to_u32()) != 0 { r.aim_cascade(i) } }
     let (turn, flash) = flash_at(r.time, s.weather.rain)

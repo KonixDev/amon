@@ -65,6 +65,7 @@ Las texturas que llegan jugando suben con `write_image_rows` y los `.glb` se lee
 **Recorte de hojas.** `alpha_to_coverage` sirve igual sin MSAA: el alfa se toma como probabilidad de pintar y lo junta el suavizado temporal. Con `prepass`, además, primero se dibuja solo la profundidad con ese mismo recorte y después la luz con `EQUAL`, una vez por píxel: en un bosque es la tercera parte. Los dos programas comparten los vértices letra por letra (`invariant gl_Position`); lo que recorte un material tiene que estar en los trozos del fragmento de los dos (`PREPASS_DEPTH`).
 
 - `r.grade` y `r.mist` son los números del aspecto; valen desde el próximo cuadro. `r.ground` es la altura del suelo alrededor de la cámara: ahí se apoyan los bancos de niebla.
+- La bruma de lejos (`FOG_PARS_FRAGMENT`) se come más el azul que el rojo (`AIR_BITE`) y brilla hacia el sol (`airGlow`); de muy lejos da el color del cielo en esa dirección. Cuánta hay sale de `nature/sky.blood` (`FAIR_AIR`); `nature_tests.blood` cuida que a 300 m se siga viendo a una persona.
 - Los materiales entregan luz lineal: nada de curva ni sRGB propios. Un `.Raw` termina con `tonemapping_fragment` y `colorspace_fragment`, que ya saben si hay pase final.
 - `tone_mapped: false` (carteles, brillos) conserva su color: se le aplica la inversa de la curva.
 - El alfa que escribe lo opaco es la parte de la luz que es ambiente (`ambientShare`, 0 a 1). Un `.Raw` que quiera sombras de contacto la asigna antes de `tonemapping_fragment`.

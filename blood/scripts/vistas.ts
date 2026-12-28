@@ -13,10 +13,13 @@
  * `--azar 8`: parado en ocho puntos cualquiera, sin elegir.
  * `--cosa 16,17`: dos de cada objeto suelto de ese número (`PropKind`).
  * `--semilla 7 --mapa 4096`: qué mundo.
+ * `--hora 0.3,0.5,0.742`: cada vista a varias horas, `<vista>-<hora>.png`, sin volver a cargar el mundo.
+ * `--cambios archivo.json`: prueba un cambio de shader sin compilar. Una lista de pares [texto, reemplazo].
  */
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { BIOMES, createWorld, heightAt, sitesOf } from '../mundo/index.ts'
+import type { Browser } from 'playwright'
 import type { SiteKind } from '../mundo/index.ts'
 import { biomeViews, isBiome, randomViews, road, sizeOf, thingViews } from './lugares.ts'
 import type { Place } from './lugares.ts'
@@ -27,7 +30,8 @@ const option = (name: string, fallback: string): string => {
   const at = args.indexOf(`--${name}`)
   return at < 0 ? fallback : args.splice(at, 2)[1] ?? fallback
 }
-const hour = Number(option('hora', '0.36'))
+const hours = option('hora', '0.36').split(',').map(Number)
+const changes = option('cambios', '')
 const quality = option('calidad', 'medium')
 const siteName = option('sitio', '')
 const biomes = option('bioma', '').split(',').filter(Boolean)
@@ -89,14 +93,34 @@ function siteViews(name: string): Place[] {
 for (const name of biomes) if (!isBiome(name)) throw new Error(`No hay bioma ${name}. Hay: ${BIOMES.join(', ')}`)
 const views = siteName ? siteName.split(',').flatMap(siteViews) : things.length > 0 ? things.flatMap((kind) => thingViews(world, kind, 2, kind < 14 ? 14 : 9)) : wandering > 0 ? randomViews(world, wandering) : biomes.length > 0 ? biomes.filter(isBiome).flatMap((name) => biomeViews(world, name)) : usualViews()
 
+/** Todo shader que se arme en `browser` pasa antes por los reemplazos. */
+function changeShaders(browser: Browser, file: string): void {
+  const pairs = JSON.parse(readFileSync(file, 'utf8')) as [string, string][]
+  const open = browser.newPage.bind(browser)
+  browser.newPage = async (options) => {
+    const page = await open(options)
+    await page.addInitScript((list) => {
+      const own = WebGL2RenderingContext.prototype.shaderSource
+      WebGL2RenderingContext.prototype.shaderSource = function (shader, text) {
+        own.call(this, shader, list.reduce((now, [from, to]) => now.replaceAll(from, () => to), text))
+      }
+    }, pairs)
+    return page
+  }
+}
+
 await withClient(async (browser, origin) => {
-  const page = await openFly(browser, origin, { semilla: String(seed), mapa: String(size), calidad: quality, limpio: '1', hora: String(hour) })
+  if (changes) changeShaders(browser, changes)
+  const page = await openFly(browser, origin, { semilla: String(seed), mapa: String(size), calidad: quality, limpio: '1', hora: String(hours[0]) })
+  let fresh = true
   for (const view of views) {
     if (only && !only.some((name) => view.name === name || (name.startsWith('_') && view.name.endsWith(name)))) continue
     await page.evaluate((v) => { window.__amon.look(v.x, v.y, v.z, v.yaw, v.pitch) }, view)
     await page.waitForTimeout(400)
     await page.waitForFunction(() => window.__amon.settled(), undefined, { timeout: 20_000 })
-    await page.waitForTimeout(siteName ? 3500 : 1200)
+    // En la primera todavía están bajando los edificios y las cosas grandes: sin esto, a veces falta alguno.
+    await page.waitForTimeout(siteName ? 3500 : fresh ? 5000 : 1200)
+    fresh = false
     if (held.length > 0) {
       const poses = strides.length > 0 ? strides.map((at) => ({ aiming: 0, at, tag: `-corre-${at}` })) : [{ aiming: 0, at: -1, tag: '' }, { aiming: 1, at: -1, tag: '-apuntando' }]
       for (const look of hands) for (const item of held) for (const { aiming, at, tag } of poses) {
@@ -107,7 +131,16 @@ await withClient(async (browser, origin) => {
       break
     }
     const s = await page.evaluate(() => window.__amon.stats())
-    await page.screenshot({ path: join(folder, `${view.name}.png`) })
+    for (const hour of hours) {
+      if (hours.length > 1) {
+        // La tabla del cielo se rehace en 16 cuadros y el suavizado junta otros tantos.
+        await page.evaluate((day) => { window.__amon.time(day) }, hour)
+        await page.waitForTimeout(500)
+        await page.waitForFunction(() => window.__amon.settled(), undefined, { timeout: 20_000 })
+        await page.waitForTimeout(500)
+      }
+      await page.screenshot({ path: join(folder, `${view.name}${hours.length > 1 ? `-${hour}` : ''}.png`) })
+    }
     console.log(`${view.name} · ${s.fps.toFixed(0)} fps · ${s.calls} dibujos · ${(s.triangles / 1e6).toFixed(2)} M triángulos`)
   }
 })

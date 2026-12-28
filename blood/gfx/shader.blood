@@ -670,13 +670,12 @@ const SKY_LOOKUP: str = r#"
 /// Bancos de niebla baja (`Mist` en `post.blood`). Entre el ojo y el punto se suma, por tramos, cuánto banco hay a esa
 /// altura (la cuenta es exacta) por una mancha de ruido que se corre con el viento.
 const MIST_PARS_FRAGMENT: str = r#"
-#ifdef LOW_QUALITY
-	#define MIST_PARTS 2
-#else
-	#define MIST_PARTS 3
-#endif
+// Tramos: con dos alcanza (las manchas miden cientos de metros), y cada uno es una lectura por píxel de todo lo que se dibuja.
+#define MIST_PARTS 2
 // Metros desde los que un banco ya no suma, y tamaño de las manchas (vueltas de la textura de ruido por metro).
 #define MIST_REACH 700.0
+// Hasta dónde llega el pase de volumen (`VOLUME_REACH`, `post.blood`).
+#define MIST_VOLUME 130.0
 #define MIST_PATCH 0.0042
 // Lo más ralo y lo más espeso de las manchas, y cuánto se corren por segundo.
 #define MIST_THIN 0.2
@@ -703,11 +702,15 @@ float mistAmount( vec3 ray ) {
 		float level = abs( rise ) < 0.05 ? ( y0 < 0.0 ? 1.0 : exp( - y0 / mist.z ) ) : ( mistColumn( y1 ) - mistColumn( y0 ) ) / rise;
 		vec2 middle = cameraPosition.xz + dir.xz * ( 0.5 * ( from + to ) );
 		vec4 clump = textureLod( noiseMap, middle * MIST_PATCH + vec2( time, time * 0.6 ) * MIST_DRIFT * ( 0.4 + weather.w ), 1.0 );
-		depth += ( to - from ) * level * mix( MIST_THIN, MIST_THICK, smoothstep( 0.3, 0.72, clump.r * 0.65 + clump.g * 0.35 ) );
+		// Un tramo más largo que una mancha cruza varias: vale el promedio. Si no, de lejos quedan bandas paradas.
+		float patchy = 1.0 - smoothstep( 120.0, 420.0, to - from );
+		depth += ( to - from ) * level * mix( 1.0, mix( MIST_THIN, MIST_THICK, smoothstep( 0.3, 0.72, clump.r * 0.65 + clump.g * 0.35 ) ), patchy );
 		from = to;
 	}
+	// Con el pase de volumen acá va la mitad, que es lo que él pone de cerca; más allá de donde llega, de a poco, toda.
+	float share = screenFx.y > 0.5 ? 2.0 - min( MIST_VOLUME / max( whole, 1.0 ), 1.0 ) : 1.0;
 	// El tope por metro asegura que un jugador a 60 m se siga viendo.
-	return 1.0 - exp( - min( depth * mist.y, whole * mist.w ) );
+	return 1.0 - exp( - min( depth * mist.y, whole * mist.w ) * share );
 }
 vec3 mistGlow( vec3 ray ) {
 	vec3 sunWay = ( vec4( keyLightDirection, 0.0 ) * viewMatrix ).xyz;
@@ -724,12 +727,25 @@ const FOG_PARS_FRAGMENT: str = r#"
 		#include <sky_lookup>
 	#endif
 	#include <mist_pars_fragment>
-	float fogAmount( vec3 ray ) {
+	// Cuánto se come el aire de cada color: del azul, más. Lo oscuro de lejos se pone azul y lo claro, cálido, y cada plano se
+	// despega del que tiene atrás (idea: `aerial` de ethanplusai/downhill, MIT). Lo nublado son gotas: a todos por igual.
+	#define AIR_BITE vec3( 0.76, 1.0, 1.32 )
+	// Lo que brilla el aire hacia el sol: un velo ancho y uno angosto. De muy lejos el cielo ya lo trae puesto.
+	#define AIR_GLOW_WIDE 0.016
+	#define AIR_GLOW_NARROW 0.05
+	vec3 fogAmount( vec3 ray ) {
 		float d = length( ray );
 		float k = ray.y / fogFar;
 		float slab = abs( k ) < 1e-3 ? 1.0 : ( 1.0 - exp( - k ) ) / k;
 		float depth = fogNear * exp( - max( cameraPosition.y, 0.0 ) / fogFar ) * d * slab;
-		return 1.0 - exp( - depth );
+		return 1.0 - exp( - depth * mix( AIR_BITE, vec3( 1.0 ), smoothstep( 0.52, 0.95, weather.y ) ) );
+	}
+	vec3 airGlow( vec3 ray ) {
+		vec3 sunWay = ( vec4( keyLightDirection, 0.0 ) * viewMatrix ).xyz;
+		float mu = max( dot( normalize( ray ), sunWay ), 0.0 );
+		float mu2 = mu * mu;
+		float mu8 = mu2 * mu2 * mu2 * mu2;
+		return keyLightColor * ( AIR_GLOW_WIDE * mu2 + AIR_GLOW_NARROW * mu8 );
 	}
 	vec3 fogTint( vec3 ray ) {
 		#ifdef SKY_FOG
@@ -1298,17 +1314,18 @@ gl_FragColor = vec4( outgoingLight, diffuseColor.a );
 /// de lo opaco lleva la parte que es ambiente; con `DIRECT_OUTPUT` sale el color terminado, derecho al canvas.
 const TONEMAPPING_FRAGMENT: str = r#"
 #ifdef USE_FOG
-	float fogHaze = fogAmount( vFogRay );
+	vec3 fogHaze = fogAmount( vFogRay );
 	float fogBank = mistAmount( vFogRay );
+	float fogClear = ( 1.0 - fogHaze.g ) * ( 1.0 - fogBank );
 	#ifdef ADDITIVE
 		gl_FragColor.rgb *= ( 1.0 - fogHaze ) * ( 1.0 - fogBank );
 	#else
 		vec3 fogAir = fogTint( vFogRay ) * caveLook.z;
-		gl_FragColor.rgb = mix( mix( gl_FragColor.rgb, fogAir + mistGlow( vFogRay ) * ( 1.0 - screenFx.y ), fogBank ), fogAir, fogHaze );
+		gl_FragColor.rgb = mix( mix( gl_FragColor.rgb, fogAir + mistGlow( vFogRay ) * ( 1.0 - screenFx.y ), fogBank ), fogAir + airGlow( vFogRay ) * caveLook.z * ( 1.0 - fogHaze ), fogHaze );
 	#endif
-	ambientShare *= ( 1.0 - fogHaze ) * ( 1.0 - fogBank );
-	surfaceDirect *= ( 1.0 - fogHaze ) * ( 1.0 - fogBank );
-	surfaceShine *= ( 1.0 - fogHaze ) * ( 1.0 - fogBank );
+	ambientShare *= fogClear;
+	surfaceDirect *= fogClear;
+	surfaceShine *= fogClear;
 #endif
 #ifdef DIRECT_OUTPUT
 	#ifdef TONE_MAPPING
