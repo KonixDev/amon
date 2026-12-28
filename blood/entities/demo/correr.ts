@@ -12,7 +12,8 @@
  *   bun blood/entities/demo/correr.ts [carpeta] --usar 60,8,28             comer, tomar y curarse, cuadro por cuadro; `--que=1` mirarlo de cerca,
  *       2 sacarlo, 3 guardarlo, 4 que lo corten a la mitad
  *   bun blood/entities/demo/correr.ts [carpeta] --primera 52               un arma con esqueleto entera, en tiras, y en 4:3 y 21:9;
- *       `--sin-armar --cadera=0.12,-0.17,-0.3,0,0.02,0,0.32 --corriendo=…` prueba otro encuadre sin compilar; varios, separados por `;`
+ *       `--sin-armar --cadera=0.12,-0.17,-0.3,0,0.02,0,0.32 --corriendo=…` prueba otro encuadre sin compilar; varios, separados por `;`;
+ *       `--tiras=recarga,recarga-con-vaina` saca solo esas
  *   bun blood/entities/demo/correr.ts [carpeta] --multitud                 cuánto cuesta animar veinte personas en cada cuadro
  *   bun blood/entities/demo/correr.ts [carpeta] --golpes 2,33            el golpe de esas herramientas, cuadro por cuadro
  *   bun blood/entities/demo/correr.ts [carpeta] --recargas 5,52          recargar y tirar con esas armas, cuadro por cuadro
@@ -140,6 +141,8 @@ if (!process.argv.includes('--servir')) {
         ['tiro-apuntando', 8, (k) => call('replay', [item, [0, 12, 25, 45, 70, 110, 170, 260][k]!, 2, 1])],
         ['recarga', 16, (k) => call('replay', [item, reload * (k + 0.4) / 16, 0, 0])],
         ['recarga-vacia', 16, (k) => call('replay', [item, reload * (k + 0.4) / 16, 1, 0])],
+        // Con la vaina adentro y balas en el cargador: el rato en que el viejo sale y el nuevo entra.
+        ['recarga-con-vaina', 8, (k) => call('replay', [item, reload * (0.40 + 0.045 * k), 3, 0])],
       ]
       const take = async (name: string, count: number, go: (k: number) => Promise<void>, wait: number): Promise<void> => {
         for (let k = 0; k < count; k++) {
@@ -174,11 +177,14 @@ if (!process.argv.includes('--servir')) {
         Bun.spawnSync(['bash', '-c', `ffmpeg -v error -y -i '${output}/prueba-%02d.jpg' -vf 'scale=640:-2,tile=3x${Math.max(hips.length, runs.length)}:padding=3' -frames:v 1 '${output}/${item}-pruebas.jpg' && rm '${output}'/prueba-[0-9][0-9].jpg`])
         continue
       }
+      const only = process.argv.find((a) => a.startsWith('--tiras='))?.slice(8).split(',')
       for (const [name, count, go] of strips) {
+        if (only && !only.includes(name)) continue
         await release()
         await take(name, count, go, 60)
       }
       await release()
+      if (only) continue
       for (const [name, which] of [['tocar', 0], ['empujar', 1], ['forzar', 3]] as const) await take(name, 8, (k) => call('gesture', [item, which, [25, 60, 95, 130, 175, 230, 290, 380][k]! * (which === 3 ? 2.2 : 1), 700, 0, 0, 70]), 60)
       await release()
       await speed(6)
