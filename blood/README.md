@@ -46,6 +46,24 @@ Para mirar una parte de cerca:
 - **Un programa se estrena en la carga:** la placa lo termina en su primer dibujo, y el suelo congelaba el juego 6 s. Lo que se pide con `Renderer.prepare` antes de jugar lo estrena `Renderer.prime`. La placa arma además una versión por formato de vértices: la malla de muestra tiene que tener el de los modelos (`Renderer.blank` y `prepare_format`). Los de los edificios están en `OWN_LOOKS` y `site_format` (`world/sites.blood`); si un modelo nuevo trae otro, lo dice una prueba. Las texturas que llegan jugando suben de a franjas (`write_image_rows`).
 - `world/pace.blood` baja y sube sola la parte del lado que se dibuja (Opciones → Resolución automática) para llegar a 60 cuadros por segundo; en una pantalla rápida, a 90 mientras no se note. El canvas no cambia: el suavizado temporal completa lo que falta (`TEMPORAL_FRAGMENT`). En `/?volar=1` está apagada, para poder comparar.
 
+## Modo foto y showcases
+
+Dentro de la partida, la tecla `P` (cambiable en Opciones → Controles) o **Modo foto** en la pausa abre el modo foto. Desaparecen HUD, arma y manos, y la cámara vuela con WASD, Espacio/C, Shift y el mouse; el cuerpo queda donde está y se ve. `H` muestra u oculta los controles; Escape (con el mouse suelto), la misma tecla o **Salir** cierran el modo. El servidor sigue igual y el personaje puede recibir daño: un golpe o la muerte cierran el modo solos. Con otros jugadores la cámara no se aleja más de 4,5 m del cuerpo ni atraviesa paredes; de administrador volando (`/fly`) o en una partida sin otros jugadores vuela libre. El panel elige encuadre (16:9, 1:1, 4:5, 9:16), campo visual, inclinación, hora y clima solo de esta pantalla, desenfoque de fondo con foco en metros, resolución 1080p o 4K, **Capturar** (PNG dibujado a ese tamaño) y **Grabar** (MP4/WebM con el sonido de la partida). Funciona también en `http://192.168.x.x:28900`, sin clipboard ni APIs de contexto seguro.
+
+Los showcases se arman desde la terminal, cuadro por cuadro con el reloj clavado, y salen en MP4 (H.264, yuv420p, 1080p, 60 cuadros por segundo, menos de 140 s y 512 MB) más fotos fijas del mismo recorrido:
+
+```sh
+bun blood/scripts/showcase.ts todos --formato 16:9 --salida showcases
+bun blood/scripts/showcase.ts cueva --formato 9:16 --salida showcases --marca
+bun blood/scripts/showcase.ts tormenta --formato 16:9 --salida comparacion \
+  --antes /ruta/cliente-viejo --ahora blood/dist/client --comparar mitad   # o alternado
+```
+
+- `--formato` acepta `16:9`, `1:1`, `4:5` y `9:16` (varios separados por coma). `--marca` agrega una marca «AMON» chica con la tipografía del juego; `--sin-fotos` no guarda las fijas.
+- Los recorridos están en `blood/scripts/showcases.json`: cada uno tiene `seconds`, `hour` (y `hourEnd` para que cambie, p. ej. de la noche al amanecer), `weather` (`auto`, `clear`, `cloudy`, `storm`), `cast` (`none`, `house`, `fight`, `torch`) y `points` `[x, y, z, mirarX, mirarY, mirarZ]` que se suavizan con Catmull-Rom. `biomas` usa `scenes` para mostrar los cuatro; de entrada vienen `biomas`, `amanecer`, `tormenta`, `pelea`, `base-noche` y `cueva`.
+- `--antes` y `--ahora` comparan dos clientes con el mismo recorrido: `--comparar mitad` muestra la primera mitad de antes y la segunda de ahora; `--comparar alternado` alterna tramos de 1,5 s. Si falta ffmpeg, el comando dice cómo instalarlo (`brew install ffmpeg`, `sudo apt install ffmpeg`, `winget install Gyan.FFmpeg`).
+- `/?volar=1` acepta también `&cast=casa|pelea|antorcha` y `&clima=despejado|nublado|tormenta` para armar la escena de cada recorrido.
+
 ## Los biomas
 
 Cuatro: templado, árido, tundra y nieve. Salen de `worldgen/biomes.blood`: un clima (ruido grande, altura y norte frío) cortado para que cada semilla tenga siempre los cuatro, entre 15 y 39 % de la tierra en 4 km (800 semillas), con el borde fundido en unos 150 m. `biome_at` da los cuatro pesos.

@@ -11,6 +11,7 @@ import {
   roomOfSecret,
 } from './guardado.ts'
 import type { DomView } from './dom.ts'
+import type { Photo } from './foto.ts'
 import type { GlImage } from './gl.ts'
 import type { Import, Module } from './modulo.ts'
 import type { PartyReadyInfo, PartyStats } from './partida.ts'
@@ -148,6 +149,8 @@ export interface Page {
   compileHosting: () => Promise<WebAssembly.Module>
   /** Sin WebGL2 no se puede jugar. */
   hasGl: boolean
+  /** Modo foto: captura y grabación. */
+  photo: Photo
   failed: (detail: string) => void
   /** Solo para `?prueba=1`: recibe el acceso de medición a la partida abierta. */
   onPartyDebug?: (debug: PartyDebug) => void
@@ -298,7 +301,7 @@ function partyErrorPayload(error: unknown): { ok: false; error: string; detail: 
 export function pageHost(
   module: () => Module,
   blobs: Blobs,
-  { canvas, dom, audio, images, pace, worker, compileHosting, hasGl, failed, onPartyDebug }: Page,
+  { canvas, dom, audio, images, pace, worker, compileHosting, hasGl, photo, failed, onPartyDebug }: Page,
 ) {
   const sockets = new Map<number, WebSocket>()
   const plugs = new Map<number, Plug>()
@@ -897,5 +900,7 @@ export function pageHost(
       const from = pointer >>> 0
       dom.apply(module().bytes().subarray(from, from + (size >>> 0)))
     },
+    web_photo_capture: (width: number, height: number) => photo.capture(width >>> 0, height >>> 0),
+    web_photo_record: (on: number, width: number, height: number) => photo.record(on !== 0, width >>> 0, height >>> 0),
   } satisfies Record<string, Import>
 }

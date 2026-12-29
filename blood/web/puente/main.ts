@@ -1,5 +1,6 @@
 /** Arma la página, levanta `client.wasm` y le pasa lo que hace la persona. No decide nada del juego. */
 import { DomView } from './dom.ts'
+import { Photo } from './foto.ts'
 import { createGl } from './gl.ts'
 import type { GlImage } from './gl.ts'
 import { Blobs, commonHost, download, pageHost } from './host.ts'
@@ -106,6 +107,7 @@ async function start(): Promise<void> {
   }
   let partyDebug: PartyDebug | undefined
   const scripted = query.get('prueba') === '1'
+  const photo = new Photo(canvas, audio, (code) => { try { module?.query('photo_note', [code]) } catch {} })
   const host = pageHost(current, blobs, {
     canvas,
     dom,
@@ -115,6 +117,7 @@ async function start(): Promise<void> {
     worker,
     compileHosting: () => compile('hosting.wasm'),
     hasGl,
+    photo,
     failed: crashed,
     ...(scripted ? { onPartyDebug: (debug) => { partyDebug = debug } } : {}),
   })
@@ -135,6 +138,7 @@ async function start(): Promise<void> {
   exposeForTests(app, scripted, partyDebug)
   pace.start((now) => {
     app.send('amon_frame', now)
+    photo.afterFrame()
     return app.alive
   })
 }

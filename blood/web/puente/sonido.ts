@@ -25,6 +25,8 @@ export class Audio {
   private readonly sounds: Array<AudioBuffer | null> = []
   private context: AudioContext | null = null
   private out: AudioNode | null = null
+  private output: AudioNode | null = null
+  private captureNode: MediaStreamAudioDestinationNode | null = null
   readonly beds: Beds
   /** Lo que está sonando, con su volumen. */
   private readonly voices = new Set<{ volume: number; stop: () => void }>()
@@ -48,6 +50,7 @@ export class Audio {
       const last = context.createGain()
       last.gain.value = CEILING
       master.connect(brake).connect(last).connect(context.destination)
+      this.output = last
       const effects = context.createGain()
       effects.gain.value = this.effects
       effects.connect(master)
@@ -68,6 +71,22 @@ export class Audio {
     const { context, out } = this
     if (!context) return
     if (out instanceof GainNode) out.gain.setTargetAtTime(this.effects, context.currentTime, 0.02)
+  }
+
+  /** Lo que sale por el parlante, como pista para grabar el modo foto. `null` = sin audio. */
+  capture(): MediaStream | null {
+    const { context, output } = this
+    if (!context || !output) return null
+    try {
+      if (!this.captureNode) {
+        const node = context.createMediaStreamDestination()
+        output.connect(node)
+        this.captureNode = node
+      }
+      return this.captureNode.stream
+    } catch {
+      return null
+    }
   }
 
   /** Devuelve su número; 0 = el navegador no pudo guardarlo. */

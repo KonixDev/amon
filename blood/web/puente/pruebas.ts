@@ -23,6 +23,7 @@ export function exposeForTests(module: Module, scripted: boolean, partyDebug?: P
     team: () => ask('team'),
     caves: () => ask('caves'),
     events: () => ask('events'),
+    photo: () => ask('photo'),
   }
   Object.assign(window, { __amon: handle })
   // Prueba de rendimiento (`/?benchmark=1`): lo que lee `scripts/benchmark.ts`.

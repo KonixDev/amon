@@ -374,3 +374,9 @@ El avión que tira una caja, la señal que lo llama y la caja con traba. Reglas 
 - `web/puente/`: WebGL2, WebSocket, mouse, audio, imágenes y DOM solo existen en JavaScript.
 - `desktop/` (Electron), `tools/assets/` (Blender) y `tools/e2e`, `tools/medir` (Playwright).
 - `golden/gen/`: saca los casos del código TypeScript; se va con él.
+
+## Modo foto
+Dentro de la partida, sin tocar el protocolo. Tecla `Key.PHOTO` (de fábrica `P`, cambiable en Opciones) o el botón de la pausa; `H` muestra u oculta los controles y Escape (con el mouse suelto) o la tecla de nuevo salen. Mientras está abierto no se dibujan HUD, arma ni manos, y el cuerpo se ve quieto en su lugar; el servidor sigue igual y el personaje puede recibir daño: cualquier golpe o la muerte cierran el modo.
+- **Límites:** con otros jugadores la cámara no se aleja más de `PHOTO_REACH` (4,5 m) del cuerpo ni atraviesa paredes (`raycast_world` contra `ClientWorld`). De administrador volando (`/fly`) o en una partida sin otros jugadores, vuela libre.
+- **Controles:** encuadre 16:9, 1:1, 4:5 o 9:16 (máscara afuera), campo visual, inclinación (`roll`), hora y clima (0 según la hora, 1 despejado, 2 nublado, 3 tormenta) solo de esta pantalla, desenfoque de fondo con foco en metros (`Renderer.set_photo_blur`), resolución 1080p o 4K, capturar y grabar.
+- **Captura y grabación:** en el cuadro pedido el `WorldView` se dibuja a `width` × `height` píxeles (`begin_capture`/`end_capture`), sin estirar; el puente lee el canvas en el mismo `requestAnimationFrame` (`web_photo_capture`, `web_photo_record` en `web/puente/foto.ts`). `toBlob` cae a `toDataURL` si falla; la grabación usa `MediaRecorder` con la pista de sonido del AudioContext y sale en MP4/WebM; si el navegador no puede, avisa en el panel. Sin `clipboard` ni APIs de contexto seguro.

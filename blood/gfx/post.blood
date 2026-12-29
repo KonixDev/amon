@@ -761,9 +761,14 @@ void main() {
 /// un pasto o el borde de una pared delante de la mira no ablandan todo lo demás.
 const FOCUS_FRAGMENT: str = r#"
 uniform sampler2D sceneDepth, past;
-uniform float quick;
+uniform float quick, photoFocus;
 varying vec2 vPlace;
 void main() {
+	// Modo foto: el foco lo elige la persona, en metros, y no lo que esté en el centro.
+	if ( photoFocus > 0.0 ) {
+		gl_FragColor = vec4( photoFocus, 0.0, 0.0, 1.0 );
+		return;
+	}
 	vec2 shape = vec2( textureSize( sceneDepth, 0 ) );
 	float sum = 0.0;
 	float weights = 0.0;
@@ -1054,6 +1059,8 @@ priv struct Screen {
     film_material: u32 = 0
     focus_material: u32 = 0
     backdrop_material: u32 = 0
+    /// El fondo se prendió a mano para el modo foto aunque la calidad no lo traiga.
+    photo_post: bool = false
     motion_material: u32 = 0
     fxaa_material: u32 = 0
 }
@@ -1095,7 +1102,7 @@ priv fn make_screen_materials(mut r: Renderer) needs { amon.web.Gl } {
     r.screen.final_material = r.material(screen_material("final", FINAL_FRAGMENT, ["image", "bloomMap", "adaptMap"], [], .Opaque))
     let film: Vec<f32> = [FILM.split.to_f32(), FILM.grain.to_f32(), FILM.rate.to_f32(), FILM.shade.to_f32()]
     r.screen.film_material = r.material(screen_material("final, con efecto de cámara", "#define FILM\n$FINAL_FRAGMENT", ["image", "bloomMap", "adaptMap"], [Uniform { name: "film", size: 4, values: film }], .Opaque))
-    r.screen.focus_material = r.material(screen_material("distancia a lo apuntado", FOCUS_FRAGMENT, ["sceneDepth", "past"], [Uniform { name: "quick", size: 1, values: [1.0] }], .Opaque))
+    r.screen.focus_material = r.material(screen_material("distancia a lo apuntado", FOCUS_FRAGMENT, ["sceneDepth", "past"], [Uniform { name: "quick", size: 1, values: [1.0] }, Uniform { name: "photoFocus", size: 1, values: [0.0] }], .Opaque))
     r.screen.backdrop_material = r.material(screen_material("desenfoque de fondo", BACKDROP_FRAGMENT, ["image", "sceneDepth", "focusMap"], [Uniform { name: "reach", size: 1, values: [0.0] }], .Opaque))
     r.screen.motion_material = r.material(screen_material("desenfoque al girar", MOTION_FRAGMENT, ["image", "sceneDepth"], [Uniform { name: "smear", size: 4, values: [0.0, 0.0, 1.0, 0.0] }, Uniform { name: "steady", size: 4, values: [9.0, 9.0, -9.0, -9.0] }], .Opaque))
     r.screen.fxaa_material = r.material(screen_material("bordes", FXAA_FRAGMENT, ["image"], [], .Opaque))
@@ -1112,6 +1119,7 @@ pub fn Renderer.set_post(mut r: Renderer, post: Post) needs { amon.web.Gl } {
     if can == r.screen.post { return }
     if can.hdr != r.screen.post.hdr { for i in 1..r.materials.len() { r.materials[i].programs = [0; 64] } }
     r.screen.post = can
+    r.screen.photo_post = false
     drop_screen(mut r)
     if !can.hdr { return }
     if r.screen.halve_material == 0 { make_screen_materials(mut r) }
@@ -1131,6 +1139,23 @@ pub fn Renderer.set_post(mut r: Renderer, post: Post) needs { amon.web.Gl } {
 
 /// Los ajustes de una calidad entera (`Preset`).
 pub fn Renderer.set_quality(mut r: Renderer, quality: u8) needs { amon.web.Gl } { r.set_settings(settings_of(quality)) }
+
+/// Modo foto: el fondo se desenfoca detrás de `focus` metros, con `strength` de 0 a 1. Cero lo apaga.
+pub fn Renderer.set_photo_blur(mut r: Renderer, strength: f64, focus: f64) needs { amon.web.Gl } {
+    let want = if strength.is_finite() { strength.max(0.0).min(1.0) } else { 0.0 }
+    let on = want > 0.002 && r.screen.post.hdr
+    r.photo_blur = if on { want } else { 0.0 }
+    r.photo_focus = if focus.is_finite() { focus.max(0.1).min(200.0) } else { 10.0 }
+    if on && !r.screen.post.backdrop && !r.screen.photo_post {
+        r.screen.post.backdrop = true
+        r.screen.photo_post = true
+        drop_out(mut r)
+    } else if !on && r.screen.photo_post {
+        r.screen.post.backdrop = false
+        r.screen.photo_post = false
+        drop_out(mut r)
+    }
+}
 
 /// Los pases que quedaron, según lo que puede la placa.
 pub fn Renderer.post(r: Renderer) -> Post { r.screen.post }
@@ -1475,21 +1500,23 @@ priv fn blur_image(mut r: Renderer, from: u32, now: u64) -> u32 needs { amon.web
     r.screen.drawn_at = r.time
     // El primer dibujo de un programa puede trabar: se hace en la carga y no al apuntar por primera vez.
     let first = r.screen.fresh
-    if post.backdrop && (r.aim > 0.02 || first) {
+    let photo = if r.photo_blur.is_finite() { r.photo_blur.max(0.0).min(1.0) } else { 0.0 }
+    if post.backdrop && (r.aim > 0.02 || first || photo > 0.002) {
         let m = r.screen.focus_material
         // Al empezar a apuntar ya se sabe adónde; después, pasar por delante de una rama no lo cambia de golpe.
         let since = r.time - r.screen.focused_at
-        let going = r.screen.focused_at >= 0.0 && since >= 0.0 && since < 0.25
+        let going = r.screen.focused_at >= 0.0 && since >= 0.0 && since < 0.25 && photo <= 0.002
         r.set_texture(m, "past", r.screen.focus[1 - now].texture)
         r.set_uniform(m, "quick", [if going { (1.0 - (-since * 9.0).exp()).to_f32() } else { 1.0 }])
+        r.set_uniform(m, "photoFocus", [if photo > 0.002 { r.photo_focus.to_f32() } else { 0.0 }])
         pass(mut r, r.screen.focus[now], m)
         r.screen.focused_at = r.time
         let b = r.screen.backdrop_material
         r.set_texture(b, "image", image)
         r.set_texture(b, "focusMap", r.screen.focus[now].texture)
-        r.set_uniform(b, "reach", [(BACKDROP_REACH * tall * r.aim.min(1.0)).to_f32()])
+        r.set_uniform(b, "reach", [(BACKDROP_REACH * tall * r.aim.min(1.0).max(photo * 1.6)).to_f32()])
         pass(mut r, r.screen.blurred[0], b)
-        if r.aim > 0.02 { image = r.screen.blurred[0].texture }
+        if r.aim > 0.02 || photo > 0.002 { image = r.screen.blurred[0].texture }
     }
     if post.motion {
         // Después de un salto de cámara no hubo movimiento, sino otro lugar.
