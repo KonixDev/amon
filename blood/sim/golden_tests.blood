@@ -102,6 +102,37 @@ priv fn took_strafe_path<W: CollisionWorld>(s: PlayerState, input: PlayerInput, 
     side != 0.0 || (ahead == 0.0 && (s.vx != 0.0 || s.vz != 0.0))
 }
 
+/// ¿Este paso inicia un salto en Blood (`JUMP_HEIGHT = 1,55 m`, divergencia intencional del TS congelado)?
+priv fn took_jump_path<W: CollisionWorld>(s: PlayerState, input: PlayerInput, dt: f64, mut w: W, mut k: Scratch) -> bool {
+    if !sane(s) || s.flying || s.climbing { return false }
+    let buttons = input.buttons
+    if !(s.grounded || s.off_edge) || !held(buttons, amon.protocol.Button.JUMP) { return false }
+    let .Some(start) = floor_at(mut w, s.x, s.y, s.z) else { return false }
+    let water = water_at(mut w, s.x, s.y, s.z)
+    let wet = water.is_some()
+    let level = water ?? 0.0
+    let swimming = wet && level - start > SWIM_DEPTH && s.y < level - SWIM_DEPTH + 0.3
+    if swimming { return false }
+    let area_reach = PLAYER_RADIUS + 0.25 + most(RUN_SPEED, (s.vx * s.vx + s.vz * s.vz).sqrt()) * dt
+    k.near.clear()
+    w.colliders(s.x - area_reach, s.z - area_reach, s.x + area_reach, s.z + area_reach, mut k.near)
+    collect(mut k, s.x, s.z, area_reach)
+    let crouching = if held(buttons, amon.protocol.Button.CROUCH) {
+        true
+    } else if s.crouching && !blocked(k.solid, s.x, s.z, s.y + STEP_HEIGHT, s.y + PLAYER_HEIGHT) && fits_in_cave(mut w, s, PLAYER_HEIGHT) {
+        false
+    } else {
+        s.crouching
+    }
+    let ahead = axis(held(buttons, amon.protocol.Button.FORWARD), held(buttons, amon.protocol.Button.BACK))
+    if !crouching && ahead > 0.0 && (s.grounded || s.vy > -CLIMB_FALL) {
+        let asked = fround(input.yaw)
+        let (sin, cos) = (if asked.is_finite() { asked } else { 0.0 }).sin_cos()
+        if ledge_ahead(s, mut w, k.solid, -sin, -cos, if s.grounded { STEP_HEIGHT } else { AIR_STEP }).is_some() { return false }
+    }
+    true
+}
+
 test "pasos de jugador iguales a los de TypeScript" {
     provide { std.sys.Host } {
         let all = amon.golden.cases(golden_text(), "")
@@ -110,9 +141,10 @@ test "pasos de jugador iguales a los de TypeScript" {
         let w: u64 = 0
         let s = PlayerState { x: 0.0, y: 0.0, z: 0.0 }
         let t = Tally {}
-        // En qué se aparta Blood a propósito: borde (`off_edge`) e inercia lateral mínima en suelo seco (`STRAFE_ACCEL`/`STRAFE_FRICTION`).
+        // En qué se aparta Blood a propósito: borde (`off_edge`), inercia lateral mínima (`STRAFE_ACCEL`/`STRAFE_FRICTION`) y salto más alto (`JUMP_HEIGHT = 1,55 m`).
         let edges: u64 = 0
         let strafes: u64 = 0
+        let jumps: u64 = 0
         for one in all {
             let c = one.clone()
             if c.name == "player" {
@@ -121,12 +153,19 @@ test "pasos de jugador iguales a los de TypeScript" {
             } else if c.name == "step_player" {
                 let input = PlayerInput { buttons: c.int().to_u16(), yaw: c.f64(), pitch: 0.0 }
                 let strafed = took_strafe_path(s, input, mut worlds[w])
+                let jumped = !strafed && took_jump_path(s, input, TEST_DT, mut worlds[w], mut k)
                 step_player(mut s, input, TEST_DT, mut worlds[w], mut k)
                 let want = golden_state(mut c)
                 assert c.left() == 0
                 if strafed {
                     assert sane(s)
                     strafes += 1
+                    s = want
+                    continue
+                }
+                if jumped {
+                    assert sane(s)
+                    jumps += 1
                     s = want
                     continue
                 }
@@ -141,7 +180,7 @@ test "pasos de jugador iguales a los de TypeScript" {
             }
         }
         assert t.wrong == []
-        assert t.total + strafes == 5400 && strafes > 0 && edges <= 8
+        assert t.total + strafes + jumps == 5400 && strafes > 0 && jumps > 0 && edges <= 8
     }
 }
 
