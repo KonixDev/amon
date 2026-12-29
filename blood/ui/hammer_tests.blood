@@ -82,3 +82,91 @@ test "muerte: quién lo puso, sin dueño conectado, propio y descarga de cerradu
     assert death_message(DeathInfo { item: amon.protocol.ItemId.CODE_LOCK }) == .Some(DeathText.BY_CODE_LOCK)
     assert death_message(DeathInfo {}).is_none()
 }
+
+test "rueda radial: clamp al radio máximo y seguridad ante NaN o infinito" {
+    let inside = radial_clamp(30.0, -40.0)
+    assert (inside.0 - 30.0).abs() < 1e-9 && (inside.1 + 40.0).abs() < 1e-9
+    let clamped = radial_clamp(300.0, 400.0)
+    assert (clamped.0.hypot(clamped.1) - RADIAL_MAX_RADIUS).abs() < 1e-9
+    assert (clamped.0 - 72.0).abs() < 1e-9 && (clamped.1 - 96.0).abs() < 1e-9
+    assert radial_clamp(std.f64.NAN, 10.0) == (0.0, 0.0)
+    assert radial_clamp(10.0, std.f64.INFINITY) == (0.0, 0.0)
+    assert radial_clamp(std.f64.NEG_INFINITY, 0.0) == (0.0, 0.0)
+}
+
+test "rueda radial: zona muerta, 4 rumbos, 11 piezas del plano y bordes de vuelta" {
+    // Zona muerta y entradas inválidas.
+    assert radial_pick(0.0, 0.0, 4).is_none()
+    assert radial_pick(0.0, -(RADIAL_DEADZONE - 0.1), 4).is_none()
+    assert radial_pick(16.0, 16.0, 11).is_none()
+    assert radial_pick(0.0, -50.0, 0).is_none()
+    assert radial_pick(std.f64.NAN, -50.0, 4).is_none()
+    assert radial_pick(std.f64.INFINITY, 0.0, 4).is_none()
+    // En el borde exacto de la zona muerta ya elige.
+    assert radial_pick(0.0, -RADIAL_DEADZONE, 4) == .Some(0)
+    // Con una sola opción (ej. caja colocable), cualquier dirección fuera del centro elige 0.
+    assert radial_pick(0.0, -40.0, 1) == .Some(0)
+    assert radial_pick(0.0, 40.0, 1) == .Some(0)
+    // 4 direcciones cardinales empezando a las 12 en punto y en sentido horario.
+    assert radial_pick(0.0, -60.0, 4) == .Some(0)
+    assert radial_pick(60.0, 0.0, 4) == .Some(1)
+    assert radial_pick(0.0, 60.0, 4) == .Some(2)
+    assert radial_pick(-60.0, 0.0, 4) == .Some(3)
+    // Borde de wrap-around cerca de las 12 en punto (-PI/2).
+    assert radial_pick(-2.0, -60.0, 4) == .Some(0)
+    assert radial_pick(2.0, -60.0, 4) == .Some(0)
+    assert radial_pick(-60.0, -55.0, 4) == .Some(3)
+    assert radial_pick(-55.0, -60.0, 4) == .Some(0)
+    // Las 11 piezas del plano: cada ángulo de sector elige su índice exacto.
+    let n = PLAN_PIECES.len()
+    for i in 0u64..n {
+        let a = -std.f64.PI / 2.0 + i.to_f64() * (std.f64.TAU / n.to_f64())
+        assert radial_pick(a.cos() * 70.0, a.sin() * 70.0, n) == .Some(i.to_u8())
+    }
+    // Justo a la izquierda de las 12 sigue siendo 0, y al cruzar medio sector pasa a 10.
+    let half = std.f64.TAU / (2.0 * n.to_f64())
+    let still_zero = -std.f64.PI / 2.0 - half * 0.8
+    let wrap_last = -std.f64.PI / 2.0 - half * 1.2
+    assert radial_pick(still_zero.cos() * 70.0, still_zero.sin() * 70.0, n) == .Some(0)
+    assert radial_pick(wrap_last.cos() * 70.0, wrap_last.sin() * 70.0, n) == .Some(10)
+}
+
+test "rueda del martillo: orden unificado de opciones para paja, metal, puerta, caja y zona ajena" {
+    let own = amon.protocol.ClaimState.OWN
+    let twig = hammer_radial_options(hammer_options(
+        piece_of(amon.protocol.PieceKind.WALL, amon.protocol.Tier.TWIG, 10, 0),
+        bag_of([(amon.protocol.ItemId.WOOD, 100)]), own,
+    ))
+    assert twig.len() == 5
+    assert twig[0].action == .Upgrade(amon.protocol.Tier.WOOD) && twig[0].reason.is_none()
+    assert twig[1].action == .Upgrade(amon.protocol.Tier.STONE) && twig[1].reason == .Some(.NoResources)
+    assert twig[2].action == .Upgrade(amon.protocol.Tier.METAL) && twig[2].reason == .Some(.NoResources)
+    assert twig[3].action == .Repair && twig[3].reason == .Some(.Full)
+    assert twig[4].action == .Demolish && twig[4].reason.is_none()
+
+    let metal = hammer_radial_options(hammer_options(
+        piece_of(amon.protocol.PieceKind.WALL, amon.protocol.Tier.METAL, 500, 0),
+        bag_of([(amon.protocol.ItemId.METAL, 40)]), own,
+    ))
+    assert metal.len() == 2 && metal[0].action == .Repair && metal[0].reason.is_none() && metal[1].action == .Demolish
+
+    let door = hammer_radial_options(hammer_options(
+        piece_of(amon.protocol.PieceKind.DOOR, amon.protocol.Tier.WOOD, 100, 0),
+        bag_of([(amon.protocol.ItemId.METAL, 100), (amon.protocol.ItemId.WOOD, 30)]), own,
+    ))
+    assert door.len() == 3 && door[0].action == .Upgrade(amon.protocol.Tier.METAL) && door[1].action == .Repair && door[2].action == .Demolish
+
+    let box = hammer_radial_options(hammer_options(
+        piece_of(amon.protocol.PieceKind.SMALL_BOX, amon.protocol.Tier.WOOD, 75, 0),
+        bag_of([(amon.protocol.ItemId.WOOD, 50)]), own,
+    ))
+    assert box.len() == 1 && box[0].action == .Repair
+
+    let foreign = hammer_radial_options(hammer_options(
+        piece_of(amon.protocol.PieceKind.WALL, amon.protocol.Tier.WOOD, 100, 0),
+        bag_of([(amon.protocol.ItemId.STONE, 500), (amon.protocol.ItemId.METAL, 500), (amon.protocol.ItemId.WOOD, 500)]),
+        amon.protocol.ClaimState.FOREIGN,
+    ))
+    assert foreign.len() == 4
+    for opt in foreign { assert opt.reason == .Some(.Foreign) }
+}

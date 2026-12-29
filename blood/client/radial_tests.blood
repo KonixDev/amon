@@ -1,0 +1,197 @@
+/// Pruebas del riel / rueda radial con clic derecho mantenido para plano y martillo.
+namespace amon.client
+
+priv fn playing_app() -> App {
+    let a = App { ui: amon.ui.Ui.new(amon.ui.Boot { name: "Ana", served: "localhost:28900" }) }
+    a.game = playing_game()
+    a.game.ui.locked = true
+    a.game.lock = .None
+    a
+}
+
+priv fn give_stack(mut g: Game, items: Vec<(u8, u16)>) {
+    let slots = amon.game.create_inventory(30)
+    for i in 0..items.len() {
+        let item = items[i].0
+        slots[i] = amon.protocol.InventorySlot { item, count: items[i].1, extra: if amon.game.ranged_of(item).is_some() { 8 } else { 0 } }
+    }
+    tell(mut g, .Inventory { slots, selected: 0 }, 2000.0)
+}
+
+priv fn twig_wall(id: u32, hp: u16) -> amon.protocol.BuildPiece {
+    amon.protocol.BuildPiece { id, piece: amon.protocol.PieceKind.WALL, tier: amon.protocol.Tier.TWIG, pos: amon.protocol.Vec3 { x: 0.0, y: 0.0, z: -2.0 }, yaw: 0.0, hp, owner: 7, state: 0 }
+}
+
+test "rueda radial del plano: clic derecho abre sin soltar Pointer Lock, mover no gira cámara y soltar elige pieza" {
+    let a = playing_app()
+    give_stack(mut a.game, [(amon.protocol.ItemId.BUILDING_PLAN, 1), (amon.protocol.ItemId.WOOD, 200)])
+    let yaw0 = a.game.controls.yaw
+    let pitch0 = a.game.controls.pitch
+    let _ = a.game.controls.key_down("KeyW", false)
+
+    // Mantener clic derecho abre la rueda del plano sin pedir ni soltar Pointer Lock y sin frenar caminar.
+    a.game_pointer_button(2, true, 3000.0)
+    assert a.game.ui.panel == .Plan && a.game.ui.radial.hold && a.game.lock.is_none()
+    assert a.game.controls.buttons(3000.0) == amon.protocol.Button.FORWARD
+
+    // Mover el mouse desplaza el selector radial hacia la pieza índice 3 (Media pared) sin rotar la cámara.
+    let target_idx: u64 = 3
+    let angle = -std.f64.PI / 2.0 + target_idx.to_f64() * (std.f64.TAU / amon.ui.PLAN_PIECES.len().to_f64())
+    a.pointer_move(angle.cos() * 80.0, angle.sin() * 80.0)
+    assert a.game.controls.yaw == yaw0 && a.game.controls.pitch == pitch0
+    assert a.game.ui.radial.selected == .Some(target_idx.to_u8())
+
+    // Clic izquierdo y rueda del mouse se ignoran mientras se mantiene abierto el riel.
+    let before_piece = a.game.ui.piece
+    a.game_pointer_button(0, true, 3010.0)
+    a.wheel(120.0, 3020.0)
+    assert !a.game.controls.using && a.game.ui.piece == before_piece
+
+    // Soltar clic derecho confirma la pieza elegida y cierra sin tocar Pointer Lock.
+    a.game_pointer_button(2, false, 3050.0)
+    assert a.game.ui.panel == .None && !a.game.ui.radial.hold && a.game.lock.is_none()
+    assert a.game.ui.piece == amon.ui.PLAN_PIECES[target_idx]
+}
+
+test "rueda radial del martillo: clic derecho mirando pared de paja mejora a madera al soltar" {
+    let a = playing_app()
+    give_stack(mut a.game, [(amon.protocol.ItemId.HAMMER, 1), (amon.protocol.ItemId.WOOD, 150)])
+    let wall = twig_wall(42, 10)
+    tell(mut a.game, .BuildAdd { pieces: [wall] }, 2010.0)
+    a.game.ui.hammer_target = .Some(wall)
+    let _ = sent_by(mut a.game)
+
+    // Mantener clic derecho abre la rueda del martillo sin soltar Pointer Lock.
+    a.game_pointer_button(2, true, 3000.0)
+    assert a.game.ui.panel == .Hammer && a.game.ui.radial.hold && a.game.lock.is_none()
+    assert a.game.ui.menu_piece is .Some(p) && p.id == 42
+
+    // Arriba (12 en punto) = índice 0 = Mejorar a madera.
+    a.pointer_move(0.0, -70.0)
+    assert a.game.ui.radial.selected == .Some(0)
+    a.game_pointer_button(2, false, 3040.0)
+    assert a.game.ui.panel == .None && !a.game.ui.radial.hold && a.game.lock.is_none()
+    assert sent_by(mut a.game) == [amon.protocol.ClientMessage.Upgrade { piece_id: 42, tier: amon.protocol.Tier.WOOD }]
+}
+
+test "rueda radial del martillo: reparar y demoler al soltar, y centro o bloqueado no mandan nada" {
+    let a = playing_app()
+    give_stack(mut a.game, [(amon.protocol.ItemId.HAMMER, 1), (amon.protocol.ItemId.WOOD, 100)])
+    let wall = twig_wall(55, 5)
+    tell(mut a.game, .BuildAdd { pieces: [wall] }, 2010.0)
+    a.game.ui.hammer_target = .Some(wall)
+    let _ = sent_by(mut a.game)
+
+    // Soltar en el centro (zona muerta) cancela sin mandar nada.
+    a.game_pointer_button(2, true, 3000.0)
+    a.pointer_move(6.0, -6.0)
+    assert a.game.ui.radial.selected.is_none()
+    a.game_pointer_button(2, false, 3020.0)
+    assert a.game.ui.panel == .None && sent_by(mut a.game).is_empty()
+
+    // Soltar sobre opción deshabilitada (índice 1 = Piedra, sin piedra) cierra sin mandar nada.
+    a.game_pointer_button(2, true, 3050.0)
+    let stone_a = -std.f64.PI / 2.0 + 1.0 * (std.f64.TAU / 5.0)
+    a.pointer_move(stone_a.cos() * 75.0, stone_a.sin() * 75.0)
+    assert a.game.ui.radial.selected == .Some(1)
+    a.game_pointer_button(2, false, 3070.0)
+    assert a.game.ui.panel == .None && sent_by(mut a.game).is_empty()
+
+    // Soltar sobre Reparar (índice 3 en pared de paja) envía Repair.
+    a.game_pointer_button(2, true, 3100.0)
+    let repair_a = -std.f64.PI / 2.0 + 3.0 * (std.f64.TAU / 5.0)
+    a.pointer_move(repair_a.cos() * 75.0, repair_a.sin() * 75.0)
+    assert a.game.ui.radial.selected == .Some(3)
+    a.game_pointer_button(2, false, 3120.0)
+    assert sent_by(mut a.game) == [amon.protocol.ClientMessage.Repair { piece_id: 55 }]
+
+    // Soltar sobre Demoler (índice 4 en pared de paja) envía Demolish.
+    a.game_pointer_button(2, true, 3150.0)
+    let demo_a = -std.f64.PI / 2.0 + 4.0 * (std.f64.TAU / 5.0)
+    a.pointer_move(demo_a.cos() * 75.0, demo_a.sin() * 75.0)
+    assert a.game.ui.radial.selected == .Some(4)
+    a.game_pointer_button(2, false, 3170.0)
+    assert sent_by(mut a.game) == [amon.protocol.ClientMessage.Demolish { piece_id: 55 }]
+
+    // En zona ajena no se manda ninguna mejora ni demolición.
+    a.game.ui.claim = amon.ui.ClaimInfo { state: amon.protocol.ClaimState.FOREIGN }
+    a.game_pointer_button(2, true, 3200.0)
+    a.pointer_move(0.0, -75.0)
+    a.game_pointer_button(2, false, 3220.0)
+    assert sent_by(mut a.game).is_empty()
+}
+
+test "rueda radial: sin blanco con martillo no abre ni apunta; blur, unlock, Escape, muerte y cambio de ítem cancelan" {
+    let a = playing_app()
+    give_stack(mut a.game, [(amon.protocol.ItemId.HAMMER, 1), (amon.protocol.ItemId.WOOD, 100), (amon.protocol.ItemId.BUILDING_PLAN, 1)])
+    // Martillo mirando al aire: no abre rueda ni entra en AIM.
+    a.game.ui.hammer_target = .None
+    a.game_pointer_button(2, true, 3000.0)
+    a.game.step(3010.0)
+    assert a.game.ui.panel == .None && !a.game.ui.radial.hold && !a.game.ui.aiming
+    a.game_pointer_button(2, false, 3020.0)
+
+    let wall = twig_wall(60, 10)
+    tell(mut a.game, .BuildAdd { pieces: [wall] }, 3030.0)
+    a.game.ui.hammer_target = .Some(wall)
+    let _ = sent_by(mut a.game)
+
+    // blur cancela sin ejecutar.
+    a.game_pointer_button(2, true, 3100.0)
+    a.pointer_move(0.0, -70.0)
+    a.blur()
+    assert a.game.ui.panel == .None && !a.game.ui.radial.hold && sent_by(mut a.game).is_empty()
+
+    // lock_changed(false) cancela sin ejecutar.
+    a.game_pointer_button(2, true, 3150.0)
+    a.pointer_move(0.0, -70.0)
+    a.lock_changed(false)
+    assert a.game.ui.panel == .None && !a.game.ui.radial.hold && sent_by(mut a.game).is_empty()
+    a.lock_changed(true)
+
+    // Escape cancela sin ejecutar.
+    a.game_pointer_button(2, true, 3200.0)
+    a.pointer_move(0.0, -70.0)
+    a.game.act(.Escape, 3210.0)
+    assert a.game.ui.panel == .None && !a.game.ui.radial.hold && sent_by(mut a.game).is_empty()
+
+    // Cambio de ítem en mano cierra la rueda del plano sin cambiar la pieza elegida.
+    a.game.select(2, 3250.0)
+    let before = a.game.ui.piece
+    a.game_pointer_button(2, true, 3260.0)
+    a.pointer_move(70.0, 0.0)
+    assert a.game.ui.panel == .Plan && a.game.ui.radial.hold
+    a.game.select(0, 3270.0)
+    a.game.step(3280.0)
+    assert a.game.ui.panel == .None && !a.game.ui.radial.hold && a.game.ui.piece == before
+
+    // Muerte cancela la rueda sin ejecutar nada.
+    a.game.ui.hammer_target = .Some(wall)
+    a.game_pointer_button(2, true, 3300.0)
+    a.pointer_move(0.0, -70.0)
+    let _ = sent_by(mut a.game)
+    tell(mut a.game, .Death { killer_id: 9, killer_name: "Beto", item: 5, distance: 10.0 }, 3310.0)
+    assert a.game.ui.panel == .None && !a.game.ui.radial.hold && sent_by(mut a.game).is_empty()
+}
+
+test "clic derecho con arma a distancia sigue apuntando y con antorcha sigue prendiendo/apagando" {
+    let a = playing_app()
+    give_stack(mut a.game, [(amon.protocol.ItemId.PISTOL_9MM, 1), (amon.protocol.ItemId.TORCH, 1)])
+    let _ = sent_by(mut a.game)
+
+    // Arma a distancia apunta normalmente.
+    a.game_pointer_button(2, true, 3000.0)
+    a.game.step(3010.0)
+    assert a.game.ui.panel == .None && !a.game.ui.radial.hold && a.game.ui.aiming
+    a.game_pointer_button(2, false, 3020.0)
+    a.game.step(3030.0)
+    assert !a.game.ui.aiming
+
+    // Antorcha prende/apaga sin abrir rueda ni apuntar.
+    a.game.select(1, 3050.0)
+    let _ = sent_by(mut a.game)
+    a.game_pointer_button(2, true, 3060.0)
+    a.game.step(3070.0)
+    assert a.game.ui.panel == .None && !a.game.ui.radial.hold && !a.game.ui.aiming
+    assert sent_by(mut a.game) == [amon.protocol.ClientMessage.UseItem { slot: 1 }]
+}

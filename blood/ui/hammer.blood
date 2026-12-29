@@ -3,6 +3,10 @@ namespace amon.ui
 
 /// Mantener apretado para demoler, y no hacerlo sin querer.
 pub const DEMOLISH_HOLD_MS: f64 = 900.0
+/// Radio central sin selección (en píxeles): soltar ahí cancela sin ejecutar nada.
+pub const RADIAL_DEADZONE: f64 = 24.0
+/// Radio máximo del cursor virtual de la rueda radial (en píxeles).
+pub const RADIAL_MAX_RADIUS: f64 = 120.0
 /// Debajo de 2 horas de mantenimiento el indicador se pone en rojo.
 pub const UPKEEP_WARN_SEC: u64 = 7200
 /// Del peor al mejor.
@@ -12,10 +16,20 @@ const TIER_ORDER: [u8; 4] = [amon.protocol.Tier.TWIG, amon.protocol.Tier.WOOD, a
 pub enum HammerReason { Foreign, NoResources, Full, MaxTier }
 
 @derive(Copy, Eq)
+pub enum HammerAction { Upgrade(u8), Repair, Demolish }
+
+@derive(Copy, Eq)
 pub struct CostLine { pub item: u8, pub count: u32, pub have: u32, pub missing: u32 }
 
 @derive(Eq)
 pub struct HammerUpgrade { pub tier: u8, pub cost: Vec<CostLine>, pub reason: Option<HammerReason> }
+
+@derive(Eq)
+pub struct RadialHammerOption {
+    pub action: HammerAction
+    pub cost: Vec<CostLine>
+    pub reason: Option<HammerReason>
+}
 
 pub struct HammerPlan {
     pub hp: u32
@@ -27,6 +41,45 @@ pub struct HammerPlan {
     pub repair: Option<HammerReason>
     pub can_demolish: bool
     pub demolish: Option<HammerReason>
+}
+
+/// Limita `(x, y)` al círculo de radio `RADIAL_MAX_RADIUS`; ignora valores no finitos.
+pub fn radial_clamp(x: f64, y: f64) -> (f64, f64) {
+    if !x.is_finite() || !y.is_finite() { return (0.0, 0.0) }
+    let dist = x.hypot(y)
+    if !dist.is_finite() || dist <= RADIAL_MAX_RADIUS { return (x, y) }
+    let scale = RADIAL_MAX_RADIUS / dist
+    (x * scale, y * scale)
+}
+
+/// Índice de sector elegido en la rueda (0 = arriba a las 12 en punto, sentido horario).
+/// `.None` si `count == 0`, si `(x, y)` no es finito o si cae dentro de `RADIAL_DEADZONE`.
+pub fn radial_pick(x: f64, y: f64, count: u64) -> Option<u8> {
+    if count == 0 || count > 255 || !x.is_finite() || !y.is_finite() { return .None }
+    if x.hypot(y) < RADIAL_DEADZONE { return .None }
+    let a = (y.atan2(x) + std.f64.PI / 2.0).rem_euclid(std.f64.TAU)
+    let step = std.f64.TAU / count.to_f64()
+    let idx = ((a + step * 0.5) / step).floor().to_u64() % count
+    .Some(idx.to_u8())
+}
+
+/// Opciones del martillo en el orden exacto de la rueda radial: mejoras, reparar y (si aplica) demoler.
+pub fn hammer_radial_options(plan: HammerPlan) -> Vec<RadialHammerOption> {
+    let out: Vec<RadialHammerOption> = []
+    for up in plan.upgrades {
+        out.push(RadialHammerOption { action: .Upgrade(up.tier), cost: up.cost.clone(), reason: up.reason })
+    }
+    out.push(RadialHammerOption { action: .Repair, cost: plan.repair_cost.clone(), reason: plan.repair })
+    if plan.can_demolish {
+        out.push(RadialHammerOption { action: .Demolish, cost: [], reason: plan.demolish })
+    }
+    out
+}
+
+/// Costos de construcción de una pieza del plano cruzados con el inventario actual.
+pub fn plan_piece_costs(piece: u8, inventory: Vec<amon.protocol.InventorySlot>) -> Vec<CostLine> {
+    let .Some(raw) = amon.game.piece_cost(piece, amon.game.build_tier_of(piece)) else { return [] }
+    with_inventory(raw, inventory)
 }
 
 priv fn with_inventory(costs: Vec<amon.game.Cost>, inventory: Vec<amon.protocol.InventorySlot>) -> Vec<CostLine> {
