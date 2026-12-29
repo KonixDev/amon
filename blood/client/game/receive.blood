@@ -13,6 +13,9 @@ const MAX_TALKING: u64 = 5
 /// Se queda con los últimos `keep`.
 priv fn keep_last<T>(mut list: Vec<T>, keep: u64) { if list.len() > keep { list.drop_front(list.len() - keep) } }
 
+/// Herramientas o armas que disparan el aviso/sonido de mejora al aparecer por primera vez en la sesión.
+priv fn is_upgrade_tool(item: u8) -> bool { amon.game.weapon_of(item).is_some() || amon.game.swing_of(item).is_some() }
+
 priv fn Game.remote_at(mut g: Game, id: u32) -> Option<u64> {
     if g.remotes.find_index({ r => r.id == id }) is .Some(i) { return .Some(i) }
     if g.remotes.len() >= MAX_REMOTES { return .None }
@@ -179,6 +182,23 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
         }
         .Inventory { slots, selected } => {
             if slots.len() != amon.protocol.INVENTORY_SLOTS { return }
+            if !g.inventory_synced {
+                g.inventory_synced = true
+                for s in slots { if s.count > 0 && is_upgrade_tool(s.item) { let _ = g.seen_tools.insert(s.item) } }
+            } else {
+                let upgraded: Option<u8> = .None
+                for s in slots {
+                    if s.count > 0 && is_upgrade_tool(s.item) && !g.seen_tools.contains(s.item) {
+                        let _ = g.seen_tools.insert(s.item)
+                        if amon.game.count_item(g.ui.inventory, s.item) == 0 { upgraded = .Some(s.item) }
+                    }
+                }
+                if upgraded is .Some(item) {
+                    let key = next_key(mut g)
+                    g.ui.tool_upgrade = .Some(amon.ui.ToolUpgrade { key, until: now + TOOL_UPGRADE_MS, item })
+                    g.sounds.play(Sound.UPGRADE, .None, 1.0)
+                }
+            }
             g.ui.inventory = slots.clone()
             // Lo que se acaba de elegir acá todavía puede estar viajando.
             let slot = if now - g.selected_at > 1000.0 { selected } else { g.fire.slot }
@@ -199,15 +219,43 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
             if ranged { g.hear_shot(item, shooter_id, origin, now) } else { g.sounds.play(Sound.SWING, .Some(origin), 1.0) }
         }
         .ImpactFx { kind, pos } => { if !g.is_echo(kind, pos, now) && !g.bullet_told(kind, pos, now) { g.impact(g.struck_by_other(kind, pos), now) } }
-        .HitConfirm { zone, killed, .. } => {
-            let key = next_key(mut g)
+        .HitConfirm { zone, damage, killed } => {
             let head = zone == amon.protocol.HitZone.HEAD
-            g.ui.hit = .Some(amon.ui.HitMark { key, until: now + (if killed { KILL_MARK_MS } else { HIT_MARK_MS }), killed, head })
-            // Tick tipo Call of Duty: seco en cuerpo, más agudo y presente en cabeza, más firme al matar.
-            if now - g.heard[Sound.HIT] >= SAME_HIT_MS || killed {
+            let fresh = now - g.heard[Sound.HIT] >= SAME_HIT_MS
+            if now - g.hit_streak_at > HIT_STREAK_WINDOW_MS { g.hit_streak = 0 }
+            if fresh || g.hit_streak == 0 {
+                if g.hit_streak < 65_535 { g.hit_streak += 1 }
+                g.hit_streak_at = now
+            } else if killed {
+                g.hit_streak_at = now
+            }
+            let key = next_key(mut g)
+            g.ui.hit = .Some(amon.ui.HitMark {
+                key,
+                until: now + (if killed { KILL_MARK_MS } else { HIT_MARK_MS }),
+                killed,
+                head,
+                damage,
+                streak: g.hit_streak,
+            })
+            if fresh || killed {
+                let xp_key = next_key(mut g)
+                let xp_kind: amon.ui.XpKind = if killed { if head { .HeadKill } else { .Kill } } else { .Hit }
+                let points: u16 = match xp_kind {
+                    .Hit => XP_HIT
+                    .Kill => XP_KILL
+                    .HeadKill => XP_HEAD_KILL
+                }
+                g.ui.xp_floats.push(amon.ui.XpFloat { key: xp_key, until: now + XP_FLOAT_MS, points, kind: xp_kind })
+                keep_last(mut g.ui.xp_floats, MAX_XP_FLOATS)
+            }
+            // Tick tipo Call of Duty: seco en cuerpo, más agudo en cabeza, más firme al matar; sube en ráfaga.
+            if fresh || killed {
                 g.heard[Sound.HIT] = now
                 let vol = if killed { 1.45 } else if head { 1.25 } else { 1.0 }
-                let rate = if killed { if head { 1.15 } else { 0.82 } } else if head { 1.38 } else { 1.0 }
+                let base_rate = if killed { if head { 1.15 } else { 0.82 } } else if head { 1.38 } else { 1.0 }
+                let step = std.num.min(if g.hit_streak > 0 { (g.hit_streak - 1).to_u32() } else { 0 }, HIT_STREAK_PITCH_CAP)
+                let rate = base_rate * std.f64.pow(2.0, step.to_f64() / 12.0)
                 g.sounds.play_at(Sound.HIT, .None, vol, rate)
             }
         }
@@ -436,6 +484,11 @@ priv fn Game.die(mut g: Game, move death: amon.ui.DeathInfo, now: f64) {
     g.lock = .Some(false)
     g.ui.death = .Some(move death)
     g.ui.radiation = amon.ui.RadiationInfo {}
+    g.hit_streak = 0
+    g.hit_streak_at = LONG_AGO
+    g.ui.hit = .None
+    g.ui.xp_floats.clear()
+    g.ui.tool_upgrade = .None
     g.ui.busy = .None
     g.ui.build = .None
     g.ui.target = .None

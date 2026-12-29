@@ -115,7 +115,7 @@ Botones: 1 adelante, 2 atrás, 4 izquierda, 8 derecha, 16 saltar, 32 correr, 64 
 | 73 | Inventory | slots {item u8, count u16, extra u16}[30], selected u8 |
 | 74 | ShotFx | shooterId u32, item u8, origin pos, dir pos |
 | 75 | ImpactFx | kind u8 (tierra, madera, piedra, metal, carne, explosión), pos |
-| 76 | HitConfirm | zone u8, damage u8, killed bool |
+| 76 | HitConfirm | zone u8, damage u8, killed bool (en Blood alimenta hitmarker escalonado, daño crítico en cabeza, racha, XP flotante y pitch creciente: `blood/CONTRATOS.md`) |
 | 77 | Hurt | damage u8, fromYaw f32 |
 | 78 | Death | killerId u32, killerName str≤24, item u8, distance f32 |
 | 79 | KillFeed | killer str≤24, victim str≤24, item u8 |
