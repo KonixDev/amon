@@ -379,3 +379,24 @@ El puesto, los encargos y la cantera, con Chrome y capturas (`puesto`, `cantera`
 ```sh
 AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/puesto.ts /tmp/amon-puesto 7:4096 puesto
 ```
+
+## Partida en el navegador
+
+Cualquiera arma una partida desde la página sin instalar servidor: `hosting.wasm` corre en un Worker del navegador del anfitrión, guarda en IndexedDB y los amigos entran con un link `/?sala=…` por WebRTC. La pestaña «Crear partida» aparece solo si `/signal/info` contesta (en el servidor de siempre en el 28900 no se ve). Contrato: `CONTRATOS.md`, «Partida en el navegador».
+
+Para correr la página junto con el servicio de presentación en Bun (local o en la red de la casa):
+
+```sh
+bun blood/scripts/build.ts
+bun blood/signal/serve.ts --client blood/dist/client --port 28920            # opcional: --page https://… --host 0.0.0.0
+```
+
+Para separar página estática y presentación (Cloudflare Pages + Worker con Durable Object en `blood/signal/worker.ts` y `blood/signal/wrangler.toml`), se fija `<meta name="amon-signal" content="https://…/signal" />` en `index.html` y `PAGE` en el Worker.
+
+Pruebas y mediciones de la partida en el navegador:
+
+```sh
+AMON_CLIENT="$PWD/blood/dist/client" bun run e2e sala                       # flujo entero (localhost e IP de red, sin contexto seguro)
+bun blood/hosting/pruebas/medir.ts /tmp/amon-bots 6 20                      # pestaña adelante, atrás y minimizada
+bun blood/hosting/pruebas/costo.ts /tmp/amon-server /tmp/amon-bots          # costo para el anfitrión en calidad media (benchmark.ts)
+```

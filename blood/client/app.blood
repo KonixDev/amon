@@ -8,8 +8,18 @@ const ASK_STATUS: u32 = 1
 const ASK_HOST: u32 = 2
 const ASK_STOP: u32 = 3
 const ASK_TAKES: u32 = 4
+const ASK_PARTY: u32 = 5
+const ASK_PARTY_INFO: u32 = 6
+const ASK_PARTY_LIST: u32 = 7
+const ASK_PARTY_OPEN: u32 = 8
+const ASK_PARTY_CLOSE: u32 = 9
 /// Uno por archivo de `PACK_FILES`, seguidos.
 const ASK_PACKS: u32 = 10
+const ASK_PARTY_DELETE: u32 = 14
+const ASK_PARTY_EXPORT: u32 = 15
+const ASK_PARTY_IMPORT: u32 = 16
+const ASK_PARTY_COPY: u32 = 17
+const ASK_PARTY_DROP: u32 = 18
 const ASK_INFO: u32 = 20
 const TIMER_NET: u32 = 1
 const MIDDLE_BUTTON: u32 = 1
@@ -43,6 +53,12 @@ pub struct App {
     /// Pregunta de `/info` en curso.
     info_seq: u32 = 0
     info_turn: u32 = 0
+    /// Última respuesta de `Host.party` y avisos de `amon_party`.
+    party_seq: u32 = 0
+    party_answer: str = ""
+    party_link: str = ""
+    party_error: str = ""
+    party_save_ok: bool = true
     /// Para cuándo está pedido el reloj de la red.
     armed: Option<f64> = .None
     sound_ids: Vec<u32> = []
@@ -82,9 +98,15 @@ pub fn clamp_name(name: str) -> str {
 pub fn App.new(query: str, served: str, width: u32, height: u32, dpr: f64) -> App needs { amon.web.Host } {
     let flags = amon.web.Host.page_flags()
     let secure = flags & amon.web.PAGE_SECURE != 0
+    let desktop = flags & amon.web.PAGE_DESKTOP != 0
+    let invite: Option<str> = .None
+    if !desktop && query_param(query, "sala") is .Some(raw) {
+        let code = std.text.lower(raw.trim())
+        if amon.ui.is_room(code) { invite = .Some(code) }
+    }
     let boot = amon.ui.Boot {
         name: clamp_name(stored_text(amon.ui.NAME_KEY)), host: stored_text(amon.ui.HOST_KEY), served: served.clone(),
-        desktop: flags & amon.web.PAGE_DESKTOP != 0, secure,
+        desktop, secure, invite,
     }
     let asked = query_param(query, "calidad")
     let (options, saved) = start_options(asked)
@@ -98,7 +120,9 @@ pub fn App.new(query: str, served: str, width: u32, height: u32, dpr: f64) -> Ap
     a.apply_options()
     a.game.calm = flags & amon.web.PAGE_CALM != 0
     a.game.ui.scripted = (query_param(query, "prueba") ?? "") == "1"
-    if amon.world.Bench.wanted(query) { a.bench.push(amon.world.Bench.new(query)) } else if amon.world.Fly.wanted(query) { a.fly.push(amon.world.Fly.new(query)) }
+    if amon.world.Bench.wanted(query) { a.bench.push(amon.world.Bench.new(query)) }
+    else if amon.world.Fly.wanted(query) { a.fly.push(amon.world.Fly.new(query)) }
+    else if !desktop { amon.web.Host.party(ASK_PARTY_INFO, amon.web.PARTY_INFO, "") }
     a
 }
 
@@ -167,9 +191,26 @@ pub fn App.settle(mut a: App, now: f64) needs { amon.web.Gl, amon.web.Host } {
         a.game.photo.stop_recording = false
     }
     if a.game.load { a.load_world(now) }
+    if a.drop_orphan_party() { amon.web.Host.party(ASK_PARTY_DROP, amon.web.PARTY_CLOSE, "") }
     a.flush(now)
     a.show_map()
     if a.ui.draw(a.game.ui, now) { amon.web.Host.dom_apply(a.ui.tree()) }
+}
+
+/// Si la partida local quedó abierta sin juego activo ni cierre en curso, limpia el estado y avisa que hay que cerrarla en el puente.
+pub fn App.drop_orphan_party(mut a: App) -> bool {
+    if a.ui.view.party_active.is_some() && !a.game.active && !a.ui.view.party_closing {
+        a.ui.view.party_active = .None
+        a.game.ui.save_failed = false
+        return true
+    }
+    false
+}
+
+/// Procesa la respuesta de `ASK_PARTY_OPEN`; devuelve `true` si llegó `ok` pero se descartó y hay que cerrar el puente.
+pub fn App.party_open_arrived(mut a: App, ok: bool, data: [u8]) -> bool {
+    a.ui.party_opened(ok, data)
+    ok && amon.ui.parse_party_open_ok(data).is_some() && a.ui.view.party_active.is_none()
 }
 
 priv fn App.load_world(mut a: App, now: f64) needs { amon.web.Gl, amon.web.Host } {
@@ -232,7 +273,7 @@ priv fn App.run(mut a: App, c: amon.ui.UiCommand, now: f64) needs { amon.web.Gl,
     match c {
         .Enter { name, host, password, own } => {
             let _ = amon.web.Host.storage_set(amon.ui.NAME_KEY, name)
-            if !own { let _ = amon.web.Host.storage_set(amon.ui.HOST_KEY, host) }
+            if !own && amon.ui.room_code_of(host).is_none() { let _ = amon.web.Host.storage_set(amon.ui.HOST_KEY, host) }
             a.map_host = if own { amon.ui.OWN_GAME } else { host.clone() }
             a.map_world = .None
             let token = token_for(a.map_host)
@@ -251,11 +292,27 @@ priv fn App.run(mut a: App, c: amon.ui.UiCommand, now: f64) needs { amon.web.Gl,
         }
         .AskStatus => { amon.web.Host.desktop(ASK_STATUS, amon.web.DESKTOP_STATUS, "") }
         .StartHost { json } => { amon.web.Host.desktop(ASK_HOST, amon.web.DESKTOP_HOST, json) }
+        .PartyList => { amon.web.Host.party(ASK_PARTY_LIST, amon.web.PARTY_LIST, "") }
+        .PartyCreate { name, size, pvp } => { amon.web.Host.party(ASK_PARTY_OPEN, amon.web.PARTY_OPEN, amon.ui.party_create_json(name, size, pvp)) }
+        .PartyResume { room } => { amon.web.Host.party(ASK_PARTY_OPEN, amon.web.PARTY_OPEN, amon.ui.party_room_json(room)) }
+        .PartyDelete { room } => { amon.web.Host.party(ASK_PARTY_DELETE, amon.web.PARTY_DELETE, amon.ui.party_room_json(room)) }
+        .PartyExport { room } => { amon.web.Host.party(ASK_PARTY_EXPORT, amon.web.PARTY_EXPORT, amon.ui.party_room_json(room)) }
+        .PartyImport => { amon.web.Host.party(ASK_PARTY_IMPORT, amon.web.PARTY_IMPORT, "") }
+        .PartyCopy { text } => { amon.web.Host.party(ASK_PARTY_COPY, amon.web.PARTY_COPY, text) }
         .SaveNotes => { a.save_notes() }
         .Leave => {
-            a.game.conn.close()
-            a.game.running = false
-            if a.ui.desktop { amon.web.Host.desktop(ASK_STOP, amon.web.DESKTOP_STOP, "") } else { amon.web.Host.reload_page() }
+            if a.ui.view.party_active.is_some() {
+                if !a.ui.view.party_closing {
+                    a.ui.view.party_closing = true
+                    a.game.conn.close()
+                    a.game.running = false
+                    amon.web.Host.party(ASK_PARTY_CLOSE, amon.web.PARTY_CLOSE, "")
+                }
+            } else {
+                a.game.conn.close()
+                a.game.running = false
+                if a.ui.desktop { amon.web.Host.desktop(ASK_STOP, amon.web.DESKTOP_STOP, "") } else { amon.web.Host.reload_page() }
+            }
         }
         .Benchmark => { amon.web.Host.open_page("benchmark=1") }
         .Resume => { a.game.resume() }
@@ -318,7 +375,72 @@ pub fn App.fetched(mut a: App, id: u32, ok: bool, blob: u32, bytes: u32) needs {
     else if id == ASK_STATUS { a.ui.status_arrived(data) }
     else if id == ASK_HOST { a.ui.host_arrived(data) }
     else if id == ASK_STOP { amon.web.Host.reload_page() }
+    else if id == ASK_PARTY {
+        a.party_seq = a.party_seq.wrapping_add(1)
+        a.party_answer = if ok { std.text.from_utf8_lossy(data) } else { "" }
+    }
+    else if id == ASK_PARTY_INFO { a.ui.signal_arrived(ok, data) }
+    else if id == ASK_PARTY_LIST { a.ui.party_list_arrived(ok, data) }
+    else if id == ASK_PARTY_OPEN {
+        if a.party_open_arrived(ok, data) { amon.web.Host.party(ASK_PARTY_DROP, amon.web.PARTY_CLOSE, "") }
+    }
+    else if id == ASK_PARTY_CLOSE {
+        let saved = ok && amon.ui.parse_party_close_saved(data)
+        a.ui.view.party_closing = false
+        a.ui.view.party_active = .None
+        a.game.ui.save_failed = false
+        let err: Option<amon.ui.EntryError> = if saved { .None } else { .Some(.Party { problem: .SaveFailed }) }
+        a.game.end(move err)
+    }
+    else if id == ASK_PARTY_DELETE { a.ui.party_deleted(ok, data) }
+    else if id == ASK_PARTY_EXPORT { a.ui.party_exported(ok, data) }
+    else if id == ASK_PARTY_IMPORT { a.ui.party_imported(ok, data) }
+    else if id == ASK_PARTY_COPY { a.ui.party_copied(ok, data, amon.web.Host.now()) }
     else if id == ASK_INFO + a.info_turn { a.ui.info_arrived(a.info_seq, ok, data) }
+}
+
+/// Aviso desde el puente sobre la partida que corre en esta página (`amon_party`).
+pub fn App.party_event(mut a: App, kind: u32, data: [u8], _now: f64) {
+    let text = short_text(data)
+    match kind {
+        amon.web.PARTY_EVENT_LINK => {
+            a.party_link = text
+            a.ui.party_link_updated(data)
+        }
+        amon.web.PARTY_EVENT_PLAYERS => { a.ui.party_players_updated(data) }
+        amon.web.PARTY_EVENT_CRASHED => {
+            a.party_error = text
+            a.ui.view.party_active = .None
+            a.ui.view.party_closing = false
+            a.game.ui.save_failed = false
+            let problem = amon.ui.parse_party_crashed_event(data)
+            if a.game.active { a.game.end(.Some(.Party { problem })) } else { a.ui.view.party_problem = .Some(problem) }
+        }
+        amon.web.PARTY_EVENT_SAVE_FAILED => {
+            a.party_save_ok = false
+            a.party_error = text
+            a.game.ui.save_failed = true
+            a.ui.party_save_updated(false)
+        }
+        amon.web.PARTY_EVENT_SAVE_OK => {
+            a.party_save_ok = true
+            a.game.ui.save_failed = false
+            a.ui.party_save_updated(true)
+        }
+        _ => {}
+    }
+}
+
+priv fn App.party_state_json(a: App) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("seq", a.party_seq.to_u64())
+    w.field_str("answer", a.party_answer)
+    w.field_str("link", a.party_link)
+    w.field_str("error", a.party_error)
+    w.field_bool("saveOk", a.party_save_ok)
+    w.end_object()
+    w.finish()
 }
 
 pub fn App.image(mut a: App, id: u32, image: u32, width: u32, height: u32) needs { amon.web.Gl, amon.web.Host } {
@@ -439,9 +561,19 @@ pub fn App.lock_changed(mut a: App, on: bool) {
 }
 
 /// `window.__amon`: el JSON, o vacío si no hay nada que contestar.
-pub fn App.query(mut a: App, name: str, args: [u8], now: f64) -> str needs { amon.web.Gl } {
+pub fn App.query(mut a: App, name: str, args: [u8], now: f64) -> str needs { amon.web.Gl, amon.web.Host } {
     if !a.bench.is_empty() { return a.bench_query(name, query_args(args)) }
     if !a.fly.is_empty() { return a.fly_query(name, query_args(args)) }
+    if a.game.ui.scripted {
+        if name == "party" {
+            let qa = query_args(args)
+            let action = qa.number(0).to_u32()
+            let payload = qa.text
+            amon.web.Host.party(ASK_PARTY, action, payload)
+            return ""
+        }
+        if name == "partyState" { return a.party_state_json() }
+    }
     if !a.game.active { return "" }
     match name {
         "stats" => a.game.stats_json()

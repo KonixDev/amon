@@ -34,8 +34,8 @@ if (import.meta.main) {
   mkdirSync(OUT, { recursive: true })
   cpSync(ASSETS, OUT, { recursive: true })
   cpSync(join(BLOOD, 'web/pagina'), OUT, { recursive: true })
-  await bundle([join(BLOOD, 'web/puente/main.ts'), join(BLOOD, 'web/puente/worker.ts')], OUT, !quick)
-  await Promise.all([wasm('amon.client.main', join(OUT, 'client.wasm'), quick), wasm('amon.worker.main', join(OUT, 'worker.wasm'), quick)])
-  const sizes = ['client.wasm', 'worker.wasm', 'main.js', 'worker.js'].map((name) => `${name} ${Math.ceil(Bun.file(join(OUT, name)).size / 1024)} KB`)
+  await bundle([join(BLOOD, 'web/puente/main.ts'), join(BLOOD, 'web/puente/worker.ts'), join(BLOOD, 'web/puente/partida.ts')], OUT, !quick)
+  await Promise.all([wasm('amon.client.main', join(OUT, 'client.wasm'), quick), wasm('amon.worker.main', join(OUT, 'worker.wasm'), quick), wasm('amon.hosting.main', join(OUT, 'hosting.wasm'), quick)])
+  const sizes = ['client.wasm', 'worker.wasm', 'hosting.wasm', 'main.js', 'worker.js', 'partida.js'].map((name) => `${name} ${Math.ceil(Bun.file(join(OUT, name)).size / 1024)} KB`)
   console.log(`blood/dist/client: ${sizes.join(' · ')}`)
 }

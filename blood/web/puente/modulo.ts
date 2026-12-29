@@ -111,7 +111,8 @@ export class Module {
     return pointer
   }
 
-  private call(name: string, ...args: Arg[]): number | bigint | undefined {
+  /** Directo, para quien está solo con el módulo (la partida): devuelve lo que contesta la función. */
+  call(name: string, ...args: Arg[]): number | bigint | undefined {
     const target = this.exports[name]
     if (typeof target !== 'function') {
       if (!this.missing.has(name)) console.error(`[puente] el módulo no exporta ${name}`)

@@ -5,4 +5,10 @@ export const TEXTOS = {
   unavailable: 'No se pudo cargar el juego',
   unavailableHelp: 'Fijate la conexión y volvé a cargar la página.',
   reload: 'Volver a cargar',
+  partyLeased: 'Esta partida ya está abierta en otra pestaña.',
+  partyLeaseLost: 'Otra pestaña tomó esta partida: se cerró acá para no pisar el guardado.',
+  partyNewer: 'La partida es de una versión más nueva del juego. Actualizá la página para abrirla.',
+  partyNotFound: 'Esa partida ya no está guardada en este navegador.',
+  partyInvalidImport: 'El archivo no es una copia válida de una partida de AMON.',
+  partyOpenFailed: 'No se pudo abrir la partida guardada.',
 }

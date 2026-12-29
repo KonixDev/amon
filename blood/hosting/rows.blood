@@ -1,0 +1,417 @@
+/// Filas del guardado en el navegador: `Changes` + expulsados → bytes `[largo u16, clave, largo u32, valor]…`
+/// (largo `0xffffffff` = borrar) y de vuelta a `Saved`. Reusa los `pack_*`/`unpack_*` de `server/store.blood`.
+namespace amon.hosting
+
+pub const FORMAT_VERSION: u32 = 1
+pub const DELETE_MARK: u32 = 0xffffffff
+
+priv const MAX_ROWS_BYTES: u64 = 64 * 1024 * 1024
+priv const MAX_ROW_KEY: u64 = 256
+priv const MAX_ROW_VALUE: u64 = 1024 * 1024
+priv const MAX_ROWS_COUNT: u64 = 200_000
+
+/// Resultado de abrir las filas guardadas.
+pub struct Unpacked {
+    pub saved: amon.server.Saved
+    /// Cambió `WORLDGEN_VERSION`: ya se sacaron recursos y piezas del mundo; `dropped_keys` dice qué borrar en IndexedDB.
+    pub worldgen_changed: bool = false
+    pub dropped_keys: Vec<str> = []
+}
+
+// ───────────────────────────── formato binario ─────────────────────────────
+
+pub fn push_row(mut out: std.bytes.Bytes, key: str, value: str) {
+    if key.len() > 65535 || value.len() >= DELETE_MARK.to_u64() { return }
+    out.push_u16_le(key.len().to_u16())
+    out.push_str(key)
+    out.push_u32_le(value.len().to_u32())
+    out.push_str(value)
+}
+
+pub fn push_delete(mut out: std.bytes.Bytes, key: str) {
+    if key.len() > 65535 { return }
+    out.push_u16_le(key.len().to_u16())
+    out.push_str(key)
+    out.push_u32_le(DELETE_MARK)
+}
+
+priv fn push_quoted(mut out: std.bytes.Bytes, s: str) { std.json.push_str(mut out, s) }
+
+// ───────────────────────────── Changes → filas ─────────────────────────────
+
+pub fn pack_world_row(w: amon.server.SavedWorld, seed: u32, size: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"format\":$FORMAT_VERSION,\"worldgen\":${amon.config.WORLDGEN_VERSION},\"seed\":$seed,\"size\":$size,\"nextId\":${w.next_id},\"worldMs\":")
+    amon.server.push_js_number(mut out, w.world_ms)
+    out.push_str(",\"dayTime\":")
+    amon.server.push_js_number(mut out, w.day_time)
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+priv fn pack_player_row(p: amon.server.SavedPlayer) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":${p.id},\"identity\":")
+    push_quoted(mut out, p.identity)
+    out.push_str(",\"name\":")
+    push_quoted(mut out, p.name)
+    out.push_str(",\"x\":")
+    amon.server.push_js_number(mut out, p.x)
+    out.push_str(",\"y\":")
+    amon.server.push_js_number(mut out, p.y)
+    out.push_str(",\"z\":")
+    amon.server.push_js_number(mut out, p.z)
+    out.push_str(",\"yaw\":")
+    amon.server.push_js_number(mut out, p.yaw)
+    out.push_str(",\"hp\":${p.hp},\"dead\":${p.dead},\"selected\":${p.selected},\"inventory\":")
+    out.push_str(amon.server.pack_inventory(p.inventory))
+    out.push_str(",\"blueprints\":")
+    out.push_str(amon.server.pack_ids(p.blueprints))
+    out.push_str(",\"errand\":")
+    out.push_str(amon.server.pack_errand(p.errand))
+    out.push_str(",\"body\":")
+    out.push_str(amon.server.pack_body(p.body, p.worn))
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+priv fn pack_piece_row(p: amon.server.SavedPiece) -> str {
+    let b = p.piece
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":${b.id},\"piece\":${b.piece},\"tier\":${b.tier},\"x\":")
+    amon.server.push_js_number(mut out, b.pos.x)
+    out.push_str(",\"y\":")
+    amon.server.push_js_number(mut out, b.pos.y)
+    out.push_str(",\"z\":")
+    amon.server.push_js_number(mut out, b.pos.z)
+    out.push_str(",\"yaw\":")
+    amon.server.push_js_number(mut out, b.yaw)
+    out.push_str(",\"hp\":${b.hp},\"owner\":${b.owner},\"state\":${b.state},\"placedAt\":")
+    amon.server.push_js_number(mut out, p.placed_at)
+    out.push_str(",\"items\":")
+    out.push_str(if p.items is .Some(inv) { amon.server.pack_inventory(inv) } else { "[]" })
+    out.push_str(",\"extra\":")
+    out.push_str(amon.server.pack_extra(p.extra))
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+priv fn pack_bag_row(b: amon.server.SavedBag) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":${b.id},\"name\":")
+    push_quoted(mut out, b.name)
+    out.push_str(",\"x\":")
+    amon.server.push_js_number(mut out, b.x)
+    out.push_str(",\"y\":")
+    amon.server.push_js_number(mut out, b.y)
+    out.push_str(",\"z\":")
+    amon.server.push_js_number(mut out, b.z)
+    out.push_str(",\"expiresAt\":")
+    amon.server.push_js_number(mut out, b.expires_at)
+    out.push_str(",\"inventory\":")
+    out.push_str(amon.server.pack_inventory(b.inventory))
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+priv fn pack_resource_row(r: amon.server.SavedResource) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":${r.resource_id},\"kind\":${r.kind},\"x\":")
+    amon.server.push_js_number(mut out, r.x)
+    out.push_str(",\"z\":")
+    amon.server.push_js_number(mut out, r.z)
+    out.push_str(",\"remaining\":${r.remaining},\"respawnAt\":")
+    amon.server.push_js_number(mut out, r.respawn_at)
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+priv fn pack_team_row(t: amon.server.SavedTeam) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":${t.id},\"leader\":${t.leader},\"mates\":")
+    out.push_str(amon.server.pack_mates(t.mates))
+    out.push_str(",\"marks\":")
+    out.push_str(amon.server.pack_marks(t.marks))
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+priv fn pack_ban_row(b: amon.server.Ban) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"identity\":")
+    push_quoted(mut out, b.identity)
+    out.push_str(",\"name\":")
+    push_quoted(mut out, b.name)
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+priv fn pack_trade_row(trade: Vec<f64>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..trade.len() {
+        if i > 0 { out.push_byte(',') }
+        amon.server.push_js_number(mut out, trade[i])
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+pub fn pack_bans(mut out: std.bytes.Bytes, bans: Vec<amon.server.Ban>) {
+    for ban in bans { push_row(mut out, "ban/${ban.identity}", pack_ban_row(ban)) }
+}
+
+/// Agrega todas las filas de `c` y `bans` al búfer `out` (sin el byte de tipo adelante).
+pub fn pack_changes(mut out: std.bytes.Bytes, c: amon.server.Changes, bans: Vec<amon.server.Ban>, seed: u32, size: u32) {
+    push_row(mut out, "world", pack_world_row(c.world, seed, size))
+    push_row(mut out, "trade", pack_trade_row(c.trade))
+    push_row(mut out, "events", c.events)
+    for p in c.players { push_row(mut out, "player/${p.identity}", pack_player_row(p)) }
+    for p in c.pieces { push_row(mut out, "piece/${p.piece.id}", pack_piece_row(p)) }
+    for b in c.bags { push_row(mut out, "bag/${b.id}", pack_bag_row(b)) }
+    for r in c.resources { push_row(mut out, "resource/${r.resource_id}", pack_resource_row(r)) }
+    for t in c.teams { push_row(mut out, "team/${t.id}", pack_team_row(t)) }
+    pack_bans(mut out, bans)
+    for id in c.removed_pieces { push_delete(mut out, "piece/$id") }
+    for id in c.removed_bags { push_delete(mut out, "bag/$id") }
+    for id in c.removed_resources { push_delete(mut out, "resource/$id") }
+    for id in c.removed_teams { push_delete(mut out, "team/$id") }
+}
+
+// ───────────────────────────── filas → Saved ─────────────────────────────
+
+priv fn bad_row(msg: str) -> amon.server.StoreError { amon.server.StoreError { message: amon.server.Texts.store_failed(msg) } }
+
+priv fn finite_num(v: std.json.Value, key: str) -> Option<f64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    let .Some(n) = x.as_f64() else { return .None }
+    if n.is_finite() { .Some(n) } else { .None }
+}
+
+priv fn finite_or(v: std.json.Value, key: str, fallback: f64) -> f64 { finite_num(v, key) ?? fallback }
+
+priv fn clamp_u32(x: f64) -> u32 {
+    if !x.is_finite() || x <= 0.0 { return 0 }
+    if x >= 4294967295.0 { return 4294967295 }
+    x.floor().to_u32()
+}
+
+priv fn clamp_u16(x: f64) -> u16 {
+    if !x.is_finite() || x <= 0.0 { return 0 }
+    if x >= 65535.0 { return 65535 }
+    x.floor().to_u16()
+}
+
+priv fn clamp_u8(x: f64) -> u8 {
+    if !x.is_finite() || x <= 0.0 { return 0 }
+    if x >= 255.0 { return 255 }
+    x.floor().to_u8()
+}
+
+priv fn str_or(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.as_str() ?? ""
+}
+
+priv fn bool_or(v: std.json.Value, key: str) -> bool {
+    let .Some(x) = v.get_view(key) else { return false }
+    if x is .Bool(b) { b } else if x.as_f64() is .Some(n) { n != 0.0 } else { false }
+}
+
+priv fn parse_json_object(text: str) -> std.json.Value fails { amon.server.StoreError } {
+    let parsed = try { std.json.Value.parse(text)? } catch { e => fail bad_row(e.format()) }
+    if !(parsed is .Object { .. }) { fail bad_row(amon.server.Texts.ROW_NOT_OBJECT) }
+    parsed
+}
+
+priv fn unpack_player(text: str, key_identity: str) -> amon.server.SavedPlayer fails { amon.server.StoreError } {
+    let v = parse_json_object(text)?
+    let identity = str_or(v, "identity")
+    if identity == "" { identity = key_identity.clone() }
+    let (body, worn) = if v.get_view("body") is .Some(b) { amon.server.unpack_body_value(b) } else { (amon.game.BodyState {}, [0u8; 4]) }
+    let inventory = if v.get_view("inventory") is .Some(inv) {
+        amon.server.unpack_inventory_value(inv, amon.protocol.INVENTORY_SLOTS, false)
+    } else {
+        Vec.filled(amon.protocol.INVENTORY_SLOTS, amon.protocol.InventorySlot {})
+    }
+    let blueprints = if v.get_view("blueprints") is .Some(bp) { amon.server.unpack_blueprints_value(bp) } else { [] }
+    let errand = if v.get_view("errand") is .Some(e) { amon.server.unpack_errand_value(e) } else { amon.server.Errand {} }
+    amon.server.SavedPlayer {
+        id: clamp_u32(finite_or(v, "id", 0.0)), identity, name: str_or(v, "name"),
+        x: finite_or(v, "x", 0.0), y: finite_or(v, "y", 0.0), z: finite_or(v, "z", 0.0), yaw: finite_or(v, "yaw", 0.0),
+        hp: clamp_u32(finite_or(v, "hp", 100.0)), dead: bool_or(v, "dead"), selected: clamp_u8(finite_or(v, "selected", 0.0)),
+        inventory, blueprints, errand, body, worn,
+    }
+}
+
+priv fn unpack_piece(text: str) -> Option<amon.server.SavedPiece> fails { amon.server.StoreError } {
+    let v = parse_json_object(text)?
+    let kind = clamp_u8(finite_or(v, "piece", 255.0))
+    let tier = clamp_u8(finite_or(v, "tier", 255.0))
+    if !amon.protocol.PieceKind.known(kind) || !amon.protocol.Tier.known(tier) { return .None }
+    let slots = amon.game.container_slots(kind)
+    let items: Option<Vec<amon.protocol.InventorySlot>> = if slots == 0 {
+        .None
+    } else if v.get_view("items") is .Some(inv) {
+        .Some(amon.server.unpack_inventory_value(inv, slots, false))
+    } else {
+        .Some(Vec.filled(slots, amon.protocol.InventorySlot {}))
+    }
+    let extra = if v.get_view("extra") is .Some(e) { amon.server.unpack_extra_value(e) } else { amon.server.PieceExtra {} }
+    .Some(amon.server.SavedPiece {
+        piece: amon.protocol.BuildPiece {
+            id: clamp_u32(finite_or(v, "id", 0.0)), piece: kind, tier,
+            pos: amon.protocol.Vec3 { x: finite_or(v, "x", 0.0), y: finite_or(v, "y", 0.0), z: finite_or(v, "z", 0.0) },
+            yaw: finite_or(v, "yaw", 0.0), hp: clamp_u16(finite_or(v, "hp", 0.0)), owner: clamp_u32(finite_or(v, "owner", 0.0)),
+            state: clamp_u8(finite_or(v, "state", 0.0)),
+        }
+        placed_at: finite_or(v, "placedAt", 0.0), items, extra,
+    })
+}
+
+priv fn unpack_bag(text: str) -> amon.server.SavedBag fails { amon.server.StoreError } {
+    let v = parse_json_object(text)?
+    let inventory = if v.get_view("inventory") is .Some(inv) {
+        amon.server.unpack_inventory_value(inv, amon.protocol.INVENTORY_SLOTS, true)
+    } else {
+        Vec.filled(amon.protocol.INVENTORY_SLOTS, amon.protocol.InventorySlot {})
+    }
+    amon.server.SavedBag {
+        id: clamp_u32(finite_or(v, "id", 0.0)), name: str_or(v, "name"),
+        x: finite_or(v, "x", 0.0), y: finite_or(v, "y", 0.0), z: finite_or(v, "z", 0.0),
+        expires_at: finite_or(v, "expiresAt", 0.0), inventory,
+    }
+}
+
+priv fn unpack_resource(text: str) -> Option<amon.server.SavedResource> fails { amon.server.StoreError } {
+    let v = parse_json_object(text)?
+    let kind = clamp_u8(finite_or(v, "kind", 255.0))
+    if kind.to_u64() >= amon.worldgen.PropKind.COUNT { return .None }
+    .Some(amon.server.SavedResource {
+        resource_id: clamp_u32(finite_or(v, "id", 0.0)), kind,
+        x: finite_or(v, "x", 0.0), z: finite_or(v, "z", 0.0),
+        remaining: clamp_u32(finite_or(v, "remaining", 0.0)), respawn_at: finite_or(v, "respawnAt", 0.0),
+    })
+}
+
+/// Un equipo roto se pierde; la partida, no (como `store.blood`).
+priv fn unpack_team(text: str) -> Option<amon.server.SavedTeam> {
+    let v = std.json.Value.parse(text) ?? { return .None }
+    if !(v is .Object { .. }) { return .None }
+    let .Some(mates_val) = v.get_view("mates") else { return .None }
+    if !(mates_val is .List(_)) { return .None }
+    let mates = amon.server.unpack_mates_value(mates_val)
+    let marks = if v.get_view("marks") is .Some(m) && m is .List(_) { amon.server.unpack_marks_value(m) } else { [] }
+    .Some(amon.server.SavedTeam { id: clamp_u32(finite_or(v, "id", 0.0)), leader: clamp_u32(finite_or(v, "leader", 0.0)), mates, marks })
+}
+
+priv fn unpack_ban(text: str, key_identity: str) -> str fails { amon.server.StoreError } {
+    let v = parse_json_object(text)?
+    let id = str_or(v, "identity")
+    if id != "" { id } else { key_identity.clone() }
+}
+
+priv fn unpack_trade(text: str) -> Vec<f64> fails { amon.server.StoreError } {
+    let v = try { std.json.Value.parse(text)? } catch { e => fail bad_row(e.format()) }
+    let out: Vec<f64> = Vec.filled(amon.game.OFFERS.len(), 0.0)
+    for i in 0..std.num.min(v.len(), out.len()) {
+        if v.at_view(i) is .Some(x) && x.as_f64() is .Some(n) && n.is_finite() { out[i] = n }
+    }
+    out
+}
+
+priv struct RawRow { key: str, value: str }
+
+/// Decodifica y valida todas las filas binarias. Nada acá puede hacer trap con entrada hostil.
+pub fn unpack_rows(data: [u8], seed: u32, size: u32) -> Unpacked fails { amon.server.StoreError } {
+    if data.len() == 0 { return Unpacked { saved: amon.server.Saved {} } }
+    if data.len() > MAX_ROWS_BYTES { fail bad_row(amon.server.Texts.ROW_TOO_LARGE) }
+
+    // Primera pasada: validar marco binario, UTF-8, topes y ubicar `world`.
+    let entries: Vec<RawRow> = []
+    let world_text: Option<str> = .None
+    let at: u64 = 0
+    while at < data.len() {
+        if entries.len() >= MAX_ROWS_COUNT { fail bad_row(amon.server.Texts.ROW_TOO_MANY) }
+        if at + 2 > data.len() { fail bad_row(amon.server.Texts.ROW_TRUNCATED) }
+        let key_len = std.bytes.load_u16_le(data, at).to_u64()
+        at += 2
+        if key_len == 0 || key_len > MAX_ROW_KEY || key_len > data.len() - at { fail bad_row(amon.server.Texts.ROW_BAD_KEY) }
+        let key = try { std.bytes.to_str(data[at..at + key_len])? } catch { _ => fail bad_row(amon.server.Texts.ROW_BAD_KEY_UTF8) }
+        at += key_len
+        if at + 4 > data.len() { fail bad_row(amon.server.Texts.ROW_BAD_LEN) }
+        let val_len = std.bytes.load_u32_le(data, at)
+        at += 4
+        if val_len == DELETE_MARK { continue }
+        let vlen = val_len.to_u64()
+        if vlen > MAX_ROW_VALUE || vlen > data.len() - at { fail bad_row(amon.server.Texts.ROW_BAD_VALUE) }
+        let value = try { std.bytes.to_str(data[at..at + vlen])? } catch { _ => fail bad_row(amon.server.Texts.ROW_BAD_VALUE_UTF8) }
+        at += vlen
+        if key == "world" { world_text = .Some(value.clone()) }
+        entries.push(RawRow { key, value })
+    }
+
+    let saved = amon.server.Saved {}
+    let worldgen_changed = false
+    let dropped_keys: Vec<str> = []
+
+    if world_text is .Some(wt) {
+        let w = parse_json_object(wt)?
+        if w.get_view("format") is .Some(fv) {
+            let .Some(f) = fv.as_f64() else { fail bad_row(amon.server.Texts.ROW_BAD_FORMAT) }
+            if !f.is_finite() || f.floor() != f || f < 1.0 { fail bad_row(amon.server.Texts.ROW_BAD_FORMAT) }
+            if f > FORMAT_VERSION.to_f64() { fail amon.server.StoreError { message: amon.server.Texts.STORE_NEWER } }
+        }
+        let saved_seed = finite_num(w, "seed")
+        let saved_size = finite_num(w, "size")
+        if saved_seed is .Some(s) && (s != seed.to_f64() || saved_size != .Some(size.to_f64())) {
+            fail amon.server.StoreError {
+                message: amon.server.Texts.other_world(amon.server.js_number(s), amon.server.js_number(saved_size ?? 0.0), seed, size),
+            }
+        }
+        if finite_num(w, "worldgen") is .Some(wg) && wg != amon.config.WORLDGEN_VERSION.to_f64() { worldgen_changed = true }
+        let .Some(next_id) = finite_num(w, "nextId") else { fail bad_row(amon.server.Texts.ROW_NO_NEXT_ID) }
+        saved.world = .Some(amon.server.SavedWorld {
+            next_id: std.num.max(1u32, clamp_u32(next_id)), world_ms: finite_or(w, "worldMs", 0.0), day_time: finite_or(w, "dayTime", 0.0),
+        })
+        saved.trade = Vec.filled(amon.game.OFFERS.len(), 0.0)
+    }
+
+    // Segunda pasada: decodificar cada entidad según su prefijo.
+    for row in entries {
+        if row.key == "world" {
+            continue
+        } else if row.key == "trade" {
+            saved.trade = unpack_trade(row.value)?
+        } else if row.key == "events" {
+            saved.events = row.value.clone()
+        } else if row.key.starts_with("player/") {
+            let suffix: view str = row.key[7..]
+            saved.players.push(unpack_player(row.value, suffix.to_owned())?)
+        } else if row.key.starts_with("piece/") {
+            if unpack_piece(row.value)? is .Some(piece) {
+                if worldgen_changed && amon.game.piece_def(piece.piece.piece).group == .World {
+                    dropped_keys.push(row.key.clone())
+                } else {
+                    saved.pieces.push(move piece)
+                }
+            }
+        } else if row.key.starts_with("bag/") {
+            saved.bags.push(unpack_bag(row.value)?)
+        } else if row.key.starts_with("resource/") {
+            if worldgen_changed {
+                dropped_keys.push(row.key.clone())
+            } else if unpack_resource(row.value)? is .Some(r) {
+                saved.resources.push(r)
+            }
+        } else if row.key.starts_with("team/") {
+            if unpack_team(row.value) is .Some(team) { saved.teams.push(move team) }
+        } else if row.key.starts_with("ban/") {
+            let suffix: view str = row.key[4..]
+            let id = unpack_ban(row.value, suffix.to_owned())?
+            if id != "" { saved.bans.push(id) }
+        }
+    }
+
+    Unpacked { saved: move saved, worldgen_changed, dropped_keys }
+}

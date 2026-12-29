@@ -62,6 +62,10 @@ Todo lo demás del primer pedido sigue vigente, también el orden de etapas y lo
 ## 6. Servidores
 - **Puerto 28900** para todo: juego (WebSocket), datos (`GET /info`: nombre, jugadores, tope, mapa, versión, si pide clave) y el cliente web.
 - **Tres formas de tener servidor:** botón «Crear partida» en el juego (levanta el servidor incluido y entra), `amon-server.exe` para dejarlo prendido, o `bun start` desde el código.
+- **Partida desde el navegador (C-1413):** quien abre la página arma la partida ahí mismo (2 o 4 km, PvP sí/no), sin instalar nada, y pasa un link `/?sala=…`. El juego del servidor corre en un Worker (`hosting.wasm`) y los amigos se conectan directo a su navegador por WebRTC. Vive mientras esa pestaña esté abierta (la pantalla lo avisa, con `beforeunload`) y queda guardada en IndexedDB de ese navegador (con bajar/abrir copia y borrado confirmado). Hasta 8 jugadores: el que sube los datos es el internet de su casa. Para una partida siempre prendida, mundos de 8 km o más gente sigue estando el servidor.
+  - Hace falta un servicio chico que presente a los jugadores (`blood/signal/`); no ve la partida. Corre en Bun (`serve.ts`) o en un Worker de Cloudflare con un Durable Object por sala (`worker.ts`), junto con la página estática en Cloudflare Pages. Si `/signal/info` no contesta, «Crear partida» no aparece.
+  - Los jugadores ven la IP de los otros, como en cualquier conexión directa. Sin un repetidor (TURN, que se paga por tráfico) algunas redes de trabajo o de celular no conectan: se avisa y no se insiste.
+  - El anfitrión manda sobre su partida y podría hacer trampa: es para jugar entre amigos.
 - `server.json`: nombre, puerto, tope de jugadores, semilla, tamaño, clave, PvP sí/no, multiplicador de recursos, duración del día, cantidad de bots, lista de administradores.
 - Consola y chat de administrador: `kick`, `ban`, `save`, `say`, `time`, `give`.
 - **Lista de servidores:** pestañas *Red local* (búsqueda automática por UDP), *Favoritos*, *Recientes* y *Conectar por IP*; con ping, jugadores, mapa, candado, búsqueda y orden. *Internet* necesita un directorio alojado por nosotros: la pestaña no se muestra hasta la etapa 5.
@@ -119,7 +123,7 @@ HUD mínimo (vida, sed, hambre, brújula, barra rápida, munición, recolección
 - **Calidades** baja, media, alta y ultra, con ajuste automático. Meta: 60 cuadros por segundo a 1080p en calidad media en una GTX 1060 o similar.
 
 ## 9. Guardado
-SQLite con WAL: jugadores, piezas, contenedores, recursos cambiados y mundo. Se escribe cada 30 s lo sucio, en una transacción, y al cerrar. Perder la luz pierde como mucho 30 s. Copia automática rotativa cada hora, 5 copias. Migraciones de esquema versionadas.
+SQLite con WAL: jugadores, piezas, contenedores, recursos cambiados y mundo. Se escribe cada 30 s lo sucio, en una transacción, y al cerrar. Perder la luz pierde como mucho 30 s. Copia automática rotativa cada hora, 5 copias. Migraciones de esquema versionadas. La partida armada en el navegador guarda lo mismo en IndexedDB, y se puede bajar una copia.
 
 ## 10. Etapas
 Cada una termina jugable, probada con dos clientes y en `main` antes de seguir.

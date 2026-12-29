@@ -4,6 +4,7 @@ import { Photo } from './foto.ts'
 import { createGl } from './gl.ts'
 import type { GlImage } from './gl.ts'
 import { Blobs, commonHost, download, pageHost } from './host.ts'
+import type { PartyDebug } from './host.ts'
 import { Module, importsFor } from './modulo.ts'
 import type { Import } from './modulo.ts'
 import { exposeForTests } from './pruebas.ts'
@@ -104,8 +105,22 @@ async function start(): Promise<void> {
     console.error(error)
     hasGl = false
   }
+  let partyDebug: PartyDebug | undefined
+  const scripted = query.get('prueba') === '1'
   const photo = new Photo(canvas, audio, (code) => { try { module?.query('photo_note', [code]) } catch {} })
-  const host = pageHost(current, blobs, { canvas, dom, audio, images, pace, worker, hasGl, photo, failed: crashed })
+  const host = pageHost(current, blobs, {
+    canvas,
+    dom,
+    audio,
+    images,
+    pace,
+    worker,
+    compileHosting: () => compile('hosting.wasm'),
+    hasGl,
+    photo,
+    failed: crashed,
+    ...(scripted ? { onPartyDebug: (debug) => { partyDebug = debug } } : {}),
+  })
   const absent = new Set<string>()
   const imports = importsFor(compiled, { ...commonHost(current, blobs), ...host, ...gl }, (name) => {
     if (!absent.has(name) && (hasGl || !name.startsWith('gl_'))) console.error(`[puente] falta ${name}`)
@@ -120,7 +135,7 @@ async function start(): Promise<void> {
   const encoder = new TextEncoder()
   app.start('amon_init', encoder.encode(location.search), encoder.encode(served), innerWidth, innerHeight, devicePixelRatio)
   listen(app, canvas, dom, audio)
-  exposeForTests(app, query.get('prueba') === '1')
+  exposeForTests(app, scripted, partyDebug)
   pace.start((now) => {
     app.send('amon_frame', now)
     photo.afterFrame()

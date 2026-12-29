@@ -24,10 +24,11 @@
 | `guards` | `amon.guards` | guardias de los sitios: mapa de pasos, sentidos, memoria, escuadra, coberturas y puntería; sin red ni dibujo | – |
 | `fauna` | `amon.fauna` | animales: sentidos, conducta, manadas, población y lo que deja un cuerpo; sin red ni dibujo | – |
 | `worker` | `amon.worker` | `worker.wasm`: una instancia por Worker, sobre `amon.world` | – |
+| `hosting` | `amon.hosting` | `hosting.wasm`: el juego de `server` en un Worker del navegador de quien arma la partida | – |
 | `bots` | `amon.bots` | jugadores simulados | `tools/bots/` |
 | `golden` | `amon.golden` | lector de casos y casos generados con el TypeScript | – |
 
-Un paquete no usa a otro que no esté en su `package.blood`. `caps: []` en todo salvo `server` y `bots`.
+Un paquete no usa a otro que no esté en su `package.blood`. `caps: []` en todo salvo `server`, `bots` y `hosting` (depende de `server`, y Blood pide declarar lo que declara él; no usa ninguna).
 
 ## Reglas
 - Blood 0.0.23, fijada. Antes de escribir: `share/skill/SKILL.md` y sus `references/` dentro del toolchain instalado (por defecto, `~/.blood/toolchains/0.0.23/share/skill/`). Las firmas de `std` están en `std.sig` y las de los paquetes, en `pkg.sig`, al lado.
@@ -71,6 +72,58 @@ amon_query(h, name: [u8], args: [u8], mut out: [u8]) -> u32     `window.__amon`:
 
 worker.wasm:  amon_worker_init() -> u64 · amon_worker_message(h, data: [u8], blob: u32)
 ```
+
+## Partida en el navegador
+Cualquiera arma una partida desde la página, sin instalar nada: el mismo `Game` corre en un Worker suyo y los amigos entran con un link, directo de navegador a navegador (WebRTC). El servidor de siempre no cambia. Medido en `hosting/pruebas/medir.ts`.
+
+### Direcciones e identidad
+- **Sala:** 16 letras o cifras `a-z2-7`: base32 sin relleno de los primeros 10 bytes de SHA-256 del **secreto** (32 bytes al azar, de `crypto.getRandomValues` en `guardado.ts:randomHex`). El secreto queda en el navegador del anfitrión: con él, y solo con él, se vuelve a abrir la misma sala otro día. Lo calcula TypeScript en `guardado.ts:roomOfSecret` y `signal/rooms.ts:roomOfSecret` (con SHA-256 puro sin `crypto.subtle`, así anda también en `http://192.168.x.x`), con los mismos casos fijos que `ui/address.blood`.
+- **Creación en el navegador:** la pestaña «Crear partida» ofrece mundos de 2 × 2 km y 4 × 4 km (más PvP sí/no); 8 × 8 km queda para el servidor dedicado o de escritorio.
+- **Link:** `<página>/?sala=<sala>`. `<página>` es la que diga la presentación; si no dice, la de esta pestaña.
+- **Para el cliente es un servidor más:** `host` = `sala:<sala>`, `socket_url` = `amon-room:<sala>`, clave guardada en `amon.token.sala:<sala>`. Los mensajes son los mismos bytes. El puente decide: si la sala es la de esta página, va al Worker; si no, por WebRTC.
+- **Administrador:** la identidad del anfitrión (`identity_of` de su clave para esa sala) es la única en `Config.admins`.
+
+### `hosting.wasm`
+```
+amon_hosting_init(rules: [u8], owner: [u8], rows: [u8], salt: [u8], now: f64) -> u64    rules = JSON {name,seed,size,players,pvp}; owner = clave del anfitrión (32 bytes); rows = filas guardadas, vacío = mundo nuevo
+amon_hosting_event(h, kind: u32, conn: u32, data: [u8], now: f64)      0 se conectó · 1 mensaje · 2 se cortó
+amon_hosting_backlog(h, conn: u32, bytes: u32)      lo que esa conexión tiene sin salir; vale para el próximo paso
+amon_hosting_step(h, now: f64) · amon_hosting_left(h, now: f64) -> f64      da los pasos que toquen; ms hasta el próximo
+amon_hosting_save(h) · amon_hosting_stop(h)      guardar ya · avisar, cortar a todos y dejar lo último para guardar
+```
+Contesta por `Host.reply`; el primer byte dice qué es: 1 envíos `[conexión u32, largo u32, bytes]…` (largo `0xffffffff` = cortar) · 2 filas para guardar · 3 conexión que saludó (u32) · 4 no se puede abrir lo guardado (texto para mostrar).
+- **Sin reloj propio:** `std.perf.now_ns` no anda en WASM. Los topes por paso van por cantidad: `Terrain.per_turn` y `Core.prepare_turns` (1 acá; sin tope en el servidor). La duración de los pasos la mide el puente.
+- `salt` (32 bytes al azar) se mezcla en la clave de las tablas con claves ajenas, que acá no puede salir del reloj.
+
+### Guardado
+Base `amon` de IndexedDB: `parties` (una fila por sala: secreto, nombre, semilla, tamaño, PvP, `worldgen`, `format`, creada, jugada, `lease`) y `rows` (`[sala, clave]` → texto). Claves: `world`, `player/<identidad>`, `piece/<id>`, `bag/<id>`, `resource/<id>`, `team/<id>`, `ban/<identidad>`, `trade`, `events`; el valor es JSON hecho con los mismos `pack_*` de `server/store.blood`. En bytes: `[largo u16, clave, largo u32, valor]…`, largo `0xffffffff` = borrar.
+- El juego entrega solo lo que cambió, cada 30 s, al ocultarse la pestaña y al cerrar. El puente lo escribe en una transacción; lo que no se pudo escribir queda pendiente, se junta con lo próximo y se avisa en pantalla.
+- **Una pestaña por partida:** `lease` es un número al azar con hora, renovado cada 5 s. Otra pestaña no abre con uno de menos de 15 s, y cada guardado comprueba que siga siendo el suyo.
+- Otra versión del mundo: igual que `check_params` del servidor. `format` más nuevo que el conocido: no se abre ni se toca.
+- **El navegador guarda por dirección:** si la página cambia de dirección (el túnel sin cuenta), lo guardado queda en la anterior. Por eso se puede bajar una copia y abrirla en otra página. El archivo es ajeno: se valida entero antes de escribir nada.
+
+### Red
+- Un `RTCDataChannel` ordenado y confiable por amigo. Cada envío lleva un byte adelante: 1 = sigue, 0 = último pedazo; pedazos de 16.000 bytes. Del amigo, hasta `MAX_MESSAGE_BYTES`; del anfitrión, hasta 4 MB. Algo mal formado corta.
+- Lo que hacía `net.blood` lo hace el puente: hasta 8 jugadores, 8 sin saludar a la vez, y se corta a quien junta más de 4 MB sin leer. Los ritmos y los 10 s para saludar ya los cuida `Game`.
+- **Pestaña atrás:** Chrome le baja la prioridad al proceso y los pasos pasan de 0,6 a 131 ms. No lo hace con una salida de sonido andando: mientras la partida está abierta suena una constante de -100 dB, que no se oye. Se prende en el clic de «Crear».
+
+### Presentación (`blood/signal/`)
+Solo pasa las señas de WebRTC: no ve la partida. `rooms.ts` es el núcleo sin nada del entorno; `serve.ts` lo corre en Bun junto con la página (`bun blood/signal/serve.ts --client blood/dist/client --port 28920`) y `worker.ts` + `wrangler.toml`, en Cloudflare con un Durable Object por sala. La página usa `<meta name="amon-signal">`; vacío = `/signal` de donde vino.
+```
+GET /signal/info → {"signal":1,"page":string|null,"ice":[urls stun/turn]}      sin esto (el servidor de siempre da 404) no se ofrece «Crear partida»
+WebSocket /signal/<sala>, mensajes JSON:
+  anfitrión → {t:"host",secret} · {t:"to",id,data} · {t:"drop",id}
+  anfitrión ← {t:"ready"} · {t:"from",id,data} · {t:"gone",id} · {t:"taken"}   se abrió en otro lado con el mismo secreto
+  amigo → {t:"join"} · {t:"data",data}      amigo ← {t:"data",data} · {t:"error",code:"no-room"|"full"|"busy"}
+```
+`secret` en hexadecimal; se acepta si da esa sala. Ofrece el amigo y contesta el anfitrión. El amigo cierra al abrirse el canal; el anfitrión queda y, si se corta, reintenta sin frenar la partida. Topes: 16 KB y 64 mensajes por amigo, 60 s para conectarse, 16 amigos esperando por sala, 5 entradas por segundo por sala.
+
+### Puente
+- `Host.party(id, action, args)`, contesta por `amon_fetched` con JSON: `PARTY_LIST` 0 · `PARTY_OPEN` 1 · `PARTY_CLOSE` 2 (guarda y avisa antes de cortar a los amigos) · `PARTY_DELETE` 3 · `PARTY_EXPORT` 4 · `PARTY_IMPORT` 5 (abre el selector de archivos) · `PARTY_INFO` 6 (consulta `/signal/info` y dice si la página es local o de red local) · `PARTY_COPY` 7 (copia el link sincrónicamente con `execCommand` sin usar `navigator.clipboard`).
+- `amon_party(h, kind: u32, data: [u8])` a `client.wasm`: 1 link (`{state:"open"|"lost"|"taken",page,link,local}`) · 2 la partida se cayó (`{code:"lease_lost"|"failed",detail}`) · 3 no se pudo guardar · 4 volvió a guardar · 5 jugadores conectados (`{count,max}`).
+- `amon_socket_failed(h, id: u32, reason: u32)`, antes de `amon_socket_close`: 1 no hay nadie en esa sala · 2 las dos redes no se pudieron conectar · 3 no contesta la presentación · 4 llena.
+- Mientras haya una partida abierta en la pestaña se registra `beforeunload` y se avisa en «listo» y en la pausa (con el link, botón de copiar, conteo y si el link sirve solo en esta PC o en la red local).
+- Con una sala el saludo se espera 25 s, no 8: armar la conexión puede tardar. Con `/?sala=<código>` la entrada pide solo el nombre. Si el anfitrión se corta sin cerrar, el amigo ve que se espera a que vuelva y entra solo cuando reabre.
 
 ## Mundo v4
 `WORLDGEN_VERSION` 4 (2 = biomas; 3 = relieve a escala de persona, objetos nuevos y parajes; 4 = acantilados); el TypeScript se quedó en la 1. Lo que se aparta de `docs/CONTRATOS.md` §4:

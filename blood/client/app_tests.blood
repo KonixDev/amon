@@ -19,3 +19,43 @@ test "nombre guardado: el que no entra en el saludo se recorta sin partir un car
     assert hello_fits(clamp_name(cut)) && hello_fits(clamp_name("ñ".repeat(200)))
     assert clamp_name("Ana 😀") == "Ana 😀" && clamp_name("") == ""
 }
+
+test "partida local: limpia party_active si falla WebGL/entrada y detecta PARTY_OPEN descartado" {
+    let a = App { ui: amon.ui.Ui.new(amon.ui.Boot { name: "Ana", served: "127.0.0.1:28920" }) }
+    let ok_json = std.bytes.of_str("{\"ok\":true,\"room\":\"abcdefghijklmnop\",\"name\":\"Partida de Ana\",\"players\":8}")
+
+    // Si llega ok pero party_busy ya era false (descartado), pide cerrar el puente y no fija party_active.
+    assert a.party_open_arrived(true, ok_json)
+    assert a.ui.view.party_active.is_none()
+    assert a.ui.take_commands().is_empty()
+
+    // Si llega ok con party_busy activo, abre party_active y no pide cierre prematuro.
+    a.ui.view.party_busy = true
+    assert !a.party_open_arrived(true, ok_json)
+    assert a.ui.view.party_active.is_some()
+    let cmds = a.ui.take_commands()
+    assert cmds.len() == 1
+
+    // Con el juego activo no se limpia.
+    a.game.enter("amon-room:abcdefghijklmnop", Credentials { name: "Ana", password: "", token: Vec.filled(32, 1) }, 7, 100.0)
+    assert !a.drop_orphan_party()
+    assert a.ui.view.party_active.is_some()
+
+    // Si falla WebGL y Game.end vuelve a Entry, drop_orphan_party limpia party_active y pide PARTY_CLOSE sin pisar el error.
+    a.game.ui.save_failed = true
+    a.game.end(.Some(.Webgl))
+    assert !a.game.active
+    assert a.drop_orphan_party()
+    assert a.ui.view.party_active.is_none()
+    assert !a.game.ui.save_failed
+    assert a.game.ui.error == .Some(.Webgl)
+    // Idempotente: una segunda llamada no repite el cierre.
+    assert !a.drop_orphan_party()
+
+    // Con cierre normal en curso (`party_closing`), no dispara cierre duplicado.
+    a.ui.view.party_busy = true
+    assert !a.party_open_arrived(true, ok_json)
+    a.ui.view.party_closing = true
+    assert !a.drop_orphan_party()
+    assert a.ui.view.party_active.is_some()
+}
