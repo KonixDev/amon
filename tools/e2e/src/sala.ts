@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import type { Page } from 'playwright'
 import { ActionCode, Button, ItemId, PieceKind } from '@amon/shared/protocol'
 import { startServer } from '../../../blood/signal/serve.ts'
-import { ROOT, check, countOf, eventually, lanAddress, look, named, openChrome, press, scenario, select, shot, stateOf, use, waitForGame } from './lib.ts'
+import { ROOT, check, closeAll, countOf, eventually, lanAddress, look, named, openChrome, press, scenario, select, shot, stateOf, use, waitForGame } from './lib.ts'
 import type { Amon } from './lib.ts'
 
 type PartyAmon = {
@@ -29,6 +29,8 @@ if (!existsSync(join(CLIENT_DIR, 'hosting.wasm'))) {
 }
 
 const server = startServer({ client: CLIENT_DIR, port: 0, host: '0.0.0.0' })
+// Segundo servicio con página pública configurada: ahí sí se puede publicar en la lista global.
+const publicServer = startServer({ client: CLIENT_DIR, port: 0, host: '0.0.0.0', page: 'https://amon-7bk.pages.dev' })
 
 async function waitPlayable(page: Page, timeout = 60_000): Promise<void> {
   await page.waitForFunction(
@@ -96,6 +98,14 @@ await scenario('sala', [], async () => {
     const sizes = await host.evaluate(() => [...document.querySelectorAll('select[name=size] option')].map((o) => (o as HTMLOptionElement).value))
     check('en el navegador solo ofrece 2 y 4 km (8 no)', sizes.join(',') === '2048,4096', sizes)
     check('ofrece PvP y «Abrir una copia»', await host.locator('select[name=pvp]').isVisible() && await host.locator('.party-import').isVisible())
+    // En localhost o red local no se ofrece publicar: control deshabilitado, No por defecto y texto claro.
+    const localPublicDisabled = await host.locator('select[name=public]').isDisabled()
+    const localPublicValue = await host.locator('select[name=public]').inputValue()
+    const localCreateText = await host.locator('form.party-form').innerText()
+    check('en localhost «Pública» está deshabilitada, por defecto No y con texto claro',
+      localPublicDisabled && localPublicValue === '0' && localCreateText.includes('No se puede publicar'),
+      { localPublicDisabled, localPublicValue, localCreateText },
+    )
     await host.fill('input[name=name]', 'Ana')
     await shot(host, 'sala-2-crear-1440')
     await host.setViewportSize({ width: 390, height: 844 })
@@ -117,6 +127,10 @@ await scenario('sala', [], async () => {
       readyText.includes('1 de 8 jugando') &&
       readyText.includes('La partida vive en esta pestaña: si la cerrás, se corta para todos') &&
       readyText.includes('solo en esta PC'),
+      readyText,
+    )
+    check('en localhost el panel de compartir no ofrece publicar',
+      readyText.includes('No se puede publicar') && await host.locator('.party-share .public-toggle').count() === 0,
       readyText,
     )
     await host.locator('.party-share .copy-btn').click()
@@ -371,7 +385,126 @@ await scenario('sala', [], async () => {
       await lanHost2.waitForSelector('.entry input[name=name]', { timeout: 15_000 })
       check('cierre limpio en IP de red vuelve a la entrada', true)
     }
+
+    // 9. Lista pública entre dos Chromium: el anfitrión publica desde la UI, el amigo la ve en «Públicas» y entra;
+    //    al despublicar desaparece y al volver a publicar reaparece. Solo se ofrece cuando la página es global.
+    await closeAll()
+    const pubBase = `http://127.0.0.1:${publicServer.port}`
+    const pubHost = await openChrome('PubHost', 'sala-pub-host', 5, { width: 1440, height: 900 })
+    const pubFriend = await openChrome('PubFriend', 'sala-pub-friend', 6, { width: 1440, height: 900 })
+    await pubHost.goto(`${pubBase}/?calidad=baja`)
+    await openCreateTab(pubHost)
+    const publicEnabled = await pubHost.locator('select[name=public]').isEnabled()
+    check('con página global «Pública» se ofrece y arranca en No',
+      publicEnabled && await pubHost.locator('select[name=public]').inputValue() === '0' && !(await pubHost.locator('form.party-form').innerText()).includes('No se puede publicar'),
+      { publicEnabled },
+    )
+    await pubHost.fill('input[name=name]', 'Paula')
+    await pubHost.selectOption('select[name=public]', '1')
+    await pubHost.click('button[type=submit]')
+    await waitPlayable(pubHost)
+    await pubHost.waitForSelector('.party-share input[name=party-link]', { timeout: 15_000 })
+    await eventually(
+      'al crear pública, el panel de compartir la muestra en la lista',
+      () => pubHost.locator('.party-share').innerText(),
+      (t) => t.toLowerCase().includes('en la lista pública') && t.toLowerCase().includes('quitar de la lista'),
+      10_000,
+      (t) => t,
+    )
+    const listedOnServer = await eventually(
+      'GET /signal/public lista la partida publicada desde la UI',
+      async () => (await (await fetch(`${pubBase}/signal/public`)).json()) as { rooms?: { id?: string; name?: string; owner?: string; size?: number; pvp?: boolean; players?: number; max?: number }[] },
+      (body) => Array.isArray(body.rooms) && body.rooms.length === 1 && body.rooms[0]?.name === 'Partida de Paula' && body.rooms[0]?.owner === 'Paula' && body.rooms[0]?.size === 2048 && body.rooms[0]?.pvp === true && body.rooms[0]?.players === 1 && body.rooms[0]?.max === 8,
+      6000,
+      (b) => b,
+    )
+    const pubRoom = listedOnServer.rooms![0]!.id!
+    await shot(pubHost, 'sala-6-publica-anfitrion-1440')
+
+    // La otra ventana la ve en «Públicas» y entra; sin nombre, pide nombre (camino /?sala=…).
+    await pubFriend.goto(`${pubBase}/?calidad=baja`)
+    await pubFriend.waitForSelector('.tabs button', { timeout: 15_000 })
+    await pubFriend.locator('.tabs button', { hasText: 'Públicas' }).click()
+    await pubFriend.waitForSelector('section.party-public', { timeout: 10_000 })
+    await eventually(
+      '«Públicas» muestra nombre, dueño, km, PvP y jugadores/max',
+      () => pubFriend.locator('section.party-public').innerText(),
+      (t) => {
+        const low = t.toLowerCase()
+        return low.includes('partida de paula') && low.includes('de paula') && low.includes('2 × 2 km') && low.includes('pvp') && low.includes('1/8 jugadores') && low.includes('entrar')
+      },
+      10_000,
+      (t) => t,
+    )
+    await shot(pubFriend, 'sala-7-publicas-1440')
+    await pubFriend.setViewportSize({ width: 390, height: 844 })
+    await Bun.sleep(150)
+    const overflowPublic390 = await pubFriend.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1)
+    check('«Públicas» entra a 390 px sin desborde horizontal', !overflowPublic390)
+    await shot(pubFriend, 'sala-7-publicas-390')
+    await pubFriend.setViewportSize({ width: 1440, height: 900 })
+    await Bun.sleep(150)
+
+    // Al despublicar desaparece de la lista; al volver a publicar reaparece.
+    await pubHost.locator('.party-share .public-toggle').click()
+    await eventually(
+      'al despublicar, el panel del anfitrión dice que no está en la lista',
+      () => pubHost.locator('.party-share').innerText(),
+      (t) => {
+        const low = t.toLowerCase()
+        return low.includes('no está en la lista pública') && low.includes('hacer pública')
+      },
+      5000,
+      (t) => t,
+    )
+    await pubFriend.locator('section.party-public .public-refresh').click()
+    await eventually(
+      'al despublicar, desaparece de «Públicas» y muestra el estado vacío',
+      () => pubFriend.locator('section.party-public').innerText(),
+      (t) => !t.includes('Partida de Paula') && t.includes('No hay partidas públicas abiertas ahora'),
+      8000,
+      (t) => t,
+    )
+    await pubHost.locator('.party-share .public-toggle').click()
+    await eventually(
+      'al volver a publicar, el panel del anfitrión lo refleja',
+      () => pubHost.locator('.party-share').innerText(),
+      (t) => t.toLowerCase().includes('en la lista pública'),
+      5000,
+      (t) => t,
+    )
+    await pubFriend.locator('section.party-public .public-refresh').click()
+    await eventually(
+      'al volver a publicar, reaparece en «Públicas»',
+      () => pubFriend.locator('section.party-public').innerText(),
+      (t) => {
+        const low = t.toLowerCase()
+        return low.includes('partida de paula') && low.includes('entrar')
+      },
+      8000,
+      (t) => t,
+    )
+    await pubFriend.locator('.public-item button', { hasText: 'Entrar' }).click()
+    await pubFriend.waitForSelector('form.invite-form input[name=name]', { timeout: 8000 })
+    check('entrar a una pública sin nombre pide solo el nombre', await pubFriend.locator('input[name=server]').count() === 0)
+    await pubFriend.fill('input[name=name]', 'Beto')
+    await pubFriend.click('button[type=submit]')
+    await waitPlayable(pubFriend)
+    await eventually(
+      'el amigo entra a la sala pública y el anfitrión lo ve jugando',
+      () => pubHost.locator('.party-count').innerText(),
+      (t) => t.includes('2 de 8 jugando'),
+      10_000,
+      (t) => t,
+    )
+    await eventually(
+      'la sala pública sigue listada con el código correcto mientras hay dos jugando',
+      async () => (await (await fetch(`${pubBase}/signal/public`)).json()) as { rooms: { id: string; players: number }[] },
+      (body) => body.rooms.some((r) => r.id === pubRoom && r.players === 2),
+      5000,
+      (b) => b,
+    )
   } finally {
-    await server.stop(true)
+    await Promise.all([server.stop(true), publicServer.stop(true)])
   }
 })

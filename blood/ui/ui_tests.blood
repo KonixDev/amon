@@ -502,19 +502,22 @@ test "partida en el navegador: pestañas solo si /signal/info contesta, crear so
     assert !u.view.has_signal
     u.signal_arrived(true, "{\"ok\":true,\"page\":\"http://192.168.0.10:28920\",\"local\":\"lan\"}")
     let entry = page_of(mut u, s, 0.0)
-    assert u.view.has_signal && entry.contains(PartyText.TAB_ENTER) && entry.contains(HostText.TITLE)
+    assert u.view.has_signal && entry.contains(PartyText.TAB_ENTER) && entry.contains(HostText.TITLE) && entry.contains(PartyText.TAB_PUBLIC)
     tap(mut u, s, Act.TAB, 1)
     assert u.take_commands() == [UiCommand.SetError { error: .None }, UiCommand.PartyList]
     let form = page_of(mut u, s, 0.0)
     assert form.contains("2 × 2 km") && form.contains("4 × 4 km") && !form.contains("8 × 8 km") && form.contains(PartyText.PVP) && form.contains(PartyText.IMPORT)
+    // En la red local no se puede publicar: el control queda deshabilitado con su aviso.
+    assert form.contains("name=\"public\"") && form.contains(PartyText.PUBLIC_LOCAL) && form.contains("disabled=\"\"")
     // 8192 no se acepta en navegador; 4096 sí.
     write(mut u, s, Act.PARTY_SIZE, "8192", 0.0)
     assert u.view.party_size == 2048
     write(mut u, s, Act.PARTY_SIZE, "4096", 0.0)
     write(mut u, s, Act.PARTY_PVP, "0", 0.0)
-    assert u.view.party_size == 4096 && !u.view.party_pvp
+    write(mut u, s, Act.PARTY_PUBLIC, "1", 0.0)
+    assert u.view.party_size == 4096 && !u.view.party_pvp && !u.view.party_public
     tap(mut u, s, Act.PARTY_CREATE, 0)
-    assert u.take_commands() == [UiCommand.PartyCreate { name: "Partida de Ana", size: 4096, pvp: false }]
+    assert u.take_commands() == [UiCommand.PartyCreate { name: "Partida de Ana", owner: "Ana", size: 4096, pvp: false, public: false }]
     // Lista guardada, confirmación en página para borrar y reanudación.
     u.party_opened(false, "{\"ok\":false,\"error\":\"leased\"}")
     assert page_of(mut u, s, 0.0).contains(PartyText.error(.Leased))
@@ -538,6 +541,98 @@ test "invitación /?sala=…: pide solo el nombre y entra a esa sala" {
     assert page.contains("name=\"name\"") && !page.contains("name=\"server\"") && !page.contains("tabs") && !page.contains("server-status")
     tap(mut u, s, Act.JOIN, 0)
     assert u.take_commands() == [UiCommand.Enter { name: "Beto", host: "sala:abcdefghijklmnop", password: "", own: false }]
+}
+
+test "públicas: pestaña, refresco solo visible, estados, refrescar y entrar con o sin nombre" {
+    let u = Ui.new(Boot { name: "Ana", served: "amon-7bk.pages.dev:443" })
+    let s = UiState.new()
+    u.signal_arrived(true, "{\"ok\":true,\"page\":\"https://amon-7bk.pages.dev\",\"local\":\"\"}")
+    tap(mut u, s, Act.TAB, 2)
+    assert u.take_commands() == [UiCommand.SetError { error: .None }, UiCommand.PartyPublicList]
+    assert u.view.public_tab && u.view.public_loading
+    let loading = page_of(mut u, s, 0.0)
+    assert loading.contains(PartyText.TAB_PUBLIC) && loading.contains(PartyText.PUBLIC_LIST_TITLE) && loading.contains(PartyText.PUBLIC_LOADING) && loading.contains(PartyText.PUBLIC_REFRESH)
+    // Mientras está visible, a los 10 s vuelve a pedir; antes no.
+    u.view.look = .Missing
+    u.update(s, 500.0)
+    assert u.take_commands().is_empty()
+    u.update(s, 10001.0)
+    assert u.take_commands() == [UiCommand.PartyPublicList]
+    // Lista con una partida: nombre, dueño, km, PvP, jugadores/max y Entrar.
+    u.party_public_arrived(true, "{\"ok\":true,\"rooms\":[{\"id\":\"abcdefghijklmnop\",\"name\":\"Partida de Ana\",\"owner\":\"Ana\",\"size\":4096,\"pvp\":false,\"players\":3,\"max\":8}]}")
+    let list = page_of(mut u, s, 10001.0)
+    assert list.contains("Partida de Ana") && list.contains("de Ana") && list.contains("4 × 4 km") && list.contains(PartyText.PVP_OFF)
+    assert list.contains("3/8 jugadores") && list.contains(PartyText.PUBLIC_JOIN)
+    // Entrar con nombre usa el camino sala: y pide nombre si falta.
+    tap(mut u, s, Act.PUBLIC_JOIN, 0)
+    assert u.take_commands() == [UiCommand.Enter { name: "Ana", host: "sala:abcdefghijklmnop", password: "", own: false }]
+    // Vacía, sin servicio y error de datos.
+    u.party_public_arrived(true, "{\"ok\":true,\"rooms\":[]}")
+    assert page_of(mut u, s, 10001.0).contains(PartyText.PUBLIC_EMPTY)
+    u.party_public_arrived(true, "{\"ok\":false,\"error\":\"service\"}")
+    assert page_of(mut u, s, 10001.0).contains(PartyText.PUBLIC_SERVICE)
+    u.party_public_arrived(false, "")
+    assert page_of(mut u, s, 10001.0).contains(PartyText.PUBLIC_BAD)
+    // Botón de refrescar pide de nuevo.
+    tap(mut u, s, Act.PUBLIC_REFRESH, 0)
+    assert u.take_commands() == [UiCommand.PartyPublicList]
+    // Si falta el nombre, pasa a la invitación de esa sala.
+    u.party_public_arrived(true, "{\"ok\":true,\"rooms\":[{\"id\":\"abcdefghijklmnop\",\"name\":\"Partida de Ana\",\"owner\":\"Ana\",\"size\":2048,\"pvp\":true,\"players\":1,\"max\":8}]}")
+    write(mut u, s, Act.NAME, "  ", 0.0)
+    tap(mut u, s, Act.PUBLIC_JOIN, 0)
+    assert u.take_commands() == [UiCommand.SetError { error: .None }]
+    assert u.view.invite == .Some("abcdefghijklmnop")
+    assert page_of(mut u, s, 0.0).contains(PartyText.INVITE_TITLE)
+    // Fuera de la pestaña ya no se pide sola.
+    let away = Ui.new(Boot { name: "Ana", served: "amon-7bk.pages.dev:443" })
+    away.signal_arrived(true, "{\"ok\":true,\"page\":\"https://amon-7bk.pages.dev\",\"local\":\"\"}")
+    tap(mut away, s, Act.TAB, 0)
+    let _ = away.take_commands()
+    away.view.look = .Missing
+    away.update(s, 40000.0)
+    assert away.take_commands().is_empty()
+}
+
+test "pública al crear y en el panel de compartir: estado, cambio y error de lista llena" {
+    let u = Ui.new(Boot { name: "Ana", served: "amon-7bk.pages.dev:443" })
+    let s = UiState.new()
+    u.signal_arrived(true, "{\"ok\":true,\"page\":\"https://amon-7bk.pages.dev\",\"local\":\"\"}")
+    tap(mut u, s, Act.TAB, 1)
+    let _ = u.take_commands()
+    let form = page_of(mut u, s, 0.0)
+    assert form.contains("name=\"public\"") && !form.contains(PartyText.PUBLIC_LOCAL)
+    // Por defecto No; con Sí, el pedido lo lleva.
+    write(mut u, s, Act.PARTY_PUBLIC, "1", 0.0)
+    assert u.view.party_public
+    tap(mut u, s, Act.PARTY_CREATE, 0)
+    assert u.take_commands() == [UiCommand.PartyCreate { name: "Partida de Ana", owner: "Ana", size: 2048, pvp: true, public: true }]
+    u.party_opened(true, "{\"ok\":true,\"room\":\"abcdefghijklmnop\",\"name\":\"Partida de Ana\",\"players\":8,\"link\":\"https://amon-7bk.pages.dev/?sala=abcdefghijklmnop\",\"local\":\"\",\"public\":true}")
+    let _ = u.take_commands()
+    s.screen = .Game
+    s.locked = false
+    let share = page_of(mut u, s, 0.0)
+    assert share.contains(PartyText.PUBLIC_IN_LIST) && share.contains(PartyText.PUBLIC_DOWN)
+    // Quitar de la lista: se refleja al toque y avisa al puente.
+    tap(mut u, s, Act.PARTY_SHARE_PUBLIC, 0)
+    assert u.take_commands() == [UiCommand.PartySetPublic { on: false }]
+    let off = page_of(mut u, s, 0.0)
+    assert off.contains(PartyText.PUBLIC_NOT_LISTED) && off.contains(PartyText.PUBLIC_UP)
+    // La lista llena revierte con aviso claro.
+    tap(mut u, s, Act.PARTY_SHARE_PUBLIC, 0)
+    assert u.take_commands() == [UiCommand.PartySetPublic { on: true }]
+    u.party_public_updated("{\"on\":true,\"ok\":false,\"code\":\"full\"}")
+    let full = page_of(mut u, s, 0.0)
+    assert full.contains(PartyText.PUBLIC_FULL) && full.contains(PartyText.PUBLIC_NOT_LISTED)
+    u.party_public_updated("{\"on\":true,\"ok\":true}")
+    assert page_of(mut u, s, 0.0).contains(PartyText.PUBLIC_IN_LIST)
+    u.party_public_updated("{\"on\":false,\"ok\":true}")
+    assert page_of(mut u, s, 0.0).contains(PartyText.PUBLIC_NOT_LISTED)
+    // En localhost o red local el panel lo muestra deshabilitado y no manda nada.
+    u.party_link_updated("{\"state\":\"open\",\"link\":\"http://192.168.0.10:28920/?sala=abcdefghijklmnop\",\"local\":\"lan\"}")
+    let local = page_of(mut u, s, 0.0)
+    assert local.contains(PartyText.PUBLIC_LOCAL) && !local.contains(PartyText.PUBLIC_UP)
+    tap(mut u, s, Act.PARTY_SHARE_PUBLIC, 0)
+    assert u.take_commands().is_empty()
 }
 
 test "anfitrión en listo y pausa: link con copiar, jugadores, aviso, red local y reconexión del amigo" {

@@ -41,6 +41,11 @@ export const MAX_FROM_HOST = 4 << 20
 export const MAX_PLAYERS = 8
 export const MAX_WAITING = 8
 export const MAX_QUEUE = 4 << 20
+export const MAX_PUBLIC_ROOMS = 150
+export const MAX_PUBLIC_TEXT = 24
+export const PUBLIC_HEARTBEAT_MS = 12_000
+export const PUBLIC_REFRESH_MS = 10_000
+export const PUBLIC_TIMEOUT_MS = 6_000
 
 export const DEFAULT_ICE: readonly string[] = [
   'stun:stun.cloudflare.com:3478',
@@ -125,6 +130,7 @@ export type HostSignalMessage =
   | { t: 'taken' }
   | { t: 'gone'; id: number }
   | { t: 'from'; id: number; data: Signal }
+  | { t: 'listed'; ok: boolean; on: boolean; code?: 'full' | 'invalid' }
 
 export type GuestSignalMessage =
   | { t: 'data'; data: Signal }
@@ -134,6 +140,56 @@ export interface ParsedSignalInfo {
   signal: 1
   page: string | null
   ice: string[]
+}
+
+export interface PublicRoom {
+  id: string
+  name: string
+  owner: string
+  size: 2048 | 4096
+  pvp: boolean
+  players: number
+  max: number
+}
+
+export function cleanPublicText(raw: unknown, max: number = MAX_PUBLIC_TEXT): string | null {
+  if (typeof raw !== 'string') return null
+  const clean = raw.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim()
+  if (clean.length === 0) return null
+  const points = Array.from(clean)
+  return points.length > max ? points.slice(0, max).join('') : clean
+}
+
+function isCleanPublicText(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0) return false
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(value) || value.trim() !== value) return false
+  return Array.from(value).length <= MAX_PUBLIC_TEXT
+}
+
+/** `GET /signal/public` de afuera: se valida entero o se descarta. */
+export function parsePublicList(raw: unknown): PublicRoom[] | null {
+  if (!isRecord(raw) || raw['signal'] !== 1) return null
+  const list = raw['rooms']
+  if (!Array.isArray(list) || list.length > MAX_PUBLIC_ROOMS) return null
+  const rooms: PublicRoom[] = []
+  for (const item of list) {
+    if (!isRecord(item)) return null
+    const id = item['id']
+    if (typeof id !== 'string' || !isValidRoomCode(id)) return null
+    const name = item['name']
+    const owner = item['owner']
+    if (!isCleanPublicText(name) || !isCleanPublicText(owner)) return null
+    const size = item['size']
+    if (size !== 2048 && size !== 4096) return null
+    const pvp = item['pvp']
+    if (typeof pvp !== 'boolean') return null
+    const max = item['max']
+    const players = item['players']
+    if (typeof max !== 'number' || !Number.isInteger(max) || max < 1 || max > MAX_PLAYERS) return null
+    if (typeof players !== 'number' || !Number.isInteger(players) || players < 1 || players > max) return null
+    rooms.push({ id, name, owner, size, pvp, players, max })
+  }
+  return rooms
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -217,6 +273,14 @@ export function parseHostSignalMessage(raw: unknown): HostSignalMessage | null {
     const signal = parseSignal(obj['data'])
     return isPositiveInt(id) && signal ? { t: 'from', id, data: signal } : null
   }
+  if (kind === 'listed') {
+    const ok = obj['ok']
+    const on = obj['on']
+    if (typeof ok !== 'boolean' || typeof on !== 'boolean') return null
+    const code = obj['code']
+    if (code !== undefined && code !== 'full' && code !== 'invalid') return null
+    return code !== undefined ? { t: 'listed', ok, on, code } : { t: 'listed', ok, on }
+  }
   return null
 }
 
@@ -287,7 +351,7 @@ export function localKindOf(url: string): LocalScope {
 }
 
 /** Resuelve las URLs de `/signal/info` y `/signal/<sala>` a partir de `<meta name="amon-signal">`. */
-export function signalUrls(metaContent: string | null | undefined, pageHref: string): { info: string; wsRoom: (room: string) => string } {
+export function signalUrls(metaContent: string | null | undefined, pageHref: string): { info: string; public: string; wsRoom: (room: string) => string } {
   const raw = (metaContent ?? '').trim()
   const base = raw === '' ? new URL('/signal', pageHref) : new URL(raw, pageHref)
   const cleanPath = base.pathname.replace(/\/+$/, '')
@@ -295,9 +359,14 @@ export function signalUrls(metaContent: string | null | undefined, pageHref: str
   infoUrl.pathname = `${cleanPath}/info`
   infoUrl.search = ''
   infoUrl.hash = ''
+  const publicUrl = new URL(base.href)
+  publicUrl.pathname = `${cleanPath}/public`
+  publicUrl.search = ''
+  publicUrl.hash = ''
   const wsProto = base.protocol === 'https:' || base.protocol === 'wss:' ? 'wss:' : 'ws:'
   return {
     info: infoUrl.href,
+    public: publicUrl.href,
     wsRoom: (room: string) => `${wsProto}//${base.host}${cleanPath}/${room}`,
   }
 }
@@ -438,6 +507,10 @@ export interface PartyOptions {
   secret?: string
   owner?: Uint8Array<ArrayBuffer>
   worldgen?: number
+  /** Nombre visible del anfitrión en la lista pública. */
+  ownerName?: string
+  /** Arranca publicada en la lista (solo si la página no es local). */
+  public?: boolean
   onReady?: (info?: PartyReadyInfo) => void
   onPlayers?: (count: number, max: number) => void
   onSaveStatus?: (ok: boolean, detail?: string) => void
@@ -489,11 +562,24 @@ export class Party {
   private reconnectAttempt = 0
   private signalTaken = false
   private stopped = false
+  private signalReady = false
+  private publicSecret: string | null = null
+  private publicName: string
+  private publicSize: number
+  private publicPvp: boolean
+  private readonly ownerName: string
+  private publicOn: boolean
+  private publicTimer: ReturnType<typeof setInterval> | null = null
   sentBytes = 0
 
   constructor(options: PartyOptions) {
     this.room = options.room ?? null
     this.maxPlayers = Math.min(Math.max(1, Math.floor(options.rules.players)), MAX_PLAYERS)
+    this.ownerName = options.ownerName ?? options.rules.name ?? 'Partida'
+    this.publicName = options.rules.name ?? 'Partida'
+    this.publicSize = options.rules.size
+    this.publicPvp = options.rules.pvp ?? true
+    this.publicOn = options.public === true
     this.onReady = options.onReady
     this.onPlayers = options.onPlayers
     this.onSaveStatus = options.onSaveStatus
@@ -529,6 +615,68 @@ export class Party {
     if (greeted === this.lastReportedPlayers) return
     this.lastReportedPlayers = greeted
     this.onPlayers?.(greeted, this.maxPlayers)
+    this.sendPublicListing()
+  }
+
+  private sendSignalFrame(payload: object): void {
+    const socket = this.signalSocket
+    if (!socket || socket.readyState !== WebSocket.OPEN) return
+    try {
+      socket.send(JSON.stringify(payload))
+    } catch {
+      // Se reintenta al reconectar.
+    }
+  }
+
+  private sendPublicListing(): void {
+    if (this.stopped || !this.publicOn || !this.signalReady || this.publicSecret === null) return
+    this.sendSignalFrame({
+      t: 'public',
+      secret: this.publicSecret,
+      name: this.publicName,
+      owner: this.ownerName || this.publicName,
+      size: this.publicSize === 4096 ? 4096 : 2048,
+      pvp: this.publicPvp,
+      players: Math.max(1, this.greetedCount()),
+      max: this.maxPlayers,
+    })
+  }
+
+  private sendUnpublic(): void {
+    if (this.publicSecret === null || !this.signalReady) return
+    this.sendSignalFrame({ t: 'unpublic', secret: this.publicSecret })
+  }
+
+  private startPublicTimer(): void {
+    if (this.publicTimer !== null) return
+    this.publicTimer = setInterval(() => { this.sendPublicListing() }, PUBLIC_HEARTBEAT_MS)
+  }
+
+  private stopPublicTimer(): void {
+    if (this.publicTimer === null) return
+    clearInterval(this.publicTimer)
+    this.publicTimer = null
+  }
+
+  /** Publica o saca la sala de la lista global. Si la presentación está caída, queda pendiente hasta reconectar. */
+  setPublic(on: boolean): void {
+    if (this.stopped || this.signalTaken) return
+    this.publicOn = on
+    if (on) {
+      if (this.signalReady) {
+        this.sendPublicListing()
+        this.startPublicTimer()
+      }
+    } else {
+      this.stopPublicTimer()
+      this.sendUnpublic()
+    }
+  }
+
+  private greetedCount(): number {
+    let greeted = 0
+    for (const plug of this.plugs.values()) if (plug.greeted) greeted++
+    return greeted
   }
 
   private post(message: ToParty, transfer: Transferable[] = []): void {
@@ -538,6 +686,11 @@ export class Party {
 
   private heard(message: FromParty): void {
     if (message.type === 'ready') {
+      if (message.party) {
+        this.publicName = message.party.name
+        this.publicSize = message.party.size
+        this.publicPvp = message.party.pvp
+      }
       this.onReady?.(message.party)
     } else if (message.type === 'failed') {
       this.close()
@@ -752,10 +905,16 @@ export class Party {
   publish(
     url: string,
     secret: string,
-    options: { ice?: readonly string[]; onState?: (state: SignalLinkState) => void } = {},
+    options: {
+      ice?: readonly string[]
+      onState?: (state: SignalLinkState) => void
+      onPublic?: (on: boolean, ok: boolean, code?: 'full' | 'invalid') => void
+    } = {},
   ): void {
     if (this.stopped) return
     this.stopSignal()
+    this.publicSecret = secret
+    this.signalReady = false
     this.signalTaken = false
     this.reconnectAttempt = 0
     let lastState: SignalLinkState | null = null
@@ -795,13 +954,30 @@ export class Party {
         if (!message) return
         if (message.t === 'ready') {
           this.reconnectAttempt = 0
+          this.signalReady = true
           notify('open')
+          if (this.publicOn) {
+            this.sendPublicListing()
+            this.startPublicTimer()
+          }
+          return
+        }
+        if (message.t === 'listed') {
+          if (!message.ok && message.on) {
+            this.publicOn = false
+            this.stopPublicTimer()
+          }
+          options.onPublic?.(message.on, message.ok, message.code)
           return
         }
         if (message.t === 'taken') {
           this.signalTaken = true
+          this.publicOn = false
+          this.stopPublicTimer()
+          this.signalReady = false
           this.stopSignal()
           notify('taken')
+          options.onPublic?.(false, true)
           return
         }
         if (message.t === 'gone') {
@@ -881,6 +1057,8 @@ export class Party {
       const disconnected = (): void => {
         if (!current()) return
         this.signalSocket = null
+        this.signalReady = false
+        this.stopPublicTimer()
         this.dropPendingPeers()
         if (this.signalTaken || this.stopped) return
         notify('lost')
@@ -908,6 +1086,8 @@ export class Party {
   }
 
   private stopSignal(): void {
+    this.signalReady = false
+    this.stopPublicTimer()
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null

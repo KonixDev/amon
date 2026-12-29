@@ -22,11 +22,14 @@ import {
   DEFAULT_ICE,
   MAX_PLAYERS,
   Party,
+  PUBLIC_TIMEOUT_MS,
   SOCKET_FAIL,
+  cleanPublicText,
   isValidRoomCode,
   joinRoom,
   localKindOf,
   parseJsonObject,
+  parsePublicList,
   parseSignalInfo,
   partyPageBase,
   signalUrls,
@@ -116,12 +119,15 @@ const PARTY_EXPORT = 4
 const PARTY_IMPORT = 5
 const PARTY_INFO = 6
 const PARTY_COPY = 7
+const PARTY_PUBLIC_LIST = 8
+const PARTY_PUBLIC = 9
 
 const PARTY_EVENT_LINK = 1
 const PARTY_EVENT_CRASHED = 2
 const PARTY_EVENT_SAVE_FAILED = 3
 const PARTY_EVENT_SAVE_OK = 4
 const PARTY_EVENT_PLAYERS = 5
+const PARTY_EVENT_PUBLIC = 6
 
 const ROOM_SOCKET_PREFIX = 'amon-room:'
 const TOKEN_PREFIX = 'amon.token.sala:'
@@ -221,7 +227,7 @@ function randomSeed(): number {
   return buf[0]!
 }
 
-function readSignalMeta(): { info: string; wsRoom: (room: string) => string } {
+function readSignalMeta(): { info: string; public: string; wsRoom: (room: string) => string } {
   const meta = document.querySelector<HTMLMetaElement>('meta[name="amon-signal"]')
   return signalUrls(meta?.content, location.href)
 }
@@ -317,6 +323,7 @@ export function pageHost(
   let lastImage = 0
   let hostingPromise: Promise<WebAssembly.Module> | null = null
   let activeParty: Party | null = null
+  let activePublicAllowed = false
   let activeAwake: AwakeHandle | null = null
   let detachPartyListeners: (() => void) | null = null
   let cachedSignal: { at: number; info: ParsedSignalInfo } | null = null
@@ -409,6 +416,7 @@ export function pageHost(
     const reqPlayers = parsed['players']
     const reqPvp = parsed['pvp']
     const reqOwner = parsed['owner']
+    const reqPublic = parsed['public'] === true
 
     let room: string
     let secret: string | undefined
@@ -438,9 +446,11 @@ export function pageHost(
       : MAX_PLAYERS
     const pvp = typeof reqPvp === 'boolean' ? reqPvp : true
     const owner = ownerTokenForRoom(room, typeof reqOwner === 'string' ? reqOwner : undefined)
+    const ownerName = cleanPublicText(parsed['ownerName']) ?? name
 
     try {
-      const [hostingModule, sigInfo] = await Promise.all([ensureHosting(), fetchSignalInfo()])
+      const [hostingModule, probed] = await Promise.all([ensureHosting(), probeSignalInfo()])
+      const sigInfo: ParsedSignalInfo = probed ?? { signal: 1, page: null, ice: [...DEFAULT_ICE] }
       const urls = readSignalMeta()
 
       let settled = false
@@ -458,6 +468,8 @@ export function pageHost(
         room,
         ...(secret !== undefined ? { secret } : {}),
         owner,
+        ownerName,
+        public: false,
         onReady: (info) => {
           if (!settled) {
             settled = true
@@ -480,6 +492,7 @@ export function pageHost(
           }
           if (activeParty === created) {
             activeParty = null
+            activePublicAllowed = false
             clearPartyHooks()
             releaseAwake()
             notifyParty(PARTY_EVENT_CRASHED, JSON.stringify({ code: 'lease_lost', detail: '' }))
@@ -493,6 +506,7 @@ export function pageHost(
           }
           if (activeParty === created) {
             activeParty = null
+            activePublicAllowed = false
             clearPartyHooks()
             releaseAwake()
             notifyParty(PARTY_EVENT_CRASHED, JSON.stringify({ code: 'failed', detail }))
@@ -512,6 +526,9 @@ export function pageHost(
       const finalPvp = info?.pvp ?? pvp
       const base = partyPageBase(sigInfo.page, location.href)
       const local = localKindOf(base)
+      const publicAllowed = local === '' && probed !== null
+      activePublicAllowed = publicAllowed
+      const startPublic = reqPublic && publicAllowed
       const shareLink = `${base}/?sala=${finalRoom}`
 
       const onVisibility = (): void => { if (document.hidden && activeParty === created) created.save() }
@@ -543,7 +560,13 @@ export function pageHost(
               notifyParty(PARTY_EVENT_LINK, JSON.stringify({ state, page: sigInfo.page, link: shareLink, local }))
             }
           },
+          onPublic: (on, ok, code) => {
+            if (activeParty === created) {
+              notifyParty(PARTY_EVENT_PUBLIC, JSON.stringify({ on, ok, ...(code !== undefined ? { code } : {}) }))
+            }
+          },
         })
+        if (startPublic) created.setPublic(true)
       }
 
       return jsonBuffer({
@@ -557,6 +580,7 @@ export function pageHost(
         page: sigInfo.page,
         link: shareLink,
         local,
+        public: startPublic,
       })
     } catch (error) {
       releaseIfUnused()
@@ -571,10 +595,42 @@ export function pageHost(
       const base = partyPageBase(info.page, location.href)
       return jsonBuffer({ ok: true, signal: 1, page: base, local: localKindOf(base) })
     }
+    if (action === PARTY_PUBLIC_LIST) {
+      const urls = readSignalMeta()
+      const controller = new AbortController()
+      const timer = setTimeout(() => { controller.abort() }, PUBLIC_TIMEOUT_MS)
+      try {
+        const response = await fetch(urls.public, { signal: controller.signal, cache: 'no-store' })
+        if (!response.ok) return jsonBuffer({ ok: false, error: 'service' })
+        let raw: unknown
+        try {
+          raw = await response.json()
+        } catch {
+          return jsonBuffer({ ok: false, error: 'invalid' })
+        }
+        const rooms = parsePublicList(raw)
+        if (!rooms) return jsonBuffer({ ok: false, error: 'invalid' })
+        return jsonBuffer({ ok: true, rooms })
+      } catch {
+        return jsonBuffer({ ok: false, error: 'service' })
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+    if (action === PARTY_PUBLIC) {
+      const parsed = parseJsonObject(rawArgs)
+      if (!parsed || typeof parsed['on'] !== 'boolean') return jsonBuffer({ ok: false, error: 'invalid' })
+      const on = parsed['on']
+      if (!activeParty) return jsonBuffer({ ok: false, error: 'not_open' })
+      if (on && !activePublicAllowed) return jsonBuffer({ ok: false, error: 'local' })
+      activeParty.setPublic(on)
+      return jsonBuffer({ ok: true, on })
+    }
     if (action === PARTY_OPEN) return openParty(rawArgs, awake)
     if (action === PARTY_CLOSE) {
       const current = activeParty
       activeParty = null
+      activePublicAllowed = false
       clearPartyHooks()
       releaseAwake()
       const saved = current ? await current.stop() : true

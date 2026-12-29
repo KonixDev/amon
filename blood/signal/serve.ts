@@ -9,8 +9,10 @@ import type { Server } from 'bun'
 import {
   DEFAULT_ICE,
   MAX_HOST_MESSAGE_BYTES,
+  PublicDirectory,
   Rooms,
   isValidRoom,
+  publicInfo,
   signalInfo,
 } from './rooms.ts'
 import type { Line } from './rooms.ts'
@@ -33,6 +35,7 @@ export interface SignalServer {
   readonly server: Server<WsData>
   readonly port: number
   readonly rooms: Rooms
+  readonly directory: PublicDirectory
   stop(closeActive?: boolean): Promise<void>
 }
 
@@ -68,8 +71,9 @@ export function resolveClientFile(rootReal: string, rawPath: string): string | n
 export function startServer(options: ServeOptions = {}): SignalServer {
   const clientDir = options.client ? realpathSync(options.client) : null
   const infoBody = JSON.stringify(signalInfo(options.page ?? null, options.ice ?? DEFAULT_ICE))
-  const rooms = new Rooms()
-  const sweepTimer = setInterval(() => { rooms.sweep() }, SWEEP_INTERVAL_MS)
+  const directory = new PublicDirectory()
+  const rooms = new Rooms(() => Date.now(), directory)
+  const sweepTimer = setInterval(() => { rooms.sweep(); directory.sweep() }, SWEEP_INTERVAL_MS)
   sweepTimer.unref()
 
   const server = Bun.serve<WsData>({
@@ -90,6 +94,26 @@ export function startServer(options: ServeOptions = {}): SignalServer {
           return new Response('', { status: 405 })
         }
         return new Response(request.method === 'HEAD' ? null : infoBody, {
+          headers: {
+            'content-type': 'application/json;charset=utf-8',
+            'cache-control': 'no-store',
+            'access-control-allow-origin': '*',
+          },
+        })
+      }
+
+      if (pathname === '/signal/public') {
+        if (request.method === 'OPTIONS') {
+          return new Response(null, {
+            status: 204,
+            headers: { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, HEAD, OPTIONS' },
+          })
+        }
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          return new Response('', { status: 405 })
+        }
+        const body = JSON.stringify(publicInfo(directory))
+        return new Response(request.method === 'HEAD' ? null : body, {
           headers: {
             'content-type': 'application/json;charset=utf-8',
             'cache-control': 'no-store',
@@ -159,6 +183,7 @@ export function startServer(options: ServeOptions = {}): SignalServer {
     server,
     port: server.port ?? options.port ?? 28920,
     rooms,
+    directory,
     async stop(closeActive = true) {
       clearInterval(sweepTimer)
       await server.stop(closeActive)
