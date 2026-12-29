@@ -48,7 +48,7 @@ class Site:
         self.mats = []
         self.M = Matrix.Identity(4)
         self.stack = []
-        self.boxes, self.lamps, self.spots = [], [], []
+        self.boxes, self.open_boxes, self.lamps, self.spots = [], [], [], []
         self.fixtures, self.rooms = [], []
         self.chunk("c00")
 
@@ -69,10 +69,12 @@ class Site:
         return math.atan2(-d.x, -d.z)
 
     # --- datos para el juego -------------------------------------------------------------------------------------
-    def solid(self, center, size, yaw=0.0):
-        """Caja de choque: centro y tamano en el marco local. Solo gira alrededor de Y."""
+    def solid(self, center, size, yaw=0.0, open=False):
+        """Caja de choque: centro y tamano en el marco local. Solo gira alrededor de Y.
+        `open=True` frena el cuerpo pero deja pasar balas, vision, explosiones y luz (`OPEN_BOXES`)."""
         p = self.M @ Vector(center)
-        self.boxes.append([p.x, p.y, p.z, abs(size[0]) / 2, abs(size[1]) / 2, abs(size[2]) / 2, self.yaw() + yaw])
+        row = [p.x, p.y, p.z, abs(size[0]) / 2, abs(size[1]) / 2, abs(size[2]) / 2, self.yaw() + yaw]
+        (self.open_boxes if open else self.boxes).append(row)
 
     def lamp(self, at, reach=14.0, color=0xFFB561):
         p = self.M @ Vector(at)
@@ -106,11 +108,11 @@ class Site:
     @contextmanager
     def discard(self):
         """Arma algo que ya no va: solo gasta el azar que gastaba, asi lo que viene despues no se mueve."""
-        chunk, boxes, mats = self.current, len(self.boxes), len(self.mats)
+        chunk, boxes, open_boxes, mats = self.current, len(self.boxes), len(self.open_boxes), len(self.mats)
         self.current = (Buffer(), Buffer())
         yield
         self.current = chunk
-        del self.boxes[boxes:], self.mats[mats:]
+        del self.boxes[boxes:], self.open_boxes[open_boxes:], self.mats[mats:]
 
     # --- geometria -------------------------------------------------------------------------------------------------
     def mat(self, name):
@@ -296,6 +298,7 @@ class Site:
         cuts = sorted({0.0, L, *[x for h in holes for x in (h[0], h[2])]})
         count = max(1, round(L / width))
         edges = sorted({*[L * i / count for i in range(count + 1)], *cuts})
+        present = []
         for x0, x1 in zip(edges, edges[1:]):
             if x1 - x0 < 0.03:
                 continue
@@ -308,6 +311,7 @@ class Site:
                 if self.rng.random() < missing:
                     continue
                 t0, t1 = (roof(x0 / L), roof(x1 / L)) if hi is None else (hi, hi)
+                present.append((x0, lo, x1, hi is None, t0, t1))
                 m, tint = self.pick_sheet(rust), self.tint(0.16)
                 low = lo + (self.rng.uniform(-0.02, 0.05) if lo == y0 else 0)
                 off = n * (thick / 2 + 0.004 * (self.rng.random()))
@@ -350,23 +354,95 @@ class Site:
                         self.beam(a + d * x0 + inside + Vector((0, hy, 0)), a + d * h[0] + inside + Vector((0, hy, 0)), 0.05, 0.09, frame, lods=NEAR)
                     x0 = max(x0, h[2])
         if solid:
-            self.wall_boxes(a, d, L, y0, max(roof(0), roof(1), roof(0.5)) if top is None else min(roof(0), roof(1)), holes, thick + 0.08)
+            w_thick = thick + 0.08
+            if top is None and missing <= 0.0:
+                self.wall_boxes(a, d, L, y0, y1, holes, w_thick)
+            else:
+                self._sheet_wall_boxes(a, d, L, roof, present, top is not None, w_thick)
 
-    def wall_boxes(self, a, d, L, y0, y1, holes, thick):
-        """Choque de una pared recta con sus huecos: un paño por tramo, mas antepechos y dinteles."""
+    def _sheet_wall_boxes(self, a, d, L, roof, present, sloped, thick):
+        """Emite cajas de choque desde los paños presentes de `sheet_wall`, respetando `missing` y escalonando `top(t)`."""
+        if not present:
+            return
         yaw = math.atan2(-d.z, d.x)
-        x = 0.0
-        parts = []
-        for h in sorted(holes):
-            parts.append((x, y0, h[0], y1))
-            parts.append((h[0], y0, h[2], h[1]))
-            parts.append((h[0], h[3], h[2], y1))
-            x = h[2]
-        parts.append((x, y0, L, y1))
-        for x0, lo, x1, hi in parts:
+        roof_panels = [p for p in present if p[3]]
+        y_min = min((min(p[4], p[5]) for p in roof_panels), default=0.0)
+        y_max = max((max(p[4], p[5]) for p in roof_panels), default=0.0)
+        strips = []
+        if not sloped or not roof_panels or y_max - y_min <= 0.05:
+            for x0, lo, x1, _is_r, t0, t1 in present:
+                hi = (t0 + t1) / 2
+                if hi - lo > 0.05:
+                    strips.append((x0, lo, x1, hi))
+        else:
+            bands = max(1, min(6, math.ceil((y_max - y_min) / 0.8)))
+            for x0, lo, x1, is_r, t0, t1 in present:
+                if not is_r:
+                    if t0 - lo > 0.05:
+                        strips.append((x0, lo, x1, t0))
+                    continue
+                if y_min - lo > 0.05:
+                    strips.append((x0, lo, x1, y_min))
+                for k in range(bands):
+                    b0 = lerp(y_min, y_max, k / bands)
+                    b1 = lerp(y_min, y_max, (k + 1) / bands)
+                    bm = (b0 + b1) / 2
+                    top_lo = max(lo, b0)
+                    if b1 - top_lo <= 0.05:
+                        continue
+                    if t0 >= bm and t1 >= bm:
+                        strips.append((x0, top_lo, x1, b1))
+                    elif t0 >= bm or t1 >= bm:
+                        frac = (bm - t0) / (t1 - t0)
+                        xc = lerp(x0, x1, frac)
+                        if t0 >= bm:
+                            strips.append((x0, top_lo, xc, b1))
+                        else:
+                            strips.append((xc, top_lo, x1, b1))
+                    elif roof((x0 + x1) / (2 * L)) >= bm:
+                        strips.append((x0, top_lo, x1, b1))
+        self._emit_wall_strips(a, d, yaw, strips, thick)
+
+    def _emit_wall_strips(self, a, d, yaw, strips, thick, open=False):
+        """Une franjas contiguas en X con el mismo rango vertical y emite una caja por tramo."""
+        ordered = sorted(strips, key=lambda s: (round(s[1], 4), round(s[3], 4), s[0]))
+        merged = []
+        for x0, lo, x1, hi in ordered:
+            if merged and abs(merged[-1][1] - lo) < 1e-4 and abs(merged[-1][3] - hi) < 1e-4 and abs(merged[-1][2] - x0) < 1e-4:
+                merged[-1] = (merged[-1][0], lo, x1, hi)
+            else:
+                merged.append((x0, lo, x1, hi))
+        for x0, lo, x1, hi in sorted(merged, key=lambda s: (s[0], s[1])):
             if x1 - x0 > 0.05 and hi - lo > 0.05:
                 c = a + d * ((x0 + x1) / 2)
-                self.solid((c.x, (lo + hi) / 2, c.z), (x1 - x0, hi - lo, thick), yaw)
+                self.solid((c.x, (lo + hi) / 2, c.z), (x1 - x0, hi - lo, thick), yaw, open=open)
+
+    def wall_boxes(self, a, d, L, y0, y1, holes, thick, open=False):
+        """Choque de una pared recta con sus huecos: descompone en franjas X entre todos los cortes (soporta huecos solapados en X)."""
+        yaw = math.atan2(-d.z, d.x)
+        cuts = sorted({0.0, L, *(min(max(x, 0.0), L) for h in holes for x in (h[0], h[2]))})
+        strips = []
+        for x0, x1 in zip(cuts, cuts[1:]):
+            if x1 - x0 <= 0.05:
+                continue
+            mid = (x0 + x1) / 2
+            spans = [(y0, y1)]
+            for h in holes:
+                if h[0] - 1e-6 <= mid <= h[2] + 1e-6:
+                    next_spans = []
+                    for lo, hi in spans:
+                        if h[3] <= lo or h[1] >= hi:
+                            next_spans.append((lo, hi))
+                        else:
+                            if h[1] > lo:
+                                next_spans.append((lo, h[1]))
+                            if h[3] < hi:
+                                next_spans.append((h[3], hi))
+                    spans = next_spans
+            for lo, hi in spans:
+                if hi - lo > 0.05:
+                    strips.append((x0, lo, x1, hi))
+        self._emit_wall_strips(a, d, yaw, strips, thick, open=open)
 
     def window(self, a, b, y0, y1, cols=3, rows=2, broken=0.45, mat="timber_dark"):
         """Ventana de `a` a `b` (x, z): marco, parteluces y vidrios sucios, algunos rotos o faltantes."""
@@ -521,16 +597,20 @@ class Site:
         text = (f"/// Datos del sitio «{title}». Los escribe tools/assets/blender/sites/{self.name}.py junto con el modelo: no se editan a mano.\n"
                 "namespace amon.sites\n\n"
                 + table("BOXES", 7, self.boxes, "x, y, z del centro, medio ancho, medio alto, medio fondo y giro.")
+                + table("OPEN_BOXES", 7, self.open_boxes, "Igual que BOXES, pero frena el cuerpo y deja pasar balas, visión, explosiones y luz (`see_through`).")
                 + table("LAMPS", 5, self.lamps, "x, y, z, alcance y color 0xRRGGBB.", 4)
                 + table("SPOTS", 5, self.spots, "x, y, z, giro y calidad de cada caja de botín: 0 chatarra, 1 buena, 2 militar.")
                 + "\n" + table("FIXTURES", 7, self.fixtures, FIXTURES_ARE)
                 + "\n" + table("ROOMS", 8, self.rooms, ROOMS_ARE))
         with open(os.path.join(blood_dir, f"{self.name}.blood"), "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
-        print(f"TRIS {self.name} cajas {len(self.boxes)} faroles {len(self.lamps)} botin {len(self.spots)}")
+        print(f"TRIS {self.name} cajas {len(self.boxes)} abiertas {len(self.open_boxes)} faroles {len(self.lamps)} botin {len(self.spots)}")
 
     def save(self, out_dir, blood_dir, title):
         """Hornea, guarda `<sitio>.glb` crudo (lo empaqueta src/sites.ts) y los datos para el juego."""
+        if os.environ.get("AMON_SOLO_DATOS") == "1":
+            self.write_data(blood_dir, title)
+            return
         self.bake()
         bpy.ops.wm.read_factory_settings(use_empty=True)
         self.objects()

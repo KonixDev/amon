@@ -35,12 +35,12 @@ AX0, AX1, AY = 7.3, 12.9, YN + 2.7  # anexo
 DOOR = (-0.25, 1.15)              # puerta principal (y)
 BACK = (-4.6, -3.3)               # puerta del fondo (y)
 SIDING = 5.4                      # segunda vía, detrás del andén
-BOXES, LAMPS, SPOTS, FIXTURES, ROOMS = [], [], [], [], []
+BOXES, OPEN_BOXES, LAMPS, SPOTS, FIXTURES, ROOMS = [], [], [], [], [], []
 SWITCH_SEC = 10.0                 # lo que dura el interruptor del vagón: uno solo llega corriendo, con apuro (lo mide sites_tests.blood)
 
 
-def solid(x0, x1, y0, y1, z0, z1, yaw=0.0):
-    BOXES.append(((x0 + x1) / 2, (z0 + z1) / 2, -(y0 + y1) / 2, abs(x1 - x0) / 2, abs(z1 - z0) / 2, abs(y1 - y0) / 2, yaw))
+def solid(x0, x1, y0, y1, z0, z1, yaw=0.0, open=False):
+    (OPEN_BOXES if open else BOXES).append(((x0 + x1) / 2, (z0 + z1) / 2, -(y0 + y1) / 2, abs(x1 - x0) / 2, abs(z1 - z0) / 2, abs(y1 - y0) / 2, yaw))
 
 
 def siding_x(y):
@@ -1200,8 +1200,9 @@ def secured():
 
 def check_walk():
     """Un jugador de 0,35 m de radio y 1,8 de alto: camino de la calle al andén, a la sala, a la boletería, al fondo y al vagón."""
+    all_boxes = BOXES + OPEN_BOXES
     def blocked(x, y, z):
-        for cx, cz, cy, hx, hz, hy, a in BOXES:
+        for cx, cz, cy, hx, hz, hy, a in all_boxes:
             dx, dy = x - cx, y + cy
             c, s = math.cos(-a), math.sin(-a)
             lx, ly = dx * c - dy * s, dx * s + dy * c
@@ -1210,7 +1211,7 @@ def check_walk():
         return False
     def ground(x, y, z):
         best = 0.0
-        for cx, cz, cy, hx, hz, hy, a in BOXES:
+        for cx, cz, cy, hx, hz, hy, a in all_boxes:
             dx, dy = x - cx, y + cy
             c, s = math.cos(-a), math.sin(-a)
             if abs(dx * c - dy * s) < hx + 0.1 and abs(dx * s + dy * c) < hy + 0.1 and cz + hz <= z + 0.32:
@@ -1232,7 +1233,7 @@ def check_walk():
                 x, y = xa + (xc - xa) * k / n, ya + (yc - ya) * k / n
                 z = ground(x, y, z)
                 if blocked(x, y, z):
-                    hit = [tuple(round(v, 2) for v in q) for q in BOXES if abs(x - q[0]) < q[3] + 0.33 and abs(y + q[2]) < q[5] + 0.33 and q[1] + q[4] > z + 0.32 and q[1] - q[4] < z + 1.8]
+                    hit = [tuple(round(v, 2) for v in q) for q in all_boxes if abs(x - q[0]) < q[3] + 0.33 and abs(y + q[2]) < q[5] + 0.33 and q[1] + q[4] > z + 0.32 and q[1] - q[4] < z + 1.8]
                     raise SystemExit(f"No se pasa: {name} en ({x:.2f}, {y:.2f}, {z:.2f}) por {hit[:3]}")
         z_end[name] = round(z, 2)
     # cada pared tapa: rayos de afuera hacia adentro que no crucen por una abertura
@@ -1367,6 +1368,8 @@ def write_blood():
         "namespace amon.sites", "",
         "/// Centro x, y, z; medio ancho, medio alto, medio fondo; giro sobre Y en radianes (antihorario visto de arriba).",
         f"pub const RAIL_STATION_BOXES: [[f64; 7]; {len(BOXES)}] = [", *map(row, BOXES), "]", "",
+        "/// Igual que BOXES, pero frena el cuerpo y deja pasar balas, visión, explosiones y luz (`see_through`).",
+        f"pub const RAIL_STATION_OPEN_BOXES: [[f64; 7]; {len(OPEN_BOXES)}] = [", *map(row, OPEN_BOXES), "]", "",
         "/// Lugar x, y, z; alcance en metros; color 0xRRGGBB.",
         f"pub const RAIL_STATION_LAMPS: [[f64; 5]; {len(LAMPS)}] = [", *map(row, LAMPS), "]", "",
         "/// Lugar x, y, z del piso, giro y calidad de cada caja de botín: 0 chatarra, 1 buena, 2 militar.",
@@ -1382,13 +1385,16 @@ def write_blood():
 
 
 def main():
-    global BOXES
+    global BOXES, OPEN_BOXES
     bpy.ops.wm.read_factory_settings(use_empty=True)
     built = [[b.object() for b in chunks(0)]]
     BOXES = list(dict.fromkeys(BOXES))
+    OPEN_BOXES = list(dict.fromkeys(OPEN_BOXES))
     solids = list(BOXES)
+    open_solids = list(OPEN_BOXES)
     built.append([b.object() for b in chunks(1)])
     BOXES[:] = solids
+    OPEN_BOXES[:] = open_solids
     colliders()
     LAMPS.extend([(LX, LZ + 0.12, -LY, 11.0, float(0xFFB060)), (XR, LZ + 0.12, -1.2, 6.0, float(0xFFA850))])
     # Las de la estación misma son de chatarra; las buenas y las militares están en la playa (`parts_rail_yard.py`).
@@ -1396,6 +1402,7 @@ def main():
         (10.55, 5.4, FLOOR, 0.0, 0), (6.1, -4.9, FLOOR, 1.57, 0), (-0.55, WAGONS[1] - 2.2, RAIL_TOP + 1.16, 1.57, 0))])
     yard = parts_rail_yard.build()
     BOXES.extend(tuple(b) for b in yard.boxes)
+    OPEN_BOXES.extend(tuple(b) for b in yard.open_boxes)
     LAMPS.extend(tuple(float(v) for v in lamp) for lamp in yard.lamps)
     SPOTS.extend(tuple(p) for p in yard.spots)
     secured()
