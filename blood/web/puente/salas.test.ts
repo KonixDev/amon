@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test'
 import { roomOfSecret } from '../../signal/rooms.ts'
 import { startServer } from '../../signal/serve.ts'
 import {
+  CLOSE_MARK,
   DEFAULT_ICE,
   MAX_FROM_HOST,
   MAX_IN,
@@ -167,7 +168,8 @@ class FakeDataChannel {
   onclose: (() => void) | null = null
   onmessage: ((event: { data: unknown }) => void) | null = null
   closed = false
-  send(): void {}
+  readonly sent: Uint8Array[] = []
+  send(data: Uint8Array): void { this.sent.push(new Uint8Array(data)) }
   close(): void { this.closed = true; this.readyState = 'closed' }
 }
 
@@ -177,6 +179,7 @@ class FakePeerConnection {
   iceConnectionState: RTCIceConnectionState = 'new'
   localDescription: { toJSON(): RTCSessionDescriptionInit } | null = null
   remoteDescription: RTCSessionDescriptionInit | null = null
+  remoteDescriptions: RTCSessionDescriptionInit[] = []
   onicecandidate: ((event: { candidate: null }) => void) | null = null
   onconnectionstatechange: (() => void) | null = null
   oniceconnectionstatechange: (() => void) | null = null
@@ -194,6 +197,7 @@ class FakePeerConnection {
   }
   async setRemoteDescription(desc: RTCSessionDescriptionInit): Promise<void> {
     this.remoteDescription = desc
+    this.remoteDescriptions.push(desc)
   }
   async addIceCandidate(): Promise<void> {}
   close(): void { this.closed = true }
@@ -453,4 +457,254 @@ test('partyPageBase y localKindOf distinguen internet, localhost y red local', (
   expect(localKindOf('http://172.31.255.1:28920')).toBe('lan')
   expect(localKindOf('http://172.32.0.1:28920')).toBe('')
   expect(localKindOf('https://amon-7bk.pages.dev')).toBe('')
+  expect(localKindOf('http://[fe80::1]:28920')).toBe('lan')
+  expect(localKindOf('http://[fc12::1]:28920')).toBe('lan')
+  expect(localKindOf('http://[fd00::1]:28920')).toBe('lan')
+  expect(localKindOf('https://fdroid.org')).toBe('')
+  expect(localKindOf('https://fc-club.example')).toBe('')
+})
+
+function makeRejectAndClosePacket(conn: number, payload: Uint8Array): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(1 + 8 + payload.length + 8)
+  out[0] = 1
+  const view = new DataView(out.buffer)
+  view.setUint32(1, conn, true)
+  view.setUint32(5, payload.length, true)
+  out.set(payload, 9)
+  const at = 9 + payload.length
+  view.setUint32(at, conn, true)
+  view.setUint32(at + 4, CLOSE_MARK, true)
+  return out
+}
+
+test('Party: reconexión de señalización no colisiona id=1 con amigo ya conectado', async () => {
+  const prevWorker = (globalThis as { Worker?: unknown }).Worker
+  const prevDoc = (globalThis as { document?: unknown }).document
+  ;(globalThis as { Worker?: unknown }).Worker = FakeWorker
+  ;(globalThis as { document?: unknown }).document = { baseURI: 'http://127.0.0.1/' }
+
+  await withFakeRtc(async () => {
+    const secret = '66'.repeat(32)
+    const room = roomOfSecret(secret)!
+    let sockets: { send(text: string): void; close(): void }[] = []
+    const sig = Bun.serve({
+      port: 0,
+      fetch(req, srv) { return srv.upgrade(req) ? undefined : new Response('', { status: 400 }) },
+      websocket: {
+        open(ws) { sockets.push(ws) },
+        message(ws, raw) {
+          if (typeof raw !== 'string') return
+          const msg = JSON.parse(raw) as { t: string; secret?: string }
+          if (msg.t === 'host' && msg.secret === secret) ws.send(JSON.stringify({ t: 'ready' }))
+        },
+        close(ws) { sockets = sockets.filter((s) => s !== ws) },
+      },
+    })
+
+    const party = new Party({
+      module: {} as WebAssembly.Module,
+      rules: { seed: 7, size: 2048, players: 8 },
+      room,
+      secret,
+      onFailed: () => {},
+    })
+    try {
+      party.publish(`ws://127.0.0.1:${sig.port}/signal/${room}`, secret)
+      await Bun.sleep(60)
+      expect(sockets.length).toBe(1)
+
+      // Amigo 1 entra con id=1 y abre el canal WebRTC.
+      sockets[0]!.send(JSON.stringify({ t: 'from', id: 1, data: { description: { type: 'offer', sdp: 'v=0\r\n#amigo1' } } }))
+      await Bun.sleep(30)
+      expect(FakePeerConnection.instances.length).toBe(1)
+      const pc1 = FakePeerConnection.instances[0]!
+      const ch1 = new FakeDataChannel()
+      ch1.readyState = 'open'
+      pc1.ondatachannel?.({ channel: ch1 })
+      expect(party.playerCount).toBe(1)
+      expect(pc1.remoteDescriptions.length).toBe(1)
+
+      // Se cae la señalización y reconecta; la sala se recrea y el nuevo amigo vuelve a recibir id=1.
+      sockets[0]!.close()
+      await Bun.sleep(1250)
+      expect(sockets.length).toBe(1)
+
+      sockets[0]!.send(JSON.stringify({ t: 'from', id: 1, data: { description: { type: 'offer', sdp: 'v=0\r\n#amigo2' } } }))
+      await Bun.sleep(30)
+      // Debe crearse un segundo RTCPeerConnection sin tocar al primero.
+      expect(FakePeerConnection.instances.length).toBe(2)
+      const pc2 = FakePeerConnection.instances[1]!
+      expect(pc1.closed).toBe(false)
+      expect(pc1.remoteDescriptions.length).toBe(1)
+      expect(pc2.remoteDescription?.sdp).toBe('v=0\r\n#amigo2')
+
+      const ch2 = new FakeDataChannel()
+      ch2.readyState = 'open'
+      pc2.ondatachannel?.({ channel: ch2 })
+      expect(party.playerCount).toBe(2)
+    } finally {
+      party.close()
+      await sig.stop(true)
+    }
+  }).finally(() => {
+    ;(globalThis as { Worker?: unknown }).Worker = prevWorker
+    ;(globalThis as { document?: unknown }).document = prevDoc
+  })
+})
+
+test('Party: Peer.onFailed en un amigo conectado libera el plug, el cupo y avisa al Worker', async () => {
+  const prevWorker = (globalThis as { Worker?: unknown }).Worker
+  const prevDoc = (globalThis as { document?: unknown }).document
+  ;(globalThis as { Worker?: unknown }).Worker = FakeWorker
+  ;(globalThis as { document?: unknown }).document = { baseURI: 'http://127.0.0.1/' }
+
+  await withFakeRtc(async () => {
+    const secret = '77'.repeat(32)
+    const room = roomOfSecret(secret)!
+    let sockets: { send(text: string): void; close(): void }[] = []
+    const sig = Bun.serve({
+      port: 0,
+      fetch(req, srv) { return srv.upgrade(req) ? undefined : new Response('', { status: 400 }) },
+      websocket: {
+        open(ws) { sockets.push(ws) },
+        message(ws, raw) {
+          if (typeof raw !== 'string') return
+          const msg = JSON.parse(raw) as { t: string; secret?: string }
+          if (msg.t === 'host' && msg.secret === secret) ws.send(JSON.stringify({ t: 'ready' }))
+        },
+        close(ws) { sockets = sockets.filter((s) => s !== ws) },
+      },
+    })
+
+    const playerCounts: number[] = []
+    const party = new Party({
+      module: {} as WebAssembly.Module,
+      rules: { seed: 7, size: 2048, players: 8 },
+      room,
+      secret,
+      onPlayers: (count) => { playerCounts.push(count) },
+      onFailed: () => {},
+    })
+    const worker = FakeWorker.last!
+    try {
+      party.join({ open: () => {}, message: () => {}, closed: () => {} })
+      party.publish(`ws://127.0.0.1:${sig.port}/signal/${room}`, secret)
+      await Bun.sleep(60)
+
+      // Amigo 1 saludado y Amigo 2 todavía esperando saludo.
+      sockets[0]!.send(JSON.stringify({ t: 'from', id: 1, data: { description: { type: 'offer', sdp: 'v=0' } } }))
+      sockets[0]!.send(JSON.stringify({ t: 'from', id: 2, data: { description: { type: 'offer', sdp: 'v=0' } } }))
+      await Bun.sleep(30)
+      const pc1 = FakePeerConnection.instances[0]!
+      const pc2 = FakePeerConnection.instances[1]!
+      const ch1 = new FakeDataChannel()
+      ch1.readyState = 'open'
+      pc1.ondatachannel?.({ channel: ch1 })
+      const ch2 = new FakeDataChannel()
+      ch2.readyState = 'open'
+      pc2.ondatachannel?.({ channel: ch2 })
+
+      worker.emit({ type: 'greeted', conn: 3 })
+      expect(party.playerCount).toBe(3)
+      expect(party.waitingCount).toBe(1)
+      expect(playerCounts.at(-1)).toBe(2)
+
+      // Amigo 1 falla por ICE sin disparar ch1.onclose: debe cerrar el plug y avisar close(3).
+      pc1.iceConnectionState = 'failed'
+      pc1.oniceconnectionstatechange?.()
+      expect(pc1.closed).toBe(true)
+      expect(ch1.closed).toBe(true)
+      expect(party.playerCount).toBe(2)
+      expect(playerCounts.at(-1)).toBe(1)
+      expect(worker.posted).toContainEqual({ type: 'close', conn: 3 })
+
+      // Amigo 2 (sin saludar) falla por connectionState: libera waitingCount y avisa close(4).
+      pc2.connectionState = 'failed'
+      pc2.onconnectionstatechange?.()
+      expect(pc2.closed).toBe(true)
+      expect(ch2.closed).toBe(true)
+      expect(party.playerCount).toBe(1)
+      expect(party.waitingCount).toBe(0)
+      expect(worker.posted).toContainEqual({ type: 'close', conn: 4 })
+    } finally {
+      party.close()
+      await sig.stop(true)
+    }
+  }).finally(() => {
+    ;(globalThis as { Worker?: unknown }).Worker = prevWorker
+    ;(globalThis as { document?: unknown }).document = prevDoc
+  })
+})
+
+test('Party.stop(): espera 150 ms tras Reject + CLOSE_MARK antes de cerrar los canales remotos', async () => {
+  const prevWorker = (globalThis as { Worker?: unknown }).Worker
+  const prevDoc = (globalThis as { document?: unknown }).document
+  ;(globalThis as { Worker?: unknown }).Worker = FakeWorker
+  ;(globalThis as { document?: unknown }).document = { baseURI: 'http://127.0.0.1/' }
+
+  await withFakeRtc(async () => {
+    const secret = '88'.repeat(32)
+    const room = roomOfSecret(secret)!
+    let sockets: { send(text: string): void; close(): void }[] = []
+    const sig = Bun.serve({
+      port: 0,
+      fetch(req, srv) { return srv.upgrade(req) ? undefined : new Response('', { status: 400 }) },
+      websocket: {
+        open(ws) { sockets.push(ws) },
+        message(ws, raw) {
+          if (typeof raw !== 'string') return
+          const msg = JSON.parse(raw) as { t: string; secret?: string }
+          if (msg.t === 'host' && msg.secret === secret) ws.send(JSON.stringify({ t: 'ready' }))
+        },
+        close(ws) { sockets = sockets.filter((s) => s !== ws) },
+      },
+    })
+
+    const party = new Party({
+      module: {} as WebAssembly.Module,
+      rules: { seed: 7, size: 2048, players: 8 },
+      room,
+      secret,
+      onFailed: () => {},
+    })
+    const worker = FakeWorker.last!
+    try {
+      party.publish(`ws://127.0.0.1:${sig.port}/signal/${room}`, secret)
+      await Bun.sleep(60)
+      sockets[0]!.send(JSON.stringify({ t: 'from', id: 1, data: { description: { type: 'offer', sdp: 'v=0' } } }))
+      await Bun.sleep(30)
+      const pc = FakePeerConnection.instances[0]!
+      const ch = new FakeDataChannel()
+      ch.readyState = 'open'
+      pc.ondatachannel?.({ channel: ch })
+
+      let resolved = false
+      const stopping = party.stop().then((saved) => { resolved = true; return saved })
+      // El Worker manda Reject + CLOSE_MARK y enseguida stopped.
+      worker.emit({ type: 'out', packet: makeRejectAndClosePacket(2, new Uint8Array([65, 1, 2])) })
+      worker.emit({ type: 'stopped', saved: true })
+
+      // El Reject salió y el canal sigue abierto durante la ventana de 150 ms.
+      expect(ch.sent.length).toBe(1)
+      expect(ch.closed).toBe(false)
+      expect(pc.closed).toBe(false)
+      expect(resolved).toBe(false)
+
+      await Bun.sleep(50)
+      expect(ch.closed).toBe(false)
+      expect(resolved).toBe(false)
+
+      const saved = await stopping
+      expect(saved).toBe(true)
+      expect(ch.closed).toBe(true)
+      expect(pc.closed).toBe(true)
+      expect(worker.terminated).toBe(true)
+    } finally {
+      party.close()
+      await sig.stop(true)
+    }
+  }).finally(() => {
+    ;(globalThis as { Worker?: unknown }).Worker = prevWorker
+    ;(globalThis as { document?: unknown }).document = prevDoc
+  })
 })

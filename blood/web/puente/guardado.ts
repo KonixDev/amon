@@ -15,7 +15,7 @@ export const LEASE_RENEW_MS = 5_000
 export const DELETE_MARK = 0xffffffff
 
 const WORLD_SIZES = new Set([2048, 4096, 8192])
-const MAX_IMPORT_BYTES = 64 * 1024 * 1024
+export const MAX_IMPORT_BYTES = 64 * 1024 * 1024
 const MAX_ROWS_COUNT = 200_000
 const MAX_ROW_KEY = 256
 const MAX_ROW_VALUE = 1024 * 1024

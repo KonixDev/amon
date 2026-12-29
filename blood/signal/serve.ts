@@ -26,6 +26,7 @@ export interface ServeOptions {
 interface WsData {
   room: string
   line: Line
+  closed: boolean
 }
 
 export interface SignalServer {
@@ -104,7 +105,7 @@ export function startServer(options: ServeOptions = {}): SignalServer {
           send: () => {},
           close: () => {},
         }
-        const data: WsData = { room, line }
+        const data: WsData = { room, line, closed: false }
         const ok = srv.upgrade(request, { data })
         if (!ok) return new Response('', { status: 400 })
         return undefined
@@ -129,11 +130,18 @@ export function startServer(options: ServeOptions = {}): SignalServer {
       maxPayloadLength: MAX_HOST_MESSAGE_BYTES,
       open(ws) {
         const current = ws
-        ws.data.line.send = (text) => { current.send(text) }
-        ws.data.line.close = (code, reason) => { current.close(code, reason) }
+        ws.data.line.send = (text) => { if (!ws.data.closed) current.send(text) }
+        ws.data.line.close = (code, reason) => {
+          if (ws.data.closed) return
+          ws.data.closed = true
+          current.close(code, reason)
+        }
+        rooms.opened(ws.data.room, ws.data.line)
       },
       message(ws, message) {
+        if (ws.data.closed) return
         if (typeof message !== 'string') {
+          ws.data.closed = true
           rooms.left(ws.data.room, ws.data.line)
           ws.close(1003, 'text-only')
           return
@@ -141,6 +149,7 @@ export function startServer(options: ServeOptions = {}): SignalServer {
         rooms.heard(ws.data.room, ws.data.line, message)
       },
       close(ws) {
+        ws.data.closed = true
         rooms.left(ws.data.room, ws.data.line)
       },
     },

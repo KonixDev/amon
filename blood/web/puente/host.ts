@@ -1,6 +1,7 @@
 /** Lo que declara `web/host.blood`, función por función. Un puntero llega como i32: `Module.bytes/copy/text` lo acomodan. */
 import {
   LEASE_MS,
+  MAX_IMPORT_BYTES,
   PartyStoreError,
   deleteParty,
   exportParty,
@@ -226,7 +227,7 @@ function readSignalMeta(): { info: string; wsRoom: (room: string) => string } {
 }
 
 function pickJsonFile(): Promise<string | null> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const input = document.createElement('input')
     input.type = 'file'
     input.accept = '.json,application/json'
@@ -239,6 +240,13 @@ function pickJsonFile(): Promise<string | null> {
     input.onchange = () => {
       const file = input.files?.[0]
       if (!file) { finish(null); return }
+      if (file.size > MAX_IMPORT_BYTES) {
+        if (!settled) {
+          settled = true
+          reject(new PartyStoreError('invalid_import', TEXTOS.partyInvalidImport))
+        }
+        return
+      }
       file.text().then(finish, () => { finish(null) })
     }
     input.addEventListener('cancel', () => { finish(null) })
@@ -637,7 +645,12 @@ export function pageHost(
     if (action === PARTY_IMPORT) {
       const parsed = rawArgs.trim() === '' ? null : parseJsonObject(rawArgs)
       const direct = typeof parsed?.['json'] === 'string' ? parsed['json'] : null
-      const raw = direct ?? await pickJsonFile()
+      let raw: string | null
+      try {
+        raw = direct ?? await pickJsonFile()
+      } catch (error) {
+        return jsonBuffer(partyErrorPayload(error))
+      }
       if (raw === null) return jsonBuffer({ ok: false, error: 'cancelled', detail: '' })
       const db = await openPartyDb()
       try {

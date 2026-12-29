@@ -282,7 +282,7 @@ export function localKindOf(url: string): LocalScope {
     const second = Number.parseInt(m172[1]!, 10)
     if (second >= 16 && second <= 31) return 'lan'
   }
-  if (/^(?:fe80:|fc|fd)/i.test(host)) return 'lan'
+  if (/^(?:fe[89ab][0-9a-f]:|f[cd][0-9a-f]{2}:)/i.test(host)) return 'lan'
   return ''
 }
 
@@ -455,8 +455,11 @@ interface ActivePlug {
 interface PeerEntry {
   peer: Peer
   connected: boolean
+  dropped: boolean
   channel: RTCDataChannel | null
   timer: ReturnType<typeof setTimeout> | null
+  endPlug: (() => void) | null
+  closingTimer: ReturnType<typeof setTimeout> | null
 }
 
 /** La partida que corre en esta página. */
@@ -465,7 +468,9 @@ export class Party {
   readonly maxPlayers: number
   private readonly worker: Worker
   private readonly plugs = new Map<number, ActivePlug>()
-  private readonly peers = new Map<number, PeerEntry>()
+  private readonly pendingPeers = new Map<number, PeerEntry>()
+  private readonly promotedIds = new Set<number>()
+  private readonly activePeers = new Set<PeerEntry>()
   private readonly onReady: ((info?: PartyReadyInfo) => void) | undefined
   private readonly onPlayers: ((count: number, max: number) => void) | undefined
   private readonly onSaveStatus: ((ok: boolean, detail?: string) => void) | undefined
@@ -477,6 +482,7 @@ export class Party {
   private asked: ((stats: PartyStats) => void)[] = []
   private stopWaiters: ((saved: boolean) => void)[] = []
   private stopTimer: ReturnType<typeof setTimeout> | null = null
+  private drainTimer: ReturnType<typeof setTimeout> | null = null
   private stopping = false
   private signalSocket: WebSocket | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -549,9 +555,19 @@ export class Party {
         this.emitPlayers()
       }
     } else if (message.type === 'stopped') {
-      const hasRemote = [...this.plugs.values()].some((p) => p.remote)
-      if (hasRemote) setTimeout(() => { this.finishStop(message.saved) }, 150)
-      else this.finishStop(message.saved)
+      if (this.stopTimer !== null) {
+        clearTimeout(this.stopTimer)
+        this.stopTimer = null
+      }
+      if (this.drainTimer !== null) return
+      if (this.activePeers.size > 0) {
+        this.drainTimer = setTimeout(() => {
+          this.drainTimer = null
+          this.finishStop(message.saved)
+        }, 150)
+      } else {
+        this.finishStop(message.saved)
+      }
     } else if (message.type === 'stats') {
       for (const done of this.asked.splice(0)) done(message.stats)
     } else if (message.type === 'out') {
@@ -624,15 +640,14 @@ export class Party {
   }
 
   /** Un amigo que llegó por WebRTC. */
-  private welcome(channel: RTCDataChannel, gone: () => void): void {
+  private welcome(peerEntry: PeerEntry, channel: RTCDataChannel): void {
     if (this.stopped || this.plugs.size >= this.maxPlayers || this.waiting >= MAX_WAITING) {
-      gone()
+      this.dropEntry(peerEntry)
       return
     }
     const conn = ++this.last
     const pieces = new Pieces(MAX_IN)
     let live = true
-    let closingTimer: ReturnType<typeof setTimeout> | null = null
 
     const entry: ActivePlug = {
       remote: true,
@@ -662,6 +677,7 @@ export class Party {
     const end = (immediate = false): void => {
       if (!live) return
       live = false
+      peerEntry.endPlug = null
       if (!entry.greeted) {
         entry.greeted = true
         this.waiting = Math.max(0, this.waiting - 1)
@@ -669,17 +685,21 @@ export class Party {
       this.plugs.delete(conn)
       this.emitPlayers()
       channel.onmessage = null
-      channel.onclose = null
       this.post({ type: 'close', conn })
       if (immediate) {
-        if (closingTimer !== null) clearTimeout(closingTimer)
-        gone()
+        channel.onclose = null
+        this.dropEntry(peerEntry)
       } else {
         // Que salga lo último (el motivo del rechazo) antes de cortar.
-        closingTimer = setTimeout(gone, 500)
+        channel.onclose = () => { this.dropEntry(peerEntry) }
+        peerEntry.closingTimer = setTimeout(() => {
+          peerEntry.closingTimer = null
+          this.dropEntry(peerEntry)
+        }, 500)
       }
     }
 
+    peerEntry.endPlug = () => { end(true) }
     this.waiting++
     this.plugs.set(conn, entry)
     channel.onclose = () => { end(true) }
@@ -691,17 +711,24 @@ export class Party {
     this.post({ type: 'open', conn })
   }
 
-  private pendingPeerCount(): number {
-    let count = 0
-    for (const entry of this.peers.values()) if (!entry.connected) count++
-    return count
-  }
-
-  private dropPeer(id: number): void {
-    const entry = this.peers.get(id)
-    if (!entry) return
-    this.peers.delete(id)
-    if (entry.timer !== null) clearTimeout(entry.timer)
+  private dropEntry(entry: PeerEntry, pendingId?: number): void {
+    if (entry.dropped) return
+    entry.dropped = true
+    if (pendingId !== undefined && this.pendingPeers.get(pendingId) === entry) {
+      this.pendingPeers.delete(pendingId)
+    }
+    this.activePeers.delete(entry)
+    if (entry.timer !== null) {
+      clearTimeout(entry.timer)
+      entry.timer = null
+    }
+    if (entry.closingTimer !== null) {
+      clearTimeout(entry.closingTimer)
+      entry.closingTimer = null
+    }
+    const endPlug = entry.endPlug
+    entry.endPlug = null
+    endPlug?.()
     if (entry.channel) {
       entry.channel.onopen = null
       entry.channel.onclose = null
@@ -712,8 +739,9 @@ export class Party {
   }
 
   private dropPendingPeers(): void {
-    for (const [id, entry] of [...this.peers]) {
-      if (!entry.connected) this.dropPeer(id)
+    this.promotedIds.clear()
+    for (const [id, entry] of [...this.pendingPeers]) {
+      this.dropEntry(entry, id)
     }
   }
 
@@ -777,40 +805,49 @@ export class Party {
           return
         }
         if (message.t === 'gone') {
-          const existing = this.peers.get(message.id)
-          if (existing && !existing.connected) this.dropPeer(message.id)
+          this.promotedIds.delete(message.id)
+          const existing = this.pendingPeers.get(message.id)
+          if (existing) this.dropEntry(existing, message.id)
           return
         }
         const { id } = message
-        let entry = this.peers.get(id)
+        if (this.promotedIds.has(id)) return
+        let entry = this.pendingPeers.get(id)
         if (!entry) {
           if (
             this.plugs.size >= this.maxPlayers ||
-            this.waiting + this.pendingPeerCount() >= MAX_WAITING
+            this.waiting + this.pendingPeers.size >= MAX_WAITING
           ) {
             sendSignal(socket, { t: 'drop', id })
             return
           }
+          let created!: PeerEntry
           const peer = new Peer(
             options.ice,
             (signal) => {
-              if (current()) sendSignal(socket, { t: 'to', id, data: signal })
+              if (current() && !created.connected) sendSignal(socket, { t: 'to', id, data: signal })
             },
             () => {
-              const e = this.peers.get(id)
-              if (e && !e.connected && current()) sendSignal(socket, { t: 'drop', id })
-              this.dropPeer(id)
+              if (!created.connected && current()) sendSignal(socket, { t: 'drop', id })
+              this.dropEntry(created, id)
             },
           )
           const timer = setTimeout(() => {
-            const e = this.peers.get(id)
-            if (e && !e.connected) {
+            if (!created.connected) {
               if (current()) sendSignal(socket, { t: 'drop', id })
-              this.dropPeer(id)
+              this.dropEntry(created, id)
             }
           }, HANDSHAKE_TIMEOUT_MS)
-          entry = { peer, connected: false, channel: null, timer }
-          const created = entry
+          created = {
+            peer,
+            connected: false,
+            dropped: false,
+            channel: null,
+            timer,
+            endPlug: null,
+            closingTimer: null,
+          }
+          entry = created
           peer.rtc.ondatachannel = ({ channel }) => {
             if (created.channel !== null || channel.label !== 'amon') {
               try { channel.close() } catch { /* ignorar */ }
@@ -819,21 +856,24 @@ export class Party {
             created.channel = channel
             channel.binaryType = 'arraybuffer'
             const ready = (): void => {
-              if (this.peers.get(id) !== created) {
+              if (this.pendingPeers.get(id) !== created || created.dropped) {
                 try { channel.close() } catch { /* ya cerrado */ }
                 return
               }
+              this.pendingPeers.delete(id)
+              this.promotedIds.add(id)
               created.connected = true
+              this.activePeers.add(created)
               if (created.timer !== null) {
                 clearTimeout(created.timer)
                 created.timer = null
               }
-              this.welcome(channel, () => { this.dropPeer(id) })
+              this.welcome(created, channel)
             }
             if (channel.readyState === 'open') ready()
             else channel.onopen = ready
           }
-          this.peers.set(id, created)
+          this.pendingPeers.set(id, created)
         }
         entry.peer.take(message.data)
       }
@@ -904,8 +944,13 @@ export class Party {
       clearTimeout(this.stopTimer)
       this.stopTimer = null
     }
+    if (this.drainTimer !== null) {
+      clearTimeout(this.drainTimer)
+      this.drainTimer = null
+    }
     this.stopSignal()
-    for (const id of [...this.peers.keys()]) this.dropPeer(id)
+    this.dropPendingPeers()
+    for (const entry of [...this.activePeers]) this.dropEntry(entry)
     for (const plug of [...this.plugs.values()]) plug.end(true)
     this.plugs.clear()
     this.waiting = 0

@@ -1,4 +1,8 @@
-import { expect, test } from 'bun:test'
+/**
+ * Verificación de `hosting.wasm` compilado (corre tras `bun blood/scripts/build.ts` en `ci-local.sh` y CI).
+ * Falla si falta el `.wasm` en vez de saltearse en silencio.
+ */
+import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
@@ -14,8 +18,9 @@ import { Blobs, commonHost } from '../../web/puente/host.ts'
 import { Module, importsFor } from '../../web/puente/modulo.ts'
 
 const WASM_PATH = join(import.meta.dir, '../../dist/client/hosting.wasm')
-const hasWasm = existsSync(WASM_PATH)
-const wasmTest = hasWasm ? test : test.skip
+if (!existsSync(WASM_PATH)) {
+  throw new Error(`falta ${WASM_PATH}: compilá antes con \`bun blood/scripts/build.ts\``)
+}
 
 const PROTOCOL_VERSION = 17
 const WORLDGEN_VERSION = 4
@@ -169,9 +174,9 @@ async function openWasm(
   return { app, sent, closed, greeted, errors, traps, rowPackets }
 }
 
-const compiled = hasWasm ? new WebAssembly.Module(readFileSync(WASM_PATH)) : null
+const compiled = new WebAssembly.Module(readFileSync(WASM_PATH))
 
-wasmTest('hosting.wasm real: entrar, mover, comando de admin, guardar, reabrir y seguir en el mismo lugar', async () => {
+async function checkRoundtrip(): Promise<void> {
   const db = new MemoryPartyDb()
   const secret = '1122334455667788'.repeat(4)
   const room = roomOfSecret(secret)
@@ -187,12 +192,12 @@ wasmTest('hosting.wasm real: entrar, mover, comando de admin, guardar, reabrir y
   const saver = new PartySaver(db, room, lease, { now: () => 2000 })
 
   let now = 1000
-  const first = await openWasm(compiled!, rulesBytes, owner, new Uint8Array(0), salt, now, (packet) => {
+  const first = await openWasm(compiled, rulesBytes, owner, new Uint8Array(0), salt, now, (packet) => {
     saver.enqueue(decodeRowPacket(packet))
   })
-  expect(first.traps).toEqual([])
-  expect(first.errors).toEqual([])
-  expect(first.app.handle).not.toBe(0n)
+  assert.deepEqual(first.traps, [])
+  assert.deepEqual(first.errors, [])
+  assert.notEqual(first.app.handle, 0n)
 
   // Conectar anfitrión y saludar.
   first.app.send('amon_hosting_event', 0, 1, new Uint8Array(0), now)
@@ -202,10 +207,10 @@ wasmTest('hosting.wasm real: entrar, mover, comando de admin, guardar, reabrir y
     first.app.send('amon_hosting_step', now)
   }
 
-  expect(first.greeted).toContain(1)
+  assert.ok(first.greeted.includes(1), 'anfitrión no saludó')
   const welcome1 = first.sent.find((m) => m.conn === 1 && m.data[0] === 64)
-  expect(welcome1).toBeDefined()
-  const spawn = decodeWelcomePos(welcome1!.data)
+  assert.ok(welcome1, 'faltó Welcome inicial')
+  const spawn = decodeWelcomePos(welcome1.data)
 
   // Moverse hacia adelante durante ~25 pasos y frenar para tener una posición quieta en el último snapshot.
   let seq = 1
@@ -228,37 +233,37 @@ wasmTest('hosting.wasm real: entrar, mover, comando de admin, guardar, reabrir y
     first.app.send('amon_hosting_step', now)
   }
   const chats = first.sent.filter((m) => m.conn === 1 && m.data[0] === 80).map((m) => decodeChatMsg(m.data))
-  expect(chats.some((t) => t.includes('invencible'))).toBe(true)
+  assert.ok(chats.some((t) => t.includes('invencible')), 'faltó confirmación de /god')
 
   const snapshots = first.sent.filter((m) => m.conn === 1 && m.data[0] === 66)
-  expect(snapshots.length).toBeGreaterThan(0)
+  assert.ok(snapshots.length > 0, 'sin snapshots')
   const moved = decodeSnapshotPos(snapshots[snapshots.length - 1]!.data)
-  expect(Math.hypot(moved.x - spawn.x, moved.z - spawn.z)).toBeGreaterThan(1.0)
+  assert.ok(Math.hypot(moved.x - spawn.x, moved.z - spawn.z) > 1.0, 'el jugador no avanzó')
 
   // Guardar en caliente (`amon_hosting_save`) antes de cerrar.
   const rowsBefore = first.rowPackets.length
   first.app.send('amon_hosting_save')
-  expect(first.rowPackets.length).toBeGreaterThan(rowsBefore)
-  expect(await saver.flushNow()).toBe(true)
+  assert.ok(first.rowPackets.length > rowsBefore, 'amon_hosting_save no emitió filas')
+  assert.equal(await saver.flushNow(), true)
 
   // Parar la partida: avisa, corta y deja lo último para guardar.
   first.app.send('amon_hosting_stop')
-  expect(first.closed).toContain(1)
-  expect(await saver.flushNow()).toBe(true)
+  assert.ok(first.closed.includes(1), 'amon_hosting_stop no cerró al anfitrión')
+  assert.equal(await saver.flushNow(), true)
   await db.releaseLease(room, lease.id, 3000)
 
   const savedRows = db.rows.get(room)!
-  expect(savedRows.has('world')).toBe(true)
-  expect([...savedRows.keys()].some((k) => k.startsWith('player/'))).toBe(true)
+  assert.equal(savedRows.has('world'), true)
+  assert.ok([...savedRows.keys()].some((k) => k.startsWith('player/')))
 
   // Reabrir desde las filas guardadas y comprobar que sigue en el mismo lugar.
   const lease2 = { id: 'sesion-2', at: 4000 }
   const loaded = await db.claimAndLoad(room, lease2, 4000, LEASE_MS)
   let now2 = 5000
-  const second = await openWasm(compiled!, rulesBytes, owner, encodeRows(loaded.rows), new Uint8Array(32).fill(0x77), now2)
-  expect(second.traps).toEqual([])
-  expect(second.errors).toEqual([])
-  expect(second.app.handle).not.toBe(0n)
+  const second = await openWasm(compiled, rulesBytes, owner, encodeRows(loaded.rows), new Uint8Array(32).fill(0x77), now2)
+  assert.deepEqual(second.traps, [])
+  assert.deepEqual(second.errors, [])
+  assert.notEqual(second.app.handle, 0n)
 
   second.app.send('amon_hosting_event', 0, 1, new Uint8Array(0), now2)
   second.app.send('amon_hosting_event', 1, 1, encodeHello('Anfitrion', owner), now2)
@@ -268,50 +273,54 @@ wasmTest('hosting.wasm real: entrar, mover, comando de admin, guardar, reabrir y
   }
 
   const welcome2 = second.sent.find((m) => m.conn === 1 && m.data[0] === 64)
-  expect(welcome2).toBeDefined()
-  const reopened = decodeWelcomePos(welcome2!.data)
-  expect(reopened.playerId).toBe(spawn.playerId)
-  expect(Math.hypot(reopened.x - moved.x, reopened.z - moved.z)).toBeLessThan(0.01)
-  expect(Math.abs(reopened.y - moved.y)).toBeLessThan(0.01)
-})
+  assert.ok(welcome2, 'faltó Welcome al reabrir')
+  const reopened = decodeWelcomePos(welcome2.data)
+  assert.equal(reopened.playerId, spawn.playerId)
+  assert.ok(Math.hypot(reopened.x - moved.x, reopened.z - moved.z) < 0.01)
+  assert.ok(Math.abs(reopened.y - moved.y) < 0.01)
+}
 
-wasmTest('hosting.wasm real: entradas hostiles nunca hacen trap y contestan error 4', async () => {
+async function checkHostileInputs(): Promise<void> {
   const validRules = encoder.encode(JSON.stringify({ name: 'Casa', seed: 7, size: 2048, players: 8, pvp: true }))
   const empty = new Uint8Array(0)
   const salt = new Uint8Array(32)
 
   // Reglas inválidas.
-  const badRules = await openWasm(compiled!, encoder.encode('{"seed":7,"size":999,"players":8}'), empty, empty, salt, 100)
-  expect(badRules.traps).toEqual([])
-  expect(badRules.app.alive).toBe(true)
-  expect(badRules.app.handle).toBe(0n)
-  expect(badRules.errors.length).toBe(1)
+  const badRules = await openWasm(compiled, encoder.encode('{"seed":7,"size":999,"players":8}'), empty, empty, salt, 100)
+  assert.deepEqual(badRules.traps, [])
+  assert.equal(badRules.app.alive, true)
+  assert.equal(badRules.app.handle, 0n)
+  assert.equal(badRules.errors.length, 1)
 
   // Clave de anfitrión de largo inválido.
-  const badOwner = await openWasm(compiled!, validRules, new Uint8Array(5), empty, salt, 100)
-  expect(badOwner.traps).toEqual([])
-  expect(badOwner.app.handle).toBe(0n)
-  expect(badOwner.errors.length).toBe(1)
+  const badOwner = await openWasm(compiled, validRules, new Uint8Array(5), empty, salt, 100)
+  assert.deepEqual(badOwner.traps, [])
+  assert.equal(badOwner.app.handle, 0n)
+  assert.equal(badOwner.errors.length, 1)
 
   // Format más nuevo no abre.
   const newerRows = encodeRows(new Map([['world', '{"format":99,"worldgen":4,"seed":7,"size":2048,"nextId":1,"worldMs":0,"dayTime":0.5}']]))
-  const newer = await openWasm(compiled!, validRules, empty, newerRows, salt, 100)
-  expect(newer.traps).toEqual([])
-  expect(newer.app.handle).toBe(0n)
-  expect(newer.errors[0]).toContain('más nueva')
+  const newer = await openWasm(compiled, validRules, empty, newerRows, salt, 100)
+  assert.deepEqual(newer.traps, [])
+  assert.equal(newer.app.handle, 0n)
+  assert.ok(newer.errors[0]?.includes('más nueva'))
 
   // Filas truncadas.
-  const truncated = await openWasm(compiled!, validRules, empty, new Uint8Array([5, 0, 65]), salt, 100)
-  expect(truncated.traps).toEqual([])
-  expect(truncated.app.handle).toBe(0n)
-  expect(truncated.errors.length).toBe(1)
+  const truncated = await openWasm(compiled, validRules, empty, new Uint8Array([5, 0, 65]), salt, 100)
+  assert.deepEqual(truncated.traps, [])
+  assert.equal(truncated.app.handle, 0n)
+  assert.equal(truncated.errors.length, 1)
 
   // `now` no finito y llamadas sobre handle 0.
-  const badNow = await openWasm(compiled!, validRules, empty, empty, salt, Number.NaN)
-  expect(badNow.traps).toEqual([])
-  expect(badNow.app.handle).toBe(0n)
+  const badNow = await openWasm(compiled, validRules, empty, empty, salt, Number.NaN)
+  assert.deepEqual(badNow.traps, [])
+  assert.equal(badNow.app.handle, 0n)
   badNow.app.send('amon_hosting_step', Number.NaN)
   badNow.app.send('amon_hosting_save')
   badNow.app.send('amon_hosting_stop')
-  expect(badNow.traps).toEqual([])
-})
+  assert.deepEqual(badNow.traps, [])
+}
+
+await checkRoundtrip()
+await checkHostileInputs()
+console.log('hosting.wasm ok (ida y vuelta + entradas hostiles)')

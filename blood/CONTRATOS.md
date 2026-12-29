@@ -77,7 +77,8 @@ worker.wasm:  amon_worker_init() -> u64 · amon_worker_message(h, data: [u8], bl
 Cualquiera arma una partida desde la página, sin instalar nada: el mismo `Game` corre en un Worker suyo y los amigos entran con un link, directo de navegador a navegador (WebRTC). El servidor de siempre no cambia. Medido en `hosting/pruebas/medir.ts`.
 
 ### Direcciones e identidad
-- **Sala:** 16 letras o cifras `a-z2-7`: base32 sin relleno de los primeros 10 bytes de SHA-256 del **secreto** (32 bytes al azar, de `Host.random_bytes`). El secreto queda en el navegador del anfitrión: con él, y solo con él, se vuelve a abrir la misma sala otro día. Lo calcula Blood: `crypto.subtle` no está en `http://192.168.x.x`.
+- **Sala:** 16 letras o cifras `a-z2-7`: base32 sin relleno de los primeros 10 bytes de SHA-256 del **secreto** (32 bytes al azar, de `crypto.getRandomValues` en `guardado.ts:randomHex`). El secreto queda en el navegador del anfitrión: con él, y solo con él, se vuelve a abrir la misma sala otro día. Lo calcula TypeScript en `guardado.ts:roomOfSecret` y `signal/rooms.ts:roomOfSecret` (con SHA-256 puro sin `crypto.subtle`, así anda también en `http://192.168.x.x`), con los mismos casos fijos que `ui/address.blood`.
+- **Creación en el navegador:** la pestaña «Crear partida» ofrece mundos de 2 × 2 km y 4 × 4 km (más PvP sí/no); 8 × 8 km queda para el servidor dedicado o de escritorio.
 - **Link:** `<página>/?sala=<sala>`. `<página>` es la que diga la presentación; si no dice, la de esta pestaña.
 - **Para el cliente es un servidor más:** `host` = `sala:<sala>`, `socket_url` = `amon-room:<sala>`, clave guardada en `amon.token.sala:<sala>`. Los mensajes son los mismos bytes. El puente decide: si la sala es la de esta página, va al Worker; si no, por WebRTC.
 - **Administrador:** la identidad del anfitrión (`identity_of` de su clave para esa sala) es la única en `Config.admins`.

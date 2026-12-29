@@ -112,6 +112,7 @@ mock_gfx() {
 launch "Blood: simulado de gfx"      with_db mock-gfx mock_gfx
 launch "Blood: simulado de nature"   with_db mock-nature bun blood/nature/pruebas/simulado.ts "$LOGS/glsl-nature"
 launch "Blood: simulado de entities" with_db mock-entities bun blood/entities/demo/simulado.ts "$LOGS/glsl-entities"
+launch "Blood: hosting.wasm"         bun blood/hosting/pruebas/verificar.ts
 gather
 
 # Miden tiempos: van solos.

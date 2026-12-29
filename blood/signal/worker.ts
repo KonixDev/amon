@@ -70,28 +70,43 @@ export class RoomObject {
     const server = pair[1]
     server.accept()
 
-    const line: Line = {
-      send: (text) => { server.send(text) },
-      close: (code, reason) => { server.close(code, reason) },
-    }
     let closed = false
-    const finish = (): void => {
+    const dropConnection = (): void => {
       if (closed) return
       closed = true
-      this.rooms.left(room, line)
       this.connections = Math.max(0, this.connections - 1)
       if (this.connections === 0 && this.timer !== null) {
         clearInterval(this.timer)
         this.timer = null
       }
     }
+    const line: Line = {
+      send: (text) => {
+        if (closed) return
+        server.send(text)
+      },
+      close: (code, reason) => {
+        const wasClosed = closed
+        dropConnection()
+        if (!wasClosed) {
+          try { server.close(code, reason) } catch { /* ya cerrado */ }
+        }
+      },
+    }
+    const finish = (): void => {
+      if (closed) return
+      dropConnection()
+      this.rooms.left(room, line)
+    }
 
     this.connections++
     if (this.timer === null) {
       this.timer = setInterval(() => { this.rooms.sweep() }, SWEEP_INTERVAL_MS)
     }
+    this.rooms.opened(room, line)
 
     server.addEventListener('message', (event) => {
+      if (closed) return
       if (typeof event.data !== 'string') {
         finish()
         try { server.close(1003, 'text-only') } catch { /* ya cerrado */ }

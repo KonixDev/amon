@@ -6,8 +6,10 @@ import { join } from 'node:path'
 import {
   DEFAULT_ICE,
   GUEST_TIMEOUT_MS,
+  IDLE_TIMEOUT_MS,
   MAX_GUEST_BYTES,
   MAX_GUEST_MESSAGES,
+  MAX_HOST_MESSAGE_BYTES,
   MAX_JOINS_PER_SEC,
   MAX_WAITING_GUESTS,
   Rooms,
@@ -16,7 +18,7 @@ import {
 } from './rooms.ts'
 import type { Line } from './rooms.ts'
 import { resolveClientFile, startServer } from './serve.ts'
-import worker from './worker.ts'
+import worker, { RoomObject } from './worker.ts'
 
 class FakeLine implements Line {
   readonly sent: unknown[] = []
@@ -284,4 +286,166 @@ test('worker.ts: /signal/info y ruteo por sala a Durable Object', async () => {
   expect(okRes.status).toBe(200)
   expect(await okRes.text()).toBe(`do:${room}`)
   expect(seen).toEqual([room])
+})
+
+test('presentación: rechazo en onHost/onTo/onDrop limpia estado al instante y sockets ociosos vencen en sweep', () => {
+  let now = 1_000
+  const secret = '99'.repeat(32)
+  const room = roomOfSecret(secret)!
+  const rooms = new Rooms(() => now)
+
+  // Socket ocioso que nunca manda host ni join vence al pasar IDLE_TIMEOUT_MS.
+  const idle = new FakeLine()
+  rooms.opened(room, idle)
+  expect(rooms.idleCount).toBe(1)
+  now += IDLE_TIMEOUT_MS - 1
+  rooms.sweep()
+  expect(idle.closed).toBe(false)
+  expect(rooms.idleCount).toBe(1)
+  now += 1
+  rooms.sweep()
+  expect(idle.closed).toBe(true)
+  expect(rooms.idleCount).toBe(0)
+
+  // Un amigo que manda to/drop/host queda removido al instante (no procesa tramas pipelined después).
+  const host = new FakeLine()
+  rooms.opened(room, host)
+  rooms.heard(room, host, JSON.stringify({ t: 'host', secret }))
+  expect(rooms.idleCount).toBe(0)
+
+  const g1 = new FakeLine()
+  rooms.opened(room, g1)
+  rooms.heard(room, g1, JSON.stringify({ t: 'join' }))
+  rooms.heard(room, g1, JSON.stringify({ t: 'to', id: 1, data: {} }))
+  expect(g1.closed).toBe(true)
+  expect(rooms.guestCount(room)).toBe(0)
+  expect(host.sent.at(-1)).toEqual({ t: 'gone', id: 1 })
+  // Trama pipelined después del rechazo: no llega al anfitrión.
+  const sentBefore = host.sent.length
+  rooms.heard(room, g1, JSON.stringify({ t: 'data', data: { candidate: { candidate: 'late' } } }))
+  expect(host.sent.length).toBe(sentBefore)
+
+  // Amigo 2 que manda drop también es removido al instante.
+  const g2 = new FakeLine()
+  rooms.heard(room, g2, JSON.stringify({ t: 'join' }))
+  rooms.heard(room, g2, JSON.stringify({ t: 'drop', id: 1 }))
+  expect(g2.closed).toBe(true)
+  expect(rooms.guestCount(room)).toBe(0)
+  expect(host.sent.at(-1)).toEqual({ t: 'gone', id: 2 })
+
+  // Anfitrión que manda to/drop/host inválido es removido junto con sus amigos pendientes.
+  const g3 = new FakeLine()
+  rooms.heard(room, g3, JSON.stringify({ t: 'join' }))
+  rooms.heard(room, host, JSON.stringify({ t: 'to', id: 0, data: {} }))
+  expect(host.closed).toBe(true)
+  expect(rooms.hasHost(room)).toBe(false)
+  expect(g3.closed).toBe(true)
+
+  // Anfitrión que manda host con secreto malo sobre su sala también queda removido.
+  const host2 = new FakeLine()
+  rooms.heard(room, host2, JSON.stringify({ t: 'host', secret }))
+  const g4 = new FakeLine()
+  rooms.heard(room, g4, JSON.stringify({ t: 'join' }))
+  rooms.heard(room, host2, JSON.stringify({ t: 'host', secret: '00'.repeat(32) }))
+  expect(host2.closed).toBe(true)
+  expect(rooms.hasHost(room)).toBe(false)
+  expect(g4.closed).toBe(true)
+
+  // Mensaje que excede MAX_HOST_MESSAGE_BYTES se rechaza antes de procesar.
+  const huge = new FakeLine()
+  rooms.heard(room, huge, 'a'.repeat(MAX_HOST_MESSAGE_BYTES + 1))
+  expect(huge.closed).toBe(true)
+})
+
+test('RoomObject: cierre iniciado por el servidor limpia connections/timer, ignora tramas posteriores y vence sockets ociosos', () => {
+  class FakeCfWs {
+    accepted = false
+    closed = false
+    closeCalls = 0
+    readonly sent: string[] = []
+    private listeners: Record<string, ((ev: { data: unknown }) => void)[]> = {}
+
+    accept(): void { this.accepted = true }
+    send(msg: string): void { this.sent.push(msg) }
+    close(): void { this.closed = true; this.closeCalls++ }
+    addEventListener(type: string, fn: (ev: { data: unknown }) => void): void {
+      (this.listeners[type] ??= []).push(fn)
+    }
+    emit(type: string, data?: unknown): void {
+      for (const fn of this.listeners[type] ?? []) fn({ data })
+    }
+  }
+
+  let lastServerWs: FakeCfWs | null = null
+  class FakeWebSocketPair {
+    0: FakeCfWs
+    1: FakeCfWs
+    constructor() {
+      this[0] = new FakeCfWs()
+      this[1] = new FakeCfWs()
+      lastServerWs = this[1]
+    }
+  }
+
+  const timers = new Map<number, { fn: () => void; cleared: boolean }>()
+  let nextTimerId = 1
+  const prevPair = (globalThis as { WebSocketPair?: unknown }).WebSocketPair
+  const prevSetInterval = globalThis.setInterval
+  const prevClearInterval = globalThis.clearInterval
+  const prevNow = Date.now
+  let fakeNow = 50_000
+
+  ;(globalThis as { WebSocketPair?: unknown }).WebSocketPair = FakeWebSocketPair
+  ;(globalThis as { setInterval: unknown }).setInterval = (fn: () => void) => {
+    const id = nextTimerId++
+    timers.set(id, { fn, cleared: false })
+    return id
+  }
+  ;(globalThis as { clearInterval: unknown }).clearInterval = (id: number) => {
+    const entry = timers.get(id)
+    if (entry) entry.cleared = true
+  }
+  Date.now = () => fakeNow
+
+  try {
+    const obj = new RoomObject()
+    const room = ROOM_CODE_VECTORS[0]![1]
+    const req = (): Request => new Request(`https://sig.ejemplo/signal/${room}`, { headers: { upgrade: 'websocket' } })
+
+    // 1. Cierre iniciado por el servidor (join en sala vacía) SIN que el peer devuelva 'close':
+    // debe limpiar connections y cancelar el setInterval de inmediato, e ignorar tramas pipelined.
+    obj.fetch(req())
+    const ws1 = lastServerWs!
+    expect(ws1.accepted).toBe(true)
+    expect(timers.size).toBe(1)
+    expect(timers.get(1)!.cleared).toBe(false)
+
+    ws1.emit('message', JSON.stringify({ t: 'join' }))
+    expect(ws1.closed).toBe(true)
+    expect(timers.get(1)!.cleared).toBe(true)
+
+    // Trama pipelined después del cierre del servidor: no debe enviar ni reabrir nada.
+    const sentAfterClose = ws1.sent.length
+    ws1.emit('message', JSON.stringify({ t: 'host', secret: ROOM_CODE_VECTORS[0]![0] }))
+    expect(ws1.sent.length).toBe(sentAfterClose)
+    // Si más tarde llega el evento 'close' del peer, no vuelve a cerrar ni corrompe el conteo.
+    ws1.emit('close')
+    expect(ws1.closeCalls).toBe(1)
+
+    // 2. Socket ocioso que nunca envía host ni join: el sweep lo cierra tras IDLE_TIMEOUT_MS y limpia el timer.
+    obj.fetch(req())
+    const ws2 = lastServerWs!
+    expect(timers.size).toBe(2)
+    expect(timers.get(2)!.cleared).toBe(false)
+
+    fakeNow += IDLE_TIMEOUT_MS + 1
+    timers.get(2)!.fn()
+    expect(ws2.closed).toBe(true)
+    expect(timers.get(2)!.cleared).toBe(true)
+  } finally {
+    ;(globalThis as { WebSocketPair?: unknown }).WebSocketPair = prevPair
+    globalThis.setInterval = prevSetInterval
+    globalThis.clearInterval = prevClearInterval
+    Date.now = prevNow
+  }
 })

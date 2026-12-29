@@ -12,6 +12,7 @@ export const DEFAULT_ICE: readonly string[] = [
 export const MAX_GUEST_BYTES = 16_384
 export const MAX_GUEST_MESSAGES = 64
 export const GUEST_TIMEOUT_MS = 60_000
+export const IDLE_TIMEOUT_MS = 15_000
 export const MAX_WAITING_GUESTS = 16
 export const MAX_JOINS_PER_SEC = 5
 export const MAX_HOST_MESSAGE_BYTES = 16_384
@@ -159,25 +160,43 @@ function safeClose(line: Line, code?: number, reason?: string): void {
 
 export class Rooms {
   private readonly rooms = new Map<string, Room>()
+  private readonly idle = new Map<Line, { room: string; at: number }>()
 
   constructor(private readonly now: () => number = () => Date.now()) {}
 
   get roomCount(): number { return this.rooms.size }
 
+  get idleCount(): number { return this.idle.size }
+
   guestCount(name: string): number { return this.rooms.get(name)?.guests.size ?? 0 }
 
   hasHost(name: string): boolean { return this.rooms.get(name)?.host !== null && this.rooms.has(name) }
 
-  heard(name: string, line: Line, text: string): void {
+  /** Registra un socket recién abierto antes de mandar `host` o `join`, para cerrarlo si queda ocioso. */
+  opened(name: string, line: Line): void {
     if (!isValidRoom(name)) {
       safeClose(line, 1008, 'room')
       return
     }
+    this.idle.set(line, { room: name, at: this.now() })
+  }
+
+  heard(name: string, line: Line, text: string): void {
+    if (!isValidRoom(name)) {
+      this.idle.delete(line)
+      safeClose(line, 1008, 'room')
+      return
+    }
+    this.idle.delete(line)
     const now = this.now()
     const room = this.rooms.get(name)
     const guest = room?.guestByLine.get(line)
-    const size = encoder.encode(text).byteLength
 
+    if (text.length === 0 || text.length > MAX_HOST_MESSAGE_BYTES) {
+      this.rejectLine(name, line, guest)
+      return
+    }
+    const size = encoder.encode(text).byteLength
     if (size === 0 || size > MAX_HOST_MESSAGE_BYTES) {
       this.rejectLine(name, line, guest)
       return
@@ -199,9 +218,9 @@ export class Rooms {
     if (kind === 'host') {
       this.onHost(name, line, guest, parsed['secret'])
     } else if (kind === 'to') {
-      this.onTo(room, line, guest, parsed['id'], parsed['data'])
+      this.onTo(name, room, line, guest, parsed['id'], parsed['data'])
     } else if (kind === 'drop') {
-      this.onDrop(room, line, guest, parsed['id'])
+      this.onDrop(name, room, line, guest, parsed['id'])
     } else if (kind === 'join') {
       this.onJoin(name, line, guest, size, now)
     } else if (kind === 'data') {
@@ -212,6 +231,7 @@ export class Rooms {
   }
 
   left(name: string, line: Line): void {
+    this.idle.delete(line)
     const room = this.rooms.get(name)
     if (!room) return
     if (room.host === line) {
@@ -231,23 +251,30 @@ export class Rooms {
   }
 
   sweep(at: number = this.now()): void {
+    for (const [line, info] of [...this.idle]) {
+      if (at - info.at >= IDLE_TIMEOUT_MS) {
+        this.idle.delete(line)
+        safeClose(line, 1000, 'timeout')
+      }
+    }
     for (const [name, room] of this.rooms) {
       this.sweepRoom(room, at)
       if (!room.host && room.guests.size === 0) this.rooms.delete(name)
     }
   }
 
-  private rejectLine(name: string, line: Line, guest: Guest | undefined): void {
+  private rejectLine(name: string, line: Line, guest: Guest | undefined, reason = 'bad-message'): void {
+    this.idle.delete(line)
     if (guest) {
       this.removeGuest(name, guest, true)
-      safeClose(line, 1008, 'bad-message')
+      safeClose(line, 1008, reason)
       return
     }
     const room = this.rooms.get(name)
     if (room?.host === line) {
       this.left(name, line)
     }
-    safeClose(line, 1008, 'bad-message')
+    safeClose(line, 1008, reason)
   }
 
   private removeGuest(name: string, guest: Guest, notifyHost: boolean): void {
@@ -273,8 +300,7 @@ export class Rooms {
 
   private onHost(name: string, line: Line, guest: Guest | undefined, secret: unknown): void {
     if (guest || typeof secret !== 'string' || roomOfSecret(secret) !== name) {
-      if (guest) this.removeGuest(name, guest, true)
-      safeClose(line, 1008, 'secret')
+      this.rejectLine(name, line, guest, 'secret')
       return
     }
     let room = this.rooms.get(name)
@@ -299,18 +325,18 @@ export class Rooms {
     safeSend(line, { t: 'ready' })
   }
 
-  private onTo(room: Room | undefined, line: Line, guest: Guest | undefined, id: unknown, data: unknown): void {
+  private onTo(name: string, room: Room | undefined, line: Line, guest: Guest | undefined, id: unknown, data: unknown): void {
     if (guest || !room || room.host !== line || !isPositiveId(id) || !isRecord(data)) {
-      safeClose(line, 1008, 'bad-to')
+      this.rejectLine(name, line, guest, 'bad-to')
       return
     }
     const target = room.guests.get(id)
     if (target) safeSend(target.line, { t: 'data', data })
   }
 
-  private onDrop(room: Room | undefined, line: Line, guest: Guest | undefined, id: unknown): void {
+  private onDrop(name: string, room: Room | undefined, line: Line, guest: Guest | undefined, id: unknown): void {
     if (guest || !room || room.host !== line || !isPositiveId(id)) {
-      safeClose(line, 1008, 'bad-drop')
+      this.rejectLine(name, line, guest, 'bad-drop')
       return
     }
     const target = room.guests.get(id)
