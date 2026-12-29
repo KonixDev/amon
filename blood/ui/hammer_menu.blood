@@ -14,26 +14,73 @@ priv fn open_menu(mut d: Dom, key: u32, class: str, label: str) {
     d.attr("role", "dialog")
     d.attr("aria-label", label)
 }
+priv fn open_radial_menu(mut d: Dom, key: u32, hold: bool, class: str, label: str) {
+    open_back(mut d, if hold { "panel-back radial-back radial-hold" } else { "panel-back radial-back" }, key)
+    d.open("section", class)
+    d.attr("role", "dialog")
+    d.attr("aria-label", label)
+}
 priv fn close_menu(mut d: Dom, s: UiState) {
     d.close()
     draw_panel_notice(mut d, s)
     d.close()
 }
 
-/// Menú de piezas del plano: se abre y se cierra con la misma tecla que el martillo.
-priv fn draw_plan_menu(mut d: Dom, s: UiState) {
-    open_menu(mut d, 21, "action-menu plan-menu", PlanText.TITLE)
-    d.leaf("h2", "", PlanText.TITLE)
-    d.open("div", "plan-grid")
-    for i in 0u64..11 {
-        let piece = PLAN_PIECES[i]
-        open_button(mut d, "", 0, act(Act.PIECE, piece.to_u32()))
-        d.pressed(piece == s.piece)
-        d.text(piece_name(piece))
+/// Ángulo de la opción `index` sobre `count`, empezando a las 12 en punto y en sentido horario.
+priv fn radial_angle(index: u64, count: u64) -> f64 {
+    let n = if count == 0 { 1 } else { count }
+    -std.f64.PI / 2.0 + index.to_f64() * (std.f64.TAU / n.to_f64())
+}
+
+priv fn place_radial(mut d: Dom, index: u64, count: u64, radius_pct: f64) {
+    let a = radial_angle(index, count)
+    d.style("left", "${number_text(50.0 + a.cos() * radius_pct)}%")
+    d.style("top", "${number_text(50.0 + a.sin() * radius_pct)}%")
+}
+
+/// Zona muerta central, aguja direccional y punto del cursor virtual en modo clic derecho mantenido.
+priv fn draw_radial_cursor(mut d: Dom, r: RadialState) {
+    if !r.hold { return }
+    d.leaf("div", "radial-deadzone", "")
+    if r.selected.is_some() && r.x.hypot(r.y) >= RADIAL_DEADZONE {
+        let a = r.y.atan2(r.x) + std.f64.PI / 2.0
+        d.open("i", "radial-aim")
+        d.style("transform", "rotate(${number_text(a)}rad)")
         d.close()
     }
+    d.open("i", if r.selected.is_some() { "radial-cursor active" } else { "radial-cursor" })
+    d.style("--x", "${number_text(r.x)}px")
+    d.style("--y", "${number_text(r.y)}px")
     d.close()
-    d.leaf("p", "menu-note", PlanText.HELP)
+}
+
+/// Rueda radial de piezas del plano: clic derecho mantenido (o Q como respaldo).
+priv fn draw_plan_menu(mut d: Dom, s: UiState) {
+    open_radial_menu(mut d, 21, s.radial.hold, "radial-menu plan-menu plan-radial", PlanText.TITLE)
+    d.leaf("div", "radial-ring", "")
+    let total = PLAN_PIECES.len()
+    for i in 0u64..total {
+        let piece = PLAN_PIECES[i]
+        let hovered = s.radial.hold && s.radial.selected == .Some(i.to_u8())
+        open_button(mut d, if hovered { "radial-opt plan-opt hovered" } else { "radial-opt plan-opt" }, piece.to_u32(), act(Act.PIECE, piece.to_u32()))
+        d.pressed(piece == s.piece)
+        place_radial(mut d, i, total, 41.5)
+        d.leaf("span", "", piece_name(piece))
+        d.close()
+    }
+    d.open("div", "radial-hub")
+    if s.radial.hold && s.radial.selected is .Some(idx) && idx.to_u64() < total {
+        let chosen = PLAN_PIECES[idx.to_u64()]
+        d.leaf("h2", "", piece_name(chosen))
+        draw_costs(mut d, plan_piece_costs(chosen, s.inventory))
+        d.leaf("p", "radial-hint ready", PlanText.RELEASE_PICK)
+    } else {
+        d.leaf("h2", "", PlanText.TITLE)
+        d.leaf("p", "radial-current", piece_name(s.piece))
+        d.leaf("p", "radial-hint", if s.radial.hold { PlanText.HOLD_HINT } else { PlanText.HELP })
+    }
+    d.close()
+    draw_radial_cursor(mut d, s.radial)
     close_menu(mut d, s)
 }
 
@@ -51,21 +98,69 @@ priv fn draw_costs(mut d: Dom, lines: Vec<CostLine>) {
     d.close()
 }
 
-/// Título de una opción y, al lado, por qué no se puede.
-priv fn draw_option_top(mut d: Dom, title: str, why: str, class: str) {
-    d.open("div", "opt-top")
-    d.leaf("strong", "", title)
-    if !why.is_empty() { d.leaf("span", class, why) }
-    d.close()
+priv fn hammer_opt_title(action: HammerAction) -> str {
+    match action {
+        .Upgrade(tier) => HammerText.upgrade_to(tier_name(tier))
+        .Repair => HammerText.REPAIR
+        .Demolish => HammerText.DEMOLISH
+    }
 }
 
-/// Menú del martillo sobre la pieza mirada: mejorar, reparar y demoler (manteniendo apretado).
+/// Rueda radial del martillo sobre la pieza mirada: mejorar, reparar y demoler.
 priv fn draw_hammer_menu(mut d: Dom, v: ViewState, s: UiState, piece: amon.protocol.BuildPiece) {
     let plan = hammer_options(piece, s.inventory, s.claim.state)
+    let opts = hammer_radial_options(plan)
+    let total = opts.len()
     let ratio = if plan.max_hp > 0 { (plan.hp.to_f64() / plan.max_hp.to_f64()).min(1.0) } else { 1.0 }
-    open_menu(mut d, 22, "action-menu hammer-menu", piece_name(piece.piece))
-    d.open("header", "hammer-head")
-    d.open("div", "")
+    open_radial_menu(mut d, 22, s.radial.hold, "radial-menu hammer-menu hammer-radial", piece_name(piece.piece))
+    d.leaf("div", "radial-ring", "")
+    for i in 0u64..total {
+        let opt = opts[i]
+        let hovered = s.radial.hold && s.radial.selected == .Some(i.to_u8())
+        match opt.action {
+            .Upgrade(tier) => {
+                let cls = if opt.reason.is_none() {
+                    if hovered { "radial-opt hammer-opt ready hovered" } else { "radial-opt hammer-opt ready" }
+                } else if hovered { "radial-opt hammer-opt hovered" } else { "radial-opt hammer-opt" }
+                open_button(mut d, cls, tier.to_u32(), act(Act.UPGRADE, tier.to_u32()))
+                d.flag("disabled", opt.reason.is_some())
+                place_radial(mut d, i, total, 39.5)
+                if !opt.cost.is_empty() { item_icon(mut d, opt.cost[0].item) }
+                d.leaf("strong", "", HammerText.upgrade_to(tier_name(tier)))
+                if !opt.cost.is_empty() {
+                    let c = opt.cost[0]
+                    d.leaf("span", if c.missing > 0 { "radial-cost lacks" } else { "radial-cost" }, CraftingText.has(c.have, c.count))
+                } else if opt.reason is .Some(why) {
+                    d.leaf("span", "why lacks", HammerText.reason(why))
+                }
+                d.close()
+            }
+            .Repair => {
+                let cls = if opt.reason.is_none() {
+                    if hovered { "radial-opt hammer-opt ready hovered" } else { "radial-opt hammer-opt ready" }
+                } else if hovered { "radial-opt hammer-opt hovered" } else { "radial-opt hammer-opt" }
+                open_button(mut d, cls, 100, act(Act.REPAIR, 0))
+                d.flag("disabled", opt.reason.is_some())
+                place_radial(mut d, i, total, 39.5)
+                d.leaf("strong", "", HammerText.REPAIR)
+                if !opt.cost.is_empty() {
+                    let c = opt.cost[0]
+                    d.open("span", if c.missing > 0 { "radial-cost lacks" } else { "radial-cost" })
+                    item_icon(mut d, c.item)
+                    d.text(CraftingText.has(c.have, c.count))
+                    d.close()
+                } else if opt.reason is .Some(why) {
+                    d.leaf("span", if why == .Full { "why" } else { "why lacks" }, HammerText.reason(why))
+                }
+                d.close()
+            }
+            .Demolish => {
+                draw_demolish_radial(mut d, opt.reason, !s.radial.hold && v.holding.is_some(), hovered, s.radial.hold, i, total)
+            }
+        }
+    }
+    d.open("div", "radial-hub")
+    d.open("header", "radial-head")
     d.leaf("h2", "", piece_name(piece.piece))
     if plan.is_structure { d.leaf("span", "tier-tag", tier_name(piece.tier)) }
     d.close()
@@ -77,39 +172,44 @@ priv fn draw_hammer_menu(mut d: Dom, v: ViewState, s: UiState, piece: amon.proto
     d.close()
     d.close()
     d.close()
-    d.close()
-    d.open("div", "hammer-list")
-    for up in plan.upgrades {
-        open_button(mut d, if up.reason.is_none() { "hammer-opt ready" } else { "hammer-opt" }, up.tier.to_u32(), act(Act.UPGRADE, up.tier.to_u32()))
-        d.flag("disabled", up.reason.is_some())
-        draw_option_top(mut d, HammerText.upgrade_to(tier_name(up.tier)), if up.reason is .Some(why) { HammerText.reason(why) } else { "" }, "why lacks")
-        draw_costs(mut d, up.cost)
-        d.close()
+    if s.radial.hold && s.radial.selected is .Some(idx) && idx.to_u64() < total {
+        let picked = opts[idx.to_u64()]
+        d.leaf("strong", "radial-picked", hammer_opt_title(picked.action))
+        draw_costs(mut d, picked.cost)
+        if picked.reason is .Some(why) {
+            d.leaf("p", if why == .Full { "radial-status" } else { "radial-status lacks" }, HammerText.reason(why))
+        } else {
+            match picked.action {
+                .Upgrade(_) => { d.leaf("p", "radial-hint ready", HammerText.RELEASE_UPGRADE) }
+                .Repair => { d.leaf("p", "radial-hint ready", HammerText.RELEASE_REPAIR) }
+                .Demolish => {
+                    d.leaf("p", "radial-hint danger", HammerText.RELEASE_DEMOLISH)
+                    d.leaf("small", "radial-sub", HammerText.DEMOLISH_NOTE)
+                }
+            }
+        }
+    } else {
+        if plan.max_tier { d.leaf("p", "radial-status", HammerText.reason(.MaxTier)) }
+        d.leaf("p", "radial-hint", if s.radial.hold { HammerText.HOLD_HINT } else { HammerText.CLICK_HINT })
     }
-    if plan.max_tier {
-        d.open("div", "hammer-opt muted")
-        draw_option_top(mut d, HammerText.reason(.MaxTier), "", "")
-        d.close()
-    }
-    open_button(mut d, if plan.repair.is_none() { "hammer-opt ready" } else { "hammer-opt" }, 100, act(Act.REPAIR, 0))
-    d.flag("disabled", plan.repair.is_some())
-    draw_option_top(mut d, HammerText.REPAIR, if plan.repair is .Some(why) { HammerText.reason(why) } else { "" },
-        if plan.repair == .Some(.Full) { "why" } else { "why lacks" })
-    draw_costs(mut d, plan.repair_cost)
     d.close()
-    if plan.can_demolish { draw_demolish(mut d, plan.demolish, v.holding.is_some()) }
-    d.close()
+    draw_radial_cursor(mut d, s.radial)
     close_menu(mut d, s)
 }
 
-priv fn draw_demolish(mut d: Dom, reason: Option<HammerReason>, holding: bool) {
-    d.open_key("button", if holding { "hammer-opt demolish holding" } else { "hammer-opt demolish" }, 101)
+priv fn draw_demolish_radial(mut d: Dom, reason: Option<HammerReason>, holding: bool, hovered: bool, hold_mode: bool, index: u64, total: u64) {
+    let cls = if holding {
+        if hovered { "radial-opt hammer-opt demolish holding hovered" } else { "radial-opt hammer-opt demolish holding" }
+    } else if hovered { "radial-opt hammer-opt demolish hovered" } else { "radial-opt hammer-opt demolish" }
+    d.open_key("button", cls, 101)
     d.attr("type", "button")
     d.flag("disabled", reason.is_some())
     d.on(On.PRESS, act(Act.DEMOLISH, 0))
-    if reason is .Some(why) { draw_option_top(mut d, HammerText.DEMOLISH, HammerText.reason(why), "why lacks") }
-    else { draw_option_top(mut d, HammerText.DEMOLISH, HammerText.HOLD_DEMOLISH, "why") }
-    d.leaf("small", "", HammerText.DEMOLISH_NOTE)
+    place_radial(mut d, index, total, 39.5)
+    d.leaf("strong", "", HammerText.DEMOLISH)
+    if reason is .Some(why) { d.leaf("span", "why lacks", HammerText.reason(why)) }
+    else if !hold_mode { d.leaf("small", "", HammerText.HOLD_DEMOLISH) }
+    else { d.leaf("small", "", HammerText.DEMOLISH_NOTE) }
     if holding {
         d.open("i", "hold-bar")
         d.style("animation-duration", "${number_text(DEMOLISH_HOLD_MS)}ms")

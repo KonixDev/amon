@@ -225,6 +225,7 @@ pub fn Game.end(mut g: Game, move error: Option<amon.ui.EntryError>) {
     g.ui.lifting = false
     g.ui.hammer_target = .None
     g.ui.menu_piece = .None
+    g.ui.radial = amon.ui.RadialState {}
     g.ui.death = .None
 }
 
@@ -300,7 +301,8 @@ pub fn Game.welcome(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
     for i in 0..g.scene.world.views.len() { for id in g.resources.keys_view() { g.scene.world.views[i].set_resource(id, 255) } }
     g.resources.clear()
     g.scenery_until = now + SCENERY_SYNC_MS
-    if g.ui.panel == .Hammer || g.ui.panel == .Lock || g.ui.panel == .Code || g.ui.panel == .Shop { g.close_panel(false) }
+    if g.ui.panel == .Hammer || g.ui.panel == .Plan || g.ui.panel == .Lock || g.ui.panel == .Code || g.ui.panel == .Shop { g.close_panel(false) }
+    g.ui.radial = amon.ui.RadialState {}
     g.ui.retry = 0
     g.ui.death = .None
     g.ui.target = .None
@@ -422,7 +424,7 @@ pub fn Game.act(mut g: Game, action: Action, now: f64) {
             else { g.select((g.fire.slot + (if forward { 1 } else { 5 })) % 6, now) }
         }
         .Piece => {
-            if panel == .Plan || panel == .Hammer { g.close_panel(true) }
+            if panel == .Plan || panel == .Hammer { g.close_panel(!g.ui.radial.hold) }
             else if panel != .None { return }
             else if g.fire.item == amon.protocol.ItemId.BUILDING_PLAN { g.open_panel(.Plan, now) }
             else if g.fire.item == amon.protocol.ItemId.HAMMER && g.ui.hammer_target.is_some() {
@@ -459,8 +461,79 @@ pub fn Game.open_panel(mut g: Game, panel: amon.ui.Panel, now: f64) {
     g.ui.crafting = false
     g.ui.code = .None
     g.ui.menu_piece = .None
+    g.ui.radial = amon.ui.RadialState {}
     if panel == .Inventory { g.find_workbench(now, true) }
     g.lock = .Some(false)
+}
+
+/// Abre la rueda radial manteniendo clic derecho, sin soltar Pointer Lock.
+pub fn Game.open_radial(mut g: Game, now: f64) -> bool {
+    if !g.running || g.dead || g.ui.panel != .None { return false }
+    if g.fire.item == amon.protocol.ItemId.BUILDING_PLAN {
+        g.controls.open_map()
+        g.drop_lift()
+        g.stop_prying(true, now)
+        g.strikes.eager_until = -1.0
+        g.ui.panel = .Plan
+        g.ui.crafting = false
+        g.ui.code = .None
+        g.ui.menu_piece = .None
+        g.ui.radial = amon.ui.RadialState { hold: true }
+        return true
+    }
+    if g.fire.item == amon.protocol.ItemId.HAMMER {
+        let .Some(piece) = g.ui.hammer_target else { return false }
+        g.controls.open_map()
+        g.drop_lift()
+        g.stop_prying(true, now)
+        g.strikes.eager_until = -1.0
+        g.ui.panel = .Hammer
+        g.ui.crafting = false
+        g.ui.code = .None
+        g.ui.menu_piece = .Some(piece)
+        g.ui.radial = amon.ui.RadialState { hold: true }
+        return true
+    }
+    false
+}
+
+/// Desplaza el cursor virtual de la rueda radial sin rotar la cámara.
+pub fn Game.move_radial(mut g: Game, dx: f64, dy: f64) {
+    if !g.ui.radial.hold { return }
+    if !(dx.abs() <= 600.0 && dy.abs() <= 600.0) { return }
+    let (nx, ny) = amon.ui.radial_clamp(g.ui.radial.x + dx, g.ui.radial.y + dy)
+    g.ui.radial.x = nx
+    g.ui.radial.y = ny
+    let count: u64 = if g.ui.panel == .Plan {
+        amon.ui.PLAN_PIECES.len()
+    } else if g.ui.panel == .Hammer && g.ui.menu_piece is .Some(piece) {
+        amon.ui.hammer_radial_options(amon.ui.hammer_options(piece, g.ui.inventory, g.ui.claim.state)).len()
+    } else {
+        0
+    }
+    g.ui.radial.selected = amon.ui.radial_pick(nx, ny, count)
+}
+
+/// Ejecuta la opción resaltada al soltar el clic derecho y cierra la rueda sin perder Pointer Lock.
+pub fn Game.confirm_radial(mut g: Game) {
+    if !g.ui.radial.hold { return }
+    if g.ui.panel == .Plan {
+        if g.ui.radial.selected is .Some(idx) && idx.to_u64() < amon.ui.PLAN_PIECES.len() {
+            g.set_piece(amon.ui.PLAN_PIECES[idx.to_u64()])
+        }
+    } else if g.ui.panel == .Hammer && g.ui.menu_piece is .Some(piece) {
+        if g.ui.radial.selected is .Some(idx) {
+            let opts = amon.ui.hammer_radial_options(amon.ui.hammer_options(piece, g.ui.inventory, g.ui.claim.state))
+            if idx.to_u64() < opts.len() && opts[idx.to_u64()].reason.is_none() {
+                match opts[idx.to_u64()].action {
+                    .Upgrade(tier) => { let _ = g.send(.Upgrade { piece_id: piece.id, tier }) }
+                    .Repair => { let _ = g.send(.Repair { piece_id: piece.id }) }
+                    .Demolish => { let _ = g.send(.Demolish { piece_id: piece.id }) }
+                }
+            }
+        }
+    }
+    g.close_panel(false)
 }
 
 /// De una página a otra sin volver al juego. Irse del inventario cierra lo que estuviera abierto; pasar a fabricar, no.
@@ -483,6 +556,7 @@ pub fn Game.close_panel(mut g: Game, resume: bool) {
     g.ui.crafting = false
     g.ui.code = .None
     g.ui.menu_piece = .None
+    g.ui.radial = amon.ui.RadialState {}
     if !g.dead { g.controls.pause(false) }
     if resume && !g.dead { g.resume() }
 }
@@ -846,6 +920,9 @@ pub fn Game.step(mut g: Game, now: f64) {
         // Con la antorcha no se apunta: el clic derecho la prende y la apaga.
         buttons &= ~amon.protocol.Button.AIM
         if other { g.turn_torch(now) }
+    } else if g.fire.item == amon.protocol.ItemId.HAMMER || g.fire.item == amon.protocol.ItemId.BUILDING_PLAN {
+        // Con martillo o plano el clic derecho abre la rueda radial, no apunta.
+        buttons &= ~amon.protocol.Button.AIM
     }
     g.falling = if g.predictor.state.grounded { 0.0 } else { std.f64.max(-g.predictor.state.vy, 0.0) }
     let sent = g.predictor.step(buttons, g.controls.yaw, g.controls.pitch, mut g.scene.world, mut g.scratch)
@@ -1027,6 +1104,7 @@ pub fn Game.update_target(mut g: Game, eye: Aim, now: f64) {
     }
     g.ui.hammer_target = hammered
     if g.ui.panel == .Hammer && g.fire.item != amon.protocol.ItemId.HAMMER { g.close_panel(false) }
+    if g.ui.panel == .Plan && g.fire.item != amon.protocol.ItemId.BUILDING_PLAN { g.close_panel(false) }
     g.hold_prying(now)
     let .Some(lift) = g.lift else { return }
     let same = if target is .Some(t) { t.id == lift.id } else { false }
