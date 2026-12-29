@@ -200,6 +200,44 @@ Todo esto existe solo en Blood; los números son de `protocol/enums.blood`.
 - **Protocolo 11.** Volar es `PlayerState.flying`. Servidor → cliente: 110 `Flying { on: bool }`, solo a quien vuela y cada vez que cambia, así predice lo mismo que el servidor. Ningún mensaje del cliente lo pide. 12 m/s, 36 con correr; saltar sube y agacharse baja; atraviesa todo menos el suelo y no pasa de 400 m de alto.
 - **Invencible** es `Player.god`: corta en `hurt_zone`, y `step_survival` lo deja como nuevo cada segundo, sin hambre, frío, sangrado ni radiación. Todo daño nuevo a un jugador pasa por ahí o mira `god`.
 
+### Panel de administrador (Protocolo 18)
+El servidor valida siempre si la identidad conectada figura en `Config.admins` (en partidas en el navegador, el anfitrión ya está en `Config.admins`). Los comandos de texto `/...` y la consola siguen funcionando igual sin cambios de compatibilidad.
+
+| Id | Sentido | Mensaje | Campos | Ritmo (ráfaga) |
+|---|---|---|---|---|
+| 41 | Cliente → servidor | `Admin` | `action: u8` (`AdminAction`, 1–15), `target: u32`, `a: u32`, `b: u32`, `x: f32`, `z: f32`, `text: str` (≤ 200 UTF-16) | 10 (20) |
+| 113 | Servidor → cliente | `AdminState` | `is_admin: bool`, `god: bool`, `flying: bool`, `players` lista (≤ 250 `MAX_ADMIN_PLAYERS`) `{ id: u32, flags: u8 (AdminFlag: 1 flying, 2 god), name: str ≤ 24 }` | – |
+
+- **`AdminState` (113):** se envía al entrar (`Game.enter`, después de `Worn`) a todos los jugadores —a los no-administradores con `is_admin: false, god: false, flying: false, players: []`— y al cierre del paso a los administradores conectados cada vez que cambia la lista (entrar, desconectarse, `kick`/`ban`) o el estado `flying`/`god` (por `Admin`, `/fly`, `/god` o consola). La lista viaja ordenada por `id` ascendente.
+- **Respuesta a `Admin` (41):** `ActionResult { action: 41 (ActionKind.ADMIN), code }` más el aviso correspondiente por `ChatMsg` (`ChatKind.SYSTEM`, salvo `SAVE` que avisa cuando termina el guardado). Un cliente que no es administrador recibe `ActionCode.NOT_AUTHORIZED` + `ChatMsg` con `Texts.NOT_ADMIN` y no modifica nada.
+- **Destinatarios especiales:** `ADMIN_ALL = 0xFFFF_FFFF` solo vale en `GIVE`, `GIVE_ARM` y `GIVE_KIT` (y en `EVENT`, igual que `ADMIN_NONE = 0`, significa «sin jugador»). En `KICK` y `BAN`, `target == 0`, `ADMIN_ALL` o el propio jugador devuelven `ActionCode.INVALID` + `Texts.CANNOT_KICK_SELF` (sin cerrar la conexión; `/kick` y `/ban` del chat/consola conservan el comportamiento previo).
+
+| `AdminAction` | Id | Parámetros y efecto |
+|---|---|---|
+| `GIVE` | 1 | `a` = `ItemId` válido (`max_stack > 0`, ≠ `NONE`/`PARCEL`), `b` = 1–30000; `target` = id concreto o `ADMIN_ALL`. |
+| `GIVE_ARM` | 2 | `a` = `ItemId` de arma a distancia (`ranged_of`), `b` = munición (0 = defecto, o 1–30000); `target` = id concreto o `ADMIN_ALL`. Munición por defecto: `ARROW` 64, `SHELL` 48, `AMMO_9MM` 120, `AMMO_762` 120 (otra: 60). |
+| `GIVE_KIT` | 3 | `a` = `AdminKit` (0–5); `target` = id concreto o `ADMIN_ALL`. |
+| `FLY` | 4 | `target` = id concreto; invierte `state.flying`, manda `Flying` y actualiza `AdminState`. |
+| `GOD` | 5 | `target` = id concreto; invierte `god` (si prende vivo: `make_whole` + `Notice.BODY`) y actualiza `AdminState`. |
+| `TELEPORT` | 6 | `target` = id concreto; `b = 0` → coordenadas `x, z`; `b = 1` → `a` = `SiteKind` (0–17), al edificio más cercano por el frente a `radius + 10` m probando 16 giros. |
+| `KICK` | 7 | `target` = id concreto distinto del emisor (`game.kick`). |
+| `BAN` | 8 | `target` = id concreto distinto del emisor (`game.ban`). |
+| `TIME` | 9 | `a` = minutos del día 0–1439 (`game.set_day_time(a / 1440.0)`). |
+| `EVENT` | 10 | `a` = `AdminEvent` (0 `drop`, 1 `signal`, 2 `crate`, 3 `start`, 4 `clear`); `target` = 0/`ADMIN_ALL` o id concreto existente. |
+| `ANIMAL` | 11 | `target` = id concreto; `a` = `AnimalKind` (1–7), `b` = 1–60 (`MAX_CALLED`). |
+| `SAVE` | 12 | `game.ask_save()` y agrega al emisor a `save_asked_by` (sin aviso inmediato; llega `Texts.SAVED` al guardar). |
+| `SAY` | 13 | `text.trim()` no vacío y ≤ 200 UTF-16; difunde `game.core.say`. |
+| `TP_TO_PLAYER` | 14 | `target` = id concreto distinto del emisor; lleva al emisor a la posición del target. |
+| `BRING_PLAYER` | 15 | `target` = id concreto distinto del emisor; trae al target a la posición del emisor. |
+
+- **Kits (`AdminKit`):**
+  - `0` Combate (`COMBAT`): `AssaultRifle` ×1, `Ammo762` ×120, `MetalVest` ×1, `Medkit` ×1, `Bandage` ×3.
+  - `1` Cercano (`MELEE`): `Shotgun` ×1, `Shell` ×24, `Pistol9mm` ×1, `Ammo9mm` ×60, `Bandage` ×3.
+  - `2` Francotirador (`SNIPER`): `BoltRifle` ×1, `Ammo762` ×40.
+  - `3` Construcción (`BUILD`): `BuildingPlan` ×1, `Hammer` ×1, `Wood` ×500, `Stone` ×300, `Metal` ×200, `ToolCupboard` ×1, `CodeLock` ×1, `SleepingBag` ×1.
+  - `4` Asalto (`ASSAULT`): `ExplosiveCharge` ×3, `HomemadeBomb` ×2, `AssaultRifle` ×1, `Ammo762` ×120.
+  - `5` Exploración (`EXPLORE`): `GreenCard` ×1, `BlueCard` ×1, `RedCard` ×1, `Fuse` ×3, `Torch` ×1, `Can` ×3, `Canteen` ×1.
+
 ## Movimiento
 Lo que Blood suma al punto 6 de `docs/CONTRATOS.md`; las reglas y sus números, en `sim/player.blood`.
 - **Protocolo 17**, sin mensajes ni campos nuevos: posición, velocidad y `flags` siguen alcanzando para retomar. Los ocho bits están en uso, así que lo nuevo son combinaciones que antes no salían, y se leen con `amon.protocol.motion_of`: `RUNNING|CROUCHING` = se desliza; `RUNNING|IN_WATER` = trepa; con `GROUNDED` además, recién salido de un borde (solo en el estado propio). Quien mire `RUNNING` o `IN_WATER` sueltos tiene que descartar primero esos tres.

@@ -47,6 +47,7 @@ priv fn client_samples() -> Vec<ClientMessage> {
         .Wear { place: 3, slot: 29 },
         .TakeAll,
         .SwingStart,
+        .Admin { action: AdminAction.GIVE, target: ADMIN_ALL, a: ItemId.WOOD.to_u32(), b: 100, x: 12.5, z: -34.25, text: "aviso" },
     ]
 }
 
@@ -125,6 +126,10 @@ priv fn server_samples() -> Vec<ServerMessage> {
         .Doing { id: 4294967295, act: PlayerAct.USE, arg: ItemId.ROAST_MEAT },
         .Events([EventMark { id: i.to_u32(), kind: EventKind.DROP, phase: EventPhase.COUNTING, x: -1024.5, z: 77.25, radius: 150.0, left_ms: 900000 } for i in 0..MAX_EVENTS]),
         .Flight { id: 4, kind: EntityKind.PLANE, from: POS, to: Vec3 { x: -1500.5, y: 200.0, z: 0.25 }, elapsed_ms: 0, duration_ms: 4294967295 },
+        .AdminState {
+            is_admin: true, god: false, flying: true,
+            players: [AdminPlayer { id: 1, name: "Ana", flying: true, god: false }, AdminPlayer { id: 2, name: "Ñandú 🐧", flying: false, god: true }],
+        },
     ]
 }
 
@@ -160,7 +165,7 @@ test "los ids son los del contrato" {
     ids.sort()
     let want: Vec<u8> = []
     for i in 1u8..=29 { want.push(i) }
-    for i in 32u8..=40 { want.push(i) }
+    for i in 32u8..=41 { want.push(i) }
     assert ids == want
     let sent: Vec<u8> = [server_bytes(m)[0] for m in servers]
     sent.sort()
@@ -168,7 +173,7 @@ test "los ids son los del contrato" {
     for i in 64u8..=92 { want.push(i) }
     for i in 95u8..=96 { want.push(i) }
     for i in 98u8..=103 { want.push(i) }
-    for i in 105u8..=112 { want.push(i) }
+    for i in 105u8..=113 { want.push(i) }
     assert sent == want
 }
 
@@ -433,7 +438,7 @@ test "cada acción contesta con el id de su mensaje" {
         ActionKind.INTERACT, ActionKind.CHAT, ActionKind.RESPAWN, ActionKind.USE_ITEM, ActionKind.CRAFT, ActionKind.CANCEL_CRAFT,
         ActionKind.UPGRADE, ActionKind.REPAIR, ActionKind.DEMOLISH, ActionKind.USE, ActionKind.CLOSE_CONTAINER, ActionKind.TRANSFER,
         ActionKind.LEARN, ActionKind.DROP_ITEM, ActionKind.RESPAWN_AT, ActionKind.TEAM_INVITE, ActionKind.TEAM_ANSWER, ActionKind.TEAM_ORDER,
-        ActionKind.TEAM_CHAT, ActionKind.TEAM_MARK, ActionKind.TALK, ActionKind.TRADE, ActionKind.TAKE_JOB, ActionKind.FINISH_JOB, ActionKind.DROP_JOB, ActionKind.DRINK, ActionKind.WEAR, ActionKind.TAKE_ALL,
+        ActionKind.TEAM_CHAT, ActionKind.TEAM_MARK, ActionKind.TALK, ActionKind.TRADE, ActionKind.TAKE_JOB, ActionKind.FINISH_JOB, ActionKind.DROP_JOB, ActionKind.DRINK, ActionKind.WEAR, ActionKind.TAKE_ALL, ActionKind.ADMIN,
     ]
 }
 
@@ -529,4 +534,29 @@ test "puesto: topes y números desconocidos" {
     assert reject_for_free([105, 1, 0, 0, 0, 0, 65, 0]) && reject_for_free([108, 255, 255]) && reject_for_free([108, 4, 0, 1])
     assert decode_server([106, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_none()
     assert refuses_server(.Pits(Vec.filled(MAX_PITS + 1, 1)))
+}
+
+test "admin: topes, acción inválida, texto excedido y lista con uno de más al codificar y decodificar" {
+    let base = client_bytes(.Admin { action: AdminAction.GIVE, target: 1, a: 9, b: 10, x: 0.0, z: 0.0, text: "" })
+    assert decode_client(base).is_some()
+    assert decode_client(patched(base, 1, [0])).is_none()
+    assert decode_client(patched(base, 1, [16])).is_none()
+    // Texto de 201 bytes (UTF-16 201) armado a mano en el wire.
+    let long_wire = std.bytes.Bytes.new()
+    long_wire.push_bytes(base[..base.len() - 2])
+    long_wire.push_u16_le(201)
+    long_wire.push_str("a".repeat(201))
+    assert decode_client(long_wire.into_vec()).is_none()
+    assert refuses_client(.Admin { action: AdminAction.SAY, target: 0, a: 0, b: 0, x: 0.0, z: 0.0, text: "a".repeat(201) })
+
+    // AdminState: lista de 250 válida, 251 rechazada al codificar y también al decodificar con sus bytes.
+    let full_players: Vec<AdminPlayer> = [AdminPlayer { id: i.to_u32() + 1, name: "", flying: false, god: false } for i in 0..MAX_ADMIN_PLAYERS]
+    let packed = server_bytes(.AdminState { is_admin: true, god: false, flying: false, players: full_players })
+    assert decode_server(packed).is_some()
+    let more = patched(packed, 4, [251, 0])
+    more.push_bytes(packed[packed.len() - 7..])
+    assert packed[4] == 250 && decode_server(more).is_none()
+    assert refuses_server(.AdminState { is_admin: true, god: false, flying: false, players: [AdminPlayer { id: i.to_u32() + 1, name: "" } for i in 0..MAX_ADMIN_PLAYERS + 1] })
+    // Cantidad mentida en AdminState se rechaza sin pedir memoria.
+    assert reject_for_free([113, 1, 0, 0, 250, 0]) && reject_for_free([113, 1, 0, 0, 251, 0]) && reject_for_free([113, 2, 0, 0, 0, 0])
 }

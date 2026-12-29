@@ -44,11 +44,14 @@ priv fn find_item(text: str) -> Option<u8> {
     .None
 }
 
-priv fn clock_text(day_time: f64) -> str {
-    let minutes = (day_time * 1440.0).floor().to_u64()
+priv fn format_minutes(minutes: u64) -> str {
     let hour = minutes / 60
     let rest = minutes % 60
     "${if hour < 10 { "0" } else { "" }}$hour:${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+priv fn clock_text(day_time: f64) -> str {
+    format_minutes((day_time * 1440.0).floor().to_u64())
 }
 
 /// Separa por espacios; un nombre con espacios va entre comillas.
@@ -135,7 +138,11 @@ pub fn run_command(mut game: Game, raw: str, by: u32) -> str {
     if verb == "guards" { return guards_report(game.core, first.lower()) }
     if verb == "animals" { return animals_report(game.core) }
     if verb == "tp" { return teleport_order(mut game, words) }
-    if verb == "fly" || verb == "god" { return power_order(mut game.core, verb, first, by) }
+    if verb == "fly" || verb == "god" {
+        let reply = power_order(mut game.core, verb, first, by)
+        game.admin_dirty = true
+        return reply
+    }
     if verb == "give" {
         let count = if words.len() > 3 { std.num.parse_u64(words[3]) ?? 0 } else { 1 }
         let item: Option<u8> = if words.len() > 2 { find_item(words[2]) } else { .None }
@@ -181,27 +188,32 @@ priv fn is_site(name: str) -> bool {
     false
 }
 
-/// `fly` y `god`: prende o apaga, a quien se nombre o a quien lo pide.
-priv fn power_order(mut g: Core, verb: str, who: str, by: u32) -> str {
-    if who == "" && by == 0 { return Texts.usage(Texts.power_usage(verb)) }
-    let wanted = if who == "" { "#$by" } else { who.clone() }
-    let .Some(id) = find_player(g, wanted) else { return Texts.no_player(wanted) }
-    let .Some(i) = g.players.at(id) else { return Texts.no_player(who) }
+/// Invierte `fly` o `god` de un jugador existente y devuelve el aviso.
+priv fn toggle_power(mut g: Core, id: u32, is_god: bool) -> Option<str> {
+    let .Some(i) = g.players.at(id) else { return .None }
     let name = g.players.rows[i].name.clone()
-    if verb == "god" {
+    if is_god {
         let on = !g.players.rows[i].god
         g.players.rows[i].god = on
         if on && !g.players.rows[i].dead {
             make_whole(mut g.players.rows[i])
             g.notify(id, Notice.BODY)
         }
-        return Texts.god(name, on)
+        return .Some(Texts.god(name, on))
     }
     let on = !g.players.rows[i].state.flying
     g.players.rows[i].state.flying = on
     g.players.rows[i].falling = 0.0
     g.send(id, .Flying { on })
-    Texts.fly(name, on)
+    .Some(Texts.fly(name, on))
+}
+
+/// `fly` y `god`: prende o apaga, a quien se nombre o a quien lo pide.
+priv fn power_order(mut g: Core, verb: str, who: str, by: u32) -> str {
+    if who == "" && by == 0 { return Texts.usage(Texts.power_usage(verb)) }
+    let wanted = if who == "" { "#$by" } else { who.clone() }
+    let .Some(id) = find_player(g, wanted) else { return Texts.no_player(wanted) }
+    toggle_power(mut g, id, verb == "god") ?? Texts.no_player(who)
 }
 
 /// `tp Ana 120 -340` o `tp Ana radar_base 120`: del sitio más cercano de esos, por el frente y a esos metros del centro.
@@ -270,4 +282,317 @@ priv fn give_usage() -> str {
     for i in 1u64..ITEM_NAMES.len() { if ITEM_NAMES[i] != "" { names.push(ITEM_NAMES[i].clone()) } }
     for row in LATER_ITEMS { names.push(row.1.clone()) }
     Texts.usage(Texts.give_usage(std.text.join(names, " ")))
+}
+
+// ───────────────────────────── orden estructurada (Admin) ─────────────────────────────
+
+priv fn admin_reply(mut g: Core, player: u32, text: str) {
+    g.send(player, .ChatMsg { from: "", text: js_slice(text, amon.protocol.MAX_CHAT), kind: amon.protocol.ChatKind.SYSTEM })
+}
+
+priv fn admin_bad(mut g: Core, player: u32) -> u8 {
+    admin_reply(mut g, player, Texts.bad_admin_order)
+    amon.protocol.ActionCode.INVALID
+}
+
+priv fn default_ammo_for(ammo: u8) -> u32 {
+    match ammo {
+        amon.protocol.ItemId.ARROW => 64
+        amon.protocol.ItemId.SHELL => 48
+        amon.protocol.ItemId.AMMO_9MM => 120
+        amon.protocol.ItemId.AMMO_762 => 120
+        _ => 60
+    }
+}
+
+priv fn kit_items(kit: u8) -> Vec<(u8, u32)> {
+    match kit {
+        amon.protocol.AdminKit.COMBAT => [
+            (amon.protocol.ItemId.ASSAULT_RIFLE, 1), (amon.protocol.ItemId.AMMO_762, 120),
+            (amon.protocol.ItemId.METAL_VEST, 1), (amon.protocol.ItemId.MEDKIT, 1), (amon.protocol.ItemId.BANDAGE, 3),
+        ]
+        amon.protocol.AdminKit.MELEE => [
+            (amon.protocol.ItemId.SHOTGUN, 1), (amon.protocol.ItemId.SHELL, 24),
+            (amon.protocol.ItemId.PISTOL_9MM, 1), (amon.protocol.ItemId.AMMO_9MM, 60), (amon.protocol.ItemId.BANDAGE, 3),
+        ]
+        amon.protocol.AdminKit.SNIPER => [
+            (amon.protocol.ItemId.BOLT_RIFLE, 1), (amon.protocol.ItemId.AMMO_762, 40),
+        ]
+        amon.protocol.AdminKit.BUILD => [
+            (amon.protocol.ItemId.BUILDING_PLAN, 1), (amon.protocol.ItemId.HAMMER, 1),
+            (amon.protocol.ItemId.WOOD, 500), (amon.protocol.ItemId.STONE, 300), (amon.protocol.ItemId.METAL, 200),
+            (amon.protocol.ItemId.TOOL_CUPBOARD, 1), (amon.protocol.ItemId.CODE_LOCK, 1), (amon.protocol.ItemId.SLEEPING_BAG, 1),
+        ]
+        amon.protocol.AdminKit.ASSAULT => [
+            (amon.protocol.ItemId.EXPLOSIVE_CHARGE, 3), (amon.protocol.ItemId.HOMEMADE_BOMB, 2),
+            (amon.protocol.ItemId.ASSAULT_RIFLE, 1), (amon.protocol.ItemId.AMMO_762, 120),
+        ]
+        amon.protocol.AdminKit.EXPLORE => [
+            (amon.protocol.ItemId.GREEN_CARD, 1), (amon.protocol.ItemId.BLUE_CARD, 1), (amon.protocol.ItemId.RED_CARD, 1),
+            (amon.protocol.ItemId.FUSE, 3), (amon.protocol.ItemId.TORCH, 1), (amon.protocol.ItemId.CAN, 3), (amon.protocol.ItemId.CANTEEN, 1),
+        ]
+        _ => []
+    }
+}
+
+priv fn event_word_of(kind: u8) -> str {
+    match kind {
+        amon.protocol.AdminEvent.DROP => "drop"
+        amon.protocol.AdminEvent.SIGNAL => "signal"
+        amon.protocol.AdminEvent.CRATE => "crate"
+        amon.protocol.AdminEvent.START => "start"
+        amon.protocol.AdminEvent.CLEAR => "clear"
+        _ => ""
+    }
+}
+
+/// Ejecuta una orden estructurada de administrador ya autorizada. Devuelve el `ActionCode`.
+pub fn run_admin(mut game: Game, player: u32, action: u8, target: u32, a: u32, b: u32, x: f64, z: f64, text: str) -> u8 {
+    let ok = amon.protocol.ActionCode.OK
+    let invalid = amon.protocol.ActionCode.INVALID
+    if action == amon.protocol.AdminAction.GIVE {
+        if a > 255 || b < 1 || b > 30000 { return admin_bad(mut game.core, player) }
+        let item = a.to_u8()
+        if !amon.protocol.ItemId.known(item) || item == amon.protocol.ItemId.NONE || item == amon.protocol.ItemId.PARCEL || amon.game.item_def(item).max_stack == 0 {
+            return admin_bad(mut game.core, player)
+        }
+        if target == amon.protocol.ADMIN_ALL {
+            let ids = game.core.players.ids.clone()
+            if ids.is_empty() {
+                admin_reply(mut game.core, player, Texts.NOBODY)
+                return invalid
+            }
+            for id in ids {
+                if game.core.players.at(id) is .Some(i) {
+                    let _ = amon.game.add_item(mut game.core.players.rows[i].inventory, item, b, 0)
+                    game.core.notify(id, Notice.INVENTORY)
+                }
+            }
+            admin_reply(mut game.core, player, Texts.gave_all(ids.len(), b, item_label(item)))
+            return ok
+        }
+        if target == amon.protocol.ADMIN_NONE { return admin_bad(mut game.core, player) }
+        let .Some(i) = game.core.players.at(target) else {
+            admin_reply(mut game.core, player, Texts.no_player("#$target"))
+            return invalid
+        }
+        let added = amon.game.add_item(mut game.core.players.rows[i].inventory, item, b, 0)
+        let name = game.core.players.rows[i].name.clone()
+        game.core.notify(target, Notice.INVENTORY)
+        admin_reply(mut game.core, player, Texts.gave(name, added, item_label(item)))
+        return ok
+    }
+    if action == amon.protocol.AdminAction.GIVE_ARM {
+        if a > 255 || b > 30000 { return admin_bad(mut game.core, player) }
+        let item = a.to_u8()
+        let .Some(weapon) = amon.game.ranged_of(item) else { return admin_bad(mut game.core, player) }
+        let ammo = weapon.ammo
+        let ammo_count = if b == 0 { default_ammo_for(ammo) } else { b }
+        if target == amon.protocol.ADMIN_ALL {
+            let ids = game.core.players.ids.clone()
+            if ids.is_empty() {
+                admin_reply(mut game.core, player, Texts.NOBODY)
+                return invalid
+            }
+            for id in ids {
+                if game.core.players.at(id) is .Some(i) {
+                    let _ = amon.game.add_item(mut game.core.players.rows[i].inventory, item, 1, 0)
+                    let _ = amon.game.add_item(mut game.core.players.rows[i].inventory, ammo, ammo_count, 0)
+                    game.core.notify(id, Notice.INVENTORY)
+                }
+            }
+            admin_reply(mut game.core, player, Texts.gave_arm_all(ids.len(), item_label(item), ammo_count, item_label(ammo)))
+            return ok
+        }
+        if target == amon.protocol.ADMIN_NONE { return admin_bad(mut game.core, player) }
+        let .Some(i) = game.core.players.at(target) else {
+            admin_reply(mut game.core, player, Texts.no_player("#$target"))
+            return invalid
+        }
+        let _ = amon.game.add_item(mut game.core.players.rows[i].inventory, item, 1, 0)
+        let _ = amon.game.add_item(mut game.core.players.rows[i].inventory, ammo, ammo_count, 0)
+        let name = game.core.players.rows[i].name.clone()
+        game.core.notify(target, Notice.INVENTORY)
+        admin_reply(mut game.core, player, Texts.gave_arm(name, item_label(item), ammo_count, item_label(ammo)))
+        return ok
+    }
+    if action == amon.protocol.AdminAction.GIVE_KIT {
+        if a > 255 || !amon.protocol.AdminKit.known(a.to_u8()) { return admin_bad(mut game.core, player) }
+        let kit = a.to_u8()
+        let items = kit_items(kit)
+        if target == amon.protocol.ADMIN_ALL {
+            let ids = game.core.players.ids.clone()
+            if ids.is_empty() {
+                admin_reply(mut game.core, player, Texts.NOBODY)
+                return invalid
+            }
+            for id in ids {
+                if game.core.players.at(id) is .Some(i) {
+                    for row in items { let _ = amon.game.add_item(mut game.core.players.rows[i].inventory, row.0, row.1, 0) }
+                    game.core.notify(id, Notice.INVENTORY)
+                }
+            }
+            admin_reply(mut game.core, player, Texts.gave_kit_all(ids.len(), Texts.kit_name(kit)))
+            return ok
+        }
+        if target == amon.protocol.ADMIN_NONE { return admin_bad(mut game.core, player) }
+        let .Some(i) = game.core.players.at(target) else {
+            admin_reply(mut game.core, player, Texts.no_player("#$target"))
+            return invalid
+        }
+        for row in items { let _ = amon.game.add_item(mut game.core.players.rows[i].inventory, row.0, row.1, 0) }
+        let name = game.core.players.rows[i].name.clone()
+        game.core.notify(target, Notice.INVENTORY)
+        admin_reply(mut game.core, player, Texts.gave_kit(name, Texts.kit_name(kit)))
+        return ok
+    }
+    if action == amon.protocol.AdminAction.FLY || action == amon.protocol.AdminAction.GOD {
+        if target == amon.protocol.ADMIN_NONE || target == amon.protocol.ADMIN_ALL { return admin_bad(mut game.core, player) }
+        let .Some(reply) = toggle_power(mut game.core, target, action == amon.protocol.AdminAction.GOD) else {
+            admin_reply(mut game.core, player, Texts.no_player("#$target"))
+            return invalid
+        }
+        game.admin_dirty = true
+        admin_reply(mut game.core, player, reply)
+        return ok
+    }
+    if action == amon.protocol.AdminAction.TELEPORT {
+        if target == amon.protocol.ADMIN_NONE || target == amon.protocol.ADMIN_ALL { return admin_bad(mut game.core, player) }
+        let .Some(i) = game.core.players.at(target) else {
+            admin_reply(mut game.core, player, Texts.no_player("#$target"))
+            return invalid
+        }
+        let name = game.core.players.rows[i].name.clone()
+        if b == 0 {
+            if !(x.is_finite() && z.is_finite()) { return admin_bad(mut game.core, player) }
+            if teleport(mut game.core, target, x, z) {
+                let (fx, fz) = if game.core.players.at(target) is .Some(k) { (game.core.players.rows[k].state.x, game.core.players.rows[k].state.z) } else { (x, z) }
+                admin_reply(mut game.core, player, Texts.moved(name, fx.round().to_i64(), fz.round().to_i64()))
+                return ok
+            }
+            admin_reply(mut game.core, player, Texts.cannot_move(name))
+            return invalid
+        }
+        if b == 1 {
+            if a >= amon.sites.KINDS.to_u32() { return admin_bad(mut game.core, player) }
+            let kind = a.to_u8()
+            let s = game.core.players.rows[i].state
+            let nearest: Option<amon.sites.Placed> = .None
+            for p in game.core.terrain.sites.placed {
+                if p.kind != kind { continue }
+                if nearest is .Some(old) && (old.x - s.x).hypot(old.z - s.z) <= (p.x - s.x).hypot(p.z - s.z) { continue }
+                nearest = .Some(p)
+            }
+            let .Some(place) = nearest else { return admin_bad(mut game.core, player) }
+            let away = place.radius + 10.0
+            for k in 0u64..16 {
+                let turn = (if k % 2 == 0 { 1.0 } else { -1.0 }) * ((k + 1) / 2).to_f64() * std.f64.PI / 8.0
+                let (sin, cos) = turn.sin_cos()
+                let (tx, tz) = place.point(sin * away, -cos * away)
+                if teleport(mut game.core, target, tx, tz) {
+                    let (fx, fz) = if game.core.players.at(target) is .Some(m) { (game.core.players.rows[m].state.x, game.core.players.rows[m].state.z) } else { (tx, tz) }
+                    admin_reply(mut game.core, player, Texts.moved(name, fx.round().to_i64(), fz.round().to_i64()))
+                    return ok
+                }
+            }
+            admin_reply(mut game.core, player, Texts.cannot_move(name))
+            return invalid
+        }
+        return admin_bad(mut game.core, player)
+    }
+    if action == amon.protocol.AdminAction.TP_TO_PLAYER || action == amon.protocol.AdminAction.BRING_PLAYER {
+        if target == amon.protocol.ADMIN_NONE || target == amon.protocol.ADMIN_ALL || target == player { return admin_bad(mut game.core, player) }
+        let .Some(ai) = game.core.players.at(player) else { return admin_bad(mut game.core, player) }
+        let .Some(ti) = game.core.players.at(target) else {
+            admin_reply(mut game.core, player, Texts.no_player("#$target"))
+            return invalid
+        }
+        let actor_name = game.core.players.rows[ai].name.clone()
+        let target_name = game.core.players.rows[ti].name.clone()
+        if action == amon.protocol.AdminAction.TP_TO_PLAYER {
+            let tx = game.core.players.rows[ti].state.x
+            let tz = game.core.players.rows[ti].state.z
+            if teleport(mut game.core, player, tx, tz) {
+                admin_reply(mut game.core, player, Texts.went_to(actor_name, target_name))
+                return ok
+            }
+            admin_reply(mut game.core, player, Texts.cannot_move(actor_name))
+            return invalid
+        }
+        let ax = game.core.players.rows[ai].state.x
+        let az = game.core.players.rows[ai].state.z
+        if teleport(mut game.core, target, ax, az) {
+            admin_reply(mut game.core, player, Texts.brought(target_name, actor_name))
+            return ok
+        }
+        admin_reply(mut game.core, player, Texts.cannot_move(target_name))
+        return invalid
+    }
+    if action == amon.protocol.AdminAction.KICK || action == amon.protocol.AdminAction.BAN {
+        if target == player || target == amon.protocol.ADMIN_NONE || target == amon.protocol.ADMIN_ALL {
+            admin_reply(mut game.core, player, Texts.CANNOT_KICK_SELF)
+            return invalid
+        }
+        let .Some(i) = game.core.players.at(target) else {
+            admin_reply(mut game.core, player, Texts.no_player("#$target"))
+            return invalid
+        }
+        let name = game.core.players.rows[i].name.clone()
+        if action == amon.protocol.AdminAction.BAN {
+            game.ban(target, "")
+            game.admin_dirty = true
+            admin_reply(mut game.core, player, Texts.banned_by(name))
+        } else {
+            game.kick(target, "")
+            game.admin_dirty = true
+            admin_reply(mut game.core, player, Texts.kicked_by(name))
+        }
+        return ok
+    }
+    if action == amon.protocol.AdminAction.TIME {
+        if a > 1439 { return admin_bad(mut game.core, player) }
+        game.set_day_time(a.to_f64() / 1440.0)
+        admin_reply(mut game.core, player, Texts.time_set(format_minutes(a.to_u64())))
+        return ok
+    }
+    if action == amon.protocol.AdminAction.EVENT {
+        if a > 255 || !amon.protocol.AdminEvent.known(a.to_u8()) { return admin_bad(mut game.core, player) }
+        let who: Option<u32> = if target == amon.protocol.ADMIN_NONE || target == amon.protocol.ADMIN_ALL {
+            .None
+        } else if game.core.players.at(target).is_some() {
+            .Some(target)
+        } else {
+            admin_reply(mut game.core, player, Texts.no_player("#$target"))
+            return invalid
+        }
+        let reply = event_command(mut game.core, event_word_of(a.to_u8()), who)
+        admin_reply(mut game.core, player, reply)
+        return ok
+    }
+    if action == amon.protocol.AdminAction.ANIMAL {
+        if target == amon.protocol.ADMIN_NONE || target == amon.protocol.ADMIN_ALL { return admin_bad(mut game.core, player) }
+        if game.core.players.at(target).is_none() {
+            admin_reply(mut game.core, player, Texts.no_player("#$target"))
+            return invalid
+        }
+        if a > 255 || !amon.protocol.AnimalKind.known(a.to_u8()) || b < 1 || b.to_u64() > MAX_CALLED {
+            return admin_bad(mut game.core, player)
+        }
+        let kind = a.to_u8()
+        let count = call_animals(mut game.core, target, kind, b.to_u64())
+        admin_reply(mut game.core, player, Texts.animals_called(count, Texts.animal_plain(kind)))
+        return ok
+    }
+    if action == amon.protocol.AdminAction.SAVE {
+        game.ask_save()
+        game.save_asked_by.push(player)
+        return ok
+    }
+    if action == amon.protocol.AdminAction.SAY {
+        let clean = text.trim()
+        if clean.is_empty() || amon.protocol.utf16_len(clean) > amon.protocol.MAX_CHAT { return admin_bad(mut game.core, player) }
+        game.core.say(clean)
+        return ok
+    }
+    admin_bad(mut game.core, player)
 }

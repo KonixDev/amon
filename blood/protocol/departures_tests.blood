@@ -18,14 +18,14 @@ priv fn is_new_client(m: ClientMessage) -> bool {
         .Build { piece, .. } => new_piece(piece)
         .Craft { item, .. } => new_item(item)
         .Learn { item } => new_item(item)
-        .Drink { .. } | .Wear { .. } | .TakeAll | .SwingStart => true
+        .Drink { .. } | .Wear { .. } | .TakeAll | .SwingStart | .Admin { .. } => true
         .Use { action, .. } => action > FROZEN_ACTION && UseAction.known(action)
         _ => false
     }
 }
 priv fn is_new_server(m: ServerMessage) -> bool {
     match m {
-        .Radiation { .. } | .PieceTimer { .. } | .Body { .. } | .Worn { .. } | .Flying { .. } | .Doing { .. } => true
+        .Radiation { .. } | .PieceTimer { .. } | .Body { .. } | .Worn { .. } | .Flying { .. } | .Doing { .. } | .AdminState { .. } => true
         .Snapshot { me, players, .. } => new_flag(me.flags) || players.any({ p => new_item(p.item) || new_flag(p.flags) })
         .EntityEnter { item, .. } | .ShotFx { item, .. } | .Death { item, .. } | .KillFeed { item, .. } | .Gathered { item, .. } => new_item(item)
         .BuildAdd { pieces } => pieces.any({ p => new_piece(p.piece) })
@@ -120,4 +120,50 @@ test "deslizarse, trepar y el borde: salen de combinar bits que por separado no 
         assert motion_of(PlayerFlag.CLIMBING | extra) == .Climb
         assert motion_of(PlayerFlag.OFF_EDGE | extra) == .OffEdge && motion_of(PlayerFlag.OFF_EDGE | PlayerFlag.CROUCHING | extra) == .OffEdge
     }
+}
+
+test "administrador: Admin va y vuelve, rechaza truncados, de más, acción inválida y texto pasado" {
+    let m: ClientMessage = .Admin { action: AdminAction.SAY, target: ADMIN_ALL, a: 12, b: 345, x: -120.5, z: 77.25, text: "hola 🐧" }
+    let data = client_bytes(m)
+    assert data[0] == 41 && decode_client(data) == .Some(m)
+    for cut in 0..data.len() { assert decode_client(data.view_of()[0..cut]).is_none() }
+    let extra = data.clone()
+    extra.push(0)
+    assert decode_client(extra).is_none()
+    for bad_action in [0u8, 16, 255] {
+        assert refuses_client(.Admin { action: bad_action, target: 0, a: 0, b: 0, x: 0.0, z: 0.0, text: "" })
+        assert decode_client(patched(data, 1, [bad_action])).is_none()
+    }
+    let ok200: ClientMessage = .Admin { action: AdminAction.SAY, target: 0, a: 0, b: 0, x: 0.0, z: 0.0, text: "🐧".repeat(100) }
+    assert decode_client(client_bytes(ok200)) == .Some(ok200)
+    assert refuses_client(.Admin { action: AdminAction.SAY, target: 0, a: 0, b: 0, x: 0.0, z: 0.0, text: "a".repeat(201) })
+    assert refuses_client(.Admin { action: AdminAction.SAY, target: 0, a: 0, b: 0, x: 0.0, z: 0.0, text: "🐧".repeat(101) })
+    assert refuses_client(.Admin { action: AdminAction.TELEPORT, target: 1, a: 0, b: 0, x: std.f64.NAN, z: 0.0, text: "" })
+    assert refuses_client(.Admin { action: AdminAction.TELEPORT, target: 1, a: 0, b: 0, x: 0.0, z: std.f64.INFINITY, text: "" })
+}
+
+test "administrador: AdminState vacío, con flags válidos/inválidos y lista al tope" {
+    let empty: ServerMessage = .AdminState { is_admin: false, god: false, flying: false, players: [] }
+    let eb = server_bytes(empty)
+    assert eb == [113, 0, 0, 0, 0, 0] && decode_server(eb) == .Some(empty)
+    for cut in 0..eb.len() { assert decode_server(eb.view_of()[0..cut]).is_none() }
+    let eb_extra = eb.clone()
+    eb_extra.push(0)
+    assert decode_server(eb_extra).is_none()
+
+    let one: ServerMessage = .AdminState { is_admin: true, god: true, flying: true, players: [AdminPlayer { id: 7, name: "Ana", flying: true, god: true }] }
+    let ob = server_bytes(one)
+    assert decode_server(ob) == .Some(one)
+    // Flags en el byte 10 (1 id + 3 bools + 2 count + 4 player.id = 10): 3 vale, 4 y 255 no.
+    assert ob[10] == 3
+    assert decode_server(patched(ob, 10, [4])).is_none()
+    assert decode_server(patched(ob, 10, [255])).is_none()
+    for cut in 0..ob.len() { assert decode_server(ob.view_of()[0..cut]).is_none() }
+
+    let full_list: Vec<AdminPlayer> = [AdminPlayer { id: i.to_u32() + 1, name: "P$i", flying: i % 2 == 0, god: i % 3 == 0 } for i in 0..MAX_ADMIN_PLAYERS]
+    let full = server_bytes(.AdminState { is_admin: true, god: false, flying: false, players: full_list.clone() })
+    assert decode_server(full) is .Some(.AdminState { players, .. }) && players.len() == MAX_ADMIN_PLAYERS
+    let over_list = full_list.clone()
+    over_list.push(AdminPlayer { id: 999, name: "Extra" })
+    assert refuses_server(.AdminState { is_admin: true, god: false, flying: false, players: over_list })
 }
