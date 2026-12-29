@@ -125,7 +125,7 @@ WebSocket /signal/<sala>, mensajes JSON:
 - `amon_party(h, kind: u32, data: [u8])` a `client.wasm`: 1 link (`{state:"open"|"lost"|"taken",page,link,local}`) · 2 la partida se cayó (`{code:"lease_lost"|"failed",detail}`) · 3 no se pudo guardar · 4 volvió a guardar · 5 jugadores conectados (`{count,max}`) · 6 pública (`{on,ok,code?:"full"|"invalid"}`).
 - La lista pública solo se ofrece en navegador cuando `/signal/info` contesta y la página no es `localhost` ni red local (`localKindOf`); se refresca cada 10 s mientras la pestaña «Públicas» está visible y al tocar «Refrescar». Entrar usa `sala:<sala>` / `/?sala=`.
 - `amon_socket_failed(h, id: u32, reason: u32)`, antes de `amon_socket_close`: 1 no hay nadie en esa sala · 2 las dos redes no se pudieron conectar · 3 no contesta la presentación · 4 llena.
-- Mientras haya una partida abierta en la pestaña se registra `beforeunload` y se avisa en «listo» y en la pausa (con el link, botón de copiar, conteo y si el link sirve solo en esta PC o en la red local).
+- Se registra `beforeunload` mientras haya una partida abierta en la pestaña o una conexión activa como invitado/cliente (WebRTC o WebSocket), salvo con `?prueba=1`; si hay partida abierta, además guarda al salir y avisa en «listo» y en la pausa (con el link, botón de copiar, conteo y si el link sirve solo en esta PC o en la red local).
 - Con una sala el saludo se espera 25 s, no 8: armar la conexión puede tardar. Con `/?sala=<código>` la entrada pide solo el nombre. Si el anfitrión se corta sin cerrar, el amigo ve que se espera a que vuelva y entra solo cuando reabre.
 
 ## Mundo v4

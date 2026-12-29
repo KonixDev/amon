@@ -159,6 +159,8 @@ export interface Page {
   /** Modo foto: captura y grabación. */
   photo: Photo
   failed: (detail: string) => void
+  /** Manejado por un script (`?prueba=1`): no bloquea el cierre de la pestaña. */
+  scripted?: boolean
   /** Solo para `?prueba=1`: recibe el acceso de medición a la partida abierta. */
   onPartyDebug?: (debug: PartyDebug) => void
 }
@@ -315,7 +317,7 @@ function partyErrorPayload(error: unknown): { ok: false; error: string; detail: 
 export function pageHost(
   module: () => Module,
   blobs: Blobs,
-  { canvas, dom, audio, images, pace, worker, compileHosting, hasGl, photo, failed, onPartyDebug }: Page,
+  { canvas, dom, audio, images, pace, worker, compileHosting, hasGl, photo, failed, scripted = false, onPartyDebug }: Page,
 ) {
   const sockets = new Map<number, WebSocket>()
   const plugs = new Map<number, Plug>()
@@ -327,6 +329,21 @@ export function pageHost(
   let activeAwake: AwakeHandle | null = null
   let detachPartyListeners: (() => void) | null = null
   let cachedSignal: { at: number; info: ParsedSignalInfo } | null = null
+  let unloadGuarded = false
+
+  const onBeforeUnload = (e: BeforeUnloadEvent): void => {
+    activeParty?.save()
+    e.preventDefault()
+    e.returnValue = ''
+  }
+
+  const syncUnloadGuard = (): void => {
+    const need = !scripted && (activeParty !== null || plugs.size > 0 || sockets.size > 0)
+    if (need === unloadGuarded) return
+    unloadGuarded = need
+    if (need) window.addEventListener('beforeunload', onBeforeUnload)
+    else window.removeEventListener('beforeunload', onBeforeUnload)
+  }
 
   const notifyParty = (kind: number, text: string): void => {
     module().send('amon_party', kind, encoder.encode(text))
@@ -494,6 +511,7 @@ export function pageHost(
             activeParty = null
             activePublicAllowed = false
             clearPartyHooks()
+            syncUnloadGuard()
             releaseAwake()
             notifyParty(PARTY_EVENT_CRASHED, JSON.stringify({ code: 'lease_lost', detail: '' }))
           }
@@ -508,6 +526,7 @@ export function pageHost(
             activeParty = null
             activePublicAllowed = false
             clearPartyHooks()
+            syncUnloadGuard()
             releaseAwake()
             notifyParty(PARTY_EVENT_CRASHED, JSON.stringify({ code: 'failed', detail }))
           }
@@ -517,6 +536,7 @@ export function pageHost(
       const info = await readyPromise
       activeParty = created
       activeAwake = awake
+      syncUnloadGuard()
 
       const finalRoom = info?.room ?? room
       const finalSecret = info?.secret ?? secret
@@ -533,22 +553,13 @@ export function pageHost(
 
       const onVisibility = (): void => { if (document.hidden && activeParty === created) created.save() }
       const onPageHide = (): void => { if (activeParty === created) created.save() }
-      const onBeforeUnload = (e: BeforeUnloadEvent): void => {
-        if (activeParty === created) {
-          created.save()
-          e.preventDefault()
-          e.returnValue = ''
-        }
-      }
       const onPointerDown = (): void => { activeAwake?.resume() }
       document.addEventListener('visibilitychange', onVisibility)
       window.addEventListener('pagehide', onPageHide)
-      window.addEventListener('beforeunload', onBeforeUnload)
       window.addEventListener('pointerdown', onPointerDown, { capture: true })
       detachPartyListeners = () => {
         document.removeEventListener('visibilitychange', onVisibility)
         window.removeEventListener('pagehide', onPageHide)
-        window.removeEventListener('beforeunload', onBeforeUnload)
         window.removeEventListener('pointerdown', onPointerDown, { capture: true })
       }
 
@@ -632,6 +643,7 @@ export function pageHost(
       activeParty = null
       activePublicAllowed = false
       clearPartyHooks()
+      syncUnloadGuard()
       releaseAwake()
       const saved = current ? await current.stop() : true
       return jsonBuffer({ ok: true, saved })
@@ -815,6 +827,7 @@ export function pageHost(
       const closed = (): void => {
         sockets.delete(id)
         plugs.delete(id)
+        syncUnloadGuard()
         module().send('amon_socket_close', id)
       }
       try {
@@ -837,6 +850,7 @@ export function pageHost(
             closed: () => {
               if (own()) {
                 plugs.delete(id)
+                syncUnloadGuard()
                 module().send('amon_socket_close', id)
               }
             },
@@ -850,6 +864,7 @@ export function pageHost(
             },
           }
           plugs.set(id, wrapper)
+          syncUnloadGuard()
           if (activeParty && activeParty.room === room) {
             inner = activeParty.join(events)
             return
@@ -870,6 +885,7 @@ export function pageHost(
         }
         socket.onclose = () => { if (current()) closed() }
         sockets.set(id, socket)
+        syncUnloadGuard()
       } catch {
         // Una dirección que no sirve: es lo mismo que no poder conectar.
         closed()
@@ -888,6 +904,7 @@ export function pageHost(
       plugs.delete(id)
       const socket = sockets.get(id)
       sockets.delete(id)
+      syncUnloadGuard()
       socket?.close()
     },
 

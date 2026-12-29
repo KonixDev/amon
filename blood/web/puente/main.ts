@@ -119,6 +119,7 @@ async function start(): Promise<void> {
     hasGl,
     photo,
     failed: crashed,
+    scripted,
     ...(scripted ? { onPartyDebug: (debug) => { partyDebug = debug } } : {}),
   })
   const absent = new Set<string>()
