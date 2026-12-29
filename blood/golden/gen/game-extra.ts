@@ -24,7 +24,7 @@ import type { Collider } from '../../../shared/src/sim/index.ts'
 import { PropKind } from '../../../shared/src/worldgen/index.ts'
 import { cylinder } from '../../../shared/test/sim-world.ts'
 import { Site } from '../../../shared/test/site.ts'
-import { Cases, Rand, b, f, list, n, option } from './formato.ts'
+import { Cases, Rand, b, f, list, n, near, option } from './formato.ts'
 
 const times = Number(process.argv[2] ?? 1)
 const output = process.argv[3] ?? new URL('../casos/game-extra.txt', import.meta.url).pathname
@@ -48,16 +48,24 @@ const costs = (v: readonly Cost[]): string => list(v, (c) => `${c.item} ${c.coun
 const amounts = (v: Amounts): string => list(items.filter((i) => v[i]), (i) => `${i} ${f(v[i] ?? 0)}`)
 const queueOf = (v: readonly CraftJob[]): string => list(v, (j) => `${j.item} ${j.count} ${f(j.leftMs)}`)
 const ids = (v: readonly number[]): string => list(v, n)
+const clean = (v: number): number => (Math.abs(v) < 1e-9 ? 0 : Math.fround(v))
+const cleanAt = (t: Transform): Transform => ({ x: clean(t.x), y: clean(t.y), z: clean(t.z), yaw: clean(t.yaw) })
+const cleanCollider = (c: Collider): Collider =>
+  c.kind === 'cylinder' ? { ...c, x: clean(c.x), y: clean(c.y), z: clean(c.z) }
+    : { ...c, x: clean(c.x), y: clean(c.y), z: clean(c.z), yaw: clean(c.yaw) }
 const xyz = (v: { x: number; y: number; z: number }): string => [v.x, v.y, v.z].map(f).join(' ')
+const xyzNear = (v: { x: number; y: number; z: number }): string => [v.x, v.y, v.z].map(near).join(' ')
 const at = (t: Transform): string => `${xyz(t)} ${f(t.yaw)}`
+const atNear = (t: Transform): string => `${xyzNear(t)} ${near(t.yaw)}`
 const placed = (p: PlacedPiece): string => `${p.id} ${p.piece} ${xyz(p.pos)} ${f(p.yaw)} ${p.state ?? 0}`
-function shape(c: Collider): string {
+function shape(c: Collider, num = f): string {
   const [radius, height] = c.kind === 'cylinder' ? [c.radius, c.height] : [0, 0]
   const [yaw, hy] = c.kind === 'cylinder' ? [0, 0] : [c.yaw, c.hy]
   const [hx, hz, passable] = c.kind === 'box' ? [c.hx, c.hz, c.passable ?? false] : [0, 0, false]
   const inner = c.kind === 'prism' ? c.inner : 0
-  return `${KINDS.indexOf(c.kind)} ${xyz(c)} ${[yaw, radius, height, hx, hy, hz, inner].map(f).join(' ')} ${c.id} ${b(passable)}`
+  return `${KINDS.indexOf(c.kind)} ${[c.x, c.y, c.z].map(num).join(' ')} ${[yaw, radius, height, hx, hy, hz, inner].map(num).join(' ')} ${c.id} ${b(passable)}`
 }
+const shapeNear = (c: Collider): string => shape(c, near)
 
 // Tablas
 for (const item of items) {
@@ -96,7 +104,7 @@ for (const piece of pieces) {
     n(GROUPS.indexOf(d.group)), ...[d.hx, d.hy, d.hz, d.centerX, d.centerY, d.centerZ].map(f), b(d.onTerrain)])
   add('socket_count', [n(piece)], [n(d.sockets.length)])
   d.sockets.forEach((socket, i) => {
-    for (const other of pieces) add('socket_local', [n(piece), n(i), n(other)], [option(socket[other], at)])
+    for (const other of pieces) add('socket_local', [n(piece), n(i), n(other)], [option(socket[other], atNear)])
   })
   add('build_tier_of', [n(piece)], [n(buildTierOf(piece))])
   add('container_slots', [n(piece)], [n(CONTAINER_SLOTS[piece] ?? 0)])
@@ -254,7 +262,7 @@ repeat(150, () => {
 const fires = things.filter((item) => WEAPONS[item])
 function direction(): { x: number; y: number; z: number } {
   const [yaw, pitch] = [rand.between(-3.2, 3.2), rand.between(-1.6, 1.6)]
-  return { x: -Math.sin(yaw) * Math.cos(pitch), y: Math.sin(pitch), z: -Math.cos(yaw) * Math.cos(pitch) }
+  return { x: clean(-Math.sin(yaw) * Math.cos(pitch)), y: clean(Math.sin(pitch)), z: clean(-Math.cos(yaw) * Math.cos(pitch)) }
 }
 repeat(250, () => {
   const dir = direction()
@@ -263,7 +271,7 @@ repeat(250, () => {
   const pellet = rand.int(0, 11)
   const out = { x: 0, y: 0, z: 0 }
   applySpread(dir, spread, seed, out, pellet)
-  add('apply_spread', [xyz(dir), f(spread), n(seed), n(pellet)], [xyz(out)])
+  add('apply_spread', [xyz(dir), f(spread), n(seed), n(pellet)], [xyzNear(out)])
   const item = rand.chance(0.95) ? rand.pick(fires) : some()
   const zone = rand.pick(zones)
   const distance = rand.pick([rand.between(0, 10), rand.between(0, 450)])
@@ -347,20 +355,20 @@ function anywhere(piece: PieceKind = rand.pick(pieces), reach = 2): PlacedPiece 
 }
 for (const piece of pieces) for (let i = 0; i < 3 * times; i++) {
   const p = anywhere(piece, 900)
-  add('piece_colliders', [placed(p)], [list(pieceColliders(p), shape)])
-  add('piece_volumes', [placed(p)], [list(pieceVolumes(p), shape)])
+  add('piece_colliders', [placed(p)], [list(pieceColliders(p), shapeNear)])
+  add('piece_volumes', [placed(p)], [list(pieceVolumes(p), shapeNear)])
   const where = { ...p.pos, yaw: p.yaw }
-  add('piece_collider', [n(piece), at(where), n(p.id)], [shape(pieceCollider(piece, where, p.id))])
+  add('piece_collider', [n(piece), at(where), n(p.id)], [shapeNear(pieceCollider(piece, where, p.id))])
 }
 repeat(140, () => {
   const [p, q] = [anywhere(undefined, 1.2), anywhere(undefined, 1.2)]
-  const [a, c] = [rand.pick(pieceVolumes(p)), rand.pick(pieceVolumes(q))]
+  const [a, c] = [cleanCollider(rand.pick(pieceVolumes(p))), cleanCollider(rand.pick(pieceVolumes(q)))]
   const slack = rand.pick([0, 0.12, rand.between(0, 0.5)])
   add('shapes_overlap', [shape(a), shape(c), f(slack)], [b(shapesOverlap(a, c, slack))])
   const where = spot()
   const [x, y, z] = [where.x / 20, where.y / 5, where.z / 20]
-  add('flat_distance_to', [shape(a), f(x), f(z)], [f(flatDistanceTo(a, x, z))])
-  add('distance_to_piece', [placed(p), f(x), f(y), f(z)], [f(distanceToPiece(p, x, y, z))])
+  add('flat_distance_to', [shape(a), f(x), f(z)], [near(flatDistanceTo(a, x, z))])
+  add('distance_to_piece', [placed(p), f(x), f(y), f(z)], [near(distanceToPiece(p, x, y, z))])
 })
 const hosts = pieces.filter((piece) => PIECES[piece].sockets.length > 0)
 const parts = pieces.filter((piece) => PIECES[piece].group === 'structure')
@@ -368,10 +376,10 @@ repeat(180, () => {
   const target = anywhere(rand.pick(hosts), 900)
   const piece = rand.pick(parts)
   const socket = rand.pick([rand.int(0, 7), rand.int(0, 7), FREE_SOCKET])
-  add('socket_transform', [n(piece), placed(target), n(socket)], [option(socketTransform(piece, target, socket), at)])
+  add('socket_transform', [n(piece), placed(target), n(socket)], [option(socketTransform(piece, target, socket), atNear)])
   const point = { x: target.pos.x + rand.between(-3, 3), y: target.pos.y + rand.between(-3, 3), z: target.pos.z + rand.between(-3, 3) }
   add('nearest_socket', [n(piece), placed(target), xyz(point)],
-    [option(nearestSocket(piece, target, point), (fit) => `${fit.socket} ${at(fit.transform)} ${f(fit.distance)}`)])
+    [option(nearestSocket(piece, target, point), (fit) => `${fit.socket} ${atNear(fit.transform)} ${near(fit.distance)}`)])
 })
 
 // Estabilidad: se arma encastrando al azar, sin validar, y se saca de a poco.
@@ -398,8 +406,9 @@ for (let round = 0; round < 14 * times; round++) {
     }
     const fits = PIECES[host.piece].sockets.flatMap((s, k) => (s[piece] ? [k] : []))
     if (fits.length === 0) continue
-    const t = socketTransform(piece, host, rand.pick(fits))
-    if (!t) continue
+    const rawT = socketTransform(piece, host, rand.pick(fits))
+    if (!rawT) continue
+    const t = cleanAt(rawT)
     if (rand.chance(0.3)) add('Structures.at', [n(piece), at(t)], [n(all.at(piece, t))])
     put(piece, t)
     if (rand.chance(0.2)) add('Structures.rests_on', [n(id), n(host.piece)], [b(all.restsOn(id, host.piece))])
@@ -446,7 +455,7 @@ for (let round = 0; round < 9 * times; round++) {
     if (host && loose) {
       const c = rand.pick(pieceColliders(host))
       const [ox, oz] = [rand.between(-1, 1), rand.between(-1, 1)]
-      pos = { x: c.x + ox, y: c.y + c.hy + rand.between(-0.2, 0.2) * rand.int(0, 1), z: c.z + oz }
+      pos = { x: clean(c.x + ox), y: clean(c.y + c.hy + rand.between(-0.2, 0.2) * rand.int(0, 1)), z: clean(c.z + oz) }
     }
     const fits = host ? PIECES[host.piece].sockets.flatMap((s, k) => (s[piece] ? [k] : [])) : []
     const socket = loose ? FREE_SOCKET : fits.length > 0 && rand.chance(0.95) ? rand.pick(fits) : rand.int(0, 7)
@@ -463,9 +472,10 @@ for (let round = 0; round < 9 * times; round++) {
     site.inventory = full
     add('validate_placement', [
       n(piece), n(target?.id ?? 0), n(socket), xyz(pos), f(yaw), xyz(site.builder), b(site.players[0].crouching), b(broke), n(i)],
-    [n(r.ok ? ActionCode.Ok : r.code), option(r.transform, at)])
+    [n(r.ok ? ActionCode.Ok : r.code), option(r.transform, atNear)])
     if (!r.ok || !rand.chance(0.9)) continue
-    const p: PlacedPiece = { id: ++id, piece, pos: { x: r.transform.x, y: r.transform.y, z: r.transform.z }, yaw: r.transform.yaw }
+    const rt = cleanAt(r.transform)
+    const p: PlacedPiece = { id: ++id, piece, pos: { x: rt.x, y: rt.y, z: rt.z }, yaw: rt.yaw }
     site.put(p)
     add('put', [n(round), placed(p)], [])
   }
