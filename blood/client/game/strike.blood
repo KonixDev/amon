@@ -162,6 +162,16 @@ priv fn Game.someone_before(g: Game, p: amon.sim.PlayerState, at: amon.protocol.
     g.beast_struck(line, line.max).is_some()
 }
 
+/// Pulsa la casilla en mano y el contador de recolección al golpear un recurso, sin spam.
+pub fn Game.pulse_rhythm(mut g: Game, slot: u8, streak: u8, now: f64) {
+    let prev = if g.ui.rhythm is .Some(b) { b.streak } else { 0 }
+    if now - g.rhythm_at < RHYTHM_MIN_MS && streak <= prev { return }
+    g.rhythm_at = now
+    g.rhythm_odd = !g.rhythm_odd
+    let key = next_key(mut g)
+    g.ui.rhythm = .Some(amon.ui.RhythmBeat { key, until: now + RHYTHM_BEAT_MS, slot, streak, odd: g.rhythm_odd })
+}
+
 /// Muestra todo lo que da un golpe: mano, cámara, ruido y lo que salta.
 pub fn Game.show_blow(mut g: Game, item: u8, hit: Option<Struck>, now: f64) {
     g.strikes.shown += 1
@@ -182,14 +192,23 @@ pub fn Game.show_blow(mut g: Game, item: u8, hit: Option<Struck>, now: f64) {
     // El cuerpo acusa el golpe; la puntería no se entera.
     g.body.thump(heavy * (if contact == .Bounce { 1.2 } else if contact == .Soft { 0.5 } else { 0.85 }) * (if landed { 1.25 } else { 1.0 }))
     g.remember_echo(s, now)
-    g.impact(Struck { carves: s.prop != 255 && amon.game.has_spot(s.prop, item), ..s }, now)
-    if !landed { return }
+    let carves = s.prop != 255 && amon.game.has_spot(s.prop, item)
+    g.impact(Struck { carves, ..s }, now)
+    let resource_hit = carves || (s.prop != 255 && (s.kind == amon.protocol.ImpactKind.WOOD || s.kind == amon.protocol.ImpactKind.STONE || s.kind == amon.protocol.ImpactKind.METAL))
+    if !landed {
+        if resource_hit { g.pulse_rhythm(g.fire.slot, 0, now) }
+        return
+    }
     let .Some(spot) = g.strikes.spot else { return }
     // Medio tono más arriba con cada acierto seguido.
     let step = std.num.min(spot.streak, amon.game.SPOT_STREAK_TOP).to_f64()
     g.sounds.play_at(Sound.SPOT, .None, 1.0, std.f64.pow(2.0, step / 12.0))
+    g.pulse_rhythm(g.fire.slot, std.num.min(spot.streak.saturating_add(1), amon.game.SPOT_STREAK_TOP), now)
     let shown = g.spot_shown(spot)
-    for e in mut g.entities { e.spot_hit(shown) }
+    for e in mut g.entities {
+        e.spot_hit(shown)
+        e.harvest_sparks(s.kind, shown.x, shown.y, shown.z)
+    }
     // Hasta que el servidor diga dónde quedó la siguiente no hay nada que marcar. Si no contesta, vuelve.
     g.strikes.spot = .Some(SpotSeen { hidden_until: now + 700.0, ..spot })
 }

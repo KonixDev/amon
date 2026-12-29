@@ -115,14 +115,14 @@ Botones: 1 adelante, 2 atrás, 4 izquierda, 8 derecha, 16 saltar, 32 correr, 64 
 | 73 | Inventory | slots {item u8, count u16, extra u16}[30], selected u8 |
 | 74 | ShotFx | shooterId u32, item u8, origin pos, dir pos |
 | 75 | ImpactFx | kind u8 (tierra, madera, piedra, metal, carne, explosión), pos |
-| 76 | HitConfirm | zone u8, damage u8, killed bool (en Blood alimenta hitmarker escalonado, daño crítico en cabeza, racha, XP flotante y pitch creciente: `blood/CONTRATOS.md`) |
-| 77 | Hurt | damage u8, fromYaw f32 |
+| 76 | HitConfirm | zone u8, damage u8, killed bool (en Blood alimenta hitmarker escalonado, daño crítico en cabeza, racha, XP flotante +5/+20/+30 para jugadores/animales/guardias y pitch creciente: `blood/CONTRATOS.md`) |
+| 77 | Hurt | damage u8, fromYaw f32 (en Blood, además de `jolt`/`buffet`, dispara destello breve de herida propia; jugadores remotos muestran tinte de herida y stagger visual sin cambiar física) |
 | 78 | Death | killerId u32, killerName str≤24, item u8, distance f32 |
-| 79 | KillFeed | killer str≤24, victim str≤24, item u8 |
+| 79 | KillFeed | killer str≤24, victim str≤24, item u8 (en Blood respalda +20 XP en bajas propias sin `HitConfirm` reciente, deduplicado) |
 | 80 | ChatMsg | from str≤24, text str≤200, kind u8 (jugador, sistema) |
 | 81 | ActionResult | action u8 (id del mensaje de cliente que contesta), code u8 (ok, sin recursos, no encastra, ocupado, pendiente, lejos, sin munición, muy rápido, agua, sin lugar, inválido, muerto, 12 choca con árbol o roca, 13 jugador en el medio; de 14 a 21, punto 10) |
 | 82 | Pong | clientTime f64, time u32 |
-| 83 | Gathered | item u8, count u16 |
+| 83 | Gathered | item u8, count u16 (en Blood además dispara ícono volador `GatherFly` hacia el HUD y pulso rítmico `RhythmBeat` al talar/minar: `blood/CONTRATOS.md`) |
 | 84 | DayTime | dayTime f32 |
 
 Los mensajes 85 a 90 están en el punto 11.
