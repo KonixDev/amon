@@ -140,15 +140,29 @@ for a, y in WINDOWS:
     s.window((-0.3, -ro + 0.2), (0.3, -ro + 0.2), y - 0.5, y + 0.5, cols=2, rows=3, broken=0.5)
     s.pop()
 
-# Choque del muro: anillos de cajas, del interior al revoque.
+# Choque del muro: anillos de cajas de 20° (alineados a las 7 ventanas), del interior al revoque.
 LEVELS = [(-0.1, FL + DOOR_H), (FL + DOOR_H, 6.5), (6.5, 11.0), (11.0, 15.2), (15.2, B - 0.1)]
 for j, (y0, y1) in enumerate(LEVELS):
     r = out_r((y0 + y1) / 2)
-    for i in range(20):
-        if j == 0 and i in (0, 1, 19):
+    seg_w = 2 * r * math.tan(math.pi / 18)
+    for i in range(18):
+        if j == 0 and i in (0, 1, 17):
             continue
-        s.push(yaw=-math.radians(18 * i))
-        s.solid((0, (y0 + y1) / 2, -(IN + r) / 2), (2 * r * math.tan(math.pi / 20), y1 - y0, r - IN))
+        deg = (20 * i) % 360
+        wins = sorted([(max(y0, wy - 0.5), min(y1, wy + 0.5)) for wa, wy in WINDOWS if wa % 360 == deg and min(y1, wy + 0.5) > max(y0, wy - 0.5)])
+        s.push(yaw=-math.radians(20 * i))
+        cur = y0
+        for w0, w1 in wins:
+            if w0 - cur > 0.02:
+                s.solid((0, (cur + w0) / 2, -(IN + r) / 2), (seg_w, w0 - cur, r - IN))
+            pier = (seg_w - 0.6) / 2
+            if pier > 0.04:
+                for sx in (-1, 1):
+                    s.solid((sx * (0.3 + pier / 2), (w0 + w1) / 2, -(IN + r) / 2), (pier, w1 - w0, r - IN))
+            s.solid((0, (w0 + w1) / 2, -(IN + r) / 2), (0.6, w1 - w0, r - IN), open=True)
+            cur = w1
+        if y1 - cur > 0.02:
+            s.solid((0, (cur + y1) / 2, -(IN + r) / 2), (seg_w, y1 - cur, r - IN))
         s.pop()
 
 # Adentro: muro, pilar y escalones de piedra.
@@ -203,7 +217,7 @@ for h in (0.5, 1.0):
 for r in (0.7, 1.3, 1.92):
     s.tube(edge * r + Vector((0, B, 0)), edge * r + Vector((0, B + 1.0, 0)), 0.018, sides=8, mat="metal_rust", lods=NEAR)
 s.push(yaw=-math.radians(START + TURN * (STEPS + 4.5)))
-s.solid((0, B + 0.5, -1.3), (0.06, 1.0, 1.4))
+s.solid((0, B + 0.5, -1.3), (0.06, 1.0, 1.4), open=True)
 s.pop()
 # Pasamanos de caño contra el muro.
 prev = None
@@ -250,7 +264,7 @@ for i in range(20):
         p = p0.lerp(p1, q / 6)
         s.tube(p + up(0.10), p + up(1.08), 0.009, sides=5, mat="metal_rust", caps=False, lods=NEAR)
     s.push(yaw=-math.radians(a0 + 9))
-    s.solid((0, B + 0.56, -RAIL), (1.06, 1.12, 0.08))
+    s.solid((0, B + 0.56, -RAIL), (1.06, 1.12, 0.08), open=True)
     s.pop()
 
 s.chunk("c03")
@@ -269,7 +283,9 @@ for i in range(10):
         for q in range(-3, 4):
             s.tube((q * 0.2, B + 0.76, -APO - 0.05), (q * 0.2, B + 0.76, -APO - 0.066), 0.014, sides=6, mat="metal_rust", lods=NEAR)
         s.window((-half + 0.04, -APO), (half - 0.04, -APO), B + 0.90, GLASS - 0.05, cols=2, rows=3, broken=0.62, mat="metal_rust")
-        s.solid((0, (B + GLASS) / 2, -APO), (2 * half + 0.05, GLASS - B, 0.14))
+        s.solid((0, B + 0.45, -APO), (2 * half + 0.05, 0.90, 0.14))
+        s.solid((0, (B + 0.90 + GLASS - 0.06) / 2, -APO), (2 * half + 0.05, GLASS - 0.06 - (B + 0.90), 0.14), open=True)
+        s.solid((0, GLASS + 0.02, -APO), (2 * half + 0.05, 0.16, 0.14))
     s.pop()
 # Hoja de hierro de la salida al balcón, abierta contra los vidrios.
 s.push(yaw=-math.radians(EXIT))
@@ -333,14 +349,14 @@ for i in range(n):
         if (i, h) not in ((5, 0.70), (12, 0.35)):
             s.tube(p0 + high(h), p1 + high(h), 0.022 if h > 1 else 0.013, sides=6, mat="metal_rust", caps=False, lods=BOTH if h > 1 else NEAR)
     s.push(yaw=-math.radians((a0 + a1) / 2))
-    s.solid((0, U + 0.54, -(OUTER - 0.05)), ((p1 - p0).length + 0.02, 1.08, 0.06))
+    s.solid((0, U + 0.54, -(OUTER - 0.05)), ((p1 - p0).length + 0.02, 1.08, 0.06), open=True)
     s.pop()
 # Cierre de la galería, del lado del hueco.
 e0, e1 = dir_of(GAP) * 2.24, dir_of(GAP) * (OUTER - 0.05)
 for h in (1.05, 0.55):
     s.tube(e0 + high(h), e1 + high(h), 0.02, sides=6, mat="metal_rust", caps=False)
 s.push(yaw=-math.radians(GAP))
-s.solid((0, U + 0.54, -(2.24 + OUTER) / 2), (0.06, 1.08, OUTER - 2.24))
+s.solid((0, U + 0.54, -(2.24 + OUTER) / 2), (0.06, 1.08, OUTER - 2.24), open=True)
 s.pop()
 for k in range(STEP_UP):
     a = FOOT - WIDE_DEG * (k + 0.5)
@@ -349,7 +365,7 @@ for k in range(STEP_UP):
     s.push(yaw=-math.radians(a))
     s.solid((0, yt - 0.11, -2.67), (0.31, 0.22, 0.92))
     if k % 2 == 0:
-        s.solid((-0.17, yt + 0.66, -3.15), (0.68, 1.32, 0.05))
+        s.solid((-0.17, yt + 0.66, -3.15), (0.68, 1.32, 0.05), open=True)
     s.pop()
     p = dir_of(a) * 3.14
     s.tube(p + Vector((0, yt - 0.12, 0)), p + Vector((0, yt + 1.0, 0)), 0.018, sides=5, mat="metal_rust", caps=False, lods=NEAR)
@@ -378,7 +394,9 @@ for i in range(10):
         s.box((0, U + 0.30, -APO), (2 * half, 0.60, 0.08), "metal_painted", (0.92, 0.88, 0.80), BOTH, step=0.5)
         s.box((0, U + 0.63, -APO), (2 * half, 0.06, 0.16), "metal_rust", (0.9, 0.86, 0.82), BOTH)
         s.window((-half + 0.04, -APO), (half - 0.04, -APO), U + 0.66, CROWN - 0.05, cols=2, rows=4, broken=0.30, mat="metal_rust")
-        s.solid((0, (U + CROWN) / 2, -APO), (2 * half + 0.05, CROWN - U, 0.10))
+        s.solid((0, U + 0.33, -APO), (2 * half + 0.05, 0.66, 0.10))
+        s.solid((0, (U + 0.66 + CROWN - 0.06) / 2, -APO), (2 * half + 0.05, CROWN - 0.06 - (U + 0.66), 0.10), open=True)
+        s.solid((0, CROWN + 0.02, -APO), (2 * half + 0.05, 0.16, 0.14))
     s.pop()
 s.push(yaw=-math.radians(EXIT + 36 * (WAY + 1)))
 s.push(-0.60, U + 0.02, -APO - 0.13, 0.0)
@@ -517,6 +535,13 @@ def masonry(a, b, holes, out, seed, peak=False):
                     o = e + d * ((t - 1) * w2 / 3)
                     s.beam(o + Vector((0, h[1] + drop, 0)), o + Vector((0, h[3] + drop, 0)), w2 / 3 - 0.008 if abs(d.x) > 0.5 else 0.025, 0.025 if abs(d.x) > 0.5 else w2 / 3 - 0.008, "planks_weathered", (0.42, 0.58, 0.56), BOTH)
     s.wall_boxes(a, d, L, -0.1, EAVE, holes, TH)
+    if peak:
+        yaw = math.atan2(-d.z, d.x)
+        for k in range(4):
+            y0_g, y1_g = EAVE + (RIDGE - EAVE) * k / 4, EAVE + (RIDGE - EAVE) * (k + 1) / 4
+            w_g = L * (1 - (k + 0.5) / 4)
+            c = a + d * (L / 2)
+            s.solid((c.x, (y0_g + y1_g) / 2, c.z), (w_g, y1_g - y0_g, TH), yaw)
 
 
 s.chunk("c05")
@@ -663,7 +688,10 @@ for y in (1.5, 2.1, 2.7):
     s.tube((0, y - 0.02, 0), (0, y + 0.02, 0), 1.13, sides=36, mat="metal_rust", caps=False, lods=NEAR)
 s.tube((0, 1.25, -1.1), (0, 1.25, -1.34), 0.035, sides=8, mat="metal_rust", lods=NEAR)
 s.tube((0, 1.25, -1.34), (0, 0.55, -1.34), 0.03, sides=8, mat="metal_rust", lods=NEAR)
-s.solid((0, 1.6, 0), (2.1, 3.4, 2.1))
+for x in (-0.75, 0.75):
+    for z in (-0.75, 0.75):
+        s.solid((x, 0.42, z), (0.38, 1.16, 0.38))
+s.solid((0, 2.15, 0), (2.1, 2.3, 2.1))
 s.pop()
 
 # --- Galpón de combustible -------------------------------------------------------------------------------------------------------
@@ -799,7 +827,7 @@ for y in (0.12, 0.48, 0.90):
 for x in (0.04, 1.40):
     s.beam((x, 0, 0), (x, 1.0, 0), 0.10, 0.03, "planks_weathered", (0.7, 0.78, 0.76))
 s.beam((0.06, 0.14, 0.02), (1.38, 0.88, 0.02), 0.03, 0.09, "planks_weathered")
-s.solid((0.72, 0.5, 0), (1.45, 1.0, 0.1))
+s.solid((0.72, 0.5, 0), (1.45, 1.0, 0.1), open=True)
 s.pop()
 # Mástil de señales.
 s.push(11.4, 0, 8.6)
@@ -837,6 +865,10 @@ for x, out in ((-EW, -1), (EW, 1)):
     for k, way in ((0.12, 1), (-0.12, -1)):
         tri = [(x + out * k, 3.0, -ED), (x + out * k, 3.0, ED), (x + out * k, 3.7, -ED)]
         s.poly(tri, (out * way, 0, 0), [(q[2] * UV, q[1] * UV) for q in tri], "whitewash" if way > 0 else "plaster_damp", (0.9, 0.89, 0.84), BOTH if way > 0 else NEAR)
+    for k in range(2):
+        y0_t, y1_t = 3.0 + 0.7 * k / 2, 3.0 + 0.7 * (k + 1) / 2
+        z_len = 2 * ED * (1 - (k + 0.5) / 2)
+        s.solid((x, (y0_t + y1_t) / 2, -ED + z_len / 2), (0.24, y1_t - y0_t, z_len))
 s.window((0.7, -ED), (1.9, -ED), 1.2, 2.3, cols=2, rows=2, mat="metal_rust")
 s.window((EW, -0.5), (EW, 0.6), 1.2, 2.2, cols=2, rows=2, mat="metal_rust")
 for k in range(7):

@@ -119,7 +119,7 @@ class Base(Site):
                 self.tube(a + Vector((0, high * k, 0)), b + Vector((0, high * k + self.rng.uniform(-.03, .02), 0)), 0.022, sides=6, mat=mat, caps=False)
             if solid:
                 c = (a + b) / 2
-                self.solid((c.x, y + high / 2, c.z), (L, high, 0.08), math.atan2(-(z1 - z0), x1 - x0))
+                self.solid((c.x, y + high / 2, c.z), (L, high, 0.08), math.atan2(-(z1 - z0), x1 - x0), open=True)
 
     def lattice(self, base, high, wide, top=None, bays=None, r=0.03, legs=4, mat="metal_rust", tint=(0.8, 0.78, 0.76)):
         """Torre reticulada de seccion cuadrada."""
@@ -669,21 +669,33 @@ with s.discard():
         s.tube((2.72, 1.4, q), (2.72, 5.0, q), 0.025, sides=6, mat="metal_rust", caps=False)
     for k in range(12):
         s.tube((2.72, 1.65 + k * 0.28, -0.22), (2.72, 1.65 + k * 0.28, 0.22), 0.014, sides=5, mat="metal_rust", caps=False, lods=NEAR)
+# Frente de la plataforma de servicio a y = 4,0 (el lado de atrás lo cubre la pasarela ancha).
+front_a = math.atan2(AXIS.z, AXIS.x)
+for i in range(6):
+    a0 = front_a + math.radians(-62 + 124 * i / 6)
+    a1 = front_a + math.radians(-62 + 124 * (i + 1) / 6)
+    am = (a0 + a1) / 2
+    s.solid((math.cos(am) * 2.05, 3.93, math.sin(am) * 2.05), (2 * 2.7 * math.tan((a1 - a0) / 2), 0.14, 1.3), math.pi / 2 - am)
 
 # Horquilla, contrapesos y eje de elevacion, girados hacia donde mira el plato.
 s.push(0, 0, 0, heading)
 EL = 7.1
 s.box((0, 5.35, 0.1), (3.3, 0.7, 2.3), "metal_painted", PAINT, BOTH, step=0.4)
+s.solid((0, 5.35, 0.1), (3.3, 0.7, 2.3))
 for x in (-1.45, 1.45):
     s.hexa([(x - .24, 5.6, -1.0), (x + .24, 5.6, -1.0), (x + .24, 5.6, 1.25), (x - .24, 5.6, 1.25)], [(x - .2, EL + .45, -.42), (x + .2, EL + .45, -.42), (x + .2, EL + .45, .42), (x - .2, EL + .45, .42)], "metal_painted", PAINT, 0.4, 0)
     s.tube((x - 0.34, EL, 0), (x + 0.34, EL, 0), 0.40, sides=18, mat="metal_rust", tint=(0.8, 0.7, 0.62))
+    s.solid((x, 6.55, 0.05), (0.55, 1.95, 1.6))
 s.tube((-1.5, EL, 0), (1.5, EL, 0), 0.22, sides=12, mat="metal_rust")
+s.solid((0, EL, 0), (3.2, 0.45, 0.45))
 s.tube((0.55, 5.7, 0.9), (0.4, 7.9, 1.7), 0.10, sides=10, mat="metal_rust")
 s.box((0.55, 5.95, 1.0), (0.5, 0.6, 0.6), "metal_painted", (0.5, 0.5, 0.42), BOTH)
+s.solid((0.55, 5.95, 1.0), (0.5, 0.6, 0.6))
 tilt = math.asin(AXIS.y)
+DISH_M = Matrix.Translation((0, EL, 0)) @ Matrix.Rotation(-(math.pi / 2 - tilt), 4, "X")
 s.stack.append(s.M.copy())
 # Marco del plato: el eje que mira al cielo es +Y local.
-s.M = s.M @ Matrix.Translation((0, EL, 0)) @ Matrix.Rotation(-(math.pi / 2 - tilt), 4, "X")
+s.M = s.M @ DISH_M
 RAD, FOCAL, OFF = 7.5, 5.4, 1.5
 
 
@@ -772,6 +784,38 @@ s.tube(TOP - Vector((0, 1.05, 0)), TOP - Vector((0, 0.75, 0)), 0.30, 0.20, sides
 s.box(TOP + Vector((0.1, 0.55, 0)), (0.5, 0.5, 0.7), "metal_rust", STEEL, BOTH)
 s.tube(TOP + Vector((0.1, 0.7, 0)), TOP + Vector((0.1, 1.6, 0.3)), 0.02, sides=5, mat="metal_rust", caps=False)
 s.pop()
+# Colliders del plato de 15 m, contrapesos, eje central y foco (en el marco solo girado en Y).
+for x in (-1.05, 1.05):
+    s.solid(DISH_M @ Vector((x, -2.1, 0)), (0.65, 1.1, 1.1))
+s.solid(DISH_M @ Vector((0, 0.7, 0)), (2.3, 1.8, 1.8))
+s.solid(DISH_M @ TOP, (0.7, 1.4, 0.7))
+for r_row in range(10):
+    v0 = -RAD + 2 * RAD * r_row / 10
+    v1 = -RAD + 2 * RAD * (r_row + 1) / 10
+    vm = (v0 + v1) / 2
+    umax = math.sqrt(max(0.0, RAD * RAD - vm * vm))
+    if umax < 0.8:
+        continue
+    segs = max(1, min(5, round(2 * umax / 2.6)))
+    for u_i in range(segs):
+        u0 = -umax + 2 * umax * u_i / segs
+        u1 = -umax + 2 * umax * (u_i + 1) / segs
+        um = (u0 + u1) / 2
+        rm = min(RAD, math.hypot(um, vm))
+        # Superficie frontal y costilla trasera del plato en este tramo.
+        back_off = lerp(1.75, 0.28, (rm / RAD) ** 1.3)
+        p_front = DISH_M @ Vector((um, OFF + rm * rm / (4 * FOCAL), vm))
+        p_back = DISH_M @ Vector((um, OFF + rm * rm / (4 * FOCAL) - back_off * 0.5, vm))
+        p_lo = DISH_M @ Vector((um, OFF + (um * um + v0 * v0) / (4 * FOCAL), v0))
+        p_hi = DISH_M @ Vector((um, OFF + (um * um + v1 * v1) / (4 * FOCAL), v1))
+        p_u0 = DISH_M @ Vector((u0, OFF + (u0 * u0 + vm * vm) / (4 * FOCAL), vm))
+        p_u1 = DISH_M @ Vector((u1, OFF + (u1 * u1 + vm * vm) / (4 * FOCAL), vm))
+        c_p = (p_front + p_back) / 2
+        seg_w = math.hypot(p_u1.x - p_u0.x, p_u1.z - p_u0.z) + 0.08
+        seg_yaw = math.atan2(-(p_u1.z - p_u0.z), p_u1.x - p_u0.x)
+        seg_h = abs(p_hi.y - p_lo.y) + abs(p_front.y - p_back.y) + 0.16
+        seg_d = abs(p_hi.z - p_lo.z) + abs(p_front.z - p_back.z) + 0.25
+        s.solid(c_p, (seg_w, seg_h, seg_d), seg_yaw)
 s.pop()
 # Tablero y cables al pie.
 s.chunk("c03")
@@ -794,9 +838,9 @@ for a, b in (((-3.5, -2.5), (-2.0, -2.5)), ((1.7, -2.5), (3.4, -2.5)), ((-0.9, 2
 s.block((0, 3.28, 0), (10.1, 0.30, 6.1), "concrete_mossy", (0.86, 0.86, 0.84), 0.5, 0.07)
 s.solid((0, 3.28, 0), (10.1, 0.30, 6.1))
 for a, b in (((0, -2.9), (9.8, 0.22)), ((0, 2.9), (9.8, 0.22))):
-    s.block((a[0], 3.55, a[1]), (b[0], 0.26, b[1]), "concrete_worn", None, 0.5, 0.05)
+    s.block((a[0], 3.55, a[1]), (b[0], 0.26, b[1]), "concrete_worn", None, 0.5, 0.05, solid=True)
 for x in (-4.8, 4.8):
-    s.block((x, 3.55, 0), (0.22, 0.26, 5.6), "concrete_worn", None, 0.5, 0.05)
+    s.block((x, 3.55, 0), (0.22, 0.26, 5.6), "concrete_worn", None, 0.5, 0.05, solid=True)
 with s.discard():
     # Ahora se abre para las pasarelas: está más abajo, con ellas.
     s.rail([(-4.75, -2.85), (4.75, -2.85), (4.75, 2.85), (-1.0, 2.85)], 3.66)
@@ -844,7 +888,7 @@ def mast(x, z, high, wide, dishes=0, name="c07", guys=True):
     s.push(x, y, z, R.uniform(0, 0.6))
     s.block((0, 0.1, 0), (wide + 0.7, 0.6, wide + 0.7), "concrete_worn", None, 0.5, 0.05, solid=True)
     s.lattice((0, 0.4, 0), high, wide, wide * 0.55)
-    s.solid((0, 1.6, 0), (wide * 0.95, 3.0, wide * 0.95))
+    s.solid((0, 1.6, 0), (wide * 0.95, 3.0, wide * 0.95), open=True)
     top = 0.4 + high
     for k in range(4):
         a = k * math.pi / 2 + 0.3
@@ -952,7 +996,7 @@ def fence(points, bad=0.25, name="c09", every=2.9):
                     s.tube(c + Vector((-.02, -.03, 0)), c + Vector((.02, .03, 0)), 0.004, sides=3, mat="metal_rust", caps=False, lods=NEAR)
         if not torn:
             c = (a[0] + b[0]) / 2
-            s.solid((c.x, c.y + 1.05, c.z), (L, 2.1, 0.06), math.atan2(-(b[0].z - a[0].z), b[0].x - a[0].x))
+            s.solid((c.x, c.y + 1.05, c.z), (L, 2.1, 0.06), math.atan2(-(b[0].z - a[0].z), b[0].x - a[0].x), open=True)
 
 
 ARC = [(math.cos(math.radians(a)) * 57, math.sin(math.radians(a)) * 57) for a in range(0, 360, 12)]
@@ -1017,7 +1061,7 @@ def rock(x, z, size, sink=0.22, solid=True):
             n = sum(ns, Vector())
             s.poly([p * size for p in ps], n, uv, ROCK, tint, (lod,), ns)
     h = pair[0][1] * size
-    if solid and size > 0.9:
+    if solid and size >= 0.9:
         s.solid((0, h * 0.42, 0), (size * 0.72, h * 0.8, size * 0.55))
     s.pop()
 
@@ -1201,7 +1245,8 @@ with s.aside(91):
                 q[3] = q[0].lerp(q[3], R.uniform(0.15, 0.8))
             s.poly(q, out, [((v.x + v.z) * UV, v.y * UV) for v in q], "glass_dirty", (1, 1, 1), BOTH)
         c = (p0 + p1) / 2
-        s.solid((c.x + out.x * 0.12, C + 1.3, c.z + out.z * 0.12), (abs(p1.x - p0.x) + 0.3, 2.9, abs(p1.z - p0.z) + 0.3))
+        s.solid((c.x + out.x * 0.08, C + 0.455, c.z + out.z * 0.08), (abs(p1.x - p0.x) + 0.3, 0.91, abs(p1.z - p0.z) + 0.3))
+        s.solid((c.x + out.x * 0.18, C + 1.83, c.z + out.z * 0.18), (abs(p1.x - p0.x) + 0.3, 1.84, abs(p1.z - p0.z) + 0.3), open=True)
     s.block((0, C + 2.9, 0), (2 * hi + 0.7, 0.3, 2 * hi + 0.7), "concrete_mossy", (0.86, 0.86, 0.84), 1.6, 0.07)
     s.solid((0, C + 2.9, 0), (2 * hi + 0.7, 0.3, 2 * hi + 0.7))
     # Consolas mirando a la pista, y lo mejor en la punta de atrás.
@@ -1213,12 +1258,15 @@ with s.aside(91):
     s.spot((2.75, C, 2.95), 0.0, 2)
     s.lantern(-0.6, C + 2.1, -1.9, reach=16.0)
     s.tube((-2.4, C + 3.05, 2.4), (-2.4, C + 8.2, 2.4), 0.07, 0.03, sides=6, mat="metal_rust")
+    s.solid((-2.4, C + 5.6, 2.4), (0.16, 5.15, 0.16))
     for k in range(3):
         s.tube((-3.0, C + 5.0 + k * 0.9, 2.4), (-1.8, C + 5.0 + k * 0.9, 2.4), 0.025, sides=4, mat="metal_rust", caps=False)
     s.tube((1.6, C + 3.05, 0), (1.6, C + 4.0, 0), 0.16, sides=8, mat="metal_rust")
+    s.solid((1.6, C + 3.55, 0), (0.36, 1.0, 0.36))
     s.push(1.6, C + 4.25, 0, 0.7)
     for flip in (False, True):
         surf(s, lambda u, v: (u * 1.9, v * 0.42, 0.35 * (1 - u * u) - 0.25 * v * v), [-1 + i / 4 for i in range(9)], [-1, 0, 1], "metal_painted", (0.66, 0.30, 0.22) if flip else (0.75, 0.72, 0.66), BOTH, lambda u, v, p: (p.x * UV, p.y * UV), flip=flip)
+    s.solid((0, 0, 0.12), (3.8, 0.86, 0.45))
     s.pop()
     s.tube((2.9, C + 3.05, 2.9), (2.9, C + 3.45, 2.9), 0.1, sides=8, mat="lamp_glow", tint=(1, 0.4, 0.25))
     s.lamp((2.9, C + 3.6, 2.9), 24.0, 0xFF5A34)
@@ -1319,14 +1367,17 @@ with s.aside(91):
                 n = mid.normalized() * (0.02 * way)
                 s.poly([p + n for p in q], mid * way, [(u0 + u * size, v0 + v * size) for u, v in ((0, 0), (1, 0), (1, 1), (0, 1))], "metal_painted", tint)
         a = (a0 + a1) / 2
-        for r, y0, y1 in ((5.95, RY, RY + 4.6), (5.0, RY + 4.6, RY + 7.4)):
-            if i == 0 and y0 == RY:
-                y0 = RY + 3.5
-            if y0 > RY + 4 and any((i, k) in gone for k in (3, 4)):
+        for k, (f0, f1) in enumerate(zip(lats, lats[1:])):
+            if (i, k) in gone:
                 continue
-            c = pt(a, r, (y0 + y1) / 2)
-            s.solid((c.x, c.y, c.z), (0.24, y1 - y0, 2 * r * math.tan(math.pi / N)), -a)
-    s.solid((0, CY + 6.1, 0), (6.5, 0.4, 6.5))
+            y0_r = RY if k == 0 else CY + math.sin(f0) * BR
+            y1_r = CY + math.sin(f1) * BR
+            r0_k, r1_k = math.cos(f0) * BR, math.cos(f1) * BR
+            rm = (r0_k + r1_k) / 2
+            thick = max(0.26, abs(r0_k - r1_k) * 0.58)
+            c = pt(a, rm, (y0_r + y1_r) / 2)
+            s.solid((c.x, c.y, c.z), (thick, y1_r - y0_r + 0.04, 2 * max(r0_k, r1_k) * math.tan(math.pi / N) + 0.04), -a)
+    s.solid((0, CY + 6.05, 0), (3.8, 0.4, 3.8))
     top = [ball(door + 2 * math.pi * (i - 0.5) / N, lats[-1]) for i in range(N)]
     for p, q in zip(top, top[1:] + top[:1]):
         s.poly([p, q, Vector((0, CY + BR, 0))], (0, 1, 0), [(0, 0), (0.4, 0), (0.2, 0.6)], "metal_painted", (0.85, 0.85, 0.8))
@@ -1340,6 +1391,10 @@ with s.aside(91):
         surf(s, lambda u, v: (u * 2.7, v * 0.9 + 0.3, 0.8 - 0.6 * (1 - u * u) - 0.25 * (1 - v * v)), [-1 + i / 5 for i in range(11)], [-1, -0.4, 0.4, 1], "metal_painted", (0.52, 0.55, 0.45) if flip else (0.72, 0.70, 0.62), BOTH, lambda u, v, p: (p.x * UV, p.y * UV), flip=flip)
     bar(s, (0, -0.4, 0.4), (0, 0.2, 2.0), 0.1)
     s.box((0, 0.3, 2.0), (0.9, 0.3, 0.25), "metal_rust", None, BOTH, step=9)
+    s.solid((0, 0.3, 0.10), (2.16, 1.8, 0.26))
+    for e in (-1, 1):
+        s.solid((e * 1.89, 0.3, 0.45), (1.72, 1.8, 0.26), -0.355 * e)
+    s.solid((0, 0.3, 2.0), (0.9, 0.3, 0.25))
     s.pop()
     for k in (3, 4.2, 11.5, 12.7):
         a = door + 2 * math.pi * k / N
@@ -1378,10 +1433,20 @@ with s.aside(91):
                 s.poly(q, n * way, [(0, k * L * UV), (0, (k + 1) * L * UV), ((z1 - z0) * UV, (k + 1) * L * UV), ((z1 - z0) * UV, k * L * UV)], mat, tint if way > 0 else [c * 0.62 for c in tint])
         for (x0, y0), (x1, y1) in zip(ARC, ARC[1:]):
             bar(s, (x0 * 0.975, y0 * 0.975, z0), (x1 * 0.975, y1 * 0.975, z0), 0.09, 0.16, "metal_rust")
-    for x, y, w, h in ((6.48, 1.3, 0.25, 2.7), (5.95, 3.6, 0.9, 2.2), (4.2, 5.6, 2.2, 1.5)):
-        for e in (-1, 1):
-            s.solid((e * x, y, 0), (w, h, 2 * DEEP))
-    s.solid((0, 6.6, 0), (6.6, 0.7, 2 * DEEP))
+    arc_missing = {(2, 5), (3, 5), (5, 2), (3, 1)}
+    for k_seg, cx, cy, cw, ch in ((0, -6.48, 1.3, 0.25, 2.7), (7, 6.48, 1.3, 0.25, 2.7), (1, -5.95, 3.6, 0.9, 2.2), (6, 5.95, 3.6, 0.9, 2.2), (2, -4.2, 5.6, 2.2, 1.5), (5, 4.2, 5.6, 2.2, 1.5)):
+        i0 = 0
+        while i0 < 7:
+            if (i0, k_seg) in arc_missing:
+                i0 += 1
+                continue
+            i1 = i0 + 1
+            while i1 < 7 and (i1, k_seg) not in arc_missing:
+                i1 += 1
+            za, zb = -DEEP + 2 * DEEP * i0 / 7, -DEEP + 2 * DEEP * i1 / 7
+            s.solid((cx, cy, (za + zb) / 2), (cw, ch, zb - za))
+            i0 = i1
+    s.solid((0, 6.6, 0), (5.6, 0.6, 2 * DEEP))
 
     def arch(x):
         x = max(-6.49, min(6.49, x))
@@ -1391,7 +1456,12 @@ with s.aside(91):
     s.sheet_wall((-6.5, -DEEP), (6.5, -DEEP), 0.1, 6, holes=[(3.6, 0, 10.6, 4.7)], out=1, rust=0.35, solid=False, top=lambda t: arch(-6.5 + 13 * t))
     s.sheet_wall((-6.5, DEEP), (6.5, DEEP), 0.1, 6, holes=[(9.4, 0, 10.5, 2.25), (4.6, 3.6, 8.4, 5.0)], out=-1, rust=0.35, solid=False, top=lambda t: arch(-6.5 + 13 * t))
     s.window((-1.9, DEEP), (1.9, DEEP), 3.6, 5.0, 4, 1, 0.6, "metal_rust")
-    for x0, x1, y0, y1, z in ((-6.5, -2.9, 0, 4.6, -DEEP), (4.1, 6.5, 0, 4.6, -DEEP), (-6.0, 6.0, 4.7, 6.2, -DEEP), (-6.5, 2.9, 0, 4.6, DEEP), (4.0, 6.5, 0, 4.6, DEEP), (2.9, 4.0, 2.25, 4.6, DEEP), (-4.5, 4.5, 4.6, 6.2, DEEP)):
+    for x0, x1, y0, y1, z in (
+        (-6.5, -2.9, 0, 4.6, -DEEP), (4.1, 6.5, 0, 4.6, -DEEP), (-6.0, 6.0, 4.7, 6.2, -DEEP),
+        (-6.5, -1.9, 0, 4.6, DEEP), (-1.9, 1.9, 0, 3.6, DEEP), (1.9, 2.9, 0, 4.6, DEEP),
+        (2.9, 4.0, 2.25, 4.6, DEEP), (4.0, 6.5, 0, 4.6, DEEP),
+        (-4.5, -1.9, 4.6, 5.5, DEEP), (1.9, 4.5, 4.6, 5.5, DEEP), (-3.2, 3.2, 5.0, 6.4, DEEP),
+    ):
         s.solid(((x0 + x1) / 2, (y0 + y1) / 2, z), (x1 - x0, y1 - y0, 0.18))
     # Un portón corrido, vencido hacia adelante.
     s.push(-4.6, 0.1, -DEEP - 0.5, 0.05, -0.10)
@@ -1419,6 +1489,7 @@ with s.aside(91):
     s.tube((4.6, 1.1, 2.9), (4.6, 1.1, 4.2), 0.34, sides=10, mat="metal_rust", tint=(0.75, 0.72, 0.68))
     for i in range(5):
         s.tube((4.3 + 0.15 * i, 1.35, 3.2 + 0.2 * (i % 3)), (4.3 + 0.15 * i, 1.6, 3.2 + 0.2 * (i % 3)), 0.04, sides=6, mat="metal_rust", lods=NEAR)
+    s.solid((4.6, 1.15, 3.55), (0.8, 0.7, 1.4))
     s.box((5.2, 0.95, -1.0), (0.8, 0.08, 3.0), "planks_weathered", (0.6, 0.56, 0.48), BOTH, step=9)
     for z in (-2.3, 0.3):
         s.box((5.2, 0.5, z), (0.7, 0.8, 0.1), "metal_painted", OLIVE, BOTH, step=9)
@@ -1479,6 +1550,10 @@ with s.aside(91):
         for way in (1, -1):
             q = [(x + 0.12 * way, E, -BZ), (x + 0.12 * way, E, BZ), (x + 0.12 * way, RG, 0)]
             s.poly(q, (way, 0, 0), [(p[2] * UV, p[1] * UV) for p in q], "planks_weathered", (0.66, 0.62, 0.52))
+        for k in range(3):
+            y0_g, y1_g = lerp(E, RG, k / 3), lerp(E, RG, (k + 1) / 3)
+            w_g = 2 * BZ * (1 - (k + 0.5) / 3)
+            s.solid((x, (y0_g + y1_g) / 2, 0), (0.26, y1_g - y0_g, w_g))
         s.window((x, -BZ + 2.3), (x, -BZ + 3.7), 1.15, 2.15, 2, 1, 0.6) if x < 0 else None
     for h in front[1:]:
         s.window((-BX + h[0], -BZ), (-BX + h[2], -BZ), h[1], h[3], 2, 1, 0.55)
@@ -1502,7 +1577,9 @@ with s.aside(91):
         for px in (-0.41, 0.41):
             for pz in (-0.96, 0.96):
                 s.box((px, 0.85, pz), (0.05, 1.7, 0.05), "metal_rust", IRONISH, NEAR, step=9)
-        s.solid((0, 0.8, 0), (0.85, 1.6, 1.95))
+        s.solid((0, 0.29, 0), (0.85, 0.58, 1.95))
+        s.solid((0, 0.965, 0), (0.85, 0.77, 1.95), open=True)
+        s.solid((0, 1.455, 0), (0.85, 0.21, 1.95))
         s.pop()
     IRONISH = (0.5, 0.48, 0.45)
     for x in (-3.9, -2.2, -0.5):
@@ -1675,7 +1752,8 @@ with s.aside(91):
             surf(s, lambda u, v: (math.cos(u) * v * r, 2.1 + math.sin(u) * v * r + 0.35 * v * v, -0.2 - 0.45 * v * v), [2 * math.pi * i / 12 for i in range(13)], [0.02, 0.55, 1], "metal_painted",
                  (0.76, 0.73, 0.68) if flip else (0.55, 0.5, 0.45), BOTH, lambda u, v, p: (p.x * UV, p.y * UV), flip=flip)
         bar(s, (0, 2.0, -0.2), (0, 2.5, -1.1), 0.05)
-        s.solid((0, 1.0, 0), (0.7, 2.2, 0.7))
+        s.solid((0, 0.8, 0), (1.1, 1.6, 1.1), open=True)
+        s.solid((0, 2.45, -0.42), (r * 1.75, r * 1.75, 0.45))
         s.pop()
     spool(s, 38.6, -5.2, 0.0, 0.8, 0.8)
     pallet(47.5, -8.8, 3, 0.4, 0.0)
