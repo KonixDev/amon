@@ -109,14 +109,18 @@ def rooftop(s, g):
     for a, b in ((Z0 - 0.9, -3.45), (-1.05, Z1 + 0.9)):  # deja el agujero de la claraboya
         slope_roof(s, -0.1, 3.0, a, b, 12.85, 14.3, "x", 4)
     s.solid((2.4, 13.95, -2.25), (1.2, 0.5, 2.4))
-    s.solid((5.6, 12.05, -7.0), (0.14, 1.9, 26.0))
-    for a, b in ((Z0, -3.3), (-1.2, Z1)):
-        s.solid((0.4, 12.05, (a + b) / 2), (0.14, 1.9, b - a))
+    glass = [(1.2 + i * 3.1, g.LLOW + 0.45, 3.3 + i * 3.1, g.LHIGH - 0.35) for i in range(8)]
+    s.wall_boxes(Vector((g.LX1, 0, Z1)), Vector((0, 0, -1)), Z1 - Z0, g.LLOW - 0.15, g.LHIGH, glass, 0.14)
+    left_holes = [*glass[:5], (glass[5][0], g.LLOW - 0.15, glass[5][2], g.LHIGH), *glass[6:]]
+    s.wall_boxes(Vector((g.LX0, 0, Z0)), Vector((0, 0, 1)), Z1 - Z0, g.LLOW - 0.15, g.LHIGH, left_holes, 0.14)
     for z in (Z0 - 0.05, Z1 + 0.05):
-        s.solid((3.0, 11.5, z), (5.2, 3.0, 0.16))
-        s.solid((3.0, 13.4, z), (3.0, 0.9, 0.16))
-        for x in (-1.3, 7.3):
-            s.solid((x, 10.2, z), (3.4, 0.9, 0.16))
+        s.wall_boxes(Vector((g.LX0, 0, z)), Vector((1, 0, 0)), g.LX1 - g.LX0, g.EAVE + 0.3, g.LHIGH, [(1.2, 11.2, 4.0, 13.0)], 0.16)
+        s.solid((3.0, 13.3, z), (3.9, 0.6, 0.16))
+        s.solid((3.0, 13.88, z), (1.5, 0.55, 0.16))
+        s.solid((-2.15, 9.91, z), (1.7, 0.42, 0.16))
+        s.solid((-0.45, 10.28, z), (1.7, 1.16, 0.16))
+        s.solid((6.45, 10.28, z), (1.7, 1.16, 0.16))
+        s.solid((8.15, 9.91, z), (1.7, 0.42, 0.16))
     for z, h, r in ((2.0, 1.5, 0.17), (-8.0, 1.2, 0.3), (-15.0, 1.3, 0.22)):
         s.solid((3.6, g.RIDGE + h / 2, z), (r * 1.8, h, r * 1.8))
     # los techos de abajo: quien se cae no los atraviesa
@@ -155,13 +159,16 @@ def rooftop(s, g):
     for e in (-1, 1):
         s.solid((GX + e * 1.0, top - 0.1, 14.9), (1.0, 0.2, 17.4))
         if e > 0:
-            s.solid((GX + e * 1.52, top + 0.5, 14.9), (0.08, 1.1, 17.4))
+            s.solid((GX + e * 1.52, top + 0.5, 14.9), (0.08, 1.1, 17.4), open=True)
         else:
-            s.solid((GX + e * 1.52, top + 0.5, 15.5), (0.08, 1.1, 16.0))
+            s.solid((GX + e * 1.52, top + 0.5, 15.5), (0.08, 1.1, 16.0), open=True)
         s.solid((GX + e * 0.75, GY, 14.9), (0.36, 0.9, 17.4))
     s.solid((GX, top + 0.4, g.hook.z), (1.2, 0.95, 1.3))
     s.solid((GX, top + 0.95, g.hut), (2.1, 1.75, 2.6))
-    s.solid(tuple(g.cab), (1.5, 1.8, 1.9))
+    s.solid((g.cab.x, g.cab.y - 0.535, g.cab.z), (1.5, 0.71, 1.82))
+    s.solid((g.cab.x - 0.72, g.cab.y + 0.315, g.cab.z), (0.08, 0.99, 1.78))
+    s.solid((g.cab.x + 0.04, g.cab.y + 0.315, g.cab.z), (1.42, 0.99, 1.80), open=True)
+    s.solid((g.cab.x, g.cab.y + 0.855, g.cab.z), (1.6, 0.10, 1.9))
     deck(s, GX - 0.62, GX + 0.62, 13.2, 16.25, top + 0.03, along="x", tint=0.66)
     s.spot((GX, top + 0.03, 15.5), 0.0, grade=2)
 
@@ -240,8 +247,12 @@ def machine_hall(s, g):
     s.solid((13.6, H + 0.85, -1.95), (3.1, 1.4, 1.2))
     for z in (-3.2, -6.5):
         s.solid((16.9, H + 2.3, z), (0.4, 4.4, 0.4))
-    s.solid((g.CYX, H + 2.4, g.CYZ), (2.9, 4.6, 2.9))
-    s.solid((g.CYX, H + 5.6, g.CYZ), (2.2, 3.4, 2.2))
+    for sx in (-1, 1):
+        for sz in (-1, 1):
+            s.solid((g.CYX + sx * 1.25, H + 2.3, g.CYZ + sz * 1.25), (0.24, 4.2, 0.24))
+    s.solid((g.CYX, H + 1.85, g.CYZ), (1.05, 1.5, 1.05))
+    s.solid((g.CYX, H + 3.4, g.CYZ), (1.85, 1.6, 1.85))
+    s.solid((g.CYX, H + 5.75, g.CYZ), (2.2, 3.1, 2.2))
     # pasarela desde la cinta
     y = 4.62
     deck(s, 13.0, 14.45, -0.5, 1.15, y, along="x", mat=IRON, board=0.4, tint=0.72)
@@ -261,7 +272,7 @@ def machine_hall(s, g):
         s.beam((-0.45, -0.1, 0), (0.45, -0.06, 0), 0.05, 0.1, IRON, lods=NEAR)
         if i > 1:  # por los dos primeros se entra
             s.beam((0.47, -0.05, 0), (0.47, 1.0, 0), 0.04, 0.04, IRON)
-            s.solid((0.5, 0.5, 0), (0.06, 1.2, 0.84))
+            s.solid((0.5, 0.5, 0), (0.06, 1.2, 0.84), open=True)
         s.pop()
         edge = Vector((tx + math.cos(a) * (r + 0.99), y + 1.0, tz + math.sin(a) * (r + 0.99)))
         if prev:
@@ -425,7 +436,7 @@ def corrals(s, g):
             for y in (0.35, 0.72, 1.08, 1.42):
                 if s.rng.random() > 0.07:
                     s.beam(p + UP * (y + s.rng.uniform(-0.03, 0.03)), q + UP * (y + s.rng.uniform(-0.03, 0.03)), 0.05, 0.16, WOOD, s.tint(0.15, 0.7), BOTH if y in (0.72, 1.42) else NEAR)
-            s.solid((p + q) / 2 + UP * tall / 2, ((q - p).length, tall, 0.14), math.atan2(-d.z, d.x))
+            s.solid((p + q) / 2 + UP * tall / 2, ((q - p).length, tall, 0.14), math.atan2(-d.z, d.x), open=True)
 
     x0, xm, x1, z0, zm, z1 = -43.0, -35.0, -27.0, -15.0, -6.0, 5.0
     fence((x0, z1), (xm - 0.9, z1), (1,))

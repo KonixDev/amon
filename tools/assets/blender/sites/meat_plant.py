@@ -115,7 +115,7 @@ def wall(a, b, y0, y1, windows=(), doors=(), thick=0.4, inner="plaster_damp", gr
             p, q = a + d * x0, a + d * x1
             s.window((p.x, p.z), (q.x, q.z), lo, hi, *grid, broken, IRON)
     s.plane(a + UP * y1 - n * thick / 2, d * L, n * thick, BRICK, (0.8, 0.8, 0.8), BOTH, 2.0, UP)
-    s.wall_boxes(a, d, L, y0, y1, doors, thick)
+    s.wall_boxes(a, d, L, y0, y1, [*doors, *windows], thick)
 
 
 def rewall(seed, a, b, y0, y1, old, new, **kw):
@@ -179,7 +179,7 @@ def rail(points, high=1.05, solid=True, gap=1.5):
         s.beam(a + UP * 0.05, b + UP * 0.05, 0.012, 0.1, IRON, lods=NEAR)
         if solid:
             d = b - a
-            s.solid((a + b) / 2 + UP * high / 2, (math.hypot(d.x, d.z), high + abs(d.y), 0.08), math.atan2(-d.z, d.x))
+            s.solid((a + b) / 2 + UP * high / 2, (math.hypot(d.x, d.z), high + abs(d.y), 0.08), math.atan2(-d.z, d.x), open=True)
 
 
 def ladder(x, z, y0, y1, face, cage=True):
@@ -250,6 +250,7 @@ def conveyor(p0, p1, wide=1.5, high=2.35, legs=(), gate=()):
     k = round(D.length / 0.84)
     e = D / k
     n = Vector((D.x, 0, D.z)).normalized().cross(UP)
+    dropped = set()
     for side in (-1, 1):
         q = n * side * wide / 2
         s.beam(p0 + q, p1 + q, 0.12, 0.24, IRON, (0.75, 0.62, 0.56))
@@ -261,6 +262,7 @@ def conveyor(p0, p1, wide=1.5, high=2.35, legs=(), gate=()):
             s.beam(a, a + UP * high, 0.07, 0.07, "timber_dark", lods=NEAR)
             win = i % 3 == 1
             if R.random() < 0.05:
+                dropped.add((side, i))
                 continue
             o, u = (a, e * 1.03) if side > 0 else (a + e, -e * 1.03)
             if gate and gate[0] == side and i in gate[1]:
@@ -287,8 +289,14 @@ def conveyor(p0, p1, wide=1.5, high=2.35, legs=(), gate=()):
         s.solid(c - UP * 0.1, (flat + 0.02, 0.4, wide + 0.1), yaw)
         s.solid(c + UP * (high + 0.3), (flat + 0.02, 0.36, wide + 0.3), yaw)
         for side in (-1, 1):
-            if not (gate and gate[0] == side and i in gate[1]):
-                s.solid(c + n * side * (wide / 2 + 0.05) + UP * (high / 2 + 0.05), (flat + 0.02, high + 0.4, 0.1), yaw)
+            if (gate and gate[0] == side and i in gate[1]) or (side, i) in dropped:
+                continue
+            wall_o = c + n * side * (wide / 2 + 0.05)
+            if i % 3 == 1:
+                s.solid(wall_o + UP * (high * 0.25), (flat + 0.02, high * 0.5 + 0.1, 0.1), yaw)
+                s.solid(wall_o + UP * (high * 0.92 + 0.12), (flat + 0.02, high * 0.16 + 0.25, 0.1), yaw)
+            else:
+                s.solid(wall_o + UP * (high / 2 + 0.05), (flat + 0.02, high + 0.4, 0.1), yaw)
     for t in legs:
         c = p0 + D * t
         for side in (-1, 1):
@@ -545,7 +553,7 @@ for a, b, holes in (((-2.8, -15.0), (4.0, -15.0), [(0.8, MEZZ + 1.0, 2.8, MEZZ +
     h = holes[0]
     p, q = Vector((a[0], 0, a[1])) + d * h[0], Vector((a[0], 0, a[1])) + d * h[2]
     s.window((p.x, p.z), (q.x, q.z), h[1], h[3], 3, 2, 0.5)
-    s.wall_boxes(Vector((a[0], 0, a[1])), d, L, MEZZ, MEZZ + 2.8, [h for h in holes if h[1] == MEZZ], 0.14)
+    s.wall_boxes(Vector((a[0], 0, a[1])), d, L, MEZZ, MEZZ + 2.8, holes, 0.14)
 s.box((-1.6, MEZZ + 0.76, -18.6), (1.7, 0.06, 0.85), "planks_weathered", None, BOTH, solid=True)
 for sx in (-0.72, 0.72):
     s.box((-1.6 + sx, MEZZ + 0.37, -18.6), (0.1, 0.74, 0.75), "planks_weathered", lods=BOTH)
@@ -623,6 +631,10 @@ for k in (0, 1):
             p = a.lerp(b, (i + 0.5) / n)
             s.box(p, (0.34, 0.05, 0.36), IRON, rusty(), NEAR)
         s.solid((a.lerp(b, 0.16).x, 1.3, a.z), (0.75, 2.6, 0.6))
+        for i in range(3):
+            t = 0.236 + (1.0 - 0.236) * (i + 0.5) / 3
+            p = a.lerp(b, t)
+            s.solid((p.x, p.y, p.z), (0.65, 2.04, 0.52))
     for t in (0.2, 0.52, 0.8):
         s.beam(foot(-1, k).lerp(top(-1, k), t), foot(1, k).lerp(top(1, k), t), 0.14, 0.18, IRON, rusty())
     for t, v in ((0.2, 0.52), (0.52, 0.8)):
@@ -717,12 +729,18 @@ s.box((HX0, 0.5, HM), (0.24, 1.1, 6.9), "concrete_mossy", None, BOTH, solid=True
 for k in range(8):
     if k != 5:
         s.sheet((HX0 - 0.1, 0.75 + R.uniform(-0.1, 0.1), HZ0 + 0.1 + k * 0.85), (0, R.uniform(-0.03, 0.03), 0.88), (0, 2.2, 0), s.pick_sheet(0.45), curl=0.1)
-s.solid((HX0, 1.8, HM), (0.2, 2.4, 6.9))
+s.solid((HX0, 1.85, (13.1 + 17.38) / 2), (0.2, 2.2, 17.38 - 13.1))
+s.solid((HX0, 1.85, (18.20 + 19.93) / 2), (0.2, 2.2, 19.93 - 18.20))
 for k in range(4):
     if k != 2:
-        s.sheet((13.3 + k * 0.8, 0.7 + R.uniform(-0.15, 0.1), HZ1 + 0.1), (0.84, R.uniform(-0.04, 0.04), 0), (0, R.uniform(1.4, 2.2), 0), s.pick_sheet(0.4), curl=0.1)
+        sy = 0.7 + R.uniform(-0.15, 0.1)
+        dy = R.uniform(-0.04, 0.04)
+        sh = R.uniform(1.4, 2.2)
+        s.sheet((13.3 + k * 0.8, sy, HZ1 + 0.1), (0.84, dy, 0), (0, sh, 0), s.pick_sheet(0.4), curl=0.1)
+        s.solid((13.3 + k * 0.8 + 0.42, sy + sh / 2, HZ1 + 0.1), (0.84, sh, 0.16))
     s.sheet((20.0 + k * 0.8, 0.6, HZ0 - 0.1), (0.84, R.uniform(-0.02, 0.02), 0), (0, 2.3, 0), s.pick_sheet(0.6))
 s.sheet((15.9, 0.0, HZ1 + 0.75), (0.86, 0.02, 0.0), (0.05, 2.35, -0.55), "corrugated_grey")
+s.solid((16.35, 1.18, HZ1 + 0.48), (0.88, 2.35, 0.25))
 s.solid((21.6, 1.75, HZ0), (3.3, 2.4, 0.2))
 s.box((18.1, -0.06, HM), (9.6, 0.2, 7.0), "concrete_worn", (0.55, 0.53, 0.5), BOTH, step=1.2)
 s.lantern(18.4, 2.55, 17.6, reach=17.0, color=0xFFA850)
@@ -817,12 +835,19 @@ for y in (4.0, 5.2, 6.3):
     s.tube((CYX, CB + y - 0.05, CYZ), (CYX, CB + y + 0.05, CYZ), 1.2, sides=28, mat=IRON, tint=(0.7, 0.6, 0.55), caps=False, lods=NEAR)
 rail([(CYX + 1.3, CB + 4.25, CYZ - 1.3), (CYX + 1.3, CB + 4.25, CYZ + 1.3), (CYX - 1.3, CB + 4.25, CYZ + 1.3)], solid=False)
 pipe([(CYX, CB + 7.0, CYZ), (CYX, CB + 8.6, CYZ), (CYX - 2.2, CB + 8.6, CYZ), (CYX - 2.2, 8.0, CYZ), (8.9, 8.0, CYZ)], 0.42, sides=20, bend=1.6)
+s.solid((CYX, CB + 7.8, CYZ), (0.84, 1.65, 0.84))
+s.solid((CYX - 1.1, CB + 8.6, CYZ), (2.4, 0.84, 0.84))
+s.solid((CYX - 2.2, (CB + 8.6 + 8.0) / 2, CYZ), (0.84, CB + 8.6 - 8.0, 0.84))
+s.solid((9.65, 8.0, CYZ), (1.7, 0.84, 0.84))
 pipe([(CYX, CB + 1.0, CYZ), (CYX, CB + 0.55, CYZ), (CYX + 2.5, CB + 0.55, CYZ)], 0.26)
 # Chimenea de chapa con zunchos y chimenea de ladrillo.
 CH = Vector((11.9, 0, -16.2))
 block((CH.x, 1.6, CH.z), (2.3, 3.3, 2.3), solid=True)
 s.tube(CH + UP * 3.2, CH + UP * 17.5, 0.78, 0.66, sides=28, mat=IRON, tint=(0.9, 0.72, 0.64), caps=False, rows=12)
 s.tube(CH + UP * 17.4, CH + UP * 3.2, 0.6, 0.6, sides=16, mat="timber_dark", tint=(0.1, 0.1, 0.1), caps=False, lods=NEAR)
+for a, b, r in ((3.2, 10.35, 0.75), (10.35, 17.5, 0.69)):
+    for t in (0.0, math.pi / 4):
+        s.solid((CH.x, (a + b) / 2, CH.z), (r * 1.5, b - a, r * 1.5), t)
 for i in range(9):
     y = 3.5 + i * 1.72
     s.tube(CH + UP * (y - 0.06), CH + UP * (y + 0.06), 0.84 - i * 0.012, sides=28, mat=IRON, tint=(0.7, 0.55, 0.5), caps=False, lods=NEAR)
@@ -988,7 +1013,7 @@ def fence(a, b, gone=()):
             s.tube(p.lerp(n, t) + UP * 0.12, p.lerp(n, min(1, t + 0.26)) + UP * 2.15, 0.0045, sides=3, mat="metal_painted", tint=(0.6, 0.62, 0.62), caps=False, lods=NEAR)
             s.tube(p.lerp(n, min(1, t + 0.26)) + UP * 0.12, p.lerp(n, t) + UP * 2.15, 0.0045, sides=3, mat="metal_painted", tint=(0.6, 0.62, 0.62), caps=False, lods=NEAR)
         d = n - p
-        s.solid((p + n) / 2 + UP * 1.1, (d.length, 2.2, 0.06), math.atan2(-d.z, d.x))
+        s.solid((p + n) / 2 + UP * 1.1, (d.length, 2.2, 0.06), math.atan2(-d.z, d.x), open=True)
 
 
 fence((22.6, -1.0), (33.0, 4.0), (2,))
