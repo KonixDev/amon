@@ -1,0 +1,354 @@
+/// Panel visual de administrador: catálogo, permisos, navegación, objetos, jugadores, mundo, atajos y feedback.
+namespace amon.ui
+
+priv fn admin_state() -> UiState {
+    let s = playing()
+    s.locked = false
+    s.panel = .Admin
+    s.admin = AdminState {
+        active: true,
+        god: false,
+        flying: false,
+        me: 1,
+        players: [
+            AdminPlayer { id: 1, name: "Ana", flying: false, god: false },
+            AdminPlayer { id: 2, name: "Beto", flying: true, god: false },
+            AdminPlayer { id: 3, name: "Cata", flying: false, god: true },
+        ],
+    }
+    s
+}
+
+test "catálogo admin: 71 objetos, categorías exactas, códigos de /give, búsqueda y cantidades" {
+    let items = admin_items()
+    assert items.len() == 71
+    let counts: [u32; 9] = [0; 9]
+    for item in items {
+        let cat = admin_category(item)
+        assert cat >= 1 && cat <= 9
+        counts[(cat - 1).to_u64()] += 1
+        assert item_code(item) != ""
+        assert item_name(item) != ""
+    }
+    assert counts == [10, 4, 4, 8, 13, 14, 6, 4, 8]
+    assert admin_category(amon.protocol.ItemId.NONE) == 0 && admin_category(amon.protocol.ItemId.PARCEL) == 0
+    assert item_code(amon.protocol.ItemId.NONE) == "" && item_code(amon.protocol.ItemId.PARCEL) == ""
+    assert admin_matches("fusil", amon.protocol.ItemId.ASSAULT_RIFLE)
+    assert admin_matches("assaultrifle", amon.protocol.ItemId.ASSAULT_RIFLE)
+    assert admin_matches("AssaultRifle", amon.protocol.ItemId.ASSAULT_RIFLE)
+    assert !admin_matches("madera", amon.protocol.ItemId.ASSAULT_RIFLE)
+    assert admin_smart_qty(amon.protocol.ItemId.WOOD) == 100
+    assert admin_smart_qty(amon.protocol.ItemId.AMMO_762) == 128
+    assert admin_smart_qty(amon.protocol.ItemId.BANDAGE) == 5
+    assert admin_smart_qty(amon.protocol.ItemId.ASSAULT_RIFLE) == 1
+    assert admin_smart_qty(amon.protocol.ItemId.CANTEEN) == 1
+    assert admin_smart_qty(amon.protocol.ItemId.BERRIES) == 50
+    let v = ViewState {}
+    assert admin_qty_of(v, amon.protocol.ItemId.WOOD) == 100
+    v.admin_qty = 2
+    assert admin_qty_of(v, amon.protocol.ItemId.WOOD) == 10
+    assert admin_qty_of(v, amon.protocol.ItemId.ASSAULT_RIFLE) == 10
+    assert admin_site_kinds() == [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+    // Filtros en el DOM: Armas = 10, Construcción = 14, Todo = 71.
+    let u = fresh()
+    let s = admin_state()
+    assert page_of(mut u, s, 0.0).count("<button class=\"admin-item") == 71
+    tap(mut u, s, Act.ADMIN_FILTER, 1)
+    assert page_of(mut u, s, 0.0).count("<button class=\"admin-item") == 10
+    tap(mut u, s, Act.ADMIN_FILTER, 6)
+    assert page_of(mut u, s, 0.0).count("<button class=\"admin-item") == 14
+    tap(mut u, s, Act.ADMIN_FILTER, 0)
+    assert page_of(mut u, s, 0.0).count("<button class=\"admin-item") == 71
+}
+
+test "acceso solo para administradores: pestaña, pausa, F2 y hint del chat" {
+    let u = fresh()
+    let s = playing()
+    s.panel = .Inventory
+    let bar = page_of(mut u, s, 0.0)
+    assert !bar.contains(">Admin<")
+    // No-admin: pausa sin botón Admin, F2 no consume ni manda nada, chat con / sin hint.
+    s.panel = .None
+    assert !u.key(s, "F2", false) && u.take_commands().is_empty()
+    s.locked = false
+    let _ = page_of(mut u, s, 0.0)
+    assert u.key(s, "Escape", false)
+    assert !page_of(mut u, s, 0.0).contains(AdminText.TITLE)
+    s.locked = true
+    s.panel = .Chat
+    write(mut u, s, Act.CHAT, "/give", 0.0)
+    assert !page_of(mut u, s, 0.0).contains("chat-admin-hint")
+    // Admin: sí ve pestaña, pausa, F2 abre y cierra, y chat con / muestra hint.
+    s.admin = AdminState { active: true, me: 1 }
+    s.panel = .Inventory
+    assert page_of(mut u, s, 0.0).contains(">Admin<")
+    s.panel = .None
+    s.locked = false
+    let pause_html = page_of(mut u, s, 0.0)
+    assert pause_html.contains(AdminText.TITLE)
+    tap(mut u, s, Act.ADMIN_OPEN, 0)
+    assert u.take_commands() == [UiCommand.Go { panel: .Admin, crafting: false }]
+    s.locked = true
+    assert u.key(s, "F2", false) && u.take_commands() == [UiCommand.Go { panel: .Admin, crafting: false }]
+    s.panel = .Admin
+    assert u.key(s, "F2", false) && u.take_commands() == [UiCommand.ClosePanel]
+    s.panel = .Chat
+    write(mut u, s, Act.CHAT, "hola", 0.0)
+    assert !page_of(mut u, s, 0.0).contains("chat-admin-hint")
+    write(mut u, s, Act.CHAT, "/fly", 0.0)
+    let hint = page_of(mut u, s, 0.0)
+    assert hint.contains("chat-admin-hint") && hint.contains(AdminText.CHAT_HINT) && hint.contains("<kbd>F2</kbd>")
+}
+
+test "navegación, destinatarios y sincronización del panel admin" {
+    let u = fresh()
+    let s = admin_state()
+    let _ = u.draw(s, 0.0)
+    tap(mut u, s, Act.ADMIN_TAB, 1)
+    assert u.view.admin_tab == 1 && page_of(mut u, s, 0.0).contains(AdminText.POWERS_TITLE)
+    tap(mut u, s, Act.ADMIN_TAB, 2)
+    assert u.view.admin_tab == 2 && page_of(mut u, s, 0.0).contains(AdminText.HOUR_TITLE)
+    tap(mut u, s, Act.ADMIN_TAB, 9)
+    assert u.view.admin_tab == 2
+    tap(mut u, s, Act.ADMIN_TARGET_PLAYER, 1)
+    assert u.view.admin_target == 2 && admin_target_label(s, u.view) == "Beto"
+    tap(mut u, s, Act.ADMIN_TARGET_PLAYER, 99)
+    assert u.view.admin_target == 2
+    tap(mut u, s, Act.ADMIN_TARGET_ALL, 0)
+    assert u.view.admin_target == amon.protocol.ADMIN_ALL && admin_target_label(s, u.view) == AdminText.ALL
+    tap(mut u, s, Act.ADMIN_TARGET_YO, 0)
+    assert u.view.admin_target == 0 && admin_target_label(s, u.view) == AdminText.YOU
+    // Si el destinatario elegido se desconecta, sync vuelve a Yo.
+    tap(mut u, s, Act.ADMIN_TARGET_PLAYER, 1)
+    assert u.view.admin_target == 2
+    s.admin.players = [AdminPlayer { id: 1, name: "Ana" }]
+    let _ = u.draw(s, 0.0)
+    assert u.view.admin_target == 0
+    // Si deja de ser admin con el panel abierto, sync cierra el panel.
+    s.admin.active = false
+    let _ = u.draw(s, 0.0)
+    assert u.take_commands() == [UiCommand.ClosePanel]
+}
+
+test "objetos y kits: entrega a Yo, jugador y Todos, + munición solo en armas a distancia y filtros" {
+    let u = fresh()
+    let s = admin_state()
+    let _ = u.draw(s, 0.0)
+    tap(mut u, s, Act.ADMIN_KIT, 0)
+    tap(mut u, s, Act.ADMIN_TARGET_PLAYER, 1)
+    tap(mut u, s, Act.ADMIN_KIT, 3)
+    tap(mut u, s, Act.ADMIN_TARGET_ALL, 0)
+    tap(mut u, s, Act.ADMIN_KIT, 5)
+    assert u.take_commands() == [
+        UiCommand.Admin { action: amon.protocol.AdminAction.GIVE_KIT, target: 1, a: 0, b: 0, x: 0.0, z: 0.0, text: "" },
+        UiCommand.Admin { action: amon.protocol.AdminAction.GIVE_KIT, target: 2, a: 3, b: 0, x: 0.0, z: 0.0, text: "" },
+        UiCommand.Admin { action: amon.protocol.AdminAction.GIVE_KIT, target: amon.protocol.ADMIN_ALL, a: 5, b: 0, x: 0.0, z: 0.0, text: "" },
+    ]
+    tap(mut u, s, Act.ADMIN_TARGET_YO, 0)
+    // Pick inválido ignorado.
+    tap(mut u, s, Act.ADMIN_PICK, 0)
+    tap(mut u, s, Act.ADMIN_PICK, amon.protocol.ItemId.PARCEL.to_u32())
+    tap(mut u, s, Act.ADMIN_PICK, 255)
+    assert u.view.admin_item == 0
+    // AssaultRifle (52): Auto = 1, ×10 = 10, + munición manda GIVE_ARM.
+    tap(mut u, s, Act.ADMIN_PICK, amon.protocol.ItemId.ASSAULT_RIFLE.to_u32())
+    assert page_of(mut u, s, 0.0).contains(AdminText.GIVE_ARM)
+    tap(mut u, s, Act.ADMIN_GIVE, 0)
+    tap(mut u, s, Act.ADMIN_QTY, 2)
+    tap(mut u, s, Act.ADMIN_GIVE, 0)
+    tap(mut u, s, Act.ADMIN_GIVE_ARM, 0)
+    assert u.take_commands() == [
+        UiCommand.Admin { action: amon.protocol.AdminAction.GIVE, target: 1, a: 52, b: 1, x: 0.0, z: 0.0, text: "" },
+        UiCommand.Admin { action: amon.protocol.AdminAction.GIVE, target: 1, a: 52, b: 10, x: 0.0, z: 0.0, text: "" },
+        UiCommand.Admin { action: amon.protocol.AdminAction.GIVE_ARM, target: 1, a: 52, b: 0, x: 0.0, z: 0.0, text: "" },
+    ]
+    // Machete (no ranged): no muestra botón + munición y ADMIN_GIVE_ARM se ignora.
+    tap(mut u, s, Act.ADMIN_PICK, amon.protocol.ItemId.MACHETE.to_u32())
+    assert !page_of(mut u, s, 0.0).contains(AdminText.GIVE_ARM)
+    tap(mut u, s, Act.ADMIN_GIVE_ARM, 0)
+    assert u.take_commands().is_empty()
+    // Búsqueda cambia el catálogo dibujado.
+    write(mut u, s, Act.ADMIN_SEARCH, "AssaultRifle", 0.0)
+    let found = page_of(mut u, s, 0.0)
+    assert found.count("<button class=\"admin-item") == 1 && found.contains("Fusil de asalto")
+    write(mut u, s, Act.ADMIN_SEARCH, "noexiste999", 0.0)
+    assert page_of(mut u, s, 0.0).contains(AdminText.NO_ITEMS)
+}
+
+test "jugadores y poderes: estado real, auto-protección y confirmación en dos clics" {
+    let u = fresh()
+    let s = admin_state()
+    s.admin.flying = true
+    s.admin.god = false
+    let _ = u.draw(s, 0.0)
+    tap(mut u, s, Act.ADMIN_TAB, 1)
+    let html_yo = page_of(mut u, s, 0.0)
+    assert html_yo.contains("aria-pressed=\"true\"") && html_yo.contains(AdminText.ON) && html_yo.contains(AdminText.OFF)
+    // Click Volar/Invencible para Yo manda target = me (1).
+    tap(mut u, s, Act.ADMIN_FLY, 0)
+    tap(mut u, s, Act.ADMIN_GOD, 0)
+    assert u.take_commands() == [
+        UiCommand.Admin { action: amon.protocol.AdminAction.FLY, target: 1, a: 0, b: 0, x: 0.0, z: 0.0, text: "" },
+        UiCommand.Admin { action: amon.protocol.AdminAction.GOD, target: 1, a: 0, b: 0, x: 0.0, z: 0.0, text: "" },
+    ]
+    // Seleccionar a Cata (índice 2, god=true, flying=false) actualiza target y flags.
+    tap(mut u, s, Act.ADMIN_PLAYER_SELECT, 2)
+    assert u.view.admin_target == 3
+    tap(mut u, s, Act.ADMIN_GOD, 0)
+    assert u.take_commands() == [UiCommand.Admin { action: amon.protocol.AdminAction.GOD, target: 3, a: 0, b: 0, x: 0.0, z: 0.0, text: "" }]
+    // Seleccionarse a uno mismo vuelve a target = 0 (Yo).
+    tap(mut u, s, Act.ADMIN_PLAYER_SELECT, 0)
+    assert u.view.admin_target == 0
+    // Con Todos: poderes muestran nota y no mandan nada.
+    tap(mut u, s, Act.ADMIN_TARGET_ALL, 0)
+    assert page_of(mut u, s, 0.0).contains(AdminText.PICK_PLAYER_POWERS)
+    tap(mut u, s, Act.ADMIN_FLY, 0)
+    tap(mut u, s, Act.ADMIN_GOD, 0)
+    assert u.take_commands().is_empty()
+    // Fila propia (solo Ana): no dibuja Ir/Traer/Expulsar/Bloquear.
+    let solo = admin_state()
+    solo.admin.players = [AdminPlayer { id: 1, name: "Ana" }]
+    let u_solo = fresh()
+    let _ = u_solo.draw(solo, 0.0)
+    tap(mut u_solo, solo, Act.ADMIN_TAB, 1)
+    let own_row = page_of(mut u_solo, solo, 0.0)
+    assert !own_row.contains(AdminText.GO_TO) && !own_row.contains(AdminText.BRING) && !own_row.contains(AdminText.KICK) && !own_row.contains(AdminText.BAN)
+    // Intentar kick/ban/go/bring sobre índice propio se ignora.
+    tap(mut u_solo, solo, Act.ADMIN_PLAYER_KICK, 0)
+    tap(mut u_solo, solo, Act.ADMIN_PLAYER_KICK, 0)
+    tap(mut u_solo, solo, Act.ADMIN_PLAYER_BAN, 0)
+    tap(mut u_solo, solo, Act.ADMIN_PLAYER_BAN, 0)
+    tap(mut u_solo, solo, Act.ADMIN_PLAYER_GO, 0)
+    tap(mut u_solo, solo, Act.ADMIN_PLAYER_BRING, 0)
+    assert u_solo.take_commands().is_empty()
+    // Ir/Traer de otro jugador (Beto, índice 1).
+    tap(mut u, s, Act.ADMIN_PLAYER_GO, 1)
+    tap(mut u, s, Act.ADMIN_PLAYER_BRING, 1)
+    assert u.take_commands() == [
+        UiCommand.Admin { action: amon.protocol.AdminAction.TP_TO_PLAYER, target: 2, a: 0, b: 0, x: 0.0, z: 0.0, text: "" },
+        UiCommand.Admin { action: amon.protocol.AdminAction.BRING_PLAYER, target: 2, a: 0, b: 0, x: 0.0, z: 0.0, text: "" },
+    ]
+    // Expulsar pide 2 clics; otra acción limpia la confirmación.
+    tap(mut u, s, Act.ADMIN_PLAYER_KICK, 1)
+    assert u.take_commands().is_empty() && page_of(mut u, s, 0.0).contains(AdminText.SURE)
+    tap(mut u, s, Act.ADMIN_PLAYER_SELECT, 1)
+    assert u.view.admin_asking.is_none()
+    tap(mut u, s, Act.ADMIN_PLAYER_KICK, 1)
+    assert u.take_commands().is_empty()
+    tap(mut u, s, Act.ADMIN_PLAYER_KICK, 1)
+    assert u.take_commands() == [UiCommand.Admin { action: amon.protocol.AdminAction.KICK, target: 2, a: 0, b: 0, x: 0.0, z: 0.0, text: "" }]
+    // Bloquear pide 2 clics.
+    tap(mut u, s, Act.ADMIN_PLAYER_BAN, 2)
+    assert u.take_commands().is_empty() && page_of(mut u, s, 0.0).contains(AdminText.SURE)
+    tap(mut u, s, Act.ADMIN_PLAYER_BAN, 2)
+    assert u.take_commands() == [UiCommand.Admin { action: amon.protocol.AdminAction.BAN, target: 3, a: 0, b: 0, x: 0.0, z: 0.0, text: "" }]
+}
+
+test "mundo, sitios, eventos, animales, guardado y anuncio global" {
+    let u = fresh()
+    let s = admin_state()
+    let _ = u.draw(s, 0.0)
+    tap(mut u, s, Act.ADMIN_TAB, 2)
+    for mins in [390u32, 720, 1110, 1380] { tap(mut u, s, Act.ADMIN_TIME, mins) }
+    assert u.take_commands() == [
+        UiCommand.Admin { action: amon.protocol.AdminAction.TIME, target: 0, a: 390, b: 0, x: 0.0, z: 0.0, text: "" },
+        UiCommand.Admin { action: amon.protocol.AdminAction.TIME, target: 0, a: 720, b: 0, x: 0.0, z: 0.0, text: "" },
+        UiCommand.Admin { action: amon.protocol.AdminAction.TIME, target: 0, a: 1110, b: 0, x: 0.0, z: 0.0, text: "" },
+        UiCommand.Admin { action: amon.protocol.AdminAction.TIME, target: 0, a: 1380, b: 0, x: 0.0, z: 0.0, text: "" },
+    ]
+    // Sitio y coordenadas para Yo.
+    tap(mut u, s, Act.ADMIN_TP_SITE, amon.worldgen.SiteKind.LIGHTHOUSE.to_u32())
+    tap(mut u, s, Act.ADMIN_TP_SITE, amon.worldgen.SiteKind.SMALL_CAVE.to_u32())
+    write(mut u, s, Act.ADMIN_X, "130", 0.0)
+    write(mut u, s, Act.ADMIN_Z, "-640", 0.0)
+    tap(mut u, s, Act.ADMIN_TP_COORDS, 0)
+    assert u.take_commands() == [
+        UiCommand.Admin { action: amon.protocol.AdminAction.TELEPORT, target: 1, a: 0, b: 1, x: 0.0, z: 0.0, text: "" },
+        UiCommand.Admin { action: amon.protocol.AdminAction.TELEPORT, target: 1, a: 0, b: 0, x: 130.0, z: -640.0, text: "" },
+    ]
+    // Coords inválidas no mandan y muestran aviso.
+    write(mut u, s, Act.ADMIN_X, "abc", 0.0)
+    assert page_of(mut u, s, 0.0).contains(AdminText.BAD_COORDS)
+    tap(mut u, s, Act.ADMIN_TP_COORDS, 0)
+    assert u.take_commands().is_empty()
+    // Eventos 0..4 con Yo (target = me).
+    for ev in 0u32..5 { tap(mut u, s, Act.ADMIN_EVENT, ev) }
+    assert u.take_commands() == [
+        UiCommand.Admin { action: amon.protocol.AdminAction.EVENT, target: 1, a: 0, b: 0, x: 0.0, z: 0.0, text: "" },
+        UiCommand.Admin { action: amon.protocol.AdminAction.EVENT, target: 1, a: 1, b: 0, x: 0.0, z: 0.0, text: "" },
+        UiCommand.Admin { action: amon.protocol.AdminAction.EVENT, target: 1, a: 2, b: 0, x: 0.0, z: 0.0, text: "" },
+        UiCommand.Admin { action: amon.protocol.AdminAction.EVENT, target: 1, a: 3, b: 0, x: 0.0, z: 0.0, text: "" },
+        UiCommand.Admin { action: amon.protocol.AdminAction.EVENT, target: 1, a: 4, b: 0, x: 0.0, z: 0.0, text: "" },
+    ]
+    // Animales: Lobo (4) × 3 para Yo.
+    tap(mut u, s, Act.ADMIN_ANIMAL_KIND, amon.protocol.AnimalKind.WOLF.to_u32())
+    tap(mut u, s, Act.ADMIN_ANIMAL_COUNT, 3)
+    tap(mut u, s, Act.ADMIN_ANIMAL, 0)
+    assert u.take_commands() == [UiCommand.Admin { action: amon.protocol.AdminAction.ANIMAL, target: 1, a: 4, b: 3, x: 0.0, z: 0.0, text: "" }]
+    // Con Todos: TP, coords, signal y animales se ignoran; drop/crate/start/clear mandan target = 0.
+    tap(mut u, s, Act.ADMIN_TARGET_ALL, 0)
+    write(mut u, s, Act.ADMIN_X, "10", 0.0)
+    write(mut u, s, Act.ADMIN_Z, "20", 0.0)
+    tap(mut u, s, Act.ADMIN_TP_SITE, amon.worldgen.SiteKind.LIGHTHOUSE.to_u32())
+    tap(mut u, s, Act.ADMIN_TP_COORDS, 0)
+    tap(mut u, s, Act.ADMIN_ANIMAL, 0)
+    tap(mut u, s, Act.ADMIN_EVENT, amon.protocol.AdminEvent.SIGNAL.to_u32())
+    assert u.take_commands().is_empty()
+    tap(mut u, s, Act.ADMIN_EVENT, amon.protocol.AdminEvent.DROP.to_u32())
+    assert u.take_commands() == [UiCommand.Admin { action: amon.protocol.AdminAction.EVENT, target: 0, a: 0, b: 0, x: 0.0, z: 0.0, text: "" }]
+    // Guardar y anuncio global.
+    tap(mut u, s, Act.ADMIN_SAVE, 0)
+    write(mut u, s, Act.ADMIN_SAY, "   ", 0.0)
+    tap(mut u, s, Act.ADMIN_SAY_SEND, 0)
+    write(mut u, s, Act.ADMIN_SAY, "a".repeat(201), 0.0)
+    assert u.view.admin_say == "   "
+    write(mut u, s, Act.ADMIN_SAY, "  Reiniciamos en 5 min  ", 0.0)
+    u.event(s, act(Act.ADMIN_SAY_SEND, 0), On.SUBMIT.to_u32(), "", 0.0, 0.0, 0.0)
+    assert u.view.admin_say == ""
+    assert u.take_commands() == [
+        UiCommand.Admin { action: amon.protocol.AdminAction.SAVE, target: 0, a: 0, b: 0, x: 0.0, z: 0.0, text: "" },
+        UiCommand.Admin { action: amon.protocol.AdminAction.SAY, target: 0, a: 0, b: 0, x: 0.0, z: 0.0, text: "Reiniciamos en 5 min" },
+    ]
+}
+
+test "atajo de admin, opciones y menú de pausa con teclado" {
+    let o = Options.new()
+    assert o.keys[Key.ADMIN.to_u64()] == "F2" && is_free_key("F2") && !is_free_key("F5") && !is_free_key("F12")
+    assert OptionsText.key_name(Key.ADMIN) == "Panel de Admin"
+    assert read_options(o.to_text()) == o
+    let custom = read_options("fov=80 key.admin=KeyK ")
+    assert custom.keys[Key.ADMIN.to_u64()] == "KeyK"
+    // Capturar tecla nueva en Opciones admite F2.
+    let u = fresh()
+    let s = playing()
+    s.locked = false
+    s.admin = AdminState { active: true, me: 1 }
+    let _ = page_of(mut u, s, 0.0)
+    assert u.key(s, "Escape", false)
+    tap(mut u, s, Act.OPTIONS, 1)
+    tap(mut u, s, Act.OPTIONS_TAB, 1)
+    tap(mut u, s, Act.BIND, Key.ADMIN.to_u32())
+    assert u.key(s, "F2", false) && u.view.capturing.is_none()
+    assert u.take_commands() == [UiCommand.BindKey { which: Key.ADMIN, code: "F2" }]
+    // Cerrar opciones y probar flechas en pausa con admin (5 ítems: ArrowUp desde 0 va a 4).
+    assert u.key(s, "Escape", false)
+    u.view.menu_at = 0
+    assert u.key(s, "ArrowUp", false) && u.view.menu_at == 4
+    assert u.key(s, "ArrowDown", false) && u.view.menu_at == 0
+    // Sin admin recorren 4 ítems como siempre.
+    s.admin.active = false
+    let _ = u.draw(s, 0.0)
+    u.view.menu_at = 0
+    assert u.key(s, "ArrowUp", false) && u.view.menu_at == 3
+}
+
+test "feedback del último resultado: se muestra mientras no venció" {
+    let u = fresh()
+    let s = admin_state()
+    s.admin.feedback = "Partida guardada."
+    s.admin.feedback_until = 5000.0
+    let fresh_html = page_of(mut u, s, 2000.0)
+    assert fresh_html.contains(AdminText.LAST_RESULT) && fresh_html.contains("Partida guardada.")
+    let expired_html = page_of(mut u, s, 5000.0)
+    assert !expired_html.contains(AdminText.LAST_RESULT) && !expired_html.contains("Partida guardada.")
+}
