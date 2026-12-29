@@ -189,7 +189,7 @@ propColliderAt(props, index, resourceId): CylinderCollider | null    // se calcu
 - `PROP_SHAPES` son las medidas de choque con `scale` 1, a la medida de `assets/models`.
 
 Jugador: radio 0,35, alto 1,8 (1,2 agachado), ojos a 1,65 (1,05), escalón 0,45 (solo desde el piso). Caminar 3,2 m/s, correr 5,8, agachado 1,6, nadar 2. Salto que sube cerca de 1,1 m y dura 0,7 s (gravedad del jugador 18; la de los proyectiles, 9,81). Pendiente máxima caminable 50°: más parado resbala, y con envión tampoco se trepa. Se nada con más de 1,25 m de agua.
-El cuerpo pesa: arranca y dobla a 16 m/s² (caminar, 0,2 s), pasa de caminar a correr a 6 (correr, 0,63 s), frena a 14 (corriendo, 1,1 m), en el aire corrige a 3 y nadando a 6. Cuesta arriba la velocidad baja 40 % por cada metro de subida por metro de avance; con agua se camina más lento desde 0,1 m. Al caer a más de 4 m/s pierde envión, hasta 70 % a 16 m/s. Ninguna regla pasa de 5,8 m/s fuera del resbalón (tope 10). No hay estado nuevo: posición, velocidad y `flags` siguen alcanzando para retomar. Blood suma deslizarse, trepar y un margen para saltar al dejar un borde: `blood/CONTRATOS.md`, «Movimiento».
+El cuerpo pesa: arranca y dobla a 16 m/s² (caminar, 0,2 s), pasa de caminar a correr a 6 (correr, 0,63 s), frena a 14 (corriendo, 1,1 m), en el aire corrige a 3 y nadando a 6. Cuesta arriba la velocidad baja 40 % por cada metro de subida por metro de avance; con agua se camina más lento desde 0,1 m. Al caer a más de 4 m/s pierde envión, hasta 70 % a 16 m/s. Ninguna regla pasa de 5,8 m/s fuera del resbalón (tope 10). No hay estado nuevo: posición, velocidad y `flags` siguen alcanzando para retomar. Blood suma deslizarse, trepar, un margen para saltar al dejar un borde e inercia lateral mínima en suelo seco (`STRAFE_ACCEL`/`STRAFE_FRICTION = 128` m/s²): `blood/CONTRATOS.md`, «Movimiento».
 Una entrada = un paso de 1/30 s. El servidor acepta 30 por segundo más una ráfaga de 6; el resto se descarta. Eso hace imposible ir más rápido.
 
 ## 7. game
@@ -289,7 +289,7 @@ Suma a lo de arriba; lo que no se nombra sigue igual. `WORLDGEN_VERSION` no camb
 - `ActionKind` suma los ids de los mensajes nuevos de cliente. `ActionCode`: 14 NotAuthorized, 15 NeedsWorkbench, 16 NotLearned, 17 WrongCode, 18 QueueFull, 19 Unstable, 20 Locked, 21 NotEmpty. `ImpactKind` suma `6 Explosion`.
 
 ## 11. Mensajes nuevos
-Topes en `messages.ts`: `MAX_CONTAINER_SLOTS` 48, `MAX_CRAFT_JOBS` 8, `MAX_CRAFT_COUNT` 20, `MAX_BEDS` 8, `CODE_LENGTH` 4. `ANY_SLOT` y `FREE_SOCKET` son el 255 de `Transfer.to` y de `Build.socket`. `Use.code` va vacío si la acción no lo pide; que sean cifras lo mira el servidor.
+Topes en `messages.ts`: `MAX_CONTAINER_SLOTS` 48, `MAX_CRAFT_JOBS` 8, `MAX_CRAFT_COUNT` 20, `MAX_BEDS` 8 (en Blood: 3, `blood/CONTRATOS.md`), `CODE_LENGTH` 4. `ANY_SLOT` y `FREE_SOCKET` son el 255 de `Transfer.to` y de `Build.socket`. `Use.code` va vacío si la acción no lo pide; que sean cifras lo mira el servidor.
 El cliente no muestra un `Container` que no pidió con `Use`/`Open`, ni lo que llega entre que manda `CloseContainer` y recibe su `ActionResult`.
 
 Cliente → servidor (ritmo por segundo, ráfaga)
@@ -317,9 +317,9 @@ Servidor → cliente
 | 87 | CraftQueue | jobs lista (≤ 8) {item u8, count u8, leftMs u32, totalMs u32}; los tiempos son de la unidad en curso y solo corre la primera |
 | 88 | Blueprints | items lista de u8 aprendidos (sin los de fábrica) |
 | 89 | Claim | state u8, upkeepSec u32 (lo que dura el mantenimiento; 0 si no es propio) |
-| 90 | Beds | beds lista (≤ 8) {pieceId u32, pos, readyInMs u32} |
+| 90 | Beds | beds lista (≤ 8; en Blood ≤ 3) {pieceId u32, pos, readyInMs u32} |
 
-**`Use`:** a 3 m como mucho (`TooFar`), medidos a lo más cercano de la pieza, y viendo su centro o su parte de arriba sin otra pieza en el medio (`Obstructed`); una acción que la pieza no tiene es `Invalid`. `Toggle` de fogata, horno o reciclador sin nada que quemar o reciclar, `NoResources`. `PickUp`: `NotAuthorized` si no es de quien la puso (los autorizados llegan con el armario), `NotEmpty`, `NoSpace`. La novena `SleepingBag`, `NoSpace`.
+**`Use`:** a 3 m como mucho (`TooFar`), medidos a lo más cercano de la pieza, y viendo su centro o su parte de arriba sin otra pieza en el medio (`Obstructed`); una acción que la pieza no tiene es `Invalid`. `Toggle` de fogata, horno o reciclador sin nada que quemar o reciclar, `NoResources`. `PickUp`: `NotAuthorized` si no es de quien la puso (los autorizados llegan con el armario), `NotEmpty`, `NoSpace`. La novena `SleepingBag`, `NoSpace` (en Blood, la cuarta).
 **`Transfer`** sin un contenedor abierto y **`CloseContainer`** sin nada que cerrar, `Invalid`. `Container`, `CraftQueue`, `Blueprints` y `Beds` salen al final del paso, después del `ActionResult`, y una sola vez aunque haya varios cambios. `CraftQueue` va al encolar, al cancelar y cada vez que sale algo: entre medio, el cliente descuenta solo.
 **`DropItem`** deja una bolsa a los pies; si a 1,5 m ya hay una suya (mismo nombre), se suma a esa y vuelve a durar 20 minutos. Lo mismo lo fabricado que no entra. Tope de 30 bolsas dejadas tirando por jugador (al pasarlo se borra la más vieja); las de muerte y las de cajas rotas no cuentan ni se tocan. Lo que se rompe o cae con cosas adentro deja una bolsa sin nombre.
 
@@ -392,7 +392,7 @@ Colocables, ancho × alto × fondo, con `pos` en el centro de la base: SmallBox 
 
 **Romper.** Multiplicador del daño del arma por nivel: golpe — Twig 1, Wood 0,3, Stone 0,05, Metal 0,02; bala o flecha — 1, 0,1, 0,03, 0,02. La puerta y los colocables valen como su nivel (colocable = Wood). Explosivos (se ponen con el objeto en la mano sobre una cara, también pared: `socket = 255`, exigiendo línea de vista libre desde los ojos del jugador hasta la cara — también rechaza la cara interior de una pared o puerta de 0,08 m con `Obstructed`; explotan a los 6 s la casera y 10 s la carga, con mecha en hora del mundo guardada): HomemadeBomb 220 a la pieza tocada, 80 a 3 m; ExplosiveCharge 550 y 200 a 4 m, igual para todo nivel; a jugadores 100 en el centro y baja con la distancia si hay línea de vista (`pvp: false` daña solo al dueño; si el dueño no está conectado, `killerId` 0 y nombre vacío). Si cae lo que los sostiene o los rompe otra explosión, explotan en cadena; si los rompen a golpes o tiros, desaparecen sin explotar. No se levantan. En zona ajena sí se pueden poner.
 
-**Bolsa de dormir:** 8 por jugador, solo del que la puso, espera de 120 s después de cada uso (persistida). `RespawnAt` muerto (`Invalid` si está vivo, `NotAuthorized` si es ajena, `TooFast` si está en espera, `Obstructed` si no hay espacio para el cuerpo parado encima); sin elegir, la costa de siempre.
+**Bolsa de dormir:** 8 por jugador en TypeScript (en Blood: 3 por jugador y por servidor, elegibles también desde el mapa al morir: `blood/CONTRATOS.md`), solo del que la puso, espera de 120 s después de cada uso (persistida). `RespawnAt` muerto (`Invalid` si está vivo, `NotAuthorized` si es ajena, `TooFast` si está en espera, `Obstructed` si no hay espacio para el cuerpo parado encima); sin elegir, la costa de siempre.
 
 ## 15. Equipo inicial
 `kit: "normal"`, el de siempre: Rock, Torch y 1 Bandage. El de la etapa 1 queda como `kit: "prueba"` en `server.json` (`--kit prueba`, `AMON_KIT=prueba`), más 1000 Wood, 1000 Stone, 1000 Metal, 500 Scrap, 200 Cloth, Hammer, mesa 1 y armario: lo usan `tools/e2e`, `tools/bots` y los tests. El programa nunca lo pide.

@@ -6,6 +6,9 @@ priv const GROUND_ACCEL: f64 = 16.0
 /// De caminar a correr hay que tomar envión.
 priv const RUN_ACCEL: f64 = 6.0
 priv const GROUND_FRICTION: f64 = 14.0
+/// De costado en suelo seco: inercia mínima (3,2 m/s en 1 paso de 1/30 s; cambio A↔D en 2 pasos).
+priv const STRAFE_ACCEL: f64 = 128.0
+priv const STRAFE_FRICTION: f64 = 128.0
 priv const AIR_ACCEL: f64 = 3.0
 priv const WATER_ACCEL: f64 = 6.0
 /// Velocidad que cuesta cada metro que se sube por metro que se avanza.
@@ -330,6 +333,52 @@ priv fn drive(mut s: PlayerState, wish_x: f64, wish_z: f64, dt: f64) {
     approach(mut s, wish_x, wish_z, rate * dt)
 }
 
+/// Acerca un escalar a `target` sin pasarse de `max_change`.
+@inline
+priv fn step_toward(v: f64, target: f64, max_change: f64) -> f64 {
+    let d = target - v
+    if d.abs() <= max_change { target } else if d > 0.0 { v + max_change } else { v - max_change }
+}
+
+/// Eje frontal en suelo: igual que `drive` (caminar rápido, envión al correr, freno al bajar).
+priv fn drive_forward(v: f64, wish: f64, dt: f64) -> f64 {
+    if wish == 0.0 { return step_toward(v, 0.0, GROUND_FRICTION * dt) }
+    let d = wish - v
+    let rate = if d * wish < 0.0 {
+        GROUND_FRICTION
+    } else if (if wish > 0.0 { v } else { -v }) > WALK_SPEED {
+        RUN_ACCEL
+    } else {
+        GROUND_ACCEL
+    }
+    step_toward(v, wish, rate * dt)
+}
+
+/// En suelo seco separando frente `(-sin, -cos)` y costado `(cos, -sin)`: el costado responde casi sin inercia,
+/// manteniendo el envión frontal y sin superar nunca la mayor entre la velocidad previa y la pedida.
+priv fn drive_strafe(mut s: PlayerState, wish_x: f64, wish_z: f64, sin: f64, cos: f64, dt: f64) {
+    let fx = -sin
+    let fz = -cos
+    let rx = cos
+    let rz = -sin
+    let prev_speed = (s.vx * s.vx + s.vz * s.vz).sqrt()
+    let wish_speed = (wish_x * wish_x + wish_z * wish_z).sqrt()
+    let v_fwd = drive_forward(s.vx * fx + s.vz * fz, wish_x * fx + wish_z * fz, dt)
+    let w_lat = wish_x * rx + wish_z * rz
+    let v_lat0 = s.vx * rx + s.vz * rz
+    let lat_rate = if w_lat == 0.0 || (w_lat - v_lat0) * w_lat < 0.0 { STRAFE_FRICTION } else { STRAFE_ACCEL }
+    let v_lat = step_toward(v_lat0, w_lat, lat_rate * dt)
+    let cap = most(prev_speed, wish_speed)
+    let speed = (v_fwd * v_fwd + v_lat * v_lat).sqrt()
+    if speed > cap && speed > 0.0 {
+        let k = cap / speed
+        v_fwd *= k
+        v_lat *= k
+    }
+    s.vx = v_fwd * fx + v_lat * rx
+    s.vz = v_fwd * fz + v_lat * rz
+}
+
 /// Deslizándose: frena de a poco, la cuesta tira y las teclas apenas doblan. `g` = la pendiente que pisa.
 priv fn glide(mut s: PlayerState, g: Slope, wish_x: f64, wish_z: f64, dt: f64) {
     let pull = SLIDE_PULL * PLAYER_GRAVITY / (1.0 + g.len * g.len) * dt
@@ -522,7 +571,9 @@ pub fn step_player<W: CollisionWorld>(mut s: PlayerState, input: PlayerInput, dt
         let hill = if s.y < start + 0.1 { slope_at(mut w, s.x, s.y, s.z, start) } else { FLAT }
         glide(mut s, hill, wish_x, wish_z, dt)
     } else if s.grounded {
-        if wishing { drive(mut s, wish_x, wish_z, dt) } else { approach(mut s, 0.0, 0.0, GROUND_FRICTION * dt) }
+        if !wading && (side != 0.0 || ahead == 0.0) { drive_strafe(mut s, wish_x, wish_z, sin, cos, dt) }
+        else if wishing { drive(mut s, wish_x, wish_z, dt) }
+        else { approach(mut s, 0.0, 0.0, GROUND_FRICTION * dt) }
     } else if wishing {
         approach(mut s, wish_x, wish_z, AIR_ACCEL * dt)
     }

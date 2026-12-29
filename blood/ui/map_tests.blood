@@ -262,3 +262,59 @@ test "parajes: con nombre de cerca, un punto de lejos, y nunca tapan a un monume
     assert close.contains(">Faro<") && close.contains(">Aserradero<") && !close.contains(">Capilla<")
     for kind in amon.worldgen.SiteKind.SHIPWRECK..=amon.worldgen.SiteKind.SAWMILL { assert !MapText.site(kind).is_empty() && site_rank(kind) == 10 }
 }
+
+test "muerte en el mapa: con varias bolsas se elige desde el mapa, las enfriándose quedan deshabilitadas y se puede volver" {
+    let (u, s) = with_map()
+    s.panel = .None
+    s.stash.beds = [
+        amon.protocol.Bed { piece_id: 7001, pos: amon.protocol.Vec3 { x: -400.0, z: -200.0 }, ready_in_ms: 0 },
+        amon.protocol.Bed { piece_id: 7002, pos: amon.protocol.Vec3 { x: 250.0, z: 300.0 }, ready_in_ms: 15000 },
+        amon.protocol.Bed { piece_id: 7003, pos: amon.protocol.Vec3 { x: 600.0, z: -500.0 }, ready_in_ms: 0 },
+    ]
+    s.stash.beds_at = 1000.0
+    // Vivo: el mapa no muestra selector ni acepta abrir modo muerte ni Act.BED.
+    s.panel = .Map
+    let alive = page_of(mut u, s, 1000.0)
+    assert alive.contains("atlas-bed") && !alive.contains("atlas-picks") && !alive.contains(DeathText.MAP_TITLE)
+    tap(mut u, s, Act.DEATH_MAP, 1)
+    tap(mut u, s, Act.BED, 0)
+    assert u.take_commands().is_empty()
+    // Ocultar la capa de camas estando vivo: al morir y abrir el mapa se vuelve a ver.
+    u.view.map_hidden = 1u32 << MapLayer.BEDS | 1u32 << MapLayer.DEATH
+    s.panel = .None
+    s.death = .Some(DeathInfo { killer: "Beto", item: amon.protocol.ItemId.PISTOL_9MM, distance: 18.0 })
+    let death_page = page_of(mut u, s, 1000.0)
+    assert death_page.contains(DeathText.CHOOSE_ON_MAP)
+    let _ = u.take_commands()
+    tap(mut u, s, Act.DEATH_MAP, 1)
+    assert u.view.shows(MapLayer.BEDS) && u.view.shows(MapLayer.DEATH)
+    assert u.take_commands() == [UiCommand.Go { panel: .Map, crafting: false }]
+    s.panel = .Map
+    u.update(s, 1000.0)
+    let map_page = page_of(mut u, s, 1000.0)
+    assert map_page.contains("atlas-picks") && map_page.contains(DeathText.MAP_TITLE) && !map_page.contains("atlas-me")
+    assert map_page.contains(DeathText.map_bed(1)) && map_page.contains(DeathText.map_bed(2)) && map_page.contains(DeathText.map_bed(3))
+    assert map_page.contains("atlas-bed pick cooling") && map_page.contains("disabled") && map_page.contains("En 15 s")
+    assert map_page.contains(DeathText.BACK) && map_page.contains(DeathText.RESPAWN)
+    // Aviso de rechazo del servidor se ve en el mapa de muerte (una sola vez).
+    s.notice = .Some(Notice { key: 5, until: 9000.0, code: amon.protocol.ActionCode.TOO_FAST, text: DeathText.BED_COOLING })
+    assert page_of(mut u, s, 2000.0).count(DeathText.BED_COOLING) == 1
+    // Elegir la tercera bolsa dispara RespawnAt con su piece_id exacto.
+    tap(mut u, s, Act.BED, 2)
+    assert u.take_commands() == [UiCommand.RespawnAt { piece_id: 7003 }]
+    // Cuando vence la espera, la bolsa 2 deja de estar deshabilitada.
+    let ready_page = page_of(mut u, s, 17000.0)
+    assert !ready_page.contains("atlas-bed pick cooling") && !ready_page.contains("disabled")
+    // Volver y Escape cierran el mapa hacia la pantalla de muerte.
+    tap(mut u, s, Act.DEATH_MAP, 0)
+    assert u.take_commands() == [UiCommand.ClosePanel]
+    assert u.key(s, "Escape", false) && u.take_commands() == [UiCommand.ClosePanel]
+    // Sin bolsas: no aparece el botón y si se pierden las bolsas con el mapa abierto, se cierra solo.
+    s.stash.beds = []
+    u.update(s, 17000.0)
+    assert u.take_commands() == [UiCommand.ClosePanel]
+    s.panel = .None
+    assert !page_of(mut u, s, 17000.0).contains(DeathText.CHOOSE_ON_MAP)
+    tap(mut u, s, Act.DEATH_MAP, 1)
+    assert u.take_commands().is_empty()
+}

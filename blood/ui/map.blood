@@ -197,14 +197,17 @@ pub fn Ui.map_event(mut u: Ui, s: UiState, what: u32, kind: u8, value: [u8], x: 
     let px = x - v.left
     let py = y - v.top
     if what == Act.MAP_CENTER {
+        if s.death.is_some() { return }
         u.view.map = settled_view(MapView { x: s.at.x, z: s.at.z, scale: center_scale(v, s.map.size).max(CENTER_SCALE), follow: true, ..v }, s.map.size)
         return
     }
     match kind {
         On.GRAB => {
             if value.len() > 0 && value[0] == 0 { u.view.map_drag = .Some((x, y)) }
-            if value.len() > 1 && value[0] == 2 && value[1] != 0 && s.team.active() { u.toggle_shared(s, px, py) }
-            else if value.len() > 0 && value[0] == 2 { u.toggle_mark(s, px, py, now) }
+            if s.death.is_none() {
+                if value.len() > 1 && value[0] == 2 && value[1] != 0 && s.team.active() { u.toggle_shared(s, px, py) }
+                else if value.len() > 0 && value[0] == 2 { u.toggle_mark(s, px, py, now) }
+            }
         }
         On.MOVE => {
             let .Some(from) = u.view.map_drag else { return }
@@ -269,11 +272,14 @@ pub fn Ui.map_window(u: Ui) -> (f64, f64, f64, f64, f64) {
 priv fn px(v: f64) -> str { "${number_text(v)}px" }
 priv fn place(mut d: Dom, x: f64, y: f64) { d.style("transform", "translate(${px(x)},${px(y)})") }
 
+priv fn picking_bed(s: UiState) -> bool { s.death.is_some() && !s.stash.beds.is_empty() }
+
 priv fn draw_map(mut d: Dom, view: ViewState, s: UiState, now: f64) {
     let v = view.map
-    d.open_key("section", "atlas", 60)
+    let picking = picking_bed(s)
+    d.open_key("section", if picking { "atlas atlas-death-pick" } else { "atlas" }, 60)
     d.attr("role", "dialog")
-    d.attr("aria-label", WorldMapText.TITLE)
+    d.attr("aria-label", if picking { DeathText.MAP_TITLE } else { WorldMapText.TITLE })
     d.style("left", px(v.left))
     d.style("top", px(v.top))
     d.style("width", px(v.width))
@@ -295,7 +301,7 @@ priv fn draw_map(mut d: Dom, view: ViewState, s: UiState, now: f64) {
         draw_cells(mut d, v, s)
         d.open_key("div", "atlas-move", 2)
         place(mut d, v.width / 2.0 - v.x * v.scale, v.height / 2.0 - v.z * v.scale)
-        draw_places(mut d, view, s)
+        draw_places(mut d, view, s, picking)
         draw_event_zones(mut d, v, s, now)
         draw_job_place(mut d, v, s)
         d.close()
@@ -303,19 +309,43 @@ priv fn draw_map(mut d: Dom, view: ViewState, s: UiState, now: f64) {
         place(mut d, v.width / 2.0 - v.x * v.scale, v.height / 2.0 - v.z * v.scale)
         if view.shows(MapLayer.TEAM) { draw_map_team(mut d, v, s) }
         d.close()
-        draw_me(mut d, v, s)
+        if s.death.is_none() { draw_me(mut d, v, s) }
         draw_rules(mut d, v, s)
     }
     d.close()
+    if picking && v.scale > 0.0 && s.map.size > 0 { draw_map_bed_picks(mut d, v, s, now) }
     if s.map.size > 0 {
         d.open_key("div", "atlas-title", 4)
-        d.leaf("strong", "", WorldMapText.GENERAL)
+        d.leaf("strong", "", if picking { DeathText.MAP_TITLE } else { WorldMapText.GENERAL })
         d.leaf("span", "", MapText.km(s.map.size))
         d.close()
     }
-    draw_map_foot(mut d, view, s, now)
+    draw_map_foot(mut d, view, s, picking, now)
     d.close()
-    if side_width(view.page_width, view.page_height) > 0.0 { draw_map_side(mut d, view, s) }
+    if side_width(view.page_width, view.page_height) > 0.0 { draw_map_side(mut d, view, s, picking, now) }
+}
+
+/// Marcadores clicables de las bolsas de dormir al morir: van afuera de `.atlas-view` para que tocar una no arrastre el mapa.
+priv fn draw_map_bed_picks(mut d: Dom, v: MapView, s: UiState, now: f64) {
+    let waited = now - s.stash.beds_at
+    d.open_key("div", "atlas-move atlas-picks", 10)
+    place(mut d, v.width / 2.0 - v.x * v.scale, v.height / 2.0 - v.z * v.scale)
+    for i in 0..s.stash.beds.len() {
+        let bed = s.stash.beds[i]
+        let left = (bed.ready_in_ms.to_f64() - waited).max(0.0)
+        let cooling = left > 0.0
+        open_button(mut d, if cooling { "atlas-bed pick cooling" } else { "atlas-bed pick" }, 2000 + i.to_u32(), act(Act.BED, i.to_u32()))
+        place(mut d, bed.pos.x * v.scale, bed.pos.z * v.scale)
+        d.flag("disabled", cooling)
+        d.attr("title", WorldMapText.bed(i + 1))
+        glyph(mut d, Glyph.BED)
+        d.open("span", "")
+        d.leaf("strong", "", DeathText.map_bed(i + 1))
+        d.leaf("small", "", if cooling { DeathText.bed_wait(seconds_text(left)) } else { DeathText.BED_READY })
+        d.close()
+        d.close()
+    }
+    d.close()
 }
 
 /// Primera y última celda que se ven en un eje. `middle` = lo que está en el centro; `length` = píxeles.
@@ -425,7 +455,7 @@ priv fn draw_site_card(mut d: Dom, level: u8, door: bool) {
 }
 
 /// Nombres de los lugares, bolsas de dormir, la última muerte y las marcas. Las posiciones son de mundo por escala.
-priv fn draw_places(mut d: Dom, view: ViewState, s: UiState) {
+priv fn draw_places(mut d: Dom, view: ViewState, s: UiState, picking: bool) {
     let v = view.map
     let em = em_of(view.page_height)
     let taken: Vec<Label> = []
@@ -458,7 +488,7 @@ priv fn draw_places(mut d: Dom, view: ViewState, s: UiState) {
             d.close()
         }
     }
-    for i in 0..(if view.shows(MapLayer.BEDS) { s.stash.beds.len() } else { 0 }) {
+    for i in 0..(if !picking && view.shows(MapLayer.BEDS) { s.stash.beds.len() } else { 0 }) {
         let bed = s.stash.beds[i]
         d.open_key("div", "atlas-bed", 2000 + i.to_u32())
         place(mut d, bed.pos.x * v.scale, bed.pos.z * v.scale)
@@ -466,7 +496,7 @@ priv fn draw_places(mut d: Dom, view: ViewState, s: UiState) {
         glyph(mut d, Glyph.BED)
         d.close()
     }
-    if view.notes.death is .Some(at) && view.shows(MapLayer.DEATH) {
+    if view.notes.death is .Some(at) && (picking || view.shows(MapLayer.DEATH)) {
         d.open_key("div", "atlas-death", 3000)
         place(mut d, at.x * v.scale, at.z * v.scale)
         glyph(mut d, Glyph.DEATH)
@@ -521,22 +551,29 @@ priv fn draw_me(mut d: Dom, v: MapView, s: UiState) {
 }
 
 /// Abajo a la derecha, las teclas; a la izquierda, lo que haya que avisar.
-priv fn draw_map_foot(mut d: Dom, view: ViewState, s: UiState, now: f64) {
+priv fn draw_map_foot(mut d: Dom, view: ViewState, s: UiState, picking: bool, now: f64) {
     d.open_key("div", "atlas-here", 2)
     d.open("p", "")
     d.attr("role", "status")
-    if now < view.map_full_until { d.text(WorldMapText.FULL) }
+    if picking && s.notice is .Some(notice) { d.text(notice.text) }
+    else if now < view.map_full_until { d.text(WorldMapText.FULL) }
     else if s.map.ready < 1.0 { d.text(WorldMapText.drawing(s.map.ready)) }
     d.close()
     d.close()
     d.open_key("div", "atlas-keys", 5)
     draw_hint(mut d, WorldMapText.WHEEL, WorldMapText.ZOOM)
-    draw_hint(mut d, InventoryText.RIGHT_CLICK, WorldMapText.MARK)
-    if s.team.active() { draw_hint(mut d, WorldMapText.SHIFT_RIGHT, WorldMapText.TEAM_MARK) }
-    draw_hint(mut d, view.key(Key.MAP), PageText.CLOSE)
-    open_button(mut d, if view.map.follow { "atlas-center on" } else { "atlas-center" }, 3, act(Act.MAP_CENTER, 0))
-    d.text(WorldMapText.CENTER)
-    d.close()
+    if picking {
+        draw_hint(mut d, "Esc", DeathText.BACK)
+        text_button(mut d, "atlas-respawn", 6, act(Act.RESPAWN, 0), DeathText.RESPAWN)
+        text_button(mut d, "atlas-center", 3, act(Act.DEATH_MAP, 0), DeathText.BACK)
+    } else {
+        draw_hint(mut d, InventoryText.RIGHT_CLICK, WorldMapText.MARK)
+        if s.team.active() { draw_hint(mut d, WorldMapText.SHIFT_RIGHT, WorldMapText.TEAM_MARK) }
+        draw_hint(mut d, view.key(Key.MAP), PageText.CLOSE)
+        open_button(mut d, if view.map.follow { "atlas-center on" } else { "atlas-center" }, 3, act(Act.MAP_CENTER, 0))
+        d.text(WorldMapText.CENTER)
+        d.close()
+    }
     d.close()
 }
 
@@ -575,7 +612,7 @@ priv fn nearest_site(s: UiState) -> str {
 const RULER_METRES: [f64; 7] = [2000.0, 1000.0, 500.0, 200.0, 100.0, 50.0, 25.0]
 
 /// El panel de la izquierda: dónde se está, las marcas propias, qué se muestra, el norte y la escala.
-priv fn draw_map_side(mut d: Dom, view: ViewState, s: UiState) {
+priv fn draw_map_side(mut d: Dom, view: ViewState, s: UiState, picking: bool, now: f64) {
     let v = view.map
     let wide = side_width(view.page_width, view.page_height)
     d.open_key("section", "atlas-side", 62)
@@ -583,29 +620,48 @@ priv fn draw_map_side(mut d: Dom, view: ViewState, s: UiState) {
     d.style("top", px(v.top))
     d.style("width", px(wide))
     d.style("height", px(v.height))
-    d.leaf("h2", "", WorldMapText.INFO)
-    d.leaf("h3", "", WorldMapText.WHERE)
-    let near = nearest_site(s)
-    d.open("p", "where")
-    if s.map.size > 0 { d.leaf("strong", "", WorldMapText.sector(cell_name(s.map.size, s.at.x, s.at.z))) }
-    if !near.is_empty() { d.text(" · ${WorldMapText.near(near)}") }
-    d.leaf("small", "", WorldMapText.position(s.at.x, 0.0 - s.at.z))
-    d.close()
-    d.leaf("h3", "", WorldMapText.MARKS)
-    d.leaf("p", "", if view.notes.marks.is_empty() { WorldMapText.NO_MARKS } else { WorldMapText.marks(view.notes.marks.len(), MAX_MARKS) })
-    d.leaf("h3", "", WorldMapText.LEGEND)
-    d.open("div", "layers")
-    for layer in 0u32..MAP_LAYERS {
-        open_button(mut d, "layer layer-$layer", layer, act(Act.MAP_LAYER, layer))
-        d.pressed(view.shows(layer))
-        d.open("span", "box")
-        if view.shows(layer) { glyph(mut d, Glyph.CHECK) }
+    if picking {
+        let waited = now - s.stash.beds_at
+        d.leaf("h2", "", DeathText.MAP_TITLE)
+        d.leaf("h3", "", DeathText.BEDS)
+        d.open("div", "atlas-beds-list")
+        for i in 0..s.stash.beds.len() {
+            let bed = s.stash.beds[i]
+            let left = (bed.ready_in_ms.to_f64() - waited).max(0.0)
+            let cooling = left > 0.0
+            open_button(mut d, if cooling { "cooling" } else { "" }, bed.piece_id, act(Act.BED, i.to_u32()))
+            d.flag("disabled", cooling)
+            let cell = if s.map.size > 0 { " · ${cell_name(s.map.size, bed.pos.x, bed.pos.z)}" } else { "" }
+            d.leaf("strong", "", "${DeathText.map_bed(i + 1)}$cell")
+            d.leaf("span", "", if cooling { DeathText.bed_wait(seconds_text(left)) } else { DeathText.BED_READY })
+            d.close()
+        }
         d.close()
-        glyph(mut d, WorldMapText.layer_glyph(layer))
-        d.text(WorldMapText.layer(layer))
+    } else {
+        d.leaf("h2", "", WorldMapText.INFO)
+        d.leaf("h3", "", WorldMapText.WHERE)
+        let near = nearest_site(s)
+        d.open("p", "where")
+        if s.map.size > 0 { d.leaf("strong", "", WorldMapText.sector(cell_name(s.map.size, s.at.x, s.at.z))) }
+        if !near.is_empty() { d.text(" · ${WorldMapText.near(near)}") }
+        d.leaf("small", "", WorldMapText.position(s.at.x, 0.0 - s.at.z))
+        d.close()
+        d.leaf("h3", "", WorldMapText.MARKS)
+        d.leaf("p", "", if view.notes.marks.is_empty() { WorldMapText.NO_MARKS } else { WorldMapText.marks(view.notes.marks.len(), MAX_MARKS) })
+        d.leaf("h3", "", WorldMapText.LEGEND)
+        d.open("div", "layers")
+        for layer in 0u32..MAP_LAYERS {
+            open_button(mut d, "layer layer-$layer", layer, act(Act.MAP_LAYER, layer))
+            d.pressed(view.shows(layer))
+            d.open("span", "box")
+            if view.shows(layer) { glyph(mut d, Glyph.CHECK) }
+            d.close()
+            glyph(mut d, WorldMapText.layer_glyph(layer))
+            d.text(WorldMapText.layer(layer))
+            d.close()
+        }
         d.close()
     }
-    d.close()
     d.open("div", "atlas-scale")
     d.open("div", "rose")
     d.leaf("b", "", HudText.point(0))
