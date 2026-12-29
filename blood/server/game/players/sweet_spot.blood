@@ -1,5 +1,6 @@
-/// El punto marcado de un árbol, una piedra o un mineral. Después del primer golpe aparece del lado de quien pega y donde
-/// le llega el brazo; acertarle rinde `SPOT_YIELD` y lo corre. Es de cada jugador: a los demás ni se les manda ni les sirve.
+/// El punto marcado de un árbol, una piedra o un mineral. En piedras y minerales aparece del lado de quien pega y donde
+/// le llega el brazo; en árboles y postes gira progresivamente alrededor del tronco en un sentido constante rodeándolo.
+/// Acertarle rinde `SPOT_YIELD` y lo corre. Es de cada jugador: a los demás ni se les manda ni les sirve.
 namespace amon.server
 
 /// Lugares que se prueban antes de darse por vencido (algo tapa, o no llega el brazo).
@@ -8,9 +9,10 @@ priv const TRIES: u32 = 12
 priv const ARM_SLACK: f64 = 0.12
 /// Nada de marcas más abajo que esto desde la raíz de un árbol.
 priv const TRUNK_FOOT: f64 = 0.25
-/// Con escala 1: cuánto se corre de costado en un tronco, y hasta qué altura tiene un solo tronco el espinillo.
-priv const TRUNK_SIDE: f64 = 0.05
+/// Hasta qué altura tiene un solo tronco el espinillo, con escala 1.
 priv const FORK: f64 = 0.9
+/// Distancia afuera del tronco desde la cual se verifica que ningún obstáculo tape la nueva cruz.
+priv const CLEAR_OUT: f64 = 0.9
 
 /// ¿Ese golpe dio en la marca que tiene puesta `player`?
 pub fn hits_spot(g: Core, player: u32, resource_id: u32, hit: amon.sim.RayHit, reach: f64) -> bool {
@@ -40,17 +42,28 @@ pub fn move_spot(mut g: Core, player: u32, prop: PropRef, hit: amon.sim.RayHit, 
     }
     let old = g.players.rows[i].spot
     let next: Option<SweetSpot> = .None
+    let ore = amon.game.resource_def(prop.kind).substance == .Ore
     if old is .Some(s) && s.resource_id == prop.resource_id && g.time <= s.until {
         // Errarle no la mueve, pero corta la racha.
         if !landed { next = .Some(SweetSpot { streak: 0, ..s }) }
         else {
             // Acertarle siempre deja otra: si no hay a dónde correrla, se queda ahí, que ya se vio que el brazo llega.
             let old_at = amon.protocol.Vec3 { x: s.x, y: s.y, z: s.z }
-            let at = find_spot(mut g, player, prop, old_at, range) ?? old_at
-            next = .Some(SweetSpot { resource_id: prop.resource_id, x: at.x, y: at.y, z: at.z, until: 0.0, streak: if s.streak < 250 { s.streak + 1 } else { s.streak } })
+            let streak = if s.streak < 250 { s.streak + 1 } else { s.streak }
+            if ore {
+                let at = find_spot(mut g, player, prop, old_at, range) ?? old_at
+                next = .Some(SweetSpot { resource_id: prop.resource_id, x: at.x, y: at.y, z: at.z, until: 0.0, streak, dir: s.dir })
+            } else {
+                let (at, dir) = next_trunk_spot(mut g, player, prop, old_at, range, s.dir) ?? (old_at, s.dir)
+                next = .Some(SweetSpot { resource_id: prop.resource_id, x: at.x, y: at.y, z: at.z, until: 0.0, streak, dir })
+            }
         }
-    } else if first_spot(mut g, player, prop, amon.protocol.Vec3 { x: hit.x, y: hit.y, z: hit.z }, range) is .Some(at) {
-        next = .Some(SweetSpot { resource_id: prop.resource_id, x: at.x, y: at.y, z: at.z, until: 0.0, streak: 0 })
+    } else if ore {
+        if first_spot(mut g, player, prop, amon.protocol.Vec3 { x: hit.x, y: hit.y, z: hit.z }, range) is .Some(at) {
+            next = .Some(SweetSpot { resource_id: prop.resource_id, x: at.x, y: at.y, z: at.z, until: 0.0, streak: 0, dir: 1 })
+        }
+    } else if first_trunk_spot(mut g, player, prop, amon.protocol.Vec3 { x: hit.x, y: hit.y, z: hit.z }, range) is .Some((at, dir)) {
+        next = .Some(SweetSpot { resource_id: prop.resource_id, x: at.x, y: at.y, z: at.z, until: 0.0, streak: 0, dir })
     }
     let .Some(spot) = next else {
         drop_spot(mut g, player)
@@ -61,8 +74,106 @@ pub fn move_spot(mut g: Core, player: u32, prop: PropRef, hit: amon.sim.RayHit, 
     g.send(player, .SweetSpot { resource_id: spot.resource_id, pos: amon.protocol.Vec3 { x: spot.x, y: spot.y, z: spot.z }, streak: spot.streak, left_ms: amon.game.SPOT_MS.to_u16() })
 }
 
+/// Punto sobre la corteza de un tronco en `angle` y `y`, más su normal horizontal saliente.
+priv fn trunk_point(prop: PropRef, shape: amon.sim.PropShape, angle: f64, y: f64) -> (amon.protocol.Vec3, f64, f64) {
+    let (nx, nz) = angle.sin_cos()
+    (amon.protocol.Vec3 { x: prop.x + nx * shape.radius, y, z: prop.z + nz * shape.radius }, nx, nz)
+}
+
+/// Verifica que el punto en la corteza no esté tapado por una pared, piedra o ladera pegada al árbol.
+priv fn clear_from_outside(mut g: Core, prop: PropRef, at: amon.protocol.Vec3, nx: f64, nz: f64) -> Option<amon.protocol.Vec3> {
+    let outside = amon.protocol.Vec3 { x: at.x + nx * CLEAR_OUT, y: at.y, z: at.z + nz * CLEAR_OUT }
+    first_touch(mut g, outside, at, prop.resource_id, CLEAR_OUT + 0.6)
+}
+
+/// Altura cómoda cerca del pecho con variación vertical mínima; solo en troncos muy finos desplaza `min_dy` para superar `spot_reach`.
+priv fn trunk_y_for(mut g: Core, old_y: f64, chest: f64, zone: SpotZone, min_dy: f64) -> f64 {
+    if min_dy <= 0.001 {
+        let jitter = (g.random.next() * 2.0 - 1.0) * 0.06
+        return (old_y * 0.35 + chest * 0.65 + jitter).max(zone.low).min(zone.high)
+    }
+    let up = old_y + min_dy + 0.01
+    let down = old_y - min_dy - 0.01
+    let can_up = up <= zone.high
+    let can_down = down >= zone.low
+    if can_up && can_down { if (up - chest).abs() <= (down - chest).abs() { up } else { down } }
+    else if can_up { up }
+    else if can_down { down }
+    else if zone.high - old_y >= old_y - zone.low { zone.high } else { zone.low }
+}
+
+/// Primera marca en un árbol: elige un sentido constante (`+1` o `-1`) y se desplaza ~45°–52° hacia el costado, visible y alcanzable.
+priv fn first_trunk_spot(mut g: Core, player: u32, prop: PropRef, hit: amon.protocol.Vec3, range: f64) -> Option<(amon.protocol.Vec3, i8)> {
+    let .Some(i) = g.players.at(player) else { return .None }
+    let .Some(shape) = amon.sim.prop_collider(prop.kind, prop.scale) else { return .None }
+    let s = g.players.rows[i].state
+    let eye = amon.protocol.Vec3 { x: s.x, y: s.y + amon.sim.eye_height(s.crouching), z: s.z }
+    let zone = zone_on_trunk(g, prop, shape, eye, range)
+    if zone.low > zone.high { return .None }
+    let base_angle = (hit.x - prop.x).atan2(hit.z - prop.z)
+    let chest = (eye.y - 0.35).max(zone.low).min(zone.high)
+    let min_gap = amon.game.spot_reach(prop.kind) + 0.02
+    let init_dir: i8 = if g.random.next() < 0.5 { 1 } else { -1 }
+    let first_step = 0.785 + g.random.next() * 0.123
+    for step in [first_step, 0.58] {
+        for d in [init_dir, -init_dir] {
+            let angle = base_angle + d.to_f64() * step
+            let chord = 2.0 * shape.radius * (step * 0.5).sin()
+            let min_dy = (min_gap * min_gap - chord * chord).max(0.0).sqrt()
+            let y = trunk_y_for(mut g, hit.y, chest, zone, min_dy)
+            let (cand, nx, nz) = trunk_point(prop, shape, angle, y)
+            let .Some(touch) = first_touch(mut g, eye, cand, prop.resource_id, range) else { continue }
+            if clear_from_outside(mut g, prop, touch, nx, nz).is_none() { continue }
+            if (touch.x - hit.x).hypot(touch.y - hit.y).hypot(touch.z - hit.z) >= min_gap { return .Some((touch, d)) }
+        }
+    }
+    // Último recurso en un rincón muy estrecho: cualquier punto alcanzable del tronco.
+    let y = trunk_y_for(mut g, hit.y, chest, zone, min_gap)
+    let (cand, _, _) = trunk_point(prop, shape, base_angle, y)
+    if first_touch(mut g, eye, cand, prop.resource_id, range) is .Some(touch) { return .Some((touch, init_dir)) }
+    if first_touch(mut g, eye, hit, prop.resource_id, range) is .Some(touch) { return .Some((touch, init_dir)) }
+    .None
+}
+
+/// Próxima marca en un árbol: avanza ~48°–62° alrededor del tronco en el mismo sentido `dir`; si un obstáculo tapa, invierte `dir`.
+priv fn next_trunk_spot(mut g: Core, player: u32, prop: PropRef, old: amon.protocol.Vec3, range: f64, dir: i8) -> Option<(amon.protocol.Vec3, i8)> {
+    let .Some(i) = g.players.at(player) else { return .None }
+    let .Some(shape) = amon.sim.prop_collider(prop.kind, prop.scale) else { return .None }
+    let s = g.players.rows[i].state
+    let eye = amon.protocol.Vec3 { x: s.x, y: s.y + amon.sim.eye_height(s.crouching), z: s.z }
+    let zone = zone_on_trunk(g, prop, shape, eye, range)
+    if zone.low > zone.high { return .None }
+    let old_angle = (old.x - prop.x).atan2(old.z - prop.z)
+    let chest = (eye.y - 0.35).max(zone.low).min(zone.high)
+    let min_gap = amon.game.spot_reach(prop.kind) + 0.02
+    let apart = amon.game.spot_reach(prop.kind) * 1.35
+    let base_step = 0.84 + g.random.next() * 0.24
+    if 2.0 * shape.radius * (base_step * 0.5).sin() < apart { base_step = base_step.max(1.04 + g.random.next() * 0.05) }
+    let start_dir: i8 = if dir < 0 { -1 } else { 1 }
+    for d in [start_dir, -start_dir] {
+        for off in [0.0f64, 0.20, -0.14] {
+            let step = (base_step + off).max(0.70).min(1.22)
+            let angle = old_angle + d.to_f64() * step
+            let chord = 2.0 * shape.radius * (step * 0.5).sin()
+            let need_dy: f64 = if chord < min_gap {
+                (min_gap * min_gap - chord * chord).max(0.0).sqrt()
+            } else if chord < apart {
+                (apart * apart - chord * chord).max(0.0).sqrt().min(0.08)
+            } else { 0.0 }
+            let y = trunk_y_for(mut g, old.y, chest, zone, need_dy)
+            let (cand, nx, nz) = trunk_point(prop, shape, angle, y)
+            let .Some(hit) = clear_from_outside(mut g, prop, cand, nx, nz) else { continue }
+            if (hit.x - old.x).hypot(hit.y - old.y).hypot(hit.z - old.z) >= min_gap { return .Some((hit, d)) }
+        }
+    }
+    .None
+}
+
 /// Un lugar de la superficie que `player` alcanza y ve entero desde donde está parado, lejos de `old`.
 priv fn find_spot(mut g: Core, player: u32, prop: PropRef, old: amon.protocol.Vec3, range: f64) -> Option<amon.protocol.Vec3> {
+    if amon.game.resource_def(prop.kind).substance != .Ore {
+        return if next_trunk_spot(mut g, player, prop, old, range, 1) is .Some((at, _)) { .Some(at) } else { .None }
+    }
     spot_beyond(mut g, player, prop, old, range, amon.game.spot_reach(prop.kind) + 0.01)
 }
 
@@ -120,7 +231,7 @@ priv fn zone_on_trunk(g: Core, prop: PropRef, shape: amon.sim.PropShape, eye: am
         low = std.f64.max(prop.y + TRUNK_FOOT, std.f64.min(low, high - 0.6))
         if low < eye.y - drop { low = eye.y - drop }
     }
-    SpotZone { low, high, half: prop.scale * TRUNK_SIDE }
+    SpotZone { low, high, half: shape.radius }
 }
 
 /// La piedra no es su cilindro de choque: es más angosta, irregular y se achica al gastarla (`WORN` de `nature/struck.blood`). La
@@ -150,19 +261,17 @@ priv fn rock_zone(kind: u8) -> SpotZone {
     }
 }
 
-/// Metros de altura entre los que cae, desde lo mínimo que la separa de la anterior.
+/// Metros de altura entre los que cae, desde lo mínimo que la separa de la anterior (solo respaldo si se usa en `spot_beyond`).
 const HOP: f64 = 0.26
-/// Se alterna de altura con la anterior, y un poco de lado: siempre hay que mover la mira.
 priv fn aim_at_trunk(mut g: Core, prop: PropRef, shape: amon.sim.PropShape, zone: SpotZone, eye: amon.protocol.Vec3, old: amon.protocol.Vec3, apart: f64) -> amon.protocol.Vec3 {
     let under = std.f64.min(old.y - apart, zone.high) - zone.low
     let over = zone.high - std.f64.max(old.y + apart, zone.low)
-    // Ni tan cerca que no haya que mover la mira, ni tan lejos que se vaya de la vista.
     let y = if under > 0.0 && (under >= over || over <= 0.0) { zone.low + under - std.f64.min(under, HOP) * g.random.next() }
         else if over > 0.0 { zone.high - over + std.f64.min(over, HOP) * g.random.next() }
         else if old.y - zone.low > zone.high - old.y { zone.low } else { zone.high }
     let away = std.f64.max((eye.x - prop.x).hypot(eye.z - prop.z), 0.01)
     let (fx, fz) = ((eye.x - prop.x) / away, (eye.z - prop.z) / away)
-    let side = side_of(prop, eye, old) * zone.half * (0.3 + g.random.next() * 0.7)
+    let side = side_of(prop, eye, old) * (shape.radius * 0.25) * (0.3 + g.random.next() * 0.7)
     let out = std.f64.max(shape.radius * shape.radius - side * side, 0.0).sqrt()
     amon.protocol.Vec3 { x: prop.x + fx * out + fz * side, y, z: prop.z + fz * out - fx * side }
 }

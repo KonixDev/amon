@@ -84,3 +84,123 @@ test "el eje y el radio de cada tronco son los de su malla" {
         }
     }
 }
+
+priv fn test_tree_veg(look: u8, scale: f64) -> (Vegetation, u32) {
+    let v = bare_vegetation(2048, 1)
+    let props = amon.worldgen.Props {
+        kind: [amon.worldgen.PropKind.PINE_A, amon.worldgen.PropKind.PINE_A]
+        x: [10.0f32, 16.0]
+        y: [0.0f32, 0.0]
+        z: [10.0f32, 10.0]
+        yaw: [0.0f32, 0.0]
+        scale: [scale.to_f32(), scale.to_f32()]
+    }
+    let matrices: Vec<f32> = []
+    for k in 0u64..2 {
+        amon.gfx.Mat4.compose(amon.gfx.vec3(props.x[k].to_f64(), 0.0, props.z[k].to_f64()), amon.gfx.Quat {}, amon.gfx.vec3(scale, scale, scale)).push(mut matrices)
+    }
+    let heights: Vec<f32> = Vec.filled(65 * 65, 0.0f32)
+    v.add_ground(Ground { sx: 16, sz: 16, heights, props, matrices })
+    v.plots[0].looks[0] = Look { kind: look }
+    v.plots[0].looks[1] = Look { kind: look }
+    let id = ((16u32 * v.per_side + 16) << RESOURCE_BITS)
+    (v, id)
+}
+
+test "golpes en distintos ángulos y alturas crean tajos separados; en el mismo punto lo agrandan sin duplicar" {
+    let (v, id) = test_tree_veg(amon.worldgen.PropKind.PINE_A, 1.0)
+    let other = id + 1
+    // Tres golpes en puntos distintos del mismo árbol (separados en tiempo para que el sacudón no los agrupe).
+    let _ = v.strike(id, amon.gfx.vec3(10.0, 1.20, 10.24), 10.0, 11.4, 1.0, true)
+    v.step_struck(0.1)
+    let _ = v.strike(id, amon.gfx.vec3(10.24, 1.20, 10.0), 11.4, 10.0, 1.0, true)
+    v.step_struck(0.1)
+    let _ = v.strike(id, amon.gfx.vec3(10.0, 0.45, 10.24), 10.0, 11.4, 1.0, true)
+    v.step_struck(0.1)
+    assert v.struck.cuts.len() == 3
+    assert v.struck.cuts[0].size == 0 && v.struck.cuts[1].size == 0 && v.struck.cuts[2].size == 0
+    assert (v.struck.cuts[2].middle.y - 0.45).abs() < 1e-6
+
+    // Volver a golpear en el primer tajo lo agranda sin crear uno nuevo.
+    let _ = v.strike(id, amon.gfx.vec3(10.02, 1.24, 10.24), 10.0, 11.4, 1.0, true)
+    v.step_struck(0.1)
+    assert v.struck.cuts.len() == 3
+    assert v.struck.cuts[0].size == 1 && v.struck.cuts[1].size == 0 && v.struck.cuts[2].size == 0
+
+    // wear intermedio no pisa el tamaño individual de cada tajo.
+    v.wear(id, 100)
+    assert v.struck.cuts[0].size == 1 && v.struck.cuts[1].size == 0
+
+    // Tajo en otro árbol no se borra al agotar el primero.
+    let _ = v.strike(other, amon.gfx.vec3(16.0, 1.1, 10.24), 16.0, 11.4, 1.0, true)
+    assert v.struck.cuts.len() == 4
+    v.wear(id, 0)
+    assert v.struck.cuts.len() == 1 && v.struck.cuts[0].id == other
+}
+
+test "tope de tajos por árbol descarta el más viejo del mismo árbol" {
+    let (v, id) = test_tree_veg(amon.worldgen.PropKind.PINE_A, 1.0)
+    for k in 0u64..10 {
+        let angle = k.to_f64() * 0.62
+        let y = 0.35 + (k % 3).to_f64() * 0.55
+        let _ = v.strike(id, amon.gfx.vec3(10.0 + angle.sin() * 0.24, y, 10.0 + angle.cos() * 0.24), 10.0, 11.5, 1.0, true)
+        v.step_struck(0.1)
+    }
+    assert v.struck.cuts.len() == 8
+    // El primer golpe (k=0, ángulo 0) ya se descartó y el último (k=9, y=0.35) quedó al final.
+    assert (v.struck.cuts[7].middle.y - 0.35).abs() < 1e-6 && angle_diff(v.struck.cuts[0].turn, 2.0 * 0.62) < 1e-6
+}
+
+test "en los 8 árboles los tajos asoman por fuera de la malla LOD0 sin hundirse ni flotar" {
+    provide { std.sys.Host } {
+        let bad: u32 = 0
+        for look in [amon.worldgen.PropKind.PINE_A, amon.worldgen.PropKind.PINE_B, amon.worldgen.PropKind.PINE_C, amon.worldgen.PropKind.DEAD_TREE, BIRCH, BROADLEAF, ACACIA, CACTUS] {
+            let mesh = mk_mesh(look)?
+            let heights: [f64; 3] = if look == ACACIA { [0.35, 0.55, 0.78] } else { [0.55, 1.15, 1.85] }
+            for y in heights {
+                let t = trunk_of(look, y)
+                let base_r = t.radius.max(bark_of(look))
+                let drawn_r = cut_draw_radius(base_r)
+                let max_bark: f64 = 0.0
+                let sum_bark: f64 = 0.0
+                let cnt: u32 = 0
+                let i: u64 = 0
+                while i + 2 < mesh.corners.len() {
+                    for k in 0u64..3 {
+                        let (a, b) = (mesh.corners[i + k], mesh.corners[i + (k + 1) % 3])
+                        if (a.y < y) == (b.y < y) { continue }
+                        let p = a.lerp(b, (y - a.y) / (b.y - a.y))
+                        let d = (p.x - t.x).hypot(p.z - t.z)
+                        if d > t.radius * 1.5 { continue }
+                        if d > max_bark { max_bark = d }
+                        sum_bark += d
+                        cnt += 1
+                    }
+                    i += 3
+                }
+                let avg_bark = if cnt > 0 { sum_bark / cnt.to_f64() } else { 0.0 }
+                // El tajo debe sobresalir por delante de la corteza media y no quedar hundido en el contorno del tronco ni flotar lejos.
+                // (En cactus 1.15–1.85 m los brazos y en dead_tree 0.55 m una raíz puntual superan el radio del tronco.)
+                let tight_max = if look == CACTUS || (look == amon.worldgen.PropKind.DEAD_TREE && y < 0.7) { avg_bark + 0.015 } else { max_bark }
+                if drawn_r < tight_max || drawn_r - avg_bark > 0.14 {
+                    std.sys.Stdio.eprintln("${MODEL_PATHS[look]} a $y m: avg=$avg_bark max=$max_bark t_r=${t.radius} bark=${bark_of(look)} drawn=$drawn_r")
+                    bad += 1
+                }
+            }
+        }
+        assert bad == 0
+    }
+}
+
+test "on_trunk ancla al ángulo real del punto y apaga el lado trasero en vez de proyectarlo al frente" {
+    let eye = amon.gfx.vec3(0.0, 1.65, 1.2)
+    let middle = amon.gfx.vec3(0.0, 1.2, 0.0)
+    let lean = amon.gfx.vec3(0.0, 1.0, 0.0)
+    let front = on_trunk(middle, lean, 0.22, 0.24, eye, amon.gfx.vec3(0.0, 1.2, 0.24), 0.115)
+    assert front.at.z > 0.15 && front.facing > 0.5
+    let back = on_trunk(middle, lean, 0.22, 0.24, eye, amon.gfx.vec3(0.0, 1.2, -0.24), 0.115)
+    assert back.at.z < -0.15 && back.normal.z < -0.9 && back.facing <= -0.30
+    // De costado apenas pasado el perfil, el centro queda con normal ligeramente hacia atrás.
+    let edge = on_trunk(middle, lean, 0.22, 0.24, eye, amon.gfx.vec3(0.24 * 0.99, 1.2, -0.24 * 0.10), 0.115)
+    assert edge.at.x > 0.18 && edge.facing > -0.30 && edge.facing < 0.15
+}
