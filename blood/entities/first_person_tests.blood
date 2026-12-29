@@ -669,3 +669,72 @@ test "apuntando, el alza y el guion quedan en el centro aunque el clip mueva el 
         }
     }
 }
+
+test "en reposo ningún arma entra en bucle repetitivo; disparo y recarga vuelven quietos" {
+    provide { std.sys.Host } {
+        let rigs = ft_rigs()?
+        for g in mut rigs {
+            let v = ft_view(g)
+            let dice = Dice {}
+            ft_run(mut g, mut v, 1.5)
+            assert g.now == FP_IDLE && g.time == 0.0
+            let l_wrist = ft_node(g, "L_wrist")
+            let r_wrist = ft_node(g, "R_wrist")
+            let l_finger = ft_node(g, "L_point2")
+            let r_finger = ft_node(g, "R_point3")
+            // 3 segundos en reposo: el esqueleto mantiene la pose base sin oscilar ni tocar el arma en bucle.
+            for _ in 0..360 {
+                ft_run(mut g, mut v, FT_STEP)
+                assert g.now == FP_IDLE && g.time == 0.0
+                assert ft_node(g, "L_wrist").distance(l_wrist) < 1e-5
+                assert ft_node(g, "R_wrist").distance(r_wrist) < 1e-5
+                assert ft_node(g, "L_point2").distance(l_finger) < 1e-5
+                assert ft_node(g, "R_point3").distance(r_finger) < 1e-5
+            }
+            // Tras disparar y recargar vuelve a reposo estable (`FP_IDLE` o `FP_BARE` si quedó vacía) sin re-dispararse.
+            v.shoot(mut dice)
+            ft_run(mut g, mut v, g.length(FP_FIRE) + 0.5)
+            assert (g.now == FP_IDLE || g.now == FP_BARE) && g.time == 0.0
+            v.reload(ft_reload_seconds(g.item))
+            ft_run(mut g, mut v, ft_reload_seconds(g.item) + 0.5)
+            if amon.game.ranged_of(g.item) is .Some(def) { v.set_loaded(def.magazine) }
+            ft_run(mut g, mut v, 0.25)
+            assert !v.working() && g.now == FP_IDLE && g.time == 0.0
+        }
+    }
+}
+
+test "forzar o tocar un cofre con arma en mano orienta bien la palma izquierda y vuelve sin trabarse" {
+    provide { std.sys.Host } {
+        let rigs = ft_rigs()?
+        let inside = left_palm_in_wrist()
+        for g in mut rigs {
+            for which in [Gesture.Touch, Gesture.Force] {
+                let v = ft_view(g)
+                let last: Vec<amon.gfx.Vec3> = []
+                ft_run(mut g, mut v, 1.5)
+                let home_wrist = g.place.mul(g.figure.world[g.left[2]]).position()
+                v.gesture(which)
+                let checked: u32 = 0
+                for i in 0..160 {
+                    if which == .Force && i == 90 { v.end_gesture() }
+                    assert ft_leap(mut g, mut v, mut last) < FT_REACH
+                    if v.hand() is .Some(free) && free.open > 0.99 {
+                        let w = g.place.mul(g.figure.world[g.left[2]])
+                        let palm_pos = w.point(inside.at)
+                        let palm_rot = w.decompose().rotation.mul(inside.turn).normalize()
+                        let diff = palm_rot.invert().mul(free.at.turn).normalize()
+                        // Palma alineada con el gesto (< 5° y < 1.5 cm) y codo siempre abajo de la muñeca.
+                        assert palm_pos.distance(free.at.at) < 0.015
+                        assert diff.w.abs() > 0.999
+                        let elbow = g.place.mul(g.figure.world[g.left[1]]).position()
+                        assert elbow.y < w.position().y - 0.02
+                        checked += 1
+                    }
+                }
+                assert checked > 5 && v.hand().is_none()
+                assert g.place.mul(g.figure.world[g.left[2]]).position().distance(home_wrist) < 0.015
+            }
+        }
+    }
+}
