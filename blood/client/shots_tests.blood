@@ -294,3 +294,50 @@ test "cada calibre conserva peso propio en los disparos grabados" {
     let bolt_near = s.queue[0].volume
     assert bolt_near > smg_near
 }
+
+test "hit confirm escalonado: sube racha y tono en ráfaga, reinicia tras pausa y encola XP determinística" {
+    let g = playing_game()
+    let rates: Vec<f64> = []
+    let now: f64 = 3000.0
+    // Cuatro golpes al cuerpo en ráfaga (< 900 ms entre golpes, >= 40 ms anti-spam).
+    for step in 0u32..4 {
+        g.sounds.queue.clear()
+        tell(mut g, .HitConfirm { zone: amon.protocol.HitZone.TORSO, damage: 25, killed: false }, now)
+        assert g.sounds.queue.len() == 1 && g.sounds.queue[0].sound == Sound.HIT
+        rates.push(g.sounds.queue[0].rate)
+        assert g.ui.hit is .Some(h) && h.damage == 25 && h.streak == (step + 1).to_u16() && !h.head && !h.killed
+        now += 150.0
+    }
+    // El tono crece a medida que sube la racha.
+    assert rates[1] > rates[0] && rates[2] > rates[1] && rates[3] > rates[2]
+    assert g.ui.xp_floats.len() == 4 && g.ui.xp_floats[0].points == 5 && g.ui.xp_floats[0].kind == .Hit
+    // Con tope en racha larga: después de 8 golpes el multiplicador no sigue creciendo sin límite.
+    for _ in 0..8 {
+        g.sounds.queue.clear()
+        tell(mut g, .HitConfirm { zone: amon.protocol.HitZone.TORSO, damage: 25, killed: false }, now)
+        now += 150.0
+    }
+    let capped_rate = g.sounds.queue[0].rate
+    assert capped_rate > 1.42 && capped_rate < 1.56
+    // Tras una pausa (> 1 s), expiran la racha, el hitmark y el XP flotante, y el tono vuelve a la base.
+    now += 1300.0
+    g.expire(now)
+    assert g.hit_streak == 0 && g.ui.hit.is_none() && g.ui.xp_floats.is_empty()
+    g.sounds.queue.clear()
+    tell(mut g, .HitConfirm { zone: amon.protocol.HitZone.TORSO, damage: 25, killed: false }, now)
+    assert g.ui.hit is .Some(h) && h.streak == 1 && g.sounds.queue[0].rate < rates[1]
+    // Muerte al cuerpo (+20) vs muerte en cabeza (+30) con tono propio.
+    now += 150.0
+    g.sounds.queue.clear()
+    tell(mut g, .HitConfirm { zone: amon.protocol.HitZone.TORSO, damage: 25, killed: true }, now)
+    let body_kill_rate = g.sounds.queue[0].rate
+    assert g.ui.hit is .Some(h) && h.killed && !h.head && h.damage == 25 && h.streak == 2
+    assert g.ui.xp_floats[g.ui.xp_floats.len() - 1].points == 20 && g.ui.xp_floats[g.ui.xp_floats.len() - 1].kind == .Kill
+    now += 150.0
+    g.sounds.queue.clear()
+    tell(mut g, .HitConfirm { zone: amon.protocol.HitZone.HEAD, damage: 75, killed: true }, now)
+    let head_kill_rate = g.sounds.queue[0].rate
+    assert g.ui.hit is .Some(h) && h.killed && h.head && h.damage == 75 && h.streak == 3
+    assert head_kill_rate > body_kill_rate * 1.3
+    assert g.ui.xp_floats[g.ui.xp_floats.len() - 1].points == 30 && g.ui.xp_floats[g.ui.xp_floats.len() - 1].kind == .HeadKill
+}
