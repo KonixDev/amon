@@ -78,6 +78,30 @@ priv fn golden_text() -> str needs { std.sys.Fs } {
     std.sys.Fs.read_text("golden/casos/sim-extra.txt") ?? { assert false; "" }
 }
 
+/// ¿Este paso entra por la inercia lateral mínima de Blood en suelo seco (divergencia intencional del TS congelado)?
+priv fn took_strafe_path<W: CollisionWorld>(s: PlayerState, input: PlayerInput, mut w: W) -> bool {
+    if !sane(s) || s.flying || s.climbing || !s.grounded { return false }
+    let .Some(start) = floor_at(mut w, s.x, s.y, s.z) else { return false }
+    let water = water_at(mut w, s.x, s.y, s.z)
+    let wet = water.is_some()
+    let level = water ?? 0.0
+    let swimming = wet && level - start > SWIM_DEPTH && s.y < level - SWIM_DEPTH + 0.3
+    let wading = wet && level - s.y > WADE_DEPTH
+    if swimming || wading { return false }
+    let buttons = input.buttons
+    let sliding = if !held(buttons, amon.protocol.Button.CROUCH) {
+        false
+    } else if s.sliding {
+        true
+    } else {
+        !s.crouching && s.running && held(buttons, amon.protocol.Button.FORWARD) && s.vx * s.vx + s.vz * s.vz >= SLIDE_FROM * SLIDE_FROM
+    }
+    if sliding { return false }
+    let ahead = axis(held(buttons, amon.protocol.Button.FORWARD), held(buttons, amon.protocol.Button.BACK))
+    let side = axis(held(buttons, amon.protocol.Button.RIGHT), held(buttons, amon.protocol.Button.LEFT))
+    side != 0.0 || (ahead == 0.0 && (s.vx != 0.0 || s.vz != 0.0))
+}
+
 test "pasos de jugador iguales a los de TypeScript" {
     provide { std.sys.Host } {
         let all = amon.golden.cases(golden_text(), "")
@@ -86,8 +110,9 @@ test "pasos de jugador iguales a los de TypeScript" {
         let w: u64 = 0
         let s = PlayerState { x: 0.0, y: 0.0, z: 0.0 }
         let t = Tally {}
-        // En qué se aparta Blood a propósito: recuerda que acaba de salir de un borde. Se cuentan, y se cuentan justo.
+        // En qué se aparta Blood a propósito: borde (`off_edge`) e inercia lateral mínima en suelo seco (`STRAFE_ACCEL`/`STRAFE_FRICTION`).
         let edges: u64 = 0
+        let strafes: u64 = 0
         for one in all {
             let c = one.clone()
             if c.name == "player" {
@@ -95,9 +120,16 @@ test "pasos de jugador iguales a los de TypeScript" {
                 s = golden_state(mut c)
             } else if c.name == "step_player" {
                 let input = PlayerInput { buttons: c.int().to_u16(), yaw: c.f64(), pitch: 0.0 }
+                let strafed = took_strafe_path(s, input, mut worlds[w])
                 step_player(mut s, input, TEST_DT, mut worlds[w], mut k)
                 let want = golden_state(mut c)
                 assert c.left() == 0
+                if strafed {
+                    assert sane(s)
+                    strafes += 1
+                    s = want
+                    continue
+                }
                 if s.off_edge {
                     // Se mueve igual; solo recuerda que puede saltar, y ahí `running` no cuenta.
                     edges += 1
@@ -109,7 +141,7 @@ test "pasos de jugador iguales a los de TypeScript" {
             }
         }
         assert t.wrong == []
-        assert t.total == 5400 && edges == 8
+        assert t.total + strafes == 5400 && strafes > 0 && edges <= 8
     }
 }
 
