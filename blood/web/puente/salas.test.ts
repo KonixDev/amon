@@ -7,18 +7,22 @@ import {
   MAX_FROM_HOST,
   MAX_IN,
   MAX_PLAYERS,
+  MAX_PUBLIC_ROOMS,
   MAX_QUEUE,
   MAX_WAITING,
   PIECE,
   Party,
   Pieces,
+  PUBLIC_REFRESH_MS,
   SOCKET_FAIL,
+  cleanPublicText,
   isValidRoomCode,
   joinRoom,
   localKindOf,
   parseGuestSignalMessage,
   parseHostSignalMessage,
   parseJsonObject,
+  parsePublicList,
   parseSignal,
   parseSignalInfo,
   partyPageBase,
@@ -120,6 +124,13 @@ test('validación de señas y JSON ajeno: nunca tira excepción y rechaza formas
     data: { description: { type: 'offer', sdp: 'v=0' } },
   })
   expect(parseHostSignalMessage(JSON.stringify({ t: 'from', id: '2', data: {} }))).toBeNull()
+  expect(parseHostSignalMessage(JSON.stringify({ t: 'listed', ok: true, on: true }))).toEqual({ t: 'listed', ok: true, on: true })
+  expect(parseHostSignalMessage(JSON.stringify({ t: 'listed', ok: false, on: true, code: 'full' }))).toEqual({
+    t: 'listed', ok: false, on: true, code: 'full',
+  })
+  expect(parseHostSignalMessage(JSON.stringify({ t: 'listed', ok: true, on: false }))).toEqual({ t: 'listed', ok: true, on: false })
+  expect(parseHostSignalMessage(JSON.stringify({ t: 'listed', ok: true }))).toBeNull()
+  expect(parseHostSignalMessage(JSON.stringify({ t: 'listed', ok: true, on: true, code: 'otro' }))).toBeNull()
 
   // Mensajes del amigo.
   expect(parseGuestSignalMessage(JSON.stringify({ t: 'error', code: 'no-room' }))).toEqual({ t: 'error', code: 'no-room' })
@@ -139,10 +150,12 @@ test('meta amon-signal, /signal/info y códigos de sala y falla', () => {
 
   const same = signalUrls('', 'https://amon.pages.dev/?sala=mzuhvlpymk6xo3ep')
   expect(same.info).toBe('https://amon.pages.dev/signal/info')
+  expect(same.public).toBe('https://amon.pages.dev/signal/public')
   expect(same.wsRoom('mzuhvlpymk6xo3ep')).toBe('wss://amon.pages.dev/signal/mzuhvlpymk6xo3ep')
 
   const other = signalUrls('https://sig.ejemplo/signal/', 'http://192.168.1.5:28920/')
   expect(other.info).toBe('https://sig.ejemplo/signal/info')
+  expect(other.public).toBe('https://sig.ejemplo/signal/public')
   expect(other.wsRoom('mzuhvlpymk6xo3ep')).toBe('wss://sig.ejemplo/signal/mzuhvlpymk6xo3ep')
 
   expect(parseSignalInfo({ signal: 1, page: 'https://amon.pages.dev', ice: ['stun:a:3478'] })).toEqual({
@@ -157,6 +170,49 @@ test('meta amon-signal, /signal/info y códigos de sala y falla', () => {
   })
   expect(parseSignalInfo({ signal: 2, page: null, ice: [] })).toBeNull()
   expect(parseSignalInfo({ signal: 1, page: null, ice: ['http://no-ice'] })).toBeNull()
+})
+
+test('lista pública: parseo estricto de GET /signal/public y saneo de nombres', () => {
+  expect(PUBLIC_REFRESH_MS).toBe(10_000)
+  expect(cleanPublicText('  hola\u0000\n mundo  ')).toBe('hola mundo')
+  expect(cleanPublicText('a'.repeat(30))).toBe('a'.repeat(24))
+  expect(cleanPublicText('   ')).toBeNull()
+  expect(cleanPublicText(7)).toBeNull()
+
+  const room = {
+    id: 'abcdefghijklmnop', name: 'Partida de Ana', owner: 'Ana', size: 4096, pvp: false, players: 2, max: 8,
+    secret: '00'.repeat(32),
+  }
+  const parsed = parsePublicList({ signal: 1, rooms: [room] })
+  expect(parsed).toEqual([{
+    id: 'abcdefghijklmnop', name: 'Partida de Ana', owner: 'Ana', size: 4096, pvp: false, players: 2, max: 8,
+  }])
+  expect(JSON.stringify(parsed)).not.toContain('secret')
+  expect(parsePublicList({ signal: 1, rooms: [] })).toEqual([])
+
+  const bads: unknown[] = [
+    null, [], 'texto',
+    { signal: 2, rooms: [] },
+    { signal: 1 },
+    { signal: 1, rooms: 'no' },
+    { signal: 1, rooms: Array.from({ length: MAX_PUBLIC_ROOMS + 1 }, () => room) },
+    { signal: 1, rooms: [null] },
+    { signal: 1, rooms: [{ ...room, id: 'ABCDEFGHIJKLMNOP' }] },
+    { signal: 1, rooms: [{ ...room, id: 'corta' }] },
+    { signal: 1, rooms: [{ ...room, name: '' }] },
+    { signal: 1, rooms: [{ ...room, name: 'con\u0000control' }] },
+    { signal: 1, rooms: [{ ...room, name: 'a'.repeat(25) }] },
+    { signal: 1, rooms: [{ ...room, name: ' espacio' }] },
+    { signal: 1, rooms: [{ ...room, owner: 5 }] },
+    { signal: 1, rooms: [{ ...room, size: 8192 }] },
+    { signal: 1, rooms: [{ ...room, pvp: 1 }] },
+    { signal: 1, rooms: [{ ...room, max: 0 }] },
+    { signal: 1, rooms: [{ ...room, max: 9 }] },
+    { signal: 1, rooms: [{ ...room, players: 0 }] },
+    { signal: 1, rooms: [{ ...room, players: 9 }] },
+    { signal: 1, rooms: [{ ...room, players: 1.5 }] },
+  ]
+  for (const bad of bads) expect(parsePublicList(bad)).toBeNull()
 })
 
 class FakeDataChannel {
@@ -432,6 +488,111 @@ test('Party: reconexión de presentación sin cortar partida, gone, taken y tope
       await Bun.sleep(30)
       expect(states.at(-1)).toBe('taken')
 
+      local.close()
+    } finally {
+      party.close()
+      expect(worker.terminated).toBe(true)
+      await sig.stop(true)
+    }
+  }).finally(() => {
+    ;(globalThis as { Worker?: unknown }).Worker = prevWorker
+    ;(globalThis as { document?: unknown }).document = prevDoc
+  })
+})
+
+test('Party: publica con latido, actualiza jugadores al saludar, despublica, falla por llena y taken', async () => {
+  const prevWorker = (globalThis as { Worker?: unknown }).Worker
+  const prevDoc = (globalThis as { document?: unknown }).document
+  ;(globalThis as { Worker?: unknown }).Worker = FakeWorker
+  ;(globalThis as { document?: unknown }).document = { baseURI: 'http://127.0.0.1/' }
+
+  await withFakeRtc(async () => {
+    const secret = '66'.repeat(32)
+    const room = roomOfSecret(secret)!
+    const serverMessages: Record<string, unknown>[] = []
+    const hostSockets: { send(text: string): void; close(): void }[] = []
+    let full = false
+    const sig = Bun.serve({
+      port: 0,
+      fetch(req, srv) { return srv.upgrade(req) ? undefined : new Response('', { status: 400 }) },
+      websocket: {
+        open(ws) { hostSockets.push(ws) },
+        message(ws, raw) {
+          if (typeof raw !== 'string') return
+          const msg = JSON.parse(raw) as Record<string, unknown>
+          serverMessages.push(msg)
+          if (msg['t'] === 'host' && msg['secret'] === secret) {
+            ws.send(JSON.stringify({ t: 'ready' }))
+          } else if (msg['t'] === 'public' && msg['secret'] === secret) {
+            if (full) ws.send(JSON.stringify({ t: 'listed', ok: false, on: true, code: 'full' }))
+            else ws.send(JSON.stringify({ t: 'listed', ok: true, on: true }))
+          } else if (msg['t'] === 'unpublic' && msg['secret'] === secret) {
+            ws.send(JSON.stringify({ t: 'listed', ok: true, on: false }))
+          }
+        },
+      },
+    })
+
+    const states: SignalLinkState[] = []
+    const publicEvents: [boolean, boolean, string | undefined][] = []
+    const party = new Party({
+      module: {} as WebAssembly.Module,
+      rules: { name: 'Partida de Ana', seed: 7, size: 2048, players: 20, pvp: false },
+      room,
+      secret,
+      ownerName: 'Ana',
+      public: true,
+      onFailed: () => {},
+    })
+    const worker = FakeWorker.last!
+    try {
+      const local = party.join({ open: () => {}, message: () => {}, closed: () => {} })
+      await Promise.resolve()
+      party.publish(`ws://127.0.0.1:${sig.port}/signal/${room}`, secret, {
+        onState: (s) => { states.push(s) },
+        onPublic: (on, ok, code) => { publicEvents.push([on, ok, code]) },
+      })
+      await Bun.sleep(80)
+      expect(states).toEqual(['open'])
+      const published = serverMessages.filter((m) => m['t'] === 'public')
+      expect(published.length).toBeGreaterThanOrEqual(1)
+      expect(published[0]).toEqual({
+        t: 'public', secret, name: 'Partida de Ana', owner: 'Ana', size: 2048, pvp: false, players: 1, max: 8,
+      })
+      expect(publicEvents).toContainEqual([true, true, undefined])
+
+      // Un amigo saluda: el latido de actualización avisa 2 jugadores.
+      hostSockets[0]!.send(JSON.stringify({ t: 'from', id: 1, data: { description: { type: 'offer', sdp: 'v=0' } } }))
+      await Bun.sleep(30)
+      const pc = FakePeerConnection.instances.at(-1)!
+      const ch = new FakeDataChannel()
+      ch.readyState = 'open'
+      pc.ondatachannel?.({ channel: ch })
+      worker.emit({ type: 'greeted', conn: 3 })
+      await Bun.sleep(60)
+      expect(serverMessages.some((m) => m['t'] === 'public' && m['players'] === 2)).toBe(true)
+
+      // Despublicar avisa y no frena la partida.
+      party.setPublic(false)
+      await Bun.sleep(60)
+      expect(serverMessages.some((m) => m['t'] === 'unpublic' && m['secret'] === secret)).toBe(true)
+      expect(publicEvents).toContainEqual([false, true, undefined])
+      expect(pc.closed).toBe(false)
+
+      // Lista llena: aviso de falla y deja de insistir.
+      full = true
+      party.setPublic(true)
+      await Bun.sleep(60)
+      expect(publicEvents).toContainEqual([true, false, 'full'])
+      const publicCount = serverMessages.filter((m) => m['t'] === 'public').length
+      await Bun.sleep(100)
+      expect(serverMessages.filter((m) => m['t'] === 'public').length).toBe(publicCount)
+
+      // Tomar la sala avisa taken y la saca de la lista en la interfaz.
+      hostSockets[0]!.send(JSON.stringify({ t: 'taken' }))
+      await Bun.sleep(40)
+      expect(states.at(-1)).toBe('taken')
+      expect(publicEvents.at(-1)).toEqual([false, true, undefined])
       local.close()
     } finally {
       party.close()

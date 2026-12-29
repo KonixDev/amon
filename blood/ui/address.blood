@@ -235,6 +235,31 @@ pub struct SavedParty {
 }
 
 @derive(Eq)
+pub struct PublicRoom {
+    pub id: str = ""
+    pub name: str = ""
+    pub owner: str = ""
+    pub size: u32 = 2048
+    pub pvp: bool = true
+    pub players: u32 = 1
+    pub max: u32 = 8
+}
+
+/// Por qué no se lee la lista pública (o no se pudo publicar en ella).
+@derive(Copy, Eq)
+pub enum PublicListError { None, Service, Invalid }
+
+@derive(Copy, Eq)
+pub enum PublicError { None, Full, Failed }
+
+@derive(Eq)
+pub struct PublicEvent {
+    pub on: bool = false
+    pub ok: bool = false
+    pub full: bool = false
+}
+
+@derive(Eq)
 pub struct ActiveParty {
     pub room: str = ""
     pub name: str = ""
@@ -244,6 +269,9 @@ pub struct ActiveParty {
     pub max_players: u32 = 8
     pub link_state: PartyLinkState = .Connecting
     pub save_ok: bool = true
+    pub public_on: bool = false
+    pub public_allowed: bool = true
+    pub public_error: PublicError = .None
 }
 
 @derive(Eq)
@@ -253,6 +281,7 @@ pub struct PartyOpenOk {
     pub link: str = ""
     pub local: LocalScope = .None
     pub max_players: u32 = 8
+    pub public: bool = false
 }
 
 pub fn parse_local_scope(text: str) -> LocalScope {
@@ -320,6 +349,7 @@ pub fn parse_party_open_ok(data: [u8]) -> Option<PartyOpenOk> {
         link: cut(text_of(c, "link"), 512),
         local: parse_local_scope(text_of(c, "local")),
         max_players: if max_p >= 1 && max_p <= 8 { max_p } else { 8 },
+        public: bool_of(c, "public"),
     })
 }
 
@@ -367,12 +397,73 @@ pub fn parse_copy_ok(data: [u8]) -> bool {
     bool_of(c, "ok")
 }
 
-pub fn party_create_json(name: str, size: u32, pvp: bool) -> str {
+/// Lo que contesta el puente con la lista de `GET /signal/public` (`{ok:true,rooms:[...]}`). Se valida entero.
+pub fn parse_public_rooms(data: [u8]) -> Option<Vec<PublicRoom>> {
+    let c = std.json.Cursor.new(data)
+    if !bool_of(c, "ok") { return .None }
+    let out: Vec<PublicRoom> = []
+    try {
+        let list = c.field("rooms")?
+        while list.next_elem()? is .Some(item) {
+            let id = text_of(item, "id")
+            if !is_room(id) { return .None }
+            let name = text_of(item, "name")
+            let owner = text_of(item, "owner")
+            if name.is_empty() || name.len() > 96 || owner.is_empty() || owner.len() > 96 { return .None }
+            let size = count_of(item, "size")
+            if size != 2048 && size != 4096 { return .None }
+            let pvp = try { item.bool_or("pvp", false)? } catch { std.json.Bad => { return .None } }
+            let max_p = count_of(item, "max")
+            let players = count_of(item, "players")
+            if max_p < 1 || max_p > 8 || players < 1 || players > max_p { return .None }
+            out.push(PublicRoom { id, name: cut(name, 24), owner: cut(owner, 24), size, pvp, players, max: max_p })
+        }
+    } catch { std.json.Bad => { return .None } }
+    .Some(out)
+}
+
+pub fn parse_public_list_error(data: [u8]) -> PublicListError {
+    let c = std.json.Cursor.new(data)
+    if text_of(c, "error") == "service" { .Service } else { .Invalid }
+}
+
+pub fn parse_party_public_event(data: [u8]) -> Option<PublicEvent> {
+    let c = std.json.Cursor.new(data)
+    let on = try { c.bool_or("on", false)? } catch { std.json.Bad => { return .None } }
+    let ok = try { c.bool_or("ok", false)? } catch { std.json.Bad => { return .None } }
+    .Some(PublicEvent { on, ok, full: text_of(c, "code") == "full" })
+}
+
+pub fn party_public_ok(data: [u8]) -> bool {
+    let c = std.json.Cursor.new(data)
+    bool_of(c, "ok")
+}
+
+pub fn party_public_json(on: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("on", on)
+    w.end_object()
+    w.finish()
+}
+
+pub fn party_resume_json(room: str, owner: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("room", room)
+    w.field_str("ownerName", owner)
+    w.end_object()
+    w.finish()
+}
+
+pub fn party_create_json(name: str, size: u32, pvp: bool, owner_name: str, public: bool) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("name", name)
     w.field_u64("size", size.to_u64())
     w.field_bool("pvp", pvp)
+    w.field_str("ownerName", owner_name)
+    w.field_bool("public", public)
     w.end_object()
     w.finish()
 }

@@ -16,6 +16,11 @@ export const IDLE_TIMEOUT_MS = 15_000
 export const MAX_WAITING_GUESTS = 16
 export const MAX_JOINS_PER_SEC = 5
 export const MAX_HOST_MESSAGE_BYTES = 16_384
+export const MAX_PUBLIC_ROOMS = 150
+export const PUBLIC_TTL_MS = 40_000
+export const PUBLIC_HEARTBEAT_MS = 12_000
+export const MAX_PUBLIC_TEXT = 24
+export const MAX_PUBLIC_PLAYERS = 8
 
 const ROOM_RE = /^[a-z2-7]{16}$/
 const SECRET_RE = /^[0-9a-f]{64}$/
@@ -116,6 +121,113 @@ export interface Line {
   close(code?: number, reason?: string): void
 }
 
+export interface PublicRoomListing {
+  id: string
+  name: string
+  owner: string
+  size: 2048 | 4096
+  pvp: boolean
+  players: number
+  max: number
+}
+
+export type PublicFields = Omit<PublicRoomListing, 'id'>
+
+export interface PublicListResponse {
+  signal: 1
+  rooms: PublicRoomListing[]
+}
+
+export type PublicResult = { ok: true } | { ok: false; code: 'full' | 'invalid' }
+
+/** Quien junta las salas publicadas por los anfitriones (el proceso en Bun o el DO del directorio en Cloudflare). */
+export interface PublicSink {
+  publish(id: string, fields: PublicFields, at: number): PublicResult | Promise<PublicResult>
+  remove(id: string): void | Promise<void>
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** Texto corto de afuera: sin caracteres de control, espacios colapsados y hasta `max` caracteres. `null` si no sirve. */
+export function cleanPublicText(raw: unknown, max: number = MAX_PUBLIC_TEXT): string | null {
+  if (typeof raw !== 'string') return null
+  const clean = raw.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim()
+  if (clean.length === 0) return null
+  const points = Array.from(clean)
+  return points.length > max ? points.slice(0, max).join('') : clean
+}
+
+/** Valida y sanea los campos de una sala pública. Lo que sobra (como el secreto) se ignora. */
+export function validatePublicFields(raw: unknown): PublicFields | null {
+  if (!isRecord(raw)) return null
+  const name = cleanPublicText(raw['name'])
+  const owner = cleanPublicText(raw['owner'])
+  if (name === null || owner === null) return null
+  const size = raw['size']
+  if (size !== 2048 && size !== 4096) return null
+  const pvp = raw['pvp']
+  if (typeof pvp !== 'boolean') return null
+  const max = raw['max']
+  const players = raw['players']
+  if (typeof max !== 'number' || !Number.isInteger(max) || max < 1 || max > MAX_PUBLIC_PLAYERS) return null
+  if (typeof players !== 'number' || !Number.isInteger(players) || players < 1 || players > max) return null
+  return { name, owner, size, pvp, players, max }
+}
+
+interface StoredPublic {
+  listing: PublicRoomListing
+  expiresAt: number
+}
+
+/** Directorio en memoria: salas públicas con vencimiento y tope. Nunca guarda ni muestra el secreto. */
+export class PublicDirectory implements PublicSink {
+  private readonly entries = new Map<string, StoredPublic>()
+
+  constructor(private readonly now: () => number = () => Date.now()) {}
+
+  get size(): number { return this.entries.size }
+
+  publish(id: string, fields: PublicFields, at: number = this.now()): PublicResult {
+    if (!isValidRoom(id)) return { ok: false, code: 'invalid' }
+    const clean = validatePublicFields(fields)
+    if (clean === null) return { ok: false, code: 'invalid' }
+    this.sweep(at)
+    if (!this.entries.has(id) && this.entries.size >= MAX_PUBLIC_ROOMS) return { ok: false, code: 'full' }
+    this.entries.set(id, { listing: { id, ...clean }, expiresAt: at + PUBLIC_TTL_MS })
+    return { ok: true }
+  }
+
+  remove(id: string): void {
+    this.entries.delete(id)
+  }
+
+  sweep(at: number = this.now()): void {
+    for (const [id, stored] of this.entries) {
+      if (stored.expiresAt <= at) this.entries.delete(id)
+    }
+  }
+
+  /** Las vigentes, con más jugadores primero y luego por código de sala. Copias nuevas: no se toca lo guardado. */
+  list(at: number = this.now()): PublicRoomListing[] {
+    this.sweep(at)
+    return [...this.entries.values()]
+      .map((stored) => stored.listing)
+      .sort((a, b) => b.players - a.players || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      .map((room) => ({ ...room }))
+  }
+
+  has(id: string, at: number = this.now()): boolean {
+    this.sweep(at)
+    return this.entries.has(id)
+  }
+}
+
+export function publicInfo(directory: PublicDirectory, at: number = Date.now()): PublicListResponse {
+  return { signal: SIGNAL_VERSION, rooms: directory.list(at) }
+}
+
 interface Guest {
   id: number
   line: Line
@@ -130,13 +242,11 @@ interface Room {
   guestByLine: Map<Line, Guest>
   last: number
   joinTimes: number[]
+  published: boolean
+  publicSeq: number
 }
 
 const encoder = new TextEncoder()
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
 
 function isPositiveId(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 0x7fffffff
@@ -162,7 +272,10 @@ export class Rooms {
   private readonly rooms = new Map<string, Room>()
   private readonly idle = new Map<Line, { room: string; at: number }>()
 
-  constructor(private readonly now: () => number = () => Date.now()) {}
+  constructor(
+    private readonly now: () => number = () => Date.now(),
+    private readonly publicSink?: PublicSink,
+  ) {}
 
   get roomCount(): number { return this.rooms.size }
 
@@ -225,6 +338,10 @@ export class Rooms {
       this.onJoin(name, line, guest, size, now)
     } else if (kind === 'data') {
       this.onGuestData(name, room, line, guest, parsed['data'], size, now)
+    } else if (kind === 'public') {
+      this.onPublic(name, line, guest, parsed, now)
+    } else if (kind === 'unpublic') {
+      this.onUnpublic(name, line, guest, parsed)
     } else {
       this.rejectLine(name, line, guest)
     }
@@ -235,6 +352,7 @@ export class Rooms {
     const room = this.rooms.get(name)
     if (!room) return
     if (room.host === line) {
+      this.clearPublic(name, room)
       room.host = null
       const pending = [...room.guests.values()]
       room.guests.clear()
@@ -259,7 +377,10 @@ export class Rooms {
     }
     for (const [name, room] of this.rooms) {
       this.sweepRoom(room, at)
-      if (!room.host && room.guests.size === 0) this.rooms.delete(name)
+      if (!room.host && room.guests.size === 0) {
+        this.clearPublic(name, room)
+        this.rooms.delete(name)
+      }
     }
   }
 
@@ -305,13 +426,15 @@ export class Rooms {
     }
     let room = this.rooms.get(name)
     if (!room) {
-      room = { host: null, guests: new Map(), guestByLine: new Map(), last: 0, joinTimes: [] }
+      room = { host: null, guests: new Map(), guestByLine: new Map(), last: 0, joinTimes: [], published: false, publicSeq: 0 }
       this.rooms.set(name, room)
     }
     if (room.host === line) {
       safeSend(line, { t: 'ready' })
       return
     }
+    // Al cambiar de anfitrión, la sala sale de la lista pública hasta que el nuevo la publique.
+    this.clearPublic(name, room)
     const previous = room.host
     const oldGuests = [...room.guests.values()]
     room.guests.clear()
@@ -323,6 +446,74 @@ export class Rooms {
     }
     for (const old of oldGuests) safeClose(old.line)
     safeSend(line, { t: 'ready' })
+  }
+
+  private onPublic(name: string, line: Line, guest: Guest | undefined, parsed: Record<string, unknown>, now: number): void {
+    const room = this.rooms.get(name)
+    if (
+      guest ||
+      !room ||
+      room.host !== line ||
+      typeof parsed['secret'] !== 'string' ||
+      roomOfSecret(parsed['secret']) !== name
+    ) {
+      this.rejectLine(name, line, guest)
+      return
+    }
+    const fields = validatePublicFields(parsed)
+    if (fields === null) {
+      this.rejectLine(name, line, guest)
+      return
+    }
+    if (!this.publicSink) {
+      room.published = false
+      safeSend(line, { t: 'listed', ok: false, on: true, code: 'invalid' })
+      return
+    }
+    const seq = ++room.publicSeq
+    // Se marca enseguida para que un corte mientras se publica también avise la baja.
+    room.published = true
+    const finish = (result: PublicResult): void => {
+      if (this.rooms.get(name) !== room || room.host !== line || room.publicSeq !== seq) return
+      room.published = result.ok
+      if (result.ok) safeSend(line, { t: 'listed', ok: true, on: true })
+      else safeSend(line, { t: 'listed', ok: false, on: true, code: result.code })
+    }
+    try {
+      const result = this.publicSink.publish(name, fields, now)
+      if (result instanceof Promise) result.then(finish, () => { finish({ ok: false, code: 'invalid' }) })
+      else finish(result)
+    } catch {
+      finish({ ok: false, code: 'invalid' })
+    }
+  }
+
+  private onUnpublic(name: string, line: Line, guest: Guest | undefined, parsed: Record<string, unknown>): void {
+    const room = this.rooms.get(name)
+    if (
+      guest ||
+      !room ||
+      room.host !== line ||
+      typeof parsed['secret'] !== 'string' ||
+      roomOfSecret(parsed['secret']) !== name
+    ) {
+      this.rejectLine(name, line, guest)
+      return
+    }
+    this.clearPublic(name, room)
+    safeSend(line, { t: 'listed', ok: true, on: false })
+  }
+
+  private clearPublic(name: string, room: Room): void {
+    room.publicSeq++
+    room.published = false
+    if (!this.publicSink) return
+    try {
+      const result = this.publicSink.remove(name)
+      if (result instanceof Promise) void result.catch(() => {})
+    } catch {
+      // La lista se limpia sola por vencimiento.
+    }
   }
 
   private onTo(name: string, room: Room | undefined, line: Line, guest: Guest | undefined, id: unknown, data: unknown): void {

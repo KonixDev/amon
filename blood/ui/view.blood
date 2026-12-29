@@ -101,6 +101,14 @@ pub const Act.PARTY_IMPORT: u32 = 72
 pub const Act.PARTY_COPY: u32 = 73
 /// Frena la propagación del clic (p. ej. tocar el link en «listo» o pausa no vuelve al juego).
 pub const Act.NOOP: u32 = 74
+/// Opción «Pública» al crear, refrescar la lista, entrar a una pública y publicar/despublicar la abierta.
+pub const Act.PARTY_PUBLIC: u32 = 75
+pub const Act.PUBLIC_REFRESH: u32 = 76
+pub const Act.PUBLIC_JOIN: u32 = 77
+pub const Act.PARTY_SHARE_PUBLIC: u32 = 78
+
+/// Cada cuánto se vuelve a pedir la lista mientras la pestaña «Públicas» está a la vista.
+const PUBLIC_REFRESH_MS: f64 = 10000.0
 
 pub fn act(what: u32, which: u32) -> u32 { what << 16 | which }
 
@@ -155,12 +163,20 @@ pub struct ViewState {
     pub invite: Option<str> = .None
     pub party_size: u32 = 2048
     pub party_pvp: bool = true
+    pub party_public: bool = false
     pub party_busy: bool = false
     pub party_closing: bool = false
     pub party_problem: Option<PartyProblem> = .None
     pub party_notice: str = ""
     pub parties: Vec<SavedParty> = []
     pub parties_loaded: bool = false
+    /// Pestaña «Públicas» en la entrada y lo que contesta el servicio.
+    pub public_tab: bool = false
+    pub public_rooms: Vec<PublicRoom> = []
+    pub public_loaded: bool = false
+    pub public_loading: bool = false
+    pub public_error: PublicListError = .None
+    pub public_next_at: f64 = 0.0
     /// Sala sobre la que se está pidiendo confirmación para borrarla.
     pub party_deleting: Option<str> = .None
     /// Partida propia abierta en esta pestaña.
@@ -273,9 +289,16 @@ priv fn Ui.sync(mut u: Ui, s: UiState, now: f64) {
         u.view.menu_at = 0
         if s.screen == .Entry {
             u.view.hosting = false
+            u.view.public_tab = false
+            u.view.party_public = false
             u.view.party_busy = false
             u.view.party_closing = false
             u.view.party_deleting = .None
+            u.view.public_rooms = []
+            u.view.public_loaded = false
+            u.view.public_loading = false
+            u.view.public_error = .None
+            u.view.public_next_at = 0.0
             u.view.name = u.view.last_name.clone()
             u.view.server = u.view.last_host.clone()
             u.view.password = u.view.last_password.clone()
@@ -346,6 +369,16 @@ pub fn Ui.update(mut u: Ui, s: UiState, now: f64) {
         u.commands.push(.Demolish { piece_id: hold.0 })
         u.commands.push(.ClosePanel)
     }
+    // La lista pública se refresca sola solo mientras su pestaña está a la vista.
+    if s.screen == .Entry && !u.desktop && u.view.has_signal && u.view.public_tab && u.view.invite.is_none() && now >= u.view.public_next_at {
+        u.ask_public(now)
+    }
+}
+
+priv fn Ui.ask_public(mut u: Ui, now: f64) {
+    u.view.public_loading = true
+    u.view.public_next_at = now + PUBLIC_REFRESH_MS
+    u.commands.push(.PartyPublicList)
 }
 
 /// Lo que contestó `/info`. Una respuesta vieja (`seq`) no cuenta.
@@ -413,6 +446,9 @@ pub fn Ui.party_opened(mut u: Ui, ok: bool, data: [u8]) {
             max_players: opened.max_players,
             link_state: .Connecting,
             save_ok: true,
+            public_on: opened.public && local == .None,
+            public_allowed: local == .None,
+            public_error: .None,
         })
         u.view.party_problem = .None
         u.view.party_notice = ""
@@ -459,7 +495,9 @@ pub fn Ui.party_link_updated(mut u: Ui, data: [u8]) {
     let .Some(parsed) = parse_party_link_event(data) else { return }
     let link = if !parsed.1.is_empty() { parsed.1 } else { active.link }
     let local = if parsed.2 != .None { parsed.2 } else { active.local }
-    u.view.party_active = .Some(ActiveParty { link_state: parsed.0, link, local, ..active })
+    let allowed = if parsed.2 != .None { parsed.2 == .None } else { active.public_allowed }
+    let public_on = if allowed { active.public_on } else { false }
+    u.view.party_active = .Some(ActiveParty { link_state: parsed.0, link, local, public_allowed: allowed, public_on, ..active })
 }
 
 pub fn Ui.party_players_updated(mut u: Ui, data: [u8]) {
@@ -471,6 +509,44 @@ pub fn Ui.party_players_updated(mut u: Ui, data: [u8]) {
 pub fn Ui.party_save_updated(mut u: Ui, ok: bool) {
     let .Some(active) = u.view.party_active else { return }
     u.view.party_active = .Some(ActiveParty { save_ok: ok, ..active })
+}
+
+/// Aviso del puente: se pudo (o no) publicar o quitar de la lista.
+pub fn Ui.party_public_updated(mut u: Ui, data: [u8]) {
+    let .Some(active) = u.view.party_active else { return }
+    let .Some(event) = parse_party_public_event(data) else { return }
+    if event.ok {
+        u.view.party_active = .Some(ActiveParty { public_on: event.on, public_error: .None, ..active })
+    } else {
+        u.view.party_active = .Some(ActiveParty {
+            public_on: false,
+            public_error: if event.full { .Full } else { .Failed },
+            ..active
+        })
+    }
+}
+
+/// Contestó `Host.party(PARTY_PUBLIC)`: si no se pudo, se revierte lo optimista.
+pub fn Ui.party_public_set(mut u: Ui, ok: bool, data: [u8]) {
+    let .Some(active) = u.view.party_active else { return }
+    if !ok || !party_public_ok(data) {
+        if active.public_on {
+            u.view.party_active = .Some(ActiveParty { public_on: false, public_error: .Failed, ..active })
+        }
+    }
+}
+
+/// Contestó `Host.party(PARTY_PUBLIC_LIST)`: lista, vacía, sin servicio o error de datos.
+pub fn Ui.party_public_arrived(mut u: Ui, ok: bool, data: [u8]) {
+    u.view.public_loading = false
+    u.view.public_loaded = true
+    if ok && parse_public_rooms(data) is .Some(rooms) {
+        u.view.public_rooms = rooms
+        u.view.public_error = .None
+        return
+    }
+    u.view.public_rooms = []
+    u.view.public_error = if ok { parse_public_list_error(data) } else { .Invalid }
 }
 
 /// 0 = no es un puerto: el programa de escritorio lo rechaza y dice por qué.
@@ -509,7 +585,7 @@ pub fn Ui.event(mut u: Ui, s: UiState, handler: u32, kind: u32, value: [u8], x: 
     let what = handler >> 16
     let which = handler & 0xFFFF
     if what == Act.TAKE_ALL { u.take_all(s) }
-    else if what >= Act.PARTY_SIZE { u.party_event(s, what, which, std.text.from_utf8_lossy(value)) }
+    else if what >= Act.PARTY_SIZE { u.party_event(s, what, which, std.text.from_utf8_lossy(value), now) }
     else if what == Act.PHOTO || what == Act.PHOTO_SET { u.photo_event(s, what, which, kind.to_u8(), std.text.from_utf8_lossy(value)) }
     else if what >= Act.TRADE { u.post_event(s, what, which) }
     else if what >= Act.PAGE { u.page_event(s, what, which) }
@@ -527,13 +603,29 @@ priv fn Ui.entry_event(mut u: Ui, s: UiState, what: u32, which: u32, text: str, 
         Act.TAB => {
             if !u.desktop && !u.view.has_signal { return }
             if u.view.party_busy || u.view.busy { return }
+            if which > 2 || (u.desktop && which == 2) { return }
             u.commands.push(.SetError { error: .None })
             let host = which == 1
-            if host == u.view.hosting { return }
+            let public_tab = !u.desktop && which == 2
+            if host == u.view.hosting && public_tab == u.view.public_tab { return }
             u.view.hosting = host
+            u.view.public_tab = public_tab
             u.view.name = u.view.last_name.clone()
             u.view.server = u.view.last_host.clone()
             u.view.password = u.view.last_password.clone()
+            if public_tab {
+                u.view.party_busy = false
+                u.view.party_problem = .None
+                u.view.party_notice = ""
+                u.view.party_deleting = .None
+                u.view.public_rooms = []
+                u.view.public_loaded = false
+                u.view.public_loading = false
+                u.view.public_error = .None
+                u.view.public_next_at = 0.0
+                u.ask_public(now)
+                return
+            }
             if !host {
                 u.look_up(now)
                 return
@@ -607,7 +699,7 @@ priv fn Ui.entry_event(mut u: Ui, s: UiState, what: u32, which: u32, text: str, 
     }
 }
 
-priv fn Ui.party_event(mut u: Ui, s: UiState, what: u32, which: u32, text: str) {
+priv fn Ui.party_event(mut u: Ui, s: UiState, what: u32, which: u32, text: str, now: f64) {
     if what == Act.NOOP { return }
     if what == Act.PARTY_COPY {
         if u.view.party_active is .Some(active) && !active.link.is_empty() {
@@ -615,7 +707,42 @@ priv fn Ui.party_event(mut u: Ui, s: UiState, what: u32, which: u32, text: str) 
         }
         return
     }
+    if what == Act.PARTY_SHARE_PUBLIC {
+        let .Some(active) = u.view.party_active else { return }
+        if !active.public_allowed { return }
+        let on = !active.public_on
+        u.view.party_active = .Some(ActiveParty { public_on: on, public_error: .None, ..active })
+        u.commands.push(.PartySetPublic { on })
+        return
+    }
+    if what == Act.PARTY_PUBLIC {
+        if s.screen == .Entry && !u.desktop && u.view.page_local == .None { u.view.party_public = text != "0" }
+        return
+    }
+    if what == Act.PUBLIC_REFRESH {
+        if s.screen != .Entry || u.desktop || !u.view.has_signal || !u.view.public_tab { return }
+        u.view.public_error = .None
+        u.ask_public(now)
+        return
+    }
     if s.screen != .Entry || u.desktop || !u.view.has_signal { return }
+    if what == Act.PUBLIC_JOIN {
+        let index = which.to_u64()
+        if index >= u.view.public_rooms.len() { return }
+        let room = u.view.public_rooms[index].id.clone()
+        let name = u.view.name.trim()
+        if name.is_empty() {
+            u.view.invite = .Some(room.clone())
+            u.view.hosting = false
+            u.view.public_tab = false
+            u.commands.push(.SetError { error: .None })
+            return
+        }
+        u.view.last_name = name.clone()
+        u.view.shared = .None
+        u.commands.push(.Enter { name, host: "$ROOM_PREFIX$room", password: "", own: false })
+        return
+    }
     match what {
         Act.PARTY_SIZE => {
             let size = (std.num.parse_u64(text) ?? 0).to_u32()
@@ -636,7 +763,8 @@ priv fn Ui.party_event(mut u: Ui, s: UiState, what: u32, which: u32, text: str) 
             u.view.party_notice = ""
             u.view.party_deleting = .None
             u.view.last_name = name.clone()
-            u.commands.push(.PartyCreate { name: HostText.server_name(name), size, pvp: u.view.party_pvp })
+            let public = u.view.party_public && u.view.page_local == .None
+            u.commands.push(.PartyCreate { name: HostText.server_name(name.clone()), owner: name, size, pvp: u.view.party_pvp, public })
         }
         Act.PARTY_RESUME => {
             if u.view.party_busy { return }
@@ -651,7 +779,7 @@ priv fn Ui.party_event(mut u: Ui, s: UiState, what: u32, which: u32, text: str) 
             u.view.party_notice = ""
             u.view.party_deleting = .None
             u.view.last_name = name.clone()
-            u.commands.push(.PartyResume { room: saved.room.clone() })
+            u.commands.push(.PartyResume { room: saved.room.clone(), owner: name })
         }
         Act.PARTY_EXPORT => {
             if u.view.parties.get_view(which.to_u64()) is .Some(saved) {

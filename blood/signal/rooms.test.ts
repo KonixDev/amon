@@ -11,14 +11,20 @@ import {
   MAX_GUEST_MESSAGES,
   MAX_HOST_MESSAGE_BYTES,
   MAX_JOINS_PER_SEC,
+  MAX_PUBLIC_ROOMS,
   MAX_WAITING_GUESTS,
+  PUBLIC_TTL_MS,
+  PublicDirectory,
   Rooms,
+  cleanPublicText,
   isValidRoom,
+  publicInfo,
   roomOfSecret,
+  validatePublicFields,
 } from './rooms.ts'
-import type { Line } from './rooms.ts'
+import type { Line, PublicFields } from './rooms.ts'
 import { resolveClientFile, startServer } from './serve.ts'
-import worker, { RoomObject } from './worker.ts'
+import worker, { DirectoryObject, RoomObject } from './worker.ts'
 
 class FakeLine implements Line {
   readonly sent: unknown[] = []
@@ -258,15 +264,241 @@ test('serve.ts: /signal/info, archivos solo dentro de --client y rechazo de esca
   }
 })
 
-test('worker.ts: /signal/info y ruteo por sala a Durable Object', async () => {
+function publicFakeFields(extra: Partial<PublicFields> = {}): PublicFields {
+  return { name: 'Partida de Ana', owner: 'Ana', size: 2048, pvp: true, players: 1, max: 8, ...extra }
+}
+
+function roomFromNumber(value: number): string {
+  return roomOfSecret(value.toString(16).padStart(64, '0'))!
+}
+
+test('directorio público: saneo, largo máximo, validación estricta y secreto ignorado', () => {
+  expect(cleanPublicText('  hola\u0000\n\tmundo  ')).toBe('hola mundo')
+  expect(cleanPublicText('a'.repeat(40))).toBe('a'.repeat(24))
+  expect(cleanPublicText('ñandú 🐦'.repeat(10))).toBe(Array.from('ñandú 🐦'.repeat(10)).slice(0, 24).join(''))
+  expect(cleanPublicText('   \u0007 ')).toBeNull()
+  expect(cleanPublicText(123)).toBeNull()
+
+  const valid = validatePublicFields({
+    name: '  Partida   de\u0007 Ana ', owner: ' Ana ', size: 4096, pvp: false, players: 2, max: 8,
+    secret: '00'.repeat(32),
+  })
+  expect(valid).toEqual({ name: 'Partida de Ana', owner: 'Ana', size: 4096, pvp: false, players: 2, max: 8 })
+  expect(JSON.stringify(valid)).not.toContain('secret')
+
+  for (const bad of [
+    null, [], 'texto',
+    { ...publicFakeFields(), name: '   ' },
+    { ...publicFakeFields(), owner: '\u0000\u0007' },
+    { ...publicFakeFields(), name: 5 },
+    { ...publicFakeFields(), size: 8192 },
+    { ...publicFakeFields(), pvp: 'true' },
+    { ...publicFakeFields(), max: 0 },
+    { ...publicFakeFields(), max: 9 },
+    { ...publicFakeFields(), players: 0 },
+    { ...publicFakeFields(), players: 3, max: 2 },
+    { ...publicFakeFields(), players: 1.5 },
+  ]) {
+    expect(validatePublicFields(bad)).toBeNull()
+  }
+})
+
+test('directorio público: alta, baja, TTL, orden, tope y sin secreto', () => {
+  let now = 10_000
+  const directory = new PublicDirectory(() => now)
+  const secretA = '77'.repeat(32)
+  const a = roomOfSecret(secretA)!
+  const b = roomFromNumber(2)
+  const c = roomFromNumber(3)
+
+  expect(directory.publish('no-es-sala', publicFakeFields(), now)).toEqual({ ok: false, code: 'invalid' })
+  expect(directory.publish(a, publicFakeFields({ name: '  ' }), now)).toEqual({ ok: false, code: 'invalid' })
+  expect(directory.publish('abcdefghijklmnop', publicFakeFields({ name: 'Primera' }), now)).toEqual({ ok: true })
+
+  expect(directory.list(now)).toEqual([
+    { id: 'abcdefghijklmnop', name: 'Primera', owner: 'Ana', size: 2048, pvp: true, players: 1, max: 8 },
+  ])
+  expect(JSON.stringify(directory.list(now))).not.toContain(secretA)
+
+  // Actualizar la misma sala suma jugadores y renueva el vencimiento.
+  now += 20_000
+  expect(directory.publish('abcdefghijklmnop', publicFakeFields({ name: 'Primera', players: 4 }), now)).toEqual({ ok: true })
+  expect(directory.list(now).map((r) => r.players)).toEqual([4])
+  // A los 39 s del último latido sigue; a los 40 s vence.
+  now += PUBLIC_TTL_MS - 1_000
+  expect(directory.list(now).length).toBe(1)
+  now += 1_000
+  expect(directory.list(now)).toEqual([])
+  expect(directory.has('abcdefghijklmnop', now)).toBe(false)
+
+  // Orden: más jugadores primero y, a igualdad, por código de sala.
+  now = 100_000
+  const ordered = directory.list(now)
+  expect(ordered.length).toBe(0)
+  directory.publish(c, publicFakeFields({ players: 2 }), now)
+  directory.publish(b, publicFakeFields({ players: 5 }), now)
+  directory.publish(a, publicFakeFields({ players: 2 }), now)
+  const list = directory.list(now)
+  expect(list.map((r) => r.id)).toEqual([b, ...([a, c].sort())])
+  expect(list.map((r) => r.players)).toEqual([5, 2, 2])
+
+  directory.remove(b)
+  expect(directory.list(now).some((r) => r.id === b)).toBe(false)
+  expect(publicInfo(directory, now)).toEqual({ signal: 1, rooms: directory.list(now) })
+
+  // Tope: 150 salas; las existentes se actualizan y la nueva que sobra recibe full.
+  const full = new PublicDirectory(() => now)
+  for (let i = 0; i < MAX_PUBLIC_ROOMS; i++) {
+    expect(full.publish(roomFromNumber(1_000 + i), publicFakeFields(), now)).toEqual({ ok: true })
+  }
+  expect(full.size).toBe(MAX_PUBLIC_ROOMS)
+  expect(full.publish(roomFromNumber(9_999), publicFakeFields(), now)).toEqual({ ok: false, code: 'full' })
+  const existing = roomFromNumber(1_000)
+  expect(full.publish(existing, publicFakeFields({ players: 5 }), now)).toEqual({ ok: true })
+  expect(full.list(now).find((r) => r.id === existing)?.players).toBe(5)
+})
+
+test('presentación: el anfitrión publica, actualiza, da de baja, y sale al cortarse o ser tomada', () => {
+  let now = 50_000
+  const directory = new PublicDirectory(() => now)
+  const rooms = new Rooms(() => now, directory)
+  const secret = '88'.repeat(32)
+  const room = roomOfSecret(secret)!
+  const host = new FakeLine()
+  rooms.heard(room, host, JSON.stringify({ t: 'host', secret }))
+  expect(host.sent).toEqual([{ t: 'ready' }])
+
+  const publicMsg = (extra: Record<string, unknown> = {}) =>
+    JSON.stringify({ t: 'public', secret, name: 'Partida de Ana', owner: 'Ana', size: 2048, pvp: true, players: 1, max: 8, ...extra })
+
+  rooms.heard(room, host, publicMsg())
+  expect(host.sent.at(-1)).toEqual({ t: 'listed', ok: true, on: true })
+  expect(directory.list(now).map((r) => r.id)).toEqual([room])
+  rooms.heard(room, host, publicMsg({ players: 3 }))
+  expect(host.sent.at(-1)).toEqual({ t: 'listed', ok: true, on: true })
+  expect(directory.list(now)[0]?.players).toBe(3)
+
+  // Un intruso con secreto falso no puede publicar ni dar de baja, y no toca la sala del anfitrión.
+  const intruder = new FakeLine()
+  rooms.heard(room, intruder, JSON.stringify({ t: 'public', secret: 'ff'.repeat(32), name: 'Falsa', owner: 'Mala', size: 2048, pvp: true, players: 1, max: 8 }))
+  expect(intruder.closed).toBe(true)
+  const dropIntruder = new FakeLine()
+  rooms.heard(room, dropIntruder, JSON.stringify({ t: 'unpublic', secret: 'ff'.repeat(32) }))
+  expect(dropIntruder.closed).toBe(true)
+  expect(host.closed).toBe(false)
+  expect(directory.list(now)[0]?.name).toBe('Partida de Ana')
+
+  // Un amigo conectado no puede publicar ni dar de baja; se lo corta y la sala sigue publicada.
+  const guest = new FakeLine()
+  rooms.heard(room, guest, JSON.stringify({ t: 'join' }))
+  rooms.heard(room, guest, publicMsg())
+  expect(guest.closed).toBe(true)
+  expect(host.sent.at(-1)).toEqual({ t: 'gone', id: 1 })
+  expect(directory.list(now).length).toBe(1)
+
+  rooms.heard(room, host, JSON.stringify({ t: 'unpublic', secret }))
+  expect(host.sent.at(-1)).toEqual({ t: 'listed', ok: true, on: false })
+  expect(directory.list(now)).toEqual([])
+  expect(host.closed).toBe(false)
+
+  // Cortar al anfitrión da de baja.
+  rooms.heard(room, host, publicMsg())
+  expect(directory.list(now).length).toBe(1)
+  rooms.left(room, host)
+  expect(directory.list(now)).toEqual([])
+
+  // Tomar la sala con el mismo secreto da de baja la lista del anterior.
+  const host1 = new FakeLine()
+  const host2 = new FakeLine()
+  rooms.heard(room, host1, JSON.stringify({ t: 'host', secret }))
+  rooms.heard(room, host1, publicMsg())
+  expect(directory.list(now).length).toBe(1)
+  rooms.heard(room, host2, JSON.stringify({ t: 'host', secret }))
+  expect(host1.closed).toBe(true)
+  expect(host2.sent).toEqual([{ t: 'ready' }])
+  expect(directory.list(now)).toEqual([])
+
+  // Nombre inválido: se rechaza el mensaje y el anfitrión que lo manda se corta.
+  rooms.heard(room, host2, publicMsg({ name: '\u0000\u0007  ' }))
+  expect(host2.closed).toBe(true)
+  expect(directory.list(now)).toEqual([])
+})
+
+test('serve.ts: /signal/public con CORS, no-store, métodos y alta/baja por WebSocket', async () => {
+  const started = startServer({ port: 0 })
+  const base = `http://127.0.0.1:${started.port}`
+  const secret = '99'.repeat(32)
+  const room = roomOfSecret(secret)!
+  try {
+    const empty = await fetch(`${base}/signal/public`)
+    expect(empty.status).toBe(200)
+    expect(empty.headers.get('cache-control')).toBe('no-store')
+    expect(empty.headers.get('access-control-allow-origin')).toBe('*')
+    expect(await empty.json()).toEqual({ signal: 1, rooms: [] })
+
+    const preflight = await fetch(`${base}/signal/public`, { method: 'OPTIONS' })
+    expect(preflight.status).toBe(204)
+    expect(preflight.headers.get('access-control-allow-origin')).toBe('*')
+    expect(preflight.headers.get('access-control-allow-methods')).toContain('GET')
+    expect((await fetch(`${base}/signal/public`, { method: 'POST' })).status).toBe(405)
+    const head = await fetch(`${base}/signal/public`, { method: 'HEAD' })
+    expect(head.status).toBe(200)
+    expect(await head.text()).toBe('')
+
+    const ws = new WebSocket(`ws://127.0.0.1:${started.port}/signal/${room}`)
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => { ws.send(JSON.stringify({ t: 'host', secret })) }
+        ws.onmessage = ({ data }) => {
+          const message = JSON.parse(String(data)) as { t?: string }
+          if (message.t === 'ready') {
+            ws.send(JSON.stringify({ t: 'public', secret, name: 'Partida de Ana', owner: 'Ana', size: 4096, pvp: false, players: 2, max: 8 }))
+          } else if (message.t === 'listed') resolve()
+        }
+        ws.onerror = () => { reject(new Error('ws')) }
+      })
+      const listed = await (await fetch(`${base}/signal/public`)).json()
+      expect(listed).toEqual({
+        signal: 1,
+        rooms: [{ id: room, name: 'Partida de Ana', owner: 'Ana', size: 4096, pvp: false, players: 2, max: 8 }],
+      })
+      expect(JSON.stringify(listed)).not.toContain(secret)
+
+      await new Promise<void>((resolve) => {
+        ws.onmessage = ({ data }) => {
+          const message = JSON.parse(String(data)) as { t?: string; on?: boolean }
+          if (message.t === 'listed' && message.on === false) resolve()
+        }
+        ws.send(JSON.stringify({ t: 'unpublic', secret }))
+      })
+      expect(await (await fetch(`${base}/signal/public`)).json()).toEqual({ signal: 1, rooms: [] })
+    } finally {
+      ws.close()
+    }
+  } finally {
+    await started.stop(true)
+  }
+})
+
+test('worker.ts: /signal/info, /signal/public al DO del directorio y ruteo por sala', async () => {
   const seen: string[] = []
-  const env = {
+  const seenPublic: string[] = []
+  const baseEnv = {
     PAGE: 'https://amon.pages.dev',
     ICE: 'stun:uno.ejemplo:3478, stun:dos.ejemplo:3478',
     ROOMS: {
       idFromName: (name: string) => { seen.push(name); return name },
       get: (id: unknown) => ({
         fetch: async () => new Response(`do:${String(id)}`, { status: 200 }),
+      }),
+    },
+  }
+  const env = {
+    ...baseEnv,
+    PUBLIC: {
+      idFromName: (name: string) => { seenPublic.push(name); return name },
+      get: (id: unknown) => ({
+        fetch: async () => new Response(`public:${String(id)}`, { status: 200 }),
       }),
     },
   }
@@ -280,12 +512,43 @@ test('worker.ts: /signal/info y ruteo por sala a Durable Object', async () => {
 
   const badRes = await worker.fetch(new Request('https://sig.ejemplo/signal/no-vale'), env)
   expect(badRes.status).toBe(404)
+  expect((await worker.fetch(new Request('https://sig.ejemplo/signal/public'), env)).status).toBe(200)
+  expect(seenPublic).toEqual(['public'])
+  expect((await worker.fetch(new Request('https://sig.ejemplo/signal/public'), baseEnv)).status).toBe(200)
 
   const room = ROOM_CODE_VECTORS[0]![1]
   const okRes = await worker.fetch(new Request(`https://sig.ejemplo/signal/${room}`), env)
   expect(okRes.status).toBe(200)
   expect(await okRes.text()).toBe(`do:${room}`)
   expect(seen).toEqual([room])
+
+  // El DO del directorio valida en el borde y contesta la lista a GET/HEAD sin cache.
+  const directory = new DirectoryObject()
+  const at = Date.now()
+  const publish = await directory.fetch(new Request('https://dir.internal/internal/publish', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ id: room, at, fields: publicFakeFields({ size: 4096, players: 2 }) }),
+  }))
+  expect(publish.status).toBe(200)
+  expect(await publish.json()).toEqual({ ok: true })
+  const list = await directory.fetch(new Request('https://dir.internal/signal/public'))
+  expect(list.status).toBe(200)
+  expect(list.headers.get('cache-control')).toBe('no-store')
+  expect(list.headers.get('access-control-allow-origin')).toBe('*')
+  expect(await list.json()).toEqual({
+    signal: 1,
+    rooms: [{ id: room, name: 'Partida de Ana', owner: 'Ana', size: 4096, pvp: true, players: 2, max: 8 }],
+  })
+  expect((await directory.fetch(new Request('https://dir.internal/internal/publish', { method: 'POST', body: 'no-json' }))).status).toBe(400)
+  expect((await directory.fetch(new Request('https://dir.internal/internal/publish', {
+    method: 'POST', body: JSON.stringify({ id: 'corta', at, fields: publicFakeFields() }),
+  }))).status).toBe(400)
+  const remove = await directory.fetch(new Request('https://dir.internal/internal/remove', {
+    method: 'POST', body: JSON.stringify({ id: room }),
+  }))
+  expect(await remove.json()).toEqual({ ok: true })
+  expect(await (await directory.fetch(new Request('https://dir.internal/signal/public'))).json()).toEqual({ signal: 1, rooms: [] })
 })
 
 test('presentación: rechazo en onHost/onTo/onDrop limpia estado al instante y sockets ociosos vencen en sweep', () => {
