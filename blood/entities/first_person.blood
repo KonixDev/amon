@@ -113,9 +113,10 @@ pub struct ArmRig {
     pub hold: Hold
     pub sights: Sights
     tip: amon.gfx.Vec3
-    /// Hombro, codo y muñeca izquierdos, y los dedos con su pose abierta.
+    /// Hombro, codo y muñeca izquierdos, los 16 dedos y dónde queda la palma izquierda en `still`.
     pub left: [u64; 3] = [0; 3]
-    fingers: Vec<(u64, amon.gfx.Quat)> = []
+    left_fingers: [u64; 16] = [0; 16]
+    pub left_palm: SwingPose = SwingPose { at: amon.gfx.Vec3 {}, turn: amon.gfx.Quat {} }
     /// Las piezas que quedan distintas con el arma vacía, y cómo: los clips de sacarla y guardarla la traen siempre cargada.
     bare: Vec<(u64, amon.gfx.Transform)> = []
     /// Las balas, y si van en el cargador o en la recámara.
@@ -161,11 +162,10 @@ pub fn ArmRig.make(item: u8, spec: ArmSpec, move model: amon.gfx.Model) -> Optio
         let .Some(at) = bone_named(model, name) else { return .None }
         left[k] = at
     }
+    let left_fingers: [u64; 16] = [0; 16]
+    for k in 0..FINGERS { left_fingers[k] = bone_named(model, "L_${FINGER_NAMES[k]}") ?? 0 }
     let figure = amon.gfx.Figure.new(model)
-    let _ = figure.add(amon.gfx.Action { clip: clips[FP_RELOAD], playing: true, speed: 0.0, time: model.clips[clips[FP_RELOAD]].duration * spec.open })
-    figure.update(model, 0.0)
-    let fingers: Vec<(u64, amon.gfx.Quat)> = []
-    for i in 0..model.nodes.len() { if i != left[2] && model.under(i, left[2]) { fingers.push((i, figure.local[i].rotation)) } }
+    let _ = figure.add(amon.gfx.Action { clip: clips[FP_IDLE], playing: true, speed: 0.0, time: 0.0 })
     let bare: Vec<(u64, amon.gfx.Transform)> = []
     if clips[FP_BARE] != clips[FP_IDLE] {
         figure.actions[0].clip = clips[FP_BARE]
@@ -202,7 +202,10 @@ pub fn ArmRig.make(item: u8, spec: ArmSpec, move model: amon.gfx.Model) -> Optio
     let sights = Sights { rear: back.point(a), front: back.point(b) }
     let tip = back.point(mouth)
     let hold = held_by(spec, sights, tip)
-    .Some(ArmRig { item, spec, model, figure, clips, gun, frame: root.inverse().mul(still), still, hold, sights, tip, left, fingers, bare, rounds })
+    let inside = left_palm_in_wrist()
+    let palm_local = back.mul(figure.world[left[2]].mul(amon.gfx.Mat4.compose(inside.at, inside.turn, ONE)))
+    let left_palm = SwingPose { at: palm_local.position(), turn: palm_local.decompose().rotation }
+    .Some(ArmRig { item, spec, model, figure, clips, gun, frame: root.inverse().mul(still), still, hold, sights, tip, left, left_fingers, left_palm, bare, rounds })
 }
 /// En la cadera, donde dice la planilla; apuntando, con el alza a `eye` del ojo.
 priv fn held_by(spec: ArmSpec, sights: Sights, tip: amon.gfx.Vec3) -> Hold {
@@ -217,9 +220,9 @@ priv fn bone_named(m: amon.gfx.Model, name: str) -> Option<u64> {
     .None
 }
 /// Las que ya tiene un arma, para que `View` las use.
-pub fn ArmRig.known(g: ArmRig) -> KnownArm { KnownArm { item: g.item, spec: g.spec, hold: g.hold } }
+pub fn ArmRig.known(g: ArmRig) -> KnownArm { KnownArm { item: g.item, spec: g.spec, hold: g.hold, left_palm: g.left_palm } }
 @derive(Copy)
-pub struct KnownArm { pub item: u8, pub spec: ArmSpec, pub hold: Hold }
+pub struct KnownArm { pub item: u8, pub spec: ArmSpec, pub hold: Hold, pub left_palm: SwingPose }
 
 pub fn ArmRig.length(g: ArmRig, clip: u64) -> f64 { g.model.clips[g.clips[clip]].duration }
 
@@ -234,8 +237,9 @@ fn ArmRig.wanted(g: ArmRig, v: View) -> (u64, f64) {
     if v.since < g.length(shot) { return (shot, v.since) }
     if v.draw < 1.0 { return (FP_DRAW, v.draw * g.length(FP_DRAW)) }
     let still = if v.loaded == 0 && g.clips[FP_BARE] != g.clips[FP_IDLE] { FP_BARE } else { FP_IDLE }
-    let round = g.length(still)
-    (still, if round > 0.0 { g.clock % round } else { 0.0 })
+    // En reposo se mantiene la pose base del clip: `View` ya aporta respiración, balanceo e inercia,
+    // evitando el bucle repetitivo de los clips `idle` de los modelos donde los dedos tocan/ajustan el arma.
+    (still, 0.0)
 }
 
 /// Un cuadro, con `View` ya avanzada.
@@ -304,24 +308,38 @@ priv fn copy_pose(from: Vec<amon.gfx.Transform>, mut to: Vec<amon.gfx.Transform>
     for t in from { to.push(t) }
 }
 
-/// La izquierda suelta el arma y hace el gesto (`touches.blood`). Se corre lo mismo que se corre la mano libre desde el arma: al
-/// empezar y al terminar está justo donde la dejó el clip.
+/// La izquierda suelta el arma y hace el gesto (`touches.blood`). Convierte la palma pedida en muñeca real con
+/// `left_palm_in_wrist()` (la misma base de `arms.glb`), y adopta la forma de dedos del gesto (`FLAT`, `HOOK`, `FIST`…).
+/// Al volver (`free.open -> 0`), ancla la vuelta a la palma del clip activo para que un corte hacia recarga o disparo
+/// llegue sin salto al hueso del clip.
 priv fn ArmRig.reach_out(mut g: ArmRig, v: View, free: HandSeen) {
-    let home = v.hand_home()
-    let turn = free.at.turn.mul(home.turn.invert())
+    let inside = left_palm_in_wrist()
     let from = g.place.mul(g.figure.world[g.left[2]])
-    let to = from.position().sub(home.at).rotate(turn).add(free.at.at)
-    let gone = (to.distance(from.position()) / 0.12).min(1.0)
+    let from_rot = from.decompose().rotation
+    let cur_palm = SwingPose { at: from.point(inside.at), turn: from_rot.mul(inside.turn).normalize() }
+    let home = v.hand_home()
+    let stay = 1.0 - free.open
+    let d_at = cur_palm.at.sub(home.at).scale(stay)
+    let d_rot = amon.gfx.Quat {}.slerp(cur_palm.turn.mul(home.turn.invert()).normalize(), stay)
+    let palm_at = free.at.at.add(d_at)
+    let palm_turn = d_rot.mul(free.at.turn).normalize()
+    let wrist_rot = palm_turn.mul(inside.turn.invert()).normalize()
+    let to = palm_at.sub(inside.at.rotate(wrist_rot))
+    let gone = free.open.max((to.distance(from.position()) / 0.12).min(1.0))
     if gone <= 0.0 {
         g.wrung = 0.0
         return
     }
-    for (node, open) in g.fingers { g.figure.local[node].rotation = g.figure.local[node].rotation.slerp(open, gone) }
+    let pose_fingers = shape_fingers(shape_key(free.shape).pose)
+    for k in 0..FINGERS {
+        let node = g.left_fingers[k]
+        if node != 0 { g.figure.local[node].rotation = g.figure.local[node].rotation.slerp(mirrored(pose_fingers[k]), free.open) }
+    }
     let back = g.place.inverse()
-    g.bend(back.point(to), back.decompose().rotation.mul(turn).mul(from.decompose().rotation).normalize())
+    g.bend(back.point(to), back.decompose().rotation.mul(wrist_rot).normalize())
 }
 
-/// Lleva la muñeca izquierda a un lugar del archivo, con ese giro. El codo dobla para donde venía; si no llega, se adelanta el hombro.
+/// Lleva la muñeca izquierda a un lugar del archivo, con ese giro. El codo cae hacia abajo y afuera; si no llega, se adelanta el hombro.
 fn ArmRig.bend(mut g: ArmRig, target: amon.gfx.Vec3, turn: amon.gfx.Quat) {
     let shoulder_at = g.left[0]
     let elbow_at = g.left[1]
@@ -346,6 +364,15 @@ fn ArmRig.bend(mut g: ArmRig, target: amon.gfx.Vec3, turn: amon.gfx.Quat) {
     let was = wrist.sub(shoulder).normalize()
     let out = elbow.sub(shoulder)
     out = out.add_scaled(was, -out.dot(was)).rotate(amon.gfx.Quat.from_unit_vectors(was, along))
+    // Mantiene el codo abajo y hacia afuera: evita que se invierta hacia arriba delante del ojo al abrir/forzar cofres.
+    let natural = g.place.inverse().direction(amon.gfx.vec3(-0.65, -1.0, 0.25))
+    let nat = natural.add_scaled(along, -natural.dot(along))
+    if nat.length() > 1e-4 {
+        let nat_dir = nat.normalize()
+        let cur_dir = if out.length() > 1e-4 { out.normalize() } else { nat_dir }
+        let blend_nat = if cur_dir.dot(nat_dir) < 0.35 { 0.75 } else { 0.35 }
+        out = cur_dir.lerp(nat_dir, blend_nat)
+    }
     out = out.add_scaled(along, -out.dot(along))
     out = if out.length() > 1e-4 { out.normalize() } else { amon.gfx.vec3(0.0, -1.0, 0.0) }
     let x = (upper * upper - lower * lower + far * far) / (2.0 * far)

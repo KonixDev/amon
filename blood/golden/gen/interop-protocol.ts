@@ -98,7 +98,7 @@ const unit3: Kind<Vec3> = {
     const angle = real(0, 6.28)
     const y = real(-1, 1)
     const flat = Math.sqrt(1 - y * y)
-    return { x: Math.cos(angle) * flat, y, z: Math.sin(angle) * flat }
+    return { x: Math.fround(Math.cos(angle) * flat), y: Math.fround(y), z: Math.fround(Math.sin(angle) * flat) }
   },
   odd: () => ({ x: 0, y: pick([0, NaN, 1.0004, 1.0006, 0.9996, 0.9994, Infinity, -1]), z: pick([0, 0, 0.6]) }),
 }

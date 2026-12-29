@@ -20,10 +20,16 @@ const turn = ({ x, y, z, w }: Quaternion): string => [x, y, z].map((n) => whole(
 const fingers = (bones: Hand['bones']): string => FINGERS.map((bone) => { const one = bones.get(bone); if (!one) throw new Error(`Falta ${bone}`); return turn(one) }).join(', ')
 const seat = ({ position, rotation }: Pose): string => `${spot(position)}, ${turn(rotation)}`
 
+const stable = (_key: string, value: unknown): unknown => {
+  if (typeof value !== 'number') return value
+  const out = Math.round(value * 10000)
+  return out === 0 ? 0 : out
+}
+
 /** De qué planilla y de qué cuenta salió: si cambian sin rehacerla, una prueba lo dice. Los modelos no entran: eso se mide. */
 export async function mark(): Promise<string> {
   const code = await Promise.all(['grasp', 'solve'].map((name) => Bun.file(join(import.meta.dir, `firstperson/${name}.ts`)).text()))
-  return new Bun.CryptoHasher('sha256').update(JSON.stringify([HOLDS, SAME, SHAPES])).update(code.join('')).digest('hex').slice(0, 16)
+  return new Bun.CryptoHasher('sha256').update(JSON.stringify([HOLDS, SAME, SHAPES], stable)).update(code.join('')).digest('hex').slice(0, 16)
 }
 /** Lee un renglón de lo escrito: la palma como derecha y sus dedos. */
 export function readRow(line: string): { which: number; palm: Pose; bones: Map<string, Quaternion> } {

@@ -32,6 +32,8 @@ const items = (v: readonly number[]): string => list(v, n)
 const queue = (v: readonly CraftJob[]): string => list(v, (job) => `${n(job.item)} ${n(job.count)} ${f(job.leftMs)}`)
 const fire = (v: FireState): string => `${n(v.slot)} ${n(v.item)} ${f(v.readyAt)} ${option(v.reloadAt, f)}`
 const vec = (v: Vec3): string => `${f(v.x)} ${f(v.y)} ${f(v.z)}`
+const clean = (v: number): number => (Math.abs(v) < 1e-9 ? 0 : Math.fround(v))
+const cleanAt = (t: Transform): Transform => ({ x: clean(t.x), y: clean(t.y), z: clean(t.z), yaw: clean(t.yaw) })
 const transform = (v: Transform, num = f): string => [v.x, v.y, v.z, v.yaw].map(num).join(' ')
 const placed = (p: PlacedPiece): string => `${n(p.id)} ${n(p.piece)} ${vec(p.pos)} ${f(p.yaw)} ${n(p.state ?? 0)}`
 type Amounts = ReturnType<typeof game.upkeepPerHour>
@@ -427,9 +429,9 @@ class Work {
   constructor(readonly id: number, readonly terrain: Terrain, readonly loose: readonly Collider[] = []) {}
 
   put(piece: PieceKind, target: number, socket: number, at?: Transform, state = 0): number {
-    const where = at ?? game.socketTransform(piece, this.get(target), socket)
-    if (!where) throw new Error(`obra ${this.id}: ${piece} no encastra en ${target}/${socket}`)
-    const { x, y, z, yaw } = where
+    const raw = at ?? game.socketTransform(piece, this.get(target), socket)
+    if (!raw) throw new Error(`obra ${this.id}: ${piece} no encastra en ${target}/${socket}`)
+    const { x, y, z, yaw } = at ? raw : cleanAt(raw)
     const placedPiece = { id: this.pieces.size + 1, piece, pos: { x, y, z }, yaw, state }
     this.pieces.set(placedPiece.id, placedPiece)
     this.structures.add(placedPiece)
@@ -544,7 +546,7 @@ function buildings(cases: Cases, rand: Rand): void {
   const nudges = [[0.04, 0, 0], [0.07, 0, 0], [0, 0.04, 0], [0, 0.07, 0], [0, 0, 0.04], [0, 0, -0.07], [0.2, 0.1, 0]] as const
   nudges.forEach(([dx, dy, dz], i) => {
     const base = shifted.put(K.Foundation, 0, 0, { x: i * 9, y: 0, z: 0, yaw: 0 })
-    const nudge = (at: Transform): Transform => ({ x: Math.fround(at.x + dx), y: Math.fround(at.y + dy), z: Math.fround(at.z + dz), yaw: at.yaw })
+    const nudge = (at: Transform): Transform => ({ x: Math.fround(at.x + dx), y: Math.fround(at.y + dy), z: Math.fround(at.z + dz), yaw: clean(at.yaw) })
     const wall = shifted.put(K.Wall, 0, 0, nudge(game.socketTransform(K.Wall, shifted.get(base), 0)!))
     shifted.put(K.Floor, 0, 0, nudge(game.socketTransform(K.Floor, shifted.get(wall), 4)!))
     shifted.put(K.LargeBox, 0, 0, { x: i * 9, y: Math.fround(0.3 + [0, 0.02, 0.029, 0.031, -0.02, 0.05, 0.1][i]!), z: 0.4, yaw: 0 })
@@ -628,7 +630,7 @@ function buildings(cases: Cases, rand: Rand): void {
       }))
       if (options.length === 0) continue
       const { piece, at } = rand.pick(options)
-      const where = i % 5 === 0 ? { ...at, x: at.x + rand.pick([0.04, 0.06, 0.3]) } : at
+      const where = cleanAt(i % 5 === 0 ? { ...at, x: at.x + rand.pick([0.04, 0.06, 0.3]) } : at)
       cases.add('Structures.at', [n(w.id), n(piece), transform(where)], [n(w.structures.at(piece, where))])
     }
     cases.add('Structures.at', [n(w.id), n(K.Foundation), transform({ x: 50, y: 0, z: 50, yaw: 0 })], ['100'])
@@ -664,7 +666,7 @@ function buildings(cases: Cases, rand: Rand): void {
       const options = structure.flatMap((piece) => everySocket.flatMap((socket) => (game.socketTransform(piece, target, socket) ? [{ piece, socket }] : [])))
       if (options.length === 0) continue
       const { piece, socket } = rand.pick(options)
-      const at = game.socketTransform(piece, target, socket)!
+      const at = cleanAt(game.socketTransform(piece, target, socket)!)
       const near = { x: at.x + rand.between(-1.5, 1.5), y: at.y + rand.pick([0, 0.3, -1]), z: at.z + rand.between(-1.5, 1.5) }
       const builder = i % 12 === 0 ? { ...near, x: near.x + 7 } : near
       const players = i % 4 === 0 ? [{ ...near, crouching: rand.chance(0.5) }, { ...near, x: near.x + 1, crouching: false }] : []
@@ -681,9 +683,10 @@ function buildings(cases: Cases, rand: Rand): void {
       const target = rand.pick(built)
       const c = rand.pick(game.pieceColliders(target))
       const explosive = game.EXPLOSIVES[piece]
-      const pos = c.kind === 'box' && explosive
+      const rawPos = c.kind === 'box' && explosive
         ? { x: c.x + Math.sin(c.yaw) * (c.hz + rand.pick([0, 0.01, 0.05])), y: c.y, z: c.z + Math.cos(c.yaw) * (c.hz + rand.pick([0, 0.01])) }
         : { x: c.x + rand.between(-0.6, 0.6), y: c.y + c.hy + rand.pick([0, 0.02, -0.02, 0.2, 0.31, -0.31]), z: c.z + rand.between(-0.6, 0.6) }
+      const pos = { x: clean(rawPos.x), y: clean(rawPos.y), z: clean(rawPos.z) }
       place(w, onto(piece, target.id, pos, 255, rand.between(-4, 4)))
     }
     // Piezas sueltas en el terreno.

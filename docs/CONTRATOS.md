@@ -341,29 +341,29 @@ Torch 10/900, Rock 15/900, StoneHatchet 24/800, StonePickaxe 24/900, MetalHatche
 Cola de 8. Se paga al encolar; cancelar devuelve lo no fabricado. La mesa (nivel ≥ el pedido, a menos de 4 m, sin pared en el medio) se exige al encolar. Lo terminado va al inventario; si no entra, a una bolsa a los pies. Al morir se cancela y lo devuelto va a la bolsa; al desconectarse, al inventario (si no entra, bolsa).
 Aprender: parado junto a una mesa de nivel ≥ el del objeto, pagando chatarra. Se guarda por jugador y no se pierde al morir.
 
-`RECIPES` (item: rinde · costo · segundos · nivel de mesa · chatarra para aprender, 0 = de fábrica)
+`RECIPES` (item: rinde · costo · segundos · nivel de mesa · chatarra para aprender, 0 = de fábrica; en Blood se equilibraron costos, rindes y tiempos — ver detalle completo en `blood/CONTRATOS.md`, «Equilibrio de recursos, primera persona e ítems en mano»)
 ```
-BuildingPlan 1 · 20 Wood · 3 · 0 · 0            Hammer 1 · 60 Wood · 5 · 0 · 0
-StoneHatchet 1 · 100 Wood 50 Stone · 10 · 0 · 0  StonePickaxe 1 · 100 Wood 50 Stone · 10 · 0 · 0
-Torch 1 · 30 Wood 1 Cloth · 3 · 0 · 0            Spear 1 · 200 Wood · 10 · 0 · 0
-Bow 1 · 200 Wood 30 Cloth · 15 · 0 · 0           Arrow 2 · 25 Wood 10 Stone · 3 · 0 · 0
-Bandage 1 · 5 Cloth · 4 · 0 · 0                  Campfire 1 · 100 Wood · 5 · 0 · 0
-SmallBox 1 · 120 Wood · 5 · 0 · 0                SleepingBag 1 · 30 Cloth · 8 · 0 · 0
-ToolCupboard 1 · 400 Wood · 10 · 0 · 0           Furnace 1 · 200 Stone 100 Wood · 15 · 0 · 0
-Workbench1 1 · 300 Wood 60 Scrap · 20 · 0 · 0    Metal y SulfurPowder: no se fabrican, salen del horno
-CodeLock 1 · 60 Metal · 10 · 1 · 20              Lantern 1 · 40 Metal · 8 · 1 · 0
-LargeBox 1 · 250 Wood 50 Metal · 8 · 1 · 20      MetalHatchet 1 · 100 Wood 75 Metal · 15 · 1 · 40
-MetalPickaxe 1 · 100 Wood 100 Metal · 15 · 1 · 40  Machete 1 · 90 Metal · 12 · 1 · 30
-Gunpowder 10 · 20 Charcoal 20 SulfurPowder · 4 · 1 · 0  PipePistol 1 · 60 Metal 40 Wood · 15 · 1 · 30
-Shell 2 · 10 Metal 5 Gunpowder · 3 · 1 · 0       Crossbow 1 · 200 Wood 75 Metal 20 Cloth · 15 · 1 · 50
-Syringe 1 · 15 Cloth 10 Metal 10 Scrap · 8 · 1 · 60
-Workbench2 1 · 400 Wood 200 Metal 200 Scrap · 30 · 1 · 0
-Pistol9mm 1 · 180 Metal 30 Scrap · 25 · 2 · 100  Ammo9mm 4 · 10 Metal 5 Gunpowder · 3 · 1 · 40
-Shotgun 1 · 150 Metal 100 Wood 30 Scrap · 25 · 2 · 100  HomemadeBomb 1 · 60 Gunpowder 40 Metal 10 Cloth · 15 · 2 · 100
-Medkit 1 · 20 Cloth 2 Syringe 20 Scrap · 12 · 2 · 80  Ammo762 3 · 15 Metal 8 Gunpowder · 4 · 2 · 80
-Workbench3 1 · 500 Metal 500 Scrap · 40 · 2 · 0
-Smg 1 · 300 Metal 80 Scrap · 30 · 3 · 200        BoltRifle 1 · 350 Metal 100 Wood 100 Scrap · 30 · 3 · 250
-ExplosiveCharge 1 · 200 Gunpowder 100 Metal 50 Scrap · 30 · 3 · 300
+BuildingPlan 1 · 15 Wood · 2 · 0 · 0            Hammer 1 · 40 Wood · 4 · 0 · 0
+StoneHatchet 1 · 60 Wood 40 Stone · 8 · 0 · 0    StonePickaxe 1 · 60 Wood 40 Stone · 8 · 0 · 0
+Torch 1 · 20 Wood 2 Cloth · 3 · 0 · 0            Spear 1 · 120 Wood · 8 · 0 · 0
+Bow 1 · 120 Wood 20 Cloth · 10 · 0 · 0           Arrow 4 · 20 Wood 10 Stone · 3 · 0 · 0
+Bandage 1 · 4 Cloth · 3 · 0 · 0                  Campfire 1 · 60 Wood · 4 · 0 · 0
+SmallBox 1 · 80 Wood · 4 · 0 · 0                 SleepingBag 1 · 20 Cloth · 6 · 0 · 0
+ToolCupboard 1 · 250 Wood · 8 · 0 · 0            Furnace 1 · 120 Stone 60 Wood · 10 · 0 · 0
+Workbench1 1 · 200 Wood 40 Scrap · 15 · 0 · 0    Metal y SulfurPowder: no se fabrican, salen del horno
+CodeLock 1 · 40 Metal · 8 · 1 · 15               Lantern 1 · 30 Metal · 6 · 1 · 0
+LargeBox 1 · 160 Wood 35 Metal · 6 · 1 · 15      MetalHatchet 1 · 70 Wood 50 Metal · 10 · 1 · 30
+MetalPickaxe 1 · 70 Wood 65 Metal · 10 · 1 · 30  Machete 1 · 60 Metal · 10 · 1 · 25
+Gunpowder 10 · 15 Charcoal 15 SulfurPowder · 3 · 1 · 0  PipePistol 1 · 45 Metal 30 Wood · 12 · 1 · 25
+Shell 4 · 10 Metal 8 Gunpowder · 3 · 1 · 0       Crossbow 1 · 140 Wood 50 Metal 15 Cloth · 12 · 1 · 40
+Syringe 1 · 12 Cloth 10 Metal 10 Scrap · 6 · 1 · 45
+Workbench2 1 · 280 Wood 140 Metal 140 Scrap · 25 · 1 · 0
+Pistol9mm 1 · 120 Metal 25 Scrap · 20 · 2 · 75   Ammo9mm 6 · 12 Metal 6 Gunpowder · 3 · 1 · 30
+Shotgun 1 · 110 Metal 70 Wood 25 Scrap · 20 · 2 · 75  HomemadeBomb 1 · 45 Gunpowder 30 Metal 10 Cloth · 12 · 2 · 75
+Medkit 1 · 15 Cloth 2 Syringe 20 Scrap · 10 · 2 · 60  Ammo762 6 · 18 Metal 10 Gunpowder · 4 · 2 · 60
+Workbench3 1 · 350 Metal 350 Scrap · 30 · 2 · 0
+Smg 1 · 200 Metal 60 Scrap · 25 · 3 · 150        BoltRifle 1 · 240 Metal 80 Wood 75 Scrap · 25 · 3 · 175
+ExplosiveCharge 1 · 140 Gunpowder 70 Metal 50 Scrap · 25 · 3 · 200
 ```
 **Hornos** (`stepOven(piece, slots, on, elapsedMs)` puro, llamado una vez por segundo): Campfire 4 casillas, Furnace 6. Encendido gasta 1 Wood cada 2 s y da 0,7 Charcoal de promedio (determinista). Furnace: cada 2 s, 1 MetalOre → 1 Metal y 1 Sulfur → 1 SulfurPowder por cada pila distinta. Campfire solo quema (calor y luz). Sin madera o sin lugar para la salida, se apaga; la tanda que no entra no gasta nada.
 **Contenedores:** SmallBox 12, LargeBox 30, ToolCupboard 24, Campfire 4, Furnace 6, Recycler 12 (0–5 entrada, 6–11 salida), ScrapCrate 6. El inventario propio sigue en 30.
@@ -374,7 +374,7 @@ El lugar sale de la semilla (en seco, a nivel, sin árboles, rocas ni construcci
 
 ## 14. Construcción
 Se construye con BuildingPlan en la mano, siempre en Twig (la puerta, en Wood). El martillo mejora, repara y demuele. Mejorar va a cualquier nivel superior pagando el costo entero del nuevo.
-Costo base por nivel: Twig 20 Wood · Wood 120 Wood · Stone 180 Stone · Metal 120 Metal. Vida: 10 / 250 / 500 / 1000. Factor de costo: Foundation 1, FoundationTri 0,5, Wall 1, HalfWall 0,5, DoorFrame 0,8, WindowFrame 0,8, Floor 0,5, FloorTri 0,25, Roof 1, Stairs 1 (redondeo hacia arriba). Puerta: Wood 60 Wood / 200 de vida, Metal 80 Metal / 800; no tiene otros niveles.
+Costo base por nivel en Blood (en TypeScript congelado: 20 / 120 / 180 / 120 y puerta 60 / 80): Twig 15 Wood · Wood 80 Wood · Stone 120 Stone · Metal 80 Metal. Vida: 10 / 250 / 500 / 1000. Factor de costo: Foundation 1, FoundationTri 0,5, Wall 1, HalfWall 0,5, DoorFrame 0,8, WindowFrame 0,8, Floor 0,5, FloorTri 0,25, Roof 1, Stairs 1 (redondeo hacia arriba). Puerta: Wood 50 Wood / 200 de vida, Metal 60 Metal / 800; no tiene otros niveles.
 Vida de colocables: SmallBox 150, LargeBox 300, SleepingBag 100, ToolCupboard 200, Campfire 100, Furnace 300, mesas 400, Lantern 50, explosivos 100. Las del mundo no se rompen.
 **Reparar** cuesta la mitad del costo del nivel por la proporción de vida que falta, no antes de 30 s del último daño. **Demoler** (martillo): solo autorizados y durante 10 minutos desde que se puso; no devuelve nada. **Levantar** (`PickUp`): colocables vacíos, autorizados o dueño; vuelve al inventario.
 

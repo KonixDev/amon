@@ -24,6 +24,8 @@ function f(...values: number[]): string {
     return `x${view.getBigUint64(0).toString(16).padStart(16, '0')}`
   }).join(' ')
 }
+const clean = (v: number): number => (Math.abs(v) < 1e-9 ? 0 : Math.fround(v))
+function near(...values: number[]): string { return f(...values.map(clean)) }
 const b = (v: boolean): string => (v ? '1' : '0')
 
 let seed = 20261
@@ -77,7 +79,7 @@ for (let n = 0; n < 36 * times; n++) {
   for (let i = 0; i < LIFE; i++) {
     if (i % 12 === 0) {
       // Casi siempre hacia el medio, donde hay con qué chocar.
-      yaw = chance(0.7) ? Math.atan2(s.x, s.z) + r(-1.2, 1.2) : r(-4, 4)
+      yaw = chance(0.7) ? clean(Math.atan2(s.x, s.z)) + r(-1.2, 1.2) : r(-4, 4)
       if (chance(0.05)) yaw *= 1e6
       buttons = chance(0.8) ? Button.Forward : next() & 15
       if (chance(0.6)) buttons |= Button.Run
@@ -93,7 +95,7 @@ for (let n = 0; n < 36 * times; n++) {
 
 const KINDS = { none: 0, terrain: 1, cylinder: 2, box: 3, player: 4 } as const
 const result = (better: boolean, hit: RayHit): string => (hit.kind === 'none' ? '0 0'
-  : `${b(better)} ${KINDS[hit.kind]} ${hit.id} ${f(hit.distance, hit.x, hit.y, hit.z, hit.nx, hit.ny, hit.nz)}`)
+  : `${b(better)} ${KINDS[hit.kind]} ${hit.id} ${near(hit.distance, hit.x, hit.y, hit.z, hit.nx, hit.ny, hit.nz)}`)
 const rayText = (ray: Ray): string => f(ray.ox, ray.oy, ray.oz, ray.dx, ray.dy, ray.dz, ray.max)
 
 const ray = createRay()
@@ -115,6 +117,9 @@ for (let n = 0; n < 1000 * times; n++) {
   } else {
     const [yaw, pitch, max] = [r(-7, 7), r(-1.5, 1.5), r(2, 60)]
     setRayFromView(ray, ...from, yaw, pitch, max)
+    ray.dx = clean(ray.dx)
+    ray.dy = clean(ray.dy)
+    ray.dz = clean(ray.dz)
     lines.push(`ray_from_view ${f(...from, yaw, pitch, max)} = ${rayText(ray)}`)
   }
   // Cada consulta usa el rayo del renglón anterior.
