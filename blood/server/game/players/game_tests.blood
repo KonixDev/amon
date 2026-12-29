@@ -611,3 +611,498 @@ test "administrador: llamarse como el número o como un objeto no se queda con l
     gt_ticks(mut h, 1)
     assert gt_has(h, c, amon.protocol.ItemId.STONE) == 3
 }
+
+priv fn gt_admin_order(mut h: Gt, c: u32, action: u8, target: u32, a: u32, b: u32, x: f64, z: f64, text: str) {
+    gt_say(mut h, c, .Admin { action, target, a, b, x, z, text: text.clone() })
+}
+
+priv fn gt_last_admin_state(h: Gt, c: u32) -> Option<amon.protocol.ServerMessage> {
+    let last: Option<amon.protocol.ServerMessage> = .None
+    for m in h.clients[c - 1].inbox { if m is .AdminState { .. } { last = .Some(m.clone()) } }
+    last
+}
+
+priv fn gt_last_system_chat(h: Gt, c: u32) -> str {
+    let last = ""
+    for m in h.clients[c - 1].inbox {
+        if m is .ChatMsg { text, kind, .. } && kind == amon.protocol.ChatKind.SYSTEM { last = text.clone() }
+    }
+    last
+}
+
+priv fn gt_admin_results(h: Gt, c: u32) -> Vec<(u8, u8)> {
+    let out: Vec<(u8, u8)> = []
+    for m in h.clients[c - 1].inbox { if m is .ActionResult { action, code } { out.push((action, code)) } }
+    out
+}
+
+test "panel admin: al entrar llegan AdminState según rol y se actualiza al entrar y salir" {
+    let admin_id = identity_of(gt_token(1))[0..16].clone()
+    let h = gt_with(Config { test_kit: false, admins: [admin_id], ..gt_config() }, Saved {})
+    let a = gt_join_loud(mut h, "Ana", 1, 0.0, 0.0)
+    let aid = gt_id(h, a)
+    assert gt_last_admin_state(h, a) == .Some(.AdminState {
+        is_admin: true, god: false, flying: false,
+        players: [amon.protocol.AdminPlayer { id: aid, name: "Ana", flying: false, god: false }],
+    })
+    gt_clear(mut h, a)
+    let b = gt_join_loud(mut h, "Beto", 2, 3.0, 0.0)
+    let bid = gt_id(h, b)
+    assert gt_last_admin_state(h, b) == .Some(.AdminState { is_admin: false, god: false, flying: false, players: [] })
+    assert gt_last_admin_state(h, a) == .Some(.AdminState {
+        is_admin: true, god: false, flying: false,
+        players: [
+            amon.protocol.AdminPlayer { id: aid, name: "Ana", flying: false, god: false },
+            amon.protocol.AdminPlayer { id: bid, name: "Beto", flying: false, god: false },
+        ],
+    })
+    gt_clear(mut h, a)
+    h.game.handle(.Closed(b), h.now, mut h.out)
+    gt_ticks(mut h, 1)
+    assert gt_last_admin_state(h, a) == .Some(.AdminState {
+        is_admin: true, god: false, flying: false,
+        players: [amon.protocol.AdminPlayer { id: aid, name: "Ana", flying: false, god: false }],
+    })
+}
+
+test "panel admin: un no-admin recibe NOT_AUTHORIZED y Texts.NOT_ADMIN sin cambiar nada" {
+    let admin_id = identity_of(gt_token(1))[0..16].clone()
+    let h = gt_with(Config { test_kit: false, admins: [admin_id], ..gt_config() }, Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 3.0, 0.0)
+    let bid = gt_id(h, b)
+    let day_before = h.game.day_time
+    gt_admin_order(mut h, b, amon.protocol.AdminAction.GIVE, bid, amon.protocol.ItemId.WOOD.to_u32(), 500, 0.0, 0.0, "")
+    gt_admin_order(mut h, b, amon.protocol.AdminAction.FLY, bid, 0, 0, 0.0, 0.0, "")
+    gt_admin_order(mut h, b, amon.protocol.AdminAction.TIME, 0, 720, 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_admin_results(h, b) == [
+        (amon.protocol.ActionKind.ADMIN, amon.protocol.ActionCode.NOT_AUTHORIZED),
+        (amon.protocol.ActionKind.ADMIN, amon.protocol.ActionCode.NOT_AUTHORIZED),
+        (amon.protocol.ActionKind.ADMIN, amon.protocol.ActionCode.NOT_AUTHORIZED),
+    ]
+    assert gt_count(h, b, { m => if m is .ChatMsg { text, kind, .. } { kind == amon.protocol.ChatKind.SYSTEM && text == Texts.NOT_ADMIN } else { false } }) == 3
+    assert gt_has(h, b, amon.protocol.ItemId.WOOD) == 0 && !gt_state(h, b).flying
+    assert (h.game.day_time - day_before).abs() < 0.01 && !h.clients[a - 1].closed
+}
+
+test "panel admin: GIVE a uno mismo, a otro, a ALL, tope 30000 e inválidos" {
+    let admin_id = identity_of(gt_token(1))[0..16].clone()
+    let h = gt_with(Config { test_kit: false, admins: [admin_id], ..gt_config() }, Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 3.0, 0.0)
+    let aid = gt_id(h, a)
+    let bid = gt_id(h, b)
+    gt_empty(mut h, a)
+    gt_empty(mut h, b)
+
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GIVE, aid, amon.protocol.ItemId.WOOD.to_u32(), 250, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK] && gt_has(h, a, amon.protocol.ItemId.WOOD) == 250
+    assert gt_last_system_chat(h, a) == Texts.gave("Ana", 250, "Wood")
+
+    gt_clear(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GIVE, bid, amon.protocol.ItemId.STONE.to_u32(), 120, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK] && gt_has(h, b, amon.protocol.ItemId.STONE) == 120
+    assert gt_last_system_chat(h, a) == Texts.gave("Beto", 120, "Stone")
+
+    gt_clear(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GIVE, amon.protocol.ADMIN_ALL, amon.protocol.ItemId.METAL.to_u32(), 50, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK] && gt_has(h, a, amon.protocol.ItemId.METAL) == 50 && gt_has(h, b, amon.protocol.ItemId.METAL) == 50
+    assert gt_last_system_chat(h, a) == Texts.gave_all(2, 50, "Metal")
+
+    // Tope 30000 aceptado, 30001 / 0 / ítem inválido / PARCEL / NONE rechazados.
+    gt_clear(mut h, a)
+    gt_empty(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GIVE, aid, amon.protocol.ItemId.WOOD.to_u32(), 30000, 0.0, 0.0, "")
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GIVE, aid, amon.protocol.ItemId.WOOD.to_u32(), 30001, 0.0, 0.0, "")
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GIVE, aid, amon.protocol.ItemId.WOOD.to_u32(), 0, 0.0, 0.0, "")
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GIVE, aid, 54, 1, 0.0, 0.0, "")
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GIVE, aid, amon.protocol.ItemId.NONE.to_u32(), 1, 0.0, 0.0, "")
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GIVE, aid, amon.protocol.ItemId.PARCEL.to_u32(), 1, 0.0, 0.0, "")
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GIVE, 9999, amon.protocol.ItemId.WOOD.to_u32(), 10, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK, GT_INVALID, GT_INVALID, GT_INVALID, GT_INVALID, GT_INVALID, GT_INVALID]
+    assert gt_has(h, a, amon.protocol.ItemId.WOOD) == 30000
+}
+
+test "panel admin: GIVE_ARM con munición por defecto, personalizada, inválidos y ALL" {
+    let admin_id = identity_of(gt_token(1))[0..16].clone()
+    let h = gt_with(Config { test_kit: false, admins: [admin_id], ..gt_config() }, Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 3.0, 0.0)
+    let aid = gt_id(h, a)
+    gt_empty(mut h, a)
+    gt_empty(mut h, b)
+
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GIVE_ARM, aid, amon.protocol.ItemId.ASSAULT_RIFLE.to_u32(), 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK]
+    assert gt_has(h, a, amon.protocol.ItemId.ASSAULT_RIFLE) == 1 && gt_has(h, a, amon.protocol.ItemId.AMMO_762) == 120
+    assert gt_last_system_chat(h, a) == Texts.gave_arm("Ana", "AssaultRifle", 120, "Ammo762")
+
+    gt_clear(mut h, a)
+    gt_empty(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GIVE_ARM, aid, amon.protocol.ItemId.BOLT_RIFLE.to_u32(), 40, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK]
+    assert gt_has(h, a, amon.protocol.ItemId.BOLT_RIFLE) == 1 && gt_has(h, a, amon.protocol.ItemId.AMMO_762) == 40
+
+    // No-ranged o inexistente rechaza.
+    gt_clear(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GIVE_ARM, aid, amon.protocol.ItemId.WOOD.to_u32(), 0, 0.0, 0.0, "")
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GIVE_ARM, aid, amon.protocol.ItemId.MACHETE.to_u32(), 0, 0.0, 0.0, "")
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GIVE_ARM, aid, 250, 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_INVALID, GT_INVALID, GT_INVALID]
+
+    // ALL reparte a todos.
+    gt_clear(mut h, a)
+    gt_empty(mut h, a)
+    gt_empty(mut h, b)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GIVE_ARM, amon.protocol.ADMIN_ALL, amon.protocol.ItemId.SHOTGUN.to_u32(), 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK]
+    assert gt_has(h, a, amon.protocol.ItemId.SHOTGUN) == 1 && gt_has(h, a, amon.protocol.ItemId.SHELL) == 48
+    assert gt_has(h, b, amon.protocol.ItemId.SHOTGUN) == 1 && gt_has(h, b, amon.protocol.ItemId.SHELL) == 48
+    assert gt_last_system_chat(h, a) == Texts.gave_arm_all(2, "Shotgun", 48, "Shell")
+}
+
+test "panel admin: GIVE_KIT entrega los 6 kits exactos y rechaza kit inválido" {
+    let admin_id = identity_of(gt_token(1))[0..16].clone()
+    let h = gt_with(Config { test_kit: false, admins: [admin_id], ..gt_config() }, Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 3.0, 0.0)
+    let aid = gt_id(h, a)
+
+    // Kit 0: Combate.
+    gt_empty(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GIVE_KIT, aid, amon.protocol.AdminKit.COMBAT.to_u32(), 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK]
+    assert gt_has(h, a, amon.protocol.ItemId.ASSAULT_RIFLE) == 1 && gt_has(h, a, amon.protocol.ItemId.AMMO_762) == 120
+    assert gt_has(h, a, amon.protocol.ItemId.METAL_VEST) == 1 && gt_has(h, a, amon.protocol.ItemId.MEDKIT) == 1 && gt_has(h, a, amon.protocol.ItemId.BANDAGE) == 3
+    assert gt_last_system_chat(h, a) == Texts.gave_kit("Ana", "Combate")
+
+    // Kit 1: Cercano.
+    gt_clear(mut h, a)
+    gt_empty(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GIVE_KIT, aid, amon.protocol.AdminKit.MELEE.to_u32(), 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_has(h, a, amon.protocol.ItemId.SHOTGUN) == 1 && gt_has(h, a, amon.protocol.ItemId.SHELL) == 24
+    assert gt_has(h, a, amon.protocol.ItemId.PISTOL_9MM) == 1 && gt_has(h, a, amon.protocol.ItemId.AMMO_9MM) == 60 && gt_has(h, a, amon.protocol.ItemId.BANDAGE) == 3
+
+    // Kit 2: Francotirador.
+    gt_clear(mut h, a)
+    gt_empty(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GIVE_KIT, aid, amon.protocol.AdminKit.SNIPER.to_u32(), 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_has(h, a, amon.protocol.ItemId.BOLT_RIFLE) == 1 && gt_has(h, a, amon.protocol.ItemId.AMMO_762) == 40
+
+    // Kit 3: Construcción.
+    gt_clear(mut h, a)
+    gt_empty(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GIVE_KIT, aid, amon.protocol.AdminKit.BUILD.to_u32(), 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_has(h, a, amon.protocol.ItemId.BUILDING_PLAN) == 1 && gt_has(h, a, amon.protocol.ItemId.HAMMER) == 1
+    assert gt_has(h, a, amon.protocol.ItemId.WOOD) == 500 && gt_has(h, a, amon.protocol.ItemId.STONE) == 300 && gt_has(h, a, amon.protocol.ItemId.METAL) == 200
+    assert gt_has(h, a, amon.protocol.ItemId.TOOL_CUPBOARD) == 1 && gt_has(h, a, amon.protocol.ItemId.CODE_LOCK) == 1 && gt_has(h, a, amon.protocol.ItemId.SLEEPING_BAG) == 1
+
+    // Kit 4: Asalto.
+    gt_clear(mut h, a)
+    gt_empty(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GIVE_KIT, aid, amon.protocol.AdminKit.ASSAULT.to_u32(), 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_has(h, a, amon.protocol.ItemId.EXPLOSIVE_CHARGE) == 3 && gt_has(h, a, amon.protocol.ItemId.HOMEMADE_BOMB) == 2
+    assert gt_has(h, a, amon.protocol.ItemId.ASSAULT_RIFLE) == 1 && gt_has(h, a, amon.protocol.ItemId.AMMO_762) == 120
+
+    // Kit 5: Exploración a ALL.
+    gt_clear(mut h, a)
+    gt_empty(mut h, a)
+    gt_empty(mut h, b)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GIVE_KIT, amon.protocol.ADMIN_ALL, amon.protocol.AdminKit.EXPLORE.to_u32(), 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK]
+    for who in [a, b] {
+        assert gt_has(h, who, amon.protocol.ItemId.GREEN_CARD) == 1 && gt_has(h, who, amon.protocol.ItemId.BLUE_CARD) == 1 && gt_has(h, who, amon.protocol.ItemId.RED_CARD) == 1
+        assert gt_has(h, who, amon.protocol.ItemId.FUSE) == 3 && gt_has(h, who, amon.protocol.ItemId.TORCH) == 1
+        assert gt_has(h, who, amon.protocol.ItemId.CAN) == 3 && gt_has(h, who, amon.protocol.ItemId.CANTEEN) == 1
+    }
+    assert gt_last_system_chat(h, a) == Texts.gave_kit_all(2, "Exploración")
+
+    // Kit inválido rechaza.
+    gt_clear(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GIVE_KIT, aid, 6, 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_INVALID] && gt_last_system_chat(h, a) == Texts.bad_admin_order
+}
+
+test "panel admin: FLY y GOD invierten poderes, mandan Flying y actualizan AdminState" {
+    let admin_id = identity_of(gt_token(1))[0..16].clone()
+    let h = gt_with(Config { test_kit: false, admins: [admin_id], ..gt_config() }, Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 3.0, 0.0)
+    let c = gt_join(mut h, "Ciro", 3, -3.0, 0.0)
+    let aid = gt_id(h, a)
+    let bid = gt_id(h, b)
+    let cid = gt_id(h, c)
+    gt_clear(mut h, a)
+    gt_clear(mut h, b)
+    gt_clear(mut h, c)
+
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.FLY, bid, 0, 0, 0.0, 0.0, "")
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GOD, aid, 0, 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK, GT_OK]
+    assert gt_state(h, b).flying && !gt_state(h, a).flying && !gt_state(h, c).flying
+    assert h.game.core.players.rows[gt_row(h, a)].god && !h.game.core.players.rows[gt_row(h, b)].god && !h.game.core.players.rows[gt_row(h, c)].god
+    assert gt_count(h, b, { m => m == .Flying { on: true } }) == 1
+    assert gt_count(h, a, { m => m is .Flying { .. } }) == 0 && gt_count(h, c, { m => m is .Flying { .. } }) == 0
+    assert gt_last_admin_state(h, a) == .Some(.AdminState {
+        is_admin: true, god: true, flying: false,
+        players: [
+            amon.protocol.AdminPlayer { id: aid, name: "Ana", flying: false, god: true },
+            amon.protocol.AdminPlayer { id: bid, name: "Beto", flying: true, god: false },
+            amon.protocol.AdminPlayer { id: cid, name: "Ciro", flying: false, god: false },
+        ],
+    })
+}
+
+test "panel admin: TELEPORT por coordenadas y sitio, TP_TO_PLAYER, BRING_PLAYER y rechazos" {
+    let admin_id = identity_of(gt_token(1))[0..16].clone()
+    let h = gt_with(Config { test_kit: false, admins: [admin_id], ..gt_config() }, Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 12.0, -8.0)
+    let aid = gt_id(h, a)
+    let bid = gt_id(h, b)
+
+    // Coordenadas válidas (al lado de Beto).
+    let bx = gt_state(h, b).x
+    let bz = gt_state(h, b).z
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.TELEPORT, aid, 0, 0, bx - 4.0, bz, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK] && (gt_state(h, a).x - (bx - 4.0)).abs() < 0.2 && (gt_state(h, a).z - bz).abs() < 0.2
+
+    // Sitio más cercano de un Placed real del mundo.
+    assert !h.game.core.terrain.sites.placed.is_empty()
+    let target_kind = h.game.core.terrain.sites.placed[0].kind
+    let sa = gt_state(h, a)
+    let nearest = h.game.core.terrain.sites.placed[0]
+    for p in h.game.core.terrain.sites.placed {
+        if p.kind == target_kind && (p.x - sa.x).hypot(p.z - sa.z) < (nearest.x - sa.x).hypot(nearest.z - sa.z) { nearest = p }
+    }
+    gt_clear(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.TELEPORT, aid, target_kind.to_u32(), 1, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK]
+    let moved_a = gt_state(h, a)
+    assert ((moved_a.x - nearest.x).hypot(moved_a.z - nearest.z) - (nearest.radius + 10.0)).abs() < 1.0
+
+    // TP_TO_PLAYER: Ana va hasta Beto.
+    gt_clear(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.TP_TO_PLAYER, bid, 0, 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK] && (gt_state(h, a).x - gt_state(h, b).x).abs() < 0.2 && (gt_state(h, a).z - gt_state(h, b).z).abs() < 0.2
+    assert gt_last_system_chat(h, a) == Texts.went_to("Ana", "Beto")
+
+    // BRING_PLAYER: Ana se corre y trae a Beto.
+    gt_place(mut h, a, h.flat.x + 2.0, h.flat.z + 2.0)
+    gt_clear(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.BRING_PLAYER, bid, 0, 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK] && (gt_state(h, b).x - gt_state(h, a).x).abs() < 0.2 && (gt_state(h, b).z - gt_state(h, a).z).abs() < 0.2
+    assert gt_last_system_chat(h, a) == Texts.brought("Beto", "Ana")
+
+    // Rechazos: agua/afuera, self en TP_TO_PLAYER/BRING, y jugador muerto.
+    gt_clear(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.TELEPORT, aid, 0, 0, 5000.0, 5000.0, "")
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.TELEPORT, aid, 0, 0, -980.0, -980.0, "")
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.TP_TO_PLAYER, aid, 0, 0, 0.0, 0.0, "")
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.BRING_PLAYER, aid, 0, 0, 0.0, 0.0, "")
+    h.game.core.players.rows[gt_row(h, b)].dead = true
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.TELEPORT, bid, 0, 0, h.flat.x, h.flat.z, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_INVALID, GT_INVALID, GT_INVALID, GT_INVALID, GT_INVALID]
+    assert gt_last_system_chat(h, a) == Texts.cannot_move("Beto")
+}
+
+test "panel admin: KICK y BAN sacan a otro, rechazan self/0/ALL y /kick por chat sigue igual" {
+    let admin_id = identity_of(gt_token(1))[0..16].clone()
+    let h = gt_with(Config { test_kit: false, admins: [admin_id], ..gt_config() }, Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 3.0, 0.0)
+    let c = gt_join(mut h, "Ciro", 3, -3.0, 0.0)
+    let aid = gt_id(h, a)
+    let bid = gt_id(h, b)
+    let cid = gt_id(h, c)
+
+    // Self, 0 y ALL rechazados con CANNOT_KICK_SELF y sin cerrar conexión.
+    gt_clear(mut h, a)
+    for act in [amon.protocol.AdminAction.KICK, amon.protocol.AdminAction.BAN] {
+        for bad in [aid, amon.protocol.ADMIN_NONE, amon.protocol.ADMIN_ALL] {
+            gt_admin_order(mut h, a, act, bad, 0, 0, 0.0, 0.0, "")
+        }
+    }
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == Vec.filled(6, GT_INVALID)
+    assert !h.clients[a - 1].closed
+    assert gt_count(h, a, { m => if m is .ChatMsg { text, kind, .. } { kind == amon.protocol.ChatKind.SYSTEM && text == Texts.CANNOT_KICK_SELF } else { false } }) == 6
+
+    // KICK a Beto y BAN a Ciro.
+    gt_clear(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.KICK, bid, 0, 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK] && h.clients[b - 1].closed
+    assert gt_last_admin_state(h, a) is .Some(.AdminState { players, .. }) && players.len() == 2 && !players.any({ p => p.id == bid })
+
+    gt_clear(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.BAN, cid, 0, 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK] && h.clients[c - 1].closed
+    let c_again = gt_hello(mut h, "Ciro", 3)
+    assert gt_reject(h, c_again) == amon.protocol.RejectCode.KICKED
+    assert gt_last_admin_state(h, a) == .Some(.AdminState {
+        is_admin: true, god: false, flying: false,
+        players: [amon.protocol.AdminPlayer { id: aid, name: "Ana", flying: false, god: false }],
+    })
+
+    // Compatibilidad: /kick por chat sobre uno mismo sigue funcionando como siempre.
+    gt_say(mut h, a, .Chat { text: "/kick Ana" })
+    gt_ticks(mut h, 1)
+    assert h.clients[a - 1].closed
+}
+
+test "panel admin: TIME, EVENT, ANIMAL, SAVE, SAY y fuera de rango" {
+    let admin_id = identity_of(gt_token(1))[0..16].clone()
+    let h = gt_with(Config { test_kit: false, admins: [admin_id], ..gt_config() }, Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join(mut h, "Beto", 2, 3.0, 0.0)
+    let aid = gt_id(h, a)
+    gt_clear(mut h, a)
+    gt_clear(mut h, b)
+
+    // TIME (18:30 = 1110 min) cambia day_time y difunde DayTime.
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.TIME, 0, 1110, 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK] && (h.game.day_time - 1110.0 / 1440.0).abs() < 1e-4
+    assert gt_count(h, b, { m => m is .DayTime { .. } }) == 1 && gt_last_system_chat(h, a) == Texts.time_set("18:30")
+
+    // EVENT: signal sin jugador, drop, crate, start, clear.
+    gt_clear(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.EVENT, 0, amon.protocol.AdminEvent.SIGNAL.to_u32(), 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK] && gt_last_system_chat(h, a) == Texts.EVENT_NEEDS_PLAYER
+
+    gt_clear(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.EVENT, aid, amon.protocol.AdminEvent.DROP.to_u32(), 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK] && gt_last_system_chat(h, a) == Texts.EVENT_DROP
+
+    gt_clear(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.EVENT, 0, amon.protocol.AdminEvent.CRATE.to_u32(), 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK]
+    let crate_reply = gt_last_system_chat(h, a)
+    assert crate_reply == Texts.EVENT_CRATE || crate_reply == Texts.EVENT_NO_SITE
+
+    gt_clear(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.EVENT, 0, amon.protocol.AdminEvent.START.to_u32(), 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK]
+    let start_reply = gt_last_system_chat(h, a)
+    assert start_reply == Texts.EVENT_STARTED || start_reply == Texts.EVENT_NO_CRATE
+
+    gt_clear(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.EVENT, 0, amon.protocol.AdminEvent.CLEAR.to_u32(), 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK] && gt_last_system_chat(h, a) == Texts.EVENTS_CLEARED
+
+    // ANIMAL crea animales cerca del target.
+    gt_clear(mut h, a)
+    let before_animals = h.game.core.fauna.all.len()
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.ANIMAL, aid, amon.protocol.AnimalKind.STAG.to_u32(), 2, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK] && h.game.core.fauna.all.len() > before_animals
+    assert gt_last_system_chat(h, a).contains("ciervo")
+
+    // SAVE activa requests.save y avisa Texts.SAVED al guardar (no antes).
+    gt_clear(mut h, a)
+    let _ = h.game.requests()
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.SAVE, 0, 0, 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK] && h.game.requests().save && gt_last_system_chat(h, a) == ""
+    let _ = h.game.changes()
+    h.game.saved(true, mut h.out)
+    gt_deliver(mut h)
+    assert gt_last_system_chat(h, a) == Texts.SAVED
+
+    // SAY difunde el mensaje a todos.
+    gt_clear(mut h, a)
+    gt_clear(mut h, b)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.SAY, 0, 0, 0, 0.0, 0.0, "  Reinicio en 5 min  ")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == [GT_OK]
+    assert gt_last_system_chat(h, a) == "Reinicio en 5 min" && gt_last_system_chat(h, b) == "Reinicio en 5 min"
+
+    // Fuera de rango rechaza con Texts.bad_admin_order.
+    gt_clear(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.TIME, 0, 1440, 0, 0.0, 0.0, "")
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.EVENT, 0, 5, 0, 0.0, 0.0, "")
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.ANIMAL, aid, 8, 1, 0.0, 0.0, "")
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.ANIMAL, aid, 1, 61, 0.0, 0.0, "")
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.SAY, 0, 0, 0, 0.0, 0.0, "   ")
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, a) == Vec.filled(5, GT_INVALID)
+    assert gt_count(h, a, { m => if m is .ChatMsg { text, kind, .. } { kind == amon.protocol.ChatKind.SYSTEM && text == Texts.bad_admin_order } else { false } }) == 5
+}
+
+test "panel admin: AdminState nunca filtra datos a normales y refleja /fly, /god, Admin y desconexión" {
+    let admin_id = identity_of(gt_token(1))[0..16].clone()
+    let h = gt_with(Config { test_kit: false, admins: [admin_id], ..gt_config() }, Saved {})
+    let a = gt_join_loud(mut h, "Ana", 1, 0.0, 0.0)
+    let b = gt_join_loud(mut h, "Beto", 2, 3.0, 0.0)
+    let aid = gt_id(h, a)
+    let bid = gt_id(h, b)
+
+    // Ningún AdminState recibido por Beto contiene jugadores ni is_admin=true.
+    for m in h.clients[b - 1].inbox {
+        if m is .AdminState { is_admin, god, flying, players } { assert !is_admin && !god && !flying && players.is_empty() }
+    }
+    gt_clear(mut h, a)
+    gt_clear(mut h, b)
+
+    // Toggles por chat (/fly, /god) y por Admin actualizan AdminState del admin y nunca llegan a Beto.
+    gt_say(mut h, a, .Chat { text: "/fly" })
+    gt_say(mut h, a, .Chat { text: "/god Beto" })
+    gt_ticks(mut h, 1)
+    assert gt_count(h, b, { m => m is .AdminState { .. } }) == 0
+    assert gt_last_admin_state(h, a) == .Some(.AdminState {
+        is_admin: true, god: false, flying: true,
+        players: [
+            amon.protocol.AdminPlayer { id: aid, name: "Ana", flying: true, god: false },
+            amon.protocol.AdminPlayer { id: bid, name: "Beto", flying: false, god: true },
+        ],
+    })
+
+    gt_clear(mut h, a)
+    gt_admin_order(mut h, a, amon.protocol.AdminAction.GOD, aid, 0, 0, 0.0, 0.0, "")
+    gt_ticks(mut h, 1)
+    assert gt_last_admin_state(h, a) == .Some(.AdminState {
+        is_admin: true, god: true, flying: true,
+        players: [
+            amon.protocol.AdminPlayer { id: aid, name: "Ana", flying: true, god: true },
+            amon.protocol.AdminPlayer { id: bid, name: "Beto", flying: false, god: true },
+        ],
+    })
+
+    // Al desconectarse Beto, desaparece de AdminState de Ana.
+    gt_clear(mut h, a)
+    h.game.handle(.Closed(b), h.now, mut h.out)
+    gt_ticks(mut h, 1)
+    assert gt_last_admin_state(h, a) == .Some(.AdminState {
+        is_admin: true, god: true, flying: true,
+        players: [amon.protocol.AdminPlayer { id: aid, name: "Ana", flying: true, god: true }],
+    })
+}

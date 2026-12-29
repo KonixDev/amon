@@ -42,8 +42,35 @@ pub struct Game {
     pub clearing: Vec<u32> = []
     /// Administradores que pidieron guardar por el chat y esperan la respuesta.
     pub save_asked_by: Vec<u32> = []
+    /// Cambió la lista de conectados o sus poderes: hay que actualizar `AdminState` a los administradores.
+    pub admin_dirty: bool = false
     /// Conexiones a atender en este paso.
     pub turn: Vec<u32> = []
+}
+
+/// ¿Este jugador conectado está en `config.admins`?
+pub fn is_admin(g: Game, player: u32) -> bool {
+    let .Some(i) = g.core.players.at(player) else { return false }
+    let identity = g.core.players.rows[i].identity.clone()
+    for admin in g.config.admins { if admin.len() >= 16 && identity.starts_with(admin) { return true } }
+    false
+}
+
+/// `AdminState` actual para este jugador. Si no es admin, viaja vacío.
+priv fn admin_state_for(g: Game, player: u32) -> amon.protocol.ServerMessage {
+    if !is_admin(g, player) {
+        return .AdminState { is_admin: false, god: false, flying: false, players: [] }
+    }
+    let .Some(me) = g.core.players.at(player) else {
+        return .AdminState { is_admin: false, god: false, flying: false, players: [] }
+    }
+    let players: Vec<amon.protocol.AdminPlayer> = Vec.with_capacity(g.core.players.len())
+    for p in g.core.players.rows {
+        players.push(amon.protocol.AdminPlayer { id: p.id, name: p.name.clone(), flying: p.state.flying, god: p.god })
+    }
+    players.sort_by { a, b => a.id.cmp(b.id) }
+    if players.len() > amon.protocol.MAX_ADMIN_PLAYERS { players.truncate(amon.protocol.MAX_ADMIN_PLAYERS) }
+    .AdminState { is_admin: true, god: g.core.players.rows[me].god, flying: g.core.players.rows[me].state.flying, players }
 }
 
 /// Mezcla reloj, semilla y entropía opcional (en WASM `perf.now_ns` es 0) en los 32 bytes de sal de `Game.new`.
@@ -122,6 +149,7 @@ pub fn Game.disconnect(mut g: Game, conn: u32) {
     let .Some(player) = g.core.take_player(id) else { return }
     let text = Texts.left(player.name)
     g.core.leaving.push(move player)
+    g.admin_dirty = true
     g.core.say(text)
     g.asked.log.push(text)
 }
@@ -137,6 +165,7 @@ pub fn Game.kick(mut g: Game, player: u32, reason: str) {
     if g.core.players.at(player) is .Some(i) {
         let conn = g.core.players.rows[i].conn
         g.reject(conn, amon.protocol.RejectCode.KICKED, Texts.kicked(reason))
+        g.admin_dirty = true
     }
 }
 
@@ -147,6 +176,7 @@ pub fn Game.ban(mut g: Game, player: u32, reason: str) {
         g.asked.bans.push(Ban { identity, name: g.core.players.rows[i].name.clone() })
         leave_team(mut g.core, player)
         g.kick(player, reason)
+        g.admin_dirty = true
     }
 }
 
@@ -271,6 +301,8 @@ priv fn Game.enter(mut g: Game, conn: u32, identity: str, wanted: str) {
         server_name: js_slice(g.config.name, 64), pos: amon.protocol.Vec3 { x: at.x, y: at.y, z: at.z }, yaw: g.core.players.rows[i].yaw,
     })
     g.core.out.send(conn, .Worn { id, items: g.core.players.rows[i].worn })
+    g.core.out.send(conn, admin_state_for(g, id))
+    g.admin_dirty = true
     greet_events(mut g.core, conn)
     g.core.appear(id, at.x, at.z)
     if moved { whisper(mut g.core, id, Texts.POST_MOVED) }
@@ -375,6 +407,14 @@ priv fn Game.tick(mut g: Game, time: f64, backlog: Vec<Backlog>) {
     g.take_turns()
     for k in 0..g.turn.len() { let conn = g.turn[k]; g.publish(conn, snapshot, backlog) }
 
+    if g.admin_dirty {
+        g.admin_dirty = false
+        for k in 0..g.core.players.len() {
+            let id = g.core.players.ids[k]
+            if is_admin(g, id) { g.core.send(id, admin_state_for(g, id)) }
+        }
+    }
+
     if time >= g.next_save { g.ask_save() }
 }
 
@@ -446,6 +486,13 @@ priv fn Game.act(mut g: Game, player: u32, message: amon.protocol.ClientMessage,
     let invalid = amon.protocol.ActionCode.INVALID
     let .Some(i) = g.core.players.at(player) else { return invalid }
     if message is .Chat { text } { return g.chat(player, text) }
+    if message is .Admin { action, target, a, b, x, z, text } {
+        if !is_admin(g, player) {
+            g.core.send(player, .ChatMsg { from: "", text: Texts.NOT_ADMIN, kind: amon.protocol.ChatKind.SYSTEM })
+            return amon.protocol.ActionCode.NOT_AUTHORIZED
+        }
+        return run_admin(mut g, player, action, target, a, b, x, z, text)
+    }
     // El equipo no depende de estar vivo; marcar, sí.
     match message {
         .TeamInvite { player_id, name } => return team_invite(mut g.core, player, player_id, name)
@@ -559,8 +606,7 @@ priv fn Game.chat(mut g: Game, player: u32, raw: str) -> u8 {
         g.asked.log.push("<$name> $text")
         return amon.protocol.ActionCode.OK
     }
-    let allowed = false
-    for admin in g.config.admins { if admin.len() >= 16 && g.core.players.rows[i].identity.starts_with(admin) { allowed = true } }
+    let allowed = is_admin(g, player)
     let reply = Texts.NOT_ADMIN
     if allowed {
         g.asked.log.push("$name: $text")
