@@ -5,25 +5,34 @@ test "daño por arma, zona y distancia" {
     let head = amon.protocol.HitZone.HEAD
     let torso = amon.protocol.HitZone.TORSO
     let legs = amon.protocol.HitZone.LEGS
-    // Pistola al torso de cerca, a la cabeza, a las piernas, a 60 m (80 %), a 100 m (60 %) y a 400 m (no baja más).
-    assert compute_damage(amon.protocol.ItemId.PISTOL_9MM, torso, 5.0) == 35
-    assert compute_damage(amon.protocol.ItemId.PISTOL_9MM, head, 20.0) == 70
-    assert compute_damage(amon.protocol.ItemId.PISTOL_9MM, legs, 0.0) == 21
-    assert compute_damage(amon.protocol.ItemId.PISTOL_9MM, torso, 60.0) == 28
-    assert compute_damage(amon.protocol.ItemId.PISTOL_9MM, torso, 100.0) == 21
-    assert compute_damage(amon.protocol.ItemId.PISTOL_9MM, head, 400.0) == 42
-    // Una flecha a la cabeza mata; a 70 m, 90 %.
-    assert compute_damage(amon.protocol.ItemId.BOW, head, 30.0) == 100
-    assert compute_damage(amon.protocol.ItemId.BOW, torso, 70.0) == 45
+    // Multiplicadores claros: cabeza ×2,2, torso ×1,0, extremidades ×0,65.
+    assert zone_multiplier(head) == 2.2 && zone_multiplier(torso) == 1.0 && zone_multiplier(legs) == 0.65
+    // Pistola 9mm: 25 torso (4 tiros), 55 cabeza (2 tiros), 16 piernas; baja entre 22 y 95 m hasta 55 %.
+    assert compute_damage(amon.protocol.ItemId.PISTOL_9MM, torso, 5.0) == 25
+    assert compute_damage(amon.protocol.ItemId.PISTOL_9MM, head, 22.0) == 55
+    assert compute_damage(amon.protocol.ItemId.PISTOL_9MM, legs, 0.0) == 16
+    assert compute_damage(amon.protocol.ItemId.PISTOL_9MM, torso, 95.0) == 14
+    assert compute_damage(amon.protocol.ItemId.PISTOL_9MM, head, 400.0) == 30
+    // Arco y ballesta: un tiro a la cabeza de cerca mata; al torso, 3 y 2 tiros.
+    assert compute_damage(amon.protocol.ItemId.BOW, torso, 20.0) == 46
+    assert compute_damage(amon.protocol.ItemId.BOW, head, 30.0) == 101
+    assert compute_damage(amon.protocol.ItemId.CROSSBOW, torso, 30.0) == 60
+    assert compute_damage(amon.protocol.ItemId.CROSSBOW, head, 30.0) == 132
+    // Cuerpo a cuerpo: progresión clara desde piedra y herramientas hasta lanza y machete.
     assert compute_damage(amon.protocol.ItemId.ROCK, torso, 2.0) == 15
-    assert compute_damage(amon.protocol.ItemId.STONE_HATCHET, legs, 1.0) == 15
-    // Un perdigón de escopeta, y uno lejos, que casi no lastima.
+    assert compute_damage(amon.protocol.ItemId.STONE_HATCHET, torso, 1.0) == 24
+    assert compute_damage(amon.protocol.ItemId.STONE_HATCHET, legs, 1.0) == 16
+    assert compute_damage(amon.protocol.ItemId.SPEAR, torso, 2.8) == 32
+    assert compute_damage(amon.protocol.ItemId.MACHETE, torso, 1.5) == 38
+    // Perdigones: letales a quemarropa, casi inocuos de lejos.
     assert compute_damage(amon.protocol.ItemId.SHOTGUN, torso, 5.0) == 9
-    assert compute_damage(amon.protocol.ItemId.SHOTGUN, torso, 60.0) == 3
-    // El fusil a la cabeza mata a 400 m.
-    assert compute_damage(amon.protocol.ItemId.BOLT_RIFLE, head, 400.0) == 120
-    assert compute_damage(amon.protocol.ItemId.CROSSBOW, torso, 30.0) == 70
-    assert compute_damage(amon.protocol.ItemId.SPEAR, torso, 2.8) == 30
+    assert compute_damage(amon.protocol.ItemId.SHOTGUN, torso, 60.0) == 2
+    // Fusiles: el de asalto domina media distancia; el de cerrojo mata de 1 tiro a la cabeza incluso a 400 m.
+    assert compute_damage(amon.protocol.ItemId.SMG, torso, 10.0) == 21
+    assert compute_damage(amon.protocol.ItemId.ASSAULT_RIFLE, torso, 30.0) == 34
+    assert compute_damage(amon.protocol.ItemId.ASSAULT_RIFLE, head, 30.0) == 75
+    assert compute_damage(amon.protocol.ItemId.BOLT_RIFLE, torso, 50.0) == 80
+    assert compute_damage(amon.protocol.ItemId.BOLT_RIFLE, head, 400.0) == 141
     // El martillo y una venda no lastiman.
     assert compute_damage(amon.protocol.ItemId.HAMMER, head, 1.0) == 0
     assert compute_damage(amon.protocol.ItemId.BANDAGE, head, 0.0) == 0
@@ -32,6 +41,37 @@ test "daño por arma, zona y distancia" {
 priv fn volley_damage(item: u8, distance: f64) -> u32 {
     let .Some(def) = ranged_of(item) else { return 0 }
     compute_damage(item, amon.protocol.HitZone.TORSO, distance) * def.pellets
+}
+
+priv fn drop_at(item: u8, distance: f64) -> f64 {
+    let .Some(def) = ranged_of(item) else { return 0.0 }
+    let p = amon.sim.create_projectile(0.0, 0.0, 0.0, 0.0, 0.0, -def.speed)
+    let dt = 1.0 / 30.0
+    while p.z > -distance && p.age < def.projectile.life { amon.sim.step_projectile(mut p, def.projectile, dt) }
+    let t = (p.pz + distance) / (p.pz - p.z)
+    -(p.py + (p.y - p.py) * t)
+}
+
+test "balística y equilibrio: caída notoria y coherente por arma, y jerarquía de DPS/alcance" {
+    // Caída a 100 m: fusil de cerrojo más tenso que asalto, asalto más tenso que pistola, pistola más tensa que subfusil.
+    let bolt_100 = drop_at(amon.protocol.ItemId.BOLT_RIFLE, 100.0)
+    let ar_100 = drop_at(amon.protocol.ItemId.ASSAULT_RIFLE, 100.0)
+    let pistol_100 = drop_at(amon.protocol.ItemId.PISTOL_9MM, 100.0)
+    let smg_100 = drop_at(amon.protocol.ItemId.SMG, 100.0)
+    assert bolt_100 > 0.22 && bolt_100 < ar_100 && ar_100 < pistol_100 && pistol_100 < smg_100
+    assert drop_at(amon.protocol.ItemId.BOLT_RIFLE, 200.0) > 1.0
+    // De cerca (20 m) siguen siendo tiros directos (< 8 cm).
+    assert drop_at(amon.protocol.ItemId.PISTOL_9MM, 20.0) < 0.08 && drop_at(amon.protocol.ItemId.ASSAULT_RIFLE, 20.0) < 0.04
+    // Ballesta más tensa que el arco.
+    assert drop_at(amon.protocol.ItemId.CROSSBOW, 50.0) < drop_at(amon.protocol.ItemId.BOW, 50.0)
+    // Jerarquía de DPS al torso: pistola < subfusil < fusil automático.
+    let .Some(pistol) = ranged_of(amon.protocol.ItemId.PISTOL_9MM) else { assert false; return }
+    let .Some(smg) = ranged_of(amon.protocol.ItemId.SMG) else { assert false; return }
+    let .Some(ar) = ranged_of(amon.protocol.ItemId.ASSAULT_RIFLE) else { assert false; return }
+    let dps_pistol = pistol.damage / (pistol.interval_ms / 1000.0)
+    let dps_smg = smg.damage / (smg.interval_ms / 1000.0)
+    let dps_ar = ar.damage / (ar.interval_ms / 1000.0)
+    assert dps_pistol < dps_smg && dps_smg < dps_ar
 }
 
 test "armas: todo lo que se empuña como arma pega o tira, y los perdigones matan de cerca y no de lejos" {
@@ -43,8 +83,8 @@ test "armas: todo lo que se empuña como arma pega o tira, y los perdigones mata
         if ranged_of(d.id) is .Some(w) && w.automatic { automatic.push(d.id) }
         if is_firearm(d.id) { firearms.push(d.id) }
     }
-    assert volley_damage(amon.protocol.ItemId.PIPE_PISTOL, 3.0) == 84 && volley_damage(amon.protocol.ItemId.SHOTGUN, 3.0) == 108
-    assert volley_damage(amon.protocol.ItemId.SHOTGUN, 40.0) < 50
+    assert volley_damage(amon.protocol.ItemId.PIPE_PISTOL, 3.0) == 96 && volley_damage(amon.protocol.ItemId.SHOTGUN, 3.0) == 108
+    assert volley_damage(amon.protocol.ItemId.SHOTGUN, 40.0) < 35
     assert automatic == [amon.protocol.ItemId.SMG, amon.protocol.ItemId.ASSAULT_RIFLE]
     assert firearms == [amon.protocol.ItemId.PISTOL_9MM, amon.protocol.ItemId.PIPE_PISTOL, amon.protocol.ItemId.SHOTGUN, amon.protocol.ItemId.SMG, amon.protocol.ItemId.BOLT_RIFLE, amon.protocol.ItemId.ASSAULT_RIFLE]
 }

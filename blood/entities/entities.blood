@@ -44,7 +44,7 @@ const APART_REACH: f64 = 18.0
 /// Y hasta los que se ven saltar sus vainas.
 const CASING_REACH: f64 = 16.0
 @derive(Copy)
-priv struct Shot { id: u32, item: u8, matrix: amon.gfx.Mat4 }
+priv struct Shot { id: u32, item: u8, matrix: amon.gfx.Mat4, speed: f64 = 0.0 }
 /// Lo que se lleva en la mano: de cerca (0) y el de los demás (1).
 /// `stood_in` = su archivo de `world_arms.blood` no llegó, y `parts[1]` lo reemplaza.
 priv struct ItemModel { entry: Option<u64> = .None, ready: [bool; 2] = [false; 2], parts: [Vec<ModelPart>; 2] = [[], []], stood_in: bool = false }
@@ -185,9 +185,12 @@ pub fn Entities.load(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx.
         if !is_world_arm(item) { let _ = item_ready(mut e, mut r, mut a, item, 1) }
     }
     if e.items[amon.protocol.ItemId.BOW].entry is .Some(i) { e.hands.cord.make(mut r, e.library.entries[i].loaded) }
+    // Trazadora con la punta en 0 y la estela hacia +z: se estira según la velocidad y se ensancha con la distancia.
+    let tracer = amon.gfx.box_geometry(1.0, 1.0, 1.0)
+    tracer.transform(shift(0.0, 0.0, 0.5))
     e.streak = [
-        r.geometry(amon.gfx.box_geometry(0.014, 0.014, 2.6), amon.gfx.TRIANGLES),
-        r.material(amon.gfx.Material { name: "bala", kind: .Basic, color: amon.gfx.color(0xffd9a0), opacity: 0.75, blending: .Alpha }),
+        r.geometry(tracer, amon.gfx.TRIANGLES),
+        r.material(amon.gfx.Material { name: "bala", kind: .Basic, color: amon.gfx.color(0xffd27a).scale(2.2), opacity: 0.92, blending: .Additive, depth_write: false, tone_mapped: false, fog: false }),
     ]
     e.ghost_looks = [
         r.material(amon.gfx.Material { name: "vista previa", kind: .Basic, color: amon.gfx.color(0x57d977), opacity: 0.32, blending: .Alpha, depth_write: false }),
@@ -335,9 +338,13 @@ pub fn Entities.frame(mut e: Entities, mut r: amon.gfx.Renderer, mut a: amon.gfx
     e.bags.retain { b => b.going < BAG_LIFT }
     for s in e.shots {
         if amon.game.is_firearm(s.item) {
-            // La estela mide 2,6 m centrada en la bala: pegada al ojo se corta en cámara como un bloque crema.
-            if s.matrix.position().distance(r.camera.position) >= 2.0 {
-                r.push(amon.gfx.Draw { mesh: e.streak[0], material: e.streak[1], matrix: s.matrix, receive: false })
+            let away = s.matrix.position().distance(r.camera.position)
+            // Punta en la bala y estela hacia atrás: visible en vuelo propio y ajeno sin cortarse contra la cámara.
+            if away >= 1.1 {
+                let wide = (0.026f64).max(away * 0.0018).min(0.14)
+                let long = (s.speed * 0.014).max(1.8).min(6.5).min((away - 0.6).max(0.4))
+                let stretch = amon.gfx.Mat4.compose(amon.gfx.Vec3 {}, amon.gfx.Quat {}, amon.gfx.vec3(wide, wide, long))
+                r.push(amon.gfx.Draw { mesh: e.streak[0], material: e.streak[1], matrix: s.matrix.mul(stretch), order: OVER_WATER, receive: false })
             }
             continue
         }
@@ -558,6 +565,7 @@ pub fn Entities.set_relic(mut e: Entities, id: u32, piece: u8, x: f64, y: f64, z
 /// Flecha o bala en el aire, con su velocidad.
 pub fn Entities.set_projectile(mut e: Entities, id: u32, item: u8, x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64) {
     let at = amon.gfx.vec3(x, y, z)
+    let speed = vx.hypot(vy).hypot(vz)
     let way = amon.gfx.vec3(vx, vy, vz).normalize()
     let still = vx == 0.0 && vy == 0.0 && vz == 0.0
     let matrix = if still { amon.gfx.Mat4.translation(at) } else { amon.gfx.Mat4.compose(at, amon.gfx.Quat.from_unit_vectors(amon.gfx.vec3(0.0, 0.0, -1.0), way), ONE) }
@@ -568,10 +576,14 @@ pub fn Entities.set_projectile(mut e: Entities, id: u32, item: u8, x: f64, y: f6
             e.shots[i].matrix.m[12] = x
             e.shots[i].matrix.m[13] = y
             e.shots[i].matrix.m[14] = z
-        } else { e.shots[i].matrix = matrix }
+            e.shots[i].speed = 0.0
+        } else {
+            e.shots[i].matrix = matrix
+            e.shots[i].speed = speed
+        }
         return
     }
-    e.shots.push(Shot { id, item, matrix })
+    e.shots.push(Shot { id, item, matrix, speed })
 }
 pub fn Entities.remove_projectile(mut e: Entities, id: u32) { e.shots.retain({ s => s.id != id }) }
 
