@@ -3,6 +3,7 @@
  * cada bot que entra por `/ws` se le pasa a `/bots.html`, que lo mete a la sala por WebRTC como si fuera un amigo.
  */
 import { realpathSync } from 'node:fs'
+import { join } from 'node:path'
 import type { ServerWebSocket } from 'bun'
 import { DEFAULT_ICE, MAX_HOST_MESSAGE_BYTES, Rooms, isValidRoom, signalInfo } from '../../signal/rooms.ts'
 import type { Line } from '../../signal/rooms.ts'
@@ -17,6 +18,17 @@ export function serve(dir: string, port = 0) {
   const infoBody = JSON.stringify(signalInfo(null, DEFAULT_ICE))
   let page: ServerWebSocket<Data> | null = null
   let last = 0
+  let botsScript: Promise<string> | null = null
+  const loadBotsScript = (): Promise<string> => {
+    if (!botsScript) {
+      botsScript = Bun.build({ entrypoints: [join(import.meta.dir, 'bots.ts')], target: 'browser', format: 'esm' })
+        .then((built) => {
+          if (!built.success || !built.outputs[0]) throw new Error('no se pudo armar bots.js')
+          return built.outputs[0].text()
+        })
+    }
+    return botsScript
+  }
   const sweepTimer = setInterval(() => { rooms.sweep() }, 5_000)
   sweepTimer.unref()
 
@@ -52,6 +64,9 @@ export function serve(dir: string, port = 0) {
       }
       if (pathname === '/vacia') return new Response('<title>otra</title>otra pestaña', { headers: { 'content-type': 'text/html' } })
       if (pathname === '/bots.html') return new Response('<script type="module" src="bots.js"></script>', { headers: { 'content-type': 'text/html' } })
+      if (pathname === '/bots.js') {
+        return new Response(await loadBotsScript(), { headers: { 'content-type': 'text/javascript;charset=utf-8', 'cache-control': 'no-store' } })
+      }
       const filePath = resolveClientFile(clientReal, pathname)
       return filePath ? new Response(Bun.file(filePath)) : new Response('', { status: 404 })
     },

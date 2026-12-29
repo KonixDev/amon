@@ -11,7 +11,7 @@ export const TAGS = [
 export const ATTRS = [
   'class', 'title', 'src', 'alt', 'draggable', 'type', 'aria-pressed', 'disabled', 'data-slot', 'data-box', 'role',
   'aria-label', 'aria-labelledby', 'aria-hidden', 'id', 'name', 'placeholder', 'maxlength', 'inputmode', 'autocomplete',
-  'spellcheck', 'autofocus', 'value', 'min', 'max', 'step', 'data-wear',
+  'spellcheck', 'autofocus', 'value', 'min', 'max', 'step', 'data-wear', 'readonly',
 ] as const
 export const STYLES = ['transform', 'left', 'top', 'opacity', 'animation-duration', '--v', 'width', 'height', '--x', '--y'] as const
 const VERSION = 1
@@ -247,6 +247,7 @@ export class DomView {
   private listen(): void {
     const { root } = this
     root.addEventListener('click', (e) => {
+      if (e.target instanceof HTMLInputElement && e.target.readOnly) e.target.select()
       const handler = this.handler(e.target, On.Click)
       if (handler !== null) this.send(handler, On.Click, NOTHING, e.clientX, e.clientY)
     })

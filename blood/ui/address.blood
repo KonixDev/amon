@@ -202,3 +202,185 @@ pub fn host_json(name: str, port: u32, password: str, size: u32) -> str {
     w.end_object()
     w.finish()
 }
+
+/// Tamaños que puede crear una pestaña del navegador (8 km queda solo para el servidor nativo).
+pub const PARTY_SIZES: [u32; 2] = [2048, 4096]
+
+/// Dónde sirve el link de la partida del navegador.
+@derive(Copy, Eq)
+pub enum LocalScope { None, Localhost, Lan }
+
+/// Por qué falló una operación sobre la partida del navegador.
+@derive(Copy, Eq)
+pub enum PartyProblem { Name, Leased, LeaseLost, NewerFormat, NotFound, InvalidImport, SaveFailed, Crashed, Failed }
+
+/// Estado del anuncio de la sala en el servicio de presentación.
+@derive(Copy, Eq)
+pub enum PartyLinkState { Connecting, Open, Lost, Taken }
+
+@derive(Eq)
+pub struct SignalInfo {
+    pub page: str = ""
+    pub local: LocalScope = .None
+}
+
+@derive(Eq)
+pub struct SavedParty {
+    pub room: str = ""
+    pub name: str = ""
+    pub seed: u32 = 0
+    pub size: u32 = 2048
+    pub pvp: bool = true
+    pub leased: bool = false
+}
+
+@derive(Eq)
+pub struct ActiveParty {
+    pub room: str = ""
+    pub name: str = ""
+    pub link: str = ""
+    pub local: LocalScope = .None
+    pub players: u32 = 1
+    pub max_players: u32 = 8
+    pub link_state: PartyLinkState = .Connecting
+    pub save_ok: bool = true
+}
+
+@derive(Eq)
+pub struct PartyOpenOk {
+    pub room: str = ""
+    pub name: str = ""
+    pub link: str = ""
+    pub local: LocalScope = .None
+    pub max_players: u32 = 8
+}
+
+pub fn parse_local_scope(text: str) -> LocalScope {
+    match text {
+        "localhost" => .Localhost
+        "lan" => .Lan
+        _ => .None
+    }
+}
+
+pub fn parse_party_problem(code: str) -> PartyProblem {
+    match code {
+        "leased" | "already_open" => .Leased
+        "lease_lost" => .LeaseLost
+        "newer_format" => .NewerFormat
+        "not_found" => .NotFound
+        "invalid_import" => .InvalidImport
+        "save_failed" => .SaveFailed
+        "crashed" => .Crashed
+        _ => .Failed
+    }
+}
+
+pub fn parse_signal_info(data: [u8]) -> Option<SignalInfo> {
+    let c = std.json.Cursor.new(data)
+    if !bool_of(c, "ok") { return .None }
+    .Some(SignalInfo {
+        page: cut(text_of(c, "page"), 512),
+        local: parse_local_scope(text_of(c, "local")),
+    })
+}
+
+pub fn parse_party_list(data: [u8]) -> Option<Vec<SavedParty>> {
+    let c = std.json.Cursor.new(data)
+    if !bool_of(c, "ok") { return .None }
+    let out: Vec<SavedParty> = []
+    try {
+        let list = c.field("parties")?
+        while list.next_elem()? is .Some(item) {
+            let room = text_of(item, "room")
+            if !is_room(room) { continue }
+            let size = count_of(item, "size")
+            out.push(SavedParty {
+                room,
+                name: cut(text_of(item, "name"), 64),
+                seed: count_of(item, "seed"),
+                size: if size == 4096 || size == 8192 { size } else { 2048 },
+                pvp: try { item.bool_or("pvp", true)? } catch { std.json.Bad => true },
+                leased: bool_of(item, "leased"),
+            })
+        }
+    } catch { std.json.Bad => { return .None } }
+    .Some(out)
+}
+
+pub fn parse_party_open_ok(data: [u8]) -> Option<PartyOpenOk> {
+    let c = std.json.Cursor.new(data)
+    if !bool_of(c, "ok") { return .None }
+    let room = text_of(c, "room")
+    if !is_room(room) { return .None }
+    let max_p = count_of(c, "players")
+    .Some(PartyOpenOk {
+        room,
+        name: cut(text_of(c, "name"), 64),
+        link: cut(text_of(c, "link"), 512),
+        local: parse_local_scope(text_of(c, "local")),
+        max_players: if max_p >= 1 && max_p <= 8 { max_p } else { 8 },
+    })
+}
+
+/// Nada si contestó `ok: true` o si la persona cerró el selector (`cancelled`).
+pub fn parse_party_error(data: [u8]) -> Option<PartyProblem> {
+    let c = std.json.Cursor.new(data)
+    if bool_of(c, "ok") { return .None }
+    let code = text_of(c, "error")
+    if code == "cancelled" { return .None }
+    .Some(parse_party_problem(code))
+}
+
+pub fn parse_party_link_event(data: [u8]) -> Option<(PartyLinkState, str, LocalScope)> {
+    let c = std.json.Cursor.new(data)
+    let state: PartyLinkState = match text_of(c, "state") {
+        "open" => .Open
+        "lost" => .Lost
+        "taken" => .Taken
+        _ => { return .None }
+    }
+    .Some((state, cut(text_of(c, "link"), 512), parse_local_scope(text_of(c, "local"))))
+}
+
+pub fn parse_party_players_event(data: [u8]) -> Option<(u32, u32)> {
+    let c = std.json.Cursor.new(data)
+    let count = count_of(c, "count")
+    let max_p = count_of(c, "max")
+    if max_p == 0 { return .None }
+    .Some((count, max_p))
+}
+
+pub fn parse_party_crashed_event(data: [u8]) -> PartyProblem {
+    let c = std.json.Cursor.new(data)
+    let code = text_of(c, "code")
+    if code == "lease_lost" { .LeaseLost } else { .Crashed }
+}
+
+pub fn parse_party_close_saved(data: [u8]) -> bool {
+    let c = std.json.Cursor.new(data)
+    bool_of(c, "ok") && bool_of(c, "saved")
+}
+
+pub fn parse_copy_ok(data: [u8]) -> bool {
+    let c = std.json.Cursor.new(data)
+    bool_of(c, "ok")
+}
+
+pub fn party_create_json(name: str, size: u32, pvp: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_u64("size", size.to_u64())
+    w.field_bool("pvp", pvp)
+    w.end_object()
+    w.finish()
+}
+
+pub fn party_room_json(room: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("room", room)
+    w.end_object()
+    w.finish()
+}

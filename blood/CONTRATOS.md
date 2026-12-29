@@ -118,10 +118,11 @@ WebSocket /signal/<sala>, mensajes JSON:
 `secret` en hexadecimal; se acepta si da esa sala. Ofrece el amigo y contesta el anfitrión. El amigo cierra al abrirse el canal; el anfitrión queda y, si se corta, reintenta sin frenar la partida. Topes: 16 KB y 64 mensajes por amigo, 60 s para conectarse, 16 amigos esperando por sala, 5 entradas por segundo por sala.
 
 ### Puente
-- `Host.party(id, action, args)`, contesta por `amon_fetched` con JSON: `PARTY_LIST` 0 · `PARTY_OPEN` 1 · `PARTY_CLOSE` 2 (guarda) · `PARTY_DELETE` 3 · `PARTY_EXPORT` 4 · `PARTY_IMPORT` 5 (abre el selector de archivos).
-- `amon_party(h, kind: u32, data: [u8])` a `client.wasm`: 1 link (`{state:"open"|"lost"|"taken",page}`) · 2 la partida se cayó (texto) · 3 no se pudo guardar · 4 volvió a guardar.
+- `Host.party(id, action, args)`, contesta por `amon_fetched` con JSON: `PARTY_LIST` 0 · `PARTY_OPEN` 1 · `PARTY_CLOSE` 2 (guarda y avisa antes de cortar a los amigos) · `PARTY_DELETE` 3 · `PARTY_EXPORT` 4 · `PARTY_IMPORT` 5 (abre el selector de archivos) · `PARTY_INFO` 6 (consulta `/signal/info` y dice si la página es local o de red local) · `PARTY_COPY` 7 (copia el link sincrónicamente con `execCommand` sin usar `navigator.clipboard`).
+- `amon_party(h, kind: u32, data: [u8])` a `client.wasm`: 1 link (`{state:"open"|"lost"|"taken",page,link,local}`) · 2 la partida se cayó (`{code:"lease_lost"|"failed",detail}`) · 3 no se pudo guardar · 4 volvió a guardar · 5 jugadores conectados (`{count,max}`).
 - `amon_socket_failed(h, id: u32, reason: u32)`, antes de `amon_socket_close`: 1 no hay nadie en esa sala · 2 las dos redes no se pudieron conectar · 3 no contesta la presentación · 4 llena.
-- Con una sala el saludo se espera 25 s, no 8: armar la conexión puede tardar.
+- Mientras haya una partida abierta en la pestaña se registra `beforeunload` y se avisa en «listo» y en la pausa (con el link, botón de copiar, conteo y si el link sirve solo en esta PC o en la red local).
+- Con una sala el saludo se espera 25 s, no 8: armar la conexión puede tardar. Con `/?sala=<código>` la entrada pide solo el nombre. Si el anfitrión se corta sin cerrar, el amigo ve que se espera a que vuelva y entra solo cuando reabre.
 
 ## Mundo v4
 `WORLDGEN_VERSION` 4 (2 = biomas; 3 = relieve a escala de persona, objetos nuevos y parajes; 4 = acantilados); el TypeScript se quedó en la 1. Lo que se aparta de `docs/CONTRATOS.md` §4:

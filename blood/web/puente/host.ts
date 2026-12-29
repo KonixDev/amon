@@ -23,8 +23,10 @@ import {
   SOCKET_FAIL,
   isValidRoomCode,
   joinRoom,
+  localKindOf,
   parseJsonObject,
   parseSignalInfo,
+  partyPageBase,
   signalUrls,
   stayAwake,
 } from './salas.ts'
@@ -110,11 +112,14 @@ const PARTY_CLOSE = 2
 const PARTY_DELETE = 3
 const PARTY_EXPORT = 4
 const PARTY_IMPORT = 5
+const PARTY_INFO = 6
+const PARTY_COPY = 7
 
 const PARTY_EVENT_LINK = 1
 const PARTY_EVENT_CRASHED = 2
 const PARTY_EVENT_SAVE_FAILED = 3
 const PARTY_EVENT_SAVE_OK = 4
+const PARTY_EVENT_PLAYERS = 5
 
 const ROOM_SOCKET_PREFIX = 'amon-room:'
 const TOKEN_PREFIX = 'amon.token.sala:'
@@ -247,6 +252,39 @@ function downloadJsonFile(name: string, text: string): void {
   setTimeout(() => { URL.revokeObjectURL(url) }, 10_000)
 }
 
+/** Copia al portapapeles sin `navigator.clipboard` (anda también en `http://192.168.x.x`). */
+function copyTextSync(text: string): boolean {
+  if (text.length === 0) return false
+  try {
+    const field = document.querySelector<HTMLInputElement>('input[name="party-link"]')
+    if (field && field.value === text) {
+      field.focus()
+      field.select()
+      field.setSelectionRange(0, field.value.length)
+      if (document.execCommand('copy')) return true
+    }
+  } catch {
+    // Se intenta con un campo temporal abajo.
+  }
+  try {
+    const area = document.createElement('textarea')
+    area.value = text
+    area.setAttribute('readonly', '')
+    area.style.position = 'fixed'
+    area.style.left = '-9999px'
+    area.style.opacity = '0'
+    document.body.append(area)
+    area.focus()
+    area.select()
+    area.setSelectionRange(0, text.length)
+    const ok = document.execCommand('copy')
+    area.remove()
+    return ok
+  } catch {
+    return false
+  }
+}
+
 function jsonBuffer(value: unknown): ArrayBuffer {
   return encoder.encode(JSON.stringify(value)).buffer
 }
@@ -286,23 +324,27 @@ export function pageHost(
     detachPartyListeners = null
   }
 
-  const fetchSignalInfo = async (): Promise<ParsedSignalInfo> => {
+  const probeSignalInfo = async (): Promise<ParsedSignalInfo | null> => {
     if (cachedSignal && Date.now() - cachedSignal.at < SIGNAL_CACHE_MS) return cachedSignal.info
     const urls = readSignalMeta()
     const controller = new AbortController()
     const timer = setTimeout(() => { controller.abort() }, SIGNAL_INFO_TIMEOUT_MS)
     try {
       const response = await fetch(urls.info, { signal: controller.signal, cache: 'no-store' })
-      if (!response.ok) throw new Error(`${response.status}`)
+      if (!response.ok) return null
       const parsed = parseSignalInfo(await response.json())
-      if (!parsed) throw new Error('respuesta inválida de /signal/info')
+      if (!parsed) return null
       cachedSignal = { at: Date.now(), info: parsed }
       return parsed
     } catch {
-      return { signal: 1, page: null, ice: [...DEFAULT_ICE] }
+      return null
     } finally {
       clearTimeout(timer)
     }
+  }
+
+  const fetchSignalInfo = async (): Promise<ParsedSignalInfo> => {
+    return (await probeSignalInfo()) ?? { signal: 1, page: null, ice: [...DEFAULT_ICE] }
   }
 
   const ensureHosting = (): Promise<WebAssembly.Module> => {
@@ -411,6 +453,9 @@ export function pageHost(
             resolveReady(info)
           }
         },
+        onPlayers: (count, max) => {
+          if (activeParty === created) notifyParty(PARTY_EVENT_PLAYERS, JSON.stringify({ count, max }))
+        },
         onSaveStatus: (ok, detail) => {
           if (activeParty !== created) return
           if (ok) notifyParty(PARTY_EVENT_SAVE_OK, '')
@@ -426,20 +471,20 @@ export function pageHost(
             activeParty = null
             clearPartyHooks()
             releaseAwake()
-            notifyParty(PARTY_EVENT_CRASHED, TEXTOS.partyLeaseLost)
+            notifyParty(PARTY_EVENT_CRASHED, JSON.stringify({ code: 'lease_lost', detail: '' }))
           }
         },
-        onFailed: (detail) => {
+        onFailed: (detail, code) => {
           if (!settled) {
             settled = true
-            rejectReady(new Error(detail))
+            rejectReady(code ? new PartyStoreError(code, detail) : new Error(detail))
             return
           }
           if (activeParty === created) {
             activeParty = null
             clearPartyHooks()
             releaseAwake()
-            notifyParty(PARTY_EVENT_CRASHED, detail)
+            notifyParty(PARTY_EVENT_CRASHED, JSON.stringify({ code: 'failed', detail }))
           }
         },
       })
@@ -454,16 +499,28 @@ export function pageHost(
       const finalSeed = info?.seed ?? seed
       const finalSize = info?.size ?? size
       const finalPvp = info?.pvp ?? pvp
+      const base = partyPageBase(sigInfo.page, location.href)
+      const local = localKindOf(base)
+      const shareLink = `${base}/?sala=${finalRoom}`
 
       const onVisibility = (): void => { if (document.hidden && activeParty === created) created.save() }
       const onPageHide = (): void => { if (activeParty === created) created.save() }
+      const onBeforeUnload = (e: BeforeUnloadEvent): void => {
+        if (activeParty === created) {
+          created.save()
+          e.preventDefault()
+          e.returnValue = ''
+        }
+      }
       const onPointerDown = (): void => { activeAwake?.resume() }
       document.addEventListener('visibilitychange', onVisibility)
       window.addEventListener('pagehide', onPageHide)
+      window.addEventListener('beforeunload', onBeforeUnload)
       window.addEventListener('pointerdown', onPointerDown, { capture: true })
       detachPartyListeners = () => {
         document.removeEventListener('visibilitychange', onVisibility)
         window.removeEventListener('pagehide', onPageHide)
+        window.removeEventListener('beforeunload', onBeforeUnload)
         window.removeEventListener('pointerdown', onPointerDown, { capture: true })
       }
 
@@ -471,7 +528,9 @@ export function pageHost(
         created.publish(urls.wsRoom(finalRoom), finalSecret, {
           ice: sigInfo.ice,
           onState: (state) => {
-            if (activeParty === created) notifyParty(PARTY_EVENT_LINK, JSON.stringify({ state, page: sigInfo.page }))
+            if (activeParty === created) {
+              notifyParty(PARTY_EVENT_LINK, JSON.stringify({ state, page: sigInfo.page, link: shareLink, local }))
+            }
           },
         })
       }
@@ -483,7 +542,10 @@ export function pageHost(
         seed: finalSeed,
         size: finalSize,
         pvp: finalPvp,
+        players: created.maxPlayers,
         page: sigInfo.page,
+        link: shareLink,
+        local,
       })
     } catch (error) {
       releaseIfUnused()
@@ -492,6 +554,12 @@ export function pageHost(
   }
 
   const askParty = async (action: number, rawArgs: string, awake: AwakeHandle | null): Promise<ArrayBuffer> => {
+    if (action === PARTY_INFO) {
+      const info = await probeSignalInfo()
+      if (!info) return jsonBuffer({ ok: false })
+      const base = partyPageBase(info.page, location.href)
+      return jsonBuffer({ ok: true, signal: 1, page: base, local: localKindOf(base) })
+    }
     if (action === PARTY_OPEN) return openParty(rawArgs, awake)
     if (action === PARTY_CLOSE) {
       const current = activeParty
@@ -612,6 +680,11 @@ export function pageHost(
     web_desktop: (id: number, action: number, pointer: number, size: number) => { fetched(id, askDesktop(action, module().text(pointer, size))) },
     web_party: (id: number, action: number, pointer: number, size: number) => {
       const argsText = module().text(pointer, size)
+      if (action === PARTY_COPY) {
+        const ok = copyTextSync(argsText)
+        fetched(id, Promise.resolve(jsonBuffer({ ok })))
+        return
+      }
       // Se prende el sonido de -100 dB acá, adentro del clic de la persona, antes de cualquier await.
       let awake: AwakeHandle | null = null
       if (action === PARTY_OPEN && !activeParty) {

@@ -14,11 +14,13 @@ import {
   SOCKET_FAIL,
   isValidRoomCode,
   joinRoom,
+  localKindOf,
   parseGuestSignalMessage,
   parseHostSignalMessage,
   parseJsonObject,
   parseSignal,
   parseSignalInfo,
+  partyPageBase,
   signalUrls,
   splitPieces,
 } from './salas.ts'
@@ -436,4 +438,19 @@ test('Party: reconexión de presentación sin cortar partida, gone, taken y tope
     ;(globalThis as { Worker?: unknown }).Worker = prevWorker
     ;(globalThis as { document?: unknown }).document = prevDoc
   })
+})
+
+test('partyPageBase y localKindOf distinguen internet, localhost y red local', () => {
+  expect(partyPageBase('https://amon-7bk.pages.dev/', 'http://localhost:28920/?prueba=1')).toBe('https://amon-7bk.pages.dev')
+  expect(partyPageBase(null, 'http://192.168.1.55:28920/?calidad=media')).toBe('http://192.168.1.55:28920')
+  expect(partyPageBase('', 'https://ejemplo.com/amon/index.html?x=1')).toBe('https://ejemplo.com/amon')
+  expect(localKindOf('http://localhost:28920')).toBe('localhost')
+  expect(localKindOf('http://127.0.0.1:28920')).toBe('localhost')
+  expect(localKindOf('http://[::1]:28920')).toBe('localhost')
+  expect(localKindOf('http://192.168.0.15:28920')).toBe('lan')
+  expect(localKindOf('http://10.0.0.5:28920')).toBe('lan')
+  expect(localKindOf('http://172.16.4.2:28920')).toBe('lan')
+  expect(localKindOf('http://172.31.255.1:28920')).toBe('lan')
+  expect(localKindOf('http://172.32.0.1:28920')).toBe('')
+  expect(localKindOf('https://amon-7bk.pages.dev')).toBe('')
 })

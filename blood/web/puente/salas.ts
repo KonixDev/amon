@@ -3,6 +3,7 @@
  * Para el juego las dos son un enchufe más, con los mismos bytes que por WebSocket.
  * El servicio de presentación (`blood/signal/`) solo pasa las señas.
  */
+import type { PartyStoreErrorCode } from './guardado.ts'
 import type { FromParty, PartyReadyInfo, PartyRules, PartyStats, ToParty } from './partida.ts'
 
 export const SOCKET_FAIL = {
@@ -250,6 +251,41 @@ export function parseSignalInfo(raw: unknown): ParsedSignalInfo | null {
   return { signal: 1, page: typeof page === 'string' && page.length > 0 ? page : null, ice: ice.length > 0 ? ice : [...DEFAULT_ICE] }
 }
 
+export type LocalScope = '' | 'localhost' | 'lan'
+
+/** URL base limpia para armar `<página>/?sala=<sala>`. */
+export function partyPageBase(sigPage: string | null | undefined, pageHref: string): string {
+  const raw = (sigPage ?? '').trim()
+  if (raw.length > 0) return raw.replace(/\/+$/, '')
+  try {
+    const parsed = new URL(pageHref)
+    const cleanPath = parsed.pathname.replace(/\/(?:index\.html)?$/, '')
+    return `${parsed.origin}${cleanPath}`
+  } catch {
+    return ''
+  }
+}
+
+/** Si la página del link solo sirve en esta PC (`localhost`) o dentro de la red de la casa (`lan`). */
+export function localKindOf(url: string): LocalScope {
+  let host: string
+  try {
+    host = new URL(url).hostname.toLowerCase()
+  } catch {
+    return ''
+  }
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1)
+  if (host === 'localhost' || host === '::1' || host.endsWith('.localhost') || /^127\./.test(host)) return 'localhost'
+  if (host.endsWith('.local') || /^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host)) return 'lan'
+  const m172 = /^172\.(\d+)\./.exec(host)
+  if (m172) {
+    const second = Number.parseInt(m172[1]!, 10)
+    if (second >= 16 && second <= 31) return 'lan'
+  }
+  if (/^(?:fe80:|fc|fd)/i.test(host)) return 'lan'
+  return ''
+}
+
 /** Resuelve las URLs de `/signal/info` y `/signal/<sala>` a partir de `<meta name="amon-signal">`. */
 export function signalUrls(metaContent: string | null | undefined, pageHref: string): { info: string; wsRoom: (room: string) => string } {
   const raw = (metaContent ?? '').trim()
@@ -403,9 +439,10 @@ export interface PartyOptions {
   owner?: Uint8Array<ArrayBuffer>
   worldgen?: number
   onReady?: (info?: PartyReadyInfo) => void
+  onPlayers?: (count: number, max: number) => void
   onSaveStatus?: (ok: boolean, detail?: string) => void
   onLeaseLost?: () => void
-  onFailed: (detail: string) => void
+  onFailed: (detail: string, code?: PartyStoreErrorCode) => void
 }
 
 interface ActivePlug {
@@ -430,13 +467,17 @@ export class Party {
   private readonly plugs = new Map<number, ActivePlug>()
   private readonly peers = new Map<number, PeerEntry>()
   private readonly onReady: ((info?: PartyReadyInfo) => void) | undefined
+  private readonly onPlayers: ((count: number, max: number) => void) | undefined
   private readonly onSaveStatus: ((ok: boolean, detail?: string) => void) | undefined
   private readonly onLeaseLost: (() => void) | undefined
-  private readonly onFailed: (detail: string) => void
+  private readonly onFailed: (detail: string, code?: PartyStoreErrorCode) => void
   private last = LOCAL
   private waiting = 0
+  private lastReportedPlayers = -1
   private asked: ((stats: PartyStats) => void)[] = []
   private stopWaiters: ((saved: boolean) => void)[] = []
+  private stopTimer: ReturnType<typeof setTimeout> | null = null
+  private stopping = false
   private signalSocket: WebSocket | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private reconnectAttempt = 0
@@ -448,6 +489,7 @@ export class Party {
     this.room = options.room ?? null
     this.maxPlayers = Math.min(Math.max(1, Math.floor(options.rules.players)), MAX_PLAYERS)
     this.onReady = options.onReady
+    this.onPlayers = options.onPlayers
     this.onSaveStatus = options.onSaveStatus
     this.onLeaseLost = options.onLeaseLost
     this.onFailed = options.onFailed
@@ -474,6 +516,15 @@ export class Party {
   get playerCount(): number { return this.plugs.size }
   get waitingCount(): number { return this.waiting }
 
+  private emitPlayers(): void {
+    if (this.stopped) return
+    let greeted = 0
+    for (const plug of this.plugs.values()) if (plug.greeted) greeted++
+    if (greeted === this.lastReportedPlayers) return
+    this.lastReportedPlayers = greeted
+    this.onPlayers?.(greeted, this.maxPlayers)
+  }
+
   private post(message: ToParty, transfer: Transferable[] = []): void {
     if (this.stopped) return
     this.worker.postMessage(message, transfer)
@@ -484,7 +535,7 @@ export class Party {
       this.onReady?.(message.party)
     } else if (message.type === 'failed') {
       this.close()
-      this.onFailed(message.detail)
+      this.onFailed(message.detail, message.code)
     } else if (message.type === 'leaseLost') {
       this.close()
       this.onLeaseLost?.()
@@ -495,9 +546,12 @@ export class Party {
       if (plug && plug.remote && !plug.greeted) {
         plug.greeted = true
         this.waiting = Math.max(0, this.waiting - 1)
+        this.emitPlayers()
       }
     } else if (message.type === 'stopped') {
-      this.finishStop(message.saved)
+      const hasRemote = [...this.plugs.values()].some((p) => p.remote)
+      if (hasRemote) setTimeout(() => { this.finishStop(message.saved) }, 150)
+      else this.finishStop(message.saved)
     } else if (message.type === 'stats') {
       for (const done of this.asked.splice(0)) done(message.stats)
     } else if (message.type === 'out') {
@@ -543,6 +597,7 @@ export class Party {
       if (!live) return
       live = false
       this.plugs.delete(conn)
+      this.emitPlayers()
       this.post({ type: 'close', conn })
       queueMicrotask(() => { events.closed() })
     }
@@ -552,6 +607,7 @@ export class Party {
       remote: false,
       greeted: true,
     })
+    this.emitPlayers()
     this.post({ type: 'open', conn })
     queueMicrotask(() => { if (live) events.open() })
     return {
@@ -611,6 +667,7 @@ export class Party {
         this.waiting = Math.max(0, this.waiting - 1)
       }
       this.plugs.delete(conn)
+      this.emitPlayers()
       channel.onmessage = null
       channel.onclose = null
       this.post({ type: 'close', conn })
@@ -830,17 +887,23 @@ export class Party {
   stop(): Promise<boolean> {
     if (this.stopped) return Promise.resolve(true)
     this.stopSignal()
-    for (const id of [...this.peers.keys()]) this.dropPeer(id)
+    this.dropPendingPeers()
     return new Promise((resolve) => {
       this.stopWaiters.push(resolve)
+      if (this.stopping) return
+      this.stopping = true
       this.post({ type: 'stop' })
-      setTimeout(() => { this.finishStop(false) }, 5_000)
+      this.stopTimer = setTimeout(() => { this.finishStop(false) }, 5_000)
     })
   }
 
   private finishStop(saved: boolean): void {
     if (this.stopped) return
     this.stopped = true
+    if (this.stopTimer !== null) {
+      clearTimeout(this.stopTimer)
+      this.stopTimer = null
+    }
     this.stopSignal()
     for (const id of [...this.peers.keys()]) this.dropPeer(id)
     for (const plug of [...this.plugs.values()]) plug.end(true)

@@ -84,6 +84,19 @@ pub const Act.CREDITS: u32 = 53
 pub const Act.TAKE_ALL: u32 = 54
 /// La prueba de rendimiento.
 pub const Act.BENCH: u32 = 55
+/// Partida en el navegador: tamaño, PvP, crear, seguir, bajar copia, borrar (con confirmación), importar y copiar link.
+pub const Act.PARTY_SIZE: u32 = 64
+pub const Act.PARTY_PVP: u32 = 65
+pub const Act.PARTY_CREATE: u32 = 66
+pub const Act.PARTY_RESUME: u32 = 67
+pub const Act.PARTY_EXPORT: u32 = 68
+pub const Act.PARTY_DELETE_ASK: u32 = 69
+pub const Act.PARTY_DELETE_YES: u32 = 70
+pub const Act.PARTY_DELETE_NO: u32 = 71
+pub const Act.PARTY_IMPORT: u32 = 72
+pub const Act.PARTY_COPY: u32 = 73
+/// Frena la propagación del clic (p. ej. tocar el link en «listo» o pausa no vuelve al juego).
+pub const Act.NOOP: u32 = 74
 
 pub fn act(what: u32, which: u32) -> u32 { what << 16 | which }
 
@@ -131,6 +144,25 @@ pub struct ViewState {
     pub problem: Option<(HostProblem, str)> = .None
     /// Direcciones para pasarle a otro, mientras la partida es de esta PC.
     pub shared: Option<Vec<str>> = .None
+    // Partida en el navegador (cuando `/signal/info` contesta, o invitación `/?sala=…`)
+    pub has_signal: bool = false
+    pub signal_page: str = ""
+    pub page_local: LocalScope = .None
+    pub invite: Option<str> = .None
+    pub party_size: u32 = 2048
+    pub party_pvp: bool = true
+    pub party_busy: bool = false
+    pub party_closing: bool = false
+    pub party_problem: Option<PartyProblem> = .None
+    pub party_notice: str = ""
+    pub parties: Vec<SavedParty> = []
+    pub parties_loaded: bool = false
+    /// Sala sobre la que se está pidiendo confirmación para borrarla.
+    pub party_deleting: Option<str> = .None
+    /// Partida propia abierta en esta pestaña.
+    pub party_active: Option<ActiveParty> = .None
+    /// Hasta cuándo mostrar «Copiado» en el botón del link (`Host.now`).
+    pub copied_until: f64 = 0.0
     // Fabricar. `picked` = lo último que se miró: al volver a abrir el panel sigue ahí.
     pub group: Option<RecipeGroup> = .None
     pub search: str = ""
@@ -197,6 +229,8 @@ pub struct Boot {
     /// De `Host.page_flags`.
     pub desktop: bool = false
     pub secure: bool = false
+    /// Invitación `/?sala=<código>`, si vino en la dirección y es válida.
+    pub invite: Option<str> = .None
 }
 
 pub struct Ui {
@@ -209,7 +243,7 @@ pub struct Ui {
 
 pub fn Ui.new(boot: Boot) -> Ui {
     let host = if !boot.served.is_empty() { boot.served.clone() } else if !boot.host.is_empty() { boot.host.clone() } else { "localhost" }
-    Ui { view: ViewState { last_name: boot.name.clone(), last_host: host }, desktop: boot.desktop, secure: boot.secure }
+    Ui { view: ViewState { last_name: boot.name.clone(), last_host: host, invite: boot.invite.clone() }, desktop: boot.desktop, secure: boot.secure }
 }
 
 /// Lo que hay que ejecutar, en orden.
@@ -235,10 +269,13 @@ priv fn Ui.sync(mut u: Ui, s: UiState, now: f64) {
         u.view.menu_at = 0
         if s.screen == .Entry {
             u.view.hosting = false
+            u.view.party_busy = false
+            u.view.party_closing = false
+            u.view.party_deleting = .None
             u.view.name = u.view.last_name.clone()
             u.view.server = u.view.last_host.clone()
             u.view.password = u.view.last_password.clone()
-            u.look_up(now)
+            if u.view.invite.is_none() { u.look_up(now) }
         }
     }
     if s.screen == .Game && s.locked {
@@ -291,7 +328,7 @@ priv fn Ui.look_up(mut u: Ui, now: f64) {
 pub fn Ui.update(mut u: Ui, s: UiState, now: f64) {
     u.sync(s, now)
     u.update_map(s)
-    if u.view.look == .Looking && s.screen == .Entry && !u.view.hosting && now >= u.view.look_at {
+    if u.view.look == .Looking && s.screen == .Entry && !u.view.hosting && u.view.invite.is_none() && now >= u.view.look_at {
         if !u.view.look_asked && u.view.look_host is .Some(host) && room_code_of(host).is_none() {
             u.commands.push(.FetchInfo { seq: u.view.look_seq, url: info_url(host, u.secure) })
             u.view.look_asked = true
@@ -339,6 +376,98 @@ pub fn Ui.host_arrived(mut u: Ui, data: [u8]) {
     u.commands.push(.Enter { name: u.view.name.trim(), host: "127.0.0.1:$port", password: u.view.host_password.clone(), own: true })
 }
 
+/// Contestó `/signal/info`: si anda, en el navegador se ofrecen las pestañas «Entrar» y «Crear partida».
+pub fn Ui.signal_arrived(mut u: Ui, ok: bool, data: [u8]) {
+    if u.desktop { return }
+    if ok && parse_signal_info(data) is .Some(info) {
+        u.view.has_signal = true
+        u.view.signal_page = info.page
+        u.view.page_local = info.local
+    }
+}
+
+pub fn Ui.party_list_arrived(mut u: Ui, ok: bool, data: [u8]) {
+    u.view.parties_loaded = true
+    if ok && parse_party_list(data) is .Some(list) { u.view.parties = list }
+}
+
+pub fn Ui.party_opened(mut u: Ui, ok: bool, data: [u8]) {
+    if !u.view.party_busy { return }
+    u.view.party_busy = false
+    if ok && parse_party_open_ok(data) is .Some(opened) {
+        let link = if !opened.link.is_empty() { opened.link.clone() }
+            else if !u.view.signal_page.is_empty() { "${u.view.signal_page}/?sala=${opened.room}" }
+            else { "" }
+        let local = if opened.local != .None { opened.local } else { u.view.page_local }
+        u.view.party_active = .Some(ActiveParty {
+            room: opened.room.clone(),
+            name: opened.name,
+            link,
+            local,
+            players: 1,
+            max_players: opened.max_players,
+            link_state: .Connecting,
+            save_ok: true,
+        })
+        u.view.party_problem = .None
+        u.view.party_notice = ""
+        u.view.shared = .None
+        u.commands.push(.Enter { name: u.view.last_name.clone(), host: "$ROOM_PREFIX${opened.room}", password: "", own: false })
+        return
+    }
+    u.view.party_problem = .Some(parse_party_error(data) ?? .Failed)
+}
+
+pub fn Ui.party_deleted(mut u: Ui, ok: bool, data: [u8]) {
+    if ok && parse_party_error(data).is_none() {
+        u.view.party_problem = .None
+        u.commands.push(.PartyList)
+    } else {
+        u.view.party_problem = parse_party_error(data)
+    }
+}
+
+pub fn Ui.party_exported(mut u: Ui, ok: bool, data: [u8]) {
+    if !ok || parse_party_error(data).is_some() { u.view.party_problem = parse_party_error(data) }
+}
+
+pub fn Ui.party_imported(mut u: Ui, ok: bool, data: [u8]) {
+    let err: Option<PartyProblem> = if ok { parse_party_error(data) } else { .Some(.InvalidImport) }
+    if err is .Some(problem) {
+        u.view.party_problem = .Some(problem)
+        u.view.party_notice = ""
+        return
+    }
+    if ok && parse_copy_ok(data) {
+        u.view.party_problem = .None
+        u.view.party_notice = PartyText.IMPORT_OK
+        u.commands.push(.PartyList)
+    }
+}
+
+pub fn Ui.party_copied(mut u: Ui, ok: bool, data: [u8], now: f64) {
+    if ok && parse_copy_ok(data) { u.view.copied_until = now + 2500.0 }
+}
+
+pub fn Ui.party_link_updated(mut u: Ui, data: [u8]) {
+    let .Some(active) = u.view.party_active else { return }
+    let .Some(parsed) = parse_party_link_event(data) else { return }
+    let link = if !parsed.1.is_empty() { parsed.1 } else { active.link }
+    let local = if parsed.2 != .None { parsed.2 } else { active.local }
+    u.view.party_active = .Some(ActiveParty { link_state: parsed.0, link, local, ..active })
+}
+
+pub fn Ui.party_players_updated(mut u: Ui, data: [u8]) {
+    let .Some(active) = u.view.party_active else { return }
+    let .Some(counts) = parse_party_players_event(data) else { return }
+    u.view.party_active = .Some(ActiveParty { players: counts.0, max_players: counts.1, ..active })
+}
+
+pub fn Ui.party_save_updated(mut u: Ui, ok: bool) {
+    let .Some(active) = u.view.party_active else { return }
+    u.view.party_active = .Some(ActiveParty { save_ok: ok, ..active })
+}
+
 /// 0 = no es un puerto: el programa de escritorio lo rechaza y dice por qué.
 priv fn port_number(text: str) -> u32 {
     let clean = text.trim()
@@ -375,6 +504,7 @@ pub fn Ui.event(mut u: Ui, s: UiState, handler: u32, kind: u32, value: [u8], x: 
     let what = handler >> 16
     let which = handler & 0xFFFF
     if what == Act.TAKE_ALL { u.take_all(s) }
+    else if what >= Act.PARTY_SIZE { u.party_event(s, what, which, std.text.from_utf8_lossy(value)) }
     else if what >= Act.TRADE { u.post_event(s, what, which) }
     else if what >= Act.PAGE { u.page_event(s, what, which) }
     else if what >= Act.TEAM_NAME { u.team_event(s, what, which, kind.to_u8(), value) }
@@ -389,6 +519,7 @@ priv fn Ui.entry_event(mut u: Ui, s: UiState, what: u32, which: u32, text: str, 
     if s.screen != .Entry { return }
     match what {
         Act.TAB => {
+            if !u.desktop && !u.view.has_signal { return }
             u.commands.push(.SetError { error: .None })
             let host = which == 1
             if host == u.view.hosting { return }
@@ -400,13 +531,21 @@ priv fn Ui.entry_event(mut u: Ui, s: UiState, what: u32, which: u32, text: str, 
                 u.look_up(now)
                 return
             }
-            u.view.status = .None
-            u.view.port = "${amon.config.DEFAULT_PORT}"
-            u.view.host_password = ""
-            u.view.size = amon.config.DEFAULT_WORLD_SIZE
-            u.view.busy = false
-            u.view.problem = .None
-            u.commands.push(.AskStatus)
+            if u.desktop {
+                u.view.status = .None
+                u.view.port = "${amon.config.DEFAULT_PORT}"
+                u.view.host_password = ""
+                u.view.size = amon.config.DEFAULT_WORLD_SIZE
+                u.view.busy = false
+                u.view.problem = .None
+                u.commands.push(.AskStatus)
+            } else {
+                u.view.party_busy = false
+                u.view.party_problem = .None
+                u.view.party_notice = ""
+                u.view.party_deleting = .None
+                u.commands.push(.PartyList)
+            }
         }
         Act.NAME => { u.view.name = text.clone() }
         Act.SERVER => {
@@ -418,6 +557,12 @@ priv fn Ui.entry_event(mut u: Ui, s: UiState, what: u32, which: u32, text: str, 
             let name = u.view.name.trim()
             if name.is_empty() {
                 u.commands.push(.SetError { error: .Some(.Name) })
+                return
+            }
+            if !u.desktop && u.view.invite is .Some(room) {
+                u.view.last_name = name.clone()
+                u.view.shared = .None
+                u.commands.push(.Enter { name, host: "$ROOM_PREFIX$room", password: "", own: false })
                 return
             }
             let .Some(host) = parse_host(u.view.server) else {
@@ -451,6 +596,77 @@ priv fn Ui.entry_event(mut u: Ui, s: UiState, what: u32, which: u32, text: str, 
             u.view.busy = true
             u.view.problem = .None
             u.commands.push(.StartHost { json: host_json(server, port_number(u.view.port), u.view.host_password, size) })
+        }
+        _ => {}
+    }
+}
+
+priv fn Ui.party_event(mut u: Ui, s: UiState, what: u32, which: u32, text: str) {
+    if what == Act.NOOP { return }
+    if what == Act.PARTY_COPY {
+        if u.view.party_active is .Some(active) && !active.link.is_empty() {
+            u.commands.push(.PartyCopy { text: active.link.clone() })
+        }
+        return
+    }
+    if s.screen != .Entry || u.desktop || !u.view.has_signal { return }
+    match what {
+        Act.PARTY_SIZE => {
+            let size = (std.num.parse_u64(text) ?? 0).to_u32()
+            for known in PARTY_SIZES { if known == size { u.view.party_size = size } }
+        }
+        Act.PARTY_PVP => { u.view.party_pvp = text != "0" }
+        Act.PARTY_CREATE => {
+            if u.view.party_busy { return }
+            let name = u.view.name.trim()
+            if name.is_empty() {
+                u.view.party_problem = .Some(.Name)
+                return
+            }
+            let size = PARTY_SIZES[0]
+            for known in PARTY_SIZES { if known == u.view.party_size { size = known } }
+            u.view.party_busy = true
+            u.view.party_problem = .None
+            u.view.party_notice = ""
+            u.view.party_deleting = .None
+            u.view.last_name = name.clone()
+            u.commands.push(.PartyCreate { name: HostText.server_name(name), size, pvp: u.view.party_pvp })
+        }
+        Act.PARTY_RESUME => {
+            if u.view.party_busy { return }
+            let name = u.view.name.trim()
+            if name.is_empty() {
+                u.view.party_problem = .Some(.Name)
+                return
+            }
+            let .Some(saved) = u.view.parties.get_view(which.to_u64()) else { return }
+            u.view.party_busy = true
+            u.view.party_problem = .None
+            u.view.party_notice = ""
+            u.view.party_deleting = .None
+            u.view.last_name = name.clone()
+            u.commands.push(.PartyResume { room: saved.room.clone() })
+        }
+        Act.PARTY_EXPORT => {
+            if u.view.parties.get_view(which.to_u64()) is .Some(saved) {
+                u.commands.push(.PartyExport { room: saved.room.clone() })
+            }
+        }
+        Act.PARTY_DELETE_ASK => {
+            if u.view.parties.get_view(which.to_u64()) is .Some(saved) {
+                u.view.party_deleting = .Some(saved.room.clone())
+            }
+        }
+        Act.PARTY_DELETE_NO => { u.view.party_deleting = .None }
+        Act.PARTY_DELETE_YES => {
+            let .Some(saved) = u.view.parties.get_view(which.to_u64()) else { return }
+            u.view.party_deleting = .None
+            u.commands.push(.PartyDelete { room: saved.room.clone() })
+        }
+        Act.PARTY_IMPORT => {
+            u.view.party_problem = .None
+            u.view.party_notice = ""
+            u.commands.push(.PartyImport)
         }
         _ => {}
     }

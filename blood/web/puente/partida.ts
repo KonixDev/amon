@@ -7,12 +7,13 @@ import {
   LEASE_MS,
   LEASE_RENEW_MS,
   PartySaver,
+  PartyStoreError,
   decodeRowPacket,
   encodeRows,
   openPartyDb,
   randomHex,
 } from './guardado.ts'
-import type { PartyDb, PartyLease, PartyRecord } from './guardado.ts'
+import type { PartyDb, PartyLease, PartyRecord, PartyStoreErrorCode } from './guardado.ts'
 import { Blobs, commonHost } from './host.ts'
 import { Module, importsFor } from './modulo.ts'
 import { TEXTOS } from './textos.ts'
@@ -76,7 +77,7 @@ export type FromParty =
   | { type: 'saveStatus'; ok: boolean; detail?: string }
   | { type: 'leaseLost' }
   | { type: 'stopped'; saved: boolean }
-  | { type: 'failed'; detail: string }
+  | { type: 'failed'; detail: string; code?: PartyStoreErrorCode }
   | { type: 'stats'; stats: PartyStats }
 
 const STEP_MS = 1000 / 30
@@ -320,7 +321,9 @@ self.onmessage = ({ data: message }: MessageEvent<ToParty>) => {
   if (message.type === 'start') {
     start(message).catch(async (error: unknown) => {
       await releaseStorage()
-      say({ type: 'failed', detail: error instanceof Error ? error.message : String(error) })
+      const detail = error instanceof Error ? error.message : String(error)
+      if (error instanceof PartyStoreError) say({ type: 'failed', detail, code: error.code })
+      else say({ type: 'failed', detail })
     })
   } else if (message.type === 'stop' && !module) {
     void stopParty()
