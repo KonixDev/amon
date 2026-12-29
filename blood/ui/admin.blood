@@ -1,0 +1,598 @@
+/// Panel visual de administrador: catálogo de objetos y kits, jugadores y poderes, y control del mundo.
+/// Solo se muestra cuando el servidor informa `UiState.admin.active`.
+namespace amon.ui
+
+pub const ADMIN_QUANTITIES: [u32; 6] = [1, 10, 50, 100, 500, 1000]
+const ADMIN_HOUR_MINUTES: [u32; 4] = [390, 720, 1110, 1380]
+
+/// Todos los objetos entregables por `/give` y `AdminAction.GIVE`: los `ItemId.known` salvo `NONE` y `PARCEL` (71).
+pub fn admin_items() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for item in 1u8..=81 {
+        if amon.protocol.ItemId.known(item) && item != amon.protocol.ItemId.PARCEL { out.push(item) }
+    }
+    out
+}
+
+/// Categoría del catálogo (1..9); 0 = no pertenece al catálogo entregable.
+pub fn admin_category(item: u8) -> u32 {
+    if item == amon.protocol.ItemId.NONE || item == amon.protocol.ItemId.PARCEL || !amon.protocol.ItemId.known(item) { return 0 }
+    match amon.game.item_def(item).category {
+        .Weapon => 1
+        .Ammo => 2
+        .Medical => 3
+        .Tool => 4
+        .Resource => 5
+        .Plan | .Placeable | .Lock => 6
+        .Clothing => 7
+        .Key => 8
+        .Food => 9
+        _ => 0
+    }
+}
+
+/// Nombre del filtro `i` (0 = Todo, 1..9 = categorías).
+pub fn admin_filter(i: u32) -> str { AdminText.filter(i) }
+
+/// Coincidencia instantánea por nombre en español o por ID inglés de `/give`.
+pub fn admin_matches(query: str, item: u8) -> bool {
+    let wanted = plain(query)
+    if wanted.is_empty() { return true }
+    plain(item_name(item)).contains(wanted) || plain(item_code(item)).contains(wanted)
+}
+
+/// Cantidad por defecto para «Auto» según `max_stack`.
+pub fn admin_smart_qty(item: u8) -> u32 {
+    let max_stack = amon.game.item_def(item).max_stack
+    if max_stack == 0 { return 1 }
+    if max_stack >= 1000 { return 100 }
+    max_stack
+}
+
+/// Cantidad efectiva según la selección del panel (0 = Auto, 1..6 = presets).
+pub fn admin_qty_of(v: ViewState, item: u8) -> u32 {
+    if v.admin_qty == 0 || v.admin_qty > ADMIN_QUANTITIES.len().to_u32() { return admin_smart_qty(item) }
+    ADMIN_QUANTITIES[(v.admin_qty - 1).to_u64()]
+}
+
+/// Destinatario efectivo que viaja en `UiCommand.Admin.target`: Yo (`0`) se resuelve a `s.admin.me`.
+pub fn admin_recipient(s: UiState, v: ViewState) -> u32 {
+    if v.admin_target == 0 { s.admin.me } else { v.admin_target }
+}
+
+/// Nombre visible del destinatario activo.
+pub fn admin_target_label(s: UiState, v: ViewState) -> str {
+    if v.admin_target == 0 || v.admin_target == s.admin.me { return AdminText.YOU.clone() }
+    if v.admin_target == amon.protocol.ADMIN_ALL { return AdminText.ALL.clone() }
+    for p in s.admin.players { if p.id == v.admin_target { return p.name.clone() } }
+    AdminText.YOU.clone()
+}
+
+/// Sitios con edificio (todos los `SiteKind` salvo las cuevas 6 y 7).
+pub fn admin_site_kinds() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for kind in 0u8..amon.worldgen.SiteKind.COUNT.to_u8() {
+        if amon.worldgen.has_building(kind) { out.push(kind) }
+    }
+    out
+}
+
+priv fn admin_target_powers(s: UiState, v: ViewState) -> (bool, bool) {
+    if v.admin_target == 0 || v.admin_target == s.admin.me { return (s.admin.flying, s.admin.god) }
+    for p in s.admin.players { if p.id == v.admin_target { return (p.flying, p.god) } }
+    (false, false)
+}
+
+priv fn parse_coord(text: str) -> Option<f64> {
+    let clean = text.trim()
+    if clean.is_empty() { return .None }
+    let n = try { std.num.parse_f64(clean)? } catch { std.Malformed { .. } => { return .None } }
+    if n.is_finite() { .Some(n) } else { .None }
+}
+
+priv fn clamp_coord_input(text: str) -> str {
+    if text.len() <= 12 { return text.clone() }
+    text[..text.floor_char_boundary(12)].clone()
+}
+
+priv fn admin_cmd(action: u8, target: u32, a: u32, b: u32, x: f64, z: f64, text: str) -> UiCommand {
+    .Admin { action, target, a, b, x, z, text: text.clone() }
+}
+
+// ——— Eventos ———
+
+pub fn Ui.admin_event(mut u: Ui, s: UiState, what: u32, which: u32, kind: u8, text: str, _now: f64) {
+    if s.screen != .Game || s.death.is_some() || !s.admin.active { return }
+    if what == Act.ADMIN_OPEN {
+        if s.panel != .Admin { u.commands.push(.Go { panel: .Admin, crafting: false }) }
+        return
+    }
+    if s.panel != .Admin { return }
+    if what != Act.ADMIN_PLAYER_KICK && what != Act.ADMIN_PLAYER_BAN { u.view.admin_asking = .None }
+    match what {
+        Act.ADMIN_CLOSE => { u.commands.push(.ClosePanel) }
+        Act.ADMIN_TAB => { if which <= 2 { u.view.admin_tab = which } }
+        Act.ADMIN_TARGET_YO => { u.view.admin_target = 0 }
+        Act.ADMIN_TARGET_ALL => { u.view.admin_target = amon.protocol.ADMIN_ALL }
+        Act.ADMIN_TARGET_PLAYER => {
+            if s.admin.players.get_view(which.to_u64()) is .Some(p) {
+                u.view.admin_target = if p.id == s.admin.me { 0 } else { p.id }
+            }
+        }
+        Act.ADMIN_SEARCH => { if kind == On.INPUT { u.view.admin_search = text.clone() } }
+        Act.ADMIN_FILTER => { if which < ADMIN_FILTERS.len().to_u32() { u.view.admin_filter = which } }
+        Act.ADMIN_QTY => { if which <= ADMIN_QUANTITIES.len().to_u32() { u.view.admin_qty = which } }
+        Act.ADMIN_PICK => {
+            if which <= 255 && admin_category(which.to_u8()) > 0 { u.view.admin_item = which.to_u8() }
+        }
+        Act.ADMIN_KIT => {
+            if which >= amon.protocol.ADMIN_KIT_COUNT.to_u32() { return }
+            let target = admin_recipient(s, u.view)
+            if target == 0 { return }
+            u.commands.push(admin_cmd(amon.protocol.AdminAction.GIVE_KIT, target, which, 0, 0.0, 0.0, ""))
+        }
+        Act.ADMIN_GIVE => {
+            let item = u.view.admin_item
+            if admin_category(item) == 0 { return }
+            let target = admin_recipient(s, u.view)
+            if target == 0 { return }
+            let qty = admin_qty_of(u.view, item)
+            u.commands.push(admin_cmd(amon.protocol.AdminAction.GIVE, target, item.to_u32(), qty, 0.0, 0.0, ""))
+        }
+        Act.ADMIN_GIVE_ARM => {
+            let item = u.view.admin_item
+            if admin_category(item) == 0 || amon.game.ranged_of(item).is_none() { return }
+            let target = admin_recipient(s, u.view)
+            if target == 0 { return }
+            u.commands.push(admin_cmd(amon.protocol.AdminAction.GIVE_ARM, target, item.to_u32(), 0, 0.0, 0.0, ""))
+        }
+        Act.ADMIN_FLY | Act.ADMIN_GOD => {
+            if u.view.admin_target == amon.protocol.ADMIN_ALL { return }
+            let target = admin_recipient(s, u.view)
+            if target == 0 { return }
+            let action = if what == Act.ADMIN_FLY { amon.protocol.AdminAction.FLY } else { amon.protocol.AdminAction.GOD }
+            u.commands.push(admin_cmd(action, target, 0, 0, 0.0, 0.0, ""))
+        }
+        Act.ADMIN_PLAYER_SELECT => {
+            if s.admin.players.get_view(which.to_u64()) is .Some(p) {
+                u.view.admin_target = if p.id == s.admin.me { 0 } else { p.id }
+            }
+        }
+        Act.ADMIN_PLAYER_GO | Act.ADMIN_PLAYER_BRING => {
+            let .Some(p) = s.admin.players.get_view(which.to_u64()) else { return }
+            if p.id == s.admin.me { return }
+            let action = if what == Act.ADMIN_PLAYER_GO { amon.protocol.AdminAction.TP_TO_PLAYER } else { amon.protocol.AdminAction.BRING_PLAYER }
+            u.commands.push(admin_cmd(action, p.id, 0, 0, 0.0, 0.0, ""))
+        }
+        Act.ADMIN_PLAYER_FLY | Act.ADMIN_PLAYER_GOD => {
+            let .Some(p) = s.admin.players.get_view(which.to_u64()) else { return }
+            let action = if what == Act.ADMIN_PLAYER_FLY { amon.protocol.AdminAction.FLY } else { amon.protocol.AdminAction.GOD }
+            u.commands.push(admin_cmd(action, p.id, 0, 0, 0.0, 0.0, ""))
+        }
+        Act.ADMIN_PLAYER_KICK | Act.ADMIN_PLAYER_BAN => {
+            let .Some(p) = s.admin.players.get_view(which.to_u64()) else { return }
+            if p.id == s.admin.me { return }
+            if u.view.admin_asking != .Some((what, p.id)) {
+                u.view.admin_asking = .Some((what, p.id))
+                return
+            }
+            u.view.admin_asking = .None
+            let action = if what == Act.ADMIN_PLAYER_KICK { amon.protocol.AdminAction.KICK } else { amon.protocol.AdminAction.BAN }
+            u.commands.push(admin_cmd(action, p.id, 0, 0, 0.0, 0.0, ""))
+        }
+        Act.ADMIN_TIME => {
+            if which <= 1439 { u.commands.push(admin_cmd(amon.protocol.AdminAction.TIME, 0, which, 0, 0.0, 0.0, "")) }
+        }
+        Act.ADMIN_TP_SITE => {
+            if u.view.admin_target == amon.protocol.ADMIN_ALL { return }
+            let target = admin_recipient(s, u.view)
+            if target == 0 { return }
+            if which < amon.worldgen.SiteKind.COUNT.to_u32() && amon.worldgen.has_building(which.to_u8()) {
+                u.commands.push(admin_cmd(amon.protocol.AdminAction.TELEPORT, target, which, 1, 0.0, 0.0, ""))
+            }
+        }
+        Act.ADMIN_X => { if kind == On.INPUT { u.view.admin_x = clamp_coord_input(text) } }
+        Act.ADMIN_Z => { if kind == On.INPUT { u.view.admin_z = clamp_coord_input(text) } }
+        Act.ADMIN_TP_COORDS => {
+            if u.view.admin_target == amon.protocol.ADMIN_ALL { return }
+            let target = admin_recipient(s, u.view)
+            if target == 0 { return }
+            let .Some(x) = parse_coord(u.view.admin_x) else { return }
+            let .Some(z) = parse_coord(u.view.admin_z) else { return }
+            u.commands.push(admin_cmd(amon.protocol.AdminAction.TELEPORT, target, 0, 0, x, z, ""))
+        }
+        Act.ADMIN_EVENT => {
+            if which >= amon.protocol.ADMIN_EVENT_COUNT.to_u32() { return }
+            let target = if u.view.admin_target == amon.protocol.ADMIN_ALL { 0 } else { admin_recipient(s, u.view) }
+            if which == amon.protocol.AdminEvent.SIGNAL.to_u32() && target == 0 { return }
+            u.commands.push(admin_cmd(amon.protocol.AdminAction.EVENT, target, which, 0, 0.0, 0.0, ""))
+        }
+        Act.ADMIN_ANIMAL_KIND => {
+            if which <= 255 && amon.protocol.AnimalKind.known(which.to_u8()) { u.view.admin_animal_kind = which.to_u8() }
+        }
+        Act.ADMIN_ANIMAL_COUNT => {
+            if which == 1 || which == 3 || which == 5 { u.view.admin_animal_count = which }
+        }
+        Act.ADMIN_ANIMAL => {
+            if u.view.admin_target == amon.protocol.ADMIN_ALL { return }
+            let target = admin_recipient(s, u.view)
+            if target == 0 { return }
+            u.commands.push(admin_cmd(amon.protocol.AdminAction.ANIMAL, target, u.view.admin_animal_kind.to_u32(), u.view.admin_animal_count, 0.0, 0.0, ""))
+        }
+        Act.ADMIN_SAVE => { u.commands.push(admin_cmd(amon.protocol.AdminAction.SAVE, 0, 0, 0, 0.0, 0.0, "")) }
+        Act.ADMIN_SAY => {
+            if kind == On.INPUT && amon.protocol.utf16_len(text) <= amon.protocol.MAX_CHAT { u.view.admin_say = text.clone() }
+        }
+        Act.ADMIN_SAY_SEND => {
+            let clean = u.view.admin_say.trim()
+            if clean.is_empty() || amon.protocol.utf16_len(clean) > amon.protocol.MAX_CHAT { return }
+            u.view.admin_say = ""
+            u.commands.push(admin_cmd(amon.protocol.AdminAction.SAY, 0, 0, 0, 0.0, 0.0, clean))
+        }
+        _ => {}
+    }
+}
+
+// ——— Dibujo ———
+
+priv fn draw_admin_panel(mut d: Dom, v: ViewState, s: UiState, now: f64) {
+    open_back(mut d, if v.options.get(Opt.PRESET) == 0.0 { "panel-back" } else { "panel-back soft" }, 20)
+    d.open("div", "admin-wrap")
+    d.open("section", "admin")
+    d.zone()
+    d.attr("role", "dialog")
+    d.attr("aria-labelledby", "admin-title")
+
+    d.open("header", "admin-head")
+    d.open("h2", "")
+    d.attr("id", "admin-title")
+    d.text(AdminText.TITLE)
+    d.close()
+    d.open("nav", "admin-tabs")
+    for i in 0u32..3 {
+        open_button(mut d, "", i, act(Act.ADMIN_TAB, i))
+        d.pressed(v.admin_tab == i)
+        d.text(AdminText.tab(i))
+        d.close()
+    }
+    d.close()
+    text_button(mut d, "admin-close", 10, act(Act.ADMIN_CLOSE, 0), PageText.CLOSE)
+    d.close()
+
+    draw_admin_targets(mut d, v, s)
+
+    d.open_key("div", "admin-body", v.admin_tab + 1)
+    match v.admin_tab {
+        0 => draw_admin_items_tab(mut d, v, s)
+        1 => draw_admin_players_tab(mut d, v, s)
+        _ => draw_admin_world_tab(mut d, v, s)
+    }
+    d.close()
+
+    d.open("p", "admin-feedback")
+    d.attr("role", "status")
+    if !s.admin.feedback.is_empty() && now < s.admin.feedback_until {
+        d.leaf("strong", "", AdminText.LAST_RESULT)
+        d.text(" ${s.admin.feedback}")
+    }
+    d.close()
+
+    d.close()
+    d.close()
+    draw_panel_notice(mut d, s)
+    d.close()
+}
+
+priv fn draw_admin_targets(mut d: Dom, v: ViewState, s: UiState) {
+    d.open("div", "admin-targets")
+    d.leaf("span", "admin-target-label", AdminText.TARGET)
+    d.open("div", "admin-target-list")
+    open_button(mut d, "", 1, act(Act.ADMIN_TARGET_YO, 0))
+    d.pressed(v.admin_target == 0)
+    d.text(AdminText.YOU)
+    d.close()
+    for i in 0..s.admin.players.len() {
+        let p = s.admin.players.get_view(i) ?? { continue }
+        if p.id == s.admin.me { continue }
+        open_button(mut d, "", 10 + p.id, act(Act.ADMIN_TARGET_PLAYER, i.to_u32()))
+        d.pressed(v.admin_target == p.id)
+        d.text(p.name)
+        d.close()
+    }
+    open_button(mut d, "", 2, act(Act.ADMIN_TARGET_ALL, 0))
+    d.pressed(v.admin_target == amon.protocol.ADMIN_ALL)
+    d.text(AdminText.ALL)
+    d.close()
+    d.close()
+    d.leaf("small", "admin-target-summary", AdminText.target_summary(admin_target_label(s, v)))
+    d.close()
+}
+
+priv fn draw_admin_items_tab(mut d: Dom, v: ViewState, s: UiState) {
+    let no_recipient = admin_recipient(s, v) == 0
+    d.leaf("h3", "", AdminText.KITS_TITLE)
+    d.open("div", "admin-kits")
+    for kit in 0u32..amon.protocol.ADMIN_KIT_COUNT.to_u32() {
+        open_button(mut d, "admin-kit", kit, act(Act.ADMIN_KIT, kit))
+        d.flag("disabled", no_recipient)
+        d.leaf("strong", "", AdminText.kit(kit))
+        d.leaf("small", "", AdminText.kit_detail(kit))
+        d.close()
+    }
+    d.close()
+
+    d.leaf("h3", "", AdminText.ITEMS_TITLE)
+    d.open("div", "admin-controls")
+    d.open("input", "admin-search")
+    d.attr("type", "search")
+    d.attr("maxlength", "40")
+    d.attr("placeholder", AdminText.SEARCH)
+    d.attr("aria-label", AdminText.SEARCH)
+    d.attr("autocomplete", "off")
+    d.attr("spellcheck", "false")
+    d.value(v.admin_search, 0)
+    d.on(On.INPUT, act(Act.ADMIN_SEARCH, 0))
+    d.close()
+    d.open("nav", "admin-qty")
+    for q in 0u32..=ADMIN_QUANTITIES.len().to_u32() {
+        let label = if q == 0 { AdminText.qty(0) } else { AdminText.qty(ADMIN_QUANTITIES[(q - 1).to_u64()]) }
+        open_button(mut d, "", q, act(Act.ADMIN_QTY, q))
+        d.pressed(v.admin_qty == q)
+        d.text(label)
+        d.close()
+    }
+    d.close()
+    d.close()
+
+    d.open("nav", "filters admin-filters")
+    for i in 0u32..ADMIN_FILTERS.len().to_u32() {
+        open_button(mut d, "", i, act(Act.ADMIN_FILTER, i))
+        d.pressed(v.admin_filter == i)
+        d.text(AdminText.filter(i))
+        d.close()
+    }
+    d.close()
+
+    d.open("div", "admin-items")
+    let shown: u32 = 0
+    for item in admin_items() {
+        if v.admin_filter != 0 && admin_category(item) != v.admin_filter { continue }
+        if !admin_matches(v.admin_search, item) { continue }
+        shown += 1
+        let selected = v.admin_item == item
+        open_button(mut d, if selected { "admin-item selected" } else { "admin-item" }, item.to_u32(), act(Act.ADMIN_PICK, item.to_u32()))
+        d.attr("title", item_code(item))
+        d.pressed(selected)
+        item_icon(mut d, item)
+        d.leaf("span", "", item_name(item))
+        d.close()
+    }
+    if shown == 0 { d.leaf("p", "admin-empty", AdminText.NO_ITEMS) }
+    d.close()
+
+    d.open("div", "admin-picked")
+    if admin_category(v.admin_item) == 0 {
+        d.leaf("p", "admin-note", AdminText.PICK_ITEM)
+    } else {
+        let item = v.admin_item
+        let qty = admin_qty_of(v, item)
+        let dest = admin_target_label(s, v)
+        d.open("div", "admin-picked-info")
+        item_icon(mut d, item)
+        d.open("div", "")
+        d.leaf("strong", "", item_name(item))
+        d.leaf("small", "", category_name(item))
+        d.close()
+        d.close()
+        d.open("div", "admin-picked-actions")
+        open_button(mut d, "main", 1, act(Act.ADMIN_GIVE, 0))
+        d.flag("disabled", no_recipient)
+        d.text(AdminText.give(qty, dest))
+        d.close()
+        if amon.game.ranged_of(item).is_some() {
+            open_button(mut d, "", 2, act(Act.ADMIN_GIVE_ARM, 0))
+            d.flag("disabled", no_recipient)
+            d.text(AdminText.GIVE_ARM)
+            d.close()
+        }
+        d.close()
+    }
+    d.close()
+}
+
+priv fn draw_admin_players_tab(mut d: Dom, v: ViewState, s: UiState) {
+    let is_all = v.admin_target == amon.protocol.ADMIN_ALL
+    let no_single = is_all || admin_recipient(s, v) == 0
+    let (flying, god) = if no_single { (false, false) } else { admin_target_powers(s, v) }
+
+    d.open("div", "admin-section")
+    d.open("div", "admin-section-head")
+    d.leaf("h3", "", AdminText.POWERS_TITLE)
+    if !is_all { d.leaf("small", "", AdminText.power_for(admin_target_label(s, v))) }
+    d.close()
+    if is_all { d.leaf("p", "admin-note", AdminText.PICK_PLAYER_POWERS) }
+    d.open("div", "admin-powers")
+    open_button(mut d, "admin-power", 1, act(Act.ADMIN_FLY, 0))
+    d.flag("disabled", no_single)
+    d.pressed(!no_single && flying)
+    d.leaf("strong", "", AdminText.FLY)
+    d.leaf("small", "", if !no_single && flying { AdminText.ON } else { AdminText.OFF })
+    d.close()
+    open_button(mut d, "admin-power", 2, act(Act.ADMIN_GOD, 0))
+    d.flag("disabled", no_single)
+    d.pressed(!no_single && god)
+    d.leaf("strong", "", AdminText.GOD)
+    d.leaf("small", "", if !no_single && god { AdminText.ON } else { AdminText.OFF })
+    d.close()
+    d.close()
+    d.close()
+
+    d.open("div", "admin-section")
+    d.leaf("h3", "", AdminText.PLAYERS_TITLE)
+    if s.admin.players.is_empty() {
+        d.leaf("p", "admin-empty", AdminText.NO_PLAYERS)
+    } else {
+        d.open("ul", "admin-players")
+        for i in 0..s.admin.players.len() {
+            let p = s.admin.players.get_view(i) ?? { continue }
+            let is_self = p.id == s.admin.me
+            let selected = (is_self && v.admin_target == 0) || (!is_self && v.admin_target == p.id)
+            let cls = if is_self && selected { "admin-player self selected" }
+                else if is_self { "admin-player self" }
+                else if selected { "admin-player selected" }
+                else { "admin-player" }
+            d.open_key("li", cls, p.id)
+            d.open("div", "admin-player-meta")
+            d.leaf("strong", "", p.name)
+            if is_self { d.leaf("em", "admin-self", AdminText.SELF_BADGE) }
+            d.leaf("small", "", "#${p.id}")
+            if p.flying { d.leaf("span", "admin-badge", AdminText.FLYING_BADGE) }
+            if p.god { d.leaf("span", "admin-badge", AdminText.GOD_BADGE) }
+            d.close()
+            d.open("div", "admin-actions")
+            open_button(mut d, "", 1, act(Act.ADMIN_PLAYER_SELECT, i.to_u32()))
+            d.pressed(selected)
+            d.text(AdminText.SELECT)
+            d.close()
+            if !is_self {
+                text_button(mut d, "", 2, act(Act.ADMIN_PLAYER_GO, i.to_u32()), AdminText.GO_TO)
+                text_button(mut d, "", 3, act(Act.ADMIN_PLAYER_BRING, i.to_u32()), AdminText.BRING)
+            }
+            open_button(mut d, "", 4, act(Act.ADMIN_PLAYER_FLY, i.to_u32()))
+            d.pressed(p.flying)
+            d.text(AdminText.FLY)
+            d.close()
+            open_button(mut d, "", 5, act(Act.ADMIN_PLAYER_GOD, i.to_u32()))
+            d.pressed(p.god)
+            d.text(AdminText.GOD)
+            d.close()
+            if !is_self {
+                let sure_kick = v.admin_asking == .Some((Act.ADMIN_PLAYER_KICK, p.id))
+                text_button(mut d, if sure_kick { "admin-danger sure" } else { "admin-danger" }, 6, act(Act.ADMIN_PLAYER_KICK, i.to_u32()), if sure_kick { AdminText.SURE } else { AdminText.KICK })
+                let sure_ban = v.admin_asking == .Some((Act.ADMIN_PLAYER_BAN, p.id))
+                text_button(mut d, if sure_ban { "admin-danger sure" } else { "admin-danger" }, 7, act(Act.ADMIN_PLAYER_BAN, i.to_u32()), if sure_ban { AdminText.SURE } else { AdminText.BAN })
+            }
+            d.close()
+            d.close()
+        }
+        d.close()
+    }
+    d.close()
+}
+
+priv fn draw_admin_world_tab(mut d: Dom, v: ViewState, s: UiState) {
+    let is_all = v.admin_target == amon.protocol.ADMIN_ALL
+    let no_single = is_all || admin_recipient(s, v) == 0
+
+    d.open("div", "admin-section")
+    d.leaf("h3", "", AdminText.HOUR_TITLE)
+    d.open("div", "admin-hours")
+    for i in 0u32..4 { text_button(mut d, "", i, act(Act.ADMIN_TIME, ADMIN_HOUR_MINUTES[i]), AdminText.HOUR_PRESETS[i]) }
+    d.close()
+    d.close()
+
+    d.open("div", "admin-section")
+    d.leaf("h3", "", AdminText.SITES_TITLE)
+    if is_all { d.leaf("p", "admin-note", AdminText.TP_NEEDS_PLAYER) }
+    d.open("div", "admin-sites")
+    for kind in admin_site_kinds() {
+        open_button(mut d, "", kind.to_u32(), act(Act.ADMIN_TP_SITE, kind.to_u32()))
+        d.flag("disabled", no_single)
+        d.text(MapText.site(kind))
+        d.close()
+    }
+    d.close()
+    let valid_coords = parse_coord(v.admin_x).is_some() && parse_coord(v.admin_z).is_some()
+    d.open("div", "admin-coords")
+    d.open("input", "")
+    d.attr("type", "text")
+    d.attr("maxlength", "12")
+    d.attr("placeholder", AdminText.X)
+    d.attr("aria-label", AdminText.ARIA_X)
+    d.attr("inputmode", "decimal")
+    d.attr("autocomplete", "off")
+    d.value(v.admin_x, 0)
+    d.on(On.INPUT, act(Act.ADMIN_X, 0))
+    d.close()
+    d.open("input", "")
+    d.attr("type", "text")
+    d.attr("maxlength", "12")
+    d.attr("placeholder", AdminText.Z)
+    d.attr("aria-label", AdminText.ARIA_Z)
+    d.attr("inputmode", "decimal")
+    d.attr("autocomplete", "off")
+    d.value(v.admin_z, 0)
+    d.on(On.INPUT, act(Act.ADMIN_Z, 0))
+    d.close()
+    open_button(mut d, "main", 1, act(Act.ADMIN_TP_COORDS, 0))
+    d.flag("disabled", no_single || !valid_coords)
+    d.text(AdminText.GO)
+    d.close()
+    d.close()
+    if (!v.admin_x.trim().is_empty() || !v.admin_z.trim().is_empty()) && !valid_coords {
+        d.leaf("p", "admin-note admin-warn", AdminText.BAD_COORDS)
+    }
+    d.close()
+
+    d.open("div", "admin-section")
+    d.leaf("h3", "", AdminText.EVENTS_TITLE)
+    d.open("div", "admin-events")
+    for i in 0u32..amon.protocol.ADMIN_EVENT_COUNT.to_u32() {
+        open_button(mut d, "", i, act(Act.ADMIN_EVENT, i))
+        d.flag("disabled", i == amon.protocol.AdminEvent.SIGNAL.to_u32() && no_single)
+        d.text(AdminText.event(i))
+        d.close()
+    }
+    d.close()
+    d.close()
+
+    d.open("div", "admin-section")
+    d.leaf("h3", "", AdminText.ANIMALS_TITLE)
+    if is_all { d.leaf("p", "admin-note", AdminText.ANIMALS_NEED_PLAYER) }
+    d.open("div", "admin-animals")
+    for kind in 1u8..=7 {
+        open_button(mut d, "", kind.to_u32(), act(Act.ADMIN_ANIMAL_KIND, kind.to_u32()))
+        d.pressed(v.admin_animal_kind == kind)
+        d.text(AdminText.animal(kind))
+        d.close()
+    }
+    d.close()
+    d.open("div", "admin-animal-row")
+    for n in [1u32, 3, 5] {
+        open_button(mut d, "", n, act(Act.ADMIN_ANIMAL_COUNT, n))
+        d.pressed(v.admin_animal_count == n)
+        d.text("$n")
+        d.close()
+    }
+    open_button(mut d, "main", 10, act(Act.ADMIN_ANIMAL, 0))
+    d.flag("disabled", no_single)
+    d.text(AdminText.ANIMAL_SPAWN)
+    d.close()
+    d.close()
+    d.close()
+
+    d.open("div", "admin-section")
+    d.open("div", "admin-util")
+    text_button(mut d, "", 1, act(Act.ADMIN_SAVE, 0), AdminText.SAVE)
+    d.close()
+    d.leaf("h3", "", AdminText.SAY_TITLE)
+    d.open("form", "admin-say")
+    d.on(On.SUBMIT, act(Act.ADMIN_SAY_SEND, 0))
+    d.open("input", "")
+    d.attr("type", "text")
+    d.attr("maxlength", "${amon.protocol.MAX_CHAT}")
+    d.attr("placeholder", AdminText.SAY_PLACEHOLDER)
+    d.attr("aria-label", AdminText.SAY_TITLE)
+    d.attr("autocomplete", "off")
+    d.attr("spellcheck", "false")
+    d.value(v.admin_say, 0)
+    d.on(On.INPUT, act(Act.ADMIN_SAY, 0))
+    d.close()
+    d.open("button", "main")
+    d.attr("type", "submit")
+    d.flag("disabled", v.admin_say.trim().is_empty())
+    d.text(AdminText.SEND_SAY)
+    d.close()
+    d.close()
+    d.close()
+}
