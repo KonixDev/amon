@@ -70,8 +70,8 @@ def shack(x0, x1, z0, z1, floor, eave, ridge, mat, color, roof, front=(), back=(
         for k in range(nz + 1):
             x, z = lerp(x0 + 0.12, x1 - 0.12, i / nx), lerp(z0 + 0.12, z1 - 0.12, k / nz)
             s.tube((x + R.uniform(-0.05, 0.05), foot, z), (x, floor - 0.08, z), 0.11, 0.10, sides=8, mat=TIMBER, lods=BOTH if floor > 2 or i in (0, nx) else NEAR)
-            if brace and i in (0, nx) and k in (0, nz):
-                s.solid((x, floor / 2, z), (0.24, floor, 0.24))
+            lo, hi = foot, floor - 0.08
+            s.solid((x, (lo + hi) / 2, z), (0.22, hi - lo, 0.22))
     for z in (z0 + 0.1, z1 - 0.1):
         s.beam((x0 - 0.1, floor - 0.2, z), (x1 + 0.1, floor - 0.2, z), 0.10, 0.20, TIMBER, lods=NEAR)
     if along == "x":
@@ -88,9 +88,21 @@ def shack(x0, x1, z0, z1, floor, eave, ridge, mat, color, roof, front=(), back=(
             p = a + u * lerp(0.02, 0.98, i / n) - Vector((0, 0.09, 0))
             s.beam(p, p + v * 0.98, 0.06, 0.10, TIMBER, lods=NEAR)
         s.beam(a + v - Vector((0, 0.02, 0)), a + v + u - Vector((0, 0.02, 0)), 0.03, 0.16, PLANKS, [c * 0.9 for c in color], BOTH)
+        n_sheets = max(1, round(u.length / 0.9))
+        spans = []
+        i0 = None
+        for i in range(n_sheets + 1):
+            present = i < n_sheets and i not in gone
+            if present and i0 is None:
+                i0 = i
+            elif not present and i0 is not None:
+                spans.append((i0 / n_sheets, i / n_sheets))
+                i0 = None
         for t in (0.25, 0.75):
-            c = a + u / 2 + v * t
-            s.solid((c.x, c.y - 0.12, c.z), (run, 0.34, abs(v.z) / 2 + 0.04) if along == "x" else (abs(v.x) / 2 + 0.04, 0.34, run))
+            for f0, f1 in spans:
+                c = a + u * ((f0 + f1) / 2) + v * t
+                seg = run * (f1 - f0)
+                s.solid((c.x, c.y - 0.12, c.z), (seg, 0.34, abs(v.z) / 2 + 0.04) if along == "x" else (abs(v.x) / 2 + 0.04, 0.34, seg))
         for q in (a, a + u):
             s.beam(q, q + v, 0.035, 0.18, PLANKS, WHITE, BOTH)
     s.beam(a + Vector((0, 0.04, 0)), a + arms[0][0] + Vector((0, 0.04, 0)), 0.26, 0.05, SHEET, roof, BOTH)
@@ -148,7 +160,7 @@ def trap(x, y, z, yaw=0.0, roll=0.0, solid=True):
             s.tube(at(r0, h0, i), at(r1, h1, i + 1), 0.006, sides=3, mat=CANVAS, tint=(0.95, 0.55, 0.30), caps=False, lods=NEAR)
             s.tube(at(r0, h0, i + 1), at(r1, h1, i), 0.006, sides=3, mat=CANVAS, tint=(0.95, 0.55, 0.30), caps=False, lods=NEAR)
     if solid:
-        s.solid((0, 0.3, 0), (0.95, 0.6, 0.95))
+        s.solid((0, 0.3, 0), (0.95, 0.6, 0.95), open=True)
     s.pop()
 
 
@@ -172,7 +184,7 @@ def rack(x, z, yaw, length=4.6, count=26):
         for w in (-1, 1):
             s.tube((e * length / 2, -0.4, w * 0.75), (e * length / 2, 2.35, -w * 0.12), 0.05, 0.04, sides=7, mat=PLANKS, tint=(0.75, 0.68, 0.58), lods=BOTH)
         s.beam((e * length / 2, 1.1, -0.5), (e * length / 2, 1.1, 0.5), 0.05, 0.06, PLANKS, (0.7, 0.64, 0.55), NEAR)
-        s.solid((e * length / 2, 0.8, 0), (0.12, 1.6, 0.9))
+        s.solid((e * length / 2, 0.8, 0), (0.12, 1.6, 0.9), open=True)
     lines = ((2.14, 0.0), (1.55, 0.32), (1.55, -0.32))
     for y, w in lines:
         s.tube((-length / 2 - 0.2, y, w), (length / 2 + 0.2, y, w), 0.028, sides=6, mat=PLANKS, tint=(0.78, 0.7, 0.6), lods=BOTH)
@@ -206,6 +218,7 @@ rack(-6.6, -8.6, 0.16)
 rack(4.4, -9.2, -0.22, 4.2, 24)
 for i, (x, z, yaw) in enumerate(((-3.6, -9.9, 0.4), (-3.5, -9.3, 0.2), (-3.55, -9.6, 0.3))):
     fish_box(s, x, 0.27 * (i // 2), z, yaw)
+s.solid((-3.55, 0.27, -9.6), (0.78, 0.54, 1.08), 0.3)
 
 # --- Casilla roja: la que tiene quien duerma -----------------------------------------------------------------------------------------
 s.chunk("c01")
@@ -277,6 +290,7 @@ net(s, lambda u, v: (-8.18 + 0.25 * math.sin(math.pi * v) + 0.10 * math.sin(u * 
 for i in range(5):
     fish_box(s, -4.5 + R.uniform(-0.04, 0.04), B[4] + 0.27 * (i % 3), 7.3 - 0.62 * (i // 3), math.pi / 2 + R.uniform(-0.1, 0.1))
 s.solid((-4.5, B[4] + 0.4, 7.3), (0.5, 0.8, 0.75))
+s.solid((-4.5, B[4] + 0.27, 6.68), (0.5, 0.54, 0.72))
 coil(s, -5.6, B[4], 4.7, 0.3, 5)
 buoy(s, -6.6, B[4], 4.65, 0.26, (0.95, 0.45, 0.2), 0.7, 0.6)
 
@@ -306,10 +320,11 @@ for e, up in ((-1, -0.5), (1, -0.1)):
 s.chunk("c06")
 D = (PX - 1.55, PX + 1.55, 25.6, 28.3, PIER + 0.12)
 shack(*D[:4], D[4], 2.75, 3.75, PLANKS, BLUE, (0.86, 0.40, 0.30), front=((0.95, D[4], 2.1, 2.5),), left=((0.8, 1.3, 1.9, 2.15),), right=((0.8, 1.3, 1.9, 2.15),), foot=-4.0, over=0.3)
-s.plank_door((PX - 0.62, 25.57), 1.05, 2.0, 2.25, y=D[4], solid=False)
+s.plank_door((PX - 0.62, 25.57), 1.05, 2.0, 2.25, y=D[4], solid=True)
 settle(s, (PX + 0.55, D[4], 27.75), 0.0, 1)
 fish_box(s, PX - 1.1, D[4], 27.9, 0.2)
 fish_box(s, PX - 1.1, D[4] + 0.27, 27.9, 0.1)
+s.solid((PX - 1.1, D[4] + 0.27, 27.9), (0.72, 0.54, 0.46), 0.15)
 s.lantern(PX, 2.78, 25.15, arm=(0.0, 0.45), reach=26.0)
 s.tube((PX + 2.45, PIER, 28.4), (PX + 2.45, 4.6, 28.4), 0.05, 0.035, sides=8, mat=PLANKS, tint=(0.9, 0.85, 0.78))
 cloth(s, lambda u, v: (PX + 2.45 + 1.0 * u, 4.5 - 0.62 * v - 0.18 * u * u, 28.4 + 0.10 * math.sin(u * 7 + v)), 8, 4, (0.95, 0.24, 0.18), scale=3)
@@ -443,6 +458,8 @@ for x, z in ((3.5, 0.9), (4.15, 0.6)):
 crate(s, 3.0, 0, 2.2, (0.9, 0.7, 0.8), 0.3)
 for i in range(6):
     fish_box(s, (2.7, 2.75, 2.72, -4.4, -4.35, -4.42)[i], (0, 0.27, 0.54, 0, 0.27, 0.54)[i], (-3.0, -3.02, -2.98, -5.2, -5.24, -5.2)[i], R.uniform(-0.1, 0.1) + (0.3 if i < 3 else 1.2))
+s.solid((2.72, 0.40, -3.0), (0.74, 0.80, 0.48), 0.3)
+s.solid((-4.39, 0.40, -5.21), (0.74, 0.80, 0.48), 1.2)
 for x, z, size in ((12.6, 5.0, 1.5), (13.4, 3.4, 1.0), (-13.3, 6.6, 1.7), (-12.2, 8.6, 1.2), (4.4, 12.6, 1.1)):
     y = -0.15 if z < 4 else -0.15 - 0.17 * (z - 4)
     stone(s, (x, y, z), (size * 1.3, size * 0.9, size), "rock_quarry", (0.62, 0.60, 0.56), BOTH, 0.2, 2, yaw=R.uniform(0, 3))

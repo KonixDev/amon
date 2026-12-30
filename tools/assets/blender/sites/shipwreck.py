@@ -177,15 +177,28 @@ def slab(part, y, xs, z0, z1, mat, tint, keep=None, under=HOLD, thick=0.14, reac
         s.poly(q, (0, 0, 1 if end else -1), [(p.x * UV, p.y * UV) for p in q], RUST, (1, 0.8, 0.66), NEAR)
 
 
-def side_boxes(rows):
+def side_boxes(rows, part=None):
     """Choque del casco: tramos (z0, z1, y0, y1, lado) que siguen la manga, en dos o tres alturas por la escora."""
     for z0, z1, y0, y1, side in rows:
-        for lo, hi in ((y0, (y0 + y1) / 2), ((y0 + y1) / 2, y1)) if y1 - y0 > 1.6 else ((y0, y1),):
-            m = (lo + hi) / 2
-            z0, z1 = max(z0, stem(m) + 0.05), min(z1, stern(m) - 0.05)
-            a, b = Vector((side * (half(z0, m) - 0.06), m, z0)), Vector((side * (half(z1, m) - 0.06), m, z1))
-            c = (a + b) / 2
-            s.solid(c, (0.24, hi - lo, math.hypot(b.x - a.x, z1 - z0) + 0.06), math.atan2(b.x - a.x, z1 - z0))
+        holes = [h for h in GONE[part] if h[0] == side and h[2] > z0 and h[1] < z1 and h[4] > y0 and h[3] < y1] if part else []
+        z_cuts = sorted({z0, z1, *(min(max(z, z0), z1) for _, hz0, hz1, _, _ in holes for z in (hz0, hz1))})
+        for sz0, sz1 in zip(z_cuts, z_cuts[1:]):
+            if sz1 - sz0 <= 0.05:
+                continue
+            zm = (sz0 + sz1) / 2
+            spans = [(y0, y1)]
+            for _, hz0, hz1, hy0, hy1 in holes:
+                if hz0 - 1e-6 < zm < hz1 + 1e-6:
+                    spans = [t for a0, a1 in spans for t in ((a0, min(a1, hy0)), (max(a0, hy1), a1)) if t[1] - t[0] > 0.05]
+            for sy0, sy1 in spans:
+                for lo, hi in ((sy0, (sy0 + sy1) / 2), ((sy0 + sy1) / 2, sy1)) if sy1 - sy0 > 1.6 else ((sy0, sy1),):
+                    m = (lo + hi) / 2
+                    za, zb = max(sz0, stem(m) + 0.05), min(sz1, stern(m) - 0.05)
+                    if zb - za <= 0.05:
+                        continue
+                    a, b = Vector((side * (half(za, m) - 0.06), m, za)), Vector((side * (half(zb, m) - 0.06), m, zb))
+                    c = (a + b) / 2
+                    s.solid(c, (0.24, hi - lo, math.hypot(b.x - a.x, zb - za) + 0.06), math.atan2(b.x - a.x, zb - za))
 
 
 def bulkhead(part, z, y0, y1, mat, tint, way, door=None, step=0.7):
@@ -263,6 +276,7 @@ s.box((sum(DOOR) / 2, DECK + 2.02, z - 0.03), (1.4, 0.09, 0.17), PAINT, (0.60, 0
 s.push(DOOR[0] - 0.02, DECK + 0.03, z + 0.06, 0.35)
 s.box((-0.62, 1.0, 0), (1.2, 1.98, 0.05), PAINT, (0.36, 0.56, 0.74), BOTH, step=0.7)
 s.tube((-0.62, 1.45, 0), (-0.62, 1.45, 0.05), 0.17, sides=14, mat=RUST, tint=STEEL, lods=NEAR)
+s.solid((-0.62, 1.0, 0), (1.2, 1.98, 0.08))
 s.pop()
 cells(s, (-3.6, DECK - 0.1, z - 0.12), (DOOR[0], FORE - 0.1, z + 0.05))
 cells(s, (DOOR[1], DECK - 0.1, z - 0.12), (3.6, FORE - 0.1, z + 0.05), (2, 1, 1))
@@ -277,9 +291,9 @@ cells(s, (-3.0, FLOOR - 0.6, -11.0), (3.2, FLOOR, BREAK[0] + 0.2), (5, 1, 1))
 # Casco: abajo hasta la cubierta y arriba la borda, que en babor falta junto al contenedor.
 for side in (-1, 1):
     rows = [(-15.2, -13.2), (-13.2, -10.6), (-10.6, -6.7), (-6.7, BREAK[0] - 0.1)]
-    side_boxes([(z0, z1, -0.6, DECK, side) for z0, z1 in rows[1:] if (side, z0) != (1, -6.7)])
-    side_boxes([(-15.2, -13.2, 1.6, 7.6, side), (-13.2, -10.6, DECK, 7.2, side), (-10.6, -6.7, DECK, RAIL, side), (-5.1 if side < 0 else -6.7, BREAK[0] - 0.1, DECK, RAIL, side)])
-side_boxes([(-6.7, BREAK[0] - 0.1, -0.6, DECK, 1)])
+    side_boxes([(z0, z1, -0.6, DECK, side) for z0, z1 in rows[1:] if (side, z0) != (1, -6.7)], "bow")
+    side_boxes([(-15.2, -13.2, 1.6, 7.6, side), (-13.2, -10.6, DECK, 7.2, side), (-10.6, -6.7, DECK, RAIL, side), (-5.1 if side < 0 else -6.7, BREAK[0] - 0.1, DECK, RAIL, side)], "bow")
+side_boxes([(-6.7, BREAK[0] - 0.1, -0.6, DECK, 1)], "bow")
 cells(s, (-3.2, FLOOR, -11.05), (3.2, DECK - 0.1, -10.9), (2, 1, 1))
 bulkhead("bow", -10.9, FLOOR, DECK, RUST, HOLD, 1)
 leave("bow")
@@ -333,7 +347,7 @@ def bag(u, v):
 
 net(s, bag, 9, 6, 0.010, (0.70, 0.62, 0.46))
 for i in range(4):
-    crate(s, hang.x + (-0.2, 0.22, -0.18, 0.16)[i], low + (-0.18, -0.16, 0.22, 0.26)[i], hang.z + (-0.18, 0.16, 0.18, -0.2)[i], (0.42, 0.38, 0.40), 0.4 * i, False, lod=NEAR if i else BOTH)
+    crate(s, hang.x + (-0.2, 0.22, -0.18, 0.16)[i], low + (-0.18, -0.16, 0.22, 0.26)[i], hang.z + (-0.18, 0.16, 0.18, -0.2)[i], (0.42, 0.38, 0.40), 0.4 * i, True, lod=NEAR if i else BOTH)
 
 # --- Bodega de proa: carga corrida contra la banda de abajo ---------------------------------------------------------------------------
 s.chunk("c03")
@@ -389,8 +403,9 @@ cells(s, (-3.65, DECK - 0.25, 5.4), (3.65, DECK, 9.6), (5, 1, 1))
 cells(s, (-3.3, DECK - 0.25, 9.6), (3.3, DECK, 14.2), (4, 1, 1))
 for side in (-1, 1):
     rows = [(BREAK[1] + 0.1, 5.2), (5.2, 10.2), (10.2, 14.4)]
-    side_boxes([(z0, z1, -0.6, DECK, side) for z0, z1 in rows[:2]] + [(*rows[2], 2.9, DECK, side)])
-    side_boxes([(z0 if (side, z0) != (-1, BREAK[1] + 0.1) else 3.9, z1, DECK, RAIL, side) for z0, z1 in rows])
+    side_boxes([(z0, z1, -0.6, DECK, side) for z0, z1 in rows[:2]] + [(*rows[2], -0.6, 2.9, side), (*rows[2], 2.9, DECK, side)], "stern")
+    side_boxes([(z0 if (side, z0) != (-1, BREAK[1] + 0.1) else 3.9, z1, DECK, RAIL, side) for z0, z1 in rows], "stern")
+cells(s, (-1.5, 1.5, 13.8), (1.5, 3.0, 14.3), (1, 1, 1))
 cells(s, (-2.2, 3.0, 14.3), (2.2, RAIL, 14.6), (2, 1, 1))
 # La caja buena, contra el mamparo de máquinas, detrás de la carga volcada.
 settle(s, (1.55, FLOOR + 0.05, 8.3), math.pi, 1)
@@ -429,10 +444,6 @@ def panel(a, b, y0, y1, holes=(), solid=True, parts=2, shut=False, inner=GRIME, 
             s.beam(a + d * p[0] + Vector((0, p[1], 0)), a + d * q[0] + Vector((0, q[1], 0)), 0.12, 0.09, PAINT, (0.55, 0.44, 0.36), NEAR)
     if not solid:
         return
-    if shut:
-        # Los vidrios chicos frenan: una pared entera.
-        holes = [h for h in holes if h[3] - h[1] > 1.5]
-        xs = sorted({0.0, L, *[x for h in holes for x in (h[0], h[2])]})
     yaw = math.atan2(-d.z, d.x)
     level = abs(d.x) > 0.5
     for x0, x1 in zip(xs, xs[1:]):
@@ -447,6 +458,12 @@ def panel(a, b, y0, y1, holes=(), solid=True, parts=2, shut=False, inner=GRIME, 
                 for j in range(k):
                     c = a + d * (x0 + (x1 - x0) * (i + 0.5) / m)
                     s.solid((c.x, lo + (hi - lo) * (j + 0.5) / k, c.z), ((x1 - x0) / m, (hi - lo) / k, 0.14), yaw)
+    if shut:
+        # Las ventanas frenan el cuerpo pero dejan pasar disparos y visión (`open=True`).
+        for h in holes:
+            if h[3] - h[1] <= 1.5:
+                c = a + d * ((h[0] + h[2]) / 2)
+                s.solid((c.x, (h[1] + h[3]) / 2, c.z), (h[2] - h[0], h[3] - h[1], 0.14), yaw, open=True)
 
 
 def pane(a, b, y0, y1, broken=0.4, cols=1):
@@ -510,6 +527,7 @@ s.box((0, TOP + 0.05, (B0 + B1) / 2 - 0.1), (2 * wide + 0.7, 0.10, B1 - B0 + 0.9
 cells(s, (-wide - 0.35, TOP, B0 - 0.55), (wide + 0.35, TOP + 0.12, B1 + 0.35), (2, 1, 1))
 s.push(-wide - 0.06, WING + 0.03, B0 + 2.78, 1.25)
 s.box((0.5, 1.0, 0), (1.0, 1.96, 0.05), PAINT, (0.36, 0.56, 0.74), BOTH, step=0.7)
+# Sin s.solid: con yaw=1.25 la hoja cruza el vano del puente (deja 0,29 m); requiere re-exportar .glb antes de darle choque.
 s.pop()
 # Consola, timón, telégrafo de máquinas, mesa de cartas y la caja militar.
 s.box((0.1, WING + 0.45, B0 + 0.42), (2.7, 0.9, 0.45), PAINT, (0.52, 0.62, 0.52), BOTH, step=0.6)
