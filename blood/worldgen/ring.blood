@@ -1,0 +1,123 @@
+/// El camino de cintura de los mapas grandes: rodea la isla principal y pasa cerca de los monumentos, siguiendo el terreno.
+namespace amon.worldgen
+
+/// Rumbos del anillo (la tabla de 16) y qué tan lejos del borde de la isla va.
+priv const RING_DIRS: u64 = 16
+priv const RING_FACTOR: f64 = 0.86
+/// Metros de margen desde el centro de un sitio al eje del anillo (la calzada, la banquina y una celda de redondeo).
+priv const RING_SITE_CLEAR: f64 = ROAD_HALF_WIDTH + ROAD_BANK + CELL * 0.75
+/// Lo más cerca que el anillo pasa de la costa, en metros.
+priv const RING_MIN_COAST: f64 = 32.0
+/// La isla principal en 2 km es muy chica para un anillo: se reserva para 4 y 8 km.
+priv const RING_MIN_CELLS: u64 = 200
+
+/// Tapa en `block` las celdas que pisa un disco de `clear` metros alrededor de cada sitio.
+priv fn block_around_sites(mut block: Vec<bool>, n: u64, half: f64, sites: [f32], clear: f64) {
+    let last = (n - 1).to_f64()
+    for s in 0..sites.len() / 5 {
+        if is_cave(sites[s * 5 + 4].to_u8()) { continue }
+        let x = sites[s * 5].to_f64()
+        let z = sites[s * 5 + 2].to_f64()
+        let r = sites[s * 5 + 3].to_f64() + clear
+        let x0 = clamp(((x - r + half) / CELL).floor(), 0.0, last).to_u64()
+        let x1 = clamp(((x + r + half) / CELL).floor() + 1.0, 0.0, last).to_u64()
+        let z0 = clamp(((z - r + half) / CELL).floor(), 0.0, last).to_u64()
+        let z1 = clamp(((z + r + half) / CELL).floor() + 1.0, 0.0, last).to_u64()
+        for iz in z0..=z1 {
+            for ix in x0..=x1 {
+                let dx = ix.to_f64() * CELL - half - x
+                let dz = iz.to_f64() * CELL - half - z
+                if dx * dx + dz * dz < r * r { block[iz * n + ix] = true }
+            }
+        }
+    }
+}
+
+/// Si la celda puede ser un punto de paso del anillo: tierra firme de la isla principal, lejos de la costa y de los sitios.
+priv fn ring_cell_fits(islands: Islands, g: Globals, ground: [f32], block: [bool], n: u64, ix: u64, iz: u64) -> bool {
+    if ix < 2 || iz < 2 || ix + 2 >= n || iz + 2 >= n { return false }
+    let i = iz * n + ix
+    if islands.label[i] != islands.largest { return false }
+    if ground[i].to_f64() < 2.0 || g.coast[i].to_f64() < RING_MIN_COAST { return false }
+    !block[i]
+}
+
+/// Radio de la isla principal desde el centro, en celdas, por el rumbo (`dx, dz`).
+priv fn main_radius(islands: Islands, n: u64, cgx: f64, cgz: f64, dx: f64, dz: f64) -> f64 {
+    let last = (n - 1).to_i64()
+    let most: f64 = 0.0
+    for s in 0..n * 2 {
+        let rad = s.to_f64() * 0.5
+        let ix = (cgx + dx * rad + 0.5).floor().to_i64()
+        let iz = (cgz + dz * rad + 0.5).floor().to_i64()
+        if ix < 0 || iz < 0 || ix > last || iz > last { continue }
+        if islands.label[iz.to_u64() * n + ix.to_u64()] == islands.largest { most = rad }
+    }
+    most
+}
+
+/// Celda del anillo en ese rumbo, lo más cerca posible de `target` celdas del centro, esquivando sitios y ríos.
+priv fn ring_cell_near(islands: Islands, g: Globals, ground: [f32], block: [bool], n: u64, cgx: f64, cgz: f64, dx: f64, dz: f64, target: f64) -> Option<u32> {
+    let last = (n - 1).to_i64()
+    for d in 0..13 {
+        let delta = d.to_f64() * 0.75
+        for side in 0..2 {
+            let rad = target + if side == 0 { delta } else { -delta }
+            if rad < 4.0 { continue }
+            let ix = (cgx + dx * rad + 0.5).floor().to_i64()
+            let iz = (cgz + dz * rad + 0.5).floor().to_i64()
+            if ix < 0 || iz < 0 || ix > last || iz > last { continue }
+            if ring_cell_fits(islands, g, ground, block, n, ix.to_u64(), iz.to_u64()) {
+                return .Some((iz.to_u64() * n + ix.to_u64()).to_u32())
+            }
+        }
+    }
+    .None
+}
+
+/// Une un tramo del anillo entre dos celdas, sin abaratar el paso por nodos ya hechos (así no se pega al tramo anterior).
+priv fn connect_ring(mut r: RoadNet, g: Globals, ground: [f32], river_dist: [f32], a: u32, b: u32, block: [bool]) -> bool {
+    if !search_path(mut r, g, ground, river_dist, a, b, block, 1.0) { return false }
+    add_path(mut r, b)
+    true
+}
+
+/// Suma el anillo de cintura a la red, antes de los ramales que unen sitios.
+priv fn add_ring_road(mut r: RoadNet, g: Globals, ground: [f32], islands: Islands, river_dist: [f32], sites: [f32]) {
+    let n = g.n.to_u64()
+    if n < RING_MIN_CELLS { return }
+    let half = (n - 1).to_f64() * CELL * 0.5
+    // Centro de la isla principal, en coordenadas de la grilla.
+    let sx: f64 = 0.0
+    let sz: f64 = 0.0
+    let count: u64 = 0
+    for iz in 0..n {
+        for ix in 0..n {
+            if islands.label[iz * n + ix] != islands.largest { continue }
+            sx += ix.to_f64()
+            sz += iz.to_f64()
+            count += 1
+        }
+    }
+    if count == 0 { return }
+    let cgx = sx / count.to_f64()
+    let cgz = sz / count.to_f64()
+    let block: Vec<bool> = Vec.filled(n * n, false)
+    block_around_sites(mut block, n, half, sites, RING_SITE_CLEAR)
+    let wp: Vec<u32> = Vec.with_capacity(RING_DIRS)
+    for k in 0..RING_DIRS {
+        let dx = DIR_X[k]
+        let dz = DIR_Z[k]
+        let local = main_radius(islands, n, cgx, cgz, dx, dz)
+        if local < 8.0 { continue }
+        if ring_cell_near(islands, g, ground, block, n, cgx, cgz, dx, dz, local * RING_FACTOR) is .Some(cell) {
+            wp.push(cell)
+        }
+    }
+    if wp.len() < 6 { return }
+    for k in 0..wp.len() {
+        let a = wp[k]
+        let b = wp[(k + 1) % wp.len()]
+        let _ = connect_ring(mut r, g, ground, river_dist, a, b, block)
+    }
+}

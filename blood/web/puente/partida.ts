@@ -215,7 +215,7 @@ async function start(message: Extract<ToParty, { type: 'start' }>): Promise<void
           seed: rules.seed,
           size: rules.size,
           pvp: rules.pvp,
-          worldgen: message.worldgen ?? 4,
+          worldgen: message.worldgen ?? 5,
           format: FORMAT_VERSION,
           created: nowEpoch,
           played: nowEpoch,

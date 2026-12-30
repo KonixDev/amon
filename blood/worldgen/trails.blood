@@ -1,0 +1,324 @@
+/// Senderos: caminos angostos de tierra que salen de la red hacia los parajes de tierra adentro que quedaron lejos de
+/// los caminos de ripio. Misma red y mismos tramos (`Globals.roads`), con media calzada de `TRAIL_HALF_WIDTH`.
+namespace amon.worldgen
+
+/// Lo más largo que se acepta un sendero, y el tope de su costo de búsqueda (pendientes y cruces de río incluidos).
+priv const TRAIL_MAX_LEN: f64 = 1200.0
+priv const TRAIL_MAX_COST: f64 = 1600.0
+/// Cuánto se aparta un sendero del disco de los otros sitios (no del propio, que es su destino).
+priv const TRAIL_SITE_CLEAR: f64 = TRAIL_HALF_WIDTH + 4.0 + CELL * 0.75
+/// Más de esta hondura de agua, un sendero no cruza.
+priv const TRAIL_DEEP: f64 = 1.0
+
+/// Las celdas de la búsqueda de senderos y lo que se sabe de cada una.
+priv struct TrailSearch {
+    n: u64
+    /// En el eje de algún camino ya trazado.
+    road: Vec<bool>
+    /// Metros (en la grilla gruesa) hasta la celda de camino más cercana.
+    road_dist: Vec<f32>
+    /// Discos de cuevas y agua profunda: no se pasan.
+    closed: Vec<bool>
+    deep: Vec<bool>
+    /// Sitio dueño de cada celda (NONE si no es de ninguno).
+    owner: Vec<u32>
+    cost: Vec<f64>
+    stamp: Vec<u32>
+    done: Vec<u32>
+    from: Vec<u32>
+    heap: MinHeap = MinHeap {}
+    run: u32 = 0
+}
+
+/// Marca las celdas por donde pasa cada tramo de camino ya trazado.
+priv fn mark_road_cells(mut road: Vec<bool>, roads: [f32], n: u64) {
+    let half = (n - 1).to_f64() * CELL * 0.5
+    let last = (n - 1).to_f64()
+    for k in 0..roads.len() / 8 {
+        let o = k * 8
+        let ax = roads[o].to_f64()
+        let az = roads[o + 1].to_f64()
+        let dx = roads[o + 4].to_f64() - ax
+        let dz = roads[o + 5].to_f64() - az
+        let steps = ((dx * dx + dz * dz).sqrt() / (CELL * 0.5)).floor().to_u64()
+        if steps < 1 { steps = 1 }
+        for s in 0..=steps {
+            let t = s.to_f64() / steps.to_f64()
+            let x = ax + dx * t
+            let z = az + dz * t
+            let ix = clamp(((x + half) / CELL + 0.5).floor(), 0.0, last).to_u64()
+            let iz = clamp(((z + half) / CELL + 0.5).floor(), 0.0, last).to_u64()
+            road[iz * n + ix] = true
+        }
+    }
+}
+
+/// Marca un disco de celdas alrededor de una celda.
+priv fn mark_cell_disc(mut mask: Vec<bool>, n: u64, i: u64, reach: f64) {
+    let cells = (reach / CELL).floor().to_u64() + 1
+    let ix0 = i % n
+    let iz0 = i / n
+    let zmin = if iz0 > cells { iz0 - cells } else { 0 }
+    let zmax = std.num.min(iz0 + cells, n - 1)
+    let xmin = if ix0 > cells { ix0 - cells } else { 0 }
+    let xmax = std.num.min(ix0 + cells, n - 1)
+    for iz in zmin..=zmax {
+        for ix in xmin..=xmax {
+            let dx = (ix.to_f64() - ix0.to_f64()) * CELL
+            let dz = (iz.to_f64() - iz0.to_f64()) * CELL
+            if dx * dx + dz * dz < reach * reach { mask[iz * n + ix] = true }
+        }
+    }
+}
+
+/// Marca en `deep` las celdas por donde un sendero cruzaría agua profunda (más de `TRAIL_DEEP` m).
+priv fn mark_deep_rivers(mut deep: Vec<bool>, g: Globals, n: u64) {
+    let half = (n - 1).to_f64() * CELL * 0.5
+    let last = (n - 1).to_f64()
+    let rivers: [f32] = g.rivers
+    for k in 0..rivers.len() / 8 {
+        let o = k * 8
+        let ax = rivers[o].to_f64()
+        let az = rivers[o + 1].to_f64()
+        let ha = rivers[o + 3].to_f64()
+        let bx = rivers[o + 4].to_f64()
+        let bz = rivers[o + 5].to_f64()
+        let hb = rivers[o + 7].to_f64()
+        let most = ha.max(hb)
+        // La profundidad en el eje ronda 0,3 + media calzada · 0,14.
+        if 0.3 + most * 0.14 <= TRAIL_DEEP { continue }
+        let dx = bx - ax
+        let dz = bz - az
+        let long = dx * dx + dz * dz
+        if long < 0.0001 { continue }
+        let reach = most + CELL * 0.75
+        let x0 = clamp(((ax.min(bx) - reach + half) / CELL).floor(), 0.0, last).to_u64()
+        let x1 = clamp(((ax.max(bx) + reach + half) / CELL).floor() + 1.0, 0.0, last).to_u64()
+        let z0 = clamp(((az.min(bz) - reach + half) / CELL).floor(), 0.0, last).to_u64()
+        let z1 = clamp(((az.max(bz) + reach + half) / CELL).floor() + 1.0, 0.0, last).to_u64()
+        for iz in z0..=z1 {
+            for ix in x0..=x1 {
+                let x = ix.to_f64() * CELL - half
+                let z = iz.to_f64() * CELL - half
+                let t = clamp(((x - ax) * dx + (z - az) * dz) / long, 0.0, 1.0)
+                let ex = x - ax - dx * t
+                let ez = z - az - dz * t
+                let h = ha + (hb - ha) * t
+                if (ex * ex + ez * ez).sqrt() < h + CELL * 0.75 { deep[iz * n + ix] = true }
+            }
+        }
+    }
+}
+
+/// Busca desde `start` hasta cualquier celda de camino; devuelve la cadena de celdas de camino → paraje.
+priv fn trail_path(mut t: TrailSearch, g: Globals, ground: [f32], river_dist: [f32], start: u32, target_site: u32) -> Option<Vec<u32>> {
+    let n = t.n
+    let side = n.to_i64()
+    t.run += 1
+    t.heap.items.clear()
+    t.cost[start] = 0.0
+    t.stamp[start] = t.run
+    t.from[start] = NONE
+    heap_push(mut t.heap, t.road_dist[start].to_f64(), start)
+    let found: u32 = NONE
+    while heap_pop(mut t.heap) is .Some(top) {
+        let i = top.to_u64()
+        if t.done[i] == t.run { continue }
+        t.done[i] = t.run
+        if t.road[i] { found = top; break }
+        let ix = (i % n).to_i64()
+        let iz = (i / n).to_i64()
+        let base = t.cost[i]
+        for k in 0u64..8 {
+            let x = ix + NX[k]
+            let z = iz + NZ[k]
+            if x < 1 || z < 1 || x >= side - 1 || z >= side - 1 { continue }
+            let j = (z * side + x).to_u64()
+            if ground[j].to_f64() < 1.6 || g.coast[j] < 14.0 || t.closed[j] || t.deep[j] { continue }
+            let own = t.owner[j]
+            if own != NONE && own != target_site { continue }
+            let length = ND[k] * CELL
+            let grade = (ground[j].to_f64() - ground[i].to_f64()).abs() / length
+            let steep = grade / 0.09
+            let step = ND[k] * (1.0 + steep * steep * 4.0)
+            if river_dist[j] < 20.0 { step += ND[k] * RIVER_PENALTY }
+            let total = base + step
+            if total > TRAIL_MAX_COST { continue }
+            if t.stamp[j] == t.run && t.cost[j] <= total { continue }
+            t.stamp[j] = t.run
+            t.cost[j] = total
+            t.from[j] = top
+            heap_push(mut t.heap, total + t.road_dist[j].to_f64(), j.to_u32())
+        }
+    }
+    if found == NONE { return .None }
+    let chain: Vec<u32> = []
+    let i = found
+    chain.push(i)
+    while i != start {
+        let back = t.from[i]
+        if back == NONE { return .None }
+        i = back
+        chain.push(i)
+    }
+    .Some(chain)
+}
+
+/// El punto del camino ya trazado más cercano a (x, z), con su altura en el tramo.
+priv fn nearest_road_point(roads: [f32], x: f64, z: f64) -> (f64, f64, f64) {
+    let best: f64 = 1e18
+    let rx: f64 = x
+    let rz: f64 = z
+    let ry: f64 = 0.0
+    for k in 0..roads.len() / 8 {
+        let o = k * 8
+        // El sendero sale siempre de un camino de ripio, no de otro sendero.
+        if is_trail_width(roads[o + 3].to_f64()) { continue }
+        let ax = roads[o].to_f64()
+        let az = roads[o + 1].to_f64()
+        let dx = roads[o + 4].to_f64() - ax
+        let dz = roads[o + 5].to_f64() - az
+        let long = dx * dx + dz * dz
+        if long < 0.0001 { continue }
+        let t = clamp(((x - ax) * dx + (z - az) * dz) / long, 0.0, 1.0)
+        let ex = x - ax - dx * t
+        let ez = z - az - dz * t
+        let d2 = ex * ex + ez * ez
+        if d2 < best {
+            best = d2
+            rx = ax + dx * t
+            rz = az + dz * t
+            ry = roads[o + 2].to_f64() + (roads[o + 6].to_f64() - roads[o + 2].to_f64()) * t
+        }
+    }
+    (rx, rz, ry)
+}
+
+/// Suaviza el sendero, le da perfil y suma sus tramos a la red.
+priv fn append_trail(mut roads: Vec<f32>, ground: [f32], n: u64, half: f64, chain: [u32], sites: [f32], site: u64) {
+    let total = chain.len()
+    if total < 2 { return }
+    let site_x = sites[site * 5].to_f64()
+    let site_y = sites[site * 5 + 1].to_f64()
+    let site_z = sites[site * 5 + 2].to_f64()
+    let radius = sites[site * 5 + 3].to_f64()
+    let px: Vec<f64> = Vec.with_capacity(total)
+    let pz: Vec<f64> = Vec.with_capacity(total)
+    for c in chain {
+        let cell = c.to_u64()
+        px.push((cell % n).to_f64() * CELL - half)
+        pz.push((cell / n).to_f64() * CELL - half)
+    }
+    let (ax, az, ay) = nearest_road_point(roads, px[0], pz[0])
+    px[0] = ax
+    pz[0] = az
+    let fixed: Vec<bool> = Vec.filled(total, false)
+    fixed[0] = true
+    fixed[total - 1] = true
+    for i in 1..total - 1 {
+        let dx = px[i] - site_x
+        let dz = pz[i] - site_z
+        if (dx * dx + dz * dz).sqrt() <= radius + CELL { fixed[i] = true }
+    }
+    let links: Vec<Vec<u32>> = Vec.with_capacity(total)
+    for _ in 0..total { links.push([]) }
+    let edges: Vec<u32> = Vec.with_capacity((total - 1) * 2)
+    for i in 0..total - 1 {
+        links[i].push((i + 1).to_u32())
+        links[i + 1].push(i.to_u32())
+        edges.push(i.to_u32())
+        edges.push((i + 1).to_u32())
+    }
+    relax(mut px, links, fixed, 5)
+    relax(mut pz, links, fixed, 5)
+    let py: Vec<f64> = Vec.with_capacity(total)
+    let outer = site_outer_radius(radius)
+    for i in 0..total {
+        if i == 0 {
+            py.push(ay)
+            continue
+        }
+        if i == total - 1 || fixed[i] {
+            py.push(site_y)
+            continue
+        }
+        let base = sample_grid(ground, n, px[i], pz[i]).max(1.8)
+        let dx = px[i] - site_x
+        let dz = pz[i] - site_z
+        let edge = (dx * dx + dz * dz).sqrt() - radius
+        let w = 1.0 - smoothstep(2.0, outer - radius, edge)
+        py.push(if w > 0.0 { base + (site_y - base) * w } else { base })
+    }
+    relax(mut py, links, fixed, 6)
+    limit_grade(px, pz, mut py, edges, fixed)
+    for i in 0..total - 1 {
+        let dx = px[i] - px[i + 1]
+        let dz = pz[i] - pz[i + 1]
+        if dx * dx + dz * dz < 0.01 { continue }
+        push_segment(mut roads, [px[i], pz[i], py[i], TRAIL_HALF_WIDTH, px[i + 1], pz[i + 1], py[i + 1], TRAIL_HALF_WIDTH])
+    }
+}
+
+/// Suma los senderos a `roads`, después de los parajes. `sites` ya incluye los parajes.
+priv fn add_trails(mut roads: Vec<f32>, g: Globals, ground: [f32], river_dist: [f32], sites: [f32]) {
+    if roads.len() == 0 || sites.len() == 0 { return }
+    let n = g.n.to_u64()
+    let cells = n * n
+    let half = (n - 1).to_f64() * CELL * 0.5
+    let road: Vec<bool> = Vec.filled(cells, false)
+    mark_road_cells(mut road, roads, n)
+    let road_dist: Vec<f32> = Vec.filled(cells, 1e9)
+    for i in 0..cells { if road[i] { road_dist[i] = 0.0 } }
+    chamfer(mut road_dist, n)
+    let closed: Vec<bool> = Vec.filled(cells, false)
+    let deep: Vec<bool> = Vec.filled(cells, false)
+    mark_deep_rivers(mut deep, g, n)
+    let owner: Vec<u32> = Vec.filled(cells, NONE)
+    for s in 0..sites.len() / 5 {
+        let kind = sites[s * 5 + 4].to_u8()
+        if is_cave(kind) {
+            let ix = ((sites[s * 5].to_f64() + half) / CELL + 0.5).floor().to_u64()
+            let iz = ((sites[s * 5 + 2].to_f64() + half) / CELL + 0.5).floor().to_u64()
+            mark_cell_disc(mut closed, n, iz * n + ix, SITE_RADIUS[kind] + CAVE_GAP)
+            continue
+        }
+        let x = sites[s * 5].to_f64()
+        let z = sites[s * 5 + 2].to_f64()
+        let r = sites[s * 5 + 3].to_f64() + TRAIL_SITE_CLEAR
+        let x0 = clamp(((x - r + half) / CELL).floor(), 0.0, (n - 1).to_f64()).to_u64()
+        let x1 = clamp(((x + r + half) / CELL).floor() + 1.0, 0.0, (n - 1).to_f64()).to_u64()
+        let z0 = clamp(((z - r + half) / CELL).floor(), 0.0, (n - 1).to_f64()).to_u64()
+        let z1 = clamp(((z + r + half) / CELL).floor() + 1.0, 0.0, (n - 1).to_f64()).to_u64()
+        for iz in z0..=z1 {
+            for ix in x0..=x1 {
+                let dx = ix.to_f64() * CELL - half - x
+                let dz = iz.to_f64() * CELL - half - z
+                if dx * dx + dz * dz < r * r { owner[iz * n + ix] = s.to_u32() }
+            }
+        }
+    }
+    let t = TrailSearch {
+        n, road, road_dist, closed, deep, owner,
+        cost: Vec.filled(cells, 0.0), stamp: Vec.filled(cells, 0),
+        done: Vec.filled(cells, 0), from: Vec.filled(cells, NONE),
+    }
+    for s in 0..sites.len() / 5 {
+        let kind = sites[s * 5 + 4].to_u8()
+        if !is_landmark(kind) || is_coastal(kind) || is_roadside(kind) { continue }
+        let ix = clamp(((sites[s * 5].to_f64() + half) / CELL + 0.5).floor(), 0.0, (n - 1).to_f64()).to_u64()
+        let iz = clamp(((sites[s * 5 + 2].to_f64() + half) / CELL + 0.5).floor(), 0.0, (n - 1).to_f64()).to_u64()
+        let cell = iz * n + ix
+        if t.road_dist[cell].to_f64() <= 0.0 || t.road_dist[cell].to_f64() > TRAIL_MAX_LEN { continue }
+        let .Some(chain) = trail_path(mut t, g, ground, river_dist, cell.to_u32(), s.to_u32()) else { continue }
+        let length: f64 = 0.0
+        for j in 1..chain.len() {
+            let a = chain[j - 1].to_u64()
+            let b = chain[j].to_u64()
+            let dx = ((a % n).to_f64() - (b % n).to_f64()) * CELL
+            let dz = ((a / n).to_f64() - (b / n).to_f64()) * CELL
+            length += (dx * dx + dz * dz).sqrt()
+        }
+        if length > TRAIL_MAX_LEN { continue }
+        append_trail(mut roads, ground, n, half, chain, sites, s)
+    }
+}

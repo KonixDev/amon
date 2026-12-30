@@ -1,8 +1,11 @@
-/// Caminos entre los sitios de cada isla.
+/// Caminos entre los sitios de cada isla y los senderos que salen de la red.
 namespace amon.worldgen
 
-priv const ROAD_HALF_WIDTH: f64 = 3.0
 priv const MAX_GRADE: f64 = 0.16
+/// Cuánto abarata pasar por un nodo que ya es de la red.
+priv const REUSE_NODE: f64 = 0.35
+/// Recargo por cruzar cerca de un río (como las reglas de siempre).
+priv const RIVER_PENALTY: f64 = 5.0
 
 /// La red en construcción y los datos de trabajo de cada búsqueda.
 priv struct RoadNet {
@@ -31,8 +34,9 @@ priv fn road_node(mut r: RoadNet, cell: u32) -> u32 {
     r.node_of[cell]
 }
 
-/// Busca el camino más barato de `a` a `b` y suma sus tramos a la red.
-priv fn connect_sites(mut r: RoadNet, g: Globals, ground: [f32], river_dist: [f32], a: u32, b: u32) {
+/// Busca el camino más barato de `a` a `b`. `avoid` son celdas que no se pisan (si está vacío no hay); `reuse` es el
+/// abarato por pasar por un nodo ya existente (0 para no abaratar nada).
+priv fn search_path(mut r: RoadNet, g: Globals, ground: [f32], river_dist: [f32], a: u32, b: u32, avoid: [bool], reuse: f64) -> bool {
     let n = g.n.to_u64()
     let side = n.to_i64()
     r.run += 1
@@ -54,12 +58,13 @@ priv fn connect_sites(mut r: RoadNet, g: Globals, ground: [f32], river_dist: [f3
             if x < 1 || z < 1 || x >= side - 1 || z >= side - 1 { continue }
             let j = (z * side + x).to_u64()
             if ground[j].to_f64() < 1.6 || g.coast[j] < 14.0 || r.closed[j] { continue }
+            if avoid.len() > 0 && avoid[j] { continue }
             let length = ND[k] * CELL
             let grade = (ground[j].to_f64() - ground[i].to_f64()).abs() / length
             let steep = grade / 0.09
             let cost = ND[k] * (1.0 + steep * steep * 4.0)
-            if river_dist[j] < 20.0 { cost += ND[k] * 5.0 }
-            if r.node_of[j] != NONE { cost *= 0.35 }
+            if river_dist[j] < 20.0 { cost += ND[k] * RIVER_PENALTY }
+            if r.node_of[j] != NONE { cost *= reuse }
             let total = r.cost[i] + cost
             if r.stamp[j] == r.run && r.cost[j] <= total { continue }
             r.stamp[j] = r.run
@@ -70,6 +75,11 @@ priv fn connect_sites(mut r: RoadNet, g: Globals, ground: [f32], river_dist: [f3
             heap_push(mut r.heap, total + (dx * dx + dz * dz).sqrt() * 0.7, j.to_u32())
         }
     }
+    r.stamp[b] == r.run
+}
+
+/// Suma a la red los tramos de la última búsqueda, desde `b` hacia atrás por `from`.
+priv fn add_path(mut r: RoadNet, b: u32) {
     if r.stamp[b] != r.run { return }
     let i = b
     while r.from[i] != NONE {
@@ -85,6 +95,13 @@ priv fn connect_sites(mut r: RoadNet, g: Globals, ground: [f32], river_dist: [f3
     }
 }
 
+/// Busca el camino más barato de `a` a `b` y suma sus tramos a la red.
+priv fn connect_sites(mut r: RoadNet, g: Globals, ground: [f32], river_dist: [f32], a: u32, b: u32) {
+    let none: Vec<bool> = []
+    if !search_path(mut r, g, ground, river_dist, a, b, none, REUSE_NODE) { return }
+    add_path(mut r, b)
+}
+
 /// La celda en la que está cada sitio de los primeros `count`.
 priv fn site_cells(n: u64, sites: [f32], count: u64) -> Vec<u32> {
     let half = (n - 1).to_f64() * CELL * 0.5
@@ -98,8 +115,8 @@ priv fn site_cells(n: u64, sites: [f32], count: u64) -> Vec<u32> {
 }
 
 /// Une los sitios de cada isla con caminos que esquivan pendientes, agua y mar: árbol mínimo (Prim), por distancia en
-/// línea recta.
-priv fn join_sites(g: Globals, ground: [f32], island: [u32], river_dist: [f32], sites: [f32]) -> RoadNet {
+/// línea recta. Antes de los ramales va el anillo de cintura de la isla principal, si el mapa lo lleva.
+priv fn join_sites(g: Globals, ground: [f32], islands: Islands, river_dist: [f32], sites: [f32]) -> RoadNet {
     let n = g.n.to_u64()
     let count = sites.len() / 5
     let cell_of = site_cells(n, sites, count)
@@ -109,6 +126,7 @@ priv fn join_sites(g: Globals, ground: [f32], island: [u32], river_dist: [f32], 
         stamp: Vec.filled(n * n, 0),
         from: Vec.filled(n * n, 0),
     }
+    add_ring_road(mut r, g, ground, islands, river_dist, sites)
     let joined: Vec<bool> = Vec.filled(count, false)
     for s in 0..count {
         if joined[s] { continue }
@@ -120,7 +138,7 @@ priv fn join_sites(g: Globals, ground: [f32], island: [u32], river_dist: [f32], 
             let b = count
             for p in group {
                 for q in 0..count {
-                    if joined[q] || island[cell_of[q]] != island[cell_of[p]] { continue }
+                    if joined[q] || islands.label[cell_of[q]] != islands.label[cell_of[p]] { continue }
                     let dx = sites[p * 5].to_f64() - sites[q * 5].to_f64()
                     let dz = sites[p * 5 + 2].to_f64() - sites[q * 5 + 2].to_f64()
                     let d = dx * dx + dz * dz
@@ -210,7 +228,7 @@ priv fn limit_grade(px: [f64], pz: [f64], mut py: [f64], edges: [u32], fixed: [b
             let most = (dx * dx + dz * dz).sqrt() * MAX_GRADE
             let dy = py[a] - py[b]
             let over = dy.abs() - most
-            if over <= 0.01 || (fixed[a] && fixed[b]) { continue }
+            if over <= 0.002 || (fixed[a] && fixed[b]) { continue }
             moved = true
             let fix = if dy > 0.0 { over } else { -over }
             if fixed[a] {

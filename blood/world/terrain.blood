@@ -334,6 +334,9 @@ const GROUND_MAIN: str = r#"
   vec2 off = way.rg;
   // La distancia viene aparte: entre un punto con camino y uno sin, `off` cruza el cero y dibujaría un camino que no está.
   float lane = max( length( off ), way.b );
+  // El sendero es más angosto que el ripio: los detalles del camino se encogen con su media calzada.
+  float roadW = clamp( way.a / 3.0, 0.25, 1.0 );
+  float roadMain = smoothstep( 1.8, 2.6, way.a );
   float astray = smoothstep( 5.0, 9.0, lane );
   // Canto rodado: la franja junto al agua y el ripio que no es de un camino.
   float strand = 1.0 - smoothstep( SHINGLE_TOP, vWorld.y + ( meso.r - 0.5 ) * SHINGLE_WANDER * 0.5 + ( macro.g - 0.42 ) * SHINGLE_WANDER );
@@ -370,14 +373,14 @@ const GROUND_MAIN: str = r#"
     {
       // Con un poco de serpenteo.
       off += ( meso.rg - 0.5 ) * 0.7;
-      float r = length( off ) + ( fine.b - 0.5 ) * 0.3;
+      float r = ( length( off ) + ( fine.b - 0.5 ) * 0.3 ) / roadW;
       float t = ( r - RUT_AT ) / RUT_WIDE;
       rut = exp( - t * t ) * smoothstep( 0.25, 0.6, vMatB.x ) * ( 1.0 - far );
       rutSlope = off / max( length( off ), 0.05 ) * ( 2.0 * t * rut * RUT_DEPTH );
       float crown = ( 1.0 - smoothstep( 0.2, 0.62, r ) ) * ROAD_CROWN * smoothstep( 0.34, 0.52, meso.a * 0.5 + fine.g * 0.5 );
       float verge = smoothstep( ROAD_VERGE, r + ( fine.a - 0.5 ) * 1.2 );
       // En el patio de un sitio el ripio sigue más allá del camino: la banquina se pierde de a poco, sin corte.
-      float beside = 1.0 - smoothstep( 3.6, 6.6, lane + ( meso.g - 0.5 ) * 2.0 );
+      float beside = 1.0 - smoothstep( 3.6, 6.6, lane / roadW + ( meso.g - 0.5 ) * 2.0 );
       float turf = clamp( crown + verge * 0.9, 0.0, 1.0 ) * b.x * beside;
       float mud = ( rut * RUT_MUD ) * ( b.x - turf );
       a.x += turf * 0.6; a.y += turf * 0.3; a.z += turf * 0.1 + mud;
@@ -387,7 +390,7 @@ const GROUND_MAIN: str = r#"
       a.z += worn; b.x -= worn;
       const vec4 bank = vec4( ROAD_SHINGLE );
       float loose = smoothstep( bank.x, bank.y, r ) * ( 1.0 - smoothstep( bank.z, bank.w, r ) ) * smoothstep( 0.22, 0.5, meso.b * 0.5 + fine.r * 0.5 );
-      shingle += loose * ROAD_SHINGLE_MAX * ( b.x + a.z );
+      shingle += loose * ROAD_SHINGLE_MAX * ( b.x + a.z ) * roadMain;
     }
   }
 
@@ -546,15 +549,16 @@ const ROAD_NONE: f64 = 100.0
 /// Puntos por lado del mapa de caminos: uno cada 4 m, y a lo sumo 1024.
 priv fn road_side(world_size: u32) -> u64 { std.num.min(world_size.to_u64() / 4, 1024) }
 
-/// Para cada punto del mapa, cuánto hay en x y en z desde el eje del camino más cercano: con eso el suelo sabe dónde van las
-/// huellas (y entre un punto y otro se interpola sin error, porque en un tramo recto cambia parejo). Es solo dibujo.
+/// Para cada punto del mapa, cuánto hay en x y en z desde el eje del camino más cercano, y su media calzada: con eso el
+/// suelo sabe dónde van las huellas (y entre un punto y otro se interpola sin error, porque en un tramo recto cambia
+/// parejo). Es solo dibujo. Tres números por punto: ox, oz, media calzada.
 /// `segments` = `Globals.roads`.
 pub fn road_offsets(segments: [f32], world_size: u32) -> Vec<f32> {
     let side = road_side(world_size)
     let texel = world_size.to_f64() / side.to_f64()
     let half = world_size.to_f64() / 2.0
     let reach = texel * 3.0
-    let out: Vec<f32> = Vec.filled(side * side * 2, ROAD_NONE.to_f32())
+    let out: Vec<f32> = Vec.filled(side * side * 3, ROAD_NONE.to_f32())
     let last = side.to_f64() - 1.0
     for k in 0..segments.len() / 8 {
         let ax = segments[k * 8].to_f64()
@@ -577,12 +581,13 @@ pub fn road_offsets(segments: [f32], world_size: u32) -> Vec<f32> {
                 let ex = px - dx * t
                 let ez = pz - dz * t
                 let d2 = ex * ex + ez * ez
-                let at = (z * side + x) * 2
+                let at = (z * side + x) * 3
                 let ox = out[at].to_f64()
                 let oz = out[at + 1].to_f64()
                 if d2 > reach * reach || d2 >= ox * ox + oz * oz { continue }
                 out[at] = ex.to_f32()
                 out[at + 1] = ez.to_f32()
+                out[at + 2] = (segments[k * 8 + 3].to_f64() + (segments[k * 8 + 7].to_f64() - segments[k * 8 + 3].to_f64()) * t).to_f32()
             }
         }
     }
@@ -594,11 +599,12 @@ pub fn GroundTextures.set_roads(mut t: GroundTextures, mut r: amon.gfx.Renderer,
     if w.globals.roads.len() == 0 { return }
     let side = road_side(w.params.size).to_u32()
     let offsets = road_offsets(w.globals.roads, w.params.size)
-    let data: Vec<u16> = Vec.with_capacity(offsets.len() * 2)
-    for i in 0..offsets.len() / 2 {
-        let x = offsets[i * 2].to_f64()
-        let z = offsets[i * 2 + 1].to_f64()
-        for v in [x, z, (x * x + z * z).sqrt(), 0.0] { data.push(amon.gfx.half(v)) }
+    let data: Vec<u16> = Vec.with_capacity((offsets.len() / 3) * 4)
+    for i in 0..offsets.len() / 3 {
+        let x = offsets[i * 3].to_f64()
+        let z = offsets[i * 3 + 1].to_f64()
+        let half_width = offsets[i * 3 + 2].to_f64()
+        for v in [x, z, (x * x + z * z).sqrt(), half_width] { data.push(amon.gfx.half(v)) }
     }
     let fresh = r.texture(amon.gfx.TextureSpec { width: side, height: side, format: .Rgba16f })
     r.write_half(fresh, data)
