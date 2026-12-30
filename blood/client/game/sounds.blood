@@ -111,7 +111,9 @@ pub const Sound.MARKED: u8 = 149
 /// Del 150 al 177, las pisadas (`steps.blood`), dos más de las patas (`animals.blood`) y lo suelto del ambiente (`ambience.blood`).
 /// Chime ascendente al obtener una herramienta o arma nueva en la sesión.
 pub const Sound.UPGRADE: u8 = 185
-pub const SOUND_COUNT: u64 = 186
+/// Latido cardíaco grave cuando la salud propia está baja (< 35 HP).
+pub const Sound.HEART: u8 = 186
+pub const SOUND_COUNT: u64 = 187
 
 pub const SOUND_RATE: u32 = 32000
 
@@ -225,6 +227,7 @@ priv fn sound_recipe(sound: u8) -> SoundRecipe {
         Sound.UNLATCH => SoundRecipe { gain: 0.8, near: 6.0, filter: BANDPASS, hiss_from: 2100.0, hiss_to: 700.0, q: 1.6, hiss_sec: 0.16, wave: TRIANGLE, tone_from: 320.0, tone_to: 110.0, tone_sec: 0.22, tone_gain: 0.9 }
         Sound.ALARM => SoundRecipe { gain: 0.16, near: 2.0, wave: TRIANGLE, tone_from: 520.0, tone_to: 505.0, tone_sec: 0.9, tone_gain: 0.8 }
         Sound.UPGRADE => SoundRecipe { gain: 0.38, near: 2.0, wave: SINE, tone_from: 587.33, tone_to: 880.0, tone_sec: 0.30, tone_gain: 0.85, reach: 12.0 }
+        Sound.HEART => SoundRecipe { gain: 0.46, near: 2.0, wave: SINE, tone_from: 64.0, tone_to: 36.0, tone_sec: 0.34, tone_gain: 0.9, reach: 12.0 }
         _ => SoundRecipe { gain: 0.18, near: 2.0, wave: TRIANGLE, tone_from: 420.0, tone_to: 640.0, tone_sec: 0.09, tone_gain: 1.0 }
     }
 }
@@ -391,11 +394,51 @@ priv fn render_upgrade() -> Vec<f32> {
     out
 }
 
+/// Latido cardíaco grave de doble pulso (~340 ms, «lub-dub») sintetizado por código para salud baja.
+priv fn render_heartbeat() -> Vec<f32> {
+    let rate = SOUND_RATE.to_f64()
+    let total = (0.34 * rate).to_u64() + 1
+    let out: Vec<f32> = Vec.filled(total, 0.0)
+    // Primer pulso («lub»): grave y profundo (68 → 38 Hz).
+    let first_len = (0.135 * rate).to_u64()
+    let attack_a = 0.012 * rate
+    let phase_a = 0.0
+    for i in 0..first_len {
+        let t = i.to_f64() / rate
+        let f = 68.0 * std.f64.pow(38.0 / 68.0, t / 0.135)
+        let env = (i.to_f64() / attack_a).min(1.0) * (-t * 24.0).exp()
+        let v = (phase_a * std.f64.TAU).sin() * 0.84 + (phase_a * 2.0 * std.f64.TAU).sin() * 0.18
+        out[i] += (v * env).to_f32()
+        phase_a = (phase_a + f / rate).fract()
+    }
+    // Segundo pulso («dub») a los 145 ms: más corto y ligeramente más alto (82 → 46 Hz).
+    let offset = (0.145 * rate).to_u64()
+    let second_len = std.num.min((0.155 * rate).to_u64(), total - offset)
+    let attack_b = 0.010 * rate
+    let phase_b = 0.0
+    for i in 0..second_len {
+        let t = i.to_f64() / rate
+        let f = 82.0 * std.f64.pow(46.0 / 82.0, t / 0.155)
+        let env = (i.to_f64() / attack_b).min(1.0) * (-t * 28.0).exp() * 0.72
+        let v = (phase_b * std.f64.TAU).sin() * 0.86 + (phase_b * 2.0 * std.f64.TAU).sin() * 0.16
+        out[offset + i] += (v * env).to_f32()
+        phase_b = (phase_b + f / rate).fract()
+    }
+    let peak: f64 = 0.0
+    for v in out { peak = peak.max(v.to_f64().abs()) }
+    if peak > 0.001 {
+        let scale = (0.88 / peak).to_f32()
+        for i in 0..out.len() { out[i] *= scale }
+    }
+    out
+}
+
 /// Las muestras de un sonido, a volumen 1.
 pub fn render_sound(sound: u8, mut random: amon.game.Random) -> Vec<f32> {
     if sound == Sound.ENGINE || sound == Sound.HISS { return render_hum(sound, mut random) }
     if sound == Sound.HIT { return render_hitmarker(mut random) }
     if sound == Sound.UPGRADE { return render_upgrade() }
+    if sound == Sound.HEART { return render_heartbeat() }
     let r = sound_recipe(sound)
     let seconds = std.f64.max(std.f64.max(r.hiss_sec, r.tone_sec), r.tail)
     let out: Vec<f32> = Vec.filled((seconds * SOUND_RATE.to_f64()).to_u64() + 1, 0.0)
@@ -424,7 +467,7 @@ const VOICE_TAKES: u8 = 25
 pub const VOICE_CASTS: u8 = 2
 pub const VOICE_COUNT: u8 = 50
 /// Las voces van después de todos los demás.
-pub const Sound.VOICE: u8 = 186
+pub const Sound.VOICE: u8 = 187
 /// Ninguna frase dura más que esto.
 pub const VOICE_MS: f64 = 1900.0
 /// Metros hasta donde se escucha, y hasta donde llega entera.
@@ -501,8 +544,8 @@ pub fn Sounds.play_at(mut s: Sounds, wanted: u8, at: Option<amon.protocol.Vec3>,
         sound = made
     }
     let r = sound_recipe(sound)
-    // Con varias tomas alcanza con variarlas un poco; la marca, la mejora y el hitmarker van afinados.
-    let loose = if sound == Sound.SPOT || sound == Sound.UPGRADE { 0.0 } else if sound == Sound.HIT { 0.03 } else if s.takes[sound].count > 0 { 0.09 } else { 0.16 }
+    // Con varias tomas alcanza con variarlas un poco; la marca, la mejora, el latido y el hitmarker van afinados.
+    let loose = if sound == Sound.SPOT || sound == Sound.UPGRADE || sound == Sound.HEART { 0.0 } else if sound == Sound.HIT { 0.03 } else if s.takes[sound].count > 0 { 0.09 } else { 0.16 }
     let clip = choose_take(mut s, sound)
     s.send(sound, clip, r.gain * volume, r.near, r.reach, rate * (1.0 - loose / 2.0 + s.random.next() * loose), at)
 }
@@ -540,7 +583,7 @@ priv fn Sounds.send(mut s: Sounds, sound: u8, clip: u32, loud: f64, near: f64, r
     let (side, distance) = s.toward(at)
     if !(distance <= reach) { return }
     let volume = if distance > 0.5 { loud * near / (near + 1.1 * (std.f64.max(distance, near) - near)) } else { loud }
-    s.emit(SoundPlay { sound, clip, volume, rate, at: side }, sound != Sound.HIT && sound != Sound.UPGRADE)
+    s.emit(SoundPlay { sound, clip, volume, rate, at: side }, sound != Sound.HIT && sound != Sound.UPGRADE && sound != Sound.HEART)
 }
 
 /// Lo deja para el puente; con `bounces`, bajo tierra le siguen sus rebotes.

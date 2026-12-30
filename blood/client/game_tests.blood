@@ -586,7 +586,7 @@ test "trepar gasta el toque de saltar, baja la mira y no deja disparar; arriba d
 }
 
 test "mejora de herramienta: sonido 185 sintetizado, suena y avisa una sola vez por ítem y nunca con materiales ni consumibles" {
-    assert Sound.UPGRADE == 185 && SOUND_COUNT == 186 && Sound.VOICE == 186 && !is_recorded(Sound.UPGRADE)
+    assert Sound.UPGRADE == 185 && SOUND_COUNT == 187 && Sound.VOICE == 187 && !is_recorded(Sound.UPGRADE)
     let random = amon.game.Random { state: 19 }
     let samples = render_sound(Sound.UPGRADE, mut random)
     let ms = samples.len().to_f64() / SOUND_RATE.to_f64() * 1000.0
@@ -657,4 +657,85 @@ test "herida propia y recompensa XP de muerte sin duplicar entre HitConfirm y Ki
     tell(mut g, .KillFeed { killer: "Beto", victim: "Dario", item: amon.protocol.ItemId.PISTOL_9MM }, 3500.0)
     tell(mut g, .KillFeed { killer: "Ana", victim: "Ana", item: amon.protocol.ItemId.HOMEMADE_BOMB }, 3600.0)
     assert g.ui.xp_floats.len() == 3
+}
+
+test "peligro legible: Sound.HEART 186 sintetizado sin eco, ritmo acelerado con HP<35, silencio al curar/morir/foto/welcome y low_hp" {
+    assert Sound.HEART == 186 && SOUND_COUNT == 187 && Sound.VOICE == 187 && !is_recorded(Sound.HEART)
+    let random = amon.game.Random { state: 23 }
+    let samples = render_sound(Sound.HEART, mut random)
+    let ms = samples.len().to_f64() / SOUND_RATE.to_f64() * 1000.0
+    assert ms >= 260.0 && ms <= 420.0
+    let peak: f64 = 0.0
+    for v in samples { peak = peak.max(v.to_f64().abs()) }
+    assert peak > 0.7 && peak < 1.0
+
+    // Período determinístico que se acelera al bajar HP y respeta límites [450, 1100] ms.
+    let p34 = heartbeat_interval_ms(34)
+    let p20 = heartbeat_interval_ms(20)
+    let p5 = heartbeat_interval_ms(5)
+    assert p34 > p20 && p20 > p5 && p34 <= HEARTBEAT_MAX_MS && p5 >= HEARTBEAT_MIN_MS
+
+    let g = playing_game()
+    g.sounds.echo = 1.0
+    // Con HP alto (>= 35): silencio total y low_hp = 0.
+    tell(mut g, .Snapshot { time: 5000, ack_seq: 0, me: amon.protocol.SelfState { pos: amon.protocol.Vec3 {}, vel: amon.protocol.Vec3 {}, flags: 1, hp: 35, hunger: 250, thirst: 250 }, players: [] }, 1000.0)
+    assert g.ui.low_hp == 0.0
+    g.step(1000.0)
+    g.step(2500.0)
+    assert !heard(mut g).contains(Sound.HEART)
+
+    // Con HP = 30 (< 35): suena al entrar, no spamea en pasos cortos y vuelve a sonar tras el período (~1007 ms), sin eco de cueva.
+    tell(mut g, .Snapshot { time: 5100, ack_seq: 0, me: amon.protocol.SelfState { pos: amon.protocol.Vec3 {}, vel: amon.protocol.Vec3 {}, flags: 1, hp: 30, hunger: 250, thirst: 250 }, players: [] }, 3000.0)
+    assert g.ui.low_hp > 0.1 && g.ui.low_hp < 0.2
+    g.step(3000.0)
+    assert heard(mut g) == [Sound.HEART]
+    // Sin eco de cueva aunque echo == 1.0.
+    g.sounds.tick(1.0)
+    assert g.sounds.queue.is_empty()
+    // Anti-spam antes de cumplir el período (~1007 ms).
+    g.step(3200.0)
+    g.step(3600.0)
+    g.step(3950.0)
+    assert !heard(mut g).contains(Sound.HEART)
+    // Al superar el período vuelve a sonar.
+    g.step(4050.0)
+    assert heard(mut g) == [Sound.HEART]
+
+    // Al bajar a HP = 5 el período se acorta (~543 ms): a los 560 ms ya late otra vez.
+    tell(mut g, .Snapshot { time: 5200, ack_seq: 0, me: amon.protocol.SelfState { pos: amon.protocol.Vec3 {}, vel: amon.protocol.Vec3 {}, flags: 1, hp: 5, hunger: 250, thirst: 250 }, players: [] }, 4100.0)
+    assert g.ui.low_hp > 0.8
+    g.step(4500.0)
+    assert !heard(mut g).contains(Sound.HEART)
+    g.step(4620.0)
+    assert heard(mut g) == [Sound.HEART]
+
+    // Modo foto: limpia low_hp y silencia el latido; al salir retoma con el HP bajo.
+    g.photo_enter(4700.0)
+    assert g.ui.low_hp == 0.0
+    g.step(6000.0)
+    assert !heard(mut g).contains(Sound.HEART)
+    g.photo_exit(6100.0)
+    assert g.ui.low_hp > 0.8
+
+    // Al curar (>= 35): limpia low_hp y silencia el latido.
+    tell(mut g, .Snapshot { time: 5300, ack_seq: 0, me: amon.protocol.SelfState { pos: amon.protocol.Vec3 {}, vel: amon.protocol.Vec3 {}, flags: 1, hp: 60, hunger: 250, thirst: 250 }, players: [] }, 6200.0)
+    assert g.ui.low_hp == 0.0
+    g.step(7500.0)
+    assert !heard(mut g).contains(Sound.HEART)
+
+    // Al morir: limpia low_hp, hurt y silencia el latido.
+    tell(mut g, .Snapshot { time: 5400, ack_seq: 0, me: amon.protocol.SelfState { pos: amon.protocol.Vec3 {}, vel: amon.protocol.Vec3 {}, flags: 1, hp: 8, hunger: 250, thirst: 250 }, players: [] }, 7600.0)
+    tell(mut g, .Hurt { damage: 20, from_yaw: 0.4 }, 7610.0)
+    assert g.ui.low_hp > 0.7 && g.ui.hurt.len() == 1
+    tell(mut g, .Death { killer_id: 2, killer_name: "Beto", item: amon.protocol.ItemId.PISTOL_9MM, distance: 12.0 }, 7650.0)
+    assert g.dead && g.ui.low_hp == 0.0 && g.ui.hurt.is_empty()
+    let _ = heard(mut g)
+    g.step(9000.0)
+    assert !heard(mut g).contains(Sound.HEART)
+
+    // Welcome limpia el estado (low_hp = 0, hp = 100, sin latido).
+    tell(mut g, .Welcome { protocol: amon.config.PROTOCOL_VERSION, worldgen: amon.config.WORLDGEN_VERSION, player_id: 1, seed: 7, size: 2048, time: 10_000, day_time: 0.5, day_length_sec: 1200, server_name: "S", pos: amon.protocol.Vec3 {}, yaw: 0.0 }, 9500.0)
+    assert g.ui.low_hp == 0.0 && g.ui.hp == 100 && g.ui.hurt.is_empty()
+    g.step(11_000.0)
+    assert !heard(mut g).contains(Sound.HEART)
 }

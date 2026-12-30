@@ -164,6 +164,8 @@ pub struct Game {
     /// Último pulso rítmico de golpe a recurso y paridad para reiniciar la animación CSS.
     priv rhythm_at: f64 = LONG_AGO
     priv rhythm_odd: bool = false
+    /// Hora del último latido cardíaco emitido con salud baja (`LONG_AGO` = silenciado).
+    heartbeat_last: f64 = LONG_AGO
     priv last_yaw: f64 = 0.0
     priv last_pitch: f64 = 0.0
     priv busy_until: f64 = 0.0
@@ -233,6 +235,10 @@ pub fn Game.end(mut g: Game, move error: Option<amon.ui.EntryError>) {
     g.ui.menu_piece = .None
     g.ui.radial = amon.ui.RadialState {}
     g.ui.death = .None
+    g.ui.low_hp = 0.0
+    g.ui.hurt.clear()
+    g.ui.hurt_flash = .None
+    g.heartbeat_last = LONG_AGO
 }
 
 pub fn Game.net_event(mut g: Game, e: NetEvent, now: f64) {
@@ -300,8 +306,12 @@ pub fn Game.welcome(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
     g.ui.gather_flies.clear()
     g.ui.rhythm = .None
     g.ui.hurt_flash = .None
+    g.ui.hurt.clear()
+    g.ui.hp = 100
+    g.ui.low_hp = 0.0
     g.last_kill_xp_at = LONG_AGO
     g.rhythm_at = LONG_AGO
+    g.heartbeat_last = LONG_AGO
     g.clear_events()
     g.lift = .None
     g.preview = .None
@@ -922,6 +932,8 @@ pub fn Game.step(mut g: Game, now: f64) {
         g.controls.jumped()
         g.was_sliding = false
         g.was_climbing = false
+        g.heartbeat_last = LONG_AGO
+        g.sync_low_hp()
         return
     }
     let buttons = g.controls.take_buttons(now)
@@ -956,7 +968,29 @@ pub fn Game.step(mut g: Game, now: f64) {
     let eye = Aim { x: s.x, y: s.y + amon.sim.eye_height(s.crouching), z: s.z, yaw: g.controls.yaw, pitch: g.controls.pitch }
     g.update_preview(eye)
     g.update_target(eye, now)
+    g.step_heartbeat(now)
     if g.ui.panel == .Inventory { g.find_workbench(now, false) }
+}
+
+/// Sincroniza el factor progresivo (0..1) de desaturación y urgencia por salud baja en `UiState`.
+pub fn Game.sync_low_hp(mut g: Game) {
+    g.ui.low_hp = amon.ui.low_hp_factor(g.ui.hp, !g.dead && g.ui.death.is_none(), g.photo.on)
+}
+
+/// Programa el latido cardíaco (`Sound.HEART`) cuando HP < 35; silencio con HP alto, muerto o en modo foto.
+pub fn Game.step_heartbeat(mut g: Game, now: f64) {
+    g.sync_low_hp()
+    if !g.running || g.dead || g.ui.death.is_some() || g.photo.on || g.ui.hp == 0 || g.ui.hp >= amon.ui.LOW_HP_THRESHOLD {
+        g.heartbeat_last = LONG_AGO
+        return
+    }
+    let period = heartbeat_interval_ms(g.ui.hp)
+    if g.heartbeat_last > LONG_AGO * 0.5 && now - g.heartbeat_last < period { return }
+    g.heartbeat_last = now
+    let t = g.ui.low_hp
+    let volume = 0.45 + 0.55 * t
+    let rate = 0.96 + 0.14 * t
+    g.sounds.play_at(Sound.HEART, .None, volume, rate)
 }
 
 /// Lo que se siente y se oye al deslizarse y al trepar.
