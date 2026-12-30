@@ -36,7 +36,7 @@ top = lambda x: EAVE + (RIDGE - EAVE - 0.05) * (1 - abs(x - HALF) / HALF)
 plank_wall(s, (X0, Z0), (X0, Z1), EAVE - 0.06, 4.0, [(3.0, 3.75, 4.0, 4.65)], top=top, base=(0.95, 0.86, 0.68), solid=False)
 plank_wall(s, (X1, Z0), (X1, Z1), EAVE - 0.06, 4.0, top=top, base=(0.95, 0.86, 0.68), solid=False, missing=0.04)
 for x in (X0, X1):
-    gable_solid(s, (x, Z0), (x, Z1), EAVE, EAVE, RIDGE - 0.2)
+    gable_solid(s, (x, Z0), (x, Z1), EAVE, EAVE, RIDGE - 0.2, holes=[(3.0, 3.75, 4.0, 4.65)] if x == X0 else ())
 s.window((X0, MID - 0.5), (X0, MID + 0.5), 3.75, 4.65, cols=2, broken=0.4)
 for a, b, y0, y1 in ((1.6, 3.0, 1.2, 2.25), (7.6, 9.0, 1.2, 2.25)):
     s.window((X0 + a, Z0), (X0 + b, Z0), y0, y1, cols=3, broken=0.5, mat=PLANK)
@@ -51,6 +51,7 @@ for x, lean in ((X0 + 1.22, 0.0), (X0 + 3.38, 0.0), (X0 + 7.22, 0.0), (X0 + 9.36
     s.box((0, 0, 0), (0.66, 1.1, 0.03), PLANK, GREEN, FAR)
     s.pop()
 s.plank_door((X0 + 5.44, Z0 + 0.04), 0.94, 2.06, -1.95, y=FL)
+# Con angle=0.55 en homestead.glb la hoja queda a 0.355 m de la jamba derecha (-6.9, 7.91) vs diámetro jugador 0.70 m; queda sin sólido hasta corregir el ángulo del .glb.
 s.plank_door((X0 + 5.14, Z1 + 0.04), 0.94, 2.06, 0.55, y=FL, solid=False)
 
 # Techo y altillo.
@@ -126,7 +127,7 @@ for y in (0.06, 1.88):
 s.beam((-0.5, 1.65, 0), (0.5, 1.65, 0), 0.03, 0.03, IRON, lods=NEAR)
 for x, c in ((-0.3, (0.35, 0.32, 0.28)), (0.05, (0.6, 0.5, 0.36)), (0.22, (0.30, 0.36, 0.44))):
     s.box((x, 1.18, 0), (0.07, 0.9, 0.38), CANVAS, c, NEAR, step=2)
-s.plank_door((-0.56, -0.27), 0.52, 1.8, 2.0, y=0.06, solid=False)
+s.plank_door((-0.56, -0.27), 0.52, 1.8, 2.0, y=0.06, solid=True)
 s.solid((0, 0.95, 0), (1.18, 1.9, 0.52))
 s.pop()
 s.push(-11.7, FL + 0.6, 6.2, 0.3)
@@ -219,8 +220,6 @@ s.sheet_wall((GX0, GZ1), (GX1, GZ1), -0.06, GE + 0.05, holes=[(2.0, 1.4, 3.6, 2.
 s.chunk("c08")
 s.sheet_wall((GX0, GZ0), (GX0, GZ1), -0.06, GE, holes=[(2.9, 1.3, 4.5, 2.3)], out=-1, rust=0.7, top=peak, width=0.95)
 s.sheet_wall((GX1, GZ0), (GX1, GZ1), -0.06, GE, holes=[(3.05, 3.3, 4.45, 4.6)], out=1, rust=0.7, top=peak, width=0.95)
-for x in (GX0, GX1):
-    gable_solid(s, (x, GZ0), (x, GZ1), GE, GE, GR, thick=0.16)
 s.window((GX0 + 2.0, GZ1), (GX0 + 3.6, GZ1), 1.4, 2.4, broken=0.7)
 s.window((GX0, GZ0 + 2.9), (GX0, GZ0 + 4.5), 1.3, 2.3, broken=0.6)
 # Portones: uno abierto de par en par, el otro caído en el pasto.
@@ -327,7 +326,8 @@ for sx in (-1, 1):
         s.beam((MXX + sx * tower(-0.2), -0.2, MZZ + sz * tower(-0.2)), (MXX + sx * tower(HUB - 0.2), HUB - 0.2, MZZ + sz * tower(HUB - 0.2)), 0.075, 0.075, IRON, STEEL)
         for y in (0.6, 1.8):
             s.solid((MXX + sx * tower(y), y, MZZ + sz * tower(y)), (0.18, 1.2, 0.18))
-s.solid((MXX, 5.4, MZZ), (0.9, 6.0, 0.9))
+s.solid((MXX, 3.95, MZZ), (1.26, 3.1, 1.26), open=True)
+s.solid((MXX, 7.05, MZZ), (0.60, 3.1, 0.60), open=True)
 LEV = (0.25, 2.2, 4.0, 5.6, 7.0, 8.2)
 for k, y in enumerate(LEV):
     q = tower(y)
@@ -409,7 +409,7 @@ s.push(CX0, 0, -5.6, math.pi * 0.72)
 for y in (0.3, 0.65, 1.0, 1.3):
     s.beam((0.05, y, 0), (1.25, y - 0.06, 0), 0.05, 0.10, PLANK, lods=BOTH if y in (0.3, 1.3) else NEAR)
 s.beam((0.1, 0.3, 0.04), (1.2, 1.2, 0.04), 0.04, 0.10, PLANK, lods=NEAR)
-s.solid((0.65, 0.7, 0), (1.3, 1.35, 0.1))
+s.solid((0.65, 0.7, 0), (1.3, 1.35, 0.1), open=True)
 s.pop()
 # Bebedero de medio tronco, osamentas.
 s.box((10.6, 0.24, -3.3), (2.6, 0.42, 0.62), PLANK, (0.8, 0.7, 0.56), BOTH, step=2, skip=("+y",))
@@ -437,7 +437,7 @@ for y in (0.25, 0.55, 0.85, 1.15):
     s.beam((0.05, y, 0), (3.5, y - 0.12, 0), 0.045, 0.11, PLANK, lods=BOTH if y in (0.25, 1.15) else NEAR)
 for a, b in (((0.1, 0.25), (1.7, 1.1)), ((1.7, 1.1), (3.4, 0.1))):
     s.beam((*a, 0.04), (*b, 0.04), 0.04, 0.10, PLANK, lods=NEAR)
-s.solid((1.75, 0.65, 0), (3.5, 1.2, 0.1))
+s.solid((1.75, 0.65, 0), (3.5, 1.2, 0.1), open=True)
 s.pop()
 poles(s, [(-2.3, -16.0), (-7.2, -14.9)], high=1.15, bars=3, gap=2.4)
 poles(s, [(2.3, -16.0), (7.2, -14.9)], high=1.15, bars=3, gap=2.4)
