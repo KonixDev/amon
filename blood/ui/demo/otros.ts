@@ -27,7 +27,8 @@ import type { Spot } from '../../../tools/e2e/src/lib.ts'
 process.env['AMON_CLIENT'] ??= resolve(import.meta.dir, '../../dist/client')
 if (!process.env['AMON_SERVIDOR']) throw new Error('falta AMON_SERVIDOR: el binario del servidor Blood')
 const { ITEMS, createInventory } = await import('../../../shared/src/game/index.ts')
-const { TestServer, check, closeAll, eventually, lookAt, scenario, select, stateOf, use } = await import('../../../tools/e2e/src/lib.ts')
+const { Button } = await import('../../../shared/src/protocol/index.ts')
+const { TestServer, check, closeAll, eventually, lookAt, press, scenario, select, stateOf, use } = await import('../../../tools/e2e/src/lib.ts')
 const { enter, slowWire } = await import('./reloj.ts')
 
 const words = process.argv.slice(2).filter((a) => !a.startsWith('--'))
@@ -284,9 +285,13 @@ async function reloads(target: Prop): Promise<void> {
       await select(t.ana, slot)
       await t.ana.waitForTimeout(900)
       await Promise.all([heard(t.beto), t.beto.evaluate(() => { (window as unknown as Hooks).__seen.length = 0 })])
-      // El arco se carga solo después de cada tiro.
-      if (item === 4) await use(t.ana)
-      else await reload(t.ana)
+      // El arco se carga solo después de cada tiro (tensa ~400 ms con Aim y dispara antes de soltarlo).
+      if (item === 4) {
+        const aiming = press(t.ana, Button.Aim, 600)
+        await t.ana.waitForTimeout(420)
+        await use(t.ana)
+        await aiming
+      } else await reload(t.ana)
       await t.ana.waitForTimeout(ms + 350)
       const list = await heard(t.beto)
       const start = await t.beto.evaluate(() => (window as unknown as Hooks).__seen.find((m) => m.id === 112 && m.bytes[5] === 10)?.at)

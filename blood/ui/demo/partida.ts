@@ -179,6 +179,17 @@ async function duel(biome: string, gun: Gun, from: string, to: string, pages: Re
     if (!gun.ammo && Math.hypot(target.x - seen.x, target.z - seen.z) > 1.7) await press(a, Button.Forward, 180)
     if (gun.gap === 0) {
       await a.evaluate(() => (window as unknown as Win).__amon.test.hold(350))
+    } else if (gun.item === 4) {
+      // El arco tensa manteniendo Aim (~850 ms) y dispara mientras sigue apretado.
+      const aiming = press(a, Button.Aim, 1050)
+      await Bun.sleep(810)
+      const now = (await stateOf(a)).players.find((p) => p.name === to)
+      if (now) await lookAt(a, now.x, now.y + 1.15, now.z)
+      await Bun.sleep(40)
+      await use(a)
+      if (shots === 1) await a.screenshot({ path: join(folder, `${biome}-${gun.name}-${from}.jpg`), type: 'jpeg', quality: 80 })
+      await aiming
+      await Bun.sleep(gun.gap)
     } else {
       const aiming = gun.ammo ? press(a, Button.Aim, 420) : Promise.resolve()
       if (gun.ammo) {

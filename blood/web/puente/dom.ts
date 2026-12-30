@@ -13,7 +13,7 @@ export const ATTRS = [
   'aria-label', 'aria-labelledby', 'aria-hidden', 'id', 'name', 'placeholder', 'maxlength', 'inputmode', 'autocomplete',
   'spellcheck', 'autofocus', 'value', 'min', 'max', 'step', 'data-wear', 'readonly',
 ] as const
-export const STYLES = ['transform', 'left', 'top', 'opacity', 'animation-duration', '--v', 'width', 'height', '--x', '--y'] as const
+export const STYLES = ['transform', 'left', 'top', 'opacity', 'animation-duration', '--v', 'width', 'height', '--x', '--y', '--draw', '--gap', '--fatigue'] as const
 const VERSION = 1
 
 export const On = {
