@@ -12,7 +12,7 @@ from mathutils import Vector, noise
 from common_site import BOTH, FAR, NEAR, UV, Site
 from parts_secure import GREEN, LOOSE_FUSE, PICKUP
 from parts_rock import buoy, coil, fbm, lathe, peeled, quad, stone, surf
-from parts_road import block, cable, crate, generator, masonry as rendered, ring as hoop, skin, stretch, table
+from parts_road import PAINT, block, cable, crate, generator, letters, masonry as rendered, pallet, ring as hoop, skin, stretch, table, tyres
 
 OUT, DATA = sys.argv[sys.argv.index("--") + 1:][:2]
 s = Site("lighthouse", seed=23)
@@ -1140,6 +1140,103 @@ crate(s, -1.35, 0, 15.3, (2.5, 0.84, 1.35), 0.08, (0.66, 0.60, 0.52))
 crate(s, -1.95, 0.84, 15.32, (1.25, 0.80, 1.15), 0.02, (0.74, 0.66, 0.54))
 s.drum(0.3, 14.0, mat="metal_painted", tint=(0.45, 0.55, 0.62))
 coil(s, -3.0, 0.0, 16.2, 0.34, 5)
+
+
+# --- Señalización, faroles y vida del puerto (pasada de detalle) -------------------------------------------------------------
+# Letrero de entrada: cartel propio de tablas con el nombre del faro, farol de bienvenida y mástil con la bandera deshilachada.
+s.chunk("c28")
+s.push(4.2, 0, -14.2, -0.14)
+for sx in (-1.35, 1.35):
+    s.beam((sx, -0.3, 0.08), (sx, 2.75, 0.08), 0.16, 0.16, "timber_dark")
+    s.solid((sx, 1.2, 0.08), (0.18, 3.0, 0.18))
+s.box((0, 0.25, 0.08), (3.4, 0.24, 0.30), "concrete_mossy", (0.82, 0.82, 0.78), BOTH, step=0.7)
+s.beam((-1.55, 2.8, 0.08), (1.55, 2.8, 0.08), 0.26, 0.18, "timber_dark")
+for i in range(4):
+    yy = 1.62 + 0.28 * i
+    s.box((0, yy, 0.0), (2.86, 0.26, 0.05), "planks_weathered", s.tint(0.12, 0.86), BOTH, step=1.2)
+s.box((0, 2.04, -0.03), (2.94, 0.08, 0.015), "timber_dark", lods=NEAR)
+s.box((0, 2.05, -0.062), (2.76, 1.08, 0.024), PAINT, (0.17, 0.32, 0.36), BOTH, step=0.9)
+s.box((0, 2.63, -0.07), (2.82, 0.08, 0.02), PAINT, (0.62, 0.20, 0.14), BOTH, step=1.2)
+s.box((0, 1.47, -0.07), (2.82, 0.07, 0.02), PAINT, (0.62, 0.20, 0.14), BOTH, step=1.2)
+letters(s, "FARO", (0, 2.28, -0.082), 0.44, wide=0.40, thick=0.16, mat="whitewash", tint=(0.94, 0.90, 0.78), deep=0.012, lods=BOTH)
+letters(s, "CABO NORTE", (0, 1.82, -0.082), 0.17, wide=0.15, thick=0.19, mat="whitewash", tint=(0.94, 0.90, 0.78), deep=0.010, lods=BOTH)
+s.lantern(0.0, 2.93, -0.20, arm=(0.0, 0.28), reach=12.0)
+s.tube((0, 2.9, 0.08), (0, 3.35, 0.08), 0.045, sides=8, mat="metal_rust")
+s.pop()
+# Mástil: bandera de dos colores propia del faro, deshilachada en la punta.
+for k in range(6):
+    x0, x1 = 11.4 - 0.24 * k, 11.4 - 0.24 * (k + 1)
+    for band, lo, hi, mat, col in ((0, 7.12, 7.08, PAINT, (0.74, 0.22, 0.16)), (1, 6.80, 6.76, "plaster_damp", (0.90, 0.88, 0.80))):
+        drop0 = 0.12 if band == 1 and k == 5 else 0.0
+        drop1 = 0.08 if band == 1 and k == 5 else 0.0
+        pts = [Vector((x0, lo, 8.6)), Vector((x1, hi, 8.6)), Vector((x1, hi - 0.32 - drop0 * 0.5, 8.6)), Vector((x0, lo - 0.32 + drop1 * 0.5, 8.6))]
+        for side in (-1, 1):
+            p = [q + Vector((0, 0, side * 0.004)) for q in pts]
+            s.poly(p, (0, 0, side), [(q[0] * UV, q[1] * UV) for q in p], mat, col, BOTH)
+    pts = [Vector((x0, 6.46, 8.6)), Vector((x1, 6.42, 8.6)), Vector((x1, 6.12, 8.6 - (0.10 if k == 5 else 0))), Vector((x0, 6.16 + (0.08 if k == 5 else 0), 8.6))]
+    for side in (-1, 1):
+        p = [q + Vector((0, 0, side * 0.004)) for q in pts]
+        s.poly(p, (0, 0, side), [(q[0] * UV, q[1] * UV) for q in p], PAINT, (0.74, 0.22, 0.16), BOTH)
+# Veleta y anemómetro sobre la cumbrera de la casa del farero: se recorta contra el cielo.
+s.push(-11.9, RIDGE, MID)
+s.tube((0, 0, 0), (0, 2.55, 0), 0.035, 0.022, sides=8, mat="metal_rust")
+s.beam((-0.52, 2.0, 0.0), (0.52, 2.0, 0.0), 0.028, 0.028, "metal_rust")
+for dx in (-0.46, 0.0, 0.46):
+    s.tube((dx, 2.0, 0), (dx, 2.12, 0), 0.018, sides=6, mat="metal_rust", lods=NEAR)
+    lathe(s, [(0.065, 0.0), (0.065, 0.11), (0.04, 0.18), (0.0, 0.2)], "metal_painted", 10, (0.62, 0.60, 0.54), center=(dx, 2.12, 0), lods=NEAR)
+s.beam((-0.36, 2.36, 0), (0.42, 2.36, 0.04), 0.018, 0.03, "metal_rust")
+s.poly([(-0.36, 2.26, 0.0), (-0.14, 2.32, 0.01), (-0.14, 2.40, 0.01), (-0.36, 2.48, 0.03)], (0, 0, -1), [(0, 0), (0.1, 0), (0.1, 0.1), (0, 0.1)], "metal_rust", (0.64, 0.52, 0.42), BOTH)
+s.poly([(-0.36, 2.26, 0.0), (-0.14, 2.32, 0.01), (-0.14, 2.40, 0.01), (-0.36, 2.48, 0.03)], (0, 0, 1), [(0, 0), (0.1, 0), (0.1, 0.1), (0, 0.1)], "metal_rust", (0.64, 0.52, 0.42), BOTH)
+s.pop()
+# Faroles de la senda: tres postes de hierro con su farol colgado.
+s.chunk("c29")
+for px, pz, ph in ((-4.6, -14.6, 3.5), (8.9, -13.4, 3.7), (-12.5, 10.8, 3.4), (12.4, 9.2, 3.3)):
+    s.push(px, 0, pz, R.uniform(0, 6.28))
+    s.box((0, 0.13, 0), (0.34, 0.26, 0.34), "concrete_mossy", (0.74, 0.74, 0.70), BOTH, step=0.5)
+    s.tube((0, 0.2, 0), (0, ph, 0), 0.055, 0.038, sides=10, mat="metal_rust", rows=2)
+    s.beam((0, ph - 0.12, 0), (0.52, ph - 0.04, 0), 0.045, 0.045, "metal_rust")
+    s.beam((0, ph - 0.72, 0), (0.38, ph - 0.10, 0), 0.025, 0.025, "metal_rust", lods=NEAR)
+    s.lantern(0.52, ph - 0.46, 0.0, reach=12.0)
+    s.solid((0, 0.2, 0), (0.36, 0.42, 0.36))
+    s.pop()
+# Pila de leña y hachuela junto a la casa; pallets, cajones y bidones junto a la grúa.
+s.chunk("c30")
+for row in range(4):
+    for k in range(5 - row):
+        s.box((-11.6 + 0.25 * row + 0.035 * k, 0.12 + row * 0.17, 8.9), (0.24, 0.15, 1.25), "planks_weathered", s.tint(0.16, 0.72), BOTH if row == 3 else NEAR, step=2)
+s.beam((-11.6, 0.02, 8.28), (-11.6, 0.08, 9.52), 0.16, 0.12, "timber_dark", lods=NEAR)
+s.solid((-11.55, 0.34, 8.9), (1.15, 0.68, 1.3))
+s.tube((-10.55, 0.02, 8.55), (-10.55, 0.48, 8.55), 0.26, sides=14, mat="timber_dark")
+s.beam((-10.75, 0.46, 8.55), (-10.48, 0.78, 8.62), 0.025, 0.11, "metal_rust", lods=NEAR)
+pallet(s, 3.6, 16.6, 3, 0.3)
+crate(s, 3.7, 0.0, 17.7, (0.8, 0.62, 0.66), 0.15, (0.70, 0.64, 0.52))
+crate(s, 3.76, 0.62, 17.68, (0.52, 0.44, 0.48), 0.2)
+s.drum(4.75, 16.5, mat="metal_painted", tint=(0.44, 0.52, 0.58))
+s.drum(4.8, 17.15, mat="metal_rust", tint=(0.68, 0.38, 0.28))
+for k in range(2):
+    s.push(2.95 + 0.36 * k, 0.0, 17.75 + 0.65 * k, 0.4 * k)
+    s.box((0, 0.17, 0), (0.30, 0.34, 0.16), PAINT, (0.78, 0.30, 0.18) if k else (0.62, 0.60, 0.42), NEAR, step=2)
+    s.pop()
+# Red de pesca tendida en un tendedero y dos postes de amarre al final de la rampa.
+s.push(-9.7, 0, 12.7, 0.45)
+for sx in (-1.1, 1.1):
+    s.beam((sx, -0.15, 0), (sx, 1.65, 0.05), 0.08, 0.08, "timber_dark")
+    s.solid((sx, 0.75, 0), (0.12, 1.65, 0.12))
+s.beam((-1.15, 1.62, 0.05), (1.15, 1.62, 0.05), 0.06, 0.07, "timber_dark")
+web = lambda u, v: (2.0 * u, 1.56 - 1.1 * v + 0.12 * math.sin(u * math.pi) * v, 0.05 + 0.05 * math.sin(v * 2.0) + 0.1 * v)
+skin(s, web, [i / 7 for i in range(8)], [i / 4 for i in range(5)], "canvas_worn", (0.30, 0.44, 0.42), (0, 0, 1), NEAR, lambda u, v, p: (u * 2, v * 2), gap=0.012, back=(0.22, 0.32, 0.30))
+for k in range(3):
+    s.tube((-0.8 + 0.65 * k, 1.5, 0.07), (-0.76 + 0.65 * k, 0.9 - 0.1 * (k % 2), 0.13), 0.018, sides=5, mat="planks_weathered", tint=(0.82, 0.72, 0.48), lods=NEAR)
+s.pop()
+s.push(-1.55, 0, 20.35)
+for sx in (-1.15, 1.15):
+    s.tube((sx, -0.4, 0), (sx, 1.15, 0), 0.13, 0.09, sides=10, mat="timber_dark", rows=2)
+    s.tube((sx, 1.15, 0), (sx, 1.28, 0), 0.18, 0.12, sides=12, mat="metal_rust")
+    s.solid((sx, 0.55, 0), (0.26, 1.1, 0.26))
+s.tube((-1.15, 0.85, 0), (1.15, 0.72, 0), 0.03, sides=6, mat="planks_weathered", tint=(0.78, 0.68, 0.5), lods=NEAR)
+s.tube((-1.15, 0.9, 0), (1.15, 0.78, 0), 0.03, sides=6, mat="planks_weathered", tint=(0.74, 0.64, 0.48), lods=NEAR)
+s.pop()
+tyres(s, -1.4, -13.0, 3)
 
 s.spot((X0 + 1.0, HF + 0.02, Z0 + 0.85), 0.0)
 s.push(TX, 0, TZ)

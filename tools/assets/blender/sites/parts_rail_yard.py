@@ -15,6 +15,7 @@ from common_site import BOTH, FAR, NEAR, UV, Site
 from parts_climb import (CANVAS, CREAM, DARK, IRON, MAROON, NAVY, OLIVE, PAINT, WOOD, bag, cot, crate, deck, flat_sheets, lamp_post, railing, sandbags,
                          slope_roof, solids, stairs, suitcase, tent, truck, truss, wheel)
 from parts_rail_station import subtract
+from parts_road import letters, pallet, tyres
 
 RAIL = 0.36
 TRAIN = -6.0                 # vía del tren detenido
@@ -685,6 +686,91 @@ def poles(s):
     s.solid((x, 2.2, z), (0.18, 2.9, 0.18))
 
 
+
+def station_life(s):
+    """Carteles de la estación, faroles del andén, bancos, equipaje y depósito del patio."""
+    rng = s.rng
+    FLOOR = 0.75
+    # Cartel principal en la pared del edificio, frente al andén, y otro de cargas en el galpón.
+    s.chunk("c24")
+    s.push(1.94, 2.86, 0.35, math.pi / 2)
+    s.box((0, 0, 0), (2.75, 0.44, 0.05), PAINT, (0.16, 0.32, 0.42), BOTH, step=0.9)
+    s.box((0, 0.235, 0), (2.84, 0.07, 0.06), PAINT, MAROON, BOTH, step=1.4)
+    s.box((0, -0.235, 0), (2.84, 0.07, 0.06), PAINT, MAROON, BOTH, step=1.4)
+    letters(s, "ESTACION", (0, 0, -0.042), 0.29, wide=0.19, thick=0.17, mat="whitewash", tint=(0.94, 0.90, 0.78), deep=0.012, lods=BOTH)
+    for e in (-1, 1):
+        s.beam((e * 1.25, 0.28, 0.03), (e * 1.25, 0.95, 0.03), 0.028, 0.028, IRON, (0.46, 0.42, 0.38), lods=NEAR)
+        s.tube((e * 1.25, 0.15, 0.02), (e * 1.25, 0.15, 0.07), 0.03, sides=7, mat=IRON, tint=(0.5, 0.46, 0.42), lods=NEAR)
+        s.tube((e * 1.25, -0.15, 0.02), (e * 1.25, -0.15, 0.07), 0.03, sides=7, mat=IRON, tint=(0.5, 0.46, 0.42), lods=NEAR)
+    s.pop()
+    s.push(19.43, 4.45, 6.7, math.pi / 2)
+    s.box((0, 0, 0), (2.5, 0.46, 0.05), PAINT, (0.62, 0.20, 0.14), BOTH, step=0.9)
+    s.box((0, 0.26, 0), (2.6, 0.07, 0.06), PAINT, CREAM, BOTH, step=1.4)
+    s.box((0, -0.26, 0), (2.6, 0.07, 0.06), PAINT, CREAM, BOTH, step=1.4)
+    letters(s, "CARGAS", (0, 0, -0.04), 0.32, wide=0.215, thick=0.17, mat="whitewash", tint=(0.94, 0.90, 0.78), deep=0.012, lods=BOTH)
+    s.pop()
+    # Faroles del andén: cuatro postes de hierro con brazo hacia la vía.
+    s.chunk("c25")
+    for z in (-7.9, -3.7, 3.8, 7.9):
+        x = 1.86
+        s.box((x, FLOOR + 0.13, z), (0.30, 0.26, 0.30), "concrete_mossy", s.tint(0.06, 0.86), BOTH, step=0.5)
+        s.tube((x, FLOOR + 0.15, z), (x, FLOOR + 3.62, z), 0.070, 0.048, sides=10, mat=IRON, tint=(0.42, 0.40, 0.36), rows=2)
+        s.beam((x, FLOOR + 3.05, z), (x - 0.30, FLOOR + 3.54, z), 0.024, 0.024, IRON, (0.42, 0.40, 0.36), lods=NEAR)
+        s.lantern(x - 0.43, FLOOR + 3.18, z, arm=(0.43, 0.0), reach=13.0, color=0xFFB561)
+        s.solid((x, FLOOR + 0.4, z), (0.30, 0.8, 0.30))
+    # Banco de listones contra la pared, a la vista del andén.
+    s.chunk("c26")
+    x, zc = 4.86, -6.1
+    for dz in (-0.72, 0.72):
+        s.beam((x - 0.16, FLOOR, zc + dz), (x - 0.16, FLOOR + 0.42, zc + dz), 0.09, 0.055, IRON, (0.36, 0.34, 0.32), lods=NEAR)
+        s.beam((x + 0.18, FLOOR, zc + dz), (x + 0.18, FLOOR + 0.90, zc + dz), 0.09, 0.055, IRON, (0.36, 0.34, 0.32), lods=NEAR)
+        s.beam((x - 0.16, FLOOR + 0.40, zc + dz), (x + 0.18, FLOOR + 0.40, zc + dz), 0.06, 0.05, IRON, (0.36, 0.34, 0.32), lods=NEAR)
+    for dx in (-0.11, 0.11):
+        s.box((x + dx, FLOOR + 0.45, zc), (0.20, 0.055, 1.82), "planks_weathered", s.tint(0.12, 0.86), NEAR)
+    for yy in (FLOOR + 0.68, FLOOR + 0.86):
+        s.box((x + 0.21, yy, zc), (0.055, 0.14, 1.82), "planks_weathered", s.tint(0.12, 0.82), NEAR)
+    s.solid((x, FLOOR + 0.26, zc), (0.54, 0.54, 1.82))
+    # Equipaje olvidado en las puntas del andén y un par de bultos junto a la columna.
+    s.chunk("c27")
+    crate(s, 4.1, 8.15, FLOOR, 0.44, 0.58, 0.50, 0.08, True, 0.9)
+    crate(s, 4.1, 8.13, FLOOR + 0.58, 0.40, 0.42, 0.44, -0.14, True, 0.84)
+    suitcase(s, 4.18, FLOOR + 0.02, 8.72, 0.8, False, 0.95)
+    # En el patio: estiba de durmientes, tambores, pallets y un carro de equipajes.
+    s.chunk("c28")
+    for i in range(3):
+        for k in range(3):
+            s.box((16.2 + 0.28 * i, 0.10 + 0.17 * k, -5.5 + 0.02 * i), (0.26, 0.16, 2.2), "wood_sleeper", s.tint(0.14, 0.72), BOTH if k == 2 else NEAR, step=2.6)
+    s.solid((16.48, 0.28, -5.5), (0.95, 0.56, 2.2))
+    pallet(s, 18.1, -5.2, 3, 0.25)
+    crate(s, 18.1, -5.2, 0.42, 0.9, 0.68, 0.72, 0.15, True, 0.92)
+    crate(s, 18.1, -5.18, 1.10, 0.66, 0.48, 0.58, -0.12, True, 0.84)
+    crate(s, 17.8, -6.8, 0.0, 0.72, 0.56, 0.60, 0.35, True, 0.95)
+    for x, z, lie in ((13.25, -6.85, None), (14.1, -6.75, None), (13.45, -5.9, 0.5), (15.5, -6.2, None)):
+        s.drum(x, z, mat="metal_painted" if x > 14 else "metal_rust", tint=(0.52, 0.42, 0.30) if x > 14 else (0.66, 0.34, 0.26), lying=lie)
+    tyres(s, 17.5, -10.3, 4)
+    tyres(s, 17.95, -9.6, 2)
+    # Carrito de equipajes con valijas, junto al andén derecho.
+    s.push(4.74, FLOOR, 9.9, 0.25)
+    s.box((0, 0.56, 0), (0.72, 0.06, 1.25), "planks_weathered", s.tint(0.12, 0.74), BOTH, step=0.8)
+    for dz in (-0.62, 0.62):
+        s.beam((0, 0.26, dz), (0, 1.05, dz), 0.045, 0.045, IRON, (0.34, 0.32, 0.30), lods=NEAR)
+    s.beam((0, 1.08, -0.66), (0, 1.08, 0.66), 0.045, 0.045, IRON, (0.34, 0.32, 0.30))
+    for dz in (-0.4, 0.4):
+        s.tube((-0.34, 0.20, dz), (-0.26, 0.20, dz), 0.18, sides=12, mat="timber_dark")
+        s.tube((0.34, 0.20, dz), (0.26, 0.20, dz), 0.18, sides=12, mat="timber_dark")
+    crate(s, -0.04, -0.32, 0.60, 0.56, 0.42, 0.62, 0.08, True, 0.88)
+    crate(s, 0.0, 0.34, 0.60, 0.58, 0.36, 0.44, -0.1, True, 0.92)
+    s.solid((0, 0.55, 0), (0.82, 0.9, 1.42))
+    s.pop()
+    # Chimenea de ventilación del galpón de cargas: se recorta sobre el techo.
+    s.chunk("c29")
+    s.push(25.2, 7.85, 6.4)
+    s.box((0, 0.42, 0), (0.66, 0.84, 0.66), "brick_red", (0.74, 0.70, 0.66), BOTH, step=0.4)
+    s.tube((0, 0.84, 0), (0, 1.9, 0), 0.17, 0.13, sides=12, mat="metal_rust", tint=(0.6, 0.52, 0.46))
+    s.tube((0, 1.9, 0), (0, 2.06, 0), 0.33, 0.26, sides=12, mat="metal_rust")
+    s.pop()
+
+
 def build():
     s = Site("rail_station", seed=61)
     flat_sheets(s)
@@ -735,4 +821,5 @@ def build():
     goods_shed(s)
     camp(s)
     poles(s)
+    station_life(s)
     return s

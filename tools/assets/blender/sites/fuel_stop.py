@@ -663,5 +663,100 @@ for k in range(9):
         for y in (0.4, 0.8, 1.15):
             s.tube((prev_x, y, prev_z), (x, y - R.uniform(0, 0.05), z), 0.005, sides=4, mat=RUST, caps=False, lods=NEAR)
     prev_x, prev_z = x, z
+
+# --- Pasada de detalle: pilar de ruta, chimenea, marquesina y vida del parador ----------------------------------------------
+# Pilar de identidad a la izquierda, en espejo del cartel de NAFTA de la derecha.
+s.chunk("c19")
+s.push(-12.8, 0, -18.6, 0.10)
+for x in (-1.32, 1.32):
+    s.tube((x, -0.4, 0), (x, 8.35, 0), 0.16, 0.12, sides=12, mat=RUST, tint=(0.92, 0.84, 0.76), rows=5)
+    s.solid((x, 4.1, 0), (0.34, 8.5, 0.34))
+for k in range(5):
+    y0 = 1.0 + 1.38 * k
+    s.beam((-1.24, y0, 0.0), (1.24, y0 + (1.15 if k % 2 == 0 else -1.15), 0.0), 0.05, 0.07, RUST, lods=BOTH)
+s.box((0, 0.10, 0), (3.6, 0.5, 1.4), "concrete_mossy", (0.88, 0.88, 0.84), BOTH, step=0.9)
+s.solid((0, 0.12, 0), (3.6, 0.52, 1.4))
+# Tablero principal: ESTACION, y abajo CAFE / TALLER.
+s.box((0, 7.55, 0), (4.9, 1.62, 0.30), PAINT, (0.16, 0.34, 0.52), BOTH, step=0.9)
+s.solid((0, 7.55, 0), (4.96, 1.68, 0.34))
+for z in (-0.156, 0.156):
+    s.box((0, 8.24, z), (4.86, 0.16, 0.012), PAINT, CREAM, BOTH, step=1.5)
+    s.box((0, 6.86, z), (4.86, 0.14, 0.012), PAINT, RED, BOTH, step=1.5)
+    letters(s, "ESTACION", (0, 7.55, z * 1.03), 0.62, wide=0.40, thick=0.17, mat="whitewash", tint=(0.94, 0.90, 0.78), deep=0.016, lods=BOTH, facing=-1 if z < 0 else 1)
+s.box((0, 5.86, 0), (2.3, 1.02, 0.18), PAINT, (0.64, 0.22, 0.14), BOTH, step=0.8)
+s.solid((0, 5.86, 0), (2.26, 1.05, 0.22))
+for bx in (-1.23, 1.23):
+    s.box((bx, 5.86, 0), (0.16, 0.10, 0.22), RUST, lods=NEAR)
+for z in (-0.096, 0.096):
+    letters(s, "CAFE TALLER", (0, 5.86, z * 1.04), 0.24, wide=0.145, thick=0.16, mat="whitewash", tint=(0.94, 0.90, 0.78), deep=0.008, lods=BOTH, facing=-1 if z < 0 else 1)
+for x in (-2.5, 2.5):
+    s.box((x, 7.55, 0), (0.09, 1.7, 0.36), RUST, lods=BOTH, step=2)
+s.tube((0, 8.4, 0.0), (0, 9.15, 0.0), 0.07, sides=8, mat=RUST)
+s.tube((0, 9.15, 0), (0, 9.26, 0), 0.28, 0.10, sides=14, mat=RUST)
+s.tube((0, 9.21, 0), (0, 9.27, 0), 0.18, 0.06, sides=14, mat="lamp_glow", tint=(1, 0.94, 0.78))
+s.lamp((0, 9.2, 0.0), 20.0, 0xFFD9A0)
+s.pop()
+# Chimenea de ladrillo y caños de ventilación sobre el techo de la tienda.
+s.chunk("c20")
+s.push(-6.9, ROOF, 13.7)
+s.box((0, 1.05, 0), (0.84, 2.1, 0.84), "brick_red", (0.76, 0.72, 0.68), BOTH, step=0.45)
+s.box((0, 2.17, 0), (1.02, 0.16, 1.02), "concrete_mossy", (0.80, 0.80, 0.76), BOTH, step=0.8)
+s.tube((0, 2.2, 0), (0, 2.75, 0), 0.22, 0.16, sides=14, mat="metal_rust", tint=(0.62, 0.55, 0.5))
+s.tube((0, 2.75, 0), (0, 2.86, 0), 0.36, 0.28, sides=14, mat="metal_rust")
+s.solid((0, 1.05, 0), (0.88, 2.1, 0.88))
+s.pop()
+for px, pz, ph in ((-7.9, 8.6, 0.9), (3.9, 12.7, 1.15), (-1.4, 14.1, 0.75)):
+    s.push(px, ROOF, pz)
+    s.tube((0, 0, 0), (0, ph + 0.45, 0), 0.10, 0.08, sides=10, mat="metal_rust")
+    s.tube((0, ph + 0.42, 0), (0, ph + 0.62, 0), 0.10, 0.20, sides=12, mat="metal_rust")
+    s.tube((0, ph + 0.62, 0), (0, ph + 0.68, 0), 0.18, 0.03, sides=12, mat="metal_rust")
+    s.solid((0, 0.5, 0), (0.22, 1.0, 0.22))
+    s.pop()
+# Antena y cableado entre el techo y la marquesina; cartel CAFE sobre la fachada de la tienda.
+s.tube((-3.9, ROOF, 9.0), (-3.9, ROOF + 4.6, 9.0), 0.032, 0.018, sides=8, mat="metal_rust")
+for k in range(5):
+    s.beam((-4.5 + 0.05 * k, ROOF + 3.6 + 0.18 * k, 9.0), (-3.3 - 0.05 * k, ROOF + 3.6 + 0.18 * k, 9.0), 0.015, 0.015, RUST, lods=NEAR)
+s.chunk("c21")
+s.push(X0 + 2.55, 3.13, Z0 - 0.17, 0.0)
+s.box((0, 0, 0), (2.05, 0.52, 0.05), PAINT, (0.64, 0.22, 0.14), BOTH, step=0.9)
+letters(s, "CAFE", (0, 0, -0.032), 0.34, wide=0.25, thick=0.17, mat="whitewash", tint=(0.94, 0.90, 0.78), deep=0.010, lods=BOTH)
+s.pop()
+# Cuatro brazos con lampara bajo la marquesina.
+for lx, lz in ((-4.9, -4.7), (4.9, -4.7), (-4.9, -0.7), (4.9, -0.7)):
+    s.tube((lx, LOW + 0.02, lz), (lx, LOW - 0.32, lz), 0.045, 0.025, sides=8, mat=RUST, lods=NEAR)
+    s.tube((lx, LOW - 0.40, lz), (lx, LOW - 0.32, lz), 0.20, 0.07, sides=14, mat=RUST, lods=NEAR)
+    s.tube((lx, LOW - 0.40, lz), (lx, LOW - 0.36, lz), 0.16, 0.05, sides=14, mat="lamp_glow", tint=(1, 0.94, 0.82), lods=NEAR)
+s.lamp((-4.9, LOW - 0.45, -4.7), 11.0, 0xFFCF8C)
+s.lamp((4.9, LOW - 0.45, -0.7), 11.0, 0xFFCF8C)
+# Vending vieja junto a la tienda y depósito del parador.
+s.push(X0 + 1.25, 0.15, Z0 - 0.53, 0.0)
+s.box((0, 0.90, 0), (0.92, 1.80, 0.72), PAINT, (0.30, 0.48, 0.56), BOTH, step=0.7)
+s.box((0, 1.35, -0.37), (0.74, 0.86, 0.02), "glass_dirty", (1, 1, 1), NEAR)
+for k in range(4):
+    s.box((-0.26 + 0.17 * k, 1.14, -0.40), (0.11, 0.26, 0.045), PAINT, R.choice([(0.72, 0.26, 0.18), (0.86, 0.76, 0.44), (0.30, 0.46, 0.40)]), NEAR)
+s.box((0, 0.44, -0.37), (0.76, 0.34, 0.03), RUST, (0.42, 0.40, 0.38), NEAR)
+s.box((0, 0.75, -0.37), (0.32, 0.16, 0.02), RUST, (0.14, 0.14, 0.14), NEAR)
+s.solid((0, 0.9, 0), (0.94, 1.8, 0.74))
+s.pop()
+# Pallets, cajones, tambores y cubiertas en el fondo izquierdo.
+pallet(s, -9.4, 17.1, 3, 0.25)
+crate(s, -9.4, 0.42, 17.12, (0.9, 0.62, 0.72), 0.15, (0.68, 0.60, 0.48))
+crate(s, -9.4, 1.04, 17.12, (0.66, 0.46, 0.58), 0.15, (0.56, 0.52, 0.44))
+crate(s, -10.2, 0.0, 17.8, (0.72, 0.55, 0.62), 0.4, (0.74, 0.66, 0.52))
+s.drum(-8.3, 17.9, mat=PAINT, tint=(0.70, 0.36, 0.26))
+s.drum(-7.25, 17.35, lying=0.4, mat=RUST)
+tyres(s, -8.2, 16.0, 4)
+tyres(s, -7.45, 16.0, 2)
+# Postes de banquina y una pila de neumáticos viejos frente al playón.
+for px, pz in ((-15.6, -19.8), (-9.0, -22.2), (9.4, -21.8), (16.6, -19.6), (20.5, -13.4)):
+    s.push(px, 0, pz, R.uniform(-0.1, 0.1))
+    s.beam((0, -0.3, 0), (0, 1.15, 0), 0.12, 0.12, "timber_dark")
+    s.box((0, 0.92, -0.055), (0.16, 0.22, 0.02), PAINT, (0.94, 0.86, 0.42), NEAR)
+    s.box((0, 0.92, -0.07), (0.07, 0.11, 0.02), PAINT, (0.70, 0.18, 0.14), NEAR)
+    s.solid((0, 0.55, 0), (0.16, 1.1, 0.16))
+    s.pop()
+tyres(s, 18.4, -16.4, 4)
+tyres(s, 19.0, -17.1, 2)
+
 stretch(s)
 s.save(OUT, DATA, "estación de servicio")
