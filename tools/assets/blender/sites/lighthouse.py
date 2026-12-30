@@ -1214,7 +1214,7 @@ crate(s, 3.76, 0.62, 17.68, (0.52, 0.44, 0.48), 0.2)
 s.drum(4.75, 16.5, mat="metal_painted", tint=(0.44, 0.52, 0.58))
 s.drum(4.8, 17.15, mat="metal_rust", tint=(0.68, 0.38, 0.28))
 for k in range(2):
-    s.push(3.35 + 0.38 * k, 0.0, 17.9, 0.4 * k)
+    s.push(2.95 + 0.36 * k, 0.0, 17.75 + 0.65 * k, 0.4 * k)
     s.box((0, 0.17, 0), (0.30, 0.34, 0.16), PAINT, (0.78, 0.30, 0.18) if k else (0.62, 0.60, 0.42), NEAR, step=2)
     s.pop()
 # Red de pesca tendida en un tendedero y dos postes de amarre al final de la rampa.
