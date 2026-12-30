@@ -13,6 +13,60 @@ priv const BUSH_COS: f64 = 0.766_044_443_118_978
 priv const BUSH_TOUCH: f64 = 0.7
 /// Proyectiles vivos por jugador: pasado esto se borran los más viejos.
 priv const MAX_PROJECTILES: u64 = 48
+/// Cuantización y ritmo de difusión de `BowDraw` a vecinos.
+priv const BOW_DRAW_STEP: u8 = 8
+priv const BOW_DRAW_INTERVAL_MS: f64 = 50.0
+/// Tolerancia de red sobre la tensión que informa el cliente respecto del reloj del servidor.
+priv const BOW_DRAW_TOLERANCE: f64 = 0.10
+
+/// Daño entero de un impacto: para el arco escala por `power` (0..1); para el resto usa `compute_damage`.
+pub fn item_damage(item: u8, zone: u8, distance: f64, power: f64) -> u32 {
+    if item == amon.protocol.ItemId.BOW { amon.game.compute_bow_damage(zone, distance, power) }
+    else { amon.game.compute_damage(item, zone, distance) }
+}
+
+/// ¿El jugador cumple todas las condiciones para estar tensando el arco en este momento?
+pub fn can_bow_draw(p: Player) -> bool {
+    !p.dead
+        && !p.state.climbing
+        && p.fire.item == amon.protocol.ItemId.BOW
+        && p.fire.reload_at.is_none()
+        && amon.game.slot_at(p.inventory, p.fire.slot).extra >= 1
+        && (p.buttons & amon.protocol.Button.AIM) != 0
+}
+
+/// Limpia el estado de tensado del arco y avisa `BowDraw 0` a vecinos si venía tensando.
+pub fn cancel_bow_draw(mut g: Core, player: u32) {
+    let .Some(i) = g.players.at(player) else { return }
+    let had = g.players.rows[i].bow_aim_started.is_some() || g.players.rows[i].bow_last_draw_sent != 0
+    g.players.rows[i].bow_aim_started = .None
+    g.players.rows[i].bow_last_draw_sent = 0
+    if !had { return }
+    g.players.rows[i].bow_draw_sent_at = g.time
+    let s = g.players.rows[i].state
+    g.broadcast_near_others(player, s.x, s.z, .BowDraw { id: player, draw: 0 })
+}
+
+/// Sincroniza el tensado del arco en cada entrada o tick y difunde `BowDraw` cuantizado a vecinos.
+pub fn sync_bow_draw(mut g: Core, player: u32, at: f64) {
+    let .Some(i) = g.players.at(player) else { return }
+    if !can_bow_draw(g.players.rows[i]) {
+        cancel_bow_draw(mut g, player)
+        return
+    }
+    let started = g.players.rows[i].bow_aim_started ?? at
+    if g.players.rows[i].bow_aim_started.is_none() { g.players.rows[i].bow_aim_started = .Some(started) }
+    let draw = amon.game.bow_draw_from(at - started)
+    let q = std.f64.min(255.0, std.f64.max(0.0, (draw * 255.0 + 0.5).floor())).to_u8()
+    let last = g.players.rows[i].bow_last_draw_sent
+    let diff = if q >= last { q - last } else { last - q }
+    if (diff >= BOW_DRAW_STEP || (q == 255 && last != 255)) && at - g.players.rows[i].bow_draw_sent_at >= BOW_DRAW_INTERVAL_MS {
+        g.players.rows[i].bow_last_draw_sent = q
+        g.players.rows[i].bow_draw_sent_at = at
+        let s = g.players.rows[i].state
+        g.broadcast_near_others(player, s.x, s.z, .BowDraw { id: player, draw: q })
+    }
+}
 
 /// Quién y con qué hizo un daño directo (cerradura, explosión). `killer` 0 = nadie.
 @derive(Eq)
@@ -106,7 +160,7 @@ priv fn land_swing(mut g: Core, player: u32, yaw: f64, pitch: f64, time: u32, at
             return gather(mut g, player, bush, false)
         }
     }
-    strike(mut g, player, item, hit, hit.distance, def.range, s.x, s.z)
+    strike(mut g, player, item, hit, hit.distance, def.range, s.x, s.z, 1.0)
 }
 
 /// El arbusto más cercano hacia donde mira, sin una pared en el medio.
@@ -140,7 +194,7 @@ pub fn is_clear(mut g: Core, player: u32, x: f64, y: f64, z: f64) -> bool {
 }
 
 /// Resuelve a quién o a qué le pegó `item`. `range` = hasta dónde llega el brazo; en un tiro no cuenta. `from_*` = de dónde salió.
-priv fn strike(mut g: Core, attacker: u32, item: u8, hit: amon.sim.RayHit, distance: f64, range: f64, from_x: f64, from_z: f64) -> u8 {
+priv fn strike(mut g: Core, attacker: u32, item: u8, hit: amon.sim.RayHit, distance: f64, range: f64, from_x: f64, from_z: f64, power: f64) -> u8 {
     let ok = amon.protocol.ActionCode.OK
     if hit.kind != amon.sim.HitKind.PLAYER && amon.game.ranged_of(item).is_some() { g.noise(amon.guards.NoiseKind.IMPACT, hit.x, hit.y, hit.z, attacker) }
     match hit.kind {
@@ -177,15 +231,15 @@ priv fn strike(mut g: Core, attacker: u32, item: u8, hit: amon.sim.RayHit, dista
                 let blame = blame_of(g, attacker, item, distance)
                 // Sin rastro del que tiró no hay para dónde mirar: busca por donde le pegaron.
                 if blame.name == "" { blame = Blame { from_x: hit.x, from_y: hit.y - 1.0, from_z: hit.z, ..blame } }
-                hurt_guard(mut g, hit.id, amon.game.compute_damage(item, hit.zone, distance), hit.zone, blame)
+                hurt_guard(mut g, hit.id, item_damage(item, hit.zone, distance, power), hit.zone, blame)
                 return ok
             }
             if g.post.vendors.at(hit.id).is_some() { insult(mut g, attacker) } else if (g.rules.pvp || is_sentry(g, attacker) || is_guard(attacker)) && may_hurt(mut g, attacker, hit.id, from_x, from_z) {
                 note_foe(mut g, attacker, hit.id)
-                hurt(mut g, hit.id, attacker, item, hit.zone, distance)
+                hurt_scaled(mut g, hit.id, attacker, item, hit.zone, distance, power)
             }
         }
-        amon.sim.HitKind.ANIMAL => { return strike_animal(mut g, attacker, item, hit, distance, from_x, from_z) }
+        amon.sim.HitKind.ANIMAL => { return strike_animal_scaled(mut g, attacker, item, hit, distance, from_x, from_z, power) }
         _ => {}
     }
     ok
@@ -198,8 +252,13 @@ priv fn impact(mut g: Core, kind: u8, x: f64, y: f64, z: f64) {
 
 /// El tirador puede haberse ido mientras volaba el tiro: su nombre está entre los que faltan guardar.
 priv fn hurt(mut g: Core, victim: u32, attacker: u32, item: u8, zone: u8, distance: f64) {
+    hurt_scaled(mut g, victim, attacker, item, zone, distance, 1.0)
+}
+
+/// Como `hurt`, escalando el daño de flechas del arco según `power` (0..1).
+priv fn hurt_scaled(mut g: Core, victim: u32, attacker: u32, item: u8, zone: u8, distance: f64, power: f64) {
     let .Some(v) = g.players.at(victim) else { return }
-    let damage = if is_guard(attacker) { guard_damage(g, attacker, item, zone, distance) } else { amon.game.compute_damage(item, zone, distance).to_f64() }
+    let damage = if is_guard(attacker) { guard_damage(g, attacker, item, zone, distance) } else { item_damage(item, zone, distance, power).to_f64() }
     let blame = blame_of(g, attacker, item, distance)
     if blame.name == "" {
         blame.from_x = g.players.rows[v].state.x
@@ -293,6 +352,7 @@ pub fn finish_off(mut g: Core, victim: u32, blame: Blame) {
 
 /// Deja la bolsa con todo, exactamente como estaba (balas cargadas incluidas), más lo que vuelve de la cola.
 priv fn die(mut g: Core, player: u32, name: str) {
+    cancel_bow_draw(mut g, player)
     let .Some(i) = g.players.at(player) else { return }
     g.players.rows[i].dead = true
     g.players.rows[i].hp = 0
@@ -334,8 +394,8 @@ priv fn die(mut g: Core, player: u32, name: str) {
 pub fn fire(mut g: Core, player: u32, shot_id: u32, origin: amon.protocol.Vec3, dir: amon.protocol.Vec3, time: u32, at: f64) -> u8 {
     let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
     let s = g.players.rows[i].state
-    // Trepando, las manos están en el borde.
-    if s.climbing { return amon.protocol.ActionCode.INVALID }
+    // Trepando, las manos están en el borde. El arco dispara solo por `BowLoose`.
+    if s.climbing || g.players.rows[i].fire.item == amon.protocol.ItemId.BOW { return amon.protocol.ActionCode.INVALID }
     let eye_y = s.y + amon.sim.eye_height(s.crouching)
     let away = (origin.x - s.x).hypot(origin.y - eye_y).hypot(origin.z - s.z)
     if !(away <= MAX_ORIGIN_OFFSET) { return amon.protocol.ActionCode.TOO_FAR }
@@ -364,6 +424,65 @@ pub fn fire(mut g: Core, player: u32, shot_id: u32, origin: amon.protocol.Vec3, 
         let p = Projectile {
             id: g.new_projectile_id(), shooter: player, item: def.item, origin,
             flight: amon.sim.create_projectile(origin.x, origin.y, origin.z, aimed.x * def.speed, aimed.y * def.speed, aimed.z * def.speed),
+        }
+        if !catch_up(mut g, mut p, def, steps) { g.add_projectile(p) }
+    }
+    trim_projectiles(mut g, player)
+    code
+}
+
+/// Suelta autoritativa del arco (`ClientMessage.BowLoose`): valida origen, arco en mano, tensión real del servidor y cadencia.
+/// Rechaza con `TOO_FAST` si la tensión efectiva es menor a `BOW_MIN_DRAW` (suelta anticipada o sin AIM acumulado).
+pub fn bow_loose(mut g: Core, player: u32, shot_id: u32, origin: amon.protocol.Vec3, dir: amon.protocol.Vec3, time: u32, draw: u8, at: f64) -> u8 {
+    let .Some(i) = g.players.at(player) else { return amon.protocol.ActionCode.INVALID }
+    let s = g.players.rows[i].state
+    if s.climbing || g.players.rows[i].fire.item != amon.protocol.ItemId.BOW { return amon.protocol.ActionCode.INVALID }
+    let eye_y = s.y + amon.sim.eye_height(s.crouching)
+    let away = (origin.x - s.x).hypot(origin.y - eye_y).hypot(origin.z - s.z)
+    if !(away <= MAX_ORIGIN_OFFSET) { return amon.protocol.ActionCode.TOO_FAR }
+    let hit = amon.sim.RayHit {}
+    let ray = amon.sim.ray_between(s.x, eye_y, s.z, origin.x, origin.y, origin.z)
+    if amon.sim.raycast_world(mut g.terrain, ray, mut hit, mut g.scratch) { return amon.protocol.ActionCode.INVALID }
+
+    let loaded = amon.game.slot_at(g.players.rows[i].inventory, g.players.rows[i].fire.slot).extra
+    if g.players.rows[i].fire.reload_at.is_none() && at >= g.players.rows[i].fire.ready_at - CADENCE_TOLERANCE_MS && loaded == 0 {
+        return amon.protocol.ActionCode.NO_AMMO
+    }
+
+    let started = g.players.rows[i].bow_aim_started
+    let server_draw = if started is .Some(st) { amon.game.bow_draw_from(at - st) } else { 0.0 }
+    let client_draw = draw.to_f64() / 255.0
+    let used = std.f64.min(client_draw, std.f64.min(1.0, server_draw + BOW_DRAW_TOLERANCE))
+    if used < amon.game.BOW_MIN_DRAW { return amon.protocol.ActionCode.TOO_FAST }
+
+    let code = amon.game.try_fire(mut g.players.rows[i].fire, mut g.players.rows[i].inventory, at, CADENCE_TOLERANCE_MS)
+    if code != amon.protocol.ActionCode.OK { return code }
+    g.notify(player, Notice.INVENTORY)
+    let .Some(def) = amon.game.ranged_of(amon.protocol.ItemId.BOW) else { return code }
+    g.players.rows[i].heal_at = .None
+
+    let fatigue = if started is .Some(st) && (g.players.rows[i].buttons & amon.protocol.Button.AIM) != 0 {
+        amon.game.bow_fatigue(std.f64.max(0.0, (at - st) - amon.game.BOW_DRAW_MS))
+    } else {
+        0.0
+    }
+    let spread = amon.game.bow_spread(def, used, fatigue)
+    let speed = amon.game.bow_speed(used)
+
+    g.noise(amon.guards.NoiseKind.BOW, origin.x, s.y, origin.z, player)
+    g.broadcast_near(origin.x, origin.z, .ShotFx { shooter_id: player, item: def.item, origin, dir })
+    make_noise(mut g, origin.x, origin.y, origin.z, NOISE_BOWSHOT, player)
+    // Limpiar y difundir `BowDraw 0` siempre después del `ShotFx`.
+    cancel_bow_draw(mut g, player)
+
+    for step in 0u32..=12 { g.terrain.want_point(origin.x + dir.x * step.to_f64() * 32.0, origin.z + dir.z * step.to_f64() * 32.0) }
+    let steps = (lag_of(g, time) / TICK_MS + 0.5).floor().to_u32()
+    for pellet in 0..def.pellets {
+        let aimed = amon.game.apply_spread(dir, spread, shot_id, pellet)
+        let p = Projectile {
+            id: g.new_projectile_id(), shooter: player, item: def.item, origin,
+            flight: amon.sim.create_projectile(origin.x, origin.y, origin.z, aimed.x * speed, aimed.y * speed, aimed.z * speed),
+            power: used,
         }
         if !catch_up(mut g, mut p, def, steps) { g.add_projectile(p) }
     }
@@ -437,7 +556,7 @@ priv fn advance(mut g: Core, mut p: Projectile, def: amon.game.WeaponDef, time: 
             return true
         }
         let distance = (hit.x - p.origin.x).hypot(hit.y - p.origin.y).hypot(hit.z - p.origin.z)
-        let _ = strike(mut g, p.shooter, def.item, hit, distance, 0.0, p.origin.x, p.origin.z)
+        let _ = strike(mut g, p.shooter, def.item, hit, distance, 0.0, p.origin.x, p.origin.z, p.power)
         return true
     }
     let half = g.terrain.half

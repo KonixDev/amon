@@ -23,8 +23,8 @@ mkdirSync(folder, { recursive: true })
 
 /** `ItemId.AssaultRifle` no existe en el TypeScript congelado. */
 const ASSAULT = 52
-interface Gun { name: string; item: number; ammo: number; full: number; reload: number; auto?: boolean; dry: number; wet: number; alone?: boolean }
-/** `dry` y `wet`: cuántos ruidos hace la recarga vacía y con una adentro (`reload_act`). `alone`: se carga sola después del tiro. */
+interface Gun { name: string; item: number; ammo: number; full: number; reload: number; auto?: boolean; dry: number; wet: number }
+/** `dry` y `wet`: cuántos ruidos hace la recarga vacía y con una adentro (`reload_act`). */
 const GUNS: readonly Gun[] = [
   { name: 'pistola', item: ItemId.Pistol9mm, ammo: ItemId.Ammo9mm, full: 12, reload: 2000, dry: 3, wet: 2 },
   { name: 'escopeta', item: ItemId.Shotgun, ammo: ItemId.Shell, full: 2, reload: 2800, dry: 3, wet: 3 },
@@ -33,7 +33,7 @@ const GUNS: readonly Gun[] = [
   { name: 'fusil', item: ASSAULT, ammo: ItemId.Ammo762, full: 30, reload: 3000, auto: true, dry: 4, wet: 2 },
   { name: 'ballesta', item: ItemId.Crossbow, ammo: ItemId.Arrow, full: 1, reload: 2600, dry: 2, wet: 2 },
   { name: 'cano', item: ItemId.PipePistol, ammo: ItemId.Shell, full: 1, reload: 2000, dry: 3, wet: 3 },
-  { name: 'arco', item: ItemId.Bow, ammo: ItemId.Arrow, full: 1, reload: 1000, dry: 0, wet: 0, alone: true },
+  { name: 'arco', item: ItemId.Bow, ammo: ItemId.Arrow, full: 1, reload: 1000, dry: 0, wet: 0 },
 ]
 /** Lo que entra en la barra: con más armas entra otra persona. */
 const BAR = 6
@@ -92,6 +92,16 @@ async function tryGuns(host: string, k: number, guns: readonly Gun[]): Promise<v
     await look(page, outward, 0.12)
     await page.waitForTimeout(250)
     await photo(`${gun.name}-1-cadera`)
+    if (gun.item === ItemId.Bow) {
+      // El arco requiere tensar manteniendo Aim (~900 ms) y soltar clic izquierdo mientras Aim sigue presionado.
+      const aiming = press(page, Button.Aim, 1200)
+      await page.waitForTimeout(900)
+      await photo(`${gun.name}-2-mira`)
+      await use(page)
+      await aiming
+      await eventually(`${gun.name}: tira y se carga sola`, () => stateOf(page), (st) => st.inventory[slot]?.extra === gun.full && countOf(st, gun.ammo) === 9, gun.reload + 1200)
+      continue
+    }
     const aiming = press(page, Button.Aim, 1000)
     await page.waitForTimeout(500)
     await photo(`${gun.name}-2-mira`)
@@ -102,11 +112,6 @@ async function tryGuns(host: string, k: number, guns: readonly Gun[]): Promise<v
     if (gun.auto) await page.evaluate(() => (window as unknown as Hooks).__amon.test.hold(1000))
     else await use(page)
     await page.waitForTimeout(900)
-    if (gun.alone) {
-      // La flecha siguiente se pone sola.
-      await eventually(`${gun.name}: tira y se carga sola`, () => stateOf(page), (st) => st.inventory[slot]?.extra === gun.full && countOf(st, gun.ammo) === 9, gun.reload + 1200)
-      continue
-    }
     const path = (await since(page)).map((s) => s.pitch - 0.12)
     const top = Math.max(...path), end = path.at(-1)!
     const left = await loaded(slot)

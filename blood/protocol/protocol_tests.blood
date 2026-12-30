@@ -48,6 +48,7 @@ priv fn client_samples() -> Vec<ClientMessage> {
         .TakeAll,
         .SwingStart,
         .Admin { action: AdminAction.GIVE, target: ADMIN_ALL, a: ItemId.WOOD.to_u32(), b: 100, x: 12.5, z: -34.25, text: "aviso" },
+        .BowLoose { shot_id: 10, origin: POS, dir: DIR, time: 123456, draw: 200 },
     ]
 }
 
@@ -130,6 +131,7 @@ priv fn server_samples() -> Vec<ServerMessage> {
             is_admin: true, god: false, flying: true,
             players: [AdminPlayer { id: 1, name: "Ana", flying: true, god: false }, AdminPlayer { id: 2, name: "Ñandú 🐧", flying: false, god: true }],
         },
+        .BowDraw { id: 4294967295, draw: 255 },
     ]
 }
 
@@ -165,7 +167,7 @@ test "los ids son los del contrato" {
     ids.sort()
     let want: Vec<u8> = []
     for i in 1u8..=29 { want.push(i) }
-    for i in 32u8..=41 { want.push(i) }
+    for i in 32u8..=42 { want.push(i) }
     assert ids == want
     let sent: Vec<u8> = [server_bytes(m)[0] for m in servers]
     sent.sort()
@@ -173,7 +175,7 @@ test "los ids son los del contrato" {
     for i in 64u8..=92 { want.push(i) }
     for i in 95u8..=96 { want.push(i) }
     for i in 98u8..=103 { want.push(i) }
-    for i in 105u8..=113 { want.push(i) }
+    for i in 105u8..=114 { want.push(i) }
     assert sent == want
 }
 
@@ -213,6 +215,8 @@ test "ida y vuelta de cada mensaje de cliente" {
         assert client_bytes(back) == bytes
         if m is .Fire { shot_id, origin, dir, time } {
             assert back is .Fire { shot_id: id2, origin: origin2, dir: dir2, time: time2 } && id2 == shot_id && origin2 == origin && near3(dir2, dir) && time2 == time
+        } else if m is .BowLoose { shot_id, origin, dir, time, draw } {
+            assert back is .BowLoose { shot_id: id2, origin: origin2, dir: dir2, time: time2, draw: draw2 } && id2 == shot_id && origin2 == origin && near3(dir2, dir) && time2 == time && draw2 == draw
         } else {
             assert back == m
         }
@@ -438,7 +442,7 @@ test "cada acción contesta con el id de su mensaje" {
         ActionKind.INTERACT, ActionKind.CHAT, ActionKind.RESPAWN, ActionKind.USE_ITEM, ActionKind.CRAFT, ActionKind.CANCEL_CRAFT,
         ActionKind.UPGRADE, ActionKind.REPAIR, ActionKind.DEMOLISH, ActionKind.USE, ActionKind.CLOSE_CONTAINER, ActionKind.TRANSFER,
         ActionKind.LEARN, ActionKind.DROP_ITEM, ActionKind.RESPAWN_AT, ActionKind.TEAM_INVITE, ActionKind.TEAM_ANSWER, ActionKind.TEAM_ORDER,
-        ActionKind.TEAM_CHAT, ActionKind.TEAM_MARK, ActionKind.TALK, ActionKind.TRADE, ActionKind.TAKE_JOB, ActionKind.FINISH_JOB, ActionKind.DROP_JOB, ActionKind.DRINK, ActionKind.WEAR, ActionKind.TAKE_ALL, ActionKind.ADMIN,
+        ActionKind.TEAM_CHAT, ActionKind.TEAM_MARK, ActionKind.TALK, ActionKind.TRADE, ActionKind.TAKE_JOB, ActionKind.FINISH_JOB, ActionKind.DROP_JOB, ActionKind.DRINK, ActionKind.WEAR, ActionKind.TAKE_ALL, ActionKind.ADMIN, ActionKind.BOW_LOOSE,
     ]
 }
 
@@ -570,4 +574,35 @@ test "bolsas: tope de 3 en el protocolo" {
     four.push_bytes(three[three.len() - BED_BYTES..])
     assert decode_server(four).is_none()
     assert reject_for_free([90, 4, 0])
+}
+
+test "arco: BowLoose y BowDraw van y vuelven, rechazan basura, NaN y sobrantes" {
+    for draw in [0u8, 128, 255] {
+        let m: ClientMessage = .BowLoose { shot_id: 4294967295, origin: POS, dir: DIR, time: 987654, draw }
+        let bytes = client_bytes(m)
+        assert bytes[0] == 42 && bytes.len() == 34
+        assert decode_client(bytes) is .Some(.BowLoose { shot_id: 4294967295, origin, dir, time: 987654, draw: d }) && origin == POS && near3(dir, DIR) && d == draw
+        for cut in 0..bytes.len() { assert decode_client(bytes.view_of()[0..cut]).is_none() }
+        let extra = bytes.clone()
+        extra.push(0)
+        assert decode_client(extra).is_none()
+    }
+    let bad_dir = Vec3 { x: 0.0, y: 0.0, z: 5.0 }
+    assert refuses_client(.BowLoose { shot_id: 1, origin: POS, dir: bad_dir, time: 0, draw: 255 })
+    assert refuses_client(.BowLoose { shot_id: 1, origin: Vec3 { x: std.f64.NAN }, dir: DIR, time: 0, draw: 255 })
+    assert refuses_client(.BowLoose { shot_id: 1, origin: Vec3 { x: std.f64.INFINITY }, dir: DIR, time: 0, draw: 255 })
+    let good = client_bytes(.BowLoose { shot_id: 1, origin: POS, dir: DIR, time: 0, draw: 200 })
+    let five = std.bytes.Bytes.new()
+    five.push_u32_le((5.0f32).to_bits())
+    assert decode_client(patched(good, 17, five)).is_none()
+
+    for (id, draw) in [(0u32, 0u8), (7, 128), (4294967295, 255)] {
+        let m: ServerMessage = .BowDraw { id, draw }
+        let bytes = server_bytes(m)
+        assert bytes[0] == 114 && bytes.len() == 6 && decode_server(bytes) == .Some(m)
+        for cut in 0..bytes.len() { assert decode_server(bytes.view_of()[0..cut]).is_none() }
+        let extra = bytes.clone()
+        extra.push(0)
+        assert decode_server(extra).is_none()
+    }
 }

@@ -192,3 +192,88 @@ test "un guardia entra a la lista de guardias, y /guards se entiende" {
     }
     assert b.guards == [7] && b.guards_left == .Some(6) && b.guards_most == 6
 }
+
+priv fn decode_bot_tx(mut tx: std.bytes.Bytes) -> Vec<amon.protocol.ClientMessage> {
+    let out: Vec<amon.protocol.ClientMessage> = []
+    let raw = tx.view_of()
+    let at: u64 = 0
+    while at + 6 <= raw.len() {
+        let b1 = raw[at + 1]
+        assert (b1 & 0x80) != 0
+        let base_len = (b1 & 0x7f).to_u64()
+        let mask_at: u64 = at + 2
+        let payload_len = base_len
+        if base_len == 126 {
+            payload_len = (raw[at + 2].to_u64() << 8) | raw[at + 3].to_u64()
+            mask_at = at + 4
+        }
+        let start = mask_at + 4
+        assert start + payload_len <= raw.len()
+        let unmasked = std.bytes.Bytes.new()
+        for i in 0..payload_len { unmasked.push_byte(raw[start + i] ^ raw[mask_at + (i & 3)]) }
+        if amon.protocol.decode_client(unmasked.view_of()) is .Some(msg) { out.push(msg) }
+        at = start + payload_len
+    }
+    tx.clear()
+    out
+}
+
+priv fn deliver_server(mut b: Bot, mut w: Field, mut k: amon.sim.Scratch, m: amon.protocol.ServerMessage, now: f64) {
+    let bytes = std.bytes.Bytes.new()
+    assert amon.protocol.encode_server(m, mut bytes)
+    let _ = b.receive(mut w, mut k, bytes, now)
+}
+
+test "bot con arco tensa >= 800 ms con Button.AIM, suelta BowLoose con draw 255 y nunca manda Fire" {
+    let b = Bot.new("Arquero", .Fight, Vec.filled(32, 1u8), "", 17)
+    let brain = Brain.new()
+    let w = Field.new(1)
+    let k = amon.sim.Scratch {}
+    b.opened()
+    b.enter(1000.0)
+    let slots = amon.game.create_inventory(amon.protocol.INVENTORY_SLOTS)
+    slots[0] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.BOW, count: 1, extra: 1 }
+    slots[6] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.ARROW, count: 10, extra: 0 }
+    deliver_server(mut b, mut w, mut k, .Inventory { slots, selected: 0 }, 1000.0)
+    let enemy = amon.protocol.PlayerSnapshot { id: 9, x: 0.0, y: 10.0, z: -8.0, yaw: 0.0, pitch: 0.0, flags: amon.protocol.PlayerFlag.GROUNDED, item: 0 }
+    let me = amon.protocol.SelfState { pos: amon.protocol.Vec3 { x: 0.0, y: 10.0, z: 0.0 }, vel: amon.protocol.Vec3 {}, flags: amon.protocol.PlayerFlag.GROUNDED, hp: 100, hunger: 200, thirst: 200 }
+    deliver_server(mut b, mut w, mut k, .Snapshot { time: 500, ack_seq: 0, me, players: [enemy] }, 1000.0)
+    b.tx.clear()
+
+    let aim_started: Option<f64> = .None
+    let loose_at: Option<f64> = .None
+    let loose_draw: u8 = 0
+    let fires: u32 = 0
+    let aim_inputs: u32 = 0
+    let now: f64 = 1000.0
+    for _ in 0u32..40 {
+        b.run(mut brain, mut w, mut k, [], now)
+        for msg in decode_bot_tx(mut b.tx) {
+            match msg {
+                .Input { buttons, .. } => if (buttons & amon.protocol.Button.AIM) != 0 {
+                    aim_inputs += 1
+                    if aim_started.is_none() { aim_started = .Some(now) }
+                }
+                .BowLoose { draw, .. } => if loose_at.is_none() {
+                    loose_at = .Some(now)
+                    loose_draw = draw
+                }
+                .Fire { .. } => { fires += 1 }
+                _ => {}
+            }
+        }
+        now += STEP_MS
+    }
+    assert fires == 0
+    assert aim_inputs >= 24
+    assert aim_started is .Some(t0) && loose_at is .Some(t1) && (t1 - t0) >= amon.game.BOW_DRAW_MS - 1e-6
+    assert loose_draw == 255
+
+    // Si pierde visión/enemigo mientras tensa, limpia el estado de tensado.
+    b.ready_at = now
+    b.run(mut brain, mut w, mut k, [], now)
+    assert b.bow_draw_since.is_some()
+    deliver_server(mut b, mut w, mut k, .Snapshot { time: 900, ack_seq: 0, me, players: [] }, now + STEP_MS)
+    b.run(mut brain, mut w, mut k, [], now + STEP_MS)
+    assert b.bow_draw_since.is_none()
+}

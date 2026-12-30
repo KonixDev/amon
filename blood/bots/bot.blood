@@ -38,6 +38,8 @@ pub enum Act {
     Swing { at: Point, pitch: f64 }
     /// Tiro; sin balas, recarga si `reloads`.
     Shoot { at: amon.protocol.Vec3, reloads: bool }
+    /// Suelta una flecha tensada con el arco.
+    BowLoose { at: amon.protocol.Vec3, draw: u8 }
     Build { request: amon.game.PlacementRequest }
     Interact { id: u32 }
     Reload
@@ -85,6 +87,8 @@ pub struct Bot {
     pub seen_at: u32 = 0
     /// Desde cuándo se puede usar lo que tiene en la mano.
     pub ready_at: f64 = 0.0
+    /// Desde cuándo está tensando el arco en pelea; `.None` si no está tensando.
+    pub bow_draw_since: Option<f64> = .None
     pub entered_at: Option<f64> = .None
     pub left_at: Option<f64> = .None
     /// Por qué se cortó sin que lo pidiera; `.None` si sigue o si se fue solo.
@@ -245,7 +249,10 @@ pub fn Bot.enter(mut b: Bot, now: f64) {
 priv fn reconcile(mut b: Bot, mut w: Field, mut k: amon.sim.Scratch, me: amon.protocol.SelfState, ack_seq: u32, now: f64) {
     let was_dead = b.dead
     b.dead = (me.flags & amon.protocol.PlayerFlag.DEAD) != 0
-    if b.dead && !was_dead { b.next_respawn = now + RESPAWN_AFTER_MS }
+    if b.dead && !was_dead {
+        b.next_respawn = now + RESPAWN_AFTER_MS
+        b.bow_draw_since = .None
+    }
     if was_dead && !b.dead {
         b.metrics.respawns += 1
         b.ready_at = now + 1000.0
@@ -301,6 +308,7 @@ priv fn step(mut b: Bot, mut brain: Brain, mut w: Field, mut k: amon.sim.Scratch
     }
     if is_raid(b.mode) { give_orders(mut b, w, now) }
     let playing = b.predicting && !b.dead
+    if !playing { b.bow_draw_since = .None }
     let intent = if playing { think(mut brain, mut b, mut w, mut k, mates, now) } else { Intent {} }
     let input = amon.sim.PlayerInput { buttons: intent.buttons, yaw: intent.yaw.to_f32().to_f64(), pitch: intent.pitch.to_f32().to_f64() }
     b.seq = b.seq.wrapping_add(1)
@@ -314,6 +322,7 @@ priv fn step(mut b: Bot, mut brain: Brain, mut w: Field, mut k: amon.sim.Scratch
             .None => {}
             .Swing { at, pitch } => swing(mut b, yaw_to(b.at(), at), pitch, now)
             .Shoot { at, reloads } => if b.held().extra > 0 { fire_at(mut b, at, now) } else if reloads { reload(mut b, now) }
+            .BowLoose { at, draw } => if b.held().item == amon.protocol.ItemId.BOW && b.held().extra > 0 { loose_bow(mut b, at, draw, now) }
             .Build(r) => send(mut b, .Build { piece: r.piece, target_id: r.target_id, socket: r.socket, pos: r.pos, yaw: r.yaw })
             .Interact(id) => send(mut b, .Interact(id))
             .Reload => reload(mut b, now)
@@ -355,6 +364,7 @@ pub fn Bot.equip(mut b: Bot, item: u8, now: f64) -> bool {
     if b.held().item == item { return now >= b.ready_at }
     if slot_with(b, item, amon.game.BELT_SLOTS) is .Some(slot) && now >= b.next_select {
         b.next_select = now + 500.0
+        b.bow_draw_since = .None
         let deploy = if amon.game.weapon_of(item) is .Some(def) { def.deploy_ms } else { 0.0 }
         let ready = now + deploy + MARGIN_MS
         if ready > b.ready_at { b.ready_at = ready }
@@ -381,6 +391,20 @@ priv fn fire_at(mut b: Bot, at: amon.protocol.Vec3, now: f64) {
     busy(mut b, def.interval_ms + (if def.auto_reload { def.reload_ms } else { 0.0 }), now)
     b.shot += 1
     send(mut b, .Fire { shot_id: b.shot, origin, dir: amon.protocol.Vec3 { x: dx / length, y: dy / length, z: dz / length }, time: b.seen_at })
+}
+
+priv fn loose_bow(mut b: Bot, at: amon.protocol.Vec3, draw: u8, now: f64) {
+    let origin = b.eyes()
+    let dx = at.x - origin.x
+    let dy = at.y - origin.y
+    let dz = at.z - origin.z
+    let length = (dx * dx + dy * dy + dz * dz).sqrt()
+    let .Some(def) = amon.game.ranged_of(b.held().item) else { return }
+    if !(length > 0.0) { return }
+    busy(mut b, def.interval_ms + (if def.auto_reload { def.reload_ms } else { 0.0 }), now)
+    b.shot += 1
+    b.bow_draw_since = .None
+    send(mut b, .BowLoose { shot_id: b.shot, origin, dir: amon.protocol.Vec3 { x: dx / length, y: dy / length, z: dz / length }, time: b.seen_at, draw })
 }
 
 priv fn reload(mut b: Bot, now: f64) {
