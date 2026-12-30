@@ -86,10 +86,9 @@ def coach(s, L=14.0, paint=MAROON, wheels=True, seg=99.0, lost=(), side_doors=((
         s.box((e * (W + 0.012), 2.02, 0), (0.03, 0.05, L), IRON, (0.7, 0.6, 0.55), NEAR, step=4.0) if not doors else None
         for z0, y0, z1, y1 in glass:
             s.window((e * (W - 0.035), z0), (e * (W - 0.035), z1), y0, y1, 2, 1, 0.6, IRON)
-        for a, _, b, _ in subtract([(-H, 0, H, 1)], [(d[0], 0, d[2], 1) for d in doors]):
-            solids(s, e * W - 0.05, e * W + 0.05, FL, EAVE, a, b, seg)
+        for z0, y0, z1, y1 in subtract([(-H, FL, H, EAVE)], glass + doors):
+            solids(s, e * W - 0.05, e * W + 0.05, y0, y1, z0, z1, seg)
         for d in doors:
-            solids(s, e * W - 0.05, e * W + 0.05, 3.25, EAVE, d[0], d[2], seg)
             q = (d[0] + d[2]) / 2
             for y, o in ((0.42, 0.46), (0.84, 0.15)) if wheels else ():  # estribos
                 s.box((e * (W + o), y - 0.025, q), (0.32, 0.05, 0.92), IRON, None, BOTH)
@@ -174,7 +173,10 @@ def armoured(s, L=10.0):
                     s.box((e * (W + 0.02), y, q), (0.03, 0.05, 0.05), IRON, (0.6, 0.55, 0.5), NEAR)
         for a, _, b, _ in slit:
             s.box((e * (W + 0.05), 2.74, (a + b) / 2), (0.08, 0.05, b - a + 0.12), PAINT, dark, BOTH)
-        s.solid((e * (W - 0.03), (FL + roof) / 2, 0), (0.12, roof - FL, L))
+        s.solid((e * (W - 0.03), (FL + 2.5) / 2, 0), (0.12, 2.5 - FL, L))
+        s.solid((e * (W - 0.03), (2.66 + roof) / 2, 0), (0.12, roof - 2.66, L))
+        for z0, y0, z1, y1 in subtract([(-H, 2.5, H, 2.66)], slit):
+            s.solid((e * (W - 0.03), (y0 + y1) / 2, (z0 + z1) / 2), (0.12, y1 - y0, z1 - z0))
         # puerta soldada con un planchón y su cordón de soldadura
         s.box((e * (W + 0.05), 2.2, 0.9), (0.05, 1.7, 1.25), PAINT, dark, BOTH, step=0.8)
         for y in (1.55, 2.95):
@@ -300,12 +302,16 @@ def signal_box(s):
         c = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
         for ya, yb in ((y, lo), (hi, eave)):
             s.box((c[0], (ya + yb) / 2, c[1]), (L, yb - ya, 0.1) if along_x else (0.1, yb - ya, L), WOOD, paint, BOTH, step=1.2)
-        s.solid((c[0], (y + eave) / 2, c[1]), (L, eave - y, 0.12) if along_x else (0.12, eave - y, L))
+        s.solid((c[0], (y + lo) / 2, c[1]), (L, lo - y, 0.12) if along_x else (0.12, lo - y, L))
+        s.solid((c[0], (hi + eave) / 2, c[1]), (L, eave - hi, 0.12) if along_x else (0.12, eave - hi, L))
+        s.solid((c[0], (lo + hi) / 2, c[1]), (L - 0.16, hi - lo, 0.12) if along_x else (0.12, hi - lo, L - 0.16), open=True)
         s.window(a, b, lo, hi, 6, 2, 0.5, WOOD)
+    for px, pz in ((x0, z0), (x0, z1)):
+        s.solid((px, (lo + hi) / 2, pz), (0.14, hi - lo, 0.14))
     for a, b in ((z0, mid - 0.55), (mid + 0.55, z1)):
         s.box((x1, (y + eave) / 2, (a + b) / 2), (0.1, eave - y, b - a), WOOD, paint, BOTH, step=1.2, solid=True)
     s.box((x1, y + 2.28, mid), (0.1, 0.34, 1.1), WOOD, paint, BOTH, solid=True)
-    s.plank_door((x1 - 0.08, mid + 0.52), 1.0, 2.05, math.pi - 0.15, y, solid=False)
+    s.plank_door((x1 - 0.08, mid + 0.52), 1.0, 2.05, math.pi - 0.15, y, solid=True)
     # techo a cuatro aguas con alero
     o, peak = 0.7, eave + 1.5
     ring = [(x0 - o, z0 - o), (x1 + o, z0 - o), (x1 + o, z1 + o), (x0 - o, z1 + o)]
@@ -630,7 +636,7 @@ def camp(s):
         for k in range(9):
             s.beam((-0.8 + k * 0.2, 0.3, 0), (-0.8 + k * 0.2, 1.08, 0), 0.016, 0.016, IRON, lods=NEAR)
         if i != 2:
-            s.solid((0, 0.55, 0), (2.05, 1.1, 0.12))
+            s.solid((0, 0.55, 0), (2.05, 1.1, 0.12), open=True)
         s.pop()
     for x, z, a, flat in ((8.2, -24.4, 0.4, False), (8.6, -23.4, 1.9, True), (7.9, -20.6, 0.2, False), (8.5, -18.7, 2.4, True), (8.1, -17.9, 1.0, False), (7.2, -15.2, 0.7, True), (-3.6, -9.5, 0.3, True), (-3.4, -8.6, 1.7, False), (-3.7, -3.0, 0.9, True),
                           (-3.5, 4.4, 2.0, False), (-3.8, 5.3, 0.2, True), (-8.6, -4.2, 0.5, True), (-8.9, 9.6, 1.1, False), (-3.4, 12.6, 0.4, True)):

@@ -774,7 +774,7 @@ def signal(b, x, y):
     for k in range(16 if b.hi else 0):
         yy = y - 0.42 + 0.22 * (k + 1) / 17
         b.tube([(x - 0.15, yy, 0.1 + (h - 1.2) * (k + 1) / 17), (x + 0.15, yy, 0.1 + (h - 1.2) * (k + 1) / 17)], 0.009, "metal_rust", 5)
-    solid(x - 0.2, x + 0.2, y - 0.4, y + 0.2, 0, h)
+    solid(x - 0.2, x + 0.2, y - 0.4, y + 0.2, 0, h, open=True)
 
 
 def ballast(b, part):
@@ -829,7 +829,11 @@ def yard(b):
             if rng.random() < 0.8:
                 drop = rng.choice((0, 0, 0, 0.3)) if k != 2 else 0.3
                 b.beam((xa - 0.1, ya + 0.08, z + rng.uniform(-0.03, 0.03)), (xc + 0.1, yc + 0.08, max(0.05, z - drop)), 0.03, 0.14, "planks_weathered", shade(rng, 0.65, 0.95), 0.007, jit=0.012)
-    solid(AX1 + 0.5, AX1 + 6.4, AY - 0.35, AY - 0.05, 0, 1.0)
+    f1_x0, f1_y0 = tops[0]
+    f1_x1, f1_y1 = tops[-1]
+    f1_len = math.hypot(f1_x1 - f1_x0, f1_y1 - f1_y0) + 0.16
+    f1_cx, f1_cy = (f1_x0 + f1_x1) / 2, (f1_y0 + f1_y1) / 2 + 0.04
+    solid(f1_cx - f1_len / 2, f1_cx + f1_len / 2, f1_cy - 0.12, f1_cy + 0.12, 0, 1.05, yaw=math.atan2(f1_y1 - f1_y0, f1_x1 - f1_x0), open=True)
     # segundo tramo hacia el fondo, junto a la vía muerta
     for k in range(6):
         y = -13.0 - k * 1.9
@@ -838,6 +842,8 @@ def yard(b):
             for z in (0.4, 0.8):
                 if rng.random() < 0.75:
                     b.beam((9.36 + 0.1 * k, y + 0.1, z), (9.46 + 0.1 * k, y - 2.0, max(0.06, z - rng.choice((0, 0, 0.35)))), 0.03, 0.14, "planks_weathered", shade(rng, 0.65, 0.95), 0.007, jit=0.012)
+    f2_len = math.hypot(0.5, 9.5) + 0.16
+    solid(9.58 - 0.12, 9.58 + 0.12, -17.75 - f2_len / 2, -17.75 + f2_len / 2, 0, 1.0, yaw=math.atan2(0.5, 9.5), open=True)
     # pila de durmientes y tablones
     for r in range(3):
         for k in range(4 - r):
@@ -1004,7 +1010,7 @@ PLACED = [
     ("wooden_crate_02", 12.2, YN + 0.6, 0.12, 0.1, 0, 0, 1), ("wooden_crate_01", 12.1, YN + 0.65, 0.59, 0.5, 0, 0, 1), ("Barrel_02", 11.2, YN + 0.45, 0.12, 0.6, 0, 0, 1), ("old_tyre", 11.7, YN + 1.5, 0.12, 0, 0, 0, 1.1),
     ("utility_box_01", 5.15, -8.2, FLOOR, -math.pi / 2, 0, 0, 1), ("wooden_crate_02", SIDING + 0.3, -14.4, RAIL_TOP + 1.17, 0.3, 0, 0, 1.1), ("wooden_crate_01", SIDING - 0.5, -19.6, RAIL_TOP + 1.17, 1.2, 0, 0, 1.1), ("Barrel_01", SIDING + 0.7, -19.4, RAIL_TOP + 1.17, 0.4, 0, 0, 1),
 ]
-BLOCKING = {"Barrel_01": (0.28, 0.88), "Barrel_02": (0.25, 0.88), "barrel_03": (0.32, 0.93), "wooden_crate_02": (0.42, 0.47), "drawer_cabinet": (0.45, 1.6), "wooden_bookshelf_worn": (0.5, 1.9), "utility_box_01": (0.27, 1.1), "WoodenTable_01": (0.6, 0.55), "old_tyre": (0.3, 0.2)}
+BLOCKING = {"Barrel_01": (0.28, 0.88), "Barrel_02": (0.25, 0.88), "barrel_03": (0.32, 0.93), "wooden_crate_01": (0.41, 0.35), "wooden_crate_02": (0.27, 0.47), "drawer_cabinet": (0.45, 1.6), "wooden_bookshelf_worn": (0.5, 1.9), "utility_box_01": (0.27, 1.1), "WoodenTable_01": (0.6, 0.55), "old_tyre": (0.3, 0.2)}
 
 
 def fade(source, target, keep, tone):
@@ -1123,6 +1129,18 @@ def colliders():
     wall(*WALL_B, FLOOR, EAVE, H_BACK)
     wall(*WALL_N, 0, EAVE, [])
     wall(*WALL_S, 0, EAVE, H_SOUTH)
+    # hastiales norte y sur hasta la cumbrera
+    for y0_g, y1_g in ((YN - t - 0.05, YN + 0.04), (YS - 0.04, YS + t + 0.05)):
+        for k in range(4):
+            z0_g = EAVE + k * (RIDGE - EAVE) / 4
+            z1_g = EAVE + (k + 1) * (RIDGE - EAVE) / 4
+            hw = (XB - XF) / 2 * (1 - (k + 0.5) / 4)
+            solid(XR - hw, XR + hw, y0_g, y1_g, z0_g, z1_g)
+    # hojas de puerta abiertas de la estación
+    for hx, hy, ang, w in ((XF + 0.1, DOOR[1] - 0.03, 0.2 - math.pi / 2, 1.3), (XB - 0.1, BACK[1] - 0.02, 1.2 + math.pi, 1.2)):
+        yaw = (ang + math.pi / 2 + math.pi) % (2 * math.pi) - math.pi
+        cx, cy = hx + w / 2 * math.cos(yaw), hy + w / 2 * math.sin(yaw)
+        solid(cx - w / 2, cx + w / 2, cy - 0.04, cy + 0.04, FLOOR + 0.03, FLOOR + 2.23, yaw)
     # la ventana tiene reja: choca entera
     wall(*WALL_A, 0, 2.6, [A_DOOR])
     solid(XB, AX1, YN - 0.06, YN + 0.075, 0, 2.6)
@@ -1151,12 +1169,33 @@ def colliders():
         # más gruesa que el salto entre escalones: no queda luz por donde mirar
         solid(x0, x1, YN, AY + 0.4, annex_z((x0 + x1) / 2) - 0.19, annex_z((x0 + x1) / 2) + 0.1)
     solid(XR + 0.14, XR + 0.96, -3.33, -2.67, RIDGE - 1, RIDGE + 0.85)
-    # locomotora: plataforma, capós, cabina y topes
+    # locomotora: plataforma, capós, cabina (antepecho, pilares y techo sólidos; ventanales y puertas abiertos) y topes
     y, zr = LOCO_Y, RAIL_TOP
+    deck = zr + 1.27
+    ze, ridge = deck + 1.98, deck + 2.42
+    c0, c1 = y - 1.12, y + 0.88
     solid(-1.34, 1.34, y - 4.6, y + 4.6, zr + 0.1, zr + 1.28)
     solid(-0.98, 0.98, y + 0.85, y + 4.05, zr + 1.28, zr + 2.9)
     solid(-0.94, 0.94, y - 4.0, y - 1.1, zr + 1.28, zr + 2.7)
-    solid(-1.32, 1.32, y - 1.14, y + 0.9, zr + 1.28, zr + 3.5)
+    # cabina: antepecho delantero/trasero, costados fuera de las puertas y consola interior
+    for yy in (c0, c1):
+        solid(-1.31, 1.31, yy - 0.06, yy + 0.06, deck, deck + 1.02)
+        solid(-0.97, 0.97, yy - 0.06, yy + 0.06, deck + 1.02, deck + 1.32)
+        solid(-0.30, 0.30, yy - 0.06, yy + 0.06, deck + 1.32, ridge - 0.05)
+        for sx in (-1, 1):
+            solid(*sorted((sx * 0.86, sx * 0.97)), yy - 0.06, yy + 0.06, deck + 1.02, ze + 0.2)
+    solid(-0.85, 0.85, c1 - 0.51, c1 - 0.09, deck, deck + 1.0)
+    for sx in (-1, 1):
+        x0_c, x1_c = sorted((sx * 1.25, sx * 1.32))
+        solid(x0_c, x1_c, c0, y - 0.36, deck, deck + 1.05)
+        solid(x0_c, x1_c, y + 0.14, c1, deck, deck + 1.05)
+        solid(*sorted((sx * 1.21, sx * 1.32)), c0, c0 + 0.14, deck + 1.02, ze)
+        solid(*sorted((sx * 1.21, sx * 1.32)), c1 - 0.14, c1, deck + 1.02, ze)
+        solid(x0_c, x1_c, y - 0.44, y - 0.36, deck + 1.05, ze)
+        solid(x0_c, x1_c, y + 0.14, y + 0.26, deck + 1.05, ze)
+        solid(x0_c, x1_c, c0, c1, deck + 1.84, ze)
+        solid(*sorted((sx * 0.86, sx * 1.40)), c0 - 0.17, c1 + 0.20, ze - 0.05, deck + 2.20)
+    solid(-0.86, 0.86, c0 - 0.17, c1 + 0.20, deck + 2.08, ridge + 0.05)
     for f in (1, -1):
         solid(-1.2, 1.2, y + f * 4.6, y + f * 5.0, zr + 0.75, zr + 1.3)
     # vagones: uno cerrado y dos abiertos que se pueden pisar, cada uno con la puerta de su lado (`s`)
@@ -1175,10 +1214,12 @@ def colliders():
         if name in BLOCKING:
             r, h = BLOCKING[name]
             if tx:
-                solid(px - 0.42, px + 0.42, py - 0.42, py + 0.42, pz - 0.28, pz + 0.3, a)
+                cx = px + (h * s / 2) * math.sin(a)
+                cy = py - (h * s / 2) * math.cos(a)
+                solid(cx - r * s, cx + r * s, cy - h * s / 2, cy + h * s / 2, pz, pz + 2 * r * s, a)
             else:
-                deep = {"wooden_crate_02": 0.27, "drawer_cabinet": 0.22, "wooden_bookshelf_worn": 0.28, "utility_box_01": 0.22, "WoodenTable_01": 0.33}.get(name, r)
-                wide = {"wooden_crate_02": 0.58, "WoodenTable_01": 0.9}.get(name, r)
+                deep = {"wooden_crate_01": 0.20, "wooden_crate_02": 0.58, "drawer_cabinet": 0.22, "wooden_bookshelf_worn": 0.28, "utility_box_01": 0.22, "WoodenTable_01": 0.33}.get(name, r)
+                wide = {"wooden_crate_02": 0.27, "WoodenTable_01": 0.9}.get(name, r)
                 solid(px - wide * s, px + wide * s, py - deep * s, py + deep * s, pz, pz + h * s, a)
 
 
@@ -1220,7 +1261,7 @@ def check_walk():
     routes = {
         "rampa, andén y sala": [(2.7, 14), (2.7, 8), (3.9, 6), (3.9, 0.45), (6.4, 0.45), (8.6, 0.9)],
         "escalones": [(4.6, 11.5), (4.6, 7.5)],
-        "boletería y puerta del fondo": [(8.6, 0.9), (10.15, -1.3), (10.15, -3.95), (13.2, -3.95)],
+        "boletería y puerta del fondo": [(8.6, 0.9), (10.15, -1.3), (10.15, -4.22), (13.2, -4.22)],
         "depósito": [(8.75, 11.5), (8.75, 7.4)],
         "andén al contrafrente y vagón": [(3.9, 0.45), (3.6, -3), (3.4, -9.5), (3.4, -12.0), (1.95, -12.6), (1.95, -17.15), (5.2, -17.15), (5.4, -18.5)],
     }
