@@ -262,8 +262,8 @@ s.beam((-0.7, FLOOR + 0.6, WALL + 0.12), (0.6, FLOOR + 1.35, WALL + 0.12), 0.05,
 # Choque.
 s.solid((0, FLOOR / 2 - 0.1, (COCKPIT + BACK) / 2), (2.5, FLOOR + 0.2, BACK - COCKPIT - 0.1))
 for e in (-1, 1):
-    s.solid((e * 1.40, 1.1, (COCKPIT + BACK) / 2 - 0.1), (0.16, 2.3, BACK - COCKPIT))
-    s.solid((e * 1.10, 2.46, (COCKPIT + BACK) / 2 - 0.1), (0.50, 0.26, BACK - COCKPIT))
+    s.solid((e * 1.40, 1.17, (COCKPIT + BACK) / 2 - 0.1), (0.16, 2.44, BACK - COCKPIT))
+    s.solid((e * 1.13, 2.46, (COCKPIT + BACK) / 2 - 0.1), (0.56, 0.26, BACK - COCKPIT))
     s.solid((e * 0.82, 2.66, sum(HOLE) / 2), (0.10, 0.24, HOLE[1] - HOLE[0]))
 s.solid((0, 2.74, (HOLE[1] + BACK) / 2 - 0.1), (1.74, 0.20, BACK - HOLE[1]))
 s.solid((0, 2.74, (HOLE[0] - 5.6) / 2), (1.74, 0.20, HOLE[0] + 5.6))
@@ -348,6 +348,8 @@ for lod, m in ((0, 14), (1, 6)):
     surf(s, lambda z, a: Vector((math.sin(a) * lerp(0.62, 0.24, z ** 1.6), -math.cos(a) * lerp(0.62, 0.22, z ** 1.6) - 0.05 * z, 0.4 + 2.5 * z)), [0, 0.25, 0.5, 0.75, 1], [2 * math.pi * i / m for i in range(m + 1)], SKIN,
          lambda z, a, p: [c * (0.9 + 0.3 * noise.noise(p * 1.4)) for c in ALU], (lod,), lambda z, a, p: (a / 3, z))
 s.solid((0, 0, -0.1), (1.25, 1.25, 1.3))
+s.solid((0, -0.02, 1.15), (1.10, 1.10, 1.20))
+s.solid((0, -0.04, 2.325), (0.72, 0.70, 1.15))
 s.pop()
 s.pop()
 # El otro motor, que siguió de largo, en su propio pozo.
@@ -355,7 +357,7 @@ s.push(-6.3, 0.42, -7.6, 2.3, -0.32, 0.4)
 engine(1.4)
 s.solid((0, 0, 0), (1.3, 1.1, 1.2))
 s.pop()
-mound(s, lambda u, v: (-6.3 + math.cos(2 * math.pi * u) * (0.5 + 1.5 * v), 0.50 * math.sin(math.pi * clamp(v * 1.05)) * (0.15 + 0.85 * max(0.0, math.sin(2 * math.pi * u + 2.4)) + 0.5 * noise.noise((math.cos(2 * math.pi * u) * 2, v * 3, math.sin(2 * math.pi * u) * 2))) - 0.02, -7.6 + math.sin(2 * math.pi * u) * (0.5 + 1.5 * v)), 20, 5, tint=EARTH)
+mound(s, lambda u, v: (-6.3 + math.cos(2 * math.pi * u) * (0.5 + 1.5 * v), 0.50 * math.sin(math.pi * clamp(v * 1.05)) * (0.15 + 0.85 * max(0.0, math.sin(2 * math.pi * u + 2.4)) + 0.5 * noise.noise((math.cos(2 * math.pi * u) * 2, v * 3, math.sin(2 * math.pi * u) * 2))) - 0.02, -7.6 + math.sin(2 * math.pi * u) * (0.5 + 1.5 * v)), 20, 5, tint=EARTH, solid=(3, 3))
 # La punta del ala derecha, dada vuelta más allá.
 s.push(6.4, 0.16, 10.8, 0.9, 0.06, 0.05)
 wing(4.2, 2.3, 1.6, torn=(True, False), n=6)
@@ -387,6 +389,9 @@ s.solid((0, 4.0, 5.4), (0.3, 3.0, 1.8))
 for e, long, droop in ((1, 2.9, 0.0), (-1, 1.5, 0.35)):
     s.push(e * 0.35, 2.0, 5.6, math.pi if e > 0 else 0.0, 0.0, droop)
     wing(long, 1.5, 1.0 if e > 0 else 1.25, 0.11, -0.25 if e > 0 else 0.15, n=5, torn=(False, e < 0))
+    if e < 0:
+        s.solid((-0.375, 0.0, 0.21), (0.76, 0.22, 1.35))
+        s.solid((-1.125, 0.0, 0.27), (0.76, 0.22, 1.20))
     s.pop()
 s.solid((1.7, 2.0, 5.75), (2.6, 0.2, 1.2))
 s.pop()
