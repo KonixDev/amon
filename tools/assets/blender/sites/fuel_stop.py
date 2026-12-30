@@ -381,10 +381,24 @@ for i in range(cols):
         w = (GX1 - GX0 + 0.7) / cols
         at = lambda t: Vector((GX0 - 0.35 + w * i, HF + 0.20 + (HB - HF) * t + 0.012 * k + 0.006 * (i % 2), GZ0 - 0.5 + (GZ1 - GZ0 + 0.9) * t))
         s.sheet(at(t0), (w * 1.05, R.uniform(-0.01, 0.01), 0), at(t1) - at(t0), s.pick_sheet(0.65), wavy=(i + k) % 5 == 0)
+w_roof = (GX1 - GX0 + 0.7) / cols
+missing_roof = {(3, 1), (4, 1), (8, 0), (8, 2)}
 for k in range(3):
     t = (k + 0.5) / 3
-    s.solid(((GX0 + GX1) / 2, HF + 0.16 + (HB - HF) * t, GZ0 - 0.5 + (GZ1 - GZ0 + 0.9) * t), (GX1 - GX0 + 0.6, 0.32, (GZ1 - GZ0 + 0.9) / 3))
+    cy = HF + 0.16 + (HB - HF) * t
+    cz = GZ0 - 0.5 + (GZ1 - GZ0 + 0.9) * t
+    dz = (GZ1 - GZ0 + 0.9) / 3
+    i0 = None
+    for i in range(cols + 1):
+        present = i < cols and (i, k) not in missing_roof
+        if present and i0 is None:
+            i0 = i
+        elif not present and i0 is not None:
+            x0, x1 = GX0 - 0.35 + w_roof * i0, GX0 - 0.35 + w_roof * i
+            s.solid(((x0 + x1) / 2, cy, cz), (x1 - x0, 0.32, dz))
+            i0 = None
 s.box(((GX0 + GX1) / 2, HF + 0.02, GZ0 - 0.52), (6.4, 0.72, 0.06), ENAMEL, (0.90, 0.74, 0.30), BOTH, step=0.8)
+s.solid(((GX0 + GX1) / 2, HF + 0.02, GZ0 - 0.52), (6.4, 0.72, 0.08))
 letters(s, "GOMERIA", ((GX0 + GX1) / 2, HF + 0.02, GZ0 - 0.552), 0.46, tint=(0.12, 0.11, 0.11), mat=PAINT, deep=0.01, lods=BOTH)
 # Hoja corrediza corrida hacia un lado.
 s.beam((GX0 + 0.3, 3.42, GZ0 - 0.14), (GX1 - 0.2, 3.42, GZ0 - 0.14), 0.05, 0.09, RUST)
@@ -410,6 +424,7 @@ for sg in (-1, 1):
     for e in (-1, 1):
         s.beam((x + e * 0.29, T + UP + 0.04, RB), (x + e * 0.29, T + UP + 0.04, RC), 0.04, 0.09, RUST, lods=BOTH)
 s.box((RX, T + 0.35, 11.6), (0.86, 0.7, 0.3), "concrete_worn", (0.6, 0.58, 0.55), BOTH)
+s.solid((RX, T + 0.35, 11.6), (0.86, 0.7, 0.3))
 s.push(RX, T + UP + 0.03, 9.66, math.pi)
 car(s, "sedan", (0.74, 0.66, 0.44), seed=31, hood=None, wheels=(0, 0, 1, 1), glass=0.35)
 s.pop()
@@ -420,6 +435,8 @@ wheel(s, RX + 1.72, T + 0.31, 7.9, 0.31, 0.19, 0.0, 1)
 # El capot, apoyado contra la pared.
 s.push(GX0 + 0.62, T, 10.6, math.pi / 2, -0.22)
 s.box((0, 0.68, 0), (1.45, 1.3, 0.03), ENAMEL, (0.74, 0.66, 0.44), BOTH, step=0.5)
+for k in range(2):
+    s.solid((0, 0.03 + (k + 0.5) * 0.65, 0), (1.45, 0.64, 0.18))
 s.pop()
 # Altillo de tablas, contra el fondo: se llega saltando del techo del auto.
 LOFT, L0 = 2.86, 12.05
@@ -542,9 +559,10 @@ for sx in (-1, 1):
 s.box((0, 2.38, 0), (1.06, 0.18, 1.06), PAINT, RED, BOTH)
 for sx, sz in ((-1, 0), (1, 0), (0, 1)):
     s.box((sx * 0.46, 0.45, sz * 0.46), (0.03 if sx else 0.88, 0.66, 0.03 if sz else 0.88), PAINT, RED, BOTH, step=1)
+    s.solid((sx * 0.46, 0.45, sz * 0.46), (0.06 if sx else 0.94, 0.66, 0.06 if sz else 0.94))
     if sx < 1:
         s.box((sx * 0.46, 1.53, sz * 0.46), (0.012 if sx else 0.86, 1.48, 0.012 if sz else 0.86), "glass_dirty", (1, 1, 1), BOTH, step=2)
-    s.solid((sx * 0.46, 1.2, sz * 0.46), (0.06 if sx else 0.94, 2.2, 0.06 if sz else 0.94))
+        s.solid((sx * 0.46, 1.53, sz * 0.46), (0.06 if sx else 0.94, 1.48, 0.06 if sz else 0.94), open=True)
 s.box((0, 1.42, 0.36), (0.34, 0.5, 0.14), RUST, (0.42, 0.42, 0.42), NEAR)
 cable(s, (-0.14, 1.3, 0.28), (-0.05, 0.62, 0.15), 0.12, 0.008, 6, RUBBER, (0.2, 0.2, 0.2))
 s.beam((-0.05, 0.62, 0.15), (-0.02, 0.42, 0.12), 0.045, 0.045, RUBBER, (0.15, 0.15, 0.15), NEAR)
@@ -564,6 +582,7 @@ for k in range(5):
     y0 = 1.0 + 1.35 * k
     s.beam((-1.2, y0, 0.0), (1.2, y0 + 1.25 * (1 if k % 2 else -1) + (1.25 if k % 2 == 0 else 0), 0.0), 0.05, 0.07, RUST, lods=BOTH)
 s.box((0, 9.9, 0), (5.2, 2.5, 0.34), "concrete_worn", (1.0, 0.96, 0.84), BOTH, step=0.9)
+s.solid((0, 9.9, 0), (5.28, 2.56, 0.38))
 for z in (-0.176, 0.176):
     s.box((0, 11.0, z), (5.18, 0.30, 0.012), PAINT, BLUE, BOTH, step=1.5)
     s.box((0, 8.78, z), (5.18, 0.24, 0.012), PAINT, RED, BOTH, step=1.5)
@@ -571,6 +590,7 @@ for z in (-0.176, 0.176):
 for x in (-2.62, 2.62):
     s.box((x, 9.9, 0), (0.08, 2.6, 0.42), RUST, lods=BOTH, step=2)
 s.box((0.0, 7.75, 0), (2.9, 1.15, 0.16), PAINT, (0.20, 0.24, 0.28), BOTH, step=0.8)
+s.solid((0.0, 7.75, 0), (2.9, 1.15, 0.18))
 s.box((0, 7.75, -0.086), (2.6, 0.9, 0.008), ENAMEL, (0.86, 0.84, 0.74), NEAR, step=0.8)
 for k in range(2):
     letters(s, ("GASOIL", "AGUA")[k], (0.55, 7.95 - 0.40 * k, -0.092), 0.24, tint=(0.16, 0.16, 0.18), deep=0.005) if k == 0 else letters(s, "BAR", (0.92, 7.55, -0.092), 0.24, tint=(0.16, 0.16, 0.18), deep=0.005)
@@ -587,8 +607,8 @@ car(s, "sedan", seed=41, doors=(("l", 0.95),), glass=0.6)
 s.pop()
 s.push(5.7, 0.06, -9.3, math.pi + 0.05)
 car(s, "pickup", (0.74, 0.26, 0.17), seed=43, glass=0.7)
-crate(s, 0.35, 0.62, 1.1, (0.7, 0.5, 0.6), 0.2, solid=False)
-crate(s, -0.38, 0.62, 1.8, (0.6, 0.62, 0.55), -0.1, solid=False)
+crate(s, 0.35, 0.62, 1.1, (0.7, 0.5, 0.6), 0.2, solid=True)
+crate(s, -0.38, 0.62, 1.8, (0.6, 0.62, 0.55), -0.1, solid=True)
 suitcase(s, -0.4, 0.62, 1.05, 0.5, (0.6, 0.24, 0.42), (0.34, 0.40, 0.36))
 s.pop()
 s.chunk("c15")
