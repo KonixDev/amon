@@ -19,7 +19,8 @@
 
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+SCRIPT="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+cd "$(dirname "$SCRIPT")/.."
 
 MODE="${1:-fast}"
 case "$MODE" in
@@ -109,26 +110,54 @@ HEAD_SHA="$(git rev-parse HEAD)"
 PASS_DIR="$(cd "$(git rev-parse --git-common-dir)" && pwd)/ci-local-pass.d"
 CLEAN_START=0
 if is_clean; then CLEAN_START=1; fi
-# Una corrida en rojo después de una en verde no puede dejar en pie la constancia vieja.
-rm -f "$PASS_DIR/$HEAD_SHA"
 
+CHANGED=""
 if [ "$MODE" = fast ]; then
   # Diff contra la base: lo commiteado desde la base más lo que haya sin commitear (para probar antes de commitear).
   # CI_LOCAL_BASE permite probar contra otra referencia.
   BASE="${CI_LOCAL_BASE:-}"
-  if [ -z "$BASE" ]; then
+  if [ -n "$BASE" ]; then
+    if ! git rev-parse --verify -q "$BASE^{commit}" >/dev/null 2>&1; then
+      echo "ci-local: CI_LOCAL_BASE='$BASE' no es una referencia válida" >&2
+      exit 2
+    fi
+  else
     for ref in origin/main main; do
-      if git rev-parse --verify -q "$ref" >/dev/null 2>&1; then BASE="$ref"; break; fi
+      if git rev-parse --verify -q "$ref^{commit}" >/dev/null 2>&1; then BASE="$ref"; break; fi
     done
   fi
-  CHANGED="$( {
-    if [ -n "$BASE" ]; then git diff --name-only "$BASE"...HEAD 2>/dev/null || true; fi
-    git diff --name-only HEAD 2>/dev/null || true
-    git ls-files --others --exclude-standard 2>/dev/null || true
-  } | sed '/^$/d' | sort -u )"
+  if [ -z "$BASE" ]; then
+    printf "${DIM}→ no encontré origin/main ni main para comparar el diff: corro el pipeline completo${RESET}\n"
+    MODE=full
+  else
+    if ! from_base="$(git diff --name-only --no-renames "$BASE"...HEAD)"; then
+      echo "ci-local: no pude comparar HEAD con $BASE" >&2
+      exit 2
+    fi
+    if ! working="$(git diff --name-only --no-renames HEAD)"; then
+      echo "ci-local: no pude leer el diff de trabajo" >&2
+      exit 2
+    fi
+    untracked="$(git ls-files --others --exclude-standard)"
+    CHANGED="$(printf '%s\n%s\n%s\n' "$from_base" "$working" "$untracked" | sed '/^$/d' | sort -u)"
+  fi
+fi
 
+# Una corrida en rojo después de una en verde no puede dejar en pie la constancia vieja; pero un fast verde no baja
+# una constancia full que ya tenía el mismo SHA.
+EXISTING_LEVEL=""
+if [ -f "$PASS_DIR/$HEAD_SHA" ]; then
+  existing_sha=""; existing_level=""
+  read -r existing_sha existing_level < "$PASS_DIR/$HEAD_SHA" || true
+  if [ "$existing_sha" = "$HEAD_SHA" ]; then EXISTING_LEVEL="${existing_level:-fast}"; fi
+fi
+KEEP_FULL=0
+if [ "$MODE" = fast ] && [ "$EXISTING_LEVEL" = full ]; then KEEP_FULL=1; fi
+if [ "$KEEP_FULL" -eq 0 ]; then rm -f "$PASS_DIR/$HEAD_SHA"; fi
+
+if [ "$MODE" = fast ]; then
   changed_matches() {
-    [ -n "$CHANGED" ] && printf '%s\n' "$CHANGED" | grep -Eq "$1"
+    [ -n "$CHANGED" ] && grep -Eq "$1" <<<"$CHANGED"
   }
 
   blood_changed() {
@@ -136,11 +165,15 @@ if [ "$MODE" = fast ]; then
   }
 
   # Tocar la configuración, el tooling del CI o las dependencias afecta a todo: corre el pipeline completo.
-  if changed_matches '(^|/)(package\.json|tsconfig\.json|bun\.lock)$|^\.github/|^blood/workspace\.blood$'; then
+  if changed_matches '(^|/)(package\.json|tsconfig\.json|bun\.lock)$|^\.github/|^blood/(workspace\.blood|package\.lock|scripts/blood\.sh)$'; then
     printf "${DIM}→ el diff toca configuración, dependencias o el CI: corro el pipeline completo${RESET}\n"
-    exec bash "$0" full
+    MODE=full
+    KEEP_FULL=0
+    rm -f "$PASS_DIR/$HEAD_SHA"
   fi
+fi
 
+if [ "$MODE" = fast ]; then
   step "dependencias (lockfile congelado)" bun install --frozen-lockfile
   if changed_matches '^scripts/ci-local\.sh$'; then
     step "sintaxis de ci-local.sh" bash -n scripts/ci-local.sh
@@ -154,7 +187,9 @@ if [ "$MODE" = fast ]; then
   if blood_changed; then
     step "Blood: tipos" with_db check blood/scripts/blood.sh check
 
-    # Paquetes de Blood afectados: cada carpeta de primer nivel bajo blood/ con package.blood y algún .blood tocado.
+    # Paquetes de Blood afectados: cada miembro del workspace con package.blood y algún .blood tocado. `mundo` no es
+    # miembro (se compila y verifica por los casos golden) y los paquetes con más de 500 tests piden --all-reaching.
+    workspace_members="$(sed -n '/members:[[:space:]]*\[/,/\]/p' blood/workspace.blood | grep -o '"[^"]*"' | tr -d '"' || true)"
     blood_pkgs=""
     while IFS= read -r file; do
       [ -n "$file" ] || continue
@@ -166,6 +201,7 @@ if [ "$MODE" = fast ]; then
       folder="${rest%%/*}"
       manifest="blood/$folder/package.blood"
       [ -f "$manifest" ] || continue
+      grep -qx "$folder" <<<"$workspace_members" || continue
       pkg="$(sed -nE 's/^[[:space:]]*name:[[:space:]]*"([^"]+)".*/\1/p' "$manifest" | head -1)"
       [ -n "$pkg" ] || continue
       case " $blood_pkgs " in *" $pkg "*) ;; *) blood_pkgs="${blood_pkgs:+$blood_pkgs }$pkg" ;; esac
@@ -173,7 +209,7 @@ if [ "$MODE" = fast ]; then
 $(printf '%s\n' "$CHANGED")
 EOF
     for pkg in $blood_pkgs; do
-      step "Blood: tests $pkg" with_db "test-$pkg" blood/scripts/blood.sh test "$pkg"
+      step "Blood: tests $pkg" with_db "test-$pkg" blood/scripts/blood.sh test "$pkg" --all-reaching
     done
   fi
 
@@ -193,7 +229,7 @@ EOF
   if [ "$gl_changed" = 1 ] || changed_matches '^blood/nature/.*\.(blood|ts|txt)$'; then
     step "Blood: simulado de nature" with_db mock-nature bun blood/nature/pruebas/simulado.ts "$LOGS/glsl-nature"
   fi
-  if [ "$gl_changed" = 1 ] || changed_matches '^blood/entities/.*\.(blood|ts)$'; then
+  if [ "$gl_changed" = 1 ] || changed_matches '^blood/entities/.*\.(blood|ts|txt)$'; then
     step "Blood: simulado de entities" with_db mock-entities bun blood/entities/demo/simulado.ts "$LOGS/glsl-entities"
   fi
 
@@ -262,9 +298,17 @@ else
 fi
 
 if [ "$CLEAN_START" -eq 1 ] && is_clean && [ "$(git rev-parse HEAD)" = "$HEAD_SHA" ]; then
-  mkdir -p "$PASS_DIR"
-  printf '%s %s\n' "$HEAD_SHA" "$MODE" > "$PASS_DIR/$HEAD_SHA"
-  printf 'Constancia: %s %s\n' "$HEAD_SHA" "$MODE"
+  if [ "$KEEP_FULL" -eq 1 ]; then
+    printf 'Constancia: %s full (se mantiene; fast no la baja)\n' "$HEAD_SHA"
+  else
+    mkdir -p "$PASS_DIR"
+    printf '%s %s\n' "$HEAD_SHA" "$MODE" > "$PASS_DIR/$HEAD_SHA"
+    printf 'Constancia: %s %s\n' "$HEAD_SHA" "$MODE"
+  fi
 else
-  printf 'Sin constancia: hay cambios sin commitear o HEAD cambió, así que esta corrida no vale para %s\n' "$HEAD_SHA"
+  if [ "$KEEP_FULL" -eq 1 ]; then
+    printf 'Sin constancia nueva: hay cambios sin commitear o HEAD cambió; se mantiene la constancia full de %s\n' "$HEAD_SHA"
+  else
+    printf 'Sin constancia: hay cambios sin commitear o HEAD cambió, así que esta corrida no vale para %s\n' "$HEAD_SHA"
+  fi
 fi
