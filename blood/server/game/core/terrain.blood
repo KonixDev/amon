@@ -33,6 +33,9 @@ pub struct LoadedSector {
     /// Colliders ordenados por cuadro: los del cuadro b son `colliders[start[b] .. start[b + 1])`.
     pub start: Vec<u32>
     pub colliders: Vec<amon.sim.Collider>
+    /// Follaje ordenado por cuadro de 8 m: los del cuadro b son `foliage[foliage_start[b] .. foliage_start[b + 1])`.
+    pub foliage_start: Vec<u32>
+    pub foliage: Vec<amon.sim.Foliage>
     pub bushes: Vec<u32>
     /// Vuelta y orden en que se lo pidió por última vez.
     pub used_at: u64
@@ -60,6 +63,8 @@ pub struct Terrain {
     pub wanted: Vec<Wanted>
     /// El collider más ancho cargado: cuánto hay que agrandar la búsqueda.
     pub max_reach: f64
+    /// El follaje más ancho cargado: cuánto agrandar el recorrido de `foliage_cover`.
+    pub max_foliage_reach: f64
     pub max_sectors: u64
     /// Sectores que genera `pump` como mucho, además del tiempo: en el navegador no hay reloj con qué medirlo.
     pub per_turn: u32 = 4294967295
@@ -81,7 +86,7 @@ pub fn Terrain.new(move world: amon.worldgen.World, max_players: u32) -> Terrain
     Terrain {
         sites: move sites, caves: move caves,
         world: move world, half: size.to_f64() / 2.0, per_side: per_side.to_i64(), depleted: Set.new(), slots: Vec.filled(per_side * per_side, 0),
-        sectors: [], built: Table.new(), built_grid: Grid.new(16.0), wanted: [], max_reach: 0.0, max_sectors: sector_limit(max_players, size),
+        sectors: [], built: Table.new(), built_grid: Grid.new(16.0), wanted: [], max_reach: 0.0, max_foliage_reach: 0.0, max_sectors: sector_limit(max_players, size),
         round: 0, touches: 0, found: [],
     }
 }
@@ -163,6 +168,52 @@ impl amon.sim.CollisionWorld for Terrain {
                 }
             }
         }
+    }
+    fn foliage_cover(mut w: Terrain, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) -> f64 {
+        if w.max_foliage_reach <= 0.0 { return 0.0 }
+        let sdx = x1 - x0
+        let sdy = y1 - y0
+        let sdz = z1 - z0
+        let dist_sq = sdx * sdx + sdy * sdy + sdz * sdz
+        if !(dist_sq >= 0.01) { return 0.0 }
+        let ray = amon.sim.ray_between(x0, y0, z0, x1, y1, z1)
+        let reach = w.max_foliage_reach
+        let last = w.per_side * BINS - 1
+        let bx0 = clamp_bin(((x0.min(x1) - reach + w.half) / BIN).floor(), last)
+        let bz0 = clamp_bin(((z0.min(z1) - reach + w.half) / BIN).floor(), last)
+        let bx1 = clamp_bin(((x0.max(x1) + reach + w.half) / BIN).floor(), last)
+        let bz1 = clamp_bin(((z0.max(z1) + reach + w.half) / BIN).floor(), last)
+        // Mitad de diagonal de un bin de 8 m es 4·√2 ≈ 5,66 m.
+        let limit = 5.7 + reach
+        let limit_sq = limit * limit
+        let flat_sq = sdx * sdx + sdz * sdz
+        let all = w.depleted.is_empty()
+        let total: f64 = 0.0
+        for bz in bz0..=bz1 {
+            let cz = (bz.to_f64() + 0.5) * BIN - w.half
+            let pz = cz - z0
+            let sz = bz / BINS
+            for bx in bx0..=bx1 {
+                let cx = (bx.to_f64() + 0.5) * BIN - w.half
+                let px = cx - x0
+                let t = if flat_sq > 1e-12 { ((px * sdx + pz * sdz) / flat_sq).max(0.0).min(1.0) } else { 0.0 }
+                let ex = px - sdx * t
+                let ez = pz - sdz * t
+                if ex * ex + ez * ez > limit_sq { continue }
+                let sx = bx / BINS
+                let .Some(slot) = w.slot((sz * w.per_side + sx).to_u64()) else { continue }
+                let bin = ((bz - sz * BINS) * BINS + bx - sx * BINS).to_u64()
+                let from = w.sectors[slot].foliage_start[bin].to_u64()
+                let to = w.sectors[slot].foliage_start[bin + 1].to_u64()
+                for i in from..to {
+                    let f = w.sectors[slot].foliage[i]
+                    if !all && w.depleted.contains(f.id) { continue }
+                    total += amon.sim.ray_foliage_cover(ray, f)
+                    if total >= 1.0 { return 1.0 }
+                }
+            }
+        }
+        total.min(1.0)
     }
 }
 
@@ -347,10 +398,14 @@ priv fn Terrain.load(mut t: Terrain, index: u32) {
     let bin_of: Vec<u32> = []
     let loose: Vec<amon.sim.Collider> = []
     let start: Vec<u32> = Vec.filled(65, 0)
+    let foliage_bin_of: Vec<u32> = []
+    let loose_foliage: Vec<amon.sim.Foliage> = []
+    let foliage_start: Vec<u32> = Vec.filled(65, 0)
     for i in 0..sector.props.kind.len() {
+        let res_id = index * 1024 + i.to_u32()
         if sector.props.kind[i] == amon.worldgen.PropKind.BUSH { bushes.push(i.to_u32()) }
         let from = loose.len()
-        amon.sim.prop_colliders_at(sector.props, i, index * 1024 + i.to_u32(), mut loose)
+        amon.sim.prop_colliders_at(sector.props, i, res_id, mut loose)
         for n in from..loose.len() {
             let c = loose[n]
             // Una caja de un acantilado puede tener el centro en el sector de al lado: se guarda en el borde y se la busca de más lejos.
@@ -362,6 +417,16 @@ priv fn Terrain.load(mut t: Terrain, index: u32) {
             bin_of.push(bin)
             start[bin + 1] += 1
         }
+        if amon.sim.prop_foliage_at(sector.props, i, res_id) is .Some(f) {
+            let over = (x0 - f.x).max(f.x - x0 - SECTOR).max((z0 - f.z).max(f.z - z0 - SECTOR)).max(0.0)
+            if f.radius + over > t.max_foliage_reach { t.max_foliage_reach = f.radius + over }
+            let bx = clamp_bin(((f.x - x0) / BIN).floor(), BINS - 1)
+            let bz = clamp_bin(((f.z - z0) / BIN).floor(), BINS - 1)
+            let bin = (bz * BINS + bx).to_u32()
+            foliage_bin_of.push(bin)
+            loose_foliage.push(f)
+            foliage_start[bin + 1] += 1
+        }
     }
     for b in 0u64..64 { start[b + 1] += start[b] }
     let next = start.clone()
@@ -371,9 +436,17 @@ priv fn Terrain.load(mut t: Terrain, index: u32) {
         colliders[next[bin]] = loose[i]
         next[bin] += 1
     }
+    for b in 0u64..64 { foliage_start[b + 1] += foliage_start[b] }
+    let foliage_next = foliage_start.clone()
+    let foliage = loose_foliage.clone()
+    for i in 0..loose_foliage.len() {
+        let bin = foliage_bin_of[i]
+        foliage[foliage_next[bin]] = loose_foliage[i]
+        foliage_next[bin] += 1
+    }
     t.touches += 1
     let amon.worldgen.Sector { heights, props, .. } = move sector
-    t.sectors.push(LoadedSector { index, heights, props, start, colliders, bushes, used_at: t.round, order: t.touches })
+    t.sectors.push(LoadedSector { index, heights, props, start, colliders, foliage_start, foliage, bushes, used_at: t.round, order: t.touches })
     t.slots[index] = t.sectors.len().to_u32()
     t.evict()
 }
