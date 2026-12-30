@@ -1160,9 +1160,8 @@ s.box((0, 2.63, -0.07), (2.82, 0.08, 0.02), PAINT, (0.62, 0.20, 0.14), BOTH, ste
 s.box((0, 1.47, -0.07), (2.82, 0.07, 0.02), PAINT, (0.62, 0.20, 0.14), BOTH, step=1.2)
 letters(s, "FARO", (0, 2.28, -0.082), 0.44, wide=0.40, thick=0.16, mat="whitewash", tint=(0.94, 0.90, 0.78), deep=0.012, lods=BOTH)
 letters(s, "CABO NORTE", (0, 1.82, -0.082), 0.17, wide=0.15, thick=0.19, mat="whitewash", tint=(0.94, 0.90, 0.78), deep=0.010, lods=BOTH)
-s.lantern(0.0, 3.28, -0.20, arm=(0.0, 0.30), reach=12.0)
+s.lantern(0.0, 2.93, -0.20, arm=(0.0, 0.28), reach=12.0)
 s.tube((0, 2.9, 0.08), (0, 3.35, 0.08), 0.045, sides=8, mat="metal_rust")
-s.tube((0, 3.33, 0.08), (0, 3.33, -0.20), 0.03, sides=6, mat="metal_rust", lods=NEAR)
 s.pop()
 # Mástil: bandera de dos colores propia del faro, deshilachada en la punta.
 for k in range(6):
@@ -1197,7 +1196,7 @@ for px, pz, ph in ((-4.6, -14.6, 3.5), (8.9, -13.4, 3.7), (-12.5, 10.8, 3.4), (1
     s.tube((0, 0.2, 0), (0, ph, 0), 0.055, 0.038, sides=10, mat="metal_rust", rows=2)
     s.beam((0, ph - 0.12, 0), (0.52, ph - 0.04, 0), 0.045, 0.045, "metal_rust")
     s.beam((0, ph - 0.72, 0), (0.38, ph - 0.10, 0), 0.025, 0.025, "metal_rust", lods=NEAR)
-    s.lantern(0.52, ph - 0.10, 0.0, reach=12.0)
+    s.lantern(0.52, ph - 0.46, 0.0, reach=12.0)
     s.solid((0, 0.2, 0), (0.36, 0.42, 0.36))
     s.pop()
 # Pila de leña y hachuela junto a la casa; pallets, cajones y bidones junto a la grúa.
@@ -1206,13 +1205,12 @@ for row in range(4):
     for k in range(5 - row):
         s.box((-11.6 + 0.25 * row + 0.035 * k, 0.12 + row * 0.17, 8.9), (0.24, 0.15, 1.25), "planks_weathered", s.tint(0.16, 0.72), BOTH if row == 3 else NEAR, step=2)
 s.beam((-11.6, 0.02, 8.28), (-11.6, 0.08, 9.52), 0.16, 0.12, "timber_dark", lods=NEAR)
-s.beam((-11.6, 0.02, 8.28), (-11.6, 0.08, 9.52), 0.16, 0.12, "timber_dark", lods=NEAR)
 s.solid((-11.55, 0.34, 8.9), (1.15, 0.68, 1.3))
 s.tube((-10.55, 0.02, 8.55), (-10.55, 0.48, 8.55), 0.26, sides=14, mat="timber_dark")
 s.beam((-10.75, 0.46, 8.55), (-10.48, 0.78, 8.62), 0.025, 0.11, "metal_rust", lods=NEAR)
 pallet(s, 3.6, 16.6, 3, 0.3)
-crate(s, 3.7, 0.0, 17.45, (0.8, 0.62, 0.66), 0.15, (0.70, 0.64, 0.52))
-crate(s, 3.78, 1.0, 17.4, (0.52, 0.44, 0.48), 0.2)
+crate(s, 3.7, 0.0, 17.7, (0.8, 0.62, 0.66), 0.15, (0.70, 0.64, 0.52))
+crate(s, 3.76, 0.62, 17.68, (0.52, 0.44, 0.48), 0.2)
 s.drum(4.75, 16.5, mat="metal_painted", tint=(0.44, 0.52, 0.58))
 s.drum(4.8, 17.15, mat="metal_rust", tint=(0.68, 0.38, 0.28))
 for k in range(2):
@@ -1230,7 +1228,7 @@ skin(s, web, [i / 7 for i in range(8)], [i / 4 for i in range(5)], "canvas_worn"
 for k in range(3):
     s.tube((-0.8 + 0.65 * k, 1.5, 0.07), (-0.76 + 0.65 * k, 0.9 - 0.1 * (k % 2), 0.13), 0.018, sides=5, mat="planks_weathered", tint=(0.82, 0.72, 0.48), lods=NEAR)
 s.pop()
-s.push(-0.35, 0, 20.35)
+s.push(-1.55, 0, 20.35)
 for sx in (-1.15, 1.15):
     s.tube((sx, -0.4, 0), (sx, 1.15, 0), 0.13, 0.09, sides=10, mat="timber_dark", rows=2)
     s.tube((sx, 1.15, 0), (sx, 1.28, 0), 0.18, 0.12, sides=12, mat="metal_rust")

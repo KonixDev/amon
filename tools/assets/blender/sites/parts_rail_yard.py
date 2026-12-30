@@ -711,41 +711,41 @@ def station_life(s):
     s.pop()
     # Faroles del andén: cuatro postes de hierro con brazo hacia la vía.
     s.chunk("c25")
-    for z in (-9.55, -3.7, 3.8, 7.9):
-        x = 2.0
+    for z in (-7.9, -3.7, 3.8, 7.9):
+        x = 1.86
         s.box((x, FLOOR + 0.13, z), (0.30, 0.26, 0.30), "concrete_mossy", s.tint(0.06, 0.86), BOTH, step=0.5)
-        s.tube((x, FLOOR + 0.15, z), (x, FLOOR + 3.55, z), 0.070, 0.048, sides=10, mat=IRON, tint=(0.42, 0.40, 0.36), rows=2)
-        s.beam((x, FLOOR + 3.46, z), (x + 0.46, FLOOR + 3.5, z), 0.045, 0.045, IRON, (0.42, 0.40, 0.36))
-        s.beam((x, FLOOR + 2.95, z), (x + 0.34, FLOOR + 3.44, z), 0.024, 0.024, IRON, (0.42, 0.40, 0.36), lods=NEAR)
-        s.lantern(x + 0.46, FLOOR + 3.36, z, arm=(-0.46, 0.0), reach=13.0)
+        s.tube((x, FLOOR + 0.15, z), (x, FLOOR + 3.62, z), 0.070, 0.048, sides=10, mat=IRON, tint=(0.42, 0.40, 0.36), rows=2)
+        s.beam((x, FLOOR + 3.05, z), (x - 0.30, FLOOR + 3.54, z), 0.024, 0.024, IRON, (0.42, 0.40, 0.36), lods=NEAR)
+        s.lantern(x - 0.43, FLOOR + 3.18, z, arm=(0.43, 0.0), reach=13.0, color=0xFFB561)
         s.solid((x, FLOOR + 0.4, z), (0.30, 0.8, 0.30))
     # Banco de listones contra la pared, a la vista del andén.
     s.chunk("c26")
-    for zc in (-3.85, 5.15):
-        x = 4.86
-        for dz in (-0.76, 0.0, 0.76):
-            s.box((x, FLOOR + 0.46, zc + dz), (0.46, 0.055, 0.17), "planks_weathered", s.tint(0.12, 0.86), NEAR)
-            s.box((x + 0.21, FLOOR + 0.74, zc + dz), (0.055, 0.17, 0.12), "planks_weathered", s.tint(0.12, 0.82), NEAR)
-            s.beam((x - 0.16, FLOOR, zc + dz), (x - 0.16, FLOOR + 0.44, zc + dz), 0.09, 0.055, IRON, (0.36, 0.34, 0.32), lods=NEAR)
-            s.beam((x + 0.18, FLOOR, zc + dz), (x + 0.18, FLOOR + 0.86, zc + dz), 0.09, 0.055, IRON, (0.36, 0.34, 0.32), lods=NEAR)
-        s.beam((x, FLOOR + 0.53, zc - 0.84), (x, FLOOR + 0.53, zc + 0.84), 0.05, 0.07, IRON, (0.38, 0.36, 0.34), lods=NEAR)
-        s.solid((x, FLOOR + 0.26, zc), (0.54, 0.54, 1.82))
+    x, zc = 4.86, -6.1
+    for dz in (-0.72, 0.72):
+        s.beam((x - 0.16, FLOOR, zc + dz), (x - 0.16, FLOOR + 0.42, zc + dz), 0.09, 0.055, IRON, (0.36, 0.34, 0.32), lods=NEAR)
+        s.beam((x + 0.18, FLOOR, zc + dz), (x + 0.18, FLOOR + 0.90, zc + dz), 0.09, 0.055, IRON, (0.36, 0.34, 0.32), lods=NEAR)
+        s.beam((x - 0.16, FLOOR + 0.40, zc + dz), (x + 0.18, FLOOR + 0.40, zc + dz), 0.06, 0.05, IRON, (0.36, 0.34, 0.32), lods=NEAR)
+    for dx in (-0.11, 0.11):
+        s.box((x + dx, FLOOR + 0.45, zc), (0.20, 0.055, 1.82), "planks_weathered", s.tint(0.12, 0.86), NEAR)
+    for yy in (FLOOR + 0.68, FLOOR + 0.86):
+        s.box((x + 0.21, yy, zc), (0.055, 0.14, 1.82), "planks_weathered", s.tint(0.12, 0.82), NEAR)
+    s.solid((x, FLOOR + 0.26, zc), (0.54, 0.54, 1.82))
     # Equipaje olvidado en las puntas del andén y un par de bultos junto a la columna.
     s.chunk("c27")
-    crate(s, 4.9, 7.55, FLOOR, 0.44, 0.58, 0.50, 0.08, True, 0.9)
-    crate(s, 4.9, 7.52, FLOOR + 0.58, 0.40, 0.42, 0.44, -0.14, True, 0.84)
-    suitcase(s, 4.88, FLOOR + 0.02, 8.12, 0.8, False, 0.95)
+    crate(s, 4.1, 8.15, FLOOR, 0.44, 0.58, 0.50, 0.08, True, 0.9)
+    crate(s, 4.1, 8.13, FLOOR + 0.58, 0.40, 0.42, 0.44, -0.14, True, 0.84)
+    suitcase(s, 4.18, FLOOR + 0.02, 8.72, 0.8, False, 0.95)
     # En el patio: estiba de durmientes, tambores, pallets y un carro de equipajes.
     s.chunk("c28")
     for i in range(3):
         for k in range(3):
             s.box((14.4 + 0.28 * i, 0.10 + 0.17 * k, -8.2 + 0.02 * i), (0.26, 0.16, 2.2), "wood_sleeper", s.tint(0.14, 0.72), BOTH if k == 2 else NEAR, step=2.6)
-    s.solid((14.55, 0.28, -7.7), (0.95, 0.56, 2.2))
+    s.solid((14.68, 0.28, -8.2), (0.95, 0.56, 2.2))
     pallet(s, 16.0, -9.2, 3, 0.25)
-    crate(s, 16.1, -9.0, 0.0, 0.9, 0.68, 0.72, 0.15, True, 0.92)
-    crate(s, 16.15, -8.95, 0.68, 0.66, 0.48, 0.58, -0.12, True, 0.84)
+    crate(s, 16.1, -9.0, 0.42, 0.9, 0.68, 0.72, 0.15, True, 0.92)
+    crate(s, 16.15, -8.95, 1.10, 0.66, 0.48, 0.58, -0.12, True, 0.84)
     crate(s, 16.9, -8.3, 0.0, 0.72, 0.56, 0.60, 0.35, True, 0.95)
-    for x, z, lie in ((13.4, -6.7, None), (13.9, -6.4, None), (13.5, -6.15, 0.5), (15.5, -6.2, None)):
+    for x, z, lie in ((13.25, -6.85, None), (14.1, -6.75, None), (13.45, -5.9, 0.5), (15.5, -6.2, None)):
         s.drum(x, z, mat="metal_painted" if x > 14 else "metal_rust", tint=(0.52, 0.42, 0.30) if x > 14 else (0.66, 0.34, 0.26), lying=lie)
     tyres(s, 17.5, -10.3, 4)
     tyres(s, 17.95, -9.6, 2)
