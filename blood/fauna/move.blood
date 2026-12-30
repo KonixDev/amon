@@ -37,6 +37,7 @@ priv fn move_body<W: amon.sim.CollisionWorld>(mut a: Animal, dt: f64, people: Ve
         a.vz = 0.0
         return
     }
+    let staggering = a.stagger_left > 0.0
     let wanted = if a.going { a.want_yaw } else { a.face ?? a.yaw }
     let off = wrap(wanted - a.yaw)
     // Embistiendo casi no dobla; corriendo dobla menos que al paso.
@@ -44,12 +45,12 @@ priv fn move_body<W: amon.sim.CollisionWorld>(mut a: Animal, dt: f64, people: Ve
     let yaw = wrap(a.yaw + limit(off, -rate * dt, rate * dt))
     // Para dar la vuelta frena; un quiebre a la carrera, casi nada.
     let hold = if a.speed > st.run * 0.4 { limit(1.45 - off.abs() * 0.5, 0.3, 1.0) } else { limit(1.25 - off.abs() * 0.75, 0.12, 1.0) }
-    let aim = if a.going { a.want_speed * hold } else { 0.0 }
+    let aim = if staggering { 0.0 } else if a.going { a.want_speed * hold } else { 0.0 }
     if a.wet > DEEP { aim = least(aim, swim_of(a.kind)) }
     let change = (if aim > a.speed { 7.5 } else { 11.0 }) * dt
     a.speed += limit(aim - a.speed, -change, change)
     if !(a.speed > 0.01) { a.speed = 0.0 }
-    let still = a.speed == 0.0 && off.abs() < 0.01
+    let still = !staggering && a.speed == 0.0 && off.abs() < 0.01
     // Quieto igual se mira cada tanto: pueden construirle encima.
     if still && (tick + a.id.to_u64()) % 12 != 0 && !crowded(a, b, people, work) {
         a.vx = 0.0
@@ -58,7 +59,10 @@ priv fn move_body<W: amon.sim.CollisionWorld>(mut a: Animal, dt: f64, people: Ve
         settle(mut a, start, mut w, b, dt)
         return
     }
-    let distance = a.speed * dt
+    let stagger_scale = if staggering { limit(a.stagger_left / STAGGER_SECONDS, 0.0, 1.0) } else { 0.0 }
+    let kx = if staggering { a.stagger_vx * stagger_scale * dt } else { 0.0 }
+    let kz = if staggering { a.stagger_vz * stagger_scale * dt } else { 0.0 }
+    let distance = if staggering { kx.hypot(kz) } else { a.speed * dt }
     let (ahead, _) = nose_of(b)
     gather(mut work, mut w, a.x, a.y, a.z, ahead + b.radius + distance + 0.3)
     let from_x = a.x
@@ -86,9 +90,14 @@ priv fn move_body<W: amon.sim.CollisionWorld>(mut a: Animal, dt: f64, people: Ve
         let x0 = a.x
         let z0 = a.z
         let before = sunk(work.solids, b, x0, z0, a.yaw)
-        let (sin, cos) = a.yaw.sin_cos()
-        let x = x0 - sin * step
-        let z = z0 - cos * step
+        let (step_x, step_z): (f64, f64) = if staggering {
+            (kx * slow / parts.to_f64(), kz * slow / parts.to_f64())
+        } else {
+            let (sin, cos) = a.yaw.sin_cos()
+            (-sin * step, -cos * step)
+        }
+        let x = x0 + step_x
+        let z = z0 + step_z
         if part == 0 { push_apart(a, b, people, work, dt, mut x, mut z) }
         push_out(work.solids, b, a.yaw, before, dt / parts.to_f64(), mut x, mut z)
         x = limit(x, -edge, edge)
@@ -114,8 +123,8 @@ priv fn move_body<W: amon.sim.CollisionWorld>(mut a: Animal, dt: f64, people: Ve
             next_wet = if wet_at(mut w, x, next, z) is .Some(top) { top - next } else { 0.0 }
             next_floor = most(next, next + next_wet - b.chest.up)
         }
-        // Al agua honda se entra solo para cruzarla; el que ya está, sale para donde sea menos honda.
-        if !a.fords && next_wet > DEEP && next_wet > wet { break }
+        // Al agua honda se entra solo para cruzarla; el retroceso de un golpe nunca mete a un animal al agua honda.
+        if (!a.fords || staggering) && next_wet > DEEP && next_wet > wet { break }
         a.x = x
         a.z = z
         ground = next
@@ -124,7 +133,17 @@ priv fn move_body<W: amon.sim.CollisionWorld>(mut a: Animal, dt: f64, people: Ve
     a.vx = (a.x - from_x) / dt
     a.vz = (a.z - from_z) / dt
     let real = flat(from_x, from_z, a.x, a.z) / dt
-    if real < a.speed * 0.5 { a.speed = most(real, a.speed - 20.0 * dt) }
+    if !staggering && real < a.speed * 0.5 { a.speed = most(real, a.speed - 20.0 * dt) }
+    if staggering {
+        a.stagger_left = most(0.0, a.stagger_left - dt)
+        if a.stagger_left == 0.0 {
+            a.stagger_vx = 0.0
+            a.stagger_vz = 0.0
+            if a.act == amon.protocol.AnimalAct.HURT {
+                a.act = if a.mode == .Flee { amon.protocol.AnimalAct.FLEE } else { amon.protocol.AnimalAct.NONE }
+            }
+        }
+    }
     settle(mut a, ground, mut w, b, dt)
 }
 
@@ -413,7 +432,7 @@ priv fn mind_water<W: amon.sim.CollisionWorld>(mut a: Animal, prey: u32, people:
     let .Some(to) = a.shore else { return }
     go(mut a, to.x, to.z, stats_of(a.kind).trot)
     a.fords = true
-    a.act = amon.protocol.AnimalAct.NONE
+    a.act = if a.mode == .Flee { amon.protocol.AnimalAct.FLEE } else { amon.protocol.AnimalAct.NONE }
 }
 
 /// Lo que deja andar el terreno: ni barrancos ni agua honda, salvo para cruzarla. Devuelve metros y si hay que nadar.

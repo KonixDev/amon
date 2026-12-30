@@ -239,6 +239,7 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
                 streak: g.hit_streak,
             })
             if fresh || killed {
+                if killed { g.last_kill_xp_at = now }
                 let xp_key = next_key(mut g)
                 let xp_kind: amon.ui.XpKind = if killed { if head { .HeadKill } else { .Kill } } else { .Hit }
                 let points: u16 = match xp_kind {
@@ -269,6 +270,7 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
             let key = next_key(mut g)
             g.ui.hurt.push(amon.ui.HurtMark { key, until: now + 1200.0, angle: from_yaw - g.controls.yaw, damage: damage.to_u32() })
             keep_last(mut g.ui.hurt, 4)
+            g.ui.hurt_flash = .Some(amon.ui.HurtFlash { key: next_key(mut g), until: now + HURT_FLASH_MS, damage: damage.to_u32() })
             g.ui.busy = amon.ui.busy_after_hurt(g.ui.busy)
             g.play_hit(Sound.HURT, now, .None)
         }
@@ -289,6 +291,13 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
             let key = next_key(mut g)
             g.ui.feed.push(amon.ui.FeedLine { key, until: now + 8000.0, killer: killer.clone(), victim: victim.clone(), item })
             keep_last(mut g.ui.feed, 5)
+            // Respaldo de XP si una baja propia (ej. sangrado o explosivo) llegó por registro sin `HitConfirm(killed)` reciente.
+            if !g.own_name.is_empty() && killer == g.own_name && victim != g.own_name && now - g.last_kill_xp_at > KILL_FEED_DEDUP_MS {
+                g.last_kill_xp_at = now
+                let xp_key = next_key(mut g)
+                g.ui.xp_floats.push(amon.ui.XpFloat { key: xp_key, until: now + XP_FLOAT_MS, points: XP_KILL, kind: .Kill })
+                keep_last(mut g.ui.xp_floats, MAX_XP_FLOATS)
+            }
         }
         .ChatMsg { from, text, kind } => {
             let key = next_key(mut g)
@@ -310,6 +319,21 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
                 let key = next_key(mut g)
                 g.ui.gathered.push(amon.ui.Gathered { key, until: now + 3500.0, item, count: count.to_u32() })
                 keep_last(mut g.ui.gathered, 5)
+            }
+            if count > 0 {
+                let fly_key = next_key(mut g)
+                let ox: [i8; 6] = [-7, 5, -3, 8, -5, 3]
+                let oy: [i8; 6] = [-4, 2, -6, 1, 4, -2]
+                let pick = (fly_key % 6).to_u64()
+                g.ui.gather_flies.push(amon.ui.GatherFly {
+                    key: fly_key,
+                    until: now + GATHER_FLY_MS,
+                    item,
+                    count: count.to_u32(),
+                    origin_x: ox[pick],
+                    origin_y: oy[pick],
+                })
+                keep_last(mut g.ui.gather_flies, MAX_GATHER_FLIES)
             }
             g.sounds.play(Sound.PICKUP, .None, 0.7)
         }
@@ -436,10 +460,12 @@ pub fn Game.impact(mut g: Game, hit: Struck, now: f64) {
     if !is_near_world(pos) { return }
     g.shake_prop(hit)
     let patch = ground_patch(mut g.scene.world, pos.x, pos.y, pos.z)
+    let harvest = hit.carves && (kind == amon.protocol.ImpactKind.WOOD || kind == amon.protocol.ImpactKind.STONE || kind == amon.protocol.ImpactKind.METAL)
     for e in mut g.entities {
         e.set_patch(patch)
         e.set_ore(hit.prop)
         e.impact(kind, pos.x, pos.y, pos.z)
+        if harvest { e.harvest_sparks(kind, pos.x, pos.y, pos.z) }
     }
     if kind != amon.protocol.ImpactKind.EXPLOSION {
         g.play_hit(hit_sound(kind), now, .Some(pos))
@@ -489,6 +515,10 @@ priv fn Game.die(mut g: Game, move death: amon.ui.DeathInfo, now: f64) {
     g.ui.hit = .None
     g.ui.xp_floats.clear()
     g.ui.tool_upgrade = .None
+    g.ui.gather_flies.clear()
+    g.ui.rhythm = .None
+    g.ui.hurt_flash = .None
+    g.last_kill_xp_at = LONG_AGO
     g.ui.busy = .None
     g.ui.build = .None
     g.ui.target = .None

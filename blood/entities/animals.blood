@@ -179,6 +179,9 @@ pub struct Beast {
     dead: bool = false
     act: u8 = 0
     hurt: bool = false
+    /// Tiempo restante del destello rojo de impacto (s) y nivel persistente de herida visible (0..1).
+    pub hurt_flash: f64 = 0.0
+    pub wound: f64 = 0.0
     strike: bool = false
     lying: Option<amon.gfx.Quat> = .None
     /// Tiempo que falta contar cuando de lejos se saltea cuadros.
@@ -262,6 +265,10 @@ pub fn paddle_of(speed: f64) -> f64 { 0.75 + (speed * 0.2).min(0.6) }
 /// Qué ciclo va a esa velocidad y a qué ritmo. `act` manda cuando está quieto.
 pub fn gait_of(kind: u64, speed: f64, act: u8) -> (u64, f64) {
     let pace = ANIMAL_PACE[kind]
+    if act == amon.protocol.AnimalAct.FLEE {
+        if speed > 0.18 { return (A_RUN, (speed / pace[2]).max(0.95).min(1.85)) }
+        return (A_ALERT, 1.2)
+    }
     if act == amon.protocol.AnimalAct.STALK && speed < pace[3] * 3.2 {
         if speed > 0.08 { return (A_STALK, (speed / pace[3]).max(0.5).min(2.2)) }
         return (A_ALERT, 0.6)
@@ -302,7 +309,18 @@ priv fn Beast.step(mut b: Beast, breed: Breed, dt: f64) {
     b.turn = b.turn.wrapping_add(1)
     let act = b.view.item
     let struck = act == amon.protocol.AnimalAct.ATTACK && (b.act != act || !(b.figure.actions[A_ATTACK].running() || b.figure.actions[A_SNAP].running()))
+    if act == amon.protocol.AnimalAct.HURT && !dead {
+        if b.act != act {
+            b.hurt = true
+            b.hurt_flash = 0.45
+            b.wound = (b.wound + 0.38).min(1.0)
+        } else if b.hurt_flash < 0.18 {
+            b.hurt_flash = 0.22
+        }
+    }
     b.act = act
+    b.hurt_flash = (b.hurt_flash - dt).max(0.0)
+    if !dead { b.wound = (b.wound - dt * 0.015).max(0.0) }
     let swims = b.has(amon.protocol.PlayerFlag.IN_WATER)
     let (wanted, rate) = if swims { (A_SWIM, paddle_of(b.speed)) } else { gait_of(b.kind, b.speed, act) }
     // Un clip que ese animal no tiene cae en el de estar quieto.
@@ -340,8 +358,18 @@ priv fn Beast.place(b: Beast) -> amon.gfx.Mat4 {
     let feet = amon.gfx.vec3(b.view.x, b.view.y, b.view.z)
     let size = amon.gfx.vec3(b.size, b.size, b.size)
     if b.dead && b.lying is .Some(q) { return amon.gfx.Mat4.compose(feet, q.mul(yaw), size) }
-    // El frente es −Z: girar para adelante alrededor de X levanta la cabeza.
-    amon.gfx.Mat4.compose(feet, yaw.mul(amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(1.0, 0.0, 0.0), b.view.pitch)), size)
+    // El frente es −Z: girar para adelante alrededor de X levanta la cabeza. Al acusa impacto levanta apenas el lomo.
+    let recoil = if !b.dead && b.hurt_flash > 0.0 { 0.14 * ((b.hurt_flash / 0.45).min(1.0) * std.f64.PI).sin() } else { 0.0 }
+    amon.gfx.Mat4.compose(feet, yaw.mul(amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(1.0, 0.0, 0.0), b.view.pitch + recoil)), size)
+}
+
+/// Tinte rojizo de impacto y herida persistente sobre el pelaje (sin asignaciones).
+pub fn Beast.tint(b: Beast) -> [f32; 4] {
+    let flash = (b.hurt_flash / 0.45).max(0.0).min(1.0)
+    let mark = b.wound.max(0.0).min(1.0)
+    let r = (1.0 + 0.55 * flash + 0.18 * mark).to_f32()
+    let gb = (1.0 - 0.58 * flash - 0.34 * mark).max(0.22).to_f32()
+    [b.tone[0] * r, b.tone[1] * gb, b.tone[2] * gb, b.tone[3]]
 }
 
 /// Capas para esa distancia.
@@ -372,13 +400,14 @@ priv fn Beast.draw(b: Beast, mut r: amon.gfx.Renderer, breed: Breed) needs { amo
     let layers = if seen { fur_layers(preset, far) } else { 0 }
     let long = FUR_LENGTH[b.kind].to_f32()
     let comb = FUR_COMB[b.kind].to_f32()
+    let color = b.tint()
     r.push(amon.gfx.Draw {
-        mesh, material: breed.coat, matrix, bones, color: b.tone, extra: [0.0, if layers > 0 { long } else { 0.0 }, comb, 0.0]
+        mesh, material: breed.coat, matrix, bones, color, extra: [0.0, if layers > 0 { long } else { 0.0 }, comb, 0.0]
         visible: seen, cast: amon.gfx.CAST_ALL, cull: false,
     })
     for k in 0..layers {
         let at = ((k + 1).to_f64() / layers.to_f64()).to_f32()
-        r.push(amon.gfx.Draw { mesh, material: breed.fur, matrix, bones, color: b.tone, extra: [at, long, comb, 0.0], order: 1, cull: false })
+        r.push(amon.gfx.Draw { mesh, material: breed.fur, matrix, bones, color, extra: [at, long, comb, 0.0], order: 1, cull: false })
     }
 }
 
@@ -424,11 +453,15 @@ pub fn Wildlife.clear(mut w: Wildlife) {
     w.beasts.clear()
 }
 
-/// Al más cercano al golpe se le sacude el cuerpo.
+/// Al más cercano al golpe se le sacude el cuerpo y se marca la herida.
 pub fn Wildlife.struck(mut w: Wildlife, x: f64, y: f64, z: f64) {
     for i in 0..w.beasts.len() {
         let v = w.beasts[i].view
-        if (v.x - x).hypot(v.z - z) < ANIMAL_REACH[w.beasts[i].kind] * 0.75 && y > v.y - 0.3 && y < v.y + 2.4 { w.beasts[i].hurt = true }
+        if (v.x - x).hypot(v.z - z) < ANIMAL_REACH[w.beasts[i].kind] * 0.75 && y > v.y - 0.3 && y < v.y + 2.4 {
+            w.beasts[i].hurt = true
+            w.beasts[i].hurt_flash = 0.45
+            w.beasts[i].wound = (w.beasts[i].wound + 0.38).min(1.0)
+        }
     }
 }
 

@@ -161,6 +161,10 @@ pub struct Player {
     kick: f64 = 0.0
     /// Recién le pegaron, y hacia dónde lo empuja (en el mundo, sin altura): lo pone `Entities.impact`.
     hurt: bool = false
+    /// Destello rojizo breve, herida visible persistente (0..1) y stagger corto visual (s).
+    pub hurt_flash: f64 = 0.0
+    pub wound: f64 = 0.0
+    pub stagger: f64 = 0.0
     shoved: amon.gfx.Vec3 = amon.gfx.Vec3 {}
     shoved_for: f64 = 0.0
     /// Lo que hace con las manos.
@@ -245,6 +249,15 @@ pub fn Player.step(mut p: Player, rig: Rig, dt: f64) {
     let armed = amon.game.ranged_of(p.view.item).is_some()
     let hurt = p.hurt && !dead
     p.hurt = false
+    p.hurt_flash = (p.hurt_flash - dt).max(0.0)
+    p.stagger = (p.stagger - dt).max(0.0)
+    if died && !dead {
+        p.wound = 0.0
+        p.hurt_flash = 0.0
+        p.stagger = 0.0
+    } else if !dead {
+        p.wound = (p.wound - dt * 0.02).max(0.0)
+    }
     p.kick = (p.kick - dt * 3.2).max(0.0)
     // De costado: las piernas miran hacia donde va, hasta 60 grados; para atrás, el ciclo va al revés.
     let across = (p.view.yaw.cos() * dx - p.view.yaw.sin() * dz) * direction
@@ -255,7 +268,7 @@ pub fn Player.step(mut p: Player, rig: Rig, dt: f64) {
     let swing = if armed { p.kick * 0.12 } else { 0.0 }
     let turn = p.view.pitch * 0.7 + swing
     let speed = p.speed
-    if p.figure.actions.len() > 0 { pose(mut p.figure, rig, dt, Pose { dead, died, jumping, wanted, blend, raise, speed, direction, turn, hurt: hurt && p.shoved.x * p.view.yaw.sin() + p.shoved.z * p.view.yaw.cos() > -0.2, side: p.side }) }
+    if p.figure.actions.len() > 0 { pose(mut p.figure, rig, dt, Pose { dead, died, jumping, wanted, blend, raise, speed, direction, turn, hurt, side: p.side }) }
     if died && dead && !p.met && p.figure.actions.len() > 0 && rig.clips[DEATH] >= 0 {
         // Ya estaba tirado cuando se lo empezó a ver.
         for i in 0..p.figure.actions.len() { if i != DEATH { p.figure.actions[i].weight = 0.0 } }
@@ -375,11 +388,28 @@ pub fn shown_for_player(item: u8, deed: Deed) -> bool {
     item != amon.protocol.ItemId.NONE && (amon.game.shown_in_hand(item) || (deed.kind == .Use && deed.item == item))
 }
 
+/// Tinte rojizo de impacto y herida visible sobre el cuerpo y la ropa (sin asignaciones).
+pub fn Player.tint(p: Player) -> [f32; 4] {
+    let flash = (p.hurt_flash / 0.42).max(0.0).min(1.0)
+    let mark = p.wound.max(0.0).min(1.0)
+    let r = (1.0 + 0.50 * flash + 0.15 * mark).to_f32()
+    let gb = (1.0 - 0.55 * flash - 0.32 * mark).max(0.25).to_f32()
+    [r, gb, gb, 1.0]
+}
+
+/// Desplazamiento visual breve de stagger que vuelve a la posición real sin alterar física.
+pub fn Player.stagger_offset(p: Player) -> amon.gfx.Vec3 {
+    if p.dead || p.stagger <= 0.0 { return amon.gfx.Vec3 {} }
+    let k = ((p.stagger / 0.28).min(1.0) * std.f64.PI).sin().max(0.0) * 0.18
+    p.shoved.scale(k)
+}
+
 /// `held` = lo que lleva en la mano, si no es un arma de `Rig.arms`; `shape`, el cuerpo que se le ve. Devuelve dónde quedó la empuñadura.
 /// `arrow` = la flecha, para el arco.
 pub fn Player.draw(p: Player, mut r: amon.gfx.Renderer, rig: Rig, wardrobe: Wardrobe, held: Vec<ModelPart>, arrow: Vec<ModelPart>, bodies: Vec<Body>, shape: Shape) -> amon.gfx.Mat4 needs { amon.web.Gl } {
     let v = p.view
-    let feet = amon.gfx.vec3(v.x, v.y, v.z)
+    let feet = amon.gfx.vec3(v.x, v.y, v.z).add(p.stagger_offset())
+    let tint = p.tint()
     // Arrancando se echa adelante y frenando, atrás: gira entero alrededor de los pies.
     let place = amon.gfx.Mat4.compose(feet, p.heft.lean().mul(p.feat.lean()).mul(amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 1.0, 0.0), v.yaw)), ONE)
     if p.dead {
@@ -398,12 +428,12 @@ pub fn Player.draw(p: Player, mut r: amon.gfx.Renderer, rig: Rig, wardrobe: Ward
         if posed < 0 { return grip }
         // El guardia ya viene vestido; y mientras la ropa no llegó, debajo no se esconde nada.
         let worn = if p.rank == 0 && wardrobe.hung() { p.worn } else { [0u8; 4] }
-        bodies[shape.body].draw(mut r, wanted, worn, place, posed, seen)
-        if p.rank == 0 { wardrobe.draw(mut r, rig, p, shape.woman, place, far, seen) }
+        bodies[shape.body].draw(mut r, wanted, worn, place, posed, seen, tint)
+        if p.rank == 0 { wardrobe.draw(mut r, rig, p, shape.woman, place, far, seen, tint) }
     } else {
         // Sin animaciones, el muñeco se acuesta.
         let laid = if p.dead { place.mul(amon.gfx.Mat4.compose(amon.gfx.vec3(0.0, 0.0, 0.0), amon.gfx.Quat.from_euler_xyz(-std.f64.PI / 2.0, 0.0, 0.0), amon.gfx.vec3(1.0, 1.0, 1.0))) } else { place }
-        for part in rig.dummy { r.push(amon.gfx.Draw { mesh: part.mesh, material: part.material, matrix: laid.mul(part.place), cast: amon.gfx.CAST_ALL, lamps: true }) }
+        for part in rig.dummy { r.push(amon.gfx.Draw { mesh: part.mesh, material: part.material, matrix: laid.mul(part.place), color: tint, cast: amon.gfx.CAST_ALL, lamps: true }) }
         grip = laid.mul(rig.grip)
     }
     if p.dead || !shown_for_player(v.item, p.deed) { return grip }
