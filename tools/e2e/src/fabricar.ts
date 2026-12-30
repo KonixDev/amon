@@ -22,24 +22,30 @@ const { x: px, z: pz, away } = findPlace(world)
 const spot = { x: px + away.x * 5, z: pz + away.z * 5 }
 const outward = Math.atan2(-away.x, -away.z)
 
+const BLOOD = Boolean(process.env['AMON_CLIENT'])
+const COAT_SLOT = 13
+const COAT_ITEM = 68 as ItemId
 const kit = createInventory().slice()
 for (const [slot, item, count] of [
   [BOX, ItemId.SmallBox, 1], [FURNACE, ItemId.Furnace, 1], [BENCH, ItemId.Workbench1, 1], [BED, ItemId.SleepingBag, 1], [LANTERN, ItemId.Lantern, 2],
   [LOCK, ItemId.CodeLock, 1], [WOOD, ItemId.Wood, 340], [STONE, ItemId.Stone, 30], [ORE, ItemId.MetalOre, 80], [METAL, ItemId.Metal, 95],
   [SCRAP, ItemId.Scrap, 120], [CLOTH, ItemId.Cloth, 8],
 ] as const) kit[slot] = { item, count, extra: 0 }
+if (BLOOD) kit[COAT_SLOT] = { item: COAT_ITEM, count: 1, extra: 0 }
 
 const own = (slot: number): string => `[data-slot="${slot}"]`
 const box = (slot: number): string => `[data-box="${slot}"]`
+const wornOf = (state: State): readonly number[] => (state as State & { worn?: number[] }).worn ?? []
+
+async function centerOf(page: Page, selector: string): Promise<{ x: number; y: number }> {
+  const at = await page.locator(selector).boundingBox()
+  if (!at) throw new Error(`no se ve ${selector}`)
+  return { x: at.x + at.width / 2, y: at.y + at.height / 2 }
+}
 
 async function drag(page: Page, from: string, to: string | { x: number; y: number }, button: 'left' | 'right' = 'left'): Promise<void> {
-  const middle = async (selector: string): Promise<{ x: number; y: number }> => {
-    const at = await page.locator(selector).boundingBox()
-    if (!at) throw new Error(`no se ve ${selector}`)
-    return { x: at.x + at.width / 2, y: at.y + at.height / 2 }
-  }
-  const start = await middle(from)
-  const end = typeof to === 'string' ? await middle(to) : to
+  const start = await centerOf(page, from)
+  const end = typeof to === 'string' ? await centerOf(page, to) : to
   await page.mouse.move(start.x, start.y)
   await page.mouse.down({ button })
   await page.mouse.move(end.x, end.y, { steps: 5 })
@@ -91,15 +97,42 @@ await scenario('fabricar', [server], async () => {
   await eventually('clic derecho pone la mitad', () => stateOf(page), (s) => has(s.container?.slots, ItemId.Wood, 170), 2000)
   await page.locator(own(STONE)).click({ modifiers: ['Shift'] })
   await eventually('Shift+clic manda al otro lado', () => stateOf(page), (s) => has(s.container?.slots, ItemId.Stone, 30) && countOf(s, ItemId.Stone) === 0, 2000)
-  // Un clic sin arrastrar no mueve nada ni se queja: si se mandara, el servidor contestaría «Eso no se puede».
+  // Un clic izquierdo sin arrastrar no mueve nada ni se queja: si se mandara, el servidor contestaría «Eso no se puede».
   const before = JSON.stringify((await stateOf(page)).container?.slots)
-  let complaint = ''
-  for (const button of ['left', 'right'] as const) {
-    await page.locator(box(0)).click({ button })
+  if (BLOOD) {
+    await page.locator(box(0)).click({ button: 'left' })
     await Bun.sleep(400)
-    complaint += await page.locator('.panel-notice').innerText()
+    const complaint = await page.locator('.panel-notice').innerText()
+    check('clic izquierdo en la caja: ni aviso ni cambios', complaint === '' && JSON.stringify((await stateOf(page)).container?.slots) === before, complaint)
+    await page.locator(box(1)).click({ button: 'right' })
+    const afterTake = await eventually('clic derecho en la caja mueve al inventario', () => stateOf(page), (s) => countOf(s, ItemId.Stone) === 30 && !has(s.container?.slots, ItemId.Stone, 30), 2000)
+    const stoneSlot = afterTake.inventory.findIndex((sl) => sl.item === ItemId.Stone)
+    await Bun.sleep(220)
+    await page.locator(own(stoneSlot)).click({ button: 'right' })
+    const afterStore = await eventually('clic derecho en inventario guarda en la caja', () => stateOf(page), (s) => countOf(s, ItemId.Stone) === 0 && has(s.container?.slots, ItemId.Stone, 30), 2000)
+    const boxStone = afterStore.container?.slots.findIndex((sl) => sl.item === ItemId.Stone) ?? 1
+    await Bun.sleep(220)
+    const first = await centerOf(page, box(0))
+    const second = await centerOf(page, box(boxStone))
+    await page.mouse.move(first.x, first.y)
+    await page.keyboard.down('KeyH')
+    await Bun.sleep(220)
+    await page.mouse.move(second.x, second.y, { steps: 3 })
+    await Bun.sleep(260)
+    await page.keyboard.up('KeyH')
+    await eventually('barrido con H mueve todo de la caja al inventario', () => stateOf(page), (s) =>
+      countOf(s, ItemId.Wood) === 340 && countOf(s, ItemId.Stone) === 30 && (s.container?.slots.every((sl) => sl.item === 0) ?? false), 2000)
+    await drag(page, own(WOOD), box(0), 'right')
+    await eventually('arrastrar derecho sigue poniendo la mitad', () => stateOf(page), (s) => has(s.container?.slots, ItemId.Wood, 170), 2000)
+  } else {
+    let complaint = ''
+    for (const button of ['left', 'right'] as const) {
+      await page.locator(box(0)).click({ button })
+      await Bun.sleep(400)
+      complaint += await page.locator('.panel-notice').innerText()
+    }
+    check('clic simple y derecho en la caja: ni aviso ni cambios', complaint === '' && JSON.stringify((await stateOf(page)).container?.slots) === before, complaint)
   }
-  check('clic simple y derecho en la caja: ni aviso ni cambios', complaint === '' && JSON.stringify((await stateOf(page)).container?.slots) === before, complaint)
   await drag(page, box(0), own(12))
   await eventually('de la caja al inventario', () => stateOf(page), (s) => s.inventory[12]?.item === ItemId.Wood, 2000)
   // En Blood lo que se fabrica es otra página: el hueco es el que hay al lado de la mochila.
@@ -112,8 +145,26 @@ await scenario('fabricar', [server], async () => {
   await eventually('soltar afuera tira', () => stateOf(page), (s) => countOf(s, ItemId.Cloth) === 0, 2000)
   await fits(page, '1366×768 con la caja')
   await shot(page, 'fabricar-2-caja')
+  if (BLOOD) {
+    await page.setViewportSize({ width: 900, height: 700 })
+    await Bun.sleep(300)
+    await fits(page, '900×700 con la caja')
+    await page.setViewportSize({ width: 1366, height: 768 })
+  }
   await page.keyboard.press('Tab')
   await eventually('Tab cierra todo', () => stateOf(page), (s) => s.container === null && s.panel === 'none', 2000)
+  if (BLOOD) {
+    await page.keyboard.press('Tab')
+    await eventually('Tab abre inventario solo', () => stateOf(page), (s) => s.container === null && s.panel === 'inventory', 2000)
+    await Bun.sleep(220)
+    await page.locator(own(COAT_SLOT)).click({ button: 'right' })
+    await eventually('clic derecho equipa ropa desde el inventario', () => stateOf(page), (s) => wornOf(s).includes(COAT_ITEM), 2000)
+    await Bun.sleep(220)
+    await page.locator('[data-wear="1"]').click({ button: 'right' })
+    await eventually('clic derecho desequipa ropa al inventario', () => stateOf(page), (s) => !wornOf(s).includes(COAT_ITEM) && countOf(s, COAT_ITEM) === 1, 2000)
+    await page.keyboard.press('Tab')
+    await eventually('Tab cierra inventario', () => stateOf(page), (s) => s.panel === 'none', 2000)
+  }
 
   // ——— Horno ———
   const furnace = await put(page, FURNACE, PieceKind.Furnace, outward + 1.3)

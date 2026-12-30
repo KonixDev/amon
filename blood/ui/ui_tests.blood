@@ -1110,3 +1110,172 @@ test "HUD retícula dinámica del arco: cierre por tensión, ready, tired y ocul
     s.panel = .Plan
     assert !page_of(mut u, s, 0.0).contains("bow-reticle")
 }
+
+priv fn worn(place: u8) -> Spot { Spot { side: WORN_SIDE, index: place } }
+priv fn right_click(mut u: Ui, s: UiState, spot: Spot, now: f64) {
+    u.event(s, act(Act.SLOT, spot.number()), On.GRAB.to_u32(), [2, 0], 5.0, 6.0, now)
+    let value = std.bytes.Bytes.new()
+    value.push_u32_le(spot.number())
+    value.push_byte(0)
+    u.event(s, act(Act.SLOT, spot.number()), On.RELEASE.to_u32(), value, 5.0, 6.0, now)
+}
+priv fn hover_spot(mut u: Ui, s: UiState, spot: Option<Spot>, now: f64) {
+    let value = std.bytes.Bytes.new()
+    value.push_u32_le(if spot is .Some(p) { p.number() } else { NO_SPOT })
+    u.event(s, act(Act.HOVER, 0), On.HOVER.to_u32(), value, 10.0, 10.0, now)
+}
+
+test "clic derecho rápido: mueve entre caja e inventario, nunca equipa desde caja, equipa e intercambia ropa y desequipa" {
+    let u = fresh()
+    let s = playing()
+    s.panel = .Inventory
+    s.inventory[8] = slot_of(amon.protocol.ItemId.WOOD, 25)
+    s.inventory[9] = slot_of(amon.protocol.ItemId.COAT, 1)
+    let box = box_of(amon.protocol.PieceKind.SMALL_BOX, amon.protocol.ItemId.WOOL_HAT, 2, 1)
+    box.slots[3] = slot_of(amon.protocol.ItemId.STONE, 40)
+    s.stash.container = .Some(box)
+
+    // Desde caja con ropa: mueve al inventario, NUNCA equipa directamente.
+    right_click(mut u, s, there(2), 100.0)
+    assert asked(mut u) == [UiCommand.Transfer { from_side: 1, from: 2, to_side: 0, to: 255, count: 1 }]
+
+    // Dentro del cooldown (< 150 ms) no dispara otra acción rápida.
+    right_click(mut u, s, there(3), 200.0)
+    assert asked(mut u).is_empty()
+
+    // Pasado el cooldown, desde caja mueve pila completa de piedra.
+    right_click(mut u, s, there(3), 250.0)
+    assert asked(mut u) == [UiCommand.Transfer { from_side: 1, from: 3, to_side: 0, to: 255, count: 40 }]
+
+    // Desde inventario con cofre depositable abierto: guarda pila completa (incluso si es ropa).
+    right_click(mut u, s, own(8), 400.0)
+    assert asked(mut u) == [UiCommand.Transfer { from_side: 0, from: 8, to_side: 1, to: 255, count: 25 }]
+    right_click(mut u, s, own(9), 600.0)
+    assert asked(mut u) == [UiCommand.Transfer { from_side: 0, from: 9, to_side: 1, to: 255, count: 1 }]
+
+    // Sin contenedor abierto: ropa en inventario se equipa (intercambiando si ya había algo puesto); madera no hace nada.
+    s.stash.container = .None
+    s.worn[amon.game.WearPlace.TORSO] = amon.protocol.ItemId.METAL_VEST
+    right_click(mut u, s, own(8), 800.0)
+    assert asked(mut u).is_empty()
+    right_click(mut u, s, own(9), 800.0)
+    assert asked(mut u) == [UiCommand.Wear { place: amon.game.WearPlace.TORSO, slot: 9 }]
+
+    // Con caja solo-salida (SCRAP_CRATE): ropa propia se equipa; no-ropa rechaza (Deny).
+    s.stash.container = .Some(box_of(amon.protocol.PieceKind.SCRAP_CRATE, amon.protocol.ItemId.SCRAP, 0, 5))
+    right_click(mut u, s, own(9), 1000.0)
+    assert asked(mut u) == [UiCommand.Wear { place: amon.game.WearPlace.TORSO, slot: 9 }]
+    right_click(mut u, s, own(8), 1200.0)
+    assert asked(mut u).is_empty() && u.view.pulses.class_of(own(8)).contains("shake")
+
+    // Ropa puesta: clic derecho desequipa al inventario; si la mochila está llena, rechaza.
+    right_click(mut u, s, worn(amon.game.WearPlace.TORSO), 1400.0)
+    assert asked(mut u) == [UiCommand.Wear { place: amon.game.WearPlace.TORSO, slot: amon.protocol.ANY_SLOT }]
+    let full = playing()
+    full.panel = .Inventory
+    full.worn[amon.game.WearPlace.TORSO] = amon.protocol.ItemId.COAT
+    for i in 0..full.inventory.len() { full.inventory[i] = slot_of(amon.protocol.ItemId.ROCK, 1) }
+    right_click(mut u, full, worn(amon.game.WearPlace.TORSO), 1600.0)
+    assert asked(mut u).is_empty() && u.view.pulses.class_of(worn(amon.game.WearPlace.TORSO)).contains("shake")
+}
+
+test "clic derecho: arrastrar y volver a la casilla cancela; mover dentro de la misma casilla dispara; arrastrar a otra divide" {
+    let u = fresh()
+    let s = playing()
+    s.panel = .Inventory
+    s.inventory[8] = slot_of(amon.protocol.ItemId.WOOD, 25)
+    s.stash.container = .Some(box_of(amon.protocol.PieceKind.SMALL_BOX, 0, 0, 0))
+
+    // Arrastrar afuera de la casilla y volver a soltar sobre ella: cancela sin mover.
+    u.event(s, act(Act.SLOT, own(8).number()), On.GRAB.to_u32(), [2, 0], 5.0, 6.0, 100.0)
+    let out_val = std.bytes.Bytes.new()
+    out_val.push_u32_le(own(9).number())
+    out_val.push_byte(0)
+    u.event(s, act(Act.SLOT, own(8).number()), On.MOVE.to_u32(), out_val, 30.0, 6.0, 105.0)
+    let back_val = std.bytes.Bytes.new()
+    back_val.push_u32_le(own(8).number())
+    back_val.push_byte(0)
+    u.event(s, act(Act.SLOT, own(8).number()), On.RELEASE.to_u32(), back_val, 5.0, 6.0, 110.0)
+    assert asked(mut u).is_empty()
+
+    // Pequeño movimiento sin salir de la casilla: dispara clic derecho rápido.
+    u.event(s, act(Act.SLOT, own(8).number()), On.GRAB.to_u32(), [2, 0], 5.0, 6.0, 200.0)
+    u.event(s, act(Act.SLOT, own(8).number()), On.MOVE.to_u32(), back_val, 6.0, 7.0, 205.0)
+    u.event(s, act(Act.SLOT, own(8).number()), On.RELEASE.to_u32(), back_val, 6.0, 7.0, 210.0)
+    assert asked(mut u) == [UiCommand.Transfer { from_side: 0, from: 8, to_side: 1, to: 255, count: 25 }]
+
+    // Arrastrar con clic derecho a otra casilla sigue dividiendo a la mitad.
+    u.event(s, act(Act.SLOT, own(8).number()), On.GRAB.to_u32(), [2, 0], 5.0, 6.0, 400.0)
+    u.event(s, act(Act.SLOT, own(8).number()), On.RELEASE.to_u32(), out_val, 30.0, 6.0, 410.0)
+    assert asked(mut u) == [UiCommand.Move { from: 8, to: 9, count: 13 }]
+}
+
+test "barrido con H: loteo y guardado rápido, cooldown compartido en update, anti-duplicado, apagado seguro y caja solo-salida" {
+    let u = fresh()
+    let s = playing()
+    s.panel = .Inventory
+    s.inventory[0] = slot_of(amon.protocol.ItemId.WOOD, 50)
+    s.inventory[8] = slot_of(amon.protocol.ItemId.STONE, 20)
+    s.worn[amon.game.WearPlace.TORSO] = amon.protocol.ItemId.COAT
+    let box = box_of(amon.protocol.PieceKind.SMALL_BOX, amon.protocol.ItemId.SCRAP, 0, 10)
+    box.slots[1] = slot_of(amon.protocol.ItemId.CLOTH, 15)
+    s.stash.container = .Some(box)
+
+    // Cursor ya sobre casilla 0 de la caja antes de apretar H.
+    hover_spot(mut u, s, .Some(there(0)), 100.0)
+    assert asked(mut u).is_empty()
+    assert u.key(s, "KeyH", false) && u.view.hover_loot
+    u.update(s, 100.0)
+    assert asked(mut u) == [UiCommand.Transfer { from_side: 1, from: 0, to_side: 0, to: 255, count: 10 }]
+
+    // Anti-duplicado: mismo spot/item/count sin respuesta del servidor no reenvía ni pasado el cooldown.
+    u.update(s, 500.0)
+    assert asked(mut u).is_empty()
+
+    // Pasar a casilla 1 de la caja antes del cooldown (100+150=250): espera y dispara en update al vencer.
+    hover_spot(mut u, s, .Some(there(1)), 500.0)
+    assert asked(mut u) == [UiCommand.Transfer { from_side: 1, from: 1, to_side: 0, to: 255, count: 15 }]
+    // Ahora cooldown hasta 650 ms; pasar a barra rápida (own 0) a 550 ms no dispara todavía, sí a 650 ms en update.
+    hover_spot(mut u, s, .Some(own(0)), 550.0)
+    assert asked(mut u).is_empty()
+    u.update(s, 649.0)
+    assert asked(mut u).is_empty()
+    u.update(s, 650.0)
+    assert asked(mut u) == [UiCommand.Transfer { from_side: 0, from: 0, to_side: 1, to: 255, count: 50 }]
+
+    // Ropa puesta (WORN_SIDE) se ignora durante barrido con H.
+    hover_spot(mut u, s, .Some(worn(amon.game.WearPlace.TORSO)), 900.0)
+    u.update(s, 900.0)
+    assert asked(mut u).is_empty()
+
+    // Cerrar y abrir panel no resetea el cooldown compartido (quick_ready_at sigue en 800 ms).
+    u.view.quick_ready_at = 1200.0
+    s.panel = .None
+    u.update(s, 1000.0)
+    assert !u.view.hover_loot && u.view.quick_ready_at == 1200.0
+    s.panel = .Inventory
+    u.update(s, 1050.0)
+    right_click(mut u, s, own(8), 1100.0)
+    assert asked(mut u).is_empty()
+    right_click(mut u, s, own(8), 1200.0)
+    assert asked(mut u) == [UiCommand.Transfer { from_side: 0, from: 8, to_side: 1, to: 255, count: 20 }]
+
+    // key_up y blur apagan hover_loot.
+    assert u.key(s, "KeyH", false) && u.view.hover_loot
+    u.key_up("KeyH")
+    assert !u.view.hover_loot
+    assert u.key(s, "KeyH", false) && u.view.hover_loot
+    u.blur()
+    assert !u.view.hover_loot && u.view.hovered.is_none()
+
+    // Caja solo-salida (SCRAP_CRATE): pasar H sobre inventario propio saltea en silencio sin refuse.
+    s.stash.container = .Some(box_of(amon.protocol.PieceKind.SCRAP_CRATE, amon.protocol.ItemId.SCRAP, 0, 5))
+    assert u.key(s, "KeyH", false)
+    hover_spot(mut u, s, .Some(own(8)), 2000.0)
+    u.update(s, 2000.0)
+    assert u.take_commands().is_empty() && u.view.pulses.class_of(own(8)) == ""
+
+    // Sin contenedor abierto, KeyH devuelve false.
+    s.stash.container = .None
+    assert !u.key(s, "KeyH", false)
+}

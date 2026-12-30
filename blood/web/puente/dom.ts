@@ -17,7 +17,7 @@ export const STYLES = ['transform', 'left', 'top', 'opacity', 'animation-duratio
 const VERSION = 1
 
 export const On = {
-  Click: 1, Input: 2, Change: 3, Submit: 4, Enter: 5, Back: 6, Press: 7, Grab: 8, Move: 9, Release: 10, Cancel: 11, Wheel: 12,
+  Click: 1, Input: 2, Change: 3, Submit: 4, Enter: 5, Back: 6, Press: 7, Grab: 8, Move: 9, Release: 10, Cancel: 11, Wheel: 12, Hover: 13,
 } as const
 const NO_SPOT = 0xffffffff
 
@@ -68,6 +68,8 @@ export class DomView {
   private wantsFocus: HTMLElement | null = null
   /** Lo apretado: hasta que suelten, el puntero le pertenece. */
   private pressed: { handler: number; grab: boolean } | null = null
+  /** Último lugar avisado por `On.Hover`: solo se manda cuando cambia. */
+  private hover: { handler: number; spot: number } | null = null
 
   constructor(private readonly root: HTMLElement, private readonly send: Send) { this.listen() }
 
@@ -80,6 +82,7 @@ export class DomView {
     this.keys = this.bytes[1] === 0 ? 0 : this.bytes[1] === 1 ? 1 : 2
     this.children = this.patchChildren(this.root, this.children, 2, this.bytes.length, 0, 0)
     this.old = NOTHING
+    if (this.hover && !this.hasHandler(this.children, On.Hover, this.hover.handler)) this.hover = null
     const { wantsFocus } = this
     this.wantsFocus = null
     wantsFocus?.focus()
@@ -282,6 +285,8 @@ export class DomView {
     }, { passive: false })
     root.addEventListener('contextmenu', (e) => { if (this.handler(e.target, On.Grab) !== null) e.preventDefault() })
     root.addEventListener('pointerdown', (e) => { this.down(e) })
+    root.addEventListener('pointermove', (e) => { this.trackHover(e) })
+    root.addEventListener('pointerleave', (e) => { this.leaveHover(e.clientX, e.clientY) })
     root.addEventListener('pointerout', (e) => {
       if (!this.pressed || this.pressed.grab) return
       const { handler } = this.pressed
@@ -316,6 +321,55 @@ export class DomView {
     if (!pressed) return
     this.pressed = null
     this.send(pressed.handler, kind, pressed.grab && kind === On.Release ? this.below(e) : NOTHING, e.clientX, e.clientY)
+  }
+
+  private hasHandler(nodes: readonly DomNode[], kind: number, handler: number): boolean {
+    for (const n of nodes) {
+      if (n.is === 'text') continue
+      if (n.handlers.get(kind) === handler || this.hasHandler(n.children, kind, handler)) return true
+    }
+    return false
+  }
+
+  private sendHover(handler: number, spot: number, x: number, y: number): void {
+    const out = new Uint8Array(4)
+    new DataView(out.buffer).setUint32(0, spot, true)
+    this.send(handler, On.Hover, out, x, y)
+  }
+
+  private trackHover(e: PointerEvent): void {
+    let spot = NO_SPOT
+    let handler: number | null = null
+    for (let node = e.target instanceof Element ? e.target : null; node && node !== this.root; node = node.parentElement) {
+      const info = this.known.get(node)
+      if (spot === NO_SPOT && info?.spot !== null && info?.spot !== undefined) spot = info.spot
+      if (handler === null) {
+        const found = info?.handlers.get(On.Hover)
+        if (found !== undefined) handler = found
+      }
+      if (spot !== NO_SPOT && handler !== null) break
+    }
+    const prev = this.hover
+    if (handler === null) {
+      if (prev) {
+        this.hover = null
+        if (prev.spot !== NO_SPOT) this.sendHover(prev.handler, NO_SPOT, e.clientX, e.clientY)
+      }
+      return
+    }
+    if (prev && prev.handler === handler && prev.spot === spot) return
+    if (prev && prev.handler !== handler && prev.spot !== NO_SPOT) this.sendHover(prev.handler, NO_SPOT, e.clientX, e.clientY)
+    this.hover = { handler, spot }
+    if (prev === null && spot === NO_SPOT) return
+    if (prev && prev.handler !== handler && spot === NO_SPOT) return
+    this.sendHover(handler, spot, e.clientX, e.clientY)
+  }
+
+  private leaveHover(x: number, y: number): void {
+    const prev = this.hover
+    if (!prev) return
+    this.hover = null
+    if (prev.spot !== NO_SPOT) this.sendHover(prev.handler, NO_SPOT, x, y)
   }
 
   /** Qué lugar hay bajo el puntero (u32) y si está afuera de todas las zonas (u8). */
