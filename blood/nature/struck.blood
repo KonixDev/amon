@@ -4,12 +4,13 @@
 namespace amon.nature
 
 const MAX_SHAKES: u64 = 8
-const MAX_CUTS: u64 = 24
+const MAX_CUTS: u64 = 64
+const MAX_CUTS_PER_TREE: u64 = 8
 /// Más lejos el corte no se distingue.
 const CUT_SEEN: f64 = 30.0
 const SHAKE_SECONDS: f64 = 0.75
-/// Cuatro tamaños de corte, según lo que falta para caer: medio ancho en radianes y alto en metros.
-const CUT_SIZES: [[f64; 2]; 4] = [[0.42, 0.095], [0.58, 0.135], [0.76, 0.175], [0.95, 0.215]]
+/// Cuatro tamaños de corte, según los golpes recibidos en ese tajo: medio ancho en radianes y alto en metros.
+const CUT_SIZES: [[f64; 2]; 4] = [[0.50, 0.115], [0.65, 0.150], [0.80, 0.185], [0.95, 0.220]]
 /// Lo que queda de una piedra en cada etapa: a lo ancho y a lo alto.
 const WORN: [[f64; 2]; 4] = [[1.0, 1.0], [0.95, 0.92], [0.90, 0.83], [0.85, 0.73]]
 
@@ -45,7 +46,7 @@ priv fn bark_of(look: u8) -> f64 {
         amon.worldgen.PropKind.PINE_C => 0.26
         BIRCH => 0.165
         BROADLEAF => 0.22
-        ACACIA => 0.18
+        ACACIA => 0.21
         CACTUS => 0.27
         _ => 0.25
     }
@@ -81,9 +82,9 @@ priv fn boulder_of(kind: u8) -> Boulder {
     Boulder { middle: amon.gfx.vec3(x, y, z), half: amon.gfx.vec3(wide, tall, deep) }
 }
 
-/// Corte en un tronco: hacia qué lado mira y a qué altura de la raíz.
+/// Corte en un tronco: hacia qué lado mira, eje del tronco a esa altura y tamaño del tajo.
 @derive(Copy)
-priv struct Cut { id: u32, root: amon.gfx.Vec3, middle: amon.gfx.Vec3, turn: f64, radius: f64, size: u64 }
+priv struct Cut { id: u32, root: amon.gfx.Vec3, middle: amon.gfx.Vec3, axis: amon.gfx.Vec3, turn: f64, radius: f64, size: u64 }
 
 pub struct Struck {
     shakes: Vec<Shake> = []
@@ -127,15 +128,15 @@ priv fn trunk_off(look: u8, scale: f64, row: [f64; 11], height: f64) -> amon.gfx
 }
 
 /// Un pedazo de superficie donde apoyar algo dibujado. `normal` sale para afuera y `up` va a lo largo; `bend` = radio de la
-/// curva alrededor de `up` (0 = plano). `size` = radio de lo que entra ahí; `facing` = cuánto mira al ojo, de 0 a 1.
+/// curva alrededor de `up` (0 = plano). `size` = radio de lo que entra ahí; `facing` = coseno hacia el ojo (-1 a 1 en troncos, 0 a 1 en piedras).
 @derive(Copy)
 pub struct Face { pub at: amon.gfx.Vec3, pub normal: amon.gfx.Vec3, pub up: amon.gfx.Vec3, pub bend: f64 = 0.0, pub size: f64, pub facing: f64 = 1.0 }
 
-/// Metros que sobran, vistos de frente, entre el aro y el borde del tronco: la corteza no es lisa.
+/// Metros que sobran, vistos de frente, entre la marca y el borde del tronco: la corteza no es lisa.
 const EDGE_ROOM: f64 = 0.015
-/// Metros que se puede traer la marca hacia el medio para que entre: bastante menos que lo que cuenta como acierto.
+/// Metros que se puede acercar al borde una marca delantera en troncos muy finos e inclinados sin perder acierto.
 const PULL: f64 = 0.11
-/// Una cara muy de costado se dibuja un poco vuelta hacia el ojo, así el aro se sigue leyendo.
+/// Una cara muy de costado se dibuja un poco vuelta hacia el ojo, así la marca se sigue leyendo.
 const MOST_TURNED: f64 = 0.80
 
 /// Dónde se ve, desde `eye`, un punto de la superficie de choque de `id`: sobre la misma línea, apoyado en la corteza o en la piedra
@@ -162,43 +163,54 @@ pub fn Vegetation.face_of(v: Vegetation, id: u32, eye: amon.gfx.Vec3, at: amon.g
 }
 
 /// Sobre un tronco que pasa por `middle` (a la altura de `at`) y se corre `lean` por metro; `solid` = radio de su choque.
+/// Ancla la marca al ángulo real de `at` alrededor del tronco; solo corrige paralaje de línea de mira en la cara frontal
+/// para que apuntar al centro acierte en el cilindro de choque, y nunca proyecta puntos traseros hacia adelante.
 priv fn on_trunk(middle: amon.gfx.Vec3, lean: amon.gfx.Vec3, radius: f64, solid: f64, eye: amon.gfx.Vec3, at: amon.gfx.Vec3, size: f64) -> Face {
     let axis = lean.normalize()
-    // Todo se mira como si el tronco estuviera derecho: correr cada altura lo que el eje se corre deja derecha también a la mira.
     let rise = eye.y - middle.y
     let (ex, ez) = (eye.x - middle.x - lean.x * rise, eye.z - middle.z - lean.z * rise)
-    let (wx, wz) = (at.x - middle.x - ex, at.z - middle.z - ez)
-    let far = wx.hypot(wz).max(0.01)
-    let (dx, dz) = (wx / far, wz / far)
     let away = ex.hypot(ez)
-    let out = Face { at, normal: amon.gfx.vec3(-dx, 0.0, -dz), up: axis, bend: radius, size: size.min(radius * 0.85) }
-    if away < radius + 0.05 { return out }
-    let (fx, fz) = (ex / away, ez / away)
-    // De costado, a cuánto del eje pasa la mira: positivo hacia (−fz, fx).
-    let beside = ex * dz - ez * dx
-    let horizon = (radius / away).acos()
-    let room = (1.0 - EDGE_ROOM / radius.max(0.02)).max(0.0).acos()
-    let turn: f64 = if beside.abs() < radius { (beside / radius).abs().asin() - (beside / away).abs().asin() } else { horizon + (beside.abs() - radius) / radius }
-    let limit = (horizon - out.size / radius - room).max(0.0)
-    if turn > limit { turn -= (turn - limit).min(PULL / radius) }
-    // Lo que todavía no entra, se achica.
-    if turn > limit { out.size = out.size.min(((horizon - room - turn) * radius).max(size * 0.4)) }
-    turn = turn.min(horizon + 0.5) * (if beside < 0.0 { -1.0 } else { 1.0 })
-    let (sin, cos) = turn.sin_cos()
-    let (nx, nz) = (fx * cos - fz * sin, fz * cos + fx * sin)
-    let (x, z) = (nx * radius, nz * radius)
-    let reach = (x - ex).hypot(z - ez).max(0.01)
-    // Traída hacia el medio, la mira toca el choque más cerca: la altura sale de ahí, así el golpe sigue cayendo en la marca.
-    let (ux, uz) = ((x - ex) / reach, (z - ez) / reach)
-    let back = ex * ux + ez * uz
-    let gap = back * back - (away * away - solid * solid)
-    let touch = if gap > 0.0 { (-back - gap.sqrt()).max(0.05) } else { far }
-    let y = eye.y + (at.y - eye.y) / touch * reach
-    out.at = amon.gfx.vec3(middle.x + x + lean.x * (y - middle.y), y, middle.z + z + lean.z * (y - middle.y))
+    let (dx, dz) = (at.x - middle.x, at.z - middle.z)
+    let r_at = dx.hypot(dz)
+    let (nx, nz): (f64, f64) = if r_at > 1e-4 { (dx / r_at, dz / r_at) } else if away > 1e-4 { (ex / away, ez / away) } else { (0.0, 1.0) }
+    let fit = size.min(radius * 0.85)
+    let y = middle.y
+    if away > radius + 0.05 {
+        let (fx, fz) = (ex / away, ez / away)
+        // Ángulo real del punto respecto al ojo: positivo hacia (-fz, fx).
+        let cos_r = (nx * fx + nz * fz).max(-1.0).min(1.0)
+        let sin_r = -nx * fz + nz * fx
+        let rel = sin_r.atan2(cos_r)
+        let horizon = (radius / away).acos()
+        if rel.abs() < horizon {
+            // Cara delantera: la línea de mira desde el ojo hacia `at` da el punto exacto en la corteza visible.
+            let (wx, wz) = (at.x - middle.x - ex, at.z - middle.z - ez)
+            let far = wx.hypot(wz).max(0.01)
+            let (vx, vz) = (wx / far, wz / far)
+            let beside = ex * vz - ez * vx
+            let room = (1.0 - EDGE_ROOM / radius.max(0.02)).max(0.0).acos()
+            let turn: f64 = if beside.abs() < radius { (beside / radius).abs().asin() - (beside / away).abs().asin() } else { horizon + (beside.abs() - radius) / radius }
+            let limit = (horizon - fit / radius - room).max(0.0)
+            if turn > limit { turn -= (turn - limit).min(PULL / radius) }
+            if turn > limit { fit = fit.min(((horizon - room - turn) * radius).max(size * 0.4)) }
+            let signed = turn.min(horizon + 0.5) * (if beside < 0.0 { -1.0 } else { 1.0 })
+            let (s, c) = signed.sin_cos()
+            nx = fx * c - fz * s
+            nz = fz * c + fx * s
+            let (x, z) = (nx * radius, nz * radius)
+            let reach = (x - ex).hypot(z - ez).max(0.01)
+            let (ux, uz) = ((x - ex) / reach, (z - ez) / reach)
+            let back = ex * ux + ez * uz
+            let gap = back * back - (away * away - solid * solid)
+            let touch = if gap > 0.0 { (-back - gap.sqrt()).max(0.05) } else { far }
+            y = eye.y + (at.y - eye.y) / touch * reach
+        }
+    }
+    let out_at = amon.gfx.vec3(middle.x + nx * radius + lean.x * (y - middle.y), y, middle.z + nz * radius + lean.z * (y - middle.y))
     let flat = amon.gfx.vec3(nx, 0.0, nz)
-    out.normal = flat.add_scaled(axis, -flat.dot(axis)).normalize()
-    out.facing = ((cos * away - radius) / reach).max(0.0)
-    out
+    let normal = flat.add_scaled(axis, -flat.dot(axis)).normalize()
+    let view = eye.sub(out_at).normalize()
+    Face { at: out_at, normal, up: axis, bend: radius, size: fit, facing: normal.dot(view) }
 }
 
 /// En estas medidas el huevo es una bola de radio 1.
@@ -262,33 +274,58 @@ pub fn Vegetation.strike(mut v: Vegetation, id: u32, at: amon.gfx.Vec3, from_x: 
     else { v.struck.shakes[0] = shake }
     if !tree { return .None }
     let drawn = v.plots[p].looks[i].kind
-    if kind != amon.worldgen.PropKind.BUSH && cuts { v.cut(id, root, at, bark_of(drawn) * v.plots[p].ground.props.scale[i].to_f64()) }
+    let scale = v.plots[p].ground.props.scale[i].to_f64().max(0.01)
+    if kind != amon.worldgen.PropKind.BUSH && cuts { v.cut(id, root, at, drawn, scale) }
     .Some(drawn)
 }
 
-/// El primer golpe elige el lugar del corte; los demás lo agrandan.
-priv fn Vegetation.cut(mut v: Vegetation, id: u32, root: amon.gfx.Vec3, at: amon.gfx.Vec3, radius: f64) {
-    let size = stage_of(v.struck_hp(id))
-    for k in 0..v.struck.cuts.len() {
-        if v.struck.cuts[k].id != id { continue }
-        v.struck.cuts[k].size = size
-        return
-    }
-    if v.struck.cuts.len() >= MAX_CUTS { let _ = try v.struck.cuts.swap_remove(0) }
-    let turn = (at.x - root.x).atan2(at.z - root.z)
-    let height = (at.y - root.y).max(0.55).min(1.9)
-    let middle = v.trunk_shift(id, height).add(amon.gfx.vec3(0.0, height, 0.0))
-    v.struck.cuts.push(Cut { id, root, middle, turn, radius, size })
+/// Diferencia angular más corta entre dos ángulos en radianes (0 a π).
+priv fn angle_diff(a: f64, b: f64) -> f64 { (a - b).sin().atan2((a - b).cos()).abs() }
+
+/// Quita el corte en `idx` preservando el orden cronológico (el más viejo primero).
+priv fn drop_cut(mut cuts: Vec<Cut>, idx: u64) {
+    if idx >= cuts.len() { return }
+    for k in idx..cuts.len() - 1 { cuts[k] = cuts[k + 1] }
+    let _ = try cuts.pop()
 }
 
-priv fn Vegetation.struck_hp(v: Vegetation, id: u32) -> u8 { v.hurt.lookup(id) ?? 255 }
+/// Radio exterior al que se dibuja el tajo para asomar por delante de las irregularidades de la malla LOD0 sin flotar.
+priv fn cut_draw_radius(radius: f64) -> f64 { radius * 1.12 + 0.014 }
+
+/// Cada golpe deja un hachazo en el lugar golpeado; repetir en el mismo punto lo agranda.
+priv fn Vegetation.cut(mut v: Vegetation, id: u32, root: amon.gfx.Vec3, at: amon.gfx.Vec3, drawn: u8, scale: f64) {
+    let turn = (at.x - root.x).atan2(at.z - root.z)
+    let height = (at.y - root.y).max(0.20).min(2.6)
+    let same_count: u64 = 0
+    let oldest_same: u64 = v.struck.cuts.len()
+    for k in 0..v.struck.cuts.len() {
+        let c = v.struck.cuts[k]
+        if c.id != id { continue }
+        if same_count == 0 { oldest_same = k }
+        same_count += 1
+        if angle_diff(c.turn, turn) <= 0.32 && (c.middle.y - height).abs() <= 0.14 {
+            v.struck.cuts[k].size = std.num.min(c.size + 1, 3)
+            return
+        }
+    }
+    if same_count >= MAX_CUTS_PER_TREE { drop_cut(mut v.struck.cuts, oldest_same) }
+    else if v.struck.cuts.len() >= MAX_CUTS { drop_cut(mut v.struck.cuts, 0) }
+    let middle = v.trunk_shift(id, height).add(amon.gfx.vec3(0.0, height, 0.0))
+    let h_lo = (height - 0.12).max(0.2 * scale)
+    let h_hi = (height + 0.12).min(3.3 * scale)
+    let span = (h_hi - h_lo).max(0.02)
+    let above = v.trunk_shift(id, h_hi)
+    let below = v.trunk_shift(id, h_lo)
+    let axis = amon.gfx.vec3((above.x - below.x) / span, 1.0, (above.z - below.z) / span).normalize()
+    let radius = trunk_of(drawn, height / scale).radius.max(bark_of(drawn)) * scale
+    v.struck.cuts.push(Cut { id, root, middle, axis, turn, radius, size: 0 })
+}
 
 /// Cuánto le queda a un recurso (255 = entero, 0 = agotado). La piedra que pasa de etapa se achica.
 pub fn Vegetation.wear(mut v: Vegetation, id: u32, hp: u8) {
     if hp == 255 || hp == 0 { let _ = v.hurt.remove(id) } else { v.hurt.insert(id, hp) }
     if hp == 255 || hp == 0 { v.struck.cuts.retain { c => c.id != id } }
     let stage = if hp == 0 { 0 } else { stage_of(hp) }
-    for k in 0..v.struck.cuts.len() { if v.struck.cuts[k].id == id { v.struck.cuts[k].size = stage } }
     let .Some((p, i)) = prop_spot(v, id) else { return }
     let kind = v.plots[p].ground.props.kind[i]
     if !is_stone(kind) { return }
@@ -460,9 +497,19 @@ priv fn draw_cuts(v: Vegetation, mut r: amon.gfx.Renderer) needs { amon.web.Gl }
     let eye = r.camera.position
     for c in v.struck.cuts {
         if (c.root.x - eye.x).hypot(c.root.z - eye.z) > CUT_SEEN { continue }
-        let wide = c.radius * 1.035 + 0.006
-        let turn = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 1.0, 0.0), c.turn)
-        let place = amon.gfx.Mat4.compose(c.middle, turn, amon.gfx.vec3(wide, CUT_SIZES[c.size][1], wide))
+        let wide = cut_draw_radius(c.radius)
+        let tall = CUT_SIZES[c.size][1]
+        let y = c.axis
+        let (sin, cos) = c.turn.sin_cos()
+        let flat = amon.gfx.vec3(sin, 0.0, cos)
+        let z = flat.add_scaled(y, -flat.dot(y)).normalize()
+        let x = y.cross(z).normalize()
+        let place = amon.gfx.Mat4 { m: [
+            x.x * wide, x.y * wide, x.z * wide, 0.0,
+            y.x * tall, y.y * tall, y.z * tall, 0.0,
+            z.x * wide, z.y * wide, z.z * wide, 0.0,
+            c.middle.x, c.middle.y, c.middle.z, 1.0,
+        ] }
         // Se mueve con su árbol.
         let lean = amon.gfx.Quat {}
         for s in v.struck.shakes { if s.id == c.id { lean = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(s.way_z, 0.0, -s.way_x), tremble(s.age, s.power)) } }

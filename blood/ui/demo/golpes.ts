@@ -72,6 +72,12 @@ const beside = (p: Prop, turn = 0): Spot => {
   const away = RADIUS[p.kind]! * p.scale + 0.8
   return { x: p.x + Math.sin(turn) * away, y: p.y + 0.6, z: p.z + Math.cos(turn) * away, yaw: 0 }
 }
+const aroundSpot = (p: Prop, spot: { x: number; z: number }): [number, number] => {
+  const away = RADIUS[p.kind]! * p.scale + 0.8
+  const dx = spot.x - p.x, dz = spot.z - p.z
+  const r = Math.hypot(dx, dz) || 1
+  return [p.x + (dx / r) * away, p.z + (dz / r) * away]
+}
 const chest = (p: Prop): [number, number, number] => [p.x, p.y + (p.kind <= 2 ? 1.25 : 0.6), p.z]
 
 const TOOLS = [['piedra', 0, 'arbol'], ['hacha', 1, 'arbol'], ['pico', 2, 'piedra'], ['pico-mineral', 2, 'mineral'], ['machete', 3, 'arbol'], ['lanza', 4, 'arbol'], ['antorcha', 5, 'arbol']] as const
@@ -140,6 +146,11 @@ async function marks(found: Record<string, Prop>): Promise<void> {
       check(`${place} ${k}: hay marca mientras quede`, spot !== null || !standing, far)
       await page.screenshot({ path: join(folder, `marca-${place}-${k}.jpg`), type: 'jpeg', quality: 85 })
       if (!spot) break
+      if (place === 'arbol') {
+        const [px, pz] = aroundSpot(found[place]!, spot)
+        server.command(`tp ${place} ${px.toFixed(2)} ${pz.toFixed(2)}`)
+        await page.waitForTimeout(200)
+      }
       await lookAt(page, spot.x, spot.y, spot.z)
     }
     await closeAll()
@@ -211,6 +222,9 @@ async function measure(found: Record<string, Prop>): Promise<void> {
   const gains: number[] = [20]
   for (let k = 0; k < 3 && spot; k++) {
     const before = countOf(await stateOf(ana), ItemId.Wood)
+    const [px, pz] = aroundSpot(tree, spot)
+    server.command(`tp Ana ${px.toFixed(2)} ${pz.toFixed(2)}`)
+    await ana.waitForTimeout(200)
     await lookAt(ana, spot.x, spot.y, spot.z)
     await ana.waitForTimeout(450)
     await use(ana)
