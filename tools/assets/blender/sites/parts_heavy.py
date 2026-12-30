@@ -63,7 +63,7 @@ def rails(s, pts, high=1.0, every=1.7, solid=True, mat=RUST, tint=IRON, lods=BOT
             m = max(1, math.ceil(abs(b.y - a.y) / 0.5))
             for i in range(m):
                 p = a.lerp(b, (i + 0.5) / m)
-                s.solid((p.x, p.y + high / 2, p.z), (L / m, high, 0.07), yaw)
+                s.solid((p.x, p.y + high / 2, p.z), (L / m, high, 0.07), yaw, open=True)
 
 
 def flight(s, a, b, wide=1.25, sides=(1, 1), mat=RUST, tint=None, massive=False, stringers=True, solid_rails=True):
@@ -335,7 +335,9 @@ def haul_truck(s, color=(0.80, 0.56, 0.16)):
         q = [(1.45 + a[0], 3.95, -3.5 + a[1]), (1.45 + b[0], 3.95, -3.5 + b[1]), (1.45 + b[0], 4.95, -3.5 + b[1]), (1.45 + a[0], 4.95, -3.5 + a[1])]
         s.poly(q, out, [(p[0] * UV + p[2] * UV, p[1] * UV) for p in q], GLASS, (1, 1, 1))
     s.box((1.45, 4.1, -3.2), (0.6, 0.9, 0.6), RUBBER, (0.3, 0.28, 0.26), NEAR, step=9)
-    s.solid((1.45, 4.05, -3.5), (1.95, 2.05, 1.75))
+    s.solid((1.45, 3.5, -3.5), (1.95, 0.95, 1.75))
+    s.solid((1.45, 4.46, -3.5), (1.95, 0.98, 1.75), open=True)
+    s.solid((1.45, 5.02, -3.5), (2.2, 0.16, 2.0))
     s.box((-0.45, 3.5, -4.55), (0.8, 0.9, 0.6), PAINT, (0.45, 0.48, 0.42), BOTH, True, 9)
     # Tolva: piso, costados y cola levantada. Del lado de la cabina el frente sube; del otro está vencido y se pasa.
     F = 3.1
@@ -354,6 +356,7 @@ def haul_truck(s, color=(0.80, 0.56, 0.16)):
     s.solid((0, 3.7, 5.5), (5.2, 1.2, 1.0))
     s.box((1.35, 4.35, -2.2), (3.0, 2.5, 0.16), RUST, DULL, BOTH, True, 1.6)
     s.box((1.35, 5.62, -2.6), (3.2, 0.12, 1.2), PAINT, color, BOTH, step=3)
+    s.solid((1.35, 5.62, -2.6), (3.2, 0.14, 1.2))
     s.box((-1.45, 3.45, -2.2), (2.6, 0.70, 0.16), RUST, DULL, BOTH, True, 1.6)
     # Un cajón para pasar por encima del frente vencido, y la carga que quedó adentro.
     s.box((-1.3, 3.24, -2.62), (1.0, 0.36, 0.55), WOOD, (0.7, 0.66, 0.6), BOTH, True, 9)
@@ -424,7 +427,9 @@ def dragline(s, color=(0.62, 0.30, 0.20)):
         q = [(a[0], Y + 0.9, a[1]), (b[0], Y + 0.9, b[1]), (b[0], Y + 2.2, b[1]), (a[0], Y + 2.2, a[1])]
         s.poly(q, out, [((p[0] + p[2]) * UV, p[1] * UV) for p in q], GLASS, (1, 1, 1))
         bar(s, q[0], q[3], 0.09, None, PAINT, color)
-    s.solid((2.4, Y + 1.15, -2.1), (1.8, 2.3, 1.9))
+    s.solid((2.4, Y + 0.45, -2.1), (1.8, 0.9, 1.9))
+    s.solid((2.4, Y + 1.55, -2.1), (1.8, 1.3, 1.9), open=True)
+    s.solid((2.4, Y + 2.25, -2.1), (2.0, 0.14, 2.1))
     # Caballete y tensores.
     top = [Vector((e * 0.8, 11.0, 3.4)) for e in (-1, 1)]
     for e, t in zip((-1, 1), top):
@@ -474,7 +479,7 @@ def derrick(s, high=15.0, reach=13.0, yaw=0.0, lift=0.55):
     """Grúa de cantera: mástil con vientos y una pluma con un bloque colgado. `yaw` = para dónde mira la pluma."""
     s.box((0, 0.2, 0), (2.2, 0.6, 2.2), "concrete_worn", (0.8, 0.8, 0.76), BOTH, True, 9)
     lattice(s, (0, 0.5, 0), (0, high, 0), 0.8, 0.8, None, 9, 0.05, RUST, IRON, (0, 0, 1))
-    s.solid((0, 1.9, 0), (0.85, 3.0, 0.85))
+    s.solid((0, 1.9, 0), (0.85, 3.0, 0.85), open=True)
     s.tube((0, high, 0), (0, high + 0.8, 0), 0.16, sides=8, mat=RUST)
     s.push(yaw=yaw)
     tip = Vector((0, 1.4 + reach * math.sin(lift) * 1.35, -reach))
@@ -503,7 +508,7 @@ def drill_rig(s, color=(0.72, 0.48, 0.16)):
     s.box((0, 0.95, 0.5), (1.9, 0.9, 2.0), PAINT, color, BOTH, True, 1.2)
     s.box((0.5, 1.75, 0.9), (0.8, 0.8, 0.9), PAINT, [c * 0.8 for c in color], BOTH, True, 9)
     lattice(s, (0, 0.3, -1.5), (0, 7.4, -1.7), 0.5, 0.5, None, 7, 0.04, RUST, IRON, (0, 0, 1))
-    s.solid((0, 1.6, -1.55), (0.6, 2.8, 0.6))
+    s.solid((0, 1.6, -1.55), (0.6, 2.8, 0.6), open=True)
     s.tube((0, 0.0, -1.2), (0, 7.0, -1.35), 0.06, sides=6, mat=RUST, tint=IRON)
     for e in (-1, 1):
         bar(s, (e * 0.7, 1.3, -0.4), (e * 0.2, 4.0, -1.5), 0.09, None, RUST, IRON)
@@ -592,7 +597,9 @@ def helicopter(s):
         s.solid((x, F + 0.5, -1.08), (0.5, 1.0, 0.56))
     s.solid((0, F - 0.3, 0.08), (2.44, 0.6, 3.1))
     s.solid((0, R0 + 0.4, 0.2), (2.4, 0.8, 3.4))
-    s.solid((0, 1.75, -2.45), (2.2, 2.3, 2.0))
+    s.solid((0, 1.125, -2.45), (2.2, 1.05, 2.0))
+    s.solid((0, 2.15, -2.45), (2.2, 1.0, 2.0), open=True)
+    s.solid((0, 2.85, -1.95), (2.2, 0.4, 1.0))
     s.solid((0, 1.85, 2.5), (2.0, 2.5, 1.8))
     for e in (-1, 1):
         s.box((e * 1.68, 0.20, 0.1), (0.62, 0.40, 1.2), WOOD, (0.62, 0.58, 0.46), BOTH, True, 9)
@@ -620,15 +627,16 @@ def army_truck(s, tarp=True):
         s.poly(q, (x, 0, 0), [(p[2] * UV, p[1] * UV) for p in q], GLASS, (1, 1, 1))
     q = [(-0.98, 1.85, -2.1), (0.98, 1.85, -2.1), (0.98, 2.56, -2.1), (-0.98, 2.56, -2.1)]
     s.poly(q, (0, 0, -1), [(p[0] * UV, p[1] * UV) for p in q], GLASS, (1, 1, 1))
-    s.solid((0, 1.4, -2.0), (2.2, 1.9, 2.8))
-    s.solid((0, 2.45, -1.45), (2.1, 0.5, 1.4))
+    s.solid((0, 1.14, -2.08), (2.2, 1.38, 2.66))
+    s.solid((0, 2.20, -1.45), (2.1, 0.74, 1.4), open=True)
+    s.solid((0, 2.63, -1.42), (2.15, 0.12, 1.45))
     s.box((0, 1.12, 1.4), (2.3, 0.14, 4.0), WOOD, (0.6, 0.56, 0.46), BOTH, step=2)
     s.solid((0, 0.7, 1.4), (2.3, 0.98, 4.0))
     for e in (-1, 1):
         s.box((e * 1.12, 1.5, 1.4), (0.07, 0.62, 4.0), PAINT, OLIVE, BOTH, step=2)
         s.solid((e * 1.12, 1.5, 1.4), (0.1, 0.62, 4.0))
     s.box((0, 1.5, -0.57), (2.3, 0.62, 0.07), PAINT, OLIVE, BOTH, step=9)
-    s.solid((0, 1.9, -0.6), (2.3, 1.5, 0.1))
+    s.solid((0, 1.5, -0.57), (2.3, 0.62, 0.1))
     prof = [(-1.12, 1.8), (-1.05, 2.55), (-0.55, 2.95), (0.55, 2.95), (1.05, 2.55), (1.12, 1.8)]
     for z in (-0.5, 0.45, 1.4, 2.35, 3.3):
         for (x0, y0), (x1, y1) in zip(prof, prof[1:]):

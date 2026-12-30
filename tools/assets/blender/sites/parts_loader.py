@@ -182,6 +182,10 @@ def cab(s, tone):
         s.tube(p, q, 0.016, sides=5, mat=RUBBER, tint=(0.25, 0.25, 0.25), caps=False, lods=NEAR)
     for x in (0.34, 0.42):
         s.tube((x, 1.55, 0.18), (x, 1.92, 0.10), 0.012, sides=5, mat=RUST, lods=NEAR)
+    # Choque por componente: cintura y piso sólidos, vidrios abiertos (`see_through`) y techo sólido.
+    s.solid((0, 1.58, 0.20), (1.56, 0.68, 1.44))
+    s.solid((0, 2.50, 0.28), (1.52, 1.16, 1.26), open=True)
+    s.solid((0, 3.17, 0.25), (1.72, 0.18, 1.50))
 
 
 def rear(s, tone):
@@ -227,6 +231,15 @@ def rear(s, tone):
     s.tube((0.32, 2.86, 1.42), (0.32, 2.99, 1.52), 0.052, 0.058, sides=12, mat=RUST, tint=(0.55, 0.50, 0.46), caps=False)
     s.tube((-0.30, 2.12, 1.70), (-0.30, 2.40, 1.70), 0.050, sides=12, mat=RUBBER, tint=(0.35, 0.35, 0.35), lods=NEAR)
     s.tube((-0.30, 2.38, 1.70), (-0.30, 2.52, 1.70), 0.13, 0.10, sides=16, mat=RUBBER, tint=(0.35, 0.35, 0.35))
+    # Choque por componente: chasis trasero, tanques, ruedas/guardabarros, capó escalonado y contrapeso.
+    s.solid((0, 0.88, 1.92), (1.00, 0.70, 3.36))
+    s.solid((0, 0.92, 0.36), (2.16, 0.62, 0.62))
+    for sg in (-1, 1):
+        s.solid((sg * 1.09, 0.84, 1.76), (0.60, 1.68, 1.68))
+        s.solid((sg * 1.00, 1.82, 1.74), (0.76, 0.16, 1.12))
+    s.solid((0, 1.66, 1.94), (1.28, 1.02, 1.92))
+    s.solid((0, 1.52, 3.38), (1.20, 0.84, 0.96))
+    s.solid((0, 0.95, 3.68), (2.22, 0.74, 0.96))
 
 
 # Balde: el perfil de la chapa, de la punta de la cuchilla al labio de arriba, en (z, y).
@@ -312,6 +325,16 @@ def front(s, tone):
     s.box((0, 0.92, -2.72), (0.24, 0.24, 0.12), RUST, (0.62, 0.58, 0.55), NEAR)
     for x in (-0.36, 0.36):
         s.beam((x, 1.30, -0.62), (x, 1.98, -0.62), 0.05, 0.05, RUST, lods=NEAR)
+    # Choque por componente: chasis delantero, ruedas/guardabarros, torres, brazos y palanca de volteo.
+    s.solid((0, 0.90, -1.14), (0.94, 0.74, 2.04))
+    for sg in (-1, 1):
+        s.solid((sg * 1.09, 0.84, -1.55), (0.60, 1.68, 1.68))
+        s.solid((sg * 1.05, 1.78, -1.52), (0.66, 0.16, 1.00))
+        s.solid((sg * 0.44, 1.64, -0.72), (0.24, 1.12, 0.88))
+        s.solid((sg * 0.56, 1.64, -1.52), (0.16, 0.56, 0.84))
+        s.solid((sg * 0.56, 0.86, -2.28), (0.16, 0.62, 0.82))
+    s.solid((0, 1.38, -1.86), (1.12, 0.24, 0.24))
+    s.solid((0, 1.44, -1.86), (0.18, 1.24, 0.36))
     bucket(s, tone)
 
 
@@ -325,6 +348,7 @@ def loader(s, bend=0.14):
     s.tube((0, 0.56, 0.06), (0, 1.28, 0.06), 0.085, sides=14, mat=RUST, tint=STEEL)
     for sg in (-1, 1):
         cylinder(s, (sg * 0.36, 0.92, 0.55), (sg * 0.38, 0.92, -0.42), 0.055, 0.55)
+    s.solid((0, 0.92, 0.06), (0.86, 0.72, 0.48))
     s.push(0, 0, 0.06, bend)
     front(s, tone)
     s.pop()

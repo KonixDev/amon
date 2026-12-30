@@ -45,7 +45,7 @@ def stairs(s, x, y, z, high, yaw=0.0, wide=1.1, rise=0.38, run=0.30, mat=IRON, s
             s.beam((q, h * i, i * run), (q, h * i + 1.02, i * run), 0.045, 0.045, side)
         for i in range(0, n, 2):
             k = min(2, n - i)
-            s.solid((q, h * (i + k / 2) + 0.55, (i + k / 2) * run), (0.06, 1.1 + h, run * k))
+            s.solid((q, h * (i + k / 2) + 0.55, (i + k / 2) * run), (0.06, 1.1 + h, run * k), open=True)
     s.pop()
     return n * run
 
@@ -101,7 +101,7 @@ def railing(s, points, high=1.05, solid=True, mat=IRON, gap=1.6):
         s.beam(a + UP * 0.06, b + UP * 0.06, 0.015, 0.1, mat, lods=NEAR)
         if solid:
             d = b - a
-            s.solid((a + b) / 2 + UP * high / 2, (math.hypot(d.x, d.z), high + abs(d.y), 0.08), math.atan2(-d.z, d.x))
+            s.solid((a + b) / 2 + UP * high / 2, (math.hypot(d.x, d.z), high + abs(d.y), 0.08), math.atan2(-d.z, d.x), open=True)
 
 
 def slope_roof(s, x0, x1, z0, z1, y0, y1, along="z", steps=None, thick=0.16):
@@ -209,7 +209,16 @@ def tent(s, x, z, yaw=0.0, wide=4.0, long=5.0, high=2.6, side=1.25, tint=OLIVE, 
             q = -long / 2 + long * i / n
             s.beam((e * (W + 0.1), side, q), (e * (W + 1.0), 0.05, q), 0.012, 0.012, DARK, (0.6, 0.55, 0.45), NEAR)
         s.solid((e * W, side / 2, 0), (0.1, side, long))
-        slope_roof(s, e * W, 0.0, -long / 2, long / 2, side, high, "x", 4, 0.08)
+        i0 = 0
+        while i0 < n:
+            if (e, i0) in torn:
+                i0 += 1
+                continue
+            i1 = i0 + 1
+            while i1 < n and (e, i1) not in torn:
+                i1 += 1
+            slope_roof(s, e * W, 0.0, -long / 2 + long * i0 / n, -long / 2 + long * i1 / n, side, high, "x", 4, 0.08)
+            i0 = i1
     both([(-W, 0.02, long / 2), (W, 0.02, long / 2), (W, side, long / 2), (0, high, long / 2), (-W, side, long / 2)], (0, 0, 1), [(-W * UV, 0), (W * UV, 0), (W * UV, side * UV), (0, high * UV), (-W * UV, side * UV)], tint)
     s.solid((0, side / 2, long / 2), (wide, side, 0.1))
     s.solid((0, (side + high) / 2, long / 2), (wide / 2, high - side, 0.1))
@@ -269,7 +278,10 @@ def truck_cab(s, tint=NAVY, wide=2.4):
     s.box((0, 1.12, -0.42), (wide - 0.3, 0.16, 0.5), WOOD, (0.4, 0.3, 0.24), NEAR, step=1.0)
     s.box((0, 1.48, -0.17), (wide - 0.3, 0.6, 0.12), WOOD, (0.4, 0.3, 0.24), NEAR, step=1.0)
     s.solid((0, 1.0, -2.35), (wide, 1.36, 1.7))
-    s.solid((0, 1.55, -0.72), (wide, 2.3, 1.45))
+    s.solid((0, 1.0, -0.72), (wide, 1.2, 1.45))
+    s.solid((0, 2.1, -0.03), (wide - 0.06, 1.0, 0.1))
+    s.solid((0, 2.1, -0.76), (wide, 1.0, 1.36), open=True)
+    s.solid((0, 2.65, -0.66), (wide - 0.04, 0.10, 1.36))
 
 
 def truck(s, x, z, yaw=0.0, tint=NAVY, box=(0.82, 0.82, 0.78), long=6.0, floor=1.08, high=2.35, kind="box", cab=True, ramp=0, tilt=0.0):
@@ -327,8 +339,19 @@ def truck(s, x, z, yaw=0.0, tint=NAVY, box=(0.82, 0.82, 0.78), long=6.0, floor=1
                 uv = [(a * UV, k * 0.3), (a * UV, k * 0.3 + 0.3), (b * UV, k * 0.3 + 0.3), (b * UV, k * 0.3)]
                 s.poly(q, m, uv, CANVAS, t)
                 s.poly([v - m * 0.012 for v in q], -m, uv, CANVAS, [c * 0.75 for c in t])
-        for e in (-1, 1):
-            s.solid((e * (W - 0.02), floor + 1.15, (z0 + z1) / 2), (0.08, 0.9, long))
+        for e, miss in ((-1, {3}), (1, {1})):
+            i0 = 0
+            while i0 < n:
+                if i0 in miss:
+                    i0 += 1
+                    continue
+                i1 = i0 + 1
+                while i1 < n and i1 not in miss:
+                    i1 += 1
+                za = z0 + 0.05 + (long - 0.1) * i0 / n
+                zb = z0 + 0.05 + (long - 0.1) * i1 / n
+                s.solid((e * (W - 0.02), floor + 1.16, (za + zb) / 2), (0.08, 0.88, zb - za))
+                i0 = i1
         s.solid((0, floor + 2.03, (z0 + z1) / 2), (W * 1.5, 0.12, long))
     for k in range(ramp):
         h = floor * (ramp - k) / (ramp + 1)

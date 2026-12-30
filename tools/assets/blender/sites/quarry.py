@@ -253,7 +253,9 @@ for i in range(4):
     s.beam(d, c, 0.14, 0.16, "metal_rust")
     for q in (0.2, 0.5, 0.8):
         s.beam(a.lerp(b, q) + n.normalized() * 0.07, d.lerp(c, q) + n.normalized() * 0.07, 0.07, 0.09, "metal_rust", lods=NEAR)
-s.solid((0, 5.2, 0), (4.6, 2.2, 4.0))
+s.solid((0, 4.38, 0), (2.2, 0.76, 1.95))
+s.solid((0, 5.14, 0), (3.4, 0.77, 3.00))
+s.solid((0, 5.91, 0), (4.8, 0.78, 4.25))
 s.box((0, 3.1, 0), (1.9, 1.7, 1.6), "metal_painted", YELLOW, BOTH, step=0.4)
 for x in (-0.98, 0.98):
     s.tube((x, 3.2, 0), (x + math.copysign(0.22, x), 3.2, 0), 0.78, sides=30, mat="metal_rust", tint=(0.8, 0.76, 0.72))
@@ -302,16 +304,24 @@ def conveyor(a, b, wide=0.95, legs=3):
         p = a.lerp(b, k / (legs + 0.35))
         for sg in (-1, 1):
             foot = Vector((p.x, 0, p.z)) + side * sg * (wide / 2 + 0.10 * p.y)
-            s.beam(foot, p + side * sg * wide / 2, 0.13, 0.13, "metal_rust")
-            s.solid((foot.x, p.y / 2, foot.z), (0.2, p.y, 0.2))
+            top_pt = p + side * sg * wide / 2
+            s.beam(foot, top_pt, 0.13, 0.13, "metal_rust")
+            segs = max(2, math.ceil(p.y / 2.2))
+            for i in range(segs):
+                m_leg = foot.lerp(top_pt, (i + 0.5) / segs)
+                s.solid((m_leg.x, m_leg.y, m_leg.z), (0.2, p.y / segs + 0.04, 0.2))
         for h in (0.35, 0.75):
             q = Vector((p.x, p.y * h, p.z))
             s.beam(q - side * (wide / 2 + 0.10 * p.y * (1 - h)), q + side * (wide / 2 + 0.10 * p.y * (1 - h)), 0.07, 0.07, "metal_rust")
     steps = round(L / 1.4)
     yaw = math.atan2(d.x, d.z)
+    step_len = L / steps + 0.04
     for i in range(steps):
         p = a.lerp(b, (i + 0.5) / steps)
-        s.solid((p.x, p.y + 0.35, p.z), (wide + 0.15, 0.95, 1.5), yaw)
+        q_truss = p + up * 0.31
+        q_belt = p + up * 0.70
+        s.solid((q_truss.x, q_truss.y, q_truss.z), (wide + 0.12, 0.58, step_len), yaw, open=True)
+        s.solid((q_belt.x, q_belt.y, q_belt.z), (wide + 0.06, 0.20, step_len), yaw)
 
 
 s.chunk("c09")
@@ -346,6 +356,10 @@ for k in range(9):
         s.beam(p, q, 0.008, 0.045, "metal_rust", lods=NEAR)
 s.solid((0, 7.6, 0), (4.3, 6.6, 4.3))
 s.solid((0, 3.4, 0), (2.6, 2.2, 2.6))
+for a in (0.0, math.pi / 4):
+    s.solid((0, 11.15, 0), (2.7, 0.60, 2.7), a)
+s.solid((0, 11.70, 0), (1.5, 0.50, 1.5))
+s.solid((0, 12.08, 0), (0.68, 0.28, 0.68))
 s.pop()
 
 # --- Oficina de chapa -----------------------------------------------------------------------------------------------------------------
@@ -454,7 +468,12 @@ def tub(at, yaw, tint, full=True, tipped=False):
         surf(s, lambda u, v: (u * 0.62, 1.02 + 0.22 * (1 - u * u) * (1 - v * v) + 0.05 * noise.noise((u * 3, v * 3, at.x)), v * 0.74), [-1 + q / 3 for q in range(7)], [-1 + q / 3 for q in range(7)], "gravel_ballast", (0.85, 0.85, 0.82), BOTH,
              lambda u, v, p: (p.x * UV, p.z * UV), flip=True)
     s.pop()
-    s.solid((at.x, 0.68, at.z), (1.35, 1.35, 1.75), yaw)
+    if tipped:
+        s.push(at.x, 0, at.z, yaw)
+        s.solid((-0.58, 0.75, 0.0), (1.24, 1.35, 1.75))
+        s.pop()
+    else:
+        s.solid((at.x, 0.68, at.z), (1.35, 1.35, 1.75), yaw)
 
 
 turn = math.atan2(along.x, along.z)
@@ -468,7 +487,6 @@ s.chunk("c15")
 before = R.getstate()
 R.seed(15)
 s.push(11.5, 0, -3.5, 2.5)
-s.solid((-0.7, 1.7, 0.4), (3.2, 3.2, 8.6))
 s.push(-0.7, 0, 0.4)
 loader(s)
 s.pop()
@@ -528,9 +546,10 @@ for i in range(26):
     # Los que caen donde ahora hay algo no van, pero gastan su azar igual.
     taken = any((p - Vector((x, 0, z))).length < r for x, z, r in ((-31, -30.5, 8.5), (-15, -39, 7.5), (31, -28, 7.5), (-20.5, -21.8, 4.5), (27, 0, 5), (13.5, -14.5, 6), (3, 28, 7)))
     with s.discard() if taken else nullcontext():
-        stone(s, (p.x, big * 0.24, p.z), (big * 1.3, big * 0.75, big), cuts=2 if big > 0.8 else 1, rough=0.14, yaw=R.uniform(0, 3), lods=BOTH if big > 0.8 else NEAR)
+        yaw = R.uniform(0, 3)
+        stone(s, (p.x, big * 0.24, p.z), (big * 1.3, big * 0.75, big), cuts=2 if big > 0.8 else 1, rough=0.14, yaw=yaw, lods=BOTH if big > 0.8 else NEAR)
         if big > 0.6:
-            s.solid((p.x, big * 0.2, p.z), (big * 1.1, big * 0.75, big * 0.85))
+            s.solid((p.x, big * 0.2, p.z), (big * 1.1, big * 0.75, big * 0.85), yaw)
 
 # --- Sala cerrada: el polvorin, y el tablero que le da corriente, en la trituradora ------------------------------------------------------------
 with s.aside(52):
@@ -719,12 +738,22 @@ with s.aside(90):
                 q = [a + gs * x0 + Vector((0, y0 + k, 0)), a + gs * x1 + Vector((0, y1 + k, 0)), b + gs * x1 + Vector((0, y1 + k, 0)), b + gs * x0 + Vector((0, y0 + k, 0))]
                 L = (b - a).length * UV
                 s.poly(q, (gs * -(y1 - y0) + Vector((0, x1 - x0, 0))) * up, [(0, 0), (0.4, 0), (0.4, L), (0, L)], mat, t if up > 0 else [c * 0.7 for c in t])
+        mid = (a + b) / 2
+        seg_len = Vector((gd.x, 0, gd.z)).length / 12 + 0.04
+        s.solid((mid.x, mid.y + 2.56, mid.z), (seg_len, 0.14, 1.32), gy)
+        for e in (-1, 1):
+            eave = mid + gs * (e * 0.95)
+            s.solid((eave.x, eave.y + 2.34, eave.z), (seg_len, 0.36, 0.64), gy)
     for t in (0.36, 0.70):
         c = ga.lerp(gb, t)
         for e in (-1, 1):
             top, base = c + gs * e * 0.9 - Vector((0, 0.3, 0)), Vector((c.x, -0.2, c.z)) + gs * e * 1.9
             bar(s, base, top, 0.2, None)
-            s.solid((base.x * 0.7 + top.x * 0.3, 1.5, base.z * 0.7 + top.z * 0.3), (0.3, 3.2, 0.3))
+            segs = 4
+            dy = (top.y - base.y) / segs
+            for k in range(segs):
+                m_leg = base.lerp(top, (k + 0.5) / segs)
+                s.solid((m_leg.x, m_leg.y, m_leg.z), (0.28, dy + 0.04, 0.28))
         for h in (0.3, 0.6, 0.85):
             w = 1.9 - h
             y = -0.2 + (c.y - 0.1) * h
@@ -922,12 +951,14 @@ with s.aside(90):
     for g, r, big in ((97, 37.2, 1.9), (103, 38.0, 1.3), (113, 37.4, 2.2), (124, 38.2, 1.6), (131, 37.0, 2.4), (134, 36.0, 1.2), (147, 37.6, 1.8), (156, 38.2, 1.4), (165, 37.4, 2.0), (188, 37.6, 2.1), (196, 38.4, 1.5),
                       (206, 37.2, 2.3), (211, 36.2, 1.3), (219, 37.8, 1.7), (228, 37.3, 2.0), (268, 38.4, 1.4), (290, 37.8, 2.0), (285, 38.6, 1.3)):
         c = dir_of(g) * r
-        stone(s, (c.x, big * 0.22, c.z), (big * 1.25, big * 0.85, big), cuts=1, rough=0.2, yaw=R.uniform(0, 3), lods=BOTH)
-        s.solid((c.x, big * 0.2, c.z), (big, big * 0.8, big * 0.85))
+        yaw = R.uniform(0, 3)
+        stone(s, (c.x, big * 0.22, c.z), (big * 1.25, big * 0.85, big), cuts=1, rough=0.2, yaw=yaw, lods=BOTH)
+        s.solid((c.x, big * 0.2, c.z), (big, big * 0.8, big * 0.85), yaw)
     for g, r, y, big in ((158.2, 47.0, LOW, 1.7), (160.5, 49.6, LOW, 2.1), (158.0, 50.2, LOW, 1.3), (138, 43.2, LOW, 1.2), (207, 43.8, LOW, 1.5), (216, 49.8, MID, 1.6), (171, 49.9, MID, 1.4), (232, 54.6, HIGH, 1.5)):
         c = dir_of(g) * r
-        stone(s, (c.x, y + big * 0.25, c.z), (big * 1.2, big * 0.85, big), cuts=1, rough=0.2, yaw=R.uniform(0, 3), lods=BOTH)
-        s.solid((c.x, y + big * 0.22, c.z), (big, big * 0.8, big * 0.85))
+        yaw = R.uniform(0, 3)
+        stone(s, (c.x, y + big * 0.25, c.z), (big * 1.2, big * 0.85, big), cuts=1, rough=0.2, yaw=yaw, lods=BOTH)
+        s.solid((c.x, y + big * 0.22, c.z), (big, big * 0.8, big * 0.85), yaw)
     for i in range(46):
         g = R.uniform(94, 290)
         r, y = R.choice([(R.uniform(34.5, 38.2), 0.0), (R.uniform(43.0, 44.8), LOW), (R.uniform(49.2, 50.6), MID)])
