@@ -1,9 +1,11 @@
 /**
- * Servicio de presentación para Cloudflare Workers: un Durable Object por sala,
- * sobre el mismo núcleo `rooms.ts` que usa `serve.ts`.
+ * Servicio de presentación para Cloudflare Workers: un Durable Object por sala
+ * con WebSocket Hibernation API, sobre el mismo núcleo `rooms.ts` que usa `serve.ts`.
  */
 import {
   DEFAULT_ICE,
+  MAX_GUEST_BYTES,
+  MAX_GUEST_MESSAGES,
   PublicDirectory,
   Rooms,
   isValidRoom,
@@ -11,15 +13,14 @@ import {
   signalInfo,
   validatePublicFields,
 } from './rooms.ts'
-import type { Line, PublicFields, PublicResult, PublicSink } from './rooms.ts'
+import type { Line, PublicFields, PublicResult, PublicSink, RestoreEntry, RoomMeta } from './rooms.ts'
 
 /** Declaraciones mínimas del entorno Cloudflare Workers para compilar con `tsc --strict` sin dependencias extra. */
 interface CfWebSocket {
-  accept(): void
   send(message: string): void
   close(code?: number, reason?: string): void
-  addEventListener(type: 'message', listener: (event: { data: unknown }) => void): void
-  addEventListener(type: 'close' | 'error', listener: () => void): void
+  serializeAttachment(value: unknown): void
+  deserializeAttachment(): unknown
 }
 
 interface CfWebSocketPair {
@@ -31,6 +32,18 @@ declare const WebSocketPair: { new (): CfWebSocketPair }
 
 interface CfResponseInit extends ResponseInit {
   webSocket?: CfWebSocket
+}
+
+interface CfDurableObjectStorage {
+  getAlarm(): Promise<number | null>
+  setAlarm(scheduledTime: number | Date): Promise<void>
+  deleteAlarm(): Promise<void>
+}
+
+interface CfDurableObjectState {
+  acceptWebSocket(ws: CfWebSocket, tags?: string[]): void
+  getWebSockets(tag?: string): CfWebSocket[]
+  storage: CfDurableObjectStorage
 }
 
 interface CfDurableObjectStub {
@@ -52,13 +65,76 @@ export interface Env {
   ICE?: string
 }
 
+type WsAttachment =
+  | { room: string; kind: 'idle'; at: number }
+  | { room: string; kind: 'host'; last: number; joinTimes: number[] }
+  | { room: string; kind: 'guest'; id: number; joinedAt: number; bytes: number; messages: number }
+
+interface ManagedLine {
+  readonly ws: CfWebSocket
+  readonly room: string
+  readonly line: Line
+  closed: boolean
+}
+
 function iceList(raw: string | undefined): readonly string[] {
   if (!raw) return DEFAULT_ICE
   const list = raw.split(',').map((item) => item.trim()).filter((item) => item.length > 0)
   return list.length > 0 ? list : DEFAULT_ICE
 }
 
-const SWEEP_INTERVAL_MS = 5_000
+function isValidCloseCode(code: number): boolean {
+  return (
+    Number.isInteger(code) &&
+    code >= 1000 &&
+    code <= 4999 &&
+    code !== 1004 &&
+    code !== 1005 &&
+    code !== 1006 &&
+    code !== 1015
+  )
+}
+
+function parseAttachment(raw: unknown): WsAttachment | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  const room = rec['room']
+  const kind = rec['kind']
+  if (typeof room !== 'string' || !isValidRoom(room)) return null
+  if (kind === 'idle') {
+    const at = rec['at']
+    if (typeof at !== 'number' || !Number.isFinite(at)) return null
+    return { room, kind: 'idle', at }
+  }
+  if (kind === 'host') {
+    const last = rec['last']
+    const rawTimes = rec['joinTimes']
+    if (typeof last !== 'number' || !Number.isInteger(last) || last < 0 || last > 0x7fffffff) return null
+    const joinTimes: number[] = []
+    if (Array.isArray(rawTimes)) {
+      for (const item of rawTimes) {
+        if (typeof item === 'number' && Number.isFinite(item)) joinTimes.push(item)
+      }
+    }
+    return { room, kind: 'host', last, joinTimes }
+  }
+  if (kind === 'guest') {
+    const id = rec['id']
+    const joinedAt = rec['joinedAt']
+    const bytes = rec['bytes']
+    const messages = rec['messages']
+    if (
+      typeof id !== 'number' || !Number.isInteger(id) || id < 1 || id > 0x7fffffff ||
+      typeof joinedAt !== 'number' || !Number.isFinite(joinedAt) ||
+      typeof bytes !== 'number' || !Number.isInteger(bytes) || bytes < 0 || bytes > MAX_GUEST_BYTES ||
+      typeof messages !== 'number' || !Number.isInteger(messages) || messages < 0 || messages > MAX_GUEST_MESSAGES
+    ) {
+      return null
+    }
+    return { room, kind: 'guest', id, joinedAt, bytes, messages }
+  }
+  return null
+}
 
 function jsonHeaders(): HeadersInit {
   return {
@@ -132,53 +208,217 @@ export class DirectoryObject {
   }
 }
 
-/** Un Durable Object por sala: conserva el estado de esa sala mientras haya alguien conectado. */
+/** Un Durable Object por sala con WebSocket Hibernation API: hiberna cuando no hay vencimientos pendientes. */
 export class RoomObject {
   private readonly rooms: Rooms
-  private connections = 0
-  private timer: ReturnType<typeof setInterval> | null = null
+  private readonly lines = new Map<CfWebSocket, ManagedLine>()
+  private roomName: string | null = null
+  private restored = false
   private queue: Promise<unknown> = Promise.resolve()
+  private alarmQueue: Promise<unknown> = Promise.resolve()
 
-  constructor(_state?: unknown, private readonly env?: Env) {
+  constructor(private readonly state: CfDurableObjectState, private readonly env?: Env) {
     this.rooms = new Rooms(() => Date.now(), this.directorySink())
+  }
+
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.queue.then(fn, fn)
+    this.queue = next.then(() => {}, () => {})
+    return next
   }
 
   private directorySink(): PublicSink | undefined {
     const namespace = this.env?.PUBLIC
     if (!namespace) return undefined
     const stub = namespace.get(namespace.idFromName('public'))
-    const call = (path: string, body: object): Promise<Response> => {
-      const run = (): Promise<Response> =>
-        stub.fetch(new Request(`https://public.internal${path}`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(body),
-        }))
-      const next = this.queue.then(run, run)
-      this.queue = next.then(() => {}, () => {})
-      return next
-    }
     return {
-      publish: async (id: string, fields: PublicFields, at: number): Promise<PublicResult> => {
-        try {
-          const response = await call('/internal/publish', { id, fields, at })
-          if (!response.ok) return { ok: false, code: 'invalid' }
-          return await response.json() as PublicResult
-        } catch {
-          return { ok: false, code: 'invalid' }
-        }
-      },
-      remove: async (id: string): Promise<void> => {
-        try {
-          await call('/internal/remove', { id })
-        } catch {
-          // La lista se limpia sola por vencimiento.
-        }
-      },
+      publish: (id: string, fields: PublicFields, at: number): Promise<PublicResult> =>
+        this.enqueue(async () => {
+          try {
+            const response = await stub.fetch(new Request('https://public.internal/internal/publish', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ id, fields, at }),
+            }))
+            if (!response.ok) return { ok: false, code: 'invalid' }
+            return await response.json() as PublicResult
+          } catch {
+            return { ok: false, code: 'invalid' }
+          }
+        }),
+      remove: (id: string): Promise<void> =>
+        this.enqueue(async () => {
+          try {
+            await stub.fetch(new Request('https://public.internal/internal/remove', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ id }),
+            }))
+          } catch {
+            // La lista se limpia sola por vencimiento.
+          }
+        }),
     }
   }
 
-  fetch(request: Request): Response {
+  private safeCloseWs(ws: CfWebSocket, code?: number, reason?: string): void {
+    try {
+      if (code !== undefined && isValidCloseCode(code)) ws.close(code, reason)
+      else ws.close()
+    } catch {
+      // Ya cerrado.
+    }
+  }
+
+  private completeCloseHandshake(ws: CfWebSocket, code: number, reason: string): void {
+    try {
+      if (isValidCloseCode(code)) ws.close(code, reason)
+      else ws.close()
+    } catch {
+      // Ya cerrado.
+    }
+  }
+
+  private createLine(ws: CfWebSocket, room: string): ManagedLine {
+    const managed: ManagedLine = {
+      ws,
+      room,
+      closed: false,
+      line: {
+        send: (text) => {
+          if (managed.closed) return
+          ws.send(text)
+        },
+        close: (code, reason) => {
+          if (managed.closed) return
+          managed.closed = true
+          this.lines.delete(ws)
+          try { ws.serializeAttachment(null) } catch { /* ya cerrado */ }
+          this.safeCloseWs(ws, code, reason)
+        },
+      },
+    }
+    this.lines.set(ws, managed)
+    return managed
+  }
+
+  private ensureRestored(): void {
+    if (this.restored) return
+    this.restored = true
+    const grouped = new Map<string, { entries: RestoreEntry[]; meta?: RoomMeta }>()
+    for (const ws of this.state.getWebSockets()) {
+      let raw: unknown
+      try {
+        raw = ws.deserializeAttachment()
+      } catch {
+        continue
+      }
+      const attachment = parseAttachment(raw)
+      if (attachment === null) continue
+      this.roomName = attachment.room
+      const managed = this.createLine(ws, attachment.room)
+      let bucket = grouped.get(attachment.room)
+      if (!bucket) {
+        bucket = { entries: [] }
+        grouped.set(attachment.room, bucket)
+      }
+      if (attachment.kind === 'idle') {
+        bucket.entries.push({ line: managed.line, state: { kind: 'idle', at: attachment.at } })
+      } else if (attachment.kind === 'host') {
+        bucket.entries.push({ line: managed.line, state: { kind: 'host' } })
+        bucket.meta = { last: attachment.last, joinTimes: attachment.joinTimes }
+      } else {
+        bucket.entries.push({
+          line: managed.line,
+          state: {
+            kind: 'guest',
+            id: attachment.id,
+            joinedAt: attachment.joinedAt,
+            bytes: attachment.bytes,
+            messages: attachment.messages,
+          },
+        })
+      }
+    }
+    for (const [room, bucket] of grouped) {
+      this.rooms.restore(room, bucket.entries, bucket.meta)
+    }
+    for (const [ws, managed] of [...this.lines]) {
+      if (this.rooms.connectionState(managed.room, managed.line) === null) {
+        managed.closed = true
+        this.lines.delete(ws)
+      }
+    }
+  }
+
+  private persistAttachments(): void {
+    for (const [ws, managed] of [...this.lines]) {
+      if (managed.closed) {
+        this.lines.delete(ws)
+        try { ws.serializeAttachment(null) } catch { /* ya cerrado */ }
+        continue
+      }
+      const state = this.rooms.connectionState(managed.room, managed.line)
+      if (state === null) {
+        try { ws.serializeAttachment(null) } catch { /* ya cerrado */ }
+        continue
+      }
+      let attachment: WsAttachment
+      if (state.kind === 'idle') {
+        attachment = { room: managed.room, kind: 'idle', at: state.at }
+      } else if (state.kind === 'host') {
+        const meta = this.rooms.roomMeta(managed.room)
+        attachment = {
+          room: managed.room,
+          kind: 'host',
+          last: meta?.last ?? 0,
+          joinTimes: meta?.joinTimes ?? [],
+        }
+      } else {
+        attachment = {
+          room: managed.room,
+          kind: 'guest',
+          id: state.id,
+          joinedAt: state.joinedAt,
+          bytes: state.bytes,
+          messages: state.messages,
+        }
+      }
+      try { ws.serializeAttachment(attachment) } catch { /* ya cerrado */ }
+    }
+  }
+
+  private computeNextDeadline(): number | null {
+    const now = Date.now()
+    let earliest: number | null = null
+    const rooms = new Set<string>()
+    if (this.roomName !== null) rooms.add(this.roomName)
+    for (const managed of this.lines.values()) rooms.add(managed.room)
+    for (const room of rooms) {
+      const due = this.rooms.nextDeadline(room, now)
+      if (due !== null && (earliest === null || due < earliest)) earliest = due
+    }
+    return earliest
+  }
+
+  private syncAlarm(): Promise<void> {
+    const run = async (): Promise<void> => {
+      const current = await this.state.storage.getAlarm()
+      const latest = this.computeNextDeadline()
+      if (latest === null) {
+        if (current !== null) await this.state.storage.deleteAlarm()
+        return
+      }
+      if (current !== latest) {
+        await this.state.storage.setAlarm(latest)
+      }
+    }
+    const next = this.alarmQueue.then(run, run)
+    this.alarmQueue = next.then(() => {}, () => {})
+    return next
+  }
+
+  async fetch(request: Request): Promise<Response> {
     const { pathname } = new URL(request.url)
     if (!pathname.startsWith('/signal/')) return new Response('', { status: 404 })
     const room = pathname.slice('/signal/'.length)
@@ -187,60 +427,78 @@ export class RoomObject {
       return new Response('', { status: 426 })
     }
 
+    this.ensureRestored()
+    this.roomName = room
+
     const pair = new WebSocketPair()
     const client = pair[0]
     const server = pair[1]
-    server.accept()
+    this.state.acceptWebSocket(server)
 
-    let closed = false
-    const dropConnection = (): void => {
-      if (closed) return
-      closed = true
-      this.connections = Math.max(0, this.connections - 1)
-      if (this.connections === 0 && this.timer !== null) {
-        clearInterval(this.timer)
-        this.timer = null
-      }
-    }
-    const line: Line = {
-      send: (text) => {
-        if (closed) return
-        server.send(text)
-      },
-      close: (code, reason) => {
-        const wasClosed = closed
-        dropConnection()
-        if (!wasClosed) {
-          try { server.close(code, reason) } catch { /* ya cerrado */ }
-        }
-      },
-    }
-    const finish = (): void => {
-      if (closed) return
-      dropConnection()
-      this.rooms.left(room, line)
-    }
-
-    this.connections++
-    if (this.timer === null) {
-      this.timer = setInterval(() => { this.rooms.sweep() }, SWEEP_INTERVAL_MS)
-    }
-    this.rooms.opened(room, line)
-
-    server.addEventListener('message', (event) => {
-      if (closed) return
-      if (typeof event.data !== 'string') {
-        finish()
-        try { server.close(1003, 'text-only') } catch { /* ya cerrado */ }
-        return
-      }
-      this.rooms.heard(room, line, event.data)
-    })
-    server.addEventListener('close', finish)
-    server.addEventListener('error', finish)
+    const managed = this.createLine(server, room)
+    this.rooms.opened(room, managed.line)
+    this.persistAttachments()
+    await this.syncAlarm()
 
     const init: CfResponseInit = { status: 101, webSocket: client }
     return new Response(null, init)
+  }
+
+  async webSocketMessage(ws: CfWebSocket, message: string | ArrayBuffer): Promise<void> {
+    this.ensureRestored()
+    const managed = this.lines.get(ws)
+    if (!managed || managed.closed) return
+    if (typeof message !== 'string') {
+      managed.closed = true
+      this.lines.delete(ws)
+      try { ws.serializeAttachment(null) } catch { /* ya cerrado */ }
+      this.rooms.left(managed.room, managed.line)
+      this.safeCloseWs(ws, 1003, 'text-only')
+      this.persistAttachments()
+      await this.syncAlarm()
+      await this.queue
+      return
+    }
+    this.rooms.heard(managed.room, managed.line, message)
+    this.persistAttachments()
+    await this.syncAlarm()
+    await this.queue
+  }
+
+  async webSocketClose(ws: CfWebSocket, code: number, reason: string, _wasClean: boolean): Promise<void> {
+    this.ensureRestored()
+    const managed = this.lines.get(ws)
+    if (!managed || managed.closed) return
+    managed.closed = true
+    this.lines.delete(ws)
+    try { ws.serializeAttachment(null) } catch { /* ya cerrado */ }
+    this.rooms.left(managed.room, managed.line)
+    this.completeCloseHandshake(ws, code, reason)
+    this.persistAttachments()
+    await this.syncAlarm()
+    await this.queue
+  }
+
+  async webSocketError(ws: CfWebSocket, _error: unknown): Promise<void> {
+    this.ensureRestored()
+    const managed = this.lines.get(ws)
+    if (!managed || managed.closed) return
+    managed.closed = true
+    this.lines.delete(ws)
+    try { ws.serializeAttachment(null) } catch { /* ya cerrado */ }
+    this.rooms.left(managed.room, managed.line)
+    this.safeCloseWs(ws)
+    this.persistAttachments()
+    await this.syncAlarm()
+    await this.queue
+  }
+
+  async alarm(): Promise<void> {
+    this.ensureRestored()
+    this.rooms.sweep()
+    this.persistAttachments()
+    await this.syncAlarm()
+    await this.queue
   }
 }
 
