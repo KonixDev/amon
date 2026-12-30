@@ -9,6 +9,7 @@ priv fn gw_with(config: Config) -> Gt {
         if !within(w.post.place.x, w.post.place.z, h.flat.x, h.flat.z, PREPARE_FROM + 60.0) { continue }
         w.post.guards.clear()
         w.return_at.clear()
+        w.seeded.clear()
     }
     h
 }
@@ -339,6 +340,52 @@ test "guardias: vuelve cuando nadie está cerca, y no antes" {
     gt_place(mut h, a, place.x + place.radius + 250.0, place.z)
     gt_run(mut h, SPAWN_RETRY_MS * 3.0)
     assert h.game.core.wards[w].post.guards[0].id != 0 && h.game.core.wards[w].post.guards[0].id != id && h.game.core.wards[w].post.guards[0].hp > 0
+}
+
+test "guardias: al hacer tp de admin al borde de un sitio aparece toda la dotación rápido" {
+    let h = gt_with(Config { guards: true, ..gt_config() }, Saved {})
+    let a = gt_join(mut h, "Ana", 1, 0.0, 0.0)
+    let row = gt_row(h, a)
+    h.game.core.players.rows[row].god = true
+    // Elegimos un sitio con dotación cuya instancia más cercana al llano esté fuera de PREPARE_FROM.
+    let chosen_w: Option<u64> = .None
+    for kind in [amon.worldgen.SiteKind.RAIL_STATION, amon.worldgen.SiteKind.CHECKPOINT, amon.worldgen.SiteKind.QUARRY, amon.worldgen.SiteKind.MEAT_PLANT, amon.worldgen.SiteKind.RADAR_BASE] {
+        let nearest: Option<(u64, f64)> = .None
+        for w in 0..h.game.core.wards.len() {
+            let p = h.game.core.wards[w].post.place
+            if p.kind != kind || h.game.core.wards[w].post.guards.is_empty() { continue }
+            let d = (p.x - h.flat.x).hypot(p.z - h.flat.z)
+            if nearest is .Some(old) && old.1 <= d { continue }
+            nearest = .Some((w, d))
+        }
+        if nearest is .Some(found) && found.1 > PREPARE_FROM + 60.0 {
+            chosen_w = .Some(found.0)
+            break
+        }
+    }
+    let .Some(w) = chosen_w else { assert false; return }
+    let kind = h.game.core.wards[w].post.place.kind
+    let staff = h.game.core.wards[w].staff
+    assert staff >= 2 && !h.game.core.wards[w].wanted && !h.game.core.wards[w].post.ready
+    // TP de la UI de admin al borde del sitio (`radius + 10 m`).
+    let ana = gt_id(h, a)
+    assert run_admin(mut h.game, ana, amon.protocol.AdminAction.TELEPORT, ana, kind.to_u32(), 1, 0.0, 0.0, "") == amon.protocol.ActionCode.OK
+    gt_deliver(mut h)
+    // El TP dispara el sondeo inmediatamente sin esperar WARD_EVERY ticks.
+    assert h.game.core.wards[w].wanted
+    let steps: u64 = 0
+    while !h.game.core.wards[w].post.ready && steps < 6000 {
+        gt_ticks(mut h, 1)
+        steps += 1
+    }
+    assert h.game.core.wards[w].post.ready
+    // Apenas termina de prepararse el puesto, toda la dotación inicial aparece aunque el admin esté en el borde.
+    let alive: u64 = 0
+    for slot in 0..staff {
+        if h.game.core.wards[w].post.guards[slot].id != 0 { alive += 1 }
+        assert h.game.core.wards[w].seeded[slot]
+    }
+    assert alive == staff
 }
 
 /// Un mundo de lado `size` con un jugador o dos en cada radar, frigorífico y cantera (15 guardias cada 2 km), todos peleando.

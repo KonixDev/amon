@@ -7,8 +7,8 @@ pub const FIRST_GUARD: u32 = 0x7f00_0000
 /// Metros al sitio desde los que se arma su puesto: bastante antes de que se lo pueda ver.
 const PREPARE_FROM: f64 = 450.0
 /// Lo que puede gastar un paso armando mapas, y de a cuánto se mira el reloj.
-const PREPARE_BUDGET_NS: u64 = 1_500_000
-const PREPARE_WORK: u64 = 400
+const PREPARE_BUDGET_NS: u64 = 3_500_000
+const PREPARE_WORK: u64 = 800
 /// Metros alrededor del radio del sitio que hacen falta cargados.
 const WARD_MARGIN: f64 = 30.0
 /// Cada cuántos pasos se mira quién anda cerca y se retienen los sectores: menos de los que tarda `Terrain` en soltarlos.
@@ -21,7 +21,8 @@ const LOUD_RANGE: f64 = 250.0
 /// Nadie aparece a menos de esto de un jugador, ni donde un jugador lo pueda ver.
 pub const SPAWN_CLEAR: f64 = 45.0
 const SPAWN_SEEN: f64 = 300.0
-const SPAWN_RETRY_MS: f64 = 3000.0
+const SPAWN_RETRY_MS: f64 = 1000.0
+const SPAWN_TRIES: u32 = 8
 const LYING_MS: f64 = 20000.0
 const RETURN_MIN_MS: f64 = 360000.0
 const RETURN_MAX_MS: f64 = 540000.0
@@ -49,7 +50,7 @@ pub fn make_wards(mut g: Core) {
     for i in 0..g.terrain.sites.placed.len() {
         let post = amon.guards.Post.new(g.terrain.sites.placed[i], i, seed ^ (i.to_u32() + 1).wrapping_mul(0x9e3779b1))
         let slots = post.guards.len()
-        g.wards.push(Ward { post: move post, staff: slots, return_at: Vec.filled(slots, 0.0) })
+        g.wards.push(Ward { post: move post, staff: slots, return_at: Vec.filled(slots, 0.0), seeded: Vec.filled(slots, false) })
     }
 }
 
@@ -144,6 +145,17 @@ priv fn survey(mut g: Core, w: u64) {
 
 pub fn Ward.awake(w: Ward, time: f64) -> bool { w.near || time < w.stirred_until }
 
+/// Sondea enseguida los puestos cercanos a `(x, z)` tras un teletransporte, sin esperar al ciclo de `WARD_EVERY`.
+pub fn nudge_wards(mut g: Core, x: f64, z: f64) {
+    for w in 0..g.wards.len() {
+        if g.wards[w].post.guards.is_empty() { continue }
+        let place = g.wards[w].post.place
+        if !within(x, z, place.x, place.z, PREPARE_FROM) { continue }
+        survey(mut g, w)
+        if g.wards[w].post.ready && g.wards[w].held { populate_ward(mut g, w) }
+    }
+}
+
 /// Murió, se fue o lo movieron: los guardias que lo tenían a la vista dejan de buscarlo ahí.
 pub fn guards_forget(mut g: Core, player: u32) { for w in mut g.wards { if w.post.ready { w.post.forget(player, g.time) } } }
 
@@ -186,7 +198,10 @@ pub fn step_guards(mut g: Core, elapsed_ms: f64, day_time: f64, round: u32) {
 priv fn prepare_ward(mut g: Core, w: u64) {
     let start = std.perf.now_ns()
     for _ in 0..g.prepare_turns {
-        if g.wards[w].post.prepare(mut g.terrain, mut g.scratch, PREPARE_WORK) { return }
+        if g.wards[w].post.prepare(mut g.terrain, mut g.scratch, PREPARE_WORK) {
+            populate_ward(mut g, w)
+            return
+        }
         let now = std.perf.now_ns()
         if now < start || now - start > PREPARE_BUDGET_NS { return }
     }
@@ -315,6 +330,47 @@ pub fn guard_loot(mut r: amon.game.Random, rank: u8, weapon: u8) -> Vec<amon.pro
     out
 }
 
+priv fn min_player_dist_sq(g: Core, at: amon.protocol.Vec3) -> f64 {
+    let best = std.f64.INFINITY
+    for i in 0..g.players.len() {
+        let s = g.players.rows[i].state
+        let dx = s.x - at.x
+        let dz = s.z - at.z
+        let d = dx * dx + dz * dz
+        if d < best { best = d }
+    }
+    best
+}
+
+/// Puebla los lugares libres de un puesto listo: prueba varios candidatos por turno y, solo en el poblado inicial,
+/// si todos están a la vista o cerca de un jugador elige el más alejado para no dejar el sitio vacío.
+priv fn populate_ward(mut g: Core, w: u64) {
+    if !g.wards[w].post.ready || !g.wards[w].wanted || !g.wards[w].held { return }
+    for slot in 0..g.wards[w].post.guards.len() {
+        if g.wards[w].post.guards[slot].id != 0 || g.time < g.wards[w].return_at[slot] { continue }
+        g.wards[w].return_at[slot] = g.time + SPAWN_RETRY_MS
+        let is_seeded = slot >= g.wards[w].seeded.len() || g.wards[w].seeded[slot]
+        let chosen: Option<amon.protocol.Vec3> = .None
+        let fallback: Option<amon.protocol.Vec3> = .None
+        let best_dist: f64 = -1.0
+        for _ in 0..SPAWN_TRIES {
+            let .Some(at) = g.wards[w].post.spawn_spot(slot, mut g.terrain, mut g.scratch) else { continue }
+            if is_hidden(mut g, at) {
+                chosen = .Some(at)
+                break
+            }
+            if !is_seeded {
+                let d = min_player_dist_sq(g, at)
+                if d > best_dist {
+                    best_dist = d
+                    fallback = .Some(at)
+                }
+            }
+        }
+        if chosen is .Some(at) { put_guard(mut g, w, slot, at) } else if fallback is .Some(at) { put_guard(mut g, w, slot, at) }
+    }
+}
+
 /// Una vez por segundo: se levantan los caídos y vuelven los que ya pueden.
 pub fn tend_guards(mut g: Core) {
     let k = g.guards.len()
@@ -330,16 +386,7 @@ pub fn tend_guards(mut g: Core) {
         let _ = g.guards.remove(id)
         g.wards[w].post.guards[slot].id = 0
     }
-    for w in 0..g.wards.len() {
-        if !g.wards[w].post.ready || !g.wards[w].wanted || !g.wards[w].held { continue }
-        for slot in 0..g.wards[w].post.guards.len() {
-            if g.wards[w].post.guards[slot].id != 0 || g.time < g.wards[w].return_at[slot] { continue }
-            g.wards[w].return_at[slot] = g.time + SPAWN_RETRY_MS
-            let .Some(at) = g.wards[w].post.spawn_spot(slot, mut g.terrain, mut g.scratch) else { continue }
-            if !is_hidden(mut g, at) { continue }
-            put_guard(mut g, w, slot, at)
-        }
-    }
+    for w in 0..g.wards.len() { populate_ward(mut g, w) }
 }
 
 /// Nadie cerca, y nadie con el lugar a la vista.
@@ -363,6 +410,7 @@ pub fn put_guard(mut g: Core, w: u64, slot: u64, at: amon.protocol.Vec3) {
     // Dio la vuelta y ese número sigue en pie: el que viene.
     if g.guards.at(id).is_some() { return }
     g.wards[w].post.put(slot, id, at, g.time)
+    if slot < g.wards[w].seeded.len() { g.wards[w].seeded[slot] = true }
     g.guards.put(id, GuardBody { ward: w, slot })
     g.appear(id, at.x, at.z)
 }
