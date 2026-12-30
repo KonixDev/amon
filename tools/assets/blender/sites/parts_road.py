@@ -283,7 +283,7 @@ def wire(s, a, b, r=0.38, turns=3.4, solid=True, y=0.0, squash=1.0):
         s.tube(a + Vector((0, r * squash * h, 0)), b + Vector((0, r * squash * h, 0)), 0.006, sides=3, mat=RUST, caps=False, lods=BOTH)
     if solid:
         m = (a + b) / 2
-        s.solid((m.x, y + r * squash, m.z), (L, 2 * r * squash, r * 1.3), math.atan2(-d.z, d.x))
+        s.solid((m.x, y + r * squash, m.z), (L, 2 * r * squash, r * 1.3), math.atan2(-d.z, d.x), open=True)
 
 
 # --- escaleras y barandas --------------------------------------------------------------------------------------------------------
@@ -305,7 +305,7 @@ def railing(s, points, high=1.0, mat=RUST, tint=None, bars=2, solid=True, post=1
         if solid:
             m = (a + b) / 2
             flat = Vector((b.x - a.x, 0, b.z - a.z))
-            s.solid((m.x, m.y + high / 2, m.z), (flat.length, high + abs(b.y - a.y), 0.05), math.atan2(-flat.z, flat.x))
+            s.solid((m.x, m.y + high / 2, m.z), (flat.length, high + abs(b.y - a.y), 0.05), math.atan2(-flat.z, flat.x), open=True)
 
 
 def stairs(s, x, y, z, yaw=0.0, steps=8, rise=0.36, deep=0.29, wide=1.0, mat=RUST, tint=None, rails=(True, True), high=0.95, block=False, tread_mat=None, open_top=0):
@@ -340,7 +340,7 @@ def stairs(s, x, y, z, yaw=0.0, steps=8, rise=0.36, deep=0.29, wide=1.0, mat=RUS
             s.tube(a + Vector((0, h, 0)), b + Vector((0, h, 0)), r, sides=6, mat=mat, tint=tint, caps=False, lods=BOTH if h == high else NEAR)
         for i in range(0, steps, 2):
             k = min(2, steps - i)
-            s.solid((xx, (i + 1) * rise + (high + (k - 1) * rise) / 2, -(i + k / 2) * deep), (0.05, high + (k - 1) * rise, deep * k))
+            s.solid((xx, (i + 1) * rise + (high + (k - 1) * rise) / 2, -(i + k / 2) * deep), (0.05, high + (k - 1) * rise, deep * k), open=True)
     s.pop()
 
 
@@ -360,7 +360,7 @@ def grate(s, center, size, bars=9, mat=RUST, tint=None, solid=True, along="x"):
             s.box((x + t * (w - 0.08), y - 0.018, z), ((w - 0.08) / bars * 0.62, 0.035, d - 0.06), mat, tint, NEAR, step=3.0)
     s.box((x, y - 0.045, z), (w, 0.09, d), mat, tint, FAR)
     if solid:
-        s.solid((x, y - 0.06, z), (w, 0.12, d))
+        s.solid((x, y - 0.06, z), (w, 0.12, d), open=True)
 
 
 # --- ruedas -----------------------------------------------------------------------------------------------------------------------
@@ -478,6 +478,13 @@ def car(s, kind="sedan", color=(0.42, 0.60, 0.74), wreck=False, flat=0.05, doors
             turned = lambda z, t: rot @ (Vector(lid(z, t)) - h) + h
             skin(s, turned, zs, across, mat, tone, up, NEAR, back=dark, gap=0.03)
             skin(s, turned, [z0, z1], [-1, 1], mat, tone, up, FAR)
+            w_lid = girth((z0 + z1) / 2) * 1.88
+            p0 = rot @ (Vector((0, belt(z0), z0)) - h) + h
+            p1 = rot @ (Vector((0, belt(z1), z1)) - h) + h
+            dp = p1 - p0
+            for k in range(2):
+                c_lid = p0.lerp(p1, (k + 0.5) / 2)
+                s.solid((c_lid.x, c_lid.y, c_lid.z), (w_lid, max(0.08, abs(dp.y) / 2), max(0.08, abs(dp.z) / 2)))
         elif lift is not None:
             skin(s, lid, zs, across, mat, tone, (0, 1, 0), NEAR)
             skin(s, lid, [z0, z1], [-1, 1], mat, tone, (0, 1, 0), FAR)
@@ -571,9 +578,9 @@ def car(s, kind="sedan", color=(0.42, 0.60, 0.74), wreck=False, flat=0.05, doors
         # Portaequipaje con valijas atadas.
         for z in (wind + 0.25, back - 0.2):
             s.beam((-top_w, roof + 0.05, z), (top_w, roof + 0.05, z), 0.03, 0.03, RUST, STEEL, NEAR)
-        suitcase(s, -0.25, roof + 0.07, (wind + back) / 2 - 0.12, 0.05, (0.62, 0.22, 0.42), (0.52, 0.34, 0.22), solid=False)
-        suitcase(s, 0.30, roof + 0.07, (wind + back) / 2 + 0.05, 1.5, (0.55, 0.18, 0.38), (0.30, 0.36, 0.34), solid=False)
-        suitcase(s, -0.12, roof + 0.29, (wind + back) / 2 - 0.02, 0.2, (0.70, 0.16, 0.44), (0.60, 0.52, 0.38), solid=False)
+        suitcase(s, -0.25, roof + 0.07, (wind + back) / 2 - 0.12, 0.05, (0.62, 0.22, 0.42), (0.52, 0.34, 0.22), solid=True)
+        suitcase(s, 0.30, roof + 0.07, (wind + back) / 2 + 0.05, 1.5, (0.55, 0.18, 0.38), (0.30, 0.36, 0.34), solid=True)
+        suitcase(s, -0.12, roof + 0.29, (wind + back) / 2 - 0.02, 0.2, (0.70, 0.16, 0.44), (0.60, 0.52, 0.38), solid=True)
     if bed:
         s.solid((0, 0.575, (a + tail) / 2), (W, 0.67, tail - a))
         s.solid((0, 0.44, (tail + b) / 2), (W, 0.38, b - tail))
@@ -582,7 +589,14 @@ def car(s, kind="sedan", color=(0.42, 0.60, 0.74), wreck=False, flat=0.05, doors
         s.solid((0, 0.76, b - 0.04), (W, 0.32, 0.1))
     else:
         s.solid((0, 0.575, 0), (W, 0.67, L))
-    s.solid((0, (0.9 + roof) / 2, (wind + back) / 2 + 0.02), (2 * top_w + 0.12, roof - 0.9 + 0.02, back - wind + 0.36))
+    # Cabina: zona vidriada abierta a tiros (`open=True`), techo y parantes sólidos.
+    win_h = max(0.10, roof - 0.07 - 0.91)
+    s.solid((0, 0.91 + win_h / 2, (wind + back) / 2), (2 * top_w + 0.06, win_h, back - wind + 0.10), open=True)
+    s.solid((0, roof - 0.03, (wind + back) / 2), (2 * top_w + 0.10, 0.08, back - wind + 0.16))
+    for sg in (-1, 1):
+        px = sg * (base_w + top_w) / 2
+        s.solid((px, 0.91 + win_h / 2, (cowl + 0.02 + wind) / 2), (0.09, win_h, 0.10))
+        s.solid((px, 0.91 + win_h / 2, (tail - 0.02 + back) / 2), (0.09, win_h, 0.14 if kind == "sedan" else 0.10))
     s.pop()
 
 
@@ -706,7 +720,11 @@ def bus(s, color=(0.26, 0.48, 0.74), band=(0.86, 0.80, 0.64), seed=0.0, sag=0.0)
             else:
                 pane(s, (x0, lo + 0.02, z - way * 0.02), (x1, lo + 0.02, z - way * 0.02), (x1, sash - 0.02, z - way * 0.02), (x0, sash - 0.02, z - way * 0.02), (0, 0, way))
         s.solid((0, (0.36 + lo) / 2, z - way * 0.04), (W, lo - 0.36, 0.1))
-        s.solid((0, (lo + sash) / 2, z - way * 0.03), (W, sash - lo, 0.06))
+        for x in (-half + 0.04, 0, half - 0.04):
+            s.solid((x, (lo + sash) / 2, z - way * 0.03), (0.08, sash - lo, 0.08))
+        for x0, x1 in ((-half + 0.08, -0.04), (0.04, half - 0.08)):
+            s.solid(((x0 + x1) / 2, (lo + sash) / 2, z - way * 0.03), (x1 - x0, sash - lo, 0.06), open=True)
+        s.solid((0, (sash + eave) / 2, z - way * 0.03), (W, eave - sash, 0.08))
         s.box((0, 0.50, z + way * 0.10), (W + 0.04, 0.20, 0.09), RUST, STEEL, BOTH, step=0.8)
     s.box((0, 2.62, F - 0.03), (1.30, 0.24, 0.06), RUBBER, (0.16, 0.16, 0.16), BOTH, step=0.7)
     letters(s, "TERMINAL", (0, 2.62, F - 0.05), 0.13, tint=(0.80, 0.70, 0.38), deep=0.014)
@@ -767,7 +785,7 @@ def truck(s, seed=0.0, ruined=True):
         s.tube((-0.17, 0.5, z), (0.17, 0.5, z), 0.2, sides=10, mat=RUST, tint=(0.5, 0.45, 0.4), lods=NEAR)
         for sg in (-1, 1):
             # Una rueda se quemó entera y quedó la llanta.
-            wheel(s, sg * (W / 2 - 0.17), 0.46, z, 0.48, 0.28, 0.0, sg, tyre=not (ruined and (z < 0 or (sg > 0 and z > 2))), tint=(0.2, 0.19, 0.18), sides=16)
+            wheel(s, sg * (W / 2 - 0.17), 0.46, z, 0.48, 0.28, 0.0, sg, tyre=not (ruined and (z < 0 or (sg > 0 and z > 2))), tint=(0.2, 0.19, 0.18), sides=16, solid=(z > 0))
     # Capot y guardabarros.
     loft(s, [(-3.22, chamfered(0.52, 0.86, 1.46, 0.12)), (-2.3, chamfered(0.60, 0.86, 1.62, 0.14)), (-1.72, chamfered(0.66, 0.86, 1.70, 0.14))], mat, tone)
     s.box((0, 1.12, -3.235), (0.80, 0.50, 0.03), RUBBER, (0.10, 0.10, 0.10), NEAR)
@@ -806,7 +824,11 @@ def truck(s, seed=0.0, ruined=True):
         s.box((x, 1.08, -1.0), (0.5, 0.05, 0.48), RUST, dark, NEAR)
     ring(s, (-0.55, 1.55, -1.42), 0.22, 0.013, "z", 12, RUST, (0.4, 0.37, 0.34))
     s.tube((-0.55, 1.1, -1.65), (-0.55, 1.55, -1.42), 0.02, sides=5, mat=RUST, lods=NEAR)
-    s.solid((0, (y0 + 1.75) / 2, (z0 + z1) / 2), (W - 0.1, 1.75 - y0 + 0.2, z1 - z0))
+    # Cabina: piso/asientos, frente, espalda y puerta derecha sólidos; puerta izquierda arrancada y ventanillas abiertas.
+    s.solid((0, y0 + 0.15, (z0 + z1) / 2), (2 * g, 0.30, z1 - z0))
+    s.solid((0, (y0 + y1) / 2, z0 + 0.04), (2 * g, y1 - y0, 0.10))
+    s.solid((0, (y0 + 1.75) / 2, z1 - 0.04), (2 * g, 1.75 - y0, 0.10))
+    s.solid((g, (y0 + y1) / 2, (z0 + z1) / 2), (0.10, y1 - y0, z1 - z0))
     s.solid((0, y2 + 0.05, (z0 + z1) / 2 + 0.05), (W - 0.16, 0.14, z1 - z0))
     # Caja: piso de tablas, barandas de costado y arcos.
     b0, b1 = -0.36, 3.30
@@ -825,12 +847,17 @@ def truck(s, seed=0.0, ruined=True):
             s.box((q, y, (b0 + b1) / 2 - (0.8 if gone else 0)), (0.04, w, b1 - b0 - (1.6 if gone else 0)), WOOD, s.tint(0.15, 0.5), BOTH, step=1.2)
         for z in (b0 + 0.1, 0.85, 2.05, b1 - 0.1):
             s.box((q + sg * 0.035, FLOOR + 0.30, z), (0.05, 0.74, 0.07), RUST, (0.6, 0.55, 0.5), NEAR)
-        s.solid((q, FLOOR + 0.32, (b0 + b1) / 2), (0.08, 0.66, b1 - b0))
+        if sg < 0:
+            s.solid((q, FLOOR + 0.32, (b0 + b1) / 2), (0.08, 0.66, b1 - b0), open=True)
+        else:
+            s.solid((q, FLOOR + 0.32, (b0 + b1 - 1.6) / 2), (0.08, 0.66, b1 - b0 - 1.6), open=True)
+            s.solid((q, FLOOR + 0.22, b1 - 0.8), (0.08, 0.44, 1.6), open=True)
     s.box((0, FLOOR + 0.33, b0 + 0.02), (W - 0.1, 0.64, 0.05), mat, tone_at(tone, (0, 1.4, 0)), BOTH, step=0.5)
     s.solid((0, FLOOR + 0.33, b0 + 0.02), (W, 0.66, 0.07))
-    # Compuerta colgando.
+    # Compuerta colgando (empalma debajo del piso de la caja para no crear un escalón que trabe la subida).
     s.push(0, FLOOR - 0.08, b1 + 0.03, 0, -0.10)
     s.box((0, -0.31, 0), (W - 0.12, 0.60, 0.05), mat, tone_at(tone, (1, 1.2, 3)), BOTH, step=0.5)
+    s.solid((0, -0.39, 0), (W - 0.12, 0.46, 0.06))
     s.pop()
     bows = [b0 + 0.1, 0.85, 2.05, b1 - 0.1]
     arc = lambda t: Vector(((W / 2 - 0.02) * math.copysign(min(1.0, abs(t) * 1.35), t), FLOOR + 0.64 + 1.16 * (1 - max(0.0, abs(t) - 0.45) / 0.55) ** (0.7 if abs(t) > 0.45 else 1), 0))
@@ -985,7 +1012,7 @@ def table(s, x, y, z, yaw=0.0, size=(1.4, 0.76, 0.7), mat=WOOD, tint=(0.62, 0.56
             s.box((sx * (w / 2 - 0.05), h / 2 - 0.02, sz * (d / 2 - 0.05)), (0.055, h - 0.04, 0.055), RUBBER, lods=NEAR)
         s.box((sx * (w / 2 - 0.05), h - 0.1, 0), (0.03, 0.1, d - 0.12), RUBBER, lods=NEAR)
     if solid:
-        s.solid((0, h / 2, 0), (w, h, d))
+        s.solid((0, h - 0.04, 0), (w, 0.08, d))
     s.pop()
 
 
