@@ -101,6 +101,9 @@ for i in range(36):
     p = [Vector((SX + math.cos(q) * r, SY + math.sin(q) * r, BZ)) for q, r in ((a, 0.735), (b, 0.735), (a + 0.02, 0.81))]
     for e in (-1, 1):
         s.poly([v + Vector((0, 0, e * 0.005)) for v in p], (0, 0, e), [(v.x * UV, v.y * UV) for v in p], IRON, BLADE, NEAR)
+# Disco de sierra circular (r=0,74..0,81) en dos cajas cruzadas inscritas.
+s.solid((SX, SY, BZ), (0.74, 1.44, 0.08))
+s.solid((SX, SY, BZ), (1.44, 0.74, 0.08))
 s.tube((SX, SY - 0.02, BZ), (SX, SY - 0.02, RZ + 2.2), 0.045, sides=9, mat=IRON)
 for z in (RZ + 0.62, RZ + 1.75):
     s.box((SX, SY - 0.07, z), (0.24, 0.2, 0.14), IRON, lods=NEAR)
@@ -124,7 +127,7 @@ s.tube((EX + 0.75, 1.05, EZ + 0.55), (EX + 0.75, 5.9, EZ + 0.55), 0.055, sides=8
 s.solid((EX, 0.55, EZ + 0.55), (2.0, 1.1, 1.35))
 for y0, y1 in ((SY + 0.28, 1.55), (SY - 0.32, 0.35)):
     s.beam((SX, y0, EZ), (EX - 0.1, y1, EZ), 0.13, 0.014, "timber_dark", (0.75, 0.55, 0.42), BOTH)
-s.solid(((SX + EX) / 2 - 0.1, 0.95, EZ), (3.0, 0.9, 0.16))
+s.solid(((SX + EX) / 2 - 0.1, 0.95, EZ), (3.0, 0.9, 0.16), open=True)
 mound(s, 1.5, 6.9, 1.7, 1.5, 0.80, "rock_quarry", DUST, seed=2.0, sides=16, rings=4)
 mound(s, -0.6, 6.0, 0.8, 0.7, 0.28, "rock_quarry", DUST, seed=5.0, sides=12, rings=3, sharp=0.6, solid=False)
 
@@ -190,7 +193,8 @@ for x in (line(4.75), line(6.57)):
 for i in range(3):
     x = lerp(8.75, 10.5, (i + 0.5) / 3)
     s.solid((x, line(x).y - 0.05, LZ), (0.6, 0.5, 0.82))
-s.solid((8.92, 2.3, LZ), (0.14, 4.6, 1.25))
+for e in (-1, 1):
+    s.solid((8.92, 2.3, LZ + e * 0.55), (0.14, 4.6, 0.16))
 s.tube((10.5, 6.08, LZ - 0.42), (10.5, 6.08, LZ + 0.42), 0.16, sides=12, mat=IRON)
 # El pedazo que cayó quedó acostado al costado.
 s.push(8.0, 0.0, 8.75, 0.35)
@@ -288,7 +292,13 @@ for y in (MH - 0.25, MH - 0.6):
 s.tube((TIP.x, TIP.y - 0.3, TIP.z - 0.06), (TIP.x, TIP.y - 0.3, TIP.z + 0.06), 0.18, sides=12, mat=IRON)
 HANG = Vector((TIP.x, 6.35, TIP.z))
 s.tube(TIP - Vector((0.1, 0.3, 0)), HANG, 0.018, sides=5, mat=IRON, caps=False)
-log(s, HANG + Vector((-2.1, -0.75, 0.55)), HANG + Vector((1.9, 0.05, -0.55)), 0.33, 11)
+a_log, b_log = HANG + Vector((-2.1, -0.75, 0.55)), HANG + Vector((1.9, 0.05, -0.55))
+log(s, a_log, b_log, 0.33, 11)
+d_log = b_log - a_log
+log_len, log_yaw = math.hypot(d_log.x, d_log.z), math.atan2(-d_log.z, d_log.x)
+for i in range(3):
+    p_log = a_log.lerp(b_log, (i + 0.5) / 3)
+    s.solid((p_log.x, p_log.y, p_log.z), (log_len / 3 + 0.04, 0.64, 0.64), log_yaw)
 for e in (-1, 1):
     s.beam(HANG, HANG + Vector((0.12 * e, -0.35, 0.36 * e)), 0.05, 0.05, IRON, lods=BOTH)
     s.beam(HANG + Vector((0.12 * e, -0.35, 0.36 * e)), HANG + Vector((0.05 * e, -0.75, 0.26 * e)), 0.05, 0.05, IRON, lods=NEAR)
@@ -369,13 +379,20 @@ s.poly([(-0.84, 1.6, -2.03), (0.84, 1.6, -2.03), (0.82, 2.42, -1.87), (-0.82, 2.
 s.push(-0.95, 1.2, -1.98, 1.15)
 s.box((-0.02, -0.02, 0.02), (0.05, 0.76, 0.05), PAINT, BLUE, NEAR)
 s.box((-0.62, 0.0, 0), (1.22, 0.76, 0.06), PAINT, BLUE, BOTH, step=1)
+s.solid((-0.62, 0.0, 0), (1.22, 0.76, 0.08))
 s.pop()
 s.box((0.1, 1.68, -0.85), (1.5, 0.16, 0.42), CANVAS, (0.5, 0.36, 0.26), NEAR)
 s.push(-0.42, 1.86, -1.62, 0, -0.5)
 lathe(s, [(0.19, -0.015), (0.215, 0.0), (0.19, 0.015), (0.17, 0.0), (0.19, -0.015)], DARK, 14, (0.5, 0.5, 0.5), NEAR)
 s.pop()
-s.solid((0, 0.95, -2.9), (2.1, 1.45, 1.7))
-s.solid((0, 1.35, -1.3), (1.95, 2.3, 1.45))
+# Trompa baja y guardabarros (hasta y=1,16) + capó central (hasta y=1,68).
+s.solid((0, 0.68, -2.92), (2.10, 0.96, 1.75))
+s.solid((0, 1.42, -2.88), (1.06, 0.52, 1.65))
+# Cabina: parte baja sólida hasta antepecho, pared trasera y techo sólidos; ventanales/parabrisas permeables.
+s.solid((0, 0.90, -1.30), (1.90, 1.40, 1.45))
+s.solid((0, 2.00, -0.60), (1.86, 0.90, 0.12))
+s.solid((0, 2.46, -1.28), (1.88, 0.12, 1.55))
+s.solid((0, 2.00, -1.34), (1.88, 0.80, 1.36), open=True)
 # Caja con estacas y troncos.
 deck(s, -1.15, 1.15, -0.45, 4.15, 1.02, along="x", wide=0.24, solid=0)
 s.solid((0, 0.62, 1.85), (2.3, 0.82, 4.6))
