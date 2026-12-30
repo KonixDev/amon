@@ -729,7 +729,7 @@ for lx, lz in ((-4.9, -4.7), (4.9, -4.7), (-4.9, -0.7), (4.9, -0.7)):
 s.lamp((-4.9, LOW - 0.45, -4.7), 11.0, 0xFFCF8C)
 s.lamp((4.9, LOW - 0.45, -0.7), 11.0, 0xFFCF8C)
 # Vending vieja junto a la tienda y depósito del parador.
-s.push(X0 + 1.25, 0.0, Z0 - 0.50, 0.0)
+s.push(X0 + 1.25, 0.15, Z0 - 0.53, 0.0)
 s.box((0, 0.90, 0), (0.92, 1.80, 0.72), PAINT, (0.30, 0.48, 0.56), BOTH, step=0.7)
 s.box((0, 1.35, -0.37), (0.74, 0.86, 0.02), "glass_dirty", (1, 1, 1), NEAR)
 for k in range(4):
@@ -741,7 +741,7 @@ s.pop()
 # Pallets, cajones, tambores y cubiertas en el fondo izquierdo.
 pallet(s, -9.4, 17.1, 3, 0.25)
 crate(s, -9.4, 0.42, 17.12, (0.9, 0.62, 0.72), 0.15, (0.68, 0.60, 0.48))
-crate(s, -9.36, 1.04, 17.15, (0.66, 0.46, 0.58), -0.1, (0.56, 0.52, 0.44))
+crate(s, -9.4, 1.04, 17.12, (0.66, 0.46, 0.58), 0.15, (0.56, 0.52, 0.44))
 crate(s, -10.2, 0.0, 17.8, (0.72, 0.55, 0.62), 0.4, (0.74, 0.66, 0.52))
 s.drum(-8.3, 17.9, mat=PAINT, tint=(0.70, 0.36, 0.26))
 s.drum(-7.25, 17.35, lying=0.4, mat=RUST)
