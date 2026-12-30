@@ -46,6 +46,79 @@ pub fn prop_collider(kind: u8, scale: f64) -> Option<PropShape> {
 /// Cuánto se hunde la base de una caja, para que en una ladera no quede un lado en el aire.
 const BOX_DIP: f64 = 0.5
 
+/// Bioma templado puro (valor por defecto cuando no se pasa bioma).
+pub const TEMPERATE_BIOME: [f64; 4] = [1.0, 0.0, 0.0, 0.0]
+
+/// Especie de árbol en bioma árido (`kind <= PINE_C`): 0 = no es árbol árido, 1 = cardón (`CACTUS`), 2 = espinillo (`ACACIA`).
+pub const ARID_NONE: u8 = 0
+pub const ARID_CACTUS: u8 = 1
+pub const ARID_ACACIA: u8 = 2
+/// En el árido, cuántos pinos son cardones; el resto, espinillos. Igual que `blood/nature/species.blood`.
+const ARID_CACTUS_SHARE: f64 = 0.46
+
+/// Mismo hash de celda que `blood/nature/ground_scatter.blood` (`lattice`): tiene que coincidir bit a bit con `species.blood`.
+priv fn prop_lattice(ix: i32, iz: i32, salt: u32) -> f64 {
+    let h = ix.to_u32().wrapping_mul(0x8da6b343) ^ iz.to_u32().wrapping_mul(0xd8163841) ^ salt
+    h = (h ^ (h >> 13)).wrapping_mul(0x5bd1e995)
+    h = h ^ (h >> 15)
+    h.to_f64() / 4294967296.0
+}
+
+/// Mismo sorteo de bioma que `blood/nature/species.blood` (`land_of`).
+priv fn prop_land(biome: [f64; 4], dice: f64) -> u8 {
+    let sum: f64 = 0.0
+    for k in 0u64..4 {
+        sum += biome[k]
+        if dice < sum { return k.to_u8() }
+    }
+    amon.worldgen.main_biome(biome)
+}
+
+/// Qué árbol se dibuja y choca en el bioma árido cuando `kind <= PINE_C`.
+pub fn arid_tree_kind(kind: u8, x: f64, z: f64, biome: [f64; 4]) -> u8 {
+    if kind > amon.worldgen.PropKind.PINE_C { return ARID_NONE }
+    let ix = (x * 8.0).floor().to_i32()
+    let iz = (z * 8.0).floor().to_i32()
+    let own = prop_lattice(ix, iz, 107)
+    let land = prop_land(biome, prop_lattice(ix + 7919, iz - 4409, 131))
+    if land != amon.worldgen.Biome.ARID { return ARID_NONE }
+    if own < ARID_CACTUS_SHARE { ARID_CACTUS } else { ARID_ACACIA }
+}
+
+/// Forma del tronco en bioma árido (ya escalada); `.None` si en ese punto no es ni cardón ni espinillo.
+pub fn arid_tree_shape(kind: u8, x: f64, z: f64, scale: f64, biome: [f64; 4]) -> Option<PropShape> {
+    match arid_tree_kind(kind, x, z, biome) {
+        ARID_CACTUS => .Some(PropShape { radius: 0.27 * scale, height: 4.9 * scale })
+        ARID_ACACIA => .Some(PropShape { radius: 0.21 * scale, height: 5.9 * scale })
+        _ => .None
+    }
+}
+
+/// Envolvente del objeto en `(x, z)` teniendo en cuenta cardones y espinillos del bioma árido.
+pub fn prop_shape_in(kind: u8, x: f64, z: f64, scale: f64, biome: [f64; 4]) -> Option<PropShape> {
+    if arid_tree_shape(kind, x, z, scale, biome) is .Some(shape) { return .Some(shape) }
+    prop_collider(kind, scale)
+}
+
+/// Radio en metros con el que se mide la pendiente de un objeto (igual que `lie_of` en `blood/nature/workers.blood`).
+/// Devuelve `0.0` si el choque de ese tipo no depende de la pendiente.
+pub fn prop_slope_reach(kind: u8) -> f64 {
+    match kind {
+        amon.worldgen.PropKind.CRAG => 1.8
+        amon.worldgen.PropKind.CAR | amon.worldgen.PropKind.VAN | amon.worldgen.PropKind.BOAT => 1.5
+        _ => 0.0
+    }
+}
+
+/// Pendiente del terreno en `(x, z)` dentro de un sector con esquina `(x0, z0)` y alturas `heights` (65×65),
+/// medida con la misma fórmula que `blood/nature/workers.blood`.
+pub fn sector_slope(heights: [f32], x0: f64, z0: f64, x: f64, z: f64, reach: f64) -> f64 {
+    if reach <= 0.0 { return 0.0 }
+    let gx = (amon.worldgen.ground_from_heights(heights, x + reach - x0, z - z0) - amon.worldgen.ground_from_heights(heights, x - reach - x0, z - z0)) / (reach * 2.0)
+    let gz = (amon.worldgen.ground_from_heights(heights, x - x0, z + reach - z0) - amon.worldgen.ground_from_heights(heights, x - x0, z - reach - z0)) / (reach * 2.0)
+    (gx * gx + gz * gz).sqrt()
+}
+
 /// La forma puesta en su lugar; `y` = el suelo. La usan igual el servidor, el navegador y los bots. Un cilindro se hunde un radio, o su `dip`.
 pub fn PropShape.collider(s: PropShape, x: f64, y: f64, z: f64, yaw: f64, resource_id: u32) -> Collider {
     if s.hx > 0.0 {
@@ -67,6 +140,92 @@ pub fn PropShape.gap(s: PropShape, dx: f64, dz: f64, yaw: f64) -> f64 {
     if across > 0.0 && along > 0.0 { across.hypot(along) } else { across.max(along) }
 }
 
+/// Agrega una caja en coordenadas locales del objeto, rotada por `yaw` (igual que `cliff_colliders`).
+/// `y0`, `y1` son alturas en metros relativas a `y_base` (ya escaladas, o `-BOX_DIP` en la base).
+priv fn push_prop_box(
+    x: f64, y_base: f64, z: f64, sin: f64, cos: f64, yaw: f64, scale: f64, resource_id: u32,
+    lx: f64, y0: f64, y1: f64, lz: f64, hx_u: f64, hz_u: f64, see_through: bool, mut out: Vec<Collider>
+) {
+    let bx = lx * scale
+    let bz = lz * scale
+    let hx = hx_u * scale
+    let hz = hz_u * scale
+    out.push(Collider {
+        kind: ColliderKind.BOX
+        x: x + bx * cos + bz * sin
+        y: y_base + (y0 + y1) * 0.5
+        z: z - bx * sin + bz * cos
+        yaw
+        radius: hx.hypot(hz)
+        hx, hy: (y1 - y0) * 0.5, hz
+        id: resource_id
+        see_through
+        resource: true
+    })
+}
+
+/// Hundimiento en ladera de vehículos (`CAR`, `VAN`, `BOAT`), igual que `blood/nature/workers.blood`.
+priv fn vehicle_sink(scale: f64, slope: f64) -> f64 {
+    if slope > 0.0 { scale * (0.05 + slope.min(1.5) * 0.12) } else { 0.0 }
+}
+
+/// Auto (`car.glb`): carrocería baja, capó levantado en 2 escalones, techo y cabina vidriada `see_through`.
+priv fn car_colliders(scale: f64, x: f64, y: f64, z: f64, yaw: f64, resource_id: u32, slope: f64, mut out: Vec<Collider>) {
+    let y_base = y - vehicle_sink(scale, slope)
+    let (sin, cos) = yaw.sin_cos()
+    // Carrocería baja sólida (puertas, motor, ruedas y baúl; aire libre sobre el baúl y guardabarros).
+    push_prop_box(x, y_base, z, sin, cos, yaw, scale, resource_id, 0.0, -BOX_DIP, 0.90 * scale, 0.0, 0.88, 2.05, false, mut out)
+    // Capó levantado a 24,5° en 2 escalones sólidos.
+    push_prop_box(x, y_base, z, sin, cos, yaw, scale, resource_id, 0.0, 0.88 * scale, 1.04 * scale, -1.08, 0.66, 0.28, false, mut out)
+    push_prop_box(x, y_base, z, sin, cos, yaw, scale, resource_id, 0.0, 1.02 * scale, 1.28 * scale, -1.58, 0.66, 0.26, false, mut out)
+    // Techo sólido de cabina (`z ∈ [-0.15, +0.90]`, `y ∈ [1.33, 1.46]`).
+    push_prop_box(x, y_base, z, sin, cos, yaw, scale, resource_id, 0.0, 1.33 * scale, 1.46 * scale, 0.375, 0.64, 0.525, false, mut out)
+    // Zona vidriada rota (`z ∈ [-0.55, +1.25]`, `y ∈ [0.90, 1.33]`): frena cuerpo, deja pasar balas.
+    push_prop_box(x, y_base, z, sin, cos, yaw, scale, resource_id, 0.0, 0.90 * scale, 1.33 * scale, 0.35, 0.74, 0.90, true, mut out)
+}
+
+/// Furgón (`van.glb`): chasis, trompa baja, paredes laterales y hoja izquierda sólidas; parabrisas y vano corrediza/trasera derecha `see_through`.
+priv fn van_colliders(scale: f64, x: f64, y: f64, z: f64, yaw: f64, resource_id: u32, slope: f64, mut out: Vec<Collider>) {
+    let y_base = y - vehicle_sink(scale, slope)
+    let (sin, cos) = yaw.sin_cos()
+    // Chasis / piso bajo sólido.
+    push_prop_box(x, y_base, z, sin, cos, yaw, scale, resource_id, 0.0, -BOX_DIP, 0.42 * scale, 0.0, 0.97, 2.50, false, mut out)
+    // Trompa/capó y cabina baja sólida (`z ∈ [-2.50, -0.52]`, `y ∈ [0.42, 1.12]`).
+    push_prop_box(x, y_base, z, sin, cos, yaw, scale, resource_id, 0.0, 0.42 * scale, 1.12 * scale, -1.51, 0.95, 0.99, false, mut out)
+    // Pared lateral izquierda sólida de la caja de carga (`x ∈ [-0.97, -0.78]`, `z ∈ [-0.62, +2.50]`).
+    push_prop_box(x, y_base, z, sin, cos, yaw, scale, resource_id, -0.875, 0.42 * scale, 1.98 * scale, 0.94, 0.095, 1.56, false, mut out)
+    // Pared lateral derecha trasera sólida (donde quedó corrida la puerta: `x ∈ [+0.78, +1.04]`, `z ∈ [+0.62, +2.50]`).
+    push_prop_box(x, y_base, z, sin, cos, yaw, scale, resource_id, 0.91, 0.42 * scale, 1.98 * scale, 1.56, 0.13, 0.94, false, mut out)
+    // Hoja trasera izquierda cerrada sólida (`x ∈ [-0.85, 0.0]`, `z ∈ [+2.38, +2.54]`, `y ∈ [0.42, 1.85]`).
+    push_prop_box(x, y_base, z, sin, cos, yaw, scale, resource_id, -0.425, 0.42 * scale, 1.85 * scale, 2.46, 0.425, 0.08, false, mut out)
+    // Techo sólido de cabina y caja (`z ∈ [-1.50, +2.46]`, `y ∈ [1.82, 2.10]`).
+    push_prop_box(x, y_base, z, sin, cos, yaw, scale, resource_id, 0.0, 1.82 * scale, 2.10 * scale, 0.48, 0.90, 1.98, false, mut out)
+    // Cabina zona vidriada (`z ∈ [-1.90, -0.52]`, `y ∈ [1.12, 1.82]`): `see_through`.
+    push_prop_box(x, y_base, z, sin, cos, yaw, scale, resource_id, 0.0, 1.12 * scale, 1.82 * scale, -1.21, 0.88, 0.69, true, mut out)
+    // Interior de caja de carga / vano corrediza y trasera derecha (`x ∈ [-0.78, +0.92]`, `z ∈ [-0.52, +2.38]`, `y ∈ [0.42, 1.82]`): `see_through`.
+    push_prop_box(x, y_base, z, sin, cos, yaw, scale, resource_id, 0.07, 0.42 * scale, 1.82 * scale, 0.93, 0.85, 1.45, true, mut out)
+}
+
+/// Bote (`boat.glb`): cuerpo popa+centro a altura real de borda y proa afinada.
+priv fn boat_colliders(scale: f64, x: f64, y: f64, z: f64, yaw: f64, resource_id: u32, slope: f64, mut out: Vec<Collider>) {
+    let y_base = y - vehicle_sink(scale, slope)
+    let (sin, cos) = yaw.sin_cos()
+    // Cuerpo principal popa+centro sólido (`z ∈ [-0.65, +1.84]`, `y ∈ [-BOX_DIP, 0.64]`).
+    push_prop_box(x, y_base, z, sin, cos, yaw, scale, resource_id, 0.0, -BOX_DIP, 0.64 * scale, 0.595, 0.71, 1.245, false, mut out)
+    // Proa afinada sólida (`z ∈ [-1.85, -0.65]`, `y ∈ [-BOX_DIP, 0.74]`).
+    push_prop_box(x, y_base, z, sin, cos, yaw, scale, resource_id, 0.0, -BOX_DIP, 0.74 * scale, -1.25, 0.44, 0.60, false, mut out)
+}
+
+/// Peñasco alto (`crag.glb`): 3 cilindros escalonados hundidos según `slope` (igual que `blood/nature/workers.blood`).
+priv fn crag_colliders(scale: f64, x: f64, y: f64, z: f64, resource_id: u32, slope: f64, mut out: Vec<Collider>) {
+    let sink = if slope > 0.0 { scale * (0.1 + slope.min(1.0) * 1.7) } else { 0.0 }
+    let y_base = y - sink
+    let dip = 1.0 * scale.min(1.0)
+    out.push(Collider { kind: ColliderKind.CYLINDER, x, y: y_base - dip, z, radius: 2.55 * scale, height: 3.2 * scale + dip, id: resource_id })
+    out.push(Collider { kind: ColliderKind.CYLINDER, x, y: y_base + 3.2 * scale, z, radius: 1.75 * scale, height: 2.6 * scale, id: resource_id })
+    out.push(Collider { kind: ColliderKind.CYLINDER, x, y: y_base + 5.8 * scale, z, radius: 1.00 * scale, height: 2.2 * scale, id: resource_id })
+}
+
 /// Las cajas de un acantilado, puestas en su lugar.
 pub fn cliff_colliders(kind: u8, scale: f64, x: f64, y: f64, z: f64, yaw: f64, resource_id: u32, mut out: Vec<Collider>) {
     if !amon.worldgen.is_cliff(kind) { return }
@@ -85,18 +244,64 @@ pub fn cliff_colliders(kind: u8, scale: f64, x: f64, y: f64, z: f64, yaw: f64, r
     }
 }
 
-/// Todo lo que frena del objeto `index` de un sector: nada, una forma o, en un acantilado, varias. Se calcula una vez por sector.
-pub fn prop_colliders_at(props: amon.worldgen.Props, index: u64, resource_id: u32, mut out: Vec<Collider>) {
-    if index >= props.kind.len() { return }
-    let kind = props.kind[index]
-    if !amon.worldgen.is_cliff(kind) {
-        if prop_collider_at(props, index, resource_id) is .Some(c) { out.push(c) }
+/// Todo lo que frena de un objeto puesto en `(x, y, z)`, teniendo en cuenta bioma (árboles áridos) y pendiente (`slope`).
+pub fn prop_colliders_placed(kind: u8, scale: f64, x: f64, y: f64, z: f64, yaw: f64, resource_id: u32, biome: [f64; 4], slope: f64, mut out: Vec<Collider>) {
+    if amon.worldgen.is_cliff(kind) {
+        cliff_colliders(kind, scale, x, y, z, yaw, resource_id, mut out)
         return
     }
-    cliff_colliders(kind, props.scale[index].to_f64(), props.x[index].to_f64(), props.y[index].to_f64(), props.z[index].to_f64(), props.yaw[index].to_f64(), resource_id, mut out)
+    if kind == amon.worldgen.PropKind.CAR {
+        car_colliders(scale, x, y, z, yaw, resource_id, slope, mut out)
+        return
+    }
+    if kind == amon.worldgen.PropKind.VAN {
+        van_colliders(scale, x, y, z, yaw, resource_id, slope, mut out)
+        return
+    }
+    if kind == amon.worldgen.PropKind.BOAT {
+        boat_colliders(scale, x, y, z, yaw, resource_id, slope, mut out)
+        return
+    }
+    if kind == amon.worldgen.PropKind.CRAG {
+        crag_colliders(scale, x, y, z, resource_id, slope, mut out)
+        return
+    }
+    if kind == amon.worldgen.PropKind.ROCK_SMALL {
+        let r = 0.5 * scale
+        // Base pisable hasta 0,32 (conserva `STEP_HEIGHT` 0,45 y `PEBBLE` 0,20 en toda la escala 0,6–1,4)
+        // y cresta `passable: true` hasta 0,42 m (altura real de `rock_small.glb`) para frenar balas y tiros rasantes.
+        out.push(Collider { kind: ColliderKind.CYLINDER, x, y: y - r, z, radius: r, height: 0.32 * scale + r, id: resource_id })
+        out.push(Collider { kind: ColliderKind.CYLINDER, x, y: y + 0.32 * scale, z, radius: r, height: 0.10 * scale, id: resource_id, passable: true })
+        return
+    }
+    if arid_tree_shape(kind, x, z, scale, biome) is .Some(shape) {
+        out.push(shape.collider(x, y, z, yaw, resource_id))
+        return
+    }
+    if prop_collider(kind, scale) is .Some(shape) { out.push(shape.collider(x, y, z, yaw, resource_id)) }
 }
 
-/// Collider del objeto `index` de un sector, el que lo contiene entero. Para el choque, `prop_colliders_at`.
+/// Todo lo que frena de un objeto puesto en `(x, y, z)`, en terreno llano y bioma templado.
+pub fn prop_colliders(kind: u8, scale: f64, x: f64, y: f64, z: f64, yaw: f64, resource_id: u32, mut out: Vec<Collider>) {
+    prop_colliders_placed(kind, scale, x, y, z, yaw, resource_id, TEMPERATE_BIOME, 0.0, mut out)
+}
+
+/// Todo lo que frena del objeto `index` de un sector, teniendo en cuenta bioma y pendiente del terreno.
+pub fn prop_colliders_in(props: amon.worldgen.Props, index: u64, resource_id: u32, biome: [f64; 4], slope: f64, mut out: Vec<Collider>) {
+    if index >= props.kind.len() { return }
+    prop_colliders_placed(
+        props.kind[index], props.scale[index].to_f64(),
+        props.x[index].to_f64(), props.y[index].to_f64(), props.z[index].to_f64(),
+        props.yaw[index].to_f64(), resource_id, biome, slope, mut out
+    )
+}
+
+/// Todo lo que frena del objeto `index` de un sector: nada, una forma o varias (vehículos, peñascos, acantilados).
+pub fn prop_colliders_at(props: amon.worldgen.Props, index: u64, resource_id: u32, mut out: Vec<Collider>) {
+    prop_colliders_in(props, index, resource_id, TEMPERATE_BIOME, 0.0, mut out)
+}
+
+/// Collider del objeto `index` de un sector, el que lo contiene entero. Para el choque, `prop_colliders_at` / `prop_colliders_in`.
 pub fn prop_collider_at(props: amon.worldgen.Props, index: u64, resource_id: u32) -> Option<Collider> {
     let kind = props.kind.get_cloned(index)?
     let shape = prop_collider(kind, props.scale.get_cloned(index)?.to_f64())?
@@ -115,10 +320,27 @@ pub fn prop_foliage(kind: u8, scale: f64, x: f64, y: f64, z: f64, resource_id: u
     }
 }
 
-/// Follaje del objeto `index` de un sector, si tapa la línea de vista.
+/// Follaje de un objeto natural teniendo en cuenta el bioma: en el árido, el cardón no tiene copa y el espinillo tiene la suya.
+pub fn prop_foliage_placed(kind: u8, scale: f64, x: f64, y: f64, z: f64, resource_id: u32, biome: [f64; 4]) -> Option<Foliage> {
+    match arid_tree_kind(kind, x, z, biome) {
+        ARID_CACTUS => .None
+        ARID_ACACIA => .Some(Foliage { x, y: y + 2.8 * scale, z, radius: 3.2 * scale, height: 3.1 * scale, density: 0.9, id: resource_id })
+        _ => prop_foliage(kind, scale, x, y, z, resource_id)
+    }
+}
+
+/// Follaje del objeto `index` de un sector, si tapa la línea de vista (sin bioma).
 pub fn prop_foliage_at(props: amon.worldgen.Props, index: u64, resource_id: u32) -> Option<Foliage> {
     let kind = props.kind.get_cloned(index)?
     let scale = props.scale.get_cloned(index)?.to_f64()
     let (x, y, z) = (props.x.get_cloned(index)?.to_f64(), props.y.get_cloned(index)?.to_f64(), props.z.get_cloned(index)?.to_f64())
     prop_foliage(kind, scale, x, y, z, resource_id)
+}
+
+/// Follaje del objeto `index` de un sector teniendo en cuenta el bioma.
+pub fn prop_foliage_in(props: amon.worldgen.Props, index: u64, resource_id: u32, biome: [f64; 4]) -> Option<Foliage> {
+    let kind = props.kind.get_cloned(index)?
+    let scale = props.scale.get_cloned(index)?.to_f64()
+    let (x, y, z) = (props.x.get_cloned(index)?.to_f64(), props.y.get_cloned(index)?.to_f64(), props.z.get_cloned(index)?.to_f64())
+    prop_foliage_placed(kind, scale, x, y, z, resource_id, biome)
 }
