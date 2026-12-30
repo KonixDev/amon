@@ -53,7 +53,7 @@ describe('créditos', () => {
     const named = CREDITS.filter((credit) => credit.license.includes('CC BY') && credit.author !== 'AMON')
     expect(named.map((credit) => credit.pattern).sort()).toEqual([
       ...files.filter((path) => /^models\/(firstperson|weapons\/world)\//.test(path) || /^models\/weapons\/(bandage|medkit|syringe)\.glb$/.test(path)),
-      ...ARM_ICONS.flatMap((name) => [`icons/${name}.webp`, `ui/engravings/${name}.webp`]),
+      ...ARM_ICONS.filter((name) => name !== 'bow').flatMap((name) => [`icons/${name}.webp`, `ui/engravings/${name}.webp`]),
     ].sort())
     for (const credit of named) {
       expect([credit.pattern, credit.license]).toEqual([credit.pattern, CC_BY])

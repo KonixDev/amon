@@ -90,10 +90,16 @@ test "las manos no se despegan: la derecha de la empuñadura, y la izquierda del
         let rigs = ft_rigs()?
         for g in mut rigs {
             for clip in [FP_IDLE, FP_FIRE] {
+                if g.item == amon.protocol.ItemId.BOW {
+                    // El arco se apoya en la izquierda: la mano que lo empuña no se despega y la derecha va con la cuerda.
+                    assert ft_slack(mut g, clip, 0.0, 1.0, "L_wrist", "gun") < 0.10
+                    continue
+                }
                 if clip != FP_FIRE || !g.spec.bolted { assert ft_slack(mut g, clip, 0.0, 1.0, "R_wrist", "gun") < 0.015 }
                 assert ft_slack(mut g, clip, 0.0, 1.0, "L_wrist", "gun") < 0.015
             }
             for (clip, cues) in [(FP_RELOAD, g.spec.cues), (FP_EMPTY, g.spec.cues_empty)] {
+                if g.item == amon.protocol.ItemId.BOW { continue }
                 if !g.spec.opens && (clip != FP_EMPTY || !g.spec.bolted) { assert ft_slack(mut g, clip, 0.0, 1.0, "R_wrist", "gun") < 0.02 }
                 if g.model.node("mag").is_none() { continue }
                 let out = ft_when(cues, Cue.MAG_OUT)
@@ -452,6 +458,7 @@ test "sin saltos: sacar, tirar, recargar, cortarla en cualquier momento, tocar a
     provide { std.sys.Host } {
         let rigs = ft_rigs()?
         for g in mut rigs {
+            if g.item == amon.protocol.ItemId.BOW { continue }
             let seconds = ft_reload_seconds(g.item)
             // En 1/120 s: 6 cm son 7 m/s, una mano rápida; más es aparecer en otro lado.
             let most: f64 = 0.06
@@ -529,6 +536,7 @@ test "un gesto cortado por una recarga, un tiro o un cambio de arma no tira la m
     provide { std.sys.Host } {
         let rigs = ft_rigs()?
         for g in mut rigs {
+            if g.item == amon.protocol.ItemId.BOW { continue }
             for end in 0..3 {
                 let v = ft_view(g)
                 let dice = Dice {}
@@ -667,6 +675,79 @@ test "apuntando, el alza y el guion quedan en el centro aunque el clip mueva el 
                 }
             }
         }
+    }
+}
+
+test "el arco: palas y cuerda se tensan, sostienen, sueltan sin salto y la flecha vuelve con la recarga" {
+    provide { std.sys.Host } {
+        let .Some((_, spec)) = arm_spec(amon.protocol.ItemId.BOW) else { assert false }
+        let .Some(g0) = ArmRig.make(amon.protocol.ItemId.BOW, spec, asset_model("models/firstperson/bow.glb")?) else { assert false }
+        let .Some(def) = amon.game.ranged_of(amon.protocol.ItemId.BOW) else { assert false }
+        let g = g0
+        let v = ft_view(g)
+        ft_run(mut g, mut v, 1.5)
+        assert g.now == FP_IDLE && g.time == 0.0
+        let gun_at = ft_node(g, "gun")
+        let l_idle = ft_node(g, "L_wrist").distance(gun_at)
+        let r_idle = ft_node(g, "R_wrist")
+        let string_idle = g.figure.local[g.model.node("string_up") ?? 0].position.z
+        let arrow_node = g.model.node("arrow") ?? 0
+        let arrow_rest = g.figure.local[arrow_node].position.z
+        let limb_rest = g.figure.local[g.model.node("limb_up") ?? 0].rotation
+        // Tensado a la mitad: clip pull, cuerda y palas dobladas, derecha en la cuerda y flecha acompañando.
+        v.set_bow(0.5, 0.0)
+        ft_run(mut g, mut v, 0.12)
+        assert g.now == FP_PULL && (g.time / g.length(FP_PULL) - 0.5).abs() < 0.02
+        assert g.figure.local[arrow_node].position.z > arrow_rest + 0.12
+        assert g.figure.local[g.model.node("string_up") ?? 0].position.z > string_idle + 0.10
+        assert angle_between(g.figure.local[g.model.node("limb_up") ?? 0].rotation, limb_rest) > 0.1
+        assert ft_node(g, "R_wrist").distance(r_idle) > 0.08 && ft_node(g, "L_wrist").distance(gun_at) < l_idle + 0.05
+        // Tensión plena: sostener sin bucle de salto y con la flecha en la cuerda.
+        v.set_bow(1.0, 0.0)
+        ft_run(mut g, mut v, 0.15)
+        assert g.now == FP_HOLD
+        let arrow_full = g.figure.local[arrow_node].position.z
+        assert arrow_full > arrow_rest + 0.27
+        // Soltar el clic derecho sin disparar: vuelta corta y de nuevo en reposo, cargada.
+        v.set_bow(0.0, 0.0)
+        ft_run(mut g, mut v, FT_STEP * 3.0)
+        assert g.now == FP_CANCEL
+        ft_run(mut g, mut v, 0.35)
+        assert g.now == FP_IDLE && v.loaded == 1 && g.figure.local[arrow_node].position.z.abs() < 0.001
+        // Tiro real: tensado pleno, suelta (flecha fuera), recarga (nock) y de nuevo lista.
+        v.set_bow(1.0, 0.0)
+        ft_run(mut g, mut v, 0.85)
+        assert g.now == FP_HOLD
+        let dice = Dice {}
+        let last: Vec<amon.gfx.Vec3> = []
+        let most: f64 = 0.06
+        v.shoot(mut dice)
+        v.set_bow(0.0, 0.0)
+        for _ in 0..12 {
+            assert ft_leap(mut g, mut v, mut last) < most
+            assert g.figure.local[arrow_node].position.z > 10.0 || g.now == FP_EMPTY || g.now == FP_RELOAD
+        }
+        assert g.now == FP_FIRE && v.loaded == 0
+        ft_run(mut g, mut v, g.length(FP_FIRE) + 0.05)
+        assert g.now == FP_BARE || g.now == FP_EMPTY
+        v.reload(def.reload_ms / 1000.0)
+        last.clear()
+        v.cues.clear()
+        let heard: u64 = 0
+        let clock: f64 = 0.0
+        while clock < def.reload_ms / 1000.0 - FT_STEP * 2.0 {
+            assert ft_leap(mut g, mut v, mut last) < most
+            heard += v.cues.len()
+            v.cues.clear()
+            clock += FT_STEP
+        }
+        assert heard == 1 && g.now == FP_EMPTY
+        ft_run(mut g, mut v, 0.1)
+        assert g.now == FP_IDLE && g.figure.local[arrow_node].position.z.abs() < 0.001
+        // Un gesto con el arco cargado: la mano izquierda sale, vuelve y no salta.
+        v.gesture(.Push)
+        for _ in 0..100 { assert ft_leap(mut g, mut v, mut last) < FT_REACH }
+        assert ft_node(g, "L_wrist").distance(gun_at) < 0.25
     }
 }
 

@@ -17,7 +17,7 @@ export interface Look {
 }
 
 /** Materiales propios de las piezas armadas por código, desde texturas CC0. */
-const MATERIALS: Readonly<Record<string, Look>> = {
+export const MATERIALS: Readonly<Record<string, Look>> = {
   wood: { source: 'rough_wood', saturation: 1.5, brightness: 0.95 },
   hide: { source: 'fabric_leather_02', saturation: 0.45, brightness: 0.6 },
   sack: { source: 'hessian_230', saturation: 0.7, brightness: 0.85 },
@@ -54,6 +54,11 @@ async function buildGear(group: string, names: readonly string[]): Promise<void>
     await runBlender('gear.py', [SOURCE_DIR, raw, name])
     await packModel(join(raw, `${name}.glb`), join(ASSETS_DIR, 'models', group, `${name}.glb`), { textureSize: small })
   }))
+}
+
+export async function buildArchery(): Promise<void> {
+  const raw = ensureDir(rawDir('gear'))
+  await buildGear('weapons', ['bow', 'arrow'])
 }
 
 export async function buildWeapons(): Promise<void> {

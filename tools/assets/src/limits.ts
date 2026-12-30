@@ -196,6 +196,10 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   // Primera persona: una malla con huesos por arma y los brazos aparte, iguales para todas (`firstperson/rig.ts`).
   ...Object.fromEntries(Object.keys(FIRST_PERSON_ARMS).map((name) => [`models/firstperson/${name}.glb`, { limits: [14000], maxMaterials: 1, clips: [] }])),
   ...Object.fromEntries(Object.entries(FIRST_PERSON).map(([name, { cuts }]) => [`models/firstperson/${name}.glb`, { limits: [20000], maxMaterials: 1, clips: Object.keys(cuts) }])),
+  'models/firstperson/bow.glb': {
+    limits: [20000], maxMaterials: 1,
+    clips: ['idle', 'idle_empty', 'draw', 'stow', 'fire', 'reload', 'reload_empty', 'pull', 'hold', 'cancel'],
+  },
   // Las mismas, vistas de afuera: tres niveles, y las piezas sueltas (`part_…`) con el tope de todas juntas.
   ...Object.fromEntries(Object.keys(WORLD_ARMS).map((name) => [`${WORLD_DIR}/${name}.glb`, { limits: WORLD_LIMITS, looseLimit: WORLD_PARTS_LIMIT, maxMaterials: 1 }])),
   // Lo suelto del campo se repite por miles: un material, una llamada de dibujo.

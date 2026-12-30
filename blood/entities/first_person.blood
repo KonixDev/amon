@@ -9,8 +9,8 @@ namespace amon.entities
 
 /// Los clips, por nombre. Todos salen de la pose de `idle` y vuelven a ella, menos sacar, que solo llega, y guardar, que solo sale.
 /// Los dos últimos son para las que se nota que se quedaron sin balas (la corredera atrás, el cerrojo que no se abre); si no están, van
-/// el tiro y el reposo de siempre.
-const FP_CLIPS: [str; 8] = ["idle", "draw", "stow", "fire", "reload", "reload_empty", "fire_last", "idle_empty"]
+/// el tiro y el reposo de siempre. Los tres del final son del arco: tensar, sostener y volver sin flecha.
+const FP_CLIPS: [str; 11] = ["idle", "draw", "stow", "fire", "reload", "reload_empty", "fire_last", "idle_empty", "pull", "hold", "cancel"]
 const FP_NEEDED: u64 = 6
 pub const FP_IDLE: u64 = 0
 pub const FP_DRAW: u64 = 1
@@ -20,8 +20,11 @@ pub const FP_RELOAD: u64 = 4
 pub const FP_EMPTY: u64 = 5
 pub const FP_LAST: u64 = 6
 pub const FP_BARE: u64 = 7
+pub const FP_PULL: u64 = 8
+pub const FP_HOLD: u64 = 9
+pub const FP_CANCEL: u64 = 10
 /// Segundos que tarda en fundirse lo que había con cada clip. El tiro va aparte: tiene que sentirse en el mismo cuadro.
-const FP_BLEND: [f64; 8] = [0.16, 0.10, 0.16, 0.025, 0.12, 0.12, 0.025, 0.12]
+const FP_BLEND: [f64; 11] = [0.16, 0.10, 0.16, 0.025, 0.12, 0.12, 0.025, 0.12, 0.05, 0.10, 0.10]
 /// Lo que se corta con las manos lejos del arma tarda esto en volver, tire o no.
 const FP_FAR: f64 = 0.18
 
@@ -78,6 +81,7 @@ pub fn arm_spec(item: u8) -> Option<(str, ArmSpec)> {
         amon.protocol.ItemId.SHOTGUN => fp_shotgun()
         amon.protocol.ItemId.SMG => fp_smg()
         amon.protocol.ItemId.CROSSBOW => fp_crossbow()
+        amon.protocol.ItemId.BOW => fp_bow()
         _ => .None
     }
 }
@@ -103,7 +107,16 @@ pub struct ArmRig {
     pub model: amon.gfx.Model
     pub figure: amon.gfx.Figure
     /// Lugar en `Model.clips`, en el orden de `FP_CLIPS`.
-    pub clips: [u64; 8] = [0; 8]
+    pub clips: [u64; 11] = [0; 11]
+    /// El arco trae clips propios para tensar, sostener y volver; si faltan, usa los de siempre.
+    bow: bool = false
+    has_pull: bool = false
+    has_hold: bool = false
+    has_cancel: bool = false
+    /// Cuánto llevaba tensado el cuadro anterior, y cuánto queda de una vuelta sin flecha.
+    bow_prev: f64 = 0.0
+    cancelling: f64 = 0.0
+    cancel_len: f64 = 0.1
     /// El hueso del arma, y de él a la empuñadura: frente en −Z y miras derechas para arriba.
     gun: u64 = 0
     frame: amon.gfx.Mat4 = STAY
@@ -146,13 +159,22 @@ pub struct ArmRig {
 /// `None` si al archivo le falta algo: el arma sigue con el camino viejo.
 pub fn ArmRig.make(item: u8, spec: ArmSpec, move model: amon.gfx.Model) -> Option<ArmRig> {
     if model.skins.len() == 0 { return .None }
-    let clips: [u64; 8] = [0; 8]
+    let clips: [u64; 11] = [0; 11]
     for k in 0..FP_NEEDED {
         let .Some(at) = model.clip(FP_CLIPS[k]) else { return .None }
         clips[k] = at
     }
     clips[FP_LAST] = model.clip(FP_CLIPS[FP_LAST]) ?? clips[FP_FIRE]
     clips[FP_BARE] = model.clip(FP_CLIPS[FP_BARE]) ?? clips[FP_IDLE]
+    let pull_at = model.clip(FP_CLIPS[FP_PULL])
+    let hold_at = model.clip(FP_CLIPS[FP_HOLD])
+    let cancel_at = model.clip(FP_CLIPS[FP_CANCEL])
+    clips[FP_PULL] = pull_at ?? clips[FP_IDLE]
+    clips[FP_HOLD] = hold_at ?? clips[FP_IDLE]
+    clips[FP_CANCEL] = cancel_at ?? clips[FP_IDLE]
+    let has_pull = pull_at.is_some() && hold_at.is_some()
+    let has_hold = hold_at.is_some()
+    let has_cancel = cancel_at.is_some()
     let .Some(gun) = model.node("gun") else { return .None }
     let .Some(rear) = model.node("sight_rear") else { return .None }
     let .Some(front) = model.node("sight_front") else { return .None }
@@ -205,7 +227,7 @@ pub fn ArmRig.make(item: u8, spec: ArmSpec, move model: amon.gfx.Model) -> Optio
     let inside = left_palm_in_wrist()
     let palm_local = back.mul(figure.world[left[2]].mul(amon.gfx.Mat4.compose(inside.at, inside.turn, ONE)))
     let left_palm = SwingPose { at: palm_local.position(), turn: palm_local.decompose().rotation }
-    .Some(ArmRig { item, spec, model, figure, clips, gun, frame: root.inverse().mul(still), still, hold, sights, tip, left, left_fingers, left_palm, bare, rounds })
+    .Some(ArmRig { item, spec, model, figure, bow: item == amon.protocol.ItemId.BOW, has_pull, has_hold, has_cancel, clips, gun, frame: root.inverse().mul(still), still, hold, sights, tip, left, left_fingers, left_palm, bare, rounds })
 }
 /// En la cadera, donde dice la planilla; apuntando, con el alza a `eye` del ojo.
 priv fn held_by(spec: ArmSpec, sights: Sights, tip: amon.gfx.Vec3) -> Hold {
@@ -229,6 +251,7 @@ pub fn ArmRig.length(g: ArmRig, clip: u64) -> f64 { g.model.clips[g.clips[clip]]
 /// Qué clip toca y por qué segundo va: sale de cómo está `View`, así nunca se desfasa del juego.
 fn ArmRig.wanted(g: ArmRig, v: View) -> (u64, f64) {
     if v.stow > 0.0 { return (FP_STOW, v.stow * g.length(FP_STOW)) }
+    if g.bow { return g.wanted_bow(v) }
     if v.working() {
         let clip = if v.dry { FP_EMPTY } else { FP_RELOAD }
         return (clip, v.reload_part() * g.length(clip))
@@ -242,13 +265,54 @@ fn ArmRig.wanted(g: ArmRig, v: View) -> (u64, f64) {
     (still, 0.0)
 }
 
+/// El arco: se tensa con el clic derecho, se sostiene con fatiga, se suelta o se vuelve sin flecha.
+fn ArmRig.wanted_bow(g: ArmRig, v: View) -> (u64, f64) {
+    if v.since < g.length(FP_FIRE) { return (FP_FIRE, v.since) }
+    if v.working() {
+        let clip = if v.dry { FP_EMPTY } else { FP_RELOAD }
+        return (clip, v.reload_part() * g.length(clip))
+    }
+    if g.cancelling > 0.0 && g.has_cancel {
+        let len = g.length(FP_CANCEL).max(0.05)
+        let done = (1.0 - g.cancelling / g.cancel_len).max(0.0).min(1.0)
+        return (FP_CANCEL, done * len)
+    }
+    if v.bow_draw > 0.0 {
+        if v.bow_draw >= 0.999 && g.has_hold {
+            let len = g.length(FP_HOLD).max(0.05)
+            return (FP_HOLD, g.clock % len)
+        }
+        if g.has_pull {
+            return (FP_PULL, v.bow_draw.min(1.0) * g.length(FP_PULL))
+        }
+    }
+    if v.draw < 1.0 { return (FP_DRAW, v.draw * g.length(FP_DRAW)) }
+    let still = if v.loaded == 0 && g.clips[FP_BARE] != g.clips[FP_IDLE] { FP_BARE } else { FP_IDLE }
+    (still, 0.0)
+}
+
 /// Un cuadro, con `View` ya avanzada.
 pub fn ArmRig.step(mut g: ArmRig, v: View, dt: f64) {
     g.clock += dt
     g.beat = dt
+    if g.bow {
+        // Soltó el clic derecho sin disparar: la vuelta sin flecha dura un parpadeo.
+        if g.bow_prev > 0.02 && v.bow_draw <= 0.001 && v.since >= g.length(FP_FIRE) && !v.working() && v.stow <= 0.0 && g.has_cancel {
+            g.cancel_len = g.length(FP_CANCEL).max(0.05)
+            g.cancelling = g.cancel_len
+        }
+        g.bow_prev = v.bow_draw
+        if g.cancelling > 0.0 {
+            g.cancelling = (g.cancelling - dt).max(0.0)
+            if g.cancelling <= 0.0 {
+                g.cancelling = 0.0
+                g.bow_prev = 0.0
+            }
+        }
+    }
     let (clip, time) = g.wanted(v)
     // El mismo clip que vuelve a empezar también se funde: otro tiro, otra recarga.
-    let again = clip == g.now && clip != FP_IDLE && clip != FP_BARE && time < g.time - 1e-6
+    let again = clip == g.now && clip != FP_IDLE && clip != FP_BARE && clip != FP_HOLD && time < g.time - 1e-6
     // Recién sale: lo que haya quedado de la vez anterior no viene al caso.
     if clip == FP_DRAW && (g.now != FP_DRAW || again) && v.draw < 0.35 { g.forget() }
     if (clip != g.now || again) && g.posed.len() > 0 {

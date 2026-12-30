@@ -116,9 +116,11 @@ const gun = (roll = 0.5, exposure = 1): View => ({ turn: -1.22, roll, height: 0.
 const tool = (roll = -0.72, exposure = 1): View => ({ turn: -1.2, roll, height: 0.1, exposure, shine: 0.7 })
 /** Los colocables muestran el frente (-Z) y un costado. */
 const prop = (exposure = 1, height = 0.5, turn = Math.PI - 0.6): View => ({ turn, height, exposure, shine: 0.7 })
+const CROSSBOW_VIEW = { turn: -0.75, roll: 0.35, height: 0.75, exposure: 1, shine: 0.8 }
+const BOW_VIEW = { turn: -0.78, roll: 0.58, height: 0.62, exposure: 1.15, shine: 0.55 }
 const WEAPONS: Record<string, View> = {
   pistol: gun(0.3, 1.3), pipe_pistol: gun(0.35), shotgun: gun(0.62, 1.6), smg: gun(0.45, 1.9), assault_rifle: gun(0.55, 1.2), iodine: prop(0.7, 0.35, Math.PI - 0.25), bolt_rifle: gun(0.68),
-  crossbow: { turn: -0.75, roll: 0.35, height: 0.75, exposure: 1, shine: 0.8 }, spear: { ...gun(0.76), turn: -1.35, squash: 0.42 },
+  crossbow: { ...CROSSBOW_VIEW }, bow: { ...BOW_VIEW }, spear: { ...gun(0.76), turn: -1.35, squash: 0.42 },
   can: prop(1.15, 0.55), hot_can: prop(1.3, 0.45), berries: prop(1.35, 0.75, 0.4), potato: { turn: 0.5, roll: -0.9, height: 0.35, exposure: 1.25, shine: 0.4 }, roast_potato: { turn: 0.25, roll: -0.9, height: 0.25, exposure: 1.5, shine: 0.5 }, canteen: prop(1.4, 0.2),
   hammer: tool(), stone_pickaxe: tool(), metal_hatchet: tool(-0.72, 1.3), metal_pickaxe: tool(-0.72), torch: tool(-0.6, 1.5), machete: tool(-0.8, 1.7),
 }
