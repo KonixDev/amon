@@ -9,7 +9,7 @@ const REST: f64 = 0.03
 
 /// Lugares donde una pieza sostiene a otra.
 @derive(Copy, Eq)
-priv enum Anchor { BaseEdge, FloorEdge, Top, Cell, Hinge }
+priv enum Anchor { BaseEdge, FloorEdge, Top, Cell, Hinge, Side }
 
 /// Un lugar de sostén o de apoyo: respecto de la pieza o ya en el mundo.
 @derive(Copy)
@@ -18,8 +18,8 @@ priv struct Spot { x: f64, y: f64, z: f64, anchor: Anchor = .Cell }
 /// Cuántos lugares tiene una pieza para sostener a otras.
 priv fn anchor_count(piece: u8) -> u64 {
     match piece {
-        amon.protocol.PieceKind.DOOR_FRAME => 2
-        amon.protocol.PieceKind.WALL | amon.protocol.PieceKind.HALF_WALL | amon.protocol.PieceKind.WINDOW_FRAME => 1
+        amon.protocol.PieceKind.DOOR_FRAME => 3
+        amon.protocol.PieceKind.WALL | amon.protocol.PieceKind.HALF_WALL | amon.protocol.PieceKind.WINDOW_FRAME => 2
         amon.protocol.PieceKind.FOUNDATION | amon.protocol.PieceKind.FLOOR => 5
         amon.protocol.PieceKind.FOUNDATION_TRI | amon.protocol.PieceKind.FLOOR_TRI => 3
         _ => 0
@@ -30,7 +30,8 @@ priv fn anchor_count(piece: u8) -> u64 {
 priv fn anchor_at(piece: u8, i: u64) -> Spot {
     if is_vertical(piece) {
         if i == 0 { return Spot { x: 0.0, y: piece_def(piece).hy * 2.0, z: 0.0, anchor: .Top } }
-        return Spot { x: -DOOR_WIDTH / 2.0, y: 0.0, z: 0.0, anchor: .Hinge }
+        if i == 1 && piece == amon.protocol.PieceKind.DOOR_FRAME { return Spot { x: -DOOR_WIDTH / 2.0, y: 0.0, z: 0.0, anchor: .Hinge } }
+        return Spot { x: 0.0, y: piece_def(piece).hy, z: 0.0, anchor: .Side }
     }
     let base = is_foundation(piece)
     let y = if base { FLOOR_HEIGHT } else { 0.0 }
@@ -63,7 +64,7 @@ priv fn need_at(piece: u8, i: u64) -> Spot {
 priv fn percent_of(piece: u8, anchor: Anchor) -> u32 {
     match piece {
         amon.protocol.PieceKind.WALL | amon.protocol.PieceKind.HALF_WALL | amon.protocol.PieceKind.DOOR_FRAME | amon.protocol.PieceKind.WINDOW_FRAME => match anchor { .BaseEdge | .FloorEdge | .Top => 90, _ => 0 }
-        amon.protocol.PieceKind.FLOOR | amon.protocol.PieceKind.FLOOR_TRI => match anchor { .Top => 80, .FloorEdge => 60, _ => 0 }
+        amon.protocol.PieceKind.FLOOR | amon.protocol.PieceKind.FLOOR_TRI => match anchor { .Top | .Side => 80, .FloorEdge => 60, _ => 0 }
         amon.protocol.PieceKind.ROOF => if anchor == .Top { 80 } else { 0 }
         amon.protocol.PieceKind.STAIRS => if anchor == .Cell { 90 } else { 0 }
         amon.protocol.PieceKind.DOOR => if anchor == .Hinge { 90 } else { 0 }
@@ -141,6 +142,9 @@ pub struct Structures {
     /// Por `pos`, para saber sobre qué se apoya un objeto.
     priv solids: PointMap
     priv loose: PointMap
+    /// El piso también se apoya en el costado de una pared que lo toca. Apagado solo para los casos de golden,
+    /// que comparan contra el TypeScript congelado, donde eso no existía.
+    priv side_contact: bool = true
 }
 
 priv fn is_near(a: Spot, b: Spot) -> bool { (a.x - b.x).abs() <= SNAP && (a.y - b.y).abs() <= SNAP && (a.z - b.z).abs() <= SNAP }
@@ -156,9 +160,19 @@ priv fn spot_of(p: PlacedPiece) -> Spot { Spot { x: p.pos.x, y: p.pos.y, z: p.po
 pub fn Structures.new() -> Structures {
     Structures {
         nodes: [], free: [], ids: Map.new(),
-        anchors: point_map(0.5), feet: point_map(0.5), solids: point_map(4.0), loose: point_map(4.0),
+        anchors: point_map(0.5), feet: point_map(0.5), solids: point_map(4.0), loose: point_map(4.0), side_contact: true,
     }
 }
+
+/// La misma obra con las reglas del TypeScript congelado (sin apoyo lateral). Para los casos de golden.
+pub fn Structures.legacy() -> Structures {
+    Structures {
+        nodes: [], free: [], ids: Map.new(),
+        anchors: point_map(0.5), feet: point_map(0.5), solids: point_map(4.0), loose: point_map(4.0), side_contact: false,
+    }
+}
+
+priv fn uses_anchor(s: Structures, at: Spot) -> bool { s.side_contact || at.anchor != .Side }
 
 /// Cuántas piezas hay.
 pub fn Structures.len(s: Structures) -> u64 { s.ids.len() }
@@ -191,7 +205,7 @@ priv fn each_support(s: Structures, p: PlacedPiece, each: (Support) -> ()) {
         let at = place_spot(p, turn, need_at(p.piece, i))
         s.anchors.near(at, SNAP) { site =>
             let percent = percent_of(p.piece, site.at.anchor)
-            if percent > 0 && s.nodes[site.node].piece.id != p.id && is_near(at, site.at) { each(Support { node: site.node, percent }) }
+            if percent > 0 && uses_anchor(s, site.at) && s.nodes[site.node].piece.id != p.id && is_near(at, site.at) { each(Support { node: site.node, percent }) }
         }
     }
 }
@@ -227,6 +241,7 @@ pub fn Structures.add(mut s: Structures, p: PlacedPiece) {
     let links: Vec<Support> = []
     for i in 0..anchor_count(p.piece) {
         let at = place_spot(p, turn, anchor_at(p.piece, i))
+        if !uses_anchor(s, at) { continue }
         links.clear()
         s.feet.near(at, SNAP) { foot =>
             let percent = percent_of(s.nodes[foot.node].piece.piece, at.anchor)
@@ -379,7 +394,10 @@ priv fn forget(mut s: Structures, n: u32) {
     let turn = turn_of(p.yaw)
     s.solids.remove(spot_of(p), n)
     if piece_def(p.piece).group == .Placeable { s.loose.remove(spot_of(p), n) }
-    for i in 0..anchor_count(p.piece) { s.anchors.remove(place_spot(p, turn, anchor_at(p.piece, i)), n) }
+    for i in 0..anchor_count(p.piece) {
+        let at = place_spot(p, turn, anchor_at(p.piece, i))
+        if uses_anchor(s, at) { s.anchors.remove(at, n) }
+    }
     for i in 0..need_count(p.piece) { s.feet.remove(place_spot(p, turn, need_at(p.piece, i)), n) }
 }
 
