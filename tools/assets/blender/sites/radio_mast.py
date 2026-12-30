@@ -351,11 +351,11 @@ for i, broken in enumerate((False, True, False)):
     s.pop()
     s.box((x, 0.42, 0.35), (0.07, 1.1, 0.07), RUST, lods=NEAR)
     s.box((x, 0.2, -0.45), (0.07, 0.6, 0.07), RUST, lods=NEAR)
-# Paneles inclinados: i=0,1 (pitch=0.62, y=0.46..1.38) e i=2 (pitch=0.95, y=0.30..1.54).
-s.solid((-0.64, 0.70, -0.31), (2.36, 0.44, 0.62))
-s.solid((-0.64, 1.14, 0.31), (2.36, 0.44, 0.62))
-s.solid((1.19, 0.62, -0.22), (1.14, 0.62, 0.44))
-s.solid((1.19, 1.22, 0.22), (1.14, 0.62, 0.44))
+# Paneles inclinados (z<0 sube, z>0 baja): i=0,1 (pitch=0.62, y=0.48..1.36) e i=2 (pitch=0.95, y=0.31..1.53).
+s.solid((-0.64, 1.14, -0.31), (2.36, 0.44, 0.62))
+s.solid((-0.64, 0.70, 0.31), (2.36, 0.44, 0.62))
+s.solid((1.19, 1.22, -0.22), (1.14, 0.62, 0.44))
+s.solid((1.19, 0.62, 0.22), (1.14, 0.62, 0.44))
 s.pop()
 
 # El plato grande que se vino abajo, clavado de canto.
