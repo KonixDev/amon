@@ -121,6 +121,21 @@ export interface Line {
   close(code?: number, reason?: string): void
 }
 
+export type ConnectionState =
+  | { kind: 'idle'; at: number }
+  | { kind: 'host' }
+  | { kind: 'guest'; id: number; joinedAt: number; bytes: number; messages: number }
+
+export interface RoomMeta {
+  last: number
+  joinTimes: number[]
+}
+
+export interface RestoreEntry {
+  line: Line
+  state: ConnectionState
+}
+
 export interface PublicRoomListing {
   id: string
   name: string
@@ -284,6 +299,132 @@ export class Rooms {
   guestCount(name: string): number { return this.rooms.get(name)?.guests.size ?? 0 }
 
   hasHost(name: string): boolean { return this.rooms.get(name)?.host !== null && this.rooms.has(name) }
+
+  connectionState(name: string, line: Line): ConnectionState | null {
+    const idle = this.idle.get(line)
+    if (idle && idle.room === name) return { kind: 'idle', at: idle.at }
+    const room = this.rooms.get(name)
+    if (!room) return null
+    if (room.host === line) return { kind: 'host' }
+    const guest = room.guestByLine.get(line)
+    if (guest) {
+      return {
+        kind: 'guest',
+        id: guest.id,
+        joinedAt: guest.joinedAt,
+        bytes: guest.bytes,
+        messages: guest.messages,
+      }
+    }
+    return null
+  }
+
+  roomMeta(name: string): RoomMeta | undefined {
+    const room = this.rooms.get(name)
+    if (!room) return undefined
+    return { last: room.last, joinTimes: [...room.joinTimes] }
+  }
+
+  nextDeadline(name: string, now: number = this.now()): number | null {
+    let earliest: number | null = null
+    for (const info of this.idle.values()) {
+      if (info.room !== name) continue
+      const due = info.at + IDLE_TIMEOUT_MS
+      if (earliest === null || due < earliest) earliest = due
+    }
+    const room = this.rooms.get(name)
+    if (room) {
+      for (const guest of room.guests.values()) {
+        const due = guest.joinedAt + GUEST_TIMEOUT_MS
+        if (earliest === null || due < earliest) earliest = due
+      }
+    }
+    if (earliest === null) return null
+    return earliest < now ? now : earliest
+  }
+
+  restore(name: string, entries: readonly RestoreEntry[], meta?: RoomMeta): void {
+    if (!isValidRoom(name)) return
+    this.rooms.delete(name)
+    for (const [line, info] of [...this.idle]) {
+      if (info.room === name) this.idle.delete(line)
+    }
+
+    let last = 0
+    if (meta && typeof meta.last === 'number' && Number.isInteger(meta.last) && meta.last >= 0 && meta.last <= 0x7fffffff) {
+      last = meta.last
+    }
+    const cutoff = this.now() - 1000
+    const joinTimes: number[] = []
+    if (meta && Array.isArray(meta.joinTimes)) {
+      for (const ts of meta.joinTimes) {
+        if (typeof ts === 'number' && Number.isFinite(ts) && ts > cutoff) joinTimes.push(ts)
+      }
+      joinTimes.sort((a, b) => a - b)
+      if (joinTimes.length > MAX_JOINS_PER_SEC) {
+        joinTimes.splice(0, joinTimes.length - MAX_JOINS_PER_SEC)
+      }
+    }
+
+    let host: Line | null = null
+    const guests = new Map<number, Guest>()
+    const guestByLine = new Map<Line, Guest>()
+    const seen = new Set<Line>()
+
+    for (const entry of entries) {
+      if (!entry || !entry.line || !entry.state || seen.has(entry.line)) continue
+      const { line, state } = entry
+      if (state.kind === 'idle') {
+        if (typeof state.at !== 'number' || !Number.isFinite(state.at)) continue
+        seen.add(line)
+        this.idle.set(line, { room: name, at: state.at })
+      } else if (state.kind === 'host') {
+        if (host !== null) continue
+        seen.add(line)
+        host = line
+      } else if (state.kind === 'guest') {
+        if (
+          !isPositiveId(state.id) ||
+          guests.has(state.id) ||
+          typeof state.joinedAt !== 'number' ||
+          !Number.isFinite(state.joinedAt) ||
+          typeof state.bytes !== 'number' ||
+          !Number.isInteger(state.bytes) ||
+          state.bytes < 0 ||
+          state.bytes > MAX_GUEST_BYTES ||
+          typeof state.messages !== 'number' ||
+          !Number.isInteger(state.messages) ||
+          state.messages < 0 ||
+          state.messages > MAX_GUEST_MESSAGES
+        ) {
+          continue
+        }
+        seen.add(line)
+        const guest: Guest = {
+          id: state.id,
+          line,
+          bytes: state.bytes,
+          messages: state.messages,
+          joinedAt: state.joinedAt,
+        }
+        guests.set(state.id, guest)
+        guestByLine.set(line, guest)
+        if (state.id > last) last = state.id
+      }
+    }
+
+    if (host !== null || guests.size > 0) {
+      this.rooms.set(name, {
+        host,
+        guests,
+        guestByLine,
+        last,
+        joinTimes,
+        published: false,
+        publicSeq: 0,
+      })
+    }
+  }
 
   /** Registra un socket recién abierto antes de mandar `host` o `join`, para cerrarlo si queda ocioso. */
   opened(name: string, line: Line): void {
