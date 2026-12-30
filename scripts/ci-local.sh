@@ -1,14 +1,34 @@
 #!/usr/bin/env bash
-# Corre en esta máquina los mismos pasos que .github/workflows/ci.yml y corta en el primer error.
+# Verificación local de AMON.
 #
-#   bash scripts/ci-local.sh
+#   bash scripts/ci-local.sh [fast|full]
 #
-# En verde deja "<sha> full" en <gitdir común>/ci-local-pass.d/<sha>. El merge pide esa constancia
-# para el commit exacto: por eso no se escribe si hay cambios sin commitear o si HEAD se movió.
+# `fast` (por defecto) corre solo lo que puede romper el diff contra origin/main (o main): tipos, los
+# tests del paquete o la app tocada, `bun test` de los tests de Blood que sean TypeScript y los
+# simulados de gfx/nature/entities si corresponde. Tarda segundos o un par de minutos y no reemplaza
+# al CI de GitHub: en cada PR GitHub Actions corre tipos, `bun test`, build y Blood completos, y ese
+# CI en verde es el control del merge.
+#
+# `full` corre todos los pasos de .github/workflows/ci.yml (lo mismo que GitHub Actions). En la Mac
+# toma el cupo pesado exclusivo de ops-heavy y tarda varios minutos: reservalo para cambios de
+# configuración/dependencias o cuando no haya CI. Si el diff toca configuración o dependencias, `fast`
+# corre `full` directamente.
+#
+# En verde deja "<sha> fast" o "<sha> full" en <gitdir común>/ci-local-pass.d/<sha>. Por eso no se
+# escribe si hay cambios sin commitear o si HEAD se movió.
 
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+
+MODE="${1:-fast}"
+case "$MODE" in
+fast | full) ;;
+*)
+  echo "uso: bash scripts/ci-local.sh [fast|full]" >&2
+  exit 2
+  ;;
+esac
 
 if [ -t 1 ]; then
   GREEN='\033[0;32m'; RED='\033[0;31m'; DIM='\033[2m'; RESET='\033[0m'
@@ -92,43 +112,159 @@ if is_clean; then CLEAN_START=1; fi
 # Una corrida en rojo después de una en verde no puede dejar en pie la constancia vieja.
 rm -f "$PASS_DIR/$HEAD_SHA"
 
-step "dependencias (lockfile congelado)" bun install --frozen-lockfile
-step "casos de Blood al día"             bun blood/golden/gen/todo.ts --comprobar
+if [ "$MODE" = fast ]; then
+  # Diff contra la base: lo commiteado desde la base más lo que haya sin commitear (para probar antes de commitear).
+  # CI_LOCAL_BASE permite probar contra otra referencia.
+  BASE="${CI_LOCAL_BASE:-}"
+  if [ -z "$BASE" ]; then
+    for ref in origin/main main; do
+      if git rev-parse --verify -q "$ref" >/dev/null 2>&1; then BASE="$ref"; break; fi
+    done
+  fi
+  CHANGED="$( {
+    if [ -n "$BASE" ]; then git diff --name-only "$BASE"...HEAD 2>/dev/null || true; fi
+    git diff --name-only HEAD 2>/dev/null || true
+    git ls-files --others --exclude-standard 2>/dev/null || true
+  } | sed '/^$/d' | sort -u )"
 
-launch "tipos"                    bun run typecheck
-launch "build del cliente"        bun run build
-launch "Blood: tipos"             with_db check blood/scripts/blood.sh check
-launch "Blood: tests"             with_db test blood/scripts/blood.sh test
-launch "Blood: servidor"          with_db server blood/scripts/blood.sh build amon.server.main -o "$LOGS/amon-server"
-launch "Blood: cliente"           with_db client bun blood/scripts/build.ts
-gather
+  changed_matches() {
+    [ -n "$CHANGED" ] && printf '%s\n' "$CHANGED" | grep -Eq "$1"
+  }
 
-# Contra un WebGL de mentira, que revisa cada llamada y que un cuadro no pida memoria. `|| return`: adentro de `launch`
-# un error no corta la función.
-mock_gfx() {
-  local quality
-  for quality in 0 1 2 3; do CALIDAD=$quality bun blood/gfx/pruebas/simulado.ts "$LOGS/glsl-gfx" || return 1; done
-}
-launch "Blood: simulado de gfx"      with_db mock-gfx mock_gfx
-launch "Blood: simulado de nature"   with_db mock-nature bun blood/nature/pruebas/simulado.ts "$LOGS/glsl-nature"
-launch "Blood: simulado de entities" with_db mock-entities bun blood/entities/demo/simulado.ts "$LOGS/glsl-entities"
-launch "Blood: hosting.wasm"         bun blood/hosting/pruebas/verificar.ts
-gather
+  blood_changed() {
+    changed_matches '^blood/.*\.blood$'
+  }
 
-# Miden tiempos: van solos.
-step "tests"                             bun test
-step "Chromium de Playwright"            bunx playwright install chromium
+  # Tocar la configuración, el tooling del CI o las dependencias afecta a todo: corre el pipeline completo.
+  if changed_matches '(^|/)(package\.json|tsconfig\.json|bun\.lock)$|^\.github/|^blood/workspace\.blood$'; then
+    printf "${DIM}→ el diff toca configuración, dependencias o el CI: corro el pipeline completo${RESET}\n"
+    exec bash "$0" full
+  fi
 
-launch "mundo en Chromium"        bun run test:browser
-launch "Blood: mundo en Chromium" bun run test:browser:blood
-gather
+  step "dependencias (lockfile congelado)" bun install --frozen-lockfile
+  if changed_matches '^scripts/ci-local\.sh$'; then
+    step "sintaxis de ci-local.sh" bash -n scripts/ci-local.sh
+  fi
+  step "tipos" bun run typecheck
 
-printf "\n${GREEN}✓ ci-local en verde${RESET}\n"
+  # --- Blood: solo lo que toca ---
+  if blood_changed || changed_matches '^blood/golden/casos/.*\.txt$'; then
+    step "casos de Blood al día" bun blood/golden/gen/todo.ts --comprobar
+  fi
+  if blood_changed; then
+    step "Blood: tipos" with_db check blood/scripts/blood.sh check
+
+    # Paquetes de Blood afectados: cada carpeta de primer nivel bajo blood/ con package.blood y algún .blood tocado.
+    blood_pkgs=""
+    while IFS= read -r file; do
+      [ -n "$file" ] || continue
+      case "$file" in
+      blood/*/*.blood) ;;
+      *) continue ;;
+      esac
+      rest="${file#blood/}"
+      folder="${rest%%/*}"
+      manifest="blood/$folder/package.blood"
+      [ -f "$manifest" ] || continue
+      pkg="$(sed -nE 's/^[[:space:]]*name:[[:space:]]*"([^"]+)".*/\1/p' "$manifest" | head -1)"
+      [ -n "$pkg" ] || continue
+      case " $blood_pkgs " in *" $pkg "*) ;; *) blood_pkgs="${blood_pkgs:+$blood_pkgs }$pkg" ;; esac
+    done <<EOF
+$(printf '%s\n' "$CHANGED")
+EOF
+    for pkg in $blood_pkgs; do
+      step "Blood: tests $pkg" with_db "test-$pkg" blood/scripts/blood.sh test "$pkg"
+    done
+  fi
+
+  # Tests TypeScript que viven dentro de blood/ (el `bun test` de la raíz los corre en el CI completo).
+  for dir in blood/web/puente blood/scripts blood/signal; do
+    if changed_matches "^$dir/.*\.ts$"; then
+      step "tests $dir" bun test "$dir"
+    fi
+  done
+
+  # Simulados contra el WebGL de mentira: solo el que corresponde a lo que tocaste (o los tres si es el puente GL).
+  gl_changed=0
+  if changed_matches '^blood/web/puente/gl\.ts$'; then gl_changed=1; fi
+  if [ "$gl_changed" = 1 ] || changed_matches '^blood/gfx/.*\.(blood|ts|txt)$'; then
+    step "Blood: simulado de gfx" with_db mock-gfx bash -c 'for q in 0 1 2 3; do CALIDAD=$q bun blood/gfx/pruebas/simulado.ts "$1" || exit 1; done' _ "$LOGS/glsl-gfx"
+  fi
+  if [ "$gl_changed" = 1 ] || changed_matches '^blood/nature/.*\.(blood|ts|txt)$'; then
+    step "Blood: simulado de nature" with_db mock-nature bun blood/nature/pruebas/simulado.ts "$LOGS/glsl-nature"
+  fi
+  if [ "$gl_changed" = 1 ] || changed_matches '^blood/entities/.*\.(blood|ts)$'; then
+    step "Blood: simulado de entities" with_db mock-entities bun blood/entities/demo/simulado.ts "$LOGS/glsl-entities"
+  fi
+
+  # --- TypeScript (shared/, server/, client/, desktop/, tools/, assets/): la suite de la app tocada ---
+  ts_targets=""
+  add_target() {
+    case " $ts_targets " in *" $1 "*) ;; *) ts_targets="${ts_targets:+$ts_targets }$1" ;; esac
+  }
+  if changed_matches '^(shared|server|client|desktop)/.*\.(ts|tsx|js)$'; then
+    for app in shared server client desktop; do
+      if changed_matches "^$app/.*\.(ts|tsx|js)$"; then add_target "$app/test"; fi
+    done
+  fi
+  if changed_matches '^tools/[^/]+/.*\.(ts|tsx|js)$'; then
+    while IFS= read -r file; do
+      [ -n "$file" ] || continue
+      rest="${file#tools/}"
+      folder="${rest%%/*}"
+      if [ -d "tools/$folder/test" ]; then add_target "tools/$folder/test"; fi
+    done <<EOF
+$(printf '%s\n' "$CHANGED")
+EOF
+  fi
+  if changed_matches '^assets/'; then
+    add_target "shared/test"
+    add_target "tools/assets/test"
+  fi
+  for target in $ts_targets; do
+    step "tests $target" bun test "$target"
+  done
+
+  printf "\n${GREEN}✓ ci-local fast en verde${RESET} ${DIM}(GitHub Actions corre el CI completo en cada PR)${RESET}\n"
+else
+  step "dependencias (lockfile congelado)" bun install --frozen-lockfile
+  step "casos de Blood al día"             bun blood/golden/gen/todo.ts --comprobar
+
+  launch "tipos"                    bun run typecheck
+  launch "build del cliente"        bun run build
+  launch "Blood: tipos"             with_db check blood/scripts/blood.sh check
+  launch "Blood: tests"             with_db test blood/scripts/blood.sh test
+  launch "Blood: servidor"          with_db server blood/scripts/blood.sh build amon.server.main -o "$LOGS/amon-server"
+  launch "Blood: cliente"           with_db client bun blood/scripts/build.ts
+  gather
+
+  # Contra un WebGL de mentira, que revisa cada llamada y que un cuadro no pida memoria. `|| return`: adentro de `launch`
+  # un error no corta la función.
+  mock_gfx() {
+    local quality
+    for quality in 0 1 2 3; do CALIDAD=$quality bun blood/gfx/pruebas/simulado.ts "$LOGS/glsl-gfx" || return 1; done
+  }
+  launch "Blood: simulado de gfx"      with_db mock-gfx mock_gfx
+  launch "Blood: simulado de nature"   with_db mock-nature bun blood/nature/pruebas/simulado.ts "$LOGS/glsl-nature"
+  launch "Blood: simulado de entities" with_db mock-entities bun blood/entities/demo/simulado.ts "$LOGS/glsl-entities"
+  launch "Blood: hosting.wasm"         bun blood/hosting/pruebas/verificar.ts
+  gather
+
+  # Miden tiempos: van solos.
+  step "tests"                             bun test
+  step "Chromium de Playwright"            bunx playwright install chromium
+
+  launch "mundo en Chromium"        bun run test:browser
+  launch "Blood: mundo en Chromium" bun run test:browser:blood
+  gather
+
+  printf "\n${GREEN}✓ ci-local full en verde${RESET}\n"
+fi
 
 if [ "$CLEAN_START" -eq 1 ] && is_clean && [ "$(git rev-parse HEAD)" = "$HEAD_SHA" ]; then
   mkdir -p "$PASS_DIR"
-  printf '%s full\n' "$HEAD_SHA" > "$PASS_DIR/$HEAD_SHA"
-  printf 'Constancia: %s full\n' "$HEAD_SHA"
+  printf '%s %s\n' "$HEAD_SHA" "$MODE" > "$PASS_DIR/$HEAD_SHA"
+  printf 'Constancia: %s %s\n' "$HEAD_SHA" "$MODE"
 else
   printf 'Sin constancia: hay cambios sin commitear o HEAD cambió, así que esta corrida no vale para %s\n' "$HEAD_SHA"
 fi

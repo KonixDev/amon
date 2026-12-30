@@ -87,27 +87,47 @@ jobs:
         if: matrix.task == 'pruebas'
         run: blood/scripts/blood.sh test
 
-      - name: Servidor
+      - name: Servidor, cliente, simulados y Chromium
         if: matrix.task == 'programas'
-        run: blood/scripts/blood.sh build amon.server.main -o "$RUNNER_TEMP/amon-server"
-      - name: Cliente
-        if: matrix.task == 'programas'
-        run: bun blood/scripts/build.ts
-      - name: Simulado de gfx
-        if: matrix.task == 'programas'
-        run: for q in 0 1 2 3; do CALIDAD=$q bun blood/gfx/pruebas/simulado.ts "$RUNNER_TEMP/glsl-gfx"; done
-      - name: Simulado de nature
-        if: matrix.task == 'programas'
-        run: bun blood/nature/pruebas/simulado.ts "$RUNNER_TEMP/glsl-nature"
-      - name: Simulado de entities
-        if: matrix.task == 'programas'
-        run: bun blood/entities/demo/simulado.ts "$RUNNER_TEMP/glsl-entities"
+        shell: bash
+        run: |
+          set -euo pipefail
+          logs="$RUNNER_TEMP/logs"
+          rm -rf "$logs"; mkdir -p "$logs"
+          pids=(); names=()
+          run_parallel() {
+            local name="$1"; shift
+            names+=("$name")
+            ( "$@" >"$logs/$name" 2>&1 ) &
+            pids+=("$!")
+          }
+          run_parallel servidor blood/scripts/blood.sh build amon.server.main -o "$RUNNER_TEMP/amon-server"
+          run_parallel cliente bun blood/scripts/build.ts
+          run_parallel gfx bash -c 'for q in 0 1 2 3; do CALIDAD=$q bun blood/gfx/pruebas/simulado.ts "$1" || exit 1; done' _ "$RUNNER_TEMP/glsl-gfx"
+          run_parallel nature bun blood/nature/pruebas/simulado.ts "$RUNNER_TEMP/glsl-nature"
+          run_parallel entities bun blood/entities/demo/simulado.ts "$RUNNER_TEMP/glsl-entities"
+          run_parallel chromium bunx playwright install --with-deps chromium
+          failed=()
+          for i in "${!pids[@]}"; do
+            if wait "${pids[$i]}"; then
+              echo "✓ ${names[$i]}"
+            else
+              echo "✗ ${names[$i]}"
+              failed+=("${names[$i]}")
+            fi
+          done
+          if [ "${#failed[@]}" -gt 0 ]; then
+            for name in "${failed[@]}"; do
+              echo "::group::Salida de $name"
+              cat "$logs/$name" || true
+              echo "::endgroup::"
+            done
+            echo "Fallaron: ${failed[*]}" >&2
+            exit 1
+          fi
       - name: Hosting WASM
         if: matrix.task == 'programas'
         run: bun blood/hosting/pruebas/verificar.ts
-      - name: Chromium
-        if: matrix.task == 'programas'
-        run: bunx playwright install --with-deps chromium
       - name: Mundo en nativo, WASM y Chromium
         if: matrix.task == 'programas'
         run: bun run test:browser:blood
