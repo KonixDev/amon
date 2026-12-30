@@ -6,6 +6,10 @@
 /** Lo que hace falta de los mapas de imágenes y de blobs que lleva el puente principal: un `Map` sirve. */
 export interface Lookup<T> { get(id: number): T | undefined }
 export type GlImage = ImageBitmap | OffscreenCanvas | HTMLCanvasElement
+/** Lectura directa de un framebuffer de este contexto (p. ej. retrato del jugador para una lámina 2D). */
+export interface GlReader {
+  readFramebuffer(id: number, width: number, height: number, out: Uint8Array): boolean
+}
 /** Un punto de memoria llega como i32: `>>> 0` antes de usarlo. */
 type Pointer = number
 
@@ -64,6 +68,7 @@ function drawsFloats(): boolean {
 /** Las funciones que importa el módulo WASM. `memory` se pregunta en cada uso porque puede crecer. */
 export function createGl(
   canvas: HTMLCanvasElement | OffscreenCanvas, memory: () => WebAssembly.Memory, images: Lookup<GlImage>, blobs: Lookup<ArrayBuffer>,
+  onReader?: (reader: GlReader) => void,
 ) {
   // Con búfer de luz propio las muestras van ahí: las del canvas serían memoria tirada.
   const context = canvas.getContext('webgl2', {
@@ -125,6 +130,7 @@ export function createGl(
   const textures = new Table<WebGLTexture>()
   const framebuffers = new Table<WebGLFramebuffer>()
   const renderbuffers = new Table<WebGLRenderbuffer>()
+  let boundFramebuffer: WebGLFramebuffer | null = null
   const multisampled = [gl.COLOR_ATTACHMENT0, gl.DEPTH_ATTACHMENT]
   let plain: WebGLSampler | null = null
   const warned = new Set<string>()
@@ -177,6 +183,18 @@ export function createGl(
     if (target === gl.TEXTURE_2D) gl.texSubImage2D(target, 0, 0, 0, source.width, source.height, gl.RGBA, gl.UNSIGNED_BYTE, source)
     else gl.texSubImage3D(target, 0, 0, 0, layer, source.width, source.height, 1, gl.RGBA, gl.UNSIGNED_BYTE, source)
   }
+
+  onReader?.({
+    readFramebuffer(id: number, width: number, height: number, out: Uint8Array): boolean {
+      if (gl.isContextLost() || width <= 0 || height <= 0 || out.byteLength < width * height * 4) return false
+      const fb = framebuffers.get(id)
+      if (!fb) return false
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fb)
+      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, out)
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, boundFramebuffer)
+      return true
+    },
+  })
 
   return {
     gl_info(what: number): number {
@@ -434,8 +452,15 @@ export function createGl(
     },
 
     gl_framebuffer_new(): number { return framebuffers.add(gl.createFramebuffer()) },
-    gl_framebuffer_free(id: number): void { gl.deleteFramebuffer(framebuffers.take(id)) },
-    gl_bind_framebuffer(id: number): void { gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffers.get(id)) },
+    gl_framebuffer_free(id: number): void {
+      const taken = framebuffers.take(id)
+      if (taken === boundFramebuffer) boundFramebuffer = null
+      gl.deleteFramebuffer(taken)
+    },
+    gl_bind_framebuffer(id: number): void {
+      boundFramebuffer = framebuffers.get(id)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, boundFramebuffer)
+    },
     gl_framebuffer_depth_layer(texture: number, layer: number): number {
       gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, textures.get(texture), 0, layer)
       gl.drawBuffers([gl.NONE])
@@ -474,7 +499,8 @@ export function createGl(
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, framebuffers.get(to))
       gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT, gl.NEAREST)
       gl.invalidateFramebuffer(gl.READ_FRAMEBUFFER, multisampled)
-      gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffers.get(to))
+      boundFramebuffer = framebuffers.get(to)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, boundFramebuffer)
     },
     gl_renderbuffer_new(samples: number, format: number, width: number, height: number): number {
       const made = gl.createRenderbuffer()

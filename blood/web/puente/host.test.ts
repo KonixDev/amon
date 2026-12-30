@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { roomOfSecret } from '../../signal/rooms.ts'
 import type { DomView } from './dom.ts'
 import type { Photo } from './foto.ts'
-import type { GlImage } from './gl.ts'
+import type { GlImage, GlReader } from './gl.ts'
 import { Blobs, pageHost } from './host.ts'
 import type { Page } from './host.ts'
 import type { Module } from './modulo.ts'
@@ -142,7 +142,7 @@ function installFakeBrowser(): FakeEnv {
   }
 }
 
-function createHostHarness(options?: { scripted?: boolean }) {
+function createHostHarness(options?: { scripted?: boolean; dom?: DomView; glReader?: GlReader }) {
   const memory = new Uint8Array(65_536)
   let nextPtr = 16
   const sent: { name: string; args: unknown[] }[] = []
@@ -165,13 +165,14 @@ function createHostHarness(options?: { scripted?: boolean }) {
 
   const page: Page = {
     canvas: {} as HTMLCanvasElement,
-    dom: {} as DomView,
+    dom: options?.dom ?? ({} as DomView),
     audio: {} as Audio,
     images: new Map<number, GlImage>(),
     pace: { free: false } as Pace,
     worker: Promise.resolve({} as WebAssembly.Module),
     compileHosting: () => Promise.resolve({} as WebAssembly.Module),
     hasGl: true,
+    ...(options?.glReader ? { glReader: options.glReader } : {}),
     photo: {} as Photo,
     failed: () => {},
     ...(options?.scripted !== undefined ? { scripted: options.scripted } : {}),
@@ -328,5 +329,86 @@ describe('pageHost beforeunload guard', () => {
     worker.emit({ type: 'stopped', saved: true })
     await flush()
     expect(env.removedCount.get('beforeunload') ?? 0).toBe(0)
+  })
+})
+
+describe('web_picture_from_gl', () => {
+  test('lee el framebuffer, invierte las filas verticalmente y reutiliza el ImageData', () => {
+    let created = 0
+    const puts: { data: Uint8ClampedArray; x: number; y: number }[] = []
+    const canvas = {
+      width: 0,
+      height: 0,
+      getContext: () => ({
+        createImageData: (w: number, h: number) => {
+          created++
+          return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }
+        },
+        putImageData: (img: { data: Uint8ClampedArray }, x: number, y: number) => {
+          puts.push({ data: new Uint8ClampedArray(img.data), x, y })
+        },
+      }),
+    }
+    const dom = { picture: () => canvas } as unknown as DomView
+    let frame = 0
+    const glReader: GlReader = {
+      readFramebuffer: (_id, width, height, out) => {
+        frame++
+        // Fila 0 (abajo en WebGL) = rojo; fila 1 (arriba en WebGL) = verde.
+        for (let x = 0; x < width; x++) {
+          const bot = x * 4
+          out[bot] = 200 + frame
+          out[bot + 1] = 10
+          out[bot + 2] = 20
+          out[bot + 3] = 255
+          const top = ((height - 1) * width + x) * 4
+          out[top] = 30
+          out[top + 1] = 220 + frame
+          out[top + 2] = 40
+          out[top + 3] = 128
+        }
+        return true
+      },
+    }
+
+    const { host } = createHostHarness({ dom, glReader })
+    expect(host.web_picture_from_gl(100_000, 7, 2, 2)).toBe(1)
+    expect(host.web_picture_from_gl(100_000, 7, 2, 2)).toBe(1)
+
+    expect(canvas.width).toBe(2)
+    expect(canvas.height).toBe(2)
+    expect(created).toBe(1)
+    expect(puts.length).toBe(2)
+    // En el canvas 2D la fila 0 (arriba) recibe la fila superior de WebGL (verde).
+    expect(Array.from(puts[0]!.data.slice(0, 4))).toEqual([30, 221, 40, 128])
+    // Y la fila 1 (abajo) recibe la fila inferior de WebGL (rojo).
+    expect(Array.from(puts[0]!.data.slice(8, 12))).toEqual([201, 10, 20, 255])
+    // En el segundo cuadro reutilizó el búfer y reflejó los píxeles nuevos.
+    expect(Array.from(puts[1]!.data.slice(0, 4))).toEqual([30, 222, 40, 128])
+  })
+
+  test('si readFramebuffer falla devuelve 0 y no borra ni redimensiona la lámina', () => {
+    let puts = 0
+    const canvas = {
+      width: 10,
+      height: 10,
+      getContext: () => ({
+        createImageData: (w: number, h: number) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+        putImageData: () => { puts++ },
+      }),
+    }
+    const dom = { picture: () => canvas } as unknown as DomView
+    const glReader: GlReader = { readFramebuffer: () => false }
+    const { host } = createHostHarness({ dom, glReader })
+    expect(host.web_picture_from_gl(100_000, 7, 320, 440)).toBe(0)
+    expect(canvas.width).toBe(10)
+    expect(canvas.height).toBe(10)
+    expect(puts).toBe(0)
+  })
+
+  test('sin glReader o con medidas en cero devuelve 0 y no falla', () => {
+    const { host } = createHostHarness()
+    expect(host.web_picture_from_gl(100_000, 1, 320, 440)).toBe(0)
+    expect(host.web_picture_from_gl(100_000, 1, 0, 440)).toBe(0)
   })
 })

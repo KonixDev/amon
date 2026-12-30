@@ -1,0 +1,224 @@
+/// Retrato fuera de pantalla en el mismo contexto WebGL2: dibuja al jugador (cuerpo, ropa y arma) con luz de estudio
+/// y fondo transparente, sin tocar el estado ni el historial temporal de la escena del mundo.
+/// En HDR dibuja a doble resolución y cierra con tono, color, sRGB y cobertura 2×2; en calidad baja dibuja directo a RGBA8.
+namespace amon.gfx
+
+const PORTRAIT_CLOSE_FRAGMENT: str = r#"
+#include <common>
+#include <tonemapping_pars_fragment>
+uniform sampler2D portraitColor, portraitDepth;
+varying vec2 vPlace;
+void main() {
+	ivec2 base = ivec2( gl_FragCoord.xy ) * 2;
+	vec3 sum = vec3( 0.0 );
+	float hit = 0.0;
+	for ( int dy = 0; dy < 2; dy ++ ) {
+		for ( int dx = 0; dx < 2; dx ++ ) {
+			ivec2 at = base + ivec2( dx, dy );
+			if ( texelFetch( portraitDepth, at, 0 ).r < 0.99995 ) {
+				vec3 c = texelFetch( portraitColor, at, 0 ).rgb;
+				sum += linearToOutputTexel( vec4( gradeColor( toneMapping( c ) ), 1.0 ) ).rgb;
+				hit += 1.0;
+			}
+		}
+	}
+	if ( hit < 0.5 ) {
+		gl_FragColor = vec4( 0.0 );
+	} else {
+		gl_FragColor = vec4( sum / hit, hit * 0.25 );
+	}
+}
+"#
+
+priv struct PortraitStage {
+    ready: bool = false
+    ok: bool = false
+    hdr: bool = false
+    width: u32 = 0
+    height: u32 = 0
+    /// En HDR: destino 2× (color + surface + depth) que después cierra a `out`.
+    scene: Target = Target {}
+    surface: u32 = 0
+    depth: u32 = 0
+    /// Destino final RGBA8 de `width` × `height` listo para copiar a una lámina 2D.
+    out: Target = Target {}
+    close_material: u32 = 0
+}
+
+/// Estado de la escena principal guardado mientras se dibuja el retrato.
+priv struct PortraitSaved {
+    active: bool = false
+    width: u32 = 1
+    height: u32 = 1
+    camera: Camera = Camera {}
+    view: Mat4 = Mat4 { m: IDENTITY }
+    projection: Mat4 = Mat4 { m: IDENTITY }
+    frustum: Frustum = Frustum {}
+    light: Lighting = Lighting {}
+    lights: Vec<PointLight> = []
+    calls: u32 = 0
+    triangles: u64 = 0
+    seen_calls: u32 = 0
+    seen_triangles: u64 = 0
+    waiting: u32 = 0
+    bone_row: u32 = 0
+}
+
+priv fn drop_portrait(mut r: Renderer) needs { amon.web.Gl } {
+    if !r.portrait.ready { return }
+    free_target(mut r, r.portrait.scene)
+    r.free_texture(r.portrait.surface)
+    r.free_texture(r.portrait.depth)
+    free_target(mut r, r.portrait.out)
+    r.portrait.ready = false
+    r.portrait.ok = false
+    r.portrait.width = 0
+    r.portrait.height = 0
+    r.portrait.scene = Target {}
+    r.portrait.surface = 0
+    r.portrait.depth = 0
+    r.portrait.out = Target {}
+}
+
+priv fn fit_portrait(mut r: Renderer, width: u32, height: u32) needs { amon.web.Gl } {
+    let hdr = r.screen.post.hdr
+    if r.portrait.ready && r.portrait.hdr == hdr && r.portrait.width == width && r.portrait.height == height { return }
+    drop_portrait(mut r)
+    if amon.web.Gl.info(3) != 0 { return }
+    r.portrait.ready = true
+    r.portrait.hdr = hdr
+    r.portrait.width = width
+    r.portrait.height = height
+    r.portrait.out = new_target(mut r, width, height, .Rgba8, true)
+    let ok = amon.web.Gl.framebuffer_check()
+    if hdr {
+        let sw = width * 2
+        let sh = height * 2
+        r.portrait.scene = new_target(mut r, sw, sh, .Rgba16f, true)
+        let depth = r.texture(TextureSpec { width: sw, height: sh, format: .DepthPlain, linear: false })
+        r.portrait.depth = depth
+        amon.web.Gl.framebuffer_texture(DEPTH_ATTACHMENT, r.textures[depth].gl)
+        let surface = r.texture(TextureSpec { width: sw, height: sh, format: .Rgba8, linear: false })
+        r.portrait.surface = surface
+        amon.web.Gl.framebuffer_texture(COLOR_ATTACHMENT + 1, r.textures[surface].gl)
+        amon.web.Gl.draw_targets(2)
+        ok = ok && amon.web.Gl.framebuffer_check()
+        need_triangle(mut r)
+        if r.portrait.close_material == 0 {
+            r.portrait.close_material = r.material(screen_material("retrato", PORTRAIT_CLOSE_FRAGMENT, ["portraitColor", "portraitDepth"], [], .Opaque))
+        }
+        r.set_texture(r.portrait.close_material, "portraitColor", r.portrait.scene.texture)
+        r.set_texture(r.portrait.close_material, "portraitDepth", depth)
+    } else {
+        let depth = r.texture(TextureSpec { width, height, format: .DepthPlain, linear: false })
+        r.portrait.depth = depth
+        amon.web.Gl.framebuffer_texture(DEPTH_ATTACHMENT, r.textures[depth].gl)
+        ok = ok && amon.web.Gl.framebuffer_check()
+    }
+    r.portrait.ok = ok
+    amon.web.Gl.bind_framebuffer(0)
+}
+
+/// Abre un cuadro aislado para el retrato (después de `end_frame` del mundo). Lo que se empuje hasta `end_portrait`
+/// se dibuja en el destino del retrato sin alterar sombras, luces ni historia temporal del mundo.
+pub fn Renderer.begin_portrait(mut r: Renderer, camera: Camera, light: Lighting, width: u32, height: u32) needs { amon.web.Gl } {
+    fit_portrait(mut r, width, height)
+    r.portrait_saved = PortraitSaved {
+        active: true, width: r.width, height: r.height, camera: r.camera, view: r.view, projection: r.projection,
+        frustum: r.frustum, light: r.light, lights: std.mem.take(mut r.lights),
+        calls: r.calls, triangles: r.triangles, seen_calls: r.seen_calls, seen_triangles: r.seen_triangles,
+        waiting: r.waiting, bone_row: r.next_row,
+    }
+    r.width = if r.portrait.hdr { width * 2 } else { width }
+    r.height = if r.portrait.hdr { height * 2 } else { height }
+    r.camera = camera
+    r.view = Mat4.compose(camera.position, camera.rotation, vec3(1.0, 1.0, 1.0)).inverse()
+    r.projection = Mat4.perspective(camera.fov, width.to_f64() / height.to_f64(), camera.near, camera.far)
+    r.frustum = Frustum.from_matrix(r.projection.mul(r.view))
+    r.light = light
+    r.draws.clear()
+    r.draw_programs.clear()
+    r.opaque.clear()
+    r.ahead.clear()
+    r.clear.clear()
+    r.next_row = 0
+}
+
+/// Dibuja el retrato, restaura el estado de la escena principal y devuelve el framebuffer RGBA8 (`0` si falta compilar).
+pub fn Renderer.end_portrait(mut r: Renderer) -> u32 needs { amon.web.Gl } {
+    if !r.portrait_saved.active { return 0 }
+    let drawn = r.portrait.ok && amon.web.Gl.info(3) == 0 && (r.opaque.len() > 0 || r.clear.len() > 0)
+    let out_fb: u32 = 0
+    if drawn {
+        fill_frame(mut r, 0)
+        amon.web.Gl.bind_buffer(UNIFORM_BUFFER, r.buffers[r.frame_buffer].gl)
+        amon.web.Gl.buffer_write_f32(UNIFORM_BUFFER, 0, r.frame[0..FRAME_STRIDE])
+        bind(mut r, UNIT_DFG, r.dfg_texture)
+        bind(mut r, UNIT_SKY, r.sky_texture)
+        bind(mut r, UNIT_NOISE, r.noise_texture)
+        bind(mut r, UNIT_BIOME, r.biome_texture)
+        bind(mut r, UNIT_CAVE, r.noise_texture)
+        bind(mut r, UNIT_BONES, r.bone_texture)
+        bind(mut r, UNIT_BOUNCE, bounce_texture(r))
+        if r.shadow_texture != 0 {
+            bind(mut r, UNIT_SHADOW, r.shadow_texture)
+            bind(mut r, UNIT_SHADOW_PLAIN, seek_texture(r))
+        }
+        bind(mut r, UNIT_SHADE, r.shades.texture)
+
+        let target = if r.portrait.hdr { r.portrait.scene } else { r.portrait.out }
+        amon.web.Gl.bind_framebuffer(target.framebuffer)
+        amon.web.Gl.viewport(0, 0, target.width, target.height)
+        if r.state.depth_write != 1 {
+            r.state.depth_write = 1
+            amon.web.Gl.depth_mask(true)
+        }
+        if r.state.front {
+            r.state.front = false
+            amon.web.Gl.depth_range(0.0, 1.0)
+        }
+        amon.web.Gl.clear_color(0.0, 0.0, 0.0, 0.0)
+        amon.web.Gl.clear(0x4100)
+        use_frame(mut r, 0)
+        r.pass = r.pass.wrapping_add(1)
+        if r.ahead.len() > 0 {
+            r.ahead.sort_unstable()
+            amon.web.Gl.color_mask(false)
+            for k in 0..r.ahead.len() { run(mut r, r.ahead[k] & 65535, 0, true) }
+            amon.web.Gl.color_mask(true)
+        }
+        r.opaque.sort_unstable()
+        for k in 0..r.opaque.len() { run(mut r, r.opaque[k] & 65535, 0, false) }
+        r.clear.sort_unstable()
+        for k in 0..r.clear.len() { run(mut r, r.clear[k] & 65535, 0, false) }
+
+        if r.portrait.hdr {
+            let program = program_for(mut r, r.portrait.close_material, 0)
+            if r.programs[program].state == 0 { settle(mut r, program, true) }
+            if r.programs[program].state == 1 {
+                pass(mut r, r.portrait.out, r.portrait.close_material)
+                out_fb = r.portrait.out.framebuffer
+            }
+        } else {
+            out_fb = r.portrait.out.framebuffer
+        }
+        amon.web.Gl.bind_framebuffer(0)
+    }
+
+    r.portrait_saved.active = false
+    r.width = r.portrait_saved.width
+    r.height = r.portrait_saved.height
+    r.camera = r.portrait_saved.camera
+    r.view = r.portrait_saved.view
+    r.projection = r.portrait_saved.projection
+    r.frustum = r.portrait_saved.frustum
+    r.light = r.portrait_saved.light
+    r.lights = std.mem.take(mut r.portrait_saved.lights)
+    r.calls = r.portrait_saved.calls
+    r.triangles = r.portrait_saved.triangles
+    r.seen_calls = r.portrait_saved.seen_calls
+    r.seen_triangles = r.portrait_saved.seen_triangles
+    r.waiting = r.portrait_saved.waiting
+    r.next_row = r.portrait_saved.bone_row
+    out_fb
+}

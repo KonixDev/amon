@@ -139,7 +139,7 @@ WebSocket /signal/<sala>, mensajes JSON:
 
 ## Mapa y bolsas de dormir
 - **Celda:** 128 m. Columna de oeste a este con letras (A…Z, AA…) y fila de norte a sur desde la 1: `amon.ui.cell_name`.
-- **Láminas:** `Host.picture_open/put` escriben píxeles en un `<canvas>` con número y `Dom.picture` lo pone en la página. Las de los niveles enteros son la 1 y la 2; las de detalle, de la 3 en adelante.
+- **Láminas:** `Host.picture_open/put/from_gl` escriben píxeles en un `<canvas>` con número y `Dom.picture` lo pone en la página. Las de los niveles enteros del mapa son la 1 y la 2; las de detalle, de la 3 en adelante; el retrato 3D del jugador en el inventario usa la `100000` (`PORTRAIT_PICTURE_ID`).
 - **`localStorage`:** `amon.map.<servidor>.<semilla>.<tamaño>` = `m x z,…,d x z` (marcas y última muerte, en metros). `amon.options` sin `key.map` es de antes del mapa: al leerlo, rotar deja la G.
 - Recargar y rotar pueden tener la misma tecla: rota con el plano o un colocable en la mano.
 - **Bolsas de dormir (`MAX_BEDS = 3`):** Blood baja el tope de 8 (TypeScript congelado) a **3 por jugador dentro de cada servidor** (límite por dueño, no global del servidor; la cuarta devuelve `ActionCode.NO_SPACE`, y `encode_server`/`decode_server` rechazan listas `Beds` de más de 3). En partidas guardadas con más de 3 bolsas del mismo dueño, `beds_of` entrega hasta 3 y no deja colocar otra hasta bajar de 3.
