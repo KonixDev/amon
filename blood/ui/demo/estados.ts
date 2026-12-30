@@ -46,6 +46,8 @@ export interface DemoState {
     heat?: number; wet?: number; bleed?: number; why?: number; harm?: number; water?: boolean
     worn?: number[]; extra?: { slot: number; item: number; count: number; extra?: number }[]
   }
+  /** Solo de Blood: consumo por hora del armario abierto (`amon.game.Amount`). */
+  upkeep?: { item: number; count: number }[]
 }
 /** `ItemId` de la supervivencia. */
 const Item = { Can: 60, HotCan: 61, Berries: 62, Potato: 63, RoastPotato: 64, Canteen: 65, WoolHat: 66, StrawHat: 67, Coat: 68, MetalVest: 69, Pants: 70, Boots: 71 } as const
@@ -135,7 +137,32 @@ export const VIEWS: Readonly<Record<string, DemoState>> = {
   'storage-campfire': demo({ ui: { panel: 'inventory' }, stash: { container: box(PieceKind.Campfire, []) } }),
   'storage-recycler': demo({ ui: { panel: 'inventory' }, stash: { container: box(PieceKind.Recycler, [[0, ItemId.Bow, 1], [7, ItemId.Scrap, 12]]) } }),
   'storage-crate': demo({ ui: { panel: 'inventory' }, stash: { container: box(PieceKind.ScrapCrate, [[0, ItemId.Scrap, 25]]) } }),
-  'storage-cupboard': demo({ ui: { panel: 'inventory' }, stash: cupboard, rest: { claim: own } }),
+  'storage-cupboard': demo({
+    ui: { panel: 'inventory' }, stash: cupboard,
+    rest: {
+      claim: { ...own, upkeepSec: 0 },
+      upkeep: [
+        { item: ItemId.Wood, count: 85 / 24 },
+        { item: ItemId.Stone, count: 48 / 24 },
+        { item: ItemId.Metal, count: 12 / 24 },
+      ],
+    },
+  }),
+  'storage-cupboard-full': demo({
+    ui: { panel: 'inventory' },
+    stash: { container: box(PieceKind.ToolCupboard, [[0, ItemId.Wood, 1200], [1, ItemId.Stone, 40], [2, ItemId.Cloth, 20]]) },
+    rest: {
+      claim: { ...own, upkeepSec: 0 },
+      upkeep: [
+        { item: ItemId.Wood, count: 165 / 24 },
+        { item: ItemId.Stone, count: 120 / 24 },
+        { item: ItemId.Cloth, count: 2 / 24 },
+        { item: ItemId.Scrap, count: 14 / 24 },
+        { item: ItemId.Metal, count: 35 / 24 },
+      ],
+      steps: [{ click: '.cupboard-actions button:last-child' }],
+    },
+  }),
   'storage-confirm': demo({ ui: { panel: 'inventory' }, stash: cupboard, rest: { claim: { ...own, state: ClaimState.Foreign }, steps: [{ click: '.cupboard-actions button:last-child' }] } }),
   'crafting': demo({ ui: { panel: 'inventory' }, stash: { workbench: 1, learned: [ItemId.CodeLock] }, rest: { crafting: true, steps: [{ click: '.amount button:last-child' }] } }),
   'crafting-unknown': demo({ ui: { panel: 'inventory', inventory: bag([ItemId.Scrap, 12]) }, rest: { crafting: true, steps: [{ click: '.recipes li .unknown' }] } }),

@@ -308,6 +308,83 @@ test "armario: pregunta antes de borrar a los demás, y la pregunta se va con el
     assert u.view.confirming.is_none()
 }
 
+test "armario: muestra qué materiales pide por día, cuánto hay adentro y marca los que faltan o se acaban" {
+    let u = fresh()
+    let s = playing()
+    s.panel = .Inventory
+    s.claim = ClaimInfo { state: amon.protocol.ClaimState.OWN, upkeep_sec: 0, at: 0.0 }
+    let slots = amon.game.create_inventory(24)
+    slots[0] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.WOOD, count: 500 }
+    slots[1] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.STONE, count: 10 }
+    let upkeep: Vec<amon.game.Amount> = [
+        amon.game.Amount { item: amon.protocol.ItemId.WOOD, count: 25.0 / 24.0 },
+        amon.game.Amount { item: amon.protocol.ItemId.STONE, count: 48.0 / 24.0 },
+        amon.game.Amount { item: amon.protocol.ItemId.METAL, count: 6.0 / 24.0 },
+    ]
+    let open = OpenContainer { piece_id: 7, piece: amon.protocol.PieceKind.TOOL_CUPBOARD, slots, upkeep }
+    let lines = upkeep_lines(open)
+    assert lines.len() == 3
+    assert lines[0].item == amon.protocol.ItemId.WOOD && lines[0].have == 500 && lines[0].per_day == 25 && lines[0].level == .Ok
+    assert lines[1].item == amon.protocol.ItemId.STONE && lines[1].have == 10 && lines[1].per_day == 48 && lines[1].level == .Low
+    assert lines[2].item == amon.protocol.ItemId.METAL && lines[2].have == 0 && lines[2].per_day == 6 && lines[2].level == .Lacks
+    s.stash.container = .Some(move open)
+    let html = page_of(mut u, s, 0.0)
+    assert html.contains(CupboardText.MATERIALS) && html.contains(CupboardText.MISSING)
+    assert html.contains("500 / 25") && html.contains("10 / 48") && html.contains("0 / 6")
+    assert html.contains("cupboard-mat lacks") && html.contains("cupboard-mat short")
+    // Al cubrir todo (sumar metal y suficiente piedra), desaparece el aviso de faltantes.
+    let slots2 = amon.game.create_inventory(24)
+    slots2[0] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.WOOD, count: 500 }
+    slots2[1] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.STONE, count: 100 }
+    slots2[2] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.METAL, count: 20 }
+    s.claim = ClaimInfo { state: amon.protocol.ClaimState.OWN, upkeep_sec: 172_800, at: 0.0 }
+    s.stash.container = .Some(OpenContainer {
+        piece_id: 7, piece: amon.protocol.PieceKind.TOOL_CUPBOARD, slots: slots2,
+        upkeep: [
+            amon.game.Amount { item: amon.protocol.ItemId.WOOD, count: 25.0 / 24.0 },
+            amon.game.Amount { item: amon.protocol.ItemId.STONE, count: 48.0 / 24.0 },
+            amon.game.Amount { item: amon.protocol.ItemId.METAL, count: 6.0 / 24.0 },
+        ],
+    })
+    let ok_html = page_of(mut u, s, 0.0)
+    assert ok_html.contains(CupboardText.HINT) && !ok_html.contains(CupboardText.MISSING) && !ok_html.contains("cupboard-mat lacks")
+
+    // Borde exacto con suma de piezas (armario 250 + 6 paredes madera 480 = 73/día) y bordes de 2 h, fracciones y no-finitos.
+    let built: Vec<amon.game.Built> = [amon.game.Built { piece: amon.protocol.PieceKind.TOOL_CUPBOARD, tier: amon.protocol.Tier.WOOD }]
+    for _i in 0u64..6 { built.push(amon.game.Built { piece: amon.protocol.PieceKind.WALL, tier: amon.protocol.Tier.WOOD }) }
+    let exact_upkeep = amon.game.upkeep_per_hour(built)
+    let slots3 = amon.game.create_inventory(24)
+    slots3[0] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.WOOD, count: 73 }
+    slots3[1] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.STONE, count: 1 }
+    slots3[2] = amon.protocol.InventorySlot { item: amon.protocol.ItemId.CLOTH, count: 1 }
+    let edge = OpenContainer {
+        piece_id: 7, piece: amon.protocol.PieceKind.TOOL_CUPBOARD, slots: slots3,
+        upkeep: [
+            exact_upkeep[0],
+            // 24/día con 1 unidad = 1 h (< 2 h → Lacks + "Queda poco").
+            amon.game.Amount { item: amon.protocol.ItemId.STONE, count: 1.0 },
+            // Fracción chica (0.4/día → redondea a 1 por día).
+            amon.game.Amount { item: amon.protocol.ItemId.CLOTH, count: 0.4 / 24.0 },
+            // Valores inválidos se ignoran.
+            amon.game.Amount { item: amon.protocol.ItemId.METAL, count: 0.0 },
+            amon.game.Amount { item: amon.protocol.ItemId.SCRAP, count: std.f64.INFINITY },
+        ],
+    }
+    let edge_lines = upkeep_lines(edge)
+    assert edge_lines.len() == 3
+    assert edge_lines[0].have == 73 && edge_lines[0].per_day == 73 && edge_lines[0].sec == 86_400 && edge_lines[0].level == .Ok
+    assert edge_lines[1].item == amon.protocol.ItemId.STONE && edge_lines[1].level == .Lacks && edge_lines[1].sec == 3600
+    assert edge_lines[2].item == amon.protocol.ItemId.CLOTH && edge_lines[2].per_day == 1 && edge_lines[2].level == .Ok
+    s.stash.container = .Some(move edge)
+    let low_html = page_of(mut u, s, 0.0)
+    assert low_html.contains(CupboardText.LOW) && !low_html.contains(CupboardText.MISSING)
+
+    // Si no está autorizado (FOREIGN), no muestra los materiales ni pide rellenar.
+    s.claim = ClaimInfo { state: amon.protocol.ClaimState.FOREIGN, upkeep_sec: 0, at: 0.0 }
+    let foreign_html = page_of(mut u, s, 0.0)
+    assert foreign_html.contains(CupboardText.NOT_AUTHORIZED) && !foreign_html.contains("cupboard-mats") && !foreign_html.contains(CupboardText.MISSING)
+}
+
 test "código: solo cifras, cuatro, y no queda en ningún lado después de mandarlo" {
     let u = fresh()
     let s = playing()
