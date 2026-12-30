@@ -2,7 +2,7 @@
 import { DomView } from './dom.ts'
 import { Photo } from './foto.ts'
 import { createGl } from './gl.ts'
-import type { GlImage } from './gl.ts'
+import type { GlImage, GlReader } from './gl.ts'
 import { Blobs, commonHost, download, pageHost } from './host.ts'
 import type { PartyDebug } from './host.ts'
 import { Module, importsFor } from './modulo.ts'
@@ -97,9 +97,10 @@ async function start(): Promise<void> {
   const dom = new DomView(root, (handler, kind, value, x, y) => { module?.send('amon_ui_event', handler, kind, value, x, y) })
   const pace = new Pace(() => canvas.getContext('webgl2'))
   let gl: Record<string, Import> = {}
+  let glReader: GlReader | undefined
   let hasGl = true
   try {
-    gl = createGl(canvas, () => current().memory, images, blobs)
+    gl = createGl(canvas, () => current().memory, images, blobs, (reader) => { glReader = reader })
   } catch (error) {
     // La entrada se ve igual y el juego dice por qué no se puede jugar.
     console.error(error)
@@ -117,6 +118,7 @@ async function start(): Promise<void> {
     worker,
     compileHosting: () => compile('hosting.wasm'),
     hasGl,
+    ...(glReader ? { glReader } : {}),
     photo,
     failed: crashed,
     scripted,

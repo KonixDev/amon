@@ -13,7 +13,7 @@ import {
 } from './guardado.ts'
 import type { DomView } from './dom.ts'
 import type { Photo } from './foto.ts'
-import type { GlImage } from './gl.ts'
+import type { GlImage, GlReader } from './gl.ts'
 import type { Import, Module } from './modulo.ts'
 import type { PartyReadyInfo, PartyStats } from './partida.ts'
 import { gpuSpeed } from './placa.ts'
@@ -156,6 +156,8 @@ export interface Page {
   compileHosting: () => Promise<WebAssembly.Module>
   /** Sin WebGL2 no se puede jugar. */
   hasGl: boolean
+  /** Lector de framebuffers de WebGL2 para volcar retratos a láminas 2D. */
+  glReader?: GlReader
   /** Modo foto: captura y grabación. */
   photo: Photo
   failed: (detail: string) => void
@@ -317,10 +319,11 @@ function partyErrorPayload(error: unknown): { ok: false; error: string; detail: 
 export function pageHost(
   module: () => Module,
   blobs: Blobs,
-  { canvas, dom, audio, images, pace, worker, compileHosting, hasGl, photo, failed, scripted = false, onPartyDebug }: Page,
+  { canvas, dom, audio, images, pace, worker, compileHosting, hasGl, glReader, photo, failed, scripted = false, onPartyDebug }: Page,
 ) {
   const sockets = new Map<number, WebSocket>()
   const plugs = new Map<number, Plug>()
+  const glScratch = new Map<number, { raw: Uint8Array; rows: Uint8Array[]; image: ImageData; width: number; height: number }>()
   let workers: Worker[] = []
   let lastImage = 0
   let hostingPromise: Promise<WebAssembly.Module> | null = null
@@ -980,6 +983,32 @@ export function pageHost(
       // Lo que falta queda transparente: abajo está la lámina más gruesa.
       if (!pixels || pixels.byteLength !== width * height * 4) return
       dom.picture(id).getContext('2d')?.putImageData(new ImageData(new Uint8ClampedArray(pixels), width, height), x, y)
+    },
+    web_picture_from_gl: (id: number, framebuffer: number, width: number, height: number) => {
+      const w = width >>> 0
+      const h = height >>> 0
+      if (!glReader || w === 0 || h === 0) return 0
+      const picture = dom.picture(id)
+      const ctx = picture.getContext('2d')
+      if (!ctx) return 0
+      let slot = glScratch.get(id)
+      if (!slot || slot.width !== w || slot.height !== h) {
+        const raw = new Uint8Array(w * h * 4)
+        const rowBytes = w * 4
+        const rows: Uint8Array[] = []
+        for (let y = 0; y < h; y++) rows.push(raw.subarray(y * rowBytes, (y + 1) * rowBytes))
+        slot = { raw, rows, image: ctx.createImageData(w, h), width: w, height: h }
+        glScratch.set(id, slot)
+      }
+      if (!glReader.readFramebuffer(framebuffer >>> 0, w, h, slot.raw)) return 0
+      if (picture.width !== w) picture.width = w
+      if (picture.height !== h) picture.height = h
+      // WebGL tiene y = 0 abajo y el canvas 2D arriba: se copian las filas al revés, reutilizando vistas.
+      const rowBytes = w * 4
+      const { rows, image } = slot
+      for (let y = 0; y < h; y++) image.data.set(rows[h - 1 - y]!, y * rowBytes)
+      ctx.putImageData(image, 0, 0)
+      return 1
     },
 
     web_dom_apply: (pointer: number, size: number) => {
