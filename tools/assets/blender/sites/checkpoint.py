@@ -41,6 +41,7 @@ for x in (-0.72, 0.72):
 s.box((0, 1.95, -0.05), (1.75, 0.95, 0.035), PAINT, RED, BOTH, step=0.4)
 s.box((0, 1.95, -0.02), (1.70, 0.90, 0.03), RUST, lods=NEAR)
 letters(s, "ALTO", (0, 1.95, -0.069), 0.52, wide=0.28, thick=0.19, deep=0.006, lods=BOTH)
+s.solid((0, 1.95, -0.035), (1.75, 0.95, 0.08))
 s.pop()
 
 # El auto que quedó en la requisa.
@@ -93,8 +94,7 @@ for sx in (-1, 1):
 panel(-w, -w, w, -w, F0, 1.10, (0, 0, -1))
 panel(-w, -w, w, -w, 2.05, 2.40, (0, 0, -1))
 s.solid((0, 0.62, -w), (2 * w, 0.98, 0.09))
-s.solid((0, 2.23, 0), (2 * w, 0.36, 0.09))
-s.boxes[-1][2] = (s.M @ Vector((0, 0, -w))).z
+s.solid((0, 2.23, -w), (2 * w, 0.36, 0.09))
 panel(-w, w, -0.30, w, F0, 2.40, (0, 0, 1))
 s.solid((-0.60, 1.28, w), (0.60, 2.26, 0.09))
 panel(-0.30, w, w, w, 2.18, 2.40, (0, 0, 1))
@@ -153,14 +153,18 @@ for a, b in (((-1.5, -1.52), (1.5, -1.52)), ((-1.5, -1.5), (-1.5, 1.5)), ((1.5, 
         if L > 2 and k == 3 and a[0] == b[0] == 1.5:
             continue
         s.beam((a[0], TOP + 0.13 + 0.25 * k, a[1]), (b[0], TOP + 0.13 + 0.25 * k + R.uniform(-.02, .02), b[1]), 0.03, 0.21, WOOD, s.tint(0.16, 0.7), BOTH)
-    s.solid(((a[0] + b[0]) / 2, TOP + 0.5, (a[1] + b[1]) / 2), (max(0.08, abs(b[0] - a[0])), 1.0, max(0.08, abs(b[1] - a[1]))))
+    h = 0.75 if L > 2 and a[0] == b[0] == 1.5 else 1.0
+    s.solid(((a[0] + b[0]) / 2, TOP + h / 2, (a[1] + b[1]) / 2), (max(0.08, abs(b[0] - a[0])), h, max(0.08, abs(b[1] - a[1]))))
 sandbags(s, (-1.35, -1.28), (1.35, -1.28), 6, TOP, ragged=0.4)
 s.sheet_roof((-1.95, 5.62, -2.0), (3.9, 0, 0), (0, -0.40, 4.0), rust=0.6, length=2.1, skip=((3, 1),))
 for z in (-1.42, 1.42):
     s.beam((-1.8, 5.40 - 0.1 * (z > 0) * 2.6, z), (1.8, 5.40 - 0.1 * (z > 0) * 2.6, z), 0.09, 0.12, "timber_dark", lods=BOTH)
 for x in (-1.42, 0, 1.42):
     s.beam((x, 5.56, -1.9), (x, 5.17, 1.9), 0.07, 0.09, "timber_dark", lods=NEAR)
-s.solid((0, 5.42, 0), (3.8, 0.22, 3.9))
+# Techo de la torre en 3 tramos respetando el hueco de la chapa faltante (3, 1) (x in [0.39, 1.17], z in [0, 2]).
+s.solid((0, 5.52, -1.0), (3.9, 0.20, 2.0))
+s.solid((-0.78, 5.32, 1.0), (2.34, 0.20, 2.0))
+s.solid((1.56, 5.32, 1.0), (0.78, 0.20, 2.0))
 stairs(s, 0, 0, 1.6 + 8 * 0.29, 0, 8, TOP / 8, 0.29, 1.42, mat="timber_dark", tread_mat=WOOD, tint=(0.62, 0.56, 0.5))
 # Reflector, apuntado al carril.
 s.push(-1.30, TOP + 1.02, -1.50, 0.75, -0.30)
@@ -249,9 +253,24 @@ for sg in (-1, 1):
     skin(s, wall, grid(-HL, HL, 0.45), [0, 0.5, 1], CLOTH, olive, (sg, 0, 0), NEAR, back=under, gap=0.02)
     skin(s, wall, [-HL, HL], [0, 1], CLOTH, (0.42, 0.46, 0.28), (sg, 0, 0), FAR)
     s.solid((sg * HW, EAVE / 2, 0), (0.08, EAVE, 2 * HL))
-    for k in range(3):
-        t = (k + 0.5) / 3
-        s.solid((sg * HW * t, RIDGE + (EAVE - RIDGE) * t, 0), (HW / 3 + 0.02, 0.30 if k else 0.24, 2 * HL))
+    if sg < 0:
+        for k in range(3):
+            t = (k + 0.5) / 3
+            s.solid((sg * HW * t, RIDGE + (EAVE - RIDGE) * t, 0), (HW / 3 + 0.02, 0.30 if k else 0.24, 2 * HL))
+    else:
+        ts = [0.0, 0.25, 0.5, 0.75, 1.0]
+        F = {(z, t): hole(z, t) for z in zs for t in ts}
+        for t0, t1 in zip(ts, ts[1:]):
+            tm = (t0 + t1) / 2
+            runs = []
+            for z0, z1 in zip(zs, zs[1:]):
+                if F[z0, t0] + F[z1, t0] + F[z1, t1] + F[z0, t1] < 0.0:
+                    if runs and abs(runs[-1][1] - z0) < 1e-4:
+                        runs[-1] = (runs[-1][0], z1)
+                    else:
+                        runs.append((z0, z1))
+            for z0, z1 in runs:
+                s.solid((HW * tm, RIDGE + (EAVE - RIDGE) * tm, (z0 + z1) / 2), (HW * (t1 - t0) + 0.02, 0.24, z1 - z0))
     for z in (-HL, 0, HL):
         # Vientos y estacas.
         s.tube((sg * HW, EAVE - 0.02, z), (sg * (HW + 1.15), 0.05, z * 1.06), 0.008, sides=4, mat=WOOD, tint=(0.7, 0.62, 0.45), caps=False, lods=NEAR)

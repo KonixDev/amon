@@ -86,7 +86,7 @@ for part in range(4):
                 p = a.lerp(b, q)
                 s.tube(p - Vector((0, 0.08, 0)), p + Vector((0, 0.98, 0)), 0.016, sides=4, mat=RUST, tint=(0.8, 0.72, 0.64), caps=False, lods=NEAR)
             for q in range(2):
-                s.solid((lead((1.5 + 3 * q) * DEEP), y0 + RISE * (3 * q + 2) + 0.42, zz), (3 * DEEP, 1.7, 0.05))
+                s.solid((lead((1.5 + 3 * q) * DEEP), y0 + RISE * (3 * q + 2) + 0.42, zz), (3 * DEEP, 1.7, 0.05), open=True)
         # Descanso del final, salvo el último, que ya es el mirador.
         if k == FLIGHTS - 1:
             continue
@@ -100,7 +100,7 @@ for part in range(4):
                 s.tube((xa, y1 + h, za), (xb, y1 + h, zb), r, sides=5, mat=RUST, tint=(0.8, 0.72, 0.64), caps=False, lods=NEAR)
             for q in (0.0, 1.0):
                 s.tube((xa + (xb - xa) * q, y1, za + (zb - za) * q), (xa + (xb - xa) * q, y1 + 1.0, za + (zb - za) * q), 0.018, sides=4, mat=RUST, tint=(0.8, 0.72, 0.64), caps=False, lods=NEAR)
-            s.solid(((xa + xb) / 2, y1 + 0.5, (za + zb) / 2), (max(0.05, abs(xb - xa)), 1.0, max(0.05, abs(zb - za))))
+            s.solid(((xa + xb) / 2, y1 + 0.5, (za + zb) / 2), (max(0.05, abs(xb - xa)), 1.0, max(0.05, abs(zb - za))), open=True)
     if part == 0:
         for sx in (-1, 1):
             for sz in (-1, 1):
@@ -122,7 +122,7 @@ for (xa, za), (xb, zb) in (((PX0, -0.98), (PX1, -0.98)), ((PX0, 0.98), (PX1, 0.9
         s.tube((xa, YM + h, za), (xb, YM + h, zb), r, sides=5, mat=RUST, tint=(0.8, 0.72, 0.64), caps=False, lods=BOTH if h == 1.0 else NEAR)
     for q in (0.0, 0.5, 1.0):
         s.tube((xa + (xb - xa) * q, YM, za + (zb - za) * q), (xa + (xb - xa) * q, YM + 1.0, za + (zb - za) * q), 0.018, sides=4, mat=RUST, tint=(0.8, 0.72, 0.64), caps=False, lods=NEAR)
-    s.solid(((xa + xb) / 2, YM + 0.5, (za + zb) / 2), (max(0.05, abs(xb - xa)), 1.0, max(0.05, abs(zb - za))))
+    s.solid(((xa + xb) / 2, YM + 0.5, (za + zb) / 2), (max(0.05, abs(xb - xa)), 1.0, max(0.05, abs(zb - za))), open=True)
 s.spot((-5.05, YM, 0.0), math.pi / 2, grade=1)
 
 
@@ -149,6 +149,9 @@ s.push(PX0 - 0.55, YM + 1.05, -0.25, 1.35, 0.10)
 s.tube((0, 0, 0.4), (0, 0, 0.0), 0.07, sides=8, mat=RUST)
 dish(0.95, 0.24)
 s.pop()
+s.push(PX0 - 0.55, YM + 1.05, -0.25, 1.35)
+s.solid((0, 0, -0.12), (1.80, 1.80, 0.30))
+s.pop()
 s.beam((PX0 + 0.02, YM + 1.0, -0.3), (PX0 - 0.35, YM + 1.05, -0.28), 0.08, 0.08, RUST, lods=BOTH)
 
 # --- El mirador --------------------------------------------------------------------------------------------------------------------------------------------
@@ -173,13 +176,13 @@ for (xa, za), (xb, zb) in zip(edge, edge[1:] + edge[:1]):
     for h in (1.06, 0.70, 0.36):
         s.tube(a + Vector((0, h, 0)), b + Vector((0, h, 0)), 0.024 if h > 1 else 0.014, sides=5, mat=RUST, tint=(0.82, 0.74, 0.66), caps=False, lods=BOTH if h > 1 else NEAR)
     s.beam(a + Vector((0, 0.07, 0)), b + Vector((0, 0.07, 0)), 0.012, 0.14, RUST, (0.62, 0.56, 0.5), NEAR)
-    s.solid(((xa + xb) / 2, TOP + 0.54, (za + zb) / 2), (max(0.06, abs(xb - xa)), 1.08, max(0.06, abs(zb - za))))
+    s.solid(((xa + xb) / 2, TOP + 0.54, (za + zb) / 2), (max(0.06, abs(xb - xa)), 1.08, max(0.06, abs(zb - za))), open=True)
 for (xa, za), (xb, zb) in (((VX0, VZ0), (VX1, VZ0)), ((VX1, VZ0), (VX1, VZ1)), ((VX0 + 0.3, VZ1), (VX1, VZ1))):
     for h in (1.0, 0.52):
         s.tube((xa, TOP + h, za), (xb, TOP + h, zb), 0.02 if h == 1.0 else 0.013, sides=5, mat=RUST, tint=(0.82, 0.74, 0.66), caps=False, lods=NEAR)
     for q in (0.0, 1.0):
         s.tube((xa + (xb - xa) * q, TOP, za + (zb - za) * q), (xa + (xb - xa) * q, TOP + 1.0, za + (zb - za) * q), 0.018, sides=4, mat=RUST, caps=False, lods=NEAR)
-    s.solid(((xa + xb) / 2, TOP + 0.5, (za + zb) / 2), (max(0.05, abs(xb - xa)), 1.0, max(0.05, abs(zb - za))))
+    s.solid(((xa + xb) / 2, TOP + 0.5, (za + zb) / 2), (max(0.05, abs(xb - xa)), 1.0, max(0.05, abs(zb - za))), open=True)
 s.spot((2.35, TOP, -1.95), 0.0, grade=2)
 # El último operador durmió acá: lona contra el viento, colchón, prismáticos.
 fly = lambda u, v: (-1.95 + 1.15 * u, TOP + 1.62 - 0.72 * v - 0.10 * math.sin(math.pi * v) * (1 - u * u), -2.42 + 1.75 * v)
@@ -210,7 +213,7 @@ for i in range(bays):
         s.beam((sx * h0, y0, LZ + sz * h0), (sx * h1, y1, LZ + sz * h1), 0.07, 0.07, ENAMEL, c, BOTH)
         s.beam((sx * h1, y1, LZ + sz * h1), (nx * h1, y1, LZ + nz * h1), 0.04, 0.04, ENAMEL, c, NEAR)
         s.beam((sx * h0, y0, LZ + sz * h0), (nx * h1, y1, LZ + nz * h1), 0.035, 0.035, ENAMEL, c, BOTH)
-s.solid((0, TOP + 2.0, LZ), (0.92, 4.0, 0.92))
+s.solid((0, TOP + 2.0, LZ), (0.92, 4.0, 0.92), open=True)
 for k in range(4):
     a = k * math.pi / 2 + 0.6
     d = Vector((math.cos(a), 0, math.sin(a)))
@@ -325,7 +328,10 @@ for i in range(4):
     if i != 2:
         s.sheet((-1.75 + 0.88 * i, 2.74, -1.35), (0.92, 0, 0), (0, -0.48, 2.7), s.pick_sheet(0.6), wavy=i == 0)
 s.sheet((0.05, 1.95, -1.25), (0.88, 0.1, 0), (0.1, -1.9, 0.15), "corrugated_rust", wavy=False)
-s.solid((0, 2.50, 0), (3.6, 0.40, 2.7))
+# Techo en 2 tramos respetando el hueco de la chapa faltante i == 2 (x in [0.01, 0.91]) + chapa caída.
+s.solid((-0.87, 2.50, 0), (1.76, 0.40, 2.7))
+s.solid((1.36, 2.50, 0), (0.90, 0.40, 2.7))
+s.solid((0.54, 1.05, -1.18), (0.96, 1.95, 0.14))
 generator(s, 0, 0.02, 0.1, 0.0)
 s.pop()
 s.drum(6.9, 1.7, mat=PAINT, tint=(0.75, 0.72, 0.6))
@@ -345,7 +351,11 @@ for i, broken in enumerate((False, True, False)):
     s.pop()
     s.box((x, 0.42, 0.35), (0.07, 1.1, 0.07), RUST, lods=NEAR)
     s.box((x, 0.2, -0.45), (0.07, 0.6, 0.07), RUST, lods=NEAR)
-s.solid((-0.02, 0.62, 0), (3.7, 1.24, 1.0))
+# Paneles inclinados: i=0,1 (pitch=0.62, y=0.46..1.38) e i=2 (pitch=0.95, y=0.30..1.54).
+s.solid((-0.64, 0.70, -0.31), (2.36, 0.44, 0.62))
+s.solid((-0.64, 1.14, 0.31), (2.36, 0.44, 0.62))
+s.solid((1.19, 0.62, -0.22), (1.14, 0.62, 0.44))
+s.solid((1.19, 1.22, 0.22), (1.14, 0.62, 0.44))
 s.pop()
 
 # El plato grande que se vino abajo, clavado de canto.
@@ -354,7 +364,8 @@ s.push(-3.6, 0.72, -5.4, 2.3, -0.75, 0.2)
 dish(1.45, 0.40, sides=26)
 s.pop()
 s.push(-3.6, 0, -5.4, 2.3)
-s.solid((0, 0.55, 0.0), (2.4, 1.1, 1.0))
+s.solid((0, 0.45, -0.12), (2.84, 0.90, 1.05))
+s.solid((0, 1.21, -0.80), (2.40, 0.62, 0.90))
 s.pop()
 s.beam((-2.6, 0.08, -4.6), (-1.1, 0.10, -3.3), 0.09, 0.09, PAINT, RED, BOTH)
 pallet(s, 2.3, 5.2, 2, 0.3)
