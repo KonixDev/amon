@@ -85,63 +85,144 @@ def rock_tool():
 
 def bow():
     b = Builder()
-    half = 0.72
+    half = 0.69
 
     def limb(s):
         t = abs(s)
-        # Se curva hacia el arquero (-Y) y recurva en la punta.
-        y = -0.20 * t ** 2.1 + 0.055 * max(0, t - 0.78) / 0.22
-        return Vector((0.004 * math.sin(s * 9), y, s * half))
-    n = 44
+        # Curva suave hacia el arquero y recurva en la punta, con un lomo de madera trabajada.
+        y = -0.165 * t ** 2.05 + 0.078 * max(0, t - 0.73) / 0.27 + 0.012 * math.sin(t * 7.3) * t
+        return Vector((0.0, y, s * half))
+
+    # Brida (riser) y palas en una sola pieza de madera, más gruesa en el centro.
+    n = 76
     path = [limb(i / n * 2 - 1) for i in range(n + 1)]
     radii = []
     for i in range(n + 1):
-        t = abs(i / n * 2 - 1)
-        w, d = 0.0165 * (1 - 0.62 * t ** 1.6), 0.0145 * (1 - 0.55 * t)
-        if t < 0.12:
-            w, d = 0.0145, 0.018
-        knot = 1 + 0.05 * math.sin(i * 2.3)
+        s = i / n * 2 - 1
+        t = abs(s)
+        if t < 0.115:
+            k = math.exp(-(t / 0.075) ** 2)
+            w, d = 0.0205 + 0.0085 * k, 0.0175 + 0.0095 * k
+            # La brida se angosta donde apoya la mano y se ensancha en las repisas.
+            shelf = 1 + 0.32 * math.exp(-((t - 0.14) / 0.05) ** 2)
+            w *= shelf
+        else:
+            q = (t - 0.115) / 0.885
+            w, d = 0.0205 * (1 - 0.66 * q ** 1.45), 0.0175 * (1 - 0.58 * q ** 1.2)
+        knot = 1 + 0.045 * math.sin(i * 2.1) + 0.02 * math.sin(i * 0.7)
         radii.append(lambda a, w=w * knot, d=d * knot: 1 / math.sqrt((math.cos(a) / w) ** 2 + (math.sin(a) / d) ** 2))
-    b.tube(path, radii, 12, 0, v_scale=2, u_repeat=0.25)
-    wrap(b, Vector((0, 0, 0)), Vector((0, 0, 1)), 0.0195, 0.0175, 15, 0.0098, 0.0052, 1, 5)
+    b.tube(path, radii, 14, 0, v_scale=2, u_repeat=0.35)
+
+    # Lomo de tendón atado en la mitad exterior de cada pala.
     for s in (-1, 1):
-        wrap(b, limb(s * 0.955), limb(s) - limb(s * 0.9), 0.0085, 0.0085, 6, 0.004, 0.0022, 1, 6)
-    a, z = limb(-0.955), limb(0.955)
-    b.tube([a, a.lerp(z, 0.5), z], [0.0016] * 3, 6, 2, v_scale=4)
+        pts = [limb(s * (0.52 + 0.47 * k / 8)) + Vector((0, -0.003, 0)) for k in range(9)]
+        b.tube(pts, [0.0046 * (0.7 + 0.3 * k / 8) for k in range(9)], 6, 1, v_scale=4)
+
+    # Refuerzos de cuero cosido y punta: refuerzo, atadura y muesca.
+    for s in (-1, 1):
+        tip = limb(s)
+        prev = limb(s * 0.90)
+        wrap(b, tip.lerp(prev, 0.18), (prev - tip), 0.0115, 0.0105, 4, 0.0052, 0.0032, 1, 6 + (s > 0))
+        wrap(b, tip.lerp(prev, 0.42), (prev - tip), 0.0092, 0.0085, 3, 0.0048, 0.0028, 1, 8 + (s > 0))
+        # Refuerzo córneo (cuero oscuro) en la punta y la muesca de la cuerda.
+        cap = [tip.lerp(prev, 0.44), tip.lerp(prev, 0.26), tip.lerp(prev, 0.08), tip]
+        b.tube(cap, [0.0072, 0.0086, 0.0078, 0.004], 8, 1, v_scale=3)
+        notch = tip + Vector((0, 0.012, s * 0.006))
+        b.tube([tip.lerp(prev, 0.12), notch], [0.0042, 0.0036], 6, 1, v_scale=3)
+
+    # Agarre de cuero cosido, con refuerzos en los bordes y la costura al frente.
+    wrap(b, Vector((0, 0, 0)), Vector((0, 0, 1)), 0.0258, 0.0228, 8, 0.0115, 0.0042, 1, 5)
+    for z in (-0.098, -0.086, 0.086, 0.098):
+        wrap(b, Vector((0, 0, z)), Vector((0, 0, 1)), 0.0215, 0.0195, 2, 0.006, 0.0026, 1, 10 + int(z * 100))
+    for k in range(8):
+        z = -0.078 + k * 0.022
+        x = 0.0185 if k % 2 == 0 else -0.0185
+        a = Vector((x, 0.0205, z - 0.004))
+        c = Vector((x, 0.0205, z + 0.004))
+        b.tube([a, c], [0.0016, 0.0016], 4, 2, v_scale=6)
+        b.tube([Vector((x * 0.4, 0.0215, z)), Vector((x, 0.0205, z + 0.004))], [0.0013, 0.0013], 4, 2, v_scale=6)
+
+    # Cuerda de fibra: va de punta a punta con la vuelta central reforzada.
+    a, z = limb(-0.975), limb(0.975)
+    m = a.lerp(z, 0.5)
+    b.tube([a, a.lerp(z, 0.22), a.lerp(z, 0.42), m, a.lerp(z, 0.58), a.lerp(z, 0.78), z], [0.0024] * 7, 8, 2, v_scale=4)
+    wrap(b, m, z - a, 0.0032, 0.0032, 9, 0.0017, 0.0011, 1, 14)
     b.build("LOD0", ["wood", "hide", "string"])
     return join_all()
 
 
 def arrow():
     b = Builder()
-    ln = 0.74
-    b.tube([Vector((0, ln * i / 6, 0)) for i in range(7)], [0.0042] * 7, 8, 0, v_scale=2, u_repeat=0.1)
-    # Punta de piedra tallada, con facetas.
-    tip = Vector((0, ln + 0.062, 0))
-    ring = [Vector((x, ln + y, z)) for x, y, z in ((0.0145, 0.004, 0), (0.004, 0.012, 0.0055), (-0.0145, 0.004, 0), (-0.004, 0.012, -0.0055))]
-    back = Vector((0, ln - 0.014, 0))
-    for i in range(4):
-        p, q = ring[i], ring[(i + 1) % 4]
-        for tri in ((p, q, tip), (q, p, back)):
-            nrm = (tri[1] - tri[0]).cross(tri[2] - tri[0])
-            if nrm.dot(sum(tri, Vector()) / 3 - Vector((0, ln + 0.015, 0))) < 0:
-                tri, nrm = (tri[1], tri[0], tri[2]), -nrm
-            b.face([b.vert(v, (0.5 + v.x * 8, 0.5 + v.y * 8), nrm) for v in tri], 2)
-    wrap(b, Vector((0, ln - 0.012, 0)), Vector((0, 1, 0)), 0.0056, 0.0056, 5, 0.004, 0.0016, 1, 7)
-    wrap(b, Vector((0, 0.135, 0)), Vector((0, 1, 0)), 0.005, 0.005, 3, 0.003, 0.0011, 1, 8)
-    wrap(b, Vector((0, 0.022, 0)), Vector((0, 1, 0)), 0.005, 0.005, 3, 0.003, 0.0011, 1, 9)
+    ln = 0.755
+    # Asta de madera lijada, levemente más fina hacia la punta.
+    shaft = [Vector((0.0015 * math.sin(i * 0.7), ln * i / 9, 0)) for i in range(10)]
+    b.tube(shaft, [0.0046 - 0.0008 * i / 9 for i in range(10)], 8, 0, v_scale=2, u_repeat=0.2)
+
+    # Punta de piedra tallada con barbas, doble filo y nervadura central.
+    tip = Vector((0, ln + 0.095, 0))
+    neck = Vector((0, ln - 0.012, 0))
+    ring = [
+        Vector((0.0175, ln + 0.006, 0)), Vector((0.006, ln + 0.034, 0.0085)),
+        Vector((0.0, ln + 0.028, 0.003)), Vector((-0.006, ln + 0.034, 0.0085)),
+        Vector((-0.0175, ln + 0.006, 0)), Vector((-0.006, ln + 0.034, -0.0085)),
+        Vector((0.0, ln + 0.028, -0.003)), Vector((0.006, ln + 0.034, -0.0085)),
+    ]
+    def tri(p, q, r, mat):
+        nrm = (q - p).cross(r - p)
+        if nrm.length < 1e-8:
+            return
+        cen = (p + q + r) / 3
+        if nrm.dot(cen - Vector((0, ln + 0.03, 0))) < 0:
+            p, q, r, nrm = q, p, r, -nrm
+        b.face([b.vert(v, (0.5 + v.x * 9, 0.5 + v.y * 5), nrm) for v in (p, q, r)], mat)
+    for i in range(8):
+        p, q = ring[i], ring[(i + 1) % 8]
+        tri(p, q, tip, 2)
+        tri(q, p, neck, 2)
+        # Cara plana de la punta hasta la barba.
+        tri(neck, tip, q, 2)
+    # Atadura cruzada de la punta: dos vueltas y el amarre al asta.
+    for y in (ln - 0.020, ln - 0.004, ln + 0.006):
+        wrap(b, Vector((0, y, 0)), Vector((0, 1, 0)), 0.0066, 0.0066, 3, 0.0036, 0.0018, 1, 7 + int(y * 100))
+    for s in (-1, 1):
+        b.tube([Vector((s * 0.004, ln - 0.026, 0.004 * s)), Vector((-s * 0.004, ln + 0.004, -0.004 * s))], [0.0013, 0.0013], 5, 1, v_scale=6)
+
+    # Culote con muesca y atadura de hilo.
+    for y in (0.012, 0.022):
+        wrap(b, Vector((0, y, 0)), Vector((0, 1, 0)), 0.0053, 0.0053, 2, 0.0038, 0.0013, 1, 11 + int(y * 100))
+    b.tube([Vector((0, 0.001, 0.0026)), Vector((0, 0.018, 0.0026))], [0.0012, 0.0011], 4, 1, v_scale=6)
+    b.tube([Vector((0, 0.001, -0.0026)), Vector((0, 0.018, -0.0026))], [0.0012, 0.0011], 4, 1, v_scale=6)
+
+    # Tres plumas curvas, con su atadura delantera y trasera.
+    prof = [(0.022, 0.0038), (0.030, 0.016), (0.052, 0.025), (0.078, 0.027), (0.112, 0.022), (0.148, 0.012), (0.174, 0.0032)]
     for k in range(3):
-        d = Matrix.Rotation(k * 2 * math.pi / 3 + math.pi / 2, 3, "Y") @ Vector((1, 0, 0))
-        side = d.cross(Vector((0, 1, 0)))
-        prof = [(0.026, 0.004), (0.034, 0.018), (0.06, 0.0195), (0.095, 0.014), (0.13, 0.0045)]
+        base_a = k * 2 * math.pi / 3 + math.pi / 2
         for sgn in (1, -1):
-            for (y0, h0), (y1, h1) in zip(prof, prof[1:]):
-                pts = [(0.003, y0), (h0, y0), (h1, y1), (0.003, y1)]
-                ids = [b.vert(d * h + Vector((0, y, 0)) + side * 0.0003 * sgn, (y * 4, h * 6), side * sgn) for h, y in pts]
-                quad = [Vector(b.verts[i]) for i in ids]
-                if (quad[1] - quad[0]).cross(quad[2] - quad[0]).dot(side * sgn) < 0:
-                    ids.reverse()
-                b.face(ids, 3)
+            prev = None
+            for idx, (y0, h0) in enumerate(prof):
+                a = base_a + 0.15 * idx
+                d = Matrix.Rotation(a, 3, "Y") @ Vector((1, 0, 0))
+                side = d.cross(Vector((0, 1, 0)))
+                x = d.x * h0 + 0.003 * sgn
+                z = d.z * h0
+                p0 = Vector((0.0032 * d.x * sgn + d.x * 0.0, y0, 0.0032 * d.z * sgn))
+                p1 = Vector((x, y0, z))
+                uv0 = (y0 * 4, 0.05 * (idx / 6))
+                uv1 = (y0 * 4, 0.05 + h0 * 5)
+                nrm = side * sgn
+                v0 = b.vert(p0, uv0, nrm)
+                v1 = b.vert(p1, uv1, nrm)
+                if prev is not None:
+                    a0, a1 = prev
+                    quad = [a0, a1, v1, v0]
+                    n = nrm
+                    if (Vector(b.verts[a1]) - Vector(b.verts[a0])).cross(Vector(b.verts[v1]) - Vector(b.verts[a0])).dot(n) < 0:
+                        quad.reverse()
+                    b.face(quad, 3)
+                prev = (v0, v1)
+    for y in (0.020, 0.170):
+        wrap(b, Vector((0, y, 0)), Vector((0, 1, 0)), 0.0052, 0.0052, 2, 0.0038, 0.0013, 1, 13 + int(y * 100))
+
     b.build("LOD0", ["wood", "hide", "flint", "feather"])
     return join_all()
 

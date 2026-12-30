@@ -5,7 +5,11 @@ namespace amon.client
 /// De uno al otro, lo que solo existe grabado: sin el archivo suena `stand_in_of`. Antes y después, lo que se arma por código.
 pub const RECORDED_FROM: u8 = 78
 pub const RECORDED_END: u8 = 142
-pub fn is_recorded(sound: u8) -> bool { (sound >= RECORDED_FROM && sound < RECORDED_END) || is_step(sound) || is_beast(sound) || is_scenery(sound) }
+pub fn is_recorded(sound: u8) -> bool { (sound >= RECORDED_FROM && sound < RECORDED_END) || is_bow_sound(sound) || is_step(sound) || is_beast(sound) || is_scenery(sound) }
+/// Los números del arco grabado: crujido, nock, suelta, silbido e impactos.
+pub fn is_bow_sound(sound: u8) -> bool { sound >= Sound.BOW_DRAW && sound <= Sound.BOW_FLESH }
+/// Dónde se oye el crujido de la cuerda mientras se tensa, por parte del tensado.
+pub const BOW_CREAK_AT: [f64; 4] = [0.15, 0.40, 0.65, 0.90]
 /// Cinco por arma (`SHOT_*`), en el orden de `gun_row`.
 pub const Sound.SHOT: u8 = 78
 const SHOT_NEAR: u8 = 0
@@ -78,6 +82,7 @@ pub fn cue_sound(item: u8, cue: u8) -> u8 {
         amon.protocol.ItemId.SHOTGUN => return if is_opening(cue) { Sound.SHOTGUN_OPEN } else if is_closing(cue) { Sound.SHOTGUN_CLOSE } else { Sound.SHOTGUN_SHELLS }
         amon.protocol.ItemId.PIPE_PISTOL => return if is_opening(cue) { Sound.PIPE_OPEN } else if is_closing(cue) { Sound.PIPE_CLOSE } else { Sound.PIPE_SHELL }
         amon.protocol.ItemId.CROSSBOW => return if cue == amon.entities.Cue.STRING { Sound.CROSSBOW_STRING } else { Sound.CROSSBOW_BOLT }
+        amon.protocol.ItemId.BOW => return Sound.BOW_NOCK
         _ => Sound.ASSAULT_MAG_OUT
     }
     if mag { first + cue - amon.entities.Cue.MAG_OUT } else if is_opening(cue) { first + 2 } else if is_closing(cue) { first + 3 } else { first + 1 }
@@ -96,6 +101,17 @@ pub fn bullet_sound(kind: u8) -> u8 {
     }
 }
 
+/// Una flecha contra eso: sus cuatro impactos grabados.
+pub fn bow_sound(kind: u8) -> u8 {
+    match kind {
+        amon.protocol.ImpactKind.DIRT => Sound.BOW_DIRT
+        amon.protocol.ImpactKind.WOOD => Sound.BOW_WOOD
+        amon.protocol.ImpactKind.STONE => Sound.BOW_STONE
+        amon.protocol.ImpactKind.METAL => Sound.BOW_STONE
+        _ => Sound.BOW_FLESH
+    }
+}
+
 /// El sonido hecho por código que hace de cada uno mientras no llegan las tomas; `None` = se calla.
 pub fn stand_in_of(sound: u8) -> Option<u8> {
     if !is_recorded(sound) { return .Some(sound) }
@@ -107,6 +123,14 @@ pub fn stand_in_of(sound: u8) -> Option<u8> {
         return .Some([Sound.PISTOL, Sound.SHOTGUN, Sound.PISTOL, Sound.RIFLE, Sound.SHOTGUN, Sound.RIFLE][k / SHOT_LAYERS])
     }
     match sound {
+        Sound.BOW_DRAW => .Some(Sound.CREAK)
+        Sound.BOW_NOCK => .Some(Sound.ROUND_IN)
+        Sound.BOW_RELEASE => .Some(Sound.BOW)
+        Sound.BOW_WHOOSH => .Some(Sound.SWING)
+        Sound.BOW_DIRT => .Some(Sound.DIRT)
+        Sound.BOW_WOOD => .Some(Sound.WOOD)
+        Sound.BOW_STONE => .Some(Sound.STONE)
+        Sound.BOW_FLESH => .Some(Sound.FLESH)
         Sound.PISTOL_MAG_OUT | Sound.ASSAULT_MAG_OUT | Sound.SMG_MAG_OUT | Sound.BOLT_GUN_MAG_OUT => .Some(Sound.MAG_OUT)
         Sound.PISTOL_MAG_IN | Sound.ASSAULT_MAG_IN | Sound.SMG_MAG_IN | Sound.BOLT_GUN_MAG_IN => .Some(Sound.MAG_IN)
         Sound.PISTOL_BACK | Sound.ASSAULT_BACK | Sound.SMG_BACK | Sound.BOLT_GUN_BACK | Sound.SHOTGUN_OPEN | Sound.PIPE_OPEN => .Some(Sound.BOLT_BACK)
@@ -126,6 +150,15 @@ pub fn stand_in_of(sound: u8) -> Option<u8> {
 
 /// Volumen, desde dónde baja y hasta dónde llega lo grabado. Las tomas ya vienen niveladas entre ellas (`disparos.ts --medir`).
 priv fn recorded_recipe(sound: u8) -> SoundRecipe {
+    if is_bow_sound(sound) {
+        match sound {
+            Sound.BOW_DRAW => return SoundRecipe { gain: 0.55, near: 2.6, reach: 20.0 }
+            Sound.BOW_NOCK => return SoundRecipe { gain: 0.68, near: 2.4, reach: 24.0 }
+            Sound.BOW_RELEASE => return SoundRecipe { gain: 0.95, near: 5.0, reach: 115.0 }
+            Sound.BOW_WHOOSH => return SoundRecipe { gain: 0.45, near: 2.0, reach: 26.0 }
+            _ => return SoundRecipe { gain: 0.78, near: 4.0, reach: 130.0 }
+        }
+    }
     if is_step(sound) { return step_recipe(sound) }
     if is_beast(sound) { return beast_recipe(sound) }
     if is_scenery(sound) { return scenery_recipe(sound) }
@@ -195,7 +228,7 @@ priv fn shot_weight(item: u8) -> f64 {
 /// Un tiro de `who` (0 = propio) con `item`, desde `at` (`None` = en las manos).
 pub fn Sounds.shot(mut s: Sounds, item: u8, who: u32, at: Option<amon.protocol.Vec3>, cover: Cover, now: f64) {
     let .Some(row) = gun_row(item) else {
-        s.play(Sound.BOW, at, 1.0)
+        s.play(if item == amon.protocol.ItemId.BOW { Sound.BOW_RELEASE } else { Sound.BOW }, at, 1.0)
         return
     }
     let first = Sound.SHOT + row * SHOT_LAYERS
@@ -260,7 +293,9 @@ priv fn Game.hits_wall(mut g: Game, at: amon.protocol.Vec3, x: f64, y: f64, z: f
 /// El ruido de un tiro de `who` desde `at`; 0 = propio.
 pub fn Game.hear_shot(mut g: Game, item: u8, who: u32, at: amon.protocol.Vec3, now: f64) {
     if !amon.game.is_firearm(item) {
-        g.sounds.play(Sound.BOW, if who == 0 { .None } else { .Some(at) }, 1.0)
+        if item == amon.protocol.ItemId.BOW { g.hear_bow_shot(who, at, if who == 0 { 1.0 } else { g.remote_bow_draw(who) }) } else {
+            g.sounds.play(Sound.BOW, if who == 0 { .None } else { .Some(at) }, 1.0)
+        }
         return
     }
     let s = g.predictor.state
@@ -294,8 +329,10 @@ pub fn Game.hear_casing(mut g: Game, at: amon.protocol.Vec3) {
     g.sounds.play(if !hard { Sound.CASING_SOFT } else if hull { Sound.HULL_HARD } else { Sound.CASING_HARD }, .Some(at), 1.0)
 }
 
-/// Suelta del arco con volumen y tono escalados por la tensión (`draw` 0..1).
+/// Suelta del arco con volumen y tono escalados por la tensión (`draw` 0..1), más el silbido de la flecha en vuelo.
 pub fn Game.hear_bow_shot(mut g: Game, who: u32, at: amon.protocol.Vec3, draw: f64) {
     let d = std.f64.max(0.0, std.f64.min(1.0, draw))
-    g.sounds.play_at(Sound.BOW, if who == 0 { .None } else { .Some(at) }, 0.55 + 0.45 * d, 0.88 + 0.24 * d)
+    let where: Option<amon.protocol.Vec3> = if who == 0 { .None } else { .Some(at) }
+    g.sounds.play_at(Sound.BOW_RELEASE, where, 0.55 + 0.45 * d, 0.88 + 0.24 * d)
+    g.sounds.play_later(Sound.BOW_WHOOSH, where, 0.32 + 0.28 * d, 0.92 + 0.16 * d, 0.10)
 }

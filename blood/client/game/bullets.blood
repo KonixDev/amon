@@ -36,6 +36,10 @@ pub fn heartbeat_interval_ms(hp: u32) -> f64 {
 /// Más que esto no vuela ninguna bala; se recuerda lo que tiran cuatro automáticas en ese rato.
 const SHOT_MS: f64 = 1800.0
 const SHOTS: u64 = 64
+/// Lo que dura el recuerdo de una flecha: su vuelo puede llegar a los 8 s del arco.
+const BOW_SHOT_MS: f64 = 9000.0
+/// Cada cuánto se muestrea la trayectoria de una flecha al buscar su impacto.
+const BOW_STEP_MS: f64 = 40.0
 /// Cuánto antes y cuánto después de lo que tarda la bala puede llegar el aviso, por la red: más tarde es el hacha de alguien.
 const EARLY_MS: f64 = 200.0
 const LATE_MS: f64 = 700.0
@@ -75,16 +79,64 @@ pub struct Bullets {
 pub fn Bullets.remember(mut b: Bullets, item: u8, from: amon.protocol.Vec3, dir: amon.protocol.Vec3, own: bool, now: f64) {
     let .Some(w) = amon.game.ranged_of(item) else { return }
     let long = length3(dir)
-    if !amon.game.is_firearm(item) || !is_near_world(from) || !(long > 0.001 && long < 1000.0) { return }
+    if (!amon.game.is_firearm(item) && item != amon.protocol.ItemId.BOW) || !is_near_world(from) || !(long > 0.001 && long < 1000.0) { return }
     b.shots[b.next] = SeenShot { item, from, dir: amon.protocol.Vec3 { x: dir.x / long, y: dir.y / long, z: dir.z / long }, speed: w.speed, at: now, cone: SHOT_CONE + w.spread_hip.max(w.spread_aim), own }
     b.next = (b.next + 1) % SHOTS
 }
+/// Distancia de `p` al segmento `a`–`b` y por qué parte del segmento cae (0..1).
+priv fn seg_off(a: amon.gfx.Vec3, b: amon.gfx.Vec3, p: amon.gfx.Vec3) -> (f64, f64) {
+    let v = b.sub(a)
+    let w = p.sub(a)
+    let len2 = v.dot(v)
+    let k = if len2 > 1e-12 { (w.dot(v) / len2).max(0.0).min(1.0) } else { 0.0 }
+    (p.distance(a.add_scaled(v, k)), k)
+}
+/// Qué tan cerca pasa una flecha de `at`, probando las velocidades posibles del arco y la gravedad real.
+priv fn bow_trail(s: SeenShot, at: amon.protocol.Vec3, now: f64) -> f64 {
+    let .Some(def) = amon.game.ranged_of(s.item) else { return 2.0 }
+    let proj = def.projectile
+    let dt = BOW_STEP_MS / 1000.0
+    let target = amon.gfx.vec3(at.x, at.y, at.z)
+    let best: f64 = 2.0
+    for k in 0u64..=16 {
+        let speed = amon.game.BOW_SPEED_MIN + (amon.game.BOW_SPEED_MAX - amon.game.BOW_SPEED_MIN) * k.to_f64() / 16.0
+        let p = amon.sim.create_projectile(s.from.x, s.from.y, s.from.z, s.dir.x * speed, s.dir.y * speed, s.dir.z * speed)
+        let a = amon.gfx.vec3(p.x, p.y, p.z)
+        let age: f64 = 0.0
+        let travelled: f64 = 0.0
+        while age < proj.life {
+            amon.sim.step_projectile(mut p, proj, dt)
+            let b = amon.gfx.vec3(p.x, p.y, p.z)
+            let step = b.distance(a)
+            let (dist, part) = seg_off(a, b, target)
+            let late = now - s.at - (age + dt * part) * 1000.0
+            if late >= -EARLY_MS && late <= LATE_MS {
+                let off = dist / (SHOT_WIDE + (travelled + step * part) * s.cone)
+                if off < best { best = off }
+            }
+            travelled += step
+            a = b
+            age += dt
+        }
+    }
+    best
+}
+
 /// El tiro que pudo haber caído en `at` a esta hora: el que pasa más cerca.
 pub fn Bullets.shot_to(b: Bullets, at: amon.protocol.Vec3, now: f64) -> Option<SeenShot> {
     let best: Option<SeenShot> = .None
     let nearest: f64 = 1.0
     for s in b.shots {
-        if now - s.at > SHOT_MS { continue }
+        let live = if s.item == amon.protocol.ItemId.BOW { BOW_SHOT_MS } else { SHOT_MS }
+        if now - s.at > live { continue }
+        if s.item == amon.protocol.ItemId.BOW {
+            let off = bow_trail(s, at, now)
+            if off < nearest {
+                nearest = off
+                best = .Some(s)
+            }
+            continue
+        }
         let (x, y, z) = (at.x - s.from.x, at.y - s.from.y, at.z - s.from.z)
         let along = x * s.dir.x + y * s.dir.y + z * s.dir.z
         let late = now - s.at - along / s.speed * 1000.0
@@ -314,7 +366,7 @@ priv fn Game.bullet_on(mut g: Game, s: Struck, normal: amon.gfx.Vec3, grain: amo
         e.set_ore(s.prop)
         e.bullet(hit)
     }
-    g.play_hit(bullet_sound(s.kind), now, .Some(s.at))
+    g.play_hit(if item == amon.protocol.ItemId.BOW { bow_sound(s.kind) } else { bullet_sound(s.kind) }, now, .Some(s.at))
 }
 
 /// Para las pruebas de navegador: `{ roll, pitch, yaw, back, wide, bullets, splashes, holes }`.

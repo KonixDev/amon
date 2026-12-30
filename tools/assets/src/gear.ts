@@ -17,7 +17,7 @@ export interface Look {
 }
 
 /** Materiales propios de las piezas armadas por código, desde texturas CC0. */
-const MATERIALS: Readonly<Record<string, Look>> = {
+export const MATERIALS: Readonly<Record<string, Look>> = {
   wood: { source: 'rough_wood', saturation: 1.5, brightness: 0.95 },
   hide: { source: 'fabric_leather_02', saturation: 0.45, brightness: 0.6 },
   sack: { source: 'hessian_230', saturation: 0.7, brightness: 0.85 },
@@ -56,6 +56,10 @@ async function buildGear(group: string, names: readonly string[]): Promise<void>
   }))
 }
 
+export async function buildArchery(): Promise<void> {
+  await buildGear('weapons', ['bow', 'arrow'])
+}
+
 export async function buildWeapons(): Promise<void> {
   await Promise.all(['service_pistol', 'rock_07', 'rock_09'].map((id) => modelGltf(id)))
   const raw = ensureDir(rawDir('gear'))
@@ -63,7 +67,7 @@ export async function buildWeapons(): Promise<void> {
   for (const id of ['rock_07', 'rock_09']) {
     await sharp(await scanColor(id)).modulate({ saturation: 0.3, brightness: 0.85 }).png().toFile(join(raw, `${id}.color.png`))
   }
-  await buildGear('weapons', ['pistol', 'hatchet', 'rock_tool', 'bow', 'arrow'])
+  await buildGear('weapons', ['pistol', 'hatchet', 'rock_tool'])
 }
 
 export const buildProps = (): Promise<void> => buildGear('props', ['loot_bag'])

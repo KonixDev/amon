@@ -13,4 +13,5 @@ export const WORLD_ARMS: Readonly<Record<string, readonly string[]>> = {
   bolt_rifle: ['mag', 'bolt'],
   assault_rifle: ['mag', 'bolt'],
   crossbow: ['bolt', 'puller', 'L_wire', 'R_wire', 'L_wiretip', 'R_wiretip'],
+  bow: ['limb_up', 'limb_down', 'string_up', 'string_down', 'arrow'],
 }

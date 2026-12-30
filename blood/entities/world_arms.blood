@@ -11,9 +11,18 @@ const SHOULDERED: f64 = -0.15
 /// árbol. Cuánto metal se les deja y cuánto se aclaran.
 const SHADED_METAL: f64 = 0.30
 const SHADED_COLOR: f64 = 1.20
+/// Dónde apoya la flecha en la cuerda y cuánto retrocede al tensar, en los ejes del arco (origen en la mano izquierda).
+/// Sale de `models/weapons/world/bow.glb`: cola de `part_arrow` y centro de la cuerda al restar la traslación de sus piezas.
+pub const BOW_NOCK: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.1084, y: 0.0487, z: 0.0820 }
+pub const BOW_PULL: f64 = 0.30
+/// Puntos de la cuerda en sus propios ejes (sin la traslación de la pieza), como los usa `fp_bow`/`bow.ts`.
+const BOW_TOP: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.00171, y: 0.67273, z: 0.07898 }
+const BOW_BOTTOM: amon.gfx.Vec3 = amon.gfx.Vec3 { x: -0.00171, y: -0.67273, z: 0.07556 }
+const BOW_CENTER: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.11996, y: 0.0, z: 0.07727 }
+const BOW_FLEX: f64 = 0.30
 
-/// ¿Se la ve igual de adentro que de afuera? Las de fuego y la ballesta.
-pub fn is_world_arm(item: u8) -> bool { is_jointed(item) }
+/// ¿Se la ve igual de adentro que de afuera? Las de fuego, la ballesta y el arco.
+pub fn is_world_arm(item: u8) -> bool { is_jointed(item) || item == amon.protocol.ItemId.BOW }
 /// El archivo de un arma; `None` = no es de éstas.
 pub fn world_path(item: u8) -> Option<str> {
     let name: str = match item {
@@ -24,6 +33,7 @@ pub fn world_path(item: u8) -> Option<str> {
         amon.protocol.ItemId.BOLT_RIFLE => "bolt_rifle"
         amon.protocol.ItemId.ASSAULT_RIFLE => "assault_rifle"
         amon.protocol.ItemId.CROSSBOW => "crossbow"
+        amon.protocol.ItemId.BOW => "bow"
         _ => return .None
     }
     .Some("models/weapons/world/$name.glb")
@@ -45,8 +55,9 @@ pub struct WorldArm {
     pub hands: [u64; 2] = [0; 2]
     /// Recargar con una bala adentro y vacía.
     pub clips: [u64; 2] = [0; 2]
-    /// Dónde va la izquierda.
+    /// Dónde va la izquierda, y la derecha.
     pub left: amon.gfx.Vec3 = amon.gfx.Vec3 {}
+    pub right: amon.gfx.Vec3 = amon.gfx.Vec3 {}
     /// Cómo está girada la palma izquierda, y hacia dónde va cada falange (índice, medio, anular, meñique y pulgar) en sus ejes.
     pub turn: amon.gfx.Quat = amon.gfx.Quat {}
     pub ways: [amon.gfx.Vec3; 15] = [amon.gfx.Vec3 { x: 0.0, y: 0.0, z: 1.0 }; 15]
@@ -59,6 +70,8 @@ pub struct WorldArm {
     /// Lo que se dibuja: los tres niveles, y las piezas con su número en `moves`.
     levels: [Vec<ModelPart>; 3] = [[], [], []]
     loose: Vec<ModelPart> = []
+    /// Índices en `pieces` del arco: gun, limb_up, limb_down, string_up, string_down y arrow; 255 = no es arco.
+    pub bow: [u64; 6] = [255; 6]
 }
 
 /// `None` si al archivo le falta algo.
@@ -78,12 +91,22 @@ pub fn WorldArm.make(item: u8, move model: amon.gfx.Model) -> Option<WorldArm> {
     let middle: Vec<amon.gfx.Vec3> = []
     let boxes: Vec<amon.gfx.Box3> = []
     let loads: Vec<bool> = []
+    let bow: [u64; 6] = [255; 6]
     for i in 0..model.nodes.len() {
         if !model.nodes[i].name.starts_with("part_") { continue }
         let .Some(mesh) = model.nodes[i].mesh else { continue }
         pieces.push(i)
         let name = model.nodes[i].name.clone()
-        loads.push(name == "part_mag" || name == "part_round" || name.starts_with("part_shell") || (name == "part_bolt" && item == amon.protocol.ItemId.CROSSBOW))
+        let at = pieces.len() - 1
+        if item == amon.protocol.ItemId.BOW {
+            if name == "part_gun" { bow[0] = at }
+            else if name == "part_limb_up" { bow[1] = at }
+            else if name == "part_limb_down" { bow[2] = at }
+            else if name == "part_string_up" { bow[3] = at }
+            else if name == "part_string_down" { bow[4] = at }
+            else if name == "part_arrow" { bow[5] = at }
+        }
+        loads.push(name == "part_mag" || name == "part_round" || name.starts_with("part_shell") || (name == "part_arrow" && item == amon.protocol.ItemId.BOW) || (name == "part_bolt" && item == amon.protocol.ItemId.CROSSBOW))
         rest.push(f.world[i])
         boxes.push(model.bounds(model.meshes[mesh].primitives[0]).0)
         middle.push(boxes[boxes.len() - 1].center())
@@ -96,7 +119,30 @@ pub fn WorldArm.make(item: u8, move model: amon.gfx.Model) -> Option<WorldArm> {
     } }
     // La que se carga siempre igual trae uno solo.
     let clips = [reload, model.clip("reload_empty") ?? reload]
-    .Some(WorldArm { item, pieces, rest, middle, boxes, loads, hands: [left, right], clips, left: f.world[left].position(), turn: f.world[left].decompose().rotation, ways, box, model })
+    .Some(WorldArm { item, pieces, rest, middle, boxes, loads, hands: [left, right], clips, left: f.world[left].position(), right: f.world[right].position(), turn: f.world[left].decompose().rotation, ways, box, model, bow })
+}
+
+/// La pieza `k` del arma en sus ejes, con el arco tensado `draw`: palas y cuerda se doblan como en primera persona.
+pub fn WorldArm.bow_part(w: WorldArm, k: u64, draw: f64) -> amon.gfx.Mat4 {
+    let base = w.rest[k]
+    if w.bow[0] == 255 { return base }
+    let d = draw.max(0.0).min(1.0)
+    let theta = BOW_FLEX * d
+    let axis = amon.gfx.vec3(1.0, 0.0, 0.0)
+    let one = amon.gfx.vec3(1.0, 1.0, 1.0)
+    let zero = amon.gfx.Vec3 {}
+    if k == w.bow[1] { return base.mul(amon.gfx.Mat4.compose(zero, amon.gfx.Quat.from_axis_angle(axis, theta), one)) }
+    if k == w.bow[2] { return base.mul(amon.gfx.Mat4.compose(zero, amon.gfx.Quat.from_axis_angle(axis, -theta), one)) }
+    if k == w.bow[3] || k == w.bow[4] {
+        let up = k == w.bow[3]
+        let from = if up { BOW_TOP } else { BOW_BOTTOM }
+        let animated = from.rotate(amon.gfx.Quat.from_axis_angle(axis, if up { theta } else { -theta }))
+        let center = BOW_CENTER.add(amon.gfx.vec3(0.0, 0.0, BOW_PULL * d))
+        let q = amon.gfx.Quat.from_unit_vectors(BOW_CENTER.sub(from).normalize(), center.sub(animated).normalize())
+        let t = animated.sub(from.rotate(q))
+        return base.mul(amon.gfx.Mat4.compose(t, q, one))
+    }
+    base
 }
 
 /// Metros de la empuñadura a la boca.

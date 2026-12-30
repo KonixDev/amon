@@ -148,7 +148,9 @@ async function buildOne(name: string, bones: readonly string[]): Promise<void> {
     wide.addScaledVector(along, -wide.dot(along)).normalize()
     return new Matrix4().extractRotation(at(gun, time)).invert().multiply(new Matrix4().makeBasis(wide, along.clone().cross(wide), along))
   }
-  const grip = palm('R', still, 0), toGrip = new Matrix4().makeTranslation(grip.clone().negate())
+  // El arco va en la izquierda, con la cuerda y la flecha hacia la derecha. Las armas de fuego, en la derecha.
+  const anchor = name === 'bow' ? 'L' : 'R'
+  const grip = palm(anchor, still, 0), toGrip = new Matrix4().makeTranslation(grip.clone().negate())
 
   const whole = new Map<string, Shape>()
   const material = need(drawn.getMesh()?.listPrimitives()[0]?.getMaterial(), 'material')
@@ -198,9 +200,10 @@ async function buildOne(name: string, bones: readonly string[]): Promise<void> {
       .setIndices(accessor('SCALAR', Uint32Array.from(shape.index))).setAttribute('POSITION', accessor('VEC3', Float32Array.from(shape.position)))
       .setAttribute('NORMAL', accessor('VEC3', Float32Array.from(shape.normal))).setAttribute('TEXCOORD_0', accessor('VEC2', Float32Array.from(shape.uv)))))
   }
-  // De lejos no hay cartuchos adentro de los caños que ver.
-  const outside = join2([...own].filter(([part]) => !/^(shell_|round)/.test(part)).map(([part, shape]) => moved(shape, partAt(part, still, 0))))
-  const levels = WORLD_LIMITS.map((limit, i) => lighter(i > 0 ? outside : rest, limit, i > 0))
+  // De lejos no hay cartuchos adentro de los caños que ver. La flecha del arco va aparte: se ve cuando está puesta.
+  const hidden = (part: string): boolean => /^(shell_|round)/.test(part) || part === 'arrow'
+  const outside = join2([...own].filter(([part]) => !hidden(part)).map(([part, shape]) => moved(shape, partAt(part, still, 0))))
+  const levels = WORLD_LIMITS.map((limit, i) => lighter(i > 0 || name === 'bow' ? outside : rest, limit, i > 0))
   levels.forEach((shape, i) => add(`LOD${i}`, shape))
   const share = Math.min(1, WORLD_PARTS_LIMIT / size(rest)), targets = new Map<string, Node>()
   const place = (node: Node, at: Matrix4): void => {

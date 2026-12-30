@@ -13,7 +13,7 @@ export const ICON_SIZE = 128
 export const MAX_ICONS_BYTES = 540 * 1024
 /** La lámina, de izquierda a derecha y de arriba abajo. `null`: ese dibujo no se usa. */
 export const SHEET_ICONS = [
-  'stone_hatchet', 'pickaxe', null, 'bow',
+  'stone_hatchet', 'pickaxe', null, null,
   'arrow', null, null, 'ammo',
   'bandage', 'wood', 'stone', 'scrap',
 ] as const
@@ -29,7 +29,7 @@ export const SHEET_NAMES = [...SHEET_A_NAMES, ...SHEET_B_NAMES] as const
 /** Los que las láminas no traen, o donde no coincide con lo que hay en la mano (martillo, pistola y fusil). Ver `icons-page.ts`. `rifle` es `bolt_rifle` y `pickaxe`, `stone_pickaxe`: el cliente ya los pide así. */
 export const RENDERED_ICONS = [
   'rock', 'building_plan', 'metal_ore', 'sulfur', 'cloth', 'pistol',
-  'hammer', 'metal_hatchet', 'metal_pickaxe', 'torch', 'spear', 'machete', 'crossbow', 'pipe_pistol', 'shotgun', 'smg', 'rifle',
+  'hammer', 'metal_hatchet', 'metal_pickaxe', 'torch', 'spear', 'machete', 'crossbow', 'bow', 'pipe_pistol', 'shotgun', 'smg', 'rifle',
   'small_box', 'large_box', 'sleeping_bag', 'tool_cupboard', 'code_lock', 'campfire', 'furnace',
   'workbench_1', 'workbench_2', 'workbench_3', 'lantern', 'homemade_bomb', 'explosive_charge',
   'green_card', 'blue_card', 'red_card', 'fuse', 'assault_rifle', 'iodine', 'signal',
@@ -175,6 +175,8 @@ export async function drawWithPage(names: readonly string[], each: (name: string
 
 /** El ícono de cada arma se llama como su modelo, menos `rifle`. Su grabado sale del mismo dibujo: así nunca quedan de otro modelo. */
 export const ARM_ICONS = RENDERED_ICONS.filter((name) => iconModel(name) in WORLD_ARMS)
+/** Los que salen de un modelo propio (CC0) en vez de una obra ajena: el arco y su flecha. */
+export const OWN_ARMS = ['bow'] as const
 
 /** Dibuja solo esos, con los modelos que ya están en `assets/`. */
 export const drawIcons = (names: readonly (typeof RENDERED_ICONS)[number][]): Promise<void> =>

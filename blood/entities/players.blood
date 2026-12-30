@@ -46,6 +46,8 @@ pub struct Rig {
     face: amon.gfx.Quat = amon.gfx.Quat {}
     /// De la mano a la palma.
     pub grip: amon.gfx.Mat4 = amon.gfx.Mat4 { m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
+    /// Lo mismo para la izquierda: con ella se sostiene el arco.
+    pub grip_l: amon.gfx.Mat4 = amon.gfx.Mat4 { m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
     /// Las armas que ya llegaron (`world_arms.blood`).
     pub arms: Vec<WorldArm> = []
     /// 0 = baja, 1 = media, 2 = alta: de qué distancia cada nivel.
@@ -63,10 +65,11 @@ const HURT: u64 = 9
 /// Cuánto pesa contra lo demás: hacia dónde se va el cuerpo lo pone `Player.push`.
 const HURT_WEIGHT: f64 = 2.2
 
-/// Centro de la palma derecha, con el esqueleto ya resuelto.
-pub fn palm_of(f: amon.gfx.Figure, m: amon.gfx.Model, hand: u64) -> amon.gfx.Vec3 {
+/// Centro de la palma `left` o derecha, con el esqueleto ya resuelto.
+pub fn palm_of(f: amon.gfx.Figure, m: amon.gfx.Model, hand: u64, left: bool) -> amon.gfx.Vec3 {
     let palm = f.world[hand].position()
-    if m.node("middle_01_r") is .Some(k) { palm = palm.lerp(f.world[k].position(), 0.7) }
+    let finger = if left { "middle_01_l" } else { "middle_01_r" }
+    if m.node(finger) is .Some(k) { palm = palm.lerp(f.world[k].position(), 0.7) }
     amon.gfx.vec3(palm.x, palm.y - 0.02, palm.z)
 }
 
@@ -112,7 +115,12 @@ pub fn Rig.prepare(mut rig: Rig) {
         let pose = aim_pose(rig.loaded.model)
         if rig.spine is .Some(chest) { rig.chest = pose.world[chest].decompose().rotation }
         if rig.head is .Some(head) { rig.face = pose.world[head].decompose().rotation.invert() }
-        rig.grip = pose.world[hand].inverse().mul(amon.gfx.Mat4.translation(palm_of(pose, rig.loaded.model, hand)))
+        rig.grip = pose.world[hand].inverse().mul(amon.gfx.Mat4.translation(palm_of(pose, rig.loaded.model, hand, false)))
+    }
+    if rig.left.len() == 3 {
+        let pose = aim_pose(rig.loaded.model)
+        let hand = rig.left[2]
+        rig.grip_l = pose.world[hand].inverse().mul(amon.gfx.Mat4.translation(palm_of(pose, rig.loaded.model, hand, true)))
     }
 }
 
@@ -171,6 +179,12 @@ pub struct Player {
     pub deed: Deed = Deed {}
     /// La recarga que avisó el servidor.
     pub load: Reloading = Reloading {}
+    /// La tensión del arco que avisó el servidor (`ServerMessage.BowDraw`), de 0 a 1.
+    pub bow_draw: f64 = 0.0
+    /// Si este jugador ya tenía una flecha puesta en su arco: se va al disparar y vuelve al terminar el nock.
+    pub bow_loaded: bool = true
+    /// Último objeto visto en la mano, para saber cuándo se lo cambia por un arco.
+    last_item: u8 = 0
     /// El peso: hacia dónde se va el cuerpo por un golpe, por arrancar o frenar, y cuánto ceden las rodillas al caer.
     heft: Heft = Heft {}
     /// Deslizándose o trepando (`feats.blood`).
@@ -284,10 +298,16 @@ pub fn Player.step(mut p: Player, rig: Rig, dt: f64) {
 
 /// Los brazos según lo que está haciendo, sobre la animación ya resuelta.
 priv fn Player.gesture(mut p: Player, rig: Rig, dt: f64, armed: bool, dead: bool) {
+    // Comprobar el cambio de objeto por si la flecha vuelve al sacar el arco.
+    if p.view.item != p.last_item {
+        p.last_item = p.view.item
+        if p.view.item == amon.protocol.ItemId.BOW { p.bow_loaded = true; p.bow_draw = 0.0 }
+    }
     let item = p.view.item
     let flagged = p.has(amon.protocol.PlayerFlag.RELOADING)
     if armed && !dead && flagged && !p.load.told && p.load.quiet == 0.0 { p.load.guess(item) }
     p.load.step(item, flagged, dt)
+    if item == amon.protocol.ItemId.BOW && p.load.nocked { p.bow_loaded = true }
     p.deed.step(item, dt)
     if dead {
         p.deed = Deed {}
@@ -300,6 +320,11 @@ priv fn Player.gesture(mut p: Player, rig: Rig, dt: f64, armed: bool, dead: bool
         let bent = (p.figure.actions[2].weight + p.figure.actions[3].weight + p.figure.actions[4].weight + p.side.abs() * 2.0).min(1.0)
         steady(mut p.figure, rig, p.view.pitch * 0.7 + p.kick * 0.12, raised(p.figure) * bent)
         if rig.arm_of(item) is .Some(k) {
+            if item == amon.protocol.ItemId.BOW {
+                p.load.bow_arms(mut p.figure, rig, p.bow_draw, p.bow_loaded)
+                p.feat.pose(mut p.figure, rig, p.view.yaw)
+                return
+            }
             // Las cortas ya van con las dos manos en la pose: de lejos alcanza.
             if rig.arms[k].long() || p.away < DEEDS_REACH { reach(mut p.figure, rig, k, if p.deed.kind == .Hand { p.deed.share } else { 0.0 }) }
         }
@@ -420,7 +445,9 @@ pub fn Player.draw(p: Player, mut r: amon.gfx.Renderer, rig: Rig, wardrobe: Ward
     let seen = r.frustum.sphere(amon.gfx.Sphere { center: amon.gfx.vec3(v.x, v.y + 1.0, v.z), radius: 2.6 })
     let grip = place
     if p.figure.actions.len() > 0 {
-        if rig.hand is .Some(hand) { grip = place.mul(p.figure.world[hand]).mul(rig.grip) }
+        if v.item == amon.protocol.ItemId.BOW && rig.left.len() == 3 {
+            grip = place.mul(p.figure.world[rig.left[2]]).mul(rig.grip_l)
+        } else if rig.hand is .Some(hand) { grip = place.mul(p.figure.world[hand]).mul(rig.grip) }
         let far = feet.distance(r.camera.position)
         let wanted: u64 = if far < BODY_NEAR[0] { 0 } else if far < BODY_NEAR[1] { 1 } else { 2 }
         // Todo el cuerpo comparte esqueleto: los huesos se mandan una vez.
@@ -438,7 +465,18 @@ pub fn Player.draw(p: Player, mut r: amon.gfx.Renderer, rig: Rig, wardrobe: Ward
     }
     if p.dead || !shown_for_player(v.item, p.deed) { return grip }
     if p.load.arrow is .Some(at) { for part in arrow { r.push(amon.gfx.Draw { mesh: part.mesh, material: part.material, matrix: place.mul(at).mul(part.place), cast: amon.gfx.CAST_ALL }) } }
+    // (el parche de `grip` ya lo dejó el bloque de acá arriba)
     if rig.arm_of(v.item) is .Some(k) {
+        // El arco se dibuja por piezas: las palas y la cuerda se doblan con `bow_draw` y la flecha va aparte.
+        if v.item == amon.protocol.ItemId.BOW && rig.arms[k].bow[0] != 255 {
+            let draw = p.bow_draw.max(0.0).min(1.0)
+            for part in rig.arms[k].loose {
+                let idx = part.moves.to_u64()
+                if idx == rig.arms[k].bow[5] { continue }
+                r.push(amon.gfx.Draw { mesh: part.mesh, material: part.material, matrix: grip.mul(rig.arms[k].bow_part(idx, draw)), cast: amon.gfx.CAST_ALL })
+            }
+            return grip
+        }
         if p.load.shows(v.item) && p.away < APART_REACH {
             for part in rig.arms[k].loose { if p.load.seen[part.moves] { r.push(amon.gfx.Draw { mesh: part.mesh, material: part.material, matrix: place.mul(p.load.parts[part.moves]), cast: amon.gfx.CAST_ALL }) } }
         } else {

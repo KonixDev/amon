@@ -136,6 +136,79 @@ test "cliente arco: ServerMessage.BowDraw actualiza remotos, 0 limpia y el propi
     assert g.remote_bow_draw(42) == 0.0
 }
 
+test "arco: el archivo de sonidos trae las ocho capas grabadas, con tomas y sin saturar" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("../assets/sounds/arco.bin")?
+        assert data.len().to_u32() <= MAX_TAKES_BYTES
+        let rows = read_packed(data)
+        let count: Vec<u32> = Vec.filled(SOUND_COUNT, 0)
+        for r in rows { count[r.sound] += 1 }
+        for sound in Sound.BOW_DRAW..195 { assert count[sound] >= 2 }
+        let end = rows[rows.len() - 1]
+        assert end.at + (end.samples + 1) / 2 == data.len()
+        assert read_packed(data[..data.len() - 1]).is_empty() && read_packed([]).is_empty()
+        let samples: Vec<f32> = []
+        for r in rows {
+            unpack_take(data, r, mut samples)
+            assert samples.len() == r.samples
+            let top: f64 = 0.0
+            for v in samples { top = top.max(v.to_f64().abs()) }
+            assert top > 0.03 && top < 0.999
+            // Madera y tierra no se cambian de lugar: los cortes de madera son más cortos que los de tierra.
+            let seconds = r.samples.to_f64() / SOUND_RATE.to_f64()
+            if r.sound == Sound.BOW_WOOD { assert seconds < 0.36 }
+            if r.sound == Sound.BOW_DIRT { assert seconds > 0.38 }
+        }
+    }
+}
+
+test "arco: cada capa grabada tiene reemplazo sintético y con tomas suena la grabación" {
+    for sound in Sound.BOW_DRAW..195 {
+        assert is_recorded(sound)
+        let .Some(made) = stand_in_of(sound) else { assert false }
+        assert !is_recorded(made)
+    }
+    let s = Sounds {}
+    s.queue.clear()
+    s.play_at(Sound.BOW_RELEASE, .None, 0.8, 1.1)
+    assert s.queue.len() == 1 && s.queue[0].sound == Sound.BOW
+    s.queue.clear()
+    s.add_take(Sound.BOW_RELEASE, 500)
+    s.play_at(Sound.BOW_RELEASE, .None, 0.8, 1.1)
+    assert s.queue.len() == 1 && s.queue[0].sound == Sound.BOW_RELEASE && s.queue[0].clip == 500
+    assert s.queue[0].rate > 1.0
+    assert amon.client.cue_sound(amon.protocol.ItemId.BOW, amon.entities.Cue.ROUND_IN) == Sound.BOW_NOCK
+}
+
+test "arco: tensar cruje, la suelta trae silbido y el aviso remoto suena con su tensión" {
+    let g = bow_game(10)
+    let place: u32 = 2000
+    for sound in Sound.BOW_DRAW..195 { for _ in 0..2 { g.sounds.add_take(sound, place); place += 1 } }
+    g.controls.button(2, true)
+    frames(mut g, 3000.0, 3850.0)
+    let creaks: u32 = 0
+    for q in g.sounds.queue { if q.sound == Sound.BOW_DRAW { creaks += 1 } }
+    assert creaks >= 3
+    g.controls.button(2, false)
+    frames(mut g, 3850.0, 3950.0)
+    g.sounds.queue.clear()
+    g.hear_bow_shot(0, amon.protocol.Vec3 {}, 1.0)
+    assert g.sounds.queue.any({ q => q.sound == Sound.BOW_RELEASE })
+    g.sounds.queue.clear()
+    g.sounds.tick(0.12)
+    assert g.sounds.queue.any({ q => q.sound == Sound.BOW_WHOOSH })
+
+    let r = bow_game(10)
+    let place2: u32 = 3000
+    for sound in Sound.BOW_DRAW..195 { for _ in 0..2 { r.sounds.add_take(sound, place2); place2 += 1 } }
+    tell(mut r, .EntityEnter { id: 42, kind: amon.protocol.EntityKind.PLAYER, name: "Beto", pos: amon.protocol.Vec3 {}, vel: amon.protocol.Vec3 {}, item: amon.protocol.ItemId.BOW }, 3100.0)
+    tell(mut r, .BowDraw { id: 42, draw: 255 }, 3120.0)
+    assert r.sounds.queue.any({ q => q.sound == Sound.BOW_DRAW })
+    r.sounds.queue.clear()
+    tell(mut r, .ShotFx { shooter_id: 42, item: amon.protocol.ItemId.BOW, origin: amon.protocol.Vec3 {}, dir: amon.protocol.Vec3 { x: 0.0, y: 0.0, z: -1.0 } }, 3200.0)
+    assert r.sounds.queue.any({ q => q.sound == Sound.BOW_RELEASE })
+}
+
 test "cliente arco: zoom progresivo de FOV por tensión y regreso suave al cancelar" {
     let g = bow_game(10)
     frames(mut g, 3000.0, 3060.0)
