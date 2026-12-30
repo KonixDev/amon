@@ -123,8 +123,8 @@ const bank = [
   ['arco: flecha en la cuerda', 188, RATE, nocks],
   ['arco: suelta', 189, RATE, releases],
   ['arco: silbido de flecha', 190, RATE, whooshes],
-  ['arco: impacto en madera', 191, RATE, woods],
-  ['arco: impacto en tierra', 192, RATE, dirts],
+  ['arco: impacto en tierra', 191, RATE, dirts],
+  ['arco: impacto en madera', 192, RATE, woods],
   ['arco: impacto en piedra', 193, RATE, stones],
   ['arco: impacto en carne', 194, RATE, fleshes],
 ] as const

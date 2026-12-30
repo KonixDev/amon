@@ -116,7 +116,7 @@ Botones: 1 adelante, 2 atrás, 4 izquierda, 8 derecha, 16 saltar, 32 correr, 64 
 | 74 | ShotFx | shooterId u32, item u8, origin pos, dir pos |
 | 75 | ImpactFx | kind u8 (tierra, madera, piedra, metal, carne, explosión), pos |
 | 76 | HitConfirm | zone u8, damage u8, killed bool (en Blood alimenta hitmarker escalonado, daño crítico en cabeza, racha, XP flotante +5/+20/+30 para jugadores/animales/guardias y pitch creciente: `blood/CONTRATOS.md`) |
-| 77 | Hurt | damage u8, fromYaw f32 (en Blood, además de `jolt`/`buffet` y destello `.hurt-wound`, alimenta viñeta roja direccional 360°/4 bordes escalada por daño apilable hasta 4; jugadores remotos muestran tinte de herida y stagger visual sin cambiar física; con salud baja `< 35` HP se activan desaturación progresiva `UiState.low_hp` y latido `Sound.HEART` = 186, `SOUND_COUNT`/`Sound.VOICE` = 187: `blood/CONTRATOS.md`) |
+| 77 | Hurt | damage u8, fromYaw f32 (en Blood, además de `jolt`/`buffet` y destello `.hurt-wound`, alimenta viñeta roja direccional 360°/4 bordes escalada por daño apilable hasta 4; jugadores remotos muestran tinte de herida y stagger visual sin cambiar física; con salud baja `< 35` HP se activan desaturación progresiva `UiState.low_hp` y latido `Sound.HEART` = 186, `SOUND_COUNT`/`Sound.VOICE` = 195: `blood/CONTRATOS.md`) |
 | 78 | Death | killerId u32, killerName str≤24, item u8, distance f32 |
 | 79 | KillFeed | killer str≤24, victim str≤24, item u8 (en Blood respalda +20 XP en bajas propias sin `HitConfirm` reciente, deduplicado) |
 | 80 | ChatMsg | from str≤24, text str≤200, kind u8 (jugador, sistema) |

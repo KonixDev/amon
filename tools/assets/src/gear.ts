@@ -67,7 +67,7 @@ export async function buildWeapons(): Promise<void> {
   for (const id of ['rock_07', 'rock_09']) {
     await sharp(await scanColor(id)).modulate({ saturation: 0.3, brightness: 0.85 }).png().toFile(join(raw, `${id}.color.png`))
   }
-  await buildGear('weapons', ['pistol', 'hatchet', 'rock_tool', 'bow', 'arrow'])
+  await buildGear('weapons', ['pistol', 'hatchet', 'rock_tool'])
 }
 
 export const buildProps = (): Promise<void> => buildGear('props', ['loot_bag'])
