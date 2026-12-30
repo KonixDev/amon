@@ -1,0 +1,287 @@
+/// El anillo de cintura y los senderos de los mapas grandes y de los parajes.
+namespace amon.worldgen
+
+/// Grafos de caminos para las pruebas.
+priv struct RoadGraph {
+    ids: Map<(u32, u32), u32> = []
+    keys: Vec<(u32, u32)> = []
+    adj: Vec<Vec<u32>> = []
+}
+
+priv fn graph_node(mut g: RoadGraph, x: f32, z: f32) -> u32 {
+    let key = (x.to_bits(), z.to_bits())
+    let known = g.ids.lookup(key) ?? NONE
+    if known != NONE { return known }
+    let id = g.keys.len().to_u32()
+    g.keys.push(key)
+    g.adj.push([])
+    g.ids.insert(key, id)
+    id
+}
+
+/// Suma la arista si no estaba; devuelve `true` si es nueva.
+priv fn graph_edge(mut g: RoadGraph, a: u32, b: u32) -> bool {
+    if a == b || g.adj[a].contains(b) { return false }
+    g.adj[a].push(b)
+    g.adj[b].push(a)
+    true
+}
+
+/// Las celdas del anillo: son los primeros tramos de ripio hasta que empieza el primer ramal (que nace en el centro de
+/// un sitio). En 2 km no hay anillo: devuelve 0.
+priv fn ring_count(w: World) -> u64 {
+    let roads: [f32] = w.globals.roads
+    let sites = sites_of(w)
+    let segs = roads.len() / 8
+    for k in 0..segs {
+        let o = k * 8
+        if roads[o + 3].to_f64() < 2.0 { continue }
+        let ax = roads[o].to_f64()
+        let az = roads[o + 1].to_f64()
+        let bx = roads[o + 4].to_f64()
+        let bz = roads[o + 5].to_f64()
+        for s in sites {
+            if (ax - s.x).abs() < 0.01 && (az - s.z).abs() < 0.01 { return k }
+            if (bx - s.x).abs() < 0.01 && (bz - s.z).abs() < 0.01 { return k }
+        }
+    }
+    segs
+}
+
+/// Metros desde un punto al borde del anillo (solo los primeros `count` tramos).
+priv fn ring_away(roads: [f32], count: u64, x: f64, z: f64) -> f64 {
+    let best: f64 = 1e9
+    for k in 0..count {
+        let o = k * 8
+        let ax = roads[o].to_f64()
+        let az = roads[o + 1].to_f64()
+        let dx = roads[o + 4].to_f64() - ax
+        let dz = roads[o + 5].to_f64() - az
+        let long = dx * dx + dz * dz
+        let t = if long > 0.0 { clamp(((x - ax) * dx + (z - az) * dz) / long, 0.0, 1.0) } else { 0.0 }
+        let d = (x - ax - dx * t).hypot(z - az - dz * t) - roads[o + 3].to_f64()
+        if d < best { best = d }
+    }
+    best
+}
+
+/// ¿Algún nodo del grafo de senderos toca un camino de ripio?
+priv fn touches_gravel(roads: [f32], x: f32, z: f32) -> bool {
+    let xf = x.to_f64()
+    let zf = z.to_f64()
+    for k in 0..roads.len() / 8 {
+        let o = k * 8
+        if roads[o + 3].to_f64() < 2.0 { continue }
+        let ax = roads[o].to_f64()
+        let az = roads[o + 1].to_f64()
+        let dx = roads[o + 4].to_f64() - ax
+        let dz = roads[o + 5].to_f64() - az
+        let long = dx * dx + dz * dz
+        let t = if long > 0.0 { clamp(((xf - ax) * dx + (zf - az) * dz) / long, 0.0, 1.0) } else { 0.0 }
+        if (xf - ax - dx * t).hypot(zf - az - dz * t) < 1.5 { return true }
+    }
+    false
+}
+
+/// Recorre todos los días de un mundo con anillo y le pide las reglas de siempre.
+priv fn check_ring(seed: u32, size: u32) {
+    let w = create_world(WorldParams { seed, size })
+    let roads: [f32] = w.globals.roads
+    let count = ring_count(w)
+    assert count > 100
+    // El grafo del anillo es conexo y tiene al menos un ciclo: cierra.
+    let g = RoadGraph {}
+    let edges: u64 = 0
+    let metres: f64 = 0.0
+    let steep: u64 = 0
+    for k in 0..count {
+        let o = k * 8
+        assert (roads[o + 3].to_f64() - ROAD_HALF_WIDTH).abs() < 0.001
+        let ax = roads[o].to_f64()
+        let az = roads[o + 1].to_f64()
+        let bx = roads[o + 4].to_f64()
+        let bz = roads[o + 5].to_f64()
+        let ay = roads[o + 2].to_f64()
+        let by = roads[o + 6].to_f64()
+        let len = (bx - ax).hypot(bz - az)
+        if len <= 0.1 { continue }
+        metres += len
+        if (by - ay).abs() / len > MAX_GRADE + 0.03 { steep += 1 }
+        if (by - ay).abs() / len > MAX_GRADE * 1.6 { assert false }
+        let a = graph_node(mut g, roads[o], roads[o + 1])
+        let b = graph_node(mut g, roads[o + 4], roads[o + 5])
+        if graph_edge(mut g, a, b) { edges += 1 }
+    }
+    assert metres > size.to_f64() * 1.4
+    assert steep * 10 <= count
+    assert edges >= g.keys.len()
+    // Conexión de todos los nodos desde el primero.
+    let seen: Vec<bool> = Vec.filled(g.keys.len(), false)
+    let stack: Vec<u32> = [0]
+    seen[0] = true
+    let reached: u64 = 0
+    while stack.try_pop() is .Some(i) {
+        reached += 1
+        for j in g.adj[i] {
+            if !seen[j] {
+                seen[j] = true
+                stack.push(j)
+            }
+        }
+    }
+    assert reached == g.keys.len()
+    // Sitios y cuevas: el anillo no pisa sus discos. Y pasa cerca de varios monumentos grandes.
+    let big: u64 = 0
+    let near: u64 = 0
+    for s in sites_of(w) {
+        let away = ring_away(roads, count, s.x, s.z)
+        assert away - s.radius > 0.0
+        if s.kind <= SiteKind.RADAR_BASE {
+            big += 1
+            if away - s.radius < 500.0 { near += 1 }
+        }
+    }
+    assert near >= 1 && near * 4 >= big
+    for s in reserved_sites_of(w) {
+        if !is_cave(s.kind) { continue }
+        assert ring_away(roads, count, s.x, s.z) - s.radius > 0.0
+    }
+    // Tierra firme: nunca mar y, si cruza un río, es un vado con el agua a menos de un metro.
+    for k in 0..count {
+        let o = k * 8
+        let ax = roads[o].to_f64()
+        let az = roads[o + 1].to_f64()
+        let bx = roads[o + 4].to_f64()
+        let bz = roads[o + 5].to_f64()
+        for t in [0.0f64, 0.5, 1.0] {
+            let x = ax + (bx - ax) * t
+            let z = az + (bz - az) * t
+            let h = height_at(w, x, z)
+            assert h > 0.5
+            if water_level_at(w, x, z) is .Some(level) {
+                assert level > 0.0
+                assert level - h <= 1.0
+            }
+        }
+    }
+}
+
+test "anillo de cintura: cierra, rodea la isla, pasa cerca de los monumentos y no pisa sitios, cuevas ni agua profunda" {
+    check_ring(7, 4096)
+    check_ring(7, 8192)
+}
+
+test "anillo de cintura: las mismas reglas en otras semillas y en 8 km" {
+    check_ring(1, 4096)
+    check_ring(42, 4096)
+    check_ring(1, 8192)
+}
+
+test "anillo de cintura: en 2 km no hay anillo" {
+    let w = create_world(WorldParams { seed: 7, size: 2048 })
+    assert ring_count(w) == 0
+}
+
+/// Las reglas de los senderos de un mundo.
+priv fn check_trails(seed: u32, size: u32) {
+    let w = create_world(WorldParams { seed, size })
+    let roads: [f32] = w.globals.roads
+    let sites = sites_of(w)
+    let count: u64 = 0
+    let metres: f64 = 0.0
+    let g = RoadGraph {}
+    let dirt_ok: u64 = 0
+    let sampled: u64 = 0
+    for k in 0..roads.len() / 8 {
+        let o = k * 8
+        let half = roads[o + 3].to_f64()
+        if !is_trail_width(half) { continue }
+        assert (half - TRAIL_HALF_WIDTH).abs() < 0.001
+        count += 1
+        let ax = roads[o].to_f64()
+        let az = roads[o + 1].to_f64()
+        let bx = roads[o + 4].to_f64()
+        let bz = roads[o + 5].to_f64()
+        let ay = roads[o + 2].to_f64()
+        let by = roads[o + 6].to_f64()
+        let len = (bx - ax).hypot(bz - az)
+        if len > 0.1 {
+            metres += len
+            // Un sendero de tierra puede trepar una loma, pero no ser un acantilado.
+            if (by - ay).abs() / len > 0.5 { assert false }
+        }
+        let a = graph_node(mut g, roads[o], roads[o + 1])
+        let b = graph_node(mut g, roads[o + 4], roads[o + 5])
+        let _ = graph_edge(mut g, a, b)
+        // En el eje es tierra, no ripio, y el agua que cruza no es profunda.
+        for t in [0.0f64, 0.5, 1.0] {
+            let x = ax + (bx - ax) * t
+            let z = az + (bz - az) * t
+            if t == 0.5 && sampled < 60 {
+                sampled += 1
+                let mat = ground_at(w, x, z)
+                if mat[2] > mat[4] && mat[2] > 0.35 { dirt_ok += 1 }
+            }
+            let h = height_at(w, x, z)
+            if water_level_at(w, x, z) is .Some(level) {
+                assert level > 0.0
+                assert level - h <= 1.05
+            }
+        }
+    }
+    assert count > 5 && metres > 100.0
+    assert sampled > 0 && dirt_ok * 2 >= sampled
+    // Cada tramo de sendero termina en la red de ripio (o en otro sendero que sí).
+    let seen: Vec<bool> = Vec.filled(g.keys.len(), false)
+    for start in 0..g.keys.len() {
+        if seen[start] { continue }
+        let stack: Vec<u32> = [start.to_u32()]
+        seen[start] = true
+        let linked = false
+        while stack.try_pop() is .Some(i) {
+            let key = g.keys[i]
+            if touches_gravel(roads, std.f32.from_bits(key.0), std.f32.from_bits(key.1)) { linked = true }
+            for j in g.adj[i] {
+                if !seen[j] {
+                    seen[j] = true
+                    stack.push(j)
+                }
+            }
+        }
+        assert linked
+    }
+    // Llegan a los parajes de tierra adentro (no a los de costa ni a los de camino), y no pisan cuevas ni otros sitios.
+    let targets: u64 = 0
+    let reached: u64 = 0
+    for s in sites {
+        if is_landmark(s.kind) && !is_coastal(s.kind) && !is_roadside(s.kind) {
+            targets += 1
+            if trail_away(roads, s.x, s.z) <= 0.1 { reached += 1 }
+        } else if is_landmark(s.kind) {
+            assert trail_away(roads, s.x, s.z) > s.radius
+        }
+    }
+    for s in reserved_sites_of(w) {
+        if is_cave(s.kind) { assert trail_away(roads, s.x, s.z) > s.radius }
+    }
+    assert reached >= 1 && reached * 3 >= targets
+}
+
+test "senderos: angostos, de tierra, colgados de la red y hasta los parajes de tierra adentro" {
+    check_trails(7, 2048)
+    check_trails(7, 4096)
+}
+
+test "senderos: también en 8 km y en otra semilla" {
+    check_trails(7, 8192)
+    check_trails(1, 4096)
+}
+
+test "misma semilla: el anillo y los senderos salen iguales bit a bit" {
+    let a = create_world(WorldParams { seed: 7, size: 4096 })
+    let b = create_world(WorldParams { seed: 7, size: 4096 })
+    assert a.globals.roads == b.globals.roads
+    assert a.globals.road_index.start == b.globals.road_index.start
+    assert a.globals.road_index.items == b.globals.road_index.items
+    assert hash_sector(generate_sector(a, 30, 30)) == hash_sector(generate_sector(b, 30, 30))
+}

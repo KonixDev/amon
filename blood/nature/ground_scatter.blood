@@ -103,7 +103,7 @@ priv struct Soil {
     poppy: f64 = 0.0
 }
 
-/// Los tramos de camino que pasan cerca de un sector, en metros desde su esquina: ax, az, bx, bz.
+/// Los tramos de camino que pasan cerca de un sector, en metros desde su esquina: ax, az, bx, bz y la media calzada.
 priv fn roads_near(roads: [f32], x0: f64, z0: f64) -> Vec<f64> {
     let out: Vec<f64> = []
     let top = amon.config.SECTOR_SIZE.to_f64() + ROAD_REACH
@@ -113,43 +113,53 @@ priv fn roads_near(roads: [f32], x0: f64, z0: f64) -> Vec<f64> {
         let bx = roads[k * 8 + 4].to_f64() - x0
         let bz = roads[k * 8 + 5].to_f64() - z0
         if ax.max(bx) < -ROAD_REACH || az.max(bz) < -ROAD_REACH || ax.min(bx) > top || az.min(bz) > top { continue }
-        for v in [ax, az, bx, bz] { out.push(v) }
+        for v in [ax, az, bx, bz, roads[k * 8 + 3].to_f64()] { out.push(v) }
     }
     out
 }
 
-/// Metros de un punto al eje del camino más cercano; 99 = no hay.
-priv fn road_away(near: Vec<f64>, x: f64, z: f64) -> f64 {
+/// Lo que se sabe del camino más cercano a un punto.
+@derive(Copy)
+priv struct RoadNear { away: f64, scale: f64 }
+
+/// Metros de un punto al eje del camino más cercano y su escala: 1 en el ripio, 0,4 en un sendero.
+priv fn road_away(near: Vec<f64>, x: f64, z: f64) -> RoadNear {
     let best: f64 = 99.0 * 99.0
-    for k in 0..near.len() / 4 {
-        let ax = near[k * 4]
-        let az = near[k * 4 + 1]
-        let dx = near[k * 4 + 2] - ax
-        let dz = near[k * 4 + 3] - az
+    let half: f64 = 0.0
+    for k in 0..near.len() / 5 {
+        let ax = near[k * 5]
+        let az = near[k * 5 + 1]
+        let dx = near[k * 5 + 2] - ax
+        let dz = near[k * 5 + 3] - az
         let square = dx * dx + dz * dz
         if !(square > 0.0001) { continue }
         let t = unit(((x - ax) * dx + (z - az) * dz) / square)
         let ex = x - ax - dx * t
         let ez = z - az - dz * t
         let d = ex * ex + ez * ez
-        if d < best { best = d }
+        if d < best {
+            best = d
+            half = near[k * 5 + 4]
+        }
     }
-    best.sqrt()
+    RoadNear { away: best.sqrt(), scale: half / amon.worldgen.ROAD_HALF_WIDTH }
 }
 
 /// El suelo visto desde el camino: dos huellas peladas, el lomo con matas y la banquina cerrada hasta el borde.
-priv fn beside_road(g: Soil, away: f64) -> Soil {
-    if away >= ROAD_REACH { return g }
+priv fn beside_road(g: Soil, r: RoadNear) -> Soil {
+    let away = r.away
+    let s = r.scale
+    if s <= 0.0 || away >= ROAD_REACH * s { return g }
     let o = g
-    let far = ramp(3.5, ROAD_REACH, away)
-    let bank = ramp(ROAD_BANK[0], ROAD_BANK[1], away)
-    let crown = (1.0 - ramp(0.25, ROAD_CROWN_TO, away)) * ramp(0.5, 0.7, g.tuft) * 0.4
+    let far = ramp(3.5 * s, ROAD_REACH * s, away)
+    let bank = ramp(ROAD_BANK[0] * s, ROAD_BANK[1] * s, away)
+    let crown = (1.0 - ramp(0.25 * s, ROAD_CROWN_TO * s, away)) * ramp(0.5, 0.7, g.tuft) * 0.4
     let keep = if bank > crown { bank } else { crown }
     let fill = 0.9 * (1.0 - unit(g.sand + g.rock))
     let grown = if g.plant > fill { g.plant } else { fill + (g.plant - fill) * far }
     o.plant = grown * keep
     o.path = g.path * far + (1.0 - keep) * (1.0 - far)
-    let edge = ramp(1.2, 1.9, away) * (1.0 - ramp(2.8, 4.5, away))
+    let edge = ramp(1.2 * s, 1.9 * s, away) * (1.0 - ramp(2.8 * s, 4.5 * s, away))
     if edge > g.edge * far { o.edge = edge } else { o.edge = g.edge * far }
     o
 }
@@ -427,7 +437,7 @@ pub fn scatter_ground(size: u32, s: amon.worldgen.Sector, per_metre: f64, roads:
                     // El corrimiento al azar disimula que el suelo se lee cada 1 m.
                     let ix = unit((lx + next_random(mut rng) - 0.5) / 64.0) * 64.0
                     let iz = unit((lz + next_random(mut rng) - 0.5) / 64.0) * 64.0
-                    let g = beside_road(soil[round_up_half(iz).to_u64() * SECTOR_SIDE + round_up_half(ix).to_u64()], road_away(near, lx, lz))
+                    let g = beside_road(soil[round_up_half(iz).to_u64() * SECTOR_SIDE + round_up_half(ix).to_u64()], road_away(near, lx, lz)) // sendero: escala menor
                     if next_random(mut rng) >= chance(species, g) { continue }
                     let y = amon.worldgen.ground_from_heights(s.heights, lx, lz)
                     if y < (if species == STONES || species == DRIFT { LOWEST_STONE } else { LOWEST_PLANT }) || (species == DRIFT && y > HIGHEST_DRIFT) || gone(x0 + lx, y, z0 + lz) { continue }

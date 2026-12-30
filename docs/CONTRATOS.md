@@ -39,7 +39,7 @@ assets/                     recursos ya procesados + CREDITOS.md
 - `resourceId = (sectorIndex << 10) | propIndex` (uint32). Máximo 1024 objetos por sector.
 
 ## 3. config.ts
-`GAME_NAME='AMON'`, `GAME_VERSION`, `DEFAULT_PORT=28900`, `PROTOCOL_VERSION=2` (en Blood, 19: `blood/CONTRATOS.md`), `WORLDGEN_VERSION=1` (en Blood, 4: «Mundo v4» en `blood/CONTRATOS.md`), `SECTOR_SIZE=64`, `WORLD_SIZES=[2048,4096,8192]`, `DEFAULT_WORLD_SIZE=4096`, `TICK_HZ=30`, `SNAPSHOT_HZ=20`, `INPUT_HZ=30`, `INTERP_DELAY_MS=100`, `REWIND_MAX_MS=200`, `RADIUS_SIM=160`, `RADIUS_ENTITIES=256`, `RADIUS_BUILDINGS=384`, `MAX_MESSAGE_BYTES=4096` (de cliente a servidor).
+`GAME_NAME='AMON'`, `GAME_VERSION`, `DEFAULT_PORT=28900`, `PROTOCOL_VERSION=2` (en Blood, 19: `blood/CONTRATOS.md`), `WORLDGEN_VERSION=1` (en Blood, 5: «Mundo v5» en `blood/CONTRATOS.md`), `SECTOR_SIZE=64`, `WORLD_SIZES=[2048,4096,8192]`, `DEFAULT_WORLD_SIZE=4096`, `TICK_HZ=30`, `SNAPSHOT_HZ=20`, `INPUT_HZ=30`, `INTERP_DELAY_MS=100`, `REWIND_MAX_MS=200`, `RADIUS_SIM=160`, `RADIUS_ENTITIES=256`, `RADIUS_BUILDINGS=384`, `MAX_MESSAGE_BYTES=4096` (de cliente a servidor).
 
 ## 4. worldgen
 ```ts
@@ -66,7 +66,7 @@ hashSector(data): number                         // FNV-1a de 32 bits sobre los 
 - `PropKind`: `PineA, PineB, PineC, DeadTree, RockSmall, RockMedium, RockLarge, StoneNode, MetalNode, SulfurNode, Bush`. El orden de la lista es parte del contrato.
 - `MATERIALS`: `grass, dryGrass, dirt, forestFloor, gravel, rock, sand, snow`.
 - `SITE_KINDS`: `Lighthouse, FuelStop, RailStation, MeatPlant, Quarry, RadarBase`.
-- `globals.rivers` y `globals.roads` son tramos de 8 números (`x0 z0 altura0 semiancho0 x1 z1 altura1 semiancho1`); en los ríos la altura es la del agua y siempre baja. Sirven para dibujar agua y calzada.
+- `globals.rivers` y `globals.roads` son tramos de 8 números (`x0 z0 altura0 semiancho0 x1 z1 altura1 semiancho1`); en los ríos la altura es la del agua y siempre baja. Sirven para dibujar agua y calzada. En Blood (Mundo v5) `globals.roads` suma el camino de cintura de 4 y 8 km y senderos de tierra de media calzada 1,2 m (contra 3 m del ripio), con suelo de tierra y dibujo más angosto; los detalles, en `blood/CONTRATOS.md`.
 - Tiempos objetivo en la M4: fase global 4 km < 200 ms, 8 km < 600 ms; sector < 5 ms.
 - El pasto y las piedritas decorativas son solo del cliente: no están en `props`.
 

@@ -23,7 +23,7 @@ if (!existsSync(WASM_PATH)) {
 }
 
 const PROTOCOL_VERSION = 19
-const WORLDGEN_VERSION = 4
+const WORLDGEN_VERSION = 5
 const CLOSE_MARK = 0xffffffff
 const OUT_SENDS = 1
 const OUT_ROWS = 2
