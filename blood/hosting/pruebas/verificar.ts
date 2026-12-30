@@ -22,7 +22,7 @@ if (!existsSync(WASM_PATH)) {
   throw new Error(`falta ${WASM_PATH}: compilá antes con \`bun blood/scripts/build.ts\``)
 }
 
-const PROTOCOL_VERSION = 18
+const PROTOCOL_VERSION = 19
 const WORLDGEN_VERSION = 4
 const CLOSE_MARK = 0xffffffff
 const OUT_SENDS = 1

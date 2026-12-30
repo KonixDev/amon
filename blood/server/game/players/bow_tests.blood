@@ -1,0 +1,144 @@
+/// Pruebas autoritativas del arco: tensado, BowLoose, BowDraw, daño escalado y velocidad al tensar.
+namespace amon.server
+
+priv fn bow_duel(distance: f64, loaded: u16) -> Gt {
+    gt_armed(amon.protocol.ItemId.BOW, amon.protocol.ItemId.ARROW, loaded, distance)
+}
+
+priv fn bow_draws_for(h: Gt, c: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for m in h.clients[c - 1].inbox { if m is .BowDraw { draw, .. } { out.push(draw) } }
+    out
+}
+
+priv fn proj_speed(p: Projectile) -> f64 {
+    (p.flight.vx * p.flight.vx + p.flight.vy * p.flight.vy + p.flight.vz * p.flight.vz).sqrt()
+}
+
+test "arco (a): BowLoose sin AIM acumulado se rechaza y no dispara ni gasta flecha" {
+    let h = bow_duel(8.0, 1)
+    gt_shoot_bow(mut h, 1, 2, 1.1, 255)
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, 1) == [amon.protocol.ActionCode.TOO_FAST]
+    assert h.game.core.projectiles.len() == 0
+    assert gt_extra(h, 1, 0) == 1 && gt_hp(h, 2) == 100
+}
+
+test "arco (b): AIM 400 ms + BowLoose 255 acota velocidad y daño intermedios" {
+    let h = bow_duel(12.0, 1)
+    // 400 ms de AIM -> server_draw = 0.5; cliente pide 255 (1.0) -> servidor acota a 0.5 + 0.10 = 0.60 (~56.4 m/s).
+    gt_hold_buttons(mut h, 1, amon.protocol.Button.AIM, 400.0)
+    gt_clear(mut h, 1)
+    gt_clear(mut h, 2)
+    gt_shoot_bow(mut h, 1, 2, 1.2, 255)
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, 1) == [amon.protocol.ActionCode.OK]
+    assert h.game.core.projectiles.len() == 1
+    let sp = proj_speed(h.game.core.projectiles.rows[0])
+    assert sp > 50.0 && sp < 62.0
+    gt_run(mut h, 500.0)
+    let dmg = 100 - gt_hp(h, 2)
+    assert dmg >= 30 && dmg <= 40
+}
+
+test "arco (c): AIM 900 ms + BowLoose 255 da velocidad 74 y daño pleno (torso 50 / cabeza 110)" {
+    for (aim_y, want_zone, want_dmg) in [(1.25f64, amon.protocol.HitZone.TORSO, 50u8), (1.72, amon.protocol.HitZone.HEAD, 110)] {
+        let h = bow_duel(10.0, 1)
+        gt_hold_buttons(mut h, 1, amon.protocol.Button.AIM, 900.0)
+        gt_clear(mut h, 1)
+        gt_clear(mut h, 2)
+        gt_shoot_bow(mut h, 1, 2, aim_y, 255)
+        gt_ticks(mut h, 1)
+        assert gt_codes(h, 1) == [amon.protocol.ActionCode.OK]
+        assert h.game.core.projectiles.len() == 1
+        let sp = proj_speed(h.game.core.projectiles.rows[0])
+        assert (sp - 74.0).abs() < 1.5
+        gt_run(mut h, 400.0)
+        assert gt_count(h, 1, { m => m is .HitConfirm { zone, damage, .. } && zone == want_zone && damage == want_dmg }) == 1
+    }
+}
+
+test "arco (d): AIM 900 ms + BowLoose 128 (0.5) usa tensión 0.5 y no infla" {
+    let h = bow_duel(10.0, 1)
+    gt_hold_buttons(mut h, 1, amon.protocol.Button.AIM, 900.0)
+    gt_clear(mut h, 1)
+    gt_clear(mut h, 2)
+    gt_shoot_bow(mut h, 1, 2, 1.3, 128)
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, 1) == [amon.protocol.ActionCode.OK]
+    assert h.game.core.projectiles.len() == 1
+    let sp = proj_speed(h.game.core.projectiles.rows[0])
+    assert (sp - amon.game.bow_speed(128.0 / 255.0)).abs() < 1.5
+    gt_run(mut h, 500.0)
+    // 50 * (0.30 + 0.70 * 128/255) = 32.57 -> 33 en torso.
+    assert gt_hp(h, 2) == 67
+}
+
+test "arco (e): AIM 900 ms + BowLoose 255 sin flecha cargada devuelve NO_AMMO y no gasta" {
+    let h = bow_duel(8.0, 0)
+    // Sin flechas de reserva tampoco para evitar auto-recarga.
+    let i = gt_row(h, 1)
+    let _ = amon.game.take_item(mut h.game.core.players.rows[i].inventory, amon.protocol.ItemId.ARROW, 100)
+    gt_hold_buttons(mut h, 1, amon.protocol.Button.AIM, 900.0)
+    gt_clear(mut h, 1)
+    gt_shoot_bow(mut h, 1, 2, 1.2, 255)
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, 1) == [amon.protocol.ActionCode.NO_AMMO]
+    assert h.game.core.projectiles.len() == 0 && gt_extra(h, 1, 0) == 0
+}
+
+test "arco (f): soltar AIM cancela tensado, difunde BowDraw 0 y rechaza BowLoose posterior" {
+    let h = bow_duel(8.0, 1)
+    gt_hold_buttons(mut h, 1, amon.protocol.Button.AIM, 500.0)
+    let before = bow_draws_for(h, 2)
+    assert !before.is_empty() && before[before.len() - 1] > 0
+    gt_clear(mut h, 2)
+    // Soltar AIM.
+    gt_input(mut h, 1, 0, 0.0, 0.0)
+    gt_ticks(mut h, 1)
+    assert bow_draws_for(h, 2) == [0]
+    gt_clear(mut h, 1)
+    gt_shoot_bow(mut h, 1, 2, 1.2, 255)
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, 1) == [amon.protocol.ActionCode.TOO_FAST]
+    assert h.game.core.projectiles.len() == 0 && gt_extra(h, 1, 0) == 1
+}
+
+test "arco (g): Fire con BOW en mano se rechaza con INVALID sin consumir flecha" {
+    let h = bow_duel(8.0, 1)
+    gt_hold_buttons(mut h, 1, amon.protocol.Button.AIM, 900.0)
+    gt_clear(mut h, 1)
+    gt_shoot(mut h, 1, 2, 1.2)
+    gt_ticks(mut h, 1)
+    assert gt_codes(h, 1) == [amon.protocol.ActionCode.INVALID]
+    assert h.game.core.projectiles.len() == 0 && gt_extra(h, 1, 0) == 1
+}
+
+test "arco (h): moverse con AIM + arco cargado frena a 0.62x y no corre" {
+    let h = bow_duel(20.0, 1)
+    gt_hold_buttons(mut h, 1, amon.protocol.Button.FORWARD | amon.protocol.Button.RUN | amon.protocol.Button.AIM, 1000.0)
+    let s = gt_state(h, 1)
+    let speed = s.vx.hypot(s.vz)
+    assert !s.running && (speed - amon.sim.WALK_SPEED * amon.game.BOW_MOVE_FACTOR).abs() < 0.08
+}
+
+test "arco (i): BowDraw se difunde cuantizado a vecinos (no al dueño) y 0 después de ShotFx al soltar" {
+    let h = bow_duel(12.0, 1)
+    gt_hold_buttons(mut h, 1, amon.protocol.Button.AIM, 900.0)
+    // El dueño no recibe su propio BowDraw.
+    assert bow_draws_for(h, 1).is_empty()
+    let draws = bow_draws_for(h, 2)
+    assert draws.len() >= 3 && draws[0] > 0 && draws[draws.len() - 1] == 255
+    for k in 1..draws.len() { assert draws[k] >= draws[k - 1] }
+    gt_clear(mut h, 2)
+    gt_shoot_bow(mut h, 1, 2, 1.2, 255)
+    gt_ticks(mut h, 1)
+    let shot_pos: i64 = -1
+    let zero_pos: i64 = -1
+    for idx in 0..h.clients[1].inbox.len() {
+        let m = h.clients[1].inbox[idx]
+        if m is .ShotFx { item, .. } && item == amon.protocol.ItemId.BOW { shot_pos = idx.to_i64() }
+        if m is .BowDraw { draw: 0, .. } { zero_pos = idx.to_i64() }
+    }
+    assert shot_pos >= 0 && zero_pos > shot_pos
+}

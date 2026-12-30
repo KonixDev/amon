@@ -19,11 +19,12 @@ priv fn is_upgrade_tool(item: u8) -> bool { amon.game.weapon_of(item).is_some() 
 priv fn Game.remote_at(mut g: Game, id: u32) -> Option<u64> {
     if g.remotes.find_index({ r => r.id == id }) is .Some(i) { return .Some(i) }
     if g.remotes.len() >= MAX_REMOTES { return .None }
-    g.remotes.push(Remote { id })
+    g.remotes.push(Remote { id, bow_draw: g.bow_draws.get_cloned(id) ?? 0.0 })
     .Some(g.remotes.len() - 1)
 }
 
 priv fn Game.forget(mut g: Game, id: u32) {
+    let _ = g.bow_draws.remove(id)
     let .Some(i) = g.remotes.find_index({ r => r.id == id }) else { return }
     let _ = g.remotes.try_remove(i)
     for e in mut g.entities { e.remove_player(id) }
@@ -212,6 +213,9 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
             let _ = amon.game.tick_fire(mut g.fire, mut g.ui.inventory, now)
             // Si con esto terminó o se cortó la recarga, el aviso se va con ella.
             g.after_fire(before, now)
+            if g.fire.item != amon.protocol.ItemId.BOW || g.fire.reload_at.is_some() || amon.game.slot_at(g.ui.inventory, g.fire.slot).extra == 0 {
+                g.cancel_bow()
+            }
             g.ui.selected = g.fire.slot
         }
         .ShotFx { shooter_id, item, origin, dir } => {
@@ -393,6 +397,13 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
         .AnimalCall { call, pos, .. } => { g.hear_beast(call, pos) }
         .Events { marks } => { g.set_events(marks, now) }
         .Flight { id, kind, from, to, elapsed_ms, duration_ms } => { g.flight(id, kind, from, to, elapsed_ms, duration_ms, now) }
+        .BowDraw { id, draw } => {
+            if id == g.player_id { return }
+            let v = draw.to_f64() / 255.0
+            if draw == 0 { let _ = g.bow_draws.remove(id) }
+            else if g.bow_draws.len() < MAX_REMOTES || g.bow_draws.contains(id) { g.bow_draws.insert(id, v) }
+            if g.remotes.find_index({ r => r.id == id }) is .Some(i) { g.remotes[i].bow_draw = v }
+        }
         _ => {}
     }
 }
@@ -494,6 +505,7 @@ priv fn Game.update_self(mut g: Game, me: amon.protocol.SelfState, ack: u32, now
     } else if g.dead && g.saw_dead {
         g.dead = false
         g.saw_dead = false
+        g.cancel_bow()
         g.scenery_until = now + SCENERY_SYNC_MS
         g.ui.death = .None
         g.ui.body = amon.ui.BodyView {}
@@ -511,6 +523,7 @@ priv fn Game.die(mut g: Game, move death: amon.ui.DeathInfo, now: f64) {
     if g.photo.on { g.photo_exit(now) }
     g.dead = true
     g.cancel_blow()
+    g.cancel_bow()
     g.stop_prying(false, now)
     g.strikes.spot = .None
     g.controls.release()

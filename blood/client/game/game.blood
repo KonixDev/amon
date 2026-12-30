@@ -43,6 +43,8 @@ pub struct Remote {
     /// Un guardia dice una cosa por vez: hasta cuándo habla y la orden que espera su turno (0 = ninguna).
     pub talking_until: f64 = LONG_AGO
     pub waiting_call: u8 = 0
+    /// Tensión del arco recibida por `ServerMessage.BowDraw` (0..1).
+    pub bow_draw: f64 = 0.0
 }
 @derive(Copy, Eq)
 /// `arm` = el arma que se ve en lugar de la bolsa; 0 = la bolsa.
@@ -81,6 +83,12 @@ pub struct Game {
     /// Los demás, cargando sus armas.
     pub loads: Vec<Load> = []
     pub fire: amon.game.FireState = amon.game.FireState { slot: 0, item: 0, ready_at: 0.0 }
+    /// Estado de tensado del arco propio y tensión de jugadores remotos por id.
+    pub bow_drawing: bool = false
+    pub bow_draw: f64 = 0.0
+    pub bow_fatigue: f64 = 0.0
+    pub bow_full_since: Option<f64> = .None
+    pub bow_draws: Map<u32, f64> = Map.new()
     pub remotes: Vec<Remote> = []
     pub beasts: Vec<Beast> = []
     pub bags: Vec<GroundBag> = []
@@ -239,6 +247,20 @@ pub fn Game.end(mut g: Game, move error: Option<amon.ui.EntryError>) {
     g.ui.hurt.clear()
     g.ui.hurt_flash = .None
     g.heartbeat_last = LONG_AGO
+    g.cancel_bow()
+    g.bow_draws.clear()
+}
+
+/// Tensión del arco conocida de otro jugador (0..1).
+pub fn Game.remote_bow_draw(g: Game, id: u32) -> f64 { g.bow_draws.get_cloned(id) ?? 0.0 }
+
+/// Cancela el tensado del arco propio sin gastar flecha ni reproducir sonido.
+pub fn Game.cancel_bow(mut g: Game) {
+    g.bow_drawing = false
+    g.bow_draw = 0.0
+    g.bow_fatigue = 0.0
+    g.bow_full_since = .None
+    g.ui.bow = amon.ui.BowView {}
 }
 
 pub fn Game.net_event(mut g: Game, e: NetEvent, now: f64) {
@@ -273,6 +295,8 @@ pub fn Game.welcome(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
     g.saw_dead = false
     g.state_time = time.to_f64()
     g.selected_at = LONG_AGO
+    g.cancel_bow()
+    g.bow_draws.clear()
     g.remotes.clear()
     g.beasts.clear()
     g.bags.clear()
@@ -474,6 +498,7 @@ pub fn Game.rotate_piece(mut g: Game) { if g.held_piece().is_some() { g.turn = (
 
 pub fn Game.open_panel(mut g: Game, panel: amon.ui.Panel, now: f64) {
     if panel == .Map && !g.dead { g.controls.open_map() } else { g.controls.pause(true) }
+    g.cancel_bow()
     g.drop_lift()
     g.stop_prying(true, now)
     // Un clic guardado no sale con el panel abierto.
@@ -594,6 +619,7 @@ pub fn Game.select(mut g: Game, slot: u8, now: f64) {
     if slot == g.fire.slot && amon.game.slot_at(g.ui.inventory, slot).item == g.fire.item { return }
     if !g.conn.send(.SelectSlot { slot }) { return }
     g.cancel_blow()
+    g.cancel_bow()
     g.selected_at = now
     amon.game.select_slot(mut g.fire, g.ui.inventory, slot, now)
     // Lo pesado suena más grave al sacarlo.
@@ -613,7 +639,10 @@ pub fn Game.set_piece(mut g: Game, piece: u8) { if amon.protocol.PieceKind.known
 pub fn Game.reload(mut g: Game, now: f64) {
     if !g.conn.online() { return }
     let before = g.fire.reload_at
-    if amon.game.start_reload(mut g.fire, mut g.ui.inventory, now) == amon.protocol.ActionCode.OK { let _ = g.conn.send(.Reload) }
+    if amon.game.start_reload(mut g.fire, mut g.ui.inventory, now) == amon.protocol.ActionCode.OK {
+        g.cancel_bow()
+        let _ = g.conn.send(.Reload)
+    }
     g.after_fire(before, now)
 }
 
@@ -838,7 +867,9 @@ pub fn Game.use_held(mut g: Game, now: f64, clicked: bool) {
         return
     }
     let .Some(weapon) = amon.game.weapon_of(item) else { return }
-    if weapon.ranged { g.shoot(weapon, now, clicked) } else { g.swing(now, clicked) }
+    if weapon.item == amon.protocol.ItemId.BOW { g.shoot_bow(weapon, now, clicked) }
+    else if weapon.ranged { g.shoot(weapon, now, clicked) }
+    else { g.swing(now, clicked) }
 }
 
 /// Se lo pide al servidor: prendida o apagada queda recién cuando él lo dice (`Game.hear_torch`).
@@ -915,6 +946,65 @@ pub fn Game.shoot(mut g: Game, weapon: amon.game.WeaponDef, now: f64, clicked: b
     g.body.blast(amon.entities.blaze_of(weapon.item).shake, if kick < 0.0 { -1.0 } else { 1.0 })
 }
 
+/// Suelta una flecha con el arco si alcanzó la tensión mínima (`BOW_MIN_DRAW`).
+pub fn Game.shoot_bow(mut g: Game, weapon: amon.game.WeaponDef, now: f64, clicked: bool) {
+    if !clicked { return }
+    let loaded = amon.game.slot_at(g.ui.inventory, g.fire.slot).extra
+    if loaded == 0 {
+        if g.fire.reload_at.is_none() {
+            g.sounds.play(Sound.EMPTY, .None, 1.0)
+            g.reload(now)
+        }
+        return
+    }
+    if !g.bow_drawing || g.bow_draw < amon.game.BOW_MIN_DRAW { return }
+    let draw = g.bow_draw
+    let fatigue = g.bow_fatigue
+    let before = g.fire.reload_at
+    let code = amon.game.try_fire(mut g.fire, mut g.ui.inventory, now, 0.0)
+    g.after_fire(before, now)
+    if code == amon.protocol.ActionCode.NO_AMMO {
+        g.sounds.play(Sound.EMPTY, .None, 1.0)
+        g.reload(now)
+        g.cancel_bow()
+        return
+    }
+    if code != amon.protocol.ActionCode.OK { return }
+    let s = g.predictor.state
+    let yaw = g.controls.yaw
+    let pitch = g.controls.pitch
+    let origin = amon.protocol.Vec3 { x: s.x, y: s.y + amon.sim.eye_height(s.crouching), z: s.z }
+    let flat = pitch.cos()
+    let dir = amon.protocol.Vec3 { x: -yaw.sin() * flat, y: pitch.sin(), z: -yaw.cos() * flat }
+    let shot_id = g.shot_id
+    let time = g.view_time(now)
+    let draw_byte = std.f64.min(255.0, std.f64.max(0.0, (draw * 255.0 + 0.5).floor())).to_u8()
+    if !g.conn.send(.BowLoose { shot_id, origin, dir, time, draw: draw_byte }) { return }
+    g.shot_id = g.shot_id.wrapping_add(1)
+    let used = draw_byte.to_f64() / 255.0
+    let speed = amon.game.bow_speed(used)
+    let spread = amon.game.bow_spread(weapon, used, fatigue)
+    let side = if g.ui.aiming { 0.02 } else { 0.17 }
+    let hand = amon.protocol.Vec3 { x: yaw.cos() * side, y: -0.12, z: -yaw.sin() * side }
+    let aimed = amon.game.apply_spread(dir, spread, shot_id, 0)
+    g.projectiles.shoot_scaled(weapon.item, origin, aimed, hand, now, speed)
+    let patch = ground_patch(mut g.scene.world, s.x, s.y, s.z)
+    if s.grounded && s.y > patch.y + 0.12 { patch = amon.entities.Patch { y: s.y, gx: 0.0, gz: 0.0, ..patch } }
+    g.bullets.remember(weapon.item, origin, dir, true, now)
+    for e in mut g.entities {
+        e.set_patch(patch)
+        e.set_going(s.vx, s.vy, s.vz)
+        e.shoot()
+    }
+    g.hear_bow_shot(0, origin, used)
+    let chance = g.random.next() * 2.0 - 1.0
+    let scale = 0.35 + 0.65 * used
+    let kick = g.recoil.shoot(weapon.item, weapon.recoil_pitch * scale, weapon.recoil_yaw * scale, s.crouching, chance)
+    g.body.recoil(std.f64.min(weapon.recoil_pitch * scale * 9.0, 0.5), if kick < 0.0 { -1.0 } else { 1.0 })
+    g.body.blast(amon.entities.blaze_of(weapon.item).shake * scale, if kick < 0.0 { -1.0 } else { 1.0 })
+    g.cancel_bow()
+}
+
 // ——— Pasos y cuadros ———
 
 /// Metros que hay que caer para que se oiga la caída y no otro paso.
@@ -930,6 +1020,7 @@ pub fn Game.step(mut g: Game, now: f64) {
         // Un toque de saltar de antes no vale al volver.
         let _ = g.controls.take_buttons(now)
         g.controls.jumped()
+        g.cancel_bow()
         g.was_sliding = false
         g.was_climbing = false
         g.heartbeat_last = LONG_AGO
@@ -947,18 +1038,51 @@ pub fn Game.step(mut g: Game, now: f64) {
         // Con martillo o plano el clic derecho abre la rueda radial, no apunta.
         buttons &= ~amon.protocol.Button.AIM
     }
+    let before = g.fire.reload_at
+    let _ = amon.game.tick_fire(mut g.fire, mut g.ui.inventory, now)
+    g.after_fire(before, now)
+    let bow_held = g.fire.item == amon.protocol.ItemId.BOW
+    let bow_ready = bow_held
+        && g.ui.panel == .None
+        && !was.climbing
+        && g.fire.reload_at.is_none()
+        && amon.game.slot_at(g.ui.inventory, g.fire.slot).extra >= 1
+    let bow_aim = bow_ready && (buttons & amon.protocol.Button.AIM) != 0
+    let speed_scale = if bow_aim { amon.game.BOW_MOVE_FACTOR } else { 1.0 }
     g.falling = if g.predictor.state.grounded { 0.0 } else { std.f64.max(-g.predictor.state.vy, 0.0) }
-    let sent = g.predictor.step(buttons, g.controls.yaw, g.controls.pitch, mut g.scene.world, mut g.scratch)
+    let sent = g.predictor.step_scaled(buttons, g.controls.yaw, g.controls.pitch, speed_scale, mut g.scene.world, mut g.scratch)
     // Saltó (del piso o de un borde recién dejado) o se agarró: el toque ya se usó.
     let is = g.predictor.state
     if is.climbing && !was.climbing { g.controls.climbed() } else if !is.grounded && (was.grounded || is.vy > was.vy + 1.0) { g.controls.jumped() }
     if sent is .Some(input) { let _ = g.conn.send(.Input { seq: input.seq, buttons: input.buttons, yaw: input.yaw, pitch: input.pitch }) }
     g.ui.aiming = buttons & amon.protocol.Button.AIM != 0
-    let before = g.fire.reload_at
-    let _ = amon.game.tick_fire(mut g.fire, mut g.ui.inventory, now)
-    g.after_fire(before, now)
-    let clicked = g.controls.take_click()
     let s = g.predictor.state
+    if bow_held {
+        if !s.climbing && bow_aim {
+            if !g.bow_drawing {
+                g.bow_drawing = true
+                g.bow_draw = 0.0
+                g.bow_fatigue = 0.0
+                g.bow_full_since = .None
+            }
+            g.bow_draw = std.f64.min(1.0, g.bow_draw + STEP * 1000.0 / amon.game.BOW_DRAW_MS)
+            if g.bow_draw >= 1.0 {
+                let since = g.bow_full_since ?? now
+                g.bow_full_since = .Some(since)
+                g.bow_fatigue = amon.game.bow_fatigue(now - since)
+            } else {
+                g.bow_full_since = .None
+                g.bow_fatigue = 0.0
+            }
+            g.ui.bow = amon.ui.BowView { draw: g.bow_draw, fatigue: g.bow_fatigue }
+            g.ui.aiming = true
+        } else {
+            g.cancel_bow()
+        }
+    } else if g.bow_drawing || g.bow_draw > 0.0 {
+        g.cancel_bow()
+    }
+    let clicked = g.controls.take_click()
     // Trepando, las manos están en el borde.
     if s.climbing { g.ui.aiming = false } else if clicked || g.controls.using || g.wants_swing(now) { g.use_held(now, clicked) }
     if !g.was_grounded && s.grounded { g.land(g.falling) }

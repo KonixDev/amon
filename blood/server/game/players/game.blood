@@ -138,6 +138,7 @@ pub fn Game.disconnect(mut g: Game, conn: u32) {
     let .Some(i) = g.core.players.at(id) else { return }
     g.core.players.rows[i].conn = 0
     g.core.players.rows[i].buttons = 0
+    cancel_bow_draw(mut g.core, id)
     g.core.hands_off(id)
     guest_left(mut g.core, id)
     // El que corta y vuelve recupera su fila entera, menos los poderes.
@@ -212,7 +213,7 @@ priv fn Game.receive(mut g: Game, conn: u32, data: Vec<u8>, now_ms: f64) {
             g.core.sessions.rows[s].last_seq = seq
             if !allowed { return }
         }
-        .Fire { shot_id, .. } => {
+        .Fire { shot_id, .. } | .BowLoose { shot_id, .. } => {
             // El número avanza aunque el tiro no valga: así los dos lados cuentan siempre igual.
             if shot_id != g.core.sessions.rows[s].next_shot {
                 rejected = amon.protocol.ActionCode.INVALID
@@ -285,6 +286,9 @@ priv fn Game.enter(mut g: Game, conn: u32, identity: str, wanted: str) {
     let .Some(s) = g.core.sessions.at(conn) else { return }
     g.core.players.rows[i].last_input_at = g.core.time
     g.core.players.rows[i].heal_at = .None
+    g.core.players.rows[i].bow_aim_started = .None
+    g.core.players.rows[i].bow_last_draw_sent = 0
+    g.core.players.rows[i].bow_draw_sent_at = -1.0e9
     g.core.players.rows[i].claim_state = 255
     g.core.players.rows[i].history.clear()
     g.core.players.rows[i].geiger = Geiger {}
@@ -443,6 +447,7 @@ priv fn Game.run_queue(mut g: Game, conn: u32) {
         }
         let code = if q.rejected == ACCEPTED { g.act(player, q.message, q.at) } else { q.rejected }
         settle_loading(mut g.core, player, q.at)
+        sync_bow_draw(mut g.core, player, q.at)
         g.core.send_to(conn, .ActionResult { action: q.message.id(), code })
     }
     queue.clear()
@@ -459,7 +464,11 @@ priv fn Game.move_body(mut g: Game, player: u32, message: amon.protocol.ClientMe
     // El protocolo deja pasar un pelo más que π/2; `Snapshot` no.
     g.core.players.rows[i].pitch = std.f64.max(-std.f64.HALF_PI, std.f64.min(std.f64.HALF_PI, pitch))
     g.core.players.rows[i].buttons = buttons
-    amon.sim.step_player(mut g.core.players.rows[i].state, amon.sim.PlayerInput { buttons, yaw, pitch }, TICK_SEC, mut g.core.terrain, mut g.core.scratch)
+    settle_fire(mut g.core, player, at)
+    sync_bow_draw(mut g.core, player, at)
+    let speed_scale = if g.core.players.rows[i].bow_aim_started.is_some() { amon.game.BOW_MOVE_FACTOR } else { 1.0 }
+    amon.sim.step_player_scaled(mut g.core.players.rows[i].state, amon.sim.PlayerInput { buttons, yaw, pitch }, TICK_SEC, speed_scale, mut g.core.terrain, mut g.core.scratch)
+    if g.core.players.rows[i].state.climbing { cancel_bow_draw(mut g.core, player) }
 }
 
 /// Recarga que venció o arma que cambió: avisa solo si tocó algo.
@@ -474,7 +483,7 @@ priv fn settle_fire(mut g: Core, player: u32, at: f64) {
 /// Tirar, golpear, recargar, usar un objeto o construir (también con el martillo).
 priv fn keeps_hands_busy(m: amon.protocol.ClientMessage) -> bool {
     match m {
-        .Fire { .. } | .Swing { .. } | .SwingStart | .Reload | .UseItem { .. } | .Drink { .. } => true
+        .Fire { .. } | .BowLoose { .. } | .Swing { .. } | .SwingStart | .Reload | .UseItem { .. } | .Drink { .. } => true
         .Build { .. } | .Upgrade { .. } | .Repair { .. } | .Demolish { .. } => true
         _ => false
     }
@@ -511,6 +520,7 @@ priv fn Game.act(mut g: Game, player: u32, message: amon.protocol.ClientMessage,
     if keeps_hands_busy(message) { stop_forcing(mut g.core, player) }
     match message {
         .Fire { shot_id, origin, dir, time } => fire(mut g.core, player, shot_id, origin, dir, time, at)
+        .BowLoose { shot_id, origin, dir, time, draw } => bow_loose(mut g.core, player, shot_id, origin, dir, time, draw, at)
         .Swing { yaw, pitch, time } => {
             g.core.players.rows[i].heal_at = .None
             swing(mut g.core, player, yaw, pitch, time, at)
@@ -648,6 +658,7 @@ priv fn Game.step_body(mut g: Game, player: u32, elapsed: f64) {
             }
         }
         settle_fire(mut g.core, player, now)
+        sync_bow_draw(mut g.core, player, now)
         finish_healing(mut g.core, player)
         step_crafting(mut g.core, player, elapsed)
         close_if_far(mut g.core, player)
