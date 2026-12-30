@@ -107,7 +107,7 @@ def railing(s, points, high=1.0, r=0.022, gap=1.3, mat=PAINT, tint=(0.82, 0.80, 
             n = max(1, round(d.length / 1.9)) if abs((s.M.to_3x3() @ d.normalized()).y) > 0.1 else 1
             for i in range(n):
                 q = a + d * ((i + 0.5) / n)
-                s.solid((q.x, m.y + high / 2 if n == 1 else q.y + high / 2, q.z), (0.08, high, d.length / n + 0.04), math.atan2(d.x, d.z))
+                s.solid((q.x, m.y + high / 2 if n == 1 else q.y + high / 2, q.z), (0.08, high, d.length / n + 0.04), math.atan2(d.x, d.z), open=True)
 
 
 # --- cabos, redes y lonas -------------------------------------------------------------------------------------------------
@@ -270,14 +270,25 @@ def container(s, x, z, yaw, tint, y=0.0, length=6.06, open_end=False, tilt=0.0, 
         if open_end and solid:
             s.solid((-e * leaf / 2, H / 2, 0), (leaf, H, 0.08))
         s.pop()
+    dz_y = abs((s.M.to_3x3() @ Vector((0, 0, 1))).y)
+    dx_y = abs((s.M.to_3x3() @ Vector((1, 0, 0))).y)
+    nz = 3 if dz_y * (L / 2) > 0.25 else (2 if dz_y * (L / 2) > 0.12 else 1)
+    nx = 2 if dx_y * (W / 2) > 0.15 else 1
     if solid and open_end:
         for e in (-1, 1):
-            s.solid((e * (W / 2 - 0.05), H / 2, 0), (0.12, H, L))
-        s.solid((0, H / 2, L / 2 - 0.05), (W, H, 0.12))
-        s.solid((0, H - 0.06, 0), (W, 0.12, L))
-        s.solid((0, 0.05, 0), (W, 0.2, L))
+            for k in range(nz):
+                zk = -L / 2 + L * (k + 0.5) / nz
+                s.solid((e * (W / 2 - 0.05), H / 2, zk), (0.12, H, L / nz))
+        for i in range(nx):
+            xi = -W / 2 + W * (i + 0.5) / nx
+            s.solid((xi, H / 2, L / 2 - 0.05), (W / nx, H, 0.12))
+        cells(s, (-W / 2, H - 0.12, -L / 2), (W / 2, H, L / 2), (nx, 1, nz))
+        cells(s, (-W / 2, -0.05, -L / 2), (W / 2, 0.15, L / 2), (nx, 1, nz))
     elif solid:
-        s.solid((0, H / 2, 0), (W, H, L))
+        if nx > 1 or nz > 1:
+            cells(s, (-W / 2, 0.0, -L / 2), (W / 2, H, L / 2), (nx, 1, nz))
+        else:
+            s.solid((0, H / 2, 0), (W, H, L))
     s.pop()
 
 
@@ -322,7 +333,20 @@ def boat(s, length=4.4, beam=1.6, deep=0.62, paint=(0.40, 0.58, 0.66), band=(0.8
         for a, b in zip(line, line[1:]):
             s.beam(a, b, 0.035, 0.03, TIMBER, (0.75, 0.7, 0.62), NEAR)
     if solid:
-        s.solid((0, deep * 0.55, 0.25), (beam * 0.92, deep * 1.05, length * 0.80))
+        dz_y = abs((s.M.to_3x3() @ Vector((0, 0, 1))).y)
+        dx_y = abs((s.M.to_3x3() @ Vector((1, 0, 0))).y)
+        nz = 2 if dz_y * (length / 2) > 0.12 else 1
+        nx = 2 if dx_y * (beam / 2) > 0.10 else 1
+        if nz > 1 or nx > 1:
+            body_l = length * 0.80
+            body_w = beam * 0.92
+            for i in range(nx):
+                xi = -body_w / 2 + body_w * (i + 0.5) / nx
+                for k in range(nz):
+                    zk = 0.25 - body_l / 2 + body_l * (k + 0.5) / nz
+                    s.solid((xi, deep * 0.55, zk), (body_w / nx, deep * 1.05, body_l / nz))
+        else:
+            s.solid((0, deep * 0.55, 0.25), (beam * 0.92, deep * 1.05, length * 0.80))
         s.solid((0, deep * 0.72, -length * 0.38), (beam * 0.5, deep * 1.3, length * 0.24))
 
 
@@ -396,11 +420,36 @@ def trunk(s, a, b, r0=0.3, r1=0.2, sides=14, solid=True, tint=(0.85, 0.80, 0.72)
                 s.solid(c, (r * 2, r * 2, flat / bits + 0.04), yaw)
 
 
-def mound(s, fn, nu, nv, mat="rock_quarry", tint=(0.62, 0.50, 0.38), lods=BOTH):
-    """Tierra o arena suelta: `fn(u, v)` de 0 a 1, vista de arriba."""
+def mound(s, fn, nu, nv, mat="rock_quarry", tint=(0.62, 0.50, 0.38), lods=BOTH, solid=False):
+    """Tierra o arena suelta: `fn(u, v)` de 0 a 1, vista de arriba.
+    `solid`: `False` (default), `True` (grilla automática en XZ) o `(nx, nz)` para emitir cajas de choque del montículo."""
     for lod in lods:
         a, b = (nu, nv) if lod == 0 else (max(3, nu // 3), max(3, nv // 3))
         us, vs = [i / a for i in range(a + 1)], [k / b for k in range(b + 1)]
         p, q, r = Vector(fn(0.5, 0.5)), Vector(fn(0.55, 0.5)), Vector(fn(0.5, 0.55))
         surf(s, fn, us, vs, mat, lambda u, v, w: [c * (0.82 + 0.5 * fbm((w.x * 0.8, w.y, w.z * 0.8), 3)) for c in tint], (lod,),
              lambda u, v, w: (w.x * UV, w.z * UV + w.y * 0.3), flip=(q - p).cross(r - p).y < 0)
+    if solid:
+        su, sv = max(6, min(20, nu)), max(6, min(20, nv))
+        pts = [Vector(fn(i / su, k / sv)) for i in range(su + 1) for k in range(sv + 1)]
+        x0, x1 = min(pt.x for pt in pts), max(pt.x for pt in pts)
+        z0, z1 = min(pt.z for pt in pts), max(pt.z for pt in pts)
+        y_base = min(pt.y for pt in pts)
+        if isinstance(solid, tuple):
+            nx, nz = max(1, int(solid[0])), max(1, int(solid[1]))
+        else:
+            nx = max(1, min(4, round((x1 - x0) / 2.0)))
+            nz = max(1, min(4, round((z1 - z0) / 2.0)))
+        dx, dz = (x1 - x0) / nx, (z1 - z0) / nz
+        if dx > 0.05 and dz > 0.05:
+            for ix in range(nx):
+                cx0, cx1 = x0 + ix * dx, x0 + (ix + 1) * dx
+                for iz in range(nz):
+                    cz0, cz1 = z0 + iz * dz, z0 + (iz + 1) * dz
+                    ys = [pt.y for pt in pts if cx0 - 1e-4 <= pt.x <= cx1 + 1e-4 and cz0 - 1e-4 <= pt.z <= cz1 + 1e-4]
+                    if not ys:
+                        continue
+                    top_y = max(ys) * 0.75 + (sum(ys) / len(ys)) * 0.25
+                    h = top_y - y_base
+                    if h > 0.12:
+                        s.solid(((cx0 + cx1) / 2, y_base + h / 2, (cz0 + cz1) / 2), (dx, h, dz))

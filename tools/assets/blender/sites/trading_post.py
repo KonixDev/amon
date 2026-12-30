@@ -191,12 +191,16 @@ for sx in (-1, 1):
     s.pop()
     s.lantern(sx * 4.6, 4.1, -20.7, reach=16.0)
     s.beam((sx * 5.6, 3.2, -20.6), (sx * 5.6, 5.5, -20.6), 0.16, 0.16, "timber_dark")
+    s.solid((sx * 5.6, 4.35, -20.6), (0.18, 2.3, 0.18))
     # Hoja del portón, abierta contra el cerco.
     s.push(sx * 5.55, 0, -21.6, 0.0)
     s.pop()
 s.beam((-5.7, 5.45, -20.6), (5.7, 5.45, -20.6), 0.2, 0.22, "timber_dark")
+s.solid((0, 5.45, -20.6), (11.4, 0.22, 0.22))
 s.beam((-5.7, 4.55, -20.6), (5.7, 4.55, -20.6), 0.14, 0.16, "timber_dark")
+s.solid((0, 4.55, -20.6), (11.4, 0.16, 0.16))
 s.box((0, 5.0, -20.62), (5.6, 0.84, 0.07), "whitewash", (1.0, 0.95, 0.80), BOTH, step=0.4)
+s.solid((0, 5.0, -20.62), (5.6, 0.84, 0.10))
 # Dos manos que cambian: dos flechas enfrentadas, sin letras.
 for d, y in ((1, 5.17), (-1, 4.83)):
     s.box((0, y, -20.67), (2.6, 0.11, 0.02), "timber_dark", (0.34, 0.10, 0.07), BOTH)
@@ -233,6 +237,8 @@ for n, (cx, tint, chunk) in enumerate(STALLS):
     s.box((0, 0.0, ribbed_from / 2), (CL - 0.3, 0.045, 1.75), "metal_painted", tint, BOTH, step=0.5)
     for k in range(17):
         s.box((-hx + 0.36 + k * 0.335, 0.035, ribbed_from / 2), (0.14, 0.03, 1.72), "metal_painted", [c * 1.08 for c in tint], NEAR, step=0.9)
+    for k in range(3):
+        s.solid((0, 0.01, -1.75 * (k + 0.5) / 3), (CL - 0.3, 0.10, 1.75 * math.cos(0.16) / 3 + 0.02))
     s.pop()
     for sx in (-1, 1):
         s.beam((sx * (hx - 0.3), 1.06, -hz - 0.05), (sx * (hx - 0.3), CH + 0.16, -hz - 1.6), 0.05, 0.05, "metal_rust")
@@ -290,6 +296,7 @@ for n, (cx, tint, chunk) in enumerate(STALLS):
         s.tube((1.46, 1.66, -hz + 0.08), (1.46, 1.66, -hz + 0.18), 0.14, sides=18, mat="metal_painted", tint=(0.86, 0.84, 0.76))
     # Cartel de arriba, con la figura de lo que se vende.
     s.box((0, CH + 0.42, -hz + 0.1), (2.3, 0.80, 0.06), "whitewash", (1.0, 0.95, 0.80), BOTH, step=0.4)
+    s.solid((0, CH + 0.42, -hz + 0.1), (2.3, 0.80, 0.08))
     for x in (-0.95, 0.95):
         s.box((x, CH + 0.2, -hz + 0.16), (0.08, 0.9, 0.08), "timber_dark", lods=BOTH)
     z = -hz + 0.055
@@ -342,7 +349,9 @@ for i in range(11):
     s.box((-1.5 + i * 0.3, 0.58, -1.16), (0.285, 0.86, 0.03), "planks_weathered", s.tint(0.14, 0.85), BOTH if i % 3 == 0 else NEAR)
 s.solid((0, 0.55, -1.18), (3.4, 1.04, 0.5))
 s.sheet_roof((-2.0, 2.95, 1.95), (4.0, 0, 0), (0, -0.40, -4.1), missing=0.0, rust=0.5)
-s.solid((0, 2.75, -0.1), (3.9, 0.12, 4.1))
+for k in range(4):
+    t = (k + 0.5) / 4
+    s.solid((0, 2.95 - 0.40 * t, 1.95 - 4.1 * t), (4.0, 0.12, 4.1 / 4 + 0.02))
 for x in (-1.72, 1.72):
     s.beam((x, 2.92, 1.8), (x, 2.55, -1.95), 0.08, 0.12, "timber_dark")
 s.lantern(0.95, 2.05, -1.5, reach=11.0)
@@ -383,7 +392,9 @@ for x in (16.2, 23.0):
 for z in (-12.0, -7.0, -2.0):
     s.beam((15.8, 2.72, z), (23.4, 3.38, z), 0.12, 0.18, "timber_dark")
 s.sheet_roof((23.7, 3.55, -12.6), (0, 0, 11.2), (-8.4, -0.74, 0), rust=0.45)
-s.solid((19.6, 3.14, -7.0), (8.0, 0.10, 11.0))
+for k in range(6):
+    t = (k + 0.5) / 6
+    s.solid((23.7 - 8.4 * t, 3.55 - 0.74 * t, -7.0), (8.4 / 6 + 0.02, 0.15, 11.2))
 s.lantern(18.0, 2.35, -9.4, reach=12.0)
 s.lantern(18.0, 2.35, -4.6, reach=12.0)
 for y in (0.95, 1.6):

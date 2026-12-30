@@ -118,8 +118,52 @@ def plank_wall(s, a, b, y0, y1, holes=(), top=None, wide=0.21, thick=0.035, mat=
             for x in (h[0], h[2]):
                 s.box((x, (max(h[1], y0) + h[3]) / 2, 0), (0.08, h[3] - max(h[1], y0), thick + 0.07), trim, lods=NEAR)
     if solid:
-        for x0, lo, x1, hi in rects(L, y0, y1, holes):
-            s.solid(((x0 + x1) / 2, (lo + hi) / 2, 0), (x1 - x0, hi - lo, 0.12))
+        if top is None:
+            for x0, lo, x1, hi in rects(L, y0, y1, holes):
+                s.solid(((x0 + x1) / 2, (lo + hi) / 2, 0), (x1 - x0, hi - lo, 0.12))
+        else:
+            step = min(wide, 0.15)
+            n_s = max(2, math.ceil(L / step))
+            xs = sorted({0.0, L, *(L * i / n_s for i in range(1, n_s)), *(min(max(x, 0.0), L) for h in holes for x in (h[0], h[2]))})
+            ys = [max(y0, roof(x)) for x in xs]
+            y_min, y_max = min(ys), max(ys)
+            if y_min - y0 > 0.04:
+                for x0, lo, x1, hi in rects(L, y0, y_min, holes):
+                    s.solid(((x0 + x1) / 2, (lo + hi) / 2, 0), (x1 - x0, hi - lo, 0.12))
+            if y_max - y_min > 0.05:
+                bands = max(1, min(6, math.ceil((y_max - y_min) / 0.4)))
+                for k in range(bands):
+                    b0 = lerp(y_min, y_max, k / bands)
+                    b1 = lerp(y_min, y_max, (k + 1) / bands)
+                    bm = (b0 + b1) / 2
+                    top_lo = max(y0, b0)
+                    if b1 - top_lo <= 0.04:
+                        continue
+                    runs = []
+                    for x0, x1 in zip(xs, xs[1:]):
+                        if x1 - x0 < 1e-4:
+                            continue
+                        t0, t1 = max(y0, roof(x0)), max(y0, roof(x1))
+                        tm = max(y0, roof((x0 + x1) / 2))
+                        if t0 >= bm and t1 >= bm:
+                            seg = (x0, x1)
+                        elif t0 >= bm or t1 >= bm:
+                            xc = lerp(x0, x1, (bm - t0) / (t1 - t0))
+                            seg = (x0, xc) if t0 >= bm else (xc, x1)
+                        elif tm >= bm:
+                            seg = (x0, x1)
+                        else:
+                            continue
+                        if runs and abs(runs[-1][1] - seg[0]) < 1e-3:
+                            runs[-1] = (runs[-1][0], seg[1])
+                        else:
+                            runs.append(seg)
+                    for xa, xb in runs:
+                        if xb - xa <= 0.04:
+                            continue
+                        local_holes = [(max(0.0, h[0] - xa), h[1], min(xb - xa, h[2] - xa), h[3]) for h in holes if h[2] > xa and h[0] < xb and h[3] > top_lo and h[1] < b1]
+                        for rx0, rlo, rx1, rhi in rects(xb - xa, top_lo, b1, local_holes):
+                            s.solid((xa + (rx0 + rx1) / 2, (rlo + rhi) / 2, 0), (rx1 - rx0, rhi - rlo, 0.12))
     s.pop()
 
 
@@ -136,7 +180,7 @@ def rail(s, points, y, high=1.0, gap=1.4, solid=True, mat=DARK, size=0.08, mids=
             q = high * (k + 1) / (mids + 1)
             s.beam((0, q, 0.03), (L, q + s.rng.uniform(-0.03, 0.03), 0.03), size * 0.5, size, mat, lods=BOTH if k == 0 else NEAR)
         if solid:
-            s.solid((L / 2, high / 2, 0), (L, high, 0.08))
+            s.solid((L / 2, high / 2, 0), (L, high, 0.08), open=True)
         s.pop()
 
 
@@ -162,7 +206,7 @@ def stairs(s, x, y, z, yaw, n, rise, run, wide, rails=(1, 1), mat=PLANK, frame=D
         k = max(1, round(far / 0.9))
         for i in range(k):
             lo, hi = rise + (up - rise) * i / k, rise + (up - rise) * (i + 1) / k
-            s.solid((q, (lo + hi + 0.75) / 2, -far * (i + 0.5) / k), (0.07, hi - lo + 0.95, far / k))
+            s.solid((q, (lo + hi + 0.75) / 2, -far * (i + 0.5) / k), (0.07, hi - lo + 0.95, far / k), open=True)
     s.pop()
 
 
@@ -416,7 +460,10 @@ def dry_tree(s, x, z, high, r, spread=0.5, limbs=9, start=0.3, rise=0.6, solid=T
             g = f + (d + Vector((R.uniform(-1, 1), R.uniform(-0.1, 0.7), R.uniform(-1, 1))) * 0.8).normalized() * size * R.uniform(0.2, 0.42)
             s.tube(f, g, q * 0.32, 0.008, sides=3, mat="bark_log", tint=tint, caps=False, lods=NEAR)
     if solid:
-        s.solid((x, 1.4, z), (r * 1.7, 3.0, r * 1.7))
+        trunk_h = max(3.0, high * 0.85)
+        cx = (pts[0].x + pts[4].x) / 2
+        cz = (pts[0].z + pts[4].z) / 2
+        s.solid((cx, trunk_h / 2 - 0.1, cz), (r * 1.6, trunk_h, r * 1.6))
 
 
 def stump(s, x, z, r=0.3, h=0.42, axe=False, solid=True):
@@ -473,7 +520,7 @@ def poles(s, points, high=1.25, bars=3, gap=2.2, solid=True, gone=(), mat="bark_
                     drop = -0.5 * y if s.rng.random() < 0.08 else 0.0
                     s.tube((L * i / n - 0.12, y + s.rng.uniform(-0.05, 0.05), 0.09), (L * (i + 1) / n + 0.12, y + s.rng.uniform(-0.05, 0.05) + drop, 0.09), 0.052, 0.040, sides=5, mat=mat, tint=tint, lods=BOTH if k == bars - 1 else NEAR, caps=False)
             if solid:
-                s.solid((L / 2, high / 2, 0.05), (L, high, 0.16))
+                s.solid((L / 2, high / 2, 0.05), (L, high, 0.16), open=True)
         s.pop()
 
 
@@ -489,7 +536,7 @@ def table(s, x, y, z, w=1.4, d=0.75, h=0.78, yaw=0.0, base=0.9, solid=True, benc
             s.box((sx * (w / 2 - 0.09), h / 2 - 0.02, sz * (d / 2 - 0.08)), (0.07, h - 0.04, 0.07), DARK, lods=NEAR)
         s.box((sx * (w / 2 - 0.09), h - 0.09, 0), (0.04, 0.09, d - 0.16), DARK, lods=NEAR)
     if solid:
-        s.solid((0, h / 2, 0), (w, h, d))
+        s.solid((0, h - 0.04, 0), (w, 0.08, d))
     s.pop()
 
 
@@ -642,14 +689,22 @@ def tyre(s, x, y, z, r=0.42, w=0.24, yaw=0.0, lying=False, hub=PAINT, hub_tint=(
     s.pop()
 
 
-def gable_solid(s, a, b, y0, eave, peak, steps=3, thick=0.12):
-    """Choque del triángulo de un hastial de `a` a `b` (x, z): escalones hasta la cumbrera."""
+def gable_solid(s, a, b, y0, eave, peak, steps=3, thick=0.12, holes=()):
+    """Choque del triángulo de un hastial de `a` a `b` (x, z): escalones hasta la cumbrera. `holes` = (x0, y0, x1, y1) locales."""
     L = math.hypot(b[0] - a[0], b[1] - a[1])
     s.push(a[0], 0, a[1], heading(a, b))
     for k in range(steps):
-        lo, hi = lerp(eave, peak, k / steps), lerp(eave, peak, (k + 1) / steps)
+        lo, hi = max(lerp(eave, peak, k / steps), y0), lerp(eave, peak, (k + 1) / steps)
+        if hi - lo <= 0.04:
+            continue
         w = L * (1 - (k + 0.5) / steps)
-        s.solid((L / 2, (max(lo, y0) + hi) / 2, 0), (w, hi - max(lo, y0), thick))
+        if not holes:
+            s.solid((L / 2, (lo + hi) / 2, 0), (w, hi - lo, thick))
+        else:
+            sx0, sx1 = (L - w) / 2, (L + w) / 2
+            local_holes = [(max(0.0, h[0] - sx0), h[1], min(w, h[2] - sx0), h[3]) for h in holes if h[2] > sx0 and h[0] < sx1 and h[3] > lo and h[1] < hi]
+            for rx0, rlo, rx1, rhi in rects(w, lo, hi, local_holes):
+                s.solid((sx0 + (rx0 + rx1) / 2, (rlo + rhi) / 2, 0), (rx1 - rx0, rhi - rlo, thick))
     s.pop()
 
 

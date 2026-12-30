@@ -135,7 +135,7 @@ s.window((-C + 1.2, C), (-C + 3.6, C), FLOOR + 1.1, FLOOR + 2.0, cols=4, broken=
 for x in (-C, C):
     for a, b in ((0.6, 2.2), (2.6, 4.2)):
         s.window((x, -C + a), (x, -C + b), FLOOR + 1.0, FLOOR + 2.0, cols=3, broken=0.55)
-s.plank_door((-C + 3.38, -C - 0.02), 0.94, 2.04, 1.95 + math.pi / 2 - 0.25, y=FLOOR, solid=False)
+s.plank_door((-C + 3.38, -C - 0.02), 0.94, 2.04, 1.95 + math.pi / 2 - 0.25, y=FLOOR, solid=True)
 for sx in (-1, 1):
     for sz in (-1, 1):
         s.box((sx * C, FLOOR + 1.2, sz * C), (0.16, 2.4, 0.16), DARK, lods=BOTH, step=3)
@@ -154,7 +154,19 @@ for i in range(4):
     x = -3.65 + 1.82 * i
     for e in (-1, 1):
         tin(s, (x, RIDGE + 0.19, 0), (0, -0.10, e * 0.22), (1.88, 0, 0), "corrugated_grey", s.tint(0.1, 0.8))
-roof_solid(s, (0, 0), 7.2, OVER, RIDGE - fall * OVER, RIDGE, steps=5, thick=0.2)
+# Choque del techo en 4 escalones por faldón (2 en fila alta y 2 en fila baja), respetando las 2 chapas faltantes: (6, 1) en e>0 y (1, 1) en e<0.
+for k in range(4):
+    t = (k + 0.5) / 4
+    y = lerp(RIDGE, RIDGE - fall * OVER, t) - 0.2 / 2 + 0.05
+    w = OVER / 4 + 0.03
+    for e in (-1, 1):
+        z = e * OVER * t
+        if k < 2:
+            s.solid((0, y, z), (7.2, 0.2, w))
+        else:
+            gap = (1.24, 2.00) if e > 0 else (-2.76, -2.00)
+            for x0, x1 in ((-3.6, gap[0]), (gap[1], 3.6)):
+                s.solid(((x0 + x1) / 2, y, z), (x1 - x0, 0.2, w))
 
 # --- Adentro -----------------------------------------------------------------------------------------------------------------------
 s.chunk("c04")
@@ -249,9 +261,22 @@ s.beam((0, 0, 1.40), (0.35, 0.95, 1.30), 0.06, 0.06, DARK, lods=NEAR)
 s.beam((0, 1.86, -1.55), (0, 1.80, 0.1), 0.05, 0.05, DARK, lods=NEAR)
 for e in (-1, 1):
     cable(s, (0, 1.85, -1.5), (e * 0.7, 0.02, -2.6), 0.03, 0.01, 2, PLANK, (0.8, 0.7, 0.5))
-    # Las faldas chocan en dos escalones: por el frente se entra.
-    s.solid((e * 1.22, 0.24, 0), (0.24, 0.48, 3.0))
-    s.solid((e * 0.98, 0.68, 0), (0.22, 0.42, 3.0))
+# Choque de la carpa: faldón izquierdo intacto, derecho partido alrededor de la rasgadura (z in [-0.50, 0.35], v in [0.25, 0.85]) y cumbrera escalonada.
+s.solid((-1.18, 0.24, 0.0), (0.34, 0.48, 3.0))
+s.solid((-0.80, 0.65, -0.625), (0.46, 0.42, 1.75))
+s.solid((-0.80, 0.54, 0.875), (0.46, 0.30, 1.25))
+s.solid((-0.41, 1.12, -0.625), (0.38, 0.56, 1.75))
+s.solid((-0.41, 0.88, 0.875), (0.38, 0.44, 1.25))
+s.solid((1.18, 0.24, -1.00), (0.34, 0.48, 1.00))
+s.solid((0.80, 0.65, -1.00), (0.46, 0.42, 1.00))
+s.solid((0.41, 1.12, -1.00), (0.38, 0.56, 1.00))
+s.solid((1.25, 0.11, -0.075), (0.22, 0.22, 0.85))
+s.solid((1.18, 0.24, 0.925), (0.34, 0.48, 1.15))
+s.solid((0.80, 0.54, 0.925), (0.47, 0.30, 1.15))
+s.solid((0.40, 0.88, 0.925), (0.36, 0.44, 1.15))
+s.solid((0.0, 1.61, -0.625), (0.52, 0.46, 1.75))
+s.solid((0.0, 1.31, 0.575), (0.52, 0.50, 0.65))
+s.solid((0.0, 1.04, 1.20), (0.52, 0.32, 0.60))
 s.solid((0, 0.55, 1.25), (1.9, 1.1, 0.4))
 s.box((0, 0.015, -0.1), (2.2, 0.03, 2.9), CANVAS, (0.42, 0.40, 0.32), BOTH, step=1.5)
 s.spot((0, 0.03, -0.55), 0.0, 0)

@@ -119,7 +119,9 @@ for a, b in (((-4.7, 3.0, -4.6), (-2.6, 0.25, -6.9)), ((-4.3, 0.5, -7.4), (-1.9,
 mound(s, -3.75, -5.7, 1.25, 1.75, 0.85, "stone_rubble", (0.85, 0.82, 0.78), seed=4.0, sides=14, rings=4)
 rubble(s, -3.6, -5.6, 1.7, 14, 0.48, 0.12)
 tin(s, (-4.4, 0.95, -6.6), (0.9, 0.05, 0.25), (0.5, -0.45, 2.0), "corrugated_rust")
+s.solid((-3.70, 0.75, -5.48), (0.92, 0.36, 2.0), 0.245)
 tin(s, (-3.3, 0.35, -4.2), (0.84, 0.28, 0.1), (0.2, -0.25, 1.7), "corrugated_rust")
+s.solid((-2.78, 0.36, -3.30), (0.85, 0.28, 1.70), 0.117)
 rubble(s, 1.7, -1.7, 1.6, 16, 0.55, 0.0)
 rubble(s, 2.7, -1.5, 1.2, 9, 0.42, 0.0)
 
@@ -220,6 +222,7 @@ lathe(s, [(0.50, BELL + 1.90), (0.46, BELL + 2.0), (0.36, BELL + 2.18), (0.31, B
 lathe(s, [(0.50, BELL + 1.90), (0.43, BELL + 1.95), (0.30, BELL + 2.40), (0.01, BELL + 2.5)], IRON, 18, (0.4, 0.38, 0.3), BOTH, inside=True)
 s.tube((0, BELL + 2.45, 0), (0.04, BELL + 1.86, 0), 0.022, sides=6, mat=IRON, lods=NEAR)
 lathe(s, [(0.01, BELL + 1.78), (0.07, BELL + 1.85), (0.01, BELL + 1.92)], IRON, 9, (0.7, 0.65, 0.6), NEAR, center=(0.04, 0))
+s.solid((0, BELL + 2.26, 0), (0.82, 0.72, 0.82))
 s.pop()
 s.tube((TX + 0.34, TT - 0.3, TZ), (TX + 0.30, BELL, TZ + 0.2), 0.016, sides=5, mat=PLANK, tint=(0.85, 0.72, 0.5), caps=False, lods=NEAR)
 s.tube((TX, BELL - 0.1, TZ), (TX + 0.05, 1.0, TZ + 0.05), 0.018, sides=5, mat=PLANK, tint=(0.85, 0.72, 0.5), caps=False)
@@ -262,8 +265,14 @@ for face in range(4):
             s.poly([p - out * 0.02 for p in pts], -out, uv, "corrugated_rust", [x * 0.7 for x in tone])
     s.beam(Vector((TX, B0 - 0.08, TZ)) + (f + g) * (HW - 0.08), APEX - Vector((0, 0.1, 0)), 0.10, 0.12, DARK)
     s.beam(Vector((TX, B0 - 0.05, TZ)) + f * (HW - 0.1), APEX - Vector((0, 0.15, 0)), 0.08, 0.10, DARK, lods=NEAR)
-s.solid((TX, TT + 0.35, TZ), (4.4, 0.5, 4.4))
-s.solid((TX, TT + 1.4, TZ), (2.4, 1.6, 2.4))
+# Paneles de la aguja solo donde hay chapa: la cara este (+X, mitad +Z) está arrancada y deja pasar balas.
+s.solid((TX, 10.90, TZ - 1.85), (3.70, 1.10, 0.24))
+s.solid((TX, 10.90, TZ + 1.85), (3.70, 1.10, 0.24))
+s.solid((TX - 1.85, 10.90, TZ), (0.24, 1.10, 3.70))
+s.solid((TX + 1.85, 10.90, TZ - 1.05), (0.24, 1.10, 1.60))
+s.solid((TX, 12.05, TZ - 0.45), (1.80, 1.20, 0.90))
+s.solid((TX, 12.05, TZ + 0.85), (1.80, 1.20, 0.20))
+s.solid((TX - 0.85, 12.05, TZ + 0.45), (0.20, 1.20, 0.90))
 s.push(TX, 12.85, TZ, 0.0, 0.05, -0.10)
 s.beam((0, 0, 0), (0, 1.45, 0), 0.07, 0.07, IRON, lods=BOTH)
 s.beam((-0.42, 0.98, 0), (0.42, 0.98, 0), 0.07, 0.07, IRON, lods=BOTH)
@@ -317,6 +326,8 @@ masonry(s, (-1.525, -1.575), (-1.525, 1.575), -0.1, H, (), 0.35, "plaster_damp",
 masonry(s, (1.525, -1.575), (1.525, 1.575), -0.1, H, [(1.3, 1.7, 1.85, 2.25)], 0.35, "plaster_damp", PALE, 0.9, caps=(False, False))
 s.box((0, H + 0.09, 0), (3.8, 0.20, 4.3), TRIM, lods=BOTH, step=1.5)
 s.solid((0, H + 0.25, 0), (3.6, 0.5, 4.1))
+s.solid((0, H + 0.64, 0), (1.82, 0.28, 4.1))
+s.solid((0, H + 0.92, 0), (0.68, 0.28, 4.1))
 for e in (-1, 1):
     pts = [(-1.8, H + 0.19, e * 2.0), (1.8, H + 0.19, e * 2.0), (0, H + 1.0, e * 2.0)]
     s.poly(pts, (0, 0, e), [(p[0] * UV, p[1] * UV) for p in pts], "plaster_damp", PALE)
@@ -411,7 +422,7 @@ for i in range(6):
     s.tube((0.05 + i * 0.19, 0.05, 0), (0.05 + i * 0.19, 1.75 + 0.12 * math.sin(i * 0.6), 0), 0.015, sides=5, mat=IRON, lods=BOTH if i % 2 == 0 else NEAR)
 for y in (0.2, 1.0, 1.65):
     s.beam((0.02, y, 0), (1.05, y, 0), 0.025, 0.05, IRON, lods=BOTH)
-s.solid((0.53, 0.9, 0), (1.06, 1.8, 0.06))
+s.solid((0.53, 0.9, 0), (1.06, 1.8, 0.06), open=True)
 s.pop()
 # Camino de lajas hasta la puerta.
 for i in range(9):
