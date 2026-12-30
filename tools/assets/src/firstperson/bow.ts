@@ -461,7 +461,8 @@ async function buildGeometry(raw: RawPart[], arrow: RawPart[], arrowOffset: Vect
     }, (p) => {
       if (stringy && Math.abs(p.x) < 0.006 && p.z > 0.02) {
         const k = Math.max(0, Math.min(1, (p.y + 0.06) / 0.12))
-        return [joint.string_up, 1 - k, joint.string_down, k, 0, 0, 0, 0]
+        // La mitad de arriba va con `string_up`, que se ancla en la punta superior; la de abajo con `string_down`.
+        return [joint.string_up, k, joint.string_down, 1 - k, 0, 0, 0, 0]
       }
       if (p.y > 0.11) {
         const k = Math.max(0, Math.min(1, (p.y - 0.11) / 0.14))
