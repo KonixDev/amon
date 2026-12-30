@@ -77,6 +77,30 @@ priv fn golden_same_shapes(a: Vec<amon.sim.Collider>, mut c: amon.golden.Case) -
     true
 }
 
+/// Piezas cuya altura en `piece_def` Blood ajusta al modelo cerrado real (`pieces_tests.blood`, `blood/CONTRATOS.md`).
+priv fn golden_def_changed(piece: u8) -> bool {
+    piece == amon.protocol.PieceKind.SCRAP_CRATE
+        || piece == amon.protocol.PieceKind.MILITARY_CRATE
+        || piece == amon.protocol.PieceKind.ELITE_CRATE
+        || piece == amon.protocol.PieceKind.LOCKED_CRATE
+}
+
+/// Piezas cuyo `piece_volumes` difiere del TypeScript congelado (solo cajas con altura ajustada al `.glb` cerrado).
+/// Horno, motor de cantera, mesas 2/3 y techo conservan su volumen de colocación y siguen validándose contra golden.
+priv fn golden_volume_changed(piece: u8) -> bool { golden_def_changed(piece) }
+
+/// Piezas con hitboxes propios mejorados en Blood (`pieces_tests.blood`, `blood/CONTRATOS.md`).
+priv fn golden_shape_changed(piece: u8) -> bool {
+    golden_def_changed(piece)
+        || piece == amon.protocol.PieceKind.ROOF
+        || piece == amon.protocol.PieceKind.FURNACE
+        || piece == amon.protocol.PieceKind.PIT_ENGINE
+        || piece == amon.protocol.PieceKind.WORKBENCH2
+        || piece == amon.protocol.PieceKind.WORKBENCH3
+        || piece == amon.protocol.PieceKind.PICKUP
+        || piece == amon.protocol.PieceKind.SIGNAL_SMOKE
+}
+
 /// Tablas. `.None` = ese renglón no es de acá.
 priv fn golden_table(mut c: amon.golden.Case) -> Option<bool> {
     let name = c.name.clone()
@@ -111,7 +135,10 @@ priv fn golden_table(mut c: amon.golden.Case) -> Option<bool> {
     if name == "tier_rank" { return .Some(tier_rank(c.u8()) == c.u8()) }
     if name == "create_starter_inventory" { return .Some(create_starter_inventory(c.bool()) == golden_inv(mut c)) }
     if name == "piece_def" {
-        return .Some(piece_def(c.u8()) == PieceDef {
+        let piece = c.u8()
+        // Cajas del mundo con altura ajustada al modelo `.glb` cerrado (`pieces_tests.blood`, `blood/CONTRATOS.md`).
+        if golden_def_changed(piece) { return .None }
+        return .Some(piece_def(piece) == PieceDef {
             group: groups[c.u32()], hx: c.f64(), hy: c.f64(), hz: c.f64(), center_x: c.f64(), center_y: c.f64(), center_z: c.f64(), on_terrain: c.bool(),
         })
     }
@@ -252,22 +279,36 @@ priv fn golden_pieces(mut c: amon.golden.Case) -> Option<bool> {
         return .Some(unpaid == golden_bytes(mut c) && v == golden_inv(mut c) && owed == golden_amounts(mut c))
     }
     if name == "piece_colliders" {
+        let p = golden_piece(mut c)
+        // Piezas con hitboxes propios en Blood (`pieces_tests.blood`, `blood/CONTRATOS.md`).
+        if golden_shape_changed(p.piece) { return .None }
         let out: Vec<amon.sim.Collider> = []
-        piece_colliders(golden_piece(mut c), mut out)
+        piece_colliders(p, mut out)
         return .Some(golden_same_shapes(out, mut c))
     }
     if name == "piece_volumes" {
+        let p = golden_piece(mut c)
+        // Techo a 1,50 m y cajas con altura real (`pieces_tests.blood`, `blood/CONTRATOS.md`).
+        if golden_volume_changed(p.piece) { return .None }
         let out: Vec<amon.sim.Collider> = []
-        piece_volumes(golden_piece(mut c), mut out)
+        piece_volumes(p, mut out)
         return .Some(golden_same_shapes(out, mut c))
     }
     if name == "piece_collider" {
-        let got = piece_collider(c.u8(), golden_transform(mut c), c.u32())
+        let piece = c.u8()
+        // Cajas con altura ajustada al modelo `.glb` cerrado (`pieces_tests.blood`, `blood/CONTRATOS.md`).
+        if golden_def_changed(piece) { return .None }
+        let got = piece_collider(piece, golden_transform(mut c), c.u32())
         return .Some(golden_same_shape(got, golden_shape(mut c)))
     }
     if name == "shapes_overlap" { return .Some(shapes_overlap(golden_shape(mut c), golden_shape(mut c), c.f64()) == c.bool()) }
     if name == "flat_distance_to" { return .Some(golden_near(flat_distance_to(golden_shape(mut c), c.f64(), c.f64()), c.f64())) }
-    if name == "distance_to_piece" { return .Some(golden_near(distance_to_piece(golden_piece(mut c), c.f64(), c.f64(), c.f64()), c.f64())) }
+    if name == "distance_to_piece" {
+        let p = golden_piece(mut c)
+        // Deriva de `shape_at`: se saltean solo las piezas con hitboxes propios (`pieces_tests.blood`, `blood/CONTRATOS.md`).
+        if golden_shape_changed(p.piece) { return .None }
+        return .Some(golden_near(distance_to_piece(p, c.f64(), c.f64(), c.f64()), c.f64()))
+    }
     if name == "socket_transform" {
         let got = socket_transform(c.u8(), golden_piece(mut c), c.u8())
         if c.none() { return .Some(got.is_none()) }
@@ -362,6 +403,7 @@ test "estabilidad igual a TypeScript, agregando y sacando" {
     provide { std.sys.Host } {
         let all = Structures.legacy()
         let live: Vec<u32> = []
+        let changed: Vec<u32> = []
         let seen: u64 = 0
         for one in amon.golden.cases(std.sys.Fs.read_text("golden/casos/game-extra.txt")?, "") {
             let c = one.clone()
@@ -370,11 +412,13 @@ test "estabilidad igual a TypeScript, agregando y sacando" {
                 assert all.len() == live.len()
                 all = Structures.legacy()
                 live.clear()
+                changed.clear()
             } else if name == "Structures.add" {
                 c.int()
                 let p = golden_piece(mut c)
                 all.add(p)
                 live.push(p.id)
+                if golden_shape_changed(p.piece) { changed.push(p.id) }
                 assert (one.line, all.of(p.id)) == (one.line, c.u32())
             } else if name == "Structures.at" {
                 assert (one.line, all.at(c.u8(), golden_transform(mut c))) == (one.line, c.u32())
@@ -384,7 +428,10 @@ test "estabilidad igual a TypeScript, agregando y sacando" {
                 c.int()
                 let gone = golden_ids(mut c)
                 let fallen = all.remove(gone)
-                assert (one.line, fallen) == (one.line, golden_ids(mut c))
+                let want_fallen = golden_ids(mut c)
+                // Si se saca una pieza cuyo hitbox/altura cambió en Blood (`SCRAP_CRATE`, `FURNACE`, `ROOF`, etc.),
+                // las piezas que el generador TS apoyó en su cara vieja ya no descansan sobre ella (`pieces_tests.blood`, `blood/CONTRATOS.md`).
+                if !(gone.any { id => changed.contains(id) }) { assert (one.line, fallen) == (one.line, want_fallen) }
                 live.retain { id => !gone.contains(id) }
                 assert live.len() == c.int().to_u64()
                 let sum: u64 = 7

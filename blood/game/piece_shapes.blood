@@ -48,6 +48,7 @@ priv fn shape_count(piece: u8) -> u64 {
         amon.protocol.PieceKind.DOOR_FRAME => 3
         amon.protocol.PieceKind.WINDOW_FRAME => 4
         amon.protocol.PieceKind.STAIRS | amon.protocol.PieceKind.ROOF => STEPS
+        amon.protocol.PieceKind.FURNACE | amon.protocol.PieceKind.PIT_ENGINE | amon.protocol.PieceKind.WORKBENCH2 | amon.protocol.PieceKind.WORKBENCH3 => 2
         _ => if amon.protocol.PieceKind.known(piece) { 1 } else { 0 }
     }
 }
@@ -61,8 +62,32 @@ priv fn shape_at(piece: u8, i: u64) -> Shape {
         amon.protocol.PieceKind.DOOR_FRAME => frame(i, DOOR_WIDTH, DOOR_HEIGHT, 0.0)
         amon.protocol.PieceKind.WINDOW_FRAME => frame(i, WINDOW_WIDTH, WINDOW_HEIGHT, WINDOW_SILL)
         amon.protocol.PieceKind.STAIRS => step(i, ((i.to_f64() + 1.0) * WALL_HEIGHT) / STEPS.to_f64(), STAIR_THICKNESS, 0.0)
-        // El plano inclinado pasa por el medio de cada escalón. Bajo el borde entra apenas en la pared.
-        amon.protocol.PieceKind.ROOF => step(i, ((i.to_f64() + 0.5) * ROOF_RISE) / STEPS.to_f64(), ROOF_THICKNESS, -WALL_THICKNESS / 2.0)
+        // Cada escalón sube `ROOF_RISE / STEPS` (0,1875 m) hasta alcanzar la cumbrera exacta en `ROOF_RISE` (1,50 m).
+        amon.protocol.PieceKind.ROOF => step(i, ((i.to_f64() + 1.0) * ROOF_RISE) / STEPS.to_f64(), ROOF_THICKNESS, -WALL_THICKNESS / 2.0)
+        // Cuerpo de piedra + tapa (0..1,18 m) y chimenea centrada (1,18..1,51 m) sin muro invisible a los costados.
+        amon.protocol.PieceKind.FURNACE => if i == 0 {
+            Shape { x: 0.0, y: 0.59, z: 0.0, hx: 0.55, hy: 0.59, hz: 0.55 }
+        } else {
+            Shape { x: 0.0, y: 1.345, z: 0.0, hx: 0.14, hy: 0.165, hz: 0.14 }
+        }
+        // Bloque motor/tanque/radiador (0..1,16 m) y escape/silenciador en (x = +0,47, z = -0,24, y = 1,16..1,50 m).
+        amon.protocol.PieceKind.PIT_ENGINE => if i == 0 {
+            Shape { x: 0.0, y: 0.58, z: -0.025, hx: 0.98, hy: 0.58, hz: 0.425 }
+        } else {
+            Shape { x: 0.47, y: 1.33, z: -0.24, hx: 0.11, hy: 0.17, hz: 0.11 }
+        }
+        // Mesa (0..1,0 m) y agujereadora `old_drill_press` en (x = +0,62, z = +0,16, y = 1,0..1,51 m).
+        amon.protocol.PieceKind.WORKBENCH2 => if i == 0 {
+            whole(piece)
+        } else {
+            Shape { x: 0.62, y: 1.255, z: 0.16, hx: 0.11, hy: 0.255, hz: 0.17 }
+        }
+        // Mesa (0..1,0 m) y panel trasero metálico en z = +0,425 (espesor real 0,056 m hasta z = 0,453, y = 1,0..1,48 m).
+        amon.protocol.PieceKind.WORKBENCH3 => if i == 0 {
+            whole(piece)
+        } else {
+            Shape { x: 0.0, y: 1.24, z: 0.425, hx: 0.98, hy: 0.24, hz: 0.028 }
+        }
         _ => whole(piece)
     }
 }
@@ -101,26 +126,41 @@ priv fn is_passable(p: PlacedPiece) -> bool {
     }
 }
 
+/// Piezas chicas que dejan pasar balas y visión (`raycast_world`), pero siguen detectándose con `raycast_all` (recoger con E).
+priv fn is_see_through(p: PlacedPiece) -> bool {
+    p.piece == amon.protocol.PieceKind.PICKUP || p.piece == amon.protocol.PieceKind.SIGNAL_SMOKE
+}
+
 /// Agrega a `out` todas las formas que chocan. Se calcula una vez por pieza y cada vez que cambia su `state`.
 pub fn piece_colliders(p: PlacedPiece, mut out: Vec<amon.sim.Collider>) {
     // Lo que ya se llevaron no está.
     if p.piece == amon.protocol.PieceKind.PICKUP && is_open(p) { return }
     let turn = collider_turn(p)
     let passable = is_passable(p)
+    let see_through = is_see_through(p)
     for i in 0..shape_count(p.piece) {
         let c = place_shape(shape_at(p.piece, i), p, turn)
         c.passable = passable
+        c.see_through = see_through
         out.push(c)
     }
 }
 
 /// Agrega a `out` lo que ocupa para las demás, que no siempre es lo que choca: los marcos, con su hueco, y la
-/// puerta, fina, el espesor del marco.
+/// puerta, fina, el espesor del marco. En horno, motor de cantera y mesas 2/3 se conserva el envolvente para colocación,
+/// y en el techo el plano medio (`+0,5`) para que un piso pueda encastrar en la cumbrera a `+1,5 m`.
 pub fn piece_volumes(p: PlacedPiece, mut out: Vec<amon.sim.Collider>) {
     let turn = turn_of(p.yaw)
     match p.piece {
-        amon.protocol.PieceKind.DOOR_FRAME | amon.protocol.PieceKind.WINDOW_FRAME => out.push(place_shape(whole(p.piece), p, turn))
+        amon.protocol.PieceKind.DOOR_FRAME | amon.protocol.PieceKind.WINDOW_FRAME
+        | amon.protocol.PieceKind.FURNACE | amon.protocol.PieceKind.PIT_ENGINE
+        | amon.protocol.PieceKind.WORKBENCH2 | amon.protocol.PieceKind.WORKBENCH3 => out.push(place_shape(whole(p.piece), p, turn))
         amon.protocol.PieceKind.DOOR => out.push(place_shape(panel(DOOR_WIDTH / 2.0, DOOR_WIDTH, 0.0, DOOR_HEIGHT), p, turn))
+        amon.protocol.PieceKind.ROOF => {
+            for i in 0..STEPS {
+                out.push(place_shape(step(i, ((i.to_f64() + 0.5) * ROOF_RISE) / STEPS.to_f64(), ROOF_THICKNESS, -WALL_THICKNESS / 2.0), p, turn))
+            }
+        }
         _ => { for i in 0..shape_count(p.piece) { out.push(place_shape(shape_at(p.piece, i), p, turn)) } }
     }
 }
