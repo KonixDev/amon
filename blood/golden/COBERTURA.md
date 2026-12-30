@@ -17,7 +17,7 @@ Contra quién se compara:
 
 ## Sin casos
 - `globals_to_bytes` y `world_from_bytes`: el formato es propio de Blood. La prueba manda cada mundo ida y vuelta y repite sobre la copia los casos de `create_world` y `generate_sector`.
-- `Structures.new`: la usan todos los de `Structures`.
+- `Structures.new` y `Structures.legacy`: las usan todos los de `Structures`; los casos de golden usan `legacy` (reglas del TypeScript congelado, sin apoyo lateral).
 - Lo que TypeScript rechaza con una excepción y la firma de Blood no puede decir: sector fuera del mundo, tamaño de mundo desconocido, pieza u objeto que no existe en funciones que devuelven una definición.
 - Mensajes de servidor de más de 1 MB: el archivo pasaría su tope.
 - El único `x` donde `Math.round(x)` y `(x + 0.5).floor()` no coinciden (0,49999999999999994): CONTRATOS.md fija la segunda forma.
@@ -29,6 +29,7 @@ El TypeScript quedó congelado en la etapa 2. Los archivos de `casos/` no cambia
 - **Bit 128 de `PlayerFlag`** (antorcha prendida): 3 casos de `protocol` decían que un estado con ese bit y sin el 64 se rechaza (2 de `encode_server` y 1 de `decode_server`). Se reconocen igual, y lo que vale está en `departures_tests.blood`.
 - **`fill_scrap_crate`**: después de lo de siempre puede salir un fusible. Los casos se corren contra esa primera parte (`scrap_and_bonus`), y la caja entera, en `game/loot_tests.blood`.
 - **`validate_placement`**: cerca de una sala cerrada contesta `NOT_AUTHORIZED` (ningún caso tiene una sala: se prueba en `game/cards_tests.blood`). Además, en Blood un piso (`FLOOR` o `FLOOR_TRI`) encastra sobre una `HALF_WALL` sola en sockets 4 y 5 (el TypeScript congelado devolvía `NO_SNAP`); los casos correspondientes de `game.txt` y `game-extra.txt` verifican que TS esperaba `NO_SNAP` y que Blood devuelve un encastre válido, y el comportamiento completo está en `game/building_tests.blood`, `client/placement_tests.blood` y `server/game/build/build_tests.blood`.
+- **`Structures`**: en Blood un `FLOOR` o `FLOOR_TRI` también se apoya en el costado de una pared vertical que toque su borde a la altura del piso (`80 %`), además de los encastres de punta; el TypeScript congelado solo miraba los encastres. Los casos de `game.txt` y `game-extra.txt` se siguen comparando con las reglas de TypeScript usando `Structures.legacy()`, y el apoyo lateral se prueba en `game/building_tests.blood` y `server/game/build/build_tests.blood`.
 
 ## Con qué precisión
 - Sin seno, coseno, tangente ni `hypot` de por medio: f64 exacto. Es todo `worldgen` (biomas incluidos) y `protocol`, los proyectiles y las cuentas de `game`.
