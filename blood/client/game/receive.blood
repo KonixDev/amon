@@ -137,6 +137,7 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
                 if fresh && amon.game.is_event_crate(p.piece) { g.sounds.play(Sound.TREE_FALL, .Some(p.pos), 1.0) }
                 else if fresh && amon.game.piece_def(p.piece).group != .World { g.piece_placed(p, false) }
             }
+            g.refresh_cupboard_upkeep()
         }
         .BuildUpdate { id, hp, tier, state } => {
             let .Some(old) = g.scene.world.find_piece(id) else { return }
@@ -150,7 +151,10 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
             // Una puerta que gira o una pared de otro material no se queda con los agujeros de antes.
             if old.tier != updated.tier || old.state != updated.state { for e in mut g.entities { e.forget_holes(.Piece(updated.id)) } }
             g.hear_hinge(old, updated)
-            if old.tier != tier { g.piece_placed(updated, true) }
+            if old.tier != tier {
+                g.piece_placed(updated, true)
+                g.refresh_cupboard_upkeep()
+            }
             if g.ui.hammer_target is .Some(p) && p.id == id { g.ui.hammer_target = .Some(updated) }
             if g.ui.menu_piece is .Some(p) && p.id == id { g.ui.menu_piece = .Some(updated) }
         }
@@ -163,6 +167,7 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
             for v in mut g.scene.world.views { v.remove_floor(id) }
             g.fuses.remove(id)
             g.rooms.forget(id)
+            g.refresh_cupboard_upkeep()
             if g.ui.hammer_target is .Some(p) && p.id == id { g.ui.hammer_target = .None }
             if g.ui.menu_piece is .Some(p) && p.id == id && (g.ui.panel == .Hammer || g.ui.panel == .Lock) { g.close_panel(false) }
         }
@@ -343,7 +348,8 @@ pub fn Game.receive(mut g: Game, m: amon.protocol.ServerMessage, now: f64) {
         }
         .Claim { state, upkeep_sec } => { g.ui.claim = amon.ui.ClaimInfo { state, upkeep_sec, at: now } }
         .Container { piece_id, piece, on, slots } => {
-            if !g.stash.container(mut g.ui.stash, amon.ui.OpenContainer { piece_id, piece, on, slots: slots.clone() }) { return }
+            let upkeep = g.cupboard_upkeep(piece_id, piece)
+            if !g.stash.container(mut g.ui.stash, amon.ui.OpenContainer { piece_id, piece, on, slots: slots.clone(), upkeep }) { return }
             g.box_opened(piece_id, piece, now)
         }
         .ContainerClosed => {
@@ -572,6 +578,21 @@ priv fn Game.action_result(mut g: Game, action: u8, code: u8, now: f64) {
         return
     }
     if amon.ui.action_notice(action, code, use_action) is .Some(text) { g.show_notice(code, text.clone(), now, 2500.0) }
+}
+
+priv fn Game.cupboard_upkeep(g: Game, piece_id: u32, piece: u8) -> Vec<amon.game.Amount> {
+    if piece != amon.protocol.PieceKind.TOOL_CUPBOARD { return [] }
+    let .Some(c) = g.scene.world.find_piece(piece_id) else { return [] }
+    let near: Vec<amon.protocol.BuildPiece> = []
+    g.scene.world.build_pieces_near(c.pos.x, c.pos.z, amon.game.CUPBOARD_SPACING, mut near)
+    amon.game.cupboard_upkeep_per_hour(piece_id, near)
+}
+
+priv fn Game.refresh_cupboard_upkeep(mut g: Game) {
+    let .Some(open) = g.ui.stash.container else { return }
+    if open.piece != amon.protocol.PieceKind.TOOL_CUPBOARD { return }
+    let upkeep = g.cupboard_upkeep(open.piece_id, open.piece)
+    g.ui.stash.container = .Some(amon.ui.OpenContainer { piece_id: open.piece_id, piece: open.piece, on: open.on, slots: open.slots.clone(), upkeep })
 }
 
 /// El piso de un cimiento queda más abajo que el pasto: ahí no crece.
