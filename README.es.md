@@ -73,7 +73,7 @@ Banderas: `--port --data --name --seed --size --day-length --kit` (y `--guards` 
 | `blood/scripts/blood.sh test` | pruebas de Blood |
 | `bun blood/scripts/build.ts` | compila el cliente Blood (`blood/dist/client/`) |
 | `bun run test:browser:blood` | compara el mundo Blood en nativo, WASM y Chromium |
-| `bash scripts/ci-local.sh` | corre en local todos los pasos del CI |
+| `bash scripts/ci-local.sh fast` | verificación local por diff (por defecto); `bash scripts/ci-local.sh full` corre todos los pasos del CI |
 | `bun run dev` | servidor TypeScript de referencia con recarga |
 | `bun run dist:win` | instalador de Windows y `amon-server.exe` (referencia TS), en `dist/`. Ver [desktop/README.md](desktop/README.md) |
 | `bun run desktop` | el programa de escritorio sin empaquetar |

@@ -34,7 +34,7 @@ bun blood/scripts/build.ts
 bun run test:browser:blood
 ```
 
-When touching `blood/gfx/`, `blood/nature/`, `blood/entities/`, or `blood/web/puente/gl.ts`, also run the simulated WebGL checks (verifying GL calls and zero per-frame allocations):
+When touching `blood/gfx/`, `blood/nature/`, `blood/entities/`, or `blood/web/puente/gl.ts`, the simulated WebGL checks (verifying GL calls and zero per-frame allocations) must pass. `ci-local.sh fast` runs the ones matching your diff; to run them by hand:
 
 ```sh
 for q in 0 1 2 3; do CALIDAD=$q bun blood/gfx/pruebas/simulado.ts; done
@@ -42,13 +42,17 @@ bun blood/nature/pruebas/simulado.ts
 bun blood/entities/demo/simulado.ts
 ```
 
-### Full local CI
+### Local checks (fast by default)
 
-To run the entire CI pipeline locally (same steps as [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
+Before opening a PR, with everything committed:
 
 ```sh
-bash scripts/ci-local.sh
+bash scripts/ci-local.sh fast
 ```
+
+`fast` (also the default with no argument) looks at the diff against `origin/main` and runs only what it can break: types, tests of the touched Blood package or TypeScript app, and the matching WebGL mock when `gfx/`, `nature/`, `entities/` or `web/puente/gl.ts` changed. It writes a `<sha> fast` receipt. GitHub Actions still runs the entire pipeline on every PR and that green CI is the merge gate, so do not duplicate it locally.
+
+`full` runs every step of [`.github/workflows/ci.yml`](.github/workflows/ci.yml) locally. On the Mac it takes the single exclusive heavy slot and blocks other sessions for minutes: reserve it for config/dependency/CI changes or when GitHub CI is unavailable. `fast` switches to `full` by itself when the diff touches `package.json`, `bun.lock`, `tsconfig.json`, `.github/` or `blood/workspace.blood`.
 
 ## Project rules
 
