@@ -9,15 +9,15 @@
  */
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { type Document, type Node, type Primitive } from '@gltf-transform/core'
+import { type Primitive } from '@gltf-transform/core'
 import sharp from 'sharp'
 import { Matrix4, Quaternion, Vector3 } from 'three'
 import { ARM_BONES, type Pose, pose } from './rig.ts'
-import { type Bone, type Clip, type Marker, type Skinned, append, emptyMesh, writeRigged } from './convert.ts'
+import { type Bone, type Clip, type Marker, type Skinned, emptyMesh, writeRigged } from './convert.ts'
 import { SHAPES } from './holds.ts'
 import { gltfIO, packModel } from '../glb.ts'
 import { rawDir } from '../blender.ts'
-import { ASSETS_DIR, ensureDir } from '../paths.ts'
+import { ASSETS_DIR } from '../paths.ts'
 import { MATERIALS, buildArchery, prepareMaterials } from '../gear.ts'
 
 const FPS = 30
@@ -41,8 +41,6 @@ interface Geo {
 }
 
 interface RawPart { material: string; geo: Geo }
-
-const emptyGeo = (): Geo => ({ positions: new Float32Array(), normals: new Float32Array(), uvs: new Float32Array(), index: new Uint32Array() })
 
 function readPart(primitive: Primitive, material: string): RawPart {
   const P = primitive.getAttribute('POSITION'), N = primitive.getAttribute('NORMAL'), T = primitive.getAttribute('TEXCOORD_0'), I = primitive.getIndices()
@@ -97,7 +95,7 @@ async function composeAtlas(raw: string): Promise<void> {
   const source = raw
   for (const kind of ['color', 'normal', 'orm'] as const) {
     const base = kind === 'normal' ? { r: 128, g: 128, b: 255, alpha: 1 } : { r: 0, g: 0, b: 0, alpha: 1 }
-    const layers: sharp.OverlayOptions[] = []
+    const layers: { input: Buffer; left: number; top: number }[] = []
     for (const [material, [x0, y0, x1, y1]] of Object.entries(REGIONS)) {
       const path = await sourceMap(source, material, kind)
       const width = Math.round((x1 - x0) * 1024), height = Math.round((y1 - y0) * 1024)
@@ -292,7 +290,7 @@ interface PoseInput {
   flexOverride?: number
 }
 
-function handShape(shape: ShapeName): [Vector3, Vector3] {
+function handShape(): [Vector3, Vector3] {
   // Dedos hacia adelante, un poco abiertos; el índice arriba y el meñique abajo.
   return [new Vector3(0.18, -0.12, -0.97).normalize(), new Vector3(0.0, -0.95, 0.25).normalize()]
 }
@@ -311,7 +309,7 @@ function buildFrame(fig: Figure, ctx: ArmCtx, ends: StringEnds, input: PoseInput
   const center = ends.center.clone().add(new Vector3(0, 0, PULL * draw))
   const top = ends.top.clone().applyQuaternion(new Quaternion().setFromAxisAngle(X, theta))
   const bottom = ends.bottom.clone().applyQuaternion(new Quaternion().setFromAxisAngle(X, -theta))
-  for (const [bone, from, to] of [['string_up', ends.top, center], ['string_down', ends.bottom, center]] as const) {
+  for (const [bone, from] of [['string_up', ends.top], ['string_down', ends.bottom]] as const) {
     const animated = bone === 'string_up' ? top : bottom
     const restVec = ends.center.clone().sub(from), nowVec = center.clone().sub(animated)
     const q = new Quaternion().setFromUnitVectors(restVec.clone().normalize(), nowVec.clone().normalize())
@@ -340,8 +338,8 @@ function buildFrame(fig: Figure, ctx: ArmCtx, ends: StringEnds, input: PoseInput
   const leftShoulder = new Vector3(-0.22, -0.29, 0.0).add(lower)
   const rightShoulder = new Vector3(0.22, -0.28, 0.0).add(lower)
 
-  const [lf, lw] = handShape('fist')
-  const [rf, rw] = handShape(input.rightShape ?? 'string')
+  const [lf, lw] = handShape()
+  const [rf, rw] = handShape()
   poseArm(fig, ctx, 'L', { wrist: leftWrist, shoulder: leftShoulder, pole: new Vector3(-0.75, -1.0, 0.15), forward: lf, wide: lw })
   poseArm(fig, ctx, 'R', { wrist: rightWrist, shoulder: rightShoulder, pole: new Vector3(0.75, -1.0, 0.0), forward: rf, wide: rw })
   pronounceFingers(fig, ctx.rest, 'L', input.leftShape ?? 'fist')
@@ -354,10 +352,10 @@ const mix = (a: Vector3, b: Vector3, k: number): Vector3 => a.clone().lerp(b, k)
 interface ClipSpec { name: string; seconds: number; pose: (t: number, fig: Figure, ctx: ArmCtx, ends: StringEnds, offset: Vector3) => void; events?: Record<string, number> }
 
 function makeClips(): ClipSpec[] {
-  const idlePose = (t: number, fig: Figure, ctx: ArmCtx, ends: StringEnds, offset: Vector3): void => {
+  const idlePose = (_t: number, fig: Figure, ctx: ArmCtx, ends: StringEnds, offset: Vector3): void => {
     buildFrame(fig, ctx, ends, { draw: 0, arrow: 'nocked', rightShape: 'string', leftShape: 'fist' }, offset)
   }
-  const idleEmptyPose = (t: number, fig: Figure, ctx: ArmCtx, ends: StringEnds, offset: Vector3): void => {
+  const idleEmptyPose = (_t: number, fig: Figure, ctx: ArmCtx, ends: StringEnds, offset: Vector3): void => {
     buildFrame(fig, ctx, ends, { draw: 0, arrow: 'hidden', rightShape: 'loose', leftShape: 'fist' }, offset)
   }
   const beltWrist = new Vector3(0.15, -0.30, -0.18)
@@ -416,7 +414,7 @@ function makeClips(): ClipSpec[] {
         const idle = GUN.clone().add(new Vector3(SHELF + 0.032, ends.center.y + ARROW_UP + 0.018, ends.center.z + 0.058))
         const target = t < 0.28 ? mix(idle, beltWrist, take) : mix(beltWrist, idle, bring)
         const shape: ShapeName = t < 0.2 ? 'loose' : t < 0.7 ? 'fist' : 'string'
-        const arrow: 'hidden' | Vector3 = t < 0.27 ? 'hidden' : t < 0.65 ? mix(beltArrow, GUN.clone().add(new Vector3(SHELF, ends.center.y + ARROW_UP, ends.center.z)), bring) : 'nocked'
+        const arrow: 'hidden' | 'nocked' | Vector3 = t < 0.27 ? 'hidden' : t < 0.65 ? mix(beltArrow, GUN.clone().add(new Vector3(SHELF, ends.center.y + ARROW_UP, ends.center.z)), bring) : 'nocked'
         buildFrame(fig, ctx, ends, { draw: 0, arrow, rightWrist: target, rightShape: shape }, offset)
       },
     },
@@ -427,14 +425,14 @@ function makeClips(): ClipSpec[] {
         const idle = GUN.clone().add(new Vector3(SHELF + 0.032, ends.center.y + ARROW_UP + 0.018, ends.center.z + 0.058))
         const target = t < 0.28 ? mix(idle, beltWrist, take) : mix(beltWrist, idle, bring)
         const shape: ShapeName = t < 0.2 ? 'loose' : t < 0.7 ? 'fist' : 'string'
-        const arrow: 'hidden' | Vector3 = t < 0.27 ? 'hidden' : t < 0.65 ? mix(beltArrow, GUN.clone().add(new Vector3(SHELF, ends.center.y + ARROW_UP, ends.center.z)), bring) : 'nocked'
+        const arrow: 'hidden' | 'nocked' | Vector3 = t < 0.27 ? 'hidden' : t < 0.65 ? mix(beltArrow, GUN.clone().add(new Vector3(SHELF, ends.center.y + ARROW_UP, ends.center.z)), bring) : 'nocked'
         buildFrame(fig, ctx, ends, { draw: 0, arrow, rightWrist: target, rightShape: shape }, offset)
       },
     },
   ]
 }
 
-async function buildGeometry(raw: RawPart[], arrow: RawPart[], ends: StringEnds, arrowOffset: Vector3): Promise<{ mesh: Skinned; count: number }> {
+async function buildGeometry(raw: RawPart[], arrow: RawPart[], arrowOffset: Vector3): Promise<{ mesh: Skinned; count: number }> {
   const mesh = emptyMesh()
   const armCount = ARM_BONES.length
   const joint = { gun: armCount, limb_up: armCount + 1, limb_down: armCount + 2, string_up: armCount + 3, string_down: armCount + 4, arrow: armCount + 5 } as const
@@ -514,7 +512,7 @@ export async function buildBowFirstPerson(): Promise<void> {
   const arms = await readArms()
   const fig = new Figure(arms)
   const ctx = armContext(fig, arms)
-  const { mesh, count } = await buildGeometry(bow, arrow, ends, arrowOffset)
+  const { mesh, count } = await buildGeometry(bow, arrow, arrowOffset)
 
   const boneDefs: Bone[] = ARM_BONES.map(([name, parent]) => ({
     name, parent, bind: arms.bind.get(name)!, local: arms.local.get(name)!,

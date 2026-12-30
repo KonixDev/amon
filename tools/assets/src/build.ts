@@ -64,9 +64,11 @@ if (unknown.length > 0) {
 
 ensureDir(ASSETS_DIR)
 const groups = asked.length > 0 ? asked : Object.keys(GROUPS)
-await Promise.all(groups.filter((group) => !['icons', 'armicons', 'clothes', 'holds', 'world'].includes(group)).map((group) => GROUPS[group]?.()))
+await Promise.all(groups.filter((group) => !['icons', 'armicons', 'clothes', 'holds', 'world', 'firstbow'].includes(group)).map((group) => GROUPS[group]?.()))
 // La ropa se corta sobre el jugador ya armado.
 if (groups.includes('clothes')) await buildClothes()
+// El arco 1P sale del modelo del arma ya armado por Blender.
+if (groups.includes('firstbow')) await buildBowFirstPerson()
 // Salen de la primera persona ya armada.
 if (groups.includes('world')) await buildWorldArms()
 // Los agarres se resuelven sobre los modelos ya armados.

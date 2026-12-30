@@ -57,7 +57,6 @@ async function buildGear(group: string, names: readonly string[]): Promise<void>
 }
 
 export async function buildArchery(): Promise<void> {
-  const raw = ensureDir(rawDir('gear'))
   await buildGear('weapons', ['bow', 'arrow'])
 }
 
