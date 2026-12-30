@@ -770,19 +770,49 @@ priv fn gold_structure_rules(mut g: Gold, works: Vec<GoldWorld>) -> bool {
     true
 }
 
-priv fn gold_placement(mut g: Gold, mut works: Vec<GoldWorld>, mut k: amon.sim.Scratch) {
+priv fn gold_placement(mut g: Gold, mut works: Vec<GoldWorld>, mut k: amon.sim.Scratch) -> bool {
     let req = PlacementRequest { piece: g.c.u8(), target_id: g.c.u32(), socket: g.c.u8(), pos: gold_vec(mut g.c), yaw: g.c.f64() }
     let builder = gold_vec(mut g.c)
     let inv = gold_inv(mut g.c)
     let n = g.c.int().to_u64()
     let players: Vec<amon.sim.PlayerPose> = []
     for _ in 0..g.c.int() { players.push(amon.sim.PlayerPose { x: g.c.f64(), y: g.c.f64(), z: g.c.f64(), crouching: g.c.bool() }) }
+    let single_half: Option<PlacedPiece> = if is_floor(req.piece)
+        && (req.pos.x + req.pos.y + req.pos.z + req.yaw).is_finite()
+        && (req.socket == 4 || req.socket == 5)
+        && !works[n].structures.rests_on(req.target_id, amon.protocol.PieceKind.HALF_WALL)
+    {
+        if works[n].piece(req.target_id) is .Some(t) && t.piece == amon.protocol.PieceKind.HALF_WALL { .Some(t) } else { .None }
+    } else {
+        .None
+    }
     let structures = std.mem.replace(mut works[n].structures, Structures.new())
     let r = validate_placement(req, builder, inv, mut works[n], structures, players, mut k)
     works[n].structures = structures
+    if single_half is .Some(target) {
+        // En Blood un piso (cuadrado o triangular) también encastra sobre una media pared sola; el TS congelado daba NO_SNAP.
+        gold_int(mut g, "TS esperaba NO_SNAP en media pared sola", amon.protocol.ActionCode.NO_SNAP.to_i64())
+        let _ = gold_some(mut g, "TS sin lugar en media pared sola", false)
+        let .Some(raw_expected) = socket_transform(req.piece, target, req.socket) else {
+            gold_fail(mut g, "obra $n, socket_transform en media pared", "un lugar", "nada")
+            return true
+        }
+        let expected = golden_clean_transform(raw_expected)
+        if r.code == amon.protocol.ActionCode.NO_SNAP {
+            gold_fail(mut g, "obra $n, piso ${req.piece} en media pared ${req.target_id}/${req.socket}", "encastre válido", "${r.code}")
+        } else if r.transform is .Some(got_t) {
+            if !golden_same_transform(got_t, expected) {
+                gold_fail(mut g, "obra $n, lugar en media pared ${req.target_id}/${req.socket}", "${expected.x},${expected.y},${expected.z}", "${got_t.x},${got_t.y},${got_t.z}")
+            }
+        } else {
+            gold_fail(mut g, "obra $n, lugar en media pared ${req.target_id}/${req.socket}", "un lugar", "nada")
+        }
+        return true
+    }
     gold_int(mut g, "obra $n, código de poner ${req.piece} en ${req.target_id}/${req.socket}", r.code.to_i64())
-    if !gold_some(mut g, "lugar", r.transform.is_some()) { return }
+    if !gold_some(mut g, "lugar", r.transform.is_some()) { return false }
     gold_same_at(mut g, r.transform ?? Transform { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0 })
+    false
 }
 
 priv fn gold_text() -> str needs { std.sys.Fs } { std.sys.Fs.read_text("golden/casos/game.txt") ?? "" }
@@ -828,11 +858,13 @@ test "casos: validate_placement" {
         let works = gold_works(text)
         let r = GoldReport {}
         let k = amon.sim.Scratch {}
+        let on_half: u64 = 0
         for one in amon.golden.cases(text, "validate_placement") {
             let g = Gold { c: one.clone() }
-            gold_placement(mut g, mut works, mut k)
+            if gold_placement(mut g, mut works, mut k) { on_half += 1 }
             gold_add(mut r, g)
         }
+        assert on_half > 0
         assert gold_text_of(r) == ""
     }
 }

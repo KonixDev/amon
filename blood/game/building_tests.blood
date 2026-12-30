@@ -373,15 +373,35 @@ test "dos techos enfrentados en la misma celda se pisan; a dos aguas en celdas v
     assert code_on(mut s, amon.protocol.PieceKind.ROOF, far, UP) == amon.protocol.ActionCode.OK
 }
 
-test "el piso va sobre una pared entera o dos medias; el techo, también sobre una media" {
+test "piso, piso triangular y techo encastran sobre una media pared sola o apilada" {
     let s = big_yard()
     let base = on(mut s, amon.protocol.PieceKind.FOUNDATION, 0, 0)
     let half = on(mut s, amon.protocol.PieceKind.HALF_WALL, base, FRONT)
-    assert code_on(mut s, amon.protocol.PieceKind.FLOOR, half, UP) == amon.protocol.ActionCode.NO_SNAP
     assert code_on(mut s, amon.protocol.PieceKind.ROOF, half, UP) == amon.protocol.ActionCode.OK
+    let mid_floor = on(mut s, amon.protocol.PieceKind.FLOOR, half, UP)
+    assert about(get(s, mid_floor).pos.y, 1.8, 0.000005) && s.structures.of(mid_floor) == 72
+    let mid_tri = on(mut s, amon.protocol.PieceKind.FLOOR_TRI, half, OUT)
+    assert about(get(s, mid_tri).pos.y, 1.8, 0.000005) && s.structures.of(mid_tri) == 72
     let second = on(mut s, amon.protocol.PieceKind.HALF_WALL, half, UP)
-    let floor = on(mut s, amon.protocol.PieceKind.FLOOR, second, UP)
-    assert about(get(s, floor).pos.y, 3.3, 0.000005)
+    let top_floor = on(mut s, amon.protocol.PieceKind.FLOOR, second, UP)
+    assert about(get(s, top_floor).pos.y, 3.3, 0.000005)
+
+    // Media pared entre dos paredes enteras sobre un cimiento triangular: el triángulo encastra a 1,8 m,
+    // aguanta una caja y cae junto con la caja si se saca la media pared (el techo superior queda en las paredes).
+    let room = stocked([amon.protocol.ItemId.SMALL_BOX])
+    let tri = on(mut room, amon.protocol.PieceKind.FOUNDATION_TRI, 0, 0)
+    let low = on(mut room, amon.protocol.PieceKind.HALF_WALL, tri, 0)
+    let w1 = on(mut room, amon.protocol.PieceKind.WALL, tri, 1)
+    let _w2 = on(mut room, amon.protocol.PieceKind.WALL, tri, 2)
+    let shelf = on(mut room, amon.protocol.PieceKind.FLOOR_TRI, low, UP)
+    assert about(get(room, shelf).pos.y, 1.8, 0.000005) && room.structures.of(shelf) == 72
+    let upper_half = on(mut room, amon.protocol.PieceKind.HALF_WALL, low, UP)
+    let ceiling = on(mut room, amon.protocol.PieceKind.FLOOR_TRI, w1, UP)
+    assert about(get(room, ceiling).pos.y, 3.3, 0.000005)
+    let box = build(mut room, free_on(amon.protocol.PieceKind.SMALL_BOX, shelf, 0.0, 0.8, 1.8))
+    let dropped = pull(mut room, low)
+    assert dropped.contains(shelf) && dropped.contains(box) && dropped.contains(upper_half)
+    assert !dropped.contains(ceiling) && is_there(room, ceiling)
 }
 
 test "puerta solo en su marco, una sola" {
@@ -695,6 +715,7 @@ test "validate_placement igual a TypeScript, en obras hechas al azar" {
         let s = yard()
         let full = pack()
         let seen: u64 = 0
+        let on_half: u64 = 0
         for one in amon.golden.cases(std.sys.Fs.read_text("golden/casos/game-extra.txt")?, "") {
             let c = one.clone()
             let name = one.name.clone()
@@ -716,19 +737,40 @@ test "validate_placement igual a TypeScript, en obras hechas al azar" {
                 let players: Vec<amon.sim.PlayerPose> = [amon.sim.PlayerPose { x: builder.x, y: builder.y, z: builder.z, crouching: c.bool() }]
                 let inv = if c.bool() { pack() } else { full.clone() }
                 c.int()
+                let single_half: Option<PlacedPiece> = if is_floor(req.piece)
+                    && (req.pos.x + req.pos.y + req.pos.z + req.yaw).is_finite()
+                    && (req.socket == 4 || req.socket == 5)
+                    && !s.structures.rests_on(req.target_id, amon.protocol.PieceKind.HALF_WALL)
+                {
+                    if s.w.piece(req.target_id) is .Some(t) && t.piece == amon.protocol.PieceKind.HALF_WALL { .Some(t) } else { .None }
+                } else {
+                    .None
+                }
                 let got = validate_placement(req, builder, inv, mut s.w, s.structures, players, mut s.k)
                 let want_code = c.u8()
-                assert (one.line, got.code) == (one.line, want_code)
-                if c.none() {
-                    assert (one.line, got.transform.is_none()) == (one.line, true)
-                } else {
-                    let want_t = golden_transform(mut c)
+                if single_half is .Some(target) {
+                    // En Blood un piso (cuadrado o triangular) también encastra sobre una media pared sola; el TS congelado daba NO_SNAP.
+                    assert (one.line, want_code) == (one.line, amon.protocol.ActionCode.NO_SNAP)
+                    assert (one.line, c.none()) == (one.line, true)
+                    let .Some(raw_expected) = socket_transform(req.piece, target, req.socket) else { assert false; return }
+                    let expected = golden_clean_transform(raw_expected)
                     let .Some(got_t) = got.transform else { assert false; return }
-                    assert (one.line, golden_same_transform(got_t, want_t)) == (one.line, true)
+                    assert (one.line, got.code != amon.protocol.ActionCode.NO_SNAP) == (one.line, true)
+                    assert (one.line, golden_same_transform(got_t, expected)) == (one.line, true)
+                    on_half += 1
+                } else {
+                    assert (one.line, got.code) == (one.line, want_code)
+                    if c.none() {
+                        assert (one.line, got.transform.is_none()) == (one.line, true)
+                    } else {
+                        let want_t = golden_transform(mut c)
+                        let .Some(got_t) = got.transform else { assert false; return }
+                        assert (one.line, golden_same_transform(got_t, want_t)) == (one.line, true)
+                    }
                 }
                 seen += 1
             }
         }
-        assert seen > 900
+        assert seen > 900 && on_half > 0
     }
 }
