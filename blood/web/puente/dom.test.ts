@@ -241,4 +241,55 @@ describe('eventos', () => {
     fire('keydown', input, { key: 'Enter' })
     expect(sent.map(([, kind, value]) => [kind, new TextDecoder().decode(value as Uint8Array)])).toEqual([[On.Input, 'ñandú'], [On.Enter, '']])
   })
+
+  test('hover: solo avisa al cambiar de casilla, manda NO_SPOT al salir o en pointerleave y limpia al cambiar el árbol', () => {
+    const hoverTree = (): Uint8Array => tree({
+      attrs: { class: 'panel-back' },
+      on: [[On.Hover, 42]],
+      in: [{ spot: 6, in: [{ tag: 'img' }] }, { spot: 261 }],
+    })
+    view.apply(hoverTree())
+    const [back, slotA, iconA, slotB] = elements()
+    const u32Of = (v: unknown): number => new DataView((v as Uint8Array).buffer).getUint32(0, true)
+
+    // Mover dentro del fondo vacío antes de tocar una casilla no spamea.
+    fire('pointermove', back!)
+    expect(sent).toHaveLength(0)
+
+    // Entrar a casilla A y moverse por adentro (o a su hijo) emite una sola vez.
+    fire('pointermove', slotA!)
+    fire('pointermove', slotA!)
+    fire('pointermove', iconA!)
+    // Pasar a casilla B emite una vez.
+    fire('pointermove', slotB!)
+    fire('pointermove', slotB!)
+    // Salir al fondo vacío emite NO_SPOT una sola vez.
+    fire('pointermove', back!)
+    fire('pointermove', back!)
+    // Volver a B y salir de root con pointerleave emite B y luego NO_SPOT.
+    fire('pointermove', slotB!)
+    fire('pointerleave', root)
+    fire('pointerleave', root)
+
+    expect(sent.map(([h, kind, v]) => [h, kind, u32Of(v)])).toEqual([
+      [42, On.Hover, 6],
+      [42, On.Hover, 261],
+      [42, On.Hover, 0xffffffff],
+      [42, On.Hover, 261],
+      [42, On.Hover, 0xffffffff],
+    ])
+
+    // Si el árbol saca el manejador On.Hover y después vuelve, volver a la misma casilla emite de nuevo.
+    sent.length = 0
+    fire('pointermove', slotA!)
+    expect(sent).toHaveLength(1)
+    view.apply(tree({ attrs: { class: 'panel-back' }, in: [{ spot: 6 }] }))
+    view.apply(hoverTree())
+    const [, slotAAgain] = elements()
+    fire('pointermove', slotAAgain!)
+    expect(sent.map(([h, kind, v]) => [h, kind, u32Of(v)])).toEqual([
+      [42, On.Hover, 6],
+      [42, On.Hover, 6],
+    ])
+  })
 })

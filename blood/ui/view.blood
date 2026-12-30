@@ -149,6 +149,12 @@ pub const Act.PORTRAIT: u32 = 114
 /// Ángulo inicial (radianes) del jugador en el inventario: tres cuartos de frente.
 pub const PORTRAIT_DEFAULT_YAW: f64 = -0.22
 
+/// El puntero entró o salió de una casilla del inventario o contenedor.
+pub const Act.HOVER: u32 = 115
+
+/// Pequeña pausa compartida entre acciones rápidas del inventario (clic derecho rápido y barrido con H).
+pub const QUICK_COOLDOWN_MS: f64 = 150.0
+
 /// Cada cuánto se vuelve a pedir la lista mientras la pestaña «Públicas» está a la vista.
 const PUBLIC_REFRESH_MS: f64 = 10000.0
 
@@ -165,7 +171,7 @@ pub enum Look { Looking, Missing, Found { info: ServerInfo } }
 @derive(Copy, Eq)
 pub struct Spot { pub side: u8, pub index: u8 }
 @derive(Copy, Eq)
-pub struct Drag { pub spot: Spot, pub count: u32, pub x: f64, pub y: f64 }
+pub struct Drag { pub spot: Spot, pub count: u32, pub x: f64, pub y: f64, pub button: u8 = 0, pub left_origin: bool = false }
 
 /// Número de un lugar para `Dom.spot`.
 pub fn Spot.number(p: Spot) -> u32 { p.side.to_u32() << 8 | p.index.to_u32() }
@@ -234,6 +240,11 @@ pub struct ViewState {
     // Inventario
     pub drag: Option<Drag> = .None
     pub over: Option<Spot> = .None
+    pub hover_loot: bool = false
+    pub hovered: Option<Spot> = .None
+    priv hover_sent: Option<(Spot, u8, u16)> = .None
+    priv hover_box: Option<u32> = .None
+    pub quick_ready_at: f64 = 0.0
     /// La casilla de la que se muestra la ficha.
     pub looked: Option<Spot> = .None
     pub bag_filter: u32 = 0
@@ -384,6 +395,9 @@ priv fn Ui.sync(mut u: Ui, s: UiState, now: f64) {
         u.view.team_asking = .None
         u.view.drag = .None
         u.view.over = .None
+        u.view.hover_loot = false
+        u.view.hovered = .None
+        u.view.hover_sent = .None
         if s.panel == .Admin {
             u.view.admin_tab = 0
             u.view.admin_target = 0
@@ -410,6 +424,17 @@ priv fn Ui.sync(mut u: Ui, s: UiState, now: f64) {
     if u.view.confirming is .Some(id) {
         let same = if s.stash.container is .Some(open) { open.piece_id == id } else { false }
         if !same || s.panel != .Inventory { u.view.confirming = .None }
+    }
+    let box_id: Option<u32> = if s.stash.container is .Some(open) { .Some(open.piece_id) } else { .None }
+    if u.view.hover_box != box_id {
+        u.view.hover_box = box_id
+        u.view.hover_loot = false
+        u.view.hover_sent = .None
+    }
+    if s.screen != .Game || s.death.is_some() || s.panel != .Inventory || s.crafting || box_id.is_none() {
+        u.view.hover_loot = false
+        u.view.hover_sent = .None
+        if s.panel != .Inventory || s.crafting { u.view.hovered = .None }
     }
     if u.view.holding is .Some(hold) {
         let same = if s.menu_piece is .Some(piece) { piece.id == hold.0 } else { false }
@@ -458,6 +483,7 @@ pub fn Ui.update(mut u: Ui, s: UiState, now: f64) {
     if s.screen == .Entry && !u.desktop && u.view.has_signal && u.view.public_tab && u.view.invite.is_none() && now >= u.view.public_next_at {
         u.ask_public(now)
     }
+    if u.view.hover_loot { u.try_hover_transfer(s, now) }
 }
 
 priv fn Ui.ask_public(mut u: Ui, now: f64) {
@@ -650,6 +676,11 @@ pub fn Ui.key(mut u: Ui, s: UiState, code: str, repeat: bool) -> bool {
         return true
     }
     if u.menu_key(s, code, repeat) || u.hands_key(s, code, repeat) || u.box_key(s, code, repeat) || u.page_key(s, code, repeat) { return true }
+    if s.screen == .Game && s.death.is_none() && s.panel == .Inventory && !s.crafting && s.stash.container.is_some()
+        && code == "KeyH" && is_page_key(u.view, "KeyH") {
+        u.view.hover_loot = true
+        return true
+    }
     if s.panel == .Team && code == u.view.options.keys[Key.TEAM.to_u64()] {
         if !repeat { u.commands.push(.ClosePanel) }
         return true
@@ -657,6 +688,21 @@ pub fn Ui.key(mut u: Ui, s: UiState, code: str, repeat: bool) -> bool {
     if code != u.view.options.keys[Key.PIECE.to_u64()] || repeat || (s.panel != .Plan && s.panel != .Hammer) { return false }
     u.commands.push(.ClosePanel)
     true
+}
+
+/// Al soltar una tecla: apaga el barrido rápido con H.
+pub fn Ui.key_up(mut u: Ui, code: str) {
+    if code == "KeyH" {
+        u.view.hover_loot = false
+        u.view.hover_sent = .None
+    }
+}
+
+/// Al perder foco la ventana: nunca dejar el barrido rápido trabado.
+pub fn Ui.blur(mut u: Ui) {
+    u.view.hover_loot = false
+    u.view.hovered = .None
+    u.view.hover_sent = .None
 }
 
 /// ¿Con la clave que falta? La pide el servidor, o ya la rechazó.
@@ -677,6 +723,7 @@ pub fn Ui.event(mut u: Ui, s: UiState, handler: u32, kind: u32, value: [u8], x: 
     let which = handler & 0xFFFF
     if what == Act.TAKE_ALL { u.take_all(s) }
     else if what == Act.PORTRAIT { u.portrait_event(s, kind.to_u8(), x) }
+    else if what == Act.HOVER { u.hover_event(s, kind.to_u8(), value, now) }
     else if what >= Act.ADMIN_OPEN { u.admin_event(s, what, which, kind.to_u8(), std.text.from_utf8_lossy(value), now) }
     else if what == Act.DEATH_MAP { u.death_map_event(s, which) }
     else if what >= Act.PARTY_SIZE { u.party_event(s, what, which, std.text.from_utf8_lossy(value), now) }
@@ -1063,6 +1110,105 @@ priv fn Ui.refuse(mut u: Ui, spot: Spot, now: f64) {
     u.feel(Feel.DENY)
 }
 
+priv fn Ui.hover_event(mut u: Ui, s: UiState, kind: u8, value: [u8], now: f64) {
+    if kind != On.HOVER { return }
+    if s.screen != .Game || s.death.is_some() || s.panel != .Inventory || s.crafting {
+        u.view.hovered = .None
+        u.view.hover_sent = .None
+        return
+    }
+    let next = spot_of(u32_at(value, 0))
+    if next != u.view.hovered {
+        u.view.hovered = next
+        u.view.hover_sent = .None
+    }
+    if u.view.hover_loot { u.try_hover_transfer(s, now) }
+}
+
+/// Barrido manteniendo H: lotea de la caja o guarda en cofre depositable, respetando el cooldown y evitando duplicados.
+priv fn Ui.try_hover_transfer(mut u: Ui, s: UiState, now: f64) {
+    if !u.view.hover_loot || u.view.drag.is_some() || now < u.view.quick_ready_at { return }
+    if s.screen != .Game || s.death.is_some() || s.panel != .Inventory || s.crafting { return }
+    let .Some(open) = s.stash.container else { return }
+    let .Some(spot) = u.view.hovered else { return }
+    if spot.side == WORN_SIDE { return }
+    let slot = slot_at(s, spot) ?? amon.protocol.InventorySlot {}
+    if slot.item == amon.protocol.ItemId.NONE || slot.count == 0 {
+        u.view.hover_sent = .None
+        return
+    }
+    let key = (spot, slot.item, slot.count)
+    if u.view.hover_sent == .Some(key) { return }
+    if spot.side == amon.protocol.Side.CONTAINER {
+        u.view.pulses.touch(spot)
+        if u.transfer(s, spot, Spot { side: amon.protocol.Side.OWN, index: amon.protocol.ANY_SLOT }, slot.count.to_u32()) {
+            u.view.hover_sent = .Some(key)
+            u.view.quick_ready_at = now + QUICK_COOLDOWN_MS
+            u.feel(Feel.DROP)
+        } else {
+            u.view.hover_sent = .Some(key)
+            u.refuse(spot, now)
+        }
+        return
+    }
+    if spot.side == amon.protocol.Side.OWN {
+        if amon.game.open_slots(open.piece) == 0 { return }
+        if u.transfer(s, spot, Spot { side: amon.protocol.Side.CONTAINER, index: amon.protocol.ANY_SLOT }, slot.count.to_u32()) {
+            u.view.hover_sent = .Some(key)
+            u.view.quick_ready_at = now + QUICK_COOLDOWN_MS
+            u.feel(Feel.DROP)
+        } else {
+            u.view.hover_sent = .Some(key)
+            u.refuse(spot, now)
+        }
+    }
+}
+
+/// Clic derecho rápido sobre la misma casilla (sin arrastrar afuera): mueve pila completa, guarda, equipa o desequipa.
+priv fn Ui.quick_right_click(mut u: Ui, s: UiState, spot: Spot, slot: amon.protocol.InventorySlot, now: f64) {
+    if now < u.view.quick_ready_at || slot.item == amon.protocol.ItemId.NONE || slot.count == 0 { return }
+    let container_visible = s.stash.container.is_some() && !s.crafting
+    if spot.side == amon.protocol.Side.CONTAINER {
+        if !container_visible { return }
+        if u.transfer(s, spot, Spot { side: amon.protocol.Side.OWN, index: amon.protocol.ANY_SLOT }, slot.count.to_u32()) {
+            u.view.quick_ready_at = now + QUICK_COOLDOWN_MS
+            u.feel(Feel.DROP)
+        } else {
+            u.refuse(spot, now)
+        }
+        return
+    }
+    if spot.side == WORN_SIDE {
+        if plan_undress(s, spot.index) is .Some(command) {
+            u.commands.push(command.clone())
+            u.view.quick_ready_at = now + QUICK_COOLDOWN_MS
+            u.feel(Feel.DROP)
+        } else {
+            u.refuse(spot, now)
+        }
+        return
+    }
+    if spot.side != amon.protocol.Side.OWN { return }
+    let can_deposit = if container_visible && s.stash.container is .Some(open) { amon.game.open_slots(open.piece) > 0 } else { false }
+    if can_deposit {
+        if u.transfer(s, spot, Spot { side: amon.protocol.Side.CONTAINER, index: amon.protocol.ANY_SLOT }, slot.count.to_u32()) {
+            u.view.quick_ready_at = now + QUICK_COOLDOWN_MS
+            u.feel(Feel.DROP)
+        } else {
+            u.refuse(spot, now)
+        }
+        return
+    }
+    if plan_dress(s, spot.index) is .Some(command) {
+        u.commands.push(command.clone())
+        if command is .Wear { place, .. } { u.view.pulses.swap(spot, s.worn[place], now) }
+        u.view.quick_ready_at = now + QUICK_COOLDOWN_MS
+        u.feel(Feel.DROP)
+    } else if container_visible {
+        u.refuse(spot, now)
+    }
+}
+
 /// Se arrastra con eventos de puntero: el arrastre nativo de HTML no deja ver bien qué se lleva.
 priv fn Ui.slot_event(mut u: Ui, s: UiState, spot: Spot, kind: u8, value: [u8], x: f64, y: f64, now: f64) {
     if kind == On.GRAB {
@@ -1090,7 +1236,7 @@ priv fn Ui.slot_event(mut u: Ui, s: UiState, spot: Spot, kind: u8, value: [u8], 
             return
         }
         let half = value[0] == 2 && count > 1
-        u.view.drag = .Some(Drag { spot, count: if half { (count + 1) / 2 } else { count }, x, y })
+        u.view.drag = .Some(Drag { spot, count: if half { (count + 1) / 2 } else { count }, x, y, button: value[0], left_origin: false })
         u.view.over = .None
         u.feel(if half { Feel.SPLIT } else { Feel.GRAB })
         return
@@ -1098,7 +1244,8 @@ priv fn Ui.slot_event(mut u: Ui, s: UiState, spot: Spot, kind: u8, value: [u8], 
     let .Some(drag) = u.view.drag else { return }
     let below = spot_of(u32_at(value, 0))
     if kind == On.MOVE {
-        u.view.drag = .Some(Drag { x, y, ..drag })
+        let left = drag.left_origin || below != .Some(drag.spot)
+        u.view.drag = .Some(Drag { x, y, left_origin: left, ..drag })
         u.view.over = below
         return
     }
@@ -1108,7 +1255,11 @@ priv fn Ui.slot_event(mut u: Ui, s: UiState, spot: Spot, kind: u8, value: [u8], 
     let source = slot_at(s, drag.spot) ?? amon.protocol.InventorySlot {}
     let count = std.num.min(drag.count, source.count.to_u32())
     // Se gastó mientras lo llevaba, o lo dejó donde estaba.
-    if count == 0 || below == .Some(drag.spot) { return }
+    if count == 0 { return }
+    if below == .Some(drag.spot) {
+        if drag.button == 2 && !drag.left_origin { u.quick_right_click(s, drag.spot, source, now) }
+        return
+    }
     if below is .Some(to) {
         let there = (slot_at(s, to) ?? amon.protocol.InventorySlot {}).item
         if !u.transfer(s, drag.spot, to, count) {
