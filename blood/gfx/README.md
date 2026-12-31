@@ -47,18 +47,18 @@ Las texturas que llegan jugando suben con `write_image_rows` y los `.glb` se lee
 |---|---|---|---|
 | escena | luz lineal en RGBA16F; MSAA 4× solo con `antialias` 2 | `samples: 0` | – |
 | oclusión + 2 desenfoques | nivel 1: contacto simple a media resolución; 2: horizontes (GTAO) a media; 3: entera. Los dos últimos suman la sombra corta del sol | `contact_samples: 0`, `horizons: 0` | 0,24 ms |
-| niebla con volumen + 2 desenfoques | a media resolución, contra el mapa de sombra; suma el halo de las luces puntuales | `volume: 0` | 0,34 ms |
+| niebla con volumen + 2 desenfoques | a media resolución, 8 pasos en alta y 14 en ultra, contra el mapa de sombra; suma el halo de las luces puntuales con dos muestras de sombra y descarta las de aporte despreciable | `volume: 0` | 0,34 ms |
 | reflejos | a media resolución, un rayo por punto liso (rugosidad menor a 0,5) | `reflections: 0` | 0,05 ms |
 | unión | escena × oclusión + reflejos + niebla | sola, si no hay ninguno de los de arriba | 0,12 ms |
 | suavizado temporal | proyección corrida, historia buscada con la profundidad y recortada por los vecinos; si la escena tiene menos píxeles que el canvas, los completa | `temporal: false` | 0,23 ms |
-| exposición | un píxel que se acostumbra de a poco, de 0,78 a 1,18; con el cuadro lleno de luz baja hasta 0,3 | `adapt: false` | 0,03 ms |
-| desenfoque de fondo | al apuntar (`r.aim`), lo que está bastante más lejos que lo apuntado se ablanda; el centro, el arma y lo cercano quedan nítidos. Solo con el efecto de cámara en alta y ultra | `backdrop: false` | – |
+| exposición | un píxel que se acostumbra de a poco, de 0,78 a 1,18; con el cuadro lleno de luz baja hasta 0,3. En alta y ultra, no con `volumetrics` | `adapt: false` | 0,03 ms |
+| desenfoque de fondo | al apuntar (`r.aim`), lo que está bastante más lejos que lo apuntado se ablanda; el centro, el arma y lo cercano quedan nítidos. Solo con el efecto de cámara en alta y ultra, no con `volumetrics` | `backdrop: false` | – |
 | desenfoque al girar | promedia a lo largo de lo que se corrió la cámara en `SHUTTER` segundos, buscado con la profundidad como el suavizado temporal. Lo que va en la mano no entra. Con la cámara quieta no se dibuja | `motion: false` | – |
 | brillo | de 1/4 a 1/64 | `bloom: false` | 0,04 ms |
 | final (+ FXAA) | nitidez, viñeta, curva ACES, `Grade`, sRGB | `fxaa: false` | 0,08 ms |
 | efecto de cámara | otro programa del pase final (`FILM`): grano, colores que se separan en las esquinas y más viñeta. Apagado corre el de siempre | `film: false` | – |
 
-`post_of(settings)` traduce `r.settings` a estos pases y `set_settings` los cambia en vivo: se sueltan los búferes y se rehacen en el cuadro siguiente. Los programas de los materiales no se rearman (los niveles van en el bloque `Frame`: `shadowFx`, `screenFx`), salvo al pasar a la calidad baja o salir de ella.
+`post_of(settings)` traduce `r.settings` a estos pases y `set_settings` los cambia en vivo: se sueltan los búferes y se rehacen en el cuadro siguiente. Los programas de los materiales no se rearman (los niveles van en el bloque `Frame`: `shadowFx`, `screenFx`), salvo al pasar a la calidad baja o salir de ella. `volumetrics` solo enciende la niebla con volumen (`volume`): la exposición y el fondo dependen de la calidad general (`high_tier`: alta/ultra; en personalizada, sombras, oclusión o reflejos en 2 o más). Las nubes también siguen la calidad general (`sky_steps`: 4, 6, 8 y 12 tramos; en personalizada manda `shadows`), con una sola muestra de luz y la octava más fina solo en ultra.
 
 **Segundo destino (`surface`).** Con `antialias` distinto de 2, la escena escribe además normal, rugosidad y cuánto es sol y cuánto espeja. Lo llena solo todo `.Standard`. Un `.Raw` tiene que terminar con `tonemapping_fragment` (si no, WebGL rechaza el dibujo); si es transparente y quiere reflejos, llama antes a `setSurface( normalDeLaCámara, rugosidad )` y escribe profundidad, como el agua. Con MSAA no hay reflejos en pantalla ni sombra corta: queda el cielo.
 
