@@ -1144,6 +1144,8 @@ for _ in range(9000):
         continue
     if math.hypot(x - DISH[0], z - DISH[1]) < 5.4 or math.hypot(x - HUT[0], z - HUT[1]) < 5.6 or math.hypot(x - GUARD[0], z - GUARD[1]) < 2.9 or (10 < x < 15.5 and 11 < z < 17):
         continue
+    if math.hypot(x - 33.5, z - 36.5) < 8.8 or math.hypot(x - 36.0, z - 26.0) < 2.6 or math.hypot(x + 42.0, z - 24.0) < 4.8:
+        continue
     if noise.noise((x * 0.25, z * 0.25, 5)) < R.uniform(-0.5, 0.15):
         continue
     s.chunk("c10" if z < -8 else "c11" if x < 10 else "c12")
@@ -1759,6 +1761,151 @@ with s.aside(91):
     pallet(47.5, -8.8, 3, 0.4, 0.0)
     crate(-31.8, 0.0, 8.6, (1.1, 0.7, 0.8), 0.4, tint=(0.6, 0.62, 0.46))
     crate(-32.9, 0.0, 7.6, (0.9, 0.5, 0.7), 1.0, tint=(0.6, 0.62, 0.46))
+
+# ==================================================================================================================================
+# Hitos de silueta 2B: segundo radomo, torre de antenas alta, torre de control con mástil y panel, y plato parabólico al oeste.
+
+with s.aside(93):
+    s.chunk("c26")
+    RX2, RZ2, RY2, BR2, CY2 = 33.5, 36.5, 6.4, 7.8, 10.4
+    s.push(RX2, 0, RZ2)
+    s.tube((0, -0.5, 0), (0, RY2 - 0.55, 0), 6.8, sides=32, mat="concrete_worn", tint=(0.82, 0.8, 0.76), caps=False, rows=3)
+    s.tube((0, RY2 - 0.6, 0), (0, RY2, 0), 6.95, 6.95, sides=32, mat="concrete_mossy", tint=(0.86, 0.86, 0.82), caps=True, rows=1)
+    for i in range(12):
+        a = 2 * math.pi * i / 12
+        s.tube((math.cos(a) * 6.86, -0.35, math.sin(a) * 6.86), (math.cos(a) * 6.86, RY2 - 0.7, math.sin(a) * 6.86), 0.09, sides=6, mat="concrete_mossy", tint=(0.74, 0.73, 0.69), caps=False, lods=NEAR)
+    N2 = 16
+    phi0 = math.asin((RY2 - CY2) / BR2)
+    lats = [phi0 + (math.pi / 2 - phi0) * k / 8 for k in range(9)]
+    ball = lambda a, f: Vector((math.cos(a) * math.cos(f) * (BR2 + 0.04), CY2 + math.sin(f) * (BR2 + 0.04), math.sin(a) * math.cos(f) * (BR2 + 0.04)))
+    for i in range(N2):
+        a0, a1 = 2 * math.pi * i / N2, 2 * math.pi * (i + 1) / N2
+        for k, (f0, f1) in enumerate(zip(lats, lats[1:])):
+            q = [ball(a0, f0), ball(a1, f0), ball(a1, f1), ball(a0, f1)]
+            mid = sum(q, Vector()) / 4 - Vector((0, CY2, 0))
+            n = mid.normalized()
+            shade = 0.94 + 0.06 * ((i * 5 + k * 3) % 7) / 6.0
+            whole = (i + k) % 6 == 0
+            front = (0.93 * shade, 0.91 * shade, 0.86 * shade) if not whole else (0.86 * shade, 0.85 * shade, 0.80 * shade)
+            back = [c * 0.66 for c in front]
+            for way, col in ((1, front), (-1, back)):
+                s.poly([p + n * (0.015 * way) for p in q], n * way, [(0.05 + i * 0.4, 0.4 + k * 0.3), (0.05 + (i + 1) * 0.4, 0.4 + k * 0.3), (0.05 + (i + 1) * 0.4, 0.4 + (k + 1) * 0.3), (0.05 + i * 0.4, 0.4 + (k + 1) * 0.3)], "metal_painted", col, BOTH)
+        a = 2 * math.pi * i / N2
+        for k in range(8):
+            s.tube(ball(a, lats[k]), ball(a, lats[k + 1]), 0.085, sides=5, mat="metal_rust", tint=(0.78, 0.74, 0.68), caps=False, lods=BOTH if i % 2 == 0 else NEAR)
+    for k in (2, 4, 6):
+        yk = CY2 + math.sin(lats[k]) * BR2
+        rk = math.cos(lats[k]) * (BR2 + 0.09)
+        s.tube((0, yk - 0.07, 0), (0, yk + 0.07, 0), rk, sides=32, mat="metal_painted", tint=(0.58, 0.54, 0.47), caps=False, rows=1)
+    topY = CY2 + BR2
+    s.tube((0, topY - 0.35, 0), (0, topY + 0.45, 0), 1.5, 0.62, sides=20, mat="metal_rust", tint=(0.72, 0.64, 0.57), rows=1)
+    s.tube((0, topY + 0.4, 0), (0, topY + 4.9, 0), 0.22, 0.08, sides=8, mat="metal_painted", tint=(0.82, 0.35, 0.25), rows=2)
+    for y in (topY + 2.1, topY + 3.4):
+        s.tube((-1.1, y, 0), (1.1, y, 0), 0.055, sides=5, mat="metal_rust", tint=(0.7, 0.62, 0.55), caps=False, lods=NEAR)
+        s.tube((0, y, -1.1), (0, y, 1.1), 0.045, sides=5, mat="metal_rust", tint=(0.7, 0.62, 0.55), caps=False, lods=NEAR)
+    s.tube((0, topY + 4.8, 0), (0, topY + 5.15, 0), 0.16, 0.07, sides=8, mat="lamp_glow", tint=(1, 0.33, 0.2))
+    s.solid((0, 9.1, 0), (13.2, 18.2, 13.2))
+    s.solid((0, 20.85, 0), (0.9, 5.1, 0.9))
+    s.pop()
+
+with s.aside(94):
+    s.chunk("c27")
+    MX2, MZ2 = 36.0, 26.0
+    MY2 = height(MX2, MZ2)
+    s.push(MX2, MY2, MZ2, 0.35)
+    s.block((0, 0.25, 0), (2.8, 0.7, 2.8), "concrete_worn", (0.8, 0.8, 0.76), 0.8, 0.06, solid=True)
+    s.lattice((0, 0.45, 0), 25.5, 2.0, 0.55, 13, 0.075, 4, "metal_rust", (0.84, 0.77, 0.72))
+    s.solid((0, 2.75, 0), (1.9, 3.5, 1.9), open=True)
+    for hy, ang, rad in ((11.4, 0.1, 2.0), (17.4, 2.5, 2.35), (22.6, 4.3, 1.6)):
+        d = Vector((math.cos(ang), 0, math.sin(ang)))
+        c = Vector((0, hy, 0)) + d * 0.85
+        s.tube(c, c + d * 0.85 + Vector((0, 0.18, 0)), 0.1, rad, sides=20, mat="metal_painted", tint=(0.86, 0.84, 0.78), caps=True, rows=2)
+        bar(s, (0, hy, 0), c, 0.12, 0.14, "metal_rust", s.tint(0.06, 0.9))
+        s.tube(c + d * 0.85 + Vector((0, 0.18, 0)), c + d * 1.55 + Vector((0, 0.42, 0)), 0.04, sides=6, mat="metal_rust", caps=False, lods=NEAR)
+    s.tube((0, 25.4, 0), (0, 28.6, 0), 0.06, 0.025, sides=6, mat="metal_rust", caps=False)
+    for y in (26.4, 27.4):
+        s.beam((-0.8, y, 0), (0.8, y, 0), 0.04, 0.04, "metal_rust", lods=NEAR)
+        s.beam((0, y, -0.8), (0, y, 0.8), 0.04, 0.04, "metal_rust", lods=NEAR)
+    s.tube((0, 28.4, 0), (0, 28.8, 0), 0.16, 0.07, sides=8, mat="lamp_glow", tint=(1, 0.33, 0.2))
+    s.pop()
+
+with s.aside(95):
+    s.chunk("c28")
+    s.push(*TOWER)
+    TMX, TMZ = -1.2, 0.0
+    TB, TT = 15.12, 26.0
+    for sx in (-1, 1):
+        for sz in (-1, 1):
+            bar(s, (TMX + sx * 0.42, TB, TMZ + sz * 0.42), (TMX + sx * 0.15, TT, TMZ + sz * 0.15), 0.11, 0.13, "metal_rust", s.tint(0.06, 0.86))
+    for y in (16.8, 19.0, 21.4, 23.6, 25.2):
+        w = 0.42 + (0.15 - 0.42) * (y - TB) / (TT - TB)
+        pts = [Vector((TMX - w, y, TMZ - w)), Vector((TMX + w, y, TMZ - w)), Vector((TMX + w, y, TMZ + w)), Vector((TMX - w, y, TMZ + w))]
+        for i in range(4):
+            a, b = pts[i], pts[(i + 1) % 4]
+            bar(s, a, b, 0.07, 0.08, "metal_painted", (0.74, 0.24, 0.17) if y in (19.0, 23.6) else (0.84, 0.8, 0.72), lods=NEAR)
+            if y < 25.0:
+                y2 = y + 1.6
+                w2 = 0.42 + (0.15 - 0.42) * (y2 - TB) / (TT - TB)
+                p2 = [Vector((TMX - w2, y2, TMZ - w2)), Vector((TMX + w2, y2, TMZ - w2)), Vector((TMX + w2, y2, TMZ + w2)), Vector((TMX - w2, y2, TMZ + w2))]
+                bar(s, a, p2[(i + 2) % 4] if i % 2 else p2[(i + 1) % 4], 0.035, 0.045, "metal_rust", (0.7, 0.58, 0.5), lods=NEAR)
+    # panel horizontal de radar en lo alto
+    s.box((TMX, 22.55, TMZ), (4.7, 1.05, 0.18), "metal_painted", (0.84, 0.82, 0.74), BOTH, step=1.5)
+    s.box((TMX, 22.55, TMZ + 0.11), (4.8, 1.15, 0.06), "metal_rust", (0.66, 0.55, 0.48), BOTH, step=3)
+    for yy in (23.02, 22.08):
+        s.box((TMX, yy, TMZ), (4.75, 0.11, 0.22), "metal_painted", (0.74, 0.24, 0.17), BOTH, step=3)
+    # plato de 3,8 m en la torre
+    dc = Vector((TMX, 18.9, TMZ)) + Vector((-0.55, 0, 0))
+    dd = Vector((-0.78, 0.28, 0.42)).normalized()
+    s.tube(dc, dc + dd * 0.8, 0.08, 1.9, sides=22, mat="metal_painted", tint=(0.86, 0.84, 0.78), caps=True, rows=2)
+    bar(s, (TMX, 18.9, TMZ), dc, 0.14, 0.16, "metal_rust", s.tint(0.06, 0.9))
+    s.tube(dc + dd * 0.8, dc + dd * 1.55, 0.035, sides=6, mat="metal_rust", caps=False, lods=NEAR)
+    # remate y baliza
+    s.tube((TMX, TT, TMZ), (TMX, TT + 2.6, TMZ), 0.07, 0.03, sides=6, mat="metal_rust", caps=False)
+    for y in (TT + 1.1, TT + 2.0):
+        s.beam((TMX - 0.55, y, TMZ), (TMX + 0.55, y, TMZ), 0.04, 0.04, "metal_rust", lods=NEAR)
+    s.tube((TMX, TT + 2.4, TMZ), (TMX, TT + 2.75, TMZ), 0.16, 0.07, sides=8, mat="lamp_glow", tint=(1, 0.33, 0.2))
+    s.pop()
+
+with s.aside(96):
+    s.chunk("c29")
+    s.push(-42.0, 0, 24.0)
+    RAD, FOC = 3.6, 3.4
+    s.tube((0, -0.4, 0), (0, 0.9, 0), 3.65, 3.6, sides=28, mat="concrete_worn", tint=(0.8, 0.79, 0.75), rows=1)
+    s.tube((0, 0.85, 0), (0, 1.05, 0), 3.75, sides=28, mat="concrete_mossy", tint=(0.86, 0.85, 0.81), rows=1)
+    s.tube((0, 0.95, 0), (0, 7.4, 0), 1.0, 0.78, sides=20, mat="metal_painted", tint=(0.62, 0.6, 0.54), caps=False, rows=4)
+    for i in range(8):
+        a = 2 * math.pi * i / 8 + 0.2
+        s.tube((math.cos(a) * 1.08, 1.0, math.sin(a) * 1.08), (math.cos(a) * 0.84, 7.35, math.sin(a) * 0.84), 0.07, sides=5, mat="metal_rust", tint=(0.72, 0.6, 0.52), caps=False, lods=NEAR)
+    s.tube((0, 7.2, 0), (0, 7.7, 0), 0.95, 1.15, sides=18, mat="metal_rust", tint=(0.7, 0.58, 0.5), rows=1)
+    for e in (-1, 1):
+        bar(s, (e * 0.85, 7.6, 0), (e * 0.62, 9.55, 0), 0.18, 0.22, "metal_painted", (0.62, 0.6, 0.54))
+        bar(s, (e * 0.62, 9.55, 0), (e * 0.25, 10.0, 0), 0.16, 0.2, "metal_painted", (0.62, 0.6, 0.54))
+    s.tube((-0.7, 9.55, 0), (0.7, 9.55, 0), 0.2, sides=12, mat="metal_rust")
+    tilt = math.radians(-41)
+    s.push(0, 9.95, 0, 0, tilt)
+    ringY = RAD * RAD / (4 * FOC)
+    fn = lambda u, v: (math.cos(v * 2 * math.pi) * u, u * u / (4 * FOC), math.sin(v * 2 * math.pi) * u)
+    us = [0.15, 1.05, 1.95, 2.85, RAD]
+    vs = [i / 28 for i in range(29)]
+    tint_d = lambda u, v, p: (0.86 * (0.92 + 0.12 * math.sin(v * 13.0)), 0.83 * (0.92 + 0.12 * math.sin(v * 13.0)), 0.75 * (0.92 + 0.12 * math.sin(v * 13.0)))
+    surf(s, lambda u, v: (math.cos(v * 2 * math.pi) * u * 0.985, u * u / (4 * FOC) - 0.09, math.sin(v * 2 * math.pi) * u * 0.985), us, vs, "metal_painted", (0.5, 0.47, 0.42), BOTH, lambda u, v, p: (v * 4.0, u * UV))
+    surf(s, fn, us, vs, "metal_painted", tint_d, BOTH, lambda u, v, p: (v * 4.0, u * UV), flip=True)
+    ring = [Vector((math.cos(2 * math.pi * i / 20) * RAD, ringY, math.sin(2 * math.pi * i / 20) * RAD)) for i in range(21)]
+    for a, b in zip(ring, ring[1:]):
+        s.tube(a, b, 0.11, sides=6, mat="metal_rust", tint=(0.72, 0.62, 0.55), caps=False)
+    for i in range(8):
+        a = 2 * math.pi * i / 8
+        s.tube((0, -0.02, 0), (math.cos(a) * (RAD - 0.15), ringY - 0.1, math.sin(a) * (RAD - 0.15)), 0.045, sides=5, mat="metal_rust", tint=(0.66, 0.55, 0.47), caps=False, lods=NEAR)
+    s.tube((0, -0.1, 0), (0, FOC, 0), 0.06, sides=6, mat="metal_rust", caps=False)
+    s.box((0, FOC + 0.16, 0), (0.36, 0.42, 0.36), "metal_painted", (0.84, 0.82, 0.74), BOTH)
+    for i in (0, 1, 2):
+        a = 2 * math.pi * i / 3 + 0.4
+        s.tube((math.cos(a) * (RAD - 0.2), ringY, math.sin(a) * (RAD - 0.2)), (0, FOC + 0.1, 0), 0.03, sides=5, mat="metal_rust", caps=False, lods=NEAR)
+    s.pop()
+    s.solid((0, 0.32, 0), (7.3, 1.45, 7.3))
+    s.solid((0, 4.2, 0), (1.7, 6.3, 1.7))
+    s.solid((0, 10.6, 0.6), (7.0, 2.4, 5.6))
+    s.pop()
 
 s.spot((-9.2, 0.0, -45.2), 0.4)
 # El orden no cambia lo que hay en cada una: el sexto lugar sigue siendo el de la entrada.

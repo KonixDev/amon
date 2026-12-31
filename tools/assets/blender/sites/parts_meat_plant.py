@@ -346,7 +346,7 @@ def boilers(s, g):
     s.spot((20.45, 0.12, -22.9), math.pi / 2, grade=1)
     # chimenea grande
     s.chunk("c24")
-    x, z, high = 17.0, -27.4, 31.0
+    x, z, high = 17.0, -27.4, 38.0
     s.box((x, 1.3, z), (4.4, 2.6, 4.4), BRICK, (0.82, 0.8, 0.78), BOTH, step=1.0, solid=True)
     s.box((x, 2.7, z), (4.7, 0.22, 4.7), WORN, (0.72, 0.7, 0.68), BOTH, step=2.0)
     s.box((x, 1.5, (z + 2.2 + g.BZ0 - 11.2) / 2), (1.8, 1.9, 1.4), BRICK, (0.76, 0.72, 0.7), BOTH, solid=True)
@@ -367,8 +367,12 @@ def boilers(s, g):
         s.push(x + math.cos(a) * 1.18, high + 0.15 + 0.1 * (i % 3), z + math.sin(a) * 1.18, -a)
         s.box((0, 0, 0), (0.34, 0.36 + 0.2 * (i % 3), 0.62), BRICK, s.tint(0.12, 0.8), BOTH)
         s.pop()
+    s.tube((x, high + 0.1, z), (x, high + 1.7, z), 0.035, 0.02, sides=6, mat=IRON, tint=(0.7, 0.6, 0.55), caps=False)
+    s.tube((x, high + 1.55, z), (x, high + 1.8, z), 0.12, 0.05, sides=8, mat="lamp_glow", tint=(1, 0.32, 0.2))
+    s.solid((x, high + 0.85, z), (0.2, 1.7, 0.2))
+    span = (high - 2.7) / 3
     for k in range(3):
-        a, b = 2.7 + 9.4 * k, 2.7 + 9.4 * (k + 1)
+        a, b = 2.7 + span * k, 2.7 + span * (k + 1)
         for t in (0.0, math.pi / 4):
             s.solid((x, (a + b) / 2, z), (r((a + b) / 2) * 1.5, b - a, r((a + b) / 2) * 1.5), t)
     for e in (-0.2, 0.2):
@@ -376,6 +380,11 @@ def boilers(s, g):
     for i in range(34):
         y = 3.4 + i * 0.8
         s.beam((x - 0.2, y, z + r(y) + 0.17 + 0.2 * y / high), (x + 0.2, y, z + r(y) + 0.17 + 0.2 * y / high), 0.025, 0.025, IRON, lods=NEAR)
+    keep_rng = s.rng.getstate()
+    for i in range(34, int((high - 3.4) / 0.8) + 1):
+        y = 3.4 + i * 0.8
+        s.beam((x - 0.2, y, z + r(y) + 0.17 + 0.2 * y / high), (x + 0.2, y, z + r(y) + 0.17 + 0.2 * y / high), 0.025, 0.025, IRON, tint=(0.7, 0.6, 0.55), lods=NEAR)
+    s.rng.setstate(keep_rng)
 
 
 def cold_room(s, g):
