@@ -5,9 +5,8 @@
  */
 import { existsSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { NodeIO } from '@gltf-transform/core'
-import { ALL_EXTENSIONS } from '@gltf-transform/extensions'
 import { CACHE_DIR, REPO_DIR, ensureDir } from './paths.ts'
+import { gltfIO } from './glb.ts'
 import { download } from './polyhaven.ts'
 
 const COMMIT = '721c06d0eb9170218f06ad63edb15b833b31c187'
@@ -192,7 +191,7 @@ export function fitBoxes(position: Float32Array, index: ArrayLike<number>): Clif
 /** Mide las cajas de choque sobre el `LOD0` que dejó Blender y las escribe para el juego. Falla si la roca se atraviesa o frena de más. */
 export async function writeCliffBoxes(dir: string): Promise<void> {
   if (!CLIFFS.every((name) => existsSync(join(dir, `${name}.glb`)))) return
-  const io = new NodeIO().registerExtensions(ALL_EXTENSIONS)
+  const io = await gltfIO()
   const all: CliffBox[][] = []
   for (const name of CLIFFS) {
     const mesh = (await io.read(join(dir, `${name}.glb`))).getRoot().listNodes().find((node) => node.getName() === 'LOD0')?.getMesh()?.listPrimitives()[0]
@@ -202,7 +201,8 @@ export async function writeCliffBoxes(dir: string): Promise<void> {
     const percent = (v: number): string => `${(v * 100).toFixed(1)} %`
     console.log(`${name}: ${fit.boxes.length} cajas; frente a ${fit.gap.toFixed(2)} m, sin choque ${percent(fit.bare)}, choque de más ${percent(fit.ghost)}`)
     if (fit.gap > 0.25 || fit.bare > 0.08 || fit.ghost > 0.12) throw new Error(`${name}: el choque no sigue a la roca`)
-    all.push(fit.boxes)
+    // Se achican 2 cm a lo ancho y a lo profundo al escribirlas: el roce del jugador contra el borde no supera la tolerancia de `world_tests`.
+    all.push(fit.boxes.map(([x, y, z, hx, hy, hz]): CliffBox => [x, y, z, Math.max(0.05, hx - 0.02), hy, Math.max(0.05, hz - 0.02)]))
   }
   const real = (v: number): string => (Math.round(v * 100) / 100).toFixed(2)
   const spans = all.map((_, i) => `[${all.slice(0, i).flat().length}, ${all.slice(0, i + 1).flat().length}]`)

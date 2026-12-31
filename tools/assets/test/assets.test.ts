@@ -4,6 +4,9 @@ import { join } from 'node:path'
 import { ItemId } from '@amon/shared/protocol'
 import sharp from 'sharp'
 import { CREDITS, creditsMarkdown, matches } from '../src/credits.ts'
+import { BLOQUEADOS, ELEGIDOS } from '../src/elegidos.ts'
+import { REEMPLAZOS, slotOf } from '../src/reemplazos.ts'
+import { ACANTILADOS, ACANTILADOS_BASE, ACANTILADOS_VARIANTES, ARBOLES, ARBOLES_BASE, VARIANTES } from '../src/variantes.ts'
 import { SHARED } from '../src/sketchfab.ts'
 import { GARMENTS } from '../src/clothes.ts'
 import { ARM_ICONS, BLOOD_ICONS, ICON_SIZE, MAX_ICONS_BYTES, RENDERED_ICONS, SHEET_NAMES } from '../src/icons.ts'
@@ -51,24 +54,99 @@ describe('créditos', () => {
       expect(credit.pattern.startsWith('ui/')).toBe(true)
     }
     const named = CREDITS.filter((credit) => credit.license.includes('CC BY') && credit.author !== 'AMON')
+    const elegidosCCBY = [
+      ...ELEGIDOS.flatMap((entry) => {
+        const slot = slotOf(entry)
+        return slot && entry.licencia.includes('CC BY') ? [slot.target] : []
+      }),
+      ...VARIANTES.flatMap((variant) => {
+        const entry = ELEGIDOS.find((one) => one.id === variant.id)
+        return entry && entry.licencia.includes('CC BY') ? [variant.target] : []
+      }),
+      ...ARBOLES.flatMap((variant) => {
+        const entry = ELEGIDOS.find((one) => one.id === variant.id)
+        return entry && entry.licencia.includes('CC BY') ? [variant.target] : []
+      }),
+      ...ACANTILADOS.flatMap((variant) => {
+        const entry = ELEGIDOS.find((one) => one.id === variant.id)
+        return entry && entry.licencia.includes('CC BY') ? [variant.target] : []
+      }),
+      ...ACANTILADOS_VARIANTES.flatMap((variant) => {
+        const entry = ELEGIDOS.find((one) => one.id === variant.id)
+        return entry && entry.licencia.includes('CC BY') ? [variant.target] : []
+      }),
+    ]
     expect(named.map((credit) => credit.pattern).sort()).toEqual([
       ...files.filter((path) => /^models\/(firstperson|weapons\/world)\//.test(path) || /^models\/weapons\/(bandage|medkit|syringe)\.glb$/.test(path)),
+      ...elegidosCCBY,
       ...ARM_ICONS.filter((name) => name !== 'bow').flatMap((name) => [`icons/${name}.webp`, `ui/engravings/${name}.webp`]),
     ].sort())
     for (const credit of named) {
       expect([credit.pattern, credit.license]).toEqual([credit.pattern, CC_BY])
-      expect(credit.origin).toMatch(/^«[^»]+» https:\/\/sketchfab\.com\/3d-models\/\S+/)
+      expect(credit.origin).toMatch(/^«[^»]+» https:\/\/sketchfab\.com\/(?:3d-)?models\/\S+/)
       expect([credit.pattern, credit.changes.length > 60]).toEqual([credit.pattern, true])
     }
     expect(shown).toContain('creativecommons.org/licenses/by/4.0')
     for (const page of ['bumstrum', 'Lyndschoko', 'MadeByYeshe', 'Moony_State', 'ccransh', 'Tactical_Beard']) expect(shown).toContain(`sketchfab.com/${page}`)
     for (const { title, author } of [...Object.values(ORIGINS), ...Object.values(SHARED)]) expect([title, shown.includes(title), shown.includes(author)]).toEqual([title, true, true])
+    for (const entry of ELEGIDOS.filter((one) => (slotOf(one) || VARIANTES.some((variant) => variant.id === one.id) || ARBOLES.some((variant) => variant.id === one.id) || ACANTILADOS.some((variant) => variant.id === one.id) || ACANTILADOS_VARIANTES.some((variant) => variant.id === one.id)) && one.licencia.includes('CC BY'))) {
+      expect([entry.titulo, shown.includes(entry.titulo), shown.includes(entry.autor)]).toEqual([entry.titulo, true, true])
+    }
   })
 
   test('ninguna fila sobra y el .md está al día', async () => {
     expect(CREDITS.filter((credit) => !files.some((path) => matches(credit.pattern, path)))).toEqual([])
     const markdown = await Bun.file(join(ASSETS_DIR, 'CREDITOS.md')).text()
     expect(markdown.replaceAll('\r\n', '\n')).toBe(creditsMarkdown())
+  })
+})
+
+describe('catálogo C-1739', () => {
+  test('los elegidos disponibles se reparten en slots únicos y los bloqueados dicen por qué', () => {
+    expect(ELEGIDOS.length).toBe(83)
+    expect(BLOQUEADOS.every((entry) => entry.fuente.tipo === 'bloqueado' && entry.fuente.motivo.length > 10)).toBe(true)
+    expect(ELEGIDOS.filter((entry) => entry.fuente.tipo !== 'bloqueado').length).toBe(65)
+    const used = ELEGIDOS.filter((entry) => entry.reemplazo)
+    expect(used.length).toBe(Object.keys(REEMPLAZOS).length)
+    expect(new Set(used.map((entry) => entry.reemplazo)).size).toBe(used.length)
+    for (const entry of used) {
+      const slot = slotOf(entry)
+      expect([entry.titulo, !!slot, existsSync(join(ASSETS_DIR, slot?.target ?? ''))]).toEqual([entry.titulo, true, true])
+    }
+  })
+})
+
+describe('variantes visuales C-1739', () => {
+  test('cada variante conserva la caja de su slot y pesa como máximo 1,3 MB', () => {
+    expect(VARIANTES.length).toBe(22)
+    for (const variant of VARIANTES) {
+      const slot = REEMPLAZOS[variant.slot]
+      if (!slot) throw new Error(`Falta el slot ${variant.slot}`)
+      const model = manifest.models[variant.target]
+      if (!model) throw new Error(`Falta ${variant.target}`)
+      expect([variant.target, model.box.min.map((v) => Math.round(v * 1000) / 1000), model.box.max.map((v) => Math.round(v * 1000) / 1000)])
+        .toEqual([variant.target, [...slot.box.min], [...slot.box.max]])
+      expect([variant.target, model.bytes <= 1_300_000]).toEqual([variant.target, true])
+    }
+    expect(ACANTILADOS_VARIANTES.length).toBe(3)
+    for (const variant of ACANTILADOS_VARIANTES) {
+      const base = ACANTILADOS_BASE[variant.slot]
+      if (!base) throw new Error(`Falta la base ${variant.slot}`)
+      const model = manifest.models[variant.target]
+      if (!model) throw new Error(`Falta ${variant.target}`)
+      expect(model.box.min.map((v) => Math.round(v * 1000) / 1000)).toEqual([...base.box.min])
+      expect(model.box.max.map((v) => Math.round(v * 1000) / 1000)).toEqual([...base.box.max])
+      expect([variant.target, model.bytes <= 1_300_000]).toEqual([variant.target, true])
+    }
+    expect(ARBOLES.length).toBe(7)
+    for (const variant of ARBOLES) {
+      const base = ARBOLES_BASE[variant.slot]
+      if (!base) throw new Error(`Falta la base ${variant.slot}`)
+      const model = manifest.models[variant.target]
+      if (!model) throw new Error(`Falta ${variant.target}`)
+      expect([variant.target, model.box.min.map((v) => Math.round(v * 1000) / 1000), model.box.max.map((v) => Math.round(v * 1000) / 1000)])
+        .toEqual([variant.target, [...base.box.min], [...base.box.max]])
+    }
   })
 })
 
