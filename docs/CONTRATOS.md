@@ -39,7 +39,7 @@ assets/                     recursos ya procesados + CREDITOS.md
 - `resourceId = (sectorIndex << 10) | propIndex` (uint32). Máximo 1024 objetos por sector.
 
 ## 3. config.ts
-`GAME_NAME='AMON'`, `GAME_VERSION`, `DEFAULT_PORT=28900`, `PROTOCOL_VERSION=2` (en Blood, 19: `blood/CONTRATOS.md`), `WORLDGEN_VERSION=1` (en Blood, 5: «Mundo v5» en `blood/CONTRATOS.md`), `SECTOR_SIZE=64`, `WORLD_SIZES=[2048,4096,8192]`, `DEFAULT_WORLD_SIZE=4096`, `TICK_HZ=30`, `SNAPSHOT_HZ=20`, `INPUT_HZ=30`, `INTERP_DELAY_MS=100`, `REWIND_MAX_MS=200`, `RADIUS_SIM=160`, `RADIUS_ENTITIES=256`, `RADIUS_BUILDINGS=384`, `MAX_MESSAGE_BYTES=4096` (de cliente a servidor).
+`GAME_NAME='AMON'`, `GAME_VERSION`, `DEFAULT_PORT=28900`, `PROTOCOL_VERSION=2` (en Blood, 19: `blood/CONTRATOS.md`), `WORLDGEN_VERSION=1` (en Blood, 6: «Mundo v6» en `blood/CONTRATOS.md`), `SECTOR_SIZE=64`, `WORLD_SIZES=[2048,4096,8192]`, `DEFAULT_WORLD_SIZE=4096`, `TICK_HZ=30`, `SNAPSHOT_HZ=20`, `INPUT_HZ=30`, `INTERP_DELAY_MS=100`, `REWIND_MAX_MS=200`, `RADIUS_SIM=160`, `RADIUS_ENTITIES=256`, `RADIUS_BUILDINGS=384`, `MAX_MESSAGE_BYTES=4096` (de cliente a servidor).
 
 ## 4. worldgen
 ```ts
