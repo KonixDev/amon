@@ -13,7 +13,7 @@ import { MANIFEST_PATH, buildManifest, totalBytes } from './manifest.ts'
 import { ASSETS_DIR, ensureDir } from './paths.ts'
 import { buildPieces } from './pieces.ts'
 import { buildPlayer } from './player.ts'
-import { buildReemplazos, buildVariantes } from './reemplazos.ts'
+import { buildAcantilados, buildReemplazos, buildVariantes } from './reemplazos.ts'
 import { buildRocks } from './rocks.ts'
 import { buildTerrain } from './terrain.ts'
 import { buildTrees } from './trees.ts'
@@ -31,6 +31,8 @@ const GROUPS: Readonly<Record<string, () => Promise<void>>> = {
   reemplazos: buildReemplazos,
   /** Variantes visuales deterministas de esos slots (mismo choque y topes). */
   variantes: buildVariantes,
+  /** Acantilados elegidos, sus variantes y las cajas de choque. */
+  acantilados: buildAcantilados,
   wild: buildWild,
   weapons: buildWeapons,
   archery: buildArchery,

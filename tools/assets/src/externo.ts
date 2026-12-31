@@ -44,6 +44,8 @@ export interface ExternalOptions {
   sway?: boolean
   /** Renombra los materiales a `arbol_0`, `arbol_1`… para no disparar reglas de los árboles armados. */
   renameMaterials?: boolean
+  /** Espesor interior hacia +Z en el LOD0: duplica la malla corrida para que el choque de acantilados tenga volumen. */
+  thickness?: number
 }
 
 let shared: NodeIO | undefined
@@ -178,9 +180,9 @@ function collect(doc: Document, yawDeg: number): Record<string, { material: Mate
             if (i + 2 >= count) break
           }
         }
-        cur.position.push(...p)
-        cur.normal.push(...n)
-        cur.uv.push(...u)
+        for (let i = 0; i < p.length; i++) cur.position.push(p[i]!)
+        for (let i = 0; i < n.length; i++) cur.normal.push(n[i]!)
+        for (let i = 0; i < u.length; i++) cur.uv.push(u[i]!)
       }
     }
     for (const child of node.listChildren()) visit(child, world)
@@ -458,7 +460,9 @@ export async function packExterno(source: string, target: string, options: Exter
 
   const limits = options.limits
   for (let level = 0; level < 3; level++) {
-    const limit = limits[level] ?? limits[limits.length - 1] ?? totalTris
+    const rawLimit = limits[level] ?? limits[limits.length - 1] ?? totalTris
+    const thick = level === 0 ? (options.thickness ?? 0) : 0
+    const limit = thick > 0 ? Math.max(1, Math.floor(rawLimit / 2)) : rawLimit
     const mesh = out.createMesh(`LOD${level}`)
     let ratio = totalTris > limit ? (limit * 0.98) / totalTris : 1
     let parts: Chunk[] = []
@@ -505,6 +509,49 @@ export async function packExterno(source: string, target: string, options: Exter
         }
       }
       if (bulge < 1) smoothNormals(part)
+      if (thick > 0) {
+        // Copia corrida hacia +Z con las caras dadas vuelta: cierra el volumen para `fitBoxes` sin cambiar el frente.
+        // Antes se comprime la profundidad para que la copia entre en la caja del choque.
+        const zMin = options.box.min[2]!
+        const zMax = options.box.max[2]!
+        const spanZ = zMax - zMin
+        if (spanZ > thick) {
+          const factor = (spanZ - thick) / spanZ
+          for (let i = 2; i < part.position.length; i += 3) part.position[i] = zMin + (((part.position[i] ?? zMin) - zMin) * factor)
+        }
+        const count = part.position.length / 3
+        const pos: Float32Array<ArrayBuffer> = new Float32Array(count * 6)
+        const nor: Float32Array<ArrayBuffer> = new Float32Array(count * 6)
+        const uv: Float32Array<ArrayBuffer> = new Float32Array(count * 4)
+        for (let i = 0; i < count; i++) {
+          for (let k = 0; k < 3; k++) {
+            pos[i * 3 + k] = part.position[i * 3 + k] ?? 0
+            pos[(count + i) * 3 + k] = part.position[i * 3 + k] ?? 0
+            nor[i * 3 + k] = part.normal[i * 3 + k] ?? 0
+            nor[(count + i) * 3 + k] = -(part.normal[i * 3 + k] ?? 0)
+          }
+          pos[(count + i) * 3 + 2] = (pos[(count + i) * 3 + 2] ?? 0) + thick
+          uv[i * 2] = part.uv[i * 2] ?? 0
+          uv[i * 2 + 1] = part.uv[i * 2 + 1] ?? 0
+          uv[(count + i) * 2] = part.uv[i * 2] ?? 0
+          uv[(count + i) * 2 + 1] = part.uv[i * 2 + 1] ?? 0
+        }
+        const idx: Uint32Array<ArrayBuffer> = new Uint32Array(part.index.length * 2)
+        for (let i = 0; i < part.index.length; i += 3) {
+          const [a, b, c] = [part.index[i]!, part.index[i + 1]!, part.index[i + 2]!]
+          idx[i] = a
+          idx[i + 1] = b
+          idx[i + 2] = c
+          const at = part.index.length + i
+          idx[at] = a + count
+          idx[at + 1] = c + count
+          idx[at + 2] = b + count
+        }
+        part.position = pos
+        part.normal = nor
+        part.uv = uv
+        part.index = idx
+      }
       const material = materials.get(part.material.name)!
       const primitive = out.createPrimitive()
         .setAttribute('POSITION', out.createAccessor().setType('VEC3').setArray(part.position).setBuffer(buffer))

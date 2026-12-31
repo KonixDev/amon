@@ -13,7 +13,7 @@ import { TERRAIN } from './terrain.ts'
 import { CLIFFS } from './cliffs.ts'
 import { ELEGIDOS, type Elegido } from './elegidos.ts'
 import { slotOf } from './reemplazos.ts'
-import { ARBOLES, VARIANTES } from './variantes.ts'
+import { ACANTILADOS, ACANTILADOS_VARIANTES, ARBOLES, VARIANTES } from './variantes.ts'
 import { WILD } from './wild.ts'
 
 /** Fila de crédito de un original externo que ocupa un archivo del juego. */
@@ -45,6 +45,14 @@ const REEMPLAZOS_CREDITOS: readonly Credit[] = [
     return entry ? [creditoExterno(entry, variant.target)] : []
   }),
   ...ARBOLES.flatMap((variant): Credit[] => {
+    const entry = ELEGIDOS.find((one) => one.id === variant.id)
+    return entry ? [creditoExterno(entry, variant.target)] : []
+  }),
+  ...ACANTILADOS.flatMap((variant): Credit[] => {
+    const entry = ELEGIDOS.find((one) => one.id === variant.id)
+    return entry ? [creditoExterno(entry, variant.target)] : []
+  }),
+  ...ACANTILADOS_VARIANTES.flatMap((variant): Credit[] => {
     const entry = ELEGIDOS.find((one) => one.id === variant.id)
     return entry ? [creditoExterno(entry, variant.target)] : []
   }),
@@ -446,9 +454,9 @@ export const CREDITS: readonly Credit[] = [
   ...BLOOD_ICONS.map((name): Credit => ({
     pattern: `icons/${name}.webp`, origin: OWN, author: 'AMON', license: CC0, changes: 'Modelado, pintado y dibujado por código en Blender (tools/assets/blender/animal_icons.py), 128 px, WebP',
   })),
-  ...CLIFFS.map((name): Credit => ({
+  ...CLIFFS.filter((name) => !ACANTILADOS.some((variant) => variant.target === `models/wild/${name}.glb`)).map((name): Credit => ({
     pattern: `models/wild/${name}.glb`, origin: `https://github.com/maxliebscher/GeoloJS · ${ph('marble_cliff_02')}`, author: 'Max Liebscher (forma); Amal Kumar (textura)', license: CC0,
-    changes: 'Forma calculada con GeoloJS, un generador con código MIT (© 2026 Max Liebscher) que se baja y no se copia acá (tools/assets/src/cliffs.ts), llevada a la medida del juego, con la roca del terreno proyectada y capas, grietas y líquen por código (tools/assets/blender/wild.py); no usa las texturas ni las fotos de GeoloJS. Tres niveles, WebP y Meshopt',
+    changes: 'Forma calculada con GeoloJS, un generador con código MIT (© 2026 Max Liebscher) que se baja y no se copia acá (tools/assets/src/cliffs.ts), llevada a la medida del juego, con la roca del terreno proyectada y capas, grietas y líquen por código (tools/assets/src/blender/wild.py); no usa las texturas ni las fotos de GeoloJS. Tres niveles, WebP y Meshopt',
   })),
   ...Object.entries(WILD).filter(([name]) => !CLIFFS.includes(name) && !REEMPLAZADOS_WILD.has(name)).map(([name, { scans, tiles }]) => scanned(`models/wild/${name}.glb`, [...scans, ...tiles],
     tiles.length > 0

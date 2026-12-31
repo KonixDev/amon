@@ -9,7 +9,8 @@ import { ELEGIDOS, OBJAVERSE_GLBS, type Elegido } from './elegidos.ts'
 import { type Box, packExterno } from './externo.ts'
 import { CACHE_DIR, ASSETS_DIR } from './paths.ts'
 import { download, modelGltf } from './polyhaven.ts'
-import { ARBOLES, ARBOLES_BASE, VARIANTES } from './variantes.ts'
+import { ACANTILADOS, ACANTILADOS_BASE, ACANTILADOS_VARIANTES, ARBOLES, ARBOLES_BASE, VARIANTES } from './variantes.ts'
+import { writeCliffBoxes } from './cliffs.ts'
 import { WILD } from './wild.ts'
 
 export interface Slot {
@@ -131,4 +132,30 @@ export async function buildVariantes(): Promise<void> {
     }
   }
   await Promise.all([work(), work(), work()])
+}
+
+/** Acantilados: reemplaza los 8 modelos base, regenera las cajas de choque y suma las 2 variantes. */
+export async function buildAcantilados(): Promise<void> {
+  const only = process.env.AMON_ACANTILADOS?.split(',')
+  const pack = async (variant: (typeof ACANTILADOS)[number], kind: string): Promise<void> => {
+    const entry = ELEGIDOS.find((one) => one.id === variant.id)
+    const slot = ACANTILADOS_BASE[variant.slot]
+    if (!entry || !slot) throw new Error(`Acantilado desconocido: ${variant.id} (${variant.slot})`)
+    const source = await sourceOf(entry)
+    await packExterno(source, join(ASSETS_DIR, variant.target), {
+      box: slot.box,
+      limits: slot.limits,
+      textureSize: variant.textureSize ?? 512,
+      quality: variant.quality ?? 70,
+      ...(variant.map ? { map: variant.map } : {}),
+      ...(variant.bulge !== undefined ? { bulge: variant.bulge } : {}),
+      ...(variant.thickness !== undefined ? { thickness: variant.thickness } : {}),
+    })
+    console.log(`${kind} ${variant.slot}: ${entry.titulo} (${entry.autor}) → ${variant.target}`)
+  }
+  const primaries = ACANTILADOS.filter((v) => !only || only.includes(v.slot) || only.includes(v.target))
+  for (const variant of primaries) await pack(variant, 'acantilado')
+  await writeCliffBoxes(join(ASSETS_DIR, 'models/wild'))
+  const extras = ACANTILADOS_VARIANTES.filter((v) => !only || only.includes(v.slot) || only.includes(v.target))
+  for (const variant of extras) await pack(variant, 'acantilado variante')
 }

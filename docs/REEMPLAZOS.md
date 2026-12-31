@@ -106,19 +106,32 @@ Se adaptaron 7 de los 9 árboles/arbustos disponibles como variantes determinist
   árbol sumaron ~2,8 MB usando texturas de 512 px (768 el tronco muerto) y topes de 24k/4k/0,8k triángulos para
   pinos, 12k/2,5k/0,6k para el árbol muerto y 6k/1,5k/0,4k para arbustos.
 
-## Pendiente (fase 4)
+## Fase 4 — acantilados (10 modelos adaptados)
 
-1. **Pinos altos de Poly Haven:** `pine_tree_01` (17,2 M triángulos) y `fir_tree_01` (7,0 M) quedaron sin adaptar
-   por peso. Si se quieren, hace falta un recorte/simplificación fuera del pipeline actual o aceptar un modelo más
-   liviano.
-2. **Acantilados y arco marino:** 10 modelos elegidos disponibles (4 Poly Haven: Rock Face 01/02, Coastal Cliff 01,
-   Mountainside; 6 Sketchfab: Azure Window, Cliff y Cliffs de DJMaesen, Rock Wall Scan, White Cliffs of Dover,
-   Projet Aaron). No se adaptaron: sus mallas deben entrar en `cliff_size` fijo, medirse con `fitBoxes` en
-   `cliff_boxes.blood` (≤16 cajas, frente ≤0,25 m, roca sin choque ≤8 %, choque de más ≤12 %) y regenerar golden.
-3. **Armas nuevas:** 6 modelos elegidos disponibles (Shotgun, STEN Mk5, Hunting Rifle, SG553, Time Bomb y Makeshift
+Se adaptaron los 10 acantilados disponibles: 7 reemplazan los modelos base y 3 son variantes visuales deterministas.
+
+- `cliff_blocks` ← Rock Face 01 (Poly Haven), `cliff_beds` ← Rock Face 02 (PH), `cliff_slate` ←
+  Coastal Cliff 01 (PH), `cliff_alcove` ← Mountainside (PH), `cliff_pillar` ← Cliff (DJMaesen),
+  `fallen_block` ← Cliffs (DJMaesen), `rubble` ← Projet Aaron - Rock Wall collection (Meleagors).
+- **`sea_arch` conserva el modelo GeoloJS**: la malla de Azure Window no tiene hueco pasante y no permite cruzar el
+  arco (`sim` exige `por el hueco del arco se pasa`), así que Azure Window pasó a ser variante visual de
+  `cliff_alcove`. Variantes: `cliff_slate_1` ← White Cliffs of Dover, `cliff_beds_1` ← Rock Wall Scan y
+  `cliff_alcove_1` ← Azure Window.
+- `packExterno` ganó `thickness` (duplica la superficie corrida en +Z y comprime Z para que el volumen entre en la
+  caja; `fitBoxes` necesita más de 0,15 m de espesor), `map` por eje (frente en -Z) y `bulge` para llenar el choque.
+- `cliff_boxes.blood` se regenera con `writeCliffBoxes` usando `gltfIO()` (con Meshopt) y `fitBoxes`: 6–16 cajas
+  por tipo, frente ≤0,23 m, sin choque ≤0,7 %, choque de más ≤3,7 %; al escribirlas se achican 2 cm en ancho/fondo
+  para que el roce del jugador no supere la tolerancia de `world_tests`. `sim` (102 tests) y `nature` en verde.
+- `MODEL_PATHS` pasa a 64 kinds (`VARIANT_COUNT = 31`). Total de `assets/`: 264,7 MB (tope 280 MB).
+
+## Pendiente (fase 5)
+
+1. **Armas nuevas:** 6 modelos elegidos disponibles (Shotgun, STEN Mk5, Hunting Rifle, SG553, Time Bomb y Makeshift
    C-4). Requieren `ItemId`/protocolo, reglas del servidor, íconos, planillas de `gunplay`, holds y primera persona
    con animaciones/huesos adaptados. El AK actual se conserva; los 3 bloqueados (Sledge Hammer, MP5, AKM old) no se
    sustituyen.
-4. **Camioneta Step Van (2,5 M triángulos):** disponible en Objaverse pero no se cableó por su peso extremo.
-5. **15 modelos bloqueados restantes de Sketchfab** (los 3 de armas + 12 de props/árboles/acantilados listados
+2. **Camioneta Step Van (2,5 M triángulos):** disponible en Objaverse pero no se cableó por su peso extremo.
+3. **Pinos altos de Poly Haven:** `pine_tree_01` (17,2 M triángulos) y `fir_tree_01` (7,0 M) quedaron sin adaptar
+   por peso; hace falta simplificación previa o un LOD publicado.
+4. **15 modelos bloqueados restantes de Sketchfab** (los 3 de armas + 12 de props/árboles/acantilados listados
    arriba) siguen sin descarga lícita disponible.

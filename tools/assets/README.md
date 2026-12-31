@@ -1,6 +1,6 @@
 # Recursos gráficos
 
-`bun run --cwd tools/assets build` baja los originales, los procesa y escribe `assets/`. Con uno o más grupos rehace solo eso: `terrain`, `trees`, `rocks`, `reemplazos`, `variantes`, `weapons`, `archery`, `firstbow`, `props`, `arms`, `food`, `cures`, `placeables`, `events`, `build`, `player`, `clothes`, `guards`, `firstperson`, `world`, `holds`, `animals`, `voices`, `icons`.
+`bun run --cwd tools/assets build` baja los originales, los procesa y escribe `assets/`. Con uno o más grupos rehace solo eso: `terrain`, `trees`, `rocks`, `reemplazos`, `variantes`, `acantilados`, `weapons`, `archery`, `firstbow`, `props`, `arms`, `food`, `cures`, `placeables`, `events`, `build`, `player`, `clothes`, `guards`, `firstperson`, `world`, `holds`, `animals`, `voices`, `icons`.
 
 - **Blender 4.5** en `/Applications`, o su ruta en `BLENDER` (sirve el del .dmg sin instalar). Corre sin ventana, hasta tres a la vez.
 - Los originales quedan en una carpeta temporal (`AMON_ASSETS_CACHE` para elegirla), nunca en el repo.

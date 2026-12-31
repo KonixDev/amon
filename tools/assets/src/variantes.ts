@@ -20,6 +20,7 @@ export interface Variante {
   cutout?: boolean
   sway?: boolean
   renameMaterials?: boolean
+  thickness?: number
 }
 
 export const VARIANTES: readonly Variante[] = [
@@ -70,4 +71,34 @@ export const ARBOLES: readonly Variante[] = [
   { id: '9bdd36641ef541adb51f0d01ddb07b2c', slot: 'dead_tree', target: 'models/trees/variants/dead_tree_2.glb', textureSize: 512, quality: 72, maxMaterials: 4, cutout: true, sway: true, renameMaterials: true },
   { id: 'shrub_03', slot: 'bush', target: 'models/trees/variants/bush_1.glb', textureSize: 512, quality: 76, maxMaterials: 4, cutout: true, sway: true, renameMaterials: true },
   { id: '8db54bf299954daa9ee29b233e923672', slot: 'bush', target: 'models/trees/variants/bush_2.glb', textureSize: 512, quality: 72, maxMaterials: 6, cutout: true, sway: true, renameMaterials: true },
+]
+
+/** Cajas y topes de los acantilados base (los mismos de `models/wild/cliff_*.glb` y `wild.ts`). */
+export const ACANTILADOS_BASE: Readonly<Record<string, { box: Box; limits: readonly number[] }>> = {
+  cliff_blocks: { box: { min: [-4.199, -0.895, -2.1], max: [4.204, 4.802, 2.102] }, limits: [6000, 1500, 320] },
+  cliff_beds: { box: { min: [-3.8, -0.9, -2], max: [3.8, 5.195, 2.004] }, limits: [5000, 1300, 280] },
+  cliff_slate: { box: { min: [-3.8, -0.906, -2], max: [3.8, 4.998, 2] }, limits: [5000, 1300, 280] },
+  cliff_alcove: { box: { min: [-2.706, -0.893, -2.299], max: [2.699, 5.4, 2.302] }, limits: [5000, 1300, 280] },
+  cliff_pillar: { box: { min: [-1.9, -0.885, -1.7], max: [1.9, 7.2, 1.7] }, limits: [4500, 1100, 240] },
+  fallen_block: { box: { min: [-1.806, -0.512, -1.353], max: [1.806, 1.904, 1.363] }, limits: [1600, 450, 120] },
+  rubble: { box: { min: [-2.693, -0.417, -1.905], max: [2.69, 1.25, 1.903] }, limits: [3200, 900, 240] },
+  sea_arch: { box: { min: [-6.5, -2.401, -2.613], max: [6.5, 8.599, 2.598] }, limits: [7000, 1800, 420] },
+}
+
+/** Acantilados elegidos que reemplazan a los 8 base (C-1739). */
+export const ACANTILADOS: readonly Variante[] = [
+  { id: 'rock_face_01', slot: 'cliff_blocks', target: 'models/wild/cliff_blocks.glb', map: ['x', 'y', 'z'], textureSize: 512, quality: 70, maxMaterials: 8 , bulge: 0.35, thickness: 0.4 },
+  { id: 'rock_face_02', slot: 'cliff_beds', target: 'models/wild/cliff_beds.glb', map: ['x', 'y', '-z'], textureSize: 512, quality: 70, maxMaterials: 8 , bulge: 0.4, thickness: 0.4 },
+  { id: 'coastal_cliff_01', slot: 'cliff_slate', target: 'models/wild/cliff_slate.glb', map: ['x', 'y', '-z'], textureSize: 512, quality: 70, maxMaterials: 8 , bulge: 0.55, thickness: 0.4 },
+  { id: 'mountainside', slot: 'cliff_alcove', target: 'models/wild/cliff_alcove.glb', map: ['x', 'y', '-z'], textureSize: 512, quality: 70, maxMaterials: 8 , bulge: 0.55, thickness: 0.4 },
+  { id: '082da1166a814c6e9c9e6c1b38159e4e', slot: 'cliff_pillar', target: 'models/wild/cliff_pillar.glb', textureSize: 512, quality: 70, maxMaterials: 8 , bulge: 0.55, thickness: 0.4 },
+  { id: '14fe5023840146179c8515093e88fae0', slot: 'fallen_block', target: 'models/wild/fallen_block.glb', textureSize: 512, quality: 70, maxMaterials: 8 , bulge: 0.55, thickness: 0.4 },
+  { id: '587dc66ec17e4c3da88bc2714b23452f', slot: 'rubble', target: 'models/wild/rubble.glb', textureSize: 512, quality: 70, maxMaterials: 8 , bulge: 0.55, thickness: 0.4 },
+]
+
+/** Los 2 acantilados restantes, variantes visuales deterministas de su base. */
+export const ACANTILADOS_VARIANTES: readonly Variante[] = [
+  { id: '6ecad9d2b2294fd387577a05ba7e8bdb', slot: 'cliff_slate', target: 'models/wild/variants/cliff_slate_1.glb', textureSize: 512, quality: 70, maxMaterials: 8 , bulge: 0.55, thickness: 0.4 },
+  { id: '166ad4fc797c4289ae20e665e3b6a1d0', slot: 'cliff_beds', target: 'models/wild/variants/cliff_beds_1.glb', textureSize: 512, quality: 70, maxMaterials: 8 , bulge: 0.55, thickness: 0.4 },
+  { id: 'd1a80d182db148d3989e440244378b64', slot: 'cliff_alcove', target: 'models/wild/variants/cliff_alcove_1.glb', textureSize: 512, quality: 70, maxMaterials: 8 , bulge: 0.55, thickness: 0.4 },
 ]

@@ -6,12 +6,12 @@ import { GUARD_RANKS } from './guards.ts'
 import { PIECES } from './pieces.ts'
 import { PEOPLE } from './player.ts'
 import { REEMPLAZOS } from './reemplazos.ts'
-import { ARBOLES, ARBOLES_BASE, VARIANTES } from './variantes.ts'
+import { ACANTILADOS_BASE, ACANTILADOS_VARIANTES, ARBOLES, ARBOLES_BASE, VARIANTES } from './variantes.ts'
 import { WILD } from './wild.ts'
 import { WORLD_ARMS, WORLD_DIR, WORLD_LIMITS, WORLD_PARTS_LIMIT } from './worldarms-list.ts'
 
 export const MAX_FILE_BYTES = 9 * 1024 * 1024
-/** Con el mundo 3, los eventos, el puesto y la primera persona animada eran ~258 MB; C-1739 sumó 18 reemplazos, 21 variantes de props y 7 árboles externos (268,4 MB medidos). */
+/** Con el mundo 3, los eventos, el puesto y la primera persona animada eran ~258 MB; C-1739 sumó 18 reemplazos, 21 variantes de props y 7 árboles externos (264,7 MB medidos). */
 export const MAX_TOTAL_BYTES = 280 * 1024 * 1024
 
 export interface ModelSpec {
@@ -207,7 +207,7 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   // Las mismas, vistas de afuera: tres niveles, y las piezas sueltas (`part_…`) con el tope de todas juntas.
   ...Object.fromEntries(Object.keys(WORLD_ARMS).map((name) => [`${WORLD_DIR}/${name}.glb`, { limits: WORLD_LIMITS, looseLimit: WORLD_PARTS_LIMIT, maxMaterials: 1 }])),
   // Lo suelto del campo se repite por miles: un material, una llamada de dibujo (la chatarra externa trae dos).
-  ...Object.fromEntries(Object.entries(WILD).map(([name, { limits }]) => [`models/wild/${name}.glb`, { limits, maxMaterials: name === 'junk' ? 2 : 1 }])),
+  ...Object.fromEntries(Object.entries(WILD).map(([name, { limits }]) => [`models/wild/${name}.glb`, { limits, maxMaterials: name === 'junk' ? 2 : name.startsWith('cliff') || name === 'fallen_block' || name === 'rubble' || name === 'sea_arch' ? 8 : 1 }])),
   // Variantes visuales de C-1739: misma caja y topes que el slot base.
   ...Object.fromEntries(VARIANTES.map((variant) => {
     const slot = REEMPLAZOS[variant.slot]
@@ -218,5 +218,10 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
     const slot = ARBOLES_BASE[variant.slot]
     if (!slot) throw new Error(`Árbol sin base: ${variant.target}`)
     return [variant.target, { limits: slot.limits, maxMaterials: variant.maxMaterials ?? 4 }]
+  })),
+  ...Object.fromEntries(ACANTILADOS_VARIANTES.map((variant) => {
+    const slot = ACANTILADOS_BASE[variant.slot]
+    if (!slot) throw new Error(`Acantilado sin base: ${variant.target}`)
+    return [variant.target, { limits: slot.limits, maxMaterials: variant.maxMaterials ?? 8 }]
   })),
 }
