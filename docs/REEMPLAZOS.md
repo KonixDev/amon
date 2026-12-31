@@ -8,14 +8,15 @@ o CC BY 4.0. El catálogo completo, con autor, licencia, página y fuente, vive 
 
 - `tools/assets/src/externo.ts` (`packExterno`) convierte un GLB/glTF de afuera sin Blender: aplana nodos, aplica el
   mapeo de ejes, normaliza a la caja pedida, suelda por posición, simplifica a LOD0..LOD2 con `meshoptimizer`,
-  recalcula normales, recorta texturas a WebP y escribe Meshopt. También puede añadir un núcleo interno (`core`)
-  para que las marcas de golpe sigan cayendo sobre la roca.
+  recalcula normales, recorta texturas a WebP y escribe Meshopt. También puede añadir un núcleo interno (`core`) o
+  hinchar la forma (`bulge`) para que las marcas de golpe sigan cayendo sobre la roca; saltea primitivos que no sean
+  triángulos.
 - `tools/assets/src/reemplazos.ts` baja los originales (Poly Haven por la API actual, Sketchfab desde Objaverse 1.0
-  con URL anotada en `descargas.json`) y escribe los slots del juego.
-  - Rehacer todo: `AMON_ASSETS_ANOTAR=1 bun tools/assets/src/build.ts reemplazos` (la primera vez anota SHA-256).
-  - Rehacer uno: `AMON_REEMPLAZOS=car bun tools/assets/src/build.ts reemplazos`.
-- Los slots conservan nombre, caja de choque y topes: el mundo generado y sus hashes no cambian. Los créditos y el
-  manifiesto se regeneran con `bun tools/assets/src/build.ts listas`.
+  con URL anotada en `descargas.json`) y escribe los slots del juego y las variantes de `variantes.ts`.
+  - Rehacer todo: `AMON_ASSETS_ANOTAR=1 bun tools/assets/src/build.ts reemplazos variantes`.
+  - Rehacer uno: `AMON_REEMPLAZOS=car` o `AMON_VARIANTES=models/wild/variants/barrel_2.glb` (o el slot base).
+- Los slots y las variantes conservan nombre, caja de choque y topes: el mundo generado y sus hashes no cambian.
+  Créditos y manifiesto se regeneran con `bun tools/assets/src/build.ts listas`.
 
 ## Disponibilidad de originales
 
@@ -39,7 +40,7 @@ o CC BY 4.0. El catálogo completo, con autor, licencia, página y fuente, vive 
   - Armas: `1ba18e262c054f8687502f2ef98da9c3` (Sledge Hammer), `a73b61932a0e4eecb5db5c63c158aa24` (MP5),
     `d8d5419ba49c41bbbbb3ee45cfcad019` (AKM old).
 
-## Hecho en esta fase (18 slots)
+## Fase 1 — 18 slots reemplazados
 
 | Slot | Original | Origen |
 | --- | --- | --- |
@@ -62,23 +63,43 @@ o CC BY 4.0. El catálogo completo, con autor, licencia, página y fuente, vive 
 | `models/weapons/spear.glb` | Medieval Spear, iedalton | Objaverse |
 | `models/weapons/machete.glb` | M9 Bayonet knife, Michael Karel | Objaverse |
 
-Los 18 tienen fila en `assets/CREDITOS.md` y los CC BY 4.0 figuran también en `CreditsText.LINES`
-(`blood/ui/textos.blood`). `descargas.json` guarda el SHA-256 de cada original bajado. Los golden de `gfx` y
-`entities`, `hold_data.blood` y los tests de `assets`, `gfx`, `entities`, `ui` y `nature` quedaron actualizados.
+## Fase 2 — variantes visuales deterministas (21 modelos)
 
-## Pendiente (siguiente fase)
+Se separó «tipo de juego» de «modelo dibujado» sin tocar `worldgen` ni sus hashes:
 
-1. **Variantes deterministas por prop.** El cliente eligió entre 2 y 13 modelos por prop (68 props del mundo).
-   Los otros 41 modelos disponibles del mundo (rocas, árboles, acantilados y piezas de camino/costa) todavía no
-   están cableados. `blood/nature/vegetation.blood` guarda el índice de lista (`kind * LISTS + nivel`) en 8 bits
-   dentro de `pick()` y `v.lists` tiene una lista por `kind`; sumar variantes exige separar «tipo de juego» de
-   «modelo dibujado» y ampliar/rediseñar ese empaquetado, manteniendo intacto `worldgen` y sus hashes.
-2. **Árboles y arbustos** (8 elegidos disponibles): requieren impostores de 8 vistas, atributo de viento/fase/AO en
-   `COLOR_0`, `SHADE1` recortado y material de hoja con recorte alfa; no pasan por `packExterno` tal cual.
-3. **Acantilados** (10 elegidos disponibles): usan `cliff_boxes.blood` con cajas medidas sobre el LOD0 y `cliff_size`
-   fijo en `worldgen/cliffs.blood`; hay que verificar el ajuste de cajas (≤16, error ≤0,25 m) y regenerar cajas y
-   golden antes de cambiarlos.
-4. **Armas nuevas** (6 modelos disponibles: Shotgun, STEN Mk5, Hunting Rifle, SG553, Time Bomb y Makeshift C-4; 3
-   bloqueadas). El AK actual se conserva. Sumar armas requiere `ItemId`/protocolo, reglas del servidor, iconos,
-   planillas de `gunplay` y adaptar brazos/animaciones de primera persona (`models/firstperson/<arma>.glb`).
-5. **Sledge Hammer, MP5 y AKM (old)** están entre los 18 bloqueados; no se reemplazaron por otro modelo.
+- `blood/nature/trees.blood`: `MODEL_PATHS` pasó de 33 a 54 entradas (las 21 variantes al final, agrupadas por tipo
+  base). `base_of(kind)` devuelve el tipo de juego de una variante y `variant_look(base, dice)` elige el modelo
+  visual con un dado determinista por `(x, z)` desde `species.blood` (`choose_looks`); los árboles siguen con su
+  mecánica de especies. `KINDS`, `LOG`, `STUMP` y `DRAWN` se calcularon desde ahí.
+- `blood/nature/vegetation.blood`: el número de lista ya no vive en 8 bits de `pick`: el empaquetado de 64 bits ahora
+  guarda índice (10), decoración (1), sector (16), distancia en 1/64 m (16) y lista (el resto, hasta ~2M listas).
+  Las tablas fijas de esferas y modelos listos subieron a 64 kinds. `moss_of`, `stump_of`, `is_tree`, `is_stone`,
+  `reach_of`, `card_layer`, `leaf_fill`, `collect_shade` y el fallback `use_simple` mapean la variante a su base.
+- `tools/assets/src/variantes.ts` define los 21 archivos (`models/wild/variants/*` y `models/rocks/variants/*`) con
+  la misma caja y topes que su slot base; comparten material y presupuesto de triángulos. Los de roca llevan
+  `bulge`/`core` como sus bases.
+- Variantes: 2 autos (bus destruido, conjunto de autos), 1 camioneta (Żuk), 2 botes, 1 poste, 4 barriles, 2
+  peñascos, 2 riscos, 2 lajas, 2 piedras chicas, 2 medianas y 1 grande.
+- Créditos en `assets/CREDITOS.md` y `CreditsText.LINES` (los CC BY 4.0 nuevos incluidos). `descargas.json` con sus
+  SHA-256. Golden de `gfx` regenerado (`modelos.txt`), tests de `assets` (373), `nature` (61), `gfx`, `ui` y
+  `entities` en verde.
+- Total de `assets/`: 265,6 MB (el tope `MAX_TOTAL_BYTES` es 266 MB; la próxima tanda conviene subirlo o ajustar
+  texturas).
+
+## Pendiente (fase 3)
+
+1. **Árboles y arbustos:** 9 modelos elegidos disponibles (4 de Poly Haven: Pine Tree 01, Fir Tree 01, Dead Tree
+   Trunk 02, Shrub 03; 5 de Sketchfab: Pine Tree, Dead Trees Demo, Photorealistic Bush, Spruce, Fir tree). No se
+   adaptaron: `packExterno` no conserva alfa ni genera `COLOR_0` de viento/fase/AO, `SHADE1` recortado, impostores
+   de 8 vistas ni el `manifest.impostor`; hace falta un camino de árboles con recorte de hojas e impostores.
+2. **Acantilados y arco marino:** 10 modelos elegidos disponibles (4 Poly Haven: Rock Face 01/02, Coastal Cliff 01,
+   Mountainside; 6 Sketchfab: Azure Window, Cliff y Cliffs de DJMaesen, Rock Wall Scan, White Cliffs of Dover,
+   Projet Aaron). No se adaptaron: sus mallas deben entrar en `cliff_size` fijo, medirse con `fitBoxes` en
+   `cliff_boxes.blood` (≤16 cajas, frente ≤0,25 m, roca sin choque ≤8 %, choque de más ≤12 %) y regenerar golden.
+3. **Armas nuevas:** 6 modelos elegidos disponibles (Shotgun, STEN Mk5, Hunting Rifle, SG553, Time Bomb y Makeshift
+   C-4). Requieren `ItemId`/protocolo, reglas del servidor, íconos, planillas de `gunplay`, holds y primera persona
+   con animaciones/huesos adaptados. El AK actual se conserva.
+4. **Camioneta Step Van (2,5 M triángulos):** disponible pero muy pesada para simplificar en este turno; se dejó
+   sin cablear como variante de `van`.
+5. **Sledge Hammer, MP5 y AKM (old)** y los demás 15 bloqueados siguen sin reemplazo por falta de descarga; no se
+   sustituyeron por otros modelos.

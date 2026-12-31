@@ -11,29 +11,40 @@ import { SITE_TEXTURES } from './site-textures.ts'
 import { RAIL_STATION_MODEL, RAIL_STATION_SOURCES } from './rail-station.ts'
 import { TERRAIN } from './terrain.ts'
 import { CLIFFS } from './cliffs.ts'
-import { ELEGIDOS } from './elegidos.ts'
+import { ELEGIDOS, type Elegido } from './elegidos.ts'
 import { slotOf } from './reemplazos.ts'
+import { VARIANTES } from './variantes.ts'
 import { WILD } from './wild.ts'
 
-/** Filas de los originales elegidos (C-1739) que ya reemplazan un slot del juego. */
-const REEMPLAZOS_CREDITOS: readonly Credit[] = ELEGIDOS.flatMap((entry): Credit[] => {
-  const slot = slotOf(entry)
-  if (!slot) return []
+/** Fila de crédito de un original externo que ocupa un archivo del juego. */
+function creditoExterno(entry: Elegido, target: string): Credit {
   const polyhaven = entry.fuente.tipo === 'polyhaven'
   const origin = polyhaven ? entry.pagina : `«${entry.titulo}» ${entry.pagina}`
-  const changes = slot.target.startsWith('models/weapons/')
+  const changes = target.startsWith('models/weapons/')
     ? 'Original externo llevado a la caja y los ejes del arma del juego (mango en Y, punta hacia -Z, origen en la empuñadura); normales suavizadas, tres niveles LOD0..LOD2, texturas reducidas a WebP y Meshopt (tools/assets/src/externo.ts)'
-    : slot.target.startsWith('models/rocks/')
+    : target.startsWith('models/rocks/')
       ? 'Original externo llevado a la caja de la piedra del juego; normales suavizadas, tres niveles LOD0..LOD2, texturas reducidas a WebP y Meshopt (tools/assets/src/externo.ts)'
       : 'Original externo llevado a la caja del choque del juego; normales suavizadas, tres niveles LOD0..LOD2, texturas reducidas a WebP y Meshopt (tools/assets/src/externo.ts)'
-  return [{
-    pattern: slot.target,
+  return {
+    pattern: target,
     origin,
     author: entry.autor,
     license: entry.licencia.includes('CC BY') ? 'CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)' : 'CC0 1.0',
     changes,
-  }]
-})
+  }
+}
+
+/** Filas de los originales elegidos (C-1739) que ya ocupan un slot o una variante del juego. */
+const REEMPLAZOS_CREDITOS: readonly Credit[] = [
+  ...ELEGIDOS.flatMap((entry): Credit[] => {
+    const slot = slotOf(entry)
+    return slot ? [creditoExterno(entry, slot.target)] : []
+  }),
+  ...VARIANTES.flatMap((variant): Credit[] => {
+    const entry = ELEGIDOS.find((one) => one.id === variant.id)
+    return entry ? [creditoExterno(entry, variant.target)] : []
+  }),
+]
 const REEMPLAZADOS_WILD = new Set(ELEGIDOS.flatMap((entry) => entry.reemplazo && slotOf(entry)?.target.startsWith('models/wild/') ? [entry.reemplazo] : []))
 import { WORLD_ARMS, WORLD_DIR } from './worldarms-list.ts'
 

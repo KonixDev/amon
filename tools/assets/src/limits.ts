@@ -5,6 +5,8 @@ import { FIRST_PERSON, FIRST_PERSON_ARMS } from './firstperson/weapons.ts'
 import { GUARD_RANKS } from './guards.ts'
 import { PIECES } from './pieces.ts'
 import { PEOPLE } from './player.ts'
+import { REEMPLAZOS } from './reemplazos.ts'
+import { VARIANTES } from './variantes.ts'
 import { WILD } from './wild.ts'
 import { WORLD_ARMS, WORLD_DIR, WORLD_LIMITS, WORLD_PARTS_LIMIT } from './worldarms-list.ts'
 
@@ -206,4 +208,10 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   ...Object.fromEntries(Object.keys(WORLD_ARMS).map((name) => [`${WORLD_DIR}/${name}.glb`, { limits: WORLD_LIMITS, looseLimit: WORLD_PARTS_LIMIT, maxMaterials: 1 }])),
   // Lo suelto del campo se repite por miles: un material, una llamada de dibujo (la chatarra externa trae dos).
   ...Object.fromEntries(Object.entries(WILD).map(([name, { limits }]) => [`models/wild/${name}.glb`, { limits, maxMaterials: name === 'junk' ? 2 : 1 }])),
+  // Variantes visuales de C-1739: misma caja y topes que el slot base.
+  ...Object.fromEntries(VARIANTES.map((variant) => {
+    const slot = REEMPLAZOS[variant.slot]
+    if (!slot) throw new Error(`Variante sin slot: ${variant.target}`)
+    return [variant.target, { limits: slot.limits, maxMaterials: variant.maxMaterials ?? 2 }]
+  })),
 }

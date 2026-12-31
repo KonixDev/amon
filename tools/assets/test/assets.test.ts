@@ -6,6 +6,7 @@ import sharp from 'sharp'
 import { CREDITS, creditsMarkdown, matches } from '../src/credits.ts'
 import { BLOQUEADOS, ELEGIDOS } from '../src/elegidos.ts'
 import { REEMPLAZOS, slotOf } from '../src/reemplazos.ts'
+import { VARIANTES } from '../src/variantes.ts'
 import { SHARED } from '../src/sketchfab.ts'
 import { GARMENTS } from '../src/clothes.ts'
 import { ARM_ICONS, BLOOD_ICONS, ICON_SIZE, MAX_ICONS_BYTES, RENDERED_ICONS, SHEET_NAMES } from '../src/icons.ts'
@@ -53,10 +54,16 @@ describe('créditos', () => {
       expect(credit.pattern.startsWith('ui/')).toBe(true)
     }
     const named = CREDITS.filter((credit) => credit.license.includes('CC BY') && credit.author !== 'AMON')
-    const elegidosCCBY = ELEGIDOS.flatMap((entry) => {
-      const slot = slotOf(entry)
-      return slot && entry.licencia.includes('CC BY') ? [slot.target] : []
-    })
+    const elegidosCCBY = [
+      ...ELEGIDOS.flatMap((entry) => {
+        const slot = slotOf(entry)
+        return slot && entry.licencia.includes('CC BY') ? [slot.target] : []
+      }),
+      ...VARIANTES.flatMap((variant) => {
+        const entry = ELEGIDOS.find((one) => one.id === variant.id)
+        return entry && entry.licencia.includes('CC BY') ? [variant.target] : []
+      }),
+    ]
     expect(named.map((credit) => credit.pattern).sort()).toEqual([
       ...files.filter((path) => /^models\/(firstperson|weapons\/world)\//.test(path) || /^models\/weapons\/(bandage|medkit|syringe)\.glb$/.test(path)),
       ...elegidosCCBY,
@@ -70,7 +77,7 @@ describe('créditos', () => {
     expect(shown).toContain('creativecommons.org/licenses/by/4.0')
     for (const page of ['bumstrum', 'Lyndschoko', 'MadeByYeshe', 'Moony_State', 'ccransh', 'Tactical_Beard']) expect(shown).toContain(`sketchfab.com/${page}`)
     for (const { title, author } of [...Object.values(ORIGINS), ...Object.values(SHARED)]) expect([title, shown.includes(title), shown.includes(author)]).toEqual([title, true, true])
-    for (const entry of ELEGIDOS.filter((one) => slotOf(one) && one.licencia.includes('CC BY'))) {
+    for (const entry of ELEGIDOS.filter((one) => (slotOf(one) || VARIANTES.some((variant) => variant.id === one.id)) && one.licencia.includes('CC BY'))) {
       expect([entry.titulo, shown.includes(entry.titulo), shown.includes(entry.autor)]).toEqual([entry.titulo, true, true])
     }
   })
@@ -93,6 +100,21 @@ describe('catálogo C-1739', () => {
     for (const entry of used) {
       const slot = slotOf(entry)
       expect([entry.titulo, !!slot, existsSync(join(ASSETS_DIR, slot?.target ?? ''))]).toEqual([entry.titulo, true, true])
+    }
+  })
+})
+
+describe('variantes visuales C-1739', () => {
+  test('cada variante conserva la caja de su slot y pesa como máximo 1,3 MB', () => {
+    expect(VARIANTES.length).toBe(21)
+    for (const variant of VARIANTES) {
+      const slot = REEMPLAZOS[variant.slot]
+      if (!slot) throw new Error(`Falta el slot ${variant.slot}`)
+      const model = manifest.models[variant.target]
+      if (!model) throw new Error(`Falta ${variant.target}`)
+      expect([variant.target, model.box.min.map((v) => Math.round(v * 1000) / 1000), model.box.max.map((v) => Math.round(v * 1000) / 1000)])
+        .toEqual([variant.target, [...slot.box.min], [...slot.box.max]])
+      expect([variant.target, model.bytes <= 1_300_000]).toEqual([variant.target, true])
     }
   })
 })

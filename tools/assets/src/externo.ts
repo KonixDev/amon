@@ -122,6 +122,8 @@ function collect(doc: Document, yawDeg: number): Record<string, { material: Mate
     const mesh = node.getMesh()
     if (mesh) {
       for (const primitive of mesh.listPrimitives()) {
+        // 4 = TRIANGLES en glTF: se saltean puntos, líneas y tiras, que no son superficie del modelo.
+        if (primitive.getMode() !== 4) continue
         const pos = primitive.getAttribute('POSITION')
         if (!pos) continue
         const nor = primitive.getAttribute('NORMAL')

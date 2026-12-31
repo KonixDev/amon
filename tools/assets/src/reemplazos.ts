@@ -9,9 +9,10 @@ import { ELEGIDOS, OBJAVERSE_GLBS, type Elegido } from './elegidos.ts'
 import { type Box, packExterno } from './externo.ts'
 import { CACHE_DIR, ASSETS_DIR } from './paths.ts'
 import { download, modelGltf } from './polyhaven.ts'
+import { VARIANTES } from './variantes.ts'
 import { WILD } from './wild.ts'
 
-interface Slot {
+export interface Slot {
   /** Archivo final dentro de assets/. */
   target: string
   /** Caja final del modelo: la del choque actual, con lo enterrado incluido. */
@@ -91,6 +92,32 @@ export async function buildReemplazos(): Promise<void> {
         ...(slot.core !== undefined ? { core: slot.core } : {}),
       })
       console.log(`reemplazo ${entry.reemplazo}: ${entry.titulo} (${entry.autor}) → ${slot.target}`)
+    }
+  }
+  await Promise.all([work(), work(), work()])
+}
+
+/** Variantes visuales: mismo slot base (misma caja, ejes y topes) en otro archivo. */
+export async function buildVariantes(): Promise<void> {
+  const only = process.env.AMON_VARIANTES?.split(',')
+  const entries = VARIANTES.filter((v) => !only || only.some((key) => key === v.slot || key === v.target))
+  const queue = [...entries]
+  const work = async (): Promise<void> => {
+    for (let variant = queue.shift(); variant; variant = queue.shift()) {
+      const entry = ELEGIDOS.find((one) => one.id === variant.id)
+      const slot = REEMPLAZOS[variant.slot]
+      if (!entry || !slot) throw new Error(`Variante desconocida: ${variant.id} (${variant.slot})`)
+      const source = await sourceOf(entry)
+      await packExterno(source, join(ASSETS_DIR, variant.target), {
+        box: slot.box,
+        limits: slot.limits,
+        textureSize: variant.textureSize ?? slot.textureSize ?? 512,
+        quality: variant.quality ?? slot.quality ?? 78,
+        ...(variant.map ?? slot.map ? { map: variant.map ?? slot.map } : {}),
+        ...((variant.bulge ?? slot.bulge) !== undefined ? { bulge: variant.bulge ?? slot.bulge } : {}),
+        ...((variant.core ?? slot.core) !== undefined ? { core: variant.core ?? slot.core } : {}),
+      })
+      console.log(`variante ${variant.slot}: ${entry.titulo} (${entry.autor}) → ${variant.target}`)
     }
   }
   await Promise.all([work(), work(), work()])
