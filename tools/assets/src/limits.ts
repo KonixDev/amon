@@ -11,7 +11,7 @@ import { WILD } from './wild.ts'
 import { WORLD_ARMS, WORLD_DIR, WORLD_LIMITS, WORLD_PARTS_LIMIT } from './worldarms-list.ts'
 
 export const MAX_FILE_BYTES = 9 * 1024 * 1024
-/** Con el mundo 3, los eventos, el puesto y la primera persona animada eran ~258 MB; C-1739 sumó 18 reemplazos, 21 variantes de props y 7 árboles externos (264,7 MB medidos). */
+/** Con el mundo 3, los eventos, el puesto y la primera persona animada eran ~258 MB; C-1739 sumó 18 reemplazos, 21 variantes de props y 7 árboles externos (264,9 MB medidos). */
 export const MAX_TOTAL_BYTES = 280 * 1024 * 1024
 
 export interface ModelSpec {

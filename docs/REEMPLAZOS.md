@@ -122,16 +122,19 @@ Se adaptaron los 10 acantilados disponibles: 7 reemplazan los modelos base y 3 s
 - `cliff_boxes.blood` se regenera con `writeCliffBoxes` usando `gltfIO()` (con Meshopt) y `fitBoxes`: 6–16 cajas
   por tipo, frente ≤0,23 m, sin choque ≤0,7 %, choque de más ≤3,7 %; al escribirlas se achican 2 cm en ancho/fondo
   para que el roce del jugador no supere la tolerancia de `world_tests`. `sim` (102 tests) y `nature` en verde.
-- `MODEL_PATHS` pasa a 64 kinds (`VARIANT_COUNT = 31`). Total de `assets/`: 264,7 MB (tope 280 MB).
+- `MODEL_PATHS` pasa a 64 kinds (`VARIANT_COUNT = 31`). Total de `assets/` tras fase 4: 264,7 MB (tope 280 MB).
 
-## Pendiente (fase 5)
+## Fase 5 — Step Van y armas/pinos pendientes
 
-1. **Armas nuevas:** 6 modelos elegidos disponibles (Shotgun, STEN Mk5, Hunting Rifle, SG553, Time Bomb y Makeshift
-   C-4). Requieren `ItemId`/protocolo, reglas del servidor, íconos, planillas de `gunplay`, holds y primera persona
-   con animaciones/huesos adaptados. El AK actual se conserva; los 3 bloqueados (Sledge Hammer, MP5, AKM old) no se
-   sustituyen.
-2. **Camioneta Step Van (2,5 M triángulos):** disponible en Objaverse pero no se cableó por su peso extremo.
-3. **Pinos altos de Poly Haven:** `pine_tree_01` (17,2 M triángulos) y `fir_tree_01` (7,0 M) quedaron sin adaptar
-   por peso; hace falta simplificación previa o un LOD publicado.
-4. **15 modelos bloqueados restantes de Sketchfab** (los 3 de armas + 12 de props/árboles/acantilados listados
-   arriba) siguen sin descarga lícita disponible.
+- **Step Van (2,5 M triángulos):** adaptada como variante determinista de `van` (`models/wild/variants/van_2.glb`,
+  136 KB, textura 512) con `packExterno+meshopt`; el pipeline la redujo en ~10 s a los topes del van
+  (`9000/2200/450`). `MODEL_PATHS` pasa a 65 kinds (`VARIANT_COUNT = 32`). Total de `assets/`: 264,9 MB.
+- **Pinos altos de Poly Haven (no adaptados):** `pine_tree_01` descarga un `.bin` de 949 MB (17,2 M triángulos) y
+  `fir_tree_01` 478 MB (7,0 M): decimarlos con Blender o el pipeline TS exige memoria/tiempo fuera de presupuesto;
+  quedan documentados sin bloquear el resto.
+- **Armas nuevas (pendientes):** 6 modelos elegidos disponibles: Shotgun, STEN Mk5, Hunting Rifle, SG553, Time
+  Bomb y Makeshift C-4. Faltan `ItemId`/protocolo al final, reglas de servidor/crafteo/tienda, íconos, planillas de
+  `gunplay`, holds y primera persona con animaciones/huesos adaptados; los modelos elegidos son estáticos y las armas
+  de fuego de Blood necesitan esqueleto y clips (`models/firstperson/<arma>.glb`), así que no se reemplazaron por
+  armas sin animación. El AK actual se conserva; los 3 bloqueados (Sledge Hammer, MP5, AKM old) no se sustituyen.
+- **18 modelos bloqueados de Sketchfab** siguen sin descarga lícita disponible (lista exacta arriba).

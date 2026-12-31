@@ -27,8 +27,9 @@ export const VARIANTES: readonly Variante[] = [
   // Autos: el colectivo destruido y el conjunto de autos destruidos, al mismo choque del auto.
   { id: 'fdf39ca893a64368af45f82a6b6d68a4', slot: 'car', target: 'models/wild/variants/car_1.glb', map: ['z', 'y', 'x'], textureSize: 256, quality: 70, maxMaterials: 7 },
   { id: 'd4dcc5c38fee489094ce595722243259', slot: 'car', target: 'models/wild/variants/car_2.glb', map: ['z', 'y', 'x'], textureSize: 512, quality: 70 },
-  // Camionetas: el Żuk.
+  // Camionetas: el Żuk y la Step Van.
   { id: 'bb4OJb5V4L0hgYjM3vtGvPB7ZMt', slot: 'van', target: 'models/wild/variants/van_1.glb', textureSize: 512, quality: 72 },
+  { id: '37552782dca6402fabaac914e62e3783', slot: 'van', target: 'models/wild/variants/van_2.glb', textureSize: 512, quality: 70 },
   // Botes: "Venus" y el arrastrero de Svitzer.
   { id: 'ce4d6915e1d041459e08f2d8da521e86', slot: 'boat', target: 'models/wild/variants/boat_1.glb', map: ['z', 'y', 'x'], textureSize: 512, quality: 74 },
   { id: '172f7b2cddb942c4a6867e55bea4c47a', slot: 'boat', target: 'models/wild/variants/boat_2.glb', textureSize: 512, quality: 74 },

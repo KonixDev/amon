@@ -118,7 +118,7 @@ describe('catálogo C-1739', () => {
 
 describe('variantes visuales C-1739', () => {
   test('cada variante conserva la caja de su slot y pesa como máximo 1,3 MB', () => {
-    expect(VARIANTES.length).toBe(21)
+    expect(VARIANTES.length).toBe(22)
     for (const variant of VARIANTES) {
       const slot = REEMPLAZOS[variant.slot]
       if (!slot) throw new Error(`Falta el slot ${variant.slot}`)
