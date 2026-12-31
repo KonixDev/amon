@@ -370,9 +370,9 @@ def boilers(s, g):
     s.tube((x, high + 0.1, z), (x, high + 1.7, z), 0.035, 0.02, sides=6, mat=IRON, tint=(0.7, 0.6, 0.55), caps=False)
     s.tube((x, high + 1.55, z), (x, high + 1.8, z), 0.12, 0.05, sides=8, mat="lamp_glow", tint=(1, 0.32, 0.2))
     s.solid((x, high + 0.85, z), (0.2, 1.7, 0.2))
-    span = (high - 2.7) / 3
+    span = (high - 4.45) / 3
     for k in range(3):
-        a, b = 2.7 + span * k, 2.7 + span * (k + 1)
+        a, b = 4.45 + span * k, 4.45 + span * (k + 1)
         for t in (0.0, math.pi / 4):
             s.solid((x, (a + b) / 2, z), (r((a + b) / 2) * 1.5, b - a, r((a + b) / 2) * 1.5), t)
     for e in (-0.2, 0.2):

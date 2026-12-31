@@ -851,7 +851,7 @@ s.tube(CH + UP * 27.4, CH + UP * 28.1, 0.62, 1.02, sides=28, mat=IRON, tint=(0.8
 s.tube(CH + UP * 28.1, CH + UP * 28.4, 1.02, 0.78, sides=28, mat="metal_painted", tint=(0.76, 0.23, 0.16), caps=True, rows=1)
 s.tube(CH + UP * 28.3, CH + UP * 30.2, 0.04, 0.025, sides=6, mat=IRON, tint=(0.7, 0.6, 0.55), caps=False)
 s.tube(CH + UP * 30.0, CH + UP * 30.25, 0.14, 0.06, sides=8, mat="lamp_glow", tint=(1, 0.32, 0.2))
-for a, b, r in ((3.2, 11.7, 0.78), (11.7, 20.0, 0.72), (20.0, 28.0, 0.64)):
+for a, b, r in ((3.3, 11.8, 0.78), (11.8, 20.2, 0.72), (20.2, 28.0, 0.64)):
     for t in (0.0, math.pi / 4):
         s.solid((CH.x, (a + b) / 2, CH.z), (r * 1.5, b - a, r * 1.5), t)
 s.solid((CH.x, 28.55, CH.z), (1.8, 0.9, 1.8))
@@ -1121,16 +1121,17 @@ def storage_silo(cx, cz, r, high, seed, name):
         top = high + r * 0.48
         s.tube((0, top - 0.1, 0), (0, top + 0.95, 0), 0.3, 0.16, sides=12, mat="metal_rust", tint=(0.72, 0.6, 0.52))
         s.tube((0, top + 0.92, 0), (0, top + 1.12, 0), 0.15, 0.09, sides=10, mat="lamp_glow", tint=(1, 0.34, 0.2))
-        ring = [Vector((math.cos(2 * math.pi * i / 10) * (r + 0.08), high - 0.16, math.sin(2 * math.pi * i / 10) * (r + 0.08))) for i in range(11)]
+        s.tube((0, high - 0.34, 0), (0, high - 0.22, 0), r + 0.38, sides=32, mat="metal_rust", tint=(0.68, 0.57, 0.5), rows=1)
+        ring = [Vector((math.cos(2 * math.pi * i / 10) * (r + 0.31), high - 0.22, math.sin(2 * math.pi * i / 10) * (r + 0.31))) for i in range(11)]
         rail(ring, 1.05, solid=False)
-        ladder(r + 0.26, 0.0, 1.3, high - 0.3, (1, 0), cage=False)
+        ladder(r + 0.26, 0.0, 1.3, high - 0.25, (1, 0), cage=False)
         s.solid((0, high / 2, 0), ((r + 0.3) * 1.84, high, (r + 0.3) * 1.84))
     s.pop()
 
 
 with s.aside(131):
     storage_silo(26.2, 8.8, 2.4, 24.0, 132, "c30")
-    storage_silo(30.6, 14.8, 2.7, 29.0, 133, "c31")
+    storage_silo(29.8, 14.2, 2.7, 29.0, 133, "c31")
     storage_silo(27.2, 21.2, 2.4, 25.5, 134, "c32")
 
 
@@ -1166,9 +1167,10 @@ with s.aside(141):
     s.tube((0, HIGH + 4.8, 0), (0, HIGH + 6.3, 0), RT + 0.12, 0.28, sides=32, mat="corrugated_rust", tint=(0.8, 0.66, 0.58), caps=True, rows=2)
     s.tube((0, HIGH + 6.2, 0), (0, HIGH + 7.6, 0), 0.06, 0.03, sides=6, mat=IRON, caps=False)
     s.tube((0, HIGH + 7.4, 0), (0, HIGH + 7.7, 0), 0.16, 0.08, sides=8, mat="lamp_glow", tint=(1, 0.34, 0.2))
-    ring = [Vector((math.cos(2 * math.pi * i / 12) * (RT + 0.16), HIGH + 4.86, math.sin(2 * math.pi * i / 12) * (RT + 0.16))) for i in range(13)]
+    s.tube((0, HIGH + 4.80, 0), (0, HIGH + 4.94, 0), RT + 0.34, sides=32, mat="metal_rust", tint=(0.68, 0.58, 0.5), rows=1)
+    ring = [Vector((math.cos(2 * math.pi * i / 12) * (RT + 0.30), HIGH + 4.88, math.sin(2 * math.pi * i / 12) * (RT + 0.30))) for i in range(13)]
     rail(ring, 1.1, solid=False)
-    ladder(RT + 0.34, 0.0, HIGH + 0.95, HIGH + 4.8, (1, 0), cage=False)
+    ladder(RT + 0.36, 0.0, 0.35, HIGH + 4.8, (1, 0), cage=False)
     s.solid((0, HIGH + 2.95, 0), (RT * 1.84, 4.1, RT * 1.84))
 s.pop()
 

@@ -1066,12 +1066,12 @@ with s.aside(90):
         s.solid((0, 29.5, 0), (4.4, 4.6, 3.4))
         s.pop()
 
-    # Acopios jerárquicos frente a la trituradora, del grande al chico.
+    # Acopios jerárquicos en el patio oeste, del grande al chico.
     s.chunk("c32")
     with s.aside(97):
-        heap(22.0, -12.0, 6.0, 8.8, 11.3, (0.93, 0.90, 0.83))
-        heap(29.0, -15.0, 3.2, 4.2, 12.7, (0.86, 0.82, 0.75))
-        heap(31.6, -18.2, 1.9, 2.4, 13.9, (0.90, 0.86, 0.78))
+        heap(-18.0, -6.0, 4.4, 7.5, 11.3, (0.93, 0.90, 0.83))
+        heap(-7.0, -8.0, 2.6, 3.6, 12.7, (0.86, 0.82, 0.75))
+        heap(-9.0, -3.0, 1.6, 2.2, 13.9, (0.90, 0.86, 0.78))
 
 s.spot((-17.53, OF, -13.82), -0.32)
 s.spot((8.4, 0.0, 18.6), 0.2)

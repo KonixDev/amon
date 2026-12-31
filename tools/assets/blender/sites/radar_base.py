@@ -1144,12 +1144,17 @@ for _ in range(9000):
         continue
     if math.hypot(x - DISH[0], z - DISH[1]) < 5.4 or math.hypot(x - HUT[0], z - HUT[1]) < 5.6 or math.hypot(x - GUARD[0], z - GUARD[1]) < 2.9 or (10 < x < 15.5 and 11 < z < 17):
         continue
-    if math.hypot(x - 33.5, z - 36.5) < 8.8 or math.hypot(x - 36.0, z - 26.0) < 2.6 or math.hypot(x + 42.0, z - 24.0) < 4.8:
-        continue
     if noise.noise((x * 0.25, z * 0.25, 5)) < R.uniform(-0.5, 0.15):
         continue
     s.chunk("c10" if z < -8 else "c11" if x < 10 else "c12")
-    tuft(x, z, R.uniform(0.7, 1.35))
+    size = R.uniform(0.7, 1.35)
+    if math.hypot(x - 24.0, z - 41.0) < 8.8 or math.hypot(x - 36.0, z - 26.0) < 2.6 or math.hypot(x + 43.0, z - 5.0) < 4.8:
+        # Gasta el mismo azar que una mata de verdad, pero no la deja adentro de un hito nuevo.
+        with s.discard():
+            tuft(x, z, size)
+        count += 1
+        continue
+    tuft(x, z, size)
     count += 1
 
 
@@ -1766,8 +1771,8 @@ with s.aside(91):
 # Hitos de silueta 2B: segundo radomo, torre de antenas alta, torre de control con mástil y panel, y plato parabólico al oeste.
 
 with s.aside(93):
-    s.chunk("c26")
-    RX2, RZ2, RY2, BR2, CY2 = 33.5, 36.5, 6.4, 7.8, 10.4
+    s.chunk("c30")
+    RX2, RZ2, RY2, BR2, CY2 = 24.0, 41.0, 6.4, 7.8, 10.4
     s.push(RX2, 0, RZ2)
     s.tube((0, -0.5, 0), (0, RY2 - 0.55, 0), 6.8, sides=32, mat="concrete_worn", tint=(0.82, 0.8, 0.76), caps=False, rows=3)
     s.tube((0, RY2 - 0.6, 0), (0, RY2, 0), 6.95, 6.95, sides=32, mat="concrete_mossy", tint=(0.86, 0.86, 0.82), caps=True, rows=1)
@@ -1815,7 +1820,7 @@ with s.aside(94):
     s.push(MX2, MY2, MZ2, 0.35)
     s.block((0, 0.25, 0), (2.8, 0.7, 2.8), "concrete_worn", (0.8, 0.8, 0.76), 0.8, 0.06, solid=True)
     s.lattice((0, 0.45, 0), 25.5, 2.0, 0.55, 13, 0.075, 4, "metal_rust", (0.84, 0.77, 0.72))
-    s.solid((0, 2.75, 0), (1.9, 3.5, 1.9), open=True)
+    s.solid((0, 2.75, 0), (2.3, 3.5, 2.3), open=True)
     for hy, ang, rad in ((11.4, 0.1, 2.0), (17.4, 2.5, 2.35), (22.6, 4.3, 1.6)):
         d = Vector((math.cos(ang), 0, math.sin(ang)))
         c = Vector((0, hy, 0)) + d * 0.85
@@ -1864,11 +1869,15 @@ with s.aside(95):
     for y in (TT + 1.1, TT + 2.0):
         s.beam((TMX - 0.55, y, TMZ), (TMX + 0.55, y, TMZ), 0.04, 0.04, "metal_rust", lods=NEAR)
     s.tube((TMX, TT + 2.4, TMZ), (TMX, TT + 2.75, TMZ), 0.16, 0.07, sides=8, mat="lamp_glow", tint=(1, 0.33, 0.2))
+    s.solid((TMX, 18.575, TMZ), (0.45, 6.75, 0.45))
+    s.solid((TMX, 22.55, TMZ), (4.76, 1.1, 0.28))
+    s.solid((TMX, 24.575, TMZ), (0.36, 2.85, 0.36))
+    s.solid((TMX, TT + 1.3, TMZ), (0.18, 2.5, 0.18))
     s.pop()
 
 with s.aside(96):
     s.chunk("c29")
-    s.push(-42.0, 0, 24.0)
+    s.push(-43.0, 0, 5.0)
     RAD, FOC = 3.6, 3.4
     s.tube((0, -0.4, 0), (0, 0.9, 0), 3.65, 3.6, sides=28, mat="concrete_worn", tint=(0.8, 0.79, 0.75), rows=1)
     s.tube((0, 0.85, 0), (0, 1.05, 0), 3.75, sides=28, mat="concrete_mossy", tint=(0.86, 0.85, 0.81), rows=1)
