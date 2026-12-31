@@ -4,6 +4,8 @@ import { join } from 'node:path'
 import { ItemId } from '@amon/shared/protocol'
 import sharp from 'sharp'
 import { CREDITS, creditsMarkdown, matches } from '../src/credits.ts'
+import { BLOQUEADOS, ELEGIDOS } from '../src/elegidos.ts'
+import { REEMPLAZOS, slotOf } from '../src/reemplazos.ts'
 import { SHARED } from '../src/sketchfab.ts'
 import { GARMENTS } from '../src/clothes.ts'
 import { ARM_ICONS, BLOOD_ICONS, ICON_SIZE, MAX_ICONS_BYTES, RENDERED_ICONS, SHEET_NAMES } from '../src/icons.ts'
@@ -51,24 +53,47 @@ describe('créditos', () => {
       expect(credit.pattern.startsWith('ui/')).toBe(true)
     }
     const named = CREDITS.filter((credit) => credit.license.includes('CC BY') && credit.author !== 'AMON')
+    const elegidosCCBY = ELEGIDOS.flatMap((entry) => {
+      const slot = slotOf(entry)
+      return slot && entry.licencia.includes('CC BY') ? [slot.target] : []
+    })
     expect(named.map((credit) => credit.pattern).sort()).toEqual([
       ...files.filter((path) => /^models\/(firstperson|weapons\/world)\//.test(path) || /^models\/weapons\/(bandage|medkit|syringe)\.glb$/.test(path)),
+      ...elegidosCCBY,
       ...ARM_ICONS.filter((name) => name !== 'bow').flatMap((name) => [`icons/${name}.webp`, `ui/engravings/${name}.webp`]),
     ].sort())
     for (const credit of named) {
       expect([credit.pattern, credit.license]).toEqual([credit.pattern, CC_BY])
-      expect(credit.origin).toMatch(/^«[^»]+» https:\/\/sketchfab\.com\/3d-models\/\S+/)
+      expect(credit.origin).toMatch(/^«[^»]+» https:\/\/sketchfab\.com\/(?:3d-)?models\/\S+/)
       expect([credit.pattern, credit.changes.length > 60]).toEqual([credit.pattern, true])
     }
     expect(shown).toContain('creativecommons.org/licenses/by/4.0')
     for (const page of ['bumstrum', 'Lyndschoko', 'MadeByYeshe', 'Moony_State', 'ccransh', 'Tactical_Beard']) expect(shown).toContain(`sketchfab.com/${page}`)
     for (const { title, author } of [...Object.values(ORIGINS), ...Object.values(SHARED)]) expect([title, shown.includes(title), shown.includes(author)]).toEqual([title, true, true])
+    for (const entry of ELEGIDOS.filter((one) => slotOf(one) && one.licencia.includes('CC BY'))) {
+      expect([entry.titulo, shown.includes(entry.titulo), shown.includes(entry.autor)]).toEqual([entry.titulo, true, true])
+    }
   })
 
   test('ninguna fila sobra y el .md está al día', async () => {
     expect(CREDITS.filter((credit) => !files.some((path) => matches(credit.pattern, path)))).toEqual([])
     const markdown = await Bun.file(join(ASSETS_DIR, 'CREDITOS.md')).text()
     expect(markdown.replaceAll('\r\n', '\n')).toBe(creditsMarkdown())
+  })
+})
+
+describe('catálogo C-1739', () => {
+  test('los elegidos disponibles se reparten en slots únicos y los bloqueados dicen por qué', () => {
+    expect(ELEGIDOS.length).toBe(83)
+    expect(BLOQUEADOS.every((entry) => entry.fuente.tipo === 'bloqueado' && entry.fuente.motivo.length > 10)).toBe(true)
+    expect(ELEGIDOS.filter((entry) => entry.fuente.tipo !== 'bloqueado').length).toBe(65)
+    const used = ELEGIDOS.filter((entry) => entry.reemplazo)
+    expect(used.length).toBe(Object.keys(REEMPLAZOS).length)
+    expect(new Set(used.map((entry) => entry.reemplazo)).size).toBe(used.length)
+    for (const entry of used) {
+      const slot = slotOf(entry)
+      expect([entry.titulo, !!slot, existsSync(join(ASSETS_DIR, slot?.target ?? ''))]).toEqual([entry.titulo, true, true])
+    }
   })
 })
 

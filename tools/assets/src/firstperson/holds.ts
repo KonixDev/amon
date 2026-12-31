@@ -64,10 +64,10 @@ const pinched = (model: string, at: Point, thumb: Point, more: Partial<HoldSpec>
 export const HOLDS: Readonly<Record<string, HoldSpec>> = {
   ROCK: { model: 'weapons/rock_tool', fit: [0, 0.012, 0, 1.42, 0, 0], from: 'fist', palm: add(FIST, [0.02, 0, 0]), grasp: WIDE },
   STONE_HATCHET: tool('weapons/hatchet', -0.125),
-  METAL_HATCHET: tool('weapons/metal_hatchet', -0.165),
+  METAL_HATCHET: tool('weapons/metal_hatchet', -0.165, { rest: 0.003 }),
   STONE_PICKAXE: tool('weapons/stone_pickaxe', -0.12),
   METAL_PICKAXE: tool('weapons/metal_pickaxe', -0.36),
-  HAMMER: tool('weapons/hammer', -0.095),
+  HAMMER: tool('weapons/hammer', -0.095, { rest: 0.003 }),
   MACHETE: tool('weapons/machete', -0.04, { palm: add(FIST, [0, 0, -0.014]) }),
   TORCH: tool('weapons/torch', -0.14),
   SPEAR: {

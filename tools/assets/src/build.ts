@@ -13,6 +13,7 @@ import { MANIFEST_PATH, buildManifest, totalBytes } from './manifest.ts'
 import { ASSETS_DIR, ensureDir } from './paths.ts'
 import { buildPieces } from './pieces.ts'
 import { buildPlayer } from './player.ts'
+import { buildReemplazos } from './reemplazos.ts'
 import { buildRocks } from './rocks.ts'
 import { buildTerrain } from './terrain.ts'
 import { buildTrees } from './trees.ts'
@@ -26,6 +27,8 @@ const GROUPS: Readonly<Record<string, () => Promise<void>>> = {
   litter: buildLitter,
   trees: buildTrees,
   rocks: buildRocks,
+  /** Originales elegidos por el cliente (C-1739) a los slots que reemplazan. */
+  reemplazos: buildReemplazos,
   wild: buildWild,
   weapons: buildWeapons,
   archery: buildArchery,

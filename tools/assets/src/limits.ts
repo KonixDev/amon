@@ -43,6 +43,8 @@ const weapon: ModelSpec = { limits: [25000] }
 const piece: ModelSpec = { limits: [3000, 1200, 500], maxMaterials: 2 }
 /** Lo que va en la mano desde la etapa 2. */
 const arm: ModelSpec = { limits: [25000, 5000, 1000], script: 'arms.py' }
+/** Herramientas reemplazadas por originales de afuera (C-1739): misma caja y topes, sin script de Blender. */
+const externalArm: ModelSpec = { limits: [25000, 5000, 1000], maxMaterials: 3 }
 
 /** Comida y bebida: se mira de cerca al usarla y es chica. */
 const food: ModelSpec = { limits: [9000, 2200, 500], script: 'arms.py' }
@@ -97,13 +99,13 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   'models/weapons/rock_tool.glb': weapon,
   'models/weapons/bow.glb': weapon,
   'models/weapons/arrow.glb': weapon,
-  'models/weapons/hammer.glb': arm,
-  'models/weapons/stone_pickaxe.glb': arm,
-  'models/weapons/metal_hatchet.glb': arm,
+  'models/weapons/hammer.glb': externalArm,
+  'models/weapons/stone_pickaxe.glb': externalArm,
+  'models/weapons/metal_hatchet.glb': externalArm,
   'models/weapons/metal_pickaxe.glb': arm,
-  'models/weapons/torch.glb': arm,
-  'models/weapons/spear.glb': arm,
-  'models/weapons/machete.glb': arm,
+  'models/weapons/torch.glb': externalArm,
+  'models/weapons/spear.glb': externalArm,
+  'models/weapons/machete.glb': externalArm,
   'models/weapons/crossbow.glb': arm,
   'models/weapons/pipe_pistol.glb': arm,
   'models/weapons/shotgun.glb': arm,
@@ -202,6 +204,6 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   },
   // Las mismas, vistas de afuera: tres niveles, y las piezas sueltas (`part_…`) con el tope de todas juntas.
   ...Object.fromEntries(Object.keys(WORLD_ARMS).map((name) => [`${WORLD_DIR}/${name}.glb`, { limits: WORLD_LIMITS, looseLimit: WORLD_PARTS_LIMIT, maxMaterials: 1 }])),
-  // Lo suelto del campo se repite por miles: un material, una llamada de dibujo.
-  ...Object.fromEntries(Object.entries(WILD).map(([name, { limits }]) => [`models/wild/${name}.glb`, { limits, maxMaterials: 1 }])),
+  // Lo suelto del campo se repite por miles: un material, una llamada de dibujo (la chatarra externa trae dos).
+  ...Object.fromEntries(Object.entries(WILD).map(([name, { limits }]) => [`models/wild/${name}.glb`, { limits, maxMaterials: name === 'junk' ? 2 : 1 }])),
 }
