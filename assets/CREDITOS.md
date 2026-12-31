@@ -161,6 +161,7 @@ Licencia de Poly Haven: https://polyhaven.com/license (CC0). Universal Animation
 | `models/sites/textures/whitewash_*.webp` | https://polyhaven.com/a/whitewashed_brick | Charlotte Baglioni | CC0 1.0 | Reducida, recoloreada, oclusión/rugosidad/metal en un mapa, WebP |
 | `models/sites/textures/rock_quarry_*.webp` | https://polyhaven.com/a/rock_face_03 | Dario Barresi, Rico Cilliers | CC0 1.0 | Reducida, recoloreada, oclusión/rugosidad/metal en un mapa, WebP |
 | `models/sites/textures/canvas_worn_*.webp` | https://polyhaven.com/a/hessian_230 | colormass, Rico Cilliers | CC0 1.0 | Reducida, recoloreada, oclusión/rugosidad/metal en un mapa, WebP |
+| `models/sites/textures/fabric_pack_*.webp` | https://polyhaven.com/a/fabric_leather_02 | Rob Tuytel | CC0 1.0 | Reducida, recoloreada, oclusión/rugosidad/metal en un mapa, WebP |
 | `models/sites/textures/stone_rubble_*.webp` | https://polyhaven.com/a/stacked_stone_wall | Dimitrios Savva | CC0 1.0 | Reducida, recoloreada, oclusión/rugosidad/metal en un mapa, WebP |
 | `models/sites/textures/bark_log_*.webp` | https://polyhaven.com/a/bark_brown_02 | Rob Tuytel | CC0 1.0 | Reducida, recoloreada, oclusión/rugosidad/metal en un mapa, WebP |
 | `models/sites/textures/asphalt_cracked_*.webp` | https://polyhaven.com/a/asphalt_02 | Rob Tuytel | CC0 1.0 | Reducida, recoloreada, oclusión/rugosidad/metal en un mapa, WebP |
@@ -181,6 +182,7 @@ Licencia de Poly Haven: https://polyhaven.com/license (CC0). Universal Animation
 | `models/sites/textures/1k/whitewash_*.webp` | https://polyhaven.com/a/whitewashed_brick | Charlotte Baglioni | CC0 1.0 | Reducida, recoloreada, oclusión/rugosidad/metal en un mapa, WebP |
 | `models/sites/textures/1k/rock_quarry_*.webp` | https://polyhaven.com/a/rock_face_03 | Dario Barresi, Rico Cilliers | CC0 1.0 | Reducida, recoloreada, oclusión/rugosidad/metal en un mapa, WebP |
 | `models/sites/textures/1k/canvas_worn_*.webp` | https://polyhaven.com/a/hessian_230 | colormass, Rico Cilliers | CC0 1.0 | Reducida, recoloreada, oclusión/rugosidad/metal en un mapa, WebP |
+| `models/sites/textures/1k/fabric_pack_*.webp` | https://polyhaven.com/a/fabric_leather_02 | Rob Tuytel | CC0 1.0 | Reducida, recoloreada, oclusión/rugosidad/metal en un mapa, WebP |
 | `models/sites/textures/1k/stone_rubble_*.webp` | https://polyhaven.com/a/stacked_stone_wall | Dimitrios Savva | CC0 1.0 | Reducida, recoloreada, oclusión/rugosidad/metal en un mapa, WebP |
 | `models/sites/textures/1k/bark_log_*.webp` | https://polyhaven.com/a/bark_brown_02 | Rob Tuytel | CC0 1.0 | Reducida, recoloreada, oclusión/rugosidad/metal en un mapa, WebP |
 | `models/sites/textures/1k/asphalt_cracked_*.webp` | https://polyhaven.com/a/asphalt_02 | Rob Tuytel | CC0 1.0 | Reducida, recoloreada, oclusión/rugosidad/metal en un mapa, WebP |
