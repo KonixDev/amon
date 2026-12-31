@@ -103,9 +103,9 @@ describe('créditos', () => {
 
 describe('catálogo C-1739', () => {
   test('los elegidos disponibles se reparten en slots únicos y los bloqueados dicen por qué', () => {
-    expect(ELEGIDOS.length).toBe(83)
+    expect(ELEGIDOS.length).toBe(85)
     expect(BLOQUEADOS.every((entry) => entry.fuente.tipo === 'bloqueado' && entry.fuente.motivo.length > 10)).toBe(true)
-    expect(ELEGIDOS.filter((entry) => entry.fuente.tipo !== 'bloqueado').length).toBe(65)
+    expect(ELEGIDOS.filter((entry) => entry.fuente.tipo !== 'bloqueado').length).toBe(67)
     const used = ELEGIDOS.filter((entry) => entry.reemplazo)
     expect(used.length).toBe(Object.keys(REEMPLAZOS).length)
     expect(new Set(used.map((entry) => entry.reemplazo)).size).toBe(used.length)
@@ -138,7 +138,7 @@ describe('variantes visuales C-1739', () => {
       expect(model.box.max.map((v) => Math.round(v * 1000) / 1000)).toEqual([...base.box.max])
       expect([variant.target, model.bytes <= 1_300_000]).toEqual([variant.target, true])
     }
-    expect(ARBOLES.length).toBe(7)
+    expect(ARBOLES.length).toBe(9)
     for (const variant of ARBOLES) {
       const base = ARBOLES_BASE[variant.slot]
       if (!base) throw new Error(`Falta la base ${variant.slot}`)

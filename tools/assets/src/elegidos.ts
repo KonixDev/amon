@@ -99,6 +99,8 @@ export const ELEGIDOS: readonly Elegido[] = [
   { id: "92a2efa3086b4eec8ee93b910ce77aa1", grupo: "Herramientas y armas", titulo: "SG553 Assault Rifle", autor: "wburton", licencia: "CC BY 4.0", pagina: "https://sketchfab.com/models/92a2efa3086b4eec8ee93b910ce77aa1", fuente: { tipo: 'objaverse', uid: "92a2efa3086b4eec8ee93b910ce77aa1", ruta: "glbs/000-023/92a2efa3086b4eec8ee93b910ce77aa1.glb" } },
   { id: "0f5deb2dcbd9416dac3b72a3fd85d054", grupo: "Herramientas y armas", titulo: "Time Bomb", autor: "barism09", licencia: "CC BY 4.0", pagina: "https://sketchfab.com/models/0f5deb2dcbd9416dac3b72a3fd85d054", fuente: { tipo: 'objaverse', uid: "0f5deb2dcbd9416dac3b72a3fd85d054", ruta: "glbs/000-074/0f5deb2dcbd9416dac3b72a3fd85d054.glb" } },
   { id: "b72abe326c5d4bc5affe67e41edb88ad", grupo: "Herramientas y armas", titulo: "Makeshift C-4 Explosive", autor: "lion.gelders", licencia: "CC BY 4.0", pagina: "https://sketchfab.com/models/b72abe326c5d4bc5affe67e41edb88ad", fuente: { tipo: 'objaverse', uid: "b72abe326c5d4bc5affe67e41edb88ad", ruta: "glbs/000-109/b72abe326c5d4bc5affe67e41edb88ad.glb" } },
+  { id: "island_tree_02", grupo: "Árboles y arbustos (alternativa)", titulo: "Island Tree 02", autor: "Rob Tuytel, Rico Cilliers", licencia: "CC0 1.0", pagina: "https://polyhaven.com/a/island_tree_02", fuente: { tipo: 'polyhaven', id: "island_tree_02" } },
+  { id: "shrub_02", grupo: "Árboles y arbustos (alternativa)", titulo: "Shrub 02", autor: "Rico Cilliers", licencia: "CC0 1.0", pagina: "https://polyhaven.com/a/shrub_02", fuente: { tipo: 'polyhaven', id: "shrub_02" } }
 ]
 
 export const OBJAVERSE_GLBS = 'https://huggingface.co/datasets/allenai/objaverse/resolve/d77892b9b88fbd7967754d6f022fe8fe2bec15a9/'

@@ -61,6 +61,7 @@ export const ARBOLES_BASE: Readonly<Record<string, { box: Box; limits: readonly 
   pine_c: { box: { min: [-3.802, -0.352, -4.056], max: [3.816, 15.96, 4.306] }, limits: [24000, 4000, 800] },
   dead_tree: { box: { min: [-3.322, -0.376, -2.526], max: [4.482, 9.433, 2.821] }, limits: [12000, 2500, 600] },
   bush: { box: { min: [-1.853, -0.546, -1.979], max: [1.894, 2.532, 2.335] }, limits: [6000, 1500, 400] },
+  broadleaf: { box: { min: [-5.794, -0.353, -5.797], max: [6.051, 11.439, 5.661] }, limits: [24000, 4000, 800] },
 }
 
 /** Árboles y arbustos externos: variantes deterministas de los 5 árboles/arbustos base. */
@@ -72,6 +73,8 @@ export const ARBOLES: readonly Variante[] = [
   { id: '9bdd36641ef541adb51f0d01ddb07b2c', slot: 'dead_tree', target: 'models/trees/variants/dead_tree_2.glb', textureSize: 512, quality: 72, maxMaterials: 4, cutout: true, sway: true, renameMaterials: true },
   { id: 'shrub_03', slot: 'bush', target: 'models/trees/variants/bush_1.glb', textureSize: 512, quality: 76, maxMaterials: 4, cutout: true, sway: true, renameMaterials: true },
   { id: '8db54bf299954daa9ee29b233e923672', slot: 'bush', target: 'models/trees/variants/bush_2.glb', textureSize: 512, quality: 72, maxMaterials: 6, cutout: true, sway: true, renameMaterials: true },
+  { id: 'island_tree_02', slot: 'broadleaf', target: 'models/trees/variants/broadleaf_1.glb', textureSize: 512, quality: 72, maxMaterials: 6, cutout: true, sway: true, renameMaterials: true },
+  { id: 'shrub_02', slot: 'bush', target: 'models/trees/variants/bush_3.glb', textureSize: 512, quality: 76, maxMaterials: 4, cutout: true, sway: true, renameMaterials: true },
 ]
 
 /** Cajas y topes de los acantilados base (los mismos de `models/wild/cliff_*.glb` y `wild.ts`). */

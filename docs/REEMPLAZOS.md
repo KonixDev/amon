@@ -132,6 +132,11 @@ Se adaptaron los 10 acantilados disponibles: 7 reemplazan los modelos base y 3 s
 - **Pinos altos de Poly Haven (no adaptados):** `pine_tree_01` descarga un `.bin` de 949 MB (17,2 M triángulos) y
   `fir_tree_01` 478 MB (7,0 M): decimarlos con Blender o el pipeline TS exige memoria/tiempo fuera de presupuesto;
   quedan documentados sin bloquear el resto.
+- **Alternativas livianas sumadas (fase 5, autorizadas por Martín):** `island_tree_02` (Island Tree 02, Poly Haven)
+  como variante de `broadleaf` (`models/trees/variants/broadleaf_1.glb`, kind 65) y `shrub_02` (Shrub 02, Poly Haven)
+  como variante de `bush` (`models/trees/variants/bush_3.glb`, kind 66), ambas CC0. `MODEL_PATHS` pasa a 67 kinds
+  (`VARIANT_COUNT = 34`), con `variant_at` resolviendo índices no contiguos. `ELEGIDOS` suma 2 entradas (85 total,
+  67 disponibles). Total de `assets/`: 266,4 MB (tope 280 MB).
 - **Armas nuevas (pendientes):** 6 modelos elegidos disponibles: Shotgun, STEN Mk5, Hunting Rifle, SG553, Time
   Bomb y Makeshift C-4. Faltan `ItemId`/protocolo al final, reglas de servidor/crafteo/tienda, íconos, planillas de
   `gunplay`, holds y primera persona con animaciones/huesos adaptados; los modelos elegidos son estáticos y las armas
