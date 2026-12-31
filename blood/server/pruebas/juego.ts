@@ -18,7 +18,7 @@ import { WORLDGEN_VERSION, createWorld, heightAt } from '../../mundo/index.ts'
 const ROOT = join(import.meta.dir, '../../..')
 const COUNT = Number(process.env['JUGADORES'] ?? '5')
 const SECONDS = Number(process.env['SEGUNDOS'] ?? '20')
-const PARAMS = { seed: 33718, size: 2048 } as const
+const PARAMS = { seed: 2552, size: 2048 } as const
 const tmp = mkdtempSync(join(tmpdir(), 'amon-juego-'))
 let failed = 0
 
