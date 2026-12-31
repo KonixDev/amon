@@ -109,16 +109,22 @@ pub struct Post {
 pub fn post_of(s: Settings) -> Post {
     if s.preset == Preset.LOW { return Post {} }
     // Con suavizado temporal cada cuadro corre los tramos: entre varios hacen los que faltan.
-    let marches: [u32; 4] = if s.antialias == 3 { [0, 0, 10, 18] } else { [0, 0, 16, 28] }
+    let marches: [u32; 4] = if s.antialias == 3 { [0, 0, 8, 14] } else { [0, 0, 12, 20] }
     let rays: [u32; 4] = [0, 0, 26, 44]
     Post {
         hdr: true, samples: if s.antialias == 2 { 4 } else { 0 }, contact_samples: if s.occlusion == 1 { 9 } else { 0 }
         horizons: if s.occlusion > 1 { (s.occlusion - 1).to_u32() } else { 0 }, volume: marches[s.volumetrics]
         reflections: if s.antialias == 2 { 0 } else { rays[s.reflections] }
-        temporal: s.antialias == 3, fxaa: s.antialias == 1, adapt: s.volumetrics > 1, bloom: s.bloom
+        temporal: s.antialias == 3, fxaa: s.antialias == 1, adapt: high_tier(s), bloom: s.bloom
         // El de fondo es parte del efecto de cámara, y va solo en alta y ultra.
-        motion: s.motion_blur, film: s.film, backdrop: s.film && s.volumetrics > 1
+        motion: s.motion_blur, film: s.film, backdrop: s.film && high_tier(s)
     }
+}
+
+/// La calidad general es alta o ultra; en personalizada manda lo que se haya elegido, no `volumetrics`.
+priv fn high_tier(s: Settings) -> bool {
+    if s.preset == Preset.CUSTOM { return s.shadows > 1 || s.occlusion > 1 || s.reflections > 1 }
+    s.preset > Preset.MEDIUM
 }
 
 /// ¿Hace falta el segundo destino?
@@ -425,36 +431,43 @@ void main() {
 		light += through * ( 1.0 - kept ) * ( sun * lit + air * mix( VOLUME_SHADE, 1.0, lit ) );
 		through *= kept;
 		before = after;
+		if ( through < 0.01 ) break;
 	}
 	int lamps = int( pointLightCount );
 	for ( int i = 0; i < 24; i ++ ) {
 		if ( i >= lamps ) break;
+		vec3 tint = pointLightColor[ i ].rgb;
+		if ( max( tint.r, max( tint.g, tint.b ) ) < 0.0001 ) continue;
 		vec3 q = pointLightPosition[ i ].xyz;
 		float reach = pointLightPosition[ i ].w > 0.0 ? pointLightPosition[ i ].w : 14.0;
 		float along = dot( q, look );
-		float aside2 = max( dot( q, q ) - along * along, 0.0004 );
+		float aside2 = dot( q, q ) - along * along;
+		if ( aside2 > reach * reach ) continue;
+		if ( aside2 < 0.0004 ) aside2 = 0.0004;
 		float aside = sqrt( aside2 );
-		if ( aside > reach ) continue;
 		float a = ( min( whole3, along + reach ) - along ) / aside;
 		float b = max( - along, - reach ) / aside;
 		if ( a <= b ) continue;
 		float edge = 1.0 - aside2 / ( reach * reach );
-		// Lo que brilla del aire es lo que la luz alcanza: del otro lado de una pared, nada. Cuatro puntos del rayo, repartidos
-		// según lo que aporta cada tramo.
+		float from = atan( b );
+		float to = atan( a );
+		float halo = ( VOLUME_HALO + mist.y ) * 0.0796 * edge * edge * min( ( to - from ) / aside, 40.0 );
+		// Un halo que no se ve no gasta lecturas de sombra.
+		if ( max( tint.r, max( tint.g, tint.b ) ) * halo < 0.0004 ) continue;
+		// Lo que brilla del aire es lo que la luz alcanza: del otro lado de una pared, nada. Dos puntos del rayo, repartidos
+		// según lo que aporta cada tramo: con el halo suave alcanzan, y eran cuatro lecturas de sombra por luz.
 		float reached = 1.0;
 		if ( pointLightShade[ i ].x >= 0.0 ) {
 			reached = 0.0;
-			float from = atan( b );
-			float to = atan( a );
-			for ( int k = 0; k < 4; k ++ ) {
-				float t = along + aside * tan( mix( from, to, ( float( k ) + jump ) * 0.25 ) );
+			for ( int k = 0; k < 2; k ++ ) {
+				float t = along + aside * tan( mix( from, to, ( float( k ) + jump ) * 0.5 ) );
 				vec4 place = lampPlace( pointLightShade[ i ], ( vec4( look * t - q, 0.0 ) * viewMatrix ).xyz );
-				reached += texture( lampShade, vec4( place.xyz, place.w ) ) * 0.25;
+				reached += texture( lampShade, vec4( place.xyz, place.w ) ) * 0.5;
 			}
 			if ( reached <= 0.0 ) continue;
 		}
 		// La que se lleva en la mano va atrás del hombro: no pone un velo delante del ojo.
-		light += pointLightColor[ i ].rgb * reached * ( q.z > 0.0 ? smoothstep( 0.8, 3.0, length( q ) ) : 1.0 ) * ( ( VOLUME_HALO + mist.y ) * 0.0796 * edge * edge * min( ( atan( a ) - atan( b ) ) / aside, 40.0 ) );
+		light += tint * reached * ( q.z > 0.0 ? smoothstep( 0.8, 3.0, length( q ) ) : 1.0 ) * halo;
 	}
 	gl_FragColor = vec4( light, through );
 }
