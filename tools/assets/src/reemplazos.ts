@@ -9,7 +9,7 @@ import { ELEGIDOS, OBJAVERSE_GLBS, type Elegido } from './elegidos.ts'
 import { type Box, packExterno } from './externo.ts'
 import { CACHE_DIR, ASSETS_DIR } from './paths.ts'
 import { download, modelGltf } from './polyhaven.ts'
-import { VARIANTES } from './variantes.ts'
+import { ARBOLES, ARBOLES_BASE, VARIANTES } from './variantes.ts'
 import { WILD } from './wild.ts'
 
 export interface Slot {
@@ -100,24 +100,34 @@ export async function buildReemplazos(): Promise<void> {
 /** Variantes visuales: mismo slot base (misma caja, ejes y topes) en otro archivo. */
 export async function buildVariantes(): Promise<void> {
   const only = process.env.AMON_VARIANTES?.split(',')
-  const entries = VARIANTES.filter((v) => !only || only.some((key) => key === v.slot || key === v.target))
-  const queue = [...entries]
+  const jobs = [
+    ...VARIANTES.map((variant) => ({ variant, slot: REEMPLAZOS[variant.slot], kind: 'variante' })),
+    ...ARBOLES.map((variant) => ({ variant, slot: ARBOLES_BASE[variant.slot], kind: 'árbol' })),
+  ].filter(({ variant }) => !only || only.some((key) => key === variant.slot || key === variant.target))
+  const queue = [...jobs]
   const work = async (): Promise<void> => {
-    for (let variant = queue.shift(); variant; variant = queue.shift()) {
+    for (let job = queue.shift(); job; job = queue.shift()) {
+      const { variant, slot, kind } = job
       const entry = ELEGIDOS.find((one) => one.id === variant.id)
-      const slot = REEMPLAZOS[variant.slot]
       if (!entry || !slot) throw new Error(`Variante desconocida: ${variant.id} (${variant.slot})`)
       const source = await sourceOf(entry)
+      const tuning: Partial<Slot> = slot
+      const map = variant.map ?? tuning.map
+      const bulge = variant.bulge ?? tuning.bulge
+      const core = variant.core ?? tuning.core
       await packExterno(source, join(ASSETS_DIR, variant.target), {
         box: slot.box,
         limits: slot.limits,
-        textureSize: variant.textureSize ?? slot.textureSize ?? 512,
-        quality: variant.quality ?? slot.quality ?? 78,
-        ...(variant.map ?? slot.map ? { map: variant.map ?? slot.map } : {}),
-        ...((variant.bulge ?? slot.bulge) !== undefined ? { bulge: variant.bulge ?? slot.bulge } : {}),
-        ...((variant.core ?? slot.core) !== undefined ? { core: variant.core ?? slot.core } : {}),
+        textureSize: variant.textureSize ?? tuning.textureSize ?? 512,
+        quality: variant.quality ?? tuning.quality ?? 78,
+        ...(map ? { map } : {}),
+        ...(bulge !== undefined ? { bulge } : {}),
+        ...(core !== undefined ? { core } : {}),
+        ...(variant.cutout ? { cutout: true } : {}),
+        ...(variant.sway ? { sway: true } : {}),
+        ...(variant.renameMaterials ? { renameMaterials: true } : {}),
       })
-      console.log(`variante ${variant.slot}: ${entry.titulo} (${entry.autor}) → ${variant.target}`)
+      console.log(`${kind} ${variant.slot}: ${entry.titulo} (${entry.autor}) → ${variant.target}`)
     }
   }
   await Promise.all([work(), work(), work()])

@@ -2,6 +2,8 @@
  * Variantes visuales de C-1739: modelos elegidos que no ocupan un slot propio sino que se agregan como aspecto
  * determinista del mismo prop (`blood/nature/trees.blood`). Comparten caja, choque y topes con su slot base.
  */
+import type { Box } from './externo.ts'
+
 export interface Variante {
   /** `id` del catálogo `elegidos.ts`. */
   id: string
@@ -15,6 +17,9 @@ export interface Variante {
   bulge?: number
   core?: number
   maxMaterials?: number
+  cutout?: boolean
+  sway?: boolean
+  renameMaterials?: boolean
 }
 
 export const VARIANTES: readonly Variante[] = [
@@ -45,4 +50,24 @@ export const VARIANTES: readonly Variante[] = [
   { id: '5206d4d96c2d428b9c1f7ee0e13bcffb', slot: 'rock_medium', target: 'models/rocks/variants/rock_medium_1.glb', textureSize: 1024, quality: 74 },
   { id: 'boulder_01', slot: 'rock_medium', target: 'models/rocks/variants/rock_medium_2.glb', textureSize: 1024, quality: 74 },
   { id: 'f9c05a8914a04b6aa3417d4a8db17c85', slot: 'rock_large', target: 'models/rocks/variants/rock_large_1.glb', textureSize: 1024, quality: 74 },
+]
+
+/** Cajas y topes de los árboles base (los mismos de `tools/assets/src/limits.ts` y `trees.py`). */
+export const ARBOLES_BASE: Readonly<Record<string, { box: Box; limits: readonly number[] }>> = {
+  pine_a: { box: { min: [-2.883, -1.066, -3.565], max: [3.275, 14.758, 2.935] }, limits: [24000, 4000, 800] },
+  pine_b: { box: { min: [-2.029, -0.35, -3.945], max: [5.798, 11.745, 3.317] }, limits: [24000, 4000, 800] },
+  pine_c: { box: { min: [-3.802, -0.352, -4.056], max: [3.816, 15.96, 4.306] }, limits: [24000, 4000, 800] },
+  dead_tree: { box: { min: [-3.322, -0.376, -2.526], max: [4.482, 9.433, 2.821] }, limits: [12000, 2500, 600] },
+  bush: { box: { min: [-1.853, -0.546, -1.979], max: [1.894, 2.532, 2.335] }, limits: [6000, 1500, 400] },
+}
+
+/** Árboles y arbustos externos: variantes deterministas de los 5 árboles/arbustos base. */
+export const ARBOLES: readonly Variante[] = [
+  { id: 'a50a5df3164246a5af97992cec33a143', slot: 'pine_a', target: 'models/trees/variants/pine_a_1.glb', textureSize: 512, quality: 72, maxMaterials: 4, cutout: true, sway: true, renameMaterials: true },
+  { id: 'd45218a3fab349e5b1de040f29e7b6f9', slot: 'pine_a', target: 'models/trees/variants/pine_a_2.glb', textureSize: 512, quality: 72, maxMaterials: 4, cutout: true, sway: true, renameMaterials: true },
+  { id: '3f39aa5485e94477a36b435f7a1a8b54', slot: 'pine_b', target: 'models/trees/variants/pine_b_1.glb', textureSize: 512, quality: 72, maxMaterials: 4, cutout: true, sway: true, renameMaterials: true },
+  { id: 'dead_tree_trunk_02', slot: 'dead_tree', target: 'models/trees/variants/dead_tree_1.glb', map: ['z', 'x', 'y'], textureSize: 768, quality: 74, maxMaterials: 4, cutout: true, sway: true, renameMaterials: true },
+  { id: '9bdd36641ef541adb51f0d01ddb07b2c', slot: 'dead_tree', target: 'models/trees/variants/dead_tree_2.glb', textureSize: 512, quality: 72, maxMaterials: 4, cutout: true, sway: true, renameMaterials: true },
+  { id: 'shrub_03', slot: 'bush', target: 'models/trees/variants/bush_1.glb', textureSize: 512, quality: 76, maxMaterials: 4, cutout: true, sway: true, renameMaterials: true },
+  { id: '8db54bf299954daa9ee29b233e923672', slot: 'bush', target: 'models/trees/variants/bush_2.glb', textureSize: 512, quality: 72, maxMaterials: 6, cutout: true, sway: true, renameMaterials: true },
 ]

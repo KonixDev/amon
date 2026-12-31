@@ -13,7 +13,7 @@ import { TERRAIN } from './terrain.ts'
 import { CLIFFS } from './cliffs.ts'
 import { ELEGIDOS, type Elegido } from './elegidos.ts'
 import { slotOf } from './reemplazos.ts'
-import { VARIANTES } from './variantes.ts'
+import { ARBOLES, VARIANTES } from './variantes.ts'
 import { WILD } from './wild.ts'
 
 /** Fila de crédito de un original externo que ocupa un archivo del juego. */
@@ -41,6 +41,10 @@ const REEMPLAZOS_CREDITOS: readonly Credit[] = [
     return slot ? [creditoExterno(entry, slot.target)] : []
   }),
   ...VARIANTES.flatMap((variant): Credit[] => {
+    const entry = ELEGIDOS.find((one) => one.id === variant.id)
+    return entry ? [creditoExterno(entry, variant.target)] : []
+  }),
+  ...ARBOLES.flatMap((variant): Credit[] => {
     const entry = ELEGIDOS.find((one) => one.id === variant.id)
     return entry ? [creditoExterno(entry, variant.target)] : []
   }),

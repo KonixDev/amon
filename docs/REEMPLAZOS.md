@@ -83,23 +83,42 @@ Se separó «tipo de juego» de «modelo dibujado» sin tocar `worldgen` ni sus 
 - Créditos en `assets/CREDITOS.md` y `CreditsText.LINES` (los CC BY 4.0 nuevos incluidos). `descargas.json` con sus
   SHA-256. Golden de `gfx` regenerado (`modelos.txt`), tests de `assets` (373), `nature` (61), `gfx`, `ui` y
   `entities` en verde.
-- Total de `assets/`: 265,6 MB (el tope `MAX_TOTAL_BYTES` es 266 MB; la próxima tanda conviene subirlo o ajustar
-  texturas).
+- Total de `assets/` tras la fase 2: 265,6 MB.
 
-## Pendiente (fase 3)
+## Fase 3 — árboles y arbustos (7 modelos adaptados)
 
-1. **Árboles y arbustos:** 9 modelos elegidos disponibles (4 de Poly Haven: Pine Tree 01, Fir Tree 01, Dead Tree
-   Trunk 02, Shrub 03; 5 de Sketchfab: Pine Tree, Dead Trees Demo, Photorealistic Bush, Spruce, Fir tree). No se
-   adaptaron: `packExterno` no conserva alfa ni genera `COLOR_0` de viento/fase/AO, `SHADE1` recortado, impostores
-   de 8 vistas ni el `manifest.impostor`; hace falta un camino de árboles con recorte de hojas e impostores.
+Se adaptaron 7 de los 9 árboles/arbustos disponibles como variantes deterministas de los 5 árboles/arbustos base
+(`pine_a`, `pine_b`, `dead_tree`, `bush`):
+
+- `packExterno` conserva el alfa del follaje como `MASK` a doble cara, escribe `COLOR_0` (vaivén por altura, fase
+  0,5, oclusión llena) y renombra los materiales a `arbol_N` para no disparar reglas de los árboles armados.
+- Variantes: `pine_a_1` (Spruce, evolveduk), `pine_a_2` (Pine Tree, evolveduk), `pine_b_1` (Fir tree, evolveduk),
+  `dead_tree_1` (Dead Tree Trunk 02, Poly Haven), `dead_tree_2` (Dead Trees Demo, Quadra3D), `bush_1` (Shrub 03,
+  Poly Haven) y `bush_2` (Photorealistic Bush, Adrian Sheremet).
+- `MODEL_PATHS` pasa a 61 kinds (`VARIANT_COUNT = 28`); `base_of` mapea las variantes de árbol a su base, y
+  `species.choose_looks` elige la variante con el mismo dado determinista por `(x,z)` que los props. `trunk_of`,
+  `knots_of`, `bark_of`, `leaf_mark`, `simple_height` y `simple_card` mapean a la base para conservar choque y
+  marcas. Las variantes reutilizan la capa de tarjeta/impostor de su especie base (no generan `SHADE1` ni impostor
+  propio por variante; la sombra usa la malla `LOD1`).
+- No se pudieron adaptar en este turno los dos pinos de Poly Haven: `pine_tree_01` tiene 17,2 M de triángulos y
+  `fir_tree_01` 7,0 M; bajarlos, simplificarlos y hornearlos excede el turno. Quedan documentados.
+- `MAX_TOTAL_BYTES` subió de 266 a 280 MB: el total medido es 268,4 MB (C-1739 fase 1+2+3); las 7 variantes de
+  árbol sumaron ~2,8 MB usando texturas de 512 px (768 el tronco muerto) y topes de 24k/4k/0,8k triángulos para
+  pinos, 12k/2,5k/0,6k para el árbol muerto y 6k/1,5k/0,4k para arbustos.
+
+## Pendiente (fase 4)
+
+1. **Pinos altos de Poly Haven:** `pine_tree_01` (17,2 M triángulos) y `fir_tree_01` (7,0 M) quedaron sin adaptar
+   por peso. Si se quieren, hace falta un recorte/simplificación fuera del pipeline actual o aceptar un modelo más
+   liviano.
 2. **Acantilados y arco marino:** 10 modelos elegidos disponibles (4 Poly Haven: Rock Face 01/02, Coastal Cliff 01,
    Mountainside; 6 Sketchfab: Azure Window, Cliff y Cliffs de DJMaesen, Rock Wall Scan, White Cliffs of Dover,
    Projet Aaron). No se adaptaron: sus mallas deben entrar en `cliff_size` fijo, medirse con `fitBoxes` en
    `cliff_boxes.blood` (≤16 cajas, frente ≤0,25 m, roca sin choque ≤8 %, choque de más ≤12 %) y regenerar golden.
 3. **Armas nuevas:** 6 modelos elegidos disponibles (Shotgun, STEN Mk5, Hunting Rifle, SG553, Time Bomb y Makeshift
    C-4). Requieren `ItemId`/protocolo, reglas del servidor, íconos, planillas de `gunplay`, holds y primera persona
-   con animaciones/huesos adaptados. El AK actual se conserva.
-4. **Camioneta Step Van (2,5 M triángulos):** disponible pero muy pesada para simplificar en este turno; se dejó
-   sin cablear como variante de `van`.
-5. **Sledge Hammer, MP5 y AKM (old)** y los demás 15 bloqueados siguen sin reemplazo por falta de descarga; no se
-   sustituyeron por otros modelos.
+   con animaciones/huesos adaptados. El AK actual se conserva; los 3 bloqueados (Sledge Hammer, MP5, AKM old) no se
+   sustituyen.
+4. **Camioneta Step Van (2,5 M triángulos):** disponible en Objaverse pero no se cableó por su peso extremo.
+5. **15 modelos bloqueados restantes de Sketchfab** (los 3 de armas + 12 de props/árboles/acantilados listados
+   arriba) siguen sin descarga lícita disponible.

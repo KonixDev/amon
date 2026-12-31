@@ -6,13 +6,13 @@ import { GUARD_RANKS } from './guards.ts'
 import { PIECES } from './pieces.ts'
 import { PEOPLE } from './player.ts'
 import { REEMPLAZOS } from './reemplazos.ts'
-import { VARIANTES } from './variantes.ts'
+import { ARBOLES, ARBOLES_BASE, VARIANTES } from './variantes.ts'
 import { WILD } from './wild.ts'
 import { WORLD_ARMS, WORLD_DIR, WORLD_LIMITS, WORLD_PARTS_LIMIT } from './worldarms-list.ts'
 
 export const MAX_FILE_BYTES = 9 * 1024 * 1024
-/** Con el mundo 3 (nueve parajes, seis monumentos ampliados y nueve objetos sueltos), los eventos, el puesto y la primera persona animada son ~258 MB; el material `fabric_pack` y la malla detallada de `watchtower` suman ~4 MB. */
-export const MAX_TOTAL_BYTES = 266 * 1024 * 1024
+/** Con el mundo 3, los eventos, el puesto y la primera persona animada eran ~258 MB; C-1739 sumó 18 reemplazos, 21 variantes de props y 7 árboles externos (268,4 MB medidos). */
+export const MAX_TOTAL_BYTES = 280 * 1024 * 1024
 
 export interface ModelSpec {
   /** Tope de triángulos por malla: LOD0, LOD1, LOD2. Con tapa, por nivel: cajón y tapa juntos. */
@@ -213,5 +213,10 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
     const slot = REEMPLAZOS[variant.slot]
     if (!slot) throw new Error(`Variante sin slot: ${variant.target}`)
     return [variant.target, { limits: slot.limits, maxMaterials: variant.maxMaterials ?? 2 }]
+  })),
+  ...Object.fromEntries(ARBOLES.map((variant) => {
+    const slot = ARBOLES_BASE[variant.slot]
+    if (!slot) throw new Error(`Árbol sin base: ${variant.target}`)
+    return [variant.target, { limits: slot.limits, maxMaterials: variant.maxMaterials ?? 4 }]
   })),
 }

@@ -38,6 +38,12 @@ export interface ExternalOptions {
   bulge?: number
   /** Elipsoide interno, en fracción de la media caja (0 = sin núcleo): rellena concavidades para que el choque siga dentro. */
   core?: number
+  /** Conserva el alfa de los materiales no opacos como recorte de follaje (máscara y doble cara). */
+  cutout?: boolean
+  /** Escribe `COLOR_0` con el vaivén por altura, fase 0,5 y oclusión llena, como los árboles del juego. */
+  sway?: boolean
+  /** Renombra los materiales a `arbol_0`, `arbol_1`… para no disparar reglas de los árboles armados. */
+  renameMaterials?: boolean
 }
 
 let shared: NodeIO | undefined
@@ -328,21 +334,24 @@ function simplify(chunk: Chunk, targetTris: number): Chunk {
   }
 }
 
-async function textureBytes(source: Texture, side: number, quality: number): Promise<Uint8Array> {
+async function textureBytes(source: Texture, side: number, quality: number, keepAlpha = false): Promise<Uint8Array> {
   const image = source.getImage()
   if (!image) throw new Error('Textura sin imagen')
-  const png = await sharp(image).resize(side, side, { fit: 'inside', withoutEnlargement: true }).removeAlpha().webp({ quality, effort: 5, smartSubsample: true }).toBuffer()
+  const resized = sharp(image).resize(side, side, { fit: 'inside', withoutEnlargement: true })
+  const png = await (keepAlpha ? resized.ensureAlpha() : resized.removeAlpha()).webp({ quality, effort: 5, smartSubsample: true, alphaQuality: 88 }).toBuffer()
   return new Uint8Array(png)
 }
 
-async function writeMaterial(doc: Document, made: Map<Texture, Texture>, data: MaterialData, side: number, quality: number): Promise<import('@gltf-transform/core').Material> {
+async function writeMaterial(doc: Document, made: Map<Texture, Texture>, data: MaterialData, side: number, quality: number, cutout: boolean): Promise<import('@gltf-transform/core').Material> {
   // Los originales de props son opacos aunque su archivo diga BLEND: el alfa se recorta y no debe ordenar dibujos.
-  const material = doc.createMaterial(data.name).setBaseColorFactor(data.color).setMetallicFactor(data.metal).setRoughnessFactor(data.rough).setEmissiveFactor(data.emissive).setAlphaMode('OPAQUE').setAlphaCutoff(0.5).setDoubleSided(data.doubleSided)
+  // En los árboles, el follaje conserva el recorte alfa (`MASK`) y la doble cara.
+  const foliage = cutout && data.alphaMode !== 'OPAQUE'
+  const material = doc.createMaterial(data.name).setBaseColorFactor(data.color).setMetallicFactor(data.metal).setRoughnessFactor(data.rough).setEmissiveFactor(data.emissive).setAlphaMode(foliage ? 'MASK' : 'OPAQUE').setAlphaCutoff(0.4).setDoubleSided(foliage ? true : data.doubleSided)
   for (const [slot, original] of Object.entries(data.maps) as Array<[keyof MaterialData['maps'], Texture | undefined]>) {
     if (!original) continue
     let copy = made.get(original)
     if (!copy) {
-      copy = doc.createTexture(original.getName() || slot).setMimeType('image/webp').setImage(await textureBytes(original, side, slot === 'normal' ? Math.min(88, quality + 8) : quality))
+      copy = doc.createTexture(original.getName() || slot).setMimeType('image/webp').setImage(await textureBytes(original, side, slot === 'normal' ? Math.min(88, quality + 8) : quality, foliage && slot === 'color'))
       made.set(original, copy)
     }
     if (slot === 'color') material.setBaseColorTexture(copy)
@@ -372,6 +381,11 @@ export async function packExterno(source: string, target: string, options: Exter
   for (const chunk of chunks) refit(chunk, mapped, options.box)
 
   const flip = mapped.determinant() < 0
+  const renamed = new Map<MaterialData, string>()
+  if (options.renameMaterials) for (const chunk of chunks) {
+    if (!renamed.has(chunk.material)) renamed.set(chunk.material, `arbol_${renamed.size}`)
+    chunk.material.name = renamed.get(chunk.material)!
+  }
   const baseChunks: Chunk[] = chunks.map((chunk) => {
     const index = Uint32Array.from(chunk.index)
     if (flip) for (let i = 0; i + 2 < index.length; i += 3) {
@@ -438,7 +452,7 @@ export async function packExterno(source: string, target: string, options: Exter
   const materials = new Map<string, import('@gltf-transform/core').Material>()
   for (const chunk of baseChunks) {
     if (materials.has(chunk.material.name)) continue
-    materials.set(chunk.material.name, await writeMaterial(out, madeTextures, chunk.material, options.textureSize ?? 512, options.quality ?? 78))
+    materials.set(chunk.material.name, await writeMaterial(out, madeTextures, chunk.material, options.textureSize ?? 512, options.quality ?? 78, options.cutout ?? false))
   }
   out.createExtension(EXTTextureWebP).setRequired(true)
 
@@ -498,6 +512,20 @@ export async function packExterno(source: string, target: string, options: Exter
         .setAttribute('TEXCOORD_0', out.createAccessor().setType('VEC2').setArray(part.uv).setBuffer(buffer))
         .setIndices(out.createAccessor().setType('SCALAR').setArray(part.index).setBuffer(buffer))
         .setMaterial(material)
+      if (options.sway) {
+        const count = part.position.length / 3
+        const colors: Float32Array<ArrayBuffer> = new Float32Array(count * 4)
+        const low = options.box.min[1]!
+        const span = Math.max(1e-6, options.box.max[1]! - low)
+        for (let i = 0; i < count; i++) {
+          const up = Math.min(1, Math.max(0, ((part.position[i * 3 + 1] ?? low) - low) / span))
+          colors[i * 4] = up
+          colors[i * 4 + 1] = 0.5
+          colors[i * 4 + 2] = 1
+          colors[i * 4 + 3] = 1
+        }
+        primitive.setAttribute('COLOR_0', out.createAccessor().setType('VEC4').setArray(colors).setBuffer(buffer))
+      }
       mesh.addPrimitive(primitive)
     }
     const node = out.createNode(`LOD${level}`).setMesh(mesh)
