@@ -50,6 +50,7 @@ class Site:
         self.stack = []
         self.boxes, self.open_boxes, self.lamps, self.spots = [], [], [], []
         self.fixtures, self.rooms = [], []
+        self.bevel = 0.0
         self.chunk("c00")
 
     # --- marco local -------------------------------------------------------------------------------------------
@@ -96,6 +97,14 @@ class Site:
         """Una sala: centro y tamano en el marco local. La primera de un sitio con puerta es la que se cierra."""
         p = self.M @ Vector(center)
         self.rooms.append([p.x, p.y, p.z, size[0] / 2, size[1] / 2, size[2] / 2, self.yaw(), radiation])
+
+    @contextmanager
+    def beveled(self, amount):
+        """Activa biselado real con normales suaves en cantos para `box`/`beam` en LOD0 (default 0 = sin cambios)."""
+        prev = self.bevel
+        self.bevel = amount
+        yield
+        self.bevel = prev
 
     @contextmanager
     def aside(self, seed):
@@ -163,14 +172,8 @@ class Site:
                         uvs = [(b, a) for a, b in uvs]
                     self.poly([o + u * a + v * b for a, b in cs], n, uvs, mat, tint, (lod,))
 
-    def box(self, center, size, mat, tint=None, lods=None, solid=False, step=1.0, skip=()):
-        """Caja en el marco local; la veta corre por el lado mas largo. `skip`: caras que nadie ve ('-y', '+x')."""
-        c, h = Vector(center), Vector(size) / 2
-        tint = tint or self.tint(0.08)
-        if lods is None:
-            lods = BOTH if max(size) > 0.7 else NEAR
-        longest = max(range(3), key=lambda i: size[i])
-        off = (self.rng.random(), self.rng.random())
+    def _flat_box(self, c, size, mat, tint, lods, step, skip, longest, off):
+        h = size / 2
         for axis in range(3):
             a, b = [i for i in range(3) if i != axis]
             if a == longest:
@@ -187,10 +190,96 @@ class Site:
                 u, v = Vector((0, 0, 0)), Vector((0, 0, 0))
                 u[a], v[b] = size[a], size[b]
                 self.plane(o, u, v, mat, tint, lods, step, n, off)
+
+    def _bevel_box_near(self, c, size, mat, tint, step, skip, longest, off, bevel):
+        """Caja biselada en LOD0 con face-weighted normals: caras planas limpias y cantos suaves sin aristas vivas."""
+        h = size / 2
+        b = min(bevel, h.x * 0.36, h.y * 0.36, h.z * 0.36)
+        if b < 1e-4:
+            self._flat_box(c, size, mat, tint, NEAR, step, skip, longest, off)
+            return
+        inn = Vector((h.x - b, h.y - b, h.z - b))
+        for axis in range(3):
+            a, b_ax = [i for i in range(3) if i != axis]
+            if a == longest:
+                a, b_ax = b_ax, a
+            for sg in (-1, 1):
+                if ("-+"[sg > 0] + "xyz"[axis]) in skip:
+                    continue
+                n = Vector((0, 0, 0))
+                n[axis] = sg
+                o = c.copy()
+                o[axis] += sg * h[axis]
+                o[a] -= inn[a]
+                o[b_ax] -= inn[b_ax]
+                u, v = Vector((0, 0, 0)), Vector((0, 0, 0))
+                u[a], v[b_ax] = 2 * inn[a], 2 * inn[b_ax]
+                self.plane(o, u, v, mat, tint, NEAR, step, n, (off[0] + b * UV, off[1] + b * UV))
+        bw = b * math.sqrt(2.0) * UV
+        for e1, e2 in ((0, 1), (0, 2), (1, 2)):
+            e3 = 3 - e1 - e2
+            n3 = max(1, math.ceil((2 * inn[e3]) / step))
+            for s1 in (-1, 1):
+                k1 = "-+"[s1 > 0] + "xyz"[e1]
+                for s2 in (-1, 1):
+                    k2 = "-+"[s2 > 0] + "xyz"[e2]
+                    if k1 in skip and k2 in skip:
+                        continue
+                    n1 = Vector((0, 0, 0))
+                    n1[e1] = s1
+                    n2 = Vector((0, 0, 0))
+                    n2[e2] = s2
+                    nf = (n1 + n2).normalized()
+                    for k in range(n3):
+                        t0 = lerp(-inn[e3], inn[e3], k / n3)
+                        t1 = lerp(-inn[e3], inn[e3], (k + 1) / n3)
+                        p0, p1, p2, p3 = c.copy(), c.copy(), c.copy(), c.copy()
+                        p0[e1], p0[e2], p0[e3] = c[e1] + s1 * h[e1], c[e2] + s2 * inn[e2], c[e3] + t0
+                        p1[e1], p1[e2], p1[e3] = c[e1] + s1 * inn[e1], c[e2] + s2 * h[e2], c[e3] + t0
+                        p2[e1], p2[e2], p2[e3] = c[e1] + s1 * inn[e1], c[e2] + s2 * h[e2], c[e3] + t1
+                        p3[e1], p3[e2], p3[e3] = c[e1] + s1 * h[e1], c[e2] + s2 * inn[e2], c[e3] + t1
+                        v0 = off[1] + (t0 + h[e3]) * UV
+                        v1 = off[1] + (t1 + h[e3]) * UV
+                        u0, u1 = off[0], off[0] + bw
+                        uvs = [(u0, v0), (u1, v0), (u1, v1), (u0, v1)]
+                        if e3 != longest:
+                            uvs = [(v, u) for u, v in uvs]
+                        self.poly([p0, p1, p2, p3], nf, uvs, mat, tint, NEAR, [n1, n2, n2, n1])
+        for sx in (-1, 1):
+            kx = "-+"[sx > 0] + "x"
+            for sy in (-1, 1):
+                ky = "-+"[sy > 0] + "y"
+                for sz in (-1, 1):
+                    kz = "-+"[sz > 0] + "z"
+                    if kx in skip and ky in skip and kz in skip:
+                        continue
+                    px = Vector((c.x + sx * h.x, c.y + sy * inn.y, c.z + sz * inn.z))
+                    py = Vector((c.x + sx * inn.x, c.y + sy * h.y, c.z + sz * inn.z))
+                    pz = Vector((c.x + sx * inn.x, c.y + sy * inn.y, c.z + sz * h.z))
+                    nx, ny, nz = Vector((sx, 0, 0)), Vector((0, sy, 0)), Vector((0, 0, sz))
+                    nf = (nx + ny + nz).normalized()
+                    uvs = [(off[0], off[1]), (off[0] + bw, off[1]), (off[0] + bw * 0.5, off[1] + bw)]
+                    self.poly([px, py, pz], nf, uvs, mat, tint, NEAR, [nx, ny, nz])
+
+    def box(self, center, size, mat, tint=None, lods=None, solid=False, step=1.0, skip=(), bevel=None):
+        """Caja en el marco local; la veta corre por el lado mas largo. `skip`: caras que nadie ve ('-y', '+x')."""
+        c, sz = Vector(center), Vector(size)
+        tint = tint or self.tint(0.08)
+        if lods is None:
+            lods = BOTH if max(size) > 0.7 else NEAR
+        longest = max(range(3), key=lambda i: size[i])
+        off = (self.rng.random(), self.rng.random())
+        bev = self.bevel if bevel is None else bevel
+        if bev > 0.0 and 0 in lods:
+            self._bevel_box_near(c, sz, mat, tint, step, skip, longest, off, bev)
+            if 1 in lods:
+                self._flat_box(c, sz, mat, tint, FAR, step, skip, longest, off)
+        else:
+            self._flat_box(c, sz, mat, tint, lods, step, skip, longest, off)
         if solid:
             self.solid(center, size)
 
-    def beam(self, a, b, wide, high, mat, tint=None, lods=None):
+    def beam(self, a, b, wide, high, mat, tint=None, lods=None, bevel=None):
         """Viga entre dos puntos; `high` queda hacia arriba."""
         a, b = Vector(a), Vector(b)
         d = b - a
@@ -200,7 +289,7 @@ class Site:
         y = z.cross(x)
         self.stack.append(self.M.copy())
         self.M = self.M @ (Matrix.Translation((a + b) / 2) @ Matrix((x, y, z)).transposed().to_4x4())
-        self.box((0, 0, 0), (wide, high, d.length), mat, tint, lods)
+        self.box((0, 0, 0), (wide, high, d.length), mat, tint, lods, bevel=bevel)
         self.pop()
 
     def tube(self, a, b, r0, r1=None, sides=16, mat="metal_rust", tint=None, caps=True, lods=BOTH, rows=1):

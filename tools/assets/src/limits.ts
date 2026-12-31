@@ -9,8 +9,8 @@ import { WILD } from './wild.ts'
 import { WORLD_ARMS, WORLD_DIR, WORLD_LIMITS, WORLD_PARTS_LIMIT } from './worldarms-list.ts'
 
 export const MAX_FILE_BYTES = 9 * 1024 * 1024
-/** Con el mundo 3 (nueve parajes, seis monumentos ampliados y nueve objetos sueltos), los eventos y el puesto son unos 236 MB, y la primera persona animada suma 10 hasta que se borren las manos y armas viejas. */
-export const MAX_TOTAL_BYTES = 260 * 1024 * 1024
+/** Con el mundo 3 (nueve parajes, seis monumentos ampliados y nueve objetos sueltos), los eventos, el puesto y la primera persona animada son ~258 MB; el material `fabric_pack` y la malla detallada de `watchtower` suman ~4 MB. */
+export const MAX_TOTAL_BYTES = 266 * 1024 * 1024
 
 export interface ModelSpec {
   /** Tope de triángulos por malla: LOD0, LOD1, LOD2. Con tapa, por nivel: cajón y tapa juntos. */

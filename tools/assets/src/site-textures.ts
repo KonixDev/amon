@@ -40,6 +40,7 @@ export const SITE_TEXTURES: Readonly<Record<string, SiteMaterial>> = {
   whitewash: { source: 'whitewashed_brick', brightness: 0.92, saturation: 0.6, tint: [0.99, 1, 0.99], rough: [0.95, 0.06] },
   rock_quarry: { source: 'rock_face_03', brightness: 0.95, saturation: 0.55, tint: [0.98, 1, 1.01], rough: [0.95, 0.05] },
   canvas_worn: { source: 'hessian_230', brightness: 0.95, saturation: 0.45, tint: [0.98, 1, 0.96], rough: [0.95, 0.06] },
+  fabric_pack: { source: 'fabric_leather_02', brightness: 1.25, saturation: 0.45, tint: [1.0, 0.98, 0.94], rough: [0.85, 0.08] },
   stone_rubble: { source: 'stacked_stone_wall', brightness: 0.9, saturation: 0.6, tint: [0.99, 1, 1], rough: [0.95, 0.06] },
   bark_log: { source: 'bark_brown_02', brightness: 0.95, saturation: 0.7, tint: [1, 0.99, 0.96], rough: [0.95, 0.06] },
   asphalt_cracked: { source: 'asphalt_02', brightness: 0.85, saturation: 0.6, tint: [0.98, 1, 1.02], rough: [0.9, 0.1] },
