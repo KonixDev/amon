@@ -15,6 +15,7 @@ from mathutils import Vector, noise
 from mathutils.bvhtree import BVHTree
 from common_site import BOTH, FAR, NEAR, UV, Site
 import parts_meat_plant as more
+from parts_road import letters
 from parts_secure import BLUE, FUSE_BOX, FUSE_SEC, MILITARY, PICKUP, RED, SWITCH, conduit, doorway, plate, table
 
 OUT, DATA = sys.argv[sys.argv.index("--") + 1:][:2]
@@ -843,15 +844,26 @@ pipe([(CYX, CB + 1.0, CYZ), (CYX, CB + 0.55, CYZ), (CYX + 2.5, CB + 0.55, CYZ)],
 # Chimenea de chapa con zunchos y chimenea de ladrillo.
 CH = Vector((11.9, 0, -16.2))
 block((CH.x, 1.6, CH.z), (2.3, 3.3, 2.3), solid=True)
-s.tube(CH + UP * 3.2, CH + UP * 17.5, 0.78, 0.66, sides=28, mat=IRON, tint=(0.9, 0.72, 0.64), caps=False, rows=12)
-s.tube(CH + UP * 17.4, CH + UP * 3.2, 0.6, 0.6, sides=16, mat="timber_dark", tint=(0.1, 0.1, 0.1), caps=False, lods=NEAR)
-for a, b, r in ((3.2, 10.35, 0.75), (10.35, 17.5, 0.69)):
+s.tube(CH + UP * 3.2, CH + UP * 27.5, 0.82, 0.62, sides=28, mat=IRON, tint=(0.9, 0.72, 0.64), caps=False, rows=14)
+s.tube(CH + UP * 24.0, CH + UP * 25.3, 0.74, 0.71, sides=28, mat="metal_painted", tint=(0.78, 0.24, 0.17), caps=False, rows=1)
+s.tube(CH + UP * 27.4, CH + UP * 3.2, 0.6, 0.6, sides=16, mat="timber_dark", tint=(0.1, 0.1, 0.1), caps=False, lods=NEAR)
+s.tube(CH + UP * 27.4, CH + UP * 28.1, 0.62, 1.02, sides=28, mat=IRON, tint=(0.82, 0.66, 0.58), rows=1)
+s.tube(CH + UP * 28.1, CH + UP * 28.4, 1.02, 0.78, sides=28, mat="metal_painted", tint=(0.76, 0.23, 0.16), caps=True, rows=1)
+s.tube(CH + UP * 28.3, CH + UP * 30.2, 0.04, 0.025, sides=6, mat=IRON, tint=(0.7, 0.6, 0.55), caps=False)
+s.tube(CH + UP * 30.0, CH + UP * 30.25, 0.14, 0.06, sides=8, mat="lamp_glow", tint=(1, 0.32, 0.2))
+for a, b, r in ((3.3, 11.8, 0.78), (11.8, 20.2, 0.72), (20.2, 28.0, 0.64)):
     for t in (0.0, math.pi / 4):
         s.solid((CH.x, (a + b) / 2, CH.z), (r * 1.5, b - a, r * 1.5), t)
-for i in range(9):
+s.solid((CH.x, 28.55, CH.z), (1.8, 0.9, 1.8))
+for i in range(15):
     y = 3.5 + i * 1.72
     s.tube(CH + UP * (y - 0.06), CH + UP * (y + 0.06), 0.84 - i * 0.012, sides=28, mat=IRON, tint=(0.7, 0.55, 0.5), caps=False, lods=NEAR)
 ladder(CH.x, CH.z + 0.95, 3.2, 16.4, (0, 1))
+for sx in (-0.22, 0.22):
+    s.tube((CH.x + sx, 16.4, CH.z + 0.95), (CH.x + sx, 26.2, CH.z + 0.95), 0.024, sides=6, mat=IRON, tint=(0.7, 0.6, 0.55), caps=False)
+for i in range(int((26.2 - 16.4) / 0.3)):
+    y = 16.6 + i * 0.3
+    s.tube((CH.x - 0.22, y, CH.z + 0.95), (CH.x + 0.22, y, CH.z + 0.95), 0.013, sides=5, mat=IRON, tint=(0.7, 0.6, 0.55), caps=False, lods=NEAR)
 KX, KZ = 5.2, -22.2
 for i in range(7):
     w = 1.9 - i * 0.12
@@ -1087,6 +1099,91 @@ def weather(rays=12, far=7.0, dark=0.36):
                 elif name.startswith("concrete"):
                     k *= 1 - 0.35 * max(0.0, run + 0.1)
                 b.c[i] = (max(0.0, r * k * (1 - 0.3 * low)), max(0.0, g * k * (1 - 0.25 * low)), max(0.0, c * k * (1 - 0.38 * low)))
+
+
+# --- Hitos de silueta: silos altos, tanque elevado y cartel en la nave (pasada 2B) -----------------------------------------------
+def storage_silo(cx, cz, r, high, seed, name):
+    """Silo de chapa con anillos, banda pintada, cono, balcón, escalera y baliza."""
+    s.chunk(name)
+    s.push(cx, 0, cz)
+    with s.aside(seed):
+        s.tube((0, -0.6, 0), (0, 1.0, 0), r + 0.32, r + 0.28, sides=28, mat="concrete_worn", tint=(0.78, 0.77, 0.73), rows=1)
+        s.tube((0, 0.95, 0), (0, 1.25, 0), r + 0.34, r + 0.22, sides=28, mat="concrete_mossy", tint=(0.82, 0.82, 0.78), rows=1)
+        band0 = high - 3.3
+        s.tube((0, 1.2, 0), (0, band0, 0), r, r, sides=32, mat="corrugated_grey", tint=(0.86, 0.85, 0.82), caps=False, rows=8)
+        s.tube((0, band0, 0), (0, high - 0.12, 0), r + 0.02, r + 0.02, sides=32, mat="metal_painted", tint=(0.74, 0.22, 0.15), caps=False, rows=2)
+        for k, y in enumerate((2.3, band0 * 0.5, band0, high - 1.7, high - 0.2)):
+            s.tube((0, y - 0.075, 0), (0, y + 0.075, 0), r + 0.06, sides=32, mat="metal_rust", tint=(0.72, 0.61, 0.54), caps=False, lods=BOTH if k in (0, 3, 4) else NEAR)
+        for i in range(16):
+            a = 2 * math.pi * i / 16
+            s.tube((math.cos(a) * (r + 0.03), 1.35, math.sin(a) * (r + 0.03)), (math.cos(a) * (r + 0.03), high - 0.25, math.sin(a) * (r + 0.03)), 0.045, sides=5, mat="metal_rust", tint=(0.68, 0.58, 0.51), caps=False, lods=NEAR)
+        s.tube((0, high - 0.14, 0), (0, high + r * 0.48, 0), r + 0.14, 0.42, sides=32, mat="metal_painted", tint=(0.6, 0.56, 0.52), caps=True, rows=2)
+        top = high + r * 0.48
+        s.tube((0, top - 0.1, 0), (0, top + 0.95, 0), 0.3, 0.16, sides=12, mat="metal_rust", tint=(0.72, 0.6, 0.52))
+        s.tube((0, top + 0.92, 0), (0, top + 1.12, 0), 0.15, 0.09, sides=10, mat="lamp_glow", tint=(1, 0.34, 0.2))
+        s.tube((0, high - 0.34, 0), (0, high - 0.22, 0), r + 0.38, sides=32, mat="metal_rust", tint=(0.68, 0.57, 0.5), rows=1)
+        ring = [Vector((math.cos(2 * math.pi * i / 10) * (r + 0.31), high - 0.22, math.sin(2 * math.pi * i / 10) * (r + 0.31))) for i in range(11)]
+        rail(ring, 1.05, solid=False)
+        ladder(r + 0.26, 0.0, 1.3, high - 0.25, (1, 0), cage=False)
+        s.solid((0, high / 2, 0), ((r + 0.3) * 1.84, high, (r + 0.3) * 1.84))
+    s.pop()
+
+
+with s.aside(131):
+    storage_silo(26.2, 8.8, 2.4, 24.0, 132, "c30")
+    storage_silo(29.8, 14.2, 2.7, 29.0, 133, "c31")
+    storage_silo(27.2, 21.2, 2.4, 25.5, 134, "c32")
+
+
+# Tanque de agua elevado sobre cuatro patas retejidas, con cañería, pasarela y baliza.
+s.chunk("c33")
+s.push(-22.8, 0, 9.2)
+with s.aside(141):
+    HIGH, RT = 19.0, 3.6
+    corners = [(-2.85, -2.85), (2.85, -2.85), (2.85, 2.85), (-2.85, 2.85)]
+    for k, (lx, lz) in enumerate(corners):
+        s.beam((lx * 1.12, 0.2, lz * 1.12), (lx * 0.78, HIGH, lz * 0.78), 0.34, 0.34, IRON, s.tint(0.08, 0.94))
+        s.box((lx * 1.12, 0.25, lz * 1.12), (0.9, 0.7, 0.9), "concrete_worn", (0.8, 0.79, 0.75), BOTH, step=1.2)
+        s.solid((lx * 1.05, HIGH / 2, lz * 1.05), (0.56, HIGH, 0.56))
+    for y in (3.8, 8.2, 12.6, 17.0):
+        t = y / HIGH
+        r = 3.2 * (1 - t) + 2.3 * t
+        pts = [Vector((math.cos(math.pi / 4 + i * math.pi / 2) * r * math.sqrt(2), y, math.sin(math.pi / 4 + i * math.pi / 2) * r * math.sqrt(2))) for i in range(4)]
+        for a, b in zip(pts, pts[1:4]):
+            s.beam(a, b, 0.16, 0.2, IRON, s.tint(0.08, 0.9))
+        for i, (a, b) in enumerate(zip(pts, pts[1:4])):
+            nxt = pts[(i + 1) % 4]
+            s.beam(Vector((a.x, y - 1.8 if y > 4 else 0.3, a.z)), Vector((nxt.x, y, nxt.z)), 0.09, 0.09, IRON, s.tint(0.08, 0.86), lods=NEAR)
+    s.tube((0, 0.2, 0), (0, HIGH + 0.85, 0), 0.36, 0.3, sides=12, mat="metal_rust", tint=(0.74, 0.62, 0.54), caps=False, rows=8)
+    s.solid((0, HIGH / 2, 0), (0.62, HIGH, 0.62))
+    s.tube((0, HIGH, 0), (0, HIGH + 0.95, 0), 1.2, RT, sides=28, mat="metal_rust", tint=(0.72, 0.6, 0.52), rows=2)
+    s.tube((0, HIGH + 0.85, 0), (0, HIGH + 4.85, 0), RT, RT, sides=32, mat="metal_painted", tint=(0.82, 0.8, 0.72), caps=False, rows=6)
+    s.tube((0, HIGH + 3.55, 0), (0, HIGH + 4.9, 0), RT + 0.02, RT + 0.02, sides=32, mat="metal_painted", tint=(0.74, 0.22, 0.15), caps=False, rows=2)
+    for y in (HIGH + 1.0, HIGH + 2.4, HIGH + 3.55, HIGH + 4.85):
+        s.tube((0, y - 0.07, 0), (0, y + 0.07, 0), RT + 0.06, sides=32, mat="metal_rust", tint=(0.72, 0.6, 0.53), caps=False, lods=NEAR)
+    for i in range(12):
+        a = 2 * math.pi * i / 12
+        s.tube((math.cos(a) * (RT + 0.03), HIGH + 1.0, math.sin(a) * (RT + 0.03)), (math.cos(a) * (RT + 0.03), HIGH + 4.8, math.sin(a) * (RT + 0.03)), 0.05, sides=5, mat="metal_rust", tint=(0.68, 0.57, 0.5), caps=False, lods=NEAR)
+    s.tube((0, HIGH + 4.8, 0), (0, HIGH + 6.3, 0), RT + 0.12, 0.28, sides=32, mat="corrugated_rust", tint=(0.8, 0.66, 0.58), caps=True, rows=2)
+    s.tube((0, HIGH + 6.2, 0), (0, HIGH + 7.6, 0), 0.06, 0.03, sides=6, mat=IRON, caps=False)
+    s.tube((0, HIGH + 7.4, 0), (0, HIGH + 7.7, 0), 0.16, 0.08, sides=8, mat="lamp_glow", tint=(1, 0.34, 0.2))
+    s.tube((0, HIGH + 4.80, 0), (0, HIGH + 4.94, 0), RT + 0.34, sides=32, mat="metal_rust", tint=(0.68, 0.58, 0.5), rows=1)
+    ring = [Vector((math.cos(2 * math.pi * i / 12) * (RT + 0.30), HIGH + 4.88, math.sin(2 * math.pi * i / 12) * (RT + 0.30))) for i in range(13)]
+    rail(ring, 1.1, solid=False)
+    ladder(RT + 0.36, 0.0, 0.35, HIGH + 4.8, (1, 0), cage=False)
+    s.solid((0, HIGH + 2.95, 0), (RT * 1.84, 4.1, RT * 1.84))
+s.pop()
+
+
+# Cartel grande FRIO sobre el frente de la nave.
+with s.aside(151):
+    s.chunk("c34")
+    for y in (10.35, 11.35, 12.35):
+        s.beam((0.25, y, 6.44), (5.75, y, 6.44), 0.08, 0.14, IRON, s.tint(0.08, 0.88))
+    for x in (0.3, 1.65, 3.0, 4.35, 5.7):
+        s.beam((x, 9.55, 6.36), (x, 12.45, 6.42), 0.09, 0.12, IRON, s.tint(0.08, 0.84))
+        s.beam((x, 9.45, 6.1), (x, 10.4, 6.44), 0.07, 0.08, IRON, s.tint(0.08, 0.8), lods=NEAR)
+    letters(s, "FRIO", (3.0, 11.35, 6.52), 2.0, wide=0.95, thick=0.22, mat="whitewash", tint=(0.94, 0.9, 0.78), deep=0.05, lods=BOTH, facing=1)
 
 
 # --- Botin y recorrido ----------------------------------------------------------------------------------------------------------

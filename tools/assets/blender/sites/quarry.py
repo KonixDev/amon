@@ -968,6 +968,111 @@ with s.aside(90):
         c = dir_of(g) * r
         stone(s, (c.x, y + big * 0.2, c.z), (big * 1.2, big * 0.8, big), cuts=0, yaw=R.uniform(0, 3))
 
+    # --- Hitos 2B: torre de trituración con tolva gigante y castillete, y acopios jerárquicos -----------------------------------------------
+    s.chunk("c30")
+    TRX, TRZ = 3.0, 28.0
+    with s.aside(96):
+        s.push(TRX, 0, TRZ)
+        UP = Vector((0, 1, 0))
+        ROOF, TOP = 11.92, 26.0
+        # Cuatro columnas nuevas sobre las de la trituradora, de 12,15 a 26 m (choque nuevo sin tocar lo de abajo).
+        for x in (-3.55, 3.55):
+            for z in (-3.5, 3.5):
+                bar(s, (x, 11.95, z), (x, TOP, z), 0.5, 0.55, "metal_rust", s.tint(0.08, 0.9))
+                s.solid((x, (12.15 + TOP) / 2, z), (0.52, TOP - 12.15, 0.52))
+        for y0, y1 in ((12.6, 17.4), (17.4, 22.2), (22.2, 25.4)):
+            for sx in (-3.55, 3.55):
+                bar(s, (sx, y0, -3.5), (sx, y1, 3.5), 0.13, 0.16, "metal_rust", s.tint(0.08, 0.86))
+                bar(s, (sx, y1, -3.5), (sx, y0, 3.5), 0.11, 0.13, "metal_rust", s.tint(0.08, 0.82), lods=NEAR)
+            for sz in (-3.5, 3.5):
+                bar(s, (-3.55, y0, sz), (3.55, y1, sz), 0.13, 0.16, "metal_rust", s.tint(0.08, 0.86))
+                bar(s, (3.55, y0, sz), (-3.55, y1, sz), 0.11, 0.13, "metal_rust", s.tint(0.08, 0.82), lods=NEAR)
+        # Tolva enorme: tronco de pirámide invertido, de 1,7 m de medio lado abajo a 5,05 arriba.
+        YB, YT, WB, WT = 15.8, 25.4, 1.7, 5.05
+        dy = YT - YB
+
+        def hopper_side(axis, sign):
+            def at(u, v):
+                half = WB + (WT - WB) * v
+                y = YB + dy * v
+                if axis == 0:
+                    return Vector((sign * half, y, u * half))
+                return Vector((u * half, y, sign * half))
+            nrm = Vector((0, 1, 0))
+            if axis == 0:
+                nrm = Vector((sign * dy, -(WT - WB), 0)).normalized()
+            else:
+                nrm = Vector((0, -(WT - WB), sign * dy)).normalized()
+            us_, vs_ = [-1, 0, 1], [0, 1 / 3, 2 / 3, 1]
+            for i in range(len(us_) - 1):
+                for k in range(len(vs_) - 1):
+                    a, b = us_[i], us_[i + 1]
+                    c, d = vs_[k], vs_[k + 1]
+                    pts = [at(a, c), at(b, c), at(b, d), at(a, d)]
+                    tone = (0.84 * R.uniform(0.9, 1.06), 0.63 * R.uniform(0.9, 1.06), 0.2 * R.uniform(0.9, 1.06))
+                    uvs = [(a * 2.5, c * 5.0), (b * 2.5, c * 5.0), (b * 2.5, d * 5.0), (a * 2.5, d * 5.0)]
+                    s.poly(pts, nrm, uvs, "metal_painted", tone, BOTH)
+                    s.poly([p - nrm * 0.08 for p in pts], -nrm, uvs, "metal_painted", [c * 0.72 for c in tone], BOTH)
+            # Refuerzos horizontales y verticales sobre la cara.
+            for v in (0.0, 1 / 3, 2 / 3, 1.0):
+                half = WB + (WT - WB) * v
+                y = YB + dy * v
+                p0, p1 = (at(-1, v), at(1, v))
+                bar(s, p0 + nrm * 0.08, p1 + nrm * 0.08, 0.16, 0.2, "metal_rust", (0.72, 0.58, 0.5))
+            for u in (-1, -0.5, 0.0, 0.5, 1):
+                bar(s, at(u, 0.0) + nrm * 0.06, at(u, 1.0) + nrm * 0.06, 0.12, 0.14, "metal_rust", (0.68, 0.55, 0.47), lods=NEAR)
+
+        for axis in (0, 1):
+            for sign in (-1, 1):
+                hopper_side(axis, sign)
+        # Boca de descarga hacia el techo de la trituradora.
+        s.box((0, 13.7, 0), (2.7, 4.3, 2.7), "metal_painted", (0.62, 0.58, 0.52), BOTH, step=1.4)
+        for y in (12.4, 14.1, 15.4):
+            s.box((0, y, 0), (2.9, 0.16, 2.9), "metal_rust", (0.7, 0.58, 0.5), BOTH, step=3)
+        # Collarín y marco superior de la tolva, con parrilla de vigas.
+        for axis in (0, 1):
+            for sign in (-1, 1):
+                side = Vector((sign * (WT + 0.16), 0, 0)) if axis == 0 else Vector((0, 0, sign * (WT + 0.16)))
+                other = Vector((0, 0, 1)) if axis == 0 else Vector((1, 0, 0))
+                nrm = Vector((sign * 1.0, 0, 0)) if axis == 0 else Vector((0, 0, sign * 1.0))
+                a, b = side - other * (WT + 0.16) + UP * YT, side + other * (WT + 0.16) + UP * YT
+                c, d = side + other * (WT + 0.16) + UP * (TOP + 0.15), side - other * (WT + 0.16) + UP * (TOP + 0.15)
+                s.poly([a, b, c, d], nrm, [(0, 0), (1, 0), (1, 0.6), (0, 0.6)], "metal_rust", (0.72, 0.58, 0.5), BOTH)
+                s.poly([p - nrm * 0.16 for p in (a, b, c, d)], -nrm, [(0, 0), (1, 0), (1, 0.6), (0, 0.6)], "metal_rust", (0.55, 0.45, 0.4), BOTH)
+        for i in (-1, 0, 1):
+            bar(s, (-WT, TOP + 0.2, i * 2.4), (WT, TOP + 0.2, i * 2.4), 0.22, 0.26, "metal_rust", (0.66, 0.54, 0.47))
+            bar(s, (i * 2.4, TOP + 0.2, -WT), (i * 2.4, TOP + 0.2, WT), 0.18, 0.22, "metal_rust", (0.66, 0.54, 0.47), lods=NEAR)
+        s.solid((0, (YB + TOP) / 2, 0), (6.0, TOP - YB, 6.0))
+        # Castillete: dos arcos en A sobre el collarín, con polea, cable y baliza.
+        for z in (-1.9, 1.9):
+            for sx in (-1, 1):
+                bar(s, (sx * 4.1, TOP + 0.25, z), (sx * 0.55, 32.0, z * 0.45), 0.26, 0.3, "metal_rust", s.tint(0.08, 0.88))
+        for y in (28.4, 30.4):
+            t = (y - (TOP + 0.25)) / (32.0 - TOP - 0.25)
+            x = 4.1 + (0.55 - 4.1) * t
+            z = 1.9 + (0.855 - 1.9) * t
+            bar(s, (-x, y, z), (x, y, z), 0.16, 0.18, "metal_rust", (0.68, 0.56, 0.48))
+            bar(s, (-x, y, -z), (x, y, -z), 0.16, 0.18, "metal_rust", (0.68, 0.56, 0.48), lods=NEAR)
+            bar(s, (-x, y, -z), (-x, y, z), 0.12, 0.14, "metal_rust", (0.64, 0.54, 0.46), lods=NEAR)
+            bar(s, (x, y, -z), (x, y, z), 0.12, 0.14, "metal_rust", (0.64, 0.54, 0.46), lods=NEAR)
+        bar(s, (0, 32.0, -1.9), (0, 32.0, 1.9), 0.3, 0.34, "metal_rust", (0.7, 0.58, 0.5))
+        s.tube((-0.55, 32.35, 0), (0.55, 32.35, 0), 1.35, sides=22, mat="metal_painted", tint=(0.66, 0.58, 0.52), rows=2)
+        for q in range(6):
+            a = 2 * math.pi * q / 6
+            s.tube((-0.55, 32.35 + math.sin(a) * 1.2, math.cos(a) * 1.2), (0.55, 32.35 + math.sin(a) * 1.2, math.cos(a) * 1.2), 0.045, sides=5, mat="metal_rust", tint=(0.65, 0.54, 0.47), caps=False, lods=NEAR)
+        s.tube((0, 32.35, 0), (0, 30.8, 0), 0.06, sides=6, mat="timber_dark", tint=(0.18, 0.16, 0.15), caps=False, lods=NEAR)
+        s.tube((0, 32.35, 0), (0, 33.9, 0), 0.04, 0.03, sides=6, mat="metal_rust", caps=False)
+        s.tube((0, 33.75, 0), (0, 34.0, 0), 0.15, 0.07, sides=8, mat="lamp_glow", tint=(1, 0.34, 0.2))
+        s.solid((0, 29.5, 0), (4.4, 4.6, 3.4))
+        s.pop()
+
+    # Acopios jerárquicos en el patio oeste, del grande al chico.
+    s.chunk("c32")
+    with s.aside(97):
+        heap(-18.0, -6.0, 4.4, 7.5, 11.3, (0.93, 0.90, 0.83))
+        heap(-7.0, -8.0, 2.6, 3.6, 12.7, (0.86, 0.82, 0.75))
+        heap(-9.0, -3.0, 1.6, 2.2, 13.9, (0.90, 0.86, 0.78))
+
 s.spot((-17.53, OF, -13.82), -0.32)
 s.spot((8.4, 0.0, 18.6), 0.2)
 s.save(OUT, DATA, "cantera")
