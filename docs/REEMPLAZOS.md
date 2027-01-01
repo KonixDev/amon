@@ -15,9 +15,25 @@ generado, los `PropKind` y el protocolo no cambian.
 | Camioneta | `van_1` Żuk · `van_2` Rusty Truck · `van_3` Step Van | 4,35 · 4,5 · 5 m | propio |
 | Bote | `boat_1` Old Rowboat, sin remos · `boat_2` «Venus» | 3,9 · 5,4 m | propio |
 | Barril | `barrel_1` Oil barrel · `barrel_2` Old rusted Metal Barrel · `barrel_3` Barrel_01 · `barrel_4` Barrel_02 | 0,87 a 0,89 m | el del barril |
-| Piedra chica | `rock_small_2` Rock 17 | 1 m | el de la piedra |
+| Peñasco | `boulder_1` Cloughmore Stone · `boulder_2` Rock (Siesta) | 5,1 · 5,4 m | propio |
+| Aguja | `crag_1` Namaqualand Boulder 06 · `crag_2` Rock Stone 11, parados | 7,7 · 6,9 m de alto | propio |
+| Laja | `slab_1` Rock_Salines_2, sin la punta ni la arena | 6,2 m, en parte enterrada | propio |
+| Piedra grande | `rock_large_1` Gray Big Rock · `rock_large_2` Namaqualand Boulder 02 · `rock_large_3` Boulder 01 | 3,3 a 3,5 m | propio |
+| Piedra mediana | `rock_medium_1` Rock Stone 11 · `_2` Namaqualand Boulder 05 · `_3` Namaqualand Boulder 06 · `_4` Rock Moss Set 02 (la pieza que no usaba otra piedra) · `_5` y `_6` Rocks Set Stone Collection, dos de sus cinco | 1,7 a 2 m | propio |
+| Piedra chica | `rock_small_1` Rock 07 · `_2` Rock 17 · `_3` Rock 09 · `_4` Stone 01 | 1 m | el de la piedra |
+
+Las piedras van a una sola escala, pero no siempre a la del original: Rock 07, Rock 09 y Stone 01 son cascotes de 15 a 32 cm y el mundo no
+tiene un objeto tan chico; las agujas son peñascos de 1,2 y 1,5 m. El grano fino lo repone la veta del terreno (`StoneLook`).
 
 Y las cuatro armas de fuego nuevas (abajo).
+
+### Peñascos y piedras que no entraron
+
+| Original | Por qué |
+| --- | --- |
+| Cliff Rock Boulder Field | Un anfiteatro entero con una sola lámina de 1024: a cada bloque le tocan unos pocos píxeles |
+| Rock Pile Scan Dry 1 | Montones de 30 cm de alto: en una ladera quedan enterrados, y levantados se les ve el corte. Horneado iba bien de color |
+| Free_cliff_rock, Mossy Beach Boulder, Rock (17) de mohamedhussien | No se pueden bajar (abajo) |
 
 ### Elegidos de autos, camionetas, botes, barriles, postes y chatarra que no entraron
 
@@ -66,6 +82,9 @@ entonces tenía cinco problemas, que el de hoy no repite (`tools/assets/test/ext
    - `turn`: giros hasta dejar el frente hacia -Z. `pick`: nodos, materiales o piezas sueltas, para sacar uno de un conjunto.
      `trim`: recorta el piso de un escaneo. `sink`: cuánto se entierra.
    - `bake`: para un escaneo crudo o con varios materiales. Si hace falta y no está, el conversor falla y lo dice.
+   - Piedras: `bake: { stone: {} }` las lleva al gris, el liquen, la humedad y la veta de las del mundo. `skirt` les cierra el fondo; `open`,
+     el lado que al escaneo le falta; `even` las centra por lo que asoma. Su choque (cilindros), la bola donde se apoyan las marcas de golpe
+     y la zona del punto marcado se miden solos en la malla (`stones.ts` → `blood/sim/variant_rocks.blood` y `blood/nature/variant_balls.blood`).
    - `boxes`: su choque, si no entra en el de su base. Sale a `blood/sim/variant_boxes.blood`, y una prueba mide que las cajas sigan a la
      malla. Cambia el choque: cliente y servidor se actualizan juntos.
 2. `AMON_ASSETS_SOLO=<nombre> bun tools/assets/src/build.ts variantes` (con `AMON_ASSETS_ANOTAR=1` la primera vez),

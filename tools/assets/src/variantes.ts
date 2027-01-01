@@ -9,6 +9,7 @@ import { ELEGIDOS, OBJAVERSE_GLBS, type Elegido } from './elegidos.ts'
 import { type ExternalOptions, packExterno } from './externo.ts'
 import { ASSETS_DIR, CACHE_DIR, REPO_DIR } from './paths.ts'
 import { download, modelGltf } from './polyhaven.ts'
+import { type StoneFit, ballsSource, fitStone, nearMesh, stonesSource } from './stones.ts'
 
 /** x del centro, piso, z del centro, medio ancho, alto y medio largo, en metros y en los ejes del modelo. */
 export type VariantBox = readonly [x: number, floor: number, z: number, hx: number, height: number, hz: number]
@@ -21,18 +22,99 @@ export interface Variante {
   /** Archivo final dentro de `assets/`. */
   target: string
   make: ExternalOptions
-  /** Su choque, cuando no es el de la base. */
+  /** Su choque, cuando no es el de la base. Las piedras no lo escriben: se mide en la malla (`stones.ts`). */
   boxes?: readonly VariantBox[]
 }
 
 /** Topes de los vehículos: los del auto y la camioneta de siempre (`wild.ts`). */
 const VEHICLE = [9000, 2200, 450]
 
+/** Topes de las piedras: los del peñasco de siempre para las grandes, y menos para las que se repiten por cientos. */
+const HUGE = { limits: [5000, 1200, 250], textureSize: 1536, quality: 40, skirt: 0.6, bake: { reach: 0.08, stone: {} } } as const
+const STONE = { limits: [4000, 1000, 220], quality: 44, skirt: 0.4, bake: { reach: 0.035, stone: {} } } as const
+const PEBBLE = { limits: [2200, 600, 140], quality: 44, skirt: 0.15, bake: { reach: 0.02, stone: {} } } as const
+
 /** Las mismas que dibuja el juego, y en el mismo orden: una prueba compara las dos listas. */
 export const VARIANTES: readonly Variante[] = [
+  // Piedras: horneadas con el gris y la veta de la del mundo (`STONE`), a una sola escala y cerradas por abajo.
   {
     id: '112533f65f3d4848ae14d18ed59f0db2', base: 'rock_small', target: 'models/rocks/variants/rock_small_2.glb',
-    make: { size: { axis: 'x', meters: 1 }, sink: 0.12, limits: [16000, 3500, 700], quality: 74 },
+    make: { ...PEBBLE, size: { axis: 'x', meters: 1 }, sink: 0.12 },
+  },
+  {
+    id: 'rock_07', base: 'rock_small', target: 'models/rocks/variants/rock_small_1.glb',
+    make: { ...PEBBLE, size: { axis: 'z', meters: 1.05 }, sink: 0.06 },
+  },
+  // Finita: va inclinada, con una punta enterrada.
+  {
+    id: 'rock_09', base: 'rock_small', target: 'models/rocks/variants/rock_small_3.glb',
+    make: { ...PEBBLE, turn: [['x', 24]], size: { axis: 'z', meters: 1.02 }, sink: 0.18 },
+  },
+  {
+    id: 'stone_01', base: 'rock_small', target: 'models/rocks/variants/rock_small_4.glb',
+    make: { ...PEBBLE, size: { axis: 'x', meters: 1.05 }, sink: 0.1 },
+  },
+  {
+    id: '98cfb014188245a984d174c294a494b7', base: 'rock_medium', target: 'models/rocks/variants/rock_medium_1.glb',
+    make: { ...STONE, size: { axis: 'x', meters: 2 }, sink: 0.12 },
+  },
+  {
+    id: 'namaqualand_boulder_05', base: 'rock_medium', target: 'models/rocks/variants/rock_medium_2.glb',
+    make: { ...STONE, size: { axis: 'x', meters: 2.05 }, sink: 0.08 },
+  },
+  {
+    id: 'namaqualand_boulder_06', base: 'rock_medium', target: 'models/rocks/variants/rock_medium_3.glb',
+    make: { ...STONE, size: { axis: 'z', meters: 1.95 }, sink: 0.15 },
+  },
+  // La única del juego de ocho que no usaba ya otra piedra o un mineral.
+  {
+    id: 'rock_moss_set_02', base: 'rock_medium', target: 'models/rocks/variants/rock_medium_4.glb',
+    make: { ...STONE, pick: { nodes: ['rock_moss_set_02_rock09'] }, size: { axis: 'x', meters: 2 }, sink: 0.1 },
+  },
+  // Dos de las cinco del conjunto, sin el pasto que traen al pie.
+  {
+    id: 'b45a40fd145c4b9ba7bc5351d344db17', base: 'rock_medium', target: 'models/rocks/variants/rock_medium_5.glb',
+    make: { ...STONE, pick: { nodes: ['Object_6'] }, trim: { min: [-9, 0.06, -9], max: [9, 9, 9] }, size: { axis: 'z', meters: 1.85 }, sink: 0.25 },
+  },
+  {
+    id: 'b45a40fd145c4b9ba7bc5351d344db17', base: 'rock_medium', target: 'models/rocks/variants/rock_medium_6.glb',
+    make: { ...STONE, pick: { nodes: ['Object_10'] }, trim: { min: [-9, 0.06, -9], max: [9, 9, 9] }, size: { axis: 'z', meters: 1.7 }, sink: 0.2 },
+  },
+  // Sin el disco de pedregullo sobre el que se la fotografió.
+  {
+    id: '70b586d54a1e46ab9398f25369a39df3', base: 'rock_large', target: 'models/rocks/variants/rock_large_1.glb',
+    make: { ...STONE, trim: { min: [-9, -10.02, -9], max: [9, 9, 9] }, size: { axis: 'x', meters: 3.25 }, sink: 0.15 },
+  },
+  {
+    id: 'namaqualand_boulder_02', base: 'rock_large', target: 'models/rocks/variants/rock_large_2.glb',
+    make: { ...STONE, size: { axis: 'x', meters: 3.5 }, sink: 0.03 },
+  },
+  {
+    id: 'boulder_01', base: 'rock_large', target: 'models/rocks/variants/rock_large_3.glb',
+    make: { ...STONE, size: { axis: 'z', meters: 3.5 }, sink: 0.3 },
+  },
+  // La Cloughmore Stone: 4 a 5 m de granito que dejó un glaciar. Se la gira hasta dejar la loma a nivel y se corta justo encima.
+  {
+    id: '9a74494d93024599ae1655d908f34c03', base: 'boulder', target: 'models/wild/variants/boulder_1.glb',
+    make: { ...HUGE, turn: [['z', 12]], trim: { min: [-0.5, -6.45, -1.8], max: [4.6, 0, 2.6] }, size: { axis: 'x', meters: 5.1 }, sink: 0.45 },
+  },
+  {
+    id: 'b66d5b63deb447299ca3effa904bc789', base: 'boulder', target: 'models/wild/variants/boulder_2.glb',
+    make: { ...HUGE, size: { axis: 'x', meters: 5.4 }, sink: 0.45 },
+  },
+  // Agujas: dos peñascos largos, parados. Son los que el escaneo trae enteros, sin base abierta.
+  {
+    id: 'namaqualand_boulder_06', base: 'crag', target: 'models/wild/variants/crag_1.glb',
+    make: { ...HUGE, turn: [['x', 90]], size: { axis: 'y', meters: 8.8 }, sink: 1.1, bake: { reach: 0.08, stone: { keep: 0.16 } } },
+  },
+  {
+    id: '98cfb014188245a984d174c294a494b7', base: 'crag', target: 'models/wild/variants/crag_2.glb',
+    make: { ...HUGE, turn: [['z', 90]], size: { axis: 'y', meters: 8 }, sink: 1.1 },
+  },
+  // Afloramiento de costa, sin la punta angosta que se iba para un costado ni la arena del pie.
+  {
+    id: 'f9c05a8914a04b6aa3417d4a8db17c85', base: 'slab', target: 'models/wild/variants/slab_1.glb',
+    make: { ...HUGE, trim: { min: [-1.35, -9, -9], max: [9, 9, 2.35] }, even: true, size: { axis: 'x', meters: 6.2 }, sink: 0.85, skirt: 0.3, open: true },
   },
   // Un Mercedes «Ponton» escaneado entre la maleza: 4,46 m, y 4,7 con las ramas. El recorte le saca el piso.
   {
@@ -96,17 +178,31 @@ export function originalOf(variant: Variante): Elegido {
   return entry
 }
 
-async function sourceOf({ id, fuente }: Elegido): Promise<string> {
-  if (fuente.tipo === 'polyhaven') return modelGltf(fuente.id, '1k')
+async function sourceOf({ id, fuente }: Elegido, make: ExternalOptions): Promise<string> {
+  if (fuente.tipo === 'polyhaven') return modelGltf(fuente.id, make.bake ? '2k' : '1k')
   if (fuente.tipo === 'objaverse') return download(`${OBJAVERSE_GLBS}${fuente.ruta}`, join(CACHE_DIR, 'objaverse', `${fuente.uid}.glb`))
   throw new Error(`Bloqueado: ${id}`)
 }
 
 const BOXES_FILE = join(REPO_DIR, 'blood/sim/variant_boxes.blood')
+const STONES_FILE = join(REPO_DIR, 'blood/sim/variant_rocks.blood')
+const BALLS_FILE = join(REPO_DIR, 'blood/nature/variant_balls.blood')
+
+/** Las piedras con choque propio, y entre qué escalas las pone el mundo (`blood/worldgen/sector.blood`). Las chicas entran en el de la suya. */
+export const STONE_SCALES: Readonly<Record<string, readonly number[]>> = { boulder: [0.55, 1.25], crag: [0.55, 1.25], slab: [0.55, 1.25], rock_large: [0.7, 0.96], rock_medium: [0.96, 1.45] }
+const ownCollider = ({ base, boxes }: Variante): boolean => boxes !== undefined || base in STONE_SCALES
+
+/** Mide las piedras en las mallas de `assets/`; sin `zones`, no busca dónde entra el punto marcado. */
+export async function measureStones(zones = true): Promise<{ kind: string; look: number; place: number; target: string; fit: StoneFit }[]> {
+  return Promise.all(VARIANTES.filter(({ base }) => base in STONE_SCALES).map(async ({ base, target }) => ({
+    kind: base.toUpperCase(), look: VARIANTES.filter((one) => one.base === base).findIndex((one) => one.target === target) + 1, place: VARIANTES.findIndex((one) => one.target === target), target,
+    fit: fitStone(await nearMesh(join(ASSETS_DIR, target)), zones ? STONE_SCALES[base]! : []),
+  })))
+}
 
 /** El choque de las variantes, en Blood. Los números de dibujo son los de `variant_look`: 1 es la primera variante de su base. */
 export function variantBoxesSource(): string {
-  const own = [...new Set(VARIANTES.flatMap(({ base, boxes }) => (boxes ? [base] : [])))].map((base) => ({ base, all: VARIANTES.filter((one) => one.base === base) }))
+  const own = [...new Set(VARIANTES.filter(ownCollider).map(({ base }) => base))].map((base) => ({ base, all: VARIANTES.filter((one) => one.base === base) }))
   const rows = own.flatMap(({ base, all }) => all.flatMap(({ target, boxes }, i) => (boxes ? [{ base, look: i + 1, target, boxes }] : [])))
   const real = (v: number): string => v.toFixed(2)
   const kind = (base: string): string => `amon.worldgen.PropKind.${base.toUpperCase()}`
@@ -134,6 +230,9 @@ export async function buildVariantes(): Promise<void> {
   // De a una: un escaneo de dos millones de triángulos ocupa varios gigas.
   for (const variant of VARIANTES) {
     if (only && !only.some((name) => variant.target.endsWith(`/${name}.glb`))) continue
-    await packExterno(await sourceOf(originalOf(variant)), join(ASSETS_DIR, variant.target), variant.make)
+    await packExterno(await sourceOf(originalOf(variant), variant.make), join(ASSETS_DIR, variant.target), variant.make)
   }
+  const stones = await measureStones()
+  writeFileSync(STONES_FILE, stonesSource(stones))
+  writeFileSync(BALLS_FILE, ballsSource(stones))
 }

@@ -28,7 +28,7 @@ export async function readSite(path: string, level: 0 | 1): Promise<SiteMesh> {
   const part: number[] = []
   const parts: string[] = []
   for (const top of document.getRoot().listNodes()) {
-    if (!top.getName().endsWith(`_LOD${level}`)) continue
+    if (!new RegExp(`(^|_)LOD${level}$`).test(top.getName())) continue
     top.traverse((node) => {
       const m = node.getWorldMatrix()
       // Los niveles lejanos pueden venir con escala 0.
@@ -70,8 +70,8 @@ export interface Behind {
 /** Una chapa o una tela son dos caras a pocos centímetros: si detrás del revés hay algo dibujado a menos de estos metros, no se nota. */
 const THICK = 0.3
 
-/** Mira el sitio de lejos desde `turns` direcciones, `tilt` radianes por encima del suelo, y cuenta lo que se ve del revés. `pixel` en metros. */
-export function seenFromBehind(mesh: SiteMesh, tilt = 0, turns = 24, pixel = 0.2): Behind {
+/** Mira el sitio de lejos desde `turns` direcciones, `tilt` radianes por encima del suelo, y cuenta lo que se ve del revés. `pixel` en metros; `thick`, cuán atrás puede quedar lo que tapa al revés. */
+export function seenFromBehind(mesh: SiteMesh, tilt = 0, turns = 24, pixel = 0.2, thick = THICK): Behind {
   const { corners, double, part, parts } = mesh
   let reach = 0
   let high = 0
@@ -134,7 +134,7 @@ export function seenFromBehind(mesh: SiteMesh, tilt = 0, turns = 24, pixel = 0.2
       const at = part[seen[i]! - 1]!
       here++
       whole[at]! += pixel * pixel
-      if (drawn[i]! < depth[i]! - THICK) { back++; areas[at]! += pixel * pixel }
+      if (drawn[i]! < depth[i]! - thick) { back++; areas[at]! += pixel * pixel }
     }
     all += here
     wrong += back

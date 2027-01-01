@@ -284,6 +284,77 @@ test "laja, entera o gastada: el aro cae sobre la roca desde cualquier lado" {
         assert sum.count > 1000 && sum.out == 0
     }
 }
+/// Dónde toca la mira hacia `to` a los cilindros `solid`, lo primero que encuentra; `.None` si pasa de largo.
+priv fn mk_solids(eye: amon.gfx.Vec3, to: amon.gfx.Vec3, solid: [amon.sim.Collider]) -> Option<amon.gfx.Vec3> {
+    let w = to.sub(eye)
+    let first: f64 = 1e9
+    for c in solid {
+        let (x, z) = (eye.x - c.x, eye.z - c.z)
+        let a = w.x * w.x + w.z * w.z
+        let b = x * w.x + z * w.z
+        let gap = b * b - a * (x * x + z * z - c.radius * c.radius)
+        if gap <= 0.0 { continue }
+        let (enter, leave) = ((-b - gap.sqrt()) / a, (-b + gap.sqrt()) / a)
+        let top = if w.y < 0.0 && eye.y > c.y + c.height { (c.y + c.height - eye.y) / w.y } else { 0.0 }
+        let t = enter.max(top)
+        let y = eye.y + w.y * t
+        if t > 0.0 && t < leave && y <= c.y + c.height + 1e-9 && y >= c.y { first = first.min(t) }
+    }
+    if first < 1e8 { .Some(eye.lerp(to, first)) } else { .None }
+}
+
+/// Una piedra con choque propio, en cada tamaño y etapa, desde ocho lados y tres distancias: en la zona que usa el servidor, el aro
+/// entero cae sobre ella.
+priv fn mk_own(drawn: u8) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, amon.gfx.BadModel } {
+    let base = base_of(drawn)
+    // Un lugar del mundo donde sale esta.
+    let (x, z) = (0.0f64, 0.0f64)
+    let place: u64 = 0
+    for k in BASES..=drawn.to_u64() { if VARIANTS[k - BASES].base == base { place += 1 } }
+    while amon.sim.prop_look(base, x, z) != place { x += 1.25 }
+    let .Some(zone) = amon.sim.rock_zone(base, x, z) else { assert false; return }
+    let mesh = mk_mesh(drawn)?
+    let big = base == amon.worldgen.PropKind.BOULDER || base == amon.worldgen.PropKind.CRAG || base == amon.worldgen.PropKind.SLAB
+    let scales: [f64; 2] = if big { [0.55, 1.25] } else if base == amon.worldgen.PropKind.ROCK_LARGE { [0.70, 0.96] } else { [0.96, 1.45] }
+    let sum = MkSum {}
+    for scale in scales { for stage in 0u64..4 { for late in 0u64..2 { for gap in [0.4f64, 0.75, 1.2] { for turn in 0u64..8 {
+        if stage + late > 3 { continue }
+        let (next, worn) = (std.num.min(stage + 1, 3), stage + late)
+        let yaw = turn.to_f64() * std.f64.TAU / 8.0 + 0.1
+        let solid: Vec<amon.sim.Collider> = []
+        amon.sim.prop_colliders(base, scale, x, 0.0, z, yaw, 7, mut solid)
+        let far: f64 = 0.0
+        for i in 0..solid.len() {
+            solid[i].x -= x
+            solid[i].z -= z
+            far = far.max(solid[i].z + solid[i].radius)
+        }
+        let size = amon.gfx.vec3(scale * WORN[worn][0], scale * WORN[worn][1], scale * WORN[worn][0])
+        let m = amon.gfx.Mat4.compose(amon.gfx.vec3(0.0, -0.05 * scale, 0.0), amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 1.0, 0.0), yaw), size)
+        let eye = amon.gfx.vec3(0.0, MK_EYE, far + gap)
+        for corner in 0u64..5 {
+            let up = if corner == 4 { (zone[0] + zone[1]) / 2.0 } else if corner < 2 { zone[0] } else { zone[1] }
+            let side = if corner == 4 { 0.0 } else { zone[2] * WORN[next][0] * scale * (if corner % 2 == 0 { -1.0 } else { 1.0 }) }
+            // Donde la mira no toca el choque, el servidor prueba otro lugar.
+            let .Some(pos) = mk_solids(eye, amon.gfx.vec3(side, up * WORN[next][1] * scale, 0.0), solid) else { sum.missed += 1; continue }
+            let f = on_boulder(drawn_boulder(drawn), m, eye, pos, MK_RING)
+            sum.count += 1
+            if mk_inside(mesh, m, eye, f, -0.02) < 12 { sum.out += 1 }
+            sum.worst = sum.worst.max(f.at.distance(pos))
+        }
+    } } } } }
+    std.sys.Stdio.eprintln("${model_path(drawn.to_u64())}: ${sum.count} lugares, ${sum.out} afuera, ${sum.missed} sin tocar, hasta ${sum.worst} m entre el choque y la marca")
+    assert sum.count > 1000 && sum.out == 0 && sum.missed * 20 < sum.count
+}
+priv fn mk_own_all(base: u8) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, amon.gfx.BadModel } {
+    for k in 0..VARIANTS.len() { if VARIANTS[k].base == base { mk_own((BASES + k).to_u8())? } }
+}
+test "piedras medianas de afuera: el aro cae sobre ellas" { provide { std.sys.Host } { mk_own_all(amon.worldgen.PropKind.ROCK_MEDIUM)? } }
+test "piedras grandes de afuera: el aro cae sobre ellas" { provide { std.sys.Host } { mk_own_all(amon.worldgen.PropKind.ROCK_LARGE)? } }
+test "peñascos de afuera: el aro cae sobre ellos" { provide { std.sys.Host } { mk_own_all(amon.worldgen.PropKind.BOULDER)? } }
+test "agujas de afuera: el aro cae sobre ellas" { provide { std.sys.Host } { mk_own_all(amon.worldgen.PropKind.CRAG)? } }
+test "lajas de afuera: el aro cae sobre ellas" { provide { std.sys.Host } { mk_own_all(amon.worldgen.PropKind.SLAB)? } }
+
 /// Con dos decimales, como está escrito en el servidor.
 priv fn mk_two(n: f64) -> str {
     if n < 0.0 { return "-${mk_two(-n)}" }

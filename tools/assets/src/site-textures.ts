@@ -47,8 +47,8 @@ export const SITE_TEXTURES: Readonly<Record<string, SiteMaterial>> = {
 }
 
 const SIDE = 2048
-/** Calidad del relieve. Los ásperos, puro grano, pesan el doble que los demás y se aprietan más: la diferencia no se ve ni de cerca. */
-const RELIEF = 82
+/** Calidad del relieve. Los ásperos, puro grano, pesan el doble que los demás y se aprietan un poco más: la diferencia no se ve ni de cerca. */
+const RELIEF = 70
 const ROUGH_RELIEF = 60
 const ROUGH: readonly string[] = ['gravel_ballast', 'asphalt_cracked', 'concrete_worn', 'concrete_mossy', 'bark_log', 'rock_quarry', 'stone_rubble', 'corrugated_rust', 'corrugated_grey']
 
@@ -116,7 +116,7 @@ async function buildOne(name: string, m: SiteMaterial, out: string): Promise<voi
     save(sharp(bumps, raw), ROUGH.includes(name) ? ROUGH_RELIEF : RELIEF, join(out, `${name}_normal.webp`)),
     save(sharp(orm, rawHalf), 80, join(out, `${name}_orm.webp`)),
     save(sharp(base, raw).resize(side, side), 80, join(out, '1k', `${name}_color.webp`)),
-    save(sharp(bumps, raw).resize(side, side), RELIEF, join(out, '1k', `${name}_normal.webp`)),
+    save(sharp(bumps, raw).resize(side, side), 82, join(out, '1k', `${name}_normal.webp`)),
     save(sharp(orm, rawHalf).resize(side / 2, side / 2), 80, join(out, '1k', `${name}_orm.webp`)),
   ])
   console.log(`sitios: ${name}`)
