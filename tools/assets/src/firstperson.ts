@@ -12,6 +12,7 @@ import { ARM_BONES, type Frame, METERS, type Pose, between, need, pointsToGame, 
 import { Source, geometryOf, plain } from './firstperson/source.ts'
 import { ORIGINS, type OriginFile } from './firstperson/origins.ts'
 import { type ArmsName, FIRST_PERSON, FIRST_PERSON_ARMS, type FirstPerson, type Segment, type Weapon } from './firstperson/weapons.ts'
+import { buildAdapted, ADAPTED_NAMES } from './firstperson/adapt.ts'
 import { writeEnfield } from './firstperson/enfield.ts'
 import { buildPipePistol, buildSmg, saveHomemadeMaps } from './firstperson/homemade.ts'
 import { wearDown } from './firstperson/wear.ts'
@@ -189,18 +190,23 @@ async function buildHomemade(name: 'pipe_pistol' | 'smg', arms: Arms): Promise<v
 }
 
 export async function buildFirstPerson(): Promise<void> {
+  const only = process.env.AMON_ASSETS_SOLO?.split(',')
+  // Las elegidas en C-1739 salen del modelo estático y del donante que ya está en `assets/`: no piden originales.
+  if (!only || only.some((name) => (ADAPTED_NAMES as readonly string[]).includes(name))) {
+    await buildAdapted(only?.filter((name) => (ADAPTED_NAMES as readonly string[]).includes(name)))
+  }
   if (process.env.AMON_ARMAS === undefined && !existsSync(ORIGINALS)) {
     // Quien rehace todo desde cero en otra máquina se queda con los que ya están en el repo.
     console.warn(`firstperson: sin los originales en ${ORIGINALS}, quedan los de assets/`)
     return
   }
-  const only = process.env.AMON_ASSETS_SOLO?.split(',')
   const known = [...Object.keys(FIRST_PERSON_ARMS), ...Object.keys(FIRST_PERSON)]
   // La variable también la usan otros grupos: solo es un error si ninguno de los nombres es de acá.
   if (only && !only.some((name) => known.includes(name))) throw new Error(`Nada de la primera persona se llama ${only.join(', ')}. Hay: ${known.join(', ')}`)
   const arms = armsOf(await open(FIRST_PERSON_ARMS.arms))
   for (const name of Object.keys(FIRST_PERSON_ARMS) as ArmsName[]) if (!only || only.includes(name)) await buildArms(name, arms)
   for (const name of Object.keys(FIRST_PERSON) as FirstPerson[]) if (!only || only.includes(name)) {
+    if ((ADAPTED_NAMES as readonly string[]).includes(name)) continue
     if (name === 'bolt_rifle') await buildBoltRifle(arms)
     else if (name === 'pipe_pistol' || name === 'smg') await buildHomemade(name, arms)
     else await buildWeapon(name, arms)

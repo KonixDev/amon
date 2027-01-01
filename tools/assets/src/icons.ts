@@ -33,6 +33,7 @@ export const RENDERED_ICONS = [
   'small_box', 'large_box', 'sleeping_bag', 'tool_cupboard', 'code_lock', 'campfire', 'furnace',
   'workbench_1', 'workbench_2', 'workbench_3', 'lantern', 'homemade_bomb', 'explosive_charge',
   'green_card', 'blue_card', 'red_card', 'fuse', 'assault_rifle', 'iodine', 'signal',
+  'double_barrel', 'sten_mk5', 'hunting_rifle', 'sg553',
   'fuel_can', 'parcel',
   // Supervivencia (etapa 3): solo existen en Blood.
   'can', 'hot_can', 'berries', 'potato', 'roast_potato', 'canteen', 'wool_hat', 'straw_hat', 'coat', 'metal_vest', 'pants', 'boots',

@@ -142,9 +142,18 @@ Se adaptaron los 10 acantilados disponibles: 7 reemplazan los modelos base y 3 s
   `MODELS` los toma como colocables externos (sin script de Blender), íconos regenerados desde los modelos nuevos,
   créditos y `CreditsText.LINES` actualizados. Cambios de nombre/mecánica e ItemId nuevos no hicieron falta porque
   el pedido los plantea como reemplazo/complemento de esos dos colocables.
-- **Armas de fuego nuevas (pendientes):** 4 modelos elegidos disponibles sin adaptar: Shotgun (Artem Goyko), STEN
-  Mk5 (Alexander Kirby), Hunting Rifle (Charlie Tinley) y SG553 (wburton). Requieren `ItemId`/protocolo al final,
-  reglas de servidor/crafteo/tienda/loot, íconos, planillas de `gunplay`, holds y primera persona con esqueleto y
-  clips (`models/firstperson/<arma>.glb`); los modelos elegidos son estáticos y no se reemplazaron por armas sin
-  animación. El AK actual se conserva; los 3 bloqueados (Sledge Hammer, MP5, AKM old) no se sustituyen.
+- **Armas de fuego nuevas (fase 7, hechas):** Shotgun (Artem Goyko) → `DOUBLE_BARREL` (54, escopeta de dos caños,
+  `models/firstperson/double_barrel.glb`), STEN Mk5 (Alexander Kirby) → `STEN_MK5` (55, `sten_mk5.glb`), Hunting
+  Rifle (Charlie Tinley) → `HUNTING_RIFLE` (57, `hunting_rifle.glb`) y SG553 (wburton) → `SG553` (58, `sg553.glb`).
+  Son armas **sumadas** en los números libres 54, 55, 57 y 58 (el AK actual sigue y los bloqueados no se tocan).
+  `tools/assets/src/firstperson/adapt.ts` toma el modelo estático de Objaverse, lo escala y alinea a la
+  empuñadura/mirilla/boca del donante, lo parte en las piezas móviles (caños, cargador) y copia esqueleto, marcadores
+  y clips del arma animada de su tipo (`double_barrel`←sawnoff, `sten_mk5`←SMG casero, `hunting_rifle`←fusil de
+  cerrojo, `sg553`←AK). Planillas `fp_*.blood` (mira telescópica con `eye 0.22` en el rifle de caza), `sight_line`/
+  `holds`/`gunplay`/`gunfire`/`debris`/`shots`, íconos y grabados, modelos de mundo, créditos CC BY y Créditos
+  actualizados. Reglas del servidor: `weapons.blood`, `items.blood`, `recipes.blood` (3 recetas: dos caños en mesa 2;
+  STEN y rifle de caza en mesa 3; SG553 se encuentra), `trade.blood` (tres ofertas en Armas), `loot.blood` (común,
+  militar, campo y `ELITE_GUNS` con SG553 al 15 %), `lids.blood` y textos de admin/catálogo. Total de `assets/`:
+  268,9 MB (tope 280 MB); `TEST`: assets 398, shared, protocol, game, ui, client, server, entities y simulados en
+  verde. **Sigue pendiente sólo lo bloqueado de Sketchfab** (Sledge Hammer, MP5 y AKM old entre los 18 de la lista).
 - **18 modelos bloqueados de Sketchfab** siguen sin descarga lícita disponible (lista exacta arriba).

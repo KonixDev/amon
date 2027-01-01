@@ -196,7 +196,7 @@ test('íconos: están todos, cuadrados, con fondo transparente y livianos', asyn
 test('cada objeto del juego tiene su ícono', () => {
   const special: Readonly<Record<string, string>> = { Ammo9mm: 'ammo', Pistol9mm: 'pistol', StonePickaxe: 'pickaxe', BoltRifle: 'rifle' }
   // Los de Blood no están en el `ItemId` de TypeScript, que quedó congelado en 47.
-  const blood = ['green_card', 'blue_card', 'red_card', 'fuse', 'assault_rifle', 'iodine', 'signal', 'fuel_can', 'parcel'].map((name) => `icons/${name}.webp`)
+  const blood = ['green_card', 'blue_card', 'red_card', 'fuse', 'assault_rifle', 'iodine', 'signal', 'double_barrel', 'sten_mk5', 'hunting_rifle', 'sg553', 'fuel_can', 'parcel'].map((name) => `icons/${name}.webp`)
   const icons = Object.keys(ItemId).filter((name) => name !== 'None').map((name) =>
     `icons/${special[name] ?? name.replace(/(?<=[a-z])(?=[A-Z\d])/g, '_').toLowerCase()}.webp`).concat(blood, BLOOD_ICONS.map((name) => `icons/${name}.webp`))
   // Los de la etapa 3 existen solo en Blood (`blood/ui/icons.blood`).
