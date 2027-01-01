@@ -317,12 +317,15 @@ El camino nuevo de la primera persona, con todas las armas de fuego y la ballest
 - **Tocar, empujar o forzar algo** lo hace la izquierda del mismo esqueleto, que dobla el codo hasta donde va la mano libre (`ArmRig.reach_out`).
 - **La opción «Manos»** (mitones o guantes) cambia estos brazos y los de todo lo demás: son los mismos.
 - **El arco** se arma por código en `tools/assets/src/firstperson/bow.ts` (`bun tools/assets/src/build.ts firstbow world`; los dos, porque el de afuera sale del propio). La cuerda va siempre en el plano del arco, en dos mitades rígidas que se juntan en la flecha, y no cambia de largo: las palas se doblan lo que haga falta. Esa cuenta está dos veces, en `bow.ts` y en `entities/archery.blood` (el de los demás), y una prueba compara los clips con ella. `ArmRig.tension` es lo que se ve tensado; la flecha se ve con una cargada o, recargando, desde `ArmSpec.fetched`.
+- **Armas adaptadas** (`tools/assets/src/firstperson/adapt.ts`): el modelo de un autor con los huesos y los clips de otra arma. Se parte en sus cáscaras sueltas, cada una va a su hueso, y lo que no le calza (la perilla, el cargador de costado de la STEN) se corrige en `retakes.ts`.
+- **Mira telescópica:** con `Feel.scope` mayor que 0, al llegar el arma al ojo (`in_scope`) el juego aumenta la vista, deja de dibujar lo que va en la mano y la interfaz pone el tubo y los hilos (`.scope`). Entre tiro y tiro baja, para que se vea mover el cerrojo.
 - **Para mirar el arco:** `demo/correr.ts <carpeta> --primera 4 --tiras=tension` (cinco tensiones, en la cadera y apuntando), `--filas arco,arco-afloja,arco-ultima --giros=0,1.57` (el de otro) y, en una partida con el mouse, `bun blood/ui/demo/arco.ts <carpeta>`.
 
 ```sh
 bun blood/entities/demo/correr.ts /tmp/armas --primera 52        # todo en tiras, y en 4:3 y 21:9
 bun blood/entities/demo/correr.ts /tmp/armas --primera 52 --sin-armar --cadera=0.1,-0.17,-0.3,0,0.02,0,0.32     # otro encuadre, sin compilar
 AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/primera.ts /tmp/primera 52     # filmada en una partida
+AMON_SERVIDOR=/tmp/amon-server bun blood/ui/demo/armas.ts /tmp/armas --armas 55,57,58 --medida 1680x720     # apuntar, tirar y recargar varias, propias y vistas por otro
 ```
 
 ## Eventos

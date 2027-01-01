@@ -3,20 +3,22 @@
  * clips de un arma animada del mismo tipo (`donor`), alineado por la empuñadura, las miras y la boca.
  *
  * El archivo de salida tiene el mismo contrato que los demás de `models/firstperson/` (`rig.ts`, `weapons.ts`): brazos
- * comunes, huesos del arma, clips, marcadores y una malla con piel. La malla nueva va entera al hueso `gun`: las piezas
- * del donante siguen en el esqueleto y en los clips, pero el modelo estático no viene partido.
+ * comunes, huesos del arma, clips, marcadores y una malla con piel. La malla se parte en las cáscaras sueltas que trae
+ * (cargador, cerrojo, manija) y cada una va a su hueso; las poses que no le calzan a este modelo se corrigen en `retakes.ts`.
  */
 import { join } from 'node:path'
-import { Document, type Accessor, type Node } from '@gltf-transform/core'
 import sharp from 'sharp'
-import { Matrix4, Quaternion, Vector3 } from 'three'
+import { Matrix4, Vector3 } from 'three'
 import { ELEGIDOS, OBJAVERSE_GLBS } from '../elegidos.ts'
 import { gltfIO, packModel } from '../glb.ts'
 import { CACHE_DIR, ASSETS_DIR } from '../paths.ts'
 import { download } from '../polyhaven.ts'
-import { type Bone, append, emptyMesh, rawOf } from './convert.ts'
-import { pose } from './rig.ts'
-import { geometryOf, type Geometry } from './source.ts'
+import { type Box, Donor, addTo, splitShells } from './borrow.ts'
+import { type Bone, type Clip, FPS, type Marker, append, emptyMesh, rawOf, writeRigged } from './convert.ts'
+import { seating } from './limbs.ts'
+import { RETAKES } from './retakes.ts'
+import { type Pose, need, pose, toLocals } from './rig.ts'
+import { type Geometry, geometryOf } from './source.ts'
 
 export interface AdaptedSpec {
   donor: 'shotgun' | 'smg' | 'bolt_rifle' | 'assault_rifle'
@@ -28,6 +30,10 @@ export interface AdaptedSpec {
   /** Punto del modelo original y su equivalente en los ejes del juego. */
   from: readonly [number, number, number]
   to: readonly [number, number, number]
+  /** Dónde queda en la cadera, desde el ojo: el `hip` de su planilla en `blood/entities/fp_<arma>.blood`. */
+  hip: readonly [number, number, number]
+  /** La perilla del cerrojo, desde su hueso. */
+  knob?: readonly [number, number, number]
   markers: { sight_rear: readonly [number, number, number]; sight_front: readonly [number, number, number]; muzzle: readonly [number, number, number] }
   textureSize?: number
 }
@@ -37,24 +43,28 @@ export const ADAPTED: Readonly<Record<string, AdaptedSpec>> = {
     donor: 'shotgun', uid: 'f608de1a0c594297908d6a300832ee73', rotateY: 90, scale: 0.416,
     // El corte de los caños cae donde abre la recortada: más atrás, al quebrarse se separan de la culata.
     from: [-0.08, 0, 0], to: [0, -0.012, -0.0565],
+    hip: [0.10, -0.165, -0.30],
     markers: { sight_rear: [0, 0.092, -0.1787], sight_front: [0, 0.087, -0.4686], muzzle: [0, 0.066, -0.506] }, textureSize: 1024,
   },
   sten_mk5: {
     donor: 'smg', uid: '746a00d1a1bd4278927839fdc903dff6', rotateY: 0, scale: 0.99,
-    from: [0, 0, 0.18], to: [0, 0.093, 0.045],
-    markers: { sight_rear: [0, 0.133, 0.02], sight_front: [0, 0.130, -0.365], muzzle: [0, 0.093, -0.4271] }, textureSize: 1024,
+    from: [0, 0, 0.18], to: [0, 0.093, -0.010],
+    hip: [0.10, -0.185, -0.33],
+    markers: { sight_rear: [0, 0.133, -0.035], sight_front: [0, 0.130, -0.420], muzzle: [0, 0.093, -0.482] }, textureSize: 1024,
   },
   hunting_rifle: {
     donor: 'bolt_rifle', uid: '5df7cc598b134b1cb19d41669df05c4b', rotateY: 0, scale: 0.575,
     // La culata, a la altura de las manos: más abajo, agarran la mira telescópica.
     from: [0, 0, 0.42], to: [0, 0.05, 0.049],
-    // La lente es opaca: se apunta por arriba del tubo, o taparía el blanco.
-    markers: { sight_rear: [0, 0.168, 0.107], sight_front: [0, 0.168, -0.272], muzzle: [0, 0.091, -0.768] }, textureSize: 1024,
+    hip: [0.115, -0.165, -0.30], knob: [0.022, -0.0215, 0.0585],
+    // Por el medio de la mira telescópica.
+    markers: { sight_rear: [0, 0.1295, 0.107], sight_front: [0, 0.1295, -0.272], muzzle: [0, 0.091, -0.768] }, textureSize: 1024,
   },
   sg553: {
     donor: 'assault_rifle', uid: '92a2efa3086b4eec8ee93b910ce77aa1', rotateY: 0, scale: 0.0019,
     from: [0, 42, 60], to: [0, 0.072, 0.012],
-    markers: { sight_rear: [0, 0.1175, -0.0414], sight_front: [0, 0.121, -0.3364], muzzle: [0, 0.072, -0.4364] }, textureSize: 1024,
+    hip: [0.10, -0.17, -0.30],
+    markers: { sight_rear: [0, 0.1225, 0.006], sight_front: [0, 0.1245, -0.327], muzzle: [0, 0.072, -0.4364] }, textureSize: 1024,
   },
 }
 export type AdaptedName = keyof typeof ADAPTED
@@ -88,129 +98,83 @@ async function sourceOf(uid: string): Promise<string> {
   return download(`${OBJAVERSE_GLBS}${entry.fuente.ruta}`, join(CACHE_DIR, 'objaverse', `${uid}.glb`))
 }
 
-const quat = (q: readonly number[]): Quaternion => new Quaternion(q[0] ?? 0, q[1] ?? 0, q[2] ?? 0, q[3] ?? 1).normalize()
+/** De qué pieza es cada cáscara suelta del modelo, por su caja; lo que no se mueve aparte va con el arma. */
+const PIECES: Readonly<Record<string, (box: Box) => string>> = {
+  // El tubo del cargador con sus dos tapas; y la manija.
+  sten_mk5: ({ lo, hi }) => lo.x < -0.25 ? 'mag' : hi.x > 0.035 ? 'bolt' : 'gun',
+  // El cerrojo entero y su perilla; y el cargador.
+  hunting_rifle: ({ lo, hi }) => lo.y > 0.06 && hi.y < 0.105 && lo.z > -0.13 && hi.z < 0.06 ? 'bolt' : lo.y < 0 && lo.z > -0.13 && hi.z < -0.06 ? 'mag' : 'gun',
+  // La manija y la chapa que tapa la ventana de las vainas; y el cargador.
+  sg553: ({ lo, hi }) => lo.x > 0.007 && lo.y > 0.07 && hi.y < 0.101 && lo.z > -0.165 && hi.z < -0.03 && (hi.x > 0.03 || hi.z - lo.z > 0.12) ? 'bolt' : hi.z < -0.08 && lo.y < -0.1 ? 'mag' : 'gun',
+}
 
-/** Copia los huesos, marcadores y clips del donante y le cambia la malla por la del modelo estático. */
+/** Lo que se retoca de una cáscara antes de ponerla en su lugar. */
+const TOUCHED: Readonly<Record<string, (shell: Geometry, box: Box) => void>> = {
+  // Los dos vidrios de la mira telescópica vienen facetados, en la malla y en el relieve, y reflejaban un tablero de ajedrez: se los
+  // alisa y se los pinta con el pedacito del medio.
+  hunting_rifle: (shell, { lo, hi }) => {
+    if (lo.y < 0.1 || hi.z - lo.z > 0.01 || hi.x - lo.x < 0.025) return
+    const way = lo.z > 0 ? 1 : -1, off = Array.from({ length: shell.position.length / 3 }, (_, i) => new Vector3().fromArray(shell.position, i * 3).sub(new Vector3(0, 0.1295, 0)).setZ(0))
+    const middle = off.reduce((best, one, i) => one.length() < (off[best]?.length() ?? 0) ? i : best, 0), [u = 0, v = 0] = shell.uv.slice(middle * 2, middle * 2 + 2)
+    off.forEach((one, i) => {
+      one.clone().setZ(way * 0.05).normalize().toArray(shell.normal, i * 3)
+      for (const [k, to] of [[0, u], [1, v]] as const) shell.uv[i * 2 + k] = to + ((shell.uv[i * 2 + k] ?? to) - to) * 0.03
+    })
+  },
+  // El tambor del alza, 9 mm más hundido en su base: por su agujero no se ve nada, y así se apunta por arriba, con el guion entero.
+  sg553: (shell, { lo, hi }) => { if (lo.y > 0.104 && hi.z > 0.01 && hi.y > 0.12) for (let i = 1; i < shell.position.length; i += 3) shell.position[i] = (shell.position[i] ?? 0) - 0.009 },
+}
+
+/** El modelo estático en el esqueleto y los clips del donante, con lo que `retakes.ts` le corrige. */
 async function adaptOne(name: AdaptedName, spec: AdaptedSpec): Promise<void> {
-  const io = await gltfIO()
-  const donorPath = join(ASSETS_DIR, 'models/firstperson', `${spec.donor}.glb`)
-  const staticPath = await sourceOf(spec.uid)
-  const [donor, chosen] = await Promise.all([io.read(donorPath), io.read(staticPath)])
+  const io = await gltfIO(), [donor, chosen] = await Promise.all([Donor.open(spec.donor), sourceOf(spec.uid).then((path) => io.read(path))])
 
-  // —— La malla estática, en los ejes del arma ——
+  // —— La malla estática, en los ejes del arma y por piezas ——
   const matrix = new Matrix4().makeTranslation(...spec.to)
     .multiply(new Matrix4().makeScale(spec.scale, spec.scale, spec.scale))
     .multiply(new Matrix4().makeRotationY(spec.rotateY * Math.PI / 180))
     .multiply(new Matrix4().makeTranslation(-spec.from[0], -spec.from[1], -spec.from[2]))
   const staticRoot = chosen.getRoot()
   let material = staticRoot.listMaterials()[0] ?? null
-  for (const node of staticRoot.listNodes()) {
-    const mesh = node.getMesh()
-    if (!mesh) continue
-    for (const primitive of mesh.listPrimitives()) { const found = primitive.getMaterial(); if (found?.getBaseColorTexture()) material = found }
+  const pieces = new Map<string, Geometry>(), split = PIECES[name]
+  for (const node of staticRoot.listNodes()) for (const primitive of node.getMesh()?.listPrimitives() ?? []) {
+    const found = primitive.getMaterial()
+    if (found?.getBaseColorTexture()) material = found
+    const whole = geometryOf(primitive, matrix.clone().multiply(new Matrix4().fromArray(node.getWorldMatrix())))
+    for (const [piece, one] of split ? splitShells(whole, split, TOUCHED[name]) : splitParts(whole, (at) => at.z < -0.115 ? 'barrels' : 'gun')) {
+      const into = pieces.get(piece)
+      if (into) addTo(into, one)
+      else pieces.set(piece, one)
+    }
   }
   if (!material) throw new Error(`${name}: el modelo elegido no tiene material`)
 
-  const donorRoot = donor.getRoot()
-  const meshNode = donorRoot.listNodes().find((node) => node.getMesh() && node.getSkin())
-  const skin = meshNode?.getSkin()
-  if (!meshNode || !skin) throw new Error(`${name}: el donante ${spec.donor} no tiene malla con piel`)
-  const joints = skin.listJoints()
-  const jointIndex = new Map(joints.map((joint, i) => [joint, i]))
-  const gunAt = jointIndex.get(donorRoot.listNodes().find((node) => node.getName() === 'gun') ?? (undefined as unknown as Node))
-  if (gunAt === undefined) throw new Error(`${name}: falta el hueso gun en ${spec.donor}`)
-
+  // —— Los clips, cuadro por cuadro ——
+  const { rest = {}, make } = RETAKES[name] ?? {}, retake = await make?.(donor, pieces), seat = seating(donor.arms), idle = need(donor.at('idle', 0), 'gun')
+  const parents = new Map(donor.bones.map((bone) => [bone.name, bone.parent])), hip = new Vector3(...spec.hip)
+  const moment = (clip: string, time: number): Map<string, Pose> => {
+    const world = donor.at(clip, time)
+    retake?.(world, clip, time)
+    seat(world, idle, hip)
+    return toLocals(world, parents)
+  }
+  const clips = donor.clips.map(({ name: clip, seconds, events }): Clip => {
+    const last = Math.round(seconds * FPS), frames = Array.from({ length: last + 1 }, (_, i) => moment(clip, i * seconds / last))
+    return { name: clip, seconds, events, frames: new Map(donor.bones.map((bone) => [bone.name, frames.map((one) => need(one, bone.name))])) }
+  })
+  // La malla va dibujada con el arma derecha en el origen: cada pieza que cambió de lugar, con su hueso donde la tiene este modelo.
+  const still = moment('idle', 0), bones = donor.bones.map((bone): Bone => ({
+    ...bone, bind: rest[bone.name] ? pose(rest[bone.name]?.clone()) : bone.bind, local: bone.name.includes('_') ? bone.local : need(still, bone.name),
+  }))
+  const markers = donor.markers.map((one): Marker => {
+    const over = one.name in spec.markers ? spec.markers[one.name as keyof AdaptedSpec['markers']] : one.name === 'knob' ? spec.knob : undefined
+    return over ? { ...one, at: new Vector3(...over) } : one
+  })
   const mesh = emptyMesh()
-  const partOf = (at: Vector3): string => {
-    if (name === 'double_barrel') return at.z < -0.115 ? 'barrels' : 'gun'
-    if (name === 'sten_mk5') return at.x < -0.02 && at.z < -0.1 ? 'mag' : 'gun'
-    if (name === 'hunting_rifle') return at.z > -0.15 && at.z < -0.05 && at.y < 0.05 ? 'mag' : 'gun'
-    if (name === 'sg553') return at.z < -0.085 && at.y < 0.04 ? 'mag' : 'gun'
-    return 'gun'
-  }
-  const jointOf = (part: string): number => jointIndex.get(donorRoot.listNodes().find((node) => node.getName() === part) ?? (undefined as unknown as Node)) ?? gunAt
-  for (const node of staticRoot.listNodes()) {
-    const drawn = node.getMesh()
-    if (!drawn) continue
-    const world = new Matrix4().fromArray(node.getWorldMatrix())
-    const place = matrix.clone().multiply(world)
-    for (const primitive of drawn.listPrimitives()) {
-      const piece = geometryOf(primitive, place)
-      for (const [part, grouped] of splitParts(piece, partOf)) append(mesh, grouped, jointOf(part))
-    }
-  }
-
-  // —— Documento nuevo: huesos, marcadores, piel, clips y malla ——
-  const out = new Document()
-  const buffer = out.createBuffer(), scene = out.createScene('escena'), root = out.createNode('root')
-  scene.addChild(root)
-  const nodeOf = new Map<Node, Node>()
-  const nodes = new Map<string, Node>()
-  const accessor = (type: 'SCALAR' | 'VEC2' | 'VEC3' | 'VEC4' | 'MAT4', array: Float32Array<ArrayBuffer> | Uint32Array<ArrayBuffer> | Uint8Array<ArrayBuffer>): Accessor =>
-    out.createAccessor().setType(type).setArray(array).setBuffer(buffer)
-
-  const bones: Bone[] = []
-  for (const joint of joints) {
-    const name = joint.getName()
-    let parent: Node | null = joint.getParentNode()
-    while (parent && !jointIndex.has(parent)) parent = parent.getParentNode()
-    const local = pose(new Vector3(...joint.getTranslation()), quat(joint.getRotation()))
-    const inverse = skin.getInverseBindMatrices()
-    const at = jointIndex.get(joint) ?? 0
-    const bindMatrix = new Matrix4().fromArray(inverse?.getElement(at, []) ?? []).invert()
-    const position = new Vector3(), rotation = new Quaternion(), scale = new Vector3()
-    bindMatrix.decompose(position, rotation, scale)
-    bones.push({ name, parent: parent?.getName() ?? null, bind: pose(position, rotation), local })
-    const node = out.createNode(name).setTranslation(local.position.toArray()).setRotation(local.rotation.toArray())
-    ;(parent ? nodes.get(parent.getName()) : root)?.addChild(node)
-    nodes.set(name, node)
-    nodeOf.set(joint, node)
-  }
-
-  // Los marcadores que cuelgan de los huesos (las miras, la boca, la perilla del cerrojo).
-  const MARKERS = new Set(['sight_rear', 'sight_front', 'muzzle'])
-  for (const node of donorRoot.listNodes()) {
-    if (jointIndex.has(node) || node === meshNode || node.getMesh()) continue
-    if (node.getName() === 'root' || node.getName() === '') continue
-    const over = MARKERS.has(node.getName()) ? spec.markers[node.getName() as keyof AdaptedSpec['markers']] : undefined
-    const move = node.getTranslation()
-    const translation: [number, number, number] = over ? [over[0], over[1], over[2]] : [move[0] ?? 0, move[1] ?? 0, move[2] ?? 0]
-    const created = out.createNode(node.getName()).setTranslation(translation).setRotation(node.getRotation())
-    const parent = node.getParentNode()
-    ;(parent && nodeOf.has(parent) ? nodeOf.get(parent) : root)?.addChild(created)
-    nodeOf.set(node, created)
-  }
-
-  const primer = out.createSkin('skin').setInverseBindMatrices(accessor('MAT4', Float32Array.from(bones.flatMap(({ bind }) => new Matrix4().compose(bind.position, bind.rotation, new Vector3(1, 1, 1)).invert().elements))))
-  for (const bone of bones) primer.addJoint(nodes.get(bone.name) ?? (undefined as unknown as Node))
-
-  const primitive = out.createPrimitive().setMaterial(out.createMaterial('gun'))
-    .setIndices(accessor('SCALAR', Uint32Array.from(mesh.index)))
-    .setAttribute('POSITION', accessor('VEC3', Float32Array.from(mesh.position)))
-    .setAttribute('NORMAL', accessor('VEC3', Float32Array.from(mesh.normal)))
-    .setAttribute('TEXCOORD_0', accessor('VEC2', Float32Array.from(mesh.uv)))
-    .setAttribute('JOINTS_0', accessor('VEC4', Uint8Array.from(mesh.joints)))
-    .setAttribute('WEIGHTS_0', accessor('VEC4', Float32Array.from(mesh.weights)))
-  root.addChild(out.createNode('LOD0').setMesh(out.createMesh('LOD0').addPrimitive(primitive)).setSkin(primer))
-
-  // Los clips, copiados con sus tiempos y sus curvas.
-  for (const animation of donorRoot.listAnimations()) {
-    const copy = out.createAnimation(animation.getName())
-    const extras = animation.getExtras() as { events?: Record<string, number>; seconds?: number } | undefined
-    if (extras) copy.setExtras(extras)
-    for (const channel of animation.listChannels()) {
-      const from = channel.getTargetNode(), sampler = channel.getSampler(), path = channel.getTargetPath()
-      if (!from || !sampler || !path) continue
-      const target = nodeOf.get(from)
-      if (!target) continue
-      const input = sampler.getInput()?.getArray(), output = sampler.getOutput()?.getArray()
-      if (!input || !output) continue
-      const time = accessor('SCALAR', Float32Array.from(input as ArrayLike<number>))
-      const value = accessor(path === 'rotation' ? 'VEC4' : 'VEC3', Float32Array.from(output as ArrayLike<number>))
-      const track = out.createAnimationSampler().setInput(time).setOutput(value)
-      if (sampler.getInterpolation()) track.setInterpolation(sampler.getInterpolation())
-      copy.addSampler(track).addChannel(out.createAnimationChannel().setTargetNode(target).setTargetPath(path).setSampler(track))
-    }
+  for (const [piece, one] of pieces) {
+    const joint = bones.findIndex((bone) => bone.name === piece)
+    if (joint < 0) throw new Error(`${name}: ${spec.donor} no tiene el hueso ${piece}`)
+    append(mesh, one, joint)
   }
 
   // —— Los mapas del modelo elegido, en la hoja que pide `packModel` ——
@@ -229,7 +193,7 @@ async function adaptOne(name: AdaptedName, spec: AdaptedSpec): Promise<void> {
     sharp(orm).removeAlpha().resize(size, size, { fit: 'fill' }).linear(gain, [occluded ? 0 : 255, 0, 0]).png({ compressionLevel: 3 }).toFile(join(raw, 'gun.orm.png')),
   ])
   const rawFile = join(raw, `${name}.glb`)
-  await io.write(rawFile, out)
+  await writeRigged(rawFile, 'gun', mesh, bones, clips, markers)
   await packModel(rawFile, join(ASSETS_DIR, 'models/firstperson', `${name}.glb`), { textureSize: { gun: size }, steps: STEPS })
   console.log(`adaptada ${name}: ${spec.uid} sobre ${spec.donor}`)
 }

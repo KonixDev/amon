@@ -91,7 +91,8 @@ export class Solver {
     const to = spec.left ? MIRROR.clone().multiply(fit) : fit, middle = new Vector3(spec.palm[0], spec.palm[1], spec.palm[2])
     return spec.hull ? solidOf(pointsNear(geometry, to, middle)) : skinOf(surfaceIn(geometry, to).near(middle, middle, 0.22))
   }
-  private hand(spec: HandSpec, geometry: readonly Geometry[], fit: Matrix4): Hand {
+  /** Una mano sobre esas caras, vista como derecha: la izquierda se pide y se contesta en el espejo. */
+  grip(spec: HandSpec, geometry: readonly Geometry[], fit = new Matrix4()): Hand {
     const on = this.touchable(spec, geometry, fit)
     let hand: Hand = { bones: need(this.from, spec.from), wrist: wristAt(poseOf(spec.palm), this.inWrist) }
     if (spec.rest !== false) {
@@ -116,7 +117,7 @@ export class Solver {
   }
   async solve(spec: HoldSpec): Promise<Held> {
     const seat = await this.seat(spec), { fit, geometry } = seat
-    const specs: HandSpec[] = [spec, ...spec.second ? [spec.second] : []], hands = specs.map((one) => this.hand(one, geometry, fit))
+    const specs: HandSpec[] = [spec, ...spec.second ? [spec.second] : []], hands = specs.map((one) => this.grip(one, geometry, fit))
     const palms = hands.map(({ wrist }, i) => {
       const { position, rotation } = within(wrist, this.inWrist)
       return specs[i]?.left ? pose(new Vector3(-position.x, position.y, position.z), flipped(rotation)) : pose(position, rotation)
