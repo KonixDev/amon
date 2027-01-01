@@ -297,11 +297,12 @@ test "vacía se la ve vacía: ni una bala, y la corredera atrás también al gua
             v.reload(ft_reload_seconds(g.item))
             ft_run(mut g, mut v, ft_reload_seconds(g.item) + 0.1)
             for (node, _) in g.rounds { assert g.figure.local[node].scale.x == 1.0 }
-            // Un tiro que llega antes que la cuenta no es el último.
+            // Un tiro que llega antes que la cuenta no es el último, salvo con uno solo.
             v.loaded = 0
             v.shoot(mut Dice {})
             ft_run(mut g, mut v, FT_STEP)
-            assert g.now == FP_FIRE && !v.emptied
+            let .Some(def) = amon.game.ranged_of(g.item) else { assert false }
+            assert g.now == FP_FIRE && v.emptied == (def.magazine == 1)
         }
     }
 }
@@ -679,76 +680,133 @@ test "apuntando, el alza y el guion quedan en el centro aunque el clip mueva el 
     }
 }
 
-test "el arco: palas y cuerda se tensan, sostienen, sueltan sin salto y la flecha vuelve con la recarga" {
+/// Dónde está una pieza del arco, en los ejes de la empuñadura.
+priv fn ft_part(g: ArmRig, name: str) -> amon.gfx.Mat4 { let at = g.figure.local[g.model.node(name) ?? 0]; amon.gfx.Mat4.compose(at.position, at.rotation, ONE) }
+/// Metros que está corrida la cuerda. Las dos mitades se juntan siempre en la flecha, y cada una sigue atada a su pala.
+priv fn ft_string(g: ArmRig) -> f64 {
+    let up = ft_part(g, "string_up").point(BOW_NOCK)
+    assert up.distance(ft_part(g, "string_down").point(BOW_NOCK)) < 0.006
+    for (half, limb, side) in [("string_up", "limb_up", 1.0f64), ("string_down", "limb_down", -1.0)] {
+        let tip = amon.gfx.Vec3 { y: BOW_TIP.y * side, ..BOW_TIP }
+        assert ft_part(g, half).point(tip).distance(ft_part(g, limb).point(tip)) < 0.006
+    }
+    // Nunca se sale del plano del arco.
+    assert up.x.abs() < 0.002 && (up.y - BOW_NOCK.y).abs() < 0.003
+    up.z - BOW_NOCK.z
+}
+/// Se ve la flecha, y a cuánto está su cola de la cuerda. El hueso la lleva desde donde está puesta sin tensar.
+priv fn ft_arrow(g: ArmRig) -> Option<f64> {
+    if g.figure.local[g.model.node("arrow") ?? 0].scale.x == 0.0 { return .None }
+    .Some(ft_part(g, "arrow").point(BOW_NOCK).distance(ft_part(g, "string_up").point(BOW_NOCK)))
+}
+/// De la cuerda al medio de los dedos que la llevan.
+priv fn ft_fingers(g: ArmRig) -> f64 {
+    let between = ft_node(g, "R_point3").lerp(ft_node(g, "R_middle3"), 0.5)
+    between.distance(g.figure.world[g.gun].point(ft_part(g, "string_up").point(BOW_NOCK)))
+}
+
+test "el arco propio y el de los demás son el mismo: la forma de los clips es la cuenta de `archery.blood`" {
+    provide { std.sys.Host } {
+        let .Some((_, spec)) = arm_spec(amon.protocol.ItemId.BOW) else { assert false }
+        let .Some(g0) = ArmRig.make(amon.protocol.ItemId.BOW, spec, asset_model("models/firstperson/bow.glb")?) else { assert false }
+        let g = g0
+        for k in 0..9 {
+            let part = k.to_f64() / 8.0
+            ft_pose(mut g, FP_PULL, part)
+            assert (ft_string(g) - BOW_PULL * part).abs() < 0.003
+            for (name, up) in [("string_up", true), ("string_down", false)] { for y in [0.1f64, 0.6] {
+                let p = amon.gfx.vec3(0.0, if up { y } else { -y }, BOW_TIP.z)
+                assert ft_part(g, name).point(p).distance(bow_string(up, BOW_PULL * part).point(p)) < 0.003
+            } }
+            // La cola en la cuerda y el asta al costado de la madera, siempre para adelante.
+            let arrow = ft_part(g, "arrow")
+            let .Some(off) = ft_arrow(g) else { assert false }
+            assert off < 0.003
+            let ahead = bow_arrow(0.0).position().add(bow_arrow(0.0).direction(amon.gfx.vec3(0.0, 0.0, -0.8)))
+            assert arrow.point(ahead).distance(bow_arrow(BOW_PULL * part).point(amon.gfx.vec3(0.0, 0.0, -0.8))) < 0.006
+            assert ft_fingers(g) < 0.03
+        }
+        // Las palas ceden y la cuerda no se estira.
+        assert bow_flex(true, 0.0).abs() < 0.001 && bow_flex(false, 0.0).abs() < 0.001
+        for back in [0.1f64, BOW_PULL] { for up in [true, false] {
+            let tip = amon.gfx.Vec3 { y: if up { BOW_TIP.y } else { -BOW_TIP.y }, ..BOW_TIP }
+            let nock = BOW_NOCK.add(amon.gfx.vec3(0.0, 0.0, back))
+            assert bow_flex(up, back) > 0.01
+            assert (bow_limb(up, back).point(tip).distance(nock) - tip.distance(BOW_NOCK)).abs() < 1e-6
+        } }
+    }
+}
+
+test "el arco: la cuerda recta sin nadie que la tense, y la flecha siempre en la cuerda o en la mano" {
     provide { std.sys.Host } {
         let .Some((_, spec)) = arm_spec(amon.protocol.ItemId.BOW) else { assert false }
         let .Some(g0) = ArmRig.make(amon.protocol.ItemId.BOW, spec, asset_model("models/firstperson/bow.glb")?) else { assert false }
         let .Some(def) = amon.game.ranged_of(amon.protocol.ItemId.BOW) else { assert false }
         let g = g0
         let v = ft_view(g)
-        ft_run(mut g, mut v, 1.5)
-        assert g.now == FP_IDLE && g.time == 0.0
-        let gun_at = ft_node(g, "gun")
-        let l_idle = ft_node(g, "L_wrist").distance(gun_at)
-        let r_idle = ft_node(g, "R_wrist")
-        let string_idle = g.figure.local[g.model.node("string_up") ?? 0].position.z
-        let arrow_node = g.model.node("arrow") ?? 0
-        let arrow_rest = g.figure.local[arrow_node].position.z
-        let limb_rest = g.figure.local[g.model.node("limb_up") ?? 0].rotation
-        // Tensado a la mitad: clip pull, cuerda y palas dobladas, derecha en la cuerda y flecha acompañando.
-        v.set_bow(0.5, 0.0)
-        ft_run(mut g, mut v, 0.12)
-        assert g.now == FP_PULL && (g.time / g.length(FP_PULL) - 0.5).abs() < 0.02
-        assert g.figure.local[arrow_node].position.z > arrow_rest + 0.12
-        assert g.figure.local[g.model.node("string_up") ?? 0].position.z > string_idle + 0.10
-        assert angle_between(g.figure.local[g.model.node("limb_up") ?? 0].rotation, limb_rest) > 0.1
-        assert ft_node(g, "R_wrist").distance(r_idle) > 0.08 && ft_node(g, "L_wrist").distance(gun_at) < l_idle + 0.05
-        // Tensión plena: sostener sin bucle de salto y con la flecha en la cuerda.
-        v.set_bow(1.0, 0.0)
-        ft_run(mut g, mut v, 0.15)
-        assert g.now == FP_HOLD
-        let arrow_full = g.figure.local[arrow_node].position.z
-        assert arrow_full > arrow_rest + 0.27
-        // Soltar el clic derecho sin disparar: vuelta corta y de nuevo en reposo, cargada.
-        v.set_bow(0.0, 0.0)
-        ft_run(mut g, mut v, FT_STEP * 3.0)
-        assert g.now == FP_CANCEL
-        ft_run(mut g, mut v, 0.35)
-        assert g.now == FP_IDLE && v.loaded == 1 && g.figure.local[arrow_node].position.z.abs() < 0.001
-        // Tiro real: tensado pleno, suelta (flecha fuera), recarga (nock) y de nuevo lista.
-        v.set_bow(1.0, 0.0)
-        ft_run(mut g, mut v, 0.85)
-        assert g.now == FP_HOLD
-        let dice = Dice {}
         let last: Vec<amon.gfx.Vec3> = []
         let most: f64 = 0.06
-        v.shoot(mut dice)
-        v.set_bow(0.0, 0.0)
-        for _ in 0..12 {
+        ft_run(mut g, mut v, 1.5)
+        assert g.now == FP_IDLE && ft_string(g).abs() < 0.002 && (ft_arrow(g) ?? 1.0) < 0.003 && ft_fingers(g) < 0.03
+        let held = ft_node(g, "L_wrist").distance(ft_node(g, "gun"))
+        // La tensión del juego, al mismo paso.
+        for k in 0..97 {
+            v.set_bow(k.to_f64() / 96.0, 0.0)
             assert ft_leap(mut g, mut v, mut last) < most
-            assert g.figure.local[arrow_node].position.z > 10.0 || g.now == FP_EMPTY || g.now == FP_RELOAD
+            assert (ft_arrow(g) ?? 1.0) < 0.006 && ft_fingers(g) < 0.03 && (ft_node(g, "L_wrist").distance(ft_node(g, "gun")) - held).abs() < 0.002
         }
-        assert g.now == FP_FIRE && v.loaded == 0
-        ft_run(mut g, mut v, g.length(FP_FIRE) + 0.05)
-        assert g.now == FP_BARE || g.now == FP_EMPTY
-        v.reload(def.reload_ms / 1000.0)
+        ft_run(mut g, mut v, 0.3)
+        assert g.now == FP_HOLD && ft_string(g) > BOW_PULL - 0.01
+        // Se arrepiente: afloja con la flecha puesta, sin soltarla.
+        v.set_bow(0.0, 0.0)
+        let before = ft_string(g)
+        for _ in 0..60 {
+            assert ft_leap(mut g, mut v, mut last) < most
+            let now = ft_string(g)
+            assert now < before + 0.004 && (ft_arrow(g) ?? 1.0) < 0.006 && ft_fingers(g) < 0.03
+            before = now
+        }
+        assert g.now == FP_IDLE && v.loaded == 1 && ft_string(g).abs() < 0.002
+        // A media tensión afloja desde ahí, no desde el fondo.
+        v.set_bow(0.3, 0.0)
+        ft_run(mut g, mut v, 0.3)
+        v.set_bow(0.0, 0.0)
         last.clear()
+        for _ in 0..40 {
+            assert ft_leap(mut g, mut v, mut last) < most
+            assert ft_string(g) < BOW_PULL * 0.3 + 0.005
+        }
+        // Tira: la flecha sale en el acto y la cuerda vuelve sola.
+        v.set_bow(1.0, 0.0)
+        ft_run(mut g, mut v, 0.5)
+        last.clear()
+        v.shoot(mut Dice {})
+        v.set_bow(0.0, 0.0)
+        v.reload(def.reload_ms / 1000.0)
         v.cues.clear()
         let heard: u64 = 0
         let clock: f64 = 0.0
         while clock < def.reload_ms / 1000.0 - FT_STEP * 2.0 {
-            assert ft_leap(mut g, mut v, mut last) < most
+            assert ft_leap(mut g, mut v, mut last) < 0.075
+            clock += FT_STEP
             heard += v.cues.len()
             v.cues.clear()
-            clock += FT_STEP
+            let back = ft_string(g)
+            if clock > 0.05 { assert back.abs() < 0.026 }
+            if clock > 0.32 && clock < 0.6 { assert back.abs() < 0.003 }
+            // En la mano, o no está.
+            if ft_arrow(g) is .Some(_) { assert clock > 0.29 && ft_node(g, "R_point3").lerp(ft_node(g, "R_middle3"), 0.5).distance(g.figure.world[g.gun].mul(ft_part(g, "arrow")).point(BOW_NOCK)) < 0.03 } else { assert clock < 0.33 }
         }
         assert heard == 1 && g.now == FP_EMPTY
         ft_run(mut g, mut v, 0.1)
-        assert g.now == FP_IDLE && g.figure.local[arrow_node].position.z.abs() < 0.001
-        // Un gesto con el arco cargado: la mano izquierda sale, vuelve y no salta.
-        v.gesture(.Push)
-        for _ in 0..100 { assert ft_leap(mut g, mut v, mut last) < FT_REACH }
-        assert ft_node(g, "L_wrist").distance(gun_at) < 0.25
+        assert g.now == FP_IDLE && v.loaded == 1 && (ft_arrow(g) ?? 1.0) < 0.003
+        // Sin flechas, apuntar no la tensa. Recién cargado, una cuenta vieja del servidor no lo vacía: hay que esperar.
+        ft_run(mut g, mut v, 1.5)
+        last.clear()
+        v.set_loaded(0)
+        v.set_bow(1.0, 0.0)
+        for _ in 0..60 { assert ft_leap(mut g, mut v, mut last) < most }
+        assert g.now == FP_BARE && ft_string(g).abs() < 0.002 && ft_arrow(g).is_none()
     }
 }
 

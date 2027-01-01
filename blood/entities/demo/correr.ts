@@ -121,7 +121,7 @@ if (!process.argv.includes('--servir')) {
     // Un arma con esqueleto entera: sacarla, tirar, recargar con y sin bala, guardarla, correr, apuntar y tocar algo, y cómo entra
     // en 4:3 y 21:9. `--cadera=x,y,z,rx,ry,rz,ojo` y `--corriendo=x,y,z,rx,ry,rz` prueban otro encuadre sin compilar (`ArmSpec`).
     const flag = (name: string): number[] | undefined => process.argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3).split(',').map(Number)
-    const spans: Record<number, number> = { 5: 2000, 21: 2600, 22: 2000, 23: 2800, 24: 2400, 25: 3200, 52: 3000 }
+    const spans: Record<number, number> = { 4: 1000, 54: 2800, 55: 2400, 57: 3200, 58: 3000, 5: 2000, 21: 2600, 22: 2000, 23: 2800, 24: 2400, 25: 3200, 52: 3000 }
     const call = (name: 'arm' | 'pin' | 'replay' | 'doing' | 'gesture', n: number[]): Promise<void> => page.evaluate(([f, v]) => { (window as unknown as Record<string, (...a: number[]) => void>)[f]?.(...v) }, [name, n] as const)
     for (const item of (process.argv[process.argv.indexOf('--primera') + 1] ?? '').split(',').map(Number)) {
       const reload = spans[item] ?? 2000
@@ -144,6 +144,9 @@ if (!process.argv.includes('--servir')) {
         // Con la vaina adentro y balas en el cargador: el rato en que el viejo sale y el nuevo entra.
         ['recarga-con-vaina', 8, (k) => call('replay', [item, reload * (0.40 + 0.045 * k), 3, 0])],
       ]
+      // El arco: cinco tensiones en la cadera (ahí solo pasa al arrancar) y cinco apuntando, y sin flechas en las dos.
+      const pulls = [0, 0.25, 0.5, 0.75, 1]
+      if (item === 4) strips.push(['tension', 12, (k) => (k % 6 === 5 ? call('replay', [4, 0, 5, k > 5 ? 1 : 0]) : call('replay', [4, 1000 * pulls[k % 6]!, 4, k > 5 ? 1 : 0]))])
       const take = async (name: string, count: number, go: (k: number) => Promise<void>, wait: number): Promise<void> => {
         for (let k = 0; k < count; k++) {
           await go(k)
@@ -181,7 +184,7 @@ if (!process.argv.includes('--servir')) {
       for (const [name, count, go] of strips) {
         if (only && !only.includes(name)) continue
         await release()
-        await take(name, count, go, 60)
+        await take(name, count, go, name === 'tension' ? 420 : 60)
       }
       await release()
       if (only) continue
@@ -204,6 +207,11 @@ if (!process.argv.includes('--servir')) {
           await call('pin', [item, aim])
           await page.waitForTimeout(700)
           await page.screenshot({ path: join(output, `${item}-${name}${aim ? '-mira' : ''}.jpg`), type: 'jpeg', quality: 90 })
+        }
+        if (item === 4) {
+          await call('replay', [item, 1000, 4, 1])
+          await page.waitForTimeout(500)
+          await page.screenshot({ path: join(output, `${item}-${name}-tensado.jpg`), type: 'jpeg', quality: 90 })
         }
         // El cargador afuera y el cerrojo: donde más se acercan las manos al ojo.
         for (const part of [0.55, 0.76]) {
@@ -250,6 +258,8 @@ if (!process.argv.includes('--servir')) {
       // Doce momentos de la recarga entera; `dato` 1 = vacía.
       'cargar-pistola': [10, 1, 5, 0.04, 1.96], 'cargar-escopeta': [10, 1, 23, 0.04, 2.76], 'cargar-subfusil': [10, 1, 24, 0.04, 2.36], 'cargar-cerrojo': [10, 1, 25, 0.04, 3.16],
       'cargar-fusil': [10, 0, 52, 0.04, 2.96], 'cargar-ballesta': [10, 1, 21, 0.04, 2.56], 'cargar-cano': [10, 1, 22, 0.04, 1.96], 'cargar-arco': [10, 1, 4, 0.04, 1.1],
+      // Tensa, sostiene, suelta y recarga; se arrepiente; y tira la última.
+      arco: [24, 0, 4, 0, 2.2], 'arco-afloja': [24, 1, 4, 0.5, 1.1], 'arco-ultima': [24, 2, 4, 0.9, 2],
     }
     const flag = (name: string, other: number): number => Number(process.argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3) ?? other)
     const some = process.argv[process.argv.indexOf('--filas') + 1]?.split(',').filter((name) => name in rows) ?? []
@@ -323,7 +333,7 @@ if (!process.argv.includes('--servir')) {
   }
   if (process.argv.includes('--recargas')) {
     // `reload_ms` de `amon.game.weapon_of`. Clase 0 = con balas adentro, 1 = vacía, 2 = un tiro.
-    const guns: Record<number, [string, number]> = { 5: ['pistola', 2000], 21: ['ballesta', 2600], 22: ['cano', 2000], 23: ['escopeta', 2800], 24: ['subfusil', 2400], 25: ['cerrojo', 3200], 52: ['fusil', 3000] }
+    const guns: Record<number, [string, number]> = { 4: ['arco', 1000], 5: ['pistola', 2000], 21: ['ballesta', 2600], 22: ['cano', 2000], 23: ['escopeta', 2800], 24: ['subfusil', 2400], 25: ['cerrojo', 3200], 52: ['fusil', 3000] }
     const chosen = process.argv[process.argv.indexOf('--recargas') + 1]?.split(',').map(Number).filter(Boolean) ?? []
     const kinds = process.argv.find((a) => a.startsWith('--clases='))?.slice(9).split(',').map(Number) ?? [0, 1, 2]
     const box = { x: 320, y: 180, width: 960, height: 540 }

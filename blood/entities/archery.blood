@@ -1,0 +1,143 @@
+/// El arco: su forma (la cuerda, las palas y la flecha puesta), igual en la mano propia y en la de otro, y cómo lo lleva otro. Los números
+/// de la forma salen de `tools/assets/src/firstperson/bow.ts` y van en los ejes del arco: el origen en la empuñadura, el frente en −Z.
+namespace amon.entities
+
+/// La punta de arriba, donde se ata la cuerda (la de abajo es su espejo), y dónde va la flecha en ella.
+pub const BOW_TIP: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.0, y: 0.65798, z: 0.16 }
+pub const BOW_NOCK: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.0, y: 0.062, z: 0.16 }
+/// Por dónde pasa la flecha al costado de la madera.
+pub const BOW_REST: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.0325, y: 0.066, z: 0.0 }
+/// Metros que retrocede la cuerda a tensión plena.
+pub const BOW_PULL: f64 = 0.25
+
+/// La cuerda recién soltada: pasa apenas de largo y tiembla hasta quedar recta. `s` = segundos desde que se soltó.
+pub fn string_shiver(s: f64) -> f64 { if s > 0.4 { 0.0 } else { 0.022 * (-s / 0.07).exp() * (s * std.f64.TAU * 9.0).cos() } }
+
+/// Cuánto se dobla una pala con la cuerda corrida `back` metros: la cuerda no se estira, así que la punta queda en el cruce de dos círculos.
+pub fn bow_flex(up: bool, back: f64) -> f64 {
+    let side = if up { 1.0 } else { -1.0 }
+    let reach = BOW_TIP.y.hypot(BOW_TIP.z)
+    let length = BOW_TIP.y - side * BOW_NOCK.y
+    let far = BOW_NOCK.y.hypot(BOW_NOCK.z + back)
+    let open = ((reach * reach + far * far - length * length) / (2.0 * reach * far)).max(-1.0).min(1.0).acos()
+    (BOW_NOCK.z + back).atan2(side * BOW_NOCK.y) - open - BOW_TIP.z.atan2(BOW_TIP.y)
+}
+/// Cuánto se mueve una pala, y la media cuerda que cuelga de su punta.
+pub fn bow_limb(up: bool, back: f64) -> amon.gfx.Mat4 {
+    let flex = bow_flex(up, back)
+    amon.gfx.Mat4.compose(amon.gfx.Vec3 {}, amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(1.0, 0.0, 0.0), if up { flex } else { -flex }), ONE)
+}
+pub fn bow_string(up: bool, back: f64) -> amon.gfx.Mat4 {
+    let tip = if up { BOW_TIP } else { amon.gfx.Vec3 { y: -BOW_TIP.y, ..BOW_TIP } }
+    let now = bow_limb(up, back).point(tip)
+    let nock = BOW_NOCK.add(amon.gfx.vec3(0.0, 0.0, back))
+    let turn = amon.gfx.Quat.from_unit_vectors(BOW_NOCK.sub(tip).normalize(), nock.sub(now).normalize())
+    amon.gfx.Mat4.compose(now.sub(tip.rotate(turn)), turn, ONE)
+}
+/// La flecha puesta: la cola en la cuerda y el asta apoyada en la madera.
+pub fn bow_arrow(back: f64) -> amon.gfx.Mat4 {
+    let at = BOW_NOCK.add(amon.gfx.vec3(0.0, 0.0, back))
+    amon.gfx.Mat4.compose(at, amon.gfx.Quat.from_unit_vectors(amon.gfx.vec3(0.0, 0.0, -1.0), BOW_REST.sub(at).normalize()), ONE)
+}
+
+/// Cuánto se vuelca el arco para la izquierda, tensado y en descanso.
+const BOW_CANT: (f64, f64) = (0.24, 0.62)
+/// Segundos en levantarlo para tensar y en volver a bajarlo.
+const BOW_RAISE: (f64, f64) = (0.10, 0.20)
+
+/// Cómo lleva el arco otro jugador.
+pub struct Archery {
+    /// Lo que se ve tensado, de 0 a 1: los avisos llegan de a saltos. `hand` = lo mismo para la mano, que al soltar se queda atrás.
+    pub tension: f64 = 0.0
+    hand: f64 = 0.0
+    /// Cuánto lo tiene levantado, de 0 a 1.
+    lift: f64 = 0.0
+    /// Segundos desde que soltó.
+    loosed: f64 = 9.0
+    /// La empuñadura, en los ejes del cuerpo, y lo que está corrida la cuerda. `None` = todavía no se resolvió.
+    pub bow: Option<amon.gfx.Mat4> = .None
+    pub back: f64 = 0.0
+}
+
+/// Soltó la flecha.
+pub fn Archery.loose(mut a: Archery) {
+    a.loosed = 0.0
+    a.hand = a.hand.max(a.tension)
+    a.tension = 0.0
+}
+
+/// Un cuadro. `draw` = lo que avisó el servidor, ya sin flecha 0.
+fn Archery.step(mut a: Archery, draw: f64, dt: f64) {
+    a.loosed += dt
+    let follow = 1.0 - (-dt / 0.045).exp()
+    a.tension += (draw - a.tension) * follow
+    if a.tension < 0.002 && draw == 0.0 { a.tension = 0.0 }
+    if a.tension >= a.hand || a.loosed > 1.0 { a.hand = a.tension } else { a.hand += (a.tension - a.hand) * (1.0 - (-dt / (if a.loosed < 0.6 { 0.16 } else { 0.045 })).exp()) }
+    let up = draw > 0.0 || a.loosed < 0.16
+    a.lift += ((if up { 1.0 } else { 0.0 }) - a.lift) * (1.0 - (-dt / (if up { BOW_RAISE.0 } else { BOW_RAISE.1 })).exp())
+    a.back = BOW_PULL * a.tension + (if a.tension == 0.0 { string_shiver(a.loosed) } else { 0.0 })
+}
+
+/// El giro que deja la flecha tensada derecho para adelante, con el arco volcado `cant`.
+priv fn bow_ahead(cant: f64) -> amon.gfx.Quat {
+    let ahead = amon.gfx.vec3(0.0, 0.0, -1.0)
+    let roll = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(0.0, 0.0, 1.0), cant)
+    amon.gfx.Quat.from_unit_vectors(bow_arrow(BOW_PULL).direction(ahead).rotate(roll).normalize(), ahead).mul(roll)
+}
+
+/// El arco, la flecha y los dos brazos, con el torso ya puesto: de perfil, la izquierda empuja la empuñadura y la derecha lleva la cuerda
+/// a la mandíbula; recargando, va al cinturón y vuelve con la flecha. Un solo camino para todo, así el paso de una cosa a otra no salta.
+/// `k` = lugar del arco en `Rig.arms`; `loaded` = tiene una flecha puesta.
+fn Archery.arms(mut a: Archery, mut r: Reloading, mut f: amon.gfx.Figure, rig: Rig, k: u64, pitch: f64, loaded: bool) {
+    if rig.left.len() != 3 || rig.right.len() != 3 { return }
+    let lift = smooth(a.lift)
+    let y = amon.gfx.vec3(0.0, 1.0, 0.0)
+    let side = 0.30 + 0.45 * lift
+    if rig.waist is .Some(waist) { turn_bone(mut f, rig, waist, amon.gfx.Quat.from_axis_angle(y, -side * 0.45)) }
+    if rig.spine is .Some(chest) { turn_bone(mut f, rig, chest, amon.gfx.Quat.from_axis_angle(y, -side * 0.55)) }
+    if rig.head is .Some(head) { turn_bone(mut f, rig, head, amon.gfx.Quat.from_axis_angle(y, side * 0.95)) }
+    let shoulder = f.world[rig.left[0]].position()
+    // Levantado: a tensión plena la cola de la flecha llega a la mandíbula.
+    let jaw = if rig.head is .Some(head) { f.world[head].position().add(amon.gfx.vec3(0.07, -0.05, -0.09)) } else { shoulder.add(amon.gfx.vec3(0.25, 0.12, -0.1)) }
+    let high = amon.gfx.Quat.from_axis_angle(amon.gfx.vec3(1.0, 0.0, 0.0), pitch).mul(bow_ahead(BOW_CANT.0))
+    let full = jaw.sub(bow_arrow(BOW_PULL).position().rotate(high))
+    // En descanso, abajo y adelante, con la flecha hacia el piso.
+    let low = amon.gfx.Quat.from_euler_yxz(-0.42, 0.20, 0.0).mul(bow_ahead(BOW_CANT.1))
+    let bow = amon.gfx.Mat4.compose(shoulder.add(amon.gfx.vec3(0.13, -0.33, -0.36)).lerp(full, lift), low.slerp(high, lift), ONE)
+    let turn = bow.decompose().rotation
+
+    // La izquierda.
+    let arm = rig.arms[k].rest[rig.arms[k].bow[0]].inverse()
+    let _ = rig.hold_left(mut f, k, LeftHold {
+        palm: bow.mul(arm).point(rig.arms[k].left), turn: turn.mul(rig.arms[k].turn), back: bow.direction(amon.gfx.vec3(0.0, 0.0, 1.0)), side: amon.gfx.vec3(-0.7, -1.0, 0.1),
+    }, 1.0)
+    a.bow = .Some(bow)
+
+    // La flecha y la mano que la lleva son una sola cosa.
+    let set = bow.mul(bow_arrow(a.back))
+    let held = bow.mul(bow_arrow(BOW_PULL * a.hand))
+    let hand = held
+    r.arrow = .None
+    if r.item == amon.protocol.ItemId.BOW && r.share > 0.01 {
+        let t = r.done()
+        let pouch = amon.gfx.vec3(0.21, 0.10, -0.06)
+        if rig.hips is .Some(hips) { pouch = pouch.add(f.world[hips].position()) }
+        let hanging = amon.gfx.Mat4.compose(pouch, amon.gfx.Quat.from_euler_yxz(-1.25, -0.2, 0.0), ONE)
+        let path = if t < ARROW_TAKEN { between(held, hanging, smooth(part(t, 0.02, ARROW_TAKEN - 0.02))) } else { between(hanging, held, smooth(part(t, ARROW_TAKEN, ARROW_NOCKED))) }
+        hand = between(held, path, r.share)
+        if t > ARROW_TAKEN && r.going { r.arrow = .Some(hand) }
+    }
+    if loaded || r.nocked { r.arrow = .Some(if a.tension > 0.0 || a.hand == a.tension { set } else { hand }) }
+
+    // Los dedos, en gancho: el pliegue queda en la cuerda y el dorso mira hacia afuera.
+    let along = hand.direction(amon.gfx.vec3(0.0, 0.0, -1.0)).normalize()
+    let down = hand.direction(amon.gfx.vec3(0.0, -1.0, 0.0)).normalize()
+    let out = along.cross(down).normalize()
+    let goal = amon.gfx.Mat4 { m: [down.x, down.y, down.z, 0.0, out.x, out.y, out.z, 0.0, along.x, along.y, along.z, 0.0, 0.0, 0.0, 0.0, 1.0] }.decompose().rotation.mul(rig.arms[k].hook_back)
+    let wrist = hand.position().sub(rig.arms[k].hook_at.rotate(goal))
+    let elbow = amon.gfx.vec3(0.8, -1.0, 0.25).lerp(amon.gfx.vec3(1.0, 0.1, 0.5), lift * a.hand)
+    bend_arm(mut f, rig, rig.right, wrist, elbow, 1.0, false)
+    f.local[rig.right[2]].rotation = f.world[rig.right[1]].decompose().rotation.invert().mul(goal).normalize()
+    for (at, closed) in rig.arms[k].hook { f.local[at].rotation = closed }
+    f.solve_below(rig.loaded.model, rig.right[2])
+}

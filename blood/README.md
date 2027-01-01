@@ -316,6 +316,8 @@ El camino nuevo de la primera persona, con todas las armas de fuego y la ballest
 - **Apuntando**, brazos y arma se corren juntos para que la línea de tiro no se mueva, haga lo que haga el clip.
 - **Tocar, empujar o forzar algo** lo hace la izquierda del mismo esqueleto, que dobla el codo hasta donde va la mano libre (`ArmRig.reach_out`).
 - **La opción «Manos»** (mitones o guantes) cambia estos brazos y los de todo lo demás: son los mismos.
+- **El arco** se arma por código en `tools/assets/src/firstperson/bow.ts` (`bun tools/assets/src/build.ts firstbow world`; los dos, porque el de afuera sale del propio). La cuerda va siempre en el plano del arco, en dos mitades rígidas que se juntan en la flecha, y no cambia de largo: las palas se doblan lo que haga falta. Esa cuenta está dos veces, en `bow.ts` y en `entities/archery.blood` (el de los demás), y una prueba compara los clips con ella. `ArmRig.tension` es lo que se ve tensado; la flecha se ve con una cargada o, recargando, desde `ArmSpec.fetched`.
+- **Para mirar el arco:** `demo/correr.ts <carpeta> --primera 4 --tiras=tension` (cinco tensiones, en la cadera y apuntando), `--filas arco,arco-afloja,arco-ultima --giros=0,1.57` (el de otro) y, en una partida con el mouse, `bun blood/ui/demo/arco.ts <carpeta>`.
 
 ```sh
 bun blood/entities/demo/correr.ts /tmp/armas --primera 52        # todo en tiras, y en 4:3 y 21:9

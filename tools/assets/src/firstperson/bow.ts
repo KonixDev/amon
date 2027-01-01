@@ -5,33 +5,45 @@
  *   bun tools/assets/src/build.ts firstbow
  *
  * La malla del arco y la flecha salen de `bow.glb` y `arrow.glb` recién armados por Blender; las texturas de sus materiales se
- * juntan en una sola lámina (`gun`). El origen del arma es la empuñadura; el frente es `-Z` y arriba `+Y`.
+ * juntan en una sola lámina (`gun`). La cuerda se arma acá: dos mitades que se juntan donde va la flecha. En los ejes del arco el
+ * origen es la empuñadura, el frente `-Z` y arriba `+Y`; la cuerda queda siempre en el plano `X = 0` y la flecha pasa pegada al
+ * costado derecho de la madera. El largo de la cuerda no cambia: al tensar, son las palas las que se doblan lo que haga falta.
  */
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { type Primitive } from '@gltf-transform/core'
 import sharp from 'sharp'
 import { Matrix4, Quaternion, Vector3 } from 'three'
-import { ARM_BONES, type Pose, pose } from './rig.ts'
+import { ARM_BONES, type Pose, type Rest, between, need, pose, restLocals, seenFrom, toLocals, within } from './rig.ts'
 import { type Bone, type Clip, type Marker, type Skinned, emptyMesh, writeRigged } from './convert.ts'
-import { SHAPES } from './holds.ts'
+import { type Hand, placeHand } from './grip.ts'
+import { type HoldSpec, type Shape, facing, shaped } from './holds.ts'
+import { Solver, armsRest } from './solve.ts'
+import { Source } from './source.ts'
 import { gltfIO, packModel } from '../glb.ts'
 import { rawDir } from '../blender.ts'
 import { ASSETS_DIR } from '../paths.ts'
 import { MATERIALS, buildArchery, prepareMaterials } from '../gear.ts'
 
 const FPS = 30
-const GUN = new Vector3(-0.08, -0.11, -0.54)
-/** A dónde va el centro de la cuerda y la flecha respecto de la empuñadura: el arquero toma el arco a la izquierda. */
-const SHELF = 0.12
-const ARROW_UP = 0.025
-const PULL = 0.30
-/** Cuánto se doblan las palas a tensión plena (radianes). */
-const FLEX = 0.30
+/** La empuñadura en la cadera, desde el ojo: el mismo `hip` de `fp_bow.blood`. */
+const GUN = new Vector3(-0.13, -0.15, -0.58)
+/** Cuánto se vuelca para la izquierda (radianes): la pala de arriba se aparta del centro y la flecha descansa sobre la madera. */
+const CANT = 0.36
+/** De la empuñadura a la cuerda, encordado y sin tensar, y cuánto retrocede al tensar. */
+export const BRACE = 0.16
+export const PULL = 0.25
+/** A qué alto de la cuerda va la flecha, y por dónde pasa al costado de la empuñadura. */
+const NOCK_UP = 0.062
+const REST = new Vector3(0.0325, NOCK_UP + 0.004, 0)
+/** La línea de mira, desde la cola de la flecha a tensión plena: por arriba de la mano, y la punta queda justo abajo del centro. */
+const SIGHT = new Vector3(-0.004, 0.088, 0)
+/** Lo que sube la flecha tensada hacia la línea de mira (radianes). */
+const RISE = 0.03
 
 const X = new Vector3(1, 0, 0)
-const Y = new Vector3(0, 1, 0)
 const Z = new Vector3(0, 0, 1)
+const AHEAD = new Vector3(0, 0, -1)
 
 interface Geo {
   positions: Float32Array
@@ -75,7 +87,9 @@ const REGIONS: Readonly<Record<string, readonly [number, number, number, number]
 
 const atlasUv = (material: string, u: number, v: number): [number, number] => {
   const region = REGIONS[material] ?? REGIONS.wood!
-  const fu = ((u % 1) + 1) % 1, fv = ((v % 1) + 1) % 1
+  // Ida y vuelta, no de un salto: el triángulo que cruza el borde aplastaría la lámina entera en una franja.
+  const fold = (n: number): number => { const k = ((n % 2) + 2) % 2; return k > 1 ? 2 - k : k }
+  const fu = fold(u), fv = fold(v)
   return [region[0] + fu * (region[2] - region[0]), region[1] + fv * (region[3] - region[1])]
 }
 
@@ -107,394 +121,290 @@ async function composeAtlas(raw: string): Promise<void> {
   }
 }
 
-const quatFromMatrix = (m: Matrix4): Quaternion => new Quaternion().setFromRotationMatrix(m)
-const basisQuat = (wide: Vector3, along: Vector3): Quaternion => {
-  const a = along.clone().normalize()
-  const w = wide.clone().addScaledVector(a, -wide.dot(a)).normalize()
-  const o = a.clone().cross(w)
-  return quatFromMatrix(new Matrix4().makeBasis(w, o, a))
+// ——— La cuerda y las palas ———
+
+/** Cuánto de la pala acompaña el giro a esa altura: nada en la empuñadura, todo desde la mitad. */
+const limbShare = (y: number): number => Math.max(0, Math.min(1, (Math.abs(y) - 0.11) / 0.14))
+
+/** Dónde quedan las puntas y la flecha con el arco encordado, y los dos largos de cuerda. */
+interface Strung { top: Vector3; bottom: Vector3; nock: Vector3; above: number; below: number; bend: number }
+
+/** El modelo viene casi sin encordar, con la cuerda metida en las palas: se lo dobla hasta que pasa a `BRACE` de la empuñadura. */
+function string(parts: readonly RawPart[]): Strung {
+  const part = parts.find((one) => one.material === 'string')
+  if (!part) throw new Error('El arco no trae cuerda')
+  const points = Array.from({ length: part.geo.positions.length / 3 }, (_, i) => new Vector3().fromArray(part.geo.positions, i * 3)).filter((p) => Math.abs(p.x) < 0.006 && p.z > 0.02)
+  const high = Math.max(...points.map((p) => p.y)), low = Math.min(...points.map((p) => p.y))
+  const middle = (at: number): Vector3 => { const near = points.filter((p) => Math.abs(p.y - at) < 0.004); return near.reduce((a, p) => a.add(p), new Vector3()).divideScalar(near.length).setX(0) }
+  const top = middle(high), bottom = middle(low)
+  let bend = 0
+  for (let step = 0.1; step > 1e-5; step /= 2) while (turnedLimb(top, bend + step).z + turnedLimb(bottom, bend + step).z < BRACE * 2) bend += step
+  const up = turnedLimb(top, bend), down = turnedLimb(bottom, bend)
+  const nock = down.clone().lerp(up, (NOCK_UP - down.y) / (up.y - down.y))
+  return { top: up, bottom: down, nock, above: up.distanceTo(nock), below: down.distanceTo(nock), bend }
 }
-const mirrored = (q: Quaternion): Quaternion => new Quaternion(q.x, -q.y, -q.z, q.w).normalize()
+/** Un punto de una pala, girada `angle` hacia el arquero alrededor de la empuñadura. */
+const turnedLimb = (p: Vector3, angle: number): Vector3 => p.clone().applyAxisAngle(X, p.y > 0 ? angle : -angle)
 
-/** Locales del esqueleto de los brazos, en el orden de `ARM_BONES` y con sus matrices de reposo. */
-interface ArmsDoc { local: Map<string, Pose>; bind: Map<string, Pose>; parents: Map<string, string | null> }
-
-async function readArms(): Promise<ArmsDoc> {
-  const doc = await (await gltfIO()).read(join(ASSETS_DIR, 'models/firstperson/arms.glb'))
-  const root = doc.getRoot()
-  const nodes = new Map(root.listNodes().map((node) => [node.getName(), node] as const))
-  const skin = root.listSkins()[0]
-  if (!skin) throw new Error('arms.glb sin esqueleto')
-  const inverse = skin.getInverseBindMatrices()
-  const local = new Map<string, Pose>(), bind = new Map<string, Pose>(), parents = new Map<string, string | null>()
-  ARM_BONES.forEach(([name, parent], i) => {
-    const node = nodes.get(name)
-    if (!node) throw new Error(`arms.glb sin hueso ${name}`)
-    const m = new Matrix4().fromArray(inverse?.getElement(i, []) ?? [])
-    const inverseBind = m.clone().invert()
-    const position = new Vector3(), rotation = new Quaternion(), scale = new Vector3()
-    inverseBind.decompose(position, rotation, scale)
-    bind.set(name, pose(position, rotation))
-    const p = new Vector3(...(node.getTranslation() as [number, number, number]))
-    const q = new Quaternion(...(node.getRotation() as [number, number, number, number]))
-    local.set(name, pose(p, q))
-    parents.set(name, parent)
-  })
-  return { local, bind, parents }
+/** Cuánto se dobla una pala para que su punta quede a `length` de la flecha: es un cruce de dos círculos. `world_arms.blood` hace la misma cuenta. */
+export function flexOf(tip: Vector3, nock: Vector3, length: number): number {
+  const reach = Math.hypot(tip.y, tip.z), far = Math.hypot(nock.y, nock.z), side = Math.sign(tip.y)
+  const toTip = Math.atan2(tip.z, side * tip.y), toNock = Math.atan2(nock.z, side * nock.y)
+  const open = Math.acos(Math.max(-1, Math.min(1, (reach * reach + far * far - length * length) / (2 * reach * far))))
+  return toNock - open - toTip
 }
 
-interface WorldPose { position: Vector3; rotation: Quaternion }
-
-class Figure {
-  readonly locals: Map<string, Pose> = new Map()
-  readonly parents: Map<string, string | null> = new Map()
-  readonly rest: Map<string, Pose> = new Map()
-
-  constructor(arms: ArmsDoc) {
-    for (const [name] of ARM_BONES) {
-      this.parents.set(name, arms.parents.get(name) ?? null)
-      this.locals.set(name, pose(arms.local.get(name)!.position.clone(), arms.local.get(name)!.rotation.clone()))
-      this.rest.set(name, pose(arms.local.get(name)!.position.clone(), arms.local.get(name)!.rotation.clone()))
-    }
-    this.parents.set('gun', null); this.parents.set('limb_up', 'gun'); this.parents.set('limb_down', 'gun')
-    this.parents.set('string_up', 'gun'); this.parents.set('string_down', 'gun'); this.parents.set('arrow', 'gun')
-    this.locals.set('gun', pose(GUN.clone(), new Quaternion()))
-    for (const name of ['limb_up', 'limb_down', 'string_up', 'string_down', 'arrow']) this.locals.set(name, pose(new Vector3(), new Quaternion()))
+/** Dónde está cada pieza, en los ejes del arco, con la cuerda corrida `back` metros y la flecha en `arrow`. */
+function bowParts(strung: Strung, back: number): Map<string, Pose> {
+  const nock = strung.nock.clone().add(new Vector3(0, 0, back)), out = new Map<string, Pose>()
+  for (const [end, tip, length] of [['up', strung.top, strung.above], ['down', strung.bottom, strung.below]] as const) {
+    const flex = flexOf(tip, nock, length), limb = new Quaternion().setFromAxisAngle(X, end === 'up' ? flex : -flex)
+    const from = tip.clone().applyQuaternion(limb)
+    const turn = new Quaternion().setFromUnitVectors(strung.nock.clone().sub(tip).normalize(), nock.clone().sub(from).normalize())
+    out.set(`limb_${end}`, pose(new Vector3(), limb))
+    out.set(`string_${end}`, pose(from.sub(tip.clone().applyQuaternion(turn)), turn))
   }
+  return out
+}
+/** La flecha puesta: la cola en la cuerda y el asta apoyada en `REST`. */
+function nocked(strung: Strung, back: number): Pose {
+  const at = strung.nock.clone().add(new Vector3(0, 0, back))
+  return pose(at, new Quaternion().setFromUnitVectors(AHEAD, REST.clone().sub(at).normalize()))
+}
 
-  reset(): void {
-    for (const [name, p] of this.rest) this.locals.set(name, pose(p.position.clone(), p.rotation.clone()))
-    this.locals.set('gun', pose(GUN.clone(), new Quaternion()))
-    for (const name of ['limb_up', 'limb_down', 'string_up', 'string_down', 'arrow']) this.locals.set(name, pose(new Vector3(), new Quaternion()))
+/** El arco en la cadera: volcado, y girado para que la flecha, a tensión plena, apunte adelante. */
+function stillOf(strung: Strung): Pose {
+  const cant = new Quaternion().setFromAxisAngle(Z, CANT), flight = AHEAD.clone().applyQuaternion(nocked(strung, PULL).rotation).applyQuaternion(cant)
+  return pose(GUN.clone(), new Quaternion().setFromUnitVectors(flight, new Vector3(0, Math.sin(RISE), -Math.cos(RISE))).multiply(cant))
+}
+
+// ——— Las manos ———
+
+/** La izquierda empuja la empuñadura con la palma y la rodea. Se dice como derecha, en el espejo (`HandSpec.left`). */
+const GRIP: HoldSpec = { model: 'weapons/bow', left: true, from: 'fist', palm: facing([0.016, -0.012, 0.0], [0.34, -0.30, 0.88], [0.1, 0.95, 0.25]) }
+/** Tres dedos en gancho sobre la cuerda, el índice arriba de la flecha; el meñique y el pulgar, recogidos. */
+const HOOK: Shape = [[0.35, 0.55, 0.5], [0.42, 1.25, 0.62, 0.03], [0.48, 1.25, 0.66], [0.5, 1.25, 0.66], [0.9, 1.3, 0.8]]
+const LOOSE: Shape = [[0.1, 0.25, 0.2], [0.18, 0.4, 0.25, 0.03], [0.25, 0.5, 0.3], [0.32, 0.55, 0.32], [0.4, 0.55, 0.32]]
+/** Recién soltada: los dedos se abren de golpe. */
+const OPEN: Shape = [[0.1, 0.25, 0.2], [0.05, 0.35, 0.2, 0.04], [0.08, 0.4, 0.22], [0.12, 0.42, 0.25], [0.5, 0.9, 0.5]]
+/** El antebrazo derecho, desde la muñeca y en los ejes del ojo: sin tensar entra por el costado y no tapa la otra mano; tensado, sigue la flecha. */
+const FOREARM = { rest: new Vector3(0.62, -0.46, 0.64), full: new Vector3(0.36, -0.44, 0.82) } as const
+/** Cuánto de la torcida entre la flecha y el antebrazo se lleva la muñeca; el resto lo ponen los dedos. */
+const WRIST = 0.72
+/** Qué punto de los dedos engancha la cuerda: hacia la palma desde la última articulación, y cuánto más abajo que la flecha. */
+const CREASE = { inward: 0.009, below: 0.012 } as const
+
+interface Hands { left: Hand; /** En la cuerda, sin tensar y a tensión plena. */ hooked: Hand; drawn: Hand; loose: Hand; open: Hand }
+
+const flipped = ({ x, y, z, w }: Quaternion): Quaternion => new Quaternion(x, -y, -z, w)
+/** Una mano resuelta como derecha, del otro lado. */
+const asLeft = (hand: Hand): Hand => ({
+  wrist: pose(new Vector3(-hand.wrist.position.x, hand.wrist.position.y, hand.wrist.position.z), flipped(hand.wrist.rotation)),
+  bones: new Map([...hand.bones].map(([bone, turn]) => [`L${bone.slice(1)}`, flipped(turn)])),
+})
+
+/** Las manos en los ejes de lo que agarran: la izquierda, del arco; la derecha, de la flecha (`arrow` = cómo está girada). */
+async function handsOf(rest: Rest, arrow: { rest: Quaternion; full: Quaternion }): Promise<Hands> {
+  const solver = await Solver.make(), [held] = (await solver.solve(GRIP)).hands
+  if (!held) throw new Error('La mano no encuentra la empuñadura')
+  const hooking = (when: 'rest' | 'full', shape: Shape): Hand => {
+    const back = new Vector3(0, 0, 1).lerp(FOREARM[when].clone().normalize().applyQuaternion(arrow[when].clone().invert()), WRIST).normalize()
+    const up = new Vector3(0, 1, 0).addScaledVector(back, -back.y).normalize()
+    const palm = new Quaternion().setFromRotationMatrix(new Matrix4().makeBasis(up.clone().cross(back), up, back))
+    const wrist = palm.multiply(solver.inWrist.rotation.clone().invert()), bones = shaped(rest, shape), world = new Map<string, Pose>()
+    placeHand({ wrist: pose(new Vector3(), wrist), bones: shaped(rest, HOOK) }, 'R', solver.grasper.locals, world)
+    // La cuerda pasa por el pliegue de la última articulación; la flecha, entre el índice y el medio.
+    const at = (bone: string): Vector3 => need(world, `R_${bone}`).position
+    const crease = at('point3').clone().add(at('middle3')).add(at('ring3')).divideScalar(3)
+    crease.addScaledVector(at('wrist').clone().lerp(at('middle1'), 0.75).sub(at('middle2')).normalize(), CREASE.inward)
+    return { wrist: pose(crease.negate().add(new Vector3(0, -CREASE.below, 0)), wrist), bones }
   }
-
-  worlds(): Map<string, WorldPose> {
-    const out = new Map<string, WorldPose>()
-    const solve = (name: string): WorldPose => {
-      const known = out.get(name)
-      if (known) return known
-      const p = this.locals.get(name) ?? pose(), parent = this.parents.get(name) ?? null
-      const base = parent ? solve(parent) : { position: new Vector3(), rotation: new Quaternion() }
-      const position = p.position.clone().applyQuaternion(base.rotation).add(base.position)
-      const rotation = base.rotation.clone().multiply(p.rotation).normalize()
-      const made = { position, rotation }
-      out.set(name, made)
-      return made
-    }
-    for (const name of this.locals.keys()) solve(name)
-    return out
-  }
-
-  turnBone(name: string, delta: Quaternion): void {
-    const world = this.worlds()
-    const parent = this.parents.get(name) ?? null
-    const above = parent ? world.get(parent)!.rotation : new Quaternion()
-    const local = this.locals.get(name) ?? pose()
-    local.rotation = above.clone().invert().multiply(delta).multiply(above).multiply(local.rotation).normalize()
-  }
+  return { left: asLeft(held), hooked: hooking('rest', HOOK), drawn: hooking('full', HOOK), loose: hooking('rest', LOOSE), open: hooking('full', OPEN) }
 }
 
-const FINGERS = ['thumb', 'point', 'middle', 'ring', 'pink'] as const
-type ShapeName = keyof typeof SHAPES
+// ——— Un cuadro ———
 
-/** Cierra una mano con la forma de `holds.ts`, en sus huesos locales. */
-function pronounceFingers(fig: Figure, rest: ArmsDoc, side: 'L' | 'R', shape: ShapeName): void {
-  const curls = SHAPES[shape]
-  for (let i = 0; i < 5; i++) {
-    const finger = FINGERS[i]!, curl = curls[i]!
-    for (const k of [1, 2, 3] as const) {
-      const own = rest.local.get(`R_${finger}${k}`)!.rotation.clone()
-      if (k === 1) own.multiply(new Quaternion().setFromAxisAngle(Z, curl[3] ?? 0))
-      own.multiply(new Quaternion().setFromAxisAngle(Y, curl[k - 1] ?? 0))
-      fig.locals.get(`${side}_${finger}${k}`)!.rotation.copy(side === 'L' ? mirrored(own) : own)
-    }
-  }
-}
+const SHOULDERS = { L: new Vector3(-0.19, -0.31, 0.02), R: new Vector3(0.24, -0.42, 0.10) } as const
+/** Hacia dónde cae el codo izquierdo. */
+const POLE = new Vector3(-0.55, -1, 0.1)
 
-interface ArmCtx {
-  rest: ArmsDoc
-  basisRel: Map<'L' | 'R', Quaternion>
-  upper: Map<'L' | 'R', number>
-  lower: Map<'L' | 'R', number>
-}
-
-/** Rotación de la muñeca respecto de la base dedos (índice→meñique) en el reposo. */
-function armContext(fig: Figure, rest: ArmsDoc): ArmCtx {
-  const world = fig.worlds()
-  const basisRel = new Map<'L' | 'R', Quaternion>(), upper = new Map<'L' | 'R', number>(), lower = new Map<'L' | 'R', number>()
-  for (const side of ['L', 'R'] as const) {
-    const at = (bone: string): Vector3 => world.get(`${side}_${bone}`)!.position
-    const wrist = at('wrist'), point = at('point1'), pink = at('pink1'), elbow = at('elbow'), arm = at('arm')
-    const along = point.clone().sub(wrist).normalize(), wide = pink.clone().sub(point)
-    const qb = basisQuat(wide, along)
-    basisRel.set(side, world.get(`${side}_wrist`)!.rotation.clone().invert().multiply(qb).normalize())
-    upper.set(side, elbow.distanceTo(arm)); lower.set(side, wrist.distanceTo(elbow))
-  }
-  return { rest, basisRel, upper, lower }
-}
-
-interface ArmTarget {
-  wrist: Vector3
-  shoulder: Vector3
-  pole: Vector3
-  forward: Vector3
-  wide: Vector3
-}
-
-function poseArm(fig: Figure, ctx: ArmCtx, side: 'L' | 'R', target: ArmTarget): void {
-  fig.locals.get(`${side}_arm`)!.position.copy(target.shoulder)
-  fig.locals.get(`${side}_arm`)!.rotation.copy(ctx.rest.local.get(`${side}_arm`)!.rotation)
-  fig.locals.get(`${side}_elbow`)!.rotation.copy(ctx.rest.local.get(`${side}_elbow`)!.rotation)
-  fig.locals.get(`${side}_wrist`)!.rotation.copy(ctx.rest.local.get(`${side}_wrist`)!.rotation)
-  fig.turnBone(`${side}_wrist`, new Quaternion())
-  let world = fig.worlds()
-  const shoulder = world.get(`${side}_arm`)!.position.clone()
-  const elbow = world.get(`${side}_elbow`)!.position.clone()
-  const upper = ctx.upper.get(side)!, lower = ctx.lower.get(side)!
-  const way = target.wrist.clone().sub(shoulder)
-  const far = Math.max(0.06, Math.min(way.length(), (upper + lower) * 0.97))
-  const along = way.clone().normalize()
-  const pole = target.pole.clone().addScaledVector(along, -target.pole.dot(along))
-  const out = pole.length() > 1e-5 ? pole.normalize() : new Vector3(0, -1, 0)
-  const x = (upper * upper - lower * lower + far * far) / (2 * far)
-  const rise = Math.sqrt(Math.max(0, upper * upper - x * x))
-  const bend = shoulder.clone().addScaledVector(along, x).addScaledVector(out, rise)
-  fig.turnBone(`${side}_arm`, new Quaternion().setFromUnitVectors(elbow.clone().sub(shoulder).normalize(), bend.clone().sub(shoulder).normalize()))
-  world = fig.worlds()
-  const elbowNow = world.get(`${side}_elbow`)!.position.clone()
-  const wristNow = world.get(`${side}_wrist`)!.position.clone()
-  const wantWrist = shoulder.clone().addScaledVector(along, far)
-  fig.turnBone(`${side}_elbow`, new Quaternion().setFromUnitVectors(wristNow.clone().sub(elbowNow).normalize(), wantWrist.clone().sub(elbowNow).normalize()))
-  world = fig.worlds()
-  const wristWorld = world.get(`${side}_wrist`)!
-  const qb = basisQuat(target.wide, target.forward)
-  const desired = qb.clone().multiply(ctx.basisRel.get(side)!.clone().invert()).normalize()
-  const delta = desired.multiply(wristWorld.rotation.clone().invert()).normalize()
-  fig.turnBone(`${side}_wrist`, delta)
-}
-
-interface StringEnds { top: Vector3; bottom: Vector3; center: Vector3 }
-
-interface PoseInput {
-  /** Tensión del arco, 0..1. */
-  draw: number
-  /** Cuánto se baja el arma al sacarla o guardarla. */
-  drop?: number
-  /** La flecha: oculta, puesta en la cuerda o en un punto del espacio (coordenadas del ojo). */
-  arrow?: 'hidden' | 'nocked' | Vector3
-  /** La mano derecha en un punto del espacio, en vez de seguir a la cuerda. */
-  rightWrist?: Vector3
-  rightShape?: ShapeName
-  leftShape?: ShapeName
-  /** Flexión de las palas si no sale de `draw` (la suelta que vibra). */
-  flexOverride?: number
-}
-
-function handShape(): [Vector3, Vector3] {
-  // Dedos hacia adelante, un poco abiertos; el índice arriba y el meñique abajo.
-  return [new Vector3(0.18, -0.12, -0.97).normalize(), new Vector3(0.0, -0.95, 0.25).normalize()]
-}
-
-function buildFrame(fig: Figure, ctx: ArmCtx, ends: StringEnds, input: PoseInput, arrowOffset: Vector3): void {
-  fig.reset()
-  const drop = input.drop ?? 0
-  const gun = GUN.clone().add(new Vector3(0, -drop, 0.05 * drop))
-  fig.locals.get('gun')!.position.copy(gun)
-
-  const draw = Math.max(0, Math.min(1, input.draw))
-  const theta = input.flexOverride ?? FLEX * draw
-  fig.locals.get('limb_up')!.rotation.copy(new Quaternion().setFromAxisAngle(X, theta))
-  fig.locals.get('limb_down')!.rotation.copy(new Quaternion().setFromAxisAngle(X, -theta))
-
-  const center = ends.center.clone().add(new Vector3(0, 0, PULL * draw))
-  const top = ends.top.clone().applyQuaternion(new Quaternion().setFromAxisAngle(X, theta))
-  const bottom = ends.bottom.clone().applyQuaternion(new Quaternion().setFromAxisAngle(X, -theta))
-  for (const [bone, from] of [['string_up', ends.top], ['string_down', ends.bottom]] as const) {
-    const animated = bone === 'string_up' ? top : bottom
-    const restVec = ends.center.clone().sub(from), nowVec = center.clone().sub(animated)
-    const q = new Quaternion().setFromUnitVectors(restVec.clone().normalize(), nowVec.clone().normalize())
-    const t = animated.clone().sub(from.clone().applyQuaternion(q))
-    fig.locals.get(bone)!.position.copy(t)
-    fig.locals.get(bone)!.rotation.copy(q)
-  }
-
-  // La flecha sigue a la cuerda cuando está puesta; si no, lejos o en la mano.
-  const arrowLocal = fig.locals.get('arrow')!
-  if (input.arrow === 'hidden') {
-    arrowLocal.position.set(0, 0, 40)
-    arrowLocal.rotation.identity()
-  } else if (input.arrow instanceof Vector3) {
-    arrowLocal.position.copy(input.arrow.clone().sub(gun).sub(arrowOffset))
-    arrowLocal.rotation.identity()
+/** El brazo que trae la muñeca a donde está. Con `sleeve`, el antebrazo sale de ella para ese lado y el hombro queda donde caiga; sin él, el
+ * codo va hacia `POLE` y, si no llega, se adelanta el hombro. Los hombros no se ven. */
+function bendArm(world: Map<string, Pose>, side: 'L' | 'R', donor: ReadonlyMap<string, Pose>, locals: ReadonlyMap<string, Pose>, shoulder: Vector3, sleeve?: Vector3): void {
+  const wrist = need(world, `${side}_wrist`), old = (bone: string): Pose => need(donor, `${side}_${bone}`)
+  const upper = need(locals, `${side}_elbow`).position.length(), lower = need(locals, `${side}_wrist`).position.length()
+  const from = shoulder.clone(), elbow = wrist.position.clone()
+  if (sleeve) {
+    elbow.addScaledVector(sleeve, lower / sleeve.length())
+    from.copy(elbow).add(shoulder.clone().sub(elbow).setLength(upper))
   } else {
-    arrowLocal.position.set(0, 0, PULL * draw)
-    arrowLocal.rotation.identity()
+    const line = wrist.position.clone().sub(from), most = (upper + lower) * 0.985
+    if (line.length() > most) { from.add(line.clone().setLength(line.length() - most)); line.setLength(most) }
+    const far = Math.max(line.length(), Math.abs(upper - lower) + 1e-3), axis = line.clone().normalize(), out = POLE.clone().addScaledVector(axis, -POLE.dot(axis)).normalize()
+    const along = (upper * upper - lower * lower + far * far) / (2 * far)
+    elbow.copy(from).addScaledVector(axis, along).addScaledVector(out, Math.sqrt(Math.max(0, upper * upper - along * along)))
   }
+  const aimed = (turn: Quaternion, was: Vector3, to: Vector3): Quaternion => new Quaternion().setFromUnitVectors(was.clone().normalize(), to.clone().normalize()).multiply(turn)
+  const forearm = wrist.position.clone().sub(elbow), dir = forearm.clone().normalize()
+  const straight = aimed(old('elbow').rotation, old('wrist').position.clone().sub(old('elbow').position), forearm)
+  // El antebrazo acompaña casi todo el giro de la muñeca: sin esto la manga se retuerce como un caramelo.
+  const carried = straight.clone().multiply(old('elbow').rotation.clone().invert()).multiply(old('wrist').rotation)
+  const extra = wrist.rotation.clone().multiply(carried.invert()), twist = 2 * Math.atan2(new Vector3(extra.x, extra.y, extra.z).dot(dir), extra.w)
+  world.set(`${side}_arm`, pose(from, aimed(old('arm').rotation, old('elbow').position.clone().sub(old('arm').position), elbow.clone().sub(from))))
+  world.set(`${side}_elbow`, pose(elbow, new Quaternion().setFromAxisAngle(dir, Math.atan2(Math.sin(twist), Math.cos(twist)) * 0.8).multiply(straight)))
+}
 
-  const nock = gun.clone().add(new Vector3(SHELF, ends.center.y + ARROW_UP, ends.center.z + PULL * draw))
-  const leftWrist = gun.clone().add(new Vector3(-0.004, 0.006, 0.062))
-  const rightWrist = input.rightWrist ? input.rightWrist.clone() : nock.clone().add(new Vector3(0.032, 0.018, 0.058))
-  const lower = new Vector3(0, -drop * 0.86, 0.04 * drop)
-  const leftShoulder = new Vector3(-0.22, -0.29, 0.0).add(lower)
-  const rightShoulder = new Vector3(0.22, -0.28, 0.0).add(lower)
-
-  const [lf, lw] = handShape()
-  const [rf, rw] = handShape()
-  poseArm(fig, ctx, 'L', { wrist: leftWrist, shoulder: leftShoulder, pole: new Vector3(-0.75, -1.0, 0.15), forward: lf, wide: lw })
-  poseArm(fig, ctx, 'R', { wrist: rightWrist, shoulder: rightShoulder, pole: new Vector3(0.75, -1.0, 0.0), forward: rf, wide: rw })
-  pronounceFingers(fig, ctx.rest, 'L', input.leftShape ?? 'fist')
-  pronounceFingers(fig, ctx.rest, 'R', input.rightShape ?? 'string')
+/** Un momento: el arco, cuánto está corrida la cuerda, la flecha con la mano que la lleva, y cómo van sus dedos. */
+interface Moment {
+  gun: Pose
+  back: number
+  /** La flecha, en los ejes del ojo. */
+  arrow: Pose
+  /** La mano derecha, si no va en la flecha: dónde estaría la flecha que lleva. */
+  right?: Pose
+  fingers?: Hand
+  /** Cuánto va el brazo derecho como tensado, de 0 a 1; si no se dice, lo que esté corrida la cuerda. */
+  drawn?: number
+  /** Cuánto bajan los hombros con el arma. */
+  drop?: number
 }
 
 const ease = (t: number): number => { const k = Math.max(0, Math.min(1, t)); return k * k * (3 - 2 * k) }
-const mix = (a: Vector3, b: Vector3, k: number): Vector3 => a.clone().lerp(b, k)
+const blendHand = (a: Hand, b: Hand, k: number): Hand => ({ wrist: between(a.wrist, b.wrist, k), bones: new Map([...a.bones].map(([bone, turn]) => [bone, turn.clone().slerp(need(b.bones, bone), k)])) })
 
-interface ClipSpec { name: string; seconds: number; pose: (t: number, fig: Figure, ctx: ArmCtx, ends: StringEnds, offset: Vector3) => void; events?: Record<string, number> }
+class Archer {
+  private readonly locals: Map<string, Pose>
+  constructor(readonly strung: Strung, readonly hands: Hands, rest: Rest, private readonly donor: ReadonlyMap<string, Pose>, readonly still: Pose) { this.locals = restLocals(rest) }
 
-function makeClips(): ClipSpec[] {
-  const idlePose = (_t: number, fig: Figure, ctx: ArmCtx, ends: StringEnds, offset: Vector3): void => {
-    buildFrame(fig, ctx, ends, { draw: 0, arrow: 'nocked', rightShape: 'string', leftShape: 'fist' }, offset)
+  /** La flecha puesta en la cuerda. */
+  nocked(gun: Pose, back: number): Pose { return within(gun, nocked(this.strung, back)) }
+
+  solve({ gun, back, arrow, right, drawn = back / PULL, fingers, drop = 0 }: Moment, parents: ReadonlyMap<string, string | null>): Map<string, Pose> {
+    const world = new Map<string, Pose>(), low = new Vector3(0, -drop, 0), hand = fingers ?? blendHand(this.hands.hooked, this.hands.drawn, drawn)
+    placeHand({ ...this.hands.left, wrist: within(gun, this.hands.left.wrist) }, 'L', this.locals, world)
+    placeHand({ ...hand, wrist: within(right ?? arrow, hand.wrist) }, 'R', this.locals, world)
+    bendArm(world, 'L', this.donor, this.locals, SHOULDERS.L.clone().add(low))
+    bendArm(world, 'R', this.donor, this.locals, SHOULDERS.R.clone().add(low), FOREARM.rest.clone().lerp(FOREARM.full, drawn))
+    world.set('gun', gun)
+    for (const [name, one] of bowParts(this.strung, back)) world.set(name, within(gun, one))
+    // La malla de la flecha está dibujada puesta y sin tensar: el hueso lleva eso al lugar de ahora.
+    world.set('arrow', within(arrow, seenFrom(nocked(this.strung, 0), pose())))
+    return toLocals(world, parents)
   }
-  const idleEmptyPose = (_t: number, fig: Figure, ctx: ArmCtx, ends: StringEnds, offset: Vector3): void => {
-    buildFrame(fig, ctx, ends, { draw: 0, arrow: 'hidden', rightShape: 'loose', leftShape: 'fist' }, offset)
+}
+
+// ——— Los clips ———
+
+interface ClipSpec { name: string; seconds: number; at: (t: number) => Moment; events?: Record<string, number> }
+
+/** Dónde la derecha saca la flecha: entera debajo del cuadro, así aparece subiendo con la mano. */
+const QUIVER = pose(new Vector3(0.24, -0.56, -0.08), new Quaternion().setFromUnitVectors(AHEAD, new Vector3(-0.08, 0.02, -1).normalize()))
+/** La derecha sin flecha: suelta, a un costado del arco. */
+const IDLE_HAND = pose(new Vector3(0.175, -0.285, -0.30), new Quaternion().setFromUnitVectors(AHEAD, new Vector3(-0.32, 0.28, -0.9).normalize()))
+/** Partes de la recarga: la mano llega a la flecha, la apoya en la cuerda, y suena. `fp_bow.blood` usa las mismas. */
+const TAKEN = 0.30, SET = 0.65
+/** Segundos del tiro. Se recarga sola apenas sale: termina donde la recarga va a estar a esa altura. */
+const SHOT = 0.32
+
+function makeClips(archer: Archer): ClipSpec[] {
+  const { hooked, drawn, loose, open } = archer.hands, gun = archer.still
+  const ready = archer.nocked(gun, 0), full = archer.nocked(gun, PULL)
+  const lowered = (k: number): Pose => pose(gun.position.clone().add(new Vector3(-0.05 * k, -0.55 * k, 0.05 * k)), new Quaternion().setFromAxisAngle(Z, 0.35 * k).multiply(gun.rotation))
+  const carry = (k: number): Moment => { const at = lowered(k); return { gun: at, back: 0, arrow: archer.nocked(at, 0), drop: 0.5 * k } }
+  // Del costado a la cuerda sin cruzar la madera: la flecha llega por la derecha y recién al final se arrima.
+  const bring = (k: number): Pose => { const at = between(QUIVER, ready, ease(k)); at.position.add(new Vector3(0.05, 0.02, 0).multiplyScalar(Math.sin(Math.PI * ease(k)))); return at }
+  const reload = (t: number): Moment => {
+    if (t < TAKEN) { const k = ease(t / TAKEN), at = between(IDLE_HAND, QUIVER, k); return { gun, back: 0, arrow: at, fingers: blendHand(loose, hooked, k) } }
+    if (t < SET) return { gun, back: 0, arrow: bring((t - TAKEN) / (SET - TAKEN)) }
+    // Un tironcito, para ver que quedó bien puesta.
+    const back = 0.016 * Math.sin(Math.PI * Math.max(0, Math.min(1, (t - SET - 0.02) / 0.24))) ** 2
+    return { gun, back, arrow: archer.nocked(gun, back) }
   }
-  const beltWrist = new Vector3(0.15, -0.30, -0.18)
-  const beltArrow = new Vector3(-0.02, -0.36, -0.08)
+  const after = reload(SHOT)
   return [
-    { name: 'idle', seconds: 0.2, pose: idlePose },
-    { name: 'idle_empty', seconds: 0.2, pose: idleEmptyPose },
+    { name: 'idle', seconds: 0.2, at: () => ({ gun, back: 0, arrow: ready }) },
+    { name: 'idle_empty', seconds: 0.2, at: () => ({ gun, back: 0, arrow: QUIVER, right: IDLE_HAND, fingers: loose }) },
+    { name: 'draw', seconds: 0.35, at: (t) => carry(1 - ease(t)) },
+    { name: 'stow', seconds: 0.22, at: (t) => carry(ease(t)) },
     {
-      name: 'draw', seconds: 0.35, pose: (t, fig, ctx, ends, offset) => {
-        buildFrame(fig, ctx, ends, { draw: 0, drop: 0.55 * (1 - ease(t)), arrow: 'nocked', rightShape: 'string' }, offset)
+      name: 'fire', seconds: SHOT, at: (t) => {
+        // La cuerda vuelve de un golpe, pasa apenas de largo y tiembla hasta quedar recta. La mano se abre, sigue para atrás y baja a buscar otra.
+        const s = t * SHOT, back = s < 1e-6 ? PULL : 0.022 * Math.exp(-s / 0.07) * Math.cos(s * 2 * Math.PI * 9)
+        const gone = pose(full.position.clone().add(new Vector3(0.035, -0.01, 0.045)), full.rotation.clone())
+        const right = s < 0.07 ? between(full, gone, ease(s / 0.07)) : between(gone, after.arrow, ease((s - 0.07) / (SHOT - 0.07)))
+        return { gun, back, arrow: right, drawn: 1 - ease((s - 0.07) / (SHOT - 0.07)), fingers: s < 0.07 ? blendHand(drawn, open, ease(s / 0.05)) : blendHand(open, hooked, ease((s - 0.12) / (SHOT - 0.12))) }
       },
     },
+    { name: 'pull', seconds: 0.8, at: (t) => ({ gun, back: PULL * t, arrow: archer.nocked(gun, PULL * t) }) },
     {
-      name: 'stow', seconds: 0.22, pose: (t, fig, ctx, ends, offset) => {
-        buildFrame(fig, ctx, ends, { draw: 0, drop: 0.55 * ease(t), arrow: 'nocked', rightShape: 'string' }, offset)
+      name: 'hold', seconds: 1.0, at: (t) => {
+        const back = PULL + Math.sin(t * Math.PI * 2) * 0.0025
+        return { gun, back, arrow: archer.nocked(gun, back) }
       },
     },
-    {
-      name: 'fire', seconds: 0.32, pose: (t, fig, ctx, ends, offset) => {
-        // La cuerda golpea las palas, tiembla y se queda; la derecha suelta y acompaña la flecha.
-        const s = t * 0.32
-        const decay = Math.exp(-s / 0.045)
-        const flex = FLEX * decay * Math.cos(s * 46.0)
-        const idleRight = GUN.clone().add(new Vector3(SHELF + 0.032, ends.center.y + ARROW_UP + 0.018, ends.center.z + 0.058))
-        const fullRight = idleRight.clone().add(new Vector3(0, 0, PULL))
-        const back = fullRight.clone().add(new Vector3(0.13, -0.16, 0.02))
-        const release = ease(Math.max(0, Math.min(1, (s - 0.08) / 0.24)))
-        const target = mix(fullRight, back, ease(Math.min(1, s / 0.08))).lerp(idleRight, release)
-        buildFrame(fig, ctx, ends, { draw: 0, flexOverride: flex, arrow: 'hidden', rightWrist: target, rightShape: s < 0.14 ? 'flat' : 'loose' }, offset)
-      },
-    },
-    {
-      name: 'pull', seconds: 0.8, pose: (t, fig, ctx, ends, offset) => {
-        buildFrame(fig, ctx, ends, { draw: t, arrow: 'nocked', rightShape: 'string' }, offset)
-      },
-    },
-    {
-      name: 'hold', seconds: 1.0, pose: (t, fig, ctx, ends, offset) => {
-        const phase = t * Math.PI * 2
-        const tremor = Math.sin(phase) * 0.002
-        const bend = Math.sin(phase) * 0.004
-        const wrist = GUN.clone().add(new Vector3(SHELF + 0.032, ends.center.y + ARROW_UP + 0.018 + tremor, ends.center.z + PULL + 0.058))
-        buildFrame(fig, ctx, ends, { draw: 1, flexOverride: FLEX + bend, arrow: 'nocked', rightShape: 'string', rightWrist: wrist }, offset)
-      },
-    },
-    {
-      name: 'cancel', seconds: 0.2, pose: (t, fig, ctx, ends, offset) => {
-        const draw = 1 - ease(t)
-        buildFrame(fig, ctx, ends, { draw, arrow: 'nocked', rightShape: 'string' }, offset)
-      },
-    },
-    {
-      name: 'reload', seconds: 1.0, events: { nock: 0.65 }, pose: (t, fig, ctx, ends, offset) => {
-        const take = ease(Math.max(0, Math.min(1, t / 0.28)))
-        const bring = ease(Math.max(0, Math.min(1, (t - 0.28) / 0.37)))
-        const idle = GUN.clone().add(new Vector3(SHELF + 0.032, ends.center.y + ARROW_UP + 0.018, ends.center.z + 0.058))
-        const target = t < 0.28 ? mix(idle, beltWrist, take) : mix(beltWrist, idle, bring)
-        const shape: ShapeName = t < 0.2 ? 'loose' : t < 0.7 ? 'fist' : 'string'
-        const arrow: 'hidden' | 'nocked' | Vector3 = t < 0.27 ? 'hidden' : t < 0.65 ? mix(beltArrow, GUN.clone().add(new Vector3(SHELF, ends.center.y + ARROW_UP, ends.center.z)), bring) : 'nocked'
-        buildFrame(fig, ctx, ends, { draw: 0, arrow, rightWrist: target, rightShape: shape }, offset)
-      },
-    },
-    {
-      name: 'reload_empty', seconds: 1.0, events: { nock: 0.65 }, pose: (t, fig, ctx, ends, offset) => {
-        const take = ease(Math.max(0, Math.min(1, t / 0.28)))
-        const bring = ease(Math.max(0, Math.min(1, (t - 0.28) / 0.37)))
-        const idle = GUN.clone().add(new Vector3(SHELF + 0.032, ends.center.y + ARROW_UP + 0.018, ends.center.z + 0.058))
-        const target = t < 0.28 ? mix(idle, beltWrist, take) : mix(beltWrist, idle, bring)
-        const shape: ShapeName = t < 0.2 ? 'loose' : t < 0.7 ? 'fist' : 'string'
-        const arrow: 'hidden' | 'nocked' | Vector3 = t < 0.27 ? 'hidden' : t < 0.65 ? mix(beltArrow, GUN.clone().add(new Vector3(SHELF, ends.center.y + ARROW_UP, ends.center.z)), bring) : 'nocked'
-        buildFrame(fig, ctx, ends, { draw: 0, arrow, rightWrist: target, rightShape: shape }, offset)
-      },
-    },
+    { name: 'reload', seconds: 1.0, events: { nock: SET }, at: reload },
+    { name: 'reload_empty', seconds: 1.0, events: { nock: SET }, at: reload },
   ]
 }
 
-async function buildGeometry(raw: RawPart[], arrow: RawPart[], arrowOffset: Vector3): Promise<{ mesh: Skinned; count: number }> {
-  const mesh = emptyMesh()
-  const armCount = ARM_BONES.length
-  const joint = { gun: armCount, limb_up: armCount + 1, limb_down: armCount + 2, string_up: armCount + 3, string_down: armCount + 4, arrow: armCount + 5 } as const
-  const add = (geo: Geo, material: string, pos: (p: Vector3, i: number) => Vector3, weights: (p: Vector3, i: number) => readonly number[]): void => {
-    const from = mesh.position.length / 3
-    for (let i = 0; i < geo.positions.length / 3; i++) {
-      const p = new Vector3(geo.positions[i * 3], geo.positions[i * 3 + 1], geo.positions[i * 3 + 2])
-      const out = pos(p, i)
-      mesh.position.push(out.x, out.y, out.z)
-      mesh.normal.push(geo.normals[i * 3] ?? 0, geo.normals[i * 3 + 1] ?? 0, geo.normals[i * 3 + 2] ?? 1)
-      const [u, v] = atlasUv(material, geo.uvs[i * 2] ?? 0, geo.uvs[i * 2 + 1] ?? 0)
-      mesh.uv.push(u, v)
-      const w = weights(p, i)
-      for (let k = 0; k < 4; k++) { mesh.joints.push(w[k * 2] ?? 0); mesh.weights.push(w[k * 2 + 1] ?? 0) }
+// ——— La malla ———
+
+const WEAPON_BONES = ['gun', 'limb_up', 'limb_down', 'string_up', 'string_down', 'arrow'] as const
+
+/** La cuerda nueva: un tubo por mitad, rígido, que termina justo en la flecha, con el entorchado donde van los dedos. */
+function stringGeo(strung: Strung, end: 'up' | 'down'): Geo {
+  const tip = end === 'up' ? strung.top : strung.bottom, way = tip.clone().sub(strung.nock), long = way.length(), dir = way.clone().normalize()
+  const side = X.clone(), out = dir.clone().cross(side).normalize()
+  const wrapped = end === 'up' ? 0.045 : 0.075, rings: [number, number][] = [[0, 0.0031], [wrapped, 0.0031], [wrapped + 0.002, 0.0021], [long * 0.5, 0.0021], [long, 0.0021]]
+  const geo = { positions: [] as number[], normals: [] as number[], uvs: [] as number[], index: [] as number[] }, SIDES = 8
+  rings.forEach(([far, wide], r) => {
+    for (let k = 0; k <= SIDES; k++) {
+      const a = k / SIDES * Math.PI * 2, n = side.clone().multiplyScalar(Math.cos(a)).addScaledVector(out, Math.sin(a)), p = strung.nock.clone().addScaledVector(dir, far).addScaledVector(n, wide)
+      geo.positions.push(...p.toArray()); geo.normals.push(...n.toArray()); geo.uvs.push(k / SIDES, far * 4)
+      if (r === 0 || k === SIDES) continue
+      const a0 = (r - 1) * (SIDES + 1) + k, b0 = r * (SIDES + 1) + k
+      geo.index.push(a0, a0 + 1, b0, b0, a0 + 1, b0 + 1)
     }
-    for (const i of geo.index) mesh.index.push(i + from)
+  })
+  return { positions: Float32Array.from(geo.positions), normals: Float32Array.from(geo.normals), uvs: Float32Array.from(geo.uvs), index: Uint32Array.from(geo.index) }
+}
+/** La cuerda del original con su entorchado, y las costuras de la empuñadura, que quedan separadas de la madera y de cerca flotan. */
+const leftOut = (material: string, p: Vector3): boolean => material === 'string' || (Math.abs(p.y) < 0.1 && p.z > 0.04)
+
+function buildGeometry(bow: readonly RawPart[], arrow: readonly RawPart[], strung: Strung, still: Pose): Skinned {
+  const mesh = emptyMesh(), first = ARM_BONES.length
+  const joint = (bone: typeof WEAPON_BONES[number]): number => first + WEAPON_BONES.indexOf(bone)
+  /** `place` lleva un punto del original a los ejes del arco encordado, y dice cómo gira ahí su normal. */
+  const add = (geo: Geo, material: string, place: (p: Vector3) => Pose, weights: (p: Vector3) => readonly [number, number, number, number], keep: (p: Vector3) => boolean = () => true): void => {
+    const from = mesh.position.length / 3, point = (i: number): Vector3 => new Vector3().fromArray(geo.positions, i * 3)
+    for (let i = 0; i < geo.positions.length / 3; i++) {
+      const p = point(i), at = place(p), [a, ka, b, kb] = weights(p)
+      mesh.position.push(...at.position.applyQuaternion(still.rotation).add(still.position).toArray())
+      mesh.normal.push(...new Vector3().fromArray(geo.normals, i * 3).applyQuaternion(at.rotation).applyQuaternion(still.rotation).toArray())
+      mesh.uv.push(...atlasUv(material, geo.uvs[i * 2] ?? 0, geo.uvs[i * 2 + 1] ?? 0))
+      mesh.joints.push(a, b, 0, 0); mesh.weights.push(ka, kb, 0, 0)
+    }
+    for (let t = 0; t < geo.index.length; t += 3) {
+      const corners = [geo.index[t] ?? 0, geo.index[t + 1] ?? 0, geo.index[t + 2] ?? 0]
+      if (corners.every((i) => keep(point(i)))) mesh.index.push(...corners.map((i) => i + from))
+    }
   }
-  const stringX = (p: Vector3): number => SHELF * Math.max(0, 1 - Math.abs(p.y) / 0.16)
-  for (const part of raw) {
-    const stringy = part.material === 'string'
+  for (const part of bow) {
     add(part.geo, part.material, (p) => {
-      // La cuerda se inclina solo junto a la flecha: las puntas siguen en las palas.
-      let x = p.x
-      if (stringy && Math.abs(p.x) < 0.006 && p.z > 0.02) x = p.x + stringX(p)
-      return new Vector3(GUN.x + x, GUN.y + p.y, GUN.z + p.z)
-    }, (p) => {
-      if (stringy && Math.abs(p.x) < 0.006 && p.z > 0.02) {
-        const k = Math.max(0, Math.min(1, (p.y + 0.06) / 0.12))
-        // La mitad de arriba va con `string_up`, que se ancla en la punta superior; la de abajo con `string_down`.
-        return [joint.string_up, k, joint.string_down, 1 - k, 0, 0, 0, 0]
-      }
-      if (p.y > 0.11) {
-        const k = Math.max(0, Math.min(1, (p.y - 0.11) / 0.14))
-        return [joint.limb_up, k, joint.gun, 1 - k, 0, 0, 0, 0]
-      }
-      if (p.y < -0.11) {
-        const k = Math.max(0, Math.min(1, (-p.y - 0.11) / 0.14))
-        return [joint.limb_down, k, joint.gun, 1 - k, 0, 0, 0, 0]
-      }
-      return [joint.gun, 1, 0, 0, 0, 0, 0, 0]
-    })
+      const turn = new Quaternion().setFromAxisAngle(X, (p.y > 0 ? 1 : -1) * strung.bend * limbShare(p.y))
+      return pose(p.applyQuaternion(turn), turn)
+    }, (p) => { const k = limbShare(p.y); return [joint(p.y > 0 ? 'limb_up' : 'limb_down'), k, joint('gun'), 1 - k] }, (p) => !leftOut(part.material, p))
   }
-  for (const part of arrow) {
-    add(part.geo, part.material, (p) => new Vector3(GUN.x + arrowOffset.x + p.x, GUN.y + arrowOffset.y + p.y, GUN.z + arrowOffset.z + p.z), () => [joint.arrow, 1, 0, 0, 0, 0, 0, 0])
-  }
-  return { mesh, count: mesh.position.length / 3 }
+  for (const end of ['up', 'down'] as const) add(stringGeo(strung, end), 'string', (p) => pose(p), () => [joint(`string_${end}`), 1, 0, 0])
+  const ready = nocked(strung, 0)
+  for (const part of arrow) add(part.geo, part.material, (p) => within(ready, pose(p)), () => [joint('arrow'), 1, 0, 0])
+  return mesh
 }
 
-function stringEnds(parts: RawPart[]): StringEnds {
-  const part = parts.find((one) => one.material === 'string')
-  if (!part) throw new Error('El arco no trae cuerda')
-  const pts: Vector3[] = []
-  const g = part.geo
-  for (let i = 0; i < g.positions.length / 3; i++) {
-    const p = new Vector3(g.positions[i * 3], g.positions[i * 3 + 1], g.positions[i * 3 + 2])
-    if (Math.abs(p.x) < 0.006 && p.z > 0.02) pts.push(p)
-  }
-  const top = pts.reduce((a, b) => b.y > a.y ? b : a, pts[0]!)
-  const bottom = pts.reduce((a, b) => b.y < a.y ? b : a, pts[0]!)
-  const near = pts.filter((p) => Math.abs(p.y) < 0.04)
-  const center = near.reduce((a, b) => a.add(b), new Vector3()).multiplyScalar(1 / Math.max(1, near.length))
-  return { top, bottom, center }
+/** Los brazos del fusil en reposo: de ahí sale cómo cae cada manga. */
+async function donorArms(): Promise<Map<string, Pose>> {
+  const source = await Source.open(join(ASSETS_DIR, 'models/firstperson/assault_rifle.glb'), 'root'), clip = source.clip('idle')
+  return new Map(ARM_BONES.map(([bone]) => { const one = pose(); source.world(source.node(bone), clip, 0).decompose(one.position, one.rotation, new Vector3()); return [bone, one] as const }))
 }
 
 export async function buildBowFirstPerson(): Promise<void> {
@@ -504,51 +414,35 @@ export async function buildBowFirstPerson(): Promise<void> {
   await prepareMaterials(MATERIALS, out)
   await composeAtlas(out)
 
-  const bow = await readParts(join(gearRaw, 'bow.glb'))
-  const arrow = await readParts(join(gearRaw, 'arrow.glb'))
-  const ends = stringEnds(bow)
-  ends.center.x += SHELF
-  const arrowOffset = new Vector3(SHELF, ends.center.y + ARROW_UP, ends.center.z)
+  const [bow, arrow, { rest }, donor] = await Promise.all([readParts(join(gearRaw, 'bow.glb')), readParts(join(gearRaw, 'arrow.glb')), armsRest(), donorArms()])
+  const strung = string(bow), still = stillOf(strung)
+  const hands = await handsOf(rest, { rest: within(still, nocked(strung, 0)).rotation, full: within(still, nocked(strung, PULL)).rotation }), archer = new Archer(strung, hands, rest, donor, still)
+  const parents = new Map<string, string | null>([...ARM_BONES, ...WEAPON_BONES.map((name) => [name, name === 'gun' ? null : 'gun'] as const)])
+  const mesh = buildGeometry(bow, arrow, strung, still)
 
-  const arms = await readArms()
-  const fig = new Figure(arms)
-  const ctx = armContext(fig, arms)
-  const { mesh, count } = await buildGeometry(bow, arrow, arrowOffset)
+  const clips: Clip[] = makeClips(archer).map(({ name, seconds, at, events = {} }) => {
+    const frames = Math.max(1, Math.round(seconds * FPS)), track = new Map<string, Pose[]>([...parents.keys()].map((bone) => [bone, []]))
+    for (let i = 0; i <= frames; i++) for (const [bone, one] of archer.solve(at(i / frames), parents)) need(track, bone).push(pose(one.position.clone(), one.rotation.clone().normalize()))
+    return { name, seconds, frames: track, events }
+  })
+  // Sin clip, los brazos quedan como en su archivo: un clip que no mueve nada respecto de eso no se escribe, y el juego pide `idle`.
+  const arms = restLocals(rest)
+  const bones: Bone[] = [...parents].map(([name, parent]) => ({ name, parent, bind: rest.get(name) ?? still, local: arms.get(name) ?? (name === 'gun' ? still : pose()) }))
 
-  const boneDefs: Bone[] = ARM_BONES.map(([name, parent]) => ({
-    name, parent, bind: arms.bind.get(name)!, local: arms.local.get(name)!,
-  }))
-  const weaponBones: Array<[string, string | null]> = [['gun', null], ['limb_up', 'gun'], ['limb_down', 'gun'], ['string_up', 'gun'], ['string_down', 'gun'], ['arrow', 'gun']]
-  for (const [name, parent] of weaponBones) {
-    boneDefs.push({ name, parent, bind: pose(GUN.clone(), new Quaternion()), local: name === 'gun' ? pose(GUN.clone(), new Quaternion()) : pose(new Vector3(), new Quaternion()) })
-  }
-
-  const clips: Clip[] = []
-  const figures = makeClips()
-  for (const spec of figures) {
-    const frames = Math.max(1, Math.round(spec.seconds * FPS)) + 1
-    const track = new Map<string, Pose[]>()
-    for (const { name } of boneDefs) track.set(name, [])
-    for (let i = 0; i < frames; i++) {
-      const t = i / (frames - 1)
-      spec.pose(t, fig, ctx, ends, new Vector3())
-      for (const { name } of boneDefs) {
-        const p = fig.locals.get(name)!
-        track.get(name)!.push(pose(p.position.clone(), p.rotation.clone().normalize()))
-      }
-    }
-    clips.push({ name: spec.name, seconds: spec.seconds, frames: track, events: spec.events ?? {} })
-  }
-
+  // La línea de mira va derecha adelante en los ejes del ojo; colgada del arco, acompaña lo que se incline.
+  const line = archer.nocked(still, PULL).position.add(SIGHT), onGun = (x: number, y: number, z: number): Vector3 => seenFrom(still, pose(new Vector3(x, y, z))).position
   const markers: Marker[] = [
-    { name: 'sight_rear', parent: 'gun', at: new Vector3(SHELF, ends.center.y + ARROW_UP, 0.0) },
-    { name: 'sight_front', parent: 'gun', at: new Vector3(SHELF, ends.center.y + ARROW_UP, -0.40) },
-    { name: 'muzzle', parent: 'gun', at: new Vector3(SHELF, ends.center.y + ARROW_UP - 0.08, -0.20) },
+    { name: 'sight_rear', parent: 'gun', at: onGun(line.x, line.y, GUN.z) },
+    { name: 'sight_front', parent: 'gun', at: onGun(line.x, line.y, GUN.z - 0.4) },
+    { name: 'muzzle', parent: 'gun', at: onGun(line.x, line.y - 0.07, GUN.z - 0.2) },
   ]
   const rawOut = join(out, 'bow.glb')
-  await writeRigged(rawOut, 'gun', mesh, boneDefs, clips, markers)
+  await writeRigged(rawOut, 'gun', mesh, bones, clips, markers)
   await packModel(rawOut, join(ASSETS_DIR, 'models/firstperson/bow.glb'), { textureSize: { gun: 1024 }, steps: { position: 8192, uv: 4096, normal: 256 } })
-  console.log(`bow firstperson: ${count} vertices · ${clips.map((c) => c.name).join(', ')} · cuerda en ${ends.center.toArray().map((n) => n.toFixed(3)).join(', ')}`)
+  const written = (await (await gltfIO()).read(join(ASSETS_DIR, 'models/firstperson/bow.glb'))).getRoot().listAnimations().map((one) => one.getName())
+  for (const { name } of clips) if (!written.includes(name)) throw new Error(`El arco quedó sin el clip ${name}`)
+  const mm = (v: Vector3): string => v.toArray().map((n) => n.toFixed(5)).join(', ')
+  console.log(`arco: ${mesh.position.length / 3} vértices · puntas ${mm(strung.top)} y ${mm(strung.bottom)} · flecha en ${mm(strung.nock)} · pala ${flexOf(strung.top, strung.nock.clone().add(new Vector3(0, 0, PULL)), strung.above).toFixed(3)} rad`)
 }
 
 if (import.meta.main) {
