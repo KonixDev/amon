@@ -5,14 +5,13 @@ import { FIRST_PERSON, FIRST_PERSON_ARMS } from './firstperson/weapons.ts'
 import { GUARD_RANKS } from './guards.ts'
 import { PIECES } from './pieces.ts'
 import { PEOPLE } from './player.ts'
-import { REEMPLAZOS } from './reemplazos.ts'
-import { ACANTILADOS_BASE, ACANTILADOS_VARIANTES, ARBOLES, ARBOLES_BASE, VARIANTES } from './variantes.ts'
+import { VARIANTES } from './variantes.ts'
 import { WILD } from './wild.ts'
 import { WORLD_ARMS, WORLD_DIR, WORLD_LIMITS, WORLD_PARTS_LIMIT } from './worldarms-list.ts'
 
 export const MAX_FILE_BYTES = 9 * 1024 * 1024
-/** Con el mundo 3, los eventos, el puesto y la primera persona animada eran ~258 MB; C-1739 sumó 18 reemplazos, 21 variantes de props y 7 árboles externos (266,4 MB medidos). */
-export const MAX_TOTAL_BYTES = 280 * 1024 * 1024
+/** Con el mundo 3 (nueve parajes, seis monumentos ampliados y nueve objetos sueltos), los eventos, el puesto y la primera persona animada son ~258 MB; el material `fabric_pack` y la malla detallada de `watchtower` suman ~4 MB, y las cuatro armas de C-1739, otros 4. */
+export const MAX_TOTAL_BYTES = 270 * 1024 * 1024
 
 export interface ModelSpec {
   /** Tope de triángulos por malla: LOD0, LOD1, LOD2. Con tapa, por nivel: cajón y tapa juntos. */
@@ -45,8 +44,6 @@ const weapon: ModelSpec = { limits: [25000] }
 const piece: ModelSpec = { limits: [3000, 1200, 500], maxMaterials: 2 }
 /** Lo que va en la mano desde la etapa 2. */
 const arm: ModelSpec = { limits: [25000, 5000, 1000], script: 'arms.py' }
-/** Herramientas reemplazadas por originales de afuera (C-1739): misma caja y topes, sin script de Blender. */
-const externalArm: ModelSpec = { limits: [25000, 5000, 1000], maxMaterials: 3 }
 
 /** Comida y bebida: se mira de cerca al usarla y es chica. */
 const food: ModelSpec = { limits: [9000, 2200, 500], script: 'arms.py' }
@@ -71,12 +68,6 @@ function fixed(width: number, height: number, depth: number, limits = PLACED): M
 export const CARD_COLORS = ['green', 'blue', 'red'] as const
 function secured(width: number, height: number, depth: number, x = 0): ModelSpec {
   return { limits: PLACED, script: 'security.py', collider: { hx: width / 2, hy: height / 2, hz: depth / 2, center: { x, y: height / 2, z: 0 } } }
-}
-/** Colocable externo (C-1739): misma caja y choque que `placed`, sin script de Blender. */
-function externalPlaced(piece: PieceKind): ModelSpec {
-  const spec = placed(piece)
-  if (!spec.collider) throw new Error(`Colocable sin choque: ${piece}`)
-  return { limits: spec.limits, collider: spec.collider }
 }
 /** Pieza que existe solo en Blood (`blood/game/pieces.blood`), con sus medidas enteras. */
 const event = (width: number, height: number, depth: number): ModelSpec =>
@@ -107,13 +98,13 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   'models/weapons/rock_tool.glb': weapon,
   'models/weapons/bow.glb': weapon,
   'models/weapons/arrow.glb': weapon,
-  'models/weapons/hammer.glb': externalArm,
-  'models/weapons/stone_pickaxe.glb': externalArm,
-  'models/weapons/metal_hatchet.glb': externalArm,
+  'models/weapons/hammer.glb': arm,
+  'models/weapons/stone_pickaxe.glb': arm,
+  'models/weapons/metal_hatchet.glb': arm,
   'models/weapons/metal_pickaxe.glb': arm,
-  'models/weapons/torch.glb': externalArm,
-  'models/weapons/spear.glb': externalArm,
-  'models/weapons/machete.glb': externalArm,
+  'models/weapons/torch.glb': arm,
+  'models/weapons/spear.glb': arm,
+  'models/weapons/machete.glb': arm,
   'models/weapons/crossbow.glb': arm,
   'models/weapons/pipe_pistol.glb': arm,
   'models/weapons/shotgun.glb': arm,
@@ -161,8 +152,8 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   'models/props/workbench_2.glb': placed(PieceKind.Workbench2),
   'models/props/workbench_3.glb': placed(PieceKind.Workbench3),
   'models/props/lantern.glb': placed(PieceKind.Lantern),
-  'models/props/homemade_bomb.glb': externalPlaced(PieceKind.HomemadeBomb),
-  'models/props/explosive_charge.glb': externalPlaced(PieceKind.ExplosiveCharge),
+  'models/props/homemade_bomb.glb': placed(PieceKind.HomemadeBomb),
+  'models/props/explosive_charge.glb': placed(PieceKind.ExplosiveCharge),
   'models/props/code_lock.glb': { limits: PLACED, script: 'placeables.py' },
   'models/props/recycler.glb': placed(PieceKind.Recycler),
   'models/props/scrap_crate.glb': { ...placed(PieceKind.ScrapCrate), ...LIDDED },
@@ -212,22 +203,8 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   },
   // Las mismas, vistas de afuera: tres niveles, y las piezas sueltas (`part_…`) con el tope de todas juntas.
   ...Object.fromEntries(Object.keys(WORLD_ARMS).map((name) => [`${WORLD_DIR}/${name}.glb`, { limits: WORLD_LIMITS, looseLimit: WORLD_PARTS_LIMIT, maxMaterials: 1 }])),
-  // Lo suelto del campo se repite por miles: un material, una llamada de dibujo (la chatarra externa trae dos).
-  ...Object.fromEntries(Object.entries(WILD).map(([name, { limits }]) => [`models/wild/${name}.glb`, { limits, maxMaterials: name === 'junk' ? 2 : name.startsWith('cliff') || name === 'fallen_block' || name === 'rubble' || name === 'sea_arch' ? 8 : 1 }])),
-  // Variantes visuales de C-1739: misma caja y topes que el slot base.
-  ...Object.fromEntries(VARIANTES.map((variant) => {
-    const slot = REEMPLAZOS[variant.slot]
-    if (!slot) throw new Error(`Variante sin slot: ${variant.target}`)
-    return [variant.target, { limits: slot.limits, maxMaterials: variant.maxMaterials ?? 2 }]
-  })),
-  ...Object.fromEntries(ARBOLES.map((variant) => {
-    const slot = ARBOLES_BASE[variant.slot]
-    if (!slot) throw new Error(`Árbol sin base: ${variant.target}`)
-    return [variant.target, { limits: slot.limits, maxMaterials: variant.maxMaterials ?? 4 }]
-  })),
-  ...Object.fromEntries(ACANTILADOS_VARIANTES.map((variant) => {
-    const slot = ACANTILADOS_BASE[variant.slot]
-    if (!slot) throw new Error(`Acantilado sin base: ${variant.target}`)
-    return [variant.target, { limits: slot.limits, maxMaterials: variant.maxMaterials ?? 8 }]
-  })),
+  // Lo suelto del campo se repite por miles: un material, una llamada de dibujo.
+  ...Object.fromEntries(Object.entries(WILD).map(([name, { limits }]) => [`models/wild/${name}.glb`, { limits, maxMaterials: 1 }])),
+  // Otro dibujo del mismo objeto: los topes de su base.
+  ...Object.fromEntries(VARIANTES.map(({ target, limits }) => [target, { limits, maxMaterials: 1 }])),
 }

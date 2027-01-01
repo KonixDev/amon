@@ -13,10 +13,10 @@ import { MANIFEST_PATH, buildManifest, totalBytes } from './manifest.ts'
 import { ASSETS_DIR, ensureDir } from './paths.ts'
 import { buildPieces } from './pieces.ts'
 import { buildPlayer } from './player.ts'
-import { buildAcantilados, buildReemplazos, buildVariantes } from './reemplazos.ts'
 import { buildRocks } from './rocks.ts'
 import { buildTerrain } from './terrain.ts'
 import { buildTrees } from './trees.ts'
+import { buildVariantes } from './variantes.ts'
 import { buildVoices } from './voices.ts'
 import { buildWild } from './wild.ts'
 import { buildWorldArms } from './worldarms.ts'
@@ -27,12 +27,8 @@ const GROUPS: Readonly<Record<string, () => Promise<void>>> = {
   litter: buildLitter,
   trees: buildTrees,
   rocks: buildRocks,
-  /** Originales elegidos por el cliente (C-1739) a los slots que reemplazan. */
-  reemplazos: buildReemplazos,
-  /** Variantes visuales deterministas de esos slots (mismo choque y topes). */
+  /** Otro dibujo del mismo objeto, con originales elegidos por el cliente (C-1739). */
   variantes: buildVariantes,
-  /** Acantilados elegidos, sus variantes y las cajas de choque. */
-  acantilados: buildAcantilados,
   wild: buildWild,
   weapons: buildWeapons,
   archery: buildArchery,

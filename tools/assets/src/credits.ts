@@ -11,53 +11,8 @@ import { SITE_TEXTURES } from './site-textures.ts'
 import { RAIL_STATION_MODEL, RAIL_STATION_SOURCES } from './rail-station.ts'
 import { TERRAIN } from './terrain.ts'
 import { CLIFFS } from './cliffs.ts'
-import { ELEGIDOS, type Elegido } from './elegidos.ts'
-import { slotOf } from './reemplazos.ts'
-import { ACANTILADOS, ACANTILADOS_VARIANTES, ARBOLES, VARIANTES } from './variantes.ts'
+import { VARIANTES, originalOf } from './variantes.ts'
 import { WILD } from './wild.ts'
-
-/** Fila de crédito de un original externo que ocupa un archivo del juego. */
-function creditoExterno(entry: Elegido, target: string): Credit {
-  const polyhaven = entry.fuente.tipo === 'polyhaven'
-  const origin = polyhaven ? entry.pagina : `«${entry.titulo}» ${entry.pagina}`
-  const changes = target.startsWith('models/weapons/')
-    ? 'Original externo llevado a la caja y los ejes del arma del juego (mango en Y, punta hacia -Z, origen en la empuñadura); normales suavizadas, tres niveles LOD0..LOD2, texturas reducidas a WebP y Meshopt (tools/assets/src/externo.ts)'
-    : target.startsWith('models/rocks/')
-      ? 'Original externo llevado a la caja de la piedra del juego; normales suavizadas, tres niveles LOD0..LOD2, texturas reducidas a WebP y Meshopt (tools/assets/src/externo.ts)'
-      : 'Original externo llevado a la caja del choque del juego; normales suavizadas, tres niveles LOD0..LOD2, texturas reducidas a WebP y Meshopt (tools/assets/src/externo.ts)'
-  return {
-    pattern: target,
-    origin,
-    author: entry.autor,
-    license: entry.licencia.includes('CC BY') ? 'CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)' : 'CC0 1.0',
-    changes,
-  }
-}
-
-/** Filas de los originales elegidos (C-1739) que ya ocupan un slot o una variante del juego. */
-const REEMPLAZOS_CREDITOS: readonly Credit[] = [
-  ...ELEGIDOS.flatMap((entry): Credit[] => {
-    const slot = slotOf(entry)
-    return slot ? [creditoExterno(entry, slot.target)] : []
-  }),
-  ...VARIANTES.flatMap((variant): Credit[] => {
-    const entry = ELEGIDOS.find((one) => one.id === variant.id)
-    return entry ? [creditoExterno(entry, variant.target)] : []
-  }),
-  ...ARBOLES.flatMap((variant): Credit[] => {
-    const entry = ELEGIDOS.find((one) => one.id === variant.id)
-    return entry ? [creditoExterno(entry, variant.target)] : []
-  }),
-  ...ACANTILADOS.flatMap((variant): Credit[] => {
-    const entry = ELEGIDOS.find((one) => one.id === variant.id)
-    return entry ? [creditoExterno(entry, variant.target)] : []
-  }),
-  ...ACANTILADOS_VARIANTES.flatMap((variant): Credit[] => {
-    const entry = ELEGIDOS.find((one) => one.id === variant.id)
-    return entry ? [creditoExterno(entry, variant.target)] : []
-  }),
-]
-const REEMPLAZADOS_WILD = new Set(ELEGIDOS.flatMap((entry) => entry.reemplazo && slotOf(entry)?.target.startsWith('models/wild/') ? [entry.reemplazo] : []))
 import { WORLD_ARMS, WORLD_DIR } from './worldarms-list.ts'
 
 export interface Credit {
@@ -334,7 +289,14 @@ export const CREDITS: readonly Credit[] = [
   { ...scanned('models/trees/acacia*', ['bark_willow_02'], `${CODED}. Hojas compuestas armadas con las hojas escaneadas; impostores hechos con el modelo`), origin: `${ph('bark_willow_02')} · ${acg('LeafSet024')}`, author: 'Charlotte Baglioni, ambientCG' },
   scanned('models/trees/cactus*', ['fever_tree_bark'], `${CODED}. Costillas, areolas y espinas dibujadas sobre el escaneo; impostores hechos con el modelo`),
   { ...scanned('models/trees/dry_shrub*', ['pine_bark'], `${CODED}. Ramitas dibujadas por código, con las hojas escaneadas; impostores hechos con el modelo`), origin: `${ph('pine_bark')} · ${acg('LeafSet024')}`, author: 'Dimitrios Savva, ambientCG' },
-  ...REEMPLAZOS_CREDITOS,
+  scanned('models/rocks/rock_*.glb', ['rock_moss_set_02'], REDUCED),
+  ...VARIANTES.map((variant): Credit => {
+    const { titulo, pagina, autor, licencia } = originalOf(variant)
+    return {
+      pattern: variant.target, origin: `«${titulo}» ${pagina}`, author: autor, license: licencia === 'CC0 1.0' ? CC0 : CC_BY,
+      changes: 'Original llevado a la medida de la piedra del juego; normales suavizadas, tres niveles, texturas reducidas a WebP y Meshopt (tools/assets/src/externo.ts)',
+    }
+  }),
   scanned('models/rocks/*_node.glb', ['rock_moss_set_02'], `${REDUCED}; veta agregada por código`),
   scanned('models/weapons/pistol.glb', ['service_pistol'], 'Una sola malla, girada y centrada en la empuñadura, WebP y Meshopt'),
   scanned('models/weapons/hatchet.glb', ['rock_09', 'rough_wood', 'fabric_leather_02'], `${CODED}. Cabeza: escaneo deformado`),
@@ -454,17 +416,15 @@ export const CREDITS: readonly Credit[] = [
   ...GARMENTS.map((name): Credit => ({ ...garmentOrigin(name), pattern: `models/weapons/${name}.glb`, changes: 'La prenda de `models/player/clothes.glb` en miniatura, para llevarla en la mano; WebP y Meshopt' })),
   ...GARMENTS.map((name): Credit => ({ ...garmentOrigin(name), pattern: `icons/${name}.webp`, changes: DRAWN })),
   { pattern: 'icons/berries.webp', origin: OWN, author: 'AMON', license: CC0, changes: DRAWN },
-  ...RENDERED_ICONS.filter((name) => !OLD_ICONS.includes(name) && !(ARM_ICONS as readonly string[]).includes(name) && name !== 'berries' && name !== 'homemade_bomb' && name !== 'explosive_charge' && !(GARMENTS as readonly string[]).includes(name)).map((name) => scanned(`icons/${name}.webp`, itemSources(iconModel(name)), DRAWN)),
-  { pattern: 'icons/homemade_bomb.webp', origin: '«Time Bomb» https://sketchfab.com/models/0f5deb2dcbd9416dac3b72a3fd85d054', author: 'barism09', license: CC_BY, changes: 'Ícono dibujado con el modelo adaptado del explosivo (tools/assets/src/icons-page.ts), fondo transparente, 128 px, WebP' },
-  { pattern: 'icons/explosive_charge.webp', origin: '«Makeshift C-4 Explosive» https://sketchfab.com/models/b72abe326c5d4bc5affe67e41edb88ad', author: 'lion.gelders', license: CC_BY, changes: 'Ícono dibujado con el modelo adaptado del explosivo (tools/assets/src/icons-page.ts), fondo transparente, 128 px, WebP' },
+  ...RENDERED_ICONS.filter((name) => !OLD_ICONS.includes(name) && !(ARM_ICONS as readonly string[]).includes(name) && name !== 'berries' && !(GARMENTS as readonly string[]).includes(name)).map((name) => scanned(`icons/${name}.webp`, itemSources(iconModel(name)), DRAWN)),
   ...BLOOD_ICONS.map((name): Credit => ({
     pattern: `icons/${name}.webp`, origin: OWN, author: 'AMON', license: CC0, changes: 'Modelado, pintado y dibujado por código en Blender (tools/assets/blender/animal_icons.py), 128 px, WebP',
   })),
-  ...CLIFFS.filter((name) => !ACANTILADOS.some((variant) => variant.target === `models/wild/${name}.glb`)).map((name): Credit => ({
+  ...CLIFFS.map((name): Credit => ({
     pattern: `models/wild/${name}.glb`, origin: `https://github.com/maxliebscher/GeoloJS · ${ph('marble_cliff_02')}`, author: 'Max Liebscher (forma); Amal Kumar (textura)', license: CC0,
-    changes: 'Forma calculada con GeoloJS, un generador con código MIT (© 2026 Max Liebscher) que se baja y no se copia acá (tools/assets/src/cliffs.ts), llevada a la medida del juego, con la roca del terreno proyectada y capas, grietas y líquen por código (tools/assets/src/blender/wild.py); no usa las texturas ni las fotos de GeoloJS. Tres niveles, WebP y Meshopt',
+    changes: 'Forma calculada con GeoloJS, un generador con código MIT (© 2026 Max Liebscher) que se baja y no se copia acá (tools/assets/src/cliffs.ts), llevada a la medida del juego, con la roca del terreno proyectada y capas, grietas y líquen por código (tools/assets/blender/wild.py); no usa las texturas ni las fotos de GeoloJS. Tres niveles, WebP y Meshopt',
   })),
-  ...Object.entries(WILD).filter(([name]) => !CLIFFS.includes(name) && !REEMPLAZADOS_WILD.has(name)).map(([name, { scans, tiles }]) => scanned(`models/wild/${name}.glb`, [...scans, ...tiles],
+  ...Object.entries(WILD).filter(([name]) => !CLIFFS.includes(name)).map(([name, { scans, tiles }]) => scanned(`models/wild/${name}.glb`, [...scans, ...tiles],
     tiles.length > 0
       ? 'Geometría, desgaste y lámina hechos por código en este repo (tools/assets/blender/wild.py), con las texturas y los escaneos del origen proyectados y recoloreados; tres niveles, WebP y Meshopt'
       : 'Varios escaneos unidos y deformados a la medida del juego (tools/assets/blender/wild.py), horneados en una lámina, llevados al gris de las otras rocas y con liquen por código; tres niveles, WebP y Meshopt')),
