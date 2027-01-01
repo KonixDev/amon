@@ -131,10 +131,11 @@ def petrify(rgb, rough, normal, known, place, facing, sky):
     tile = linear(pixels(tile)[..., :3]).astype(np.float32)
     p, n, ao = place[known], facing[known], np.clip(sky[known], 0, 1)
     n = n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-5)
-    color = weathered(unlit(rgb[known], n), p, n, ao, STONE["grey"], STONE["keep"])
+    color = weathered(unlit(rgb[known], n), p, n, ao, STONE["grey"], STONE["keep"], STONE["contrast"])
     broad, fine = luma(cast(tile, p, n, 2.6)), luma(cast(tile, p, n, 0.95, shift=0.31))
     grit = np.clip(broad / broad.mean() * 0.5 + fine / fine.mean() * 0.5, 0.35, 2.2)
-    rgb[known] = np.clip(color * np.power(grit, STONE["grain"])[:, None], 0.004, 0.8)
+    color = color * np.power(grit, STONE["grain"])[:, None]
+    rgb[known] = np.clip(color * STONE["level"] / color.mean() if "level" in STONE else color, 0.004, 0.8)
     height = np.zeros(known.shape, np.float32)
     height[known] = 0.014 * STONE["grain"] * (grit - 1)
     du, dv = slope(height, place, known)
@@ -162,7 +163,7 @@ for mat in high.data.materials:
 for low in lows:
     only(low)
     bpy.ops.mesh.customdata_custom_splitnormals_clear()
-    kit.shade(low, 50)
+    kit.shade(low, STONE["crease"] if STONE else 50)
     low.data.materials.clear()
     low.data.materials.append(material(NAME))
 unwrap(lows)

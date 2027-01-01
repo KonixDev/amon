@@ -119,9 +119,11 @@ function depthOf(position: Float32Array, index: ArrayLike<number>, x0: number, c
 
 /**
  * Las cajas que mejor siguen una malla: se la parte en franjas a lo ancho y cada franja en tramos a lo alto, eligiendo los cortes
- * que dejan menos error. Dejar roca sin caja cuesta el triple que frenar donde no hay.
+ * que dejan menos error. Dejar roca sin caja cuesta el triple que frenar donde no hay. Cada caja tiene un precio, que sube de a
+ * `step` desde `first` hasta que entran en `MOST_BOXES`: con pasos chicos se aprovechan todas.
+ * `near`: cuánto más pesa lo que alcanza una persona.
  */
-export function fitBoxes(position: Float32Array, index: ArrayLike<number>): CliffFit {
+export function fitBoxes(position: Float32Array, index: ArrayLike<number>, { first = 2.5, step = 1.4, near = 3 }: { first?: number; step?: number; near?: number } = {}): CliffFit {
   let [x0, x1, top, bottom] = [Infinity, -Infinity, -Infinity, Infinity]
   for (let i = 0; i < position.length; i += 3) {
     x0 = Math.min(x0, position[i]!); x1 = Math.max(x1, position[i]!)
@@ -129,11 +131,11 @@ export function fitBoxes(position: Float32Array, index: ArrayLike<number>): Clif
   }
   const columns = Math.ceil((x1 - x0) / CELL), rows = Math.ceil(top / CELL)
   const { front, back } = depthOf(position, index, x0, columns, rows)
-  // Sumas acumuladas por rectángulo: peso, roca, frente, frente², dorso y dorso². Lo que alcanza una persona pesa el triple.
+  // Sumas acumuladas por rectángulo: peso, roca, frente, frente², dorso y dorso². Lo que alcanza una persona pesa más.
   const sums = Array.from({ length: 6 }, () => new Float64Array((columns + 1) * (rows + 1)))
   const at = (i: number, k: number): number => i * (rows + 1) + k
   for (let i = 0; i < columns; i++) for (let k = 0; k < rows; k++) {
-    const w = (k + 0.5) * CELL < REACH ? 3 : 1, f = front[i * rows + k]!, b = back[i * rows + k]!, solid = f === f
+    const w = (k + 0.5) * CELL < REACH ? near : 1, f = front[i * rows + k]!, b = back[i * rows + k]!, solid = f === f
     const one = [w, solid ? w : 0, solid ? w * f : 0, solid ? w * f * f : 0, solid ? w * b : 0, solid ? w * b * b : 0]
     sums.forEach((sum, n) => { sum[at(i + 1, k + 1)] = one[n]! + sum[at(i, k + 1)]! + sum[at(i + 1, k)]! - sum[at(i, k)]! })
   }
@@ -169,8 +171,8 @@ export function fitBoxes(position: Float32Array, index: ArrayLike<number>): Clif
     for (let i = columns; i > 0; i = cut[i]!) out.push(...picked[i]!)
     return out.reverse()
   }
-  let runs = solve(2.5)
-  for (let price = 3.5; runs.length > MOST_BOXES; price *= 1.4) runs = solve(price)
+  let runs = solve(first)
+  for (let price = first * step; runs.length > MOST_BOXES; price *= step) runs = solve(price)
   const boxes = runs.map(([i0, i1, k0, k1]): CliffBox => {
     const solid = total(1, i0, i1, k0, k1), f = total(2, i0, i1, k0, k1) / solid, b = total(4, i0, i1, k0, k1) / solid
     const low = k0 === 0 ? bottom * 0.9 : k0 * CELL
@@ -189,6 +191,28 @@ export function fitBoxes(position: Float32Array, index: ArrayLike<number>): Clif
   return { boxes, gap: gap / Math.max(seen - bare, 1), bare: bare / Math.max(seen, 1), ghost: ghost / Math.max(hit, 1) }
 }
 
+/** Las filas de `blood/sim/variant_cliffs.blood`: las cajas de cada pieza de `variantes.ts`. Falla si la roca se atraviesa o frena de más. */
+export function cliffVariantsSource(all: readonly { kind: string; look: number; target: string; fit: CliffFit }[]): string {
+  const start = (row: number): number => all.slice(0, row).reduce((sum, { fit }) => sum + fit.boxes.length, 0)
+  const real = (v: number): string => (Math.round(v * 100) / 100 || 0).toFixed(2)
+  for (const { target, fit } of all) if (!follows(fit)) throw new Error(`${target}: el choque no sigue a la roca (frente ${fit.gap.toFixed(2)}, sin choque ${fit.bare.toFixed(2)}, de más ${fit.ghost.toFixed(2)})`)
+  return `/// Generado por \`tools/assets/src/cliffs.ts\` con las mallas de las variantes: no se toca a mano.
+namespace amon.sim
+
+/// Objeto, número de dibujo, y desde dónde hasta dónde van sus cajas.
+priv const CLIFF_LOOK_SPANS: [[u64; 4]; ${all.length}] = [
+${all.map(({ kind, look, fit }, i) => `    [amon.worldgen.PropKind.${kind}.to_u64(), ${look}, ${start(i)}, ${start(i) + fit.boxes.length}],`).join('\n')}
+]
+/// Como \`CLIFF_BOXES\`.
+priv const CLIFF_LOOK_BOXES: [[f64; 6]; ${start(all.length)}] = [
+${all.map(({ target, fit }) => `    // ${target}\n${fit.boxes.map((row) => `    [${row.map(real).join(', ')}],`).join('\n')}`).join('\n')}
+]
+`
+}
+
+/** Metros entre el frente que se ve y el que frena, parte de la roca sin choque y parte del choque sin roca que se admiten. */
+export const follows = ({ gap, bare, ghost }: CliffFit): boolean => gap <= 0.25 && bare <= 0.08 && ghost <= 0.12
+
 /** Mide las cajas de choque sobre el `LOD0` que dejó Blender y las escribe para el juego. Falla si la roca se atraviesa o frena de más. */
 export async function writeCliffBoxes(dir: string): Promise<void> {
   if (!CLIFFS.every((name) => existsSync(join(dir, `${name}.glb`)))) return
@@ -201,7 +225,7 @@ export async function writeCliffBoxes(dir: string): Promise<void> {
     const fit = fitBoxes(position, index)
     const percent = (v: number): string => `${(v * 100).toFixed(1)} %`
     console.log(`${name}: ${fit.boxes.length} cajas; frente a ${fit.gap.toFixed(2)} m, sin choque ${percent(fit.bare)}, choque de más ${percent(fit.ghost)}`)
-    if (fit.gap > 0.25 || fit.bare > 0.08 || fit.ghost > 0.12) throw new Error(`${name}: el choque no sigue a la roca`)
+    if (!follows(fit)) throw new Error(`${name}: el choque no sigue a la roca`)
     all.push(fit.boxes)
   }
   const real = (v: number): string => (Math.round(v * 100) / 100).toFixed(2)

@@ -42,6 +42,12 @@ export interface StoneLook {
   keep?: number
   /** Cuánto se le nota la veta del terreno: repone el detalle fino que la foto no alcanza. */
   grain?: number
+  /** Cuánto se separa lo claro de lo oscuro: 1, como en la foto. */
+  contrast?: number
+  /** Brillo medio final, lineal, para que dos piezas de una misma pared salgan iguales. */
+  level?: number
+  /** Desde qué ángulo un pliegue se sombrea partido. */
+  crease?: number
 }
 
 export interface ExternalOptions {
@@ -62,6 +68,11 @@ export interface ExternalOptions {
   skirt?: number
   /** Le falta un lado entero, hasta arriba: `skirt` cuelga de todo el borde y llega hasta el suelo. */
   open?: boolean
+  /**
+   * Un acantilado, que es un escaneo de una sola cara: el frente (-Z) queda como está, las puntas y el borde de arriba se doblan
+   * hacia la ladera, y de todo el borde sale una pared hacia atrás, con el dorso tapado. `deep`: metros de fondo en total.
+   */
+  facade?: { deep: number; bend?: number }
   /** Topes de triángulos de LOD0, LOD1 y LOD2. */
   limits: readonly number[]
   /** Lado máximo de textura, por defecto 1024. */
@@ -187,7 +198,7 @@ function piecesIn(chunk: Chunk, within: Box): Chunk {
 }
 
 /** Gira, recorta, y con una sola escala deja el objeto en metros, centrado y apoyado en el piso. */
-function stand(chunks: readonly Chunk[], { size, even = false, turn = [], trim, flat = Infinity, sink = 0, skirt = 0 }: ExternalOptions): Chunk[] {
+function stand(chunks: readonly Chunk[], { size, even = false, turn = [], trim, flat = Infinity, sink = 0, skirt = 0, facade: wall }: ExternalOptions): Chunk[] {
   const spin = new Matrix4()
   for (const [axis, degrees] of turn) spin.premultiply(new Matrix4().makeRotationAxis(new Vector3(+(axis === 'x'), +(axis === 'y'), +(axis === 'z')), degrees * Math.PI / 180))
   const at = new Vector3()
@@ -198,7 +209,7 @@ function stand(chunks: readonly Chunk[], { size, even = false, turn = [], trim, 
     at.toArray(position, i)
   }
   const cut = trim ? chunks.map((chunk) => keepFaces(chunk, (t) => inside(trim, [0, 1, 2].map((k) => [0, 1, 2].reduce((sum, v) => sum + chunk.position[chunk.index[t + v]! * 3 + k]! / 3, 0))))) : [...chunks]
-  const kept = trim || skirt > 0 ? swept(cut) : cut
+  const kept = trim || skirt > 0 || wall ? swept(cut) : cut
   const [min, max] = [[Infinity, Infinity, Infinity], [-Infinity, -Infinity, -Infinity]]
   for (const { position, index } of kept) for (const i of index) for (let k = 0; k < 3; k++) {
     min[k] = Math.min(min[k]!, position[i * 3 + k]!)
@@ -248,11 +259,8 @@ function swept(chunks: readonly Chunk[]): Chunk[] {
   return chunks.map((chunk, c) => keepFaces(chunk, (t) => faces.get(root(at[c]![chunk.index[t]!]!))! >= least))
 }
 
-/** Parte del alto desde la que un borde suelto ya no es el fondo, sino un agujero del escaneo. */
-const SKIRT_TOP = 0.4
-
-/** Le cuelga al borde de abajo una pared de `depth` metros, pintada como el borde; con `open`, a todo el borde y hasta el suelo. */
-function hem(chunks: readonly Chunk[], depth: number, open: boolean): Chunk[] {
+/** Cuántas caras comparte cada arista (`times`; 1 es un borde suelto) y entre qué alturas van. */
+function rims(chunks: readonly Chunk[]): { times: Map<string, number>; name: (c: Chunk, i: number) => string; edge: (a: string, b: string) => string; low: number; high: number } {
   const [name, edge] = [(c: Chunk, i: number): string => [0, 1, 2].map((k) => Math.round(c.position[i * 3 + k]! * 1e4)).join(), (a: string, b: string): string => (a < b ? `${a};${b}` : `${b};${a}`)]
   const times = new Map<string, number>()
   let [low, high] = [Infinity, -Infinity]
@@ -264,27 +272,111 @@ function hem(chunks: readonly Chunk[], depth: number, open: boolean): Chunk[] {
       low = Math.min(low, y); high = Math.max(high, y)
     }
   }
-  const top = open ? Infinity : low + (high - low) * SKIRT_TOP
+  return { times, name, edge, low, high }
+}
+
+/** Parte del alto desde la que un borde suelto ya no es el fondo, sino un agujero del escaneo. */
+const SKIRT_TOP = 0.4
+
+/** Hasta cuántos metros del marco se estira un borde dentado para que quede derecho. */
+const STRAIGHT = 0.6
+
+/** El borde de un recorte queda dentado, y cerrado hacia atrás sale lleno de pliegues: se lo lleva al marco recto de la cara. */
+function square(chunks: readonly Chunk[]): void {
+  const { times, name, edge } = rims(chunks)
+  const loose = new Set<string>()
+  const [min, max] = [[Infinity, Infinity], [-Infinity, -Infinity]] as [number[], number[]]
+  for (const chunk of chunks) for (let t = 0; t < chunk.index.length; t += 3) for (let k = 0; k < 3; k++) {
+    const [a, b] = [name(chunk, chunk.index[t + k]!), name(chunk, chunk.index[t + (k + 1) % 3]!)]
+    if (times.get(edge(a, b)) === 1) { loose.add(a); loose.add(b) }
+    for (const axis of [0, 1]) {
+      const v = chunk.position[chunk.index[t + k]! * 3 + axis]!
+      min[axis] = Math.min(min[axis]!, v); max[axis] = Math.max(max[axis]!, v)
+    }
+  }
+  for (const chunk of chunks) {
+    const moved = Array.from({ length: chunk.position.length / 3 }, (_, i) => loose.has(name(chunk, i)))
+    for (const [i, yes] of moved.entries()) {
+      if (!yes) continue
+      const sides = [0, 1].flatMap((axis) => [min[axis]!, max[axis]!].map((to) => ({ axis, to, far: Math.abs(chunk.position[i * 3 + axis]! - to) }))).sort((a, b) => a.far - b.far)
+      // En una esquina, a los dos lados.
+      for (const { axis, to, far } of sides.slice(0, 2)) if (far < (axis === sides[0]!.axis && to === sides[0]!.to ? STRAIGHT : STRAIGHT / 4)) chunk.position[i * 3 + axis] = to
+    }
+  }
+}
+
+/** Dobla las puntas y la cima de una fachada hacia atrás, cada vez más cerca del borde: el canto queda adentro de la ladera. */
+function curl(chunks: readonly Chunk[], deep: number, bend: number): void {
+  let [x0, x1, top, bottom] = [Infinity, -Infinity, -Infinity, Infinity]
+  for (const { position, index } of chunks) for (const i of index) {
+    x0 = Math.min(x0, position[i * 3]!); x1 = Math.max(x1, position[i * 3]!)
+    bottom = Math.min(bottom, position[i * 3 + 1]!); top = Math.max(top, position[i * 3 + 1]!)
+  }
+  const ease = (v: number): number => { const t = Math.min(Math.max(v, 0), 1); return t * t * (3 - 2 * t) }
+  for (const { position } of chunks) for (let i = 0; i < position.length; i += 3) {
+    const [x, y] = [position[i]!, position[i + 1]!]
+    const side = ease((Math.abs(x - (x0 + x1) / 2) / ((x1 - x0) / 2) - 0.56) / 0.44), over = ease(((y - bottom) / (top - bottom) - 0.74) / 0.26)
+    position[i + 2] = position[i + 2]! + Math.max(side, over * 0.7) * bend * deep
+    position[i + 1] = y - (y - bottom) * side * 0.16
+  }
+}
+
+/** Cuánto queda del ancho y del alto en el dorso de una fachada: baja y se angosta, y del lado de la loma no asoma una caja. */
+const BEHIND = [0.84, 0.58] as const
+
+/** Le cuelga al borde de abajo una pared de `depth` metros, pintada como el borde; con `open`, a todo el borde y hasta el suelo; con `back`, a todo el borde y hacia atrás, hasta `z = back`. */
+function hem(chunks: readonly Chunk[], depth: number, { back, open = false }: { back?: number; open?: boolean } = {}): Chunk[] {
+  const { times, name, edge, low, high } = rims(chunks)
+  const top = open || back !== undefined ? Infinity : low + (high - low) * SKIRT_TOP
   return chunks.map((chunk) => {
     const [position, normal, uv, index] = [[...chunk.position], [...chunk.normal], [...chunk.uv], [...chunk.index]]
     for (let t = 0; t < chunk.index.length; t += 3) for (let k = 0; k < 3; k++) {
       const [a, b] = [chunk.index[t + k]!, chunk.index[t + (k + 1) % 3]!]
       if (times.get(edge(name(chunk, a), name(chunk, b))) !== 1 || Math.max(chunk.position[a * 3 + 1]!, chunk.position[b * 3 + 1]!) > top) continue
-      const [dx, dz] = [chunk.position[b * 3]! - chunk.position[a * 3]!, chunk.position[b * 3 + 2]! - chunk.position[a * 3 + 2]!]
+      const [dx, dy, dz] = [0, 1, 2].map((n) => chunk.position[b * 3 + n]! - chunk.position[a * 3 + n]!) as [number, number, number]
       // Recorrido al revés que la cara de la que cuelga, mira para el mismo lado que ella.
-      const length = Math.hypot(dx, dz)
+      const out = back === undefined ? [-dz, 0, dx] : [-dy, dx, 0], length = Math.hypot(...out)
       if (length < 1e-6) continue
       const at = position.length / 3
       for (const [i, far] of [[a, 0], [b, 0], [a, 1], [b, 1]] as const) {
+        const z = chunk.position[i * 3 + 2]!
         const y = chunk.position[i * 3 + 1]!
-        position.push(chunk.position[i * 3]!, far ? (open ? low : y) - depth : y, chunk.position[i * 3 + 2]!)
-        normal.push(-dz / length, 0, dx / length)
+        if (back !== undefined && far) position.push(chunk.position[i * 3]! * BEHIND[0], low + (y - low) * BEHIND[1], Math.max(back, z))
+        else position.push(chunk.position[i * 3]!, far ? (open ? low : y) - depth : y, z)
+        normal.push(out[0]! / length, out[1]! / length, out[2]! / length)
         uv.push(chunk.uv[i * 2]!, chunk.uv[i * 2 + 1]!)
       }
       index.push(at + 1, at, at + 2, at + 1, at + 2, at + 3)
+      if (back === undefined) continue
+      // El dorso, plano: del lado de atrás nunca se ve a través.
+      const middle = position.length / 3
+      position.push(0, low + (high - low) * BEHIND[1] / 2, back)
+      normal.push(0, 0, 1)
+      uv.push(0, 0)
+      index.push(at + 3, at + 2, middle)
     }
     return { material: chunk.material, position: new Float32Array(position), normal: new Float32Array(normal), uv: new Float32Array(uv), index: new Uint32Array(index) }
   })
+}
+
+/** Qué parte de la cara queda por delante del frente, y cuánto asoma de lo que se pasa: si mandara la punta más salida, el resto de la pared quedaría adentro de la ladera. */
+const AHEAD = 0.2
+const POKE = 0.35
+
+/** El frente queda a medio fondo del origen, como las piezas de siempre (`cliff_size`). */
+function facade(chunks: readonly Chunk[], { deep, bend = 0.45 }: NonNullable<ExternalOptions['facade']>): Chunk[] {
+  square(chunks)
+  const face = chunks.flatMap(({ position, index }) => Array.from(index, (i) => position[i * 3 + 2]!)).sort((a, b) => a - b)
+  const front = face[Math.floor(face.length * AHEAD)]!
+  let out = 0
+  for (const { position } of chunks) for (let i = 2; i < position.length; i += 3) {
+    const z = position[i]! - front
+    position[i] = z < 0 ? z * POKE : z
+    out = Math.min(out, position[i]!)
+  }
+  curl(chunks, deep, bend)
+  for (const { position } of chunks) for (let i = 2; i < position.length; i += 3) position[i] = Math.min(position[i]! - out - deep / 2, deep / 2)
+  return hem(chunks, 0, { back: deep / 2 })
 }
 
 /** Junta los pedazos de un mismo material y deja una sola vez cada punto igual en lugar, normal y UV. Los que difieren en algo son una costura, y siguen separados. */
@@ -385,7 +477,7 @@ async function bakeExternal(chunks: readonly Chunk[], seen: readonly Chunk[], ta
   for (const [i, level] of shapes(chunks, options.limits).entries()) addMesh(doc, `LOD${i}`, [level], () => bare)
   const source = join(raw, 'original.glb')
   await new NodeIO().write(source, doc)
-  await runBlender('scan.py', [source, raw, name, String(side), String(reach), tint.join(','), JSON.stringify(stone ? { grey: 0.225, keep: 0.3, grain: 0.6, ...stone, tile: await textureMap('marble_cliff_02', 'Diffuse', '2k') } : null)])
+  await runBlender('scan.py', [source, raw, name, String(side), String(reach), tint.join(','), JSON.stringify(stone ? { grey: 0.225, keep: 0.3, grain: 0.6, contrast: 1.25, crease: 50, ...stone, tile: await textureMap('marble_cliff_02', 'Diffuse', '2k') } : null)])
   await pack()
 }
 
@@ -396,9 +488,9 @@ export async function packExterno(source: string, target: string, options: Exter
   modernPaint(original)
   const all = collect(original, pick)
   const placed = stand(pick.within ? all.map((chunk) => piecesIn(chunk, pick.within!)) : all, options)
-  const chunks = options.skirt ? hem(placed, options.skirt, options.open ?? false) : placed
+  const chunks = options.facade ? facade(placed, options.facade) : options.skirt ? hem(placed, options.skirt, { open: options.open ?? false }) : placed
   const name = target.split('/').pop()!.replace(/\.glb$/, '')
-  if (options.bake) return bakeExternal(chunks, options.open ? placed : chunks, target, name, options, options.bake)
+  if (options.bake) return bakeExternal(chunks, options.facade || options.open ? placed : chunks, target, name, options, options.bake)
   const materials = new Set(chunks.map(({ material }) => material))
   if (materials.size > 1) throw new Error(`${name}: ${materials.size} materiales; el juego dibuja uno por modelo, hay que hornearlo (\`bake\`)`)
 

@@ -21,6 +21,10 @@ generado, los `PropKind` y el protocolo no cambian.
 | Piedra grande | `rock_large_1` Gray Big Rock · `rock_large_2` Namaqualand Boulder 02 · `rock_large_3` Boulder 01 | 3,3 a 3,5 m | propio |
 | Piedra mediana | `rock_medium_1` Rock Stone 11 · `_2` Namaqualand Boulder 05 · `_3` Namaqualand Boulder 06 · `_4` Rock Moss Set 02 (la pieza que no usaba otra piedra) · `_5` y `_6` Rocks Set Stone Collection, dos de sus cinco | 1,7 a 2 m | propio |
 | Piedra chica | `rock_small_1` Rock 07 · `_2` Rock 17 · `_3` Rock 09 · `_4` Stone 01 | 1 m | el de la piedra |
+| Acantilado de pizarra | `cliff_slate_1` y `_2` Mountainside, dos recortes | 7,6 m de ancho | propio |
+| Acantilado de capas | `cliff_beds_1` Rock Face 01 · `_2` Rock Face 02 · `_3` Rock Wall Scan · `_4` Coastal Cliff 01 | 7,6 m | propio |
+| Lomo de bloques | `cliff_blocks_1` Cliffs, de DJMaesen: la torre | 4,8 m de alto | propio |
+| Hueco en la pared | `cliff_alcove_1` la misma torre, de otro lado y más grande | 5,4 m | propio |
 
 Las piedras van a una sola escala, pero no siempre a la del original: Rock 07, Rock 09 y Stone 01 son cascotes de 15 a 32 cm y el mundo no
 tiene un objeto tan chico; las agujas son peñascos de 1,2 y 1,5 m. El grano fino lo repone la veta del terreno (`StoneLook`).
@@ -34,6 +38,16 @@ Y las cuatro armas de fuego nuevas (abajo).
 | Cliff Rock Boulder Field | Un anfiteatro entero con una sola lámina de 1024: a cada bloque le tocan unos pocos píxeles |
 | Rock Pile Scan Dry 1 | Montones de 30 cm de alto: en una ladera quedan enterrados, y levantados se les ve el corte. Horneado iba bien de color |
 | Free_cliff_rock, Mossy Beach Boulder, Rock (17) de mohamedhussien | No se pueden bajar (abajo) |
+
+### Acantilados que no entraron
+
+| Original | Por qué |
+| --- | --- |
+| Azure Window | El cliente quiere un arco con hueco y este escaneo no lo tiene: `sea_arch` sigue como estaba. Como pared tampoco sirve: 340 m en una lámina de 1024 |
+| Cliff, de DJMaesen | Una sola pieza de 25 × 27 m y 10 de alto, en S: entera queda de 2,6 m de alto, y cortada deja caras abiertas que en la cantera se ven |
+| White Cliffs of Dover | 37 m de costa en una lámina de 1024: un recorte de 8 m queda liso, con el mar pegado al pie |
+| Projet Aaron, Rock Wall collection | Módulos de 1,7 m con los bordes pintados de claro; a los 7,6 m de una pieza se ven dibujados, no de piedra |
+| Cliff Face, Modular Coastal Cliff Wall, Alaskan Cliff Rock 9 | No se pueden bajar (abajo) |
 
 ### Elegidos de autos, camionetas, botes, barriles, postes y chatarra que no entraron
 
@@ -85,6 +99,8 @@ entonces tenía cinco problemas, que el de hoy no repite (`tools/assets/test/ext
    - Piedras: `bake: { stone: {} }` las lleva al gris, el liquen, la humedad y la veta de las del mundo. `skirt` les cierra el fondo; `open`,
      el lado que al escaneo le falta; `even` las centra por lo que asoma. Su choque (cilindros), la bola donde se apoyan las marcas de golpe
      y la zona del punto marcado se miden solos en la malla (`stones.ts` → `blood/sim/variant_rocks.blood` y `blood/nature/variant_balls.blood`).
+   - Acantilados: `facade` toma un escaneo de una sola cara, le dobla las puntas y la cima hacia la ladera y le cierra los costados y el dorso;
+     `cliff_size` (`blood/worldgen/cliffs.blood`) dice cuánto tiene que medir. Sus cajas salen a `blood/sim/variant_cliffs.blood`.
    - `boxes`: su choque, si no entra en el de su base. Sale a `blood/sim/variant_boxes.blood`, y una prueba mide que las cajas sigan a la
      malla. Cambia el choque: cliente y servidor se actualizan juntos.
 2. `AMON_ASSETS_SOLO=<nombre> bun tools/assets/src/build.ts variantes` (con `AMON_ASSETS_ANOTAR=1` la primera vez),

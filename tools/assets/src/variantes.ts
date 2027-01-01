@@ -5,6 +5,7 @@
  */
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { type CliffFit, cliffVariantsSource, fitBoxes } from './cliffs.ts'
 import { ELEGIDOS, OBJAVERSE_GLBS, type Elegido } from './elegidos.ts'
 import { type ExternalOptions, packExterno } from './externo.ts'
 import { ASSETS_DIR, CACHE_DIR, REPO_DIR } from './paths.ts'
@@ -22,6 +23,8 @@ export interface Variante {
   /** Archivo final dentro de `assets/`. */
   target: string
   make: ExternalOptions
+  /** A qué tamaño de textura se baja de Poly Haven, si no es el de siempre. */
+  scan?: '4k'
   /** Su choque, cuando no es el de la base. Las piedras no lo escriben: se mide en la malla (`stones.ts`). */
   boxes?: readonly VariantBox[]
 }
@@ -33,6 +36,10 @@ const VEHICLE = [9000, 2200, 450]
 const HUGE = { limits: [5000, 1200, 250], textureSize: 1536, quality: 40, skirt: 0.6, bake: { reach: 0.08, stone: {} } } as const
 const STONE = { limits: [4000, 1000, 220], quality: 44, skirt: 0.4, bake: { reach: 0.035, stone: {} } } as const
 const PEBBLE = { limits: [2200, 600, 140], quality: 44, skirt: 0.15, bake: { reach: 0.02, stone: {} } } as const
+
+/** Acantilados: los topes, el gris y el fondo de los de siempre (`wild.ts`). `FACE`: un escaneo de una sola cara. */
+const CLIFF = { limits: [5000, 1300, 280], textureSize: 1536, quality: 38, bake: { reach: 0.12, stone: { grey: 0.182, keep: 0.16, grain: 0.8, contrast: 0.8, level: 0.15, crease: 80 } } } as const
+const FACE = { ...CLIFF, size: { axis: 'x', meters: 7.6 }, facade: { deep: 4 } } as const
 
 /** Las mismas que dibuja el juego, y en el mismo orden: una prueba compara las dos listas. */
 export const VARIANTES: readonly Variante[] = [
@@ -116,6 +123,43 @@ export const VARIANTES: readonly Variante[] = [
     id: 'f9c05a8914a04b6aa3417d4a8db17c85', base: 'slab', target: 'models/wild/variants/slab_1.glb',
     make: { ...HUGE, trim: { min: [-1.35, -9, -9], max: [9, 9, 2.35] }, even: true, size: { axis: 'x', meters: 6.2 }, sink: 0.85, skirt: 0.3, open: true },
   },
+  // Dos recortes de una ladera de 10 m, a su medida: capas paradas, como las de la pizarra.
+  {
+    id: 'mountainside', base: 'cliff_slate', target: 'models/wild/variants/cliff_slate_1.glb',
+    make: { ...FACE, turn: [['y', 180]], trim: { min: [-3.9, 0.9, -9], max: [3.9, 7.2, 9] }, sink: 0.9 },
+  },
+  {
+    id: 'mountainside', base: 'cliff_slate', target: 'models/wild/variants/cliff_slate_2.glb',
+    make: { ...FACE, turn: [['y', 180]], trim: { min: [-3.9, 3.9, -9], max: [3.9, 10.1, 9] }, sink: 0.9 },
+  },
+  // Las dos «Rock Face» son lajas acostadas a 45°: van más paradas. De la primera, lo que está debajo de la cornisa.
+  {
+    id: 'rock_face_01', base: 'cliff_beds', target: 'models/wild/variants/cliff_beds_1.glb',
+    make: { ...FACE, turn: [['y', 180], ['x', -32]], trim: { min: [-2.3, 0.35, -9], max: [1.4, 3, 9] }, sink: 0.5 },
+  },
+  {
+    id: 'rock_face_02', base: 'cliff_beds', target: 'models/wild/variants/cliff_beds_2.glb',
+    make: { ...FACE, turn: [['y', 180], ['x', -28], ['y', 15]], trim: { min: [-0.7, 0.72, -9], max: [1.9, 2.6, 9] }, sink: 0.45 },
+  },
+  // 7,8 m del medio de una pared de 15, a su medida.
+  {
+    id: '166ad4fc797c4289ae20e665e3b6a1d0', base: 'cliff_beds', target: 'models/wild/variants/cliff_beds_3.glb',
+    make: { ...FACE, turn: [['y', 180]], trim: { min: [-4.2, 8.1, -9], max: [3.6, 14.1, 9] }, sink: 0.9 },
+  },
+  // 8 de los 92 m de un acantilado de costa, a su medida: por eso la foto de 4K.
+  {
+    id: 'coastal_cliff_01', base: 'cliff_beds', target: 'models/wild/variants/cliff_beds_4.glb', scan: '4k',
+    make: { ...FACE, turn: [['y', 180]], trim: { min: [-4, 0, -9], max: [4, 6.2, 9] }, sink: 0.9 },
+  },
+  // La torre de bloques de DJMaesen, a un tercio de los 16 m del original. Entera: alrededor de la cantera van sueltos y se los ve de todos lados.
+  {
+    id: '14fe5023840146179c8515093e88fae0', base: 'cliff_blocks', target: 'models/wild/variants/cliff_blocks_1.glb',
+    make: { ...CLIFF, pick: { nodes: ['cliff3_cliff2_0'] }, turn: [['y', 60]], size: { axis: 'y', meters: 5.3 }, sink: 0.5, skirt: 0.3 },
+  },
+  {
+    id: '14fe5023840146179c8515093e88fae0', base: 'cliff_alcove', target: 'models/wild/variants/cliff_alcove_1.glb',
+    make: { ...CLIFF, pick: { nodes: ['cliff3_cliff2_0'] }, turn: [['y', 180]], size: { axis: 'x', meters: 5.4 }, sink: 0.6, skirt: 0.3 },
+  },
   // Un Mercedes «Ponton» escaneado entre la maleza: 4,46 m, y 4,7 con las ramas. El recorte le saca el piso.
   {
     id: 'b288c431e9a54e9b9c4c80ca466231ca', base: 'car', target: 'models/wild/variants/car_1.glb',
@@ -178,8 +222,8 @@ export function originalOf(variant: Variante): Elegido {
   return entry
 }
 
-async function sourceOf({ id, fuente }: Elegido, make: ExternalOptions): Promise<string> {
-  if (fuente.tipo === 'polyhaven') return modelGltf(fuente.id, make.bake ? '2k' : '1k')
+async function sourceOf({ id, fuente }: Elegido, { make, scan }: Variante): Promise<string> {
+  if (fuente.tipo === 'polyhaven') return modelGltf(fuente.id, scan ?? (make.bake ? '2k' : '1k'))
   if (fuente.tipo === 'objaverse') return download(`${OBJAVERSE_GLBS}${fuente.ruta}`, join(CACHE_DIR, 'objaverse', `${fuente.uid}.glb`))
   throw new Error(`Bloqueado: ${id}`)
 }
@@ -187,16 +231,27 @@ async function sourceOf({ id, fuente }: Elegido, make: ExternalOptions): Promise
 const BOXES_FILE = join(REPO_DIR, 'blood/sim/variant_boxes.blood')
 const STONES_FILE = join(REPO_DIR, 'blood/sim/variant_rocks.blood')
 const BALLS_FILE = join(REPO_DIR, 'blood/nature/variant_balls.blood')
+const CLIFFS_FILE = join(REPO_DIR, 'blood/sim/variant_cliffs.blood')
 
 /** Las piedras con choque propio, y entre qué escalas las pone el mundo (`blood/worldgen/sector.blood`). Las chicas entran en el de la suya. */
 export const STONE_SCALES: Readonly<Record<string, readonly number[]>> = { boulder: [0.55, 1.25], crag: [0.55, 1.25], slab: [0.55, 1.25], rock_large: [0.7, 0.96], rock_medium: [0.96, 1.45] }
-const ownCollider = ({ base, boxes }: Variante): boolean => boxes !== undefined || base in STONE_SCALES
+const ownCollider = ({ base, boxes }: Variante): boolean => boxes !== undefined || base in STONE_SCALES || isCliff(base)
+const isCliff = (base: string): boolean => base.startsWith('cliff_')
+const lookOf = ({ base, target }: Variante): number => VARIANTES.filter((one) => one.base === base).findIndex((one) => one.target === target) + 1
+
+/** Las cajas de cada acantilado, medidas en las mallas de `assets/` como las de los de siempre. */
+export async function measureCliffs(): Promise<{ kind: string; look: number; target: string; fit: CliffFit }[]> {
+  return Promise.all(VARIANTES.filter(({ base }) => isCliff(base)).map(async (variant) => {
+    const { position, index } = await nearMesh(join(ASSETS_DIR, variant.target))
+    return { kind: variant.base.toUpperCase(), look: lookOf(variant), target: variant.target, fit: fitBoxes(position, index, { first: 1.5, step: 1.12, near: 6 }) }
+  }))
+}
 
 /** Mide las piedras en las mallas de `assets/`; sin `zones`, no busca dónde entra el punto marcado. */
 export async function measureStones(zones = true): Promise<{ kind: string; look: number; place: number; target: string; fit: StoneFit }[]> {
-  return Promise.all(VARIANTES.filter(({ base }) => base in STONE_SCALES).map(async ({ base, target }) => ({
-    kind: base.toUpperCase(), look: VARIANTES.filter((one) => one.base === base).findIndex((one) => one.target === target) + 1, place: VARIANTES.findIndex((one) => one.target === target), target,
-    fit: fitStone(await nearMesh(join(ASSETS_DIR, target)), zones ? STONE_SCALES[base]! : []),
+  return Promise.all(VARIANTES.filter(({ base }) => base in STONE_SCALES).map(async (variant) => ({
+    kind: variant.base.toUpperCase(), look: lookOf(variant), place: VARIANTES.indexOf(variant), target: variant.target,
+    fit: fitStone(await nearMesh(join(ASSETS_DIR, variant.target)), zones ? STONE_SCALES[variant.base]! : []),
   })))
 }
 
@@ -230,9 +285,10 @@ export async function buildVariantes(): Promise<void> {
   // De a una: un escaneo de dos millones de triángulos ocupa varios gigas.
   for (const variant of VARIANTES) {
     if (only && !only.some((name) => variant.target.endsWith(`/${name}.glb`))) continue
-    await packExterno(await sourceOf(originalOf(variant), variant.make), join(ASSETS_DIR, variant.target), variant.make)
+    await packExterno(await sourceOf(originalOf(variant), variant), join(ASSETS_DIR, variant.target), variant.make)
   }
   const stones = await measureStones()
   writeFileSync(STONES_FILE, stonesSource(stones))
   writeFileSync(BALLS_FILE, ballsSource(stones))
+  writeFileSync(CLIFFS_FILE, cliffVariantsSource(await measureCliffs()))
 }
