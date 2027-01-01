@@ -75,6 +75,8 @@ describe('créditos', () => {
         const entry = ELEGIDOS.find((one) => one.id === variant.id)
         return entry && entry.licencia.includes('CC BY') ? [variant.target] : []
       }),
+      'icons/homemade_bomb.webp',
+      'icons/explosive_charge.webp',
     ]
     expect(named.map((credit) => credit.pattern).sort()).toEqual([
       ...files.filter((path) => /^models\/(firstperson|weapons\/world)\//.test(path) || /^models\/weapons\/(bandage|medkit|syringe)\.glb$/.test(path)),
@@ -103,9 +105,9 @@ describe('créditos', () => {
 
 describe('catálogo C-1739', () => {
   test('los elegidos disponibles se reparten en slots únicos y los bloqueados dicen por qué', () => {
-    expect(ELEGIDOS.length).toBe(83)
+    expect(ELEGIDOS.length).toBe(85)
     expect(BLOQUEADOS.every((entry) => entry.fuente.tipo === 'bloqueado' && entry.fuente.motivo.length > 10)).toBe(true)
-    expect(ELEGIDOS.filter((entry) => entry.fuente.tipo !== 'bloqueado').length).toBe(65)
+    expect(ELEGIDOS.filter((entry) => entry.fuente.tipo !== 'bloqueado').length).toBe(67)
     const used = ELEGIDOS.filter((entry) => entry.reemplazo)
     expect(used.length).toBe(Object.keys(REEMPLAZOS).length)
     expect(new Set(used.map((entry) => entry.reemplazo)).size).toBe(used.length)
@@ -138,7 +140,7 @@ describe('variantes visuales C-1739', () => {
       expect(model.box.max.map((v) => Math.round(v * 1000) / 1000)).toEqual([...base.box.max])
       expect([variant.target, model.bytes <= 1_300_000]).toEqual([variant.target, true])
     }
-    expect(ARBOLES.length).toBe(7)
+    expect(ARBOLES.length).toBe(9)
     for (const variant of ARBOLES) {
       const base = ARBOLES_BASE[variant.slot]
       if (!base) throw new Error(`Falta la base ${variant.slot}`)
@@ -194,7 +196,7 @@ test('íconos: están todos, cuadrados, con fondo transparente y livianos', asyn
 test('cada objeto del juego tiene su ícono', () => {
   const special: Readonly<Record<string, string>> = { Ammo9mm: 'ammo', Pistol9mm: 'pistol', StonePickaxe: 'pickaxe', BoltRifle: 'rifle' }
   // Los de Blood no están en el `ItemId` de TypeScript, que quedó congelado en 47.
-  const blood = ['green_card', 'blue_card', 'red_card', 'fuse', 'assault_rifle', 'iodine', 'signal', 'fuel_can', 'parcel'].map((name) => `icons/${name}.webp`)
+  const blood = ['green_card', 'blue_card', 'red_card', 'fuse', 'assault_rifle', 'iodine', 'signal', 'double_barrel', 'sten_mk5', 'hunting_rifle', 'sg553', 'fuel_can', 'parcel'].map((name) => `icons/${name}.webp`)
   const icons = Object.keys(ItemId).filter((name) => name !== 'None').map((name) =>
     `icons/${special[name] ?? name.replace(/(?<=[a-z])(?=[A-Z\d])/g, '_').toLowerCase()}.webp`).concat(blood, BLOOD_ICONS.map((name) => `icons/${name}.webp`))
   // Los de la etapa 3 existen solo en Blood (`blood/ui/icons.blood`).
@@ -213,7 +215,7 @@ describe('objetos armados por código', () => {
   })
 
   test('el dibujo de cada colocable entra en su caja de choque', () => {
-    const colliders = items.flatMap(([path, spec]) => (spec.collider && spec.script === 'placeables.py' ? [{ path, ...spec.collider }] : []))
+    const colliders = Object.entries(MODELS).flatMap(([path, spec]) => (spec.collider && (spec.script === 'placeables.py' || ['models/props/homemade_bomb.glb', 'models/props/explosive_charge.glb'].includes(path)) ? [{ path, ...spec.collider }] : []))
     expect(colliders.length).toBe(18)
     for (const { path, hx, hy, hz, center } of colliders) {
       const box = manifest.models[path]?.box

@@ -185,6 +185,64 @@ export const FIRST_PERSON = {
     },
     hip: [0.10, -0.185, -0.33], look: LOOKS.smg,
   },
+  // Elegidas en C-1739: modelo estático sobre el esqueleto y los clips de la del mismo tipo (`adapt.ts`).
+  double_barrel: {
+    apart: ['E1-shotgun-artem-goyko.glb', 'C3-sawnoff-animated.glb'],
+    source: 'C3-sawnoff-animated.glb', clip: 'allanims', gun: 'sawnoff', material: 'sawnoff',
+    parts: { barrels: 'front', shell_left: 'slug1', shell_right: 'slug2', ejector: 'ejector', release: 'release', trigger: 'trigger1', trigger_back: 'trigger2' },
+    eye: [6, 12, -20], idle: 0,
+    cuts: {
+      idle: { from: 220, to: 249 },
+      fire: { from: 0, to: 13 },
+      reload: { from: 14, to: 105, events: { open: 36, shells_out: 58, shells_in: 80, close: 97 } },
+      reload_empty: { from: 106, to: 193, events: { open: 128, shells_out: 148, shells_in: 170, close: 185 } },
+      stow: { from: 194, to: 204, end: 'away' },
+      draw: { from: 204, to: 219, start: 'away' },
+      melee: { from: 250, to: 270, events: { hit: 257 } },
+    },
+    markers: { sight_rear: [0, 8.0, -7.9], sight_front: [0, 7.6, -30.2], muzzle: [0, 6.0, -33.06] },
+    textureSize: 1024, hip: [0.10, -0.165, -0.30],
+  },
+  sten_mk5: {
+    apart: ['E2-sten-mk5-alexander-kirby.glb', 'C5-handmade-smg.glb', 'M6-fps-ak-animated.glb', 'C3-sawnoff-animated.glb'],
+    source: 'M6-fps-ak-animated.glb', clip: 'allanims', gun: 'ak', eye: [6, 17, -20], idle: 0,
+    parts: { mag: 'mag', bolt: 'bolt', trigger: 'trigger' },
+    cuts: {
+      idle: APART, fire: APART, reload_empty: { ...APART, events: { mag_out: 0, mag_in: 0, bolt_back: 0, bolt_home: 0 } }, reload: { ...APART, events: { mag_out: 0, mag_in: 0 } },
+      stow: { ...APART, end: 'away' }, draw: { ...APART, start: 'away' }, melee: { ...APART, events: { hit: 0 } },
+    },
+    markers: { sight_rear: [0, 9.5, 2], sight_front: [0, 9.2, -36.5], muzzle: [0, 5.5, -42.71] },
+    textureSize: 1024, hip: [0.10, -0.185, -0.33],
+  },
+  hunting_rifle: {
+    apart: ['E3-hunting-rifle-charlie-tinley.glb', 'M3-lee-enfield.glb', 'M5-fps-animations-sniper-rifle.glb', 'M6-fps-ak-animated.glb'],
+    source: 'M5-fps-animations-sniper-rifle.glb', clip: 'Rig|SRifle_Idle', gun: 'Body', eye: [0, 0, 0], idle: 0,
+    parts: { bolt: 'Bolt', mag: 'Mag', round: 'Mag' },
+    cuts: {
+      idle: APART, fire: { ...APART, events: { bolt_back: 0, bolt_home: 0 } }, fire_last: APART,
+      reload: { ...APART, events: { mag_out: 0, mag_in: 0 } }, reload_empty: { ...APART, events: { bolt_back: 0, mag_out: 0, mag_in: 0, bolt_home: 0 } },
+      stow: { ...APART, end: 'away' }, draw: { ...APART, start: 'away' },
+    },
+    markers: { sight_rear: [0, 8.0, 10.7], sight_front: [0, 8.0, -27.2], muzzle: [0, 4.1, -76.8] },
+    textureSize: 1024, hip: [0.115, -0.165, -0.30],
+  },
+  sg553: {
+    apart: ['E4-sg553-wburton.glb', 'M6-fps-ak-animated.glb'],
+    source: 'M6-fps-ak-animated.glb', clip: 'allanims', gun: 'ak', material: 'ak74',
+    parts: { mag: 'mag', round: 'bullet', bolt: 'bolt', trigger: 'trigger', release: 'release' },
+    eye: [6, 17, -20], idle: 0,
+    cuts: {
+      idle: { from: 199, to: 221 },
+      fire: { from: 0, to: 7 },
+      reload_empty: { from: 8, to: 97, events: { mag_out: 28, mag_in: 48, bolt_back: 69, bolt_home: 79 } },
+      reload: { from: 98, to: 152, events: { mag_out: 118, mag_in: 138 } },
+      stow: { from: 153, to: 163, end: 'away' },
+      draw: { from: 163, to: 198, start: 'away', events: { bolt_back: 176, bolt_home: 184 } },
+      melee: { from: 222, to: 243, events: { hit: 225 } },
+    },
+    markers: { sight_rear: [0, 11.75, -4.14], sight_front: [0, 12.1, -33.64], muzzle: [0, 7.2, -43.64] },
+    textureSize: 1024, hip: [0.0522, -0.1046, -0.175],
+  },
 } satisfies Readonly<Record<string, Weapon>>
 export type FirstPerson = keyof typeof FIRST_PERSON
 

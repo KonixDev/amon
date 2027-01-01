@@ -47,6 +47,23 @@ export const ORIGINS = {
     title: 'FPS animations sniper rifle', author: 'Cransh', url: 'https://sketchfab.com/3d-models/fps-animations-sniper-rifle-c15ae8393d824f5b929e3f69691cdd31',
     sha256: 'e40814ed74b08f76ac82ad4456205da27b9c0d8738a7d93945df151b56f4e36e',
   },
+
+  'E1-shotgun-artem-goyko.glb': {
+    title: 'Shotgun', author: 'Artem Goyko', url: 'https://sketchfab.com/models/f608de1a0c594297908d6a300832ee73',
+    sha256: '0cdbdd1d3ce33c6576938d7c49235313e4cd107c07d6837af25d3dbac284f420',
+  },
+  'E2-sten-mk5-alexander-kirby.glb': {
+    title: 'STEN Mk5', author: 'Alexander Kirby', url: 'https://sketchfab.com/models/746a00d1a1bd4278927839fdc903dff6',
+    sha256: '373e41a9a048ea479a4594e198cb0eaa8951438550e6638deaf04cae840188a6',
+  },
+  'E3-hunting-rifle-charlie-tinley.glb': {
+    title: 'Hunting Rifle', author: 'Charlie Tinley', url: 'https://sketchfab.com/models/5df7cc598b134b1cb19d41669df05c4b',
+    sha256: '98a0077d9c7cdb6ce0a2d225de732cf6408f11a77d156092951f40936b9b15dd',
+  },
+  'E4-sg553-wburton.glb': {
+    title: 'SG553 Assault Rifle', author: 'wburton', url: 'https://sketchfab.com/models/92a2efa3086b4eec8ee93b910ce77aa1',
+    sha256: '93d7e11182d4af647afbbb3826536f89f30c00c0c107902dce8ecb6a5473bec7',
+  },
   'M6-fps-ak-animated.glb': {
     title: 'fps AK animated', author: 'DJMaesen', url: 'https://sketchfab.com/3d-models/fps-ak-animated-b0b1bae40337449189483f6187cf7af7',
     sha256: '2f080f660075dfbcfa2d50fad4c6b1d8f454dceb246b90269fb466258557f4cc',
