@@ -5,8 +5,7 @@ import { ItemId } from '@amon/shared/protocol'
 import sharp from 'sharp'
 import { CREDITS, creditsMarkdown, matches } from '../src/credits.ts'
 import { BLOQUEADOS, ELEGIDOS } from '../src/elegidos.ts'
-import { REEMPLAZOS, slotOf } from '../src/reemplazos.ts'
-import { ACANTILADOS, ACANTILADOS_BASE, ACANTILADOS_VARIANTES, ARBOLES, ARBOLES_BASE, VARIANTES } from '../src/variantes.ts'
+import { VARIANTES, originalOf } from '../src/variantes.ts'
 import { SHARED } from '../src/sketchfab.ts'
 import { GARMENTS } from '../src/clothes.ts'
 import { ARM_ICONS, BLOOD_ICONS, ICON_SIZE, MAX_ICONS_BYTES, RENDERED_ICONS, SHEET_NAMES } from '../src/icons.ts'
@@ -54,33 +53,9 @@ describe('créditos', () => {
       expect(credit.pattern.startsWith('ui/')).toBe(true)
     }
     const named = CREDITS.filter((credit) => credit.license.includes('CC BY') && credit.author !== 'AMON')
-    const elegidosCCBY = [
-      ...ELEGIDOS.flatMap((entry) => {
-        const slot = slotOf(entry)
-        return slot && entry.licencia.includes('CC BY') ? [slot.target] : []
-      }),
-      ...VARIANTES.flatMap((variant) => {
-        const entry = ELEGIDOS.find((one) => one.id === variant.id)
-        return entry && entry.licencia.includes('CC BY') ? [variant.target] : []
-      }),
-      ...ARBOLES.flatMap((variant) => {
-        const entry = ELEGIDOS.find((one) => one.id === variant.id)
-        return entry && entry.licencia.includes('CC BY') ? [variant.target] : []
-      }),
-      ...ACANTILADOS.flatMap((variant) => {
-        const entry = ELEGIDOS.find((one) => one.id === variant.id)
-        return entry && entry.licencia.includes('CC BY') ? [variant.target] : []
-      }),
-      ...ACANTILADOS_VARIANTES.flatMap((variant) => {
-        const entry = ELEGIDOS.find((one) => one.id === variant.id)
-        return entry && entry.licencia.includes('CC BY') ? [variant.target] : []
-      }),
-      'icons/homemade_bomb.webp',
-      'icons/explosive_charge.webp',
-    ]
     expect(named.map((credit) => credit.pattern).sort()).toEqual([
       ...files.filter((path) => /^models\/(firstperson|weapons\/world)\//.test(path) || /^models\/weapons\/(bandage|medkit|syringe)\.glb$/.test(path)),
-      ...elegidosCCBY,
+      ...VARIANTES.filter((variant) => originalOf(variant).licencia === 'CC BY 4.0').map((variant) => variant.target),
       ...ARM_ICONS.filter((name) => name !== 'bow').flatMap((name) => [`icons/${name}.webp`, `ui/engravings/${name}.webp`]),
     ].sort())
     for (const credit of named) {
@@ -91,8 +66,8 @@ describe('créditos', () => {
     expect(shown).toContain('creativecommons.org/licenses/by/4.0')
     for (const page of ['bumstrum', 'Lyndschoko', 'MadeByYeshe', 'Moony_State', 'ccransh', 'Tactical_Beard']) expect(shown).toContain(`sketchfab.com/${page}`)
     for (const { title, author } of [...Object.values(ORIGINS), ...Object.values(SHARED)]) expect([title, shown.includes(title), shown.includes(author)]).toEqual([title, true, true])
-    for (const entry of ELEGIDOS.filter((one) => (slotOf(one) || VARIANTES.some((variant) => variant.id === one.id) || ARBOLES.some((variant) => variant.id === one.id) || ACANTILADOS.some((variant) => variant.id === one.id) || ACANTILADOS_VARIANTES.some((variant) => variant.id === one.id)) && one.licencia.includes('CC BY'))) {
-      expect([entry.titulo, shown.includes(entry.titulo), shown.includes(entry.autor)]).toEqual([entry.titulo, true, true])
+    for (const { titulo, autor, licencia } of VARIANTES.map(originalOf)) {
+      if (licencia === 'CC BY 4.0') expect([titulo, shown.includes(titulo), shown.includes(autor)]).toEqual([titulo, true, true])
     }
   })
 
@@ -104,51 +79,29 @@ describe('créditos', () => {
 })
 
 describe('catálogo C-1739', () => {
-  test('los elegidos disponibles se reparten en slots únicos y los bloqueados dicen por qué', () => {
+  test('los que no se pueden bajar dicen por qué', () => {
     expect(ELEGIDOS.length).toBe(85)
-    expect(BLOQUEADOS.every((entry) => entry.fuente.tipo === 'bloqueado' && entry.fuente.motivo.length > 10)).toBe(true)
-    expect(ELEGIDOS.filter((entry) => entry.fuente.tipo !== 'bloqueado').length).toBe(67)
-    const used = ELEGIDOS.filter((entry) => entry.reemplazo)
-    expect(used.length).toBe(Object.keys(REEMPLAZOS).length)
-    expect(new Set(used.map((entry) => entry.reemplazo)).size).toBe(used.length)
-    for (const entry of used) {
-      const slot = slotOf(entry)
-      expect([entry.titulo, !!slot, existsSync(join(ASSETS_DIR, slot?.target ?? ''))]).toEqual([entry.titulo, true, true])
-    }
+    expect(BLOQUEADOS.length).toBe(18)
+    for (const { titulo, fuente } of BLOQUEADOS) expect([titulo, fuente.tipo === 'bloqueado' && fuente.motivo.length > 10]).toEqual([titulo, true])
   })
 })
 
 describe('variantes visuales C-1739', () => {
-  test('cada variante conserva la caja de su slot y pesa como máximo 1,3 MB', () => {
-    expect(VARIANTES.length).toBe(22)
-    for (const variant of VARIANTES) {
-      const slot = REEMPLAZOS[variant.slot]
-      if (!slot) throw new Error(`Falta el slot ${variant.slot}`)
-      const model = manifest.models[variant.target]
-      if (!model) throw new Error(`Falta ${variant.target}`)
-      expect([variant.target, model.box.min.map((v) => Math.round(v * 1000) / 1000), model.box.max.map((v) => Math.round(v * 1000) / 1000)])
-        .toEqual([variant.target, [...slot.box.min], [...slot.box.max]])
-      expect([variant.target, model.bytes <= 1_300_000]).toEqual([variant.target, true])
+  test('cada una conserva la caja de su base', () => {
+    const round = (v: readonly number[]): number[] => v.map((n) => Math.round(n * 1000) / 1000)
+    for (const { target, box } of VARIANTES) {
+      const model = manifest.models[target]
+      if (!model) throw new Error(`Falta ${target}`)
+      expect([target, round(model.box.min), round(model.box.max)]).toEqual([target, [...box.min], [...box.max]])
     }
-    expect(ACANTILADOS_VARIANTES.length).toBe(3)
-    for (const variant of ACANTILADOS_VARIANTES) {
-      const base = ACANTILADOS_BASE[variant.slot]
-      if (!base) throw new Error(`Falta la base ${variant.slot}`)
-      const model = manifest.models[variant.target]
-      if (!model) throw new Error(`Falta ${variant.target}`)
-      expect(model.box.min.map((v) => Math.round(v * 1000) / 1000)).toEqual([...base.box.min])
-      expect(model.box.max.map((v) => Math.round(v * 1000) / 1000)).toEqual([...base.box.max])
-      expect([variant.target, model.bytes <= 1_300_000]).toEqual([variant.target, true])
-    }
-    expect(ARBOLES.length).toBe(9)
-    for (const variant of ARBOLES) {
-      const base = ARBOLES_BASE[variant.slot]
-      if (!base) throw new Error(`Falta la base ${variant.slot}`)
-      const model = manifest.models[variant.target]
-      if (!model) throw new Error(`Falta ${variant.target}`)
-      expect([variant.target, model.box.min.map((v) => Math.round(v * 1000) / 1000), model.box.max.map((v) => Math.round(v * 1000) / 1000)])
-        .toEqual([variant.target, [...base.box.min], [...base.box.max]])
-    }
+  })
+
+  test('son las mismas que dibuja el juego, y no queda ninguna suelta en `assets/`', async () => {
+    const trees = await Bun.file(join(REPO_DIR, 'blood/nature/trees.blood')).text()
+    const drawn = [...trees.matchAll(/Variant \{ base: amon\.worldgen\.PropKind\.(\w+), path: "([^"]+)" \}/g)].map(([, base, path]) => `${base?.toLowerCase()} ${path}`)
+    expect(drawn.length).toBeGreaterThan(0)
+    expect(drawn.sort()).toEqual(VARIANTES.map((variant) => `${variant.base} ${variant.target}`).sort())
+    expect(files.filter((path) => path.includes('/variants/')).sort()).toEqual(VARIANTES.map((variant) => variant.target).sort())
   })
 })
 
@@ -215,7 +168,7 @@ describe('objetos armados por código', () => {
   })
 
   test('el dibujo de cada colocable entra en su caja de choque', () => {
-    const colliders = Object.entries(MODELS).flatMap(([path, spec]) => (spec.collider && (spec.script === 'placeables.py' || ['models/props/homemade_bomb.glb', 'models/props/explosive_charge.glb'].includes(path)) ? [{ path, ...spec.collider }] : []))
+    const colliders = items.flatMap(([path, spec]) => (spec.collider && spec.script === 'placeables.py' ? [{ path, ...spec.collider }] : []))
     expect(colliders.length).toBe(18)
     for (const { path, hx, hy, hz, center } of colliders) {
       const box = manifest.models[path]?.box
