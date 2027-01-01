@@ -6,15 +6,35 @@ ningún elegido por otro sin consultar.
 
 ## Qué usa hoy el juego
 
-- `models/rocks/variants/rock_small_2.glb`: otro dibujo de la piedra chica (Rock 17, de Kless).
-- Las cuatro armas de fuego nuevas (abajo).
+Cada uno es **otro dibujo** del mismo objeto: el de siempre sigue, y el lugar del mundo decide cuál toca, en partes iguales. El mundo
+generado, los `PropKind` y el protocolo no cambian.
 
-Todo lo demás se retiró y volvió al modelo anterior.
+| Objeto | Variantes | Medida | Choque |
+| --- | --- | --- | --- |
+| Auto | `car_1` Abandoned Euro Car | 4,46 m (4,7 con las ramas) | propio |
+| Camioneta | `van_1` Żuk · `van_2` Rusty Truck · `van_3` Step Van | 4,35 · 4,5 · 5 m | propio |
+| Bote | `boat_1` Old Rowboat, sin remos · `boat_2` «Venus» | 3,9 · 5,4 m | propio |
+| Barril | `barrel_1` Oil barrel · `barrel_2` Old rusted Metal Barrel · `barrel_3` Barrel_01 · `barrel_4` Barrel_02 | 0,87 a 0,89 m | el del barril |
+| Piedra chica | `rock_small_2` Rock 17 | 1 m | el de la piedra |
+
+Y las cuatro armas de fuego nuevas (abajo).
+
+### Elegidos de autos, camionetas, botes, barriles, postes y chatarra que no entraron
+
+| Original | Por qué |
+| --- | --- |
+| destroyed Bus 01 | 12 a 14 m de largo (10 achicado). El mundo le deja a un auto 2,4 m libres alrededor y a una camioneta 2,9: pisaría árboles, rocas y el camino. Entrar pide cambiar la generación del mundo |
+| Destroyed cars | Un depósito de 60 × 26 m en una sola malla con una lámina de 1024: a cada auto le tocan unos 8 cm por píxel |
+| Svitzer Gelliswick | Un remolcador de 30 m |
+| Electricity Pole | A los 9,3 m de los postes de la línea, el palo mide 45 cm de ancho y la cruceta 5 m; a su grosor real, queda de 6 m |
+| Electrical Powerline Pole | De lejos tiene mejor silueta, pero de cerca el palo es más flaco y liso que el de siempre, y de lejos no baja de 2.500 triángulos (el actual, 40) sin romper la lámina. Horneado, lo largo y fino deja la lámina casi vacía |
+| Trash Pile | Un tablero eléctrico de calle con cajas y bolsas: en el campo desentona, y se ve peor que la chatarra de siempre |
+| Destroyed Car 03, Crashed Abandoned Car, Hudson Hornet, Plastic Barrel, Cans, Tires trash heap | No se pueden bajar (abajo) |
 
 ## Qué se retiró y por qué
 
-Los PR 42 y 43 metieron unos 60 modelos sin mirarlos en el juego: las pruebas medían cajas y topes, no aspecto. Vistos de cerca,
-lo que sale de `tools/assets/src/externo.ts` tiene cinco problemas:
+Los PR 42 y 43 metieron unos 60 modelos sin mirarlos en el juego: las pruebas medían cajas y topes, no aspecto. El conversor de
+entonces tenía cinco problemas, que el de hoy no repite (`tools/assets/test/externo.test.ts`):
 
 1. `simplify()` suelda los vértices solo por posición y se queda con la UV del primero: rompe las costuras y la textura
    queda derretida, en vetas concéntricas.
@@ -38,16 +58,21 @@ lo que sale de `tools/assets/src/externo.ts` tiene cinco problemas:
 | `stone_pickaxe`, `spear`, `machete` | Un bulto que tapa la pantalla, una lanza sin punta, una bayoneta estirada |
 | `homemade_bomb`, `explosive_charge` (y sus íconos) | Textura derretida |
 
-## Para volver a sumar uno
+## Para sumar uno
 
-1. Arreglar antes el conversor: simplificar respetando las costuras de UV y escalar parejo, sin estirar por eje.
-2. Mirarlo de cerca en el juego: `bun blood/scripts/vistas.ts <carpeta> --cosa <PropKind>`, `--mano <ItemId>` para lo que va
-   en la mano, y `bun blood/scripts/riscos.ts` para los acantilados. Comparar con las mismas vistas de antes.
-3. Una variante (otro dibujo del mismo objeto) se anota en `VARIANTS` de `blood/nature/trees.blood` y en `VARIANTES` de
-   `tools/assets/src/variantes.ts`; una prueba compara las dos. El número de dibujo, el reparto y la base salen de esa lista.
-   El mundo generado y sus hashes no cambian.
-4. `bun tools/assets/src/build.ts variantes` (con `AMON_ASSETS_ANOTAR=1` la primera vez), `bun blood/gfx/pruebas/casos.ts` y
-   la cuenta de `blood/gfx/glb_tests.blood`.
+1. Una entrada en `VARIANTES` de `tools/assets/src/variantes.ts` y, en el mismo orden, en `VARIANTS` de `blood/nature/trees.blood`: una
+   prueba compara las dos.
+   - `size`: la medida **real** en un eje. Es la única escala; nada se estira.
+   - `turn`: giros hasta dejar el frente hacia -Z. `pick`: nodos, materiales o piezas sueltas, para sacar uno de un conjunto.
+     `trim`: recorta el piso de un escaneo. `sink`: cuánto se entierra.
+   - `bake`: para un escaneo crudo o con varios materiales. Si hace falta y no está, el conversor falla y lo dice.
+   - `boxes`: su choque, si no entra en el de su base. Sale a `blood/sim/variant_boxes.blood`, y una prueba mide que las cajas sigan a la
+     malla. Cambia el choque: cliente y servidor se actualizan juntos.
+2. `AMON_ASSETS_SOLO=<nombre> bun tools/assets/src/build.ts variantes` (con `AMON_ASSETS_ANOTAR=1` la primera vez),
+   `bun blood/gfx/pruebas/casos.ts` y la cuenta de `blood/gfx/glb_tests.blood`.
+3. Mirarlo en el juego, de cerca, de lejos y en los cuatro biomas: `bun blood/scripts/vistas.ts <carpeta> --cosa <PropKind> --metros 3.5
+   --bioma templado,arido,tundra,nieve`; `bun blood/scripts/riscos.ts` para los acantilados. Sin compilar: se copia un cliente armado, se
+   pisa el `.glb` de la base con el nuevo y se pasa `--cliente <copia>`. Si no se ve mejor que el de siempre, no entra.
 
 ## Disponibilidad de originales
 

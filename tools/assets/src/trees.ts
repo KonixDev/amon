@@ -19,6 +19,8 @@ const BARK = 2048
 const BARK_SIZE: Readonly<Partial<Record<Species, number>>> = { bush: 512, birch: 1024, broadleaf: 768, acacia: 1024, dry_shrub: 512 }
 /** Lo que hay tirado en el bosque, sin choque, y el escaneo de cada uno (`PIECES` en `floor.py`). */
 const FLOOR = { fallen_log: 'dead_tree_trunk_02', stump: 'tree_stump_01' } as const
+/** La lámina del tronco, comprimida como la de los peñascos (`wild.ts`): con la calidad de fábrica pesaba más que tres autos. */
+const LOG_MAPS = { color: { size: 2048, quality: 62 }, normal: { size: 2048, quality: 54 }, orm: { size: 1024, quality: 75 } } as const
 const FOLIAGE = ['needles_spruce', 'needles_pine', 'leaves_bush', 'leaves_birch', 'leaves_broad', 'leaves_acacia', 'leaves_dry'] as const
 /** Lo que se dibuja antes que el árbol, y para cuáles. */
 const DRAWN: Readonly<Record<(typeof FOLIAGE)[number] | 'bark_birch' | 'cactus_skin', readonly Species[]>> = {
@@ -117,6 +119,6 @@ export async function buildTrees(): Promise<void> {
   await Promise.all(Object.entries(FLOOR).map(async ([name, scan]) => {
     await modelGltf(scan, '2k')
     await runBlender('floor.py', [SOURCE_DIR, raw, name])
-    await packModel(join(raw, `${name}.glb`), join(out, `${name}.glb`), { textureSize: { [name]: 2048 } })
+    await packModel(join(raw, `${name}.glb`), join(out, `${name}.glb`), name === 'fallen_log' ? { maps: LOG_MAPS } : { textureSize: { [name]: 2048 } })
   }))
 }

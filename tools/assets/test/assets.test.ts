@@ -5,7 +5,7 @@ import { ItemId } from '@amon/shared/protocol'
 import sharp from 'sharp'
 import { CREDITS, creditsMarkdown, matches } from '../src/credits.ts'
 import { BLOQUEADOS, ELEGIDOS } from '../src/elegidos.ts'
-import { VARIANTES, originalOf } from '../src/variantes.ts'
+import { VARIANTES, type VariantBox, originalOf, variantBoxesSource } from '../src/variantes.ts'
 import { SHARED } from '../src/sketchfab.ts'
 import { GARMENTS } from '../src/clothes.ts'
 import { ARM_ICONS, BLOOD_ICONS, ICON_SIZE, MAX_ICONS_BYTES, RENDERED_ICONS, SHEET_NAMES } from '../src/icons.ts'
@@ -87,13 +87,61 @@ describe('catálogo C-1739', () => {
 })
 
 describe('variantes visuales C-1739', () => {
-  test('cada una conserva la caja de su base', () => {
-    const round = (v: readonly number[]): number[] => v.map((n) => Math.round(n * 1000) / 1000)
-    for (const { target, box } of VARIANTES) {
-      const model = manifest.models[target]
-      if (!model) throw new Error(`Falta ${target}`)
-      expect([target, round(model.box.min), round(model.box.max)]).toEqual([target, [...box.min], [...box.max]])
+  /** Puntos repartidos por la superficie del nivel más cercano, sin lo que queda bajo tierra. */
+  const surface = async (target: string): Promise<number[][]> => {
+    const root = (await (await gltfIO()).read(join(ASSETS_DIR, target))).getRoot()
+    const mesh = root.listNodes().find((node) => node.getName() === 'LOD0')?.getMesh()?.listPrimitives()[0]
+    const [position, index] = [mesh?.getAttribute('POSITION')?.getArray(), mesh?.getIndices()?.getArray()]
+    if (!position || !index) throw new Error(`${target}: no encuentro LOD0`)
+    const points: number[][] = []
+    for (let t = 0; t < index.length; t += 3) {
+      const [a = [], b = [], c = []] = [0, 1, 2].map((k) => [0, 1, 2].map((n) => position[index[t + k]! * 3 + n]!))
+      const steps = Math.ceil(Math.max(Math.hypot(...a.map((v, k) => v - b[k]!)), Math.hypot(...a.map((v, k) => v - c[k]!)), Math.hypot(...b.map((v, k) => v - c[k]!))) / 0.1)
+      for (let i = 0; i <= steps; i++) for (let j = 0; i + j <= steps; j++) points.push(a.map((v, k) => v + (b[k]! - v) * i / steps + (c[k]! - v) * j / steps))
     }
+    return points.filter(([, y = 0]) => y > 0.05)
+  }
+
+  test('las que no tienen choque propio entran en el de su base, que no se estira ni sobra', async () => {
+    // Radio y alto del cilindro de `blood/sim/props.blood`.
+    const cylinders: Readonly<Record<string, readonly [radius: number, height: number]>> = { barrel: [0.32, 0.9], rock_small: [0.5, 0.42] }
+    for (const { base, target, boxes } of VARIANTES) {
+      if (boxes) continue
+      const [radius, height] = cylinders[base]!
+      const points = await surface(target)
+      const wide = Math.max(...points.map(([x = 0, , z = 0]) => Math.hypot(x, z)))
+      const top = Math.max(...points.map(([, y = 0]) => y))
+      expect([target, Math.abs(wide - radius) < 0.13, Math.abs(top - height) < 0.06]).toEqual([target, true, true])
+    }
+  })
+
+  test('las cajas de las demás siguen a la malla: ni huecos que se atraviesan ni paredes invisibles', async () => {
+    for (const { target, boxes } of VARIANTES) {
+      if (!boxes) continue
+      const points = await surface(target)
+      const away = ([x = 0, y = 0, z = 0]: number[], [bx, floor, bz, hx, tall, hz]: VariantBox): number =>
+        Math.hypot(Math.max(Math.abs(x - bx) - hx, 0), Math.max(floor - y, y - floor - tall, 0), Math.max(Math.abs(z - bz) - hz, 0))
+      // Lo que asoma son espejos, ramas, el timón: poco.
+      const loose = points.filter((p) => Math.min(...boxes.map((box) => away(p, box))) > 0.12).length / points.length
+      expect([target, 'suelto', loose < 0.04 ? 'poco' : loose]).toEqual([target, 'suelto', 'poco'])
+      for (const box of boxes) {
+        // Cada lado de cada caja tiene malla cerca.
+        const mine = points.filter((p) => away(p, box) < 0.12)
+        for (const [axis, low, high] of [[0, box[0] - box[3], box[0] + box[3]], [1, -Infinity, box[1] + box[4]], [2, box[2] - box[5], box[2] + box[5]]] as const) {
+          const along = mine.map((p) => p[axis]!)
+          expect([target, box, axis, high - Math.max(...along) < 0.15, low === -Infinity || Math.min(...along) - low < 0.15]).toEqual([target, box, axis, true, true])
+        }
+      }
+    }
+  })
+
+  test('el choque que lee el juego es el de esta lista', async () => {
+    expect((await Bun.file(join(REPO_DIR, 'blood/sim/variant_boxes.blood')).text()).replaceAll('\r\n', '\n')).toBe(variantBoxesSource())
+  })
+
+  test('en el mismo orden que el juego: el número de dibujo elige las cajas', async () => {
+    const trees = await Bun.file(join(REPO_DIR, 'blood/nature/trees.blood')).text()
+    expect([...trees.matchAll(/Variant \{ base: [\w.]+, path: "([^"]+)" \}/g)].map(([, path]) => path)).toEqual(VARIANTES.map(({ target }) => target))
   })
 
   test('son las mismas que dibuja el juego, y no queda ninguna suelta en `assets/`', async () => {
