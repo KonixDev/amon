@@ -13,7 +13,7 @@
  *       2 sacarlo, 3 guardarlo, 4 que lo corten a la mitad; `--persona=4` de quién son los dedos
  *   bun blood/entities/demo/correr.ts [carpeta] --primera 52               un arma con esqueleto entera, en tiras, y en 4:3 y 21:9;
  *       `--sin-armar --cadera=0.12,-0.17,-0.3,0,0.02,0,0.32 --corriendo=…` prueba otro encuadre sin compilar; varios, separados por `;`;
- *       `--tiras=recarga,recarga-con-vaina` saca solo esas
+ *       `--tiras=recarga,recarga-con-vaina` saca solo esas; `--medida=960x720` en otra pantalla
  *   bun blood/entities/demo/correr.ts [carpeta] --multitud                 cuánto cuesta animar veinte personas en cada cuadro
  *   bun blood/entities/demo/correr.ts [carpeta] --golpes 2,33            el golpe de esas herramientas, cuadro por cuadro
  *   bun blood/entities/demo/correr.ts [carpeta] --recargas 5,52          recargar y tirar con esas armas, cuadro por cuadro
@@ -50,8 +50,9 @@ interface Shown { arm?: (...n: number[]) => void; gfx?: { failed?: string; ready
 
 if (!process.argv.includes('--servir')) {
   const { chromium } = await import('playwright')
+  const [width = 1280, height = 720] = process.argv.find((a) => a.startsWith('--medida='))?.slice(9).split('x').map(Number) ?? []
   const browser = await chromium.launch({ channel: 'chrome' }).catch(() => chromium.launch())
-  const page = await browser.newPage({ viewport: { width: 1280, height: 720 } })
+  const page = await browser.newPage({ viewport: { width, height } })
   let problems = 0
   page.on('console', (message) => {
     const bad = message.type() === 'error' || message.type() === 'warning'
@@ -139,6 +140,9 @@ if (!process.argv.includes('--servir')) {
         ['mirar', 12, (k) => call('doing', [item, 1, 2600 * (k + 0.5) / 12, 0])],
         ['tiro', 8, (k) => call('replay', [item, [0, 12, 25, 45, 70, 110, 170, 260][k]!, 2, 0])],
         ['tiro-apuntando', 8, (k) => call('replay', [item, [0, 12, 25, 45, 70, 110, 170, 260][k]!, 2, 1])],
+        // La mano que va al cerrojo, lo abre, lo cierra y vuelve: con mira telescópica, mientras el arma baja del ojo.
+        ['cerrojo', 20, (k) => call('replay', [item, 200 + 1100 * k / 19, 2, 0])],
+        ['cerrojo-apuntando', 20, (k) => call('replay', [item, 200 + 1100 * k / 19, 2, 1])],
         ['recarga', 16, (k) => call('replay', [item, reload * (k + 0.4) / 16, 0, 0])],
         ['recarga-vacia', 16, (k) => call('replay', [item, reload * (k + 0.4) / 16, 1, 0])],
         // Con la vaina adentro y balas en el cargador: el rato en que el viejo sale y el nuevo entra.
