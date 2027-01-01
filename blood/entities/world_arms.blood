@@ -11,15 +11,6 @@ const SHOULDERED: f64 = -0.15
 /// árbol. Cuánto metal se les deja y cuánto se aclaran.
 const SHADED_METAL: f64 = 0.30
 const SHADED_COLOR: f64 = 1.20
-/// Dónde apoya la flecha en la cuerda y cuánto retrocede al tensar, en los ejes del arco (origen en la mano izquierda).
-/// Sale de `models/weapons/world/bow.glb`: cola de `part_arrow` y centro de la cuerda al restar la traslación de sus piezas.
-pub const BOW_NOCK: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.1084, y: 0.0487, z: 0.0820 }
-pub const BOW_PULL: f64 = 0.30
-/// Puntos de la cuerda en sus propios ejes (sin la traslación de la pieza), como los usa `fp_bow`/`bow.ts`.
-const BOW_TOP: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.00171, y: 0.67273, z: 0.07898 }
-const BOW_BOTTOM: amon.gfx.Vec3 = amon.gfx.Vec3 { x: -0.00171, y: -0.67273, z: 0.07556 }
-const BOW_CENTER: amon.gfx.Vec3 = amon.gfx.Vec3 { x: 0.11996, y: 0.0, z: 0.07727 }
-const BOW_FLEX: f64 = 0.30
 
 /// ¿Se la ve igual de adentro que de afuera? Las de fuego, la ballesta y el arco.
 pub fn is_world_arm(item: u8) -> bool { is_jointed(item) || item == amon.protocol.ItemId.BOW }
@@ -69,6 +60,10 @@ pub struct WorldArm {
     fingers: Vec<(u64, amon.gfx.Quat)> = []
     palm: amon.gfx.Vec3 = amon.gfx.Vec3 {}
     back: amon.gfx.Quat = amon.gfx.Quat {}
+    /// La derecha del arquero, calcada en ese mismo cuerpo: los dedos en gancho, el pliegue que lleva la cuerda desde la muñeca, y su giro.
+    pub hook: Vec<(u64, amon.gfx.Quat)> = []
+    pub hook_at: amon.gfx.Vec3 = amon.gfx.Vec3 {}
+    pub hook_back: amon.gfx.Quat = amon.gfx.Quat {}
     /// El arma entera en reposo.
     pub box: amon.gfx.Box3 = amon.gfx.Box3 {}
     /// Lo que se dibuja: los tres niveles, y las piezas con su número en `moves`.
@@ -126,27 +121,11 @@ pub fn WorldArm.make(item: u8, move model: amon.gfx.Model) -> Option<WorldArm> {
     .Some(WorldArm { item, pieces, rest, middle, boxes, loads, hands: [left, right], clips, left: f.world[left].position(), right: f.world[right].position(), turn: f.world[left].decompose().rotation, ways, box, model, bow })
 }
 
-/// La pieza `k` del arma en sus ejes, con el arco tensado `draw`: palas y cuerda se doblan como en primera persona.
-pub fn WorldArm.bow_part(w: WorldArm, k: u64, draw: f64) -> amon.gfx.Mat4 {
-    let base = w.rest[k]
-    if w.bow[0] == 255 { return base }
-    let d = draw.max(0.0).min(1.0)
-    let theta = BOW_FLEX * d
-    let axis = amon.gfx.vec3(1.0, 0.0, 0.0)
-    let one = amon.gfx.vec3(1.0, 1.0, 1.0)
-    let zero = amon.gfx.Vec3 {}
-    if k == w.bow[1] { return base.mul(amon.gfx.Mat4.compose(zero, amon.gfx.Quat.from_axis_angle(axis, theta), one)) }
-    if k == w.bow[2] { return base.mul(amon.gfx.Mat4.compose(zero, amon.gfx.Quat.from_axis_angle(axis, -theta), one)) }
-    if k == w.bow[3] || k == w.bow[4] {
-        let up = k == w.bow[3]
-        let from = if up { BOW_TOP } else { BOW_BOTTOM }
-        let animated = from.rotate(amon.gfx.Quat.from_axis_angle(axis, if up { theta } else { -theta }))
-        let center = BOW_CENTER.add(amon.gfx.vec3(0.0, 0.0, BOW_PULL * d))
-        let q = amon.gfx.Quat.from_unit_vectors(BOW_CENTER.sub(from).normalize(), center.sub(animated).normalize())
-        let t = animated.sub(from.rotate(q))
-        return base.mul(amon.gfx.Mat4.compose(t, q, one))
-    }
-    base
+/// La pieza `k` del arco respecto de su empuñadura, con la cuerda corrida `back` metros (`archery.blood`).
+pub fn WorldArm.bow_part(w: WorldArm, k: u64, back: f64) -> amon.gfx.Mat4 {
+    if k == w.bow[1] || k == w.bow[2] { return bow_limb(k == w.bow[1], back) }
+    if k == w.bow[3] || k == w.bow[4] { return bow_string(k == w.bow[3], back) }
+    STAY
 }
 
 /// Metros de la empuñadura a la boca.
@@ -216,7 +195,28 @@ pub fn Rig.add_arm(mut rig: Rig, move w: WorldArm) {
         let tips = f.world[bones[6]].position().lerp(f.world[bones[10]].position(), 0.5)
         w.palm = f.world[hand].inverse().point(flat.lerp(tips, 0.5))
     }
+    if w.item == amon.protocol.ItemId.BOW { w.hook_fingers(rig) }
     rig.arms.push(w)
+}
+
+/// Hacia dónde va cada falange de los que tiran de la cuerda, en los ejes de la palma.
+const HOOKED: [amon.gfx.Vec3; 3] = [amon.gfx.Vec3 { x: 0.0, y: 0.38, z: 0.92 }, amon.gfx.Vec3 { x: 0.0, y: 0.97, z: -0.24 }, amon.gfx.Vec3 { x: 0.0, y: 0.50, z: -0.87 }]
+priv fn WorldArm.hook_fingers(mut w: WorldArm, rig: Rig) {
+    let bones: Vec<u64> = []
+    for finger in ["index", "middle", "ring", "pinky"] { for j in 1u32..5 { if rig.loaded.model.node(if j == 4 { "${finger}_04_leaf_r" } else { "${finger}_0${j}_r" }) is .Some(n) { bones.push(n) } } }
+    if rig.right.len() != 3 || bones.len() != 16 { return }
+    let f = aim_pose(rig.loaded.model)
+    let hand = rig.right[2]
+    let axes = palm_axes(f, hand, bones[0], bones[4], bones[12])
+    w.hook_back = f.world[hand].decompose().rotation.invert().mul(axes).invert()
+    for k in 0u64..4 { for j in 0u64..3 {
+        let at = bones[k * 4 + j]
+        let now = f.world[bones[k * 4 + j + 1]].position().sub(f.world[at].position())
+        turn_bone(mut f, rig, at, amon.gfx.Quat.from_unit_vectors(now.normalize(), HOOKED[j].rotate(axes).normalize()))
+        w.hook.push((at, f.local[at].rotation))
+    } }
+    // Entre el índice y el medio, que es por donde pasa la flecha.
+    w.hook_at = f.world[hand].inverse().point(f.world[bones[2]].position().lerp(f.world[bones[6]].position(), 0.5))
 }
 
 /// Lo más que la izquierda se corre para atrás por el arma cuando el brazo no llega a donde la puso el artista.

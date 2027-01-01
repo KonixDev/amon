@@ -34,19 +34,22 @@ export interface AdaptedSpec {
 
 export const ADAPTED: Readonly<Record<string, AdaptedSpec>> = {
   double_barrel: {
-    donor: 'shotgun', uid: 'f608de1a0c594297908d6a300832ee73', rotateY: 90, scale: 0.32,
-    from: [-0.08, 0, 0], to: [0, 0, 0.015],
-    markers: { sight_rear: [0, 0.08, -0.079], sight_front: [0, 0.076, -0.302], muzzle: [0, 0.06, -0.3306] }, textureSize: 1024,
+    donor: 'shotgun', uid: 'f608de1a0c594297908d6a300832ee73', rotateY: 90, scale: 0.416,
+    // El corte de los caños cae donde abre la recortada: más atrás, al quebrarse se separan de la culata.
+    from: [-0.08, 0, 0], to: [0, -0.012, -0.0565],
+    markers: { sight_rear: [0, 0.092, -0.1787], sight_front: [0, 0.087, -0.4686], muzzle: [0, 0.066, -0.506] }, textureSize: 1024,
   },
   sten_mk5: {
     donor: 'smg', uid: '746a00d1a1bd4278927839fdc903dff6', rotateY: 0, scale: 0.99,
-    from: [0, 0, 0.18], to: [0, 0.055, 0.045],
-    markers: { sight_rear: [0, 0.095, 0.02], sight_front: [0, 0.092, -0.365], muzzle: [0, 0.055, -0.4271] }, textureSize: 1024,
+    from: [0, 0, 0.18], to: [0, 0.093, 0.045],
+    markers: { sight_rear: [0, 0.133, 0.02], sight_front: [0, 0.130, -0.365], muzzle: [0, 0.093, -0.4271] }, textureSize: 1024,
   },
   hunting_rifle: {
     donor: 'bolt_rifle', uid: '5df7cc598b134b1cb19d41669df05c4b', rotateY: 0, scale: 0.575,
-    from: [0, 0, 0.42], to: [0, 0, 0.049],
-    markers: { sight_rear: [0, 0.08, 0.107], sight_front: [0, 0.08, -0.272], muzzle: [0, 0.041, -0.768] }, textureSize: 1024,
+    // La culata, a la altura de las manos: más abajo, agarran la mira telescópica.
+    from: [0, 0, 0.42], to: [0, 0.05, 0.049],
+    // La lente es opaca: se apunta por arriba del tubo, o taparía el blanco.
+    markers: { sight_rear: [0, 0.168, 0.107], sight_front: [0, 0.168, -0.272], muzzle: [0, 0.091, -0.768] }, textureSize: 1024,
   },
   sg553: {
     donor: 'assault_rifle', uid: '92a2efa3086b4eec8ee93b910ce77aa1', rotateY: 0, scale: 0.0019,
@@ -119,9 +122,9 @@ async function adaptOne(name: AdaptedName, spec: AdaptedSpec): Promise<void> {
 
   const mesh = emptyMesh()
   const partOf = (at: Vector3): string => {
-    if (name === 'double_barrel') return at.z < -0.03 ? 'barrels' : 'gun'
-    if (name === 'sten_mk5') return at.x < -0.02 ? 'mag' : 'gun'
-    if (name === 'hunting_rifle') return at.z > -0.15 && at.z < -0.05 && at.y < 0.0 ? 'mag' : 'gun'
+    if (name === 'double_barrel') return at.z < -0.115 ? 'barrels' : 'gun'
+    if (name === 'sten_mk5') return at.x < -0.02 && at.z < -0.1 ? 'mag' : 'gun'
+    if (name === 'hunting_rifle') return at.z > -0.15 && at.z < -0.05 && at.y < 0.05 ? 'mag' : 'gun'
     if (name === 'sg553') return at.z < -0.085 && at.y < 0.04 ? 'mag' : 'gun'
     return 'gun'
   }
