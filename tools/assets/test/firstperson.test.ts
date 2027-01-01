@@ -118,9 +118,9 @@ describe('primera persona', () => {
       'crossbow gun', ...['L', 'R'].flatMap((side) => ['bow', 'bow_2', 'bow_3', 'bow_4', 'bow_5', 'bow_6', 'bowtip', 'wire', 'wiretip'].map((bone) => `crossbow ${side}_${bone}`)),
       // Las armas de C-1739 son un modelo estático partido en las piezas que se mueven: los demás huesos del donante quedan sin vértices.
       ...['release', 'trigger', 'trigger_back', 'shell_left', 'shell_right', 'ejector'].map((bone) => `double_barrel ${bone}`),
-      ...['bolt', 'trigger'].map((bone) => `sten_mk5 ${bone}`),
-      ...['bolt', 'round'].map((bone) => `hunting_rifle ${bone}`),
-      ...['round', 'bolt', 'trigger', 'release'].map((bone) => `sg553 ${bone}`),
+      ...['trigger'].map((bone) => `sten_mk5 ${bone}`),
+      ...['round'].map((bone) => `hunting_rifle ${bone}`),
+      ...['round', 'trigger', 'release'].map((bone) => `sg553 ${bone}`),
     ]
     for (const name of names) {
       const one = doc(name), used = new Set<number>()

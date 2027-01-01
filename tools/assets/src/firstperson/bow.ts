@@ -297,8 +297,8 @@ class Archer {
 
 interface ClipSpec { name: string; seconds: number; at: (t: number) => Moment; events?: Record<string, number> }
 
-/** Dónde la derecha saca la flecha: entera debajo del cuadro, así aparece subiendo con la mano. */
-const QUIVER = pose(new Vector3(0.24, -0.56, -0.08), new Quaternion().setFromUnitVectors(AHEAD, new Vector3(-0.08, 0.02, -1).normalize()))
+/** Dónde la derecha saca la flecha, debajo del cuadro y con la punta hacia el piso: así, al subir, lo primero que se ve es la mano. */
+const QUIVER = pose(new Vector3(0.24, -0.42, -0.26), new Quaternion().setFromUnitVectors(AHEAD, new Vector3(0.05, -0.72, -0.69).normalize()))
 /** La derecha sin flecha: suelta, a un costado del arco. */
 const IDLE_HAND = pose(new Vector3(0.175, -0.285, -0.30), new Quaternion().setFromUnitVectors(AHEAD, new Vector3(-0.32, 0.28, -0.9).normalize()))
 /** Partes de la recarga: la mano llega a la flecha, la apoya en la cuerda, y suena. `fp_bow.blood` usa las mismas. */
@@ -311,8 +311,12 @@ function makeClips(archer: Archer): ClipSpec[] {
   const ready = archer.nocked(gun, 0), full = archer.nocked(gun, PULL)
   const lowered = (k: number): Pose => pose(gun.position.clone().add(new Vector3(-0.05 * k, -0.55 * k, 0.05 * k)), new Quaternion().setFromAxisAngle(Z, 0.35 * k).multiply(gun.rotation))
   const carry = (k: number): Moment => { const at = lowered(k); return { gun: at, back: 0, arrow: archer.nocked(at, 0), drop: 0.5 * k } }
-  // Del costado a la cuerda sin cruzar la madera: la flecha llega por la derecha y recién al final se arrima.
-  const bring = (k: number): Pose => { const at = between(QUIVER, ready, ease(k)); at.position.add(new Vector3(0.05, 0.02, 0).multiplyScalar(Math.sin(Math.PI * ease(k)))); return at }
+  // Del costado a la cuerda sin cruzar la madera: sube la mano, con la flecha colgando de ella, y con la mano ya a la vista levanta la punta.
+  const bring = (k: number): Pose => {
+    const up = ease(k / 0.9), at = pose(QUIVER.position.clone().lerp(ready.position, up), QUIVER.rotation.clone().slerp(ready.rotation, ease((k - 0.3) / 0.7)))
+    at.position.add(new Vector3(0.05, 0.02, 0).multiplyScalar(Math.sin(Math.PI * up)))
+    return at
+  }
   const reload = (t: number): Moment => {
     if (t < TAKEN) { const k = ease(t / TAKEN), at = between(IDLE_HAND, QUIVER, k); return { gun, back: 0, arrow: at, fingers: blendHand(loose, hooked, k) } }
     if (t < SET) return { gun, back: 0, arrow: bring((t - TAKEN) / (SET - TAKEN)) }

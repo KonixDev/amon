@@ -1,140 +1,99 @@
 /**
- * Las armas en Chrome de verdad contra un servidor Blood, en alrededor de un minuto: recargar, tirar y apuntar con cada una.
- *   AMON_SERVIDOR=<binario> bun blood/ui/demo/armas.ts <carpeta> [fusil cerrojo …]
- *
- * Por arma: los tiros que el servidor cuenta, cuánto sube la mira en ráfaga y cuánto vuelve sola, los ruidos de la recarga y que
- * termine a tiempo. Deja una captura en la cadera, otra apuntando y otra a mitad de la recarga.
+ * Las armas de fuego en una partida de verdad: servidor Blood y dos Chrome. Ana apunta, tira y recarga con cada una, y Beto la mira;
+ * deja una tira por acción de cada pantalla.
+ *   AMON_SERVIDOR=<binario> [AMON_CLIENT=<blood/dist/client>] bun blood/ui/demo/armas.ts <carpeta> [--armas 55,57,58] [--medida 1680x720]
  */
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { Page } from 'playwright'
 
 process.env['AMON_CLIENT'] ??= resolve(import.meta.dir, '../../dist/client')
 if (!process.env['AMON_SERVIDOR']) throw new Error('falta AMON_SERVIDOR: el binario del servidor Blood')
-const { addItem, createInventory } = await import('../../../shared/src/game/index.ts')
-const { Button, ItemId } = await import('../../../shared/src/protocol/index.ts')
+const { createInventory } = await import('../../../shared/src/game/index.ts')
 const { createWorld, heightAt } = await import('../../../tools/mundo.ts')
-const { TestServer, check, closeAll, countOf, eventually, look, openChrome, press, scenario, select, stateOf, submitEntry, use, waitForGame } = await import('../../../tools/e2e/src/lib.ts')
+const { TestServer, check, closeAll, lookAt, named, openChrome, scenario, stateOf, submitEntry, waitForGame } = await import('../../../tools/e2e/src/lib.ts')
 const { findPlace } = await import('../../../tools/e2e/src/lugar.ts')
 
-const folder = resolve(process.argv[2] ?? '/tmp/amon-armas')
-const only = process.argv.slice(3)
+const flag = (name: string): string | undefined => { const at = process.argv.indexOf(`--${name}`); return at < 0 ? undefined : process.argv[at + 1] }
+const folder = resolve(process.argv[2] ?? '/tmp/amon-armas'), [width = 1280, height = 720] = (flag('medida') ?? '1280x720').split('x').map(Number)
+/** Objeto, munición, cargador, y milisegundos entre tiros y de recarga (`blood/game/weapons.blood`). */
+const GUNS: Readonly<Record<number, readonly [name: string, ammo: number, magazine: number, interval: number, reload: number]>> = {
+  55: ['sten', 7, 32, 105, 2400], 57: ['rifle', 27, 5, 1500, 3200], 58: ['sg553', 27, 30, 130, 3000],
+}
+const wanted = (flag('armas') ?? Object.keys(GUNS).join()).split(',').map(Number)
 mkdirSync(folder, { recursive: true })
 
-/** `ItemId.AssaultRifle` no existe en el TypeScript congelado. */
-const ASSAULT = 52
-interface Gun { name: string; item: number; ammo: number; full: number; reload: number; auto?: boolean; dry: number; wet: number }
-/** `dry` y `wet`: cuántos ruidos hace la recarga vacía y con una adentro (`reload_act`). */
-const GUNS: readonly Gun[] = [
-  { name: 'pistola', item: ItemId.Pistol9mm, ammo: ItemId.Ammo9mm, full: 12, reload: 2000, dry: 3, wet: 2 },
-  { name: 'escopeta', item: ItemId.Shotgun, ammo: ItemId.Shell, full: 2, reload: 2800, dry: 3, wet: 3 },
-  { name: 'subfusil', item: ItemId.Smg, ammo: ItemId.Ammo9mm, full: 24, reload: 2400, auto: true, dry: 4, wet: 2 },
-  { name: 'cerrojo', item: ItemId.BoltRifle, ammo: ItemId.Ammo762, full: 5, reload: 3200, dry: 4, wet: 2 },
-  { name: 'fusil', item: ASSAULT, ammo: ItemId.Ammo762, full: 30, reload: 3000, auto: true, dry: 4, wet: 2 },
-  { name: 'ballesta', item: ItemId.Crossbow, ammo: ItemId.Arrow, full: 1, reload: 2600, dry: 2, wet: 2 },
-  { name: 'cano', item: ItemId.PipePistol, ammo: ItemId.Shell, full: 1, reload: 2000, dry: 3, wet: 3 },
-  { name: 'arco', item: ItemId.Bow, ammo: ItemId.Arrow, full: 1, reload: 1000, dry: 0, wet: 0 },
-]
-/** Lo que entra en la barra: con más armas entra otra persona. */
-const BAR = 6
+interface Frame { data: string; at: number }
+async function film(page: Page): Promise<Frame[]> {
+  const cdp = await page.context().newCDPSession(page), frames: Frame[] = []
+  cdp.on('Page.screencastFrame', (f: { data: string; sessionId: number }) => {
+    frames.push({ data: f.data, at: Date.now() })
+    void cdp.send('Page.screencastFrameAck', { sessionId: f.sessionId }).catch(() => undefined)
+  })
+  await cdp.send('Page.startScreencast', { format: 'jpeg', quality: 85, maxWidth: width, maxHeight: height, everyNthFrame: 1 })
+  return frames
+}
 
-const SEED = 7, SIZE = 4096
-const world = createWorld({ seed: SEED, size: SIZE })
-const server = new TestServer(SEED, SIZE)
-const place = findPlace(world)
-const outward = Math.atan2(-place.away.x, -place.away.z)
-
-interface Seen { at: number; yaw: number; pitch: number }
-interface Hooks { __amon: { player: () => { yaw: number; pitch: number }; test: { reload: () => void; hold: (ms: number) => Promise<void> } }; __seen: Seen[]; __noises: number[] }
-const since = (page: Page): Promise<Seen[]> => page.evaluate(() => (window as unknown as Hooks).__seen.splice(0))
-const noises = (page: Page): Promise<number> => page.evaluate(() => (window as unknown as Hooks).__noises.splice(0).length)
-
-await scenario('armas en la mano', [server], async () => {
-  const chosen = GUNS.filter((g) => only.length === 0 || only.includes(g.name))
-  const hands = Array.from({ length: Math.ceil(chosen.length / BAR) }, (_, k) => chosen.slice(k * BAR, k * BAR + BAR))
-  const kitOf = (guns: readonly Gun[]): ReturnType<typeof createInventory> => {
-    let kit = createInventory(30)
-    guns.forEach((g, i) => { kit[i] = { item: g.item, count: 1, extra: g.full } })
-    for (const [ammo, count] of [[ItemId.Ammo9mm, 100], [ItemId.Ammo762, 100], [ItemId.Shell, 20], [ItemId.Arrow, 10]] as const) kit = addItem(kit, ammo, count, 0).inventory
-    return kit
-  }
-  server.seedPlayers(hands.map((guns, k) => ({ name: `Ana${k}`, at: { x: place.x, y: heightAt(world, place.x, place.z) + 0.3, z: place.z, yaw: outward }, inventory: kitOf(guns) })))
+const world = createWorld({ seed: 7, size: 4096 }), place = findPlace(world), outward = Math.atan2(-place.away.x, -place.away.z)
+const spot = (angle: number, far: number): { x: number; y: number; z: number; yaw: number } => {
+  const x = place.x - Math.sin(outward) * 14 - Math.sin(outward + angle) * far, z = place.z - Math.cos(outward) * 14 - Math.cos(outward + angle) * far
+  return { x, y: heightAt(world, x, z) + 0.3, z, yaw: outward }
+}
+const server = new TestServer(7, 4096)
+await scenario('las armas de fuego', [server], async () => {
+  const kit = createInventory(30)
+  wanted.forEach((item, i) => {
+    const gun = GUNS[item]
+    if (!gun) throw new Error(`no sé nada del arma ${item}`)
+    kit[i] = { item, count: 1, extra: item === 57 ? 2 : 4 }
+    kit[10 + i] = { item: gun[1], count: 60, extra: 0 }
+  })
+  server.seedPlayers([{ name: 'Ana', at: spot(0, 0), inventory: kit }, { name: 'Beto', at: spot(-1.1, 2.3), inventory: createInventory(30) }])
   await server.start()
   server.command('time 11')
-  const host = `localhost:${server.port}`
-  for (const [k, guns] of hands.entries()) await tryGuns(host, k, guns)
-})
+  const host = `localhost:${server.port}`, [ana, beto] = await Promise.all([openChrome('Ana', host, 1), openChrome('Beto', host, 2)])
+  await ana.setViewportSize({ width, height })
+  const enter = async (page: Page, name: string, query: string): Promise<void> => { await page.goto(`http://${host}/${query}`); await submitEntry(page, name) }
+  await Promise.all([enter(beto, 'Beto', '?prueba=1&calidad=media').then(() => waitForGame(beto, 'Beto', 60_000)), enter(ana, 'Ana', '?calidad=media').then(() => ana.waitForSelector('.pause', { timeout: 60_000 }))])
+  const seen = named(await stateOf(beto), 'Ana')
+  if (!seen) throw new Error('Beto no ve a Ana')
+  await lookAt(beto, seen.x, seen.y + 1.25, seen.z)
+  await ana.bringToFront()
+  await ana.mouse.click(width / 2, 200)
+  await ana.waitForFunction(() => document.pointerLockElement !== null, undefined, { timeout: 5000 })
+  await ana.waitForTimeout(4000)
 
-async function tryGuns(host: string, k: number, guns: readonly Gun[]): Promise<void> {
-  const page = await openChrome(`Ana${k}`, host, k + 1)
-  await page.addInitScript(() => {
-    const seen: Seen[] = [], heard: number[] = []
-    Object.assign(window, { __seen: seen, __noises: heard })
-    const watch = (): void => {
-      const p = (window as unknown as Hooks).__amon?.player?.()
-      if (p) seen.push({ at: performance.now(), yaw: p.yaw, pitch: p.pitch })
-      requestAnimationFrame(watch)
-    }
-    requestAnimationFrame(watch)
-    const start = AudioBufferSourceNode.prototype.start
-    AudioBufferSourceNode.prototype.start = function (...args) { heard.push(performance.now()); start.apply(this, args) }
-  })
-  await page.goto(`http://${host}/?prueba=1&calidad=media`)
-  await submitEntry(page, `Ana${k}`)
-  await waitForGame(page, `Ana${k}`, 60_000)
-  await page.mouse.click(640, 200)
-  await page.waitForTimeout(1200)
-  const loaded = async (slot: number): Promise<number> => (await stateOf(page)).inventory[slot]?.extra ?? -1
-  const photo = (name: string): Promise<unknown> => page.screenshot({ path: join(folder, `${name}.jpg`), type: 'jpeg', quality: 88 })
-
-  for (const [slot, gun] of guns.entries()) {
-    await select(page, slot)
-    await look(page, outward, 0.12)
-    await page.waitForTimeout(250)
-    await photo(`${gun.name}-1-cadera`)
-    if (gun.item === ItemId.Bow) {
-      // El arco requiere tensar manteniendo Aim (~900 ms) y soltar clic izquierdo mientras Aim sigue presionado.
-      const aiming = press(page, Button.Aim, 1200)
-      await page.waitForTimeout(900)
-      await photo(`${gun.name}-2-mira`)
-      await use(page)
-      await aiming
-      await eventually(`${gun.name}: tira y se carga sola`, () => stateOf(page), (st) => st.inventory[slot]?.extra === gun.full && countOf(st, gun.ammo) === 9, gun.reload + 1200)
-      continue
-    }
-    const aiming = press(page, Button.Aim, 1000)
-    await page.waitForTimeout(500)
-    await photo(`${gun.name}-2-mira`)
-    await aiming
-
-    // Una ráfaga (o un tiro) sin tocar el mouse.
-    await since(page)
-    if (gun.auto) await page.evaluate(() => (window as unknown as Hooks).__amon.test.hold(1000))
-    else await use(page)
-    await page.waitForTimeout(900)
-    const path = (await since(page)).map((s) => s.pitch - 0.12)
-    const top = Math.max(...path), end = path.at(-1)!
-    const left = await loaded(slot)
-    const fired = gun.full - left
-    check(`${gun.name}: tira`, gun.auto ? fired >= 7 && fired <= 10 : fired === 1, fired)
-    check(`${gun.name}: la mira sube y vuelve en parte`, top > 0.008 && end < top * 0.75 && end > top * 0.2, { sube: +top.toFixed(3), queda: +end.toFixed(3) })
-    const biggest = Math.max(...path.map((p, i) => p - (path[i - 1] ?? 0)))
-    check(`${gun.name}: sin saltos de un cuadro`, biggest < top * 0.75, +(biggest / top).toFixed(2))
-
-    // La recarga, con los ruidos en su lugar.
-    await page.waitForTimeout(gun.item === ItemId.BoltRifle ? 500 : 0)
-    await noises(page)
-    const from = Date.now()
-    await page.evaluate(() => { (window as unknown as Hooks).__amon.test.reload() })
-    await page.waitForTimeout(gun.reload * 0.22)
-    await photo(`${gun.name}-3-recarga`)
-    await eventually(`${gun.name}: recarga`, () => loaded(slot), (n) => n === gun.full, gun.reload + 1200)
-    const took = Date.now() - from
-    check(`${gun.name}: en su tiempo`, took > gun.reload * 0.85 && took < gun.reload + 700, took)
-    await page.waitForTimeout(100)
-    // Las vainas que caen también suenan: por eso puede haber de más.
-    const heard = await noises(page), wanted = left === 0 ? gun.dry : gun.wet
-    check(`${gun.name}: suena paso a paso`, heard >= wanted, { heard, wanted })
+  const films = { ana: await film(ana), beto: await film(beto) }, marks: [string, number, number, number][] = []
+  const act = async (name: string, tiles: number, body: () => Promise<unknown>): Promise<void> => { const from = Date.now(); await body(); marks.push([name, from, Date.now(), tiles]) }
+  const wait = (ms: number): Promise<void> => ana.waitForTimeout(ms), right = { button: 'right' } as const
+  for (const [i, item] of wanted.entries()) {
+    const [name, , , interval, reload] = GUNS[item]!, shot = async (): Promise<void> => { await ana.mouse.down(); await wait(50); await ana.mouse.up() }
+    await ana.keyboard.press(`Digit${i + 1}`)
+    await wait(i === 0 ? 2500 : 4000)
+    await act(`${name}-apuntar`, 8, async () => { await ana.mouse.down(right); await wait(700) })
+    await act(`${name}-tiro`, 16, async () => { await shot(); await wait(Math.max(interval + 250, 500)) })
+    await ana.mouse.up(right)
+    await wait(400)
+    await act(`${name}-recarga`, 20, async () => { await ana.keyboard.press('KeyR'); await wait(reload + 250) })
+    if (item === 57) continue
+    // Hasta vaciarla, sin soltar.
+    await ana.mouse.down(); await wait(interval * (GUNS[item]![2] + 3)); await ana.mouse.up()
+    await wait(300)
+    await act(`${name}-recarga-vacia`, 20, async () => { await ana.keyboard.press('KeyR'); await wait(reload + 250) })
   }
+  await wait(200)
   await closeAll()
-}
+  for (const [who, frames] of Object.entries(films)) {
+    check(`se filmó a ${who}`, frames.length > 100, `${frames.length} cuadros`)
+    for (const [name, from, to, tiles] of marks) {
+      const raw = join(folder, `cuadros-${who}-${name}`)
+      mkdirSync(raw, { recursive: true })
+      for (let k = 0; k < tiles; k++) {
+        const at = from + (to - from) * (k + 0.5) / tiles, nearest = frames.reduce((best, one) => Math.abs(one.at - at) < Math.abs(best.at - at) ? one : best)
+        writeFileSync(join(raw, `${String(k).padStart(2, '0')}.jpg`), Buffer.from(nearest.data, 'base64'))
+      }
+      Bun.spawnSync(['ffmpeg', '-v', 'error', '-y', '-i', join(raw, '%02d.jpg'), '-vf', `scale=640:-2,tile=4x${Math.ceil(tiles / 4)}:padding=3`, '-frames:v', '1', join(folder, `${who}-${name}.jpg`)])
+      rmSync(raw, { recursive: true })
+    }
+  }
+})

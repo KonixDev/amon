@@ -80,7 +80,7 @@ Son armas **sumadas** en los números libres 54, 55, 57 y 58 (el AK actual sigue
 `tools/assets/src/firstperson/adapt.ts` toma el modelo estático de Objaverse, lo escala y alinea a la
 empuñadura/mirilla/boca del donante, lo parte en las piezas móviles (caños, cargador) y copia esqueleto, marcadores
 y clips del arma animada de su tipo (`double_barrel`←sawnoff, `sten_mk5`←SMG casero, `hunting_rifle`←fusil de
-cerrojo, `sg553`←AK). Planillas `fp_*.blood` (mira telescópica con `eye 0.22` en el rifle de caza), `sight_line`/
+cerrojo, `sg553`←AK). Planillas `fp_*.blood` (el rifle de caza se mira por adentro de su mira telescópica, `in_scope`), `sight_line`/
 `holds`/`gunplay`/`gunfire`/`debris`/`shots`, íconos y grabados, modelos de mundo, créditos CC BY y Créditos
 actualizados. Reglas del servidor: `weapons.blood`, `items.blood`, `recipes.blood` (3 recetas: dos caños en mesa 2;
 STEN y rifle de caza en mesa 3; SG553 se encuentra), `trade.blood` (tres ofertas en Armas), `loot.blood` (común,

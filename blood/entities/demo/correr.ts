@@ -258,6 +258,7 @@ if (!process.argv.includes('--servir')) {
       // Doce momentos de la recarga entera; `dato` 1 = vacía.
       'cargar-pistola': [10, 1, 5, 0.04, 1.96], 'cargar-escopeta': [10, 1, 23, 0.04, 2.76], 'cargar-subfusil': [10, 1, 24, 0.04, 2.36], 'cargar-cerrojo': [10, 1, 25, 0.04, 3.16],
       'cargar-fusil': [10, 0, 52, 0.04, 2.96], 'cargar-ballesta': [10, 1, 21, 0.04, 2.56], 'cargar-cano': [10, 1, 22, 0.04, 1.96], 'cargar-arco': [10, 1, 4, 0.04, 1.1],
+      'cargar-dos-canos': [10, 1, 54, 0.04, 2.76], 'cargar-sten': [10, 1, 55, 0.04, 2.36], 'cargar-caza': [10, 1, 57, 0.04, 3.16], 'cargar-sg553': [10, 1, 58, 0.04, 2.96],
       // Tensa, sostiene, suelta y recarga; se arrepiente; y tira la última.
       arco: [24, 0, 4, 0, 2.2], 'arco-afloja': [24, 1, 4, 0.5, 1.1], 'arco-ultima': [24, 2, 4, 0.9, 2],
     }
