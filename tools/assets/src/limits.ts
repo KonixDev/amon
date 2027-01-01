@@ -72,6 +72,12 @@ export const CARD_COLORS = ['green', 'blue', 'red'] as const
 function secured(width: number, height: number, depth: number, x = 0): ModelSpec {
   return { limits: PLACED, script: 'security.py', collider: { hx: width / 2, hy: height / 2, hz: depth / 2, center: { x, y: height / 2, z: 0 } } }
 }
+/** Colocable externo (C-1739): misma caja y choque que `placed`, sin script de Blender. */
+function externalPlaced(piece: PieceKind): ModelSpec {
+  const spec = placed(piece)
+  if (!spec.collider) throw new Error(`Colocable sin choque: ${piece}`)
+  return { limits: spec.limits, collider: spec.collider }
+}
 /** Pieza que existe solo en Blood (`blood/game/pieces.blood`), con sus medidas enteras. */
 const event = (width: number, height: number, depth: number): ModelSpec =>
   ({ limits: PLACED, script: 'events.py', collider: { hx: width / 2, hy: height / 2, hz: depth / 2, center: { x: 0, y: height / 2, z: 0 } } })
@@ -155,8 +161,8 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   'models/props/workbench_2.glb': placed(PieceKind.Workbench2),
   'models/props/workbench_3.glb': placed(PieceKind.Workbench3),
   'models/props/lantern.glb': placed(PieceKind.Lantern),
-  'models/props/homemade_bomb.glb': placed(PieceKind.HomemadeBomb),
-  'models/props/explosive_charge.glb': placed(PieceKind.ExplosiveCharge),
+  'models/props/homemade_bomb.glb': externalPlaced(PieceKind.HomemadeBomb),
+  'models/props/explosive_charge.glb': externalPlaced(PieceKind.ExplosiveCharge),
   'models/props/code_lock.glb': { limits: PLACED, script: 'placeables.py' },
   'models/props/recycler.glb': placed(PieceKind.Recycler),
   'models/props/scrap_crate.glb': { ...placed(PieceKind.ScrapCrate), ...LIDDED },

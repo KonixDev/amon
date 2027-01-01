@@ -75,6 +75,8 @@ describe('créditos', () => {
         const entry = ELEGIDOS.find((one) => one.id === variant.id)
         return entry && entry.licencia.includes('CC BY') ? [variant.target] : []
       }),
+      'icons/homemade_bomb.webp',
+      'icons/explosive_charge.webp',
     ]
     expect(named.map((credit) => credit.pattern).sort()).toEqual([
       ...files.filter((path) => /^models\/(firstperson|weapons\/world)\//.test(path) || /^models\/weapons\/(bandage|medkit|syringe)\.glb$/.test(path)),
@@ -213,7 +215,7 @@ describe('objetos armados por código', () => {
   })
 
   test('el dibujo de cada colocable entra en su caja de choque', () => {
-    const colliders = items.flatMap(([path, spec]) => (spec.collider && spec.script === 'placeables.py' ? [{ path, ...spec.collider }] : []))
+    const colliders = Object.entries(MODELS).flatMap(([path, spec]) => (spec.collider && (spec.script === 'placeables.py' || ['models/props/homemade_bomb.glb', 'models/props/explosive_charge.glb'].includes(path)) ? [{ path, ...spec.collider }] : []))
     expect(colliders.length).toBe(18)
     for (const { path, hx, hy, hz, center } of colliders) {
       const box = manifest.models[path]?.box

@@ -450,7 +450,9 @@ export const CREDITS: readonly Credit[] = [
   ...GARMENTS.map((name): Credit => ({ ...garmentOrigin(name), pattern: `models/weapons/${name}.glb`, changes: 'La prenda de `models/player/clothes.glb` en miniatura, para llevarla en la mano; WebP y Meshopt' })),
   ...GARMENTS.map((name): Credit => ({ ...garmentOrigin(name), pattern: `icons/${name}.webp`, changes: DRAWN })),
   { pattern: 'icons/berries.webp', origin: OWN, author: 'AMON', license: CC0, changes: DRAWN },
-  ...RENDERED_ICONS.filter((name) => !OLD_ICONS.includes(name) && !(ARM_ICONS as readonly string[]).includes(name) && name !== 'berries' && !(GARMENTS as readonly string[]).includes(name)).map((name) => scanned(`icons/${name}.webp`, itemSources(iconModel(name)), DRAWN)),
+  ...RENDERED_ICONS.filter((name) => !OLD_ICONS.includes(name) && !(ARM_ICONS as readonly string[]).includes(name) && name !== 'berries' && name !== 'homemade_bomb' && name !== 'explosive_charge' && !(GARMENTS as readonly string[]).includes(name)).map((name) => scanned(`icons/${name}.webp`, itemSources(iconModel(name)), DRAWN)),
+  { pattern: 'icons/homemade_bomb.webp', origin: '«Time Bomb» https://sketchfab.com/models/0f5deb2dcbd9416dac3b72a3fd85d054', author: 'barism09', license: CC_BY, changes: 'Ícono dibujado con el modelo adaptado del explosivo (tools/assets/src/icons-page.ts), fondo transparente, 128 px, WebP' },
+  { pattern: 'icons/explosive_charge.webp', origin: '«Makeshift C-4 Explosive» https://sketchfab.com/models/b72abe326c5d4bc5affe67e41edb88ad', author: 'lion.gelders', license: CC_BY, changes: 'Ícono dibujado con el modelo adaptado del explosivo (tools/assets/src/icons-page.ts), fondo transparente, 128 px, WebP' },
   ...BLOOD_ICONS.map((name): Credit => ({
     pattern: `icons/${name}.webp`, origin: OWN, author: 'AMON', license: CC0, changes: 'Modelado, pintado y dibujado por código en Blender (tools/assets/blender/animal_icons.py), 128 px, WebP',
   })),

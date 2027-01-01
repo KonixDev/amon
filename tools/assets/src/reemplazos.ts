@@ -57,6 +57,9 @@ export const REEMPLAZOS: Readonly<Record<string, Slot>> = {
   stone_pickaxe: { target: 'models/weapons/stone_pickaxe.glb', box: { min: [-0.032, -0.132, -0.221], max: [0.032, 0.431, 0.117] }, limits: ARM_LIMITS, map: ['z', 'y', 'x'], textureSize: 512, quality: 78 },
   torch: { target: 'models/weapons/torch.glb', box: { min: [-0.05, -0.161, -0.057], max: [0.049, 0.461, 0.045] }, limits: ARM_LIMITS, map: ['z', 'x', 'y'], textureSize: 512, quality: 78 },
   spear: { target: 'models/weapons/spear.glb', box: { min: [-0.021, -0.04, -1.23], max: [0.021, 0.037, 0.721] }, limits: ARM_LIMITS, map: ['x', 'y', 'z'], textureSize: 512, quality: 78 },
+  // Explosivos colocables: reemplazan el modelo manteniendo caja, origen y choque.
+  homemade_bomb: { target: 'models/props/homemade_bomb.glb', box: { min: [-0.144, 0, -0.1], max: [0.144, 0.218, 0.089] }, limits: [3000, 1000, 300], textureSize: 512, quality: 78 },
+  explosive_charge: { target: 'models/props/explosive_charge.glb', box: { min: [-0.171, 0, -0.072], max: [0.171, 0.257, 0.072] }, limits: [3000, 1000, 300], textureSize: 512, quality: 78 },
   machete: { target: 'models/weapons/machete.glb', box: { min: [-0.022, -0.084, -0.052], max: [0.022, 0.671, 0.009] }, limits: ARM_LIMITS, map: ['x', 'z', 'y'], textureSize: 512, quality: 78 },
 }
 

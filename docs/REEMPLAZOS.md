@@ -137,9 +137,14 @@ Se adaptaron los 10 acantilados disponibles: 7 reemplazan los modelos base y 3 s
   como variante de `bush` (`models/trees/variants/bush_3.glb`, kind 66), ambas CC0. `MODEL_PATHS` pasa a 67 kinds
   (`VARIANT_COUNT = 34`), con `variant_at` resolviendo índices no contiguos. `ELEGIDOS` suma 2 entradas (85 total,
   67 disponibles). Total de `assets/`: 266,4 MB (tope 280 MB).
-- **Armas nuevas (pendientes):** 6 modelos elegidos disponibles: Shotgun, STEN Mk5, Hunting Rifle, SG553, Time
-  Bomb y Makeshift C-4. Faltan `ItemId`/protocolo al final, reglas de servidor/crafteo/tienda, íconos, planillas de
-  `gunplay`, holds y primera persona con animaciones/huesos adaptados; los modelos elegidos son estáticos y las armas
-  de fuego de Blood necesitan esqueleto y clips (`models/firstperson/<arma>.glb`), así que no se reemplazaron por
-  armas sin animación. El AK actual se conserva; los 3 bloqueados (Sledge Hammer, MP5, AKM old) no se sustituyen.
+- **Explosivos adaptados (fase 6):** Time Bomb (barism09) reemplaza el modelo de `homemade_bomb` y Makeshift C-4
+  Explosive (lion.gelders) el de `explosive_charge`, con la misma caja, choque, origen y mecánica de colocable;
+  `MODELS` los toma como colocables externos (sin script de Blender), íconos regenerados desde los modelos nuevos,
+  créditos y `CreditsText.LINES` actualizados. Cambios de nombre/mecánica e ItemId nuevos no hicieron falta porque
+  el pedido los plantea como reemplazo/complemento de esos dos colocables.
+- **Armas de fuego nuevas (pendientes):** 4 modelos elegidos disponibles sin adaptar: Shotgun (Artem Goyko), STEN
+  Mk5 (Alexander Kirby), Hunting Rifle (Charlie Tinley) y SG553 (wburton). Requieren `ItemId`/protocolo al final,
+  reglas de servidor/crafteo/tienda/loot, íconos, planillas de `gunplay`, holds y primera persona con esqueleto y
+  clips (`models/firstperson/<arma>.glb`); los modelos elegidos son estáticos y no se reemplazaron por armas sin
+  animación. El AK actual se conserva; los 3 bloqueados (Sledge Hammer, MP5, AKM old) no se sustituyen.
 - **18 modelos bloqueados de Sketchfab** siguen sin descarga lícita disponible (lista exacta arriba).
