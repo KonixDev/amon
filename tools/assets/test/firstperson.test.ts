@@ -2,7 +2,9 @@ import { describe, expect, test } from 'bun:test'
 import { join } from 'node:path'
 import type { Animation, Document, Node } from '@gltf-transform/core'
 import { Matrix4, Quaternion, Vector3 } from 'three'
-import { ARM_BONES } from '../src/firstperson/rig.ts'
+import { Donor } from '../src/firstperson/borrow.ts'
+import { FPS } from '../src/firstperson/convert.ts'
+import { ARM_BONES, need } from '../src/firstperson/rig.ts'
 import { FIRST_PERSON, FIRST_PERSON_ARMS, type FirstPerson, type Weapon } from '../src/firstperson/weapons.ts'
 import { gltfIO } from '../src/glb.ts'
 import { ASSETS_DIR } from '../src/paths.ts'
@@ -109,6 +111,20 @@ describe('primera persona', () => {
       const at = (i: number): Quaternion => new Quaternion().fromArray(turns.getElement(i, [])).normalize()
       const worst = Math.max(...Array.from({ length: times.getCount() - 1 }, (_, i) => at(i).angleTo(at(i + 1)) / Math.max(1, (times.getScalar(i + 1) - times.getScalar(i)) * 30)))
       expect([name, clip.getName(), bone, worst * 180 / Math.PI < (most[name] ?? 45)]).toEqual([name, clip.getName(), bone, true])
+    }
+  })
+
+  test('en el rifle de caza la mano va al cerrojo con el pulgar plegado: estirado, al bajar de la mira quedaba delante del ojo', async () => {
+    const rifle = await Donor.open('hunting_rifle')
+    // Del principio al final de cada vez que la mano está en la perilla, en segundos del clip: cuánto se aparta la yema del nudillo del medio.
+    for (const [clip, from, to] of [['fire', 0.22, 1.04], ['reload_empty', 0.27, 0.9], ['reload_empty', 3.46, 3.9]] as const) {
+      let most = 0
+      for (let t = from; t <= to; t += 1 / FPS) {
+        const world = rifle.at(clip, t), thumb = need(world, 'R_thumb3')
+        most = Math.max(most, new Vector3(0, 0, -0.018).applyQuaternion(thumb.rotation).add(thumb.position).distanceTo(need(world, 'R_middle1').position))
+      }
+      // Plegado son 5 cm; cerrado sobre la culata, 8; estirado, 13.
+      expect([clip, from, most < 0.06 ? 'plegado' : `${(most * 100).toFixed(1)} cm`]).toEqual([clip, from, 'plegado'])
     }
   })
 

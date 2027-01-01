@@ -6,8 +6,8 @@
 import { Euler, Quaternion, Vector3 } from 'three'
 import { type Donor, type World, splitShells } from './borrow.ts'
 import { type Hand, type Side, handOf, moveHand, placeHand } from './grip.ts'
-import { type HandSpec, facing } from './holds.ts'
-import { type Pose, between, need, pose, seenFrom, within } from './rig.ts'
+import { type HandSpec, type Shape, facing, shaped } from './holds.ts'
+import { type Pose, between, need, pose, restLocals, seenFrom, within } from './rig.ts'
 import { Solver } from './solve.ts'
 import type { Geometry } from './source.ts'
 
@@ -42,6 +42,22 @@ function boltTo(donor: Donor, { side, at, knob, was, visits }: Bolt): Retake {
     const shift = knob.clone().applyQuaternion(now.rotation).add(now.position).sub(was.clone().applyQuaternion(old.rotation).add(old.position))
     shift.multiplyScalar(held).applyQuaternion(gun.rotation)
     for (const [name, one] of world) if (name.startsWith(`${side}_`)) world.set(name, pose(one.position.clone().add(shift), one.rotation))
+  }
+}
+
+/** El pulgar derecho, plegado sobre la palma mientras dura cada visita (empieza, está, suelta, ya volvió); el resto de la mano queda como estaba. */
+function foldThumb(donor: Donor, folded: Shape[0], visits: Readonly<Record<string, readonly Visit[]>>): Retake {
+  const { rest } = donor.arms, locals = restLocals(rest), bent = shaped(rest, [folded, [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]])
+  return (world, clip, time) => {
+    const k = Math.max(0, ...(visits[clip] ?? []).map((visit) => visiting(visit, time)))
+    if (k === 0) return
+    let was = need(world, 'R_wrist'), now = was
+    for (const bone of ['R_thumb1', 'R_thumb2', 'R_thumb3']) {
+      const one = need(world, bone), turn = seenFrom(was, one).rotation.slerp(need(bent, bone), k)
+      was = one
+      now = within(now, pose(need(locals, bone).position, turn))
+      world.set(bone, now)
+    }
   }
 }
 
@@ -121,10 +137,15 @@ export const RETAKES: Readonly<Record<string, { rest: Readonly<Record<string, Ve
   sten_mk5: { rest: { bolt: new Vector3(0, 0.099, -0.172), mag: STEN_MAG }, make: sten },
   hunting_rifle: {
     rest: { bolt: new Vector3(0, 0.0905, -0.030) },
-    make: (donor) => Promise.resolve(boltTo(donor, {
-      side: 'R', at: new Vector3(0, 0.0905, -0.030), knob: new Vector3(0.022, -0.0215, 0.0585), was: new Vector3(0.050, -0.033, 0.062),
-      visits: { fire: [[0.1, 0.30, 0.97, 1.2]], reload_empty: [[0.14, 0.36, 0.86, 1.04], [3.39, 3.53, 3.81, 4.15]] },
-    })),
+    make: (donor) => {
+      const bolt = boltTo(donor, {
+        side: 'R', at: new Vector3(0, 0.0905, -0.030), knob: new Vector3(0.022, -0.0215, 0.0585), was: new Vector3(0.050, -0.033, 0.062),
+        visits: { fire: [[0.1, 0.30, 0.97, 1.2]], reload_empty: [[0.14, 0.36, 0.86, 1.04], [3.39, 3.53, 3.81, 4.15]] },
+      })
+      // El autor abre el pulgar del todo camino a la perilla. Con la mira telescópica el arma está más cerca del ojo, y quedaba delante de la cara.
+      const thumb = foldThumb(donor, [0.5, 0.5, 0.5, 0.3], { fire: [[0.07, 0.22, 1.04, 1.3]], reload_empty: [[0.1, 0.27, 0.9, 1.08], [3.3, 3.46, 3.9, 4.18]] })
+      return Promise.resolve((world, clip, time) => { bolt(world, clip, time); thumb(world, clip, time) })
+    },
   },
   sg553: {
     rest: { bolt: new Vector3(0, 0.0945, -0.150) },
