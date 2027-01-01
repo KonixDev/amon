@@ -205,6 +205,5 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   ...Object.fromEntries(Object.keys(WORLD_ARMS).map((name) => [`${WORLD_DIR}/${name}.glb`, { limits: WORLD_LIMITS, looseLimit: WORLD_PARTS_LIMIT, maxMaterials: 1 }])),
   // Lo suelto del campo se repite por miles: un material, una llamada de dibujo.
   ...Object.fromEntries(Object.entries(WILD).map(([name, { limits }]) => [`models/wild/${name}.glb`, { limits, maxMaterials: 1 }])),
-  // Otro dibujo del mismo objeto: los topes de su base.
-  ...Object.fromEntries(VARIANTES.map(({ target, limits }) => [target, { limits, maxMaterials: 1 }])),
+  ...Object.fromEntries(VARIANTES.map(({ target, make }) => [target, { limits: make.limits, maxMaterials: 1 }])),
 }

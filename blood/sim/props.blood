@@ -94,9 +94,19 @@ pub fn arid_tree_shape(kind: u8, x: f64, z: f64, scale: f64, biome: [f64; 4]) ->
     }
 }
 
-/// Envolvente del objeto en `(x, z)` teniendo en cuenta cardones y espinillos del bioma árido.
+/// Envolvente del objeto en `(x, z)` teniendo en cuenta cardones y espinillos del bioma árido, y las variantes con choque propio.
 pub fn prop_shape_in(kind: u8, x: f64, z: f64, scale: f64, biome: [f64; 4]) -> Option<PropShape> {
     if arid_tree_shape(kind, x, z, scale, biome) is .Some(shape) { return .Some(shape) }
+    if variant_span(kind, prop_look(kind, x, z)) is .Some(span) {
+        let (hx, height, hz) = (0.0f64, 0.0f64, 0.0f64)
+        for i in span[0]..span[1] {
+            let b = VARIANT_BOXES[i]
+            hx = hx.max(b[0].abs() + b[3])
+            height = height.max(b[1] + b[4])
+            hz = hz.max(b[2].abs() + b[5])
+        }
+        return .Some(box_shape(hx * scale, height * scale, hz * scale))
+    }
     prop_collider(kind, scale)
 }
 
@@ -226,6 +236,38 @@ priv fn crag_colliders(scale: f64, x: f64, y: f64, z: f64, resource_id: u32, slo
     out.push(Collider { kind: ColliderKind.CYLINDER, x, y: y_base + 5.8 * scale, z, radius: 1.00 * scale, height: 2.2 * scale, id: resource_id })
 }
 
+/// Con cuál de sus dibujos sale un objeto en `(x, z)`: 0 es el de siempre y 1 en adelante, sus variantes. Es el mismo sorteo con que
+/// `amon.nature` elige el modelo (`choose_looks` y `variant_look`): una prueba de allá compara los dos.
+pub fn prop_look(kind: u8, x: f64, z: f64) -> u64 {
+    for row in VARIANT_COUNTS {
+        if row[0] != kind { continue }
+        let looks = row[1].to_f64() + 1.0
+        let dice = prop_lattice((x * 8.0).floor().to_i32() + 1013, (z * 8.0).floor().to_i32() - 733, 139)
+        return (dice * looks).floor().min(looks - 1.0).to_u64()
+    }
+    0
+}
+
+/// Dónde están las cajas del dibujo `look`; `.None` si es el de siempre o uno que choca igual.
+priv fn variant_span(kind: u8, look: u64) -> Option<[u64; 2]> {
+    if look == 0 { return .None }
+    for row in VARIANT_SPANS {
+        if row[0] == kind.to_u64() && row[1] == look { return .Some([row[2], row[3]]) }
+    }
+    .None
+}
+
+/// Las cajas de una variante, puestas en su lugar. Las que arrancan en el suelo bajan `BOX_DIP`, como las de los demás.
+priv fn variant_colliders(span: [u64; 2], scale: f64, x: f64, y: f64, z: f64, yaw: f64, resource_id: u32, slope: f64, mut out: Vec<Collider>) {
+    let y_base = y - vehicle_sink(scale, slope)
+    let (sin, cos) = yaw.sin_cos()
+    for i in span[0]..span[1] {
+        let b = VARIANT_BOXES[i]
+        let floor = if b[1] > 0.0 { b[1] * scale } else { -BOX_DIP }
+        push_prop_box(x, y_base, z, sin, cos, yaw, scale, resource_id, b[0], floor, (b[1] + b[4]) * scale, b[2], b[3], b[5], false, mut out)
+    }
+}
+
 /// Las cajas de un acantilado, puestas en su lugar.
 pub fn cliff_colliders(kind: u8, scale: f64, x: f64, y: f64, z: f64, yaw: f64, resource_id: u32, mut out: Vec<Collider>) {
     if !amon.worldgen.is_cliff(kind) { return }
@@ -246,8 +288,17 @@ pub fn cliff_colliders(kind: u8, scale: f64, x: f64, y: f64, z: f64, yaw: f64, r
 
 /// Todo lo que frena de un objeto puesto en `(x, y, z)`, teniendo en cuenta bioma (árboles áridos) y pendiente (`slope`).
 pub fn prop_colliders_placed(kind: u8, scale: f64, x: f64, y: f64, z: f64, yaw: f64, resource_id: u32, biome: [f64; 4], slope: f64, mut out: Vec<Collider>) {
+    look_colliders(prop_look(kind, x, z), kind, scale, x, y, z, yaw, resource_id, biome, slope, mut out)
+}
+
+/// Lo mismo, diciendo con qué dibujo (`prop_look`).
+priv fn look_colliders(look: u64, kind: u8, scale: f64, x: f64, y: f64, z: f64, yaw: f64, resource_id: u32, biome: [f64; 4], slope: f64, mut out: Vec<Collider>) {
     if amon.worldgen.is_cliff(kind) {
         cliff_colliders(kind, scale, x, y, z, yaw, resource_id, mut out)
+        return
+    }
+    if variant_span(kind, look) is .Some(span) {
+        variant_colliders(span, scale, x, y, z, yaw, resource_id, slope, mut out)
         return
     }
     if kind == amon.worldgen.PropKind.CAR {

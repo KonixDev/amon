@@ -5,9 +5,12 @@ priv fn single_prop(kind: u8, x: f64, y: f64, z: f64, yaw: f64, scale: f64) -> a
     amon.worldgen.Props { kind: [kind], x: [x.to_f32()], y: [y.to_f32()], z: [z.to_f32()], yaw: [yaw.to_f32()], scale: [scale.to_f32()] }
 }
 
-priv fn prop_world(kind: u8, yaw: f64, scale: f64) -> TestWorld {
+/// El objeto con su modelo de siempre, toque el que toque en el origen.
+priv fn prop_world(kind: u8, yaw: f64, scale: f64) -> TestWorld { look_world(0, kind, yaw, scale, 0.0) }
+
+priv fn look_world(look: u64, kind: u8, yaw: f64, scale: f64, slope: f64) -> TestWorld {
     let list: Vec<Collider> = []
-    prop_colliders_at(single_prop(kind, 0.0, 0.0, 0.0, yaw, scale), 0, 77, mut list)
+    look_colliders(look, kind, scale, 0.0, 0.0, 0.0, yaw, 77, TEMPERATE_BIOME, slope, mut list)
     test_world(test_flat, 0.0, list)
 }
 
@@ -94,7 +97,7 @@ test "vehículos girados y en ladera: respetan yaw (x_w = x + bx·cos + bz·sin)
     assert !shot_hits(mut w, 1.5, 1.15, -4.0, 1.5, 1.15, 4.0)
     assert shot_hits(mut w, -1.58, 1.15, -4.0, -1.58, 1.15, 4.0)
     // En ladera (`slope = 1.0`), `sink = 0.05 + 1.0 * 0.12 = 0.17` baja el techo de CAR de 1.46 a 1.29.
-    let sloped = prop_world_in(amon.worldgen.PropKind.CAR, 0.0, 0.0, 0.0, 1.0, TEMPERATE_BIOME, 1.0)
+    let sloped = look_world(0, amon.worldgen.PropKind.CAR, 0.0, 1.0, 1.0)
     assert !shot_hits(mut sloped, -4.0, 1.38, 0.35, 4.0, 1.38, 0.35)
     assert shot_hits(mut sloped, -4.0, 1.22, 0.35, 4.0, 1.22, 0.35)
 }
@@ -169,4 +172,45 @@ test "bioma árido: CACTUS (4.9 m, sin follaje) y ACACIA (5.9 m, copa propia), m
     assert seen_cactus && seen_acacia
     // Un árbol seco en árido sigue siendo `DEAD_TREE` (9 m), nunca cardón ni espinillo.
     assert arid_tree_kind(amon.worldgen.PropKind.DEAD_TREE, 0.0, 0.0, arid) == ARID_NONE
+}
+
+test "variantes: el lugar decide cuál toca, salen todas, y cada una frena con sus cajas" {
+    for row in VARIANT_COUNTS {
+        let seen: [u64; 8] = [0; 8]
+        for i in 0..4000 {
+            // Como guarda el mundo sus posiciones: en `f32`, y el sorteo sale de ese número.
+            let (x, z) = ((i.to_f64() * 3.7 - 7000.0).to_f32().to_f64(), (i.to_f64() * 2.3 - 4000.0).to_f32().to_f64())
+            let look = prop_look(row[0], x, z)
+            assert look <= row[1].to_u64() && look == prop_look(row[0], x, z)
+            seen[look] += 1
+            let list: Vec<Collider> = []
+            prop_colliders_in(single_prop(row[0], x, 0.0, z, 0.0, 1.0), 0, 77, TEMPERATE_BIOME, 0.0, mut list)
+            let want: Vec<Collider> = []
+            look_colliders(look, row[0], 1.0, x, 0.0, z, 0.0, 77, TEMPERATE_BIOME, 0.0, mut want)
+            assert list == want
+            // Lo que envuelve al objeto lo contiene entero: con eso se busca qué hay cerca.
+            let .Some(shape) = prop_shape_in(row[0], x, z, 1.0, TEMPERATE_BIOME) else { assert false; return }
+            if look == 0 { continue }
+            for c in list {
+                assert (c.x - x).abs() + c.hx <= shape.hx + 0.01 && (c.z - z).abs() + c.hz <= shape.hz + 0.01 && c.y + c.hy <= shape.height + 0.01
+            }
+        }
+        // En partes iguales, más o menos.
+        for look in 0..=row[1].to_u64() { assert seen[look].to_f64() > 4000.0 / (row[1].to_f64() + 1.0) * 0.8 }
+    }
+    // Lo que no tiene variantes con choque propio sale siempre igual.
+    assert prop_look(amon.worldgen.PropKind.BARREL, 12.0, 30.0) == 0 && prop_look(amon.worldgen.PropKind.CRAG, 12.0, 30.0) == 0
+}
+
+test "VAN: el furgón cerrado frena arriba; el camión deja pasar el tiro sobre la caja y se puede pisar" {
+    let closed = look_world(1, amon.worldgen.PropKind.VAN, 0.0, 1.0, 0.0)
+    assert shot_hits(mut closed, -4.0, 1.70, 1.0, 4.0, 1.70, 1.0)
+    // Mide 4,35 m: donde la camioneta de siempre seguía, ya no hay nada.
+    assert !shot_hits(mut closed, -4.0, 1.00, 2.40, 4.0, 1.00, 2.40)
+    let truck = look_world(2, amon.worldgen.PropKind.VAN, 0.0, 1.0, 0.0)
+    assert shot_hits(mut truck, -4.0, 1.50, -1.4, 4.0, 1.50, -1.4)
+    assert !shot_hits(mut truck, -4.0, 1.50, 1.0, 4.0, 1.50, 1.0)
+    assert shot_hits(mut truck, -4.0, 0.95, 1.0, 4.0, 0.95, 1.0)
+    // Desde arriba, el piso de la caja está a 0,72.
+    assert !shot_hits(mut truck, 0.1, 3.0, 1.0, 0.1, 0.80, 1.0) && shot_hits(mut truck, 0.1, 3.0, 1.0, 0.1, 0.60, 1.0)
 }

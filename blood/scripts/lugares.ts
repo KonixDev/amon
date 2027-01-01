@@ -119,21 +119,21 @@ export function randomViews(world: World, count: number): Place[] {
   return places
 }
 
-/** Parado cerca de `count` cosas de ese tipo, repartidas por el mundo. `away` = metros. */
-export function thingViews(world: World, kind: number, count: number, away: number): Place[] {
+/** Parado cerca de `count` cosas de ese tipo, repartidas por el mundo o dentro de un bioma. `away` = metros. */
+export function thingViews(world: World, kind: number, count: number, away: number, biome?: Biome): Place[] {
   const side = world.params.size / 64
   const places: Place[] = []
   for (let i = 0; i < side * side && places.length < count; i++) {
     const at = i * 1597 % (side * side)
     const { props } = generateSector(world, at % side, Math.floor(at / side))
-    const j = props.kind.indexOf(kind)
+    const j = props.kind.findIndex((one, i) => one === kind && (!biome || biomeAt(world, props.x[i]!, props.z[i]!)[BIOMES.indexOf(biome)]! > 0.8))
     if (j < 0) continue
     for (let k = 0; k < 8; k++) {
       const yaw = k / 8 * Math.PI * 2
       const [x, z] = [props.x[j]! + Math.sin(yaw) * away, props.z[j]! + Math.cos(yaw) * away]
       const y = heightAt(world, x, z)
       if (y < 0.5 || Math.abs(y - props.y[j]!) > away * 0.25 || !clear(world, x + Math.sin(yaw) * 9, z + Math.cos(yaw) * 9, yaw + Math.PI)) continue
-      places.push({ name: `cosa-${kind}-${places.length + 1}`, x, y: y + EYES, z, yaw, pitch: -0.03 })
+      places.push({ name: `cosa-${kind}${biome ? `-${biome}` : ''}-${places.length + 1}`, x, y: y + EYES, z, yaw, pitch: away < 6 ? -0.2 : -0.03 })
       break
     }
   }

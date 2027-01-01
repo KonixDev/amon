@@ -11,7 +11,7 @@
  * `--sitio rail_station` (o los demás; varios con coma): desde el aire, de afuera, parado en el camino que llega y de cerca.
  * `--bioma arido` (o `templado`, `tundra`, `nieve`; varios con coma): tres vistas a la altura de los ojos bien adentro del bioma.
  * `--azar 8`: parado en ocho puntos cualquiera, sin elegir.
- * `--cosa 16,17`: dos de cada objeto suelto de ese número (`PropKind`).
+ * `--cosa 16,17`: dos de cada objeto suelto de ese número (`PropKind`); con `--metros 3.5`, a esa distancia, y con `--bioma`, uno por bioma.
  * `--semilla 7 --mapa 4096`: qué mundo.
  * `--hora 0.3,0.5,0.742`: cada vista a varias horas, `<vista>-<hora>.png`, sin volver a cargar el mundo.
  * `--cambios archivo.json`: prueba un cambio de shader sin compilar. Una lista de pares [texto, reemplazo].
@@ -36,6 +36,7 @@ const quality = option('calidad', 'medium')
 const siteName = option('sitio', '')
 const biomes = option('bioma', '').split(',').filter(Boolean)
 const things = option('cosa', '').split(',').filter(Boolean).map(Number)
+const metres = Number(option('metros', '0'))
 const wandering = Number(option('azar', '0'))
 const seed = Number(option('semilla', '7'))
 const size = sizeOf(option('mapa', '4096'))
@@ -91,7 +92,10 @@ function siteViews(name: string): Place[] {
   return [above(`${name}_aire`, 0.6, 1.5), stand(`${name}_afuera`, 0.35, 1.7, 0.03), stand(name, 0.12, 1, 0.02), stand(`${name}_cerca`, 0.62, 0.62, 0.03), stand(`${name}_lejos`, 0.5, 2.4, 0.02), stand(`${name}_centro`, 0.0, 0.3, 0.05)]
 }
 for (const name of biomes) if (!isBiome(name)) throw new Error(`No hay bioma ${name}. Hay: ${BIOMES.join(', ')}`)
-const views = siteName ? siteName.split(',').flatMap(siteViews) : things.length > 0 ? things.flatMap((kind) => thingViews(world, kind, 2, kind < 14 ? 14 : 9)) : wandering > 0 ? randomViews(world, wandering) : biomes.length > 0 ? biomes.filter(isBiome).flatMap((name) => biomeViews(world, name)) : usualViews()
+const views = siteName ? siteName.split(',').flatMap(siteViews) : things.length > 0 ? things.flatMap((kind) => {
+  const away = metres || (kind < 14 ? 14 : 9)
+  return biomes.length > 0 ? biomes.filter(isBiome).flatMap((name) => thingViews(world, kind, 1, away, name)) : thingViews(world, kind, 2, away)
+}) : wandering > 0 ? randomViews(world, wandering) : biomes.length > 0 ? biomes.filter(isBiome).flatMap((name) => biomeViews(world, name)) : usualViews()
 
 /** Todo shader que se arme en `browser` pasa antes por los reemplazos. */
 function changeShaders(browser: Browser, file: string): void {

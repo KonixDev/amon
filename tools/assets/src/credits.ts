@@ -294,7 +294,7 @@ export const CREDITS: readonly Credit[] = [
     const { titulo, pagina, autor, licencia } = originalOf(variant)
     return {
       pattern: variant.target, origin: `«${titulo}» ${pagina}`, author: autor, license: licencia === 'CC0 1.0' ? CC0 : CC_BY,
-      changes: 'Original llevado a la medida de la piedra del juego; normales suavizadas, tres niveles, texturas reducidas a WebP y Meshopt (tools/assets/src/externo.ts)',
+      changes: `Llevado a su medida real con una sola escala${variant.make.pick || variant.make.trim ? ', sin las partes que no van' : ''}; ${variant.make.bake ? 'malla liviana con lámina propia, pintada con el color y el relieve del original' : 'la malla y la lámina son las del original'}; tres niveles, texturas reducidas a WebP y Meshopt (tools/assets/src/externo.ts)`,
     }
   }),
   scanned('models/rocks/*_node.glb', ['rock_moss_set_02'], `${REDUCED}; veta agregada por código`),
