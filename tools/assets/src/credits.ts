@@ -2,6 +2,7 @@ import { CLOTHES, GARMENTS } from './clothes.ts'
 import { CC_BY, ORIGINS } from './firstperson/origins.ts'
 import { type ArmsName, FIRST_PERSON, FIRST_PERSON_ARMS, type FirstPerson, originsOf } from './firstperson/weapons.ts'
 import { ARM_ICONS, BLOOD_ICONS, RENDERED_ICONS, iconModel, SHEET_A_NAMES, SHEET_B_NAMES } from './icons.ts'
+import { HERRAMIENTAS, originalDe } from './herramientas.ts'
 import { CURES, itemSources } from './items.ts'
 import { SHARED } from './sketchfab.ts'
 import { GUARD_RANKS } from './guards.ts'
@@ -86,8 +87,6 @@ const AUTHORS: Readonly<Record<string, string>> = {
   denim_fabric_03: 'colormass, Rico Cilliers',
   knitted_fleece: 'colormass, Rico Cilliers',
   cross_pein_hammer: 'Tics',
-  wooden_axe_03: 'Ulan Cabanilla',
-  picke_dirty_01: 'Dennis Halbeck',
   machete: 'Ulan Cabanilla',
   bolt_action_rifle_7_62: 'Mateusz Sadek',
   wooden_crate_01: 'James Ray Cock',
@@ -96,7 +95,6 @@ const AUTHORS: Readonly<Record<string, string>> = {
   stone_fire_pit: 'Sebastian Platen',
   Lantern_01: 'Rajil Jose Macatangay',
   oil_tin: 'Niklas',
-  alarm_clock_01: 'Yann Kervran, James Ray Cock',
   bench_vice_01: 'Yann Kervran, Antanas Kep',
   old_drill_press: 'Harsh Vardhan Singh',
   metal_toolbox: 'Mateusz Sadek',
@@ -301,6 +299,13 @@ export const CREDITS: readonly Credit[] = [
       changes: `Llevado a su medida real con una sola escala${variant.make.pick || variant.make.trim ? ', sin las partes que no van' : ''}; ${variant.make.bake ? `malla liviana con lámina propia, pintada con el color y el relieve del original${variant.make.bake.stone ? '; llevada al gris del mundo, con la veta de «marble_cliff_02» de Poly Haven (CC0) encima y cerrada por abajo' : ''}` : 'la malla y la lámina son las del original'}; tres niveles, texturas reducidas a WebP y Meshopt (tools/assets/src/externo.ts)`,
     }
   }),
+  ...HERRAMIENTAS.flatMap((one): Credit[] => {
+    const { titulo, pagina, autor } = originalDe(one), origin = `«${titulo}» ${pagina}`, name = one.target.replace(/^.*\/|\.glb$/g, '')
+    return [
+      { pattern: one.target, origin, author: autor, license: CC_BY, changes: 'Girado y llevado a su medida real con una sola escala, con el origen donde lo agarra la mano o donde apoya; la malla y la lámina son las del original, en tres niveles; WebP y Meshopt (tools/assets/src/herramientas.ts)' },
+      { pattern: `icons/${name}.webp`, origin, author: autor, license: CC_BY, changes: 'Dibujado con el modelo del juego ya adaptado (tools/assets/src/icons-page.ts), fondo transparente, 128 px, WebP' },
+    ]
+  }),
   scanned('models/rocks/*_node.glb', ['rock_moss_set_02'], `${REDUCED}; veta agregada por código`),
   scanned('models/weapons/pistol.glb', ['service_pistol'], 'Una sola malla, girada y centrada en la empuñadura, WebP y Meshopt'),
   scanned('models/weapons/hatchet.glb', ['rock_09', 'rough_wood', 'fabric_leather_02'], `${CODED}. Cabeza: escaneo deformado`),
@@ -420,7 +425,7 @@ export const CREDITS: readonly Credit[] = [
   ...GARMENTS.map((name): Credit => ({ ...garmentOrigin(name), pattern: `models/weapons/${name}.glb`, changes: 'La prenda de `models/player/clothes.glb` en miniatura, para llevarla en la mano; WebP y Meshopt' })),
   ...GARMENTS.map((name): Credit => ({ ...garmentOrigin(name), pattern: `icons/${name}.webp`, changes: DRAWN })),
   { pattern: 'icons/berries.webp', origin: OWN, author: 'AMON', license: CC0, changes: DRAWN },
-  ...RENDERED_ICONS.filter((name) => !OLD_ICONS.includes(name) && !(ARM_ICONS as readonly string[]).includes(name) && name !== 'berries' && !(GARMENTS as readonly string[]).includes(name)).map((name) => scanned(`icons/${name}.webp`, itemSources(iconModel(name)), DRAWN)),
+  ...RENDERED_ICONS.filter((name) => !OLD_ICONS.includes(name) && !(ARM_ICONS as readonly string[]).includes(name) && name !== 'berries' && !HERRAMIENTAS.some(({ target }) => target.endsWith(`/${name}.glb`)) && !(GARMENTS as readonly string[]).includes(name)).map((name) => scanned(`icons/${name}.webp`, itemSources(iconModel(name)), DRAWN)),
   ...BLOOD_ICONS.map((name): Credit => ({
     pattern: `icons/${name}.webp`, origin: OWN, author: 'AMON', license: CC0, changes: 'Modelado, pintado y dibujado por código en Blender (tools/assets/blender/animal_icons.py), 128 px, WebP',
   })),

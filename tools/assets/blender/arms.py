@@ -12,19 +12,6 @@ from kit import X, Y, Z, bind, bolt, box, cyl, flat, handle, lathe, levels, loft
 SRC, OUT, NAME, LIMITS = cli()
 
 
-def hammer():
-    # La cara de golpe va al frente; la cuña, del lado de quien lo empuña.
-    scan("cross_pein_hammer", at=(0, 0, 0.09), turn=rot("Z", -90), scale=1.2)
-
-
-def metal_hatchet():
-    scan("wooden_axe_03", at=(0, 0, 0.09), turn=rot("Z", 180), scale=0.92)
-
-
-def metal_pickaxe():
-    scan("picke_dirty_01", at=(0, 0, 0.115), turn=rot("Z", 90), scale=0.76)
-
-
 def machete():
     scan("machete", at=(0, 0.01, 0.13), turn=rot("Z", 180))
 
@@ -49,40 +36,6 @@ def stone_pickaxe():
         bind(top, (0, s, 1), 0.031, 0.027, 5, 0.0085, 0.0036, "hide", seed)
     bind((0, 0.006, 0.31), Z, 0.0205, 0.0205, 5, 0.0065, 0.0034, "hide", 3)
     bind((0, 0.008, 0.0), Z, 0.0195, 0.0195, 13, 0.0095, 0.0048, "hide", 4)
-
-
-def torch():
-    handle("wood", -0.16, 0.36, 0.0155, 2, 0.008)
-    # Trapo enroscado y quemado hacia la punta.
-    def bulge(t):
-        return 0.013 + 0.024 * math.sin(math.pi * min(1, 0.10 + t * 0.80)) ** 0.7
-    loft([((0, 0.006, 0.27 + 0.185 * i / 9), bulge(i / 9), bulge(i / 9)) for i in range(10)], "burnt", 14, 2.0, 5, 0.8, 0.2)
-    turns, steps = 10, 16
-    for mat, t0, t1 in (("sack", 0.0, 0.34), ("burnt", 0.33, 1.0)):
-        path, radii = [], []
-        n = int(turns * steps * (t1 - t0))
-        for i in range(n + 1):
-            t = t0 + (t1 - t0) * i / n
-            a = t * turns * 2 * math.pi
-            r = bulge(t) + 0.0015 * math.sin(a * 2.7) + (0.004 * math.sin(a * 0.31))
-            path.append((r * math.cos(a), 0.006 + r * math.sin(a), 0.272 + 0.18 * t + 0.0035 * math.sin(a * 1.3)))
-            radii.append(0.0098 * (1 + 0.18 * math.sin(a * 1.9)))
-        tube(path, radii, mat, 7, 9)
-    bind((0, 0.006, 0.262), Z, 0.0205, 0.0205, 5, 0.006, 0.0032, "string", 4)
-    bind((0, 0.006, -0.02), Z, 0.0185, 0.0185, 9, 0.0095, 0.0048, "hide", 5)
-
-
-def spear():
-    n = 22
-    path = [Vector((0.006 * math.sin(i * 0.5), -0.72 + 1.72 * i / n, 0.006 * math.cos(i * 0.4))) for i in range(n + 1)]
-    tube(path, [0.0155 * (1 + 0.07 * math.sin(i * 1.9)) - 0.003 * i / n for i in range(n + 1)], "wood", 12, 2)
-    # Hoja de piedra tallada, encajada y atada.
-    tip = [((0, 0.95 + 0.28 * t, 0), 0.0095 * w + 0.0015, 0.035 * w + 0.0015) for t, w in
-           ((0, 0.42), (0.12, 0.66), (0.25, 0.96), (0.38, 1.0), (0.55, 0.84), (0.72, 0.6), (0.88, 0.32), (1, 0.03))]
-    loft(tip, "flint", 8, 1.35, 7, 0.6, 0.3, 14)
-    bind((0, 0.985, 0), Y, 0.0165, 0.0155, 8, 0.0075, 0.0036, "hide", 1)
-    bind((0, 0, 0), Y, 0.0168, 0.0168, 16, 0.0095, 0.0045, "hide", 2)
-    bind((0, 0.42, 0), Y, 0.0162, 0.0162, 4, 0.008, 0.004, "string", 3)
 
 
 def grip(mat, lean=0.45, ln=0.105, w=0.0165, d=0.024, top=0.03):

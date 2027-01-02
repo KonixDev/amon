@@ -400,49 +400,6 @@ def lantern():
     place(lamp, scale=1.28)
 
 
-def homemade_bomb():
-    """Dos latas de aceite rellenas, cinchadas, con bulones atados como metralla y una sola mecha."""
-    for x, turn in ((-0.066, FRONT), (0.066, rot("Z", 0))):
-        place(fit(scan("oil_tin", limit=640), (0.126, 0.165, 0.178), turn), (x, 0, 0))
-    # Bulones contra la chapa, sujetos con cinta de arpillera.
-    for s in (-1, 1):
-        for i in range(4):
-            y = -0.051 + 0.034 * i
-            cyl((s * 0.133, y, 0.032), (s * 0.133, y, 0.128), 0.0068, "rust", sides=6)
-            cyl((s * 0.133, y, 0.128), (s * 0.133, y, 0.137), 0.0125, "worn", sides=6)
-    ring = []
-    for i in range(32):
-        c, q = math.cos(i / 32 * 2 * math.pi), math.sin(i / 32 * 2 * math.pi)
-        r = (abs(c / 0.1405) ** 6 + abs(q / 0.0865) ** 6) ** (-1 / 6)
-        ring.append((r * c, r * q))
-    for z in (0.055, 0.103):
-        strap(ring, -z - 0.0115, -z + 0.0115, "sack", 0.0022, rot("X", -90), uv=6)
-    # Las mechas salen de los dos picos y se trenzan en una.
-    for x, y in ((-0.066, 0.045), (0.066, -0.045)):
-        lathe([(0.02, 0), (0.02, 0.011), (0.011, 0.016), (0, 0.016)], "burnt", (x, y, 0.166), None, 12)
-        tube(smooth_path([(x, y, 0.175), (x * 0.95, y, 0.2), (x * 0.45, y * 0.5, 0.214), (0, 0, 0.205)], 5), 0.0052, "string", 6, 14)
-    tube(smooth_path([(0, 0, 0.205), (0.012, 0.03, 0.212), (0.03, 0.062, 0.205), (0.04, 0.085, 0.186)], 5), 0.0066, "string", 7, 14)
-    tube([(0.0385, 0.082, 0.1895), (0.043, 0.0905, 0.178), (0.0445, 0.094, 0.168)], 0.0072, "burnt", 7, 14)
-
-
-def explosive_charge():
-    """Panes envueltos en lona y cinchados sobre una tabla, con despertador y cables."""
-    box((0.30, 0.025, 0.24), (0, 0, 0), "planks", bevel=0.003, uv=2.5)
-    for i in range(3):
-        loft([((-0.135 + 0.27 * k / 6, 0.045 + 0.002 * math.sin(k * 2 + i), -0.076 + 0.076 * i), 0.034 * (0.8 if k in (0, 6) else 1), 0.036 * (0.86 if k in (0, 6) else 1)) for k in range(7)],
-                             "blanket" if i != 1 else "sack", 14, 5, 3, 0.8, 0.10, 45)
-    for o in bpy.data.objects:
-        place(o, scale=(1.14, 1, 1))
-    for x in (-0.1, 0.1):
-        tube(smooth_path([(x, 0.0, 0.122), (x, 0.045, 0.121), (x, 0.081, 0.09), (x, 0.0835, 0.0), (x, 0.081, -0.09), (x, 0.045, -0.121), (x, 0.0, -0.122)], 3), 0.0055, "hide", 6)
-        box((0.022, 0.008, 0.026), (x, 0.0885, 0.036), "worn", bevel=0.002)
-    clock = scan("alarm_clock_01", None, 950, turn=FRONT, scale=0.86, glass=False)
-    lo, hi = kit.bounds(clock)
-    place(clock, (-(lo.x + hi.x) / 2, 0.078 - lo.y, -0.078 - lo.z))
-    for i, (mat, x0, x1, z1) in enumerate((("red", -0.03, -0.135, 0.076), ("red", 0.03, 0.133, 0.07), ("wire", 0.015, 0.14, -0.07), ("brass", -0.015, -0.137, -0.066))):
-        tube(smooth_path([(x0, 0.09, 0.045 if z1 > 0 else -0.06), (x0 * 1.6, 0.118, z1 * 0.9), (x1 * 0.85, 0.105, z1 * 1.25), (x1, 0.075, z1), (x1 * 1.05, 0.045, z1 * 0.9)], 4), 0.0028, mat, 5, 8)
-
-
 def code_lock():
     """Placa con teclado de 12 teclas y pasador. El dorso apoya en y = 0; se cuelga de la cara de la puerta."""
     box((0.115, 0.012, 0.185), (0, 0.006, 0), "worn", bevel=0.003, uv=6)

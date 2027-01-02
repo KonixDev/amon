@@ -122,7 +122,7 @@ const WEAPONS: Record<string, View> = {
   pistol: gun(0.3, 1.3), pipe_pistol: gun(0.35), shotgun: gun(0.62, 1.6), smg: gun(0.45, 1.9), assault_rifle: gun(0.55, 1.2), iodine: prop(0.7, 0.35, Math.PI - 0.25), bolt_rifle: gun(0.68),
   crossbow: { ...CROSSBOW_VIEW }, bow: { ...BOW_VIEW }, spear: { ...gun(0.76), turn: -1.35, squash: 0.42 },
   can: prop(1.15, 0.55), hot_can: prop(1.3, 0.45), berries: prop(1.35, 0.75, 0.4), potato: { turn: 0.5, roll: -0.9, height: 0.35, exposure: 1.25, shine: 0.4 }, roast_potato: { turn: 0.25, roll: -0.9, height: 0.25, exposure: 1.5, shine: 0.5 }, canteen: prop(1.4, 0.2),
-  hammer: tool(), stone_pickaxe: tool(), metal_hatchet: tool(-0.72, 1.3), metal_pickaxe: tool(-0.72), torch: tool(-0.6, 1.5), machete: tool(-0.8, 1.7),
+  hammer: tool(), stone_pickaxe: tool(), metal_hatchet: tool(-0.72, 1.0), metal_pickaxe: tool(-0.72), torch: tool(-0.6, 1.5), machete: tool(-0.8, 1.7),
   double_barrel: gun(0.62, 1.5), sten_mk5: gun(0.5, 1.3), hunting_rifle: gun(0.62, 1.2), sg553: gun(0.55, 1.2),
 }
 const PROPS: Record<string, View> = {
