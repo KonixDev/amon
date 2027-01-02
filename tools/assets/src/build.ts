@@ -5,6 +5,7 @@ import { creditsMarkdown } from './credits.ts'
 import { buildFirstPerson } from './firstperson.ts'
 import { buildArchery, buildProps, buildWeapons } from './gear.ts'
 import { buildGuards } from './guards.ts'
+import { buildHerramientas } from './herramientas.ts'
 import { buildHolds } from './holds.ts'
 import { ARM_ICONS, buildIcons, drawIcons } from './icons.ts'
 import { buildArms, buildCures, buildEvents, buildFood, buildHandfuls, buildPlaceables } from './items.ts'
@@ -35,6 +36,8 @@ const GROUPS: Readonly<Record<string, () => Promise<void>>> = {
   firstbow: buildBowFirstPerson,
   props: buildProps,
   arms: buildArms,
+  /** Herramientas y explosivos con originales elegidos por el cliente (C-1739). */
+  herramientas: () => buildHerramientas(),
   food: buildFood,
   handfuls: buildHandfuls,
   cures: buildCures,

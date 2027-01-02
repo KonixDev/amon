@@ -3,6 +3,7 @@ import { PieceKind } from '@amon/shared/protocol'
 import { ANIMALS, animalClips } from './animals.ts'
 import { FIRST_PERSON, FIRST_PERSON_ARMS } from './firstperson/weapons.ts'
 import { GUARD_RANKS } from './guards.ts'
+import { HERRAMIENTAS } from './herramientas.ts'
 import { PIECES } from './pieces.ts'
 import { PEOPLE } from './player.ts'
 import { VARIANTES } from './variantes.ts'
@@ -60,6 +61,14 @@ function placed(piece: PieceKind): ModelSpec {
   return { limits: PLACED, script: 'placeables.py', collider: { hx, hy, hz, center: { x: centerX, y: centerY, z: centerZ } } }
 }
 
+/** Un original de afuera (`herramientas.ts`): sus topes y, si se coloca, la caja de choque de siempre. */
+function chosen(name: string, piece?: PieceKind): ModelSpec {
+  const one = HERRAMIENTAS.find(({ target }) => target === `models/${name}.glb`)
+  if (!one) throw new Error(`No está en HERRAMIENTAS: ${name}`)
+  const collider = piece === undefined ? undefined : placed(piece).collider
+  return { limits: one.make.limits, maxMaterials: one.make.several ? 3 : 1, ...(collider ? { collider } : {}) }
+}
+
 /** Lo mismo para las piezas que existen solo en Blood (`blood/game/pieces.blood`): ancho, alto y fondo. */
 function fixed(width: number, height: number, depth: number, limits = PLACED): ModelSpec {
   return { limits, script: 'placeables.py', collider: { hx: width / 2, hy: height / 2, hz: depth / 2, center: { x: 0, y: height / 2, z: 0 } } }
@@ -99,12 +108,12 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   'models/weapons/rock_tool.glb': weapon,
   'models/weapons/bow.glb': weapon,
   'models/weapons/arrow.glb': weapon,
-  'models/weapons/hammer.glb': arm,
+  'models/weapons/hammer.glb': chosen('weapons/hammer'),
   'models/weapons/stone_pickaxe.glb': arm,
-  'models/weapons/metal_hatchet.glb': arm,
-  'models/weapons/metal_pickaxe.glb': arm,
-  'models/weapons/torch.glb': arm,
-  'models/weapons/spear.glb': arm,
+  'models/weapons/metal_hatchet.glb': chosen('weapons/metal_hatchet'),
+  'models/weapons/metal_pickaxe.glb': chosen('weapons/metal_pickaxe'),
+  'models/weapons/torch.glb': chosen('weapons/torch'),
+  'models/weapons/spear.glb': chosen('weapons/spear'),
   'models/weapons/machete.glb': arm,
   'models/weapons/crossbow.glb': arm,
   'models/weapons/pipe_pistol.glb': arm,
@@ -153,8 +162,8 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   'models/props/workbench_2.glb': placed(PieceKind.Workbench2),
   'models/props/workbench_3.glb': placed(PieceKind.Workbench3),
   'models/props/lantern.glb': placed(PieceKind.Lantern),
-  'models/props/homemade_bomb.glb': placed(PieceKind.HomemadeBomb),
-  'models/props/explosive_charge.glb': placed(PieceKind.ExplosiveCharge),
+  'models/props/homemade_bomb.glb': chosen('props/homemade_bomb', PieceKind.HomemadeBomb),
+  'models/props/explosive_charge.glb': chosen('props/explosive_charge', PieceKind.ExplosiveCharge),
   'models/props/code_lock.glb': { limits: PLACED, script: 'placeables.py' },
   'models/props/recycler.glb': placed(PieceKind.Recycler),
   'models/props/scrap_crate.glb': { ...placed(PieceKind.ScrapCrate), ...LIDDED },

@@ -9,6 +9,7 @@ import { TILTS, readSite, seenFromBehind } from '../src/site-check.ts'
 import { cliffVariantsSource } from '../src/cliffs.ts'
 import { ballsSource, stonesSource } from '../src/stones.ts'
 import { ARBOLES, STONE_SCALES, VARIANTES, type VariantBox, measureCliffs, measureStones, originalOf, variantBoxesSource } from '../src/variantes.ts'
+import { HERRAMIENTAS, originalDe } from '../src/herramientas.ts'
 import { SHARED } from '../src/sketchfab.ts'
 import { GARMENTS } from '../src/clothes.ts'
 import { ARM_ICONS, BLOOD_ICONS, ICON_SIZE, MAX_ICONS_BYTES, RENDERED_ICONS, SHEET_NAMES } from '../src/icons.ts'
@@ -60,6 +61,7 @@ describe('créditos', () => {
       ...files.filter((path) => /^models\/(firstperson|weapons\/world)\//.test(path) || /^models\/weapons\/(bandage|medkit|syringe)\.glb$/.test(path)),
       ...VARIANTES.filter((variant) => originalOf(variant).licencia === 'CC BY 4.0').map((variant) => variant.target),
       ...ARBOLES.map(({ target }) => target.replace('.glb', '*')),
+      ...HERRAMIENTAS.flatMap(({ target }) => [target, target.replace(/^.*\/(.*)\.glb$/, 'icons/$1.webp')]),
       ...ARM_ICONS.filter((name) => name !== 'bow').flatMap((name) => [`icons/${name}.webp`, `ui/engravings/${name}.webp`]),
     ].sort())
     for (const credit of named) {
@@ -70,7 +72,7 @@ describe('créditos', () => {
     expect(shown).toContain('creativecommons.org/licenses/by/4.0')
     for (const page of ['bumstrum', 'Lyndschoko', 'MadeByYeshe', 'Moony_State', 'ccransh', 'Tactical_Beard']) expect(shown).toContain(`sketchfab.com/${page}`)
     for (const { title, author } of [...Object.values(ORIGINS), ...Object.values(SHARED)]) expect([title, shown.includes(title), shown.includes(author)]).toEqual([title, true, true])
-    for (const { titulo, autor, licencia } of [...VARIANTES, ...ARBOLES].map(originalOf)) {
+    for (const { titulo, autor, licencia } of [...[...VARIANTES, ...ARBOLES].map(originalOf), ...HERRAMIENTAS.map(originalDe)]) {
       if (licencia === 'CC BY 4.0') expect([titulo, shown.includes(titulo), shown.includes(autor)]).toEqual([titulo, true, true])
     }
   })
@@ -87,6 +89,52 @@ describe('catálogo C-1739', () => {
     expect(ELEGIDOS.length).toBe(85)
     expect(BLOQUEADOS.length).toBe(18)
     for (const { titulo, fuente } of BLOQUEADOS) expect([titulo, fuente.tipo === 'bloqueado' && fuente.motivo.length > 10]).toEqual([titulo, true])
+  })
+})
+
+describe('herramientas y explosivos C-1739', () => {
+  /** Los puntos del nivel más cercano, de todos sus materiales. */
+  const points = async (target: string): Promise<number[][]> => {
+    const node = (await (await gltfIO()).read(join(ASSETS_DIR, target))).getRoot().listNodes().find((one) => one.getName() === 'LOD0')
+    return (node?.getMesh()?.listPrimitives() ?? []).flatMap((primitive) => {
+      const position = primitive.getAttribute('POSITION')
+      return Array.from({ length: position?.getCount() ?? 0 }, (_, i) => position?.getElement(i, []) ?? [])
+    })
+  }
+  const span = (all: readonly number[][], k: number): [number, number] => [Math.min(...all.map((p) => p[k]!)), Math.max(...all.map((p) => p[k]!))]
+
+  test('el mango pasa por la mano y la cabeza queda arriba y adelante', async () => {
+    for (const { target, make } of HERRAMIENTAS.filter((one) => one.make.grip)) {
+      const all = await points(target), axis = make.grip?.axis === 'z' ? 2 : 1
+      // La medida es la que dice, y la mano, a la distancia que dice del extremo.
+      const [low, high] = span(all, axis)
+      expect([target, Math.abs(high - low - make.size.meters) < 0.002, Math.abs((axis === 1 ? -low : high) - make.grip!.at) < 0.002]).toEqual([target, true, true])
+      // En la empuñadura: un mango de 2 a 6 cm, con la mano en el medio.
+      const held = all.filter((p) => Math.abs(p[axis]!) < 0.06)
+      for (const k of [0, 1, 2]) {
+        if (k === axis || held.length === 0) continue
+        const [a, b] = span(held, k)
+        expect([target, k, Math.abs(a + b) < 0.016, b - a < 0.06]).toEqual([target, k, true, true])
+      }
+    }
+    // El filo, la cara y la punta van hacia -Z y por arriba de la mano; si se dan vuelta, esto cae.
+    for (const [name, ahead, height] of [['metal_hatchet', 0.12, 0.2], ['hammer', 0.08, 0.14], ['metal_pickaxe', 0.2, 0.2]] as const) {
+      const front = (await points(`models/weapons/${name}.glb`)).reduce((best, p) => (p[2]! < best[2]! ? p : best))
+      expect([name, front[2]! < -ahead, front[1]! > height]).toEqual([name, true, true])
+    }
+  })
+
+  test('en una pared los explosivos la tocan: el dorso está en la cara de atrás de su caja', () => {
+    for (const name of ['homemade_bomb', 'explosive_charge']) {
+      const { box, collider } = manifest.models[`models/props/${name}.glb`] ?? {}
+      expect([name, Math.abs((box?.max[2] ?? 0) - (collider?.hz ?? 1)) < 0.002]).toEqual([name, true])
+    }
+  })
+
+  test('la llama sale de la cabeza de la antorcha', async () => {
+    const at = Number(/TORCH_HEAD: f64 = ([\d.]+)/.exec(await Bun.file(join(REPO_DIR, 'blood/entities/lamps.blood')).text())?.[1])
+    const [, top] = span(await points('models/weapons/torch.glb'), 1)
+    expect([at < top, top - at < 0.06]).toEqual([true, true])
   })
 })
 
@@ -249,7 +297,7 @@ describe('objetos armados por código', () => {
   })
 
   test('el dibujo de cada colocable entra en su caja de choque', () => {
-    const colliders = items.flatMap(([path, spec]) => (spec.collider && spec.script === 'placeables.py' ? [{ path, ...spec.collider }] : []))
+    const colliders = Object.entries(MODELS).flatMap(([path, spec]) => (spec.collider && (!spec.script || spec.script === 'placeables.py') ? [{ path, ...spec.collider }] : []))
     expect(colliders.length).toBe(18)
     for (const { path, hx, hy, hz, center } of colliders) {
       const box = manifest.models[path]?.box

@@ -255,7 +255,7 @@ if (!process.argv.includes('--servir')) {
     // Cada fila: `[acto, dato, objeto, desde, hasta]`; los actos, los de `PlayerAct` y los de `reel.blood`.
     const rows: Record<string, number[]> = {
       hacha: [1, 2, 2, 0, 0.8], pico: [1, 3, 15, 0, 0.9], 'pico-metal': [1, 3, 17, 0, 0.9], piedra: [1, 3, 1, 0, 0.8], machete: [1, 5, 20, 0, 0.7], lanza: [1, 5, 19, 0, 0.95],
-      martillo: [1, 2, 14, 0, 0.6], antorcha: [1, 2, 18, 0, 0.8], 'hacha-aire': [1, 0, 2, 0, 0.8],
+      martillo: [1, 2, 14, 0, 0.6], 'hacha-metal': [1, 2, 16, 0, 0.8], antorcha: [1, 2, 18, 0, 0.8], 'hacha-aire': [1, 0, 2, 0, 0.8],
       lata: [3, 0, 60, 0, 2], carne: [3, 0, 75, 0, 2], cantimplora: [3, 0, 65, 0, 2], venda: [3, 0, 8, 0, 3], jeringa: [3, 0, 28, 0, 2], botiquin: [3, 0, 29, 0, 3], yodo: [3, 0, 53, 0, 2],
       tocar: [5, 0, 2, 0, 0.6], empujar: [6, 0, 52, 0, 0.6], levantar: [7, 0, 2, 0, 0.8], forzar: [8, 0, 15, 0, 1.2], asentar: [9, 0, 14, 0, 0.5], cortar: [3, 0, 60, 0, 1],
       morir: [20, 0, 2, 0, 1.6], herido: [21, 0, 2, 0, 0.6], correr: [22, 0, 2, 0, 1.6], saltar: [23, 0, 2, 0, 1.2], quieto: [22, 0, 2, -0.1, 0],

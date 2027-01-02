@@ -15,7 +15,7 @@ import { MeshoptDecoder, MeshoptEncoder, MeshoptSimplifier } from 'meshoptimizer
 import sharp from 'sharp'
 import { Matrix3, Matrix4, Vector3 } from 'three'
 import { rawDir, runBlender } from './blender.ts'
-import { packModel } from './glb.ts'
+import { type Patch, coverPatches, packModel } from './glb.ts'
 import { ensureDir } from './paths.ts'
 import { textureMap } from './polyhaven.ts'
 
@@ -55,6 +55,17 @@ export interface ExternalOptions {
   size: { axis: Axis; meters: number }
   /** Giros en grados, en orden, hasta dejar el frente hacia -Z y el techo hacia +Y. No hay forma de espejar. */
   turn?: readonly (readonly [Axis, number])[]
+  /** En vez de giros: qué direcciones del original van a +Y y a -Z. Para lo que vino de costado en un ángulo cualquiera. */
+  aim?: { up: Point; front: Point }
+  /**
+   * Algo que se lleva en la mano: el origen va en el medio del mango, a estos metros del extremo de abajo (`y`) o de atrás (`z`).
+   * El medio se mide ahí mismo, en la malla: un mango curvo queda en la palma igual.
+   */
+  grip?: { axis: 'y' | 'z'; at: number }
+  /** Se cuelga de una pared: a cuántos metros del origen va el dorso (+Z). El juego separa la pieza medio fondo de su caja, y algo más fino quedaría flotando. */
+  back?: number
+  /** Cada material conserva su lámina y se dibuja aparte, como los objetos de la mano de siempre. */
+  several?: boolean
   pick?: Pick
   /** Ya girado, en las medidas del original: las caras con el centro afuera se tiran (el piso de un escaneo). */
   trim?: Box
@@ -80,6 +91,8 @@ export interface ExternalOptions {
   remesh?: number
   /** Topes de triángulos de LOD0, LOD1 y LOD2. */
   limits: readonly number[]
+  /** Pedazos de la lámina que se tapan con lo de al lado, en el color, el relieve y el brillo. Sobre 1024. */
+  patches?: readonly Patch[]
   /** Lado máximo de textura, por defecto 1024. */
   textureSize?: number
   /** Calidad WebP del color, por defecto 76. */
@@ -203,9 +216,14 @@ function piecesIn(chunk: Chunk, within: Box): Chunk {
 }
 
 /** Gira, recorta, y con una sola escala deja el objeto en metros, centrado y apoyado en el piso. */
-function stand(chunks: readonly Chunk[], { size, even = false, turn = [], trim, flat = Infinity, sink = 0, skirt = 0, facade: wall }: ExternalOptions): Chunk[] {
+function stand(chunks: readonly Chunk[], { size, even = false, turn = [], aim, grip, back, trim, flat = Infinity, sink = 0, skirt = 0, facade: wall }: ExternalOptions): Chunk[] {
   const spin = new Matrix4()
   for (const [axis, degrees] of turn) spin.premultiply(new Matrix4().makeRotationAxis(new Vector3(+(axis === 'x'), +(axis === 'y'), +(axis === 'z')), degrees * Math.PI / 180))
+  if (aim) {
+    const back = new Vector3(...aim.front).normalize().negate()
+    const up = new Vector3(...aim.up).addScaledVector(back, -new Vector3(...aim.up).dot(back)).normalize()
+    spin.makeBasis(up.clone().cross(back), up, back).transpose()
+  }
   const at = new Vector3()
   for (const { position, normal } of chunks) for (let i = 0; i < position.length; i += 3) {
     at.fromArray(normal, i).applyMatrix4(spin).toArray(normal, i)
@@ -236,8 +254,30 @@ function stand(chunks: readonly Chunk[], { size, even = false, turn = [], trim, 
     middle = [sum[0]! / sum[2]!, sum[1]! / sum[2]!]
   }
   const origin = [middle[0]!, min[1]! + sink / scale, middle[1]!]
+  if (back !== undefined) origin[2] = max[2]! - back / scale
+  if (grip) {
+    const k = AXES.indexOf(grip.axis), height = grip.axis === 'y' ? min[1]! + grip.at / scale : max[2]! - grip.at / scale
+    const sides = [0, 1, 2].filter((n) => n !== k), cut = crossing(kept, k, height)
+    origin[k] = height
+    for (const n of sides) origin[n] = (cut.min[n]! + cut.max[n]!) / 2
+  }
   for (const { position } of kept) for (let i = 0; i < position.length; i++) position[i] = (position[i]! - origin[i % 3]!) * scale
   return kept.filter(({ index }) => index.length > 0)
+}
+
+/** La caja de lo que corta el plano `k = at`: el grueso del mango en ese lugar. */
+function crossing(chunks: readonly Chunk[], k: number, at: number): { min: number[]; max: number[] } {
+  const [min, max] = [[Infinity, Infinity, Infinity], [-Infinity, -Infinity, -Infinity]]
+  for (const { position, index } of chunks) for (let t = 0; t < index.length; t += 3) for (const [i, j] of [[0, 1], [1, 2], [2, 0]] as const) {
+    const [a, b] = [index[t + i]! * 3, index[t + j]! * 3], [from, to] = [position[a + k]!, position[b + k]!]
+    if ((from - at) * (to - at) > 0 || from === to) continue
+    for (const n of [0, 1, 2]) {
+      const v = position[a + n]! + (position[b + n]! - position[a + n]!) * (at - from) / (to - from)
+      min[n] = Math.min(min[n]!, v); max[n] = Math.max(max[n]!, v)
+    }
+  }
+  if (!Number.isFinite(min[0]!)) throw new Error('A la altura de la mano no hay mango')
+  return { min, max }
 }
 
 /** Una pieza suelta con menos caras que esta parte de la más grande es una miga. */
@@ -423,8 +463,9 @@ function simplify(chunk: Chunk, limit: number): Chunk {
   throw new Error(`«${chunk.material.getName()}» no baja de ${index.length / 3} a ${limit} triángulos sin romper la lámina: hay que hornearlo (\`bake\`)`)
 }
 
-async function webp(source: Texture, side: number, quality: number): Promise<Uint8Array> {
-  return new Uint8Array(await sharp(source.getImage()!).resize(side, side, { fit: 'inside', withoutEnlargement: true }).removeAlpha().webp({ quality, effort: 5, smartSubsample: true }).toBuffer())
+async function webp(source: Texture, side: number, quality: number, patches: readonly Patch[] = []): Promise<Uint8Array> {
+  const image = source.getImage()!
+  return new Uint8Array(await sharp(patches.length > 0 ? await coverPatches(image, patches) : image).resize(side, side, { fit: 'inside', withoutEnlargement: true }).removeAlpha().webp({ quality, effort: 5, smartSubsample: true }).toBuffer())
 }
 
 function addMesh(doc: Document, name: string, chunks: readonly Chunk[], dress: (source: Material) => Material): void {
@@ -500,30 +541,36 @@ export async function packExterno(source: string, target: string, options: Exter
   const chunks = options.facade ? facade(placed, options.facade) : options.skirt ? hem(placed, options.skirt, { open: options.open ?? false }) : placed
   const name = target.split('/').pop()!.replace(/\.glb$/, '')
   if (options.bake) return bakeExternal(chunks, options.facade || options.open ? placed : chunks, target, name, options, options.bake)
-  const materials = new Set(chunks.map(({ material }) => material))
-  if (materials.size > 1) throw new Error(`${name}: ${materials.size} materiales; el juego dibuja uno por modelo, hay que hornearlo (\`bake\`)`)
+  const materials = [...new Set(chunks.map(({ material }) => material))]
+  if (materials.length > 1 && !options.several) throw new Error(`${name}: ${materials.length} materiales; el juego dibuja uno por modelo, hay que hornearlo (\`bake\`)`)
 
-  const whole = seamless(chunks)
-  const from = whole.material
   const [side, quality] = [options.textureSize ?? 1024, options.quality ?? 76]
   const out = new Document().setLogger(QUIET)
   out.createExtension(EXTTextureWebP).setRequired(true)
-  const [red = 1, green = 1, blue = 1] = from.getBaseColorFactor()
-  const [color, normal, orm] = [from.getBaseColorTexture()!, from.getNormalTexture(), from.getMetallicRoughnessTexture()]
-  const texture = async (kind: string, map: Texture, size = side, q = quality): Promise<Texture> => out.createTexture(`${name}_${kind}`).setMimeType('image/webp').setImage(await webp(map, size, q))
-  const material = out.createMaterial(name).setDoubleSided(from.getDoubleSided()).setBaseColorFactor([red, green, blue, 1]).setBaseColorTexture(await texture('color', color))
-    .setMetallicFactor(orm ? from.getMetallicFactor() : 0).setRoughnessFactor(orm ? from.getRoughnessFactor() : options.rough ?? 0.85)
-  if (normal) material.setNormalTexture(await texture('normal', normal, side, quality - RELIEF))
-  // Muchos originales dejan el rojo del ORM sin usar: la sombra de contacto se toma solo si la declaran.
-  if (orm) {
-    const packed = await texture('orm', orm, side / 2, 75)
-    material.setMetallicRoughnessTexture(packed)
-    if (from.getOcclusionTexture() === orm) material.setOcclusionTexture(packed)
+  /** El material del original con sus mapas achicados. */
+  const dress = async (from: Material, called: string): Promise<Material> => {
+    const [red = 1, green = 1, blue = 1] = from.getBaseColorFactor()
+    const [color, normal, orm] = [from.getBaseColorTexture()!, from.getNormalTexture(), from.getMetallicRoughnessTexture()]
+    const texture = async (kind: string, map: Texture, size = side, q = quality): Promise<Texture> => out.createTexture(`${called}_${kind}`).setMimeType('image/webp').setImage(await webp(map, size, q, options.patches))
+    const material = out.createMaterial(called).setDoubleSided(from.getDoubleSided()).setBaseColorFactor([red, green, blue, 1]).setBaseColorTexture(await texture('color', color))
+      .setMetallicFactor(orm ? from.getMetallicFactor() : 0).setRoughnessFactor(orm ? from.getRoughnessFactor() : options.rough ?? 0.85)
+    if (normal) material.setNormalTexture(await texture('normal', normal, side, quality - RELIEF))
+    // Muchos originales dejan el rojo del ORM sin usar: la sombra de contacto se toma solo si la declaran.
+    if (orm) {
+      const packed = await texture('orm', orm, side / 2, 75)
+      material.setMetallicRoughnessTexture(packed)
+      if (from.getOcclusionTexture() === orm) material.setOcclusionTexture(packed)
+    }
+    return material
   }
-  let level = whole
+  const dressed = new Map<Material, Material>()
+  for (const [i, from] of materials.entries()) dressed.set(from, await dress(from, materials.length > 1 ? `${name}_${i + 1}` : name))
+  let level = materials.map((from) => seamless(chunks.filter(({ material }) => material === from)))
   for (let i = 0; i < 3; i++) {
-    level = simplify(level, options.limits[i] ?? options.limits.at(-1)!)
-    addMesh(out, `LOD${i}`, [level], () => material)
+    const limit = options.limits[i] ?? options.limits.at(-1)!, total = level.reduce((sum, { index }) => sum + index.length / 3, 0)
+    // A cada material le toca del tope lo que pesa en el total.
+    if (total > limit) level = level.map((chunk) => simplify(chunk, Math.floor(limit * chunk.index.length / 3 / total)))
+    addMesh(out, `LOD${i}`, level, (from) => dressed.get(from)!)
   }
   await out.transform(prune({ keepAttributes: true, keepSolidTextures: true }), reorder({ encoder: MeshoptEncoder, target: 'size' }), quantize({ pattern: /^(NORMAL|TEXCOORD)/ }))
   out.createExtension(EXTMeshoptCompression).setRequired(true).setEncoderOptions({ method: EXTMeshoptCompression.EncoderMethod.QUANTIZE })

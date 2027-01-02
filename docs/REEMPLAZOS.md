@@ -37,6 +37,28 @@ cerca eran astillas con el borde dentado. Mirarlas a 2, 4 y 8 m, no solo desde l
 
 Y las cuatro armas de fuego nuevas (abajo).
 
+### Herramientas y explosivos
+
+Estos sí **reemplazan** al de siempre: un objeto de la mano tiene un solo dibujo. Salen de `tools/assets/src/herramientas.ts`
+(`bun tools/assets/src/build.ts herramientas`), con una sola escala. Daño, tiempos, `ItemId`, choque y protocolo, sin tocar.
+
+| Objeto | Original | Medida | Cómo va |
+| --- | --- | --- | --- |
+| Hacha de metal | Viking Axe | 50 cm | Filo adelante. Sin la etiqueta del mango, y con el recuadro negro que tenía pintado debajo tapado con madera |
+| Martillo | Stone hammer Axe | 40 cm | Golpea con la cara chata; la cuña queda del lado de quien lo empuña |
+| Pico **de metal** | Survival Pickaxe | 52 cm | Punta adelante. Su cabeza es de acero: en el pico de piedra mentía sobre el material |
+| Lanza | Medieval Spear | 1,95 m | La de siempre medía lo mismo |
+| Antorcha | Torch | 56 cm | La llama sale de la corona de metal (`TORCH_HEAD`) |
+| Bomba casera | Time Bomb | 29 cm con sus cables | El reloj mira a quien la pone y los cartuchos se apoyan en la pared |
+| Carga explosiva | Makeshift C-4 | 27 cm, el largo de un pan M112 | Parada, con el teléfono derecho y el centro en el de su caja. Sin el vidrio de la pantalla |
+
+No entró **M9 Bayonet knife**: es un cuchillo de 31 cm y el juego no tiene ningún cuchillo. El único objeto parecido es el machete, de
+75 cm: ahí habría que estirarlo, que es lo que se retiró, o dejar un «Machete» que es un cuchillo. Sumar un cuchillo pide un `ItemId` nuevo.
+
+Para sumar otro: `aim` dice qué direcciones del original van arriba y adelante; `grip`, a qué distancia del extremo lo toma la mano, y el
+medio del mango se mide ahí mismo. Después, su agarre en `firstperson/holds.ts`, `build.ts holds`, `AMON_ICONOS=<nombre> build.ts icons`
+y `bun blood/gfx/pruebas/casos.ts`.
+
 ### Peñascos y piedras que no entraron
 
 | Original | Por qué |
@@ -109,9 +131,9 @@ entonces tenía cinco problemas, que el de hoy no repite (`tools/assets/test/ext
 | `barrel` y sus 4 variantes, `junk` | Tres barriles en la caja de uno, pintura corrida en los bordes, planos blancos |
 | `boat`, `boat_1`, `boat_2` | Espejo de popa roto, agujeros en el casco, un remolcador de juguete |
 | Las 9 variantes de árboles y arbustos | No siguen el tinte, la nieve ni la luz de las copas, y de lejos usan la imagen de otra especie |
-| `hammer`, `metal_hatchet`, `torch` | Cabeza abajo en la mano |
+| `hammer`, `metal_hatchet`, `torch` | Cabeza abajo en la mano. Volvieron bien puestos (arriba) |
 | `stone_pickaxe`, `spear`, `machete` | Un bulto que tapa la pantalla, una lanza sin punta, una bayoneta estirada |
-| `homemade_bomb`, `explosive_charge` (y sus íconos) | Textura derretida |
+| `homemade_bomb`, `explosive_charge` (y sus íconos) | Textura derretida. Volvieron sanos (arriba) |
 
 ## Para sumar uno
 

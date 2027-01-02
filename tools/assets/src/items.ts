@@ -66,12 +66,7 @@ interface Recipe {
   looks: readonly string[]
 }
 const RECIPES: Readonly<Record<string, Recipe>> = {
-  hammer: { scans: ['cross_pein_hammer'], looks: [] },
   stone_pickaxe: { scans: [], looks: ['flint', 'hide', 'wood'] },
-  metal_hatchet: { scans: ['wooden_axe_03'], looks: [] },
-  metal_pickaxe: { scans: ['picke_dirty_01'], looks: [] },
-  torch: { scans: [], looks: ['burnt', 'hide', 'sack', 'string', 'wood'] },
-  spear: { scans: [], looks: ['flint', 'hide', 'string', 'wood'] },
   machete: { scans: ['machete'], looks: [] },
   crossbow: { scans: [], looks: ['gunmetal', 'rust', 'stock', 'string', 'wood', 'worn'] },
   pipe_pistol: { scans: [], looks: ['gunmetal', 'hide', 'rust', 'wood', 'worn'] },
@@ -88,8 +83,6 @@ const RECIPES: Readonly<Record<string, Recipe>> = {
   workbench_2: { scans: ['bench_vice_01', 'old_drill_press', 'metal_toolbox', 'combination_wrench'], looks: ['gunmetal', 'olive', 'rust', 'worn'] },
   workbench_3: { scans: ['bench_vice_01', 'handsaw_wood', 'cross_pein_hammer', 'combination_wrench', 'retro_multimeter', 'metal_toolbox'], looks: ['gunmetal', 'olive', 'red', 'worn', 'yellow'] },
   lantern: { scans: ['Lantern_01'], looks: [] },
-  homemade_bomb: { scans: ['oil_tin'], looks: ['burnt', 'rust', 'sack', 'string', 'worn'] },
-  explosive_charge: { scans: ['alarm_clock_01'], looks: ['blanket', 'brass', 'hide', 'planks', 'red', 'sack', 'wire', 'worn'] },
   code_lock: { scans: [], looks: ['gunmetal', 'rust', 'worn'] },
   recycler: { scans: [], looks: ['burnt', 'gunmetal', 'olive', 'rust', 'worn', 'yellow'] },
   scrap_crate: { scans: ['old_military_crate'], looks: ['planks', 'rust', 'worn'] },
@@ -164,19 +157,17 @@ export const ICON_MODELS = [
 /** Lo que se ve chico adentro de otro objeto no necesita su textura entera. */
 const ACCESSORIES = [
   'bench_vice_01', 'handsaw_wood', 'cross_pein_hammer', 'combination_wrench', 'retro_multimeter', 'metal_toolbox', 'oil_tin', 'ammo_box',
-  'old_drill_press', 'alarm_clock_01',
+  'old_drill_press',
 ]
 /** Ataduras, cables y detalles finos. */
 const FINE = ['string', 'wire', 'brass', 'copper', 'red', 'burnt', 'hide', 'sack', 'foam']
-/** Donde el accesorio es el objeto. */
-const STARS: Readonly<Record<string, string>> = { hammer: 'cross_pein_hammer', homemade_bomb: 'oil_tin' }
 
 const textureSize = (name: string): Record<string, number> => Object.fromEntries([
   // La comida mide diez centímetros: con 256 sobra.
   ...Object.keys(MATERIALS).map((material) => [material, FINE.includes(material) || ([...FOOD, ...MEALS, ...HANDFULS] as readonly string[]).includes(name) ? 256 : 512]),
   // Bisagras y tirantes: poca cosa al lado del cajón.
   ...(name === 'small_box' ? [['worn', 256]] : name === 'scrap_crate' ? [['planks', 256]] : []),
-  ...ACCESSORIES.filter((id) => STARS[name] !== id).map((id) => [`m_${id}`, 256]),
+  ...ACCESSORIES.map((id) => [`m_${id}`, 256]),
 ])
 
 /** Los escaneos de los cajones traen leyendas en inglés: se tapan con madera de las tablas de al lado. */
