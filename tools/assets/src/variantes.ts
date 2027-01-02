@@ -39,7 +39,7 @@ const PEBBLE = { limits: [2200, 600, 140], quality: 44, skirt: 0.15, bake: { rea
 
 /** Acantilados: los topes, el gris y el fondo de los de siempre (`wild.ts`). `FACE`: un escaneo de una sola cara. */
 const CLIFF = { limits: [5000, 1300, 280], textureSize: 1536, quality: 38, bake: { reach: 0.12, stone: { grey: 0.182, keep: 0.16, grain: 0.8, contrast: 0.8, level: 0.15, crease: 80 } } } as const
-const FACE = { ...CLIFF, size: { axis: 'x', meters: 7.6 }, facade: { deep: 4 } } as const
+const FACE = { ...CLIFF, size: { axis: 'x', meters: 7.6 }, facade: { deep: 4 }, remesh: 0.06, limits: [7000, 1600, 320], bake: { ...CLIFF.bake, stone: { ...CLIFF.bake.stone, crease: 180 } } } as const
 
 /** Las mismas que dibuja el juego, y en el mismo orden: una prueba compara las dos listas. */
 export const VARIANTES: readonly Variante[] = [
@@ -126,11 +126,11 @@ export const VARIANTES: readonly Variante[] = [
   // Dos recortes de una ladera de 10 m, a su medida: capas paradas, como las de la pizarra.
   {
     id: 'mountainside', base: 'cliff_slate', target: 'models/wild/variants/cliff_slate_1.glb',
-    make: { ...FACE, turn: [['y', 180]], trim: { min: [-3.9, 0.9, -9], max: [3.9, 7.2, 9] }, sink: 0.9 },
+    make: { ...FACE, turn: [['y', 180]], trim: { min: [-3.9, 0.9, -9], max: [3.9, 7.2, 9] }, sink: 0.9, remesh: 0.085 },
   },
   {
     id: 'mountainside', base: 'cliff_slate', target: 'models/wild/variants/cliff_slate_2.glb',
-    make: { ...FACE, turn: [['y', 180]], trim: { min: [-3.9, 3.9, -9], max: [3.9, 10.1, 9] }, sink: 0.9 },
+    make: { ...FACE, turn: [['y', 180]], trim: { min: [-3.9, 3.9, -9], max: [3.9, 10.1, 9] }, sink: 0.9, remesh: 0.085 },
   },
   // Las dos «Rock Face» son lajas acostadas a 45°: van más paradas. De la primera, lo que está debajo de la cornisa.
   {

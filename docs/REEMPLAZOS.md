@@ -29,6 +29,11 @@ generado, los `PropKind` y el protocolo no cambian.
 Las piedras van a una sola escala, pero no siempre a la del original: Rock 07, Rock 09 y Stone 01 son cascotes de 15 a 32 cm y el mundo no
 tiene un objeto tan chico; las agujas son peñascos de 1,2 y 1,5 m. El grano fino lo repone la veta del terreno (`StoneLook`).
 
+A menos de 13 m, piedras y acantilados suman el relieve de la roca del terreno (`StoneGrain` en `blood/nature/trees.blood`, sin archivos
+nuevos): una lámina de 1536 repartida en 8 m de pared da un centímetro por punto, y a dos metros se veía borrosa. En la calidad baja, no.
+Las seis fachadas se rehacen desde el volumen que encierran antes de bajarlas (`remesh`): reducidas del escaneo recortado y doblado, de
+cerca eran astillas con el borde dentado. Mirarlas a 2, 4 y 8 m, no solo desde las vistas de `riscos.ts`.
+
 Y las cuatro armas de fuego nuevas (abajo).
 
 ### Peñascos y piedras que no entraron
@@ -101,6 +106,7 @@ entonces tenía cinco problemas, que el de hoy no repite (`tools/assets/test/ext
      y la zona del punto marcado se miden solos en la malla (`stones.ts` → `blood/sim/variant_rocks.blood` y `blood/nature/variant_balls.blood`).
    - Acantilados: `facade` toma un escaneo de una sola cara, le dobla las puntas y la cima hacia la ladera y le cierra los costados y el dorso;
      `cliff_size` (`blood/worldgen/cliffs.blood`) dice cuánto tiene que medir. Sus cajas salen a `blood/sim/variant_cliffs.blood`.
+     Siempre con `remesh` (metros: 0,06, y 0,085 si el original es muy áspero).
    - `boxes`: su choque, si no entra en el de su base. Sale a `blood/sim/variant_boxes.blood`, y una prueba mide que las cajas sigan a la
      malla. Cambia el choque: cliente y servidor se actualizan juntos.
 2. `AMON_ASSETS_SOLO=<nombre> bun tools/assets/src/build.ts variantes` (con `AMON_ASSETS_ANOTAR=1` la primera vez),

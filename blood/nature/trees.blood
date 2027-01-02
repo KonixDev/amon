@@ -54,7 +54,16 @@ const ROCK_LOOK: str = r#"
 #define ROCK_FOOT vec2( 0.55, 0.28 )
 // Mojada: cuánto oscurece y qué rugosidad le queda.
 #define ROCK_WET vec2( 0.45, 0.24 )
+// Grano de cerca, el de la roca del terreno: metros en los que se va, fuerza del relieve y cuánto oscurece las grietas.
+#define ROCK_CLOSE vec2( 5.0, 13.0 )
+#define ROCK_GRAIN 0.9
+#define ROCK_CRACKS 0.75
 "#
+/// La lámina del terreno con el relieve de la roca (`GroundTextures.detail`): piedras y acantilados la repiten encima de la suya, que a
+/// dos metros se ve borrosa. `packed` = la altura viene en el azul y no en el alfa.
+@derive(Copy)
+pub struct StoneGrain { pub texture: u32, pub layer: u32, pub meters: f64, pub packed: bool }
+
 /// Musgo en las piedras sueltas y en los minerales: estos se tienen que reconocer de lejos.
 const MOSS_STONE: f64 = 0.95
 const MOSS_MINERAL: f64 = 0.22
@@ -257,9 +266,10 @@ const SNOW_LOOK: str = r#"
 const FADE_PARS: str = r#"
 varying float vNear;
 uniform vec4 fadeBand;
-// Trama por píxel: lo que un nivel deja, lo pone el siguiente.
+// Trama por píxel: lo que un nivel deja, lo pone el siguiente. Con suavizado temporal cambia en cada cuadro (`shadowFx.w`, la misma
+// para todos) y se promedia; quieta, queda dibujada en la pantalla.
 void fadeClip() {
-	float grid = fract( 52.9829189 * fract( dot( floor( gl_FragCoord.xy ), vec2( 0.06711056, 0.00583715 ) ) ) );
+	float grid = fract( 52.9829189 * fract( dot( floor( gl_FragCoord.xy ) + shadowFx.w, vec2( 0.06711056, 0.00583715 ) ) ) );
 	if ( grid > smoothstep( fadeBand.x, fadeBand.y, vNear ) && fadeBand.y > 0.0 ) discard;
 	if ( grid < smoothstep( fadeBand.z, fadeBand.w, vNear ) ) discard;
 }
@@ -348,6 +358,43 @@ const ROCK_FRAGMENT: str = r#"
 	normal = normalize( mix( normal, nonPerturbedNormal, cap * 0.6 ) );
 	roughnessFactor = mix( roughnessFactor, 0.9, cap );
 	metalnessFactor *= 1.0 - cap;
+}
+"#
+/// Va antes de `ROCK_FRAGMENT`: el musgo y la nieve se apoyan en el relieve ya puesto. Las derivadas, afuera del `if`.
+const GRAIN_PARS: str = r#"
+uniform sampler2DArray stoneDetail;
+// Repeticiones por metro, capa, y 1 si la altura viene en el azul.
+uniform vec3 stoneGrain;
+"#
+const GRAIN_FRAGMENT: str = r#"
+{
+	vec3 at = vRock.xyz * stoneGrain.x;
+	vec3 atX = dFdx( at ), atY = dFdy( at );
+	float close = step( 0.5, mossAmount ) * ( 1.0 - smoothstep( ROCK_CLOSE.x, ROCK_CLOSE.y, length( vViewPosition ) ) );
+	if ( close > 0.01 ) {
+		vec3 axis = abs( ( vec4( normal, 0.0 ) * viewMatrix ).xyz );
+		axis = max( axis * axis * axis - 0.05, 0.0 );
+		axis /= axis.x + axis.y + axis.z;
+		vec3 bump = vec3( 0.0 );
+		float tall = 0.0;
+		if ( axis.y > 0.0 ) {
+			vec4 d = textureGrad( stoneDetail, vec3( at.xz, stoneGrain.y ), atX.xz, atY.xz );
+			bump += vec3( d.x - 0.5, 0.0, 0.5 - d.y ) * axis.y;
+			tall += mix( d.a, d.b, stoneGrain.z ) * axis.y;
+		}
+		if ( axis.x > 0.0 ) {
+			vec4 d = textureGrad( stoneDetail, vec3( at.z, - at.y, stoneGrain.y ), vec2( atX.z, - atX.y ), vec2( atY.z, - atY.y ) );
+			bump += vec3( 0.0, d.y - 0.5, d.x - 0.5 ) * axis.x;
+			tall += mix( d.a, d.b, stoneGrain.z ) * axis.x;
+		}
+		if ( axis.z > 0.0 ) {
+			vec4 d = textureGrad( stoneDetail, vec3( at.x, - at.y, stoneGrain.y ), vec2( atX.x, - atX.y ), vec2( atY.x, - atY.y ) );
+			bump += vec3( d.x - 0.5, d.y - 0.5, 0.0 ) * axis.z;
+			tall += mix( d.a, d.b, stoneGrain.z ) * axis.z;
+		}
+		normal = normalize( normal + ( viewMatrix * vec4( bump, 0.0 ) ).xyz * ROCK_GRAIN * 2.0 * close );
+		diffuseColor.rgb *= mix( 1.0, 0.45 + 1.1 * tall, ROCK_CRACKS * close );
+	}
 }
 "#
 const TREE_VERTEX: str = r#"
@@ -488,7 +535,7 @@ priv fn leaf_fill(kind: u64, quality: u8) -> [f32; 2] {
 const NO_FILL: [f32; 2] = [0.0, 0.0]
 
 /// El material de una parte en un nivel. Sirve también para su sombra, con el recorte del archivo.
-priv fn prop_material(base: amon.gfx.Material, tree: bool, foliage: bool, band: Band, moss: f64, fill: [f32; 2]) -> amon.gfx.Material {
+priv fn prop_material(base: amon.gfx.Material, tree: bool, foliage: bool, band: Band, moss: f64, fill: [f32; 2], grain: Option<StoneGrain>) -> amon.gfx.Material {
     let m = base.clone()
     m.name = if foliage { "copa" } else if tree { "tronco" } else { "roca" }
     m.sky_fog = true
@@ -502,13 +549,20 @@ priv fn prop_material(base: amon.gfx.Material, tree: bool, foliage: bool, band: 
     m.pieces = [
         amon.gfx.replace_piece("pars_vertex", if tree { "$LEAF_LOOK$TREE_PARS_VERTEX$LEAF_TINT" } else { ROCK_PARS_VERTEX }),
         amon.gfx.after_piece("begin_vertex", if tree { TREE_VERTEX } else { ROCK_VERTEX }),
-        amon.gfx.replace_piece("pars_fragment", if tree { "$LEAF_LOOK$SNOW_LOOK$FADE_PARS\nvarying float vAo;\nvarying float vBranch;\nvarying vec3 vTint;\nvarying vec4 vBark;\nvarying float vSnow;\nuniform float mossAmount;\nuniform vec2 leafFill;\n#ifdef PREPASS_DEPTH\n\tvarying vec3 vViewPosition;\n#endif" } else { "$ROCK_LOOK$SNOW_LOOK$FADE_PARS\nvarying float vForest;\nvarying vec4 vRock;\nvarying vec4 vLand;\nuniform float mossAmount;" }),
+        amon.gfx.replace_piece("pars_fragment", if tree { "$LEAF_LOOK$SNOW_LOOK$FADE_PARS\nvarying float vAo;\nvarying float vBranch;\nvarying vec3 vTint;\nvarying vec4 vBark;\nvarying float vSnow;\nuniform float mossAmount;\nuniform vec2 leafFill;\n#ifdef PREPASS_DEPTH\n\tvarying vec3 vViewPosition;\n#endif" } else { "$ROCK_LOOK$SNOW_LOOK$FADE_PARS${if grain.is_some() { GRAIN_PARS } else { "" }}\nvarying float vForest;\nvarying vec4 vRock;\nvarying vec4 vLand;\nuniform float mossAmount;" }),
     ]
     m.uniforms.push(amon.gfx.Uniform { name: "mossAmount", size: 1, values: [moss.to_f32()] })
     if tree { m.uniforms.push(amon.gfx.Uniform { name: "leafFill", size: 2, values: [fill[0], fill[1]] }) }
     m.pieces.push(amon.gfx.replace_piece("project_vertex", PROP_PROJECT))
     m.pieces.push(amon.gfx.replace_piece("worldpos_vertex", PROP_WORLDPOS))
-    if !tree { m.pieces.push(amon.gfx.after_piece("normal_fragment_maps", ROCK_FRAGMENT)) }
+    if !tree {
+        // En la calidad baja no hay luz aparte ni con qué pagarlo.
+        m.pieces.push(amon.gfx.after_piece("normal_fragment_maps", if grain.is_some() { "$GRAIN_FRAGMENT$ROCK_FRAGMENT" } else { ROCK_FRAGMENT }))
+        if grain is .Some(g) {
+            m.textures = [amon.gfx.ExtraTexture { name: "stoneDetail", texture: g.texture }]
+            m.uniforms.push(amon.gfx.Uniform { name: "stoneGrain", size: 3, values: [(1.0 / g.meters).to_f32(), g.layer.to_f32(), if g.packed { 1.0 } else { 0.0 }] })
+        }
+    }
     if foliage {
         m.shadow_side = .Some(.Double)
         m.shadow_alpha_test = if base.alpha_test > 0.0 { LEAF_SHADOW_CUT } else { base.alpha_test }

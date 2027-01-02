@@ -1,6 +1,7 @@
 /// Archivos de `assets/`: los pide, los decodifica y los sube de a poco. Quien recibe los avisos del navegador
 /// (`amon_fetched`, `amon_image`) se los pasa a `fetched` e `image`, y llama a `pump` una vez por cuadro.
-/// Un archivo que falta no frena nada: queda en `Failed` y quien lo pidió pone una forma simple.
+/// Un archivo que no llega o llega roto se pide de nuevo (`RETRIES`). Si sigue mal no frena nada: queda en `Failed` y quien lo pidió
+/// pone una forma simple.
 namespace amon.gfx
 
 @derive(Copy, Eq)
@@ -44,6 +45,8 @@ priv struct File {
     data: Vec<u8> = []
     picture: Picture = Picture { image: 0, width: 0, height: 0 }
     options: ModelOptions = ModelOptions {}
+    /// Veces que se volvió a pedir.
+    again: u32 = 0
     parsed: bool = false
     /// El modelo a medio leer, y el archivo; vacíos antes y después.
     reader: Option<GlbReader> = .None
@@ -85,6 +88,9 @@ pub struct Assets {
 
 /// Pedidos a la vez, contando las imágenes que se decodifican (el navegador lo hace en otros hilos).
 const AT_ONCE: u32 = 16
+/// Cuántas veces más se pide un archivo que falló. Un modelo sano llegó roto alguna vez (I-719), y sin esto quedaba una forma simple
+/// hasta recargar la página.
+const RETRIES: u32 = 2
 /// Margen para no pasarse con el paso que está por empezar.
 const RESERVE_MS: f64 = 0.6
 
@@ -193,7 +199,9 @@ priv fn request(mut a: Assets) needs { amon.web.Host } {
         if a.files[i].stage != .Waiting { continue }
         a.files[i].stage = .Loading
         a.loading += 1
-        amon.web.Host.fetch(id_of(a, i.to_u32(), false), a.files[i].path)
+        // Con otra dirección, para que no conteste la copia guardada por el navegador.
+        let path = if a.files[i].again == 0 { a.files[i].path.clone() } else { "${a.files[i].path}?otra=${a.files[i].again}" }
+        amon.web.Host.fetch(id_of(a, i.to_u32(), false), path)
     }
     for i in 0..a.slots.len() {
         if a.loading >= AT_ONCE { return }
@@ -226,6 +234,7 @@ pub fn Assets.fetched(mut a: Assets, id: u32, ok: bool, blob: u32, bytes: u32) n
     if i >= a.files.len() { return }
     if !ok {
         a.loading -= 1
+        if ask_again(mut a, i) { return }
         a.files[i].stage = .Failed
         amon.web.Host.log(1, "falta el archivo ${a.files[i].path}")
         return
@@ -297,14 +306,27 @@ priv fn parse(mut a: Assets, file: u32) needs { amon.web.Host } {
     a.files[file].raw = bytes
 }
 
-/// El archivo no sirve.
+/// Lo deja esperando para pedirlo otra vez; `false` = ya se pidió bastante.
+priv fn ask_again(mut a: Assets, file: u64) -> bool {
+    if a.files[file].again >= RETRIES { return false }
+    a.files[file].again += 1
+    a.files[file].parsed = false
+    a.files[file].stage = .Waiting
+    true
+}
+
+/// El archivo no sirve: se pide de nuevo o, si ya se pidió bastante, queda fallado.
 priv fn spoil(mut a: Assets, file: u32, why: str) needs { amon.web.Host } {
-    amon.web.Host.log(2, "${a.files[file].path}: $why")
-    a.files[file].stage = .Failed
     a.files[file].reader = .None
     a.files[file].raw = []
     amon.web.Host.blob_free(a.files[file].blob)
     a.files[file].blob = 0
+    if ask_again(mut a, file.to_u64()) {
+        amon.web.Host.log(0, "${a.files[file].path}: $why (${a.files[file].bytes} bytes); se pide de nuevo")
+        return
+    }
+    amon.web.Host.log(2, "${a.files[file].path}: $why")
+    a.files[file].stage = .Failed
 }
 
 /// Un paso de la lectura: una lista de datos o, con todas, el modelo y las texturas que necesita.
