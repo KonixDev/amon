@@ -6,8 +6,9 @@ import { packModel } from './glb.ts'
 import { ASSETS_DIR, CACHE_DIR, ensureDir } from './paths.ts'
 import { download, modelGltf, textureMap } from './polyhaven.ts'
 import { shadeFile } from './trim.ts'
+import { ARBOLES, originalOf, sourceOf } from './variantes.ts'
 
-const SPECIES = ['pine_a', 'pine_b', 'pine_c', 'dead_tree', 'bush', 'birch', 'broadleaf', 'acacia', 'cactus', 'dry_shrub'] as const
+const SPECIES = ['pine_a', 'pine_b', 'pine_c', 'dead_tree', 'bush', 'birch', 'broadleaf', 'acacia', 'cactus', 'dry_shrub', 'dead_tree_1'] as const
 type Species = (typeof SPECIES)[number]
 /** Renovales escaneados de los que salen las ramitas (`SCANS` en `trees.py`). */
 const SCANS = ['fir_sapling', 'pine_sapling_small'] as const
@@ -18,7 +19,7 @@ const BARK = 2048
 /** Cuánto se aprieta su relieve: con la calidad de fábrica, el de los tres pinos y el árbol seco pesaba más que todos los animales. */
 const BARK_RELIEF = 54
 /** El arbusto apenas muestra madera, y los de hoja ancha van más chicos para no pesar. */
-const BARK_SIZE: Readonly<Partial<Record<Species, number>>> = { bush: 512, birch: 1024, broadleaf: 768, acacia: 1024, dry_shrub: 512 }
+const BARK_SIZE: Readonly<Partial<Record<Species, number>>> = { bush: 512, birch: 1024, broadleaf: 768, acacia: 1024, dry_shrub: 512, dead_tree_1: 1024 }
 /** Lo que hay tirado en el bosque, sin choque, y el escaneo de cada uno (`PIECES` en `floor.py`). */
 const FLOOR = { fallen_log: 'dead_tree_trunk_02', stump: 'tree_stump_01' } as const
 /** La lámina del tronco, comprimida como la de los peñascos (`wild.ts`): con la calidad de fábrica pesaba más que tres autos. */
@@ -75,6 +76,7 @@ export async function buildTrees(): Promise<void> {
   const only = process.env.AMON_TREES?.split(',')
   const species = SPECIES.filter((name) => only?.includes(name) ?? true)
   await Promise.all([...SCANS.map((id) => modelGltf(id, '2k')), ...AMBIENTCG.map(ambientMaps)])
+  await Promise.all([...new Set(ARBOLES.map(originalOf))].map((entry) => sourceOf(entry, { make: {} })))
   await rawMaterial('pine_bark', raw, 'bark', 0, BARK)
   await rawMaterial('pine_bark', raw, 'bark_dead', 0, BARK)
   // Corteza húmeda y apagada: el escaneo tira a naranja.

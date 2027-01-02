@@ -8,7 +8,7 @@ import { BLOQUEADOS, ELEGIDOS } from '../src/elegidos.ts'
 import { TILTS, readSite, seenFromBehind } from '../src/site-check.ts'
 import { cliffVariantsSource } from '../src/cliffs.ts'
 import { ballsSource, stonesSource } from '../src/stones.ts'
-import { STONE_SCALES, VARIANTES, type VariantBox, measureCliffs, measureStones, originalOf, variantBoxesSource } from '../src/variantes.ts'
+import { ARBOLES, STONE_SCALES, VARIANTES, type VariantBox, measureCliffs, measureStones, originalOf, variantBoxesSource } from '../src/variantes.ts'
 import { SHARED } from '../src/sketchfab.ts'
 import { GARMENTS } from '../src/clothes.ts'
 import { ARM_ICONS, BLOOD_ICONS, ICON_SIZE, MAX_ICONS_BYTES, RENDERED_ICONS, SHEET_NAMES } from '../src/icons.ts'
@@ -59,6 +59,7 @@ describe('créditos', () => {
     expect(named.map((credit) => credit.pattern).sort()).toEqual([
       ...files.filter((path) => /^models\/(firstperson|weapons\/world)\//.test(path) || /^models\/weapons\/(bandage|medkit|syringe)\.glb$/.test(path)),
       ...VARIANTES.filter((variant) => originalOf(variant).licencia === 'CC BY 4.0').map((variant) => variant.target),
+      ...ARBOLES.map(({ target }) => target.replace('.glb', '*')),
       ...ARM_ICONS.filter((name) => name !== 'bow').flatMap((name) => [`icons/${name}.webp`, `ui/engravings/${name}.webp`]),
     ].sort())
     for (const credit of named) {
@@ -69,7 +70,7 @@ describe('créditos', () => {
     expect(shown).toContain('creativecommons.org/licenses/by/4.0')
     for (const page of ['bumstrum', 'Lyndschoko', 'MadeByYeshe', 'Moony_State', 'ccransh', 'Tactical_Beard']) expect(shown).toContain(`sketchfab.com/${page}`)
     for (const { title, author } of [...Object.values(ORIGINS), ...Object.values(SHARED)]) expect([title, shown.includes(title), shown.includes(author)]).toEqual([title, true, true])
-    for (const { titulo, autor, licencia } of VARIANTES.map(originalOf)) {
+    for (const { titulo, autor, licencia } of [...VARIANTES, ...ARBOLES].map(originalOf)) {
       if (licencia === 'CC BY 4.0') expect([titulo, shown.includes(titulo), shown.includes(autor)]).toEqual([titulo, true, true])
     }
   })
@@ -173,14 +174,14 @@ describe('variantes visuales C-1739', () => {
 
   test('en el mismo orden que el juego: el número de dibujo elige las cajas', async () => {
     const trees = await Bun.file(join(REPO_DIR, 'blood/nature/trees.blood')).text()
-    expect([...trees.matchAll(/Variant \{ base: [\w.]+, path: "([^"]+)" \}/g)].map(([, path]) => path)).toEqual(VARIANTES.map(({ target }) => target))
+    expect([...trees.matchAll(/Variant \{ base: [\w.]+, path: "([^"]+)" \}/g)].map(([, path]) => path)).toEqual([...VARIANTES, ...ARBOLES].map(({ target }) => target))
   })
 
   test('son las mismas que dibuja el juego, y no queda ninguna suelta en `assets/`', async () => {
     const trees = await Bun.file(join(REPO_DIR, 'blood/nature/trees.blood')).text()
     const drawn = [...trees.matchAll(/Variant \{ base: amon\.worldgen\.PropKind\.(\w+), path: "([^"]+)" \}/g)].map(([, base, path]) => `${base?.toLowerCase()} ${path}`)
     expect(drawn.length).toBeGreaterThan(0)
-    expect(drawn.sort()).toEqual(VARIANTES.map((variant) => `${variant.base} ${variant.target}`).sort())
+    expect(drawn.sort()).toEqual([...VARIANTES, ...ARBOLES].map((variant) => `${variant.base} ${variant.target}`).sort())
     expect(files.filter((path) => path.includes('/variants/')).sort()).toEqual(VARIANTES.map((variant) => variant.target).sort())
   })
 })

@@ -79,6 +79,7 @@ export const MODELS: Readonly<Record<string, ModelSpec>> = {
   'models/trees/pine_b.glb': tree,
   'models/trees/pine_c.glb': tree,
   'models/trees/dead_tree.glb': tree,
+  'models/trees/dead_tree_1.glb': tree,
   'models/trees/bush.glb': tree,
   'models/trees/birch.glb': tree,
   'models/trees/broadleaf.glb': tree,
