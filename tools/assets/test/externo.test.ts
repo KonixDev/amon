@@ -183,6 +183,19 @@ describe('un escaneo sin fondo', () => {
     expect(Math.max(...edges(near!))).toBeLessThan(-0.49)
     for (const [i, [nx = 0, , nz = 0]] of near!.normal.entries()) if (near!.position[i * 3 + 1]! < -0.4) expect(nx * near!.position[i * 3]! + nz * near!.position[i * 3 + 2]!).toBeGreaterThan(0)
   })
+  test('una fachada: el frente queda adelante, las puntas se doblan hacia atrás y no le queda un borde abierto', async () => {
+    // Una sola cara, mirando a -Z, de 8 × 6 cuadros.
+    const sheet: Mesh = { position: [], normal: [], uv: [], index: [] }
+    for (let j = 0; j <= 6; j++) for (let i = 0; i <= 8; i++) { sheet.position.push(i, j, (i * 7 + j * 3) % 5 * 0.1); sheet.normal.push(0, 0, -1); sheet.uv.push(i / 8, j / 6) }
+    for (let j = 0; j < 6; j++) for (let i = 0; i < 8; i++) { const a = j * 9 + i; sheet.index.push(a, a + 9, a + 1, a + 1, a + 9, a + 10) }
+    const [near] = await pack([{ mesh: sheet, name: 'pared' }], { size: { axis: 'x', meters: 8 }, sink: 1, limits: [2000], facade: { deep: 4 } })
+    const { min, max } = box(near!)
+    expect([min[2], max[2], min[0], max[0], min[1]].map((v) => Math.round(v * 100) / 100)).toEqual([-2, 2, -4, 4, -1])
+    expect(edges(near!)).toEqual([])
+    expect(volume(near!)).toBeGreaterThan(0)
+    const at = (x: number): number => Math.min(...Array.from({ length: near!.position.length / 3 }, (_, i) => i).filter((i) => Math.abs(near!.position[i * 3]! - x) < 0.1 && Math.abs(near!.position[i * 3 + 1]! - 2) < 0.4).map((i) => near!.position[i * 3 + 2]!))
+    expect(at(4) - at(0)).toBeGreaterThan(1)
+  })
   test('las migas que quedan al recortar se barren', async () => {
     const crumb: Part = { mesh: { position: [6, 0, 0, 6.2, 0, 0, 6, 0.2, 0], normal: [0, 0, 1, 0, 0, 1, 0, 0, 1], uv: [0, 0, 1, 0, 0, 1], index: [0, 1, 2] }, name: 'miga' }
     const [near] = await pack([{ mesh: drum(3, 24, 4), name: 'roca' }, crumb], { size: { axis: 'y', meters: 3 }, limits: [1000], trim: { min: [-9, -9, -9], max: [9, 9, 9] } })

@@ -6,8 +6,9 @@ import sharp from 'sharp'
 import { CREDITS, creditsMarkdown, matches } from '../src/credits.ts'
 import { BLOQUEADOS, ELEGIDOS } from '../src/elegidos.ts'
 import { TILTS, readSite, seenFromBehind } from '../src/site-check.ts'
+import { cliffVariantsSource } from '../src/cliffs.ts'
 import { ballsSource, stonesSource } from '../src/stones.ts'
-import { STONE_SCALES, VARIANTES, type VariantBox, measureStones, originalOf, variantBoxesSource } from '../src/variantes.ts'
+import { STONE_SCALES, VARIANTES, type VariantBox, measureCliffs, measureStones, originalOf, variantBoxesSource } from '../src/variantes.ts'
 import { SHARED } from '../src/sketchfab.ts'
 import { GARMENTS } from '../src/clothes.ts'
 import { ARM_ICONS, BLOOD_ICONS, ICON_SIZE, MAX_ICONS_BYTES, RENDERED_ICONS, SHEET_NAMES } from '../src/icons.ts'
@@ -108,7 +109,7 @@ describe('variantes visuales C-1739', () => {
     // Radio y alto del cilindro de `blood/sim/props.blood`.
     const cylinders: Readonly<Record<string, readonly [radius: number, height: number]>> = { barrel: [0.32, 0.9], rock_small: [0.5, 0.42] }
     for (const { base, target, boxes } of VARIANTES) {
-      if (boxes || base in STONE_SCALES) continue
+      if (boxes || base in STONE_SCALES || base.startsWith('cliff_')) continue
       const [radius, height] = cylinders[base]!
       const points = await surface(target)
       const wide = Math.max(...points.map(([x = 0, , z = 0]) => Math.hypot(x, z)))
@@ -151,6 +152,11 @@ describe('variantes visuales C-1739', () => {
       expect([target, 'se atraviesa', fit.bare < 0.16 ? 'poco' : fit.bare, 'frena de más', fit.ghost < 0.26 ? 'poco' : fit.ghost]).toEqual([target, 'se atraviesa', 'poco', 'frena de más', 'poco'])
       expect([target, wide < reach[kind.toLowerCase()]! + 0.1 ? 'entra' : wide]).toEqual([target, 'entra'])
     }
+  }, 30_000)
+
+  test('el choque de cada acantilado sale de su malla y la sigue: ni se atraviesa ni frena de más', async () => {
+    const written = await Bun.file(join(REPO_DIR, 'blood/sim/variant_cliffs.blood')).text()
+    expect(written.replaceAll('\r\n', '\n')).toBe(cliffVariantsSource(await measureCliffs()))
   }, 30_000)
 
   test('las piedras no tienen caras al revés ni quedan huecas: de ningún lado se les ve el reverso', async () => {
