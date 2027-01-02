@@ -428,14 +428,20 @@ const events: (() => void)[] = []
 const bytes = (p: number, n: number): Uint8Array => new Uint8Array(e.memory.buffer, p >>> 0, n >>> 0)
 const string = (p: number, n: number): string => new TextDecoder().decode(bytes(p, n).slice())
 let clock = 0
+/** El primer `.glb` llega con la cola en cero, y el segundo no llega: el juego los tiene que pedir otra vez (I-719). */
+const asked = new Map<string, number>()
 const host = {
   web_now: () => performance.now(),
   web_log: (level: number, p: number, n: number) => { console.log(`[demo ${level}] ${string(p, n)}`); if (level > 0) problem(string(p, n)) },
   web_fetch: (id: number, p: number, n: number) => {
-    const path = join(assets, string(p, n))
+    const path = join(assets, string(p, n).replace(/\?.*$/, ''))
+    const turn = (asked.get(path) ?? 0) + 1
+    asked.set(path, turn)
+    const broken = turn === 1 ? [...asked.keys()].filter((name) => name.endsWith('.glb')).indexOf(path) : -1
     events.push(() => {
-      if (!existsSync(path)) { e.demo_fetched(handle, id, 0, 0, 0); return }
+      if (!existsSync(path) || broken === 1) { e.demo_fetched(handle, id, 0, 0, 0); return }
       const file = readFileSync(path)
+      if (broken === 0) file.fill(0, file.length >> 1)
       blobs.set(++next, file.buffer.slice(file.byteOffset, file.byteOffset + file.length) as ArrayBuffer)
       e.demo_fetched(handle, id, 1, next, file.length)
     })

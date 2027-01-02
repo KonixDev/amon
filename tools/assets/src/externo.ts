@@ -73,6 +73,11 @@ export interface ExternalOptions {
    * hacia la ladera, y de todo el borde sale una pared hacia atrás, con el dorso tapado. `deep`: metros de fondo en total.
    */
   facade?: { deep: number; bend?: number }
+  /**
+   * Solo con `bake`: antes de bajarla, la malla se rehace desde el volumen que encierra, con esta fineza en metros. Un escaneo recortado
+   * y doblado trae pliegues, caras cruzadas y un borde dentado, y bajado así queda en astillas; rehecho, es una sola piel cerrada.
+   */
+  remesh?: number
   /** Topes de triángulos de LOD0, LOD1 y LOD2. */
   limits: readonly number[]
   /** Lado máximo de textura, por defecto 1024. */
@@ -435,6 +440,9 @@ function addMesh(doc: Document, name: string, chunks: readonly Chunk[], dress: (
   scene.addChild(doc.createNode(name).setMesh(mesh))
 }
 
+/** Triángulos con los que una malla que se va a rehacer (`remesh`) llega a Blender. */
+const WHOLE = 160_000
+
 /** Las mallas de los tres niveles mirando solo la forma: la lámina se rehace después, así que las costuras no cuentan. */
 function shapes(chunks: readonly Chunk[], limits: readonly number[]): Chunk[] {
   const plain = chunks.map((chunk) => ({ ...chunk, normal: new Float32Array(chunk.normal.length), uv: new Float32Array(chunk.uv.length), position: chunk.position.map((v) => Math.round(v * 2000) / 2000) }))
@@ -474,10 +482,11 @@ async function bakeExternal(chunks: readonly Chunk[], seen: readonly Chunk[], ta
   }
   addMesh(doc, 'original', seen, (material) => copies.get(material)!)
   const bare = doc.createMaterial(name)
-  for (const [i, level] of shapes(chunks, options.limits).entries()) addMesh(doc, `LOD${i}`, [level], () => bare)
+  // Lo que se rehace va entero, y los topes los pone `scan.py`.
+  for (const [i, level] of shapes(chunks, options.remesh ? [WHOLE] : options.limits).entries()) addMesh(doc, `LOD${i}`, [level], () => bare)
   const source = join(raw, 'original.glb')
   await new NodeIO().write(source, doc)
-  await runBlender('scan.py', [source, raw, name, String(side), String(reach), tint.join(','), JSON.stringify(stone ? { grey: 0.225, keep: 0.3, grain: 0.6, contrast: 1.25, crease: 50, ...stone, tile: await textureMap('marble_cliff_02', 'Diffuse', '2k') } : null)])
+  await runBlender('scan.py', [source, raw, name, String(side), String(reach), tint.join(','), JSON.stringify(stone ? { grey: 0.225, keep: 0.3, grain: 0.6, contrast: 1.25, crease: 50, ...stone, tile: await textureMap('marble_cliff_02', 'Diffuse', '2k') } : null), JSON.stringify(options.remesh ? { voxel: options.remesh, limits: options.limits } : null)])
   await pack()
 }
 

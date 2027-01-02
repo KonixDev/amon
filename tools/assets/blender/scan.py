@@ -10,12 +10,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bpy
 import numpy as np
 import kit
-from common import bleed, cli, export, material, only, pixels, reset, save_pixels, to_srgb, triangles
+from common import bleed, cli, decimate, export, material, only, pixels, reset, save_pixels, to_srgb, triangles
 from grain import cast, linear, luma, slope, unlit, weathered
 
-# `STONE`: `null`, o cuanto lleva de la piedra del mundo (`StoneLook` en `externo.ts`).
-SOURCE, OUT, NAME, SIZE, REACH, TINT, STONE = cli()
-STONE = json.loads(STONE)
+# `STONE`: `null`, o cuanto lleva de la piedra del mundo (`StoneLook` en `externo.ts`). `REMESH`: `null`, o rehacer la malla antes de bajarla.
+SOURCE, OUT, NAME, SIZE, REACH, TINT, STONE, REMESH = cli()
+STONE, REMESH = json.loads(STONE), json.loads(REMESH)
 SIZE, REACH = int(SIZE), float(REACH)
 TINT = np.array([float(n) for n in TINT.split(",")], np.float32)
 # Cuanta lamina le toca a cada nivel, por metro, y cuanto mas lejos se busca el original.
@@ -34,6 +34,28 @@ def together(objs, action):
     bpy.ops.uv.select_all(action="SELECT")
     action()
     bpy.ops.object.mode_set(mode="OBJECT")
+
+
+def reshape(whole):
+    """Una sola piel cerrada alrededor de lo que encierra `whole`, y de ella los tres niveles."""
+    only(whole)
+    whole.data.remesh_voxel_size = REMESH["voxel"]
+    bpy.ops.object.voxel_remesh()
+    soft = whole.modifiers.new("s", "SMOOTH")
+    soft.factor, soft.iterations = 0.5, 3
+    bpy.ops.object.modifier_apply(modifier=soft.name)
+    levels = []
+    for i, limit in enumerate(REMESH["limits"]):
+        level = whole.copy()
+        level.data = whole.data.copy()
+        bpy.context.collection.objects.link(level)
+        decimate(level, limit)
+        levels.append(level)
+    # Con su malla: si queda en memoria, la nueva se guarda como «LOD0.001».
+    bpy.data.meshes.remove(whole.data)
+    for i, level in enumerate(levels):
+        level.name = level.data.name = f"LOD{i}"
+    return levels
 
 
 def unwrap(objs):
@@ -158,6 +180,10 @@ bpy.ops.object.parent_clear(type="CLEAR_KEEP_TRANSFORM")
 bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
 high = bpy.data.objects["original"]
 lows = [bpy.data.objects[f"LOD{i}"] for i in range(3)]
+if REMESH:
+    for low in lows[1:]:
+        bpy.data.meshes.remove(low.data)
+    lows = reshape(lows[0])
 for mat in high.data.materials:
     mat.use_backface_culling = False
 for low in lows:
