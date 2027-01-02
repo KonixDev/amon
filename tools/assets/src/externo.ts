@@ -17,6 +17,7 @@ import { Matrix3, Matrix4, Vector3 } from 'three'
 import { rawDir, runBlender } from './blender.ts'
 import { packModel } from './glb.ts'
 import { ensureDir } from './paths.ts'
+import { textureMap } from './polyhaven.ts'
 
 type Axis = 'x' | 'y' | 'z'
 type Point = readonly [number, number, number]
@@ -33,6 +34,16 @@ export interface Pick {
   within?: Box
 }
 
+/** Cuánto toma una piedra de la del mundo. El resto es del original: forma, grietas y manchas. */
+export interface StoneLook {
+  /** Gris medio, lineal; por defecto, el de los peñascos de siempre. */
+  grey?: number
+  /** Qué parte de su propio color conserva, de 0 a 1. */
+  keep?: number
+  /** Cuánto se le nota la veta del terreno: repone el detalle fino que la foto no alcanza. */
+  grain?: number
+}
+
 export interface ExternalOptions {
   /** La medida real: cuántos metros tiene el objeto en ese eje, ya girado y recortado. Es la única escala. */
   size: { axis: Axis; meters: number }
@@ -43,8 +54,14 @@ export interface ExternalOptions {
   trim?: Box
   /** Ya girado, en las medidas del original: lo que pasa de este alto se aplasta. Un escaneo hecho desde el suelo inventa el techo que no vio. */
   flat?: number
+  /** Centrado por la superficie que asoma y no por su caja: para algo más ancho de un lado. */
+  even?: boolean
   /** Metros que quedan bajo tierra. */
   sink?: number
+  /** El escaneo no tiene fondo: metros que baja, derecho, el borde de abajo, para que en una ladera no quede a la vista el hueco. */
+  skirt?: number
+  /** Le falta un lado entero, hasta arriba: `skirt` cuelga de todo el borde y llega hasta el suelo. */
+  open?: boolean
   /** Topes de triángulos de LOD0, LOD1 y LOD2. */
   limits: readonly number[]
   /** Lado máximo de textura, por defecto 1024. */
@@ -53,8 +70,8 @@ export interface ExternalOptions {
   quality?: number
   /** Cuán áspero es, si el original no lo dice. Sin su mapa, nada es metal. */
   rough?: number
-  /** Camino horneado. `reach`: a cuántos metros de la malla liviana se busca el original; `tint`: multiplica el color. */
-  bake?: { reach: number; tint?: Point }
+  /** Camino horneado. `reach`: a cuántos metros de la malla liviana se busca el original; `tint`: multiplica el color; `stone`: es una piedra, y va con las del mundo. */
+  bake?: { reach: number; tint?: Point; stone?: StoneLook }
 }
 
 interface Chunk {
@@ -65,8 +82,13 @@ interface Chunk {
   index: Uint32Array<ArrayBuffer>
 }
 
-/** Al relieve se le nota menos la compresión que al color, y pesa más. */
+/** Al relieve se le nota menos la compresión que al color, y pesa más. En la piedra, todavía menos: es puro grano. */
 const RELIEF = 12
+const STONE_RELIEF = 16
+/** Medio milímetro: no se ve y comprime mejor. */
+const STEPS = { position: 2048, uv: 4096, normal: 127 } as const
+/** Con `AMON_ASSETS_PASO=empaquetar`, sin volver a abrir Blender (para ajustar pesos), como `wild.ts`. */
+const PACK_ONLY = process.env['AMON_ASSETS_PASO'] === 'empaquetar'
 const QUIET = new Logger(Logger.Verbosity.WARN)
 
 let shared: NodeIO | undefined
@@ -165,7 +187,7 @@ function piecesIn(chunk: Chunk, within: Box): Chunk {
 }
 
 /** Gira, recorta, y con una sola escala deja el objeto en metros, centrado y apoyado en el piso. */
-function stand(chunks: readonly Chunk[], { size, turn = [], trim, flat = Infinity, sink = 0 }: ExternalOptions): Chunk[] {
+function stand(chunks: readonly Chunk[], { size, even = false, turn = [], trim, flat = Infinity, sink = 0, skirt = 0 }: ExternalOptions): Chunk[] {
   const spin = new Matrix4()
   for (const [axis, degrees] of turn) spin.premultiply(new Matrix4().makeRotationAxis(new Vector3(+(axis === 'x'), +(axis === 'y'), +(axis === 'z')), degrees * Math.PI / 180))
   const at = new Vector3()
@@ -175,7 +197,8 @@ function stand(chunks: readonly Chunk[], { size, turn = [], trim, flat = Infinit
     if (at.y > flat) at.y = flat + (at.y - flat) * 0.06
     at.toArray(position, i)
   }
-  const kept = trim ? chunks.map((chunk) => keepFaces(chunk, (t) => inside(trim, [0, 1, 2].map((k) => [0, 1, 2].reduce((sum, v) => sum + chunk.position[chunk.index[t + v]! * 3 + k]! / 3, 0))))) : [...chunks]
+  const cut = trim ? chunks.map((chunk) => keepFaces(chunk, (t) => inside(trim, [0, 1, 2].map((k) => [0, 1, 2].reduce((sum, v) => sum + chunk.position[chunk.index[t + v]! * 3 + k]! / 3, 0))))) : [...chunks]
+  const kept = trim || skirt > 0 ? swept(cut) : cut
   const [min, max] = [[Infinity, Infinity, Infinity], [-Infinity, -Infinity, -Infinity]]
   for (const { position, index } of kept) for (const i of index) for (let k = 0; k < 3; k++) {
     min[k] = Math.min(min[k]!, position[i * 3 + k]!)
@@ -184,9 +207,84 @@ function stand(chunks: readonly Chunk[], { size, turn = [], trim, flat = Infinit
   const along = AXES.indexOf(size.axis)
   const scale = size.meters / (max[along]! - min[along]!)
   if (!Number.isFinite(scale) || scale <= 0) throw new Error('Sin geometría: no quedó nada de lo elegido')
-  const origin = [(min[0]! + max[0]!) / 2, min[1]! + sink / scale, (min[2]! + max[2]!) / 2]
+  let middle = [(min[0]! + max[0]!) / 2, (min[2]! + max[2]!) / 2]
+  if (even) {
+    const sum = [0, 0, 0]
+    const [a, b, c] = [new Vector3(), new Vector3(), new Vector3()]
+    for (const { position, index } of kept) for (let t = 0; t < index.length; t += 3) {
+      for (const [k, v] of [a, b, c].entries()) v.fromArray(position, index[t + k]! * 3)
+      if ((a.y + b.y + c.y) / 3 < min[1]! + sink / scale) continue
+      const [x, z] = [(a.x + b.x + c.x) / 3, (a.z + b.z + c.z) / 3], area = b.sub(a).cross(c.sub(a)).length()
+      sum[0]! += x * area; sum[1]! += z * area; sum[2]! += area
+    }
+    middle = [sum[0]! / sum[2]!, sum[1]! / sum[2]!]
+  }
+  const origin = [middle[0]!, min[1]! + sink / scale, middle[1]!]
   for (const { position } of kept) for (let i = 0; i < position.length; i++) position[i] = (position[i]! - origin[i % 3]!) * scale
   return kept.filter(({ index }) => index.length > 0)
+}
+
+/** Una pieza suelta con menos caras que esta parte de la más grande es una miga. */
+const CRUMB = 0.06
+
+/** Lo que queda de un escaneo recortado, sin las migas ni los restos de suelo que tenía alrededor. */
+function swept(chunks: readonly Chunk[]): Chunk[] {
+  const names = new Map<string, number>()
+  const head: number[] = []
+  const root = (i: number): number => {
+    while (head[i] !== i) i = head[i] = head[head[i]!]!
+    return i
+  }
+  const at = chunks.map(({ position }) => Uint32Array.from({ length: position.length / 3 }, (_, i) => {
+    const key = [0, 1, 2].map((k) => Math.round(position[i * 3 + k]! * 1e4)).join()
+    const known = names.get(key) ?? head.push(head.length) - 1
+    names.set(key, known)
+    return known
+  }))
+  chunks.forEach(({ index }, c) => { for (let t = 0; t < index.length; t += 3) for (const k of [1, 2]) head[root(at[c]![index[t + k]!]!)] = root(at[c]![index[t]!]!) })
+  const faces = new Map<number, number>()
+  chunks.forEach(({ index }, c) => { for (let t = 0; t < index.length; t += 3) { const id = root(at[c]![index[t]!]!); faces.set(id, (faces.get(id) ?? 0) + 1) } })
+  const least = Math.max(...faces.values()) * CRUMB
+  return chunks.map((chunk, c) => keepFaces(chunk, (t) => faces.get(root(at[c]![chunk.index[t]!]!))! >= least))
+}
+
+/** Parte del alto desde la que un borde suelto ya no es el fondo, sino un agujero del escaneo. */
+const SKIRT_TOP = 0.4
+
+/** Le cuelga al borde de abajo una pared de `depth` metros, pintada como el borde; con `open`, a todo el borde y hasta el suelo. */
+function hem(chunks: readonly Chunk[], depth: number, open: boolean): Chunk[] {
+  const [name, edge] = [(c: Chunk, i: number): string => [0, 1, 2].map((k) => Math.round(c.position[i * 3 + k]! * 1e4)).join(), (a: string, b: string): string => (a < b ? `${a};${b}` : `${b};${a}`)]
+  const times = new Map<string, number>()
+  let [low, high] = [Infinity, -Infinity]
+  for (const chunk of chunks) for (let t = 0; t < chunk.index.length; t += 3) {
+    const at = [0, 1, 2].map((k) => name(chunk, chunk.index[t + k]!))
+    for (let k = 0; k < 3; k++) {
+      const key = edge(at[k]!, at[(k + 1) % 3]!), y = chunk.position[chunk.index[t + k]! * 3 + 1]!
+      times.set(key, (times.get(key) ?? 0) + 1)
+      low = Math.min(low, y); high = Math.max(high, y)
+    }
+  }
+  const top = open ? Infinity : low + (high - low) * SKIRT_TOP
+  return chunks.map((chunk) => {
+    const [position, normal, uv, index] = [[...chunk.position], [...chunk.normal], [...chunk.uv], [...chunk.index]]
+    for (let t = 0; t < chunk.index.length; t += 3) for (let k = 0; k < 3; k++) {
+      const [a, b] = [chunk.index[t + k]!, chunk.index[t + (k + 1) % 3]!]
+      if (times.get(edge(name(chunk, a), name(chunk, b))) !== 1 || Math.max(chunk.position[a * 3 + 1]!, chunk.position[b * 3 + 1]!) > top) continue
+      const [dx, dz] = [chunk.position[b * 3]! - chunk.position[a * 3]!, chunk.position[b * 3 + 2]! - chunk.position[a * 3 + 2]!]
+      // Recorrido al revés que la cara de la que cuelga, mira para el mismo lado que ella.
+      const length = Math.hypot(dx, dz)
+      if (length < 1e-6) continue
+      const at = position.length / 3
+      for (const [i, far] of [[a, 0], [b, 0], [a, 1], [b, 1]] as const) {
+        const y = chunk.position[i * 3 + 1]!
+        position.push(chunk.position[i * 3]!, far ? (open ? low : y) - depth : y, chunk.position[i * 3 + 2]!)
+        normal.push(-dz / length, 0, dx / length)
+        uv.push(chunk.uv[i * 2]!, chunk.uv[i * 2 + 1]!)
+      }
+      index.push(at + 1, at, at + 2, at + 1, at + 2, at + 3)
+    }
+    return { material: chunk.material, position: new Float32Array(position), normal: new Float32Array(normal), uv: new Float32Array(uv), index: new Uint32Array(index) }
+  })
 }
 
 /** Junta los pedazos de un mismo material y deja una sola vez cada punto igual en lugar, normal y UV. Los que difieren en algo son una costura, y siguen separados. */
@@ -260,9 +358,15 @@ function shapes(chunks: readonly Chunk[], limits: readonly number[]): Chunk[] {
   })
 }
 
-/** Lo elegido, en metros y con sus mapas, para que `blender/scan.py` lo hornee. */
-async function bakeExternal(chunks: readonly Chunk[], target: string, name: string, options: ExternalOptions, { reach, tint = [1, 1, 1] }: NonNullable<ExternalOptions['bake']>): Promise<void> {
+/** Lo elegido, en metros y con sus mapas, para que `blender/scan.py` lo hornee. `seen`: lo que trae pintura del original; lo demás de `chunks` va con la veta del mundo sola. */
+async function bakeExternal(chunks: readonly Chunk[], seen: readonly Chunk[], target: string, name: string, options: ExternalOptions, { reach, tint = [1, 1, 1], stone }: NonNullable<ExternalOptions['bake']>): Promise<void> {
   const raw = ensureDir(rawDir(`externo-${name}`))
+  const [side, quality] = [options.textureSize ?? 1024, options.quality ?? 76]
+  const pack = (): Promise<void> => packModel(join(raw, `${name}.glb`), target, {
+    ...(stone ? { steps: STEPS } : {}),
+    maps: { color: { size: side, quality }, normal: { size: side, quality: quality - (stone ? STONE_RELIEF : RELIEF) }, orm: { size: side / 2, quality: stone ? 60 : 75 } },
+  })
+  if (PACK_ONLY) return pack()
   const doc = new Document()
   const copies = new Map<Material, Material>()
   for (const { material } of chunks) {
@@ -276,15 +380,13 @@ async function bakeExternal(chunks: readonly Chunk[], target: string, name: stri
     await put('orm', material.getMetallicRoughnessTexture(), (texture) => copy.setMetallicRoughnessTexture(texture).setMetallicFactor(1).setRoughnessFactor(1))
     copies.set(material, copy)
   }
-  addMesh(doc, 'original', chunks, (material) => copies.get(material)!)
+  addMesh(doc, 'original', seen, (material) => copies.get(material)!)
   const bare = doc.createMaterial(name)
   for (const [i, level] of shapes(chunks, options.limits).entries()) addMesh(doc, `LOD${i}`, [level], () => bare)
   const source = join(raw, 'original.glb')
   await new NodeIO().write(source, doc)
-  const side = options.textureSize ?? 1024
-  await runBlender('scan.py', [source, raw, name, String(side), String(reach), tint.join(',')])
-  const quality = options.quality ?? 76
-  await packModel(join(raw, `${name}.glb`), target, { maps: { color: { size: side, quality }, normal: { size: side, quality: quality - RELIEF }, orm: { size: side / 2, quality: 75 } } })
+  await runBlender('scan.py', [source, raw, name, String(side), String(reach), tint.join(','), JSON.stringify(stone ? { grey: 0.225, keep: 0.3, grain: 0.6, ...stone, tile: await textureMap('marble_cliff_02', 'Diffuse', '2k') } : null)])
+  await pack()
 }
 
 /** Convierte `source` en `target`. Falla si algo de lo elegido no tiene pintura o si los topes lo romperían. */
@@ -293,9 +395,10 @@ export async function packExterno(source: string, target: string, options: Exter
   const original = await (await io()).read(source)
   modernPaint(original)
   const all = collect(original, pick)
-  const chunks = stand(pick.within ? all.map((chunk) => piecesIn(chunk, pick.within!)) : all, options)
+  const placed = stand(pick.within ? all.map((chunk) => piecesIn(chunk, pick.within!)) : all, options)
+  const chunks = options.skirt ? hem(placed, options.skirt, options.open ?? false) : placed
   const name = target.split('/').pop()!.replace(/\.glb$/, '')
-  if (options.bake) return bakeExternal(chunks, target, name, options, options.bake)
+  if (options.bake) return bakeExternal(chunks, options.open ? placed : chunks, target, name, options, options.bake)
   const materials = new Set(chunks.map(({ material }) => material))
   if (materials.size > 1) throw new Error(`${name}: ${materials.size} materiales; el juego dibuja uno por modelo, hay que hornearlo (\`bake\`)`)
 

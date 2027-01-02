@@ -15,6 +15,8 @@ const SCANS = ['fir_sapling', 'pine_sapling_small'] as const
 const AMBIENTCG = ['LeafSet007', 'LeafSet024', 'Bark009'] as const
 /** Lado de la corteza: el tronco se mira de cerca. */
 const BARK = 2048
+/** Cuánto se aprieta su relieve: con la calidad de fábrica, el de los tres pinos y el árbol seco pesaba más que todos los animales. */
+const BARK_RELIEF = 54
 /** El arbusto apenas muestra madera, y los de hoja ancha van más chicos para no pesar. */
 const BARK_SIZE: Readonly<Partial<Record<Species, number>>> = { bush: 512, birch: 1024, broadleaf: 768, acacia: 1024, dry_shrub: 512 }
 /** Lo que hay tirado en el bosque, sin choque, y el escaneo de cada uno (`PIECES` en `floor.py`). */
@@ -107,6 +109,7 @@ export async function buildTrees(): Promise<void> {
     await packModel(join(raw, `${name}.glb`), join(out, `${name}.glb`), {
       cutout: FOLIAGE,
       textureSize: { bark, bark_dead: bark, bark_birch: bark, bark_broad: bark, bark_acacia: bark, needles_spruce: 2048, needles_pine: 2048, leaves_birch: 2048, leaves_broad: 2048 },
+      relief: { bark: BARK_RELIEF, bark_dead: BARK_RELIEF },
     })
     await shadeFile(join(out, `${name}.glb`))
     for (const [suffix, quality] of [['', 86], ['_normal', 84]] as const) {

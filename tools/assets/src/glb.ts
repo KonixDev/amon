@@ -51,6 +51,8 @@ export interface PackOptions {
   resample?: boolean
   /** Lado y calidad por mapa, cuando no alcanza con `textureSize`. */
   maps?: Readonly<Partial<Record<MapKind, { size: number; quality: number }>>>
+  /** Calidad del relieve de algún material, si no es la de todos. */
+  relief?: Readonly<Record<string, number>>
   /** Los huesos solo giran, salvo este, que además se corre: los demás canales no dicen nada y pesan. */
   mover?: string
 }
@@ -87,7 +89,7 @@ async function attachTextures(doc: Document, dir: string, options: PackOptions):
       const texture = ready ?? doc.createTexture(`${name}_${kind}`).setMimeType('image/webp')
       made.set(path, texture)
       if (!ready) texture.setImage(new Uint8Array(await (kind === 'color' && cutout ? image : image.removeAlpha())
-        .webp({ quality: own?.quality ?? (kind === 'normal' ? 88 : 82), alphaQuality: 90, effort: 5, smartSubsample: true })
+        .webp({ quality: own?.quality ?? (kind === 'normal' ? options.relief?.[name] ?? 88 : 82), alphaQuality: 90, effort: 5, smartSubsample: true })
         .toBuffer()))
       if (kind === 'color') material.setBaseColorTexture(texture).setBaseColorFactor([1, 1, 1, 1])
       if (kind === 'normal') material.setNormalTexture(texture)

@@ -162,7 +162,10 @@ priv fn sp_exhaust_all(kinds: Vec<PropRef>, seed: u32) needs { std.sys.Stdio } {
         let wood = amon.game.resource_def(kind).substance == .Wood
         gt_empty(mut h, a)
         gt_set_slot(mut h, a, 0, if wood { amon.protocol.ItemId.STONE_HATCHET } else { amon.protocol.ItemId.STONE_PICKAXE }, 1, 0)
-        let (px, pz) = sp_below(mut h, prop, shape.radius + 0.75)
+        let (far_x, far_z) = sp_below(mut h, prop, shape.radius + 1.5)
+        let near = if wood { shape.radius + 0.75 } else { let touch = sp_edge(mut h, prop, far_x, far_z); (touch.x - prop.x).hypot(touch.z - prop.z) + 0.75 }
+        let k = near / (far_x - prop.x).hypot(far_z - prop.z)
+        let (px, pz) = (prop.x + (far_x - prop.x) * k, prop.z + (far_z - prop.z) * k)
         gt_place(mut h, a, px, pz)
         gt_select(mut h, a, 0)
         gt_run(mut h, 1200.0)
@@ -173,7 +176,8 @@ priv fn sp_exhaust_all(kinds: Vec<PropRef>, seed: u32) needs { std.sys.Stdio } {
         let landed: u32 = 0
         // El primer golpe apunta a la cara cercana del recurso: en una laja baja y ancha, mirar al centro pasa de `MELEE_RANGE`.
         let edge = (shape.radius * 0.95) / (shape.radius + 0.75)
-        let aim = amon.protocol.Vec3 { x: prop.x + (px - prop.x) * edge, y: prop.y + std.f64.min(shape.height * 0.6, 1.2), z: prop.z + (pz - prop.z) * edge }
+        let aim = if wood { amon.protocol.Vec3 { x: prop.x + (px - prop.x) * edge, y: prop.y + std.f64.min(shape.height * 0.6, 1.2), z: prop.z + (pz - prop.z) * edge } }
+            else { let touch = sp_edge(mut h, prop, px, pz); amon.protocol.Vec3 { x: touch.x, y: touch.y, z: touch.z } }
         while blows < 40 && gt_has(h, a, item) < total {
             let streak = if sp_last(h, a) is .Some(s) { s.streak } else { 0 }
             sp_swing_at(mut h, a, aim)
@@ -211,6 +215,37 @@ test "en cada árbol y cada piedra se la alcanza siempre, y del recurso sale lo 
     // `sp_quiet` va `gt_new` con `h.game.core.fauna = amon.fauna.Fauna.new(seed)`: fijar solo `core.random` no lo repite. Depende
     // también del mundo: desde los acantilados con capas lo repite 1164093, y 5384920 ya no.
     provide { std.sys.Host } { for seed in [5384920u32, 1164093] { sp_exhaust_all(kinds, seed) } }
+}
+
+/// Un rayo entre dos puntos, si lo primero que toca es ese recurso.
+priv fn sp_ray(mut h: Gt, prop: PropRef, from: amon.protocol.Vec3, to: amon.protocol.Vec3) -> Option<amon.sim.RayHit> {
+    let hit = amon.sim.RayHit {}
+    let _ = amon.sim.raycast_world(mut h.game.core.terrain, amon.sim.ray_between(from.x, from.y, from.z, to.x, to.y, to.z), mut hit, mut h.game.core.scratch)
+    if hit.kind == amon.sim.HitKind.CYLINDER && hit.id == prop.resource_id { .Some(hit) } else { .None }
+}
+/// Dónde toca al recurso quien lo mira desde `(x, z)`, con los ojos a la altura `eye`: el borde más cercano, que es con el que choca. Al
+/// medio de una laja baja y ancha no le llega el brazo.
+priv fn sp_touch(mut h: Gt, prop: PropRef, x: f64, eye: f64, z: f64) -> Option<amon.sim.RayHit> {
+    let best: Option<amon.sim.RayHit> = .None
+    let nearest = 1e9
+    let way = (prop.x - x).hypot(prop.z - z).max(0.01)
+    for up in [0.1f64, 0.25, 0.45, 0.7, 1.0, 1.4, 1.8] {
+        let y = prop.y + up
+        // Un peñasco viene enterrado más de un metro: ahí abajo primero está el suelo.
+        let .Some(edge) = sp_ray(mut h, prop, amon.protocol.Vec3 { x, y, z }, amon.protocol.Vec3 { x: prop.x, y, z: prop.z }) else { continue }
+        let away = (edge.x - x).hypot(edge.z - z)
+        if away >= nearest { continue }
+        let inside = amon.protocol.Vec3 { x: edge.x + (prop.x - x) / way * 0.1, y: y - 0.04, z: edge.z + (prop.z - z) / way * 0.1 }
+        let .Some(seen) = sp_ray(mut h, prop, amon.protocol.Vec3 { x, y: eye, z }, inside) else { continue }
+        nearest = away
+        best = .Some(seen)
+    }
+    best
+}
+/// Lo mismo, parado en el suelo.
+priv fn sp_edge(mut h: Gt, prop: PropRef, x: f64, z: f64) -> amon.sim.RayHit {
+    let eye = (h.game.core.terrain.ground_at(x, z) ?? prop.y) + amon.sim.EYE_HEIGHT
+    sp_touch(mut h, prop, x, eye, z) ?? amon.sim.RayHit { x: prop.x, y: prop.y, z: prop.z }
 }
 
 /// Lo que hay cerca del llano sin nada a menos de 4 m.
@@ -258,11 +293,14 @@ test "de cualquier tamaño y desde cualquier lado: entra en lo que se ve, el bra
             for away in [0.4f64, 0.8, 1.2] { for turn in 0u64..6 {
                 let (sin, cos) = (turn.to_f64() * std.f64.TAU / 6.0).sin_cos()
                 let i = gt_row(h, a)
-                let out = shape.radius + away
+                // Hasta donde choca de ese lado: una variante no es redonda ni del tamaño de la de siempre.
+                let far_off = shape.radius + 1.5
+                let reach = if wood { shape.radius } else if sp_touch(mut h, prop, prop.x + sin * far_off, prop.y + amon.sim.EYE_HEIGHT, prop.z + cos * far_off) is .Some(t) { (t.x - prop.x).hypot(t.z - prop.z) } else { shape.radius }
+                let out = reach + away
                 // Sin la ladera: acá importa la piedra, no cuánto más abajo se para uno.
                 h.game.core.players.rows[i].state = amon.sim.PlayerState { x: prop.x + sin * out, y: prop.y, z: prop.z + cos * out, grounded: true }
                 let eye = amon.protocol.Vec3 { x: prop.x + sin * out, y: prop.y + amon.sim.EYE_HEIGHT, z: prop.z + cos * out }
-                let old = amon.protocol.Vec3 { x: prop.x + sin * shape.radius, y: prop.y + 1.0, z: prop.z + cos * shape.radius }
+                let old = amon.protocol.Vec3 { x: prop.x + sin * reach, y: prop.y + 1.0, z: prop.z + cos * reach }
                 let dir: i8 = 1
                 for _ in 0u32..8 {
                     if wood {
@@ -295,14 +333,14 @@ test "de cualquier tamaño y desde cualquier lado: entra en lo que se ve, el bra
                     // De costado, a cuánto del medio pasa la mira.
                     let far = (at.x - eye.x).hypot(at.z - eye.z)
                     let beside = (((eye.x - prop.x) * (at.z - eye.z) - (eye.z - prop.z) * (at.x - eye.x)) / far).abs()
-                    let zone = rock_zone(kind)
+                    let zone = if amon.sim.rock_zone(kind, prop.x, prop.z) is .Some(own) { SpotZone { low: own[0], high: own[1], half: own[2] } } else { rock_zone(kind) }
                     // Más lo que la acuesta la ladera.
                     let (up_x, up_z) = lean_at(h.game.core, prop)
                     let tilt = up_x.hypot(up_z)
                     assert beside <= (zone.half + tilt * zone.high) * prop.scale
                     // En el plano del medio, siempre sobre la piedra: ni al pasto ni al cielo.
                     let y = eye.y + (at.y - eye.y) / far * out - prop.y
-                    assert tilt > 0.35 || (y > zone.low * 0.4 * prop.scale && y < zone.high * 1.4 * prop.scale)
+                    assert tilt > 0.35 || (y > (zone.low * 0.4).min(zone.low * 1.2) * prop.scale && y < zone.high * 1.4 * prop.scale)
                     old = at
                 }
             } }
@@ -325,13 +363,16 @@ test "un golpe acertado siempre deja otra marca, también pegado a una piedra gr
         let .Some(shape) = amon.sim.prop_collider(kind, prop.scale) else { assert false }
         gt_empty(mut h, a)
         gt_set_slot(mut h, a, 0, if kind == amon.worldgen.PropKind.PINE_A { amon.protocol.ItemId.STONE_HATCHET } else { amon.protocol.ItemId.STONE_PICKAXE }, 1, 0)
-        let (px, pz) = sp_below(mut h, prop, shape.radius + 0.75)
+        // Donde choca de verdad, que en una variante no es el radio de la piedra de siempre.
+        let (fx, fz) = sp_below(mut h, prop, shape.radius + 1.5)
+        let edge = sp_edge(mut h, prop, fx, fz)
+        let near = ((edge.x - prop.x).hypot(edge.z - prop.z) + 0.75) / (fx - prop.x).hypot(fz - prop.z)
+        let (px, pz) = (prop.x + (fx - prop.x) * near, prop.z + (fz - prop.z) * near)
         gt_place(mut h, a, px, pz)
         gt_select(mut h, a, 0)
         gt_run(mut h, 1200.0)
         let i = gt_row(h, a)
-        let part_way = shape.radius / (shape.radius + 0.75)
-        let hit = amon.sim.RayHit { x: prop.x + (px - prop.x) * part_way, y: prop.y + std.f64.min(shape.height * 0.6, 1.2), z: prop.z + (pz - prop.z) * part_way }
+        let hit = sp_edge(mut h, prop, px, pz)
         for seed in 1u32..150 {
             sp_roll(mut h, seed * 7919)
             // Entera, a la mitad y casi agotada: cuanto más gastada, menos lugar.

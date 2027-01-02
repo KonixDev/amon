@@ -107,6 +107,15 @@ pub fn prop_shape_in(kind: u8, x: f64, z: f64, scale: f64, biome: [f64; 4]) -> O
         }
         return .Some(box_shape(hx * scale, height * scale, hz * scale))
     }
+    if rock_row(kind, prop_look(kind, x, z)) is .Some(row) {
+        let (radius, height) = (0.0f64, 0.0f64)
+        for i in ROCK_SPANS[row][2]..ROCK_SPANS[row][3] {
+            let c = ROCK_ROUNDS[i]
+            radius = radius.max(c[0].hypot(c[2]) + c[3])
+            height = height.max(c[1] + c[4])
+        }
+        return .Some(PropShape { radius: radius * scale, height: height * scale, dip: ROCK_DIP * scale.min(1.0) })
+    }
     prop_collider(kind, scale)
 }
 
@@ -226,10 +235,12 @@ priv fn boat_colliders(scale: f64, x: f64, y: f64, z: f64, yaw: f64, resource_id
     push_prop_box(x, y_base, z, sin, cos, yaw, scale, resource_id, 0.0, -BOX_DIP, 0.74 * scale, -1.25, 0.44, 0.60, false, mut out)
 }
 
+/// Cuánto se hunde un peñasco alto (`CRAG`) en la ladera, igual que `blood/nature/workers.blood`.
+priv fn crag_sink(scale: f64, slope: f64) -> f64 { if slope > 0.0 { scale * (0.1 + slope.min(1.0) * 1.7) } else { 0.0 } }
+
 /// Peñasco alto (`crag.glb`): 3 cilindros escalonados hundidos según `slope` (igual que `blood/nature/workers.blood`).
 priv fn crag_colliders(scale: f64, x: f64, y: f64, z: f64, resource_id: u32, slope: f64, mut out: Vec<Collider>) {
-    let sink = if slope > 0.0 { scale * (0.1 + slope.min(1.0) * 1.7) } else { 0.0 }
-    let y_base = y - sink
+    let y_base = y - crag_sink(scale, slope)
     let dip = 1.0 * scale.min(1.0)
     out.push(Collider { kind: ColliderKind.CYLINDER, x, y: y_base - dip, z, radius: 2.55 * scale, height: 3.2 * scale + dip, id: resource_id })
     out.push(Collider { kind: ColliderKind.CYLINDER, x, y: y_base + 3.2 * scale, z, radius: 1.75 * scale, height: 2.6 * scale, id: resource_id })
@@ -268,6 +279,36 @@ priv fn variant_colliders(span: [u64; 2], scale: f64, x: f64, y: f64, z: f64, ya
     }
 }
 
+/// Metros que baja del suelo el choque de una piedra, para que en una ladera no quede un lado en el aire.
+const ROCK_DIP: f64 = 1.0
+
+/// Qué fila de `ROCK_SPANS` es el dibujo `look` de una piedra; `.None` si es el de siempre.
+priv fn rock_row(kind: u8, look: u64) -> Option<u64> {
+    if look == 0 { return .None }
+    for i in 0..ROCK_SPANS.len() {
+        if ROCK_SPANS[i][0] == kind.to_u64() && ROCK_SPANS[i][1] == look { return .Some(i) }
+    }
+    .None
+}
+
+/// Dónde entra entero el punto marcado en la piedra de `(x, z)`, con escala 1: altura más baja, más alta y medio ancho.
+pub fn rock_zone(kind: u8, x: f64, z: f64) -> Option<[f64; 3]> { .Some(ROCK_ZONES[rock_row(kind, prop_look(kind, x, z))?]) }
+
+/// Los cilindros de una piedra, puestos en su lugar. Los que arrancan en el suelo bajan `ROCK_DIP`.
+pub fn rock_colliders(row: u64, kind: u8, scale: f64, x: f64, y: f64, z: f64, yaw: f64, resource_id: u32, slope: f64, mut out: Vec<Collider>) {
+    let y_base = if kind == amon.worldgen.PropKind.CRAG { y - crag_sink(scale, slope) } else { y }
+    let (sin, cos) = yaw.sin_cos()
+    for i in ROCK_SPANS[row][2]..ROCK_SPANS[row][3] {
+        let c = ROCK_ROUNDS[i]
+        let (cx, cz) = (c[0] * scale, c[2] * scale)
+        let dip = if c[1] > 0.0 { 0.0 } else { ROCK_DIP * scale.min(1.0) }
+        out.push(Collider {
+            kind: ColliderKind.CYLINDER, x: x + cx * cos + cz * sin, y: y_base + c[1] * scale - dip, z: z - cx * sin + cz * cos
+            radius: c[3] * scale, height: c[4] * scale + dip, id: resource_id
+        })
+    }
+}
+
 /// Las cajas de un acantilado, puestas en su lugar.
 pub fn cliff_colliders(kind: u8, scale: f64, x: f64, y: f64, z: f64, yaw: f64, resource_id: u32, mut out: Vec<Collider>) {
     if !amon.worldgen.is_cliff(kind) { return }
@@ -299,6 +340,10 @@ priv fn look_colliders(look: u64, kind: u8, scale: f64, x: f64, y: f64, z: f64, 
     }
     if variant_span(kind, look) is .Some(span) {
         variant_colliders(span, scale, x, y, z, yaw, resource_id, slope, mut out)
+        return
+    }
+    if rock_row(kind, look) is .Some(row) {
+        rock_colliders(row, kind, scale, x, y, z, yaw, resource_id, slope, mut out)
         return
     }
     if kind == amon.worldgen.PropKind.CAR {

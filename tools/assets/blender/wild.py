@@ -13,8 +13,10 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Vector, noise
 from mathutils.bvhtree import BVHTree
+import grain
 import kit
 from common import bleed, cli, decimate, duplicate, export, join_all, material, only, pixels, reset, save_pixels, to_srgb, triangles, weld
+from grain import grain_noise, linear, luma, mix, slope, smooth, weathered
 from kit import X, Y, Z, bounds, box, cyl, fit, lathe, place, rng, rot, scan, smooth_path, tube
 
 SRC, OUT, NAME, LIMITS = cli()
@@ -139,20 +141,6 @@ def dress(mat):
             nt.links.new(bump.outputs[0], bsdf.inputs["Normal"])
 
 
-def linear(x):
-    return np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
-
-
-def smooth(a, b, x):
-    t = np.clip((x - a) / (b - a), 0, 1)
-    return t * t * (3 - 2 * t)
-
-
-def mix(a, b, k):
-    k = k[:, None] if np.ndim(a) == 2 or np.ndim(b) == 2 or np.shape(a) == (3,) else k
-    return np.asarray(a) * (1 - k) + np.asarray(b) * k
-
-
 tiles = {}
 
 
@@ -163,49 +151,8 @@ def tile(name):
     return tiles[name]
 
 
-def sample(img, u, v):
-    h, w = img.shape[:2]
-    x, y = np.mod(u, 1) * w - 0.5, np.mod(v, 1) * h - 0.5
-    i, j = np.floor(x).astype(np.int32), np.floor(y).astype(np.int32)
-    fx, fy = (x - i)[:, None], (y - j)[:, None]
-    a, b, c, d = (img[(j + q) % h, (i + p) % w] for q, p in ((0, 0), (0, 1), (1, 0), (1, 1)))
-    return (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy
-
-
-def cast(name, p, n, size, grain=None, shift=0.0):
-    """Textura proyectada por los tres ejes, en metros. `grain`: por que eje corre la veta (el alto de la foto)."""
-    img = tile(name) if isinstance(name, str) else name
-    w = np.abs(n) ** 4 + 1e-6
-    w /= w.sum(1, keepdims=True)
-    out = 0
-    for a in range(3):
-        b, c = [i for i in range(3) if i != a]
-        if b == grain:
-            b, c = c, b
-        out = out + w[:, a:a + 1] * sample(img, p[:, b] / size + a * 0.37 + shift, p[:, c] / size + a * 0.19 + shift * 1.7)
-    return out
-
-
-lattice = np.random.default_rng(1266).random((64, 64, 64)).astype(np.float32)
-
-
-def grain_noise(p, freq, seed=0, octaves=4):
-    """Ruido de valor, de 0 a 1. `freq` puede ser distinta por eje."""
-    total, weight, amp = 0, 0, 1.0
-    q = p * np.asarray(freq, np.float32) + seed * 7.31
-    for _ in range(octaves):
-        i = np.floor(q).astype(np.int32)
-        f = q - i
-        f = f * f * (3 - 2 * f)
-        value = 0
-        for dx in (0, 1):
-            for dy in (0, 1):
-                for dz in (0, 1):
-                    k = np.abs(1 - dx - f[:, 0]) * np.abs(1 - dy - f[:, 1]) * np.abs(1 - dz - f[:, 2])
-                    value = value + k * lattice[(i[:, 0] + dx) & 63, (i[:, 1] + dy) & 63, (i[:, 2] + dz) & 63]
-        total, weight, amp = total + value * amp, weight + amp, amp * 0.5
-        q = q * 2.03 + 11.7
-    return np.clip((total / weight - 0.5) * 1.7 + 0.5, 0, 1)
+def cast(name, *where, **how):
+    return grain.cast(tile(name) if isinstance(name, str) else name, *where, **how)
 
 
 def finish_maps(rgb, orm, normal, cover, size):
@@ -225,19 +172,6 @@ def finish_maps(rgb, orm, normal, cover, size):
     save_pixels(np.clip(bleed(orm, known, steps), 0, 1), os.path.join(OUT, f"{NAME}.orm.png"), "Non-Color")
     save_pixels(bleed(normal * 0.5 + 0.5, known, steps), os.path.join(OUT, f"{NAME}.normal.png"), "Non-Color")
     print("TRIS", NAME, "lamina ocupada", round(float(known.mean()), 2))
-
-
-def slope(h, p, cover):
-    """Cuanto sube `h` por metro, por columna y por fila; en los bordes de cada isla, nada."""
-    out = []
-    for axis in (1, 0):
-        step = np.linalg.norm(np.roll(p, -1, axis) - np.roll(p, 1, axis), axis=2)
-        rise = np.roll(h, -1, axis) - np.roll(h, 1, axis)
-        inside = cover & np.roll(cover, -1, axis) & np.roll(cover, 1, axis)
-        usual = np.median(step[inside][::97])
-        good = inside & (step > 1e-7) & (step < usual * 6)
-        out.append(np.where(good, rise / np.maximum(step, 1e-7), 0))
-    return out
 
 
 def paint(low, coats, weights, size=1024, ground=True, unwrap=True, chunk=None):
@@ -678,19 +612,7 @@ def rock():
     print("TRIS", NAME, "sin escaneo detras", round(1 - float(hit.sum()) / float(cover.sum()), 4))
     rgb, orm, normal = (bleed(a, hit, 24) for a in (rgb, orm, normal))
     q, m = p[cover].astype(np.float32), n[cover].astype(np.float32)
-    color = rgb[cover]
-    grey = color.mean(1, keepdims=True)
-    # Cada escaneo trae su luz: se empareja por zonas grandes antes de llevarlo al gris.
-    color = (color * KEEP + grey * (1 - KEEP)) * GREY / grey.mean()
-    color = GREY * np.power(np.clip(color / GREY, 0.02, 6), 1.25)
-    damp = grain_noise(q, 0.55, 3)[:, None]
-    color *= 0.82 + 0.36 * damp
-    # Liquen: costras claras donde da el sol, y la humedad que sube del suelo.
-    crust = smooth(0.60, 0.70, grain_noise(q, 2.2, 5, 5)) * smooth(0.1, 0.6, m[:, 2] + 0.25)
-    color = mix(color, color * 0.35 + np.array((0.30, 0.31, 0.25)) * 0.65, crust * 0.55)
-    foot = smooth(0.9, -0.1, q[:, 2] + (damp[:, 0] - 0.5) * 0.9)
-    color = color * (1 - 0.42 * foot[:, None]) * np.array((1.0, 1.0, 0.97))
-    rgb[cover] = np.clip(color, 0.004, 0.8) * (0.38 + 0.62 * np.clip(ao[cover], 0, 1))[:, None]
+    rgb[cover] = weathered(rgb[cover], q, m, np.clip(ao[cover], 0, 1), GREY, KEEP)
     orm[..., 0] = np.clip(np.minimum(orm[..., 0], 1) * (0.25 + 0.75 * ao), 0, 1)
     orm[..., 1] = np.clip(orm[..., 1], 0.62, 1)
     orm[..., 2] = 0
@@ -826,10 +748,6 @@ def cliff():
 
 
 # -- Pinturas ----------------------------------------------------------------------------------------------------------
-
-def luma(img):
-    return img.mean(axis=-1)
-
 
 def rust_color(p, n, size=1.1):
     a, b = cast("rust_coarse_01", p, n, size), cast("rusty_metal_04", p, n, 0.9, shift=0.3)

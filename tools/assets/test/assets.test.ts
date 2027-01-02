@@ -5,7 +5,9 @@ import { ItemId } from '@amon/shared/protocol'
 import sharp from 'sharp'
 import { CREDITS, creditsMarkdown, matches } from '../src/credits.ts'
 import { BLOQUEADOS, ELEGIDOS } from '../src/elegidos.ts'
-import { VARIANTES, type VariantBox, originalOf, variantBoxesSource } from '../src/variantes.ts'
+import { TILTS, readSite, seenFromBehind } from '../src/site-check.ts'
+import { ballsSource, stonesSource } from '../src/stones.ts'
+import { STONE_SCALES, VARIANTES, type VariantBox, measureStones, originalOf, variantBoxesSource } from '../src/variantes.ts'
 import { SHARED } from '../src/sketchfab.ts'
 import { GARMENTS } from '../src/clothes.ts'
 import { ARM_ICONS, BLOOD_ICONS, ICON_SIZE, MAX_ICONS_BYTES, RENDERED_ICONS, SHEET_NAMES } from '../src/icons.ts'
@@ -106,7 +108,7 @@ describe('variantes visuales C-1739', () => {
     // Radio y alto del cilindro de `blood/sim/props.blood`.
     const cylinders: Readonly<Record<string, readonly [radius: number, height: number]>> = { barrel: [0.32, 0.9], rock_small: [0.5, 0.42] }
     for (const { base, target, boxes } of VARIANTES) {
-      if (boxes) continue
+      if (boxes || base in STONE_SCALES) continue
       const [radius, height] = cylinders[base]!
       const points = await surface(target)
       const wide = Math.max(...points.map(([x = 0, , z = 0]) => Math.hypot(x, z)))
@@ -134,6 +136,30 @@ describe('variantes visuales C-1739', () => {
       }
     }
   })
+
+  test('el choque de cada piedra sale de su malla, la sigue de cerca y entra en el lugar que le deja el mundo', async () => {
+    // Las zonas del punto marcado tardan: a esas las mira `blood/nature/mark_tests.blood`, aro por aro.
+    const all = await measureStones(false)
+    const upToZones = (source: string): string => source.replaceAll('\r\n', '\n').split('Dónde entra entero')[0]!
+    const written = await Bun.file(join(REPO_DIR, 'blood/sim/variant_rocks.blood')).text()
+    expect((await Bun.file(join(REPO_DIR, 'blood/nature/variant_balls.blood')).text()).replaceAll('\r\n', '\n')).toBe(ballsSource(all))
+    expect(upToZones(written)).toBe(upToZones(stonesSource(all.map((one) => ({ ...one, fit: { ...one.fit, zone: [0, 0, 0] as const } })))))
+    // `reach_of` de `blood/worldgen/roadside.blood`: lo que se pone después queda más lejos que eso.
+    const reach: Readonly<Record<string, number>> = { boulder: 3.1, crag: 2.8, slab: 3.5, rock_large: 1.8, rock_medium: 1.1 }
+    for (const { kind, target, fit } of all) {
+      const wide = Math.max(...fit.rounds.map(([x, , z, radius]) => Math.hypot(x, z) + radius))
+      expect([target, 'se atraviesa', fit.bare < 0.16 ? 'poco' : fit.bare, 'frena de más', fit.ghost < 0.26 ? 'poco' : fit.ghost]).toEqual([target, 'se atraviesa', 'poco', 'frena de más', 'poco'])
+      expect([target, wide < reach[kind.toLowerCase()]! + 0.1 ? 'entra' : wide]).toEqual([target, 'entra'])
+    }
+  }, 30_000)
+
+  test('las piedras no tienen caras al revés ni quedan huecas: de ningún lado se les ve el reverso', async () => {
+    for (const { target, make } of VARIANTES) {
+      if (!make.bake?.stone) continue
+      const mesh = await readSite(join(ASSETS_DIR, target), 0)
+      for (const tilt of TILTS) expect([target, tilt, seenFromBehind(mesh, tilt, 12, 0.05, 0.08).share < 0.01]).toEqual([target, tilt, true])
+    }
+  }, 30_000)
 
   test('el choque que lee el juego es el de esta lista', async () => {
     expect((await Bun.file(join(REPO_DIR, 'blood/sim/variant_boxes.blood')).text()).replaceAll('\r\n', '\n')).toBe(variantBoxesSource())

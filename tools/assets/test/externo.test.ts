@@ -163,6 +163,33 @@ describe('medida y postura', () => {
   })
 })
 
+describe('un escaneo sin fondo', () => {
+  /** Los cuatro lados y la tapa de una caja de 2 × 1 × 4: abierta por abajo. */
+  const open = (): Mesh => { const mesh = block([2, 1, 4]); return { ...mesh, index: mesh.index.filter((_, i) => { const t = (i - i % 3); return ![0, 1, 2].every((k) => mesh.position[mesh.index[t + k]! * 3 + 1]! < 0) }) } }
+  const edges = ({ position: p, index }: Level): number[] => {
+    const seen = new Map<string, { times: number; y: number }>()
+    const name = (i: number): string => [0, 1, 2].map((k) => Math.round(p[i * 3 + k]! * 1e3)).join()
+    for (let t = 0; t < index.length; t++) {
+      const [a, b] = [index[t]!, index[t % 3 === 2 ? t - 2 : t + 1]!], key = [name(a), name(b)].sort().join(';')
+      seen.set(key, { times: (seen.get(key)?.times ?? 0) + 1, y: Math.max(p[a * 3 + 1]!, p[b * 3 + 1]!) })
+    }
+    return [...seen.values()].filter(({ times }) => times === 1).map(({ y }) => y)
+  }
+  test('el borde de abajo baja bajo tierra, mirando para afuera, y no queda ninguno a la vista', async () => {
+    const [bare] = await pack([{ mesh: open(), name: 'roca' }], { size: { axis: 'z', meters: 4 }, limits: [200] })
+    expect(Math.max(...edges(bare!))).toBeCloseTo(0, 3)
+    const [near] = await pack([{ mesh: open(), name: 'roca' }], { size: { axis: 'z', meters: 4 }, limits: [200], skirt: 0.5 })
+    expect(box(near!).min[1]).toBeCloseTo(-0.5, 3)
+    expect(Math.max(...edges(near!))).toBeLessThan(-0.49)
+    for (const [i, [nx = 0, , nz = 0]] of near!.normal.entries()) if (near!.position[i * 3 + 1]! < -0.4) expect(nx * near!.position[i * 3]! + nz * near!.position[i * 3 + 2]!).toBeGreaterThan(0)
+  })
+  test('las migas que quedan al recortar se barren', async () => {
+    const crumb: Part = { mesh: { position: [6, 0, 0, 6.2, 0, 0, 6, 0.2, 0], normal: [0, 0, 1, 0, 0, 1, 0, 0, 1], uv: [0, 0, 1, 0, 0, 1], index: [0, 1, 2] }, name: 'miga' }
+    const [near] = await pack([{ mesh: drum(3, 24, 4), name: 'roca' }, crumb], { size: { axis: 'y', meters: 3 }, limits: [1000], trim: { min: [-9, -9, -9], max: [9, 9, 9] } })
+    expect(box(near!).max[0]).toBeLessThan(1.1)
+  })
+})
+
 describe('elegir', () => {
   const three: readonly Part[] = [
     { mesh: drum(3, 24, 4), name: 'parado' }, { mesh: drum(3, 24, 4), name: 'otro', at: [5, 0, 0] }, { mesh: block([1, 1, 1]), name: 'cajón', at: [0, 0, 9] },
