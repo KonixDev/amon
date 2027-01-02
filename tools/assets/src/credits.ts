@@ -11,7 +11,7 @@ import { SITE_TEXTURES } from './site-textures.ts'
 import { RAIL_STATION_MODEL, RAIL_STATION_SOURCES } from './rail-station.ts'
 import { TERRAIN } from './terrain.ts'
 import { CLIFFS } from './cliffs.ts'
-import { VARIANTES, originalOf } from './variantes.ts'
+import { ARBOLES, VARIANTES, originalOf } from './variantes.ts'
 import { WILD } from './wild.ts'
 import { WORLD_ARMS, WORLD_DIR } from './worldarms-list.ts'
 
@@ -282,6 +282,10 @@ export const CREDITS: readonly Credit[] = [
   scanned('models/trees/fallen_log.glb', ['dead_tree_trunk_02'], REDUCED),
   scanned('models/trees/stump.glb', ['tree_stump_01'], REDUCED),
   scanned('models/trees/pine_*', ['pine_bark', 'fir_sapling', 'pine_sapling_small'], `${CODED}. Ramitas dibujadas desde los renovales escaneados; impostores hechos con el modelo`),
+  ...ARBOLES.map((tree): Credit => {
+    const { titulo, pagina, autor } = originalOf(tree)
+    return { pattern: tree.target.replace('.glb', '*'), origin: `«${titulo}» ${pagina}`, author: autor, license: CC_BY, changes: 'Una de sus cuatro formas, sin las raíces que no se ven y con el tronco enderezado; corteza de «pine_bark» de Poly Haven (CC0); niveles lejanos y vistas planas hechos con el modelo; WebP y Meshopt (tools/assets/src/trees.ts)' }
+  }),
   scanned('models/trees/dead_tree*', ['pine_bark'], `${CODED}. Impostores hechos con el modelo`),
   { ...scanned('models/trees/bush*', ['pine_bark'], `${CODED}. Ramitas armadas con las hojas escaneadas; impostores hechos con el modelo`), origin: `${ph('pine_bark')} · ${acg('LeafSet024')}`, author: 'Dimitrios Savva, ambientCG' },
   { pattern: 'models/trees/birch*', origin: acg('LeafSet007', 'Bark009'), author: 'ambientCG', license: CC0, changes: `${CODED}. Corteza de abedul horneada sobre el escaneo; ramitas armadas con las hojas; impostores hechos con el modelo` },

@@ -215,14 +215,22 @@ export const VARIANTES: readonly Variante[] = [
   },
 ]
 
+/**
+ * Los árboles que son otro dibujo de uno del juego. Los arma `trees.ts`, con la corteza, el viento, los niveles y la imagen de lejos de los
+ * demás árboles, y van después de `VARIANTES` en la lista del juego.
+ */
+export const ARBOLES: readonly Pick<Variante, 'id' | 'base' | 'target'>[] = [
+  { id: '9bdd36641ef541adb51f0d01ddb07b2c', base: 'dead_tree', target: 'models/trees/dead_tree_1.glb' },
+]
+
 /** La ficha de una variante en el catálogo: autor, licencia y de dónde se baja. */
-export function originalOf(variant: Variante): Elegido {
+export function originalOf(variant: Pick<Variante, 'id' | 'target'>): Elegido {
   const entry = ELEGIDOS.find((one) => one.id === variant.id)
   if (!entry) throw new Error(`Variante sin original: ${variant.target}`)
   return entry
 }
 
-async function sourceOf({ id, fuente }: Elegido, { make, scan }: Variante): Promise<string> {
+export async function sourceOf({ id, fuente }: Elegido, { make, scan }: Pick<Variante, 'scan'> & { make: Pick<ExternalOptions, 'bake'> }): Promise<string> {
   if (fuente.tipo === 'polyhaven') return modelGltf(fuente.id, scan ?? (make.bake ? '2k' : '1k'))
   if (fuente.tipo === 'objaverse') return download(`${OBJAVERSE_GLBS}${fuente.ruta}`, join(CACHE_DIR, 'objaverse', `${fuente.uid}.glb`))
   throw new Error(`Bloqueado: ${id}`)

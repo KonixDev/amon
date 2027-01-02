@@ -1,15 +1,17 @@
 """Arboles de AMON: tronco con corteza escaneada y ramas planas con aguja dibujada aca mismo."""
+import heapq
 import math
 import os
 import random
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bmesh
 import bpy
 import numpy as np
 from mathutils import Matrix, Vector, noise
-from common import (Builder, bleed, cli, copy_maps, export, flat_scene, pixels, render_pixels, reset, save_pixels, to_srgb,
-                    triangles, write_json)
+from common import (Builder, bleed, cli, copy_maps, decimate, export, flat_scene, material, pixels, render_pixels, reset, save_pixels, to_srgb,
+                    triangles, weld, write_json)
 
 SRC, OUT, *ONLY = cli()
 TMP = os.path.join(OUT, f"_tmp{os.getpid()}.exr")
@@ -820,6 +822,12 @@ SPECIES = {
     "pine_c": dict(kind="conifer", foliage="needles_pine", height=15.5, radius=0.26, crown=0.36, spread=2.9, lean=0.7, seed=37,
                    branches=88, layers=13, sprays=6.0, spray=0.95, rise=(-0.10, 0.70), droop=(0.12, 0.0), lift=0.14, ragged=0.7, hole=0.14, crook=0.18, stubs=15),
     "dead_tree": dict(kind="dead", bark="bark_dead", foliage=None, height=9.5, radius=0.22, lean=0.8, seed=41),
+    # Un seco de «Dead Trees Demo» (Quadra3D): de las cuatro formas, la unica con un solo tronco hasta los 3,5 m, que es hasta donde llegan el
+    # hacha y el punto marcado en el arbol mas chico. `bend`: por donde pasa el medio del tronco a cada altura (alto, x, y), medido en la malla.
+    "dead_tree_1": dict(kind="found", bark="bark_dead", foliage=None, source="9bdd36641ef541adb51f0d01ddb07b2c", node="Object_10", floor=0.25, axis=(1.69, -0.01), scale=1.1, limits=(6200,), plump=0.032,
+                        bend=((0.1, 0.014, -0.009), (0.3, 0.015, 0.010), (0.5, 0.005, 0.013), (0.6, 0.012, 0.005), (0.7, 0.041, -0.027), (0.8, 0.100, -0.073), (0.9, 0.171, -0.128), (1.0, 0.266, -0.193),
+                              (1.1, 0.364, -0.245), (1.2, 0.465, -0.293), (1.3, 0.561, -0.326), (1.4, 0.635, -0.337), (1.5, 0.690, -0.337), (1.6, 0.702, -0.320), (1.8, 0.694, -0.281), (2.0, 0.683, -0.217),
+                              (2.2, 0.659, -0.129), (2.4, 0.619, -0.015), (2.6, 0.575, 0.085), (2.8, 0.532, 0.164), (3.0, 0.494, 0.224), (3.2, 0.457, 0.279), (3.4, 0.423, 0.328), (3.7, 0.317, 0.347))),
     "bush": dict(kind="bush", foliage="leaves_bush", height=1.9, seed=53),
     # Abedul: caña fina y clara, ramas que suben y puntas que cuelgan, mucho cielo entre medio.
     "birch": dict(kind="broad", bark="bark_birch", foliage="leaves_birch", height=12.0, radius=0.17, crown=0.24, spread=2.35, lean=0.9, seed=67,
@@ -1577,6 +1585,178 @@ def shrub(spec, level):
 INNER, BRANCH_TONE = 0.64, (0.78, 1.22)
 
 
+def limbs_of(obj):
+    """Cada rama de un arbol ajeno es un tubo suelto: su eje, del lado grueso al fino, y su radio a lo largo."""
+    n = len(obj.data.vertices)
+    co = np.array([v.co for v in obj.data.vertices])
+    near, far = [[] for _ in range(n)], []
+    for e in obj.data.edges:
+        a, b = e.vertices
+        far.append(float(np.linalg.norm(co[a] - co[b])))
+        near[a].append((b, far[-1]))
+        near[b].append((a, far[-1]))
+
+    def spread(start, thick=0.0):
+        """Anillos de `thick` metros por encima de la corteza desde el arranque. Contando aristas salen torcidos: de un lado la malla es mas fina."""
+        away, heap, order = {start: 0.0}, [(0.0, start)], []
+        while heap:
+            d, i = heapq.heappop(heap)
+            if d > away[i]:
+                continue
+            order.append(i)
+            for k, step in near[i]:
+                if d + step < away.get(k, math.inf):
+                    away[k] = d + step
+                    heapq.heappush(heap, (d + step, k))
+        thick = thick or max(0.04, away[order[-1]] / 48)
+        rings = [[] for _ in range(int(away[order[-1]] / thick) + 1)]
+        for i in order:
+            rings[int(away[i] / thick)].append(i)
+        return rings
+
+    def split(ring):
+        """Donde la rama se abre, el anillo son dos: cada uno sigue por su lado."""
+        left, parts = set(ring), []
+        while left:
+            part, edge = [], [left.pop()]
+            while edge:
+                i = edge.pop()
+                part.append(i)
+                for k, _ in near[i]:
+                    if k in left:
+                        left.remove(k)
+                        edge.append(k)
+            parts.append(part)
+        return parts
+    done, limbs = np.zeros(n, bool), []
+    for i in range(n):
+        if done[i]:
+            continue
+        rings = spread(i)
+        for ring in rings:
+            done[ring] = True
+        rings = spread(rings[-1][-1])
+        # El arranque es la punta gruesa.
+        size = [float(np.linalg.norm(co[r] - co[r].mean(0), axis=1).mean()) for r in rings]
+        if sum(size[: len(size) // 4 + 1]) < sum(size[-(len(size) // 4 + 1):]):
+            rings = spread(rings[-1][-1])
+        of, open_ = {}, []
+        for ring in rings:
+            heirs, fresh = set(), {}
+            for part in sorted((q for q in split(ring) if len(q) > 2), key=len, reverse=True):
+                before = next((of[k] for v in part for k, _ in near[v] if k in of), None)
+                c = co[part].mean(0)
+                r = float(np.linalg.norm(co[part] - c, axis=1).mean())
+                if before is None or before in heirs:
+                    limb = ([open_[before][0][-1], c], [r, r]) if before is not None else ([c], [r])
+                    open_.append(limb)
+                    at = len(open_) - 1
+                else:
+                    at = before
+                    open_[at][0].append(c)
+                    open_[at][1].append(r)
+                heirs.add(at)
+                fresh.update((v, at) for v in part)
+            of.update(fresh)
+        for path, radii in open_:
+            if len(path) > 2:
+                length = sum(float(np.linalg.norm(b - a)) for a, b in zip(path, path[1:]))
+                # Un anillo suelto mal medido no infla la rama.
+                radii = [float(np.median(radii[max(0, k - 2): k + 3])) for k in range(len(radii))]
+                limbs.append((length * float(np.mean(radii)), path, radii))
+    return [(path, radii) for _, path, radii in sorted(limbs, key=lambda one: -one[0])]
+
+
+def tubes(limbs, level, top):
+    """Los niveles lejanos de un arbol ajeno: las ramas que se notan, como tubos de pocas caras."""
+    b = Builder()
+    for i, (path, radii) in enumerate(limbs[: (64, 24)[level - 1]]):
+        big = i < 4
+        if path[0][2] < 0.7 and i < 2:
+            # La medida arranca en un punto del borde, como una punta: el pie va parejo y entra en la tierra.
+            path, radii = [np.array((path[3][0], path[3][1], -0.5)), *path[3:]], [float(np.median(radii[2:8])) * 0.95] + radii[3:]
+        segs, sides = ((9, 6) if big else (4, 3)) if level == 1 else ((5, 4) if big else (2, 3))
+        idx = [round(k * (len(path) - 1) / segs) for k in range(segs + 1)]
+        # De lejos lo fino se pierde entre pixeles: se engorda lo justo.
+        b.tube([Vector(path[k]) for k in idx], [max(radii[k], (0.012, 0.022)[level - 1] * (1 - 0.6 * k / len(path))) for k in idx], sides, 0, v_scale=0.6, u_repeat=2 if big else 1, cap=False,
+               color=lambda p, t: (min(1, 0.6 * max(0, p.z) / top * (0.35 + 0.65 * min(1, math.hypot(p.x, p.y) / 1.5))), (i * 0.37) % 1, 0.7 + 0.3 * min(1, math.hypot(p.x, p.y) / 1.2)))
+    return b.build(f"LOD{level}", ["bark_dead"])
+
+
+def found(spec, name):
+    """Un arbol seco escaneado de afuera: se queda con su forma, y toma la corteza, el viento y los niveles de los de aca."""
+    before = set(bpy.data.objects)
+    bpy.ops.import_scene.gltf(filepath=os.path.join(SRC, "..", "objaverse", f"{spec['source']}.glb"))
+    new = [o for o in bpy.data.objects if o not in before]
+    whole = next(o for o in new if o.type == "MESH" and o.parent and spec["node"] in (o.name, o.parent.name))
+    world = whole.matrix_world.copy()
+    whole.parent = None
+    whole.data.transform(world)
+    whole.matrix_world = Matrix.Identity(4)
+    # Lo importado gira por cuaternion, y las ocho vistas de `impostor` giran por angulos: sin esto salian las ocho iguales.
+    whole.rotation_mode = "XYZ"
+    for o in new:
+        if o != whole:
+            bpy.data.objects.remove(o)
+    weld(whole)
+    co = np.array([v.co for v in whole.data.vertices])
+    # Parado donde las raices se juntan en tronco, con el eje del tronco en el origen; lo que queda mas hondo no se ve nunca.
+    ring = co[np.abs(co[:, 2] - spec["floor"] - 0.5) < 0.08]
+    near = ring[np.hypot(*(ring[:, :2] - np.array(spec["axis"])).T) < 0.6]
+    at = (near[:, :2].max(0) + near[:, :2].min(0)) / 2
+    k = spec["scale"]
+    whole.data.transform(Matrix.Scale(k, 4) @ Matrix.Translation((-at[0], -at[1], -spec["floor"])))
+    bm = bmesh.new()
+    bm.from_mesh(whole.data)
+    bmesh.ops.delete(bm, geom=[v for v in bm.verts if v.co.z < -0.55], context="VERTS")
+    bm.to_mesh(whole.data)
+    bm.free()
+    # El tronco del original se va medio metro para un costado a la altura del hacha, y el choque es un cilindro derecho: se le saca
+    # esa vuelta a los primeros dos metros y lo de arriba se corre entero.
+    co = np.array([v.co for v in whole.data.vertices])
+    high = co[:, 2].copy()
+    table = np.array(spec["bend"])
+    for k in (0, 1):
+        co[:, k] -= np.interp(high, table[:, 0], table[:, k + 1])
+    # Donde iba inclinado, el corte a nivel es un ovalo: derecho, queda un bulto. Se lo aprieta en esa direccion, y cada vez menos hacia las ramas.
+    mid = (table[1:, 0] + table[:-1, 0]) / 2
+    lean = np.stack([np.interp(high, mid, np.diff(table[:, k]) / np.diff(table[:, 0]), left=0, right=0) for k in (1, 2)], 1)
+    steep = np.linalg.norm(lean, axis=1)
+    way = lean / np.maximum(steep, 1e-6)[:, None]
+    near = np.clip((0.75 - np.hypot(co[:, 0], co[:, 1])) / 0.4, 0, 1)
+    tight = (1 - 1 / np.sqrt(1 + steep ** 2)) * near * near * (3 - 2 * near)
+    co[:, :2] -= way * (np.sum(co[:, :2] * way, axis=1) * tight)[:, None]
+    whole.data.vertices.foreach_set("co", co.astype(np.float32).ravel())
+    whole.data.update()
+    while len(whole.data.uv_layers) > 1:
+        whole.data.uv_layers.remove(whole.data.uv_layers[1])
+    whole.data.materials.clear()
+    whole.data.materials.append(material(spec["bark"]))
+    lods, limbs = [], limbs_of(whole)
+    for level, limit in enumerate(spec["limits"]):
+        o = whole.copy()
+        o.data = whole.data.copy()
+        bpy.context.scene.collection.objects.link(o)
+        decimate(o, limit)
+        o.name = o.data.name = f"LOD{level}"
+        o.data.shade_smooth()
+        z = np.array([v.co for v in o.data.vertices])
+        far, high = np.hypot(z[:, 0], z[:, 1]), np.maximum(z[:, 2], 0)
+        top = high.max()
+        # Como en `dead`: la raiz no se mueve, las puntas algo; y hacia el corazon, menos cielo.
+        sway = np.minimum(1, 0.6 * (high / top) * (0.35 + 0.65 * np.minimum(1, far / 1.5)))
+        color = np.stack([sway, np.modf(np.arctan2(z[:, 1], z[:, 0]) / math.tau * 3 + 1)[0], 0.7 + 0.3 * np.minimum(1, far / 1.2), np.ones(len(z))], 1)
+        for old in list(o.data.color_attributes):
+            o.data.color_attributes.remove(old)
+        layer = o.data.color_attributes.new("Col", "FLOAT_COLOR", "POINT")
+        layer.data.foreach_set("color", color.astype(np.float32).ravel())
+        o.data.color_attributes.active_color = layer
+        o.data.update()
+        lods.append(o)
+    bpy.data.objects.remove(whole)
+    return lods + [tubes(limbs, level, top) for level in (1, 2)]
+
+
 def impostor_material(name, color_path, cutout, normal):
     mat = bpy.data.materials.new(name)
     mat.use_nodes = True
@@ -1684,15 +1864,29 @@ elif job in FOLIAGE:
 else:
     spec = SPECIES[job]
     reset()
-    make = dict(conifer=conifer, dead=dead, bush=bush, broad=broad, umbrella=umbrella, cactus=cactus, shrub=shrub)[spec["kind"]]
-    mats = [spec.get("bark", "bark")] + ([spec["foliage"]] if spec["foliage"] else [])
-    lods = []
-    for level in range(3):
-        builder = make(spec, level)
-        builder.face_outwards(1)
-        lods.append(builder.build(f"LOD{level}", mats))
+    if spec["kind"] == "found":
+        lods = found(spec, job)
+        mats = [spec["bark"]]
+    else:
+        make = dict(conifer=conifer, dead=dead, bush=bush, broad=broad, umbrella=umbrella, cactus=cactus, shrub=shrub)[spec["kind"]]
+        mats = [spec.get("bark", "bark")] + ([spec["foliage"]] if spec["foliage"] else [])
+        lods = []
+        for level in range(3):
+            builder = make(spec, level)
+            builder.face_outwards(1)
+            lods.append(builder.build(f"LOD{level}", mats))
     print("TRIS", job, [triangles(o) for o in lods])
     export(os.path.join(OUT, f"{job}.glb"))
-    for o in lods[1:]:
-        bpy.data.objects.remove(o)
-    impostor(job, lods[0], mats)
+    # La imagen de un arbol ajeno sale de su nivel mas lejano, que es lo que se ve justo antes: con todas las ramitas, de lejos es una mata
+    # cerrada. Y mas gruesa: desde los 170 m una rama de 5 cm no llega a un pixel.
+    seen = lods[2] if spec["kind"] == "found" else lods[0]
+    for o in lods:
+        if o != seen:
+            bpy.data.objects.remove(o)
+    if spec["kind"] == "found":
+        co, out = (np.empty(len(seen.data.vertices) * 3, np.float32) for _ in range(2))
+        seen.data.vertices.foreach_get("co", co)
+        seen.data.vertices.foreach_get("normal", out)
+        seen.data.vertices.foreach_set("co", co + out * spec["plump"])
+        seen.data.update()
+    impostor(job, seen, mats)

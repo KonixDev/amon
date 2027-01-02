@@ -25,6 +25,7 @@ generado, los `PropKind` y el protocolo no cambian.
 | Acantilado de capas | `cliff_beds_1` Rock Face 01 · `_2` Rock Face 02 · `_3` Rock Wall Scan · `_4` Coastal Cliff 01 | 7,6 m | propio |
 | Lomo de bloques | `cliff_blocks_1` Cliffs, de DJMaesen: la torre | 4,8 m de alto | propio |
 | Hueco en la pared | `cliff_alcove_1` la misma torre, de otro lado y más grande | 5,4 m | propio |
+| Árbol seco | `dead_tree_1`, una de las cuatro formas de Dead Trees Demo | 7 m de alto | el del árbol seco |
 
 Las piedras van a una sola escala, pero no siempre a la del original: Rock 07, Rock 09 y Stone 01 son cascotes de 15 a 32 cm y el mundo no
 tiene un objeto tan chico; las agujas son peñascos de 1,2 y 1,5 m. El grano fino lo repone la veta del terreno (`StoneLook`).
@@ -53,6 +54,25 @@ Y las cuatro armas de fuego nuevas (abajo).
 | White Cliffs of Dover | 37 m de costa en una lámina de 1024: un recorte de 8 m queda liso, con el mar pegado al pie |
 | Projet Aaron, Rock Wall collection | Módulos de 1,7 m con los bordes pintados de claro; a los 7,6 m de una pieza se ven dibujados, no de piedra |
 | Cliff Face, Modular Coastal Cliff Wall, Alaskan Cliff Rock 9 | No se pueden bajar (abajo) |
+
+### Árboles y arbustos
+
+Los árboles no pasan por `externo.ts`: los arma `trees.ts` (`found` en `trees.py`), con la corteza, el viento, la nieve, los niveles y la
+imagen de lejos de los demás, y van en `ARBOLES` (`variantes.ts`) y al final de `VARIANTS`. El choque es un cilindro derecho: el tronco se
+endereza (`bend`), y su perfil para el corte del hacha está en `knots_of` (`blood/nature/struck.blood`). Los
+niveles lejanos se rehacen como tubos desde el eje de cada rama; reducidos, pegan una rama con otra. La imagen de lejos sale del último
+nivel, engordado 3 cm: mirar la tira de ocho vistas (`*_impostor.webp`), que tienen que ser distintas, y el árbol a 200 m.
+
+| Original que no entró | Por qué |
+| --- | --- |
+| Dead Trees Demo, las otras tres formas | El hacha y el punto marcado llegan, en el árbol más chico, a lo que en el modelo son 3,2 m: ahí tiene que haber un solo tronco, parado donde choca. Una se abre al pie, otra a 1,9 m y la tercera se arquea hasta 3 m del pie |
+| Fir Tree 01, Pine Tree 01 | De 0,5 a 7 millones de triángulos, casi todo en ramitas sueltas: no se reducen, hay que armar la copa de nuevo con tarjetas. Crudos, son más ralos que los pinos de hoy, que ya usan ramas escaneadas de los mismos autores |
+| Pine Tree, Spruce y Fir tree, de evolveduk | Copas de 500 a 2.600 triángulos con hojas enormes: peores que los de hoy a cualquier distancia |
+| Photorealistic Bush | Una bola de cerco con hojas de 256 px; en el campo parece podada |
+| Shrub 02, Shrub 03 | Yuyos ralos, de 0,3 a 1,5 m: no tapan a nadie, y el arbusto del mundo es para esconderse |
+| Island Tree 02 | 3,4 m de alto con un tronco de un metro: no entra en el choque de ningún árbol del mundo |
+| Dead Tree Trunk 02 | Ya es el tronco caído (`fallen_log`) |
+| Realistic fir trees pack, Pine trees pack, Coniferous Forest Assets Pack | No se pueden bajar (abajo) |
 
 ### Elegidos de autos, camionetas, botes, barriles, postes y chatarra que no entraron
 
