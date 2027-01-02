@@ -131,6 +131,20 @@ describe('herramientas y explosivos C-1739', () => {
     }
   })
 
+  test('la mecha alumbra pegada a la pantalla de cada explosivo', async () => {
+    const source = await Bun.file(join(REPO_DIR, 'blood/entities/pieces.blood')).text()
+    for (const [name, constant] of [['homemade_bomb', 'BOMB_FUSE'], ['explosive_charge', 'CHARGE_FUSE']] as const) {
+      const target = `models/props/${name}.glb`
+      const [x = NaN, y = NaN, z = NaN] = new RegExp(`${constant}: .*x: ([-\\d.]+), y: ([-\\d.]+), z: ([-\\d.]+)`).exec(source)?.slice(1).map(Number) ?? []
+      const { min = [], max = [] } = manifest.models[target]?.box ?? {}
+      // Adentro del contorno, y a lo sumo dos centímetros por delante de lo que más sobresale.
+      expect([name, x > min[0]! && x < max[0]!, y > min[1]! && y < max[1]!, z < min[2]!, min[2]! - z < 0.02]).toEqual([name, true, true, true, true])
+      // Y con el modelo justo detrás: no flota al lado de él.
+      const near = (await points(target)).filter((p) => Math.hypot(p[0]! - x, p[1]! - y) < 0.02).map((p) => p[2]! - z)
+      expect([name, Math.min(...near) > 0, Math.min(...near) < 0.025]).toEqual([name, true, true])
+    }
+  })
+
   test('la llama sale de la cabeza de la antorcha', async () => {
     const at = Number(/TORCH_HEAD: f64 = ([\d.]+)/.exec(await Bun.file(join(REPO_DIR, 'blood/entities/lamps.blood')).text())?.[1])
     const [, top] = span(await points('models/weapons/torch.glb'), 1)

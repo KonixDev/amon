@@ -49,8 +49,8 @@ Estos sí **reemplazan** al de siempre: un objeto de la mano tiene un solo dibuj
 | Pico **de metal** | Survival Pickaxe | 52 cm | Punta adelante. Su cabeza es de acero: en el pico de piedra mentía sobre el material |
 | Lanza | Medieval Spear | 1,95 m | La de siempre medía lo mismo |
 | Antorcha | Torch | 56 cm | La llama sale de la corona de metal (`TORCH_HEAD`) |
-| Bomba casera | Time Bomb | 29 cm con sus cables | El reloj mira a quien la pone y los cartuchos se apoyan en la pared |
-| Carga explosiva | Makeshift C-4 | 27 cm, el largo de un pan M112 | Parada, con el teléfono derecho y el centro en el de su caja. Sin el vidrio de la pantalla |
+| Bomba casera | Time Bomb | 29 cm con sus cables | En una pared, los cartuchos se apoyan y el reloj queda hacia afuera; en el piso gira con quien la pone, como todo colocable. La mecha alumbra en la pantalla (`BOMB_FUSE`) |
+| Carga explosiva | Makeshift C-4 | 27 cm, el largo de un pan M112 | Parada, con el teléfono derecho y el centro en el de su caja. Sin el vidrio de la pantalla. La mecha alumbra en el teléfono (`CHARGE_FUSE`) |
 
 No entró **M9 Bayonet knife**: es un cuchillo de 31 cm y el juego no tiene ningún cuchillo. El único objeto parecido es el machete, de
 75 cm: ahí habría que estirarlo, que es lo que se retiró, o dejar un «Machete» que es un cuchillo. Sumar un cuchillo pide un `ItemId` nuevo.
